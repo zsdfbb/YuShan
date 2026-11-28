@@ -12,7 +12,7 @@
 
 ### 核心事实
 
-plan 模式的限制会从主 agent **传染**给通过 `Agent` 派发的 subagent。subagent 会发现自己的 Write / Edit 工具被禁用，或把内容写到 `.yushan/plans/` 而非目标路径。
+plan 模式的限制会从主 agent **传染**给通过 `Agent` 派发的 subagent。subagent 会发现自己的 Write / Edit 工具被禁用，或把内容写到 `~/.yushan/plans/` 而非目标路径。
 
 ### 新架构下的规则
 
@@ -32,7 +32,7 @@ plan 模式的限制会从主 agent **传染**给通过 `Agent` 派发的 subage
 
 ### 检测信号（subagent 被 plan mode 传染）
 
-如果某个 subagent 报告无法写文件或路径是 `.yushan/plans/`：
+如果某个 subagent 报告无法写文件或路径是 `~/.yushan/plans/`：
 
 - **原因**：subagent 检测到 plan mode 限制（或误判为 plan mode）
 - **处理**：主 agent 确认自己已 ExitPlanMode，重新派发 subagent，提示以 `<execution_mode>` 块开头
@@ -173,7 +173,7 @@ ls -d [ROOT]/docs/arch/*/ 2>/dev/null
 - 核实结果: 7/7 通过 | 偏差: <无 / 逐条列出>
 - 测试合同: N 条 (全部可自动化)
 - 编排方案: full | quick | bugfix
-- 波次计划: W0=[单元...] W1=[单元...]
+- 执行单元: 预估 N 个（3–6），最大并行 3
 - **跳过签字依据**: 上述 6 条判据全绿。如需干预请现在打断。
 ```
 
@@ -372,7 +372,7 @@ Pass 3: Verify    → 对照完整性清单确认无遗漏
 
 > **进入 Phase 2 前**：确认已 `ExitPlanMode`。如仍在 plan 模式，先退出再派 subagent。
 
-当前 agent 编排内容，然后通过 `Agent` 派发 subagent 统一写入所有文件。**严格遵循「跨阶段公约 B」的文件写入 subagent 标准模板**。
+当前 agent 编排内容，然后写入文件。**exec-plan 由 orchestrator 亲自写**（它是调度决策），design-plan 可以派 subagent 写——两者并行。
 
 ### 2.1 统一写入流程
 
@@ -381,28 +381,33 @@ Pass 3: Verify    → 对照完整性清单确认无遗漏
 - `bash scripts/init-workflow.sh [ROOT]` 创建目录
 - 按 2.2 / 2.3 模板填好 design-plan / exec-plan 完整内容
 
-派发 subagent（参照公约 B.2 模板，本 phase 专用实例）：
+**两个文件并行（一个 subagent，两个 Write）**：不要先派一个写完再派另一个，两份文档互不依赖，串行只是白等一轮。
 
 ```
 Agent(
   description: "write-plan-docs",
   subagent_type: "general-purpose",
   prompt: |
-    用 Write 工具创建以下两个文件 (项目根为 [ROOT]):
+    用 Write 工具创建以下文件 (项目根为 [ROOT]):
 
+    [若 design-plan 委派给 subagent:]
     1. [ROOT]/docs/design-plans/YYYY-MM-DD-<feature>.md
        content = [完整的 design-plan markdown — 见 2.2 模板]
 
-    2. [ROOT]/docs/exec-plans/YYYY-MM-DD-<feature>.md
-       content = [完整的 exec-plan markdown — 见 2.3 模板]
-
     强制要求:
-    - 必须**真正调用 Write 工具两次**, 不是返回 markdown 文本
+    - 必须**真正调用 Write 工具**, 不是返回 markdown 文本
     - 每次 Write 后用 Read 回读一次, 确认内容完整
-    - 在回复中报告: 两个文件的 Write 是否都成功、每个文件的大小
+    - 在回复中报告: 每个文件的 Write 是否成功、文件大小
     - 如果 Write 不可用 (被 plan mode 限制), 明确报告并返回完整 markdown
 )
+
+// 同时，不等待上面完成：
+Write([ROOT]/docs/exec-plans/YYYY-MM-DD-<feature>.md, <exec-plan 内容>)
 ```
+
+> **为什么 exec-plan 不派发**：exec-plan 的内容就是「选哪些文件成一个单元、谁依赖谁、给什么 review 档」——
+> 这些判断全在 orchestrator 自己的上下文里。交给 subagent 写需要先把全部决策再冗成一段 prompt（比直接写还长），
+> 而且写回的文件还得亲自校验一遍。旧版 SKILL/REFERENCE 往返地自相矛盾，现统一为：**exec-plan 亲自写**。
 
 ### 2.1.1 Orchestrator 验证 (派发后必做)
 
@@ -474,91 +479,108 @@ bash scripts/verify-write.sh [ROOT] \
 ```markdown
 # [功能名称] 执行计划
 
-> 每个任务按目录划分，同一目录下的所有变更由一个 agent 完成。
-> **依赖声明是并发调度的依据** — Phase 3 据此合并执行单元并划分波次（见 [3.2](#phase-3)）。
+> **本文件是调度图，不是任务提纲。** 执行单元（unit）由 Phase 2 定稿，Phase 3 直接消费，
+> **不再重新合并、不再重算波次**。
+> 单元 = 一个可独立验证的**不变量 / 契约**（一组改动 + 让它变绿的那组测试），不是「一个目录」。
 
 ## 上下文引用
 
 参考设计计划：`docs/design-plans/YYYY-MM-DD-<feature>.md`
 
+## 接口冻结（soft 依赖的前提）
+
+> soft 依赖不阻塞派发，前提是这里列出的签名在 Phase 3 期间**不再变更**。
+> 没有这一节 → 所有依赖都必须按 hard 处理，依赖链退化为串行。
+
+- `class SlackNotifier.send(event: Event) -> Result` — 签名与 Event 字段已定稿
+- CLI `--resume[=<id>]` — 参数名与语义已定稿
+
 ## 基线
 
 - **基线 ref**: `<Phase 3 开始时由 scripts/baseline.sh 填写>`
-- 用途: review 执行 `git diff <基线 ref> -- <files>` 取字节级证据（含 `??` 新文件）
+- **工作区快照**: `<baseline.sh 同时输出的 git status --porcelain 快照路径>`
+- 用途: review 执行 `git diff <基线 ref> -- <files>` 取字节级证据（含 `??` 新文件）；
+  Phase 5 用快照 diff 判定「有无计划外改动」
 
-## 任务清单
+## 执行单元一览
 
-> **每个任务必须有 `type` 字段（`impl` 或 `test`）**。测试任务（`type=test`）是一等公民——它们是 Phase 3 必须创建、必须完成、必须被证据支持的独立任务，不是 impl 任务附带的"checkmark"。
+> 单元数目标 **3–6 个**（工作量 <45 分钟时 2 个即可）。
+> `deps` 语法：`U1(hard)` = 必须等 U1 的文件落地；`U1(soft)` = 只需 U1 的接口，不阻塞派发。
+> `weight`：S≈8min / M≈20min / L≈35min。**低于 15 分钟的单元必须合并进邻居**。
 
-### Task 1: [目录/模块名称] [type=impl]
-- **涉及目录**: `path/to/dir/`
-- **涉及文件**: `path/to/dir/file1.py`, `path/to/dir/file2.py`
-- **描述**: 一句话
-- **关联测试任务**: T2
-- **依赖**: 无（无依赖 → 可与其他无依赖任务并发）
+| 单元 | 不变量 / 契约（一句话） | files（glob） | deps | weight | review |
+|------|------------------------|---------------|------|--------|--------|
+| U1 | webhook 缺失时降级 stdout 且不中断部署 | `src/services/slack*`, `tests/services/test_slack*` | — | M | deep |
+| U2 | 部署失败时 lifecycle hook 发出一次告警 | `src/ci/runner.py`, `tests/integration/test_deploy*` | U1(soft) | S | shallow |
+| U3 | 配置项文档与环境样例同步 | `.env.example`, `README.md` | — | S | shallow |
 
-### Task 2: tests/ — [被测模块] 测试 [type=test]
-- **涉及目录**: `tests/...`
-- **涉及文件**: `tests/.../test_xxx.py`
-- **描述**: 一句话（覆盖什么场景）
-- **验证方法**:
-  - `pytest tests/.../test_xxx.py -v` — 期望 N passed
-  - `pytest --cov=path/to/module` — 期望 ≥ X%
-  - `mypy path/to/` — 期望 No issues
-  - `ruff check path/to/` — 期望 All checks passed
-- **关联 impl**: T1
-- **MANUAL_ACK_REQUIRED**（仅当 type=test 但需用户人工验收时填写，Phase 4 报告须原样保留、由用户勾选）:
-  - [ ] 人工动作 1（例如：在 staging 触发失败部署，确认 Slack 收到告警）
-  - [ ] 人工动作 2
+## 单元详情
 
-### Task 3: [目录/模块名称] [type=impl]
-- **涉及目录**: `path/to/dir/`
-- **涉及文件**: `path/to/dir/file1.py`, `path/to/dir/file2.py`
-- **描述**: 一句话
-- **关联测试任务**: T4
-- **依赖**: T1（无依赖写「无」—— 这决定能否并发）
+### U1 — webhook 缺失时降级 stdout 且不中断部署  [deep]
+- **涉及文件**:
+  - `src/services/slack_notifier.py` (新建, ~80 行)
+  - `src/services/__init__.py` (修改, 导出)
+  - `tests/services/test_slack_notifier.py` (新建, ~150 行)
+- **测试场景**: 正常路径 / 5xx 指数退避重试 / URL 缺失降级 / 4xx 不重试
+- **验证命令**（review 与 Phase 5 共用）:
+  - `pytest tests/services/test_slack_notifier.py -v` — 期望 12+ passed
+  - `mypy src/services/slack_notifier.py` — 期望 No issues
+  - `ruff check src/services/ slack_notifier.py` — 期望 All checks passed
+- **变异要求**（关键不变量，实现 subagent 必做）：删掉 URL 缺失时的降级分支 → 降级用例必须变红
+- **MANUAL_ACK_REQUIRED**（仅当需用户人工验收时填写，Phase 4 报告须原样保留、由用户勾选）:
+  - [ ] 在 staging 触发失败部署，确认 Slack 收到告警
 
-### Task 4: tests/ — [被测模块] 测试 [type=test]
-...
-
-## 波次计划（Phase 3 计算后回填）
-
-> Phase 3 开始时按 [3.2](#phase-3) 合并单元并分层，回填于此。示例：
-
-| 单元 | 含任务 | 涉及文件 | 依赖 | 波次 | review 档 |
-|------|--------|---------|------|------|-----------|
-| U1 | T1, T2 | `src/a/`, `tests/a/` | 无 | W0 | deep |
-| U2 | T3, T4 | `src/b/`, `tests/b/` | 无 | W0 | shallow |
-
-（同波内文件集必须互不相交；相交则顺延到下一波）
+### U2 — 部署失败时 lifecycle hook 发出一次告警  [shallow]
+- **涉及文件**: `src/ci/runner.py` (修改), `tests/integration/test_deploy_with_slack.py` (新建, ~80 行)
+- **测试场景**: 失败时调用 notifier；成功时不发；现有 CI 测试无回归
+- **验证命令**:
+  - `pytest tests/integration/test_deploy_with_slack.py tests/ci/test_runner.py -v` — 期望全过
+- **deps 理由**: `U1(soft)` — 只 import `SlackNotifier`，签名已在「接口冻结」节定稿，可直接开工
 
 ## 验证清单
-- [ ] **所有 (impl, test) 配对均已 completed**（Phase 3 review 放行条件）
+- [ ] 每个单元的不变量都有对应用例，且用例能因该不变量被破坏而变红
 - [ ] 运行 `pytest tests/related/` — 通过
-- [ ] 运行 `npm test -- --related` — 通过
-（具体命令从 Phase 1 验证策略协商结果抄录）
+- [ ] `bash scripts/check-dag.sh [ROOT] docs/exec-plans/<feat>.md` — 单元文件集互不相交
 ```
 
-#### EXEC-PLAN VALIDATION（Phase 2 派发后必做）
+#### EXEC-PLAN VALIDATION（Phase 2 写完必做）
 
-派发 subagent 写入 exec-plan 后，orchestrator 必须**亲自**做以下检查（不依赖脚本）：
+exec-plan 由 orchestrator **亲自**写（调度决策本身就是 orchestrator 的职责，见 [3.8 Orchestrator Write 红线](#phase-3)），
+写完必须自查以下项：
 
-- [ ] 每个 `type=impl` 任务**有对应的 `type=test` 任务**（通过"关联任务"字段对应）
-  - 例外：可标 `MANUAL_ACK_REQUIRED` 的 impl 任务无需 test 任务，但**必须在"验证方法"列写明人工判据**
-- [ ] 每个 `type=test` 任务的"关联 impl"指向了存在的 impl 任务
-- [ ] 无 `type=test` 任务被遗漏
-- [ ] MANUAL_ACK_REQUIRED 项（如有）已写入"验证方法"列
-- [ ] **每个任务都填了「依赖」字段**（无依赖必须显式写「无」）—— 缺了它 Phase 3 无法算波次
-- [ ] **每个任务的「涉及文件」是具体文件路径**（不是目录笼统描述）—— 并发的冲突检测依赖它
+- [ ] **单元数在 3–6 之间**（工作量 <45 分钟时允许 2 个）。超过 6 个 → 合并，不得进入 Phase 3
+- [ ] **没有 weight < 15 分钟的单元** —— 固定开销（冷启动 ~4min × 2）会吃掉全部并发收益
+- [ ] 每个单元有 **一句话不变量描述**；描述不出来 → 说明是「按目录切」而非「按一致性切」，重切
+- [ ] 每个单元有 `deps`（无依赖写 `—`），且 hard/soft 标注正确
+- [ ] 每个单元有 `files` glob **和**具体文件清单
+- [ ] 每个单元有可执行的 `验证命令`（不是「跑一下测试」这种空话）
+- [ ] 标记 deep 的单元，至少有一条**变异要求**
+- [ ] soft 依赖指向的接口，全部列在「接口冻结」节
+- [ ] `bash scripts/check-dag.sh [ROOT] docs/exec-plans/<feat>.md` 通过（文件集互不相交）
+- [ ] 没有「跑全量测试」这类纯串行收尾单元（那是 3.6 / Phase 5 的事）
 
-任一不满足 → exec-plan 视为不通过 → 派 subagent 补齐或 orchestrator 亲自修，**不得**进入 Phase 3。
+任一不满足 → exec-plan 视为不通过 → orchestrator 亲自修，**不得**进入 Phase 3。
 
-**拆分原则**：
-- 按目录划分任务 — 同一目录下的所有文件归属一个 task，由一个 agent 独立完成
-- **按依赖编号**；无依赖关系的 task 由 Phase 3 并发执行，有依赖的排到后续波次
-- **`type=impl` 与 `type=test` 任务成对出现**，每个 impl 必须有至少一个 test 配对
-- 不要为了"能并发"而拆得过细 —— Phase 3 会把小任务重新合并（[3.2 R2/R3](#phase-3)）
-- 最后一个 task 通常是"运行测试套件确保全部通过"
+**切分原则（合并优先，拆分举证）**：
+
+```
+R0  单元的单位是「可独立验证的不变量 / 契约」，不是目录。
+    目录只是它碰巧落的位置。
+
+尺  单元预算：预估 15–30 分钟。
+    < 15 分钟 → 必须合并进相邻单元；> 30 分钟 → 靠阶段汇报保活（见 3.5），不靠切碎
+
+N   目标单元数 3–6。并发上限就是 3，拆更多只会排队 + 叠加固定开销
+
+S   允许拆分，仅当满足其一（否则合并）：
+    S1 存在 hard 依赖，且拆开能让下游提前 ≥10 分钟开工
+    S2 两切片风险档不同，合并会让 deep 扩散到无收益范围
+    S3 两切片文件集完全不相交 且 无共享状态 且 各自 >20 分钟
+
+M1  impl 与其测试是同一单元的两个条目，不占独立编号
+M2  跨模块的一致性改动（字段改名、波及面枚举）必须是一个单元 —
+    切碎会让「改全了没有」无人负责，历史上漏文件与文档计数漂移均源于此
+```
 
 完整填好的样例见 [EXAMPLES.md](EXAMPLES.md#design-plan) / [EXAMPLES.md#exec-plan](EXAMPLES.md#exec-plan)。
 
@@ -566,15 +588,20 @@ bash scripts/verify-write.sh [ROOT] \
 
 ### 2.4 为什么必须先写 plan 才派 Phase 3 (subagent plan-first 防御)
 
-Phase 3 的 subagent 收到"实现 X"这类多文件任务时, 有 reflex 倾向"先写 plan 再 execute" — 这是合理工程习惯, 但在 sequential-workflow 框架下会出问题 (subagent 把 plan 写到 `.yushan/plans/`, 而不是直接执行)。
+Phase 3 的 subagent 收到"实现 X"这类多文件任务时, 有 reflex 倾向"先写 plan 再 execute" — 这是合理工程习惯, 但在 sequential-workflow 框架下会出问题 (subagent 把 plan 写到 `~/.yushan/plans/`, 而不是直接执行)。
 
-**防御机制**: Phase 2 必须先把 `design-plan` 和 `exec-plan` 写到 `docs/`, **Phase 3 派 subagent 时 prompt 显式指明"读这两个文件作为唯一依据"**。这样 subagent 收到任务时已经有 Read 入口, 不会"自己规划"。
+**防御机制**: Phase 2 必须把 `design-plan` 和 `exec-plan` 落到 `docs/`（**谁写不是重点** —— exec-plan 由 orchestrator 亲自写、design-plan 可派发，见 [2.1](#phase-2)），**Phase 3 派 subagent 时 prompt 显式指明"读这两个文件作为唯一依据"**。这样 subagent 收到任务时已经有 Read 入口, 不会"自己规划"。
+
+注意这条与「禁止 orchestrator 写业务代码」不冲突: 落盘的是**计划文档**（workflow 自身产物），不是实现。真正的约束是「计划必须先存在，再派实现」。
 
 证据: 跑该 workflow 时, 不指明 plan 路径会导致 subagent 自己规划, 加上 `<execution_mode>` 块 + plan 路径后立即成功。
 
+> `quick` / `bugfix` 方案跳过 Phase 2、没有 plan 文件 —— 此时必须把单元不变量与验证命令**完整写进** subagent 提示的 `<task>` / `<verification>` 块，
+> 否则上述防御失效，subagent 会退回"自己规划"。
+
 ---
 
-## Phase 3: Execute（基线 → 波次并发 → 分档 review）
+## Phase 3: Execute（基线 → 三队列流水线 → 分档 review）
 
 <a id="phase-3"></a>
 
@@ -595,69 +622,86 @@ bash scripts/baseline.sh [ROOT] <slug>
 |------|------|------------------|
 | `BASELINE: <sha>` | 基线已建立 | 记录该 ref，继续 |
 | `BASELINE: <sha>` + `BACKUP: <branch>` | 工作区原本不干净；已提交基线 + 存备份分支 | 记录两个 ref，继续 |
+| `SNAPSHOT: <path>` | 已存 `git status --porcelain` 快照 | 记下路径，Phase 5 直接 diff 它判定计划外改动 |
 | `NONE: <reason>` | 无法建立安全网 | **停下，问用户**，不得继续 |
 
 基线 ref 的用途：review subagent 用 `git diff <baseline> -- <files>` 拿到**字节级**证据 — 包括 git 中显示为 `??` 的新文件。这直接解决 2026-09-17 反思中「未跟踪文件无法做字节基线比对」的问题。
+
+工作区快照的用途：Phase 5 用 `git status --porcelain` 与快照做 diff，一眼看出「哪些是本次改动、哪些是原本就有的脏文件」，不再靠人眼逐条比对。
 
 **不可逆操作门禁**：若某单元涉及 migration / `rm` / `DROP` / 破坏性 schema 变更 / force push / 外部写调用，派发前**额外**备份目标（导出 schema、拷贝待删文件）。备份建不了 → 停下问用户。**对外发布动作（push / 部署 / 发消息）始终先问用户**，不受自动放行影响。
 
 ### 3.1 执行前检查清单
 
 - [ ] 已读取 `design-plan` 和 `exec-plan`
-- [ ] 基线已建立（3.0）
-- [ ] 已按 3.2 完成合并与波次计算
+- [ ] 基线已建立（3.0），记录 baseline ref + 工作区快照路径
+- [ ] `bash scripts/check-dag.sh [ROOT] docs/exec-plans/<feat>.md` 通过
 - [ ] **确认将使用 Agent subagent 执行每个单元（非直接实现）**
 
-### 3.2 合并与波次计算
+### 3.2 单元图就绪（**不再重算**）
 
-**先合并，再拓扑分层。** 输入是 exec-plan 的任务清单，输出是「执行单元」列表 + 波次划分。
+> **Phase 3 不做任何重规划。** exec-plan 在 Phase 2 已经定稿了单元、deps、weight、review 档。
+> Phase 3 只做两件事：结构校验（脚本）+ 拓扑排序（机器可算，不需要判断）。
+>
+> 历史教训：旧版这里要「重新合并 → 划波次 → 回填波次表」，等于同一份调度决策做两次，
+> 第二次靠人眼读文件集求交集 —— 2026-09-22 的「漏判一整个文件」就发生在这个环节。
 
-#### 合并规则（冲突消解 + 提速）
-
-```
-R1. 两任务的「涉及文件集」有交集 → 必须合并为同一单元（并发写同一文件会互相覆盖）
-R2. 同目录/同模块 且 单个 ≤2 文件的小任务 → 合并
-R3. 合并后单元预算: 文件数 ≤ 5 且预计 subagent 工作时间 ≤ 10 分钟
-R4. type=impl 与其配对的 type=test 始终留在同一单元（保持上下文连续）
-```
-
-R3 的上限来自 [3.5 防挂策略](#anti-hang)：单 subagent 超过 10 分钟容易被 stream watchdog 杀掉。
-
-#### 波次分层
-
-```
-W0 = 无依赖的单元
-Wn = 依赖全部落在 W0..W(n-1) 的单元
-同波任意两单元的文件集必须互不相交 — 相交则把后者推到下一波
+```bash
+bash scripts/check-dag.sh [ROOT] docs/exec-plans/<feat>.md
 ```
 
-波次结果写入自动放行简报 / exec-plan，作为人类可读的计划视图。
-
-### 3.3 并发派发（ready-set 调度）
-
-执行机制用依赖驱动的 ready-set，而非死等整波 —— 某单元一完成，其下游立刻可以开工：
-
 ```
-ready    = { 单元 | 所有 deps 已 completed }
-inflight = 0
-
-while ready 非空 or inflight > 0:
-    从 ready 中挑 ≤ (3 - inflight) 个彼此文件集不相交的单元
-    并发派发 impl subagent（用 [实现 subagent 模板](#templates)）
-    inflight += N
-
-    任一完成 → Read 验证文件真实落盘（不信任返回消息）
-             → 标记 completed / incomplete
-             → 重算 ready（incomplete 单元的下游保持阻塞）
+PASS   — 单元数 3–6，无 <15min 单元，文件集互不相交，deps 无环
+FAIL:<原因>  — 停下，回 Phase 2 改 exec-plan（不得在 Phase 3 临时合并）
+WARN   — 单元数 >6 或 有 <15min 单元：可继续，但 Phase 5 必须写入 learned/
 ```
 
-- **并发上限 3**：超过则排队，等 slot 释放
-- **失败隔离**：某单元失败/中断 → 只标记该单元，同波其他单元不受影响；其下游单元跳过，进入 Phase 5 统一处理
+拓扑序由 deps 直接得出，**不需要「波次」这个概念**。ready-set 调度会自然涌现等价顺序。
+
+### 3.3 三队列流水线调度
+
+> 旧版只有 impl 一个 ready-set，review **同步阻塞**在关键路径上 —— n 个单元就要串行叠加 n 次 review 墙钟。
+> 现在 review 走旁路队列，n 个单元的 review 时间被 impl 掩盖。
+
+```
+q_impl   | slot 3 | 单元 | 所有 hard deps 已 done            ← 入队：初始 + 某单元 done 时放行其 soft 下游
+q_review | slot 2 | 已完成但未 review 的单元                    ← 入队：单元完成且 Read 验证落盘之后
+q_fix    | slot 1 | review 判不通过的单元                      ← 入队：review 返回「不通过」
+
+**全局同时在途上限 = 4**（各队列内部上限之和 6 是上限，但不能同时跑满）
+  实际派发时：min(各队列空闲 slot, 4 - 当前 inflight)
+  优先给 q_impl —— 它才是真正在推进的工作量
+
+loop:
+  任一 slot 空 且 对应队列非空 且 inflight < 4 → 派发（选文件集互不相交的若干项）
+  单元完成 → Read 验证真实落盘（不信任返回消息）
+           → 同时：① 入 q_review  ② 放行其 soft 下游到 q_impl  ③ 若 hard 下游全部满足也放行
+  review 完成 → 通过：记 done（其 hard 下游入队）；不通过：入 q_fix（最多 3 轮）
+  三队列均空 且 无 inflight → 退出（失败/阻塞单元汇总给 Phase 5）
+```
+
+**关键点**：
+
+- **review 永不能占用 impl 的 slot**，反之亦然 —— 否则退化成串行
+- **soft 依赖不阻塞**：`U1(soft)` 的下游在 U1 完成前就能开工，靠「接口冻结」节保证签名不跳
+- **hard 依赖的放行看「文件落盘 + 验证通过」，不看「review 通过」** —— review 是质量关口，不是下游的开工门槛
+- **全局上限 4 而不是 6**：并发太多会互相踩到瞬时的测试红（多个 agent 在彼此编辑中途跑套件），
+  排查成本高于并行收益。另外 4 个也是本仓实测能稳定跑满的并发度
+
+#### shallow review 的攒批
+
+shallow 单元**不继承「按波」概念**，改为 **accumulate 触发**：攒满 3 个完成的 shallow 单元，或距上一个 shallow review 满 5 分钟，就派一批。
+若收尾时不足 3 个，最后一批直接带走。
+
+#### 并发与重派纪律
+
+- **并发上限**：q_impl 3 / q_review 2 / q_fix 1，**全局同时在途 ≤ 4**。任一队列的 slot 独立算，但总和受限
+- **失败隔离**：某单元失败/中断 → 只标记该单元，其他队列不受影响；其 hard 下游保持阻塞，进入 Phase 5
 - **重派纪律**：同一单元最多 3 轮。重派前先读 review 报告，把意见附进新的实现 subagent 提示。3 轮后仍不通过 → 标记「阻塞」→ Phase 5 与用户讨论
 
 ### 3.4 Review 分档
 
-每个单元先定档，再决定 review 方式。
+每个单元先定档，再决定 review 方式。**档位在 Phase 2 写 exec-plan 时已经定好**，Phase 3 不重判。
 
 #### 风险分档规则（满足任一即为 `deep`）
 
@@ -665,8 +709,14 @@ while ready 非空 or inflight > 0:
 - 并发 / 锁 / 异步 / 资源生命周期
 - 对外契约（API、序列化格式、CLI 参数、DB schema）
 - 安全相关（鉴权、输入校验、密钥处理）
-- 单元含 > 3 文件 或 新增文件 > 2
-- 在 Phase 1 被标记为高风险的模块
+- 在 Phase 1 被标记为高风险的模块，或 `learned/` 里出过事的模块
+
+> **文件数不是分档依据。** 旧版的「单元 > 3 文件 → deep」是个反向激励：
+> 想让 review 变便宜，唯一手段就是把单元切碎到 ≤3 文件，结果 subagent 数量激增。
+> 文件数只用于判断**要不要拆单元**，不用来判断 review 该多严。
+
+**允许合并 review**：同模块、上下文高度重合的 2 个 deep 单元，可以合并成一次 review ——
+两次冷启动的开销远大于一次多读一个单元。
 
 #### deep — 独立 review subagent
 
@@ -675,11 +725,15 @@ while ready 非空 or inflight > 0:
 - 必须实际跑命令，不只看代码
 - 必须 `git diff <baseline> -- <files>` 对照基线，确认无计划外改动
 - 测试合同逐条核对
+- **断言↔声称映射（固定检查项，不得省）**：对本单元新增/改动的**每个用例**，写出「它声称验证什么」
+  与「承载该声称的断言」，并回答「删掉 fixture 里哪个前提，这条断言仍会通过？」答不出 ⇒ 判 P1
+- **变异要求结清**：exec-plan 单元详情里列的每条变异要求，确认已做且有红/绿证据；
+  实现 subagent 自称做过**不算**，review 必须复跑
 - 问题清单按 **P0 / P1 / P2 分节**；P3 措辞级问题**仅在无 P0/P1 时**才允许列出
 
-#### shallow — 本波批量 review
+#### shallow — 攒批 review
 
-一个 subagent 审查本波所有非 deep 单元（模板见 [shallow review 模板](#templates-shallow)）：
+一个 subagent 审查一批（默读 3 个）非 deep 单元（模板见 [shallow review 模板](#templates-shallow)）：
 
 - 对每个单元跑其验证命令并确认通过
 - **只报 P0/P1**（功能错误 / 数据损坏 / 契约破坏）
@@ -692,7 +746,8 @@ while ready 非空 or inflight > 0:
 1. 实现 subagent 和 review subagent **必须是不同的 agent 调用**，不能是同一个
 2. 实现 subagent 完成后，主 agent 必须先 Read 文件验证写入成功，再派发 review
 3. review subagent **绝不修改任何业务代码或测试代码**——他是裁判，不是球员
-4. deep 档单元各自独立 review；shallow 档按波批量，但批量 subagent 仍必须与实现 subagent 不同
+4. **review 与 impl 并行跑**：review 只占 review slot，不得阻塞新单元开工（见 3.3）
+5. deep 档单元各自独立 review；shallow 档攒批，但批量 subagent 仍必须与实现 subagent 不同
 
 ## Subagent 派发模板
 <a id="templates"></a>
@@ -712,13 +767,13 @@ Agent(
     你现在处于**执行模式**, 不是 plan mode。
     - 任务规格已写在 <design-plan / exec-plan 路径>, 请用 Read 工具读取作为唯一依据
     - **直接执行** —— 用 Write/Edit 工具修改目标文件, 用 Bash 工具验证
-    - 不要写任何"计划"或"摘要"文件 (尤其不要写到 .yushan/plans/)
+    - 不要写任何"计划"或"摘要"文件 (尤其不要写到 ~/.yushan/plans/)
     - 不要调用 EnterPlanMode
     - 你的最终输出应当是**真实的文件修改 + 验证命令执行**, 不是对动作的描述
     </execution_mode>
 
     <task>
-    [任务描述 — 从 exec-plan 对应 Task 复制]
+    [单元不变量 — 一句话题目; 从 exec-plan 单元详情复制]
     </task>
 
     <files>
@@ -726,15 +781,17 @@ Agent(
     </files>
 
     <design_context>
-    [关键设计决策 — 从 design-plan 提取]
+    [关键设计决策 — 从 design-plan 提取; 若依赖上游单元的接口, 标明它已冻结]
     </design_context>
 
     <verification>
-    [验证标准 checkbox 列表]
+    [验证命令 checkbox 列表 — 从 exec-plan 单元详情复制]
     </verification>
 
     <instructions>
-    1. 读取涉及的文件
+    0. **边界**: 只修改 <files> 列表内的文件。如需改到列表外, 先停下来在回复里说明原因,
+       不要自作主张改动 —— 并发单元的文件集是按互不相交才聚到一起的
+    1. 读取涉及的文件（以及必要的周边上下文）
     2. 按设计决策实现任务
     3. 编写配套测试（确保覆盖正常路径和边界）
     4. 运行相关测试:
@@ -743,12 +800,18 @@ Agent(
        - 如有失败：修复后重新运行直到通过
     5. 如果项目有类型检查：运行确认通过
     6. 如果项目有 lint 检查：运行确认通过
-    7. **自审** — 重新读取修改过的所有文件，检查：
+    7. **变异验证（必做, 不得省略）** — 对 exec-plan 里列的**关键不变量**（至少 1–2 条）:
+       - 故意改坏实现（删分支 / 换比较符 / 去断言前提）
+       - 确认对应用例**变红**
+       - 改回原样, 确认重新变绿
+       - 在汇报里写出「改了什么 / 哪条用例红了」
+       - 做不到 → 在汇报里**显式声明「未做变异」**, 不得沉默
+    8. **自审** — 重新读取修改过的所有文件，检查：
        - 代码逻辑是否正确，有无明显的遗漏或错误
        - 与设计决策是否一致
        - 所有调试代码 / 临时修改是否已清理
        - 如有问题 → 立即修复，重新验证
-    8. 返回：变更摘要 + 测试结果 + 自审结论 + 遇到的问题
+    9. 返回：变更摘要 + 测试结果 + **变异证据** + 自审结论 + 遇到的问题
     </instructions>
 )
 ```
@@ -772,23 +835,29 @@ Agent(
     审查以下实现是否符合设计:
     - 设计计划: [路径]
     - 执行计划: [路径]
-    - 实现任务: [任务描述]
+    - 单元不变量: [一句话]
     - 涉及文件: [文件列表]
+    - 基线 ref: [BASELINE sha]
     </task>
 
     <instructions>
     1. Read 读取所有实现代码
     2. Read 读取所有测试代码
     3. 跑测试：执行 `[命令]`，确认测试通过（不要只看代码，要实际跑）
-    4. 审查要点：
+    4. `git diff [基线 ref] -- [文件列表]` 对照基线, 确认无计划外改动
+    5. 审查要点：
        a. 功能实现是否正确，与 design-plan 是否一致
        b. 测试是否覆盖正常路径和边界场景
-       c. 测试是否真的能测出问题（不是弱测试）
-       d. 代码质量：有无明显 bug、安全风险、性能问题
-    5. 出具 review 报告：
-       - 功能审查结论
-       - 测试审查结论
-       - 发现的任何问题（如有）
+       c. **断言↔声称映射（固定项）**: 对每个新增/改动用例, 写出「它声称验证什么」与
+          「承载该声称的断言」, 再答「删掉 fixture 里哪个前提, 这条断言仍会通过？」
+          答不出 ⇒ 判 P1（这是假绿测试唯一的稳定识别手段）
+       d. **变异复跑**: 实现者声称做过的变异, 自己重做一遍确认会变红。
+          实现者自报不算证据
+       e. 代码质量：有无明显 bug、安全风险、性能问题
+    6. 出具 review 报告:
+       - 功能审查结论 / 测试审查结论
+       - **我验过什么 / 我没验什么**（显式区分「亲自跑过」与「只看代码」）
+       - 问题按 P0 / P1 / P2 分节（**P3 措辞级仅在无 P0/P1 时列出**）
        - **最终判定：通过 / 不通过**
     </instructions>
 )
@@ -798,12 +867,12 @@ Agent(
 
 <a id="templates-shallow"></a>
 
-用于本波所有非 deep 单元。**核心约束：只报 P0/P1，禁止把措辞/风格/文档建议写进报告。**
+用于一批非 deep 单元（默读 3 个）。**核心约束：只报 P0/P1，禁止把措辞/风格/文档建议写进报告。**
 
 ```
 Agent(
   subagent_type: "general-purpose",
-  description: "review-shallow-wave-<n>",
+  description: "review-shallow-batch-<n>",
   prompt: |
     <execution_mode>
     你现在处于**审查模式**，只读，绝不修改任何业务文件。
@@ -813,8 +882,8 @@ Agent(
     </execution_mode>
 
     <task>
-    批量审查本波以下单元:
-    1. [单元 A: 任务描述 / 涉及文件 / 验证命令]
+    批量审查以下单元:
+    1. [单元 A: 不变量 / 涉及文件 / 验证命令]
     2. [单元 B: ...]
     基线 ref: [BASELINE ref]
     </task>
@@ -847,24 +916,31 @@ Subagent 可能因「stream watchdog: no progress for 600s」而失败 — 连�
 |------|------|------|
 | 长耗时命令 | `npm install` / `bun install` / 慢测试 / 大构建 | 高 |
 | Bash 命令卡住 | 等待输入、网络超时、死锁 | 中 |
-| subagent 任务过大 | 单个 subagent 需要改太多文件、做太多事 | 中 |
+| subagent 长时间无输出 | 埋头读代码/大范围修改，中间不吐任何文字 | 中 |
 | subagent 陷入循环 | tool call 反复失败重试 | 低 |
 
-**预防措施**
+> **关键认知**：watchdog 杀的是「连续 600s **无任何输出**」，**不是总时长**。
+> 一个跑 40 分钟的单元，只要每几分钟说一句话就不会被杀。
+> 旧版的「单 subagent 工作量控制在 10 分钟内」是对这个机制的误读，
+> 导致大单元被一律切碎 —— 用最贵的手段（牺牲一致性 + 叠加固定开销）解决一个与总时长无关的问题。
 
-- 按 task 模板正常派发即可，但注意控制每个 subagent 的任务粒度
-- 如果某个 task 预期需要长时间运行（如安装依赖、全量测试），将其拆为独立 task 或交给主 agent 的 review 阶段执行
-- 单个 subagent 的工作量控制在 10 分钟内能完成为宜
-- 长命令（>2 分钟）使用 `run_in_background` 或设置明确 timeout
-- 避免在 subagent 内运行全量测试套件 — 改为只跑相关测试，全量测试留给主 agent 的 Phase 5 阶段
+**预防措施（按单元的 weight 分档）**
+
+```
+weight ≤ M (≈20min)：按模板直派，无需特别处理
+weight = L (≈35min)：在 <instructions> 里加「保活约定」——
+  1. 拆成 3–5 个阶段，每阶段结束用一句话汇报进度（产生输出 → 重置 watchdog）
+  2. 任一 Bash 步骤 timeout ≤120s；长命令用 run_in_background
+  3. 先写全部代码再一次性跑测试，不要在中间反复跑全套
+```
+
+- 不要在单元内部跑全量测试套件 — 只跑相关测试，全量留给 3.6 / Phase 5（此条不变）
+- 安装依赖 / 建大产物这类步骤，放在哪个单元都不划算 → 由 orchestrator 在派发前用 Bash 后台跑
 
 **如果 subagent 仍然挂了**：
-- 主 agent 检测到 subagent 失败 → 标记 task 为「中断」
-- 重新派发 subagent，附上以下帮助信息：
-  - 已完成的部分变更说明（不让新 subagent 从零开始）
-  - 明确指示**避免**上次卡住的操作（如"不要运行 npm install，依赖已就绪"）
-  - 建议设置较短的 Bash timeout（如 120s）让失败快速暴露
-- 如果反复挂 → 拆分为更小的 task
+- 主 agent 检测到 subagent 失败 → 标记该单元为「中断」
+- 重新派发，附上：已完成部分说明（不从零开始）+ 明确指示避开上次卡住的步骤 + 较短 Bash timeout（如 120s）
+- 反复挂 → **先看它卡在哪一步**；是长命令就提到 orchestrator 跑，是任务太大才考虑拆单元
 - **标记反思**：记录「有 subagent 中断」，在最后进入 Phase 5 反思
 
 ### 3.6 整体 Review
@@ -873,7 +949,8 @@ Subagent 可能因「stream watchdog: no progress for 600s」而失败 — 连�
 
 1. **遍历 review 报告** — 读取 deep + shallow 全部 review 报告，确认全部通过
 2. **阻塞单元处理** — 如有标记为「阻塞」的单元（3 轮 review 不通过），与用户讨论
-3. **基线全量 diff** — `git diff <baseline> --stat`，确认无计划外改动（改到了 design-plan 未列出的文件）
+3. **基线全量 diff** — `git diff <baseline> --stat`，确认无计划外改动（改到了 exec-plan 未列出的文件）
+   - 同时 `git status --porcelain` 与 3.0 存下的 **SNAPSHOT** 做 diff，区分「本次改动」与「原本就有的脏文件」
 4. **全量测试** — 运行项目测试套件确认无回归
 5. **类型检查** — 运行 mypy / tsc / pyright 等确认通过
 6. **Lint 检查** — 运行 ruff / eslint 等确认通过
@@ -883,7 +960,17 @@ Subagent 可能因「stream watchdog: no progress for 600s」而失败 — 连�
 
 ### 3.7 生成修改报告
 
-所有任务完成后，派 subagent 写入 `docs/reports/YYYY-MM-DD-<feature>-report.md`。**严格遵循「跨阶段公约 B」**。
+所有单元完成后，派 subagent 写入 `docs/reports/YYYY-MM-DD-<feature>-report.md`。**严格遵循「跨阶段公约 B」**。
+
+报告必须包含**执行效率度量**（固定三行，不得省略）—— 没有这三行，「拆得过细」就永远只能靠用户喊慢才能发现：
+
+```
+- 单元数 N = ? ; 单元平均文件数 = ? ; 单元平均墙钟 = ? min
+- subagent 调用总数 = ? （impl + review，分开数）
+- 判据: N > 6 且 并发利用率 < 0.8 → 拆分过细，Phase 5 必须写入 learned/
+```
+
+`并发利用率 = 总墙钟 / (N × 单元平均墙钟 / min(3, 最大并行度))` 的粗估即可，不必精确。
 
 派发 subagent：
 
@@ -932,9 +1019,12 @@ bash scripts/verify-write.sh [ROOT] docs/reports/<feat>-report.md
 | 跳过自审，直接标记 completed | Read 文件验证后再标记 |
 | 验证失败后忽略，继续下一任务 | 重新派发 subagent 修复 |
 | Subagent 返回后手动修补代码 | 将问题反馈给 subagent，让它修复 |
-| 两个并发单元的文件集有交集 | 合并为同一单元，或将后者推到下一波（3.2 R1） |
-| 并发数超过 3，或并发派发前不复核文件集不相交 | 派发前复核；超出则排队等 slot |
-| 某单元失败就中止整波 | 失败隔离：只标记该单元，同波其他单元继续 |
+| 两个并发单元的文件集有交集 | `check-dag.sh` 应报错；无报错则回 Phase 2 修 exec-plan |
+| 并发数超过上限，或派发前不复核文件集不相交 | 派发前复核；impl 3 / review 2 / fix 1，各队列独立算 |
+| 在 Phase 3 临时合并单元、重算波次 | 单元在 Phase 2 定稿；Phase 3 只校验与拓扑排序 |
+| 某单元失败就中止全部 | 失败隔离：只标记该单元，其他队列继续 |
+| review 同步等待，阻塞新单元开工 | review 走独立 slot（3.3），与 impl 并行 |
+| 把写入 exec-plan 派给 subagent | exec-plan 是调度决策，orchestrator 亲自写 |
 | 用 auto-proceed 来回避 C.2 设计核实 | 核实不做完 → 判据不满足 → 回签字路径 |
 | 自动放行模式下执行不可逆操作 | 先建备份（baseline.sh / 导出 schema）；建不了则问用户 |
 
@@ -942,8 +1032,9 @@ bash scripts/verify-write.sh [ROOT] docs/reports/<feat>-report.md
 
 - ❌ **绝对禁止**：用 Write 工具创建源代码 / 测试文件 / 业务文档
 - ❌ **绝对禁止**：用 Edit 工具修改业务代码
-- ✅ **允许**：用 Write 工具写元文档 — design-plan (`docs/design-plans/...`)、exec-plan (`docs/exec-plans/...`)、report (`docs/reports/...`)、design-final (`docs/design-final/...`)。这些是 workflow 自身的产物, 不是"业务实现"
-- ✅ **允许**：用 Bash 工具运行 `scripts/init-workflow.sh` / `verify-write.sh` / `archive.sh` (确定性操作)
+- ✅ **允许且应该**：orchestrator **亲自**用 Write 写 **exec-plan** —— 它就是调度决策本身，交给 subagent 写既慢又容易失真
+- ✅ **允许**：用 Write 工具写其他元文档 — design-plan (`docs/design-plans/...`)、report (`docs/reports/...`)、design-final (`docs/design-final/...`)。长文档内容填充可以派 subagent，但 exec-plan 不行
+- ✅ **允许**：用 Bash 工具运行 `scripts/*.sh` (确定性操作)
 
 打破红线会污染 orchestrator 上下文, 绕过 subagent 的 review 机制, 让 Phase 3 的 review 失效。
 
@@ -1060,11 +1151,15 @@ ls -la [ROOT]/docs/exec-plans/completed/<slug>.md
 
 ### 5.1 核对需求
 
-1. 读所有 review 报告（deep 单元的独立报告 + shallow 的各波批量报告）
+1. 读所有 review 报告（deep 独立报告 + shallow 攒批报告）
 2. 跑全量测试确认通过
 3. 对照 Phase 1 的测试合同逐条确认验收状态
-4. 输出状态报告：完成 / 有风险 / 跳过 / 阻塞
-5. 如有遗漏或失败 → 与用户讨论 → 决定是否补充轮次
+4. **计划外改动核对** — `git status --porcelain` 与 3.0 的 SNAPSHOT 做 diff
+5. **计数回写** — `rg` 全仓搜旧计数 / 旧用例数 / 旧文件数，回写所有过期散文数字
+   （AGENTS.md、修改报告、as-built）。Phase 4 → Phase 5 之间存在补测窗口，
+   这类漂移是结构性的，且没有任何检查会因此报错
+6. 输出状态报告：完成 / 有风险 / 跳过 / 阻塞
+7. 如有遗漏或失败 → 与用户讨论 → 决定是否补充轮次
 
 ### 5.2 反思（条件触发）
 
@@ -1081,6 +1176,8 @@ ls -la [ROOT]/docs/exec-plans/completed/<slug>.md
 | 用户中断 | 用户在工作流中途要求停止或转向 | 当前 agent 自行判断 |
 | 效果不符预期 | 最终结果不符合验收标准或用户不满意 | Phase 5.1 判断 |
 | 执行流畅但 workflow 设计有优化空间 | 无上述问题，但 agent 发现某阶段设计可改进 | 当前 agent 自行判断 |
+| **拆分过细** | 修改报告里的度量触发：`N > 6` 且 `并发利用率 < 0.8` | 3.7 度量三行 |
+| **假绿测试被抓** | deep review 复跑变异才发现漏检 | review 报告 |
 
 如以上条件均不满足 → 跳过反思，工作流结束。
 
@@ -1152,25 +1249,26 @@ Phase 1: Plan（plan mode，只读执行）
       ├── 全绿 → 输出自动放行简报 → 直接 ExitPlanMode（不等用户）
       └── 有 ❌ → 回落 Step 7 用户签字
 
-Phase 2: Write（full 方案，主 agent → subagent）
-  [ ] 派发 subagent 写入 design-plan + exec-plan（遵循「跨阶段公约 B」）
+Phase 2: Write（full 方案；exec-plan 亲自写，design-plan 可派发，二者并行）
+  [ ] bash scripts/init-workflow.sh [ROOT]
+  [ ] 亲自 Write docs/exec-plans/<feat>.md（执行单元 DAG）
+  [ ] 同时派发 subagent 写 docs/design-plans/<feat>.md（如委派）
   [ ] bash scripts/verify-write.sh [ROOT] docs/design-plans/<feat>.md docs/exec-plans/<feat>.md
-  [ ] **EXEC-PLAN VALIDATION** — type=impl 都有 type=test 配对；每个任务都有「依赖」和具体「涉及文件」
+  [ ] **EXEC-PLAN VALIDATION** — 单元数 3–6；无 <15min 单元；每单元有不变量/glob/deps/验证命令
+  [ ] bash scripts/check-dag.sh [ROOT] docs/exec-plans/<feat>.md
 
-Phase 3: Execute（主 agent → subagent，波次并发）
+Phase 3: Execute（主 agent → subagent，三队列流水线）
   [ ] **3.0 基线** — bash scripts/baseline.sh [ROOT] <slug>
-      └── NONE → 停下问用户
-  [ ] **3.2 合并与波次** — 文件集有交集则合并；同波文件集互不相交
-  [ ] **3.3 ready-set 并发派发**（上限 3）
-      [ ] 派发**实现 subagent**（写代码 + 写测试 + 跑测试）
-      [ ] Read 文件验证写入成功（不信任返回消息）
-      [ ] 失败隔离 — 只标记该单元, 同波其他单元继续
-  [ ] **3.4 review 分档**
-      [ ] deep 单元 → 各自独立 review subagent（跑命令 + git diff 基线 + P0/P1/P2 分节）
-      [ ] shallow 单元 → 本波一个批量 review subagent（只报 P0/P1）
-      [ ] 不通过 → 重派该单元（最多 3 轮）
-  [ ] 3.6 整体 review（遍历报告 + 基线全量 diff + 全量测试 + 类型 + lint + 设计一致性）
-  [ ] 3.7 派发 subagent 生成修改报告
+      └── 记下 BASELINE ref + SNAPSHOT 路径；NONE → 停下问用户
+  [ ] **3.2 单元图就绪** — check-dag.sh PASS；FAIL 则回 Phase 2 改，不得临时合并
+  [ ] **3.3 三队列调度**（impl 3 / review 2 / fix 1，全局 ≤4）
+      [ ] q_impl 派发实现 subagent（写代码 + 写测试 + 跑测试 + 变异）
+      [ ] 完成 → Read 文件验证落盘（不信任返回消息）→ 入 q_review + 放行 soft 下游
+      [ ] q_review 与 q_impl **并行**；shallow 攒 3 个或满 5 分钟派一批
+      [ ] q_fix 独立 slot，不被 impl 卡住；不通过 → 最多 3 轮
+      [ ] 失败隔离 — 只标记该单元，其他队列不受影响
+  [ ] 3.6 整体 review（报告 + 基线全量 diff + 快照 diff + 全量测试 + 类型 + lint）
+  [ ] 3.7 派发 subagent 生成修改报告（含**执行效率度量三行**）
   [ ] bash scripts/verify-write.sh [ROOT] docs/reports/<feat>-report.md
 
 Phase 4: Finalize（主 agent → subagent）
@@ -1182,14 +1280,17 @@ Phase 4: Finalize（主 agent → subagent）
 
 Phase 5: Check（回 plan mode，主 agent 直接执行）
   [ ] EnterPlanMode
-  [ ] 读所有 review 报告（deep 独立报告 + shallow 批量报告）
+  [ ] 读所有 review 报告（deep 独立报告 + shallow 攒批报告）
   [ ] 跑全量测试确认通过
   [ ] 对照 Phase 1 测试合同逐条确认
+  [ ] 计划外改动核对 — porcelain 与 SNAPSHOT diff
+  [ ] 计数回写 — rg 全仓搜旧数字并回写
   [ ] 输出状态报告（完成/有风险/跳过/阻塞）
   [ ] 如有遗漏或失败 → 与用户讨论 → 决定是否补充
 
 反思判断（Phase 5 内）:
   [ ] 检查触发条件：subagent 中断 / review 未通过 / 用户中断 / 效果不符预期
+  [ ] 度量触发：报告里 N > 6 且 并发利用率 < 0.8 → 必写入 learned/
   [ ] 如触发 → 写反思到 `~/.yushan/skills/sequential-workflow/learned/<timestamp>.md`
 ```
 ---
@@ -1209,3 +1310,7 @@ Phase 5: Check（回 plan mode，主 agent 直接执行）
 - [ ] Subagent 纪律和模板在 REFERENCE.md
 - [ ] 反思目录 `learned/` 路径正确
 - [ ] 脚本表格与实际 `scripts/` 内容一致
+- [ ] **无「按目录切任务」/「impl+test 双编号」/「波次回填」类旧措辞残留**
+      （`rg 'type=impl|波次|本波|≤5 文件|10 分钟工作量' .`）
+- [ ] **单元数 / weight 判据与 `scripts/check-dag.sh` 的实现一致**（3–6、<15min 合并）
+- [ ] 表述无内部矛盾（例：一处说 exec-plan 派 subagent、另一处说亲自写）

@@ -109,104 +109,89 @@
 
 <a id="exec-plan"></a>
 
-对应上面的 design-plan。**4 个 task 成对出现（2 个 impl + 2 个 test）**，按目录划分无依赖可并发。
+对应上面的 design-plan。**3 个执行单元**，文件名按单元边界划分，可直接喂养 `scripts/check-dag.sh`。
 
 文件：`[docs/exec-plans/YYYY-MM-DD-<feature>.md]`
 
 ```markdown
 # Slack 通知集成 执行计划
 
-> 每个任务按目录划分, 同一目录下的所有变更由一个 agent 完成。
-> **测试任务 (type=test) 是一等公民** — 必须显式创建、必须完成、必须配对。
-> **依赖声明是并发调度的依据** — Phase 3 据此合并单元并划分波次。
+> **本文件是调度图，不是任务提纲。** 执行单元由 Phase 2 定稿，Phase 3 直接消费，
+> 不再重新合并、不再重算波次。
+> 单元 = 一个可独立验证的**不变量 / 契约**，不是「一个目录」。
 
 ## 上下文引用
 
 参考设计计划: `[docs/design-plans/YYYY-MM-DD-<feature>.md 路径]`
 参考验证策略: design-plan「测试策略」节（Phase 1 的测试合同）
 
+## 接口冻结（soft 依赖的前提）
+
+- `SlackNotifier.send(event: dict) -> bool` — 签名与 event 字段已定稿
+- 环境变量 `SLACK_WEBHOOK_URL` — 名称与缺失语义已定稿
+
 ## 基线
 
 - **基线 ref**: `a1b2c3d`（Phase 3 开始时由 `scripts/baseline.sh` 建立）
+- **工作区快照**: `.git/sw-snapshot-<slug>.txt`（Phase 5 用它判计划外改动）
 - 用途: deep review 执行 `git diff a1b2c3d -- <files>` 取字节级证据（含 `??` 新文件）
 
-## 任务清单
+## 执行单元一览
 
-### Task 1: src/services/ — SlackNotifier 实现 [type=impl]
-- **涉及目录**: `src/services/`
+> 单元数目标 **3–6**；`weight` S≈8min / M≈20min / L≈35min；**<15min 的单元必须合并**。
+
+| 单元 | 不变量 / 契约（一句话） | files（glob） | deps | weight | review |
+|------|------------------------|---------------|------|--------|--------|
+| U1 | webhook 缺失时降级 stdout 且不中断部署 | `src/services/**`, `tests/services/**` | — | M | deep |
+| U2 | 部署失败时 lifecycle hook 发出一次告警 | `src/ci/runner.py`, `tests/integration/**`, `tests/ci/**` | U1(soft) | M | shallow |
+| U3 | 配置文档与环境样例同步 | `.env.example`, `README.md` | U1(soft) | S→合并见下 | shallow |
+
+> 注：U3 仅 8min，按 A1 规则应合并进 U2（同属「接线 + 配置」），下面按合并后的 2 单元示例。
+
+## 单元详情
+
+### U1 — webhook 缺失时降级 stdout 且不中断部署  [deep]
 - **涉及文件**:
   - `src/services/slack_notifier.py` (新建, ~80 行)
   - `src/services/__init__.py` (修改, 导出)
-- **描述**: 实现 `SlackNotifier` 类 (HTTP POST + 指数退避重试 + URL 缺失降级)
-- **关联测试任务**: T2
-- **依赖**: 无
-
-### Task 2: tests/services/ — SlackNotifier 单元测试 [type=test]
-- **涉及目录**: `tests/services/`
-- **涉及文件**:
   - `tests/services/test_slack_notifier.py` (新建, ~150 行)
-- **描述**: 覆盖正常路径 / 5xx 指数退避重试 / URL 缺失降级 / 4xx 不重试 4 个场景
-- **验证方法**:
+- **测试场景**: 正常路径 / 5xx 指数退避重试 / URL 缺失降级 / 4xx 不重试
+- **验证命令**:
   - `pytest tests/services/test_slack_notifier.py -v` — 期望 12+ passed
-  - `pytest --cov=src.services.slack_notifier tests/services/test_slack_notifier.py` — 期望 ≥ 90%
   - `mypy src/services/slack_notifier.py` — 期望 No issues
-  - `ruff check src/services/slack_notifier.py tests/services/test_slack_notifier.py` — 期望 All checks passed
-- **关联 impl**: T1
-- **依赖**: 无（与 T1 同单元，见 R4）
+  - `ruff check src/services/ tests/services/` — 期望 All checks passed
+- **变异要求**: 删掉 URL 缺失时的降级分支 → 降级用例必须变红
 
-### Task 3: src/ci/ — DeployRunner 集成 [type=impl]
-- **涉及目录**: `src/ci/`, 项目根
+### U2 — 部署失败时发出一次告警，且配置文档同步  [shallow]
 - **涉及文件**:
-  - `src/ci/runner.py` (修改, lifecycle hook 添加 notifier 调用)
-  - `.env.example` (修改, 添加 SLACK_WEBHOOK_URL 注释)
-- **描述**: 在 `DeployRunner` 的 `on_step_complete` hook 调用 `SlackNotifier`
-- **依赖**: T1 (需要 SlackNotifier 已存在)
-- **关联测试任务**: T4
-
-### Task 4: tests/integration/ — 部署集成测试 + 手动验收 [type=test, 含 MANUAL_ACK_REQUIRED]
-- **涉及目录**: `tests/integration/`, `tests/ci/`
-- **涉及文件**:
-  - `tests/integration/test_deploy_with_slack.py` (新建, ~80 行, mock webhook endpoint)
-- **描述**: 集成测试覆盖失败时调用 notifier; 同时验证现有 CI 测试无回归
-- **验证方法**:
-  - `pytest tests/integration/test_deploy_with_slack.py -v` — 期望 3+ passed
-  - `pytest tests/ci/test_runner.py -v` — 期望全过 (无回归)
+  - `src/ci/runner.py` (修改, lifecycle hook 调用 notifier)
+  - `.env.example` (修改), `README.md` (修改)
+  - `tests/integration/test_deploy_with_slack.py` (新建, ~80 行, mock webhook)
+- **测试场景**: 失败时调用 notifier / 成功时不发 / 现有 CI 测试无回归
+- **验证命令**:
+  - `pytest tests/integration/test_deploy_with_slack.py tests/ci/test_runner.py -v` — 期望全过
   - `mypy src/ci/runner.py` — 期望 No issues
-  - `ruff check src/ci/runner.py tests/integration/test_deploy_with_slack.py` — 期望 All checks passed
-- **关联 impl**: T3
-- **依赖**: 无（与 T3 同单元，见 R4）
+- **deps 理由**: `U1(soft)` — 只 import `SlackNotifier`，签名已在「接口冻结」节定稿，可直接开工
 - **MANUAL_ACK_REQUIRED** (Phase 4 报告须原样保留, 由用户勾选):
   - [ ] 在 staging 环境手动触发失败部署, 确认 Slack `#deploys` 频道收到告警
   - [ ] Webhook URL 错误时, 日志中的错误信息包含脱敏后的 URL (前 8 位 + `***`)
 
-## 波次计划（Phase 3 计算后回填）
-
-| 单元 | 含任务 | 涉及文件 | 依赖 | 波次 | review 档 |
-|------|--------|---------|------|------|-----------|
-| U1 | T1, T2 | `src/services/slack_notifier.py`, `src/services/__init__.py`, `tests/services/test_slack_notifier.py` | 无 | W0 | deep |
-| U2 | T3, T4 | `src/ci/runner.py`, `.env.example`, `tests/integration/test_deploy_with_slack.py` | U1 | W1 | shallow |
-
-> 本例只有 2 个单元、且 U2 强依赖 U1 → **无并发收益**，实际按 W0 → W1 顺序执行。
-> 并发收益出现在 ≥4 个互不依赖的单元时。如实报告"本例无并发收益"比强行凑并发更有价值。
-
 ## 验证清单
-- [ ] **T1+T2、T3+T4 (impl, test) 配对均已 completed**（Phase 3 review 放行条件）
+- [ ] 每个单元的不变量都有对应用例, 且用例能因该不变量被破坏而变红
 - [ ] 运行 `pytest tests/services/ tests/integration/ -v` — 全过
 - [ ] 运行 `pytest tests/ --cov=src` — 全过, 整体覆盖率不下降
-- [ ] 运行 `mypy src/` — 通过
-- [ ] 运行 `ruff check .` — 通过
-- [ ] 运行 `pytest tests/ci/test_runner.py` — 现有 CI 测试无回归
-- [ ] T4 的 MANUAL_ACK_REQUIRED 项已由用户在 Phase 4 报告确认
+- [ ] `bash scripts/check-dag.sh [ROOT] docs/exec-plans/<feat>.md` — PASS
 ```
 
-**拆分与调度逻辑**:
-- **R4 配对**: T1+T2 合成 U1, T3+T4 合成 U2 —— impl 与其 test 留在同一单元, 上下文连续
-- **R3 预算**: 每个单元 3 个文件, 均在 ≤5 文件预算内
-- **R1 冲突检测**: U1 与 U2 文件集不相交；但 U2 依赖 U1, 故分属 W0 / W1, 顺序执行
-- **review 分档**: U1 含新模块 + 重试/降级逻辑 → `deep`（独立 review）；U2 是接线 + 配置 → `shallow`（批量）
-- T4 示范 `MANUAL_ACK_REQUIRED`: 自动化测试覆盖 mock endpoint, staging 真实告警由用户在 Phase 4 确认
-- 每个 test 任务的「验证方法」列出具体命令和期望信号, subagent 完成后逐项跑、逐项报
-- 验证清单收尾时跑全量回归, 并把 (impl, test) 配对 completed 状态作为首要放行条件
+**编排逻辑**:
+- **为何 2 个单元而不是 4 个 task**: impl 与其测试是同一单元的两个条目（M1）；
+  「配置文档同步」只有 8min，按 A1 合并进相邻单元 —— 拆出来的固定开销比它本身还贵
+- **soft 依赖让并发成为可能**: U2 只 import `SlackNotifier`，签名已在「接口冻结」节定稿，
+  故可与 U1 **同时开工**；若当作 hard 依赖就退化成串行（旧版就是如此，白丢一半并行度）
+- **review 分档**: U1 含新模块 + 重试/降级逻辑 → `deep`（独立 review，含变异复跑）；
+  U2 是接线 + 配置 → `shallow`（攒批）
+- **无「最后一个跑全量测试」单元**: 那是 3.6 与 Phase 5 的职责，写进 exec-plan 只会在关键路径尾巴加一段固定延迟
+- 验证清单收尾时跑全量回归 —— 这是 3.6 的动作，不是某个单元的任务
 
 ---
 
@@ -224,16 +209,23 @@
 ## 变更摘要
 为部署流水线添加 Slack 失败告警。新增 `SlackNotifier` 服务类, `DeployRunner` 在 lifecycle hook 调用, webhook URL 缺失时降级 stdout。共 5 个文件, +213 / -8 行, 单元测试覆盖率 94% (目标 90%), 集成测试覆盖 3 个场景。
 
-## 波次执行摘要
+## 执行效率度量（固定三行，不得省略）
 
-| 单元 | 含任务 | 波次 | review 档 | 轮次 | 结果 |
-|------|--------|------|-----------|------|------|
-| U1 | T1, T2 | W0 | deep | 1 | ✅ 通过 |
-| U2 | T3, T4 | W1 | shallow | 1 | ✅ 通过 |
+```
+- 单元数 N = 2 ; 单元平均文件数 = 3.5 ; 单元平均墙钟 = 18 min
+- subagent 调用总数 = 3 （impl 2 + review 1，shallow 攒批把 1 个单元合进了批次）
+- 判据: N ≤ 6 且 并发利用率 ≈ 1.0（U1/U2 靠 soft 依赖并行） → 未触发「拆分过细」
+```
+
+| 单元 | deps | review 档 | 轮次 | 结果 |
+|------|------|-----------|------|------|
+| U1 | — | deep | 1 | ✅ 通过 |
+| U2 | U1(soft) | shallow | 1 | ✅ 通过 |
 
 - **基线 ref**: `a1b2c3d`（工作区干净，直接取 HEAD，未产生额外 commit）
-- **并发收益**: 本例仅 2 个单元且 U2 强依赖 U1 → 无并发，按 W0 → W1 顺序执行
-- **基线全量 diff**: `git diff a1b2c3d --stat` = 6 个文件，与 design-plan「涉及文件」一致，**无计划外改动**
+- **并行度**: U2 靠 soft 依赖在 U1 完成前就开工，两个单元墙钟重叠，未退化为串行
+- **基线全量 diff**: `git diff a1b2c3d --stat` = 6 个文件，与 exec-plan 单元文件集一致，**无计划外改动**
+- **工作区快照 diff**: 与 `SNAPSHOT` 对比，无额外脏文件
 - **subagent 中断**: 0 次
 
 ## 文件变更清单

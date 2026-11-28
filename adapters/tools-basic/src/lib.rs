@@ -14,7 +14,7 @@ pub mod view_image;
 pub mod write;
 
 pub use background::{
-    BackgroundTasks, BgCompletion, BgError, BgHandle, BgLimits, BgSnapshot, BgState, SessionSlot,
+    BackgroundTasks, BgCompletion, BgError, BgHandle, BgLimits, BgSnapshot, BgState,
 };
 pub use bash::BashTool;
 pub use bg_output::render_completion;
@@ -27,6 +27,7 @@ pub use ocr::OcrTool;
 pub use read::ReadTool;
 pub use view_image::ViewImageTool;
 pub use write::WriteTool;
+pub use ys_tool::SessionSlot;
 
 /// `read` / `write` / `edit` / `grep` / `find` / `ls` 共用的 workspace 路径提示。
 ///

@@ -34,7 +34,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use ys_core::Message;
@@ -395,40 +395,7 @@ struct Inner {
     entries: Vec<BgEntry>,
 }
 
-/// 当前会话 id 的**共享槽**。
-///
-/// 工具表是**建表期产物**（进程级冻结）⇒ 会话 id 不能冻在工具里：
-/// `/new`、`/resume` 之后当前会话会变 ⇒ 只能运行时读这个槽。
-/// 槽是**进程级**的（`Arc` 共享）⇒ 一次切换对所有持有者同时可见。
-#[derive(Clone, Debug)]
-pub struct SessionSlot {
-    inner: Arc<RwLock<String>>,
-}
-
-impl SessionSlot {
-    /// 构造槽 —— 初值即当前会话 id。
-    pub fn new(session: impl Into<String>) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(session.into())),
-        }
-    }
-
-    /// 当前会话 id。
-    pub fn get(&self) -> String {
-        self.inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    /// 切换当前会话 —— `/new`、`/resume` 之后由 app 层调用。
-    pub fn set(&self, session: impl Into<String>) {
-        *self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = session.into();
-    }
-}
+pub use ys_tool::SessionSlot;
 
 /// 把「本回合的投递落点」绑定到注册表。
 ///

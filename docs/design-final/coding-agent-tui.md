@@ -354,12 +354,35 @@ turn 进行中照常显示输入缓冲与光标（键入立即可见，`Enter` �
 
 ```text
 输入 ──parse()──► Action ──┬─► Local(LocalAction)   TUI 自己处理（写 transcript）
-                           ├─► Request(Request)     → app 线程（信道 ①）
+                           ├─► Request(Request)     → app 线程（信道 ①；`! <cmd>` 同走这条）
                            ├─► Prompt(PromptKind)    → 模态浮层 ┬─ Request      → app 线程
                            │                                    └─ 回填输入框    （不发送）
                            ├─► Abort                 → 轮边界（信道 ②）
                            └─► Quit                  退出 UI
 ```
+
+**`! <cmd>` 不是斜杠命令**：它与 `/` 并列，但**不进 `COMMANDS` 表**（表只登记 `/` 命令，`/help` 与 `/` 补全浮层同源取 `all_commands()`）
+⇒ 两处都不列它。`parse_with_skills`（`crates/ys-tui-coding/src/commands.rs`）
+对 `!` 开头的整行产出 `Action::Request(Request::RunShell { command })`；`!` 后只剩空白 ⇒
+`LocalAction::Hint(SHELL_USAGE)`，不发空命令。
+
+语义是**直执行**：整行交给本机 `sh -c`（`apps/coding-agent/src/app_loop.rs` 的 `RunShell` 臂用
+`ys_tools_basic::BashTool` 在 `config.cwd` 跑），**不经过模型、不起回合**。工具上下文挂两样东西：
+**本地 `BoundarySource`** 与 **300s `tool_budget`**（取 `RunLimits.bash_timeout` 的缺省兜底值）。
+取消因此由**工具自己**推动 —— Esc 的 `Abort` 被投进那个本地源，工具走「杀整个进程组」收场；
+只 drop future 的话只剩 `kill_on_drop`，它杀不到孙进程。`dispatch` 当场回显
+`! <cmd>`；回合中投出则补一行「已排队：本回合结束后执行该 shell 命令…」（`request_rx`
+只在回合之间被消费）。输出走 `Outbound::Output` 进 transcript，并以 `Role::Harness`
+追加进会话 —— 正文是 `shell_harness_text(cmd, output)` = `"{cmd}\n\n{output}"`，
+故下一回合的模型看得到这段输出**为什么**在。
+
+**多行与内部空白原样保留**：`parse_with_skills` 只裁首尾空白，内部的 `\n` / `\t` / 连续空格
+全部原样交给 `sh` —— 多行输入就是多行 shell 脚本（不是只执行首行，也不拆成多条请求）。
+唯一例外在下游：`BashTool` 会剥掉冗余的 `cd <workspace> &&` 前缀，故**执行串可能与回显串有前缀差异**。
+
+**排队路径也有在飞位**：`RunShell` 开始执行时 app 先发一条 `Outbound::RequestStarted`，
+TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消息清掉，而排队期间回合的
+事件一直在清它）—— 于是 Esc 的取消在排队路径上与空闲路径一致。
 
 | 命令 | TUI 做什么 | 发给 app |
 |---|---|---|

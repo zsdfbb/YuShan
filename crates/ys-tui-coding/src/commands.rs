@@ -50,6 +50,9 @@ const EFFORT_USAGE: &str = "用法：/effort [off|minimal|low|medium|high|xhigh|
 /// `/effort` 的「清除设置」令牌 —— 对应 `Option<EffortLevel>` 的 `None`。
 const EFFORT_DEFAULT_TOKEN: &str = "default";
 
+/// `!` 直执行命令的用法串 —— `!` 后为空时的本地提示。
+pub const SHELL_USAGE: &str = "用法：!<shell 命令>（例如 !git status）；直接在本机执行，不经过模型";
+
 static COMMANDS: [CommandSpec; 20] = [
     CommandSpec {
         name: "help",
@@ -254,6 +257,7 @@ pub enum PromptKind {
 /// 解析一次提交的输入。
 ///
 /// - 非 `/` 开头 → [`Action::Request`]`(`[`Request::Prompt`]`)`（普通消息）
+/// - `!` 开头 → [`Action::Request`]`(`[`Request::RunShell`]`)`（本机 shell 直执行）
 /// - 未知 `/xxx` → 本地提示（[`Action::Local`]`(`[`LocalAction::Hint`]`)`）
 /// - 见 [`all_commands`] 的逐条映射
 ///
@@ -275,6 +279,17 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
     let text = input.trim();
     if text.is_empty() {
         return Action::None;
+    }
+    // `!` 开头 ⇒ 整行交给本机 shell 直接执行（不经过模型、不产生回合）。
+    // `!` 后只剩空白则无可执行内容，只给本地提示，不发空命令。
+    if let Some(rest) = text.strip_prefix('!') {
+        let command = rest.trim();
+        if command.is_empty() {
+            return Action::Local(LocalAction::Hint(SHELL_USAGE.into()));
+        }
+        return Action::Request(Request::RunShell {
+            command: command.to_string(),
+        });
     }
     if !text.starts_with('/') {
         return Action::Request(Request::Prompt(prompt_message(text)));
@@ -1496,6 +1511,72 @@ mod tests {
         assert_eq!(parse(""), Action::None);
         assert_eq!(parse("   "), Action::None);
         assert_eq!(parse("/"), Action::None);
+    }
+
+    /// `!` 开头 ⇒ 本机 shell 直执行，首尾空白裁掉。
+    ///
+    /// 变异：删掉 `parse_with_skills` 里的 `!` 分支 ⇒ 本用例变红。
+    #[test]
+    fn parse_bang_shell_command() {
+        assert_eq!(
+            parse("!git status"),
+            Action::Request(Request::RunShell {
+                command: "git status".into()
+            })
+        );
+        assert_eq!(
+            parse("  !ls  "),
+            Action::Request(Request::RunShell {
+                command: "ls".into()
+            }),
+            "首尾空白要被裁掉"
+        );
+    }
+
+    /// `!` 后为空（或只剩空白）⇒ 本地提示，**不发空命令**。
+    ///
+    /// 变异：把空判定改成直接发 `RunShell` ⇒ 本用例变红。
+    #[test]
+    fn parse_bang_empty_is_hint() {
+        for input in ["!", "!   "] {
+            match parse(input) {
+                Action::Local(LocalAction::Hint(h)) => {
+                    assert_eq!(h, SHELL_USAGE, "`{input}` 应给 `!` 用法提示");
+                    assert!(h.contains("!<"), "提示要写出用法形态：{h}");
+                }
+                other => panic!("`{input}` 应只给本地提示，得到 {other:?}"),
+            }
+        }
+    }
+
+    /// 命令行内部空白原样保留（引号、连续多空格、`\t`、换行都不改写，交给 shell）。
+    ///
+    /// 变异：把 `rest.trim()` 改成 `split_whitespace().collect::<Vec<_>>().join(" ")`
+    /// ⇒ 后两条断言变红（前一条只有单空格，拼回去与原文相同，钉不住这个变异）。
+    #[test]
+    fn parse_bang_preserves_inner_spaces() {
+        assert_eq!(
+            parse("!git commit -m \"a b\""),
+            Action::Request(Request::RunShell {
+                command: "git commit -m \"a b\"".into()
+            })
+        );
+        // 连续多空格：`split_whitespace` 会压成一个
+        assert_eq!(
+            parse("!echo a  b"),
+            Action::Request(Request::RunShell {
+                command: "echo a  b".into()
+            }),
+            "连续多空格不得被压"
+        );
+        // `\t` 与换行：整段交绘 `sh` 当脚本执行，不拆条、不压平
+        assert_eq!(
+            parse("!printf 'a\tb'\n echo done"),
+            Action::Request(Request::RunShell {
+                command: "printf 'a\tb'\n echo done".into()
+            }),
+            "tab 与换行均须原样保留"
+        );
     }
 
     #[test]

@@ -1098,6 +1098,61 @@ pub async fn run(
                 lines.append(&mut final_plan_lines);
             }
 
+            // `! command`：**不经过模型**、不起回合，直接在本机 shell 跑一条命令。
+            // 输出既进 transcript（用户看）也进会话（下一回合模型看）。
+            Request::RunShell { command } => {
+                // 先告诉 UI「本条请求开始执行」：它在回合中排队时，在飞位已被本回合自己的
+                // 出站消息清掉 ⇒ 不重亮它，Esc 就取消不了下面这段可能跑满 300s 的命令。
+                send_or_flush(
+                    &out_tx,
+                    Outbound::RequestStarted,
+                    &mut debug,
+                    &stats,
+                    run_rounds,
+                )
+                .await?;
+                // 取消**只由工具自己**推动：`Abort` 到达时把它投进工具挂着的本地边界源，
+                // 工具随之走「杀整个进程组」那条收场序列。若改为 drop future，只剩
+                // `kill_on_drop`，它只杀直接子进程 ⇒ 孙进程成孤儿。
+                let local = Arc::new(QueueBoundarySource::new());
+                let tool = ys_tools_basic::BashTool::new(config.cwd.clone());
+                let ctx = run_shell_tool_context(local.as_ref(), &config.cwd);
+                let call = async {
+                    use ys_tool::Tool as _;
+                    tool.call(serde_json::json!({ "command": command }), ctx)
+                        .await
+                };
+
+                let body = match run_shell_wait(call, &mut boundary_rx, local.as_ref()).await {
+                    Ok(result) => {
+                        if result.content.trim().is_empty() {
+                            lines.push("(no output)".to_string());
+                        } else {
+                            lines.push(result.content.clone());
+                        }
+                        shell_harness_text(&command, &result.content)
+                    }
+                    Err(e) if is_user_abort(&e) => {
+                        lines.push(format!("已取消：! {command}"));
+                        format!("! {command}\n\n（命令被取消，无输出）")
+                    }
+                    Err(e) => {
+                        let text = run_shell_error_text(&e);
+                        lines.push(text.clone());
+                        shell_harness_text(&command, &text)
+                    }
+                };
+
+                let message = Message {
+                    role: Role::Harness,
+                    content: vec![ContentBlock::Text { text: body }],
+                };
+                if let Err(e) = wiring.append_message(message).await {
+                    // 命令已经跑完，会话写失败不该让整个 app 循环挂掉。
+                    lines.push(format!("会话追加失败：{e}"));
+                }
+            }
+
             // 设在 `Request::Prompt` **之后**（`match` 臂的顺序无关语义，这里只为读起来
             // 顺着"发话 → 配置"：用户先说话，说的话后来才对目标生效）：`SetGoal` 只改
             // app 侧的目标状态，不产生任何 `Message`，也不起回合（见下）。
@@ -1672,6 +1727,83 @@ async fn cancel_on_abort<F: std::future::Future>(
             },
         }
     }
+}
+
+/// `! command` 的工具预算。
+///
+/// 取 `RunLimits.bash_timeout` 的**缺省兜底值** —— 本分支拿不到 `RunLimits`，
+/// 故不能跟着配置走。当前 `resolve_limits` 未设置 `bash_timeout` ⇒ 两边生效值
+/// 都是 300s；一旦给 `bash_timeout` 接上配置，本值会与模型侧**分岔**，改时两处一起改。
+const RUN_SHELL_TOOL_BUDGET: Duration = Duration::from_secs(300);
+
+/// 工具因**用户中止**收场时返回的消息（措辞由 `BashTool` 给出）。
+const ABORTED_BY_USER: &str = "aborted by user";
+
+/// `! command` 的工具上下文：挂**本地边界源**（取消让工具自己收场）与 [`RUN_SHELL_TOOL_BUDGET`]。
+///
+/// 未挂 `backgrounds` ⇒ 预算到点时工具走「杀进程组 + 报 Timeout」原路径，
+/// 不会把命令转成后台（那条路要求已挂后台能力）。
+fn run_shell_tool_context<'a>(
+    local: &'a dyn ys_protocol::BoundarySource,
+    cwd: &Path,
+) -> ys_tool::ToolContext<'a> {
+    ys_tool::ToolContext::new(Some(local), cwd.to_path_buf(), cwd.to_path_buf())
+        .with_tool_budget(RUN_SHELL_TOOL_BUDGET)
+}
+
+/// 等 `! command` 的工具调用收场：`Abort` ⇒ 投进工具的本地边界源并**继续等**工具自己终止。
+///
+/// 与 [`cancel_on_abort`] 的差别只在 `Abort` 这一支：那里 drop future（只触发
+/// `kill_on_drop`，覆盖不到孙进程），这里让工具自己感知中止并清理整个进程组。
+/// 其余边界消息的语义与 [`cancel_on_abort`] 逐一相同（命令不是回合，丢弃不改变语义）。
+async fn run_shell_wait<F: std::future::Future>(
+    fut: F,
+    boundary_rx: &mut mpsc::Receiver<Boundary>,
+    local: &QueueBoundarySource,
+) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        tokio::select! {
+            out = &mut fut => return out,
+            msg = boundary_rx.recv() => match msg {
+                Some(Boundary::Abort) => local.push(Boundary::Abort),
+                Some(Boundary::Deferred { .. }) => {
+                    // 不该到这里（后台任务只活在回合内，本函数只在命令期间等待）。
+                    debug_assert!(
+                        false,
+                        "Deferred 在命令期间到达 = 后台任务的存活期跨过了回合边界"
+                    );
+                }
+                Some(Boundary::Steer(_)) | Some(Boundary::Compact) => {}
+                None => return fut.await,
+            },
+        }
+    }
+}
+
+/// 工具返回的错误是否就是「用户中止」——以**工具实际返回值**为准。
+fn is_user_abort(e: &ys_tool::ToolError) -> bool {
+    matches!(e, ys_tool::ToolError::Execution(msg) if msg == ABORTED_BY_USER)
+}
+
+/// 失败措辞分档：`ToolError` 的英文枚举前缀不进用户与模型可见的文案。
+///
+/// 「被杀/超时」与「命令自己返回非零」必须不同措辞（同 `render_completion` 的规矩）。
+fn run_shell_error_text(e: &ys_tool::ToolError) -> String {
+    match e {
+        ys_tool::ToolError::Timeout(msg) => format!("工具超时（命令可能仍在跑）：{msg}"),
+        ys_tool::ToolError::InvalidInput(msg) => format!("命令参数无效：{msg}"),
+        ys_tool::ToolError::PermissionDenied(msg) => format!("权限不足：{msg}"),
+        // `Execution` 覆盖「工作区不存在」「等待失败」等多种成因；`ToolError` 非穷尽。
+        _ => format!("命令未能执行：{e}"),
+    }
+}
+
+/// `! command` 进会话的正文：首行命令原文、空行、输出 —— 让模型知道这段输出**为什么**在。
+///
+/// 空输出也保留空行分段：塌成一行就看不出「命令跑过但没输出」。
+fn shell_harness_text(command: &str, output: &str) -> String {
+    format!("{command}\n\n{output}")
 }
 
 /// 达成时的清单快照（R1 的缓解，设计 §7.2）。
@@ -9403,5 +9535,369 @@ mod tests {
             "放行后本回合必须以 `RunFinished` 收场"
         );
         shutdown(h).await;
+    }
+
+    // ─────────────────────────── `! command`（RunShell） ───────────────────────────
+
+    /// `! command` 进会话的正文形状：首行命令原文、空行、输出。
+    ///
+    /// 变异：去掉那对换行（改成 `{command}\n{output}`）⇒ 第二、三条断言变红。
+    #[test]
+    fn shell_harness_text_keeps_command_and_blank_line() {
+        let text = shell_harness_text("ls", "a\nb");
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("ls"), "首行必须是命令原文：{text:?}");
+        assert_eq!(lines.next(), Some(""), "命令与输出之间必须空行：{text:?}");
+        assert!(
+            text.ends_with("a\nb"),
+            "输出必须原样出现在空行之后：{text:?}"
+        );
+    }
+
+    /// 空输出也不得塌成一行 —— 模型要能看出「命令跑过但没输出」。
+    ///
+    /// 变异：空输出时返回 `command` 本身 ⇒ 本用例变红。
+    #[test]
+    fn shell_harness_text_keeps_blank_line_for_empty_output() {
+        let text = shell_harness_text("ls", "");
+        assert_eq!(text, "ls\n\n", "空输出必须保留分隔空行：{text:?}");
+    }
+
+    /// `! command` 真能通过 `BashTool` 执行 —— 「复用既有执行器」这条路的证明。
+    ///
+    /// 与生产分支同规：挂本地边界源与预算（构造点见 [`run_shell_tool_context`]）。
+    #[tokio::test]
+    async fn bash_tool_runs_shell_command_in_workspace() {
+        let tmp = TempDir::new("run_shell");
+        let boundary = QueueBoundarySource::new();
+        let tool = ys_tools_basic::BashTool::new(tmp.0.clone());
+        let ctx = run_shell_tool_context(&boundary, &tmp.0);
+        use ys_tool::Tool as _;
+        let result = tool
+            .call(serde_json::json!({ "command": "echo hi" }), ctx)
+            .await
+            .unwrap();
+        assert!(
+            result.content.contains("hi"),
+            "输出应含 hi：{:?}",
+            result.content
+        );
+    }
+
+    /// 生产分支的上下文必须挂上**预算**与**边界源** —— 两者各挡一种失败：
+    /// 预算挡「不取消但命令卡住」，边界源让取消能走到「杀整个进程组」。
+    ///
+    /// 变异：`run_shell_tool_context` 去掉 `.with_tool_budget(..)` ⇒ 本用例变红。
+    #[test]
+    fn run_shell_tool_context_mounts_budget_and_boundary() {
+        let boundary = QueueBoundarySource::new();
+        let ctx = run_shell_tool_context(&boundary, Path::new("."));
+        assert_eq!(
+            ctx.tool_budget,
+            Some(Duration::from_secs(300)),
+            "预算须与模型侧 `bash_timeout` 缺省 300s 同源"
+        );
+        assert!(
+            ctx.boundary.is_some(),
+            "必须挂本地边界源，否则取消只能靠 drop future（孙进程成孤儿）"
+        );
+    }
+
+    /// 端到端：`RunShell` 不起回合，出站有输出，会话末尾多一条 `Role::Harness`。
+    ///
+    /// 模型**没有**预写响应：本分支若意外起回合，`MockModel` 会 panic。
+    ///
+    /// 变异：注释掉 `wiring.append_message(..)` ⇒ 会话断言变红。
+    #[tokio::test]
+    async fn run_shell_executes_without_a_turn() {
+        let model = MockModel::new("mock");
+        let mut h = spawn_app_loop(Box::new(model), true, Vec::new()).await;
+
+        h.requests
+            .send(Request::RunShell {
+                command: "echo hi".into(),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let _ = take_view(&mut msgs);
+
+        assert!(
+            events_of(&msgs).is_empty(),
+            "RunShell 不得产生任何回合事件（尤其是 RoundStarted）：{msgs:?}"
+        );
+        let out = output_text(&msgs);
+        assert!(out.contains("hi"), "出站输出应含命令结果：{out:?}");
+
+        let text = last_session_text(&h);
+        assert!(
+            text.starts_with("echo hi\n\n"),
+            "首行应是命令原文：{text:?}"
+        );
+        assert!(text.contains("hi"), "会话消息应含命令输出：{text:?}");
+    }
+
+    /// `RequestStarted` 必须在**命令输出之前**出现在出站流里：它让 UI 在命令执行期间
+    /// 处于在飞态，Esc 才取消得了可能跑满 300s 的命令。
+    ///
+    /// 变异：删掉 `RunShell` 臂开头那次 `send_or_flush(Outbound::RequestStarted)` ⇒ 本用例变红。
+    #[tokio::test]
+    async fn run_shell_emits_request_started_before_output() {
+        let model = MockModel::new("mock");
+        let mut h = spawn_app_loop(Box::new(model), true, Vec::new()).await;
+
+        h.requests
+            .send(Request::RunShell {
+                command: "echo hi".into(),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let _ = take_view(&mut msgs);
+
+        let started = msgs
+            .iter()
+            .position(|m| matches!(m, Outbound::RequestStarted))
+            .unwrap_or_else(|| panic!("RunShell 必须先发 RequestStarted：{msgs:?}"));
+        let output = msgs
+            .iter()
+            .position(|m| matches!(m, Outbound::Output(_)))
+            .unwrap_or_else(|| panic!("RunShell 仍须发输出：{msgs:?}"));
+        assert!(
+            started < output,
+            "RequestStarted 必须在输出之前（先亮在飞位、再跑命令）：started={started} output={output} {msgs:?}"
+        );
+    }
+
+    /// 非零退出：`BashTool` 把它包成 `Ok(is_error: true)`，正文末行是退码行。
+    ///
+    /// 这类「命令自己失败」必须与「工具故障」（`Err` ⇒ `run_shell_error_text`）措辞区分：
+    /// 模型会把前者误报成「工具挂了」（同 `render_completion` 的规矩）。
+    ///
+    /// 变异：把 `Err(e) if is_user_abort(&e)` 的守卫去掉 ⇒ 本用例仍绿（退码不走 `Err`），
+    /// 但把 `Ok` 臂的 `result.content` 换成固定文案 ⇒ 退码行进不了会话 ⇒ 本用例红。
+    #[tokio::test]
+    async fn run_shell_nonzero_exit_still_records_output() {
+        let model = MockModel::new("mock");
+        let mut h = spawn_app_loop(Box::new(model), true, Vec::new()).await;
+
+        h.requests
+            .send(Request::RunShell {
+                command: "sh -c 'exit 3'".into(),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let _ = take_view(&mut msgs);
+
+        let out = output_text(&msgs);
+        assert!(
+            out.contains("Command exited with code 3"),
+            "非零退出应给出退码行：{out:?}"
+        );
+        let text = last_session_text(&h);
+        assert!(
+            text.contains("Command exited with code 3"),
+            "会话消息也应含退码行（模型才能知道命令失败）：{text:?}"
+        );
+    }
+
+    /// 空输出也必须**发一条** `Output`（内容就是 `(no output)`）—— 否则用户敲完 `!true`
+    /// 屏幕上什么都不动，看不出命令跑过。
+    ///
+    /// 变异：删掉 `lines.push("(no output)")` ⇒ 本用例变红。
+    #[tokio::test]
+    async fn run_shell_empty_output_still_emits_output() {
+        let model = MockModel::new("mock");
+        let mut h = spawn_app_loop(Box::new(model), true, Vec::new()).await;
+
+        h.requests
+            .send(Request::RunShell {
+                command: "true".into(),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let _ = take_view(&mut msgs);
+
+        let out = output_text(&msgs);
+        assert!(
+            out.contains("(no output)"),
+            "空输出仍须发一条 Output：{out:?}"
+        );
+        let text = last_session_text(&h);
+        assert_eq!(
+            text, "true\n\n",
+            "会话消息应保留空输出分段（命令跑过但没输出）：{text:?}"
+        );
+    }
+
+    /// Esc 取消 `! command`：出站给出「已取消」，会话里**照样**留一条记录，
+    /// 且**孙进程不得残留**（取消要走「杀整个进程组」那条路）。
+    ///
+    /// 命令先报出孙进程 pid 再挂住，让测试能按 pid 判活 —— 只看文案的话，
+    /// 「孤儿进程」这个 bug 修与不修逐字相同。
+    ///
+    /// 变异：把 `run_shell_tool_context` 的边界源改回 `None`（取消只 drop future）
+    /// ⇒ 孙进程活过取证窗口 ⇒ 孤儿断言变红。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_abort_cancels_and_still_records_a_message() {
+        let model = MockModel::new("mock");
+        let mut h = spawn_app_loop(Box::new(model), true, Vec::new()).await;
+
+        let pid_file = h.temp_path("grandchild.pid");
+        let secs = 30;
+        let marker = format!("sleep {secs}");
+        // panic 路径也不留孤儿
+        let _guard = OrphanGuard::new(&pid_file, &marker);
+
+        h.requests
+            .send(Request::RunShell {
+                command: format!("sleep {secs} & echo $! > '{}'; wait", pid_file.display()),
+            })
+            .await
+            .unwrap();
+
+        // 等命令真的起来（pid 落盘）再按 Esc —— 否则可能取消在一个还没 fork 的 shell 上
+        let pid = read_pid_file(&pid_file).await;
+        h.boundaries.send(Boundary::Abort).await.unwrap();
+
+        let mut msgs = collect_until_view(&mut h).await;
+        let _ = take_view(&mut msgs);
+
+        let out = output_text(&msgs);
+        assert!(out.contains("已取消"), "应给出取消文案：{out:?}");
+
+        let text = last_session_text(&h);
+        assert!(text.contains("取消"), "正文应说明命令被取消：{text:?}");
+
+        // 取证窗口取 2s：工具走的是「杀进程组」而非 `kill_on_drop`，正常应秒级消失。
+        // 没消失则先 `kill -9` 清场（不留垃圾进程）再断言失败。
+        let gone = wait_pid_gone(pid, &marker, Duration::from_secs(2)).await;
+        if !gone {
+            kill_if_alive(pid, &marker);
+            panic!("取消后孙进程（pid {pid}）仍存活 ⇒ 取消没走到「杀整个进程组」");
+        }
+    }
+
+    /// 按 pid 判活：`None` = `ps` 调用失败（**不可**当成已死）。
+    #[cfg(unix)]
+    fn pid_alive(pid: u32, marker: &str) -> Option<bool> {
+        let out = std::process::Command::new("ps")
+            .arg("-p")
+            .arg(pid.to_string())
+            .arg("-o")
+            .arg("stat=,command=")
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(line) = text.lines().find(|line| !line.trim().is_empty()) else {
+            return Some(false);
+        };
+        let (stat, command) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if stat.contains('Z') {
+            return Some(false);
+        }
+        Some(command.contains(marker))
+    }
+
+    /// 只在按标记确认过身份时才 `kill -9`（不误伤 pid 已复用的无关进程）。
+    #[cfg(unix)]
+    fn kill_if_alive(pid: u32, marker: &str) {
+        if pid_alive(pid, marker) != Some(true) {
+            return;
+        }
+        let _ = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status();
+    }
+
+    /// 轮询等进程消失（僵尸算消失：`ps` 的 `Z` 已在 [`pid_alive`] 里归零）。
+    #[cfg(unix)]
+    async fn wait_pid_gone(pid: u32, marker: &str, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        loop {
+            match pid_alive(pid, marker) {
+                Some(false) => return true,
+                Some(true) => {}
+                None => return false,
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// 等 pid 文件出现并读出 pid（上限 3s）。
+    #[cfg(unix)]
+    async fn read_pid_file(path: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(text) = tokio::fs::read_to_string(path).await
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "孙进程 pid 文件始终没出现：{}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// 测试结束（含 panic）时清掉残留孙进程。
+    #[cfg(unix)]
+    struct OrphanGuard {
+        pid_file: PathBuf,
+        marker: String,
+    }
+
+    #[cfg(unix)]
+    impl OrphanGuard {
+        fn new(pid_file: &Path, marker: &str) -> Self {
+            Self {
+                pid_file: pid_file.to_path_buf(),
+                marker: marker.to_string(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for OrphanGuard {
+        fn drop(&mut self) {
+            // panic 展开时不能再 await ⇒ 同步清理
+            let Ok(text) = std::fs::read_to_string(&self.pid_file) else {
+                return;
+            };
+            let Ok(pid) = text.trim().parse::<u32>() else {
+                return;
+            };
+            kill_if_alive(pid, &self.marker);
+        }
+    }
+
+    /// 会话文件末尾那条消息的正文，并断言它是 `Role::Harness`。
+    fn last_session_text(h: &Harness) -> String {
+        let path = h.session_path.get().expect("持久 harness 应有会话文件");
+        let content = std::fs::read_to_string(&path).unwrap();
+        let last = content
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .expect("会话文件应有内容");
+        let msg: Message = serde_json::from_str(last).unwrap();
+        assert_eq!(
+            msg.role,
+            Role::Harness,
+            "末尾消息必须是 harness 输入：{msg:?}"
+        );
+        match msg.content.first() {
+            Some(ContentBlock::Text { text }) => text.clone(),
+            other => panic!("应为文本块，得到 {other:?}"),
+        }
     }
 }

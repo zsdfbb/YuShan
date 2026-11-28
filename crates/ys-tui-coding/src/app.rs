@@ -273,8 +273,11 @@ impl App {
 
     /// 处理一条 app → UI 的出站消息。
     pub fn apply_outbound(&mut self, out: Outbound<CodingView>) {
-        // 任何出站消息都意味着「在飞的那条请求已经收场」（见 `command_in_flight`）。
-        self.command_in_flight = false;
+        // 任何出站消息都意味着「在飞的那条请求已经收场」（见 `command_in_flight`）——
+        // 除了 `RequestStarted`，它说的正好相反：请求**此刻**才开始执行。
+        if !matches!(&out, Outbound::RequestStarted) {
+            self.command_in_flight = false;
+        }
         match out {
             Outbound::Event(env) => self.apply_event(env),
             Outbound::View(view) => self.view = view,
@@ -284,6 +287,9 @@ impl App {
                 // 内容追加在**尾部** ⇒ 脱离底部时视窗原地不动（只置提示位）。
                 self.note_appended_below();
             }
+            // 请求真正开跑 —— 排队期间在飞位已被回合自己的出站消息清掉，这里重亮它，
+            // 否则 Esc 取消不了这条可能跑满 300s 的命令。
+            Outbound::RequestStarted => self.command_in_flight = true,
             Outbound::Quit => self.should_quit = true,
             // 会话列表（`/resume` 无参的响应）。**空列表不弹空浮层**，只提示（I4）——
             // 与启动期 `resolve_resume` 的空列表分支对齐。
@@ -3046,5 +3052,17 @@ mod tests {
             a.command_in_flight,
             "压缩请求没有独立的在飞态，Esc 靠它取消"
         );
+    }
+
+    /// `!cmd` 有进程等待（可能跑很久）⇒ 必须计入在飞态。
+    ///
+    /// 变异：把 `RunShell` 加进排除集 ⇒ 本用例变红。
+    #[test]
+    fn test_note_request_sent_run_shell_marks_in_flight() {
+        let mut a = app();
+        a.note_request_sent(&Request::RunShell {
+            command: "ls".into(),
+        });
+        assert!(a.command_in_flight, "shell 命令必须能被 Esc 取消");
     }
 }

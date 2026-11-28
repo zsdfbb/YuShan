@@ -896,6 +896,15 @@ fn dispatch(
     match action {
         Action::None => {}
         Action::Request(req) => {
+            // `!cmd` 是**直执行**：不产生回合，但真执行要等 app 侧拿到请求才发生。
+            // 当场回显一行，让用户看到已受理。
+            if let Request::RunShell { command } = &req {
+                app.transcript
+                    .push(crate::transcript::TranscriptLine::System(format!(
+                        "! {command}"
+                    )));
+                app.follow = true;
+            }
             // **回合进行中的普通消息 ⇒ steering 插话**（不排到下一回合）。
             //
             // 通路两端本来就是齐的：`BasicLoop` 在**轮边界**取 `Boundary::Steer(msg)` 后
@@ -965,6 +974,15 @@ fn dispatch(
                 app.transcript
                     .push(crate::transcript::TranscriptLine::System(
                         "已请求清空，将在本回合结束后执行…".into(),
+                    ));
+                app.follow = true;
+            }
+            // 同上：`RunShell` 不走 steering（那是给 `Prompt` 的），回合中投出只会排队，
+            // 故当场说明它何时执行。
+            if matches!(req, Request::RunShell { .. }) && app.is_turning {
+                app.transcript
+                    .push(crate::transcript::TranscriptLine::System(
+                        "已排队：本回合结束后执行该 shell 命令…".into(),
                     ));
                 app.follow = true;
             }
@@ -1473,6 +1491,47 @@ mod tests {
         assert!(a.input.text.is_empty(), "收场后的 Esc 回到清空输入");
     }
 
+    /// **排队路径的 Esc 取消**：`!cmd` 在回合中投出后会排队很久，期间的回合事件经由
+    /// `apply_outbound` 把在飞位清掉 ⇒ 它真正开跑时必须靠 `Outbound::RequestStarted`
+    /// 重亮，否则 Esc 退回 idle 语义、取消不了一条可能跑满 300s 的命令。
+    ///
+    /// 变异：把 `apply_outbound` 的例外去掉（恢复无条件清位）⇒ 第二个断言变红。
+    #[test]
+    fn test_request_started_restores_command_in_flight() {
+        let ch = channels();
+        let mut a = app();
+        a.note_request_sent(&Request::RunShell {
+            command: "sleep 300".into(),
+        });
+        assert!(a.command_in_flight);
+
+        // 排队期间：回合自己的出站消息到达 ⇒ 在飞位被清（既有语义，不改）。
+        a.apply_outbound(Outbound::View(CodingView::for_test()));
+        assert!(!a.command_in_flight, "回合出站消息仍会清在飞位");
+
+        // 命令真正开跑 ⇒ 重新点亮。
+        a.apply_outbound(Outbound::RequestStarted);
+        assert!(
+            a.command_in_flight,
+            "RequestStarted 必须重亮在飞位，否则排队过的 `!cmd` 无法取消"
+        );
+        assert!(!a.is_turning, "RequestStarted 不得把 UI 推进回合态");
+        assert!(
+            a.transcript.is_empty(),
+            "RequestStarted 是控制信号，不得产生 transcript 行：{:?}",
+            a.transcript
+        );
+
+        a.input.insert_str("草稿");
+        handle_key(press(KeyCode::Esc), &mut a, &ch.req_tx, &ch.bnd_tx, 120, 40);
+        assert_eq!(
+            ch.next_boundary(),
+            Some(Boundary::Abort),
+            "排队后开始执行的命令必须能被 Esc 取消"
+        );
+        assert_eq!(a.input.text, "草稿", "取消命令不该清掉用户新敲的字");
+    }
+
     /// **回合中提交普通消息 ⇒ 走 `Boundary::Steer`，不走 `Request::Prompt`**。
     ///
     /// 承重的三点：
@@ -1705,6 +1764,78 @@ mod tests {
             a.transcript
         );
         assert!(!a.is_turning, "命令不是回合");
+    }
+
+    /// `!cmd` 空闲提交：**当场回显一行 + 投 `RunShell` + 进在飞态**，但不产生回合。
+    ///
+    /// 变异：删掉 `dispatch` 里的 `RunShell` 回显段 ⇒ 断言 2 变红。
+    #[test]
+    fn test_dispatch_run_shell_sends_request_and_echoes() {
+        let ch = channels();
+        let mut a = app();
+
+        dispatch(
+            &mut a,
+            &ch.req_tx,
+            &ch.bnd_tx,
+            Action::Request(Request::RunShell {
+                command: "echo hi".into(),
+            }),
+        );
+
+        assert_eq!(
+            ch.next_request().expect("必须投出 RunShell"),
+            Request::RunShell {
+                command: "echo hi".into()
+            }
+        );
+        assert!(
+            a.transcript
+                .iter()
+                .any(|l| matches!(l, TranscriptLine::System(s) if s.contains("! echo hi"))),
+            "必须当场回显已受理：{:?}",
+            a.transcript
+        );
+        assert!(a.command_in_flight, "shell 等待有在飞阶段，Esc 靠它取消");
+        assert!(!a.is_turning, "`!cmd` 不产生回合");
+    }
+
+    /// **回合中 `!cmd` ⇒ 排队（等本回合结束执行），并当场说明**。
+    ///
+    /// 变异：删掉 `is_turning` 分支的排队提示 ⇒ 断言 1 变红。
+    #[test]
+    fn test_dispatch_run_shell_while_turning_queues() {
+        let ch = channels();
+        let mut a = app();
+        a.is_turning = true;
+
+        dispatch(
+            &mut a,
+            &ch.req_tx,
+            &ch.bnd_tx,
+            Action::Request(Request::RunShell {
+                command: "echo hi".into(),
+            }),
+        );
+
+        assert!(
+            a.transcript
+                .iter()
+                .any(|l| matches!(l, TranscriptLine::System(s) if s.contains("已排队"))),
+            "回合中必须说明何时执行：{:?}",
+            a.transcript
+        );
+        assert_eq!(
+            ch.next_request().expect("仍要投出请求，等回合之间消费"),
+            Request::RunShell {
+                command: "echo hi".into()
+            }
+        );
+        assert!(
+            ch.next_boundary().is_none(),
+            "`!cmd` 不得走 steering 或轮边界"
+        );
+        assert!(a.is_turning, "回合状态不被 shell 命令打断");
     }
 
     /// `/goal clear` 是**双信道**动作：边界（回合内立刻收尾）+ 请求（回合之间清目标）。

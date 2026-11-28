@@ -818,6 +818,13 @@ flowchart TB
     ACT -->|Quit| Q["退出 UI（drop 发送端）"]
 ```
 
+**`! <cmd>` 走同一条 `Request` 路**：它不是斜杠命令（不进 `COMMANDS` 表 ⇒ `/help` 与 `/` 补全都不列它），
+整行解析为 `Request::RunShell`；app 在 `config.cwd` 用 `ys_tools_basic::BashTool` 跑本机 `sh -c`，
+**不经过模型、不起回合**，输出进 transcript 并以 `Role::Harness` 进下一回合上下文；命令**开始执行**时
+app 先发 `Outbound::RequestStarted`，TUI 据此点亮在飞位（`command_in_flight`）—— 回合中排队的
+`!cmd` 因此也能被 Esc 取消。
+细节见 `docs/design-final/coding-agent-tui.md` §6。
+
 | 命令 | TUI 做什么 | 发给 app |
 |---|---|---|
 | `/help [command]` | 本地打印命令表（有参只给该条） | — |

@@ -14,6 +14,12 @@ use crate::{Envelope, SessionSummary};
 pub enum Request {
     /// agent 的输入（一条用户消息）。
     Prompt(Message),
+    /// 在**工作区**里用 `sh -c` 直接执行 `command`：不经过模型、不产生回合。
+    ///
+    /// 不复用 [`Request::Prompt`] 是因为后者**起回合**（调用模型），而本请求恰恰
+    /// 要求不调用模型。输出由 app 侧落成 `Role::Harness` 会话消息（进下一回合的
+    /// 上下文）并追加一条 [`Outbound::Output`]（进 transcript）。
+    RunShell { command: String },
     /// 切换当前模型。
     ///
     /// `provider` 是该模型条目的**归属**：`/model` 浮层选中时由 UI 带上、`/model
@@ -167,6 +173,12 @@ pub enum Outbound<V> {
     /// 出站顺序与 [`Outbound::SessionResumed`] 同规：**先于** `Output`，否则清屏会把
     /// 它后面那条「旧会话保留在 …」一并吃掉。
     SessionCleared,
+    /// 一条需要 UI 在飞位的请求**开始执行**。
+    ///
+    /// `command_in_flight` 会被任意出站消息清除（`App::apply_outbound`），而 `!cmd`
+    /// 可能在回合中排队很久 ⇒ 真正开跑时在飞位已丢，Esc 取消不了。本信号在被消费的
+    /// 那一刻重新置位，使取消语义在排队路径上与空闲路径一致。
+    RequestStarted,
     /// 退出。
     Quit,
 }
@@ -529,6 +541,19 @@ mod tests {
         );
     }
 
+    /// `RequestStarted` 是无载荷单元变体（线格式为裸字符串）。
+    ///
+    /// 变异：给它加上载荷（改成结构变体）⇒ 线格式断言变红。
+    #[test]
+    fn test_outbound_request_started_roundtrip() {
+        assert_roundtrip(&Outbound::<TestView>::RequestStarted);
+        assert_eq!(
+            serde_json::to_value(Outbound::<TestView>::RequestStarted).unwrap(),
+            json!("RequestStarted"),
+            "RequestStarted 线格式变化"
+        );
+    }
+
     /// 既有的 `Outbound` **线格式**（外部标签 + 单元变体裸串 + 新类型变体载荷）。
     ///
     /// roundtrip 只保证 ser/de **自洽**：对**对称改动**（给 `Outbound` 整体加
@@ -574,6 +599,38 @@ mod tests {
             inner["thinking_visible"],
             json!(true),
             "thinking_visible 线格式变化：{v}"
+        );
+    }
+
+    #[test]
+    fn request_run_shell_serde_roundtrip() {
+        assert_roundtrip(&Request::RunShell {
+            command: "git status".into(),
+        });
+    }
+
+    /// 钉住线格式的**变体名与字段名**：跨进程 / 跨日志的兼容全靠这两个名字。
+    #[test]
+    fn request_run_shell_json_shape() {
+        assert_eq!(
+            serde_json::to_string(&Request::RunShell {
+                command: "git status".into(),
+            })
+            .unwrap(),
+            r#"{"RunShell":{"command":"git status"}}"#
+        );
+    }
+
+    /// 纯追加变体不得扰动既有线格式（下面两串由实际输出抄录）。
+    #[test]
+    fn existing_variants_unchanged() {
+        assert_eq!(
+            serde_json::to_string(&Request::SetThinking { visible: true }).unwrap(),
+            r#"{"SetThinking":{"visible":true}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::Logout).unwrap(),
+            r#""Logout""#
         );
     }
 

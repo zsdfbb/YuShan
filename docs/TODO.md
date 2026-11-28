@@ -102,49 +102,23 @@ ADR-0022（accepted）`:132-133` 同文）。
 > 触发条件（写成 ADR 的是开关那一维，这一维没写）：出现「同一会话里主轮要低档、压缩/摘要要高档」的真实需求。
 > 没有该需求前，多接一层只会让三处调用面各自分叉。
 
-## B. ADR 已 accepted，但代码零落地
+## B. ADR 已 accepted，代码零落地
+
+**2026-11-28 校准：本组唯一的行（Follow-up）已落地，本组现为空。**
 
 | 项 | ADR（accepted） | 全仓源码证据 | 计划 |
 |---|---|---|---|
-| **Follow-up（追问）** | ADR-0014（`0014-...md:11`，2026-09-15） | grep `follow_up` / `FollowUp` = **0**；`DeliveryTarget` 也是 **0**（ADR-0047 的协议格**并未**落地） | `docs/design-plans/2026-09-15-follow-up.md`；协议见 `docs/adr/0047` |
+| ~~**Follow-up（追问）**~~ | ADR-0014 | ✅ **已实现**（2026-11-06）：`FollowUp` 枚举 + `advance` 在回合结束时顺序再跑一个回合 | as-built 见 `docs/design-final/todo.md`、`docs/arch/cross-turn-advance/design.md` |
 
-**Follow-up 的根因（已查明）**：「排到下一回合」这一路**不是缺实现，是缺协议格**——
-ADR-0013 删掉了旧 `Inbox` 的 `follow_up` 路（`docs/adr/0013-cancel-token-removal-boundary-source.md:37`），
-而 `Boundary` 枚举今天只有 `Steer` / `Deferred` / `Compact` / `Abort`（`crates/ys-protocol/src/boundary.rs:12`）。
-ADR-0013 发生在 coding-agent TUI 落地**之前** ⇒ 产品需要该语义时协议已被收敛掉。
-详见 `docs/arch/input-delivery-latency/context.md`。
+**为什么当初会认为它缺**：ADR-0013 删掉了旧 `Inbox` 的 `follow_up` 路，
+而 `Boundary` 至今仍是四格（`crates/ys-protocol/src/boundary.rs:12`）—— 于是看起来「无处可去」。
+**实际解法绕过了 `Boundary`**：`advance` 在**回合结束的那一刻**（不在回合中间）问一句
+「要不要再来一轮」，要就顺序调下一个回合。不需要协议新格，也不需要跨回合输入队列。
 
-**仍然成立的那一半**（回合中插话已不属此列）：`8a08bd6` 接上了 `Steer` 生产者，
-`drain_boundary(ctx)` 让「轮边界总是存在」成为真不变量（ADR-0049）。但 `Boundary` 仍无「下一回合」一格
-（`crates/ys-protocol/src/boundary.rs:12` 仍是四格），app 侧也无**跨回合的输入队列** ⇒
-系统发起的 follow-up 无处可去。
-
-> ⚠️ **ADR-0055 的等待链已拆（ADR-0065，2026-11-01）**：子 agent 结果现在走与 `bash_bg` 同构的通道
-> （`PendingResults`（`apps/coding-agent/src/subagent.rs:268`）投递表 + `Wake::SubagentReturned`）
-> ⇒ **结果回来时自动起一个新回合**交给模型（`apps/coding-agent/src/app_loop.rs:413`）。
->
-> ❗ **但这不是「系统推一回合」那一格**：`PendingResults` 是**进程级投递表 + `Notify` 唤醒**，
-> 不是 `Boundary` 变体；`take_pending` 的唯一入口仍是 `Request::Prompt`，
-> 自动起回合只是把「用户下次敲字」提前成了 harness 自己发起。
-> ⇒ 本条缺的「协议格 + 队列」**两个都仍是真的**，且**没有**现成通路可沿用 ——
-> 这使下一条的答案变成一个具体的结构问题：把「推进」放进 `Boundary`（跨回合有序队列）
-> 还是再造一张表（如 `PendingResults`）。as-built 见 `docs/design-final/subagent-async.md`。
-
-**根因的解法已定（ADR-0047）**：投递去向做成协议一等公民（`DeliveryTarget` / `Delivery`，
-`ys-protocol` 新文件），队列住在 **app 侧**（`app_loop`）**跨回合存活** ⇒ 既是「绝不丢失」的保证，
-也是 follow-up 缺的**协议格**（`Delivery{origin: System}`）。
-⚠️ 但 **ADR-0047 自己标的是 `accepted (partial)`**，代码里 `DeliveryTarget` / `Delivery`
-**零命中**（`adapters/tools-basic/src/background.rs` 的 `Delivery` 是同名私有枚举，与协议无关）。
-⇒ 本条应读作「**协议仍缺，G1 / G3 / G5 / G6 未做**」，不是「协议已备」。
-
-设计与变更清单：`docs/arch/input-delivery-latency/design.md` §6。
-
-> **外部参考**：`docs/arch/superagent-reference/design.md` §4 —— 本条**就是**那个参考的
-> 核心结论：缺的不是「投递通道」而是「**系统推一回合**」那一格。原有的判断
-> （宜照 ADR-0051 `Boundary::Deferred` 的形状做）只对「结果回到会话」成立，
-> 对「工作还没完、再推一次」不成立 —— 后者需要一格与 `Deferred` 语义不同的东西：
-> `Deferred` 是「产出物到达」，而这一格的语义是「推进」。
-> 设计要点（约束而非方案）见该文 §4.3，不得绕过 `Abort` 那一条尤要注意。
+> ✅ **两条遗留断言已核销**（2026-11-28）：
+> - 「`Boundary` 仍无下一回合格」—— **事实仍真，但已不是缺口**：推进不走 `Boundary`。
+> - 「ADR-0047 的 `DeliveryTarget` / `Delivery` 零命中」—— **仍零命中**（2026-11-28 重核），
+>   但它是**另一个**需求（回合中的输入去向），不是 follow-up 的前置。
 
 ## B补. 有意不做 —— 已有触发条件，不进本清单
 
@@ -175,7 +149,7 @@ ADR-0013 发生在 coding-agent TUI 落地**之前** ⇒ 产品需要该语义�
 | `docs/arch/subagent-budget/` | 🟡 **部分已决**（2026-10-31）：**`General` 不设硬上限**、`General` 软提醒 50 已定；`Explore` 软提醒 10 待定（修「继承 60」但硬上限 16（`apps/coding-agent/src/subagent.rs:37`、`:45`）的死角）。未澄清：低轮次竞速是否正常、不活工具与空心轮的区分依据 | `context.md:289` |
 | `docs/arch/input-delivery-latency/` | ⚠️ **部分已解**：<br>· ✅ **G2**（F2）已修，见 `docs/adr/0049-final-answer-boundary-drain.md`；<br>· ✅ **G4**（F4）已解 —— 随 `8a08bd6` 落地；<br>· ⬜ **G1 / G3 / G5 / G6** 未做 —— app 侧 `Delivery` 队列、降级投递的触发机制、`origin` 是否外送、状态机载体（`docs/arch/input-delivery-latency/design.md:16-17` 自标）；<br>· ⬜ 设计 §7 仍有 **3 项「待用户确认」**（命令与消息谁先 / 回合中命令是否即时拒绝 / 投递状态显示落点） | `review.md` §7 闸门表、`docs/adr/0047-input-delivery-target-and-queue.md` |
 | `docs/arch/headless-worker-api/` | ✅ **已实现**（2026-11-10，as-built 见 `docs/design-final/headless-worker-contract.md`）。消费方：`../YuShan-lark-agent-bridge`（飞书 ↔ 本地 agent 桥，已有 claude / codex 两套适配器）。三件已落地：<br>· ✅ **会话 id 上报** —— `--json` 首行 `{"type":"session","id":…}`（`main.rs:2646`）；**golden 未改，仍 4 行** —— 正确修法是扩展过滤器 `without_round_usage`（`debug_log.rs:591`），改 golden 等于伪造基线证据；<br>· ✅ **`SIGTERM` 收尾** —— tokio 加 `signal` feature，接进既有 `select!`（`main.rs:2211`），只投 `Abort`、不新增退出路径，走唯一退出落点 `exit_with_run_end`；<br>· ✅ **退出码分三档** —— `0` 正常 / `1` 故障 / **`75`** 可重试（`single_turn_exit_code`，`main.rs:2804`），`README.md:267` 已同步。<br>· ⚠️ 已明确不做：指定会话 id、饿汉落盘、退出码 `2`（让给 `goal-command`）、stdin 提示词、同 id 并发锁。<br>· ⏳ 待复访（不阻塞）：**无 5s 强制计时器**（有意 —— 强计时器会造出新退出路径；bridge 侧 `stopGraceMs` 默认 5000ms 后 `SIGKILL` 兜底）、信号监听器注册失败退化默认处置、`sigterm_aborts_turn_and_exits_75` 的 2s 余量 | `docs/design-final/headless-worker-contract.md`、`design.md`、`adr-001` |
-| `docs/arch/screenshot-tool/` | ⚠️ **需求已澄清、实测已完成，候选已比完，只缺用户拍板**：<br>· 两条需求不可合并 —— **页面渲染截图**（G2，`goals.md:18`；两平台同一条命令，实测应为 **S** 而非 goals 里标的 M）与 **屏幕捕获**（三套工具 × 三套权限模型）；<br>· ❗ **决定性事实**：`CGPreflightScreenCaptureAccess() == false` 时 `screencapture` 仍 **exit 0 且写出假图**，写不进去时也 exit 0 且无图 ⇒ **必须自验后置条件**；<br>· `xcap`（唯一一份代码覆盖三平台）实测两个扣分项：**不是 CLI**（无 `[[bin]]`）、**全屏截图不做权限判定**（`impl_monitor.rs:205`，静默返回黑图），且 Linux 依赖锁在 **git `branch = \"main\"`、仓库无 `Cargo.lock`**；<br>· ⬜ 未决：是否新增 `apps/yushan-shot/`、依赖取舍（纯 FFI vs `xcap`）、是否限定桌面环境、skill 合一个还是拆两个 | `context.md:123`（§5 优先级依据）、`:172`（§7 未澄清问题） |
+| `docs/arch/screenshot-tool/` | ⚠️ **页面渲染那条已落地（`skills/html-screenshot`），只剩屏幕捕获**：<br>· ✅ 页面渲染已装成 `skills/html-screenshot`（`scripts/shot.py`；`SKILL.md:100` 明写「截完用 `view_image` 看」），**未建 `apps/yushan-shot/`** —— 符合「不进核心」决议（2026-11-28）<br>· 两条需求不可合并 —— **页面渲染截图**（G2，`goals.md:18`；两平台同一条命令，实测应为 **S** 而非 goals 里标的 M）与 **屏幕捕获**（三套工具 × 三套权限模型）；<br>· ❗ **决定性事实**：`CGPreflightScreenCaptureAccess() == false` 时 `screencapture` 仍 **exit 0 且写出假图**，写不进去时也 exit 0 且无图 ⇒ **必须自验后置条件**；<br>· `xcap`（唯一一份代码覆盖三平台）实测两个扣分项：**不是 CLI**（无 `[[bin]]`）、**全屏截图不做权限判定**（`impl_monitor.rs:205`，静默返回黑图），且 Linux 依赖锁在 **git `branch = \"main\"`、仓库无 `Cargo.lock`**；<br>· ⬜ 剩余未决（**仅**针对屏幕捕获：是否新增 `apps/yushan-shot/`、依赖取舍（纯 FFI vs `xcap`）、是否限定桌面环境） | `context.md:123`（§5 优先级依据）、`:172`（§7 未澄清问题） |
 
 ---
 
@@ -270,4 +244,4 @@ ADR-0013 发生在 coding-agent TUI 落地**之前** ⇒ 产品需要该语义�
 | 4 | **TUI 两份失效键合不合并？** | `entry_sig`（`crates/ys-tui-coding/src/layout.rs:658`）仍在，`STALE_SIG`（`:715`）只是止痛。改动面在渲染层，无对外契约 |
 | 5 | **TUI 模态浮层滚轮？** | `select_modal`（`crates/ys-tui-coding/src/run.rs:796`）仍无滚动分支、`_ => {}`（`:865`）吃掉鼠标；会话/模型列表超一屏时只能方向键逐项走 |
 | 6 | **A4 按调用类型分档强度接不接？** | 通道已通（`lib.rs:1632` 消费 `thinking.effort`），但 `crates/ys-loop/` 无一处赋值；需求是否真实存在未定 |
-| 7 | **截图工具做不做、放哪？** | 需求已证实（页面渲染 + 屏幕捕获两条），实测：页面截图两平台同一条命令、应为 **S**（goals 原估 M）；屏幕捕获的权限判定是**唯一静默失败源**（无权限时 `screencapture` 仍 exit 0 且出假图，`xcap` 全屏路径同样不判权限）。选项：`apps/yushan-shot/` workspace 成员（进得进 `par-test.sh` 与变异测试）/ `skills/screenshot/scripts/` 自举（进不了测试体系）/ 只用 shell 不做二进制。据 `docs/arch/screenshot-tool/context.md` §5（优先级证据）与 §7（未澄清） |
+| 7 | **屏幕捕获做不做、放哪？** | ~~页面渲染~~ **已落地**（`skills/html-screenshot`，2026-11-28）。仅剩**屏幕捕获**：它是**唯一静默失败源**（无权限时 `screencapture` 仍 exit 0 且出假图；`xcap` 全屏路径同样不判权限）。选项：`apps/yushan-shot/` workspace 成员（进得进 `par-test.sh` 与变异测试）/ `skills/*/scripts/` 自举（进不了测试体系）/ 不做（无真实需求） |

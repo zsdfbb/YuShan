@@ -1,0 +1,15 @@
+[package]
+name = "ys-tools-memory"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ys-core = { path = "../../crates/ys-core" }
+ys-tool = { path = "../../crates/ys-tool" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+
+# 生产落盘走 `std::fs`（设计 §5）；这里的 `macros` / `rt` 留给后续单元的 `#[tokio::test]`。
+[dev-dependencies]
+tokio = { version = "1", features = ["fs", "sync", "macros", "rt"] }

@@ -1,0 +1,454 @@
+//! `RememberTool` —— 模型唯一能写长期记忆的入口：三动作闭集 → `MemoryStore` → 回显。
+//!
+//! # 三个动作就是全部写入面（设计 §4.2）
+//!
+//! `add` / `revise` / `retire`。不设 `kind` 分类、不收件箱、不复用 `write` / `edit` ——
+//! 硬规则（撞 id、未命中、条数与字节上限、单条 ≤160 B）全在 [`MemoryStore`] 里，
+//! 本模块只负责解析入参与渲染回显，**不重复实现任何一条护栏**。
+//!
+//! # 失败一律是 `ToolResult { is_error: true }`，不是 `Err(ToolError)`
+//!
+//! 模型必须看见拒绝原因才能改正（`is_error` 是模型可见的失败，进上下文）；
+//! `Err` 会中断/冒泡到循环层，那是基础设施失败的位置。故**入参错误与 store 拒绝都走
+//! 结果文本**，`call` 只在真的无法产出结果时才可能出错 —— 本模块的 `call` 恒 `Ok`。
+//!
+//! # 回显 = 回读即所见（设计 §1.3）
+//!
+//! 本会话**不重注**索引，工具结果里的那一行就是模型唯一的确认源。因此第一行用
+//! [`render_line`]（注入块里那一行的形态，**不带** `{src:…}`）—— 磁盘行尾的来源
+//! 会话只存不渲（设计 §4.5 / D10）。
+//!
+//! # 永不声明 `is_concurrency_safe`
+//!
+//! 默认 `false`：写入会落盘，与同批的其他写操作（`todo`）不并行才是唯一的防线。
+//!
+//! # `source` 从 [`SessionSlot`] 现取
+//!
+//! 工具表是建表期冻结的进程级产物，会话 id 会在 `/new` / `/resume` 后变 —— 故每次调用
+//! 现读槽，不缓存。
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use ys_core::ToolResult;
+use ys_tool::{SessionSlot, Tool, ToolContext, ToolError, ToolSpec};
+
+use crate::entry::render_line;
+use crate::store::{MAX_ENTRIES, MemoryStore};
+
+/// `remember` 工具：三个动作的闭集写入面。
+pub struct RememberTool {
+    store: Arc<MemoryStore>,
+    slot: SessionSlot,
+}
+
+impl RememberTool {
+    pub fn new(store: Arc<MemoryStore>, slot: SessionSlot) -> Self {
+        Self { store, slot }
+    }
+
+    /// 首行 + `已用 n/24`（`n` 取合并视图的当前条数）。
+    fn report(&self, head: String) -> String {
+        format!("{head}\n已用 {}/{MAX_ENTRIES}", self.store.snapshot().len())
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for RememberTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            "remember",
+            "往跨会话长期记忆里写一条事实（落在 MEMORY.md，下次会话起自动注入索引）。\
+             三个动作：add 新记一条（id 已存在会被拒绝，改用 revise）、\
+             revise 改写唯一命中的那条、retire 退役一条（移出索引，归档可恢复）。\
+             \n\n只记下次仍然成立、且不看代码就想不起来的稳定事实（构建命令、环境约束、\
+             踩过的坑、用户偏好）；不记一次性的过程细节与能从代码读到的东西。\
+             一条一句、≤160 B。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "revise", "retire"],
+                        "description": "add=新增一条；revise=改写已存在的某条；retire=退役（移出索引，归档可恢复）"
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "稳定短标识，只含字母、数字与 `.` `_` `-`（如 bg-dir）；全表唯一"
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "一句话事实，≤160 B、单行（换行会被折成空格）。retire 不需要"
+                    }
+                },
+                "required": ["action", "id"]
+            }),
+        )
+    }
+
+    // ⚠️ 刻意**不实现** `is_concurrency_safe`（保持默认 `false`）：见模块头。
+
+    async fn call(&self, input: Value, _ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
+        let request = match parse(&input) {
+            Ok(request) => request,
+            // 入参错误是**模型可见的**结果；返回 `Err` 就变成循环层的失败了。
+            Err(message) => return Ok(ToolResult::text(message, true)),
+        };
+
+        let session = self.slot.get();
+        let source = Some(session.as_str()).filter(|id| !id.is_empty());
+        let text = request.text.unwrap_or_default();
+
+        let written = match request.action {
+            Action::Add => self.store.add(request.id, text, source),
+            Action::Revise => self.store.revise(request.id, text, source),
+            Action::Retire => self.store.retire(request.id, source),
+        };
+
+        match written {
+            Ok(entry) => {
+                let id = &entry.id;
+                let head = match request.action {
+                    Action::Add => format!("已记下 ({id})：{}", render_line(&entry)),
+                    Action::Revise => format!("已改为 ({id})：{}", render_line(&entry)),
+                    // 已删的那条不再回显（回显它就是回显一个不存在的行）。
+                    Action::Retire => format!("已移除 ({id})"),
+                };
+                Ok(ToolResult::text(self.report(head), false))
+            }
+            // 拒绝原因必须回到模型眼前 —— 否则它只会重试同样的写入。
+            Err(reject) => Ok(ToolResult::text(reject.message(), true)),
+        }
+    }
+}
+
+/// 装配入口：返回可登记的 `Box<dyn Tool>`。
+pub fn remember_tool(store: Arc<MemoryStore>, slot: SessionSlot) -> Box<dyn Tool> {
+    Box::new(RememberTool::new(store, slot))
+}
+
+/// 一次调用的三个动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Add,
+    Revise,
+    Retire,
+}
+
+struct Request<'a> {
+    action: Action,
+    id: &'a str,
+    text: Option<&'a str>,
+}
+
+/// 解析 `{action, id, text}`。错误文案面向模型（说明**怎么改**）；`retire` 收到的 `text` 直接忽略。
+fn parse(input: &Value) -> Result<Request<'_>, String> {
+    let action = input.get("action").and_then(Value::as_str).ok_or_else(|| {
+        "缺少 `action`（字符串）：add / revise / retire 之一。\
+             例：{\"action\": \"add\", \"id\": \"bg-dir\", \"text\": \"…\"}"
+            .to_string()
+    })?;
+    let action = match action {
+        "add" => Action::Add,
+        "revise" => Action::Revise,
+        "retire" => Action::Retire,
+        other => {
+            return Err(format!(
+                "未知 action ({other})；合法值只有三个：add、revise、retire"
+            ));
+        }
+    };
+
+    let id = input.get("id").and_then(Value::as_str).ok_or_else(|| {
+        format!(
+            "缺少 `id`（字符串）：{} 需要一个稳定短标识，如 \"bg-dir\"。",
+            action_name(action)
+        )
+    })?;
+
+    let text = match input.get("text") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(_) => return Err("`text` 必须是字符串（一句话事实）。".to_string()),
+    };
+    if text.is_none() && action != Action::Retire {
+        return Err(format!(
+            "缺少 `text`（字符串）：{} 需要一句话事实，≤160 B。",
+            action_name(action)
+        ));
+    }
+
+    Ok(Request { action, id, text })
+}
+
+fn action_name(action: Action) -> &'static str {
+    match action {
+        Action::Add => "add",
+        Action::Revise => "revise",
+        Action::Retire => "retire",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// `remember` 不看 `cwd` / `workspace_root` / `boundary` ⇒ 全空 ctx 即可。
+    fn ctx() -> ToolContext<'static> {
+        ToolContext::new(None, PathBuf::from("."), PathBuf::from("."))
+    }
+
+    async fn call(tool: &RememberTool, input: Value) -> ToolResult {
+        tool.call(input, ctx()).await.expect("工具不应返回 Err")
+    }
+
+    /// 纯内存 store（`roots` 为空 ⇒ 一个字节都不落盘）+ 会话 id 已就位的槽。
+    fn tool(session: &str) -> (RememberTool, Arc<MemoryStore>, SessionSlot) {
+        let store = MemoryStore::open(&[]);
+        let slot = SessionSlot::new(session);
+        (RememberTool::new(store.clone(), slot.clone()), store, slot)
+    }
+
+    #[tokio::test]
+    async fn add_echoes_written_line_and_usage() {
+        let (tool, store, _) = tool("sess-0");
+
+        let result = call(
+            &tool,
+            json!({
+                "action": "add",
+                "id": "bg-dir",
+                "text": "后台命令落盘根目录由 YUSHAN_BG_DIR 覆盖，须绝对路径"
+            }),
+        )
+        .await;
+
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("已记下"), "{}", result.content);
+        assert!(
+            result
+                .content
+                .contains("- 后台命令落盘根目录由 YUSHAN_BG_DIR 覆盖，须绝对路径 (bg-dir)"),
+            "回显即磁盘那一行：{}",
+            result.content
+        );
+        assert!(result.content.contains("已用 1/24"), "{}", result.content);
+        // 回读即所见：注入块的形态，**不带** `{src:…}`。
+        assert!(!result.content.contains("{src:"), "{}", result.content);
+        assert_eq!(store.snapshot().len(), 1, "store 里真的多了一条");
+    }
+
+    #[tokio::test]
+    async fn add_duplicate_id_is_visible_rejection() {
+        let (tool, store, _) = tool("sess-0");
+        let add = json!({"action": "add", "id": "bg-dir", "text": "第一条"});
+        call(&tool, add.clone()).await;
+
+        let result = call(&tool, add).await;
+
+        assert!(result.is_error, "撞 id 必须被拒绝：{}", result.content);
+        assert!(result.content.contains("id 已存在"), "{}", result.content);
+        assert!(result.content.contains("revise"), "{}", result.content);
+        assert_eq!(store.snapshot().len(), 1, "被拒绝的写入不得落进镜像");
+    }
+
+    #[tokio::test]
+    async fn revise_rewrites_unique_hit() {
+        let (tool, store, _) = tool("sess-0");
+        call(
+            &tool,
+            json!({"action": "add", "id": "bg-dir", "text": "旧事实"}),
+        )
+        .await;
+
+        let result = call(
+            &tool,
+            json!({"action": "revise", "id": "bg-dir", "text": "新事实"}),
+        )
+        .await;
+
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("已改为"), "{}", result.content);
+        assert!(
+            result.content.contains("- 新事实 (bg-dir)"),
+            "{}",
+            result.content
+        );
+        let entries = store.snapshot();
+        assert_eq!(entries[0].text, "新事实");
+        assert_eq!(entries.len(), 1, "revise 不新增条目");
+    }
+
+    #[tokio::test]
+    async fn revise_miss_feeds_back_index() {
+        let (tool, _, _) = tool("sess-0");
+        call(
+            &tool,
+            json!({"action": "add", "id": "bg-dir", "text": "已存在的一条"}),
+        )
+        .await;
+
+        let result = call(
+            &tool,
+            json!({"action": "revise", "id": "nope", "text": "随便"}),
+        )
+        .await;
+
+        assert!(result.is_error, "未命中必须被拒绝：{}", result.content);
+        assert!(
+            result.content.contains("revise 未命中"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("bg-dir"),
+            "必须回喂当前索引：{}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn retire_removes_entry() {
+        let (tool, store, _) = tool("sess-0");
+        call(
+            &tool,
+            json!({"action": "add", "id": "bg-dir", "text": "待退役"}),
+        )
+        .await;
+
+        // `retire` 不需要 `text`；多给了就忽略。
+        let result = call(
+            &tool,
+            json!({"action": "retire", "id": "bg-dir", "text": "多余"}),
+        )
+        .await;
+
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("已移除 (bg-dir)"),
+            "{}",
+            result.content
+        );
+        assert!(result.content.contains("已用 0/24"), "{}", result.content);
+        assert!(store.snapshot().is_empty(), "退役后不在索引里");
+    }
+
+    #[tokio::test]
+    async fn retire_miss_is_visible_rejection() {
+        let (tool, _, _) = tool("sess-0");
+
+        let result = call(&tool, json!({"action": "retire", "id": "nope"})).await;
+
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("未命中"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn unknown_action_lists_the_three() {
+        let (tool, _, _) = tool("sess-0");
+
+        let result = call(&tool, json!({"action": "delete", "id": "bg-dir"})).await;
+
+        assert!(result.is_error, "{}", result.content);
+        for word in ["add", "revise", "retire"] {
+            assert!(
+                result.content.contains(word),
+                "未知 action 必须列出 {word}：{}",
+                result.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_id_is_error_result_not_panic() {
+        let (tool, store, _) = tool("sess-0");
+
+        let no_id = call(&tool, json!({"action": "add", "text": "没有 id"})).await;
+        assert!(no_id.is_error, "{}", no_id.content);
+        assert!(no_id.content.contains("`id`"), "{}", no_id.content);
+
+        let bad_id = call(&tool, json!({"action": "add", "id": 42, "text": "x"})).await;
+        assert!(bad_id.is_error, "类型错同样要拒绝：{}", bad_id.content);
+
+        let no_text = call(&tool, json!({"action": "add", "id": "bg-dir"})).await;
+        assert!(no_text.is_error, "add 缺 text 要拒绝：{}", no_text.content);
+
+        assert!(store.is_empty(), "没有一个入参错误能写进 store");
+    }
+
+    /// `source` 每次调用从 [`SessionSlot`] 现取，不缓存建表期的值。
+    ///
+    /// 变异：把 `source` 换成固定字符串（不读 slot）⇒ 本用例变红。
+    #[tokio::test]
+    async fn source_comes_from_session_slot() {
+        let (tool, store, slot) = tool("sess-old");
+        slot.set("sess-abc");
+
+        call(
+            &tool,
+            json!({"action": "add", "id": "bg-dir", "text": "带来源"}),
+        )
+        .await;
+
+        let entries = store.snapshot();
+        assert_eq!(
+            entries[0].source.as_deref(),
+            Some("sess-abc"),
+            "来源是**当前**会话 id，不是建表期那个"
+        );
+    }
+
+    /// **永不**声明并发安全 —— 写入会落盘。
+    ///
+    /// 变异：加上 `fn is_concurrency_safe(&self) -> bool { true }` ⇒ 本用例变红。
+    #[test]
+    fn never_concurrency_safe() {
+        let store = MemoryStore::open(&[]);
+        let tool = RememberTool::new(store, SessionSlot::new("sess-0"));
+        assert!(
+            !tool.is_concurrency_safe(),
+            "remember 会写磁盘，同一批里不得并行"
+        );
+        assert!(tool.timeout().is_none(), "写一个小文件不需要特殊超时");
+    }
+
+    /// 写路径**拒绝**而非截断（D6）：超 160 B ⇒ 错误结果，文案给出实际字节数与上限。
+    #[tokio::test]
+    async fn overlong_text_is_rejected() {
+        let (tool, store, _) = tool("sess-0");
+        let text = "字".repeat(60); // 60 个汉字 = 180 B
+
+        let result = call(&tool, json!({"action": "add", "id": "long", "text": text})).await;
+
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("160"), "{}", result.content);
+        assert!(store.is_empty(), "超长的写入不得落进镜像");
+    }
+
+    /// 满 24 条 ⇒ 拒绝并回喂索引（把淘汰变成一次显式取舍）。
+    #[tokio::test]
+    async fn full_table_rejects_and_feeds_back_index() {
+        let (tool, store, _) = tool("sess-0");
+        for index in 0..MAX_ENTRIES {
+            store
+                .add(&format!("e{index}"), "一条事实", None)
+                .expect("前置条目应写入成功");
+        }
+
+        let result = call(
+            &tool,
+            json!({"action": "add", "id": "one-more", "text": "第 25 条"}),
+        )
+        .await;
+
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("已满 24/24"), "{}", result.content);
+        assert!(
+            result.content.contains("e0"),
+            "必须回喂当前索引：{}",
+            result.content
+        );
+        assert_eq!(store.snapshot().len(), MAX_ENTRIES, "被拒绝的写入不落盘");
+    }
+}

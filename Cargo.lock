@@ -2350,6 +2350,7 @@ dependencies = [
  "ys-session",
  "ys-tool",
  "ys-tools-basic",
+ "ys-tools-memory",
  "ys-tools-todo",
  "ys-tools-web",
  "ys-tui-coding",
@@ -2505,6 +2506,18 @@ dependencies = [
  "unicode-normalization",
  "ys-core",
  "ys-protocol",
+ "ys-tool",
+]
+
+[[package]]
+name = "ys-tools-memory"
+version = "0.0.2"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "ys-core",
  "ys-tool",
 ]
 

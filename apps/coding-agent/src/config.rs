@@ -17,6 +17,9 @@ pub(crate) const DEFAULT_REASONING_EFFORT: &str = "high";
 /// 提交后追问开关的环境变量名（优先于 `config.json` 的 `follow_up_on_commit`）。
 pub(crate) const FOLLOW_UP_ON_COMMIT_ENV: &str = "YUSHAN_FOLLOW_UP_ON_COMMIT";
 
+/// 跨会话长期记忆开关的环境变量名（优先于 `config.json` 的 `memory`）。
+pub(crate) const MEMORY_ENV: &str = "YUSHAN_MEMORY";
+
 /// 有效上下文窗口的默认上限（token）。`context_cap_tokens = 0` 表示不封顶。
 pub const DEFAULT_CONTEXT_CAP_TOKENS: usize = 200_000;
 
@@ -69,6 +72,9 @@ struct RawUserConfig {
     /// 提交后追问开关（`true` / `false`）。
     #[serde(default)]
     follow_up_on_commit: Option<serde_json::Value>,
+    /// 跨会话长期记忆开关（`true` / `false`）。
+    #[serde(default)]
+    memory: Option<serde_json::Value>,
     #[serde(default)]
     model_retry: RawModelRetry,
     #[serde(default)]
@@ -179,6 +185,8 @@ struct UserConfig {
     stream_interrupt_retries: Option<u32>,
     /// 提交后追问开关。`None` = 未给 ⇒ 默认**关**。
     follow_up_on_commit: Option<bool>,
+    /// 跨会话长期记忆开关。`None` = 未给 ⇒ 默认**关**。
+    memory: Option<bool>,
     /// 重试策略（逐字段独立，缺省已由 [`ModelRetryConfig::default`] 填好）。
     model_retry: ModelRetryConfig,
     /// 超时旋钮（逐字段独立，缺省已由 [`ModelTimeoutConfig::default`] 填好）。
@@ -497,6 +505,36 @@ impl Config {
         self.user_config.follow_up_on_commit.unwrap_or(false)
     }
 
+    /// 跨会话长期记忆开关。**默认关**（`true` 才开）。
+    ///
+    /// 来源优先级：环境变量 `YUSHAN_MEMORY` 优先于 `~/.yushan/config.json` 的 `memory`。
+    /// 环境变量取值：`1` / `true` / `yes` / `on`（忽略大小写）⇒ 开；
+    /// `0` / `false` / `no` / `off` ⇒ 关；其他值 ⇒ 记日志并回落 config.json。
+    ///
+    /// # 为什么默认关（opt-in）
+    ///
+    /// 记忆是**跨会话写出的产物**：打开后模型会往 `.yushan/memory/` 下建文件，改变用户磁盘
+    /// 状态；且每个会话为索引注入付一笔固定 token 成本。**写歪的记忆跨会话静默放大**，
+    /// 是本能力唯一天然不可逆的风险 —— 故由用户显式开启，不由默认值替用户承担（ADR-0076 决策 6）。
+    pub fn memory_enabled(&self) -> bool {
+        if let Ok(raw) = std::env::var(MEMORY_ENV) {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => return true,
+                "0" | "false" | "no" | "off" => return false,
+                other => {
+                    crate::log_line(
+                        self.log_path.as_deref(),
+                        &format!(
+                            "ignoring {MEMORY_ENV}={other}: \
+                         expected 1/true/yes/on or 0/false/no/off"
+                        ),
+                    );
+                }
+            }
+        }
+        self.user_config.memory.unwrap_or(false)
+    }
+
     /// 配置层推理强度（provider 的 `reasoning_effort`）。缺省 `high`。
     ///
     /// 这是 `/effort` 覆盖之前的值；请求实际发送的是
@@ -610,6 +648,21 @@ impl Config {
         let mut roots = vec![project.clone()];
         if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             let user = PathBuf::from(home).join(".yushan").join("skills");
+            if user != project {
+                roots.push(user);
+            }
+        }
+        roots
+    }
+
+    /// 记忆的两层扫描根：`[<cwd>/.yushan/memory, <home>/.yushan/memory]`。
+    ///
+    /// 与【default_skill_roots】同锚点、同顺序语义（`roots[0]` = 项目级）。
+    pub fn memory_roots(cwd: &std::path::Path) -> Vec<PathBuf> {
+        let project = cwd.join(".yushan").join("memory");
+        let mut roots = vec![project.clone()];
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let user = PathBuf::from(home).join(".yushan").join("memory");
             if user != project {
                 roots.push(user);
             }
@@ -792,6 +845,17 @@ fn parse_user_config(data: &str, log_path: Option<&Path>) -> Result<UserConfig, 
                     "ignoring config.json follow_up_on_commit: \
                  expected a boolean, got {v}"
                 ),
+            );
+            None
+        }
+    });
+
+    user.memory = raw.memory.and_then(|v| match v.as_bool() {
+        Some(flag) => Some(flag),
+        None => {
+            crate::log_line(
+                log_path,
+                &format!("ignoring config.json memory: expected a boolean, got {v}"),
             );
             None
         }
@@ -2019,6 +2083,108 @@ mod tests {
         // SAFETY: 持有 env_lock。
         unsafe { std::env::set_var(FOLLOW_UP_ON_COMMIT_ENV, "maybe") };
         assert!(config.follow_up_on_commit(), "非法 env 应回落 config.json");
+    }
+
+    /// `memory`：`true` / `false` 被采纳，缺失为 `None`，非法值丢弃但不 panic。
+    ///
+    /// 变异：把 `as_bool()` 换成 `as_str().is_some_and(|s| s == "true")` ⇒ `false` 那条变红；
+    /// 去掉类型判定 ⇒ `"yes"` 那条变红（会得到 `Some(false)` 而非 `None`）。
+    #[test]
+    fn test_memory_parsed_from_config() {
+        let user = parse_user_config(r#"{"memory": true}"#).unwrap();
+        assert_eq!(user.memory, Some(true));
+
+        let user = parse_user_config(r#"{"memory": false}"#).unwrap();
+        assert_eq!(user.memory, Some(false));
+
+        let user = parse_user_config("{}").unwrap();
+        assert_eq!(user.memory, None, "缺失 ⇒ None（默认关）");
+
+        for (name, value) in [
+            ("string", "\"yes\""),
+            ("number", "1"),
+            ("null", "null"),
+            ("object", "{}"),
+        ] {
+            let json = format!(r#"{{"memory": {value}}}"#);
+            let user = parse_user_config(&json).unwrap();
+            assert_eq!(user.memory, None, "case {name} 应被丢弃");
+        }
+
+        // 只丢该条：非法值不影响同一份文件里的其他项。
+        let user = parse_user_config(r#"{"memory": "yes", "follow_up_on_commit": true}"#).unwrap();
+        assert_eq!(user.memory, None);
+        assert_eq!(user.follow_up_on_commit, Some(true));
+    }
+
+    /// `Config::memory_enabled()` 的来源优先级：env > config.json，且未配置时**默认关**（D7）。
+    ///
+    /// env 漂移面与 `follow_up_on_commit` 同法隔离：`env_lock` + `EnvRestore`。
+    ///
+    /// 变异：把 `unwrap_or(false)` 改成 `unwrap_or(true)` ⇒ 默认关那两条变红；
+    /// 把 env 分支删掉 ⇒ 全部带 env 的断言变红（全部回落 config.json）。
+    #[test]
+    fn test_memory_env_overrides_config_and_defaults_off() {
+        let _guard = env_lock();
+        let _env = EnvRestore::capture(&[MEMORY_ENV]);
+        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
+        unsafe { std::env::remove_var(MEMORY_ENV) };
+
+        // env 未设 + config 未给 ⇒ 默认关（D7：opt-in，不替用户改磁盘）。
+        let config = test_config("deepseek-chat");
+        assert!(!config.memory_enabled(), "默认必须关");
+
+        // env 未设 ⇒ 听 config.json。
+        let mut config = test_config("deepseek-chat");
+        config.user_config = parse_user_config(r#"{"memory": true}"#).unwrap();
+        assert!(config.memory_enabled());
+        config.user_config = parse_user_config(r#"{"memory": false}"#).unwrap();
+        assert!(!config.memory_enabled());
+
+        // env 优先于 config：config `false` + env 开 ⇒ 开。
+        for value in ["1", "true", "yes", "on", " On "] {
+            // SAFETY: 持有 env_lock。
+            unsafe { std::env::set_var(MEMORY_ENV, value) };
+            assert!(config.memory_enabled(), "env={value:?} 应为开");
+        }
+
+        // env 优先于 config：config `true` + env 关 ⇒ 关。
+        config.user_config = parse_user_config(r#"{"memory": true}"#).unwrap();
+        for value in ["0", "false", "no", "off", " OFF "] {
+            // SAFETY: 持有 env_lock。
+            unsafe { std::env::set_var(MEMORY_ENV, value) };
+            assert!(!config.memory_enabled(), "env={value:?} 应为关");
+        }
+
+        // 无法识别的值 ⇒ 回落 config.json（此处 config `true`）。
+        // SAFETY: 持有 env_lock。
+        unsafe { std::env::set_var(MEMORY_ENV, "maybe") };
+        assert!(config.memory_enabled(), "非法 env 应回落 config.json");
+    }
+
+    /// 非法 env 必须**记一行日志**（不是静默忽略），且不影响回落结果。
+    ///
+    /// 变异：把 env 分支的 `log_line` 删掉 ⇒ 日志断言变红。
+    #[test]
+    fn test_memory_invalid_env_logs() {
+        let _guard = env_lock();
+        let _env = EnvRestore::capture(&[MEMORY_ENV]);
+        let dir = temp_dir("memory_env_log");
+        let log = dir.join("debug.jsonl");
+
+        let mut config = test_config("deepseek-chat");
+        config.log_path = Some(log.clone());
+        // SAFETY: 持有 env_lock。
+        unsafe { std::env::set_var(MEMORY_ENV, "maybe") };
+        assert!(!config.memory_enabled(), "非法 env + config 未给 ⇒ 默认关");
+
+        let text = std::fs::read_to_string(&log).expect("非法 env 必须落一行诊断");
+        assert!(
+            text.contains(MEMORY_ENV) && text.contains("maybe"),
+            "日志须说明被忽略的是哪个值；log = {text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `model_retry` **逐字段独立**覆盖：只给一项时另两项仍是默认；`max_attempts: 0` 合法。

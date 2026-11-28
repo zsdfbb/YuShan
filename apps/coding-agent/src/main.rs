@@ -50,6 +50,7 @@ mod goal;
 mod goal_state;
 mod help;
 mod logging;
+mod memory_inject;
 mod post_turn;
 mod prompt;
 mod provider;
@@ -687,6 +688,32 @@ pub(crate) fn session_id_for(path: Option<&Path>) -> String {
         .filter(|stem| !stem.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("ephemeral-{}", std::process::id()))
+}
+
+/// 一次性的**回合边界记忆注入**（`-p` / `--json`）。
+///
+/// 与 TUI 的 `app_loop` 注入块同一份判据（[`crate::memory_inject::should_inject`]）：
+/// 两条入口必须逐字同源，否则「同一个任务在两条入口上看到不同上下文」。
+/// 角色恒为 `Role::Harness`：用户没说过这些话。
+async fn inject_memory_if_needed(
+    wiring: &mut Wiring,
+    store: Option<&ys_tools_memory::MemoryStore>,
+) -> Result<(), SessionError> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    let block = store.index_block();
+    if !crate::memory_inject::should_inject(store.index_hash(), &block, wiring.session_messages()) {
+        return Ok(());
+    }
+    wiring
+        .append_message(ys_core::Message {
+            role: ys_core::Role::Harness,
+            content: vec![ys_core::ContentBlock::Text {
+                text: crate::memory_inject::injection_text(&block),
+            }],
+        })
+        .await
 }
 
 /// unix 毫秒（`DebugSink::begin_run` 的原点参数）。
@@ -1404,9 +1431,10 @@ fn custom_prompt_note(cwd: &std::path::Path, skill_count: usize) -> Option<Strin
 
 /// 汇总启动期提示为**一条**（多行），**绝不互相覆盖**。
 ///
-/// 四类来源彼此独立（缺 `rg`/`fd`、skill 遮蔽、自定义 prompt、窗口装不下固定开销），
-/// 合并成一条是因为三者**去处相同**：TUI 模式下它是 `Outbound::Output` 的第一条
-/// （排在对话之前），`-p` / `--json` 下是 stderr 的若干行（**绝不能**混进 stdout）。
+/// 五类来源彼此独立（缺 `rg`/`fd`、skill 遮蔽、自定义 prompt、窗口装不下固定开销、
+/// 记忆读盘降级），合并成一条是因为它们**去处相同**：TUI 模式下它是
+/// `Outbound::Output` 的第一条（排在对话之前），`-p` / `--json` 下是 stderr 的若干行
+/// （**绝不能**混进 stdout）。
 ///
 /// 与 `toolset::merge_hints`（私有、两源）同规：空集返回 `None`，否则 `"\n"` 连接。
 fn startup_hints(
@@ -1414,12 +1442,14 @@ fn startup_hints(
     skill_diags: &[String],
     custom_prompt: Option<String>,
     fixed_cost: Option<String>,
+    memory_hint: Option<String>,
 ) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     parts.extend(tool_hint);
     parts.extend(skill_diags.iter().cloned());
     parts.extend(custom_prompt);
     parts.extend(fixed_cost);
+    parts.extend(memory_hint);
     if parts.is_empty() {
         None
     } else {
@@ -2513,6 +2543,7 @@ async fn run_print_mode(
     config: &config::Config,
     subagent: Option<&subagent::SubagentSetup>,
     todo_store: &ys_tools_todo::TodoStore,
+    memory_store: Option<&ys_tools_memory::MemoryStore>,
     mut debug: Option<&mut DebugSink>,
     session_id: &str,
     observed_rounds: &mut u32,
@@ -2537,6 +2568,8 @@ async fn run_print_mode(
     let mut sigterm = sigterm_listener();
 
     loop {
+        // 回合边界 · 记忆索引注入（与 TUI 同形、同一判据）。
+        inject_memory_if_needed(wiring, memory_store).await?;
         // 回合边界记录在 `join` **之前 / 之后**写：`consume_events` 与跑回合必须并发，
         // 二者不可能同时持有同一个 `&mut DebugSink`（有界信道若无并发消费者即死锁）。
         // 故 sink 在回合执行期间归消费者；回合执行侧只拿一个可克隆句柄（`DebugHandle`），
@@ -2703,6 +2736,7 @@ async fn run_json_mode(
     config: &config::Config,
     subagent: Option<&subagent::SubagentSetup>,
     todo_store: &ys_tools_todo::TodoStore,
+    memory_store: Option<&ys_tools_memory::MemoryStore>,
     mut debug: Option<&mut DebugSink>,
     session_id: &str,
     observed_rounds: &mut u32,
@@ -2723,6 +2757,7 @@ async fn run_json_mode(
     let mut sigterm = sigterm_listener();
 
     loop {
+        inject_memory_if_needed(wiring, memory_store).await?;
         // 同 `run_print_mode`：sink 在 join 期间归消费者，回合执行侧只拿可克隆句柄。
         let turn_started = Instant::now();
         let deadline = turn_started + budget;
@@ -3748,6 +3783,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 与是否挂载无关 —— 别的实例写下的旧文件同样该扫地。
     sweep_bg_root(&bg_root, BG_MAX_AGE);
 
+    // 跨会话记忆真值：**三个模式都读真实路径** —— 记忆的唯一意义是跨会话，`-p` 写下的
+    // 条目下次 TUI 会话应看得见。开关关 ⇒ `None`（不读不写盘、不建目录、父表无 `remember`）。
+    let memory = config
+        .memory_enabled()
+        .then(|| ys_tools_memory::MemoryStore::open(&config::Config::memory_roots(&workspace)));
     let factory = assembly::AgentFactory::new(
         web,
         catalogue,
@@ -3762,6 +3802,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         }),
+        memory.clone(),
     );
     let factory = match &backgrounds {
         Some(context) => factory.with_backgrounds(context.clone()),
@@ -3781,13 +3822,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } = factory.build(&workspace)?;
 
     // **启动期提示合并成一条**（多行、绝不互相覆盖）：工具降级 + skill 诊断
-    // （遮蔽 / 非法值）+ 自定义 prompt 的代价说明 + R5 的窗口警告。
+    // （遮蔽 / 非法值）+ 自定义 prompt 的代价说明 + R5 的窗口警告 + 记忆读盘降级。
     // 去处由模式决定：TUI → `Outbound::Output`（transcript）；`-p` / `--json` → stderr。
+    let memory_hint = memory.as_ref().and_then(|store| store.take_degraded_hint());
     let hint = startup_hints(
         tool_hint,
         &skill_diags,
         custom_prompt_note(&workspace, config.skills.len()),
         fixed_cost_note(&agent_limits),
+        memory_hint,
     );
 
     // 建树告知（`create` 路径）并入同一条启动期提示：名字 / 路径 / 分支未合并。
@@ -3829,6 +3872,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             })?;
             attach_background_context(&mut wiring);
+            // `remember` 的 `source` 取当前会话 id：不挂后台上下文的入口由这里同步。
+            factory.sync_session(session_id_for(wiring.session_path()));
             if let Some(recovery) = wiring.take_recovery() {
                 eprintln!("{}", capabilities::session_recovery_notice(recovery));
             }
@@ -3862,6 +3907,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &config,
                 Some(&subagent),
                 &todo_store,
+                memory.as_deref(),
                 debug.as_mut(),
                 &debug_session_id,
                 &mut observed_rounds,
@@ -3921,6 +3967,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             })?;
             attach_background_context(&mut wiring);
+            // `remember` 的 `source` 取当前会话 id：不挂后台上下文的入口由这里同步。
+            factory.sync_session(session_id_for(wiring.session_path()));
             if let Some(recovery) = wiring.take_recovery() {
                 eprintln!("{}", capabilities::session_recovery_notice(recovery));
             }
@@ -3954,6 +4002,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &config,
                 Some(&subagent),
                 &todo_store,
+                memory.as_deref(),
                 debug.as_mut(),
                 &debug_session_id,
                 &mut observed_rounds,
@@ -5008,6 +5057,7 @@ mod tests {
 
         // 清单真值：纯内存（与 `-p` 生产路径的 `TodoStore::open(None)` 同形）。
         let todo_store = ys_tools_todo::TodoStore::open(None);
+        let memory_store = ys_tools_memory::MemoryStore::open(&[]);
 
         // 容量 2：单个回合的事件数（RoundStarted / ToolCall / ToolResult /
         // ModelTextDelta / RoundFinished / RunFinished）远超它 ⇒ 两回合都必须
@@ -5051,6 +5101,7 @@ mod tests {
                 &config,
                 None,
                 &todo_store,
+                Some(&memory_store),
                 None,
                 "test-session",
                 &mut observed_rounds,
@@ -5376,6 +5427,45 @@ mod tests {
             "完成",
             "作废的那半句必须丢掉"
         );
+    }
+
+    /// 一次性入口的**回合边界记忆注入**：索引非空 ⇒ 推一条 `Role::Harness` 消息；
+    /// 历史里已有同一份块 ⇒ 不再推第二份。
+    ///
+    /// 这是 `-p` / `--json` 与 TUI 共用判据的那个薄包装 —— 三个入口看得到同一份上下文。
+    ///
+    /// 变异：把 `should_inject` 删掉（无条件 push）⇒ 第二次调用后历史里两份块 ⇒ 红。
+    #[tokio::test]
+    async fn inject_memory_if_needed_appends_once_and_is_idempotent() {
+        let (sink, _rx) = ChannelSink::new(8, LifecyclePolicy::StopWhenConsumerGone);
+        let mut wiring = Wiring::ephemeral(None, Box::new(sink));
+        let store = ys_tools_memory::MemoryStore::open(&[]);
+
+        // 空索引 ⇒ 什么都不推。
+        inject_memory_if_needed(&mut wiring, Some(&store))
+            .await
+            .unwrap();
+        assert!(wiring.session_messages().is_empty(), "空索引不注入");
+
+        store
+            .add("build-rule", "构建用 ./scripts/cargo-build.sh", None)
+            .unwrap();
+        inject_memory_if_needed(&mut wiring, Some(&store))
+            .await
+            .unwrap();
+        let messages = wiring.session_messages();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, ys_core::Role::Harness);
+        assert!(matches!(
+            &messages[0].content[0],
+            ys_core::ContentBlock::Text { text } if text.contains("<memory_index") && text.contains("build-rule")
+        ));
+
+        // 第二次：同一份块已在历史里 ⇒ 不再推。
+        inject_memory_if_needed(&mut wiring, Some(&store))
+            .await
+            .unwrap();
+        assert_eq!(wiring.session_messages().len(), 1, "不得堆叠第二份块");
     }
 
     /// 13. **一次性模式的回合号**：`-p`/`--json` 走 [`run_single_turn`]
@@ -6614,7 +6704,7 @@ mod tests {
     }
 
     /// 启动期提示**合并成一条、绝不互相覆盖**（照 `toolset::merge_hints` 的立场：
-    /// 四类来源彼此独立，丢任何一条用户就少了可操作信息）。
+    /// 五类来源彼此独立，丢任何一条用户就少了可操作信息）。
     ///
     /// 变异：把实现改成「后取者覆盖先取者」（只留一条）⇒ 各 `contains` 断言变红。
     #[test]
@@ -6624,8 +6714,9 @@ mod tests {
             &["skill-diag-a".to_string(), "skill-diag-b".to_string()],
             Some("custom-note".into()),
             Some("fixed-note".into()),
+            Some("memory-note".into()),
         )
-        .expect("四源皆有 ⇒ 一条提示");
+        .expect("五源皆有 ⇒ 一条提示");
 
         for part in [
             "tool-hint",
@@ -6633,20 +6724,40 @@ mod tests {
             "skill-diag-b",
             "custom-note",
             "fixed-note",
+            "memory-note",
         ] {
             assert!(merged.contains(part), "合并后不得丢掉 `{part}`：{merged}");
         }
         assert!(merged.starts_with("tool-hint"), "工具降级在最前：{merged}");
-        assert!(merged.ends_with("fixed-note"), "R5 在最后：{merged}");
-        assert_eq!(merged.lines().count(), 5, "一行一事：{merged}");
+        assert!(merged.ends_with("memory-note"), "记忆降级在最后：{merged}");
+        assert_eq!(merged.lines().count(), 6, "一行一事：{merged}");
+        // 顺序就是拼接顺序，逐行相等（不是只「含」）。
+        assert_eq!(
+            merged.lines().collect::<Vec<_>>(),
+            vec![
+                "tool-hint",
+                "skill-diag-a",
+                "skill-diag-b",
+                "custom-note",
+                "fixed-note",
+                "memory-note",
+            ],
+            "五源顺序不得变"
+        );
 
         // 全空 ⇒ None（不留空行）。
-        assert!(startup_hints(None, &[], None, None).is_none());
+        assert!(startup_hints(None, &[], None, None, None).is_none());
 
         // **只有 skill 诊断**也要出（工具侧没有不能把 skill 侧吞掉）。
         assert_eq!(
-            startup_hints(None, &["x".into()], None, None).as_deref(),
+            startup_hints(None, &["x".into()], None, None, None).as_deref(),
             Some("x")
+        );
+
+        // **只有记忆降级**也要出（别的源全空不能把它吞掉）。
+        assert_eq!(
+            startup_hints(None, &[], None, None, Some("mem".into())).as_deref(),
+            Some("mem")
         );
     }
 

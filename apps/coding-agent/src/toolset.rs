@@ -735,6 +735,15 @@ pub(crate) mod tests {
             .spec()
     }
 
+    /// 记忆工具的 spec —— 与父表锚点用的同一个真工具（纯内存 store ⇒ 不碰盘）。
+    fn remember_spec() -> ys_tool::ToolSpec {
+        ys_tools_memory::remember_tool(
+            ys_tools_memory::MemoryStore::open(&[]),
+            SessionSlot::new("anchor"),
+        )
+        .spec()
+    }
+
     /// 在 `dir` 下写一个**超龄**（mtime = 8 天前）且名字**符合落盘命名形状**的文件，
     /// 返回其路径 —— 供「装配不清理」这类断言做**真会命中 sweep 判据**的靶子。
     fn write_aged_fetched(dir: &Path, final_url: &str) -> PathBuf {
@@ -799,15 +808,15 @@ pub(crate) mod tests {
     /// - `fp_tools`：**只**覆盖基础 11 元（子 agent 的工具表）。它守的是子表自身的
     ///   字节稳定性，对追加段完全无感。
     /// - `fp_parent`：覆盖基础 11 元 + 追加段（`bash_bg` / `subagent_async` / `subagent_send` /
-    ///   `todo`）共 **15 元**，与 `assembly.rs` 的生产父表同形。追加段工具的 schema 漂移
-    ///   在 `fp_tools` 那里是**静默的**（本会话已实际发生过一次：给派发工具加
+    ///   `todo` / `remember`）共 **16 元**，与 `assembly.rs` 的生产父表同形。追加段工具的
+    ///   schema 漂移在 `fp_tools` 那里是**静默的**（本会话已实际发生过一次：给派发工具加
     ///   `mode` 参数后 `fp_tools` 纹丝不动），故必须由父表锚补上。
     ///
     /// # 变异
     ///
     /// 变异：把 [`build_tools`] 里 `grep`/`find` 互换 ⇒ 顺序断言与两个指纹都变红。
     /// 变异：改任一**基础**工具的 description ⇒ `fp_tools` 与 `fp_parent` 都变红。
-    /// 变异：改 `subagent_async` / `subagent_send` / `todo` 的 description ⇒ `fp_parent`
+    /// 变异：改 `subagent_async` / `subagent_send` / `todo` / `remember` 的 description ⇒ `fp_parent`
     /// 变红、`fp_tools` 不变（这正是父表锚存在的理由）。
     #[test]
     fn prefix_fingerprint_is_anchored_and_stable() {
@@ -819,25 +828,30 @@ pub(crate) mod tests {
         assert_eq!(specs.len(), 11, "基础表应为 11 个（子 agent 的表）");
         let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
         assert_eq!(names, expected_order_for_tests(), "顺序即语义");
+        assert!(
+            !names.iter().any(|n| n == "remember"),
+            "`remember` 不得进基础表（否则子表不再是父表前缀）"
+        );
 
         let json = serde_json::to_string(&specs).unwrap();
         let fp_tools = fnv1a64(json.as_bytes());
 
         // **父表锚点**：父表 = 这 11 元 + `bash_bg` + `subagent_async` + `subagent_send`
-        // + `todo` ⇒ **15 元**（与 `assembly.rs` 的生产父表同形），且父 JSON 是子 JSON 的
-        // **字节前缀 + 追加项**（子表命中父的前缀缓存）。
+        // + `todo` + `remember` ⇒ **16 元**（与 `assembly.rs` 的生产父表同形），且父 JSON 是
+        // 子 JSON 的 **字节前缀 + 追加项**（子表命中父的前缀缓存）。
         //
-        // 四个追加项都取**真工具**的 `spec()`（不是手抄的 `ToolSpec`）—— 锚点要钉的是模型
+        // 五个追加项都取**真工具**的 `spec()`（不是手抄的 `ToolSpec`）—— 锚点要钉的是模型
         // 真看到的那份 schema。
         let mut parent_specs = specs.clone();
         parent_specs.push(bash_bg_spec(&dir));
         parent_specs.push(crate::subagent::SubagentAsyncTool::new().spec());
         parent_specs.push(crate::subagent::SubagentSendTool::new().spec());
         parent_specs.push(ys_tools_todo::todo_tool(ys_tools_todo::TodoStore::open(None)).spec());
+        parent_specs.push(remember_spec());
         assert_eq!(
             parent_specs.len(),
-            15,
-            "父表应为 15 元（11 基础 + bash_bg + subagent_async + subagent_send + todo）"
+            16,
+            "父表应为 16 元（11 基础 + bash_bg + subagent_async + subagent_send + todo + remember）"
         );
         // 合同：父表**不得**含已删除的同步 `subagent` 工具 —— 子 agent 只能靠
         // `subagent_async` 派发（`subagent_send` 只对**已在跑**的子 agent 插话，
@@ -851,12 +865,18 @@ pub(crate) mod tests {
             "同步 `subagent` 工具已删除，父表不得含它（子 agent 靠 `subagent_async` 派发）"
         );
         assert_eq!(
-            parent_specs[parent_specs.len() - 4..]
+            parent_specs[parent_specs.len() - 5..]
                 .iter()
                 .map(|spec| spec.name.as_str())
                 .collect::<Vec<&str>>(),
-            vec!["bash_bg", "subagent_async", "subagent_send", "todo"],
-            "追加段顺序即契约：后台工具在派发工具**之前**，`todo` 收尾\
+            vec![
+                "bash_bg",
+                "subagent_async",
+                "subagent_send",
+                "todo",
+                "remember"
+            ],
+            "追加段顺序即契约：后台工具在派发工具**之前**，`todo` 收尾后紧跟 `remember`\
              （与 assembly.rs 尾断言逐项一致，否则子表不再是父的字节前缀）"
         );
         let parent_json = serde_json::to_string(&parent_specs).unwrap();
@@ -906,13 +926,14 @@ pub(crate) mod tests {
             "工具表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
         // 父表指纹锚：覆盖基础 11 元 + 追加段（`bash_bg` / `subagent_async` / `subagent_send`
-        // / `todo`）。
+        // / `todo` / `remember`）。
         // `fp_tools` 只覆盖子表，追加段工具的 schema 漂移在它那里是静默的 —— 这里补上。
         //
-        // 最近一次漂移：追加段末位新增 `todo` 清单工具（父表 14 → 15 元，前缀 +1433 B）。
-        // 上一轮漂移是 `view_image` 的 description 补上到 `ocr` 的分流指引。
+        // 最近一次漂移：追加段末位新增 `remember` 记忆工具（父表 15 → 16 元，前缀 +1049 B）。
+        // 再上一轮是追加段末位新增 `todo` 清单工具（父表 14 → 15 元，前缀 +1433 B）；
+        // 更早一轮是 `view_image` 的 description 补上到 `ocr` 的分流指引。
         assert_eq!(
-            fp_parent, 0xe29d34d132355915u64,
+            fp_parent, 0x7a98e6e566573bcd_u64,
             "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
 

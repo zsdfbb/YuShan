@@ -80,8 +80,11 @@ pub(crate) mod slot {
     /// `subagent_send`：给仍在跑的子 agent 插话。
     pub(crate) const SUBAGENT_SEND: u16 = 23;
 
-    /// `todo` 清单 —— 父表追加段末位（在 `subagent_send` 之后）。
+    /// `todo` 清单 —— 父表追加段倒数第二位（在 `subagent_send` 之后）。
     pub(crate) const TODO_MAINTAIN: u16 = 24;
+
+    /// `remember` 长期记忆 —— 父表追加段**末位**（在 `todo` 之后）。
+    pub(crate) const REMEMBER_WHEN: u16 = 25;
 }
 
 /// 把多行字面量折成一个 `String` 块（`lines` 的每一项渲染成一行 `- {line}`）。
@@ -115,8 +118,8 @@ const READ_GROUP: &[&str] = &["read", "grep", "find", "ls"];
 
 /// 全部内置工具的 prompt 声明，**按工具名索引**。
 ///
-/// 覆盖 14 个工具：`builtin_plugins` 的 11 条 + 父表追加段的 3 个
-/// （`bash_bg` / `subagent_async` / `subagent_send`）。追加段工具不在
+/// 覆盖 16 个工具：`builtin_plugins` 的 11 条 + 父表追加段的 5 个
+/// （`bash_bg` / `subagent_async` / `subagent_send` / `todo` / `remember`）。追加段工具不在
 /// [`crate::toolset::builtin_plugins`] 里（它们由 `assembly` 造父表时追加），
 /// 但**同样**要进 `Available tools:` 清单与 guideline 展开。
 pub(crate) fn builtin_prompts() -> &'static [ToolPrompt] {
@@ -389,7 +392,7 @@ fn build() -> Vec<ToolPrompt> {
                 ],
             ),
         ]),
-        // 父表追加段末位：`todo` 清单。
+        // 父表追加段倒数第二位：`todo` 清单。
         //
         // 清单只给主 agent（子表不含 `todo` ⇒ 子 agent 结构上拿不到），故 `Gate::ThisTool`
         // 在子提示里自然不命中 —— 无需额外的 `Scope::MainOnly`。
@@ -408,5 +411,95 @@ fn build() -> Vec<ToolPrompt> {
                  advancing",
             ],
         )]),
+        // 父表追加段末位：`remember` 长期记忆（与工具表顺序一致）。
+        //
+        // 与 `todo` 同理：它按开关进父表、子表里没有 ⇒ `Gate::ThisTool` 在子提示里自然不命中。
+        // 文案分工：snippet 只是工具清单里的一行；「该不该记」的判据在 guideline
+        // （工具 schema 不重复它，两处文本不同以免废掉缓存基线）。
+        ToolPrompt::new("remember", "Write one durable fact to cross-session memory")
+            .with_guidelines(vec![this_tool(
+                slot::REMEMBER_WHEN,
+                &[
+                    "Record a fact with `remember` only when it stays true in later sessions and \
+                     reading the code would not tell you: build commands, environment constraints, \
+                     traps you already fell into, user preferences. Do not record one-off process \
+                     details, anything the code or docs already say, or a decision that holds only \
+                     for this task. One sentence per entry, at most 160 bytes — longer text is \
+                     rejected",
+                ],
+            )]),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `remember` 的声明必须存在，且**在 `todo` 之后** —— 声明序与工具序（父表追加段末位）
+    /// 一致，`Available tools:` 清单才不会与真实工具表错位。
+    ///
+    /// 变异：把 `remember` 那条挪到 `todo` 之前 ⇒ 顺序断言变红；删掉整条 ⇒ 存在断言变红。
+    #[test]
+    fn remember_declaration_follows_todo() {
+        let names: Vec<&str> = builtin_prompts().iter().map(|p| p.tool.as_str()).collect();
+        let todo = names
+            .iter()
+            .position(|n| *n == "todo")
+            .expect("todo 必须已声明");
+        let remember = names
+            .iter()
+            .position(|n| *n == "remember")
+            .expect("remember 必须已声明");
+        assert!(
+            remember > todo,
+            "`remember` 须在 `todo` 之后（与父表追加段顺序一致）；names = {names:?}"
+        );
+        assert_eq!(
+            remember,
+            names.len() - 1,
+            "`remember` 是父表追加段末位；names = {names:?}"
+        );
+    }
+
+    /// snippet / guideline 都非空，且 guideline 带「该记什么、不该记什么、≤160 B」三个判据。
+    ///
+    /// 变异：清空 guideline ⇒ 空断言变红；删掉 160 B 上限那句 ⇒ 关键词断言变红。
+    #[test]
+    fn remember_prompt_carries_snippet_and_guideline() {
+        let prompt = prompt_for("remember").expect("remember 必须有 prompt 声明");
+        assert!(!prompt.snippet.is_empty(), "snippet 不得为空");
+        assert!(
+            prompt.snippet.len() < 100,
+            "snippet 进工具表、逐字计费，必须一行极简；snippet = {:?}",
+            prompt.snippet
+        );
+        assert_eq!(prompt.guidelines.len(), 1, "只声明一块 guideline");
+
+        let block = &prompt.guidelines[0];
+        assert_eq!(block.slot, slot::REMEMBER_WHEN);
+        assert_eq!(block.gate, Gate::ThisTool);
+        assert_eq!(block.scope, Scope::Always);
+        assert_eq!(block.lines.len(), 1, "一块一块，正文不分行");
+
+        let text = &block.lines[0];
+        for keyword in ["stays true", "code", "160 bytes"] {
+            assert!(
+                text.contains(keyword),
+                "guideline 须含判据 {keyword:?}；text = {text}"
+            );
+        }
+    }
+
+    /// 全部内置声明的 `slot` 必须唯一 —— 重复会让渲染序取决于传入顺序。
+    #[test]
+    fn slots_are_unique() {
+        let mut slots: Vec<u16> = builtin_prompts()
+            .iter()
+            .flat_map(|p| p.guidelines.iter().map(|g| g.slot))
+            .collect();
+        let total = slots.len();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), total, "guideline slot 必须全局唯一");
+    }
 }

@@ -481,6 +481,10 @@ pub async fn run(
     // `/new` / `/resume` 改的是它内部的指向（`retarget`），这里不需要重新取。
     let todo_store = factory.todo();
 
+    // 记忆真值的句柄（与 `remember` 工具持的是**同一个 `Arc`**）。开关关时是 `None`
+    // ⇒ 回合边界不注入。
+    let memory_store = factory.memory();
+
     // 侧栏推送的复用基线：**每次发出 `Outbound::View` 时都要同步写**，
     // 否则回合中复用的是陈旧视图（状态行/token 数会回退）。
     //
@@ -864,6 +868,26 @@ pub async fn run(
                             .append_message(Message {
                                 role: Role::Harness,
                                 content: vec![ContentBlock::Text { text: goal_text }],
+                            })
+                            .await?;
+                    }
+                }
+
+                // **回合边界 · 记忆索引注入**（`docs/arch/persistent-memory/design.md` §8）。
+                // 与清单/目标块同规（`Role::Harness`、直接 append 不发事件、靠标记自愈）。
+                // 判据是纯函数（见 [`crate::memory_inject`]）：索引非空 且 历史里没有
+                // 当前哈希的标记 ⇒ 注入。压缩吃掉块、`/resume` 到旧会话后自愈。
+                if let Some(store) = &memory_store {
+                    let block = store.index_block();
+                    if crate::memory_inject::should_inject(
+                        store.index_hash(),
+                        &block,
+                        wiring.session_messages(),
+                    ) {
+                        wiring
+                            .append_message(Message {
+                                role: Role::Harness,
+                                content: vec![ContentBlock::Text { text: block }],
                             })
                             .await?;
                     }
@@ -2761,6 +2785,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         )
         .await
     }
@@ -2783,6 +2808,7 @@ mod tests {
             true,
             true,
             false,
+            None,
         )
         .await
     }
@@ -2806,6 +2832,7 @@ mod tests {
             true,
             true,
             false,
+            None,
         )
         .await
     }
@@ -2839,6 +2866,7 @@ mod tests {
             false,
             true,
             true,
+            None,
         )
         .await
     }
@@ -2856,6 +2884,7 @@ mod tests {
             true,
             true,
             true,
+            None,
         )
         .await
     }
@@ -2881,6 +2910,8 @@ mod tests {
         env_prelocked: bool,
         // 挂上后台命令上下文（注册表 + 会话槽）。
         with_backgrounds: bool,
+        // 记忆真值（`None` = 空 store + 开关关 ⇒ 父表 15 元、永不注入）。
+        memory: Option<Vec<ys_tools_memory::MemoryEntry>>,
     ) -> Harness {
         let tmp = TempDir::new("harness");
         let subagent = subagent(&tmp.0);
@@ -3020,6 +3051,18 @@ mod tests {
                 false,
             )),
             todo.clone(),
+            {
+                // 纯内存 store：真实路径为空 ⇒ 不读盘；条目经 `add` 直接进镜像。
+                memory.as_ref().map(|entries| {
+                    let store = ys_tools_memory::MemoryStore::open(&[]);
+                    for entry in entries.iter() {
+                        store
+                            .add(&entry.id, &entry.text, entry.source.as_deref())
+                            .expect("纯内存 store 的 add 不会失败");
+                    }
+                    store
+                })
+            },
         );
         // 共享工作区 = harness 临时目录（生产侧是进程启动目录）。
         let default_workspace = tmp.0.clone();
@@ -5507,6 +5550,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         )
         .await;
 
@@ -5633,6 +5677,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         )
         .await;
 
@@ -5695,6 +5740,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         )
         .await;
 
@@ -6119,6 +6165,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         )
         .await
     }
@@ -6569,6 +6616,7 @@ mod tests {
             true,
             true,
             false,
+            None,
         )
         .await;
 
@@ -6665,6 +6713,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         )
         .await;
         h.requests.send(prompt("hi")).await.unwrap();
@@ -7441,6 +7490,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         )
         .await
     }
@@ -8578,6 +8628,84 @@ mod tests {
         shutdown(h).await;
     }
 
+    /// 记忆索引块在**回合边界**注入：`Role::Harness`、含 `<memory_index`、且**不重复堆叠**。
+    ///
+    /// 走的是真实注入路径（`factory.memory()` → `memory_inject::should_inject`）：
+    /// 第二个 `Prompt` 进来时历史里已有同一份块 ⇒ 哈希判据命中 ⇒ 不再注第二份。
+    ///
+    /// 变异：删掉 `app_loop` 的注入块 ⇒ 第一次请求里找不到 `<memory_index` ⇒ 红；
+    /// 把判据改成「每次边界都注入」⇒ 第二个 `Prompt` 的请求里出现两份 ⇒ 红。
+    #[tokio::test]
+    async fn memory_index_injected_at_turn_boundary_and_not_stacked() {
+        let log = Arc::new(CallLog::default());
+        let model = ScriptedModel::new(Vec::new(), Arc::clone(&log));
+        let mut h = spawn_app_loop_full(
+            Box::new(model),
+            false,
+            Vec::new(),
+            |_, _| {},
+            |b| b,
+            |_| None,
+            None,
+            false,
+            false,
+            false,
+            Some(vec![ys_tools_memory::MemoryEntry::new(
+                "build-rule",
+                "构建用 ./scripts/cargo-build.sh，别用裸 cargo",
+            )]),
+        )
+        .await;
+
+        h.requests.send(prompt("开始")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        h.requests.send(prompt("再来")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+
+        let requests = log.requests();
+        assert!(requests.len() >= 2, "两条 `Prompt` 至少各起一个回合");
+        for (i, request) in requests.iter().take(2).enumerate() {
+            let hits = request
+                .messages
+                .iter()
+                .filter(|m| harness_block(m, "<memory_index"))
+                .count();
+            assert_eq!(
+                hits,
+                1,
+                "第 {} 次请求应恰好带一份记忆索引块（`Role::Harness`）：{:?}",
+                i + 1,
+                request.messages
+            );
+        }
+        assert!(
+            has_text(&requests[0], "build-rule"),
+            "索引块里必须有那条记忆的 id：{:?}",
+            requests[0].messages
+        );
+
+        shutdown(h).await;
+    }
+
+    /// 开关关（空 store + `memory_enabled = false`）⇒ 回合边界永不注入记忆块。
+    ///
+    /// 父表元数/末位的开关断言在 `assembly` 的
+    /// `real_parent_table_keeps_the_child_table_as_its_byte_prefix`（那里是真实装配产物）。
+    #[tokio::test]
+    async fn memory_disabled_never_injects() {
+        let log = Arc::new(CallLog::default());
+        let model = ScriptedModel::new(Vec::new(), Arc::clone(&log));
+        let mut h = spawn_app_loop(Box::new(model), false, Vec::new()).await;
+
+        h.requests.send(prompt("开始")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        let requests = log.requests();
+        assert!(!requests.is_empty());
+        assert!(!has_text(&requests[0], "<memory_index"));
+
+        shutdown(h).await;
+    }
+
     /// `/goal clear` ⇒ 此后起回合**不再**注入目标块。
     ///
     /// 变异：`None` 臂不清 `goal` ⇒ 下一个回合仍注入 ⇒ 红。
@@ -9204,6 +9332,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         )
         .await;
 

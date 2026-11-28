@@ -83,6 +83,11 @@ pub struct AgentFactory {
     /// `todo` 工具持的就是这份 `Arc` ⇒ `/new` 的 retarget 换的是**内部路径**，
     /// 工具不需要重建。
     todo: Arc<ys_tools_todo::TodoStore>,
+    /// 跨会话记忆真值（**进程级**，与 `todo` 同一理由跨重建共享）。`None` ⇒ 开关关，
+    /// 父表不加 `remember`（工具面回到 15 元）。
+    memory: Option<Arc<ys_tools_memory::MemoryStore>>,
+    /// 当前会话 id 的共享槽 —— 后台工具与 `remember` 共读同一份。
+    session: ys_tool::SessionSlot,
 }
 
 /// [`AgentFactory::build`] 的产物。
@@ -114,6 +119,8 @@ pub struct BuiltAgent {
 
 impl AgentFactory {
     /// 冻结工作区无关的量。`limits` 是**基值**（`fixed_prompt_tokens` 由 [`build`](Self::build) 按提示词填）。
+    // 参数已到 8 个（工作区无关的量各占一个位置）；包成 struct 只会把「装配期必须显式给出」变成一层间接。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         web: WebConfig,
         catalogue: Catalogue,
@@ -121,6 +128,7 @@ impl AgentFactory {
         child_budget: Duration,
         subagents_dir: Arc<SubagentsDir>,
         todo: Arc<ys_tools_todo::TodoStore>,
+        memory: Option<Arc<ys_tools_memory::MemoryStore>>,
     ) -> Self {
         Self {
             web,
@@ -133,7 +141,14 @@ impl AgentFactory {
             subagent_handles: Arc::new(SubagentHandles::default()),
             backgrounds: None,
             todo,
+            memory,
+            session: ys_tool::SessionSlot::new(""),
         }
+    }
+
+    /// 记忆真值（`app_loop` 的回合边界注入读它；开关关时 `None` ⇒ 注入判据自然为假）。
+    pub fn memory(&self) -> Option<Arc<ys_tools_memory::MemoryStore>> {
+        self.memory.clone()
     }
 
     /// 注入后台命令上下文（**进程级**）—— 随工厂冻结。
@@ -143,8 +158,17 @@ impl AgentFactory {
     ///
     /// 未注入时工厂**不带**后台能力（父表少两元）—— 测试装配走这条。
     pub fn with_backgrounds(mut self, backgrounds: BackgroundContext) -> Self {
+        // 会话槽**借用后台上下文那一份**：`/new` / `/resume` 的同步只发生在那份上，
+        // 各持一份会让 `remember` 的 `source` 在换会话后永久停在初值。
+        self.session = backgrounds.session().clone();
         self.backgrounds = Some(backgrounds);
         self
+    }
+
+    /// 同步口：`-p` / `--json` 不挂后台上下文（推迟到后台的命令无人回收），
+    /// 但 `remember` 仍需正确的 `source` ⇒ 这两个入口直接写同一份槽。
+    pub fn sync_session(&self, session: impl Into<String>) {
+        self.session.set(session);
     }
 
     /// 清单真值的只读句柄（`Arc` 克隆）—— 入口在会话路径确定后调 [`TodoStore::retarget`]。
@@ -160,6 +184,12 @@ impl AgentFactory {
     /// 顺序照设计 §1.2「启动期」：**先探测装工具**（`toolset` 是唯一装配接缝），
     /// **再由工具表派生提示词的工具清单** —— 同一份表，清单顺序 == 注册顺序。
     pub fn build(&self, workspace: &Path) -> Result<BuiltAgent, BuildError> {
+        // **作用域随 `build(workspace)` 重算**（设计 §4.3）：会话内 `/resume` 换工作区后，
+        // 记忆必须跟着换读那一份 `MEMORY.md`，否则会读写启动目录的旧作用域。
+        if let Some(memory) = &self.memory {
+            memory.reopen(&crate::config::Config::memory_roots(workspace));
+        }
+
         // 子 agent 的工具表 = 基础 11 元表（**去掉派发工具**）—— 结构上不可能递归。
         let (base_tools, hint) = toolset::build_tools(workspace, self.web.clone());
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
@@ -237,6 +267,15 @@ impl AgentFactory {
         // （缓存前缀契约失效）；(ii) 子 agent 与父 agent 并发写同一份清单（lost update）。
         // 位置本身不影响前缀：追加段里怎么排都不动子表那 11 项。
         tools.push(ys_tools_todo::todo_tool(self.todo.clone()));
+        // **`remember` 在父表追加段末位**（`todo` 之后）。它不能进 `build_tools()` 的 11 元
+        // 基础表：子表 = 基础表 ⇒ `remember` 进了基础表就打破前缀契约（子表不再是父表 JSON
+        // 的字节前缀）。
+        if let Some(memory) = &self.memory {
+            tools.push(ys_tools_memory::remember_tool(
+                memory.clone(),
+                self.session.clone(),
+            ));
+        }
         let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
         // `run_start` 的工具元数据：名字 + spec 的 JSON 字节数（不记内容）。
         let tool_specs: Vec<(String, usize)> = specs
@@ -318,6 +357,27 @@ mod tests {
             Duration::from_secs(30),
             Arc::new(SubagentsDir::at(base.join("subagents"), false)),
             ys_tools_todo::TodoStore::open(Some(&base.join("assembly-test.todo.json"))),
+            None,
+        )
+        .with_backgrounds(backgrounds)
+    }
+
+    /// 同形工厂，但**记忆开关开** ⇒ 父表 16 元（生产形态的默认形状之一）。
+    fn factory_with_memory(base: &Path) -> AgentFactory {
+        let web = WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
+        let catalogue = crate::skills::catalogue(Vec::new(), crate::skills::Budget::default());
+        let backgrounds = BackgroundContext::new(
+            Arc::new(BackgroundTasks::new(base.join("bg"), BgLimits::default())),
+            SessionSlot::new("assembly-test"),
+        );
+        AgentFactory::new(
+            web,
+            catalogue,
+            RunLimits::default(),
+            Duration::from_secs(30),
+            Arc::new(SubagentsDir::at(base.join("subagents"), false)),
+            ys_tools_todo::TodoStore::open(Some(&base.join("assembly-test.todo.json"))),
+            Some(ys_tools_memory::MemoryStore::open(&[])),
         )
         .with_backgrounds(backgrounds)
     }
@@ -489,6 +549,118 @@ mod tests {
             "子表不得包含 `todo`"
         );
 
+        // 开关关 ⇒ 父表仍 15 元、不含 `remember`（工具面与未接线之前逐项相同）。
+        assert!(
+            !built
+                .parent_specs
+                .iter()
+                .any(|spec| spec.name == "remember"),
+            "记忆开关关时父表不得含 `remember`"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **开关开 ⇒ 父表 16 元，`remember` 在末位，子表仍是父表字节前缀。**
+    ///
+    /// 变异：把 `remember` 挪进 `build_tools()` 的 11 元基础表 ⇒ 子表不再是父表前缀、
+    /// 且子 agent 拿到记忆工具（两者都在本用例的断言范围内）。
+    /// 变异：把 `remember` 插到 `todo` **之前** ⇒ 末位断言变红（前缀仍绿，追加段内
+    /// 相对顺序不影响子表那 11 项）。
+    #[test]
+    fn real_parent_table_appends_remember_when_memory_is_enabled() {
+        let base = unique_dir("parent_memory");
+        let f = factory_with_memory(&base);
+        let built = f.build(&base).unwrap();
+
+        let parent_names: Vec<&str> = built
+            .parent_specs
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect();
+        assert_eq!(parent_names.len(), 16, "开关开时父表应为 16 元");
+        assert_eq!(
+            built.child_specs.len(),
+            11,
+            "子表恒 11 元（记忆工具不进子表）"
+        );
+        assert_eq!(parent_names.last().copied(), Some("remember"));
+        assert_eq!(
+            &parent_names[parent_names.len() - 2..],
+            &["todo", "remember"],
+            "`remember` 紧跟在 `todo` 之后（追加段末位）"
+        );
+        assert!(
+            !built.child_specs.iter().any(|spec| spec.name == "remember"),
+            "子表不得含 `remember`"
+        );
+
+        // 前缀不变量：子表 11 元仍是父表 JSON 的字节前缀（`]` 换 `,`）。
+        let parent_json = serde_json::to_string(&built.parent_specs).unwrap();
+        let child_json = serde_json::to_string(&built.child_specs).unwrap();
+        assert!(
+            parent_json.starts_with(&child_json[..child_json.len() - 1]),
+            "追加 `remember` 后子表仍必须是父表 JSON 的字节前缀"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `build(workspace)` 重算记忆作用域（`/resume` 换工作区的支撑，设计 §4.3）。
+    #[test]
+    fn build_rescopes_memory_to_the_new_workspace() {
+        use crate::test_env::{EnvRestore, env_lock};
+
+        let _guard = env_lock();
+        let home = unique_dir("memory_home");
+        let _env = EnvRestore::capture(&["HOME", "USERPROFILE"]);
+        // SAFETY: 调用方持有 env_lock，独占这两个 key 的修改与恢复。
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("USERPROFILE");
+        }
+
+        let a = unique_dir("memory_a");
+        let b = unique_dir("memory_b");
+        for (dir, text) in [(&a, "属于 A 的事实"), (&b, "属于 B 的事实")] {
+            let layer = dir.join(".yushan").join("memory");
+            std::fs::create_dir_all(&layer).unwrap();
+            std::fs::write(layer.join("MEMORY.md"), format!("- {text} (same)\n")).unwrap();
+        }
+
+        // 启动期以 A 为作用域（`build` 里 `reopen` 生效）。
+        let boot = unique_dir("memory_boot");
+        let store = ys_tools_memory::MemoryStore::open(&[
+            boot.join(".yushan").join("memory"),
+            home.join(".yushan").join("memory"),
+        ]);
+        let f = AgentFactory::new(
+            WebConfig::offline(FetchedDir::Temp(boot.join("fetched"))),
+            crate::skills::catalogue(Vec::new(), crate::skills::Budget::default()),
+            RunLimits::default(),
+            Duration::from_secs(30),
+            Arc::new(SubagentsDir::at(boot.join("subagents"), false)),
+            ys_tools_todo::TodoStore::open(None),
+            Some(store.clone()),
+        );
+
+        f.build(&a).unwrap();
+        assert!(
+            store.index_block().contains("属于 A 的事实"),
+            "build(A) 后应读 A：{}",
+            store.index_block()
+        );
+
+        f.build(&b).unwrap();
+        let block = store.index_block();
+        assert!(
+            block.contains("属于 B 的事实"),
+            "build(B) 后应读 B：{block}"
+        );
+        assert!(!block.contains("属于 A 的事实"), "A 必须消失：{block}");
+
+        for dir in [&home, &a, &b, &boot] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

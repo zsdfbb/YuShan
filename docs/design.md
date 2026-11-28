@@ -426,7 +426,7 @@ flowchart TB
 | --- | --- |
 | Model、Tool、Session 接口 | Coding Prompt 和默认配置 |
 | BasicLoop、Event、Hook | 项目上下文发现 |
-| Registry 和插件加载 | 15 个工具（父表；基础 11 元 + 追加段，见下「默认工具」） |
+| Registry 和插件加载 | 16 个工具（父表；基础 11 元 + 追加段，见下「默认工具」；`remember` 需 `YUSHAN_MEMORY` 开） |
 | 通用消息和运行状态 | CLI、TUI 和 coding session |
 
 第一版优先使用 `BasicLoop + Coding Tools + Coding Hooks + Coding Prompt`。只有在需要自动验证、失败修复、特殊压缩或任务阶段管理时，才增加独立的 `CodingLoop`。

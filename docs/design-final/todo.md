@@ -182,10 +182,11 @@
 
 ### 1.10 工具表位次
 
-父表 **15 元** = 基础 11 元（`read` `write` `edit` `bash` `grep` `find` `ls` `ocr` `view_image` `websearch` `webfetch`）
-+ 追加段 `bash_bg` → `subagent_async` → `subagent_send` → `todo`；子表 **11 元**（general）/ **9 元**（explore，去掉 `write` / `edit`）。
-`todo` 排在追加段**末位**：父 JSON 仍以子 JSON 去掉末尾 `]` 开头 ⇒ 子表命中父的前缀缓存。
-锚点与位次断言在 `apps/coding-agent/src/toolset.rs:802-859`（`parent_specs.len() == 15` 在 `:838`，追加段顺序在 `:854-859`）。
+父表 **16 元** = 基础 11 元（`read` `write` `edit` `bash` `grep` `find` `ls` `ocr` `view_image` `websearch` `webfetch`）
++ 追加段 `bash_bg` → `subagent_async` → `subagent_send` → `todo` → `remember`；子表 **11 元**（general）/ **9 元**（explore，去掉 `write` / `edit`）。
+`remember` 仅在 `YUSHAN_MEMORY` 开时进表（关时父表仍是 15 元）。
+`todo` / `remember` 排在追加段**末位**：父 JSON 仍以子 JSON 去掉末尾 `]` 开头 ⇒ 子表命中父的前缀缓存。
+锚点与位次断言在 `apps/coding-agent/src/toolset.rs:811-880`（`parent_specs.len() == 16` 在 `:854`，追加段顺序在 `:877-879`）。
 
 ### 1.11 变异测试
 
@@ -309,6 +310,6 @@ TUI 在 `app_loop.rs:861-870` 直接构造 `Message`。追问回合**不再**「
 | 三态推进 | `apps/coding-agent/src/turn_advance.rs:58-125` |
 | `/goal` 命令解析 | `crates/ys-tui-coding/src/commands.rs` |
 | 两条入口接线 | `apps/coding-agent/src/app_loop.rs:783-1004`、`apps/coding-agent/src/main.rs:2320` |
-| 工具表位次（15 / 11） | `apps/coding-agent/src/toolset.rs:802-859`、`apps/coding-agent/src/assembly.rs:224-239` |
+| 工具表位次（16 / 11） | `apps/coding-agent/src/toolset.rs:811-880`、`apps/coding-agent/src/assembly.rs:237-280` |
 | 多回合不死锁 | `apps/coding-agent/src/main.rs:4649` |
 | 变异测试清单 | `scripts/goal-mutation.py` |

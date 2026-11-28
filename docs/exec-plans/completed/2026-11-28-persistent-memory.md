@@ -1,7 +1,7 @@
 # 执行计划：persistent-memory（跨会话长期记忆）
 
 > 对应设计：`docs/arch/persistent-memory/design.md`
-> 对应设计计划：`docs/design-plans/2026-11-28-persistent-memory.md`（含 Phase 1 的三处裁定）
+> 对应设计计划：`docs/design-plans/completed/2026-11-28-persistent-memory.md`（含 Phase 1 的三处裁定）
 > 决策记录：ADR-0076
 > 日期：2026-11-28
 > 纪律：每个 `impl` 与它的 `test` 成对；同单元文件集互不相交；构建/测试入口
@@ -16,8 +16,8 @@
 | U3 | `store` 六道护栏全在结构侧；**落盘失败 ⇒ `Err` 且内存不变**；`/new` 不清空 | `adapters/tools-memory/src/store.rs`, `adapters/tools-memory/src/lib.rs` | U2 | L | deep |
 | U4 | `remember` 三动作闭集；拒绝原因回喂模型；**不声明** `is_concurrency_safe` | `adapters/tools-memory/src/tool.rs` | U1, U2 | M | deep |
 | U5 | 注入判据 = 索引非空 ∧ 历史无同哈希标记；`/resume` 旧块重注、压缩后自愈 | `apps/coding-agent/src/memory_inject.rs` | U2 | S | deep |
-| U6 | 开关默认关；父表 16 元且 `remember` 在追加段末位、子表仍是父表字节前缀 | `apps/coding-agent/src/config.rs`, `apps/coding-agent/src/toolset.rs`, `apps/coding-agent/src/tool_prompts.rs` | U3, U4 | M | deep |
-| U7 | 端到端接线：`main` 建 store、`assembly` 追加工具、`app_loop` 注入 | `apps/coding-agent/src/main.rs`, `apps/coding-agent/src/assembly.rs`, `apps/coding-agent/src/app_loop.rs` | U5, U6 | M | deep |
+| U6 | 开关默认关；`remember` 的 prompt 声明进父表追加段末位 | `apps/coding-agent/src/config.rs`, `apps/coding-agent/src/tool_prompts.rs` | U3, U4 | S | deep |
+| U7 | 端到端接线：父表 16 元且子表仍是父表字节前缀；`main` 建 store、`app_loop` 注入 | `apps/coding-agent/src/toolset.rs`, `apps/coding-agent/src/assembly.rs`, `apps/coding-agent/src/main.rs`, `apps/coding-agent/src/app_loop.rs` | U5, U6 | M | deep |
 
 **拓扑序**：{U1, U2} → {U3, U4, U5} → U6 → U7。
 U1 与 U2 文件集互不相交且无依赖，开局即可并行；U3 / U4 / U5 三者亦然。最大并行 3。
@@ -75,24 +75,25 @@ U4 依赖 U1 是因为 `remember` 要持 `ys_tool::SessionSlot` 写 `source`；U
 - **验证命令**：`./scripts/cargo-build.sh test -p ys-coding-agent memory_inject`
 - **变异靶**：判据退回「有标记就不注」⇒ `/resume` 用例红；删「找不到标记」分支 ⇒ 压缩自愈红。
 
-### U6 — 开关 + 工具表装配（父表 15 → 16）
+### U6 — 开关 + prompt 声明
 
-- **不变量**：默认关（env > `config.json` > `false`，非法值记日志后回落）；`remember` 排在追加段
-  **末位**（`todo` 之后）⇒ 子表 11 元仍是父表 JSON 的**字节前缀**。
-- **files**：`apps/coding-agent/src/config.rs`、`apps/coding-agent/src/toolset.rs`、
-  `apps/coding-agent/src/tool_prompts.rs`
-- **验证命令**：`./scripts/cargo-build.sh test -p ys-coding-agent toolset config`
-- **变异靶**：把 `remember` 挪进 `build_tools` 的 11 元基础表 ⇒ 子表不再是父表前缀，用例红；
-  开关默认改 `true` ⇒ 用例红。
+- **不变量**：默认关（env > `config.json` > `false`，非法值记日志后回落）；
+  `remember` 的 snippet + guideline 直接追加在 `todo` 之后，**不动既有条目**。
+- **files**：`apps/coding-agent/src/config.rs`、`apps/coding-agent/src/tool_prompts.rs`
+- **验证命令**：`./scripts/cargo-build.sh test -p ys-coding-agent config tool_prompts`
+- **变异靶**：默认改 `true` ⇒ 用例红；env 优先级反转 ⇒ 用例红。
+- **与 U7 的分工**：本单元**不**改任何元数断言、不碰工具表 —— 否则「断言 16 元但工具未加」会让测试红。
 
-### U7 — 端到端接线
+### U7 — 端到端接线（父表 15 → 16）
 
-- **不变量**：`main` 建 store 紧挨 `TodoStore::open`；启动期提示并入 `startup_hints` 同一条
-  （绝不覆盖）；`app_loop` 在清单注入之后再并列一块（目标块之后）。
-- **files**：`apps/coding-agent/src/main.rs`、`apps/coding-agent/src/assembly.rs`、
-  `apps/coding-agent/src/app_loop.rs`、`Cargo.toml`
+- **不变量**：`remember` 排在追加段**末位**（`todo` 之后）⇒ 子表 11 元仍是父表 JSON 的
+  **字节前缀**；`main` 建 store 紧挨 `TodoStore::open`；启动期提示并入 `startup_hints`
+  同一条（绝不覆盖）；`app_loop` 在清单注入之后再并列一块。
+- **files**：`apps/coding-agent/src/toolset.rs`、`apps/coding-agent/src/assembly.rs`、
+  `apps/coding-agent/src/main.rs`、`apps/coding-agent/src/app_loop.rs`
 - **验证命令**：`./scripts/par-test.sh`（全量）+ `./scripts/cargo-build.sh clippy --all-targets`
-- **变异靶**：`app_loop` 注入块删掉 ⇒ 端到端用例红；`startup_hints` 用 `=` 覆盖 ⇒ 五源合并用例红。
+- **变异靶**：把 `remember` 挪进 `build_tools` 的 11 元基础表 ⇒ 子表不再是父表前缀，用例红；
+  `app_loop` 注入块删掉 ⇒ 端到端用例红；`startup_hints` 用 `=` 覆盖 ⇒ 五源合并用例红。
 
 ## 不在本计划内（明确不做）
 

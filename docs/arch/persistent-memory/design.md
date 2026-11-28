@@ -575,7 +575,7 @@ model → remember{action, id, text}
 
 **召回**
 ```
-回合边界（app_loop，紧跟清单注入之后）
+回合边界（app_loop，紧跟清单 / 目标块注入之后）
    → should_inject：索引非空 ∧ 历史里不存在「哈希 == 当前」的标记？
    → append Message{ role: Harness, content: index_block() }
      （直接 append、不发事件 ⇒ UI 不显示；出站映射 user，TUI 画成 System 行）

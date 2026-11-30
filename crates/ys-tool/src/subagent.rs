@@ -46,6 +46,11 @@ pub trait SubagentRunner: Send + Sync {
     fn send(&self, _handle: &str, _message: &str) -> Result<(), String> {
         Err("本实现不支持向子 agent 发送消息".to_string())
     }
+
+    /// 当前**仍在运行**的子 agent：`(handle, label)`，按 handle 升序。派发前据它判断是否重复。
+    fn live(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -77,5 +82,11 @@ mod tests {
             result.is_err(),
             "经 trait object 调用默认 spawn 仍应返回 Err，实际为：{result:?}"
         );
+    }
+
+    /// 没有派发能力的实现方没有在跑的 agent ⇒ 清单为空（不是「看不到」，是「确实没有」）。
+    #[test]
+    fn default_live_is_empty() {
+        assert!(NoDispatch.live().is_empty());
     }
 }

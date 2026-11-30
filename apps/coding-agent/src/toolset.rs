@@ -577,13 +577,14 @@ pub(crate) mod tests {
         let mut parent_specs = specs.clone();
         parent_specs.push(bash_bg_spec(&dir));
         parent_specs.push(crate::subagent::SubagentAsyncTool::new().spec());
+        parent_specs.push(crate::subagent::SubagentListTool::new().spec());
         parent_specs.push(crate::subagent::SubagentSendTool::new().spec());
         parent_specs.push(ys_tools_todo::todo_tool(ys_tools_todo::TodoStore::open(None)).spec());
         parent_specs.push(remember_spec());
         assert_eq!(
             parent_specs.len(),
-            16,
-            "父表应为 16 元（11 基础 + bash_bg + subagent_async + subagent_send + todo + remember）"
+            17,
+            "父表应为 17 元（11 基础 + bash_bg + subagent_async + subagent_list + subagent_send + todo + remember）"
         );
         // 合同：父表不得含同步 `subagent`（只能用 `==` 精确比较，改 `contains` 会让断言恒真）。
         assert!(
@@ -591,13 +592,14 @@ pub(crate) mod tests {
             "同步 `subagent` 工具已删除，父表不得含它（子 agent 靠 `subagent_async` 派发）"
         );
         assert_eq!(
-            parent_specs[parent_specs.len() - 5..]
+            parent_specs[parent_specs.len() - 6..]
                 .iter()
                 .map(|spec| spec.name.as_str())
                 .collect::<Vec<&str>>(),
             vec![
                 "bash_bg",
                 "subagent_async",
+                "subagent_list",
                 "subagent_send",
                 "todo",
                 "remember"
@@ -648,7 +650,7 @@ pub(crate) mod tests {
         );
         // 父表指纹锚：覆盖基础 11 元 + 追加段，补上 `fp_tools` 对追加段 schema 漂移的静默盲区。
         assert_eq!(
-            fp_parent, 0x7a98e6e566573bcd_u64,
+            fp_parent, 0x746521a6e1f6d434_u64,
             "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
 

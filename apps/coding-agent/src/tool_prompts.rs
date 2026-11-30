@@ -2,7 +2,7 @@
 
 use ys_tool::{Gate, GuidelineBlock, Scope, ToolPrompt};
 
-use crate::prompt::SUBAGENT_SEND_DESCRIPTION;
+use crate::prompt::{SUBAGENT_LIST_DESCRIPTION, SUBAGENT_SEND_DESCRIPTION};
 
 /// guideline 块的**全局位次**。升序即渲染序；`slot` 一变前缀字节就变（故用命名常量 —— 插一块到中间会重编号整表）。
 pub(crate) mod slot {
@@ -52,14 +52,16 @@ pub(crate) mod slot {
     pub(crate) const SUBAGENT_COST: u16 = 21;
     /// `subagent_async` ⑨：成批派发探索。
     pub(crate) const SUBAGENT_EXPLORE: u16 = 22;
+    /// `subagent_list`：派发前先看在跑的。
+    pub(crate) const SUBAGENT_LIST: u16 = 23;
     /// `subagent_send`：给仍在跑的子 agent 插话。
-    pub(crate) const SUBAGENT_SEND: u16 = 23;
+    pub(crate) const SUBAGENT_SEND: u16 = 24;
 
     /// `todo` 清单 —— 父表追加段倒数第二位（在 `subagent_send` 之后）。
-    pub(crate) const TODO_MAINTAIN: u16 = 24;
+    pub(crate) const TODO_MAINTAIN: u16 = 25;
 
     /// `remember` 长期记忆 —— 父表追加段**末位**（在 `todo` 之后）。
-    pub(crate) const REMEMBER_WHEN: u16 = 25;
+    pub(crate) const REMEMBER_WHEN: u16 = 26;
 }
 
 /// 把多行字面量折成一个 `String` 块（`lines` 的每一项渲染成一行 `- {line}`）。
@@ -344,6 +346,18 @@ fn build() -> Vec<ToolPrompt> {
                      `mode=\"explore\"` so they run in parallel, then trust their `path:line` \
                      findings. For one or two small lookups, search directly — an agent's cold \
                      start costs more than the lookup itself.",
+                ],
+            ),
+        ]),
+        ToolPrompt::new("subagent_list", SUBAGENT_LIST_DESCRIPTION).with_guidelines(vec![
+            this_tool(
+                slot::SUBAGENT_LIST,
+                &[
+                    "Call `subagent_list` BEFORE dispatching when work may already be in flight: \
+                     it returns every running sub-agent with its handle and label. If one already \
+                     covers the task, steer it with `subagent_send` instead of starting a second \
+                     agent on the same files \u{2014} two writers on one file overwrite each other, and \
+                     the damage usually surfaces late (a compile error, not a failing test)",
                 ],
             ),
         ]),

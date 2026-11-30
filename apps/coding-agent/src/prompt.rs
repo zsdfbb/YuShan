@@ -147,6 +147,10 @@ fn skill_section(lines: &str, has_subagent: bool) -> String {
     )
 }
 
+/// `subagent_list` 的 description —— 与 `tool_snippet` 是同一份字串（schema 与清单不得说两样话）。
+pub(crate) const SUBAGENT_LIST_DESCRIPTION: &str = "List the sub-agents that are still running (handle + label); check it before dispatching, \
+     so you can steer an existing one instead of duplicating work";
+
 /// `subagent_send` 的 description —— `SubagentSendTool::spec()` 与 `tool_snippet` 必须是**同一份字串**（schema 与清单不得说两样话）。
 pub(crate) const SUBAGENT_SEND_DESCRIPTION: &str =
     "Send a message to a sub-agent that is still running; it sees it on its next round";
@@ -435,13 +439,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 派发工具的 snippet **逐字**钉死（它只出现在父表的真实工具表里，不在基础 11 元中，故上一用例的全表循环覆盖不到它）。
+    /// 派发工具的 snippet **逐字**钉死（它们只出现在父表的真实工具表里，不在基础 11 元中，故上一用例的全表循环覆盖不到它们）。
     #[test]
     fn subagent_snippet_is_verbatim() {
         assert_eq!(
             tool_snippet("subagent_async"),
             "Start a sub-agent in the background and get a handle immediately; its result arrives automatically when it finishes"
         );
+        // `subagent_list` 的 snippet 与 `SubagentListTool::spec()` 是同一份串；「派发前先查」是本条承重语义。
+        assert_eq!(tool_snippet("subagent_list"), SUBAGENT_LIST_DESCRIPTION);
     }
 
     /// `grep` / `find` / `ls` / `ocr` / `websearch` / `webfetch` 的 snippet **逐字**钉死：非兜底断言只证明「有专属文案」，证不了「文案说对了」，而这几条都是**模型行为的输入**。

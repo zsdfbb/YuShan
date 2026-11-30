@@ -965,6 +965,73 @@ impl SubagentRunner for AppSubagentRunner<'_> {
     fn send(&self, handle: &str, message: &str) -> Result<(), String> {
         self.handles.send(handle, message)
     }
+
+    fn live(&self) -> Vec<(String, String)> {
+        self.handles
+            .live_labels()
+            .into_iter()
+            .map(|(handle, label)| (handle, label.to_string()))
+            .collect()
+    }
+}
+
+/// 当前在跑的子 agent 清单：模型在**派发前**据此判断是否真的需要新开一个。
+pub struct SubagentListTool;
+
+impl SubagentListTool {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for SubagentListTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl Tool for SubagentListTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            "subagent_list",
+            crate::prompt::SUBAGENT_LIST_DESCRIPTION,
+            serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        )
+    }
+
+    /// 只读快照（不动注册表、不跑子 agent）⇒ 与其它只读工具一样可并发。
+    fn is_concurrency_safe(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, _input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
+        let runner = ctx
+            .subagent
+            .ok_or_else(|| ToolError::Execution("本回合未挂载 subagent 能力".into()))?;
+        Ok(ToolResult::text(roster_body(runner), false))
+    }
+}
+
+/// 清单正文：`subagent_list` 的返回值，也是派发前该看的东西。
+fn roster_body(runner: &dyn SubagentRunner) -> String {
+    let live = runner.live();
+    if live.is_empty() {
+        return "No sub-agents are running.".to_string();
+    }
+    let rows: String = live
+        .iter()
+        .map(|(handle, label)| format!("\n- {handle}: {label}"))
+        .collect();
+    format!(
+        "{} sub-agent(s) still running. If one of them already covers your task, use \
+         `subagent_send` to steer it instead of dispatching a duplicate:{rows}",
+        live.len()
+    )
 }
 
 /// 句柄格式化：`sa{turn}.{n}`——形状只此一处定义。
@@ -4334,6 +4401,96 @@ mod tests {
         fn send(&self, _handle: &str, _message: &str) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    /// `subagent_list` 的正文：空时说「没在跑」，非空时逐个列出 handle + label，并提示「先催促再重派」。
+    #[test]
+    fn roster_body_lists_running_subagents_and_says_so_when_empty() {
+        struct Roster(Vec<(String, String)>);
+        impl SubagentRunner for Roster {
+            fn live(&self) -> Vec<(String, String)> {
+                self.0.clone()
+            }
+        }
+
+        let empty = roster_body(&Roster(Vec::new()));
+        assert!(
+            empty.contains("No sub-agents are running"),
+            "空清单必须明确说「没在跑」，不能返回空串让模型猜；实际 {empty:?}"
+        );
+
+        let two = roster_body(&Roster(vec![
+            ("sa1.1".to_string(), "读配置".to_string()),
+            ("sa2.3".to_string(), "查日志".to_string()),
+        ]));
+        assert!(
+            two.contains("sa1.1: 读配置") && two.contains("sa2.3: 查日志"),
+            "清单必须同时给出 handle 与 label；实际 {two:?}"
+        );
+        assert!(
+            two.contains("2 sub-agent(s)"),
+            "条数要明写，模型看数字就能判断是不是自己派的那批；实际 {two:?}"
+        );
+        assert!(
+            two.contains("subagent_send"),
+            "清单旁必须指出「已有覆盖就去 steer」，否则等于只给数据不给结论；实际 {two:?}"
+        );
+    }
+
+    /// `subagent_list` 工具的本体：从注册表读到在跑的 agent，收尾后自动清空。
+    #[tokio::test]
+    async fn list_tool_reports_the_live_registry() {
+        use std::sync::atomic::AtomicU32;
+        use ys_protocol::QueueBoundarySource;
+
+        let base = unique_subagent_test_dir("live_roster");
+        let handles = Arc::new(SubagentHandles::default());
+        let own = Arc::new(QueueBoundarySource::new());
+        handles.register("sa1.1", own.clone(), Arc::from("U1 骨架"));
+
+        let runner = AppSubagentRunner::new(
+            None,
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+            "child prompt".to_string(),
+            "explore prompt".to_string(),
+            RunLimits::new(3),
+            Duration::from_secs(30),
+            base.clone(),
+            WebConfig::offline(ys_tools_web::FetchedDir::Temp(base.join("fetched"))),
+            Arc::new(SubagentsDir::at(base.join("artifacts"), false)),
+            Arc::new(UsageTotals::default()),
+            None,
+            Arc::new(PendingResults::default()),
+            Arc::new(LiveSubagents::default()),
+        )
+        .with_handles(handles)
+        .with_turn(Arc::new(AtomicU32::new(1)));
+
+        let ctx =
+            ToolContext::new(None, PathBuf::from("."), PathBuf::from(".")).with_subagent(&runner);
+        let body = SubagentListTool::new()
+            .call(serde_json::json!({}), ctx)
+            .await
+            .expect("空参调用必须成功")
+            .content;
+        assert!(
+            body.contains("sa1.1: U1 骨架") && body.contains("1 sub-agent(s)"),
+            "工具输出必须来自真实注册表（不是另拼一份）；实际 {body:?}"
+        );
+
+        drop(own);
+        let ctx =
+            ToolContext::new(None, PathBuf::from("."), PathBuf::from(".")).with_subagent(&runner);
+        let body = SubagentListTool::new()
+            .call(serde_json::json!({}), ctx)
+            .await
+            .expect("空参调用必须成功")
+            .content;
+        assert!(
+            body.contains("No sub-agents are running"),
+            "子 agent 收尾后清单必须随注册表一起清空；实际 {body:?}"
+        );
     }
 
     /// 入参主题必须**逐字**交给 runner，缺失即报错（空串则侧栏全是空 label）。

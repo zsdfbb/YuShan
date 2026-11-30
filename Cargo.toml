@@ -17,6 +17,7 @@ members = [
     "adapters/tools-todo",
     "adapters/tools-web",
     "apps/coding-agent",
+    "apps/weixin-channel",
 ]
 
 [workspace.package]

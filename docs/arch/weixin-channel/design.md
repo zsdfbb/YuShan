@@ -210,22 +210,26 @@ apps/weixin-channel/
 | `ilink/*` | 4 端点、8 态登录、长轮询 | 新 | 同上 `ilink/` |
 | 核心 crate | **零改动** | — | — |
 
-| 模块 | 行数 |
-|---|---|
-| `main.rs` | 130 |
-| `config.rs` | 80 |
-| `ilink/proto.rs` | 200 |
-| `ilink/mod.rs` | 240 |
-| `ilink/login.rs` | 190 |
-| `ilink/poll.rs` | 150 |
-| `turn/argv.rs` | 70 |
-| `turn/reduce.rs` | 150 |
-| `turn/mod.rs` | 190 |
-| `render.rs` | 230 |
-| `state.rs` | 180 |
-| `bridge.rs` | 270 |
-| `outbound.rs` | 110 |
-| **合计** | **≈2190** |
+| 模块 | 预估 | 实测（不含 `#[cfg(test)]` 之后的行） |
+|---|---|---|
+| `main.rs` | 130 | 56 |
+| `config.rs` | 80 | 59 |
+| `ilink/proto.rs` | 200 | 231 |
+| `ilink/mod.rs` | 240 | 247 |
+| `ilink/login.rs` | 190 | 90 |
+| `ilink/poll.rs` | 150 | 62 |
+| `turn/argv.rs` | 70 | 63 |
+| `turn/reduce.rs` | 150 | 221 |
+| `turn/mod.rs` | 190 | 145 |
+| `render.rs` | 230 | 229 |
+| `state.rs` | 180 | 193 |
+| `bridge.rs` | 270 | 535 |
+| `outbound.rs` | 110 | 84 |
+| **合计** | **≈2190** | **2215** |
+
+实测与预估差 1.1%，但分布挪了：`bridge.rs` 吃下 `main.rs` 未做的那部分装配
+（子命令现在是 stub，真正的编排在 bridge），`login.rs` / `poll.rs` 比预估薄
+（协议细节集中在 `proto.rs` 与 `mod.rs`）。含测试共 3123 行。
 
 **依赖方向**：`apps/weixin-channel` 是叶子，不被任何 crate 依赖，自身也不依赖 `ys-*` 任何 crate ——
 它通过**进程边界**（argv + env + stdout）而非 Rust 类型与 agent 耦合。

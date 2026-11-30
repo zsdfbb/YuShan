@@ -9,15 +9,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
-use crate::config::{
-    sessions_dir, MAX_GRAPHEMES, MAX_INBOUND_BYTES, QUEUE_DEPTH, QUEUE_WAIT_SECS,
-};
+use crate::config::{MAX_GRAPHEMES, MAX_INBOUND_BYTES, QUEUE_DEPTH, QUEUE_WAIT_SECS, sessions_dir};
 use crate::ilink::poll::Poller;
 use crate::ilink::{IlinkClient, IlinkError, WeixinMessage};
 use crate::outbound::{send_text, send_typing, typing_should_fire};
 use crate::state::{State, StateError, StateFile, UserState};
-use crate::turn::argv::{should_resume, TurnRequest};
-use crate::turn::{run_turn, TurnOutcome, TurnStop};
+use crate::turn::argv::{TurnRequest, should_resume};
+use crate::turn::{TurnOutcome, TurnStop, run_turn};
 
 /// 全局并发上限。
 const MAX_CONCURRENT_TURNS: usize = 4;
@@ -84,7 +82,12 @@ pub fn route(msg: &WeixinMessage, state: &State) -> Route {
         return Route::Command(command);
     }
     let user = msg.from_user_id.as_deref().map(str::trim).unwrap_or("");
-    if user.is_empty() || !state.allowed_users.iter().any(|allowed| allowed.trim() == user) {
+    if user.is_empty()
+        || !state
+            .allowed_users
+            .iter()
+            .any(|allowed| allowed.trim() == user)
+    {
         return Route::Denied;
     }
     Route::Ask { prompt: text }
@@ -144,8 +147,18 @@ pub async fn handle_message(
     msg: &WeixinMessage,
     state: &mut State,
 ) -> Result<(), BridgeError> {
-    let user = msg.from_user_id.as_deref().map(str::trim).unwrap_or("").to_string();
-    let context = msg.context_token.as_deref().map(str::trim).unwrap_or("").to_string();
+    let user = msg
+        .from_user_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let context = msg
+        .context_token
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
     match route(msg, state) {
         Route::Ignore => Ok(()),
         Route::Denied => {
@@ -179,7 +192,16 @@ pub async fn handle_message(
             let entry = state.users.get(&user).cloned().unwrap_or_default();
             let request = plan_turn(&entry, &prompt, cfg.model.clone());
             let ticket = ensure_ticket(cfg, client, state, &user, &context).await;
-            run_and_reply(cfg, client, &user, &context, &request, entry.generation, ticket).await
+            run_and_reply(
+                cfg,
+                client,
+                &user,
+                &context,
+                &request,
+                entry.generation,
+                ticket,
+            )
+            .await
         }
     }
 }
@@ -197,9 +219,8 @@ pub async fn run(cfg: BridgeConfig) -> Result<(), BridgeError> {
                 "状态里缺 bot_token / base_url，先跑 login",
             )));
         }
-        let client = Arc::new(
-            IlinkClient::new(state.base_url.clone()).with_token(state.bot_token.clone()),
-        );
+        let client =
+            Arc::new(IlinkClient::new(state.base_url.clone()).with_token(state.bot_token.clone()));
         let mut polling = spawn_poller(Arc::clone(&poller), Arc::clone(&client));
         let outcome = tokio::select! {
             signal = exit_signal() => Exit::Signal(signal),
@@ -263,7 +284,13 @@ async fn run_and_reply(
     let current = cfg
         .state
         .read()
-        .map(|state| state.users.get(user).map(|entry| entry.generation).unwrap_or(generation))
+        .map(|state| {
+            state
+                .users
+                .get(user)
+                .map(|entry| entry.generation)
+                .unwrap_or(generation)
+        })
         .unwrap_or(generation);
     if !turn_is_current(&result.outcome, current) {
         record(&log_path(), &format!("{user} 回合已被 /new 作废，丢弃出站"));
@@ -308,7 +335,11 @@ async fn ensure_ticket(
     user: &str,
     context: &str,
 ) -> String {
-    let cached = state.users.get(user).map(|e| e.typing_ticket.clone()).unwrap_or_default();
+    let cached = state
+        .users
+        .get(user)
+        .map(|e| e.typing_ticket.clone())
+        .unwrap_or_default();
     if !cached.is_empty() {
         return cached;
     }
@@ -378,13 +409,24 @@ fn truncate_inbound(text: &str) -> String {
     if text.len() <= MAX_INBOUND_BYTES {
         return text.to_string();
     }
-    let cut = (0..=MAX_INBOUND_BYTES).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
-    record(&log_path(), &format!("入站超限，截断 {} 字节", text.len() - cut));
+    let cut = (0..=MAX_INBOUND_BYTES)
+        .rev()
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(0);
+    record(
+        &log_path(),
+        &format!("入站超限，截断 {} 字节", text.len() - cut),
+    );
     text[..cut].to_string()
 }
 
 fn parse_command(text: &str) -> Option<Command> {
-    match text.split_whitespace().next()?.to_ascii_lowercase().as_str() {
+    match text
+        .split_whitespace()
+        .next()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "/new" => Some(Command::New),
         "/reset" => Some(Command::Reset),
         "/status" => Some(Command::Status),
@@ -413,7 +455,10 @@ fn save_context(entry: &mut UserState, context: &str, now: u64) {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn log_path() -> PathBuf {
@@ -425,7 +470,11 @@ fn record(path: &std::path::Path, line: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
         return;
     };
     let _ = writeln!(file, "[{}] {line}", now_secs());
@@ -453,7 +502,11 @@ fn user_lock(user: &str) -> Arc<AsyncMutex<()>> {
     static TABLE: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
     let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = table.lock().unwrap_or_else(|err| err.into_inner());
-    Arc::clone(guard.entry(user.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))))
+    Arc::clone(
+        guard
+            .entry(user.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    )
 }
 
 /// 回合槽位：队列额度、串行锁、全局并发额度。
@@ -467,8 +520,13 @@ struct TurnGuard {
 async fn acquire_turn(user: &str) -> Option<TurnGuard> {
     let queue = user_slot(user).try_acquire_owned().ok()?;
     let wait = Duration::from_secs(QUEUE_WAIT_SECS);
-    let serial = tokio::time::timeout(wait, user_lock(user).lock_owned()).await.ok()?;
-    let global = tokio::time::timeout(wait, turn_slot().acquire_owned()).await.ok()?.ok()?;
+    let serial = tokio::time::timeout(wait, user_lock(user).lock_owned())
+        .await
+        .ok()?;
+    let global = tokio::time::timeout(wait, turn_slot().acquire_owned())
+        .await
+        .ok()?
+        .ok()?;
     Some(TurnGuard {
         _queue: queue,
         _serial: serial,
@@ -492,7 +550,7 @@ fn spawn_poller(
 }
 
 async fn exit_signal() -> String {
-    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::signal::unix::{SignalKind, signal};
     let Ok(mut term) = signal(SignalKind::terminate()) else {
         let _ = tokio::signal::ctrl_c().await;
         return "SIGINT".to_string();
@@ -556,7 +614,9 @@ mod tests {
                 .map(|body| {
                     vec![crate::ilink::MessageItem {
                         item_type: Some(1),
-                        text_item: Some(crate::ilink::TextItem { text: body.to_string() }),
+                        text_item: Some(crate::ilink::TextItem {
+                            text: body.to_string(),
+                        }),
                         ..Default::default()
                     }]
                 })
@@ -578,24 +638,38 @@ mod tests {
 
         let mut group = inbound("wxid_a", Some("hi"));
         group.group_id = Some("group-1".to_string());
-        assert_eq!(route(&group, &state), Route::Ignore, "群聊要先于 message_type 排除");
+        assert_eq!(
+            route(&group, &state),
+            Route::Ignore,
+            "群聊要先于 message_type 排除"
+        );
 
         let mut peer = inbound("wxid_a", Some("hi"));
         peer.group_id = Some("group-1".to_string());
         peer.message_type = Some(1);
-        assert_eq!(route(&peer, &state), Route::Ignore, "群内他人发言 type 也是 1");
+        assert_eq!(
+            route(&peer, &state),
+            Route::Ignore,
+            "群内他人发言 type 也是 1"
+        );
 
         let mut bot = inbound("wxid_a", Some("hi"));
         bot.message_type = Some(2);
         assert_eq!(route(&bot, &state), Route::Ignore);
 
         assert_eq!(route(&inbound("wxid_a", None), &state), Route::Ignore);
-        assert_eq!(route(&inbound("wxid_a", Some("   ")), &state), Route::Ignore);
+        assert_eq!(
+            route(&inbound("wxid_a", Some("   ")), &state),
+            Route::Ignore
+        );
     }
 
     #[test]
     fn route_denies_when_not_allowlisted() {
-        assert_eq!(route(&inbound("wxid_a", Some("hi")), &state_allowing(&[])), Route::Denied);
+        assert_eq!(
+            route(&inbound("wxid_a", Some("hi")), &state_allowing(&[])),
+            Route::Denied
+        );
         let state = state_allowing(&["wxid_b"]);
         assert_eq!(route(&inbound("wxid_a", Some("hi")), &state), Route::Denied);
     }
@@ -623,7 +697,9 @@ mod tests {
         let state = state_allowing(&["wxid_a"]);
         assert_eq!(
             route(&inbound("wxid_a", Some("  你好  ")), &state),
-            Route::Ask { prompt: "你好".to_string() }
+            Route::Ask {
+                prompt: "你好".to_string()
+            }
         );
     }
 
@@ -635,12 +711,18 @@ mod tests {
         std::fs::write(dir.join(format!("{present}.jsonl")), b"{}\n").expect("落盘");
 
         assert_eq!(
-            plan_turn_in(&dir, present, "hi", None).session_id.as_deref(),
+            plan_turn_in(&dir, present, "hi", None)
+                .session_id
+                .as_deref(),
             Some(present),
             "第二句必须续上"
         );
         assert_eq!(plan_turn_in(&dir, missing, "hi", None).session_id, None);
-        assert_eq!(plan_turn_in(&dir, "", "hi", None).session_id, None, "/new 之后不续");
+        assert_eq!(
+            plan_turn_in(&dir, "", "hi", None).session_id,
+            None,
+            "/new 之后不续"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -668,7 +750,13 @@ mod tests {
             !turn_is_current(&stale, user.generation),
             "/new 之后旧回合必须丢弃，否则第二句会续到已废弃的会话"
         );
-        assert!(turn_is_current(&TurnOutcome { r#gen: user.generation, ..stale }, user.generation));
+        assert!(turn_is_current(
+            &TurnOutcome {
+                r#gen: user.generation,
+                ..stale
+            },
+            user.generation
+        ));
     }
 
     #[test]
@@ -698,7 +786,11 @@ mod tests {
     fn inbound_text_truncates_over_limit() {
         let long = "x".repeat(MAX_INBOUND_BYTES + 64);
         let out = inbound_text(&inbound("wxid_a", Some(&long))).expect("有文本");
-        assert!(out.len() <= MAX_INBOUND_BYTES, "截断后仍越界：{}", out.len());
+        assert!(
+            out.len() <= MAX_INBOUND_BYTES,
+            "截断后仍越界：{}",
+            out.len()
+        );
         assert!(!out.is_empty());
     }
 
@@ -710,7 +802,10 @@ mod tests {
             let acquired = slot.clone().try_acquire_owned();
             held.push(acquired.unwrap_or_else(|_| panic!("第 {index} 个应拿到")));
         }
-        assert!(slot.clone().try_acquire_owned().is_err(), "超出 QUEUE_DEPTH 应被拒绝");
+        assert!(
+            slot.clone().try_acquire_owned().is_err(),
+            "超出 QUEUE_DEPTH 应被拒绝"
+        );
         drop(held);
         assert!(slot.clone().try_acquire_owned().is_ok(), "释放后额度应回来");
     }

@@ -147,7 +147,11 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
     let mut lang = String::new();
     let mut pos = 0usize;
     while pos < gs.len() {
-        let prefix = if in_fence { reopen(&lang) } else { String::new() };
+        let prefix = if in_fence {
+            reopen(&lang)
+        } else {
+            String::new()
+        };
         let prefix_len = prefix.graphemes(true).count();
         let budget = limit.saturating_sub(prefix_len).max(1);
         let mut take = window(&gs[pos..], budget, limit).max(1);
@@ -201,11 +205,7 @@ fn rollback_backticks(gs: &[&str], take: usize) -> usize {
         k -= 1;
     }
     let ticks = take - k;
-    if ticks > 0 && ticks < 3 {
-        k
-    } else {
-        take
-    }
+    if ticks > 0 && ticks < 3 { k } else { take }
 }
 
 /// 扫描本段的围栏状态，得到段末是否仍开围栏及语言标签。
@@ -240,15 +240,16 @@ mod tests {
     fn split_keeps_graphemes_intact() {
         let text = "👨‍👩‍👧👍🏽🇨🇳";
         let segs = split_message(text, 2);
-        assert_eq!(segs.len(), 2, "3 个字素按 2 切必为 2 段，分得更多说明按 char 切了");
+        assert_eq!(
+            segs.len(),
+            2,
+            "3 个字素按 2 切必为 2 段，分得更多说明按 char 切了"
+        );
         assert_eq!(segs.concat(), text);
         for s in &segs {
             assert!(!s.ends_with('\u{200d}'), "段尾停在 ZWJ 上：{s:?}");
             assert!(!s.ends_with('\u{fe0f}'), "段尾停在变体选择符上：{s:?}");
-            assert!(
-                s.graphemes(true).count() <= 2,
-                "段内字素越界：{s:?}"
-            );
+            assert!(s.graphemes(true).count() <= 2, "段内字素越界：{s:?}");
         }
     }
 

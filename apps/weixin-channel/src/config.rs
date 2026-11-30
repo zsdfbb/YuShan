@@ -42,7 +42,9 @@ pub fn state_dir() -> PathBuf {
     if let Some(dir) = env_non_empty("WEIXIN_CHANNEL_STATE_DIR") {
         return dir;
     }
-    home_dir().map(|h| h.join(".weixin-channel")).unwrap_or_else(|| PathBuf::from(".weixin-channel"))
+    home_dir()
+        .map(|h| h.join(".weixin-channel"))
+        .unwrap_or_else(|| PathBuf::from(".weixin-channel"))
 }
 
 /// 会话目录：$YUSHAN_SESSIONS_DIR 或 ~/.yushan/sessions
@@ -50,11 +52,15 @@ pub fn sessions_dir() -> PathBuf {
     if let Some(dir) = env_non_empty("YUSHAN_SESSIONS_DIR") {
         return dir;
     }
-    home_dir().map(|h| h.join(".yushan").join("sessions")).unwrap_or_else(|| PathBuf::from(".yushan/sessions"))
+    home_dir()
+        .map(|h| h.join(".yushan").join("sessions"))
+        .unwrap_or_else(|| PathBuf::from(".yushan/sessions"))
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]

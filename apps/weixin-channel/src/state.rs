@@ -98,7 +98,10 @@ impl StateFile {
     pub fn open(dir: &Path) -> Result<Self, StateError> {
         fs::create_dir_all(dir)?;
         let lock = lock::acquire(&dir.join(LOCK_FILE))?;
-        Ok(Self { path: dir.join(STATE_FILE), _lock: lock })
+        Ok(Self {
+            path: dir.join(STATE_FILE),
+            _lock: lock,
+        })
     }
 
     pub fn read(&self) -> Result<State, StateError> {
@@ -152,7 +155,10 @@ impl StateFile {
     /// 解析失败的旧文件改名保留，返回备份路径。
     fn quarantine(&self) -> Result<PathBuf, StateError> {
         let dir = self.dir();
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         for n in 0..100u32 {
             let name = if n == 0 {
                 format!("{STATE_FILE}.corrupt-{ts}")
@@ -166,7 +172,10 @@ impl StateFile {
             fs::rename(&self.path, &target)?;
             return Ok(target);
         }
-        Err(StateError::Io(io::Error::new(io::ErrorKind::AlreadyExists, "corrupt 备份名耗尽")))
+        Err(StateError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "corrupt 备份名耗尽",
+        )))
     }
 }
 
@@ -205,8 +214,8 @@ mod tests {
     impl TempDir {
         fn new(tag: &str) -> Self {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("weixin-state-{tag}-{}-{n}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("weixin-state-{tag}-{}-{n}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).expect("建临时目录");
             Self(dir)
@@ -313,7 +322,10 @@ mod tests {
         let first = StateFile::open(dir.path()).expect("第一次 open");
         match StateFile::open(dir.path()) {
             Err(StateError::Locked(path)) => {
-                assert!(path.to_string_lossy().contains(LOCK_FILE), "锁路径：{path:?}");
+                assert!(
+                    path.to_string_lossy().contains(LOCK_FILE),
+                    "锁路径：{path:?}"
+                );
             }
             other => panic!("第二次 open 应 Locked，实际 {:?}", other.map(|_| "ok")),
         }
@@ -346,7 +358,10 @@ mod tests {
         assert_eq!(after.bot_token, "tok-2");
         assert_eq!(after.ilink_user_id, "user-1");
         assert_eq!(after.logged_in_at, 1_700_000_000);
-        assert_eq!(after.allowed_users, vec!["wxid_a".to_string(), "wxid_b".to_string()]);
+        assert_eq!(
+            after.allowed_users,
+            vec!["wxid_a".to_string(), "wxid_b".to_string()]
+        );
         assert_eq!(after.users["wxid_a"].generation, 3);
 
         let back = file.read().expect("read");

@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use super::proto::{is_session_expired, LoginStatus, QRStatusResp};
+use super::proto::{LoginStatus, QRStatusResp, is_session_expired};
 use super::{IlinkClient, IlinkError};
 
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -10,13 +10,20 @@ const MAX_REFRESH: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginOutcome {
-    Confirmed { bot_token: String, ilink_user_id: String, base_url: String },
+    Confirmed {
+        bot_token: String,
+        ilink_user_id: String,
+        base_url: String,
+    },
     /// 二维码刷新超 3 次。
     Expired,
     Blocked(String),
 }
 
-pub async fn login_flow(client: &IlinkClient, out: &mut impl Write) -> Result<LoginOutcome, IlinkError> {
+pub async fn login_flow(
+    client: &IlinkClient,
+    out: &mut impl Write,
+) -> Result<LoginOutcome, IlinkError> {
     let home = client.base_url().to_string();
     let mut host = home.clone();
     let mut refresh = 0u32;
@@ -76,8 +83,15 @@ pub async fn login_flow(client: &IlinkClient, out: &mut impl Write) -> Result<Lo
 fn confirmed(resp: QRStatusResp, host: &str) -> Option<LoginOutcome> {
     let bot_token = resp.bot_token.filter(|t| !t.is_empty())?;
     let ilink_user_id = resp.ilink_user_id.filter(|u| !u.is_empty())?;
-    let base_url = resp.baseurl.filter(|b| !b.is_empty()).unwrap_or_else(|| host.to_string());
-    Some(LoginOutcome::Confirmed { bot_token, ilink_user_id, base_url })
+    let base_url = resp
+        .baseurl
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| host.to_string());
+    Some(LoginOutcome::Confirmed {
+        bot_token,
+        ilink_user_id,
+        base_url,
+    })
 }
 
 pub(super) fn check_expired(resp: &QRStatusResp) -> Result<(), IlinkError> {
@@ -93,7 +107,10 @@ mod tests {
     use super::*;
 
     fn resp(status: LoginStatus) -> QRStatusResp {
-        QRStatusResp { status, ..Default::default() }
+        QRStatusResp {
+            status,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -105,12 +122,20 @@ mod tests {
         r.ilink_user_id = Some("u".into());
         assert_eq!(
             confirmed(r.clone(), "https://a"),
-            Some(LoginOutcome::Confirmed { bot_token: "t".into(), ilink_user_id: "u".into(), base_url: "https://a".into() })
+            Some(LoginOutcome::Confirmed {
+                bot_token: "t".into(),
+                ilink_user_id: "u".into(),
+                base_url: "https://a".into()
+            })
         );
         r.baseurl = Some("https://b".into());
         assert_eq!(
             confirmed(r, "https://a"),
-            Some(LoginOutcome::Confirmed { bot_token: "t".into(), ilink_user_id: "u".into(), base_url: "https://b".into() })
+            Some(LoginOutcome::Confirmed {
+                bot_token: "t".into(),
+                ilink_user_id: "u".into(),
+                base_url: "https://b".into()
+            })
         );
     }
 

@@ -12,7 +12,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ilink::login::{login_flow, LoginOutcome};
+use ilink::login::{LoginOutcome, login_flow};
 use ilink::{IlinkClient, IlinkError};
 
 type Route = Arc<dyn Fn(&str) -> (u16, String) + Send + Sync>;
@@ -35,7 +35,9 @@ impl Mock {
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(mut stream) = conn else { break };
-                let Some(path) = read_path(&mut stream) else { continue };
+                let Some(path) = read_path(&mut stream) else {
+                    continue;
+                };
                 recorded.lock().expect("mock 记录锁").push(path.clone());
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
@@ -53,7 +55,9 @@ impl Mock {
 }
 
 fn read_path(stream: &mut TcpStream) -> Option<String> {
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     while find_head_end(&buf).is_none() {
@@ -70,7 +74,8 @@ fn read_path(stream: &mut TcpStream) -> Option<String> {
         .lines()
         .find_map(|line| {
             let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok())?
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
         })
         .unwrap_or(0);
     let mut need = declared.saturating_sub(buf.len() - end - 4);
@@ -154,16 +159,26 @@ async fn http_401_and_403_are_unauthorized() {
             .get_bot_qrcode()
             .await
             .expect_err("非 2xx 必须报错");
-        assert!(matches!(err, IlinkError::Unauthorized(c) if c == code), "{err:?}");
+        assert!(
+            matches!(err, IlinkError::Unauthorized(c) if c == code),
+            "{err:?}"
+        );
     }
 }
 
 #[tokio::test]
 async fn http_500_is_business_not_unauthorized() {
     let mock = Mock::start(fixed_route(500, "{}"));
-    let err = IlinkClient::new(mock.base.clone()).get_bot_qrcode().await.expect_err("500 必须报错");
+    let err = IlinkClient::new(mock.base.clone())
+        .get_bot_qrcode()
+        .await
+        .expect_err("500 必须报错");
     match err {
-        IlinkError::Business { ret: None, errcode: Some(500), errmsg } => {
+        IlinkError::Business {
+            ret: None,
+            errcode: Some(500),
+            errmsg,
+        } => {
             assert_eq!(errmsg, "HTTP 非 2xx");
         }
         other => panic!("期望 Business(500)，实为 {other:?}"),
@@ -197,7 +212,11 @@ async fn long_poll_timeout_becomes_empty_batch() {
         .expect("客户端超时必须转空响应");
     assert!(resp.msgs.is_empty());
     assert!(resp.get_updates_buf.is_none());
-    assert!(started.elapsed() >= Duration::from_millis(4_000), "耗时 {:?}", started.elapsed());
+    assert!(
+        started.elapsed() >= Duration::from_millis(4_000),
+        "耗时 {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
@@ -219,9 +238,18 @@ async fn scaned_but_redirect_switches_polling_host() {
     let target_base = target.base.clone();
     let login = Mock::start(Arc::new(move |path: &str| {
         if path.starts_with("/ilink/bot/get_bot_qrcode") {
-            (200, r#"{"ret":0,"qrcode":"QR1","qrcode_img_content":"https://qr.example/1"}"#.to_string())
+            (
+                200,
+                r#"{"ret":0,"qrcode":"QR1","qrcode_img_content":"https://qr.example/1"}"#
+                    .to_string(),
+            )
         } else {
-            (200, format!(r#"{{"ret":0,"status":"scaned_but_redirect","redirect_host":"{target_base}"}}"#))
+            (
+                200,
+                format!(
+                    r#"{{"ret":0,"status":"scaned_but_redirect","redirect_host":"{target_base}"}}"#
+                ),
+            )
         }
     }));
     let mut out = Vec::new();
@@ -230,11 +258,30 @@ async fn scaned_but_redirect_switches_polling_host() {
         .expect("登录流程不报错");
     assert_eq!(
         outcome,
-        LoginOutcome::Confirmed { bot_token: "tok".into(), ilink_user_id: "u1".into(), base_url: target.base.clone() }
+        LoginOutcome::Confirmed {
+            bot_token: "tok".into(),
+            ilink_user_id: "u1".into(),
+            base_url: target.base.clone()
+        }
     );
-    assert_eq!(target.hits(), vec!["/ilink/bot/get_qrcode_status".to_string()]);
-    assert!(login.hits().iter().all(|p| !p.starts_with("/ilink/bot/getupdates")));
-    assert_eq!(login.hits().iter().filter(|p| **p == "/ilink/bot/get_qrcode_status").count(), 1);
+    assert_eq!(
+        target.hits(),
+        vec!["/ilink/bot/get_qrcode_status".to_string()]
+    );
+    assert!(
+        login
+            .hits()
+            .iter()
+            .all(|p| !p.starts_with("/ilink/bot/getupdates"))
+    );
+    assert_eq!(
+        login
+            .hits()
+            .iter()
+            .filter(|p| **p == "/ilink/bot/get_qrcode_status")
+            .count(),
+        1
+    );
     let printed = String::from_utf8(out).expect("输出为 UTF-8");
     assert!(printed.contains("切换轮询主机"), "{printed}");
 }

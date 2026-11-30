@@ -22,7 +22,10 @@ impl Default for Poller {
 
 impl Poller {
     pub fn new() -> Self {
-        Self { cursor: String::new(), timeout_ms: LONG_POLL_TIMEOUT_MS }
+        Self {
+            cursor: String::new(),
+            timeout_ms: LONG_POLL_TIMEOUT_MS,
+        }
     }
 
     pub fn cursor(&self) -> &str {
@@ -30,7 +33,10 @@ impl Poller {
     }
 
     /// 拉一次；网络错误按 1/2/4s 退避，3 次后上抛。
-    pub async fn next_batch(&mut self, client: &IlinkClient) -> Result<Vec<WeixinMessage>, IlinkError> {
+    pub async fn next_batch(
+        &mut self,
+        client: &IlinkClient,
+    ) -> Result<Vec<WeixinMessage>, IlinkError> {
         let mut attempt = 0usize;
         loop {
             match client.get_updates(&self.cursor, self.timeout_ms).await {
@@ -68,14 +74,20 @@ mod tests {
     fn empty_buf_keeps_cursor() {
         let resp = GetUpdatesResp::default();
         assert_eq!(advance("c1", &resp), "c1");
-        let resp = GetUpdatesResp { get_updates_buf: Some(String::new()), ..Default::default() };
+        let resp = GetUpdatesResp {
+            get_updates_buf: Some(String::new()),
+            ..Default::default()
+        };
         assert_eq!(advance("c1", &resp), "c1");
         assert_eq!(advance("", &resp), "");
     }
 
     #[test]
     fn non_empty_buf_moves_cursor() {
-        let resp = GetUpdatesResp { get_updates_buf: Some("c2".into()), ..Default::default() };
+        let resp = GetUpdatesResp {
+            get_updates_buf: Some("c2".into()),
+            ..Default::default()
+        };
         assert_eq!(advance("c1", &resp), "c2");
     }
 

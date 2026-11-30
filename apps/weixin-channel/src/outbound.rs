@@ -41,7 +41,9 @@ pub async fn send_text(
         if index > 0 {
             tokio::time::sleep(SEGMENT_GAP).await;
         }
-        client.send_message(&text_message(to_user_id, context_token, segment.clone())).await?;
+        client
+            .send_message(&text_message(to_user_id, context_token, segment.clone()))
+            .await?;
     }
     Ok(segments.len())
 }
@@ -95,15 +97,25 @@ mod tests {
 
     #[test]
     fn plan_segments_degrades_then_keeps_single_segment() {
-        assert_eq!(plan_segments("**粗体**", MAX_GRAPHEMES), vec!["粗体".to_string()]);
-        assert_eq!(plan_segments("看![图](http://a/b.png)吧", MAX_GRAPHEMES), vec!["看吧".to_string()]);
+        assert_eq!(
+            plan_segments("**粗体**", MAX_GRAPHEMES),
+            vec!["粗体".to_string()]
+        );
+        assert_eq!(
+            plan_segments("看![图](http://a/b.png)吧", MAX_GRAPHEMES),
+            vec!["看吧".to_string()]
+        );
     }
 
     #[test]
     fn plan_segments_splits_over_limit() {
         let text = "a".repeat(MAX_GRAPHEMES + 10);
         let segments = plan_segments(&text, MAX_GRAPHEMES);
-        assert!(segments.len() >= 2, "越界文本应切多段，实际 {}", segments.len());
+        assert!(
+            segments.len() >= 2,
+            "越界文本应切多段，实际 {}",
+            segments.len()
+        );
         assert_eq!(segments.concat(), text, "拼接后应还原");
         for segment in &segments {
             assert!(segment.chars().count() <= MAX_GRAPHEMES, "段内字符越界");

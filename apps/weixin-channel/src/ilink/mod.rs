@@ -8,11 +8,11 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
-use serde::de::DeserializeOwned;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
-use crate::config::{client_version, BOT_TYPE, CHANNEL_VERSION, ILINK_APP_ID};
+use crate::config::{BOT_TYPE, CHANNEL_VERSION, ILINK_APP_ID, client_version};
 
 pub use proto::*;
 
@@ -34,7 +34,11 @@ pub enum IlinkError {
     #[error("响应解析失败：{0}")]
     Json(#[from] serde_json::Error),
     #[error("服务端返回 ret={ret:?} errcode={errcode:?}：{errmsg}")]
-    Business { ret: Option<i64>, errcode: Option<i64>, errmsg: String },
+    Business {
+        ret: Option<i64>,
+        errcode: Option<i64>,
+        errmsg: String,
+    },
 }
 
 pub struct IlinkClient {
@@ -71,11 +75,18 @@ impl IlinkClient {
         Ok(resp)
     }
 
-    pub async fn get_qrcode_status(&self, qrcode: &str, base_url: Option<&str>) -> Result<QRStatusResp, IlinkError> {
+    pub async fn get_qrcode_status(
+        &self,
+        qrcode: &str,
+        base_url: Option<&str>,
+    ) -> Result<QRStatusResp, IlinkError> {
         let body = serde_json::json!({ "qrcode": qrcode, "base_info": BaseInfo::default() });
         let timeout = Some(Duration::from_millis(crate::config::LONG_POLL_TIMEOUT_MS));
         let resp: QRStatusResp = match base_url {
-            Some(base) => self.post_at(base, PATH_QRCODE_STATUS, &body, timeout).await?,
+            Some(base) => {
+                self.post_at(base, PATH_QRCODE_STATUS, &body, timeout)
+                    .await?
+            }
             None => self.post(PATH_QRCODE_STATUS, &body, timeout).await?,
         }
         .unwrap_or_default();
@@ -84,10 +95,20 @@ impl IlinkClient {
     }
 
     /// 长轮询一次；客户端超时返回空响应。
-    pub async fn get_updates(&self, cursor: &str, timeout_ms: u64) -> Result<GetUpdatesResp, IlinkError> {
-        let body = GetUpdatesReq { get_updates_buf: cursor.to_string(), base_info: BaseInfo::default() };
+    pub async fn get_updates(
+        &self,
+        cursor: &str,
+        timeout_ms: u64,
+    ) -> Result<GetUpdatesResp, IlinkError> {
+        let body = GetUpdatesReq {
+            get_updates_buf: cursor.to_string(),
+            base_info: BaseInfo::default(),
+        };
         let timeout = Some(Duration::from_millis(timeout_ms.saturating_add(5_000)));
-        match self.post::<_, GetUpdatesResp>(PATH_UPDATES, &body, timeout).await {
+        match self
+            .post::<_, GetUpdatesResp>(PATH_UPDATES, &body, timeout)
+            .await
+        {
             Ok(resp) => {
                 let resp = resp.unwrap_or_default();
                 check_codes(resp.ret, resp.errcode, resp.errmsg.clone())?;
@@ -99,25 +120,41 @@ impl IlinkClient {
     }
 
     pub async fn send_message(&self, msg: &WeixinMessage) -> Result<(), IlinkError> {
-        let body = SendMessageReq { msg: msg.clone(), base_info: BaseInfo::default() };
-        let resp: SendMessageResp = self.post(PATH_SEND_MESSAGE, &body, None).await?.unwrap_or_default();
+        let body = SendMessageReq {
+            msg: msg.clone(),
+            base_info: BaseInfo::default(),
+        };
+        let resp: SendMessageResp = self
+            .post(PATH_SEND_MESSAGE, &body, None)
+            .await?
+            .unwrap_or_default();
         check_codes(resp.ret, resp.errcode, resp.errmsg)?;
         Ok(())
     }
 
-    pub async fn get_config(&self, ilink_user_id: &str, context_token: Option<&str>) -> Result<GetConfigResp, IlinkError> {
+    pub async fn get_config(
+        &self,
+        ilink_user_id: &str,
+        context_token: Option<&str>,
+    ) -> Result<GetConfigResp, IlinkError> {
         let body = GetConfigReq {
             ilink_user_id: ilink_user_id.to_string(),
             context_token: context_token.map(str::to_string),
             base_info: BaseInfo::default(),
         };
-        let resp: GetConfigResp = self.post(PATH_CONFIG, &body, None).await?.unwrap_or_default();
+        let resp: GetConfigResp = self
+            .post(PATH_CONFIG, &body, None)
+            .await?
+            .unwrap_or_default();
         check_codes(resp.ret, resp.errcode, resp.errmsg.clone())?;
         Ok(resp)
     }
 
     pub async fn send_typing(&self, req: &SendTypingReq) -> Result<(), IlinkError> {
-        let resp: SendTypingResp = self.post(PATH_SEND_TYPING, req, None).await?.unwrap_or_default();
+        let resp: SendTypingResp = self
+            .post(PATH_SEND_TYPING, req, None)
+            .await?
+            .unwrap_or_default();
         check_codes(resp.ret, resp.errcode, resp.errmsg)?;
         Ok(())
     }
@@ -153,11 +190,7 @@ impl IlinkClient {
         body: &B,
         timeout: Option<Duration>,
     ) -> Result<Option<T>, IlinkError> {
-        let mut rb = self
-            .http
-            .post(url)
-            .headers(self.post_headers())
-            .json(body);
+        let mut rb = self.http.post(url).headers(self.post_headers()).json(body);
         if let Some(t) = timeout {
             rb = rb.timeout(t);
         }
@@ -166,7 +199,11 @@ impl IlinkClient {
         if !status.is_success() {
             return Err(match status.as_u16() {
                 401 | 403 => IlinkError::Unauthorized(status.as_u16()),
-                code => IlinkError::Business { ret: None, errcode: Some(code as i64), errmsg: "HTTP 非 2xx".into() },
+                code => IlinkError::Business {
+                    ret: None,
+                    errcode: Some(code as i64),
+                    errmsg: "HTTP 非 2xx".into(),
+                },
             });
         }
         let text = resp.text().await?;
@@ -182,7 +219,11 @@ impl IlinkClient {
 }
 
 fn join_url(base: &str, path: &str) -> String {
-    format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
 }
 
 pub(crate) fn app_headers() -> HeaderMap {
@@ -190,7 +231,8 @@ pub(crate) fn app_headers() -> HeaderMap {
     h.insert("ilink-app-id", HeaderValue::from_static(ILINK_APP_ID));
     h.insert(
         "ilink-app-clientversion",
-        HeaderValue::from_str(&client_version(CHANNEL_VERSION).to_string()).expect("客户端版本号可作头值"),
+        HeaderValue::from_str(&client_version(CHANNEL_VERSION).to_string())
+            .expect("客户端版本号可作头值"),
     );
     h
 }
@@ -198,21 +240,35 @@ pub(crate) fn app_headers() -> HeaderMap {
 pub(crate) fn build_headers(token: Option<&str>, uin: &str) -> HeaderMap {
     let mut h = app_headers();
     h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    h.insert("authorizationtype", HeaderValue::from_static("ilink_bot_token"));
-    h.insert("x-wechat-uin", HeaderValue::from_str(uin).expect("uin 为 base64 合法头值"));
+    h.insert(
+        "authorizationtype",
+        HeaderValue::from_static("ilink_bot_token"),
+    );
+    h.insert(
+        "x-wechat-uin",
+        HeaderValue::from_str(uin).expect("uin 为 base64 合法头值"),
+    );
     if let Some(v) = token.and_then(|t| HeaderValue::from_str(&format!("Bearer {t}")).ok()) {
         h.insert(AUTHORIZATION, v);
     }
     h
 }
 
-fn check_codes(ret: Option<i64>, errcode: Option<i64>, errmsg: Option<String>) -> Result<(), IlinkError> {
+fn check_codes(
+    ret: Option<i64>,
+    errcode: Option<i64>,
+    errmsg: Option<String>,
+) -> Result<(), IlinkError> {
     if proto::is_session_expired(ret, errcode) {
         return Err(IlinkError::SessionExpired);
     }
     let bad = |v: Option<i64>| matches!(v, Some(c) if c != 0);
     if bad(ret) || bad(errcode) {
-        return Err(IlinkError::Business { ret, errcode, errmsg: errmsg.unwrap_or_default() });
+        return Err(IlinkError::Business {
+            ret,
+            errcode,
+            errmsg: errmsg.unwrap_or_default(),
+        });
     }
     Ok(())
 }
@@ -232,7 +288,11 @@ pub(crate) fn base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
-        let b = [chunk[0] as u32, *chunk.get(1).unwrap_or(&0) as u32, *chunk.get(2).unwrap_or(&0) as u32];
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
         let n = (b[0] << 16) | (b[1] << 8) | b[2];
         for i in 0..4usize {
             if i <= chunk.len() {
@@ -288,8 +348,14 @@ mod tests {
 
     #[test]
     fn check_codes_maps_business_and_expiry() {
-        assert!(matches!(check_codes(Some(-14), None, None), Err(IlinkError::SessionExpired)));
-        assert!(matches!(check_codes(None, Some(-14), None), Err(IlinkError::SessionExpired)));
+        assert!(matches!(
+            check_codes(Some(-14), None, None),
+            Err(IlinkError::SessionExpired)
+        ));
+        assert!(matches!(
+            check_codes(None, Some(-14), None),
+            Err(IlinkError::SessionExpired)
+        ));
         assert!(check_codes(Some(0), Some(0), None).is_ok());
         assert!(matches!(
             check_codes(Some(-1), Some(0), Some("坏".into())),

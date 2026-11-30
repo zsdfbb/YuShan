@@ -16,7 +16,10 @@ pub struct BaseInfo {
 
 impl Default for BaseInfo {
     fn default() -> Self {
-        Self { channel_version: CHANNEL_VERSION.to_string(), bot_agent: BOT_AGENT.to_string() }
+        Self {
+            channel_version: CHANNEL_VERSION.to_string(),
+            bot_agent: BOT_AGENT.to_string(),
+        }
     }
 }
 

@@ -47,7 +47,8 @@ pub async fn run_turn_with_timeout(
     envs: &[(String, String)],
     limit: Option<Duration>,
 ) -> Result<TurnResult, std::io::Error> {
-    let argv = argv::build(req).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let argv =
+        argv::build(req).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let mut cmd = Command::new(binary);
     cmd.args(&argv)
         .stdin(Stdio::null())
@@ -204,7 +205,10 @@ mod tests {
     #[tokio::test]
     async fn run_turn_reports_startup_failure_on_empty_stdout() {
         let dir = tmp_dir("startup");
-        let script = write_script(&dir, "#!/bin/sh\necho '配置错误：缺少 YUSHAN_API_KEY' >&2\nexit 1\n");
+        let script = write_script(
+            &dir,
+            "#!/bin/sh\necho '配置错误：缺少 YUSHAN_API_KEY' >&2\nexit 1\n",
+        );
         let req = TurnRequest {
             prompt: "hi".to_string(),
             session_id: None,

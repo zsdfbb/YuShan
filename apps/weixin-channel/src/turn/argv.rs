@@ -101,7 +101,10 @@ mod tests {
             model: None,
         })
         .expect("新会话");
-        assert_eq!(fresh, vec!["--json".to_string(), "--".to_string(), "hi".to_string()]);
+        assert_eq!(
+            fresh,
+            vec!["--json".to_string(), "--".to_string(), "hi".to_string()]
+        );
     }
 
     /// 变异：`should_resume` 只看 sid 非空 ⇒ jsonl 不存在时断言变红。

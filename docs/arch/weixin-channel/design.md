@@ -125,6 +125,9 @@ Rust、不改 `crates/`、C1–C4 各自绕。
 
 ## 3. 模块划分
 
+**先决条件**：`Cargo.toml` 的 `members` 增一行 `"apps/weixin-channel"`。
+这是本需求对**仓根**的唯一修改（不放 intra-workspace 依赖，只引第三方 crate）。
+
 ```
 apps/weixin-channel/
 ├── Cargo.toml
@@ -164,7 +167,9 @@ apps/weixin-channel/
 | `outbound.rs` | 分段串行发送 + 单段重试 | 110 |
 | | **合计** | **≈2170** |
 
-新增依赖：**0 个真实新增**。`unicode-segmentation` 已在 `Cargo.lock`（1.13.3），加进 `Cargo.toml` 不产生新下载。
+新增依赖：**无新下载**。`unicode-segmentation`（1.13.3）与 `libc`（0.2.189）都已在
+`Cargo.lock` 且被工作区依赖树命中（前者经 `ratatui`/`crossterm`，后者经 `reqwest`），
+但在 `apps/weixin-channel` 里是**新增的两个直接依赖**。
 
 **不引 `qrcode`**：`get_bot_qrcode` 返回的 `qrcode_img_content` 是 URL
 （形如 `https://ilinkai.weixin.qq.com/ilink/q/<id>`），打印 URL 已可用 —— 在浏览器打开即是可扫的二维码页。
@@ -184,7 +189,8 @@ apps/weixin-channel/
                          │ 逐条（拉取与执行解耦）
                          ▼
           ┌──────────────────────────────────┐
-          │ 1. message_type == 1 ?           │  ← 只处理 USER，忽略自己
+          │ 1. message_type == 1 ?           │  ← 只处理 USER，忽略自己（BOT）
+          │ 1b. group_id 为空 ?              │  ← 群聊排除；群内他人发言 type 也为 1
           │ 2. message_id 不在去重环 ?       │  ← 环形缓冲 512
           │ 3. from_user_id 在白名单 ?       │  ← 否 ⇒ 拒绝并提示配置
           │ 4. item.type == 1 → text         │  ← 非文本丢弃并提示
@@ -241,12 +247,13 @@ apps/weixin-channel/
 pub fn reduce<'a>(lines: impl Iterator<Item = &'a str>) -> TurnOutcome;
 
 pub struct TurnOutcome {
-    pub session: Option<String>,   // 首行 `{"type":"session","id":…}`
+    pub session: Option<String>,   // 首行 `{"id":…,"type":"session"}`（按 key 取，不依赖字段顺序）
     pub text: String,              // 降级前的原始 markdown
     pub stop: Stop,
     pub usage: Option<Usage>,
     pub rounds: u32,
     pub parse_errors: u32,
+    pub gen: u64,                  // 回显请求时的 generation，供 bridge 比对（§7.2）
 }
 
 pub enum Stop {
@@ -258,7 +265,8 @@ pub enum Stop {
 
 // ── turn/mod.rs ──
 /// 跑一个回合。不返回 Result：失败也是一种终局（`Stop::Failed` / `Stop::Crashed`）。
-pub async fn run_turn(req: TurnRequest, cancel: watch::Receiver<bool>) -> TurnOutcome;
+/// `gen` 原样回显到 `TurnOutcome.gen`；bridge 据此丢弃 `/new` 之前发起的回合结果。
+pub async fn run_turn(req: TurnRequest, gen: u64, cancel: watch::Receiver<bool>) -> TurnOutcome;
 
 // ── render.rs：纯函数 ──
 /// markdown 降级为微信可读文本（§6.2）。
@@ -330,7 +338,12 @@ impl IlinkClient {
 | 心跳间隔 | 25s | 与长轮询 35s 错开，避免扎堆 |
 | 硬上限 | 150s 后不再续发 | 防「永远输入中」——服务端无显式 TTL，参考实现也未找到 |
 | 收尾 | `finally` 里发 `status=2` | 失败也要停 |
+| 计数归属 | **按进程（一次 `spawn`）算，追问回合不重置** | 见下 |
 | 取 ticket 失败 | 静默降级为「不打字」 | 不影响回合正确性 |
+
+**追问不重置的理由**：`--json` 一次调用可能跑多个追问回合（§13.1 第 6 条）。若追问时重置，
+一个长任务的 typing 可无限延长 —— 而用户看到的是同一个「输入中」。上限的语义应是
+「同一次回复里最多显示 150s 输入中」，与内部跑了几个回合无关。
 
 **为什么不用流式正文**：C2 —— `ModelStreamDiscarded` 之后模型会**从头重发**整段，已发出的半句
 无法撤回，用户会看到两份答案。这条已被仓内验证：`-p` 模式的 `PrintBuffer` 就是攒到终局才写
@@ -497,7 +510,17 @@ A′ 里桥与 agent 的唯一接触面就是一次 `spawn`。四件事必须钉
    同一 `cargo build` 下两个二进制总在同一目录，这是最可靠的默认
 3. `PATH` 查找
 
-三者皆失 ⇒ **启动期**即报错退出，不等第一条消息才发现。
+**三档定位全失败 ⇒ 启动期即报错退出**，不等第一条消息才发现。
+
+**启动前的四项自检**（**桥自己做**，不靠子进程回报）：`--` 终止符在、`--resume` 的参数形态对、
+prompt 非空、model 已选。理由：子进程在**启动期**失败时 **stdout 完全为空**、只往 stderr 写一行、
+退 1（实测，见 §12.2）。把这种错报成「执行器异常退出」会把真正的错因（在 stderr 里）藏起来。
+
+**`--resume` 的前置条件**：`<sessions_dir>/<id>.jsonl` 必须**已存在**（`sessions.rs:79-89`
+的 `resolve` 只查文件、不建文件）。不满足则**丢掉 id 按新会话跑**，不要交给子进程去撞错。
+
+**仅 Unix 的两处**：`flock`（§7.4）与 `SIGTERM` 宽限（§7.3）都是 Unix 语义；
+Windows 对应 `LockFileEx` / `TerminateProcess`，待需要时实现（本仓无 CI，编不过不会被拦住）。
 
 **`cwd` = 工作目录**（`--workspace`，默认桥自启的 `cwd`）。agent 的工具相对路径、skills 扫描根的
 项目级那一条（`<cwd>/.yushan/skills`）全从这里来。
@@ -589,6 +612,7 @@ A′ 里桥与 agent 的唯一接触面就是一次 `spawn`。四件事必须钉
 | `Cancelled` / 退出 75 | 回「已中断」+ 部分正文 | ❌ 用户主动 |
 | `NoOutput` / 退出 75 | 回「本轮没有产出」 | ❌ 允许用户手动重发 |
 | 崩溃（无终局事件） | 回「执行器异常退出（code）」；**不丢 session id**（已落盘部分仍有效） | ❌ |
+| **启动期就失败**（argv 拼错、`--resume` 不命中、未选 model） | stdout **完全为空**、无任何 JSON（实测：仅 stderr 一行、退 1）⇒ 必须在 `spawn` 前自己验完 §6.5 的四条，不能指望子进程回报 | ❌ |
 | `--resume` 文件不存在 | 丢弃 id，按新会话跑（§6.5） | 自动 |
 | stdout 行非法 JSON | 跳过并计数；终局缺失 ⇒ 按崩溃处理；告警带 stderr 尾部 | — |
 | `getupdates` 网络/5xx | 退避 3s，连续 ≥5 次 → 30s；游标不变（去重环兜住重叠） | ✅ |
@@ -608,6 +632,10 @@ A′ 里桥与 agent 的唯一接触面就是一次 `spawn`。四件事必须钉
 **默认全拒**：`state.json` 无 `allowed_users`（或为空）⇒ **拒绝所有消息**，回一条
 「本 bot 未配置白名单，请在 `state.json` 的 `allowed_users` 加入你的 `from_user_id`」。
 `from_user_id` 打日志（方便自查），但**不回显给发送者**（不给攻击者确认通道）。
+
+**拒绝提示必须给出路**（否则安全默认就是死锁）：提示里带 `state.json` 的**绝对路径**
+与一行可复制的 `weixin-channel allow <from_user_id>`；`run` 启动时白名单为空则在 **stderr**
+打一次醒目警告（不进 stdout、不阻塞启动）。
 
 与参考实现相反：`pi-weixin-bridge` 未配置时 `allowed: true, admin: true, permission: "full"`
 （`features/policy.ts:33-40`）。对「能给 bot 发消息即可在你机器上执行命令」的场景，
@@ -674,6 +702,16 @@ A′ 里桥与 agent 的唯一接触面就是一次 `spawn`。四件事必须钉
 | S6 并发 | 两个 sender 并发 ⇒ 两个子进程、正文不串 |
 | 白名单 | 未配置 ⇒ 零 `sendmessage` 正文（只发拒绝提示）；配置后放行 |
 | 单实例 | 启动第二个桥 ⇒ 退出 1 + 打印已有 pid |
+| S7 启动失败无终局 | 子进程走非法 argv（如 `--resume` 不命中）⇒ 桥不无限等 EOF，按「启动失败」回告警 |
+
+**已实测的底层契约**（`ys-coding-agent` v0.0.2，`target/release`，不需 mock 即可复现）：
+
+| 情形 | 实测结果 |
+|---|---|
+| `--json -- <<prompt>>` 正常运行 | 首行 `{"id":…,"type":"session"}`，随后逐行 `Envelope` |
+| `SIGTERM` 于回合中途 | **仍产 `RunFinished{\"stop_reason\":\"Cancelled\"}`**，退 **75**（非掉帧、不需靠 `SIGKILL`） |
+| `--resume <不存在>` | stdout **空**、stderr 仅一行、退 **1**（无 JSON 可解析） |
+| `--json` 后无 `--` 且参数像 flag | 报「需要一个任务参数」、退 **1**；`--json -- --stats` 则正常把 `--stats` 当 prompt |
 
 ### 12.3 变异测试（关键逻辑）
 
@@ -721,7 +759,12 @@ A′ 里桥与 agent 的唯一接触面就是一次 `spawn`。四件事必须钉
 ### 13.3 一票否决
 
 **Q12 未确认**：微信账号是否已开通 ClawBot 插件。设计不受影响，验收卡在「登录不上」。
-建议先花 10 分钟验证再做实现。
+
+**怎么验（本次查证得到，约 10 分钟）**：ClawBot 插件内置于 **iOS 微信 8.0.70+**，
+路径「我 → 设置 → 插件」；安卓与 PC 端未提及支持，且处于**逐步放量**（不是全体可见）。
+若列表里有 ClawBot ⇒ 跑一次 `weixin-channel login`，扫码至 `confirmed` 拿到 `bot_token` 即验通。
+另：**每个 ClawBot 绑定一个微信用户、只能连一个 agent 实例** —— 若已绑到其它 agent，
+需先解绑。
 
 ### 13.4 实测：子进程启动成本（2026-11-30）
 
@@ -769,5 +812,6 @@ Popen([ys-coding-agent, --json, --, ok]) → 读 stdout 首行 → 解析 id →
 - `docs/design-final/headless-worker-contract.md` — `--json` 的 as-built 契约（I1–I11、退出码三档）
 - `apps/coding-agent/README.md:267-300` — 退出码与输出约定的对外说明
 - `adr-weixin-channel.md` — 本文档的决策记录
+- `review.md` — arch-validate 评审（P1 四条已回写本文档）
 - 参考实现：`tmp/pi-weixin-bridge`（工程形态）、`tmp/openclaw-weixin`（协议权威）
 - 消费方先例：`../YuShan-lark-agent-bridge/src/agent/yushan/`（argv / translate / adapter）

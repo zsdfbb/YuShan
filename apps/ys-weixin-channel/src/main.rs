@@ -7,6 +7,8 @@ mod outbound;
 mod qr;
 mod render;
 mod state;
+#[cfg(test)]
+mod test_env;
 mod turn;
 
 use std::fmt::Write as _;
@@ -146,7 +148,7 @@ fn start_run(agent_binary: Option<PathBuf>, state_dir: &Path) -> ExitCode {
 }
 
 fn cmd_status() -> ExitCode {
-    let state = match open_state().and_then(|file| file.read()) {
+    let state = match open_state_shared().and_then(|file| file.read()) {
         Ok(state) => state,
         Err(err) => {
             eprintln!("错误: {err}");
@@ -162,7 +164,7 @@ fn cmd_allow(wxid: Option<&str>) -> ExitCode {
         eprintln!("用法: ys-weixin-channel allow <wxid>");
         return ExitCode::from(2);
     };
-    let result = open_state().and_then(|file| {
+    let result = open_state_shared().and_then(|file| {
         file.update(|state| {
             allow_user(state, wxid);
         })
@@ -181,6 +183,11 @@ fn cmd_allow(wxid: Option<&str>) -> ExitCode {
 
 fn open_state() -> Result<StateFile, state::StateError> {
     StateFile::open(&config::state_dir())
+}
+
+/// status / allow 不抢单片锁：`run` 持排他锁时这两个子命令仍必须可用。
+fn open_state_shared() -> Result<StateFile, state::StateError> {
+    StateFile::open_shared(&config::state_dir())
 }
 
 /// 缺 agent 时 `run` 必须退 1，故这里返回 `Option` 而不是空路径。
@@ -294,6 +301,39 @@ mod tests {
             logged_in_at: 1_700_000_000,
             ..State::default()
         }
+    }
+
+    #[test]
+    fn status_and_allow_work_while_run_holds_exclusive_lock() {
+        let dir = TempDir::new("status-while-run");
+        // 模拟 run：持排他锁的 StateFile 一直活着。
+        let running = StateFile::open(dir.path()).expect("run 持排他锁");
+        let mut seed = state_with_token("tok-live");
+        seed.allowed_users = vec!["wxid_a".to_string()];
+        running.write(&seed).expect("写入初始状态");
+
+        // 走真实子命令入口，而不是在测试里手调 open_shared。
+        let _env = crate::test_env::env_lock();
+        let _restore =
+            crate::test_env::EnvRestore::set("YS_WEIXIN_CHANNEL_STATE_DIR", dir.path().as_os_str());
+
+        assert_eq!(
+            cmd_allow(Some("wxid_b")),
+            ExitCode::SUCCESS,
+            "run 跑着时 allow 必须能加人"
+        );
+        assert_eq!(
+            cmd_status(),
+            ExitCode::SUCCESS,
+            "run 跑着时 status 必须能读"
+        );
+
+        let back = running.read().expect("run 能看到新白名单");
+        assert_eq!(
+            back.allowed_users,
+            vec!["wxid_a".to_string(), "wxid_b".to_string()],
+            "allow 的写入没落到 run 的状态里"
+        );
     }
 
     #[test]

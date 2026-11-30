@@ -33,6 +33,8 @@ const REPLY_EMPTY: &str = "这轮没有产出可发的正文。";
 const REPLY_FAILED: &str = "这轮失败了，详情见本机日志。";
 const REPLY_PONG: &str = "pong：";
 const REPLY_AGENT_DOWN: &str = "agent 不可用：";
+/// /ping 卡住时会占着全局回合槽，必须有上限。
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct BridgeConfig {
     pub agent_binary: PathBuf,
@@ -85,19 +87,23 @@ pub fn route(msg: &WeixinMessage, state: &State) -> Route {
     let Some(text) = inbound_text(msg) else {
         return Route::Ignore;
     };
+    // 白名单先于命令解析：否则 /cd 变成任意人的本机路径探测。
+    if !is_allowed(msg, state) {
+        return Route::Denied;
+    }
     if let Some(command) = parse_command(&text) {
         return Route::Command(command);
     }
+    Route::Ask { prompt: text }
+}
+
+fn is_allowed(msg: &WeixinMessage, state: &State) -> bool {
     let user = msg.from_user_id.as_deref().map(str::trim).unwrap_or("");
-    if user.is_empty()
-        || !state
+    !user.is_empty()
+        && state
             .allowed_users
             .iter()
             .any(|allowed| allowed.trim() == user)
-    {
-        return Route::Denied;
-    }
-    Route::Ask { prompt: text }
 }
 
 /// 粘性判定 + argv 组装：纯函数。
@@ -192,7 +198,7 @@ pub async fn handle_message(
                     REPLY_NEW.to_string()
                 }
                 Command::Status => render_status(state, &user),
-                Command::Ping => ping(&cfg.agent_binary).await,
+                Command::Ping => ping_with_timeout(&cfg.agent_binary, PING_TIMEOUT).await,
                 Command::Help => render_help(),
                 Command::Pwd => render_pwd(&cwd),
                 Command::Cd(target) => match target.as_deref() {
@@ -507,15 +513,15 @@ fn persist_cd(cfg: &BridgeConfig, user: &str, target: &str) -> Result<String, Br
     Ok(dir)
 }
 
-/// 只跑 `--version`，不进回合。
-async fn ping(binary: &std::path::Path) -> String {
-    let output = tokio::process::Command::new(binary)
+/// 只跑 `--version`，不进回合；`limit` 内不返回就回超时。
+async fn ping_with_timeout(binary: &std::path::Path, limit: Duration) -> String {
+    let run = tokio::process::Command::new(binary)
         .arg("--version")
-        .output()
-        .await;
-    let output = match output {
-        Ok(output) => output,
-        Err(err) => return format!("{REPLY_AGENT_DOWN}{err}"),
+        .output();
+    let output = match tokio::time::timeout(limit, run).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => return format!("{REPLY_AGENT_DOWN}{err}"),
+        Err(_) => return format!("{REPLY_AGENT_DOWN}无响应（{}s 超时）", limit.as_secs()),
     };
     if !output.status.success() {
         return format!("{REPLY_AGENT_DOWN}退出码 {:?}", output.status.code());
@@ -680,20 +686,37 @@ async fn dispatch(
                 return;
             };
             let _held = guard;
-            let Ok(mut state) = cfg.state.read() else {
-                return;
+            let mut state = match cfg.state.read() {
+                Ok(state) => state,
+                Err(err) => {
+                    record(&log_path(), &format!("{user} 读 state 失败：{err}"));
+                    reject(&client, &msg, &user, "读状态失败").await;
+                    return;
+                }
             };
-            let _ = handle_message(&cfg, &client, &msg, &mut state).await;
+            if let Err(err) = handle_message(&cfg, &client, &msg, &mut state).await {
+                record(&log_path(), &format!("{user} 处理失败：{err}"));
+                reject(&client, &msg, &user, REPLY_FAILED).await;
+            }
         });
     }
     record(&log_path(), &format!("本批 {count} 条已派发"));
 }
 
+/// 出错时能回就回一句，拿不到 context 时只靠日志。
+async fn reject(client: &IlinkClient, msg: &WeixinMessage, user: &str, reason: &str) {
+    let context = msg.context_token.as_deref().map(str::trim).unwrap_or("");
+    if user.is_empty() || context.is_empty() {
+        return;
+    }
+    deliver(client, user, context, reason).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
-
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
     fn tmp_dir(tag: &str) -> PathBuf {
@@ -806,16 +829,50 @@ mod tests {
         assert_eq!(parse_command("/cd"), Some(Command::Cd(None)));
     }
 
-    /// 四个新命令即使来自非白名单用户也只回文字，绝不进 Route::Ask。
+    /// 命令不得进 Route::Ask；非白名单一律 Denied（含全部命令）。
     #[test]
     fn new_commands_never_route_to_ask() {
-        for state in [state_allowing(&["wxid_a"]), state_allowing(&[])] {
-            for raw in ["/ping", "/help", "/pwd", "/cd /tmp", "/cd"] {
-                match route(&inbound("wxid_a", Some(raw)), &state) {
-                    Route::Command(_) => {}
-                    other => panic!("{raw} 不得进回合，实际 {other:?}"),
-                }
+        let allowed = state_allowing(&["wxid_a"]);
+        for raw in ["/ping", "/help", "/pwd", "/cd /tmp", "/cd"] {
+            match route(&inbound("wxid_a", Some(raw)), &allowed) {
+                Route::Command(_) => {}
+                other => panic!("{raw} 不得进回合，实际 {other:?}"),
             }
+            assert_eq!(
+                route(&inbound("wxid_a", Some(raw)), &state_allowing(&[])),
+                Route::Denied,
+                "{raw} 对非白名单用户必须拒绝"
+            );
+        }
+    }
+
+    /// 非白名单用户拿不到任何命令的分支差异：/cd 不得成为本机路径探测。
+    #[test]
+    fn commands_from_non_allowlisted_are_denied() {
+        let stranger = state_allowing(&["wxid_b"]);
+        for raw in [
+            "/new",
+            "/reset",
+            "/status",
+            "/ping",
+            "/help",
+            "/pwd",
+            "/cd /tmp",
+            "/cd /nonexistent-path-probe",
+            "/cd",
+        ] {
+            assert_eq!(
+                route(&inbound("wxid_a", Some(raw)), &stranger),
+                Route::Denied,
+                "{raw} 来自非白名单用户时必须 Denied"
+            );
+        }
+        for raw in ["/cd /tmp", "/help"] {
+            assert_eq!(
+                route(&inbound("wxid_a", Some(raw)), &state_allowing(&["wxid_a"])),
+                Route::Command(parse_command(raw).expect("命令")),
+                "白名单用户 {raw} 行为不得变"
+            );
         }
     }
 
@@ -986,6 +1043,39 @@ mod tests {
         assert_eq!(user.generation, 8);
         assert!(user.session_id.is_empty());
         assert_eq!(user.updated_at, 42);
+    }
+
+    /// 卡住的 agent 必须在 limit 内被剪断，否则它一直占着回合槽。
+    #[tokio::test]
+    async fn ping_times_out_instead_of_hanging() {
+        let script = slow_agent();
+        let started = std::time::Instant::now();
+        let reply = ping_with_timeout(&script, Duration::from_millis(50)).await;
+        let elapsed = started.elapsed();
+        assert!(reply.contains("超时"), "永睡脚本应回超时文案，实际 {reply}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "超时没生效，用了 {elapsed:?}"
+        );
+    }
+
+    /// 二进制不存在时早于 limit 返回，不许直接判超时。
+    #[tokio::test]
+    async fn ping_reports_missing_binary() {
+        let reply =
+            ping_with_timeout(Path::new("/nonexistent/ys-coding-agent"), PING_TIMEOUT).await;
+        assert!(reply.starts_with(REPLY_AGENT_DOWN), "{reply}");
+        assert!(!reply.contains("超时"), "{reply}");
+    }
+
+    fn slow_agent() -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_dir("ping-slow");
+        let script = dir.join("slow-agent");
+        std::fs::write(&script, b"#!/bin/sh\nsleep 30\n").expect("写脚本");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("加执行位");
+        script
     }
 
     #[test]

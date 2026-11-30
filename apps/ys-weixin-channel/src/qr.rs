@@ -3,6 +3,8 @@
 use qrcodegen::{QrCode, QrCodeEcc};
 
 const QUIET_ZONE: i32 = 2;
+/// 与 `render_terminal` 里编码时用的纠错级别保持一致。
+const ECC: QrCodeEcc = QrCodeEcc::Medium;
 
 /// 编成半角块字符（每个字符格子表示上下两个模块，省一半行数）。
 /// 编码失败（内容过长等）返回 None —— 调用方必须仍能打印原 URL。
@@ -10,7 +12,7 @@ pub fn render_terminal(text: &str) -> Option<String> {
     if text.is_empty() {
         return None;
     }
-    let code = QrCode::encode_text(text, QrCodeEcc::Medium).ok()?;
+    let code = QrCode::encode_text(text, ECC).ok()?;
     let side = code.size() + QUIET_ZONE * 2;
     let dark = |x: i32, y: i32| code.get_module(x - QUIET_ZONE, y - QUIET_ZONE);
 
@@ -33,6 +35,41 @@ pub fn render_terminal(text: &str) -> Option<String> {
         y += 2;
     }
     Some(out)
+}
+
+/// 把终端图反解回模块矩阵（去掉 quiet zone）。
+/// 一个字符格装上下两个模块，故须铺成 2*n 行，不能挤进同一行。
+#[cfg(test)]
+fn decode_terminal(art: &str) -> Vec<Vec<bool>> {
+    let half: Vec<Vec<char>> = art.lines().map(|line| line.chars().collect()).collect();
+    let zone = QUIET_ZONE as usize;
+    let rows = half.len();
+    let side = half[0].len();
+    for (y, row) in half.iter().enumerate() {
+        assert_eq!(
+            row.len(),
+            side,
+            "第 {y} 行字符数不符：半角块字符才能逐格对齐"
+        );
+    }
+    assert!(rows * 2 >= side, "行数 {rows} 装不下边长 {side}");
+    let mut grid = vec![vec![false; side]; rows * 2];
+    for (row, line) in half.iter().enumerate() {
+        for (col, ch) in line.iter().enumerate() {
+            let (top, bottom) = match ch {
+                '█' => (true, true),
+                '▀' => (true, false),
+                '▄' => (false, true),
+                ' ' => (false, false),
+                other => panic!("非块字符 {other:?}"),
+            };
+            grid[row * 2][col] = top;
+            grid[row * 2 + 1][col] = bottom;
+        }
+    }
+    (zone..side - zone)
+        .map(|y| grid[y][zone..side - zone].to_vec())
+        .collect()
 }
 
 #[cfg(test)]
@@ -91,5 +128,31 @@ mod tests {
     #[test]
     fn render_is_pure() {
         assert_eq!(render_terminal(URL), render_terminal(URL));
+    }
+
+    #[test]
+    fn different_urls_render_differently() {
+        let other = "https://ilinkai.weixin.qq.com/ilink/q/zzz999";
+        assert_ne!(render_terminal(URL), render_terminal(other));
+    }
+
+    /// 画出来的格子必须逐格等于该 URL 编出的矩阵；载荷被换也会红。
+    #[test]
+    fn matrix_matches_encoded_url() {
+        let art = render_terminal(URL).expect("URL 必须能编码");
+        let decoded = decode_terminal(&art);
+        let code = QrCode::encode_text(URL, ECC).expect("同参编码");
+        let side = code.size() as usize;
+        assert_eq!(decoded.len(), side, "矩阵行数与编码不符");
+        for (y, row) in decoded.iter().enumerate() {
+            assert_eq!(row.len(), side, "第 {y} 行列数不符");
+            for (x, dark) in row.iter().enumerate() {
+                assert_eq!(
+                    *dark,
+                    code.get_module(x as i32, y as i32),
+                    "第 ({x},{y}) 格与编码矩阵不符"
+                );
+            }
+        }
     }
 }

@@ -102,6 +102,13 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 8. **集成测用 `#[path]` include 源码**。binary crate 无 `lib.rs`，`tests/` 无法
    `use ys_weixin_channel::*`。新增 `qr.rs` 后必须同步加 `#[path = "../src/qr.rs"] mod qr;`，
    否则整个测试二进制编不过。
+9. **`StateFile::write` 只在测试里存在**（`#[cfg(test)]`）。生产路径一律走 `update`，
+   整份覆盖没有合法调用方。
+10. **锁分两层，`status` / `allow` 不抢单实例锁**。`state.json.lock` 是 `run` 独占的
+    单实例锁；`flock` 的 `LOCK_SH` 与 `LOCK_EX` 互斥（实测：持 `LOCK_EX` 时取 `LOCK_SH` 被拒），
+    故共享锁方案行不通。`status` / `allow` 改用 `open_shared`（不开 flock），
+    跨进程读改写靠独立的 `state.json.write.lock` 短时独占。
+    读侧安全来自原子写（整份 `rename`），不需要锁。
 
 ## 6. 没有测试覆盖的部分（诚实清单）
 
@@ -110,6 +117,8 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 - `handle_message` 完整链路里真发 HTTP 的部分（mock 覆盖协议反应，不覆盖服务端一致性）
 - typing 心跳的真实节拍（只测了判定函数 `typing_should_fire`）
 - 全局并发上限 4、排队 180 s 超时的提示文案
+- **`run` 存续期间 `status` / `allow` 的并发行为只做了单进程验证**：用「持排他锁的
+  `StateFile` 活着」模拟 `run`，覆盖了锁共存与读改写落盘，但没有起真 `run` 进程。
 - `send_text` 的真 HTTP 与段间 80 ms（只测了抽出的 `plan_segments`）
 - **文件与图片收发**：`ImageItem` / `VoiceItem` / `FileItem` / `VideoItem` 在
   `ilink/proto.rs` 里都是**空结构体**（无字段），且 `inbound_text`（`bridge.rs`）只取

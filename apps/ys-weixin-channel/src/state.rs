@@ -4,13 +4,26 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 const STATE_FILE: &str = "state.json";
-const TMP_FILE: &str = "state.json.tmp";
+const TMP_PREFIX: &str = "state.json.tmp";
 const LOCK_FILE: &str = "state.json.lock";
+/// 跨进程短时写锁：单实例锁被 `run` 长期持有，故读改写另用一把锁。
+const WRITE_LOCK_FILE: &str = "state.json.write.lock";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 进程内互斥：flock 是 fd 级的，同一 `StateFile` 的两个任务并不互斥。
+fn local_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
@@ -67,12 +80,7 @@ mod lock {
 
     /// 取独占非阻塞文件锁；句柄 drop 即释放。
     pub fn acquire(path: &Path) -> Result<File, StateError> {
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let file = open_lock_file(path)?;
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
@@ -85,6 +93,31 @@ mod lock {
         }
         Ok(file)
     }
+
+    /// 不取 flock，只开关文件句柄：读侧与 `run` 共存。
+    pub fn acquire_read_only(path: &Path) -> Result<File, StateError> {
+        open_lock_file(path)
+    }
+
+    /// 跨进程写互斥；阻塞等待，持有时间只够一次读改写。
+    pub fn acquire_write(path: &Path) -> Result<File, StateError> {
+        let file = open_lock_file(path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(StateError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(file)
+    }
+
+    fn open_lock_file(path: &Path) -> Result<File, StateError> {
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(StateError::Io)
+    }
 }
 
 #[cfg(not(unix))]
@@ -94,6 +127,7 @@ mod lock {
 
 pub struct StateFile {
     path: PathBuf,
+    // 只用来看住 fd 生命周期，读写一律走 path。
     _lock: File,
 }
 
@@ -101,6 +135,17 @@ impl StateFile {
     pub fn open(dir: &Path) -> Result<Self, StateError> {
         fs::create_dir_all(dir)?;
         let lock = lock::acquire(&dir.join(LOCK_FILE))?;
+        Ok(Self {
+            path: dir.join(STATE_FILE),
+            _lock: lock,
+        })
+    }
+
+    /// 只读打开：不抢 flock，`run` 持排他锁时 status / allow 仍可用。
+    /// 读侧安全靠原子写（整份 rename），不需要锁。
+    pub fn open_shared(dir: &Path) -> Result<Self, StateError> {
+        fs::create_dir_all(dir)?;
+        let lock = lock::acquire_read_only(&dir.join(LOCK_FILE))?;
         Ok(Self {
             path: dir.join(STATE_FILE),
             _lock: lock,
@@ -119,10 +164,18 @@ impl StateFile {
         }
     }
 
-    /// tmp -> sync_all -> rename -> fsync 父目录，权限 0600。
+    /// 整份覆盖：只给测试造初始状态，生产路径一律走 [`Self::update`]。
+    #[cfg(test)]
     pub fn write(&self, state: &State) -> Result<(), StateError> {
+        let _guard = local_lock();
+        let _cross = lock::acquire_write(&self.dir().join(WRITE_LOCK_FILE))?;
+        sweep_stale_tmp(self.dir());
+        self.write_locked(state)
+    }
+
+    fn write_locked(&self, state: &State) -> Result<(), StateError> {
         let dir = self.dir();
-        let tmp = dir.join(TMP_FILE);
+        let tmp = dir.join(tmp_name());
         let mut bytes = serde_json::to_vec_pretty(state)?;
         bytes.push(b'\n');
         {
@@ -130,15 +183,22 @@ impl StateFile {
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        fs::rename(&tmp, &self.path)?;
+        if let Err(err) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         File::open(dir)?.sync_all()?;
         Ok(())
     }
 
+    /// 读改写的整个读改写段都在写锁内，否则后写的会抹掉先写的。
     pub fn update<F: FnOnce(&mut State)>(&self, f: F) -> Result<State, StateError> {
+        let _guard = local_lock();
+        let _cross = lock::acquire_write(&self.dir().join(WRITE_LOCK_FILE))?;
+        sweep_stale_tmp(self.dir());
         let mut state = self.read()?;
         f(&mut state);
-        self.write(&state)?;
+        self.write_locked(&state)?;
         Ok(state)
     }
 
@@ -182,6 +242,28 @@ impl StateFile {
     }
 }
 
+fn tmp_name() -> String {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{TMP_PREFIX}.{}.{seq}", process::id())
+}
+
+/// 清掉上一次性崩溃留下的 tmp；持锁调用，故不会误删在写的文件。
+fn sweep_stale_tmp(dir: &Path) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for path in entries.filter_map(|entry| entry.ok().map(|e| e.path())) {
+        let stale = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(TMP_PREFIX));
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 fn create_private(path: &Path) -> io::Result<File> {
     let open = || {
         let mut opts = OpenOptions::new();
@@ -206,6 +288,7 @@ fn create_private(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
@@ -286,14 +369,111 @@ mod tests {
         let dir = TempDir::new("atomic");
         let file = StateFile::open(dir.path()).expect("open");
         file.write(&State::default()).expect("write 1");
-        assert!(!dir.path().join(TMP_FILE).exists(), "第一次写残留 tmp");
+        assert!(tmp_files(dir.path()).is_empty(), "第一次写残留 tmp");
         file.write(&sample()).expect("write 2");
-        assert!(!dir.path().join(TMP_FILE).exists(), "第二次写残留 tmp");
+        assert!(tmp_files(dir.path()).is_empty(), "第二次写残留 tmp");
 
-        // 残留的 tmp 不该让下一次写失败
-        fs::write(dir.path().join(TMP_FILE), b"stale").expect("造陈旧 tmp");
+        // 上一进程崩溃留下的 tmp 不该让下一次写失败，也不该被留着
+        let stale = dir.path().join(format!("{TMP_PREFIX}.99999.7"));
+        fs::write(&stale, b"stale").expect("造陈旧 tmp");
         file.write(&sample()).expect("写第三个");
-        assert!(!dir.path().join(TMP_FILE).exists(), "陈旧 tmp 未清理");
+        assert!(!stale.exists(), "陈旧 tmp 未清理");
+        assert!(
+            tmp_files(dir.path()).is_empty(),
+            "写完仍有 tmp：{:?}",
+            tmp_files(dir.path())
+        );
+    }
+
+    fn tmp_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("列目录")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(TMP_PREFIX))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_updates_keep_every_write() {
+        let dir = TempDir::new("concurrent-update");
+        let file = Arc::new(StateFile::open(dir.path()).expect("open"));
+        file.write(&State::default()).expect("write 起点");
+
+        let threads: Vec<_> = (0..16u64)
+            .map(|i| {
+                let file = Arc::clone(&file);
+                std::thread::spawn(move || {
+                    file.update(|state| {
+                        state.users.insert(
+                            format!("wxid_{i}"),
+                            UserState {
+                                generation: i,
+                                ..UserState::default()
+                            },
+                        );
+                    })?;
+                    Ok::<(), StateError>(())
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().expect("线程不 panic").expect("update 不报错");
+        }
+
+        let state = file.read().expect("read");
+        assert_eq!(
+            state.users.len(),
+            16,
+            "并发 update 丢写入，只剩 {} 条：{:?}",
+            state.users.len(),
+            {
+                let mut keys: Vec<_> = state.users.keys().cloned().collect();
+                keys.sort();
+                keys
+            }
+        );
+    }
+
+    #[test]
+    fn concurrent_writes_never_fail() {
+        let dir = TempDir::new("concurrent-write");
+        let file = Arc::new(StateFile::open(dir.path()).expect("open"));
+
+        let threads: Vec<_> = (0..16u64)
+            .map(|i| {
+                let file = Arc::clone(&file);
+                std::thread::spawn(move || {
+                    let state = State {
+                        bot_token: format!("tok-{i}"),
+                        ..State::default()
+                    };
+                    file.write(&state)
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle
+                .join()
+                .expect("线程不 panic")
+                .expect("并发 write 全部成功");
+        }
+
+        let state = file.read().expect("read");
+        assert!(
+            state.bot_token.starts_with("tok-"),
+            "写后内容异常：{:?}",
+            state.bot_token
+        );
+        assert!(
+            tmp_files(dir.path()).is_empty(),
+            "并发写残留 tmp：{:?}",
+            tmp_files(dir.path())
+        );
     }
 
     #[test]
@@ -335,6 +515,29 @@ mod tests {
         }
         drop(first);
         StateFile::open(dir.path()).expect("drop 后可再次 open");
+    }
+
+    #[test]
+    fn shared_open_works_while_exclusive_held() {
+        let dir = TempDir::new("shared-while-run");
+        let running = StateFile::open(dir.path()).expect("run 持排他锁");
+        let mut state = sample();
+        state.bot_token = "tok-live".to_string();
+        running.write(&state).expect("写入");
+
+        let status = StateFile::open_shared(dir.path()).expect("run 跑着时 status 必须能打开");
+        let seen = status.read().expect("run 跑着时 status 必须能读");
+        assert_eq!(seen.bot_token, "tok-live");
+
+        let allow = StateFile::open_shared(dir.path()).expect("allow 也要能打开");
+        allow
+            .update(|state| state.allowed_users.push("wxid_c".to_string()))
+            .expect("allow 必须能写 state");
+        let back = running.read().expect("run 能看到新白名单");
+        assert!(back.allowed_users.contains(&"wxid_c".to_string()));
+
+        drop(running);
+        StateFile::open(dir.path()).expect("之后排他锁仍能拿到");
     }
 
     #[test]

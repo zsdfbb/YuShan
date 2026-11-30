@@ -1,0 +1,127 @@
+# ys-weixin-channel（as-built）
+
+微信通道：长轮询 iLink，把消息变成一次 `ys-coding-agent --json` 子进程调用。
+设计与裁决见 `docs/arch/weixin-channel/design.md`；本文只记**实际做成了什么样**。
+
+- 落点：`apps/ys-weixin-channel/`（workspace 成员，仓根 `Cargo.toml` 仅 +1 行）
+- **`crates/` / `adapters/` / `apps/coding-agent/` 零改动**
+- 15 个源文件（新增 `src/qr.rs`），非测试代码 **2724 行**，含测试 4600 余行
+- 测试：crate 内 73 项 + 集成 29 项，全绿；全仓 46 个测试二进制全绿
+
+## 1. 模块实态
+
+| 文件 | 职责 |
+|---|---|
+| `src/main.rs` | 子命令分派（`login` / `run` / `status` / `allow`），**已接线** |
+| `src/qr.rs` | `render_terminal`：文本 → 终端块字符二维码（纯函数，零 IO） |
+| `src/config.rs` | 常量（含 `DEFAULT_ILINK_BASE`）、`client_version` 打包、目录解析 |
+| `src/render.rs` | `degrade_markdown` + `split_message`（字素簇、围栏跨段闭合） |
+| `src/state.rs` | `State`/`UserState`（含 `cwd`）、原子写、`0600`、损坏隔离、`flock` 单实例 |
+| `src/ilink/proto.rs` | 纯 serde 类型、`is_session_expired` |
+| `src/ilink/mod.rs` | `IlinkClient`：6 端点、鉴权头、错误码映射 |
+| `src/ilink/login.rs` | 二维码 8 态机 + `announce_qrcode`（画码 + URL 兜底） |
+| `src/ilink/poll.rs` | `Poller`：游标仅响应非空才覆盖 |
+| `src/turn/argv.rs` | argv 拼装 + `should_resume`；`TurnRequest` 带 `cwd` |
+| `src/turn/reduce.rs` | `Reducer`：行流 → `TurnOutcome`（C1/C2/C3） |
+| `src/turn/mod.rs` | `run_turn`：spawn（`current_dir` 随 `req.cwd`）、读流、reap |
+| `src/bridge.rs` | 路由、会话粘性、generation、队列、typing、主循环、7 个命令 |
+| `src/outbound.rs` | `send_text` 分段串行、`send_typing` |
+| `tests/ilink_mock.rs` | 手搓 HTTP/1.1 mock，真发 HTTP 的集成用例 |
+
+## 2. 命令面（微信侧）
+
+| 命令 | 行为 | 备注 |
+|---|---|---|
+| `/new` `/reset` | 清 `session_id` + `generation += 1` | 两者等价 |
+| `/status` | 会话 id、generation、白名单人数 | |
+| `/ping` | 跑 `ys-coding-agent --version`，回 `pong：<首行>` | 失败回「agent 不可用：…」，**不花 API 调用**，不返回 `Err` |
+| `/help` | 列全部命令 + 白名单加人提示 | |
+| `/pwd` | 该用户当前工作目录 | 空则报进程 cwd |
+| `/cd <dir>` | `canonicalize` 后写入 `UserState.cwd`，影响后续 spawn | 失败不改 state；**不做路径白名单** |
+
+**没有 `/model`**：`--json` 的事件信封只有 `source` / `turn` / `event`
+（`crates/ys-protocol/src/envelope.rs:39-43`），没有任何模型名字段。
+桥侧的 `cfg.model` 只是「要不要给子进程注入 `YUSHAN_MODEL`」，而 agent 的
+`resolve_model_from_meta`（`apps/coding-agent/src/main.rs:1471`）还有
+env → resume meta → state.json → `/v1/models` 首条四条来源，
+**桥侧配置与 agent 实际使用的模型不是一回事**。报不出真值就不报。
+
+## 3. 子命令行为
+
+| 子命令 | 行为 | 退出码 |
+|---|---|---|
+| `login` | 画终端二维码 + 打印 URL；`Confirmed` 写 `bot_token` / `ilink_user_id` / `base_url` / `logged_in_at` | 0 成功；1 过期/被拒/错误 |
+| `run` | **先查** PATH 里的 `ys-coding-agent`，查不到打一行错误 | 0 正常退出；1 缺 agent 或 bridge 出错 |
+| `status` | 登录状态、`base_url`、`ilink_user_id`、白名单条目 | 0 |
+| `allow <wxid>` | 去重追加白名单 | 0；缺参 2 |
+
+缺 agent 时**不碰状态目录**，也不进轮询 —— 用例
+`run_without_agent_exits_1_and_stays_out_of_bridge` 靠「状态目录零条目」断言这一点。
+
+## 4. 落地确认的不变量
+
+每条都有对应用例，且经**变异注入**验证能变红：
+
+| 不变量 | 用例 | 变异注入 |
+|---|---|---|
+| 切分按字素簇 | `split_keeps_graphemes_intact` | `graphemes()` → `chars()` |
+| 围栏跨段配平 | `split_fenced_block_balances` | 去掉段尾闭合 |
+| 原子写不残留 | `atomic_write_leaves_no_tmp_file` | `rename` → 直接覆盖 |
+| 单实例 | `second_open_is_locked_until_first_dropped` | 去掉 `flock` |
+| 游标不误推进 | `empty_buf_keeps_cursor` | 无条件覆盖 |
+| `-14` 两路都判 | `body_code_minus_14_is_session_expired` | 只判 `ret` |
+| 401/403 独立错误 | `http_401_and_403_are_unauthorized` | 归入 `Business` |
+| C1 用量不双计 | `round_usage_never_accumulated` | 累加 `RoundUsage` |
+| 粘性需 jsonl 存在 | `plan_turn_resumes_only_when_jsonl_exists` | 只判 sid 非空 |
+| `/new` 淘汰旧回合 | `new_then_old_turn_is_discarded` | 恒视为相等 |
+| 群聊先于类型排除 | `route_ignores_group_bot_and_empty_text` | 删掉 `group_id` 判断 |
+| 同 sender 串行 | `per_user_turns_are_serial` | 单信号量 5 许可 |
+| **缺 agent 不进轮询** | `run_without_agent_exits_1_and_stays_out_of_bridge` | 「查不到就继续跑」 |
+| **status 不漏 token** | `status_output_never_contains_bot_token` | 直接打印 `bot_token` |
+| **allow 去重** | `allow_twice_keeps_single_entry` | 无条件 push |
+| **cwd 传到 spawn** | `run_turn_spawns_child_in_requested_cwd` | 去掉 `current_dir` |
+| **`/cd` 写 state** | `cd_writes_canonical_cwd_to_state` | 不写 state |
+| **`/cd` 失败不改 state** | `cd_to_missing_dir_keeps_state_untouched` | 先写后 canonicalize |
+| **命令不进 Ask** | `new_commands_never_route_to_ask` | 删掉 `parse_command` 分支 |
+| **二维码画得出** | `renders_uniform_width_lines` / `top_left_finder_pattern_is_drawn` | `render_terminal` 恒 `None` |
+| **URL 兜底不消失** | `announce_prints_qr_and_url` | 编码失败时连 URL 一起跳过 |
+
+## 5. 实现与设计的偏差（全部已核实）
+
+1. **`main.rs` 已接线**（前版本是 stub）。装配仍在 `bridge.rs`（非测试 691 行），
+   `main.rs`（非测试 252 行）只做子命令分派与状态读写。
+2. **引了 `qrcodegen`**（设计原写「不引 qrcode」）。理由见 `design.md` §2：纯 Rust 单用途，
+   只进叶子 crate；URL 始终兼任兜底。
+3. **`/cd` 做了且不限制路径**（设计原写「不做 `/cd`」）。用户明确要求；路径白名单按
+   `AGENTS.md` 归上层项目。**代价**：白名单是唯一的门，能发消息的人可在任意目录驱动 agent。
+4. **`--model` 不存在于 argv 层**。模型只能经 `YUSHAN_MODEL` 选
+   （`apps/coding-agent/src/help.rs:31`），故 `turn/argv.rs` 不拼 `--model`。
+5. **`gen` 是 edition 2024 保留字**。字段对外仍叫 `gen`，写法 `pub r#gen: u64`。
+6. **同 sender 串行 = 1 个 `AsyncMutex` + 5 个队列额度**（`QUEUE_DEPTH + 1`）。
+7. **仅 Unix**。`state.rs` 里 `#[cfg(not(unix))] compile_error!` 直接阻断。
+8. **集成测用 `#[path]` include 源码**。binary crate 无 `lib.rs`，`tests/` 无法
+   `use ys_weixin_channel::*`。新增 `qr.rs` 后必须同步加 `#[path = "../src/qr.rs"] mod qr;`，
+   否则整个测试二进制编不过。
+
+## 6. 没有测试覆盖的部分（诚实清单）
+
+- **真机扫码登录**（`login` 走真 iLink 服务端）——只能人工验收
+- **微信里真实收发消息**（`run` + 手机）——只能人工验收
+- `handle_message` 完整链路里真发 HTTP 的部分（mock 覆盖协议反应，不覆盖服务端一致性）
+- typing 心跳的真实节拍（只测了判定函数 `typing_should_fire`）
+- 全局并发上限 4、排队 180 s 超时的提示文案
+- `send_text` 的真 HTTP 与段间 80 ms（只测了抽出的 `plan_segments`）
+- **文件与图片收发**：`ImageItem` / `VoiceItem` / `FileItem` / `VideoItem` 在
+  `ilink/proto.rs` 里都是**空结构体**（无字段），且 `inbound_text`（`bridge.rs`）只取
+  `text_item`，其他 item 类型整条丢弃 —— 用户发图片/文件会**静默无响应**。出站也只发文本。
+
+## 7. 安装
+
+```console
+$ ./scripts/install-weixin.sh          # 构建 release，装到 ~/.local/bin
+$ ./scripts/install-weixin.sh --dry-run
+$ ./scripts/install-weixin.sh --uninstall
+```
+
+脚本装完会检查 PATH 里的 `ys-coding-agent`：缺了只打印一行提示，**不代装**
+（运行期依赖，缺了 `run` 会直接报错退出）。

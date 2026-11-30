@@ -1,5 +1,5 @@
 [package]
-name = "weixin-channel"
+name = "ys-weixin-channel"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,5 +23,7 @@ tokio = { version = "1", features = [
 # 绝不加 `rustls-tls`：进程里只允许一套 TLS 栈（reqwest 默认 native-tls）。
 reqwest = { version = "0.12", features = ["json"] }
 unicode-segmentation = "1.13"
+# 纯 Rust，只出布尔矩阵，无图像/IO 依赖。
+qrcodegen = "1"
 libc = "0.2"
 thiserror = "2"

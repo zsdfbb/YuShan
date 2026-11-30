@@ -31,7 +31,8 @@ YuShan/
 │   ├── tools-basic               # 文件与 shell 工具
 │   └── tools-web                 # 联网工具（websearch / webfetch）
 ├── apps/
-│   └── coding-agent              # 可执行入口：TUI / -p / --json 三模式（用法见其 README.md）
+│   ├── coding-agent              # 可执行入口：TUI / -p / --json 三模式（用法见其 README.md）
+│   └── ys-weixin-channel         # 微信 iLink 通道：把手机微信接到本机 `ys-coding-agent --json`
 ├── skills/                       # 仓库自带的 skill（**不编译进二进制**，由安装脚本铺到 ~/.yushan/skills）
 │   ├── arch-explore/ arch-design/ arch-validate/   # 探索 → 多方案设计 → 校验（产出 docs/arch/<需求>/）
 │   ├── diagnose/                 # 疑难 bug / 性能回退的规范诊断循环

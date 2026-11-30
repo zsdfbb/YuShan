@@ -35,7 +35,7 @@ pub async fn login_flow(
             if qr.qrcode.is_empty() {
                 return Ok(LoginOutcome::Blocked("服务端未返回二维码".into()));
             }
-            let _ = writeln!(out, "请用微信扫描二维码登录：{}", qr.qrcode_img_content);
+            announce_qrcode(out, &qr.qrcode_img_content);
             let _ = out.flush();
             qrcode = qr.qrcode;
             host = home.clone();
@@ -78,6 +78,15 @@ pub async fn login_flow(
             return Ok(LoginOutcome::Expired);
         }
     }
+}
+
+/// 画码失败也照样给 URL：终端不支持块字符、管道输出时用户还能手抄。
+fn announce_qrcode(out: &mut impl Write, url: &str) {
+    if let Some(art) = crate::qr::render_terminal(url) {
+        let _ = write!(out, "{art}");
+        let _ = out.flush();
+    }
+    let _ = writeln!(out, "若二维码无法显示或被遮挡，用浏览器打开：{url}");
 }
 
 fn confirmed(resp: QRStatusResp, host: &str) -> Option<LoginOutcome> {
@@ -146,6 +155,26 @@ mod tests {
         assert!(matches!(check_expired(&r), Err(IlinkError::SessionExpired)));
         r.errcode = Some(0);
         assert!(check_expired(&r).is_ok());
+    }
+
+    #[test]
+    fn announce_prints_qr_and_url() {
+        for url in [
+            "https://ilinkai.weixin.qq.com/ilink/q/abc123",
+            "",
+            &"a".repeat(5000),
+        ] {
+            let mut out = Vec::new();
+            announce_qrcode(&mut out, url);
+            let printed = String::from_utf8(out).expect("输出为 UTF-8");
+            assert!(printed.contains(url), "URL 必须在：{printed}");
+            let has_blocks = printed.contains(['▀', '▄', '█']);
+            assert_eq!(
+                has_blocks,
+                !url.is_empty() && url.len() < 100,
+                "块字符只在可编码时出现"
+            );
+        }
     }
 
     #[test]

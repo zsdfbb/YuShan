@@ -1,4 +1,4 @@
-# weixin-channel
+# ys-weixin-channel
 
 把微信（ClawBot 插件）接到 YuShan：长轮询 iLink，把每条消息变成一次
 `ys-coding-agent --json` 子进程调用，再把结果降级成纯文本分批发回微信。
@@ -15,27 +15,40 @@
 ## 2. 构建与登录
 
 ```bash
-cargo build -p weixin-channel
-./target/debug/weixin-channel login
+cargo build -p ys-weixin-channel
+./target/debug/ys-weixin-channel login
 ```
 
-`login` 打印一个二维码 URL（`qrcode_img_content`），浏览器打开扫码即可 —— 不依赖终端图形。
+`login` 把 `qrcode_img_content`（**是个 URL**，形如 `https://ilinkai.weixin.qq.com/ilink/q/<id>`）
+编成二维码直接画在终端，手机微信扫它即可；同时始终打印 URL 一行 —— 终端画不出码、
+被遮挡或输出被重定向时用它兑底。
 扫码状态机 8 态：`wait` / `scaned` / `confirmed` / `expired` / `scaned_but_redirect` /
 `need_verifycode` / `verify_code_blocked` / `binded_redirect`。
 二维码过期会自动重拉，**重拉超过 3 次**则终止。客户端超时一律按 `wait` 处理。
 
 登录成功后 `bot_token`、`ilink_user_id`、`base_url` 落到状态文件。
 
+装到 `~/.local/bin`（而不是跑 `target/debug`）：
+
+```console
+$ ./scripts/install-weixin.sh            # 构建 release 并安装
+$ ./scripts/install-weixin.sh --dry-run  # 只看计划
+$ ./scripts/install-weixin.sh --uninstall
+```
+
+脚本装完会检查 PATH 里的 `ys-coding-agent`：缺了只提示、不代装。
+`run` 启动时若仍找不到它，会直接打一行错误退 1（不进轮询）。
+
 ## 3. 白名单：默认全拒
 
 **`state.json` 里没有 `allowed_users` 或为空 ⇒ 拒绝所有人。** 这是刻意的默认值。
 
 ```bash
-./target/debug/weixin-channel allow wxid_xxxxxxxx
-./target/debug/weixin-channel status
+./target/debug/ys-weixin-channel allow wxid_xxxxxxxx
+./target/debug/ys-weixin-channel status
 ```
 
-状态目录默认 `~/.weixin-channel`，用 `WEIXIN_CHANNEL_STATE_DIR` 覆盖。目录内有：
+状态目录默认 `~/.ys-weixin-channel`，用 `YS_WEIXIN_CHANNEL_STATE_DIR` 覆盖。目录内有：
 
 | 文件 | 内容 |
 |---|---|
@@ -47,7 +60,7 @@ cargo build -p weixin-channel
 ## 4. 运行
 
 ```bash
-./target/debug/weixin-channel run
+./target/debug/ys-weixin-channel run
 ```
 
 环境变量：
@@ -56,14 +69,21 @@ cargo build -p weixin-channel
 |---|---|
 | `YUSHAN_MODEL` | **选模型的唯一通道** —— argv 层没有 `--model` |
 | `YUSHAN_SESSIONS_DIR` | 会话目录覆盖（默认 `~/.yushan/sessions`），用于判断 `--resume` 的目标是否存在 |
-| `WEIXIN_CHANNEL_STATE_DIR` | 状态目录覆盖 |
+| `YS_WEIXIN_CHANNEL_STATE_DIR` | 状态目录覆盖 |
 
 ## 5. 会话行为
 
 - **默认续上一次会话**：同一个微信用户连发几句，除第一句外都带 `--resume <上一轮 id>`
 - `/new` 或 `/reset` ⇒ 换新会话（置空 `session_id`、`generation += 1`，旧回合的结果被丢弃）
-- `/status` ⇒ 查看当前状态
+- `/status` ⇒ 会话 id、generation、白名单人数
+- `/pwd` ⇒ 当前工作目录；`/cd <dir>` ⇒ 换目录（写进该用户的 `cwd`，影响之后 spawn 的 agent）
+- `/ping` ⇒ 跑一次 `ys-coding-agent --version`，验证二进制可用（**不花 API 调用**）
+- `/help` ⇒ 列出全部命令
+- **没有 `/model`**：`--json` 的事件信封不带模型名，桥报不出真值就不报
 - **没有 `/resume` 命令** —— 续会话是默认行为，不需要显式命令
+
+`/cd` **不做路径白名单**：能发消息给这个 ClawBot 的人可以在任意目录下驱动 agent。
+沙箱与权限按本仓硬约束归上层项目，白名单是唯一的门。
 
 `--resume` 前会检查 `<sessions_dir>/<id>.jsonl` 是否存在。不存在（例如被手工删掉、
 或上一回合没能落盘）就静默开新会话，不会让每条消息都退 1。
@@ -99,8 +119,11 @@ cargo build -p weixin-channel
 
 ## 8. 已知限制
 
+- **不支持文件与图片收发**。`ImageItem` / `VoiceItem` / `FileItem` / `VideoItem` 在
+  `src/ilink/proto.rs` 里都是空结构体（无字段），`inbound_text` 只取 `text_item` ——
+  用户发图片或文件会**静默无响应**；出站也只发文本。
 - 群聊一概忽略（`group_id` 非空即排除）
 - 审批恒为 `AutoApprove` —— 这是 `ys-coding-agent` 在 `-p`/`--json` 下的既有行为，桥无法干预
 - 不支持中途打断单个回合（`/stop` 之类），只能整回合杀；`SIGTERM` 会拿到干净的 `RunFinished{Cancelled}`
 - 真发 HTTP 的部分路径（非 2xx 映射、长轮询超时转空、`redirect_host` 换主机）目前只有
-  等价物测试，没有直连集成测 —— 见 `tests/` 与 `docs/arch/weixin-channel/design.md` §7
+  等价物测试，没有直连集成测 —— 见 `tests/` 与 `docs/arch/ys-weixin-channel/design.md` §7

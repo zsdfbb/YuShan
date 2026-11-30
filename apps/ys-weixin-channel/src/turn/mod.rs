@@ -58,6 +58,9 @@ pub async fn run_turn_with_timeout(
     for (key, value) in envs {
         cmd.env(key, value);
     }
+    if let Some(dir) = &req.cwd {
+        cmd.current_dir(dir);
+    }
     if let Some(model) = req
         .model
         .as_deref()
@@ -184,6 +187,7 @@ mod tests {
             prompt: "hi".to_string(),
             session_id: None,
             model: None,
+            cwd: None,
         };
         let result = run_turn(&req, &script, &[]).await.expect("回合跑通");
         assert_eq!(result.session_id.as_deref(), Some("1796033672_107300000"));
@@ -213,6 +217,7 @@ mod tests {
             prompt: "hi".to_string(),
             session_id: None,
             model: None,
+            cwd: None,
         };
         let result = run_turn(&req, &script, &[]).await.expect("回合跑通");
         assert_eq!(
@@ -221,5 +226,30 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 变异：去掉 `current_dir` ⇒ 子进程看到的 cwd 不是 req.cwd。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_turn_spawns_child_in_requested_cwd() {
+        let dir = tmp_dir("cwd");
+        let elsewhere = tmp_dir("cwd-target");
+        let script = write_script(&dir, "#!/bin/sh\npwd -P >&2\nexit 1\n");
+        let req = TurnRequest {
+            prompt: "hi".to_string(),
+            session_id: None,
+            model: None,
+            cwd: Some(elsewhere.clone()),
+        };
+        let result = run_turn(&req, &script, &[]).await.expect("回合跑通");
+        let expected = std::fs::canonicalize(&elsewhere).expect("canonicalize");
+        assert_eq!(
+            result.outcome.stop,
+            TurnStop::StartupFailed(expected.display().to_string()),
+            "子进程必须在 req.cwd 下启动"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&elsewhere).ok();
     }
 }

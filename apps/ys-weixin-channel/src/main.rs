@@ -1,0 +1,396 @@
+//! 入口：子命令分派。
+
+mod bridge;
+mod config;
+mod ilink;
+mod outbound;
+mod qr;
+mod render;
+mod state;
+mod turn;
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use bridge::BridgeConfig;
+use ilink::IlinkClient;
+use ilink::login::{LoginOutcome, login_flow};
+use state::{State, StateFile};
+
+const USAGE: &str = "\
+用法: ys-weixin-channel <子命令>
+
+子命令:
+  login    扫码配对一个 ClawBot，凭证写入状态目录
+  run      长轮询微信消息并驱动 ys-coding-agent
+  status   打印当前登录与白名单状态
+  allow    把微信用户加入白名单
+";
+
+/// 驱动回合的外部可执行文件名，必须在 PATH 里。
+const AGENT_BINARY: &str = "ys-coding-agent";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    dispatch(&args)
+}
+
+fn dispatch(args: &[String]) -> ExitCode {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    match cmd {
+        "login" => cmd_login(),
+        "run" => cmd_run(),
+        "status" => cmd_status(),
+        "allow" => cmd_allow(args.get(1).map(String::as_str)),
+        "-h" | "--help" | "help" => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("未知子命令：{other}");
+            eprint!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_login() -> ExitCode {
+    let Some(runtime) = runtime() else {
+        return ExitCode::from(1);
+    };
+    let client = IlinkClient::new(config::DEFAULT_ILINK_BASE);
+    let outcome = runtime.block_on(login_flow(&client, &mut std::io::stdout()));
+    drop(runtime);
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    match outcome {
+        LoginOutcome::Confirmed {
+            bot_token,
+            ilink_user_id,
+            base_url,
+        } => {
+            let result = open_state().and_then(|file| {
+                file.update(|state| {
+                    state.bot_token = bot_token;
+                    state.ilink_user_id = ilink_user_id;
+                    state.base_url = base_url;
+                    state.logged_in_at = now_secs();
+                })
+            });
+            match result {
+                Ok(state) => {
+                    println!(
+                        "登录成功，凭证已写入状态目录（{base}）",
+                        base = state.base_url
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("错误: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        LoginOutcome::Expired => {
+            eprintln!("二维码刷新次数过多，请重试");
+            ExitCode::from(1)
+        }
+        LoginOutcome::Blocked(reason) => {
+            eprintln!("登录被拒绝: {reason}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_run() -> ExitCode {
+    start_run(find_in_path(AGENT_BINARY), &config::state_dir())
+}
+
+/// 缺 agent 一律在这里短路；不得走进轮询。
+fn start_run(agent_binary: Option<PathBuf>, state_dir: &Path) -> ExitCode {
+    let Some(agent_binary) = agent_binary else {
+        eprintln!("错误: 找不到 ys-coding-agent（把它放进 PATH 再来）");
+        return ExitCode::from(1);
+    };
+    let state = match StateFile::open(state_dir) {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(runtime) = runtime() else {
+        return ExitCode::from(1);
+    };
+    let cfg = BridgeConfig {
+        agent_binary,
+        model: None,
+        state,
+    };
+    match runtime.block_on(bridge::run(cfg)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_status() -> ExitCode {
+    let state = match open_state().and_then(|file| file.read()) {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    print!("{}", render_status(&state));
+    ExitCode::SUCCESS
+}
+
+fn cmd_allow(wxid: Option<&str>) -> ExitCode {
+    let Some(wxid) = wxid.map(str::trim).filter(|w| !w.is_empty()) else {
+        eprintln!("用法: ys-weixin-channel allow <wxid>");
+        return ExitCode::from(2);
+    };
+    let result = open_state().and_then(|file| {
+        file.update(|state| {
+            allow_user(state, wxid);
+        })
+    });
+    match result {
+        Ok(state) => {
+            println!("已允许 {wxid}（白名单共 {} 人）", state.allowed_users.len());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("错误: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn open_state() -> Result<StateFile, state::StateError> {
+    StateFile::open(&config::state_dir())
+}
+
+/// 缺 agent 时 `run` 必须退 1，故这里返回 `Option` 而不是空路径。
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    find_in_path_with(name, &path.to_string_lossy())
+}
+
+fn find_in_path_with(name: &str, path: &str) -> Option<PathBuf> {
+    path.split(':')
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(dir).join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn runtime() -> Option<tokio::runtime::Runtime> {
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => Some(runtime),
+        Err(err) => {
+            eprintln!("错误: 无法启动异步运行时（{err}）");
+            None
+        }
+    }
+}
+
+/// 白名单按原串去重；重复加入不改变顺序。
+fn allow_user(state: &mut State, wxid: &str) -> bool {
+    if state.allowed_users.iter().any(|allowed| allowed == wxid) {
+        return false;
+    }
+    state.allowed_users.push(wxid.to_string());
+    true
+}
+
+/// 只输出登录与否，绝不带出 `bot_token`。
+fn render_status(state: &State) -> String {
+    let mut out = String::new();
+    let logged_in = !state.bot_token.trim().is_empty() && !state.base_url.trim().is_empty();
+    let login = if logged_in { "已登录" } else { "未登录" };
+    let _ = writeln!(out, "登录状态：{login}");
+    let _ = writeln!(out, "base_url：{}", or_dash(&state.base_url));
+    let _ = writeln!(out, "ilink_user_id：{}", or_dash(&state.ilink_user_id));
+    let _ = writeln!(out, "白名单：{} 人", state.allowed_users.len());
+    for wxid in &state.allowed_users {
+        let _ = writeln!(out, "  - {wxid}");
+    }
+    out
+}
+
+fn or_dash(value: &str) -> &str {
+    let value = value.trim();
+    if value.is_empty() { "-" } else { value }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("weixin-main-{tag}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("建临时目录");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn state_with_token(token: &str) -> State {
+        State {
+            bot_token: token.to_string(),
+            base_url: "https://example.invalid".to_string(),
+            ilink_user_id: "user-1".to_string(),
+            logged_in_at: 1_700_000_000,
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn allow_twice_keeps_single_entry() {
+        let mut state = State::default();
+        assert!(allow_user(&mut state, "wxid_a"), "首次应加入");
+        assert!(!allow_user(&mut state, "wxid_a"), "重复应被忽略");
+        assert_eq!(state.allowed_users, vec!["wxid_a".to_string()]);
+
+        assert!(allow_user(&mut state, "wxid_b"), "另一个用户应加入");
+        assert_eq!(
+            state.allowed_users,
+            vec!["wxid_a".to_string(), "wxid_b".to_string()]
+        );
+    }
+
+    #[test]
+    fn status_output_never_contains_bot_token() {
+        let secret = "bot-token-do-not-leak-0123456789";
+        let mut state = state_with_token(secret);
+        state.allowed_users = vec!["wxid_a".to_string(), "wxid_b".to_string()];
+
+        let out = render_status(&state);
+        assert!(!out.contains(secret), "状态输出泄露了 token：{out}");
+        assert!(out.contains("已登录"), "应报告已登录：{out}");
+        assert!(
+            out.contains("https://example.invalid"),
+            "应打印 base_url：{out}"
+        );
+        assert!(out.contains("user-1"), "应打印 ilink_user_id：{out}");
+        assert!(out.contains("白名单：2 人"), "应打印白名单人数：{out}");
+        for wxid in &state.allowed_users {
+            assert!(out.contains(wxid.as_str()), "应逐个打印 wxid：{out}");
+        }
+
+        let anonymous = render_status(&State::default());
+        assert!(
+            anonymous.contains("未登录"),
+            "空状态应报未登录：{anonymous}"
+        );
+    }
+
+    #[test]
+    fn find_in_path_with_reports_missing_agent() {
+        let dir = TempDir::new("missing-agent");
+        // 目录存在但里面没有该二进制
+        let path = dir.path().to_string_lossy().to_string();
+        assert_eq!(
+            find_in_path_with("ys-coding-agent", &path),
+            None,
+            "空目录里不该找到 agent"
+        );
+        assert_eq!(find_in_path_with("ys-coding-agent", ""), None);
+        // 普通文件但没有执行位
+        let plain = dir.path().join("ys-coding-agent");
+        fs::write(&plain, b"#!/bin/sh\n").expect("写文件");
+        assert_eq!(find_in_path_with("ys-coding-agent", &path), None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).expect("加执行位");
+            assert_eq!(
+                find_in_path_with("ys-coding-agent", &path),
+                Some(plain.clone()),
+                "带执行位的应被找到"
+            );
+            let mixed = format!("/nonexistent-dir:{}", dir.path().to_string_lossy());
+            assert_eq!(find_in_path_with("ys-coding-agent", &mixed), Some(plain));
+        }
+    }
+
+    #[test]
+    fn run_without_agent_exits_1_and_stays_out_of_bridge() {
+        let dir = TempDir::new("no-agent");
+        let code = start_run(None, dir.path());
+        assert_eq!(code, ExitCode::from(1), "缺 agent 必须退 1");
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .expect("列目录")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "缺 agent 时不该碰状态目录（锁文件 = 已进轮询）：{entries:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_subcommand_exits_2() {
+        assert_eq!(dispatch(&args(&["nope"])), ExitCode::from(2));
+        assert_eq!(dispatch(&args(&[])), ExitCode::from(2));
+    }
+
+    #[test]
+    fn allow_without_argument_exits_2() {
+        assert_eq!(dispatch(&args(&["allow"])), ExitCode::from(2));
+        assert_eq!(dispatch(&args(&["allow", "   "])), ExitCode::from(2));
+    }
+}

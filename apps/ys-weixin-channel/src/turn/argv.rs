@@ -1,6 +1,6 @@
 //! argv 拼装：把一次回合请求翻成 agent 子进程的参数。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 一次回合请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,6 +9,8 @@ pub struct TurnRequest {
     /// None = 新会话
     pub session_id: Option<String>,
     pub model: Option<String>,
+    /// None = 子进程继承本进程 cwd。
+    pub cwd: Option<PathBuf>,
 }
 
 /// 拼 argv。四条前置校验不过就 Err。
@@ -80,6 +82,7 @@ mod tests {
             prompt: "  解释这个仓库  ".to_string(),
             session_id: Some("1796033672_107300000".to_string()),
             model: None,
+            cwd: None,
         };
         let argv = build(&req).expect("合法请求");
         assert_eq!(
@@ -99,6 +102,7 @@ mod tests {
             prompt: "hi".to_string(),
             session_id: None,
             model: None,
+            cwd: None,
         })
         .expect("新会话");
         assert_eq!(
@@ -129,6 +133,7 @@ mod tests {
                 prompt: prompt.to_string(),
                 session_id: session_id.map(str::to_string),
                 model: model.map(str::to_string),
+                cwd: None,
             })
         };
         assert_eq!(bad("   ", None, None), Err(ArgvError::EmptyPrompt));

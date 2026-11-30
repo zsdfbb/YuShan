@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::CHANNEL_VERSION;
 
-pub const BOT_AGENT: &str = "weixin-channel/0.0.2";
+pub const BOT_AGENT: &str = "ys-weixin-channel/0.0.2";
 pub const SESSION_EXPIRED_CODE: i64 = -14;
 
 /// 每个 POST body 都带的公共字段。

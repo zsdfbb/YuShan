@@ -77,7 +77,7 @@ Err(format!("找不到会话：{id_or_path}"))
    （§10 没规定「拒绝提示里必须带绝对路径」）。
 2. `state.json` 是 `0600` 单文件、无 schema 文档面向用户（`README.md` 才面向运维）。
 
-**建议**：拒绝提示必须含**绝对路径**与**一行可复制的 CLI**（`weixin-channel allow <wxid>`），
+**建议**：拒绝提示必须含**绝对路径**与**一行可复制的 CLI**（`ys-weixin-channel allow <wxid>`），
 且 `run` 启动时若白名单为空，**stderr 打一次醒目警告**（不进 stdout，不阻塞启动）。
 这不是放宽安全，是让「安全默认」可用。
 
@@ -109,7 +109,7 @@ Err(format!("找不到会话：{id_or_path}"))
 ### B2. 「零真实新增依赖」表述过强
 
 `unicode-segmentation` 在 `Cargo.lock` 里是因为 **`ratatui` / `crossterm`**（经 `ys-tui-coding`），
-而不在 `weixin-channel` 的父依赖链上。加进 `apps/weixin-channel/Cargo.toml` 不会触发
+而不在 `weixin-channel` 的父依赖链上。加进 `apps/ys-weixin-channel/Cargo.toml` 不会触发
 新下载（版本 1.13.3 已被锁定），但它是**新增的直接依赖**，应写成
 「无新下载，但新增两个直接依赖（`unicode-segmentation`、`libc`）」。
 

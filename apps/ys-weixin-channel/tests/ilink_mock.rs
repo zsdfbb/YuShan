@@ -6,6 +6,8 @@
 mod config;
 #[path = "../src/ilink/mod.rs"]
 mod ilink;
+#[path = "../src/qr.rs"]
+mod qr;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -119,6 +121,39 @@ fn json_route(body: &'static str) -> Route {
 
 fn fixed_route(status: u16, body: &'static str) -> Route {
     Arc::new(move |_| (status, body.to_string()))
+}
+
+#[tokio::test]
+async fn confirmed_path_draws_qr_and_keeps_url() {
+    let url = "https://ilinkai.weixin.qq.com/ilink/q/abc123";
+    let login = Mock::start(Arc::new(move |path: &str| {
+        if path.starts_with("/ilink/bot/get_bot_qrcode") {
+            (
+                200,
+                format!(r#"{{"ret":0,"qrcode":"QR1","qrcode_img_content":"{url}"}}"#),
+            )
+        } else {
+            (
+                200,
+                r#"{"ret":0,"status":"confirmed","bot_token":"tok","ilink_user_id":"u1"}"#
+                    .to_string(),
+            )
+        }
+    }));
+    let mut out = Vec::new();
+    let outcome = login_flow(&IlinkClient::new(login.base.clone()), &mut out)
+        .await
+        .expect("登录流程不报错");
+    assert!(
+        matches!(outcome, LoginOutcome::Confirmed { .. }),
+        "{outcome:?}"
+    );
+    let printed = String::from_utf8(out).expect("输出为 UTF-8");
+    assert!(
+        printed.contains(['▀', '▄', '█']),
+        "必须画出二维码：{printed}"
+    );
+    assert!(printed.contains(url), "URL 必须在：{printed}");
 }
 
 #[tokio::test]

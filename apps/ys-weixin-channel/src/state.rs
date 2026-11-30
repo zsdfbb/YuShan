@@ -42,11 +42,14 @@ pub struct UserState {
     pub generation: u64,
     #[serde(default)]
     pub updated_at: u64,
+    /// 空串 = 未设置，agent 用进程自身 cwd 启动。
+    #[serde(default)]
+    pub cwd: String,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
-    #[error("已有另一个 weixin-channel 在运行（{0}）")]
+    #[error("已有另一个 ys-weixin-channel 在运行（{0}）")]
     Locked(PathBuf),
     #[error("状态文件 IO 失败：{0}")]
     Io(#[from] std::io::Error),
@@ -86,7 +89,7 @@ mod lock {
 
 #[cfg(not(unix))]
 mod lock {
-    compile_error!("weixin-channel 仅支持 Unix");
+    compile_error!("ys-weixin-channel 仅支持 Unix");
 }
 
 pub struct StateFile {
@@ -250,6 +253,7 @@ mod tests {
                 ticket_ts: 1_700_000_100,
                 generation: 3,
                 updated_at: 1_700_000_200,
+                cwd: "/tmp/wx".to_string(),
             },
         );
         state
@@ -342,6 +346,21 @@ mod tests {
         assert!(state.allowed_users.is_empty(), "缺失即空 vec = 拒绝所有人");
         assert!(state.users.is_empty());
         assert!(!dir.path().join(STATE_FILE).exists());
+    }
+
+    #[test]
+    fn legacy_user_json_without_cwd_reads_as_empty() {
+        let dir = TempDir::new("legacy-cwd");
+        let file = StateFile::open(dir.path()).expect("open");
+        fs::write(
+            dir.path().join(STATE_FILE),
+            br#"{"users":{"wxid_a":{"session_id":"sess-1","generation":2}}}"#,
+        )
+        .expect("写旧版文件");
+
+        let state = file.read().expect("旧文件可读");
+        assert_eq!(state.users["wxid_a"].session_id, "sess-1");
+        assert_eq!(state.users["wxid_a"].cwd, "", "缺字段即未设置");
     }
 
     #[test]

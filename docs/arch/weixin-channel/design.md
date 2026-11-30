@@ -5,7 +5,7 @@
 关机重开再发一句「刚才那个报错还在吗」，它记得上下文（会话跨消息保留）。
 每条消息都是**本机一次独立的 `ys-coding-agent --json` 进程**，`crates/` 一行不改。
 
-新增三件东西：**一个二进制**（`apps/weixin-channel`，带 `login` / `run` / `status` 三个子命令）、
+新增三件东西：**一个二进制**（`apps/ys-weixin-channel`，带 `login` / `run` / `status` 三个子命令）、
 **一个状态文件**（`state.json`，存凭证与「谁在用同一个会话」）、
 **一种会话粘性**（同一发送者的消息默认续上一次的会话，说 `/new` 才换）。
 
@@ -113,10 +113,10 @@ YUSHAN_API_BASE / YUSHAN_API_KEY / YUSHAN_MODEL / …   # 从桥的 env 原样�
 
 ### 1.4 用户走一遍完整流程
 
-1. **装**：`cargo build`，然后 `weixin-channel login` —— 打印一个二维码 URL，手机微信扫码确认，
+1. **装**：`cargo build`，然后 `ys-weixin-channel login` —— 打印一个二维码 URL，手机微信扫码确认，
    凭证落 `state.json`。全程约 30 秒。
 2. **配白名单**：首次启动会往 stderr 打一行「白名单为空，所有人都会被拒」，
-   并在拒绝消息里给出 `weixin-channel allow <你的 wxid>`。执行一次即可。
+   并在拒绝消息里给出 `ys-weixin-channel allow <你的 wxid>`。执行一次即可。
 3. **第一次提问**：`run` 起桥（前台可见日志），手机发「你好」→ 先看到「正在输入」，
    1–2 秒后收到回复。这轮子进程**不带** `--resume`，是全新会话。
 4. **第二句**：不发任何命令，直接追问 —— 桥自动带上 `--resume <上一轮的 id>`，它记得上文。
@@ -134,7 +134,7 @@ YUSHAN_API_BASE / YUSHAN_API_KEY / YUSHAN_MODEL / …   # 从桥的 env 原样�
 ```
 [14:22:07] 已登录 ilink_bot_id=gh_xxxx
 [14:22:07] 长轮询已启动 timeout=35s
-[14:22:07] 白名单为空 —— 所有人都会被拒。加人：weixin-channel allow <wxid>
+[14:22:07] 白名单为空 —— 所有人都会被拒。加人：ys-weixin-channel allow <wxid>
 [14:23:11] ← wxid_me_001  「在 YuShan 里跑一下 cargo test」
 [14:23:11]   spawn 1796032087_122161000  (resume)  pid=41822
 [14:23:12]   会话行已到  834ms
@@ -158,7 +158,7 @@ YUSHAN_API_BASE / YUSHAN_API_KEY / YUSHAN_MODEL / …   # 从桥的 env 原样�
 
 | # | 决策 | 一句话 |
 |---|---|---|
-| **D1** | 本仓新增 `apps/weixin-channel/`，spawn `ys-coding-agent --json` | `apps/coding-agent` 只有 binary、没有 `lib.rs`，进程内集成要重构 6919 行 `main.rs` |
+| **D1** | 本仓新增 `apps/ys-weixin-channel/`，spawn `ys-coding-agent --json` | `apps/coding-agent` 只有 binary、没有 `lib.rs`，进程内集成要重构 6919 行 `main.rs` |
 | **D2** | Rust，只用 `reqwest` 默认 native-tls | `adapters/tools-web/Cargo.toml:16-18` 已钉死不引第二套 TLS 栈 |
 | **D3** | 协议类型落 `src/ilink/proto.rs`，不进 `ys-protocol` | 那里是多产品共用的能力平面，微信只是某个产品的通道 |
 | **D4** | 不建 `Messenger` / `TurnRunner` 抽象 | 唯一消费者是测试替身，而测试替身不需要 trait |
@@ -174,11 +174,11 @@ YUSHAN_API_BASE / YUSHAN_API_KEY / YUSHAN_MODEL / …   # 从桥的 env 原样�
 
 ## 2. 模块划分与落点
 
-**先决条件**：`Cargo.toml` 的 `members` 增一行 `"apps/weixin-channel"`。
+**先决条件**：`Cargo.toml` 的 `members` 增一行 `"apps/ys-weixin-channel"`。
 这是本需求对**仓根**的唯一修改（不放 intra-workspace 依赖，只引第三方 crate）。
 
 ```
-apps/weixin-channel/
+apps/ys-weixin-channel/
 ├── Cargo.toml
 ├── README.md              ← 运维：登录、白名单、`--json` 契约绕法
 └── src/
@@ -201,7 +201,7 @@ apps/weixin-channel/
 
 | 模块 | 职责 | 新/改 | 落点 |
 |---|---|---|---|
-| `main.rs` | 子命令分派、信号、装配 | 新 | `apps/weixin-channel/src/main.rs` |
+| `main.rs` | 子命令分派、信号、装配 | 新 | `apps/ys-weixin-channel/src/main.rs` |
 | `state.rs` | 原子写、`flock`、损坏隔离、`session_id` 存取 | 新 | 同上 `state.rs` |
 | `bridge.rs` | 主循环、per-sender 队列、**会话粘性判定**、命令 | 新 | 同上 `bridge.rs` |
 | `turn/argv.rs` | `--resume` 的**加与不加**、前置校验 | 新 | 同上 `turn/argv.rs` |
@@ -231,17 +231,20 @@ apps/weixin-channel/
 （子命令现在是 stub，真正的编排在 bridge），`login.rs` / `poll.rs` 比预估薄
 （协议细节集中在 `proto.rs` 与 `mod.rs`）。含测试共 3123 行。
 
-**依赖方向**：`apps/weixin-channel` 是叶子，不被任何 crate 依赖，自身也不依赖 `ys-*` 任何 crate ——
+**依赖方向**：`apps/ys-weixin-channel` 是叶子，不被任何 crate 依赖，自身也不依赖 `ys-*` 任何 crate ——
 它通过**进程边界**（argv + env + stdout）而非 Rust 类型与 agent 耦合。
 这条约束必须成立：一旦它 `use ys_runtime`，就等于把 A′ 退化成 B 的一半（还白付进程开销）。
 
 新增依赖：**无新下载**。`unicode-segmentation`（1.13.3）与 `libc`（0.2.189）都已在
 `Cargo.lock` 且被工作区依赖树命中（前者经 `ratatui`/`crossterm`，后者经 `reqwest`），
-但在 `apps/weixin-channel` 里是**新增的两个直接依赖**。
+但在 `apps/ys-weixin-channel` 里是**新增的两个直接依赖**。
 
-**不引 `qrcode`**：`get_bot_qrcode` 返回的 `qrcode_img_content` 是 URL
-（形如 `https://ilinkai.weixin.qq.com/ilink/q/<id>`），打印 URL 已可用 —— 浏览器打开即是可扫页。
-openclaw 的渲染失败分支**就是**只打印 URL（`tmp/openclaw-weixin/src/auth/login-qr.ts:278-288`）。
+**引 `qrcodegen`**：`get_bot_qrcode` 返回的 `qrcode_img_content` 是 URL
+（形如 `https://ilinkai.weixin.qq.com/ilink/q/<id>`）。参考实现用 `qrcode-terminal` 把这个 URL 编成
+终端二维码（`tmp/openclaw-weixin/src/auth/login-qr.ts:480-487`），只打印 URL 也能用，但要用户
+复制到浏览器 —— 扫码是这类工具的标准交互。`qrcodegen` 是纯 Rust 单用途库（只出布尔矩阵，
+不碰图像/IO/TLS），因此只进这个叶子 crate，不进 `crates/`。
+**URL 始终兼顾**：编码失败、终端不支持块字符、管道输出都仍打印 URL，画不出码不等于登录失败。
 **不引 `rand`**：`X-WECHAT-UIN` 的随机源用 `std::collections::hash_map::RandomState`。
 
 ---
@@ -465,7 +468,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 
 ## 8. 决策与否决理由
 
-### D1 形态：本仓新增 `apps/weixin-channel/`，spawn `ys-coding-agent --json`
+### D1 形态：本仓新增 `apps/ys-weixin-channel/`，spawn `ys-coding-agent --json`
 
 桥与 agent 之间只有一次 `spawn`，无 Rust 类型耦合，`crates/` 零改动。
 
@@ -490,7 +493,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 | 构建链多一条（`npm install` 与 `cargo build` 两套） | — |
 | 可能引入 `rustls` 之外的第二套 TLS 实现 | `adapters/tools-web/Cargo.toml:16-18` 已钉死不引第二套 TLS 栈 |
 
-### D3 协议类型落 `apps/weixin-channel/src/ilink/proto.rs`，**不进 `ys-protocol`**
+### D3 协议类型落 `apps/ys-weixin-channel/src/ilink/proto.rs`，**不进 `ys-protocol`**
 
 `ys-protocol` 是**多产品共用**的能力平面；微信是某一产品的通道。出现第二个消费方再上提。
 
@@ -517,7 +520,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 （`features/policy.ts:33-40`）。对「能给 bot 发消息即可在你机器上执行命令」的场景，
 默认允许是不可接受的默认值。
 
-拒绝提示**必须给出路**：带 `state.json` 绝对路径 + 一行可复制的 `weixin-channel allow <wxid>`，
+拒绝提示**必须给出路**：带 `state.json` 绝对路径 + 一行可复制的 `ys-weixin-channel allow <wxid>`，
 否则安全默认就是死锁。
 
 ### D7 审批恒 `AutoApprove`
@@ -565,7 +568,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 启用路径「我 → 设置 → 插件」，**iOS 与安卓均有**。因此「登录拿不到 `bot_token`」只剩一种真实原因：
 该 ClawBot **已绑到其它 agent**（每个只绑一个微信用户、只能连一个 agent 实例）⇒ 先解绑。
 
-这条不改变任何设计决策，只影响部署第一步（§1.4 第 1 步 `weixin-channel login`）。
+这条不改变任何设计决策，只影响部署第一步（§1.4 第 1 步 `ys-weixin-channel login`）。
 
 ---
 
@@ -578,9 +581,11 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 - **不做 daemon / 开机自启 / 日志轮转** —— 属部署，不属 runtime。
 - **不做审批闭环** —— 见 D7。
 - **不改 `-p` / `--json` 的输出字节** —— 会破坏 `headless-worker-contract` 的 I1–I11。
-- **不做 `/cd`** —— 微信里换目录的需求未验证，且它是提权面。
+- **做 `/cd`，不限制路径** —— 换目录的需求已验证（用户明确要求）；路径白名单**不做**，
+  按 `AGENTS.md` 的硬性约束，沙箱与权限归上层项目。推论：能发消息给这个 ClawBot 的人
+  可以在任意目录下驱动 agent，白名单是唯一的门。
 - **不建进程池** —— 池化破坏 `--json` 一次性语义，且要自行管 session 独占。
-- **不引 `qrcode` / `rand`** —— 见 §2。
+- **引 `qrcodegen`，不引 `qrcode` / `rand`** —— 见 §2。
 - **不做会话 GC** —— 误删历史比占空间更糟（§6 R4）。
 
 ---

@@ -31,6 +31,8 @@ const REPLY_BUSY: &str = "排队过多，请稍后。";
 const REPLY_NEW: &str = "已开新会话，上一段上下文不再携带。";
 const REPLY_EMPTY: &str = "这轮没有产出可发的正文。";
 const REPLY_FAILED: &str = "这轮失败了，详情见本机日志。";
+const REPLY_PONG: &str = "pong：";
+const REPLY_AGENT_DOWN: &str = "agent 不可用：";
 
 pub struct BridgeConfig {
     pub agent_binary: PathBuf,
@@ -47,11 +49,16 @@ pub enum Route {
     Ask { prompt: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     New,
     Reset,
     Status,
+    Ping,
+    Help,
+    Pwd,
+    /// None = 未带参数，等同 /pwd
+    Cd(Option<String>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,7 +102,7 @@ pub fn route(msg: &WeixinMessage, state: &State) -> Route {
 
 /// 粘性判定 + argv 组装：纯函数。
 pub fn plan_turn(user: &UserState, prompt: &str, model: Option<String>) -> TurnRequest {
-    plan_turn_in(&sessions_dir(), &user.session_id, prompt, model)
+    plan_turn_in(&sessions_dir(), &user.session_id, prompt, model, &user.cwd)
 }
 
 fn plan_turn_in(
@@ -103,12 +110,19 @@ fn plan_turn_in(
     session_id: &str,
     prompt: &str,
     model: Option<String>,
+    cwd: &str,
 ) -> TurnRequest {
     TurnRequest {
         prompt: prompt.to_string(),
         session_id: should_resume(Some(session_id), dir).then(|| session_id.to_string()),
         model,
+        cwd: optional_cwd(cwd),
     }
+}
+
+fn optional_cwd(cwd: &str) -> Option<PathBuf> {
+    let trimmed = cwd.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
 /// 回合产物是否还属于当前代：不等即 /new 之前的旧回合。
@@ -169,13 +183,22 @@ pub async fn handle_message(
             Err(BridgeError::Rejected { user })
         }
         Route::Command(command) => {
-            let reply = match command {
+            let cwd = stored_cwd(cfg, &user);
+            let reply = match &command {
                 Command::New | Command::Reset => {
                     let now = now_secs();
-                    persist_user(cfg, &user, |entry| apply_command(entry, command, now))?;
+                    let kind = command.clone();
+                    persist_user(cfg, &user, |entry| apply_command(entry, kind, now))?;
                     REPLY_NEW.to_string()
                 }
                 Command::Status => render_status(state, &user),
+                Command::Ping => ping(&cfg.agent_binary).await,
+                Command::Help => render_help(),
+                Command::Pwd => render_pwd(&cwd),
+                Command::Cd(target) => match target.as_deref() {
+                    Some(target) => persist_cd(cfg, &user, target)?,
+                    None => render_pwd(&cwd),
+                },
             };
             if context.is_empty() {
                 return Ok(());
@@ -421,17 +444,92 @@ fn truncate_inbound(text: &str) -> String {
 }
 
 fn parse_command(text: &str) -> Option<Command> {
-    match text
-        .split_whitespace()
-        .next()?
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    let mut parts = text.split_whitespace();
+    let head = parts.next()?.to_ascii_lowercase();
+    match head.as_str() {
         "/new" => Some(Command::New),
         "/reset" => Some(Command::Reset),
         "/status" => Some(Command::Status),
+        "/ping" => Some(Command::Ping),
+        "/help" => Some(Command::Help),
+        "/pwd" => Some(Command::Pwd),
+        "/cd" => Some(Command::Cd(parts.next().map(str::to_string))),
         _ => None,
     }
+}
+
+fn render_help() -> String {
+    [
+        "/new：开新会话，上一段上下文不再携带",
+        "/reset：等同 /new",
+        "/status：看会话、generation 与白名单人数",
+        "/ping：探活 agent（只跑 --version，不花 API 调用）",
+        "/help：列出全部命令",
+        "/pwd：看当前工作目录",
+        "/cd <目录>：换工作目录，之后的回合都在该目录下启动；不带参数等同 /pwd",
+        "白名单默认全拒，加人用 `ys-weixin-channel allow <wxid>`",
+    ]
+    .join("\n")
+}
+
+/// cwd 空串时报进程自身的目录。
+fn render_pwd(cwd: &str) -> String {
+    if !cwd.trim().is_empty() {
+        return cwd.to_string();
+    }
+    match std::env::current_dir() {
+        Ok(dir) => dir.display().to_string(),
+        Err(err) => format!("取当前目录失败：{err}"),
+    }
+}
+
+fn stored_cwd(cfg: &BridgeConfig, user: &str) -> String {
+    cfg.state
+        .read()
+        .ok()
+        .and_then(|state| state.users.get(user).map(|entry| entry.cwd.clone()))
+        .unwrap_or_default()
+}
+
+/// 目录可解析才写 cwd；解析失败只回文字，不动 state。
+fn persist_cd(cfg: &BridgeConfig, user: &str, target: &str) -> Result<String, BridgeError> {
+    let dir = match std::fs::canonicalize(target) {
+        Ok(dir) if dir.is_dir() => dir.display().to_string(),
+        Ok(_) => return Ok(format!("不是目录：{target}")),
+        Err(err) => return Ok(format!("切目录失败：{target}（{err}）")),
+    };
+    let now = now_secs();
+    let stored = dir.clone();
+    persist_user(cfg, user, |entry| {
+        entry.cwd = stored;
+        entry.updated_at = now;
+    })?;
+    Ok(dir)
+}
+
+/// 只跑 `--version`，不进回合。
+async fn ping(binary: &std::path::Path) -> String {
+    let output = tokio::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .await;
+    let output = match output {
+        Ok(output) => output,
+        Err(err) => return format!("{REPLY_AGENT_DOWN}{err}"),
+    };
+    if !output.status.success() {
+        return format!("{REPLY_AGENT_DOWN}退出码 {:?}", output.status.code());
+    }
+    let first = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if first.is_empty() {
+        return format!("{REPLY_AGENT_DOWN}没有版本输出");
+    }
+    format!("{REPLY_PONG}{first}")
 }
 
 fn render_status(state: &State, user: &str) -> String {
@@ -683,6 +781,10 @@ mod tests {
             ("/reset", Command::Reset),
             ("/status", Command::Status),
             ("/STATUS", Command::Status),
+            ("/ping", Command::Ping),
+            ("/help", Command::Help),
+            ("/pwd", Command::Pwd),
+            ("/cd /tmp", Command::Cd(Some("/tmp".to_string()))),
         ] {
             assert_eq!(
                 route(&inbound("wxid_a", Some(raw)), &state),
@@ -690,6 +792,120 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    #[test]
+    fn parse_command_reads_ping_help_pwd_cd() {
+        assert_eq!(parse_command("/ping"), Some(Command::Ping));
+        assert_eq!(parse_command("/help"), Some(Command::Help));
+        assert_eq!(parse_command("/pwd"), Some(Command::Pwd));
+        assert_eq!(
+            parse_command("/cd /tmp"),
+            Some(Command::Cd(Some("/tmp".to_string())))
+        );
+        assert_eq!(parse_command("/cd"), Some(Command::Cd(None)));
+    }
+
+    /// 四个新命令即使来自非白名单用户也只回文字，绝不进 Route::Ask。
+    #[test]
+    fn new_commands_never_route_to_ask() {
+        for state in [state_allowing(&["wxid_a"]), state_allowing(&[])] {
+            for raw in ["/ping", "/help", "/pwd", "/cd /tmp", "/cd"] {
+                match route(&inbound("wxid_a", Some(raw)), &state) {
+                    Route::Command(_) => {}
+                    other => panic!("{raw} 不得进回合，实际 {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn help_lists_commands_and_allow_hint() {
+        let help = render_help();
+        for needle in ["/new", "/cd", "allow"] {
+            assert!(help.contains(needle), "{needle} 未出现在 {help}");
+        }
+    }
+
+    #[test]
+    fn cd_writes_canonical_cwd_to_state() {
+        let root = tmp_dir("cd-ok");
+        let target = root.join("sub");
+        std::fs::create_dir_all(&target).expect("建目标目录");
+        let file = StateFile::open(&root.join("state")).expect("open");
+        let cfg = BridgeConfig {
+            agent_binary: PathBuf::from("/nonexistent/agent"),
+            model: None,
+            state: file,
+        };
+
+        let entry = target.to_string_lossy().to_string();
+        let reply = persist_cd(&cfg, "wxid_a", &entry).expect("写 state");
+        let canonical = std::fs::canonicalize(&target).expect("canonicalize");
+        assert_eq!(reply, canonical.display().to_string());
+        let state = cfg.state.read().expect("read");
+        let stored = state
+            .users
+            .get("wxid_a")
+            .map(|entry| entry.cwd.clone())
+            .unwrap_or_default();
+        assert_eq!(stored, canonical.display().to_string(), "/cd 必须写 state");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cd_to_missing_dir_keeps_state_untouched() {
+        let root = tmp_dir("cd-bad");
+        let file = StateFile::open(&root.join("state")).expect("open");
+        let cfg = BridgeConfig {
+            agent_binary: PathBuf::from("/nonexistent/agent"),
+            model: None,
+            state: file,
+        };
+        cfg.state
+            .update(|state| {
+                state.users.entry("wxid_a".to_string()).or_default().cwd = "/tmp".to_string();
+            })
+            .expect("预置 cwd");
+
+        let missing = root.join("not-there");
+        let reply = persist_cd(&cfg, "wxid_a", &missing.to_string_lossy()).expect("不报错");
+        assert!(
+            reply.contains("失败") || reply.contains("不是目录"),
+            "{reply}"
+        );
+        let state = cfg.state.read().expect("read");
+        let stored = state
+            .users
+            .get("wxid_a")
+            .map(|entry| entry.cwd.as_str())
+            .unwrap_or("");
+        assert_eq!(stored, "/tmp", "/cd 失败不得改 state");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn pwd_falls_back_to_process_cwd() {
+        let process = std::env::current_dir().expect("current_dir");
+        assert_eq!(render_pwd(""), process.display().to_string());
+        assert_eq!(render_pwd("  "), process.display().to_string());
+        assert_eq!(render_pwd("/tmp"), "/tmp");
+    }
+
+    #[test]
+    fn plan_turn_carries_user_cwd() {
+        let user = UserState {
+            cwd: "/tmp".to_string(),
+            ..UserState::default()
+        };
+        assert_eq!(
+            plan_turn(&user, "hi", None).cwd,
+            Some(PathBuf::from("/tmp"))
+        );
+        let fresh = UserState::default();
+        assert_eq!(plan_turn(&fresh, "hi", None).cwd, None, "空串即未设置");
     }
 
     #[test]
@@ -711,15 +927,15 @@ mod tests {
         std::fs::write(dir.join(format!("{present}.jsonl")), b"{}\n").expect("落盘");
 
         assert_eq!(
-            plan_turn_in(&dir, present, "hi", None)
+            plan_turn_in(&dir, present, "hi", None, "")
                 .session_id
                 .as_deref(),
             Some(present),
             "第二句必须续上"
         );
-        assert_eq!(plan_turn_in(&dir, missing, "hi", None).session_id, None);
+        assert_eq!(plan_turn_in(&dir, missing, "hi", None, "").session_id, None);
         assert_eq!(
-            plan_turn_in(&dir, "", "hi", None).session_id,
+            plan_turn_in(&dir, "", "hi", None, "").session_id,
             None,
             "/new 之后不续"
         );

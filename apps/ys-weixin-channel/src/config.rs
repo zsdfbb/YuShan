@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+/// 扫码登录的默认入口；登录成功后以服务端下发的 base_url 为准。
+pub const DEFAULT_ILINK_BASE: &str = "https://ilinkai.weixin.qq.com";
 pub const ILINK_APP_ID: &str = "bot";
 pub const CHANNEL_VERSION: &str = "2.4.6";
 pub const BOT_TYPE: u32 = 3;
@@ -37,14 +39,14 @@ fn env_non_empty(key: &str) -> Option<PathBuf> {
     }
 }
 
-/// 状态目录：$WEIXIN_CHANNEL_STATE_DIR 或 ~/.weixin-channel
+/// 状态目录：$YS_WEIXIN_CHANNEL_STATE_DIR 或 ~/.ys-weixin-channel
 pub fn state_dir() -> PathBuf {
-    if let Some(dir) = env_non_empty("WEIXIN_CHANNEL_STATE_DIR") {
+    if let Some(dir) = env_non_empty("YS_WEIXIN_CHANNEL_STATE_DIR") {
         return dir;
     }
     home_dir()
-        .map(|h| h.join(".weixin-channel"))
-        .unwrap_or_else(|| PathBuf::from(".weixin-channel"))
+        .map(|h| h.join(".ys-weixin-channel"))
+        .unwrap_or_else(|| PathBuf::from(".ys-weixin-channel"))
 }
 
 /// 会话目录：$YUSHAN_SESSIONS_DIR 或 ~/.yushan/sessions

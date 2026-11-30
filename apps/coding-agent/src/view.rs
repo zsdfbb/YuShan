@@ -1,13 +1,4 @@
-//! `CodingView` 的构造（设计 §8「视图类型归产品 TUI crate」）。
-//!
-//! app 线程是唯一知道 `Config` / `Agent` / `Wiring` / `ProviderRegistry` 的地方，
-//! 它把这些实时数据源**拍成一张快照**（[`CodingView`]）经
-//! [`Outbound::View`](ys_protocol::Outbound::View) 推给 UI。
-//! UI 侧不读 `Session`、不读 registry —— 数据/显示分离（设计 §4）。
-//!
-//! **无网络**：可用模型列表取 registry 里**已经拉到**的目录
-//! （`models_for_provider` / `models_for_base`，由启动期后台任务与 `/login` 填充）。
-//! TUI 路径不得因重绘而发起 HTTP 请求 —— 拉取只发生在启动期后台与 `/login`。
+//! `CodingView` 的构造：app 线程把实时数据源拍成快照经 [`Outbound::View`](ys_protocol::Outbound::View) 推给 UI；可用模型只取 registry 里**已拉到**的目录，TUI 路径不得因重绘发起 HTTP。
 
 use std::time::Instant;
 
@@ -25,23 +16,7 @@ use crate::state::StateStore;
 use crate::status::TurnStats;
 use crate::wiring::Wiring;
 
-/// 从实时数据源构造显示快照。
-///
-/// 调用时机：view₀（启动）+ 每个 `Request` 处理完之后（`app_loop`）。
-///
-/// `theme` 由调用方传入、**本函数不读盘**：`app_loop` 是在「每个请求处理完刷快照」
-/// 时调它，若在这里 `state.load()` 就变成每轮对话读一次 `state.json`。取值来自
-/// app 侧的**进程级镜像**（`app_loop::run` 里的 `let mut theme: ThemeKind`，
-/// `Request::SetTheme` 单向更新）。
-///
-/// 与 `thinking_visible` 的区别正在这里：后者在 app 侧只作持久化镜像、不需要进
-/// 视图（回合路径直接用局部量）；主题**必须**进视图（UI 要它上色），故只能走参数
-/// 或读盘 —— 参数是正确选择。
-///
-/// 形参已达 8 个，[`build_view_with_loop`] 更是到了 11 个。**仍走形参而不收进结构体**：
-/// `panel` 与 `stats` / `theme` 同属「每请求都要刷新」的一类值 —— 它们都由 `app_loop`
-/// 的局部状态现算，每次请求处理完都得重拍一遍。把这一整类收进一个 `ViewInputs`
-/// 结构体是一次横跨全部调用点与用例的重构，与侧栏这个需求无关，故本次不做。
+/// 从实时数据源构造显示快照（view₀ + 每个 `Request` 处理完之后调）：`theme` 由调用方传入、**本函数不读盘**（否则变成每轮读一次 `state.json`）；形参多也不收进结构体，因为这一整类值都由 `app_loop` 的局部状态现算。
 #[allow(clippy::too_many_arguments)]
 pub fn build_view(
     cfg: &Config,
@@ -55,19 +30,7 @@ pub fn build_view(
 ) -> CodingView {
     let logged_in = registry.logged_in_providers();
 
-    // `/model` 无参浮层的候选 = **所有已登录 provider 已拉到的目录**，每条带自己的归属。
-    //
-    // **没有静态回退**：模型名只有一个来源 —— 该端点的 `/v1/models`（启动期后台拉一次、
-    // `/login` 时再拉一次该 provider 的）。没拉到就是没拉到（`/model` 那时只剩当前在跑
-    // 的那一条），**绝不拿写死的名字充数** —— 写死的名字必然过时，选中即 400。
-    //
-    // env 直连（`YUSHAN_API_BASE` + `YUSHAN_API_KEY`）没有 provider 名，按 base 取目录，
-    // 归属记为「未知」（`None`，浮层里显示裸模型名）。
-    //
-    // **去重键是 `(provider, model)` 而非 `model`**：两个 provider 的目录里可能有**逐字
-    // 同名**的 id（网关常转售别家品牌的模型名，如 opencode-go 的 `deepseek-*`），按 id
-    // 去重会把其中一条**吃掉** —— 用户既看不到它、也选不到它。同名不同源各占一行，
-    // 由 label 的 provider 前缀区分。
+    // `/model` 候选 = 所有已登录 provider 已拉到的目录，**去重键是 `(provider, model)` 而非 `model`**（网关会转售别家模型的同名 id，按 id 去重会把其中一条吃掉）；**没有静态回退**（写死的名字必然过时，选中即 400）。
     let mut available_models: Vec<ModelEntry> = Vec::new();
     for name in &logged_in {
         for id in registry.models_for_provider(name) {
@@ -82,15 +45,7 @@ pub fn build_view(
         }
     }
 
-    // **当前在跑的模型必须在候选里**，否则切走就选不回来。
-    //
-    // 取据是「**接线器实际持有的 model**」+ `config.model`，而**不是** auth entry
-    // 里的 `model` —— 后者是 `/login` 当时的快照，`/model X` 只改 config/wiring、
-    // 从不回头改 auth entry（拿它当「当前模型」会把正在跑的那个漏掉）。
-    //
-    // 归属取 `cfg.provider`（**权威**）——接线器里那个 model 就是用它这套凭证建出来的。
-    // 刻意**不**用 `provider_for_model` 反查：它遍历 `model_cache`（`HashMap`，迭代顺序
-    // 不确定），同名 id 会反查到任一家。
+    // **当前在跑的模型必须在候选里**（否则切走就选不回来）；取据是接线器实际持有的 model 而非 auth entry 的 `model`（后者是 `/login` 时的快照），归属取 `cfg.provider` 权威值而非 `provider_for_model` 反查（那会遍历 `HashMap`，同名 id 反查到任一家）。
     let running = wiring.model_id().map(String::from);
     for m in [running.clone(), Some(cfg.model.clone())]
         .into_iter()
@@ -118,8 +73,7 @@ pub fn build_view(
         available_models,
         total_input_tokens: stats.total_input_tokens,
         total_output_tokens: stats.total_output_tokens,
-        // 缓存三态在**这里**拍定：`cache_reported == false` ⇒ `None`（显示 `-`），
-        // 而 `Some` 里的真 0 原样透传（与「未上报」可区分）。
+        // 缓存三态在此拍定：`cache_reported == false` ⇒ `None`（显示 `-`），`Some` 里的真 0 原样透传。
         cache_tokens: stats
             .cache_reported
             .then_some((stats.total_cache_hit_tokens, stats.total_cache_miss_tokens)),
@@ -134,19 +88,7 @@ pub fn build_view(
         executed: stats.executed,
         message_count: wiring.session_messages().len(),
         tools: agent.tool_names(),
-        // skill 候选：**只透传三个显示字段**（`command` / `label` / `description`）。
-        // 路径与正文是 app 侧的事（`/skill-name` 的正文由 app 读盘后进 transcript），
-        // TUI 不读盘 —— 数据/显示分离。
-        //
-        // **准入过滤发生在这里**：`config.skills` 保留全部条目（含 `user_invocable:
-        // false` 的「只给模型」skill —— `expand_invocation` 自己会判），但**下发给
-        // TUI 的只有可被用户调用的那些**。设计契约：`user-invocable: false` ⇒ 只给
-        // 模型、不给用户敲，不得出现在 `/` 补全、`/help`、`/status`。
-        //
-        // 为什么过滤落在 app 侧：`ys_tui_coding::SkillEntry` 刻意只有三个显示字段，
-        // 不携带 `user_invocable`（数据/显示分离，UI 不做准入决策）。若不过滤，不可
-        // 调用的 skill 会出现在候选里，用户敲下它时 `expand_invocation` 拒绝展开，
-        // 整条消息**原样发回模型** —— 静默降级。
+        // skill 候选只透传三个显示字段：**准入过滤必须发生在这里** —— `config.skills` 保留全部条目（`expand_invocation` 自己会判），但 `user_invocable: false` 的不得下发给 TUI（否则用户敲下它会被拒绝展开、整条消息原样发回模型，静默降级）。
         skills: cfg
             .skills
             .iter()
@@ -157,19 +99,11 @@ pub fn build_view(
                 description: s.description.clone(),
             })
             .collect(),
-        // R3 的可见性出口：预算安全阀把一部分 skill 从**模型**目录里收起时，
-        // 用户仍要在 `/status` 看得见（默认预算下恒为 0）。
+        // 预算安全阀把 skill 从模型目录收起时，用户仍要在 `/status` 看得见（默认预算下恒为 0）。
         skills_omitted: cfg.skills_omitted,
-        // effective 与 declared **同源取自 `cfg`**：`build_view` 产出的是「下一回合
-        // 将使用的窗口」这一**前瞻**视图。`cfg` 在 `/model` / `/login` 时立即更新，
-        // 而 agent 的窗口要到回合开头（`set_context_window`）才刷新 —— 两者在稳态下
-        // 恒等，只在切换的瞬间分叉，此时 `cfg` 才是正确的那个。若 effective 取
-        // `agent.context_window()`，从 1M（effective 200k）切到 128k 后会显示
-        // `200k / 128k (capped)`：effective 大于 declared 却标 capped，与 `/model`
-        // 自己基于 `effective_context_window()` 的输出直接打架。
+        // effective 与 declared 同源取自 `cfg`：本函数产出「下一回合将使用的窗口」这一前瞻视图，取 `agent.context_window()` 会在切换瞬间出现 effective > declared 却标 capped。
         context_window: Some(cfg.effective_context_window()),
-        // 声明窗口（未封顶）与 effective 并列进快照：两者不等时 `/status` 显示
-        // `effective / declared (capped)`。
+        // 声明窗口（未封顶）与 effective 并列：两者不等时 `/status` 显示 `effective / declared (capped)`。
         context_window_declared: Some(cfg.context_window()),
         session_path: wiring.session_path().map(ToOwned::to_owned),
         // 首次运行 = 没有任何 auth 且没有 state.json（欢迎语用）。
@@ -182,40 +116,22 @@ pub fn build_view(
         version: env!("CARGO_PKG_VERSION").to_string(),
         // `/effort` 的当前有效档位：会话覆盖优先，否则配置默认（默认 `high`）。
         effort: cfg.effective_effort_level(),
-        // 定时循环的状态：由调用方传入（`build_view` 不持有它 —— 它是 app 主循环
-        // 的局部变量，不属于 `Config` / `Agent` / `Wiring` 任何一方）。
+        // 定时循环的状态由调用方传入（它是 `app_loop` 的局部变量，不属于任何一方）。
         loop_state: None,
         // 目标同上：`build_view` 只给中性初值，真值由 [`build_view_with_loop`] 覆盖。
         goal: None,
-        // 侧栏同上：本函数不接触 todo / subagent，给空态（两个空 `Vec`）；
-        // 真值由 [`panel_view`] 投影后经 [`build_view_with_loop`] 覆盖。
+        // 侧栏同样是中性初值（本函数不接触 todo / subagent），真值由 [`panel_view`] 经 [`build_view_with_loop`] 覆盖。
         panel: PanelView::default(),
     }
 }
 
-/// 侧栏 todo 单项内容的**字符数**上界。
-///
-/// 这是「**每条多长**」（字符数），与 `ys-tui-coding` 里的 [`PANEL_TODO_MAX`]
-/// （「**最多几条**」）是两个**正交**维度：前者管一行的内容量，后者管栏内可容纳的
-/// 行数。谁也替代不了谁 —— 只封条数则单条可以长到把行撑爆，只封字符数则条数随
-/// 清单长度线性增长。
+/// 侧栏 todo 单条内容的字符数上界（管「每条多长」），与 [`PANEL_TODO_MAX`] 的「最多几条」正交。
 const MAX_TODO_CONTENT_CHARS: usize = 96;
 
-/// 侧栏「在跑」栏每行 label 的**字符数**上界。
-///
-/// 与 [`MAX_TODO_CONTENT_CHARS`] 同理，这是「每条多长」，与 [`PANEL_RUNNING_MAX`]
-/// 的「最多几条」正交。
+/// 侧栏「在跑」每行 label 的字符数上界（同 [`MAX_TODO_CONTENT_CHARS`]，与 [`PANEL_RUNNING_MAX`] 正交）。
 const MAX_DESCRIPTION_CHARS: usize = 120;
 
-/// 侧栏的**投影**：app 侧只做数据挑选与封顶，不碰显示列（那是 UI 的事）。
-///
-/// **主题不是形参**：主题是渲染参数，不进投影结果 —— 进了会让「数据」与「怎么画」
-/// 混成一个值，而 `PanelView` 要参与 `PartialEq` 变更检测（主题一变就整份快照变，
-/// 与「侧栏内容动没动」无关）。
-///
-/// 两处封顶都按**字符数**（`chars().take(n)`），绝不用 `&s[..n]` —— 后者会切在
-/// 多字节序列中间，产出无效 UTF-8。显示列宽（CJK 算 2 列）只能在渲染层算，
-/// 因为只有它知道内区宽。
+/// 侧栏的投影：app 侧只做数据挑选与封顶、不碰显示列；封顶一律按字符数（`&s[..n]` 会切坏多字节序列），主题不进投影（`PanelView` 参与 `PartialEq` 变更检测）。
 pub fn panel_view(
     todo: &ys_tools_todo::TodoStore,
     subagent: Option<&crate::subagent::SubagentSetup>,
@@ -232,8 +148,7 @@ pub fn panel_view(
                 TodoStatus::InProgress => RowMark::Active,
                 // 放弃也是「不用再做了」：字形与完成同档。
                 TodoStatus::Completed | TodoStatus::Cancelled => RowMark::Done,
-                // `TodoStatus` 是 `#[non_exhaustive]`：新增状态会静默显示为 Plain
-                // （不编译报错）—— 兜底在此，字形选择不会阻断编译。
+                // `TodoStatus` 是 `#[non_exhaustive]`：新增状态会静默显示为 Plain，不阻断编译。
                 _ => RowMark::Plain,
             },
         })
@@ -260,11 +175,7 @@ pub fn panel_view(
     }
 }
 
-/// [`build_view`] 的变体：额外带上定时循环、跨回合目标与侧栏的状态投影。
-///
-/// 单独开一个入口而不是改 `build_view` 的签名：后者有十余处调用点，其中绝大多数
-/// 与定时器无关。循环状态只存在于 `app_loop::run` 的局部变量里，只有它的几个
-/// 臂能拿到。
+/// [`build_view`] 的变体：额外带上定时循环、跨回合目标与侧栏的状态投影；循环状态只存在于 `app_loop::run` 的局部变量，故单独开一个入口。
 #[allow(clippy::too_many_arguments)]
 pub fn build_view_with_loop(
     cfg: &Config,
@@ -295,13 +206,7 @@ pub fn build_view_with_loop(
     view
 }
 
-/// 往 `/model` 候选里加一条：按 **`(provider, model)`** 判重。
-///
-/// 重复时**只升 `current` 标记**、不新增行 —— 「当前正在跑的模型」与某个 provider
-/// 目录里的同一条会被走到两次，那时它应当只有一行、且带上标记。
-///
-/// 变异：把判重换成只比 `model` ⇒ 同名跨 provider 的两条被合成一条
-/// （`test_build_view_same_model_id_under_two_providers_gets_two_rows` 变红）。
+/// 往 `/model` 候选里加一条：按 `(provider, model)` 判重，重复时只升 `current` 标记、不新增行。
 fn push_model(out: &mut Vec<ModelEntry>, provider: Option<String>, model: String, current: bool) {
     if model.is_empty() {
         return;
@@ -329,10 +234,7 @@ mod tests {
     use ys_event::CollectingSink;
     use ys_model::MockModel;
 
-    /// 候选里是否含该模型 id。
-    ///
-    /// 断言多数只关心「这个 id 在不在」；**归属**另有专门用例
-    /// （`test_build_view_same_model_id_under_two_providers_gets_two_rows`）。
+    /// 候选里是否含该模型 id（归属另有专门用例）。
     fn has_model(view: &CodingView, id: &str) -> bool {
         view.available_models.iter().any(|c| c.model == id)
     }
@@ -391,8 +293,7 @@ mod tests {
             view.provider_names().contains(&"opencode-go".to_string()),
             "opencode-go 必须出现在 /login 的 provider 选择器里"
         );
-        // GLM 两个端点（通用 / 编码）都在注册表里，且各自带内置 base ——
-        // 有内置 base 的 provider，`/login` 不该再多问一句 URL。
+        // GLM 两个端点都带内置 base ⇒ `/login` 不该再多问一句 URL。
         for name in ["glm", "glm-coding", "mimo"] {
             assert!(
                 view.provider_names().contains(&name.to_string()),
@@ -404,8 +305,7 @@ mod tests {
                 "{name} 有内置 base → /login 不该多问一句"
             );
         }
-        // **回归锚点**：内置 base 必须原样透传 —— `/login custom` 要靠这个空串
-        // 判定「该追问 API base URL」。把 api_base 拍成空 → 本断言变红。
+        // **回归锚点**：内置 base 必须原样透传（空串 = `custom`，`/login` 据此追问 URL）。
         assert!(
             view.provider_needs_api_base_url("custom"),
             "custom 无内置 base → /login 应追问 URL：{:?}",
@@ -415,8 +315,7 @@ mod tests {
             !view.provider_needs_api_base_url("deepseek"),
             "deepseek 有内置 base → /login 不该多问一句"
         );
-        // 无凭证、无目录：候选里只剩**当前在跑的**那条（`cfg.model`），
-        // 不再有写死的静态表条目。
+        // 无凭证、无目录 ⇒ 候选里只剩当前在跑的那条（没有静态表）。
         assert!(has_model(&view, "deepseek-chat"));
         assert_eq!(view.turn_count, 0);
         assert_eq!(view.message_count, 0);
@@ -441,14 +340,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **C8 端到端**：`state.json` 的 `theme` → `CodingView.theme` → `App.theme`。
-    ///
-    /// 这条钉住持久化闭环的两端：app 侧把 kebab-case 名解析成 `ThemeKind` 塞进视图，
-    /// UI 侧 `App::new` 消费一次作为运行期初值。任一端断开（例如忘了传参、或
-    /// `App::new` 仍用 `ThemeKind::default()` 占位）都会红。
-    ///
-    /// 变异：`build_view` 里把 `theme` 参数改成 `ThemeKind::default()` ⇒ 红；
-    /// `App::new` 里把 `let theme = view.theme;` 改回 `ThemeKind::default()` ⇒ 红。
+    /// 锁住主题的持久化闭环：`state.json` 的 `theme` → `CodingView.theme`（UI 侧由 `App::new` 消费一次作初值）。
     #[test]
     fn test_state_theme_reaches_view_and_app() {
         let dir = temp_dir("theme_e2e");
@@ -487,9 +379,7 @@ mod tests {
         );
         assert_eq!(view.theme, ThemeKind::Nord, "视图必须带上持久化的主题");
 
-        // UI 侧消费一次作为运行期初值 —— 该断言在 `ys-tui-coding` 的 `app.rs` 里
-        // （`App.theme` 是 crate 内可见，跨 crate 读不到）：
-        // `test_app_new_consumes_view_theme_initial`。
+        // UI 侧消费作初值的断言在 `ys-tui-coding` 的 `app.rs`（`App.theme` 跨 crate 读不到）。
 
         // 未知名回落默认（不 panic、不污染）。
         let mut st2 = state.load();
@@ -507,9 +397,6 @@ mod tests {
     }
 
     /// `CodingView.effort` 透传有效档位（会话覆盖优先于配置默认）。
-    ///
-    /// 变异：把 `CodingView { effort: cfg.effective_effort_level() }` 改回常量
-    /// `None` ⇒ 本用例变红。
     #[test]
     fn test_build_view_passes_effort() {
         let dir = temp_dir("effort");
@@ -589,14 +476,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 缓存三态透传：**有读数 / 无读数 / 真 0** 在快照里必须可区分。
-    ///
-    /// 这是「渲染层不判断是否上报」的关键分界：`ys-core` 已经把
-    /// `cache_reported` 折成 `Option`，本处只负责原样搬运。
-    ///
-    /// 变异：把 `cache_tokens` 改成 `Some((hit, miss))`（不论是否上报）⇒
-    /// 「无读数」那一条变红（会从 `None` 变成 `Some((0, 0))`，静默把
-    /// 「测不到」渲染成「0% 命中」）。
+    /// 缓存三态透传：**有读数 / 无读数 / 真 0** 在快照里必须可区分（`None` 与 `Some((0, 0))` 不能混）。
     #[test]
     fn test_build_view_projects_cache_three_states() {
         let dir = temp_dir("cache_proj");
@@ -658,11 +538,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 压缩桶透传：没压过 ⇒ `None`（`/status` / 状态行整段省略），
-    /// 压过 ⇒ `Some((input, output))`。
-    ///
-    /// 变异：把 `has_compaction().then_some(..)` 改成 `Some((..))` ⇒
-    /// 第一条断言变红（没压过的会话会多出一行全零的 `compaction`）。
+    /// 压缩桶透传：没压过 ⇒ `None`（`/status` 与状态行整段省略），压过 ⇒ `Some((input, output))`。
     #[test]
     fn test_build_view_projects_compaction_tokens() {
         let dir = temp_dir("compaction_proj");
@@ -779,15 +655,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **回归**：当前**正在跑**的模型必须始终在候选里。
-    ///
-    /// 场景：minimax 登录时 auth entry 的 model 是 `MiniMax-Text-01`，用户
-    /// `/model MiniMax-M3` 切过去 —— `/model X` 只改 config/wiring，**从不回头改
-    /// auth entry**。若「要不要补进候选」的判据取自 auth entry 的 model（改前的
-    /// 写法），补进去的就是登录时的旧值，正在跑的 MiniMax-M3 反而选不回来。
-    ///
-    /// 变异：把 `build_view` 里补当前模型那段改回读 `auth_for(provider).model`
-    /// → 本用例变红（列表里只有 MiniMax-Text-01）。
+    /// 锁住「要不要补进候选」的判据取自接线器实际持有的 model：`/model X` 只改 config/wiring、从不改 auth entry，拿后者会补进登录时的旧值。
     #[tokio::test]
     async fn test_build_view_always_includes_the_running_model() {
         use crate::provider::AuthEntry;
@@ -838,11 +706,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **回归（用户报的「候选不全」）**：启动期拉到的目录覆盖**所有已登录
-    /// provider**，而不只是当前那一个。
-    ///
-    /// 变异：把 `build_view` 的填充循环改成只看 `cfg.provider` 一个 → 未绑定的
-    /// 那个 provider 的模型消失，本用例变红。
+    /// 锁住目录覆盖**所有已登录 provider**，而不只是当前那一个。
     #[tokio::test]
     async fn test_build_view_unions_models_of_all_logged_in_providers() {
         use crate::provider::AuthEntry;
@@ -913,15 +777,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **种子目录进 `/model` 候选**：GLM 两个端点的模型名来自 registry 的内置种子
-    /// （`CatalogSource::Seed`，构造时已写进 `model_cache`），无需任何网络。
-    ///
-    /// 准入前提是**已登录** —— `available_models` 只收已登录 provider 的目录
-    /// （未登录时那一家的模型名无处可用：没有凭证就发不出请求）。故本用例先
-    /// `save_auth`，再断言候选。
-    ///
-    /// 变异：把 `build_view` 的填充循环改成只看 `Endpoint` 目录（或去掉种子预热）
-    /// ⇒ 本用例变红。
+    /// 锁住种子目录能进 `/model` 候选（`CatalogSource::Seed` 构造时已写进 `model_cache`，无需网络），前提是该 provider **已登录**。
     #[test]
     fn test_build_view_glm_seed_catalog_enters_model_candidates() {
         use crate::provider::AuthEntry;
@@ -997,15 +853,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **本需求的动机场景**：两个 provider 的目录里出现**逐字同名**的 id
-    /// （网关转售别家品牌的模型名时的真实形态 —— 如 opencode-go 目录里的 `deepseek-*`）。
-    ///
-    /// 候选必须**各占一行**：靠 label 的 provider 前缀区分，否则其中一条既看不到也选不到。
-    /// 且归属由条目自带，选中后不必再靠 `provider_for_model` 猜（那会遍历 `HashMap`，
-    /// 顺序不确定 ⇒ 可能把端点静默切到错的一家）。
-    ///
-    /// 变异：把 `push_model` 的判重键改回只比 `model` ⇒ 只剩一行 ⇒ 本用例变红
-    /// （这正是改动前 `build_view` 的旧行为：`available_models.contains(&id)`）。
+    /// 锁住逐字同名的 id（网关转售的真实形态）**各占一行**：靠 label 的 provider 前缀区分，归属由条目自带，不再靠 `provider_for_model` 猜。
     #[tokio::test]
     async fn test_build_view_same_model_id_under_two_providers_gets_two_rows() {
         use crate::provider::AuthEntry;
@@ -1089,11 +937,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 归属未知的模型（env 直连 / 目录里没有的手敲名）：`provider == None`，
-    /// label 退化为裸模型名 —— app 侧据此走反查（既有语义）。
-    ///
-    /// 变异：把 `push_model(…, cfg.provider.clone(), …)` 改成用 `provider_for_model`
-    /// 反查 ⇒ 目录里的 `my-local-model` 若恰好挂别家就会被错标 ⇒ 「provider == None」变红。
+    /// 归属未知的模型（env 直连 / 目录里没有的手敲名）：`provider == None`，label 退化为裸模型名。
     #[tokio::test]
     async fn test_build_view_env_direct_running_model_has_no_provider() {
         let dir = temp_dir("no_provider");
@@ -1143,11 +987,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **skill 透传（T11）**：`cfg.skills` → `CodingView.skills`（顺序与内容一致），
-    /// `cfg.skills_omitted` 原样进 `skills_omitted`；且**路径不外泄**（TUI 只拿三个
-    /// 显示字段，正文由 app 侧读盘）。
-    ///
-    /// 变异：把映射写成 `skills: Vec::new()`（忘了接）⇒ 前两条断言变红。
+    /// 锁住 skill 透传与保序（顺序归 `catalogue`，本函数不重排）、`skills_omitted` 原样进快照、路径不外泄。
     #[test]
     fn test_build_view_passes_skills_and_omitted_count() {
         use crate::skills::{Scope, SkillEntry};
@@ -1214,8 +1054,7 @@ mod tests {
             ],
             "skill 的 command/label/description 必须逐条透传且保序"
         );
-        // `model_visible: false` 的条目**仍进浮层候选**（只给用户敲、不给模型读）——
-        // 是否可见由 `Catalogue.lines` 决定，与列表无关。
+        // `model_visible: false` 的条目**仍进浮层候选**（只给用户敲、不给模型读），可见性由 `Catalogue.lines` 决定。
         assert!(view.skills.iter().any(|s| s.command == "alpha"));
         assert_eq!(
             view.skills_omitted, 3,
@@ -1231,15 +1070,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **准入契约**：`user_invocable: false` 的 skill **不得**进 `CodingView.skills`。
-    ///
-    /// 设计契约：`user-invocable: false` ⇒ 只给模型、不给用户敲（不出现在 `/` 补全、
-    /// `/help`、`/status`）。`config.skills` 仍保留全部条目（`expand_invocation` 自己
-    /// 会判），过滤只影响下发给 TUI 的快照。
-    ///
-    /// 变异：去掉 `build_view` 里的 `.filter(|s| s.user_invocable)` ⇒ 本用例变红
-    /// （`model-only` 会漏进候选；用户敲下它时 `expand_invocation` 拒绝展开，
-    /// 整条消息原样发回模型 —— 静默降级）。
+    /// 锁住准入契约：`user_invocable: false` 的 skill 不得进 `CodingView.skills`（`config.skills` 仍保留全部条目）。
     #[test]
     fn test_build_view_filters_out_non_user_invocable_skills() {
         use crate::skills::{Scope, SkillEntry};
@@ -1290,8 +1121,7 @@ mod tests {
             "只有 user_invocable 的 skill 能进 TUI 候选：{:?}",
             view.skills
         );
-        // 过滤只发生在快照上：`config.skills` 自己**不动**（`expand_invocation`
-        // 依赖它拿到 model-only 的正文）。
+        // 过滤只作用于快照：`config.skills` 仍保留 model-only 的正文供 `expand_invocation` 用。
         assert_eq!(
             cfg.skills.len(),
             2,
@@ -1301,12 +1131,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `loop_state` 与 `goal` 两个投影同时传 `Some` 时都进快照。
-    ///
-    /// 这是**串位 / 丢失守护**：两个形参类型不同且位置相邻，写反了编译器会抓；
-    /// 但把 `view.goal = goal` 写成 `view.goal = None` 编译器抓不到。
-    ///
-    /// 变异：把 `view.goal = goal` 改成 `view.goal = None` ⇒ 本用例变红。
+    /// `loop_state` 与 `goal` 两个投影同时传 `Some` 时都进快照（串位守护）。
     #[test]
     fn build_view_with_loop_keeps_both_options() {
         let dir = temp_dir("both_options");
@@ -1347,9 +1172,6 @@ mod tests {
     }
 
     /// 两个投影都传 `None` 时快照里也是 `None`（不凭空造出空投影）。
-    ///
-    /// 变异：把 `view.loop_state = loop_state` / `view.goal = goal` 写成
-    /// 硬编码的 `Some(...)` ⇒ 本用例变红。
     #[test]
     fn build_view_with_loop_accepts_none_goal() {
         let dir = temp_dir("none_goal");
@@ -1381,10 +1203,7 @@ mod tests {
 
     // ── 侧栏投影（`panel_view`）──────────────────────────────────────────
 
-    /// 造一个纯内存清单（`open(None)` ⇒ 不落盘），灌入给定项。
-    ///
-    /// 全 `Pending` 项满足 `apply` 的两条硬规则（不丢弃旧项、非全终态不清理），
-    /// 因此灌进去的顺序就是 `snapshot()` 的顺序。
+    /// 造一个纯内存清单（`open(None)` ⇒ 不落盘）；全 `Pending` 项让灌入顺序即 `snapshot()` 顺序。
     fn todo_store(items: Vec<ys_tools_todo::TodoItem>) -> std::sync::Arc<ys_tools_todo::TodoStore> {
         let store = ys_tools_todo::TodoStore::open(None);
         store.apply(items).expect("纯 Pending 清单必然被接受");
@@ -1398,10 +1217,7 @@ mod tests {
             .collect()
     }
 
-    /// 造一份 `SubagentSetup`，并把 `n` 个**仍在跑**的子 agent 登记进它共享的句柄表。
-    ///
-    /// 返回的 `Vec<Arc<QueueBoundarySource>>` 必须由调用方活到断言之后：句柄的生死
-    /// 判据是 `Weak` 能否 `upgrade`，drop 掉就等于「子 agent 已收尾」。
+    /// 造一份 `SubagentSetup` 并登记 `n` 个仍在跑的子 agent；返回的 guard 必须活到断言之后（句柄生死 = `Weak` 能否 `upgrade`）。
     fn subagent_with_live(
         n: usize,
     ) -> (
@@ -1442,10 +1258,7 @@ mod tests {
         (setup, keeps)
     }
 
-    /// 防的是「入口不限条数」这类回归：长清单会把每帧绘制成本摊成任意值。
-    ///
-    /// 条目数封顶为 [`PANEL_TODO_MAX`]，溢出的条数只报数（UI 画 `+N`）；
-    /// **前 24 条必须按灌入顺序原样保留**（清单顺序是模型表达的计划次序）。
+    /// 锁住 todo 入口封顶：条目数 ≤ [`PANEL_TODO_MAX`]、溢出只报数，且前 N 条按灌入顺序原样保留（清单顺序是模型表达的计划次序）。
     #[test]
     fn panel_view_caps_todos_and_reports_hidden() {
         let store = todo_store(pending_items(25));
@@ -1462,7 +1275,7 @@ mod tests {
         );
     }
 
-    /// 防的是「在跑栏不限条数」这类回归：理由同 todo 侧，溢出只计数。
+    /// 锁住在跑栏同样封顶、溢出只计数。
     #[test]
     fn panel_view_caps_running_and_reports_hidden() {
         let store = todo_store(Vec::new());
@@ -1473,7 +1286,7 @@ mod tests {
         assert_eq!(panel.running_hidden, 1, "溢出的在跑项只留下计数");
     }
 
-    /// 防的是 `&s[..96]` 这类**字节**截断：切在多字节序列中间会 panic 或产出无效 UTF-8。
+    /// 锁住按**字符**截断（`&s[..96]` 这类字节截断会切坏多字节序列）。
     #[test]
     fn panel_view_truncates_todo_content_by_chars_not_bytes() {
         let store = todo_store(vec![ys_tools_todo::TodoItem::new(
@@ -1489,7 +1302,7 @@ mod tests {
         );
     }
 
-    /// 防的是状态映射错位 —— 尤其 `Cancelled` 该落 `Done` 而不是 `Plain`。
+    /// 锁住状态映射不错位（尤其 `Cancelled` 落 `Done` 而非 `Plain`）。
     #[test]
     fn panel_view_maps_todo_status_to_row_mark() {
         let store = todo_store(vec![
@@ -1516,8 +1329,7 @@ mod tests {
         );
     }
 
-    /// 防的是「没数据就不画框」这类分支被引入：空态是**两个空 `Vec` + 两个 0**，
-    /// 不是 `None` —— 侧栏恒有一个框，内容为空而已。
+    /// 锁住空态是**两个空 `Vec` + 两个 0** 而非 `None`（侧栏恒有一个框）。
     #[test]
     fn panel_view_returns_empty_panel_for_empty_inputs() {
         let store = todo_store(Vec::new());
@@ -1529,8 +1341,7 @@ mod tests {
         assert_eq!(panel.running_hidden, 0, "空态不得报溢出");
     }
 
-    /// 防的是「把 `saturating_sub` 写成普通减法」（恰好取满时 `len - taken == 0`，
-    /// 不该下溢）：这是封顶的**边界外一侧**。
+    /// 锁住「恰好取满」这个边界（`saturating_sub`，不该下溢）。
     #[test]
     fn panel_view_exactly_at_limits_reports_no_hidden() {
         let store = todo_store(pending_items(PANEL_TODO_MAX));

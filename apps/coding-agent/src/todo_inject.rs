@@ -1,31 +1,12 @@
-//! 回合边界的清单注入 —— 判据与渲染都是纯函数。
-//!
-//! # 契约
-//!
-//! - **判据**：清单非空 **且**（`revision` 变了 **或** 会话历史里已找不到 [`TODO_MARKER`]）。
-//!   前者堵住「同一份清单在上下文里堆出 N 份互相矛盾的副本」；后者是**自愈**。
-//! - **自愈覆盖压缩**：压缩把注入块摘要掉后，历史里随之找不到标记 ⇒ 下一个回合边界
-//!   自动补一份。因此本模块**不监听** `ContextCompacted` 事件 —— 手敲 `/compact`
-//!   走的是同一条压缩路径但**不发**那条事件，判据只看历史事实，两条路径都覆盖。
-//! - **字节稳定**：[`injection_text`] 只由 `(items, revision)` 决定（说明行是常量，
-//!   正文来自 [`ys_tools_todo::render_block`]），同内容两次调用逐字节相同。
-//!
-//! 注入消息的角色由调用点决定：用 `Role::Harness` —— 出站时映射成 user（模型可见
-//! 效果与用户发言相同），但本地记录与 TUI 都不把它当作用户自己敲的话。
+//! 回合边界的清单注入（判据/渲染皆纯函数）：判据 = 清单非空 ∧（`revision` 变 ∨ 历史里已找不到 [`TODO_MARKER`]）；不监听 `ContextCompacted` —— 手敲 `/compact` 也走压缩但只靠「找不到标记就补」自愈。
 
 use ys_core::{ContentBlock, Message};
 use ys_tools_todo::{TodoStore, render_block};
 
-/// 注入块的定位标记 —— [`should_inject`] 靠它在会话历史里找「上一份注入还在不在」。
-///
-/// 取渲染块的开标签本身：要误命中它，模型得在正文里原样写出 `<todo_list`。
+/// 注入块的定位标记 —— [`should_inject`] 靠它在会话历史里找「上一份注入还在不在」（取渲染块开标签，误命中需模型原样写出 `<todo_list`）。
 pub(crate) const TODO_MARKER: &str = "<todo_list";
 
-/// 要不要在回合边界注入清单。
-///
-/// 语义严格是：`非空 && (revision 变 ∨ 会话里找不到 TODO_MARKER)`。
-/// `last_injected_rev` 是**本进程**上一次注入时的 `revision`（`None` = 还没注入过）；
-/// 它不跨进程 —— 重启后版本号从 0 重来，靠的是「找不到标记就补」那条分支兜底。
+/// 要不要注入：`非空 && (revision 变 ∨ 会话里找不到 TODO_MARKER)`；`last_injected_rev` 是本进程上次注入的版本（不跨进程，重启靠「找不到标记就补」兜底）。
 pub(crate) fn should_inject(
     store: &TodoStore,
     last_injected_rev: Option<u64>,
@@ -40,10 +21,7 @@ pub(crate) fn should_inject(
     !session.iter().any(contains_marker)
 }
 
-/// 渲染注入块正文：一行说明 + [`render_block`] 的原样产物。首行含 [`TODO_MARKER`]。
-///
-/// 两次读（`snapshot` / `revision`）之间若有写入，最坏结果是这一份比真值旧一版；
-/// 下一个回合边界 `revision` 不等，会再注一份。
+/// 渲染注入块正文：一行说明（含 [`TODO_MARKER`]）+ [`render_block`] 原样产物；两次读之间若有写入，最坏旧一版，下一回合 `revision` 不等会再注。
 pub(crate) fn injection_text(store: &TodoStore) -> String {
     let items = store.snapshot();
     let block = render_block(&items, store.revision());
@@ -52,34 +30,7 @@ pub(crate) fn injection_text(store: &TodoStore) -> String {
     )
 }
 
-/// 追问回合的占位输入 —— **由推进理由决定**，TUI 与 `-p` / `--json` 共用。
-///
-/// 两个入口必须用**同一份**判据：否则同一个任务在 TUI 与 `-p` 上会得到不同的
-/// 追问输入，而这类漂移无从发现。
-///
-/// 三条分支对应三种真实的推进理由：
-///
-/// - 清单变了（或压缩把上一份吃掉了）⇒ 注入块**本身就是输入**：它已经把
-///   「未完成项优先」摆在末尾，再叠一句「请继续」只是重复计费。
-/// - 清单在上下文里且版本未变 ⇒ 一句短推进句。重注同一份清单会把它在尾部
-///   堆成 N 份副本（`docs/arch/prompt-delivery/notes.md`：内容不变却注入 = 纯浪费）。
-/// - 清单为空 ⇒ **确实**是 git 兜底那一支：[`crate::post_turn::harness_input_text`]
-///   的文案说的是「git 历史变了」。**不能**把它用在清单驱动的情形，否则模型
-///   会去查一个不存在的提交。
-///
-/// 角色恒为 `Role::Harness`：用户没说过这些话。出站时它映射成 user（模型可见
-/// 效果与用户发言相同），但本地记录与 TUI 都不把它当用户自己敲的话。
-///
-/// # `goal_prefix`
-///
-/// `Some(p)` ⇒ 返回值**以 `p` 开头**，其后空一行接上面三条分支之一的正文；
-/// `None` ⇒ 返回值与不带这个形参时**逐字节相同**。
-///
-/// prefix 在**三条分支都加**，不是只加第一支：清单为空正是「还没拆清单」的时刻，
-/// 而这恰是 prefix 要提醒的事；只在注入块前加会漏掉最需要它的那一支。
-///
-/// prefix 只由调用方在有目标、且清单从未写过时给出；本函数**不判断**该不该给 ——
-/// 「清单要不要提醒」是调用方的状态（目标是否存在），不在本函数可见范围内。
+/// 追问回合的占位输入（TUI 与 `-p` / `--json` 必须同一份判据）：清单变 ⇒ 注入块本身就是输入；未变 ⇒ 短推进句；空 ⇒ 才用 git 兜底文案。`Some(p)` ⇒ 三条分支都以 `p` 开头加空行；`None` ⇒ 逐字节不变。
 pub(crate) fn follow_up_text(
     store: &TodoStore,
     last_injected_rev: &mut Option<u64>,
@@ -101,11 +52,7 @@ pub(crate) fn follow_up_text(
     }
 }
 
-/// 该消息是否已经带着清单。
-///
-/// 正文块与工具结果块**都算**：`todo` 工具回喂的块与 [`injection_text`] 里的渲染同源
-/// （同 `items`、同 `revision`），它还在历史里就说明模型已经看得见这一版清单，
-/// 再注一份只是重复计费。
+/// 该消息是否已经带着清单：正文块与工具结果块**都算** —— `todo` 回喂的块与 [`injection_text`] 同源，还在历史里就说明模型已看得见这一版。
 fn contains_marker(message: &Message) -> bool {
     message.content.iter().any(|block| match block {
         ContentBlock::Text { text } => text.contains(TODO_MARKER),
@@ -252,12 +199,7 @@ mod tests {
         assert_eq!(text, injection_text(&store), "同内容两次渲染必须逐字节相同");
     }
 
-    /// **清单非空时，追问输入绝不能是 git 文案**。
-    ///
-    /// 这是两条入口共用的核心契约：追问由清单推动时，`HEAD` 根本没变 ——
-    /// 再告诉模型「git 历史变了」就是假前提，它会去查一个不存在的提交。
-    /// 变异：把 `follow_up_text` 的第一支改成无条件返回 `harness_input_text()`
-    /// ⇒ 本用例红。
+    /// **清单非空时，追问输入绝不能是 git 文案**：追问由清单推动时 `HEAD` 未变，说「git 历史变了」会让模型去查一个不存在的提交。
     #[test]
     fn follow_up_text_never_mentions_git_when_plan_exists() {
         let store = store_with(vec![item("跑测试", TodoStatus::Pending)]);
@@ -292,11 +234,7 @@ mod tests {
         );
     }
 
-    /// `Some(p)` ⇒ **三条分支都**以 `p` 开头，中间空一行再接正文。
-    ///
-    /// 清单为空那一支同样要加：它正是「还没拆清单」的时刻，最需要这句提醒。
-    /// 变异：把 prefix 拼到**末尾**（`format!("{body}\n\n{prefix}")`），
-    /// 或只在注入块那一支加 ⇒ 本用例变红。
+    /// `Some(p)` ⇒ **三条分支都**以 `p` 开头、空一行再接正文（清单为空那一支正是「还没拆清单」的时刻，最需要这句）。
     #[test]
     fn goal_prefix_precedes_every_branch() {
         const PREFIX: &str = "目标已设：先把目标拆成清单再动手。";
@@ -342,12 +280,7 @@ mod tests {
         );
     }
 
-    /// `goal_prefix: None` ⇒ 三条分支的输出与加形参之前**逐字节相同**。
-    ///
-    /// 基线用改动前那三句的字面量（含空清单用的 `harness_input_text` 原样产物），
-    /// 不用「再调一次本函数」自比 —— 那样任何统一的格式改动都测不出来。
-    /// 变异：`None` 时也补一个空行 / 拼空串（`format!("{body}\n")`、
-    /// `Some("") => format!("\n\n{body}")`）⇒ 本用例变红。
+    /// `goal_prefix: None` ⇒ 三条分支的输出**逐字节不变**（基线用字面量，不自比 —— 自比测不出统一的格式改动）。
     #[test]
     fn none_prefix_is_byte_identical() {
         // 第一支：清单为空。

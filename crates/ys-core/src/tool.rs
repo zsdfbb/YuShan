@@ -17,10 +17,7 @@ pub struct ToolCall {
 pub struct ToolResult {
     pub content: String,
     pub is_error: bool,
-    /// 随工具结果一起回喂给模型的媒体附件。
-    ///
-    /// 空表示「无附件」——此时序列化形态与加字段前**逐字节相同**（靠 `skip_serializing_if`），
-    /// 这是既有会话 JSONL 与事件流形态不变的前提。
+    /// 随工具结果一起回喂给模型的媒体附件；空时**不写出该键**，这是既有会话 JSONL 与事件流形态不变的前提。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<MediaAttachment>,
 }

@@ -1,12 +1,4 @@
-//! 会话目录的只读视图 + 起屏前的选择器。
-//!
-//! 纯同步、无 TUI 依赖（只依赖 `ys-session` + std）。消费者是 `main`：起屏前
-//! 解析 `--resume`（[`resolve`] / [`pick`]），并读回首行 [`SessionMeta`] 决定模型
-//! 与显示初值。
-//!
-//! 只读**首行**且封顶 4 KiB（[`FIRST_LINE_CAP`]）—— meta 行恒远小于此（标题写入前
-//! 截断到 500 字符），故与文件大小解耦、内存有界（设计 C4/C6）。读取必须**字节级 +
-//! 换行切分 + 后解码**，不能在多字节字符中间切断（流式/字节路径铁律）。
+//! 会话目录的只读视图 + 起屏前的选择器（纯同步、无 TUI 依赖）；只读首行且封顶 4 KiB，字节级切行后再解码，否则会切断多字节字符。
 
 use std::fs::File;
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -20,13 +12,10 @@ use ys_session::SessionMeta;
 /// 只读首行的字节上限。meta 行由 `derive_stored_title` 保证有界，恒落在此内。
 const FIRST_LINE_CAP: u64 = 4096;
 
-/// 无 meta / 无标题时的占位显示标题。**缺省标题的唯一定义** ——
-/// `capabilities::session_summary` 复用本条，二者不得漂移。
+/// 无 meta / 无标题时的占位标题；缺省标题的唯一定义，`capabilities::session_summary` 复用本条。
 pub(crate) const DEFAULT_TITLE: &str = "新会话";
 
-/// 读文件首行：字节级 + 换行切分 + [`FIRST_LINE_CAP`] 封顶，最后才解码。
-///
-/// 打不开 / 首行非 UTF-8 / 封顶处切在多字节字符中间（首行超过封顶）⇒ `None`。
+/// 读文件首行（字节级切行 + 封顶后才解码）；打不开 / 非 UTF-8 / 切在多字节字符中间 ⇒ `None`。
 fn read_first_line(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;
     let mut buf = Vec::new();
@@ -40,11 +29,7 @@ pub fn read_meta(path: &Path) -> Option<SessionMeta> {
     serde_json::from_str::<SessionMeta>(&read_first_line(path)?).ok()
 }
 
-/// 列出目录下的会话文件，按 mtime **倒序**（最近活动在前）。
-///
-/// 目录不存在 ⇒ 空；`*.jsonl` 之外（含 `.jsonl.tmp` 残留）跳过；首行读不出的
-/// 文件跳过；无 meta 的文件标题为 [`DEFAULT_TITLE`]。`title` 取自 `meta.title`
-/// 折叠截断后的显示形态，其余字段一一对应条目本身。
+/// 列出会话文件并按 mtime 倒序；目录不存在 ⇒ 空，非 `*.jsonl`（含 `.tmp` 残留）与读不出首行的跳过。
 pub fn list(dir: &Path) -> Vec<SessionSummary> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -90,8 +75,7 @@ pub fn list(dir: &Path) -> Vec<SessionSummary> {
     out
 }
 
-/// 把 `id_or_path` 解析成会话文件路径：先 `dir/{id}.jsonl`，再按字面路径。
-/// 两者皆非文件 ⇒ `Err`（起屏前 stderr 报错退出）。
+/// 把 `id_or_path` 解析成会话文件路径：先 `dir/{id}.jsonl`，再按字面路径；皆非文件 ⇒ `Err`。
 pub fn resolve(dir: &Path, id_or_path: &str) -> Result<PathBuf, String> {
     let by_id = dir.join(format!("{id_or_path}.jsonl"));
     if by_id.is_file() {
@@ -104,10 +88,7 @@ pub fn resolve(dir: &Path, id_or_path: &str) -> Result<PathBuf, String> {
     Err(format!("找不到会话：{id_or_path}"))
 }
 
-/// 交互式选择会话（`--resume` 裸形态）。
-///
-/// 列表与提示一律写 **stderr**（stdout 属数据流，不得污染）；非 TTY ⇒ 打印列表
-/// 后 `Err`（调用方提示改用 `--resume <id>`）。
+/// 交互式选择会话：列表与提示一律写 stderr（stdout 属数据流），非 TTY ⇒ 打印列表后 `Err`。
 pub fn pick(entries: &[SessionSummary]) -> Result<PathBuf, String> {
     let stdin = std::io::stdin();
     let stdin_is_tty = stdin.is_terminal();
@@ -116,12 +97,7 @@ pub fn pick(entries: &[SessionSummary]) -> Result<PathBuf, String> {
     pick_with(entries, stdin_is_tty, &mut input, &mut stderr)
 }
 
-/// [`pick`] 的内核：一切提示与列表**只**写 `out`（绝无第二个写者）；非 TTY 时
-/// 写完列表 + 一行「请用 `--resume <id>`」后返回 `Err`。
-///
-/// 写者与「是否 TTY」由调用方注入，生产侧 `pick` 传真实 stdin / stderr。
-/// 这样测试能断言列表确实落在同一个写者上 —— 否则把 `writeln!` 换成 `println!`
-/// （泄漏到 stdout、污染 `-p`/`--json` 的数据流）也不会有人察觉（T4/C8）。
+/// [`pick`] 的内核：提示与列表只写注入的 `out`，非 TTY 时写完列表后返回 `Err`（测试可断言未泄漏到 stdout）。
 fn pick_with(
     entries: &[SessionSummary],
     stdin_is_tty: bool,
@@ -177,17 +153,12 @@ pub fn derive_stored_title(raw: &str) -> String {
     collapse_whitespace(raw).chars().take(500).collect()
 }
 
-/// 从一条消息取用户原文：仅 `Role::User` 且含非空 `Text` 块时拼接，否则 `None`
-/// （纯 `ToolResult` 的 user 消息不算用户文本；纯 `Image` 的消息也不算 —— 标题只取文字）。
-///
-/// 块选择交给 [`Message::joined_text`]（内部走 `ContentBlock::as_text` 的穷尽 match，
-/// 新变体在定义 crate 里就强制表态）；`Role::User` 检查与「非空」过滤仍留在本函数。
+/// 从一条消息取用户原文：仅 `Role::User` 且含非空 `Text` 块时拼接（纯 `ToolResult` 与纯图片不算）。
 pub fn user_text(message: &Message) -> Option<String> {
     if message.role != Role::User {
         return None;
     }
-    // 「空文本框不算原文」是本函数的额外约束，`joined_text` 不过滤空白 ——
-    // 先判「有无非空 Text」再拼接，避免纯空白消息算出 `Some("")`。
+    // `joined_text` 不过滤空白 —— 先判有无非空 Text，避免纯空白消息算出 `Some("")`。
     let has_nonempty_text = message
         .content
         .iter()
@@ -273,9 +244,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 只读首行且 4 KiB 封顶（C4）：首行之后塞入 **非法 UTF-8** 的 8 MiB 巨量字节，
-    /// `list` 仍能正确读回标题 —— 证明读取在首行（且封顶）处停下：既不越过首行去
-    /// 解码（否则撞上非法字节会失败），也不把整文件读进内存。
+    /// `list` 只读首行且 4 KiB 封顶：首行之后塞 8 MiB 非法 UTF-8 仍能读回标题。
     #[test]
     fn list_reads_only_first_line_capped() {
         let dir = temp_dir("list_capped");
@@ -321,10 +290,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// T4：`list` 的契约锚定在 [`SessionSummary`] 上 —— 同一目录里混放真实
-    /// `.jsonl`、`.jsonl.tmp` 残留、不可读链接与超封顶首行时，只有前者入选；
-    /// 且返回类型**具名**为 `Vec<SessionSummary>`（类型一旦漂移即编译失败）。
-    ///
     /// 变异：`list` 放宽扩展名过滤（收 `.jsonl.tmp`）或去掉封顶 ⇒ 本用例变红。
     #[test]
     fn list_contract_pinned_to_session_summary() {
@@ -396,12 +361,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// C8/T4：`pick` 的列表与提示**全走注入的写者**（生产侧是 stderr）。非 TTY 时
-    /// `pick_with` 返回 `Err`，且表头 / 会话标题 / 会话 id / `请用 --resume <id>`
-    /// 提示都落在同一个 `buf` 上。
-    ///
-    /// 变异：把内核里的 `writeln!(out, …)` 换成 `println!`（写 stdout）⇒ `buf` 缺
-    /// 内容 ⇒ 本用例变红。
+    /// 变异：把内核里的 `writeln!(out, …)` 换成 `println!`（写 stdout）⇒ `buf` 缺内容。
     #[test]
     fn pick_writes_list_and_hint_to_injected_writer_on_non_tty() {
         let dir = temp_dir("pick_output");

@@ -1,18 +1,11 @@
-//! 结构化的对话记录（设计 §2.1「transcript 必须是结构化的」）。
-//!
-//! 不能像旧的 `ui/app.rs` 那样把参数与结果预先拍成 `String` —— 压成一行需要
-//! **从结构化参数里抽取摘要**，而摘要规则**由产品决定**（coding：`read src/x.rs`；
-//! 投资会是 `market 510300`）。
+//! 结构化的对话记录：保留结构化参数，而非预先拍成 `String`。
 
 use serde_json::Value;
 use ys_core::{ContentBlock, Message, Role, StopReason, ToolCallId};
 
 use std::collections::HashMap;
 
-/// 对话区的一「条」记录。
-///
-/// 注意：一条不一定等于一**行** —— assistant 文本会被 wrap 成多行，
-/// 滚动计算按 wrap 后的视觉行数走（见 `draw.rs`）。
+/// 对话区的一「条」记录；一条不一定等于一**行**（assistant 文本会 wrap 成多行，滚动按视觉行数算）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum TranscriptLine {
     User(String),
@@ -38,10 +31,7 @@ pub enum TranscriptLine {
     System(String),
 }
 
-/// 摘要里优先取用的 key —— 依次尝试，取**第一个存在的字符串值**。
-///
-/// 这是 coding agent 的产品知识（`read`/`write` 的 `path`、`bash` 的 `command`…），
-/// 故放在本 crate 而不是通用协议里。
+/// 摘要里优先取用的 key —— 依次尝试，取**第一个存在的字符串值**（这是 coding agent 的产品知识，故放在本 crate）。
 const SUMMARY_KEYS: [&str; 7] = [
     "path",
     "file_path",
@@ -53,22 +43,10 @@ const SUMMARY_KEYS: [&str; 7] = [
     "description",
 ];
 
-/// 摘要的最大字符数（**字符**，不是字节 —— 中文按 1 个算）。
-///
-/// 这只是**上界护栏**（防一条巨型 `write` 正文被抄进 transcript），不是显示宽度：
-/// 实际显示多少列由渲染时的可用宽度决定，超出 `[`TOOL_MAX_ROWS`]` 行才截断。
+/// 摘要的最大字符数（**字符**不是字节）：这只是**上界护栏**，不是显示宽度（显示宽度由渲染时可用宽度决定）。
 const SUMMARY_MAX_CHARS: usize = 240;
 
-/// 从工具参数里抽一行摘要。
-///
-/// 顺序：
-/// 1. [`SUMMARY_KEYS`] 里的 key，取第一个字符串值
-/// 2. 否则取参数里递归找到的第一个字符串值
-/// 3. 否则用紧凑 JSON（`serde_json::Value::to_string`）
-///
-/// 空白（含 `\n` / `\t`）先压成单个空格 —— 工具行是**一条**记录，
-/// 内嵌换行会把行高与后续续行对齐都搞乱。末了按**字符边界**截断到
-/// [`SUMMARY_MAX_CHARS`]，超长补 `…`。
+/// 从工具参数里抽一行摘要：依次尝试 [`SUMMARY_KEYS`]、递归第一个字符串值、紧凑 JSON；空白压成单空格，按**字符边界**截断到 [`SUMMARY_MAX_CHARS`]。
 pub fn summarize_tool_args(_name: &str, args: &Value) -> String {
     for key in SUMMARY_KEYS {
         if let Some(Value::String(s)) = args.get(key) {
@@ -99,47 +77,7 @@ fn normalize_ws(s: &str) -> String {
     out
 }
 
-/// 把持久化的会话历史（[`Message`] 的**复合**块）转成 transcript 行 —— `/resume` 回放专用。
-///
-/// **镜像 [`App::apply_event`] 的输出约定**，不是「共用同一套规则」：那边输入是**单块事件**
-/// （`ModelTextDelta` / `ToolCall` / `ToolResult` 各自一条），这边输入是**复合 `Message`**
-/// （一条可同时含 Text + ToolUse）。形状不同，故本函数独立实现；共享的只有
-/// [`summarize_tool_args`]、[`crate::app::message_text`]（`User` 行取文本的规则同源）与
-/// 「按 `ToolCallId` 配对」的约定。
-///
-/// **等价性边界**：回放**除下列已知形状分叉外**与 live 路径一致。「一致」是被测试钉住的
-/// **当前形状**，不是定理 —— 每条分叉都由 `p1_*_diverges_*` 用例显式断言 `replay != live`
-/// 的具体形状，任一侧改动都会立刻变红。分叉根源是**历史里没有 live 侧才有的状态**
-/// （`is_turning`、提交原文、流式合并窗口），回放拿不到、也就无法复刻：
-///
-/// 1. **app 发起的复核回合**：主回合 `RunFinished` 后 `is_turning == false`，此时到达的
-///    `UserMessage` 在 live 侧渲染成 [`System`](TranscriptLine::System)（`app.rs` 的 ③④ 分支），
-///    回放只有「role = User」这一事实，产出 [`User`](TranscriptLine::User)。
-/// 2. **`/skill-name` 提交**：live 侧本地回显**展开前原文**（`User("/myskill")`，随后到达的
-///    `<skill …>` 信封回声被 `suppress_user_echo` 抑制），而落盘的是
-///    `expand_skill_invocation` 改写的信封 ⇒ 回放产出 `User("<skill …>…</skill>")`。**空闲提交**
-///    时 live 也已不同（`User("/myskill") ≠ User(信封)`）。
-/// 3. **相邻两条 assistant 文本消息**：live 侧 `append_stream` 按「相邻同类合并」并成一条
-///    （`Assistant("ab")`），回放按消息边界各起一条（`Assistant("a"), Assistant("b")`）。
-///    本仓 agent loop **不会**产出相邻 assistant 消息 ⇒ 实际不可达，此条仅作**防御性断言**。
-///
-/// live 的 `is_turning` 启发式（分叉 1）/ 提交原文（分叉 2）/ 流式合并窗口（分叉 3）都**不
-/// 在历史里**，回放侧无信息可依 ⇒ 有意不复刻，作为**已知代价**接受（设计 §7）。
-///
-/// 与 `apply_event` 的**两处有意差异**（设计 I11）：
-/// - `Role::User` 且**没有非空 Text**（典型是只含 `ToolResult`）⇒ **不产出行**。这类消息在真实
-///   会话里存在（工具结果作为一条 User 消息落盘）；若照搬 `apply_event` 会对空文本也推一条
-///   `User("")`，屏上就多一条空用户行。
-/// - `ToolUse` **无配对 `ToolResult`** ⇒ `success = false`，**不照抄** `apply_event` 的
-///   `success: true` 默认值 —— 被中断的会话里悬空工具行不得看着像成功。
-///
-/// **不产出的行**：`Summary` / `System`（回合摘要、命令输出**不持久化**，历史里没有它们）；
-/// `Thinking` 亦然 —— [`ContentBlock`] 没有 thinking 变体（思考内容不落盘）。
-/// `Role::Harness` **产出**一行（与 live 路径共用 [`crate::app::harness_line`]）。
-///
-/// 配对按 `ToolCallId` 做**全局**预扫描（回填在第二遍），故不要求 `ToolResult` 紧跟其
-/// `ToolUse`（真实历史里工具结果在**下一条** User 消息里）。重复 id 时结果落到**最后**一条
-/// `Tool` 行（与 `apply_event` 覆盖 `tool_index` 的语义一致）。
+/// 把持久化的会话历史（[`Message`] 的**复合**块）转成 transcript 行 —— `/resume` 回放专用，**镜像** [`App::apply_event`] 的输出形状，但有三处**已知分叉**（live 拿得到 `is_turning` / 提交原文 / 流式合并窗口，回放拿不到），故两处**有意差异**：`Role::User` 且无非空 Text ⇒ 不产出行；`ToolUse` 无配对 `ToolResult` ⇒ `success = false`。
 pub fn replay_lines(messages: &[Message]) -> Vec<TranscriptLine> {
     let mut lines: Vec<TranscriptLine> = Vec::new();
     // `ToolCallId` → `lines` 下标（重复 id 由后出现者覆盖，镜像 `apply_event`）。
@@ -149,11 +87,7 @@ pub fn replay_lines(messages: &[Message]) -> Vec<TranscriptLine> {
     for message in messages {
         match message.role {
             Role::Assistant => {
-                // 一条 assistant 消息 → 一条 `Assistant` 行；Text 块直接拼接
-                // （镜像流式期多个 `ModelTextDelta` 合并成一条的行为）。
-                //
-                // `Image` 块与 `crate::app::message_text` **同源**渲染（共用
-                // [`crate::app::image_marker`]）：回放与 live 对同一段历史必须画成同一行。
+                // 一条 assistant 消息 → 一条 `Assistant` 行；`Image` 块与 `crate::app::message_text` **同源**渲染（回放与 live 必须画成同一行）。
                 let text: String = message
                     .content
                     .iter()
@@ -162,10 +96,7 @@ pub fn replay_lines(messages: &[Message]) -> Vec<TranscriptLine> {
                         ContentBlock::Image { path, detail } => {
                             Some(crate::app::image_marker(path, *detail))
                         }
-                        // 非 `Text`/`Image`/`ToolUse` 的变体**有意忽略**（回放只认识这三类）。
-                        // `ContentBlock` 是 `#[non_exhaustive]`：**加变体时必须同步本函数与
-                        // `crate::app::message_text`** —— 二者都按白名单取块，漏了就静默不渲染、
-                        // 不报错也不告警（无编译期兜底）。
+                        // 非 `Text`/`Image`/`ToolUse` 的变体**有意忽略**；`ContentBlock` 是 `#[non_exhaustive]`，**加变体时必须同步本函数与 `crate::app::message_text`**（漏了就静默不渲染，无编译期兜底）。
                         _ => None,
                     })
                     .collect::<Vec<String>>()
@@ -181,8 +112,7 @@ pub fn replay_lines(messages: &[Message]) -> Vec<TranscriptLine> {
                     lines.push(TranscriptLine::User(text));
                 }
             }
-            // `Harness`：harness 注入的输入（后台命令结果 / 子 agent 结果），用户没说过。
-            // 与实时路径共用 `harness_line` ⇒ 两条路径同一段历史画成同一行。
+            // `Harness`：harness 注入的输入（用户没说过），与实时路径共用 `harness_line`。
             Role::Harness => {
                 lines.push(crate::app::harness_line(message));
                 // 跳过后面的 `ToolUse` 扫描：`Harness` 消息只装文本（与 `Role::System` 同形）。
@@ -191,8 +121,7 @@ pub fn replay_lines(messages: &[Message]) -> Vec<TranscriptLine> {
             // `Role::System`（系统提示等）不属 transcript，不产出行。
             Role::System => continue,
         }
-        // `ToolUse` 两角色（`Assistant` / `User`）都处理（User 消息正常不含工具调用，含了也不丢信息）。
-        // 其余变体在此同样**有意忽略**（白名单见上方 `filter_map` 的注释）。
+        // `ToolUse` 两角色都处理；其余变体同样**有意忽略**（白名单见上方 `filter_map` 的注释）。
         for block in &message.content {
             if let ContentBlock::ToolUse {
                 id,
@@ -245,10 +174,7 @@ fn first_string(v: &Value) -> Option<String> {
     }
 }
 
-/// 按 **char 边界**截断（超长补 `…`）。
-///
-/// **绝不允许** `&s[..n]` 这种字节切片 —— 多字节字符中间会 panic
-/// （旧 `ui/events.rs:131` 的中文退格 panic 是同一类错误的另一面）。
+/// 按 **char 边界**截断（超长补 `…`）；**绝不允许** `&s[..n]` 这种字节切片，多字节字符中间会 panic。
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
@@ -324,8 +250,6 @@ mod tests {
     }
 
     /// 护栏**不是**显示宽度：常见的多词 `bash` 命令必须原样保留（不截到 40）。
-    ///
-    /// **变异**：把 `SUMMARY_MAX_CHARS` 改回 40 ⇒ 本用例红。
     #[test]
     fn test_summarize_keeps_realistic_commands_intact() {
         let cmd = "cargo test -p ys-coding-agent --test e2e_skills -- --ignored --nocapture";
@@ -412,9 +336,6 @@ mod tests {
     }
 
     /// **N9 边界 ①**：`User` 消息只含 `ToolResult`（无 Text）时**不得**渲染成空用户行。
-    ///
-    /// 这种消息在真实会话里存在（工具结果作为一条 User 消息落盘）。变异：把
-    /// `Role::User` 分支的 `!text.trim().is_empty()` 门槛去掉 ⇒ 本用例红（多一条 `User("")`）。
     #[test]
     fn n9_tool_result_only_user_message_makes_no_empty_user_line() {
         let msgs = vec![
@@ -439,8 +360,6 @@ mod tests {
     }
 
     /// **N9 边界 ②**：`ToolUse` 无配对 `ToolResult`（被中断的会话）**不得**显示为成功。
-    ///
-    /// 变异：把第一遍里的 `success: false` 改回 `apply_event` 的默认 `true` ⇒ 本用例红。
     #[test]
     fn n9_unpaired_tool_use_is_not_rendered_as_success() {
         let msgs = vec![assistant_msg(vec![tool_use(
@@ -468,8 +387,7 @@ mod tests {
         }
     }
 
-    /// 有配对且 `is_error = true` ⇒ `success = false`、`result = Some(内容)`、`summary` 走
-    /// [`summarize_tool_args`]。
+    /// 有配对且 `is_error = true` ⇒ `success = false`、`result = Some(内容)`。
     #[test]
     fn n9_paired_tool_result_sets_success_and_result() {
         let msgs = vec![
@@ -493,12 +411,7 @@ mod tests {
         }
     }
 
-    /// **N10 跨路径逐行等价**：同一逻辑会话，live 走 `apply_event`、离线走 `replay_lines`，
-    /// 二者输出必须**逐行相等**（钉住「镜像」不漂移）。
-    ///
-    /// live 侧用**真实的本地提交路径** `begin_local_turn`（它会登记回显抑制），随后投出的
-    /// `UserMessage` 回声被正常抑制 —— 这正是生产里 User 行的产生方式，故两路径应无差异。
-    /// 回合摘要（`RunFinished` → `Summary`）不喂：它不持久化，回放本就不产出（设计 §7）。
+    /// **N10 跨路径逐行等价**：同一逻辑会话，live 走 `apply_event`、离线走 `replay_lines`，两者输出必须**逐行相等**。
     #[test]
     fn n10_replay_matches_live_apply_event_line_for_line() {
         let user = user_message("hello");
@@ -537,10 +450,7 @@ mod tests {
         );
     }
 
-    /// **P2-3**：钉住 `replay_lines` 的**已处理块集合**（当前 = `Text` + `ToolUse`）。
-    ///
-    /// `ContentBlock` 是 `#[non_exhaustive]`：将来加变体若不在本函数白名单里，就会**静默不
-    /// 渲染**（不报错、不告警）。本用例是「加变体时必须同步更新」的检查点 —— 块集合一变即红。
+    /// **P2-3**：钉住 `replay_lines` 的**已处理块集合**（当前 = `Text` + `ToolUse`）；块集合一变即红。
     #[test]
     fn p2_3_only_text_and_tool_use_produce_lines() {
         let msgs = vec![
@@ -574,16 +484,7 @@ mod tests {
         );
     }
 
-    /// **U4 白名单**：`replay_lines` 已处理的块集合 —— `Image` 尚未渲染 ⇒ 本用例**预期红**，
-    /// U9 实现 `[image: …]` 后转绿。
-    ///
-    /// 为什么需要它：`ContentBlock` 是 `#[non_exhaustive]`，而本函数的消费点全是通配臂
-    /// （assistant 侧的 `filter_map` 的 `_ => None`、`ToolUse` 扫描的 `if let`）⇒ 加变体**零编译错误**
-    /// 、静默不渲染。编译器不守护，只能把「我们已经决定怎么处理这些变体」钉成断言：
-    /// 本用例变红 = 提醒在此处更新块白名单（并同步 `crate::app::message_text`）。
-    ///
-    /// 断言只看**图片路径是否出现在回放结果里**，不看它落在哪个变体、带什么前缀 —— 那是
-    /// U9 的渲染选择，钉死它会让改文案也误红。
+    /// **U4 白名单**：`replay_lines` 已处理的块集合 —— `Image` 尚未渲染 ⇒ 本用例**预期红**，实现 `[image: …]` 后转绿。
     #[test]
     fn u4_replay_lines_must_render_image_block() {
         // assistant 路径：`replay_lines` 里按 `Text` 取块的 `filter_map`（`_ => None` 是静默丢弃点）。
@@ -623,15 +524,7 @@ mod tests {
         }
     }
 
-    /// **U9**：`Image` 在回放的**两条独立路径**上都渲染成图片标记 ——
-    /// assistant 侧走本函数的 `filter_map`，user 侧经 [`crate::app::message_text`]。
-    ///
-    /// U4 用例只断言「路径出现过」；本用例钉住**渲染出的整行形状**与两种档位形态
-    /// （`detail: Some` ⇒ 写档位，`None` ⇒ 不写），否则两条路径可以被画成不一样的样子
-    /// 而 U4 仍是绿的。
-    ///
-    /// **变异**：把 assistant 分支的 `ContentBlock::Image` 臂删回 `_ => None` ⇒ 第一行变回
-    /// `Assistant("看图")`，本用例红。
+    /// **U9**：`Image` 在回放的**两条独立路径**上都渲染成图片标记（assistant 侧 `filter_map`、user 侧 [`crate::app::message_text`]），且钉住整行形状与两种档位形态。
     #[test]
     fn u9_replay_renders_image_on_both_paths_with_and_without_detail() {
         let assistant = assistant_msg(vec![
@@ -653,14 +546,7 @@ mod tests {
         );
     }
 
-    /// **U9**：回放与 live 对含 `Image` 的会话**逐行相等**。
-    ///
-    /// live 侧的图片行不是事件推的（`apply_event` 只收文本增量），而是本地回显：
-    /// 用户提交带图消息时 [`crate::app::App::begin_local_turn`] 拿到的是 `message_text`
-    /// 的结果。故本用例直接拿 `message_text` 做参照 —— 与回放 user 分支同源。
-    ///
-    /// **变异**：让 `replay_lines` 的 user 分支自己拼图片标记（而不是调
-    /// `message_text`）⇒ 一旦两处文案漂移本用例红。
+    /// **U9**：回放与 live 对含 `Image` 的会话**逐行相等**（user 侧同源于 [`crate::app::message_text`]）。
     #[test]
     fn u9_replay_user_image_matches_local_echo_text() {
         let msg = user_msg(vec![image_with_detail(
@@ -675,10 +561,7 @@ mod tests {
         );
     }
 
-    /// 一行里的可读文本（**仅测试用**）：让「某段内容是否被渲染」的断言不绑定变体与前缀。
-    ///
-    /// 故意写成穷尽 `match`（不是通配臂）：`TranscriptLine` 加变体时本函数编译失败，
-    /// 提醒这里也要表态。
+    /// 一行里的可读文本（**仅测试用**）；故意写成穷尽 `match`，`TranscriptLine` 加变体时编译失败。
     fn line_text(line: &TranscriptLine) -> String {
         match line {
             TranscriptLine::User(s)
@@ -698,14 +581,7 @@ mod tests {
 
     // ---- 回放 ≠ 重演：已知形状分叉（P1-1） ----
 
-    /// **P1-1 分叉 ①**：`is_turning == false` 时到达的 `UserMessage`（回合刚落幕、事件还在
-    /// 信道里排队的那种收尾竞态）。
-    ///
-    /// live 侧渲染成 `System(text)`（`RunFinished` 已让 `finish_turn` 复位 `is_turning`），
-    /// 回放侧只有「role = User」这一事实 ⇒ 渲染成 `User(text)`。历史里没有 `is_turning`，
-    /// 回放**无法**复刻（有意不复刻，见函数文档与设计 §7）。本用例钉住该分叉。
-    ///
-    /// 注：这个分叉原先是「完工复核回合」的落点，复核已由 ADR-0041 撤除 ⇒ 现在只剩上述竞态。
+    /// **P1-1 分叉 ①**：`is_turning == false` 时到达的 `UserMessage`（回合刚落幕、事件还在信道里排队）：live 画 `System`、回放只能画 `User`。
     #[test]
     fn p1_1_idle_user_message_diverges_system_vs_user() {
         let review = user_message("审查一下上面的改动");
@@ -738,12 +614,7 @@ mod tests {
         );
     }
 
-    /// **P1-1 分叉 ②**：`/skill-name` 提交。
-    ///
-    /// live 侧本地回显**展开前原文**（`User("/myskill")`），随后到达的 `<skill …>` 信封回声被
-    /// `suppress_user_echo` 抑制；落盘的是 `expand_skill_invocation` 改写的信封 ⇒ 回放产出
-    /// `User(信封)`。**空闲提交**时 live 就已不同 —— 是**内容级**分叉，不只是 System 回退。
-    /// 本仓 agent loop 恒展开 skill，回放侧无从复刻原始输入。
+    /// **P1-1 分叉 ②**：`/skill-name` 提交 —— live 回显展开前原文，回放产出改写后的信封（是本仓 agent loop 恒展开 skill 的结果）。
     #[test]
     fn p1_1_skill_invocation_diverges_raw_vs_envelope() {
         let envelope = "<skill name=\"myskill\" location=\"/s/SKILL.md\">正文</skill>";
@@ -774,12 +645,7 @@ mod tests {
         );
     }
 
-    /// **P1-1 分叉 ③**（防御性）：**相邻两条 assistant 文本消息**。
-    ///
-    /// live 侧 `append_stream` 按「相邻同类合并」并成一条（`Assistant("ab")`），回放按消息
-    /// 边界各起一条（`Assistant("a")`、`Assistant("b")`）。**本仓 agent loop 不会产出相邻
-    /// assistant 消息** ⇒ 实际不可达；此条为防御性断言：将来若真出现相邻 assistant 消息、或
-    /// 任一侧的合并/分条规则变动，都会在此暴露。
+    /// **P1-1 分叉 ③**（防御性）：相邻两条 assistant 文本消息 live 合并、回放分条；本仓 agent loop 不会产出相邻 assistant 消息 ⇒ 实际不可达。
     #[test]
     fn p1_1_adjacent_assistant_text_diverges_merged_vs_split() {
         // live：两条连续文本增量合并成一条。
@@ -812,9 +678,6 @@ mod tests {
     }
 
     /// **回放路径：`Role::Harness` 画成一行 `System`，绝不是用户发言**。
-    ///
-    /// 变异：把 `Role::Harness` 并进 `Role::User` 分支（或其他非 `continue` 分支）⇒ 本用例红
-    /// （出现 `User(_)` 或行数不为 1）。
     #[test]
     fn replay_harness_message_makes_one_system_line() {
         let lines = replay_lines(&[Message {

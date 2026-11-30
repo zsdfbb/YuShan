@@ -1,56 +1,4 @@
-//! `MemoryStore` —— 磁盘是**真值**，内存只是它的镜像（设计 §4.5 / §4.8）。
-//!
-//! # 两层位置键（设计 §4.3）
-//!
-//! `roots[0]` = 项目级（`<cwd>/.yushan/memory`）、`roots[1]` = 用户级（`<home>/.yushan/memory`），
-//! 每层一个目录，里面放 [`MEMORY_FILE`]（真值）与 [`RETIRED_FILE`]（`retire` 归档）。
-//! 同 `id` ⇒ 项目级**整条替换**用户级（不字段合并），合并视图**按 `id` 升序**。
-//! [`MemoryStore::add`] 一律写项目级；`revise` / `retire` 改**可见的那一条**所在的层。
-//! `roots` 为空 ⇒ 纯内存（测试用），一个字节都不落盘。
-//!
-//! # 六道护栏都在写路径上（设计 §4.4 / §4.6）
-//!
-//! | # | 手段 | 落点 |
-//! |---|---|---|
-//! | 1 | 单条 ≤ [`MAX_TEXT_BYTES`] 且强制单行 | [`MemoryStore::apply`] 的 `normalize_text` + 长度检查 |
-//! | 2 | `add` 撞 id ⇒ [`MemoryReject::DuplicateId`]；`revise`/`retire` 未恰好命中一条 ⇒ `NotFound` / `Ambiguous` | `apply` + [`locate`] |
-//! | 3 | 合并后 ≤ [`MAX_ENTRIES`] **且**渲染块放得下这一条（4 KB） | [`over_capacity`] |
-//! | 4 | `source` 只存不渲 | 写盘走 [`render_disk_line`]，索引走 [`render::index_block_with_path`] |
-//! | 5 | 两层合并：同 id 项目级整条替换 | [`merged`] |
-//! | 6 | 落盘失败 ⇒ `Err`，**内存不动** | `apply` 里「先落盘、后提交」的顺序 |
-//!
-//! # 与 `TodoStore` 的三处**有意分歧**
-//!
-//! 1. **落盘失败返回 `Err`**，不静默吞。`TodoStore` 的落盘函数无返回值、且所有 IO 错误
-//!    静默丢弃 —— 那边**内存是本次进程的真值**，丢的只是一份清单。这边**磁盘是真值**，
-//!    静默吞 ⇒ 模型与用户都以为记住了，进程退出后这条记忆蒸发（设计 §4.8）。
-//! 2. **绝不换目标目录**。`TodoStore` 随会话切换（`/new` 换清单路径并清空），记忆**绝不**：
-//!    跨会话存活是它的全部意义，作用域键是 `open` 时定下的进程内常量。本类型刻意**没有**
-//!    任何「切换会话 / 清空」入口（`tests::there_is_no_retarget_and_content_survives_reopen`
-//!    把这条约定变成可测）。
-//! 3. **tmp 文件名含 `pid`**：`<stem>.<pid>.<进程内原子序号>.tmp`。只有序号没有 pid 时，
-//!    同目录的两个进程 / 并行测试会撞名并互相截断（`AGENTS.md` 的硬约定）。
-//!
-//! # 锁纪律：`inner` 只护镜像，`fs` 一律在它之外
-//!
-//! 写路径不能把 `fs` 放进 `inner` 锁（设计 §8 风险 5：那就是「锁内 IO」）。但「算完状态 →
-//! 落盘 → 提交」若完全没有互斥，第二个写入者会在两者之间提交，于是后 `rename` 的那份
-//! **覆盖掉前一个写入**（torn write，且丢的是被覆盖者的条目）。
-//!
-//! 所以写路径分两步持两把锁，**锁序恒为 `write_gate` → `inner`**：
-//!
-//! 1. 取 `write_gate`（整段独占，写入者之间串行）；
-//! 2. 持 `inner` **只克隆**镜像、立刻放锁；候选状态与 `fs` 都在锁外算/做；
-//! 3. `fs` 成功后重新持 `inner` 提交（此时镜像不可能已被改动 —— 唯一的变更来源是写入者，
-//!    而它们都被 `write_gate` 挡在 1 之外）。
-//!
-//! 不会死锁：两把锁都是**叶子锁** —— 持锁期间只做 `fs` 与内存运算，绝不回调本类型的任何
-//! 加锁方法，故无环。不会撕裂：镜像的每一次替换都是「整分量赋值」，且只在 `rename` 成功
-//! 之后进行；读路径（[`MemoryStore::snapshot`] / `index_block`）只持 `inner`，看到的是某个
-//! **提交完成**的整份状态。并发用例见 `tests::concurrent_adds_stay_consistent`。
-//!
-//! 跨进程并发写仍可能丢一次写入（最后一次 `rename` 胜）—— 这是设计 §8 风险 5 的**已知
-//! 局限**：不引锁文件，极端情况下丢一条记忆，而不是坏数据。
+//! `MemoryStore` —— 磁盘是真值，内存只是它的镜像。写路径持两把锁，锁序恒为 `write_gate` → `inner`：`fs` 不得在 `inner` 内做，但无互斥则后 `rename` 者会覆盖前一个写入。两把都是叶子锁，持锁期内不回调本类型加锁方法。
 
 use std::collections::HashSet;
 use std::fs;
@@ -229,9 +177,7 @@ impl Miss {
     }
 }
 
-/// 跨会话长期记忆的**唯一写入口**：内存镜像 + 两层合并 + 原子重写。
-///
-/// 生命周期由接线器持有（`Arc`）；`/new` / `/resume` **不**换目标目录（模块头分歧 2）。
+/// 跨会话长期记忆的唯一写入口：内存镜像 + 两层合并 + 原子重写；作用域键在 `open` 时固定。
 pub struct MemoryStore {
     inner: Mutex<Inner>,
     /// 写入串行化（模块头的「锁纪律」）。读路径不碰它。
@@ -250,10 +196,7 @@ struct Inner {
 }
 
 impl MemoryStore {
-    /// 打开两层；`roots` 为空 ⇒ 纯内存（不落盘）。
-    ///
-    /// 读失败 ⇒ 该层按空清单继续 + 一句提示（[`Self::take_degraded_hint`]），**绝不 panic**：
-    /// 记忆是辅助状态，为它挡住整个进程启动是拿主功能换副功能。
+    /// 打开两层；`roots` 为空 ⇒ 纯内存。读失败按空清单继续并留提示，**绝不 panic**。
     pub fn open(roots: &[PathBuf]) -> Arc<Self> {
         let roots: Vec<PathBuf> = roots.to_vec();
         let (project, user, notes) = read_roots(&roots);
@@ -273,12 +216,7 @@ impl MemoryStore {
         })
     }
 
-    /// 重设作用域根并按新根重读两层（`/resume` 换工作区时调，设计 §4.3）。
-    ///
-    /// 根与当前相同时直接返回：`build` 在启动期也会调它，恒重读会让哈希无谓抖动。
-    /// **纯内存 store（`roots` 为空）恒不重设** —— 它表示「不读不写盘」，
-    /// 变成读盘会让调用方（测试 harness、开关关的降级态）意外看到真实用户记忆。
-    /// 降级提示**累积**而不清空 —— 新根可能带来新诊断，旧提示尚未被取走。
+    /// 按新根重读两层；根未变则直接返回，纯内存 store 恒不重设（否则会意外读写真实用户记忆）。
     pub fn reopen(&self, roots: &[PathBuf]) {
         let _gate = self.gate();
         let unchanged = {
@@ -323,9 +261,7 @@ impl MemoryStore {
         )
     }
 
-    /// 当前内容哈希，供 `should_inject` 比较；空索引 ⇒ `0`。
-    ///
-    /// 取的是块**正文**（首行标记里那个数的同一份字节），因此与 `fnv1a:` 标记同源。
+    /// 当前内容哈希（取块正文，与首行 `fnv1a:` 标记同源）；空索引 ⇒ `0`。
     pub fn index_hash(&self) -> u64 {
         let block = self.index_block();
         match block_body(&block) {
@@ -359,10 +295,7 @@ impl MemoryStore {
         self.apply(Op::Revise { id, text, source })
     }
 
-    /// 退役：追加到同层 [`RETIRED_FILE`]，再从 [`MEMORY_FILE`] 移除。
-    ///
-    /// 归档那次写入**先做**（设计 §4.4）；主文件重写失败时归档里会多一行、而该条仍在册 ——
-    /// 宁可多一行历史，也不丢条目。
+    /// 退役：**先**追加到同层 [`RETIRED_FILE`]、再从 [`MEMORY_FILE`] 移除；宁可多一行历史，也不丢条目。
     pub fn retire(&self, id: &str, source: Option<&str>) -> Result<MemoryEntry, MemoryReject> {
         self.apply(Op::Retire { id, source })
     }
@@ -510,9 +443,7 @@ impl MemoryStore {
     }
 }
 
-/// 两层合并：先项目级、后用户级，同 `id` 只取先出现的那一条（整条替换）。
-///
-/// 层内重复 `id`（手写文件造成）取第一行；`revise` / `retire` 会把它判成 [`Miss::Ambiguous`]。
+/// 两层合并：同 `id` 取先出现的项目级那条（整条替换）；层内重复 `id` 取第一行，但 `revise`/`retire` 判 [`Miss::Ambiguous`]。
 fn merged(project: &[MemoryEntry], user: &[MemoryEntry]) -> Vec<MemoryEntry> {
     let mut seen: HashSet<&str> = HashSet::with_capacity(project.len() + user.len());
     let mut out: Vec<MemoryEntry> = Vec::with_capacity(project.len() + user.len());
@@ -525,9 +456,7 @@ fn merged(project: &[MemoryEntry], user: &[MemoryEntry]) -> Vec<MemoryEntry> {
     out
 }
 
-/// 定位唯一一条 `id`：项目级命中即定（它遮住用户级），否则看用户级。
-///
-/// 只在**同一层**出现多行时才算歧义 —— 跨层重复是正常遮蔽，不算歧义。
+/// 定位唯一一条 `id`：项目级命中即定；只在同一层出现多行时才算歧义（跨层重复是正常遮蔽）。
 fn locate(project: &[MemoryEntry], user: &[MemoryEntry], id: &str) -> Result<(Layer, usize), Miss> {
     let hits = |layer: &[MemoryEntry]| -> Vec<usize> {
         layer
@@ -552,10 +481,7 @@ fn locate(project: &[MemoryEntry], user: &[MemoryEntry], id: &str) -> Result<(La
     }
 }
 
-/// 护栏 3：合并后 ≤ [`MAX_ENTRIES`] **且**渲染块里还得容得下 `entry` 这一行（4 KB）。
-///
-/// 两条上界**同时生效、先到先拒**（设计 §4.6）。渲染本身是有界截断的，所以「块放不下」
-/// 的判据是「这一行会被收进省略行」—— 写路径不静默截断。
+/// 护栏 3：合并后 ≤ [`MAX_ENTRIES`] 且渲染块容得下这一行；两条上界先到先拒，写路径不静默截断。
 fn over_capacity(
     project: &[MemoryEntry],
     user: &[MemoryEntry],
@@ -583,10 +509,7 @@ fn render_file(entries: &[MemoryEntry]) -> String {
     out
 }
 
-/// 项目级的真值路径；纯内存时退成渲染层的默认路径（省略行仍要指个地方）。
-/// 按 `roots` 读两层，返回合并前镜像与诊断。
-///
-/// `open` 与 [`MemoryStore::reopen`] 共用 —— 两份合并/诊断逻辑会漂移。
+/// 项目级的真值路径（纯内存时退成渲染层默认路径）；`open` 与 [`MemoryStore::reopen`] 共用，避免两份逻辑漂移。
 fn read_roots(roots: &[PathBuf]) -> (Vec<MemoryEntry>, Vec<MemoryEntry>, Vec<String>) {
     let mut notes: Vec<String> = Vec::new();
     let project = read_layer(roots.first().map(PathBuf::as_path), &mut notes);
@@ -614,11 +537,7 @@ fn memory_path(roots: &[PathBuf]) -> String {
     }
 }
 
-/// 块正文：首行之后、**最后一个**闭合标签之前。
-///
-/// 正文（用户记的 `text`）允许逐字含 `</memory_index>` ⇒ 只能 `rfind`。结构闭合标签
-/// 恒在正文之后（`index_block_with_path` 渲成 `<body>\n</memory_index>\n<自验句>`），
-/// 所以最后一个匹配一定是结构闭合标签，`rfind` 不会漏掉任何正文。
+/// 块正文：首行之后、最后一个闭合标签之前；正文可能逐字含 `</memory_index>`，故只能 `rfind`。
 fn block_body(block: &str) -> Option<&str> {
     let start = block.find('\n')? + 1;
     let end = block.rfind("</memory_index>")?;
@@ -655,10 +574,7 @@ fn load(path: &Path) -> Result<Vec<MemoryEntry>, String> {
     Ok(raw.lines().filter_map(parse_line).collect())
 }
 
-/// 原子写：同目录唯一 tmp → `rename`。读者永远看不到半个文件。
-///
-/// 两个失败路径都 best-effort 清掉 tmp，且**不掩盖**原始错误（清不掉就留个 `.tmp`，
-/// 那比把真正的失败原因换成删文件的失败要好）。
+/// 原子写：同目录唯一 tmp → `rename`，读者永远看不到半个文件；失败时 best-effort 清 tmp 但不掩盖原始错误。
 fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -675,9 +591,7 @@ fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 归档**只追加**：一次 `O_APPEND` 写一行，不重写历史（用户能直接看、也不付全量重写的代价）。
-///
-/// 手工编辑过的归档可能没有结尾换行 —— 先补一个，否则新行会粘在上一条后面、下次读不出来。
+/// 归档**只追加**（一次 `O_APPEND` 写一行）；缺结尾换行时先补一个，否则新行会粘在上一条后面。
 fn append_archive(path: &Path, entry: &MemoryEntry) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -951,8 +865,7 @@ mod tests {
         store.add("kept", "跨会话存活", None).expect("写入");
         let before = store.snapshot();
 
-        // 「本类型无 retarget」的可测形式：源码里不存在这个函数名。加一个会清空镜像的
-        // 会话切换入口 ⇒ 本断言立刻红（设计 §6 的分歧 2：记忆绝不随会话换目标）。
+        // 可测形式：源码里不存在 `retarget` 函数名 —— 加一个会清空镜像的会话切换入口，本断言立刻红。
         let needle = concat!("fn retar", "get");
         assert!(
             !include_str!("store.rs").contains(needle),
@@ -1245,10 +1158,7 @@ mod tests {
         let _ = fs::remove_dir_all(&broken);
     }
 
-    /// 正文含闭合标签串 ⇒ `index_hash` 仍与块首行标记同源（否则每回合都重注索引）。
-    ///
-    /// 正文里的标签串会被 [`crate::entry::neutralize_tags`] 转义，但块里仍可能出现第二个
-    /// 闭合形态；`block_body` 用 `rfind` 取**最后一个**，它就是结构闭合标签。
+    /// 正文含闭合标签串时 `index_hash` 仍与首行标记同源（`block_body` 用 `rfind` 取结构闭合）。
     #[test]
     fn body_containing_closing_tag_keeps_hash_from_marker() {
         const TAG: &str = "</memory_index>";
@@ -1305,10 +1215,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 省略行里的路径指向**项目级**那份真值（纯内存时才退成渲染层的默认路径）。
-    ///
-    /// 省略行只能出现在**读路径**上：写路径一到 4 KB 就拒写（[`over_capacity`]），
-    /// 所以这里用手写的大文件构造。
+    /// 省略行路径指向项目级真值；用例用手写大文件构造（写路径一满 4 KB 就拒写）。
     #[test]
     fn omission_line_points_to_project_file() {
         let project = test_dir("omission_project");
@@ -1388,8 +1295,7 @@ mod tests {
             })
             .collect();
 
-        // 读者：每一次 `snapshot()` 都必须是某个**提交完成**的整份状态 —— 升序、无重复、
-        // 且是最终集合的子集（torn read 会给出「本来不存在」的 id 或半个状态）。
+        // 每次 `snapshot()` 都必须是某个提交完成的整份状态：升序、无重复、且是最终集合的子集。
         let reader = {
             let store = store.clone();
             std::thread::spawn(move || {

@@ -1,35 +1,4 @@
-//! **逐轮读数**：把事件流按「首 token 延迟 / 生成 / 工具」三段计时，落进 `yushan.log`。
-//!
-//! 存在的理由：一次运行的墙钟 ≈ 轮数 × 每轮模型耗时，而工具执行是毫秒项
-//! （见 `docs/arch/explore-speed/cost-model.md`）。在此之前这两个数都不可见 ——
-//! 唯一的回合级读数只有 `turn=` 行里的整数秒，工具那半完全没有。
-//!
-//! # 为什么在消费者侧、而不是在循环里
-//!
-//! 段的边界全部取自**既有事件**，故不需要在 `ys-loop` 里插桩、也不新增事件变体
-//! （也不改 `--json` 的对外契约）：
-//!
-//! ```text
-//! RoundStarted ──ttft──▶ 首个模型增量 ──gen──▶ 末个模型增量
-//!              └────────────tools────────────▶ 首/末个 ToolResult
-//! ```
-//!
-//! 代价是时间戳取**消费者收到事件的时刻**，含信道传输 —— 信道是同进程内的有界
-//! 队列，相对秒级的模型往返可忽略。
-//!
-//! # 两条入口
-//!
-//! TUI 走 `app_loop` 的事件泵，`-p` / `--json` 走 `main::consume_events`；两者都在
-//! 本模块的同一套口径下落行，故跨入口可比。
-//!
-//! # 口径
-//!
-//! - `ttft` = 收到 `RoundStarted` → 收到**首个可观测输出**（模型增量**或**首个 `ToolCall`，
-//!   取更早者）。正常情况下是「排队 + prefill」；若该轮**完全不流式**（只给工具调用），
-//!   它还含上生成时间 —— 见 `take_line` 的注释，这是为了让那类轮**不被记成 0**。
-//! - `gen` = 首个可观测输出 → 生成终点（末个增量与首个 `ToolCall` 取更晚者）。
-//! - `tools` = 首末 `ToolResult` 之间。无工具调用的轮记 0。
-//! - 三者之外的余额（组装请求、落盘、事件转发）不计入任何一段 ⇒ **三段之和 ≤ total**。
+//! 逐轮读数：把事件流按 `ttft`（排队 + prefill）/ `gen`（解码）/ `tools`（首末结果间）三段计时落进 `yushan.log`，段界全取自既有事件（不在 `ys-loop` 插桩、不改 `--json` 契约），三条入口同一套口径故跳入口可比，且**三段之和 ≤ total**。
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -57,11 +26,7 @@ pub(crate) struct RoundObservation {
     pub records: Vec<DebugRecord>,
 }
 
-/// 回合级累加：把每轮的读数与 usage 汇总成一行 `summary_line`。
-///
-/// 口径与逐轮行一致：耗时复用 `close_round` 里同一组 `span_ms`，不另立一套。
-/// `input_tokens` 逐次 `RoundUsage` 追加（有界于上报次数），中位数由
-/// [`RoundClock::summary_line`] 现算。
+/// 回合级累加：把每轮的读数与 usage 汇总成一行 `summary_line`（耗时复用 `close_round` 同一组 `span_ms`）。
 #[derive(Default, Clone, Debug)]
 pub(crate) struct TurnTotals {
     pub rounds: u32,
@@ -98,10 +63,7 @@ pub(crate) struct RoundClock {
     tool_calls: u32,
     /// 工具参数摘要档位；仅 `observe_debug` 读取。
     args_mode: ArgsMode,
-    /// 本轮**在飞**的调用：`id → (名字, 起点)`。
-    ///
-    /// 存在的理由：轮级的 `tools_ms` 是**首末之差**，它答不了"这一轮的 74 秒花在哪一个
-    /// 调用上" —— 实测出现过一轮里单个 `bash` 吃掉 73.7 秒，而命令本身平平无奇。
+    /// 本轮在飞的调用：`id → (名字, 起点)`；轮级 `tools_ms` 是首末之差，答不了耗时花在哪一个调用上。
     in_flight: HashMap<ToolCallId, (String, Instant)>,
     /// 本轮**已完成**调用的耗时，按完成顺序（与 `in_flight` 一起在轮末清空）。
     calls: Vec<(String, u128)>,
@@ -139,22 +101,12 @@ impl RoundClock {
         }
     }
 
-    /// 观察一条事件，返回**刚被它关闭的那一轮**的可观测行（没有则空）。
-    ///
-    /// 至多两条：轮摘要行；若该轮有工具调用，再跟一条**逐调用**耗时行
-    /// （`tools round=N name:ms name:ms …`）。
-    ///
-    /// **签名与输出是既有契约**：文本行逐字节不变，也不产生任何 debug 记录。
+    /// 观察一条事件，返回刚被它关闭的那一轮的可观测行：轮摘要行，有工具调用时再跟一条逐调用耗时行；**签名与输出是既有契约**（逐字节不变）。
     pub(crate) fn observe(&mut self, env: &Envelope, now: Instant) -> Vec<String> {
         self.observe_inner(env, now, false).lines
     }
 
-    /// [`RoundClock::observe`] 的 debug 版本：文本行完全相同，另返回结构化记录。
-    ///
-    /// 每个事件只能走其中一条路径（共享同一套状态机）；关轮时文本行与
-    /// `round_end` 记录在同一次状态迁移里产出，二者因此不可能漂移。
-    ///
-    /// 关闭 debug 的生产路径走 [`RoundClock::observe`]。
+    /// [`RoundClock::observe`] 的 debug 版本：文本行完全相同，另返回结构化记录；关轮时文本行与 `round_end` 在同一次状态迁移里产出，故二者不可能漂移。
     pub(crate) fn observe_debug(&mut self, env: &Envelope, now: Instant) -> RoundObservation {
         self.observe_inner(env, now, true)
     }
@@ -203,8 +155,7 @@ impl RoundClock {
                     fields.insert("gen_ai.tool.name".to_string(), json!(call.name));
                     fields.insert("gen_ai.tool.call.id".to_string(), json!(call.id.0));
                     fields.insert("gen_ai.tool.call.arguments".to_string(), summary.arguments);
-                    // 命令串指纹（非命令类工具为 `null`）：「重复命令数」的唯一落点；
-                    // 只落指纹、不落正文。
+                    // 命令串指纹（非命令类工具为 `null`）：「重复命令数」的唯一落点，不落正文。
                     fields.insert("command_fp".to_string(), json!(summary.command_fp));
                     fields.insert(
                         "args_original_bytes".to_string(),
@@ -262,8 +213,7 @@ impl RoundClock {
                 usage,
             } => {
                 self.totals.input_tokens.push(usage.input_tokens);
-                // 缓存分母只算**上报过读数**的轮：`cache_split` 为 `None` 表示 provider
-                // 没给缓存明细，不能把整段 input 当成未命中。
+                // 缓存分母只算上报过读数的轮：`cache_split` 为 `None` 表示 provider 没给明细，不能把整段 input 当成未命中。
                 if let Some((hit, miss)) = usage.cache_split() {
                     self.totals.cache_hit += hit as u64;
                     self.totals.cache_miss += miss as u64;
@@ -303,13 +253,7 @@ impl RoundClock {
                             None => Value::Null,
                         },
                     );
-                    // **代理判据**：非 Option 的计数栏没有独立的「在不在」信号，只能按
-                    // 「input/output 是否有读数」推断是否上报，故 `false` **不能**被读作
-                    // 「确定没上报」。以下情况都会误判成 `false`：
-                    // - 真实上报 `input = 0 && output = 0`（如空响应）；
-                    // - provider 只填 `total_tokens`。
-                    // 要判定「确实没上报」，需与 provider 的原始响应对照；
-                    // 缓存读数有独立信号（`prompt_cache_hit_tokens` 的 `Option`）。
+                    // **代理判据**：非 Option 的计数栏只能按「input/output 是否有读数」推断是否上报，故 `false` 不等于「确定没上报」（空响应、只填 `total_tokens` 都会误判）；缓存读数有独立信号。
                     fields.insert(
                         "usage_reported".to_string(),
                         json!(usage.input_tokens > 0 || usage.output_tokens > 0),
@@ -340,14 +284,7 @@ impl RoundClock {
         self.close_round(false).lines
     }
 
-    /// 回合级读数的**数字字段**：定形、整数、顺序固定，供 `run_reading` 记录与
-    /// [`RoundClock::summary_line`] **共用**。
-    ///
-    /// `tpr_x100` 是「每轮工具调用数 ×100」（整数百分比口径）；`input_med` 取
-    /// `input_tokens` 的中位数，偶数个时取中间两个的**较小者**（保持整数、可预测）。
-    ///
-    /// `cache_pct` 不在本表里 —— 它可能是 `n/a`，不是数字；文本出口仍由
-    /// [`RoundClock::summary_line`] 在同一处追加。
+    /// 回合级读数的数字字段：定形、整数、顺序固定，供 `run_reading` 与 [`RoundClock::summary_line`] **共用**。
     pub(crate) fn summary_fields(&self, turn: u32) -> Vec<(&'static str, u128)> {
         let totals = &self.totals;
         let tpr_x100 = if totals.rounds == 0 {
@@ -377,11 +314,7 @@ impl RoundClock {
         ]
     }
 
-    /// 回合级读数：定形、整数、grep 友好，**不含浮点**。
-    ///
-    /// 数字字段全部来自 [`RoundClock::summary_fields`]（同源，避免文本与记录两套口径）；
-    /// `cache_pct` 的分母只含上报过缓存读数的轮；没有读数或分母为 0 时写 `n/a`
-    /// （不伪装成 0% 命中）。
+    /// 回合级读数：定形、整数、grep 友好、**不含浮点**；数字字段与 [`RoundClock::summary_fields`] 同源，分母为 0 或缺读数时 `cache_pct` 写 `n/a`（不伪装成 0%）。
     pub(crate) fn summary_line(&self, turn: u32) -> String {
         let mut line = String::new();
         for (key, value) in self.summary_fields(turn) {
@@ -402,22 +335,12 @@ impl RoundClock {
         }
     }
 
-    /// 关闭当前轮：文本行与 `round_end` 记录来自同一次状态迁移。
-    ///
-    /// `with_records = false` 时跳过摘要与记录构造（关闭 debug 的路径）。
+    /// 关闭当前轮（`with_records = false` 时跳过摘要与记录构造）：文本行与 `round_end` 记录来自同一次状态迁移。
     fn close_round(&mut self, with_records: bool) -> RoundObservation {
         let Some(round) = self.round.take() else {
             return RoundObservation::default();
         };
-        // **首个可观测输出**：优先取模型增量，没有才取首个 `ToolCall`。
-        //
-        // 为什么用 `or` 而不是取更早者：**增量必然先于 `ToolCall` 到达** —— 增量在流式
-        // 期间发，`ToolCall` 在响应收完之后才发。所以两者都在时增量一定更早，取更早者
-        // 是个永远走不到的分支。
-        //
-        // 而这个 `or` 是承重的：模型可能**一个字符都不流式**、直接给工具调用（实测出现过），
-        // 只看增量会把整轮的等待记成 `ttft=0 gen=0`（时间只在 `total` 里露一下），
-        // 平均下来系统性拉低 `ttft` —— 并据此得出「缓存生效」这类错误结论。
+        // **首个可观测输出**：增量必然先于 `ToolCall`（前者在流式期间发、后者在响应收完才发），故用 `or` 而非取更早者；但该退化分支承重 —— 完全不流式的轮只看增量会记成 `ttft=0 gen=0`，系统性拉低均值。
         let first_out = self.first_token.or(self.first_tool);
         // 生成终点：末个模型增量与首个 `ToolCall` 取较晚者（正常是后者更晚）。
         let model_end = match (self.last_model, self.first_tool) {
@@ -450,8 +373,7 @@ impl RoundClock {
 
         let mut records = Vec::new();
         if with_records {
-            // 首增量相对轮起点；该轮没有对应增量 ⇒ `null`（不是 0 —— 0 会伪装成
-            // 「第 0 毫秒就开始了」）。段长则是真实的观测值，无增量时确为 0。
+            // 无对应增量 ⇒ `null` 而非 0（0 会伪装成「第 0 毫秒就开始了」）；段长则是真实观测值。
             let first_ms = |at: Option<Instant>| {
                 self.started.and_then(|started| {
                     at.map(|instant| instant.saturating_duration_since(started).as_millis() as u64)
@@ -523,20 +445,12 @@ impl RoundClock {
     }
 }
 
-/// 本回合的 prompt 缓存读数 `(命中, 未命中)`；**读不到**时为 `None`。
-///
-/// 两种「没有」都要归为 `None`，否则会把排查引到错的方向：
-/// - **失败回合**压根拿不到 `RunResult`。
-/// - **provider 不上报**缓存明细（`prompt_cache_hit_tokens` 为 `None`）。
-///   一律记「没有读数」，而不是伪造成「缓存 0% 命中」。
+/// 本回合的 prompt 缓存读数 `(命中, 未命中)`：失败回合拿不到 `RunResult`、provider 不上报缓存明细，两种「没有」都归为 `None`（绝不伪造成 0% 命中）。
 pub(crate) fn turn_cache(outcome: &Result<RunResult, LoopError>) -> Option<(u32, u32)> {
     outcome.as_ref().ok()?.cache_reading
 }
 
-/// 回合边界日志行 —— 两条入口**同格式**，便于跨入口 grep 比对。
-///
-/// 时间一律取**整数秒**（便于 grep）；`budget_remaining` 由调用方用
-/// `saturating_duration_since` 算好，绝不出现负数。
+/// 回合边界日志行：两条入口**同格式**（便于跨入口 grep 比对），时间一律整数秒，`budget_remaining` 绝不出现负数。
 pub(crate) fn turn_line(
     turn: u32,
     rounds: u32,
@@ -620,9 +534,7 @@ mod tests {
         }
     }
 
-    /// 造一份缓存读数：`hit` 命中 + `miss` 未命中 = `input_tokens` 总量。
-    ///
-    /// `miss` 不存储 —— 它由 `input − hit` 推导；本助手就是按这条恒等式构造的。
+    /// 造一份缓存读数：`hit` 命中 + `miss` 未命中 = `input_tokens` 总量（`miss` 不存储，由 `input − hit` 推导）。
     fn usage(hit: u32, miss: u32) -> Usage {
         Usage {
             input_tokens: hit + miss,
@@ -646,11 +558,7 @@ mod tests {
         })
     }
 
-    /// 三段口径：`ttft`（排队 + prefill）/ `gen`（解码）/ `tools`。
-    ///
-    /// 变异：① `ttft` 的起点从 `started` 改成 `first_token` ⇒ 恒为 0；
-    /// ② `model_end` 的 `a.max(b)` 退化成 `a` ⇒ 有工具调用的轮 `gen` 短一截；
-    /// ③ `tools` 的起点从 `first_tool` 改成 `last_tool` ⇒ 恒为 0。
+    /// 锁住三段口径：`ttft`（排队 + prefill）/ `gen`（解码）/ `tools`（首末结果间）。
     #[test]
     fn round_clock_splits_ttft_gen_and_tools() {
         let t0 = Instant::now();
@@ -664,8 +572,7 @@ mod tests {
         );
         clock.observe(&env_of(text_delta()), t0 + 100 * MS);
         clock.observe(&env_of(text_delta()), t0 + 300 * MS);
-        // `ToolCall` **刻意晚于**末个增量 —— 两者取较晚者才是「解码结束」，
-        // 同刻会让 `max` 的退化不可观测。
+        // `ToolCall` 刻意晚于末个增量：两者取较晚者才是「解码结束」。
         clock.observe(&env_of(tool_call()), t0 + 320 * MS);
         clock.observe(&env_of(tool_result()), t0 + 370 * MS);
 
@@ -681,9 +588,7 @@ mod tests {
         );
     }
 
-    /// 无工具调用的轮：`tools_ms` 记 0，`total` 以模型结束为准。
-    ///
-    /// 变异：把 `total` 的终点从 `last_tool.or(model_end)` 改成 `last_tool` ⇒ 本例变 0。
+    /// 锁住无工具调用的轮：`tools_ms` 记 0、`total` 以模型结束为准。
     #[test]
     fn round_clock_records_zero_tools_when_no_tool_calls() {
         let t0 = Instant::now();
@@ -708,14 +613,7 @@ mod tests {
         );
     }
 
-    /// **完全不流式的轮**（模型一个字符都不吐、直接给工具调用）必须仍被计时。
-    ///
-    /// 实测出现过这种轮（`daily/1` 的 round=3）：若只看增量，它会记成 `ttft=0 gen=0`，
-    /// 整轮 1.8 秒只在 `total` 里露一下 —— 平均下来会**系统性拉低 ttft**，并据此得出
-    /// 「缓存生效」这类错误结论。
-    ///
-    /// 变异：把 `ttft` 的终点从 `first_out` 改回只用 `first_token` ⇒ 本条 `ttft_ms` 变 0
-    /// （已实际注入验证）。
+    /// 锁住完全不流式的轮（一个字符不吐、直接给工具调用）仍被计时：只看增量会记成 `ttft=0 gen=0`，系统性拉低均值。
     #[test]
     fn round_clock_times_a_round_with_no_streamed_deltas() {
         let t0 = Instant::now();
@@ -740,13 +638,7 @@ mod tests {
         );
     }
 
-    /// **逐调用耗时**：轮级 `tools_ms` 是首末之差，答不了「这轮的 N 秒花在哪一个调用上」。
-    ///
-    /// 实测出现过一轮里**单个 `bash` 吃掉 73.7 秒**（而命令本身平平无奇），
-    /// 只凭轮级数字无法定位 ⇒ 需要每个调用自己的耗时。
-    ///
-    /// 变异：把 `ToolResult` 分支里的 `self.calls.push(...)` 删掉 ⇒ 只落一条行，第一条断言变红
-    /// （已实际注入验证）。
+    /// 锁住逐调用耗时（轮级 `tools_ms` 是首末之差，答不了耗时花在哪一个调用上）。
     #[test]
     fn round_clock_reports_per_call_durations() {
         let t0 = Instant::now();
@@ -778,10 +670,7 @@ mod tests {
         );
     }
 
-    /// 没有开轮时落不出行 —— 终局事件的 `take_line` 必须是 `None` 而不是空串。
-    ///
-    /// 变异：把 `take_line` 的 `self.round.take()?` 改成 `unwrap_or(0)` ⇒ 本例变红
-    /// （会凭空写出 `round=0` 的一行）。
+    /// 锁住「没有开轮就落不出行」：终局事件的 `take_line` 必须是 `None` 而非空串（否则凭空写出 `round=0`）。
     #[test]
     fn round_clock_silent_without_an_open_round() {
         let mut clock = RoundClock::default();
@@ -797,12 +686,7 @@ mod tests {
         );
     }
 
-    /// 缓存读数：**未上报**（`prompt_cache_hit_tokens: None`）⇒ `None`，
-    /// 不能被当成「缓存 0% 命中」—— 那会把排查引到错的方向；
-    /// 而**显式报 0** 必须仍是 `Some((0, input))`。
-    ///
-    /// 变异：① 把 `cache_split()` 改成 `unwrap_or((0, input))` 兜底 ⇒ 第二条断言变红；
-    /// ② 把 `as_ref().ok()?` 改成 `Some(...)` 兜底 ⇒ 第四条断言变红。
+    /// 锁住缓存三态：未上报（`prompt_cache_hit_tokens: None`）⇒ `None`，显式报 0 仍为 `Some((0, input))`。
     #[test]
     fn turn_cache_separates_unreported_from_zero_hit() {
         assert_eq!(
@@ -844,10 +728,7 @@ mod tests {
         );
     }
 
-    /// 回合行恒为定形：五个计数键 + 两个缓存键，缺用量时用 `-` 而不是省略。
-    ///
-    /// 变异：把 `None` 分支的 `"-"` 改成 `"0"` ⇒ 前两条断言变红，且「没有用量来源」
-    /// 会伪装成「缓存全没命中」。
+    /// 锁住回合行定形：五个计数键 + 两个缓存键，缺用量时用 `-` 而非省略（否则伪装成缓存全没命中）。
     #[test]
     fn turn_line_keeps_a_fixed_shape() {
         let line = turn_line(
@@ -873,11 +754,7 @@ mod tests {
 
     // ---- debug 富化：文本行契约不变 + 段/工具/usage 记录 ----
 
-    /// `observe` 与 `observe_debug` 必须共享同一套状态机：同一事件序列下
-    /// `lines` **逐字节一致**（既有 `yushan.log` 格式不变）。
-    ///
-    /// 变异：在任一路径多算/漏算一个时刻（例如只在 debug 分支里更新
-    /// `first_text`）⇒ 末行断言变红。
+    /// 锁住 `observe` 与 `observe_debug` 共享同一套状态机：同一事件序列下 `lines` 逐字节一致。
     #[test]
     fn observe_and_observe_debug_emit_identical_lines() {
         let t0 = Instant::now();
@@ -926,11 +803,7 @@ mod tests {
         );
     }
 
-    /// thinking / text 分段：首时刻相对轮起点，段长 = 同类末增量 − 首增量；
-    /// 计数只出现在 `round_end`，**没有任何逐增量记录**。
-    ///
-    /// 变异：① 交换 `first_thinking` / `first_text` 的更新 ⇒ 首时刻断言变红；
-    /// ② 把 `thinking_span_ms` 改成 `last_thinking - started` ⇒ 段长断言变红。
+    /// 锁住 thinking / text 分段：首时刻相对轮起点、段长 = 同类末增量 − 首增量，且**没有逐增量记录**。
     #[test]
     fn round_end_splits_thinking_and_text_segments() {
         let t0 = Instant::now();
@@ -967,11 +840,7 @@ mod tests {
         assert_eq!(fields["tool_calls"], json!(1));
     }
 
-    /// 零增量记录：喂 10,000 条思考/正文增量，`records` 里只允许出现段记录，
-    /// **不得有任何以 `thinking` / `text` / `delta` 命名的逐增量记录**。
-    ///
-    /// 变异：给 `ModelTextDelta` 分支加一条记录 ⇒ 本用例的 `evs` 断言与
-    /// 逐事件 `records.is_empty()` 断言同时变红。
+    /// 锁住零增量记录：喂 10,000 条增量，`records` 里只允许出现段记录（不得有以 `thinking` / `text` / `delta` 命名的逐增量记录）。
     #[test]
     fn model_deltas_only_count_and_produce_no_records() {
         const PAIRS: u32 = 5_000;
@@ -1004,10 +873,7 @@ mod tests {
         assert_eq!(end.fields["text_deltas"], json!(PAIRS));
     }
 
-    /// `round_usage`：`reasoning_tokens` 的「上报了 0」与「没上报」必须可区分 ——
-    /// `Some(7)` ⇒ 值 7 + `reported=true`；`None` ⇒ JSON `null` + `reported=false`。
-    ///
-    /// 变异：把 `None` 分支写成 `json!(0)` ⇒ 第二组断言变红（0 会伪装成真 0）。
+    /// 锁住 `reasoning_tokens` 的「上报了 0」与「没上报」可区分：`Some(7)` ⇒ 值 7 + `reported=true`，`None` ⇒ `null` + `reported=false`。
     #[test]
     fn round_usage_distinguishes_reasoning_tokens_none_from_zero() {
         let t0 = Instant::now();
@@ -1073,12 +939,7 @@ mod tests {
         assert_eq!(record.fields["reasoning_tokens_reported"], json!(false));
     }
 
-    /// `tool_call` 走 `summarize_tool_args`（`write` 正文零字节），`tool_result`
-    /// 只记尺寸与时长、**不记内容**；两者都带 `round` / `tool_call_id` 外键。
-    ///
-    /// 变异：① 跳过摘要直接写 `call.arguments` ⇒ `SECRET_BODY` 断言变红；
-    /// ② 删掉 `in_flight` 的逐调用耗时 ⇒ `duration_ms` 变 `null`；
-    /// ③ 把结果内容写进字段 ⇒ 内容泄漏断言变红。
+    /// 锁住 `tool_call` 走 `summarize_tool_args`（`write` 正文零字节）、`tool_result` 只记尺寸与时长不记内容，且都带 `round` / `tool_call_id` 外键。
     #[test]
     fn tool_records_summarize_args_and_only_sizes_for_results() {
         let t0 = Instant::now();
@@ -1146,10 +1007,7 @@ mod tests {
         );
     }
 
-    /// `usage_reported` 是**代理判据**：input/output 无读数时记 `false`，但这**不等于**
-    /// provider 确定没上报 —— 空响应、只填 `total_tokens`、只填缓存计数都会落到这里。
-    ///
-    /// 变异：把 `usage_reported` 改成恒 `true` ⇒ 本例全 0 与「只有缓存读数」两条断言变红。
+    /// 锁住 `usage_reported` 是**代理判据**：无读数时记 `false`，但这不等于 provider 确定没上报。
     #[test]
     fn round_usage_all_zero_is_marked_unreported_by_proxy() {
         let t0 = Instant::now();
@@ -1191,10 +1049,7 @@ mod tests {
         );
     }
 
-    /// **无增量轮**：`first_thinking_ms` / `first_text_ms` 必须是 `null`，**不是 0**
-    /// （0 会伪装成「第 0 毫秒就开始了」）。
-    ///
-    /// 变异：把 `first_ms` 的缺失分支改成 `unwrap_or(0)` ⇒ 本例 `null` / `!= 0` 断言变红。
+    /// 锁住无增量轮的 `first_thinking_ms` / `first_text_ms` 是 `null` 而非 0。
     #[test]
     fn round_end_marks_missing_first_deltas_as_null() {
         let t0 = Instant::now();
@@ -1217,10 +1072,7 @@ mod tests {
         assert_ne!(end.fields["first_text_ms"], json!(0));
     }
 
-    /// `RoundClock::new` 必须把 `args_mode` 透传下去：`None` 档把工具参数投影成空对象，
-    /// 与 `Default` 的 `Head` 档（保留 `path` 等）可区分。
-    ///
-    /// 变异：`new` 忽略入参、恒用 `ArgsMode::Head` ⇒ `None` 档的 `arguments == {}` 断言变红。
+    /// 锁住 `args_mode` 透传：`None` 档把工具参数投影成空对象，与 `Default` 的 `Head` 档可区分。
     #[test]
     fn new_honors_args_mode() {
         fn read_call() -> AgentEvent {
@@ -1256,10 +1108,7 @@ mod tests {
         assert_eq!(fields["args_truncated"], json!(true));
     }
 
-    /// `tool_call` 记录带 `command_fp`：命令类工具给数字，非命令类工具给 `null`；
-    /// 记录里**只有指纹、没有命令正文**。
-    ///
-    /// 变异：把 `command_fp` 改成落**命令正文** ⇒ 「正文不得进记录」断言变红。
+    /// 锁住 `command_fp`：命令类工具给数字、非命令类给 `null`，且记录里只有指纹没有命令正文。
     #[test]
     fn tool_call_record_carries_fingerprint_not_command_body() {
         let long = format!("cargo test {}", "x".repeat(400));
@@ -1293,13 +1142,7 @@ mod tests {
         );
     }
 
-    /// 合成一轮：2 次**相同**命令 + 1 次**等长异串**命令 + 1 次慢调用（6 s）。
-    ///
-    /// 四项指标都要能从 debug 记录**离线**读出：重复命令数 / 真命令耗时分布 /
-    /// 按工具名分桶的耗时 / 工具阻塞占比。
-    ///
-    /// 变异：把 `command_fp` 换成 `args_original_bytes` ⇒ 「三条不同命令 ⇒ 三个指纹」
-    /// 断言变红（等长异串的参数字节数相同 ⇒ 只剩两个指纹，重复数也会跟着错）。
+    /// 合成一轮（2 次相同命令 + 1 次等长异串命令 + 1 次慢调用），四项指标都必须能从 debug 记录**离线**读出。
     #[test]
     fn debug_records_expose_repeat_count_and_duration_buckets() {
         const COMMAND_A: &str = "cargo test --workspace"; // 21 B
@@ -1357,8 +1200,7 @@ mod tests {
             .collect();
         assert_eq!(slow, vec![6000], "只有那条慢调用超过 5 s");
 
-        // 指标三 · 按工具名分桶的耗时：`tool_call` 的名字 + `tool_call_id`
-        // 与 `tool_result` 的 `tool_call_id` + `duration_ms` 离线关联。
+        // 指标三 · 按工具名分桶的耗时：靠 `tool_call_id` 离线关联 `tool_call` 与 `tool_result`。
         let mut buckets: HashMap<String, u64> = HashMap::new();
         for call in &calls {
             let id = call
@@ -1382,8 +1224,7 @@ mod tests {
             "四条调用全经 bash ⇒ 单桶合计 6300 ms"
         );
 
-        // 指标四 · 工具阻塞占比：`round_end.tools_ms` / 回合墙钟
-        // （整回合的分母在日志里是 `turn_end.elapsed_ms`；此处以本轮墙钟为分母）。
+        // 指标四 · 工具阻塞占比：`round_end.tools_ms` / 本轮回合墙钟（整回合分母是 `turn_end.elapsed_ms`）。
         let end = records
             .iter()
             .find(|record| record.ev == "round_end")
@@ -1415,10 +1256,7 @@ mod tests {
         }
     }
 
-    /// 两轮事件后：轮数、工具调用数、三段耗时都按 `close_round` 的同一口径累加。
-    ///
-    /// 变异：① `close_round` 不累加 `tool_calls` ⇒ 第二条断言变红；
-    /// ② 累加时用 `span_ms(started, ...)` 另起口径 ⇒ 耗时断言变红。
+    /// 锁住两轮相加：轮数、工具调用数、三段耗时均按 `close_round` 的同一口径累加。
     #[test]
     fn round_clock_accumulates_turn_totals_across_rounds() {
         let t0 = Instant::now();
@@ -1454,9 +1292,7 @@ mod tests {
         assert_eq!(clock.totals.input_tokens, vec![100, 200]);
     }
 
-    /// `summary_line` 逐字定形：十个键固定顺序，值全为整数或 `n/a`。
-    ///
-    /// 变异：把任一字段改成浮点 / 改键名 / 改顺序 ⇒ 本条变红。
+    /// 锁住 `summary_line` 逐字定形：十个键固定顺序，值全为整数或 `n/a`。
     #[test]
     fn summary_line_has_a_fixed_integer_shape() {
         let t0 = Instant::now();
@@ -1520,10 +1356,7 @@ mod tests {
         }
     }
 
-    /// 缓存分母只算**上报过 usage 的轮**：3 条里 1 条 `None`，分母只含另两条。
-    ///
-    /// 变异：把未上报轮也算进分母（例如用 `input_tokens` 兜底）⇒ `cache_pct` 从
-    /// 65 变成 18，断言变红。
+    /// 锁住缓存分母只算上报过 usage 的轮（拿 `input_tokens` 兜底会把 65% 算成 18%）。
     #[test]
     fn summary_line_cache_denominator_only_counts_reported_rounds() {
         let mut clock = RoundClock::default();
@@ -1541,9 +1374,7 @@ mod tests {
         );
     }
 
-    /// 全部未上报 ⇒ `cache_pct=n/a`，绝不伪装成 0%。
-    ///
-    /// 变异：把 `cache_reported == false` 的分支写成 `0` ⇒ 本条变红。
+    /// 锁住全部未上报 ⇒ `cache_pct=n/a`，绝不伪装成 0%。
     #[test]
     fn summary_line_cache_pct_is_na_when_nothing_reported() {
         let mut clock = RoundClock::default();
@@ -1556,9 +1387,7 @@ mod tests {
         assert!(!line.contains("cache_pct=0"), "{line}");
     }
 
-    /// 零轮：`tpr_x100=0` 且不 panic（不得做除零）。
-    ///
-    /// 变异：去掉 `rounds == 0` 分支 ⇒ 直接除零 panic。
+    /// 锁住零轮不 panic（不得除零）：`tpr_x100=0`。
     #[test]
     fn summary_line_zero_rounds_does_not_panic() {
         let clock = RoundClock::default();
@@ -1570,9 +1399,7 @@ mod tests {
         );
     }
 
-    /// 中位数：奇数个取正中，偶数个取中间两个的**较小者**。
-    ///
-    /// 变异：偶数个改取较大者 ⇒ `input_med=10` 变 20，断言变红。
+    /// 锁住中位数口径：奇数个取正中，偶数个取中间两个的**较小者**。
     #[test]
     fn summary_line_input_median_odd_and_even() {
         let mut odd = RoundClock::default();

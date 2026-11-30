@@ -4,12 +4,7 @@ use ys_component::RunLimits;
 use ys_loop::{AgentLoop, BasicLoop};
 use ys_tool::{ApprovalHandler, Tool, ToolRegistry};
 
-/// Agent 的静态组合器。
-///
-/// **ADR-0010**：会话、事件出口与模型**不再**是 agent 的组成——它们归接线器，
-/// 运行时经 [`AgentPorts`](crate::AgentPorts) 传入。故 builder 不含
-/// `.session()` / `.events()` / `.model()`；轮边界控制源亦经端口传入，
-/// 故也不含 `.cancel_token()`（`CancelToken` 已废，由 `Boundary::Abort` 取代）。
+/// Agent 的静态组合器；会话、事件出口、模型与边界控制源均由调用方经端口传入。
 pub struct AgentBuilder {
     tools: Vec<Box<dyn Tool>>,
     loop_impl: Option<Box<dyn AgentLoop>>,
@@ -38,11 +33,7 @@ impl AgentBuilder {
         self
     }
 
-    /// 批量追加工具（**按传入顺序**注册，即 `specs()` / 将来 prompt 清单的顺序）。
-    ///
-    /// 与 [`Self::tool`] 同义，只是省去逐条链式；装配方（如 coding-agent 的
-    /// `toolset`）通常一次性建好有序工具表再来这里挂上。重复名称仍在
-    /// `build()` 时由 `ToolRegistry` 报错，不在此处提前校验。
+    /// 批量追加工具，按传入顺序注册；重名由 `build()` 时的 `ToolRegistry` 报错。
     pub fn tools(mut self, tools: Vec<Box<dyn Tool>>) -> Self {
         self.tools.extend(tools);
         self

@@ -1,28 +1,4 @@
-//! `--debug` 结构化执行日志的端到端验收（exec-plan Task 17）。
-//!
-//! 被测对象是**真实二进制**（`CARGO_BIN_EXE_ys-coding-agent`），对接一个
-//! 回环地址上的极简 OpenAI 兼容 SSE 服务（`std::net::TcpListener`，不引依赖）。
-//!
-//! 覆盖的验收项：
-//!
-//! - **T1**：关闭 debug ⇒ 目标目录零 `debug-*.jsonl`；既有 `yushan.log` 的诊断内容
-//!   与打开 debug 时**逐行相同**（时间数字归一化后比较 —— 逐轮耗时本身不确定，
-//!   逐字节比较只在无逐轮行的单元路径成立，见 `main.rs`
-//!   `debug_off_writes_no_file_and_leaves_existing_log_byte_identical`）。
-//! - **T2**：`--json` 下 `RoundUsage` 是**加法**事件；过滤掉这些行后与基线二进制
-//!   生成的 golden 逐字节相同。基线 golden 由 `write_baseline_golden` 生成。
-//! - **T5（P0 部分）**：`flush` 后 debug 文件以完整 JSON 行结尾，最后一行为 `run_end`。
-//! - **T7**：强制压缩的运行里 `purpose=turn` 与 `purpose=compaction` 同时出现。
-//! - **T3/T4** 的结构性断言（`seq` 连号、`t_ms - dt_ms` 恒定、零增量记录）在
-//!   同一次 debug 文件上顺带复核；队列满与 10k 增量的注入式验收在单元层
-//!   （`debug_log.rs` / `round_clock.rs` 的测试）。
-//!
-//! 基线 golden 的再生成（需要 7987b4b 构建出的二进制）：
-//!
-//! ```text
-//! YUSHAN_BASELINE_BIN=/path/to/baseline/ys-coding-agent \
-//!   cargo test -p ys-coding-agent --test debug_log -- --ignored write_baseline_golden
-//! ```
+//! `--debug` 结构化执行日志的端到端验收：真二进制 + 回环 SSE stub，覆盖 T1/T2/T5/T7 与 T3/T4 的结构性复核；基线 golden 由 `write_baseline_golden` 用改动前的二进制生成。
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -37,9 +13,7 @@ use serde_json::{Value, json};
 
 const GOLDEN: &str = "tests/golden/json_no_debug_baseline.jsonl";
 
-// ---------------------------------------------------------------------------
 // 本地 stub：OpenAI 兼容 SSE
-// ---------------------------------------------------------------------------
 
 /// 一次脚本化响应的 usage。
 #[derive(Clone, Copy)]
@@ -47,8 +21,7 @@ struct UsageSpec {
     prompt: u32,
     completion: u32,
     total: u32,
-    /// `None` = 不带 `completion_tokens_details`（provider 未上报）；
-    /// `Some(n)` = 显式上报（`n == 0` 也视为已上报）。
+    /// `None` = provider 未上报；`Some(0)` 也算已上报。
     reasoning: Option<u32>,
 }
 
@@ -253,8 +226,7 @@ fn serve_once(
     script: &Arc<Mutex<VecDeque<(Step, Duration)>>>,
     chat_bodies: &Arc<Mutex<Vec<String>>>,
 ) -> std::io::Result<()> {
-    // macOS/BSD 上 accept 的连接会继承监听 socket 的 O_NONBLOCK；显式复位，
-    // 让 `set_read_timeout` 生效。
+    // macOS/BSD 上 accept 的连接会继承监听 socket 的 O_NONBLOCK，须显式复位才能让 `set_read_timeout` 生效。
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
 
@@ -348,15 +320,11 @@ fn write_response(
     stream.flush()
 }
 
-// ---------------------------------------------------------------------------
 // 测试环境与子进程
-// ---------------------------------------------------------------------------
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// 每个用例独占的 HOME / sessions / logs / workdir。
-///
-/// 目录名含**进程内原子序号 + `process::id()`**（并行测试不得撞名）。
+/// 每个用例独占的 HOME / sessions / logs / workdir，目录名含进程内原子序号 + `process::id()`。
 struct Sandbox {
     root: PathBuf,
     home: PathBuf,
@@ -424,12 +392,10 @@ impl Drop for Sandbox {
     }
 }
 
-/// 子进程无退出时长的硬上限：debug sink/writer 的回归最可能表现为挂死，
-/// 没有看门狗时测试会永久阻塞（而不是变红）。
+/// 子进程硬超时：debug sink/writer 的回归最可能表现为挂死而不是变红。
 const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 子进程的 debug 开关来源。集成测试不继承开发机环境：每个用例显式选择
-/// 「未设置（默认开启）」或「显式关闭」。
+/// 子进程的 debug 开关来源：每个用例显式选「未设置（默认开启）」或「显式关闭」，不继承开发机环境。
 #[derive(Clone, Copy)]
 enum DebugEnv {
     Unset,
@@ -491,8 +457,7 @@ fn run_bin_with_debug_env(
     }
 
     let mut child = cmd.spawn().expect("spawn ys-coding-agent");
-    // 必须**边跑边读**管道：输出（压缩用例的 80 KB 用户消息）超过管道缓冲时，
-    // 子进程会阻塞在 write 上而不是退出。reader 线程负责持续排空。
+    // 必须边跑边读管道：输出（压缩用例的 80 KB 用户消息）超过管道缓冲时子进程会阻塞在 write 上。
     let mut child_stdout = child.stdout.take().expect("stdout piped");
     let mut child_stderr = child.stderr.take().expect("stderr piped");
     let out_buf = Arc::new(Mutex::new(Vec::new()));
@@ -545,17 +510,9 @@ fn current_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ys-coding-agent"))
 }
 
-// ---------------------------------------------------------------------------
 // 解析辅助
-// ---------------------------------------------------------------------------
 
-/// 逐行解析 `--json` 输出。
-///
-/// 只留 `Envelope` 行：首行的会话记录（`{"type":"session",…}`，无 `event` 字段）
-/// 不是事件，断言事件的用例不该看见它。
-///
-/// 除了那一行，**其余任何行都必须是合法 JSON 且带 `event`** —— 否则直接 panic。
-/// 若改用 `filter` 默默丢非法行，往 stdout 混一行人读文本时 `t2` / `t7` 会静默通过。
+/// 逐行解析 `--json` 输出：只留 `Envelope` 行，其余任何一行非法 JSON 或缺 `event` 都直接 panic（默默 `filter` 掉会让混入的文本行静默通过）。
 fn envelopes(stdout: &str) -> Vec<Value> {
     stdout
         .lines()
@@ -582,12 +539,7 @@ fn event<'a>(envelope: &'a Value, name: &str) -> Option<&'a Value> {
     envelope.get("event")?.get(name)
 }
 
-/// 过滤掉**非 `Envelope` 行**（`--json` 首行的 `{"type":"session",…}`）与 `RoundUsage`
-/// 行，保留原始字节行序列（T2 的加法契约）。
-///
-/// 基线 golden 是**基线二进制**的产物，恒为 4 行 `Envelope`：既无 session 行也无
-/// `RoundUsage`。故 golden **不随**输出格式的加法演进跟着改 —— 比较前在这里把两类
-/// 「加法」滤掉，「既有行的字节不变」才是被钉住的东西。
+/// 滤掉非 `Envelope` 行（`--json` 首行的会话记录）与 `RoundUsage` 行：golden 来自基线二进制（恒 4 行），不随输出格式的加法演进跟着改。
 fn without_round_usage(stdout: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     for line in stdout.split(|byte| *byte == b'\n') {
@@ -608,10 +560,7 @@ fn without_round_usage(stdout: &[u8]) -> Vec<u8> {
     out
 }
 
-/// 归一化 `yushan.log` 中的不确定数字：unix 秒前缀与逐轮耗时。
-///
-/// 比较的是**诊断内容的结构**（行种类、顺序、除时间外的字段），而非计时值 ——
-/// 逐轮耗时由真实调度决定，不可能逐字节复现。
+/// 归一化 `yushan.log` 中不确定的数字：unix 秒前缀与逐轮耗时（比较的是诊断内容的结构）。
 fn normalize_log(text: &str) -> String {
     text.lines()
         .map(|line| {
@@ -624,10 +573,7 @@ fn normalize_log(text: &str) -> String {
                 None => line.to_string(),
             };
             if line.starts_with("[t] round=") || line.starts_with("[t] tools round=") {
-                // 逐轮耗时按**字段**归一化，不能逐字符替换数字：
-                // 那样位数会留下来（`ttft_ms=11` → `##`，`ttft_ms=2` → `#`），
-                // 于是「10ms 以上」与「10ms 以下」被判成两份不同结构 —— 真实调度
-                // 一跨过 10ms 就偶发失败，与被测行为无关。
+                // 逐轮耗时按字段归一化，不能逐字符换数字 —— 否则位数会留下来（`ttft_ms=11` → `##`），跨过 10ms 就偶发失败。
                 line.split(' ')
                     .map(|token| match token.split_once('=') {
                         // 纯数字值（含可能的单位后缀，如 `elapsed=0s`）整体替换成一个占位符
@@ -642,8 +588,7 @@ fn normalize_log(text: &str) -> String {
                     .collect::<Vec<_>>()
                     .join(" ")
             } else if line.starts_with("[t] turn=") {
-                // 两次独立进程的整数秒读数可能跨秒（`elapsed=0s` vs `1s`），
-                // 只归一化这两个**时间**字段；rounds / cumulative / cache 仍精确比较。
+                // 两次独立进程的整数秒读数可能跨秒（`elapsed=0s` vs `1s`），故只归一化这两个时间字段。
                 line.split(' ')
                     .map(|token| match token.split_once('=') {
                         Some((key, _)) if key == "elapsed" || key == "budget_remaining" => {
@@ -670,9 +615,7 @@ fn debug_records(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
 // T1：关闭 debug 的负向验收
-// ---------------------------------------------------------------------------
 
 #[test]
 fn t1_debug_off_creates_no_debug_file_and_keeps_existing_diagnostics() {
@@ -754,11 +697,7 @@ fn t1_debug_off_creates_no_debug_file_and_keeps_existing_diagnostics() {
     );
 }
 
-/// [`normalize_log`] 的归一化必须与**数字位数无关**。
-///
-/// 变异：把 `round=` 行的处理改回「逐字符把数字换成 `#`」→ 下面两份输入会
-/// 归一化成 `ttft_ms=#` 与 `ttft_ms=##`，断言变红。真实调度只要让 ttft 跨过
-/// 10ms 就会触发这个差异（与本用例测的行为完全无关）。
+/// [`normalize_log`] 的归一化必须与数字位数无关（逐字符换成 `#` 会让 ttft 跨 10ms 时误判成两份不同结构）。
 #[test]
 fn normalize_log_ignores_timing_digit_width() {
     let fast = "[1792732381] turn=1 rounds=1 elapsed=0s cumulative_rounds=1 \
@@ -775,8 +714,7 @@ fn normalize_log_ignores_timing_digit_width() {
     );
 }
 
-/// 未设置 `YUSHAN_DEBUG` 且不带 flag 时，两种单回合模式都应默认生成一个
-/// 独立的 debug 文件，并以完整 `run_end` 收尾。
+/// 未设置 `YUSHAN_DEBUG` 且不带 flag 时，两种单回合模式都应默认生成一个独立 debug 文件并以完整 `run_end` 收尾。
 #[test]
 fn default_debug_env_writes_complete_run_end_for_print_and_json() {
     for (tag, args) in [
@@ -836,9 +774,7 @@ fn default_debug_env_writes_complete_run_end_for_print_and_json() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // T2：`--json` 加法契约（对基线 golden）
-// ---------------------------------------------------------------------------
 
 /// 用确定性脚本跑一次 `--json`（不带 `--debug`）。
 fn t2_run(bin: &Path) -> (Output, Sandbox) {
@@ -887,8 +823,7 @@ fn t2_json_is_additive_and_filtered_output_matches_baseline_golden() {
         !stdout.contains("reasoning_tokens"),
         "provider 未上报时不得出现 reasoning_tokens 键\nstdout:\n{stdout}"
     );
-    // 同一契约适用于缓存桶：`None`（未上报）不写键 —— 因此 `prompt_cache_miss_tokens`
-    // （恒 `None`）**永不出现**，`prompt_cache_hit_tokens` 只在有读数时出现。
+    // `None`（未上报）不写键 ⇒ `prompt_cache_miss_tokens` 恒 `None` 永不出现。
     assert!(
         !stdout.contains("prompt_cache_miss_tokens"),
         "`miss` 恒 `None`，不得写出该键\nstdout:\n{stdout}"
@@ -915,12 +850,7 @@ fn t2_json_is_additive_and_filtered_output_matches_baseline_golden() {
     );
 }
 
-/// 生成 T2 的基线 golden（手动、`#[ignore]`）。
-///
-/// 必须用**改动前**（基线 `7987b4b`）构建的二进制运行；用本工作树二进制会
-/// 把被测实现自己的输出固化成「基线」，恒等比较就失去意义。
-///
-/// golden 存的是**过滤后**的形态（`without_round_usage`），与 T2 的比较对象同形。
+/// 生成 T2 的基线 golden（手动、`#[ignore]`）：必须用改动前的二进制跑，否则会把被测实现自己的输出固化成基线。
 #[test]
 #[ignore = "手动生成基线 golden：需要 7987b4b 构建出的二进制"]
 fn write_baseline_golden() {
@@ -935,9 +865,7 @@ fn write_baseline_golden() {
     eprintln!("wrote {} ({} bytes)", path.display(), golden.len());
 }
 
-// ---------------------------------------------------------------------------
 // T7：压缩覆盖
-// ---------------------------------------------------------------------------
 
 #[test]
 fn t7_compaction_and_turn_usage_appear_together() {
@@ -1008,11 +936,7 @@ fn t7_compaction_and_turn_usage_appear_together() {
     );
     assert_eq!(
         usage,
-        // `Usage` 的序列化形态只有这些字段：`total_tokens` 由 provider 上报，
-        // 但落进 `Usage` 时已折算为 input + output，不再单独保留键。
-        //
-        // 缓存两桶本轮**都没上报**（`UsageSpec` 不带缓存字段）⇒ `None` ⇒
-        // `skip_serializing_if` 不写键。`miss` 恒 `None`，永不出现。
+        // `total_tokens` 已折算为 input + output，不单独保留键；缓存两桶未上报 ⇒ `None` ⇒ `skip_serializing_if` 不写键。
         &json!({
             "input_tokens": 111,
             "output_tokens": 22,
@@ -1037,9 +961,7 @@ fn t7_compaction_and_turn_usage_appear_together() {
     assert_eq!(server.chat_bodies().len(), 3, "工具轮 + 摘要 + 收尾轮");
 }
 
-// ---------------------------------------------------------------------------
 // T5（P0 部分）+ T3/T4 的结构性复核：debug 文件
-// ---------------------------------------------------------------------------
 
 #[test]
 fn t5_debug_file_is_complete_and_structured() {
@@ -1060,8 +982,7 @@ fn t5_debug_file_is_complete_and_structured() {
     );
     assert_eq!(server.remaining_steps(), 0, "stub 脚本必须被完整消费");
 
-    // Task 13：debug 只进文件 —— stdout 仍是逐行 JSON，stderr 无 debug 内容。
-    // 首行是**会话记录**（`{"type":"session",…}`），其后每行都是 `Envelope`。
+    // debug 只进文件：stdout 仍逐行 JSON，首行是会话记录，其后每行都是 `Envelope`。
     let mut lines = stdout.lines().filter(|line| !line.trim().is_empty());
     let first = lines
         .next()
@@ -1163,7 +1084,6 @@ fn t5_debug_file_is_complete_and_structured() {
         assert!(names.contains(&expected), "缺少 {expected} 记录：{names:?}");
     }
     // 允许名单而非「名字不含 delta」：后者会放过任何新造的增量类记录名。
-    // `run_reading` 每回合一条、随回合收尾产生，是段记录而非增量事件。
     const ALLOWED: [&str; 9] = [
         "run_start",
         "turn_start",
@@ -1205,14 +1125,9 @@ fn t5_debug_file_is_complete_and_structured() {
     assert_eq!(attempt["retried"], json!(false));
 }
 
-// ---------------------------------------------------------------------------
 // 失败退出 / 预算边界 / 跨进程 resume 的 run 号
-// ---------------------------------------------------------------------------
 
 /// 模型错误走 `?` 退出时也必须 flush：`run_end` 与队列尾部不能丢。
-///
-/// 变异：删掉 main 里错误分支的 `exit_with_run_end`（恢复裸 `?`）⇒ 最后一行
-/// 不再是 `run_end`。
 #[test]
 fn failed_run_still_writes_run_end() {
     let sandbox = Sandbox::new("failed_run");
@@ -1252,15 +1167,13 @@ fn failed_run_still_writes_run_end() {
     );
 }
 
-/// 预算 Abort：`enqueued` 必须与 `push` 同刻写（而不是回合收尾后补），
-/// 且回合以 `Cancelled` 收束时补 `observed`。
+/// 预算 Abort：`enqueued` 必须与 `push` 同刻写（而非回合收尾后补），回合以 `Cancelled` 收束时补 `observed`。
 #[test]
 fn budget_abort_records_enqueued_and_observed() {
     let sandbox = Sandbox::new("budget");
     sandbox.write_config(&json!({"max_turn_duration_secs": 1}));
 
-    // 第一轮模型调用延迟 2.5 s：预算在 await 模型期间到点。
-    // 响应是工具调用 ⇒ 工具执行后，下一轮边界看到 Abort ⇒ Cancelled。
+    // 第一轮模型调用延迟 2.5 s，预算在 await 模型期间到点；响应是工具调用 ⇒ 工具执行后下一轮边界看到 Abort。
     let server = MockServer::start_with_delays(vec![
         (
             Step::tool_call(
@@ -1326,8 +1239,7 @@ fn budget_abort_records_enqueued_and_observed() {
     let run_end = records.last().unwrap();
     assert_eq!(run_end["ev"], json!("run_end"));
     assert_eq!(run_end["stop_reason"], json!("RunFinished"));
-    // debug 里的 `exit_code` 与实际退出码同源（`exit_with_run_end` 的 `code`）
-    // ⇒ `Cancelled` 在 debug 尾部也必须落 75。
+    // `exit_code` 与实际退出码同源（`exit_with_run_end` 的 `code`）⇒ `Cancelled` 落 75。
     assert_eq!(run_end["exit_code"], json!(75));
 }
 

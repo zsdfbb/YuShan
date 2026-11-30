@@ -1,25 +1,4 @@
-//! `TodoStore` —— 清单的**唯一真值**：内存状态 + 落盘 + 两条硬规则。
-//!
-//! # 为什么真值不在会话里
-//!
-//! 会话消息会被压缩（`compact.rs` 摘的正是旧消息），任务越长，「最后一次 `todo` 调用的
-//! `arguments`」越早变成旧消息。真值必须活在压缩够不着的地方，因此落成会话同级的独立文件
-//! `<sessions_dir>/<stem>.todo.json`：重启时随会话按同一 stem 找到，**零新目录、零新环境变量**。
-//!
-//! # 两条硬规则都在 [`TodoStore::apply`] 里
-//!
-//! 1. **拒绝丢弃既有非终态项** —— 否则模型发一个 `[]` 就关掉了整个追问闭环；
-//! 2. **非空且全部终态 ⇒ 清空 + 删文件** —— 判据是「无 open 项」而非「全部 `Completed`」，
-//!    后者会让被**放弃**的项永久非终态 ⇒ 永不满足 ⇒ 永不删除。
-//!
-//! 执行者是**代码**，不是模型自觉：任何写入者（工具、将来的 `/todos`、`/new`）都经过这里，
-//! 因此不可能留下一个已关闭的计划。
-//!
-//! # 落盘是**尽力而为**
-//!
-//! `apply` 是同步签名（设计 §7.2），写文件走 `std::fs` 的原子替换。写失败**不回滚内存**：
-//! 内存是本次进程的真值，磁盘只是下次启动的起点 —— 为一次写失败丢掉模型刚写好的计划，
-//! 代价远大于「重启后少一份清单」。
+//! `TodoStore` —— 清单的唯一真值，落在会话同级文件而非消息里（消息会被压缩，任务越长最后那次 `todo` 调用的 arguments 越早变旧）；写盘失败不回滚内存。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,10 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::item::{TodoItem, normalize_content};
 
-/// 会话文件旁边的那份清单：`<stem>.jsonl` ⇒ `<stem>.todo.json`。
-///
-/// 换后缀而非换目录：`/new` 换 stem ⇒ 计划天然归零；`Wiring::resume` 按同一 stem 开回
-/// ⇒ 计划随之回来。两条既有路径都不用改。
+/// 会话文件旁边的清单：`<stem>.jsonl` ⇒ `<stem>.todo.json` —— 换后缀而非换目录，`/new` 与 resume 天然对齐。
 pub const TODO_FILE_SUFFIX: &str = ".todo.json";
 
 /// 落盘文件的外层形状。**带版本号**：将来改格式时读侧能识别旧文件而不是静默误读。
@@ -51,8 +27,7 @@ const FILE_VERSION: u32 = 1;
 pub enum ApplyOutcome {
     /// 清单被更新（可能为空 ⇒ 文件已删）。
     Updated,
-    /// 全部项都已终结 ⇒ 已清空并删文件。工具结果必须**显式**告诉模型这件事，
-    /// 否则它会困惑于「我的列表去哪了」。
+    /// 全部项已终结 ⇒ 已清空并删文件；工具结果必须显式告诉模型，否则它困惑于「我的列表去哪了」。
     ClearedAllDone,
 }
 
@@ -107,33 +82,23 @@ fn truncate_for_error(content: &str) -> String {
     }
 }
 
-/// 清单的**唯一真值**。
-///
-/// 生命周期由接线器持有（`Arc`），`/new` 时就地改指向 ⇒ **同一 `Arc` 身份不变**，
-/// 工具持的引用不会过期。
+/// 清单的唯一真值（接线器持 `Arc`，`/new` 就地改指向，身份不变）。
 pub struct TodoStore {
     inner: Mutex<Inner>,
 }
 
 struct Inner {
     items: Vec<TodoItem>,
-    /// 内容版本号：**只在内容真的变化时**递增，进程内单调，**不落盘**。
-    ///
-    /// 不落盘是刻意的：重启后的版本号从 0 重新开始，注入判据另有「会话里找不到标记」那条
-    /// 自愈分支兜底，不需要跨进程可比。
+    /// 内容版本号：只在内容真的变化时递增，进程内单调、不落盘（重启从 0 开始，注入判据另有自愈分支）。
     revision: u64,
     /// 落盘目标。`None` ⇒ 纯内存（`-p` / `--json` 的一次性会话）。
     path: Option<PathBuf>,
-    /// 启动时读到坏文件留下的降级提示。**只报一次**（首次取走后清空），
-    /// 免得每次工具调用都重复同一句话。
+    /// 启动时读到坏文件留下的降级提示，**只报一次**（首次取走后清空）。
     degraded: Option<String>,
 }
 
 impl TodoStore {
-    /// `Some(session_path)` ⇒ `<sessions_dir>/<stem>.todo.json`；`None`（`-p` / `--json`）⇒ 纯内存。
-    ///
-    /// 文件损坏 ⇒ 空列表 + 一句降级提示，**绝不 panic、绝不阻断启动**：
-    /// 清单是辅助状态，为它挡住整个进程启动是拿主功能换副功能。
+    /// `Some(session_path)` ⇒ `<sessions_dir>/<stem>.todo.json`；`None` ⇒ 纯内存；文件损坏则空列表 + 降级提示，绝不阻断启动。
     pub fn open(session_path: Option<&Path>) -> Arc<Self> {
         let path = session_path.map(todo_path_for);
         let mut degraded = None;
@@ -174,24 +139,14 @@ impl TodoStore {
             .any(|item| !item.status.is_terminal())
     }
 
-    /// 取走启动时的降级提示（**只给一次**）。
-    ///
-    /// 由接线器决定去处（stderr / `Outbound`）—— 本 crate 绝不 `print`。
+    /// 取走启动时的降级提示（只给一次）；去处由接线器定 —— 本 crate 绝不 `print`。
     pub fn take_degraded_hint(&self) -> Option<String> {
         self.lock().degraded.take()
     }
 
-    /// 全量重写（照 Claude Code `TodoWrite` 的「每次传完整列表」）。
-    ///
-    /// **两条硬规则（都在这里，不靠模型自觉）**：
-    /// 1. **拒绝丢弃既有非终态项** —— 否则模型发一个 `[]` 就能关掉追问护栏；
-    /// 2. **清单非空且全部终态 ⇒ 清空 + 删文件** —— 「全部完成后删除」的判据是
-    ///    「无 open 项」而非「全部 `Completed`」，后者会让放弃的项永远卡住。
-    ///
-    /// 被拒绝时**状态一字不改**（含 `revision` 与文件）。
+    /// 全量重写（每次传完整列表）。被拒绝时状态一字不改（含 `revision` 与文件）；两条硬规则的重叠叙述见模块头。
     pub fn apply(&self, incoming: Vec<TodoItem>) -> Result<ApplyOutcome, TodoError> {
-        // 归一化后去重：同一内容出现两次按第一次的状态算（模型不该这么写，
-        // 但「重复即覆盖」比「同一项出现两行」更接近它的本意）。
+        // 归一化后去重：同一内容出现两次按第一次的状态算（「重复即覆盖」比「同一项两行」更接近模型本意）。
         let mut normalized: Vec<TodoItem> = Vec::with_capacity(incoming.len());
         for item in incoming {
             let content = normalize_content(&item.content);
@@ -209,10 +164,7 @@ impl TodoStore {
 
         let mut inner = self.lock();
 
-        // ── 硬规则 1：不得丢弃既有非终态项 ──────────────────────────────
-        // 判据只看**旧表的 open 项是否都还在新表里**。
-        // 已终结的项可以随时删：删掉一个终态项不改变「还有多少事没做完」，
-        // 拦它只会把「整理历史」这种无害动作也变成错误。
+        // 硬规则 1：判据只看旧表的 open 项是否都还在新表里；已终结项可随时删（不改变「还有多少事没做完」）。
         let dropped_open: Vec<String> = inner
             .items
             .iter()
@@ -226,9 +178,7 @@ impl TodoStore {
             });
         }
 
-        // ── 硬规则 2：无 open 项 ⇒ 清空 + 删文件 ────────────────────────
-        // 判据是「无 open 项」而非「全部 `Completed`」：被放弃（`cancelled`）的项
-        // 同样终结，否则它会永远卡住删除条件。
+        // 硬规则 2：判据是「无 open 项」而非「全部 `Completed`」（`cancelled` 同样终结，否则永远卡住删除条件）。
         let all_terminal = normalized.iter().all(|item| item.status.is_terminal());
         if all_terminal && (!normalized.is_empty() || !inner.items.is_empty()) {
             let changed = !inner.items.is_empty();
@@ -257,10 +207,7 @@ impl TodoStore {
         Ok(ApplyOutcome::Updated)
     }
 
-    /// `/new`：清空 + 换路径。**同一 `Arc` 身份不变** —— 工具持的就是它。
-    ///
-    /// 旧文件**删掉**：`/new` 的语义是「计划归零」，留一份孤儿文件只会让下次同名会话
-    /// 读到上一次的计划。
+    /// `/new`：清空 + 换路径（同一 `Arc` 身份不变）；旧文件删掉，否则下次同名会话会读到上一次的计划。
     pub fn retarget(&self, session_path: Option<&Path>) {
         let new_path = session_path.map(todo_path_for);
         let mut inner = self.lock();
@@ -283,8 +230,7 @@ impl TodoStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        // 锁中毒 ⇒ 前一个持锁者 panic 了。清单是「丢了也能重建」的辅助状态，
-        // 因此**继续用**（数据仍自洽：所有写入都在锁内完成），而不是把 panic 传播给每个调用方。
+        // 锁中毒 ⇒ 前一个持锁者 panic 了；清单是可重建的辅助状态，数据仍自洽，故继续用而不是把 panic 传播给每个调用方。
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -301,8 +247,7 @@ fn todo_path_for(session_path: &Path) -> PathBuf {
     }
 }
 
-/// 读盘。`Err` 是**降级提示**（一句中文说明），不是给调用方处理的错误类型 ——
-/// 调用方一律退化为空列表。
+/// 读盘；`Err` 是降级提示（中文说明）而非可处理的错误类型，调用方一律退化为空列表。
 fn load(path: &Path) -> Result<Vec<TodoItem>, String> {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -327,11 +272,7 @@ fn load(path: &Path) -> Result<Vec<TodoItem>, String> {
     }
 }
 
-/// 原子写：先写同目录临时文件再 `rename`。中途崩溃只会留下一个临时文件，
-/// 不会让读者看到半份 JSON。
-///
-/// 写失败**静默**：内存是本次进程的真值（见模块头）。临时文件名含进程内序号 ——
-/// 并行测试可能同时写同一目录，撞名会让 `rename` 互相覆盖。
+/// 原子写（同目录临时文件 + `rename`）；写失败静默 —— 内存才是本次进程的真值。
 fn save(path: Option<&Path>, items: &[TodoItem]) {
     let Some(path) = path else { return };
     let body = FileBody {
@@ -381,9 +322,7 @@ mod tests {
         dir.join(format!("{stem}{TODO_FILE_SUFFIX}"))
     }
 
-    /// `open(None)` ⇒ 纯内存：写进去读得回，但**不产生任何文件**。
-    ///
-    /// `-p` / `--json` 走这条路径 —— 一次性会话不该在磁盘上留痕。
+    /// `-p` / `--json` 走这条路径（一次性会话不该在磁盘上留痕）。
     #[test]
     fn memory_only_store_writes_no_file() {
         let dir = test_dir("memory_only");
@@ -420,10 +359,7 @@ mod tests {
 
     // ── 硬规则 1：拒绝丢弃既有非终态项 ──────────────────────────────────
 
-    /// `apply([])` 丢弃 `Pending` / `InProgress` 项 ⇒ **拒绝**，且状态一字不改。
-    ///
-    /// 变异：删掉 `dropped_open` 的检查 ⇒ 模型发一个 `[]` 就能关掉整个追问闭环 ⇒ 本用例变红。
-    /// 这是 ADR-0024 决策 4 的「防逃逸」正身。
+    /// 变异：删掉 `dropped_open` 检查 ⇒ 模型发一个 `[]` 就能关掉整个追问闭环。
     #[test]
     fn apply_empty_rejects_dropping_open_items() {
         let dir = test_dir("drop_empty");
@@ -457,8 +393,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 只删掉**其中一个** `Pending` 项也拒绝（不是只有 `[]` 才拦）。
-    ///
     /// 变异：把判据写成「新表为空才拦」⇒ 本用例变红。
     #[test]
     fn dropping_one_open_item_is_rejected() {
@@ -477,8 +411,6 @@ mod tests {
         assert_eq!(store.snapshot().len(), 2, "状态不变");
     }
 
-    /// 删除**已终结**的项是允许的：它不改变「还有多少事没做完」。
-    ///
     /// 变异：把检查条件从 `!is_terminal()` 改成「任何旧项」⇒ 本用例变红。
     #[test]
     fn dropping_terminal_items_is_allowed() {
@@ -514,10 +446,7 @@ mod tests {
 
     // ── 硬规则 2：无 open 项 ⇒ 清空 + 删文件 ────────────────────────────
 
-    /// 全部终态 ⇒ `ClearedAllDone` + 内存清空 + **文件被删**。
-    ///
-    /// 变异 1：判据写成「全部 `Completed`」⇒ 含 `Cancelled` 的这一次不再清空 ⇒ 变红。
-    /// 变异 2：只清内存不删文件 ⇒ 文件仍在 ⇒ 变红。
+    /// 变异：判据写成「全部 `Completed`」（含 `Cancelled` 不再清空），或只清内存不删文件。
     #[test]
     fn all_terminal_clears_and_deletes_file() {
         let dir = test_dir("cleared");
@@ -577,8 +506,6 @@ mod tests {
 
     // ── `has_open_items` 语义 ─────────────────────────────────────────
 
-    /// 全终态 ⇒ `false`；有 `Pending` / `InProgress` ⇒ `true`。
-    ///
     /// 变异：把 `InProgress` 当成终态 ⇒ 第二条断言变红（闭环提前结束）。
     #[test]
     fn has_open_items_semantics() {
@@ -612,8 +539,6 @@ mod tests {
 
     // ── 落盘 / 恢复 / 损坏降级 ────────────────────────────────────────
 
-    /// 重启恢复：`open(Some(path))` 读回上次写入的内容与状态。
-    ///
     /// 变异：`save` 不落盘 / `load` 读错字段 ⇒ 本用例变红。
     #[test]
     fn reopen_restores_previous_content() {
@@ -639,8 +564,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 文件损坏 ⇒ 空列表 + 一句降级提示，**绝不 panic**。
-    ///
     /// 变异：把 `load` 的 `Err` 分支改成 `panic!` / `unwrap` ⇒ 本用例直接崩。
     #[test]
     fn corrupt_file_degrades_to_empty_list() {
@@ -703,10 +626,7 @@ mod tests {
 
     // ── `/new` retarget ───────────────────────────────────────────────
 
-    /// `retarget` ⇒ 新路径 + 计划为空 + 旧文件被删；**同一 `Arc` 身份不变**。
-    ///
-    /// 变异：把 `retarget` 写成「新建一个 store」⇒ `Arc::ptr_eq` 断言变红
-    /// （工具持的引用会指向旧 store，`/new` 之后写入全进孤儿）。
+    /// 变异：把 `retarget` 写成「新建一个 store」⇒ `Arc::ptr_eq` 断言变红（`/new` 后写入全进孤儿）。
     #[test]
     fn retarget_switches_file_and_keeps_arc_identity() {
         let dir = test_dir("retarget");
@@ -758,9 +678,7 @@ mod tests {
 
     // ── 归一化 / 去重 / 版本号 ────────────────────────────────────────
 
-    /// 内容归一化后再比较：只改空白不算「删了一项又加一项」。
-    ///
-    /// 变异：不归一化 ⇒ 模型把 `"写 代码"` 改成 `"写\n代码"` 就被当成丢弃 ⇒ 变红。
+    /// 变异：不归一化 ⇒ 把 `"写 代码"` 改成 `"写\n代码"` 就被当成丢弃。
     #[test]
     fn whitespace_only_change_keeps_identity() {
         let store = TodoStore::open(None);
@@ -788,9 +706,7 @@ mod tests {
         assert_eq!(store.snapshot(), vec![item("a", TodoStatus::Pending)]);
     }
 
-    /// 版本号：内容真的变了才递增；写入相同内容不递增。
-    ///
-    /// 不递增是「状态没变就不注入」的前提 —— 版本号空转会让判据每次都认为状态变了。
+    /// 版本号：内容真的变了才递增；不递增是「状态没变就不注入」的前提（空转会每次都判为变了）。
     #[test]
     fn revision_only_advances_on_real_change() {
         let store = TodoStore::open(None);
@@ -813,9 +729,7 @@ mod tests {
         assert!(store.revision() > after_first, "内容变化必须递增");
     }
 
-    /// `retarget` 只在**确有内容被清掉**时递增版本号（`/new` 后本来就是空计划时不该动它）。
-    ///
-    /// 变异：无条件 `revision += 1` ⇒ 本用例变红。
+    /// 变异：`retarget` 无条件 `revision += 1` ⇒ 本用例变红。
     #[test]
     fn retarget_on_empty_plan_does_not_bump_revision() {
         let dir = test_dir("retarget_rev");

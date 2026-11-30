@@ -6,10 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use ys_model_openai_compat::compat::ProviderCompat;
 
-/// OpenCode Go 网关要求的会话头名。
-///
-/// 网关按该头做路由与 prompt cache 亲和；缺失或为空一律 `400 MissingSessionID`
-/// （实测 `/chat/completions` 与 `/responses` 皆然）。
+/// OpenCode Go 网关要求的会话头名：网关据它做路由与 prompt cache 亲和，缺失或为空一律 `400 MissingSessionID`（`/chat/completions` 与 `/responses` 皆然）。
 pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
 /// 该 provider 的模型目录来源。
@@ -17,11 +14,7 @@ pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 pub enum CatalogSource {
     /// 只有端点自报的 `/v1/models` 目录。
     Endpoint,
-    /// 端点拿不到目录时的**内置种子**（顺序即 `/login` 的起始模型优先级）。
-    ///
-    /// 与 `Endpoint` 并存而非互斥：种子先进缓存，后续若端点真能列出目录，
-    /// `apply_model_cache` 会用真实目录覆盖同键条目。种子里的 `context_window`
-    /// 取自厂商模型表，属第二手信息（用户在 `config.json` 的覆盖仍然优先）。
+    /// 端点拿不到目录时的**内置种子**（顺序即 `/login` 的起始模型优先级）；与 `Endpoint` 并存而非互斥 —— 种子先进缓存，端点真能列出目录时 `apply_model_cache` 会用真实目录覆盖同键条目。
     Seed(&'static [(&'static str, usize)]),
 }
 
@@ -31,68 +24,20 @@ pub struct ProviderInfo {
     pub name: String,
     pub api_base: String,
     pub compat: ProviderCompat,
-    /// 需要随**每个模型请求**发送的会话 id 头名（`None` = 无此要求）。
-    ///
-    /// 值是 [`session_id`] 给的**进程级稳定** id —— 网关只要求「一段对话用同一个
-    /// id」，不要求它在进程之间延续。
+    /// 需要随**每个模型请求**发送的会话 id 头名（`None` = 无此要求）；值是 [`session_id`] 给的**进程级稳定** id —— 网关只要求「一段对话用同一个 id」，不要求跨进程延续。
     pub session_header: Option<String>,
     /// 该端点能给出模型名的方式（见 [`CatalogSource`]）。
     pub catalog: CatalogSource,
-    /// `/model` 候选与 `/login` 起始模型最多取目录的多少条（`None` = 全部）。
-    ///
-    /// 存在的理由：厂商目录是**全量**模型表（实测智谱的 `/v1/models` 返回 17 条，含多代
-    /// 已过时的模型），而服务端返回顺序本身就是优先级（当代在前，实测两次请求一致）。
-    /// 取前 N 条即可只展示当代模型，无需维护一份必然过时的白名单。
-    ///
-    /// 只作用于**展示**（[`ProviderRegistry::models_for_provider`]）；
-    /// [`ProviderRegistry::model_cache`] 本体始终是全量目录。
+    /// `/model` 候选与 `/login` 起始模型最多取目录的多少条（`None` = 全部）；厂商目录是**全量**模型表（含多代已过时模型），而服务端返回顺序本身即优先级（当代在前），取前 N 条即可只展示当代模型。只作用于**展示**（[`ProviderRegistry::models_for_provider`]）—— [`ProviderRegistry::model_cache`] 本体始终是全量目录。
     pub catalog_limit: Option<usize>,
-    /// 该 provider 的目录**过滤规则**：只保留 id **不**命中任何一条的条目。
-    ///
-    /// 存在的理由：有些厂商的 `/v1/models` 把**不同能力类型**的模型混在一起
-    /// （实测小米 MiMo 的目录把语音识别 / 语音合成的模型排在**最前**），而本仓只跟
-    /// **chat 端点**对话 —— 非 chat 模型在 `/chat/completions` 上必然报错，选中即失败。
-    ///
-    /// **作用在目录进缓存之前**（不是只在展示层过滤）：`/login` 的起始模型取目录
-    /// **第一条**，只在展示层过滤的话，登录后当前模型仍会是一个用不了的音频模型。
-    ///
-    /// 匹配规则：**id 的 `-` 分段精确等于**任一条（大小写不敏感），而非子串包含
-    /// —— 子串匹配会被无关的连续字母误伤。
-    ///
-    /// `None` = 不过滤（绝大多数端点）。
+    /// 该 provider 的目录**过滤规则**：只保留 id **不**命中任何一条的条目（`None` = 不过滤，绝大多数端点）。厂商的 `/v1/models` 会把非 chat 模型混进来（语音模型实测排在**最前**），它们在 `/chat/completions` 上必然报错，故过滤**作用在目录进缓存之前** —— `/login` 的起始模型取目录第一条，只在展示层过滤的话登录后仍是那个用不了的模型。匹配规则：**id 的 `-` 分段精确等于**任一条（大小写不敏感），而非子串包含。
     pub catalog_exclude: Option<&'static [&'static str]>,
 }
 
-/// GLM 内置种子目录：`(模型 id, 上下文窗口 token)`。
-///
-/// 顺序即 `/login` 的起始模型。**兜底用**：通用端点的 `/v1/models` 能给出目录（实测
-/// 返回 17 条，带 `context_length`），种子在该端点拿不到目录时才生效；编码套餐端点的
-/// `/v1/models` 实测 404，故种子对 `glm-coding` 是**必需**的兜底。窗口取自厂商模型表的
-/// 「上下文」列（GLM-5.3 与 GLM-5.3-Flash 均为 1M）。
+/// GLM 内置种子目录：`(模型 id, 上下文窗口 token)`，顺序即 `/login` 的起始模型，**兜底用** —— 通用端点的 `/v1/models` 能给出目录，编码套餐端点实测 404，故种子对 `glm-coding` 是必需。
 const GLM_SEED_MODELS: &[(&str, usize)] = &[("glm-5.3", 1_000_000), ("glm-5.3-flash", 1_000_000)];
 
-/// 小米 MiMo 的**目录排除词**：命中任一条的条目不进目录。
-///
-/// 实测该端点的 `/v1/models` 返回 7 条，**语音模型排在最前**：
-/// `mimo-v2.5-asr` / `mimo-v2.5-tts` / `mimo-v2.5-tts-voiceclone` /
-/// `mimo-v2.5-tts-voicedesign`，之后才是 chat 模型（`mimo-v2.6-flash` /
-/// `mimo-v2.6-pro` / `mimo-v2.6-pro-ultraspeed`）。
-///
-/// 这四个是**语音模型**而非 chat 模型，在 `/chat/completions` 上必然 400
-/// （`ASR request requires a user message with input_audio content` /
-/// `messages must contain an assistant role for TTS model`）—— 实测。
-///
-/// `ultraspeed` 是**用户明确禁用**的模型（不走 `/chat/completions` 的常规路径，
-/// 行为与前两者不同类），一并排除。
-///
-/// **按能力类型排除**（而非按「保留 `mimo-v2.6-` 前缀」的白名单）：白名单会把
-/// 未来新增的 chat 模型（如 `mimo-v3-`）一并误杀，而排除式能同时挡掉未来新增的
-/// 语音类型。
-///
-/// 词表**直接取适配器的常量**
-/// （[`ys_model_openai_compat::compat::MIMO_EXCLUDED_TOKENS`]）—— 目录过滤与
-/// 模型级门控必须用**同一批**模型，两处各写一遍必然漂移（目录里放行了一个模型，
-/// 门控却不认它 ⇒ 用户选中就 400）。
+/// 小米 MiMo 的**目录排除词**：命中的条目不进目录。实测 `/v1/models` 把语音模型（`asr` / `tts` 系）排在**最前**，它们在 `/chat/completions` 上必然 400；`ultraspeed` 是用户明确禁用的模型。按能力类型排除而非白名单（白名单会误杀未来新增的 chat 模型），且词表**直接取适配器的常量** [`ys_model_openai_compat::compat::MIMO_EXCLUDED_TOKENS`] —— 目录过滤与模型级门控必须用**同一批**模型，两处各写一遍必然漂移。
 const MIMO_EXCLUDED_TOKENS: &[&str] = ys_model_openai_compat::compat::MIMO_EXCLUDED_TOKENS;
 
 /// auth.json 中按 provider 存储的凭证。
@@ -112,30 +57,15 @@ pub struct ApiModel {
     /// 厂商给的**展示名**（可选）。
     #[serde(default)]
     pub name: Option<String>,
-    /// 厂商声明的**上下文窗口**（token 总容量 = 输入 + 输出；可选）。
-    ///
-    /// 目录里报了就用它 —— 窗口的第一手来源（`Config::context_window_for` 的 ② 级）。
-    /// 厂商不报（如 opencode-go 网关）才回退默认值。
-    ///
-    /// 本仓统一的内部名字是 `context_window`；部分厂商在 `id` 同级用另一个拼写报同一个
-    /// 值（实测智谱的 `/v1/models` 报 `context_length`，`glm-5.3` 为 1048576），`alias`
-    /// 让两种拼写归一到本字段 —— 否则窗口永远读不到、一直回退兜底默认值（把 202752
-    /// 当成 1M 会让该压缩时不压缩，直至上下文溢出）。
+    /// 厂商声明的**上下文窗口**（token 总容量 = 输入 + 输出；可选）：目录里报了就用它 —— 窗口的第一手来源（`Config::context_window_for` 的 ② 级），厂商不报（如 opencode-go 网关）才回退默认值。本仓统一的内部名字是 `context_window`，`alias` 把厂商的异名拼写（如智谱的 `context_length`）归一到本字段 —— 否则窗口永远读不到、一直回退兜底默认值（把 202752 当成 1M 会让该压缩时不压缩，直至上下文溢出）。
     #[serde(default, alias = "context_length")]
     pub context_window: Option<usize>,
 }
 
-/// `/v1/models` 目录缓存：`api_base → 该端点的模型目录`。
-///
-/// 后台拉取任务产出、经信道送回 app 循环，由
-/// [`ProviderRegistry::apply_model_cache`] 并入 [`ProviderRegistry::model_cache`]。
+/// `/v1/models` 目录缓存：`api_base → 该端点的模型目录`，由后台拉取任务产出、经信道送回 app 循环，经 [`ProviderRegistry::apply_model_cache`] 并入 [`ProviderRegistry::model_cache`]。
 pub type ModelCache = HashMap<String, Vec<ApiModel>>;
 
-/// 从 API 拉取 models 的结果，区分错误类型。
-///
-/// 生产消费者：[`ProviderRegistry::fetch_all`]（后台对每个已登录 provider 拉一次）、
-/// `app_loop` 的 `/login`（登录时拉该 provider 一次）。
-/// 失败一律**静默** —— 不写缓存，`/model` 候选就没有这一家的条目。
+/// 从 API 拉取 models 的结果；生产消费者是 [`ProviderRegistry::fetch_all`]（后台对每个已登录 provider 拉一次）与 `app_loop` 的 `/login`。失败一律**静默** —— 不写缓存，`/model` 候选就没有这一家的条目。
 pub enum FetchModelsResult {
     Success(Vec<ApiModel>),
     /// 401 —— 凭证被拒
@@ -156,28 +86,14 @@ type AuthStore = HashMap<String, AuthEntry>;
 pub struct ProviderRegistry {
     providers: Vec<ProviderInfo>,
     auth_store: AuthStore,
-    /// `/v1/models` 拉取结果缓存（按 api_base 键）。
-    ///
-    /// 由 [`ProviderRegistry::apply_model_cache`] 填充（后台拉取的结果从 app 循环
-    /// 写回）；此后 `view::build_view` 每回合从它读候选模型 —— **渲染路径一次 HTTP
-    /// 都不发**（设计 M4）。
+    /// `/v1/models` 拉取结果缓存（按 api_base 键）；由 [`ProviderRegistry::apply_model_cache`] 填充，此后 `view::build_view` 每回合从它读候选 —— **渲染路径一次 HTTP 都不发**。
     model_cache: ModelCache,
     /// auth 文件路径的覆盖项（测试用）。
     auth_override: Option<PathBuf>,
 }
 
 impl ProviderRegistry {
-    /// 创建带内置 provider 的 registry。
-    ///
-    /// 内置项登记**端点、方言、目录来源与展示上限**（`api_base` / `compat` / 会话头 /
-    /// `catalog` / `catalog_limit`）。目录来源是 [`CatalogSource::Endpoint`] 的 provider，
-    /// 模型名一律来自该端点的 `/v1/models` 目录，**不在代码里写死**。
-    ///
-    /// **契约**：[`CatalogSource::Seed`] 的种子在构造时即写入 [`Self::model_cache`]
-    /// （键同 `cache_key(api_base)`），因此种子 provider 在**未登录、未发任何请求**时
-    /// 就有完整目录 —— [`Self::models_for_provider`] / [`Self::models_for_base`] /
-    /// [`Self::catalog_context_window`] / [`Self::provider_for_model`] 无需为种子
-    /// 另开分支。种子条目没有 `owned_by` / 展示名，只有 `context_window`。
+    /// 创建带内置 provider 的 registry：内置项登记**端点、方言、目录来源与展示上限**。**契约**：[`CatalogSource::Seed`] 的种子在构造时即写入 [`Self::model_cache`]（键同 `cache_key(api_base)`），故种子 provider 在**未登录、未发任何请求**时就有完整目录 —— 各查询方法无需为种子另开分支；种子条目没有 `owned_by` / 展示名，只有 `context_window`。
     pub fn new() -> Self {
         let providers = vec![
             ProviderInfo {
@@ -213,8 +129,7 @@ impl ProviderRegistry {
                 compat: ProviderCompat::glm(),
                 session_header: None,
                 catalog: CatalogSource::Seed(GLM_SEED_MODELS),
-                // 实测目录 17 条，服务端顺序当代在前 ⇒ 取前 3 条即是当代模型
-                // （`glm-5.3-flash` / `glm-5.3-flashx` / `glm-5.3`），第 4 条起已是上一代。
+                // 服务端顺序当代在前，取前 3 条即是当代模型（`glm-5.3-flash` / `glm-5.3-flashx` / `glm-5.3`），第 4 条起已是上一代。
                 catalog_limit: Some(3),
                 catalog_exclude: None,
             },
@@ -234,9 +149,7 @@ impl ProviderRegistry {
                 compat: ProviderCompat::mimo(),
                 session_header: None,
                 catalog: CatalogSource::Endpoint,
-                // 实测目录 7 条，过滤掉语音模型后只剩 3 条 chat 模型
-                // （`mimo-v2.6-flash` / `mimo-v2.6-pro` / `mimo-v2.6-pro-ultraspeed`），
-                // 故不设展示上限。
+                // 过滤掉语音模型后只剩 3 条 chat 模型，故不设展示上限。
                 catalog_limit: None,
                 // 语音模型排在目录**最前**，且在 chat 端点上必然 400 ⇒ 必须过滤。
                 catalog_exclude: Some(MIMO_EXCLUDED_TOKENS),
@@ -257,8 +170,7 @@ impl ProviderRegistry {
             model_cache: HashMap::new(),
             auth_override: None,
         };
-        // 种子预热：构造期就把种子写进缓存，使拿不到目录的端点（编码套餐实测 404）
-        // 在登录/流式之前即有可用目录；能拿到目录的端点会用真实目录同键覆盖。
+        // 种子预热：构造期就把种子写进缓存，使拿不到目录的端点在登录/流式之前即有可用目录。
         let seeds: Vec<(String, &'static [(&'static str, usize)])> = reg
             .providers
             .iter()
@@ -282,11 +194,7 @@ impl ProviderRegistry {
         reg
     }
 
-    /// 该 provider 的内置种子目录（`None` = 只有端点目录可用）。
-    ///
-    /// 消费者：`/login` —— 有种子就不发 `/v1/models` 请求，直接把种子当目录交给
-    /// `capabilities::login`。种子的角色是**兜底**：通用端点的 `/v1/models` 能给出目录
-    /// （实测），而编码套餐端点的同一路径实测 404 —— 后者只能靠种子决定起始模型。
+    /// 该 provider 的内置种子目录（`None` = 只有端点目录可用）；`/login` 有种子就不发 `/v1/models` 请求，直接把种子当目录交给 `capabilities::login` —— 种子的角色是**兜底**（拿不到目录的端点只能靠它定起始模型）。
     pub fn seed_catalog(&self, provider_name: &str) -> Option<&'static [(&'static str, usize)]> {
         match self.find_provider(provider_name)?.catalog {
             CatalogSource::Seed(seed) => Some(seed),
@@ -311,17 +219,7 @@ impl ProviderRegistry {
             .unwrap_or_else(ProviderCompat::standard)
     }
 
-    /// 当前会话要随**每个模型请求**发送的额外头。
-    ///
-    /// 两条判定路径，前者优先：
-    /// ① **按 provider 名** —— `/login` / `/model` 走的那条（`provider` 有值）；
-    /// ② **按 api_base 与内置 provider 的 base 相等** —— 给 env 直连
-    ///    （`YUSHAN_API_BASE` 指向同一网关）用：那条路径 `provider` **恒为 `None`**。
-    ///
-    /// 头值是**进程级稳定**的 [`session_id`]。同一进程内 `/new` / `/resume` 复用同一个
-    /// id：网关侧的差别只是路由与 prompt cache 亲和，不影响请求正确性。
-    ///
-    /// 无要求的 provider 返回空 vec（绝大多数端点）。
+    /// 当前会话要随**每个模型请求**发送的额外头。两条判定路径，前者优先：① **按 provider 名**（`/login` / `/model`，`provider` 有值）；② **按 api_base 等于某内置 provider 的 base**（给 env 直连用 —— 那条路径 `provider` 恒为 `None`）。头值是**进程级稳定**的 [`session_id`]（`/new` / `/resume` 复用同一个，网关侧差别只是路由与 prompt cache 亲和）。无要求的 provider 返回空 vec（绝大多数端点）。
     pub fn request_headers(
         &self,
         provider: Option<&str>,
@@ -393,8 +291,7 @@ impl ProviderRegistry {
         };
         match serde_json::from_str::<AuthStore>(&data) {
             Ok(store) => self.auth_store = store,
-            // 库内部诊断 → 日志文件（设计 §5）：启动期 TUI 可能已起屏，
-            // stderr 会冲掉整屏，而这里没有「历史输出」可看。
+            // 库内部诊断 → 日志文件：启动期 TUI 可能已起屏，stderr 会冲掉整屏。
             Err(e) => crate::logging::log(&format!("failed to parse auth.json: {e}")),
         }
     }
@@ -417,8 +314,7 @@ impl ProviderRegistry {
         self.auth_store.get(provider_name)
     }
 
-    /// 存有凭证（已登录）的 provider 名称。
-    /// 按注册顺序返回。
+    /// 存有凭证（已登录）的 provider 名称，按注册顺序返回。
     pub fn logged_in_providers(&self) -> Vec<String> {
         self.providers
             .iter()
@@ -447,13 +343,7 @@ impl ProviderRegistry {
         Ok(())
     }
 
-    /// 从 provider 的 /v1/models endpoint 拉取 models。
-    ///
-    /// **只在后台拉取任务里调用**（[`ProviderRegistry::fetch_all`]，由 `main` 在 TUI
-    /// 起屏**之后** `rt.spawn`）：拉到的目录缓存进 [`ProviderRegistry::model_cache`]，
-    /// 由 [`ProviderRegistry::models_for_provider`] 读给 `/model` 浮层。**渲染路径
-    /// 一次 HTTP 都不发** —— 故写入走 [`ProviderRegistry::apply_model_cache`]，
-    /// 拉取本身绝不在 `build_view` 的调用栈上。
+    /// 从 provider 的 /v1/models endpoint 拉取 models：**只在后台拉取任务里调用**（由 `main` 在 TUI 起屏**之后** `rt.spawn`），结果经 [`ProviderRegistry::apply_model_cache`] 写入缓存 —— 拉取本身绝不在 `build_view` 的调用栈上。
     pub async fn fetch_models(api_base: &str, api_key: &str) -> FetchModelsResult {
         let url = build_models_url(api_base);
         let client = match reqwest::Client::builder()
@@ -487,22 +377,7 @@ impl ProviderRegistry {
         }
     }
 
-    /// 需要拉 `/v1/models` 的 `(api_base, api_key)` 列表 —— 后台拉取的输入。
-    ///
-    /// 成员：
-    /// - **每个已登录 provider**（`api_base` 非空；空 base 无处可拉，如未配 URL 的
-    ///   `custom`）。**`Seed` provider 同样在内** —— 种子只是兜底，真实目录才是模型名的
-    ///   第一手来源（含 `context_length` 与展示顺序）；实测通用端点的 `/v1/models` 可用。
-    ///   拿不到时种子的条目原样留在缓存里。
-    /// - **env 直连**（`env_direct` 给了、且该 base 未被某个 auth 条目覆盖）。它是
-    ///   `/model` 候选与窗口在 `YUSHAN_API_BASE` 那条路径上的**唯一来源** —— 那条路径
-    ///   `provider` 恒为 `None`，registry 里没有它的名字。
-    ///
-    /// 拉取失败一律静默（不写缓存），故对没有目录接口的端点（编码套餐端点的
-    /// `/v1/models` 实测 404）代价只是一次被 `JoinSet` 并行的 5s 超时。
-    ///
-    /// 输入在**起屏前**从 registry 摘出，交给后台任务 —— 任务因此不借用 registry，
-    /// 与 app 循环的写（[`Self::apply_model_cache`]）不共享任何状态。
+    /// 需要拉 `/v1/models` 的 `(api_base, api_key)` 列表 —— 后台拉取的输入：**每个已登录 provider**（`api_base` 非空；`Seed` 也在内，真实目录才是模型名与窗口的第一手来源）与 **env 直连**（未被某个 auth 条目覆盖时）—— 后者的 `provider` 恒为 `None`，目录是它唯一的候选与窗口来源。输入在**起屏前**从 registry 摘出，任务因此不借用 registry。
     pub fn fetch_targets(&self, env_direct: Option<(String, String)>) -> Vec<(String, String)> {
         let mut targets: Vec<(String, String)> = self
             .providers
@@ -524,16 +399,7 @@ impl ProviderRegistry {
         targets
     }
 
-    /// 后台：对**每个已登录 provider** 拉一次 `/v1/models`，返回 `api_base → 目录`
-    /// （成功且非空才收进结果；供 [`Self::apply_model_cache`] 并入缓存）。
-    ///
-    /// **纯网络部分** —— 不触碰 `self`，故可在 TUI 起屏**之后** `rt.spawn` 到后台
-    /// 任务里跑：起屏不再等网络（`/model` 候选在目录到手前只有当前那条模型，到手后
-    /// 由 app 循环刷新视图）。各 provider **并发**拉（`JoinSet`），故总耗时 ≈ 单次
-    /// 超时（5s），不随 provider 数线性增长。
-    ///
-    /// **失败一律静默**（超时 / DNS / 401 → 不写缓存，仅落日志）：那一家在 `/model`
-    /// 里就没有候选（模型名只有目录一个来源）。网络问题不该让启动失败。
+    /// 后台：对**每个已登录 provider** 拉一次 `/v1/models`，返回 `api_base → 目录`（成功且非空才收进结果）。**纯网络部分** —— 不触碰 `self`，故可在 TUI 起屏**之后** `rt.spawn`；各 provider **并发**拉（`JoinSet`），总耗时 ≈ 单次 5s 超时。**失败一律静默**（不写缓存，仅落日志）：模型名只有目录一个来源，网络问题不该让启动失败。
     pub async fn fetch_all(targets: Vec<(String, String)>) -> ModelCache {
         let mut cache: ModelCache = HashMap::new();
         let mut set = tokio::task::JoinSet::new();
@@ -547,14 +413,12 @@ impl ProviderRegistry {
         while let Some(joined) = set.join_next().await {
             match joined {
                 Ok((base, FetchModelsResult::Success(models))) => {
-                    // 空目录视同失败：不写缓存（写进去会让候选整体变空，与"没拉到"
-                    // 在行为上等价，但会多占一条无意义的记录）。
+                    // 空目录视同失败：不写缓存，否则会多占一条无意义的记录。
                     if !models.is_empty() {
                         cache.insert(cache_key(&base).to_string(), models);
                     }
                 }
-                // 对用户静默，但**落日志** —— 否则「这家怎么一个候选都没有」
-                // 会成为一个无从排查的现象。
+                // 对用户静默，但**落日志** —— 否则「这家怎么一个候选都没有」无从排查。
                 Ok((base, FetchModelsResult::AuthError(e))) => {
                     crate::logging::log(&format!("model refresh {base}: auth error: {e}"));
                 }
@@ -567,13 +431,7 @@ impl ProviderRegistry {
         cache
     }
 
-    /// 把后台拉取到的目录并入缓存（键为 api_base）。
-    ///
-    /// 唯一生产调用点：`app_loop::run` —— 后台任务的结果经信道送回 app 循环，由它
-    /// 写入。registry 的**唯一写者仍是 app 循环**（与 `build_view` 的读同线程）。
-    ///
-    /// **写入前按该 base 的规则过滤**（[`ProviderInfo::catalog_exclude`]）：缓存里
-    /// 不该出现用不了的模型 —— 否则 `/model` 候选、窗口查询、归属反查都会看到它们。
+    /// 把后台拉取到的目录并入缓存（键为 api_base）：唯一生产调用点是 app 循环（registry 的**唯一写者仍是 app 循环**，与 `build_view` 的读同线程），写入前按该 base 的规则过滤（[`ProviderInfo::catalog_exclude`]）—— 缓存里不该出现用不了的模型。
     pub fn apply_model_cache(&mut self, cache: ModelCache) {
         for (base, models) in cache {
             let models = self.filter_catalog(&base, models);
@@ -581,9 +439,7 @@ impl ProviderRegistry {
         }
     }
 
-    /// 该 base 的**目录排除词**（`None` = 不过滤）。
-    ///
-    /// 按 `api_base` 反查 provider —— 目录缓存以 base 为键，而 provider 以名字索引。
+    /// 该 base 的**目录排除词**（`None` = 不过滤）：按 `api_base` 反查 provider —— 目录缓存以 base 为键，而 provider 以名字索引。
     fn catalog_exclude_for_base(&self, api_base: &str) -> Option<&'static [&'static str]> {
         let key = cache_key(api_base);
         self.providers
@@ -592,14 +448,7 @@ impl ProviderRegistry {
             .and_then(|p| p.catalog_exclude)
     }
 
-    /// 按该 base 的排除规则剔除目录条目（`None` 规则 ⇒ 原样返回）。
-    ///
-    /// **供「挑选起始模型」的路径使用**（`/login`、启动期目录采纳）：过滤必须发生在
-    /// 「取第一条」**之前** —— 否则起始模型会是一个用不了的模型（实测 MiMo 的目录
-    /// 把语音模型排在最前，`/login` 若不过滤就会登到一个语音模型上）。
-    ///
-    /// 匹配规则见 [`ProviderInfo::catalog_exclude`]：id 的 `-` 分段**精确等于**
-    /// 任一排除词（大小写不敏感）。
+    /// 按该 base 的排除规则剔除目录条目（`None` 规则 ⇒ 原样返回）：**供「挑选起始模型」的路径使用**，过滤必须发生在「取第一条」**之前** —— 否则起始模型会是一个用不了的模型。
     pub fn filter_catalog(&self, api_base: &str, models: Vec<ApiModel>) -> Vec<ApiModel> {
         let Some(tokens) = self.catalog_exclude_for_base(api_base) else {
             return models;
@@ -610,17 +459,7 @@ impl ProviderRegistry {
             .collect()
     }
 
-    /// 该 provider 的**展示用**候选模型 id（未拉到 ⇒ 空），最多 `catalog_limit` 条。
-    ///
-    /// 唯一消费者：`view::build_view`（`/model` 浮层的候选）。模型名只有这一个来源 ——
-    /// 拉不到就是没有，**不做静态回退**（写死的名字必然过时，且会与端点真正提供的
-    /// 模型对不上）。
-    ///
-    /// **只截断展示这条路径**：厂商目录是全量表（实测智谱 17 条），而服务端返回顺序即
-    /// 优先级（当代在前），故 `catalog_limit` 取前 N 条。窗口查询与归属反查**不**走这里 ——
-    /// [`Self::catalog_context_window`] / [`Self::provider_for_model`] 直接读全量
-    /// [`Self::model_cache`]，否则用户手敲一个不在前 N 条里的模型名时，
-    /// 窗口会退回兜底默认值，导致该压缩时不压缩。
+    /// 该 provider 的**展示用**候选模型 id（未拉到 ⇒ 空），最多 `catalog_limit` 条。**只截断展示这条路径**：窗口查询与归属反查直接读全量 [`Self::model_cache`]，否则用户手敲一个不在前 N 条里的模型名时窗口会退回默认值，导致该压缩时不压缩。模型名只有目录一个来源，**不做静态回退**。
     pub fn models_for_provider(&self, name: &str) -> Vec<String> {
         let base = self
             .auth_store
@@ -645,11 +484,7 @@ impl ProviderRegistry {
             .unwrap_or_default()
     }
 
-    /// 目录里该 model 的上下文窗口（token）。**窗口的第一手来源**
-    /// （`Config::context_window_for` 的 ② 级）。
-    ///
-    /// 遍历所有已拉到的目录：同名 id 出现在两家的目录里时，各家报的窗口本就该一致。
-    /// 目录里没有该 id、或该条目没报窗口 ⇒ `None`（调用方回退默认值）。
+    /// 目录里该 model 的上下文窗口（token），**窗口的第一手来源**（`Config::context_window_for` 的 ② 级）；目录里没有该 id 或该条目没报窗口 ⇒ `None`（调用方回退默认值）。
     pub fn catalog_context_window(&self, model: &str) -> Option<usize> {
         self.model_cache
             .values()
@@ -658,12 +493,7 @@ impl ProviderRegistry {
             .and_then(|m| m.context_window)
     }
 
-    /// 哪个 provider 提供该 model —— 跨 provider 选模型时据此切端点
-    /// （`capabilities::set_model`）。
-    ///
-    /// 只认启动期拉到的目录（api_base → provider 反查）。查不到返回 `None`
-    /// （调用方**保持当前 provider 不变** —— 手敲的自定义模型名不该把端点带跑；
-    /// 要显式指定归属就写 `provider/model` 限定名）。
+    /// 哪个 provider 提供该 model —— 跨 provider 选模型时据此切端点（`capabilities::set_model`）。查不到返回 `None`（调用方**保持当前 provider 不变** —— 手敲的自定义模型名不该把端点带跑）。
     pub fn provider_for_model(&self, model: &str) -> Option<String> {
         for (base, models) in &self.model_cache {
             if models.iter().any(|m| m.id == model)
@@ -685,25 +515,7 @@ fn cache_key(api_base: &str) -> &str {
     api_base.trim_end_matches('/')
 }
 
-/// 内置的 model → context window（token）兜底表。
-///
-/// **只收录端点的 `/v1/models` 报不出窗口的模型**。窗口的第一手来源是目录
-/// （[`ProviderRegistry::catalog_context_window`]，`Config::context_window_for` 的 ② 级）
-/// —— 厂商自己在目录里报的值永远比这里新，故本表是 ③ 级：只在目录给不出时用。
-///
-/// | model | window | 依据 |
-/// |---|---|---|
-/// | `MiniMax-M3` | 1M | MiniMax 官方 API 文档模型表 |
-/// | `MiniMax-M2.7` | 204,800 | 同上 |
-/// | `mimo-v2.6-pro` | 1,048,576 | 小米 MiMo 实测（超窗静默截断） |
-/// | `mimo-v2.6-flash` | 1,048,576 | 同上 |
-///
-/// **刻意未收录**：MiniMax 其余模型（如 `MiniMax-Text-01`）。官方口径是「训练 1M /
-/// 推理可达 4M」，两条数字差 4 倍，**API 实际放行哪个无法确证** —— 宁可不填、回退
-/// 兜底默认值，也不编造一个可能让上下文溢出的值。用这些模型的用户
-/// 请写 `~/.yushan/config.json` 覆盖，或让端点自己在目录里报窗口。
-///
-/// 表中值**刻意不取兜底默认值**：若表里全是它，这一级就**测不出来**。
+/// 内置的 model → context window（token）兜底表：**只收录端点的 `/v1/models` 报不出窗口的模型**，是 ③ 级（目录报的值永远比这里新）。表中值**刻意不取兜底默认值**：若表里全是它，这一级就**测不出来**。MiniMax 其余模型**刻意未收录** —— 官方「训练 1M / 推理可达 4M」两条口径差 4 倍，API 实际放行哪个无法确证，宁可不填也不编造一个可能让上下文溢出的值（用户可写 `~/.yushan/config.json` 覆盖，或让端点自己在目录里报）。
 const KNOWN_MODEL_WINDOWS: &[(&str, usize)] = &[
     ("MiniMax-M3", 1_000_000),
     ("MiniMax-M2.7", 204_800),
@@ -711,9 +523,7 @@ const KNOWN_MODEL_WINDOWS: &[(&str, usize)] = &[
     ("mimo-v2.6-flash", 1_048_576),
 ];
 
-/// 查兜底表。未知 model 返回 `None`（调用方回退默认值）。
-///
-/// 生产调用点：`Config::context_window_for` 的 ③ 级（`config.rs`）。
+/// 查兜底表。未知 model 返回 `None`（调用方回退默认值）；生产调用点是 `Config::context_window_for` 的 ③ 级。
 pub fn builtin_context_window(model: &str) -> Option<usize> {
     KNOWN_MODEL_WINDOWS
         .iter()
@@ -721,11 +531,7 @@ pub fn builtin_context_window(model: &str) -> Option<usize> {
         .map(|(_, window)| *window)
 }
 
-/// 网关侧的会话 id：`ys-<pid>-<启动秒>_<纳秒>`，**每进程生成一次**。
-///
-/// 为什么是进程级而不是会话级：模型的构造点（`Config::build_model`）拿不到
-/// `Wiring` 里的会话 id —— 启动期 model 先于 wiring 构造。网关对该值的要求只是
-/// 「一段对话内稳定」，故进程内固定即可；进程 id + 启动时刻保证不同进程不撞。
+/// 网关侧的会话 id：`ys-<pid>-<启动秒>_<纳秒>`，**每进程生成一次** —— 模型的构造点（`Config::build_model`）拿不到 `Wiring` 里的会话 id，而网关只要求「一段对话内稳定」，故进程内固定即可；pid + 启动时刻保证不同进程不撞。
 pub fn session_id() -> String {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
@@ -742,9 +548,7 @@ pub fn session_id() -> String {
     .clone()
 }
 
-/// 构建 /v1/models endpoint 的 URL。
-/// 若 base 已以 "/v1" 或 "/v1/" 结尾，则追加 "/models"。
-/// 否则追加 "/v1/models"。
+/// 构建 /v1/models endpoint 的 URL：base 已以 "/v1" 或 "/v1/" 结尾则追加 "/models"，否则追加 "/v1/models"。
 pub fn build_models_url(api_base: &str) -> String {
     let base = api_base.trim_end_matches('/');
     if base.ends_with("/v1") {
@@ -841,8 +645,7 @@ mod tests {
         let custom = reg.compat_for("custom");
         assert!(!custom.has_reasoning_content);
         assert!(!custom.tool_calls_as_text);
-        // standard() 默认开启流式 usage：env-var 配置落到 custom，
-        // 若默认关闭则 token 统计恒为 0（回归点）。
+        // standard() 默认开启流式 usage：若默认关闭则 token 统计恒为 0。
         assert!(custom.supports_stream_usage);
 
         // 未知 provider 同样回退到 standard() → 默认开启。
@@ -876,8 +679,7 @@ mod tests {
         );
     }
 
-    /// opencode-go 的内置元数据：网关 base 与会话头（**模型名不在这里** —— 它只来自
-    /// 网关的 `/v1/models`）。
+    /// opencode-go 的内置元数据：网关 base 与会话头（**模型名不在这里** —— 它只来自网关的 `/v1/models`）。
     #[test]
     fn test_opencode_go_provider_metadata() {
         let reg = ProviderRegistry::new();
@@ -906,8 +708,7 @@ mod tests {
         assert!(reg.request_headers(None, None).is_empty());
     }
 
-    /// env 直连（`YUSHAN_API_BASE` 指向网关）时 `provider` 恒为 `None`：
-    /// 会话头必须能**只凭 api_base** 得出，否则那条路径每次请求都 400。
+    /// env 直连（`YUSHAN_API_BASE` 指向网关）时 `provider` 恒为 `None`：会话头必须能**只凭 api_base** 得出，否则那条路径每次请求都 400。
     #[test]
     fn test_request_headers_by_api_base_for_env_path() {
         let reg = ProviderRegistry::new();
@@ -932,17 +733,14 @@ mod tests {
         );
     }
 
-    /// 会话 id 在进程内**稳定**：同一进程两次取到的值必须相同，
-    /// 否则网关侧每次请求都是新会话（丢掉路由与缓存亲和）。
+    /// 会话 id 在进程内**稳定**：否则网关侧每次请求都是新会话（丢掉路由与缓存亲和）。
     #[test]
     fn test_session_id_is_process_stable() {
         assert_eq!(session_id(), session_id());
         assert!(session_id().starts_with("ys-"));
     }
 
-    /// 兜底表只覆盖**目录报不出窗口**的模型（MiniMax 那几个）。DeepSeek 的窗口由
-    /// 目录自己报（`catalog_context_window`），表里**不该**再有它的名字 ——
-    /// 那正是「写死的名字必然过时」的现场。
+    /// 兜底表只覆盖**目录报不出窗口**的模型；DeepSeek 的窗口由目录自己报，表里**不该**再有它的名字。
     #[test]
     fn test_builtin_context_window_known() {
         assert_eq!(builtin_context_window("MiniMax-M3"), Some(1_000_000));
@@ -951,10 +749,7 @@ mod tests {
         assert_eq!(builtin_context_window("deepseek-flash"), None);
     }
 
-    /// 未知 model → `None`（由调用方回退默认值）。
-    ///
-    /// 明列 `MiniMax-Text-01`：官方「训练 1M / 推理 4M」两条口径矛盾，**刻意不收录**
-    /// （见表注释）—— 它到底多大只能由端点自己报，或由用户写 config.json。
+    /// 未知 model → `None`（由调用方回退默认值）；`MiniMax-Text-01` **刻意不收录**（见 `Context_WINDOW_FALLBACKS` 注释）。
     #[test]
     fn test_builtin_context_window_unknown_is_none() {
         assert_eq!(builtin_context_window("MiniMax-Text-01"), None);
@@ -1009,9 +804,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `models_for_provider`：**只**返回拉到的目录，未拉到就是空 —— 不再有静态回退。
-    ///
-    /// 变异：把 `models_for_base` 换成读静态表 ⇒ 第一条断言（未拉取 ⇒ 空）变红。
+    /// `models_for_provider`：**只**返回拉到的目录，未拉到就是空 —— 没有静态回退。
     #[test]
     fn test_models_for_provider_is_catalog_only() {
         let mut reg = ProviderRegistry::new();
@@ -1037,8 +830,7 @@ mod tests {
         );
     }
 
-    /// `provider_for_model`：只认目录（经 auth 条目把 base 绑回 provider）；查不到 →
-    /// `None`（调用方保持当前 provider，不猜端点）。
+    /// `provider_for_model`：只认目录（经 auth 条目把 base 绑回 provider）；查不到 → `None`（调用方保持当前 provider，不猜端点）。
     #[test]
     fn test_provider_for_model_resolves_from_catalog() {
         let mut reg = ProviderRegistry::new();
@@ -1102,11 +894,7 @@ mod tests {
         assert_eq!(reg.catalog_context_window("not-in-catalog"), None);
     }
 
-    /// 真实的智谱 `/v1/models` 形状：窗口字段名是 `context_length`（与 `id` 同级），
-    /// 而本仓统一的内部名字是 `context_window` —— `alias` 把两种拼写归一到同一字段。
-    ///
-    /// 变异自检：去掉 `ApiModel::context_window` 上的 `alias = "context_length"` ⇒
-    /// 前两个窗口读成 `None`（第三、四条用本仓拼写，仍为 `Some`），本用例变红。
+    /// 真实的智谱 `/v1/models` 形状：窗口字段名是 `context_length`（与 `id` 同级），靠 `alias` 归一到 `context_window` 字段。
     #[test]
     fn test_api_model_reads_context_length_alias() {
         let body = r#"{"object":"list","data":[
@@ -1125,13 +913,7 @@ mod tests {
         );
     }
 
-    /// 展示上限**只**作用于 `/model` 候选：GLM 的目录塞 5 条（实测服务端顺序的前 3 条
-    /// 加两条更靠后的条目）⇒ 候选恰好前 3 条且**保持服务端顺序**；缓存本体仍是全量，
-    /// 所以不在候选里的条目手敲时仍能查到自己的窗口。
-    ///
-    /// 变异自检：去掉 `models_for_provider` 里的 `take(limit)` ⇒ 第一条断言变成 5 条；
-    /// 改成把截断结果写回 `model_cache` ⇒ 第二条断言变红（后面的条目消失 ⇒ 窗口退回
-    /// 兜底默认值，正是上下文溢出的来源）。
+    /// 展示上限**只**作用于 `/model` 候选，且**保持服务端顺序**；缓存本体仍是全量，所以不在候选里的条目手敲时仍能查到自己的窗口。
     #[test]
     fn test_catalog_limit_truncates_display_only() {
         let mut reg = ProviderRegistry::new();
@@ -1183,8 +965,7 @@ mod tests {
         assert_eq!(reg.catalog_context_window("glm-alias-b"), Some(65_536));
     }
 
-    /// `catalog_limit` 为 `None` 的 provider 全量返回：展示上限是**按 provider 的元数据**，
-    /// 不是全局行为。
+    /// `catalog_limit` 为 `None` 的 provider 全量返回：展示上限是**按 provider 的元数据**，不是全局行为。
     #[test]
     fn test_no_catalog_limit_returns_full_catalog() {
         let mut reg = ProviderRegistry::new();
@@ -1212,8 +993,7 @@ mod tests {
         );
     }
 
-    /// `fetch_targets`：已登录 provider + **env 直连**端点；env 的 base 已被某个
-    /// auth 条目覆盖时**不重复**（同一端点只拉一次）。
+    /// `fetch_targets`：已登录 provider + **env 直连**端点；env 的 base 已被某个 auth 条目覆盖时**不重复**（同一端点只拉一次）。
     #[test]
     fn test_fetch_targets_includes_env_direct_without_duplicating() {
         let mut reg = ProviderRegistry::new();
@@ -1241,10 +1021,7 @@ mod tests {
         assert_eq!(targets[0].1, "sk-auth", "auth 条目的凭证优先");
     }
 
-    /// 两个 GLM 端点的内置元数据：base、方言与「无会话头」。
-    ///
-    /// 两端点的 API key **不通用**（编码端点与通用端点各自发 key），故它们是两个
-    /// 独立 provider —— 各自登录、各自持凭证。
+    /// 两个 GLM 端点的内置元数据：base、方言与「无会话头」；两端点的 API key **不通用**，故它们是两个独立 provider —— 各自登录、各自持凭证。
     #[test]
     fn test_glm_provider_metadata() {
         let reg = ProviderRegistry::new();
@@ -1274,10 +1051,7 @@ mod tests {
         assert_eq!(coding.session_header, None);
     }
 
-    /// MiMo 的内置元数据：base、方言与「无会话头」。
-    ///
-    /// 实测：思考走 `reasoning_content`；端点接受顶层 `reasoning_effort`
-    /// （可用档位另由方言门控）；`tool_calls` 在 `tool_calls` 字段里。
+    /// MiMo 的内置元数据：base、方言与「无会话头」；思考走 `reasoning_content`，端点接受顶层 `reasoning_effort`。
     #[test]
     fn test_mimo_provider_metadata() {
         let reg = ProviderRegistry::new();
@@ -1303,12 +1077,7 @@ mod tests {
         );
     }
 
-    /// **目录过滤**：语音模型与用户禁用的模型不进目录。
-    ///
-    /// 实测 MiMo 的 `/v1/models` 把语音模型排在**最前**，且它们在 chat 端点上
-    /// 必然 400；`ultraspeed` 是用户明确禁用的模型。三者都不得进目录。
-    ///
-    /// 变异：去掉 `catalog_exclude` 过滤 ⇒ 本用例变红。
+    /// **目录过滤**：语音模型与用户禁用的模型不得进目录（它们在 chat 端点上必然 400）。
     #[test]
     fn test_mimo_catalog_excludes_unusable_models() {
         let mut reg = ProviderRegistry::new();
@@ -1369,10 +1138,7 @@ mod tests {
         );
     }
 
-    /// **过滤发生在「取第一条」之前** —— 否则 `/login` 的起始模型会是一个用不了的
-    /// 模型（实测 MiMo 目录首条是 `mimo-v2.5-asr`）。
-    ///
-    /// 变异：把 `filter_catalog` 从「取第一条前」挪到「取第一条后」⇒ 本用例变红。
+    /// **过滤发生在「取第一条」之前** —— 否则 `/login` 的起始模型会是一个用不了的模型。
     #[test]
     fn test_mimo_filter_runs_before_picking_the_first_model() {
         let reg = ProviderRegistry::new();
@@ -1400,8 +1166,6 @@ mod tests {
     }
 
     /// 别的 provider **不过滤**目录：过滤规则只挂在 MiMo 上。
-    ///
-    /// 变异：把过滤规则误用到所有 provider ⇒ 本用例变红。
     #[test]
     fn test_catalog_exclude_only_applies_to_mimo() {
         let mut reg = ProviderRegistry::new();
@@ -1422,8 +1186,7 @@ mod tests {
         );
     }
 
-    /// 种子目录**只**挂在两个 GLM provider 上：其余 provider 的模型名只来自
-    /// 端点自己的 `/v1/models`。
+    /// 种子目录**只**挂在两个 GLM provider 上。
     #[test]
     fn test_seed_catalog_only_for_glm_providers() {
         let reg = ProviderRegistry::new();
@@ -1446,11 +1209,7 @@ mod tests {
         assert_eq!(reg.seed_catalog("nonexistent"), None);
     }
 
-    /// 种子预热契约：**未登录、未发任何请求**时，GLM（及拿不到目录的 `glm-coding`）
-    /// 就已经有候选与窗口。
-    ///
-    /// 变异：去掉 `ProviderRegistry::new()` 里的种子写入 ⇒ 本用例全红（`/model`
-    /// 对 `glm-coding` 会一个候选都没有 —— 它那个端点的 `/v1/models` 实测 404）。
+    /// 种子预热契约：**未登录、未发任何请求**时，GLM（及拿不到目录的 `glm-coding`）就已经有候选与窗口。
     #[test]
     fn test_glm_seed_preheats_catalog_without_login() {
         let mut reg = ProviderRegistry::new();
@@ -1509,14 +1268,7 @@ mod tests {
         );
     }
 
-    /// `fetch_targets` 对**所有已登录 provider** 都拉目录，`Seed` 也不例外。
-    ///
-    /// 种子只是兜底：实测通用端点的 `/v1/models` 可用且返回 `context_length`，真实目录才是
-    /// 模型名与窗口的第一手来源；把它排除会让种子永久遮蔽真实目录（`apply_model_cache`
-    /// 根本没机会覆盖）。编码套餐端点虽然实测 404，代价也只是一次被 `JoinSet` 并行的 5s 超时。
-    ///
-    /// 变异自检：加回 `filter(|p| matches!(p.catalog, CatalogSource::Endpoint))` ⇒
-    /// 已登录的 glm / glm-coding 从 targets 里消失，本用例变红。
+    /// `fetch_targets` 对**所有已登录 provider** 都拉目录，`Seed` 也不例外：种子只是兜底，若不拉真实目录，种子就会永久遮蔽它（`apply_model_cache` 根本没机会覆盖）。
     #[test]
     fn test_fetch_targets_includes_seed_providers() {
         let mut reg = ProviderRegistry::new();
@@ -1562,12 +1314,7 @@ mod tests {
         );
     }
 
-    /// env 直连（`YUSHAN_API_BASE`）无论指向哪个 base 都要拉 —— 包括种子 provider 的 base。
-    ///
-    /// 那条路径 `provider` 恒为 `None`，目录是它与窗口的**唯一**来源；跳过它就只能吃种子
-    /// 的兜底窗口（`glm-5.2` 真实 202,752 会被当成 1M）。
-    ///
-    /// 变异自检：加回对 env base 的 `Seed` 比对 ⇒ 前两条断言变红。
+    /// env 直连（`YUSHAN_API_BASE`）无论指向哪个 base 都要拉 —— 包括种子 provider 的 base：那条路径 `provider` 恒为 `None`，目录是它与窗口的**唯一**来源，跳过就只能吃种子的兜底窗口（`glm-5.2` 真实 202,752 会被当成 1M）。
     #[test]
     fn test_fetch_targets_includes_env_direct_on_seed_base() {
         let mut reg = ProviderRegistry::new();

@@ -1,45 +1,4 @@
-//! 后台命令执行（`bash_bg` → 完成时**自动注入**）的集成验收。
-//!
-//! 被测的是**真实进程链路**：直接构造 [`BackgroundTasks`] + [`BashBgTool`]，在临时目录里
-//! 跑完整链路 —— 启动、真进程、收尸、退码、正文渲染、进程组清理。**不需要模型、不需要凭证、
-//! 不引新依赖。**
-//!
-//! # 结果的取回方式
-//!
-//! 模型面**没有轮询工具**：命令结束时由 sweeper 把结果 `push` 成 `Boundary::Deferred`，
-//! 在下一个轮边界自动进会话。故本文件取结果的路径是**生产路径**的两步 ——
-//! [`BackgroundTasks::snapshot`]（等它离开 `Running`）+
-//! [`BackgroundTasks::take_completions`]（认领完成项）—— 然后交给**唯一渲染点**
-//! [`render_completion`] 断言正文。
-//!
-//! 这里**不驱动 sweeper 与边界源**（那两条由 `app_loop.rs` 的单元测试负责，见
-//! `the_shared_sweeper_reaps_finished_commands`）：本文件验的是「真进程 → 完成项 → 正文」
-//! 这一段，投递的恰好一次 / 未绑定留表 / 补投限流都属于注册表与接线器的职责范围。
-//!
-//! # 覆盖的契约
-//!
-//! | 用例 | 契约 |
-//! |---|---|
-//! | `starting_a_background_command_returns_a_handle_before_it_finishes` | 启动**不等命令结束** |
-//! | `the_completion_carries_the_real_output_and_the_exit_code` | 终态给**退码** + 真输出 + 完整路径 |
-//! | `a_non_zero_exit_code_is_reported_in_the_completion_body` | 退码 ≠ 0 **写在正文里**（消息没有 error 位） |
-//! | `a_second_start_gets_a_fresh_handle` | 句柄**不复用** |
-//! | `cleaning_up_the_session_leaves_no_running_process` | 清理后**进程数 = 0** |
-//! | `oversized_output_reports_the_skipped_bytes_and_the_full_output_path` | 裁剪**报出**跳过量与完整路径 |
-//! | `a_handle_from_another_session_is_reported_as_unknown` | **跨会话句柄不命中** |
-//! | `a_command_that_writes_several_megabytes_to_disk_is_not_killed` | 内核粗闸门**不误杀**正常写盘 |
-//! | `killing_the_command_group_leaves_no_orphan_grandchild` | 杀组后**孙进程也不在** |
-//!
-//! # 隔离
-//!
-//! 临时目录名含**进程内原子序号 + `process::id()`**（`SystemTime::as_nanos()` 在
-//! macOS 只到微秒级，并行测试会撞名 ⇒ 互删文件）。**不改写进程级环境变量** ——
-//! 落盘根目录直接传给 [`BackgroundTasks::new`]，不碰 `YUSHAN_BG_DIR`。
-//!
-//! # 收尾
-//!
-//! [`Fixture`] 的 `Drop` 会杀掉本会话的**全部**后台进程组并删除临时目录 ⇒
-//! 即使断言 panic 也不会留下孤儿进程或残留目录。
+//! 后台命令执行（`bash_bg` → 完成时自动注入）的集成验收：真进程链路，不需模型与凭证，结果只经生产路径 `snapshot` ⇒ `take_completions` ⇒ `finish_delivery` 取回。
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -124,11 +83,7 @@ impl Fixture {
         (handle_of(&label), result.content)
     }
 
-    /// 等一条命令离开 `Running`，再**按生产路径**认领它的完成项。
-    ///
-    /// 等待用 [`BackgroundTasks::snapshot`]（它顺带收尸并执行输出上限闸门 ⇒ 与被测链路
-    /// 同一口径）；认领用 [`BackgroundTasks::take_completions`]，取得后立刻
-    /// [`BackgroundTasks::finish_delivery`] 落状态 —— 与 `app_loop` 的补投顺序一致。
+    /// 等命令离开 `Running` 再按生产路径认领完成项，顺序与 `app_loop` 的补投一致。
     async fn completion(&self, handle: BgHandle) -> BgCompletion {
         let deadline = Instant::now() + CASE_LIMIT;
         loop {
@@ -262,12 +217,7 @@ async fn wait_for_output(path: &Path, needle: &str, limit: Duration) -> String {
     }
 }
 
-/// 启动**不等命令结束**就返回句柄。
-///
-/// 变异：把 `start` 改成等到进程退出再返回 ⇒ 第二条断言（实测耗时 < 4s）变红。
-///
-/// 阈值必须严格小于被测命令时长（5s），才能证明「没有等命令结束」；
-/// 同时要留出并行测试负载下的调度余量（实测曾到 3.05s），故取 4s。
+/// 启动不等命令结束就返回句柄；阈值 4s 须严格小于被测命令时长（5s）且留并行调度余量。
 #[tokio::test]
 async fn starting_a_background_command_returns_a_handle_before_it_finishes() {
     let fixture = Fixture::new("start");
@@ -291,10 +241,7 @@ async fn starting_a_background_command_returns_a_handle_before_it_finishes() {
     );
 }
 
-/// 终态正文给出**退码**、**真输出**、**完整输出路径**。
-///
-/// 变异①：`render_completion` 不读输出文件（正文留空）⇒ 「含真输出」断言变红。
-/// 变异②：`reap` 不落 `Exited(Some(code))` ⇒ 首行变成「被信号杀掉」⇒ 退码断言变红。
+/// 终态正文给出退码、真输出与完整输出路径。
 #[tokio::test]
 async fn the_completion_carries_the_real_output_and_the_exit_code() {
     let fixture = Fixture::new("output");
@@ -328,10 +275,7 @@ async fn the_completion_carries_the_real_output_and_the_exit_code() {
     );
 }
 
-/// 退码 ≠ 0 也必须**写在正文里** —— 完成项是注入会话的一条 `User` 消息，
-/// **没有 `is_error` 位** ⇒ 「失败」这条信息只能由措辞携带。
-///
-/// 变异：`render_completion` 只写「finished」不写退码 ⇒ 第二条断言变红。
+/// 退码 ≠ 0 只能写在正文里 —— 完成项是注入会话的 `User` 消息，没有 `is_error` 位。
 #[tokio::test]
 async fn a_non_zero_exit_code_is_reported_in_the_completion_body() {
     let fixture = Fixture::new("nonzero");
@@ -351,9 +295,7 @@ async fn a_non_zero_exit_code_is_reported_in_the_completion_body() {
     assert!(body.contains("boom"), "正文必须含命令的真输出：{body}");
 }
 
-/// 句柄**不复用**：第一条结束后再启动，拿到的是新号。
-///
-/// 变异：把句柄号改成「复用最小空闲号」⇒ 第二条断言变红（会拿到 bg1）。
+/// 句柄不复用：第一条结束后再启动拿到的是新号。
 #[tokio::test]
 async fn a_second_start_gets_a_fresh_handle() {
     let fixture = Fixture::new("reuse");
@@ -369,9 +311,7 @@ async fn a_second_start_gets_a_fresh_handle() {
     );
 }
 
-/// 清理会话后**没有进程还在跑**。
-///
-/// 变异：`kill_all` 去掉会话之外的过滤或干脆不杀 ⇒ 探活断言变红。
+/// 清理会话后没有进程还在跑。
 #[tokio::test]
 async fn cleaning_up_the_session_leaves_no_running_process() {
     let fixture = Fixture::new("cleanup");
@@ -399,9 +339,7 @@ async fn cleaning_up_the_session_leaves_no_running_process() {
     assert_eq!(handle, BgHandle(1));
 }
 
-/// 输出超限 ⇒ 正文里报出**跳过的字节数**与**完整输出路径**。
-///
-/// 变异：`assemble` 不报裁量、不拼路径 ⇒ 后两条断言变红。
+/// 输出超限 ⇒ 正文里报出跳过的字节数与完整输出路径。
 #[tokio::test]
 async fn oversized_output_reports_the_skipped_bytes_and_the_full_output_path() {
     let fixture = Fixture::new("trim");
@@ -432,12 +370,7 @@ async fn oversized_output_reports_the_skipped_bytes_and_the_full_output_path() {
     );
 }
 
-/// 跨会话的句柄**不命中** —— 表现为「未知句柄」。
-///
-/// 迁移后模型面没有取状态工具，故这条契约落在**注册表的会话核对**上
-/// （`app_loop` 用它把「未知句柄」讲给模型）。
-///
-/// 变异：`snapshot` / `claim_completions` 去掉会话条件 ⇒ 前两条断言变红。
+/// 跨会话的句柄不命中，表现为「未知句柄」—— 迁移后模型面没有取状态工具，核对落在注册表。
 #[tokio::test]
 async fn a_handle_from_another_session_is_reported_as_unknown() {
     let fixture = Fixture::new("crosssession");
@@ -470,9 +403,7 @@ async fn a_handle_from_another_session_is_reported_as_unknown() {
     );
 }
 
-/// 内核侧的写盘限额是**粗闸门** ⇒ 正常写几 MiB 的命令**不被杀**。
-///
-/// 变异：把内核限额设成输出上限 ⇒ 命令吃 `SIGXFSZ` ⇒ 退码与落盘大小两条断言变红。
+/// 内核侧的写盘限额是粗闸门，不能设成输出上限 —— 否则正常写几 MiB 的命令吃 `SIGXFSZ`。
 #[tokio::test]
 async fn a_command_that_writes_several_megabytes_to_disk_is_not_killed() {
     let fixture = Fixture::new("bigwrite");
@@ -498,9 +429,7 @@ async fn a_command_that_writes_several_megabytes_to_disk_is_not_killed() {
     );
 }
 
-/// 杀进程组 ⇒ **孙进程也不在**（先杀后收 + 进程组）。
-///
-/// 变异：`kill_group` 只杀 leader（不带 `-pid` 进程组）⇒ 孙进程探活断言变红。
+/// 杀进程组 ⇒ 孙进程也不在（先杀后收 + 进程组）。
 #[tokio::test]
 async fn killing_the_command_group_leaves_no_orphan_grandchild() {
     let fixture = Fixture::new("grandchild");
@@ -541,16 +470,11 @@ async fn killing_the_command_group_leaves_no_orphan_grandchild() {
     );
 }
 
-/// 慢速写输出的命令在**跑着的时候**就被输出闸门杀掉 —— 顺带证明
-/// `wait_for_output` 观察到的中间态**不是**终态（因此下面那条断言才有意义）。
-///
-/// 变异：把 `enforce_output_cap` 的 `stat` 闸门去掉（只留内核粗闸门）⇒ 输出
-/// 会一路写到内核限额（64 MiB）才被杀 ⇒ 本用例的「文件停在 2 MiB 量级」断言变红。
+/// 慢速写输出的命令在跑着时就被输出闸门杀掉；只有 `stat` 闸门存在才会停在 2 MiB 量级（内核限额 64 MiB）。
 #[tokio::test]
 async fn the_output_cap_kills_a_runaway_command_while_it_is_still_writing() {
     let fixture = Fixture::new("cap");
-    // 每 1s 写 1 MiB、共 8 块 ⇒ 远慢于闸门节奏（20ms 一查）⇒ 一定在「还在写」时被抓到；
-    // 而全部写完是 8 MiB ⇒ 被闸门兜住的证据是「文件停在 2 MiB 量级」。
+    // 每 1s 写 1 MiB、共 8 块，远慢于闸门节奏（20ms 一查），故一定在还在写时被抓到。
     let (handle, content) = fixture
         .start(
             "i=0; while [ \"$i\" -lt 8 ]; do \

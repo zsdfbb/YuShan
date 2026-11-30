@@ -1,11 +1,4 @@
-//! assistant markdown → owned `Line` —— 库胶水 + 表格窄屏守卫（设计 §2.2 / §2.6）。
-//!
-//! 本模块是 `tui_markdown` 的唯一「调用点」：把库返回的 `Text<'a>` 收成
-//! `Vec<Line<'static>>`（缓存需要 owned），并在返回前执行**表格窄屏守卫** —— 库不保证
-//! 表格输出行宽 ≤ `width`，越界的**表格行**会被消费方的 `Paragraph` 二次折行、损坏表格（设计 §2.6）。
-//! 守卫**只针对表格行**：库不 wrap 正文，正文超宽是常态、由 `Paragraph` 折行。
-//!
-//! `tui_markdown::` 路径只准出现在 `md.rs` / `styles.rs`（R6 缓解）。
+//! assistant markdown → owned `Line`（旧 `tui_markdown` 的唯一调用点），返回前执行**表格窄屏守卫**：表格行超宽则整条退回 raw，否则会被 `Paragraph` 二次折行而损坏表格。
 
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
@@ -13,10 +6,7 @@ use tui_markdown::Options;
 
 use crate::styles::AssistantStyles;
 
-/// 表格框线字符（库画表格只用这些）。产出行含其中任一字符即视为**表格行**。
-///
-/// **不把 `─` 作判据** —— 分隔线 `---` 是三个普通连字符（U+002D），不是制表符（U+2500）。
-/// 用框线字符判定即可覆盖嵌套在列表 / 引用里的表格（它们的行同样含框线字符）。
+/// 表格框线字符（库画表格只用这些），产出行含其中任一字符即视为**表格行**；**不把 `─` 作判据**（分隔线 `---` 是 `U+002D`）。
 const TABLE_FRAME_CHARS: [char; 10] = ['│', '┌', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘'];
 
 /// 该行是否为表格行（含任一框线字符）。
@@ -26,16 +16,7 @@ fn is_table_line(line: &Line<'static>) -> bool {
         .any(|s| s.content.chars().any(|c| TABLE_FRAME_CHARS.contains(&c)))
 }
 
-/// 渲染一条 assistant markdown。
-///
-/// `width` 是**表格可用的总列数**（含边框、内边距、外层列表/引用前缀）—— 库只对表格用宽度，
-/// 正文 wrap 仍交给消费方的 `Paragraph`（设计 §2.3）。返回 owned 行，便于缓存。
-///
-/// **表格守卫内置**：渲染完成后，只对**表格行**（含框线字符者）量 [`Line::width`]，
-/// **任一行 > `width` 即整条退回 raw**（按 `\n` 切成无样式纯文本，不折行）。正文行超宽**不触发**
-/// 回退 —— 库不 wrap 正文（`Options::table_width` 只作用于表格单元格），长于窗宽的段落本就是
-/// 超宽行，若按「任一行超宽」判定会把每条稍有长度的回答整条退成纯文本、静默关掉 Markdown 渲染
-/// （设计 §2.6 / 不变量 3）。故返回的**已是最终产物**，调用方与缓存无需再判断。
+/// 渲染一条 assistant markdown；`width` 是**表格可用的总列数**，正文 wrap 交给消费方的 `Paragraph`，且**表格守卫内置**：只对含框线字符的行量宽，任一行 > `width` 即整条退回 raw（正文行超宽不触发）。
 pub(crate) fn render(src: &str, width: usize, styles: AssistantStyles) -> Vec<Line<'static>> {
     #[cfg(test)]
     record_render_call();
@@ -45,8 +26,7 @@ pub(crate) fn render(src: &str, width: usize, styles: AssistantStyles) -> Vec<Li
     let text =
         tui_markdown::from_str_with_options(src, &Options::new(styles).table_width(table_width));
 
-    // `Text` / `Line` / `Span` 都没有 `into_owned`；字段是 pub 的，手写 owned 转换。
-    // **务必保留 `Line::style` 与 `Line::alignment`** —— 库会写这两者（对齐、行级样式）。
+    // `Text` / `Line` / `Span` 都没有 `into_owned`，故手写 owned 转换；**务必保留 `Line::style` 与 `Line::alignment`**。
     let lines: Vec<Line<'static>> = text
         .lines
         .into_iter()
@@ -55,10 +35,7 @@ pub(crate) fn render(src: &str, width: usize, styles: AssistantStyles) -> Vec<Li
                 .spans
                 .into_iter()
                 .map(|span| {
-                    // 库对**正文** span 不给前景色（继承终端前景）。主题要能决定正文
-                    // 颜色，就必须在这里补上 `fg` 槽位 —— 否则白底终端上正文与主题
-                    // `bg` 可能撞成一片。**只补无前景的**：库明确上了色的 span
-                    // （标题 / 代码 / 引用 / alert…）保持原样，故语法层的语义不受影响。
+                    // 库对**正文** span 不给前景色（继承终端前景），这里必须补上 `fg` 槽位，否则白底终端上正文与主题 `bg` 撞成一片；**只补无前景的**。
                     let mut style = span.style;
                     if style.fg.is_none() {
                         style = style.fg(styles.palette().fg);
@@ -66,18 +43,14 @@ pub(crate) fn render(src: &str, width: usize, styles: AssistantStyles) -> Vec<Li
                     Span::styled(span.content.into_owned(), style)
                 })
                 .collect();
-            // `alignment` 字段是 `Option<Alignment>`，而 `Line::alignment()` setter 只收
-            // `Alignment`（会丢掉"未设置"态）—— 直接写字段以原样保留。
+            // `Line::alignment()` setter 只收 `Alignment`（会丢掉「未设置」态）—— 直接写字段以原样保留。
             let mut owned = Line::from(spans).style(line.style);
             owned.alignment = line.alignment;
             owned
         })
         .collect();
 
-    // 表格窄屏守卫（设计 §2.6）：库**不保证**表格输出行宽 ≤ width —— 当
-    // `width < (3N+1) + Σ(每列最宽单字素宽)` 时它不截断、直接超宽。这里量一遍**表格行**的显示
-    // 宽度，任一行 > width 即整条退回 raw。守卫**不依赖**该 `(3N+1)+Σ` 公式（它只解释"为何
-    // 溢出"；硬编码成阈值常数会随列数 / CJK / 嵌套前缀失真）。**正文行不参与判定**（见函数文档）。
+    // 表格窄屏守卫：库当 `width < (3N+1) + Σ(每列最宽单字素宽)` 时直接产出超宽行；只量**表格行**，正文行不参与判定。
     if lines
         .iter()
         .any(|line| is_table_line(line) && line.width() > width)
@@ -85,12 +58,7 @@ pub(crate) fn render(src: &str, width: usize, styles: AssistantStyles) -> Vec<Li
         return raw_plain_lines(src);
     }
 
-    // CJK 断点（设计 §2.11）：CJK 字素之间没有空格，`Paragraph` 的 `WordWrapper`
-    // 只在空白处断行 ⇒ 一整串中文被当作**一个词**，放不进当前行就整体移到下一行，
-    // 首行只剰它与行尾之间的空白。插 U+200B（宽 0 的断点）后才能逐字填充。
-    //
-    // 位置在**表格守卫之后**：守卫量 `Line::width()`（ZWSP 宽 0，不影响），
-    // 但要保 raw 回退的产物仍是未插断点的源文本。
+    // CJK 断点：必须在**表格守卫之后**（保证 raw 回退的产物仍是未插断点的源文本）。
     let code = styles.palette().code;
     lines
         .into_iter()
@@ -98,11 +66,7 @@ pub(crate) fn render(src: &str, width: usize, styles: AssistantStyles) -> Vec<Li
         .collect()
 }
 
-/// 逐 span 插 CJK 断点，保留 span 样式与行级样式 / 对齐。
-///
-/// 逐 span 而不是拼成整串再插：拼接会抹掉每个 span 各自的样式。
-/// **代码行不插**（行级前景 == `palette().code`，库用它标记围栏码）：代码要可复制、
-/// 可粘贴执行，而 ZWSP 是零宽的不可见字符，静默进入源码会变成难查的编译错误。
+/// 逐 span 插 CJK 断点（拼接再插会抹掉各 span 样式）；**代码行不插**，ZWSP 静默进入源码会变成难查的编译错误。
 fn insert_cjk_breakpoints(line: Line<'static>, code: Color) -> Line<'static> {
     if line.style.fg == Some(code) {
         return line;
@@ -122,21 +86,14 @@ fn insert_cjk_breakpoints(line: Line<'static>, code: Color) -> Line<'static> {
     owned
 }
 
-/// 退化路径：按 `\n` 原样切行得**无样式、不折行**纯文本。
-///
-/// 不变量 3 只约束**表格行**；正文折行归消费方的 `Paragraph`（`wrap(trim:false)`），
-/// 预折行会把单词 / URL 从中间截断，属无谓加码（设计 §2.10）。
-///
-/// 自洽性：raw 行是**源文本**（ASCII `|` 等），不含框线字符 ⇒ 不会被本模块的表格判定命中。
+/// 退化路径：按 `\n` 原样切行得**无样式、不折行**纯文本（预折行会把单词 / URL 从中间截断）；raw 行是源文本、不含框线字符，不会被表格判定命中。
 fn raw_plain_lines(src: &str) -> Vec<Line<'static>> {
     src.split('\n')
         .map(|logical| Line::from(logical.to_owned()))
         .collect()
 }
 
-// ---------------------------------------------------------------------------
 // 测试打点：只数「解析」实际发生次数（N7 断言 ≤ 11），不依赖任何计时。
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 thread_local! {
@@ -189,10 +146,7 @@ fn main() {}
 | a | b |
 ";
 
-    /// 触发**全部 23 个 `StyleSheet` 方法**的固定文档：front matter / h1–h6 / 标题属性 /
-    /// 段落（粗斜删码链接图片 + 内联 HTML）/ 引用 / 无序 + 有序 + task 列表 / 围栏码 /
-    /// 行内 + 独立数学 / 脚注引用 + 定义 / 定义列表 / 分隔线 / 表格（表头 + 数据 + 对齐）/
-    /// 五种 GFM alert。
+    /// 触发**全部 23 个 `StyleSheet` 方法**的固定文档：front matter / h1–h6 / 段落 / 引用 / 各类列表 / 围栏码 / 数学 / 脚注 / 定义列表 / 分隔线 / 表格 / 五种 GFM alert。
     const ALL_ELEMENTS: &str = "\
 ---
 title: Meta
@@ -312,11 +266,7 @@ Term
             .collect()
     }
 
-    /// **CJK 断点让首行填满**：一整段无空格中文必须逐字填到行尾，
-    /// 而不是把整串当成一个词推到下一行（那样首行只剩前缀几个字）。
-    ///
-    /// 变异：去掉 `render` 出口的 `insert_cjk_breakpoints` ⇒ 首行只有 `width` 的一半
-    /// 以下 ⇒ 红。
+    /// **CJK 断点让首行填满**：一整段无空格中文必须逐字填到行尾，而不是整串被推到下一行。
     #[test]
     fn cjk_breaks_fill_the_first_row() {
         // 全角中文、无任何空格：`WordWrapper` 找不到断点，整串是一个「词」。
@@ -336,11 +286,7 @@ Term
         }
     }
 
-    /// **代码行不插断点**：代码要能原样复制、粘贴执行，而 ZWSP 是零宽不可见字符，
-    /// 混进源码会变成难查的编译错误。
-    ///
-    /// 变异：`insert_cjk_breakpoints` 去掉「行级前景 == `palette().code` 就返回原样」
-    /// 这一条 ⇒ 代码块里的中文注释被插断点 ⇒ 红。
+    /// **代码行不插断点**：代码要能原样复制、粘贴执行，而 ZWSP 是零宽不可见字符。
     #[test]
     fn cjk_breaks_skip_code() {
         let src = "```rust\nfn f() { // 中文注释\n}\n```\n";
@@ -369,10 +315,7 @@ Term
         );
     }
 
-    /// 一行里所有 span 内容的拼接（用于内容级断言）。
-    ///
-    /// **剔除 ZWSP**：`render` 给正文插了 U+200B 断点，它会把中文子串切开。
-    /// 内容级断言关心「文字与顺序」，不关心断点位置 —— 断点自测。
+    /// 一行里所有 span 内容的拼接（用于内容级断言）；**剔除 ZWSP**，否则中文子串被断点切开。
     fn flat(line: &Line<'static>) -> String {
         crate::breakpoints::strip_breakpoints(
             &line
@@ -412,10 +355,7 @@ Term
         out
     }
 
-    /// 存在**内容等于 `content`** 且满足 `pred` 的 span。
-    ///
-    /// 比较前剔除断点：`render` 给正文插了 U+200B，中文 span 会被切成多段，
-    /// 直接比原文不再命中。
+    /// 存在**内容等于 `content`** 且满足 `pred` 的 span（比较前剔除断点，否则中文 span 已被切成多段）。
     fn has_span(lines: &[Line<'static>], content: &str, pred: impl Fn(&Span) -> bool) -> bool {
         lines.iter().any(|l| {
             l.spans.iter().any(|s| {
@@ -515,11 +455,7 @@ Term
         );
     }
 
-    /// 回归：代码（行内 + 围栏块）**不产出任何背景色**。
-    ///
-    /// `code()` 同时作用于行内码与围栏代码块，而围栏块是整行级样式 —— 底色会让长代码块
-    /// 糊成一大片、并给缩进 / 行尾空白染色。故此处按产物扫描：任一行级或 span 级样式
-    /// 都不许带 `bg`。
+    /// 回归：代码（行内 + 围栏块）**不产出任何背景色** —— 围栏块是整行级样式，底色会糊成一大片。
     #[test]
     fn code_never_paints_a_background() {
         let lines = r(
@@ -537,8 +473,7 @@ Term
         );
     }
 
-    /// 代码**不分语言**：rust / python / json 围栏块与行内码共用同一个代码色；
-    /// 围栏行不进产物，字符逐字不变。
+    /// 代码**不分语言**：rust / python / json 围栏块与行内码共用同一个代码色。
     #[test]
     fn every_code_block_shares_one_style() {
         let src = "\
@@ -581,18 +516,13 @@ def f(x):
         );
     }
 
-    /// N3 附加（R3）：**逐元素非空性** —— 用一份**触发全部 23 个 `StyleSheet` 方法**的文档渲染，
-    /// 逐条断言每种元素都被本模块的样式表着色（而非 vacuous 地漏过）。
-    ///
-    /// 判据一律是「等于某主题的某槽位」：漏覆写某个方法 ⇒ 该元素取到库默认色 ⇒ 不等于任何槽位 ⇒ 红。
-    /// 全产物范围的「产出色 ∈ 主题调色板」扫描由 [`test_no_default_color_leak_per_theme`] 承担。
+    /// N3 附加（R3）：**逐元素非空性** —— 用触发全部 23 个 `StyleSheet` 方法的文档渲染，逐条断言每种元素都被本模块的样式表着色。
     #[test]
     fn n3_every_element_is_colored() {
         let lines = r(ALL_ELEMENTS, 120);
         let p = base_palette();
 
         // ---- 非空性：逐条确认 23 个样式点确被本输入触发（否则泄漏断言是 vacuous）----
-        // 1 heading（各级，行级 `accent`；标题标记已置空 ⇒ 行文本恰为标题文本）
         for h in ["H1", "H2", "H3", "H4", "H5", "H6"] {
             assert!(
                 lines
@@ -643,8 +573,7 @@ def f(x):
                 .any(|l| flat(l) == "title: Meta" && fg(l.style) == Some(p.muted)),
             "metadata_block 未触发"
         );
-        // 7 heading_marker 置空已由上面「heading 行恰为 H1..H6、无 `#` 前缀」钉住
-        // 8 code_block_fence 置空
+        // 7 heading_marker 置空已由上面「heading 行恰为 H1..H6、无 `#` 前缀」钉住；8 code_block_fence 置空
         assert!(!flat_all(&lines).contains("```"), "code_block_fence 未置空");
         // 9 html
         assert!(
@@ -738,19 +667,7 @@ def f(x):
         // 全产物范围的「产出色 ∈ 主题调色板」扫描见 `test_no_default_color_leak_per_theme`。
     }
 
-    /// C5（R3）：**逐主题扫全部产物**，断言没有任何 `Span` / 行携带主题色板之外的颜色。
-    ///
-    /// 漏覆写砦任一 `StyleSheet` 方法 ⇒ 该元素取到 `DefaultStyleSheet` 的具名色（蓝 / 绿 /
-    /// cyan / 白字黑底 / dim…）⇒ 落不进 10 个槽位 ⇒ 红。逐主题跑：写死成默认主题色的
-    /// 实现同样会红。
-    ///
-    /// **前景与背景都查**：只看 `fg` 会漏掉「白字黑底」这类只改背景的默认配色（`code()` 的默认
-    /// 形态正是其一）。产出色在 `md.rs` 里只会是 `None` 或色板值（`bg` 恒为 `None`）：
-    /// 库给字体形态叠加的除外，那不影响颜色。
-    /// 正文（库不给前景的 span）必须取当前主题的 `fg` —— 否则白底终端上正文与主题
-    /// `bg` 可能撞成一片，「换主题」对最该换的那部分文本失效。
-    ///
-    /// 变异：删掉 `render` 里「`style.fg.is_none()` ⇒ 补 `fg`」那段 ⇒ 本用例红。
+    /// C5（R3）：**逐主题扫全部产物**，断言没有 `Span` / 行携带主题色板之外的颜色（前景与背景都查）。
     #[test]
     fn body_text_takes_fg_slot_per_theme() {
         for kind in ThemeKind::ALL {
@@ -806,10 +723,7 @@ def f(x):
         }
     }
 
-    /// N5：表格窄屏守卫 —— 任意宽度下，凡**含框线字符**的行显示宽度都不得超过 `width`。
-    ///
-    /// 回退分支的 raw 行是源文本（ASCII `|`），不含框线字符，故该判定对它天然 vacuous
-    /// （不需要为 CJK 放宽 `width.max(2)`）。
+    /// N5：表格窄屏守卫 —— 任意宽度下，凡**含框线字符**的行显示宽度都不得超过 `width`；raw 行是源文本，该判定对它天然 vacuous。
     #[test]
     fn n5_table_never_exceeds_width() {
         let ascii2 = "| a | b |\n| - | - |\n| c | d |\n";
@@ -844,8 +758,7 @@ def f(x):
         }
     }
 
-    /// 边界：空串 / 半截围栏 / 深嵌套引用 / 超长正文 / 只有表头 / emoji 都不 panic；
-    /// 且凡含框线字符的行 ≤ width（正文行不再受宽度约束）。
+    /// 边界：空串 / 半截围栏 / 深嵌套引用 / 超长正文 / 只有表头 / emoji 都不 panic，且凡含框线字符的行 ≤ width。
     #[test]
     fn edge_inputs_do_not_panic_and_table_stays_within_width() {
         let cases = [
@@ -870,8 +783,7 @@ def f(x):
         }
     }
 
-    /// 正面用例（替换旧「超长单行退 raw 并折行」）：正文超宽**不触发**回退、也**不预折行** ——
-    /// 折行归消费方的 `Paragraph`。故 `"z"×100` 应为**一条**未折行的行，而非 10 条。
+    /// 正文超宽**不触发**回退、也**不预折行**（折行归消费方的 `Paragraph`），故 `"z"×100` 应为一条未折行的行。
     #[test]
     fn long_plain_line_is_not_prewrapped() {
         let lines = r(&"z".repeat(100), 10);
@@ -879,8 +791,7 @@ def f(x):
         assert_eq!(flat(&lines[0]), "z".repeat(100), "内容须原样保留");
     }
 
-    /// N5 反面（R13 / 变异 ⑥）：长于 `width` 的正文**必须保住 Markdown 样式**，
-    /// 不得因「有行超宽」而整条退回 raw。
+    /// N5 反面：长于 `width` 的正文**必须保住 Markdown 样式**，不得因「有行超宽」而整条退回 raw。
     #[test]
     fn narrow_width_long_prose_keeps_markdown_styles() {
         let src = "# 标题\n\n这是一段非常长的正文，明显超过窗口宽度，并且含有**粗体**内容，\

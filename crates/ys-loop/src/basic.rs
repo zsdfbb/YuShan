@@ -18,76 +18,41 @@ use ys_tool::{Tool, ToolContext, ToolError, ToolRegistry};
 
 const MAX_CONSECUTIVE_ERRORS: u32 = 3;
 
-/// 被截断的那批工具调用的统一回喂话术。必须**模型可读、能自愈**：
-/// 点明「没执行、别以为成功了」，并给出可行的下一步。
+/// 被截断的那批工具调用的回喂话术：必须点明「没执行、别以为成功了」并给出下一步。
 const TRUNCATED_TOOL_NOTICE: &str = "tool call was NOT executed: the model response was truncated \
      (output token limit reached). Re-issue this call with a smaller payload, or split it into \
      several calls.";
 
-/// 空响应的**一次性催促**话术：直接点名缺失的两样产出，并要求「给答案或发工具调用」。
-///
-/// 只在模型「只有思考、没有正文也没有工具调用」且 `finish_reason == Stop` 时发一次；
-/// 仍空才收为 `NoOutput`。措辞刻意排除「只回思考」——那正是要治的形态。
+/// 空响应的一次性催促话术；只在「无正文、无工具调用、且 `finish_reason == Stop`」时发一次，仍空才收 NoOutput。
 const EMPTY_RETRY_PROMPT: &str = "You produced no visible output (no text and no tool call). \
      Respond now: either give your answer, or make a tool call — do not reply with only reasoning.";
 
-/// 纯文本被截断后**续写一次**的催促话术。截断只代表「这一轮没说完」，不是回合结束，
-/// 故回喂这条提示并 `continue`，让模型从断点接着把任务做完 —— 而不是把回合终结在半个
-/// 回答上（那正是「一撞截断就停、任务没做完」的故障）。
-///
-/// 与 `TRUNCATED_TOOL_NOTICE` 同源但**不同形态**：工具批被作废时回喂的是一条 `ToolResult`
-/// 错误；纯文本截断时没有工具可配对，回喂的是一条 `User` 催促消息。措辞点明「没说完」、
-/// 要求接着做，并提示「正要发工具调用就用更小的 payload」。
+/// 纯文本被截断后续写一次的催促话术（回喂为一条 `User` 消息）：截断只代表这一轮没说完，不是回合结束。
 const TRUNCATED_CONTINUE_PROMPT: &str = "Your previous response was cut off by the output token \
      limit before it finished — this was not the end of your turn. Continue from exactly where \
      you left off; do not repeat what you already said. If you were about to make a tool call, \
      make it now (use a smaller payload if it is large).";
 
-/// 「闷头干活」提醒：本回合连续工具调用已达阀值而模型未输出正文时，主循环把它作为
-/// 一条 `User` 消息补进**下一轮的请求**（不落 session）。
-///
-/// 措辞四要点：
-/// 1. **点名事实**（你已经连续调了 N 次工具）—— 模型看不到这个计数，必须告诉它；
-/// 2. **点名代价**（每次调用都要一次完整模型往返）—— 否则模型会以为“少说话 = 更快”，
-///    而实测工具执行只占墙钟 2.8%，静默省不掉往返（那段 38 条静默实际让用户等了 9.4 分钟）；
-/// 3. **限定形态**（**一句话**、不超 120 字符、只说在做什么）—— 与系统提示里那条同源。
-///    「一句」比纯字符数更好执行：模型按句组织语言，按字符数反而要先数。
-/// 4. **禁止扩写**（不解释理由、不重述已找到的东西）—— 否则提醒会适得其反，
-///    变成又一段要反复重读的长文。
+/// 「闷头干活」提醒（补进下一轮请求、不落 session）：点名连续调用次数与往返代价，只要一句话且禁止扩写。
 const NARRATION_NUDGE_PROMPT: &str = "You have run several tool calls in a row without saying \
      anything to the user. Each call costs a full model round-trip, so silence does not make this \
      faster — it only leaves the user watching nothing happen. Before your next tool call, write \
      one short sentence (at most 120 characters) telling the user what you are doing right now. \
      One sentence only — do not explain your reasoning and do not restate what you already found.";
 
-/// A4 批处理提醒：回合内累计工具调用到阈值、且模型当前仍在「一轮一调用」时，主循环把它
-/// 作为一条 `User` 消息补进**下一轮的请求**（不落 session）。
-///
-/// 纯常量、不做数字插值（ADR-0024「同内容恒同字节」）。只陈述代价、**不规定形状**：
-/// 模型每条 `bash` 已平均含 4 个以上 shell 步骤，硬性要求「一条消息发多个调用」会诱导
-/// 它把一条管道拆成多次 `bash`。末尾的 `Keep dependent steps separate.` 是必需句，
-/// 否则会诱导它对有依赖的步骤做无效批处理。
+/// A4 批处理提醒（补进下一轮请求、不落 session）；纯常量不插值，末尾 `Keep dependent steps separate.` 是必需句。
 const BATCH_NUDGE_PROMPT: &str = "Harness hint: this turn has made many tool calls, and most \
      messages carried only one. Every message is a full model round-trip. If the next lookups \
      are independent of each other, cover them in one message or one call — `read` accepts \
      `paths=[...]` and `grep` accepts `paths=[...]`, and independent read-only calls sent \
      together run in parallel. Keep dependent steps separate.";
 
-/// A6 轮数软提醒：回合内轮数到阈值时补进**下一轮请求**（不落 session、不中断回合）。
-///
-/// 只要求「汇报进展或收敛」，不规定具体动作 —— 到阀的回合可能仍在正常探索，
-/// 提醒的作用是让用户看到当前位置，而不是强行终止。
+/// A6 轮数软提醒：补进下一轮请求（不落 session、不中断回合），只要求汇报进展或收敛。
 const SOFT_ROUND_ADVICE: &str = "Harness hint: this turn has run for many rounds without \
      converging. If you are still exploring, stop and report: what is done, what is blocked, and \
      what you need from the user. Do not keep probing without telling the user where things stand.";
 
-/// A4 批处理提醒计数推进。
-///
-/// - 累计本轮工具调用数（**单调，不因某一轮多调用而重置**）。
-/// - 到阈值 **且** 当前 `tpr < 1.5` ⇒ 返回 `true` 并把阈值翻倍。
-/// - `tpr >= 1.5`（模型已经在批处理）⇒ **不触发、也不推进阈值**；下一轮再判。
-///   这正是旧判据的缺陷所在：旧判据按「连续单调用轮」计数，中间夹一轮多调用就清零，
-///   实测只触发 4/10 次且多落在回合末尾。
+/// A4 批处理提醒计数推进：累计调用数到阈值且 `tpr < 1.5` 则返回 `true` 并把阈值翻倍。
 fn advance_batch_nudge(
     calls: usize,
     rounds: u32,
@@ -98,8 +63,7 @@ fn advance_batch_nudge(
     if *threshold == 0 || *cumulative < *threshold {
         return false;
     }
-    // tpr < 1.5  ⇔  cumulative / rounds < 3/2  ⇔  cumulative * 2 < rounds * 3
-    // 用 u64 相乘避免溢出；`rounds == 0` 时视为 tpr 0（会触发），但调用点保证 rounds >= 1。
+    // tpr < 1.5 ⇔ cumulative * 2 < rounds * 3；用 u64 相乘避免溢出。
     if (*cumulative as u64) * 2 < (rounds as u64) * 3 {
         *threshold = threshold.saturating_mul(2);
         true
@@ -108,18 +72,13 @@ fn advance_batch_nudge(
     }
 }
 
-/// 一次工具调用的超时预算：**工具声明值优先** → 否则 `limits.bash_timeout` → 否则 300s。
-///
-/// 「优先」而非取 min：`bash_timeout` 管的是「shell 命令多久算卡死」，不该成为长任务
-/// 工具（如 subagent 派发）的上限。
+/// 一次工具调用的超时预算：工具声明值优先 → 否则 `limits.bash_timeout` → 否则 300s。
 fn tool_budget(tool: &dyn Tool, limits: &ys_component::RunLimits) -> Duration {
     tool.timeout()
         .unwrap_or_else(|| Duration::from_secs(limits.bash_timeout.unwrap_or(300)))
 }
 
 /// 收卷轮的触发原因。
-///
-/// 两者都是「到点」：轮数约束 token 成本，墙钟约束时间风险（工具卡住、单轮特别慢）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FinalReportCause {
     /// 撞 `max_rounds`。
@@ -128,13 +87,7 @@ enum FinalReportCause {
     WallClock,
 }
 
-/// 判定本回合是否**到点**（轮数 / 墙钟）。
-///
-/// 返回 `None` = 正常跑下一轮；`Some(cause)` = 已到点。
-///
-/// ⚠️ **本函数与 `final_report_prompt` 无关**：到点与否是硬事实，而「到点后
-/// 是收卷还是直接切断」是调用点的策略。两者合并写会把「未配提示词 ⇒ 不判上限」
-/// 当成副作用 —— 那会让 `max_rounds` 对未配置的调用方完全失效（回合永不结束）。
+/// 判定本回合是否到点；与「到点后收卷还是切断」分开，否则未配提示词的调用方会失去 `max_rounds`。
 fn deadline_reached(
     limits: &ys_component::RunLimits,
     rounds: u32,
@@ -145,8 +98,7 @@ fn deadline_reached(
         return Some(FinalReportCause::MaxRounds);
     }
     match limits.wall_clock {
-        // `final_report_grace` 是**给收卷轮自己的**宽限：进入收卷轮后墙钟判定推迟
-        // 这么多，否则一个在预算到点前一瞬进入的收卷轮会立刻被判超时、白跑一趟。
+        // `final_report_grace` 是给收卷轮自己的宽限：否则刚进入收卷轮就会立刻被判超时。
         Some(budget) if elapsed >= budget + limits.final_report_grace => {
             Some(FinalReportCause::WallClock)
         }
@@ -159,33 +111,18 @@ enum BoundaryDrain {
     /// 没有待处理的边界消息。
     Empty,
     /// 至少取到一条 `Steer` / `Deferred` —— 已 append 进会话并发出对应事件。
-    /// `Abort` 在这里被消化成 `Cancelled` 收场（见 [`drain_boundary`]）。
     Consumed,
     /// 命中 `Abort`：调用方须以 `Cancelled` 收场。
     Aborted,
 }
 
-/// 轮边界：拉取中途插话（steering）、后台结果（deferred）、手动压缩请求与中止
-/// （abort），保持入队顺序。
-///
-/// 不增 rounds、不改 turn —— `Steer` 是轮内的额外输入，不是新一轮。
-///
-/// **收场前也要调用**：模型给出**最终答复**（无工具调用）那条路不经过下一轮，
-/// 若不在收场前拉一次，这段窗口内到达的 `Steer` / `Deferred` / `Compact` 会随边界源
-/// 一起销毁 —— 用户在模型正要收尾时插的话会**静默消失**。故收场前补一次拉取，
-/// 取到 `Steer` / `Deferred` 就**继续本轮循环**（模型下一轮就能看到它），让「轮边界
-/// 总是存在」成为真的不变量，而不是「下一轮才有边界」。
-///
-/// `Abort` 在这里被消化成 `Cancelled` 收场（调用方据 [`BoundaryDrain::Aborted`] 收尾）。
-///
-/// `rounds` 只用于 `RoundUsage { purpose: Compaction }` 的轮号（与自动压缩同口径）。
+/// 轮边界：拉取插话/后台结果/手动压缩/中止（保持入队顺序、不增 rounds）；收场前也必须调一次，否则收尾窗口的插话会静默消失。
 async fn drain_boundary(
     ctx: &mut RuntimeContext<'_>,
     rounds: u32,
     compaction: &mut Usage,
 ) -> Result<BoundaryDrain, LoopError> {
-    // **先克隆 `Arc` 再循环**：`Compact` 要 `&mut ctx`（压缩本体写 session / 发事件），
-    // 若仍借用 `ctx.boundary` 会与它冲突。克隆只加一次引用计数。
+    // 先克隆 `Arc` 再循环：`Compact` 要 `&mut ctx`，继续借用 `ctx.boundary` 会冲突。
     let Some(boundary) = ctx.boundary.clone() else {
         return Ok(BoundaryDrain::Empty);
     };
@@ -202,9 +139,7 @@ async fn drain_boundary(
                     .map_err(LoopError::Event)?;
                 consumed = true;
             }
-            // 后台子 agent 的结果：与 `Steer` **同一条处理路径**（append + 进本轮
-            // `ModelRequest`），只换成 `DeferredResult` 事件 ⇒ UI 才不会把它
-            // 画成「用户说的话」。
+            // 与 `Steer` 同一条处理路径，但事件必须是 `DeferredResult`，否则 UI 会画成用户说的话。
             Boundary::Deferred { handle, message } => {
                 ctx.session
                     .append(message.clone())
@@ -215,9 +150,7 @@ async fn drain_boundary(
                     .map_err(LoopError::Event)?;
                 consumed = true;
             }
-            // 手动 `/compact`：就地压一次。**不设 `consumed`** —— 压缩只缩短会话、
-            // 不带来新的模型输入，而 `Consumed` 在三处调用点的语义都是「模型有新东西
-            // 要看 ⇒ 继续循环」。设了它会让收场路径凭空多跑一轮空模型调用。
+            // 手动 `/compact` 不设 `consumed`：压缩不带来新的模型输入，设了会让收场路径空跑一轮。
             Boundary::Compact => {
                 run_compaction(ctx, rounds, compaction).await?;
             }
@@ -231,15 +164,7 @@ async fn drain_boundary(
     })
 }
 
-/// 执行一次压缩：`plan` → `execute` → 写回 → 发事件。**不判触发阈值**（调用方决定）。
-///
-/// 两个调用方：自动压缩（Step 4b，自己判阈值）与手动 `/compact`
-/// （`Boundary::Compact`，用户点了就压）。两者共用这一份实现 ⇒ 事件 / 成本口径 /
-/// 失败语义不可能漂移。
-///
-/// 返回是否真的压了：`false` = `plan()` 返回 `None`（消息太少 / 无合法切点）。
-///
-/// 失败语义（B-3）：**session 一个字节都不动**，只发 `ContextCompactionFailed`。
+/// 执行一次压缩（自动触发与 `/compact` 共用）：不判阈值，失败时 session 一个字节都不动。
 async fn run_compaction(
     ctx: &mut RuntimeContext<'_>,
     rounds: u32,
@@ -264,19 +189,13 @@ async fn run_compaction(
     .await
     {
         Ok(outcome) => {
-            // 成本口径必须先于写回上报：摘要调用的 token 已经真实消耗，
-            // 若 `replace_all` 失败会提前 `?` 返回 —— 放在写回前，写回失败
-            // 也不丢成本口径；顺序上仍在 `ContextCompacted` 之前。
-            //
-            // 同一笔消耗也进回合账本：`RunFinished.usage` 不含压缩（逐字节承诺），
-            // 故必须另立字段，否则 `/status` 与 meta 都会偏小。
+            // 成本先于写回上报（写回失败不能丢已真实消耗的摘要 token）；`RunFinished.usage` 不含压缩，故另立字段。
             *compaction = compaction.clone() + outcome.usage.clone();
             emit(
                 ctx.events,
                 AgentEvent::RoundUsage {
                     purpose: RoundPurpose::Compaction,
-                    // 压缩发生在 `RoundStarted` **之前** ⇒ 记它正在准备的下一轮，
-                    // 与随后发出的 `RoundStarted.round` 同口径（不差一）。
+                    // 压缩发生在 `RoundStarted` 之前 ⇒ 记它正在准备的下一轮，与 `RoundStarted.round` 同口径。
                     round: rounds.saturating_add(1),
                     usage: outcome.usage,
                 },
@@ -302,8 +221,7 @@ async fn run_compaction(
             Ok(true)
         }
         Err(e) => {
-            // B-3：失败 ⇒ **session 一个字节都不动**，本轮照常继续。
-            // 旧实现会 `clear()` + 写一行占位符 —— 那是静默失忆，不是降级。
+            // B-3：失败 ⇒ session 一个字节都不动，本轮照常继续（绝不 clear + 占位符）。
             emit(
                 ctx.events,
                 AgentEvent::ContextCompactionFailed {
@@ -317,28 +235,14 @@ async fn run_compaction(
     }
 }
 
-/// Step 9b 的调度单元。
-///
-/// - `Parallel` = 一段**连续**的并发安全工具（段内 `buffered(n)` 并发、**保序**）；
-/// - `Serial` = 单个非安全工具，是**串行屏障** —— 它左右两段不得与它重叠。
-///
-/// **事件形状**（设计 §3.1）：`[read, read, bash]` ⇒ `C1,C2,R1,R2,C3,R3`。
-/// 于是两条退化路径逐字节不变：全安全批 = 单个 `Parallel` 段（`C…C R…R`）；
-/// 全不安全批 = N 个 `Serial` 段（`C1,R1,C2,R2,…`）。
+/// Step 9b 的调度单元：`Parallel` 是连续并发安全段（段内保序），`Serial` 是单工具串行屏障，两段不得与它重叠。
 #[derive(Debug, PartialEq)]
 enum Segment {
     Parallel(Vec<usize>),
     Serial(usize),
 }
 
-/// 把待执行的工具按下标切成「连续只读段 + 串行屏障」。
-///
-/// **边界定义在 `pending` 上，不是 `tool_calls`**：被审批拒绝的工具不进 `pending`
-/// （它一个字节都没执行）⇒ 不是屏障，也不得把两段只读切碎。
-///
-/// **registry 未命中归「非安全」**（沿用既有 `is_some_and` 语义）⇒ 自成 `Serial` 段，
-/// 由该分支给「tool not found」兜底。**不可**把「未命中」当成「不存在所以跨过」——
-/// 否则 `[read, 错名, read]` 会并发，而错名工具仍需一条错误结果。
+/// 把待执行工具切成「连续只读段 + 串行屏障」；边界定在 `pending` 上，registry 未命中归非安全（需自成段以回喂 not found）。
 fn split_segments(
     pending: &[usize],
     tool_calls: &[(ys_core::ToolCallId, String, serde_json::Value)],
@@ -368,9 +272,7 @@ fn split_segments(
     segments
 }
 
-/// 执行一次工具调用，并把一切错误形态映射成 `ToolResult`（ADR-0001 错误结果通道）。
-///
-/// 串行与并行两条路径都走这里 —— 保证两路的错误语义逐字相同。
+/// 执行一次工具调用并把所有错误形态映射成 `ToolResult`；串行与并行都走这里，错误语义逐字相同。
 async fn call_one(
     tool: &dyn Tool,
     tool_name: String,
@@ -432,64 +334,41 @@ impl AgentLoop for BasicLoop {
     ) -> Result<RunResult, LoopError> {
         let mut rounds: u32 = 0;
         let mut total_usage = Usage::default();
-        // 缓存读数**逐轮**累加：`miss = input − hit` 只在单轮里成立，
-        // 而 `total_usage` 的 input 无条件相加、hit 缺席时不参与相加（不对称）。
-        // 故绝不能从聚合后的 `total_usage` 派生（见 `RunResult::cache_reading`）。
+        // 缓存读数必须逐轮累加：`miss = input − hit` 只在单轮成立，聚合后的 `total_usage` 两项不对称，派生会错。
         let mut cache_reading: Option<(u32, u32)> = None;
-        // 压缩消耗**与主对话分开记**：`RunFinished.usage` 不含它（逐字节承诺），
-        // 故另立一个累计对象，随 `RunResult` 出去。
+        // 压缩消耗与主对话分开记：`RunFinished.usage` 不含它，故另立累计对象随 `RunResult` 出去。
         let mut compaction_usage = Usage::default();
         let mut consecutive_errors: HashMap<String, u32> = HashMap::new();
         // 空响应**只重试一次**；本回合内一旦重试过，再空就如实收场。
         let mut empty_retried = false;
-        // 纯文本截断后**只续写一次**（Step 8b）：截断没有工具那样的自愈回喂，一个总触顶的
-        // 模型无限续写只会空烧 token，故以一次性标志封顶；仍被截断就如实收场。
+        // 纯文本截断只续写一次：无自愈回喂，无限续写只会空烧 token，故以一次性标志封顶。
         let mut truncated_continued = false;
 
-        // 收卷轮状态：`None` = 尚未进入；`Some(reason)` = 本回合已经/正在跑收卷轮。
-        //
-        // **只进一次**：收卷轮保留原工具表（不破前缀缓存），模型仍可能发起工具调用
-        // ⇒ 若无此一次性闸，上限就形同虚设。收卷轮之后无论有无工具调用都强制收场。
+        // 收卷轮状态：只进一次 —— 收卷轮保留原工具表，模型仍可能发工具调用，无此闸则上限形同虚设。
         let mut final_report: Option<FinalReportCause> = None;
         // 墙钟起点：回合开始处取一次，之后只读。`wall_clock: None` 时永不使用。
         let turn_started = Instant::now();
 
-        // 「闷头干活」计数：本回合**连续**多少次工具调用而模型未输出正文。
-        //
-        // 必须由 harness 数：模型看不到自己的累计调用次数，把它写进系统提示词无效
-        // （它无法判定何时到阀）。详见 `RunLimits::narration_silence_tool_calls`。
-        // 阀值 `0` ⇒ 关闭，计数不增（下面只在 `silent_tool_calls >= 阀值` 时注入）。
+        // 「闷头干活」计数：本回合连续多少次工具调用而无正文；只有 harness 数得出。阀值 0 = 关闭。
         let silence_threshold = ctx.limits.narration_silence_tool_calls;
         let mut silent_tool_calls: usize = 0;
-        // 本轮**是否为提醒轮**：`Some` = 上一轮的工具调用已到阀，本轮的请求里要多带
-        // 一条「提醒模型说话」的消息。
-        //
-        // **只影响本轮请求，不落 session** —— 提醒是纠正当前行为的指令，不是对话内容。
-        // 若追加进会话，它会像之前的叙述一样被之后**每一轮**重读，反而把想省的成本加回去。
+        // 本轮是否为提醒轮：只影响本轮请求、不落 session，否则会被之后每一轮重读，反而加成本。
         let mut narration_nudge = false;
 
-        // A4 批处理提醒：本回合**累计**工具调用数（单调，不因某一轮多调用而重置）。
-        //
-        // 到阈值 **且** 当前 `tpr < 1.5` ⇒ 置 `batch_nudge`，并把阈值翻倍；
-        // `tpr >= 1.5` 说明模型已经在批处理，不打扰、也不推进阈值。
-        // 阈值 `0` ⇒ 关闭。
+        // A4 批处理提醒：累计调用数到阈值且 `tpr < 1.5` 才触发并翻倍阈值；阈值 0 = 关闭。
         let mut batch_nudge_at = ctx.limits.batch_nudge_at_tool_calls;
         let mut cumulative_tool_calls: usize = 0;
         let mut batch_nudge = false;
-        // 置 `batch_nudge` 时用的阈值。阈值在触发当下就被 `advance_batch_nudge` 翻倍，
-        // 故必须当场存下旧值供 `AdviceInjected.threshold` 上报（翻倍后的值不属本次触发）。
+        // 置 `batch_nudge` 时的阈值：触发当下就被翻倍，须当场存旧值供 `AdviceInjected.threshold` 上报。
         let mut batch_nudge_threshold: Option<usize> = None;
 
-        // A6 轮数软提醒：回合内轮数到阈值后，在**下一轮请求**末尾补一条「汇报或收敛」。
-        // 每回合重置（本变量就是回合局部状态），触发后阈值 ×2（60 → 120 → 240）。
-        // 不产生事件、不落 session、不中断回合；阈值 `0` ⇒ 关闭。
+        // A6 轮数软提醒：到阈值后在下一轮请求末尾补一条，触发后阈值 ×2（每回合重置）；不落 session、不中断回合，0 = 关闭。
         let mut soft_round_advice_at = ctx.limits.soft_round_advice_at;
         let mut soft_round_advice = false;
         // 置 `soft_round_advice` 时用的阈值（翻倍前的值），供 `AdviceInjected.threshold` 用。
         let mut soft_round_advice_threshold: Option<usize> = None;
 
-        // 回合级工具输出闸门的**下界锚**：本回合新增消息的起点。必须在 Step 2 append
-        // 用户消息**之前**取，否则用户消息会被当成可降级对象。
+        // 回合级工具输出闸门的下界锚：必须在 Step 2 append 用户消息之前取，否则用户消息会被当可降级对象。
         let turn_start = ctx.session.messages().len();
 
         // Step 1：入口边界 —— 检查 abort（非破坏性探针）
@@ -553,14 +432,7 @@ impl AgentLoop for BasicLoop {
                 });
             }
 
-            // Step 4：到点检查（轮数 / 墙钟）。
-            //
-            // 三条路径，按顺序：
-            // 1. **已在收卷轮里** ⇒ 无条件收场。收卷轮保留原工具表以不破前缀缓存，
-            //    模型仍可能发起工具调用；若无这道一次性闸，上限就形同虚设。
-            // 2. **未到点** ⇒ 正常跑下一轮。
-            // 3. **首次到点**：配了 `final_report_prompt` ⇒ 本轮转为收卷轮；
-            //    未配（库默认）⇒ **原样切断**，行为与改动前逐字节一致。
+            // Step 4：到点检查 —— 已在收卷轮则无条件收场；未到点则继续；首次到点且配了 `final_report_prompt` 则转为收卷轮，否则原样切断。
             let reached = final_report
                 .or_else(|| deadline_reached(&ctx.limits, rounds, turn_started.elapsed()));
             if let Some(cause) = reached {
@@ -570,9 +442,7 @@ impl AgentLoop for BasicLoop {
                 if !enter_final_report {
                     let stop_reason = match cause {
                         FinalReportCause::MaxRounds => StopReason::MaxRounds,
-                        // 墙钟到点不是「故障」，但也不是用户取消 —— 沿用 `MaxRounds`
-                        // 会把归因说错。本仓无专门的预算变体，故取 `Cancelled`（与子 agent
-                        // 的 watchdog 同一口径：预算到点 = 取消）。
+                        // 墙钟到点不是故障也不是用户取消，但本仓无专门的预算变体，故取 `Cancelled`（与子 agent watchdog 同口径）。
                         FinalReportCause::WallClock => StopReason::Cancelled,
                     };
                     emit(
@@ -598,53 +468,22 @@ impl AgentLoop for BasicLoop {
                 final_report = Some(cause);
             }
 
-            // Step 4b：上下文压缩检查（T11e）—— 算法本体在 `crate::compact`（ADR-0017 决策 1）。
-            //
-            // ⚠️ **承重耦合（ADR-0017 决策 1）**：`plan()` 是**纯同步**函数、不碰 model，
-            // 且下面的早退必须留在 Step 6 的 `ctx.model.complete` **之前**（Step 4b 本就在
-            // 其前，改动时别把它挪到 model 调用之后）。`apps/coding-agent/src/app_loop.rs`
-            // 的既有测试 `every_request_variant_is_handled` 会走到这里，它安全**只因为**
-            // 会话太小 ⇒ 不满足触发阈值 / `plan()` 返回 `None` ⇒ `MockModel` 的响应队列
-            // 不被消费（空队列 `remove(0)` 会 panic）。
-            //
-            // 这里只判**是否自动触发**；压缩本体与手动 `/compact`（`Boundary::Compact`）
-            // 共用 [`run_compaction`] ⇒ 事件 / 成本口径 / 失败语义不可能漂移。
+            // Step 4b：自动压缩触发判定；`plan()` 是纯同步函数、不碰 model，且必须留在 Step 6 的 `complete` 之前（否则会消费测试里的 MockModel 队列）。
             {
                 let policy = &ctx.limits.compaction;
                 let window = ctx.limits.context_window;
-                // 每回合固定开销（system prompt + 工具表）：每次请求都要重发，会话里
-                // 数不到，但真实占着窗口。判定必须把它算进去（U1），否则压缩系统性晚触发。
+                // 每回合固定开销每次请求都要重发、会话里数不到，但真实占着窗口 ⇒ 判定必须算进去，否则压缩系统性晚触发。
                 let fixed = ctx.limits.fixed_prompt_tokens;
                 let estimated = crate::token::estimate_session_tokens(ctx.session.messages());
                 let trigger = policy.trigger_at(window);
 
-                // ⚠️ R5 边界：`fixed >= trigger` ⇒ **直接跳过压缩**。
-                //
-                // 固定开销永远压不掉（压缩只缩会话消息），故此时硬压会同时踩两个坑：
-                //   ① 每轮空转 —— 消息已被 `plan()` 的 B-1 压到底（保留段非空），
-                //      但 `estimated + fixed` 恒在阈值之上 ⇒ 每轮都压、每轮都不解渴；
-                //   ② 小窗口下更糟 —— 压到最简后请求照样溢出，白烧一次摘要调用。
-                //
-                // **本早退只属于自动路径**：手动 `/compact` 是用户显式要求 ⇒ 不判阈值。
-                //
-                // 位置约束（承重，ADR-0017 决策 1）：本早退与下面的压缩都必须留在
-                // Step 6 的 `ctx.model.complete` **之前**。`apps/coding-agent/src/app_loop.rs`
-                // 的 `every_request_variant_is_handled` 会走到这里，它安全**只因为**
-                // 不触发 model 调用（`MockModel` 空队列 `remove(0)` 会 panic）。
+                // `fixed >= trigger` ⇒ 直接跳过压缩：固定开销永远压不掉，硬压只会每轮空转并白烧一次摘要调用；此早退只属于自动路径。
                 if fixed < trigger && estimated + fixed > trigger {
                     run_compaction(ctx, rounds, &mut compaction_usage).await?;
                 }
             }
 
-            // 轮边界：拉取中途插话（steering）与中止（abort），保持入队顺序。
-            // 不增 rounds、不改 turn —— Steer 是轮内的额外输入，不是新一轮。
-            // Abort 命中即以 Cancelled 收场（先于本轮的 model 调用）。
-            //
-            // 注意：这里的 `Boundary::Abort` 是**压缩窗口的防御路径**。正常时序下
-            // Abort 入队即置 `is_aborted` 标记，上面的 Step 3 探针（以及轮内的工具
-            // 轮询）总是先行命中并提前返回，本分支几乎不可达；唯一窗口是 Step 4b
-            // 上下文压缩 `await` 期间 Abort 才到达 —— 探针已过、消息刚到。保留它是
-            // 为了在压缩耗时较长时不至于漏掉一次中止（宁可晚一轮，不可丢失）。
+            // 轮边界：保持入队顺序拉取插话与中止（不增 rounds）；这里的 `Abort` 分支只护压缩 `await` 窗口 —— 正常时序下 Step 3 探针已先行命中。
             match drain_boundary(ctx, rounds, &mut compaction_usage).await? {
                 BoundaryDrain::Empty | BoundaryDrain::Consumed => {}
                 BoundaryDrain::Aborted => {
@@ -671,34 +510,20 @@ impl AgentLoop for BasicLoop {
 
             // Step 5：组装 ModelRequest（ToolSpec 已在构建时缓存）
             rounds += 1;
-            // 轮开始的可见性事件：必须在模型调用**之前**发，消费者才能在本轮还在跑时
-            // 就知道「跑到第几轮」。走自由函数 `emit()`（异步慢路径）—— 循环内自产事件
-            // 不得走 `try_emit` 快路径（满了会被缓冲进 overflow，冲刷永不发生）。
-            //
-            // `round` 与终局 `RunFinished.rounds` 同口径（都在本行 `+= 1` 之后取值）。
+            // 轮开始事件必须在模型调用之前发；走 `emit()` 异步慢路径（循环内事件不得走 `try_emit`，满时会滞留 overflow）。
             emit(ctx.events, AgentEvent::RoundStarted { round: rounds })
                 .await
                 .map_err(LoopError::Event)?;
-            // A6 轮数软提醒判定：轮数递增之后、请求组装之前。
-            // 触发即把阈值 ×2，下一次要到更晚的轮次；`0` = 关闭。
-            // 阈值先存后翻：`AdviceInjected.threshold` 要报的是**本次触发时**的值。
+            // A6 判定：轮数先存后翻 —— `AdviceInjected.threshold` 要报本次触发时的值。
             if soft_round_advice_at > 0 && rounds as usize >= soft_round_advice_at {
                 soft_round_advice = true;
                 soft_round_advice_threshold = Some(soft_round_advice_at);
                 soft_round_advice_at = soft_round_advice_at.saturating_mul(2);
             }
             let tools = ctx.registry.shared_specs();
-            // 提醒注入：**只影响本轮请求**，不落 session（见 `narration_nudge` 声明处）。
-            //
-            // 时机：上一轮的工具调用把对应计数推到阀值 ⇒ 本轮开头把一条 `User` 消息
-            // 补在消息末尾（照 `TRUNCATED_CONTINUE_PROMPT` 的 `User` 先例）。
-            //
-            // 优先级固定 `narration > A4 > A6`，**每轮至多一条**；未选中的标志保留到
-            // 下一轮（不清零）—— 同时发三条会浪费 token 且互相稀释。
+            // 提醒只影响本轮请求、不落 session；优先级 `narration > A4 > A6`，每轮至多一条，未选中的保留到下一轮。
             let mut request_messages = ctx.session.shared_messages();
-            // 收卷轮指令**优先级最高**：它要模型停止取数、把已有结果写成最终答复。
-            // 与三条提醒同形（保留 tools、末尾追加一条 `User`）—— 前缀逐字不变 ⇒ 命中缓存。
-            // 同时把三条提醒全部作废：收卷轮里它们只会与「现在交卷」互相稀释。
+            // 收卷轮指令优先级最高且作废三条提醒：同形保留 tools 以保前缀缓存，多带它们只会稀释「现在交卷」。
             if let Some(cause) = final_report {
                 let hint = match cause {
                     FinalReportCause::MaxRounds => "the round budget for this task is exhausted",
@@ -745,10 +570,7 @@ impl AgentLoop for BasicLoop {
                     AgentEvent::AdviceInjected {
                         kind: AdviceKind::Narration,
                         round: rounds,
-                        // 这里就是 `narration_silence_tool_calls` 本身的值 —— 触发判据是
-                        // 「连续无正文的工具调用计数 `>=` 它」。narration 到阀后把计数**清零**
-                        // （不是翻倍），故 `silence_threshold` 全程不变，直接读它即本次触发值，
-                        // 无需像 `SoftRound` / `Batch` 那样先存一份旧值。
+                        // narration 到阀后把计数清零（不翻倍），故 `silence_threshold` 全程不变，直接读即本次触发值。
                         threshold: Some(silence_threshold),
                     },
                 )
@@ -797,10 +619,7 @@ impl AgentLoop for BasicLoop {
                 tools,
                 system: ctx.system_prompt.clone(),
                 boundary: ctx.boundary.clone(),
-                // 主轮的思考开关。`None`（默认）= 不干预 ⇒ 与改动前逐字节一致。
-                //
-                // 只影响**开关**，不改强度：强度仍冻在 model 实例里
-                // （`OpenAICompatibleConfig.reasoning_effort`）。
+                // 主轮思考开关：`None` = 不干预；只改开关不改强度（强度冻在 model 实例里）。
                 thinking: ctx
                     .limits
                     .main_disable_thinking
@@ -809,27 +628,17 @@ impl AgentLoop for BasicLoop {
                 ..Default::default()
             };
 
-            // Step 6：通过 Forwarder 调用 model
-            //
-            // **流中断重试**（`stream_interrupt_retries`）:provider 可以在 200 + 正常 ttfb
-            // 之后把流中途截断；适配器因「已吐 delta」不重试（重放会把已渲染文本
-            // 再渲染一遍），但那个理由只对**适配器自己**成立 —— 重发之前先发
-            // `ModelStreamDiscarded` 让消费端丢弃本轮已收到的增量，会话未受污染
-            // （失败分支不 `append`），重试因此幂等。库面默认 `0` = 不重试。
+            // Step 6：调用 model；`stream_interrupt_retries` 的流中断重试必须先发 `ModelStreamDiscarded` 让消费端丢掉已收增量，会话未 append 故幂等。
             let mut stream_retries_left = ctx.limits.stream_interrupt_retries;
             let response = loop {
                 let mut forwarder = Forwarder { sink: ctx.events };
                 match ctx.model.complete(request.clone(), &mut forwarder).await {
-                    // **只**对 `StreamInterrupted` 重试 —— 适配器只在自己不重试时才产出它
-                    // （已吐 delta），重发不会与适配器内部退避相乘。`Provider` 不在此列：
-                    // 它还装着“适配器已退避耗尽”的传输失败，整梯重来会把预算再乘一遍。
-                    // `Cancelled` 是用户意图，`Sink` / `Serde` 是本地缺陷。
+                    // 只对 `StreamInterrupted` 重试：`Provider` 已含适配器退避耗尽，整梯重来会把预算乘一遍。
                     Err(ys_model::ModelError::StreamInterrupted(reason))
                         if stream_retries_left > 0 =>
                     {
                         stream_retries_left -= 1;
-                        // 告知消费端：本轮已发出的流式增量作废（重发从头开始），
-                        // `reason` 原样带上适配器给出的错误文本供归因。
+                        // 告知消费端本轮已发出的流式增量作废，重发从头开始；`reason` 原样带错误文本供归因。
                         emit(ctx.events, AgentEvent::ModelStreamDiscarded { reason })
                             .await
                             .map_err(LoopError::Event)?;
@@ -842,8 +651,7 @@ impl AgentLoop for BasicLoop {
                 Ok(response) => response,
                 // 中止**不是故障** ⇒ 不发 `RunFailed`，以 `Cancelled` 收场。
                 Err(ys_model::ModelError::Cancelled { partial }) => {
-                    // 先追加部分输出、再收场：顺序不可颠倒 ——
-                    // 否则消费端可能已认为回合结束 ⇒ 部分输出丢失。
+                    // 顺序不可颠倒：先追加部分输出再收场，否则消费端已认为回合结束 ⇒ 部分输出丢失。
                     let final_message = partial.clone();
                     if let Some(partial) = partial {
                         ctx.session
@@ -871,8 +679,7 @@ impl AgentLoop for BasicLoop {
                     });
                 }
                 Err(e) => {
-                    // 返回错误前发出 RunFailed（终止事件不变量）
-                    // （同步闭包内无法 await，故把 emit 提到闭包外）
+                    // 返回错误前先发 RunFailed（终止事件不变量）；同步闭包内无法 await，故 emit 提到闭包外。
                     let _ = emit(
                         ctx.events,
                         AgentEvent::RunFailed {
@@ -886,8 +693,7 @@ impl AgentLoop for BasicLoop {
 
             // Step 7：追加 assistant 消息（调用中取消 -> 仍要追加）
             let assistant_message = response.message.clone();
-            // 先复制本轮 usage 再累加：`RoundUsage` 上报的是**单轮**消耗，
-            // 而 `total_usage` 是回合累计（会随终局事件一起发出）。
+            // 先复制本轮 usage 再累加：`RoundUsage` 上报单轮消耗，`total_usage` 是回合累计。
             let round_usage = response.usage.clone();
             if let Some((hit, miss)) = round_usage.cache_split() {
                 cache_reading = Some(match cache_reading {
@@ -896,9 +702,7 @@ impl AgentLoop for BasicLoop {
                 });
             }
             total_usage = total_usage + response.usage;
-            // 逐轮 usage 上报：位置固定在 `RoundStarted` 之后、`ToolCall` / `RunFinished`
-            // 之前 —— 每条模型轮恰好一条。走自由函数 `emit()`（异步慢路径），不得走
-            // `try_emit` 快路径（满了会被缓冲进 overflow，冲刷永不发生）。
+            // 逐轮 usage 上报固定在 `RoundStarted` 之后、`ToolCall` / `RunFinished` 之前；走 `emit()` 异步慢路径。
             emit(
                 ctx.events,
                 AgentEvent::RoundUsage {
@@ -921,11 +725,7 @@ impl AgentLoop for BasicLoop {
                     text_content.push_str(text);
                 }
             }
-            // 「闷头干活」计数：模型本轮**是否有正文**决定连续计数是否归零。
-            //
-            // 放在 Step 8 之前取：本轮的 `tool_calls` 个数随后在 Step 9 执行完才累加。
-            // 判定「有正文」用 `!text_content.trim().is_empty()` 而不只看非空 ——
-            // 只有空白也算没说话（用户屏幕上没任何东西）。
+            // 「闷头干活」计数：只有空白也算没说话（用户屏幕上没任何东西）；本轮 `tool_calls` 数要到 Step 9 才累加。
             let spoke = !text_content.trim().is_empty();
 
             // Step 8：检查 tool call
@@ -946,11 +746,7 @@ impl AgentLoop for BasicLoop {
                 })
                 .collect();
 
-            // Step 8b：截断保护（ADR-0020）—— 被截断的那一批工具**一个都不执行**。
-            //
-            // 模型被输出预算掐断时，工具块的参数很可能是残缺的（适配器只看 name 非空就出块），
-            // 执行它等于拿半个 payload 去写文件。故整批作废、合成 is_error 结果回喂，
-            // 让模型下一轮自己改小步。
+            // Step 8b：被截断的那批工具一个都不执行 —— 参数很可能是残缺的，执行等于拿半个 payload 去写文件。
             if response.finish_reason.is_truncated() {
                 emit(
                     ctx.events,
@@ -962,14 +758,7 @@ impl AgentLoop for BasicLoop {
                 .map_err(LoopError::Event)?;
 
                 if tool_calls.is_empty() {
-                    // 纯文本被截断 ⇒ 模型**这一轮没说完**。先回喂一条「续写」提示、
-                    // `continue` 让它在下一轮接着把任务做完 —— 而不是把回合终结在半个回答上。
-                    // （截断的文本已在本轮 Step 7 作为 assistant 消息落进会话，故模型看得到
-                    // 自己说到一半的样子。）
-                    //
-                    // **只续一次**：截断没有工具批那样的自愈回喂，一个总触顶的模型无限续写
-                    // 只会空烧 token（app 默认 `max_rounds = u32::MAX`，不是可靠的阀 ⇒ 必须
-                    // 自带上限）。已经续过一次仍被截断 ⇒ 落下去如实收场。
+                    // 纯文本被截断 = 这一轮没说完 ⇒ 回喂续写提示并 continue；只续一次，否则触顶的模型会无限空烧 token（`max_rounds` 默认 u32::MAX）。
                     if !truncated_continued {
                         truncated_continued = true;
                         ctx.session
@@ -984,10 +773,7 @@ impl AgentLoop for BasicLoop {
                         continue;
                     }
 
-                    // 续写一次仍被截断：诚实收场，**不得**伪装成 Completed（那是静默的谎）。
-                    //
-                    // **收场前也要拉一次轮边界** —— 与下面的正常收场路径同理由：
-                    // 这段窗口内到达的插话不能随边界源一起销毁。
+                    // 续写一次仍被截断：如实收场、不得伪装成 Completed；收场前也要拉一次轮边界。
                     match drain_boundary(ctx, rounds, &mut compaction_usage).await? {
                         BoundaryDrain::Empty => {}
                         // 取到插话 ⇒ 先把它交给模型看（模型还没说完，这正是它该看到的东西）。
@@ -1038,10 +824,7 @@ impl AgentLoop for BasicLoop {
                     });
                 }
 
-                // 有工具调用：整批作废。每个 tool_use 都必须拿到一条结果
-                // （ADR-0001 配对完整性 —— 否则下一轮请求会被真实 provider 直接拒收）。
-                //
-                // 注意：此处**不做审批检查** —— 不执行就不该弹审批。
+                // 有工具调用但整批作废：每个 tool_use 都必须拿到一条结果（配对完整性，否则真实 provider 拒收）；不执行就不做审批检查。
                 let mut dropped: Vec<ContentBlock> = Vec::with_capacity(tool_calls.len());
                 for (tool_call_id, tool_name, tool_args) in &tool_calls {
                     emit(
@@ -1085,18 +868,10 @@ impl AgentLoop for BasicLoop {
             }
 
             if tool_calls.is_empty() {
-                // 无 tool call -> 收场。
-                //
-                // **空 / 纯思考响应**（无正文、无工具调用）**不**当作 `Completed`：那会让「模型什么
-                // 也没说」看起来像正常收尾（用户实测会以为卡住）。改判 `NoOutput` —— UI 据此给一行
-                // 可见说明，一次性模式据此返回非零退出码。空白字符（如 `" "`）同样算空。
+                // 无 tool call ⇒ 收场；空/纯思考响应（含纯空白）判 `NoOutput` 而非 `Completed`：UI 据此给可见说明。
                 let empty_output = text_content.trim().is_empty();
 
-                // 空产出**先催一次**（直接提升「有答复」的概率）：仅当本回合尚未重试过、
-                // `retry_empty_response` 开启、且是**合法空回复**（`finish_reason == Stop`；
-                // 截断 / content-filter 不走此路，避免误催）时，追加一条催促消息并 `continue`。
-                // 消耗一个 round ⇒ 自动受 `max_rounds` 与轮边界 abort 约束；仍空则按第一批
-                // 语义如实收为 `NoOutput`。
+                // 空产出先催一次：仅当未重试过、`retry_empty_response` 开启、且 `finish_reason == Stop`（截断/filter 不误催）；仍空则收 `NoOutput`。
                 if empty_output
                     && !empty_retried
                     && ctx.limits.retry_empty_response
@@ -1115,14 +890,7 @@ impl AgentLoop for BasicLoop {
                     continue;
                 }
 
-                // **收场前再拉一次轮边界** —— 这是「轮边界总是存在」这条不变量成立的地方。
-                //
-                // 没有这一步，模型在**给出最终答复**这段窗口里到达的 `Steer` / `Deferred`
-                // 会随本回合的边界源一起销毁 ⇒ 用户在模型正要收尾时插的话**静默消失**，
-                // 且下一个回合也不会带上（那层兼底只排 UI→app 信道，盖不到已 pump 进
-                // 边界源的消息）。
-                //
-                // 取到插话就**继续本轮循环**：模型下一轮就能看到它，用户不必等整个回合结束。
+                // 收场前再拉一次轮边界：否则最终答复窗口内到达的 `Steer` / `Deferred` 会随边界源销毁而静默消失；取到就继续本轮循环。
                 match drain_boundary(ctx, rounds, &mut compaction_usage).await? {
                     BoundaryDrain::Empty => {}
                     // 有插话/后台结果 ⇒ 继续本轮，让模型接着看得到它。
@@ -1179,26 +947,11 @@ impl AgentLoop for BasicLoop {
                 });
             }
 
-            // Step 9：执行工具调用。
-            //
-            // **按「连续只读段」调度**（C5 / `explore-speed` 设计 §4）：把待执行工具切成
-            // `Segment::Parallel`（段内并发、保序）与 `Segment::Serial`（单工具，串行屏障）。
-            // 旧的准入是**全批** all-or-nothing —— 批里只要有一个非安全工具就整批退化串行，
-            // 而 `bash` 占全部工具调用的大头 ⇒ 绝大多数混合批次拿不到任何并行。
-            //
-            // 三条退化路径**逐字节不变**：全安全批 = 单个 `Parallel` 段（`C…C R…R`）；
-            // 全不安全批 = N 个 `Serial` 段（`C1,R1,C2,R2,…`）；单元素同理。
-            //
-            // 三段式（`ctx.events: &mut dyn EventSink` 不能跨并发任务共享）：
-            //   9a 串行：审批 + 收集 `pending`（被拒的不进 `pending`）
-            //   9b 逐段执行：`Parallel` ⇒ emit 全部 `ToolCall` → 并发执行 → 完成即发
-            //                 `Serial`  ⇒ emit `ToolCall` → 执行 → emit `ToolResult`
-            //   9c 保序：连续错误计数 + 组装单条消息（ADR-0001 配对）
+            // Step 9：按「连续只读段」调度工具 —— `Parallel` 段内并发保序，`Serial` 是单工具屏障；全安全/全不安全/单元素三条退化路径逐字节不变。
             let mut outcomes: Vec<Option<CoreToolResult>> = vec![None; tool_calls.len()];
             let summarizer = ModelSummarizer { model: ctx.model };
 
-            // 9a：审批（串行）。**被拒的工具不进 `pending`** ⇒ 它既不发 `ToolCall`
-            // 也不发 `ToolResult` 事件（既有形状），只在回喂消息里留一条 `is_error`。
+            // 9a：审批（串行）；被拒的工具不进 `pending` ⇒ 不发 ToolCall/RunResult 事件，只在回喂消息里留 is_error。
             let mut pending: Vec<usize> = Vec::new();
             for (idx, (_, tool_name, tool_args)) in tool_calls.iter().enumerate() {
                 if let Some(approval) = &ctx.approval
@@ -1218,14 +971,12 @@ impl AgentLoop for BasicLoop {
                 pending.push(idx);
             }
 
-            // 9b：**逐段**执行。准入从「全批 all-safe」改为「连续只读段并发 + 非安全工具
-            // 作串行屏障」（C5）。
+            // 9b：逐段执行（连续只读段并发 + 非安全工具作串行屏障）。
             let segments = split_segments(&pending, &tool_calls, ctx.registry);
             for segment in segments {
                 match segment {
                     Segment::Parallel(indices) => {
-                        // 并行段：先**保序** emit 全部 `ToolCall`（否则执行期无法再借
-                        // `ctx.events`）—— 形状 `C1..Cn`，与旧并行路径逐字节相同。
+                        // 并行段：先保序 emit 全部 `ToolCall`（执行期就借不到 `ctx.events` 了）。
                         for &i in &indices {
                             let (tool_call_id, tool_name, tool_args) = &tool_calls[i];
                             emit(
@@ -1241,18 +992,7 @@ impl AgentLoop for BasicLoop {
                             .await
                             .map_err(LoopError::Event)?;
                         }
-                        // `buffer_unordered` 而非 `spawn`：`Tool::call` 的 future 借了
-                        // `&dyn Tool` 与 `ToolContext<'_>`（非 `'static`）；该组合子在单任务内
-                        // 并发，完成一个就交出一个，结果在这里按完成顺序立即发出。
-                        //
-                        // 边界源借自**本地副本**而非 `ctx`：`ctx.boundary.as_deref()` 会
-                        // 不可变借用 `ctx`，而下方 `let events = &mut *ctx.events;` 要可变借用
-                        // 同一结构体 ⇒ 两者直接共存会冲突。先 clone `Arc` 到本地，
-                        // 借用只落在本地变量上，`ctx` 得以解放。
-                        //
-                        // 声明顺序吃紧：`futs` 持有 `tool_ctx`（其中借了 `boundary_ref`）
-                        // ⇒ `boundary_arc` 必须**先于** `futs` 声明，否则它先于 `futs` 被 drop
-                        // ⇒ 借用指向已析构的值。
+                        // 用 `buffer_unordered` 而非 `spawn`（`Tool::call` 的 future 非 `'static`）；`boundary_arc` 必须先于 `futs` 声明，否则 `futs` 借到已析构的值。
                         let boundary_arc = ctx.boundary.clone();
                         let boundary_ref: Option<&dyn ys_protocol::BoundarySource> =
                             boundary_arc.as_deref();
@@ -1261,9 +1001,7 @@ impl AgentLoop for BasicLoop {
                             let (_, tool_name, tool_args) = &tool_calls[i];
                             let tool = ctx.registry.get(tool_name).expect("已确认命中");
                             let budget = tool_budget(tool, &ctx.limits);
-                            // 外层预算挂进 `ToolContext` ⇒ 工具内**始终**有 deadline 可依。
-                            // 预算**按工具**算（工具声明值优先 → `limits.bash_timeout` → 300s）
-                            // ⇒ 并行批里每个工具拿到**各自**的预算。
+                            // 外层预算挂进 `ToolContext`；预算按工具算（声明值 → `bash_timeout` → 300s），并行批里各自独立。
                             let mut tool_ctx = ToolContext::new(
                                 boundary_ref,
                                 ctx.cwd.clone(),
@@ -1280,12 +1018,10 @@ impl AgentLoop for BasicLoop {
                                 (i, call_one(tool, name, args, tool_ctx, budget).await)
                             });
                         }
-                        // **全批算一次**上限（与旧并行路径同一语义）；
-                        // 段的有效并发 = `min(n, 段长)`。
+                        // 全批算一次上限；段的有效并发 = `min(n, 段长)`。
                         let n = ctx.limits.max_parallel_tools.max(1);
                         let mut executed = futures_util::stream::iter(futs).buffer_unordered(n);
-                        // future 只借 registry / boundary / subagent；events 是另一个字段，
-                        // 因而可以在每个结果完成时立即 reborrow 并 await emit。
+                        // future 只借 registry / boundary / subagent，不借 events ⇒ 每有结果完成即可 reborrow 并 await emit。
                         let events = &mut *ctx.events;
                         while let Some((i, result)) = executed.next().await {
                             let id = tool_calls[i].0.clone();
@@ -1302,15 +1038,12 @@ impl AgentLoop for BasicLoop {
                         }
                     }
                     Segment::Serial(i) => {
-                        // 串行屏障：**逐个** emit ToolCall → 执行 → emit ToolResult
-                        // （保持既有交错形状 `C1,R1`，旧串行路径逐字节不变）。
+                        // 串行屏障：逐个 emit ToolCall → 执行 → emit ToolResult（保持 `C1,R1` 交错形状）。
                         let boundary_arc = ctx.boundary.clone();
                         let boundary_ref: Option<&dyn ys_protocol::BoundarySource> =
                             boundary_arc.as_deref();
                         let (tool_call_id, tool_name, tool_args) = &tool_calls[i];
-                        // abort 探针（不轮询）：已中止 ⇒ 不再发起这个工具。
-                        // 探针放在 emit `ToolCall` **之前** ⇒ 被中止的那次调用连事件都不发，
-                        // 消费端不会看到一个「叫了但没执行」的工具调用。
+                        // abort 探针必须放在 emit `ToolCall` 之前：被中止的调用连事件都不发，消费端不会看到「叫了但没执行」。
                         if ctx.boundary.as_ref().is_some_and(|b| b.is_aborted()) {
                             outcomes[i] = Some(CoreToolResult::text(
                                 "tool not executed: turn cancelled",
@@ -1334,8 +1067,7 @@ impl AgentLoop for BasicLoop {
                         let result = match ctx.registry.get(tool_name) {
                             Some(tool) => {
                                 let budget = tool_budget(tool, &ctx.limits);
-                                // 外层预算挂进 `ToolContext` ⇒ 工具内**始终**有 deadline 可依
-                                // （与并行路径同款：预算按工具算）。
+                                // 与并行路径同款：工具内始终有 deadline 可依。
                                 let mut tool_ctx = ToolContext::new(
                                     boundary_ref,
                                     ctx.cwd.clone(),
@@ -1387,18 +1119,13 @@ impl AgentLoop for BasicLoop {
                     let count = consecutive_errors.entry(tool_name.clone()).or_insert(0);
                     *count += 1;
                     if *count >= MAX_CONSECUTIVE_ERRORS {
-                        // 继续循环，但错误结果会回喂给模型
-                        // 模型应看到反复出现的错误并停止调用该工具
+                        // 继续循环，错误结果会回喂给模型。
                     }
                 } else {
                     consecutive_errors.remove(tool_name);
                 }
 
-                // `ToolResult` 与随它回喂的图片是同一次工具调用的产物 ⇒ 图片块追加到
-                // **同一条**消息（块数 = `1 + media.len()`）。拆成两条消息会让消息数与工具
-                // 调用数不再一一对应，多数 provider 对此敏感。
-                //
-                // 先解构再 push：`content` 被 move 进 `ToolResult`，`media` 在其后仍要用。
+                // 图片块追加到同一条消息：拆分会让消息数与工具调用数不再一一对应，多数 provider 对此敏感；先解构再 push（`content` 先被 move）。
                 let CoreToolResult {
                     content,
                     is_error,
@@ -1426,13 +1153,7 @@ impl AgentLoop for BasicLoop {
                 .await
                 .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
 
-            // 「闷头干活」计数推进（见 `silent_tool_calls` 声明处）。
-            //
-            // **只看本轮的 `tool_calls.len()`**，不能用 session 长度差 —— 会话已被压缩 /
-            // 降级重写过（Step 4b / Step 11），差值不可靠。
-            //
-            // 模型本轮说了话 ⇒ 连续计数归零（用户刚听到声音，不欠提醒）。
-            // 反之累加；到阀即置 `narration_nudge`，下一轮 Step 5 注入一条（**不落 session**）。
+            // 「闷头干活」计数只凭本轮 `tool_calls.len()`，不能用 session 长度差（会话已被压缩/降级重写）；说了话则归零，到阀置下一轮提醒。
             if silence_threshold > 0 {
                 if spoke {
                     silent_tool_calls = 0;
@@ -1440,17 +1161,13 @@ impl AgentLoop for BasicLoop {
                     silent_tool_calls = silent_tool_calls.saturating_add(tool_calls.len());
                     if silent_tool_calls >= silence_threshold {
                         narration_nudge = true;
-                        // 阀值**翻倍**：否则模型若又沉默同样多次，每一轮都会挨一条，
-                        // 恰好变成我们想消除的唠叨。
+                        // 阀值翻倍：否则模型再沉默同样多次又会挨一条，恰好变成想消除的唠叨。
                         silent_tool_calls = 0;
                     }
                 }
             }
 
-            // A4 批处理提醒计数推进（与 narration 同一处账务，判据独立）。
-            //
-            // 累计本回合工具调用数（单调、不因多调用轮清零）；到阈值且当前 `tpr < 1.5`
-            // 才置标志并把阈值翻倍。下一轮 Step 5 按优先级注入，**不落 session**。
+            // A4 计数与 narration 同一处账务：累计本回合调用数，到阈值且 `tpr < 1.5` 才置标志并翻倍阈值（不落 session）。
             if batch_nudge_at > 0 {
                 let triggering_at = batch_nudge_at;
                 let fired = advance_batch_nudge(
@@ -1466,15 +1183,7 @@ impl AgentLoop for BasicLoop {
                 batch_nudge |= fired;
             }
 
-            // Step 11：回合级工具输出总量闸门 —— 超预算时降级**更早**的结果（头部截断 +
-            // 续读指针），把当轮回喂 token 压下来。算法在 `crate::turn_budget`。
-            //
-            // 与压缩的关系：Step 4b 的压缩已 `replace_all` 缩短会话，故下界取
-            // `turn_start.min(len)`（保守：宁少降级，不误删更早历史）；降级只缩内容、
-            // 不删消息 ⇒ 不与压缩的窗口触发冲突。`budget == 0`（默认）时整段跳过。
-            //
-            // **不新增 `AgentEvent` 变体**：降级只影响模型侧下一轮请求；工具结果的原始
-            // 形态用户已在 transcript 实时看到。
+            // Step 11：回合级工具输出闸门（算法在 `crate::turn_budget`）；下界取 `turn_start.min(len)` 保守，`budget == 0` 时整段跳过，且不新增事件。
             let budget = ctx.limits.max_turn_tool_result_tokens;
             if budget > 0 {
                 let len = ctx.session.messages().len();
@@ -1512,8 +1221,7 @@ mod tests {
     use ys_session::{MemorySession, Session};
     use ys_tool::{Tool, ToolContext, ToolRegistry, ToolSpec};
 
-    /// A3：`ModelEvent::ThinkingDelta` 经 `Forwarder` 冒泡为
-    /// `AgentEvent::ModelThinkingDelta`；`TextDelta` 路径不变。
+    /// A3：`ThinkingDelta` 冒泡为 `ModelThinkingDelta`，`TextDelta` 路径不变。
     #[test]
     fn forwarder_maps_thinking_delta_to_agent_event() {
         let mut sink = CollectingSink::new();
@@ -1533,8 +1241,7 @@ mod tests {
         assert!(matches!(&sink.events()[1], AgentEvent::ModelTextDelta { text } if text == "hi"));
     }
 
-    /// 向后兼容：不产 `ThinkingDelta` 的 model（如 `MockModel`）行为不变，
-    /// 不会凭空产生 `ModelThinkingDelta`。
+    /// 向后兼容：不产 `ThinkingDelta` 的 model（如 `MockModel`）行为不变。
     #[test]
     fn forwarder_backward_compatible_without_thinking_delta() {
         let mut sink = CollectingSink::new();
@@ -1557,12 +1264,7 @@ mod tests {
         );
     }
 
-    // ==================== U1：压缩触发必须计入固定开销 ====================
-    //
-    // 背景：Step 4b 的判定只数 session 消息（`estimate_session_tokens`），看不见每次
-    // 请求都要重发的 system prompt 与工具表。9 工具时缺口约 1.1k（可忽略）；skills 上线
-    // 后 skill 目录常驻 ~9.6k ⇒ **压缩系统性晚触发**。`RunLimits::fixed_prompt_tokens`
-    // 就是这块固定开销的入口，默认 0（⇒ 老行为逐字节不变）。
+    // U1：压缩触发必须计入 `fixed_prompt_tokens`（默认 0 ⇒ 老行为逐字节不变），否则 skills 常驻开销会让压缩系统性晚触发。
 
     fn make_ctx<'a>(
         model: &'a dyn Model,
@@ -1592,8 +1294,7 @@ mod tests {
         limits
     }
 
-    /// 预置 6 条各 10 token 的交替消息（估算合计 60）。
-    /// 本轮用户消息 "go" ≈ 0 token ⇒ 判定时的 `estimated` = 60，**不达**触发点 101。
+    /// 预置 6 条各 10 token 的交替消息（估算合计 60）；本轮 "go" ≈ 0 ⇒ 判定时 `estimated = 60`，不达触发点 101。
     async fn seed_small_session(session: &mut MemorySession) {
         for i in 0..6 {
             session
@@ -1677,11 +1378,7 @@ mod tests {
         }
     }
 
-    /// 附带 `usage` 的预写响应 model。
-    ///
-    /// `MockModel` 的 `usage` 恒为 `Usage::default()`，无法表达「provider 上报了
-    /// `reasoning_tokens`」这条路径；本替身让每条响应自带 usage，才能断言**每轮单独上报**
-    /// 而非只断言「有事件」。
+    /// 每条响应自带 usage 的 model：`MockModel` 的 usage 恒为默认值，无法表达「每轮单独上报」。
     struct UsageModel {
         responses: Mutex<Vec<(MockResponse, Usage)>>,
     }
@@ -1790,22 +1487,7 @@ mod tests {
             .collect()
     }
 
-    /// Step 7：每个模型轮**恰好一条** `RoundUsage { purpose: Turn, round: N }`，且上报的是
-    /// **该轮单轮** usage（不是回合累计），顺序在 `RoundStarted` 之后、`ToolCall` /
-    /// `RunFinished` 之前。
-    ///
-    /// 变异说明：
-    /// - 删掉 Step 7 的 `emit` ⇒ 本用例红（`turn_usages` 为空）。
-    /// - 把 `round_usage` 换成 `total_usage.clone()` ⇒ 第 2 轮断言红（累计 `Some(14)` ≠
-    ///   单轮 `Some(7)`）。
-    /// **M9 变异测试**：`cache_reading` 必须**逐轮**累加，不得从聚合 `usage` 派生。
-    ///
-    /// 构造（两轮）：第 1 轮 `(input=1000, hit=Some(900))`、第 2 轮 `(input=1000, hit=None)`。
-    /// 正确（逐轮累加）：`(900, 100)` ⇒ 命中率 90%。
-    /// 错误（聚合派生 `input − hit`）：`input=2000, hit=900` ⇒ `(900, 1100)` ⇒ 45%。
-    ///
-    /// 变异：删掉 `run_turn` 里 `round_usage.cache_split()` 那段累加 ⇒
-    /// `cache_reading` 变 `None`（或从聚合派生后变 `(900,1100)`）⇒ 本用例变红。
+    /// `cache_reading` 必须逐轮累加：第 2 轮 `hit=None`，从聚合 `usage` 派生会把它整个 input 当未命中。
     #[tokio::test]
     async fn cache_reading_accumulates_per_round_not_from_total() {
         let (spy, calls) = SpyTool::new();
@@ -1951,11 +1633,7 @@ mod tests {
         }
     }
 
-    /// 重试路径同样服从「每个模型轮恰好一条 Turn usage」：首轮空响应先催一次，
-    /// 次轮正常收场 ⇒ 恰好两条，轮号 `[1, 2]`，各自等于该轮 `response.usage`。
-    ///
-    /// 变异说明：把 Step 7 的 emit 下移到空响应判断之后 ⇒ 首轮走 `continue` 前不会
-    /// 发 usage ⇒ 本用例红（只剩第 2 轮一条）。
+    /// 重试路径同样服从「每个模型轮恰好一条 Turn usage」：首轮空响应先催一次，次轮收场 ⇒ 轮号 `[1, 2]`。
     #[tokio::test]
     async fn round_usage_emitted_once_per_retried_empty_round() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -1991,12 +1669,7 @@ mod tests {
         );
     }
 
-    /// 自动压缩：事件流同时含 `purpose=Turn` 与 `purpose=Compaction`；后者 usage **等于
-    /// 摘要响应的 usage**、`round` 记它正在准备的下一轮（1），且排在 `ContextCompacted` 之前。
-    ///
-    /// 变异说明：
-    /// - 删掉压缩分支的 emit ⇒ 本用例红（`compaction_usages` 为空）。
-    /// - 把 purpose 写成 `Turn` ⇒ 本用例红（`compaction_usages` 为空，且 Turn 多一条）。
+    /// 自动压缩：事件流含 `purpose=Turn` 与 `Compaction`；后者 usage 等于摘要响应、`round` 记它正在准备的下一轮，且排在 `ContextCompacted` 之前。
     #[tokio::test]
     async fn compaction_usage_has_compaction_purpose_and_summary_usage() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -2028,8 +1701,7 @@ mod tests {
                 .unwrap()
         };
 
-        // `compaction_usage` 必须**独立**于 `usage` 记账：前者是压缩，后者只含主对话轮。
-        // 变异：把 `run_compaction` 里的 `*compaction = ...` 删掉 ⇒ 本条变红（零值）。
+        // `compaction_usage` 必须独立于 `usage` 记账（后者只含主对话轮）。
         assert_eq!(
             result.compaction_usage, summary_usage,
             "本回合压缩消耗必须记进 RunResult.compaction_usage"
@@ -2125,17 +1797,7 @@ mod tests {
         );
     }
 
-    /// U1-1：**触发点被固定开销推前** —— 同样的消息量，`fixed > 0` 触发、`fixed = 0` 不触发。
-    ///
-    /// 会话估算 60 token、`window = 1000 ⇒ trigger_at = 101`：
-    /// - `fixed = 0`  ⇒ 60 ≤ 101 ⇒ **不压**：`MockModel` 只被消费 1 条（主对话）；
-    /// - `fixed = 50` ⇒ 110 > 101 ⇒ **压**：第 1 条响应被摘要调用吃掉，第 2 条才是主对话。
-    ///
-    /// 走的是**真实 `BasicLoop::run_turn`**（Step 4b），不是重算一遍算术 ——
-    /// `MockModel` 的响应队列按调用顺序被消费，压缩与否由此**直接可见**。
-    ///
-    /// 变异自检（已实测）：把 `basic.rs` 的 `estimated + fixed` 改回 `estimated`
-    /// ⇒ 分支 B 不触发压缩、只消费 1 条响应、不发 `ContextCompacted` ⇒ 本用例变红。
+    /// U1-1：同一消息量下 `fixed > 0` 触发、`fixed = 0` 不触发；走真实 `run_turn`，压缩与否由 `MockModel` 队列消费数直接可见。
     #[tokio::test]
     async fn fixed_prompt_tokens_shifts_compaction_trigger() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -2194,8 +1856,7 @@ mod tests {
         assert!(has_summary(&session), "压缩后会话里应留下摘要");
     }
 
-    /// 每次都计数、恒返回纯文本的 model —— 用来断言「模型一共被调用了几次」。
-    /// （比 `MockModel` 的空队列 `remove(0)` panic 给出更直白的失败信号。）
+    /// 每次计数、恒返回纯文本的 model：断言调用次数比 `MockModel` 的空队列 panic 更直白。
     struct CountingModel {
         calls: Mutex<usize>,
     }
@@ -2224,18 +1885,7 @@ mod tests {
         }
     }
 
-    /// U1-2（R5 边界）：`fixed >= trigger_at(window)` ⇒ **不进入压缩**（不空转、不 panic）。
-    ///
-    /// 固定开销永远压不掉：硬压的话每轮空转（消息已被 `plan()` 的 B-1 压到底，但
-    /// `estimated + fixed` 恒在阈值之上），小窗口下更会「压了还溢出」白烧一次摘要调用。
-    ///
-    /// 会话养到 600 token —— 只要走到 `plan()` 就一定压得动（`len ≥ 2`、两段非空、
-    /// 保留段首条是 Assistant 文本），**唯一**拦下它的是 R5 早退。断言模型只被调用
-    /// **1 次**：若压缩发生则是 2 次（摘要 + 主对话），且次数可证早退仍在 Step 6 的
-    /// `model.complete` **之前**。
-    ///
-    /// 变异自检（已实测）：删掉 `fixed < trigger` 这个条件（只留 `estimated + fixed > trigger`）
-    /// ⇒ 模型被调用 2 次、发 `ContextCompacted` ⇒ 本用例变红。
+    /// U1-2（R5 边界）：`fixed >= trigger_at` 时不到 `plan()` 就早退 —— 固定开销压不掉，硬压只会每轮空转并白烧一次摘要调用。
     #[tokio::test]
     async fn fixed_prompt_tokens_at_or_above_trigger_skips_compaction() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -2293,21 +1943,9 @@ mod tests {
         }
     }
 
-    // ==================== N1-N4：截断保护（ADR-0020） ====================
-    //
-    // 背景：provider 输出预算耗尽时给 `finish_reason: "length"`，工具块的参数很可能是
-    // 残缺的（适配器只看 name 非空就出块）。旧循环把这批工具**照常执行** ⇒ 半个 payload
-    // 去写文件且返回 success；纯文本截断则直接判 `Completed` + ✓（静默的谎）。
-    // 新分支（Step 8b）整批作废、合成 is_error 回喂，让模型下一轮改小步。
+    // N1-N4：截断保护 —— 输出预算耗尽时工具参数可能残缺，整批作废、合成 is_error 回喂（Step 8b）。
 
-    /// 间谍工具：只数被调用了几次，`call` 里 `fetch_add(1)` 后返回成功结果。
-    ///
-    /// 「计数」是最直白的证据 —— 比「结果内容长什么样」更难被巧合糊弄过去。
-    ///
-    /// **名字可配**（每个名字各自一份计数器）：只有让被作废的那批工具名**真的注册进
-    /// registry**，计数才说明问题。若用例里 model 返回的名字没注册，guard 失效后循环会走
-    /// Step 9 的「registry 未命中」路径 —— 照样合成 id 一一对应的 `is_error` 结果、装进同
-    /// 一条 `Role::User` 消息 —— 于是断言全被那条错误路径满足，计数更是恒为 0 的**空断言**。
+    /// 间谍工具：名字可配（各自一份计数器）；名字必须真注册进 registry，否则 guard 失效时会走 not-found 路径把断言全满足成空断言。
     struct SpyTool {
         name: String,
         calls: Arc<AtomicUsize>,
@@ -2376,11 +2014,7 @@ mod tests {
         }
     }
 
-    /// U1-N2a：**工具声明的超时优先于 `bash_timeout` 的 300s 兜底**。
-    ///
-    /// 声明 50ms、`call` 睡 200ms 的工具，在 `bash_timeout = None`（⇒ 300s）下必须被
-    /// **50ms** 杀掉并给出 `is_error`（含工具名）。若实现取 `min` 或忽略声明，本用例
-    /// 要么挂 300s 后变红、要么 `call` 成功返回 ⇒ 两种都变红。
+    /// U1-N2a：工具声明的超时优先于 `bash_timeout` 兜底（声明 50ms、睡 200ms ⇒ 必须 50ms 被杀并回 is_error）。
     #[tokio::test]
     async fn declared_tool_timeout_beats_bash_timeout_fallback() {
         let registry = ToolRegistry::build(vec![Box::new(TimedTool {
@@ -2725,10 +2359,7 @@ mod tests {
         assert_eq!(peak.load(Ordering::SeqCst), 1, "串行不得有重叠执行");
     }
 
-    /// §4.4-2：**每一个都声明 safe** ⇒ 并行。
-    ///
-    /// `ToolResult` 的顺序由完成顺序决定，不是本用例的稳定契约；这里只钉住
-    /// 「全部 ToolCall 先发」、两个结果恰好各出现一次，以及峰值并发为 2。
+    /// §4.4-2：每个都声明 safe ⇒ 并行；只钉「全部 ToolCall 先发」、结果各一次、峰值并发 2。
     #[tokio::test]
     async fn batch_is_parallel_when_every_tool_is_safe() {
         let (registry, _, peak) = conc_tool_registry(&[("a", true, 250), ("b", true, 250)]);
@@ -2741,13 +2372,7 @@ mod tests {
         assert_eq!(peak.load(Ordering::SeqCst), 2, "两个 safe 工具应真的并发");
     }
 
-    /// **[safe, unsafe]**：非安全工具是**串行屏障**，两侧不重叠。
-    ///
-    /// C5 之后形状仍是 `C1,R1,C2,R2` —— 但成因变了：`a` 自成**单元素并行段**
-    /// （`Parallel([0])` ⇒ `C,R` 相邻），`b` 是 `Serial(1)`。
-    /// 这与旧「整批退化串行」的输出一致，故本用例保留为**回归钩子**。
-    ///
-    /// 变异自检：把 `Segment::Parallel` 的 emit 顺序改成「先全部 R 再 C」⇒ 变红。
+    /// `[safe, unsafe]`：非安全工具是串行屏障 —— `a` 自成单元素并行段、`b` 是 `Serial`，形状仍 `C1,R1,C2,R2`。
     #[tokio::test]
     async fn mixed_batch_keeps_barrier_and_no_overlap() {
         let (registry, _, peak) = conc_tool_registry(&[("a", true, 60), ("b", false, 60)]);
@@ -2766,13 +2391,7 @@ mod tests {
         assert_eq!(peak.load(Ordering::SeqCst), 1);
     }
 
-    /// **C5 的核心收益**：`[safe, safe, unsafe]` ⇒ 前两个**真的并发**。
-    ///
-    /// 旧准入是**全批** all-or-nothing ⇒ 批里有一个非安全工具就整批串行。
-    /// 现在切成 `Parallel([0,1]) + Serial(2)` ⇒ 形状 `C1,C2,R1,R2,C3,R3`，峰值并发 2。
-    ///
-    /// 变异：把 `split_segments` 改成「整批全 safe 才给并行段」（旧逻辑）⇒
-    /// 形状变成 `C1,R1,C2,R2,C3,R3` 且峰值 1 ⇒ 两条断言都变红。
+    /// C5 的核心收益：`[safe, safe, unsafe]` ⇒ 前两个真的并发，形状 `C1,C2,R1,R2,C3,R3`，峰值并发 2。
     #[tokio::test]
     async fn leading_safe_run_is_parallel_before_the_barrier() {
         let (registry, _, peak) =
@@ -2799,14 +2418,7 @@ mod tests {
         );
     }
 
-    /// **registry 未命中 ⇒ 归「非安全」**（设计 §4.1-2），自成 `Serial` 段。
-    ///
-    /// 两条理由：
-    ///  1. `[read, 错名, read]` **不得**并发 —— 错名工具仍需一条 `tool not found` 结果；
-    ///  2. 防 panic：并行段里对已确认命中的工具用 `.expect("已确认命中")`，
-    ///     若把未命中当安全，它会被放进并行段 ⇒ **直接 panic**。
-    ///
-    /// 变异：把 `.unwrap_or_default()` 判成「未命中 ⇒ safe」⇒ 本用例 panic/变红。
+    /// registry 未命中归非安全、自成 `Serial` 段：它仍需一条 `tool not found` 结果，且并行段的 `.expect("已确认命中")` 会 panic。
     #[tokio::test]
     async fn unknown_tool_in_batch_is_a_barrier_not_parallel() {
         // registry 只有 `a` / `c`；模型却调了不存在的 `nope` 夹在中间。
@@ -2829,10 +2441,7 @@ mod tests {
         assert_eq!(peak.load(Ordering::SeqCst), 1, "屏障两侧不得并发");
     }
 
-    /// **[safe, unsafe, safe]** ⇒ 两段各一个元素 ⇒ 完全不并行（屏障把只读切碎）。
-    ///
-    /// 这是设计的**已知代价**（§3.2：`[read, bash, read]` 新旧事件流完全相同）。
-    /// 钉住它，防止有人为了「提高并行度」把屏障跨过去（那会让写操作与读操作重叠）。
+    /// `[safe, unsafe, safe]` ⇒ 屏障把只读切碎、完全不并行；这是设计已知代价，防止为提高并行度跨过屏障。
     #[tokio::test]
     async fn safe_runs_separated_by_barrier_do_not_parallelize() {
         let (registry, _, peak) =
@@ -2873,9 +2482,7 @@ mod tests {
         assert_eq!(result_ids, vec!["1", "2", "3", "4"]);
     }
 
-    /// `max_parallel_tools = 0` 必须被 `.max(1)` 钳成 1。
-    ///
-    /// 变异：直接传 0 给 `buffer_unordered` ⇒ 流不推进，本用例被超时打红。
+    /// `max_parallel_tools = 0` 必须被 `.max(1)` 钳成 1，否则 `buffer_unordered` 不推进。
     #[tokio::test]
     async fn zero_max_parallel_tools_is_clamped_to_one() {
         let (registry, _, peak) = conc_tool_registry(&[("a", true, 20), ("b", true, 20)]);
@@ -2958,10 +2565,7 @@ mod tests {
         }
     }
 
-    /// 结果按完成顺序即时发出，但 Step 9c 回喂模型的单条消息仍按原 tool-call 顺序。
-    ///
-    /// slow 先占住原序第 1 位并等待；fast 完成后发事件，测试看到 fast 的 `ToolResult`
-    /// 才释放 slow。若实现退回 `buffered`，fast 事件要等 slow 完成才出现，双方互等至超时。
+    /// 结果按完成顺序即时发事件，但 Step 9c 回喂的单条消息仍按原 tool-call 顺序（退回 `buffered` 会双方互等超时）。
     #[tokio::test]
     async fn parallel_results_follow_completion_while_session_keeps_call_order() {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -3229,12 +2833,7 @@ mod tests {
         );
     }
 
-    /// N8：工具**之间** abort ⇒ 不再发起下一个工具。
-    ///
-    /// 场景：模型一轮给出两个工具调用；第一个工具执行时向边界投 `Abort` ⇒
-    /// 第二个工具**不得**被执行（探针在 emit `ToolCall` 之前 ⇒ 连事件都不发）。
-    ///
-    /// 变异靶：把 `basic.rs` 串行路径里的 abort 探针删掉 ⇒ 本用例变红。
+    /// N8：工具之间 abort ⇒ 第二个不得被执行或发事件（探针在 emit `ToolCall` 之前）。
     #[tokio::test]
     async fn abort_between_tools_stops_the_next_tool() {
         struct AbortingTool {
@@ -3399,10 +2998,7 @@ mod tests {
         ));
     }
 
-    /// 模型恒返回 `ModelError::Cancelled`（可带 partial）—— 用于钉住「中止不是故障」这条分流。
-    ///
-    /// `partial` 为 `None` 时模拟「中止瞬间尚无可见输出」；`Some(..)` 时模拟
-    /// 「已收到部分文本后被中止」。
+    /// 模型恒返回 `ModelError::Cancelled`（可带 partial）—— 钉住「中止不是故障」这条分流。
     struct CancellingModel {
         partial: Option<Message>,
         calls: AtomicUsize,
@@ -3444,12 +3040,7 @@ mod tests {
         }
     }
 
-    /// N4：模型返回 `Cancelled` ⇒ 回合以 `RunFinished{Cancelled}` 收场，**不发** `RunFailed`。
-    ///
-    /// 「中止不是故障」是本设计的核心区分：若落回通用 `Err` 分支，消费端会看到
-    /// `RunFailed`（红色失败），与「用户主动取消」的预期矛盾。
-    ///
-    /// 变异靶：把 `basic.rs` 里的 `Cancelled` 分流删掉（落回通用 `Err`）⇒ 本用例变红。
+    /// N4：模型返回 `Cancelled` ⇒ 以 `RunFinished{Cancelled}` 收场、不发 `RunFailed`（中止不是故障）。
     #[tokio::test]
     async fn model_cancelled_finishes_with_cancelled_and_never_run_failed() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -3499,10 +3090,7 @@ mod tests {
         ));
     }
 
-    /// **顺序可观测的 session / sink 替身**。
-    ///
-    /// `Session::append` 与 `EventSink::try_emit` 往**同一个**顺序日志里追加标记，
-    /// 于是「partial 落库」与「`RunFinished` 发出」的先后可直接读出。
+    /// 顺序可观测的 session/sink 替身：两者往同一个日志里追加标记，可读出「partial 落库」与「`RunFinished` 发出」的先后。
     struct OrderedLog {
         entries: Mutex<Vec<String>>,
     }
@@ -3575,16 +3163,7 @@ mod tests {
         }
     }
 
-    /// N5：模型返回 `Cancelled { partial: Some(msg) }` ⇒ 该段文本**落进会话历史**，
-    /// 且**先落库、再收场**。
-    ///
-    /// 变异的反面：partial 是用户已经付费拿到的内容，丢掉它等于白烧 token。
-    ///
-    /// 顺序同样是契约：若先发 `RunFinished`、后 append，消费端可能已认为回合结束
-    /// ⇒ 部分输出丢失（ADR-0046「先追加部分输出、再收场」）。
-    ///
-    /// 变异靶：把 `basic.rs` 里「先 append partial 再收场」的顺序颠倒
-    /// （先 `RunFinished` 后 append）⇒ 本用例变红。
+    /// N5：`Cancelled { partial }` 的文本必须落进会话，因为 partial 是已付费内容，丢掉等于白烧 token。
     #[tokio::test]
     async fn model_cancelled_partial_is_appended_to_session() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -3625,13 +3204,7 @@ mod tests {
         );
     }
 
-    /// N5′：**先 append partial、再发 `RunFinished`** —— 顺序不可颠倒。
-    ///
-    /// 契约来源：ADR-0046「先追加部分输出、再收场」。若顺序反过来，消费端可能
-    /// 已因 `RunFinished` 判定回合结束 ⇒ 随后的 partial 无人接收，白丢已付费的输出。
-    ///
-    /// 变异靶：把 `basic.rs` 里「先 append partial 再收场」的顺序颠倒
-    /// （先 `RunFinished` 后 append）⇒ 本用例变红。
+    /// N5′：先 append partial、再发 `RunFinished` —— 顺序颠倒会让已完结的回合丢掉后面的 partial。
     #[tokio::test]
     async fn model_cancelled_appends_partial_before_run_finished() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -3676,12 +3249,7 @@ mod tests {
         );
     }
 
-    /// N6：取消后**不再发起下一次模型调用**（模型调用计数 == 1）。
-    ///
-    /// 「取消」若只收场当前轮、循环继续，就会再调一次模型 —— 违背用户意图，
-    /// 也白烧 token。
-    ///
-    /// 变异靶：把 `Cancelled` 分支的 `return` 去掉（落回继续循环）⇒ 本用例变红。
+    /// N6：取消后不再发起下一次模型调用（模型调用计数 == 1），否则违背用户意图并白烧 token。
     #[tokio::test]
     async fn model_cancelled_stops_after_first_model_call() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -3727,18 +3295,7 @@ mod tests {
             .any(|b| matches!(b, ContentBlock::Text { text: t } if t == text))
     }
 
-    /// N1：**被截断的那批工具一个都不执行**，整批作废并回喂 is_error。
-    ///
-    /// 场景：`push_truncated_tool_call("spy")`（`finish_reason = Length`）→ `push_text("done")`。
-    /// 断言链：
-    ///  - SpyTool 计数 **== 0**（没被执行 —— 本改动的全部意义）；
-    ///  - 会话里有一条 `is_error` 且内容含 "truncated" 的 `ToolResult`（模型看得见「没执行」）；
-    ///  - 事件流里有 `ResponseTruncated { dropped_tool_calls: 1 }`；
-    ///  - 模型**被调了第二次**：证据是 `push_text("done")` 那条响应的文本出现在会话里
-    ///    （第二轮的产出）。若少了 `continue`，队列里那条响应永远不会被消费。
-    ///
-    /// 变异自检（已实测）：删掉 `response.finish_reason.is_truncated()` 这个 `if`
-    /// ⇒ spy 被真执行、计数变 1 ⇒ 本用例变红。
+    /// N1：被截断的那批工具一个都不执行（`SpyTool` 计数 0）—— 断言这改动全部意义的地方。
     #[tokio::test]
     async fn truncated_tool_calls_are_not_executed() {
         let (spy, calls) = SpyTool::new();
@@ -3810,16 +3367,7 @@ mod tests {
         );
     }
 
-    /// N2：**续写一次仍被截断** ⇒ 回合以 `StopReason::Truncated` **诚实**收场（不是 `Completed`）。
-    ///
-    /// 第一次纯文本截断会触发 Step 8b 的续写（见 N2b）；本用例给两次截断，验证「只续一次」
-    /// 的封顶：第二次截断落下去如实收场，绝不伪装成 `Completed`。
-    ///
-    /// 变异自检（已实测）：把分支里两处 `StopReason::Truncated` 改回 `Completed`
-    /// ⇒ `result.stop_reason` 与 `RunFinished.stop_reason` 两条断言同时变红；
-    /// 把 `ResponseTruncated` 的 emit 挪到 `RunFinished` **之后** ⇒ 顺序断言变红。
-    /// 把「只续一次」的一次性标志去掉（无条件续写）⇒ 本用例因 `MockModel` 空队列 panic
-    /// （第 3 次调用无响应）而变红。
+    /// N2：续写一次仍被截断 ⇒ 以 `StopReason::Truncated` 如实收场，绝不伪装成 `Completed`。
     #[tokio::test]
     async fn truncated_text_twice_ends_turn_as_truncated() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -3895,8 +3443,7 @@ mod tests {
             events.events()
         );
 
-        // 顺序不变量：截断通知是**非终局**事件，必须先于**终局**事件 RunFinished。
-        // `terminal.len() == 1` 已钉住 RunFinished 只有一条，故 `position` 唯一。
+        // 截断通知是非终局事件，必须先于终局事件 RunFinished。
         let truncated_at = events
             .events()
             .iter()
@@ -3915,14 +3462,7 @@ mod tests {
         );
     }
 
-    /// N2b（核心回归）：纯文本被截断 ⇒ 回合**继续**（回喂续写提示），而不是就地终结。
-    ///
-    /// 场景：第 1 轮模型吐半句回答即触顶（`finish_reason = Length`）；循环回喂一条续写催促，
-    /// 第 2 轮（`push_text("second half")`）被消费并把任务做完。
-    ///
-    /// 这是用户报告故障的锁：「一撞截断就停、没完成预期任务」。变异自检（已实测）：
-    /// 把 Step 8b 的空 `tool_calls` 分支改回**无条件** `return StopReason::Truncated`
-    /// ⇒ `rounds == 1`、`stop_reason == Truncated` ⇒ 本用例三条断言全部变红。
+    /// N2b（核心回归）：纯文本被截断 ⇒ 回喂续写提示、回合继续，而不是就地终结。
     #[tokio::test]
     async fn truncated_text_continues_once_then_completes() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -3984,11 +3524,7 @@ mod tests {
         );
     }
 
-    /// N3（回归护栏）：**未**截断的 tool call 照常执行 —— 保护既有行为不被新分支误伤。
-    ///
-    /// 变异自检（已实测）：让 guard 恒真（把 `is_truncated()` 的判别写死成 `true`）
-    /// ⇒ spy 计数变 0、`stop_reason` 不再是 `Completed`、且凭空多出 `ResponseTruncated`
-    /// ⇒ 本用例三处断言全部变红。
+    /// N3（回归护栏）：未截断的 tool call 照常执行 —— 新分支不得误伤既有行为。
     #[tokio::test]
     async fn non_truncated_tool_calls_still_execute() {
         let (spy, calls) = SpyTool::new();
@@ -4029,14 +3565,7 @@ mod tests {
         );
     }
 
-    /// 单条响应里含**两个** tool_use 的截断模型。
-    ///
-    /// `MockModel::push_truncated_tool_call` 一次只出一个 tool_use（每次 `push` 是**一个
-    /// 独立响应** ⇒ 分两轮），覆盖不到「**同一条**被截断的响应里挂着多个工具块」——
-    /// 而那正是真实 provider 的形状，也是配对完整性最容易写错的地方（只给
-    /// `tool_calls[0]` 合成结果时，MockModel 版本会**漏检**，用例变假绿）。
-    ///
-    /// 两个工具名（`spy-a` / `spy-b`）**必须是 registry 里真注册过的** —— 见 `SpyTool` 注释。
+    /// 单条响应里含两个 tool_use 的截断模型：`push_truncated_tool_call` 每次只出一个，覆盖不到真实 provider 的形状（只给 `tool_calls[0]` 合成结果会被漏检）。
     struct TwoTruncatedCallsModel {
         calls: Mutex<usize>,
     }
@@ -4094,23 +3623,7 @@ mod tests {
         }
     }
 
-    /// N4：**配对完整性**（ADR-0001）—— 整批作废时每个 `ToolUse` 都必须拿到一条
-    /// `ToolResult`，否则下一轮请求会被真实 provider 直接拒收（400）。
-    ///
-    /// 场景：**同一条**被截断的响应里两个不同名的 tool_use（`spy-a` / `spy-b`，**两个都真
-    /// 注册进 registry**）→ 第 2 轮 `"done"`。
-    /// 断言：
-    ///  - 两个 spy 的计数**都 == 0**（真被作废，而非「名字没注册所以找不到」）；
-    ///  - 回喂的那条 `Role::User` 消息里 `ToolResult` 数量 == 2，且 `tool_call_id` 集合与
-    ///    assistant 消息里两个 `ToolUse` 的 `id` 集合**完全一致**；
-    ///  - 两条结果全 `is_error`；
-    ///  - 事件流里有**恰好一条** `ResponseTruncated { dropped_tool_calls: 2 }` ——
-    ///    值必须是 2，钉住「**整批**作废」而非「只丢坏的」。
-    ///
-    /// 变异自检（已实测）：把 Step 8b 的 guard 恒假（`is_truncated()` 判别写死成 `false`）
-    /// ⇒ 两个 spy 被**真执行**、计数变 1 ⇒ 计数断言变红，且 `ResponseTruncated` 事件断言同时变红。
-    /// （旧版本用未注册的 `a`/`b` 名：guard 失效后走「registry 未命中」路径照样合成
-    /// is_error 结果，计数恒 0 ⇒ 用例假绿、对该特性零判别力。见 `SpyTool` 注释。）
+    /// N4：配对完整性 —— 整批作废时每个 `ToolUse` 都必须拿到一条 `ToolResult`，否则下一轮请求被真实 provider 直接 400。
     #[tokio::test]
     async fn truncated_tool_calls_satisfy_pairing_invariant() {
         // 两个工具名都真注册：否则本用例对截断保护零判别力（见函数注释）。
@@ -4227,15 +3740,7 @@ mod tests {
 
     // ==================== 空 / 纯思考响应 ⇒ NoOutput ====================
 
-    /// **N6**：模型返回「无正文、无工具调用」⇒ 回合以 `StopReason::NoOutput` 收场（**不是**
-    /// `Completed`），**终局事件同值**；空白字符响应同样算空。
-    ///
-    /// 第二批起增加「空响应重试一次」：故这里喂**两次**空响应 —— 第一次触发催促，
-    /// 第二次仍空才收为 `NoOutput`（`rounds == 2`）。
-    ///
-    /// 变异：把分支改回 `StopReason::Completed` ⇒ 两个断言同时变红。
-    /// 变异：把 `text_content.trim().is_empty()` 换回 `text_content.is_empty()` ⇒ 空白用例（payload `"   "`）变红。
-    /// 变异：把空产出分支的催促重试整段删掉（首次空即收场）⇒ `rounds == 1` ⇒ 本用例变红。
+    /// N6：无正文且无工具调用（含纯空白）⇒ `StopReason::NoOutput` 而非 `Completed`；喂两次空响应 ⇒ `rounds == 2`。
     #[tokio::test]
     async fn empty_response_ends_with_no_output_not_completed() {
         for payload in ["", "   "] {
@@ -4288,10 +3793,7 @@ mod tests {
 
     // ==================== 收场前的轮边界拉取 ====================
 
-    /// 在**模型调用期间**往边界源投一条 `Steer` 的替身 model。
-    ///
-    /// 第一次 `complete` 调用时把 `Steer` 推进边界源（模拟「用户在模型正要收尾时插话」），
-    /// 之后回**纯文本**（无工具调用）⇒ 走 `tool_calls.is_empty()` 那条**收场**路径。
+    /// 模型调用期间往边界源投一条 `Steer` 的替身 model：第一次 `complete` 时推入，之后回纯文本走收场路径。
     struct SteerDuringFinalModel {
         boundary: Arc<ys_protocol::QueueBoundarySource>,
         steer_text: String,
@@ -4332,20 +3834,7 @@ mod tests {
         }
     }
 
-    /// **收场前必须拉一次轮边界** —— 否则「模型正要收尾时到达的插话」会**静默消失**。
-    ///
-    /// 故障形态：模型直接给最终答复（无工具调用）那条路**不经过下一轮**，
-    /// 若不在收场前拉一次边界源，这段窗口内到达的 `Steer` 会随边界源一起销毁 ——
-    /// 用户插的话既不生效、下一回合也不会带上（那层兜底只排 UI→app 信道，
-    /// 盖不到已 pump 进边界源的消息）。
-    ///
-    /// 本用例钉住三件事：
-    /// ① 插话**进了会话**（没被销毁）；
-    /// ② 回合**继续跑了一轮**（`rounds == 2`）⇒ 模型下一轮就能看到它；
-    /// ③ 插话出现在**第二轮**的模型请求里。
-    ///
-    /// 变异：把收场前的 `drain_boundary(ctx, rounds, &mut compaction_usage).await?` 整段删掉 ⇒
-    /// ①「会话里有插话」与 ③「第二轮请求含插话」两条断言同时变红。
+    /// 收场前必须拉一次轮边界：最终答复不经过下一轮，不拉会让窗口内到达的 `Steer` 随边界源销毁而静默消失。
     #[tokio::test]
     async fn steer_arriving_during_final_answer_is_not_lost() {
         const MARKER: &str = "STEER-DURING-FINAL";
@@ -4397,10 +3886,7 @@ mod tests {
         );
     }
 
-    /// 收场前的边界拉取遇到 `Abort` ⇒ 回合以 `Cancelled` 收场（不是 `Completed`）。
-    ///
-    /// 变异：把收场前分支里的 `BoundaryDrain::Aborted` 当成 `Empty` 处理 ⇒
-    /// `stop_reason` 断言变红。
+    /// 收场前的边界拉取遇到 `Abort` ⇒ 以 `Cancelled` 收场（不是 `Completed`）。
     #[tokio::test]
     async fn abort_arriving_during_final_answer_cancels_the_turn() {
         struct AbortDuringFinalModel {
@@ -4470,9 +3956,6 @@ mod tests {
     // ==================== 空响应重试（第二批） ====================
 
     /// N12：首轮空 + 次轮正常 ⇒ `Completed`，会话里出现催促文案，`rounds == 2`。
-    ///
-    /// 变异：把空产出分支的 `continue`（催促重试）删掉 ⇒ 首轮空即收场，`rounds == 1`、
-    /// `stop_reason == NoOutput` ⇒ 本用例变红。
     #[tokio::test]
     async fn empty_then_normal_completes_after_one_retry() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -4511,10 +3994,7 @@ mod tests {
         );
     }
 
-    /// N14：`retry_empty_response = false` ⇒ 首轮空即 `NoOutput`，`rounds == 1`
-    /// （与第一批行为逐字节一致）。
-    ///
-    /// 变异：忽略 `retry_empty_response` 开关、始终重试 ⇒ 本用例 `rounds == 2` ⇒ 变红。
+    /// N14：`retry_empty_response = false` ⇒ 首轮空即 `NoOutput`，`rounds == 1`。
     #[tokio::test]
     async fn empty_response_no_retry_when_disabled() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -4538,11 +4018,7 @@ mod tests {
         assert_eq!(result.rounds, 1, "关闭重试 ⇒ 一轮即收场");
     }
 
-    /// 流中断重试：首选响应是 `ModelError::StreamInterrupted`，且
-    /// `stream_interrupt_retries > 0` ⇒ 丢弃本轮增量、重发同一请求；
-    /// `ModelStreamDiscarded` **恰好一条**且带上原始错误文本，回合以 `Completed` 收场。
-    ///
-    /// 变异：不发 `ModelStreamDiscarded` ⇒ 计数为 0 ⇒ 变红；丢掉 `reason` ⇒ 文本不符 ⇒ 变红。
+    /// 流中断重试：`StreamInterrupted` + `stream_interrupt_retries > 0` ⇒ 丢增量重发，`ModelStreamDiscarded` 恰好一条并带原始错误文本。
     #[tokio::test]
     async fn stream_interrupt_retry_emits_discarded_with_reason() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -4580,11 +4056,7 @@ mod tests {
         );
     }
 
-    /// **`ModelError::Provider` 不得被整次重试** —— 它就是适配器“已退避耗尽”的
-    /// 传输失败，循环再重试会把适配器预算再乘一遍（2 次循环额度 × 6 次适配器尝试）。
-    ///
-    /// 变异：把重试匹配改回 `ModelError::Provider(_)` ⇒ 第二、三条被消费 ⇒ 回合
-    /// 以 `Completed` 收场且 `discarded` 非空 ⇒ 变红。
+    /// `ModelError::Provider` 不得被整次重试：它已含适配器退避耗尽，循环再试会把预算乘一遍。
     #[tokio::test]
     async fn provider_error_is_not_retried_by_the_loop() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -4661,11 +4133,7 @@ mod tests {
             .collect()
     }
 
-    /// N10（接线层）：本回合**多条**大工具结果超预算 ⇒ 降级更旧的、保留最新；
-    /// 消息条数不变，最新一条逐字原样。
-    ///
-    /// 变异：删掉 Step 11 的 `replace_all` 整段 ⇒ 旧结果不含指针标记 ⇒ 变红；
-    /// 把「最新一条永不降级」保护删掉 ⇒ 最新一条含标记 ⇒ 变红。
+    /// N10（接线层）：多条大工具结果超预算 ⇒ 降级更旧的、保留最新，消息条数不变。
     #[tokio::test]
     async fn turn_budget_elides_older_results_in_wiring() {
         let registry = ToolRegistry::build(vec![Box::new(BigResultTool)]).unwrap();
@@ -4705,8 +4173,7 @@ mod tests {
             "最新一条永不降级"
         );
         assert_eq!(contents[1], big_result_content(), "最新一条逐字原样");
-        // 消息条数 = 本轮新增（user + 2*(assistant+toolresult) + 收尾 assistant = 6），
-        // 不因降级增删。
+        // 消息条数 = 本轮新增（user + 2*(assistant+toolresult) + 收尾 assistant = 6），不因降级增删。
         assert_eq!(
             session.messages().len(),
             msg_count_before_turn + 6,
@@ -4714,10 +4181,7 @@ mod tests {
         );
     }
 
-    /// N11：`max_turn_tool_result_tokens = 0`（默认，闸门关闭）⇒ 会话逐字节不变 ——
-    /// 无指针标记、工具结果内容原样。
-    ///
-    /// 变异：让 Step 11 在 `budget == 0` 时也降级 ⇒ 内容含标记 / 变小 ⇒ 变红。
+    /// N11：`max_turn_tool_result_tokens = 0`（默认，闸门关闭）⇒ 会话逐字节不变。
     #[tokio::test]
     async fn turn_budget_disabled_leaves_session_untouched() {
         let registry = ToolRegistry::build(vec![Box::new(BigResultTool)]).unwrap();
@@ -4755,12 +4219,7 @@ mod tests {
             "关闭闸门 ⇒ 内容逐字节原样"
         );
     }
-    // ==================== 外层工具预算：挂进 `ToolContext` ====================
-    //
-    // 契约：本次调用的**外层预算**（`tool_budget(tool, limits)`）必须挂进
-    // `ToolContext` ⇒ 工具内**始终**有 deadline 可依。预算**按工具**算
-    // （工具声明 `tool.timeout()` → `limits.bash_timeout` → 300s）。
-    // 证据取「工具自己读到的值」—— 挂载点漏了就是 `None`，不会被旁路计算掩盖。
+    // 外层工具预算：本次调用的预算必须挂进 `ToolContext`，证据取工具自己读到的值（挂载点漏了就是 None）。
 
     /// 探针读到的预算记录：(工具名, 工具读到的外层预算)。
     type SeenBudgets = Arc<Mutex<Vec<(String, Option<Duration>)>>>;
@@ -4822,10 +4281,7 @@ mod tests {
             .expect("该工具应被调用过")
     }
 
-    /// 串行路径：工具在 `ToolContext` 里**读到**外层预算，值 = 该工具自己的
-    /// `tool.timeout()`（42s）。
-    ///
-    /// 变异：删掉串行路径的 `with_tool_budget` ⇒ 探针读到 `None` ⇒ 变红。
+    /// 串行路径：工具在 `ToolContext` 里读到外层预算，值 = 自己的 `tool.timeout()`（42s）。
     #[tokio::test]
     async fn serial_path_mounts_outer_budget_into_tool_context() {
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -4862,11 +4318,7 @@ mod tests {
         );
     }
 
-    /// 并行路径：两个并发安全工具**各自**读到**自己**的外层预算（42s / 7s）——
-    /// 证明并行批里预算仍**按工具**算，不是整批共用一个值。
-    ///
-    /// 变异：删掉并行路径的 `with_tool_budget` ⇒ 两个探针都读到 `None` ⇒ 变红；
-    /// 把并行路径的预算换成「整批一个值」⇒ 第二个探针的断言变红。
+    /// 并行路径：两个并发安全工具各自读到自己预算（42s / 7s）—— 预算按工具算而非整批一值。
     #[tokio::test]
     async fn parallel_path_mounts_outer_budget_into_tool_context() {
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -4916,10 +4368,7 @@ mod tests {
         );
     }
 
-    /// 工具**未声明** `timeout()` ⇒ 外层预算回落到 `limits.bash_timeout`；
-    /// `bash_timeout` 也没设 ⇒ 回落到 300s。
-    ///
-    /// 变异：把 `tool_budget` 改成忽略 `bash_timeout` ⇒ 第一条断言变红。
+    /// 工具未声明 `timeout()` ⇒ 回落 `limits.bash_timeout`；后者也没设 ⇒ 回落 300s。
     #[tokio::test]
     async fn outer_budget_falls_back_to_limits_then_default() {
         // ① 工具未声明 timeout，limits 给了 bash_timeout = 11s。
@@ -4987,15 +4436,7 @@ mod tests {
 
     // ── 手动压缩（`Boundary::Compact`）────────────────────────────
 
-    /// 轮边界收到 `Compact` ⇒ **就地压一次**，且本轮照常继续（模型被调用一次）。
-    ///
-    /// 会话预置成「**大于保留预算、远小于触发阈值**」⇒ 一次同时证明两件事：
-    /// ① 压缩真的变小了；② 手动压缩**不判阈值**（自动路径在这个会话上不会触发）。
-    ///
-    /// 变异：
-    /// - 删掉 `drain_boundary` 的 `Boundary::Compact` 臂 ⇒ 不压缩 ⇒ 本用例红；
-    /// - 给手动路径套上 `fixed < trigger && estimated + fixed > trigger` ⇒ 本用例红
-    ///   （会话未达阈值 ⇒ 不压缩）。
+    /// 轮边界收到 `Compact` ⇒ 就地压一次且本轮照常继续；会话「大于保留预算、远小于触发阈值」⇒ 证明手动路径不判阈值。
     #[tokio::test]
     async fn boundary_compact_compacts_without_waiting_for_threshold() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -5003,8 +4444,7 @@ mod tests {
         model.push_text("SUMMARY", Usage::default());
         model.push_text("done", usage_with_reasoning(7));
 
-        // 20 条 × 4000 字符 ≈ 20 × 1000 token = 20000 token。
-        // 窗口 100000 ⇒ 保留预算 10000、触发点 85000 ⇒ **不达阈值**但可压。
+        // 20 条 × 4000 字符 ≈ 20000 token；窗口 100000 ⇒ 保留预算 10000、触发点 85000 ⇒ 不达阈值但可压。
         let mut session = MemorySession::new();
         seed_session_of(&mut session, 20, 4000).await;
 
@@ -5057,18 +4497,7 @@ mod tests {
         assert_eq!(result.rounds, 1, "压缩不带来新输入 ⇒ 只跑本轮这一轮");
     }
 
-    /// **收场前**收到 `Compact` ⇒ 压了，但**不得**多跑一轮。
-    ///
-    /// 这是「`Compact` 不算 `Consumed`」这条承重决定的钉子：`Consumed` 在三处调用点
-    /// 的语义都是「模型有新东西要看 ⇒ 继续循环」，而压缩只缩短会话、不带来新输入。
-    /// 若把 `Compact` 算成 `Consumed`，收场路径会 `continue` 出一轮**没有任何新输入**
-    /// 的模型调用。
-    ///
-    /// 构造方式：用自定义模型在**自己的 `complete()` 里**投 `Compact` —— 于是它必定
-    /// 落在本次模型调用**之后**、收场前那次 drain 之前，时机确定。
-    ///
-    /// 变异：把 `drain_boundary` 的 `Compact` 臂改成 `consumed = true` ⇒ 本用例红
-    /// （模型被调用两次）。
+    /// 收场前收到 `Compact` ⇒ 压了但不得多跑一轮：压缩不带来新输入，算成 `Consumed` 会让收场路径多一次空模型调用。
     #[tokio::test]
     async fn compact_arriving_during_final_answer_does_not_add_a_round() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -5102,8 +4531,7 @@ mod tests {
             "收场前收到 Compact 仍必须压缩：{:?}",
             events.events()
         );
-        // ⚠️ 不能数模型调用次数：摘要本身也是一次模型调用（`compact::execute`）。
-        // 承重的是 `rounds` —— 它是「模型轮」的计数，压缩不占轮。
+        // 不能数模型调用次数：摘要本身也是一次模型调用；承重的是 `rounds`，压缩不占轮。
         assert_eq!(
             result.rounds, 1,
             "收场前收到 Compact 不得凭空多跑一轮：rounds = {}",
@@ -5111,9 +4539,7 @@ mod tests {
         );
     }
 
-    /// 在自己的 `complete()` 里投 `Boundary::Compact` 的模型：每次调用都回一句终稿。
-    ///
-    /// 用它可以**确定性地**把 `Compact` 放在「本轮模型调用之后、收场前排空之前」。
+    /// 在自己的 `complete()` 里投 `Boundary::Compact` 的模型：确定性地把 `Compact` 落在本轮模型调用之后、收场前排空之前。
     struct CompactOnCompleteModel {
         boundary: Arc<ys_protocol::QueueBoundarySource>,
         calls: Mutex<usize>,
@@ -5130,8 +4556,7 @@ mod tests {
             _request: ModelRequest,
             _sink: &mut dyn ModelEventSink,
         ) -> Result<ModelResponse, ModelError> {
-            // **只在第一次调用时投一次**：每次都投会让「收场前压缩」不断产生新的
-            // 待压缩请求，若消费端误把 Compact 当 Consumed 就会无限续轮。
+            // 只在第一次调用时投一次：每次都投会不断产生新的待压缩请求，若误当成 `Consumed` 就会无限续轮。
             let first = {
                 let mut n = self.calls.lock().unwrap();
                 *n += 1;
@@ -5153,12 +4578,7 @@ mod tests {
         }
     }
 
-    /// 模型给出最终答复即**立即收场**（`StopReason::Completed`）。
-    ///
-    /// 收场路径上没有任何等待点：仍在跑的子 agent 不拖住父回合 —— 它的结果经实现方的
-    /// 投递表在后续回合送达。
-    ///
-    /// 变异：在 `BoundaryDrain::Empty` 的收场分支里插入任何 `await` ⇒ 墙钟断言变红。
+    /// 模型给出最终答复即立即收场（`Completed`）：收场路径不得插入 `await`，仍在跑的子 agent 不拖住父回合。
     #[tokio::test]
     async fn final_answer_returns_immediately_without_running_subagents() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -5197,13 +4617,7 @@ mod tests {
         );
     }
 
-    /// 源码级钉子：并行与串行**两处**构造点都要挂预算 ⇒ 源码里那条挂载调用的
-    /// 出现次数 ≥ 2。
-    ///
-    /// 探针用的字面量**刻意拆开**（分成两半拼）⇒ 本文件自身不含那条完整调用，
-    /// 计数只反映实现处（注释里提到的名字不带调用形态，不计入）。
-    ///
-    /// 变异：删掉任一处的挂载调用 ⇒ 计数变 1 ⇒ 变红。
+    /// 源码级钉子：并行与串行两处构造点都要挂预算，故源码里那条挂载调用出现次数 ≥ 2（字面量刻意拆开以免自计数）。
     #[test]
     fn both_tool_context_sites_mount_budget() {
         let needle = format!(".with_tool_{}({})", "budget", "budget");
@@ -5245,14 +4659,7 @@ mod tests {
         }
     }
 
-    /// 主轮把 `main_disable_thinking` 落成请求级 `thinking` 覆盖；默认 `None` 不改行为。
-    ///
-    /// 两半都是承重的：
-    ///  - `None`（默认）⇒ 请求里**没有**覆盖 —— 既有消费者的行为逐字节不变；
-    ///  - `Some(true)` ⇒ `ThinkingOverride::off()` —— 适配层据此发 `thinking.disabled`。
-    ///
-    /// 变异：把接入改成无条件 `Some(ThinkingOverride::off())` ⇒ 第一条变红；
-    /// 把 `.filter(|want_off| *want_off)` 删掉（`Some(false)` 也关）⇒ 第三条变红。
+    /// 主轮把 `main_disable_thinking` 落成请求级 `thinking` 覆盖；默认 `None` 不加覆盖（既有消费者逐字节不变）。
     #[tokio::test]
     async fn main_round_thinking_override_follows_limits() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -5294,11 +4701,7 @@ mod tests {
 
     // ==================== 「闷头干活」提醒（narration nudge） ====================
 
-    /// 记录**每次收到的 `ModelRequest` 里是否带着提醒消息**的模型。
-    ///
-    /// 前 `silent_rounds` 轮都回一批工具调用（不输出任何正文 ⇒ 静默计数会累加），
-    /// 之后回终稿。断言看的是 `sampled` —— 每次 `complete()` 收到的请求消息里
-    /// 是否包含 `NARRATION_NUDGE_PROMPT`。
+    /// 记录每次请求是否带提醒消息的 model：前 `silent_rounds` 轮只发工具调用（静默计数累加），之后回终稿。
     struct NudgeProbeModel {
         /// 前多少轮只发工具调用（不发正文）。
         silent_rounds: usize,
@@ -5418,12 +4821,7 @@ mod tests {
         session
     }
 
-    /// 连续静默到阀 ⇒ 下一轮请求里多一条提醒；提醒**不落 session**。
-    ///
-    /// 变异：① 删掉 Step 5 的注入 ⇒ 全 false；
-    ///       ② 改成 `>= 0` 无条件注入 ⇒ 第 1 轮就是 true；
-    ///       ③ 把提醒 `append` 进 session（而不是只拼进请求）⇒ 最后一条断言变红
-    ///          （会话里会出现一条 `NARRATION_NUDGE_PROMPT`，而它会进压缩 / 预算计算）。
+    /// 连续静默到阀 ⇒ 下一轮请求里多一条提醒，且不落 session（否则会被之后每轮重读）。
     #[tokio::test]
     async fn narration_nudge_fires_at_threshold_without_persisting() {
         // 每轮 1 个调用、阀值 3 ⇒ 第 3 轮结束后到阀，第 4 轮请求里应有提醒。
@@ -5455,17 +4853,7 @@ mod tests {
         assert!(!persisted, "提醒只应存在于当轮请求，不得写进会话");
     }
 
-    /// 模型一说话，连续计数就归零 ⇒ 阀值永远到不了，一次都不提醒。
-    ///
-    /// 形状（阀值 3）：交错发「纯文字轮」与「1 个工具调用轮」——
-    /// `T, C, T, C, T, C, T, C, …`。若无归零，连续计数会累加到 3 并触发；
-    /// 有归零则每次都被 T 打断、永远不到阀。
-    ///
-    /// **为何不能直接用「每轮都有正文」的模型测**：那种模型一个工具都不发，
-    /// 计数恒为 0 ⇒ 删掉归零逻辑也照样绿（本条用例的第一版就死在这里，
-    /// 变异测试才暴露）。所以这里必须让“有正文”与“发工具”两件事**同存**。
-    ///
-    /// 变异：把「`spoke` ⇒ 归零」删掉（改成只累加）⇒ 本用例变红。
+    /// 模型一说话连续计数就归零 ⇒ 阀值永远到不了；故形状必须是「有正文」与「发工具」同轮共存（只发正文的模型计数恒 0，测不出归零）。
     #[tokio::test]
     async fn narration_nudge_resets_when_model_speaks() {
         let registry = ToolRegistry::build(vec![Box::new(NoopTool) as Box<dyn Tool>]).unwrap();
@@ -5530,8 +4918,7 @@ mod tests {
             self.sampled.lock().unwrap().push(saw);
 
             let round = self.round.fetch_add(1, Ordering::SeqCst);
-            // 正文与工具调用**同一轮**输出 —— 这是真实模型常见的形态，
-            // 也是能区分「归零」与「不归零」的唯一形状。
+            // 正文与工具调用同一轮输出 —— 真实模型常见形态，也是能区分「归零」与「不归零」的唯一形状。
             let content = if round < self.rounds {
                 vec![
                     ContentBlock::Text {
@@ -5564,10 +4951,7 @@ mod tests {
         }
     }
 
-    /// 阀值 `0` ⇒ **关闭**：无论静默多少轮都不提醒（既有消费者逐字节不变）。
-    ///
-    /// 变异：把 `if silence_threshold > 0` 去掉 ⇒ 阀值 0 会让第 1 轮就 `>= 0` 到阀
-    ///       （或永远到不了，取决于写法）⇒ 本用例变红。
+    /// 阀值 `0` ⇒ 关闭：无论静默多少轮都不提醒。
     #[tokio::test]
     async fn narration_nudge_is_off_at_threshold_zero() {
         let model = NudgeProbeModel::new(8, 2);
@@ -5603,13 +4987,11 @@ mod tests {
             .any(|b| matches!(b, ContentBlock::Text { text } if text == prompt))
     }
 
-    /// 记录**每次请求带了哪条提醒**的模型；前 `silent_rounds` 轮各发
-    /// `calls_per_round` 个工具调用（不发正文），之后回终稿。
+    /// 记录每次请求带了哪条提醒的 model；前 `silent_rounds` 轮各发 `calls_per_round` 个工具调用，之后回终稿。
     struct ReminderProbeModel {
         silent_rounds: usize,
         calls_per_round: usize,
-        /// 从第几轮（0 起）开始**同时输出一句正文**。默认 `usize::MAX` = 始终不说话。
-        /// 用于让 narration 只触发一次（说话会把它归零），而 A4 不受影响。
+        /// 从第几轮（0 起）开始同时输出一句正文；默认 `usize::MAX` = 始终不说话，让 narration 只触发一次。
         speak_from_round: usize,
         round: AtomicUsize,
         sampled: Mutex<Vec<ReminderPresence>>,
@@ -5744,12 +5126,7 @@ mod tests {
             .collect()
     }
 
-    /// `AdviceInjected` 上报的是**触发时用过的阈值**，不是翻倍后的值。
-    ///
-    /// 阈值从 2 起：第 2 轮触发（报 2）并翻倍到 4，第 4 轮再触发（报 4）并翻倍到 8。
-    ///
-    /// 变异：把 `soft_round_advice_threshold` 的赋值挪到 `*= 2` **之后**
-    /// （或直接上报 `soft_round_advice_at`）⇒ 两条 threshold 断言变红。
+    /// `AdviceInjected` 上报的是触发时用过的阈值而非翻倍后的值：阈值从 2 起，第 2 轮报 2 翻到 4，第 4 轮报 4。
     #[tokio::test]
     async fn advice_injected_carries_triggering_threshold() {
         let model = ReminderProbeModel::new(6, 1);
@@ -5778,11 +5155,7 @@ mod tests {
         );
     }
 
-    /// 收卷轮的 `AdviceInjected { kind: FinalReport }` 必须带**当轮**轮次，与
-    /// `RunFinished.rounds` 一致 —— 收卷轮在 Step 4 判定、`rounds += 1` 在 Step 5，
-    /// 若在 Step 4 直接 emit，这里会少 1。
-    ///
-    /// 变异：把 `FinalReport` 的 emit 移到 `rounds += 1` 之前 ⇒ 本用例红。
+    /// 收卷轮的 `AdviceInjected { kind: FinalReport }` 必须带当轮轮次（与 `RunFinished.rounds` 一致）：判定在 Step 4、`rounds += 1` 在 Step 5。
     #[tokio::test]
     async fn final_report_advice_carries_current_round() {
         let model = FinalReportProbeModel::new(usize::MAX);
@@ -5823,12 +5196,7 @@ mod tests {
         );
     }
 
-    /// narration 上报的 `threshold` 就是配置的 `narration_silence_tool_calls`，**不是 `None`**。
-    ///
-    /// 阀值 2、每轮 1 个调用且始终不说话 ⇒ 第 2/4/6… 轮结束后到阀，触发即计数清零。
-    /// 计数清零而非翻倍 ⇒ 每次触发报的都是同一个 2（与 `SoftRound` / `Batch` 的翻倍语义不同）。
-    ///
-    /// 变异：把 `threshold` 改回 `None` ⇒ 本用例红。
+    /// narration 上报的 `threshold` 是配置的 `narration_silence_tool_calls` 而非 `None`：计数清零（非翻倍）⇒ 每次触发都报同一个值。
     #[tokio::test]
     async fn narration_advice_reports_silence_threshold() {
         let model = ReminderProbeModel::new(6, 1);
@@ -5859,17 +5227,7 @@ mod tests {
         }
     }
 
-    /// 提醒**不落 session** —— 它只活在本轮请求里。
-    ///
-    /// 承重不变量（`basic.rs` 提醒注入处注释）：会话要能被 `--resume` 读回，里面不能有
-    /// 「harness 让模型收敛」这类内部消息；否则它会像叙述一样被之后每一轮重读，
-    /// 把本想省的成本加回去。
-    ///
-    /// 三条提醒全部开启。`speak_from(1)` 让 narration 只触发一次 —— 模型一旦开始说话，
-    /// 它的「连续无正文」计数就归零，否则它每轮都会抢到优先级（`narration > A4 > A6`），
-    /// A4 / A6 永远轮不上。
-    ///
-    /// 变异：把任一提醒改成 `session.append(...)` ⇒ 本用例变红。
+    /// 三条提醒全部开启时谁也不落 session：会话要能被 `--resume` 读回，不能含「harness 让模型收敛」这类内部消息。
     #[tokio::test]
     async fn advice_not_persisted_to_session() {
         let model = ReminderProbeModel::new(6, 1).speak_from(1);
@@ -5912,9 +5270,7 @@ mod tests {
         }
     }
 
-    /// A4 文案契约：只陈述代价、不规定形状，且末尾保留 `Keep dependent steps separate.`。
-    ///
-    /// 变异：删掉末尾那句 ⇒ 本用例变红（缺了它，提醒会诱导对有依赖的步骤做无效批处理）。
+    /// A4 文案契约：只陈述代价、不规定形状，末尾必须保留 `Keep dependent steps separate.`。
     #[test]
     fn batch_nudge_prompt_contract() {
         assert!(
@@ -5926,15 +5282,7 @@ mod tests {
         assert!(SOFT_ROUND_ADVICE.starts_with("Harness hint:"));
     }
 
-    /// A4 计数规则（纯函数）。
-    ///
-    /// 覆盖：未到阈值不触发；到阈值且 `tpr < 1.5` 触发并翻倍；到阈值但
-    /// `tpr >= 1.5` 不触发且阈值不变；累计单调（多调用轮不清零）；阈值 0 永不触发。
-    ///
-    /// 变异：① 把累计改成「本轮调用数」⇒ 单调性断言变红；
-    ///       ② 删掉 `tpr < 1.5` 判据 ⇒ `tpr >= 1.5` 用例变红；
-    ///       ③ 去掉阈值翻倍 ⇒ 翻倍断言变红；
-    ///       ④ 删掉 `*threshold == 0` 早退 ⇒ 阈值 0 用例变红。
+    /// A4 计数规则（纯函数）：未到阈值不触发；到阈值且 `tpr < 1.5` 才触发并翻倍；累计单调（多调用轮不清零）。
     #[test]
     fn advance_batch_nudge_rules() {
         // 未到阈值：累计但不触发，阈值不变。
@@ -5949,8 +5297,7 @@ mod tests {
         assert_eq!(cumulative, 12);
         assert_eq!(threshold, 24, "12 → 24");
 
-        // 到阈值但 tpr >= 1.5：不触发、阈值不变。
-        // cumulative = 24, rounds = 16 ⇒ tpr = 1.5（边界，`<` 不成立）。
+        // 到阈值但 tpr >= 1.5（边界，`<` 不成立）⇒ 不触发、阈值不变。
         let mut cumulative = 22;
         let mut threshold = 24;
         assert!(!advance_batch_nudge(2, 16, &mut cumulative, &mut threshold));
@@ -5986,15 +5333,7 @@ mod tests {
         assert_eq!(threshold, 0);
     }
 
-    /// A4：累计调用到阈值 ⇒ 下一轮请求末尾多一条 `User` 提醒；提醒不落 session；
-    /// 阈值翻倍 ⇒ 第二次触发需要更多调用。
-    ///
-    /// 每轮 1 个调用、阈值 2：第 2 轮结束累计 2 且 tpr = 1 < 1.5 ⇒ 第 3 轮请求带提醒；
-    /// 阈值翻倍到 4 ⇒ 第 4 轮结束累计 4 才再次触发（第 5 轮请求）。
-    ///
-    /// 变异：① 删除 Step 5 的 A4 注入 ⇒ 永不出现；
-    ///       ② 去掉阈值翻倍 ⇒ 第 4 轮请求也会带提醒，`!sampled[3].batch_nudge` 变红；
-    ///       ③ 把提醒 `append` 进 session ⇒ 长度断言与「会话无提醒」断言同时变红。
+    /// A4：累计调用到阈值 ⇒ 下一轮请求末尾多一条不落 session 的提醒；阈值翻倍 ⇒ 再次触发需要更多调用。
     #[tokio::test]
     async fn batch_nudge_fires_at_threshold_and_doubles() {
         let model = ReminderProbeModel::new(10, 1);
@@ -6032,10 +5371,7 @@ mod tests {
         );
     }
 
-    /// A4：模型本来就在批处理（每轮 2 个调用，tpr = 2 ≥ 1.5）⇒ 即使累计远超阈值也
-    /// **不打扰** —— 此时提醒是错的建议。
-    ///
-    /// 变异：删掉 `tpr < 1.5` 判据 ⇒ 第 2 轮后就会注入提醒，本用例变红。
+    /// A4：模型本来就在批处理（tpr >= 1.5）⇒ 即使累计远超阈值也不打扰（此时提醒是错的建议）。
     #[tokio::test]
     async fn batch_nudge_skips_when_model_already_batches() {
         let model = ReminderProbeModel::new(10, 2);
@@ -6052,8 +5388,6 @@ mod tests {
     }
 
     /// A6：阈值 60 → 120 → 240 各提醒一次；提醒不落 session。
-    ///
-    /// 变异：去掉阈值 ×2 ⇒ 第 60 轮之后每轮都带提醒，第 61 轮断言变红。
     #[tokio::test]
     async fn soft_round_advice_doubles_at_60_120_240() {
         let model = ReminderProbeModel::new(250, 1);
@@ -6086,9 +5420,6 @@ mod tests {
     }
 
     /// A6：阈值每回合重置 —— 上一回合触发过并翻倍，新回合仍从基础阈值起算。
-    ///
-    /// 变异：把阈值改成跨回合持久（例如塞进 `RuntimeContext` / session）⇒ 第二回合
-    ///       第 2 轮不会提醒，本用例变红。
     #[tokio::test]
     async fn soft_round_advice_resets_each_turn() {
         let mut session = MemorySession::new();
@@ -6112,17 +5443,10 @@ mod tests {
         );
     }
 
-    /// R5 注入优先级：三条同时置位 ⇒ 本次请求**只有一条**且是 narration；
-    /// A4 / A6 标志顺延到下一轮，顺序稳定为 `narration > A4 > A6`。
-    ///
-    /// A6 阈值取 2：narration / A4 在第 1 轮结束时置位，A6 在第 2 轮开头置位，
-    /// 这样第 2 轮请求才会「三条同时置位」。
-    ///
-    /// 变异：把 `else if` 链改成三个独立 `if` ⇒ 每轮 `total()` 会 > 1，本用例变红。
+    /// R5 注入优先级：三条同时置位 ⇒ 本次请求只有一条且是 narration，其余顺延到下一轮。
     #[tokio::test]
     async fn nudge_priority_prefers_narration_then_batch_then_soft_round() {
-        // 第 1 轮沉默（narration 触发一次）；之后每轮说一句（narration 归零，
-        // 不再抢优先级），但 A4 只看累计调用数、照常累加。
+        // 第 1 轮沉默（narration 触发）；之后每轮说一句使其归零，但 A4 只看累计调用数。
         let model = ReminderProbeModel::new(10, 1).speak_from(1);
         let mut session = MemorySession::new();
         let mut limits = RunLimits::new(20);
@@ -6208,11 +5532,7 @@ mod tests {
         sampled: Mutex<Vec<(bool, bool)>>,
     }
 
-    /// 请求次数硬上限：越过即 panic。
-    ///
-    /// 存在的理由：本探针恒发工具调用，若上限判定失效（例如删掉收卷轮的一次性闸），
-    /// 回合就是**忙循环** —— 外部 `tokio::time::timeout` 抓不住它（future 从不 `Pending`），
-    /// 表现为整个测试进程挂住而不是变红。故计数必须在这里做。
+    /// 请求次数硬上限（越过即 panic）：本探针恒发工具调用，一旦上限判定失效回合就是忙循环，且 future 从不 `Pending` ⇒ 外部 timeout 抓不住。
     const FINAL_REPORT_PROBE_MAX_CALLS: usize = 64;
 
     impl FinalReportProbeModel {
@@ -6240,8 +5560,7 @@ mod tests {
             request: ModelRequest,
             _sink: &mut dyn ModelEventSink,
         ) -> Result<ys_model::ModelResponse, ys_model::ModelError> {
-            // 收卷指令是**拼接文本**（提示词 + 固定尾句），故用 `contains` 而非
-            // `contains_prompt` 的精确相等匹配。
+            // 收卷指令是拼接文本（提示词 + 固定尾句），故用 `contains` 而非精确相等。
             self.sampled.lock().unwrap().push((
                 request.messages.iter().any(|m| {
                     m.content.iter().any(|b| {
@@ -6287,11 +5606,7 @@ mod tests {
     /// 收卷指令的**可识别前缀**（与 `final_report_prompt` 的取值一致）。
     const FINAL_REPORT_SENTINEL: &str = "WRAP_UP_SENTINEL";
 
-    /// 跑一个回合。**挂起保护在探针里**（见 [`FinalReportProbeModel::complete`]）。
-    ///
-    /// 不能用 `tokio::time::timeout` 兜底：本探针的 `complete` 立即返回 `Ready`，
-    /// 回合一旦永不收场就是个**忙循环** —— future 从不 `Pending`，定时器永远得不到
-    /// 一次 poll，超时不会触发。故上限必须由探针自己数。
+    /// 跑一个回合；忙循环保护在探针里（探针 `complete` 立即 `Ready`，`tokio::time::timeout` 永远等不到 `Pending`）。
     async fn run_final_report(
         model: &FinalReportProbeModel,
         limits: RunLimits,
@@ -6306,11 +5621,7 @@ mod tests {
         (session, events)
     }
 
-    /// 未配置 `final_report_prompt` ⇒ **原样切断**：不额外跑一轮，收场 `MaxRounds`。
-    ///
-    /// 这是**回归守卫**：收卷轮特性不得改变未启用它的调用方的行为。
-    /// 变异：把 Step 4 的 `enter_final_report` 判定删掉（无条件进入收卷轮）
-    /// ⇒ 请求数变成 3 且会注入空提示词。
+    /// 未配置 `final_report_prompt` ⇒ 原样切断：不额外跑一轮，收场 `MaxRounds`（回归守卫）。
     #[tokio::test]
     async fn final_report_is_off_by_default() {
         let model = FinalReportProbeModel::new(usize::MAX);
@@ -6333,11 +5644,7 @@ mod tests {
         assert_eq!(finished, vec![StopReason::MaxRounds]);
     }
 
-    /// 配置了收卷提示 ⇒ 到点**多跑一轮**并注入指令，且该轮**保留工具表**（不破前缀缓存）。
-    ///
-    /// 变异：① 删掉 Step 5 的收卷注入 ⇒ `hint` 全 false；
-    ///       ② 把收卷轮改成空工具表 ⇒ 第二列变 false（前缀缓存会被打掉）；
-    ///       ③ 去掉「只给一次」的一次性闸 ⇒ 请求数变成 4（收卷轮又调了工具）。
+    /// 配置了收卷提示 ⇒ 到点多跑一轮并注入指令，且该轮保留工具表（不破前缀缓存）。
     #[tokio::test]
     async fn final_report_runs_once_and_keeps_tools() {
         let model = FinalReportProbeModel::new(usize::MAX);
@@ -6370,9 +5677,7 @@ mod tests {
         assert_eq!(finished, vec![StopReason::MaxRounds]);
     }
 
-    /// 收卷轮**只给一次**：模型在收卷轮里又发起工具调用，也必须强制收场。
-    ///
-    /// 变异：把 Step 4 的 `if final_report.is_some()` 分支删掉 ⇒ 本用例超时 / 请求数暴涨。
+    /// 收卷轮只给一次：模型在收卷轮里又发起工具调用，也必须强制收场。
     #[tokio::test]
     async fn final_report_gives_up_after_one_round_even_if_model_calls_tools() {
         // 永远发工具调用：若不设一次性闸，回合永远不会结束。
@@ -6423,14 +5728,7 @@ mod tests {
         assert_eq!(finished, vec![StopReason::Cancelled]);
     }
 
-    /// `deadline_reached` 的纯逻辑：**与是否配提示词无关**；轮数先于墙钟归因。
-    ///
-    /// ⚠️ 这条「与提示词无关」是**承重**的：曾把「未配提示词」写成该函数的早退，
-    /// 后果是 `max_rounds` 对未配置的调用方**完全失效**（回合永不结束）。
-    /// 「到点后是收卷还是切断」属于调用点策略，不属本函数。
-    ///
-    /// 变异：把 `if limits.final_report_prompt.is_none() { return None; }` 加回来
-    /// ⇒ 第一个断言变红（配不配提示词都该到点）。
+    /// `deadline_reached` 与是否配提示词无关（混为一谈会让 `max_rounds` 对未配置的调用方完全失效），且轮数先于墙钟归因。
     #[test]
     fn deadline_reached_prefers_max_rounds() {
         let mut limits = RunLimits::new(5);
@@ -6472,12 +5770,7 @@ mod tests {
 
     // ==================== 子 agent 被插话后仍能收尾 ====================
 
-    /// 模拟 `subagent_send` 的投递：**第 1 轮**模型调用期间，往子自己那份边界源
-    /// 推一条 `Boundary::Steer`（正文按 `subagent_send` 的实际投递形）—— 消息角色是
-    /// `Role::User`，即「父 agent 转来的一句话」，不是子自己说的话。
-    ///
-    /// 逐次记下每个 `ModelRequest.messages`：插话是否**进了同一次请求**只能靠请求快照
-    /// 判定 —— 只看会话里有没有它，无法区分「本轮就看到」与「本轮之后才 append」。
+    /// 模拟 `subagent_send` 的投递：第 1 轮调用期间往子自己那份边界源推一条 `Role::User` 的 `Steer`；逐次记下请求快照（只看会话分不清「本轮就看到」与「本轮之后才 append」）。
     struct SteerMidRunModel {
         boundary: Arc<ys_protocol::QueueBoundarySource>,
         steer_text: String,
@@ -6536,19 +5829,7 @@ mod tests {
         }
     }
 
-    /// 子 agent 被 `subagent_send` 插话后**仍能跑完并以 `Completed` 收尾**。
-    ///
-    /// 钉住三件事：
-    /// ① 插话正文出现在**下一轮**的 `ModelRequest.messages` 里（子确实看到了它，
-    ///    而不是「append 进会话但本轮请求没带上」）；
-    /// ② `stop_reason == Completed` 且带 `final_message`（插话没把回合搞成
-    ///    `Cancelled` / `MaxRounds` / `NoOutput`）；
-    /// ③ `run_turn` 返回 `Ok`（不出现 `LoopError`）。
-    ///
-    /// 变异：① 把轮边界的 `drain_boundary` 整段删掉 ⇒ 插话既不进会话也不进请求，
-    ///          ①「第 2 次请求含插话」与「会话含插话」同时变红；
-    ///       ② 把 `Boundary::Steer` 分支改成按中止处理（提前返回 `Cancelled`）⇒
-    ///          ②「`Completed`」与 `rounds == 2` 两条同时变红。
+    /// 子 agent 被插话后仍能跑完并以 `Completed` 收尾：插话必须出现在下一轮的请求里（而不只是 append 进会话）。
     #[tokio::test]
     async fn steer_mid_run_still_finishes_completed() {
         const MARKER: &str = "SUBAGENT-SEND-STEER";
@@ -6642,12 +5923,7 @@ mod tests {
 
     // ==================== 主路径复用会话快照 ====================
 
-    /// 包装真实 session，记下 `shared_messages()` **交出过的所有快照**。
-    ///
-    /// 请求构造与写路径处于回合内的不同时刻：assistant 消息一写回，会话语义上就有了新
-    /// 历史，无法只比对终态 `Arc` 来判定「请求是否复用了快照」。这里把 os 侧交出的每份
-    /// `Arc` 都留住，再看请求携带的是不是其中某一份 —— 复用它必然是（`Arc::clone`
-    /// 不改地址），`to_vec()` 重拷则必然不是。
+    /// 包装真实 session，留住 `shared_messages()` 交出过的所有快照：复用快照的是同一个 `Arc`（`clone` 不改地址），`to_vec()` 重拷则必不等。
     struct SnapshotRecordingSession {
         inner: MemorySession,
         handed_out: Mutex<Vec<Arc<Vec<Message>>>>,
@@ -6700,14 +5976,7 @@ mod tests {
         }
     }
 
-    /// 主路径必须把 session 的快照**直接交给**请求，不得经过 `to_vec()` 重拷。
-    ///
-    /// 契约：`ModelRequest.messages` 与本次回合 `session.shared_messages()` 交出过的
-    /// 某一份是**同一个** `Arc`（`Arc::ptr_eq`）。`to_vec()` 得到的是新缓冲区，与所有
-    /// 已交出的快照都不等。
-    ///
-    /// 变异：把 Step 5 的 `ctx.session.shared_messages()` 换成
-    /// `Arc::new(ctx.session.messages().to_vec())` ⇒ 本用例红。
+    /// 主路径必须把 session 快照直接交给请求（`Arc::ptr_eq`），不得经 `to_vec()` 重拷（新缓冲区与所有已交出的快照都不等）。
     #[tokio::test]
     async fn turn_request_reuses_session_snapshot() {
         let registry = ToolRegistry::build(vec![]).unwrap();
@@ -6783,9 +6052,7 @@ mod tests {
         }
     }
 
-    /// 跑一个「一次调用 `tool` → 收尾」的回合，返回折叠后的工具结果消息。
-    ///
-    /// 返回 `(消息, 折叠后的消息总数)`：条数与块数必须同时可见，才能断言「图片没另起一条消息」。
+    /// 跑一个「一次调用 `tool` → 收尾」的回合，返回折叠后的工具结果消息与折叠后的消息总数。
     async fn run_one_tool_and_get_result_message(
         tool: Box<dyn Tool>,
         tool_name: &str,
@@ -6822,13 +6089,7 @@ mod tests {
         (msg, msgs.len())
     }
 
-    /// T11t：`ToolResult` 之后**在同一条消息**里追加 `Image` 块。
-    ///
-    /// 承重语义：图片与 `ToolResult` 属于同一次工具调用，拆成两条消息会让消息数与工具调用数
-    /// 不再对应（provider 敏感）。
-    ///
-    /// 变异自检：删掉折叠处的 `for attachment in media` 循环 ⇒ 块数断言（1+media.len()）
-    /// 与「最后一块是 Image」断言变红；把图片改为另建一条消息再 push ⇒ 消息总数断言变红。
+    /// T11t：图片与 `ToolResult` 追加在同一条消息里 —— 拆成两条会让消息数与工具调用数不再对应（provider 敏感）。
     #[tokio::test]
     async fn collapse_appends_images_to_the_same_tool_result_message() {
         let tool = ImageTool {
@@ -6875,8 +6136,7 @@ mod tests {
             "最后一块必须是 Image；content = {:?}",
             msg.content
         );
-        // 用户消息 + assistant 工具调用 + 折叠结果消息 + 收尾 assistant = 4。
-        // 图片若另起消息，这里会变成 5（或更多）。
+        // 用户消息 + assistant 工具调用 + 折叠结果消息 + 收尾 assistant = 4（图片另起消息会变多）。
         assert_eq!(msg_count, 4, "折叠仍只产生一条消息，图片不得另起一条");
     }
 

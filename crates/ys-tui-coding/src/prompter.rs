@@ -1,16 +1,4 @@
-//! [`Prompter`] —— 「命令向用户要一个答案」的可测抽象（设计 §3）。
-//!
-//! 设计 §3 作废了外部交互库包装出来的那个 prompter 实现，但**保留 trait**：
-//! `select` / `text` 正是「选择器可测」的答案 —— 命令的**决策逻辑**
-//! （问什么、按什么顺序问、取消时怎么办）写在 [`resolve_prompt`] 里，
-//! 单测注入 [`FakePrompter`] 即可覆盖全部路径；**TUI 实现**（`run.rs` 里的
-//! `TuiPrompter`）只负责把同一套问答画成嵌套事件循环的模态浮层。
-//!
-//! ```text
-//!              ┌── FakePrompter（测试注入，队列喂答案）
-//! Prompter ◄───┤
-//!              └── TuiPrompter（run.rs，Clear 后盖在 Chat 上，不切屏）
-//! ```
+//! [`Prompter`] —— 「命令向用户要一个答案」的可测抽象：决策逻辑写在 [`resolve_prompt`] 里可单测注入 [`FakePrompter`]，TUI 实现只负责把同一套问答画成模态浮层。
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -28,10 +16,7 @@ use crate::view::{CodingView, ModelEntry};
 pub enum PromptError {
     /// 用户按 Esc（或回车交了空答案）—— **中止整条命令，不改任何状态**。
     Cancelled,
-    /// 用户按 Ctrl-C —— **关闭整个程序**。
-    ///
-    /// 与 [`Self::Cancelled`] 的区别是全局性：Ctrl-C 在浮层里与空闲时同义
-    /// （关掉跑 TUI 的这个进程），不止关浮层。
+    /// 用户按 Ctrl-C —— **关闭整个程序**（与 [`Self::Cancelled`] 的区别是全局性）。
     Quit,
     /// 其他失败（选择器无可选项、终端 IO 出错…）。
     Other(String),
@@ -59,10 +44,7 @@ impl From<crate::run::TuiError> for PromptError {
     }
 }
 
-/// 向用户提问的最小接口。
-///
-/// **同步**且 `&self`：UI 线程在这里阻塞跑模态循环；实现要内可变（TUI 侧是
-/// 终端句柄，测试侧是答案队列）。
+/// 向用户提问的最小接口；**同步**且 `&self`（UI 线程在这里阻塞跑模态循环，实现自己搞内可变）。
 pub trait Prompter: Send + Sync {
     /// 从 `options` 里选一个（`page_size` 为一屏条数，超出滚动）。
     fn select(
@@ -76,32 +58,18 @@ pub trait Prompter: Send + Sync {
     fn text(&self, prompt: &str, help: Option<&str>) -> Result<String, PromptError>;
 }
 
-/// [`resolve_prompt`] / [`resolve_session_pick`] 的结局 —— 模态问答收尾的去向。
-///
-/// 大多数命令问完就发一条 [`Request`]；两处例外：`/skills` 选中一条 skill 只把
-/// `/<command> ` **回填到输入框**（见 [`PromptKind::PickSkill`]）；`/resume` 选中
-/// **当前会话**是 [`NoOp`](Self::NoOp)（不发请求，只提示）。
+/// [`resolve_prompt`] / [`resolve_session_pick`] 的结局；大多数命令问完就发一条 [`Request`]，例外是 `/skills` 只回填输入框。
 #[derive(Clone, Debug, PartialEq)]
 pub enum PromptOutcome {
     /// 产出一条待发的请求。
     Request(Request),
     /// 回填输入框的文本（**不发送**）—— 与 Tab 补全的 `replacement` 同形（尾随空格）。
     Prefill(String),
-    /// 有意义的无操作：不发请求，但把这条提示写进 transcript。
-    ///
-    /// 唯一来源是 `/resume` 选中**当前会话**（见 [`resolve_session_pick`]）——
-    /// 不能静默无反应，否则用户以为命令坏了。
+    /// 有意义的无操作：不发请求但把提示写进 transcript（`/resume` 选中**当前会话**时用），不能静默无反应。
     NoOp(String),
 }
 
-/// 把「需要模态浮层的命令」跑成一条 [`Request`] —— **纯决策逻辑，可单测**。
-///
-/// `/login` 的问答序列：选 provider → 问 api_key →（**仅当**该 provider 没有
-/// 内置 base 时）问 API base URL。判据来自 [`CodingView`]，故 `custom` 这类
-/// 需要用户填 URL 的 provider 能恢复交互式设置，而 deepseek / minimax 不多问一句。
-///
-/// 任一步取消（`Cancelled`）都直接上抛，**不产生任何 `Request`**：
-/// 半截登录（选了 provider 却没给 key / 没给 URL）在错误的地方失败，比什么都不做更糟。
+/// 把「需要模态浮层的命令」跑成一条 [`Request`] —— **纯决策逻辑，可单测**；任一步取消都直接上抛、**不产生任何 `Request`**（半截登录比什么都不做更糟）。
 pub fn resolve_prompt(
     kind: PromptKind,
     prompter: &dyn Prompter,
@@ -116,13 +84,10 @@ pub fn resolve_prompt(
                 // 空 key 等同取消：绝不用空凭证去覆盖已有的 auth.json
                 return Err(PromptError::Cancelled);
             }
-            // 该 provider **没有内置 base**（`custom` 这类）→ 追问 URL。
-            // 有内置 base 的（deepseek / minimax）**不**多问一句 —— 判据来自
-            // 视图（app 侧的 registry），UI 不硬编码 provider 名单。
+            // 该 provider **没有内置 base**（`custom` 这类）→ 追问 URL；判据来自视图，UI 不硬编码 provider 名单。
             let api_base = if view.provider_needs_api_base_url(&provider) {
                 let url = prompter.text("API base URL", Some(&provider))?;
-                // 空 URL 也归取消：半截登录（选了 provider、给了 key、却没有 URL）
-                // 在错误的地方失败，比什么都不做更糟。
+                // 空 URL 也归取消：半截登录在错误的地方失败，比什么都不做更糟。
                 if url.trim().is_empty() {
                     return Err(PromptError::Cancelled);
                 }
@@ -136,13 +101,7 @@ pub fn resolve_prompt(
                 api_base,
             }))
         }
-        // 选模型 → `SetModel { model, provider }`（**带上归属**，见下）。
-        //
-        // 同 [`PickSkill`](Self::PickSkill)：`Prompter::select` 只回传**显示串**，
-        // 故用同一个 [`ModelEntry::label`] 反解回条目 —— 显示串必须唯一可辨，
-        // 这正是 `provider/model` 前缀的第二个用途（第一个是给用户看）。反解出
-        // provider 后再送进协议：app 侧因此**不必**从模型名猜归属（猜会猜错：
-        // 两个 provider 的目录里可能有逐字同名的 id）。
+        // 选模型 → `SetModel { model, provider }`（**带上归属**）：`select` 只回传**显示串**，故用同一个 [`ModelEntry::label`] 反解回条目 —— app 侧因此不必从模型名猜归属（会猜错）。
         PromptKind::PickModel => {
             let labels: Vec<String> = view
                 .available_models
@@ -162,52 +121,29 @@ pub fn resolve_prompt(
                 provider: entry.provider.clone(),
             }))
         }
-        // 选 skill → 回填 `/<command> `（**不发 Request**）。
-        //
-        // `Prompter::select` 只回传**显示串**，故要用同一个 [`skill_label`]
-        // 反解回 `command` —— 这正是那条格式由本 crate 独占的原因（补全面与
-        // 选择器共用它，两边不会各写一份）。
+        // 选 skill → 回填 `/<command> `（**不发 Request**）：`select` 只回传**显示串**，故要用同一个 [`skill_label`] 反解回 `command`。
         PromptKind::PickSkill => {
             let selectable = selectable_skills(&view.skills);
             let options: Vec<String> = selectable.iter().map(|s| skill_label(s)).collect();
             let picked = prompter.select("Select skill", options, PROMPT_PAGE_SIZE)?;
-            // 选中的串必来自上面的候选（`select` 的契约：回传 `options` 里的一项），
-            // 且**在候选集里反解**（不是 `view.skills`）—— 被内置命令遮蔽的 skill
-            // 不该经这条路被回填进去。找不到 ⇒ 视图在问答期间变了这类不可能情形：
-            // 当作取消，什么都不改。
+            // 选中串必来自上面的候选，且**在候选集里反解**（不是 `view.skills`）：被内置命令遮蔽的 skill 不该经这条路被回填。
             let Some(skill) = selectable.into_iter().find(|s| skill_label(s) == picked) else {
                 return Err(PromptError::Cancelled);
             };
             Ok(PromptOutcome::Prefill(format!("/{} ", skill.command)))
         }
-        // 会话候选来自 `App.pending_sessions`（与 `&CodingView` 不同源），由
-        // [`resolve_session_pick`] 处理 —— 本函数拿不到候选，故不走这里。
+        // 会话候选来自 `App.pending_sessions`，由 [`resolve_session_pick`] 处理。
         PromptKind::PickSession => Err(PromptError::Other(
             "PickSession 须经 resolve_session_pick 处理".into(),
         )),
-        // 主题浮层要**实时预览**（每移动一格就把候选色板铺到整屏）。
-        //
-        // `Prompter::select` 是 `&self` 且无回调 —— 它只回传「最后选中哪一项」，
-        // 中间过程（逐键）不对外发出任何信号 ⇒ 本 trait **结构上**无法承载
-        // 预览。故 `PickTheme` 不能走通用 `Prompter` 路径，由 `run.rs` 的专用模态
-        // （`apply_theme_modal`）处理，它在自己的循环里直接拿 `&mut App`。
+        // `Prompter::select` 只回传「最后选中哪一项」、中间逐键过程不对外发信号 ⇒ 本 trait **结构上**无法承载实时预览，`PickTheme` 由 `run.rs` 的专用模态处理。
         PromptKind::PickTheme => Err(PromptError::Other(
             "PickTheme 须经 run.rs 的实时预览模态处理".into(),
         )),
     }
 }
 
-/// `/resume` 无参浮层的决策逻辑 —— **独立于 [`resolve_prompt`]**。
-///
-/// 与 `resolve_prompt` 分开的原因：候选会话来自调用方的 `App.pending_sessions`
-/// （`Vec<SessionSummary>`），与 `&CodingView` 不同源；把会话塞进 `CodingView` 会让
-/// 「一次性载荷」混进「长期快照」，也会把这条命令的分支波及另三条浮层命令与全部
-/// `FakePrompter` 单测。
-///
-/// `current_path` 是**当前会话**的文件路径（`CodingView.session_path`）；选中它就是
-/// [`PromptOutcome::NoOp`]（不发请求、明确提示）。`None` 表示当前是无文件会话。
-///
-/// Esc 取消（`select` 返回 [`PromptError::Cancelled`]）原样上抛，调用方**不改任何状态**。
+/// `/resume` 无参浮层的决策逻辑 —— **独立于 [`resolve_prompt`]**（候选来自调用方的 `App.pending_sessions`，把会话塞进 `CodingView` 会让一次性载荷混进长期快照）。
 pub fn resolve_session_pick(
     prompter: &dyn Prompter,
     sessions: &[SessionSummary],
@@ -216,21 +152,14 @@ pub fn resolve_session_pick(
     resolve_session_pick_at(prompter, sessions, current_path, SystemTime::now())
 }
 
-/// [`resolve_session_pick`] 的实现体，`now` 由调用方给定。
-///
-/// 单测据此**注入固定时刻**：标签与反解共用同一个 `now`，从而消除「标签用一次
-/// `now`、反解再用一次 `now`」这一隐含假设 —— 两次独立取时若跨过相对时间的档位
-/// （如午夜换日），标签与反解不再逐字节相同，反解落空。生产路径恒传
-/// `SystemTime::now()`（见 [`resolve_session_pick`]）。
+/// [`resolve_session_pick`] 的实现体，`now` 由调用方给定：单测注入固定时刻，避免「标签用一次 `now`、反解再用一次」跨相对时间档位时反解落空。
 fn resolve_session_pick_at(
     prompter: &dyn Prompter,
     sessions: &[SessionSummary],
     current_path: Option<&Path>,
     now: SystemTime,
 ) -> Result<PromptOutcome, PromptError> {
-    // 标签**只算一次**并原样复用做反解：`select` 只回传显示串，反解必须与它逐字节
-    // 相同。`now` 是本函数唯一的时刻来源，算标签与比较标签都取它 —— 不经第二次
-    // `SystemTime::now()` 重算，否则跨相对时间档位时两串不再相等，反解落空。
+    // 标签**只算一次**并原样复用做反解：`select` 只回传显示串，反解必须与它逐字节相同。
     let labels: Vec<String> = sessions
         .iter()
         .map(|s| session_label(s, now, current_path == Some(s.path.as_path())))
@@ -254,20 +183,7 @@ fn resolve_session_pick_at(
     }))
 }
 
-/// 会话候选标签：`<id> · <title> · <相对时间>`；当前会话加 ` [current]` 后缀。
-///
-/// **id 必须完整入标签，且置于最前**：
-/// - 完整 —— 它是反解的唯一依据（[`Prompter::select`] 只回传显示串）。会话 id 由
-///   app 侧 `new_session_id()` 生成，格式为 `{unix秒}_{纳秒:09}`（如
-///   `1760000000_123456789`），`sessions::list` 用 `path.file_stem()` 取回。同一**秒**
-///   创建的会话共享 `{secs}_` 前缀 —— 故任何**定长**短码都会相撞，令 `position`
-///   反解到错误会话；只有完整 id 唯一，标签因此唯一可反解。
-/// - 在最前 —— 绘制层（`draw.rs::prompt_select`）对超宽选项做 `truncate_to_width`，
-///   末尾字段最先被截掉。id 前置后，同标题会话在窄终端上仍靠 id 前缀可区分（否则
-///   屏幕上的两行趋于雷同，用户可能选中错误的**行**；反解本身仍正确，因为 `select`
-///   回传的是未截断串）。
-///
-/// `title` 由 app 侧（`sessions::derive_title`）收在 50 字符内。
+/// 会话候选标签：`<id> · <title> · <相对时间>`，当前会话加 ` [current]`。id 必须**完整且前置**：它是反解的唯一依据（定长短码会因同秒创建而相撞），而绘制层对超宽选项做尾部截断。
 fn session_label(summary: &SessionSummary, now: SystemTime, is_current: bool) -> String {
     let suffix = if is_current { " [current]" } else { "" };
     format!(
@@ -289,10 +205,7 @@ fn relative_time(mtime: SystemTime, now: SystemTime) -> String {
     }
 }
 
-/// 测试注入用的 [`Prompter`]：按队列顺序吐答案，队列空即 `Cancelled`。
-///
-/// `Mutex` 而非 `RefCell` —— trait 要求 `Send + Sync`，且实现本身要在
-/// 多线程测试里被 `&dyn` 共享。
+/// 测试注入用的 [`Prompter`]：按队列顺序吐答案，队列空即 `Cancelled`；`Mutex` 而非 `RefCell` 是因为 trait 要求 `Send + Sync`。
 pub struct FakePrompter {
     answers: Mutex<VecDeque<Result<String, PromptError>>>,
     /// 被问到的问题（`select:Select provider` / `text:API key`），供断言顺序与文案。
@@ -370,11 +283,7 @@ mod tests {
         }
     }
 
-    /// 视图里的 provider **都有内置 base**（deepseek / minimax 这类）—— `/login`
-    /// 不该多问 URL。
-    ///
-    /// 模型候选一律挂在**第一个** provider 名下（`provider/model` 标签要能反解，
-    /// 故归属必须确定）。
+    /// 视图里的 provider **都有内置 base** —— `/login` 不该多问 URL；模型候选一律挂在**第一个** provider 名下。
     fn view_with(providers: &[&str], models: &[&str]) -> CodingView {
         let owner = providers.first().map(|n| n.to_string());
         CodingView {
@@ -394,8 +303,7 @@ mod tests {
         }
     }
 
-    /// `custom`（**无内置 base**）打头 + 一个有内置 base 的作对照 ——
-    /// 「问 / 不问 URL」两条路径在同一张视图里。
+    /// `custom`（**无内置 base**）打头 + 一个有内置 base 的作对照 —— 「问 / 不问 URL」两条路径同在一张视图。
     fn view_with_custom() -> CodingView {
         CodingView {
             providers: vec![
@@ -433,12 +341,9 @@ mod tests {
         assert_eq!(p.calls(), vec!["select:Select model[m1,m2]".to_string()]);
     }
 
-    // -----------------------------------------------------------------------
     // /login 的决策逻辑
-    // -----------------------------------------------------------------------
 
-    /// 有内置 base 的 provider：**只**问 provider + api_key，`api_base` 为 `None`
-    /// （交给 app 侧回退到内置 base）。
+    /// 有内置 base 的 provider：**只**问 provider + api_key，`api_base` 为 `None`。
     #[test]
     fn test_login_success_produces_request_in_ask_order() {
         let view = view_with(&["deepseek", "openai"], &[]);
@@ -463,11 +368,7 @@ mod tests {
         );
     }
 
-    /// **回归**：`custom`（没有内置 base）必须追问 URL —— 否则用户只能退出重开
-    /// 去设 `YUSHAN_API_BASE`（TUI 内无法补设）。
-    ///
-    /// 变异：删掉 `provider_needs_api_base_url` 分支 → 本测试的问答序列与
-    /// `api_base` 断言同时变红。
+    /// **回归**：`custom`（没有内置 base）必须追问 URL —— 否则用户只能退出重开去设 `YUSHAN_API_BASE`。
     #[test]
     fn test_login_custom_provider_asks_for_api_base_url() {
         let view = view_with_custom();
@@ -497,8 +398,7 @@ mod tests {
         );
     }
 
-    /// 反向对照：有内置 base 的 provider **不**多问 —— 行为与改动前一致。
-    /// （FakePrompter 里第 3 个答案故意放着，用 `calls()` 证明它**没被消费**。）
+    /// 反向对照：有内置 base 的 provider **不**多问（第 3 个答案故意放着，用 `calls()` 证明它**没被消费**）。
     #[test]
     fn test_login_builtin_provider_does_not_ask_for_api_base_url() {
         let view = view_with_custom();
@@ -601,15 +501,9 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
     // /model 无参 → 浮层
-    // -----------------------------------------------------------------------
 
-    /// 浮层选中 ⇒ `SetModel { model, provider }`：**model 字段必须是裸模型名**，
-    /// provider 单独带出 —— 两者都钉住「显示串（`provider/model`）→ 条目」的反解两端。
-    ///
-    /// 变异：把 `model: entry.model` 换回 `model: picked`（显示串）⇒ model 字段带上
-    /// `deepseek/` 前缀 ⇒ 本用例变红；丢掉 `provider` ⇒ 同样变红。
+    /// 浮层选中 ⇒ `SetModel { model, provider }`：**model 字段必须是裸模型名**，provider 单独带出。
     #[test]
     fn test_pick_model_selects_from_view_models() {
         let view = view_with(&["deepseek"], &["deepseek-chat", "gpt-4o"]);
@@ -629,8 +523,7 @@ mod tests {
         );
     }
 
-    /// 归属未知的条目（env 直连这类）：显示裸模型名，选中也不带 provider ——
-    /// app 侧因此会走反查（既有语义）。
+    /// 归属未知的条目（env 直连这类）：显示裸模型名，选中也不带 provider。
     #[test]
     fn test_pick_model_without_provider_yields_none() {
         let view = CodingView {
@@ -674,16 +567,9 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
     // /skills 无参 → 浮层；选中**回填输入框**（不发 Request）
-    // -----------------------------------------------------------------------
 
-    /// 选中一条 skill ⇒ `Prefill("/<command> ")` —— **尾随空格**是承重的：
-    /// 用户接着敲参数，不必自己补一个空格（与补全 `replacement` 同形）。
-    ///
-    /// 断言用的是**显示串**（`FakePrompter` 只认这个），故本测试同时钉住
-    /// 「选项文本 = `skill_label`」与「反解回 command」两端 —— 变异：把
-    /// `skill_label` 改成不列 description、或把 `command` 与 `label` 弄反 → 红。
+    /// 选中一条 skill ⇒ `Prefill("/<command> ")` —— **尾随空格**是承重的（用户接着敲参数，不必自己补空格）。
     #[test]
     fn test_pick_skill_prefills_slash_command_with_trailing_space() {
         let view = CodingView::for_test();
@@ -701,11 +587,7 @@ mod tests {
         );
     }
 
-    /// **被内置命令遮蔽的 skill 不进候选**（内置 > skill，它敲下去也永远走不到）——
-    /// 与 `/` 补全浮层同一条规则（共用 [`selectable_skills`]）。
-    ///
-    /// 变异：去掉 `selectable_skills` 里那条 filter（或让它与 `parse` 的硬序不一致）
-    /// → 本测试的 `calls()` 断言变红。
+    /// **被内置命令遮蔽的 skill 不进候选**（内置 > skill，它敲下去也永远走不到）。
     #[test]
     fn test_pick_skill_excludes_skill_shadowed_by_builtin_command() {
         let view = CodingView {
@@ -760,9 +642,7 @@ mod tests {
         assert_eq!(PromptError::Cancelled.to_string(), "已取消");
     }
 
-    // -----------------------------------------------------------------------
     // /resume 无参 → 浮层（resolve_session_pick，候选来自 App.pending_sessions）
-    // -----------------------------------------------------------------------
 
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -775,15 +655,7 @@ mod tests {
         }
     }
 
-    /// **同标题不切错**（本单元最要紧的一条）：两个 title 都是「新会话」的不同 id，
-    /// 标签靠**完整 id** 区分 ⇒ 反解出被选中的那一个。
-    ///
-    /// **时刻固定**（`resolve_session_pick_at`）：标签与反解共用同一个注入的 `now`，
-    /// 不依赖「两次 `SystemTime::now()` 相同」——否则两次调用跨相对时间档位（如午夜
-    /// 换日）时标签与反解串不再相等，反解落空而误红。
-    ///
-    /// 变异：把 `session_label` 换成只放「id 前 8 字符」的短码（两 id 同前缀）⇒
-    /// 候选标签不再唯一，反解落到错误会话（或第一个），本用例变红。
+    /// **同标题不切错**：两个 title 都是「新会话」的不同 id，标签靠**完整 id** 区分；时刻固定（标签与反解共用同一个注入的 `now`）。
     #[test]
     fn test_session_pick_resolves_correct_session_among_same_titles() {
         let sessions = vec![
@@ -806,11 +678,7 @@ mod tests {
         );
     }
 
-    /// **P2-3**：id 前置 —— 窄终端下（绘制层 `draw.rs::prompt_select` 对超宽选项做
-    /// 前缀截断）两个同标题会话仍可区分。截到「只够放下 id」的宽度时两串必须不同。
-    ///
-    /// 变异：把 id 挪回末尾 ⇒ ① id 前置断言红；② 前缀截断先切掉 id，两串趋同 ⇒
-    /// 可区分断言红。
+    /// **P2-3**：id 前置 —— 窄终端下绘制层做前缀截断时，两个同标题会话仍可区分。
     #[test]
     fn test_session_label_id_leads_so_narrow_truncation_stays_distinguishable() {
         let a = summary("1760000000_000000001", "新会话", 1_760_000_000);
@@ -833,10 +701,7 @@ mod tests {
         assert!(pa.contains(a.id.as_str()), "id 应落在可见前缀内：{pa:?}");
     }
 
-    /// 选中**当前会话** ⇒ `NoOp`（不发请求、给一句明确提示），并带 `[current]` 标记。
-    ///
-    /// 同 [`test_session_pick_resolves_correct_session_among_same_titles`]：注入固定
-    /// `now`，消除对「两次 `SystemTime::now()` 相同」的依赖。
+    /// 选中**当前会话** ⇒ `NoOp`（不发请求、给一句明确提示），并带 `[current]` 标记；注入固定 `now` 以免跨相对时间档位。
     #[test]
     fn test_session_pick_current_session_is_noop_with_hint() {
         let sessions = vec![
@@ -898,19 +763,10 @@ mod tests {
         );
     }
 
-    /// `PickTheme` **结构上拒绝**走通用 `Prompter` 路径：返回 `Err(Other)`，且
-    /// **不向 `Prompter` 发问**（`calls()` 为空、答案队列一根未消费）。
-    ///
-    /// 根据：`Prompter::select` 是 `&self` 且无回调，无法做实时预览（D3）。本测试
-    /// 同时是那条理由的可执行证据 —— 假如哪天把它接回 `resolve_prompt`（改成
-    /// `prompter.select(..)`），下面的「零调用」与 `Ok` 断言会同时变红。
-    ///
-    /// 变异：把该臂改成 `Ok(PromptOutcome::NoOp(..))` ⇒ 第一条 `Err` 断言变红；
-    /// 改成真去 `prompter.select(..)` ⇒ `calls()` 不再为空、变红。
+    /// `PickTheme` **结构上拒绝**走通用 `Prompter` 路径：返回 `Err(Other)`，且**不向 `Prompter` 发问**（`Prompter::select` 是 `&self` 且无回调，无法做实时预览）。
     #[test]
     fn test_pick_theme_is_rejected_by_generic_prompter() {
-        // 先往队列里放一根答案：如果哪天真去问了，它会回 `nord` 而非 `Cancelled`，
-        // 于是「别人替它答了一个主题」也会被下面的断言拦住。
+        // 先往队列里放一根答案：如果哪天真去问了，它会回 `nord` 而非 `Cancelled`，于「别人替它答了」也会被拦住。
         let p = FakePrompter::ok(["nord"]);
         let view = CodingView::for_test();
 

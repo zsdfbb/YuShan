@@ -1,8 +1,4 @@
-//! [`App`] —— UI 交互状态（设计 §4：数据/显示分离）。
-//!
-//! [`CodingView`] 是 **app 线程推来的快照**；`App` 是 **UI 自己的状态**：
-//! transcript、滚动、输入、补全、Working 动画。二者互不越界 ——
-//! UI 不读 `Session`，app 不碰 `scroll_offset`。
+//! [`App`] —— UI 交互状态；[`CodingView`] 是 app 线程推来的快照，二者互不越界（UI 不读 `Session`，app 不碰 `scroll_offset`）。
 
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
@@ -22,10 +18,7 @@ use crate::view::CodingView;
 /// Working 动画的点数（1..=3）。
 const WORKING_DOTS: u8 = 3;
 
-/// 状态行短暂提示的存活时长（如「已复制 N 字」）。
-///
-/// 2 s：足够看到又不足以残留 —— 用户下一步往往是去别处粘贴，回来时提示就该没了。
-/// 上界受 `run.rs` 的 tick 频率约束：提示到期后最多再显示一个 tick 周期。
+/// 状态行短暂提示的存活时长；上界受 `run.rs` 的 tick 频率约束（到期后最多再显示一个 tick）。
 pub(crate) const STATUS_NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub struct App {
@@ -33,200 +26,71 @@ pub struct App {
     pub transcript: Vec<TranscriptLine>,
     /// 距底部向上滚动的**视觉行数**（0 = 贴底）。
     pub scroll_offset: usize,
-    /// 贴底跟随（`scroll_offset` 恒为 0）。
-    ///
-    /// **新内容到达不再强制置真** —— 用户往上翻后，视窗原地不动（见
-    /// [`App::sync_scroll_state`] 的增量补偿），只有「跳到底部」这类显式动作才回到跟随。
+    /// 贴底跟随；**新内容到达不再强制置真**，只有「跳到底部」这类显式动作才回到跟随。
     pub follow: bool,
-    /// 脱离底部期间**下方又来了新内容** —— 状态行据此提示「↓ 有新内容」。
-    ///
-    /// 只由「内容追加到尾部」置真（流式增量、工具行、回合结算行…）；
-    /// 原地改写（工具结果回填）不置真 —— 那不是「下方的新内容」。
+    /// 脱离底部期间**下方又来了新内容**（只由「追加到尾部」置真；原地改写不置真）。
     pub new_content_below: bool,
-    /// 上一次同步布局时的总视觉行数 —— 增量补偿的基准（见 [`App::sync_scroll_state`]）。
-    ///
-    /// `None` = **还没同步过**：首次同步不补偿（此前没有「上一帧的行号空间」可对）。
+    /// 上一次同步布局时的总视觉行数（增量补偿的基准）；`None` = 还没同步过 ⇒ 首次不补偿。
     last_total_rows: Option<usize>,
     pub input: InputBuffer,
-    /// 会话内输入历史（`↑` / `↓` 取回，不落盘）。
-    ///
-    /// **不随 `/resume` 回放重置**：它记的是「本进程里敲过什么」，与当前打开哪个
-    /// 会话无关；清掉只会让用户重敲。
+    /// 会话内输入历史（`↑` / `↓` 取回，不落盘）；**不随 `/resume` 回放重置**（它记的是本进程敲过什么）。
     pub history: InputHistory,
     pub completion: Option<CompletionState>,
-    /// 命令要开模态浮层（`/login` / `/model` 无参）—— **由 `run.rs` 消费**。
-    ///
-    /// `events.rs` 只认识键与缓冲，画不了屏；需要终端的部分一律经这个字段
-    /// 交还给持有 `Terminal` 的事件循环（设计 §3「模态循环在 run.rs 里跑」）。
+    /// 命令要开模态浮层（`/login` / `/model` 无参）—— **由 `run.rs` 消费**（画屏需终端）。
     pub pending_prompt: Option<PromptKind>,
-    /// 待写入**终端剪贴板**的文本（OSC 52）—— **由 `run.rs` 消费**。
-    ///
-    /// 与 [`Self::pending_prompt`] 同型：`commands.rs` 是纯逻辑、零终端（模块头纪律），
-    /// 写剪贴板必须发转义序列，而那要 `run.rs` 手里的 stdout —— 所以在这里交接。
-    ///
-    /// 不走「写进对话区让用户手动选中」：`/copy` 的用途就是**一步到位**，
-    /// 而拖选本身已由终端原生提供。
+    /// 待写入**终端剪贴板**的文本（OSC 52）—— **由 `run.rs` 消费**（写剪贴板要 stdout）。
     pub pending_clipboard: Option<String>,
-    /// 状态行上的**短暂提示**（如「已复制 N 字」）：`(文案, 到期时刻)`。
-    ///
-    /// 复制刻意**不清高亮**（用户要看得见刚拷走哪段），于是屏幕上没有任何变化 ——
-    /// 没有这一行，成功与「右键被吞」在用户眼里无法区分。
-    ///
-    /// **不写 transcript**：复制不是对话内容，不该推动 Chat 区布局（那会把
-    /// 用户刚选中的那几行顶走）。过期由 `run.rs` 的每轮 tick 判定并清掉。
+    /// 状态行上的**短暂提示**（如「已复制 N 字」）：复制刻意**不清高亮**，没这一行就无法区分「复制成功」与「右键被吞」；过期由 `run.rs` 的 tick 判定。
     pub status_note: Option<(String, Instant)>,
-    /// 请求**读**系统剪贴板并插入输入框（`Ctrl+V`）—— **由 `run.rs` 消费**。
-    ///
-    /// 与 [`Self::pending_clipboard`] 同一条纪律，方向相反：读剪贴板要起子进程，
-    /// 而 `events.rs` 只认键与缓冲、不做 IO。置位只是一次**意图**，`run.rs` 在本轮
-    /// 末尾读出来插进缓冲；读不到（无工具 / SSH）就什么都不发生
-    /// —— 那时用终端自己的粘贴键（`Ctrl+Shift+V` / `⌘V`，走 bracketed paste）。
+    /// 请求**读**系统剪贴板并插入输入框（`Ctrl+V`）—— **由 `run.rs` 消费**（读剪贴板要起子进程）；读不到就什么都不发生。
     pub pending_paste: bool,
-    /// 请求**挂起本进程**（`Ctrl+Z`）—— **由 `run.rs` 消费**。
-    ///
-    /// 与 [`Self::pending_paste`] 同一条纪律：恢复终端、发 `SIGTSTP` 都是 IO / 系统调用，
-    /// 而 `events.rs` 只认键与缓冲。置位后由事件循环在**画完当前帧**之后挂起，回到
-    /// 前台时重进 alt-screen 并重画。
+    /// 请求**挂起本进程**（`Ctrl+Z`）—— **由 `run.rs` 消费**：置位后事件循环在**画完当前帧**之后挂起，回前台时重进 alt-screen 并重画。
     pub pending_suspend: bool,
-    /// `/resume` 的候选会话（`Outbound::SessionList` 送来）。
-    ///
-    /// 与 `pending_prompt` **同 take 同清**：`run.rs` 在开 `/resume` 浮层时把它
-    /// `take()` 走，浮层结束（选中 / Esc）后即空，不会残留旧列表被下一次浮层读到。
+    /// `/resume` 的候选会话（`Outbound::SessionList` 送来）；与 `pending_prompt` **同 take 同清**，浮层结束后即空。
     pub pending_sessions: Option<Vec<SessionSummary>>,
-    /// 命令类请求**在飞**：已投给 app 线程、尚未收到任何出站消息。
-    ///
-    /// 只有 [`Request::Prompt`] 以外的请求会置位，而它们**不经过 `BasicLoop`** ——
-    /// 没有轮边界去读 `Boundary`，故命令里一旦有网络往返（`/login` 拉 `/v1/models`
-    /// 最长 5s，TCP 挂起时可更久），界面上按 Esc 就毫无反应。置位期间 Esc 投
-    /// `Boundary::Abort`，由 `app_loop` 在命令内部 `select!` 它（`cancel_on_abort`）。
-    ///
-    /// 清位口径：**任意一条出站消息**。`app_loop` 处理完每个请求都会刷一条
-    /// `Outbound::View`，故不会漏清；反过来若某个请求什么都不发（当前不存在），
-    /// 最坏也只是多投一条 `Abort` —— 它会被下一回合起点的排空丢弃，无副作用。
+    /// 命令类请求**在飞**（只有非 [`Request::Prompt`] 的请求会置位）：它们不经过 `BasicLoop`，故 Esc 要投 `Abort` 让 `app_loop` 中断；清位口径 = **任意一条出站消息**。
     pub(crate) command_in_flight: bool,
     pub is_turning: bool,
-    /// 本回合是否已经按过一次 Ctrl-C（取消已请求）。
-    ///
-    /// 用途单一：让 `Ctrl-C` 在 turn 中**第二段**有语义（第一次请求取消，第二次退出）。
-    /// 取消是消息（`Boundary::Abort` 只在轮边界 / 工具轮询里被读到），而模型调用期间
-    /// 无人读它 ⇒ 只做「取消」时 Ctrl-C 会长时间毫无反应，用户失去杀死本进程的手段。
-    ///
-    /// 生命周期与 turn 对齐：任何进入 turn 的路径都清零，`finish_turn` 也清零 ——
-    /// 否则上一回合按过的 Ctrl-C 会让**下一回合的第一次** Ctrl-C 直接退出。
+    /// 本回合是否已按过一次 Ctrl-C；生命周期与 turn 对齐（进入回合与 `finish_turn` 都清零，否则上一回合的按键会让下一回合第一次 Ctrl-C 直接退出）。
     pub(crate) abort_requested: bool,
     /// `/thinking` 开关（默认隐藏思考内容）。
     pub thinking_visible: bool,
-    /// 当前配色主题（运行期真值）。
-    ///
-    /// 与 [`Self::thinking_visible`] **同一纪律**：启动时从视图快照消费一次，此后
-    /// **不被 `Outbound::View` 覆盖** —— 切主题是 UI 本地动作（`/theme`、浮层预览），
-    /// app 推送的快照只是持久化镜像的载体（设计 §5.6）。
-    ///
-    /// **也不随 `/resume` 重置**：主题是全局偏好，换会话不改它（见
-    /// [`Self::reset_for_replay`]）。
-    ///
-    /// 改动**只能**经 [`Self::set_theme`] —— 它一并作废 markdown 缓存与布局记忆；
-    /// 直接赋值会让屏上留着旧配色的已渲染产物。
+    /// 当前配色主题（运行期真值）：启动时从快照消费一次，此后**不被 `Outbound::View` 覆盖**，也**不随 `/resume` 重置**；改动**只能**经 [`Self::set_theme`]（它一并作废 markdown 缓存与布局记忆）。
     pub(crate) theme: ThemeKind,
-    /// 右侧栏（todo + subagent 运行状态）是否可见 —— 纯 UI 本地开关。
-    ///
-    /// 与 `view.panel`（**数据**）方向相反：那是 app 侧推来的快照内容，这是 UI 的显示意愿；
-    /// 默认隐藏，不落盘、不进 `Outbound::View`。
+    /// 右侧栏（todo + subagent 运行状态）是否可见 —— 纯 UI 本地开关（同 `view.panel` 方向相反：那是数据，这是显示意愿）。
     pub(crate) panel_visible: bool,
-    /// 测试专用：是否把引言作为布局的第 0 块（生产恒为真）。
-    ///
-    /// 关掉后 `intro_lines` 返回空 ⇒ 不占块、不进总行数。既有的大量用例断言的是
-    /// **transcript 自己的几何**（首条贴顶、留白行数、滚动上限 = 内容行数 − 可见行数），
-    /// 引言恒在会让那些数字整体平移 —— 与其在每个用例里加一个常数，不如让它们继续
-    /// 只看 transcript；引言自身的几何与滚动行为由专门用例钉（见 `draw::tests`）。
+    /// 测试专用：是否把引言作为布局的第 0 块（生产恒为真）；关掉后既有用例断言的 transcript 几何不整体平移。
     #[cfg(test)]
     pub(crate) show_intro: bool,
     pub should_quit: bool,
     pub turn_started_at: Option<Instant>,
     /// Working 动画相位（0..WORKING_DOTS）。
     pub working_dot: u8,
-    /// 本回合**已开始的最新轮号**（`RoundStarted` 每轮推一次）。
-    ///
-    /// `None` = 本回合还没有任何一轮开始。生命周期与 turn 对齐（进入回合与
-    /// `finish_turn` 都清零）—— 否则上一回合的轮号会漏进下一回合的状态行。
-    ///
-    /// 它存在的唯一理由：一个回合可以跑几十轮、每轮数秒，而 `rounds` 此前只在
-    /// **回合结束**的摘要里出现 ⇒ 回合进行中界面只能显示一个不动的动画。
+    /// 本回合**已开始的最新轮号**；生命周期与 turn 对齐（进入回合与 `finish_turn` 都清零，否则轮号会漏进下一回合的状态行）。
     pub current_round: Option<u32>,
-    /// 本轮正文（`TranscriptLine::Assistant`）落在 transcript 的哪一槽。
-    ///
-    /// 正文增量按**轮边界**归并，不按「末尾同类型」归并：provider 可能在正文**中途**插入
-    /// `reasoning_content` 增量（思考态与正文态在同一轮内来回切换），若按末尾类型判断，
-    /// 后半截正文会新起一条 —— 一条消息被画成两段，两段各自从新行开始排版，视觉上就是
-    /// 「一段话被切成两行、后一行不满宽」。
-    ///
-    /// 归并键取轮边界（而不是「最后一条 `Assistant`」）：一条 assistant 消息恰好对应一轮
-    /// 里文本增量的总和，这与回放路径 [`crate::transcript::replay_lines`] 的「一条 assistant
-    /// 消息 → 一条 `Assistant` 行」同口径 —— 实时与 `/resume` 必须画成同一个样子。
-    ///
-    /// 生命周期与轮对齐：`RoundStarted`、`ToolCall`、回合结算、丢弃重放、整体替换 transcript
-    /// 都把它清成 `None`。跨轮复用会让下一轮的正文接进上一轮那一条里。
+    /// 本轮正文（`TranscriptLine::Assistant`）落在 transcript 的哪一槽 —— **按轮边界归并**（provider 可能在正文中途插 `reasoning_content`，按末尾类型归并会把一条消息画成两段）；`RoundStarted` / `ToolCall` / 回合结算 / 重放都清成 `None`。
     pub(crate) live_text_slot: Option<usize>,
-    /// 覆盖状态行的「现在时间」（`HH:MM`）。
-    ///
-    /// `None` = 渲染时读真实钟点（生产路径）：事件循环空闲也会每 `POLL_INTERVAL`
-    /// 重绘一次，故钟点自行行走，无需额外节拍。`Some` 只给测试用 —— 否则断言得
-    /// 依赖「跑测试时几点」与机器时区。
+    /// 覆盖状态行的「现在时间」（`HH:MM`）；`Some` 只给测试用（否则断言依赖跑测试时几点与机器时区）。
     pub clock_now: Option<String>,
-    /// assistant 渲染产物缓存 + 流式节流状态（设计 §2.5）。
-    ///
-    /// `RefCell`：`layout.rs` 的条目渲染走 `&App`，而缓存需要可变访问；
-    /// UI 侧单线程、无重入 ⇒ 单借用、无竞态（不变量 5）。缓存是**纯 memo**，
-    /// 清空只损失 CPU、绝不改变输出。
+    /// assistant 渲染产物缓存 + 流式节流状态；`RefCell` 因 `layout.rs` 走 `&App`（单线程单借用，清空只损失 CPU 不改输出）。
     pub(crate) md_cache: std::cell::RefCell<crate::cache::RenderCache>,
-    /// transcript 的**视窗化布局**记忆（逐条目记折行行数）—— 见 [`crate::layout`]。
-    ///
-    /// `RefCell`：`layout` 走 `&App`（帧路径与事件路径共用），内部需要可变访问。
+    /// transcript 的**视窗化布局**记忆（逐条目记折行行数，`RefCell` 因帧路径走 `&App`）。
     pub(crate) layout: std::cell::RefCell<crate::layout::TranscriptLayout>,
-    /// 当前拖选状态。
-    ///
-    /// **帧路径不得清它** —— 拖动期间每帧都会走 [`App::sync_scroll_state`]，在那里清会让
-    /// 拖动自我取消。清理点只有三个：用户主动跳转（[`App::jump_to_end`] /
-    /// [`App::jump_to_start`]）、回放替换 transcript（[`App::reset_for_replay`]）、
-    /// 以及由 `events.rs` 自己负责的 resize 与松手后收尾。
-    ///
-    /// 类型是 `pub(crate)`（`draw.rs` 的高亮层与 `events.rs` 的鼠标分支都要直接访问），
-    /// 故字段同用 `pub(crate)` —— 与 [`Self::layout`] / [`Self::md_cache`] 一贯。
+    /// 当前拖选状态；**帧路径不得清它**（拖动期间每帧走 [`App::sync_scroll_state`]，在那里清会自我取消）。
     pub(crate) selection: crate::selection::Selection,
-    /// 输入框拖选中**冻结**的滚动偏移；`None` = 当前没在输入框里拖选。
-    ///
-    /// 存冻结值而不是 `bool`：输入区的可视行会随光标滚动（`draw_input` 的 `offset`），
-    /// 若拖选期间还跟着滚，命中映射与画面就会同时移动 ⇒ 选区追不上指针。冻结后
-    /// 拖选期间输入区不自动滚动，坐标与画面始终同一套。
-    ///
-    /// 输入区最多 [`crate::draw::INPUT_MAX_LINES`] 行，滚不到屏幕外，故不需要
-    /// 聊天区那套「贴边自动滚动」。
+    /// 输入框拖选中**冻结**的滚动偏移（`None` = 没在拖选）：冻结后拖选期间输入区不自动滚，坐标与画面同一套。
     pub(crate) input_drag: Option<usize>,
     /// `ToolCallId` → transcript 下标 —— 工具结果据此回填到对应的 Tool 行。
     pub(crate) tool_index: HashMap<ToolCallId, usize>,
-    /// 本地回显抑制计数：提交时已本地 push 的那条 `UserMessage`，
-    /// 不应被随后的 `AgentEvent::UserMessage` 重复推入。
+    /// 本地回显抑制计数：提交时已本地 push 的那条 `UserMessage` 不应被随后的 `AgentEvent::UserMessage` 重复推入。
     pub(crate) suppress_user_echo: usize,
-    /// 「本地已渲染、但 `UserMessage` 回声尚未出现」的提交文本（FIFO）。
-    ///
-    /// 回合进行中提交的消息会被排到**后续回合**：其回声抵达时，上一回合的
-    /// `finish_turn` 已把 `suppress_user_echo` 清零。凭**提交文本**认领它，才不会把它
-    /// 误判成 steering（再画一条 User 行）或复核回合（误标成 System 行）。
-    ///
-    /// 之所以按文本而非回合号认领：完工复核回合会占用一个回合号，而
-    /// `begin_local_turn` 提交时并不知道它 —— 排队提交的**真实**回合因此整体后移一格，
-    /// 推定的回合号会撞上复核回合，凭号认领会把复核提示错当回声吞掉。
-    ///
-    /// **边界**：`/skill-name` 提交在 app 侧被 `expand_skill_invocation` 改写成
-    /// `<skill …>` 信封后才进会话，而这里登记的是**展开前**的原文 —— 该回声文本不等、
-    /// 认领不到，会退回「`is_turning == false` ⇒ 误标 `System`」。
+    /// 「本地已渲染、但 `UserMessage` 回声尚未出现」的提交文本（FIFO）；凭**提交文本**认领而非回合号（完工复核回合会占号，推定的号会撞上它）。
     pending_echo_texts: VecDeque<String>,
 }
 
 impl App {
     pub fn new(view: CodingView) -> Self {
-        // 启动时消费一次视图初值；运行期真值是 `App.thinking_visible` 自身，
-        // 不会随 `Outbound::View` 快照覆盖（设计 §5.6）。
+        // 启动时消费一次视图初值；运行期真值是 `App.thinking_visible` 自身，不随快照覆盖。
         let thinking_visible = view.thinking_visible;
         // 同一条纪律：主题也只在启动时消费一次，运行期真值是 `App.theme` 自身。
         let theme = view.theme;
@@ -273,8 +137,7 @@ impl App {
 
     /// 处理一条 app → UI 的出站消息。
     pub fn apply_outbound(&mut self, out: Outbound<CodingView>) {
-        // 任何出站消息都意味着「在飞的那条请求已经收场」（见 `command_in_flight`）——
-        // 除了 `RequestStarted`，它说的正好相反：请求**此刻**才开始执行。
+        // 任何出站消息都意味着「在飞的那条请求已收场」—— 除了 `RequestStarted`，它说的正好相反。
         if !matches!(&out, Outbound::RequestStarted) {
             self.command_in_flight = false;
         }
@@ -287,18 +150,13 @@ impl App {
                 // 内容追加在**尾部** ⇒ 脱离底部时视窗原地不动（只置提示位）。
                 self.note_appended_below();
             }
-            // 请求真正开跑 —— 排队期间在飞位已被回合自己的出站消息清掉，这里重亮它，
-            // 否则 Esc 取消不了这条可能跑满 300s 的命令。
+            // 请求真正开跑 —— 排队期间在飞位已被回合自己的出站消息清掉，这里重亮它。
             Outbound::RequestStarted => self.command_in_flight = true,
             Outbound::Quit => self.should_quit = true,
-            // 会话列表（`/resume` 无参的响应）。**空列表不弹空浮层**，只提示（I4）——
-            // 与启动期 `resolve_resume` 的空列表分支对齐。
+            // 会话列表（`/resume` 无参的响应）；**空列表不弹空浮层**，只提示。
             Outbound::SessionList(items) => {
                 if items.is_empty() {
-                    // 空列表连**既有候选**一并清掉：同一轮 drain 内可能先到非空、再到空
-                    // 的一条（例如两次 `/resume` 的响应交错抵达），若只推提示而不清字段，
-                    // 旧的候选会残留在 `pending_sessions` / `pending_prompt` 上，主循环
-                    // 随后的检查点就会弹出**过期**列表。
+                    // 空列表连**既有候选**一并清掉：否则同一轮 drain 内先到的非空候选会残留，主循环随后的检查点弹**过期**列表。
                     self.pending_sessions = None;
                     self.pending_prompt = None;
                     self.transcript
@@ -318,31 +176,17 @@ impl App {
             } => {
                 self.reset_for_replay();
                 self.transcript = replay_lines(&history);
-                // **对「UI 运行期真值」的一次有意破例**：`/resume` **不是** `/new`，
-                // 其语义是「打开该会话」，故 thinking 跟随目标会话的 meta（与启动期
-                // `--resume` 同源），而非保留旧值。三方真值对齐见设计 I9 —— app 侧
-                // 另有进程级镜像，不在这里。
+                // **对「UI 运行期真值」的一次有意破例**：`/resume` **不是** `/new`，thinking 跟随目标会话的 meta。
                 self.thinking_visible = thinking_visible;
                 self.follow = true;
             }
-            // 上下文已清空（`/clear`）：只清屏，不回放任何内容 —— transcript 由
-            // [`App::reset_for_replay`] 清空后**保持空**。会话文件本身不动（旧文件
-            // 留给 `/resume` 与事后分析）。
+            // 上下文已清空（`/clear`）：只清屏、**保持空**；会话文件本身不动（留给 `/resume` 与事后分析）。
             Outbound::SessionCleared => self.reset_for_replay(),
         }
     }
 
-    /// 切主题 —— **唯一的失效入口**。
-    ///
-    /// 三件事必须**绑在一起**做，缺一就是「屏上还是旧配色」：
-    /// 1. 更新运行期真值；
-    /// 2. 作废 markdown 渲染缓存（槽位里存的是**已上色**的行，而键 `(len, width)` 不含主题）；
-    /// 3. 作废布局记忆（`EntryMemo.lines` 同样是已上色的 `Line`，`sig` 只哈希条目文本）。
-    ///
-    /// **不要**在调用点各写一遍这三行 —— `/theme <name>`、浮层逐键预览、Esc 还原
-    /// 全走本函数。
-    // 消费方是 `commands.rs` 的 `apply_local`（`/theme <name>`）与 `run.rs` 的浮层预览；
-    // 在那两处接线之前，只有本模块的用例调它。与 `RenderCache::set_theme` 同一处置。
+    /// 切主题 —— **唯一的失效入口**：更新真值、作废 markdown 缓存（槽位里存的是**已上色**的行，键 `(len, width)` 不含主题）、作废布局记忆，三件事必须绑在一起做。
+    // 消费方是 `commands.rs` 的 `apply_local` 与 `run.rs` 的浮层预览；接线前只有本模块用例调它。
     #[allow(dead_code)]
     pub(crate) fn set_theme(&mut self, kind: ThemeKind) {
         self.theme = kind;
@@ -350,26 +194,9 @@ impl App {
         self.layout.borrow_mut().reset();
     }
 
-    /// **清屏**：一次性重置全部与 transcript 同源的状态。
-    ///
-    /// 两个调用方：`/resume` 的回放（[`App::apply_outbound`] 的 `SessionResumed` 臂，
-    /// 清完紧跟回放历史）与 `/clear`（同函数的 `SessionCleared` 臂，清完**保持空**）。
-    ///
-    /// 缺一项都会留下与本屏内容不对应的脏状态。**不在此重置 `thinking_visible`** ——
-    /// 它由 [`App::apply_outbound`] 的 `SessionResumed` 臂单独按目标会话的 meta 设定
-    /// （语义不同：这里是清屏，那里是「跟随目标会话」）；`/clear` 不动它。
-    ///
-    /// **也不重置 `theme`**：主题是全局偏好，换会话 / 清上下文时不变。无需在这里补任何一行
-    /// —— 上一行的 `layout.reset()` 已清空 `EntryMemo`，下一帧 `sync` 自会按当前主题重建。
-    ///
-    /// **也不清回合态**（`is_turning` / `turn_started_at` / `working_dot`）：两个调用方
-    /// 都在**回合边界**落地（app 线程在 `run_turn` 中阻塞、请求只在回合边界被处理），
-    /// 故此刻本无进行中的回合，回合态本就是空闲值。**若该前提将来变化**（设计 §7 已把
-    /// 「回合中拿到列表」列为遗留），这里必须重审 —— 否则旧回合的 `is_turning` /
-    /// `turn_started_at` 会泄漏进清屏后的新会话。
+    /// **清屏**：一次性重置全部与 transcript 同源的状态（两个调用方：`/resume` 回放清完紧跟回放，`/clear` 清完保持空）；**不重置 `thinking_visible`、`theme`、回合态**。
     fn reset_for_replay(&mut self) {
-        // transcript 整体替换，任何按「槽下标」记忆的渲染产物都已失效（cache.rs 的
-        // 等长碰撞陷阱 ⇒ 必须显式 reset，不能指望 `sync_len` 兜住）。
+        // transcript 整体替换 ⇒ 按槽下标记忆的渲染产物已失效（`cache.rs` 的等长碰撞陷阱：必须显式 reset，不能指望 `sync_len`）。
         self.transcript.clear();
         self.md_cache.borrow_mut().reset();
         // 布局记忆（逐条目折行行数）同样作废 —— transcript 整体被替换。
@@ -385,17 +212,7 @@ impl App {
         self.scroll_offset = 0;
     }
 
-    /// 记一条「已投出的请求」：`Prompt` / `SetGoal` 之外的请求进入**在飞态**
-    /// （见 [`App::command_in_flight`]）。
-    ///
-    /// 投放方有两处：主循环的 `send_request`（`/model`、`/resume` 等直发命令）与
-    /// 模态浮层的 `apply_prompt_outcome`（`/login`、`/model` 无参选完之后的请求）。
-    /// 两条路径都得记 —— 否则浮层发出去的 `/login` 拿不到 Esc 取消。
-    ///
-    /// 两个被排除的变体的共同点是**没有在飞阶段**：`Prompt` 起回合，回合的取消走
-    /// `Boundary::Abort`（`is_turning` 管）；`SetGoal` 不起回合，只改 app 侧的目标
-    /// 状态，投出即生效、不存在等待回报的窗口。把后者计入在飞态，Esc 就会去取消
-    /// 一个不存在的操作（`command_in_flight` 的读者只有 Esc 的取消分支）。
+    /// 记一条「已投出的请求」：`Prompt` / `SetGoal` 之外的请求进入**在飞态**（后者投出即生效、没有等待回报的窗口，计入反而让 Esc 去取消一个不存在的操作）。
     pub(crate) fn note_request_sent(&mut self, req: &Request) {
         if !matches!(req, Request::Prompt(_) | Request::SetGoal { .. }) {
             self.command_in_flight = true;
@@ -406,14 +223,10 @@ impl App {
     pub fn apply_event(&mut self, env: Envelope) {
         match env.event {
             AgentEvent::UserMessage { message } => {
-                // ⓘ harness 自己发起的输入（后台命令完成结果 / 子 agent 结果）：用户没说过，
-                //    故画成 System 行，且**不参与**回显抑制 —— `suppress_user_echo` 只为用户
-                //    提交的那条回声服务，让它在这里消耗会把真正的用户回声计数搞错，
-                //    那条回声就会被画第二遍。
+                // ⓘ harness 自己发起的输入（后台命令 / 子 agent 结果）：画成 System 行，且**不参与**回显抑制（消耗计数会让真正的用户回声被画第二遍）。
                 if message.role == Role::Harness {
                     self.transcript.push(harness_line(&message));
-                    // 它标志着**一个回合的开始**（后台结果自动起的回合），故与下面
-                    // 「回合刚落幕时到达」的分支同待遇：点亮 Working。
+                    // 它标志着**一个回合的开始**（后台结果自动起的回合），故点亮 Working。
                     self.is_turning = true;
                     self.abort_requested = false;
                     self.turn_started_at = Some(Instant::now());
@@ -421,22 +234,13 @@ impl App {
                     self.note_appended_below();
                     return;
                 }
-                // ① 既有回显抑制：提交时已本地 push 过那条 User 行，这条事件就是它的
-                //    回声 —— 递减计数并跳过，别重复画。
+                // ① 既有回显抑制：提交时已本地 push 过那条 User 行，这条事件就是它的回声 —— 递减计数并跳过。
                 if self.suppress_user_echo > 0 {
                     self.suppress_user_echo -= 1;
                     return;
                 }
                 let text = message_text(&message);
-                // ② 迟到的回声：回合进行中提交的消息被**排到后续回合**，其回声抵达时
-                //    上一回合的 `finish_turn` 已把 `suppress_user_echo` 清零 —— 凭**提交文本**
-                //    认出「这条正是我自己刚画过的提交」，消费关联、不重复画那条 User 行。
-                //    该回合此刻才真正开始，故点亮 Working（否则本回合会以 `is_turning ==
-                //    false` 运行，连它期间提交的下一条也会被误判）。
-                //
-                //    以 `!is_turning` 为闸：队列提交的回声恒在前一回合 `finish_turn` 复位后抵达
-                //    （此刻 `is_turning == false`）；而 `is_turning == true` 时的 `UserMessage`
-                //    语义是轮边界 steering 插话，即便文本偶然与某条待回声提交相同，也归 ③ 的用户行。
+                // ② 迟到的回声（排队提交）：`suppress_user_echo` 已被上一回合清零，凭**提交文本**认领；该回合此刻才真正开始，故点亮 Working。以 `!is_turning` 为闸（`is_turning == true` 时的 `UserMessage` 归 ③ 的用户行）。
                 if !self.is_turning
                     && let Some(pos) = self.pending_echo_texts.iter().position(|t| t == &text)
                 {
@@ -447,15 +251,7 @@ impl App {
                     self.current_round = None;
                     return;
                 }
-                // ③④ 未本地回显、也不属于任何待回声提交的 `UserMessage`，仅以 `is_turning`
-                //     的**真假**区分 —— 绝不按内容匹配。契约：
-                // - `is_turning == true` ⇒ 回合进行中的轮边界 steering 插话，仍是用户行；
-                // - `is_turning == false` ⇒ 回合**刚落幕**时到达的那条（`RunFinished` 已让
-                //   `finish_turn` 复位 `is_turning`，而事件还在信道里排队），渲染成 System
-                //   行并点亮 Working —— 它同样属于一个回合，谁也不是谁的特例。
-                //
-                // 注：这个分支原先是「app 发起的完工复核回合」的落点；复核已于 ADR-0041
-                // 撤除，故它现在只覆盖上述那条**收尾竞态**。
+                // ③④ 仅以 `is_turning` 的**真假**区分，绝不按内容匹配：真 ⇒ 轮边界 steering 插话（用户行）；假 ⇒ 回合**刚落幕**时到达的那条（`RunFinished` 已复位，事件还在信道里排队），渲染成 System 行并点亮 Working。
                 if self.is_turning {
                     self.transcript.push(TranscriptLine::User(text));
                 } else {
@@ -468,8 +264,7 @@ impl App {
                 // 内容追加在**尾部** ⇒ 脱离底部时视窗原地不动（只置提示位）。
                 self.note_appended_below();
             }
-            // 轮开始：回合进行中唯一的「进度刻度」。**不产生任何显示行** —— 只更新
-            // 状态行用的轮号（`draw.rs` 的 `status_text` 在回合中显示它）。
+            // 轮开始：回合进行中唯一的「进度刻度」，**不产生任何显示行**。
             AgentEvent::RoundStarted { round } => {
                 // 新一轮 ⇒ 下一条正文属于新的一条消息，不得接进上一轮那一条。
                 self.live_text_slot = None;
@@ -480,15 +275,7 @@ impl App {
                 self.append_stream(text, StreamKind::Thinking)
             }
             AgentEvent::ModelStreamDiscarded { reason: _ } => {
-                // 循环丢弃了**整次**模型尝试（provider 可重试错误）并用同一请求重发 ⇒ 屏上
-                // 已渲染的正文 / 思考 / 工具行全部作废，重放会把它们再画一遍。故按「本轮」
-                // 边界把它们弹掉。
-                //
-                // 不显示 `reason`：屏幕上是重放能救回的场景，报错只会制造噪音（归因看 debug
-                // 记录 `model_stream_discarded`）。
-                //
-                // 非终局事件：回合仍在跑，**不调** `finish_turn`。弹行不算「下方有新内容」
-                // ⇒ 不调 `note_appended_below`（视窗原地不动）。
+                // 循环丢弃了**整次**模型尝试并用同一请求重发 ⇒ 已渲染的正文 / 思考 / 工具行全部作废，按「本轮」边界弹掉；不显示 `reason`（归因看 debug 的 `model_stream_discarded`），也**不调** `finish_turn`。
                 self.discard_stream_attempt();
             }
             AgentEvent::ToolCall { call } => {
@@ -500,11 +287,7 @@ impl App {
                     result: None,
                     success: true,
                 });
-                // **已知取舍**：同一 `ToolCallId` 重复出现（模型重放同一 call）时，
-                // 后写覆盖先写 —— 前面那条 Tool 行将永远拿不到结果。
-                // v1 不处理重放（正常回合内 id 唯一）；若要支持，应改为保留首条
-                // 或把 id 映射成多条下标。当前行为由
-                // `test_duplicate_tool_call_id_overwrites_mapping` 钉住。
+                // **已知取舍**：同一 `ToolCallId` 重复出现（模型重放同一 call）时后写覆盖先写，前面那条 Tool 行永远拿不到结果。
                 self.tool_index.insert(call.id, idx);
                 // 内容追加在**尾部** ⇒ 脱离底部时视窗原地不动（只置提示位）。
                 self.note_appended_below();
@@ -550,29 +333,21 @@ impl App {
                 summarized,
                 kept,
             } => {
-                // `~` 前缀是有意的：这两个数是启发式**估算**，不是 provider 真实
-                // usage，文案不得暗示精确（见 `ys-event` 的 `ContextCompacted` 文档）。
+                // `~` 前缀是有意的：这两个数是启发式**估算**（不是 provider 真实 usage），文案不得暗示精确。
                 self.transcript.push(TranscriptLine::System(format!(
                     "context compacted: ~{estimated_tokens_before} → ~{estimated_tokens_after} tokens ({summarized} summarized, {kept} kept)"
                 )));
                 self.note_appended_below();
             }
             AgentEvent::ContextCompactionFailed { reason } => {
-                // 压缩失败不终止回合（session 未改动，本轮照常继续）——
-                // 故这里只推一条 Error 行，**不调** `finish_turn`。
+                // 压缩失败不终止回合（session 未改动，本轮照常继续）⇒ 只推一条 Error 行，**不调** `finish_turn`。
                 self.transcript.push(TranscriptLine::Error(format!(
                     "context compaction failed: {reason}"
                 )));
                 self.note_appended_below();
             }
             AgentEvent::DeferredResult { handle, message } => {
-                // 后台子 agent 的结果注入会话。**这不是终局事件** —— 回合仍在跑
-                // （`BasicLoop` 会在下一个轮边界把它 append 进会话并继续），
-                // 故只推一行系统提示，**不调** `finish_turn`。
-                //
-                // **只显示首行**：摘要有 8 KiB 上限（`MAX_SUMMARY_BYTES`），整段塞进
-                // transcript 会把它刷满。模型看的是完整正文（已进会话），用户看的是
-                // 「哪个后台任务回来了 + 一眼摘要」。
+                // 后台子 agent 的结果注入会话；**这不是终局事件**（回合仍在跑），故只推一行系统提示。
                 let text = message_text(&message);
                 let head = text
                     .lines()
@@ -585,8 +360,7 @@ impl App {
                 self.note_appended_below();
             }
             AgentEvent::ResponseTruncated { dropped_tool_calls } => {
-                // 非终局事件：有工具调用时循环会**继续**（那批工具被作废、未执行），
-                // 故这里只推一行警告、**不调** `finish_turn`。
+                // 非终局事件：有工具调用时循环会**继续**（那批工具被作废、未执行）⇒ 只推一行警告。
                 let msg = if dropped_tool_calls == 0 {
                     "model response was truncated (output limit reached)".to_string()
                 } else {
@@ -602,14 +376,9 @@ impl App {
         }
     }
 
-    /// 本地提交一条输入：回显 + 进入 turn 态。
-    ///
-    /// 返回被提交的文本（调用方负责包成 `Request::Prompt`）。
+    /// 本地提交一条输入：回显 + 进入 turn 态；返回被提交的文本（调用方负责包成 `Request::Prompt`）。
     pub fn begin_local_turn(&mut self, text: String) {
-        // 仅**回合进行中**的提交需要登记待回声：它被排到后续回合，回声晚于本回合的
-        // `finish_turn`（届时 `suppress_user_echo` 已清零）抵达。空闲时的提交就是下一个
-        // 回合，回声在其自身 `finish_turn` **之前**到达，由 `suppress_user_echo` 抑制即可
-        // —— 不登记，免得留下永不消掉、还会与同回合 steering 撞车的条目。
+        // 仅**回合进行中**的提交需要登记待回声（它被排到后续回合，回声晚于本回合 `finish_turn`）；空闲提交的回声在其自身 `finish_turn` 之前到达。
         if self.is_turning {
             self.pending_echo_texts.push_back(text.clone());
         }
@@ -625,34 +394,14 @@ impl App {
         self.scroll_offset = 0;
     }
 
-    /// 本地回显一条**回合中插话**（steering）。
-    ///
-    /// 与 [`Self::begin_local_turn`] 的差别是**只回显、不动回合态**：
-    /// 插话是**本回合内的额外输入**，不是新回合 ⇒ 绝不能
-    /// `turn_started_at = now` / `current_round = None` / `abort_requested = false`
-    /// （那会把回合时钟、轮号、已按下的 Ctrl-C 全部重置 —— 用户看到的是
-    /// 「回合重新开始了」）。
-    ///
-    /// **回显即时**：插话真正进上下文要等到下一个**轮边界**（长工具在探到插话时
-    /// 提前收口，但生效点仍是轮边界），若只在事件到达时画，工具跑很久就很久看不到
-    /// 自己刚发的消息。
-    ///
-    /// **紧跟一条系统行**：用户行只证明「按下了回车、消息已送达」，不等于
-    /// 「模型已经看到」—— 不区分这两件事，用户会以为模型故意忽略自己。
-    /// 长工具会在探到插话时提前收口，但**生效点仍是轮边界**（`drain_boundary` 在那里
-    /// `take` + append），故文案说「在当前工具调用结束后生效」。
-    ///
-    /// **抑制回声**：底下那条 `UserMessage` 事件就是这条的回声（`BasicLoop` 在
-    /// 轮边界 append 后 emit），靠 `suppress_user_echo` 抑制掉，避免出现两遍。
+    /// 本地回显一条**回合中插话**（steering）：只回显，**不动回合态**（插话是本回合内的额外输入，重置时钟 / 轮号 / Ctrl-C 会让用户以为回合重开了），并靠 `suppress_user_echo` 抑制其回声。
     pub fn note_steered(&mut self, text: String) {
         self.transcript.push(TranscriptLine::User(text));
         self.transcript.push(TranscriptLine::System(
             "已插话：将在当前工具调用结束后生效".to_string(),
         ));
         self.suppress_user_echo += 1;
-        // **提交即回到底部跟随**，与 [`Self::begin_local_turn`] 同口径：用户敲了字回车，
-        // 期望就是看到自己这条与模型的回应。不这样做的话，用户往上翻过历史再插话时
-        // 会被永久留在旧位置 —— 两条回显都落在视窗之下，连「发出去了吗」都无从确认。
+        // **提交即回到底部跟随**（与 `begin_local_turn` 同口径）：否则上翻过再插话的用户会被永久留在旧位置。
         self.follow = true;
         self.scroll_offset = 0;
     }
@@ -662,18 +411,12 @@ impl App {
         self.working_dot = (self.working_dot + 1) % WORKING_DOTS;
     }
 
-    /// 在状态行上挂一条短暂提示（如「已复制 N 字」）。
-    ///
-    /// 同一时刻只有**一条** —— 连按两次复制时后来的覆盖前面的，而不是排队：
-    /// 状态行只有一行，排队只会让提示比操作晚几秒才出现。
+    /// 在状态行上挂一条短暂提示；同一时刻只有**一条**（后来的覆盖前面的，不排队：状态行只有一行）。
     pub fn note_status(&mut self, text: impl Into<String>) {
         self.status_note = Some((text.into(), Instant::now() + crate::app::STATUS_NOTE_TTL));
     }
 
-    /// 清掉已到期的状态行提示。
-    ///
-    /// **由 `run.rs` 的每轮 tick 调**，不在 `draw.rs` 里判：渲染必须是时间的纯函数，
-    /// 否则同一帧在不同时刻画出不同内容，逐帧断言无从写起。
+    /// 清掉已到期的状态行提示（**由 `run.rs` 的每轮 tick 调**：渲染必须是时间的纯函数，否则逐帧断言无从写起）。
     pub fn expire_status_note(&mut self) {
         if self
             .status_note
@@ -689,20 +432,12 @@ impl App {
         format!("Working{}", ".".repeat(1 + self.working_dot as usize))
     }
 
-    /// 滚动上限（视觉行数）—— 同步布局后返回。
-    ///
-    /// 顺带把滚动状态夹到有效范围（resize 后行号空间变了）—— 见 [`App::sync_scroll_state`]。
+    /// 滚动上限（视觉行数）；顺带把滚动状态夹到有效范围（resize 后行号空间变了）。
     pub fn compute_max_scroll(&mut self, width: u16, height: u16) -> usize {
         crate::draw::max_scroll_offset(self, width, height)
     }
 
-    /// 引言的行（布局的第 0 块：开场 logo + 版本 / 模型 / 目录 / 提示）。
-    ///
-    /// `pub(crate)`：布局同步与整段参考路径（`build_text` / `transcript_plain_lines`）
-    /// 都经它取行，保证三条路径看到**同一份**引言。
-    ///
-    /// 它属于对话内容：有行高、占滚动空间，会话一开口就被顶出视窗，往上翻能翻回来。
-    /// 极窄终端（`< INTRO_MIN_COLS`）退回纯文字，不丢信息。
+    /// 引言的行（布局的第 0 块）：布局同步与整段参考路径都经它取行；它属于对话内容（有行高、占滚动空间），极窄终端退回纯文字。
     pub(crate) fn intro_lines(&self, width: u16) -> Vec<ratatui::text::Line<'static>> {
         #[cfg(test)]
         if !self.show_intro {
@@ -711,16 +446,7 @@ impl App {
         crate::draw::intro_lines(self, width as usize, self.theme.palette())
     }
 
-    /// 同步布局（逐条目的折行记忆）并维护滚动状态。
-    ///
-    /// 返回视窗顶部的**全局视觉行号**与滚动上限 —— 帧路径据此渲染视窗，
-    /// 事件路径据此夹取 `scroll_offset`。两处读**同一份**布局 ⇒ 画面与滚动必然一致。
-    ///
-    /// # 「视窗原地不动」
-    ///
-    /// 脱离底部（`follow == false`）时，内容在**尾部**增长 Δ 行不应把用户拽下去 ——
-    /// 故把 `scroll_offset` 也加 Δ（它是「距底部行数」）：视窗顶部那一行不动。
-    /// 宽度变化时行号空间整个换掉 ⇒ 不补偿（宽度变化本就重排内容）。
+    /// 同步布局并维护滚动状态，返回视窗顶部的**全局视觉行号**与滚动上限（帧路径与事件路径读**同一份**布局）；脱离底部时把 `scroll_offset` 加上尾部增量 Δ ⇒ 视窗原地不动。
     pub(crate) fn sync_scroll_state(
         &mut self,
         width: u16,
@@ -748,8 +474,7 @@ impl App {
             (result.total_rows, result.width_changed)
         };
 
-        // 增量补偿：内容在尾部增长 ⇒ 视窗原地不动。
-        // 首次同步不补偿（没有「上一帧的行号空间」可对）。
+        // 增量补偿：内容在尾部增长 ⇒ 视窗原地不动；首次同步不补偿（没有上一帧的行号空间可对）。
         if let Some(previous) = self.last_total_rows
             && !self.follow
             && !width_changed
@@ -773,10 +498,7 @@ impl App {
         }
     }
 
-    /// 记「有新内容追加到**下方**」—— 脱离底部时用于状态行提示。
-    ///
-    /// 只在**尾部追加**时调用；原地改写（工具结果回填）不调用 ——
-    /// 那不是「下方的新内容」。
+    /// 记「有新内容追加到**下方**」；只在**尾部追加**时调用，原地改写（工具结果回填）不算。
     fn note_appended_below(&mut self) {
         if !self.follow {
             self.new_content_below = true;
@@ -806,18 +528,9 @@ impl App {
             .unwrap_or(0.0)
     }
 
-    /// 回合结束后的共同复位。
-    ///
-    /// **清空 `tool_index`**：回合已结束，不会再有待回填的 `ToolResult` ——
-    /// 同一回合内 `ToolResult` 一定先于 `RunFinished` / `RunFailed` 到达
-    /// （循环按「工具执行 → 汇总结果 → 收尾」的顺序发事件）。留着它只会跨回合
-    /// 单调增长（每回合若干 `ToolCallId` + `String`）。
+    /// 回合结束后的共同复位；**清空 `tool_index`**（同回合内 `ToolResult` 必先于 `RunFinished` 到达，留着只会跨回合单调增长）。
     fn finish_turn(&mut self) {
-        // 该回合最后一条 assistant 到此定型：标记其缓存槽位「结束」，令下一次取用忽略节流、
-        // 做一次完整渲染 —— 否则节流窗口内最后一段增量会永久停留不显示（设计 §2.5 边界 ②）。
-        //
-        // **只在回合结算调一次**：`finish` 置 `forced`，而 `lines_for` 重算后会清掉它；
-        // 每帧调用等于「每条 assistant 每帧整条重解析」，缓存完全失效。
+        // 该回合最后一条 assistant 到此定型：标记其缓存槽位「结束」，令下一次取用忽略节流、做一次完整渲染 —— 否则节流窗口内最后一段增量会永久不显示；**只在回合结算调一次**（每帧调等于缓存完全失效）。
         if let Some(idx) = self
             .transcript
             .iter()
@@ -832,30 +545,10 @@ impl App {
         self.live_text_slot = None;
         self.suppress_user_echo = 0;
         self.tool_index.clear();
-        // **不**强制贴底：回合结算行（Summary）已按「尾部追加」记过提示位。
-        // 视窗在底部时靠 `follow` 继续跟随；用户翻上去时视窗原地不动。
+        // **不**强制贴底：结算行已按「尾部追加」记过提示位，`follow` 自己管跟随。
     }
 
-    /// 从 transcript 尾部弹掉**本次尝试**产生的行（`ModelStreamDiscarded` 的处理体）。
-    ///
-    /// 边界：自尾部向前扫，`Assistant` / `Thinking` / `Tool { .. }` 一律弹出（同一轮内它们
-    /// 交替出现，例如「思考 → 工具 → 思考 → 正文」）；遇到任何其他变体（`User` / `System` /
-    /// `Summary` / `Error`）即停 —— 那些属于之前的轮或用户自己的行，重放不会重画它们。
-    /// 栈空即停，故历史上没有本轮行的场景是 no-op。按扫描结果弹，不假定「各至多一条」。
-    ///
-    /// **同时清 `tool_index`**：重放后同一 `ToolCallId` 会重新到达，残留映射指向已被弹掉的
-    /// 下标 —— 结果是本轮的工具结果回填被静默丢弃（`get_mut` 落空）。代价是上一轮尚未回填的
-    /// 映射也一并丢失，但那种映射本来就已指向不存在的行（落在下面那段被弹出区间里），
-    /// 回填本来也会落空。
-    /// 丢弃「当前这次模型尝试」已渲染的内容（provider 断流、请求将重发）。
-    ///
-    /// 只弹尾部的 `Assistant` / `Thinking` 行：这两者只由流式增量产生，且只在
-    /// 一次尝试内部累积。
-    ///
-    /// **`Tool { .. }` 行不在范围内**：`AgentEvent::ToolCall` 只在模型响应**完整收敛后**
-    /// 才由循环层发出（`basic.rs` Step 7），而 `ModelStreamDiscarded` 发生在响应之前 ——
-    /// 此刻屏上的工具行必定属于**已经提交的轮次**，弹掉它会让已执行的调用凭空消失。
-    /// 同理 `tool_index` **不清理**：重放不会产生工具行，已提交的映射仍然有效。
+    /// 从 transcript 尾部弹掉**本次尝试**产生的 `Assistant` / `Thinking` / `Tool` 行（遇其他变体即停）；`Tool` 行必属**已提交**的轮次（`ToolCall` 只在响应完整收敛后发出），弹掉会让已执行的调用凭空消失；同时清 `tool_index`（残留映射指向已弹掉的下标）。
     fn discard_stream_attempt(&mut self) {
         let keep = self
             .transcript
@@ -870,11 +563,7 @@ impl App {
         if keep == self.transcript.len() {
             return; // 尾部没有本次尝试的行：无扫描代价之外的副作用
         }
-        // 两套缓存都必须显式作废，它们**互不知晓**：
-        // - `md_cache` 按槽下标记忆，键只有 `(len, width)` ⇒ 重放会往**同一**下标装另一段文本；
-        // - `layout` 的条目签名对正文/思考只得哈**长度**（见 `layout::entry_sig`）⇒ 重放文本
-        //   与被弹文本等长时会在 `sync` 里直接命中旧 memo（`continue`），屏上留下旧折行结果。
-        // 只重置其中一个就会两套缓存不一致。
+        // 两套缓存**互不知晓**，必须都显式作废：`md_cache` 按槽下标 + `(len, width)` 记忆；`layout` 的 `entry_sig` 对正文/思考只哈希**长度** ⇒ 等长重放会命中旧 memo。
         self.md_cache.borrow_mut().reset_from(keep);
         self.layout.borrow_mut().reset();
         self.transcript.truncate(keep);
@@ -882,12 +571,7 @@ impl App {
         self.live_text_slot = None;
     }
 
-    /// 流式增量：按**轮边界**归并（见 [`Self::live_text_slot`]）。
-    ///
-    /// - `Thinking`：末尾同类型则追加，否则新起一条。思考段天然是本轮的一段，
-    ///   插入在正文条目之间不改变正文的归并。
-    /// - `Assistant`：本轮已有正文槽位就追加到**那一槽**（即使末尾是 `Thinking`），
-    ///   否则新起一条并记住槽位。这样「正文 → 思考 → 正文」仍是一条消息、一条条目。
+    /// 流式增量：**按轮边界归并** —— `Thinking` 末尾同类型则追加（思考段天然是本轮的一段）；`Assistant` 本轮已有正文槽位就追加到**那一槽**（即使末尾是 `Thinking`）。
     fn append_stream(&mut self, text: String, kind: StreamKind) {
         match kind {
             StreamKind::Thinking => {
@@ -922,21 +606,14 @@ enum StreamKind {
     Thinking,
 }
 
-/// 从 `Message` 里抽出可显示的文本（多个 Text 块用换行拼接）。
-///
-/// `pub(crate)`：`events.rs` 提交普通消息时用它回显 —— 回显文本与真正发出去的
-/// 消息必须**同源**，否则 trim / 多块拼接上的差异会让两边对不上。
-///
-/// **`Image` 块渲染成一行 [`image_marker`]，绝不渲染字节** —— 图片只以路径 + 档位
-/// 出现在 transcript 里（字节在适配器出站时才现读，见 `ys_core::ContentBlock::Image`）。
+/// 从 `Message` 里抽出可显示的文本（多个 Text 块用换行拼接）；`events.rs` 回显也用它，两边必须**同源**；`Image` 块渲染成一行 [`image_marker`]，绝不渲染字节。
 pub(crate) fn message_text(message: &Message) -> String {
     let mut parts: Vec<String> = Vec::new();
     for block in &message.content {
         match block {
             ContentBlock::Text { text } => parts.push(text.clone()),
             ContentBlock::Image { path, detail } => parts.push(image_marker(path, *detail)),
-            // `ToolUse` / `ToolResult` 不显示：工具行由 `TranscriptLine::Tool` 单独承载。
-            // `ContentBlock` 是 `#[non_exhaustive]` ⇒ 未知变体仍静默跳过，新变体须在此表态。
+            // `ToolUse` / `ToolResult` 不显示（工具行由 `TranscriptLine::Tool` 承载）；`ContentBlock` 是 `#[non_exhaustive]` ⇒ 新变体须在此表态。
             _ => {}
         }
     }
@@ -946,11 +623,7 @@ pub(crate) fn message_text(message: &Message) -> String {
 /// 图片标记里路径的**字符**上限（不是显示宽度，只是防一条超长路径撑爆 transcript）。
 const IMAGE_PATH_MAX_CHARS: usize = 120;
 
-/// 一个 `Image` 块在文本里的唯一表示：`[image: /tmp/a.png (high)]`。
-///
-/// **只显示路径与档位，绝不显示字节**（那会瞬间撑爆 transcript）。`detail: None` 表示
-/// 「用默认档位」⇒ 不写档位括号。路径超长时从**尾部**保留（文件名与末级目录是辨识关键），
-/// 前面补 `…`，故总长有界且仍可定位。
+/// 一个 `Image` 块在文本里的唯一表示：`[image: /tmp/a.png (high)]`；**只显示路径与档位**，超长时从**尾部**保留并补 `…`。
 pub(crate) fn image_marker(path: &str, detail: Option<ImageDetail>) -> String {
     let path = elide_middle(path, IMAGE_PATH_MAX_CHARS);
     match detail {
@@ -969,9 +642,7 @@ fn detail_label(detail: ImageDetail) -> &'static str {
     }
 }
 
-/// 按 **char 边界**保留尾部：超长时切掉开头并补 `…`。
-///
-/// 保留尾部而非头部：路径的**文件名**在最末，切掉它等于让两条路径看起来一样。
+/// 按 **char 边界**保留尾部：超长时切掉开头并补 `…`（文件名在最末，切掉它等于让两条路径看起来一样）。
 fn elide_middle(s: &str, max_chars: usize) -> String {
     let len = s.chars().count();
     if len <= max_chars {
@@ -981,14 +652,7 @@ fn elide_middle(s: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
-/// 把一条 `Role::Harness` 消息渲染成一行 System 摘要。
-///
-/// **实时路径与 `/resume` 回放路径共用本函数** —— 同一段历史在两条路径上必须画成
-/// 同一行，否则「刚跑完看到的」和「重开会话看到的」会不一样。
-///
-/// 只取**首个非空行**：后台命令的完成消息带命令输出、子 agent 的结果带长摘要，
-/// 整段塞进 transcript 会把它刷满；模型看的是会话里的完整正文，用户看的是
-/// 「哪件事回来了」。
+/// 把一条 `Role::Harness` 消息渲染成一行 System 摘要（实时路径与 `/resume` 回放**共用**，两边必须画成同一行）；只取**首个非空行**。
 pub(crate) fn harness_line(message: &Message) -> TranscriptLine {
     let text = message_text(message);
     let head = text
@@ -1022,8 +686,6 @@ mod tests {
     }
 
     /// `App::new` 消费一次视图初值：`CodingView.thinking_visible = true` ⇒ App 为真。
-    ///
-    /// 变异：`App::new` 里硬编码 `thinking_visible: false` ⇒ 本测试变红。
     #[test]
     fn test_app_new_consumes_view_thinking_initial() {
         let mut view = CodingView::for_test();
@@ -1033,10 +695,7 @@ mod tests {
         assert!(a.thinking_visible, "启动初值应进 App");
     }
 
-    /// `App::new` 消费一次 `CodingView.theme` 作为运行期初值（与 `thinking_visible` 同形）。
-    ///
-    /// 变异：`App::new` 里把 `let theme = view.theme;` 改回 `ThemeKind::default()`
-    /// ⇒ 本用例变红。这正是持久化闭环在 UI 侧的最后一米。
+    /// `App::new` 消费一次 `CodingView.theme` 作为运行期初值（持久化闭环在 UI 侧的最后一米）。
     #[test]
     fn test_app_new_consumes_view_theme_initial() {
         let mut view = CodingView::for_test();
@@ -1068,21 +727,11 @@ mod tests {
         assert!(a.thinking_visible, "快照不得覆盖运行期真值");
     }
 
-    /// **异步子 agent 的结果到达**：渲染一行系统提示，且**不结束回合**。
-    ///
-    /// 承重三点：
-    ///  1. 出现一行 System 行，含句柄与摘要首行；
-    ///  2. **只显示首行** —— 摘要有 8 KiB 上限，整段塞进 transcript 会刷满
-    ///     （模型看的是完整正文，它在会话里）；
-    ///  3. **不调 `finish_turn`** —— 这是非终局事件，回合仍在跑。
-    ///
-    /// 变异：① 删掉这个分支 ⇒ 第 1 点变红（事件被 `_ => {}` 吞掉，用户看不到任何反馈）；
-    ///       ② 改成显示整段 ⇒ 第 2 点变红；③ 调 `finish_turn()` ⇒ 第 3 点变红。
+    /// **异步子 agent 的结果到达**：渲染一行系统提示（含句柄与摘要首行），且**不结束回合**（非终局事件）。
     #[test]
     fn deferred_result_renders_one_line_and_keeps_turn_running() {
         let mut a = app();
-        // 模拟「回合进行中」：`RoundStarted` 只设轮号，不置 `is_turning` ⇒
-        // 用 `begin_local_turn` 造出真实的回合态。
+        // 模拟「回合进行中」：`RoundStarted` 只设轮号、不置 `is_turning`。
         a.begin_local_turn("先问一句".into());
         assert!(a.is_turning, "先确认处于回合内");
 
@@ -1123,11 +772,7 @@ mod tests {
         }
     }
 
-    /// `Role::Harness` 的 `UserMessage` **一律**画成 System 行（不是用户行），且标志着
-    /// 一个回合的开始 —— 无论此刻是否在回合中。
-    ///
-    /// 变异：把 `Role::Harness` 并进 `Role::User` 分支 ⇒ 回合内那一步画成用户行；
-    /// 把 `harness_line` 的 `↓ ` 前缀去掉 ⇒ 前缀断言变红；不点亮 Working ⇒ `is_turning` 断言红。
+    /// `Role::Harness` 的 `UserMessage` **一律**画成 System 行，且标志着一个回合的开始（点亮 Working）。
     #[test]
     fn harness_user_message_renders_system_line_not_user() {
         let mut a = app();
@@ -1163,12 +808,7 @@ mod tests {
         }
     }
 
-    /// **`Harness` 不参与回显抑制**：它是个回合的开始，不是用户提交的回声。
-    ///
-    /// 若 `Harness` 判断排在 `suppress_user_echo` 之后，这条会白白吃掉一次抑制额度
-    /// 且不产出任何行，于是紧接着的用户回声被画**第二遍**。
-    ///
-    /// 变异：把 `Harness` 判断移到 `suppress_user_echo` 判断之后 ⇒ 本用例变红。
+    /// **`Harness` 不参与回显抑制**：它是个回合的开始，不是用户提交的回声 —— 否则会白白吃掉一次抑制额度，紧接着的用户回声被画**第二遍**。
     #[test]
     fn harness_message_does_not_consume_echo_suppression() {
         let mut a = app();
@@ -1195,10 +835,7 @@ mod tests {
         assert_eq!(a.suppress_user_echo, 0);
     }
 
-    /// **两条路径一致**：同一条 `Harness` 消息，`apply_event` 的尾行与 `replay_lines`
-    /// 的唯一一行必须**相等** —— 钉住「共用 `harness_line`」这个设计意图。
-    ///
-    /// 变异：任一侧改回自己拼字符串（前缀 / 取行规则差一点）⇒ 本用例变红。
+    /// **两条路径一致**：同一条 `Harness` 消息，`apply_event` 的尾行与 `replay_lines` 的唯一一行必须**相等**。
     #[test]
     fn live_and_replay_render_harness_identically() {
         let message = harness_message("\n  \n  后台命令 sa7 完成  \n第二行\n");
@@ -1276,12 +913,7 @@ mod tests {
         }
     }
 
-    /// assistant 与 thinking 交替时，**思考段**必须单独成条（不得串进正文），
-    /// 而**正文**仍归并成一条 —— 与回放路径「一条 assistant 消息 → 一条 `Assistant` 行」同口径。
-    ///
-    /// 正文若按「末尾同类型」归并，这里会变成 3 条：`Assistant("answer")` +
-    /// `Thinking("hmm")` + `Assistant("more")`，一条消息被画成两段、两段各自从新行起排
-    /// （视觉上就是「一段话被切成两行」）。
+    /// assistant 与 thinking 交替时，**思考段**必须单独成条，而**正文**仍归并成一条（与回放同口径）。
     #[test]
     fn test_assistant_and_thinking_do_not_merge() {
         let mut a = app();
@@ -1293,13 +925,7 @@ mod tests {
         assert!(matches!(&a.transcript[1], TranscriptLine::Thinking(s) if s == "hmm"));
     }
 
-    /// 正文归并的**边界**：`RoundStarted` 之后到达的正文必须新起一条。
-    ///
-    /// 没有这条边界，下一轮的正文会接进上一轮那一条里 —— 两条消息合成一段，
-    /// 回放（按消息边界各起一条）就与实时不一致了。
-    ///
-    /// 变异：把 `RoundStarted` 里的 `live_text_slot = None` 删掉 ⇒ 只剩 1 条 `Assistant`，
-    /// 第二条断言变红。
+    /// 正文归并的**边界**：`RoundStarted` 之后到达的正文必须新起一条（否则下一轮正文接进上一轮，与回放不一致）。
     #[test]
     fn test_round_boundary_starts_new_assistant_line() {
         let mut a = app();
@@ -1317,11 +943,7 @@ mod tests {
         assert_eq!(texts, vec!["第一轮", "第二轮"], "跨轮不得归并");
     }
 
-    /// 丢弃重放后，重放的正文不得接进**已被弹掉**的那条（槽位已不存在）。
-    ///
-    /// 变异：`discard_stream_attempt` 里不清 `live_text_slot` ⇒ 追加落到已被截断的下标，
-    /// `get_mut` 落空后本条已退化为新起一条（这条保险行为由下面第二条断言钉住）；
-    /// 若改成「回退到上一条 `Assistant`」，就会接进上一轮的正文，断言变红。
+    /// 丢弃重放后，重放的正文不得接进**已被弹掉**的那条（槽位已不存在）；也不得回退到上一条 `Assistant`。
     #[test]
     fn test_discard_then_replay_starts_fresh_assistant_line() {
         let mut a = app();
@@ -1347,17 +969,7 @@ mod tests {
         assert_eq!(texts, vec!["上一轮正文", "重放正文"], "重放不得接进上一轮");
     }
 
-    /// `ModelStreamDiscarded` —— 循环丢弃整次模型尝试并重发 ⇒ 本轮已渲染的行全作废。
-    ///
-    /// 承重四点：
-    ///  1. 本轮 `Thinking` / `Assistant` / `Tool` 行**全部弹掉**（含尾部交替的多个变体）；
-    ///  2. 边界外的行（`User` / 上一轮的 `Assistant` / `Error`）**丝毫不动**；
-    ///  3. `tool_index` 清空 —— 残留映射指向已不存在的下标；
-    ///  4. 非终局事件：`is_turning` 仍为真。
-    ///
-    /// 变异：不弹 `Tool { .. }` ⇒ 第 1 点变红；扫描边界写成「扫到 `Tool` 就停」⇒ 只剩
-    /// 尾部 `Assistant` 被弹，第 1 点变红；不清 `tool_index` ⇒ 第 3 点变红；
-    /// 调 `finish_turn()` ⇒ 第 4 点变红。
+    /// `ModelStreamDiscarded`：本轮 `Thinking` / `Assistant` / `Tool` 行**全部弹掉**，边界外行不动，`tool_index` 清空，且 `is_turning` 仍为真。
     #[test]
     fn test_stream_discarded_pops_current_attempt_lines() {
         let mut a = app();
@@ -1391,12 +1003,7 @@ mod tests {
         assert!(a.is_turning, "非终局事件不得结束回合");
     }
 
-    /// **已提交轮次的工具行不得被弹掉**。
-    ///
-    /// `ToolCall` 只在该轮模型响应**完整收敛**后才发出，而 discard 发生在下一次尝试
-    /// 之前 —— 屏上的工具行必属已提交轮次，弹掉它会让已执行的调用凭空消失。
-    ///
-    /// 变异：把 `discard_stream_attempt` 的扫描重新纳入 `Tool { .. }` ⇒ 本用例变红。
+    /// **已提交轮次的工具行不得被弹掉** —— `ToolCall` 只在该轮响应**完整收敛**后才发出，而 discard 发生在下一次尝试之前。
     #[test]
     fn test_stream_discarded_keeps_committed_tool_lines() {
         let mut a = app();
@@ -1431,13 +1038,7 @@ mod tests {
         }
     }
 
-    /// 作废时必须同时作废**布局记忆**（`layout::EntryMemo`），不只是 `md_cache`。
-    ///
-    /// `layout::entry_sig` 对正文 / 思考只哈希**长度** —— 重放文本与被弹文本等长时，
-    /// `sync` 会在旧 memo 上命中并 `continue`，屏上于是留着旧折行结果，与两套缓存
-    /// 不同步。本用例用**同长度**的不同文本（“旧作” / “新作”）砸中这条路径。
-    ///
-    /// 变异：删掉 `discard_stream_attempt` 里的 `layout.reset()` ⇒ 屏上仍是旧文本 ⇒ 变红。
+    /// 作废时必须同时作废**布局记忆** —— `entry_sig` 只哈希**长度**，等长重放会在旧 memo 上命中（本用例用同长度不同文本砸中这条路径）。
     #[test]
     fn test_stream_discard_resets_layout_memo() {
         let mut a = app();
@@ -1472,11 +1073,7 @@ mod tests {
         );
     }
 
-    /// 作废后重放：屏幕上**只剩重放的那一份**，不重复；且重放的 `ToolResult` 仍能按
-    /// 同一 `ToolCallId` 回填到**重放后**的新行。
-    ///
-    /// 变异：不清 `tool_index` ⇒ 回填落到已被弹掉的下标（`get_mut` 落空）⇒ 最后一个
-    /// 断言（`result == Some(...)`）变红。
+    /// 作废后重放：屏幕上**只剩重放的那一份**，且 `ToolResult` 仍能按同一 `ToolCallId` 回填到**重放后**的新行。
     #[test]
     fn test_replay_after_discard_leaves_only_one_copy() {
         let mut a = app();
@@ -1613,10 +1210,7 @@ mod tests {
         assert!(a.transcript.is_empty(), "无处回填 → 静默忽略");
     }
 
-    /// 同一 `ToolCallId` 重复（模型重放）—— **钉住已知取舍**：映射被后一条覆盖，
-    /// 首条 Tool 行永远拿不到结果，`ToolResult` 回填到**第二条**。
-    ///
-    /// 若将来改成「保留首条」，本测试必须同步反转（并更新 `apply_event` 的注释）。
+    /// 同一 `ToolCallId` 重复（模型重放）—— **钉住已知取舍**：映射被后一条覆盖，首条 Tool 行永远拿不到结果。
     #[test]
     fn test_duplicate_tool_call_id_overwrites_mapping() {
         let mut a = app();
@@ -1697,10 +1291,7 @@ mod tests {
         assert!(a.tool_index.is_empty(), "RunFailed 也清空");
     }
 
-    /// **N7**：`RunFinished{NoOutput}` ⇒ transcript 出现一条**可见的 System 说明**（不是只给符号），
-    /// 且回合正常收尾（`is_turning` 复位）。
-    ///
-    /// 变异：删掉 `app.rs` 里对 `NoOutput` 的 System 推送 ⇒ 本用例变红。
+    /// **N7**：`RunFinished{NoOutput}` ⇒ transcript 出现一条**可见的 System 说明**，且回合正常收尾。
     #[test]
     fn test_no_output_turn_pushes_visible_system_note() {
         let mut a = app();
@@ -1733,8 +1324,6 @@ mod tests {
     }
 
     /// 反向：正常 `Completed` **不得**多出「空产出」提示。
-    ///
-    /// 变异：把 `if stop_reason == StopReason::NoOutput` 写成恒真 ⇒ 本用例变红。
     #[test]
     fn completed_turn_does_not_push_no_output_note() {
         let mut a = app();
@@ -1805,13 +1394,7 @@ mod tests {
         assert!(matches!(&a.transcript[1], TranscriptLine::User(s) if s == "插话"));
     }
 
-    /// 复核回合（app 发起）：`is_turning == false` 时到达的非回显 `UserMessage`
-    /// 渲染成 `System` 行，并**点亮 Working**（置 `is_turning` + `turn_started_at`）。
-    ///
-    /// 判别式只读 `is_turning`，绝不按内容匹配 —— 这里用一句普通文案验证。
-    ///
-    /// 变异：把判别式改成「非回显即 `System`」（恒走 `System` 分支）→ 本测试仍绿，
-    /// 但 `test_steering_user_message_is_still_user_line_regardless` 变红。
+    /// `is_turning == false` 时到达的非回显 `UserMessage` 渲染成 `System` 行，并**点亮 Working**；判别式只读 `is_turning`，绝不按内容匹配。
     #[test]
     fn test_non_echo_user_message_while_idle_is_review_system_line() {
         let mut a = app();
@@ -1837,17 +1420,7 @@ mod tests {
         assert!(a.new_content_below, "脱离底部时提示「下方有新内容」");
     }
 
-    /// **回归护栏**：`is_turning == true` 时到达的非回显 `UserMessage` 仍是
-    /// **用户行**（轮边界 steering 插话），且 `is_turning` / `turn_started_at`
-    /// **不被改动**。
-    ///
-    /// **合成性说明**：生产侧暂无 `Boundary::Steer` 生产者（steering 通路备而不用），
-    /// 故这里手工造态 —— `begin_local_turn` 是**空闲**提交（`is_turning == false`），
-    /// 不登记待回声，故这条 `UserMessage` 既非 echo 也非迟到的回声，正落在 steering 的
-    /// 判别格（`is_turning == true`）上。reset `suppress_user_echo` 只是把「回显已被
-    /// 消耗」这一步跳过，不影响判别。
-    ///
-    /// 变异：把判别式写成「非回显即 `System`」（恒走 `System` 分支）→ 本测试变红。
+    /// **回归护栏**：`is_turning == true` 时到达的非回显 `UserMessage` 仍是**用户行**（轮边界 steering 插话），且回合态不被改动。
     #[test]
     fn test_steering_user_message_is_still_user_line_regardless() {
         let mut a = app();
@@ -1855,8 +1428,7 @@ mod tests {
         let started_before = a.turn_started_at;
         assert!(a.is_turning);
 
-        // 非回显（此处未消耗回显计数前先投一条）—— 显式造出「非回显」的情形：
-        // 重置抑制计数，使这条 UserMessage 不走 echo 分支。
+        // 显式造出「非回显」的情形：重置抑制计数，使这条 UserMessage 不走 echo 分支。
         a.suppress_user_echo = 0;
         a.apply_event(env(AgentEvent::UserMessage {
             message: user_message("插话：顺便改下这里"),
@@ -1875,8 +1447,7 @@ mod tests {
         );
     }
 
-    /// 回显路径不受影响：抑制计数未耗尽时投 `UserMessage` ⇒ 仍被跳过（行为与改动前一致），
-    /// 且 **不**进入任何渲染分支（`is_turning` / `turn_started_at` 不动）。
+    /// 回显路径不受影响：抑制计数未耗尽时投 `UserMessage` ⇒ 仍被跳过，且**不**进入任何渲染分支。
     #[test]
     fn test_echo_suppression_path_unaffected_by_discriminant() {
         let mut a = app();
@@ -1894,16 +1465,7 @@ mod tests {
         assert_eq!(a.turn_started_at, started_before);
     }
 
-    /// **回归护栏（本轮 P0）**：回合进行中提交的消息会排到后续回合，其回声抵达时
-    /// 上一回合的 `finish_turn` 已把 `suppress_user_echo` 清零 —— 若不凭回合号认领，
-    /// 就会落进「非回显 ⇒ `is_turning == false` ⇒ 复核回合」的分支，把用户自己的话
-    /// 误标成 `System`。
-    ///
-    /// 场景：回合 A 进行中本地提交 "B"（排队）→ A 的 `RunFinished` 抵达 → 回合 B 的
-    /// `UserMessage("B")` 抵达。
-    ///
-    /// 变异：删掉 `apply_event` 里的「迟到的回声」判定（第 ② 条）⇒ 本测试变红
-    /// （出现 `System("B")`）。
+    /// **回归护栏**：回合中提交的消息排到后续回合，其回声抵达时抑制计数已清零 —— 不凭**提交文本**认领就会把用户自己的话误标成 `System`。
     #[test]
     fn test_queued_submission_echo_is_not_mislabeled_as_system() {
         let mut a = app();
@@ -2001,11 +1563,7 @@ mod tests {
         }
     }
 
-    /// 回声抵达即视为**该回合开始**（点亮 Working）—— 于是该回合进行中再提交的消息
-    /// 仍被正确判为「排队提交」，其回声同样被认领，不误标。
-    ///
-    /// 变异：删掉「迟到的回声」分支里的 `is_turning = true` ⇒ 本测试变红
-    /// （B 回合运行期间再提交的 C 落入复核分支，被误标成 `System("C")`）。
+    /// 回声抵达即视为**该回合开始**（点亮 Working），于是该回合中再提交的消息仍被正确判为「排队提交」。
     #[test]
     fn test_queued_turn_stays_turning_so_further_submissions_are_claimed() {
         let mut a = app();
@@ -2061,8 +1619,7 @@ mod tests {
         );
     }
 
-    /// transcript 一行的「形状」签名：只区分变体与文本，忽略 `Summary` 的
-    /// `elapsed_secs`（它由 `Instant::now()` 起算，不可逐字节 fixture）。
+    /// transcript 一行的「形状」签名：只区分变体与文本，忽略 `Summary` 的 `elapsed_secs`（不可逐字节 fixture）。
     fn line_shape(line: &TranscriptLine) -> String {
         match line {
             TranscriptLine::User(s) => format!("User({s})"),
@@ -2072,18 +1629,7 @@ mod tests {
         }
     }
 
-    /// **回归护栏（碰撞场景 P1）**：回合进行中提交 "B" 后，该回合**触发完工复核** ——
-    /// 复核回合占用的回合号与提交时推定的 "B" 回合号**撞号**，"B" 的真实回合整体后移一格。
-    ///
-    /// 若凭回合号认领：复核提示（命中推定号）会被当迟到回声**吞掉**，而 "B" 的真实回声
-    /// （号已错位、无登记命中）在 `is_turning == false` 下落进复核分支被误标 `System`。
-    /// 凭**提交文本**认领即可把二者分开。
-    ///
-    /// 场景（回合号）：turn 1 = 主回合（运行中提交 "B"）→ app 触发复核 ⇒ turn 2 = 复核回合
-    /// → turn 3 = "B" 的真实回合。复核文案用**字面量**代表（本单元不认识 app 侧常量）。
-    ///
-    /// 变异：删掉分支 ② 的**文本相等**判据（改成「有待回声即消费」）⇒ 复核提示被吞 ⇒
-    /// `System(REVIEW)` 断言变红。
+    /// **回归护栏（碰撞场景）**：复核回合会占一个回合号、把排队提交的真实回合号挤后一格 ⇒ 凭**提交文本**（而非回合号）认领回声才能把二者分开。
     #[test]
     fn test_queued_submission_survives_colliding_review_turn() {
         const REVIEW: &str = "复核：原始需求真的都完成了吗？";
@@ -2197,11 +1743,7 @@ mod tests {
         }
     }
 
-    /// **回归**：「取消已请求」标记必须随回合生命周期复位。
-    ///
-    /// 若它跨回合残留，**下一回合的第一次** Ctrl-C 就落在「第二次」分支上 ⇒ 直接退出；
-    /// 用户只是想在长回合里取消一次，进程却没了。两个入口都要复位：回合结束（`finish_turn`）
-    /// 与回合开始（`begin_local_turn` / 迟到回声点亮 Working 的那两处）。
+    /// **回归**：「取消已请求」标记必须随回合生命周期复位（两个入口：`finish_turn` 与进回合的路径）—— 否则下一回合的第一次 Ctrl-C 就落在「第二次」分支上直接退出。
     #[test]
     fn test_abort_request_resets_with_turn() {
         let mut a = app();
@@ -2229,16 +1771,7 @@ mod tests {
         assert!(matches!(a.transcript.last(), Some(TranscriptLine::Error(e)) if e == "boom"));
     }
 
-    /// **行为级**断言（review 点名的边界）：`RunFailed` 必须复位抑制计数 ——
-    /// 失败回合里那条 `UserMessage` 事件从未到达（错误发生在更早），若不复位，
-    /// 残留的 `1` 会吞掉**下一回合**真正的 `UserMessage`，用户消息凭空消失。
-    ///
-    /// `RunFailed` 同时复位 `is_turning`（见 `finish_turn`），故其后到达的这条
-    /// 非回显 `UserMessage` 落入 `is_turning == false` 分支，渲染为 `System`
-    /// （§4.6.1：idle 下的非回显 `UserMessage` = app 发起的回合）。本测试的核心
-    /// 不变量是**它不被误吞**（进程里仍出现这条文本），而非它渲染成哪种行。
-    ///
-    /// 变异：去掉 `finish_turn` 里的 `suppress_user_echo = 0` → 本测试变红。
+    /// **行为级**断言：`RunFailed` 必须复位抑制计数 —— 失败回合那条 `UserMessage` 从未到达，残留的 `1` 会吞掉**下一回合**真正的用户消息；核心不变量是它**不被误吞**。
     #[test]
     fn test_run_failed_resets_suppress_so_next_user_message_is_shown() {
         let mut a = app();
@@ -2265,8 +1798,6 @@ mod tests {
     }
 
     /// 压缩成功：推一条 `System` 行，文案带 `~` 估算前缀与四个计数。
-    ///
-    /// 变异：把 `apply_event` 里的 `ContextCompacted` 臂改回 `_ => {}` → 本测试变红。
     #[test]
     fn test_context_compacted_pushes_system_line() {
         let mut a = app();
@@ -2293,8 +1824,6 @@ mod tests {
     }
 
     /// 压缩失败：推一条 `Error` 行，且**不结束回合**（session 未改动，本轮继续）。
-    ///
-    /// 变异：把 `apply_event` 里的 `ContextCompactionFailed` 臂改回 `_ => {}` → 本测试变红。
     #[test]
     fn test_context_compaction_failed_pushes_error_line_and_keeps_turn() {
         let mut a = app();
@@ -2315,11 +1844,7 @@ mod tests {
         assert!(a.turn_started_at.is_some());
     }
 
-    /// 截断且有工具调用被作废：推一条 `System` 警告行，且**不结束回合**
-    /// （非终局事件 —— 循环会带着「工具未执行」这一事实继续下一轮）。
-    ///
-    /// 变异：① 把 `apply_event` 里的 `ResponseTruncated` 臂改回 `_ => {}` →
-    /// 前两条断言变红；② 在臂里补上 `finish_turn()` → `is_turning` 断言变红。
+    /// 截断且有工具调用被作废：推一条 `System` 警告行，且**不结束回合**（非终局事件）。
     #[test]
     fn test_response_truncated_with_dropped_tool_calls_keeps_turn() {
         let mut a = app();
@@ -2343,10 +1868,6 @@ mod tests {
     }
 
     /// `RoundStarted` 是**非终局**事件：只更新状态行的轮号，**不产生显示行、不结束回合**。
-    ///
-    /// 变异：① 删掉 `apply_event` 的 `RoundStarted` 臂 ⇒ `current_round` 断言变红；
-    /// ② 在该臂里误调 `finish_turn()` ⇒ `is_turning` / `turn_started_at` 断言变红；
-    /// ③ 把它当成「新起一条显示行」⇒ transcript 长度断言变红。
     #[test]
     fn test_round_started_tracks_round_without_ending_turn() {
         let mut a = app();
@@ -2366,11 +1887,7 @@ mod tests {
         assert!(a.turn_started_at.is_some());
     }
 
-    /// 轮号随回合结束清零。
-    ///
-    /// 生命周期不变量：`current_round` 与 `is_turning` / `turn_started_at` 同进退。
-    /// 变异：把 `finish_turn` 里的 `current_round = None` 删掉 ⇒ 本用例变红，
-    /// 且下一回合的状态行会显示**上一回合**的轮号。
+    /// 轮号随回合结束清零（`current_round` 与 `is_turning` / `turn_started_at` 同进退）。
     #[test]
     fn test_current_round_resets_at_turn_end() {
         let mut a = app();
@@ -2383,9 +1900,6 @@ mod tests {
     }
 
     /// 纯文本被截断（0 个工具调用）：文案同样警告，但**不**提工具调用。
-    ///
-    /// 变异：把 `dropped_tool_calls == 0` 的分支去掉（统一走带工具数的文案）→
-    /// `!s.contains("tool call(s)")` 断言变红。
     #[test]
     fn test_response_truncated_without_tool_calls_omits_tool_wording() {
         let mut a = app();
@@ -2423,9 +1937,7 @@ mod tests {
         assert!(a.should_quit);
     }
 
-    // -----------------------------------------------------------------------
-    // /resume：SessionList / SessionResumed / reset_for_replay（N8 / I4 / I8）
-    // -----------------------------------------------------------------------
+    // ---- /resume：SessionList / SessionResumed / reset_for_replay（N8 / I4 / I8） ----
 
     fn summary(id: &str, title: &str) -> SessionSummary {
         use std::time::{Duration, UNIX_EPOCH};
@@ -2444,16 +1956,7 @@ mod tests {
         }
     }
 
-    /// **N8**：`reset_for_replay()` **逐项**清空与 transcript 同源的状态。
-    ///
-    /// 每一项都被单独断言 ⇒ 删掉 `reset_for_replay` 里对应的任一行，本用例即变红：
-    /// - 删 `transcript.clear()` ⇒ `transcript` 断言红
-    /// - 删 `md_cache.reset()`   ⇒ 等长碰撞断言红（下面用 `AAAA`/`BBBB` 钉住，见注释）
-    /// - 删 `tool_index.clear()` ⇒ `tool_index` 断言红
-    /// - 删 `suppress_user_echo = 0` ⇒ 计数断言红
-    /// - 删 `pending_echo_texts.clear()` ⇒ 队列断言红
-    /// - 删 `follow = true` ⇒ `follow` 断言红
-    /// - 删 `scroll_offset = 0` ⇒ 滚动断言红
+    /// **N8**：`reset_for_replay()` **逐项**清空与 transcript 同源的状态（每项单独断言：删任一行本用例即红）。
     #[test]
     fn test_reset_for_replay_clears_every_same_source_state() {
         use crate::styles::AssistantStyles;
@@ -2493,8 +1996,7 @@ mod tests {
         assert!(a.follow, "回到贴底");
         assert_eq!(a.scroll_offset, 0, "滚动归零");
 
-        // md_cache 已失效：**等长**的新内容必须重渲染，不得复用旧槽位（I6 等长碰撞）。
-        // 若把 `reset()` 删掉，`lines_for` 会命中 "AAAA" 的产物（键 = 槽下标+len+width 全同）。
+        // md_cache 已失效：**等长**的新内容必须重渲染（`lines_for` 的键 = 槽下标 + len + width，不清就会命中旧产物）。
         {
             let mut c = a.md_cache.borrow_mut();
             let lines = c.lines_for(
@@ -2513,10 +2015,7 @@ mod tests {
         assert_eq!(crate::md::render_calls(), 2, "reset 后等长内容必须重算");
     }
 
-    /// `SessionList(非空)` ⇒ **同时**设 `pending_sessions` 与 `pending_prompt`
-    /// （钉住「谁负责开浮层」：是 `pending_prompt`，候选取自 `pending_sessions`）。
-    ///
-    /// 变异：只设 `pending_sessions`、不设 `pending_prompt`（或反之）⇒ 本用例红。
+    /// `SessionList(非空)` ⇒ **同时**设 `pending_sessions` 与 `pending_prompt`（开浮层的是后者，候选取自前者）。
     #[test]
     fn test_apply_outbound_session_list_nonempty_sets_both_fields() {
         let mut a = app();
@@ -2536,9 +2035,6 @@ mod tests {
     }
 
     /// **I4**：空列表 ⇒ 只往 transcript 推一条提示，**不**设候选、**不**开浮层。
-    ///
-    /// 变异：把空列表也走非空分支（设 `pending_prompt`）⇒ 本用例的 `pending_prompt`
-    /// 断言红；把提示去掉 ⇒ transcript 断言红。
     #[test]
     fn test_apply_outbound_empty_session_list_hints_without_modal() {
         let mut a = app();
@@ -2553,11 +2049,7 @@ mod tests {
         );
     }
 
-    /// **P2-7**：同一轮 drain 内先到**非空** `SessionList`、再到**空**的一条 ⇒ 旧候选必须
-    /// 被清掉（两字段归 `None`），只留提示 —— 否则主循环会弹出过期列表。
-    ///
-    /// 变异：删掉空分支里的 `pending_sessions = None` / `pending_prompt = None` ⇒ 本用例红
-    /// （旧候选仍在，`pending_prompt` 仍指 `PickSession`）。
+    /// **P2-7**：同一轮 drain 内先到**非空**再到**空**的 `SessionList` ⇒ 旧候选必须被清掉（否则主循环会弹出过期列表）。
     #[test]
     fn test_empty_session_list_after_nonempty_clears_stale_candidates() {
         let mut a = app();
@@ -2581,9 +2073,6 @@ mod tests {
     }
 
     /// `SessionResumed` ⇒ 清屏 + 回放目标历史、`thinking_visible` 跟随载荷、贴底。
-    ///
-    /// 变异：① 不调 `reset_for_replay()` ⇒ 旧行残留，「清屏」断言红（旧 Q 行还在）；
-    /// ② 不设 `thinking_visible` ⇒ 跟随断言红；③ 不设 `follow` ⇒ 贴底断言红。
     #[test]
     fn test_apply_outbound_session_resumed_replays_and_follows_thinking() {
         let mut a = app();
@@ -2617,15 +2106,7 @@ mod tests {
         assert!(a.follow, "回放后回到贴底");
     }
 
-    /// `SessionCleared`（`/clear` 的响应）⇒ **只清屏**，不回放任何内容。
-    ///
-    /// 承重三点：transcript 变空且保持空、贴底（`follow` / `scroll_offset`）、与 transcript
-    /// 同源的渲染产物**全部失效** —— 最后一项用 markdown 缓存的等长碰撞探测（与
-    /// [`test_reset_for_replay_clears_every_same_source_state`] 同一手法）：清屏后写入**等长**
-    /// 的新内容必须重算，不得复用旧槽位。
-    ///
-    /// 变异：把该臂改成只 `self.transcript.clear()`（或调任何不完整的清屏）⇒ md 缓存
-    /// 复用旧产物，「必重算」断言与 `render_calls` 计数同时变红。
+    /// `SessionCleared`（`/clear` 的响应）⇒ **只清屏**：transcript 变空且**保持空**、贴底、与 transcript 同源的渲染产物全部失效（用等长新内容探测）。
     #[test]
     fn test_apply_outbound_session_cleared_blanks_screen_without_replay() {
         use crate::styles::AssistantStyles;
@@ -2678,10 +2159,7 @@ mod tests {
         assert_eq!(crate::md::render_calls(), 2, "清屏后等长内容必须重算");
     }
 
-    /// **视窗原地不动**：用户往上翻之后，新内容到达**不得**把视窗拽回底部。
-    ///
-    /// 这是「翻到前面却被自动刷回输入处」那个问题的正解：
-    /// 视窗顶部那一行（`top_row`）在新内容到达前后必须**完全相同**。
+    /// **视窗原地不动**：往上翻之后新内容到达**不得**把视窗拽回底部（`top_row` 前后完全相同）。
     #[test]
     fn test_detached_view_stays_put_when_new_content_arrives() {
         let mut a = app();
@@ -2774,12 +2252,7 @@ mod tests {
         assert_eq!(message_text(&msg), "a\nb", "只取 Text 块，非 Text 块跳过");
     }
 
-    /// **Image 渲染的两种档位形态**。
-    ///
-    /// `detail: None` 表示「用默认档位」⇒ 不写括号；`Some` ⇒ 括号里是小写档位
-    /// （与 `ImageDetail` 的 serde 形态一致，`"high"` 而不是 `"High"`）。
-    ///
-    /// **变异**：把 `image_marker` 改成总是省略档位 ⇒ 第二个断言变红。
+    /// **Image 渲染的两种档位形态**：`detail: None` 表示「用默认档位」⇒ 不写括号；`Some` ⇒ 括号里是**小写**档位。
     #[test]
     fn u9_message_text_renders_image_marker_with_and_without_detail() {
         let with_detail = Message {
@@ -2809,12 +2282,7 @@ mod tests {
         );
     }
 
-    /// **图片字节绝不进 transcript**，且渲染文本长度有界。
-    ///
-    /// 两条不变量合在一个用例里，因为它们的失败形态相同：一个巨型路径被整段抄进
-    /// transcript（那是 `image_marker` 漏了截断的唯一后果）。
-    ///
-    /// **变异**：删掉 `elide_middle` 的截断 ⇒ 长度断言变红。
+    /// **图片字节绝不进 transcript**，且渲染文本长度有界（两者失败形态相同：整段抄进 transcript）。
     #[test]
     fn u9_image_marker_is_bounded_and_never_contains_bytes() {
         let long = format!("/tmp/{}/deep.png", "很长的目录/".repeat(300));
@@ -2836,15 +2304,7 @@ mod tests {
         );
     }
 
-    /// **U4 白名单**：`message_text` 已处理的块集合 —— 当前只取 `Text`，`Image` 应产出
-    /// `[image: …]` 标记但尚未实现 ⇒ 本用例**预期红**，U9 转绿。
-    ///
-    /// 为什么需要它：`ContentBlock` 是 `#[non_exhaustive]`，本函数用 `if let` 取块 ⇒ 加变体
-    /// **零编译错误**、静默丢弃（不报错、不告警）。编译器不守护，只能把块集合钉成断言：
-    /// 本用例变红 = 提醒更新此处（`transcript.rs` 的 `u4_replay_lines_must_render_image_block`
-    /// 是同批的另一半）。
-    ///
-    /// 断言只看路径是否出现，不钉标记文案 —— 文案由 U9 决定。
+    /// **U4 白名单**：`ContentBlock` 是 `#[non_exhaustive]` 且本函数用 `if let` 取块 ⇒ 新变体零编译错误地被静默丢弃；本用例把块集合钉成断言。
     #[test]
     fn u4_message_text_includes_image_marker() {
         let msg = Message {
@@ -2870,15 +2330,9 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // 主题：切换必须真的重渲染（C7）
-    // -----------------------------------------------------------------------
+    // ---- 主题：切换必须真的重渲染（C7） ----
 
-    /// 当前首帧渲染能看到的全部 `fg`（含行级与 span 级）。
-    ///
-    /// 走**生产路径**：`sync_scroll_state` 先同步布局（它与画面读同一份记忆），
-    /// 再从 `layout.window` 取行 —— 不另走 `build_text` 那条参考路径，否则就测不到
-    /// `EntryMemo` 里已上火色的旧行。
+    /// 当前首帧渲染能看到的全部 `fg`（走**生产路径**：`sync_scroll_state` 同步布局后从 `layout.window` 取行）。
     fn rendered_fgs(app: &mut App) -> HashSet<Color> {
         let (w, h) = (80u16, 40u16);
         app.sync_scroll_state(w, h, Instant::now());
@@ -2910,24 +2364,7 @@ mod tests {
         .collect()
     }
 
-    /// **C7：切主题必须真的重渲染**。
-    ///
-    /// 两条断言各钉一个失效面：
-    /// 1. 换主题后 `fg` 集合**变了** —— 钉「切换真的重渲染」（而不是屏上留着旧配色）；
-    /// 2. 新集合 ⊆ 新主题的调色板 —— 钉「没有一条路径漏了新色」：markdown 走
-    ///    `RenderCache`、其余走 `push_non_assistant`，两条都可能单独漏。
-    ///
-    /// transcript 同时含 **markdown**（标题 / 强调 / 行内码 ⇒ `accent` / `fg` / `code`）
-    /// 与**工具失败行**（⇒ `fail` / `muted`）/ 用户行（⇒ `user`）：只含纯文本的话，
-    /// 库可能不上色（`fg = None`），缓存留着旧产物也看不出来。
-    ///
-    /// **变异自检**（实测见任务报告）：
-    /// - 注释掉 `App::set_theme` 里的 `md_cache.set_theme(...)` ⇒ **本用例红**（第 2 条：
-    ///   缓存命中旧槽位，markdown 留着旧主题的 `accent` / `fg` / `code`）；
-    /// - 注释掉 `layout.reset()` ⇒ **本用例仍绿**（等价变异体）：`TranscriptLayout::sync`
-    ///   自身已按色板比值判「换主题 ⇒ 全量作废」，那一行是冗余保险。捕获它的是
-    ///   [`test_set_theme_invalidates_both_caches`] 的「布局记忆必须被清空」断言 ——
-    ///   而不是本条的颜色比对。
+    /// **C7：切主题必须真的重渲染** —— `fg` 集合变了（不是留着旧配色）且 ⊆ 新调色板；transcript 须同时含 markdown / 工具失败行 / 用户行，否则库可能不上色、缓存留着旧产物也看不出来。
     #[test]
     fn test_set_theme_recolors_rendered_transcript() {
         let mut a = app();
@@ -2969,10 +2406,7 @@ mod tests {
         );
     }
 
-    /// `App::set_theme` 同时作废**两个**记忆：markdown 缓存与布局。
-    ///
-    /// 直接断言两个容器为空 —— C7 只证明「最终画面对了」，本条钉的是「怎么做到的」：
-    /// 若哪天 `set_theme` 改为在渲染时惰性判色，这里会先红，提醒改设计而不只是改用例。
+    /// `App::set_theme` 同时作废**两个**记忆：markdown 缓存与布局（C7 只证明「最终画面对了」，本条钉「怎么做到的」）。
     #[test]
     fn test_set_theme_invalidates_both_caches() {
         let mut a = app();
@@ -2992,8 +2426,7 @@ mod tests {
             0,
             "换主题必须清空布局记忆（EntryMemo 里是已上色的行）"
         );
-        // 缓存槽位没有公开读取口（故意如此）—— 用「重渲染必然发生」间接钉：
-        // 清空后首帧的渲染次数必须 > 0。
+        // 缓存槽位没有公开读取口（故意如此）—— 用「首帧渲染次数必须 > 0」间接钉。
         crate::md::reset_render_calls();
         let _ = rendered_fgs(&mut a);
         assert!(
@@ -3020,8 +2453,6 @@ mod tests {
     }
 
     /// `/goal <text>` 只改 app 侧的目标状态，没有在飞阶段 ⇒ 不得进入在飞态。
-    ///
-    /// 变异：守卫退回只排除 `Prompt` ⇒ 本用例变红。
     #[test]
     fn set_goal_does_not_mark_in_flight() {
         let mut a = app();
@@ -3032,8 +2463,6 @@ mod tests {
     }
 
     /// `/goal clear` 与 `/goal <text>` 同属一个变体（守卫用 `{ .. }` 同时覆盖两臂）。
-    ///
-    /// 变异：守卫退回只排除 `Prompt` ⇒ 本用例变红。
     #[test]
     fn set_goal_clear_does_not_mark_in_flight() {
         let mut a = app();
@@ -3042,8 +2471,6 @@ mod tests {
     }
 
     /// 反向守护：守卫只是多排除了 `SetGoal`，别的直发命令照样进在飞态。
-    ///
-    /// 变异：把 `note_request_sent` 里整个 `if` 删掉 ⇒ 本用例变红。
     #[test]
     fn compact_still_marks_in_flight() {
         let mut a = app();
@@ -3055,8 +2482,6 @@ mod tests {
     }
 
     /// `!cmd` 有进程等待（可能跑很久）⇒ 必须计入在飞态。
-    ///
-    /// 变异：把 `RunShell` 加进排除集 ⇒ 本用例变红。
     #[test]
     fn test_note_request_sent_run_shell_marks_in_flight() {
         let mut a = app();

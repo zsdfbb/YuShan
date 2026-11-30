@@ -1,31 +1,4 @@
-//! **`--version` 的子进程端到端**：进程级契约（exit 0 / stdout 恰好一行 `<bin> <version>` /
-//! stderr 逐字节为空）、以及「早退在 debug sink 与 runtime 建立之前」两条护栏。
-//!
-//! 实现侧（`src/main.rs` 的 `Mode::Version` 早退点）的**单测**只覆盖 `parse_args` 的模式判定；
-//! 「stderr 一个字节都不打」「不建 debug sink 也不留任何日志文件」「无凭证仍 exit 0」这三条
-//! **只有真起子进程**才钉得住 —— 把 `println!` 换成 `eprintln!`、或把早退点挪到 debug sink /
-//! runtime 建立之后，单测仍然全绿，这里立刻变红。
-//!
-//! **守卫点不在 `Config::from_env()` 自身的失败路径上**：它不校验凭证（凭证缺失的报错出自
-//! 后面的 `ensure_configured`），故「早退点移到 `Config::from_env()` 之后」在 stdout / exit code /
-//! stderr 上都不可见。它的唯一可观测副作用是**日志文件**：后移后，非法的
-//! `YUSHAN_REASONING_EFFORT` 会让 `parse_reasoning_effort` 经 `log_line` 落一行
-//! `$YUSHAN_LOG_DIR/yushan.log`（早退分支下该目录零文件）—— T2 刻意注入该非法值并断言目录
-//! **完全为空**，就是钉这条。
-//!
-//! 本文件的结构（隔离根 / 每子进程 env / timeout / 并行安全目录命名）与 `help_cli.rs` 同规，
-//! 因为要守的是**同一类**契约：两个早退分支都不建 runtime、不读凭证、只往 stdout 写。
-//!
-//! # 子进程 env 隔离
-//!
-//! 全部经 `Command` 的 **per-child** `.env()` / `.env_remove()` 注入，**绝不改父进程 env**
-//! （改写进程级 env 会与同 binary 内并行测试产生数据竞争）。`HOME` 指向空临时目录
-//! （`auth.json` / `state.json` / 用户级 skill 根都落这里），`YUSHAN_SESSIONS_DIR` 显式指向
-//! 临时会话目录。
-//!
-//! # 挂起即失败
-//!
-//! 所有用例套 [`CHILD_TIMEOUT`]：挂起必须是 panic（带已捕获输出），而非测试挂死。
+//! `--version` 子进程端到端：exit 0 / stdout 恰一行 `<bin> <version>` / stderr 逐字节为空，且早退在 debug sink 与 runtime 之前（早退后移只体现为日志文件里多出 `YUSHAN_REASONING_EFFORT` 的诊断行）。
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -45,9 +18,7 @@ enum DebugEnv {
 /// `--version` 输出的固定前缀：`<bin> <version>`，版本来自 `CARGO_PKG_VERSION`。
 const VERSION_PREFIX: &str = "ys-coding-agent ";
 
-/// 进程内唯一临时目录：**原子序号 + `process::id()`**（并行安全，项目硬约定）。
-///
-/// `SystemTime::as_nanos()` 在 macOS 只到微秒级，并行测试会撞名互删 —— 故用计数器。
+/// 进程内唯一临时目录：原子序号 + `process::id()`（`SystemTime::as_nanos()` 在 macOS 只到微秒级，并行会撞名互删）。
 fn unique_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -76,8 +47,7 @@ impl Roots {
             sessions_dir: unique_dir(&format!("{tag}_sessions")),
             logs_dir: unique_dir(&format!("{tag}_logs")),
         };
-        // 「无凭证」是本文件全部用例的前提：隔离 HOME 必须真的是空的，
-        // 否则从上一用例漏进来的 auth.json 会让「无凭证也能跑」这条断言失去意义。
+        // 隔离 HOME 必须真的是空的，否则漏进来的 auth.json 会让「无凭证也能跑」失去意义。
         assert!(
             !roots.home.join("auth.json").exists(),
             "隔离 HOME 下不应有 auth.json（会破坏「无凭证」前提）：{}",
@@ -96,10 +66,7 @@ impl Drop for Roots {
     }
 }
 
-/// 已套好隔离的被测二进制命令（**per-child env，不碰父进程**）。
-///
-/// 模型侧与 web 侧凭证全部清除：`--version` 的早退必须在任何凭证读取之前，
-/// 带着开发机 shell 的凭证跑就测不出这条契约。
+/// 已套好隔离的被测二进制命令（per-child env，不碰父进程）。
 fn isolated_command_with_debug(roots: &Roots, debug_env: DebugEnv) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"));
     cmd.current_dir(&roots.workspace)
@@ -166,10 +133,7 @@ fn streams(out: &Output) -> (String, String) {
     )
 }
 
-/// 列出目录下的**全部**条目标名（含子目录名），目录不可读时返回空。
-///
-/// 查全部条目而非只查 `debug-*.jsonl`：早退后移时留下的是 `yushan.log`
-/// （`parse_reasoning_effort` 的诊断），只匹配 debug 文件会放过它。
+/// 列出目录下的全部条目名（含子目录名）：早退后移时留下的是 `yushan.log`，只查 debug 文件会放过它。
 fn all_entries(dir: &std::path::Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -180,9 +144,7 @@ fn all_entries(dir: &std::path::Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// T1：`--version` ⇒ **exit 0 + stdout 一行 `<bin> <version>` + stderr 逐字节为空**。
-///
-/// 直接比字节而不是解码后 trim：stderr 少一个空行、stdout 少一个换行，都在这里现形。
+/// T1：`--version` ⇒ exit 0 + stdout 一行 `<bin> <version>` + stderr 逐字节为空（直接比字节，不做解码后 trim）。
 #[test]
 fn version_exits_zero_with_exact_stdout_and_empty_stderr() {
     let roots = Roots::new("t1");
@@ -217,16 +179,7 @@ fn version_exits_zero_with_exact_stdout_and_empty_stderr() {
     );
 }
 
-/// T2：默认 debug 开启（`YUSHAN_DEBUG` 未设置）+ 已显式隔离 `YUSHAN_LOG_DIR` 时，
-/// `--version` 早退**不得**在日志目录里留下**任何**条目。
-///
-/// 早退发生在 debug sink 建立之前 ⇒ 隔离的日志目录必须一个条目都没有；同时检查 HOME 下的
-/// 常规日志位置，确认 Override 没有被绕过。
-///
-/// **为什么查「完全为空」而不是只查 `debug-*.jsonl`**：早退点后移（移到 `Config::from_env()`
-/// 之后）不改变 stdout / exit code，但 `Config::from_env()` 里的 `parse_reasoning_effort`
-/// 会经 `log_line` 落一行 `$YUSHAN_LOG_DIR/yushan.log` —— 只匹配 `debug-*.jsonl` 看不见它，
-/// 漏掉这个文件就等于放过了「早退晚了」的唯一可观测信号。
+/// T2：默认 debug 开启时 `--version` 早退不得在日志目录留任何条目 —— 早退后移的唯一可观测信号是 `parse_reasoning_effort` 落的 `yushan.log`。
 #[test]
 fn version_early_exit_creates_no_debug_files_with_default_debug_on() {
     let roots = Roots::new("t2");
@@ -257,10 +210,7 @@ fn version_early_exit_creates_no_debug_files_with_default_debug_on() {
     );
 }
 
-/// T1b：无凭证环境下仍 exit 0 且打出同一行。
-///
-/// `--version` 的早退发生在凭证校验（`ensure_configured`）之前；凭证缺失的报错来自后者，
-/// 故凭证被清空也不影响本路径。
+/// T1b：无凭证环境下仍 exit 0 —— 早退发生在 `ensure_configured` 之前（凭证报错出自后者）。
 #[test]
 fn version_runs_without_any_credentials() {
     let roots = Roots::new("t1b");

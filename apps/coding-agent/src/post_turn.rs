@@ -1,43 +1,15 @@
-//! 回合结束后的追问判据（一期「跨回合推进」，设计见
-//! `docs/arch/cross-turn-advance/design.md` §3）。
-//!
-//! 三个纯函数按「回合前记 `HEAD` → 跑回合 → 判据 → 至多一次追问」的顺序被
-//! 调用点串起来：
-//!
-//! - [`git_head`] 读取外部可观测事实（`git rev-parse HEAD`）
-//! - [`should_follow_up`] 决定要不要再来一轮
-//! - [`harness_input_text`] 给出追问回合的占位正文
-//!
-//! # 判据只认外部事实
-//!
-//! 触发依据是 `HEAD` 前后不等，**不是**模型的「我做完了」（ADR-0041 撤回的是后者）。
-//! 附带的正面副作用：用户自己的提交同样会被 `HEAD` 差异覆盖，不只 agent 的。
-//!
-//! # 追问至多一次
-//!
-//! 由**调用点的结构**保证：一个顺序 `if`，没有计数器也没有循环。本模块因此不持有
-//! 「是否已追问过」的任何状态 —— 本模块的三个函数全是纯函数。
+//! 回合结束后的追问判据（纯函数）；触发依据是 `git HEAD` 前后不等而非模型自述。
 use std::path::Path;
 use std::process::Command;
 
-/// `git rev-parse HEAD`；非 git 仓库 / 无 git / 命令失败 → `None`。
-///
-/// 非 git 仓库返回 `None` 是**正常情形**（护栏 ③：静默跳过，不报错）。若这里返回
-/// `Result`，调用方就必须为「工作区不是 git 仓库」写一条错误分支，而它并非错误 ——
-/// 选 `None` 让「检测不可用」与「检测表明没变」共用同一条静默路径，成本最低。
-///
-/// `workspace` 为 `None`（未绑定工作区）时**不 spawn 进程**：没有目录就无从定位。
-///
-/// **同步阻塞**：它 spawn 一个子进程。需要放进 async 上下文时由调用方决定是否
-/// 包 `spawn_blocking`。
+/// `git rev-parse HEAD`；非 git 仓库 / 无 git / 失败 / 无工作区均返回 `None`（护栏③：静默跳过），调用方需自行 `spawn_blocking`。
 pub fn git_head(workspace: Option<&Path>) -> Option<String> {
     let dir = workspace?;
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"])
-        // 父进程若导出 `GIT_DIR` / `GIT_WORK_TREE`，它们会覆盖 `-C <dir>` 的定位，
-        // 把命令指到别处 —— 显式移除，保证只认 `-C`。
+        // 父进程导出的 `GIT_DIR` / `GIT_WORK_TREE` 会覆盖 `-C <dir>` 的定位 —— 显式移除，保证只认 `-C`。
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .output()
@@ -49,20 +21,7 @@ pub fn git_head(workspace: Option<&Path>) -> Option<String> {
     if head.is_empty() { None } else { Some(head) }
 }
 
-/// 是否该在正常收场后追加一个 harness 回合。
-///
-/// 三个条件**全部**成立才追问：
-///
-/// 1. 开关打开（`enabled`，默认关 —— 追加回合要花真钱）
-/// 2. 回合**正常收场**：`outcome` 为 `Ok` 且 `stop_reason == Completed`
-/// 3. `HEAD` 前后不等：`head_before` / `head_after` **都有值**且不同
-///
-/// 条件 2 排除了 `Cancelled` / `Truncated` / `MaxRounds` / `NoOutput` / `Failed`，
-/// 以及 `Err`：非正常收场不该再追加成本（「用户中止永远赢」，与 ADR-0041 确立的
-/// 原则一致）。
-///
-/// 条件 3 的「都有值」一半是护栏 ③：任一侧为 `None` 表示检测不可用（非 git 仓库、
-/// 未装 git），此时**静默跳过**，既不追问也不报错。
+/// 开关开 + 回合正常收场（`Ok` + `Completed`）+ `HEAD` 前后都有值且不等，三者全成立才追问；任一侧 `None` 静默跳过。
 pub fn should_follow_up(
     outcome: &Result<ys_loop::RunResult, ys_loop::LoopError>,
     head_before: Option<&str>,
@@ -77,8 +36,7 @@ pub fn should_follow_up(
         // 模型 / 工具失败：不追加回合。
         Err(_) => return false,
     };
-    // `StopReason` 是 `#[non_exhaustive]`，通配臂同时兜住未来新增的变体 ——
-    // 未知收场一律按「非正常」处理，绝不多花钱。
+    // `StopReason` 是 `#[non_exhaustive]`：通配臂兜住未来变体，未知收场一律按「非正常」不花钱。
     match result.stop_reason {
         ys_core::StopReason::Completed => {}
         _ => return false,
@@ -89,19 +47,7 @@ pub fn should_follow_up(
     before != after
 }
 
-/// 追问回合的占位输入。
-///
-/// 它**不是用户说的话** ⇒ `Role::Harness`（`crates/ys-core/src/message.rs:11`）。
-/// `Role` 只是本地来源标记：TUI 据它画 System 行，模型出站时适配器映射成 user 角色
-/// ⇒ 模型看到的就是一条普通的用户输入，压缩计划也不因它而改变。
-///
-/// 正文与「后台命令 / 子 agent」的占位输入同一形状：开门见山标出 `[harness]` 来源，
-/// 并说清这一轮的**唯一**目标与不做时的出口（无需改动则直接说明），避免模型
-/// 为了「有产出」而改无关文件。
-///
-/// **措辞只说「历史变了」而不说「产生了提交」**：判据是 `HEAD` 前后不等，
-/// 而 `git reset --hard`、`git checkout` 同样改 `HEAD` 却未必产生提交。
-/// 写死「提交」会让模型去核查一个不存在的提交。
+/// 追问回合的占位输入：`Role::Harness`（出站映射成 user）；只说「历史变了」不说「产生了提交」—— `reset`/`checkout` 也改 `HEAD`。
 pub fn harness_input_text() -> String {
     "[harness] 本回合的 git 历史发生了变化，请检查文档（AGENTS.md 等）\
      是否需同步更新；无需改动则直接说明。"
@@ -303,13 +249,7 @@ mod tests {
         ));
     }
 
-    /// **端到端判据验证**：在一个**真实**的 git 仓库里走完
-    /// 「记 HEAD → 提交 → 再记 HEAD → 判据」的全链。
-    ///
-    /// 这条用例的存在理由是坐实一个曾经的真缺陷：取点若用「工作树绑定」
-    /// （共享工作区下为 `None`）而不取**回合真正的工作目录**，整条判据恒为 `false`，
-    /// 此时纯函数测试全绿而功能 100% 不生效。故本用例故意从**目录**出发，
-    /// 先断言 `git_head` 有值，再断言判据为真。
+    /// 变异：取点改用「工作树绑定」而非回合真正的工作目录 ⇒ 判据恒 `false`，本用例变红。
     #[test]
     fn follow_up_true_across_real_commit() {
         let dir = temp_dir("real-commit");
@@ -335,8 +275,7 @@ mod tests {
         }
 
         let before = git_head(Some(dir.as_path()));
-        // 空仓库无 HEAD ⇒ 取点必然拿不到值；这是「检测不可用」而非缺陷。
-        // 先落一个 commit 让 HEAD 存在，再当基准。
+        // 空仓库无 HEAD ⇒ 先落一个 commit 当基准。
         std::fs::write(dir.join("a.txt"), "a").expect("写文件");
         let _ = git(&["add", "."]);
         let _ = git(&["commit", "-qm", "base"]);

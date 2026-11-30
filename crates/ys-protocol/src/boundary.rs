@@ -3,96 +3,40 @@ use std::sync::{Mutex, MutexGuard};
 
 use ys_core::Message;
 
-/// 轮边界上的控制消息。
-///
-/// UI → `BasicLoop`，在**轮**边界被拉取（设计 §8 信道 ②）。
-/// `Abort` 取代了旧的 `CancelToken`：取消不再是一个跨线程原子，而是
-/// 队列里的一条消息 —— 因此「取消」与「插话」共享同一条有序通道。
+/// 轮边界上的控制消息：取消也是一条有序消息，与插话共享同一条通道。
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Boundary {
     /// 掌舵：运行期间的注入，追加进会话后进入本轮 `ModelRequest`。
     Steer(Message),
-    /// **后台子 agent 的结果**：与 [`Self::Steer`] 走**同一条**处理路径
-    /// （append 进会话 + 进本轮 `ModelRequest`），只区别于**来源**。
-    ///
-    /// 携带句柄是为了让消费端（`BasicLoop` → `AgentEvent::DeferredResult` → UI）
-    /// 能标明「这条是哪个后台任务的结果」，而 `Steer` 没有这个需要。
-    ///
-    /// **为什么不做成 `Steer` 的复用**：`Steer` 会被渲染成**用户行**；异步结果是
-    /// 系统产物，混在一起会让用户看到自己没说过的话被画成自己的发言。
+    /// 后台子 agent 的结果：处理路径同 [`Self::Steer`]，但不得渲染成用户行（它不是用户说的话）。
     Deferred { handle: String, message: Message },
-    /// **手动请求压缩**（`/compact`）：在**下一个轮边界**执行，不等回合结束。
-    ///
-    /// 走边界信道而非请求信道的理由：压缩本来就是轮边界动作（自动压缩在
-    /// `BasicLoop` 的 Step 4b，模型调用之前），而请求信道只在回合之间被消费 ⇒
-    /// 回合中投的 `Request::Compact` 要等整个回合跑完，可能长达几分钟。
-    ///
-    /// **不改变 `consumed` 语义**：压缩只缩短会话、不带来新的模型输入 ⇒
-    /// 消费端不得因此额外跑一轮。
+    /// 手动请求压缩（`/compact`）：在下一个轮边界执行，且不得让消费端额外跑一轮。
     Compact,
     /// 中止：当前 turn 以 `StopReason::Cancelled` 收场。
     Abort,
 }
 
-/// 轮边界控制器 —— `BasicLoop` 在轮边界看到的唯一接口。
-///
-/// **零 tokio**：本 trait 只描述「取一条 / 看一眼」，不指定传输方式；
-/// mpsc 实现在 app 侧（接线器），拉取由 agent 线程同步完成。
-///
-/// 两个方法都是 `&self`（内可变）：`BasicLoop` 经 `&dyn BoundarySource` 访问，
-/// 而生产者可在 agent 运行期间投递。
-///
-/// `Debug` 是 supertrait：带边界的请求结构（如 `ModelRequest`）需要保留
-/// `Debug` 派生 ⇒ 其边界源字段的类型必须可调试。实现者**不得**用派生
-/// 实现 `Debug` —— 派生会把队列里的 steer 消息正文写进日志。
+/// 轮边界控制器（零 tokio）：方法全取 `&self`，生产者可在 agent 运行期间投递。`Debug` 必须手写 —— 派生会把插话正文写进日志。
 pub trait BoundarySource: Send + Sync + std::fmt::Debug {
-    /// 轮边界：非阻塞拉取下一条边界消息（`Steer` 或 `Abort`），保持入队顺序。
-    ///
-    /// 无消息时返回 `None`（不阻塞 —— 轮边界是轮询点，不是等待点）。
+    /// 非阻塞拉取下一条边界消息，保持入队顺序；无消息即 `None`（轮边界是轮询点，不是等待点）。
     fn take(&self) -> Option<Boundary>;
 
-    /// 非破坏性探针：是否已收到 `Abort`（供模型调用前 / 工具轮询）。
-    ///
-    /// 可重复调用；与 `take` 互不影响（`take` 不会清除该标记）。
+    /// 是否已收到 `Abort`；标记一旦置位即永久，`take` 不清除。
     fn is_aborted(&self) -> bool;
 
-    /// 非破坏性探针：队列里是否有**尚未消费的、需要打断工具的边界消息**
-    /// （`Boundary::Steer` / `Boundary::Compact`）。
-    ///
-    /// **当前生产代码无消费者**：工具与同步 subagent 都跑到自然结束，插话与
-    /// `/compact` 一律在轮边界（`take`）生效，不缩短正在跑的调用。本探针作为
-    /// 可选能力保留：实现方可暴露此状态供将来的长工具使用。
-    ///
-    /// 语义（若将来有消费者）：命中即提前收口，让 `BasicLoop` 尽快回到轮边界
-    /// 消费它们；生效点仍是轮边界，本探针只缩短「等工具」的时间，**不改变语义**。
-    ///
-    /// **默认 `false` = 本实现不暴露插话状态**（例如子 agent 的边界源刻意不透传
-    /// 父队列）。
-    ///
-    /// `Boundary::Deferred`（后台结果）**不算**：它不打断工具，等到轮边界即可。
-    /// 与 `take` 互不影响：探针**不消费**队列，正文也不得进日志。
+    /// 队列里是否有 `Steer` / `Compact`（`Deferred` 不算）；探针不消费队列、不改变生效点，默认 `false`。
     fn has_pending_steer(&self) -> bool {
         false
     }
 }
 
-/// 队列内部状态。
-///
-/// **刻意不派生 `Debug`** —— 派生会把 `queue` 里的
-/// `Boundary::Steer(Message)` 正文带进日志 ⇒ 泄露用户内容。
+/// 刻意不派生 `Debug`：派生会把插话正文带进日志。
 struct Inner {
     queue: VecDeque<Boundary>,
     aborted: bool,
 }
 
-/// [`BoundarySource`] 的唯一具体实现：纯内存队列。
-///
-/// 生产者（接线器）`push` 入队，消费者（`BasicLoop`）`take` 取出 ——
-/// 均为 `&self`，因为 `Mutex` 给了内可变。跨线程真实 mpsc 适配由 app 侧
-/// 的 pump 线程完成（把 `recv` 到的边界 `push` 进来）。
-///
-/// 选 `std::sync::Mutex` 而非 tokio 锁：本 crate 零 tokio，且临界区
-/// 只有队列操作，不跨 await。
+/// [`BoundarySource`] 的唯一具体实现：纯内存队列（`std::sync::Mutex`，本 crate 零 tokio）。
 pub struct QueueBoundarySource {
     inner: Mutex<Inner>,
 }
@@ -107,15 +51,12 @@ impl QueueBoundarySource {
         }
     }
 
-    /// 锁中毒时取回内部数据（照 `ys-core` / 原 `Inbox` 既有风格）。
+    /// 锁中毒时取回内部数据。
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 投递一条边界消息（可在 agent 运行期间调用）。
-    ///
-    /// `Abort` **同时**置 `aborted` 标记并**照常入队** —— 保序，且 `Abort`
-    /// 只在整个 turn 真正结束时才终结；`take` 仍会把它交还给消费者。
+    /// 投递一条边界消息：`Abort` 同时置位标记并照常入队（保序，`take` 仍会交还它）。
     pub fn push(&self, boundary: Boundary) {
         let mut inner = self.lock();
         if matches!(boundary, Boundary::Abort) {
@@ -129,11 +70,7 @@ impl QueueBoundarySource {
         self.lock().aborted
     }
 
-    /// 队列里是否有未消费的 `Steer` / `Compact`（[`BoundarySource::has_pending_steer`]
-    /// 的实现）。
-    ///
-    /// 只做一次 `matches!` 扫描，**不拷贝消息正文**；`Abort` / `Deferred` 一律不算 ——
-    /// 它们不需要打断正在跑的工具。
+    /// 队列里是否有未消费的 `Steer` / `Compact`（`Abort` / `Deferred` 不算，它们不打断工具）。
     pub fn has_pending_steer(&self) -> bool {
         self.lock()
             .queue
@@ -343,10 +280,7 @@ mod tests {
 
     // ── `Compact`（手动压缩走轮边界） ──────────────────────────────
 
-    /// `Compact` 入队**不置** `aborted`：它只要求压缩，不要求收场。
-    ///
-    /// 变异：把 `push` 的 `matches!(boundary, Boundary::Abort)` 放宽成也匹配
-    /// `Compact` ⇒ 本用例红（回合会被误取消）。
+    /// `Compact` 入队不置 `aborted`：它只要求压缩，不要求收场。
     #[test]
     fn test_compact_does_not_set_abort_flag() {
         let src = QueueBoundarySource::new();
@@ -382,10 +316,7 @@ mod tests {
         assert!(out.contains("queued: 2"), "queued 应反映长度：{out}");
     }
 
-    /// `has_pending_steer` **包含** `Compact`：`/compact` 与用户插话同属
-    /// 「轮边界才生效」的边界消息，不同之处在轮到边界后怎么处理它们。
-    ///
-    /// 变异：把扫描改回只匹配 `Steer(_)` ⇒ 本用例红。
+    /// `has_pending_steer` 包含 `Compact`：它同样要让轮边界尽快取走。
     #[test]
     fn test_has_pending_steer_includes_compact() {
         let src = QueueBoundarySource::new();
@@ -464,8 +395,7 @@ mod tests {
         assert_eq!(src.take(), None);
     }
 
-    /// 探针不得把插话正文带进 `Debug` 输出（结构上是「只报长度」，本用例钉住
-    /// 「探针本身也不产生任何日志」）。
+    /// 探针不得把插话正文带进 `Debug` 输出。
     #[test]
     fn test_has_pending_steer_does_not_leak_text() {
         const SENTINEL: &str = "SENTINEL_PROBE_TEXT_7";
@@ -476,8 +406,7 @@ mod tests {
         assert!(!out.contains(SENTINEL), "Debug 输出泄露了插话正文：{out}");
     }
 
-    /// 默认实现不暴露插话状态：只实现 `take` / `is_aborted` 的类型仍能编译，
-    /// 且探针恒为 false（子 agent 的边界源依赖这条）。
+    /// 默认实现恒为 false —— 只实现 `take` / `is_aborted` 的边界源仍能编译。
     #[test]
     fn test_default_has_pending_steer_is_false() {
         #[derive(Debug)]

@@ -1,54 +1,10 @@
-//! 回合边界的记忆索引注入 —— 判据与渲染都是纯函数。
-//!
-//! # 契约
-//!
-//! ```
-//! 注入 ⟺ 索引非空 ∧ NOT (
-//!       历史里存在「哈希 == 当前内容哈希」的标记                       // 稳态
-//!    ∨ (历史里有索引块首行 ∧ 最后一个 remember 成功结果在最后一个索引块之后
-//!                          ∧ 那条结果之后没有新的用户回合)              // 本会话已回显
-//! )
-//! ```
-//!
-//! - **哈希判据（第一支）**：标记带的是块**正文**的 FNV-1a 指纹（`render::index_block` 首行），
-//!   所以「历史里这份是不是当前这一份」只由内容决定，不依赖任何进程内状态 ⇒
-//!   `/resume` 一个含旧块的会话会重注，`/new` 与压缩吃掉块也会重注（自愈）。
-//!   反过来，稳态下同一份块不会被堆出第二份。
-//! - **无状态例外（第二支）**：`remember` 写入 ⇒ 内容变 ⇒ 哈希变 ⇒ 纯哈希判据必然重注，
-//!   这与「本会话已回显即确认源、不重注」直接冲突。判据按历史**事实**收窄：只要最后一次
-//!   `remember` 的工具结果排在最后一个索引块之后，模型手里就已经有那一行的回读，不再注。
-//!   例外只看历史 ⇒ 没有需要清零的状态，也就没有「忘了清零」这个失效路径。
-//! - **「本会话」= 那条结果之后没有新的用户回合**：`Role::User` 且带非 `ToolResult` 块的
-//!   消息才是用户回合（工具结果回喂的消息也是 `Role::User`，不算打断）。用户又开了新话题 ⇒
-//!   那段工作已结束，索引可能已被别的会话改过，重注一次最新的事实。
-//! - **顺序是判据的一部分**：`remember` 结果排在索引块**之前**说明那时还没回显
-//!   （典型是 `/resume` 读了旧会话，或块比结果先到），照旧重注。
-//! - **块只认注入消息本身**：`Role::Harness` 的 `Text` 块。`ToolResult` 里的块**永不算** ——
-//!   `remember` 被拒时回喂的正文整块带首行（`Full` / `revise 未命中`），把它记成块会让
-//!   「压缩吃掉块 ⇒ 重注」那一支永久失效。`Role::Harness` 的落盘形态是对外契约（序列化
-//!   字符串 `"Harness"`），`/resume` 原样读回 ⇒ 角色条件不破坏旧会话的重注。
-//! - **`is_error` 的结果不算回显**：没执行的工具调用（截断批）与没写成的拒绝都带它，
-//!   两种情况下模型手里都没有那一行回读。
-//! - **块被摘掉 ⇒ 仍注**：历史里根本没有索引块的首行形态时，那支不成立 —— 否则
-//!   写过一次 `remember` 的会话就永远看不到索引。
-//! - **`remember` 结果按 `ToolCallId` 识别**，不匹配回显文案（`已记下` / `已用 n/24`）：
-//!   文案耦合会在文案改动时静默失效。
-//! - **判据不碰 `MemoryStore`**：入参是 `current_hash` + `block`，单测不必建真 store
-//!   （不碰文件系统），也让判据的输入面就是它真正读的那两样东西。
-//! - **字节稳定**：[`injection_text`] 恒等于同一个字符串 —— 设计 §1.2 明确「块之外一个字都不加」，
-//!   所以没有说明前缀，幂等与逐字节相同都是它的一行性质。
-//!
-//! 注入消息的角色由调用点决定：用 `Role::Harness`（出站时映射成 user，本地记录与 TUI
-//! 都不把它当用户自己敲的话）。
+//! 回合边界的记忆索引注入（判据/渲染皆纯函数）：注入 ⟺ 索引非空 ∧ 历史里无「哈希 == 当前块哈希」的标记 ∧ 不满足「本会话已回显」；只认 `Role::Harness` 的 `Text` 块且只认行首（`ToolResult` 里的块永不算，否则 `remember` 被拒的回喂会让「压缩吃掉块 ⇒ 重注」永久失效）。
 
 use std::collections::HashSet;
 
 use ys_core::{ContentBlock, Message, Role, ToolCallId};
 
-/// 索引块首行前缀 —— 判据靠它在历史里找「索引块在不在、是哪一份」。
-///
-/// 只认**行首**（trim 后）的完整首行形态：渲进块的正文已被渲染器中和成 `\<memory_index`，
-/// 但它仍**包含**子串 `<memory_index` ⇒ 按子串扫的假阳性会把「正文提到过它」当成真块。
+/// 索引块首行前缀；只认 trim 后的行首完整形态（正文里的 `\<memory_index` 仍含子串，按子串扫会误命中）。
 pub(crate) const MEMORY_HEADER: &str = "<memory_index v1 fnv1a:";
 
 /// 定位标记（注入正文必然携带它，供测试与外部断言用）。
@@ -61,11 +17,7 @@ const REMEMBER_TOOL: &str = "remember";
 /// 首行标记里 `fnv1a:` 之后的十六进制位数（`render::marker` 固定 8 位）。
 const MARKER_HEX_DIGITS: usize = 8;
 
-/// 要不要在回合边界注入记忆索引。
-///
-/// `current_hash` 是当前索引块**正文**的 FNV-1a（`MemoryStore::index_hash`），
-/// `block` 是同一份渲染产物；两者同源，分开传是为了让判据不依赖 store。
-/// 空块 ⇒ 恒 `false`（没有可注入的内容）。
+/// 是否注入记忆索引；`current_hash` 与 `block` 同源但分开传（判据不依赖 store），空块恒 `false`。
 pub(crate) fn should_inject(current_hash: u64, block: &str, session: &[Message]) -> bool {
     if block.is_empty() {
         return false;
@@ -101,9 +53,7 @@ fn is_injection(message: &Message) -> bool {
     message.role == Role::Harness
 }
 
-/// 渲染注入块正文：设计 §1.2 要求**块之外一个字都不加**，故原样返回 `block`。
-///
-/// 两次调用逐字节相同（只是复制），`<memory_index` 标记随之带入。
+/// 渲染注入块正文：块之外一个字都不加，故原样返回 `block`。
 pub(crate) fn injection_text(block: &str) -> String {
     block.to_string()
 }
@@ -164,11 +114,7 @@ fn marker_hashes(text: &str) -> Vec<u32> {
         .collect()
 }
 
-/// 最后一个**成功**的 `remember` 工具结果所在的消息下标。
-///
-/// 先按 `ToolUse` 收 `name == "remember"` 的 id，再据 `ToolResult` 的 id 回查 ——
-/// 不认回显文案。`is_error` 的结果不算：没执行的调用（截断批）与写不成的拒绝
-/// 都没让模型看到那一行。
+/// 最后一个**成功**的 `remember` 结果所在消息下标；按 `ToolCallId` 回查而非回显文案，`is_error` 不算。
 fn last_remember_result(session: &[Message]) -> Option<usize> {
     let ids: HashSet<&ToolCallId> = session
         .iter()
@@ -313,10 +259,7 @@ mod tests {
         );
     }
 
-    /// 标记哈希 != 当前（`/resume` 一个含旧块的会话）⇒ 注入。
-    ///
-    /// 变异靶：判据退回「有标记就不注」⇒ 本用例红（那正是设计要修的 P0 缺陷：
-    /// 模型手里是新数据、眼里是旧索引）。
+    /// 变异：判据退回「有标记就不注」⇒ 本用例红（模型手里是新数据、眼里是旧索引）。
     #[test]
     fn stale_hash_injects() {
         let block = block_with(0x9a3c_1f07);
@@ -349,10 +292,7 @@ mod tests {
         );
     }
 
-    /// **本会话刚写过 `remember`**：旧块在前、工具结果在后 ⇒ 不重注。
-    ///
-    /// 这是「回显即确认源」那支，也是纯哈希判据必然重注的那一格。
-    /// 变异靶：删掉这支（退回纯哈希判据）⇒ 本用例红。
+    /// 变异：删掉这支（退回纯哈希判据）⇒ 本用例红。
     #[test]
     fn remember_after_block_skips() {
         let old_block = block_with(0x0000_0000);
@@ -405,9 +345,7 @@ mod tests {
         );
     }
 
-    /// `remember` 结果排在索引块**之前** ⇒ 注（顺序是判据的一部分）。
-    ///
-    /// 变异靶：把下标比较去掉（「只要历史里有 remember 结果就不注」）⇒ 本用例红。
+    /// 变异：把下标比较去掉（「只要历史里有 remember 结果就不注」）⇒ 本用例红。
     #[test]
     fn remember_before_block_injects() {
         let block = block_with(0x9a3c_1f07);
@@ -426,10 +364,7 @@ mod tests {
         );
     }
 
-    /// 无关工具的 `ToolUse` / `ToolResult` 不算回显。
-    ///
-    /// 变异靶：按「任意工具结果在块之后」判 ⇒ 本用例红（那时一个 `todo` 调用
-    /// 就能永久堵住索引重注）。
+    /// 变异：按「任意工具结果在块之后」判 ⇒ 一个 `todo` 调用就能永久堵住索引重注。
     #[test]
     fn unrelated_tool_result_does_not_count() {
         let block = block_with(0x9a3c_1f07);
@@ -456,10 +391,7 @@ mod tests {
         );
     }
 
-    /// 正文里**提到** `<memory_index` 的消息不算索引块（中和后仍是子串，不能按子串扫）。
-    ///
-    /// 变异靶：`message_has_marker` 退回 `text.contains("<memory_index")` ⇒ 本用例红 ——
-    /// 误命中会把那次提及当成块，后面的 `remember` 回显就被当成「块后已回显」而不注。
+    /// 变异：`message_has_marker` 退回 `text.contains("<memory_index")` ⇒ 误命中会让那次提及当成块。
     #[test]
     fn text_mentioning_marker_is_not_a_block() {
         let block = block_with(0x9a3c_1f07);
@@ -529,10 +461,7 @@ mod tests {
         );
     }
 
-    /// `remember` 被拒时回喂的**完整索引块**不算块（`Full` 拒绝）⇒ 仍注。
-    ///
-    /// 变异靶：`message_has_marker` / `message_hashes` 重新扫 `ToolResult` ⇒ 本用例红
-    /// （此时回喂块会被记成「历史里那一份」⇒ `steady` 误成立）。
+    /// 变异：`message_has_marker` / `message_hashes` 重新扫 `ToolResult` ⇒ 回喂块被记成「历史里那一份」。
     #[test]
     fn reject_feeding_back_index_block_still_injects() {
         let current = block_with(0x9a3c_1f07);
@@ -551,9 +480,7 @@ mod tests {
         );
     }
 
-    /// 工具结果里的块永不算块 —— 哪怕结果是成功的。
-    ///
-    /// 变异靶：同上（只有把 `ToolResult` 当块才会把「块后有成功回显」算出来）。
+    /// 变异：把 `ToolResult` 当块 ⇒ 会把「块后有成功回显」算出来。
     #[test]
     fn index_block_inside_tool_result_never_counts_as_block() {
         let current = block_with(0x9a3c_1f07);
@@ -573,9 +500,7 @@ mod tests {
         );
     }
 
-    /// `is_error` 的 `remember` 结果不算回显（截断批没执行）。
-    ///
-    /// 变异靶：`last_remember_result` 去掉 `is_error` 过滤 ⇒ 本用例红。
+    /// 变异：`last_remember_result` 去掉 `is_error` 过滤 ⇒ 本用例红。
     #[test]
     fn unexecuted_remember_does_not_count() {
         let block = block_with(0x9a3c_1f07);
@@ -615,9 +540,7 @@ mod tests {
         );
     }
 
-    /// `/resume` 一个「当时写过 remember」的旧会话 ⇒ 旧块之后的回显不属于本会话，重注。
-    ///
-    /// 变异靶：去掉「结果之后无新的用户回合」约束 ⇒ 本用例红。
+    /// 变异：去掉「结果之后无新的用户回合」约束 ⇒ 旧会话的回显被当成本会话。
     #[test]
     fn remember_in_previous_user_turn_does_not_stop_reinject() {
         let block = block_with(0x9a3c_1f07);
@@ -637,9 +560,7 @@ mod tests {
         );
     }
 
-    /// 反向钉子：同一回合内的回显不因结果之后还有消息而失效。
-    ///
-    /// 变异靶：「结果之后有任何消息就算打断」⇒ 本用例红。
+    /// 变异：「结果之后有任何消息就算打断」⇒ 本用例红。
     #[test]
     fn assistant_after_result_does_not_break_the_same_turn() {
         let block = block_with(0x9a3c_1f07);
@@ -659,10 +580,7 @@ mod tests {
         );
     }
 
-    /// 非注入角色的正文里贴的块也不算块（角色条件不可省）。
-    ///
-    /// 变异靶：`is_injection` 恒 `true` ⇒ 本用例红（那时用户贴的旧块成了「最后一个块」，
-    /// 其后的成功回显被误当成「本会话已回显」）。
+    /// 变异：`is_injection` 恒 `true` ⇒ 用户贴的旧块成了「最后一个块」，其后的回显被误算。
     #[test]
     fn block_in_user_text_is_not_an_injection() {
         let block = block_with(0x9a3c_1f07);

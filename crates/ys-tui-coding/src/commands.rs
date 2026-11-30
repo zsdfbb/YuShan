@@ -1,19 +1,4 @@
-//! TUI 侧的命令表与解析（设计 §3 / §6）。
-//!
-//! **表在 TUI 侧**：命令的**用户可见行为**（提示什么、问什么）归 UI；
-//! **能力实现**归 app 线程。`Request` 是二者之间唯一的契约 —— 漏实现是
-//! **编译错误**（app 侧 `match Request` 必须穷尽），不会静默漂移。
-//!
-//! ```text
-//! 输入 ──parse()──► Action ──┬─► Local(LocalAction)        TUI 自己处理（进 transcript）
-//!                            ├─► Request(Request)          → app 线程（信道 ①）
-//!                            ├─► Prompt(PromptKind)         → 模态浮层 → Request
-//!                            ├─► Abort                      → 轮边界（信道 ②）
-//!                            └─► Quit                       退出 UI
-//! ```
-//!
-//! 本模块**纯逻辑、零终端**：`parse` 与三个文案构造函数都不碰 IO，因此可以
-//! 直接单测（浮层与模态选择器在 `run.rs` / `draw.rs`）。
+//! TUI 侧的命令表与解析：命令的**用户可见行为**归 UI、**能力实现**归 app 线程，`Request` 是二者唯一契约（漏实现是编译错误）。
 
 use std::path::PathBuf;
 
@@ -39,12 +24,7 @@ pub struct CommandSpec {
     pub arg_hint: Option<&'static str>,
 }
 
-/// 内置命令表 —— **与设计 §6 的表逐条对应**，顺序即显示顺序。
-///
-/// 补全浮层（`completion.rs`）、`/help`（[`help_text`]）与解析（[`parse`]）三者
-/// 都从这一张表派生，故「浮层里看得到、敲下去却不认识」在结构上不可能发生。
-/// `/effort` 的用法串 —— 解析失败与无参显示**共用同一份文本**，
-/// 避免两处措辞漂移。
+/// `/effort` 的用法串 —— 解析失败与无参显示**共用同一份文本**，避免两处措辞漂移。
 const EFFORT_USAGE: &str = "用法：/effort [off|minimal|low|medium|high|xhigh|max|default]";
 
 /// `/effort` 的「清除设置」令牌 —— 对应 `Option<EffortLevel>` 的 `None`。
@@ -53,6 +33,7 @@ const EFFORT_DEFAULT_TOKEN: &str = "default";
 /// `!` 直执行命令的用法串 —— `!` 后为空时的本地提示。
 pub const SHELL_USAGE: &str = "用法：!<shell 命令>（例如 !git status）；直接在本机执行，不经过模型";
 
+/// 内置命令表（顺序即显示顺序）；补全浮层、`/help` 与 [`parse`] **同源**，故「看得到却不认识」结构上不可能。
 static COMMANDS: [CommandSpec; 20] = [
     CommandSpec {
         name: "help",
@@ -136,21 +117,18 @@ static COMMANDS: [CommandSpec; 20] = [
     },
     CommandSpec {
         name: "compact",
-        // 文案不提「回合中则在下一轮边界执行」：那是投递路径的实现细节（ADR-0052），
-        // 用户在 `/help` 里要的是「这条命令干什么、会看到什么」。
+        // 文案不提投递路径（回合中则在下一轮边界执行）——用户在 `/help` 里要的是「干什么、看到什么」。
         description: "压缩上下文；先提示再报告前后估算",
         arg_hint: None,
     },
     CommandSpec {
         name: "loop",
-        // 描述只讲「它做什么」：到点起一个回合。不提判据 —— 判据属于实现细节，
-        // 用户在 `/help` 里要的是「这条命令干什么、会看到什么」。
+        // 描述只讲「它做什么」，不提判据（判据属于实现细节）。
         description: "定时唤醒：按间隔起一个回合",
         arg_hint: Some("[now] <间隔> <提示词> | off"),
     },
     CommandSpec {
-        // 与 `/loop` 相邻：两者是**同一族**（管 harness 跨回合的自主性），
-        // 一个是按时间起回合、一个是按验收目标推进。
+        // 与 `/loop` 相邻：两者同属「管 harness 跨回合自主性」一族（按时间 / 按验收目标）。
         name: "goal",
         description: "设一句目标，之后自动跨回合推进直到达成",
         arg_hint: Some("[目标] / clear"),
@@ -174,11 +152,7 @@ pub enum Action {
     None,
     /// 发给 app 线程的请求（信道 ①）。
     Request(Request),
-    /// 中途取消（信道 ② —— 轮边界）。
-    ///
-    /// 当前 `parse()` 不产出 —— Ctrl+C/Esc 在 `handle_key` 里直接投
-    /// `Boundary::Abort`；保留以备将来 `/abort`。`events::dispatch` 的处理
-    /// 路径由 `test_abort_action_still_routes_to_boundary` 钉住。
+    /// 中途取消（信道 ② —— 轮边界）；当前 `parse()` 不产出，保留以备将来 `/abort`。
     Abort,
     /// 退出 UI。
     Quit,
@@ -195,13 +169,9 @@ pub enum LocalAction {
     Help(Option<String>),
     /// 打印当前状态（`provider` / `model` / tokens / 轮数 / 会话文件 / 工具 / cwd）。
     Status,
-    /// 打印**完整**键位表（分段；真源是 [`all_keybindings`]）。
-    ///
-    /// 与 `/help` 的分工：`/help` 是命令索引 + 一段高频键位摘要（完整表塞进去会把
-    /// 要查的命令挤出屏幕），`/keybind` 是那份表的正本。
+    /// 打印**完整**键位表（分段；真源是 [`all_keybindings`]）；`/help` 只放一段高频摘要。
     Keybind,
-    /// 把最后一条 assistant 回复的 **Markdown 原文**送入剪贴板通道（[`App::pending_clipboard`]，
-    /// 由 `run.rs` 发 OSC 52）。
+    /// 把最后一条 assistant 回复的 **Markdown 原文**送入剪贴板通道（由 `run.rs` 发 OSC 52）。
     Copy,
     /// `Some(on)` 显式设置，`None` 为 toggle。
     Thinking(Option<bool>),
@@ -211,12 +181,7 @@ pub enum LocalAction {
     Effort,
     /// 无参 `/goal`：打印当前目标与进度（**不发请求**；真值在 `CodingView.goal`）。
     GoalStatus,
-    /// `/theme <name>`：**已解析**的主题。
-    ///
-    /// 携带 [`ThemeKind`] 而不是原始 `String`：非法输入必须在进入本地应用**之前**
-    /// 就被拦下（解析在 `parse_with_skills` 里做，落成 [`Self::Hint`]），故本变体
-    /// 的载荷天然是合法值，`apply_local` 不必再承担「解析失败怎么办」这一态。
-    /// 无参 `/theme` 不走这里 —— 它开浮层（[`PromptKind::PickTheme`]）。
+    /// `/theme <name>`：**已解析**的主题；携带 [`ThemeKind`] 而不是 `String`，非法输入已在解析时落成 [`Self::Hint`]（无参走浮层）。
     Theme(ThemeKind),
     /// 本地提示（未知命令 / 参数错误）—— 文本原样进 transcript。
     Hint(String),
@@ -225,63 +190,30 @@ pub enum LocalAction {
 /// 需要模态浮层收集输入的命令。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptKind {
-    /// 选 provider → 问 api_key →（该 provider 无内置 base 时）问 API base URL
-    /// → `Request::Login`。
+    /// 选 provider → 问 api_key →（无内置 base 时）问 API base URL → `Request::Login`。
     Login,
     /// 选模型 → `Request::SetModel`。
     PickModel,
-    /// 选 skill → **回填输入框**（`/<command> `），**不发 `Request`**。
-    ///
-    /// 与 [`PickModel`](Self::PickModel) 的区别是有意的：skill 常常带参数
-    /// （`/git-status --short`），选中只把命令名填进输入框，用户补完参数再回车；
-    /// 且 `-p` / `--json` 无 TUI，不涉及此路。落地在
-    /// [`crate::prompter::PromptOutcome::Prefill`]。
+    /// 选 skill → **回填输入框**（`/<command> `），**不发 `Request`**：skill 常带参数，由用户补完再回车。
     PickSkill,
-    /// 选会话 → `Request::ResumeSession { target }`。
-    ///
-    /// **不来自 [`parse`]**：`/resume` 无参产出的是 `Request::ListSessions`（一次往返），
-    /// 由 app 侧的 `Outbound::SessionList` 经 `App::apply_outbound` 设上本值 ——
-    /// 候选数据（`App.pending_sessions`）只有那时才在 UI 手上。解析逻辑见
-    /// [`crate::prompter::resolve_session_pick`]（候选与 `&CodingView` **不同源**，
-    /// 故不走 `resolve_prompt`）。
+    /// 选会话 → `Request::ResumeSession { target }`；**不来自 [`parse`]**（由 app 侧 `Outbound::SessionList` 设上，候选那时才在 UI 手上）。
     PickSession,
-    /// 选主题 → `Request::SetTheme { theme }`。
-    ///
-    /// **不走 [`crate::prompter::resolve_prompt`]**：主题浮层要**实时预览**
-    /// （每移动一格就把候选色板铺到整屏），而 `Prompter::select` 是 `&self` 且无
-    /// 回调，结构上拿不到「逐键」这件事。故由 `run.rs` 的专用模态
-    /// （`apply_theme_modal`）处理，`resolve_prompt` 对本值一律返回 `Err`。
+    /// 选主题 → `Request::SetTheme { theme }`；**不走 [`crate::prompter::resolve_prompt`]**（主题浮层要实时预览，而 `Prompter::select` 结构上拿不到逐键）。
     PickTheme,
 }
 
-/// 解析一次提交的输入。
-///
-/// - 非 `/` 开头 → [`Action::Request`]`(`[`Request::Prompt`]`)`（普通消息）
-/// - `!` 开头 → [`Action::Request`]`(`[`Request::RunShell`]`)`（本机 shell 直执行）
-/// - 未知 `/xxx` → 本地提示（[`Action::Local`]`(`[`LocalAction::Hint`]`)`）
-/// - 见 [`all_commands`] 的逐条映射
-///
-/// **不认识 skill** —— 等价于 [`parse_with_skills`]`(input, &[])`。需要认 skill
-/// 名的调用点（TUI 的 `submit`）走 [`parse_with_skills`]。
+/// 解析一次提交的输入：非 `/` 开头 ⇒ 普通消息，`!` 开头 ⇒ 本机 shell 直执行，未知 `/xxx` ⇒ 本地提示；**不认识 skill**（等价于 [`parse_with_skills`]`(input, &[])`）。
 pub fn parse(input: &str) -> Action {
     parse_with_skills(input, &[])
 }
 
-/// 同 [`parse`]，但额外认识 skill 名（`/git-status <args>`）。
-///
-/// **硬序：内置命令 > skill** —— 先走内置表，**未命中**才查 skill。判定只写在兜底
-/// 分支里，故「装一条名为 `status` 的 skill 就能让 `/status` 失效」在结构上不可能。
-///
-/// 命中 skill ⇒ [`Action::Request`]`(`[`Request::Prompt`]`(原文))` —— **原文、零展开**：
-/// TUI 不读盘、不碰 frontmatter，把 SKILL.md 正文塞进上下文是 app 侧
-/// （`skills::expand_invocation`）的事（设计 §关键数据流 路线 2）。
+/// 同 [`parse`]，但额外认识 skill 名；**硬序：内置命令 > skill**（判定只写在兜底分支里）；命中 skill ⇒ **原文、零展开**直发（展开是 app 侧的事）。
 pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
     let text = input.trim();
     if text.is_empty() {
         return Action::None;
     }
-    // `!` 开头 ⇒ 整行交给本机 shell 直接执行（不经过模型、不产生回合）。
-    // `!` 后只剩空白则无可执行内容，只给本地提示，不发空命令。
+    // `!` 开头 ⇒ 整行交给本机 shell 直执行；`!` 后只剩空白则只给本地提示。
     if let Some(rest) = text.strip_prefix('!') {
         let command = rest.trim();
         if command.is_empty() {
@@ -310,8 +242,7 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
         })),
         "keybind" => Action::Local(LocalAction::Keybind),
         "status" => Action::Local(LocalAction::Status),
-        // 开选择器列全部 skill（带 description）。**选中不直发** —— 回填输入框，
-        // 用户补参数后自行回车（见 `PromptKind::PickSkill`）。
+        // 开选择器列全部 skill（带 description）；**选中不直发** —— 回填输入框。
         "skills" => Action::Prompt(PromptKind::PickSkill),
         "copy" => Action::Local(LocalAction::Copy),
         "quit" => Action::Quit,
@@ -331,12 +262,7 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
                 "用法：/panel [on|off]（`{other}` 不是有效取值）"
             ))),
         },
-        // 无参 = 本地显示当前档位（真值在视图里，TUI 不持有第二份）；
-        // 有参 = 直发 `SetEffort`。`default` 是**清除**令牌 —— 发 `None`，
-        // 不是第八个枚举值（`EffortLevel::from_str` 刻意拒绝它）。
-        //
-        // 大小写不敏感（与 `EffortLevel::from_str` 一致）；非法值只本地提示，
-        // **不改变任何状态**（视图由 app 侧快照推送，本地没有可改的真值）。
+        // 无参 = 本地显示当前档位；有参 = 直发 `SetEffort`，`default` 是**清除**令牌（发 `None`）。
         "effort" => {
             if args.is_empty() {
                 Action::Local(LocalAction::Effort)
@@ -354,10 +280,7 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
                 }
             }
         }
-        // 无参 → 浮层（要实时预览，见 [`PromptKind::PickTheme`]）；有参 → 本地立即
-        // 生效（`apply_local` 调 `app.set_theme`），再由 `events.rs` 单向同步给 app
-        // 持久化。非法值只本地提示**不改任何状态**（`ThemeParseError` 的回显已含
-        // 全部合法名，故不再另造一份用法串）。
+        // 无参 → 浮层（要实时预览）；有参 → 本地立即生效，非法值只提示不改状态。
         "theme" => {
             if args.is_empty() {
                 Action::Prompt(PromptKind::PickTheme)
@@ -368,11 +291,7 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
                 }
             }
         }
-        // **无参不直发 SetModel** —— 先开浮层选（设计 §6）。
-        //
-        // 有参时**原样透传**（`provider: None`）：限定名 `provider/model` 的拆分
-        // **不在这里做** —— 本层拿不到 provider 名单（`parse` 是纯函数，签名里没有
-        // registry），见 `capabilities::set_model`。UI 只负责「发用户敲的那串」。
+        // **无参不直发 SetModel** —— 先开浮层选；有参时**原样透传**（`provider: None`），限定名的拆分归 `capabilities::set_model`。
         "model" => {
             if args.is_empty() {
                 Action::Prompt(PromptKind::PickModel)
@@ -386,11 +305,9 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
         "login" => Action::Prompt(PromptKind::Login),
         "logout" => Action::Request(Request::Logout),
         "new" => Action::Request(Request::NewSession),
-        // 与 `/new` 兄弟：都是换新会话文件（旧文件一个字节不动），差别只在 UI 侧
-        // —— `clear` 成功后 app 发 `Outbound::SessionCleared`，UI 见它即清屏。
+        // 与 `/new` 兄弟（都换新会话文件、旧文件不动），差别只在 UI 见 `SessionCleared` 即清屏。
         "clear" => Action::Request(Request::ClearSession),
-        // 无参 → 先拉列表（一次往返：`ListSessions` → `SessionList` → 浮层）；
-        // 有参 → 直接把 id/路径交给 app 侧的 `sessions::resolve`（与 `/model` 双形态对称）。
+        // 无参 → 先拉列表（`ListSessions` → `SessionList` → 浮层）；有参 → 直接交给 app 侧 `sessions::resolve`。
         "resume" => {
             if args.is_empty() {
                 Action::Request(Request::ListSessions)
@@ -399,18 +316,11 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
             }
         }
         "compact" => Action::Request(Request::Compact),
-        // `/loop [now] <间隔> <提示词>` 设定时循环，`/loop off` 清掉，无参/非法间隔只本地提示。
-        //
-        // **单条语义**：一个 session 一个循环，再敲一次即覆盖（不叠加、不报错）。
-        // 间隔下限 10s（再低就是在烧钱）、上限 24h；没有上限配置就只有这两道钳。
+        // `/loop [now] <间隔> <提示词>`；**单条语义**（再敲即覆盖），间隔钳在 `[10s, 24h]`。
         "loop" => parse_loop(&args),
-        // `/goal [目标] | clear`。目标原文**从原始输入切出**（`text` 在 `/` 之后即命令名，
-        // 故 `1 + name.len()` 是参数起点）：`args` 那条路经 `split_whitespace` 重拼，
-        // 会把内部的连续空白折叠成一个空格。目标是用户原话、会原样送达模型，
-        // 故只裁首尾空白、不重排内部。
+        // `/goal [目标] | clear`：目标原文**从原始输入切出**（`args` 经 `split_whitespace` 重拼会折叠内部空白，而目标是用户原话）。
         "goal" => parse_goal(text[1 + name.len()..].trim()),
-        // 无参 → `None`：**默认落点由 app 侧按会话文件决定**（设计 §6「会话文件
-        // 在 app 侧」）。TUI 不替 app 猜一个相对 cwd 的路径（那样会静默覆盖同名文件）。
+        // 无参 → `None`：**默认落点由 app 侧决定**（TUI 不替 app 猜一个相对 cwd 的路径）。
         "export" => Action::Request(Request::Export {
             path: if args.is_empty() {
                 None
@@ -422,29 +332,7 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
     }
 }
 
-/// 内置表**未命中**时的兜底：首 token 命中一条 skill ⇒ 原文直发；否则既有未知命令提示。///
-/// `command` 是**目录名**（= `/` 后要敲的那个词），与内置命令名同处一个命名空间。
-/// 精确相等才命中（`/git-status` 不会因为存在 skill `git` 而误命中）。
-///
-/// **不判 `user_invocable`**：`CodingView.skills` 是**已过滤的快照** —— 准入
-/// （`user-invocable: false` 的条目只给模型、不给用户敲）发生在 **app 侧
-/// `view::build_view`**，不可被用户调用的 skill 根本不会进这份快照。TUI 侧只
-/// 消费已过滤的结果，`SkillEntry` 也刻意不携带 `user_invocable`（数据/显示分离，
-/// UI 不做准入决策）。
-/// `/loop` 的解析：`[now] <间隔> <提示词>` 设一个，`off` 清掉。
-///
-/// `now` 是**首个位置参数的关键词**（与 `off` 同形，大小写敏感、精确匹配）：
-/// 登记后立刻起第一个回合，用于当场看提示词的执行效果。缺省形态**只登记**——
-/// 「设完就走」的人不必为一个自己看不到的回合等两回。
-///
-/// **单条语义**：一个 session 只能有一个循环，再敲一次即**覆盖** ——
-/// 不叠加、不报错。多条排序要额外设计「同时到点怎么办」，而那三件事本来就
-/// 能写进同一条提示词让模型每轮自己判断。
-///
-/// 间隔格式 `<数字><单位>`，单位 ∈ `s` / `m` / `h`。钳在 `[10s, 24h]`：
-/// 再短就是每几秒一个回合地烧钱，再长就跟「盯着点」的本意无关了。
-/// 非法输入一律本地提示（`LocalAction::Hint`）、**不发 `Request`** ——
-/// 不改变任何状态，用户改完重敲即可。
+/// `/loop` 的解析：`[now] <间隔> <提示词>` 设一个，`off` 清掉；`now` 是**首个位置参数的关键词**（精确匹配，登记后立刻起一回合）；非法输入一律本地提示、**不发 `Request`**。
 fn parse_loop(args: &[&str]) -> Action {
     match args.first().copied() {
         None => Action::Local(LocalAction::Hint(LOOP_USAGE.to_string())),
@@ -477,15 +365,7 @@ fn parse_loop(args: &[&str]) -> Action {
     }
 }
 
-/// `/goal` 的解析：空 ⇒ 本地查状态，`clear` ⇒ 作废，其余 ⇒ 设目标。
-///
-/// **目标原文逐字保留**：不折大小写、不重排内部空白（只裁首尾，调用点已做）。
-/// 它是用户原话，会被注入块在下个回合边界原样交给模型 —— 在这里做任何「规整」
-/// 都会让模型看到与用户敲的不一样的一句话。
-///
-/// `clear` 精确匹配（大小写敏感）：目标本身可能就以 `clear` 开头（`/goal clear 掉旧缓存`
-/// 是一句合法的目标），若做前缀/大小写模糊匹配，这句目标就再也设不进去了。
-/// 要作废就只能敲光秃秃的 `clear` —— 这是**唯一**的歧义消解办法。
+/// `/goal` 的解析：空 ⇒ 查状态，`clear` ⇒ 作废，其余 ⇒ 设目标；**目标原文逐字保留**（不折大小写、不重排空白），`clear` **精确匹配**（目标本身可能以它开头）。
 fn parse_goal(args: &str) -> Action {
     if args.is_empty() {
         return Action::Local(LocalAction::GoalStatus);
@@ -505,16 +385,7 @@ const LOOP_MAX_SECS: u64 = 24 * 60 * 60;
 const LOOP_USAGE: &str = "用法：/loop [now] <间隔> <提示词>\n  间隔如 30s / 5m / 2h（限 10s – 24h）\n  \
      now：登记后立刻跑一次\n  /loop off 停止";
 
-/// `5m` / `90s` / `2h` → 秒。越界或格式非法 → `None`。
-///
-/// 只收单个 `<数字><单位>`：`1h30m` 这种复合写法不支持 —— 它要额外的解析与
-/// 进位规则，而幂数场景（盯 CI、等构建）用单一单位就够。
-///
-/// **按字符切、不按字节切**：`spec.len()` 是字节长度，`split_at(len - 1)` 要求
-/// 落在 UTF-8 字符边界上。中文单位（`5秒`、`5分`）末字符占 3 字节 ⇒ 字节下标
-/// 落在字符内部 ⇒ `split_at` **panic**。而这条路径的契约是「非法输入只本地
-/// 提示、不改变任何状态」，panic 会让整个 TUI 进程退出（`install_panic_hook`
-/// 有意不做 `catch_unwind`）⇒ 用户丢全部会话现场。
+/// `5m` / `90s` / `2h` → 秒（只收单个 `<数字><单位>`）；越界或非法 → `None`，**按字符切、不按字节切**（中文单位末字符占 3 字节，`split_at(len - 1)` 会 panic）。
 fn parse_interval_secs(spec: &str) -> Option<u64> {
     // `char_indices` 取最后**一个字符**的起点，而不是「长度减一」。
     let (unit_at, unit) = spec.char_indices().next_back()?;
@@ -531,6 +402,7 @@ fn parse_interval_secs(spec: &str) -> Option<u64> {
         .then_some(secs)
 }
 
+/// 内置表**未命中**时的兜底：首 token 精确命中一条 skill（`command` 是目录名）⇒ 原文直发，否则未知命令提示（不判 `user_invocable`，准入在 app 侧）。
 fn skill_fallback(text: &str, name: &str, skills: &[SkillEntry]) -> Action {
     if skills.iter().any(|s| s.command == name) {
         return Action::Request(Request::Prompt(prompt_message(text)));
@@ -551,8 +423,7 @@ pub fn unknown_hint(input: &str) -> String {
     format!("未知命令：{input}\n{}", help_text())
 }
 
-/// `/help` 的正文 —— 与补全浮层同源（同一张 [`all_commands`]）。**不含 skill**：
-/// 薄包装 [`help_text_with_skills`]`(&[])`。
+/// `/help` 的正文 —— 与补全浮层同源（同一张 [`all_commands`]）；**不含 skill**。
 pub fn help_text() -> String {
     let mut out = String::from("可用命令：\n");
     for spec in all_commands() {
@@ -565,11 +436,7 @@ pub fn help_text() -> String {
     out.trim_end().to_string()
 }
 
-/// 一个键位条目 —— `/keybind` 与 `/help` 的键位段**共用这一份**。
-///
-/// 结构化而不是一段字符串：两个出口（`/keybind` 详表、`/help` 摘要）需要的是同一批
-/// 事实的**不同排布**，写两遍必然漂移（上一轮就出现过 `/help` 列 `End` 为「跳到最新
-/// 消息」而实现已改成输入行尾的偏差）。
+/// 一个键位条目 —— `/keybind` 与 `/help` 的键位段**共用这一份**（结构化而非字符串，两个出口需要同一批事实的不同排布）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyBinding {
     /// 键的组合，如 `"Ctrl+Shift+A"`；多个写法用 `" / "` 分隔。
@@ -579,9 +446,6 @@ pub struct KeyBinding {
     /// 分组（决定 `/keybind` 里的分段与小标题）。
     pub group: KeyGroup,
     /// `true` = 已经**不在**当前实现里，列出只为解释历史习惯（`/keybind` 里标 `（未绑定）`）。
-    ///
-    /// 目前无条目使用：它存在的理由是**别把「终端做不到」写成「不支持」**——
-    /// 列在这里的键是「本仓刻意不绑」的（如 `⌘` 组合），需要一句原因。
     pub note: Option<&'static str>,
 }
 
@@ -622,13 +486,7 @@ impl KeyGroup {
     }
 }
 
-/// 键位表 —— **`/keybind` 与 `/help` 的唯一真源**。
-///
-/// 条目顺序即 `/keybind` 的显示顺序（组内）。`/help` 只取其中高频的一段（见
-/// [`KEY_HELP_BRIEF`]），避免把 `/help` 撑成第二份完整手册。
-///
-/// **不列 `⌘` 组合**：macOS 终端自己消费 `⌘`，字节到不了应用（见 `events.rs`
-/// 模块头）。**不列 `⌥+↓`**：Terminal.app 发 `ESC[B`，与普通 `↓` 同形。
+/// 键位表 —— **`/keybind` 与 `/help` 的唯一真源**（条目顺序即显示顺序）；不列 `⌘` 组合（终端自己消费）与 `⌥+↓`（发 `ESC[B`，与普通 `↓` 同形）。
 static KEYBINDINGS: [KeyBinding; 23] = [
     KeyBinding {
         keys: "← / →",
@@ -776,10 +634,6 @@ pub fn all_keybindings() -> &'static [KeyBinding] {
 }
 
 /// `/keybind` 的正文：按 [`KeyGroup::ALL`] 分段，逐条列键与行为（含注意事项）。
-///
-/// **为什么不只是 `/help` 的那一段**：`/help` 是命令索引，塞二十条键位会把真正要
-/// 找的命令挤到屏幕外；而键位是「试不出来就等于没有」的那类信息，需要一个能整屏
-/// 读完、且**与实现同源**的出口。
 pub fn keybind_text() -> String {
     let mut out = String::from("键位：\n");
     for group in KeyGroup::ALL {
@@ -793,9 +647,7 @@ pub fn keybind_text() -> String {
         out.push('\n');
         out.push_str(group.label());
         out.push('\n');
-        // 键列按**本组最长键**对齐：不对齐时中英混排的 `—` 会跳来跳去，扫读成本高。
-        // 宽度用**显示列**（CJK 占 2 列）而不是 char 数 —— 否则 `滚轮 / 触控板` 这类
-        // 条目会多缩两格（`draw::display_width` 是同一口径，纯计算、不碰终端）。
+        // 键列按**本组最长键**对齐，宽度用**显示列**（CJK 占 2 列）而非 char 数。
         let pad = items
             .iter()
             .map(|b| crate::draw::display_width(b.keys))
@@ -810,8 +662,7 @@ pub fn keybind_text() -> String {
             out.push_str("  — ");
             out.push_str(b.action);
             out.push('\n');
-            // 注意事项**单独续行**：塞在行为说明后面会变成两层括号
-            // （「…清空）（部分终端…）」），读起来像两个都不重要。
+            // 注意事项**单独续行**（塞在行为说明后面会变成两层嵌套括号）。
             if let Some(note) = b.note {
                 out.push_str("  ");
                 for _ in 2..pad + 4 {
@@ -829,10 +680,7 @@ pub fn keybind_text() -> String {
     out.trim_end().to_string()
 }
 
-/// `/help` 里那段**高频摘要**（完整表走 `/keybind`）。
-///
-/// 取的是「不知道就卡住」的那几条：滚动的三个入口、输入的行首行尾、提交/换行、
-/// 全选与复制、取消与退出。完整键位与终端限制见 [`keybind_text`]。
+/// `/help` 里那段**高频摘要**（完整表走 `/keybind`），只取「不知道就卡住」的那几条。
 const KEY_HELP_BRIEF: &str = "键位（完整表：/keybind）：
   ↑ ↓                输入框内先按视觉行移光标；到首/末行才取历史 / 滚动对话
   PageUp / PageDown  翻页；Ctrl+↑ / Ctrl+Home 最早，Ctrl+↓ / Ctrl+End 最新
@@ -847,12 +695,7 @@ const KEY_HELP_BRIEF: &str = "键位（完整表：/keybind）：
   Ctrl+Z             退回后台（fg 回前台）
   Tab                补全浮层";
 
-/// `/help` 的正文（**含 skill 段**）—— 内置命令表之后追加一段 skill 名清单。
-///
-/// **只列 `/<command>`，不列 description**（也不列 `label`）：真实语料的 description
-/// 是 CJK 密集的长句（实测 56 条合计 ~18 KB），列进 `/help` 会把命令索引变成正文
-/// 倾倒。补全浮层（[`crate::completion`]）是**另一个面** —— 那里列 description 是
-/// 为了帮用户挑，而这里只需要「有哪些」。
+/// `/help` 的正文（**含 skill 段**）：**只列 `/<command>`，不列 description**（真实语料的长句会把命令索引变成正文倾倒）。
 pub fn help_text_with_skills(skills: &[SkillEntry]) -> String {
     let mut out = help_text();
     if skills.is_empty() {
@@ -871,10 +714,7 @@ pub fn help_text_with_skills(skills: &[SkillEntry]) -> String {
     out.trim_end().to_string()
 }
 
-/// `/help <command>` 的正文：**只**渲染该命令那一行（`name / arg_hint / description`）。
-///
-/// 未知命令名 → 本地提示 + 完整命令表（与 [`unknown_hint`] 同构），
-/// 而不是「安静地打一整张表装作什么都没发生」。
+/// `/help <command>` 的正文：**只**渲染该命令那一行；未知命令名 → 本地提示 + 完整命令表。
 pub fn command_help_text(name: &str) -> String {
     match all_commands().iter().find(|spec| spec.name == name) {
         Some(spec) => spec_line(spec),
@@ -882,16 +722,7 @@ pub fn command_help_text(name: &str) -> String {
     }
 }
 
-/// 命令表里一行的渲染：`/model [model_name]  — 切换模型`。
-///
-/// 补全浮层与 `/help` **共用**本函数 —— 两处措辞不会漂移。
-/// 命令清单的**多行排版**：`/name <hint>   描述`，按显示宽度对齐（CJK = 2 列）。
-///
-/// 为什么这里自己排而不直接用 [`spec_line`]：`spec_line` 用 `—` 分隔，那是给
-/// TUI 内的浮层看的；`--help` 是等宽终端里的纯文本，列对齐比分隔符易读。
-///
-/// 宽度口径与渲染层共用（借 `draw::display_width`）—— 自己数 `chars().count()`
-/// 会把 `<间隔>` 算成 4 列而不是 6 列，中文 `描述` 再各差一倍，整表立刻错位。
+/// 命令清单的**多行排版**：`/name <hint>   描述`，按显示宽度对齐（CJK = 2 列，不用 [`spec_line`] 的 `—` 分隔，等宽文本列对齐更易读）。
 pub fn command_list_text() -> String {
     let mut rows: Vec<(String, &str)> = all_commands()
         .iter()
@@ -904,10 +735,7 @@ pub fn command_list_text() -> String {
             (head, spec.description)
         })
         .collect();
-    // 对齐列**封顶**：`/effort` 的枚举式提示有 55 列，按它对齐会把其余 17 行的描述
-    // 推到 57 列外 —— 表看着是齐的，读起来却是「逐行找描述」。28 列容得下常规
-    // 提示（最宽的是 `/loop [now] <间隔> <提示词> | off`，33 列），超长的那两行让
-    // 描述直接跟在两格之后。
+    // 对齐列**封顶** 28 列：`/effort` 的枚举式提示有 55 列，按它对齐会把其余行的描述推到 57 列外。
     const ALIGN_CAP: usize = 28;
     let width = rows
         .iter()
@@ -939,12 +767,7 @@ pub fn spec_line(spec: &CommandSpec) -> String {
     line
 }
 
-/// context window 的缩写：`200k` / `1M` / `262k`。
-///
-/// 与 [`crate::format::format_tokens`] 的区别：窗口是**容量上限**，整千/整百万时
-/// 不带小数（`200k` 而非 `200.0k`）；非整千向下取整到 k（`262_144` ⇒ `262k`），
-/// 非整百万保留一位小数（`1_048_576` ⇒ `1.0M`）。取整而非四舍五入保证边界稳定
-/// —— `999_999` 不会进位成 `1000k`。
+/// context window 的缩写：`200k` / `1M` / `262k`；整千/整百万不带小数，**向下取整不越级**（`999_999` 不会进位成 `1000k`）。
 fn format_context_window(n: usize) -> String {
     if n >= 1_000_000 {
         if n.is_multiple_of(1_000_000) {
@@ -969,8 +792,7 @@ pub fn status_text(view: &CodingView) -> String {
         crate::format::format_tokens_or_dash(view.total_input_tokens),
         crate::format::format_tokens_or_dash(view.total_output_tokens),
     );
-    // 缓存行：三态分开报 —— 无读数写明「provider 未上报」，
-    // 有读数但算不出百分比（全零分母）给 `-`，其余给整数百分比。
+    // 缓存行：三态分开报（未上报 / 算不出百分比 / 整数百分比）。
     let cache = match view.cache_tokens {
         None => "- (provider 未上报)".to_string(),
         Some((hit, miss)) => match view.cache_hit_pct {
@@ -993,8 +815,7 @@ pub fn status_text(view: &CodingView) -> String {
     } else {
         view.tools.join(", ")
     };
-    // skill 条数；被整表字节预算收起的条数一并显示（R3：模型看不到的那部分，
-    // 用户要在 `/status` 看得见）。
+    // skill 条数；被整表字节预算收起的条数一并显示（模型看不到的那部分用户要看得见）。
     let skills = if view.skills.is_empty() {
         dash()
     } else if view.skills_omitted == 0 {
@@ -1002,9 +823,7 @@ pub fn status_text(view: &CodingView) -> String {
     } else {
         format!("{} ({} omitted)", view.skills.len(), view.skills_omitted)
     };
-    // context 行：只有 declared 与 effective **都存在且不等**时才并列显示
-    // （effective 在前，declared 在后）并标 `(capped)`；相等或 declared 缺失
-    // 保持单值原样 —— 这是既有快照的逐字节契约。
+    // context 行：declared 与 effective **都存在且不等**时才并列并标 `(capped)`，否则保持单值。
     let ctx = match (view.context_window, view.context_window_declared) {
         (Some(effective), Some(declared)) if effective != declared => format!(
             "{} / {} (capped)",
@@ -1038,8 +857,7 @@ pub fn status_text(view: &CodingView) -> String {
     .chain([
         format!("turns      {}", view.turn_count),
         format!("messages   {}", view.message_count),
-        // **两个时长口径**：`duration` = 存活（进程起止），`executed` = 执行（Σ 回合实际占用）。
-        // 二者之差是「用户不在时 TUI 空等输入」的时长 —— **不是缺陷，是事实** ⇒ 分开报。
+        // **两个时长口径**：`duration` = 存活、`executed` = Σ 回合实际占用；二者之差是用户不在时空等输入的时长。
         format!("duration   {}", view.session_duration_str()),
         format!("executed   {}", view.executed_duration_str()),
         format!("logged in  {logged_in}"),
@@ -1061,11 +879,7 @@ pub fn status_text(view: &CodingView) -> String {
     .join("\n")
 }
 
-/// `/goal` 的正文（数据全部来自 [`CodingView`]）。
-///
-/// **不截断目标原文**：状态行的 `[goal]` 段是窄显示（只需认得出是哪件事），
-/// 而这里用户是主动来查详情 —— 截断会让他看不到自己写的确切措辞，
-/// 也就无法判断模型接手的是不是本意。
+/// `/goal` 的正文（数据全部来自 [`CodingView`]）；**不截断目标原文**（用户是主动来查确切措辞的）。
 pub fn goal_status_text(view: &CodingView) -> String {
     const USAGE: &str = "用法：/goal <目标> 设定，/goal clear 作废";
     match &view.goal {
@@ -1080,13 +894,7 @@ pub fn goal_status_text(view: &CodingView) -> String {
     }
 }
 
-/// `/copy` 的正文：最后一条非空 assistant 文本。
-///
-/// 返回 `None` = 没有可复制的回复。
-///
-/// **文本去往终端剪贴板**（OSC 52，由 `run.rs` 发序列），同时本机若装了
-/// `wl-copy` / `xclip` / `xsel` 也一并写 —— 用户既可以自己拖选（松手即复制），
-/// 也可以直接用 `/copy` 一步到位。
+/// `/copy` 的正文：最后一条非空 assistant 文本；`None` = 没有可复制的回复（与终端剪贴板的写入由 `run.rs` 发 OSC 52）。
 pub fn copy_text(app: &App) -> Option<&str> {
     app.transcript.iter().rev().find_map(|line| match line {
         TranscriptLine::Assistant(s) if !s.trim().is_empty() => Some(s.as_str()),
@@ -1098,11 +906,9 @@ pub fn copy_text(app: &App) -> Option<&str> {
 pub fn apply_local(app: &mut App, action: LocalAction) {
     let text = match action {
         LocalAction::Help(target) => match target {
-            // 全表用**带 skill 段**的版本：skill 是 `/` 命名空间的一部分，
-            // `/` 浮层里看得见、`/help` 里也必须看得见。
+            // 全表用**带 skill 段**的版本：skill 是 `/` 命名空间的一部分。
             None => help_text_with_skills(&app.view.skills),
-            // `/help <name>` 只认内置命令（skill 的详情在它的 SKILL.md 里，
-            // `/help` 不替它做正文倾倒 —— 见 [`help_text_with_skills`]）。
+            // `/help <name>` 只认内置命令（skill 的详情在它的 SKILL.md 里）。
             Some(name) => command_help_text(&name),
         },
         LocalAction::Status => status_text(&app.view),
@@ -1128,18 +934,14 @@ pub fn apply_local(app: &mut App, action: LocalAction) {
                 if app.thinking_visible { "on" } else { "off" }
             )
         }
-        // 侧栏开关**只有一份真值**（`App.panel_visible`）：`view.panel` 是数据，
-        // 不随开关变化，也不回读它。
+        // 侧栏开关**只有一份真值**（`App.panel_visible`）：`view.panel` 是数据，不随开关变化。
         LocalAction::Panel(explicit) => {
             app.panel_visible = explicit.unwrap_or(!app.panel_visible);
-            // 侧栏开合改变 Chat 宽度 ⇒ 全局重折行 ⇒ 视觉行号空间整体作废。
-            // 残留锚点会高亮到无关文字，故必须清。
+            // 侧栏开合改变 Chat 宽度 ⇒ 视觉行号空间整体作废，残留锚点必须清。
             app.selection.clear();
             format!("panel: {}", if app.panel_visible { "on" } else { "off" })
         }
-        // **只读视图**：档位的真值归 app 侧（`/effort <level>` 发请求后由下一份
-        // 快照推回来），这里不写 `app.view.effort` —— 否则 UI 会先于 app 显示
-        // 一个尚未落盘的状态。
+        // **只读视图**：档位真值归 app 侧，这里不写 `app.view.effort`（否则 UI 会先于 app 显示未落盘状态）。
         LocalAction::Effort => format!(
             "effort: {}（{EFFORT_USAGE}）",
             app.view
@@ -1147,12 +949,9 @@ pub fn apply_local(app: &mut App, action: LocalAction) {
                 .map(|level| level.to_string())
                 .unwrap_or_else(|| EFFORT_DEFAULT_TOKEN.to_string())
         ),
-        // **只读视图**：目标的真值在 app 侧（`/goal <目标>` 发请求后由下一份快照
-        // 推回来），这里不写 `app.view.goal`。
+        // **只读视图**：目标的真值在 app 侧（`/goal <目标>` 发请求后由下一份快照推回来）。
         LocalAction::GoalStatus => goal_status_text(&app.view),
-        // 主题**只有一份真值**（`App.theme`）—— 与 `/effort` 的「只读视图」不同：
-        // 主题是纯 UI 状态，本地改完就是最终值，app 侧只是持久化镜像。落盘由
-        // `events.rs` 单向同步（本函数只拿 `&mut App`，不做 IO）。
+        // 主题**只有一份真值**（`App.theme`，纯 UI 状态）：本地改完即最终值，落盘由 `events.rs` 单向同步。
         LocalAction::Theme(kind) => {
             app.set_theme(kind);
             format!("theme: {}", kind.name())
@@ -1173,8 +972,7 @@ mod tests {
         App::new(CodingView::for_test())
     }
 
-    /// 设计 §6 的表 —— 逐条穷举。**这是本模块的主断言**：
-    /// 任何一条命令的映射被改动，这里必须同步改（否则红）。
+    /// 表里每条命令的映射逐条穷举（改任何一条命令的去向，这里必须同步改）。
     #[test]
     fn test_every_command_maps_to_the_designed_action() {
         use LocalAction as L;
@@ -1262,20 +1060,7 @@ mod tests {
         }
     }
 
-    /// 命令表**自身**的完整性：表里每一条 `Request` 都真的能被产出来。
-    ///
-    /// 两条来源都算：`parse` 直发的，以及模态浮层经 `resolve_prompt` 拿到的
-    /// （`/login` → `Login`、`/model` 无参 → `SetModel`，这里用 `FakePrompter`
-    /// 实跑一遍，而不是「假设它应该产出什么」）。
-    ///
-    /// **别指望本测试拦住「`Request` 新增变体但忘了加命令」** —— 它只逐个
-    /// `matches!` 已知变体，新增变体不会让它变红。真正与 `Request`
-    /// 对齐的闭环在 app 侧：app 循环对 `Request` 的穷尽 `match` 是**编译错误**，
-    /// 漏实现编不过。本测试只保证这张表本身完整（每条命令都真能产出请求，
-    /// 而不是解析成 `None` / `Hint` 被悄悄吞掉）。
-    ///
-    /// 变异：删掉 `parse_with_skills` 的 `clear` 分支 ⇒ `/clear` 落进未知命令的
-    /// `Hint`，下面的 `缺 ClearSession` 断言变红。
+    /// 命令表**自身**的完整性：表里每一条 `Request` 都真的能被产出来（含模态浮层经 `resolve_prompt` 的两条）；新增 `Request` 变体不会让它变红（那条闭环在 app 侧穷尽 `match`）。
     #[test]
     fn test_command_table_covers_every_request_variant() {
         let mut produced: Vec<Request> = [
@@ -1300,9 +1085,7 @@ mod tests {
         .collect();
 
         let view = CodingView::for_test();
-        // `/model` 浮层的答案必须是**显示串**（`Prompter::select` 的契约：回传候选里的一项）。
-        // 从视图派生而非写死 —— 本用例的题目是「每条命令都能产出请求」，
-        // 不该与标签格式耦合（格式另有 `ModelEntry::label` 的专门用例）。
+        // `/model` 浮层的答案必须是**显示串**（`Prompter::select` 回传候选里的一项）；从视图派生而非写死，避免与标签格式耦合。
         let model_choice = crate::view::ModelEntry::label(&view.available_models[0]);
         let fake = crate::prompter::FakePrompter::with_answers(vec![
             Ok("deepseek".to_string()),
@@ -1316,8 +1099,7 @@ mod tests {
                         .unwrap_or_else(|e| panic!("`{input}` 应能产出 Request：{e}"))
                     {
                         crate::prompter::PromptOutcome::Request(r) => r,
-                        // 回填型命令（`/skills`）不在这份输入清单里；真加进来就说明
-                        // 这条断言该改成「回填」而非「产出 Request」。
+                        // 回填型命令（`/skills`）不在这份输入清单里：真加进来就说明该改成断言「回填」。
                         other => panic!("`{input}` 应产出 Request，得到 {other:?}"),
                     },
                 ),
@@ -1357,14 +1139,7 @@ mod tests {
         assert!(has(|r| matches!(r, Request::Export { .. })), "缺 Export");
     }
 
-    /// `all_commands()` 恰好 20 条（= `COMMANDS` 的声明长度）。
-    ///
-    /// 长度写死是有意的：**表变长就是行为变更**，要在一个地方被看见（`--help`
-    /// 命令段、补全浮层、`/help` 全表三者同时变宽）。只断言「不为空」会让
-    /// 「新加了条目」与「老条目被误删」都静默通过。
-    ///
-    /// 变异：`COMMANDS` 的声明长度与实际条目数不一致（如声明 19、实写 18）⇒
-    /// 根本编不过；把一条条目注释掉而改声明长度 ⇒ 本用例变红。
+    /// `all_commands()` 恰好 20 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
     #[test]
     fn all_commands_len_is_20() {
         assert_eq!(
@@ -1374,15 +1149,7 @@ mod tests {
         );
     }
 
-    /// `/goal <目标>` ⇒ `SetGoal { text: Some(原话) }`。
-    ///
-    /// **目标原文逐字保留**：内部连续空白也不折（从原始输入切片，不经
-    /// `split_whitespace` 重拼），首尾空白由既有的 `trim` 惯例裁掉。
-    ///
-    /// 变异：把 `parse_goal` 改成对 `arg()` 的结果再 `trim` / `replace("  ", " ")`
-    /// ⇒ 含双空格的断言变红；把 `Some(args.to_string())` 写成 `Some(args.trim().
-    /// to_string())` 则本用例仍绿（首尾裁切属预期），但 `text: None` 一侧的
-    /// [`parse_goal_clear`] 不受影响。
+    /// `/goal <目标>` ⇒ `SetGoal { text: Some(原话) }`，**内部连续空白也不折**（从原始输入切片，不经 `split_whitespace` 重拼）。
     #[test]
     fn parse_goal_with_text() {
         assert_eq!(
@@ -1417,9 +1184,6 @@ mod tests {
     }
 
     /// `/goal clear` ⇒ `SetGoal { text: None }`（作废，不是「设了个空目标」）。
-    ///
-    /// 变异：把 `parse_goal` 的 `clear` 分支删掉 ⇒ 本用例变红，且该输入会落成
-    /// `text: Some("clear")` ——目标成了一句话 `clear`，旧目标永远清不掉。
     #[test]
     fn parse_goal_clear() {
         assert_eq!(
@@ -1437,9 +1201,6 @@ mod tests {
     }
 
     /// 无参 `/goal` ⇒ `Local(GoalStatus)`（**不发请求**：真值只在 app 侧）。
-    ///
-    /// 变异：把空分支改成 `SetGoal { text: None }` ⇒ 无参 `/goal` 会静默作废目标，
-    /// 本用例与 [`test_every_command_maps_to_the_designed_action`] 同时变红。
     #[test]
     fn parse_goal_bare() {
         assert_eq!(parse("/goal"), Action::Local(LocalAction::GoalStatus));
@@ -1447,13 +1208,7 @@ mod tests {
         assert_eq!(parse("/goal    "), Action::Local(LocalAction::GoalStatus));
     }
 
-    /// `goal_status_text` 的两态：无目标 ⇒ 说「没有」+ 用法；有目标 ⇒ 原文 +
-    /// `已用 n/cap 回合` + 两条出路（Esc 保留 / `/goal clear` 作废）。
-    ///
-    /// **原文不截断**：长目标逐字出现（状态行才做窄显示）。
-    ///
-    /// 变异：把 `None` 分支也渲染成「目标：…」⇒ 第一条断言变红；把 `Some` 分支的
-    /// `goal.text` 换成 `format!("{}…", &goal.text[..8])`（截断）⇒ 末尾的长原文断言变红。
+    /// `goal_status_text` 的两态：无目标 ⇒ 说「没有」+ 用法；有目标 ⇒ 原文 + `已用 n/cap 回合` + 两条出路（**原文不截断**）。
     #[test]
     fn goal_status_text_two_states() {
         // ① 无目标。
@@ -1514,8 +1269,6 @@ mod tests {
     }
 
     /// `!` 开头 ⇒ 本机 shell 直执行，首尾空白裁掉。
-    ///
-    /// 变异：删掉 `parse_with_skills` 里的 `!` 分支 ⇒ 本用例变红。
     #[test]
     fn parse_bang_shell_command() {
         assert_eq!(
@@ -1534,8 +1287,6 @@ mod tests {
     }
 
     /// `!` 后为空（或只剩空白）⇒ 本地提示，**不发空命令**。
-    ///
-    /// 变异：把空判定改成直接发 `RunShell` ⇒ 本用例变红。
     #[test]
     fn parse_bang_empty_is_hint() {
         for input in ["!", "!   "] {
@@ -1550,9 +1301,6 @@ mod tests {
     }
 
     /// 命令行内部空白原样保留（引号、连续多空格、`\t`、换行都不改写，交给 shell）。
-    ///
-    /// 变异：把 `rest.trim()` 改成 `split_whitespace().collect::<Vec<_>>().join(" ")`
-    /// ⇒ 后两条断言变红（前一条只有单空格，拼回去与原文相同，钉不住这个变异）。
     #[test]
     fn parse_bang_preserves_inner_spaces() {
         assert_eq!(
@@ -1587,12 +1335,7 @@ mod tests {
         }
     }
 
-    /// `/effort` 的四种形态：无参本地显示、合法档位直发、`default` 清除、
-    /// 非法值本地提示。
-    ///
-    /// 变异：删掉 `default` 分支 ⇒ `/effort default` 落进 `parse::<EffortLevel>`
-    /// 的 `Err` 分支变成 `Hint` ⇒ 本测试与
-    /// [`test_every_command_maps_to_the_designed_action`] 同时变红。
+    /// `/effort` 的四种形态：无参本地显示、合法档位直发、`default` 清除、非法值本地提示。
     #[test]
     fn test_effort_parse_forms() {
         assert_eq!(parse("/effort"), Action::Local(LocalAction::Effort));
@@ -1614,8 +1357,7 @@ mod tests {
             Action::Request(Request::SetEffort { effort: None }),
             "default = 清除设置，不是第八个枚举值"
         );
-        // `default` 令牌同样大小写不敏感（`eq_ignore_ascii_case` 分支）。
-        // 变异：把该比较改成 `==` ⇒ 这两条变红（落进 `parse::<EffortLevel>` 的 `Err`）。
+        // `default` 令牌同样大小写不敏感。
         for input in ["/effort DEFAULT", "/effort Default"] {
             assert_eq!(
                 parse(input),
@@ -1644,11 +1386,7 @@ mod tests {
         }
     }
 
-    /// `/theme` 的三种形态：无参开浮层、合法名（大小写不敏感 / `_` 归一化）落成
-    /// 已解析的 [`ThemeKind`]、非法名只本地提示。
-    ///
-    /// 变异：把无参分支改成 `LocalAction::Hint`（不开浮层）⇒ 第一条断言变红；
-    /// 把 `arg().parse::<ThemeKind>()` 换成 `Ok(ThemeKind::default())` ⇒ 后两条变红。
+    /// `/theme` 的三种形态：无参开浮层、合法名（大小写不敏感 / `_` 归一化）落成已解析的 [`ThemeKind`]、非法名只本地提示。
     #[test]
     fn test_theme_parse_three_forms() {
         // 无参 = 浮层（要实时预览，故不进通用 `Prompt` 路径也不直发）。
@@ -1687,10 +1425,7 @@ mod tests {
         }
     }
 
-    /// `/theme <name>` 的本地应用：**调 `App::set_theme`**（不是只写一行文本），
-    /// 并把生效后的规范名写进 transcript。
-    ///
-    /// 变异：把臂里的 `app.set_theme(kind)` 删掉（只留文本）⇒ 第一条断言变红。
+    /// `/theme <name>` 的本地应用：**调 `App::set_theme`**（不是只写一行文本），并把生效后的规范名写进 transcript。
     #[test]
     fn test_apply_local_theme_sets_app_theme() {
         let mut a = app();
@@ -1706,10 +1441,6 @@ mod tests {
     }
 
     /// 无参 `/effort` 只读视图：恰好一条 System 行，档位 + 用法同处一行。
-    ///
-    /// 变异：把 `None` 的显示改回 `-` 或空串 ⇒ 本测试**不受影响**（它在 apply 前
-    /// 显式设了 `Some(High)`，不经过 `None` 分支），只有
-    /// [`test_apply_local_effort_shows_default_when_unset`] 变红。
     #[test]
     fn test_apply_local_effort_shows_current_level_and_usage() {
         let mut a = app();
@@ -1744,11 +1475,7 @@ mod tests {
         );
     }
 
-    /// `/status` 的缓存行：三态必须分开报 —— 无读数写「provider 未上报」，
-    /// 有读数给 `hit / miss（pct%）`，算不出百分比给 `-`。
-    ///
-    /// 变异：把 `None` 分支也拼成 `hit / miss`（或直接省略该行）⇒
-    /// 第一条断言变红 —— 用户会以为「没测到」就是「0 命中」。
+    /// `/status` 的缓存行：三态必须分开报 —— 无读数写「provider 未上报」，有读数给 `hit / miss（pct%）`，算不出百分比给 `-`（否则用户会以为「没测到」就是「0 命中」）。
     #[test]
     fn status_text_reports_cache_readings_and_unreported() {
         let line_of = |v: &CodingView, key: &str| {
@@ -1851,12 +1578,7 @@ mod tests {
         assert_eq!(line(&view), "effort: xhigh", "用规范拼写而非 Debug 名");
     }
 
-    /// A1 的用户可见面：`/status` 必须**同时**报两个时长口径。
-    ///
-    /// 只有一个「duration」行 ⇒ 用户会把「存活 15 小时」误读成「干了 15 小时」；
-    /// 实测确有会话执行 3.22 h / 存活 15.10 h 的形态 ⇒ 两个口径必须分开。
-    ///
-    /// 变异：删掉 `executed` 行 ⇒ 变红。
+    /// `/status` 必须**同时**报两个时长口径（只报一个会把「存活 15 小时」误读成「干了 15 小时」）。
     #[test]
     fn status_text_reports_both_duration_notions() {
         let mut view = CodingView::for_test();
@@ -1878,9 +1600,6 @@ mod tests {
     }
 
     /// 空白与大小写：`/model` 无参**必须**走浮层，绝不直发 SetModel。
-    ///
-    /// 变异：把无参分支改成 `Request::SetModel{..}` → 本测试与
-    /// [`test_every_command_maps_to_the_designed_action`] 同时变红。
     #[test]
     fn test_bare_model_never_sends_set_model_directly() {
         assert_eq!(parse("/model"), Action::Prompt(PromptKind::PickModel));
@@ -1923,9 +1642,6 @@ mod tests {
     }
 
     /// `/resume` 的三处同源：`all_commands()`（补全浮层的来源）、`/help` 正文、`parse`。
-    ///
-    /// 变异：把 `COMMANDS` 里的 `resume` 条目删掉（或把 `parse` 的 `resume` 分支去掉）
-    /// ⇒ 本测试的对应断言变红。
     #[test]
     fn test_resume_command_is_registered_and_parsed() {
         let spec = all_commands()
@@ -1979,10 +1695,7 @@ mod tests {
         assert!(text.starts_with("可用命令："), "{text}");
     }
 
-    /// `/help <command>` **只**给这一条 —— 其余命令名一律不得出现，否则等于又打
-    /// 了一遍全表，「针对性帮助」就是空话（`arg_hint: Some("[command]")` 是承诺）。
-    ///
-    /// 变异：把 `parse` 的 `"help"` 分支改回无条件 `Help(None)`（全表）→ 本测试变红。
+    /// `/help <command>` **只**给这一条 —— 其余命令名一律不得出现（`arg_hint: Some("[command]")` 是承诺）。
     #[test]
     fn test_help_with_command_shows_only_that_command() {
         assert_eq!(
@@ -2007,8 +1720,6 @@ mod tests {
     }
 
     /// `/help <未知命令>` → 明说未知 + 附可用命令表（不静默装无事发生）。
-    ///
-    /// 变异：把未知分支的 `help_text()` 去掉 → 本测试变红。
     #[test]
     fn test_help_with_unknown_command_hints_and_lists_commands() {
         let mut a = app();
@@ -2079,8 +1790,7 @@ mod tests {
         assert!(!a.thinking_visible, "显式 off");
     }
 
-    /// `/help` 必须列出**键位摘要**，并指向 `/keybind` —— 滚动键此前没有任何界面
-    /// 出口（用户只能试）。
+    /// `/help` 必须列出**键位摘要**，并指向 `/keybind`（否则滚动键没有任何界面出口）。
     #[test]
     fn test_help_text_contains_key_bindings() {
         let text = help_text();
@@ -2105,13 +1815,9 @@ mod tests {
         assert!(!text.contains('⌘'), "键位表不得列 ⌘ 组合（终端消费不到）");
     }
 
-    // -----------------------------------------------------------------------
-    // `/keybind`：完整键位表
-    // -----------------------------------------------------------------------
+    // ---- `/keybind`：完整键位表 ----
 
     /// `/keybind` 必须把**每一条**键位都渲染出来，且按组分段。
-    ///
-    /// 变异：把 `keybind_text` 的循环写成只取第一组 ⇒ 本用例红（缺组标题）。
     #[test]
     fn test_keybind_text_covers_every_binding_and_group() {
         let text = keybind_text();
@@ -2165,8 +1871,7 @@ mod tests {
         }
     }
 
-    /// `/keybind` 是本地动作：解析落在本地，`apply_local` 把表写进 transcript，
-    /// **不发请求**、不碰剪贴板。
+    /// `/keybind` 是本地动作：解析落在本地，`apply_local` 把表写进 transcript，**不发请求**、不碰剪贴板。
     #[test]
     fn test_keybind_is_local_and_writes_into_transcript() {
         let mut a = app();
@@ -2186,8 +1891,7 @@ mod tests {
         assert!(a.pending_clipboard.is_none(), "不得碰剪贴板");
     }
 
-    /// `Ctrl+C` 同时出现在「提交与退出」与「剪贴板」两组 —— 这是**有意的**：
-    /// 同一个键两种语义，用户必须能在两处都查到。用注释钉住，避免以后被当成重复删掉。
+    /// `Ctrl+C` 同时出现在「提交与退出」与「剪贴板」两组 —— 同一个键两种语义**都查得到**，别当重复删掉。
     #[test]
     fn test_ctrl_c_is_listed_in_both_groups_on_purpose() {
         let groups: Vec<KeyGroup> = all_keybindings()
@@ -2243,12 +1947,9 @@ mod tests {
         assert_eq!(copy_text(&a), None);
     }
 
-    // -----------------------------------------------------------------------
-    // `/copy` 走终端剪贴板（OSC 52）—— 不再依赖用户手动选中
-    // -----------------------------------------------------------------------
+    // ---- `/copy` 走终端剪贴板（OSC 52）—— 不再依赖用户手动选中 ----
 
-    /// 正文交给 `pending_clipboard`，由 `run.rs` 用 OSC 52 写进终端剪贴板，
-    /// 并提示已进剪贴板 —— 不把正文倾倒进 transcript。
+    /// 正文交给 `pending_clipboard`，由 `run.rs` 用 OSC 52 写进终端剪贴板（不把正文倾倒进 transcript）。
     #[test]
     fn test_copy_hands_text_to_clipboard_instead_of_manual_selection() {
         let mut a = app();
@@ -2299,9 +2000,7 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // skill 通路（`/skill-name`）—— TUI 只「认名」，零展开
-    // -----------------------------------------------------------------------
+    // ---- skill 通路（`/skill-name`）—— TUI 只「认名」，零展开 ----
 
     fn skill(command: &str, description: &str) -> SkillEntry {
         SkillEntry {
@@ -2312,8 +2011,6 @@ mod tests {
     }
 
     /// **内置命令 > skill** 是硬序：存在同名 skill 也不得改变内置命令的去向。
-    ///
-    /// 变异：把 skill 判定提到内置 `match` **之前** ⇒ 本测试变红。
     #[test]
     fn test_builtin_command_wins_over_same_named_skill() {
         let skills = [
@@ -2334,8 +2031,6 @@ mod tests {
     }
 
     /// 命中 skill ⇒ **原文（含参数）**直发 app，TUI 零展开。
-    ///
-    /// 变异：把 `text.to_string()` 换成只发 `/{name}`（丢掉参数）⇒ 本测试变红。
     #[test]
     fn test_skill_hit_forwards_original_text_with_args() {
         let skills = [skill("git-status", "看仓库状态")];
@@ -2352,8 +2047,6 @@ mod tests {
     }
 
     /// 命中判据是**首 token 精确相等**：存在 skill `git` 不代表 `/git-status` 可用。
-    ///
-    /// 变异：把 `s.command == name` 改成 `name.starts_with(&s.command)` ⇒ 本测试变红。
     #[test]
     fn test_skill_match_is_exact_not_prefix() {
         let skills = [skill("git", "前缀不算命中")];
@@ -2457,8 +2150,7 @@ mod tests {
         assert_eq!(help_text_with_skills(&[]), help_text());
     }
 
-    /// `/help` 的**生产路径**（`apply_local` → `Help(None)`）也带上 skill 段 ——
-    /// 否则 `/` 浮层里看得见、`/help` 里看不见（两处显示面不一致）。
+    /// `/help` 的**生产路径**（`apply_local` → `Help(None)`）也带上 skill 段（否则与 `/` 浮层两处显示面不一致）。
     #[test]
     fn test_apply_local_help_lists_skills_from_view() {
         let mut a = app(); // `for_test` 视图带 commit / review 两条 skill
@@ -2499,9 +2191,6 @@ mod tests {
     }
 
     /// context window 的缩写：整千/整百万不带小数，边界向下取整不越级。
-    ///
-    /// 变异：把 k 档改成 `{:.1}k` ⇒ `200k` / `262k` 断言变红；
-    /// 把整百万判断去掉 ⇒ `1M` 变 `1.0M`。
     #[test]
     fn format_context_window_abbreviates_stably() {
         assert_eq!(format_context_window(200_000), "200k");
@@ -2519,11 +2208,7 @@ mod tests {
         assert_eq!(format_context_window(999), "999", "<1000 原样");
     }
 
-    /// `/status` 的 context 行：declared ≠ effective 时并列两值并标 `(capped)`；
-    /// 相等或 declared 缺失时保持单值（逐字节沿用既有快照行为）。
-    ///
-    /// 变异：去掉 `(capped)` 分支 ⇒ 第一条断言变红；把相等/缺失也走并列分支
-    /// ⇒ 后两条断言变红。
+    /// `/status` 的 context 行：declared ≠ effective 时并列两值并标 `(capped)`；相等或 declared 缺失时保持单值。
     #[test]
     fn status_text_reports_capped_and_single_context_window() {
         let line = |v: &CodingView| {
@@ -2594,8 +2279,7 @@ mod tests {
         assert_eq!(parse_interval_secs("m"), None);
         // 负号不是数字 ⇒ 解析失败（而不是溢出成一个巨大的 u64）。
         assert_eq!(parse_interval_secs("-5m"), None);
-        // **多字节单位不得 panic**：`split_at(len-1)` 会切在字符内部。
-        // 这条路径的契约是「非法输入只提示」，崩溃会让整个 TUI 退出。
+        // **多字节单位不得 panic**：`split_at(len-1)` 会切在字符内部，而这条路径的契约是「非法输入只提示」。
         assert_eq!(parse_interval_secs("5秒"), None);
         assert_eq!(parse_interval_secs("5分"), None);
         assert_eq!(parse_interval_secs("分"), None);
@@ -2663,8 +2347,7 @@ mod tests {
             parse("/loop now 5m"),
             Action::Local(LocalAction::Hint(ref h)) if h == LOOP_USAGE
         ));
-        // 10. `now` 只是首个位置参数的关键词（与 `off` 同形）：大小写敏感、
-        //     在其它位置无特殊含义。
+        // 10. `now` 只是首个位置参数的关键词（与 `off` 同形）：大小写敏感、在其它位置无特殊含义。
         assert!(matches!(
             parse("/loop 5m now"),
             Action::Request(Request::Loop { run_now: false, .. })
@@ -2675,14 +2358,9 @@ mod tests {
         ));
     }
 
-    // -----------------------------------------------------------------------
-    // `/panel`：右侧栏开关
-    // -----------------------------------------------------------------------
+    // ---- `/panel`：右侧栏开关 ----
 
     /// `/panel` 的三分解析各就各位：无参 ⇒ `None`（翻转），`on` / `off` ⇒ 显式值。
-    ///
-    /// 防的回归：三分解析错位 —— 无参被解析成 `Some(true)`（用户按一下栏就永远
-    /// 打开、再也翻不回去），或显式值被解析成 `None`（`/panel on` 变成翻转）。
     #[test]
     fn panel_command_without_arg_toggles() {
         use LocalAction as L;
@@ -2700,9 +2378,6 @@ mod tests {
     }
 
     /// 非法取值只本地提示（正文含 `on|off`），且**不改** `panel_visible`。
-    ///
-    /// 防的回归：非法取值被静默当成 toggle —— `/panel xx` 手滑一次就翻转侧栏，
-    /// 而用户看到的唯一反馈是提示行，屏幕上却少了一半宽度。
     #[test]
     fn panel_command_with_invalid_arg_hints_and_does_not_toggle() {
         let action = parse("/panel xx");
@@ -2724,9 +2399,6 @@ mod tests {
     }
 
     /// `App::new` 默认隐藏；`None` 翻转、`Some(b)` 显式设定（含幂等）。
-    ///
-    /// 防的回归：toggle 语义写成「恒设 true」（第二下翻不回去）或「恒翻转而忽略
-    /// 显式值」（`/panel off` 在关闭态反而打开）。
     #[test]
     fn panel_apply_local_flips_and_sets_explicitly() {
         let mut a = app();
@@ -2745,10 +2417,7 @@ mod tests {
         assert!(!a.panel_visible, "显式 off");
     }
 
-    /// 侧栏开关**必须**清选区。
-    ///
-    /// 防的回归（关键）：侧栏开合改变 Chat 宽度 ⇒ 全局重折行 ⇒ 视觉行号空间整体
-    /// 作废。残留的锚点会按新行号高亮到**无关文字**上，而屏上看起来完全正常。
+    /// 侧栏开关**必须**清选区：开合改变 Chat 宽度 ⇒ 全局重折行 ⇒ 视觉行号空间作废，残留锚点会高亮到无关文字。
     #[test]
     fn panel_toggle_clears_selection() {
         let mut a = app();
@@ -2763,11 +2432,7 @@ mod tests {
         );
     }
 
-    /// 侧栏可见性是**纯 UI 本地状态**：`Outbound::View` 快照不得覆盖它。
-    ///
-    /// 这是设计不变量 —— `view.panel` 是**数据**（侧栏里画什么），不表达「栏是否
-    /// 可见」。防的回归：把初值改成从 `view` 读，或 `apply_outbound` 的 `View` 臂
-    /// 顺手同步一下 —— 那样用户每次收到快照，手动打开的栏就会被关回去。
+    /// 侧栏可见性是**纯 UI 本地状态**：`Outbound::View` 快照不得覆盖它（`view.panel` 是数据，不表达「栏是否可见」）。
     #[test]
     fn panel_visibility_is_not_overwritten_by_view_snapshots() {
         let mut a = app();
@@ -2775,8 +2440,7 @@ mod tests {
         apply_local(&mut a, LocalAction::Panel(Some(true)));
         assert!(a.panel_visible);
 
-        // 快照里带**非空** panel 数据：证明 View 臂本身确实被应用了，
-        // 只是它不该影响可见性。
+        // 快照里带**非空** panel 数据：证明 View 臂确实被应用了，只是它不该影响可见性。
         let with_todos = || {
             let mut snapshot = CodingView::for_test();
             snapshot.panel.todos.push(crate::view::TodoLine {
@@ -2789,8 +2453,7 @@ mod tests {
         assert_eq!(a.view.panel.todos.len(), 1, "快照内容应被应用");
         assert!(a.panel_visible, "快照不得覆盖运行期开关（开态）");
 
-        // 关态下再收一份**带数据**的快照：可见性不能由 panel 数据派生
-        // （「有 todo 就开栏」是典型的偷懒写法，会把用户的关闭动作废掉）。
+        // 关态下再收一份**带数据**的快照：可见性不能由 panel 数据派生（「有 todo 就开栏」会废掉用户的关闭动作）。
         apply_local(&mut a, LocalAction::Panel(Some(false)));
         assert!(!a.panel_visible);
         a.apply_outbound(ys_protocol::Outbound::View(with_todos()));

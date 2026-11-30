@@ -1,10 +1,4 @@
-//! subagent 派发（刀 4）—— app 侧**真活**：造子执行环境、跑、落盘、截断、记账。
-//!
-//! 形态由 [ADR-0022](../../../docs/adr/0022-subagent-dispatch.md) 定死：
-//! 子事件只在本地 `CollectingSink` 收集、**不进**父事件流；子表 = 父表去掉 `subagent`、
-//! 结果 = 硬截断摘要 + 产物路径 + `StopReason`、取消 = `ChildBoundary` 只透传
-//! `is_aborted`。落地裁定见 [ADR-0029](../../../docs/adr/0029-subagent-landing-decisions.md)：
-//! 每回合派发总量上限、`model` 名解析失败 fail-closed、产物目录 sweep + 环境变量覆盖口。
+//! subagent 派发：子事件只进本地 `CollectingSink`、不进父事件流，子表 = 父表去掉 `subagent`，结果 = 硬截断摘要 + 产物路径 + `StopReason`；形态见 [ADR-0022](../../../docs/adr/0022-subagent-dispatch.md)，落地裁定见 [ADR-0029](../../../docs/adr/0029-subagent-landing-decisions.md)。
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,41 +29,23 @@ use ys_tools_web::WebConfig;
 pub const MAX_SUMMARY_BYTES: usize = 8 * 1024;
 /// 每回合派发次数上限（ADR-0022 决策 15；ADR-0029 §5①）。超限返回**响亮的 `Err`**。
 pub const DEFAULT_MAX_DISPATCHES_PER_TURN: u32 = 16;
-/// `explore` 模式的轮数上限：调查任务到点强制交卷，返回已找到的内容。
-/// 无界探索会让墙钟被最慢的子 agent 拖死（实测 20+ 分钟）。
-///
-/// 取 **16** 的依据（2026-10-30 实测）：旧值 8 下，3 个「多子问题核查」子 agent
-/// **全部撞满**，而每轮只花 1.9–4.7 s ⇒ 真正的约束是轮数，不是时间。
-/// 16 轮 ≈ 30–75 s，仍远在 [`EXPLORE_WALL_CLOCK`] 内；成本增量主要是
-/// **未命中**的那部分（前缀缓存命中率实测 80–99%），远低于按无缓存估算的倍数。
+/// `explore` 轮数上限：到点强制交卷返回已找到的内容；真正的约束是轮数而非时间，实测撞满时每轮只 1.9–4.7 s。
 pub const EXPLORE_MAX_ROUNDS: u32 = 16;
 
-/// `explore` 模式的墙钟预算。
-///
-/// 与 [`EXPLORE_MAX_ROUNDS`] 是**或**关系：任一先到即进入收卷轮。
-/// 它约束的是「工具卡住 / 单轮特别慢」这类时间风险，而不是常规探索长度
-/// （16 轮实测只需 30–75 s）。
+/// `explore` 墙钟预算：与 [`EXPLORE_MAX_ROUNDS`] 是**或**关系，任一先到即进入收卷轮；它约束的是工具卡住 / 单轮特别慢。
 pub const EXPLORE_WALL_CLOCK: Duration = Duration::from_secs(300);
 
-/// 收卷轮的独立宽限：进入收卷轮后墙钟判定再推迟这么久。
-///
-/// 收卷轮自己需要一次模型往返（实测 2–5 s）。不留宽限时，一个恰好卡在预算
-/// 到点处的收卷轮会被立刻判超时 ⇒ 白跑一趟。取 60 s：比一次往返宽裕一个量级。
+/// 收卷轮的独立宽限：不留它，恰好卡在预算到点的收卷轮会被立刻判超时、白跑一趟（一次往返实测 2–5 s）。
 pub const EXPLORE_FINAL_REPORT_GRACE: Duration = Duration::from_secs(60);
 /// 产物保留期 —— 启动期 sweep 超过此龄的文件（只对 Primary 档）。
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// 单条诊断的硬上限（含 `[diagnostic:` 前缀与截断标记）。
 const MAX_DIAGNOSTIC_BYTES: usize = 1024;
 
-/// journal 单文件上限。触顶后停写并留一条标记行，不轮转、不新建文件。
-///
-/// 取 **8 GiB**：一次 `General` 派发实测可达 116 轮、单条工具输出数十 KB，
-/// 长派发加上多模态载荷会远超百 MiB；上限的作用是**兜住失控增长**，不是裁剪现场，
-/// 故取一个正常派发触不到的量级。触顶语义（停写 + 一次性标记行）不变。
+/// journal 单文件上限：作用是**兜住失控增长**而非裁剪现场，故取正常派发触不到的量级；触顶后停写并留一条标记行，不轮转。
 const JOURNAL_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-/// journal 里 `ToolResult` 正文的上限。崩溃现场的价值在于「跑到哪、调了什么」，
-/// 不在于完整工具输出。
+/// journal 里 `ToolResult` 正文的上限：崩溃现场的价值在「跑到哪、调了什么」，不在完整工具输出。
 const JOURNAL_MAX_TOOL_RESULT_BYTES: u64 = 4 * 1024;
 
 /// 触顶后写入的标记行（每次派发至多一条）。
@@ -79,11 +55,7 @@ const JOURNAL_TRUNCATED_MARKER: &str = "{\"truncated\":true}\n";
 const JOURNAL_OPEN_ATTEMPTS: u32 = 3;
 const DIAGNOSTIC_PREFIX: &str = "[diagnostic: ";
 
-/// 跨回合最多滞留多少条**未投出**的后台结果。
-///
-/// 与 [`DEFAULT_MAX_DISPATCHES_PER_TURN`] 同量级：一个回合最多派发 16 次，
-/// 若全都在回合末之后完成，下一回合要能全部投出去。超出时**淘汰最旧**并
-/// 留一行日志（结果本身仍能从产物转录里找回 —— 那才是权威副本）。
+/// 跨回合最多滞留多少条未投出的后台结果：与 [`DEFAULT_MAX_DISPATCHES_PER_TURN`] 同量级，超出**淘汰最旧**（结果仍能从产物转录找回）。
 pub const MAX_PENDING_RESULTS: usize = 32;
 
 /// 子 agent 被取消时的可归因来源。
@@ -104,20 +76,14 @@ impl CancelCause {
     }
 }
 
-/// 子 agent 的边界源：`is_aborted` 透传父的；`take()` **只取自己那份**，绝不消费父队列。
-/// 与 ADR-0022 决策 5 的差异（`take()` 从「恒 None」改为取自己的）记在 ADR-0029 §6 修正 4。
-/// **插话探针不透传**（恒 `false`）—— 理由见该 trait 方法实现。
+/// 子的边界源：`is_aborted` 透传父的，`take()` **只取自己那份**、绝不消费父队列，插话探针恒 `false`。
 pub struct ChildBoundary {
     own: Arc<QueueBoundarySource>,
     parent: Option<Arc<dyn BoundarySource>>,
 }
 
 impl ChildBoundary {
-    /// `parent` 必须是 `Arc` —— 边界源要能 coerce 成 `Arc<dyn BoundarySource>`
-    /// （默认隐含 `'static`），而借用父的引用做不到（自身会带上父的生命周期）。
-    ///
-    /// 生产路径走 [`new_with_own`](Self::new_with_own)：子那份队列要在 `tokio::spawn`
-    /// 之前建并登记。本构造仅供测试。
+    /// `parent` 必须是 `Arc`（要 coerce 成 `Arc<dyn BoundarySource>`，借用会带上父的生命周期）；生产路径走 [`new_with_own`](Self::new_with_own)，本构造仅供测试。
     #[cfg(test)]
     pub fn new(parent: Option<Arc<dyn BoundarySource>>) -> Self {
         Self {
@@ -126,9 +92,7 @@ impl ChildBoundary {
         }
     }
 
-    /// 用调用方给的 `own` 构造 —— 让 spawn 侧在 `tokio::spawn` **之前**就能把该队列
-    /// 登记进 [`SubagentHandles`]（否则从拿到句柄到 `execute` 建边界之间有一窗口，
-    /// 父的 `subagent_send` 会落空）。
+    /// 用调用方给的 `own` 构造：队列要在 `tokio::spawn` **之前**登记进 [`SubagentHandles`]，否则父的 `subagent_send` 落空。
     pub fn new_with_own(
         parent: Option<Arc<dyn BoundarySource>>,
         own: Arc<QueueBoundarySource>,
@@ -159,12 +123,7 @@ impl BoundarySource for ChildBoundary {
         self.own.is_aborted() || self.parent.as_ref().is_some_and(|p| p.is_aborted())
     }
 
-    /// **恒 `false`**：子的工具不因**父的**插话被打断（与父侧工具同口径 —— 插话只在
-    /// 轮边界被消费，从不缩短正在跑的工具）。
-    ///
-    /// 插话是给父模型的输入，父的 `Steer` 在父的轮边界才被消费、且孩子的上下文
-    /// 里根本看不到它 —— 若让它透传，父的插话会以「孩子命令莫名提前中止」的形式
-    /// 表现出来，语义互相矛盾。孩子只该因**中止**（自己那份或父的 `Abort`）而收口。
+    /// **恒 `false`**：插话是给父模型的输入、孩子的上下文里看不到它，透传只会表现成「孩子命令莫名提前中止」；孩子只该因中止收口。
     fn has_pending_steer(&self) -> bool {
         false
     }
@@ -176,37 +135,28 @@ pub struct UsageTotals {
     input: AtomicU64,
     output: AtomicU64,
     hit: AtomicU64,
-    /// 未命中累计。与 `hit` 配对：**只在 `hit` 上报时才累加对应的 miss**，
-    /// 不可从聚合后的 `input − hit` 派生（那会把没上报的子调用整个 input 算成未命中）。
+    /// 未命中累计：与 `hit` 配对，**只在 `hit` 上报时才累加**，不可从聚合后的 `input − hit` 派生。
     miss: AtomicU64,
     /// 是否有任一子调用上报了缓存命中读数（`Some(0)` 也算上报）。
     hit_reported: AtomicBool,
-    /// 推理 token 累计；仅当至少一次子调用上报了 `Some(_)` 时才有意义
-    /// （是否上报由 `reasoning_reported` 记录）。
+    /// 推理 token 累计；仅当至少一次子调用上报了 `Some(_)` 时才有意义（`reasoning_reported` 记录是否上报）。
     reasoning: AtomicU64,
     /// 是否有任一子调用上报了 `reasoning_tokens`（`Some(0)` 也算上报）。
     reasoning_reported: AtomicBool,
 }
 
 impl UsageTotals {
-    /// 记账一个**子 agent 回合结果**。
-    ///
-    /// `cache` 取 `RunResult::cache_reading`（loop 的**逐轮**累加值），
-    /// **不得**从 `run.usage` 派生：那是回合聚合，`input_tokens` 对没上报的轮也累加过，
-    /// 而 `hit` 缺席时不参与相加 —— 减法会把缺报轮整段算成未命中。
+    /// 记账一个子 agent 回合：`cache` 取 `RunResult::cache_reading`（loop 的**逐轮**累加值），**不得**从 `run.usage` 派生。
     pub fn add_run(&self, run: &ys_loop::RunResult) {
         self.add(&run.usage, run.cache_reading);
     }
 
-    /// 记账一份用量 + 一份**显式的**缓存读数（`None` = 没有读数）。
-    ///
-    /// `hit` 与 `miss` 必须在**同一条件**下累加，否则聚合后无法靠减法还原。
+    /// 记账一份用量 + 显式缓存读数（`None` = 没有读数）：`hit` 与 `miss` 必须在同一条件下累加。
     pub fn add(&self, u: &Usage, cache: Option<(u32, u32)>) {
         self.input
             .fetch_add(u.input_tokens as u64, Ordering::Relaxed);
         self.output
             .fetch_add(u.output_tokens as u64, Ordering::Relaxed);
-        // 只有上报了才累加并置位：`None` = 未上报，`Some(0)` = 真 0，两者不可折叠。
         if let Some((h, m)) = cache {
             self.hit.fetch_add(h as u64, Ordering::Relaxed);
             self.miss.fetch_add(m as u64, Ordering::Relaxed);
@@ -218,13 +168,7 @@ impl UsageTotals {
         }
     }
 
-    /// 取走累计值并清零（回合末一次）。
-    ///
-    /// `prompt_cache_hit_tokens`：任何子调用报过 ⇒ `Some(累计)`（含累计为 0 的情形）；
-    /// 一次都没报过 ⇒ `None`。
-    /// `prompt_cache_miss_tokens` 恒 `None` —— 它等于 `input − hit`，不落地。
-    /// `reasoning_tokens` 同 `hit`：任何子调用报过 ⇒ `Some(累计)`；一次都没报过 ⇒ `None`。
-    /// 两者都不能恒写 0 —— 那会把「未上报」与「真 0」折叠，且会把已上报的值静默丢弃。
+    /// 取走累计值并清零（回合末一次）：任何子调用报过 ⇒ `Some(累计)`、一次都没报过 ⇒ `None`，不得恒写 0（那会把未上报与真 0 折叠）。
     pub fn drain(&self) -> (Usage, Option<(u32, u32)>) {
         let hit_reported = self.hit_reported.swap(false, Ordering::Relaxed);
         let hit = self.hit.swap(0, Ordering::Relaxed) as u32;
@@ -238,52 +182,22 @@ impl UsageTotals {
             prompt_cache_miss_tokens: None,
             reasoning_tokens: reported.then_some(reasoning),
         };
-        // `miss` 必须**单独**带出：`usage.cache_split()` 会拿聚合后的 `input`
-        // 去减，而 `input` 对没上报的子调用也累加过 —— 那会把它们的整个 input
-        // 算成未命中（与 `RunResult::cache_reading` 同一个坑）。
+        // `miss` 必须单独带出：`usage.cache_split()` 拿聚合后的 `input` 去减，会把没上报的子调用整个 input 算成未命中。
         (usage, hit_reported.then_some((hit, miss)))
     }
 }
 
-/// 一条**已跑完、尚未送达**的后台派发结果。
-///
-/// 只在「完成时本回合已结束」或「完成时落点未绑定」两条路径上入表 ——
-/// 正常情况下结果直接进本回合的边界源，不经过这里。
+/// 一条已跑完、尚未送达的后台派发结果：只在「完成时本回合已结束」或「落点未绑定」时入表，正常路径直接进本回合边界源。
 struct PendingResult {
     handle: String,
     message: Message,
 }
 
-/// 后台派发结果的**进程级**投递表。
-///
-/// # 为何需要（生产证据，会话 `1792840206_799154000`）
-///
-/// `tokio::spawn` 是**分离任务**（`JoinHandle` 已丢弃，无 abort 路径）：子 agent
-/// 在父回合结束后仍会继续跑（日志实测：turn 11 于 20:14:28 结束，子转录
-/// 20:16:59 / 20:20:47 才落盘）。若完成时只 `push` 进**回合局部**的边界源，
-/// 那条结果会随回合一起销毁 —— 子 agent 白跑，模型永远等不到。
-///
-/// 故结果先落到本表（跨回合存活），再由每回合开头补投进**当前**边界源。
-/// 与后台命令（`bash_bg` 的 `BackgroundTasks::deferred`）**同一套形态**：
-/// 注册表是进程级的、落点是每回合绑定的。
+/// 后台派发结果的**进程级**投递表：`tokio::spawn` 是分离任务，子 agent 在父回合结束后仍会跑（实测转录晚 2~6 分钟落盘），故先落本表跨回合存活、再由每回合开头补投进**当前**边界源。
 #[derive(Default)]
 pub struct PendingResults {
     inner: Mutex<PendingInner>,
-    /// 有结果落地时的一次性唤醒 —— **让回合外的结果也能被看见**。
-    ///
-    /// 未绑定时结果只是静默入表（下面 `deliver` 的分支），而表在回合外**没有读者**
-    /// （`take_pending` 唯一的入口是 `Request::Prompt`）⇒ 不加唤醒，用户会以为
-    /// 「子 agent 还在跑」而它其实早就回来了。
-    ///
-    /// # 为什么是 `notify_one`（存 permit），而不是 `notify_waiters`
-    ///
-    /// 消费端（app 循环的空闲分支）是**事件驱动**的：大部分时间并不挂在 `notified()` 上。
-    /// `notify_waiters` **不存 permit** ⇒ 若结果正好在那段间隙里落地，唤醒就落空了，
-    /// 「已返回」那行提示要等到下一次（可能永远不来的）结果或用户输入。
-    /// `notify_one` 存一个 permit，下一次 `notified()` 立即完成。
-    ///
-    /// 代价（已接受）：permit 可跨回合残留 ⇒ 空闲等待可能「假醒」一次；
-    /// 消费端用 [`has_pending`](PendingResults::has_pending) 复核，空则无动作。
+    /// 有结果落地时的一次性唤醒；必须是 `notify_one`（存 permit）—— `notify_waiters` 在消费端没挂在 `notified()` 上的间隙里会落空。
     wake: tokio::sync::Notify,
 }
 
@@ -291,17 +205,14 @@ pub struct PendingResults {
 struct PendingInner {
     /// 本回合的投递落点（`None` = 未绑定 ⇒ 结果留表等下回合补投）。
     sink: Option<Arc<QueueBoundarySource>>,
-    /// 绑定时那格的代数 —— 解绑只在代数仍相同时生效，
-    /// 避免晚 drop 的旧守卫把新回合刚绑的落点抹掉。
+    /// 绑定时那格的代数：解绑只在代数仍相同时生效，避免晚 drop 的旧守卫抹掉新回合刚绑的落点。
     generation: u64,
     /// 未送达的结果，**入表顺序**（最旧在前）。
     queue: Vec<PendingResult>,
 }
 
 impl PendingResults {
-    /// 绑定本回合的落点 —— 守卫 drop 时解绑。
-    ///
-    /// 后一次绑定替换前一次（同一回合重复绑定会换到新队列，最后一个生效）。
+    /// 绑定本回合的落点（守卫 drop 时解绑）；后一次绑定替换前一次。
     pub fn bind(self: &Arc<Self>, sink: Arc<QueueBoundarySource>) -> PendingResultsBinding {
         let generation = {
             let mut inner = self.lock();
@@ -322,9 +233,7 @@ impl PendingResults {
         }
     }
 
-    /// 交付一条结果：**已绑定** ⇒ 直接进本回合边界源；**未绑定** ⇒ 留表。
-    ///
-    /// 返回 `true` = 已投出（结果不再留表）。
+    /// 交付一条结果：已绑定 ⇒ 直接进本回合边界源；未绑定 ⇒ 留表。返回 `true` = 已投出。
     fn deliver(self: &Arc<Self>, handle: String, message: Message) -> bool {
         // **先取落点、释放锁，再 push**：`push` 会唤醒等待者，持锁调外部代码是坏习惯。
         let sink = {
@@ -352,27 +261,17 @@ impl PendingResults {
         true
     }
 
-    /// 是否还有未投出的结果 —— [`notified`](Self::notified) 唤醒后的**必要复核**。
-    ///
-    /// 唤醒只是「可能有新东西」（`notify_waiters` 不区分事件类型，也可能来自别的
-    /// 写入方）⇒ 醒来后必须复核，不能假定一定非空。
+    /// 是否还有未投出的结果 —— [`notified`](Self::notified) 唤醒后的必要复核（permit 可能跨回合残留）。
     pub fn has_pending(&self) -> bool {
         !self.lock().queue.is_empty()
     }
 
-    /// 等到「有新结果入表」。
-    ///
-    /// 只报「**可能有**」，不报具体是什么 —— 消费端一律 `take_pending()` 全量取走，
-    /// 并先用 [`has_pending`](Self::has_pending) 复核（permit 可能跨回合残留）。
+    /// 等到「有新结果入表」：只报**可能有**，消费端一律 `take_pending()` 全量取走。
     pub async fn notified(&self) {
         self.wake.notified().await;
     }
 
-    /// 取走全部未投出的结果（**当前回合**的补投入口）—— 按入表顺序。
-    ///
-    /// 本表是进程级的、会话无关：子 agent 的结果不像后台命令那样带会话归属
-    /// （子 agent 在哪个会话里跑完，结果就属于哪里；跨会话串台的风险由
-    /// 「一条结果只入表一次」保证）。
+    /// 取走全部未投出的结果（当前回合的补投入口），按入表顺序。
     pub fn take_pending(&self) -> Vec<(String, Message)> {
         let mut inner = self.lock();
         inner
@@ -407,42 +306,20 @@ impl Drop for PendingResultsBinding {
     }
 }
 
-/// handle → 在跑的子 agent 的注册项（[`HandleEntry`]：投递目标 + 人类可读主题）。
-///
-/// # 为何用 `Weak`
-///
-/// 子 agent 收尾后它的 `ChildBoundary` 被 drop ⇒ 注册项自动失效（`upgrade()` 失败
-/// 即视为「已收尾」），无需手动注销。用 `Arc` 会把每个子 agent 的边界源钉到进程结束。
-///
-/// # 为何是进程级
-///
-/// 与 [`PendingResults`] / [`LiveSubagents`] 同一条理由：`/resume` 重建 agent，
-/// 但已在后台跑着的子 agent 不随之重建 ⇒ 注册表必须与工具持有的是**同一份**。
-///
-/// # 为何 label 与 target 同一张表
-///
-/// 「谁在跑」必须只有一个真值：分两张表（句柄表 + 主题表）会有一张先过期，
-/// 于是 UI 上出现「活着的 handle 配着已收尾的主题」这类拼接错。同一项里放
-/// `target` 与 `label`，生死判据只有 `target`。
+/// handle → 在跑的子 agent 的注册项：用 `Weak` 让收尾自动失效；label 与 target 同表，以保证「谁在跑」只有一个真值。
 #[derive(Default)]
 pub struct SubagentHandles {
     inner: Mutex<HashMap<String, HandleEntry>>,
 }
 
-/// 一个在跑的子 agent 的注册项。
-///
-/// `target` 是投递目标（`Weak` ⇒ 子 agent 收尾即自动失效），`label` 是模型给的
-/// 人类可读主题，供 UI 的「在跑」栏展示。`Arc<str>` ⇒ 每次取快照只复制指针。
+/// 一个在跑的子 agent 的注册项：`target` 是投递目标（`Weak` ⇒ 收尾即失效），`label` 是模型给的人类可读主题。
 struct HandleEntry {
     target: Weak<QueueBoundarySource>,
     label: Arc<str>,
 }
 
 impl SubagentHandles {
-    /// 登记一个句柄的投递目标。
-    ///
-    /// 必须在子 agent 的 `tokio::spawn` **之前**调用：父侧 `spawn` 返回句柄后可以立刻
-    /// `send`，晚注册会让那条消息落空。
+    /// 登记投递目标，**必须在 `tokio::spawn` 之前**调用：晚注册会让父的 `send` 落空。
     pub fn register(
         &self,
         handle: impl Into<String>,
@@ -458,12 +335,7 @@ impl SubagentHandles {
         );
     }
 
-    /// 投递一条消息给**仍在跑**的子 agent（它在子的下一个轮边界被看到）。
-    ///
-    /// 角色用 [`Role::User`] 而非 `Harness`：`transcript_body` 会把角色名打进子转录，
-    /// `Harness` 会让子转录出现「父 harness 说过话」的误导。
-    ///
-    /// fail-closed：handle 不存在 / 已收尾 ⇒ `Err`，正文列出当前有效的 handle 列表。
+    /// 投递给仍在跑的子 agent（子在下一个轮边界看到）：角色用 [`Role::User`] 而非 `Harness`，否则子转录会出现「父 harness 说过话」的误导；投不出去一律 `Err`。
     pub fn send(&self, handle: &str, message: &str) -> Result<(), String> {
         // 先取目标、放锁，再 `push`：持锁调外部代码是坏习惯（`push` 会唤醒等待者）。
         let own = {
@@ -501,10 +373,7 @@ impl SubagentHandles {
         handles
     }
 
-    /// 当前**仍在跑**的子 agent 及其人类可读主题（按 handle 升序）。
-    ///
-    /// 与 [`Self::live_handles`] 同规：先清理死项再收集。两者键集合恒等 ——
-    /// 同一张表，不会分叉。`label` 是 `Arc<str>`，克隆零拷贝。
+    /// 当前**仍在跑**的子 agent 及主题（按 handle 升序）：先清理死项再收集，键集合与 [`Self::live_handles`] 恒等。
     pub fn live_labels(&self) -> Vec<(String, Arc<str>)> {
         let mut inner = self.lock();
         inner.retain(|_, e| e.target.strong_count() > 0);
@@ -533,29 +402,14 @@ impl SubagentHandles {
     }
 }
 
-/// 进程级的「仍在跑的子 agent 数」。
-///
-/// # 为何必须是进程级
-///
-/// `AppSubagentRunner` **每回合新建**（`app_loop` 的 `make_runner`）⇒ 上一回合派发、
-/// 本回合仍在跑的子 agent 不在它的视野里。
-///
-/// 故本结构与 [`PendingResults`] 并列：以 `Arc` 经 `SubagentSetup` 跨 `/resume` 重建共享。
-///
-/// # 为何用 RAII 守卫而不是手工加减
-///
-/// `ChildTask::execute` 有四条退出路径（组装失败 / `Ok` / `Err` / future 被 drop）。
-/// 手工 `fetch_sub` 必漏一条，而漏减会让读数长期偏高 —— 这是正确性问题，
-/// 不是防御性编程。守卫进 `ChildTask`，`Drop` 结构上保证回归。
+/// 进程级的「仍在跑的子 agent 数」：`AppSubagentRunner` 每回合新建，上一回合派发、本回合仍在跑的子 agent 不在它的视野里。
 #[derive(Default)]
 pub struct LiveSubagents {
     running: AtomicUsize,
 }
 
 impl LiveSubagents {
-    /// 登记一个在跑的子 agent；返回的守卫 drop 时自减。
-    ///
-    /// **必须在 `tokio::spawn` 之前调用**（但要在模型 / 额度解析成功之后）。
+    /// 登记一个在跑的子 agent；守卫 drop 时自减，**必须在 `tokio::spawn` 之前**（但要在模型 / 额度解析成功之后）调用。
     pub fn enter(self: &Arc<Self>) -> LiveGuard {
         self.running.fetch_add(1, Ordering::SeqCst);
         LiveGuard {
@@ -582,12 +436,7 @@ impl Drop for LiveGuard {
     }
 }
 
-/// **承重不变量**：`LiveGuard` 必须把计数减回去。
-///
-/// `ChildTask::execute` 有四条退出路径（组装失败 / `Ok` / `Err` / future 被 drop），
-/// 靠 `Drop` 才能全部覆盖；漏一条会让读数停在 >0。
-///
-/// 变异：删掉 `LiveGuard::drop` 里的 `fetch_sub` ⇒ 归零断言变红。
+/// **承重不变量**：该守卫必须把计数减回去 —— `execute` 的四条退出路径只靠 `Drop` 才能全覆盖。
 #[test]
 fn live_guard_returns_the_slot_on_drop() {
     let live = Arc::new(LiveSubagents::default());
@@ -601,10 +450,7 @@ fn live_guard_returns_the_slot_on_drop() {
     assert_eq!(live.count(), 0, "守卫 drop 后必须归零");
 }
 
-/// `has_pending` 与 `take_pending` 口径一致 —— app 侧空闲唤唤醒靠前者判断
-/// 「要不要提示」，后者负责真正取走。
-///
-/// 变异：把 `has_pending` 写成恒 `false` ⇒ 入表后的断言变红。
+/// `has_pending` 与 `take_pending` 口径一致：前者判「要不要提示」，后者真正取走。
 #[test]
 fn pending_results_has_pending_matches_the_queue() {
     let results = Arc::new(PendingResults::default());
@@ -626,19 +472,12 @@ fn pending_results_has_pending_matches_the_queue() {
     assert!(!results.has_pending(), "取走后必须为空");
 }
 
-/// **唤醒必须存 permit**：结果在「消费端还没开始等」时落地，也不能丢通知。
-///
-/// 这是 `notify_waiters` → `notify_one` 那次修复的钉子。消费端（app 循环空闲分支）
-/// 是事件驱动的，大部分时间不挂在 `notified()` 上；`notify_waiters` 在那个间隙里
-/// 唤醒落空 ⇒「已返回」提示要等下一条结果（可能永远不来）。
-///
-/// 变异：把 `deliver` 里的 `notify_one` 换回 `notify_waiters` ⇒ 本用例超时失败。
+/// **唤醒必须存 permit**：结果在消费端还没开始等时落地，也不能丢通知。
 #[tokio::test]
 async fn pending_results_wakeup_survives_no_waiter() {
     let results = Arc::new(PendingResults::default());
 
-    // **先**入表（此刻没有任何 waiter），**再**开始等 —— 这是真实时序：
-    // 子 agent 收尾时 app 循环多半正阻塞在 `request_rx.recv()` 上。
+    // 先入表（此刻没有 waiter）、再开始等 —— 子 agent 收尾时 app 循环多半正阻塞在 `request_rx.recv()`。
     results.deliver(
         "sa1".to_string(),
         Message {
@@ -656,8 +495,7 @@ async fn pending_results_wakeup_survives_no_waiter() {
         .expect("唤醒必须在无 waiter 时存下 permit，否则迟到的结果永远不会被看见");
 }
 
-/// 产物目录。`YUSHAN_SUBAGENTS_DIR` 显式指定时是 **Override 档（只写不删）**；
-/// 否则是 `~/.yushan/subagents/`（Primary 档，启动期可 sweep）。
+/// 产物目录：`YUSHAN_SUBAGENTS_DIR` 显式指定时是 **Override 档（只写不删）**，否则 `~/.yushan/subagents/`（启动期可 sweep）。
 pub struct SubagentsDir {
     path: PathBuf,
     sweep: bool,
@@ -684,8 +522,7 @@ impl SubagentsDir {
         }
     }
 
-    /// 测试注入用：显式落点，避免测试经 [`resolve`](Self::resolve) 把转录写进真实的
-    /// `~/.yushan/subagents/`。`sweep` 仅在为 `true` 时启用启动期清理。
+    /// 测试注入的显式落点（不往真实的 `~/.yushan/subagents/` 写）；`sweep` 仅在为 `true` 时启用启动期清理。
     #[cfg(test)]
     pub fn at(path: PathBuf, sweep: bool) -> Self {
         Self { path, sweep }
@@ -722,12 +559,7 @@ impl SubagentsDir {
         Ok(std::fs::canonicalize(&path).unwrap_or(path))
     }
 
-    /// 正常收尾：写 markdown 转录，成功后删掉旁路 journal。
-    ///
-    /// 转录写失败时**保留** journal —— 那时它是这次派发的唯一**残留**记录。
-    /// 它的价值边界是「跑到哪、调了什么」：`ToolResult` 正文已按
-    /// [`JOURNAL_MAX_TOOL_RESULT_BYTES`] 截断，总量也受 [`JOURNAL_MAX_BYTES`] 封顶，
-    /// 故它不是完整转录。
+    /// 正常收尾：写 markdown 转录，成功后删掉旁路 journal；转录写失败时**保留**它（那时它是唯一残留记录）。
     fn finish_transcript(&self, body: &str, seq: u64) -> std::io::Result<PathBuf> {
         let path = self.write_transcript(body, seq)?;
         let _ = std::fs::remove_file(self.journal_path(seq));
@@ -739,36 +571,27 @@ impl SubagentsDir {
         self.path.join(format!("{}_{}.md", std::process::id(), seq))
     }
 
-    /// 旁路 journal 路径：`<dir>/<pid>_<seq>.live.jsonl`。
-    ///
-    /// 与终态转录共用同一个 `seq` ⇒ 崩溃残留的 journal 与它的 `.md` 天然配对。
+    /// 旁路 journal 路径：与终态转录共用同一个 `seq` ⇒ 崩溃残留的 journal 与它的 `.md` 天然配对。
     fn journal_path(&self, seq: u64) -> PathBuf {
         self.path
             .join(format!("{}_{}.live.jsonl", std::process::id(), seq))
     }
 }
 
-/// 一次派发的产物序号：进程 id + 进程内原子序号（并行安全）。
-///
-/// journal 与最终 `.md` 共用同一份序号，故两者天然配对。
+/// 一次派发的产物序号：进程 id + 进程内原子序号（并行安全）；journal 与最终 `.md` 共用同一份。
 fn next_seq() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-/// 子 agent 的事件出口：内存收集 + 旁路 journal。
-///
-/// journal 只服务排障：进程被 kill、或卡在长派发里时，`<pid>_<seq>.live.jsonl`
-/// 留下已发生的事件。正常收尾写完 markdown 转录后删除；残留文件由
-/// [`SubagentsDir::sweep_old`] 按保留期清理（它不按扩展名过滤）。
+/// 子 agent 的事件出口：内存收集 + 旁路 journal（只服务排障，正常收尾时删除）。
 struct JournalingSink {
     inner: CollectingSink,
     /// `None` ⇒ journal 打不开，本 sink 静默降级为纯内存收集。
     journal: Option<std::fs::File>,
     /// journal 与最终 `.md` 共用的序号（调用方经 [`Self::seq`] 取，保证两者配对）。
     seq: u64,
-    /// 已成功写入 journal 的正文字节数（不含 `{"truncated":true}` 标记行 ——
-    /// 写标记行时不累加）。
+    /// 已成功写入 journal 的正文字节数（写 `{"truncated":true}` 标记行时不累加）。
     written: u64,
     /// `true` ⇒ 已触顶并写过标记行，此后不再写任何行。
     truncated: bool,
@@ -777,12 +600,7 @@ struct JournalingSink {
 }
 
 impl JournalingSink {
-    /// 打开 journal 文件，并**独占**采用一个 `seq`。
-    ///
-    /// `create_new` 是必需的：`seq` 每进程从 0 起、OS 会复用 pid，而
-    /// [`SubagentsDir::sweep_old`] 保留 7 天 —— 允许追加会让新进程写进上一次崩溃的
-    /// 现场，伪造因果。碰撞时换 `seq` 重试 [`JOURNAL_OPEN_ATTEMPTS`] 次，仍失败则
-    /// 降级为纯内存（journal 打不开不得让派发失败）；降级时保留首个候选 `seq`。
+    /// 打开 journal 并独占采用一个 `seq`：`create_new` 必需（`seq` 每进程从 0 起、OS 会复用 pid），允许追加会写进上一次崩溃的现场。
     fn new(dir: &SubagentsDir, first_seq: u64) -> Self {
         Self::with_limit(dir, first_seq, JOURNAL_MAX_BYTES)
     }
@@ -835,8 +653,7 @@ impl JournalingSink {
         self.inner.events()
     }
 
-    /// journal 是否真的写过字节。降级（打不开）或零事件时都不算 —— 诊断只在有现场时
-    /// 给路径，否则如实说不可用。
+    /// journal 是否真的写过字节：降级或零事件都不算，诊断只在有现场时给路径。
     fn has_journal_bytes(&self) -> bool {
         self.journal.is_some() && self.written > 0
     }
@@ -863,19 +680,12 @@ impl JournalingSink {
 }
 
 impl EventSink for JournalingSink {
-    /// **只**进内存、**不**写盘：这是模型流式回调的同步快路径，每 token 一次，
-    /// 写盘会毁掉流式。
-    ///
-    /// 前提：当前只有流式增量走这条快路径（`basic.rs:501/505`）；若将来有结构性事件
-    /// 改走 `try_emit`，这里会静默漏 journal —— 届时须在此按 `matches!` 分流。
+    /// **只**进内存、**不**写盘：这是模型流式回调的同步快路径（每 token 一次），写盘会毁掉流式。
     fn try_emit(&mut self, event: AgentEvent) -> Result<(), AgentEvent> {
         self.inner.try_emit(event)
     }
 
-    /// 先落 journal 一行 JSON，再转给 inner。写盘是同步 `write_all`（单次 append
-    /// 系统调用）—— 这条路径的事件频率是「每工具 / 每轮一次」，不是每 token 一次。
-    ///
-    /// 写盘失败静默忽略：journal 是排障旁路，它的 IO 失败不得拖垮派发。
+    /// 先落 journal 一行 JSON，再转给 inner：写盘是单次 append 系统调用，本路径频率是「每工具 / 每轮一次」，失败静默忽略。
     fn emit<'a>(
         &'a mut self,
         event: AgentEvent,
@@ -900,11 +710,7 @@ impl EventSink for JournalingSink {
     }
 }
 
-/// 按名构造的模型实例缓存，键为「模型名 + 构建时的有效推理强度」。
-///
-/// 把有效强度纳入键，是为了让 `/effort` 或配置默认变化后，同名子 Agent 不以
-/// 旧档位复用既有实例。已知边界：键不含 provider / api_base —— 二者变化不会
-/// 使缓存失效。
+/// 按名构造的模型实例缓存，键 = **模型名 + 构建时的有效推理强度**；结果含旧档位实例的风险由键承担（`/effort` 只重建主模型）。
 pub(crate) type SubagentModelCache = Arc<Mutex<HashMap<(String, Option<String>), Arc<dyn Model>>>>;
 
 /// app 侧的派发实现：每回合构造一份（计数器天然 per-turn）。
@@ -912,9 +718,7 @@ pub struct AppSubagentRunner<'a> {
     parent_model: Option<Arc<dyn Model>>,
     /// 按名构造模型用（`model` 参数）；`None` = 未接线 ⇒ 指定模型名一律 fail-closed。
     config: Option<&'a crate::config::Config>,
-    /// 按「模型名 + 构建时档位」缓存实例（跨派发复用连接池 + TLS）；缓存持
-    /// `Arc<dyn Model>`，因为子 agent 的执行要 `&dyn Model` 且实例需跨调用复用，`Box`
-    /// 拿不出稳定引用。
+    /// 按「模型名 + 构建时档位」缓存实例（跨派发复用连接池 + TLS）；持 `Arc<dyn Model>` 因为执行要 `&dyn Model` 且需跨调用复用。
     model_cache: SubagentModelCache,
     child_prompt: String,
     /// 探索模式的系统提示（只读、带 `path:line` 输出契约）。
@@ -926,30 +730,16 @@ pub struct AppSubagentRunner<'a> {
     dir: Arc<SubagentsDir>,
     max_dispatches: u32,
     dispatched: AtomicU32,
-    /// 当前回合号（与 `results` / `live` 同一条共享路径）。
-    ///
-    /// 句柄 `sa{turn}.{n}` 的回合段由它给出 ⇒ 跨回合不重复，`subagent_send`
-    /// 按句柄寻址时不会指向上一个回合的同名任务。写入方是回合开头（`app_loop`）。
+    /// 当前回合号 —— 句柄 `sa{turn}.{n}` 的回合段由它给出 ⇒ 跨回合同名任务不会指错目标。
     turn: Arc<AtomicU32>,
     totals: Arc<UsageTotals>,
-    /// 父回合的边界源（共享所有权）—— 子 agent 的 `ChildBoundary` 要透传它的
-    /// 中止状态。
-    ///
-    /// **必须是 `Arc` 而非借用**：`ChildBoundary` 要能进 `Arc<dyn BoundarySource>`
-    /// （隐含 `'static`），借用父会把它拽出 `'static`。
+    /// 父回合的边界源：子的 `ChildBoundary` 要透传它的中止状态，故必须是 `Arc` 而非借用（要能进 `Arc<dyn BoundarySource>`）。
     parent_boundary: Option<Arc<dyn BoundarySource>>,
-    /// 后台结果的**跨回合**投递表。
-    ///
-    /// 子 agent 完成时本回合可能已经结束（`tokio::spawn` 是分离任务）⇒ 不能只
-    /// 往回合本地的边界源里 `push`（那份队列随回合销毁）。故统一交给本表：
-    /// 已绑定落点就直接投，否则留表等下回合补投。详见 [`PendingResults`]。
+    /// 后台结果的**跨回合**投递表：子完成时本回合可能已结束，不能只往回合本地边界源 push；详见 [`PendingResults`]。
     results: Arc<PendingResults>,
     /// 进程级的「仍在跑」计数（ADR-0055）—— 父回合的收场判据经它读出。
     live: Arc<LiveSubagents>,
-    /// handle → 在跑的子 agent 的注册项（投递目标 + 主题）。
-    ///
-    /// 与 `results` / `live` 同一条共享路径：已在后台跑着的子 agent 不随 `/resume`
-    /// 重建，它们的 handle 必须汇入**同一份**注册表。
+    /// handle → 在跑的子 agent 的注册项；与 `results` / `live` 同一条共享路径（后台在跑的子 agent 不随 `/resume` 重建）。
     handles: Arc<SubagentHandles>,
 }
 
@@ -971,13 +761,7 @@ impl<'a> AppSubagentRunner<'a> {
         results: Arc<PendingResults>,
         live: Arc<LiveSubagents>,
     ) -> Self {
-        // 子 agent 输出**不进用户屏幕**（只交回最终 summary）⇒ 流中断后丢弃已收到的
-        // 部分输出、重发同一请求是安全的（`Err` 分支不 `append` 消息，会话未被污染）。
-        //
-        // 用 1 次重试：流中断是偶发故障（实测 6307 次 attempt 中 4 次，均在单个
-        // 网关故障窗口内）；一次就能拦住绝大多数，再多只会放大真正的持续故障。
-        //
-        // 在此统一设置（而非调用方）⇒ `new` / `shared` 两个入口不可能漂移。
+        // 子输出不进用户屏幕 ⇒ 流中断后丢弃已收到的部分输出、重发同一请求是安全的（`Err` 分支不 `append`）；用 1 次重试。
         let mut child_limits = child_limits;
         child_limits.stream_interrupt_retries = 1;
 
@@ -1003,29 +787,20 @@ impl<'a> AppSubagentRunner<'a> {
         }
     }
 
-    /// 绑定句柄注册表（`make_runner` 从 [`SubagentSetup`] 转递）。
-    ///
-    /// 与构造分开是为了不改 [`new`](Self::new) 的签名：它的调用点大多是测试，
-    /// 不关心注册表。
+    /// 绑定句柄注册表（从 [`SubagentSetup`] 转递）；不放进 [`new`](Self::new) 是为了不改其签名。
     pub fn with_handles(mut self, handles: Arc<SubagentHandles>) -> Self {
         self.handles = handles;
         self
     }
 
-    /// 绑定回合号（`make_runner` 从 [`SubagentSetup`] 转递）。
-    ///
-    /// 与构造分开是为了不改 [`new`](Self::new) 的签名：它的调用点大多是测试，
-    /// 不关心回合号。
+    /// 绑定回合号（从 [`SubagentSetup`] 转递）；不放进 [`new`](Self::new) 是为了不改其签名。
     pub fn with_turn(mut self, turn: Arc<AtomicU32>) -> Self {
         self.turn = turn;
         self
     }
 }
 
-/// 装配期冻结的派发输入：每回合据此造一份 [`AppSubagentRunner`]。
-///
-/// 冻结的是**子 agent 的固定前缀**（`child_prompt`）与**子预算**（`child_limits` /
-/// `child_budget`）—— 缓存相干性要求它们不含任何时间 / 会话相关量。
+/// 装配期冻结的派发输入（子 agent 的固定前缀与子预算）；缓存相干性要求它们不含任何时间 / 会话相关量。
 pub struct SubagentSetup {
     child_prompt: String,
     /// 探索模式的系统提示；`shared` 未显式给出时回退到 `child_prompt`。
@@ -1035,54 +810,20 @@ pub struct SubagentSetup {
     workspace: PathBuf,
     web: WebConfig,
     dir: Arc<SubagentsDir>,
-    /// 按「模型名 + 构建时档位」缓存实例（跨派发复用；缓存持 `Arc<dyn Model>`，
-    /// 见 runner 的注释）。
+    /// 按「模型名 + 构建时档位」缓存实例（跨派发复用连接池 + TLS）。
     model_cache: SubagentModelCache,
-    /// 后台结果的**跨回合**投递表（`Arc` 跨重建共享）。
-    ///
-    /// 与 `dir` 同理以 `Arc` 传入：工作区切换（`/resume`）会重建本结构，但
-    /// **已在后台跑着的子 agent 并不随之重建** —— 它们完成时写的那份表必须与
-    /// 重建后的新表是**同一个**，否则结果又落进无人读的旧表。
+    /// 后台结果的**跨回合**投递表：`/resume` 会重建本结构，但后台在跑的子 agent 不随之重建，故两边必须是**同一份**。
     results: Arc<PendingResults>,
-    /// 进程级的「仍在跑」计数。
-    ///
-    /// 与 `results` 同一条理由共享所有权：已在后台跑着的子 agent 不随 `/resume` 重建，
-    /// 它们的计数必须汇入**同一份**计数器（供诊断与 UI 读数，不参与回合推进）。
+    /// 进程级的「仍在跑」计数：同 `results` 的理由共享所有权，供诊断与 UI 读数，不参与回合推进。
     live: Arc<LiveSubagents>,
-    /// 当前回合号 —— 句柄 `sa{turn}.{n}` 的回合段。
-    ///
-    /// 与 `results` / `live` 同样跨重建共享：写入方在回合开头，读方是每回合新建的
-    /// [`AppSubagentRunner`]（经 [`make_runner`](Self::make_runner) 转递）。
+    /// 当前回合号 —— 句柄 `sa{turn}.{n}` 的回合段；写入方在回合开头，读方是每回合新建的 [`AppSubagentRunner`]。
     turn: Arc<AtomicU32>,
-    /// handle → 在跑的子 agent 的注册项（投递目标 + 主题）。
-    ///
-    /// 与 `results` / `live` 同一条理由共享所有权：已在后台跑着的子 agent 不随
-    /// `/resume` 重建，它们的 handle 必须汇入**同一份**注册表。
+    /// handle → 在跑的子 agent 的注册项：与 `results` / `live` 同理由跨重建共享，以汇入**同一份**表。
     handles: Arc<SubagentHandles>,
 }
 
 impl SubagentSetup {
-    /// 产物目录**由装配方显式给出**（不在构造期隐式读 `YUSHAN_SUBAGENTS_DIR` / `HOME`）——
-    /// 落点决策与 `WebConfig::from_env` / `sweep_fetched` 同在装配点完成，且测试可注入
-    /// 临时目录，不会写进用户的 `~/.yushan/subagents/`。
-    ///
-    /// `dir` 以 `Arc` 传入、**跨重建共享**（供 [`crate::assembly::AgentFactory`] 用）：
-    /// 工作区切换时同一进程内会多次重建本结构，共享同一份产物目录描述（`Arc` 只复制
-    /// 指针），落点与 sweep 档位因此跨重建一致。
-    /// 后台结果的**跨回合**投递表（`Arc` 跨重建共享）。
-    ///
-    /// 与 `dir` 同理以 `Arc` 传入：工作区切换（`/resume`）会重建本结构，但
-    /// **已在后台跑着的子 agent 并不随之重建** —— 它们完成时写的那份表必须与
-    /// 重建后的新表是**同一个**，否则结果又落进无人读的旧表。
-    ///
-    /// `live` 同理（见 [`LiveSubagents`] 的文档）。
-    ///
-    /// 参数多是必然的：它冻结的是「一次派发需要的全部不变输入」，每个都得能在
-    /// `/resume` 重建后重新给到。拆参数包只会把六个 `Arc::clone` 推给调用方。
-    ///
-    /// 注意：`child_limits` 里的 `stream_interrupt_retries` 由调用方给，本入口**不**覆写
-    /// —— 它与 [`Self::new`] 不同：后者是产品入口，必须无条件开启流中断重试；
-    /// 本入口给测试与恢复路径用，保留调用方的选择。
+    /// 产物目录**由装配方显式给出**（不在构造期隐式读 env / `HOME`），且以 `Arc` 跨重建共享；注意 `child_limits` 里的 `stream_interrupt_retries` 由调用方给，本入口**不**覆写。
     #[allow(clippy::too_many_arguments)]
     pub fn shared(
         child_prompt: String,
@@ -1110,8 +851,7 @@ impl SubagentSetup {
         }
     }
 
-    /// 句柄 `sa{turn}.{n}` 的回合段由此读出 —— 回合号指向**当前**回合（与 `results` /
-    /// `live` 同一份 `Arc` 共享路径：`make_runner` 把同一个 `Arc` 转递给 runner）。
+    /// 句柄 `sa{turn}.{n}` 的回合段由此读出：指向**当前**回合（`make_runner` 转递同一个 `Arc`）。
     pub fn set_turn(&self, turn: u32) {
         self.turn.store(turn, Ordering::Relaxed);
     }
@@ -1123,36 +863,24 @@ impl SubagentSetup {
         self
     }
 
-    /// 绑定句柄注册表（装配端在构造后调用）。
-    ///
-    /// 保留 [`shared`](Self::shared) 的原签名，是为了让未接线的调用方（测试 / 恢复路径）
-    /// 零改动；未注入时每个 setup 自带一份空表（`send` 一律 fail-closed）。
+    /// 绑定句柄注册表；未注入时每个 setup 自带一份空表（`send` 一律 fail-closed）。
     pub fn with_handles(mut self, handles: Arc<SubagentHandles>) -> Self {
         self.handles = handles;
         self
     }
 
-    /// 显式给出探索模式的系统提示（装配端在构造后调用）。
-    ///
-    /// 保留 [`shared`](Self::shared) 的原签名，是为了让未使用探索模式的调用方
-    /// （测试 / 恢复路径）零改动；未设置时探索模式退化为通用提示。
+    /// 显式给出探索模式的系统提示；未设置时探索模式退化为通用提示。
     pub fn with_explore_prompt(mut self, explore_prompt: String) -> Self {
         self.explore_prompt = explore_prompt;
         self
     }
 
-    /// 绑定**本回合**的结果落点 —— 守卫 drop 时解绑。
-    ///
-    /// 调用方必须让守卫活到回合结束（绑定给具名变量，不写 `_`）：中途解绑会让
-    /// 本回合后半程完成的结果只能留表，平白晚一个回合送达。
+    /// 绑定**本回合**的结果落点（守卫 drop 时解绑）；调用方必须让守卫活到回合结束，中途解绑只会平白晚一回合送达。
     pub fn bind_results(&self, sink: Arc<QueueBoundarySource>) -> PendingResultsBinding {
         self.results.bind(sink)
     }
 
-    /// 取走**上一回合遗留**的完成结果（本回合开头的补投入口）。
-    ///
-    /// 子 agent 在回合结束后完成 ⇒ 结果留表；这里把它们交给调用方泵进本回合的
-    /// 边界源。**不在这里 push** —— 落点由调用方持有（与 `bash_bg` 的补投同形）。
+    /// 取走**上一回合遗留**的完成结果：**不在这里 push**，落点由调用方持有（与 `bash_bg` 的补投同形）。
     pub fn take_pending_results(&self) -> Vec<(String, Message)> {
         self.results.take_pending()
     }
@@ -1190,35 +918,14 @@ impl SubagentSetup {
         &self.results
     }
 
-    /// 在跑的子 agent 与主题的**当下快照**（供侧栏投影取用）。
-    ///
-    /// 与 [`Self::pending_results`] 不同：那边返回共享引用（写入方在别处），这边要现取
-    /// 快照 —— 快照的生死判据（`Weak` 是否还能 `upgrade`）只能在使用的那一刻成立。
+    /// 在跑的子 agent 与主题的当下快照：生死判据（`Weak` 能否 upgrade）只能在取快照那一刻成立。
     pub fn live_labels(&self) -> Vec<(String, Arc<str>)> {
         self.handles.live_labels()
     }
 }
 
 impl SubagentRunner for AppSubagentRunner<'_> {
-    /// **后台派发**：回合内解析模型 + 查额度（两者都要读 `config`，不能带进后台），
-    /// 之后把 owned 的 `ChildTask` 交给 `tokio::spawn`。
-    ///
-    /// 任务完成时把结果作为 `Boundary::Deferred` **推进父边界源** ⇒ `BasicLoop` 在
-    /// 下一个轮边界 append 进会话并 emit `DeferredResult`。**模型不需要 poll。**
-    ///
-    /// # 生命周期：结果**跨回合送达**
-    ///
-    /// 父回合**不等**异步子 agent（它的价值是「父回合能继续」）。但「不等」不等于
-    /// 「不送达」：`tokio::spawn` 是分离任务，子 agent 在回合结束后仍会继续跑
-    /// （实测：转录在回合结束后 2~6 分钟才落盘）。它的结果交给 [`PendingResults`]——
-    /// 完成时本回合仍活着就直接进边界源，否则留表、由**下一回合开头**补投。
-    ///
-    /// 故模型即使在本回合没等到，下一回合开头也一定会看到它；不会再出现
-    /// 「子 agent 跑完了、结果却随回合销毁」这种白烧一次派发的情形。
-    ///
-    /// # 孤儿约束
-    ///
-    /// 任务本身仍受 `child_budget` watchdog 约束（最迟到预算时以 `Cancelled` 收尾、转录照写）。
+    /// **后台派发**：父回合不等子 agent，结果作为 `Boundary::Deferred` 在完成时推进父边界源（本回合已结束则留 [`PendingResults`]，下回合开头补投），模型无需 poll。
     fn spawn(
         &self,
         prompt: &str,
@@ -1232,55 +939,40 @@ impl SubagentRunner for AppSubagentRunner<'_> {
         let child_limits = self.child_limits_for(model, mode);
         let results = self.results.clone();
 
-        // 句柄 = `sa{turn}.{n}`：`take_dispatch_slot` 已自增 ⇒ `n` 直接取当前值。
-        // 形如 `sa12.3`，**全局唯一**（回合段 + 回合内序号）—— `subagent_send`
-        // 按句柄寻址，跨回合同名会让它发错目标。
+        // 句柄 = `sa{turn}.{n}`：回合段 + 回合内序号 ⇒ 全局唯一，`subagent_send` 按它寻址。
         let handle = subagent_handle(
             self.turn.load(Ordering::Relaxed),
             self.dispatched.load(Ordering::Relaxed),
         );
-        // 子 agent 自己那份边界源在**这里**建：必须在 `tokio::spawn` **之前**登记，
-        // 否则从拿到句柄到 `execute` 建边界之间有一窗口，父的 `subagent_send` 会落空。
+        // 子自己那份边界源必须在这里、在 `tokio::spawn` 之前建并登记，否则拿句柄到 `execute` 之间父的 `subagent_send` 会落空。
         let own = Arc::new(QueueBoundarySource::new());
         self.handles
             .register(handle.clone(), own.clone(), Arc::from(label));
-        // **先占额、再 spawn**：`ChildTask` 持有守卫 ⇒ `execute` 的每条退出路径
-        // （组装失败 / Ok / Err / future 被 drop）都由 `Drop` 回归。
+        // **先占额、再 spawn**：`ChildTask` 持有守卫 ⇒ `execute` 每条退出路径都由 `Drop` 归还额度。
         let task = self.child_task(resolved, child_limits, self.live.enter(), mode, own);
         let prompt = prompt.to_string();
         let handle_for_task = handle.clone();
 
         tokio::spawn(async move {
             let outcome = task.execute(prompt).await;
-            // 渲染成一条消息交给投递表：本回合还活着 ⇒ 直接进边界源；
-            // 已结束 ⇒ 留表，下一回合开头补投。角色用 `Harness` ⇒ 落盘与
-            // `/resume` 回放都认得出「这不是用户说的话」（回放时事件流已不存在，
-            // 事件类型不再能区分来源，只能靠角色）。
+            // 角色用 `Harness` ⇒ 落盘与 `/resume` 回放都认得出「这不是用户说的话」（回放时已无事件流，只能靠角色）。
             results.deliver(handle_for_task, outcome_message(&outcome));
         });
         Ok(handle)
     }
 
-    /// 向**仍在跑**的后台子 agent 投递一条消息（它在子的下一个轮边界被看到）。
-    ///
-    /// 转给 [`SubagentHandles`]：投不出去（handle 未知 / 已收尾）一律 `Err`，
-    /// 不静默吞。
+    /// 向**仍在跑**的后台子 agent 投递一条消息（子在下一个轮边界看到）；投不出去一律 `Err`，不静默吞。
     fn send(&self, handle: &str, message: &str) -> Result<(), String> {
         self.handles.send(handle, message)
     }
 }
 
-/// 句柄格式化：`sa{turn}.{n}`（回合号 + 回合内第几次派发）。
-///
-/// 抽成自由函数是为了让「句柄形状」有一处唯一定义，且可脱离模型单测。
+/// 句柄格式化：`sa{turn}.{n}`——形状只此一处定义。
 fn subagent_handle(turn: u32, n: u32) -> String {
     format!("sa{turn}.{n}")
 }
 
-/// 把一次派发的结果包成投递用的 `Message`。
-///
-/// 角色是 [`Role::Harness`]：这条输入由 harness 产生、用户没说过 —— 区分来源
-/// 只能靠它（投递表的 `DeferredResult` 事件在 `/resume` 回放时已不存在）。
+/// 把一次派发的结果包成投递用的 `Message`，角色恒 [`Role::Harness`]（用户没说过这条）。
 fn outcome_message(out: &SubagentOutcome) -> Message {
     Message {
         role: Role::Harness,
@@ -1290,9 +982,7 @@ fn outcome_message(out: &SubagentOutcome) -> Message {
     }
 }
 
-/// 把一次派发的结果渲染成**纯文本**（供 `Boundary::Deferred` 的消息正文）。
-///
-/// 诊断前缀 → 摘要 → 转录指针，顺序即契约（`PendingResults` 的读者是模型）。
+/// 把结果渲染成纯文本：诊断前缀 → 摘要 → 转录指针，顺序即契约（读它的是模型）。
 fn render_outcome_text(out: &SubagentOutcome) -> String {
     let mut content = String::new();
     if let Some(d) = &out.diagnostic {
@@ -1314,20 +1004,12 @@ fn render_outcome_text(out: &SubagentOutcome) -> String {
 }
 
 impl AppSubagentRunner<'_> {
-    /// 把「一次派发」需要的**全部输入**收成 [`ChildTask`]。
-    ///
-    /// `model` / `child_limits` 由调用方**在回合内**解析好（解析要读 `config`，
-    /// 而 `config` 是借用、不可 `'static`）⇒ 收成的 `ChildTask` 只含 owned 字段。
-    /// 解析要用的模型（`model` 参数 → 缓存 / 构造；`None` → 父模型）。
-    ///
-    /// 抽出来是因为模型 / 额度的解析要在回合内做，而 `ChildTask` 只收 owned 字段；
-    /// fail-closed 纪律只有这一处。
+    /// 按名解析模型（`None` ⇒ 父模型）；fail-closed 纪律只有这一处。
     fn resolve_model(&self, model: Option<&str>) -> Result<Arc<dyn Model>, String> {
         let owned: Option<Arc<dyn Model>> = match model {
             None => None,
             Some(name) => {
-                // 键含构建时档位：`/effort` 只重建主模型，若这里只按名缓存，
-                // 同名派发会命中旧实例（旧档位）。
+                // 键含构建时档位：`/effort` 只重建主模型，只按名缓存会让同名派发命中旧档位实例。
                 let key = (
                     name.to_string(),
                     self.config.and_then(|c| c.effective_reasoning_effort()),
@@ -1371,18 +1053,7 @@ impl AppSubagentRunner<'_> {
         Ok(())
     }
 
-    /// 子换 model ⇒ 窗口必须按**子模型**取（继承父窗口是**静默错**：32k 模型按 1M
-    /// 判 ⇒ 不压缩 ⇒ 撞窗）。默认继承时不改（与父同值）。
-    ///
-    /// 必须走 `effective_context_window_for`：父级封顶（`context_cap_tokens`）对子
-    /// agent 同样生效，否则子 agent 会绕过上限。
-    ///
-    /// `explore` 额外把轮数压到 [`EXPLORE_MAX_ROUNDS`]：调查任务必须**有界**，
-    /// 到点交卷比「搜遍每个角落」更有价值。父配置更低时保留父的更低值。
-    ///
-    /// 同时给它配上**收卷轮**与墙钟：到点不是直接切断，而是让模型把已找到的东西
-    /// 整理成最终答复 —— 实测撞上限时最后一条 assistant 消息只是一句过渡语，
-    /// 真正的成果全在工具结果里，直接切断等于丢掉整个探索。
+    /// 子换 model ⇒ 窗口按**子模型**取（继承父窗口是静默错），且必须走 `effective_context_window_for` 以继承父级封顶；`explore` 另把轮数压到 [`EXPLORE_MAX_ROUNDS`]。
     fn child_limits_for(&self, model: Option<&str>, mode: SubagentMode) -> RunLimits {
         let mut limits = self.child_limits.clone();
         if let (Some(cfg), Some(name)) = (self.config, model) {
@@ -1427,11 +1098,7 @@ impl AppSubagentRunner<'_> {
     }
 }
 
-/// 一次子 agent 执行的**全部 owned 输入** ⇒ 满足 `'static`，可交给 `tokio::spawn`。
-///
-/// 存在的理由：`AppSubagentRunner` 持有 `config` 的**借用**，不能跨任务存活；
-/// 而异步派发的后台任务必须比回合活得久（至少活到父回合结束）。把执行所需的
-/// 所有东西搬进本结构，借用就留在回合内。
+/// 一次子 agent 执行的**全部 owned 输入**：`AppSubagentRunner` 持有 `config` 的**借用**，不能跨任务存活。
 struct ChildTask {
     model: Arc<dyn Model>,
     child_prompt: String,
@@ -1445,20 +1112,13 @@ struct ChildTask {
     dir: Arc<SubagentsDir>,
     totals: Arc<UsageTotals>,
     parent_boundary: Option<Arc<dyn BoundarySource>>,
-    /// 子 agent 自己那份边界源 —— **由 spawn 侧建并登记**（`subagent_send` 投递到它），
-    /// 这里只持有，`execute` 用它构造 `ChildBoundary`。
+    /// 子自己那份边界源：**由 spawn 侧建并登记**（`subagent_send` 投递到它），这里只持有。
     own: Arc<QueueBoundarySource>,
-    /// 本子 agent 的「在跑」额度（ADR-0055）。
-    ///
-    /// 字段名带下划线：**不读取，只为了持有** —— `execute` 返回与 future 被 drop
-    /// 两条路径都靠它的 `Drop` 把计数减回去。少了它，父回合会钉死在等待里。
+    /// 本子 agent 的「在跑」额度：字段名带下划线因为**只持有不读取**，靠 `Drop` 在每个退出路径归还。
     _live: LiveGuard,
 }
 
-/// 按模式产出子 agent 的工具表。
-///
-/// 探索模式从同一张基础表里**按名字**去掉 `write` / `edit`，不复制构造逻辑 ——
-/// 工具表只有一处装配接缝（`toolset::build_tools`），模式只是过滤器。
+/// 按模式产出子 agent 的工具表：探索表从同一张基础表**按名字**去掉 `write` / `edit`，装配接缝仍只有一处。
 fn child_tools(mode: SubagentMode, workspace: &Path, web: WebConfig) -> Vec<Box<dyn Tool>> {
     let (tools, _hint) = crate::toolset::build_tools(workspace, web);
     match mode {
@@ -1471,11 +1131,7 @@ fn child_tools(mode: SubagentMode, workspace: &Path, web: WebConfig) -> Vec<Box<
 }
 
 impl ChildTask {
-    /// 跑完一个子 agent，返回结果。
-    ///
-    /// **永远返回 `Ok`**：子 agent「跑完了但没跑好」走 `stop_reason` + `diagnostic`
-    /// （ADR-0001 错误结果通道），只有「建不起来」（工具表装配失败）才是 `Err` 语义 ——
-    /// 那种情形在这里折成 `Cancelled` + 诊断文本，而不是 `Err`。
+    /// 跑完一个子 agent：**不返回 `Err`** —— 「跑完但没跑好」走 `stop_reason` + `diagnostic`，连「建不起来」也折成 `Cancelled`。
     async fn execute(self, prompt: String) -> SubagentOutcome {
         let started = Instant::now();
         let parent_cancelled_probe = self.parent_boundary.clone();
@@ -1519,11 +1175,9 @@ impl ChildTask {
         };
 
         let child_boundary = ChildBoundary::new_with_own(self.parent_boundary.clone(), self.own);
-        // 自己那份边界源（watchdog 往这里 `push(Abort)`）。先取出 `Arc` 副本 ——
-        // `child_boundary` 本身要 move 进 `Arc`（供 `AgentPorts` 持有）。
+        // 先取出 `Arc` 副本 —— `child_boundary` 本身要 move 进 `Arc`（供 `AgentPorts` 持有）。
         let child_own = child_boundary.own();
-        // watchdog：到点向**子自己的**边界源 push(Abort)，子在轮边界优雅收尾。
-        // 必须 `AbortOnDropHandle` —— 否则外闸 drop 子 future 时该任务会孤儿化并沉睡到预算到点。
+        // watchdog 到点向**子自己的**边界源 push(Abort)，子在轮边界优雅收尾；必须 `AbortOnDropHandle`，否则外闸 drop 子 future 时会孤儿化。
         let handle = {
             let own = child_own.clone();
             let budget = self.child_budget;
@@ -1535,8 +1189,7 @@ impl ChildTask {
         let _watchdog_guard = tokio_util::task::AbortOnDropHandle::new(handle);
 
         let mut session = MemorySession::new();
-        // 产物序号先分配：journal 与最终 `.md` 必须共用同一份（崩溃残留可配对）。
-        // `JournalingSink::new` 在 journal 路径碰撞时会换号，最终号码以 `sink.seq()` 为准。
+        // 产物序号先分配：journal 与最终 `.md` 共用同一份（崩溃残留可配对），实际号码以 `sink.seq()` 为准。
         let seq = next_seq();
         let mut sink = JournalingSink::new(&self.dir, seq);
         let result = child
@@ -1554,8 +1207,7 @@ impl ChildTask {
         let raw_tool_results = collect_raw_tool_results(sink.events());
         // journal 与 `.md` 共用 sink 最终采用的序号（§见 `JournalingSink::new`）。
         let seq = sink.seq();
-        // 转录写失败时 journal 会被保留，诊断里得带上它的位置；但它可能从未落过盘
-        // （打开失败降级为纯内存 / 零事件），故同时取一份「有字节」快照。
+        // journal 可能从未落过盘（打开失败降级 / 零事件），故诊断前另取一份「有字节」快照。
         let journal_path = self.dir.journal_path(seq);
         let journal_has_bytes = sink.has_journal_bytes();
 
@@ -1598,12 +1250,7 @@ impl ChildTask {
                 }
             }
             Err(e) => {
-                // 「跑都跑不起来」仍尽量留转录；错误文本只进诊断。
-                //
-                // 用 `Failed` 而非 `Cancelled`：这里是**故障**（provider 错误、
-                // 流中断等），不是用户取消。归成 `Cancelled` 会让诊断行变成
-                // `stop_reason=cancelled cause=unknown error=...provider error...`
-                // —— 自相矛盾，且把真故障埋在「用户取消」里。
+                // 这里用 `Failed` 而非 `Cancelled`：provider 错误 / 流中断是**故障**，不是用户取消，归成取消会让诊断行自相矛盾。
                 let stop_reason = StopReason::Failed;
                 // 不是取消 ⇒ 不该有取消归因（`cancel_cause` 已按此语义实现）。
                 let cause = None;
@@ -1637,10 +1284,7 @@ impl ChildTask {
         }
     }
 }
-/// 转录写失败时的一条诊断细节：journal 真有字节才给路径，否则如实说不可用。
-///
-/// 降级（journal 打不开）或零事件的派发从未创建过该文件 —— 给出路径会让排障者去
-/// 找一个不存在的现场。
+/// 转录写失败时的一条诊断细节：journal 真有字节才给路径，否则如实说不可用（否则让人去找不存在的现场）。
 fn push_journal_location(details: &mut Vec<String>, journal_path: &Path, has_bytes: bool) {
     if has_bytes {
         details.push(format!("journal kept at {}", journal_path.display()));
@@ -1741,25 +1385,14 @@ fn collect_raw_tool_results(events: &[AgentEvent]) -> HashMap<ToolCallId, String
     results
 }
 
-/// 追加在子 agent 任务正文之后的一行要求：让子 agent 按 `## Files` 节汇报产物。
-///
-/// **放 messages 不放 system** —— 放 system 就是每轮前缀变动（破缓存）。
+/// 追加在子 agent 任务正文之后的一行要求：**放 messages 不放 system** —— 放 system 就是每轮前缀变动（破缓存）。
 const CHILD_TASK_SUFFIX: &str = "\n\nWhen you are done, end your reply with a `## Files` section \
      listing the files you created or changed (write `(none)` if you changed nothing).";
 
-/// `explore` 到点时的收卷提示（交给 `ys_loop` 的 `RunLimits::final_report_prompt`）。
-///
-/// 与系统提示里的 `EXPLORE_REPORT_FORMAT` 同向（先一句结论、再 `path:line — fact`），
-/// 但**必须自包含**：它是末尾追加的一条 `User` 消息，模型此刻已被探索带偏，
-/// 不能假设它还记得系统提示里的格式要求。
-///
-/// 只要求「用已有结果作答」，**不**要求它再做任何检索 —— 后者正是要停止的事。
+/// `explore` 到点时的收卷提示：**必须自包含**（模型此刻已被探索带偏，不能假设它还记得系统提示的格式），且不要求再做任何检索。
 const EXPLORE_FINAL_REPORT_PROMPT: &str = "The exploration budget is spent.";
 
-/// 保证摘要尾部有一段**固定形状**的产物节（ADR-0022 决策 16）。
-///
-/// 把「这一段在不在」从**子 agent 的自觉**变成 **runner 的保证**：父能可靠区分
-/// 「没产物」与「忘了报」。**只保证格式，不保证内容完整**。
+/// 保证摘要尾部有一段**固定形状**的产物节（ADR-0022 决策 16）：把「这一段在不在」从子的自觉变成 runner 的保证，只保证格式不保证内容。
 fn ensure_files_section(summary: &str) -> String {
     if summary.contains("## Files") {
         return summary.to_string();
@@ -1767,21 +1400,7 @@ fn ensure_files_section(summary: &str) -> String {
     format!("{summary}\n\n## Files\n(none)")
 }
 
-/// 从子会话取一段给父看的摘要（**硬截断**）。
-///
-/// 三条回退路径，按「信息密度」排序：
-/// 1. `final_message`（模型最后一次带正文的答复）—— 通常就是它整理好的报告；
-/// 2. 会话里**最后一条带正文的 assistant 消息**；
-/// 3. **工具结果**：探索形态下模型常把事实放在工具结果里、正文只写一句过渡语
-///    （实测：8 轮里只有第 1 轮有正文，而关键符号全在 `bash` 输出里）。此时不抢险
-///    就等于丢掉整场探索。
-///
-/// ⚠️ 第 2 条**必须按角色过滤**：工具结果与 `Steer` 都走 `Role::User`，不过滤就会把
-/// 用户的任务原文（或一条工具结果）当成摘要返回 —— 那比空摘要更糟，因为父 agent 会
-/// 以为子 agent 什么都没找到而重新派发。
-///
-/// 第 3 条取**最后一条**而非拼接：工具结果动辄几 KB，拼几条就撞 `MAX_SUMMARY_BYTES`，
-/// 而末尾那条往往就是模型临收卷前看的那一眼。
+/// 从子会话取一段给父看的摘要（**硬截断**），回退顺序：`final_message` → 最后一条带正文的 assistant → 工具结果；第 2 条**必须按角色过滤**（工具结果与 `Steer` 都是 `Role::User`）。
 fn transcript_summary(session: &MemorySession, final_message: Option<&ys_core::Message>) -> String {
     let text = final_message
         .map(text_of)
@@ -1805,9 +1424,7 @@ fn transcript_summary(session: &MemorySession, final_message: Option<&ys_core::M
     truncate_bytes(&text, MAX_SUMMARY_BYTES)
 }
 
-/// 把一条消息里的**工具结果**拼成文本（非工具结果的消息返回空串）。
-///
-/// 与 [`text_of`] 互补：后者只认 `Text`，而探索的成果主要在 `ToolResult` 里。
+/// 把一条消息里的工具结果拼成文本（非工具结果的消息返回空串）：探索的成果主要在 `ToolResult` 里，[`text_of`] 只认 `Text`。
 fn tool_text_of(m: &ys_core::Message) -> String {
     m.content
         .iter()
@@ -1819,11 +1436,7 @@ fn tool_text_of(m: &ys_core::Message) -> String {
         .join("\n")
 }
 
-/// 把一条消息里的**文本**拼成文本（`Image` 块渲染成图片标记，其余块返回空）。
-///
-/// 图片**不重传给父 agent**（父 agent 的请求里没有这个 `Image` 块），回传的只是
-/// **可识别的引用**：路径 + 档位，与 TUI 的 `[image: …]` 同一个形态 —— 父 agent 看到
-/// 它就知道「子 agent 手里有张图、在哪」，而不是一句 `[unknown content block]`。
+/// 把一条消息里的文本拼成文本：图片**不重传给父 agent**，只给可识别的引用（路径 + 档位）。
 fn text_of(m: &ys_core::Message) -> String {
     m.content
         .iter()
@@ -1836,9 +1449,7 @@ fn text_of(m: &ys_core::Message) -> String {
         .join("\n")
 }
 
-/// 图片块在子 agent 回传文本里的引用形态：`[image: /path (high)]`。
-///
-/// 返回 `&str` 不行（要拼接档位），故返回 `String`。路径超长时保留文件名。
+/// 图片块的引用形态：`[image: /path (high)]`；路径超长时保留文件名。
 fn image_ref(path: &str, detail: Option<ys_core::ImageDetail>) -> String {
     const MAX_CHARS: usize = 120;
     let len = path.chars().count();
@@ -1930,10 +1541,7 @@ fn transcript_body(
     out
 }
 
-/// 在 `## Run` 之前写 harness 提醒节。
-///
-/// 提醒只进本轮请求的局部 `request_messages`、不落 session，所以转录里**只能**
-/// 从事件流看到它们。没有提醒时**整节不输出** —— 既有转录逐字节不变。
+/// 在 `## Run` 之前写 harness 提醒节：提醒只进局部 `request_messages`、不落 session，故转录里只能从事件流看到；无提醒时整节不输出。
 fn write_advice_section(out: &mut String, events: &[AgentEvent]) {
     let mut header_written = false;
     for event in events {
@@ -1957,8 +1565,7 @@ fn write_advice_section(out: &mut String, events: &[AgentEvent]) {
     }
 }
 
-/// 提醒类别的转录形态：小写 snake_case（`narration` / `batch` / `soft_round` /
-/// `final_report`），与 `AdviceKind` 的 serde 形态一致。
+/// 提醒类别的转录形态：小写 snake_case，与 `AdviceKind` 的 serde 形态一致。
 fn advice_kind_label(kind: &AdviceKind) -> &'static str {
     match kind {
         AdviceKind::Narration => "narration",
@@ -1980,11 +1587,7 @@ fn truncate_bytes(s: &str, max: usize) -> String {
     format!("{}\n…[truncated]", &s[..end])
 }
 
-/// 把一条事件序列化成 journal 的一行（含结尾换行）。
-///
-/// `ToolResult` 的正文按 [`JOURNAL_MAX_TOOL_RESULT_BYTES`] 截断（字符边界安全）并标注
-/// 丢弃的字节数 —— 崩溃现场的价值在「跑到哪、调了什么」，不在完整工具输出。截断只发生
-/// 在序列化副本上，内存里的事件保持完整。
+/// 把一条事件序列化成 journal 的一行（含结尾换行）：`ToolResult` 正文截断只发生在序列化副本上，内存里的事件保持完整。
 fn journal_json_line(event: &AgentEvent) -> Option<String> {
     let mut line = match event {
         AgentEvent::ToolResult { id, result } => {
@@ -2014,11 +1617,7 @@ fn journal_json_line(event: &AgentEvent) -> Option<String> {
     Some(line)
 }
 
-/// 解析 `mode` 参数：缺省 / `"general"` ⇒ `General`；`"explore"` ⇒ `Explore`；
-/// 其余任何值（含非字符串）⇒ `InvalidInput`。
-///
-/// fail-closed：拼错模式名时静默回退成 `general` 会让调用方以为拿到了只读 agent，
-/// 实际却给了写权限 —— 这类「静默的谎」必须报错。
+/// 解析 `mode` 参数；其余任何值（含非字符串）⇒ `InvalidInput`：静默回退 `general` 会让调用方以为拿到了只读 agent、实际却有写权限。
 fn parse_subagent_mode(input: &Value) -> Result<SubagentMode, ToolError> {
     match input.get("mode") {
         None => Ok(SubagentMode::General),
@@ -2030,15 +1629,7 @@ fn parse_subagent_mode(input: &Value) -> Result<SubagentMode, ToolError> {
     }
 }
 
-/// **后台**派发工具：立刻返回句柄，子 agent 在后台跑；**结果会自动注入会话**。
-///
-/// 存在的理由（实测，会话 `1792579023_125340094`）：派发一旦占住父回合 ——
-/// 14 次派发累计阻塞 **3,605 s**，最长一次 **965 s**；而 turn 16 的三次派发
-/// 分在**三轮**里（965 / 511 / 355 s）⇒ 串行 1,831 s，同一批只需 965 s。
-/// 后台派发让父回合在这些时间里可以继续干活。
-///
-/// **不需要 poll**：完成时结果作为 `Boundary::Deferred` 注入，`BasicLoop` 在下一个
-/// 轮边界 append 进会话 ⇒ 模型不必记句柄、也不可能「忘记取」。
+/// **后台**派发工具：立刻返回句柄，**结果自动注入会话**（`Boundary::Deferred`，无需 poll）；派发占住父回合的实测代价是 14 次累计阻塞 3,605 s。
 pub struct SubagentAsyncTool;
 
 impl SubagentAsyncTool {
@@ -2086,8 +1677,7 @@ impl Tool for SubagentAsyncTool {
             .get("prompt")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidInput("`prompt` 必填".into()))?;
-        // 主题是 schema 里的必填项，缺了就报错 —— 给个空串会让侧栏出现「无标题项」
-        // 这种静默降级（用户看不出是模型没给，还是 UI 丢了）。
+        // 空串会让侧栏出现「无标题项」这种静默降级（用户看不出是模型没给还是 UI 丢了）。
         let label = input
             .get("description")
             .and_then(|v| v.as_str())
@@ -2112,10 +1702,7 @@ impl Tool for SubagentAsyncTool {
     }
 }
 
-/// **向仍在跑的后台子 agent 发一条消息**（`subagent_async` 的配套工具）。
-///
-/// 投递进该子 agent **自己那份**边界源，它在子的下一个轮边界被取到（`ChildBoundary::take`）
-/// ⇒ `BasicLoop` append 进子的会话并 `continue`。工具只入队、不等待，故可并发。
+/// 向仍在跑的后台子 agent 发一条消息：投递进**自己那份**边界源（子在下一个轮边界取到），工具只入队不等待，故可并发。
 pub struct SubagentSendTool;
 
 impl SubagentSendTool {
@@ -2179,8 +1766,7 @@ mod tests {
     use std::collections::VecDeque;
     use ys_core::Role;
 
-    /// 句柄形如 `sa{turn}.{n}`：回合段来自共享的回合号 ⇒ 不同回合的同序号派发不撞名；
-    /// 回合内序号递增。
+    /// 句柄 `sa{turn}.{n}`：回合段来自共享的回合号 ⇒ 不同回合的同序号派发不撞名。
     #[test]
     fn subagent_handle_carries_turn_and_sequence() {
         assert_eq!(subagent_handle(1, 1), "sa1.1");
@@ -2193,8 +1779,7 @@ mod tests {
         assert_eq!(subagent_handle(1, 2), "sa1.2", "回合内序号递增");
     }
 
-    /// 回合号经 `with_turn` → `make_runner` 转递：runner 拿到的是 setup 里那**同一份**
-    /// 原子（回合开头的写入方对两份都可见）。
+    /// 回合号经 `with_turn` → `make_runner` 转递：runner 拿到的是 setup 里**同一份**原子。
     #[test]
     fn make_runner_inherits_turn_from_setup() {
         let base = unique_subagent_test_dir("runner_turn");
@@ -2239,10 +1824,7 @@ mod tests {
         assert_eq!(parent.take(), Some(Boundary::Abort));
     }
 
-    /// `subagent_send` 的通路：注册后按 handle 投递，子在**自己那份**队列里以 `Steer`
-    /// 取到它，且角色是 `User`（`Harness` 会让子转录误称「父 harness 说过话」）。
-    ///
-    /// 变异：投给父的边界源 ⇒ `own.take()` 空、父队列非空 ⇒ 变红。
+    /// `subagent_send` 的通路：子在**自己那份**队列里以 `Steer` 取到它；投给父的边界源就会串台。
     #[test]
     fn subagent_send_queues_steer_into_the_child_queue() {
         let handles = SubagentHandles::default();
@@ -2272,10 +1854,7 @@ mod tests {
         }
     }
 
-    /// fail-closed：handle 不存在 / 子已收尾 ⇒ `Err`，正文列出当前有效的 handle；
-    /// 失效条目在查询时被清理。
-    ///
-    /// 变异：把 `send` 的 `None` 分支改成 `Ok(())` ⇒ 两条 `unwrap_err` 都变红。
+    /// fail-closed：handle 不存在 / 子已收尾 ⇒ `Err` 且正文列出当前有效 handle；失效条目在查询时清理。
     #[test]
     fn subagent_send_fails_closed_when_handle_is_unknown_or_finished() {
         let handles = SubagentHandles::default();
@@ -2339,9 +1918,6 @@ mod tests {
     }
 
     /// 投递表的三种状态：已绑定 ⇒ 直接进队列；未绑定 ⇒ 留表；绑定后补投。
-    ///
-    /// 变异：① `deliver` 在未绑定时直接丢弃 ⇒ 第 2 段变红；
-    ///       ② `deliver` 忽略落点恒留表 ⇒ 第 1 段变红。
     #[test]
     fn pending_results_delivers_when_bound_and_queues_when_not() {
         let results = Arc::new(PendingResults::default());
@@ -2369,8 +1945,6 @@ mod tests {
     }
 
     /// 解绑只在**代数仍相同**时生效：晚 drop 的旧守卫不得抹掉新回合的落点。
-    ///
-    /// 变异：`unbind` 不看代数（恒清空）⇒ 第二个守卫 drop 后新落点丢失 ⇒ 变红。
     #[test]
     fn pending_results_stale_binding_does_not_clobber_newer_one() {
         let results = Arc::new(PendingResults::default());
@@ -2390,11 +1964,7 @@ mod tests {
         assert!(first.take().is_none(), "旧落点不该拿到结果");
     }
 
-    /// **子 agent 结果的角色是 `Harness`**：harness 派发的输入，用户没说过。
-    ///
-    /// `/resume` 回放时 `DeferredResult` 事件已不存在 ⇒ 区分来源只能靠角色。
-    ///
-    /// 变异：`outcome_message` 把角色写回 `Role::User` ⇒ 本用例变红。
+    /// 子 agent 结果的角色恒 `Harness`：`/resume` 回放时 `DeferredResult` 事件已不存在，区分来源只能靠角色。
     #[test]
     fn subagent_outcome_message_is_marked_as_harness_not_user() {
         let outcome = SubagentOutcome {
@@ -2447,10 +2017,7 @@ mod tests {
             d.prompt_cache_miss_tokens, None,
             "`miss` 恒 `None`：由 `input − hit` 推导，不落地"
         );
-        // 该次调用 miss = saturating_sub(input − hit)：
-        //   (input=3, hit=1) ⇒ miss=2 ；(input=4, hit=6) ⇒ miss=0（provider 异常，饱和）
-        // 故累加结果是 (1+6, 2+0) = (7, 2)。
-        // 若从聚合 input 派生（7 − 7 = 0）会错成 (7, 0)。
+        // miss = saturating_sub(input − hit)：(input=3, hit=1) ⇒ 2；(input=4, hit=6) ⇒ 0（provider 异常饱和）。
         assert_eq!(
             cache,
             Some((7, 2)),
@@ -2459,14 +2026,7 @@ mod tests {
         assert_eq!(t.drain().0.input_tokens, 0, "drain 后清零");
     }
 
-    /// **M8 变异测试**：混合上报时 `(hit, miss)` 必须逐次累加，不能从聚合 `input` 派生。
-    ///
-    /// 构造：子调用 A `(input=1000, hit=900)`、B `(input=1000, hit=None)`。
-    /// - 正确（逐次累加）：`(900, 100)` ⇒ 命中率 90%
-    /// - 若从聚合 `input` 派生：`input=2000, hit=900` ⇒ `(900, 1100)` ⇒ 命中率 45%
-    ///
-    /// 变异：把 `drain` 的第二个返回值改成 `usage.cache_split()`
-    /// （即从聚合 `Usage` 派生）⇒ 本用例从 `(900,100)` 变 `(900,1100)` ⇒ 变红。
+    /// `(hit, miss)` 必须逐次累加：A `(1000, 900)` + B `(1000, 未报)` ⇒ `(900, 100)`；从聚合 `input` 派生会得 `(900, 1000)`。
     #[test]
     fn usage_totals_cache_readings_accumulate_per_call() {
         let t = UsageTotals::default();
@@ -2490,9 +2050,7 @@ mod tests {
         );
     }
 
-    /// 子调用全都不报缓存命中 ⇒ 上卷为 `None`（未上报，不得伪造 0）。
-    ///
-    /// 变异说明：把 `drain` 的 `prompt_cache_hit_tokens` 改成恒 `Some(hit)` ⇒ 本测试变红。
+    /// 子调用全都不报缓存命中 ⇒ 上卷为 `None`（未上报不得伪造 0）。
     #[test]
     fn usage_totals_cache_hit_none_when_unreported() {
         let t = UsageTotals::default();
@@ -2505,9 +2063,6 @@ mod tests {
     }
 
     /// 有一个子调用报 `Some(0)` ⇒ 上卷为 `Some(0)`（真 0 不能折叠成 `None`）。
-    ///
-    /// 变异说明：`add` 里按 `v > 0` 而非 `Some(_)` 置位 ⇒ 本测试变红；
-    /// `drain` 里写成 `(hit > 0).then_some(...)` ⇒ 本测试同样变红。
     #[test]
     fn usage_totals_cache_hit_keeps_reported_zero() {
         let t = UsageTotals::default();
@@ -2519,9 +2074,7 @@ mod tests {
         assert_eq!(t.drain().0.prompt_cache_hit_tokens, Some(0));
     }
 
-    /// 子调用全都不报 reasoning ⇒ 上卷为 `None`（未上报，不得伪造 0）。
-    ///
-    /// 变异说明：把 `drain` 的 `reasoning_tokens` 改成恒 `Some(reasoning)` ⇒ 本测试变红。
+    /// 子调用全都不报 reasoning ⇒ 上卷为 `None`（未上报不得伪造 0）。
     #[test]
     fn usage_totals_reasoning_none_when_unreported() {
         let t = UsageTotals::default();
@@ -2539,9 +2092,6 @@ mod tests {
     }
 
     /// 有一个子调用报 `Some(0)` ⇒ 上卷为 `Some(0)`（真 0 不能折叠成 `None`）。
-    ///
-    /// 变异说明：`add` 里按 `v > 0` 而非 `Some(_)` 置位 ⇒ 本测试变红；
-    /// `drain` 里写成 `(reasoning > 0).then_some(...)` ⇒ 本测试同样变红。
     #[test]
     fn usage_totals_reasoning_keeps_reported_zero() {
         let t = UsageTotals::default();
@@ -2554,9 +2104,6 @@ mod tests {
     }
 
     /// 多次上报 ⇒ 相加；`None` 不影响已上报的累计。
-    ///
-    /// 变异说明：把 `add` 的 `reasoning` 累加删掉 / 恒置 0 ⇒ 断言变红；
-    /// 把 `drain` 硬写 `None`（修复前的行为）⇒ 断言同样变红。
     #[test]
     fn usage_totals_reasoning_sums_reported_values() {
         let t = UsageTotals::default();
@@ -2602,12 +2149,7 @@ mod tests {
         );
     }
 
-    /// `mode` 解析：缺省 / `"general"` ⇒ `General`，`"explore"` ⇒ `Explore`，
-    /// 其余值（含非字符串）⇒ `InvalidInput`。
-    ///
-    /// 变异 1：缺省分支返回 `Explore` ⇒ 第一条变红。
-    /// 变异 2：未知值静默回退 `General` ⇒ `bogus` 断言变红。
-    /// 变异 3：非字符串走 `and_then(as_str)` 落到缺省 ⇒ 最后一条变红。
+    /// `mode` 解析的 fail-closed 面：其余值（含非字符串）⇒ `InvalidInput`，不得静默回退 `General`。
     #[test]
     fn subagent_mode_parses_and_rejects_unknown() {
         assert_eq!(
@@ -2633,11 +2175,7 @@ mod tests {
         ));
     }
 
-    /// 派发工具的 `mode` 描述必须交代**何时**该用 `explore`（多个独立、多轮），
-    /// 以及小查找**不该**派发 —— 否则模型只会看到「只读、带引用」，把它当廉价查找工具。
-    ///
-    /// 变异：删掉 `SEVERAL INDEPENDENT exploration questions` 或 `search directly`
-    /// ⇒ 对应断言变红。
+    /// `mode` 描述必须交代**何时**该用 `explore` 及小查找**不该**派发，否则模型只看到「只读、带引用」，会把它当廉价查找工具。
     #[test]
     fn subagent_mode_description_states_when_to_explore() {
         let tool = SubagentAsyncTool::new();
@@ -2657,12 +2195,7 @@ mod tests {
         );
     }
 
-    /// 探索子表恰 8 元且**不含** `write` / `edit`；通用子表仍 10 元。
-    ///
-    /// 变异 1：`Explore` 分支原样返回基础表 ⇒ 元数与名字断言变红。
-    /// 变异 2：过滤器改成去掉 `read` ⇒ 名字序列断言变红。
-    /// 变异 3：把 `ocr` / `view_image` 加进排除集 ⇒ 名字序列与元数变红（两者都是
-    /// 只读本地输入，有意留在 explore 的）。
+    /// 探索子表恰 8 元且**不含** `write` / `edit`（`ocr` / `view_image` 是只读本地输入，有意留在 explore）。
     #[test]
     fn explore_child_toolset_is_eight_without_writers() {
         use ys_tools_web::FetchedDir;
@@ -2702,13 +2235,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 模式在**真实子执行路径**上生效：`execute` 按 mode 选提示与工具表。
-    ///
-    /// 只测 `child_tools` 不够 —— 若 `ChildTask` 不把 `mode` 带进去，选择函数再对也没用。
-    /// 这里从 `ChildTask::execute` 的真实路径进去，读模型实际收到的 `system` / `tools`。
-    ///
-    /// 变异 1：`execute` 恒用 `self.child_prompt` ⇒ 第二条 system 断言变红。
-    /// 变异 2：`child_task` 丢掉 `mode`（恒 `General`）⇒ 第二条 tools 断言变红。
+    /// 模式在**真实子执行路径**上生效：`ChildTask` 不把 `mode` 带进去时，选择函数再对也没用。
     #[tokio::test]
     async fn mode_selects_prompt_and_toolset_at_the_child_runner() {
         use ys_tools_web::FetchedDir;
@@ -2765,8 +2292,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 端到端：`AppSubagentRunner` 用一个 `MockModel` 跑一个真子 agent（独立会话），
-    /// 断言摘要来自子 agent、usage 上卷、转录落盘。
+    /// 端到端：`AppSubagentRunner` 用 `MockModel` 跑真子 agent（独立会话），摘要来自子、usage 上卷、转录落盘。
     #[tokio::test]
     async fn app_runner_runs_isolated_child_and_persists_transcript() {
         use ys_model::{FinishReason, ModelError, ModelEventSink, ModelRequest, ModelResponse};
@@ -2916,13 +2442,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// **P0**：具名模型缓存的键必须包含**有效推理强度**。
-    ///
-    /// 同一模型名、有效强度 `high`（配置默认）与覆盖为 `max` 两次派发 ⇒ factory
-    /// 被调用两次、缓存两条、两次摘要来自各自档位构建的实例。
-    ///
-    /// 变异：把 `SubagentModelCache` 的键改回 `String`（只用名字）⇒ 第二次派发命中旧实例，
-    /// factory 只调用一次 ⇒ `seen.len()` 与第二条摘要断言变红。
+    /// 具名模型缓存的键必须含**有效推理强度**：只按名缓存会让 `max` 档派发命中 `high` 档旧实例。
     #[tokio::test]
     async fn named_model_cache_key_includes_effort() {
         use ys_model::{FinishReason, ModelError, ModelEventSink, ModelRequest, ModelResponse};
@@ -3055,12 +2575,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// **U9**：图片块在子转录里**可识别**，不再是 `[unknown content block]`。
-    ///
-    /// 两种档位形态各一条：`detail: None` ⇒ 不写括号；`Some` ⇒ 小写档位。只显示路径，
-    /// 字节从未进入消息（`ContentBlock::Image` 本来就只存路径）。
-    ///
-    /// **变异**：把 `transcript_body` 的 `Image` 臂删回 `_ =>` ⇒ 两个断言同时变红。
+    /// 图片块在子转录里**可识别**（不再落到 `[unknown content block]`）：只显示路径，`detail: None` 不写括号。
     #[tokio::test]
     async fn transcript_body_renders_image_refs() {
         let mut s = MemorySession::new();
@@ -3099,10 +2614,7 @@ mod tests {
         );
     }
 
-    /// **U9**：回传给父 agent 的摘要里，图片同样保留为**可识别的引用**。
-    ///
-    /// 父 agent 看不到子 agent 的 `Image` 块（那会需要跨 agent 重传图片），但它必须
-    /// 知道「子 agent 手里有张图、在哪」 —— 故是路径引用而不是 `[unknown content block]`。
+    /// 回传给父 agent 的摘要里图片同样是**可识别的引用**：父看不到子的 `Image` 块，但必须知道「有张图、在哪」。
     #[test]
     fn text_of_renders_image_as_reference() {
         let m = Message {
@@ -3145,10 +2657,7 @@ mod tests {
         let _ = Role::User;
     }
 
-    /// `## Advice` 节：有提醒时才出现，无提醒时整节缺席（保持既有转录不变）。
-    ///
-    /// 变异：把 `write_advice_section` 改成无条件写标题 ⇒ 第二条断言变红；
-    /// 把 `threshold` 打印成恒定 `None` ⇒ 第一条变红。
+    /// `## Advice` 节：有提醒时才出现，无提醒时整节缺席（既有转录逐字节不变）。
     #[test]
     fn transcript_renders_advice_section() {
         let s = MemorySession::new();
@@ -3210,8 +2719,6 @@ mod tests {
     }
 
     /// journal 只在**异步** `emit` 落盘；`try_emit` 是流式快路径，绝不写盘。
-    ///
-    /// 变异：让 `try_emit` 也写盘 ⇒ 第一段断言变红。
     #[tokio::test]
     async fn journaling_sink_writes_on_emit_only() {
         static COUNTER: AtomicU64 = AtomicU64::new(10);
@@ -3262,8 +2769,6 @@ mod tests {
     }
 
     /// 正常走完一次派发 ⇒ `.md` 存在、`.live.jsonl` 已删。
-    ///
-    /// 变异：把 `finish_transcript` 里的 `remove_file` 去掉 ⇒ 变红。
     #[tokio::test]
     async fn journal_removed_after_transcript_written() {
         use ys_model::MockModel;
@@ -3319,11 +2824,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// journal 里的超长 `ToolResult` 正文截到 4 KiB，且按**字符边界**截断。
-    ///
-    /// 变异：① 去掉 `truncate_journal_tool_result` 调用 ⇒ 正文长度断言变红；
-    ///       ② 把边界回退（`is_char_boundary` 循环）删掉 ⇒ 用多字节字符时 `&s[..max]`
-    ///          切在字符中间，截断处出现替换符 / 长度断言变红。
+    /// journal 里的超长 `ToolResult` 正文截到 4 KiB，且必须在**字符边界**上截断。
     #[tokio::test]
     async fn journal_truncates_large_tool_results() {
         let base = unique_subagent_test_dir("journal_truncate");
@@ -3394,10 +2895,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 触顶后停写，只留**一条** `{"truncated":true}` 标记行，文件不得远超上限。
-    ///
-    /// 变异：① 去掉 `append_line` 的上限判断 ⇒ 文件远超上限；
-    ///       ② 把 `truncated` 标志去掉（只判一次）⇒ 末尾出现多条标记行。
+    /// 触顶后停写，只留**一条** `{"truncated":true}` 标记行。
     #[tokio::test]
     async fn journal_stops_at_size_limit() {
         let base = unique_subagent_test_dir("journal_limit");
@@ -3428,21 +2926,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 两个场景：
-    /// - ① journal 根本没开成（降级纯内存）⇒ 诊断必须说 `journal unavailable`，不得给假线索；
-    /// - ② journal 真有字节、`.md` 写不成 ⇒ journal 留存且内容完整。
-    ///
-    /// `push_journal_location` 的 `has_bytes=true` 分支由
-    /// `journal_location_reported_only_when_bytes_exist` 单独覆盖 —— 场景 ② 走的是
-    /// 直接调用，不产生诊断。
-    ///
-    /// 变异：① 诊断无条件 push `journal kept at <path>` ⇒ ① 的 `journal unavailable` 与
-    ///       「不含 `.live.jsonl`」两断言变红；
-    ///       ② `finish_transcript` 在写失败时也 `remove_file` ⇒ ② 的 `.live.jsonl` 残留断言变红。
+    /// journal 没开成 ⇒ 诊断必须说 `journal unavailable` 不得给假线索；journal 有字节且 `.md` 写不成 ⇒ journal 留存。
     #[tokio::test]
     async fn journal_kept_when_transcript_write_fails() {
-        // ① 派发路径：`.md` 写不进去（目录位置被普通文件占住）⇒ journal 也开不成，
-        //    诊断必须如实说不可用。
+        // ① 派发路径：`.md` 写不进去（目录位置被普通文件占住）⇒ journal 也开不成。
         let base = unique_subagent_test_dir("journal_kept");
         let blocker = base.join("not-a-directory");
         std::fs::write(&blocker, "file blocks create_dir_all").unwrap();
@@ -3503,13 +2990,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base2);
     }
 
-    /// `push_journal_location` 的另一支：journal 真有字节时，诊断必须给出可用的路径。
-    ///
-    /// 与 `journal_kept_when_transcript_write_fails` 的场景 ① 合起来覆盖两个分支 ——
-    /// 那一支断言「没现场就不给路径」，这一支断言「有现场就必须给」。
-    ///
-    /// 变异：删掉 `push_journal_location` 的 `if has_bytes` 判断、永远 push
-    /// `journal unavailable` ⇒ 本用例红。
+    /// [`push_journal_location`] 的另一支：journal 真有字节时诊断**必须**给出可用的路径。
     #[test]
     fn journal_location_reported_only_when_bytes_exist() {
         let path = std::path::Path::new("/tmp/example_journal.live.jsonl");
@@ -3547,9 +3028,6 @@ mod tests {
     }
 
     /// `create_new` 防 pid 复用：目标 journal 已存在时换号，绝不追加。
-    ///
-    /// 变异：把 `create_new(true)` 换回 `create(true).append(true)` ⇒ 文件被追加变大，
-    /// `seq()` 也不变，两段断言同时变红。
     #[tokio::test]
     async fn journal_never_appends_to_existing_file() {
         let base = unique_subagent_test_dir("journal_create_new");
@@ -3645,14 +3123,7 @@ mod tests {
         assert_eq!(run_diagnostic(&StopReason::Completed, None, 1, &[]), None);
     }
 
-    /// 故障（provider 错误）**不得**被归成取消 —— 这是 `Failed` 变体存在的理由。
-    ///
-    /// 事故背景：一次长会话的 provider 流中断导致子 agent 整段失败，
-    /// 诊断行却写成 `stop_reason=cancelled cause=unknown error=...SSE stream...`
-    /// —— 自相矛盾，且把真故障埋在「用户取消」里。
-    ///
-    /// 变异：把 `stop_reason_label` 里的 `Failed => "failed"` 删掉 ⇒ 第一条断言变红；
-    /// 让 `cancel_cause` 对 `Failed` 也返回 `Some(..)` ⇒ 第二条断言变红。
+    /// 故障（provider 错误）**不得**被归成取消 —— 这是 `Failed` 变体存在的理由（否则诊断行写作 `stop_reason=cancelled cause=unknown`，自相矛盾）。
     #[test]
     fn failed_is_not_reported_as_cancellation() {
         let failed = run_diagnostic(
@@ -3693,15 +3164,7 @@ mod tests {
         );
     }
 
-    /// **端到端锁住 `Err` 分支**：model 返回 `Provider` 错误时，`ChildTask::execute`
-    /// 必须以 `Failed` 收场、**不带**取消归因，且错误文本仍在诊断里。
-    ///
-    /// 为何必须走真实路径：`failed_is_not_reported_as_cancellation` 直接构造
-    /// `StopReason::Failed`，**抓不到**「`Err` 分支写回 `Cancelled`」这个变异
-    /// （实测过：那次变异让它全绿）。本用例直接驱动 `ChildTask::execute`，必经 `Err` 分支。
-    ///
-    /// 变异：把 `Err` 分支的 `StopReason::Failed` 改回 `Cancelled`
-    /// （并把 `cause` 改回 `Some(CancelCause::Unknown)`）⇒ 本用例变红。
+    /// **端到端锁住 `Err` 分支**：直接构造 `StopReason::Failed` 的用例抓不到「`Err` 分支写回 `Cancelled`」，必须驱动 `ChildTask::execute`。
     #[tokio::test]
     async fn provider_error_surfaces_as_failed_not_cancelled() {
         use ys_model::{ModelError, ModelEventSink, ModelRequest, ModelResponse};
@@ -3788,15 +3251,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// **流中断重试真的救回了任务**：先断一次、再成功 ⇒ 最终 `Completed`。
-    ///
-    /// 事故背景：provider 在 200 + 正常 ttfb 之后把流中途截断（实测 6307 次
-    /// attempt 中 4 次），子 agent 已跑了 100+ 次工具调用却整段作废。
-    /// 子 agent 的输出不进用户屏幕 ⇒ 丢弃部分输出、重发同一请求是安全的。
-    ///
-    /// 变异：把 `RunLimits::stream_interrupt_retries` 的默认值改成非零（污染 TUI
-    /// 行为）⇒ `stream_retry_default_is_off` 变红；把 `basic.rs` 的重试循环去掉
-    /// ⇒ 本用例变红（`StreamInterrupted` 错误直接冒到 `Err` 分支）。
+    /// **流中断重试真的救回了任务**：先断一次再成功 ⇒ 最终 `Completed`（子输出不进用户屏幕，故丢弃部分输出重发是安全的）。
     #[tokio::test]
     async fn stream_interrupt_is_retried_and_task_survives() {
         use ys_model::MockModel;
@@ -3832,11 +3287,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 重试是**有界的**：连断两次（只有 1 次额度）⇒ 第二次如实失败。
-    ///
-    /// 防止「无限重试把持续故障放大成 token 黑洞」。
-    ///
-    /// 变异：把 `stream_interrupt_retries` 从 1 改成 5 ⇒ 本用例变红（第二次会被重试）。
+    /// 重试是**有界的**：防止无限重试把持续故障放大成 token 黑洞。
     #[tokio::test]
     async fn stream_interrupt_retry_is_bounded() {
         use ys_model::MockModel;
@@ -3863,11 +3314,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 默认**关闭** —— TUI / `-p` 的行为必须逐字节不变。
-    ///
-    /// 客户端重发已开始的流会让用户眼前的文本重复一遍，主会话不能开。
-    ///
-    /// 变异：把 `RunLimits::default()` 的 `stream_interrupt_retries` 改成 1 ⇒ 变红。
+    /// 默认**关闭** —— TUI / `-p` 的行为必须逐字节不变（重发已开始的流会让用户眼前文本重复）。
     #[test]
     fn stream_retry_default_is_off() {
         assert_eq!(
@@ -4035,8 +3482,7 @@ mod tests {
         dir
     }
 
-    /// 测试构造：`model` **按值**传入（runner 现在持有 `Arc<dyn Model>`，
-    /// 异步派发的后台任务需要 `'static`）⇒ 调用方不再写 `&model`。
+    /// 测试构造：`model` 按值传入（异步派发的后台任务要 `'static`）。
     fn test_runner(
         model: impl Model + 'static,
         base: &std::path::Path,
@@ -4046,8 +3492,7 @@ mod tests {
         test_runner_with_budget(model, base, dir, limits, Duration::from_secs(30))
     }
 
-    /// 同 [`test_runner`]，但 `model` 已包成 `Arc` —— 供「跑完之后还要查 model 录到的请求」
-    /// 的用例（`RecordingModel` 含 `Mutex` ⇒ 不可 Clone，只能共享）。
+    /// 同 [`test_runner`]，但 `model` 已包成 `Arc`（`RecordingModel` 含 `Mutex` ⇒ 不可 Clone）。
     fn test_runner_arc(
         model: Arc<dyn Model>,
         base: &std::path::Path,
@@ -4083,9 +3528,7 @@ mod tests {
         test_runner_with_parent(model, base, dir, limits, child_budget, None)
     }
 
-    /// 父边界源**经构造期注入**（而非只经 `spawn` 的参数）——
-    /// 与生产路径一致：app 层把**同一份 `Arc`** 同时给 `make_runner` 与
-    /// `AgentPorts`，子 agent 的 `ChildBoundary` 才能透传父的中止状态。
+    /// 父边界源**经构造期注入**：与生产路径一致（app 层把同一份 `Arc` 同时给 `make_runner` 与 `AgentPorts`）。
     fn test_runner_with_parent(
         model: impl Model + 'static,
         base: &std::path::Path,
@@ -4126,12 +3569,7 @@ mod tests {
         )
     }
 
-    /// 直接驱动子 agent 的完整执行路径：解析模型 → 占额度 → 收成 `ChildTask` → `execute`。
-    ///
-    /// 与 `spawn` 走的是同一条 `ChildTask::execute`；差别只在**不** spawn、不等结果经
-    /// 投递表回来 —— 测试要的是「子 agent 跑出了什么」这个返回值本身。
-    ///
-    /// `Err` = 启动失败（按名构造模型失败 / 本回合额度用尽），与 `spawn` 同口径。
+    /// 直接驱动子 agent 的完整执行路径（不 spawn、不等投递表回来，要的就是返回值本身）；`Err` = 启动失败。
     async fn run_child(
         runner: &AppSubagentRunner<'_>,
         prompt: &str,
@@ -4153,13 +3591,7 @@ mod tests {
             .await)
     }
 
-    /// **A5 回归钉（D3）**：父级封顶必须对子 agent 生效。
-    ///
-    /// 父 `limits.context_window = 200k`、config 的 `context_cap_tokens = 200k`，
-    /// 子模型声明 1M ⇒ 子窗口必须是 **200k**，而不是声明的 1M。
-    ///
-    /// 变异：把 `child_limits_for` 改回 `context_window_for(name)` ⇒ 子窗口变
-    /// `1_000_000` ⇒ 本条变红（子 agent 绕过父级封顶）。
+    /// **A5 回归钉（D3）**：父级封顶必须对子 agent 生效 —— 子模型声明 1M 也不得绕过。
     #[test]
     fn child_limits_for_uses_effective_window_not_declared() {
         let base = unique_subagent_test_dir("child_limits_effective");
@@ -4224,19 +3656,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// **explore 有界**：轮数压到 [`EXPLORE_MAX_ROUNDS`]，且父配置更低时听父的；
-    /// `general` 保持父值逐字节不变。
-    ///
-    /// 父值刻意取**大于**常量的数：这样「取 `min`」与「直接赋值」才可区分。
-    /// 父值若小于常量，两种实现给出同一个数 ⇒ 断言失去鉴别力。
-    ///
-    /// ⚠️ **断言用字面量而非 `EXPLORE_MAX_ROUNDS`**：写成常量会让测试随常量一起变，
-    /// 于是「把 16 改回 8」这类改动静默通过。预算是产品决策，改它必须显式改测试。
-    ///
-    /// 变异：① 把 `min(EXPLORE_MAX_ROUNDS)` 改成直接赋值 ⇒ explore 断言变红；
-    ///       ② 删掉 `Explore` 分支 ⇒ explore 轮数回到父值 40，变红；
-    ///       ③ 把 cap 套到所有 mode ⇒ `general` 断言变红（general 语义被改动）；
-    ///       ④ 把常量改回 8 ⇒ explore 断言变红。
+    /// **explore 有界**：轮数取 `min(EXPLORE_MAX_ROUNDS)`；⚠️ **断言用字面量而非常量**，否则「把 16 改回 8」静默通过。
     #[test]
     fn explore_child_limits_cap_rounds_but_general_is_unchanged() {
         let base = unique_subagent_test_dir("explore_rounds");
@@ -4270,9 +3690,7 @@ mod tests {
             "general 的其余字段必须逐字沿用父值"
         );
 
-        // explore 必须**同时**配上收卷轮与墙钟：撞上限时让模型整理已有结果，
-        // 而不是直接切断（切断会丢掉整场探索 —— 实测最后一条 assistant 消息
-        // 往往只是一句过渡语）。
+        // explore 必须**同时**配上收卷轮与墙钟：撞上限时让模型整理已有结果而不是直接切断（实测最后一条 assistant 消息往往只是一句过渡语）。
         let explore = runner.child_limits_for(None, SubagentMode::Explore);
         assert_eq!(
             explore.wall_clock,
@@ -4316,9 +3734,6 @@ mod tests {
     }
 
     /// **explore 墙钟有界**：与父预算取 `min`；`general` 保持父预算。
-    ///
-    /// 变异：① `Explore` 分支恒 `self.child_budget` ⇒ 首条变红（600s ≠ 300s）；
-    ///       ② 恒 `EXPLORE_WALL_CLOCK` ⇒ general 断言与「父更紧」断言变红。
     #[test]
     fn explore_child_budget_caps_wall_clock_but_general_keeps_parent() {
         let base = unique_subagent_test_dir("explore_budget");
@@ -4379,16 +3794,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// **异步派发的核心**：`spawn` 立刻返回句柄，完成后结果作为 `Boundary::Deferred`
-    /// **自动推进父边界源**（不需要 poll）。
-    ///
-    /// 承重三点：
-    ///  1. `spawn` **不阻塞**（子模型慢 200ms，但 `spawn` 立刻返回）；
-    ///  2. 结果**自动**出现在边界源里，且带句柄；
-    ///  3. 正文含子 agent 的摘要（不是空消息）。
-    ///
-    /// 变异：① 删掉 `sink.push(...)` ⇒ 第 2 点变红；
-    ///       ② 把 `spawn` 改成阻塞等 `execute` ⇒ 第 1 点变红。
+    /// **异步派发的核心**：`spawn` 立刻返回句柄，完成后结果作为 `Boundary::Deferred` **自动推进父边界源**（不需要 poll）。
     #[tokio::test]
     async fn spawn_pushes_deferred_result_without_polling() {
         use std::sync::Arc as StdArc;
@@ -4596,21 +4002,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// provider 错误（`Run` 返回 `Err`）⇒ `Failed` + **无**取消归因。
-    ///
-    /// 改名自 `app_runner_run_error_is_unknown_cause_and_sanitized`：旧名与旧断言钉的是
-    /// 「错误归成 `Cancelled` + `cause=unknown`」—— 那正是本次修掉的 bug
-    /// （诊断行自相矛盾，且把真故障埋在「用户取消」里）。
-    ///
-    /// 保留的部分：错误文本的清洗（去换行、去控制字符）与诊断长度上限。
+    /// provider 错误（`Run` 返回 `Err`）⇒ `Failed` + **无**取消归因；保留错误文本的清洗与诊断长度上限。
     #[tokio::test]
     async fn app_runner_run_error_is_failed_without_cause_and_sanitized() {
         use ys_model::MockModel;
 
         let base = unique_subagent_test_dir("run_error");
         let model = MockModel::new("m");
-        // 排两次：产品路径会重试 1 次（`AppSubagentRunner::new` 无条件开启），
-        // 只排一次会让重试时队列空而 panic。本用例验证的是「额度耗尽后如实上报」。
+        // 排两次：产品路径会重试 1 次（`AppSubagentRunner::new` 无条件开启），只排一次会让重试时空队列 panic。
         model.push_error("provider failed\nsecond line\r\u{7}");
         model.push_error("provider failed\nsecond line\r\u{7}");
         let dir = Arc::new(SubagentsDir::at(base.join("artifacts"), false));
@@ -4692,8 +4091,7 @@ mod tests {
         parent.push(Boundary::Abort);
         let model = MockModel::new("must-not-run");
         let dir = Arc::new(SubagentsDir::at(base.join("artifacts"), false));
-        // 父边界源经**构造期**注入 —— 与生产路径一致（app 层把同一份 `Arc`
-        // 给 `make_runner` 与 `AgentPorts`），子 `ChildBoundary` 才透传得到中止。
+        // 父边界源经**构造期**注入 —— 与生产路径一致（app 层把同一份 `Arc` 给 `make_runner` 与 `AgentPorts`）。
         let runner = test_runner_with_parent(
             model,
             &base,
@@ -4784,10 +4182,7 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
-    /// 摘要抢救的三条回退路径，按信息密度排序。
-    ///
-    /// 变异：删掉第三条（工具结果）⇒ 本用例第一个断言变红 —— 那正是实测里
-    /// 「8 轮只有第 1 轮有正文、关键符号全在工具结果里」的形态，删掉等于丢掉整场探索。
+    /// 摘要抢救的三条回退路径，按信息密度排序（删掉工具结果那条等于丢掉整场探索）。
     #[tokio::test]
     async fn transcript_summary_falls_back_to_tool_results() {
         use ys_core::{ContentBlock, Message, Role, ToolCallId};
@@ -4834,8 +4229,7 @@ mod tests {
             "无 final_message 时回退到最后一条正文"
         );
 
-        // ③ 只有工具结果（正文全空）⇒ 必须从工具结果里抢救，而不是返回空串。
-        //    这正是「撞轮数上限」的典型形态。
+        // ③ 只有工具结果（正文全空）⇒ 必须从工具结果里抢救 —— 这正是撞轮数上限的典型形态。
         let mut silent = MemorySession::new();
         silent.append(text_msg(Role::User, "task")).await.unwrap();
         silent
@@ -4849,7 +4243,6 @@ mod tests {
         );
     }
 
-    /// 防的是「label 存错位置 / 取快照时丢 label / 返回空」这类回归：
     /// 在跑的子 agent 必须能带上**模型给的那句主题**出现在「谁在跑」快照里。
     #[test]
     fn live_labels_reports_handle_and_label() {
@@ -4864,8 +4257,7 @@ mod tests {
         );
     }
 
-    /// 防的是「把 `Weak` 改回 `Arc`（强引用 ⇒ 收尾的子 agent 永远『在跑』）」
-    /// 与「`retain` 判据写错」这两类回归：生死判据只有 `target` 能否 upgrade。
+    /// 生死判据只有 `target` 能否 upgrade（不能改回强引用，否则收尾的子 agent 永远「在跑」）。
     #[test]
     fn live_labels_drops_finished_subagent() {
         let handles = SubagentHandles::default();
@@ -4891,8 +4283,7 @@ mod tests {
         );
     }
 
-    /// 防的是「label 表与 handle 表分叉」这类回归 —— 设计要求「谁在跑」只有一个真值，
-    /// 两张表各算各的就会拼出「活着的 handle 配着已收尾的主题」。
+    /// 设计要求「谁在跑」只有一个真值：label 与 handle 分两张表会拼出「活着的 handle 配已收尾的主题」。
     #[test]
     fn live_labels_and_live_handles_agree_on_keys() {
         let handles = SubagentHandles::default();
@@ -4945,8 +4336,7 @@ mod tests {
         }
     }
 
-    /// 防的是「`description` 没接到 `spawn`（侧栏全是空 label）」与
-    /// 「缺字段时静默用空串」这两类回归：入参主题必须**逐字**交给 runner，缺失即报错。
+    /// 入参主题必须**逐字**交给 runner，缺失即报错（空串则侧栏全是空 label）。
     #[tokio::test]
     async fn subagent_async_tool_passes_description_as_label() {
         let seen_label = Arc::new(Mutex::new(None));

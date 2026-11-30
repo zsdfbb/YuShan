@@ -10,30 +10,22 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<ChatTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
-    /// 流式请求的可选项。仅在 provider 声明支持时才置 `Some`——
-    /// `None` 时整体不序列化，避免不认识该字段的端点 400。
+    /// 流式请求的可选项：仅在 provider 声明支持时才置 `Some`，`None` 时整体不序列化，避免不认识该字段的端点 400。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
-    /// 推理强度（如 `low` / `high` / `max`）。`None` 时整个字段不序列化，
-    /// 保持既有端点行为不变；是否支持由具体 provider / model 决定。
+    /// 推理强度（如 `low` / `high` / `max`）：`None` 时整个字段不序列化，是否支持由具体 provider / model 决定。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// 思考开关。`None` 时整个字段不序列化（由 provider 默认决定）。
-    ///
-    /// 与 `reasoning_effort` 是**两个独立字段**：本字段管开/关，那个管强度。
-    /// 权威口径见 <https://api-docs.deepseek.com/zh-cn/guides/thinking_mode>。
+    /// 思考开关：`None` 时整个字段不序列化（由 provider 默认决定）；与 `reasoning_effort` 是两个独立字段，本字段管开/关、那个管强度。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingControl>,
 }
 
-/// 「思考开关」的 wire 形态。
-///
-/// 序列化为 `{"type": "enabled"|"disabled"}` —— `disabled` 是 DeepSeek 关闭思考的
-/// **唯一**合法表达（`reasoning_effort: "off"` 会返回 422 `unknown variant 'off'`）。
+/// 「思考开关」的 wire 形态：`{"type": "enabled"|"disabled"}` —— `disabled` 是 DeepSeek 关闭思考的唯一合法表达（`reasoning_effort: "off"` 会返回 422 `unknown variant 'off'`）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ThinkingControl {
@@ -60,16 +52,7 @@ pub struct ChatMessage {
     pub name: Option<String>,
 }
 
-/// `messages[].content` 的两种 wire 形态。
-///
-/// OpenAI 协议里 `content` 既可以是**字符串**，也可以是**内容块数组**。
-/// 纯文本消息必须走 [`Content::Text`] ⇒ 线上是 `"content":"…"`，
-/// **不是** `[{"type":"text","text":"…"}]`：后者与既有请求逐字节不同，
-/// 多家属地端点对这条差异的处理并不一致。`Content::Text` 变体就是为此存在，
-/// 不是冗余。
-///
-/// `untagged` 是这里的**正确语义**：两种形态靠字段形状自然区分，
-/// 没有 tag 字段可依靠。
+/// `messages[].content` 的两种 wire 形态：纯文本必须走 [`Content::Text`] ⇒ 线上是 `"content":"…"` 而非 `[{"type":"text",…}]`，多家属地端点对这条差异的处理并不一致（`untagged` 靠字段形状自然区分，无 tag 可依据）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Content {
@@ -77,10 +60,7 @@ pub enum Content {
     Parts(Vec<ContentPart>),
 }
 
-/// 多模态内容块。
-///
-/// `#[serde(tag = "type")]` 是 **OpenAI wire 协议**的形状
-/// （`{"type":"image_url","image_url":{"url":"…"}}`），与本地会话的落盘形态无关。
+/// 多模态内容块：`#[serde(tag = "type")]` 是 OpenAI wire 协议的形状（`{"type":"image_url","image_url":{"url":"…"}}`），与本地会话的落盘形态无关。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
@@ -91,11 +71,9 @@ pub enum ContentPart {
 /// `image_url` 块的体。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageUrl {
-    /// `https://…` 或 `data:image/png;base64,…`（本仓出站时由
-    /// `media::resolve_image` 生成）。
+    /// `https://…` 或 `data:image/png;base64,…`（出站时由 `media::resolve_image` 生成）。
     pub url: String,
-    /// 细节档（`low` / `high` / `auto`）。`None` 时该键不出现 ——
-    /// 由 provider 默认决定，与既有请求体形态一致。
+    /// 细节档（`low` / `high` / `auto`）：`None` 时该键不出现，由 provider 默认决定。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -142,14 +120,7 @@ mod tests {
         }
     }
 
-    /// **golden**：纯文本消息的线上字节是 `"content":"…"`（字符串），
-    /// 不是 `[{"type":"text","text":"…"}]`。
-    ///
-    /// 这条线一旦破掉，所有 provider 的请求体形态都会变（R4），而多数差异不会报错，
-    /// 只会静静改变计费与行为 —— 所以逐字节钉死。
-    ///
-    /// 变异：给 `Content` 去掉 `#[serde(untagged)]` ⇒ 序列化成 `{"Text":"hi"}`，本条变红；
-    ///       把 `ChatMessage.content` 改回 `Vec<ContentPart>` ⇒ 同样变红。
+    /// **golden**：纯文本消息的线上字节是 `"content":"…"`（字符串）而非 `[{"type":"text",…}]` —— 多数 provider 对这条差异不报错、只静静改变计费与行为，故逐字节钉死。
     #[test]
     fn pure_text_content_serializes_as_a_json_string() {
         let json = serde_json::to_string(&message(Some(Content::Text("hi".into())))).unwrap();
@@ -190,10 +161,7 @@ mod tests {
         );
     }
 
-    /// 图片块的 wire 形态：`{"type":"image_url","image_url":{"url":"…"}}`。
-    ///
-    /// `detail` 为 `None` 时该键**不出现**（与 `ImageUrl.detail` 的
-    /// `skip_serializing_if` 一致）。
+    /// 图片块的 wire 形态：`{"type":"image_url","image_url":{"url":"…"}}`，`detail` 为 `None` 时该键不出现。
     #[test]
     fn image_part_serializes_in_openai_wire_shape() {
         let content = Content::Parts(vec![

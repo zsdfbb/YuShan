@@ -16,16 +16,11 @@ pub struct JsonlSession {
     /// 会话级元数据，落盘于文件**首行**；缺省即无首行 meta。
     meta: Option<SessionMeta>,
     messages: Arc<Vec<Message>>,
-    /// 已落盘的消息条数 —— `append` 的增量起点。
-    ///
-    /// 与 `messages.len()` 的差值就是尚未写进文件的尾巴。全量路径
-    /// （`clear` / `replace_all` / `open` 的修复落盘）成功后必须把它对齐到
-    /// `messages.len()`；`append` 成功后 +1。`set_meta` 不改 `messages`，全量写之后本就对齐。
+    /// 已落盘的消息条数：全量路径（`clear` / `replace_all` / `open` 的修复落盘）成功后必须对齐到 `messages.len()`。
     persisted: usize,
     /// 打开文件时完成的修复记录；由 [`Session::take_recovery`] 一次性取走。
     recovery: Option<SessionRecovery>,
-    /// 仅测试用：`flush_to_file` 的调用次数。用来断言 `replace_all` 只触发一次落盘
-    /// （若退回 trait 默认实现，次数会变成 N+1）。
+    /// 仅测试用：`flush_to_file` 的调用次数（`replace_all` 退化成默认实现则变 N+1）。
     #[cfg(test)]
     flush_count: std::sync::atomic::AtomicUsize,
 }
@@ -40,10 +35,7 @@ impl JsonlSession {
         } else {
             (None, Vec::new(), 0)
         };
-        // 末尾残行必须在构造 `Self` 之前截掉：`append` 只往文件尾部追加，残行留着会让
-        // 下一条消息接在它后面，两条消息缝成一行坏数据。
-        // 残行已由 `load_from_file` 计入 `skipped_lines`（它是被读出的坏行）；本函数只负责
-        // 把它从磁盘切掉，**不重复计数**。返回的字节数仅用于日志/诊断。
+        // 残行必须在构造 `Self` 之前截掉，否则下一条 append 会接在它后面缝成一行坏数据（已计入 `skipped_lines`，不重复计数）。
         if existed {
             let _ = Self::truncate_partial_tail(&path).await?;
         }
@@ -64,25 +56,14 @@ impl JsonlSession {
             #[cfg(test)]
             flush_count: std::sync::atomic::AtomicUsize::new(0),
         };
-        // 修复必须先落盘再交给调用方：只在内存里补结果会让下一次 resume 再次失败。
-        // `flush_to_file` 沿用 tmp + rename；失败直接让 open 失败，不返回半修会话。
+        // 修复必须先落盘再交给调用方，否则下一次 resume 会再次失败；失败即让 open 失败，不返回半修会话。
         if repaired_tool_calls > 0 || normalized_tool_arguments > 0 {
             session.flush_to_file().await?;
         }
         Ok(session)
     }
 
-    /// 截掉文件末尾**没有换行结尾**的残行，返回被截掉的字节数（`原长度 - keep`，
-    /// 未截断时为 `0`）。
-    ///
-    /// 一次写入可能只落下一行 JSON 的前缀（崩溃或短写），尾部于是留下既无 `\n` 也无法
-    /// 解析的残行。截断保留到最后一个 `\n` 为止；整份文件没有 `\n` ⇒ 截为空文件。
-    ///
-    /// 只在 `open` 里调用，且必须早于构造 `Self`：`append` 是纯追加，残行不清会让
-    /// 后续消息接在它后面。已读入内存的行不受影响 —— 本条只处理磁盘上的尾巴。
-    ///
-    /// 不整份读：先看末字节（常见路径是「文件以 `\n` 结尾」，读完 1 字节即返回），
-    /// 只有确实要找最后一个 `\n` 时才按块从尾部向前扫，命中即停。
+    /// 截掉文件末尾没有换行结尾的残行，返回被截字节数；保留到最后一个 `\n`，没有则截为空文件。
     async fn truncate_partial_tail(path: &Path) -> Result<u64, SessionError> {
         const CHUNK: u64 = 8 * 1024;
         let len = tokio::fs::metadata(path)
@@ -133,10 +114,7 @@ impl JsonlSession {
         Ok(len - keep)
     }
 
-    /// 逐行判别：先按 `Message` 解析（绝大多数行），失败再按 `SessionMeta` 解析；
-    /// 两者皆失败 ⇒ 跳过（不终止），并把数量交给调用方记录到诊断日志/修复摘要。
-    ///
-    /// 判别安全：`Message` 无 `type` 字段，`SessionMeta` 的 `type` 为必填 ⇒ 两者互不误判。
+    /// 逐行判别：先按 `Message` 解析（绝大多数行），失败再按 `SessionMeta` 解析；两者皆失败即跳过并计数（不终止、不打印）。
     async fn load_from_file(
         path: &Path,
     ) -> Result<(Option<SessionMeta>, Vec<Message>, usize), SessionError> {
@@ -174,8 +152,7 @@ impl JsonlSession {
             match serde_json::from_str::<SessionMeta>(line) {
                 Ok(m) => meta = Some(m),
                 Err(_) => {
-                    // 损坏行：跳过、不终止。库层不直接写 stderr —— TUI 起屏后
-                    // 任何直写都会冲进输入区；调用方从 `SessionRecovery` 统一告警。
+                    // 损坏行：跳过不终止；库层不直接写 stderr（TUI 起屏后直写会冲进输入区），由调用方从 `SessionRecovery` 统一告警。
                     skipped_lines += 1;
                 }
             }
@@ -193,9 +170,7 @@ impl JsonlSession {
             let mut file = File::create(&tmp_path).await.map_err(|e| {
                 SessionError::Storage(format!("failed to create tmp session file: {e}"))
             })?;
-            // 先写 meta 行（若存在）。本函数是 meta 行的**唯一**写入实现 ——
-            // `set_meta` / `clear` / `replace_all` / `open` 的修复落盘都经它，故 meta 不会被某条路径漏写。
-            // `append` 是唯一不经过本函数的写入路径，它只追加消息行、完全不碰 meta。
+            // 本函数是 meta 行的**唯一**写入实现（set_meta / clear / replace_all / open 的修复落盘都经它）；`append` 是唯一绕开它、不碰 meta 的路径。
             if let Some(meta) = &self.meta {
                 let line = serde_json::to_string(meta)
                     .map_err(|e| SessionError::Storage(format!("serialize meta failed: {e}")))?;
@@ -245,23 +220,14 @@ impl Session for JsonlSession {
 
     async fn set_meta(&mut self, meta: SessionMeta) -> Result<(), SessionError> {
         self.meta = Some(meta);
-        // `flush_to_file` 全量写 `messages`，而本方法不改变 `messages` ⇒ 它之前
-        // `persisted` 已等于 `messages.len()`，不需要再对齐。
+        // `flush_to_file` 全量写 `messages`，本方法不改 `messages` ⇒ `persisted` 已对齐，无需再对齐。
         self.flush_to_file().await
     }
 
-    /// 只往文件尾部追加一行，不重写既有内容：代价与已落盘条数无关。
-    ///
-    /// 单次 `write_all` 写完整行（含 `\n`）：分开写会在 `O_APPEND` 下留下半行，
-    /// 崩溃后那条半行把下一次 append 串坏。
-    ///
-    /// 必须带 `.create(true)` —— `open` 从不创建文件，全新会话的第一次 append 时
-    /// 文件还不存在。
+    /// 只往文件尾部追加一行，不重写既有内容；必须带 `.create(true)` —— `open` 从不创建文件。
     async fn append(&mut self, message: Message) -> Result<(), SessionError> {
         Arc::make_mut(&mut self.messages).push(message);
-        // `persisted` 只由本类型维护，正常路径下恒 `<= messages.len()`。若曾出现越界
-        // （全量路径漏对齐、或写成功但计数前中断），退化为「从当前尾部重新对齐」——
-        // 宁可多写一行也不要把消息静默留在内存里，更不要索引越界崩掉整个会话。
+        // `persisted` 越界时退化为「从当前尾部重新对齐」：宁可多写一行，也不要把消息静默留在内存或索引越界崩掉会话。
         if self.persisted >= self.messages.len() {
             debug_assert!(
                 false,
@@ -273,8 +239,7 @@ impl Session for JsonlSession {
         }
         let line = serde_json::to_string(&self.messages[self.persisted])
             .map_err(|e| SessionError::Storage(format!("serialize failed: {e}")))?;
-        // 单次 write_all 写完整行：O_APPEND 下分两次写会留下半行，
-        // 崩溃后那条半行会污染下一次 append。
+        // 单次 write_all 写完整行：O_APPEND 下分两次写会留下半行，崩溃后污染下一次 append。
         let mut buf = line.into_bytes();
         buf.push(b'\n');
         let mut file = tokio::fs::OpenOptions::new()
@@ -300,12 +265,7 @@ impl Session for JsonlSession {
         Ok(())
     }
 
-    /// 覆写默认实现：**赋值一次 + 单次落盘**，而不是 `clear()` + N 次 `append()`。
-    ///
-    /// 必要性有二：
-    /// 1. 默认实现**非原子** —— `clear()` 成功后某个 `append()` 失败会留下被截断的 session。
-    ///    这里复用 `flush_to_file()`（tmp + rename）的原子路径，中途失败不落盘；
-    /// 2. `flush_to_file` 是 meta 行的**唯一**写入实现，整体替换必须经它，meta 才不会丢。
+    /// 覆写默认实现：赋值一次 + 单次落盘（默认实现非原子，且 `flush_to_file` 是 meta 行的唯一写入实现）。
     async fn replace_all(&mut self, messages: Vec<Message>) -> Result<(), SessionError> {
         self.messages = Arc::new(messages);
         self.flush_to_file().await?;
@@ -314,17 +274,7 @@ impl Session for JsonlSession {
     }
 }
 
-/// 修复被中断会话中缺少结果的 `ToolUse`。
-///
-/// OpenAI-compatible 协议要求 assistant `tool_calls` 后紧跟对应的 tool
-/// 消息。只在文件末尾补一条结果不够：若调用后已经有用户文本，那条结果仍会
-/// 排在用户文本之后。这里对每个不完整的 assistant 调用：
-///
-/// - 紧随其后的 User 消息已含 `ToolResult` ⇒ 把缺失结果追加到该消息；
-/// - 否则立即插入一条只含合成结果的 User 消息。
-///
-/// 返回实际合成的 block 数。按 id 去重；已有对应结果（即使不在相邻位置）的调用
-/// 不会再次合成。
+/// 修复被中断会话中缺少结果的 `ToolUse`：缺结果时追加到紧邻的 User 消息，否则立即插一条合成结果；按 id 去重。
 fn repair_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
     let mut resolved: HashSet<ToolCallId> = messages
         .iter()
@@ -399,16 +349,7 @@ fn repair_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
     repaired
 }
 
-/// 归一化历史里**形状非法**的 `ToolUse.arguments`，返回修正的 block 数。
-///
-/// 契约与 [`repair_dangling_tool_calls`] 同源：会话文件可能来自旧版本、手工编辑，
-/// 或任何在别处生成的坏块，而 `arguments` 只允许是 JSON **对象**——非对象值
-/// （尤其 `null`）线上序列化为字面量 `null`，多家端点直接 400（实测 minimax
-/// `400 (2013) invalid params`），且**每个回合都会重放同一个错误**。
-///
-/// 归一化为 `{}` 不改语义（工具层看到的就是「无参数」），却让会话自愈：不必等
-/// 用户发现、也不必要求他 `/new`。与悬空 `ToolUse` 的修复一样，**必须先落盘再
-/// 交给调用方** —— 只在内存里改会让下一次 resume 再次失败。
+/// 归一化形状非法的 `ToolUse.arguments` 为 `{}`（`null` 等非对象值会让多家端点每回合 400）。
 fn normalize_tool_arguments(messages: &mut [Message]) -> usize {
     let mut fixed = 0usize;
     for message in messages.iter_mut() {
@@ -444,11 +385,7 @@ mod tests {
         }
     }
 
-    /// 文件当前字节数（从内容读出）。
-    ///
-    /// 不用 `metadata().len()`：本机上刚 `append` 完就去 stat，size 会滞后一步（读到的
-    /// 内容已是新长度，metadata 还报旧值，连新开 fd 的 `fstat` 也会滞后），断言会随机变红。
-    /// 读出的字节数则是实时的。
+    /// 文件当前字节数（从内容读出）：`metadata().len()` 在本机刚 append 后会滞后一步，断言会随机变红。
     async fn file_len(path: &Path) -> u64 {
         tokio::fs::read(path).await.unwrap().len() as u64
     }
@@ -646,8 +583,7 @@ mod tests {
                 .unwrap();
         }
         let before = session.flush_count.load(Ordering::SeqCst);
-        // append 是纯追加，不经 flush_to_file —— 增量写入的断言见
-        // `append_writes_only_new_line_bytes`，那里才校验「每次都写了新行」。
+        // append 不走 flush_to_file（增量写入的断言在 `append_writes_only_new_line_bytes`）。
         assert_eq!(before, 0, "append 不走 flush_to_file，故一次都不该计数");
 
         session
@@ -790,8 +726,7 @@ mod tests {
             );
         }
 
-        // 重新打开后 meta 精确相等：`sample_meta()` 含 `effort`，故这里同时覆盖
-        // effort 在磁盘层的保留。
+        // 重新打开后 meta 精确相等，同时覆盖 effort 在磁盘层的保留。
         let reopened = JsonlSession::open(&path).await.unwrap();
         assert_eq!(reopened.meta(), Some(&meta), "落盘后 meta 仍在");
         assert_eq!(reopened.messages(), [text_msg(Role::Assistant, "summary")]);
@@ -844,15 +779,7 @@ mod tests {
         let _ = tokio::fs::remove_file(&path).await;
     }
 
-    /// 存量会话里的**非法 `arguments` 自愈**：`null` 等非对象值必须被归一化为
-    /// `{}` 并**落盘**，否则每次 resume 都会把同一个 400 重放一遍。
-    ///
-    /// 实测根因：旧版本把「参数 JSON 解析失败」降级为 `Value::Null`，落盘后线上
-    /// 序列化为字面量 `null`，minimax 返回 `400 (2013) invalid params`，且之后每个
-    /// 回合都在 round=1 失败（只能 `/new` 自救）。
-    ///
-    /// 变异：删掉 `open()` 里的 `normalize_tool_arguments` 调用
-    /// ⇒ `take_recovery` 与 `reopened` 的断言均变红；只改内存不落盘 ⇒ `reopened` 变红。
+    /// 存量会话里的非法 `arguments`（`null` 等）必须被归一化为 `{}` 并落盘，否则每次 resume 重放同一个 400。
     #[tokio::test]
     async fn non_object_tool_arguments_are_normalized_and_persisted() {
         let path = temp_path("normalize_args");
@@ -1045,11 +972,7 @@ mod tests {
         );
     }
 
-    /// append 只往文件尾追加新行，不重写既有内容。
-    ///
-    /// 断言：文件长度增量 == 该行序列化长度 + 1（换行），且文件尾部就是这行字节。
-    ///
-    /// 变异：若 append 退回全量重写，增量会等于「两行的总长度」⇒ 断言红。
+    /// append 只往文件尾追加新行：长度增量 == 该行序列化长度 + 1，尾部就是这行字节。
     #[tokio::test]
     async fn append_writes_only_new_line_bytes() {
         let path = temp_path("append_incremental");
@@ -1092,8 +1015,6 @@ mod tests {
     }
 
     /// append 不经 flush_to_file：flush_count 在多次 append 前后不变。
-    ///
-    /// 变异：若 append 走 flush_to_file（全量重写），计数被 +3 ⇒ 断言红。
     #[tokio::test]
     async fn append_does_not_flush() {
         let path = temp_path("append_no_flush");
@@ -1120,8 +1041,6 @@ mod tests {
     }
 
     /// set_meta 落盘后不得丢掉既有消息；重开后 meta 与消息双双还原。
-    ///
-    /// 变异：若 set_meta 只写 meta 行、不清写/保留消息 ⇒ 重开消息数变少，断言红。
     #[tokio::test]
     async fn set_meta_keeps_meta_and_messages() {
         let path = temp_path("set_meta_keeps");
@@ -1158,10 +1077,7 @@ mod tests {
         let _ = tokio::fs::remove_file(&path).await;
     }
 
-    /// 末尾残行只计一次 `skipped_lines`，且 `open` 必须把它从磁盘切掉。
-    ///
-    /// 变异：截断也计数 ⇒ `skipped_lines` 变 2；不截断 ⇒ 文件不以 `\n` 结尾，
-    /// 且后续 append 会与残行粘连。
+    /// 末尾残行只计一次 `skipped_lines`，且 `open` 必须把它从磁盘切掉（否则后续 append 会与它粘连）。
     #[tokio::test]
     async fn open_skips_truncated_tail_line() {
         let path = temp_path("truncated_tail");
@@ -1205,8 +1121,6 @@ mod tests {
     }
 
     /// 多条 append 中间夹一次 set_meta：重开后消息条数与顺序都不变。
-    ///
-    /// 变异：若 set_meta 或 append 的 `persisted` 对齐错位 ⇒ 重开条数不对。
     #[tokio::test]
     async fn reopen_after_multi_append_counts_messages() {
         let path = temp_path("multi_append");
@@ -1243,8 +1157,6 @@ mod tests {
     }
 
     /// meta 不因 `replace_all(vec![])` 丢失：清空消息后文件仍有 meta 行。
-    ///
-    /// 变异：若 `replace_all` 绕开 `flush_to_file` 自己写文件、不写 meta ⇒ 文件为空，断言红。
     #[tokio::test]
     async fn replace_all_without_prior_meta_keeps_meta() {
         let path = temp_path("replace_keeps_meta");
@@ -1274,10 +1186,7 @@ mod tests {
         let _ = tokio::fs::remove_file(&path).await;
     }
 
-    /// `replace_all` 之后 append 必须落在文件尾部，且不重复写已有行。
-    ///
-    /// 变异：若 `replace_all` 忘记把 `persisted` 对齐到 `messages.len()`，append 会
-    /// 重复写 `"new"` 或跳过本次消息 ⇒ 重开条数/内容断言红。
+    /// `replace_all` 之后 append 必须落在文件尾部，且不重复写已有行（`persisted` 必须对齐）。
     #[tokio::test]
     async fn append_after_replace_all_lands_at_end() {
         let path = temp_path("append_after_replace");
@@ -1314,8 +1223,6 @@ mod tests {
     }
 
     /// 首次 append 自己创建文件：`open` 从不创建，`.create(true)` 缺一不可。
-    ///
-    /// 变异：`OpenOptions` 去掉 `.create(true)` ⇒ append 返回 `Err` ⇒ 断言红。
     #[tokio::test]
     async fn first_append_creates_file() {
         let path = temp_path("first_append_creates");
@@ -1340,8 +1247,6 @@ mod tests {
     }
 
     /// 残行被截掉后 append 不与它粘连：重开仍是两条独立消息。
-    ///
-    /// 变异：去掉 `open` 的尾行截断 ⇒ 半行与 `"after"` 缝成一行坏数据，重开只剩 1 条。
     #[tokio::test]
     async fn append_after_truncated_tail_does_not_merge() {
         let path = temp_path("truncated_tail_append");
@@ -1375,16 +1280,7 @@ mod tests {
         let _ = tokio::fs::remove_file(&path).await;
     }
 
-    /// `append` 返回时数据必须已对文件系统中的其它读者可见（长度含本条整行）。
-    ///
-    /// 钉死的契约：`append` 成功后立刻用 `std::fs::metadata` 去看文件长度 ==
-    /// 追加前长度 + 序列化行长度 + 1（换行）。`write_all` 只保证数据进了内核缓冲，
-    /// `tokio::fs::File` 是异步 close（drop 仅把关闭任务丢给阻塞线程池），
-    /// 因此 `append` 必须显式 flush —— 否则在 close 真正完成前另开句柄去 stat，
-    /// 会读到 0 或旧长度。
-    ///
-    /// 单次检查是概率事件，故循环 20 次逐条累加期望值，任一次不符即失败。
-    /// 变异：删掉 `append` 里的 `file.flush().await` ⇒ 本用例红。
+    /// `append` 返回时数据必须已对其它读者可见：`tokio::fs::File` 是异步 close，故必须显式 flush，否则另开句柄会读到旧长度。
     #[tokio::test]
     async fn append_is_visible_to_other_readers_immediately() {
         let path = temp_path("append_visible");
@@ -1396,8 +1292,7 @@ mod tests {
             let msg = text_msg(Role::User, &format!("visible{i}"));
             expected += serde_json::to_string(&msg).unwrap().len() as u64 + 1;
             session.append(msg).await.unwrap();
-            // 另一个读者（`std::fs` 走的不是 tokio 的句柄）必须立刻看到完整长度。
-            // `append` 只 `write_all` 不 flush 时，异步 close 未完成，这里会读到 0 或旧长度。
+            // 其它读者（非 tokio 句柄）必须立刻看到完整长度。
             let on_disk = std::fs::metadata(&path).unwrap().len();
             assert_eq!(
                 on_disk, expected,
@@ -1408,19 +1303,7 @@ mod tests {
         let _ = tokio::fs::remove_file(&path).await;
     }
 
-    /// 回合内快照释放后，`append` 必须**原地**修改 `Vec`，不复制整个历史。
-    ///
-    /// 这是 `Arc::make_mut` 的性能假设：session 自身恒持 1 份引用，请求用完释放掉
-    /// 自己那份后计数回到 1 ⇒ 就地 push，下层堆缓冲区不变。
-    ///
-    /// 判定靠两个可观察事实：
-    /// ① 快照存活时计数为 2（session + 快照），没有额外隐藏副本；
-    /// ② 快照释放后 append 完，`Vec` 的堆缓冲区仍是原来那一块 —— `Vec` 原地 push
-    ///    （容量充足时）不搬数据，而任何全量重建都会换一块新缓冲区。
-    ///    这一条才是本用例的核心：只看 `strong_count` 无法区分「原地」与「重建」（两者
-    ///    在快照释放后都是 1）。
-    ///
-    /// 变异：把 `append` 改成 `self.messages = Arc::new(...)` 全量重建 ⇒ ② 变红。
+    /// 快照释放后 `append` 必须**原地**修改 `Vec`：判定看 `Vec` 堆缓冲区未换（只看 `strong_count` 区分不了原地与重建）。
     #[tokio::test]
     async fn jsonl_append_after_snapshot_release_is_in_place() {
         let path = temp_path("append_in_place");

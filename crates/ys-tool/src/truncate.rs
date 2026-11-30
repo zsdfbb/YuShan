@@ -1,22 +1,4 @@
-//! 截断的唯一实现 —— 纯函数、零依赖、无 IO。
-//!
-//! **分工（重要）**：本模块只计算「取哪些行 / 撞上了哪个上限」，返回 [`Truncation`]；
-//! 截断结果有两型：[`Truncation`]（单段：头或尾）与 [`HeadTail`]（头尾混合）。
-//! **通知文案一律由调用方拼**。bash 的 `[Truncated N lines.]`（前插）、read 的
-//! `[Showing lines a-b of n. Use offset=N to continue.]`（后追加）、grep 的 match limit
-//! 提示，都留在各自工具里。这样 bash / read 改用本模块后输出**逐字节不变**，
-//! 既有文案与测试一字不改。
-//!
-//! **两条字节计数规则**（`head` 与 `tail` 刻意不同，勿「统一」）：
-//!
-//! | 函数 | 方向 | 单行成本 | 最少保留 |
-//! |---|---|---|---|
-//! | [`head`] / [`head_lines`] | 取头 | `line.len()`，**不含**换行符 | **1 行**（首行无条件保留） |
-//! | [`tail`] | 取尾 | `line.len() + 1`，**含**换行符 | 0 行 |
-//! | [`head_tail`] | 头尾混合 | 头部同 [`head`]、尾部同 [`tail`] | 0 行（行数预算为 0 时）；否则头部至少给出**首行的前缀** |
-//!
-//! 前者对齐既有 `read.rs` 的循环（先格式化再按格式化后字节数计，且 `&& !output_lines.is_empty()`），
-//! 后者对齐既有 `bash.rs` 的 `tail_truncate`。
+//! 本模块只算「取哪些行」，文案一律由调用方拼；head 的单行成本不含换行且至少留 1 行，tail 含换行且可为 0 行 —— 两者刻意不同，勿统一。
 
 use std::borrow::Cow;
 
@@ -26,44 +8,10 @@ pub const MAX_LINES: usize = 2000;
 pub const MAX_BYTES: usize = 50 * 1024;
 /// grep 单行渲染的最大字符数。
 pub const GREP_MAX_LINE_CHARS: usize = 500;
-/// `read` 的**默认**单次结果字节预算（C6/C7）。
-///
-/// **为什么 `read` 需要比 [`MAX_BYTES`] 更窄**：实测（真实会话 `1792579023_125340094`）
-/// `read` 占全部工具结果字节的 **40.8%**（118 次 / 823 KB），是最大的单一贡献者；
-/// 且它的截断**完全可恢复** —— 结果里自带
-/// `[Showing lines X-Y of Z. Use offset=N to continue.]`，模型据此续读即可。
-///
-/// 反向：`bash` **不**收窄（它同样走 [`MAX_BYTES`]）—— 实测 `bash` 结果中位仅 1,221 B，
-/// 50 KB 上限**从未被撞到**（0/560），收窄它省不到 3%；而构建日志的**尾部**恰恰
-/// 是错误所在（`bash` 用 `tail()` 保尾），截断风险高于收益。
-///
-/// **必须大于 [`SOFT_RESULT_BYTES`]**：软阈值提示只在**未**硬截断时出现
-/// （两者互斥），预算若等于软阈值，「结果偏大、建议收窄」这条提示对 `read` 就成死代码。
-///
-/// 实测影响面（16 KiB）：`read` 里约 **5%** 的调用会被截断，可省约 **13%** 的 read 字节。
-/// ⚠️ **收益未经实跑 A/B 验证** —— 截断会让模型多读几次（每次一轮模型往返），
-/// 净收益取决于「省下的输入 token」能否抵消「多出的轮数」。
-/// 可用 [`RESULT_BUDGET_ENV`] 在不重编译的前提下做 A/B。
-///
-/// # 行号前缀的固定开销（**已知成本，未计入上述实测**）
-///
-/// `read` 每行渲染成 `{:>6}\t{内容}`（见 `ys-tools-basic` 的 `render_one`），
-/// 前缀恒为 **7 字节**。折算成「同样预算下能读多少行」：
-///
-/// | 平均行宽 | 每行实占 | 16 KiB 能装 |
-/// |---|---|---|
-/// | 20 B | 27 B | ≈ 600 行 |
-/// | 40 B | 47 B | ≈ 350 行 |
-///
-/// 即前缀吃掉了 **15–35%** 的有效预算。这是**有意换来的**：行号让模型能直接
-/// 拿行号去 `edit` / 报错定位，不必自己数。但代价必须被知道 —— 若哪天要提
-/// 预算，先算清楚多少是在喂前缀。
+/// `read` 的默认单次结果字节预算；**必须大于 `SOFT_RESULT_BYTES`**，否则软提示分支对 `read` 成死代码。
 pub const READ_RESULT_BUDGET_BYTES: usize = 16 * 1024;
 
-/// 覆盖 [`READ_RESULT_BUDGET_BYTES`] 的环境变量名（A/B 用）。
-///
-/// 值被**钳制**在 `[512, MAX_BYTES]`：设成 0 会让每次 `read` 只回一行，
-/// 设成天文数字等于取消预算 —— 两者都不该由环境变量引入。
+/// 覆盖 [`READ_RESULT_BUDGET_BYTES`] 的环境变量名（A/B 用）；值被**钳制**在 `[512, MAX_BYTES]`。
 pub const RESULT_BUDGET_ENV: &str = "YUSHAN_RESULT_BUDGET_BYTES";
 
 /// 取当前的 `read` 结果字节预算：环境变量覆盖（钳制后）→ 否则默认值。
@@ -75,10 +23,7 @@ pub fn read_result_budget() -> usize {
         .unwrap_or(READ_RESULT_BUDGET_BYTES)
 }
 
-/// **软阈值**：单条工具结果达到此字节数即值得提醒模型「结果偏大、建议收窄」。
-///
-/// 与 [`MAX_BYTES`]（硬闸门，超出即截断）刻意区分 —— 软阈值**不改变内容**，只影响是否附一条提示。
-/// 供 `grep` / `read` 复用（文案由 [`crate::notice::size_notice`] 统一）。
+/// **软阈值**：单条结果达到此字节数即提醒模型收窄；**不改变内容**，只影响是否附提示。
 pub const SOFT_RESULT_BYTES: usize = 8 * 1024;
 
 /// 撞上的上限种类。
@@ -115,14 +60,7 @@ impl Truncation {
     }
 }
 
-/// 头截断，作用于**已渲染**的行切片。
-///
-/// `lines` 里每一行都应是最终要输出的样子（调用方自己决定是否加 `{line:>6}\t` 行号前缀、
-/// `path:line:` 前缀等）。字节预算按 `line.as_ref().len()` 累加，**不含**分隔符 —— 与既有
-/// `read.rs` 循环一致；因此 `read` 必须先格式化再传进来，才能逐字节不变。
-///
-/// **至少保留一行**：首行无论多大都进结果（后续行才可能因超字节被丢弃），
-/// 这也是既有 `read.rs` 的 `&& !output_lines.is_empty()` 语义。
+/// 头截断，作用于**已渲染**的行切片；字节按 `line.len()` 累加（**不含**换行），且至少保留 1 行。
 pub fn head_lines<S: AsRef<str>>(lines: &[S], max_lines: usize, max_bytes: usize) -> Truncation {
     let total_lines = lines.len();
     let mut shown_lines = 0usize;
@@ -166,19 +104,13 @@ pub fn head_lines<S: AsRef<str>>(lines: &[S], max_lines: usize, max_bytes: usize
     }
 }
 
-/// 头截断的 `&str` 便捷包装：按 `lines()` 切分后交给 [`head_lines`]。
-///
-/// 适用于「整段文本」的调用方（如 webfetch 转出的 Markdown）；字节规则同 [`head_lines`]。
+/// 头截断的 `&str` 包装：按 `lines()` 切分后交给 [`head_lines`]（字节规则相同）。
 pub fn head(text: &str, max_lines: usize, max_bytes: usize) -> Truncation {
     let lines: Vec<&str> = text.lines().collect();
     head_lines(&lines, max_lines, max_bytes)
 }
 
-/// 尾截断：保留**末尾**的 `max_lines` 行 / `max_bytes` 字节。
-///
-/// 单行成本按 `line.len() + 1` 计（**含**换行符），与既有 `bash.rs::tail_truncate`
-/// 逐字节一致 —— 包括「全部放得下时原样返回、带尾随换行」的快路径。
-/// 与 [`head`] 不同，这里**可以为 0 行**（单行本身就超字节时结果为空）。
+/// 尾截断：单行成本 `line.len() + 1`（**含**换行），可为 0 行；全放得下时原样返回（保留尾随换行）。
 pub fn tail(text: &str, max_lines: usize, max_bytes: usize) -> Truncation {
     let lines: Vec<&str> = text.lines().collect();
     let total_lines = lines.len();
@@ -227,13 +159,7 @@ pub struct HeadTail {
     pub tail: String,
     /// 被跳过的行数（既不在头部、也不在尾部的行）。
     pub omitted_lines: usize,
-    /// 源文本中**未出现在展示内容里**的字节数。
-    ///
-    /// 展示内容 = [`HeadTail::head`] + [`HeadTail::tail`]（两段互不重叠）⇒ 恒等式
-    /// `omitted_bytes + head.len() + tail.len() == 源文本字节数`。
-    ///
-    /// 头尾之间的那个换行符、以及源文本的**尾随换行**都**不在**展示内容里
-    /// ⇒ 计入本值（跳过量按**源文本**记，不按展示内容记）。
+    /// 源文本中**未出现在展示内容里**的字节数；恒等式 `omitted_bytes + head.len() + tail.len() == 源文本字节数`。
     pub omitted_bytes: usize,
     /// 源文本的总行数。
     pub total_lines: usize,
@@ -241,32 +167,7 @@ pub struct HeadTail {
     pub shown_lines: usize,
 }
 
-/// 头尾混合截断：保留**头部**与**尾部**，中间段跳过并**报出跳过量**。
-///
-/// 用途：长输出的**两端**通常比中段更有信息量（开头是上下文、结尾是报错与汇总），
-/// 但只留尾部会丢掉开头、只留开头会丢掉结尾 —— 故取两头、跳过中间。
-///
-/// **预算不放宽**：
-/// - 字节：头部内容 ≤ `head_bytes`（且 `head_bytes` 越过 `max_bytes` 时按 `max_bytes` 算），
-///   尾部内容 ≤ `max_bytes - head_bytes`，两者之和 ≤ `max_bytes`；
-/// - 行数：头部与尾部的行数之和 ≤ `max_lines`。
-///
-/// **份额等比**：行数预算按字节份额拆分（`head_bytes / max_bytes`），
-/// 使头尾在字节与行数两个维度上的份额一致。
-///
-/// **头尾不重叠**：尾部先定（[`tail`]），头部只能在尾部起点之前取行（[`head_lines`]）。
-///
-/// 字节口径沿用本模块既有约定：头部按**行内容字节**（不含行间换行符，同 [`head_lines`]），
-/// 尾部按**行内容 + 换行符**（同 [`tail`]）；本函数另按**拼装后的实际字节**回收头部行，
-/// 保证头部内容不超过 `head_bytes`。
-///
-/// **单行超预算**：首行**放不进**头部预算且行数预算不为 0 ⇒ 头部给出该行的**一个前缀**
-/// （长度 ≤ 头部预算、**不切在多字节字符中间**），其余字节计入 `omitted_bytes`
-/// ⇒ 模型至少看到一行内容的开头，而不是一个空结果。行数预算为 0 时**不给**
-/// （预算不放宽 ⇒ 一行都不展示）。
-///
-/// **跳过量口径**：`omitted_bytes` = 源文本中**未出现在展示内容里**的字节数 ⇒ 恒等式
-/// `omitted_bytes + head.len() + tail.len() == 源文本字节数`。
+/// 头尾混合截断：头尾不重叠、预算不放宽；首行放不进头部预算时给出**字符边界安全**的前缀。
 pub fn head_tail(text: &str, max_lines: usize, max_bytes: usize, head_bytes: usize) -> HeadTail {
     let lines: Vec<&str> = text.lines().collect();
     let total_lines = lines.len();
@@ -288,7 +189,6 @@ pub fn head_tail(text: &str, max_lines: usize, max_bytes: usize, head_bytes: usi
     let tail_budget = max_bytes - head_budget;
 
     // 行数预算按字节份额等比分摊：头尾各得与自身字节份额相称的行数。
-    // `max_bytes == 0` ⇒ 无字节可分 ⇒ 头部行数预算为 0。
     let head_line_budget = max_lines
         .saturating_mul(head_budget)
         .checked_div(max_bytes)
@@ -309,8 +209,7 @@ pub fn head_tail(text: &str, max_lines: usize, max_bytes: usize, head_bytes: usi
         head_budget,
     );
 
-    // 首行**放不进**头部预算 ⇒ 头部给出该行的**一个前缀**（不切碎多字节字符）。
-    // 行数预算为 0 时**不给**（预算不放宽 ⇒ 一行都不展示）。
+    // 首行放不进头部预算 ⇒ 头部给出该行的一个前缀（不切碎多字节字符）。
     let head_is_prefix = head_shown == 0 && head_line_cap >= 1;
     let head = if head_is_prefix {
         prefix_within_budget(lines[0], head_budget).to_string()
@@ -335,9 +234,7 @@ pub fn head_tail(text: &str, max_lines: usize, max_bytes: usize, head_bytes: usi
     }
 }
 
-/// 取文本的**前缀**：长度不超过 `budget` 字节，且**不切在多字节字符中间**。
-///
-/// 切点回退到**字符边界** ⇒ 展示内容里不会出现半个多字节字符。
+/// 取文本的**前缀**：长度不超过 `budget` 字节，切点回退到字符边界以免切碎多字节字符。
 fn prefix_within_budget(text: &str, budget: usize) -> &str {
     if text.len() <= budget {
         return text;
@@ -349,11 +246,7 @@ fn prefix_within_budget(text: &str, budget: usize) -> &str {
     &text[..end]
 }
 
-/// 把头部行数收到**拼装后**的字节预算之内，返回实际保留的行数。
-///
-/// [`head_lines`] 的字节口径**不含**行间换行符（与既有 `read.rs` 一致），
-/// 故拼装结果可能超出预算；这里按「行内容 + 行间分隔符」的实际字节回收尾部行，
-/// 保证头部内容不超预算（预算不放宽）。
+/// 把头部行数收到**拼装后**的字节预算之内 —— `head_lines` 的字节口径不含行间换行。
 fn trim_head_to_budget(lines: &[&str], shown_lines: usize, budget: usize) -> usize {
     let mut content_bytes = 0usize;
     for (index, line) in lines.iter().take(shown_lines).enumerate() {
@@ -366,9 +259,7 @@ fn trim_head_to_budget(lines: &[&str], shown_lines: usize, budget: usize) -> usi
     shown_lines
 }
 
-/// 单行截断：按**字符**（非字节）保留前 `max_chars` 个，返回值与「是否被截断」。
-///
-/// 按字符切分保证不会切碎 UTF-8 多字节字符。**不追加省略号** —— 截断标记由调用方决定。
+/// 单行截断：按**字符**（非字节）保留前 `max_chars` 个，不切碎 UTF-8 也不追加省略号。
 pub fn line(text: &str, max_chars: usize) -> (Cow<'_, str>, bool) {
     match text.char_indices().nth(max_chars) {
         Some((idx, _)) => (Cow::Owned(text[..idx].to_string()), true),
@@ -386,16 +277,10 @@ mod tests {
         (0..n).map(|i| format!("{i:0width$}")).collect()
     }
 
-    /// **不变式**：`read` 的预算必须**大于**软阈值。
-    ///
-    /// 软阈值提示与硬截断**互斥**（截断时出续读提示、否则出软提示）⇒
-    /// 预算若 ≤ 软阈值，「结果偏大、建议收窄」这条对 `read` 就成**死代码**。
-    ///
-    /// 变异：把 `READ_RESULT_BUDGET_BYTES` 调到 8 KiB（= 软阈值）⇒ 变红。
+    /// **不变式**：`read` 的预算必须**大于**软阈值，否则软提示分支不可达。
     #[test]
     fn read_budget_exceeds_soft_threshold() {
-        // 三个操作数都是编译期常量 ⇒ 用 `const { assert!(..) }`（与上一条软阈值不变式同形），
-        // 既让约束在编译期判定，也避开 `clippy::assertions_on_constants`。
+        // 三个操作数都是编译期常量 ⇒ 用 `const { assert!(..) }` 避开 `clippy::assertions_on_constants`。
         const {
             assert!(
                 READ_RESULT_BUDGET_BYTES > SOFT_RESULT_BYTES,
@@ -408,15 +293,7 @@ mod tests {
         }
     }
 
-    /// `YUSHAN_RESULT_BUDGET_BYTES` 覆盖**必被钳制**在 `[512, MAX_BYTES]`。
-    ///
-    /// 理由：设成 `0` 会让每次 `read` 只回一行；设成天文数字等于取消预算 ——
-    /// 两者都不该由环境变量引入。
-    ///
-    /// 变异：去掉 `.clamp(512, MAX_BYTES)` ⇒ 本用例的「0」与「超大值」两段变红。
-    ///
-    /// ⚠️ 本用例改**进程级环境变量**，故整段持 [`crate::test_env`] 的锁（见 `AGENTS.md`
-    /// 「测试隔离」）；`ys-tool` 无该模块时为单测加本地互斥。
+    /// `YUSHAN_RESULT_BUDGET_BYTES` 覆盖**必被钳制**在 `[512, MAX_BYTES]`；本用例改进程级 env，故持本地锁串行化。
     #[test]
     fn read_result_budget_env_is_clamped() {
         // 本 crate 无 `test_env` 模块 ⇒ 用一把本地静音锁把同一进程内的读环境用例串起来。
@@ -436,7 +313,6 @@ mod tests {
         }
         assert_eq!(read_result_budget(), MAX_BYTES, "超大值必须钳到硬闸门");
 
-        // 非法值 ⇒ 回落默认。
         // SAFETY: 同上。
         unsafe {
             std::env::set_var(RESULT_BUDGET_ENV, "abc");
@@ -452,12 +328,7 @@ mod tests {
         }
     }
 
-    /// 不变式：软阈值必须**小于**硬闸门 —— 否则「先提示、后截断」的两段语义会塌成一段。
-    ///
-    /// 钉住的变异：把 `SOFT_RESULT_BYTES` 调到 ≥ `MAX_BYTES` ⇒ 变红。
-    ///
-    /// 两个操作数都是编译期常量 ⇒ 断言在编译期即可判定（这正是我们要的：约束是常量级不变式），
-    /// 故显式关掉 `clippy::assertions_on_constants`。
+    /// 不变式：软阈值必须**小于**硬闸门，否则「先提示、后截断」的两段语义会塌成一段。
     #[allow(clippy::assertions_on_constants)]
     #[test]
     fn soft_result_bytes_is_below_hard_cap() {
@@ -480,9 +351,6 @@ mod tests {
         assert_eq!(t.shown_lines, 3);
         assert_eq!(t.hit, Some(Limit::Bytes));
         assert_eq!(t.content, lines[..3].join("\n"));
-
-        // 变异：单行成本改成 `len() + 1`（tail 的规则）→ 第 3 行 33 > 30，shown_lines 变 2 → 红。
-        // 变异：字节判断 `>` 改成 `>=` → 30 >= 30，shown_lines 变 2 → 红。
     }
 
     #[test]
@@ -579,9 +447,7 @@ mod tests {
 
     #[test]
     fn tail_byte_limit_is_the_constraint() {
-        // 关键用例：真正卡住的是**字节**而非行数。
-        // 40 字节/行 ⇒ 每行成本 41 ⇒ 51200 / 41 = 1248 行，比行数闸（2000）更紧。
-        // （旧测试用 3000 行 × ≤8 字节，字节闸根本没被触及，检不出 `+1` 的变异。）
+        // 关键用例：40 字节/行 ⇒ 每行成本 41 ⇒ 真正卡住的是**字节**而非行数。
         let lines = lines_of(3_000, 40);
         let text = lines.join("\n");
         let t = tail(&text, MAX_LINES, MAX_BYTES);
@@ -604,8 +470,6 @@ mod tests {
         );
         assert_eq!(t.content.lines().last(), Some(lines[2_999].as_str()));
         assert!(!t.content.ends_with('\n'), "慢路径 join 不带尾随换行");
-
-        // 变异：`lines[i].len() + 1` 改成 `lines[i].len()` → 51200 / 40 = 1280 行 → 本测试变红。
     }
 
     #[test]
@@ -630,9 +494,6 @@ mod tests {
         assert_eq!(t.hit, None);
         assert_eq!(t.total_lines, 2);
         assert_eq!(t.shown_lines, 2);
-
-        // 变异：快路径改成 `lines.join("\n")` → 尾随换行丢失 → 红。
-        // 变异：快路径前置条件 `text.len() <= max_bytes` 去掉 → 大文本走快路径 → 别的用例红。
     }
 
     #[test]
@@ -647,8 +508,7 @@ mod tests {
 
     #[test]
     fn tail_line_over_byte_budget_gives_zero_lines() {
-        // 尾行 50 字节、预算正好 50：单行成本 51（含换行）⇒ 一行都放不下 ⇒ 0 行。
-        // 快路径不走（text.len() = 52 > 50），否则会掩盖这条规则。
+        // 尾行 50 字节、预算正好 50：单行成本 51（含换行）⇒ 一行都放不下。
         let text = format!("a\n{}", "x".repeat(50));
         let t = tail(&text, 10, 50);
 
@@ -746,8 +606,6 @@ mod tests {
         );
 
         // 跳过量必须**等于源文本里没出现在展示内容中的字节**（按源文本独立重算）。
-        // 被跳过的每一行都带自己的行尾换行；此外**头部末行之后**还有一个换行符
-        // 没有出现在展示内容里（头与尾是分开拼的）⇒ 也要计入。
         let skipped: usize = lines[head_last_index + 1..tail_first_index]
             .iter()
             .map(|line| line.len() + 1)
@@ -765,15 +623,11 @@ mod tests {
             t.head.len() + t.omitted_bytes + t.tail.len(),
             "源文本字节必须被展示内容与跳过量完整瓜分"
         );
-
-        // 变异：把 `omitted_bytes` 恒置 0 ⇒ 上面两条断言变红。
-        // 变异：头尾取行区间重叠（头部不再限制在尾部起点之前）⇒ 头尾不重叠断言变红。
     }
 
     #[test]
     fn head_tail_never_exceeds_the_byte_budget() {
-        // 单行 100000 字节：整行都放不进任何一份预算 ⇒ 头部给出该行的**一个前缀**，
-        // 尾部让位（同一行不得同时出现在头与尾），跳过量如实报出。
+        // 单行 100000 字节：整行都放不进任何一份预算 ⇒ 头部给出该行的前缀，尾部让位。
         let text = "x".repeat(100_000);
         let head_budget = MAX_BYTES / 4;
         let t = head_tail(&text, MAX_LINES, MAX_BYTES, head_budget);
@@ -797,9 +651,6 @@ mod tests {
 
         // 恒等式：源文本字节 = 展示内容字节 + 跳过量。
         assert_eq!(text.len(), t.head.len() + t.omitted_bytes + t.tail.len());
-
-        // 变异：单行超预算时退回「不返回任何内容」⇒ 前缀与跳过量断言变红。
-        // 变异：头部保留超预算的整行（`head_lines` 的「首行无条件保留」被照搬进来）⇒ 红。
     }
 
     /// 单行超预算时的前缀必须**落在字符边界上** —— 半个多字节字符会让模型看到乱码。
@@ -908,8 +759,7 @@ mod tests {
 
     #[test]
     fn line_truncates_on_char_boundary_not_byte() {
-        // 3 个中文字 = 9 字节。按字符取 2 个 → "中文"（6 字节）。
-        // 若按字节切 `text[..2]` 会直接 panic，按字节取 2 字符也只可能得 1 个字。
+        // 3 个中文字 = 9 字节 ⇒ 按字符取 2 个得 "中文"（6 字节）。
         let (out, cut) = line("中文字", 2);
 
         assert!(cut);

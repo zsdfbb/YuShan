@@ -1,44 +1,4 @@
-//! 入口：模式分发（TUI / `-p` / `--json`）+ 接线器组装（设计 §7 初始化顺序）。
-//!
-//! # 线程模型（TUI 模式）
-//!
-//! ```text
-//! 主线程（**不在 runtime 上下文里**）        app 线程（tokio multi-thread worker）
-//! ─────────────────────────────────         ────────────────────────────────────
-//! ys_tui_coding::run(view₀, rx_out,          app_loop::run(agent, wiring, …)
-//!                    tx_req, tx_boundary)      loop { req = request_rx.recv() }
-//! ```
-//!
-//! `ys_tui_coding::run` 用 `Sender::blocking_send` 投请求，**必须在非 async
-//! 线程调用** —— 故 `main` 是普通 `fn`：先建 runtime（异步初始化 `Wiring`），
-//! `rt.spawn(app_loop)`，再在**当前线程**跑阻塞的 UI 循环。UI 退出 → `tx_req`
-//! 被 drop → app 线程 `recv()` 得 `None` → 自然收摊。
-//!
-//! 初始化顺序（含 R7 的阻塞提前返回）。`main` 的实际次序：
-//!
-//! ```text
-//! 0. parse_args（含 --resume 形态）
-//! 1. Config::from_env → registry.load_auth → 用户配置（config.json）
-//!    → skill 扫描（default_skill_roots + load_skills + catalogue）
-//! 2. state.json → sessions_dir → resolve_resume（`--resume <id>` 解析 / 裸 `--resume` 走 picker）
-//! 3. 模型解析（env > meta > state.json > 首个有凭证）→ resolve_limits → set_model_factory
-//! 4. WebConfig::from_env → 启动期清理（仅 Primary 档）
-//!    → 装工具表（toolset 探测一次）→ 由工具表派生 system prompt → 合并启动期提示
-//! 5. 建 runtime（三模式共用；UI 循环不在它上面跑，见上文线程模型）
-//! 6. 按模式分发：
-//!    - `-p` / `--json`：建 ChannelSink + Agent + Wiring → 跑单回合
-//!    - TUI：建 ChannelSink + Agent + 【阻塞】Wiring → view₀
-//!           → 建三条信道 request / boundary / outbound → spawn app 线程 + 当前线程跑 UI
-//! ```
-//!
-//! `--resume` 解析与模型解析必须在**建 runtime 之前**完成：meta 参与模型选择，
-//! 且 picker 的一切输出走 stderr（起屏前才安全，设计 §5.4/D12）。第 4 步的工具表
-//! 既进 agent，也派生提示词清单 —— 同一份表，顺序自然一致（设计 §1.2 / §1.5）。
-//!
-//! 注意 **Agent 先于 Wiring 建**（`run_interactive` 的实际顺序）：二者互不依赖，
-//! 而 `view₀` 要同时借用它们，故都放在 view₀ 之前。承重的不变量是「`begin_turn`
-//! 只可能在 `rt.spawn` 之后发生」（`view₀` 因此必然看到 turn 恒 0），与这两者
-//! 的先后无关。
+//! 入口：模式分发（TUI / `-p` / `--json`）+ 接线器组装；TUI 的 UI 循环必须跑在**无 runtime 上下文**的线程上（它用 `blocking_send`）。
 
 mod app_loop;
 mod assembly;
@@ -103,25 +63,15 @@ use wiring::{BackgroundContext, Wiring};
 /// OTel GenAI semconv 版本：与 `SCHEMA_VERSION` 一起钉死并写进 `run_start`。
 const SEMCONV_VERSION: &str = "otel-genai/1.36.0";
 
-/// 进程级后台命令上下文 —— 注册表 + 会话槽。
-///
-/// **为什么是进程级单例**：注册表对象随进程存活（工具表是**建表期产物** ⇒ 注册表
-/// 不能随会话重建）；而**进程退出路径也要用它** —— 退出原语**不跑析构** ⇒
-/// 清理必须在退出原语之前显式发生，而退出函数是自由函数（拿不到 `Wiring`、
-/// 也拿不到装配工厂）。
+/// 进程级后台命令上下文 —— 退出原语不跑析构，清理必须在它之前显式发生，而退出函数拿不到 `Wiring`。
 static BACKGROUNDS: OnceLock<BackgroundContext> = OnceLock::new();
 
-/// 进程级后台命令上下文 —— 启动期尚未建立时为 `None`。
-///
-/// 启动早期的退出路径（凭证 / 配置出错）没有后台任务 ⇒ `None` 即「无需清理」。
+/// 进程级后台命令上下文 —— 启动早期（凭证 / 配置出错）退出时尚未建立，`None` 即「无需清理」。
 pub(crate) fn backgrounds() -> Option<&'static BackgroundContext> {
     BACKGROUNDS.get()
 }
 
-/// 把进程级后台命令上下文挂到接线器上 —— 会话槽随即同步到**当前**会话。
-///
-/// 三个模式（`-p` / `--json` / TUI）各建一次接线器 ⇒ 各挂一次；挂的是**同一份**
-/// 上下文（注册表与槽都是 `Arc` 共享）⇒ 工具与清理点看到的会话 id 必然一致。
+/// 把进程级后台命令上下文挂到接线器上 —— 三模式挂的是同一份 `Arc`，故工具与清理点看到的会话 id 必然一致。
 fn attach_background_context(wiring: &mut Wiring) {
     if let Some(context) = backgrounds() {
         wiring.attach_backgrounds(context.clone());
@@ -131,10 +81,7 @@ fn attach_background_context(wiring: &mut Wiring) {
 /// 运行模式。
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
-    /// 单次 print 模式：回合结束才输出正文（失败回合零输出）。
-    ///
-    /// **不边生成边打印**：循环遇到可重试的 provider 错误会丢弃整次模型尝试并重发，
-    /// 已写出的半句无法撕回 —— 缓冲到终局才能保证「只在成功时输出完整正文」。
+    /// 单次 print 模式：整回合缓冲、终局才输出正文（失败回合零输出），可重试错误重发时屏上不会出现两份。
     Print(String),
     /// JSON 事件模式：逐行序列化 [`Envelope`]。
     Json(String),
@@ -142,10 +89,7 @@ enum Mode {
     Interactive,
     /// 打印帮助文档后退出（`--help` / `-h` / `help`）。
     Help,
-    /// 打印版本后退出（`--version`）。
-    ///
-    /// **无别名的单形态**：没有 `-V`。输出恰好一行 `<bin> <version>` 走 stdout，
-    /// 不读凭证、不建 debug sink、不建 runtime。
+    /// 打印版本后退出（`--version`，无 `-V` 别名）：一行 `<bin> <version>` 走 stdout，不读凭证、不建 debug sink 与 runtime。
     Version,
 }
 
@@ -160,11 +104,7 @@ enum Resume {
     Id(String),
 }
 
-/// `worktree` 子命令（CLI 四动词）。
-///
-/// `create` / `attach` 的名参可省（`None` ⇒ 自动命名 / 列表选取）；两者都吃模式 flag
-/// （`-p` / `--json` / `--resume` / `--debug`）—— `create` 建完树即**以该树为工作区启动**，
-/// 等价于「建树 + attach」，故与 `attach` 共用同一套尾部解析。`list` 无参；`remove` 必须有名字。
+/// `worktree` 子命令（四动词）：`create` / `attach` 名参可省并共用同一套尾部 flag 解析（`create` 建完树即以该树为工作区启动）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WorktreeCmd {
     /// `worktree create [name]`：建树并以新树为工作区启动（`None` ⇒ `worktree::auto_name()`）。
@@ -191,28 +131,7 @@ struct Args {
     worktree: Option<WorktreeCmd>,
 }
 
-/// 循环剥离「模式 flag 之后、任务文本之前」的 flag 区。
-///
-/// 只认**紧邻**位置（`-p --stats --resume 2026-10-07-abc "任务"`）：任务文本一旦开始，后续
-/// `--stats` / `--resume` 就是文本的一部分（`-p "任务" --stats` → 文本
-/// `"任务 --stats"`），从而保住「任务文本逐字保留」的既有语义。
-///
-/// `--resume` 取**紧随其后**的 token 为 id（空格形态 `--resume <id>`）—— 但仅当其后**还留有
-/// 任务文本**（至少还有一个 token）；否则它是裸 `--resume`（列表选择），紧跟的 token 归任务。
-/// 理由：`-p` / `--json` 的任务文本**必需**，`--resume` 绝不能把它吃掉 ⇒ `--resume <id> <任务>`
-/// 取 id，`--resume <任务>`（其后无 token）是裸 flag + 任务文本。下一 token 不存在或以 `-`
-/// 开头同样 ⇒ 裸 `--resume`。`--resume=<id>`（`=` 形态）**已移除** ⇒ 报错。
-///
-/// 对 `--stats` / `--debug` 与 `--resume` **顺序无关**（循环剥离）。重复 flag **last-wins
-/// 且静默丢弃**：这是有意保留的语义，不做冲突报错。
-///
-/// `--debug` 只认 flag 区：任务文本一旦开始就不再剥离（`-p "任务 --debug"` 的任务文本
-/// 逐字保留 `--debug`）。
-///
-/// `--` 是**终止符**：它结束 flag 剥离，自身不进入任务文本，其后的一切（含 `--stats` /
-/// `--debug` / `--resume`）逐字成为任务文本。故 `-p --stats -- x` 是 stats + `x`，
-/// 而 `-p -- --stats` 是裸 `-p` + 任务文本 `--stats`。`--` 之后为空（`-p --`）⇒ 任务为空
-/// ⇒ 交给调用方报「需要一个任务参数」。
+/// 循环剥离「模式 flag 之后、任务文本之前」的 flag 区：`--` 是终止符（自身不进任务文本，其后逐字归任务），重复 flag last-wins 静默丢弃，任务文本一旦开始便逐字保留。
 fn split_leading_flags(rest: &[String]) -> Result<(bool, bool, Resume, &[String]), String> {
     let mut stats = false;
     let mut debug = false;
@@ -229,11 +148,7 @@ fn split_leading_flags(rest: &[String]) -> Result<(bool, bool, Resume, &[String]
                 idx += 1;
             }
             "--resume" => {
-                // 空格形态 `--resume <id>`；id **可选**（缺省 ⇒ 裸 `--resume` = 列表选择）。
-                // `-p` / `--json` 的任务文本是**必需的** ⇒ 只有当 `--resume` 之后**还留着
-                // 任务文本**（至少还有一个 token）时，紧跟的那个 token 才当 id，绝不把任务
-                // 吃掉。于是 `--resume <id> <任务>` 取 id，`--resume <任务>`（其后无 token）
-                // 是裸 flag + 任务文本。
+                // `--resume` 只在后面还留着任务文本时才吃掉下一 token 当 id：`-p` 的任务文本是必需的，绝不能被它吃光。
                 match rest.get(idx + 1).filter(|t| !t.starts_with('-')) {
                     Some(id) if idx + 2 < rest.len() => {
                         resume = Resume::Id(id.clone());
@@ -261,18 +176,9 @@ fn split_leading_flags(rest: &[String]) -> Result<(bool, bool, Resume, &[String]
     Ok((stats, debug, resume, &rest[idx..]))
 }
 
-/// 解析 argv（不含 argv[0]）。
-///
-/// **只在首个参数位置判定模式 flag**：任务文本本身可能以 `-` 开头，
-/// 例如 `-p --help me` 的任务文本就是 `--help me`。
-/// 例外是模式 flag 之后的 flag 区——见 [`split_leading_flags`]。
-///
-/// TUI 形态：首个位置可为裸 `--resume`（列表选择）或 `--resume <id>`（指定会话，**空格形态**），
-/// 其后参数照旧忽略。`--resume=<id>`（`=` 形态）已移除 ⇒ 报错。
+/// 解析 argv（不含 argv[0]）：模式 flag 只在首个位置判定（任务文本可本身以 `-` 开头），其后的 flag 区见 [`split_leading_flags`]。
 fn parse_args(argv: &[String]) -> Result<Args, String> {
-    // TUI 首部的 flag 区：`--debug`（可重复）与 `--resume [<id>]`，**顺序无关**。
-    // 与 `split_leading_flags` 同一套循环语义：一旦遇到非 flag（模式 flag / 子命令 /
-    // 裸词）就停止剥离。`--resume=<id>` 的旧形态在这里也给出同样的可操作错误。
+    // TUI 首部的 flag 区：与 `split_leading_flags` 同一套循环语义（顺序无关，遇非 flag 即停）。
     let mut debug = false;
     let mut resume = Resume::New;
     let mut idx = 0;
@@ -299,8 +205,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }
     }
 
-    // 模式 flag 之后的 flag 区（`-p` / `--json` / `worktree attach`）在下方解析；
-    // 其中的 `--resume` 若出现，按 last-wins 覆盖首部（重复 flag 静默丢弃）。
+    // 模式 flag 之后的 flag 区在此解析；其中的 `--resume` 按 last-wins 覆盖首部。
     let merge = |args: &mut Args, flag_stats: bool, flag_debug: bool, flag_resume: Resume| {
         args.stats |= flag_stats;
         args.debug |= debug || flag_debug;
@@ -375,14 +280,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             args.debug |= debug;
             Ok(args)
         }
-        // 未知 flag：仅当它出现在**首个**位置时才算 flag（其余位置属任务文本）。
-        // 单独的 `-` 视为普通参数（约定：读 stdin 的占位，本轮不支持）。
+        // 未知 flag：只在首个位置才算 flag（其余位置属任务文本）；单独的 `-` 是普通参数。
         f if f.starts_with('-') && f != "-" => Err(format!(
             "未知参数：{f}（可用：-p [--stats] [--debug] [--resume <id>] <任务> | --json ... | \
              [--debug] [--resume [<id>]]）"
         )),
-        // 无 flag：交互式。**非 flag 首 token 的静默 Interactive 行为保持不变**
-        // （`worktree` 已由上面的臂截获，故此兜底只处理任务无关的裸词）。
+        // 无 flag：交互式（`worktree` 已由上面的臂截获，此处只处理任务无关的裸词）。
         _ => Ok(Args {
             mode: Mode::Interactive,
             stats: false,
@@ -404,9 +307,7 @@ fn new_interactive() -> Args {
     }
 }
 
-/// 解析 `worktree` 子命令（`argv` 为 `worktree` 之后的 token）。
-///
-/// 未知动词 ⇒ `Err`。`create` / `attach` 的名参可选（`create` 多参 / `remove` 缺名 ⇒ `Err`）。
+/// 解析 `worktree` 子命令：未知动词 / `create` 多参 / `remove` 缺名 ⇒ `Err`。
 fn parse_worktree(argv: &[String]) -> Result<Args, String> {
     let Some(verb) = argv.first().map(String::as_str) else {
         return Err(
@@ -432,7 +333,7 @@ fn parse_worktree(argv: &[String]) -> Result<Args, String> {
                 ..new_interactive()
             })
         }
-        // `create` 与 `attach` 同形：名参可选 + 模式 flag 区（`create` 建完即在该树启动）。
+        // `create` / `attach` 同形：名参可选 + 模式 flag 区。
         "create" | "attach" => parse_worktree_binding(verb, &argv[1..]),
         other => Err(format!(
             "未知的 worktree 动词：{other}（可用：create / attach / list / remove）"
@@ -440,11 +341,7 @@ fn parse_worktree(argv: &[String]) -> Result<Args, String> {
     }
 }
 
-/// `create` / `attach` 共用的形态：`[name] [模式 flag...]`。
-///
-/// 名参可选 —— **首 token 以 `-` 开头即视为无名**（此后整段进模式 flag 区），故
-/// `worktree create -p "任务"` 是「自动命名 + single-shot」，不会建出一棵名为 `-p` 的树。
-/// `attach` 可带 `-p` / `--json` / `--resume [<id>]`（设计 §5.1）；`create` 同权。
+/// `create` / `attach` 共用的形态 `[name] [模式 flag...]`：首 token 以 `-` 开头即视为无名（否则会建出一棵名为 `-p` 的树）。
 fn parse_worktree_binding(verb: &str, rest: &[String]) -> Result<Args, String> {
     let (name, tail) = match rest.first().map(String::as_str) {
         None => (None, &rest[0..]),
@@ -466,9 +363,7 @@ fn parse_worktree_binding(verb: &str, rest: &[String]) -> Result<Args, String> {
     })
 }
 
-/// 解析 `worktree <动词>` 名参之后的模式 flag 区（照顶层 `parse_args` 的形态）。
-///
-/// `verb` 只用于报错文案（`create` / `attach` 同一套语法）。
+/// 解析名参之后的模式 flag 区（照顶层 [`parse_args`] 的形态，`verb` 只用于报错文案）。
 fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, bool, bool, Resume), String> {
     let Some(first) = tail.first().map(String::as_str) else {
         return Ok((Mode::Interactive, false, false, Resume::New));
@@ -492,8 +387,7 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, bool, bool, Res
                 Ok((Mode::Json(task), stats, debug, resume))
             }
         }
-        // 交互式 flag 区与 `-p` / `--json` 共用同一套循环：`--debug` 可出现在
-        // `--resume` 之前或之后（顺序无关），`--resume=<id>` 同样给出可操作错误。
+        // 交互式 flag 区与 `-p` / `--json` 共用同一套循环（顺序无关）。
         f if f == "--resume" || f.starts_with("--resume=") => {
             let (stats, debug, resume, rest) = split_leading_flags(tail)?;
             if !rest.is_empty() {
@@ -511,14 +405,10 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, bool, bool, Res
     }
 }
 
-/// 交互模式信道容量：设计 §8 back-of-envelope 给交互式建议 1024
-/// （约 112 KiB 内存；后台长任务可另配 4096）。
-/// 可用环境变量 `YUSHAN_CHANNEL_CAPACITY` 覆盖。
+/// 交互模式信道容量（`YUSHAN_CHANNEL_CAPACITY` 可覆盖）。
 const DEFAULT_CHANNEL_CAPACITY: usize = 1024;
 
-/// 信道容量下限。低于此值时每个事件几乎必然撞满 → 每事件都走异步慢路径
-/// （正确但性能差），且易诱发配置误用。设计容量本就不该这么小，
-/// 故 clamp 到 16 并在 stderr 警告一次（env 覆盖路径）。
+/// 信道容量下限：再低则每个事件几乎必然撞满、全走异步慢路径，故 clamp 并在 stderr 警告一次。
 const MIN_CHANNEL_CAPACITY: usize = 16;
 
 /// Outbound（app → UI）信道容量。UI 每个 poll 周期排空一次，积压量很小。
@@ -528,15 +418,10 @@ const REQUEST_CAPACITY: usize = 64;
 /// Boundary（UI → `BasicLoop`）信道容量。回合结束后的残留由 app 侧清空。
 const BOUNDARY_CAPACITY: usize = 64;
 /// UI 退出后，给 app 线程收摊的宽限时长（超时即连 runtime 一起丢弃）。
-// 必须大于 `debug_log::FLUSH_TIMEOUT`（2 s）：app 线程退出前要排空 debug
-// 队列并写 `run_end`，宽限更短会让慢盘上的 `run_end` 被 runtime 直接掐掉。
+// 必须大于 `debug_log::FLUSH_TIMEOUT`（2 s）：宽限更短会让慢盘上的 `run_end` 被 runtime 直接掐掉。
 const APP_THREAD_GRACE: Duration = Duration::from_secs(3);
 
-/// 把请求容量 clamp 到 [`MIN_CHANNEL_CAPACITY`]。
-///
-/// 注意：死锁已由「自由函数总走慢路径」结构性修复，clamp **不是**正确性补丁，
-/// 只是避免把容量配成 1 这类性能误用的护栏。死锁回归测试直接用
-/// `ChannelSink::new(1/2, …)` 覆盖真正的极小容量。
+/// 把请求容量 clamp 到 [`MIN_CHANNEL_CAPACITY`]：不是死锁补丁（死锁已由「自由函数总走慢路径」结构性修复），只防容量配成 1 这类误用。
 #[inline]
 fn clamp_capacity(requested: usize) -> usize {
     requested.max(MIN_CHANNEL_CAPACITY)
@@ -557,27 +442,13 @@ fn channel_capacity() -> usize {
     clamped
 }
 
-/// runtime worker 线程数上限。
-///
-/// **负载形态**：模型流、子进程、文件 IO 全走 async（`reqwest` 流 / `tokio::process` /
-/// `tokio::fs`），worker 几乎全程在**等 IO** 而非算。故 worker 数不随核数放大 ——
-/// tokio 默认 `available_parallelism`，在 32 核机器上是 32 个线程，每个线程一份栈 +
-/// 一份 glibc arena，实测多花约 1 MB RSS，而并发能力一点没多出来。
-///
-/// **8 的依据**：同批并发工具上限 [`ys_component::DEFAULT_MAX_PARALLEL_TOOLS`] 为 4，
-/// 取它的一倍覆盖「并行批 + 在跑的子 agent」同时活跃的情形。**下限不得低于 4** ——
-/// 工具主路径虽是 async，但 `bash` 落盘 / `debug_log` 等仍有零星同步 IO，worker 少于
-/// 并行批上限会让它们互相排队。
+/// runtime worker 线程数上限：worker 几乎全程等 IO（模型流 / 子进程 / 文件 IO 全 async）故不随核数放大；且不得低于并行工具上限（[`ys_component::DEFAULT_MAX_PARALLEL_TOOLS`] 为 4），否则零星同步 IO 会互相排队。
 const MAX_WORKER_THREADS: usize = 8;
 
 /// `YUSHAN_WORKER_THREADS` 的变量名 —— 单一定义处（用例与 [`worker_threads`] 共用）。
 const WORKER_THREADS_ENV: &str = "YUSHAN_WORKER_THREADS";
 
-/// runtime 实际 worker 数：`min(可用核数, MAX_WORKER_THREADS)`，可经
-/// `YUSHAN_WORKER_THREADS` 覆盖（取值被 clamp 到 `[1, MAX_WORKER_THREADS]`）。
-///
-/// 覆盖**不能放大**：上限是内存账，不是正确性护栏；真要更多并发就调高
-/// `MAX_WORKER_THREADS` 常量（那要连同内存预算一起复核）。
+/// runtime 实际 worker 数：`min(可用核数, MAX_WORKER_THREADS)`，`YUSHAN_WORKER_THREADS` 可往下调但不能放大（上限是内存账，要改就改常量并复核预算）。
 fn worker_threads() -> usize {
     let available = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -596,17 +467,13 @@ fn worker_threads() -> usize {
     clamped
 }
 
-/// 把信封序列化为一行 JSON 写入（供 `--json` 模式）。输出后换行。
-///
-/// 直接 `to_writer`（不经过中间 `String`），最后补一个 `\n` —— 一行一个信封。
+/// 把信封序列化为一行 JSON 写入（末尾补 `\n`，直接 `to_writer` 不经中间 `String`）。
 fn write_json_envelope<W: Write>(w: &mut W, env: &Envelope) -> io::Result<()> {
     serde_json::to_writer(&mut *w, env).map_err(io::Error::other)?;
     w.write_all(b"\n")
 }
 
-/// 从事件中提取可打印的文本增量（供 `-p` 模式）。
-///
-/// 返回 `Some(text)` 当且仅当该事件是 [`AgentEvent::ModelTextDelta`]。
+/// 从事件中提取可打印的文本增量（供 `-p` 模式，仅 [`AgentEvent::ModelTextDelta`]）。
 fn print_delta_text(env: &Envelope) -> Option<&str> {
     match &env.event {
         AgentEvent::ModelTextDelta { text } => Some(text),
@@ -614,12 +481,7 @@ fn print_delta_text(env: &Envelope) -> Option<&str> {
     }
 }
 
-/// `-p` 的正文累计器：整回合先攒着，到终局才决定写不写。
-///
-/// 之所以不能逐 delta 直写 stdout：循环遇到可重试的 provider 错误会丢弃**整次**模型尝试
-/// 并用同一请求重发（并发一条 [`AgentEvent::ModelStreamDiscarded`]）—— 已写出的那半句无法
-/// 撤回，重放会让屏幕上出现两份。故：[`discard`](Self::discard) 清空、
-/// [`RunFinished`](AgentEvent::RunFinished) 一次性写出、其余什么都不写（回合失败 ⇒ 零输出）。
+/// `-p` 的正文累计器：可重试错误会丢弃整次模型尝试并重发，逐 delta 直写会让屏上出现两份 ⇒ 攒到终局一次性写出。
 #[derive(Default)]
 struct PrintBuffer {
     text: String,
@@ -656,24 +518,15 @@ fn is_terminal(event: &AgentEvent) -> bool {
     )
 }
 
-// ─────────────────────────────── debug 日志接线 ───────────────────────────────
-//
-// 关闭时调用方持有 `None`：不解析路径、不建文件、不起线程（`open_enabled` 早退）。
-// 打开时本模块只负责**把事件翻成记录**；写盘、序列化与排队都在 `debug_log` 的
-// 独立 writer 线程里（消费侧绝不碰文件 IO）。
+// debug 日志接线：关闭时调用方持有 `None`（`open_enabled` 早退）；打开时本处只把事件翻成记录，写盘与排队都在独立 writer 线程。
 
-/// 消费侧持有的 debug 上下文：sink + 当前会话 id（记录的 `session_id` 字段）。
-///
-/// 会话在运行期可变（TUI 的 `/new` / `/resume`），故 id 由调用方随时刷新后传入。
+/// 消费侧持有的 debug 上下文：会话在运行期可变（TUI 的 `/new` / `/resume`），故 id 由调用方随时刷新后传入。
 pub(crate) struct DebugTap<'a> {
     pub sink: &'a mut DebugSink,
     pub session_id: &'a str,
 }
 
-/// 从 `Option<&mut DebugSink>` 重新借出 sink。
-///
-/// `Option::as_deref_mut` 在这里是恒等操作（clippy `needless_option_as_deref`），
-/// 而 `if let Some(sink) = debug` 会移动整个 `Option`、后续无法再用 —— 故显式再借。
+/// 从 `Option<&mut DebugSink>` 重新借出 sink：`if let Some(sink) = debug` 会移动整个 `Option`、后续无法再用。
 fn reborrow_sink<'a, 'b>(debug: &'a mut Option<&'b mut DebugSink>) -> Option<&'a mut DebugSink>
 where
     'b: 'a,
@@ -690,11 +543,7 @@ pub(crate) fn session_id_for(path: Option<&Path>) -> String {
         .unwrap_or_else(|| format!("ephemeral-{}", std::process::id()))
 }
 
-/// 一次性的**回合边界记忆注入**（`-p` / `--json`）。
-///
-/// 与 TUI 的 `app_loop` 注入块同一份判据（[`crate::memory_inject::should_inject`]）：
-/// 两条入口必须逐字同源，否则「同一个任务在两条入口上看到不同上下文」。
-/// 角色恒为 `Role::Harness`：用户没说过这些话。
+/// 一次性的回合边界记忆注入（`-p` / `--json`）：判据与 TUI 的 `app_loop` 逐字同源，否则同一任务在两条入口看到不同上下文。
 async fn inject_memory_if_needed(
     wiring: &mut Wiring,
     store: Option<&ys_tools_memory::MemoryStore>,
@@ -724,14 +573,7 @@ pub(crate) fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 回合输入的字节数（仅正文块；用于 `turn_start.input_bytes`）。
-///
-/// 它是「本回合输入有多大规模」的**观测值**，不是 token 估算：
-/// - `Image` 块计**路径长度**：路径就是该块在消息里的全部文本内容。**不计图片字节** ——
-///   那要在统计路径上读盘、且数字会随图大小暴涨。
-/// - 图片的真实上下文开销由 `ys_loop::token` 用固定估算承担（`IMAGE_TOKEN_ESTIMATE`），
-///   两处不重复承担同一职责。
-/// - 非正文块（`ToolUse` / `ToolResult`）计 0：它们的体积不进本指标。
+/// 回合输入的字节数（仅正文块）：`Image` 块只计路径长度、不计图片字节，非正文块计 0。
 pub(crate) fn message_bytes(message: &ys_core::Message) -> usize {
     message
         .content
@@ -792,10 +634,7 @@ fn record_boundary_handle(
     );
 }
 
-/// 把 [`round_clock::RoundObservation`] 一分为二：文本行进 `yushan.log`，记录进 sink。
-///
-/// 两条路径（`observe` / `observe_debug`）的文本行逐字节相同 —— 分流只影响 debug
-/// 文件，不影响既有日志。
+/// 两条路径（`observe` / `observe_debug`）的文本行逐字节相同 —— 分流只影响 debug 文件，不影响既有日志。
 pub(crate) fn emit_observation(
     sink: &mut DebugSink,
     session_id: &str,
@@ -849,21 +688,14 @@ pub(crate) fn observe_event(
     }
 }
 
-/// 落一行诊断日志到**装配期冻结**的路径。
-///
-/// 路径不可得时静默跳过 —— 与 [`logging::log_to`] 的 best-effort 语义一致；
-/// **不**回退到环境变量：那样会退回「谁现改环境、日志就落进谁家」的错位。
+/// 落一行诊断日志到装配期冻结的路径：路径不可得时静默跳过，**不**回退到环境变量（否则谁现改环境、日志就落进谁家）。
 pub(crate) fn log_line(log_path: Option<&Path>, line: &str) {
     if let Some(path) = log_path {
         logging::log_to(path, line);
     }
 }
 
-/// 把压缩 / 截断 / 流式作废这类低频、高影响的边界事件翻成 debug 记录。
-///
-/// 抽成纯构造函数以便单测；它们不属于逐轮时钟的状态机，避免把 `RoundClock`
-/// 变成所有事件的转储点。**增量事件（`ModelTextDelta` / `ModelThinkingDelta`）不在此列**：
-/// 只记段、不记增量（长回答不会撑爆文件）。
+/// 把压缩 / 截断 / 流式作废这类低频高影响事件翻成 debug 记录；增量事件不在此列（只记段、不记增量，长回答不会撑爆文件）。
 fn special_event_record(env: &Envelope) -> Option<DebugRecord> {
     let mut fields = Map::new();
     let ev = match &env.event {
@@ -915,11 +747,7 @@ fn special_event_record(env: &Envelope) -> Option<DebugRecord> {
     })
 }
 
-/// 作废原因的可记录形式：压掉内嵌控制字符（保一行一条 JSON 可读），再按**字符**截到
-/// [`DISCARD_REASON_MAX_CHARS`]，超长补 `…`。
-///
-/// `reason` 是 provider / 适配器给的诊断串，可能很长（含响应体片段）—— 记录里只需足够归因，
-/// 不能让一个巨型响应体把一行刷成几十 KiB。
+/// 作废原因的可记录形式：压掉内嵌控制字符（保证一行一条 JSON 可读），再按字符截到 [`DISCARD_REASON_MAX_CHARS`]。
 fn clip_reason(reason: &str) -> String {
     let flat: String = reason
         .chars()
@@ -1004,9 +832,7 @@ pub(crate) fn run_start_fields(
         json!(config.provider.as_deref().unwrap_or("custom")),
     );
     fields.insert("gen_ai.request.model".into(), json!(config.model));
-    // 记录的是 **wire 值**（模型代际门控与方言折叠之后），不是原始配置值：
-    // 请求体里没这个字段时为 `null`，GLM 的 `xhigh` 在这里显示为 `max`。
-    // 口径为**启动期配置默认**（`config.reasoning_effort()`），不含会话内 `/effort` 覆盖。
+    // 记录的是 wire 值（模型代际门控与方言折叠之后），非原始配置值；不含会话内 `/effort` 覆盖。
     let wire_reasoning_effort = reasoning_effort_for(
         &config.current_compat(),
         &config.model,
@@ -1096,21 +922,13 @@ pub(crate) fn record_turn_end(
     debug_record(sink, session_id, "turn_end", Some(turn), None, fields);
 }
 
-/// `run_reading`：回合级读数行落进 debug 日志。
-///
-/// `line` 是**人读出口**、也是既有格式契约；结构化数字字段由
-/// [`record_run_reading_fields`] 写入。本入口只拿到文本（TUI 路径），故从 `line`
-/// 反解数字字段 —— 它和 [`RoundClock::summary_fields`] 出自同一行，不会出现两套口径。
+/// `run_reading`：`line` 是既有格式契约与结构化字段的唯一来源（同一行反解，不会出现两套口径）。
 pub(crate) fn record_run_reading(sink: &mut DebugSink, session_id: &str, turn: u32, line: &str) {
     let fields = parse_reading_fields(line);
     record_run_reading_fields(sink, session_id, turn, line, &fields);
 }
 
-/// 写 `run_reading` 的结构化字段。
-///
-/// `line` 保留为**人读出口**与既有格式契约；`turn` / `rounds` / `tools` /
-/// `tpr_x100` / `ttft_ms` / `gen_ms` / `tools_ms` / `input_med` 另以顶层数字字段落盘，
-/// 供 bench 等离线分析直接读取，免得再从文本里 grep。
+/// 写 `run_reading` 的结构化字段：数字另以顶层字段落盘，供离线分析直接读取而不必 grep 文本。
 pub(crate) fn record_run_reading_fields(
     sink: &mut DebugSink,
     session_id: &str,
@@ -1126,9 +944,7 @@ pub(crate) fn record_run_reading_fields(
     debug_record(sink, session_id, "run_reading", Some(turn), None, map);
 }
 
-/// 从读数行反解数字字段；键顺序与 [`RoundClock::summary_fields`] 一致。
-///
-/// 只认 `key=数字` 的精确形态，避免 `tools` 误中 `tools_ms` 一类前缀。
+/// 从读数行反解数字字段（只认 `key=数字` 的精确形态，避免 `tools` 误中 `tools_ms` 一类前缀）。
 fn parse_reading_fields(line: &str) -> Vec<(&'static str, u128)> {
     const KEYS: [&str; 8] = [
         "turn",
@@ -1177,19 +993,11 @@ pub(crate) fn record_boundary(
     debug_record(sink, session_id, "boundary", turn, None, fields);
 }
 
-/// [`consume_events`] 的产物：事件流累计轮数 + 回合级读数行。
-///
-/// 读数行由**消费者侧**的 [`RoundClock`] 汇总（口径与 TUI 入口一致）。它**只是内部
-/// 记录**：`-p` / `--json` 的 stdout 承载结果、stderr 只在有异常时说话，故读数行既不
-/// 进 stdout 也不进 stderr，只经 `record_run_reading_fields` 落 debug JSONL（供 bench
-/// 与事后分析）。`dead_code`：`-p` / `--json` 的唯一出口是 debug，关掉 debug 时无人读。
+/// [`consume_events`] 的产物：读数行只经 `record_run_reading_fields` 落 debug JSONL，既不进 stdout 也不进 stderr。
 #[derive(Debug)]
 struct ConsumeOutcome {
     rounds: u32,
-    /// 消费循环是**看到终局事件**才退出的（`false` = 信道提前关闭）。
-    ///
-    /// 正常路径恒为 `true`：`agent` 持有 sender 且不 drop 它。`false` 意味着事件流
-    /// 被截断 —— 此时输出不完整，调用方**必须**当异常处理，不能按内容已完整收场。
+    /// 消费循环看到终局事件才退出；`false` = 信道提前关闭 ⇒ 输出不完整，调用方**必须**当异常处理。
     terminal: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     reading: String,
@@ -1198,16 +1006,7 @@ struct ConsumeOutcome {
     reading_fields: Vec<(&'static str, u128)>,
 }
 
-/// 消费事件流，直到收到终局事件（`RunFinished` / `RunFailed`）。
-///
-/// **终止条件是终局事件，不是信道关闭** —— sender 在 Agent 里，
-/// Agent 不 drop 信道就不会关闭；若等关闭会死锁。
-///
-/// 每个事件 `on_event` 处理完后 `flush()`：`-p` 只在终局那一次写出正文，flush 仍须保证
-/// 那一刻写出的字节落到终端（stdout 非行缓冲时尤其必要）。
-///
-/// `turn` 是**回合号**（`-p` / `--json` 恒为 1，取自 `begin_turn(1)` 的同一取值），
-/// 只用于读数行的 `turn=` 字段（该行只进 debug，见 [`ConsumeOutcome`]）。
+/// 消费事件流直到**终局事件**：sender 在 Agent 里、不 drop 就不会关信道，等关闭必死锁。
 async fn consume_events<W, F>(
     rx: &mut mpsc::Receiver<Envelope>,
     mut w: W,
@@ -1220,17 +1019,13 @@ where
     W: Write,
     F: FnMut(&mut W, &Envelope) -> io::Result<()>,
 {
-    // 逐轮读数（`crate::round_clock`）：`-p` / `--json` 与 TUI 落同一套行，跨入口可比。
-    // 时钟建在**消费者**里，是因为两条入口的消费点不同（TUI 是 `app_loop` 的事件泵）。
-    //
-    // 摘要档位只影响 debug 记录；关闭时 `Head` 是 `Default` 的同一取值。
+    // 逐轮读数与 TUI 落同一套行（时钟建在消费者里，因两条入口的消费点不同）。
     let args_mode = debug
         .as_ref()
         .map(|tap| tap.sink.args_mode())
         .unwrap_or(ArgsMode::Head);
     let mut clock = RoundClock::new(args_mode);
-    // 本回合已开始的轮数：成功路径最终以 `RunResult.rounds` 为准，但**失败路径**
-    // 没有 `RunResult` —— 事件流是两条路径共有的唯一来源。
+    // 轮数取事件流：失败路径没有 `RunResult`，事件流是两条路径唯一共有来源。
     let mut observed_rounds: u32 = 0;
     while let Some(env) = rx.recv().await {
         if matches!(env.event, AgentEvent::RoundStarted { .. }) {
@@ -1273,9 +1068,7 @@ where
     for line in clock.take_lines() {
         log_line(log_path, &line);
     }
-    // 信道关闭前没见到终局事件 ⇒ 事件流被截断。仍正常返回（由调用方决定如何
-    // 降级），但 `terminal = false` 必须带出去 —— 默认当“已收全”会让调用方
-    // 把半截结果当完整结果交付。
+    // 未见到终局事件 ⇒ 事件流被截断；仍正常返回，但 `terminal` 必须带出去，否则调用方会把半截结果当完整结果。
     w.flush()?;
     Ok(ConsumeOutcome {
         rounds: observed_rounds,
@@ -1285,20 +1078,7 @@ where
     })
 }
 
-/// 组装 agent（无状态执行器）。
-///
-/// ADR-0010：会话、事件出口与模型不再进入 agent —— 它们归 [`Wiring`]，
-/// 运行时经端口传入。
-///
-/// **工具表由调用方装配后传入**（[`toolset::build_tools`] 唯一装配：探测一次 +
-/// 固定顺序）：同一份表既进 `ToolRegistry`，也派生系统提示词的工具清单 ——
-/// 二者因此不可能漂移（设计 §1.5）。
-///
-/// **`limits` 必须由调用方传入**（U6b 接线）：此前本函数从不调 `.limits()`，
-/// `AgentBuilder` 落回 `RunLimits::default()` ⇒ `context_window` 恒为兜底默认值 ——
-/// 这正是「1M 模型在 11 万 token 就被压缩」的根因。传给 `build_agent` 的
-/// `context_window` 只是**启动时初值**：TUI 模式下 `app_loop` 每回合按当前 model
-/// 重算（`/login` / `/model` 能在运行中换到 16 倍窗口的模型）。
+/// 组装无状态 agent：会话 / 事件出口 / 模型经端口传入，工具表与 `limits` 必须由调用方装配后传入否则无法被测住。
 pub(crate) fn build_agent(
     system_prompt: String,
     workspace: PathBuf,
@@ -1314,51 +1094,21 @@ pub(crate) fn build_agent(
         .build()
 }
 
-/// 从 [`Config`] 解析出这次运行的执行限制。
-///
-/// # 为什么抽成独立函数
-///
-/// **只为可测**：这段装配若留在 `main()` 里，测试够不着 —— `main()` 会真读环境变量、
-/// 真起 runtime、真进 TUI。而它恰恰是本刀（U6b）修复的**接线**那一步：
-/// [`build_agent`] 已能正确应用传入的 `limits`（有单测钉住），但「取 `config` 的值
-/// 再传进去」若被误写成 `RunLimits::default()`，**全部测试依旧全绿**，
-/// 而回归的正是「1M 模型在 11 万 token 就被压缩」这个 bug。抽出来后可被单测直接调用。
-///
-/// # 依赖顺序
-///
-/// 调用方必须在 **provider/model 恢复之后**调用：`context_window()` 按 `config.model`
-/// 查表（`config.json` 覆盖 > 目录 > 内置表 > 兜底默认值），恢复逻辑会改写 `config.model`。
-///
-/// `RunLimits` 是 `#[non_exhaustive]`：跨 crate **不能**用结构体字面量，
-/// 只能 `default()` + 字段赋值。
+/// 从 [`Config`] 解析执行限制：必须在 provider/model 恢复**之后**调（`context_window()` 按 `config.model` 查表，`RunLimits` 是 `#[non_exhaustive]`，只能 `default()` + 字段赋值）。
 fn resolve_limits(config: &config::Config) -> ys_component::RunLimits {
     let mut limits = ys_component::RunLimits::default();
-    // 压缩与回合预算一律用**有效窗口**（`min(声明, context_cap_tokens)`），
-    // 声明窗口只用于展示。
+    // 压缩与回合预算一律用有效窗口（`min(声明, context_cap_tokens)`），声明窗口只用于展示。
     limits.context_window = config.effective_context_window();
     limits.compaction = config.compact_policy();
     limits.max_rounds = config.max_rounds();
-    // 回合级工具结果预算：取**有效窗口**的 1/4（200k → 50k）。不新增 config 字段 ——
-    // 初值即可，真实会话再校准；`0` 会关闭闸门，故必须显式设非零。
-    //
-    // **只在 `resolve_limits` 算一次**：运行中 `/model` 换模型时
-    // `set_context_window` 只刷新窗口，**不重算**本值（既有行为，本期不改）。
+    // 回合级工具结果预算取有效窗口的 1/4；`0` 会关闭闸门，故必须显式设非零。
     limits.max_turn_tool_result_tokens = config.effective_context_window() / 4;
-    // A4 / A6 的应用默认值：库面默认 0（关闭）⇒ 老调用方逐字节不变；
-    // app 侧走配置的 12 / 60。
+    // A4 / A6 的应用默认值：库面默认 0（关闭）⇒ 老调用方逐字节不变；app 侧走配置的 12 / 60。
     limits.batch_nudge_at_tool_calls = config.batch_nudge_at_tool_calls();
     limits.soft_round_advice_at = config.soft_round_advice_at();
-    // 流中断重试：provider 可以在 200 + 正常 ttfb 之后把流中途截断，而适配器
-    // 因「已吐 delta」拒绝重试（重放会把已渲染文本再渲染一遍）。那个理由只对
-    // **适配器单体**成立 —— 循环层能发 `ModelStreamDiscarded` 让消费端丢弃本轮
-    // 增量、再重发同一请求，失败分支不 append ⇒ 会话幂等。
-    //
-    // 库面默认 `0`（关闭）；app 侧走配置值，`config.json` 可覆盖。
+    // 流中断重试：适配器因已吐 delta 拒绝重试，但循环层能发 `ModelStreamDiscarded` 让消费端丢弃本轮增量再重发同一请求（失败分支不 append ⇒ 会话幂等）。
     limits.stream_interrupt_retries = config.stream_interrupt_retries();
-    // 主轮关思考：**默认 `None`**（不干预）⇒ 未设 env 时行为逐字节不变。
-    //
-    // 用 env 而非配置项：先拿 A/B 读数，再决定要不要把它升格为默认值或用户配置。
-    // `on` 不是一个新的能力 —— provider 默认即开，表达它只会给不认识该字段的端点添风险。
+    // 主轮关思考：默认 `None`（不干预）⇒ 未设 env 时行为逐字节不变；`on` 不是新能力，provider 默认即开。
     limits.main_disable_thinking = match std::env::var(config::MAIN_THINKING_ENV).as_deref() {
         Ok("off") => Some(true),
         _ => None,
@@ -1366,14 +1116,7 @@ fn resolve_limits(config: &config::Config) -> ys_component::RunLimits {
     limits
 }
 
-/// 本次请求实际要发的 `reasoning_effort`：能力位 + **模型级**方言共同决定。
-///
-/// 能力位只回答「这个 provider 认不认该字段」；GLM 一类端点还要求档位落在
-/// 该模型代际接受的集合里（非法值直接 400，不静默折叠），故门控与折叠都交给
-/// [`ProviderCompat::effort_for`]。
-///
-/// `None` = 整个字段不序列化：provider 不声明支持、或该模型代际不接受该字段时
-/// 一律不发，避免严格端点因未知字段 400。
+/// 本次请求实际要发的 `reasoning_effort`：`None` = 整个字段不序列化（provider 不认或该代际不接受）。
 fn reasoning_effort_for(
     compat: &ys_model_openai_compat::compat::ProviderCompat,
     model: &str,
@@ -1382,24 +1125,13 @@ fn reasoning_effort_for(
     compat.effort_for(model, configured)
 }
 
-/// 每轮**固定开销**的 token 估算：system prompt + 工具表的 JSON spec。
-///
-/// 压缩触发（`ys-loop`）此前只算 session 消息，这两项是盲区；skill 目录入场后
-/// 缺口从 ~1.1k 涨到 ~9.6k（设计 §选择理由 E）。量一次、交给 `RunLimits`。
-///
-/// **估算器不引额外依赖**：复用 `ys_loop::token`（全仓唯一的估算实现）。
-/// `serde_json::to_string` 失败（不可能：`ToolSpec` 是可序列化的纯数据）时按
-/// 空串计 —— 宁可低估，也不要让启动失败。
+/// 每轮固定开销的 token 估算：system prompt + 工具表 JSON spec；估算器复用 `ys_loop::token`，失败时按空串计（宁可低估，也不要让启动失败）。
 pub(crate) fn fixed_prompt_tokens(system_prompt: &str, specs: &[ys_tool::ToolSpec]) -> usize {
     ys_loop::token::estimate_text_tokens(system_prompt)
         + ys_loop::token::estimate_text_tokens(&serde_json::to_string(specs).unwrap_or_default())
 }
 
-/// R5：固定开销已经**不小于**压缩触发点 ⇒ 压缩即便触发也帮不上（消息已到底），
-/// 或永不触发而溢出。给一条可操作的启动期提示（调大窗口 / 减少 skill）。
-///
-/// **只诊断、不改变行为**：触发条件与 `trigger_at` 的语义都不动（设计 §选择理由 E
-/// 明确「扣减发生在比较的输入端」，`trigger_at` 原样保留）。
+/// R5：固定开销已不小于压缩触发点 ⇒ 压缩即便触发也帮不上，给一条可操作的启动期提示（调大窗口 / 减少 skill），只诊断、不改变 `trigger_at` 语义。
 fn fixed_cost_note(limits: &ys_component::RunLimits) -> Option<String> {
     let trigger = limits.compaction.trigger_at(limits.context_window);
     if limits.fixed_prompt_tokens < trigger {
@@ -1413,11 +1145,7 @@ fn fixed_cost_note(limits: &ys_component::RunLimits) -> Option<String> {
     ))
 }
 
-/// 自定义 prompt（`.yushan/SYSTEM.md`）命中时的**代价说明**。
-///
-/// `build_system_prompt` 的短路是既有契约（用户全权接管提示词，逐字保留），代价是
-/// skill 目录段**不会**注入 ⇒ 模型无法自主发现 skill。但不该**静默**：`/skill-name`
-/// 的确定性路线仍可用（设计 §F「自定义 prompt 短路」行）。
+/// 自定义 prompt（`.yushan/SYSTEM.md`）命中时的代价说明：`build_system_prompt` 短路后 skill 目录段不会注入，但不该静默。
 fn custom_prompt_note(cwd: &std::path::Path, skill_count: usize) -> Option<String> {
     if skill_count == 0 || !prompt::has_custom_prompt(cwd) {
         return None;
@@ -1429,14 +1157,7 @@ fn custom_prompt_note(cwd: &std::path::Path, skill_count: usize) -> Option<Strin
     ))
 }
 
-/// 汇总启动期提示为**一条**（多行），**绝不互相覆盖**。
-///
-/// 五类来源彼此独立（缺 `rg`/`fd`、skill 遮蔽、自定义 prompt、窗口装不下固定开销、
-/// 记忆读盘降级），合并成一条是因为它们**去处相同**：TUI 模式下它是
-/// `Outbound::Output` 的第一条（排在对话之前），`-p` / `--json` 下是 stderr 的若干行
-/// （**绝不能**混进 stdout）。
-///
-/// 与 `toolset::merge_hints`（私有、两源）同规：空集返回 `None`，否则 `"\n"` 连接。
+/// 汇总启动期提示为一条（多行）、绝不互相覆盖：TUI 下它是 `Outbound::Output` 第一条，`-p` / `--json` 下是 stderr 若干行（绝不能混进 stdout）。
 fn startup_hints(
     tool_hint: Option<String>,
     skill_diags: &[String],
@@ -1468,24 +1189,17 @@ fn prepend_hint(hint: Option<String>, note: Option<String>) -> Option<String> {
     })
 }
 
-/// 把建树告知（`worktree create` 成功）并入启动期提示，**放在最前**（它是最相关的上下文）。
-///
-/// 与 [`prepend_hint`] 同规：不覆盖既有提示，多行拼接。
+/// 把建树告知（`worktree create` 成功）并入启动期提示并放在最前（不覆盖既有提示）。
 fn with_worktree_note(hint: Option<String>, note: Option<String>) -> Option<String> {
     prepend_hint(hint, note)
 }
 
-/// 把「模型目录拉不到、已以无模型状态启动」并入启动期提示，**放在最前**。
-///
-/// 没有模型时它是用户最需要看到的一条 —— 后续的降级提示 / 会话回放都不该把它压到
-/// 视野之外。
+/// 把「模型目录拉不到、已以无模型状态启动」放在启动期提示最前 —— 没有模型时这是用户最需要看到的一条。
 fn with_catalog_hint(hint: Option<String>, note: Option<String>) -> Option<String> {
     prepend_hint(hint, note)
 }
 
-/// `worktree create` 成功的告知行：名字 / 路径 / 分支（未合并）。
-///
-/// 与退出行 `worktree: <name>` 同一格式（[`worktree_exit_line`]），便于脚本与测试识别。
+/// `worktree create` 成功的告知行；与退出行 [`worktree_exit_line`] 同一格式，便于脚本与测试识别。
 fn worktree_created_note(entry: &worktree::Entry) -> String {
     let mut note = format!(
         "{}\n路径：{}",
@@ -1498,32 +1212,17 @@ fn worktree_created_note(entry: &worktree::Entry) -> String {
     note
 }
 
-/// 能否起 TUI：stdin 与 stdout 都是终端。
-///
-/// 交互式模式依赖 `enable_raw_mode()` + alt-screen，管道 stdio 下必然失败 ⇒ 非终端环境
-/// （CI / 脚本 / 管道）**不**启动 TUI，由调用方降级为纯建树语义。
+/// 能否起 TUI：stdin 与 stdout 都是终端（管道 stdio 下 `enable_raw_mode()` 必然失败）。
 fn tui_available() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
-/// 收尾提示（`session: <id>` / `worktree: <name>`）该不该落 stderr。
-///
-/// 口径是「**stdout / stdin 是不是终端**」，不是「哪个模式」：
-///
-/// - 终端里的人（`-p` 亲自跑也算）需要这两行 —— 拿 `session: <id>` 去 `--resume`、
-///   确认刚才落在哪棵树。
-/// - 被程序调用时（管道 / 脚本 / `$(...)`）它们只是要过滤的噪音：调用方要的是
-///   结果与退出码，会话 id 可以从会话目录或自身日志里取。
-///
-/// 与 [`tui_available`] 不同，它**不要求 stdin**（`echo q | yushan -p ...` 仍然是人）。
+/// 收尾提示（`session: <id>` / `worktree: <name>`）该不该落 stderr：口径是「stdout / stdin 是不是终端」，不是「哪个模式」，且不要求 stdin。
 fn stderr_is_human_facing() -> bool {
     io::stdout().is_terminal()
 }
 
-/// 把打开会话时产生的一次性修复摘要追加到启动期提示末尾。
-///
-/// 与 [`with_resume_hint`] 同规：原提示逐字保留在前，空摘要不产生空行。调用点必须
-/// 在 `SessionResumed` 回放之后投递这条提示，否则 UI 的回放清屏会把它吃掉。
+/// 把一次性修复摘要追加到启动期提示末尾；调用点必须在 `SessionResumed` 回放之后投递，否则 UI 回放清屏会把它吃掉。
 fn with_session_recovery_hint(
     hint: Option<String>,
     recovery: Option<ys_session::SessionRecovery>,
@@ -1538,18 +1237,12 @@ fn with_session_recovery_hint(
     })
 }
 
-/// `-p` / `--json` 的 task 展开：与 TUI 的 `Request::Prompt` 走**同一套**逻辑
-/// （`skills::expand_invocation`），三模式行为一致（设计 §关键数据流）。
+/// `-p` / `--json` 的 task 展开：与 TUI 的 `Request::Prompt` 走同一套 `skills::expand_invocation`，三模式行为一致。
 fn expand_task(task: String, skill_entries: &[skills::SkillEntry]) -> String {
     skills::expand_invocation(&task, skill_entries).unwrap_or(task)
 }
 
-/// `-p` / `--json`：标题素材取 **skill 展开之前**的原文（C3），展开只用于送给
-/// 模型的正文。
-///
-/// 两臂共用 —— 「先留底稿、再展开」的顺序是 **C3 的唯一保证点**：`raw` 进
-/// [`finalize_turn_meta`] 落盘为 `title`，`expanded` 进 `run_turn` 送给模型；
-/// 顺序反了就会把 `<skill …>` 信封（可达 9k 正文）当成标题。
+/// `-p` / `--json`：标题素材取 skill 展开**之前**的原文，顺序反了会把 `<skill …>` 信封当成标题。
 fn raw_and_expanded_task(task: String, skills: &[skills::SkillEntry]) -> (String, String) {
     let raw = task.clone();
     (raw, expand_task(task, skills))
@@ -1566,25 +1259,7 @@ pub(crate) fn seed_stats(wiring: &Wiring) -> status::TurnStats {
     stats
 }
 
-/// 回合末写穿会话 meta（**三模式共用**，设计 C7）。
-///
-/// - `title`：仅当缺省且素材非空时写 `derive_stored_title(raw)`（幂等，C2）；
-///   素材须是 **skill 展开之前**的用户原文（C3）。
-/// - `provider` / `model`：**仅 `Some` 时写**。env 凭证路径下 `config.provider`
-///   恒为 `None`，无条件写会把 `/login` 落到 meta 的 provider 清空 —— 设计 D10
-///   第 2 级恢复（`meta.provider` + `registry.auth_for`）便永久失效。
-/// - `thinking`：仅 `Some` 时写（`-p`/`--json` 不参与 thinking 开关）。
-/// - `effort`：外层 `None` = **不写**（`-p`/`--json`）；`Some(v)` = 写入
-///   `meta.effort = v`（`v = None` 即清除已持久化的档位）。
-/// - `workspace`：**仅某种 attach 状态时写**（`Some` = 本次工作区绑定到该树路径）。
-///   `None`（共享工作区）**不写** —— 把共享工作区（= 启动 cwd）记进 meta 是无用噪声，
-///   且下次 `--resume` 会据此做一次无意义的「恢复」。
-/// - `cwd`：**仅首次时写**（`meta.cwd.is_none()`，与 `title` 同语义），三模式都写
-///   （TUI / `-p` / `--json`）。它是**会话归属目录**，外部工具（bridge 的 `/resume`）
-///   据此按工作目录筛选会话 ⇒ 一旦写入就不再变：在 B 目录 `--resume` 一个在 A 目录
-///   创建的会话，归属仍是 A（否则会话会从 A 的列表凭空漂到 B 的）。
-///   与 `workspace` 职责分离：本字段只作记录，任何读取方都**不得**据此切换工作区。
-/// - tokens / turns：无条件写 `stats`。
+/// 回合末写穿会话 meta：`provider` / `model` / `thinking` 仅 `Some` 时写（无条件写会清空 `/login` 落下的 provider），`title` / `cwd` 仅首次写，`cwd` 一旦写入不再变（会话归属目录）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_turn_meta(
     wiring: &mut Wiring,
@@ -1641,24 +1316,12 @@ fn session_id_of(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 退出时的会话提示行：`session: <id>`；`None` = 不打。
-///
-/// **只在会话文件已落盘时才打** —— 默认新会话是惰性的（首次追加才落盘），一个回合
-/// 都没跑过的会话压根没有文件，打出的 id 连 `--resume` 都找不到（`sessions::resolve`
-/// 会报「找不到会话」），那是误导而不是提示。
-///
-/// **只在面向人的终端里打**（[`stderr_is_human_facing`]）：管道调用方要的是结果，
-/// 会话 id 属于可以事后从会话目录取的信息。
-///
-/// 三模式共用同一条：`-p` / `--json` 收尾与 TUI 退出后（`run_interactive`）都经此，
-/// 措辞因此不可能漂移。三处都写 **stderr**（stdout 属数据流：`-p` 是模型文本、
-/// `--json` 是逐行 `Envelope`、TUI 是退出回放的 transcript）。
+/// 退出时的会话提示行 `session: <id>`：只在会话文件已落盘（新会话惰性落盘）且面向人的终端时打，且恒走 stderr。
 fn session_exit_line(path: Option<&Path>) -> Option<String> {
     exit_line_for(path, stderr_is_human_facing())
 }
 
-/// [`session_exit_line`] 的可测内核：把「有没有文件」与「要不要吐给人」分开，
-/// 故两条闸都能在不依赖真实终端的前提下铉住。
+/// [`session_exit_line`] 的可测内核：把「有没有文件」与「要不要吐给人」分成两条闸。
 fn exit_line_for(path: Option<&Path>, human_facing: bool) -> Option<String> {
     if !human_facing {
         return None;
@@ -1667,56 +1330,21 @@ fn exit_line_for(path: Option<&Path>, human_facing: bool) -> Option<String> {
     Some(format!("session: {}", session_id_of(path)?))
 }
 
-/// 退出时的工作树提示行：`worktree: <name>`（未绑定任何树时不打）。
-///
-/// 与 [`session_exit_line`] 并列、同落 **stderr**。名字取自
-/// [`app_loop::WorktreeHandle`] —— 工作区在**运行期可变**（会话内 `/resume` 可切换），
-/// 故退出行不能由启动期局部量给出，必须与回合末的 meta 写入同源。
+/// 退出时的工作树提示行 `worktree: <name>`（同落 stderr）：名字取自 [`app_loop::WorktreeHandle`]，因工作区运行期可变。
 fn worktree_exit_line(name: &str) -> String {
     format!("worktree: {name}")
 }
 
-/// 两路径是否指向**同一目录**：能 canonicalize 就按规范化结果比，否则按字面比。
-///
-/// 用于「显式 attach 的树」与「meta 记录的树」是否同一个 —— 二者来源不同
-/// （一者经 `path_for` 拼接、一者来自落盘 meta），字面可能差在符号链接 / `..` 上。
+/// 两路径是否指向同一目录：能 canonicalize 就按规范化结果比，否则按字面比（字面可能差在符号链接 / `..` 上）。
 pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     norm(a) == norm(b)
 }
 
-/// 抓取落盘文件的保留时长：超过即被启动期清理（**只对 Primary 档**生效）。
-///
-/// `tools-web` 未把它导出为 pub 常量（设计 §1.8 的常量清单里只有散文），故在此
-/// 定义为**调用方的策略值**：7 天 —— 足够跨会话 `grep` 回看，又不会无限堆积。
+/// 抓取落盘文件的保留时长（只对 Primary 档生效）：7 天足够跨会话 `grep` 回看又不会无限堆积。
 const FETCHED_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// 启动期清理抓取落盘目录 —— **只对可清理档生效**，best-effort、静默。
-///
-/// # 为什么必须由 `main` 显式调
-///
-/// 设计 §1.1 硬约束：[`toolset::build_tools`] 与 [`WebConfig::from_env`] **无副作用到
-/// 「清理」为止**。若把清理塞进其中任何一处，`toolset` 的**测试**（它们会调
-/// `build_tools`）就会删掉用户真实的 `~/.yushan/fetched` —— 测试越界改用户数据。
-///
-/// # 只对 `Primary` 档
-///
-/// 用户用 `YUSHAN_FETCHED_DIR` 显式指定的目录（`Override` 档）**只写不删** ——
-/// 用户既然点名了目录，清理就是越界。[`FetchedDir::is_cleanable`] 在**类型上**
-/// 给出这条保证，不靠自觉。
-///
-/// 失败静默（照 `logging.rs` 的 best-effort 风格）：清理是**附带动作**，
-/// 它永远不该成为一次启动失败的原因。
-///
-/// # 为什么 `max_age` 是参数而不是直接读常量
-///
-/// 常量 [`FETCHED_MAX_AGE`]（7 天）是**调用方策略**，生产路径照常传它。把它做成
-/// 参数**只为可测**：测试要造「已超龄」的文件，若阈值写死 7 天就只能靠改 mtime
-/// 到 8 天前 —— 能测，但测的是「7 天这个数」。参数化后可直接传 `Duration::ZERO`
-/// 或小阈值，从而把被测对象收敛到「**是否清理**」（guard 语义），与本函数无关的
-/// 保留时长解耦。行为不变：`main` 传的仍是 [`FETCHED_MAX_AGE`]。
-///
-/// [`FetchedDir::is_cleanable`]: ys_tools_web::FetchedDir::is_cleanable
+/// 启动期清理抓取落盘目录（只对可清理档，best-effort 静默）：必须由 `main` 显式调 —— 放进 `build_tools` / `WebConfig::from_env` 会让测试删掉用户真实数据；`Override` 档只写不删。
 fn sweep_fetched(web: &WebConfig, max_age: Duration) {
     let fetched = web.fetched();
     if !fetched.is_cleanable() {
@@ -1728,27 +1356,10 @@ fn sweep_fetched(web: &WebConfig, max_age: Duration) {
     let _ = ys_tools_web::sweep(dir, max_age);
 }
 
-/// 后台命令落盘目录里旧会话目录的保留时长：超过即被启动期清理。
-///
-/// 与抓取落盘同一档（7 天）—— 后台输出是**会话级**产物，会话结束即失去意义；
-/// 留几天只为同机排查时能回看。
+/// 后台命令落盘目录里旧会话目录的保留时长（7 天，与抓取落盘同档）：后台输出是会话级产物，留几天只为同机排查。
 const BG_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// 启动期清扫后台命令落盘根目录 —— 只删**超龄**的输出文件（及随之空掉的会话目录），
-/// best-effort、静默。
-///
-/// # 为什么只删超龄的
-///
-/// 落盘根目录可能被**同机并行的另一个实例**共用（默认档就是 `<temp>/yushan-bg`）
-/// ⇒ 无条件清空会把别人**在跑**的命令的输出文件删掉（进程还在写，文件却没了）。
-/// 故与 `sweep_fetched` 同策：只清超龄的。
-///
-/// # 为什么必须由 `main` 显式调
-///
-/// 与 `sweep_fetched` 同理：清理放进装配序列会让**测试**删掉用户真实的数据。
-///
-/// 失败静默（照 `logging.rs` 的 best-effort 风格）：清理是**附带动作**，
-/// 它永远不该成为一次启动失败的原因。
+/// 启动期清扫后台命令落盘根目录（只删超龄文件，best-effort 静默）：无条件清空会删掉同机另一实例**在跑**命令的输出，故同 `sweep_fetched` 只清超龄的。
 fn sweep_bg_root(root: &Path, max_age: Duration) {
     let Some(cutoff) = SystemTime::now().checked_sub(max_age) else {
         return;
@@ -1785,25 +1396,7 @@ fn sweep_bg_root(root: &Path, max_age: Duration) {
     }
 }
 
-/// 会话落盘目录 —— **自己的降级绝不产生相对路径**。
-///
-/// # 四档（优先级从高到低）
-///
-/// 1. `$YUSHAN_SESSIONS_DIR`（非空）—— 显式覆盖（测试 / 用户指定）。
-/// 2. `<HOME>/.yushan/sessions` —— 主目录档。
-/// 3. `<USERPROFILE>/.yushan/sessions` —— 同档的 Windows 变量名。
-/// 4. `<temp_dir>/yushan-sessions-<pid>` —— 无主目录时的降级。
-///
-/// # 为什么第 4 档不能是 `.yushan/sessions`
-///
-/// 相对路径会解析到 **CWD**，而 coding agent 的 CWD **就是用户仓库** —— 会话文件
-/// 会落进用户的 git 工作区（`.gitignore` 里有 `tmp/` 时连 `git status` 都看不见，
-/// 比看得见的污染更危险）。故降级用 `temp_dir()`，与 `tools-web` 的落盘目录降级
-/// 同思路。
-///
-/// 注意：第 1 档**逐字返回**用户给的值（可能是相对路径）—— 那是显式配置，
-/// 责任在配置方；本函数只保证**自己的降级**不产生相对路径。第 2/3 档同样带
-/// 绝对性闸门（`HOME=""` / 相对取值会拼出相对路径）。
+/// 会话落盘目录，四档：`YUSHAN_SESSIONS_DIR` > `$HOME` > `$USERPROFILE` > `temp_dir()`；降级绝不用相对路径 —— 那会解析到用户仓库里。
 fn sessions_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("YUSHAN_SESSIONS_DIR")
         && !dir.is_empty()
@@ -1816,8 +1409,7 @@ fn sessions_dir() -> PathBuf {
             return home.join(".yushan").join("sessions");
         }
     }
-    // `TMPDIR` 被设成相对路径时 `temp_dir()` 会**原样返回**它 —— 那时需要一个
-    // 恒为绝对的兜底（本项目只支持 Linux/macOS）。
+    // `TMPDIR` 被设成相对路径时 `temp_dir()` 会原样返回它，故需要一个恒为绝对的兜底。
     let base = std::env::temp_dir();
     let base = if base.is_absolute() {
         base
@@ -1827,10 +1419,7 @@ fn sessions_dir() -> PathBuf {
     base.join(format!("yushan-sessions-{}", std::process::id()))
 }
 
-/// 起屏前解析 `--resume`：返回恢复路径（`None` = 默认新会话）与其 meta。
-///
-/// 空列表按**默认新会话**处理（stderr 提示，不报错）；`resolve` / `pick` 的 Err
-/// ⇒ stderr 报错后退出。
+/// 起屏前解析 `--resume`：`None` = 默认新会话；空列表按新会话处理（stderr 提示，不报错）。
 fn resolve_resume(
     resume: &Resume,
     dir: &Path,
@@ -1870,9 +1459,7 @@ fn resolve_resume(
     (path, meta)
 }
 
-/// 模型选择的**纯解析结果** —— [`resolve_model_from_meta`] 的产物。
-///
-/// 纯数据：调用方决定何时写回 `Config`（启动期立即写；运行期 `/resume` 在提交步写）。
+/// 模型选择的纯解析结果：调用方决定何时写回 `Config`（启动期立即写；运行期 `/resume` 在提交步写）。
 pub(crate) struct ModelChoice {
     pub provider: Option<String>,
     pub api_base: String,
@@ -1880,16 +1467,7 @@ pub(crate) struct ModelChoice {
     pub model: String,
 }
 
-/// 按**既定优先级链**纯解析出要用的模型四字段（**不写 `cfg`**）：
-///
-/// 1. **env 完整凭证**（`cfg.is_configured()`）⇒ 原样取 `cfg` 的四字段；
-/// 2. `meta` 的 `provider` + `model`（`provider` 须 `registry.auth_for` 命中）；
-/// 3. `state` 的 last-active `provider` + `model`（`provider` 须为**已知 provider**且
-///    有凭证）；
-/// 4. 第一个存有凭证的内置 provider。
-///
-/// 某档的 provider 无凭证时**降级到下一档而非失败**；全部耗尽 ⇒ `None`。启动期与
-/// 运行期 `/resume` 共用这一条链（设计 §5.6 / §3.3）。
+/// 按优先级链纯解析模型四字段（不写 `cfg`）：env 完整凭证 > `meta`（provider 须有凭证）> `state` last-active > 第一个有凭证的 provider；某档无凭证即降级而非失败。
 pub(crate) fn resolve_model_from_meta(
     cfg: &config::Config,
     meta: Option<&ys_session::SessionMeta>,
@@ -1961,10 +1539,7 @@ pub(crate) fn resolve_model_from_meta(
     None
 }
 
-/// 按会话 meta 恢复思考档位：`None` meta / meta 未记录 ⇒ 未设置（provider 默认）。
-///
-/// **调用点顺序**：必须在 model factory 注册与首次 `build_model()` **之前** ——
-/// factory 在构建实例时读 `cfg.effort`；晚于首次构建则第一个模型不带恢复的档位。
+/// 按会话 meta 恢复思考档位：**必须在 model factory 注册与首次 `build_model()` 之前** —— factory 在构建实例时读 `cfg.effort`。
 pub(crate) fn restore_effort_from_meta(
     cfg: &mut config::Config,
     meta: Option<&ys_session::SessionMeta>,
@@ -1980,11 +1555,7 @@ fn catalog_unavailable(base: &str, reason: &str) -> String {
     )
 }
 
-/// 目录拉取失败的分流：**交互式**降级为启动期提示，**一次性**硬失败。
-///
-/// TUI 能带着「无模型」启动（状态行 `(no model)`；发请求前由运行时拦下并提示
-/// `/login`）—— 只有让它起来，用户才有机会用 `/login` / `/model` 修复凭证或点名
-/// 模型。`-p` / `--json` 没有后续输入窗口，缺模型必然跑不了 ⇒ 直接失败并给出原因。
+/// 目录拉取失败的分流：交互式降级为启动期提示（否则用户没有 `/login` / `/model` 的修复入口），一次性直接硬失败。
 fn catalog_failure(base: &str, reason: &str, interactive: bool) -> Result<Option<String>, String> {
     if interactive {
         Ok(Some(format!(
@@ -1996,19 +1567,13 @@ fn catalog_failure(base: &str, reason: &str, interactive: bool) -> Result<Option
     }
 }
 
-/// 把目录里的**第一条**当起始模型：写进 `config.model`，并把整份目录并入 registry
-/// 的目录缓存 —— `/model` 候选（`models_for_provider`）与 `context_window_for` 的
-/// ② 级（目录里厂商自己报的窗口）立刻可用。
-///
-/// 空目录 ⇒ `Err(原因)`：**不猜**（既不改 `config.model`，也不动端点）。
+/// 把目录第一条当起始模型并并入 registry 目录缓存（`/model` 候选与 `context_window_for` 的目录级立刻可用）；空目录 ⇒ `Err`，**不猜**。
 fn adopt_first_catalog_model(
     config: &mut config::Config,
     base: &str,
     models: Vec<provider::ApiModel>,
 ) -> Result<(), &'static str> {
-    // **先过滤再取第一条**：目录里可能有本仓用不了的模型（实测 MiMo 把语音模型
-    // 排在最前，而它们在 chat 端点上必然 400）⇒ 不过滤的话起始模型会是一个
-    // 用不了的模型。
+    // 先过滤再取第一条：目录里可能有本仓用不了的模型（如语音模型），否则起始模型会直接 400。
     let models = config.registry.filter_catalog(base, models);
     let Some(first) = models.first() else {
         return Err("端点返回了空目录");
@@ -2020,10 +1585,7 @@ fn adopt_first_catalog_model(
     Ok(())
 }
 
-/// 启动期「模型名缺失」时采用一次目录请求的结果。
-///
-/// 成功 ⇒ 目录第一条写进 `config.model` 并并入缓存，返回 `None`（无诊断）；
-/// 失败 / 空目录 ⇒ 交 [`catalog_failure`] 按模式分流。
+/// 启动期「模型名缺失」时采用一次目录请求的结果：成功 ⇒ 第一条写进 `config.model` 并并入缓存、返回 `None`；失败 / 空目录 ⇒ 交 [`catalog_failure`] 分流。
 fn apply_startup_catalog(
     config: &mut config::Config,
     base: &str,
@@ -2044,25 +1606,14 @@ fn apply_startup_catalog(
     }
 }
 
-/// 把一份目录并入 registry 的目录缓存（**不改 `config.model`**）。
-///
-/// 与 [`adopt_first_catalog_model`] 的差别只有「动不动模型名」：那函数在**没有**
-/// 模型名时拿目录的第一条当起始模型；本函数在模型名**已定**时只补目录。
-///
-/// 供 `-p` / `--json` 的**窗口解析**用：厂商目录里报的 `context_window` 是窗口的
-/// 第一手来源（`Config::context_window_for` 的 ② 级），没有目录就只能落到兜底值。
+/// 把一份目录并入 registry 目录缓存（**不改 `config.model`**）：厂商报的 `context_window` 是窗口解析的第一手来源。
 fn seed_catalog_only(config: &mut config::Config, base: &str, models: Vec<provider::ApiModel>) {
     let mut cache = provider::ModelCache::new();
     cache.insert(base.trim_end_matches('/').to_string(), models);
     config.registry.apply_model_cache(cache);
 }
 
-/// `-p` / `--json` 单回合收尾：由 meta 播种统计、`record(usage)` 后写穿 meta，
-/// 并把 `session: <id>`（以及 `worktree: <name>`，若在树内）打到 **stderr**
-/// （stdout 属数据流，不得污染）。
-///
-/// `binding` 由**工作区句柄**读出（`Some` = 绑定到某棵树），meta 的 `workspace` 与退出行
-/// 同源于它 —— 二者不可能各说一套。
+/// `-p` / `--json` 单回合收尾：meta 播种、`record(usage)`、写穿 meta，并把 `session: <id>` / `worktree: <name>` 打到 stderr（stdout 属数据流）。
 async fn persist_single_turn(
     wiring: &mut Wiring,
     raw_task: &str,
@@ -2097,9 +1648,7 @@ async fn persist_single_turn(
     Ok(())
 }
 
-/// print / json 模式的前置检查：无 model 时给出可操作提示并退出。
-///
-/// **启动期诊断 → stderr**（设计 §5）：此刻 TUI 还没起屏，stderr 是正确去处。
+/// print / json 模式的前置检查：无 model 时给出可操作提示并退出（诊断走 stderr，此刻尚未起屏）。
 fn ensure_configured(
     wiring: &Wiring,
     mut debug: Option<&mut DebugSink>,
@@ -2120,11 +1669,7 @@ fn ensure_configured(
     exit_with_debug(&mut None, 1);
 }
 
-/// [`run_single_turn`] 的输入集合。
-///
-/// 收成结构体而不是 8 个平铺参数：其中数项在调用点恒为 `None`（测试）或恒为同一组值
-/// （生产），逐个平铺只是重复。**与 `run_turn_once` 的 `TurnCtx` 同一个理由** ——
-/// 同一族函数的输入集合不该一半用结构体、一半用长参数表。
+/// [`run_single_turn`] 的输入集合（数项在调用点恒为 `None` 或同一组值，逐项平铺只是重复）。
 struct SingleTurnInputs<'a> {
     input: AgentInput,
     /// 本回合的 wall-clock 预算（`config.max_turn_duration()`）。
@@ -2134,22 +1679,14 @@ struct SingleTurnInputs<'a> {
     subagent: Option<&'a subagent::SubagentSetup>,
     debug: Option<&'a crate::debug_log::DebugHandle>,
     session_id: &'a str,
-    /// 回合号（从 1 起）。`Envelope.turn` 与 debug 记录的 `turn=` 都取它 ——
-    /// 多回合链里两个回合的事件必须可区分，否则事后无法把事件归到具体回合。
+    /// 回合号（从 1 起）：`Envelope.turn` 与 debug 记录的 `turn=` 都取它，否则事后无法把事件归到具体回合。
     turn: u32,
-    /// 承载 `SIGTERM` 的监听器（`None` = 测试路径，不参与信号处理）。
-    ///
-    /// 由调用方在**回合循环之前**建好、每回合 `reborrow` 传入：若每回合新建，
-    /// 回合之间的 `SIGTERM` 会落进没人 `recv` 的窗口而丢失。
+    /// `SIGTERM` 监听器，由调用方在回合循环之前建好并每回合 `reborrow` 传入：每回合新建会让回合之间的信号落进没人 `recv` 的窗口而丢失。
     #[cfg(unix)]
     signal: Option<&'a mut tokio::signal::unix::Signal>,
 }
 
-/// 建 `SIGTERM` 监听器。
-///
-/// 只在 `-p` / `--json` 的**回合循环之前**调一次：监听器必须活过整条链，
-/// 每回合只 reborrow 传下去。注册失败时返回 `None` 并说明到 stderr —— 那是
-/// 环境问题（信号资源耗尽），不应影响回合本身。
+/// 建 `SIGTERM` 监听器：只在回合循环之前调一次，监听器必须活过整条链；注册失败返回 `None` 并说明到 stderr（环境问题，不影响回合）。
 #[cfg(unix)]
 fn sigterm_listener() -> Option<tokio::signal::unix::Signal> {
     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
@@ -2161,10 +1698,7 @@ fn sigterm_listener() -> Option<tokio::signal::unix::Signal> {
     }
 }
 
-/// 等一个 `SIGTERM`；没有监听器（测试路径）时**永不就绪**。
-///
-/// `Signal::recv` 是可取消的（cancel safe）：`select!` 丢弃它不会丢信号，
-/// 该信号仍留在监听器里等下一次 `recv`。
+/// 等一个 `SIGTERM`；没有监听器（测试路径）时永不就绪（`Signal::recv` 是 cancel safe，`select!` 丢弃不丢信号）。
 #[cfg(unix)]
 async fn recv_sigterm(signal: &mut Option<&mut tokio::signal::unix::Signal>) {
     match signal {
@@ -2175,16 +1709,7 @@ async fn recv_sigterm(signal: &mut Option<&mut tokio::signal::unix::Signal>) {
     }
 }
 
-/// `-p` / `--json` 的驱动：跑**一个** turn。
-///
-/// `Inbox` / `Agent::run` 已删（T1）：单次运行就是一次 `run_turn`，`begin_turn(1)`
-/// 让 `Envelope.turn` 从 1 起（不再有逐回合递增的多回合循环）。
-///
-/// **wall-clock 预算**：`deadline = Instant::now() + budget`，本路径只有一个回合，
-/// 故只算一次。到点**先**向 **stderr** 写说明行（stdout 承载模型增量流 / JSON 流，
-/// 必须保持干净），**再**向本回合新建的边界源 `push(Boundary::Abort)`；回合在轮
-/// 边界看到后以 `Cancelled` 收场。`budget` 由调用方取自
-/// `config.max_turn_duration()`，**绝不写死**。
+/// `-p` / `--json` 的驱动：跑一个 turn（`begin_turn(1)` ⇒ `Envelope.turn` 从 1 起）；wall-clock 预算到点先写 stderr 说明行、再 `push(Boundary::Abort)`。
 async fn run_single_turn(
     agent: &mut Agent,
     wiring: &mut Wiring,
@@ -2201,28 +1726,19 @@ async fn run_single_turn(
         #[cfg(unix)]
         signal,
     } = params;
-    // 预算计时原点与本回合耗时原点**同一个** —— 两个 `Instant::now()` 会让
-    // `elapsed` 与 `budget_remaining` 对不上账。
+    // 预算计时原点与回合耗时原点必须是同一个 `Instant::now()`，否则 `elapsed` 与 `budget_remaining` 对不上账。
     let started = Instant::now();
     let deadline = started + budget;
     // 本回合专属的边界源：`Abort` 的标志位随回合作废，绝不跨回合复用。
     let boundary = Arc::new(QueueBoundarySource::new());
-    // 模型取**共享所有权**副本（异步派发的后台任务要 `'static`）；在 `ports` 的
-    // 可变借用之前取，避免借用冲突。
+    // 模型取共享所有权副本（异步派发的后台任务要 `'static`），且须在 `ports` 可变借用之前取。
     let model_arc = wiring.model_arc();
     let ports = wiring.ports_with_boundary(Some(boundary.clone()));
     ports.events.begin_turn(turn);
 
-    // subagent 能力：每回合造一份 runner（派发计数器天然 per-turn）。
-    // 父边界源与 `AgentPorts` 共用**同一份** `Arc` ⇒ 子 agent 的 `ChildBoundary`
-    // 透传得到父的中止状态。
-    //
-    // 结果落点同样要绑（守卫活到函数末）：完成时本回合若仍活着就直接进边界源。
-    // 一次性模式只有一个回合 ⇒ 回合结束后才完成的结果没有下一回合可补投
-    // （`-p` / `--json` 是「跑完即退出」，不存在后续回合）。
+    // subagent 每回合造一份 runner；父边界源与 `AgentPorts` 共用同一份 `Arc` ⇒ 子 agent 的 `ChildBoundary` 透传到父的中止状态。
     let _subagent_binding = subagent.map(|s| s.bind_results(boundary.clone()));
-    // 单回合模式**没有下一回合** ⇒ 不自动起回合（自动回合只在 TUI 的 app 循环里）：
-    // 结果只落跨回合投递表，落盘但不再回放。
+    // 单回合模式没有下一回合 ⇒ 不自动起回合（那只在 TUI 的 app 循环里发生）。
     let totals = std::sync::Arc::new(subagent::UsageTotals::default());
     let runner = subagent.map(|s| {
         s.make_runner(
@@ -2247,14 +1763,9 @@ async fn run_single_turn(
     // 信号监听器要能被 `select!` 逐回合 reborrow，故此处拿可变绑定。
     #[cfg(unix)]
     let mut signal = signal;
-    // 预算计时器**只允许触发一次**：到点后置位，`select!` 的 `if` 前置条件随即
-    // 禁用该分支（`sleep_until` 对已过去的 deadline 会持续 Ready ⇒ 否则忙等 +
-    // 重复发说明行 + 重复 push `Abort`）。
+    // 预算计时器只触发一次并置位：`sleep_until` 对已过去的 deadline 持续 Ready ⇒ 不置位会忙等 + 重复 push `Abort`。
     let mut budget_exhausted = false;
-    // 信号分支与预算分支**同样**只允许触发一次并置位。`Signal::recv` 消费掉一个
-    // 信号后不会自行再次就绪，且 `QueueBoundarySource::push(Abort)` 本身幂等（重复
-    // push 只多入队一条 `Abort`），故重复触发并无副作用；守卫的作用是让「一次性」
-    // 这条不变量在两个分支上**对称**成立，不必依赖上述实现细节未来不变。
+    // 信号分支同样只触发一次并置位：让「一次性」这条不变量在两个分支上对称，而不依赖 `push` 幂等这类实现细节。
     let mut signal_aborted = false;
     let outcome = loop {
         tokio::select! {
@@ -2267,8 +1778,7 @@ async fn run_single_turn(
                     "budget exhausted: wall-clock budget of {secs}s elapsed — aborting this turn"
                 );
                 boundary.push(Boundary::Abort);
-                // 记录必须与 `push` 同刻：此刻回合仍在 await 模型，消费者线程
-                // 持有 `&mut DebugSink`，故用可克隆句柄写记录（共享 seq/order）。
+                // 记录必须与 `push` 同刻：此刻消费者线程持有 `&mut DebugSink`，故用可克隆句柄写（共享 seq/order）。
                 if let Some(handle) = debug {
                     record_boundary_handle(
                         handle,
@@ -2280,14 +1790,7 @@ async fn run_single_turn(
                     );
                 }
             }
-            // `SIGTERM` 与预算到点**同一个收场方式**：只向本回合的边界源投
-            // `Abort`，让回合自己在轮边界收手（ADR-0013「取消即消息」）。
-            // 这里**不**退进程、**不**改退出码 —— 进程怎么退由 [`exit_with_run_end`]
-            // 统一给出（那里顺手收 debug 尾部与后台进程组）。
-            //
-            // `tokio::select!` 的分支规则不接受属性（以 `$p:pat = $f:expr` 开头），
-            // 故平台门控放在分支的未来表达式内：非 unix 没有 `SIGTERM` 监听器，
-            // 这一分支恒不就绪。
+            // `SIGTERM` 与预算到点同一个收场方式：只投 `Abort` 让回合在轮边界收手，不退进程、不改退出码。
             _ = async {
                 #[cfg(unix)]
                 recv_sigterm(&mut signal).await;
@@ -2311,8 +1814,7 @@ async fn run_single_turn(
                 });
             }
             r.usage = r.usage + subagent;
-            // 空产出在**一次性模式**下必须留一行可见说明（`-p` 只打文本增量，否则 stderr
-            // 与 stdout 都为空 = 静默）。退出码由 [`single_turn_exit_code`] 给 `75`（可重试档）。
+            // 空产出在一次性模式下必须留一行可见说明（否则 stderr 与 stdout 都为空 = 静默）。
             if r.stop_reason == StopReason::NoOutput {
                 eprintln!(
                     "model returned no visible output this turn (nothing to print) — retry or rephrase"
@@ -2322,9 +1824,7 @@ async fn run_single_turn(
         }
         Err(e) => Err(e),
     };
-    // 回合边界读数（与 TUI 入口同格式，跨入口可 grep 比对）。
-    // **只在成功路径落**：失败回合拿不到 `RunResult`，写 `rounds=0` 会把「没跑到」与
-    // 「跑了 N 轮才失败」混同 —— 那一回合的轮数由逐轮行给出（见 `crate::round_clock`）。
+    // 回合边界读数只在成功路径落：失败回合写 `rounds=0` 会把「没跑到」与「跑了 N 轮才失败」混同。
     if let Ok(r) = &outcome {
         let line = round_clock::turn_line(
             1,
@@ -2339,17 +1839,7 @@ async fn run_single_turn(
     outcome
 }
 
-/// `-p` 模式的事件消费：把 [`AgentEvent::ModelTextDelta`] 的文本增量**按序拼接**后整回合
-/// 写出（**不换行**），其余事件不产出任何输出；返回是否写出过文本。
-///
-/// 为什么是「整回合缓冲」而不是逐 delta 直写：循环丢弃整次模型尝试（provider 可重试错误）后
-/// 会用同一请求重发 —— 已写出的字无法撤回，重放会造成屏幕上两份。故
-/// [`AgentEvent::ModelStreamDiscarded`] 清空缓冲、只在 [`AgentEvent::RunFinished`] 时写出；
-/// [`AgentEvent::RunFailed`] 不写（失败回合零输出，故它中途累计的正文也不外泄）。
-///
-/// 写出目标参数化为 `W: Write`：生产传 `io::stdout()`，测试传 `Vec<u8>`，
-/// 保证被测的就是生产消费路径（`consume_events` + [`PrintBuffer`]）。
-/// 终止由 `consume_events` 依**终局事件**判定，不依赖信道关闭。
+/// `-p` 模式的事件消费：整回合缓冲文本增量，只在终局写出（可重试错误重发时屏上不会出现两份），目标参数化为 `W: Write`。
 async fn consume_print_events<W: Write>(
     rx: &mut mpsc::Receiver<Envelope>,
     mut w: W,
@@ -2383,9 +1873,7 @@ async fn consume_print_events<W: Write>(
     )
     .await?;
     if !consumed.terminal {
-        // 未见到终局事件 ⇒ 本回合的文本永远等不到 `RunFinished` 来提交。
-        // 重置为“逐 delta 直写”时代的底线行为：已生成的部分仍写出去（尽力而为，
-        // 宁可给半截也不静默丢弃），同时把消费结果标为异常 —— 让退出码非 0。
+        // 未见到终局事件 ⇒ 等不到 `RunFinished` 来提交；仍尽力写出已生成部分，并把消费结果标为异常（退出码非 0）。
         truncated = true;
         buf.commit(&mut w)?;
         w.flush()?;
@@ -2399,10 +1887,7 @@ async fn consume_print_events<W: Write>(
     Ok((buf.written, consumed))
 }
 
-/// 把背压读数摘要写到 **stderr**（固定不污染 stdout 的 JSON / 文本流）。
-///
-/// 仅在「有事发生」（有背压 / 有积压 / 消费者消失）或 `--stats` 显式要求时
-/// 输出一行；否则保持 stderr 干净，正常运行时零噪音。
+/// 把背压读数摘要写到 **stderr**：仅在有背压 / 积压 / 消费者消失或有 `--stats` 时输出一行，正常运行时零噪音。
 fn report_channel_stats(handle: &ChannelStatsHandle, force: bool) {
     let snapshot = handle.snapshot();
     let line = if force {
@@ -2418,20 +1903,10 @@ fn report_channel_stats(handle: &ChannelStatsHandle, force: bool) {
 /// 消费侧异常时 stderr 的**首段**。测试以它判定「报的是消费异常而非回合错误」。
 const EVENT_STREAM_BROKEN: &str = "event stream broken";
 
-/// 事件流**未收到终局事件**就关闭了。与 [`EVENT_STREAM_BROKEN`] 分开：前者是消费者
-/// 自身出错，这里是上游提前断流 —— 回合结果可能已经不完整。
+/// 事件流未收到终局事件就关闭了（上游提前断流 ⇒ 回合结果可能已不完整）。
 const EVENT_TRUNCATED: &str = "event stream truncated";
 
-/// 一次性模式的收尾：合并回合结果与消费结果，必要时向 stderr 报**消费**异常，再传播错误。
-///
-/// 读数行**不写 stderr**：`-p` / `--json` 的调用方要的是结果，不是运行读数 ——
-/// 它只落 debug JSONL（见 [`ConsumeOutcome`]）。正常路径因此完全零噪音，stderr
-/// 只在真出异常时说话。
-///
-/// 消费异常**先于**回合结果汇报：回合失败时 `run_result` 会提前返回，若先传播回合
-/// 错误，消费侧的真实异常就被它挡住了。
-///
-/// 错误优先级：回合错误先于消费错误（模型错误是用户真正要看的）。
+/// 一次性模式的收尾：必要时向 stderr 报消费异常；错误优先级为回合错误先于消费错误（模型错误是用户真正要看的）。
 fn finish_after_reading<ER, EC, T>(
     stderr: &mut impl Write,
     run_result: Result<RunResult, ER>,
@@ -2450,14 +1925,7 @@ where
     Ok((result, consumed))
 }
 
-/// 跨回合推进的**判据**（`docs/arch/cross-turn-advance/design.md` §5.9）。
-///
-/// TUI（`app_loop`）与 `-p` / `--json` **共用这一份**：两条入口的判据必须逐字同源，
-/// 否则「同一个任务在两条入口上跑出不同轮数」这种漂移无从发现。
-///
-/// 末位 `goal` 恒为 `None`：`-p` / `--json` 没有收卷回合、也没有目标，
-/// 因而**永不**得到 [`crate::turn_advance::Advance::FinalReport`]
-/// （D-K：不给一次性模式设目标上限）。
+/// 跨回合推进的判据：TUI（`app_loop`）与 `-p` / `--json` **共用这一份**，否则同一任务在两条入口跑出的轮数可能不同。
 #[allow(clippy::too_many_arguments)]
 async fn advance_after_turn(
     _wiring: &mut Wiring,
@@ -2480,14 +1948,7 @@ async fn advance_after_turn(
     )
 }
 
-/// 追问回合的输入 —— [`crate::todo_inject::follow_up_text`] 的薄包装。
-///
-/// 判据本身住在 `todo_inject`，因为 **TUI 与 `-p` / `--json` 必须共用同一份**；
-/// 两个入口各自一份实现正是曾经出现过的缺陷形态（同一个任务在两条入口上会
-/// 得到不同的追问输入）。
-///
-/// 角色恒为 `Role::Harness`：用户没说过这些话，记成用户说的会污染
-/// 「我是谁、我说过什么」（设计 §3.1a）。
+/// 追问回合的输入（`todo_inject::follow_up_text` 的薄包装）：判据必须与 TUI 共用同一份，否则同一任务在两条入口得到不同追问输入。
 fn follow_up_input(
     todo_store: &ys_tools_todo::TodoStore,
     last_injected_rev: &mut Option<u64>,
@@ -2514,23 +1975,7 @@ fn input_bytes(input: &AgentInput) -> usize {
         .sum()
 }
 
-/// `-p` 模式：并发消费事件流，把文本增量实时写到 stdout。
-///
-/// 收尾补一个换行，与旧实现（`println!` final_message）的输出保持一致。
-/// turn 结束、消费排空后，把背压读数写到 stderr（见 [`report_channel_stats`]）。
-///
-/// # 跨回合推进（`docs/arch/cross-turn-advance/design.md` §5.9）
-///
-/// 外层 `loop` 每轮跑**一个** turn，跑完经 [`advance_after_turn`] 问一次「要不要
-/// 再来一轮」；判据与 TUI 侧**同一份实现**（`turn_advance::advance`）。
-/// 追问回合的输入由 [`crate::todo_inject::follow_up_text`] 给出，
-/// 与 TUI 的 `Request::Prompt` 臂**同一份判据**。
-///
-/// **`rx` 是 `&mut`**：每轮 `join!` 各调一次消费，信道与消费方**一一对应**；
-/// 按值传会在第二个回合拿不到 `rx`。
-///
-/// 返回**最后一个**回合的 `RunResult` —— 退出码要反映最终收场形态（追问回合失败
-/// 就该非零），不是首个回合。
+/// `-p` 模式：`join!` 并发消费事件流（有界信道若无并发消费者即死锁），返回**最后一个**回合的 `RunResult`（退出码要反映最终收场形态）。
 #[allow(clippy::too_many_arguments)]
 async fn run_print_mode(
     agent: &mut Agent,
@@ -2550,30 +1995,23 @@ async fn run_print_mode(
 ) -> Result<RunResult, Box<dyn std::error::Error>> {
     ensure_configured(wiring, debug.as_deref_mut())?;
 
-    // `head_before` **只取一次**（首个回合之前），循环里不更新：一期判据是「相对
-    // 首次取值变了没」，每轮重取会把追问回合自己的提交当成新变化 ⇒ 无限追问。
-    // 开关关时**不 spawn git**（每回合两次 fork+exec，判据默认关）。
+    // `head_before` 只取一次（首个回合之前）：每轮重取会把追问回合自己的提交当成新变化 ⇒ 无限追问。
     let enabled = config.follow_up_on_commit();
     let workspace = enabled.then(|| config.cwd.clone());
     let head_before = crate::post_turn::git_head(workspace.as_deref());
     let mut advance_state = crate::turn_advance::AdvanceState::new();
     let mut last_injected_rev = None;
-    // 回合号从 1 起，逐轮递增：`Envelope.turn` 与 debug 的 `turn=` 都取它，
-    // 多回合链里两个回合的事件必须可区分。
+    // 回合号从 1 起逐轮递增：`Envelope.turn` 与 debug 的 `turn=` 都取它，多回合链里两个回合的事件必须可区分。
     let mut turn: u32 = 1;
     let mut input = AgentInput::text(task.as_str());
-    // `SIGTERM` 监听器建在**循环之前**：每回合 reborrow 传下去。若每回合新建，
-    // 回合之间的 `SIGTERM` 会落进没人 `recv` 的窗口而丢失。
+    // `SIGTERM` 监听器建在循环之前、每回合 reborrow：每回合新建会让回合之间的信号落进没人 `recv` 的窗口而丢失。
     #[cfg(unix)]
     let mut sigterm = sigterm_listener();
 
     loop {
         // 回合边界 · 记忆索引注入（与 TUI 同形、同一判据）。
         inject_memory_if_needed(wiring, memory_store).await?;
-        // 回合边界记录在 `join` **之前 / 之后**写：`consume_events` 与跑回合必须并发，
-        // 二者不可能同时持有同一个 `&mut DebugSink`（有界信道若无并发消费者即死锁）。
-        // 故 sink 在回合执行期间归消费者；回合执行侧只拿一个可克隆句柄（`DebugHandle`），
-        // 用于在预算 `push` 的同刻写 `boundary`。
+        // 回合边界记录写在 `join!` 之前 / 之后：`consume_events` 与跑回合必须并发，二者不可能同时持有同一个 `&mut DebugSink` ⇒ sink 归消费者，执行侧只拿可克隆句柄。
         let turn_started = Instant::now();
         let deadline = turn_started + budget;
         let input_bytes = input_bytes(&input);
@@ -2619,8 +2057,7 @@ async fn run_print_mode(
             .ok()
             .map(|(_, consumed)| (consumed.reading.clone(), consumed.reading_fields.clone()));
         if let Some(sink) = reborrow_sink(&mut debug) {
-            // `Cancelled` ⇒ 补 `observed`：`enqueued` 说明 Abort 已投递（在
-            // `run_single_turn` 内与 `push` 同刻写），`observed` 说明回合确实看到了它。
+            // `Cancelled` ⇒ 补 `observed`：`enqueued` 说明 Abort 已投递，`observed` 说明回合确实看到了它。
             if matches!(&run_result, Ok(r) if r.stop_reason == StopReason::Cancelled) {
                 record_boundary(sink, session_id, Some(turn), "observed", "abort", None);
             }
@@ -2652,8 +2089,7 @@ async fn run_print_mode(
             println!();
         }
 
-        // ── 跨回合推进 ──
-        // 判据要的是「本回合的收场形态」，失败也要能判（不可续），故先包成 `Result`。
+        // 跨回合推进：判据要的是本回合的收场形态，失败也要能判（不可续），故先包成 `Result`。
         let outcome: Result<RunResult, LoopError> = Ok(result);
         let head_after = crate::post_turn::git_head(workspace.as_deref());
         let step = advance_after_turn(
@@ -2669,13 +2105,7 @@ async fn run_print_mode(
         .await;
         match step {
             crate::turn_advance::Advance::Push => {}
-            // **`-p` 不接收卷回合** —— 与 TUI 有意不等价。
-            //
-            // TUI 在预算耗尽（`FinalReport`）时会跑一个不计入预算的收卷回合：那是交互形态，
-            // 用户人在屏前、看得到收尾。`-p` 是一次性输出，多跑一个回合只会拉长墙钟并往
-            // stdout 多塞一段文字，对调用方没有价值。故 `Stop` 与 `FinalReport` 在此**同处理**：
-            // 都走原来的终止路径 —— 返回**最后**一个回合的结果（退出码反映最终收场）。
-            // 目标判据面也是空的（`advance_after_turn` 传 `None`）⇒ 实际永不出现 `FinalReport`。
+            // `-p` 不接收卷回合（与 TUI 有意不等价）：多跑一个回合只拉长墙钟，故 `Stop` 与 `FinalReport` 同处理。
             crate::turn_advance::Advance::Stop(_) | crate::turn_advance::Advance::FinalReport => {
                 return match outcome {
                     Ok(result) => Ok(result),
@@ -2683,13 +2113,11 @@ async fn run_print_mode(
                 };
             }
         }
-        // 诊断计数（不含首个回合），**不参与任何闸门** —— `-p` / `--json` 没有目标，
-        // 上限判据只存在于 `goal.exhausted()`。
+        // 诊断计数（不含首个回合），不参与任何闸门：上限判据只存在于 `goal.exhausted()`。
         advance_state.used = advance_state.used.saturating_add(1);
         turn = turn.saturating_add(1);
 
-        // 追问回合**之前**注入清单（与 TUI 同形、同一判据）：模型必须看得见
-        // 本回合结束时的清单状态。清单为空 ⇒ 注入的是 harness 追问句。
+        // 追问回合之前注入清单（与 TUI 同一判据）：模型必须看得见本回合结束时的清单状态。
         input = follow_up_input(
             todo_store,
             &mut last_injected_rev,
@@ -2698,32 +2126,7 @@ async fn run_print_mode(
     }
 }
 
-/// `--json` 模式：并发消费事件流，逐行输出 `Envelope` 的 JSON。
-///
-/// 背压读数走 stderr（[`report_channel_stats`]），不混入 stdout 的 JSON 流。
-///
-/// # 首行：会话记录
-///
-/// `ensure_configured` 通过后，**先于任何 `Envelope`** 往 stdout 写一行
-/// `{"type":"session","id":"<id>"}`（ADR-001 决策 1）：会话 id 是「进程 ↔ 调用方」
-/// 的握手信息，不属于「回合内发生了什么」，故不进 `AgentEvent` / `Envelope`。
-/// 调用方拿到它就能用 `--resume <id>` 续跑。
-///
-/// **只在 `--json`**：`-p` 的 stdout 是正文，不能多出一行；故写在本函数体内，
-/// 不写两条入口共用的 `consume_events`。
-///
-/// **在 `ensure_configured` 之后**：无配置早退时不能报出一个不会被落盘的假 id。
-/// **只在本会话有落盘路径时**：内存会话（`session_path == None`）没有可 `--resume` 的 id，
-/// 不输出该行。
-///
-/// # 跨回合推进
-///
-/// 结构与 [`run_print_mode`] **逐行同形**（同一个 `advance_after_turn`、同一个
-/// `follow_up_input`）：两条入口的推进只允许有一份判据实现，否则「同一个任务在
-/// `-p` 与 `--json` 上跑出不同轮数」这种漂移无从发现。
-///
-/// 差别只在消费端：`--json` 逐行写 `Envelope`（每行都带 `turn` 号，两个回合可区分），
-/// 不攒正文、不补末尾换行。
+/// `--json` 模式：并发消费事件流（`join!`，有界信道无并发消费者即死锁），逐行输出 `Envelope`；首行 `session` 记录在 `ensure_configured` 之后、且仅在本会话有落盘路径时写。
 #[allow(clippy::too_many_arguments)]
 async fn run_json_mode(
     agent: &mut Agent,
@@ -2846,9 +2249,7 @@ async fn run_json_mode(
         .await;
         match step {
             crate::turn_advance::Advance::Push => {}
-            // **`--json` 不接收卷回合**，理由与 `-p` 同（见 `run_print_mode`）：
-            // `Stop` 与 `FinalReport` 在此**同处理**，都走原来的 `return` 终止路径。
-            // 目标判据面同样是 `None`（`advance_after_turn` 传 `None`）⇒ 永不出现 `FinalReport`。
+            // `--json` 不接收卷回合，理由与 `-p` 同：`Stop` 与 `FinalReport` 同处理。
             crate::turn_advance::Advance::Stop(_) | crate::turn_advance::Advance::FinalReport => {
                 return match outcome {
                     Ok(result) => Ok(result),
@@ -2856,8 +2257,7 @@ async fn run_json_mode(
                 };
             }
         }
-        // 诊断计数（不含首个回合），**不参与任何闸门** —— `-p` / `--json` 没有目标，
-        // 上限判据只存在于 `goal.exhausted()`。
+        // 诊断计数（不含首个回合），不参与任何闸门（同 `run_print_mode`）。
         advance_state.used = advance_state.used.saturating_add(1);
         turn = turn.saturating_add(1);
 
@@ -2869,39 +2269,20 @@ async fn run_json_mode(
     }
 }
 
-/// `--json` 首行的会话记录（ADR-001 决策 1）。
-///
-/// 形如 `{"type":"session","id":"2026-10-10-abc"}`，先于任何 `Envelope`。
-/// `path == None`（内存会话）时不输出 —— 那种会话没有可 `--resume` 的 id，
-/// 报一个编造值只会让调用方后续失败。
-///
-/// id 取文件名 stem（与 `exit_line_for` 的 `session: <id>` 同一个来源），
-/// 不是在调用时去读文件：`Wiring` 在构造期就已算定落盘路径。
+/// `--json` 首行的会话记录（ADR-001 决策 1）：形如 `{"type":"session","id":"<stem>"}`，先于任何 `Envelope`；`path == None`（内存会话）不输出。
 fn emit_session_line(path: Option<&Path>) {
     if let Some(record) = session_record(path) {
         println!("{record}");
     }
 }
 
-/// [`emit_session_line`] 的可测内核：给出**这一行**的 JSON 文本，`None` = 不输出。
-///
-/// 与 `exit_line_for` 同一个理由：把「有没有 id」与「往哪儿写」分开，断言才能钉在
-/// 记录形状（`type` / `id` 两个键）上，而不依赖捕获 stdout。
+/// [`emit_session_line`] 的可测内核：给出这一行的 JSON 文本（`None` = 不输出），断言因此能钉在记录形状上而不依赖捕获 stdout。
 fn session_record(path: Option<&Path>) -> Option<String> {
     let id = path.and_then(session_id_of)?;
     Some(json!({ "type": "session", "id": id }).to_string())
 }
 
-/// 一次性模式的退出码三档（ADR-001 决策 3）。
-///
-/// | 收场形态 | 退出码 | 含义 |
-/// |---|---|---|
-/// | `Completed` / `MaxRounds` / `Truncated` | `0` | 有可交差的输出（`Truncated` 至少有一段不完整的正文） |
-/// | `Cancelled` / `NoOutput` | `75` | 被中断（预算 / `SIGTERM`）或模型没给出可见内容 —— **可重试** |
-/// | `Failed` | `1` | provider 侧故障 —— **不可重试**（直接重试只会重现） |
-///
-/// `75` 取 `EX_TEMPFAIL`：调用方据此把「重试」与「报警」分开；只按 `!= 0` 判断的
-/// 调用方不受影响。
+/// 一次性模式的退出码：`Completed` / `MaxRounds` / `Truncated` ⇒ `0`，`Cancelled` / `NoOutput` ⇒ `75`（`EX_TEMPFAIL`，可重试），`Failed` ⇒ `1`（不可重试）。
 fn single_turn_exit_code(result: &RunResult) -> i32 {
     match result.stop_reason {
         StopReason::Completed | StopReason::MaxRounds | StopReason::Truncated => 0,
@@ -2909,22 +2290,13 @@ fn single_turn_exit_code(result: &RunResult) -> i32 {
         StopReason::Cancelled | StopReason::NoOutput => 75,
         // 故障（provider 错误）：本回合**没跑完**，不能报 0 静默装作成功。
         StopReason::Failed => 1,
-        // `StopReason` 是 `#[non_exhaustive]`：新增变体应在上方**显式归类**，
-        // 不要落到这里 —— 默认 `0` 会把一种未知收场形态静默报成成功。
+        // `StopReason` 是 `#[non_exhaustive]`：新增变体应在上方显式归类 —— 默认 `0` 会把未知收场形态静默报成成功。
         #[allow(unreachable_patterns)]
         _ => 0,
     }
 }
 
-/// 进程退出的**唯一**落点：先收尾 debug sink，再走进程退出原语。
-///
-/// 非零退出码时**先冲刷 stdout**：`-p` 的文本增量是直写 stdout 的（不带换行），
-/// 退出原语虽会经 `rt::cleanup` 冲刷 stdio，此处仍显式 `flush` 把「退出前 stdout
-/// 已排空」写显，并对未来的缓冲实现保持保守。说明行已由 [`run_single_turn`] 写到
-/// stderr，这里**不打印 `Error:` 噪声**。
-///
-/// `debug` 为 `None` 时零副作用；打开时 `flush` 会排空队列并写 `run_end`（best-effort，
-/// 最多等 2 s）。**任何新退出路径都必须走本函数** —— 裸调用退出原语会丢掉队列尾部。
+/// 进程退出的唯一落点：先收尾 debug sink 再退，并先 `flush` stdout；任何新退出路径都必须走本函数，否则 `rt::cleanup` 不跑析构会丢掉队列尾部。
 fn exit_with_debug(debug: &mut Option<DebugSink>, code: i32) -> ! {
     exit_with_run_end(
         debug,
@@ -2939,10 +2311,7 @@ fn exit_with_debug(debug: &mut Option<DebugSink>, code: i32) -> ! {
     );
 }
 
-/// 带完整 `run_end` 元数据的退出路径（`rounds` / `exit_code` / 累计 usage）。
-///
-/// `stop_reason` 是**终局事件名**：预算取消 / 无输出仍属 `RunFinished`，
-/// 由 `exit_code` 区分（design §4.2 的 `run_end` 字段）。
+/// 带完整 `run_end` 元数据的退出路径：`stop_reason` 是**终局事件名**（预算取消 / 无输出仍属 `RunFinished`，由 `exit_code` 区分）。
 fn exit_with_run_end(
     debug: &mut Option<DebugSink>,
     stop_reason: &str,
@@ -2961,20 +2330,12 @@ fn exit_with_run_end(
             usage,
         });
     }
-    // 后台命令清理**必须在退出原语之前**：退出原语**不跑析构** ⇒
-    // `BackgroundTasks` 的 `Drop` 兜底在此路径**无效**。
+    // 后台命令清理必须在退出原语之前：退出原语不跑析构 ⇒ `BackgroundTasks` 的 `Drop` 兜底无效。
     kill_backgrounds_on_exit();
     std::process::exit(code);
 }
 
-/// 进程退出前的后台命令清理 —— 杀掉**全部**会话的后台进程组。
-///
-/// **为什么必须显式**：退出原语**不跑析构** ⇒ `BackgroundTasks` 的
-/// `Drop` 兜底在此路径**无效** ⇒ 只能在这里显式杀。
-///
-/// **怎么覆盖「全部」**：注册表的 `kill_all` **按会话过滤** ⇒ 逐个会话调。会话 id
-/// 取自落盘目录名（`<bg_root>/<session_id>/`）—— 别的进程的目录也在那儿，但它们的
-/// 条目**不在本进程的注册表里** ⇒ 命中不了 ⇒ 不会误杀别人的进程。
+/// 进程退出前的后台命令清理（杀掉全部会话的后台进程组）：退出原语不跑析构，且 `kill_all` 按会话过滤 ⇒ 需逐会话调，别的进程的条目不在本进程注册表里故不会误杀。
 fn kill_backgrounds_on_exit() {
     let Some(context) = backgrounds() else {
         return;
@@ -3000,11 +2361,7 @@ fn bg_session_dirs(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// 启动期要入队的出站序列，按**入队顺序**排列。
-///
-/// **顺序不变量（I10）**：`--resume` 的回放（`SessionResumed`）必须排在启动降级提示
-/// **之前** —— 反了的话，回放触发的 UI 清屏会把先入队的提示吃掉。这是启动期唯一
-/// 给出该次序的地方，`run_interactive` 只按返回的次序投递。
+/// 启动期要入队的出站序列：顺序不变量 I10 —— `--resume` 的回放必须排在启动降级提示**之前**，否则回放触发的 UI 清屏会把先入队的提示吃掉。
 fn startup_outbound_sequence(
     replay: Option<Outbound<CodingView>>,
     hint: Option<String>,
@@ -3019,9 +2376,7 @@ fn startup_outbound_sequence(
     out
 }
 
-/// 启动期回放载荷：仅在**本次带 `--resume`**（`resuming`）时构造 `Outbound::SessionResumed`
-/// —— 让恢复的会话历史上屏（设计 D3）。`history` / `thinking_visible` 取自接线器已恢复
-/// 的会话。
+/// 启动期回放载荷：仅在本次带 `--resume` 时构造 `Outbound::SessionResumed`，让恢复的会话历史上屏。
 fn resume_replay(wiring: &Wiring, resuming: bool) -> Option<Outbound<CodingView>> {
     if !resuming {
         return None;
@@ -3035,22 +2390,13 @@ fn resume_replay(wiring: &Wiring, resuming: bool) -> Option<Outbound<CodingView>
     })
 }
 
-/// TUI 模式的全部组装（设计 §7 初始化顺序 1–5）。
-///
-/// **必须在非 async 线程上调用末尾的 UI 循环** —— 故这里只做「异步初始化 +
-/// spawn app 线程 + 跑 UI」这三件事，`rt` 由调用方持有。
-///
-/// `agent` / `subagent` 是 [`assembly::AgentFactory`] 按启动工作区装配好的产物；
-/// `factory` 与 `default_workspace` 交给 `app_loop`，供会话内 `/resume` 换工作区时
-/// **重建** agent（[`app_loop::WorktreeHandle`] 承载运行期可变的工作区绑定，
-/// `main` 退出后读它打 `worktree:` 行）。
+/// TUI 模式的全部组装：必须在非 async 线程上跑末尾的 UI 循环（它用 `blocking_send`），`rt` 由调用方持有。
 #[allow(clippy::too_many_arguments)]
 fn run_interactive(
     rt: tokio::runtime::Runtime,
     config: config::Config,
     state_store: state::StateStore,
-    // 启动期从 `state.json` 解析出的主题（`main` 已 `load()` 过一次，不在这里重读）。
-    // 它只是 view₀ 的初值：运行期真值在 UI 侧，app 侧镜像由 `Request::SetTheme` 更新。
+    // 启动期从 `state.json` 解析出的主题，只是 view₀ 的初值：运行期真值在 UI 侧。
     theme: ThemeKind,
     agent: Agent,
     subagent: subagent::SubagentSetup,
@@ -3069,11 +2415,9 @@ fn run_interactive(
     let (sink, sink_rx) =
         ChannelSink::new(channel_capacity(), LifecyclePolicy::StopWhenConsumerGone);
 
-    // agent 已由装配工厂按启动工作区建好（工具表 + working_dir + system prompt 三者同源）；
-    // session/model/events 经端口传入。
+    // agent 已由装配工厂按启动工作区建好（工具表 + working_dir + system prompt 三者同源），session/model/events 经端口传入。
 
-    // 2.【阻塞】会话 + model 构造 —— 失败会提前返回（此刻 turn 恒 0 也无所谓）。
-    //    有 resume 路径 ⇒ 恢复它；否则默认新会话（惰性落盘）。
+    // 2.【阻塞】会话 + model 构造（失败即早退；有 resume 路径则恢复它，否则默认新会话惰性落盘）。
     let model = config.build_model();
     let mut wiring = rt.block_on(async {
         match resume_path.as_deref() {
@@ -3088,13 +2432,11 @@ fn run_interactive(
     factory.todo().retarget(wiring.session_path());
     let startup_hint = with_session_recovery_hint(startup_hint, wiring.take_recovery());
 
-    // 会话路径快照：UI 退出后打印 `session: <id>` 用。启动态在此播种（此刻只有
-    // 这里知道 `persistent_new` 算出的文件名），`/new` 之后由 app 循环刷新。
+    // 会话路径快照：UI 退出后打印 `session: <id>` 用（启动态在此播种，`/new` 之后由 app 循环刷新）。
     let session_path =
         app_loop::SessionPathHandle::new(wiring.session_path().map(Path::to_path_buf));
 
-    // debug sink：**必须在 `Wiring` 建好、会话路径已知之后**打开（文件名取自它）。
-    // 关闭时 `open_enabled` 早退 ⇒ 不建文件、不起线程；`run_start` 是文件里的第一条。
+    // debug sink 必须在 `Wiring` 建好、会话路径已知之后打开（文件名取自它）；`run_start` 是文件里的第一条。
     let mut debug = debug_log::open_enabled(debug_flag, wiring.session_path(), log_dir);
     if let Some(sink) = debug.as_mut() {
         let session_id = session_id_for(wiring.session_path());
@@ -3110,18 +2452,7 @@ fn run_interactive(
         );
     }
 
-    // 2b.【后台】拉每个已登录 provider 的 `/v1/models`，缓存供 `/model` 浮层用。
-    //
-    // **不再阻塞起屏**：起屏前只摘出 `(api_base, api_key)` 目标，拉取在 TUI 起屏后
-    // `rt.spawn` 到后台；目录到手经信道送回 app 循环（`app_loop::run` 的 `models_rx`）
-    // 写进 registry 并刷新视图。渲染路径依旧一次 HTTP 都不发（设计 M4）—— 写与读同
-    // 在 app 循环那一线程，后台任务只负责网络、不碰 registry（唯一写者不分裂）。
-    //
-    // `/model` 候选在目录回来前只有当前在跑的那条模型，回来后由视图刷新补上目录。
-    // 5s 超时且并发；某一家拉不到就**没有**那一家（不再拿写死的名字充数）。
-    // 无任何可拉目标时不拉（`models_rx = None`）。
-    // env 直连（`provider` 无名）的端点也要拉：那条路径的 `/model` 候选与窗口查询
-    // 同样只有「目录」一个来源，registry 里没有它的名字，只能按 base 认。
+    // 2b.【后台】拉每个已登录 provider 的 `/v1/models` 供 `/model` 浮层：不阻塞起屏，目录到手后经信道送回 app 循环写 registry（渲染路径一次 HTTP 都不发）。
     let env_direct = if config.provider.is_none() {
         config.api_base.clone().zip(config.api_key.clone())
     } else {
@@ -3141,7 +2472,6 @@ fn run_interactive(
     };
 
     // 由 meta 播种累计统计（resume 后状态行的 tokens / turns 不归零）。
-    // `session_started`（状态行时长）属展示、非执行状态，不恢复。
     let stats = seed_stats(&wiring);
     let session_started = Instant::now();
 
@@ -3162,19 +2492,7 @@ fn run_interactive(
     let (boundary_tx, boundary_rx) = mpsc::channel::<Boundary>(BOUNDARY_CAPACITY);
     let (out_tx, out_rx) = mpsc::channel::<Outbound<CodingView>>(OUTBOUND_CAPACITY);
 
-    // 4b. 启动期入队：**先回放（`--resume`）、后降级提示**（顺序不变量 I10）。
-    //
-    // 带 `--resume` 时把历史经 `Outbound::SessionResumed` 交给 UI —— `App::new` 的
-    // transcript 恒空，不回放则恢复的会话在屏上是空的（设计 D3）。
-    //
-    // **顺序不可反**：回放触发 UI 侧的清屏（`reset_for_replay`），若降级提示先入队，
-    // 它会被这次清屏吃掉 —— 正是 I10 要防的 bug。故二者由
-    // [`startup_outbound_sequence`] 统一给出次序，本地不再各投各的。
-    //
-    // 起屏前写 stderr 的行会留在主屏缓冲区里，退出 alt-screen 后又回到屏幕上，
-    // 成为残渣（设计 §5 的「命令期间 → `Outbound::Output`」在启动期的延伸）。
-    // 在 spawn 之前投递 ⇒ 它在信道里稳稳排在对话之前。
-    // 容量 1024 且信道全新 ⇒ `try_send` 不可能失败；真失败也只落日志，不 panic。
+    // 4b. 启动期入队顺序不变量 I10：先回放（`--resume` 触发 UI 清屏）、后降级提示，否则提示被清屏吃掉。
     let replay = resume_replay(&wiring, resume_path.is_some());
     for msg in startup_outbound_sequence(replay, startup_hint) {
         if let Err(e) = out_tx.try_send(msg) {
@@ -3182,13 +2500,10 @@ fn run_interactive(
         }
     }
 
-    // 5. app 线程（tokio worker）跑循环；当前线程跑**阻塞**的 UI 循环。
-    //    app 循环唯一的失败是「UI 侧收摊」，不该惊动用户 —— 落日志即可。
+    // 5. app 线程跑循环；当前线程跑阻塞的 UI 循环（app 循环唯一的失败是 UI 收摊，落日志即可）。
     let app_session_path = session_path.clone();
     let app_worktree = worktree.clone();
-    // 启动期视图要交给**两方**：app 循环拿它当侧栏推送的起始基线（首个回合内
-    // 就能推侧栏），TUI 拿它画首屏。`async move` 会把 `view0` 整份移进去，
-    // 故在 spawn **之前** clone。
+    // `view0` 要交给两方（app 循环的侧栏基线 + TUI 首屏），故须在 `async move` 之前 clone。
     let view0_for_app = view0.clone();
     rt.spawn(async move {
         if let Err(e) = app_loop::run(
@@ -3222,14 +2537,10 @@ fn run_interactive(
     // 不在 runtime 上下文里 → `blocking_send` 不会 panic。
     let tui_result = ys_tui_coding::run(view0, out_rx, request_tx, boundary_tx);
 
-    // UI 退出已把 `request_tx` / `boundary_tx` drop → app 线程 `recv()` 得 `None`。
-    // 给一段宽限让它收摊（回合跑在半途时最多等这么久），超时连 runtime 一起丢。
-    // 宽限**先于**读快照：正在收尾的 `/new` / `/resume` 有机会把新值写进来。
+    // UI 退出已 drop `request_tx` / `boundary_tx` ⇒ app 线程 `recv()` 得 `None`；宽限先于读快照，让收尾中的 `/new` 有机会写入新值。
     rt.shutdown_timeout(APP_THREAD_GRACE);
 
-    // 退出提示：`session: <id>` 落到**主屏**（alt-screen 已由 TUI 退出时恢复），
-    // 让用户拿得到刚才那轮的会话号去 `--resume`。与 `-p` / `--json` 同一行、同一去处
-    // ——见 [`session_exit_line`]。
+    // 退出提示 `session: <id>` 落主屏（alt-screen 已恢复），与 `-p` / `--json` 同一行、同一去处。
     if let Some(line) = session_exit_line(session_path.get().as_deref()) {
         eprintln!("{line}");
     }
@@ -3242,13 +2553,7 @@ fn run_interactive(
     Ok(())
 }
 
-/// 解析 `attach` 的目标树路径与名字。
-///
-/// 指名 ⇒ 直接用；无名 ⇒ 从受管工作树中选取（**恰一棵**则用它，否则报错并**列出候选**）。
-///
-/// 0 棵 / 多棵都用 [`worktree::WorktreeError::NoAttachTarget`]（`Display` 即完整提示）：
-/// 多棵时逐行给出**名字 + 路径**，用户可直接复制名字重试；0 棵时说明「本仓还没有工作树，
-/// 先 `worktree create`」。调用方（`main`）对这条错误**降级**为共享工作区启动。
+/// 解析 `attach` 的目标树路径与名字：无名时从受管工作树中选取（恰一棵则用它，0 棵 / 多棵报错并列出候选），调用方把该错误降级为共享工作区启动。
 fn resolve_attach_target(
     cwd: &Path,
     name: Option<&str>,
@@ -3280,12 +2585,7 @@ fn resolve_attach_target(
     }
 }
 
-/// 执行 `worktree list` / `remove`：打印结果后**早退**（不建 runtime / 不建 agent）。
-///
-/// `remove` 是显式动作 ⇒ 失败即**硬失败**（stderr 写明原因 + 退路，退出码非零）。
-/// `list` 结果写 **stdout**（数据流），仓库头写到 **stderr**（诊断）。
-///
-/// `create` / `attach` **不在此处** —— 它们要改写工作区后继续启动（`main` 内联处理）。
+/// 执行 `worktree list` / `remove` 后早退（不建 agent）：`remove` 失败即硬失败，`list` 结果写 stdout、仓库头写 stderr。
 fn run_worktree_early(cmd: &WorktreeCmd, cwd: &Path) -> ! {
     match cmd {
         WorktreeCmd::List => {
@@ -3330,12 +2630,7 @@ fn run_worktree_early(cmd: &WorktreeCmd, cwd: &Path) -> ! {
     }
 }
 
-/// 按 `config.model` 构造主模型（生产 model factory 的唯一实现）。
-///
-/// **空模型名 ⇒ `None`**：模型名是请求的必填字段，拿空名建实例只会换来 400。
-/// 空名出现在「目录没拉到、`/login` 只存了凭证」的启动路径 —— 返回 `None` 让接线器
-/// 进入「未配置模型」状态（状态行 `(no model)`；发请求前由运行时提示 `/login`），
-/// 而不是假装已配置。
+/// 按 `config.model` 构造主模型：空模型名 ⇒ `None`（模型名是必填字段，空名只会换来 400），让接线器进入「未配置模型」状态。
 fn build_configured_model(
     cfg: &config::Config,
     trace: Option<&debug_log::ModelTraceRouter>,
@@ -3348,20 +2643,16 @@ fn build_configured_model(
     let compat = cfg.current_compat();
     let effective_effort = cfg.effective_reasoning_effort();
     let reasoning_effort = reasoning_effort_for(&compat, &cfg.model, effective_effort.as_deref());
-    // 与 `reasoning_effort` **相互独立**地判定「关闭思考」：`off` 不是 DeepSeek 的
-    // 合法强度值（422），只能走 `thinking` 开关。
+    // 与 `reasoning_effort` 相互独立：`off` 不是 DeepSeek 的合法强度值（422），只能走 `thinking` 开关。
     let disable_thinking = cfg.disable_thinking();
-    // `new` 自建 client（`owns_client == true`），故 `with_timeouts` 会按配置重建
-    // 带 `connect_timeout` 的 client —— 见适配器 `with_timeouts` 的守卫。
+    // `new` 自建 client（`owns_client == true`），故 `with_timeouts` 按配置重建带 `connect_timeout` 的 client。
     let retry = cfg.model_retry();
     let timeout = cfg.model_timeout();
     let mut model = OpenAICompatibleModel::new(OpenAICompatibleConfig {
         api_base: base.clone(),
         api_key: key.clone(),
         model: cfg.model.clone(),
-        // 不设输出上限：交由 **provider 自身的模型上限**（DeepSeek 单次可达 ~200k）。
-        // 主循环的 `ModelRequest.max_tokens` 也是 `None` ⇒ 适配器**整个字段不序列化**，
-        // 绝不人为把模型掐断。辅助调用（摘要）在各自的请求里自带上限。
+        // 不设输出上限：交由 provider 自身的模型上限（`max_tokens: None` ⇒ 适配器整个字段不序列化）。
         max_tokens: None,
         temperature: Some(0.7),
         reasoning_effort,
@@ -3377,14 +2668,12 @@ fn build_configured_model(
         connect_secs: timeout.connect_secs,
         idle_secs: timeout.idle_secs,
     })
-    // 重试痕迹走 app 的 logging（ADR-0028 决策 7）：对 TUI 不可见、对排障可见。
-    // 适配器绝不直接 print —— 这条回调是它唯一的诊断出口。
+    // 重试痕迹走 app 的 logging（ADR-0028 决策 7）：对 TUI 不可见、对排障可见；适配器绝不直接 print。
     .with_logger(std::sync::Arc::new(|msg: &str| crate::logging::log(msg)));
     if let Some(trace) = trace {
         model = model.with_trace(trace.callback());
     }
-    // 网关接入要求（OpenCode Go 的 `x-opencode-session` 等）：属**传输层**，
-    // 由 provider 知识给出，不经 `OpenAICompatibleConfig`（那是方言）。
+    // 网关接入要求（如 `x-opencode-session`）属传输层，由 provider 知识给出，不经方言配置。
     for (header, value) in cfg.request_headers() {
         model = model.with_extra_header(&header, &value);
     }
@@ -3396,17 +2685,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = parse_args(&argv)?;
 
-    // help 是**纯打印**：不建 runtime、不读凭证、不进 TUI。
-    // 紧跟 `parse_args` 早退 ⇒ 无凭证也能跑；输出走 stdout，stderr 不打任何东西。
+    // help 是纯打印：在 `parse_args` 之后早退 ⇒ 不建 runtime、不读凭证、不进 TUI，且无凭证也能跑。
     if let Mode::Help = args.mode {
         println!("{}", help::help_text());
         // 走进程退出的唯一落点：此时 debug sink 尚未建立，`None` 分支零副作用。
         exit_with_debug(&mut None, 0);
     }
 
-    // version 同样是**纯打印**：恰好一行 `<bin> <version>` 走 stdout，stderr 一个字节都不打。
-    // 与 help 同一落点 ⇒ 无凭证也能跑、也不留下日志文件。
-    // 命令名取 `CARGO_BIN_NAME`（编译期常量）：包无 `[lib]` / `[[bin]]` 覆盖 ⇒ 与默认 bin 名一致。
+    // version 同样是纯打印、同一落点：恰好一行 `<bin> <version>` 走 stdout，无凭证也能跑、不留下日志文件。
     if let Mode::Version = args.mode {
         println!(
             "{}",
@@ -3420,39 +2706,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 从 auth.json 加载已保存的凭证
     config.registry.load_auth();
 
-    // 读 `~/.yushan/config.json` 的用户覆盖（context_window / compaction 比例）。
-    //
-    // 路径由调用方解析（`Config::default_user_config_path`）后显式传入 —— 取不到
-    // 路径（无 `HOME` / `USERPROFILE`）就跳过，`load_user_config` 对「文件不存在」
-    // 本就静默（用户没写配置文件是常态，不是故障）。
+    // 读 `~/.yushan/config.json` 的用户覆盖（路径由调用方解析后传入，取不到就跳过：文件不存在是常态，不是故障）。
     if let Some(path) = config::Config::default_user_config_path() {
         config.load_user_config(&path);
     }
 
-    // **共享工作区**：进程启动目录，在 `attach` 改写 `config.cwd` **之前**捕获。
-    // 会话内 `/resume` 到「无工作区记录」的会话时切回它（`app_loop::apply_resumed_workspace`
-    // 的第三种情形）—— 这是「绝不静默采用调用方 cwd」的落点：目标只可能是记录或此值。
+    // 共享工作区（进程启动目录）：必须在 `attach` 改写 `config.cwd` 之前捕获 —— 会话内切回「无工作区记录」的会话时只能用它。
     let shared_workspace = config.cwd.clone();
 
-    // `worktree` 子命令分流（**必须早于 skill 扫描**：`create` / `attach` 改写 `config.cwd`，
-    // 而 skill 根 / 提示词 / 工具三者都从它派生，设计 §1.1/§1.2）。
-    //
-    // `create` = **建树 + 以新树为工作区启动**（与 `attach` 同一注入点、同一时机）；
-    // `attach` 只把工作区换到既有树上（失败则响亮警告 + 保持共享工作区）；
-    // `list` / `remove` 是进程级动作 ⇒ 在此**执行并早退**，不建 runtime。
-    // 捕获的树名 / 树路径**只用于播种**启动期的绑定快照 —— 工作区在运行期可变
-    // （会话内 `/resume` 可切树），故后续读取一律走 `WorktreeHandle`（见 `app_loop`）。
+    // `worktree` 子命令分流，必须早于 skill 扫描：`create` / `attach` 改写 `config.cwd`，而 skill 根 / 提示词 / 工具三者都从它派生。
     let mut worktree_name: Option<String> = None;
-    // 本会话**当前绑定**的工作树路径（显式 create/attach 或从 meta 恢复时给出；否则共享工作区 ⇒ None）。
-    // 回合末据此写 `SessionMeta.workspace`：共享工作区写进去是无用噪声。
+    // 本会话当前绑定的工作树路径（`None` = 共享工作区）：回合末据此写 `SessionMeta.workspace`。
     let mut worktree_path: Option<PathBuf> = None;
-    // 建树成功的告知行。**不进 stderr**（TUI 起屏前写 stderr 会在退出 alt-screen 后变成
-    // 主屏残渣，设计 §5），改为并入启动期提示：TUI 进 transcript、`-p`/`--json` 进 stderr。
-    // 非面向人的终端（管道）下整行不提（ADR-0067）。
+    // 建树成功的告知行不进 stderr（起屏前写 stderr 会在退出 alt-screen 后变成残渣），改为并入启动期提示；管道下整行不提。
     let mut worktree_note: Option<String> = None;
-    // 是否**显式**指定了工作树（`create` 或 `attach`，含 attach 的失败降级）。
-    // 显式者优先于 meta 记录：只要用户点名了工作树，就不再套用 meta 里的记录
-    // （哪怕是回退到共享工作区）。
+    // 用户是否显式指定了工作树（`create` / `attach`）：显式者优先于 meta 记录，哪怕结果是回退到共享工作区。
     let explicit_binding = matches!(
         &args.worktree,
         Some(WorktreeCmd::Create(_) | WorktreeCmd::Attach(_))
@@ -3469,9 +2737,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     config.cwd = entry.path.clone();
                     worktree_note = stderr_is_human_facing().then(|| worktree_created_note(&entry));
 
-                    // **起不了 TUI 就不起**：交互式模式要求 stdin/stdout 是终端（`enable_raw_mode`
-                    // 在管道 stdio 下必失败）。非终端环境（CI / 脚本 / 管道）保持纯建树语义
-                    // —— 打印结果后 exit 0，不报错、不阻塞。
+                    // 起不了 TUI 就不起（管道 stdio 下 `enable_raw_mode` 必失败）：保持纯建树语义，打印结果后 exit 0。
                     if matches!(args.mode, Mode::Interactive) && !tui_available() {
                         eprintln!("{}", worktree_exit_line(&entry.name));
                         eprintln!("路径：{}", entry.path.display());
@@ -3504,8 +2770,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     worktree_path = Some(path.clone());
                     config.cwd = path;
                     worktree_name = Some(resolved);
-                    // 项目级 `.yushan/`（skills / SYSTEM.md）是未跟踪文件，不随 `git worktree`
-                    // 迁入 ⇒ 树内不可见。主仓有则响亮告知；无则不打，免噪声。
+                    // 项目级 `.yushan/`（skills / SYSTEM.md）是未跟踪文件，不随 `git worktree` 迁入 ⇒ 树内不可见。
                     if let Some(root) = main_root
                         && worktree::has_project_config(&root)
                     {
@@ -3526,25 +2791,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => {}
     }
 
-    // 进程级 help / worktree 子命令已早退。此刻执行一次启动期保留清理：
-    // 它不依赖 debug 开关，且发生在任何正常模式的 sink 创建之前。
+    // 进程级 help / worktree 子命令已早退；此处做一次启动期保留清理（不依赖 debug 开关，且在任何 sink 创建之前）。
     let resolved_log_dir = logging::resolve_log_dir();
     debug_log::sweep_default_logs(resolved_log_dir.as_ref());
 
-    // 会话目录 + `--resume` 解析 —— 必须**在模型解析之前**（meta 参与模型选择），
-    // 且**在 skill 扫描之前**：meta 记录的工作区要与 `attach` 注入 `config.cwd`
-    // **同一时机**生效，而 skill 根 / 提示词 / 工具都从 `config.cwd` 派生。
+    // 会话目录 + `--resume` 解析必须在模型解析与 skill 扫描之前：meta 参与模型选择，且其工作区要在此注入 `config.cwd`。
     let sessions_dir = sessions_dir();
     let (resume_path, resume_meta) = resolve_resume(&args.resume, &sessions_dir);
 
-    // —— `--resume` 的工作区恢复（**代码在 `create` / `attach` 之后、skill 扫描之前**）——
-    //
-    // 铁律（Codex issue #4791 的教训）：`--resume` **必须**优先采用 meta 记录的工作区，
-    // **绝不**静默采用调用方的当前 cwd —— 那会扩大可写根。四情形：
-    //   · 显式 `create` / `attach` 已给定 ⇒ 显式者优先，此处不动作（仅在与记录不同时说明）；
-    //   · 有记录且树仍在 ⇒ 恢复到该树，并告知；
-    //   · 有记录但树已不在 ⇒ 明确告知后按共享工作区启动（`config.cwd` 不变）；
-    //   · 无记录 ⇒ 什么都不做、**不打任何东西**。
+    // `--resume` 的工作区恢复：必须优先采用 meta 记录的工作区，绝不静默采用调用方 cwd（那会扩大可写根）；显式 create/attach 优先于记录。
     if explicit_binding {
         if let (Some(explicit), Some(recorded)) = (
             worktree_path.as_deref(),
@@ -3575,36 +2830,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 启动期扫描 skill（**紧跟用户配置**，设计 §关键数据流）：根顺序 = 优先级
-    // （project 在前），由 `default_skill_roots` 唯一给出。诊断**不由本模块打印** ——
-    // 它与 `toolset` 的降级提示合并成一条，走既有的启动期提示通道。
+    // 启动期扫描 skill：根顺序即优先级（project 在前）；诊断不由本模块打印，与 `toolset` 提示合并后走启动期提示通道。
     let skill_roots = config::Config::default_skill_roots(&config.cwd);
     let skill_diags = config.load_skills(&skill_roots);
 
-    // 目录归一（去重 project > user + 按 command 升序 + 预算收束）一次，供
-    // 系统提示段与 `/` 浮层共用；`omitted` 写回 config（`build_view` 的取数口）。
+    // 目录归一（去重 project > user + 按 command 升序 + 预算收束）一次，供系统提示段与 `/` 浮层共用；`omitted` 写回 config。
     let catalogue = skills::catalogue(config.skills.clone(), skills::Budget::default());
     config.skills_omitted = catalogue.omitted;
 
     // 从 state.json 加载已保存的会话状态
     let state_store = state::StateStore::new();
     let saved_state = state_store.load();
-    // 主题是**全局偏好**（`/new` 不重置、`/resume` 不跟会话变）⇒ 只从 `state.json` 取，
-    // 不看 resume meta。未知 / 缺失的名字一律回落默认主题。
+    // 主题是全局偏好（`/new` 不重置、`/resume` 不跟会话变）⇒ 只从 `state.json` 取，不看 resume meta。
     let theme: ThemeKind = saved_state
         .theme
         .as_deref()
         .and_then(|s| ThemeKind::from_str(s).ok())
         .unwrap_or_default();
 
-    // 模型解析（优先级，设计 §5.6）：env 完整凭证 > resume meta（provider 须有凭证）
-    // > state.json（last-active provider+model）> 第一个存有凭证的 provider。
-    // provider 无凭证时**降级而非失败**。整条链抽成**纯函数** `resolve_model_from_meta`
-    // —— 启动期与运行期 `/resume` 共用，杜绝两处漂移。
-    //
-    // runtime 在此**之前**建：下面「模型名缺失 ⇒ 问端点要一个」那一步可能要同步拉一次
-    // `/v1/models`。手工建（而非 `#[tokio::main]`）的理由不变 —— TUI 模式的 UI 循环
-    // **必须在没有 runtime 上下文的线程上跑**（它用 `blocking_send`）。
+    // 模型解析（env 完整凭证 > resume meta > state.json > 首个有凭证），整条链是纯函数供启动期与运行期 `/resume` 共用。
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads())
         .enable_all()
@@ -3617,18 +2861,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.api_key = Some(choice.api_key);
         config.model = choice.model;
     }
-    // 思考档位随会话恢复；无 resume meta ⇒ 保持未设置（provider 默认）。
-    // 必须在下方注册 model factory 与首次 `build_model()` **之前**。
+    // 思考档位随会话恢复，必须在 model factory 注册与首次 `build_model()` 之前。
     restore_effort_from_meta(&mut config, resume_meta.as_ref());
 
-    // 走到这里**仍没有模型名**、而端点与凭证齐全 ⇒ 同步拉一次该端点的 `/v1/models`，
-    // 取**第一条**当起始模型。两种情形落在这里：
-    //   · `YUSHAN_API_BASE` + `YUSHAN_API_KEY` 直连、但没给 `YUSHAN_MODEL`；
-    //   · auth 里有凭证、但 `model` 是空的（上次 `/login` 时没能读到目录）。
-    // 这是启动期**唯一**可能等网络的路径，且只在「用户没点名模型」时发生。
-    // 拉不到 ⇒ **交互式降级、一次性硬失败**（见 [`catalog_failure`]）：TUI 若也
-    // 起不来，用户就没有 `/login` / `/model` 这两条修复路径；而 `-p` / `--json`
-    // 缺模型必然跑不了，早失败并说明原因才可操作。
+    // 仍无模型名而端点凭证齐全 ⇒ 同步拉一次 `/v1/models` 取第一条：这是启动期唯一可能等网络的路径；拉不到则交互式降级、一次性硬失败。
     let mut catalog_hint: Option<String> = None;
     if config.model.is_empty() && config.is_configured() {
         let base = config.api_base.clone().unwrap_or_default();
@@ -3642,16 +2878,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
-    // `-p` / `--json`：**同步**拉一次当前端点的目录，让窗口解析能命中 ② 级
-    // （厂商在 `/v1/models` 里自报的 `context_window`）。
-    //
-    // TUI 模式不需要这一步：它起屏后在后台拉目录（`run_interactive` 的 2b 段），
-    // 目录到手后由 `app_loop` 每回合重算窗口。而一次性模式**只跑一个回合**——
-    // 后台任务来不及送达，窗口会整个停在兜底值（模型报 1M 却按 128k 压缩）。
-    //
-    // **失败不致命**：网络不通 / 鉴权失败时静默降级到兜底窗口，只落日志。
-    // 拉目录是为了**把窗口估准**，不是为了选模型（模型名此时已定）——
-    // 拉不到不该拦住一次正常运行。
+    // `-p` / `--json` 同步拉一次目录：单回合跑完即退，后台拉来不及送达，否则窗口会停在兜底值；失败不致命（静默降级，只落日志）。
     if matches!(args.mode, Mode::Print(_) | Mode::Json(_))
         && let (Some(base), Some(key)) = (config.api_base.clone(), config.api_key.clone())
         && !base.is_empty()
@@ -3672,26 +2899,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 窗口配置接线（U6b）—— 必须在 **provider 恢复之后**：`context_window()` 按
-    // `config.model` 查表，恢复逻辑会改写它。
-    //
-    // 装配本身在 [`resolve_limits`]（抽出去只为可测，见该函数）；这里算的是
-    // **启动时初值**：`-p`/`--json` 单次运行内不会换 provider，一次定死即可；
-    // TUI 模式的窗口由 `app_loop` 每回合按当前 model 重算（见该文件）。
-    //
-    // 这份是**基值**：`fixed_prompt_tokens` 由 [`assembly::AgentFactory::build`] 按每次
-    // 工作区派生出的 system prompt 量（见下方装配段），故本值不影响 `context_window`。
+    // 窗口配置接线必须在 provider 恢复之后（`context_window()` 按 `config.model` 查表，恢复逻辑会改写它）。
     let limits = resolve_limits(&config);
-    // 适配器尝试读数只在 debug 实际开启时注入：关闭路径连路由器与回调也不分配，
-    // 保持“零文件、零线程、零额外分配”。文件打开后再 attach 当前会话。
+    // 适配器尝试读数只在 debug 实际开启时注入：关闭路径保持零文件、零线程、零额外分配。
     let model_trace = debug_log::debug_enabled(args.debug).then(debug_log::ModelTraceRouter::new);
 
     // 注册 model factory（适配器特有的构建逻辑）
     let trace_for_main = model_trace.clone();
     config.set_model_factory(move |cfg| build_configured_model(cfg, trace_for_main.as_ref()));
 
-    // 按**模型名**构造（subagent 的 `model` 参数）：同一 provider 上的另一个模型。
-    // 未配置凭证 / 名字为空 ⇒ `None` ⇒ 调用方 **fail-closed**（绝不静默回退到父模型）。
+    // 按模型名构造（subagent 的 `model` 参数）：未配置凭证 / 名字为空 ⇒ `None`，调用方必须 fail-closed，绝不回退到父模型。
     config.set_model_factory_for(move |cfg, name| {
         if name.is_empty() {
             return None;
@@ -3732,41 +2949,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Box::new(model))
     });
 
-    // ── 装配工厂 ──
-    //
-    // 工具表 / `working_dir` / system prompt 三者同源于 `workspace`；启动路径与会话内
-    // `/resume` 换工作区共用 [`assembly::AgentFactory`] 这一份装配序列（防漂移）。
-    // 顺序即设计 §1.2「启动期」：**先探测装工具**（`toolset` 是唯一装配接缝），
-    // **再由工具表派生提示词的工具清单** —— 同一份表，清单顺序 == 注册顺序。
+    // 装配工厂：工具表 / `working_dir` / system prompt 三者同源于 `workspace`，启动路径与会话内 `/resume` 共用这一份序列（先探测装工具，再由工具表派生提示词清单）。
     let workspace = config.cwd.clone();
-    // web 配置与模型配置**无关**（工具拿不到 `Model` 的正面利用）：`from_env()` 只读
-    // env 一次并冻结，**无副作用到「清理」为止**。
+    // web 配置与模型配置无关：`from_env()` 只读 env 一次并冻结，无副作用到「清理」为止。
     let web = WebConfig::from_env();
-    // 清理在此**显式**发生，且**只在启动期一次**：只对 Primary 档。**不进工厂** ——
-    // 工厂每次 `build`（含 `/resume` 重建）都会跑，清理塞进去会重复删用户数据。
+    // 清理只在启动期显式发生一次，不进工厂：工厂每次 `build`（含 `/resume` 重建）都会跑，清理塞进去会重复删用户数据。
     sweep_fetched(&web, FETCHED_MAX_AGE);
     let subagents_dir = std::sync::Arc::new(subagent::SubagentsDir::resolve());
     // 产物目录清理：只清 Primary 档的超龄文件（`YUSHAN_SUBAGENTS_DIR` 只写不删）。
     subagents_dir.sweep_old();
 
-    // ── 后台命令上下文（**进程级**）──
-    //
-    // 注册表对象建**一次** ⇒ 随工厂冻结（`/resume` 重建 agent 时仍是同一份）、
-    // 随接线器共享（清理点与工具看到同一份）。会话 id 住在**共享槽**里 ——
-    // 工具表是建表期产物 ⇒ 会话 id 只能运行时读；`/new`、`/resume` 换会话时
-    // 由接线器改槽。
-    //
-    // **只在交互式 TUI 下挂载**：`-p` / `--json` 是单回合，回合结束即退出 ⇒
-    // `Boundary::Deferred` 只在 `BasicLoop` 的轮边界被消费，无人回收 ⇒
-    // 转后台的命令结果会永远丢失（且超时会被报成「成功」）。这三种模式下
-    // `BashTool` 拿不到注册表 ⇒ 超时走原路径（杀进程组 + 明确报错）。
-    //
-    // 落盘根目录：`$YUSHAN_BG_DIR`（须绝对路径）或 `<temp_dir>/yushan-bg`。
+    // 后台命令上下文：注册表建一次随工厂冻结、随接线器共享，会话 id 住共享槽（工具表是建表期产物，id 只能运行时读）。
     let bg_root = BackgroundTasks::default_root();
     let backgrounds = if matches!(args.mode, Mode::Interactive) {
         let tasks = std::sync::Arc::new(BackgroundTasks::new(bg_root.clone(), BgLimits::default()));
-        // 完成正文的渲染回调 —— 进程级装一次。渲染要读输出文件（锁外做），
-        // 且正文口径只有 `bg_output` 一处；未装载时清扫**不投递**（回 `Pending`）。
+        // 完成正文的渲染回调（进程级装一次）：未装载时清扫不投递（回 `Pending`）。
         tasks.set_completion_renderer(ys_tools_basic::render_completion);
         let context = BackgroundContext::new(
             tasks,
@@ -3779,12 +2976,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    // 落盘目录清理：只删**超龄**的输出文件（默认档可能被同机并行的另一个实例共用）。
-    // 与是否挂载无关 —— 别的实例写下的旧文件同样该扫地。
+    // 落盘目录清理：只删超龄文件（默认档可能被同机并行的另一实例共用），与是否挂载无关。
     sweep_bg_root(&bg_root, BG_MAX_AGE);
 
-    // 跨会话记忆真值：**三个模式都读真实路径** —— 记忆的唯一意义是跨会话，`-p` 写下的
-    // 条目下次 TUI 会话应看得见。开关关 ⇒ `None`（不读不写盘、不建目录、父表无 `remember`）。
+    // 跨会话记忆三个模式都读真实路径（记忆的意义就是跨会话）；开关关 ⇒ `None`，不读不写盘。
     let memory = config
         .memory_enabled()
         .then(|| ys_tools_memory::MemoryStore::open(&config::Config::memory_roots(&workspace)));
@@ -3794,9 +2989,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         limits,
         config.max_turn_duration(),
         subagents_dir,
-        // 清单真值：**只有 TUI 落盘**（`-p` / `--json` 是一次性会话 ⇒ 纯内存，不写盘）。
-        // 新会话的文件名要等 `Wiring` 建好才知道，故这里只给恢复路径，
-        // 新会话由入口在拿到 `wiring` 后 retarget（`Arc` 身份不变）。
+        // 清单只有 TUI 落盘（`-p` / `--json` 是纯内存会话）；新会话文件名要等 `Wiring` 建好，故这里只给恢复路径。
         ys_tools_todo::TodoStore::open(if matches!(args.mode, Mode::Interactive) {
             resume_path.as_deref()
         } else {
@@ -3808,8 +3001,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(context) => factory.with_backgrounds(context.clone()),
         None => factory,
     };
-    // 清单真值的**生产路径句柄**：`todo` 工具持的就是这份 `Arc`（`assembly` 里注入），
-    // 故 `-p` / `--json` 的推进循环读到的就是模型写进去的同一份。
+    // 清单真值的生产路径句柄：`todo` 工具持的就是这份 `Arc`（`Arc` 身份不变，改名不影响已发出的句柄）。
     let todo_store = factory.todo();
     // 一次装配：工具表 / working_dir / system prompt 三者同源于 `workspace`。
     let assembly::BuiltAgent {
@@ -3821,9 +3013,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..
     } = factory.build(&workspace)?;
 
-    // **启动期提示合并成一条**（多行、绝不互相覆盖）：工具降级 + skill 诊断
-    // （遮蔽 / 非法值）+ 自定义 prompt 的代价说明 + R5 的窗口警告 + 记忆读盘降级。
-    // 去处由模式决定：TUI → `Outbound::Output`（transcript）；`-p` / `--json` → stderr。
+    // 启动期提示合并成一条（多行、绝不互相覆盖）：TUI → `Outbound::Output`，`-p` / `--json` → stderr。
     let memory_hint = memory.as_ref().and_then(|store| store.take_degraded_hint());
     let hint = startup_hints(
         tool_hint,
@@ -3833,16 +3023,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         memory_hint,
     );
 
-    // 建树告知（`create` 路径）并入同一条启动期提示：名字 / 路径 / 分支未合并。
-    // 不进 stderr 是因为 TUI 起屏前写 stderr 会在退出 alt-screen 后变成主屏残渣（设计 §5）。
+    // 建树告知并入同一条启动期提示：不进 stderr，因为 TUI 起屏前写 stderr 会在退出 alt-screen 后变成残渣。
     let hint = with_worktree_note(hint, worktree_note);
 
     // 目录拉不到的降级告知（仅 TUI；一次性模式已在模型解析处硬失败）放在最前。
     let hint = with_catalog_hint(hint, catalog_hint);
 
-    // **工作区绑定快照**：名字 + 路径同源于启动期捕获的树名 / 树路径（attach 或 meta 恢复）。
-    // 工作区在运行期可变（会话内 `/resume` 切树），故退出行与回合末 meta 都经此句柄读，
-    // 不取固定局部量（见 `app_loop::WorktreeHandle`）。
+    // 工作区绑定快照：运行期可变（会话内 `/resume` 切树），故退出行与回合末 meta 都经此句柄读。
     let worktree_binding = worktree_name
         .clone()
         .zip(worktree_path.clone())
@@ -3855,8 +3042,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(hint) = &hint {
                 eprintln!("{hint}");
             }
-            // 与 TUI 的 `Request::Prompt` **同一套**展开：`-p "/git-status"` 也生效。
-            // 标题素材（`raw_task`）由 [`raw_and_expanded_task`] 在展开之前留底（C3）。
+            // 与 TUI 的 `Request::Prompt` 同一套展开；标题素材在展开之前留底（C3）。
             let (raw_task, task) = raw_and_expanded_task(task, &config.skills);
             let (sink, mut rx) =
                 ChannelSink::new(channel_capacity(), LifecyclePolicy::StopWhenConsumerGone);
@@ -4042,8 +3228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Mode::Interactive => {
-            // TUI 模式下提示**不进 stderr**，改走 transcript（`Outbound::Output`）——
-            // 起屏前写 stderr 的行会落在主屏上，退出 alt-screen 后成为残渣。
+            // TUI 模式下提示走 transcript 而非 stderr：起屏前写 stderr 的行会在退出 alt-screen 后成为残渣。
             run_interactive(
                 rt,
                 config,
@@ -4086,8 +3271,7 @@ mod tests {
     use crate::provider::AuthEntry;
     use crate::test_env::{EnvRestore, env_lock};
 
-    /// 进程内唯一临时目录（**原子序号 + `process::id()`**，与 `toolset.rs` 同规）：
-    /// `SystemTime::as_nanos()` 在 macOS 只到微秒级，并行测试会撞名互删。
+    /// 进程内唯一临时目录（含原子序号 + `process::id()`）：`SystemTime::as_nanos()` 在 macOS 只到微秒级，并行测试会撞名互删。
     fn unique_tmp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -4098,14 +3282,7 @@ mod tests {
         dir
     }
 
-    /// `log_line` 只写**传入的**路径，绝不回头读 `YUSHAN_LOG_DIR`。
-    ///
-    /// 钉住的是并发错位：调用方对环境的独占只覆盖装配那一小段，写入往往发生在之后
-    /// （回合末、后台回收、延迟唤醒）。若写入点自己 `getenv`，那时环境可能已被别的
-    /// 线程改掉 ⇒ 本会话的诊断行落进别人的目录。本用例把环境指向 `bait`、把冻结路径
-    /// 给 `frozen`，两个目录里应该只出现 `frozen` 那一行。
-    ///
-    /// 变异：`log_line` 改回 `logging::log(line)` ⇒ `bait` 多出一行，首条断言变红。
+    /// `log_line` 只写传入的冻结路径，绝不回头读 `YUSHAN_LOG_DIR`（写入点多在装配之后，环境可能已被别的线程改掉）。
     #[test]
     fn log_line_writes_only_the_frozen_path() {
         let _guard = env_lock();
@@ -4133,10 +3310,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bait);
     }
 
-    /// `log_line(None, ..)` 静默跳过：不从环境变量兜底（否则「不落诊断」这个
-    /// 契约就无法表达，测试也就无法真正隔离日志）。
-    ///
-    /// 变异：`None` 分支改成 `logging::log(line)` ⇒ `None` 也写进 `YUSHAN_LOG_DIR`，变红。
+    /// `log_line(None, ..)` 静默跳过，不从环境变量兜底（否则「不落诊断」这个契约无法表达）。
     #[test]
     fn log_line_none_writes_nothing() {
         let _guard = env_lock();
@@ -4155,13 +3329,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bait);
     }
 
-    /// 在 `dir` 下写一个**超龄**（mtime = 8 天前）且名字**符合落盘命名形状**
-    /// （`<slug>-<16hex>.md`）的文件，返回其路径。
-    ///
-    /// 名字直接调 `ys_tools_web::fetched_file_name`（落盘文件名的**唯一定义**），
-    /// 不手抄形状 —— 否则 `sweep` 认不出它，测试会「因为文件本来就不会被删」而假绿。
-    /// mtime 用 `File::set_modified`（Rust 1.75+ 稳定）显式拨到 8 天前，不依赖
-    /// 文件系统时间戳精度或写入耗时，从而**确定性**地满足 `mtime < now - max_age`。
+    /// 在 `dir` 下写一个超龄（`set_modified` 拨到 8 天前）且文件名符合落盘命名形状的文件：名字取自落盘实现的唯一定义，否则 `sweep` 认不出它会假绿。
     fn write_aged_fetched(dir: &Path, final_url: &str) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(ys_tools_web::fetched_file_name(final_url));
@@ -4175,16 +3343,7 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
 
-    /// 按**调用序**应答的模型替身。
-    ///
-    /// 主回合脚本（按**回合**分岔，不按调用序 —— 一个回合内会有多轮调用）：
-    ///
-    /// - **首回合**：第 1 轮写一份留 `pending` 的清单，第 2 轮收尾正文。
-    ///   ⇒ 回合结束时清单有 open 项 ⇒ 判据放行。
-    /// - **追问回合**：第 1 轮把该项标成 `completed`，第 2 轮收尾正文。
-    ///   ⇒ 清单清空且 `revision > 0` ⇒ `AllDone` 收场，不多跑一轮。
-    ///
-    /// 回合分岔依据：追问输入是 `Role::Harness`（清单注入），它总是会话最后一条。
+    /// 按调用序应答的模型替身：首回合留 `pending` 清单项 ⇒ 判据放行；追问回合标 `completed` ⇒ `AllDone` 收场（回合分岔看末条是否 `Role::Harness`）。
     #[derive(Default, Clone)]
     struct ScriptedModel {
         main_calls: Arc<AtomicUsize>,
@@ -4245,10 +3404,7 @@ mod tests {
         Envelope::new(Source::agent(), 0, event)
     }
 
-    /// 压缩 / 截断边界事件必须落成独立记录；普通逐轮事件不得被这条路径重复记录。
-    ///
-    /// 变异：把 `estimated_delta` 改成 `before + after` ⇒ 第一条断言红；
-    /// 让 `_ => None` 改成任意事件都产记录 ⇒ 最后一条断言红。
+    /// 压缩 / 截断边界事件必须落成独立记录，普通逐轮事件不得被这条路径重复记录。
     #[test]
     fn special_events_map_to_debug_records() {
         let compacted = special_event_record(&env(AgentEvent::ContextCompacted {
@@ -4302,13 +3458,7 @@ mod tests {
         assert!(special_event_record(&env(delta("x"))).is_none());
     }
 
-    /// **U9**：`message_bytes` 对 `Image` 块计**路径长度**，不读图。
-    ///
-    /// 它服务的是 `turn_start.input_bytes`（回合输入规模的观测值），不是 token 估算 ——
-    /// 图片的真实开销由 `ys_loop::token` 的固定估算承担。故这里只需要「图片块不再计 0」：
-    /// 一个 0 字节的图片块会让这场回合看起来比实际更小。
-    ///
-    /// **变异**：把 `Image` 臂删回 `_ => 0` ⇒ 第一个断言变红。
+    /// `message_bytes` 对 `Image` 块计**路径长度**而非读图（图片的真实开销由 `ys_loop::token` 的固定估算承担）。
     #[test]
     fn u9_message_bytes_counts_image_path_only() {
         let msg = Message {
@@ -4357,10 +3507,7 @@ mod tests {
         }
     }
 
-    /// 记录每次 `write` 调用的 writer，用于断言「分次写出」而非「缓冲后一次写出」。
-    ///
-    /// `flush` 不计入 `write_calls`（`consume_events` 每事件后都会 flush，
-    /// 若计入则无法区分写出次数与冲刷次数）。
+    /// 记录每次 `write` 调用的 writer：`flush` 不计入 `write_calls`，否则无法区分写出次数与冲刷次数。
     #[derive(Default)]
     struct CountingWriter {
         bytes: Vec<u8>,
@@ -4461,8 +3608,7 @@ mod tests {
         }
     }
 
-    /// 回归护栏：`--help` 只在**首个参数位置**判定模式 flag —— 模式 flag 之后它是任务文本的
-    /// 一部分（与 `--stats` 同一套剥离规则，只认紧邻 flag 区）。
+    /// 回归护栏：`--help` 只在首个参数位置判定模式 flag，之后它属任务文本（与 `--stats` 同一套剥离规则）。
     #[test]
     fn parse_help_is_only_a_leading_mode_flag() {
         assert_eq!(
@@ -4482,9 +3628,7 @@ mod tests {
         );
     }
 
-    /// T3：`--version` 只在**首个位置**成立，且无 `-V` 别名。
-    ///
-    /// 跟在 `-p` 之后时它是任务文本（与 `--help` / `--stats` 同一套剥离规则）。
+    /// T3：`--version` 只在首个位置成立且无 `-V` 别名，跟在 `-p` 之后时属任务文本。
     #[test]
     fn parse_version_is_only_a_leading_mode_flag() {
         let args = parse_args(&s(&["--version"])).unwrap();
@@ -4506,11 +3650,7 @@ mod tests {
         );
     }
 
-    /// T4：`--` 终止 flag 剥离且自身不进任务文本。
-    ///
-    /// `--stats` 出现在 `--` 之后 ⇒ 不剥离（stats 保持 false）、逐字进任务文本。
-    /// 变异：删掉 `split_leading_flags` 里的 `"--"` 分支 ⇒ `--stats` 被当成 flag 吃掉，
-    /// 本用例变红。
+    /// T4：`--` 终止 flag 剥离且自身不进任务文本（其后的 `--stats` 逐字归任务）。
     #[test]
     fn double_dash_terminates_flag_stripping() {
         let args = parse_args(&s(&["--json", "--", "--stats"])).unwrap();
@@ -4527,8 +3667,7 @@ mod tests {
         assert!(!args.debug);
     }
 
-    /// T6：`--` 只终止剥离，已有 flag 区语义不变 —— `--resume <id>` 仍取到 id，
-    /// `--` 之后的任务文本仍逐字保留。
+    /// T6：`--` 只终止剥离，已有 flag 区语义不变 —— `--resume <id>` 仍取到 id。
     #[test]
     fn double_dash_after_resume_keeps_id_and_task() {
         let args = parse_args(&s(&["-p", "--resume", "2026-10-07-abc", "--", "x"])).unwrap();
@@ -4667,8 +3806,7 @@ mod tests {
         );
     }
 
-    /// `--stats` 只认「模式 flag 之后、任务文本之前」：任务文本一旦开始（含
-    /// 首参数被 `--stats` 后仍有文本），后续 `--stats` 就是文本的一部分。
+    /// `--stats` 只认「模式 flag 之后、任务文本之前」：任务文本一旦开始，后续 `--stats` 就是文本的一部分。
     #[test]
     fn parse_stats_after_task_text_is_verbatim() {
         assert_eq!(
@@ -4703,8 +3841,7 @@ mod tests {
         assert!(err.contains("--json"), "err = {err}");
     }
 
-    /// **解析矩阵**：三模式 × `--resume [<id>]` / `--stats`，含**两种 flag 顺序**；
-    /// 任务文本逐字保留；未知 flag 与旧 `=` 形态都报错。
+    /// 解析矩阵：三模式 × `--resume [<id>]` / `--stats`（含两种 flag 顺序）；任务文本逐字保留，未知 flag 与旧 `=` 形态都报错。
     #[test]
     fn parse_resume_matrix_and_flag_order() {
         // TUI 形态：裸 `--resume` = Pick；`--resume <id>`（空格） = Id。
@@ -4830,11 +3967,7 @@ mod tests {
         assert!(parse_args(&s(&["worktree", "list", "extra"])).is_err());
     }
 
-    /// `worktree create` 与 `attach` 同形：名参可选，且**首 token 是 flag 即视为无名**
-    /// ——`create -p "任务"` 是「自动命名 + 单次回合」，不会建一棵名为 `-p` 的树。
-    ///
-    /// 变异：把 `parse_worktree_binding` 的 `starts_with('-')` 守卫删掉 ⇒ `create -p`
-    /// 变 `Create(Some("-p"))` ⇒ 本测试红。
+    /// `worktree create` 与 `attach` 同形：首 token 是 flag 即视为无名 ⇒ `create -p "任务"` 是「自动命名 + 单次回合」。
     #[test]
     fn parse_worktree_create_accepts_mode_flags() {
         let p = parse_args(&s(&["worktree", "create", "-p", "do it"])).unwrap();
@@ -4882,10 +4015,7 @@ mod tests {
         assert_eq!(j.worktree, Some(WorktreeCmd::Attach(None)));
     }
 
-    /// `worktree` 的 `-p` / `--json` 与顶层共用 `split_leading_flags` ⇒ `--` 语义自动一致。
-    ///
-    /// 守的是「**只有一份** flag 剥离循环」：若将来给 `parse_mode_tail` 单开一份剥离循环，
-    /// 下面的两条会变成「`--stats` 被吃掉、stats 为 true」 ⇒ 本用例变红。
+    /// `worktree` 的 `-p` / `--json` 与顶层共用 `split_leading_flags` ⇒ `--` 语义自动一致（守的是「只有一份 flag 剥离循环」）。
     #[test]
     fn worktree_mode_tail_shares_double_dash_semantics() {
         let p = parse_args(&s(&["worktree", "create", "-p", "--", "--stats"])).unwrap();
@@ -4899,10 +4029,7 @@ mod tests {
         assert_eq!(j.worktree, Some(WorktreeCmd::Attach(None)));
     }
 
-    /// `worktree` 的**名字参数**位置不受 `--` 影响：`--` 只在 `-p` / `--json` 的 flag 区生效。
-    ///
-    /// `worktree create -- x` 的 `--` 是名参位置的首 token（以 `-` 开头 ⇒ 视为无名），
-    /// 随后落进 `parse_mode_tail` 的未知参数臂 ⇒ 报错。
+    /// `worktree` 的名字参数位置不受 `--` 影响：`--` 只在 `-p` / `--json` 的 flag 区生效。
     #[test]
     fn worktree_name_position_rejects_double_dash() {
         assert!(parse_args(&s(&["worktree", "create", "--", "x"])).is_err());
@@ -4915,8 +4042,7 @@ mod tests {
         assert_eq!(parse_args(&s(&["whatever"])).unwrap(), new_interactive());
     }
 
-    /// 6. `write_json_envelope`：合法 JSON、含 `event` 字段、以 `\n` 结尾；
-    ///    连续两条 → 两行。
+    /// 6. `write_json_envelope`：合法 JSON、含 `event` 字段、以 `\n` 结尾（连续两条 → 两行）。
     #[test]
     fn write_json_envelope_emits_one_json_line() {
         let e = env(delta("hi"));
@@ -4955,8 +4081,7 @@ mod tests {
         assert_eq!(print_delta_text(&env(finished())), None);
     }
 
-    /// 8. **防死锁关键测试**：终局事件到达即返回，**不**等信道关闭。
-    ///    sender 保持不 drop —— 若实现退化为「等 rx.recv() 返回 None」，此测试会超时。
+    /// 8. 防死锁关键测试：终局事件到达即返回、不等信道关闭（sender 保持不 drop）。
     #[tokio::test]
     async fn consume_events_stops_at_terminal_event_without_channel_close() {
         let (tx, mut rx) = mpsc::channel(8);
@@ -4982,14 +4107,7 @@ mod tests {
         drop(tx);
     }
 
-    /// 9. **M2 并发死锁回归**：小容量（2）下 `run_turn` 与 `consume_events`
-    ///    并发执行，MockModel 产出的事件数 > 容量。
-    ///
-    ///    旧实现下 run_turn 内的自由函数先走同步快路径，不 yield；
-    ///    终局事件被缓冲进 overflow 后无人冲刷 → consume 永不返回 → join 挂起。
-    ///    修复后（自由函数总走慢路径）应在超时内完成且收到 RunFinished。
-    ///
-    ///    驱动走**生产路径** [`run_single_turn`]（`begin_turn(1)` + `run_turn`）。
+    /// 9. M2 并发死锁回归：小容量（2）下 `run_turn` 与 `consume_events` 并发，事件数超容量；自由函数若走同步快路径则终局事件滞留 overflow，join 永不返回。
     #[tokio::test]
     async fn run_turn_and_consume_do_not_deadlock_at_small_capacity() {
         let model = MockModel::new("m");
@@ -5038,18 +4156,7 @@ mod tests {
         assert!(text.contains("ModelTextDelta"), "text = {text}");
     }
 
-    /// 9b. **多回合不死锁**：小容量（2）下 `run_print_mode` 连跑**两个**回合，
-    ///     两回合的事件都超过容量。
-    ///
-    /// 这是 `rx` 从按值改成 `&mut` 的**唯一理由** —— 第 9 号用例是单回合的，
-    /// 覆盖不到「第二个回合的 `join!` 还能不能拿到 `rx`」，也覆盖不到
-    /// 「第一回合的终局事件与第二回合的开场事件在同一条信道里串行消费」。
-    ///
-    /// 驱动走**生产路径** [`run_print_mode`]（不是手搭 `join!`）：只有走它才能
-    /// 同时钉住「`advance` 真的让循环进第二轮」与「第二轮的消费不挂死」。
-    ///
-    /// 模型替身按**调用序**应答：第 1 次写清单（一项 `pending`），第 2 次收尾正文。
-    /// ⇒ 首回合结束时有 open 项 ⇒ `decide` 判据 5 放行 ⇒ 第二个回合必然发生。
+    /// 9b. 多回合不死锁：小容量（2）下 `run_print_mode` 连跑两个回合，两者事件都超容量（这是 `rx` 必须为 `&mut` 的理由）。
     #[tokio::test]
     async fn print_mode_two_turns_do_not_deadlock_at_small_capacity() {
         let model = ScriptedModel::default();
@@ -5059,9 +4166,7 @@ mod tests {
         let todo_store = ys_tools_todo::TodoStore::open(None);
         let memory_store = ys_tools_memory::MemoryStore::open(&[]);
 
-        // 容量 2：单个回合的事件数（RoundStarted / ToolCall / ToolResult /
-        // ModelTextDelta / RoundFinished / RunFinished）远超它 ⇒ 两回合都必须
-        // 依赖「消费与跑回合并发」才不挂死。
+        // 容量 2：单个回合的事件数远超它 ⇒ 两回合都必须依赖「消费与跑回合并发」才不挂死。
         let (sink, mut rx) = ChannelSink::new(2, LifecyclePolicy::StopWhenConsumerGone);
         let stats_handle = sink.stats_handle();
         let mut agent = build_agent(
@@ -5075,11 +4180,9 @@ mod tests {
         let mut wiring = Wiring::ephemeral(Some(Box::new(model)), Box::new(sink));
 
         let mut observed_rounds = 0u32;
-        // 诊断日志钉在临时目录：`Config::from_env` 会按开发机的 `$HOME`
-        // 解出真实 `yushan.log`，不改就会把本用例的逐轮读数写进开发者日志。
+        // 诊断日志钉在临时目录：`Config::from_env` 会按开发机的 `$HOME` 解出真实 `yushan.log`。
         let log_dir = unique_tmp_dir("print_two_turns");
-        // `from_env` 会 `getenv` 凭证 key，须与并发改写 env 的测试串行。
-        // 追问开关默认**关** ⇒ 本用例的第二回合只可能来自清单判据。
+        // `from_env` 会 `getenv` 凭证 key，须与并发改写 env 的测试串行；追问开关默认关 ⇒ 第二回合只可能来自清单判据。
         let config = {
             let _guard = crate::test_env::env_lock();
             let mut c = config::Config::from_env().unwrap();
@@ -5117,33 +4220,22 @@ mod tests {
         // 返回的是**最后**一个回合的结果（退出码反映最终收场）。
         assert_eq!(result.stop_reason, StopReason::Completed);
 
-        // 两个回合确实都跑了：主模型共 4 次调用 = **两回合 × 每回合 2 轮**
-        // （写清单 + 收尾正文）。只跑一回合会是 2 次 —— 这个差值就是「循环真的进了第二轮」的证据。
+        // 两个回合确实都跑了：主模型 4 次调用 = 两回合 × 每回合 2 轮（写清单 + 收尾正文）。
         assert_eq!(
             main_calls.load(Ordering::SeqCst),
             4,
             "首回合留 open 项 ⇒ 必须再跑一个追问回合（2 回合 × 2 轮）"
         );
-        // 首回合 1 轮已经写完清单（有 open 项 ⇒ 放行）；追问回合在第 1 轮里就把项标成
-        // completed ⇒ 清单清空 ⇒ 判据 `AllDone` 收场，也不再多跑一轮。故两回合合计 2 轮。
+        // 首回合写完清单即放行；追问回合第 1 轮就标 completed ⇒ 判据 `AllDone` 收场，故合计 2 轮。
         assert_eq!(observed_rounds, 2, "两回合各一轮");
-        // 两回合各有一轮 `RoundStarted` ⇒ `Envelope.turn` 必须区分它们。
-        // 这由 `run_print_mode` 的 `turn` 递增保证（每轮传给 `begin_turn`）。
+        // 两回合各有一轮 `RoundStarted` ⇒ `Envelope.turn` 必须能区分它们。
         assert!(
             !todo_store.has_open_items(),
             "第二回合应把清单核完（AllDone 收场，而不是撞上限）"
         );
     }
 
-    /// **`-p` / `--json` 不看 `used`**：追问回合计数再大也走清单判据。
-    ///
-    /// 两条入口的 `advance_after_turn` 都把 `goal` 传 `None` ⇒ 永不 `FinalReport`
-    /// （D-K：不给一次性模式设目标上限）。本用例从 `main.rs` 这一侧锁定它：
-    /// 同一个函数、同一个 `used = 999` 的 `AdvanceState`，结论只随**清单**变。
-    ///
-    /// 变异：在 [`advance_after_turn`] 里加 `if state.used >= N { return
-    /// Advance::Stop(..) }`（或把 `used` 当上限传给 `advance`）⇒ 第一段从
-    /// `Push` 变成 `Stop`，本用例变红。
+    /// `-p` / `--json` 不看 `used`：两条入口的 `advance_after_turn` 都把 `goal` 传 `None` ⇒ 永不 `FinalReport`，结论只随清单变。
     #[tokio::test]
     async fn print_mode_ignores_goal_budget() {
         let store = ys_tools_todo::TodoStore::open(None);
@@ -5159,16 +4251,14 @@ mod tests {
         store.apply(todo("pending")).unwrap();
         assert!(store.has_open_items(), "前置：清单有 open 项");
 
-        // 判据不需要模型，也不需要事件；`wiring` 只是函数签名的一部分。
-        // `rx` 绑在名字上（不是 `_`）⇒ 活到用例结束，sink 不会因消费者消失而失配。
+        // 判据不需要模型与事件，`wiring` 只是签名的一部分；`rx` 绑在名字上 ⇒ 活到用例结束，sink 不会因消费者消失而失配。
         let (sink, _rx) =
             ChannelSink::new(MIN_CHANNEL_CAPACITY, LifecyclePolicy::StopWhenConsumerGone);
         let mut wiring = Wiring::ephemeral(None, Box::new(sink));
         // 一个「已经跑了 999 个追问回合」的推进状态。
         let mut state = crate::turn_advance::AdvanceState::new();
         state.used = 999;
-        // 收场形态可续；追问开关关 + HEAD 未变 ⇒ `Stop`/`FinalReport` 只可能
-        // 来自目标预算，而目标面是 `None`。
+        // 收场形态可续；追问开关关 + HEAD 未变 ⇒ `Stop` / `FinalReport` 只可能来自目标预算，而目标面是 `None`。
         let outcome: Result<RunResult, LoopError> = Ok(RunResult {
             stop_reason: StopReason::Completed,
             usage: Usage::default(),
@@ -5193,8 +4283,7 @@ mod tests {
             "`used = 999` 不得止住 `-p`：有 open 项就继续推，实际 {step:?}"
         );
 
-        // 清单清空 ⇒ 同一条路径改成按清单收场（`AllDone`，不是 `FinalReport`）：
-        // `used` 再大也只影响诊断读数。
+        // 清单清空 ⇒ 同一条路径改按清单收场（`AllDone`，不是 `FinalReport`）：`used` 再大只影响诊断读数。
         store.apply(todo("completed")).unwrap();
         assert!(!store.has_open_items(), "前置：清单已清空");
         let step = advance_after_turn(
@@ -5233,12 +4322,7 @@ mod tests {
         );
     }
 
-    /// worker 线程数：默认取 `min(核数, 上限)`，env 可覆盖但被 clamp 到 `[1, 上限]`。
-    ///
-    /// 变异：去掉 `.clamp(1, MAX_WORKER_THREADS)` ⇒ 「放大请求」与「0」两段变红。
-    ///
-    /// **为什么这是必测项**：worker 数是**内存账**（每线程一份栈 + 一份 arena），
-    /// 写错的后果是「32 核机器默默多花 1 MB 且无人发现」—— 没有任何行为会报错。
+    /// worker 线程数：默认 `min(核数, 上限)`，env 可覆盖但被 clamp 到 `[1, 上限]`；写错不会报错，只是默默多花内存（每线程一份栈 + 一份 arena）。
     #[test]
     fn worker_threads_defaults_to_available_and_clamps_override() {
         let _guard = crate::test_env::env_lock();
@@ -5266,19 +4350,7 @@ mod tests {
         assert_eq!(worker_threads(), available.min(MAX_WORKER_THREADS));
     }
 
-    /// 12. **-p 按序拼接（整回合缓冲后一次写出）**：多个 `ModelTextDelta` 必须**按序**拼接到
-    ///     写出目标；非文本事件（`UserMessage` / `ToolCall`）不产出；终局事件（`RunFinished`）
-    ///     触发写出并**正常返回**（不依赖 sender drop）。拼接结果恰为 `"Hello world"` ——
-    ///     锁定「无丢字、无重复、无多余换行」。
-    ///
-    ///     **缓冲语义单独锁定**：正文只在 `RunFinished` 时写出一次（`write_calls == 1`）。
-    ///     逐 delta 直写会让被作废的尝试（`ModelStreamDiscarded` 后重发）在屏上留下两份；
-    ///     **变异**：改回「每个 delta 写一次」⇒ 本断言变红。
-    ///
-    ///     说明：模型适配器已接通流式（`stream: true`），生产中一次响应会发多个
-    ///     delta，本路径即为其真实消费路径；本测试**手工投递多个 delta** 锁定顺序。
-    ///     消费走**生产路径** `consume_print_events`（内部即 `consume_events` + [`PrintBuffer`]），
-    ///     未重写逻辑。
+    /// 12. `-p` 按序拼接：多个 delta 按序拼成 `"Hello world"`，正文只在 `RunFinished` 时写出一次（`write_calls == 1`），终局即返回不等 sender drop。
     #[tokio::test]
     async fn print_mode_writes_deltas_in_order() {
         let (tx, mut rx) = mpsc::channel(8);
@@ -5332,12 +4404,7 @@ mod tests {
         drop(tx);
     }
 
-    /// 信道**提前关闭**（未发终局事件）不得静默丢弃已生成的正文，也不得报成功。
-    ///
-    /// 整回合缓冲把写盘时机推到了 `RunFinished` —— 一旦上游 sender 先消失，那段正文就
-    /// 再没机会写出。此时底线是「写出已累计的部分 + 报错」，而不是空 stdout 且退出码为 0。
-    ///
-    /// **变异**：恢复「信道关闭即 `Ok`」⇒ 本用例的 `is_err` 与正文断言全变红。
+    /// 信道提前关闭（未发终局事件）不得静默丢弃已生成正文，也不得报成功：写出已累计部分 + 报错。
     #[tokio::test]
     async fn print_mode_reports_truncated_stream_and_still_writes_text() {
         let (tx, mut rx) = mpsc::channel(8);
@@ -5366,16 +4433,7 @@ mod tests {
         );
     }
 
-    /// `-p` 的「作废后重放」：本轮流式增量作废时，已累计的正文必须丢掉，只写重放后的那一份。
-    ///
-    /// 两条序列各自钉一个出口：
-    ///  1. `[delta("工"), delta("作"), RunFailed]` ⇒ 零输出且 `printed_any == false`
-    ///     （失败回合的正文不得外泄，调用方也不会多补一个换行）；
-    ///  2. `[delta("工"), ModelStreamDiscarded, delta("完成"), RunFinished]` ⇒ 恰好 `"完成"`
-    ///     （作废前的那半句不得残留在输出里）。
-    ///
-    /// **变异**：`RunFailed` 也写出缓冲 ⇒ 第 1 条变红；不清缓冲 ⇒ 第 2 条得到 `"工完成"`
-    /// （屏上就是两份）；把 `printed_any` 改成「收到过 delta 即为真」⇒ 第 1 条变红。
+    /// `-p` 的「作废后重放」：`RunFailed` ⇒ 零输出且 `printed_any == false`；`ModelStreamDiscarded` 之后的重放 ⇒ 只留重放那一份。
     #[tokio::test]
     async fn print_mode_drops_discarded_attempt_and_keeps_failed_turn_silent() {
         // ① 失败回合：缓冲里的半句话不写。
@@ -5429,12 +4487,7 @@ mod tests {
         );
     }
 
-    /// 一次性入口的**回合边界记忆注入**：索引非空 ⇒ 推一条 `Role::Harness` 消息；
-    /// 历史里已有同一份块 ⇒ 不再推第二份。
-    ///
-    /// 这是 `-p` / `--json` 与 TUI 共用判据的那个薄包装 —— 三个入口看得到同一份上下文。
-    ///
-    /// 变异：把 `should_inject` 删掉（无条件 push）⇒ 第二次调用后历史里两份块 ⇒ 红。
+    /// 一次性入口的回合边界记忆注入：判据与 TUI 共用，同一份块不推第二次。
     #[tokio::test]
     async fn inject_memory_if_needed_appends_once_and_is_idempotent() {
         let (sink, _rx) = ChannelSink::new(8, LifecyclePolicy::StopWhenConsumerGone);
@@ -5468,10 +4521,7 @@ mod tests {
         assert_eq!(wiring.session_messages().len(), 1, "不得堆叠第二份块");
     }
 
-    /// 13. **一次性模式的回合号**：`-p`/`--json` 走 [`run_single_turn`]
-    ///     （`begin_turn(1)` + `run_turn`），信道上所有 `Envelope.turn` 从 **1** 起。
-    ///
-    ///     `Inbox`/`Agent::run` 已删：不再有逐回合递增，一次运行恒为 turn 1。
+    /// 13. 一次性模式的回合号：`-p` / `--json` 走 [`run_single_turn`]（`begin_turn(1)`），所有 `Envelope.turn` 从 1 起。
     #[tokio::test]
     async fn run_single_turn_sets_turn_from_one() {
         let model = MockModel::new("m");
@@ -5530,11 +4580,7 @@ mod tests {
         );
     }
 
-    /// 测试模型：每次 `complete` 先停留 [`SlowToolCallModel::DELAY`]，再返回一个
-    /// **不存在**的 tool call。
-    ///
-    /// 停留让 wall-clock 计时器得以在回合**进行中**到点；返回 tool call（而非纯文本）
-    /// 让回合跨过一个轮边界，`BasicLoop` 的 abort 探针得以命中计时器 push 的 `Abort`。
+    /// 测试模型：先停留 [`SlowToolCallModel::DELAY`] 让预算计时器在回合进行中到点，再返回一个不存在的 tool call 让回合跨轮（abort 探针才能命中 `Abort`）。
     struct SlowToolCallModel;
 
     impl SlowToolCallModel {
@@ -5573,20 +4619,7 @@ mod tests {
         }
     }
 
-    /// 13b. **一次性模式的 wall-clock 预算**（`-p` / `--json` 的兜底）：预算到点 ⇒
-    ///      回合以 `Cancelled` 收场。
-    ///
-    /// 预算时长来自 `config.json` 的 `max_turn_duration_secs`（经 `load_user_config`
-    /// 加载）。先钉住「取到的正是写入的 `1s`」——与配置值绑定，**不是**写死的常量；
-    /// 再断言回合终局。变异：把 `config.max_turn_duration()` 换成写死的 48h 默认值 ⇒
-    /// 计时器不会在用例内到点，回合跑满 `max_rounds` 以 `MaxRounds` 收场 ⇒ 本用例变红。
-    ///
-    /// `max_rounds = 2` 给「无计时器」的情形一个**有界**收场（`MaxRounds`），使误删
-    /// 计时器表现为干净的断言失败，而非无限挂起。
-    ///
-    /// **说明**：到点的说明行走 **stderr**（stdout 承载模型增量 / JSON 流，必须干净），
-    /// 进程内无法可靠捕获 ⇒ 说明行的存在性留给进程级 T10 用例；本用例只钉住用户可观察
-    /// 的终局 `Cancelled`。
+    /// 13b. 一次性模式的 wall-clock 预算：预算时长取自 `config.json` 的 `max_turn_duration_secs`（不得写死），到点则以 `Cancelled` 收场；说明行走 stderr 不在本用例范围。
     #[tokio::test]
     async fn budget_exhaustion_cancels_single_turn() {
         // `Config::from_env` 会 `getenv` 凭证 key，须与并发改写 env 的测试串行。
@@ -5656,12 +4689,7 @@ mod tests {
         );
     }
 
-    /// 13c. **退出码三档**（`-p` / `--json` 的退出契约，ADR-001 决策 3）。
-    ///
-    /// 钉住退出码**判定**：`Cancelled` / `NoOutput` ⇒ `75`（可重试）、`Failed` ⇒ `1`
-    /// （不可重试）、其余 ⇒ `0`。进程退出原语本身只能在进程级验证，但「按什么退出」
-    /// 由 [`single_turn_exit_code`] 决定，故此处直接覆盖：变异「`Cancelled` 与 `Failed`
-    /// 同码」会让第一条断言变红。
+    /// 13c. 退出码三档（ADR-001 决策 3）：`Cancelled` / `NoOutput` ⇒ `75`（可重试），`Failed` ⇒ `1`（不可重试），其余 ⇒ `0`。
     #[test]
     fn single_turn_exit_code_has_three_tiers() {
         let cancelled = RunResult {
@@ -5708,14 +4736,12 @@ mod tests {
             "正常完成路径退出码不变（回归护栏）"
         );
         // 空产出没有可交差的输出 ⇒ 与中断同档（重试可能拿到输出）。
-        // 变异：把 `StopReason::NoOutput` 从 75 档摘掉 ⇒ 本断言变红。
         assert_eq!(
             single_turn_exit_code(&no_output),
             75,
             "空产出（NoOutput）应报可重试档 75"
         );
-        // 故障不可重试，必须与 75 区分。
-        // 变异：把 `StopReason::Failed` 并进 75 档 ⇒ 本断言变红。
+        // 故障不可重试，必须与 75 区分（调用方靠这个差别决定重试还是报警）。
         assert_eq!(
             single_turn_exit_code(&failed),
             1,
@@ -5723,11 +4749,7 @@ mod tests {
         );
     }
 
-    /// 13d. **`--json` 首行是会话记录**（ADR-001 决策 1）：`ensure_configured` 之后
-    /// 先于任何 `Envelope` 写一行 `{"type":"session","id":…}`，id 非空且取文件名 stem。
-    ///
-    /// 变异：把输出挪到 `ensure_configured` 之前 ⇒ 无配置早退那条用例变红；
-    /// 把 `emit_session_line` 挪进共用的 `consume_events` ⇒ `-p` 污染用例变红。
+    /// 13d. `--json` 首行是会话记录：`ensure_configured` 之后、先于任何 `Envelope` 写一行 `{"type":"session","id":…}`，id 取文件 stem。
     #[test]
     fn session_record_prints_id_from_file_stem() {
         let line = session_record(Some(Path::new("/tmp/sessions/2026-11-10-abc.jsonl")))
@@ -5747,19 +4769,7 @@ mod tests {
         );
     }
 
-    /// 14. **`sessions_dir` 回归（S11b）**：无 `HOME` / `USERPROFILE` 且
-    ///     `YUSHAN_SESSIONS_DIR` 未设时，降级路径**必须是绝对路径**。
-    ///
-    ///     改前的 bug：回退到 `PathBuf::from(".yushan/sessions")` —— **相对路径**，
-    ///     会解析到 CWD，而 coding agent 的 CWD **就是用户仓库** → 会话文件落进
-    ///     用户的 git 工作区（`.gitignore` 有 `tmp/` 时连 `git status` 都看不见）。
-    ///
-    ///     ⚠️ 必须同时摘掉 `HOME` **与** `USERPROFILE`：任一个存在都会走主目录档，
-    ///     那档本身就含 `.yushan/sessions`（但那是**绝对**路径，是合法结果），
-    ///     从而让本用例的「不含相对形态」断言失去意义。
-    ///
-    ///     变异：把回退改回 `PathBuf::from(".yushan/sessions")` → 本用例变红
-    ///     （`is_absolute()` 与「不含 `.yushan/sessions`」两条同时失败）。
+    /// 14. `sessions_dir` 回归（S11b）：无 `HOME` / `USERPROFILE` 且 `YUSHAN_SESSIONS_DIR` 未设时，降级路径必须是**绝对**路径（相对路径会解析到用户仓库）。
     #[test]
     fn sessions_dir_fallback_is_absolute_when_home_missing() {
         let _guard = env_lock();
@@ -5788,8 +4798,7 @@ mod tests {
             dir.display()
         );
 
-        // 主目录存在时仍走主目录档（绝对路径）——确认改动没有把正常路径也换掉。
-        // SAFETY: 同上，仍持锁。
+        // 主目录存在时仍走主目录档（绝对路径）——确认改动没有把正常路径也换掉（SAFETY: 同上，仍持锁）。
         unsafe {
             std::env::set_var("HOME", "/tmp/yushan-home-probe");
         }
@@ -5801,18 +4810,7 @@ mod tests {
         );
     }
 
-    /// 15. **`sweep_fetched` 的档位 guard**：只清 `Primary`，`Override` 档**只写不删**。
-    ///
-    ///     两个临时目录扮演两档，各放一个**超龄且命名形状正确**的文件：
-    ///     - `Override` → 文件**必须仍在**（用户点名的目录，清理即越界）；
-    ///     - `Primary`  → 文件**必须被删**。
-    ///
-    ///     第二条是第一条的**对照**：它证明这个探针**能**删（命名形状、mtime、
-    ///     目录参数都对得上），否则「Override 文件仍在」可能只是因为**什么都没删**，
-    ///     变成一条恒真的空断言。
-    ///
-    ///     变异：删掉 `sweep_fetched` 里 `if !fetched.is_cleanable() { return; }`
-    ///     这段 guard → `Override` 文件被删 → 本用例第一条断言变红。
+    /// 15. `sweep_fetched` 的档位 guard：只清 `Primary`，`Override` 档只写不删；「Primary 确实被删」是对照，否则前者可能只是什么都没删。
     #[test]
     fn sweep_fetched_only_cleans_primary_tier() {
         let name_src = "https://example.com/aged-article";
@@ -5843,15 +4841,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&primary_dir);
     }
 
-    /// 15b. **「未超龄」不删**：同一 `Primary` 档、同一命名形状，mtime = 现在 +
-    ///      `max_age` = 7 天 → 文件必须**仍在**。
-    ///
-    ///      这是 15 的**阈值对照**：15 只证明「超龄会被删」，若实现把阈值判据写反
-    ///      （`mtime >= cutoff` 写成恒真/恒假的另一侧），15 仍可能绿。本用例把
-    ///      `mtime > cutoff` 这一侧钉住。
-    ///
-    ///      变异：`store.rs::sweep` 的 `if mtime >= cutoff { continue; }` 改成
-    ///      `if mtime <= cutoff { continue; }` → 本用例变红（刚写的文件被删）。
+    /// 15b. 「未超龄」不删：与 15 形成阈值对照，把 `mtime > cutoff` 这一侧钉住（只测 15 时阈值写反仍可能绿）。
     #[test]
     fn sweep_fetched_keeps_recent_files() {
         let primary_dir = unique_tmp_dir("recent");
@@ -5875,14 +4865,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&primary_dir);
     }
 
-    /// 16. **`build_agent` 必须把 `limits` 真的挂到 agent 上**（U6b 根因回归）。
-    ///
-    ///     改前 `build_agent` 从不调 `.limits()` ⇒ `AgentBuilder` 落回
-    ///     `RunLimits::default()` ⇒ `context_window` 恒为 128_000 —— 这就是
-    ///     「1M 模型在 11 万 token 就被压缩」的根因（压缩阈值按错误的窗口算）。
-    ///
-    ///     变异：删掉 `build_agent` 里的 `.limits(limits)` → 断言变红
-    ///     （`262_144 != 1_000_000`）。
+    /// 16. `build_agent` 必须把 `limits` 真的挂到 agent 上：漏挂则落回 `RunLimits::default()`，`context_window` 恒为默认值（那就是「1M 模型被提前压缩」的根因）。
     #[test]
     fn build_agent_applies_context_window_from_limits() {
         let mut limits = ys_component::RunLimits::default();
@@ -5905,26 +4888,10 @@ mod tests {
         );
     }
 
-    /// **`resolve_limits` 必须真的从 `Config` 取值**（U6b 装配回归）。
-    ///
-    /// [`build_agent_applies_context_window_from_limits`] 钉住的是「**传入的 limits**
-    /// 会生效」；但「**从 config 取出来再传进去**」那一步原先在 `main()` 里，
-    /// 测试够不着 —— 若有人把它误写成 `RunLimits::default()`，那条测试照样全绿，
-    /// 而本刀修的 bug（1M 模型按 128k 压缩）会**悄悄复活**。本用例直接调
-    /// [`resolve_limits`]，把装配这一步钉住。
-    ///
-    /// 断言**刻意选与默认值不同的数**：窗口 `262_144 ≠ 1_000_000`、触发比例
-    /// `0.5 ≠ 0.85`（`CompactPolicy::default`）。若取默认值，两个值都能区分开，
-    /// 断言不会恒真。
-    ///
-    /// 变异：把 `resolve_limits` 改成直接 `return RunLimits::default()` →
-    /// 本用例变红（`context_window` 落回 1_000_000、`trigger_ratio` 落回 0.85）。
+    /// `resolve_limits` 必须真的从 `Config` 取值（装配这一步若写成 `RunLimits::default()`，`build_agent` 侧用例照样全绿），断言的数刻意与默认值不同以免恒真。
     #[test]
     fn resolve_limits_reads_window_and_policy_from_config() {
-        // `Config::from_env` 会 `getenv` 四个凭证 key，而 `config.rs` 的用例正在
-        // `env_lock` 下对这些 key 做 `set_var` / `remove_var` —— 二者跨线程并发即
-        // 数据竞争（`set_var` 在 edition 2024 因此是 `unsafe`）。**只读也要持锁**，
-        // 把本用例与那些改写串行化。
+        // `Config::from_env` 会 `getenv` 四个凭证 key，而别的用例正在 `env_lock` 下改写它们 ⇒ 只读也要持锁串行化。
         let _guard = crate::test_env::env_lock();
 
         let dir = unique_tmp_dir("resolve_limits");
@@ -5939,8 +4906,7 @@ mod tests {
         )
         .unwrap();
 
-        // `model` 随即被覆盖，环境里的 `YUSHAN_MODEL` 影响不到本用例的断言；
-        // 但 `from_env` 的 `getenv` 仍须与改写的测试串行（见函数开头的锁）。
+        // `model` 随即被覆盖，环境里的 `YUSHAN_MODEL` 影响不到断言；但 `getenv` 仍须与改写该 key 的测试串行。
         let mut config = config::Config::from_env().unwrap();
         config.model = "resolve-limits-model".into();
         config.load_user_config(&path);
@@ -5981,8 +4947,7 @@ mod tests {
             "resolve_limits 必须逐值取自 config.max_rounds()"
         );
 
-        // 缺省回落：`config.json` 未给 `max_rounds` ⇒ `u32::MAX`（= 不设）。
-        // 断言取与库默认（10）不同的值，避免「恰好等于保守默认」的恒真。
+        // 缺省回落 `u32::MAX`（= 不设）；断言取值与库默认（10）不同，避免恒真。
         let dir_default = unique_tmp_dir("resolve_limits_default");
         let path_default = dir_default.join("config.json");
         std::fs::write(
@@ -6023,8 +4988,6 @@ mod tests {
     }
 
     /// `stream_interrupt_retries` 可被 `config.json` 覆盖（`0` = 关闭）。
-    ///
-    /// 变异：把 `resolve_limits` 里的赋值删掉 / 写死成 `0` ⇒ 本用例变红。
     #[test]
     fn resolve_limits_reads_stream_interrupt_retries_from_config() {
         let _guard = crate::test_env::env_lock();
@@ -6048,14 +5011,7 @@ mod tests {
         }
     }
 
-    /// 主轮思考开关只认 `YUSHAN_MAIN_THINKING=off`，其余一律 `None`（不干预）。
-    ///
-    /// **默认 `None` 是承重默认**：没设 env 时主轮仍随 provider 默认思考，
-    /// 既有消费者的行为逐字节不变。`on` 刻意**不是**一个有效值 —— provider 默认即开，
-    /// 主动表达「开」只会给不认识该字段的端点添风险。
-    ///
-    /// 变异：把 `Ok("off") => Some(true)` 改成 `_ => Some(true)` ⇒ 第二条变红；
-    /// 把默认改成 `Some(false)` ⇒ 第一条变红。
+    /// 主轮思考开关只认 `YUSHAN_MAIN_THINKING=off`，其余（含 `on`）一律 `None`；默认不干预是承重默认，未设 env 时行为逐字节不变。
     #[test]
     fn resolve_limits_reads_main_thinking_env() {
         let _guard = crate::test_env::env_lock();
@@ -6064,8 +5020,7 @@ mod tests {
         let mut config = config::Config::from_env().unwrap();
         config.model = "any-model".into();
 
-        // 未设 ⇒ 不干预。
-        // SAFETY: 持有 env_lock，独占该 key。
+        // 未设 ⇒ 不干预（SAFETY: 持有 env_lock，独占该 key）。
         unsafe { std::env::remove_var(config::MAIN_THINKING_ENV) };
         assert_eq!(
             resolve_limits(&config).main_disable_thinking,
@@ -6073,8 +5028,7 @@ mod tests {
             "未设 env 时必须是 None（既有行为逐字节不变）"
         );
 
-        // `off` ⇒ 要求关闭。
-        // SAFETY: 同上。
+        // `off` ⇒ 要求关闭（SAFETY: 同上）。
         unsafe { std::env::set_var(config::MAIN_THINKING_ENV, "off") };
         assert_eq!(
             resolve_limits(&config).main_disable_thinking,
@@ -6094,13 +5048,7 @@ mod tests {
         }
     }
 
-    /// **N16**：`resolve_limits` 把回合级工具结果预算设为**有效窗口**的 1/4。
-    ///
-    /// 声明 262144 被默认 cap 200000 封顶 ⇒ 预算 50000（而非声明值的 65536）。
-    /// 断言选与默认值不同的窗口，且预算非零（`0` 会关闭闸门）。
-    ///
-    /// 变异：把 `limits.max_turn_tool_result_tokens = config.effective_context_window() / 4;`
-    /// 这行删掉 ⇒ 落回默认 `0` ⇒ 变红；改回声明窗口 ⇒ 65536 ⇒ 变红；把 `/ 4` 改成别的比例 ⇒ 变红。
+    /// N16：`resolve_limits` 把回合级工具结果预算设为有效窗口的 1/4（声明 262144 被 cap 200000 封顶 ⇒ 50000），派生值是必需的默认值。
     #[test]
     fn resolve_limits_sets_turn_budget_from_window() {
         let _guard = crate::test_env::env_lock();
@@ -6129,11 +5077,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A4 / A6 的应用默认值必须从 config 接进 `RunLimits`：缺省 12 / 60；
-    /// 配置显式 `0` 时保持 0（关闭）。
-    ///
-    /// 变异：删掉 `resolve_limits` 里的两行赋值 ⇒ 落回库面默认 0 ⇒ 默认段变红；
-    /// 把 config 的 0 覆盖成默认值 ⇒ 第二段变红。
+    /// A4 / A6 的应用默认值必须从 config 接进 `RunLimits`：缺省 12 / 60，配置显式 `0` 时保持 0（关闭）。
     #[test]
     fn resolve_limits_sets_reminder_thresholds_from_config() {
         let _guard = crate::test_env::env_lock();
@@ -6172,9 +5116,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// D5：`run_start` 并列记录**声明窗口**与**有效窗口**，原字段名保持声明值。
-    ///
-    /// 变异：把 `context_window` 改成 effective（或删掉 `_effective`）⇒ 本条变红。
+    /// D5：`run_start` 并列记录声明窗口与有效窗口，原字段名保持声明值。
     #[test]
     fn run_start_records_declared_and_effective_context_window() {
         let _guard = crate::test_env::env_lock();
@@ -6194,10 +5136,7 @@ mod tests {
         );
     }
 
-    /// `-p` / `--json` 的读数行由消费者侧汇总，但**不出现**在任何输出通道上：
-    /// stdout 承载结果、stderr 只在异常时说话，读数只落 debug。
-    ///
-    /// 变异：把读数行也写进 `w` ⇒ stdout 断言变红；`turn` 不取自入参 ⇒ 首段变红。
+    /// `-p` / `--json` 的读数行由消费者侧汇总但不出现于任何输出通道（stdout 承载结果、stderr 只在异常时说话），只落 debug。
     #[tokio::test]
     async fn consume_events_returns_run_reading_and_keeps_stdout_clean() {
         let (tx, mut rx) = mpsc::channel(8);
@@ -6224,14 +5163,7 @@ mod tests {
         );
     }
 
-    /// 回合失败时 stderr **不写读数行**：一次性模式的调用方要的是结果与错误，
-    /// 不是运行读数；读数只落 debug（`run_reading`）。
-    ///
-    /// 本用例驱动真实失败回合（`MockModel::push_error` ⇒ `RunFailed` +
-    /// `run_single_turn` 返回 `Err`），再以 `Vec<u8>` 代 stderr 断言：stderr 为空、
-    /// 暴露的是回合错误（调用方据此非零退出）。
-    ///
-    /// 变异：把读数行写回 stderr ⇒ stderr 断言变红。
+    /// 回合失败时 stderr 不写读数行（调用方要的是结果与错误）；本用例断言 stderr 为空且暴露回合错误。
     #[tokio::test]
     async fn failed_turn_writes_no_reading_line_to_stderr() {
         let model = MockModel::new("m");
@@ -6298,10 +5230,7 @@ mod tests {
         );
     }
 
-    /// 收尾的错误优先级与「消费异常要留一条」：
-    /// 回合与消费都失败 ⇒ 暴露回合错误，但消费异常仍先落一行 stderr。
-    ///
-    /// 变异：把消费异常那一行移到 `result?` 之后 ⇒ stderr 变空、断言变红。
+    /// 收尾的错误优先级：回合与消费都失败 ⇒ 暴露回合错误，但消费异常仍先落一行 stderr。
     #[test]
     fn finish_after_reading_reports_consume_breakage_and_prefers_turn_error() {
         let mut stderr: Vec<u8> = Vec::new();
@@ -6329,8 +5258,6 @@ mod tests {
     }
 
     /// 回合成功且消费成功 ⇒ stderr 完全干净（正常路径零噪音）。
-    ///
-    /// 变异：无条件写一行 ⇒ 断言变红。
     #[test]
     fn finish_after_reading_stays_silent_on_success() {
         let ok_run = RunResult {
@@ -6353,8 +5280,6 @@ mod tests {
     }
 
     /// debug 开启时 `run_reading` 必须落一条记录（`ev` 是开放的 `&'static str`）。
-    ///
-    /// 变异：`record_run_reading` 改用别的 `ev`（或不写）⇒ 本条变红。
     #[test]
     fn run_reading_debug_record_is_written_when_debug_enabled() {
         let dir = unique_tmp_dir("run_reading");
@@ -6391,10 +5316,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 生产 `run_reading` 记录必须**同时**带 `line` 与结构化数字字段 ——
-    /// bench 的 N16 门禁直接读 `tpr_x100` / `input_med`，只写 `line` 会让它恒读假 0。
-    ///
-    /// 变异：`record_run_reading` 只写 `line` ⇒ 两个数字字段断言变红。
+    /// 生产 `run_reading` 记录必须同时带 `line` 与结构化数字字段：bench 的 N16 门禁直接读 `tpr_x100` / `input_med`。
     #[test]
     fn run_reading_debug_record_carries_structured_fields() {
         let dir = unique_tmp_dir("run_reading_fields");
@@ -6472,15 +5394,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 推理强度只发给声明支持的 provider；配置存在也不能盲发给未知端点。
-    ///
-    /// 声明支持也不等于每个模型都发：GLM 要求 id 能解析出代际（fail-closed），且可用档位
-    /// 随代际收缩（`glm-5.3` 只收 `low|high|max`，`glm-5.2` 自行映射，`< (5,2)` 原样透传）。
-    /// 故这里同时钉住**能力位**与**模型级方言**两条门。
-    ///
-    /// 变异：去掉 compat 守卫 ⇒ `standard` 断言从 `None` 变成 `Some("high")`；
-    /// 把 `Glm` 方言误用到所有 provider ⇒ `opencode_go` 的 `xhigh` 锚点变成 `max`；
-    /// 把 `< (5,2)` 分支的 `off` 映射去掉 ⇒ `glm-5` 的 `off` 锚点变成 `Some("off")`。
+    /// 推理强度只发给声明支持的 provider，且模型级方言还要求 id 能解析出代际（fail-closed）；能力位通过不等于每个模型都发。
     #[test]
     fn reasoning_effort_is_gated_by_provider_compat() {
         use ys_model_openai_compat::compat::ProviderCompat;
@@ -6538,12 +5452,7 @@ mod tests {
         }
     }
 
-    /// `run_start` 的 `gen_ai.request.reasoning_effort` 记录的是 **wire 值**：
-    /// 模型级门控与方言折叠**之后**的结果，而不是原始配置值。
-    ///
-    /// 变异：把这段改回只看 provider 能力位（`supports_reasoning_effort`）⇒
-    /// `glm-5.3` 从 `max` 变成 `xhigh`（折叠丢了）；把模型级门控改成只看代际 `≥ (5,2)`
-    /// ⇒ 无法解析 id 那条从 `null` 变成 `xhigh`（把不发的东西报成发了），两条断言均变红。
+    /// `run_start` 的 `gen_ai.request.reasoning_effort` 记录的是 wire 值（模型级门控与方言折叠之后），不是原始配置值。
     #[test]
     fn run_start_records_wire_reasoning_effort() {
         let _guard = env_lock();
@@ -6597,21 +5506,7 @@ mod tests {
         );
     }
 
-    /// **两组默认常数不许漂移**（跨 crate 守卫）。
-    ///
-    /// 适配器侧 `RetryConfig::default()` / `TimeoutConfig::default()` 与 app 侧
-    /// [`config::ModelRetryConfig::default`] / [`config::ModelTimeoutConfig::default`]
-    /// 是同一组常数各写一份，本用例逐字段钉住相等。
-    ///
-    /// **两侧语义不对称**：生产路径的 model factory（本文件）**总是**显式调用
-    /// `.with_retry(cfg.model_retry())` / `.with_timeouts(cfg.model_timeout())`，
-    /// 故生效的是 **app 侧常量** —— 改 app 侧默认值有生产后果；改适配器侧的
-    /// `RetryConfig::default()` / `TimeoutConfig::default()` 在生产行为上**惰性**
-    /// （它们不在任何生产路径上），仅当将来撤掉显式注入、或出现别的直接消费者时
-    /// 才显现。本用例的价值是把两组常数锁在一起，堵住「谁才是真源」的漂移。
-    ///
-    /// 变异：把 app 侧任一默认值改掉（如 `ModelRetryConfig::max_attempts` 5 → 4）⇒
-    /// 本用例变红。
+    /// 两组默认常数不许漂移（跨 crate 守卫）：生产路径总是显式注入 app 侧配置 ⇒ 生效的是 app 侧常量，适配器侧默认值在生产上惰性。
     #[test]
     fn adapter_and_app_defaults_do_not_drift() {
         let app_retry = config::ModelRetryConfig::default();
@@ -6641,13 +5536,9 @@ mod tests {
         );
     }
 
-    // ───────────────────── skills 启动装配（T13） ─────────────────────
+    // skills 启动装配（T13）
 
-    /// **`fixed_prompt_tokens` 由 system prompt 与工具表派生**（设计 §选择理由 E）：
-    /// 必须 > 0（工具表的 JSON spec 本身就占 token），且随 prompt 增长。
-    ///
-    /// 变异：把它写死成 `RunLimits::default()` 的 0（= 本刀修的那个盲区复活）⇒
-    /// 第一条断言变红。
+    /// `fixed_prompt_tokens` 由 system prompt 与工具表派生（工具表的 JSON spec 本身就占 token）：必须 > 0 且随 prompt 增长。
     #[test]
     fn fixed_prompt_tokens_derives_from_prompt_and_tool_specs() {
         let specs = vec![ys_tool::ToolSpec::new(
@@ -6669,12 +5560,7 @@ mod tests {
         assert_eq!(fixed_prompt_tokens("abcdefgh", &[]), 2);
     }
 
-    /// **R5**：固定开销 ≥ 压缩触发点 ⇒ 必须有明确提示；差一个 token 就不提示。
-    ///
-    /// 两条对照（`fixed = trigger - 1` 与大窗口 + 9.6k 固定开销）是为了让「有提示」
-    /// 不成为恒真断言 —— 一个永远返回 `Some` 的实现过不了后两条。
-    ///
-    /// 变异：把判据写成 `<`（方向倒转）⇒ 第一条断言变红。
+    /// R5：固定开销 ≥ 压缩触发点 ⇒ 必须有提示，差一个 token 就不提示（两条对照防「永远返回 `Some`」过测）。
     #[test]
     fn fixed_cost_note_fires_when_trigger_point_is_out_of_reach() {
         let mut limits = ys_component::RunLimits::default();
@@ -6703,10 +5589,7 @@ mod tests {
         );
     }
 
-    /// 启动期提示**合并成一条、绝不互相覆盖**（照 `toolset::merge_hints` 的立场：
-    /// 五类来源彼此独立，丢任何一条用户就少了可操作信息）。
-    ///
-    /// 变异：把实现改成「后取者覆盖先取者」（只留一条）⇒ 各 `contains` 断言变红。
+    /// 启动期提示合并成一条、绝不互相覆盖（五类来源彼此独立，丢任何一条用户就少了可操作信息）。
     #[test]
     fn startup_hints_merge_all_sources() {
         let merged = startup_hints(
@@ -6761,9 +5644,7 @@ mod tests {
         );
     }
 
-    /// 目录失败提示**前置且不覆盖**既有启动期提示。
-    ///
-    /// 变异：把 [`prepend_hint`] 的拼接顺序反过来 ⇒ 第二条断言变红。
+    /// 目录失败提示前置且不覆盖既有启动期提示。
     #[test]
     fn with_catalog_hint_prepends_and_preserves_existing() {
         assert_eq!(
@@ -6802,11 +5683,7 @@ mod tests {
         );
     }
 
-    /// 退出提示行（[`session_exit_line`]）：会话文件已落盘 ⇒ `session: <id>`
-    /// （id = 文件 stem）；未落盘 / 无路径 ⇒ `None`。
-    ///
-    /// 变异：去掉 `is_file` 守卫 ⇒ 惰性新会话也会打出一个 `--resume` 找不到的 id，
-    /// 第一条与第三条断言变红。
+    /// 退出提示行：会话文件已落盘 ⇒ `session: <id>`（id = 文件 stem）；惰性新会话无文件 ⇒ `None`（否则打出 `--resume` 找不到的 id）。
     #[test]
     fn session_exit_line_requires_persisted_file() {
         let dir = unique_tmp_dir("session_exit_line");
@@ -6827,10 +5704,7 @@ mod tests {
         assert_eq!(exit_line_for(Some(&as_dir), true), None);
     }
 
-    /// **非面向人的终端不吐收尾提示**（[`exit_line_for`] 的 `human_facing = false`）：
-    /// 被程序调用时（管道 / 脚本）`-p` 的 stderr 必须全空，即便会话文件已落盘。
-    ///
-    /// 变异：把 `human_facing` 闸去掉（恒 `true`）⇒ 首条断言变红。
+    /// 非面向人的终端不吐收尾提示（`human_facing = false`）：管道 / 脚本调用下 `-p` 的 stderr 必须全空。
     #[test]
     fn exit_line_is_silent_when_stderr_is_not_human_facing() {
         let dir = unique_tmp_dir("exit_line_tty");
@@ -6849,10 +5723,7 @@ mod tests {
         );
     }
 
-    /// 自定义 prompt 提示：**两个条件同时成立**才出（有自定义 SYSTEM.md 且发现了 skill）。
-    ///
-    /// 变异：去掉 `skill_count == 0` 的守卫 ⇒ 第二条断言变红（没 skill 还提示 skill
-    /// 不可见，是纯粹的噪音）。
+    /// 自定义 prompt 提示：两个条件同时成立才出（有自定义 SYSTEM.md 且发现了 skill），否则是纯噪音。
     #[test]
     fn custom_prompt_note_requires_both_conditions() {
         let _guard = env_lock();
@@ -6887,10 +5758,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **`-p` / `--json` 的 task 也展开**（三模式行为一致）：命中已知 skill 时 task
-    /// 被重写成带正文的信封；普通 task **逐字节不变**。
-    ///
-    /// 变异：把 `expand_task` 改成恒等（忘了接）⇒ 第一条断言变红。
+    /// `-p` / `--json` 的 task 也展开（三模式行为一致）：命中已知 skill 时改写成带正文的信封，普通 task 逐字节不变。
     #[test]
     fn print_task_skill_invocation_is_expanded_like_the_tui_path() {
         let dir = unique_tmp_dir("expand_task");
@@ -6925,12 +5793,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `finalize_turn_meta`：首行为 meta、title 折叠空白取展开前原文、provider/model
-    /// 与 tokens 落盘、title 幂等；`workspace` 与 `cwd` 各存一份、互不覆盖。
-    ///
-    /// 变异：① 把 `if let Some(c) = cwd` 删掉 ⇒ `cwd` 从未落盘，首条断言变红；
-    /// ② 去掉 `meta.cwd.is_none()` 守卫（改成无条件赋值）⇒ 第二次传 `/tmp/ys-cwd/B`
-    /// 会把归属改写成 B，末条断言变红（会话会从 A 的 `/resume` 列表凭空漂到 B 的）。
+    /// `finalize_turn_meta`：title 折叠空白且取展开前原文、幂等；`workspace` 与 `cwd` 各存一份、互不覆盖，`cwd` 写一次就不再变。
     #[tokio::test]
     async fn finalize_turn_meta_writes_title_once_and_refreshes_stats() {
         let dir = unique_tmp_dir("finalize");
@@ -6981,10 +5844,7 @@ mod tests {
             "启动 cwd 应写进 meta（与 workspace 各存一份）"
         );
 
-        // 第二次：title 幂等，tokens / turns 刷新；workspace 传 `None`（共享工作区）
-        // **不写**，故已落盘的记录**不得被清空**（与 provider/model 同语义）。
-        // `cwd` 传**另一个目录**：这是方案 A 的核心 —— 归属目录写一次就不再变
-        // （在 B 目录 `--resume` 一个在 A 创建的会话，归属仍是 A）。
+        // 第二次：title 幂等、tokens / turns 刷新；`workspace` 传 `None` 不得清空已落盘值；`cwd` 传另一个目录也不改写归属。
         stats.record(&Usage {
             input_tokens: 1,
             output_tokens: 1,
@@ -7025,12 +5885,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `finalize_turn_meta`：`provider` / `model` **仅 `Some` 时写** —— 后一次调用的
-    /// `None` 不得清空前一次落盘的 provider / model（env 凭证路径下 D10 第 2 级恢复的
-    /// 前提），而 tokens / turns 照常刷新。
-    ///
-    /// 变异：把 `if let Some` 改回无条件赋值 ⇒ 末两条 provider / model 断言变红
-    /// （被清成 null，resume 再也恢复不出该会话的 model）。
+    /// `finalize_turn_meta`：`provider` / `model` 仅 `Some` 时写 —— 后一次调用的 `None` 不得清空已落盘值（否则 D10 第 2 级恢复永久失效），tokens / turns 照常刷新。
     #[tokio::test]
     async fn finalize_turn_meta_keeps_provider_model_when_none() {
         let dir = unique_tmp_dir("finalize_keep");
@@ -7061,8 +5916,7 @@ mod tests {
         assert_eq!(wiring.meta().unwrap().provider.as_deref(), Some("deepseek"));
         assert_eq!(wiring.meta().unwrap().model.as_deref(), Some("m1"));
 
-        // 第二次：provider / model 为 `None`（env 凭证路径下 `config.provider` 恒为
-        // `None`）—— 不得清空；tokens / turns 仍刷新。
+        // 第二次：provider / model 为 `None`（env 凭证路径下 `config.provider` 恒为 `None`）—— 不得清空；tokens / turns 仍刷新。
         stats.record(&Usage {
             input_tokens: 4,
             output_tokens: 1,
@@ -7099,11 +5953,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `finalize_turn_meta` 的 effort 三态：`Some(Some(..))` 写入、`Some(None)` 清除、
-    /// 外层 `None` 不改动既有值。
-    ///
-    /// 变异：把 `if let Some(e) = effort` 改成无条件 `meta.effort = effort.unwrap_or(None)`
-    /// ⇒ 第三条断言的「不写」部分变红（既有 High 被清成 None）。
+    /// `finalize_turn_meta` 的 effort 三态：`Some(Some(..))` 写入、`Some(None)` 清除、外层 `None` 不改动既有值。
     #[tokio::test]
     async fn finalize_turn_meta_effort_three_states() {
         let dir = unique_tmp_dir("finalize_effort");
@@ -7168,11 +6018,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 启动期档位恢复的三态：`meta = None` ⇒ 未设置；meta 未记录 ⇒ 未设置；
-    /// meta 记录 `Some(High)` ⇒ 恢复为 `Some(High)`。
-    ///
-    /// 变异：函数体改成恒 `None` ⇒ 第三条断言变红；恒用 `meta.effort.unwrap_or(High)`
-    /// ⇒ 前两条变红。
+    /// 启动期档位恢复的三态：`meta = None` 或未记录 ⇒ 未设置；记录了 `Some(High)` ⇒ 恢复（不得用 `unwrap_or` 兜底）。
     #[test]
     fn restore_effort_from_meta_three_states() {
         let mut cfg = {
@@ -7195,11 +6041,7 @@ mod tests {
         assert_eq!(cfg.effort, Some(EffortLevel::High), "应恢复记录的档位");
     }
 
-    /// `raw_and_expanded_task`（`-p` / `--json` 共用）：`expanded` 是带 `<skill …>`
-    /// 信封的正文，`raw` 必须**等于展开前原文**且不含 `<skill` —— 它是
-    /// [`finalize_turn_meta`] 的标题素材（C3），落盘标题里也不可能出现信封。
-    ///
-    /// 变异：把函数体里的 `raw` 改成 `expanded.clone()` ⇒ 第一条断言变红。
+    /// `raw_and_expanded_task`（`-p` / `--json` 共用）：`expanded` 是带 `<skill …>` 信封的正文，`raw` 必须等于展开前原文且不含信封（它是标题素材，C3）。
     #[test]
     fn raw_and_expanded_task_keeps_raw_free_of_skill_envelope() {
         let dir = unique_tmp_dir("raw_expand");
@@ -7229,12 +6071,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `persist_single_turn`（`-p`/`--json` 收尾路径）：落盘首行为 meta，title 取
-    /// **展开前**原文，model 来自接线器、tokens 来自 `RunResult.usage`。
-    ///
-    /// 变异：① 把 `run_print_mode` / `run_json_mode` 两处的 `Some(config.cwd.as_path())`
-    /// 改成 `None`（照 `effort` 那样按模式置空）⇒ `cwd` 断言变红；
-    /// ② 去掉 `meta.cwd.is_none()` 守卫 ⇒ 第二次以 C 收尾会把归属改写成 C，末条变红。
+    /// `persist_single_turn`（`-p` / `--json` 收尾）：落盘首行为 meta，title 取展开前原文，model 来自接线器、tokens 来自 `RunResult.usage`，`cwd` 写一次不再变。
     #[tokio::test]
     async fn persist_single_turn_writes_meta_with_title_model_tokens() {
         let dir = unique_tmp_dir("persist_single");
@@ -7290,8 +6127,7 @@ mod tests {
             "无工作区绑定时 cwd 不得被写成 workspace"
         );
 
-        // 第二次以**另一个目录**收尾（模拟在别的目录 `--resume` 同一会话）：
-        // 归属目录不得被改写 —— 与 TUI 路径的守卫同源。
+        // 第二次以另一个目录收尾（模拟在别的目录 `--resume` 同一会话）：归属目录不得被改写，与 TUI 路径同源。
         persist_single_turn(
             &mut wiring,
             "第二条原文",
@@ -7311,7 +6147,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ───────────── 运行期 `/resume`：模型解析纯函数 + 启动期顺序（T10 / N4） ─────────────
+    // 运行期 `/resume`：模型解析纯函数 + 启动期顺序（T10 / N4）
 
     /// 造一份**未配置**（无 env 凭证）的 `Config`，auth 落临时目录。
     fn unconfigured_config(tag: &str) -> (config::Config, PathBuf) {
@@ -7340,11 +6176,7 @@ mod tests {
         m
     }
 
-    /// **T10 —— 四档优先级链**：env 完整凭证 > meta（provider 须 `auth_for` 命中）
-    /// > state.json > 首个有凭证者；provider 无凭证时**降级而非失败**。
-    ///
-    /// 与 `apps/coding-agent/tests/session_cli.rs` 组 3 的五例同源（那里钉的是子进程
-    /// 实发的 `"model"`）—— 本函数是它们的**纯函数版**。
+    /// T10 —— 四档优先级链：env 完整凭证 > meta（provider 须 `auth_for` 命中）> state.json > 首个有凭证者；某档无凭证即降级而非失败。
     #[test]
     fn resolve_model_from_meta_follows_priority_chain() {
         let _guard = crate::test_env::env_lock();
@@ -7457,10 +6289,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **N4（I10）—— 启动期出站顺序**：`--resume` 的回放（`SessionResumed`）必须排在
-    /// 启动降级提示**之前** —— 反序会让回放触发的 UI 清屏把提示吃掉。
-    ///
-    /// 变异：把 `startup_outbound_sequence` 的两个 push 对调 ⇒ 本用例第一条断言变红。
+    /// N4（I10）—— 启动期出站顺序：`--resume` 的回放必须排在启动降级提示之前（反序会让回放触发的 UI 清屏把提示吃掉）。
     #[test]
     fn startup_outbound_sequence_puts_replay_before_hint() {
         let replay = Outbound::<CodingView>::SessionResumed {
@@ -7499,14 +6328,7 @@ mod tests {
         ));
     }
 
-    /// `resume_replay` 的**构造本身**（区别于 `startup_outbound_sequence` 只管顺序）：
-    /// 带 `--resume`（`resuming = true`）时**真的**从接线器已恢复的会话造出
-    /// `SessionResumed` —— `history` 非空、`thinking_visible` 取自目标 meta；不带时
-    /// 恒 `None`（不回放）。既有用例只喂**手工构造**的 replay，不证「带 `--resume`
-    /// 时 replay 真的会被构造出来」。
-    ///
-    /// 变异：删掉 `if !resuming { return None; }` ⇒ 第二条断言变红；把 `history` 改成
-    /// `Vec::new()` ⇒ 第一条的 `history.len()` 断言变红。
+    /// `resume_replay` 的构造本身（区别于只管顺序的 `startup_outbound_sequence`）：带 `--resume` 时才真的从已恢复会话造出 `SessionResumed`，不带时恒 `None`。
     #[tokio::test]
     async fn resume_replay_builds_session_resumed_only_when_resuming() {
         let dir = unique_tmp_dir("resume_replay");
@@ -7568,11 +6390,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **模型名没有内置默认值**：缺失时把目录第一条当起始模型 —— 并**同时**把目录
-    /// 并入缓存，于是窗口解析的 ② 级（厂商自己在目录里报的 `context_window`）立刻生效。
-    ///
-    /// 变异：取 `models.last()`、或只写 `config.model` 而不 `apply_model_cache`
-    /// ⇒ 下面两条断言分别变红。
+    /// 模型名没有内置默认值：缺失时取目录第一条当起始模型，并同时把目录并入缓存（窗口解析的目录级立刻生效）。
     #[test]
     fn adopt_first_catalog_model_takes_first_and_seeds_catalog() {
         let _guard = crate::test_env::env_lock();
@@ -7620,14 +6438,7 @@ mod tests {
         assert!(cfg.registry.models_for_base("https://x/v1").is_empty());
     }
 
-    /// 启动期目录拉取失败：**交互式降级**（返回启动期提示、不写模型名），
-    /// **一次性硬失败**（返回 `Err`）。
-    ///
-    /// 交互式降级是 `/login` / `/model` 唯一可达的前提 —— 若这里也 `Err`，提示里
-    /// 建议的修复路径就被启动失败本身堵死了。
-    ///
-    /// 变异：把 `catalog_failure` 的 interactive 分支也改成 `Err` ⇒ 第一条
-    /// `expect` 变红；把 else 分支改成 `Ok` ⇒ 第二条 `expect_err` 变红。
+    /// 启动期目录拉取失败：交互式降级（返回启动期提示、不写模型名），一次性硬失败 —— 交互式若也 `Err`，提示里建议的 `/login` 修复路径就被启动失败堵死了。
     #[test]
     fn startup_catalog_failure_degrades_only_in_interactive_mode() {
         let _guard = crate::test_env::env_lock();
@@ -7661,8 +6472,7 @@ mod tests {
         assert!(cfg.model.is_empty(), "失败路径同样不得写模型名");
     }
 
-    /// 目录成功 ⇒ 采用第一条并返回 `None`（无诊断）；空目录 ⇒ 与拉不到同规，
-    /// 交 [`catalog_failure`] 分流。
+    /// 目录成功 ⇒ 采用第一条并返回 `None`；空目录 ⇒ 与拉不到同规，交 [`catalog_failure`] 分流。
     #[test]
     fn startup_catalog_success_adopts_first_and_empty_catalog_degrades() {
         let _guard = crate::test_env::env_lock();
@@ -7698,14 +6508,7 @@ mod tests {
         assert!(cfg.model.is_empty());
     }
 
-    /// 生产 model factory：**空模型名 ⇒ `None`**。
-    ///
-    /// 「只存了凭证、没有模型名」是 `/login` 拉不到目录后的合法持久化状态；它必须
-    /// 表现为「未配置模型」（状态行 `(no model)`、发请求前被运行时拦下），而不是
-    /// 一个模型名为空串的实例 —— 那只会把 400 留到第一次对话。
-    ///
-    /// 变异：删掉 `build_configured_model` 开头的 `cfg.model.is_empty()` 守卫
-    /// ⇒ 第一条断言变红。
+    /// 生产 model factory：空模型名 ⇒ `None`（`/login` 拉不到目录后的合法持久化状态必须表现为「未配置模型」，而不是留一个空名实例把 400 推到第一次对话）。
     #[test]
     fn configured_model_requires_non_empty_model_name() {
         let _guard = crate::test_env::env_lock();
@@ -7726,18 +6529,10 @@ mod tests {
         );
     }
 
-    // ───────────────────────── debug 接线（Task 14）─────────────────────────
+    // debug 接线（Task 14）
 
-    /// T1（负向验收）：debug 关时消费路径**零 `debug-*.jsonl`**，且 `yushan.log`
-    /// 逐字节不变。
-    ///
-    /// 只喂「文本增量 + 终局事件」——没有 `RoundStarted`，故逐轮文本行也不会写
-    /// `yushan.log`；这样「逐字节不变」检验的正是 debug 开关，而不是日志内容。
-    ///
-    /// 变异：把 `open_enabled` 的开关判断删掉（总是建 sink）⇒ 目录出现
-    /// `debug-*.jsonl` ⇒ 第一条断言红。
-    // 整段持有 `env_lock` 是测试隔离的要求；`#[tokio::test]` 是 current-thread
-    // 运行时，guard 不会被跨线程发送（clippy 的通用提醒在此不适用）。
+    /// T1（负向验收）：debug 关时消费路径零 `debug-*.jsonl`，且 `yushan.log` 逐字节不变（只喂文本增量 + 终局事件，故检验的是开关而非日志内容）。
+    // 整段持有 `env_lock` 是测试隔离要求；`#[tokio::test]` 是 current-thread 运行时，guard 不会被跨线程发送。
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn debug_off_writes_no_file_and_leaves_existing_log_byte_identical() {
@@ -7787,14 +6582,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// T2：`--json` 下的 `RoundUsage` 是**加法**事件 —— 每个模型轮恰好多一行；
-    /// 删掉这些行后与不含 `RoundUsage` 的基线逐字节相同。
-    ///
-    /// 同时钉住 `RunFinished.usage` 的 `reasoning_tokens: None` **不出现**该键
-    /// （`skip_serializing_if` 的承重契约）。
-    ///
-    /// 变异：在 `consume_events` 里过滤掉 `RoundUsage` ⇒ 「轮数 × 1 行」变红；
-    /// 把 debug 记录也写进 stdout ⇒ 过滤后与基线不再逐字节相同。
+    /// T2：`--json` 下的 `RoundUsage` 是加法事件（每模型轮恰好多一行，删掉后与基线逐字节相同）；`RunFinished.usage` 的 `reasoning_tokens: None` 不出该键。
     // 同 T1：整段持有 `env_lock`，current-thread 运行时不会发送该 guard。
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
@@ -7909,13 +6697,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// T6：`process` + `::` + `exit` 在 `main.rs` 里**恰好出现一次**，且位于
-    /// [`exit_with_run_end`] 的函数体内（`exit_with_debug` 只是它的简化入口）。
-    ///
-    /// 断言用的 needle 在运行时拼接 —— 否则 `include_str!` 会把本测试自己的字面量
-    /// 也算进去（永远 > 1）。
-    ///
-    /// 变异：把任意一处 `exit_with_debug` 改回裸退出原语 ⇒ 计数变 2 ⇒ 红。
+    /// T6：`process` + `::` + `exit` 在 `main.rs` 里恰好出现一次且位于 [`exit_with_run_end`] 内；needle 运行时拼接，否则 `include_str!` 会把本测试自己的字面量算进去。
     #[test]
     fn bare_process_exit_appears_only_inside_exit_with_debug() {
         let needle = ["process", "::", "exit"].concat();
@@ -7937,13 +6719,7 @@ mod tests {
         );
     }
 
-    /// **退出路径断言**：后台命令的清理调用与裸退出原语**同在一个函数体内**、
-    /// 且排在它**之前**；裸退出原语在全文件**仍只有一处**。
-    ///
-    /// 断言用的 needle 在运行时拼接 —— 否则 `include_str!` 会把本测试自己的字面量
-    /// 也算进去（永远 > 1）。
-    ///
-    /// 变异：把清理调用移到 `exit_with_debug` **之后**（挪出退出函数体）⇒ 位置断言变红。
+    /// 退出路径：后台命令清理与裸退出原语同在一个函数体内且排在其前（needle 运行时拼接，避免 `include_str!` 自算）。
     #[test]
     fn background_cleanup_runs_before_the_process_exit_primitive() {
         let exit_needle = ["process", "::", "exit"].concat();
@@ -7978,8 +6754,7 @@ mod tests {
         );
     }
 
-    /// 启动期清扫：只删**超龄**的输出文件；未超龄的必须留着
-    /// （同机并行的另一个实例可能正在用它）。
+    /// 启动期清扫只删超龄的输出文件；未超龄的必须留着（同机并行的另一实例可能正在用它）。
     #[test]
     fn sweep_bg_root_removes_only_aged_output_files() {
         let root = unique_tmp_dir("bg_sweep");
@@ -8010,9 +6785,6 @@ mod tests {
     }
 
     /// `RoundUsage` 是非终局事件：消费循环不得在它之后提前返回。
-    ///
-    /// 变异：把 `RoundUsage` 加进 [`is_terminal`] ⇒ 消费循环在每轮 usage 后提前
-    /// 退出 ⇒ 本用例红（T2 的「多一行」也会随之消失）。
     #[test]
     fn round_usage_is_not_terminal() {
         let event = AgentEvent::RoundUsage {
@@ -8023,12 +6795,7 @@ mod tests {
         assert!(!is_terminal(&event), "`RoundUsage` 不得被当作终局事件");
     }
 
-    /// T5（部分）：`flush` 之后文件末尾是**完整 JSON 行**且以 `\n` 结尾。
-    ///
-    /// 进程被 kill 的场景按设计推迟到 P1。
-    ///
-    /// 变异：`record` 入队前不拼 `\n`（或 `flush` 跳过排空）⇒ 末行不完整 /
-    /// 不以换行结尾 ⇒ 红。
+    /// T5（部分）：`flush` 之后文件末尾是完整 JSON 行且以 `\n` 结尾（进程被 kill 的场景按设计推迟到 P1）。
     #[test]
     fn flush_leaves_complete_json_lines() {
         let dir = unique_tmp_dir("debug_flush");
@@ -8074,10 +6841,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `--debug` 的解析：模式 flag 之后的 flag 区、TUI 首部、顺序无关；
-    /// **任务文本里出现的 `--debug` 不得被吃掉**（既有 `--stats` 语义）。
-    ///
-    /// 变异：把剥离条件从「仅 flag 区」改成「全文扫描」⇒ 任务文本断言红。
+    /// `--debug` 的解析：只认 flag 区（模式 flag 之后与 TUI 首部）、顺序无关，任务文本里的 `--debug` 不得被吃掉。
     #[test]
     fn parse_debug_flag_in_all_positions() {
         let print = parse_args(&s(&["-p", "--debug", "hi"])).unwrap();
@@ -8121,10 +6885,7 @@ mod tests {
         assert_eq!(text_json.mode, Mode::Json("do --debug x".into()));
     }
 
-    /// 未设置 / 空串默认开启；`0/false/no/off` 一律关且优先于 `--debug`。
-    ///
-    /// 变异：把未设置 / 空串回落到 flag ⇒ 默认开断言红；
-    /// 去掉 `debug_enabled` 的环境变量分支 ⇒ 显式关闭断言红。
+    /// `YUSHAN_DEBUG`：未设置 / 空串默认开启；`0/false/no/off` 一律关且优先于 `--debug`。
     #[test]
     fn debug_enabled_env_overrides_cli_flag() {
         let _guard = env_lock();

@@ -5,11 +5,7 @@ use super::{Tool, ToolError, ToolSpec};
 
 pub struct ToolRegistry {
     tools: HashMap<String, Box<dyn Tool>>,
-    /// 构建时收集的 spec 表，顺序即注册顺序。
-    ///
-    /// 用 `Arc` 是为了让请求构造能直接共享（[`Self::shared_specs`]）：
-    /// 这张表是每轮请求的固定开销（实测 10 个工具 ≈ 9 KB），而它在构建后就
-    /// 不再变化 —— 没有理由每轮深拷一份。
+    /// 构建时收集的 spec 表，顺序即注册顺序；用 `Arc` 让请求构造直接共享而不必每轮深拷。
     specs: Arc<Vec<ToolSpec>>,
 }
 
@@ -22,10 +18,7 @@ impl std::fmt::Debug for ToolRegistry {
 }
 
 impl ToolRegistry {
-    /// 从一组 tool 构建 registry，并检查是否是重名
-    ///
-    /// `specs` 严格按**输入 `tools` 的顺序**收集 —— 不能由 `HashMap` 的迭代顺序决定，
-    /// 否则顺序逐进程抖动（哈希随机种子），由它派生的提示词清单会让 prompt cache 前缀失效。
+    /// 从一组 tool 构建 registry，并检查是否重名；`specs` 严格按**输入顺序**收集，不得由 `HashMap` 迭代序决定。
     pub fn build(tools: Vec<Box<dyn Tool>>) -> Result<Self, ToolError> {
         let mut map = HashMap::new();
         let mut specs = Vec::with_capacity(tools.len());
@@ -130,8 +123,7 @@ mod tests {
 
     #[test]
     fn test_specs_and_names_follow_input_order() {
-        // N2 保序：`specs()` 必须严格按**输入顺序**，不能由 HashMap 迭代顺序决定
-        //（哈希随机种子 ⇒ 顺序逐进程抖动 ⇒ 派生提示词清单让 prompt cache 前缀失效）。
+        // `specs()` 必须严格按输入顺序（HashMap 迭代序会让提示词前缀逐进程抖动）。
         let order: [&'static str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
         let registry = build_ordered(&order);
 
@@ -139,9 +131,6 @@ mod tests {
         assert_eq!(spec_names, order.to_vec(), "specs() 必须与输入同序");
         assert_eq!(registry.names(), order.to_vec(), "names() 必须与输入同序");
         assert_eq!(registry.len(), 8);
-
-        // 变异：把 `build()` 改回「specs 由 map.values() 收集」→ 顺序随机，
-        // 本测试以 1 - 1/8! = 40319/40320 的概率变红（漏检概率 ≈ 1/40320）。
     }
 
     #[test]
@@ -151,7 +140,5 @@ mod tests {
         let registry = build_ordered(&order);
 
         assert_eq!(registry.names(), order.to_vec());
-
-        // 变异：同 `test_specs_and_names_follow_input_order`（map.values()）→ 红。
     }
 }

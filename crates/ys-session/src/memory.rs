@@ -4,10 +4,7 @@ use ys_core::Message;
 
 use super::{Session, SessionError};
 
-/// 内存版 session 实现
-///
-/// 消息存为 `Arc<Vec<Message>>`：`shared_messages()` 能直接交出快照（O(1)），
-/// 写路径走 `Arc::make_mut` —— 快照已被释放时原地修改，仍有外部持有时才复制。
+/// 内存版 session：消息存为 `Arc<Vec<Message>>`，写路径走 `Arc::make_mut`（无外部持有时原地改）。
 pub struct MemorySession {
     messages: Arc<Vec<Message>>,
 }

@@ -1,67 +1,17 @@
-//! Skill 领域模块 —— 扫描 / frontmatter 解析 / 归一（catalogue）/ 正文加载 / `/` 展开。
-//!
-//! 权威设计：[`docs/arch/skills/design.md`]（§接口概要 / §Claude Code 格式兼容性）；
-//! 决策记录：`docs/adr/0019-skills.md`。本模块是设计里 **M1「领域逻辑」**的全部，
-//! 交付的是**纯数据**：不碰 `Request` / `Boundary` / TUI，也**不 print**（诊断是**返回值**，
-//! 由 `main` 的启动期提示通道打印 —— 与 `capabilities.rs` / `toolset.rs` 同规）。
-//!
-//! # 三条硬边界
-//!
-//! 1. **不读 env**：扫描根由调用方以 `&[PathBuf]` **显式传入**（生产侧传
-//!    `[<cwd>/.yushan/skills, <home>/.yushan/skills]`）。本模块**绝不**碰
-//!    `HOME` / `PWD` —— 那会让「发现哪些 skill」变成随进程环境漂移的隐式输入。
-//! 2. **零新依赖**：不引 `regex` / `serde_yaml` / `walkdir` / `globset`（ADR-0015/0016 的依赖基线，
-//!    `serde_yaml` 已被上游归档弃用）。frontmatter 用**逐行状态机**覆盖实测的全部值形态。
-//! 3. **有界 IO**：扫描时每份 `SKILL.md` **只读前 4 KB**（frontmatter 够用，正文不进启动期内存）；
-//!    正文只在**激活时**读（[`load_body`]），读的上限是 `cap_bytes + 4 KB`（同样有界），
-//!    且**不缓存** —— skill 目录可写（`sequential-workflow/learned/`、`plans/` 有 agent
-//!    写入的文件），缓存会给出陈旧指令。
-//!
-//! # 格式兼容性（照 Claude Code，见设计 §Claude Code 格式兼容性）
-//!
-//! - **命令名 = 目录名**（`command`），frontmatter 的 `name` 只是**显示标签**（`label`）。
-//!   实测唯一不一致：`fireworks-tech-graph-main/` 目录 vs `name: fireworks-tech-graph`。
-//! - 布局 `skill/SKILL.md` + 可选 `references/` `scripts/` `assets/` ⇒ **含 `SKILL.md` 的目录即一个 skill，
-//!   不再下探**（自动剪掉 `references/` `scripts/`）。
-//! - `disable-model-invocation: true` ⇒ 从模型目录**整体移除**（不是调用时拦截）；`user-invocable: false`
-//!   ⇒ 只给模型、不给用户敲。**两个 bool 独立**（默认都 `true`），不合并成一个。
-//! - 冲突优先级 **project > user**（与 CC 的 `personal > project` **相反**，见 ADR-0019 决策 6）：
-//!   同名（= 目录名相同）时**整条替换**，**不做字段级合并**（半套 frontmatter 配另一套正文是纯 bug 源）。
-//!
-//! # 有意不做
-//!
-//! 不扫 `.claude/skills`、不扫父目录、不做 aliases / `passthrough` / 远程 source、
-//! 不做 `skill` 工具（正文由既有 `read` 按 `location` 绝对路径加载，见 ADR-0019 决策 1）。
-//!
-//! # 接线状态
-//!
-//! **已完整接线**（不再是中间态）：`main.rs` 启动期 `Config::load_skills` → [`scan`]、
-//! [`catalogue`]（目录文本进系统提示段、`omitted` 写回 `Config`、`entries` 供 `/` 浮层），
-//! 三种入口（TUI / `-p` / `--json`）都经 `expand_task` 调 [`expand_invocation`]。
-//! `cargo clippy --all-targets` **零 warning** —— 本模块在生产构建里没有死代码，
-//! 也**不应**出现 `#![allow(dead_code)]`。
+//! Skill 领域模块（扫描 / frontmatter / 归一 / 正文加载 / `/` 展开）：扫描根由调用方显式传入 `[<cwd>/.yushan/skills, <home>/.yushan/skills]`（`roots[0]` = 项目级，顺序即优先级，本模块不读 env），`SKILL.md` 遵循 Claude Code 的格式定义，本模块零新依赖、有界读、不 print。
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// 扫描期每份 `SKILL.md` 只读的**前缀字节数**：frontmatter 足够。
-///
-/// 有界读把启动期 IO 从「56 份全文 ~1.5 MB」降到 ~224 KB（设计 §选择理由 C）。
+/// 扫描期每份 `SKILL.md` 只读的前缀字节数：frontmatter 够用，正文不进启动期内存。
 const HEAD_BYTES: usize = 4096;
 
-/// `/skill-name` 展开时正文的字节上限（**安全阀**）：正常 `SKILL.md` 远小于此，
-/// 撞上它只可能是坏文件 —— 兜底不 panic、不让一次激活撑爆上下文。
+/// `/skill-name` 展开时正文的字节上限（安全阀）：正常 `SKILL.md` 远小于此，撞上只可能是坏文件。
 const BODY_CAP_BYTES: usize = 64 * 1024;
 
-/// 默认整表字节预算。
-///
-/// **安全阀口径，不是节流阀**（ADR-0019 决策 4）：实测 56 条语料的 `description` 合计 ~18,226 B
-/// （CJK 密集，本仓估算器下 ≈ 9.4k token）⇒ **今天恒不触发**。它是防「某次加 skill 悄悄吃掉 8%
-/// 窗口」的闸门，不是把 18 KB 压成 5 KB 的工具。
-///
-/// **按字节定义，不按字符** —— CJK 的 token 密度（≈1 token/字节）会打穿任何字符预算。
+/// 默认整表字节预算：安全阀口径而非节流阀，**按字节定义、不按字符** —— CJK 的 token 密度会打穿任何字符预算。
 pub const DEFAULT_BUDGET_BYTES: usize = 32 * 1024;
 
 /// skill 的**发现源**（仅用于去重与诊断；不参与排序，也不进提示词）。
@@ -91,10 +41,7 @@ impl Scope {
     }
 }
 
-/// 一个 skill 的**全部已知信息**（扫描期的有界读恰好能给出这些）。
-///
-/// 它同时被三处消费：系统提示的目录行（`command` + `description` + `path`）、
-/// `/` 浮层的候选（`command` + `label` + `user_invocable`）、激活时的正文读取（`path`）。
+/// 一个 skill 的全部已知信息（扫描期的有界读恰好能给出这些），被目录行 / `/` 浮层 / 正文读取三处消费。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillEntry {
     /// **目录名** —— `/` 命令名，也是去重键（CC 语义：命令名来自目录名，不是 frontmatter）。
@@ -103,10 +50,7 @@ pub struct SkillEntry {
     pub label: String,
     /// frontmatter 的 `description`，**已单行化**（折叠块的换行已压平）。
     pub description: String,
-    /// `SKILL.md` 的路径（进 `<location>`，也是激活时读的路径）。
-    ///
-    /// 本模块**原样拼接**、不做 `canonicalize`：那会把 macOS 的 `/var` 解析成 `/private/var`，
-    /// 让调用方手里的路径与这里的不再相等。调用方传绝对 roots 即可得绝对路径。
+    /// `SKILL.md` 的路径（进 `<location>`）；原样拼接、不做 `canonicalize` —— 那会把 macOS 的 `/var` 解析成 `/private/var`，与调用方手里的路径不再相等。
     pub path: PathBuf,
     /// 发现源（仅用于去重与诊断）。
     pub scope: Scope,
@@ -134,8 +78,7 @@ impl Default for Budget {
 /// 一次归一的产物：进提示词的文本 + 全部条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalogue {
-    /// **进系统提示的那段文本**（唯一消费者：`prompt::build_system_prompt`）。
-    /// 只含 `model_visible == true` 的条目；被预算收起的条目由 `omitted` 计数 + 末尾一行交代。
+    /// **进系统提示的那段文本**（唯一消费者 `prompt::build_system_prompt`）；只含 `model_visible == true` 的条目。
     pub lines: String,
     /// `lines.len()`（逐字节 —— 预算按字节算）。
     pub bytes: usize,
@@ -145,35 +88,7 @@ pub struct Catalogue {
     pub entries: Vec<SkillEntry>,
 }
 
-/// 扫描显式给出的 roots，返回（条目, 诊断）。
-///
-/// # roots 的顺序即语义
-///
-/// **`roots[0]` ⇒ [`Scope::Project`]，`roots[1..]` ⇒ [`Scope::User`]** —— 位置即优先级。
-/// 生产侧固定传 `[<cwd>/.yushan/skills, <home>/.yushan/skills]`（设计 §关键数据流）。
-/// 本模块**不读 env**，所以「哪条是用户级」只能由调用方用顺序表达。
-///
-/// # 下探规则
-///
-/// 每个 root **只下一层**：`root/<dir>/SKILL.md`。**含 `SKILL.md` 的目录即一个 skill，不再下探**
-/// （`references/` `scripts/` `assets/` 因此天然被剪掉）；以 `.` 开头的目录整体跳过；
-/// **目录名含空白或控制字符的目录跳过**（名字即命令名，会原样进目录行 —— 见诊断一节）。
-///
-/// # 静默的失败
-///
-/// root 不存在 / 无权限 / 为空 ⇒ **零 skill、零诊断**（不报错）。缺 `SKILL.md`、
-/// `SKILL.md` 读不出、无 frontmatter、`description` 缺失或为空 ⇒ 该目录**不是** skill，同样静默。
-///
-/// # 诊断（第二个返回值，一条一事一行）
-///
-/// - **同名遮蔽**：同一 `command` 出现在多条 root 上（`project` 胜，整条替换）。
-/// - **值形态非法**：`description` / `name` 的值以 `[` 或 `{` 开头（YAML 流集合 ⇒ 不是字符串），
-///   照 CC 的规则**丢弃该字段**并诊断。
-/// - **目录名非法**：目录名含空白 / 控制字符（`\n` / ESC / …）⇒ **整条跳过**并诊断
-///   （名字会进系统提示，是注入面；且这种名字本就不可能被 `/` 敲出来）。
-///
-/// 诊断**不改变**返回值 —— 真正被丢弃的那条由 [`catalogue`] 剔除（两处读同一份
-/// [`Scope::priority`] 真值，不会给出互相矛盾的说法）。
+/// 扫描显式给出的 roots，返回（条目, 诊断）：`roots[0]` ⇒ 项目级、`roots[1..]` ⇒ 用户级（位置即优先级）；缺 root / 缺 `SKILL.md` / 缺 `description` 一律静默，只有同名遮蔽与非法值、非法目录名产诊断。
 pub fn scan(roots: &[PathBuf]) -> (Vec<SkillEntry>, Vec<String>) {
     let mut found: Vec<SkillEntry> = Vec::new();
     let mut diags: Vec<String> = Vec::new();
@@ -189,11 +104,7 @@ pub fn scan(roots: &[PathBuf]) -> (Vec<SkillEntry>, Vec<String>) {
     (found, diags)
 }
 
-/// 目录名里第一个「不能当 `/` 命令名」的字符（空白或控制字符），无则 `None`。
-///
-/// 判定口径：`is_whitespace()` 覆盖 `\n` `\r` `\t` 与 U+2028 / U+2029（Unicode 行分隔符 ——
-/// 某些渲染器认它换行，与 `\n` 是同一类注入面）；`is_control()` 覆盖 `\0` / ESC / DEL
-/// （ESC 能往 TUI 里塞 ANSI 序列）。
+/// 目录名里第一个「不能当 `/` 命令名」的字符（空白或控制字符），无则 `None`；`is_whitespace` 连 U+2028 一起盖住。
 fn first_illegal_name_char(name: &str) -> Option<char> {
     name.chars().find(|c| c.is_whitespace() || c.is_control())
 }
@@ -212,29 +123,18 @@ fn scan_root(root: &Path, scope: Scope, diags: &mut Vec<String>) -> Vec<SkillEnt
             continue; // 隐藏目录（`.git` / `.DS_Store` 之类）不是 skill
         }
         let path = entry.path();
-        // `is_dir()` 走的是 stat（跟随符号链接）—— JackCC 正是靠软链把 skill 挂进来的。
+        // `is_dir()` 走 stat（跟随符号链接）—— 安装脚本正是靠软链把 skill 挂进来。
         if !path.is_dir() {
             continue;
         }
         dirs.push((name, path));
     }
-    // readdir 的顺序不保证 ⇒ 显式排序：诊断与返回值的可复现性都靠它
-    // （catalogue 侧还会再按 command 排一次，两处都不依赖文件系统顺序）。
+    // readdir 顺序不保证 ⇒ 显式排序：诊断与返回值的可复现性都靠它。
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut out = Vec::new();
     for (command, dir) in dirs {
-        // 目录名**就是** `/` 命令名，且会原样进目录行 / 信封属性 ⇒ 含空白或控制字符的名字
-        // 能往系统提示里**伪造整行**（POSIX 目录名允许换行：`mkdir $'a\nb'` ⇒ 目录里多出一条
-        // 假的 `- <name>: <desc> (location: …)`），或往 TUI 里塞 ANSI 序列。
-        //
-        // 选择**丢弃 + 诊断**，而不是「复用单行化」：单行化会把 `a\nb` 悄悄改名成 `a b` ——
-        // 一个**永远敲不出来**的 `/` 命令（`expand_invocation` 按空白切词），用户只会看到
-        // 一个对不上的名字而无从排查。丢弃并说明，比静默改名诚实（同 `frontmatter_block` 的
-        // 「宁可当普通正文，也不猜」口径）。
-        //
-        // 检查放在**排序之后**（而不是上面的收集循环里）：诊断要「一条一事一行」且**顺序可复现**，
-        // 而 readdir 顺序不保证 —— 与 frontmatter 诊断同处一条有序流水线上。
+        // 目录名就是 `/` 命令名且原样进目录行 / 信封属性（POSIX 允许换行 ⇒ 能伪造整行、塞 ANSI），故含空白或控制字符的整条丢弃 + 诊断（改名会造出永远敲不出来的命令），且在排序之后检查以保证诊断顺序可复现。
         if let Some(bad) = first_illegal_name_char(&command) {
             // 名字本身含换行 ⇒ 诊断里必须用 `{:?}` 转义，否则「一条一事一行」当场破功。
             diags.push(format!(
@@ -276,29 +176,13 @@ fn scan_root(root: &Path, scope: Scope, diags: &mut Vec<String>) -> Vec<SkillEnt
     out
 }
 
-/// 读文件前缀（最多 `HEAD_BYTES` 字节），**lossy** 解码。
-///
-/// 两个「绝不 panic」的点：
-/// 1. 读到的字节**可能切在多字节字符中间**（4 KB 边界不认 UTF-8）⇒ `from_utf8_lossy`；
-/// 2. 正文可能是任意二进制垃圾（坏文件 / 非文本）⇒ 同样 lossy。
-///
-/// 读失败（无权限 / 竞态删除）⇒ `None`，调用方静默跳过。
+/// 读文件前缀（最多 [`HEAD_BYTES`] 字节）并 lossy 解码：切在多字节字符中间或本身是二进制都不 panic，读失败 ⇒ `None`。
 fn read_head(path: &Path) -> Option<String> {
     let buf = read_prefix(path, HEAD_BYTES).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// **有界读**：从 `path` 至多读 `limit` 字节（`limit == 0` ⇒ 空）。
-///
-/// 扫描（[`read_head`]）与正文加载（[`load_body`]）的唯一读入口 —— 两处都必须有界，
-/// 否则一个被软链/误命名进来的大文件就能让 app 线程做 GB 级分配（P1-1）。
-///
-/// 「绝不 panic」的三点：`Interrupted` 重试；`limit` 只决定缓冲区大小（不预读文件长度，
-/// 故不会因 `metadata()` 撒谎而越界）；读到的字节可能切在多字节字符中间或本身就是二进制
-/// —— 交由调用方 `from_utf8_lossy`。
-///
-/// 返回值是 `io::Result`（不是 `Option`）：[`load_body`] 要把 errno 写进给人看的错误里，
-/// [`read_head`] 则 `.ok()?` 掉——两者的「静默」口径不同。
+/// **有界读**：从 `path` 至多读 `limit` 字节，扫描（[`read_head`]）与正文加载（[`load_body`]）的唯一读入口；不预读文件长度，故 `metadata()` 撒谎也不会越界。
 fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
     let mut buf = vec![0u8; limit];
@@ -315,10 +199,7 @@ fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// 同名遮蔽诊断（**不改变返回值**，只产线）。
-///
-/// 「一条一事一行」：每个被遮蔽的条目产一行。按 `command`（与组内 path）排序输出，
-/// 保证与 readdir 顺序无关。
+/// 同名遮蔽诊断（**不改变返回值**，只产线）：每个被遮蔽的条目一行，按 `command` 排序输出。
 fn shadow_diagnostics(entries: &[SkillEntry]) -> Vec<String> {
     let mut groups: BTreeMap<&str, Vec<&SkillEntry>> = BTreeMap::new();
     for entry in entries {
@@ -333,8 +214,7 @@ fn shadow_diagnostics(entries: &[SkillEntry]) -> Vec<String> {
         if group.len() < 2 {
             continue;
         }
-        // 胜者：优先级最高者（平级时取靠后的那条 —— 与 catalogue 的「先到者胜」在
-        // 同一份扫描结果上不会同时发生，因为 roots 顺序固定且每组至多一条 project）。
+        // 胜者：优先级最高者。
         let winner = group
             .iter()
             .enumerate()
@@ -356,13 +236,7 @@ fn shadow_diagnostics(entries: &[SkillEntry]) -> Vec<String> {
     diags
 }
 
-/// 归一：**按 `command` 去重（project > user，整条替换）** + **按 `command` 升序**。纯函数、无 IO。
-///
-/// 用 `BTreeMap` 一箭双雕：去重键与升序输出 —— 因此结果**与输入顺序严格无关**（设计要的性质，
-/// 也是「同一台机器上两次启动给出逐字节相同的提示前缀」的前提）。
-///
-/// 去重是**整条替换**：`path` / `label` / `description` / 两个 invocation 标志全部取高优先级那条，
-/// **不做字段级合并**。
+/// 归一：**按 `command` 去重（project > user，整条替换、不做字段级合并）** + **按 `command` 升序**；纯函数、无 IO，结果与输入顺序严格无关。
 pub fn catalogue(raw: Vec<SkillEntry>, budget: Budget) -> Catalogue {
     let entries = normalise(raw);
 
@@ -414,21 +288,7 @@ fn normalise(raw: Vec<SkillEntry>) -> Vec<SkillEntry> {
     best.into_values().collect()
 }
 
-/// XML 文本 / 属性值的转义（`&` `<` `>` `"` `'` 五个字符）。
-///
-/// **凡进入 XML 块或属性值的字符串都必须过这里**，因为它们的来源**不可信**：
-/// `description` / `name` 来自 skill 作者写的 frontmatter，`command` 来自目录名，
-/// `path` 来自扫描根。实测语料已命中 —— `lark-event/SKILL.md` 的 description 含
-/// `` `lark-cli event consume <EventKey>` ``，不转义时目录行里是**裸 `<EventKey>`**，
-/// 直接破坏 `<available_skills>` 的结构（模型看到的是截断/错位的 XML）。
-///
-/// **参考实现**：pi 的 `escapeXml`（`packages/coding-agent/src/core/skills.ts`）用 5 次
-/// `replace`，其中 `&` **必须最先**替换，否则后续产生的 `&lt;` 会被再转成 `&amp;lt;`。
-/// 本实现改为**单趟字符扫描**，从根上不存在「二次转义」这个顺序陷阱（输出与 pi 逐字节相同）；
-/// 也省掉 5 次分配。
-///
-/// **绝不用于 skill 正文**：正文是 markdown，转义会把 `<div>` 之类的原文改成 `&lt;div&gt;`
-/// 显示给模型 —— 那是内容损坏，不是加固。正文按原样进信封（见 [`expand_invocation`]）。
+/// XML 文本 / 属性值的转义（`&` `<` `>` `"` `'` 五个字符）：凡进入 XML 块或属性值的字符串都不可信（`description` / `name` 来自 frontmatter，`command` 来自目录名，`path` 来自扫描根），不转义会破坏 `<available_skills>` 结构；单趟字符扫描 ⇒ 不存在二次转义；绝不用于 skill 正文（markdown 会被损坏）。
 fn escape_xml(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -444,15 +304,7 @@ fn escape_xml(text: &str) -> String {
     out
 }
 
-/// 目录里的一行。
-///
-/// **`location` 是承重的**：零工具路线（ADR-0019 决策 1）要求模型据此自己 `read` 绝对路径；
-/// 实测多条正文按相对路径交叉引用兄弟 skill，故提示里必须给**绝对路径**（设计 §CC 兼容性 偏离 3）。
-///
-/// **三个字段全过 [`escape_xml`]**：它们都来自文件系统 / frontmatter（不可信），
-/// 裸的 `<` 会破坏外层 `<available_skills>` 结构。转义在**渲染时**做（而不是在
-/// [`scan`] 时做），因为 `SkillEntry` 同时被 `/` 浮层与 [`expand_invocation`] 消费 ——
-/// 那两个消费者要的是**原文**（命令名要能匹配、路径要能 `read`）。
+/// 目录里的一行：三个字段全过 [`escape_xml`]（来源不可信，裸 `<` 会破坏外层 `<available_skills>` 结构），转义在渲染时做 —— 另两个消费者要原文；`location` 是**承重字段**（零工具路线要求模型据此自己 `read` 绝对路径）。
 fn render_line(entry: &SkillEntry) -> String {
     format!(
         "- {}: {} (location: {})",
@@ -462,31 +314,12 @@ fn render_line(entry: &SkillEntry) -> String {
     )
 }
 
-/// [`load_body`] 的读取上限：`cap_bytes` 之外还要**留出剥 frontmatter 的余量**。
-///
-/// 为什么不是「只读 `cap_bytes`」：正文起点在 frontmatter 闭合之后，若读的上限恰好等于
-/// `cap_bytes`，一份 frontmatter 稍长的正常文件就会**连闭合符都读不到** ⇒ 解析器按
-/// 「无 frontmatter」处理 ⇒ frontmatter 原文漏进正文。余量取 [`HEAD_BYTES`]（4 KB，
-/// 实测语料 frontmatter 全在 1 KB 内），既保住有界性又不改变正常文件的可见行为。
-///
-/// 已知偏离：frontmatter **本身**超过 4 KB 的文件（非语料形态）会被当作「无 frontmatter」，
-/// frontmatter 原文因此进正文并被 `cap_bytes` 截断 —— 这是**有界性换来的代价**，
-/// 与 [`truncate_body`] 的提示行同属「宁可有损也不无界」的安全阀口径。
+/// [`load_body`] 的读取上限：`cap_bytes` 之外还留 [`HEAD_BYTES`] 余量，否则 frontmatter 稍长的正常文件连闭合符都读不到 ⇒ 原文漏进正文。
 fn body_read_limit(cap_bytes: usize) -> usize {
     cap_bytes.max(HEAD_BYTES).saturating_add(HEAD_BYTES)
 }
 
-/// 读一份 `SKILL.md` 的正文：**有界读**（[`body_read_limit`]）→ **剥掉 frontmatter**
-/// → 按 `cap_bytes` 截断 → 返回。
-///
-/// **每次调用都重读盘，不缓存** —— skill 目录可写（agent 会往里写文件），缓存会给出陈旧指令。
-///
-/// **有界**是硬要求（P1-1）：`std::fs::read` 先整份读入、再 `from_utf8_lossy` 复制一份，
-/// 峰值内存 ≈ 2× 文件大小，且 `cap_bytes` **只在读完之后**才截断 —— 一个软链/误命名进来的
-/// 大 `SKILL.md`（扫描只读 4 KB 照样进目录）能让一次 `/skill` 把 app 线程拖进 GB 级分配。
-/// 现在读的上限是 `cap_bytes + 4 KB`。
-///
-/// 读失败返回 `Err(原因)`（给人看），**不 panic**；非 UTF-8 正文按 lossy 处理（坏文件也不该炸）。
+/// 读一份 `SKILL.md` 的正文：**有界读**（[`body_read_limit`]）→ 剥 frontmatter → 按 `cap_bytes` 截断；每次调用都重读盘、不缓存（skill 目录可写，缓存会给出陈旧指令），读失败返回 `Err` 而不 panic。
 pub fn load_body(path: &Path, cap_bytes: usize) -> Result<String, String> {
     let bytes = read_prefix(path, body_read_limit(cap_bytes))
         .map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
@@ -522,27 +355,7 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
     i
 }
 
-/// 把 `/skill-name <args>` 重写成带正文的信封；**不是** skill 调用时返回 `None`。
-///
-/// 形态（与 CC 注入的 user 消息一致）：
-///
-/// ```text
-/// <skill name="{command}" location="{path}">
-/// {正文}
-/// </skill>
-///
-/// {args}
-/// ```
-///
-/// `args` 为空则省略尾段。**命中但正文读失败 ⇒ `None`**（退回原文，由调用方落日志）——
-/// 宁可让模型看到一条普通消息，也不要塞进半截指令。
-///
-/// **两个属性值过 [`escape_xml`]**（`command` / `path` 都来自文件系统，不可信；裸引号会把
-/// 属性当场截断）；**正文与 `args` 原样进**（正文是 markdown，`args` 是用户输入 ——
-/// 转义都是内容损坏，不是加固）。
-///
-/// 注意：**`/` 命名空间里「内置命令 > skill」由调用方保证**（TUI 的 `parse` 先查内置表）；
-/// 本函数只按 skill 表认名。
+/// 把 `/skill-name <args>` 重写成 `<skill name="…" location="…">正文</skill>` 信封（形态同 CC 注入的 user 消息，`args` 为空则省略尾段）：两个属性值过 [`escape_xml`]、正文与 `args` 原样进；不是 skill 或正文读失败 ⇒ `None`；内置命令优先由调用方保证。
 pub fn expand_invocation(text: &str, skills: &[SkillEntry]) -> Option<String> {
     let head = text.trim_start();
     let token = head.split_whitespace().next()?;
@@ -613,11 +426,7 @@ enum Folding {
     Literal,
 }
 
-/// 一个正在收集续行的 key。
-///
-/// **一条统一规则**：`key: value` 之后紧跟的**缩进行**都算它的续行 —— 同时覆盖折叠块
-/// 与 plain-multiline，且天然终止于下一个**顶格**的 key（实测 `lark-whiteboard` 的
-/// `description: >` 之后紧接顶格 `metadata:`，正好命中）。
+/// 一个正在收集续行的 key：`key: value` 之后紧跟的**缩进行**都算它的续行，天然终止于下一个顶格 key。
 struct Pending {
     key: Key,
     folding: Folding,
@@ -669,8 +478,7 @@ struct Frontmatter {
 
 impl Default for Frontmatter {
     fn default() -> Self {
-        // 两个 invocation 标志**默认 true**（CC 语义：不写 = 都允许）。缺失 frontmatter 时
-        // 返回的也是这一份 —— 由「`description` 为空 ⇒ 整条不加载」把坏形态挡在门外。
+        // 两个 invocation 标志默认 true（CC 语义：不写 = 都允许）；缺失 frontmatter 也返回这一份。
         Self {
             name: None,
             description: None,
@@ -681,9 +489,7 @@ impl Default for Frontmatter {
     }
 }
 
-/// 解析一份文件的前缀（或整份文件）。
-///
-/// **只认块内的 4 个 key**；`command` 不来自 frontmatter（来自目录名），故这里只返回 `label` 来源。
+/// 解析一份文件的前缀（或整份文件）：只认块内的 4 个 key，`command` 不来自 frontmatter。
 fn parse_frontmatter(head: &str) -> Frontmatter {
     match frontmatter_block(head) {
         Some((block, _)) => parse_block(block),
@@ -691,10 +497,7 @@ fn parse_frontmatter(head: &str) -> Frontmatter {
     }
 }
 
-/// 定位 frontmatter 块。返回 `(块内文本, 正文起点偏移)`，偏移相对**传入的文本**。
-///
-/// 块界：文件首行 `---`（容忍前导 BOM / CRLF），到下一个**顶格 `---`** 结束；
-/// **无闭合 ⇒ 视为无 frontmatter**（宁可当普通正文，也不猜）。**不用正则**（ADR-0015）。
+/// 定位 frontmatter 块，返回（块内文本, 正文起点偏移）：文件首行 `---` 起（容忍前导 BOM / CRLF）到下一个**顶格 `---`** 止；**无闭合 ⇒ 视为无 frontmatter**（宁可当普通正文，也不猜）。
 fn frontmatter_block(text: &str) -> Option<(&str, usize)> {
     let bom = if text.starts_with('\u{feff}') {
         '\u{feff}'.len_utf8()
@@ -712,8 +515,7 @@ fn frontmatter_block(text: &str) -> Option<(&str, usize)> {
         let rest = &text[cursor..];
         let line_end = cursor + rest.find('\n').unwrap_or(rest.len());
         let line = &text[cursor..line_end];
-        // `trim_end()` 恰好同时吃掉 CRLF 的 `\r` 与 `---` 后的空白；且它**不**吃前导空白
-        // ⇒ 缩进的 `  ---` 不构成块界（顶格才算）。
+        // `trim_end()` 恰好同时吃掉 CRLF 的 `\r` 与 `---` 后的空白，且不吃前导空白 ⇒ 顶格才算块界。
         if line.trim_end() == "---" {
             let body_start = (line_end + 1).min(text.len());
             return Some((&text[block_start..cursor], body_start));
@@ -737,8 +539,7 @@ fn parse_block(block: &str) -> Frontmatter {
             continue;
         }
         if line.starts_with(' ') || line.starts_with('\t') {
-            // 续行：只有「当前有 pending key」时才收；否则是被忽略 key 的嵌套体
-            //（`metadata:` 下的 `requires:` / `bins: [...]` 走这条），**不要**产诊断。
+            // 续行：只有当前有 pending key 时才收；否则是被忽略 key 的嵌套体，不产诊断。
             if let Some(p) = pending.as_mut() {
                 p.parts.push(line.trim().to_string());
             }
@@ -785,15 +586,11 @@ enum Scalar {
     Flow(char),
 }
 
-/// 值的解码：**先单行化** → 去外层引号 → 判流集合。
-///
-/// 顺序有讲究：`"[a, b]"` 是**带引号的字符串**（含中括号是无害的），只有**裸的** `[` / `{` 开头
-/// 才是 YAML 流集合。**按第一个 `:` 切**由 `parse_block` 保证 ⇒ 值里的 `: ` 天然安全。
+/// 值的解码：先单行化 → 去外层引号 → 判流集合（`"[a, b]"` 是**带引号的字符串**，只有裸 `[` / `{` 开头才是 YAML 流集合）。
 fn decode_scalar(raw: &str) -> Scalar {
     let flat = single_line(raw);
     if let Some(inner) = strip_quotes(&flat) {
-        // **不做完整 YAML 转义**（`\"` / `\n` 之类原样保留）—— 实测语料用不到，
-        // 且这是「守依赖基线换来的代价」（设计 §CC 兼容性 已知偏离）。
+        // **不做完整 YAML 转义**（`\"` / `\n` 之类原样保留）—— 守依赖基线换来的已知偏离。
         return Scalar::Text(inner.to_string());
     }
     if let Some(ch @ ('[' | '{')) = flat.chars().next() {
@@ -815,9 +612,7 @@ fn strip_quotes(text: &str) -> Option<&str> {
     Some(&text[1..text.len() - 1])
 }
 
-/// 单行化：任何空白串（含换行）压成一个空格，并去掉首尾空白。
-///
-/// `description` 必须单行 —— 目录里一条一行，换行会破坏「一条一目」。
+/// 单行化：任何空白串（含换行）压成一个空格并去首尾空白 —— 目录一条一行，换行会破坏「一条一目」。
 fn single_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
@@ -860,31 +655,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // ─────────────────────────── 变异自检（实测跑过） ───────────────────────────
-    //
-    // 注入下列 bug 后重跑本模块，确认**确实红**（项目约定：关键逻辑要做变异测试 ——
-    // 本仓多个真 bug 都是「测试全绿时依然存在」）：
-    //
-    // | 注入的 bug | 结果 |
-    // |---|---|
-    // | 去掉 `scan_root` 的 description 守卫（改成 `unwrap_or_default()`） | `test_description_missing_or_empty_is_not_loaded` 红（连带 `test_flow_value_dropped_with_diagnostic`、`test_degenerate_files_are_silent`） |
-    // | 把 `Scope::priority` 的 User/Project 对调（= 去重方向倒成 user > project） | `test_shadow_project_wins_whole_entry_and_reports_one_diagnostic` + `test_catalogue_replaces_whole_entry_on_same_command` 红 |
-    // | 把 `normalise` 的 `BTreeMap` 换成保序 `Vec`（= 删掉升序，保留 readdir 顺序） | `test_catalogue_is_order_independent` 红 |
-    // | 去掉 `escape_xml` 的 `<` 分支（改成 `out.push(ch)`） | `test_catalogue_lines_escape_xml` + `test_expand_invocation_escapes_attributes_but_not_body` 红 |
-    // | 把 `read_prefix` 换成 `std::fs::read`（= 全量读） | `test_scan_ignores_frontmatter_closing_beyond_head` 红（连带 `test_load_body_read_is_bounded`） |
-    // | 注释掉 `scan_root` 里的目录名检查 | `test_directory_name_with_control_chars_is_rejected` 红 |
-    //
-    // 第三行的注意点：升序**同时**来自 `BTreeMap` 的 key 顺序与去重 —— 只删「排序」而留着
-    // `BTreeMap` 是删不掉的，故变异必须整体换成保序容器，这也正是该用例真正钉住的性质。
-
-    // ─────────────────────────────── 测试脚手架 ───────────────────────────────
-
-    /// 进程内唯一临时目录：**原子序号 + `process::id()`**。
-    ///
-    /// `SystemTime::as_nanos()` 在 macOS 只到微秒级，并行测试会撞名互删（项目硬约定，血的教训）。
-    ///
-    /// 注意 `env::temp_dir()` 读的是 `TMPDIR`（环境变量）—— 这是**测试**的目录来源，
-    /// 与生产代码「扫描根必须显式传入、绝不读 env」的约束不冲突（`scan` 只认调用方给的路径）。
+    /// 进程内唯一临时目录（原子序号 + `process::id()`）；`as_nanos()` 在 macOS 只到微秒级，并行测试会撞名互删。
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -924,23 +695,7 @@ mod tests {
         (entries.remove(0), diags)
     }
 
-    // ─────────────────── 仓库自带 skills/ 的契约（scripts/install-skills.sh 的对侧） ───────────────────
-
-    /// **仓库 `skills/` 目录下每一份 skill 都必须能被真实的 [`scan`] 加载**。
-    ///
-    /// 这是 `scripts/install-skills.sh` 的**对侧契约**：那个脚本把 `skills/<name>/` 软链进
-    /// `~/.yushan/skills/`，而「链过去之后能不能用」取决于本模块的解析规则。两边任何一侧
-    /// 漂移都会**静默**失效 —— 脚本报「安装成功」、启动期却零 skill 且零诊断（目录存在、
-    /// `SKILL.md` 存在、但 `description` 解析为空 ⇒ 被 `non_empty` 守卫整条丢弃）。
-    ///
-    /// 刻意**不用 `env!("CARGO_MANIFEST_DIR")`**：那是 crate 目录，不是仓库根。
-    /// 用 `current_dir` 向上找含 `skills/` 的目录 —— `cargo test` 的 CWD 是**包根**
-    /// （crate 目录），上溯 3 层即仓库根。找不到就**跳过**（例如 vendored 构建），
-    /// 不 panic：本用例守的是仓库布局，不是被测函数。
-    ///
-    /// 变异：删掉 `skills/pdf-analysis/SKILL.md` 的 `description:` 行 ⇒ 本用例红，且
-    /// **诊断为 `[]`** —— 这正是它必须存在的理由：skill 被静默丢弃时**没有任何提示**。
-    /// （已实测：`left: [] / right: ["pdf-analysis"]`）
+    /// 锁住 `scripts/install-skills.sh` 的对侧契约：它软链进来的每一份 skill 都必须能被真实的 [`scan`] 加载（任一侧漂移都会静默失效，零 skill 零诊断）；找不到仓库根就跳过，不 panic。
     #[test]
     fn test_repo_skills_directory_is_loadable() {
         let Some(skills_dir) = repo_skills_dir() else {
@@ -950,8 +705,7 @@ mod tests {
 
         let (entries, diags) = scan(std::slice::from_ref(&skills_dir));
 
-        // 仓库里至少有一份（当前是 pdf-analysis）。加一个下限，防止「目录被误删
-        // ⇒ scan 静默返回零条 ⇒ 本用例空转通过」。
+        // 加一个下限，防「目录被误删 ⇒ scan 静默返回零条 ⇒ 本用例空转通过」。
         let expected: Vec<String> = std::fs::read_dir(&skills_dir)
             .expect("读 skills/")
             .flatten()
@@ -974,16 +728,13 @@ mod tests {
         );
 
         for entry in &entries {
-            // `description` 是模型**唯一**能看到的选型依据：空就等于这个 skill 不存在。
+            // `description` 是模型唯一能看到的选型依据：空就等于这个 skill 不存在；且必须已单行化（转义是 render_line 的职责）。
             assert!(
                 !entry.description.trim().is_empty(),
                 "{} 的 description 为空",
                 entry.command
             );
-            // 目录行里 `>` `<` 不转义就会破坏 `<available_skills>` 结构，
-            // 而那在本用例的视野里表现为「加载了但看不清」。这里只要求 description
-            // 不含未转义尖括号 —— 有就说明作者写了，需要改写或接受被转义。
-            // 只做**报告**，不失败：转义是 render_line 的职责，不是作者的。
+            // 见上：只查单行化。
             assert!(
                 !entry.description.contains('\n'),
                 "{} 的 description 含换行（应被单行化）: {:?}",
@@ -1005,22 +756,7 @@ mod tests {
         }
     }
 
-    /// **skill 自带的安装脚本必须可跑**：`setup.sh --check` 是模型的第一个动作，
-    /// 它挂了就等于这个 skill 完全不可用。
-    ///
-    /// 只跑**只读**模式（`--check` / `--hint` / `--dry-run`）：`--check` 绝不装包，
-    /// 故本用例离线、无副作用，可以进常规测试集。
-    ///
-    /// 钉住三件事（每件都对应一条真实威胁）：
-    /// 1. **能跑通** —— 不是语法错 / 不是 bash 3.2 的多字节变量名炸（实测踩过：
-    ///    `"...$suggest："` 在 3.2 上把中文冒号当成变量名）。
-    /// 2. **`--check` 的头两行是机器可读格式** —— SKILL.md 让模型去 grep 它，
-    ///    格式一变，模型拿到的就是空值而不会报错。
-    /// 3. **`--check` 真的只读** —— 退出码只能是 0（就绪）或 3（未就绪），
-    ///    其他值说明它去装东西了。
-    ///
-    /// 变异：把 `--check` 分支里那两个 `printf` 的 `PDF_BACKEND=` 改成 `backend=` ⇒
-    /// 第 2 条断言红。
+    /// 锁住 skill 自带的 `scripts/setup.sh --check` 可跑、头两行是机器可读格式（`PDF_BACKEND=` / `PDF_READY=`）、且只读（退出码限 0 或 3）。
     #[test]
     fn test_repo_skill_setup_scripts_are_invocable_and_readonly() {
         let Some(skills_dir) = repo_skills_dir() else {
@@ -1330,10 +1066,7 @@ mod tests {
         assert_eq!(entries[0].command, "junk-skill");
     }
 
-    /// 造一份 **frontmatter 闭合 `---` 落在 [`HEAD_BYTES`] 之后**的 `SKILL.md`，返回其路径。
-    ///
-    /// 形态：`---\ndescription: 伪造\n` + 8 KB 填充（同属块内、无冒号 ⇒ 被忽略的行）+ `---\n`
-    /// + `正文标记`。闭合符在 ~8.2 KB 处，**任何只看前 4 KB 的实现都读不到它**。
+    /// 造一份 frontmatter 闭合 `---` 落在 [`HEAD_BYTES`] 之后的 `SKILL.md`，返回其路径：任何只看前 4 KB 的实现都读不到闭合符。
     fn write_frontmatter_closing_beyond_head(root: &Path, command: &str) -> PathBuf {
         let mut content = String::from("---\ndescription: 伪造\n");
         content.push_str(&"a".repeat(8 * 1024));
@@ -1345,13 +1078,7 @@ mod tests {
         write_skill(root, command, &content)
     }
 
-    /// **变异目标**：把 `read_head` 的 `read_prefix(path, HEAD_BYTES)` 换成
-    /// `std::fs::read(path)`（= 全量读）⇒ 闭合符被读到 ⇒ 该 skill 被加载 ⇒ 本用例红。
-    ///
-    /// 与 [`test_bounded_read_tolerates_split_char_and_invalid_utf8`] 的分工：那条用例的
-    /// 垃圾尾巴在**已闭合**的 frontmatter 之后，解析器根本看不到 ⇒ 抓不住
-    /// `fs::read` + `from_utf8_lossy` 的同样无界实现（它照样全绿）。这条把闭合符推到 4 KB 之外，
-    /// 于是「读没读到闭合符」直接决定「加不加载」，**任何全量读实现都会在这里变红**。
+    /// 锁住扫描的有界读：闭合符在 4 KB 之外 ⇒ 该 skill 不得被加载（全量读会在这里变红），且不连累同一 root 下的正常条目。
     #[test]
     fn test_scan_ignores_frontmatter_closing_beyond_head() {
         let root = temp_dir("fm_beyond_head");
@@ -1371,12 +1098,7 @@ mod tests {
         );
     }
 
-    /// **变异目标**：把 [`load_body`] 的 `read_prefix(path, body_read_limit(cap))` 换回
-    /// `std::fs::read(path)`（= 全量读）⇒ 闭合符被读到 ⇒ 正文被正确剥出 `正文标记` ⇒ 本用例红。
-    ///
-    /// 有界读的**可见后果**在此直接暴露：读的上限（`cap + 4 KB`）之内找不到闭合符 ⇒
-    /// 解析器按「无 frontmatter」处理 ⇒ frontmatter 原文进正文、尾部标记读不到。
-    /// 这是**有界性换（不可见的）内存上界**的已知代价，本用例把它钉成契约。
+    /// 锁住正文加载的有界读：读上限（`cap + 4 KB`）之内找不到闭合符 ⇒ 尾部标记不得出现、且必须附截断提示（有界不是读不到东西）。
     #[test]
     fn test_load_body_read_is_bounded() {
         let root = temp_dir("body_bounded");
@@ -1399,8 +1121,7 @@ mod tests {
 
     // ──────────────────── 7. 同名：project > user，整条替换 ────────────────────
 
-    /// **变异自检**：把 `Scope::priority` 的 User/Project 对调（或把 `normalise` 的比较写成 `<`），
-    /// 本用例红（拿到的会是 user 的 path）。
+    /// 锁住同名遮蔽：project 胜且**整条替换**（字段级合并会让标志跟被遮蔽那条走）。
     #[test]
     fn test_shadow_project_wins_whole_entry_and_reports_one_diagnostic() {
         let project = temp_dir("proj_root");
@@ -1461,8 +1182,7 @@ mod tests {
 
     // ──────────────────── 8. 排序 / 去重与输入顺序无关 ────────────────────
 
-    /// **变异自检**：把 `normalise` 的 `BTreeMap` 换成按插入顺序的 `Vec`（去掉升序），
-    /// 本用例红（正序喂入得到 `a, b, dup`，逆序喂入得到 `dup, b, a`）。
+    /// 锁住归一与输入顺序无关（含按 `command` 升序）。
     #[test]
     fn test_catalogue_is_order_independent() {
         let raw = vec![
@@ -1700,11 +1420,7 @@ mod tests {
 
     // ──────────── 13. 不可信输入进 XML：转义 + 目录名注入面 ────────────
 
-    /// **变异目标**：去掉 [`escape_xml`] 的 `<`（或 `&`）分支 ⇒ 本用例红。
-    ///
-    /// 用的是**真实命中**的语料形状：`~/.claude/skills/lark-event/SKILL.md` 的 description
-    /// 含 `` `lark-cli event consume <EventKey>` `` —— 不转义时目录行里是裸 `<EventKey>`，
-    /// 会破坏外层 `<available_skills>` 的结构。
+    /// 锁住目录行的 XML 转义：裸 `<` 会破坏 `<available_skills>` 结构，且 `&` 与其余字符同趟处理（不得出现 `&amp;lt;`）。
     #[test]
     fn test_catalogue_lines_escape_xml() {
         let (entry, _) = scan_one(
@@ -1742,13 +1458,11 @@ mod tests {
         );
     }
 
-    /// **变异目标**：去掉 [`escape_xml`] 的 `"` 分支 ⇒ 本用例红（属性值里的裸引号会把信封的
-    /// 属性当场截断）。同时钉住「**正文绝不转义**」—— 正文是 markdown，转义是内容损坏。
+    /// 锁住信封属性必须转义、正文绝不转义（正文是 markdown，转义即内容损坏）。
     #[test]
     fn test_expand_invocation_escapes_attributes_but_not_body() {
         let root = temp_dir("escape_attr");
-        // 目录名同时含 `"` 与 `&`：两者都在 `name=` / `location=` 属性值里
-        //（目录名不是空白 / 控制字符 ⇒ 合法，不会被 `scan_root` 丢掉）。
+        // 目录名同时含 `"` 与 `&`：都不是空白 / 控制字符 ⇒ 合法。
         let command = "q\"uote&x";
         let md = write_skill(
             &root,
@@ -1776,8 +1490,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// **变异目标**：注释掉 `scan_root` 里的目录名检查 ⇒ 本用例红（含 `\n` 的目录会加载，
-    /// 目录行「一行变两行」，伪造出一条 `- fake: … (location: …)` 条目）。
+    /// 锁住目录名注入面：含换行 / 制表符 / ANSI 的目录整条丢弃并各产一条单行诊断，目录里不得出现伪造条目。
     #[test]
     fn test_directory_name_with_control_chars_is_rejected() {
         let root = temp_dir("bad_dirname");
@@ -1876,8 +1589,7 @@ mod tests {
         assert!(entry.model_visible);
     }
 
-    /// 其余 key（`version` / `metadata` / `license` / `argument-hint`）整体忽略，
-    /// 且不因嵌套里的 `[...]` 产假诊断。
+    /// 锁住其余 key（`version` / `metadata` / `license` / `argument-hint`）整体忽略，且嵌套的 `[...]` 不产假诊断。
     #[test]
     fn test_unknown_keys_and_nesting_ignored() {
         let (entry, diags) = scan_one(
@@ -1905,8 +1617,7 @@ mod tests {
         std::fs::write(&md, "---\ndescription: 描述\n---\n改过了\n").unwrap();
         assert_eq!(load_body(&md, 4096).unwrap(), "改过了\n");
 
-        // 超限：截断落在 char 边界上 + 附提示行
-        // "改过了\n"：'改'(0..3) '过'(3..6) '了'(6..9) '\n'(9) ⇒ 上限 6 恰好落在边界上
+        // 超限：截断落在 char 边界上 + 附提示行（'改'(0..3) '过'(3..6) '了'(6..9) '\n'(9)）。
         let capped = load_body(&md, 6).unwrap();
         assert_eq!(
             capped,

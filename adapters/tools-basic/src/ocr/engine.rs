@@ -1,64 +1,31 @@
-//! OCR 后端的**探测**、argv 构造、候选链，以及结果落盘（设计 `docs/arch/ocr-tool/design.md`
-//! §2 / §3.4）。
-//!
-//! 本模块只做「有哪些后端、怎么叫它、结果写哪」；**不 spawn**（spawn 归 `mod.rs` 走
-//! `exec::run_bounded`），**不解析**（解析归 `tsv.rs`）。故它是**同步、零 tokio**的。
-//!
-//! # 为什么是 `enum Kind` + 穷尽 `match`，不是 `dyn OcrBackend`
-//!
-//! 判据（design §2.1 补精确，本仓沿用它）：
-//!
-//! > 差异若落在「有界输入 → 有界输出的纯函数」里，即使代码形状不同，仍按数据差异处理
-//! > （表 + 穷尽 `match`）；只有当差异跨出纯函数（持状态 / 需签名 / 需 crate 外实现 /
-//! > 需在单次调用内多态派发）时，才升级为 trait。
-//!
-//! 两个后端的差异全是「名字、argv 形状、`lang` 是否生效」这类**数据**：`match` 漏臂是编译
-//! 错误，而 `Vec<Box<dyn>>` 漏填会静默少一个后端。故 `Kind` **刻意不加** `#[non_exhaustive]`
-//! —— 本 crate 内的穷尽性是设计要点，加在最内层反而把它挡掉。
-//!
-//! **加第三后端的改动面**：1 个枚举变体 + 3 个 `match` 臂 + 1 行顺序表。零个新解析函数
-//! （线上格式统一为 TSV，见 `tsv.rs` 模块头的列序契约）。
-//!
-//! # 探测**纯路径扫描**：不 fork、不跑 `--version`
-//!
-//! 与 [`SearchBackends`](crate::exec::SearchBackends) 同口径（ADR-0015）：只复用
-//! `exec::find_in_path` 的目录扫描。macOS 上 `swift` 存在 **≠** Vision 能用（TCC 权限、
-//! 沙箱、部分系统版本对部分格式直接失败），而探测无从知道 —— 那正是候选链存在的原因：
-//! 「探到的都试一遍，成功即停」（§2.2）。
+//! OCR 后端的探测/argv 构造/候选链/结果落盘：同步零 tokio，不 spawn、不解析；探测只扫路径，不 fork。
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::exec::find_in_path;
 
-/// Vision 段的可执行名。真机上是 `swiftc` 编译出的缓存二进制，连同 `swift`（源码直跑）
-/// 一并接受：两者都能消费 `[image]` 这一形态的 argv。
+/// Vision 段的可执行名：`swiftc` 编译出的缓存二进制与 `swift`（源码直跑）都接受。
 const VISION_NAMES: &[&str] = &["vision", "swift"];
 /// Tesseract 段的候选可执行名。
 const TESSERACT_NAMES: &[&str] = &["tesseract"];
 
-/// macOS 的候选链：Vision 优先（无外部依赖、快一个数量级），Tesseract 兜底
-/// （TCC / 解码失败时它仍可能成）。长度 ≤ 2。
+/// macOS 的候选链：Vision 优先（无外部依赖、快），Tesseract 兜底；不满 2 项。
 const ORDER_MACOS: &[Kind] = &[Kind::Vision, Kind::Tesseract];
 /// 其余平台的候选链：只有 Tesseract。
 const ORDER_OTHER: &[Kind] = &[Kind::Tesseract];
 
-/// `--psm`：固定 6（「对单行图安全、对多行图不崩」）。`psm 7` 在多行图上**静默吐空**，
-/// 是读图工具最坏的失败模式（模型判定「图里没字」而非「参数错了」），故不进参数面。
+/// `--psm`：固定 6（对单行图安全、对多行图不崩）；`psm 7` 在多行图上静默吐空。
 const PSM: &str = "6";
 
-/// 落盘目录名（`<temp>/yushan-ocr/`）。结果与将来的 `bin/`（`swiftc` 产物）同根：
-/// 两者都是「下一轮就可能失效」的派生物，分两个根只会让清理语义分叉。
+/// 落盘目录名（`<temp>/yushan-ocr/`）；`swiftc` 产物也在同一根下（两者都是派生物）。
 const DIR_NAME: &str = "yushan-ocr";
 /// 落盘文件扩展名（**含点**）。
 const SUFFIX: &str = ".txt";
 /// `hash` 的 hex 位数（FNV-1a 64 位 = 8 字节 = 16 个 hex 字符）。
 const HASH_HEX_LEN: usize = 16;
 
-/// 后端种类。
-///
-/// **不加 `#[non_exhaustive]`**：本 crate 内三条 `match` 必须穷尽，新增变体时让编译器指出
-/// 全部待改点（见模块头）。
+/// 后端种类；**不加 `#[non_exhaustive]`** —— 三条 `match` 必须穷尽，新增变体由编译器指出全部待改点。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// Tesseract（`tesseract <img> stdout -l <lang> --psm 6 tsv`）。
@@ -94,10 +61,7 @@ impl Kind {
     }
 }
 
-/// 一次探测的结果：哪些后端可用。
-///
-/// 是**值**而非 `OnceLock`：注入式构造（[`OcrEngine::detect_from`]）让探测结果在测试内
-/// 确定性复现，也让「不装任何引擎的开发机」能跑全部用例（假二进制即可）。
+/// 一次探测的结果：哪些后端可用；是值而非 `OnceLock`，便于注入式构造。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OcrEngine {
     /// 已探到的可执行路径。`None` ⇒ 该后端不可用。
@@ -111,9 +75,7 @@ impl OcrEngine {
         Self::detect_from(&std::env::var("PATH").unwrap_or_default())
     }
 
-    /// 按给定 `PATH` 字符串探测（**注入式**：不读进程 env）。
-    ///
-    /// **纯路径扫描**：目录顺序即优先级，命中「是文件 + 带可执行位」即返回。
+    /// 按给定 `PATH` 字符串探测（注入式、不读进程 env）：目录顺序即优先级，命中文件+可执行位即返回。
     pub fn detect_from(path: &str) -> Self {
         let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
         Self {
@@ -122,9 +84,7 @@ impl OcrEngine {
         }
     }
 
-    /// 候选链：mac = `[Vision, Tesseract]`，其余 = `[Tesseract]`。
-    ///
-    /// 只返回**探到的**后端，并保持链序（`mod.rs` 逐候选 spawn，成功即停）。
+    /// 候选链：mac = `[Vision, Tesseract]`，其余 = `[Tesseract]`；只含探到的后端并保持链序。
     pub fn candidates(&self) -> Vec<Kind> {
         Kind::order()
             .iter()
@@ -133,30 +93,18 @@ impl OcrEngine {
             .collect()
     }
 
-    /// 两平台安装命令提示（候选链为空时用）。
-    ///
-    /// 两平台**都给**（而不是按 `cfg!` 只给当前平台）：OCR 的失败常常是「换了台机器 /
-    /// 远程开发机」，报错正文里同时有 `xcode-select --install` 与 tesseract 安装命令，
-    /// 模型和人都无需再追问一次「我这是哪个平台」。
+    /// 两平台安装命令提示（候选链为空时用）：两平台都给，模型与人无需再问「我这是哪个平台」。
     pub fn install_hint() -> &'static str {
         "install one OCR backend: macOS `xcode-select --install` (enables Vision); \
          Debian/Ubuntu `sudo apt install tesseract-ocr tesseract-ocr-chi-sim`; \
          macOS `brew install tesseract tesseract-lang`"
     }
 
-    /// 构造该后端的 argv（**不含 prog 本体**）。
-    ///
-    /// - Tesseract：`[image, stdout, -l, lang, --psm, 6, tsv]`
-    /// - Vision：`[image]`（语言由系统自动识别，无语言旋钮 —— 故 `lang` **不被使用**，
-    ///   调用方据此在头行打 `n/a`，见 [`OcrEngine::lang_affects_cache`]）
+    /// 构造该后端的 argv（不含 prog 本体）：Tesseract = `[image, stdout, -l, lang, --psm, 6, tsv]`，Vision = `[image]`。
     pub fn argv(&self, kind: Kind, image: &Path, lang: &str) -> Vec<String> {
         let image = image.display().to_string();
         match kind {
-            // `stdout` **必须紧跟 image**：tesseract 的用法是
-            // `tesseract imagename outputbase [options...] [configfile...]`，第二个位置参数
-            // 是输出基名 —— 缺了它，`-l` 就被当成文件基名，结果写进 `./-l.tsv`，其余参数
-            // 被当成 configfile（stderr 报 `Can't open ...` 但不致命，语言退化成默认），
-            // 而 **exit 仍是 0、stdout 全空**。`stdout` 放进 options 之后同样无效。
+            // `stdout` 必须紧跟 image：第二个位置参数是输出基名，缺了会让 `-l` 被当成基名，`exit 0` 但 stdout 全空。
             Kind::Tesseract => vec![
                 image,
                 "stdout".to_owned(),
@@ -178,10 +126,7 @@ impl OcrEngine {
         }
     }
 
-    /// `lang` 是否参与缓存键（Tesseract = `true`，Vision = `false`）。
-    ///
-    /// Vision 不消费 `lang`，若仍把它算进哈希，同一张图按 `lang` 会落多份**内容完全相同**
-    /// 的文件 —— 且模型会误以为参数生效了。
+    /// `lang` 是否参与缓存键：Vision 不消费 `lang`，算进去会落多份内容完全相同的文件。
     pub fn lang_affects_cache(kind: Kind) -> bool {
         match kind {
             Kind::Tesseract => true,
@@ -189,9 +134,7 @@ impl OcrEngine {
         }
     }
 
-    /// 头行里该后端**应显示**的 `lang`（Tesseract = 生效值，Vision = `n/a`）。
-    ///
-    /// 不打 `n/a` 而回显入参，模型就会以为 `lang` 在 Vision 下生效了。
+    /// 头行里该后端应显示的 `lang`（Vision = `n/a`）：回显入参会让模型以为它在 Vision 下生效了。
     pub fn header_lang(kind: Kind, lang: &str) -> &str {
         match kind {
             Kind::Tesseract => lang,
@@ -204,23 +147,12 @@ impl OcrEngine {
 pub struct Spill;
 
 impl Spill {
-    /// OCR 落盘目录：`std::env::temp_dir()/yushan-ocr/`。
-    ///
-    /// **不建 `YUSHAN_OCR_DIR`**：目录走构造器注入（比 env 强：无 `env_lock`、无并行污染、
-    /// 无 `EnvRestore`）。本函数只给**默认值**。
+    /// OCR 落盘目录默认值 `temp_dir()/yushan-ocr/`；目录走构造器注入，不开环境变量。
     pub fn dir() -> PathBuf {
         std::env::temp_dir().join(DIR_NAME)
     }
 
-    /// 把 `content` **原样**（不截断）落到 `<ocr_dir>/<stem>-<16hex>.txt`，返回**绝对路径**。
-    ///
-    /// - **全量**：入参是什么就写什么。调用方若要先截断再写，就会得到一个「模型以为读全了」
-    ///   的半个文件 —— 截断只允许发生在**回显**上，不发生在写入上。
-    /// - **幂等**：hash 取自 `image_bytes ‖ lang ‖ granularity`，同图同参 ⇒ 同名 ⇒ `rename`
-    ///   覆盖旧文件。Vision 下 `lang` 不参与（[`OcrEngine::lang_affects_cache`]）。
-    /// - **原子**：先写唯一 tmp（含 `pid` + 进程内原子序号，并行安全），再 `rename`。
-    ///   读者永不见半个文件 —— 这也是 `is_concurrency_safe = true` 的前提。
-    /// - 目录不存在就建：系统清理临时目录后工具不该永久失效。
+    /// 把 `content` 原样（不截断）落到 `<ocr_dir>/<stem>-<16hex>.txt` 并返回绝对路径；先写 pid+序号 的 tmp 再 rename，读者永不见半个文件。
     pub fn write(
         ocr_dir: &Path,
         stem: &str,
@@ -251,14 +183,7 @@ impl Spill {
     }
 }
 
-/// `<stem>-<16hex>.txt` —— 落盘文件名的**唯一定义**。
-///
-/// hash 的对象是 `image_bytes ‖ lang ‖ granularity`：图像**内容**而非路径（同一张图换个
-/// 文件名不该多一份），`lang` 只在它真正生效的后端上参与，`granularity` 区分
-/// 行级 / 词级（同一张图的两种输出**内容不同**，绝不能共用一个文件）。
-///
-/// `lang` 与 `granularity` 之间插 `\0` 分隔：否则 `lang="a", word_boxes=true` 与
-/// `lang="a\0w"` 这类拼接会撞到同一个字节流。
+/// `<stem>-<16hex>.txt` —— 落盘文件名的唯一定义：hash 对象是 `image_bytes ‖ lang ‖ granularity`（用内容不用路径，`\0` 分隔防拼接撞车）。
 fn file_name(stem: &str, image: &Path, lang: &str, kind: Kind, word_boxes: bool) -> String {
     let mut buf = image_bytes(image);
     if OcrEngine::lang_affects_cache(kind) {
@@ -274,21 +199,12 @@ fn file_name(stem: &str, image: &Path, lang: &str, kind: Kind, word_boxes: bool)
     )
 }
 
-/// 读图像内容用于哈希。
-///
-/// 读不到（文件在校验与落盘之间被删 / 权限变了）时**退化为空字节**而非报错：落盘是结果的
-/// 投递方式，它不该因为「哈希算不出来」而失败 —— 此时所有同类失败共用一个名字，覆盖写仍然
-/// 安全（内容就是结果本身）。目录名与空图不会撞车，因为 stem 里带图名。
+/// 读图像内容用于哈希；读不到就退化为空字节而非报错（落盘不该因哈希失败而失败）。
 fn image_bytes(image: &Path) -> Vec<u8> {
     std::fs::read(image).unwrap_or_default()
 }
 
-/// FNV-1a 64 位。**手写**，与 `tools-web::store::fnv1a64` 同算法、同理由：
-/// `std` 的 `DefaultHasher` 输出**跨 Rust 版本不保证稳定**（实现允许变、也确实变过）——
-/// 同一张图在升级工具链后会落到**另一个文件**，目录里堆满「同一张图的另一份」。
-///
-/// 这是本仓**唯一允许的重复实现**：`tools-web` 是另一个 crate，跨 crate 复用它会给
-/// `tools-basic` 引入反向依赖。8 行、零依赖、永久稳定，比一条错的依赖边便宜。
+/// FNV-1a 64 位（手写）：`std` 的 `DefaultHasher` 跨 Rust 版本不保证稳定，会让同一张图升级后落到另一个文件。
 fn fnv1a64(bytes: &[u8]) -> u64 {
     /// FNV 规范的 offset basis（64 位）。
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -303,10 +219,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// 唯一 tmp 路径：`<name>.<pid>.<进程内原子序号>.tmp`。
-///
-/// pid + 原子序号两者都要：多实例（不同 pid）与并行测试（同 pid 多线程）都会同时写同名
-/// 目标 —— 共用一个 tmp 名会互相截断，或让 `rename` 读到半个文件。
+/// 唯一 tmp 路径：`<name>.<pid>.<进程内原子序号>.tmp` —— pid 与序号两者都要，否则多实例/并行测试会互相截断。
 fn unique_tmp_path(dir: &Path, name: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -399,10 +312,7 @@ mod tests {
 
     // ── argv ──
 
-    /// tesseract 的 argv 是**固定形态**（`--psm 6`、`tsv` 收尾不可漂移）。
-    ///
-    /// `stdout` 必须紧跟 image：第二个位置参数是 outputbase，缺了它结果会写进文件而
-    /// stdout 全空（见 [`OcrEngine::argv`] 的注释）。
+    /// tesseract 的 argv 是固定形态（`--psm 6`、`tsv` 收尾），且 `stdout` 必须紧跟 image。
     #[test]
     fn tesseract_argv_is_fixed_shape() {
         let engine = OcrEngine::detect_from("");
@@ -420,10 +330,7 @@ mod tests {
         );
     }
 
-    /// 回归：`stdout` 必须在 `-l` **之前**、且**紧邻** image —— 少写一个位置参数就整条失效。
-    ///
-    /// 少了它 ⇒ tesseract 把 `-l` 当 outputbase，结果写进 `./-l.tsv`、stdout 全空、exit 0
-    /// （静默失败）；挪到 options 之后 ⇒ 同样无效。两种都不会被退出码发现。
+    /// 回归：`stdout` 必须在 `-l` 之前且紧邻 image —— 少了或挪位置都会 `exit 0` + stdout 全空（静默失败）。
     #[test]
     fn tesseract_stdout_is_the_second_positional() {
         let engine = OcrEngine::detect_from("");

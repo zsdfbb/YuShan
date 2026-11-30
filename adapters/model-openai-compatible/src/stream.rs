@@ -12,30 +12,14 @@ pub enum StreamEvent {
         tool_calls: Option<Vec<ChunkToolCall>>,
         /// 该 chunk 的 `finish_reason`（最后一个非 `None` 值即终止原因）。
         finish_reason: Option<String>,
-        /// 该 chunk 携带的 usage。仅当服务端在流式末包附带统计时出现
-        /// （OpenAI 系需请求 `stream_options.include_usage`）。
+        /// 该 chunk 携带的 usage：仅当服务端在流式末包附带统计时出现（OpenAI 系需请求 `stream_options.include_usage`）。
         usage: Option<ChatUsage>,
     },
     Done,
     Error(String),
 }
 
-/// 把一段字节喂入行缓冲，**每解析出一行就立即回调**。
-///
-/// 这是 [`parse_sse_stream`] 的可测核心：入参不是 `reqwest::Response`，
-/// 因此可以用人造字节流做单元测试（含 TCP 分片场景）。
-///
-/// **缓冲是字节级的**（`Vec<u8>`）：TCP 分片可能切在一个多字节 UTF-8 字符
-/// （中文/emoji）的**中间**，若对每个 chunk 单独做 `from_utf8_lossy`，半个字符
-/// 会被替换成 U+FFFD 造成不可逆损坏。因此这里只在**字节层面**找 `\n`，
-/// **仅对已闭合的完整行**做 UTF-8 解码——此时该行不跨片，多字节字符必然完整。
-/// 未闭合的字节（可能只是某个字符的前半截）原样留在 `buffer`，等下一片凑齐。
-///
-/// 支持跨 chunk 的行边界——不完整的行留在 `buffer` 里，等下一段字节到达后继续。
-/// 返回 `Ok(true)` 表示已收到 `data: [DONE]`，调用方应停止读取。
-///
-/// 非 JSON 的 `data:` 行**跳过**（现状如此）；`StreamEvent::Error` 交由调用方
-/// 通过 `on_event` 决定如何处置。
+/// 把一段字节喂入行缓冲，每解析出一行就立即回调；返回 `Ok(true)` 表示已收到 `data: [DONE]`。
 pub fn feed_sse_bytes<F>(
     buffer: &mut Vec<u8>,
     chunk: &[u8],
@@ -77,8 +61,7 @@ where
                     usage,
                 })?;
             } else if let Some(usage) = usage {
-                // usage 尾包通常 `choices: []`——没有 delta 可发，但统计必须上报，
-                // 否则流式 token 计数会丢失。
+                // usage 尾包通常 `choices: []`，没有 delta 可发但统计必须上报，否则流式 token 计数会丢失。
                 on_event(StreamEvent::Delta {
                     content: None,
                     reasoning_content: None,
@@ -92,19 +75,10 @@ where
     Ok(false)
 }
 
-/// 错误链的诊断深度上限（含首段）。
-///
-/// 必须有上限：`source()` 的某个实现可能返回自引用链，无界跟进会死循环。
-/// 八层足以覆盖 `reqwest` → `hyper` → `h2` → `io` 这类现实深度。
+/// 错误链的诊断深度上限（含首段）：必须有上限，`source()` 的某个实现可能返回自引用链，无界跟进会死循环。
 const ERROR_CHAIN_MAX_DEPTH: usize = 8;
 
-/// 把错误连同 `source()` 链拼成一行诊断，形如 `外层 ← 内层 ← 最内层`。
-///
-/// `reqwest::Error` 的 `Display` 只说 `error decoding response body`，真正的根因
-/// （`unexpected eof`、`connection reset by peer` 等）只在 `source()` 链里 ——
-/// 丢弃它等于丢掉断流排障的唯一线索。
-///
-/// 相邻两层文本完全相同时只保留一层：有些 crate 的 `source()` 直接回指自身。
+/// 把错误连同 `source()` 链拼成一行诊断 `外层 ← 内层 ← 最内层`，相邻同文层只留一层（有些 crate 的 `source()` 回指自身）。
 fn describe_error_chain(error: &dyn std::error::Error) -> String {
     let mut described = error.to_string();
     let mut last = described.clone();
@@ -127,21 +101,10 @@ fn describe_error_chain(error: &dyn std::error::Error) -> String {
     described
 }
 
-/// 流空闲超时错误消息的标记子串。
-///
-/// `complete` 用它从其他流阶段错误里区分出**可重试**的空闲超时（属传输层）：
-/// 构造与匹配共用同一常量，避免两处措辞漂移。
+/// 流空闲超时错误消息的标记子串：`complete` 用它区分出可重试的空闲超时，构造与匹配共用同一常量避免措辞漂移。
 pub const IDLE_TIMEOUT_MARKER: &str = "stream idle timeout";
 
-/// 从 OpenAI 兼容 API 解析 SSE 流，**边解析边回调** `on_event`。
-///
-/// 每解析出一行就立刻回调，不先攒成 `Vec`——这是「增量实时推送」的前提。
-/// 传输层错误回调 [`StreamEvent::Error`]（不在此返回 `Err`），让调用方统一
-/// 在流结束时收敛；`on_event` 自身的错误则原样上抛。
-///
-/// `idle` 是**流空闲超时**：相邻两次字节到达的最长间隔。每一次 `stream.next()`
-/// 都被它包住 —— 「接受连接但不应答」的黑洞端点否则会让 `complete` 永久挂起，
-/// 而「没有失败」就「没有重试」。
+/// 从 OpenAI 兼容 API 解析 SSE 流，边解析边回调 `on_event`：传输层错误回调 [`StreamEvent::Error`] 不在此返回 `Err`，`on_event` 自身的错误原样上抛。
 pub async fn parse_sse_stream<F, B>(
     response: Response,
     idle: std::time::Duration,
@@ -289,12 +252,7 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n";
         assert!(!buffer.is_empty());
     }
 
-    /// 6. **跨分片多字节 UTF-8 回归**：一个汉字的 3 字节被 TCP 切在中间
-    ///    （`你` = E4 B8 AD，先喂 E4，再喂 B8 AD），不得出现 U+FFFD。
-    ///
-    ///    修复前 buffer 为 `String` 且逐 chunk `from_utf8_lossy`，
-    ///    两个半截都变 U+FFFD → 解析出 `���`；修复后按字节缓冲，
-    ///    只为完整行解码，拼出的必是 `你好世界`。
+    /// 6. 跨分片多字节 UTF-8 回归：`你` 的 3 字节被 TCP 切在中间也不得出现 U+FFFD（须按字节缓冲、只为完整行解码）。
     #[test]
     fn feed_sse_bytes_preserves_multibyte_utf8_split_across_chunks() {
         let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好世界\"}}]}\n"
@@ -335,8 +293,7 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n";
         assert_eq!(contents, vec![Some("nospace".to_string())]);
     }
 
-    /// 8. 末包只给 `finish_reason`、不含 `delta` 字段时仍能解析，
-    ///    且 `finish_reason` 被捕获（不得因缺 `delta` 整行反序列化失败被跳过）。
+    /// 8. 末包只给 `finish_reason`、不含 `delta` 字段时仍能解析且 `finish_reason` 被捕获。
     #[test]
     fn feed_sse_bytes_parses_chunk_without_delta_field() {
         // 注意：JSON 里**没有** `"delta"` 键
@@ -403,9 +360,7 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n";
         layer
     }
 
-    /// 10. `source()` 链按 `外层 ← 内层` 拼成一行 —— 底层根因不得被丢弃。
-    ///
-    /// 变异：改回 `error.to_string()`（只取首段）⇒ 本用例变红。
+    /// 10. `source()` 链按 `外层 ← 内层` 拼成一行，底层根因不得被丢弃。
     #[test]
     fn describe_error_chain_joins_source_chain() {
         let error = error_chain(&["outer", "middle", "root cause"]);

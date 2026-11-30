@@ -1,18 +1,4 @@
-//! 流式 `usage` 门控与 400 一次性回退的端到端验收。
-//!
-//! 背景：流式改造后 `usage` 依赖 `ProviderCompat::supports_stream_usage`。
-//! env-var 配置（`YUSHAN_API_BASE/KEY`）下 provider 落为 `custom` → `standard()`。
-//! 本文件覆盖两件事：
-//!
-//! 1. `standard()` 默认开启 `stream_options.include_usage` → env-var 用户也能拿到
-//!    token 统计（回归的另一半）。
-//! 2. 严格校验的端点若因该字段返回 400，则剥掉该字段**只重试一次**，请求成功但
-//!    本次 usage 为 0；若请求本来就没带该字段，则 400 直接失败、不重试。
-//!
-//! 本地 mock 只需回环地址，运行前需绕过代理：子进程测试经 `Command` 的
-//! per-child `.env()` 注入（不碰父进程 env）；进程内测试用 `reqwest::Client`
-//! 的 `.no_proxy()` 直连，均不改写进程级环境变量——避免同一测试二进制内
-//! 并行执行时互相污染。
+//! 流式 `usage` 门控与 400 一次性回退的端到端验收：env-var 配置默认开启 `stream_options.include_usage`；端点因此返回 400 时剥掉该字段只重试一次，本次 usage 为 0（原本就没带该字段则直接失败不重试）。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -26,9 +12,7 @@ use ys_model_openai_compat::{
     OpenAICompatibleConfig, OpenAICompatibleModel, compat::ProviderCompat,
 };
 
-// ---------------------------------------------------------------------------
 // 本地 mock HTTP 服务
-// ---------------------------------------------------------------------------
 
 /// 一次 mock 运行的配置。
 struct MockConfig {
@@ -50,10 +34,7 @@ impl Default for MockConfig {
     }
 }
 
-/// 回环地址上的极简 HTTP/1.1 mock：每个连接处理一个请求后关闭。
-///
-/// 用 std 手写而非引入测试依赖；`Connection: close` 保证 reqwest 每次请求新开连接，
-/// 从而两个请求可被分别记录、计数。
+/// 回环地址上的极简 HTTP/1.1 mock：`Connection: close` 保证 reqwest 每次请求新开连接，两请求可分别计数。
 struct MockServer {
     port: u16,
     bodies: Arc<Mutex<Vec<String>>>,
@@ -131,11 +112,7 @@ fn serve_once(
     emit_usage: bool,
     bodies: &Arc<Mutex<Vec<String>>>,
 ) -> std::io::Result<()> {
-    // 监听 socket 是非阻塞的（accept 轮询 stop 标志需要）。在 macOS/BSD 上
-    // `accept()` 返回的连接**会继承**监听 socket 的 O_NONBLOCK，导致下面的
-    // `set_read_timeout` 被忽略、`read` 在客户端字节到达前就返回 EAGAIN——
-    // mock 随即断开连接，客户端报 "connection closed before message completed"。
-    // 显式复位为阻塞模式，让 `set_read_timeout` 真正生效。
+    // macOS/BSD 上 accept 的连接会继承监听 socket 的 O_NONBLOCK ⇒ read 在字节到达前返回 EAGAIN；显式复位为阻塞模式才能让 `set_read_timeout` 生效。
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
 
@@ -174,9 +151,7 @@ fn serve_once(
     body.truncate(content_length);
     let body = String::from_utf8_lossy(&body).to_string();
 
-    // **目录请求与 chat 请求分流**：`--json` / `-p` 启动时会拉一次 `/v1/models`
-    // （为解析厂商自报的 context window），它**不是**模型调用，不该计入
-    // 「发了几次 chat 请求」的断言。
+    // 目录请求与 chat 请求分流：`/v1/models` 不是模型调用，不该计入「发了几次 chat 请求」。
     let request_path = headers
         .lines()
         .next()
@@ -224,9 +199,7 @@ fn write_response(
     stream.flush()
 }
 
-// ---------------------------------------------------------------------------
 // `--json` 输出解析
-// ---------------------------------------------------------------------------
 
 /// 取 `--json` 输出中某事件（如 `RunFinished`）的 payload。
 fn event_payload(stdout: &str, name: &str) -> Option<serde_json::Value> {
@@ -236,9 +209,7 @@ fn event_payload(stdout: &str, name: &str) -> Option<serde_json::Value> {
     })
 }
 
-// ---------------------------------------------------------------------------
 // 子进程辅助
-// ---------------------------------------------------------------------------
 
 fn isolate_home(tag: &str) -> std::path::PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -275,12 +246,9 @@ fn run_json(api_base: &str, task: &str, home: &std::path::Path) -> Output {
         .expect("spawn ys-coding-agent")
 }
 
-// ---------------------------------------------------------------------------
 // 测试
-// ---------------------------------------------------------------------------
 
-/// 1. env-var 配置（custom → standard）＋容忍 `stream_options` 的 mock：
-///    token 统计必须正确（不再是 0），且请求带了 `stream_options`。
+/// env-var 配置（custom → standard）＋容忍 `stream_options` 的 mock：token 统计必须正确，且请求带了 `stream_options`。
 #[test]
 fn env_var_config_captures_stream_usage() {
     let server = MockServer::start(MockConfig::default());
@@ -325,11 +293,7 @@ fn env_var_config_captures_stream_usage() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// app 不设输出上限：请求体**不含** `max_tokens` ⇒ 交给 provider 自身的模型上限
-/// （DeepSeek 单次可达 ~200k）。这是「绝不人为把模型掐断」的线上保证。
-///
-/// 变异：把 `apps/coding-agent/src/main.rs` 的 `max_tokens: None` 改回 `Some(4096)`
-/// ⇒ 请求体里出现 `"max_tokens":4096` ⇒ 本用例变红。
+/// app 不设输出上限：请求体不含 `max_tokens`，交给 provider 自身的模型上限（绝不人为把模型掐断）。
 #[test]
 fn request_omits_max_tokens_so_provider_uses_its_own_limit() {
     let server = MockServer::start(MockConfig::default());
@@ -354,9 +318,7 @@ fn request_omits_max_tokens_so_provider_uses_its_own_limit() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// 2. env-var 配置＋对 `stream_options` 返回 400 的 mock：
-///    剥掉该字段重试一次后成功；回退警告进入日志文件而非 stderr；
-///    第二次请求不含 `stream_options`；本次 `RunFinished.usage` 为 0。
+/// 端点对 `stream_options` 返回 400：剥离后重试一次即成功，第二次请求不含该字段，本次 usage 为 0，回退警告只进日志文件。
 #[test]
 fn endpoint_rejecting_stream_options_falls_back_once() {
     let server = MockServer::start(MockConfig {
@@ -424,13 +386,10 @@ impl ModelEventSink for NullSink {
     }
 }
 
-/// 3. 请求本来就没带 `stream_options`（`supports_stream_usage = false`）
-///    遇到 400 → 直接失败、**不重试**（只发 1 次请求）。
+/// 请求本来就没带 `stream_options`（`supports_stream_usage = false`）遇 400 ⇒ 直接失败、不重试。
 #[tokio::test]
 async fn no_fallback_when_request_lacks_stream_options() {
-    // 回环无代理：用 per-client `.no_proxy()` 绕过代理，**不改进程级 env**。
-    // 改写进程 env（set_var/remove_var）会与同 binary 内并行测试的 env 读取
-    // （含 `Command` 继承 env 时的 `environ` 读取）产生数据竞争，属必须消除的隐患。
+    // per-client `.no_proxy()` 绕过代理：改写进程 env 会与同 binary 内并行测试的 env 读取产生数据竞争。
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()

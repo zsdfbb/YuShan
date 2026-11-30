@@ -1,25 +1,8 @@
-//! 输入历史 —— **会话内**（UI 进程内）的「敲过什么」记忆，供 `↑` / `↓` 取回。
-//!
-//! # 范围
-//!
-//! 只活在**进程内**：不落盘、不跨会话、不跨 `--resume`。记录的是用户**提交过的原文**
-//! （含 `/` 命令，多行原文原样保存）。`/new` / `/resume` 都**不清空**它 —— 它记的是
-//! 「你敲过什么」，不是会话内容，清掉只会让用户重敲。
-//!
-//! # 浏览态与草稿
-//!
-//! 取历史是**有状态**的：第一次 `↑` 先把输入框里的现有内容存成草稿，再翻到最新一条；
-//! 之后 `↑` 一路往旧走，`↓` 往新走，**越过最新一条就还原草稿并退出浏览态**（readline
-//! 语义）。没有浏览态时 `↓` 不归这里 —— 那是聊天滚动。
-//!
-//! 提交（[`InputHistory::record`]）会退出浏览态并清掉草稿：那一份草稿已经被用户
-//! 改写成提交内容了。
+//! 输入历史 —— **会话内**（UI 进程内）的「敲过什么」记忆，供 `↑` / `↓` 取回（readline 语义：首次 `↑` 存草稿，越过最新一条还原草稿并退出浏览态）。
 
 use std::collections::VecDeque;
 
 /// 保留条目上限：超出丢**最旧**的（`VecDeque` 头部）。
-///
-/// 200 条足以覆盖一次会话里的翻找；再多的价值低于它占的内存与「翻不到头」的困惑。
 const MAX_ENTRIES: usize = 200;
 
 /// 会话内输入历史 + 浏览游标。
@@ -52,10 +35,7 @@ impl InputHistory {
         self.cursor.is_some()
     }
 
-    /// 记一条**已提交**的原文。
-    ///
-    /// 与上一条**逐字相同**的不重复入栈（连按两次 Enter 只留一条）；空白串由调用方
-    /// 过滤（[`crate::events`] 的 `submit` 只在非空白时才走到这里）。
+    /// 记一条**已提交**的原文；与上一条**逐字相同**的不重复入栈，空白串由调用方过滤。
     pub fn record(&mut self, text: &str) {
         self.reset_nav();
         if self.entries.back().is_some_and(|last| last == text) {
@@ -67,10 +47,7 @@ impl InputHistory {
         }
     }
 
-    /// `↑` 取**更旧**的一条。返回 `Some` 表示输入框应换成它；`None` = 不动输入框。
-    ///
-    /// - 不在浏览态 ⇒ 先存草稿（`current`），返回**最新**一条。
-    /// - 已在**最旧**一条 ⇒ 停在原地（仍返回它，按键不生效但不报错）。
+    /// `↑` 取**更旧**的一条，`None` = 不动输入框：非浏览态先存草稿再给最新一条，已在最旧一条则停在原地。
     pub fn prev(&mut self, current: &str) -> Option<String> {
         let last = self.entries.len().checked_sub(1)?;
         let index = match self.cursor {
@@ -86,26 +63,20 @@ impl InputHistory {
         self.entries.get(index).cloned()
     }
 
-    /// `↓` 取**更新**的一条；越过最新一条时还原草稿并退出浏览态。
-    ///
-    /// 不在浏览态 ⇒ `None`（`↓` 归聊天滚动，不由本类型解释）。
+    /// `↓` 取**更新**的一条；越过最新一条时还原草稿并退出浏览态，不在浏览态则返回 `None`（那是聊天滚动）。
     pub fn next_entry(&mut self) -> Option<String> {
         let index = self.cursor?;
         if index + 1 < self.entries.len() {
             self.cursor = Some(index + 1);
             return self.entries.get(index + 1).cloned();
         }
-        // 最新一条再往下 ⇒ 回到用户原本在写的东西。
         // **先取出草稿再复位** —— `reset_nav()` 会清掉 `draft`，顺序反过来就永远还空串。
         let draft = std::mem::take(&mut self.draft);
         self.reset_nav();
         Some(draft)
     }
 
-    /// 退出浏览态并丢弃草稿。
-    ///
-    /// 提交与「回放替换会话」都会调用：前者说明草稿已被改写，后者说明输入框已换归属，
-    /// 留着游标只会指向一份不再对得上的上下文。
+    /// 退出浏览态并丢弃草稿：提交与「回放替换会话」都会调用。
     pub fn reset_nav(&mut self) {
         self.cursor = None;
         self.draft.clear();
@@ -139,13 +110,7 @@ mod tests {
         assert!(h.is_browsing());
     }
 
-    /// `↓` 往新走，越过最新一条 ⇒ 还原**进入浏览前**的草稿并退出浏览态。
-    ///
-    /// 草稿的来源也在这里钉住：输入框**非空**时首次 `prev` 就把它完整存下（含多行与
-    /// CJK，不按行切），所以「边写边翻历史」不会丢已敲的内容。
-    ///
-    /// 变异：① `prev` 的 `None` 分支不存草稿 ⇒ `draft` 断言红；
-    /// ② `next_entry` 直接返回空串而不还草稿 ⇒ 草稿断言红。
+    /// `↓` 越过最新一条 ⇒ 还原**进入浏览前**的草稿（输入框非空时首次 `prev` 就完整存下，不按行切）。
     #[test]
     fn test_next_restores_draft_and_leaves_browsing() {
         let mut h = InputHistory::new();
@@ -168,8 +133,6 @@ mod tests {
     }
 
     /// 历史只有一条时，`prev` 拿它、`next_entry` 直接还草稿 —— 不返回空串。
-    ///
-    /// 变异：`next_entry` 越过最新时返回空串 ⇒ 草稿断言红。
     #[test]
     fn test_single_entry_browse_roundtrip_keeps_draft() {
         let mut h = InputHistory::new();

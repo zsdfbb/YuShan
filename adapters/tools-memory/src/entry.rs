@@ -1,31 +1,4 @@
-//! 条目与行格式：`- text (id) {src:…}`。**纯函数**。
-//!
-//! # 一行一条，没有版本号
-//!
-//! 磁盘上的 `MEMORY.md` 就是真值（设计 §4.5）：一行一条、坏行静默丢弃、不影响其余行。
-//! 行尾的 `{src:…}` 是写入时的会话 id，**只存不渲**（会撞 M4）。
-//!
-//! # `id` 的合法形状
-//!
-//! 非空、只含 `[A-Za-z0-9._-]` —— 不含空格与括号是**解析得出**的前提（`id` 在
-//! 最后一对括号里），不含空白/控制字符是**注入面**的前提（它会被渲进上下文）。
-//!
-//! [`normalize_text`] 折成单行是行格式能成立的前提：正文里的 `\n` 会凭空造出第二条
-//! 「行」，下次读盘就解不回来。
-//!
-//! # 往返的前提
-//!
-//! `render_*` → [`parse_line`] 只对**已规范化**的条目往返：`parse_line` 会对正文再跑一遍
-//! [`normalize_text`]（手写文件里的多空白也应解得出），故带首尾空白的正文读回来是折叠后的
-//! 形态。这正是 store 写入的形态，真值里不会出现未规范化的行。
-//!
-//! `id` 里的空格/控制字符被 [`is_valid_id`] 拒绝 ⇒ `parse_line` 返回 `None`（丢行而非静默截断）。
-//!
-//! # 块标签只由渲染器产出
-//!
-//! [`render_line`] 把正文里的 `</memory_index>` / `<memory_index` 中和成 `<\/memory_index` /
-//! `\<memory_index` —— 否则正文能提前闭合 `trust="untrusted"` 块，块外内容就成了可信指令。
-//! 只中和**渲进块**的那一份；[`render_disk_line`] 保持原话，磁盘真值可直接编辑。
+//! 条目与行格式（`- text (id) {src:…}`）；行/块边界只由本模块与 `render` 产出，故正文先折单行、再中和标签串。
 
 /// 一条记忆：摘要正文 + 稳定 `id` + 来源会话（只存不渲）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -63,9 +36,7 @@ pub fn is_valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// 折成**单行**：换行/回车/制表符/其他控制字符 → 空格，连续空白折叠成一个，去首尾空白。
-///
-/// 不做长度截断 —— 单条 160 B 是**写路径**的硬规则（拒绝写入，设计 §4.6），不属于本函数。
+/// 折成单行：控制字符与连续空白 → 一个空格，去首尾；截断是写路径的硬规则，不在此。
 pub fn normalize_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
@@ -83,11 +54,7 @@ pub fn normalize_text(text: &str) -> String {
     out
 }
 
-/// 注入块行：`- {text} ({id})`。**不含 `source`** —— 会话 id 是时刻形状，渲进块就撞 M4。
-///
-/// 前提：`id` 已过 [`is_valid_id`]（否则渲染出的行既伪造得出行边界、也解不回来）。
-/// [`crate::render::index_block`] 在渲染前把不合法 `id` 的条目滤掉，是这条前提的守卫。
-/// 正文里的块标签串经 [`neutralize_tags`] 中和 ⇒ 本函数是块边界的唯一产出者。
+/// 注入块行：`- {text} ({id})`，不含 `source`；前提是 `id` 已过 [`is_valid_id`]（[`crate::render::index_block`] 负责滤掉）。
 pub fn render_line(entry: &MemoryEntry) -> String {
     debug_assert!(
         is_valid_id(&entry.id),
@@ -107,20 +74,13 @@ const OPENING_TAG: &str = "<memory_index";
 /// 注入块的闭合标签。
 const CLOSING_TAG: &str = "</memory_index>";
 
-/// 中和块标签串：`</memory_index>` → `<\/memory_index`、`<memory_index` → `\<memory_index`。
-///
-/// 只加反斜杠而不删字 —— 原文仍读得懂，但不再构成标签、建不出新边界（块边界只能由渲染器
-/// 产出）。两个模式的第一个字符不同（`</` vs `<m`）、互不包含，故替换顺序无关。
+/// 中和块标签串（加反斜杠不删字）：否则正文能提前闭合 `trust="untrusted"` 块、造出可信指令。
 pub(crate) fn neutralize_tags(text: &str) -> String {
     text.replace(CLOSING_TAG, "<\\/memory_index>")
         .replace(OPENING_TAG, "\\<memory_index")
 }
 
-/// 磁盘行：形状同 [`render_line`]，但**不中和**块标签串，有 `source` 时追加 ` {src:…}`。
-///
-/// 两个函数分开是因为**同一份条目在真值与派生物里的形状不同**（设计 §4.5）：
-/// 磁盘保留回溯用的会话 id，索引不带它。`id` 的前提同 [`render_line`]；写入路径由
-/// [`crate::store::MemoryStore`] 的 `is_valid_id` 检查把关。
+/// 磁盘行：形状同 [`render_line`] 但**不中和**标签串 —— 磁盘真值必须是用户原话；有 `source` 时追加 ` {src:…}`。
 pub fn render_disk_line(entry: &MemoryEntry) -> String {
     debug_assert!(
         is_valid_id(&entry.id),
@@ -138,13 +98,7 @@ fn disk_body(entry: &MemoryEntry) -> String {
     format!("- {} ({})", normalize_text(&entry.text), entry.id)
 }
 
-/// 解析一行；**坏行返回 `None`**，由调用方静默丢弃（同 `skills::scan` 的降级取向）。
-///
-/// 行尾 `{src:…}` 可选；不是 `{src:…}` 形状的尾部花括号按**正文的一部分**处理，
-/// 不因此丢行（手写的正文可以以 `}` 结尾）。
-///
-/// 返回的正文是 [`normalize_text`] 之后的形态（手写文件里的多空白仍解得出），因此
-/// 往返成立的前提是「输入条目已规范化」；`id` 不合法（含空格/控制字符）⇒ `None`。
+/// 解析一行；坏行返回 `None` 由调用方丢弃；非 `{src:…}` 形状的尾花括号算正文（手写正文可以 `}` 结尾）。
 pub fn parse_line(line: &str) -> Option<MemoryEntry> {
     let line = line.trim();
     let rest = line.strip_prefix("- ")?;

@@ -1,35 +1,10 @@
-//! 工具在**每轮固定前缀**里的文本贡献：snippet + guideline 块 —— 全部以 `ToolPrompt` 声明。
-//!
-//! # 为什么收拢成一处声明
-//!
-//! 加一个工具的连锁点原先是**两张手抄表**：`tool_snippet` 的 `match` 臂与 `render_guidelines`
-//! 里的一条 `if tools.contains(..)`。两张表各写一遍工具名，漏改其一时编译通过、测试全绿，
-//! 提示词静默退化成 `- newtool: Custom tool` 或丢掉整块 guideline。本模块是这两者的
-//! **唯一**出处：每个工具一行 [`ToolPrompt`]，snippet 与 guideline 同处声明。
-//!
-//! # 两条彼此独立的序
-//!
-//! - **工具序**：`ToolPlugin::order` 升序（`toolset::builtin_plugins`）⇒ tools JSON 与
-//!   `Available tools:` 清单的顺序。
-//! - **guideline 序**：每块自带全局 [`GuidelineBlock::slot`]，与工具序**无关**。
-//!
-//! 两者不能合并：guideline 从 `edit` 开始而工具表从 `read` 开始；`read` 组的三块被 `grep`
-//! 的块插在中间（`grep` 的门控嵌在 `read` 组的门控体内）。按工具序或插件序展开都会重排字节
-//! ⇒ 每轮固定前缀变化 ⇒ 所有用户的 prompt cache 失效。
-//!
-//! # 归属工具只用于门控
-//!
-//! `ToolPrompt::tool` 是 `Gate::ThisTool` 的判定依据，**不是**渲染位置。跨工具门控
-//! （`edit || write`、`read` 组四工具、`read || grep`、narrate 的七个工作型工具）由
-//! [`Gate::AnyOf`] 表达，归属仍挂在其中一个工具名下（块必须先有声明者）。
+//! 工具在**每轮固定前缀**里的文本贡献（snippet + guideline，全部在此声明）：guideline 的渲染序由 [`slot`] 决定、与工具序无关 —— 乱序即改前缀字节 ⇒ 所有人的 prompt cache 失效。
 
 use ys_tool::{Gate, GuidelineBlock, Scope, ToolPrompt};
 
 use crate::prompt::SUBAGENT_SEND_DESCRIPTION;
 
-/// guideline 块的**全局位次**。升序即渲染序；`slot` 一变，前缀字节就变。
-///
-/// 用命名常量而非裸数字：顺序是契约，散落的字面量让「插一块到中间」变成重编号整表。
+/// guideline 块的**全局位次**。升序即渲染序；`slot` 一变前缀字节就变（故用命名常量 —— 插一块到中间会重编号整表）。
 pub(crate) mod slot {
     /// `edit` 组 ①：精确匹配。
     pub(crate) const EDIT_PRECISE: u16 = 0;
@@ -107,21 +82,13 @@ fn this_tool_owned(slot: u16, lines: Vec<String>) -> GuidelineBlock {
     GuidelineBlock::new(slot, Gate::ThisTool, Scope::Always, lines)
 }
 
-/// narrate 块的门控成员：**工作型**工具（读、检索、执行、写）。
-///
-/// 纯联网 / 图像 / 派发工具不在内 —— 叙述服务于「多轮工具任务里用户看不到模型的思考」，
-/// 只有这些工具会开启多轮工具序列。
+/// narrate 块的门控成员：**工作型**工具（读、检索、执行、写）；纯联网 / 图像 / 派发工具不在内。
 const NARRATE_TOOLS: &[&str] = &["read", "grep", "find", "ls", "bash", "edit", "write"];
 
 /// `read` 组的门控成员：四个只读检索工具。
 const READ_GROUP: &[&str] = &["read", "grep", "find", "ls"];
 
-/// 全部内置工具的 prompt 声明，**按工具名索引**。
-///
-/// 覆盖 16 个工具：`builtin_plugins` 的 11 条 + 父表追加段的 5 个
-/// （`bash_bg` / `subagent_async` / `subagent_send` / `todo` / `remember`）。追加段工具不在
-/// [`crate::toolset::builtin_plugins`] 里（它们由 `assembly` 造父表时追加），
-/// 但**同样**要进 `Available tools:` 清单与 guideline 展开。
+/// 全部内置工具的 prompt 声明，**按工具名索引**：不仅 11 条基础插件，父表追加段那 5 个也在这里（它们同样要进 `Available tools:` 与 guideline 展开）。
 pub(crate) fn builtin_prompts() -> &'static [ToolPrompt] {
     static PROMPTS: std::sync::OnceLock<Vec<ToolPrompt>> = std::sync::OnceLock::new();
     PROMPTS.get_or_init(build)
@@ -392,10 +359,7 @@ fn build() -> Vec<ToolPrompt> {
                 ],
             ),
         ]),
-        // 父表追加段倒数第二位：`todo` 清单。
-        //
-        // 清单只给主 agent（子表不含 `todo` ⇒ 子 agent 结构上拿不到），故 `Gate::ThisTool`
-        // 在子提示里自然不命中 —— 无需额外的 `Scope::MainOnly`。
+        // 父表追加段倒数第二位：`todo`；子表不含它 ⇒ `Gate::ThisTool` 在子提示里自然不命中。
         ToolPrompt::new(
             "todo",
             "Maintain the task checklist: pass the COMPLETE list every call; mark abandoned \
@@ -411,11 +375,7 @@ fn build() -> Vec<ToolPrompt> {
                  advancing",
             ],
         )]),
-        // 父表追加段末位：`remember` 长期记忆（与工具表顺序一致）。
-        //
-        // 与 `todo` 同理：它按开关进父表、子表里没有 ⇒ `Gate::ThisTool` 在子提示里自然不命中。
-        // 文案分工：snippet 只是工具清单里的一行；「该不该记」的判据在 guideline
-        // （工具 schema 不重复它，两处文本不同以免废掉缓存基线）。
+        // 父表追加段末位：`remember`（与工具表顺序一致）；子表不含它 ⇒ 门控自然不命中。
         ToolPrompt::new("remember", "Write one durable fact to cross-session memory")
             .with_guidelines(vec![this_tool(
                 slot::REMEMBER_WHEN,
@@ -435,10 +395,7 @@ fn build() -> Vec<ToolPrompt> {
 mod tests {
     use super::*;
 
-    /// `remember` 的声明必须存在，且**在 `todo` 之后** —— 声明序与工具序（父表追加段末位）
-    /// 一致，`Available tools:` 清单才不会与真实工具表错位。
-    ///
-    /// 变异：把 `remember` 那条挪到 `todo` 之前 ⇒ 顺序断言变红；删掉整条 ⇒ 存在断言变红。
+    /// `remember` 的声明必须在 `todo` **之后** —— 声明序即父表追加段顺序，否则 `Available tools:` 清单与真实工具表错位。
     #[test]
     fn remember_declaration_follows_todo() {
         let names: Vec<&str> = builtin_prompts().iter().map(|p| p.tool.as_str()).collect();
@@ -461,9 +418,7 @@ mod tests {
         );
     }
 
-    /// snippet / guideline 都非空，且 guideline 带「该记什么、不该记什么、≤160 B」三个判据。
-    ///
-    /// 变异：清空 guideline ⇒ 空断言变红；删掉 160 B 上限那句 ⇒ 关键词断言变红。
+    /// guideline 带「该记什么、不该记什么、≤160 B」三个判据。
     #[test]
     fn remember_prompt_carries_snippet_and_guideline() {
         let prompt = prompt_for("remember").expect("remember 必须有 prompt 声明");

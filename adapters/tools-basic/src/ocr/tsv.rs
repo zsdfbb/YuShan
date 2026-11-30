@@ -1,48 +1,4 @@
-//! OCR 结果的解析、过滤与渲染 —— **纯函数、零 IO、零 tokio**。
-//!
-//! **分工（重要）**：本模块只算「有哪些行、保留哪些行、每行长什么样」；**头行的字段值与
-//! 一切 notice 文案由调用方拼**。空结果的三种成因（真没字 / 全被滤 / 缺语言包）由调用方
-//! 依据 [`FilterStats`] 与引擎 stderr 判定，本模块只如实计数、不打标语。
-//!
-//! # 输入契约：TSV 列序（Swift ↔ Rust 的同一份契约，见设计 §4.1 / §9）
-//!
-//! 引擎输出 12 列、以 `\t` 分隔、一行一条，列序固定：
-//!
-//! ```text
-//! level  page_num  block_num  par_num  line_num  word_num  left  top  width  height  conf  text
-//!   0       1         2          3        4         5        6     7     8       9     10   11
-//! ```
-//!
-//! - `level == 4` ⇒ **行**，`level == 5` ⇒ **词**；其余 level（页 / 块 / 段 / 空行）一律忽略。
-//! - 除 `conf` 外，前 11 列必须能解析成**整数**（不接受浮点 / 空串之外的形态）；`conf` 见
-//!   下条；`text` 是**第 12 列起的全部剩余内容**，其中不得含 `\t` —— 引擎侧负责 sanitize
-//!   （tesseract 天然如此，Vision 脚本必须吐同样形态）。
-//! - 列数不足 12 的行、以及对不上数字的行**跳过不报错**：引擎吐的脏行不该让整个工具失败。
-//! - `conf` 列是 0–100 的置信度：**tesseract 5.x 输出浮点数**（`96.748116`），旧版本输出整数；
-//!   页 / 块 / 行级记录用 `-1` 表示「该层级无置信度」（页 / 块级已被 level 过滤掉，行级的
-//!   `-1` 必须留下）。解析后由 [`parse_conf`] 统一折算成 [`OcrLine::conf`] 的 `u8`：四舍五入
-//!   进 `[0, 100]`，负数（含 `-1`）⇒ `0`，`> 100` 视为脏列整条跳过。
-//!   无置信度的后端（Vision）**必须填 `0`**，0 是有效值（见下「绝不过滤」）。
-//!
-//! # 行记录是**行锚点**：`text` 允许为空
-//!
-//! `level == 4` 的 `text` 列**不保证有字**：tesseract 5.x 的行级记录恒为空（文字只出现在
-//! `level == 5` 词记录里），Vision 的行级与词级都填。故行记录的职责是「给出该行的坐标框
-//! 与行号」，它**无条件**成为锚点 —— 按空 text 丢弃会让后续词记录全部无处可挂（结果恒空）。
-//! 锚点自带 text 为空时，行文本在解析末尾由该行的词拼接（见 [`join_words`]）：行级渲染与
-//! [`filter`] 都只看行记录的 `text`，空串既能渲染成空行，也会被当成纯空白滤掉。
-//!
-//! # 过滤：只丢碎片，**绝不按 `conf` 过滤**
-//!
-//! [`filter`] 只丢两种行：纯空白（`text.trim()` 为空）与 `w < 6` px 的窄碎片（行号竖线、
-//! 引号）。**`conf == 0` 不是过滤条件** —— 实测 `conf: 0` 的行是真文本，按置信度过滤会
-//! 静默吞掉整段结果，而模型会把它读成「图里没字」。被滤行数经 [`FilterStats::filtered`]
-//! 回给调用方，它是空结果判定的唯一判据。
-//!
-//! # 输出格式（行级 / 词级）
-//!
-//! 头行 + 每行一条，形态由 [`Granularity`] 决定；`conf_min:` / `conf:` 前缀**恒出现**，
-//! 不因 0 或缺失而省略 —— 二者标签不同，模型据此区分「最小值」与「该词值」。
+//! OCR 结果的解析/过滤/渲染（纯函数、零 IO）：TSV 12 列固定列序（level,page,block,par,line,word,left,top,width,height,conf,text），行锚点 text 可空、绝不按 `conf` 过滤。
 
 /// 一行 OCR 结果（行级与词级共用同一结构，靠 [`OcrLine::word_no`] 区分）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,23 +32,7 @@ const LEVEL_WORD: u16 = 5;
 /// 窄于该宽度（px）的行视为碎片（行号竖线、引号）。
 const MIN_WIDTH: u32 = 6;
 
-/// 解析 TSV 成 [`OcrLine`] 列表。
-///
-/// 只取 `level == 4`（行）与 `level == 5`（词）两类记录，并按出现顺序重编行号与词号 ——
-/// 行号从 1 起、同一行的词号从 1 起。
-///
-/// **行记录无条件保留**（`text` 为空是 tesseract 的正常形态，见模块头）：它提供该行的坐标框
-/// 与行号，文字由紧随其后的词记录填充；词记录出现在任何行记录之前 ⇒ 整条丢弃（列序已乱，
-/// 不编造行号）。**词记录的 `text` 为空则跳过** —— 空词框贡献不了可读内容，也不该参与
-/// 行级 `conf` 的最小值计算。行记录自带 text 为空时，其 text 在返回前由该行的词拼接。
-///
-/// 词级行的 `conf` 取该词自身的置信度，行级行的 `conf` 取该行 [`LEVEL_WORD`] 记录的
-/// **最小值**（无词记录 ⇒ 0）。文本为空的词不参与最小值的计算，否则整行会被一个空框
-/// 拉到 `conf: 0`。行级 `conf` 在内部以一个不可能的哨兵值起步，函数返回前折算成 0 ——
-/// 直接以 0 起步会把任何非零词置信度算成 0。
-///
-/// 畸形行（列数不足、数字字段解析失败）**跳过**。坐标 / 尺寸字段越界（负数、> `u32::MAX`）
-/// 以及 `conf > 100` 的脏列同样跳过：宁可少一行，也不把错误坐标喂给模型。
+/// 解析 TSV 成 [`OcrLine`]；行记录无条件保留作锚点（text 空时用该行词拼接），词记录空 text 跳过。
 pub fn parse_tsv(raw: &str) -> Vec<OcrLine> {
     let mut lines: Vec<OcrLine> = Vec::new();
     // 当前正在收集词的行（`level == 4` 最近一条）在 `lines` 里的下标。
@@ -180,14 +120,12 @@ pub fn parse_tsv(raw: &str) -> Vec<OcrLine> {
 
     for line in &mut lines {
         if line.conf == NO_WORD_CONF {
-            // 无词记录：无置信度可聚合。行记录自身的 `conf`（tesseract 给 `-1`）不参与
-            // 最小值计算 —— 它不是词置信度，混进来会把整行拉到 0。
+            // 无词记录 ⇒ 无置信度可聚合；行记录自身的 `conf`（tesseract 给 `-1`）不参与最小值。
             line.conf = 0;
         }
     }
 
-    // 行锚点自带 text 为空时，用该行的词拼出行文本。词记录恒排在其行锚点之后，
-    // 直到下一个锚点为止的连续 `Some(word_no)` 就是本行的全部词。
+    // 行锚点 text 为空时用后续连续词记录拼出行文本（词恒排在其锚点之后）。
     let line_texts: Vec<(usize, String)> = lines
         .iter()
         .enumerate()
@@ -207,18 +145,9 @@ pub fn parse_tsv(raw: &str) -> Vec<OcrLine> {
     lines
 }
 
-/// 把同一行的词拼成行文本。
-///
-/// TSV 不记录「词间有没有空格」，只能看**字间距**：
-///
-/// - 相邻两词中只要有一个不是 CJK ⇒ 插一个空格（西文词之间必是词边界）；
-/// - 两个词都是 CJK ⇒ **通常不插**（tesseract 把中文逐字切成词，插空格会得到
-///   `第 三 章`），但字间距达到两词较大行高的 `2/3` 时视为原文里就有空格。
-///
-/// 于是真机中英混排两行分别拼出 `第三章 配置文件说明` 与 `Hello OCR test 2026`。
+/// 把同一行的词拼成行文本：TSV 不记词间空格，靠字间距判断 —— 相邻词有非 CJK 则插空格，CJK 之间默认不插。
 fn join_words(words: &[&OcrLine]) -> String {
-    /// CJK 之间的空格判据：字间距达到行高的这个比例 ⇒ 原文里有空格。全角字的字面宽度约为
-    /// 行高，正常字距远小于行高，取 2/3 落在实测量级（行高 37 px、字距 28 px vs 20 px）的两端。
+    /// CJK 之间的空格判据：字间距达到行高这个比例 ⇒ 原文里有空格（全角字宽约等于行高）。
     const CJK_SPACE_RATIO: f64 = 2.0 / 3.0;
 
     let mut out = String::new();
@@ -251,16 +180,7 @@ fn parse_number<T: std::str::FromStr>(raw: &str) -> Option<T> {
     raw.trim().parse::<T>().ok()
 }
 
-/// 解析 `conf` 列。
-///
-/// tesseract 5.x 输出**浮点数**（`96.748116`），旧版本输出整数；行级 / 页级 / 块级记录用
-/// `-1` 表示「该层级无置信度」。
-///
-/// - 非数字（含空串、`NaN`、`inf`）⇒ `None`，调用方跳过该整条记录；
-/// - 负数（含 `-1`）⇒ `Some(0)` —— 无置信度折成 0，**不是**跳过该行（0 是有效值，见模块头
-///   「绝不过滤」）；
-/// - `> 100` ⇒ `None`：脏列跳过，且保证结果不会撞上行级内部哨兵（`u8::MAX`）；
-/// - 其余四舍五入并夹到 `[0, 100]`。
+/// 解析 `conf` 列：负数（含 `-1`）折成 `0`（0 是有效值，不跳过），非数字与 `> 100` 返回 `None`（整条跳过）。
 fn parse_conf(raw: &str) -> Option<u8> {
     let value: f64 = raw.trim().parse().ok()?;
     if !value.is_finite() {
@@ -284,10 +204,7 @@ pub enum Granularity {
     Word,
 }
 
-/// 过滤统计。
-///
-/// `filtered` 是空结果三分的唯一判据：`lines == 0 && filtered == 0` ⇒ 图里真没字；
-/// `lines == 0 && filtered > 0` ⇒ 全被滤掉（细笔画 / 竖排单字），文案应提示换 `word_boxes`。
+/// 过滤统计；`filtered` 是空结果三分的唯一判据（`lines == 0 && filtered == 0` ⇒ 图里真没字）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FilterStats {
     /// 保留的行数（词级行按词计数，与渲染行数一致）。
@@ -296,9 +213,7 @@ pub struct FilterStats {
     pub filtered: usize,
 }
 
-/// 丢弃纯空白行与 `w < 6` 的窄碎片。**不按 `conf` 过滤**（见模块头注释）。
-///
-/// `kept + filtered` 恒等于入参长度 —— 两种丢弃互斥且穷尽。
+/// 丢弃纯空白行与 `w < 6` 的窄碎片；**不按 `conf` 过滤**，`kept + filtered` 恒等于入参长度。
 pub fn filter(lines: Vec<OcrLine>) -> (Vec<OcrLine>, FilterStats) {
     let total = lines.len();
     let mut kept = Vec::with_capacity(total);
@@ -330,16 +245,11 @@ pub struct Header<'a> {
     pub lines: usize,
     /// 被滤行数，即 [`FilterStats::filtered`]。
     pub filtered: usize,
-    /// 降级原因（`vision-failed` / `lang-missing` / `word-boxes-unsupported`）；
-    /// `None` ⇒ 头行结尾不留 ` degraded=` 痕迹。
+    /// 降级原因（`vision-failed` / `lang-missing` / `word-boxes-unsupported`）；`None` ⇒ 头行不留 ` degraded=`。
     pub degraded: Option<&'a str>,
 }
 
-/// 渲染头行 + 各行，行尾带 `\n`（便于直接拼 notice）。
-///
-/// 每行按自身 `word_no` 决定形态：`None` ⇒ `conf_min:`（行级），`Some` ⇒ `<line_no>.<word_no>`
-/// 与 `conf:`（词级）。**不二次过滤** —— [`filter`] 已做过一轮，这里再判一次宽度会让
-/// `lines=` 与实际渲染行数对不上。粒度挑选见 [`render_at`]。
+/// 渲染头行 + 各行（行尾带 `\n`）；**不二次过滤** —— 否则 `lines=` 与实际渲染行数对不上。
 pub fn render(header: &Header, lines: &[OcrLine]) -> String {
     let mut out = format!(
         "# {} {}x{} via={} lang={} lines={} filtered={}",
@@ -373,10 +283,7 @@ pub fn render(header: &Header, lines: &[OcrLine]) -> String {
     out
 }
 
-/// 渲染**指定**粒度的行；行号按该粒度的可见行重编（跳过被隐藏的另一种粒度）。
-///
-/// 这是 [`render`] 的粒度化入口：调用方先 [`filter`]、再按 [`Granularity`] 挑行，
-/// 本函数只负责「哪些行可见 + 序号连续」，不重复计数。
+/// 渲染指定粒度的行；行号按该粒度的可见行重编（跳过被隐藏的另一种粒度）。
 pub fn render_at(header: &Header, lines: &[OcrLine], granularity: Granularity) -> String {
     let selected: Vec<OcrLine> = lines
         .iter()
@@ -591,11 +498,7 @@ mod tests {
         assert_eq!(parsed[2].conf, 93);
     }
 
-    /// 真机 TSV 全文（`tesseract 5.5.4` + `chi_sim+eng` + `--psm 6`，1200x400 PNG，中英混排两行）。
-    ///
-    /// **此 fixture 取自真机输出，不要改写**：两条 `level == 4` 行记录的 text 列**恒为空**
-    /// （第 12 列之后什么都没有，行尾就是那个 `\t`），文字只出现在 `level == 5` 词记录里；
-    /// 两行记录的 `line_num` 恰好是 1 / 2，但 `line_no` 按「第几条行记录」算，不读该列。
+    /// 真机 TSV 全文（tesseract 5.5.4 + chi_sim+eng + --psm 6）：行记录 text 列恒为空，文字只在词记录里；**不要改写**。
     const REAL_TESSERACT_TSV: &str = "\
 4\t1\t1\t1\t1\t0\t63\t52\t363\t38\t-1\t\n\
 5\t1\t1\t1\t1\t1\t63\t53\t35\t37\t96.748116\t第\n\
@@ -611,9 +514,7 @@ mod tests {
 5\t1\t1\t1\t2\t3\t268\t153\t68\t30\t95.370544\ttest\n\
 5\t1\t1\t1\t2\t4\t348\t152\t86\t31\t95.370544\t2026";
 
-    /// 真机形态端到端：`level == 4` 的 text 恒为空 ⇒ 行锤点仍必须成立，行 text 由词拼接。
-    ///
-    /// 变异测试靶心：把「行级 text 空 ⇒ `continue`」改回去 ⇒ 本用例产出 `0 条`，全红。
+    /// 真机形态端到端：`level == 4` 的 text 恒为空 ⇒ 行锚点仍成立，行 text 由词拼接。
     #[test]
     fn parse_tsv_real_tesseract_rows_have_empty_text() {
         let parsed = parse_tsv(REAL_TESSERACT_TSV);

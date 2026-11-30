@@ -1,7 +1,4 @@
-//! 会话目录条目的纯数据类型。
-//!
-//! 这是会话目录中一个条目的**纯数据**（零 tokio）：由 app 侧**只读会话文件
-//! 首行**（4 KiB 封顶）得到，**不含消息体** —— 列表因此不必加载整段会话历史。
+//! 会话目录条目的纯数据类型：只从会话文件首行（4 KiB 封顶）得出，不含消息体。
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -46,13 +43,7 @@ mod tests {
         }
     }
 
-    /// 变异：给 `mtime` 加 `#[serde(skip, default = "std::time::SystemTime::now")]`
-    /// （序列化跳过该字段、反序列化用 `now()` 兜底）⇒ 本用例在**运行期**变红：
-    /// 往返后 `mtime` 被默认值覆盖，或把 `mtime` 换成裸 `u64` 且不更新断言也变红。
-    /// 断言 `PathBuf` / `SystemTime` 字段真的经 serde 往返，而非被默认值吞掉。
-    ///
-    /// 裸 `#[serde(skip)]` 不适用：`SystemTime` 未实现 `Default`，那样是**编译
-    /// 错误**（`E0277`），跑不到断言；故本变异须显式给 `default`。
+    /// `mtime` 必须经 JSON 往返 —— `#[serde(skip)]` 会静默丢掉它（且裸 `skip` 对 `SystemTime` 是编译错）。
     #[test]
     fn test_session_summary_roundtrip_pathbuf_and_mtime() {
         assert_roundtrip(&sample_summary());

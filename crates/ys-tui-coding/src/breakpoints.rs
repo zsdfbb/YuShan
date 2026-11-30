@@ -1,57 +1,15 @@
-//! CJK 断点：让 ratatui 的断词器在中文之间找到可断位置。
-//!
-//! # 问题
-//!
-//! ratatui 的 `Paragraph` 只在**空白**处断行（`ratatui-widgets` 的 `WordWrapper`：
-//! `word_found = non_whitespace_previous && is_whitespace`）。中文没有空格 ⇒ 一整串 CJK
-//! 被当成**一个词**：它在当前行放不下时**整体**被推到下一行，当前行只剩前缀那几个字。
-//!
-//! 实测（宽 80，首行实际占用列数）：
-//!
-//! | 条目 | 首行 | 说明 |
-//! |---|---|---|
-//! | `User` | 1 | 只剩 `> ` |
-//! | `Thinking` | 3 | 只剩 `⌁ ` |
-//! | `Error` | 6 | 只剩 `Error: ` |
-//! | `Tool` | 10 | 只剩 `⏺ bash` |
-//!
-//! 正文（`Assistant`）经 `md::render`，其中 Markdown 段落、列表、引用的文本行同样要过
-//! 这里的断点插入；代码行除外 —— 零宽字符会混进可复制的代码，变成难查的编译错误。
-//! 本模块把断点补给其余全部变体。
-//!
-//! # 机制
-//!
-//! 在相邻 CJK 之间插入 **U+200B（零宽空格）**。ratatui 显式把它当断点
-//! （`ratatui-core` 的 `Grapheme::is_whitespace`：`symbol == ZWSP || …`），且它宽度为 0：
-//!
-//! - **不占列** ⇒ 折行位置之外的一切宽度计算不受影响；
-//! - **不写入 `Buffer`** ⇒ 屏幕上看不见，复制选区也拿不到（`selection.rs` 无需改动）。
-//!
-//! # 边界
-//!
-//! 只处理「相邻两个 CJK 之间」。ASCII、CJK 与 ASCII 的边界**不动** ——
-//! 前者本就有空格可断，后者的边界正是自然断点（`layout.rs` 的折行口径已能处理）。
-//! 已有空白 / 零宽字符的位置不重复插入。
+//! CJK 断点：在相邻 CJK 之间插 U+200B（ratatui 认它作断点、宽度 0 不占列也不进 `Buffer`），否则无空格的中文被断词器当成一个词整体推走。
 
 /// U+200B ZERO WIDTH SPACE。ratatui 的断词器认它作断点，宽度 0。
 const ZWSP: char = '\u{200B}';
 
-/// 剔除全部断点字符，还原为不可见字符之前的文本。
-///
-/// 供「按**文字**比对」的路径使用：断点会把中文子串切开，故凡按内容做子串 /
-/// 相等断言的场合（测试、复制到剪贴板）都要先过这里。
+/// 剔除全部断点字符，供「按**文字**比对」的路径使用（断点会把中文子串切开）。
 #[cfg(test)]
 pub(crate) fn strip_breakpoints(s: &str) -> String {
     s.replace(ZWSP, "")
 }
 
-/// 该字符是否属于「需要断点」的宽字符族。
-///
-/// 覆盖 CJK 汉字、假名、谚文、全角标点与 CJK 扩展平面。这些字符的共同点是
-/// **没有词间空格**且**宽度为 2 列** —— 正是断词器找不到断点的那一类。
-///
-/// 判据取 Unicode 区段而非「宽度 == 2」：emoji 等宽字符之间插断点会把一个
-/// 表情序列（ZWJ 连接的组合）从中间切断，那是**破坏**而不是断行。
+/// 该字符是否属于「需要断点」的宽字符族；判据取 Unicode 区段而非「宽度 == 2」，否则会切断 ZWJ 组合的 emoji。
 fn is_cjk(ch: char) -> bool {
     matches!(ch as u32,
         0x1100..=0x115F     // 谚文字母
@@ -69,11 +27,7 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
-/// 在相邻 CJK 字符之间插入零宽断点，返回新串。
-///
-/// **幂等**：已存在 ZWSP 的位置不再插入（重复插入不改变折行，但会让字符串无谓变长）。
-///
-/// 无 CJK 相邻对时**原样返回**（不分配新串）—— 纯 ASCII 走这条路径，开销为零。
+/// 在相邻 CJK 字符之间插入零宽断点，返回新串；**幂等**，且无 CJK 相邻对时原样借用不分配。
 pub(crate) fn with_cjk_breakpoints(s: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
 
@@ -86,8 +40,7 @@ pub(crate) fn with_cjk_breakpoints(s: &str) -> std::borrow::Cow<'_, str> {
     let mut prev_cjk = false;
     for ch in s.chars() {
         if ch == ZWSP {
-            // 断点已在此 ⇒ 它**断开**了相邻关系：`中\u{200B}文` 再来一遍时，
-            // 不能因为在 ZWSP 前面刚看过 CJK 就再插一个。幂等性就靠这一步。
+            // 断点已在此 ⇒ 它**断开**了相邻关系，幂等性就靠这一步。
             out.push(ch);
             prev_cjk = false;
             continue;
@@ -102,9 +55,7 @@ pub(crate) fn with_cjk_breakpoints(s: &str) -> std::borrow::Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// 是否存在相邻的 CJK 字符对（即 [`with_cjk_breakpoints`] 是否有活可干）。
-///
-/// 与 [`with_cjk_breakpoints`] 同口径：零宽字符**断开**相邻关系。
+/// 是否存在相邻的 CJK 字符对（[`with_cjk_breakpoints`] 是否有活可干）；零宽字符**断开**相邻关系。
 fn has_adjacent_cjk(s: &str) -> bool {
     let mut prev_cjk = false;
     for ch in s.chars() {
@@ -150,19 +101,7 @@ mod tests {
         assert_eq!(f("中\n文"), "中\n文");
     }
 
-    /// **幂等**：重复调用不叠加零宽字符。
-    ///
-    /// ⚠️ 这条测试**必须绕开快路径**。`with_cjk_breakpoints` 先问 `has_adjacent_cjk`：
-    /// 已插过断点的串不再有相邻 CJK ⇒ 直接借用原串返回，**根本不进主循环**。
-    /// 于是「主循环里对 ZWSP 的处理错了」这类变异会被快路径掩盖掉（实测过：
-    /// 把 `prev_cjk = false` 删掉，本用例仍然绿）。
-    ///
-    /// 故这里直接测**主循环**的行为：构造一个既有 ZWSP、又有真正相邻 CJK 的串。
-    /// 它既走不到快路径（有相邻 CJK），又能在循环里暴露重复插入。
-    ///
-    /// 变异：把 `if ch == ZWSP { … prev_cjk = false; … }` 里的 `prev_cjk = false`
-    /// 删掉 ⇒ `中\u{200B}文` 在 ZWSP 处仍记着「上一个也是 CJK」⇒ 插出连续两个
-    /// 零宽字符 ⇒ 本用例红。
+    /// **幂等**：重复调用不叠加零宽字符；⚠️ 用例串必须既有 ZWSP 又有相邻 CJK，否则快路径会掩盖主循环的变异。
     #[test]
     fn is_idempotent() {
         // 已插过的部分：不得再插。
@@ -171,8 +110,7 @@ mod tests {
         assert_eq!(once, twice, "重复插入不得叠加");
         assert!(!twice.contains("\u{200B}\u{200B}"), "不得出现连续零宽字符");
 
-        // **走主循环**的形态：前段已有断点，后段是尚未处理的相邻 CJK。
-        // 快路径在此不生效（`内` `容` 相邻），故主循环的 ZWSP 分支真的会被执行。
+        // **走主循环**的形态：前段已有断点，后段是尚未处理的相邻 CJK（快路径不生效）。
         let mixed = "中\u{200B}文内容";
         let out = f(mixed);
         assert_eq!(

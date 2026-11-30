@@ -1,15 +1,4 @@
-//! 出站图片解析：本地路径 → `data:` URL。**本仓唯一读图字节的地方**（design.md §3.4）。
-//!
-//! 为什么唯一的 IO 点在这里：只有适配器认识 wire 格式（`image_url.url` 要的是 data URL），
-//! 而会话里只存路径（design.md §3.7）。工具层因此永不读像素，像素字节也不跨 crate 边界。
-//!
-//! 三条硬约束：
-//!
-//! - **锁边界**（design.md §3.4）：读盘、嗅探、base64 编码全部在锁外；锁内只做查表与插入。
-//!   因此用 [`std::sync::Mutex`] 就够（锁内无 `.await`，不存在 guard 跨 await 的 `Send` 问题）。
-//! - **体积判据是编码后的字节数**（C8 / D18）：32 MiB 指 `base64` 之后（含 `data:` 前缀）
-//!   的字节数，不是原图字节数。原图 24 MiB 编码后是 32 MiB + 前缀 ⇒ 超限。
-//! - **缓存键含 `(path, mtime, len)`**：原图被改写后必须新增条目，不得命中旧内容。
+//! 出站图片解析：本地路径 → `data:` URL，本仓唯一读图字节的地方 —— 三条硬约束：读盘/嗅探/编码全在锁外（锁内只查表与插入，故 `std::sync::Mutex` 就够）；体积判据是 `base64` 之后的字节数（含 `data:` 前缀）而非原图字节数；缓存键含 `(path, mtime, len)`，原图改写后必须新增条目。
 
 use std::collections::HashMap;
 use std::fs;
@@ -21,8 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ys_core::sniff_image;
 
-/// 格式嗅探读的文件头字节数，与 `adapters/tools-basic/src/ocr/mod.rs` 的 `DIM_HEAD_BYTES`
-/// 同口径（TIFF 的 IFD0 可能离文件头较远，故给足）。
+/// 格式嗅探读的文件头字节数，与 `adapters/tools-basic/src/ocr/mod.rs` 的 `DIM_HEAD_BYTES` 同口径（TIFF 的 IFD0 可能离文件头较远）。
 pub const HEAD_BYTES: usize = 256 * 1024;
 
 /// 单图上限：**编码后** 32 MiB（含 `data:` 前缀）。
@@ -34,26 +22,16 @@ pub const DEFAULT_TOTAL_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// 缓存条目上限：与总字节上限任一超出即按 LRU 淘汰。
 pub const DEFAULT_MAX_ENTRIES: usize = 64;
 
-/// 单请求**累计**预算：编码后图片总字节上限 48 MiB。
-///
-/// 这是**真正的**上限（D19）：单图 32 MiB × 2 = 64 MiB 已经超了它，所以两条限额
-/// 必须协调 —— 逐消息累计，超限时**当前及之后**的图降为占位。
+/// 单请求累计预算：编码后图片总字节上限 48 MiB —— 这是真正的上限，单图 32 MiB × 2 已超它，故逐消息累计、超限时当前及之后的图降为占位。
 pub const DEFAULT_REQUEST_BUDGET_BYTES: usize = 48 * 1024 * 1024;
 
 /// 单请求图片数上限。
 pub const DEFAULT_MAX_IMAGES_PER_REQUEST: usize = 600;
 
-/// `resolve_image` 的失败原因。
-///
-/// 每个变体都对应一句给模型看的占位文案（`translate_request` 侧渲染）；错误本身
-/// **不**包含像素数据、也不超过数百字节。
-///
-/// 变体分三档语义，因为模型据此要做的事不同：读不到 ⇒ 检查路径；不是图 ⇒ 换文件；
-/// 是图但端点不收（`bmp` / `tiff`）⇒ 改用 `ocr`。
+/// `resolve_image` 的失败原因：每个变体对应一句给模型看的占位文案，不含像素数据，且变体分三档语义（读不到 ⇒ 检查路径；不是图 ⇒ 换文件；是图但端点不收 ⇒ 改用 `ocr`）。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MediaError {
-    /// 打不开 / 读不出 / 不是普通文件。`reason` 是 OS 或本模块的原始描述
-    /// （如 `No such file or directory (os error 2)`）。
+    /// 打不开 / 读不出 / 不是普通文件；`reason` 是 OS 或本模块的原始描述。
     #[error("could not read `{path}`: {reason}")]
     ReadFailed { path: String, reason: String },
     /// 内容不是任何已知的图像容器（头不足、魔数不匹配、尺寸字段异常）。
@@ -62,16 +40,12 @@ pub enum MediaError {
     /// 认得是图，但像素格式不适合直接送进视觉请求（如 `bmp` / `tiff`）。
     #[error("unsupported image `{mime}` at `{path}`")]
     UnsupportedFormat { path: String, mime: String },
-    /// 单图超限。`bytes` 是**编码后的实际字节数**（`base64` 载荷在出错路径上仍是精确值），
-    /// `limit` 是当前生效的 [`MediaLimits::single_max_bytes`]。
+    /// 单图超限：`bytes` 是编码后的实际字节数（出错路径上也精确），`limit` 是当前生效的 [`MediaLimits::single_max_bytes`]。
     #[error("image is too large: {bytes} > {limit} bytes")]
     SingleTooLarge { bytes: usize, limit: usize },
 }
 
-/// 缓存上界与单图上限。
-///
-/// 三者都可注入：真实上限（32 MiB / 128 MiB）在正例里无法构造夹具，测试一律用小值
-/// 验证同一套逻辑（C8.6）。
+/// 缓存上界与单图上限：三者都可注入，故测试一律用小值验证同一套逻辑（真实上限无法构造夹具）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaLimits {
     /// 单图编码后字节上限（含 `data:` 前缀）。
@@ -109,10 +83,7 @@ pub struct MediaCacheStats {
     pub lost_races: u64,
 }
 
-/// 路径 → data URL 的 LRU 缓存。
-///
-/// 键含 `(path, mtime, len)`：同一路径被改写后**新增**条目而不是替换，旧条目靠 LRU 淘汰。
-/// 这样「读到的内容」与「用来查表的元数据」始终对应同一版文件。
+/// 路径 → data URL 的 LRU 缓存：键含 `(path, mtime, len)`，同一路径被改写后新增条目而不是替换，使读到的内容与查表元数据始终对应同一版文件。
 #[derive(Debug)]
 pub struct MediaCache {
     limits: MediaLimits,
@@ -225,10 +196,7 @@ impl MediaCache {
         Some(url)
     }
 
-    /// 一次加锁内完成「插入 + 淘汰」。**不做 IO**。
-    ///
-    /// 若并发下前人已插入同键，丢弃自己那份、返回已有的（内容相同，白算一次是
-    /// 设计允许的代价 —— 换来锁内不做重活）。
+    /// 一次加锁内完成「插入 + 淘汰」，不做 IO；并发下前人已插入同键则丢弃自己那份、返回已有的。
     fn insert(&self, key: Key, url: Arc<str>) -> Arc<str> {
         // 单条就超总量上限者不缓存：它一进表就会被自己挤出去，白付一次淘汰。
         if url.len() > self.limits.total_max_bytes || self.limits.max_entries == 0 {
@@ -258,8 +226,7 @@ impl MediaCache {
         url
     }
 
-    /// 中毒的锁照常取用：锁内只碰内存结构，没有「写了一半」的不变量；为一次 panic
-    /// 让此后所有看图永久失败，是比中毒本身更坏的结局。
+    /// 中毒的锁照常取用：锁内只碰内存结构，没有「写了一半」的不变量，为一次 panic 让此后所有看图永久失败更不可取。
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
             .lock()
@@ -286,13 +253,7 @@ impl Inner {
     }
 }
 
-/// 把本地图片读成可直接塞进 `image_url.url` 的 data URL。
-///
-/// 锁边界是承重的：命中缓存的快路径在**一次**加锁内完成查表与 LRU 刷新；
-/// 未命中时读盘、嗅探、编码全在锁外；只有插入在这里加第二次锁。
-///
-/// 返回 `Arc<str>` 而不是 `String`：同一张图在多条消息、多回合里重复出现时，
-/// 只是同一个引用被克隆。
+/// 把本地图片读成可直接塞进 `image_url.url` 的 data URL：命中缓存时一次加锁内查表并刷新 LRU，未命中时读盘、嗅探、编码全在锁外，只有插入加第二次锁。返回 `Arc<str>` 使同一张图在多条消息、多回合间只克隆引用。
 pub fn resolve_image(path: &str, cache: &MediaCache) -> Result<Arc<str>, MediaError> {
     let limit = cache.limits.single_max_bytes;
 
@@ -340,8 +301,7 @@ pub fn resolve_image(path: &str, cache: &MediaCache) -> Result<Arc<str>, MediaEr
     }
     let mime = format.mime();
 
-    // 判据是编码后的字节数（C8 / D18），且按 `metadata` 给出的原图长度先算一遍：
-    // 这一步省掉的是「注定被拒的图仍先分配 32+ MiB 的 String」。
+    // 按 `metadata` 给的原图长度先估一次编码后长度，省掉「注定被拒的图仍先分配 32+ MiB 的 String」。
     let expected_wire_len = wire_len(meta.len() as usize, mime);
     if expected_wire_len > limit {
         return Err(MediaError::SingleTooLarge {
@@ -350,9 +310,7 @@ pub fn resolve_image(path: &str, cache: &MediaCache) -> Result<Arc<str>, MediaEr
         });
     }
 
-    // ---- 锁外：读余下部分并编码 ----
-    // 上限取 `limit`：base64 膨胀只增不减 ⇒ 原图字节数一旦超过 `limit` 必然超限，
-    // 因此读盘分配也有界（封顶 32 MiB），不随文件大小线性膨胀。
+    // 读余下部分的分配也取 `limit`：base64 膨胀只增不减 ⇒ 原图字节数超 `limit` 必然超限，故读盘有界。
     let remaining = limit.saturating_sub(raw.len());
     read_bounded(&mut file, &mut raw, remaining, path)?;
     if raw.len() > limit {
@@ -370,8 +328,7 @@ pub fn resolve_image(path: &str, cache: &MediaCache) -> Result<Arc<str>, MediaEr
     STANDARD.encode_string(&raw, &mut url);
     drop(raw);
 
-    // 精确判定以**实际编码后**的长度为准：文件在 `metadata` 与读盘之间长大时，
-    // 上面的预估不准，这里是最终关口。
+    // 精确判定以实际编码后的长度为准：文件在 `metadata` 与读盘之间长大时上面的预估不准。
     if url.len() > limit {
         return Err(MediaError::SingleTooLarge {
             bytes: url.len(),
@@ -381,9 +338,7 @@ pub fn resolve_image(path: &str, cache: &MediaCache) -> Result<Arc<str>, MediaEr
 
     let url: Arc<str> = Arc::from(url);
 
-    // ---- 锁内：只插入 ----
-    // 内容对应的元数据在读取期间可能已变：变了就不再缓存（否则会用陈旧键命中新字节）。
-    // 重 stat 只在未命中路径上发生，代价远小于刚才那次读盘。
+    // 内容对应的元数据在读取期间可能已变：变了就不缓存，否则会用陈旧键命中新字节。
     let fresh = fs::metadata(path)
         .map(|m| Key::new(path, &m))
         .unwrap_or_else(|_| key.clone());
@@ -393,10 +348,7 @@ pub fn resolve_image(path: &str, cache: &MediaCache) -> Result<Arc<str>, MediaEr
     Ok(cache.insert(key, url))
 }
 
-/// 把 `file` 的至多 `cap` 字节追加进 `buf`。
-///
-/// 预留容量封顶 256 KiB：调用方可能要求读到 32 MiB，但按需增长比一次性预留更省
-/// （被拒的图往往只读几 KiB 就返回）。
+/// 把 `file` 的至多 `cap` 字节追加进 `buf`：预留容量封顶 256 KiB，因为被拒的图往往只读几 KiB 就返回。
 fn read_bounded(
     file: &mut fs::File,
     buf: &mut Vec<u8>,
@@ -415,10 +367,7 @@ fn read_bounded(
     Ok(())
 }
 
-/// `base64` 编码后的载荷字节数（不含 `data:` 前缀）。
-///
-/// 标准字母表 + padding：`4 * ceil(raw / 3)`。它是 `raw` 的纯函数，因此拒绝路径上的
-/// `bytes` 不必真编码就能给出精确值。
+/// `base64` 编码后的载荷字节数（不含 `data:` 前缀）：标准字母表 + padding 下是 `4 * ceil(raw / 3)`，对 `raw` 是纯函数，故拒绝路径不必真编码就能报精确值。
 fn base64_len(raw: usize) -> usize {
     raw.div_ceil(3).saturating_mul(4)
 }
@@ -509,14 +458,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 缓存命中：第二次调用返回**同一个** `Arc`（指针相等），且是一次真实的查表命中
-    ///（`stats().hits` 涨一）。
-    ///
-    /// `ptr_eq` 单看不够：即使从不查表、每次都重算，插入路径的「前人已有 ⇒ 用已有的」
-    /// 也会让两次拿到同一个 `Arc`。所以必须同时断言命中计数 —— 那才是「未重算」的证据。
-    ///
-    /// 变异：把 `resolve_image` 里的 `cache.lookup` 调用删掉（每次都重算）⇒ `hits` 停在 0，
-    /// 本条变红。
+    /// 缓存命中：两次拿到同一个 `Arc` 且 `stats().hits` 涨一 —— 只看 `ptr_eq` 不够，插入路径「前人已有 ⇒ 用已有的」也会让两次同 `Arc`。
     #[test]
     fn second_resolve_hits_the_cache_without_recomputing() {
         let dir = test_dir();
@@ -552,11 +494,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// **缓存键含 `mtime`**：只把 mtime 往后拨 5s、**长度不变**、内容换掉 ⇒ 必须重新编码。
-    ///
-    /// 用例特意保持长度不变，所以 `len` 键没变；能不能看到新内容完全取决于
-    /// `mtime` 在不在键里。变异：从 `Key` 里去掉 `mtime` ⇒ 命中旧条目、返回旧内容
-    /// ⇒ 本条变红。
+    /// 缓存键含 `mtime`：只拨 mtime、长度不变、换内容 ⇒ 必须重新编码（`len` 键没变，全靠 `mtime`）。
     #[test]
     fn mtime_is_part_of_the_cache_key() {
         let dir = test_dir();
@@ -598,10 +536,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// **缓存键含 `len`**：mtime 人为保持不变、内容变短 ⇒ 也必须重新编码。
-    ///
-    /// 真实场景：同一 mtime 粒度内覆写文件（截断再写，时间戳不动）。变异：从 `Key`
-    /// 里去掉 `len` ⇒ 命中旧条目、拿到更长的旧 data URL ⇒ 本条变红。
+    /// 缓存键含 `len`：mtime 不变、内容变短（同一时间粒度内截断再写）⇒ 必须重新编码。
     #[test]
     fn len_is_part_of_the_cache_key() {
         let dir = test_dir();
@@ -636,17 +571,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// **C8 反向用例**：判据是编码后的字节数，不是原图字节数。
-    ///
-    /// 上限 500 B ⇒ 原图最多 350 B（base64 后 468 B + 22 B 前缀 = 490 ≤ 500）。
-    /// - 原图 350 B：通过（编码后 490 B 仍在上限内）
-    /// - 原图 354 B：拒绝（原图仍小于 500 B，但编码后 494 B + 22 = 516 B > 500）
-    ///
-    /// 若有人把判据改回 `raw.len() > limit`，第二条断言变红。
-    ///
-    /// 真实尺寸的同一条算术：24 MiB（25165824 B）编码后恰是 32 MiB 载荷，加 22 B 前缀
-    /// ⇒ 33554454 B > 32 MiB(33554432) ⇒ 超限。见
-    /// [`d18_real_24_mib_image_exceeds_the_default_limit`]。
+    /// 反向用例：判据是编码后的字节数而非原图字节数（500 B 上限下原图 350 B 过、354 B 拒）。
     #[test]
     fn limit_is_judged_on_encoded_bytes_not_raw_bytes() {
         let dir = test_dir();
@@ -676,16 +601,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 编码后闸门（`if url.len() > limit`）的**唯一**覆盖：文件在 `stat` 与读盘之间长大。
-    ///
-    /// 构造用命名管道（FIFO）：`metadata().len() == 0` ⇒ 编码前按原图长度的预估必然放行；
-    /// 实际字节数任意 ⇒ 只剩编码后那道闸门能拒。
-    ///
-    /// 算术（`limit = 307 200`，`HEAD_BYTES = 262 144`）：第一次读满 `HEAD_BYTES`，第二次读
-    /// `limit - HEAD_BYTES` ⇒ `raw.len()` **恰好** `= limit` ⇒ `raw.len() > limit` 那道闸门
-    /// **不触发**；编码后 `wire_len(307200, "image/png") = 409 622 > limit` ⇒ 编码后闸门抓住。
-    ///
-    /// 变异自检：删掉编码后的 `if url.len() > limit { … }` ⇒ 本用例拿到 `Ok`，红。
+    /// 编码后闸门（`if url.len() > limit`）的唯一覆盖：用命名管道让 `raw.len()` 恰好等于 `limit`、而编码后长度超限。
     #[cfg(unix)]
     #[test]
     fn truncated_read_is_caught_by_the_encoded_size_gate() {
@@ -736,13 +652,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// D18 的**真实体积**算术：24 MiB 原图在默认 32 MiB 上限下必须判超限。
-    ///
-    /// 先造一个真的 24 MiB PNG（头 + 填充），用默认上限的缓存解一次；再造一张 22.25 MiB
-    /// 的，证明「编码后仍在上限内确实能过」—— 所以拒绝不是别的原因。
-    /// `resolve_image` 对超限文件只读到上限就判，不会把 24 MiB 拉进第二个缓冲区。
-    ///
-    /// 变异：把判据改成 `raw > limit`（按原图判）⇒ 24 MiB < 32 MiB 会通过，本条变红。
+    /// 真实体积算术：24 MiB 原图在默认 32 MiB 上限下必须判超限（22.25 MiB 的能过，故拒绝不是别的原因）。
     #[test]
     fn d18_real_24_mib_image_exceeds_the_default_limit() {
         let dir = test_dir();
@@ -815,8 +725,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 路径不存在 / 是目录 ⇒ `ReadFailed`，原因里带 OS 原文（占位文案要能看出
-    /// `No such file`）。
+    /// 路径不存在 / 是目录 ⇒ `ReadFailed`，原因里带 OS 原文。
     #[test]
     fn missing_path_and_directory_fail_with_a_reason() {
         let dir = test_dir();
@@ -855,10 +764,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// **缓存上界**：条目数与总字节任一超出即按 LRU 淘汰，且淘汰的是最久未用者。
-    ///
-    /// 用注入的小上限（2 条 / 600 B）验证同一套逻辑，不真造 128 MiB。
-    /// 变异：删掉 `evict` ⇒ `len()` 与 `total_bytes()` 双双越界，两条断言变红。
+    /// 缓存上界：条目数与总字节任一超出即按 LRU 淘汰最久未用者（用注入的小上限验证）。
     #[test]
     fn cache_evicts_by_entry_count_and_total_bytes() {
         let dir = test_dir();
@@ -912,10 +818,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// **锁外 IO**：两个线程同时解析同一路径都能完成（不死锁），允许重复计算。
-    ///
-    /// 它守的是「不死锁、不悬垂、同键只留一条」；锁**粒度**（锁内不做 IO）由代码
-    /// 结构与 §3.2 的注释约束，用例本身分不出来。
+    /// 锁外 IO：两个线程同时解析同一路径都能完成（不死锁、同键只留一条，允许重复计算）。
     #[test]
     fn concurrent_same_key_requests_both_complete() {
         let dir = test_dir();
@@ -952,8 +855,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 编码结果的 `bytes` 与 `wire_len` 在真实读取上一致：拒绝路径报的数字不是估算，
-    /// 与实际编码长度逐字节对得上。
+    /// 拒绝路径报的 `bytes` 不是估算：与 `wire_len` 及真实编码长度逐字节一致。
     #[test]
     fn reported_bytes_match_the_actual_encoded_length() {
         let dir = test_dir();
@@ -980,14 +882,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// **锁边界**（design.md §3.4，承重）：读盘与 base64 编码全部在锁外，锁内只做
-    /// 查表与插入。
-    ///
-    /// 这条纪律靠**代码结构**守：能取到 `MutexGuard` 的只有 [`MediaCache::lookup`] /
-    /// [`MediaCache::insert`] / 几个计数器，而它们不碰 `std::fs`。用例把这一点钉死，
-    /// 因为把读盘挪进锁内不会让任何行为测试变红（只会在并发看图时变慢）。
-    ///
-    /// 变异：在 `lookup` 或 `insert` 体内加一句 `fs::metadata("x")` ⇒ 本条变红。
+    /// 锁边界：能取到 `MutexGuard` 的只有 [`MediaCache::lookup`] / [`MediaCache::insert`] / 计数器，且都不碰 `std::fs`（挪进锁内不会让行为测试变红，只会变慢）。
     #[test]
     fn no_filesystem_call_inside_the_lock_holders() {
         fn body(src: &str, name: &str) -> String {
@@ -1024,15 +919,7 @@ mod tests {
         }
     }
 
-    /// 读盘有界 + **超限时报的是整张图的真实尺寸**。
-    ///
-    /// 2 MiB 的文件、4 KiB 上限：编码前按 `metadata.len()` 预估就判超限 ⇒ 只读嗅探头
-    /// 一个缓冲区，不把文件读进来。错误里的 `bytes` 是**整张图**编码后的长度
-    /// （2 792 630 B），不是「只读了 4 KiB 所以报 5 484 B」—— 占位文案里的
-    /// `(2.7 MiB > 4 KiB)` 必须是模型能据以决策的真实尺寸。
-    ///
-    /// 变异：删掉编码前那一步预估（只靠编码后的精确判定）⇒ `bytes` 变成截断后的
-    /// `5484`，本条变红。
+    /// 读盘有界且超限时报整张图的真实尺寸：2 MiB 文件配 4 KiB 上限时只读嗅探头就判超限，`bytes` 仍是整图编码后长度。
     #[test]
     fn oversized_file_is_rejected_before_encoding_with_its_true_size() {
         let dir = test_dir();

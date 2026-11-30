@@ -51,9 +51,6 @@ mod tests {
     }
 
     /// 空 builder（无工具、无 model/session/events 端口）能成功构建。
-    ///
-    /// ADR-0010 后 `build` 不再要求 session/events/model —— 它们在 `run_turn`
-    /// 时经 [`AgentPorts`] 传入。本测试锁住「空 builder 构建」这一路径本身。
     #[test]
     fn test_empty_builder_builds_successfully() {
         let agent = AgentBuilder::new().build().expect("空 builder 应能构建");
@@ -79,9 +76,7 @@ mod tests {
             "error should mention no model: {msg}"
         );
 
-        // **终止事件不变量**：开跑前失败也要发 `RunFailed`。否则接线器只能把
-        // `Err` 落进日志，UI 收到零事件 —— 用户敲了消息却看不到失败原因。
-        // 变异：删掉 `Agent::run_turn` 无模型分支里的 `emit(RunFailed)` ⇒ 变红。
+        // 终止事件不变量：开跑前失败也要发 `RunFailed`，否则 UI 收到零事件。
         assert!(
             events.events().iter().any(|e| matches!(
                 e,
@@ -95,7 +90,6 @@ mod tests {
     #[tokio::test]
     async fn test_agent_run_with_limits() {
         let model = MockModel::new("test");
-        // 配置将被执行的 tool call（已注册 echo 工具）
         model.push_tool_call("echo", serde_json::json!({}));
         model.push_tool_call("echo", serde_json::json!({}));
         model.push_text("done");
@@ -120,8 +114,6 @@ mod tests {
     }
 
     /// 入口即中止：预置 `Abort` → `run_turn` 返回 `Cancelled`。
-    ///
-    /// 取代旧的 `test_agent_cancel_token`（`CancelToken` 已废）。
     #[tokio::test]
     async fn test_abort_boundary_cancels_turn() {
         let model = MockModel::new("test");
@@ -147,8 +139,7 @@ mod tests {
         assert_eq!(result.stop_reason, StopReason::Cancelled);
     }
 
-    /// **agent 无状态**：同一 `Agent` 实例配不同 [`AgentPorts`] 能分别跑，
-    /// 证明它不持有会话（也不持有模型）——「当前是哪个会话」由端口决定。
+    /// agent 无状态：同一 `Agent` 配不同 [`AgentPorts`] 能分别跑，互不串会话。
     #[tokio::test]
     async fn same_agent_instance_runs_with_different_ports() {
         let m1 = MockModel::new("m1");
@@ -178,7 +169,6 @@ mod tests {
             .await
             .unwrap();
 
-        // 每个会话各自拿到 user + assistant 两条，互不串。
         assert_eq!(s1.messages().len(), 2, "会话 1 应独立记录");
         assert_eq!(s2.messages().len(), 2, "会话 2 应独立记录");
     }

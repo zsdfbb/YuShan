@@ -1,18 +1,4 @@
-//! `-p` / `--json` 一次性模式的**上下文窗口**解析：厂商目录自报的窗口必须生效。
-//!
-//! 背景：TUI 模式起屏后在后台拉 `/v1/models`，目录到手后由 `app_loop` 每回合重算
-//! 窗口。一次性模式**只跑一个回合** —— 后台任务来不及送达，窗口会整个停在兜底值。
-//! 后果：模型报 1M 窗口，实际按兜底值压缩（多轮会话里尤其明显：1M 模型的 89 万
-//! token 从未被使用）。
-//!
-//! 本文件用本地 mock 端点覆盖：
-//!
-//! 1. 目录里报了 1M ⇒ 一次性模式实际用 1M（而非兜底值）。
-//! 2. 目录拉不到（端点 500）⇒ **静默降级**到兜底值，一次性模式**照常成功**
-//!    （拉目录是为了把窗口估准，不该拦住一次正常运行）。
-//!
-//! 观测手段：debug 日志的 `run_start` 事件里带 `limits.context_window`（真实装配
-//! 后的窗口值），比事后猜更直接。
+//! `-p` / `--json` 一次性模式的上下文窗口解析：目录自报的窗口必须在唯一回合里生效（TUI 的后台拉目录来不及送达），拉取失败则静默降级到兜底值。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -22,9 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-// ---------------------------------------------------------------------------
 // 本地 mock HTTP 服务
-// ---------------------------------------------------------------------------
 
 /// mock 端点的行为。
 #[derive(Clone, Copy)]
@@ -114,13 +98,7 @@ fn serve_once(mut stream: TcpStream, behavior: CatalogBehavior) -> std::io::Resu
         .and_then(|l| l.split_whitespace().nth(1))
         .unwrap_or("");
 
-    // **必须把请求体读完**（按 `Content-Length`）—— 否则它留在 socket 缓冲区里，
-    // 服务端直接回响应 + 关闭连接 ⇒ 客户端读 body 时拿到 RST ⇒
-    // reqwest 报 `error decoding response body`（表现为 SSE 流在首字节前失败、
-    // 被当成可重试 ⇒ 白等 6 次指数退避）。
-    //
-    // 其余 mock（`truncation_guard` / `debug_log` / `budget_exit` /
-    // `stream_usage_fallback`）都这么读；本文件原先漏了 ⇒ 两个用例恒失败。
+    // 必须按 `Content-Length` 读完请求体：留在 socket 里就回响应 + 关连接 ⇒ 客户端拿 RST ⇒ reqwest 报 `error decoding response body`，并被当可重试白等 6 次退避。
     let content_length = headers
         .lines()
         .find_map(|l| {
@@ -155,9 +133,7 @@ fn serve_once(mut stream: TcpStream, behavior: CatalogBehavior) -> std::io::Resu
         };
     }
 
-    // chat 请求：最小 SSE（一个文本 delta + 终止 chunk + [DONE]）。
-    // **终止 chunk 必给 `finish_reason`**：适配器据此收尾，缺了它就整轮无输出
-    // （`StopReason::NoOutput`）。
+    // 终止 chunk 必给 `finish_reason`：缺了它就整轮无输出（`StopReason::NoOutput`）。
     let sse = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -181,9 +157,7 @@ fn write_response(
     stream.flush()
 }
 
-// ---------------------------------------------------------------------------
 // 子进程辅助
-// ---------------------------------------------------------------------------
 
 /// 隔离的 `HOME`（临时目录名含进程内序号 + `process::id()` —— 并行测试不得撞名）。
 fn isolate_home(tag: &str) -> std::path::PathBuf {
@@ -253,15 +227,9 @@ fn logged_context_window(log_dir: &Path) -> Option<usize> {
     None
 }
 
-// ---------------------------------------------------------------------------
 // 用例
-// ---------------------------------------------------------------------------
 
-/// **目录自报的 1M 窗口必须在一次性模式生效**。
-///
-/// 变异自检：把 `main.rs` 里「一次性模式同步拉目录」那段删掉 ⇒ 本用例变红
-/// （窗口落回兜底值 1_000_000 ≠ 目录报的 1_048_576 —— 两者**刻意选成不同数**，
-/// 免得「碰巧相等」把断言变成恒真）。
+/// 目录自报的 1M 窗口必须在一次性模式生效；目录值 `1_048_576` 与兜底值 `1_000_000` 刻意不同，免得断言恒真。
 #[test]
 fn one_shot_mode_uses_catalog_context_window() {
     let server = MockServer::start(CatalogBehavior::ReportsOneMeg);
@@ -284,10 +252,7 @@ fn one_shot_mode_uses_catalog_context_window() {
     );
 }
 
-/// **目录拉不到 ⇒ 静默降级，一次性模式照常成功**。
-///
-/// 拉目录是为了**把窗口估准**，不是为了选模型（模型名此时已定）—— 拉不到不该
-/// 拦住一次正常运行。
+/// 目录拉不到 ⇒ 静默降级，一次性模式照常成功（拉目录只为了把窗口估准，不该拦住正常运行）。
 #[test]
 fn unreachable_catalog_degrades_to_default_window() {
     let server = MockServer::start(CatalogBehavior::Unreachable);

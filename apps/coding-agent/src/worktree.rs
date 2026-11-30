@@ -1,42 +1,11 @@
-//! git worktree 的**唯一调用点**（全仓仅此模块 spawn `git`）。
-//!
-//! # 职责
-//!
-//! 把「一个需求 = 一棵 git 工作树」安置在 ys 自己的目录下（[`worktrees_dir`]），
-//! 供 CLI 四动词 `create` / `attach` / `list` / `remove` 调用：
-//!
-//! - [`create`]：`git worktree add -b worktree-<name> <落点> HEAD`（**只建树**，不建软链）；
-//! - [`list`]：解析 `git worktree list --porcelain`，**只保留落在本仓落点子树下的
-//!   条目**（那是我们管的工作树）；
-//! - [`remove`]：直套 `git worktree remove`（**天然留分支、脏则拒删**）；
-//! - [`attach_target`]：把会话工作区定位到某棵已存在的树上（唯一的 ys 特有动作）。
-//!
-//! # 落点与主仓根
-//!
-//! 落点是 `[worktrees_dir] / <仓库的 HOME 相对路径，逐分量作目录> / <name>`：仓库在
-//! HOME 下时取相对路径（`~/Develop/YuShan` + `feat` ⇒ `Develop/YuShan/feat/`），
-//! HOME 外则用绝对路径的各分量（去掉根分隔符）。逐分量**嵌套**（而非拼成单个目录名）
-//! 使 `~/a/b` 与 `~/a-b` 不会撞同一落点、`list` 也不互相串台。产物落在仓库**之外**，
-//! 不污染主树 `git status`、不被 `grep -r` 搜进完整副本。
-//!
-//! 主仓根取 `git rev-parse --git-common-dir` 的**父目录**，**不是** `--show-toplevel`
-//! —— 后者在 linked worktree 内运行会返回**树根**，据此派生的落点会多一层错名。
-//!
-//! # 错误
-//!
-//! [`WorktreeError`] 区分「环境不满足」（[`WorktreeError::NotARepo`] /
-//! [`WorktreeError::GitUnavailable`]）与「调用失败」（[`WorktreeError::Git`]）：
-//! spawn 失败（未装 git）走前者，非零退出走后者并带上 git 的 stderr。
+//! git worktree 的**唯一调用点**（全仓仅此模块 spawn `git`）：落点是 `[worktrees_dir]/<仓库的 HOME 相对路径逐分量>/<name>`（产物在仓库外），主仓根取 `--git-common-dir` 的父目录而非 `--show-toplevel`（后者在 linked worktree 内返回树根）。
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// worktree 操作错误。
-///
-/// `Display` 为中文文案，带足以定位问题的上下文（git 的 stderr、非法名、退化路径）；
-/// 括号内保留一个稳定标识（`NotARepo` / `GitUnavailable` / …），供脚本与测试断言。
+/// worktree 操作错误：`Display` 为带上下文的文案 + 一个稳定标识（`NotARepo` / `GitUnavailable` / …），供脚本与测试断言。
 #[derive(Debug)]
 pub enum WorktreeError {
     /// 当前目录不在 git 仓库内（或 `rev-parse` 非零退出）。
@@ -47,10 +16,7 @@ pub enum WorktreeError {
     InvalidName(String),
     /// 指定的工作树不存在。
     NotFound(String),
-    /// 未指名 `attach` 目标、且**无法自动选定**（本仓 0 棵或多棵工作树）。
-    ///
-    /// `Display` 即给用户的完整提示（含候选名字与路径）。刻意**不**复用 [`Self::NotFound`]：
-    /// 后者的外壳会把提示塞进反引号、并拼出无意义的 `create <提示>` 退路。
+    /// 无法自动选定 `attach` 目标：`Display` 就是完整提示；刻意不复用 [`Self::NotFound`]（其外壳会套反引号并拼出无意义的 `create <提示>` 退路）。
     NoAttachTarget(String),
     /// git 命令非零退出（附 stderr 原因）。
     Git(String),
@@ -99,11 +65,7 @@ pub struct Entry {
     pub dirty: bool,
 }
 
-/// 受管工作树的父目录：`YUSHAN_WORKTREES_DIR` 覆盖，否则 `$HOME/.yushan/worktrees`。
-///
-/// `HOME` / `USERPROFILE` 缺失或非绝对 ⇒ 回退到**绝对**的临时目录（照 `sessions_dir`）。
-/// 绝不能回退成相对路径：相对路径会解析到 **CWD**（用户仓库），把树建进仓库内、污染
-/// `git status`。
+/// 受管工作树的父目录：`YUSHAN_WORKTREES_DIR` 覆盖，否则 `$HOME/.yushan/worktrees`；HOME 缺失时回退到**绝对**临时目录 —— 相对路径会解析到 CWD 并把树建进用户仓库。
 pub fn worktrees_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("YUSHAN_WORKTREES_DIR") {
         return PathBuf::from(dir);
@@ -113,8 +75,7 @@ pub fn worktrees_dir() -> PathBuf {
     {
         return home.join(".yushan").join("worktrees");
     }
-    // `TMPDIR` 被设成相对路径时 `temp_dir()` 会原样返回它 —— 需要一个恒为绝对的兜底
-    // （本项目只支持 Linux/macOS）。
+    // `TMPDIR` 被设成相对路径时 `temp_dir()` 会原样返回它 ⇒ 需要恒为绝对的兜底。
     let base = std::env::temp_dir();
     let base = if base.is_absolute() {
         base
@@ -136,10 +97,7 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// 校验 `name`：非空、不含 `/` 或 `\`、不等于 `.` / `..`。
-///
-/// 校验是**必须**的：`path_for` 直接把它拼进路径，未校验的 `../x` 会把落点带出
-/// ys 目录，使 `create` 在任意位置建树。
+/// 校验 `name`：`path_for` 直接拼路径，未校验的 `../x` 会把落点带出 ys 目录。
 pub fn validate_name(name: &str) -> Result<(), WorktreeError> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
         return Err(WorktreeError::InvalidName(name.to_string()));
@@ -147,11 +105,7 @@ pub fn validate_name(name: &str) -> Result<(), WorktreeError> {
     Ok(())
 }
 
-/// 按「仓库的 HOME 相对路径」计算工作树落点（`<dir>/<分量…>/<name>`）。
-///
-/// 仓库在 HOME 下 ⇒ 用相对路径的各分量逐级作目录（`~/Develop/YuShan` + `feat`
-/// ⇒ `<dir>/Develop/YuShan/feat`）；在 HOME 外（或就是 HOME）⇒ 用绝对路径的各分量
-/// （去掉根分隔符）。**逐分量嵌套**而非拼成单个目录名，故 `~/a/b` 与 `~/a-b` 落点不同。
+/// 按「仓库的 HOME 相对路径」算落点（`<dir>/<分量…>/<name>`）：逐分量**嵌套**而拼成单个目录名 ⇒ `~/a/b` 与 `~/a-b` 落点不同。
 pub fn path_for(repo: &Path, name: &str) -> Result<PathBuf, WorktreeError> {
     validate_name(name)?;
     let mut path = worktrees_dir();
@@ -162,8 +116,7 @@ pub fn path_for(repo: &Path, name: &str) -> Result<PathBuf, WorktreeError> {
     Ok(path)
 }
 
-/// 仓库路径的落点分量（见 [`path_for`]）：HOME 相对路径的各分量；HOME 外 / 就是 HOME
-/// ⇒ 绝对路径的各分量（丢弃根等非普通分量）。
+/// 仓库路径的落点分量（见 [`path_for`]）：HOME 下取相对分量，HOME 外取绝对分量。
 fn repo_components(repo: &Path) -> Vec<String> {
     let repo = canonical(repo);
     let relative = home_dir()
@@ -180,12 +133,7 @@ fn repo_components(repo: &Path) -> Vec<String> {
         .collect()
 }
 
-/// 自动命名：复用既有会话 id 的形态 `{unix 秒}_{纳秒零填充}`（`wiring::new_session_id`）。
-///
-/// 零新依赖、与既有 id 同风格；`attach` 可列表选取 ⇒ 名字不必好记。
-///
-/// 进程内**单调递增**：`SystemTime` 的实际精度在 macOS 只到微秒，同一时刻连续两次
-/// 调用会取到同一个值，故用一个全局原子量兜底（相同则 +1），保证同进程内不撞名。
+/// 自动命名：复用会话 id 形态 `{unix 秒}_{纳秒零填充}`，并用全局原子量兜底 — macOS 时钟精度只到微秒，同一时刻可能重名。
 pub fn auto_name() -> String {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = SystemTime::now()
@@ -242,13 +190,7 @@ pub fn main_repo(cwd: &Path) -> Result<RepoInfo, WorktreeError> {
     Ok(RepoInfo { root, name })
 }
 
-/// 建一棵工作树：`name` 为 `None` 时自动命名。
-///
-/// 只做 `git worktree add`；**不建任何软链**。项目级 `.yushan/`（skills / SYSTEM.md）是未跟踪
-/// 文件，不随 `git worktree` 迁入 ⇒ 树内不可见，由 `attach` 时的缺失警告告知用户（`main.rs`）。
-///
-/// 失败提示**区分两类**（[`create_error_hint`]）：同名分支 / 落点已存在 ⇒ 建议换名；
-/// 陈旧登记（用户 `rm -rf` 过树）⇒ 先 `git worktree prune` 再重试**一次**。
+/// 建一棵工作树（只 `git worktree add`，不建软链）：失败提示区分「同名分支/落点已存在 ⇒ 换名」与「陈旧登记 ⇒ `prune` 后重试一次」。
 pub fn create(repo: &Path, name: Option<&str>) -> Result<Entry, WorktreeError> {
     let name = match name {
         Some(n) => {
@@ -272,8 +214,7 @@ pub fn create(repo: &Path, name: Option<&str>) -> Result<Entry, WorktreeError> {
         &["worktree", "add", "-b", &branch, &path_str, "HEAD"],
     )?;
     if !out.ok {
-        // 仅当落点**已被登记为工作树、但其目录不存在**（用户 `rm -rf` 过树）才 prune 并
-        // 重试一次；分支 / 落点与既有条目冲突时 prune 无效（还可能误清别的登记），直接报错。
+        // 仅当落点**已登记但目录不存在**才 prune 重试一次；分支/落点冲突时 prune 无效（还可能误清）⇒ 直接报错。
         if is_stale_registration(&root, &path) {
             let _ = git(&root, &["worktree", "prune"]);
             out = git(
@@ -298,12 +239,7 @@ pub fn create(repo: &Path, name: Option<&str>) -> Result<Entry, WorktreeError> {
     })
 }
 
-/// `create` 的失败是否为**陈旧登记**：git 仍把落点登记为工作树，但其目录不存在
-/// （用户 `rm -rf` 过树）。
-///
-/// 按**状态**判定（登记在、目录不在）而非匹配 git 的 stderr 文案 —— 文案会随版本 /
-/// locale 变化。只有这一类值得 `prune` 后重试；分支 / 落点与既有条目冲突时 prune 无效
-/// （还可能误清别的登记），不重试。
+/// `create` 的失败是否为**陈旧登记**：按**状态**（登记在、目录不在）而非 git 的 stderr 文案判定 —— 文案随版本 / locale 变。
 fn is_stale_registration(root: &Path, path: &Path) -> bool {
     if path.exists() {
         return false;
@@ -318,13 +254,7 @@ fn is_stale_registration(root: &Path, path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// `create` 失败的**下一步**提示：区分「名字冲突（换名）」与「陈旧登记（prune）」。
-///
-/// 冲突类型按**状态**判定（分支是否已存在、落点是否已占用），**不匹配 git 的 stderr
-/// 文案** —— 与 [`is_stale_registration`] 同一条原则。git 的报错会随版本与 locale 变：
-/// 同一个失败在 `LANG=zh_CN.UTF-8` 下是「一个名为 'worktree-feat' 的分支已经存在」，
-/// 按 `contains("a branch named")` 判就会落进兜底提示，而用户真正需要的「换名」建议
-/// 反而丢了。
+/// `create` 失败的**下一步**提示：冲突类型按**状态**（分支是否已存在、落点是否已占用）而不是 git 的 stderr 文案 —— 后者随版本 / locale 变。
 fn create_error_hint(root: &Path, name: &str, branch: &str, path: &Path) -> String {
     // 先判分支：`worktree add -b` 先碰分支，分支冲突时落点根本没被创建。
     if branch_exists(root, branch) {
@@ -374,8 +304,7 @@ pub fn list(repo: &Path) -> Result<Vec<Entry>, WorktreeError> {
         }
         let Some(raw_path) = raw_path else { continue };
         let path = canonical(&raw_path);
-        // 只保留本仓子树下的**直接子目录**（我们的落点形状 `<base>/<name>`）；
-        // 用 parent 精确比对，避免不同仓（如 `~/a/b` 与 `~/a-b`）互相串台。
+        // 只留本仓子树下的**直接子目录**；用 parent 精确比对，避免 `~/a/b` 与 `~/a-b` 互相串台。
         if path.parent() != Some(base.as_path()) {
             continue;
         }
@@ -394,10 +323,7 @@ pub fn list(repo: &Path) -> Result<Vec<Entry>, WorktreeError> {
     Ok(entries)
 }
 
-/// 删一棵工作树：直套 `git worktree remove`（**留分支、脏则拒删**）。
-///
-/// 失败时把 git 的 stderr 原因原样透传（如「有未提交改动」）。**绝不**自动加任何强制选项
-/// —— 那会把真实改动一并删掉；是否强制丢弃由**用户**在 `main.rs` 的退路提示后自行决定。
+/// 删一棵工作树：直套 `git worktree remove`（留分支、脏则拒删），失败原因原样透传；**绝不**自动加强制选项 —— 是否丢弃改动由用户决定。
 pub fn remove(repo: &Path, name: &str) -> Result<(), WorktreeError> {
     validate_name(name)?;
     let path = path_for(repo, name)?;
@@ -410,9 +336,7 @@ pub fn remove(repo: &Path, name: &str) -> Result<(), WorktreeError> {
     Ok(())
 }
 
-/// 定位 `attach` 的目标：返回已存在的工作树路径。
-///
-/// 非 git / git 不可用 ⇒ 相应错误；树不存在 ⇒ [`WorktreeError::NotFound`]。
+/// 定位 `attach` 的目标：非 git / git 不可用 ⇒ 相应错误；树不存在 ⇒ [`WorktreeError::NotFound`]。
 pub fn attach_target(cwd: &Path, name: &str) -> Result<PathBuf, WorktreeError> {
     validate_name(name)?;
     let repo = main_repo(cwd)?;
@@ -423,10 +347,7 @@ pub fn attach_target(cwd: &Path, name: &str) -> Result<PathBuf, WorktreeError> {
     Ok(path)
 }
 
-/// 主仓是否存在项目级配置目录 `<主仓根>/.yushan`（**目录存在即可**）。
-///
-/// 项目级 `.yushan/`（skills / `.yushan/SYSTEM.md`）是未跟踪文件，不随 `git worktree` 迁入
-/// ⇒ 树内不可见。`main.rs` 在 `attach` 成功后据此向 stderr 打缺失警告（主仓无则不打扰用户）。
+/// 主仓是否存在项目级配置目录 `<主仓根>/.yushan`：它是未跟踪文件、不随 `git worktree` 迁入，`main.rs` 据此打缺失警告。
 pub fn has_project_config(repo_root: &Path) -> bool {
     repo_root.join(".yushan").is_dir()
 }
@@ -438,10 +359,7 @@ struct GitOutput {
     stderr: String,
 }
 
-/// spawn `git`。spawn 失败（未装 git）⇒ [`WorktreeError::GitUnavailable`]。
-///
-/// 隔离父进程 env：`GIT_DIR` / `GIT_WORK_TREE` 若被父进程导出，会覆盖 `-C <dir>` 的
-/// 定位，把命令指到别处 —— 显式移除，保证只认 `-C`。
+/// spawn `git`：先剥掉 `GIT_DIR` / `GIT_WORK_TREE` —— 父进程导出它们会盖过 `-C <dir>` 的定位；spawn 失败 ⇒ [`WorktreeError::GitUnavailable`]。
 fn git(dir: &Path, args: &[&str]) -> Result<GitOutput, WorktreeError> {
     let out = Command::new("git")
         .arg("-C")
@@ -485,15 +403,7 @@ mod tests {
     use crate::test_env::{EnvRestore, env_lock};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// 测试里 spawn `git`（`-C <dir> <args>`），**剥掉父进程的 `GIT_*` 定位变量**。
-    ///
-    /// `GIT_DIR` / `GIT_WORK_TREE` 一旦被导出，就会盖过 `-C`：`git init` 于是往**被指向的
-    /// 那个仓**里写 `core.bare = true`（它把已存在的 `.git` 当成裸库初始化）。测试本意是
-    /// 在临时目录建仓，实际却是改写调用者自己的仓库 —— 一次 `cargo test` 就能让真仓库
-    /// 之后所有命令报「该操作必须在一个工作区中运行」。
-    ///
-    /// 变异：删掉下面两行 `env_remove` ⇒ `a_git_init_in_a_test_does_not_flip_bare_on_the_caller_repo`
-    /// 变红。
+    /// 测试里 spawn `git`，**剥掉父进程的 `GIT_*` 定位变量** —— 否则 `git init` 会盖过 `-C`，把调用者自己的仓写成 `core.bare = true`。
     fn test_git(dir: &Path, args: &[&str]) -> std::process::Output {
         Command::new("git")
             .arg("-C")
@@ -547,8 +457,7 @@ mod tests {
         assert!(validate_name("feat").is_ok());
     }
 
-    /// `path_for`：HOME 下用相对路径的**各分量**作目录；HOME 外用绝对路径分量；
-    /// `~/a/b` 与 `~/a-b` 不得撞同一落点（消除前缀歧义）。
+    /// `path_for`：HOME 下按相对路径各分量作目录，`~/a/b` 与 `~/a-b` 不得撞同一落点。
     #[test]
     fn path_for_nests_home_relative_components() {
         let _guard = env_lock();
@@ -602,8 +511,7 @@ mod tests {
         ));
     }
 
-    /// `worktrees_dir`：无 `HOME` / `USERPROFILE` ⇒ 回退到**绝对**路径
-    /// （相对路径会把树建进仓库内）。
+    /// `worktrees_dir`：无 `HOME` / `USERPROFILE` ⇒ 回退到**绝对**路径（相对路径会把树建进仓库内）。
     #[test]
     fn worktrees_dir_falls_back_to_absolute_without_home() {
         let _guard = env_lock();
@@ -620,19 +528,7 @@ mod tests {
         );
     }
 
-    /// 回归：测试里的 `git init` 不得改写**调用者自己的**仓库。
-    ///
-    /// 曾经真实发生：shell 里导出了 `GIT_DIR` 时跑 `worktree::` 测试，测试内的 `git init`
-    /// 把 `<被指向的仓>/.git/config` 的 `core.bare` 写成 `true`，此后该仓的所有命令报
-    /// 「该操作必须在一个工作区中运行」，且 `git -c core.bare=false` 盖不住（覆盖发生在
-    /// 仓库发现之后）。
-    ///
-    /// 本用例把 `GIT_DIR` 指向一个**真实形态的受害者**：一个主仓的 linked worktree
-    /// gitdir（`<victim>/.git/worktrees/wt`，与事故现场一致），再让被测路径
-    /// （[`test_git`]）在另一个临时目录里 `init`：受害者必须毫发无损。
-    ///
-    /// 变异：删掉 [`test_git`] 的两行 `env_remove` ⇒ `init` 指向受害者内部、给它的
-    /// `core.bare` 写上 `true` ⇒ 本用例变红。
+    /// 回归：测试里的 `git init` 不得改写**调用者自己的**仓库 —— 变体：删掉 [`test_git`] 的 `env_remove` ⇒ 被指向的仓被写上 `core.bare = true`。
     #[test]
     fn a_git_init_in_a_test_does_not_flip_bare_on_the_caller_repo() {
         let _guard = env_lock();
@@ -674,8 +570,7 @@ mod tests {
             "前提：受害者的 core.bare 是 false"
         );
 
-        // 复现导入条件：子进程会继承 `GIT_DIR`（事故里它指向 linked worktree 的 gitdir）。
-        // 登记名是树落点的 **basename**（不是分支名）。
+        // 复现导入条件：子进程会继承 `GIT_DIR`；登记名是树落点的 basename（不是分支名）。
         let linked = victim
             .join(".git")
             .join("worktrees")
@@ -707,8 +602,7 @@ mod tests {
         unsafe { std::env::remove_var("GIT_DIR") };
     }
 
-    /// `attach_target`（**N7**）：仓内已建同名树 ⇒ 返回该树路径；树不存在 ⇒ `NotFound`；
-    /// 非 git ⇒ `NotARepo`。
+    /// `attach_target`：仓内已建同名树 ⇒ 返回该树路径；树不存在 ⇒ `NotFound`；非 git ⇒ `NotARepo`。
     #[test]
     fn attach_target_resolves_existing_tree_and_reports_missing() {
         let _guard = env_lock();
@@ -754,20 +648,13 @@ mod tests {
         );
     }
 
-    /// `is_stale_registration` —— `create` 的 **prune 重试判据**：git 仍把落点登记为工作树、
-    /// 但其目录已被删（用户 `rm -rf`）⇒ `true`；目录在 / 未登记 / 已 prune ⇒ `false`。
-    ///
-    /// 直接覆盖谓词的原因：本机 git 下「rm -rf 后同名 `create` 经 prune 重试而**成功**」这条
-    /// 路径**不可达** —— 失败的首个 `worktree add -b` 会留下同名分支（实测），而 `prune` 不删
-    /// 分支 ⇒ 重试必撞「分支已存在」。故成功的重试无集成用例，此处把谓词（及其随 prune 的翻转）
-    /// 钉死；集成侧另用 `tests/worktree_cli.rs` 断言 prune 确实执行。
+    /// `is_stale_registration` —— `create` 的 prune 重试判据。成功的重试在本机 git 下**不可达**（首次 add 已留下同名分支，prune 不删分支），故在此钉谓词、prune 的执行由 `tests/worktree_cli.rs` 断言。
     #[test]
     fn is_stale_registration_tracks_registered_but_missing_dir() {
         let _guard = env_lock();
         let _restore = EnvRestore::capture(&["HOME", "USERPROFILE", "YUSHAN_WORKTREES_DIR"]);
 
-        // 目录取 **canonical**：`temp_dir()` 派生 `/var/…`，而 git 报告 `/private/var/…`；
-        // 对**已删除**的路径 `canonicalize` 不再解析符号链接 ⇒ 两侧字面不等，谓词会误判。
+        // 目录取 **canonical**：`temp_dir()` 派生 `/var/…` 而 git 报 `/private/var/…`；且对**已删除**的路径 `canonicalize` 不再解析符号链接。
         let home = canonical(&unique_tmp_dir("stale_home"));
         let trees = canonical(&unique_tmp_dir("stale_trees"));
         unsafe {
@@ -839,18 +726,7 @@ mod tests {
         );
     }
 
-    /// `create_error_hint` **不看 git 的报错文案**（那随版本 / locale 变）。
-    ///
-    /// 回归：它曾靠 `msg.contains("a branch named")` 分派，而本机 `LANG=zh_CN.UTF-8`
-    /// 下 git 说「一个名为 'worktree-feat' 的分支已经存在」⇒ 两个分支都不匹配 ⇒ 落进
-    /// 兵底提示，用户拿不到「换名」这个真正可行的下一步。`create_prunes_stale_…`
-    /// 集成用例因此在中文环境下恒定失败。
-    ///
-    /// 本用例只断言**判据来自状态**：分支已存在 ⇒ 无论 locale、无论 stderr 说了什么，
-    /// 都给「换名」。
-    ///
-    /// 变异：把判据改回匹配文案（`msg.contains(..)`）⇒ `branch_exists` 不再被调用 ⇒ 分支
-    /// 已存在时会落进落点分支 / 兵底 ⇒ 变红。
+    /// `create_error_hint` 的判据**只来自状态**，不看 git 的报错文案（那随版本 / locale 变）。
     #[test]
     fn create_error_hint_judges_by_state_not_git_message() {
         let _guard = env_lock();

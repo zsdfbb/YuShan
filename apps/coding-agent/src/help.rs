@@ -1,19 +1,6 @@
-//! `--help` 文案。
-//!
-//! 零 IO、零状态、零副作用 —— 不读环境变量、不碰文件系统。
-//!
-//! **TUI 斜杠命令段不在这里**：它由 [`ys_tui_coding::command_list_text`] 从命令表
-//! 生成，与 TUI 内 `/help` 同源。手写那份已经漂移过（`/clear` 的描述与 `/compact`
-//! 的措辞都和命令表不同），而人眼读两份清单比不出差异 —— 让生成消除这一类偏离。
-//!
-//! 静态的四段（用法 / 公共 flag / 环境变量 / 示例）留在常量里：它们**没有**运行时
-//! 事实源可查（`parse_args` 的语义不是数据），只能靠 `main.rs` 侧单测兜。
+//! `--help` 文案：静态四段（用法 / flag / 环境变量 / 示例）留常量，TUI 斜杠命令段由命令表生成。
 
-/// 静态三段（用法 / 公共 flag / 环境变量 / 示例）+ 命令段的**插入点**。
-///
-/// 命令段本身不在这里，由 [`help_text`] 从命令表生成填入。
-///
-/// 命令段占一个标记行，内容由 [`help_text`] 填入其后的空行处。
+/// 静态四段 + 命令段的插入点（命令段内容由 [`help_text`] 从命令表生成填入）。
 const HELP_TEXT: &str = r#"ys-coding-agent —— 轻量、组件化的 Agent 运行时
 
 用法：
@@ -68,10 +55,7 @@ TUI 斜杠命令：
   ys-coding-agent --json --stats "跑一遍测试"
   ys-coding-agent --resume 2026-10-07-abc"#;
 
-/// 帮助文档全文：静态三段 + **生成**的 TUI 斜杠命令段。
-///
-/// 命令段插在环境变量之后、示例之前 —— 与拆分前的版式一致，也让「先读配置、
-/// 再看命令」这个阅读顺序不变。
+/// 帮助文档全文：静态四段 + **生成**的 TUI 斜杠命令段（插在环境变量之后）。
 pub fn help_text() -> String {
     const MARKER: &str = "TUI 斜杠命令：\n";
     const HEAD: &str = "  以下斜杠命令仅在交互式 TUI 内可用，入口：先启动 TUI 然后输入 /。\n\n";
@@ -79,8 +63,7 @@ pub fn help_text() -> String {
     let (before, after) = HELP_TEXT
         .split_once(MARKER)
         .expect("静态部分必须留命令段的插入点");
-    // 命令表每行自带尾换行 ⇒ 先 `trim_end`，再由这里补**一个**换行 + 空行，
-    // 免得拼出「只有两个空格」的那种游离行（它会破坏 `--help` 的段落节奏）。
+    // 命令表每行自带尾换行 ⇒ 先 `trim_end` 再补一个换行 + 空行，免得拼出破坏段落的游离行。
     format!(
         "{before}{MARKER}{HEAD}{}\n\n{}",
         ys_tui_coding::command_list_text().trim_end(),
@@ -104,13 +87,7 @@ mod tests {
         assert!(!rendered.ends_with("\n\n"), "help stdout 不得有双尾换行");
     }
 
-    /// `--help` 的斜杠命令段**逐字**等于命令表渲染结果。
-    ///
-    /// 命令段由 [`ys_tui_coding::command_list_text`] 生成，所以本用例守的是
-    /// 「插入点还在、且没有被别的字符挤掉」——不是「有没有漏一条」。真正的单一
-    /// 事实源由生成保证；这里防的是重组文案时把命令段弄丢或弄脏。
-    ///
-    /// 变异：把 `MARKER` 里的 `\n` 删掉 ⇒ 命令段与上一段粘连 ⇒ 变红。
+    /// 变异：把 `MARKER` 里的 `\n` 删掉 ⇒ 命令段与上一段粘连。
     #[test]
     fn help_text_embeds_command_list_verbatim() {
         let text = help_text();

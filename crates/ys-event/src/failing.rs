@@ -4,29 +4,7 @@ use std::pin::Pin;
 use super::{AgentEvent, EventSink};
 use ys_core::EventError;
 
-/// 测试用的失败替身：从第 `succeed_first` 次调用起让投递失败。
-///
-/// **生产导出**（照 `ys_model::MockModel` 先例，非 `#[cfg(test)]`）：跨 crate 复用，
-/// `ys-loop` / `ys-runtime` / `ys-coding-agent` 的测试都需要一个能注入
-/// 「投递失败 → `EventError::SendFailed`」的 sink。
-///
-/// 两条路径各自独立计数：
-/// - 快路径 `try_emit`：前 `succeed_first` 次成功，之后返回 `Err(event)`（原样退回）。
-/// - 慢路径 `emit`：仅当已开启 [`set_fail_slow`](FailingSink::set_fail_slow) 且自身调用次数
-///   达到同一阈值时返回 `Err(EventError::SendFailed)`。
-///
-/// **慢路径默认成功**（`fail_slow == false`），故 `FailingSink::new(0)` 恰是
-/// 「快路径必失败、慢路径可成功」——用于直接测 `try_emit` / `emit` 两条路径本身；
-/// 要测慢路径失败（`SendFailed` 直达调用方），显式 `set_fail_slow(true)`。
-///
-/// **注意**：自由函数 [`emit`](crate::emit) **已不再**「先试快路径、失败再回落慢路径」，
-/// 而是总走慢路径。因此本替身的 `try_emit` 不再服务于自由函数的回落逻辑，只服务于
-/// 直接调用 `try_emit` 的场景（如 `Forwarder`）。
-///
-/// **与 [`EventSink`] 契约的关系（测试工具的宽松语义）**：生产实现须遵守
-/// 「`Err` 仅表示消费者消失、满时内部缓冲、不得返回 `Err`」的契约；而本替身是
-/// **通用失败注入器**，其 `try_emit` 返回 `Err(event)` 为模拟「投递失败」，
-/// 语义比契约更宽松，仅供测试注入失败，不代表生产实现应照此返回 `Err`。
+/// 测试用的失败替身：从第 `succeed_first` 次调用起让投递失败（**生产导出**，跨 crate 复用）；它作为通用失败注入器的 `try_emit` 返回 `Err` 比生产契约更宽松。
 pub struct FailingSink {
     /// 前 `succeed_first` 次调用成功，之后失败
     succeed_first: usize,
@@ -41,8 +19,7 @@ pub struct FailingSink {
 }
 
 impl FailingSink {
-    /// 前 `succeed_first` 次快路径调用成功，之后 `try_emit` 返回 `Err(event)`。
-    /// `new(0)` 表示首次即失败。
+    /// 前 `succeed_first` 次快路径调用成功，之后 `try_emit` 返回 `Err(event)`；`new(0)` 表示首次即失败。
     pub fn new(succeed_first: usize) -> Self {
         Self {
             succeed_first,

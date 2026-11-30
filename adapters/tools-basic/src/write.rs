@@ -104,8 +104,6 @@ mod tests {
     }
 
     /// 绝对路径写入成功后追加相对路径事实；相对路径不追加。
-    ///
-    /// 变异：删掉 `absolute_notice` 或 `attach_notice` ⇒ 第一条断言变红。
     #[tokio::test]
     async fn absolute_workspace_path_adds_relative_hint() {
         let dir = test_dir();

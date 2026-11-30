@@ -1,17 +1,11 @@
-//! 会话级元数据（`SessionMeta`）——JSONL 落盘时的**首行**。
-//!
-//! 其余行仍是裸 `Message`（`crates/ys-core/src/message.rs`），本类型只描述首行形状。
-//! 判别安全依赖两点：`Message` 无 `type` 字段；本类型的 `type` 为**必填**判别键。
+//! 会话级元数据（`SessionMeta`）：JSONL 首行；其余行仍是裸 `Message`。
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use ys_core::EffortLevel;
 
-/// 判别键 `"type"` 的取值域——恒为 `"meta"`。
-///
-/// 单变体枚举 + **必填**（字段上不加 `serde(default)`）保证：一条合法的
-/// `Message` 行（无 `type`）反序列化本类型时必然失败，从而不会产生假阳性。
+/// 判别键 `"type"` 恒为 `"meta"`：单变体 + 必填（不加 `serde(default)`），使合法 `Message` 行反序列化本类型必然失败。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub enum MetaKind {
     #[default]
@@ -23,9 +17,7 @@ fn default_version() -> u32 {
     1
 }
 
-/// JSONL 首行的会话级元数据。
-///
-/// `title` 由上层截断到 500 字符后再写入，本类型不负责截断，也不额外放大字段。
+/// JSONL 首行的会话级元数据；`title` 由上层截断到 500 字符后写入，本类型不截断。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SessionMeta {
     /// 判别键，必填；`Message` 无此键 ⇒ 两类型互不误判。
@@ -44,8 +36,6 @@ pub struct SessionMeta {
     #[serde(default)]
     pub thinking_visible: bool,
     /// 会话的思考档位（`None` = 未设置 / provider 默认）。
-    ///
-    /// `#[serde(default)]` 是回写兼容契约：早期 JSONL 首行无此键 ⇒ `None`。
     #[serde(default)]
     pub effort: Option<EffortLevel>,
     #[serde(default)]
@@ -56,17 +46,10 @@ pub struct SessionMeta {
     pub turns: u32,
     #[serde(default)]
     pub created_at: u64,
-    /// 本会话绑定的工作树绝对路径（`worktree attach` 或从记录恢复时写）。
-    ///
-    /// `None` = 未绑定（若曾绑定而树已删，恢复期以「已不存在」告知后按共享工作区启动）。
-    /// `#[serde(default)]` 是**回写兼容契约**：早期 JSONL 首行无此键 ⇒ `None`，仍可反序列化。
+    /// 本会话绑定的工作树绝对路径；`None` = 未绑定（`#[serde(default)]`：无此键的早期 JSONL 仍可反序列化）。
     #[serde(default)]
     pub workspace: Option<PathBuf>,
-    /// 会话运行时的进程 cwd（启动时的绝对路径）。**仅供外部工具按目录筛选会话**。
-    ///
-    /// 与 [`Self::workspace`] **职责分离**：本字段是「会话在哪个目录跑过」的记录，
-    /// 读取方**绝不可**据此切换工作区 —— 工作区切换只认 `workspace`。
-    /// `None` = 未记录（早期会话）。
+    /// 会话运行时的进程 cwd：**仅供外部工具按目录筛选会话，读取方绝不可据此切换工作区**（切换只认 `workspace`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
 }
@@ -87,8 +70,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    /// `workspace` 是**可缺省**字段：无该键的旧 JSONL 首行照常反序列化 ⇒ `None`；
-    /// 带该键 ⇒ `Some`。这是本结构加字段时唯一的兼容保证点。
+    /// `workspace` 是**可缺省**字段：无该键的旧 JSONL 首行照常反序列化 ⇒ `None`。
     #[test]
     fn workspace_is_optional_and_backward_compatible() {
         // 旧首行：完全不含 `workspace` 键（本结构加字段之前落盘的形状）。
@@ -114,8 +96,7 @@ mod tests {
         );
     }
 
-    /// `cwd` 是**可缺省**字段且与 `workspace` 互不影响：无该键的旧首行 ⇒ `None`；
-    /// 带该键 ⇒ `Some`；`None` 时**不落盘**（`skip_serializing_if`，不往旧形状里加 `null` 噪声）。
+    /// `cwd` 是**可缺省**字段且与 `workspace` 互不影响；`None` 时**不落盘**（不往旧形状里加 `null`）。
     #[test]
     fn cwd_is_optional_and_independent_from_workspace() {
         // 旧首行：完全不含 `cwd` 键。
@@ -163,10 +144,7 @@ mod tests {
         assert_eq!(back.effort, Some(EffortLevel::High));
     }
 
-    /// `effort` 是**可缺省**字段：无该键的旧 JSONL 首行照常反序列化 ⇒ `None`。
-    ///
-    /// `Option<EffortLevel>` 的缺键语义本就是 `None`；`#[serde(default)]` 是显式的
-    /// 可缺省意图表达，与结构体中其余可缺省字段（如 `workspace`）风格一致。
+    /// `effort` 可缺省：无该键（或显式 `null`）的旧 JSONL 首行照常反序列化 ⇒ `None`。
     #[test]
     fn effort_is_optional_and_backward_compatible() {
         let old = r#"{"type":"meta","v":1,"title":"t","provider":"p","model":"m",

@@ -1,18 +1,4 @@
-//! 后台命令的启动工具 —— `bash_bg`。
-//!
-//! **不准并行**（[`Tool::is_concurrency_safe`] 恒 `false`）：启动会 spawn 进程 ⇒ 有副作用。
-//!
-//! **cwd 契约**：用**工具自带的 workspace**（与 `bash` 同一条），**不是** `ctx.cwd`
-//! ⇒ 同批调用里的两条命令落在同一目录，模型不会误判位置。
-//!
-//! **输出是 stdout+stderr 的合并流** —— 既有 `bash` 是分开收再拼；后台形态下
-//! 两者按写入顺序交错，模型无法区分来源 ⇒ 这是后台形态必须接受的差异。
-//!
-//! **结果由 harness 主动送达，模型不轮询**：命令结束时后台 sweeper 把结果投递成一条
-//! `Boundary::Deferred`，在下一个轮边界自动进会话；回合先结束则留表，下一回合开头补投。
-//! 故本工具的返回文案**明确要求模型不要轮询**，直接继续自己那部分工作。
-//!
-//! **启动失败同步报错** —— 绝不返回「永远就绪」的句柄，注册表里也不留条目。
+//! 后台命令的启动工具 —— 结果由 harness 主动投递（`Boundary::Deferred`），模型不轮询；启动失败同步报错。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -96,8 +82,7 @@ impl Tool for BashBgTool {
             .backgrounds
             .start(&session, command, &self.workspace, timeout)
             .map_err(|error| match error {
-                // **文案只指向模型真能做的动作** —— 模型面**没有 kill 入口**（本工具只能
-                // start），模型能做的只有「等一条跑完」⇒ 额度一空就能再起一条。
+                // 文案只指向模型真能做的动作：模型面没有 kill 入口。
                 BgError::TooManyRunning { limit } => ToolError::Execution(format!(
                     "[bash_bg] too many background commands are running ({limit}) — \
                      wait for one to finish, then start another"
@@ -158,9 +143,7 @@ mod tests {
     use crate::background::{BgHandle, BgLimits, BgSnapshot, BgState};
     use crate::test_support::{ctx, test_dir};
 
-    /// 造一套最小装配：注册表 + `bash_bg`。
-    ///
-    /// 返回 `(注册表, bash_bg, 落盘根目录)`。
+    /// 造一套最小装配：注册表 + `bash_bg`，返回 `(注册表, bash_bg, 落盘根目录)`。
     fn tools(tag: &str) -> (Arc<BackgroundTasks>, BashBgTool, PathBuf) {
         let root = test_dir(tag);
         let tasks = Arc::new(BackgroundTasks::new(root.clone(), BgLimits::default()));
@@ -178,8 +161,6 @@ mod tests {
     }
 
     /// 等命令离开 `Running`（到点即返回当前状态，不挂死）。
-    ///
-    /// `snapshot` 顺带执行输出上限闸门 ⇒ 这条等待路径与生产侧的闸门口径一致。
     async fn wait_until_done(
         tasks: &BackgroundTasks,
         handle: BgHandle,
@@ -195,10 +176,7 @@ mod tests {
         }
     }
 
-    /// 产出一条**慢速**写 stdout 的命令 —— 速率约 `chunk_bytes` 每秒。
-    ///
-    /// 必须**慢**：输出闸门是**轮询式**的 ⇒ 写得快的命令可能在两次检查之间就
-    /// 写完并退出 ⇒ 闸门来不及杀它。慢写才能确定「命令还在跑时被闸门杀掉」。
+    /// 产出一条**慢速**写 stdout 的命令 —— 输出闸门是轮询式的，写得快就来不及被杀。
     fn slow_writer(chunk_bytes: u32, chunks: u32) -> String {
         format!(
             "i=0; while [ \"$i\" -lt {chunks} ]; do \
@@ -244,9 +222,7 @@ mod tests {
 
     // ---------- 启动文案 ----------
 
-    /// 启动结果必须**明确要求不要轮询**，并给出句柄 / pid / cwd / 输出路径。
-    ///
-    /// 变异：把文案改成「用某个工具去取」⇒ 本用例变红（模型会重新开始空轮询）。
+    /// 启动结果必须明确要求不要轮询，并给出句柄 / pid / cwd / 输出路径。
     #[tokio::test]
     async fn the_start_result_tells_the_model_not_to_poll() {
         let (tasks, bg, root) = tools("bg_start_text");
@@ -330,10 +306,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 超 `max_running` 的报错**只指向模型真能做的动作**。
-    ///
-    /// 模型面**没有 kill 入口**（本工具只能 start）⇒ 文案里出现「kill」就是
-    /// 指一个**做不到**的动作 ⇒ 模型会被自己的报错锁死。
+    /// 超 `max_running` 的报错只指向模型真能做的动作（模型面没有 kill 入口）。
     #[tokio::test]
     async fn the_too_many_running_message_points_only_at_actions_the_model_can_take() {
         let root = test_dir("bg_max_running");
@@ -369,8 +342,7 @@ mod tests {
         cleanup(&tasks, &root);
     }
 
-    /// 两条限额是**分开的**：`max_running` 数的是**在跑**的，已结束的条目**不占**名额；
-    /// 已结束的条目只占**条目表**（`max_entries`）。
+    /// 两条限额分开：`max_running` 数在跑的，`max_entries` 数条目表。
     #[tokio::test]
     async fn a_finished_entry_occupies_a_table_slot_but_not_a_running_slot() {
         let root = test_dir("bg_limits");
@@ -457,14 +429,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// **A**：正常写大文件的命令**不被内核的文件大小限额杀掉** ——
-    /// 后台命令的主要用途就是这类活（构建、打包、落盘）。
-    ///
-    /// 内核限额是**进程级**的 ⇒ 它一旦被设成输出上限，正常写大文件的命令
-    /// 就会吃 `SIGXFSZ` 被杀掉 ⇒ 功能被打断。故内核限额必须**高于**输出上限。
-    ///
-    /// 写盘量取 **100 MiB**：旧阈值 64 MiB 下本用例必红 —— 它必须高于「本仓
-    /// 带调试符号的构建产物」（实测 65–134 MiB），否则改为小量会测不出回退。
+    /// 内核限额是进程级的，必须高于输出上限：设成输出上限会让正常写大文件的命令吃 `SIGXFSZ`。
     #[tokio::test]
     async fn a_command_writing_a_large_file_is_not_killed_by_the_kernel_limit() {
         let root = test_dir("bg_big_file");
@@ -502,10 +467,7 @@ mod tests {
 
     // ---------- 组装的**单一真源** ----------
 
-    /// **单一真源**的守卫：本模块（非测试部分）不得出现输出拼装的字样 ——
-    /// 那些字样只允许出现在 `bg_output` 里。
-    ///
-    /// 钉住的变异：在本模块内联一份同样的拼装（哪怕逐字相同）⇒ 用例变红。
+    /// 单一真源的守卫：本模块（非测试部分）不得出现输出拼装的字样 —— 那些字样只允许在 `bg_output` 里。
     #[test]
     fn the_output_assembly_lives_only_in_the_shared_module() {
         let source = include_str!("bg_tools.rs");

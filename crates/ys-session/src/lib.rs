@@ -14,19 +14,12 @@ pub use ys_core::Message;
 use async_trait::async_trait;
 use std::sync::Arc;
 
-/// 打开既有会话时执行的一次性修复记录。
-///
-/// 会话实现可把修复结果暂存到自身，由接线器通过 [`Session::take_recovery`]
-/// 取走；`take` 语义保证同一结果只被消费一次。
+/// 打开既有会话时执行的一次性修复记录；`take_recovery` 保证同一结果只被消费一次。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SessionRecovery {
     /// 为中断的 `ToolUse` 合成的 `ToolResult` 数量。
     pub repaired_tool_calls: usize,
-    /// 形状非法（非 JSON 对象）而被归一化为 `{}` 的 `ToolUse.arguments` 数量。
-    ///
-    /// 单独计数而非合并进 `repaired_tool_calls`：两者的用户可见后果不同 ——
-    /// 悬空调用是「少了一条工具结果」，参数非法是「会话会被端点持续 400 拒绕」
-    /// （实测 minimax），后者更需要用户知道。
+    /// 形状非法（非 JSON 对象）而被归一化为 `{}` 的 `ToolUse.arguments` 数量（后果比 `repaired_tool_calls` 更重，故单计）。
     pub normalized_tool_arguments: usize,
     /// 读取时跳过、无法判别为 `Message` 或 `SessionMeta` 的行数。
     pub skipped_lines: usize,
@@ -46,20 +39,12 @@ pub trait Session: Send {
     /// 获取 session 中的所有消息
     fn messages(&self) -> &[Message];
 
-    /// 取消息历史的共享快照。
-    ///
-    /// `ModelRequest.messages` 是 `Arc<Vec<Message>>`，构造请求时需要一份快照；
-    /// 默认实现现拷一份，行为正确但不优化 —— 持有内部快照的实现应覆写为 O(1)。
-    ///
-    /// 返回值必须是**某一时刻的完整历史**：调用方拿到后可自由持有，不受后续
-    /// `append` / `clear` 影响。
+    /// 取消息历史的共享快照；返回值是某一时刻的完整历史，不受后续 `append` / `clear` 影响，覆写实现应为 O(1)。
     fn shared_messages(&self) -> Arc<Vec<Message>> {
         Arc::new(self.messages().to_vec())
     }
 
-    /// 取走打开会话时产生的修复记录。
-    ///
-    /// 默认实现返回 `None`：不持久化、也不需要修复的会话无需关心本能力。
+    /// 取走打开会话时产生的修复记录；默认 `None`（不持久化的会话无需关心）。
     fn take_recovery(&mut self) -> Option<SessionRecovery> {
         None
     }
@@ -82,14 +67,7 @@ pub trait Session: Send {
         Ok(())
     }
 
-    /// 整体替换 session 内容。
-    ///
-    /// ⚠️ **默认实现非原子** —— 它是 `clear()` + 逐条 `append()`，中途失败会留下被截断的 session。
-    /// 要求原子性的实现**必须覆写**本方法（见 `JsonlSession`）。
-    ///
-    /// 另外，默认实现的代价是 **1 次 `clear()` + N 次 `append()`**，由各实现自己的
-    /// `append` 成本决定；要求「整体替换只落盘一次」或「原子」的实现必须覆写本方法
-    /// （`JsonlSession` 覆写为「赋值一次 + 单次 `flush_to_file`」）。
+    /// 整体替换 session 内容。⚠️ 默认实现**非原子**（`clear()` + 逐条 `append()`），要求原子或单次落盘的实现必须覆写。
     async fn replace_all(&mut self, messages: Vec<Message>) -> Result<(), SessionError> {
         self.clear().await?;
         for m in messages {
@@ -200,8 +178,7 @@ mod tests {
         assert!(session.messages().is_empty());
     }
 
-    /// 计数替身：记录 `clear` / `append` 的调用次数，**有意不覆写 `replace_all`**，
-    /// 用来验证 trait 默认实现确实是 `clear()×1 + append()×N`。
+    /// 计数替身：有意不覆写 `replace_all`，用来验证 trait 默认实现确实是一条路径。
     #[derive(Default)]
     struct CallCounts {
         clear: usize,
@@ -298,14 +275,7 @@ mod tests {
         assert_eq!(session.messages(), [text_msg("new1"), text_msg("new2")]);
     }
 
-    /// `shared_messages()` 必须把**内部那份** `Arc` 交出来，且是 O(1) 的 `Arc::clone`。
-    ///
-    /// 契约：两次调用返回同一份 `Arc`，并且它指向的 `Vec` 就是 `messages()` 看到的那块
-    /// 内存 —— 后者才是「没有复制历史」的实质判定。只看 `ptr_eq(a, b)` 不够：一个
-    /// 每次新建、却缓存了结果的实现也能通过，但它与 session 内存储无关。
-    ///
-    /// 变异：删掉 `impl Session for MemorySession` 里的 `shared_messages` 覆写
-    /// （退回 trait 默认实现 `Arc::new(self.messages().to_vec())`）⇒ 两条断言同时红。
+    /// 契约：两次调用返回同一份 `Arc`，且它指向的内存就是 `messages()` 看到的那块 ⇒ 未复制历史。
     #[tokio::test]
     async fn memory_session_shared_messages_is_stable() {
         let mut session = MemorySession::new();

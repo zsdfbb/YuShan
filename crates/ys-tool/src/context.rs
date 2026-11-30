@@ -7,31 +7,15 @@ use crate::summarizer::Summarizer;
 
 #[non_exhaustive]
 pub struct ToolContext<'a> {
-    /// 轮边界控制源（工具可轮询 `is_aborted()` 感知中止）。
-    ///
-    /// `boundary.has_pending_steer()` 是**可选**能力，当前生产代码无消费者 ——
-    /// 工具都跑到自然结束，用户插话在 `BasicLoop` 的轮边界被消费。
-    ///
-    /// `None` = 无边界控制；工具应视作「未中止」。
+    /// 轮边界控制源；`None` = 无边界控制，工具应视作「未中止」。
     pub boundary: Option<&'a dyn BoundarySource>,
     pub cwd: PathBuf,
     pub workspace_root: PathBuf,
-    /// 一次性摘要能力（可选）。
-    ///
-    /// `None` = 未挂载；工具应视作「本回合不支持摘要」。由上层经 [`ToolContext::with_summarizer`] 挂载。
+    /// 一次性摘要能力；`None` = 未挂载，工具应视作「本回合不支持摘要」。
     pub summarizer: Option<&'a dyn Summarizer>,
-    /// 一次性派发能力（可选）。
-    ///
-    /// `None` = 未挂载；派发工具应视作「本回合不支持派发」。由上层经
-    /// [`ToolContext::with_subagent`] 挂载。**这是第 3 个同形挂载点**
-    /// （先例：`boundary`、`summarizer`）。
+    /// 一次性派发能力；`None` = 未挂载，工具应视作「本回合不支持派发」。
     pub subagent: Option<&'a dyn SubagentRunner>,
-    /// 本次调用的**外层工具预算**（`ys-loop` 的 `tool_budget(tool, limits)` 的结果）。
-    ///
-    /// `None` = 上层未声明预算 ⇒ 工具按自己的语义兜底。
-    /// **只读**（`Option<Duration>` 是 `Copy`）⇒ 与 `boundary` / `summarizer` / `subagent`
-    /// 三个既有可选挂载点同形；**不进 `ToolSpec`** ⇒ 工具表指纹与父表前缀都不受影响。
-    /// **这是第 4 个可选挂载点**（编号按「可选挂载点」计）。
+    /// 本次调用的外层工具预算；`None` = 上层未声明预算 ⇒ 工具按自己的语义兜底。
     pub tool_budget: Option<Duration>,
 }
 
@@ -63,11 +47,7 @@ impl<'a> ToolContext<'a> {
         self
     }
 
-    /// 链式挂载本次调用的**外层工具预算**（照 `with_summarizer` / `with_subagent` 的先例）。
-    /// 不挂载时行为逐字节不变。
-    ///
-    /// 预算**每回合刷新**（上层每回合重算 limits）⇒ 由上层在每次构造 `ToolContext` 时挂载，
-    /// 不在工具里缓存。
+    /// 链式挂载本次调用的外层工具预算；预算每回合刷新，故不在工具里缓存。
     pub fn with_tool_budget(mut self, budget: Duration) -> Self {
         self.tool_budget = Some(budget);
         self
@@ -91,9 +71,6 @@ mod tests {
     }
 
     /// 极简假派发器 —— 只为证明挂载点可用，不做真实派发。
-    ///
-    /// `spawn` 有默认实现 ⇒ 本结构体不需要任何方法体，"能藏在 `&dyn SubagentRunner`
-    /// 后面"本身就是 object-safe 的编译期断言。
     struct FakeRunner;
 
     impl SubagentRunner for FakeRunner {}

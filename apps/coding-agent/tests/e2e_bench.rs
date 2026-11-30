@@ -1,86 +1,4 @@
-//! **基准：同一任务的轮数 / 墙钟 / 耗时切分** —— 测量，不是判定。
-//!
-//! # 这是基准，不是 e2e 测试
-//!
-//! 与 `e2e_skills.rs` 同一性质：**只做测量，输出要人看**，`#[ignore]`，**绝不进 CI**
-//! （要真凭证、要真金白银、且非确定）。
-//!
-//! **不做任何内容断言** —— 模型输出非确定，断言内容只会换来 flaky。本文件只打印
-//! **形态与耗时**：轮数、墙钟、以及 `ttft` / `gen` / `tools` 的切分。
-//!
-//! # 为什么必须有它
-//!
-//! 1. **单次运行没有意义**：同一个提示的轮数方差极大（`tmp/exp` 里开放式提问那次，
-//!    四次运行分别是 26 / 31 / 45 / 66 轮）⇒ 必须重复取分布。
-//! 2. **「改动前采基线」是 `docs/arch/explore-speed/context.md` 的 Q6**，至今未决 ——
-//!    没有它，任何「有没有变快」都是噪声。
-//! 3. 每次运行带 `--debug`：优先解析本进程的 debug JSONL（逐轮分段、HTTP 尝试、
-//!    退避、缓存），文本日志只作回退。手工解析不可复现。
-//!
-//! # 提示集
-//!
-//! - `exp/*`：沿用 `tmp/exp` 的单任务与三子任务两条（**轮数基线已存在**，可直接对照）。
-//!   同系列的开放式提问 `exp/t4` **已移除** —— 耗时长且无完成标准（见 `PROMPTS` 处注释）。
-//! - `daily/*`：四条贴近日常的**只读**任务。
-//! - `fact/1`：**可判定**的任务 —— 找出 3 处「文档与代码不一致」，每条给出两个 `文件:行号`
-//!   供机械核对，且带**显式工具调用预算**。它是唯一一条**时间与质量同时可测**的提示。
-//!
-//! ⚠️ **所有提示必须是只读的**。会改工作区的任务在重复运行下自毁可比性 ——
-//! 第一次跑完工作区就变了，第二次测的已经不是同一个东西。加提示时请守住这条。
-//!
-//! # 运行
-//!
-//! ```text
-//! YUSHAN_BENCH_REPEATS=3 \
-//!   cargo test -p ys-coding-agent --test e2e_bench -- --ignored --nocapture
-//! ```
-//!
-//! | 环境变量 | 默认 | 作用 |
-//! |---|---|---|
-//! | `YUSHAN_BENCH_REPEATS` | `1` | 每条提示重复几次 |
-//! | `YUSHAN_BENCH_ONLY` | 空 | 只跑名字含该子串的提示（如 `t4`） |
-//! | `YUSHAN_BENCH_TIMEOUT_SECS` | `900` | 单次运行的墙钟上限，超时杀掉 |
-//! | `YUSHAN_BENCH_HEAVY` | 空 | 连**长跑项**一起跑（默认跳过，见 `PROMPTS`） |
-//! | `YUSHAN_BENCH_CLEAN` | 空 | 设了才删临时目录（**默认保留**，见下） |
-//! | `YUSHAN_BENCH_PROTOCOL` | `chat` | 协议面档位：`chat` / `responses`（非法值回退 `chat`） |
-//! | `YUSHAN_BENCH_BASE` | 空 | 覆盖子进程的 `YUSHAN_API_BASE`（协议面 A/B 用） |
-//! | `YUSHAN_BENCH_OUT` | 空 | 汇总 JSON 的固定落盘路径；已存在时**追加**到数组。未设置 ⇒ 写本次 run 目录 |
-//!
-//! 每条结果（提示 × repeat）另落一条 JSON 记录到 `bench-summary.json`，供跨轮对比；
-//! **stdout 表格是字节稳定的契约**，新增读数只进 JSON，不改表格。
-//!
-//! ⚠️ **默认保留证据**：临时目录里有每次运行的**逐轮日志**（`logs/yushan.log`）、
-//! 会话转录与 stdout/stderr。跑一次基准要真金白银，删掉就没法回溯「那些轮是怎么长出来的」——
-//! 本文件早期版本默认删除，结果一次 246 轮的运行只剩一个中位数。要清理就显式设
-//! `YUSHAN_BENCH_CLEAN=1`。
-//!
-//! # 协议面（`YUSHAN_BENCH_PROTOCOL`）
-//!
-//! 档位只有两个：`chat`（OpenAI 兼容的 `/chat/completions`）与 `responses`
-//! （Responses API）。**应用侧只实现了 `chat`** —— `responses` 档由**外部端点 / shim**
-//! 提供：shim 接受 `POST <base>/chat/completions`，把请求转发到 Responses API。
-//! 本仓库不给 `ys-model` 加 Responses 后端（那要动 `Model` trait 与流式事件形态）。
-//!
-//! 档位与 base **各管一件事**：档位说「对面讲的是哪种协议」（记录表里的「协议」列），
-//! base 说「跟谁说话」（`YUSHAN_BENCH_BASE` 覆盖子进程的 `YUSHAN_API_BASE`；未设置
-//! 则沿用继承的 `YUSHAN_API_BASE`）。一次 A/B = 两次基准运行，两次之间只换这两个变量。
-//!
-//! ⚠️ **base 覆盖要配合 env 凭证**：应用侧的模型解析是「env 完整凭证优先」
-//! （`apps/coding-agent/src/main.rs:1441` 档 1）—— `YUSHAN_API_BASE` 与
-//! `YUSHAN_API_KEY` **都在**才用 env 的 base；只有 base 没有 key 时，会退回
-//! `/login` 存下的 provider base ⇒ 两次 A/B 打在同一个端点上。基准会在这种情况下
-//! 打一行提示。
-//!
-//! # 质量位
-//!
-//! **不可只看墙钟** —— 质量必须同时记录。本文件只做**机械**核对（模型输出非确定，
-//! 语义判定不可复现，断言它只会换来 flaky）：
-//!
-//! - 答案非空；
-//! - 证据引用（`文件:行号`）够不够（逐提示的判据见 `QUALITY_SPECS`）；
-//! - 引用是否指向仓库里**真实存在**的文件与行 —— 这是「结论是否与证据一致」的机械代理。
-//!
-//! 取值：`Q+` 全过 / `Q~` 部分过 / `Q-` 不过 / `Q?` 该提示未设机械判据。
+//! 基准：轮数 / 墙钟 / ttft·gen·tools 切分 —— 只测量不做内容断言，`#[ignore]`，运行需 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`；`YUSHAN_BENCH_*` 调参见 `AGENTS.md`。
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -90,19 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// 提示集：`(名字, 任务文本, 是否长跑)`。
-///
-/// 见模块头「提示集」—— **只读**是硬约束。
-///
-/// **长跑项默认不跑**：本文件被两次提醒过这件事 —— 一个开放式提问实测 291–324 秒，
-/// 一个"有界"任务实测 348.7 秒。标了 `true` 的项只有 `YUSHAN_BENCH_ONLY` 点名或
-/// `YUSHAN_BENCH_HEAVY=1` 才跑，跳过时打印一行提示（不静默）。
-/// **当前没有条目用它** —— 机制留着，是因为"新加的提示其实是长跑"已经发生过两次。
-///
-/// ⚠️ **「数量固定」不是停止条件**。`fact/1`（"找出恰好 3 处不一致"）曾按「有界任务」设计，
-/// 实测 **348.7 秒 / 291 轮**，比它要替代的项还长 —— 模型把"3 处"读成"**最好的** 3 处"，
-/// 那需要无界搜索。加**显式预算**（"最多 15 次工具调用"）后实测 **114 秒 / 11 轮**，
-/// 且三处报告逐条核实**全部为真** ⇒ **预算才是停止条件，数量不是**。
+/// 提示集：(名字, 任务文本, 是否长跑)；只读是硬约束（会改工作区的任务在重复运行下自毁可比性）。
 const PROMPTS: &[(&str, &str, bool)] = &[
     (
         "exp/t1",
@@ -115,9 +21,7 @@ const PROMPTS: &[(&str, &str, bool)] = &[
          统计 crates/ys-core/src 下所有 .rs 文件的总行数。三个结果一起给我。",
         false,
     ),
-    // `exp/t4`（"这个仓库接下来该补什么？"）**已移除** —— 实测 291–324 秒、轮数在 33–246
-    // 之间摆动，且**没有可判定的完成标准**（开放式提问，答案无法核对）。它的历史基线
-    // 记在 `docs/arch/explore-speed/cost-model.md` §7，需要时按那里复现，不进基准。
+    // 开放式提问没有可判定的完成标准（实测轮数 33–246），不进基准。
     (
         "daily/1",
         "读 crates/ys-event/src/lib.rs，用三句话说明它对外导出什么。",
@@ -177,11 +81,9 @@ struct Reading {
     tpr_x100: u128,
     /// 每轮输入 token 中位数。取自 debug 的 `run_reading`。
     input_med: u128,
-    /// 只有 1 个工具调用的轮数。取自 debug 的 `run_reading`；记录没带该字段时
-    /// 由 `round_end.tool_calls == 1` 的轮数兜底。
+    /// 只有 1 个工具调用的轮数：取自 `run_reading`，缺失时由 `round_end.tool_calls == 1` 兜底。
     single_call_rounds: u32,
-    /// 是否读到 `run_reading` 记录。为假时上面三个字段在 JSON 里写 `null` ——
-    /// 「没有读数」不得伪装成 0。
+    /// 为假时上面三个字段在 JSON 里写 `null` —— 「没有读数」不得伪装成 0。
     run_reading_seen: bool,
 }
 
@@ -199,10 +101,7 @@ impl Reading {
         )
     }
 
-    /// 一条结果的 JSON 形态。
-    ///
-    /// `run_reading` 缺失时三个新字段写 `null`，与 stdout 表格里的「-」同义；
-    /// 其余字段沿用表格口径（整数毫秒 / 计数 / 质量位短标签）。
+    /// 一条结果的 JSON 形态：`run_reading` 缺失时三个新字段写 `null`，与表格里的「-」同义。
     fn to_json(self) -> Value {
         let reading_field = |value: u128| {
             if self.run_reading_seen {
@@ -230,15 +129,10 @@ impl Reading {
         })
     }
 
-    /// 吸收一条 `run_reading` debug 记录。
-    ///
-    /// 只要记录存在就置 `run_reading_seen`（「记录在、字段缺」与「记录不在」
-    /// 在 JSON 里要能区分）。`single_call_rounds` 缺失时用 `derived` 兜底 ——
-    /// 该值由同一份 debug 里的 `round_end.tool_calls` 数出来，不额外假设 schema。
+    /// 吸收一条 `run_reading` debug 记录：只要记录存在就置 `run_reading_seen`（与「记录不在」要能区分）。
     fn absorb_run_reading(&mut self, value: &Value, derived: u32) {
         self.run_reading_seen = true;
-        // 生产记录同时带 `line` 与顶层数字字段。顶层缺失时从 `line` 反解 ——
-        // 「有记录却读成假 0」比「没有记录」更具误导性，故必须有这条兜底。
+        // 顶层键缺失时从 `line` 反解 —— 「有记录却读成假 0」比「没有记录」更具误导性。
         let line = value.get("line").and_then(Value::as_str);
         let read = |key: &str| {
             json_u128(value, key).or_else(|| line.and_then(|line| field(line, &format!("{key}="))))
@@ -264,13 +158,7 @@ fn field(line: &str, key: &str) -> Option<u128> {
     rest[..end].parse().ok()
 }
 
-/// 解析一次运行的日志文本 → `(轮数, ttft 合计, gen 合计, tools 合计)`。
-///
-/// **读到第一行 `turn=` 就停。** 那是**本运行自己的回合终局行**，在它之后写进同一个文件的
-/// 一切都不属于这次运行 —— 因为 `YUSHAN_LOG_DIR` 只隔离**目录、不隔离进程**：
-/// 模型若自己起一个 `ys-coding-agent`（实测发生过：一次 291 轮的长跑里它自调用了 5 次，
-/// 会话目录里留下 `hi` / `write the file` 这些标题），子进程会继承同一个环境变量，
-/// 事件全灌进这份日志。不截断的话轮数会虚高数倍、读数直接不可用。
+/// 解析一次运行的日志文本 → (轮数, ttft, gen, tools)；读到第一行 `turn=` 就停 —— 之后的行属于模型自起的子进程（`YUSHAN_LOG_DIR` 隔离目录不隔进程）。
 fn parse_log_text(text: &str) -> (u32, u128, u128, u128) {
     let (mut rounds, mut ttft, mut gen_ms, mut tools) = (0u32, 0u128, 0u128, 0u128);
     for line in text.lines() {
@@ -307,21 +195,12 @@ fn u128_json(value: u128) -> Value {
     Value::from(u64::try_from(value).unwrap_or(u64::MAX))
 }
 
-/// 解析本次运行的 debug JSONL。
-///
-/// 以第一条 `run_end` 为界：同一会话文件可能含多次 `--resume` 运行，基准的一次
-/// 子进程只对应第一个 run。`model_attempt` 与 `round_usage` 提供文本日志没有的
-/// 重试/退避/缓存读数。
-///
-/// `run_reading` 是**可选**记录（A1 的出口；落盘顺序不保证在 `run_end` 之前）：
-/// 在第一个 `run_end` 之前或之后读到都吸收；遇到下一次 `run_start` 即停止。
-/// 完全没有该记录时三个新字段保持 0 且 `run_reading_seen = false`，不 panic。
+/// 解析本次运行的 debug JSONL：以第一条 `run_end` 为界（同一会话文件可能含多次 `--resume` 运行）；`run_reading` 是可选记录，缺失时不 panic。
 fn parse_debug_text(text: &str) -> Option<Reading> {
     let mut reading = Reading::default();
     let mut saw_round = false;
     let mut finished = false;
-    // `run_reading` 没带 `single_call_rounds` 时的兜底：同一份 debug 里
-    // `round_end.tool_calls == 1` 的轮数。
+    // `run_reading` 缺 `single_call_rounds` 时的兜底：同一份 debug 里 `round_end.tool_calls == 1` 的轮数。
     let mut derived_single_call_rounds = 0u32;
     for line in text.lines() {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -379,8 +258,7 @@ fn parse_debug_text(text: &str) -> Option<Reading> {
     saw_round.then_some(reading)
 }
 
-/// 按父进程 PID 选 debug 文件。模型可能自起 `ys-coding-agent` 子进程，它们共享
-/// `YUSHAN_LOG_DIR`；只按目录里第一个文件读会把两棵运行树混在一起。
+/// 按父进程 PID 选 debug 文件：模型自起的子进程共享 `YUSHAN_LOG_DIR`，只取目录里第一个会把两棵运行树混在一起。
 fn debug_file_for_pid(log_dir: &Path, pid: u32) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     for entry in std::fs::read_dir(log_dir).ok()?.filter_map(Result::ok) {
@@ -437,8 +315,7 @@ fn run_once(
         .arg("--debug")
         .arg(task)
         .current_dir(workspace)
-        // 日志与会话各自隔离到临时目录；**凭证仍走真实 HOME**（持久化 auth），
-        // 故不改 HOME —— 这正是 `YUSHAN_LOG_DIR` 存在的理由。
+        // 日志与会话各自隔离到临时目录；凭证仍走真实 HOME（持久化 auth），这正是 `YUSHAN_LOG_DIR` 存在的理由。
         .env("YUSHAN_LOG_DIR", &log_dir)
         .env("YUSHAN_SESSIONS_DIR", &sessions)
         // base 覆盖（协议面 A/B）：`YUSHAN_BENCH_BASE` 未设置 ⇒ 不动继承的 base。
@@ -540,10 +417,7 @@ fn cache_pct(hit: u128, miss: u128) -> String {
 /// 汇总 JSON 的固定落盘路径开关。
 const BENCH_OUT_ENV: &str = "YUSHAN_BENCH_OUT";
 
-/// 汇总 JSON 的落盘路径。
-///
-/// `YUSHAN_BENCH_OUT` 存在且非空 ⇒ 用它（固定路径，跨运行追加）；否则写本次
-/// run 目录。空串视同未设置，与仓库其他 env 的口径一致。
+/// 汇总 JSON 的落盘路径：`YUSHAN_BENCH_OUT` 非空则用它（固定路径、跨运行追加），否则写本次 run 目录；空串视同未设置。
 fn bench_summary_path(run_root: &Path) -> PathBuf {
     match std::env::var(BENCH_OUT_ENV) {
         Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
@@ -562,14 +436,7 @@ fn bench_record(name: &str, repeat: usize, protocol: Protocol, reading: &Reading
     record
 }
 
-/// 追加一条记录到 JSON 数组。
-///
-/// 语义：文件不存在 / 空 ⇒ 新建数组；已是数组 ⇒ 追加。选「追加」而非「覆盖」，
-/// 是为了 `YUSHAN_BENCH_OUT` 指向固定路径时能跨运行对比。
-///
-/// 文件存在但内容损坏（非法 JSON / 顶层不是数组）时**先改名备份再写**，
-/// 绝不把历史基准记录当空数组静默清空；备份也失败则跳过本次写入。
-/// 落盘失败只告警：读数已经打印在 stdout，基准本身不该因此失败。
+/// 追加一条记录到 JSON 数组：文件损坏时先改名备份再写（绝不静默清空历史付费读数），落盘失败只告警。
 fn append_json_record(path: &Path, record: Value) {
     if let Err(error) = try_append_json_record(path, record) {
         eprintln!("  ! 写 {} 失败：{error}", path.display());
@@ -580,8 +447,7 @@ fn try_append_json_record(path: &Path, record: Value) -> std::io::Result<()> {
     let mut records = match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Array(items)) => items,
-            // 读成功但内容不是数组 / 不是合法 JSON：**绝不当作空数组覆盖** ——
-            // 那是付费基准的历史记录。先改名备份，备份失败就跳过本次写入。
+            // 内容不是数组 / 不是合法 JSON：绝不当作空数组覆盖 —— 那是付费基准的历史记录。
             _ => {
                 let backup = corrupt_backup_path(path);
                 if let Err(error) = std::fs::rename(path, &backup) {
@@ -618,8 +484,6 @@ fn try_append_json_record(path: &Path, record: Value) -> std::io::Result<()> {
 }
 
 /// 损坏文件的备份路径：`<name>.corrupt-<pid>-<进程内序号>`。
-///
-/// 序号用原子计数 + `process::id()`，与全仓测试隔离约定一致。
 fn corrupt_backup_path(path: &Path) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let name = path
@@ -635,11 +499,7 @@ fn corrupt_backup_path(path: &Path) -> PathBuf {
 
 // ─────────────────────────────── 协议面 ───────────────────────────────
 
-/// 协议面档位。
-///
-/// `Chat` = OpenAI 兼容的 `/chat/completions`（应用唯一实现的协议面）；
-/// `Responses` = Responses API —— **应用侧不实现**该后端，由外部端点 / shim 提供
-/// （见模块头「协议面」）。
+/// 协议面档位：`Responses` 应用侧不实现，由外部端点 / shim 提供。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Protocol {
     Chat,
@@ -662,9 +522,7 @@ const PROTOCOL_ENV: &str = "YUSHAN_BENCH_PROTOCOL";
 /// base 覆盖的环境变量名（覆盖子进程的 `YUSHAN_API_BASE`）。
 const BASE_ENV: &str = "YUSHAN_BENCH_BASE";
 
-/// 解析协议面取值：**未设置或非法值 ⇒ `chat`**（不 panic）。
-///
-/// 基准不该因一个拼错的开关整个挂掉：拼错时回退默认档，实际档位照实记进记录表。
+/// 解析协议面取值：未设置或非法值 ⇒ `chat`（不让一个拼错的开关把整个基准弄挂）。
 fn parse_protocol(raw: Option<&str>) -> Protocol {
     let normalized = raw.map(str::trim).map(str::to_ascii_lowercase);
     match normalized.as_deref() {
@@ -685,11 +543,7 @@ fn base_override() -> Option<(&'static str, String)> {
     (!base.is_empty()).then_some(("YUSHAN_API_BASE", base))
 }
 
-/// base 覆盖是否**会真的生效**。
-///
-/// 应用侧的模型解析是「env 完整凭证优先」（`apps/coding-agent/src/main.rs:1441` 档 1）：
-/// base 与 key 都在才用 env 的 base；只有 base 没有 key 时会退回 `/login` 存下的
-/// provider base —— 那就不是在测指定的端点。
+/// base 覆盖是否真会生效：应用侧「env 完整凭证优先」，只有 base 没有 key 时会退回 `/login` 存下的 provider base。
 fn base_override_effective() -> bool {
     base_override().is_some()
         && (std::env::var("YUSHAN_API_KEY").is_ok() || std::env::var("OPENAI_API_KEY").is_ok())
@@ -711,9 +565,7 @@ const QUALITY_SPECS: &[(&str, QualitySpec)] = &[
     ("daily/2", QualitySpec { min_citations: 2 }),
 ];
 
-/// 质量位。
-///
-/// 派生顺序即**严重度**（`Fail` 最大）—— 汇总时取各次运行里的最差值。
+/// 质量位：派生顺序即严重度（`Fail` 最大），汇总时取各次运行里的最差值。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum Quality {
     /// 该提示没有可机械核对的判据。
@@ -754,15 +606,10 @@ struct Citation {
     line: u64,
 }
 
-/// 只有以这些顶层目录开头的引用才**可核对** —— 只有它们知道相对仓库根的位置。
-///
-/// 其余写法（如 `src/lib.rs`）无从判断基准目录，只计数、不判真假。
+/// 只有以这些顶层目录开头的引用才可核对 —— 其余写法（如 `src/lib.rs`）无从判断基准目录，只计数不判真假。
 const ROOTED_DIRS: &[&str] = &["crates", "adapters", "apps", "docs", "scripts", "examples"];
 
-/// 路径字符：ASCII 字母数字与 `_` `-` `.` `/`。
-///
-/// 刻意**不含**非 ASCII —— 中文正文里紧贴路径（"见crates/x.rs:12"）时，
-/// 路径段才能从真正的路径起点开始。
+/// 路径字符：刻意不含非 ASCII —— 中文正文里紧贴路径（"见crates/x.rs:12"）时才能从真正的起点开始。
 fn is_path_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/')
 }
@@ -791,10 +638,7 @@ fn leading_line(text: &str) -> Option<(u64, usize)> {
     digits.parse().ok().map(|line| (line, consumed))
 }
 
-/// 从答案文本里抽出 `文件:行号` 形式的证据引用。
-///
-/// 路径取「路径字符」的极大连续段，其后紧跟 `:`（或全角 `：`）加数字即成一条引用。
-/// 末段必须带扩展名 —— 这样 `localhost:8080` 这类不会混进来。
+/// 从答案文本里抽出 `文件:行号` 证据引用；末段必须带扩展名，`localhost:8080` 之类不会混进来。
 fn citations(text: &str) -> Vec<Citation> {
     let mut out = Vec::new();
     let mut offset = 0;
@@ -838,9 +682,7 @@ fn is_judgeable(citation: &Citation) -> bool {
     ROOTED_DIRS.contains(&first)
 }
 
-/// 引用是否指向仓库里**真实存在**的位置。
-///
-/// 「存在」= 文件在仓库里找得到，且行数不少于引用行号。
+/// 引用是否指向仓库里真实存在的位置（文件在仓库里找得到，且行数不少于引用行号）。
 fn citation_exists(root: &Path, citation: &Citation) -> bool {
     let Ok(text) = std::fs::read_to_string(root.join(&citation.path)) else {
         return false;
@@ -848,12 +690,7 @@ fn citation_exists(root: &Path, citation: &Citation) -> bool {
     text.lines().count() as u64 >= citation.line
 }
 
-/// 按判据核对一次运行的答案 ⇒ 质量位。
-///
-/// 规则：
-/// - 答案为空 ⇒ 不过；
-/// - 有判据：可核对的引用不足 ⇒ 不过；有引用指向不存在的位置 ⇒ 部分过；
-/// - 无判据：没有可核对的引用 ⇒ 未设判据；否则按引用是否指向真实位置记通过 / 部分过。
+/// 按判据核对一次运行的质量：答案空 ⇒ 不过；可核对引用不足 ⇒ 不过；引用指向不存在的位置 ⇒ 部分过。
 fn quality_of(answer: &str, root: &Path, spec: Option<&QualitySpec>) -> Quality {
     if answer.trim().is_empty() {
         return Quality::Fail;
@@ -957,9 +794,7 @@ fn summary_row(row: &Summary, protocol: Protocol) -> String {
     )
 }
 
-/// 只有一条 `#[test]`：跑完整组提示，逐条打印，最后打印中位数汇总。
-///
-/// **不断言任何东西** —— 见模块头。它失败的唯一方式是环境缺凭证 / 子进程起不来。
+/// 跑完整组提示逐条打印，最后打印中位数汇总；不断言任何东西，唯一失败方式是环境缺凭证 / 子进程起不来。
 #[test]
 #[ignore = "基准：需真实凭证 + 真金白银，手动跑（见模块头）"]
 fn bench_report() {
@@ -1125,14 +960,7 @@ fn bench_report() {
     }
 }
 
-/// `parse_log_text` 必须在**本运行的终局行**处截断。
-///
-/// 背景：模型可能自己起一个 `ys-coding-agent`（实测发生过 —— 一次 291 轮的长跑里它自调用了
-/// 5 次），子进程继承同一个 `YUSHAN_LOG_DIR`，其事件灌进同一份日志。不截断则轮数虚高、
-/// 读数不可用。
-///
-/// 变异：把 `if line.contains(" turn=") { break; }` 短路掉 ⇒ 第一条断言从 2 变成 4
-/// （已实际注入验证）。
+/// `parse_log_text` 必须在本运行的终局行处截断（模型自起的子进程共享 `YUSHAN_LOG_DIR`，不截断则轮数虚高）。
 #[test]
 fn parse_log_stops_at_the_first_turn_line() {
     let text = "\
@@ -1151,9 +979,6 @@ fn parse_log_stops_at_the_first_turn_line() {
 }
 
 /// debug JSONL 是基准的首选读数：同一份数据里同时得到轮耗时、HTTP 尝试、退避与缓存。
-///
-/// 变异：把 `round_end` 的 `rounds += 1` 删掉 ⇒ 第一条断言红；把 `retried` 判断
-/// 改成恒真 ⇒ 第二条断言红。
 #[test]
 fn parse_debug_text_collects_attempts_and_cache() {
     let text = r#"{"ev":"run_start","pid":42}
@@ -1206,18 +1031,13 @@ fn debug_file_for_pid_uses_run_start_owner() {
 
 // ─────────────────────────────── 离线单测辅助 ───────────────────────────────
 
-/// 进程级 env 改写的互斥锁。
-///
-/// 集成测试拿不到 app 的 `test_env` 模块，这里按同一约定自备一份：
-/// 改写进程级 env 的用例必须先拿这把锁，彼此串行。
+/// 进程级 env 改写的互斥锁：集成测试拿不到 app 的 `test_env`，按同一约定自备一份。
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 进程级 env 的原值记录，`Drop` 时恢复。
-///
-/// 用 `Drop` 而非测试末尾手动恢复：断言 panic 时也能还原，不污染同 binary 内的其他用例。
+/// 进程级 env 的原值记录，`Drop` 时恢复（断言 panic 时也能还原）。
 struct EnvRestore {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
@@ -1508,8 +1328,7 @@ fn bench_summary_defaults_to_run_dir() {
     unsafe { std::env::remove_var(BENCH_OUT_ENV) };
     assert_eq!(bench_summary_path(&dir), dir.join("bench-summary.json"));
 
-    // 空串视同未设置。
-    // SAFETY: 同上。
+    // SAFETY: 同上（持有 env_lock）。
     unsafe { std::env::set_var(BENCH_OUT_ENV, "  ") };
     assert_eq!(bench_summary_path(&dir), dir.join("bench-summary.json"));
 
@@ -1553,11 +1372,7 @@ fn parse_debug_without_run_reading_falls_back_without_panic() {
     }
 }
 
-/// 生产 schema：`run_reading` 同时带 `line` 与顶层数字字段；只有 `line` 时
-/// 也必须能反解出 `tpr_x100` / `input_med`（bench 端兜底）。
-///
-/// 变异：`absorb_run_reading` 只读顶层键 ⇒ 第二个用例（只有 `line`）变红，
-/// 回到「有记录却读成假 0」。
+/// 生产 schema 的 `run_reading` 同时带 `line` 与顶层数字字段；只有 `line` 时也必须能反解出 `tpr_x100` / `input_med`。
 #[test]
 fn parse_debug_absorbs_run_reading_record() {
     // 形态一：生产端当前的真实 schema —— `line`（人读出口）+ 顶层数字字段。
@@ -1606,9 +1421,7 @@ fn parse_debug_absorbs_run_reading_record() {
     );
 }
 
-/// 汇总文件损坏时先备份、再写新数组；**原内容不得被静默清空**。
-///
-/// 变异：把备份分支改回 `Vec::new()` 直接覆盖 ⇒ 备份文件不存在 / 内容断言变红。
+/// 汇总文件损坏时先备份、再写新数组；原内容不得被静默清空。
 #[test]
 fn append_json_record_backs_up_corrupt_file_instead_of_overwriting() {
     let dir = temp_dir("bench-corrupt");

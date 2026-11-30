@@ -1,29 +1,4 @@
-//! 集成测试的**假服务器基建**（设计 §1.1 的 `tests/common/mod.rs`）。
-//!
-//! 刻意**不复用** `apps/coding-agent/tests/stream_usage_fallback.rs` 里的 `MockServer`：
-//! 那份是文件私有（跨 crate 用不了）、且**没有超时护栏**（网络路径的失败形态是
-//! 「不返回」，没有护栏只会看到测试挂死）。本文件是它的严格超集：
-//!
-//! | 能力 | 为什么必须有 |
-//! |---|---|
-//! | **脚本化应答** `Vec<MockReply>` 按序派发 | 「500 → 200+HTML → 200+JSON」这类**链降级**场景变成声明式 |
-//! | **`delay`** | 造挂起：测超时 / 预算 / 中止（这三条都要求对端**先不发**） |
-//! | **`guarded(label, fut)`** | 超时即 panic，把「挂死」变成「红」 |
-//! | 记录收到的请求（method/path/body） | 断言「用了几次、带的什么参数」 |
-//! | 每连接一请求 + `Connection: close` | 让每次请求**可分别计数**（keep-alive 会把它们合并） |
-//!
-//! # 两个踩出来的坑（照抄 `stream_usage_fallback.rs:134-138`）
-//!
-//! 1. `accept()` 返回的连接在 macOS/BSD 上**继承监听 socket 的 `O_NONBLOCK`** ——
-//!    不复位的话 `set_read_timeout` 被忽略、`read` 在客户端字节到达前就返回 EAGAIN。
-//! 2. 监听 socket **必须**非阻塞（否则 accept 线程没法轮询停止标志），
-//!    而连接 socket **必须**阻塞。两者相反，正是上面那条的原因。
-//!
-//! # 停止语义
-//!
-//! `Drop` 只做两件事：置 `stop` + join **accept 线程**（它每 5ms 看一次标志，秒退）。
-//! 每连接的处理器跑在**独立线程**里：`delay` 期间也在轮询 `stop`，所以挂起中的连接
-//! 同样会及时收摊（不会留一个睡 300s 的线程吊住测试进程）。
+//! 集成测试的假服务器基建：按序派发应答 / `delay` 造挂起 / `guarded` 超时即 panic / 每连接一请求以利计数；每个连接需显式复位为阻塞（macOS/BSD 的 `accept()` 继承监听 socket 的 `O_NONBLOCK`）。
 
 #![allow(dead_code)] // 测试基建：不同测试文件各取所需，单看某一文件必有「没人用」的助手。
 
@@ -45,10 +20,7 @@ const STOP_POLL: Duration = Duration::from_millis(5);
 /// 中止感知的轮询粒度（`delay` 期间）。
 const DELAY_STEP: Duration = Duration::from_millis(20);
 
-/// 超时护栏：`fut` 在 [`GUARD`] 内没返回就 **panic**。
-///
-/// 本项目网络路径的失败形态是「**不返回**」（等一个永远不来的响应），没有护栏的话
-/// 表现是测试挂死 —— 那种「红」既不告诉你是哪条断言，也会吊住 CI。
+/// 超时护栏：`fut` 在 [`GUARD`] 内没返回就 panic（网络路径的失败形态是「不返回」，无护栏只会挂死）。
 pub async fn guarded<F: std::future::Future>(label: &str, fut: F) -> F::Output {
     match tokio::time::timeout(GUARD, fut).await {
         Ok(v) => v,
@@ -56,10 +28,7 @@ pub async fn guarded<F: std::future::Future>(label: &str, fut: F) -> F::Output {
     }
 }
 
-/// 直连回环、绕过代理的 client。
-///
-/// 用 **per-client** `.no_proxy()` 而不是改进程 env：改写进程 env（`set_var`/`remove_var`）
-/// 会与同一测试二进制内并行测试的 env 读取产生**数据竞争**。
+/// 直连回环、绕过代理的 client；用 per-client `.no_proxy()` 而非改进程 env（那与并行测试是数据竞争）。
 pub fn no_proxy_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
@@ -67,19 +36,7 @@ pub fn no_proxy_client() -> reqwest::Client {
         .expect("build no-proxy test client")
 }
 
-/// 直连回环、绕过代理，但**带上生产的重定向策略** [`redirect_policy`] 的 client。
-///
-/// 为什么需要它（真缺陷，不是洁癖）：测**重定向策略**的用例必须用生产策略
-/// （策略挂在 client 上，换 client 就换了被测对象），而生产 client（`build_client`）
-/// **必须**尊重进程代理 —— 企业环境靠它出网。于是在**有系统 HTTP 代理的机器上**，
-/// 打 `127.0.0.1` 假服务器的请求被代理截走（拿到的是代理的 503），
-/// 「302 → 回环应被守卫拒」这类用例**必红**，与策略本身对不对无关。
-///
-/// 修法是承认**策略与代理正交**：策略仍取自生产那份 [`redirect_policy`]，
-/// 只把代理关掉。**不要**改成在测试里设 `NO_PROXY` 环境变量 —— 那是掩盖问题，
-/// 且进程级 env 改写与并行测试的 env 读取是数据竞争（见 [`no_proxy_client`]）。
-///
-/// [`redirect_policy`]: ys_tools_web::redirect_policy
+/// 直连回环但带生产 [`redirect_policy`] 的 client：策略挂在 client 上，而生产 client 必须尊重进程代理，故有系统代理时打回环会被截走。
 pub fn policy_client(allow_loopback: bool) -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
@@ -96,21 +53,13 @@ pub struct MockReply {
     pub body: Vec<u8>,
     /// 从**收到请求**到写出响应之间的挂起（造超时 / 中止场景）。
     pub delay: Duration,
-    /// 响应**写完**之后继续挂住连接不关（造「先发一部分、再停住」—— 排空实现
-    /// 会在这里撞预算；正常实现越界即停、早就走了）。
+    /// 响应写完后继续挂住连接（造「先发一部分、再停住」；排空实现会撞预算）。
     pub hold_after: Duration,
-    /// 响应头里声明的 `Content-Length`；`None` = 用 `body.len()`（正常形态）。
-    ///
-    /// 用来造「声明一个大得离谱的长度、却只发一点点」：`fetch_capped` 若把
-    /// `Content-Length` 当分配指令，就是一次低成本内存放大攻击。
+    /// 响应头声明的 `Content-Length`；`None` = 用 `body.len()`。用来造「声明得离谱、只发一点」。
     pub declared_length: Option<u64>,
     /// 附加响应头（如重定向的 `Location`）。
     pub extra_headers: Vec<(String, String)>,
-    /// **完全不发** `Content-Type` 头（`fetch.rs` 的 `content_type: None` 那一格）。
-    ///
-    /// 与「发了但值为空」（`MockReply::new(…, "")`）是**两条不同的路径**：
-    /// 前者 `headers().get(CONTENT_TYPE)` 得 `None`，后者得 `Some("")` ——
-    /// `fetch::is_blank` 必须把两者都判成「没有信息」。
+    /// 完全不发 `Content-Type` 头；与「发了但值为空」是两条路径（`None` vs `Some("")`），`fetch::is_blank` 须把两者都判成没有信息。
     pub omit_content_type: bool,
 }
 
@@ -186,10 +135,7 @@ pub struct Recorded {
     pub body: String,
 }
 
-/// 回环上的极简 HTTP/1.1 假服务器。
-///
-/// 应答按 **第几号请求**（从 0 起）从脚本里取；脚本用尽后**重复最后一条** ——
-/// 「同一个应答服务 N 次请求」于是不必手写 N 份。
+/// 回环上的极简 HTTP/1.1 假服务器：应答按请求序号取，脚本用尽后重复最后一条。
 pub struct MockServer {
     port: u16,
     requests: Arc<Mutex<Vec<Recorded>>>,
@@ -290,9 +236,7 @@ fn serve_once(
     requests: &Arc<Mutex<Vec<Recorded>>>,
     stop: &AtomicBool,
 ) {
-    // ⚠️ macOS/BSD：`accept()` 的连接**继承监听 socket 的 `O_NONBLOCK`** → 下面的
-    // `set_read_timeout` 会被忽略、`read` 在客户端字节到达前就返回 EAGAIN，客户端看到
-    // "connection closed before message completed"。**必须显式复位为阻塞**。
+    // macOS/BSD：`accept()` 的连接继承监听 socket 的 `O_NONBLOCK`，必须显式复位为阻塞，否则 read 提前 EAGAIN。
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
 
@@ -315,8 +259,7 @@ fn serve_once(
         return;
     }
     let _ = write_response(&mut stream, &reply);
-    // 写出后继续挂住（`hold_after` 非零时）：客户端此时看到的是「响应头已到、
-    // 体只来了一部分、连接还开着」—— 正是「排空 vs 不排空」唯一能分出来的形状。
+    // 写出后继续挂住（`hold_after` 非零时）：响应头已到、体只来一部分、连接还开着。
     sleep_until_stopped(reply.hold_after, stop);
 }
 

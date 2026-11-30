@@ -1,17 +1,4 @@
-//! 补全浮层 —— Tab 触发、↑↓ 选择、Tab/Enter 填入、Esc 关闭（设计 §2.4）。
-//!
-//! **候选有两段来源，与 [`crate::commands::parse_with_skills`] 同源、同硬序**：
-//!
-//! ```text
-//! 内置命令表（all_commands，顺序即表序）  →  在前
-//! CodingView.skills（按 command 升序）   →  在后
-//! ```
-//!
-//! 「内置 > skill」在补全面也成立：`command` 与内置命令同名的 skill **不进候选**
-//! （否则浮层会出现两行一模一样的 `/status`，而敲下去走的必然是内置那条）。
-//!
-//! 浮层本身「盖在 Chat 上、不参与布局高度计算」的渲染在 `draw.rs`
-//! （[`crate::draw`]），本模块只负责**候选集与选中态**这类纯逻辑。
+//! 补全浮层 —— Tab 触发、↑↓ 选择、Tab/Enter 填入、Esc 关闭；候选 = 内置命令表在前、skill（升序）在后，与内置命令同名的 skill **不进候选**。
 
 use crate::commands::{CommandSpec, all_commands, spec_line};
 use crate::view::SkillEntry;
@@ -69,17 +56,7 @@ pub fn item_for(spec: &CommandSpec) -> CompletionItem {
     }
 }
 
-/// skill 在「挑一条来用」的面上的显示文本：`<command>  — <description>`。
-///
-/// **这里列 description 是有意的** —— 两个面都是「挑一条来用」，描述正是挑的依据
-/// （`/help` 那个面才只列名字，见 [`crate::commands::help_text_with_skills`]）。
-/// 宽度由各自的浮层兜住：补全面是 `truncate_to_width` + `COMPLETION_MAX_WIDTH`，
-/// 选择器是 `truncate_to_width` + `MODAL_MAX_WIDTH`（真实语料的 description 是
-/// CJK 长句，两边都会被截断 —— 这是有意的「一屏一条」取舍，不是缺陷）。
-///
-/// 补全浮层与 `/skills` 选择器（[`crate::prompter::resolve_prompt`]）**共用**本函数 ——
-/// 两个面列的是同一批 skill、同一套措辞，不会漂移。选择器还要靠它**反解**回
-/// `command`（`Prompter::select` 只回传显示串），故这条格式是**承重的**。
+/// skill 的显示文本：`<command>  — <description>`；补全浮层与 `/skills` 选择器**共用**，且选择器靠它**反解**回 `command`（`Prompter::select` 只回传显示串），故此格式是承重的。
 pub fn skill_label(skill: &SkillEntry) -> String {
     format!("/{}  — {}", skill.command, skill.description)
 }
@@ -93,10 +70,7 @@ pub fn skill_item_for(skill: &SkillEntry) -> CompletionItem {
     }
 }
 
-/// 可被用户调用、且**未被内置命令遮蔽**的 skill，按 `command` 升序。
-///
-/// 内置命令 > skill：同名的 skill 敲下去也永远走不到（`parse_with_skills` 先查内置表），
-/// 故不进任何候选面。`/` 浮层与 `/skills` 选择器**共用**本函数 —— 两个面列同一批。
+/// 可被用户调用、且**未被内置命令遮蔽**的 skill，按 `command` 升序；`/` 浮层与 `/skills` 选择器共用。
 pub fn selectable_skills(skills: &[SkillEntry]) -> Vec<&SkillEntry> {
     let mut picked: Vec<&SkillEntry> = skills
         .iter()
@@ -115,9 +89,7 @@ fn skill_items(skills: &[SkillEntry], bare: &str) -> Vec<CompletionItem> {
         .collect()
 }
 
-/// 全部候选条目（= 全部内置命令），顺序与 [`all_commands`] 一致。
-///
-/// **不含 skill** —— 等价于 [`entries_with_skills`]`(&[])`。
+/// 全部候选条目（= 全部内置命令），顺序与 [`all_commands`] 一致，**不含 skill**。
 pub fn entries() -> Vec<CompletionItem> {
     entries_with_skills(&[])
 }
@@ -129,14 +101,7 @@ pub fn entries_with_skills(skills: &[SkillEntry]) -> Vec<CompletionItem> {
     items
 }
 
-/// 按前缀过滤（`prefix` 是**含前导 `/`** 的第一个词，如 `"/mo"`）。
-///
-/// `"/"` → 全部；`"/zzz"` → 空。**不含 skill** —— 等价于
-/// [`matches_with_skills`]`(prefix, &[])`。
-///
-/// 保留的薄包装：生产路径（`events.rs` 的 Tab 与 `draw.rs`）已统一走 `_with_skills`
-/// 变体，本函数只剩既有测试在用 —— 但它与 [`entries`] / [`open`] 同为一组，
-/// 是「无 skill 的调用形式」，**不删**。
+/// 按前缀过滤（`prefix` 含前导 `/`）：`"/"` → 全部，`"/zzz"` → 空；**不含 skill**，是「无 skill 的调用形式」。
 #[allow(dead_code)]
 pub fn matches(prefix: &str) -> Vec<CompletionItem> {
     matches_with_skills(prefix, &[])
@@ -154,10 +119,7 @@ pub fn matches_with_skills(prefix: &str, skills: &[SkillEntry]) -> Vec<Completio
     items
 }
 
-/// 尝试打开浮层：输入必须 `/` 开头且至少命中一条命令，否则 `None`（Tab 无效）。
-///
-/// **不含 skill** —— 等价于 [`open_with_skills`]`(input, &[])`。保留的薄包装：
-/// 生产路径（`events.rs` 的 Tab）已走 `open_with_skills`，本函数只剩既有测试在用。
+/// 尝试打开浮层：输入必须 `/` 开头且至少命中一条命令，否则 `None`（Tab 无效）；**不含 skill**。
 #[allow(dead_code)]
 pub fn open(input: &str) -> Option<CompletionState> {
     open_with_skills(input, &[])
@@ -301,9 +263,7 @@ mod tests {
         assert!(state.current().is_none());
     }
 
-    // -----------------------------------------------------------------------
     // skill 候选（与 `parse_with_skills` 同源、同硬序）
-    // -----------------------------------------------------------------------
 
     fn skill(command: &str, description: &str) -> SkillEntry {
         SkillEntry {
@@ -314,8 +274,6 @@ mod tests {
     }
 
     /// 内置在前、skill 在后，且 skill 段按 `command` **升序**（与传入顺序无关）。
-    ///
-    /// 变异：把 skill 段 `extend` 到内置之前 ⇒ 本测试变红。
     #[test]
     fn test_entries_with_skills_orders_builtin_first_then_sorted_skills() {
         let skills = [skill("zeta", "z"), skill("alpha", "a"), skill("mid", "m")];
@@ -345,9 +303,7 @@ mod tests {
         assert_eq!(one[builtin_len].replacement, "/alpha ");
     }
 
-    /// 与内置命令同名的 skill **不进候选**（「内置命令 > skill」在补全面同样成立）。
-    ///
-    /// 变异：去掉 `skill_items` 里的同名过滤 ⇒ 浮层出现两行 `/status`，本测试变红。
+    /// 与内置命令同名的 skill **不进候选**（否则浮层会出现两行一样的 `/status`）。
     #[test]
     fn test_skill_shadowed_by_builtin_is_not_offered() {
         let skills = [skill("status", "想遮蔽 /status"), skill("zeta", "z")];
@@ -423,8 +379,7 @@ mod tests {
         }
     }
 
-    /// `/keybind` 必须出现在**补全浮层**与 `/help` 里 —— 否则用户不知道有这个命令
-    /// （它是「试不出来就等于没有」的那类信息的出口）。
+    /// `/keybind` 必须出现在**补全浮层**与 `/help` 里（试不出来就等于没有）。
     #[test]
     fn test_keybind_is_discoverable_via_completion_and_help() {
         let items = matches("/keyb");
@@ -436,13 +391,7 @@ mod tests {
         assert!(help.contains("/keybind"), "命令索引必须列 keybind");
     }
 
-    /// `/theme` 在**三个面**上同源：命令表、补全浮层（`/them` → `theme`、
-    /// `/th` → thinking + theme）、`/help` 正文。
-    ///
-    /// 变异：从 `COMMANDS` 里删掉 `theme` 条目 ⇒ 下面三条断言全部变红。
-    ///
-    /// **不写死条数**：命令表会增删条目，写死会让「插一条命令」变成无关测试变红的
-    /// 理由。真正要守的是**无重名**（重名会让补全出现两行一样的、而解析只走一条）。
+    /// `/theme` 在**三个面**上同源：命令表、补全浮层、`/help` 正文；真正要守的是**无重名**，不写死条数。
     #[test]
     fn test_theme_in_commands_and_completion() {
         let specs = all_commands();
@@ -461,8 +410,7 @@ mod tests {
         assert_eq!(theme.arg_hint, Some("[name]"));
         assert!(!theme.description.is_empty());
 
-        // 输入 `/them`：唯一命中就是 theme（`/th` 也会命中 `/thinking`），且 Tab 接受后
-        // 的回填串带尾随空格。
+        // 输入 `/them`：唯一命中 theme（`/th` 也会命中 `/thinking`），接受后回填串带尾随空格。
         let hits = open("/them").expect("`/them` 应开浮层");
         assert_eq!(hits.items.len(), 1, "只有 theme：{hits:?}");
         assert_eq!(hits.items[0].replacement, "/theme ");

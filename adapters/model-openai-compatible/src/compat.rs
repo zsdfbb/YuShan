@@ -8,10 +8,7 @@ pub enum EffortDialect {
     Verbatim,
     /// GLM：按模型代际折叠到该代际真正接受的档位集合；`off` 永不原样发出。
     Glm,
-    /// MiMo（小米）：按该端点实测接受的档位集合折叠。
-    ///
-    /// 实测合法集为 `none|low|medium|high|max` —— `minimal` / `xhigh` / `off`
-    /// 直接返回 400（不静默折叠），故本地必须先映射。
+    /// MiMo（小米）：只能发实测合法集 `none|low|medium|high|max`，`minimal` / `xhigh` / `off` 直接 400，故本地必须先映射。
     Mimo,
 }
 
@@ -21,39 +18,19 @@ pub struct ProviderCompat {
     pub has_reasoning_content: bool,
     /// MiniMax: tool_calls 可能作为 text 返回
     pub tool_calls_as_text: bool,
-    /// 是否在流式请求里发送 `stream_options.include_usage` 以获取 token 统计。
-    ///
-    /// 默认开启（见 [`ProviderCompat::standard`]）。OpenAI 兼容端点普遍容忍
-    /// 未知顶层字段；少数严格校验的网关若不接受该字段会返回 400，此时
-    /// `OpenAICompatibleModel::complete` 会剥掉该字段一次性重试（见 lib.rs），
-    /// 保证「安全」与「token 统计完整」兼顾。仅当已知某 provider 一定拒绝时
-    /// （如未经验证的 MiniMax 兼容层）才显式关闭。
+    /// 是否在流式请求里发送 `stream_options.include_usage`：默认开启，严格网关返回 400 时 `complete` 会剥掉该字段一次性重试，仅当已知 provider 一定拒绝时才关闭。
     pub supports_stream_usage: bool,
-    /// 是否接受顶层 `reasoning_effort` 字段。默认关闭：未知兼容端点不应收到
-    /// 它们可能严格校验的扩展字段。
+    /// 是否接受顶层 `reasoning_effort`：默认关闭，未知兼容端点不应收到可能被严格校验的扩展字段。
     pub supports_reasoning_effort: bool,
     /// `reasoning_effort` 的取值方言：见 [`EffortDialect`]。
     pub effort_dialect: EffortDialect,
-    /// 是否接受顶层 `thinking: {"type": "enabled"|"disabled"}` 开关。
-    ///
-    /// 默认关闭：未知兼容端点不应收到它们可能严格校验的扩展字段。
-    /// 目前只有 DeepSeek 方言**实测确认**接受该字段（见
-    /// [`ProviderCompat::deepseek`]）；GLM 明确「始终思考，不支持关闭」。
+    /// 是否接受顶层 `thinking: {"type": "enabled"|"disabled"}` 开关：默认关闭，只有 DeepSeek 方言实测确认接受（GLM 明确「始终思考，不支持关闭」）。
     pub supports_thinking_control: bool,
-    /// 该 provider 的 `/chat/completions` 是否接受**图像内容块**
-    /// （`content` 为块数组、含 `{"type":"image_url"}`）。
-    ///
-    /// 这是**第一层**门控（能力位）；第二层是模型级可识别性
-    /// [`ProviderCompat::supports_image`]。默认 `false`：未声明的端点一律不发图
-    /// （降级为文本占位），因为多模态请求体在不认它的端点上会 400，
-    /// 而不是被忽略。
+    /// 第一层门控：`/chat/completions` 是否接受图像内容块（第二层是模型级 [`ProviderCompat::supports_image`]）；默认 `false`，因为多模态请求体在不认它的端点上会 400 而非被忽略。
     pub supports_image_input: bool,
 }
 
-/// 手写而非 derive：`supports_stream_usage` 的「默认」必须是 **true**。
-/// 若沿用 derive 的 `false`，任何 `ProviderCompat { ..Default::default() }`
-/// 构造都会静默丢掉 token 统计（正是本次修复的回归点），
-/// 因此让 `Default` 与 [`ProviderCompat::standard`] 语义一致。
+/// 手写而非 derive：`supports_stream_usage` 的默认必须是 true，否则任何 `{ ..Default::default() }` 构造都会静默丢掉 token 统计。
 impl Default for ProviderCompat {
     fn default() -> Self {
         Self {
@@ -74,14 +51,9 @@ impl ProviderCompat {
             has_reasoning_content: true,
             // DeepSeek 兼容 OpenAI 的 stream_options.include_usage，流式末包带 usage。
             supports_stream_usage: true,
-            // 思考控制的权威口径见 <https://api-docs.deepseek.com/zh-cn/guides/thinking_mode>：
-            // `thinking: {"type": "enabled"|"disabled"}` 是**开关**，
-            // `reasoning_effort` 是**强度**，两者独立。
+            // `thinking` 是开关、`reasoning_effort` 是强度，两者独立（口径见 api-docs 的 thinking_mode 指南）。
             supports_thinking_control: true,
-            // 图像输入：`/chat/completions` 接受块数组形态的 `image_url`
-            // （<https://api-docs.deepseek.com/zh-cn/guides/vision>）。
-            // 能力位只表示「端点认这个字段」，具体模型是否可读图由
-            // [`ProviderCompat::supports_image`] 判。
+            // 能力位只表示端点认 `image_url` 字段，模型是否可读图由 [`ProviderCompat::supports_image`] 判。
             supports_image_input: true,
             ..Default::default()
         }
@@ -90,46 +62,13 @@ impl ProviderCompat {
     pub fn minimax() -> Self {
         Self {
             tool_calls_as_text: true,
-            // MiniMax 兼容层对未知顶层字段是否放行未经验证，保守关闭：
-            // 宁可 token 统计为 0，也不冒 400 的风险。（若实测放行，可改为 true。）
+            // MiniMax 兼容层对未知顶层字段是否放行未经验证：宁可 token 统计为 0，也不冒 400 的风险。
             supports_stream_usage: false,
             ..Default::default()
         }
     }
 
-    /// OpenCode Go 网关（`https://opencode.ai/zen/go/v1`）。
-    ///
-    /// 该网关上的**推理型模型按 DeepSeek 方言**回思考内容：实测
-    /// `deepseek-v4-pro` / `deepseek-flash` 的流式 delta 与终包都带
-    /// `reasoning_content`（非标准 `reasoning` 字段）。故解析开关沿用
-    /// [`ProviderCompat::deepseek`]。
-    ///
-    /// 网关实测接受顶层 `reasoning_effort`，故显式声明支持。
-    /// `supports_stream_usage` 保持开启：网关放行 `stream_options.include_usage`；
-    /// 若将来拒绝，适配器的「剥参数一次性回退」仍能兜住。
-    ///
-    /// **思考开关**：本仓的第一优选模型 `deepseek-*` 经本网关接入，而它是否真能
-    /// 关闭思考一度无人知道。实测（各 n=3）：短问答带
-    /// `thinking:{"type":"disabled"}` 时 `reasoning_tokens` **0 / 0 / 0**、
-    /// 不发送时 49 / 54 / 42；需推理任务（「说出 3 个 Rust 所有权规则」）为
-    /// **0 / 0 / 0** 对 **229 / 98 / 103**（合计 430）。
-    /// ⇒ **字段不被拒且开关真的生效**，故置位。
-    ///
-    /// ⚠️ 置位**不等于**发送：请求体里是否带 `thinking` 仍由 `config.disable_thinking`
-    /// 与 `request.disable_thinking` 共同决定（两者默认都是「不干预」）⇒
-    /// **不配 `/effort off` 时请求体逐字节不变**。
-    /// 同网关的 `minimax-*` 是否接受该字段**未测** ⇒ 本能力位不得据此扩散到别的方言。
-    ///
-    /// **图像输入**：实测网关接受块数组形态的 `image_url` —— 128×128 已知答案图
-    /// （字母 K）连发 3 次，`deepseek-v4.1-flash` 3/3 答对、`finish_reason: stop`；
-    /// 带 `image_url.detail: "high"` 同样 200 且答对，故该字段也放行。
-    /// 能力位只表示「本端点认这个字段」，具体模型是否可读图仍由
-    /// [`ProviderCompat::supports_image`] 的第二层判。
-    ///
-    /// ⚠️ 本次实测**只覆盖 `deepseek-v4.1-flash`**：同网关 `glm-5.2` / `glm-5.3` 对该
-    /// 请求体返 `400 Invalid image or video input`。它们被第二层挡下（见
-    /// [`is_vision_model`]：`flash` 分段不单独成判据）⇒ 打开本能力位不会让它们收到
-    /// 多模态请求体。**不得**据此给别的 provider 或 `glm()` 置位。
+    /// OpenCode Go 网关（`https://opencode.ai/zen/go/v1`）：推理型模型按 DeepSeek 方言回 `reasoning_content`，接受 `reasoning_effort` 与 `thinking`；图像位只覆盖 `deepseek-*flash`，同网关 `glm-*` 返 400 靠第二层 [`ProviderCompat::supports_image`] 挡下，不得外扩到别的方言。
     pub fn opencode_go() -> Self {
         Self {
             has_reasoning_content: true,
@@ -140,12 +79,7 @@ impl ProviderCompat {
         }
     }
 
-    /// 智谱 GLM（bigmodel）。
-    ///
-    /// 方言：思考增量走 `reasoning_content`（同 DeepSeek）；接受顶层
-    /// `reasoning_effort`，但可用档位随模型代际收缩（见 [`EffortDialect::Glm`]）：
-    /// 实测 `glm-5.3` 只接受 `low` / `high` / `max`（`minimal` / `medium` / `xhigh`
-    /// 返回 code 1210「该模型始终思考，不支持关闭思考」），`glm-5.2` 及更早接受全集。
+    /// 智谱 GLM（bigmodel）：思考增量走 `reasoning_content`，接受顶层 `reasoning_effort` 但可用档位随代际收缩（`glm-5.3` 只认 `low`/`high`/`max`，`glm-5.2` 及更早认全集）。
     pub fn glm() -> Self {
         Self {
             has_reasoning_content: true,
@@ -155,13 +89,7 @@ impl ProviderCompat {
         }
     }
 
-    /// 小米 MiMo（`api.xiaomimimo.com`）。
-    ///
-    /// 方言：思考增量走 `reasoning_content`（同 DeepSeek）；`tool_calls` 在
-    /// `tool_calls` 字段里（不是 text）；流式末包带 usage。
-    ///
-    /// 接受顶层 `reasoning_effort`，但可用档位是该端点自己的子集
-    /// （见 [`EffortDialect::Mimo`]）。
+    /// 小米 MiMo（`api.xiaomimimo.com`）：思考增量走 `reasoning_content`，`tool_calls` 在 `tool_calls` 字段里（不是 text），接受顶层 `reasoning_effort` 但档位是该端点自己的子集。
     pub fn mimo() -> Self {
         Self {
             has_reasoning_content: true,
@@ -171,13 +99,7 @@ impl ProviderCompat {
         }
     }
 
-    /// 标准 / 未知端点：默认**开启**流式 usage，以拿到 token 统计。
-    ///
-    /// OpenAI 兼容端点普遍容忍未知顶层字段（反序列化到 struct 时忽略未知键），
-    /// 故默认开启；若某严格校验端点因此返回 400，
-    /// `OpenAICompatibleModel::complete` 会剥掉 `stream_options` 一次性重试，
-    /// 不会让整个请求失败。需要显式关闭时：
-    /// `ProviderCompat { supports_stream_usage: false, ..ProviderCompat::standard() }`。
+    /// 标准 / 未知端点：默认开启流式 usage 以拿到 token 统计，严格端点返回 400 时由 `complete` 剥掉该字段一次性重试。
     pub fn standard() -> Self {
         Self {
             supports_stream_usage: true,
@@ -185,12 +107,7 @@ impl ProviderCompat {
         }
     }
 
-    /// 该 **模型** 是否接受 `reasoning_effort`。
-    ///
-    /// GLM 方言的判据是**能否把 id 识别为 GLM 模型**，而不是代际是否够新：
-    /// 实测 5.2 及更早代际与 5.3 一样接受该字段，只是各自接受的档位集合不同
-    /// （折叠见 [`ProviderCompat::effort_for`]）。解析不出代际的 id 一律
-    /// fail-closed（不发）——非 GLM 的模型收到该字段可能返回 400。
+    /// 该模型是否接受 `reasoning_effort`：GLM 方言的判据是能否把 id 识别为 GLM 模型（早期代际同样接受，只是档位集合不同），识别不出即 fail-closed。
     pub fn supports_effort(&self, model: &str) -> bool {
         if !self.supports_reasoning_effort {
             return false;
@@ -203,14 +120,7 @@ impl ProviderCompat {
         }
     }
 
-    /// 这次请求实际要发的 `reasoning_effort`（`None` = 整个字段不序列化）。
-    ///
-    /// `Verbatim` 方言原样返回配置值（`None` 仍为 `None`）。
-    ///
-    /// `Glm` 方言先过模型级门控（[`ProviderCompat::supports_effort`]），再按代际
-    /// 折叠到该代际真正接受的档位集合。**`off` 永不原样发出**：它不是 GLM 的合法
-    /// wire 值（合法集为 `none|minimal|low|medium|high|xhigh|max`），原样发返回
-    /// code 1210；任何代际都必须先把它映射成一个合法档位。
+    /// 这次请求实际要发的 `reasoning_effort`（`None` = 整个字段不序列化）：先过模型级门控，再按方言折叠；`off` 永不原样发出，它不是任何方言的合法 wire 值。
     pub fn effort_for(&self, model: &str, configured: Option<&str>) -> Option<String> {
         let configured = configured?;
         // 门控只在这里判定一次：`supports_effort` 是唯一的模型级判断来源。
@@ -235,9 +145,7 @@ impl ProviderCompat {
                         "xhigh" | "max" => Some("max".into()),
                         _ => None,
                     },
-                    // 5.2 之前的代际：实测接受全集（含 `xhigh` / `max`），原样透传。
-                    // 唯一例外是 `off`——非法 wire 值，映射到 `minimal`（放弃思考）。
-                    // 本仓的种子只含 5.3 家族，故这条分支仅在用户手敲一个更早的 id 时到达。
+                    // 5.2 之前的代际接受全集，唯一例外是非法 wire 值 `off`（映射到 `minimal`）。
                     _ => match configured {
                         "off" => Some("minimal".into()),
                         "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {
@@ -261,35 +169,17 @@ impl ProviderCompat {
         }
     }
 
-    /// 该 provider **是否接受图像输入**（第一层：能力位）。
-    ///
-    /// 只管「端点认不认这个字段」，不含模型级判断 —— 那是
-    /// [`ProviderCompat::supports_image`]。把两层拆开是为了让能力位可以整体关闭
-    /// （`docs/design-plans/2026-11-05-vision-input.md` §10 的降级手段：
-    /// `supports_image_input` 全部置 `false` 即退回纯文本）。
+    /// 第一层：端点是否认 `image_url` 字段，不含模型级判断；把两层拆开使能力位可整体关闭以退回纯文本。
     pub fn supports_image_input(&self) -> bool {
         self.supports_image_input
     }
 
-    /// 该**模型**是否接受图像输入（第二层：模型 id 可识别性）。
-    ///
-    /// 这是全仓**唯一**的模型级图像判断来源：`translate_request` 的分支与
-    /// [`ProviderCompat::image_detail_for`] 都调它，不得各自再按 id 推一遍。
-    ///
-    /// `/v1/models` 不提供能力标记 ⇒ 只能按 id 认（[`is_vision_model`]）。
-    /// **识别不出 ⇒ `false`（fail-closed）**：把图发给读不了它的模型是 400 或
-    /// 静默丢内容，而发文本占位永远安全。
+    /// 第二层（全仓唯一的模型级图像判断来源，不得另按 id 推一遍）：`/v1/models` 无能力标记只能按 id 认，识别不出即 fail-closed —— 把图发给读不了它的模型是 400 或静默丢内容。
     pub fn supports_image(&self, model: &str) -> bool {
         self.supports_image_input && is_vision_model(model)
     }
 
-    /// 这次请求实际要发的 `image_url.detail`（`None` = 不发送该字段）。
-    ///
-    /// 先过模型级门控（[`ProviderCompat::supports_image`]）；`requested` 为 `None`
-    /// 时同样不发 —— 缺省档位由 provider 决定，与既有请求体形态一致。
-    ///
-    /// 取值是**verbatim** 的：DeepSeek 的图像接口接受
-    /// `low|high|original|auto`，与 [`ImageDetail`] 的 serde 拼写一致，无需折叠。
+    /// 这次请求实际要发的 `image_url.detail`（`None` = 不发）：先过模型级门控，取值 verbatim（`low|high|original|auto` 与 [`ImageDetail`] 的 serde 拼写一致，无需折叠）。
     pub fn image_detail_for(&self, model: &str, requested: Option<ImageDetail>) -> Option<String> {
         if !self.supports_image(model) {
             return None;
@@ -307,61 +197,32 @@ impl ProviderCompat {
     }
 }
 
-/// MiMo 音频模型的**能力标记**（id 的 `-` 分段里出现即判为音频）。
-///
-/// 该端点的目录把音频模型排在**最前**（实测 `/v1/models` 首条是 `mimo-v2.5-asr`），
-/// 且它们在 `/chat/completions` 上**必然 400**：
-///
-/// - `mimo-v2.5-asr` → `ASR request requires a user message with input_audio content`
-/// - `mimo-v2.5-tts` / `-tts-voiceclone` / `-tts-voicedesign`
-///   → `messages must contain an assistant role for TTS model`
-///
-/// 故音频 id 既不进 `/model` 候选，也不该收到 `reasoning_effort`。
+/// MiMo 音频模型的能力标记：这些 id 在 `/chat/completions` 上必然 400，故既不进 `/model` 候选也不该收到 `reasoning_effort`。
 pub const MIMO_AUDIO_TOKENS: &[&str] = &["asr", "tts"];
 
-/// MiMo **不用于本仓**的模型标记（id 的 `-` 分段里出现即排除）。
-///
-/// `ultraspeed` 是**用户明确禁用**的模型：它不进 `/model` 候选，
-/// 也不该收到 `reasoning_effort`。
+/// MiMo 不用于本仓的模型标记（`ultraspeed` 是用户明确禁用的模型）：不进 `/model` 候选，也不该收到 `reasoning_effort`。
 pub const MIMO_DISABLED_TOKENS: &[&str] = &["ultraspeed"];
 
-/// MiMo **不进目录**的模型标记 —— [`MIMO_AUDIO_TOKENS`] 与
-/// [`MIMO_DISABLED_TOKENS`] 的**并集**。
-///
-/// 目录过滤用这一份，模型级门控用那两份；两处必须覆盖**同一批**模型
-/// （目录里放行了一个、门控却不认它 ⇒ 用户选中就 400）。一致性由
-/// `mimo_excluded_tokens_cover_audio_and_disabled` 钉住。
+/// MiMo 不进目录的模型标记，必须是 [`MIMO_AUDIO_TOKENS`] 与 [`MIMO_DISABLED_TOKENS`] 的并集：目录放行而门控不认会让用户选中即 400。
 pub const MIMO_EXCLUDED_TOKENS: &[&str] = &["asr", "tts", "ultraspeed"];
 
-/// id 的 `-` 分段里是否命中任一 token（大小写不敏感）。
-///
-/// **按分段精确匹配**，而非子串包含：子串匹配会被无关的连续字母误伤
-/// （如 `mimo-v2.6-classify` 里的 `asr`）。
+/// id 的 `-` 分段里是否命中任一 token（大小写不敏感）：按分段精确匹配而非子串包含，否则 `classify` 里的 `asr` 会被误伤。
 pub fn id_has_token(id: &str, tokens: &[&str]) -> bool {
     id.split('-')
         .any(|segment| tokens.iter().any(|t| segment.eq_ignore_ascii_case(t)))
 }
 
-/// 该 id 是否是 MiMo 的**音频**模型（非 chat 模型）。
-///
-/// 大小写不敏感。分段里出现 [`MIMO_AUDIO_TOKENS`] 任一项即判为音频。
+/// 该 id 是否是 MiMo 的音频模型（非 chat）：分段里出现 [`MIMO_AUDIO_TOKENS`] 任一项即命中。
 pub fn is_mimo_audio_model(model: &str) -> bool {
     id_has_token(model, MIMO_AUDIO_TOKENS)
 }
 
-/// 该 id 是否是 MiMo **不用于本仓**的模型（用户明确禁用）。
-///
-/// 大小写不敏感。分段里出现 [`MIMO_DISABLED_TOKENS`] 任一项即命中。
+/// 该 id 是否是 MiMo 不用于本仓的模型：分段里出现 [`MIMO_DISABLED_TOKENS`] 任一项即命中。
 pub fn is_mimo_disabled_model(model: &str) -> bool {
     id_has_token(model, MIMO_DISABLED_TOKENS)
 }
 
-/// 该 id 是否是 MiMo 的 **chat** 模型（可接受 `reasoning_effort`）。
-///
-/// 判据：id 以 `mimo-` 开头**且**不是音频模型**且**不是用户禁用的模型。
-///
-/// **识别不出 MiMo 模型 ⇒ `false`（fail-closed）**：与 GLM 方言同一原则 ——
-/// 「解析不出身份就不发」，避免把字段发给不接受它的端点。
+/// 该 id 是否是 MiMo 的 chat 模型（可接受 `reasoning_effort`）：`mimo-` 前缀 + 非空模型名 + 非音频 + 非禁用，识别不出即 fail-closed。
 pub fn is_mimo_chat_model(model: &str) -> bool {
     let Some(rest) = model
         .get(..5)
@@ -374,19 +235,7 @@ pub fn is_mimo_chat_model(model: &str) -> bool {
     !rest.is_empty() && !is_mimo_audio_model(model) && !is_mimo_disabled_model(model)
 }
 
-/// 该 id 是否是可读图的模型（视觉能力）。
-///
-/// `/v1/models` **不提供**能力标记（`context_length` 之外无 modality 字段），
-/// 所以只能按 id 认。两条判据：
-///
-/// - id 里出现显式的 `vision` / `vl` 分段（`-` 分隔）；或
-/// - `deepseek-` 前缀 **且** 含 `flash` 分段：DeepSeek 的图像理解绑在 Flash 上
-///   （<https://api-docs.deepseek.com/zh-cn/guides/vision>）。旧名
-///   `deepseek-v4-flash-vision-exp` 已下线但请求仍被承接，故也认。
-///
-/// **`flash` 不单独成为判据**：`glm-5.3-flash` / `mimo-v2.6-flash` 也含该分段，
-/// 但没有任何依据说它们能读图。把图发给读不了它的模型会 400，而发文本占位永远安全
-/// ⇒ 识别不出就 `false`（fail-closed）。
+/// 该 id 是否可读图：`/v1/models` 无 modality 标记只能按 id 认 —— 出现 `vision` / `vl` 分段，或 `deepseek-` 前缀且含 `flash` 分段（图像理解绑在 Flash 上）；`flash` 不单独成为判据，识别不出即 fail-closed。
 fn is_vision_model(model: &str) -> bool {
     // 音频 / TTS 模型永远不能读图，哪怕 id 里带了 `flash` / `vision` 字样。
     if is_mimo_audio_model(model) {
@@ -401,12 +250,7 @@ fn is_vision_model(model: &str) -> bool {
         && id_has_token(model, &["flash"])
 }
 
-/// 从模型 id 解析 GLM 代际 `(major, minor)`，无法解析时 `None`。
-///
-/// 大小写不敏感；`glm-` 之后取 `<major>`，紧跟 `.` 时再取 `<minor>`，minor 后可跟任意字符
-/// （`glm-5.3-flash` / `glm-5.2v` 均解析为 `(5, 3)` / `(5, 2)`）。
-/// 省略 minor 的 id（`glm-5`）按 `(5, 0)` 处理，以便与显式的 `glm-5.0` 同一分支。
-/// 缺前缀、缺 major，或 `.` 后没有数字 ⇒ `None`，由调用方 fail-closed。
+/// 从模型 id 解析 GLM 代际 `(major, minor)`：大小写不敏感，minor 后可跟任意字符，省略 minor 按 `(5, 0)`；解析不出 `None`，由调用方 fail-closed。
 fn glm_generation(model: &str) -> Option<(u32, u32)> {
     let rest = model
         .get(..4)
@@ -438,8 +282,7 @@ fn read_digits(text: &str) -> Option<(u32, &str)> {
 mod tests {
     use super::*;
 
-    /// `standard()` 默认开启流式 usage——env-var 配置的用户落到 custom/standard，
-    /// 若默认关闭则 token 统计恒为 0（本次修复的回归点）。
+    /// `standard()` 默认开启流式 usage：env-var 配置的用户落到 custom/standard，默认关闭会让 token 统计恒为 0。
     #[test]
     fn standard_enables_stream_usage() {
         assert!(ProviderCompat::standard().supports_stream_usage);
@@ -455,8 +298,7 @@ mod tests {
         assert!(ProviderCompat::deepseek().has_reasoning_content);
     }
 
-    /// opencode go 的推理模型在**响应侧**用 `reasoning_content`（同 DeepSeek 的
-    /// 解析形状），且放行 `stream_options.include_usage` 与顶层 `reasoning_effort`。
+    /// opencode go 的推理模型在响应侧用 `reasoning_content`（同 DeepSeek），且放行 `stream_options.include_usage` 与顶层 `reasoning_effort`。
     #[test]
     fn opencode_go_parses_deepseek_reasoning_content_and_stream_usage() {
         let compat = ProviderCompat::opencode_go();
@@ -466,16 +308,7 @@ mod tests {
         assert!(!compat.tool_calls_as_text);
     }
 
-    /// opencode go 声明**思考开关**能力位（第一优选模型 `deepseek-*` 经它接入）。
-    ///
-    /// 实测依据（直打网关，各 n=3）：短问答 `thinking:{type:disabled}` ⇒
-    /// `reasoning_tokens` 0/0/0 vs 不发送 49/54/42；需推理任务 0/0/0 vs 229/98/103。
-    /// 见 `docs/arch/effort-per-call-type/cost-analysis.md` §6。
-    ///
-    /// **反向断言同样承重**：不能因为「一家能用」就把它扩散到别的方言 ——
-    /// GLM 明确「始终思考」，standard / minimax 未测。
-    ///
-    /// 变异：把 `supports_thinking_control: true` 从 `opencode_go()` 删掉 ⇒ 第一条变红。
+    /// opencode go 声明思考开关能力位（第一优选模型 `deepseek-*` 经它接入）；反向断言同样承重 —— 不得因一家能用就扩散到别的方言。
     #[test]
     fn opencode_go_and_deepseek_are_the_only_thinking_control_vendors() {
         assert!(ProviderCompat::opencode_go().supports_thinking_control);
@@ -496,9 +329,7 @@ mod tests {
         }
     }
 
-    /// 只有明确声明支持的 provider 才允许发送 `reasoning_effort`。
-    ///
-    /// 声明支持 ≠ 每个模型都发送：模型级门控在 [`ProviderCompat::supports_effort`]。
+    /// 只有明确声明支持的 provider 才允许发送 `reasoning_effort`；声明支持 ≠ 每个模型都发送（模型级门控见 [`ProviderCompat::supports_effort`]）。
     #[test]
     fn constructors_pin_reasoning_effort_support() {
         assert!(!ProviderCompat::default().supports_reasoning_effort);
@@ -510,8 +341,7 @@ mod tests {
         assert!(ProviderCompat::mimo().supports_reasoning_effort);
     }
 
-    /// GLM 的能力位：思考走 `reasoning_content`，流式末包带 usage，
-    /// 接受顶层 `reasoning_effort`；tool_calls 仍在 `tool_calls` 里（不是 text）。
+    /// GLM 的能力位：思考走 `reasoning_content`，接受顶层 `reasoning_effort`，tool_calls 仍在 `tool_calls` 里。
     #[test]
     fn glm_capabilities() {
         let compat = ProviderCompat::glm();
@@ -521,8 +351,7 @@ mod tests {
         assert!(!compat.tool_calls_as_text);
     }
 
-    /// `effort_dialect` 的默认值固定为 `Verbatim`：
-    /// 把 `Glm` 设成默认值会让未声明方言的 provider 静默收到折叠后的档位。
+    /// `effort_dialect` 的默认值固定为 `Verbatim`：默认成 `Glm` 会让未声明方言的 provider 静默收到折叠后的档位。
     #[test]
     fn effort_dialect_defaults_to_verbatim() {
         assert_eq!(
@@ -599,8 +428,7 @@ mod tests {
         }
     }
 
-    /// `glm-5.2` 接受全集但自有映射：`off` / `minimal` 保留为 `minimal`（放弃思考），
-    /// `low` / `medium` / `high` 收为 `high`，`xhigh` 收为 `max`。
+    /// `glm-5.2` 接受全集但自有映射：`off`/`minimal` → `minimal`，`low`/`medium`/`high` → `high`，`xhigh`/`max` → `max`。
     #[test]
     fn glm_5_2_folds_every_tier() {
         let compat = ProviderCompat::glm();
@@ -624,8 +452,7 @@ mod tests {
         assert_eq!(compat.effort_for("glm-5.2", None), None);
     }
 
-    /// GLM 模型级门控：解析得出代际就发，解析不出就 fail-closed。
-    /// 实测 5.2 及更早代际也接受该字段，故不按代际阈值门控。
+    /// GLM 模型级门控：解析得出代际就发，故不按代际阈值门控；解析不出即 fail-closed。
     #[test]
     fn glm_gates_effort_by_model_identity() {
         let compat = ProviderCompat::glm();
@@ -648,11 +475,7 @@ mod tests {
         }
     }
 
-    /// 5.2 之前的代际原样透传合法档位，但 `off` 仍需先映射：
-    /// `off` 不在 GLM 合法 wire 值集合内，任何代际都必须映射后才能发。
-    ///
-    /// 样本用 `glm-5`（省略 minor ⇒ `(5, 0)`）：本仓种子只含 5.3 家族，这条分支
-    /// 仅在用户手敲一个更早的 id 时到达，故不拿任何旧发布名当样本。
+    /// 5.2 之前的代际原样透传合法档位，但 `off` 不在合法 wire 值集合内、任何代际都必须先映射（样本用 `glm-5` ⇒ `(5, 0)`）。
     #[test]
     fn glm_ids_below_5_2_pass_through_but_never_send_off() {
         let compat = ProviderCompat::glm();
@@ -689,10 +512,7 @@ mod tests {
         }
     }
 
-    /// 代际解析大小写不敏，小版本后可紧跟任意字符。
-    ///
-    /// 以下断言只测**解析器对任意 id 的健壮性**，不代表本仓提供那些 id
-    /// （种子只有 `glm-5.3` / `glm-5.3-flash`）。
+    /// 代际解析对任意 id 的健壮性（大小写不敏感、minor 后可跟任意字符），不代表本仓提供那些 id。
     #[test]
     fn glm_generation_parse_is_case_insensitive() {
         assert_eq!(glm_generation("GLM-5.3"), Some((5, 3)));
@@ -719,8 +539,7 @@ mod tests {
         );
     }
 
-    /// MiMo 的能力位：思考走 `reasoning_content`（同 DeepSeek），流式末包带 usage，
-    /// 接受顶层 `reasoning_effort`；tool_calls 仍在 `tool_calls` 里（不是 text）。
+    /// MiMo 的能力位：思考走 `reasoning_content`（同 DeepSeek），接受顶层 `reasoning_effort`，tool_calls 仍在 `tool_calls` 里。
     #[test]
     fn mimo_capabilities() {
         let compat = ProviderCompat::mimo();
@@ -730,14 +549,7 @@ mod tests {
         assert!(!compat.tool_calls_as_text);
     }
 
-    /// MiMo 折叠表**逐档**（实测合法集 = `none|low|medium|high|max`）。
-    ///
-    /// 实测：`minimal` / `xhigh` / `off` 直接 400（`Param Incorrect`），
-    /// `max` 却被接受（错误文案只列了 `none|low|medium|high`，但实测 `max` 返回 200）
-    /// —— **以实测为准**，不按文案缩表。
-    ///
-    /// 变异：把 `off` 映射成 `none` ⇒ 本用例变红（`none` 是「关闭思考」，
-    /// 与 `off` 的「最低档」语义不同）；把 `xhigh` 映射成 `high` ⇒ 变红。
+    /// MiMo 折叠表逐档（实测合法集 = `none|low|medium|high|max`）：`max` 被接受而错误文案没列，以实测为准不按文案缩表。
     #[test]
     fn mimo_folds_every_tier() {
         let compat = ProviderCompat::mimo();
@@ -764,10 +576,7 @@ mod tests {
         }
     }
 
-    /// MiMo 的模型级门控：**音频模型不发**该字段，识别不出 MiMo 模型也不发。
-    ///
-    /// 实测音频模型在 `/chat/completions` 上必然 400（`ASR request requires...` /
-    /// `messages must contain an assistant role for TTS model`），故它们不属 chat 模型。
+    /// MiMo 的模型级门控：音频模型与识别不出的 id 都不发该字段。
     #[test]
     fn mimo_gates_effort_by_model_identity() {
         let compat = ProviderCompat::mimo();
@@ -793,9 +602,7 @@ mod tests {
         }
     }
 
-    /// 音频判定按 `-` 分段精确匹配、大小写不敏感。
-    ///
-    /// `tts-voiceclone` / `tts-voicedesign` 已被 `tts` 覆盖（实测它们就是 TTS 家族）。
+    /// 音频判定按 `-` 分段精确匹配、大小写不敏感（`tts` 已覆盖 `tts-voiceclone` / `tts-voicedesign`）。
     #[test]
     fn mimo_audio_detection_is_segment_exact_and_case_insensitive() {
         assert!(is_mimo_audio_model("mimo-v2.5-asr"));
@@ -818,12 +625,7 @@ mod tests {
         assert!(is_mimo_chat_model("MIMO-V2.6-PRO"));
     }
 
-    /// **一致性**：目录排除词表必须是「音频词表 ∪ 禁用词表」。
-    ///
-    /// 两处各写一遍必然漂移：目录里放行了一个模型、模型级门控却不认它 ⇒
-    /// 用户选中就 400（且 `/login` 会把它当起始模型）。
-    ///
-    /// 变异：给目录词表加一个词而不加到音频 / 禁用两份里 ⇒ 本用例变红。
+    /// 一致性：目录排除词表必须是「音频词表 ∪ 禁用词表」，两处各写一遍必然漂移。
     #[test]
     fn mimo_excluded_tokens_cover_audio_and_disabled() {
         for token in MIMO_AUDIO_TOKENS.iter().chain(MIMO_DISABLED_TOKENS.iter()) {
@@ -836,9 +638,7 @@ mod tests {
         );
     }
 
-    /// 回归锚点：MiMo 的 wire 值**永远不出现**实测非法档位。
-    ///
-    /// 变异：把折叠表改回逐字透传 ⇒ 本用例变红。
+    /// 回归锚点：MiMo 的 wire 值永远不出现实测非法档位。
     #[test]
     fn mimo_never_emits_illegal_tiers_on_the_wire() {
         let compat = ProviderCompat::mimo();
@@ -855,10 +655,7 @@ mod tests {
         }
     }
 
-    /// **图像门控第一层（能力位）**：默认保守关闭，只有实测接受块数组的方言打开。
-    ///
-    /// 变异：把 `Default` 的 `supports_image_input` 改成 `true` ⇒ 未知端点会收到
-    /// 它们不认的多模态请求体（非降级路径），本用例变红。
+    /// 图像门控第一层：默认保守关闭，只有实测接受块数组的方言打开。
     #[test]
     fn image_input_bit_is_conservative_by_default() {
         assert!(!ProviderCompat::default().supports_image_input());
@@ -870,19 +667,7 @@ mod tests {
         assert!(ProviderCompat::opencode_go().supports_image_input());
     }
 
-    /// **`opencode_go` 打开图像位后的实际射程**：只放行 `deepseek-*flash`。
-    ///
-    /// 网关共 29 个模型，第二层 [`is_vision_model`] 只认 `deepseek-` 前缀 + `flash`
-    /// 分段（以及 `vision` / `vl` 分段）⇒ 打开能力位后**只有 flash 真的会发图**，
-    /// 其余 28 个仍走文本占位。
-    ///
-    /// 这不是「漏配」而是**有意**：同网关 `glm-5.2` / `glm-5.3` 对该请求体返
-    /// `400 Invalid image or video input`，`glm-5.3-flash` 虽实测能读图但 id 无
-    /// `vision` / `vl` 分段且非 `deepseek-` 前缀 ⇒ 仍 fail-closed，不得为它放宽
-    /// [`is_vision_model`]。
-    ///
-    /// 变异：把 `is_vision_model` 的 `deepseek-` 前缀判据改成只看 `flash` 分段
-    /// ⇒ 第二个断言变红（`glm-5.3-flash` 会收到它不认的请求体）。
+    /// `opencode_go` 打开图像位后实际只放行 `deepseek-*flash`：同网关 `glm-*` 返 400、`glm-5.3-flash` 也 fail-closed，不得为它放宽 [`is_vision_model`]。
     #[test]
     fn opencode_go_image_bit_only_reaches_deepseek_flash() {
         let compat = ProviderCompat::opencode_go();
@@ -893,10 +678,7 @@ mod tests {
         assert!(!compat.supports_image("glm-5.2"));
     }
 
-    /// **图像门控第二层（模型 id）**：两层必须同时成立。
-    ///
-    /// `deepseek-flash` 能读图，`deepseek-chat` 不能 —— 但两者共享同一个 provider
-    /// 能力位 ⇒ 区分只能靠 id。
+    /// 图像门控第二层：`deepseek-flash` 能读图、`deepseek-chat` 不能，两者共用同一能力位故只能靠 id 区分。
     #[test]
     fn image_gate_needs_both_layers() {
         let compat = ProviderCompat::deepseek();
@@ -909,10 +691,7 @@ mod tests {
         assert!(!ProviderCompat::standard().supports_image("deepseek-flash"));
     }
 
-    /// **fail-closed**：识别不出的 id 一律不发图。
-    ///
-    /// 变异：把 `is_vision_model` 的兜底改成 `true` ⇒ 本用例变红（并把图发给
-    /// 读不了它的模型 ⇒ 400 或静默丢内容）。
+    /// fail-closed：识别不出的 id 一律不发图。
     #[test]
     fn unknown_model_ids_fail_closed() {
         let compat = ProviderCompat::deepseek();
@@ -928,9 +707,7 @@ mod tests {
         }
     }
 
-    /// `flash` 分段**不单独**成为视觉判据：GLM / MiMo 的 flash 模型不因这个名字变得能读图。
-    ///
-    /// 变异：把 `flash` 从「必须配 `deepseek-` 前缀」降到无条件分词 ⇒ 本用例变红。
+    /// `flash` 分段不单独成为视觉判据：GLM / MiMo 的 flash 模型不因这个名字变得能读图。
     #[test]
     fn flash_alone_is_not_a_vision_marker() {
         for model in ["glm-5.3-flash", "mimo-v2.6-flash", "claude-3-5-haiku-flash"] {
@@ -938,10 +715,7 @@ mod tests {
         }
     }
 
-    /// `detail` 取值：请求了什么发什么；`None` 不发；门控不过不发。
-    ///
-    /// 变异：把 `image_detail_for` 里的门控删掉 ⇒ 不支持图像的模型也会收到
-    /// `detail`（与「不发 image_url」自相矛盾）。
+    /// `detail` 取值：请求了什么发什么，`None` 与门控不过都不发。
     #[test]
     fn image_detail_folds_through_the_gate() {
         let compat = ProviderCompat::deepseek();

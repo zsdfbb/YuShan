@@ -1,21 +1,4 @@
-//! 接线器（ADR-0010）：持有**会话 + 模型 + 事件出口**。
-//!
-//! Agent 已降为无状态执行器；「当前是哪个会话」「当前用哪个模型」都归这里。
-//! 调用点经 [`Wiring::ports`] 把这三样借给 `Agent::run_turn`。
-//!
-//! **默认新会话**：启动时 [`Wiring::persistent_new`] 只算出新文件名、**惰性落盘**
-//! （不预建、不扫目录）；恢复只走显式 [`Wiring::resume`]（由 `main` 在起屏前
-//! 解析 `--resume` 得到路径）。
-//!
-//! **`/new` = 换会话**：替换 `session` 句柄 —— 新会话文件（旧文件保留）。
-//! Agent / BasicLoop 全程不知情。
-//!
-//! **不再有 `Inbox`**（T1 起删除）：未处理输入的唯一持有者是 UI 的输入框，
-//! app 线程每收到一条 [`Request::Prompt`](ys_protocol::Request::Prompt) 就跑
-//! 一个回合 —— 队列与历史的历史性合并已成过去（设计 §8 三条信道）。
-//!
-//! **后台命令上下文**（[`BackgroundContext`]：进程级注册表 + 当前会话 id 的共享槽）
-//! 也挂在这里 —— 清理点（会话结束 / abort / 进程退出）从它取注册表与当前会话 id。
+//! 接线器（ADR-0010）：持有**会话 + 模型 + 事件出口**（agent 无状态，`/new` 与 `/clear` 走同一条换会话路径且**旧会话文件保留**）；未处理输入无队列，UI 每收一条 `Request::Prompt` 就跑一个回合。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,18 +15,9 @@ use ys_session::{
 use ys_session::Message;
 use ys_tools_basic::{BackgroundTasks, SessionSlot};
 
-/// 接线器：agent 之外的所有权所在。
-///
-/// 两种形态：
-/// - **持久**（[`Wiring::persistent_new`] / [`Wiring::resume`]）：会话落
-///   `sessions_dir/{id}.jsonl`。
-/// - **一次性**（[`Wiring::ephemeral`]，仅测试）：`MemorySession`，不落盘、不恢复。
+/// 接线器：agent 之外的所有权所在。持久形态（[`Wiring::persistent_new`] / [`Wiring::resume`]）落盘，[`Wiring::ephemeral`]（仅测试）不落盘。
 pub struct Wiring {
-    /// 当前模型。**用 `Arc` 而非 `Box`** —— 异步派发的后台任务需要 `'static` 地持有它
-    /// （`subagent_bg` 在回合内启动、在后台跑，不能借用 `Wiring`）。
-    ///
-    /// 构造 / `set_model` 的入参**仍是 `Box<dyn Model>`**（调用方不必改），
-    /// 在边界上转成 `Arc` —— 不给每个调用点加负担。
+    /// 当前模型。**用 `Arc` 而非 `Box`** —— 异步派发的后台任务需要 `'static` 地持有它；入参仍是 `Box<dyn Model>`，在边界上转 `Arc`。
     model: Option<Arc<dyn Model>>,
     session: Box<dyn Session>,
     events: Box<dyn EventSink>,
@@ -55,14 +29,7 @@ pub struct Wiring {
     backgrounds: Option<BackgroundContext>,
 }
 
-/// 后台命令的**进程级**上下文 —— 注册表 + 会话槽。
-///
-/// **两个持有者共享同一份**：注册表由 `Arc` 共享、会话槽内部也是 `Arc` ⇒
-/// 克隆出来的副本改的是**同一个**槽（工具与清理点看到的会话 id 必然一致）。
-///
-/// **为什么是进程级**：工具表是**建表期产物**（进程级冻结）⇒ 注册表对象不能随
-/// 会话重建；而会话 id 是**运行期**的（`/new`、`/resume` 后会变）⇒ 它住在**共享槽**里，
-/// 由工具在调用时读。
+/// 后台命令的**进程级**上下文（注册表 + 会话槽）：**克隆共享同一份** —— 工具表建表期冻结而会话 id 运行期变，故 id 住共享槽、由工具调用时读。
 #[derive(Clone)]
 pub struct BackgroundContext {
     /// 后台命令注册表（进程级）—— 条目按会话过滤。
@@ -94,10 +61,7 @@ impl BackgroundContext {
 }
 
 impl Wiring {
-    /// 一次性会话：`MemorySession`，不落盘、不恢复。
-    ///
-    /// 生产路径不再用它（`-p`/`--json` 已改持久化）；保留是 `MemorySession` 作为
-    /// 「不落盘」构造的唯一入口，测试与 `new_session` 的一次性分支共用。
+    /// 一次性会话：`MemorySession` 是「不落盘」构造的唯一入口（生产路径已持久化）。
     #[cfg(test)]
     pub fn ephemeral(model: Option<Box<dyn Model>>, events: Box<dyn EventSink>) -> Self {
         Self {
@@ -110,8 +74,7 @@ impl Wiring {
         }
     }
 
-    /// 新会话（默认形态）：`create_dir_all` 后算出 `{unix}_{nanos}.jsonl`，
-    /// `JsonlSession::open` **惰性**打开 —— 不预建文件、不扫目录，首次追加才落盘。
+    /// 新会话（默认形态）：`create_dir_all` 后算出 `{unix}_{nanos}.jsonl`，`JsonlSession::open` **惰性**打开（首次追加才落盘）。
     pub async fn persistent_new(
         model: Option<Box<dyn Model>>,
         events: Box<dyn EventSink>,
@@ -130,10 +93,7 @@ impl Wiring {
         Self::persistent_at(model, events, sessions_dir, Some(path)).await
     }
 
-    /// 持久形态的公共构造。`path` 为 `Some` 即恢复该文件，`None` 即新文件名。
-    ///
-    /// `create_dir_all` 必须在**两个**入口都发生：惰性落盘时父目录不存在会让首次
-    /// `flush_to_file` 的 rename 失败（`/new` 换出的目录同理）。
+    /// 持久形态的公共构造：`path` 为 `Some` 即恢复该文件。`create_dir_all` 必须在**两个**入口都发生 —— 惰性落盘首次 `flush_to_file` 的 rename 要求父目录已在。
     async fn persistent_at(
         model: Option<Box<dyn Model>>,
         events: Box<dyn EventSink>,
@@ -153,22 +113,11 @@ impl Wiring {
         })
     }
 
-    /// 换新会话（`/new` 与 `/clear` 共用）；旧会话文件保留（不删、不改一个字节）。
-    ///
-    /// 只 `JsonlSession::open`（**惰性**，不预建空文件）：新会话首次追加才落盘 ——
-    /// 唯一的例外是 `ensure_sessions_dir` 会建**目录**（那一步不能推迟到 `flush_to_file`：
-    /// rename 要求父目录已在，而目录也可能在运行期被外部删掉）。
-    ///
-    /// 顺序上**先 open 成功后才替换** `session` / `session_path`：任一步失败时状态
-    /// 保持原样，不会出现「会话未换却已丢历史」的半新半旧 —— `/clear` 依赖这条：
-    /// 失败时它必须**不**清屏（见 `capabilities::clear_session` 的 `bool` 返回值）。
-    ///
-    /// 返回新会话文件路径（一次性会话返回 `None`）。
+    /// 换新会话（`/new` 与 `/clear` 共用；旧会话文件保留）；**先 open 成功后才替换** `session` / `session_path` ⇒ 失败时状态原样（`/clear` 依赖这条：失败不清屏）。
     pub async fn new_session(&mut self) -> Result<Option<PathBuf>, SessionError> {
         match &self.sessions_dir {
             Some(dir) => {
-                // 与 [`Wiring::persistent_at`] 同规：目录不存在时首次 `flush_to_file`
-                // 的 rename 会失败（目录也可能在运行期被外部删掉）⇒ 换会话前先确保它在。
+                // 同 [`Wiring::persistent_at`]：目录不存在则首次 `flush_to_file` 的 rename 会失败（目录可能在运行期被外部删掉）。
                 ensure_sessions_dir(dir)?;
                 let path = dir.join(format!("{}.jsonl", new_session_id()));
                 let session = JsonlSession::open(&path).await?;
@@ -186,14 +135,7 @@ impl Wiring {
         }
     }
 
-    /// **运行期 `/resume`**：恢复到指定会话文件。
-    ///
-    /// `JsonlSession::open` **成功后才替换** `session` / `session_path` —— 镜像
-    /// [`Wiring::new_session`] 的不变量。`open` 失败（路径不可读等）时 `self` 保持
-    /// 原样，不会留下「会话半换、模型还是旧的」的中间态。
-    ///
-    /// 返回读回的 meta（`None` = 该文件尚无首行 meta）。`sessions_dir` **不变**
-    /// （恢复不换目录）；调用方负责刷新会话路径快照与统计。
+    /// **运行期 `/resume`**：恢复到指定会话文件，`open` **成功后才替换** `session` / `session_path` —— 失败时 `self` 原样（原子性同 [`Wiring::new_session`]）；`sessions_dir` 不变。
     pub async fn resume_into(
         &mut self,
         path: PathBuf,
@@ -206,10 +148,7 @@ impl Wiring {
         Ok(meta)
     }
 
-    /// 挂上后台命令上下文（**进程级**）—— 并把会话槽同步到**当前**会话。
-    ///
-    /// 会话槽的值必须与本接线器当前的会话一致 ⇒ 挂载时立刻同步一次；
-    /// 之后每次换会话（[`Wiring::new_session`] / [`Wiring::resume_into`]）再同步。
+    /// 挂上后台上下文（**进程级**）并立刻把会话槽同步到**当前**会话；之后每次换会话再同步。
     pub fn attach_backgrounds(&mut self, context: BackgroundContext) {
         context.session().set(self.session_id());
         self.backgrounds = Some(context);
@@ -225,10 +164,7 @@ impl Wiring {
         crate::session_id_for(self.session_path())
     }
 
-    /// 会话换过之后，把会话槽同步到**新**会话。
-    ///
-    /// 工具在**调用时**读槽（工具表是建表期冻结的）⇒ 换会话后必须同步，
-    /// 否则后台命令会挂到**旧会话**的目录与条目上（清理点也就找不到它们）。
+    /// 换会话后同步会话槽：工具在**调用时**读槽 ⇒ 不同步会把后台命令挂到**旧会话**（清理点也就找不到）。
     fn sync_background_session(&self) {
         if let Some(context) = &self.backgrounds {
             context.session().set(self.session_id());
@@ -236,28 +172,16 @@ impl Wiring {
     }
 
     /// 会话落盘目录（`None` = 一次性 / 内存会话）—— 运行期 `/resume` 扫目录的取数口。
-    ///
-    /// 命名刻意避开 `main.rs` 的同名自由函数 `sessions_dir()`，防读码混淆。
     pub fn sessions_dir_path(&self) -> Option<&Path> {
         self.sessions_dir.as_deref()
     }
 
-    /// 借用端口给 `Agent::run_turn`，**不携带**边界源。
-    ///
-    /// 轮边界源由调用方每回合新建、经 [`Wiring::ports_with_boundary`] 就地传入
-    /// （`Abort` 的标志位必须随回合作废）。交互模式与一次性模式共用本方法。
+    /// 借用端口给 `Agent::run_turn`，**不携带**边界源（边界源每回合新建，经 [`Wiring::ports_with_boundary`] 传入）。
     pub fn ports(&mut self) -> AgentPorts<'_> {
         self.ports_with_boundary(None)
     }
 
-    /// 借用端口给 `Agent::run_turn`，并**就地传入本回合的边界源**。
-    ///
-    /// `boundary` 为 `None` 时与 [`Wiring::ports`] 等价。`-p` / `--json` 的一次性
-    /// 回合经此把合成边界源交给运行时：wall-clock 预算到点时向它
-    /// `push(Boundary::Abort)`，回合在轮边界看到后以 `Cancelled` 收场。
-    ///
-    /// **每回合必须新建边界源** —— `Abort` 的标志位永久置位，复用会立刻取消
-    /// 之后的回合。
+    /// 借用端口并**就地传入本回合的边界源**（`None` 等价于 [`Wiring::ports`]）；**每回合必须新建** —— `Abort` 的标志位永久置位，复用会立刻取消之后的回合。
     pub fn ports_with_boundary<'a>(
         &'a mut self,
         boundary: Option<Arc<dyn BoundarySource>>,
@@ -274,10 +198,7 @@ impl Wiring {
         self.model.is_some()
     }
 
-    /// 当前模型标识（构造 `CodingView` 快照用）。
-    /// 当前模型的**共享所有权**副本 —— 异步派发的后台任务用它持有 `'static` 的模型。
-    ///
-    /// `None` = 未配置模型（与 [`Self::is_configured`] 同义）。
+    /// 当前模型的**共享所有权**副本（后台任务用它持有 `'static`）；`None` = 未配置模型。
     pub fn model_arc(&self) -> Option<Arc<dyn Model>> {
         self.model.clone()
     }
@@ -296,18 +217,12 @@ impl Wiring {
         self.session.messages()
     }
 
-    /// 往当前会话尾部追加一条消息（**不发任何事件**）。
-    ///
-    /// 用途是「模型该看见、但用户没说过」的输入（回合边界的清单注入）：不经
-    /// `Boundary::Steer`，因为那条路径会 emit `UserMessage` —— 注入块会显示成
-    /// 用户自己敲的话。
+    /// 往当前会话尾部追加一条消息（**不发任何事件**）：走 `Boundary::Steer` 会 emit `UserMessage`，把注入块显示成用户自己敲的话。
     pub async fn append_message(&mut self, message: Message) -> Result<(), SessionError> {
         self.session.append(message).await
     }
 
-    /// 当前会话文件路径（一次性会话为 `None`）。
-    ///
-    /// 消费者：`CodingView.session_path` 与 `/export` 的默认落点。
+    /// 当前会话文件路径（一次性会话为 `None`）；消费者：`CodingView.session_path` 与 `/export` 的默认落点。
     pub fn session_path(&self) -> Option<&Path> {
         self.session_path.as_deref()
     }
@@ -317,18 +232,12 @@ impl Wiring {
         self.session.meta()
     }
 
-    /// 取走当前会话打开时产生的一次性修复摘要。
-    ///
-    /// 消费者必须在会话内容展示给用户之前调用：`JsonlSession::open` 已把中断的
-    /// 工具调用补成错误结果并落盘，但用户仍需知道历史被自动修复过。
+    /// 取走当前会话打开时的一次性修复摘要：必须在会话内容展示给用户之前调用（`open` 已把中断的工具调用补成错误结果并落盘）。
     pub fn take_recovery(&mut self) -> Option<SessionRecovery> {
         self.session.take_recovery()
     }
 
-    /// 就地修改 meta 并落盘。
-    ///
-    /// 缺省 meta 必须用 [`SessionMeta::new`] 起头（`v = 1`）—— 不能用
-    /// `SessionMeta::default()`，后者的 `v = 0` 与 serde 缺省 `1` 不一致。
+    /// 就地修改 meta 并落盘：缺省 meta 必须用 [`SessionMeta::new`] 起头（`v = 1`），`SessionMeta::default()` 的 `v = 0` 与 serde 缺省 `1` 不一致。
     pub async fn update_meta(
         &mut self,
         f: impl FnOnce(&mut SessionMeta),
@@ -343,11 +252,7 @@ impl Wiring {
     }
 }
 
-/// 会话落盘目录：**两个**入口（`persistent_at` 与 `new_session`）共用。
-///
-/// 惰性落盘只在首次 `append` / `set_meta` 时 `flush_to_file`，那一步的 rename 要求
-/// 父目录已在 ⇒ 建目录不能只做在进程启动时。`sessions_dir` 若被一个**普通文件**占住
-/// （或父路径不可穿越），这里就是唯一会报错的地方。
+/// 会话落盘目录：**两个**入口共用，建目录不能只做在进程启动时（首次 `flush_to_file` 的 rename 要求父目录已在）。
 fn ensure_sessions_dir(dir: &Path) -> Result<(), SessionError> {
     std::fs::create_dir_all(dir).map_err(|e| {
         SessionError::Storage(format!(
@@ -412,10 +317,7 @@ mod tests {
         assert!(w.session_messages().is_empty(), "历史应清空");
     }
 
-    /// **会话切换 ⇒ 会话槽同步**：工具读到的必须是**当前**会话 id。
-    ///
-    /// `/new` 与 `/resume` 两条路径都经 `Wiring` 的会话替换方法 ⇒ 槽在两处都同步
-    /// （工具表是建表期产物，会话 id 只能运行时读这个共享槽）。
+    /// **会话切换 ⇒ 会话槽同步**：`/new` 与 `/resume` 两条路径都经 `Wiring` 的替换方法 ⇒ 工具读到的必须是**当前**会话 id。
     #[tokio::test]
     async fn session_slot_follows_session_switches() {
         let dir = temp_dir("bg_slot");
@@ -616,10 +518,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `Session::clear`：消息清空，但会话文件仍在（同一个文件）。
-    ///
-    /// 说明：`Wiring` **不再**暴露 `clear_session`（U6b 起 `/compact` 走真压缩）。
-    /// 保留本用例是为了钉住底层 `clear` 的语义 —— 它是 `/new` 与压缩写回共同的依赖。
+    /// `Session::clear`：消息清空，但会话文件仍在（同一个文件）—— 钉住底层语义，`/new` 与压缩写回都依赖它。
     #[tokio::test]
     async fn session_clear_empties_history_but_keeps_file() {
         let dir = temp_dir("clear");
@@ -666,8 +565,7 @@ mod tests {
         );
     }
 
-    /// **T10 —— `resume_into` 成功**：换到目标会话文件并读回其 meta / 消息，
-    /// `sessions_dir` 不变。
+    /// **T10 —— `resume_into` 成功**：换到目标会话文件并读回其 meta / 消息，`sessions_dir` 不变。
     #[tokio::test]
     async fn resume_into_swaps_session_and_returns_meta() {
         let dir = temp_dir("resume_into_ok");
@@ -714,12 +612,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **T10 —— `resume_into` 失败原子性**：`open` 失败时 `session` / `session_path` /
-    /// `meta` **全部不变**。
-    ///
-    /// 注：`JsonlSession::open` 是**惰性**的 —— 路径不存在（`path.exists()` 为假）、
-    /// 内容非法（逐行跳过坏行）都**不**失败。真正会失败的是对**已存在**路径的 OS 级
-    /// 读取错误，故这里传入一个**目录**（`exists()` 为真、`read` 返回 `EISDIR`）。
+    /// **T10 —— `resume_into` 失败原子性**：`session` / `session_path` / `meta` 全不变。`JsonlSession::open` 是惰性的（路径不存在、内容非法都不失败）⇒ 这里传**目录**逼出 `EISDIR`。
     #[tokio::test]
     async fn resume_into_failure_leaves_current_session_untouched() {
         let dir = temp_dir("resume_into_fail");

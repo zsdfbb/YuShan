@@ -3,14 +3,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ys_event::AgentEvent;
 
-/// 事件来源。
-///
-/// `Arc<str>` 使 `clone` 只做一次原子加（避免每事件一次堆分配），
-/// 同时序列化为可读字符串（`--json` 需要）。（设计修订 R7）
-///
-/// serde 手写而非 derive：`Arc<str>` 的 `Deserialize` 需 serde 的 `rc` feature，
-/// 而该 feature 会经 feature 统一扩散到全工作区；手写只影响本类型，
-/// 且保证序列化形如 `"agent"`（裸字符串）。
+/// 事件来源：`Arc<str>` 使 clone 只做一次原子加，且序列化为裸字符串（`--json` 需要）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source(Arc<str>);
 
@@ -42,8 +35,6 @@ impl<'de> Deserialize<'de> for Source {
 }
 
 /// 信道传输单位：谁发的、哪一轮、什么事。
-///
-/// 「信纸」是 `AgentEvent` 不改；信封只加来源与分组（`source` / `turn`）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     pub source: Source,

@@ -1,30 +1,13 @@
-//! 极简日志文件（设计 §5「输出与诊断的去处」）。
-//!
-//! 去处三分里，**库内部诊断**（`auth.json` / `state.json` 解析失败）没有
-//! 「历史输出」可看：TUI 起来之后 stderr 会冲掉整屏。故给它们一个落处 ——
-//! `~/.yushan/logs/yushan.log`，追加写。
-//!
-//! ```text
-//! [1757841234] Warning: failed to parse auth.json: expected value at line 1 column 1
-//! ```
-//!
-//! **best-effort**：目录创建 / 打开 / 写入的**任何** IO 错误一律静默忽略 ——
-//! 日志失败绝不能影响调用方（返回值 `()`，不 panic、不传播错误）。
-//!
-//! **不引新依赖**：只有两个调用点，用 `tracing` 是杀鸡用牛刀。时间戳用
-//! `SystemTime` 的 unix 秒（不引 `chrono`）—— 定位「什么时候出的问题」够用。
+//! 极简日志文件：库内部诊断（auth.json / state.json 解析失败）在 TUI 起来后 stderr 被冲掉，故落 `~/.yushan/logs/yushan.log`。任何 IO 错误静默忽略。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 日志**目录**覆盖的环境变量名（与 `YUSHAN_SESSIONS_DIR` 同形状：给目录，不给文件）。
-///
-/// 基准 / 端到端测试需要把日志与真实使用隔开，而模型凭证仍在 `$HOME`
-/// ⇒ 只改 `HOME` 会把凭证一起改没，故必须有一个独立的覆盖口。
+/// 日志**目录**覆盖的环境变量名；必须独立于 `HOME`，否则隔离日志会把模型凭证一起改没。
 pub const LOG_DIR_ENV: &str = "YUSHAN_LOG_DIR";
 
-/// 日志目录来源。清理只作用于 [`LogDirSource::Default`]。
+/// 日志目录来源；清理只作用于 [`LogDirSource::Default`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LogDirSource {
     Default,
@@ -38,13 +21,7 @@ pub(crate) struct LogDir {
     pub(crate) source: LogDirSource,
 }
 
-/// 解析日志目录及其来源：`$YUSHAN_LOG_DIR` 非空为覆盖目录，
-/// 否则为 `~/.yushan/logs`（两者都不可得时为 `None`）。
-///
-/// 空字符串视为**未设置** —— 否则会静默落到当前工作目录，比不覆盖更糟。
-///
-/// 这是诊断产物的统一父目录：`yushan.log` 与 `debug-*.jsonl` 都放在这里，
-/// 从而 `YUSHAN_LOG_DIR` 一次覆盖全部诊断输出。
+/// 解析日志目录：`$YUSHAN_LOG_DIR` 非空为覆盖目录，否则 `~/.yushan/logs`；**空值视为未设置**（否则会静默落到 CWD）。
 pub(crate) fn resolve_log_dir() -> Option<LogDir> {
     if let Some(dir) = std::env::var_os(LOG_DIR_ENV)
         && !dir.is_empty()
@@ -71,13 +48,7 @@ pub fn default_log_path() -> Option<PathBuf> {
     Some(log_dir()?.join("yushan.log"))
 }
 
-/// 穿通默认路径追加一条日志。
-///
-/// 路径不可得（无 `HOME`）时静默返回 —— 日志永远不该成为失败的来源。
-///
-/// **每次调用都会解析一次路径**，故**不可**用在并发写入者共享进程环境变量的场合
-/// （测试里多个 harness 各自改写 `YUSHAN_LOG_DIR`）。回合内的写入点一律走
-/// [`log_to`] 配 [`Config::log_path`] 冻结下来的路径，不读环境变量。
+/// 穿通默认路径追加一条日志；每次调用都重读环境变量，故回合内写入点应改用 [`log_to`]。
 pub fn log(msg: &str) {
     if let Some(path) = default_log_path() {
         log_to(&path, msg);
@@ -103,9 +74,7 @@ pub fn log_to(path: &Path, msg: &str) {
     let _ = writeln!(file, "{} {msg}", timestamp());
 }
 
-/// 时间戳前缀 `[unix秒]`。
-///
-/// 系统时钟早于 epoch（不可能，但类型上存在）时退化为 `[?]`，不 panic。
+/// 时间戳前缀 `[unix秒]`；时钟早于 epoch 时退化为 `[?]`。
 fn timestamp() -> String {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => format!("[{}]", d.as_secs()),
@@ -164,10 +133,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 目标不可写（此处指向一个**目录**）→ 不 panic、不返回错误、调用方照常继续。
-    ///
-    /// 变异：把 `let Ok(mut file) = … else { return }` 改成 `.unwrap()` → 本测试
-    /// panic（打开目录写入在 Unix/macOS 上必然失败）。
+    /// 变异：把 `let Ok(mut file) = … else { return }` 改成 `.unwrap()` ⇒ panic。
     #[test]
     fn test_log_to_unwritable_target_is_silent() {
         let dir = temp_dir("unwritable");
@@ -178,11 +144,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 父路径是个**普通文件**（`create_dir_all` 必然失败）→ 同样静默吞掉，
-    /// 不 panic、不留下半截文件。
-    ///
-    /// 变异：把 `create_dir_all(parent).is_err()` 的早退改成 `unwrap()` → 本测试
-    /// 变红。
+    /// 变异：把 `create_dir_all(parent).is_err()` 的早退改成 `unwrap()` ⇒ 本测试变红。
     #[test]
     fn test_log_silent_when_parent_is_a_file() {
         let dir = temp_dir("parent_is_file");
@@ -197,10 +159,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `YUSHAN_LOG_DIR` 覆盖默认路径；**空值视为未设置**（不得落到 CWD）。
-    ///
-    /// 变异：① 去掉 `LOG_DIR_ENV` 分支 ⇒ 第一条断言变红；
-    /// ② 去掉 `!dir.is_empty()` 守卫 ⇒ 第三条断言变红（空值会静默落到 `./yushan.log`）。
+    /// 变异：去掉 `!dir.is_empty()` 守卫 ⇒ 空值会静默落到 `./yushan.log`。
     #[test]
     fn test_log_dir_env_overrides_default_path() {
         let _guard = crate::test_env::env_lock();

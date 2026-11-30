@@ -1,39 +1,18 @@
-//! assistant markdown 的语义元素 → `Style` 映射（设计 §2.7）。
-//!
-//! 全仓**唯一**给 md 元素定色的地方：渲染出的每个 `Span` 样式都源于此，
-//! `transcript.rs` 保持无样式（不变量 1）。
-//!
-//! **颜色唯一来源是 [`ThemeKind::palette`] 的 10 个槽位**：本结构持有一份 `Palette`，
-//! 每个方法只从它取色，不出现任何具名色。槽位语义（哪个元素落哪个槽位）见 `theme.rs`
-//! 模块头的表 —— 那张表是「语义 → 颜色」的唯一映射来源，改动配色只改色板，不改本文件。
-//!
-//! **必须逐项覆写全部方法**：`tui_markdown::StyleSheet` 的默认实现由 `DefaultStyleSheet`
-//! 给出，自带一套主观配色（链接蓝、引用绿、表格头 cyan、`code()` 白字黑底…），漏写一项即
-//! 会把默认色漏进渲染（风险 R3）。所有产出色都必须落在槽位集合内，由单测 C4 / C5 守卫。
-//!
-//! `tui_markdown::` 路径只准出现在 `md.rs` / `styles.rs`（R6 缓解）。
+//! assistant markdown 的语义元素 → `Style` 映射：全仓唯一给 md 元素定色的地方，颜色只取自 [`Palette`] 槽位，**必须逐项覆写全部方法**否则库的默认配色会漏进渲染。
 
 use ratatui::style::{Modifier, Style};
 use tui_markdown::{AlertKind, StyleSheet};
 
 use crate::theme::Palette;
 
-/// assistant markdown 的样式表，携带一份主题色板。
-///
-/// `Clone + Copy`：库的 trait 要求 `Clone + Send + Sync + 'static`，本仓 `md::render` /
-/// `cache::RenderCache` 又按值传递它；`Palette` 是 `Copy`，故这组 bound 自动满足。
-///
-/// **不实现 `Default`**：无主题的色板没有合理默认值，构造必须显式给出 [`ThemeKind`]，
-/// 否则「漏传主题」会被一个静默的默认色板掩盖。
+/// assistant markdown 的样式表，携带一份主题色板；**不实现 `Default`**，否则「漏传主题」会被静默的默认色板掩盖。
 #[derive(Clone, Copy)]
 pub(crate) struct AssistantStyles {
     palette: Palette,
 }
 
 impl AssistantStyles {
-    /// 收**色板值**而不是主题枚举：渲染层只需要 10 个颜色槽位，不需要知道它来自哪套
-    /// 内置主题。这样布局层直接按 `Palette` 比较失效、渲染层直接吃同一个值，中间不出现
-    /// 「色板 → 主题 → 色板」的反查。
+    /// 收**色板值**而不是主题枚举：渲染层只需颜色槽位，中间不出现「色板 → 主题 → 色板」的反查。
     pub(crate) fn new(palette: Palette) -> Self {
         Self { palette }
     }
@@ -57,21 +36,12 @@ impl StyleSheet for AssistantStyles {
         }
     }
 
-    /// 行内码与围栏代码块：**只有前景 `code`，无底色**。
-    ///
-    /// `code()` 同时作用于行内码与围栏代码块，**不分语言** ——
-    /// 目标是「与正文区分开」，不是编辑器级语法高亮。
-    /// 不设底色：围栏块是整行级样式，底色会给长代码块糊一大片，代码的缩进 / 行尾空白
-    /// 也会成片显色。
+    /// 行内码与围栏代码块：**只有前景 `code`，无底色**（整行级底色会糊成一大片），且不分语言。
     fn code(&self) -> Style {
         Style::new().fg(self.palette.code)
     }
 
-    /// 链接：下划线 + `info` 槽位。
-    ///
-    /// **必须显式给前景色**：`md::render` 会给「库未上色」的 span 补 `fg` 槽位（正文
-    /// 跟随主题），链接若留空就会与正文同色、只剩一条下划线可辨。用 `info` 而不另设
-    /// 槽位 —— 它与 alert `Note` / `Tip` 同属「提示性、非错误」的语义族。
+    /// 链接：下划线 + `info` 槽位；**必须显式给前景色**，否则会与正文同色、只剩一条下划线。
     fn link(&self) -> Style {
         Style::default()
             .fg(self.palette.info)
@@ -142,8 +112,7 @@ impl StyleSheet for AssistantStyles {
         Style::default().fg(self.palette.fg)
     }
 
-    /// GFM alert 的标题与正文基色：Note / Tip → `info`，Important / Warning → `warn`，
-    /// Caution → `fail`（icon / label 另加粗）。
+    /// GFM alert 的标题与正文基色：Note / Tip → `info`，Important / Warning → `warn`，Caution → `fail`。
     fn alert(&self, kind: AlertKind) -> Style {
         let fg = match kind {
             AlertKind::Note | AlertKind::Tip => self.palette.info,
@@ -170,10 +139,7 @@ impl StyleSheet for AssistantStyles {
             .add_modifier(Modifier::BOLD)
     }
 
-    /// 普通表格单元格：`fg`（与正文同色）。
-    ///
-    /// 与表头**同色**是有意的：层次靠 `BOLD` 表达，不靠第二套颜色 —— 否则一张表里
-    /// 出现两种前景，读起来比「表头略重」更乱。
+    /// 普通表格单元格：`fg`；与表头**同色**是有意的，层次只靠 `BOLD` 表达。
     fn table_cell(&self) -> Style {
         Style::default().fg(self.palette.fg)
     }
@@ -207,10 +173,7 @@ mod tests {
         assert_eq!(style.fg, Some(slot), "{what} 的前景应取自槽位");
     }
 
-    /// C4：5 个主题 × 关键方法的「槽位 → 颜色」映射。
-    ///
-    /// 逐主题跑：同一方法在不同主题下必须取到**各自色板**的值，否则「主题没接上」会被
-    /// 单一主题的断言掩盖（例如把槽位写死成默认主题的色）。
+    /// C4：5 个主题 × 关键方法的「槽位 → 颜色」映射；逐主题跑才能抓到「把槽位写死成默认主题色」。
     #[test]
     fn test_each_theme_maps_key_methods_to_slots() {
         for kind in ThemeKind::ALL {

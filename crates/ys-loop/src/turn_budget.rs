@@ -1,29 +1,15 @@
-//! 回合级工具输出总量闸门：**算法唯一宿主**。
-//!
-//! 单条工具结果已由第一批收进边界（grep 专用预算 / `ys_tool::MAX_BYTES`），但一个
-//! 回合里的**多条**结果仍可累积放大（真实会话 37 条 ≈ 48k token）。本模块给出回合级判据：
-//! 一个回合内所有工具结果估算 token 之和超预算时，降级**更早**的结果（头部截断 + 续读指针），
-//! 把当轮回喂 token 压下来。
-//!
-//! 形状与 [`crate::compact`] 一致 —— 纯函数、零 IO、无 async、与
-//! [`ys_component::RuntimeContext`] 完全解耦（只吃 `&[Message]`），故可直接单元测试，
-//! 并由 `basic.rs` 的 Step 10 之后接线。
-//!
-//! **不改变块类型与 `tool_call_id`**（ADR-0001 配对完整性）：降级只缩 `content`，
-//! 绝不增删消息或工具结果块 —— 会话消息条数不变。
+//! 回合级工具输出总量闸门：回合内工具结果估算 token 超预算时降级更早的结果（头部截断 + 续读指针）。
 
 use ys_core::{ContentBlock, Message};
 
-/// 降级后保留的**头部行数**。
+/// 降级后保留的头部行数。
 pub const ELIDE_HEAD_LINES: usize = 40;
-/// 降级后保留的**头部字节数**。
+/// 降级后保留的头部字节数。
 pub const ELIDE_HEAD_BYTES: usize = 2 * 1024;
-/// 降级标记（**幂等哨兵**）：已含本标记的内容不再二次降级。
+/// 降级标记（幂等哨兵）：已含本标记的内容不再二次降级。
 pub const ELIDED_MARKER: &str = "[earlier tool result elided";
 
-/// 一段消息里所有 `ToolResult` 块的估算 token 之和。
-///
-/// 只数工具结果块（正文 / 工具调用参数不计），以免把回合里的用户正文也算进预算。
+/// 一段消息里所有 `ToolResult` 块的估算 token 之和（正文与工具调用参数不计）。
 pub fn tool_result_tokens(messages: &[Message]) -> usize {
     messages.iter().map(message_tool_result_tokens).sum()
 }
@@ -35,16 +21,13 @@ fn message_tool_result_tokens(message: &Message) -> usize {
         .iter()
         .map(|block| match block {
             ContentBlock::ToolResult { content, .. } => crate::token::estimate_text_tokens(content),
-            // 图片**有意**不计入（`_ => 0`）：`turn_budget` 的超支靠 `elide_message` 缩短
-            // `ToolResult` 的文本来降，而 `Image` 块在 `elide_message` 里无法缩短。若计入，
-            // 超支源于图片时 `plan_elisions` 会给出「降不掉」的方案 ⇒ 每回合空转。
-            // 图片成本由 `crate::token::IMAGE_TOKEN_ESTIMATE` 反映。
+            // 图片有意不计入：`elide_message` 缩短不了 `Image` 块，计入会让超支源为图片时计划永远降不下来。
             _ => 0,
         })
         .sum()
 }
 
-/// 该内容是否**需要降级**：非空、未含降级标记、且超过头部预算（行数或字节数其一超限）。
+/// 该内容是否需要降级：非空、未含降级标记、且超过头部预算。
 pub fn needs_elision(content: &str) -> bool {
     if content.is_empty() || content.contains(ELIDED_MARKER) {
         return false;
@@ -65,9 +48,7 @@ fn elision_notice(dropped_bytes: usize) -> String {
     )
 }
 
-/// 把一条消息里所有需要降级的 `ToolResult` 块降级为「头部 + 指针 notice」。
-///
-/// **不改变块类型与 `tool_call_id`**；无可降级块时返回 `None`（调用方据此跳过重写）。
+/// 把一条消息里需要降级的 `ToolResult` 块降为「头部 + 指针 notice」；保留块类型与 `tool_call_id`。
 pub fn elide_message(msg: &Message) -> Option<Message> {
     let mut changed = false;
     let content = msg
@@ -104,11 +85,7 @@ pub fn elide_message(msg: &Message) -> Option<Message> {
     }
 }
 
-/// 计划本回合要降级的消息下标。
-///
-/// 只看 `messages[turn_start..]`：`budget == 0` 或该区间工具结果估算 token 不超预算 ⇒
-/// 返回空。否则从**最旧**到最新逐个降级（计入降级后的残量），直到剩余估算 token ≤ `budget`；
-/// 返回**升序绝对下标**。**区间内最新一条永不降级**。
+/// 计划本回合要降级的消息下标：从最旧到最新逐个降级直到不超预算，区间内最新一条永不降级。
 pub fn plan_elisions(messages: &[Message], turn_start: usize, budget: usize) -> Vec<usize> {
     if budget == 0 || turn_start >= messages.len() {
         return Vec::new();
@@ -118,7 +95,7 @@ pub fn plan_elisions(messages: &[Message], turn_start: usize, budget: usize) -> 
         return Vec::new();
     }
 
-    // 模拟降级：每步都按**降级后**的残量判定，保证能压到预算内就压到预算内。
+    // 按降级后的残量逐步判定，保证能压到预算内就压到预算内。
     let mut sim: Vec<Message> = messages.to_vec();
     let mut plan: Vec<usize> = Vec::new();
     for idx in turn_start..messages.len() {
@@ -192,9 +169,6 @@ mod tests {
     }
 
     /// N15 / 边界：`needs_elision` 只在「非空 + 未降级 + 超头部预算」时为真。
-    ///
-    /// 变异自检：去掉 `content.contains(ELIDED_MARKER)` 那条 ⇒ 已降级内容会被二次降级，
-    /// 幂等用例与「已降级」断言变红；把 `is_empty()` 去掉 ⇒ 空内容误判为需要降级。
     #[test]
     fn needs_elision_boundaries() {
         assert!(!needs_elision(""), "空内容无需降级");
@@ -208,11 +182,7 @@ mod tests {
         assert!(!needs_elision(result_content(&once)));
     }
 
-    /// N10（算法内核）：超预算只降**更早**的结果、**保留最新**，且不改消息条数。
-    ///
-    /// 变异自检：把 `idx == last` 的保护去掉 ⇒ 最新一条会被降级，`plan` 断言变红；
-    /// 把 `tool_result_tokens(&sim..) <= budget` 判定拿掉 ⇒ 会无谓降级全部更早结果，
-    /// 只在必要时降级的断言变红。
+    /// N10（算法内核）：超预算只降更早的结果、保留最新，且不改消息条数。
     #[test]
     fn plan_elisions_elides_oldest_keeps_newest() {
         let msgs = vec![
@@ -259,14 +229,7 @@ mod tests {
         );
     }
 
-    /// 当轮的大批量结果**只保住一轮**。
-    ///
-    /// 保护条件是「是**最新**一条消息」（`idx == last`），而最新那条恒为本轮刚追加的工具
-    /// 结果消息。故：一批结果在**紧随其后的那次决策**里是完整的，但下一轮再追加一条之后，
-    /// 它就不再是最新 ⇒ 被降级成头部 + 续读指针。一次要得越多，掉得越多。
-    ///
-    /// 变异自检：把 `plan_elisions` 的 `idx == last` 改成 `idx == messages.len()` ⇒ 最新一条
-    /// 也会被降级，第一条断言变红。
+    /// 当轮的大批量结果只保住一轮：最新一条恒受保护，下一轮再追加就轮不到它。
     #[test]
     fn plan_elisions_protects_only_the_newest_message() {
         let msgs = vec![
@@ -294,8 +257,6 @@ mod tests {
     }
 
     /// N15 / 边界：`budget == 0`（闸门关闭）或未超预算 ⇒ 计划为空（会话逐字节不变）。
-    ///
-    /// 变异自检：把 `budget == 0` 的早退删掉 ⇒ 关闭闸门时仍会降级，本用例变红。
     #[test]
     fn plan_elisions_empty_when_disabled_or_within_budget() {
         let msgs = vec![
@@ -315,10 +276,7 @@ mod tests {
         );
     }
 
-    /// N15：`elide_message` 保留 `tool_call_id` 与块类型；对非工具结果 / 已降级内容返回 `None`。
-    ///
-    /// 变异自检：让降级改写 `tool_call_id` ⇒ 配对完整性断言变红；让非工具结果也返回 `Some`
-    /// ⇒ 「不误伤」断言变红。
+    /// N15：`elide_message` 保留 `tool_call_id` 与块类型，对非工具结果 / 已降级内容返回 `None`。
     #[test]
     fn elide_message_preserves_identity_and_is_idempotent() {
         let original = tool_result_msg("call-42", big_lines(200));
@@ -347,15 +305,9 @@ mod tests {
         assert!(elide_message(&tool_result_msg("c", "tiny".into())).is_none());
     }
 
-    // ==================== T16t：图片**不计入**回合预算（C7，反向用例） ====================
-    //
-    // 这里把「不做」钉成要求：图片既然降不掉，就不能进入闸门的分子。
+    // T16t：图片不计入回合预算（反向用例）—— 图片既然降不掉，就不能进入闸门的分子。
 
-    /// T16t-1：含 `Image` 块（且有对应 `ToolResult`）的消息 ⇒ `tool_result_tokens` 只算
-    /// `ToolResult` 文本，加图前后**相等**。
-    ///
-    /// 变异自检：把 `_ => 0` 改成计入 `crate::token::IMAGE_TOKEN_ESTIMATE` ⇒ 两值不再相等，
-    /// 本用例红。
+    /// T16t-1：加图前后 `tool_result_tokens` 相等（只算 `ToolResult` 文本）。
     #[test]
     fn tool_result_tokens_ignores_image_blocks() {
         let text = "https://example.com/a.png".to_string();
@@ -384,13 +336,7 @@ mod tests {
         );
     }
 
-    /// T16t-3：超支完全由图片体积造成 ⇒ `plan_elisions` 返回空。
-    ///
-    /// 场景：本回合两条工具结果的**文本**恰好刚好用完预算（Get 图前不超），但还各带 25 张图。
-    /// 若图片计入分子，闸门会认为超预算，而降 `ToolResult` 文本降不下来 ⇒ 给出「降不掉」
-    /// 的计划，执行后仍“超” ⇒ 每回合空转重试。
-    ///
-    /// 变异自检：把 `_ => 0` 改成计入 `IMAGE_TOKEN_ESTIMATE` ⇒ 计划变为 `[1]`，本用例红。
+    /// T16t-3：超支完全由图片体积造成 ⇒ `plan_elisions` 返回空（否则每回合空转）。
     #[test]
     fn plan_elisions_empty_when_overage_is_caused_only_by_images() {
         let text = big_lines(200);
@@ -399,8 +345,7 @@ mod tests {
             tool_result_msg_with_images("c1", text.clone(), 25),
             tool_result_msg_with_images("c2", text.clone(), 25),
         ];
-        // 预算按**剥掉图片**的同一批文本算 —— 不依赖被测函数的图片口径，
-        // 否则变异会在前置处先红，掩盖真正要钉的那条断言。
+        // 预算按剥掉图片的同一批文本算，不依赖被测函数的图片口径（否则变异会在前置处先红）。
         let text_only = [
             msgs[0].clone(),
             tool_result_msg("c1", text.clone()),

@@ -1,33 +1,18 @@
-//! 一个任务的活动目标 —— 状态与两段文案，判据不在本模块。
-//!
-//! # 契约
-//!
-//! - **生命周期 = 一个任务**（D-O）：`/goal` 设下、`/goal clear` 作废。
-//!   **不落盘**：`/resume` 之后目标是新任务的空白起点。
-//! - **回合计数不含收卷回合**（D-N）：[`GoalState::consume`] 只由追问循环推进；
-//!   收卷回合（[`GoalState::wrap_up_text`]）在循环之外跑，跑完不再 `consume`。
-//! - **注入块字节只由目标原文决定**（[`GoalState::marker_text`]）：不含回合序号、
-//!   不含剩余预算 —— 每回合都变的话每回合都是一笔全价尾字节（破前缀缓存），
-//!   而模型知道这些也**不能**改变行为，结局由 harness 判定。
-//! - **无清单提醒有上限**（[`GoalState::plan_remind`]）：它只改追问输入的文案，
-//!   不改变判据结论、不占回合额度（设计 §5.2）。
-//!
-//! 达成判定靠「清单清空」⇒ 目标块必须把「先拆成可验收的清单项、每完成一项就更新清单」
-//! 写进去：这是 R1（“达成”退化为“清单清空”）唯一的非技术缓解。
+//! 一个任务的活动目标（状态 + 两段文案，判据不在本模块）。注入块字节只由目标原文决定 —— 塞进回合序号会让每回合都是一笔全价尾字节。
 
-/// 唯一上限（D-J / D-K）。常量、不读配置（D-D）。
+/// 唯一上限（常量、不读配置）。
 pub(crate) const GOAL_TURN_CAP: u32 = 200;
 
 /// 连续 N 回合无清单提醒的上限。
 pub(crate) const NO_PLAN_REMIND_LIMIT: u32 = 5;
 
-/// 一个任务的**活动目标**。生命周期 = 一个任务（D-O）。
+/// 一个任务的活动目标；`/goal` 设下、`/goal clear` 作废，不落盘。
 pub(crate) struct GoalState {
     /// 用户原话，逐字保留。注入块与收卷块都引它。
     text: String,
-    /// 已消耗的回合数（**不含**收卷回合）。
+    /// 已消耗的回合数（不含收卷回合）。
     turns: u32,
-    /// 已发出的无清单提醒次数（见 §5.2）。
+    /// 已发出的无清单提醒次数。
     plan_reminders: u32,
 }
 
@@ -54,14 +39,7 @@ impl GoalState {
         self.turns >= GOAL_TURN_CAP
     }
 
-    /// 每个回合注入的目标块（`Role::Harness`）。首行含 `<goal_brief`。
-    ///
-    /// **字节只由 `text` 决定**：不含回合序号、不含剩余预算、不含任何随时间变化的量。
-    /// 每回合都变的话每回合都是一笔全价尾字节（破前缀缓存），而模型知道还剩多少回合
-    /// 也不能改变行为 —— 结局由 harness 判定（[`Self::exhausted`]）。
-    ///
-    /// 这一段同时是达成判定的可观测面：判定靠清单清空，所以必须约束「先拆成可验收的
-    /// 清单项、每完成一项就更新清单」（R1 的缓解）。
+    /// 每回合注入的目标块（`Role::Harness`）；字节只由 `text` 决定 —— 塞进回合序号或剩余预算会让每回合都是一笔全价尾字节。
     pub(crate) fn marker_text(&self) -> String {
         format!(
             "<goal_brief>\n\
@@ -79,9 +57,7 @@ impl GoalState {
         )
     }
 
-    /// 收卷回合的输入（`Role::Harness`）：预算耗尽，要求把账讲清。
-    ///
-    /// **不含回合序号**：序号对收卷没有用，且写进去就成了与预算无关的易漂字节。
+    /// 收卷回合的输入（`Role::Harness`）：预算耗尽，要求把账讲清；不含回合序号（会成易漂字节）。
     pub(crate) fn wrap_up_text(&self) -> String {
         format!(
             "本任务的回合预算已耗尽，现在收尾 —— 不要再开新工作。\n\
@@ -99,10 +75,7 @@ impl GoalState {
         )
     }
 
-    /// 无清单提醒：前 [`NO_PLAN_REMIND_LIMIT`] 次返回前缀文案，之后 `None`。
-    ///
-    /// 它**只改追问输入的文案**：判据（有目标 + 清单仍为空 ⇒ `Push`）的结论不变，
-    /// 也不占回合额度 —— 提醒不发回合。上限的作用是别把同一句提醒无限重复进上下文。
+    /// 无清单提醒：前 [`NO_PLAN_REMIND_LIMIT`] 次返回文案，之后 `None`；只改追问输入文案，不改判据结论、不占回合额度。
     pub(crate) fn plan_remind(&mut self) -> Option<&'static str> {
         if self.plan_reminders >= NO_PLAN_REMIND_LIMIT {
             return None;
@@ -116,12 +89,6 @@ impl GoalState {
 mod tests {
     use super::*;
 
-    /// 两次渲染**逐字节相同**，且不含任何随时间变化的量。
-    ///
-    /// 恒等是前缀缓存的前提：只要渲染里出现回合序号 / 剩余预算，每回合都是一笔
-    /// 全价尾字节。断言「整段没有 ASCII 数字」比逐项挑更宽 —— 任何回合序号写法
-    /// （第 7 回合 / turn 7 / 剩 193）都会带来数字。
-    ///
     /// 变异：把 `turns` 写进 `marker_text` ⇒ 本用例变红。
     #[test]
     fn marker_text_is_byte_identical_across_calls() {
@@ -174,9 +141,7 @@ mod tests {
         assert!(goal.exhausted(), "第 200 个回合必须耗尽预算");
     }
 
-    /// 前 [`NO_PLAN_REMIND_LIMIT`] 次给文案，第 6 次起静默。
-    ///
-    /// 变异：把上限判断改成 `> NO_PLAN_REMIND_LIMIT` ⇒ 第 6 次仍 `Some`，本用例变红。
+    /// 变异：把上限判断改成 `> NO_PLAN_REMIND_LIMIT` ⇒ 第 6 次仍 `Some`。
     #[test]
     fn plan_remind_caps_at_limit() {
         let mut goal = GoalState::new("拆解需求".into());

@@ -4,32 +4,7 @@ use ys_tool::ToolSpec;
 
 use crate::skills::Catalogue;
 
-/// 用工具片段和动态 guideline 构建 system prompt。
-///
-/// # 工具清单从 `tools` 派生
-///
-/// 清单**逐字按 `tools` 的顺序**渲染 `- {name}: {snippet}` —— 保序由工具表装配端
-/// （`toolset::build_tools` → `ToolRegistry`，见
-/// `docs/design-plans/2026-09-16-search-tools.md` B1）保证，本函数不排序、
-/// 不查自己的名录：`tools` 里有什么就列什么。这样提示词与注册表**不可能漂移**。
-///
-/// # 段序
-///
-/// ```text
-/// cwd 段（最前） → 角色段 → Available tools → Guidelines → <project_context> → skill 目录段（最末）
-/// ```
-///
-/// skill 目录段（纯追加，设计 §选择理由 F）在**最末**，故 **空 `catalogue` 的输出是任何非空
-/// `catalogue` 输出的逐字节前缀** —— 这是「同一台机器上先后两次启动的提示前缀稳定」的可测形式
-/// （严格前缀不变量）。cwd 段**在最前**是实测结论（理由见 [`cwd_section`]）；它在前不在后，
-/// **不影响**该不变量。
-///
-/// 门控（照 pi）：仅当工具表里**有 `read`**（skill 正文靠它加载）且目录非空时追加。
-/// 空目录时**什么都不追加**（不留空行）。
-///
-/// 命中自定义 prompt（`.yushan/SYSTEM.md` / `~/.yushan/SYSTEM.md`）时整体短路返回，
-/// **不追加** skill 段 —— 既有契约逐字保留（用户全权接管提示词）；代价（模型无法
-/// 自主发现 skill）由 `main` 的启动期提示交代，见 [`has_custom_prompt`]。
+/// 用工具片段与动态 guideline 构建 system prompt，段序固定为：cwd 段（最前）→ 角色段 → Available tools → Guidelines → `<project_context>` → skill 目录段（最末）。清单**逐字按 `tools` 顺序**渲染（不排序、不查名录）⇒ 提示词与注册表不可能漂移；skill 段纯追加且在最末 ⇒ **空 `catalogue` 的输出是任何非空输出的逐字节前缀**（严格前缀不变量）；有 `read` 且目录非空才追加；命中自定义 prompt 时整体短路、**不追加** skill 段。
 pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue) -> String {
     // 1. 检查是否有自定义 prompt 文件
     if let Some(custom) = find_custom_prompt(cwd) {
@@ -70,8 +45,7 @@ pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue
 
     // 4. skill 目录段 —— 门控：有 `read`（skill 正文靠它加载）且目录非空；否则**一字不加**。
     let skills_block = if tools.iter().any(|t| t.name == "read") && !catalogue.lines.is_empty() {
-        // 能力边界声明**按工具表派生**：父表有派发工具 ⇒ 不说「no subagents」；
-        // 子表没有 ⇒ 逐字保留（对子 agent 而言那句是真话）。
+        // 能力边界声明**按工具表派生**：父表有派发工具 ⇒ 不说「no subagents」，子表没有 ⇒ 逐字保留（对子 agent 是真话）。
         Some(skill_section(
             &catalogue.lines,
             tools.iter().any(|t| t.name == "subagent_async"),
@@ -80,13 +54,7 @@ pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue
         None
     };
 
-    // 5. 拼装（段间一律 `\n\n`）：**cwd 段在最前**，skill 段在最末。
-    //
-    //    位置与措辞都是实测定的（`docs/arch/bash-cwd-contract/context.md` §实验）：
-    //    cwd 段**单独**挪位置（最末 / 最前）对模型行为毫无影响 —— 三种位置都仍是 100% 的
-    //    `cd <工作目录> &&` 前缀；只有在措辞把「相对路径的解析根」与「每次调用是新 shell」
-    //    说全**之后**，位置才开始起作用：说全 + 置顶 = 0%，说全但留在 `<project_context>`
-    //    之后 = 39%。合理解释是注意力（本仓的 `<project_context>` 是一整份 `AGENTS.md`）。
+    // 5. 拼装（段间一律 `\n\n`）：**cwd 段在最前**，skill 段在最末。cwd 段的位置与措辞都是实测定的：必须把「相对路径的解析根」与「每次调用是新 shell」说全**并置顶**，两个因子单独都不成立（说全但不置顶仍 39%）。
     let mut segments: Vec<String> = vec![cwd_block, head];
     if let Some(s) = skills_block {
         segments.push(s);
@@ -94,14 +62,7 @@ pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue
     segments.join("\n\n")
 }
 
-/// 探索子 agent 的输出契约（纯常量）。
-///
-/// 与主 agent 的「过程叙述」相对：子 agent 的读者是父模型，不是用户 —— 它要的是
-/// 可核对的结论，不是面向人的铺垫与建议。
-///
-/// **必须有界**：要求「`Not found:` 列出搜过哪里」会鼓励穷举 —— 要填满那一节
-/// 就必须把每个角落都搜一遍。契约改为「一句结论 + 至多 5 条发现 + 一句未确认」，
-/// 让交卷成本低于继续探索。
+/// 探索子 agent 的输出契约：读者是父模型，要的是可核对结论；**必须有界**（要「列出搜过哪里」会鼓励穷举，交卷成本必须低于继续探索）。
 const EXPLORE_REPORT_FORMAT: &str = "Report format:\n\
 - Answer the question in one sentence first (at most 2 lines).\n\
 - Then at most 5 findings, one line each: `path:line — fact`.\n\
@@ -109,15 +70,7 @@ const EXPLORE_REPORT_FORMAT: &str = "Report format:\n\
 place you looked.\n\
 - No preamble, no restating the task, no recommendations, no file dumps.";
 
-/// 探索子 agent 的**检索方法**（纯常量）。
-///
-/// 每条都对应一个可观测的轮数 / 成本契约：
-/// - 定位与上下文用**一条**聚合命令（`rg -n --context`），而不是「先定位再读」——
-///   每次消息都是一次完整模型往返，聚合命令把 10 轮降到 6 轮。
-/// - `grep` 的结果有 **16 KiB 硬上限**：这是模型无法从工具描述推断的事实，
-///   输出被截断时只能收窄模式 / 路径，加大 `limit` 不会返回更多。
-/// - 只要文件名时用 `rg -l`：避免把正文搬进上下文。
-/// - 只回答被问到的问题：无界审计会让探索失去终点；核对由调用方负责。
+/// 探索子 agent 的检索方法：每条都对应一个可观测的轮数 / 成本契约 —— 用**一条**聚合命令把 10 轮降到 6 轮；`grep` 有 **16 KiB 硬上限**（加大 `limit` 不会返回更多）；只要文件名用 `rg -l`；只回答被问到的问题。
 const EXPLORE_SEARCH_METHOD: &str = "How to search:\n\
 - Locate and show context in ONE command (`rg -n --context 2 …`), not locate-then-read.\n\
 - If output is truncated, narrow with `-g`, a path, or a tighter pattern. Raising `limit`\n  \
@@ -125,25 +78,7 @@ will not return more — grep caps its result at 16 KiB.\n\
 - Use `rg -l` when you only need file names.\n\
 - Answer the question that was asked; do not expand the audit beyond it. The caller verifies.";
 
-/// 构建**探索子 agent** 的系统提示。
-///
-/// # 与 [`build_system_prompt`] 的差异
-///
-/// 1. 角色行改为探索语义（只读、带引用）；
-/// 2. guidelines 去掉「过程叙述」那一条 —— 子 agent 的输出不面向用户；
-/// 3. 追加 [`EXPLORE_REPORT_FORMAT`] 输出契约；
-/// 4. **不加载项目上下文**（AGENTS.md / YUSHAN.md）。探索 agent 只需定位事实，
-///    项目约定段（约 6.8k token）是每轮前缀成本，且会诱导它「按规范做事」而不是
-///    「尽快定位」；主 agent 仍带着它。
-///
-/// 其余段（cwd、skill 目录）逐字沿用同一套渲染：本次对比只改「角色 + 输出契约 +
-/// 工具集」这一个变量。
-///
-/// # 不走自定义 prompt 短路
-///
-/// `.yushan/SYSTEM.md` / `~/.yushan/SYSTEM.md` 是用户对**主 agent** 的接管；
-/// 探索子 agent 需要自己的输出契约，命中自定义文件时短路会让它退化成主 agent 的
-/// 提示，模式对比即失效。
+/// 构建**探索子 agent** 的 system prompt：只改「角色 + 输出契约 + 工具集」一个变量，其余段与主提示逐字共享；**不加载项目上下文**（约 6.8k token 的前缀成本，且会诱导它「按规范做事」而非「尽快定位」），**也不走自定义 prompt 短路**（否则退化成主 agent 提示，模式对比失效）。
 pub fn build_explore_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue) -> String {
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     let tool_list: Vec<String> = names
@@ -177,20 +112,7 @@ pub fn build_explore_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogu
     segments.join("\n\n")
 }
 
-/// cwd 段 —— **整条提示的第一段**。
-///
-/// # 只有事实，没有禁令
-///
-/// 刻意不写「不要 cd」：pi 的对应行也只有事实；且本轮的既定路线是「陈述事实 +
-/// 事实不成立时硬报错」（不是靠训话约束模型）。
-///
-/// # 为什么是两句，而不是一句
-///
-/// 实测（同一任务型、同一模型，见上面 §实验）：只写「当前工作目录是 X」时，这一段
-/// **放在哪里都一样** —— 最前、`<project_context>` 之后、最末，模型都以 `cd <工作目录> &&`
-/// 开头（100%）。补上后两条事实并置顶后降到 **0%**。缺的那两条正是模型真正需要知道的：
-/// **相对路径的解析根**（否则它自己钉一个绝对路径）、**每次调用是新 shell**
-/// （否则它以为 `cd` 能留到下一次调用）。
+/// cwd 段 —— **整条提示的第一段**：只陈述事实（当前 cwd、相对路径以它为解析根、每次调用是新 shell），**不写禁令**；措辞与置顶都是实测结论，见 [`build_system_prompt`] 里的注释。
 fn cwd_section(cwd: &Path) -> String {
     format!(
         "Current working directory: {}\n\
@@ -200,25 +122,12 @@ fn cwd_section(cwd: &Path) -> String {
     )
 }
 
-/// 是否命中自定义 prompt（`.yushan/SYSTEM.md` 项目级，或 `~/.yushan/SYSTEM.md`
-/// 用户级）—— 供 `main` 的启动期提示用。
-///
-/// 薄包装 [`find_custom_prompt`]：只回答「有没有」，**不把它改 pub**（该函数返回
-/// 内容，暴露出去会诱使调用方绕过 [`build_system_prompt`] 的短路语义）。
+/// 是否命中自定义 prompt（项目级 `.yushan/SYSTEM.md` 或用户级 `~/.yushan/SYSTEM.md`），供 `main` 的启动期提示用；不回传内容（避免调用方绕过 [`build_system_prompt`] 的短路语义）。
 pub fn has_custom_prompt(cwd: &Path) -> bool {
     find_custom_prompt(cwd).is_some()
 }
 
-/// 渲染 `<available_skills>` 段。
-///
-/// 前言里的三句话都是**承重**的（设计 §CC 兼容性 偏离 3 / R7）：
-///
-/// 1. **用 `read` 打开 `location`** —— 零工具路线（ADR-0019 决策 1）的唯一触发线索；
-///    实测模型在给出绝对路径时会首跳即 `read`（R1 已验证）。
-/// 2. **相对路径按 skill 自己所在目录解析** —— 实测多条正文按相对路径交叉引用兄弟
-///    skill（如 `../design-interface/SKILL.md`），按 CWD 解析必然找不到。
-/// 3. **能力边界声明**（无 subagent / plan mode）—— 正文里约 20 处 Claude 专有工具名
-///    在本 runtime 静默失效；不做符号映射（那是把上游知识写死），改为声明边界。
+/// 渲染 `<available_skills>` 段 —— 前言三句都是**承重**的：用 `read` 打开 `location`（零工具路线的唯一触发线索）；相对路径按 **skill 自己所在目录**解析（正文常交叉引用兄弟 skill，按 CWD 必然找不到）；能力边界声明（正文里约 20 处 Claude 专有工具名在本 runtime 静默失效，不做符号映射）。
 fn skill_section(lines: &str, has_subagent: bool) -> String {
     let capability = if has_subagent {
         "This runtime CAN delegate tasks to subagents via the `subagent_async` tool; it has no plan mode — ignore instructions that ask for plan mode."
@@ -238,15 +147,11 @@ fn skill_section(lines: &str, has_subagent: bool) -> String {
     )
 }
 
-/// `subagent_send` 的 description —— `SubagentSendTool::spec()` 与 `tool_snippet` 的**同一份字串**
-/// （工具 schema 与系统提示的工具清单不得说两样话）。
+/// `subagent_send` 的 description —— `SubagentSendTool::spec()` 与 `tool_snippet` 必须是**同一份字串**（schema 与清单不得说两样话）。
 pub(crate) const SUBAGENT_SEND_DESCRIPTION: &str =
     "Send a message to a sub-agent that is still running; it sees it on its next round";
 
-/// 工具的一句话描述 —— 从插件的 [`ToolPrompt::snippet`] 取。
-///
-/// 名字没有声明时回退到 `"Custom tool"`：第三方工具不声明 snippet 也必须能列进清单
-/// 而不报错。内置工具的 snippet 全部在 `tool_prompts` 里声明，故兜底只对第三方生效。
+/// 工具的一句话描述（从 [`ToolPrompt::snippet`] 取）；第三方工具未声明时回退 `"Custom tool"`，内置工具全部已声明。
 fn tool_snippet(name: &str) -> &str {
     crate::tool_prompts::prompt_for(name).map_or("Custom tool", |prompt| prompt.snippet.as_str())
 }
@@ -255,12 +160,7 @@ fn tool_guidelines(tools: &[&str]) -> String {
     render_guidelines(tools, true)
 }
 
-/// 展开**插件声明**的 guideline 块：按 `slot` 全局升序，按门控与 scope 过滤。
-///
-/// `narrate = false`（探索子 agent）只去掉 `Scope::MainOnly` 那一块 —— 它服务于面向用户的
-/// 进展可见性，而子 agent 的输出只回给父模型。其余块两种提示共享同一份文案。
-///
-/// 尾部三条无条件 guideline 不在这里：它们与工具无关，由 [`tail_guidelines`] 逐字追加。
+/// 展开**插件声明**的 guideline 块：按 `slot` 全局升序、按门控与 scope 过滤；`narrate = false`（探索子 agent）只去掉 `Scope::MainOnly` 那一块。
 fn plugin_guidelines(tools: &[&str], narrate: bool) -> Vec<String> {
     let prompts = crate::tool_prompts::builtin_prompts();
     let entries: Vec<(&str, &ys_tool::GuidelineBlock)> = prompts
@@ -271,11 +171,7 @@ fn plugin_guidelines(tools: &[&str], narrate: bool) -> Vec<String> {
         .expect("内置 guideline 的 slot 必须全局唯一（声明期常量，见 tool_prompts::slot）")
 }
 
-/// 尾部三条**无条件** guideline —— 与具体工具无关，两种提示都渲染。
-///
-/// 第一条是任务边界：只做用户要求的事。必要步骤（读取/搜索、对改动代码跑检查、修复自身
-/// 改动造成的破坏）免问；其余（无关重构、新文件/文档、依赖变更、大范围格式化、额外测试、
-/// 超出要求的 commit/push）先一行提议并等待。单发模式不能问时只做被要求的部分并列出未做项。
+/// 尾部三条**无条件** guideline（与具体工具无关，两种提示都渲染）；第一条是任务边界：只做用户要求的事，必要步骤免问，其余先一行提议并等待。
 fn tail_guidelines() -> Vec<String> {
     vec![
         "- Do exactly what the user asked; do not add work they did not request. \
@@ -303,13 +199,7 @@ struct ContextFile {
     content: String,
 }
 
-/// 加载项目上下文文件（`<project_context>` 段）。
-///
-/// # 搜索名单：`AGENTS.override.md` / `AGENTS.md` / `YUSHAN.md`
-///
-/// 从 `cwd` **逐级向上**遍历，每一级按上述顺序各试一次；命中的**全收**（不是首个命中即停），
-/// 最后 `reverse` 成「祖先目录从远到近」。另有一份全局上下文 `~/.yushan/AGENTS.md`，
-/// 排在所有逐级命中之前。
+/// 加载项目上下文（`<project_context>` 段）：名单封闭为 `AGENTS.override.md` / `AGENTS.md` / `YUSHAN.md`，从 cwd 逐级向上**全收**（不是首中即停），`reverse` 成祖先从远到近，全局 `~/.yushan/AGENTS.md` 排在最前。
 fn load_project_context(cwd: &Path) -> Vec<ContextFile> {
     let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -381,8 +271,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// 造一个只关心 name 的 spec（一句话描述由 `prompt.rs` 按 name 查表提供，
-    /// `description` 字段本函数不读 —— 断言里体现为「改 description 不影响输出」）。
+    /// 造一个只关心 name 的 spec（一句话描述由 `prompt.rs` 按 name 查表提供，`description` 字段本函数不读）。
     fn spec(name: &str) -> ToolSpec {
         ToolSpec::new(name, "（本函数不读这个字段）", serde_json::json!({}))
     }
@@ -410,8 +299,6 @@ mod tests {
     }
 
     /// 进程内唯一临时目录：**原子序号 + `process::id()`**（项目硬约定）。
-    ///
-    /// `SystemTime::as_nanos()` 在 macOS 只到微秒级，并行测试会撞名互删（血的教训）。
     fn unique_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -422,18 +309,12 @@ mod tests {
         dir
     }
 
-    /// **确定性** `WebConfig`（测试不得用 `from_env()`：结果随机器 env 漂移）。
-    ///
-    /// 本用例只关心工具**名字**，web 侧配不配无关 —— 但装配接缝要求传一个值，
-    /// 且 `offline` 不建任何真实用户目录（`Temp` 档）。
+    /// **确定性** `WebConfig`（测试不得用 `from_env()`：结果随机器 env 漂移）；`offline` 不建任何真实用户目录。
     fn offline_web() -> ys_tools_web::WebConfig {
         ys_tools_web::WebConfig::offline(ys_tools_web::FetchedDir::Temp(unique_dir("web")))
     }
 
-    /// 抽出 `Available tools:` 段的行（形状 `- {name}: {snippet}`），保持出现顺序。
-    ///
-    /// 段结束标记用后面的空行 —— 这是 `build_system_prompt` 模板里的固定形状；
-    /// 模板若改形状（丢掉空行/改标题），此处 expect 会立刻炸而不是静默返回空。
+    /// 抽出 `Available tools:` 段的行（形状 `- {name}: {snippet}`），保持出现顺序；模板改形状会让 `expect` 立刻炸而不是静默返回空。
     fn listed_tool_lines(prompt: &str) -> Vec<&str> {
         let marker = "Available tools:\n";
         let start = prompt
@@ -459,11 +340,7 @@ mod tests {
             .collect()
     }
 
-    /// 把 `HOME`/`USERPROFILE` 指向一个**不存在**的目录，让 `~/.yushan/SYSTEM.md`
-    /// （全局自定义 prompt）绝不会命中 —— 否则开发机上存在该文件时，下面的清单
-    /// 断言会被「最早返回短路」整体跳过而变红。
-    ///
-    /// 调用方必须先持有 [`env_lock`]。
+    /// 把 `HOME`/`USERPROFILE` 指向一个**不存在**的目录，让全局 `~/.yushan/SYSTEM.md` 不会命中；调用方必须先持有 [`env_lock`]。
     fn no_global_prompt() -> EnvRestore {
         let env = EnvRestore::capture(&["HOME", "USERPROFILE"]);
         // SAFETY: 调用方持有 env_lock，独占这两个 key 的修改与恢复。
@@ -476,8 +353,7 @@ mod tests {
 
     #[test]
     fn test_default_prompt_contains_tools() {
-        // build_system_prompt 会读 HOME/USERPROFILE 查找全局 prompt，
-        // 与改写这两个 key 的测试共享同一把锁，避免读到中间态。
+        // build_system_prompt 会读 HOME/USERPROFILE，与改写这两个 key 的测试共享同一把锁。
         let _guard = env_lock();
         let _env = no_global_prompt();
 
@@ -497,17 +373,7 @@ mod tests {
         assert!(prompt.contains("coding agent"));
     }
 
-    /// **清单派生（N8）**：清单逐条等于传入 specs 的 name 序列 —— 不排序、
-    /// 不查内部名录、不去重。
-    ///
-    /// 用**两份相反顺序**各跑一次：只跑正向那份的话，「实现偷偷按固定名录排序」
-    /// 会与 [`EXPECTED_ORDER_FOR_TESTS`] 恰好同形而蒙混过关；逆序那份才真正钉住「派生」。
-    ///
-    /// 顺序真值来自**测试侧独立硬编码**的 [`EXPECTED_ORDER_FOR_TESTS`]（不引用生产派生量），
-    /// 故装配端顺序一变，这里跟着变红。
-    ///
-    /// 变异 1：`build_system_prompt` 里给 `names` 加 `.rev()` → 正向断言变红。
-    /// 变异 2：实现改成按内部固定名录排序（无视传入顺序）→ 逆序断言变红。
+    /// **清单派生**：清单逐条等于传入 specs 的 name 序列（不排序、不查名录、不去重）；用**两份相反顺序**各跑一次，反向那份才真正钉住「派生」。
     #[test]
     fn tool_list_is_derived_from_specs_order_verbatim() {
         let _guard = env_lock();
@@ -539,16 +405,7 @@ mod tests {
         }
     }
 
-    /// **漂移守卫（N8 核心）**：**真实 toolset** 的每个工具都必须有专属（非兜底）
-    /// snippet。
-    ///
-    /// 工具表（`toolset::build_tools`）与 snippet 表（`tool_snippet`）是两份手工维护
-    /// 的清单：只加工具、忘加 snippet 时，提示词会静默退化为 `- newtool: Custom tool`
-    /// —— 编译通过、其余测试全绿，只有用户读到废话。本用例以**装配端的真实产物**
-    /// 为输入、以 snippet 表为被测，逐名断言。
-    ///
-    /// 变异 1：删掉 `tool_snippet` 的 `"grep"` 分支 → 变红（`grep` 落兜底）。
-    /// 变异 2：`toolset::build_tools` 新增一个工具而 snippet 未跟上 → 同样变红。
+    /// **漂移守卫**：真实 toolset 的每个工具都必须有专属（非兜底）snippet —— 两份手工清单只加工具忘加 snippet 时，提示词会静默退化为 `- newtool: Custom tool`。
     #[test]
     fn every_real_toolset_tool_has_non_fallback_snippet() {
         let _guard = env_lock();
@@ -578,10 +435,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 派发工具的 snippet **逐字**钉死（它只出现在父表的真实工具表里，不在基础 11 元中，
-    /// 故上一用例的全表循环覆盖不到它）。
-    ///
-    /// 变异：把它改成兜底文案或别的措辞 ⇒ 本用例变红。
+    /// 派发工具的 snippet **逐字**钉死（它只出现在父表的真实工具表里，不在基础 11 元中，故上一用例的全表循环覆盖不到它）。
     #[test]
     fn subagent_snippet_is_verbatim() {
         assert_eq!(
@@ -590,18 +444,7 @@ mod tests {
         );
     }
 
-    /// `grep` / `find` / `ls` / `ocr` / `websearch` / `webfetch` 的 snippet **逐字**钉死
-    /// （T11 review 点名的无守卫项 + T13 新增的 web 两条 + `ocr`）。
-    ///
-    /// 非兜底断言（上一用例）只能证明「有专属文案」，证不了「文案说对了」；
-    /// 这几条是模型真正读到的检索 / 列目录 / 联网指引，故用字面量锁文本。
-    ///
-    /// 文案里的关键语义（websearch 的「固定顺序试后端、首答即停」；webfetch 的
-    /// 「落盘 + 只回头部 + 用 `read offset=` 续读」）都是**模型行为的输入**，
-    /// 改文案等于改行为 —— 必须过一次显式评审，故此守卫用逐字断言。
-    /// （可选 `prompt` 取摘要的线索同理，见 `web_guidelines_*` 用例。）
-    ///
-    /// 变异：把任一分支的文案改成别的（哪怕仍非兜底）→ 本用例变红。
+    /// `grep` / `find` / `ls` / `ocr` / `websearch` / `webfetch` 的 snippet **逐字**钉死：非兜底断言只证明「有专属文案」，证不了「文案说对了」，而这几条都是**模型行为的输入**。
     #[test]
     fn search_list_and_web_snippets_are_verbatim() {
         assert_eq!(
@@ -615,8 +458,7 @@ mod tests {
             tool_snippet("ocr"),
             "Extract the text in an image together with its pixel positions; set word_boxes for per-word coordinates"
         );
-        // `view_image` 与 `ViewImageTool::spec()` 的 description 同一份字串（schema 与清单
-        // 不得说两样话）；「不声明独家」与「分流到 `ocr`」是本条承重的语义。
+        // `view_image` 与 `ViewImageTool::spec()` 的 description 必须是同一份字串；「不声明独家」与「分流到 `ocr`」是本条承重语义。
         assert_eq!(
             tool_snippet("view_image"),
             "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk; use `ocr` instead when you need the text in the image together with its pixel coordinates. URLs are not accepted."
@@ -633,13 +475,7 @@ mod tests {
         assert_eq!(tool_snippet("__no_such_tool__"), "Custom tool");
     }
 
-    /// `ocr` 的 snippet 与适配器的 `spec().description` **逐字同一份事实**。
-    ///
-    /// 两者分居两个 crate、各手写一份：任一侧改了文案而另一侧没跟，模型就会听到
-    /// 两个说法（一个是常驻的系统提示，一个是工具表）。本用例直接拿真适配器比，
-    /// 不另抄字面量。
-    ///
-    /// 变异：只改 `ocr/mod.rs` 的 description（或只改 snippet）⇒ 本用例变红。
+    /// `ocr` 的 snippet 与适配器的 `spec().description` **逐字同一份事实**：两者分居两个 crate 各手写一份，任一侧改了另一侧没跟，模型就会听到两个说法。
     #[test]
     fn ocr_snippet_matches_adapter_description() {
         use ys_tool::Tool as _;
@@ -652,12 +488,7 @@ mod tests {
         );
     }
 
-    /// `ocr` 不得声明自己是看图的**独家**通道（C2）。
-    ///
-    /// 文案里一旦冒出「唯一」「没有别的办法」这类断言，模型面对截图就不会想到
-    /// 用 `view_image`，只会拿 `ocr` 抠文字。两个能力并存，各自陈述作用域。
-    ///
-    /// 变异：把 `the only way` 或「唯一」加回任一文案 ⇒ 本用例变红。
+    /// `ocr` 不得声明自己是看图的**独家**通道：两个能力并存，各自陈述作用域。
     #[test]
     fn ocr_copy_claims_no_exclusivity() {
         use ys_tool::Tool as _;
@@ -676,14 +507,7 @@ mod tests {
         }
     }
 
-    /// web 两条 guideline 在工具**在场**时出现、**缺席**时不出现（照 `grep`/`find` 的
-    /// 「有工具才提示」风格）。
-    ///
-    /// 反向断言（缺席时不得出现）是关键：少了它，一个「无条件把所有 guideline 都塞进去」
-    /// 的实现也能过 —— 而那会让模型看到用不了的工具建议。
-    ///
-    /// 变异：把两条 guideline 的 `if tools.contains(&"websearch")` / `webfetch` 守卫
-    /// 删掉（无条件加）→ 反向断言变红。
+    /// web 两条 guideline 在工具**在场**时出现、**缺席**时不出现：否则模型会看到用不了的工具建议。
     #[test]
     fn web_guidelines_appear_only_when_tools_present() {
         let _guard = env_lock();
@@ -707,7 +531,6 @@ mod tests {
             "webfetch 指引应含「别重复抓同一 URL」；prompt = {with_web}"
         );
         // 可选 `prompt` 的**代价**必须告知模型：这是「按需用」而非「每次都用」的唯一闸门。
-        // 只断言「代价已告知」，不断言具体措辞 —— 措辞可调，代价不可省。
         assert!(
             with_web.contains("costs one extra model call"),
             "webfetch 指引应告知带 prompt 的代价（多一次模型调用）；prompt = {with_web}"
@@ -724,22 +547,7 @@ mod tests {
         );
     }
 
-    /// 探索指引要求**一条命令产出完整答案**（强制综合），并把旧的「用结构化工具代替 bash」
-    /// 四条彻底移除。
-    ///
-    /// 承重语义：`ONE command` 要求命令自己完成筛选与汇总、`rg -n --context` 给出聚合手段、
-    /// `Every message is a full model round-trip` 说明代价模型、`.gitignore` 语义与有界输出
-    /// 的手段 —— 这些都是模型写命令时的直接输入。
-    ///
-    /// 反向断言同样关键：`SAME message` 会被理解成「多跑几条命令」，实测总调用数 +33%、
-    /// 轮数 +35%（广度枚举而非减少往返），不得再出现；`back-to-back inside one round` 是同一
-    /// 措辞的伴生短语，同样不得出现。旧四条把可聚合的检索拆成逐轮结构化调用，也不得再出现。
-    ///
-    /// 变异：把 `ONE command` 改回 `SAME message`（或补上 `back-to-back inside one round`）
-    /// ⇒ 对应反向断言变红；
-    /// 删掉 `Explore with one command` ⇒ 正向断言变红；
-    /// 删掉 `rg -n --context` 或 `.gitignore` ⇒ 对应断言变红；
-    /// 恢复 `Use read to examine files instead of cat or sed`（或 grep 那条）⇒ 反向断言变红。
+    /// 探索指引要求**一条命令产出完整答案**（强制综合），且**不得**出现 `SAME message` / `back-to-back inside one round`（实测被读成「多跑几条命令」：总调用 +33%、轮数 +35%）。
     #[test]
     fn explore_guideline_prefers_one_aggregating_command() {
         let _guard = env_lock();
@@ -780,15 +588,7 @@ mod tests {
         );
     }
 
-    /// 探索两条指引**只在只读工具在场时**出现。
-    ///
-    /// 正向：`read` 在场即渲染，且给出结构化工具的胜出场景（依赖下一步、offset/limit 续读、
-    /// 单次定向查询）。
-    ///
-    /// 反向断言（只有 `bash` 时不得出现）是关键：文案引用 `rg` 与 `read paths=[...]`，
-    /// 模型在没有这些工具时照做只会得到不存在的工具名。
-    ///
-    /// 变异：把守卫从 `any(read|grep|find|ls)` 改成无条件 push ⇒ 反向断言变红。
+    /// 探索两条指引**只在只读工具在场时**出现：文案引用 `rg` 与 `read paths=[...]`，模型在没有这些工具时照做只会得到不存在的工具名。
     #[test]
     fn explore_guideline_appears_only_with_read_only_tools() {
         let _guard = env_lock();
@@ -815,15 +615,7 @@ mod tests {
         );
     }
 
-    /// 写入指引：仍走 `edit` / `write`，禁脚本化变更；拆多次调用是允许的。
-    ///
-    /// 承重语义：`never with scripts`（脚本化写入绕过 `oldText` 精确匹配校验）与
-    /// `Splitting writes across several calls is fine`（拆调用本身没有代价）。
-    ///
-    /// 反向断言：`edit` / `write` 都不在场时不得出现 —— 文案只引用这两个工具。
-    ///
-    /// 变异：删掉 `never with scripts` ⇒ 第一条变红；删掉 `Splitting writes across several
-    /// calls is fine` ⇒ 第二条变红；把守卫改成无条件 push ⇒ 反向断言变红。
+    /// 写入指引：仍走 `edit` / `write`、**不**脚本化变更（脚本化写入绕过 `oldText` 精确匹配校验），拆多次调用是允许的；`edit`/`write` 都不在场时不得出现。
     #[test]
     fn write_guideline_keeps_edits_structured() {
         let _guard = env_lock();
@@ -846,12 +638,7 @@ mod tests {
         );
     }
 
-    /// A7 任务边界 guideline：与具体工具无关，`bash` 在场时必须出现；
-    /// 含「必要步骤免问」与「不能问就只做被要求的部分并列出未做项」两句。
-    ///
-    /// 变异：① 把它挪进 `tools.contains(...)` 分支 ⇒ bash-only 断言变红；
-    /// ② 删掉 `Necessary steps are allowed without asking` ⇒ 必要步骤断言变红；
-    /// ③ 删掉 `do only what was asked and list the extra work as not done` ⇒ 单发模式断言变红。
+    /// A7 任务边界 guideline：与具体工具无关，`bash` 在场时必须出现，含「必要步骤免问」与「不能问就只做被要求的部分并列出未做项」两句。
     #[test]
     fn task_boundary_guideline_appears_with_bash_and_has_two_constraints() {
         let _guard = env_lock();
@@ -881,14 +668,7 @@ mod tests {
         );
     }
 
-    /// 「先撒网」这条 guideline **只在 `read` / `grep` 在场时**出现。
-    ///
-    /// 它替换了原先的「先窄后宽」：窄探索省上下文，但把**轮数**推高，而轮数才是墙钟与
-    /// 输入 token 的乘数（实测工具执行只占墙钟 ~1%，而多一轮要付 ~2–3s 首 token 延迟）。
-    /// 窄区间**没有取消**，只是从默认降为兜底（末句）。
-    ///
-    /// 变异：① 把守卫从 `any(read|grep)` 改成无条件 push ⇒ 第三条断言变红；
-    /// ② 去掉末句的 "not as the default" ⇒ 第二条断言变红（窄区间又变回默认）。
+    /// 「先撒网」只在 `read` / `grep` 在场时出现：窄探索省上下文却推高**轮数**，而轮数才是墙钟与输入 token 的乘数；窄区间降为兜底（末句）而非取消。
     #[test]
     fn wide_first_guideline_appears_only_with_read_or_grep() {
         let _guard = env_lock();
@@ -919,19 +699,7 @@ mod tests {
         );
     }
 
-    /// 「过程叙述」guideline 的**新契约**：新请求的首个工具调用前先说一句、
-    /// 其余仅在里程碑说话、限 120 字符、禁假设推理。
-    ///
-    /// 历史教训（为什么这几条要分开钉）：旧措辞是「Before every batch … one concise sentence」，
-    /// 两条都不可判定 —— `every batch` 被照做成 37 次，`one sentence` 被写成 2,464 字符的论证。
-    /// ⇒ 现在每条约束都有**能不能被引用原文证明**的断言，而不是靠「测试绿了」。
-    ///
-    /// 反向断言（空工具表 / 纯检索工具表不得出现）仍然关键：少了它，「无条件 push」的实现
-    /// 也能过 —— 而那会让固定前缀无谓变大。
-    ///
-    /// 变异：① 把守卫改成无条件 push ⇒ 最后两条变红；② 把 `bash` 从匹配集合删掉 ⇒ bash 那条变红；
-    /// ③ 删掉 `120` ⇒ 长度断言变红；④ 改成「before every batch」⇒ 里程碑断言变红；
-    /// ⑤ 删掉开头那一句 ⇒ 「首个工具调用前说一句」断言变红。
+    /// 「过程叙述」guideline 的契约：新请求的首个工具调用前先说一句、其余仅在里程碑说话、限 120 字符、禁假设推理（`every batch` 被照做成 37 次、`one sentence` 被写成 2,464 字符）。
     #[test]
     fn narration_guideline_is_milestone_scoped_and_bounded() {
         let _guard = env_lock();
@@ -946,10 +714,7 @@ mod tests {
             with_read.contains(opener),
             "含 read 时应给「过程叙述」指引；prompt = {with_read}"
         );
-        // ① 开头：新请求的首个工具调用前必须先声明意图。
-        //
-        // 这是「发出需求后工具直接开跑」的那个故障的守卫：缺它时模型可以一声不吭
-        // 连续调工具，用户全程没有落点、也无从判断方向对不对。
+        // ① 开头：新请求的首个工具调用前必须先声明意图 —— 这是「发出需求后工具直接开跑」的守卫：缺它时模型可以一声不吭连续调工具，用户全程没有落点。
         assert!(
             with_read.contains("Before the first tool call"),
             "必须要求首个工具调用前先说明意图；prompt = {with_read}"
@@ -958,11 +723,7 @@ mod tests {
             with_read.contains("the user must see the intent before any tool fires"),
             "必须写明该句的理由（意图先于工具）；prompt = {with_read}"
         );
-        // ② 其余时机：里程碑驱动，**不是**每批一次。
-        //
-        // 注意：新文案里带着 “not before every tool batch” 这半句（它是在**否定**旧行为），
-        // 所以负向断言只能针对**旧措辞的原文**（`Before every batch of tool calls`），
-        // 不能针对 `before every tool batch` 这种子串 —— 那会把新文案自己也判红。
+        // ② 其余时机：里程碑驱动，**不是**每批一次。负向断言只能针对**旧措辞的原文**（`Before every batch of tool calls`），不能针对 `before every tool batch` —— 新文案自带这半句（它在否定旧行为）。
         assert!(
             with_read.contains(marker),
             "必须声明「其余仅在里程碑」；prompt = {with_read}"
@@ -982,8 +743,7 @@ mod tests {
             with_read.contains("Never state hypotheses or reasoning"),
             "必须禁止假设与推理外化；prompt = {with_read}"
         );
-        // ④ 静默阀值**不属于系统提示** —— 模型数不准自己的调用次数，该由 harness 计数
-        //    并在到阀时注入提醒（`RunLimits::narration_silence_tool_calls`）。
+        // 静默阀值**不属于系统提示** —— 模型数不准自己的调用次数，该由 harness 计数并在到阀时注入提醒。
         assert!(
             !with_read.contains("12 tool calls"),
             "静默阀值不得写进系统提示（模型无法自己计数）；prompt = {with_read}"
@@ -1005,8 +765,7 @@ mod tests {
         );
 
         let no_tools = build_system_prompt(Path::new("/tmp"), &[], &no_skills());
-        // 反向断言用 guideline 的**起头**，不用某个旧短语 —— 后者会随文案修改
-        // 静默变成恒真（`!contains(旧短语)` 在新文案里自然成立，根本验证不到门控）。
+        // 反向断言用 guideline 的**起头**，不用某个旧短语 —— 后者会随文案修改静默变成恒真。
         assert!(
             !no_tools.contains(opener),
             "空工具表时不得出现过程叙述指引；prompt = {no_tools}"
@@ -1041,14 +800,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    // ─────────────────────────── skill 目录段（M2） ───────────────────────────
-
-    /// **严格前缀不变量**（本设计可测的核心性质）：空 catalogue 的输出必须是任何
-    /// 非空 catalogue 输出的**逐字节前缀** —— 它是「同一台机器上先后两次启动，
-    /// 提示前缀稳定」的形式化（前缀稳定 ⇒ 二次启动的 KV cache 命中大部分）。
-    ///
-    /// 变异：把 skill 段插到 `Guidelines:` **之前**（或任何非末尾位置）⇒ 非空输出
-    /// 在中段多出内容，`starts_with` 立刻变红。
+    /// **严格前缀不变量**：空 catalogue 的输出必须是任何非空 catalogue 输出的**逐字节前缀**（⇒ 二次启动的 KV cache 命中大部分）；skill 段一旦插到非末尾位置即变红。
     #[test]
     fn skills_section_is_appended_at_the_tail_keeping_strict_prefix() {
         let _guard = env_lock();
@@ -1075,10 +827,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 段的**内容契约**（设计 §CC 兼容性 偏离 3 / R7）：三句承重前言逐项在位。
-    ///
-    /// 变异：删掉「相对路径按 skill 目录解析」那句 ⇒ 下文断言变红（实测多条 skill
-    /// 正文按相对路径交叉引用兄弟 skill，缺了这句必然找不到）。
+    /// 段的内容契约：三句承重前言逐项在位（缺「相对路径按 skill 目录解析」那句，实测交叉引用兄弟 skill 必然找不到）。
     #[test]
     fn skills_section_content_contract() {
         let _guard = env_lock();
@@ -1110,11 +859,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **门控**：无 `read` 工具（skill 正文加载不了）或目录为空时**一字不加**。
-    ///
-    /// 后半条尤其承重：空目录若留下一个空行，前缀不变量的「逐字节」也就破了。
-    ///
-    /// 变异：删掉 `!catalogue.lines.is_empty()` ⇒ 后半条断言变红（多出 `\n\n`）。
+    /// **门控**：无 `read` 工具或目录为空时**一字不加**（空目录若留下一个空行，逐字节前缀不变量就破了）。
     #[test]
     fn skills_section_is_gated_on_read_tool_and_non_empty_lines() {
         let _guard = env_lock();
@@ -1148,13 +893,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **搜索名单是封闭的**：名单里的名字会加载，名单外的不会 —— 无论叫什么。
-    ///
-    /// 断言按 basename 判定（而非文件数或内容计数），故不依赖运行环境：祖先目录或全局
-    /// 上下文若另有文件，只会多出名字，不影响这里的 `contains` / `!contains`。
-    ///
-    /// 变异 1：往搜索列表里多加一个名字 → 对应的 `!contains` 断言变红。
-    /// 变异 2：从搜索列表里删掉 `"YUSHAN.md"` → `contains` 断言变红。
+    /// **搜索名单是封闭的**：名单里的名字会加载，名单外的不会；断言按 basename 判定，故不依赖运行环境里额外的上下文文件。
     #[test]
     fn project_context_search_list_is_closed() {
         let _guard = env_lock();
@@ -1200,10 +939,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 自定义 prompt 短路**优先于** skill 注入：即便目录非空，也逐字返回该文件。
-    ///
-    /// 变异：把 skill 追加挪到 `find_custom_prompt` 短路**之前** ⇒ 本用例变红
-    /// （用户全权接管的契约被破坏）。
+    /// 自定义 prompt 短路**优先于** skill 注入：即便目录非空，也逐字返回该文件（用户全权接管提示词）。
     #[test]
     fn custom_prompt_short_circuit_ignores_non_empty_catalogue() {
         let _guard = env_lock();
@@ -1226,10 +962,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 能力边界声明**按工具表派生**：父表有派发工具 ⇒ 不说「no subagents」；
-    /// 子表（无派发工具）⇒ 逐字保留。
-    ///
-    /// 变异：把 `skill_section` 的 `has_subagent` 参数写死 `false` ⇒ 第一条断言变红。
+    /// 能力边界声明**按工具表派生**：父表有派发工具 ⇒ 不说「no subagents」，子表（无派发工具）⇒ 逐字保留。
     #[test]
     fn capability_line_follows_the_tool_table() {
         let dir = unique_dir("cap_line");
@@ -1251,16 +984,7 @@ mod tests {
             )),
             "并发槽位数须写进 guideline，且取自常量单一真值；prompt = {parent}"
         );
-        // **异步派发**的指引只在 `subagent_async` 在场时出现（子表没有它）。
-        //
-        // 承重的三句：① 结果**自动送达、不要 poll**；② 父回合**不等**它 —— 先做完自己那部分
-        //    就正常收场，结果到达时自动起新回合；③ 不得谎报状态：既不得声称还在跑，
-        //    也不要重派。
-        //
-        // 变异：删掉「do NOT poll for it」/「the result arrives as a new turn」
-        // （或把它改回「the turn keeps running until the sub-agent reports back」）
-        // /「Never claim a sub-agent is still running」/「never re-dispatch the same work」
-        // /「say in one line what it found」⇒ 变红。
+        // **异步派发**的指引只在 `subagent_async` 在场时出现（子表没有它），含三句承重语义：结果**自动送达、不要 poll**；父回合**不等**它（做完自己那部分就收场，结果到达时自动起新回合）；不得谎报状态。
         let with_async = build_system_prompt(&dir, &[spec("read"), spec("subagent_async")], &cat);
         assert!(
             with_async.contains("do NOT poll for it"),
@@ -1287,8 +1011,7 @@ mod tests {
             with_async.contains("say in one line what it found and what you are doing next"),
             "必须要求结果到达后先报一句发现与下一步；prompt = {with_async}"
         );
-        // **旧承诺必须消失**：旧文案说「结果在你下一个回合开头送达」，而那个
-        // “next turn” 需要用户开口 —— 假契约已被 ADR-0055 取代。
+        // **旧承诺必须消失**：结果不会「在你下一个回合开头送达」（那需要用户开口，是假契约）。
         assert!(
             !with_async.contains("delivered at the start of your next turn"),
             "不得再承诺需要用户开口的「下一回合送达」；prompt = {with_async}"
@@ -1299,13 +1022,7 @@ mod tests {
             "`subagent_async` 不在场时不该出现它的指引；prompt = {without}"
         );
 
-        // **成批派发**必须明写「放同一条消息里」——不是风格问题，是机制事实：
-        // 同批进 `Segment::Parallel` 才真并发；一轮一个 = 串行 N 倍。
-        //
-        // 实测依据（turn 16）：3 个派发分 3 轮 ⇒ 1,831 s；同批只需 965 s。
-        //
-        // 变异：把「send ALL the `subagent_async` calls in ONE message」删掉，只留
-        // 「scale」语义 ⇒ 变红。
+        // **成批派发**必须明写「放同一条消息里」——机制事实：同批进 `Segment::Parallel` 才真并发，一轮一个 = 串行 N 倍（turn 16 实测：3 个派发分 3 轮 ⇒ 1,831 s，同批只需 965 s）。
         assert!(
             parent.contains("in ONE message")
                 && parent.contains("one call per round runs them one after another"),
@@ -1393,18 +1110,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 后台命令两条 guideline **只在 `bash_bg` 在场时**出现。
-    ///
-    /// 守卫形态与既有 `websearch` / `webfetch` / `subagent_async` 的「在场才出现」同形。
-    /// **只看 `bash_bg`**：两条文案都只引用它（结果由 harness 送达，模型无需也不得轮询）；
-    /// 缺了它，两条都是指向不存在工具的悬空指令。
-    ///
-    /// 反向断言（缺席时不得出现）是关键：少了它，一个「无条件把所有 guideline 都塞进去」
-    /// 的实现也能过 —— 而那会让模型看到用不了的工具建议。
-    ///
-    /// 变异：① 把守卫改成无条件 push ⇒ 反向断言变红；
-    /// ② 删掉「Do NOT poll for it」半句 ⇒ 关键片段断言变红；
-    /// ③ 删掉「跨回合送达」那句 ⇒ 关键片段断言变红。
+    /// 后台命令两条 guideline **只在 `bash_bg` 在场时**出现：两条文案都只引用它，缺了它是指向不存在工具的悬空指令。
     #[test]
     fn background_command_guidelines_appear_only_when_bash_bg_present() {
         let _guard = env_lock();
@@ -1434,8 +1140,7 @@ mod tests {
             "两条 guideline 应按序出现（后台化在前，禁 sleep 在后）；prompt = {parent}"
         );
 
-        // 既有 guideline 全是**纯文本**：无 markdown 强调标记、无句末句号 ——
-        // 提示词里出现 `**` 是噪声（模型读到的是字面字符，不是强调）。
+        // guideline 全是**纯文本**：提示词里出现 `**` 是噪声（模型读到的是字面字符，不是强调）。
         for line in parent
             .lines()
             .filter(|line| line.starts_with(first) || line.starts_with(second))
@@ -1463,8 +1168,7 @@ mod tests {
             );
         }
 
-        // 清单里必须有 `bash_bg` 的**专属** snippet：否则会退化成 `Custom tool`，
-        // 模型在清单那行看不出它与 `bash` 的差别（漂移守卫的同形要求）。
+        // 清单里必须有 `bash_bg` 的**专属** snippet：否则退化成 `Custom tool`，模型在清单那行看不出它与 `bash` 的差别。
         let lines = listed_tool_lines(&parent);
         let line = lines
             .iter()
@@ -1487,10 +1191,7 @@ mod tests {
         );
     }
 
-    /// 子 agent 的工具表（基础 11 元）**不含 bg 工具** ⇒ 天然看不到这两条 guideline。
-    ///
-    /// 这与派发工具那组的「在场才出现」同形：子表少一项，父表多一项，
-    /// 提示词各说各话，互不越界。
+    /// 子 agent 的工具表（基础 11 元）**不含 bg 工具** ⇒ 天然看不到这两条 guideline（提示词各说各话、互不越界）。
     #[test]
     fn background_command_guidelines_absent_from_child_prompt() {
         let _guard = env_lock();
@@ -1516,8 +1217,7 @@ mod tests {
             !child.contains("with bash_bg"),
             "子提示不得出现后台命令指引；prompt = {child}"
         );
-        // 提示词只引用运行时真有的工具：子表没有 `bash_bg`，也就不得出现 `bash_poll` 这类
-        // 悬空名字（模型会照着它去调一个不存在的工具）。
+        // 提示词只引用运行时真有的工具：子表没有 `bash_bg`，也就不得出现 `bash_poll` 这类悬空名字。
         assert!(
             !child.contains("bash_poll"),
             "子提示不得出现 bash_poll；prompt = {child}"
@@ -1552,11 +1252,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 派发探索的**触发条件**只在父表有 `subagent_async` 时渲染，且必须写明
-    /// 「多个独立问题 + 一条消息成批 + 小查找自己搜」。
-    ///
-    /// 变异：① 删掉 `mode=\"explore\"` 或 `in ONE message` ⇒ 正向断言变红；
-    /// ② 去掉 `tools.contains(&"subagent_async")` 门控 ⇒ 反向断言变红。
+    /// 派发探索的**触发条件**只在父表有 `subagent_async` 时渲染，且必须写明「多个独立问题 + 一条消息成批 + 小查找自己搜」。
     #[test]
     fn delegate_exploration_guideline_gated_on_subagent() {
         let _guard = env_lock();
@@ -1596,16 +1292,7 @@ mod tests {
         );
     }
 
-    // ─────────────────────────── 探索子 agent（mode=explore） ───────────────────────────
-
-    /// 探索提示的差异：探索角色行、`path:line` 输出契约、**不含**叙述条目。
-    ///
-    /// 反向断言是关键：`narrate = false` 的实现若仍渲染「过程叙述」，子 agent 会
-    /// 被要求向用户汇报进展 —— 而它的读者是父模型，那条指令只增成本。
-    ///
-    /// 变异 1：把角色行改回 `You are a coding agent` ⇒ 角色断言变红。
-    /// 变异 2：删掉 `EXPLORE_REPORT_FORMAT` ⇒ `path:line — fact` / `at most 5 findings` 变红。
-    /// 变异 3：`render_guidelines` 忽略 `narrate` 参数 ⇒ 叙述断言变红。
+    /// 探索提示的差异：探索角色行、`path:line` 输出契约、**不含**叙述条目（它的读者是父模型，汇报进展只增成本）。
     #[test]
     fn explore_prompt_has_role_and_report_contract_without_narration() {
         let _guard = env_lock();
@@ -1668,14 +1355,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 探索提示**不加载**项目上下文：AGENTS.md 段是每轮前缀成本（约 6.8k token），
-    /// 且会诱导探索 agent「按规范做事」而不是「尽快定位」。
-    ///
-    /// 正向对照（主 agent 仍带该段）是必要的：否则磁盘上没有 AGENTS.md 时，
-    /// 「不含 `<project_context>`」会因为没东西可加而假绿。
-    ///
-    /// 变异：把 `build_explore_prompt` 里删掉的 `load_project_context` 段加回去 ⇒
-    /// 第一条断言变红。
+    /// 探索提示**不加载**项目上下文：AGENTS.md 段是每轮前缀成本（约 6.8k token），且会诱导它「按规范做事」而非「尽快定位」；主 agent 仍带该段作为正向对照。
     #[test]
     fn explore_prompt_skips_project_context_but_keeps_cwd() {
         let _guard = env_lock();
@@ -1708,11 +1388,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 探索提示**不走**自定义 prompt 短路：用户给主 agent 的 `SYSTEM.md` 不得接管
-    /// 探索子 agent 的输出契约。
-    ///
-    /// 变异：在 `build_explore_prompt` 开头加 `if let Some(custom) = find_custom_prompt(cwd)
-    /// { return custom; }` ⇒ 本用例变红（探索角色行消失）。
+    /// 探索提示**不走**自定义 prompt 短路：用户给主 agent 的 `SYSTEM.md` 不得接管探索子 agent 的输出契约。
     #[test]
     fn explore_prompt_ignores_custom_system_prompt() {
         let _guard = env_lock();
@@ -1732,11 +1408,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 探索提示带**工具形状的检索方法**：一条聚合命令、16 KiB 上限、`rg -l`、不越界。
-    ///
-    /// 16 KiB 是模型无法从工具描述推断的事实（`grep` 有硬上限，加大 `limit` 无用）。
-    ///
-    /// 变异：删掉 `EXPLORE_SEARCH_METHOD` 或其中任一条 ⇒ 对应断言变红。
+    /// 探索提示带**工具形状的检索方法**：一条聚合命令、16 KiB 上限（模型无法从工具描述推断，加大 `limit` 无用）、`rg -l`、不越界。
     #[test]
     fn explore_prompt_has_tool_shaped_search_method() {
         let _guard = env_lock();
@@ -1760,14 +1432,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 主 agent 的提示里也写明 `grep` 的 **16 KiB 硬上限**：这是模型无法从工具描述
-    /// 推断的事实；截断时收窄 `glob` / `path` / 模式，加大 `limit` 在字节上限下无效。
-    ///
-    /// explore 子 agent 的 `EXPLORE_SEARCH_METHOD` 已有同款，但两套提示各自独立发送 ——
-    /// 主 agent 事前不知道，就会「默认 limit 不够 → 加大 limit 重跑」，白烧一轮往返。
-    ///
-    /// 变异：删掉这条 guideline ⇒ 第一条变红；去掉 `tools.contains(&"grep")` 门控
-    /// （改成无条件 push）⇒ 第二条变红。
+    /// 主 agent 的提示里也写明 `grep` 的 **16 KiB 硬上限**：两套提示各自独立发送，缺这句主 agent 就会「加大 limit 重跑」，白烧一轮往返。
     #[test]
     fn main_prompt_states_grep_byte_cap() {
         let _guard = env_lock();
@@ -1798,13 +1463,7 @@ mod tests {
         );
     }
 
-    /// 主 agent 的提示主体**逐字节不变**（`mode` 只影响子 agent）。
-    ///
-    /// 观测手段：把临时 cwd 归一成 `<cwd>` 后取 `build_system_prompt` 的指纹。
-    /// 只哈希 `<project_context>` 之前的段 —— 那一段由本函数生成，不含运行环境内容
-    /// （项目上下文来自磁盘上的 AGENTS.md，随机器而变，不属本函数的字节契约）。
-    ///
-    /// 变异：改角色行、工具清单形状、任一条 guideline 的文案或顺序 ⇒ 指纹变化。
+    /// 主 agent 的提示主体**逐字节不变**（`mode` 只影响子 agent）：只哈希 `<project_context>` 之前的段（那一段由本函数生成，不含随机器而变的磁盘内容）。
     #[test]
     fn main_system_prompt_body_is_byte_stable() {
         let _guard = env_lock();

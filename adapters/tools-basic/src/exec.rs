@@ -1,17 +1,4 @@
-//! 搜索后端的**探测**与**有界子进程原语**（设计 `docs/arch/tools-align-pi/design.md` §1.3）。
-//!
-//! 两件事，彼此独立：
-//!
-//! 1. [`SearchBackends`] —— 启动期在 `PATH` 上找 `rg` / `fd`（**纯路径扫描**：不 spawn
-//!    进程、不探 `--version`）。是**值**而非 `OnceLock`，故降级路径可在同进程内注入复现。
-//! 2. [`run_bounded`] —— spawn 一个外部二进制，**有界**地收 stdout/stderr，并在中止/超时/
-//!    超限时把**它的整个进程组**杀掉。`grep` / `find` 的两种后端（`rg`/`grep`、`fd`/`find`）共用它。
-//!
-//! # 为什么「有界」要单独成一个原语
-//!
-//! 外部二进制（尤其 `rg -r`）可能刷出 GB 级输出、也可能因为管道写满而**永远阻塞**。
-//! 本模块把「spawn → 持续排空双管道 → 达上限/中止/超时即杀 → 收尸」这套易写错的
-//! 控制流收拢在一处，调用方只关心 argv 与输出解析。
+//! 搜索后端探测与有界子进程原语：`run_bounded` 持续排空双管道，达上限/中止/超时则杀掉**整个进程组**。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,12 +16,7 @@ use crate::proc_group::kill_group_async;
 /// 中止 / 上限轮询间隔 —— 与 `bash.rs::ABORT_POLL_INTERVAL` 一致：中止的感知延迟上界。
 const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// 轮询间隔与「距 deadline 剩余时间」的收敛规则。
-///
-/// 每次轮询睡的时长取二者**较小值**：没有它，轮询永远睡满
-/// [`ABORT_POLL_INTERVAL`]，超时感知会比 deadline 晚最多一个整间隔（即
-/// 「120ms deadline 却 200ms 才返回」）。抽成纯函数是为了能用确定性单测钉住
-/// 这条规则本身，而不是在实际耗时上赌调度余量。
+/// 每次轮询睡的时长取它与「距 deadline 剩余时间」的较小值，否则超时感知会晚一个整间隔。
 fn poll_nap(deadline: Duration, elapsed: Duration) -> Duration {
     ABORT_POLL_INTERVAL.min(deadline.saturating_sub(elapsed))
 }
@@ -42,9 +24,7 @@ fn poll_nap(deadline: Duration, elapsed: Duration) -> Duration {
 /// 每次 `read` 的缓冲区大小（同时是 stdout 累积的粒度）。
 const STREAM_CHUNK: usize = 8 * 1024;
 
-/// stderr 保留上限：**只保留前 4 KiB**，其余读到即丢（但仍继续读到 EOF，见 [`run_bounded`]）。
-///
-/// 调用方（`grep` / `find`）出错时展示的就是这前 4 KiB。
+/// stderr 保留上限：只留前 4 KiB，其余读到即丢但仍读到 EOF（见 [`run_bounded`]）。
 pub const STDERR_KEEP: usize = 4 * 1024;
 
 /// `rg` 的候选可执行名。
@@ -53,10 +33,7 @@ const RG_NAMES: &[&str] = &["rg"];
 /// `fd` 的候选可执行名 —— Debian/Ubuntu 打包成 `fdfind`（与 `fd` 冲突）。
 const FD_NAMES: &[&str] = &["fd", "fdfind"];
 
-/// 探测到的搜索后端（**值**，可注入）。
-///
-/// `None` 表示该后端不可用，调用方需走 POSIX 降级路径（`grep` / `find`）。
-/// 探测是**纯路径扫描**：启动期只此一次，不 fork、不跑 `--version`（见 ADR-0015）。
+/// 探测到的搜索后端（值，可注入）；`None` 表示该后端不可用、调用方走 POSIX 降级路径。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchBackends {
     pub rg: Option<PathBuf>,
@@ -69,10 +46,7 @@ impl SearchBackends {
         Self::detect_from(&std::env::var("PATH").unwrap_or_default())
     }
 
-    /// 按给定 `PATH` 字符串探测（**注入式**：降级路径可在测试内确定性复现，不读进程 env）。
-    ///
-    /// 按 `:` 切分目录（`std::env::split_paths`），**目录顺序即优先级**；每个目录内依次
-    /// 试候选名，命中「是文件 + 带可执行位」即返回。
+    /// 按给定 `PATH` 字符串探测（注入式、不读进程 env）：目录顺序即优先级，命中文件+可执行位即返回。
     pub fn detect_from(path: &str) -> Self {
         let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
         Self {
@@ -86,10 +60,7 @@ impl SearchBackends {
         Self { rg: None, fd: None }
     }
 
-    /// 缺任一后端时返回**一行**启动期提示（含缺什么 + 「不读 `.gitignore`」这一后果）；
-    /// 两者皆在时返回 `None`。
-    ///
-    /// 只产出文案，**不 print** —— 打印由 app 层在启动期做（输出三分，见 `main`）。
+    /// 缺任一后端时返回一行启动期提示（缺什么 + 「不读 `.gitignore`」的后果）；只产出文案、**不 print**。
     pub fn degraded_hint(&self) -> Option<String> {
         let mut missing: Vec<&str> = Vec::new();
         if self.rg.is_none() {
@@ -109,10 +80,7 @@ impl SearchBackends {
     }
 }
 
-/// 在目录序列里找第一个可执行候选（目录顺序优先，其次候选名顺序）。
-///
-/// `ocr/engine.rs` 复用本函数构造候选链 —— 路径探测只有这一份实现，复制一份就是第二个
-/// 可能漂移的真值（且「不 fork、不跑 `--version`」这条约束必须对 OCR 同样成立）。
+/// 在目录序列里找第一个可执行候选（目录顺序优先，其次候选名顺序）；`ocr/engine.rs` 复用本函数。
 pub(crate) fn find_in_path(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
     for dir in dirs {
         for name in names {
@@ -164,55 +132,13 @@ pub struct Bounded {
     pub stdout: Vec<u8>,
     /// stderr 的**前 4 KiB**（[`STDERR_KEEP`]），其余已丢弃。
     pub stderr: Vec<u8>,
-    /// 退出码。被信号杀死时为 `None`。
-    ///
-    /// **`stop != Eof` 时调用方应忽略本字段** —— 那是我们杀的，`code` 多半是 `None`
-    /// 或一个与「命令本身失败」无关的值；只有 `stop == Eof` 时退出码才承载语义。
+    /// 退出码（被信号杀死时为 `None`）；**`stop != Eof` 时本字段不承载语义**（那多半是我们杀的）。
     pub code: Option<i32>,
     /// 结束方式（见 [`Stop`]）。
     pub stop: Stop,
 }
 
-/// spawn 外部二进制，**有界**收集输出；达上限 / 被中止 / 超时则杀掉**它的整个进程组**。
-///
-/// - `byte_cap`：stdout 累积上限（字节）。达到即杀子进程、`stop = Cap`（`grep`/`find` 传 1 MiB）。
-/// - `deadline`：从本函数开始跑的**最长时间**（调用方自带兜底 timeout —— 一次性模式
-///   `-p`/`--json` 的 `boundary` 恒为 `None`，没有别的中止通道）。
-/// - `boundary`：`Some` 时每 [`ABORT_POLL_INTERVAL`] 探一次 `is_aborted()`。
-///   用户插话（`Boundary::Steer` / `Compact`）**不**打断子进程：它在 `BasicLoop` 的
-///   轮边界被消费，跑着的命令不受影响。
-///
-/// # 死锁防护（本函数最易错处之一）
-///
-/// **stdout 与 stderr 两个管道都必须被持续排空**，否则子进程会因管道缓冲区写满而**永远
-/// 阻塞在 `write()` 上**——我们等它退出、它等我们读，双向死锁。故：
-///
-/// - 两个管道各起一个任务读到 **EOF**；stderr 任务**读满 4 KiB 后仍要继续读到 EOF**，
-///   只是不再累积（若读满就停手，管道照样写满、子进程照样卡死）。
-/// - stdout 任务达 `byte_cap` 后同样**继续读到 EOF（丢弃）**，只置 `capped` 标志；
-///   主循环轮询到标志再杀 —— 被杀前的那段时间里管道仍有人读。
-///
-/// # 杀与收尸
-///
-/// 杀的是**整个进程组**（spawn 时 `process_group(0)`，故 pgid == 子进程 pid）：
-/// 只杀直接子进程时，`sh -c '... &'` 这类后端的孙进程会漏网 —— 它们被 launchd 收养成
-/// `ppid=1` 的孤儿，还会一直攥着管道写端，让两个排空任务永远等不到 EOF。
-/// 顺序固定为 **杀组 → `start_kill()` 兜底 → `wait()` 收尸**（收尸后再按 pid 杀组不安全：
-/// pid 可能已被复用）。`kill_on_drop(true)` 另外保证本 future 被外层 `timeout` drop 时
-/// 子进程随之被杀（不泄漏 —— 但 drop 路径只及直接子进程）。组内进程全部退出后管道写端
-/// 关闭，两个排空任务自然收到 EOF。
-///
-/// # 错误
-///
-/// 仅 spawn 失败 / `try_wait` 失败返回 [`ToolError::Execution`]。
-/// **非零退出码不是错误** —— 原样返回 `Ok(Bounded { code: Some(2), .. })`，由调用方按
-/// 退出码语义（`1` = 无命中、`2` = 出错）判定。本函数**不 print 任何东西**。
-///
-/// # 前提
-///
-/// 适用于 `rg` / `fd` / `grep` / `find` 这类单个搜索二进制。唯一未覆盖的形态：直接子进程
-/// **自然退出**（`stop == Eof`）而孙进程仍攥着管道写端 —— 那条路径没有「我们杀的」这一步，
-/// 无法安全定位进程组（leader 已收尸），排空任务会等不到 EOF。要覆盖它须由调用方保证不 fork。
+/// spawn 外部二进制并有界收集输出，达上限/中止/超时则杀掉整个进程组；两个管道必须持续排空到 EOF 否则双向死锁。
 pub async fn run_bounded(
     prog: &Path,
     args: &[String],
@@ -224,20 +150,14 @@ pub async fn run_bounded(
     let mut cmd = Command::new(prog);
     cmd.args(args)
         .current_dir(cwd)
-        // **stdin 必须显式接 `/dev/null`**：agent 进程的 stdin 不保证会 EOF
-        // （交互式 TUI 下它是一根常开的终端/管道）。本原语服务的 `rg` / `fd` /
-        // `grep` / `find` 在**没有路径参数**时会从 stdin 读 —— 若子进程继承 agent
-        // 的 stdin，它们会永久等不到输入结束，一直阻塞到 `deadline`（调用方看到的
-        // 就是「超时」）。`Stdio::null()` 让这类命令立刻读到 EOF 并按正常语义返回。
+        // stdin 必须显式接 `/dev/null`：无路径参数时 `rg`/`grep` 会从 stdin 读，而 agent 的 stdin 不保证 EOF。
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         // 外层超时 drop future 时连带杀子进程（与 `bash.rs` 同款，防泄漏）。
         .kill_on_drop(true);
 
-    // 独立进程组（pgid == 子进程 pid），与 [`kill_group_async`] 配对：**只有进了自己的组，
-    // `kill -9 -<pid>` 才覆盖得到孙进程**。否则「被杀」只及直接子进程 —— `sh -c '... &'`
-    // 这类后端的孙进程会漏网成 `ppid=1` 的孤儿，并继续攥着管道写端。
+    // 独立进程组（pgid == 子进程 pid）：只有进了自己的组，`kill -9 -<pid>` 才覆盖得到孙进程。
     #[cfg(unix)]
     {
         #[allow(unused_imports)]
@@ -336,9 +256,7 @@ pub async fn run_bounded(
     };
 
     if stop != Stop::Eof {
-        // 是我们杀的：先杀**整个进程组**（含孙进程），再 `start_kill()` 兜底、`wait()` 收尸
-        // （防僵尸）。组内进程全部退出后管道写端才关得干净 —— 只杀直接子进程时，孙进程会
-        // 攥着写端让下面两个排空任务永远等不到 EOF。**必须赶在 `wait()` 之前**（见该函数文档）。
+        // 是我们杀的：先杀整个进程组（含孙进程），再 `start_kill()` 兜底、`wait()` 收尸；必须赶在 `wait()` 之前。
         #[cfg(unix)]
         if let Some(pid) = child.id() {
             kill_group_async(pid).await;
@@ -366,8 +284,7 @@ mod tests {
     use super::*;
     use ys_protocol::{Boundary, QueueBoundarySource};
 
-    /// 临时目录名含**进程内原子序号 + `process::id()`**（并行安全的既有样板，见 `bash.rs`；
-    /// `as_nanos()` 在 macOS 只到微秒级，单靠它会撞名）。`tag` 再按用例分桶。
+    /// 临时目录名含进程内原子序号 + `process::id()`（`as_nanos()` 在 macOS 只到微秒级，会撞名）。
     fn test_dir(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -378,11 +295,7 @@ mod tests {
         ))
     }
 
-    /// 调用 [`run_bounded`]，并把**整次等待**套进 `tokio::time::timeout`。
-    ///
-    /// 本模块的核心风险是「双管道写满 → 双向死锁」，那种失败形态是**一直不返回**。
-    /// 若不外套 timeout，挂起只会表现为测试永不结束（CI 上等同超时挂死、且无定位信息）；
-    /// 外套之后，挂起 = panic = 确定性变红。返回 `(结果, 实际耗时)`。
+    /// 调用 [`run_bounded`] 并把整次等待套进 `tokio::time::timeout`：死锁形态是一直不返回，外套后挂起即 panic 变红。
     async fn run_guarded(
         prog: &str,
         args: &[&str],
@@ -433,17 +346,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 子进程**不得继承 agent 的 stdin** —— `rg` / `grep` 等无路径参数时会从 stdin 读，
-    /// stdin 永不 EOF 就会永久阻塞到 `deadline`。
-    ///
-    /// **稳定复现**：本用例重新执行**当前测试二进制**，把它的 stdin 接成一根永不关闭的
-    /// 管道（`Stdio::piped()`，父侧持有写端且**不 drop**）。内层进程再调 [`run_bounded`]，
-    /// 于是被测子进程继承到的 stdin 与生产里 agent 的 stdin 同形（永不 EOF）。
-    /// 直接在本进程里跑不够：测试自身的 stdin 可能是 TTY 或 `/dev/null`，那样即使有
-    /// bug 也读得到 EOF，缺陷不复现。
-    ///
-    /// 变异：去掉 `run_bounded` 的 `.stdin(Stdio::null())` ⇒ 内层 `sh -c 'cat'` 永远等
-    /// 不到 EOF ⇒ 撞上 2s deadline 返回 `TimedOut` ⇒ 内层断言失败、退出码非 0 ⇒ 本用例变红。
+    /// 子进程不得继承 agent 的 stdin；用「重新执行本测试二进制 + 永不关闭的管道」稳定复现。
     #[test]
     fn run_bounded_does_not_inherit_agent_stdin() {
         const INNER: &str = "YS_RUN_BOUNDED_STDIN_INNER";
@@ -507,8 +410,7 @@ mod tests {
             .stdin(std::process::Stdio::piped())
             .spawn()
             .expect("重新执行测试二进制");
-        // **关键**：把写端从 `Child` 里取出来自己持有。`Child::wait` 会 drop stdin
-        // （std 为防死锁而关闭它），那样管道就 EOF 了、缺陷不复现。
+        // 把写端从 `Child` 里取出来自己持有：`Child::wait` 会 drop stdin，那样管道就 EOF 了。
         let stdin = child.stdin.take().expect("stdin 已 piped");
         let status = child.wait().expect("等内层测试退出");
         drop(stdin);
@@ -524,10 +426,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(marker.parent().unwrap());
     }
 
-    /// `Eof`（非零退码）：**退出码 3 不是 `Err`** —— 原样 `Ok`，由调用方按退出码语义判定
-    /// （`grep` 的 `1` = 无命中、`2` = 出错，只有调用方知道怎么解释）。
-    ///
-    /// 变异：把 `try_wait` 分支里 `Ok(Some(status))` 改成对非零码返回 `Err` → 本用例红。
+    /// `Eof`（非零退码）：**退出码 3 不是 `Err`** —— 原样 `Ok`，由调用方按退出码语义判定。
     #[tokio::test]
     async fn test_run_bounded_nonzero_exit_is_ok_not_err() {
         let dir = test_dir("nonzero");
@@ -551,15 +450,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `Cap`：产出远超 `byte_cap` 的写者 → 达 `byte_cap` 即被杀，`stdout.len() == byte_cap`。
-    ///
-    /// 构造：`head -c 500000 /dev/zero` 先把管道写出 5 倍上限（保证 `capped` 置位），
-    /// 再 `exec sleep 30` 让这个 pid **在检测到上限时仍然存活** —— 两条合起来才既触发
-    /// `Stop::Cap` 又不依赖任何竞速。**刻意不用 `yes`**：无限写者一旦因回归漏杀就是
-    /// 100% CPU 的空转孤儿；这里最坏情况只是一个 0% CPU 的 `sleep`。
-    ///
-    /// 变异：删掉主循环里的 `capped.load(..) → break Stop::Cap` → 走到 deadline 才返回
-    /// `TimedOut` → `stop == Cap` 断言红（且 stdout 仍是截断后的长度，故只能靠 `stop` 抓）。
+    /// `Cap`：达 `byte_cap` 即被杀，且杀时进程仍存活（`head -c` 写满后 `exec sleep`，刻意不用 `yes`）。
     #[tokio::test]
     async fn test_run_bounded_cap_kills_writer_at_byte_cap() {
         let dir = test_dir("cap");
@@ -590,14 +481,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `TimedOut`：**小 deadline** 下断言返回耗时贴近 deadline。
-    ///
-    /// 收敛规则本身由 [`poll_nap_*`] 的确定性单测钉住；本用例只验**端到端**行为
-    /// （`Stop::TimedOut` 与「比固定睡眠退化要早」），故上界留得较宽：
-    /// 收敛时 ≈120ms，固定睡眠退化时 ≈200ms。阈值取中间值靠上，兼顾两边。
-    ///
-    /// 上界不能取得太紧（曾用 170ms）：在并行跑多个测试二进制时，tokio 定时器
-    /// 的调度延迟会把 120ms 推到 180ms 以上，造成与被测行为无关的偶发失败。
+    /// `TimedOut`：返回耗时贴近 deadline；上界不能取太紧，否则并行跑测试时定时器调度延迟会制造假失败。
     #[tokio::test]
     async fn test_run_bounded_timeout_converges_to_small_deadline() {
         let dir = test_dir("timeout");
@@ -633,10 +517,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `Aborted`：运行**期间**投递 `Boundary::Abort` → 被杀，不等 30 秒。
-    ///
-    /// 变异：删掉主循环里的 `boundary.is_some_and(|b| b.is_aborted()) → break Stop::Aborted`
-    /// → 本用例会跑到 deadline 才返回 `TimedOut` → 红。
+    /// `Aborted`：运行期间投递 `Boundary::Abort` → 被杀，不等 30 秒。
     #[tokio::test]
     async fn test_run_bounded_abort_mid_run_returns_aborted() {
         let dir = test_dir("abort");
@@ -673,16 +554,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 运行**期间**用户插话 ⇒ 子进程**不被杀**、跑到自然结束（`stop == Eof`），
-    /// 且插话**未被消费**（仍排着，等 `BasicLoop` 在轮边界 `take`）。
-    ///
-    /// 两条不变量：
-    /// ① 插话不缩短正在跑的进程（只 `is_aborted()` 能）；
-    /// ② 工具**不碰队列**。
-    ///
-    /// 变异：把主循环里的 `is_aborted()` 分支改成 `has_pending_steer()`
-    /// ⇒ 进程被杀、`stop` 变 `Aborted` → `stop == Eof` 与
-    /// `code == Some(0)` 两条断言红。
+    /// 运行期间用户插话 ⇒ 子进程不被杀（`stop == Eof`），且插话未被消费（仍排着等 `BasicLoop` 在轮边界 `take`）。
     #[tokio::test]
     async fn test_run_bounded_steer_mid_run_does_not_stop_it() {
         let dir = test_dir("steer");
@@ -734,17 +606,7 @@ mod tests {
 
     // ── ⑤ 杀的是整个进程组（孙进程不得漏网） ─────────────────────────────
 
-    /// 越限被杀时，**整个进程组**都必须死 —— 只杀直接子进程会让孙进程漏网。
-    ///
-    /// 形态：`sh -c 'sleep 300 & wait'`。`sh` 是直接子进程，`sleep 300` 是它的**孙进程**，
-    /// 与它同组、且继承了 stdout/stderr 的写端。若只杀直接子进程，孙进程会活着攥住管道
-    /// 写端 ⇒ 两个排空任务永远等不到 EOF ⇒ 本函数**不返回**（挂到 guard 才 panic）。
-    /// 故「本用例能返回」本身就证明孙进程已死，无需再去 `ps` 里找它。
-    ///
-    /// 线上形态同此：漏网的孙进程会变成 `ppid=1` 的孤儿继续跑 —— 若它的 stdout 指向
-    /// 一个仍有人在读的管道（或文件），它会以 ~100% CPU 永久空转。
-    ///
-    /// 变异：删掉 spawn 处的 `process_group(0)` → 本用例挂起 → 撞满 guard → 红。
+    /// 越限被杀时整个进程组都必须死：`sh -c 'sleep 300 & wait'` 能返回即证孙进程已死（否则排空任务等不到 EOF）。
     #[tokio::test]
     async fn test_run_bounded_kill_reaps_descendants() {
         let dir = test_dir("descendants");
@@ -773,21 +635,7 @@ mod tests {
 
     // ── ② stderr 狂写不挂起（死锁防护的正身） ─────────────────────────────
 
-    /// 子进程往 stderr 狂写 ~4.7MB：**必须在超时内正常返回**，且只留前 [`STDERR_KEEP`]。
-    ///
-    /// 构造：`while` 循环在 `sh` **自身进程内**跑（`echo` 是 shell 内建）—— 不 fork 孙进程，
-    /// 故杀/收尸语义干净；若用 `sh -c 'yes >&2'` 那类写法，孙进程会攥住管道写端。
-    ///
-    /// 变异（两种形状，都必须变红）：
-    ///
-    /// 1. **删掉 stderr 排空任务**（读端 `ChildStderr` 仍是主函数的局部变量、不 drop）
-    ///    → 读端不关、管道写满 → `sh` 永久阻塞在 `write()` 上 → 撞满 10s deadline，
-    ///    `stop` 变 `TimedOut` → `stop == Eof` 断言红。这才是「不排空 = 双向死锁」的正身。
-    /// 2. **让排空任务读满 `STDERR_KEEP` 就 `break`** → 任务结束、读端随之关闭 → 子进程
-    ///    并非挂起，而是被 **SIGPIPE 打死**（实测 `stop` 仍是 `Eof`、`stderr.len()` 仍是
-    ///    4096，只有 `code` 变 `None`）→ 靠 `code == Some(0)` 断言红。
-    ///    **只断言 `stderr.len()` 是抓不住它的** —— 故本用例额外钉住「子进程**自然退出**、
-    ///    不是被信号打死」。
+    /// 子进程往 stderr 狂写 ~4.7MB：必须在超时内正常返回，且只留前 [`STDERR_KEEP`]；循环在 `sh` 自身内跑，不 fork 孙进程。
     #[tokio::test]
     async fn test_run_bounded_stderr_flood_does_not_hang() {
         let dir = test_dir("stderr_flood");
@@ -829,22 +677,7 @@ echo "stderr padding padding padding padding padding" 1>&2; i=$((i+1)); done"#;
 
     // ── ④ 护栏：越限后「同一 100ms 窗口内自然退出」→ stop 报 Eof ──────────
 
-    /// 钉住一个**事实**：子进程越限后、在我们下一次轮询（100ms 窗口）之前自然退出时，
-    /// `stop` 报 `Eof`，而 `stdout` 已按上限截到 `byte_cap`。
-    ///
-    /// 复现形状：`head -c 300000 /dev/zero`（30 万字节瞬间写完）+ `byte_cap = 100000`；
-    /// 主循环先查 `try_wait` 再看 `capped` 标志，故「已退出」优先于「已越限」。
-    ///
-    /// **调用方（T7）因此必须用 `stdout.len() >= byte_cap` 判定是否报上限 notice，
-    /// 不能依赖 `stop == Cap`** —— 这条路径上 `stop` 是 `Eof` 且 `code == Some(0)`，
-    /// 若按 `stop == Cap` 判定就会把「已截断」误报成「完整输出」。
-    ///
-    /// 变异：把 `if kept.len() >= byte_cap { capped.store(true) }` 删掉 → `stdout.len()` 仍
-    /// 是 `byte_cap`（截断在累积处），但 §Cap 用例会红；把截断去掉（`kept.extend_from_slice(&buf[..n])`）
-    /// → 本用例 `stdout.len() == byte_cap` 红。
-    ///
-    /// 注：此处 `sh -c` 产生孙进程 `head`，但**本用例不依赖 deadline 是硬上界** ——
-    /// `head` 自己会很快写完退出、管道随之关闭，无悬挂写端。
+    /// 钉住事实：子进程越限后在下一次轮询前自然退出时 `stop` 报 `Eof` 而 stdout 已截到 `byte_cap`；故调用方**必须**用 `stdout.len()` 判截断。
     #[tokio::test]
     async fn test_run_bounded_cap_then_immediate_exit_reports_eof_with_capped_stdout() {
         let dir = test_dir("cap_race");
@@ -882,8 +715,6 @@ echo "stderr padding padding padding padding padding" 1>&2; i=$((i+1)); done"#;
     // ── ③ N10 探测（纯路径扫描，不 spawn） ────────────────────────────────
 
     /// 空目录：两后端皆 `None`，且 `degraded_hint()` 有值（含缺什么）。
-    ///
-    /// 变异：`detect_from` 改成读进程 `PATH`（而非入参）→ 在装有 rg 的机器上变红。
     #[cfg(unix)]
     #[test]
     fn test_detect_from_empty_dir_reports_both_missing_with_hint() {
@@ -912,10 +743,7 @@ echo "stderr padding padding padding padding padding" 1>&2; i=$((i+1)); done"#;
         assert!(backends.degraded_hint().is_some());
     }
 
-    /// 含**可执行** `rg` → `rg.is_some()`；且探测**不 spawn**（假 `rg` 会 touch 哨兵文件）。
-    ///
-    /// 变异：把 `is_executable_file` 的 spawn 化探测（跑 `rg --version`）→ 哨兵出现 → 红
-    /// （ADR-0015：探测是纯路径扫描）。
+    /// 含可执行 `rg` → `rg.is_some()`，且探测**不 spawn**（假 `rg` 会 touch 哨兵文件）。
     #[cfg(unix)]
     #[test]
     fn test_detect_from_finds_executable_rg_without_spawning_it() {
@@ -943,9 +771,7 @@ echo "stderr padding padding padding padding padding" 1>&2; i=$((i+1)); done"#;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 含**非可执行** `fdfind` → 不认（`None`）。
-    ///
-    /// 变异：把 `is_executable_file` 的执行位判断简化为 `path.exists()` → 本用例红。
+    /// 含非可执行 `fdfind` → 不认（`None`）：执行位判断不能简化为 `path.exists()`。
     #[cfg(unix)]
     #[test]
     fn test_detect_from_ignores_non_executable_fdfind() {
@@ -995,9 +821,6 @@ echo "stderr padding padding padding padding padding" 1>&2; i=$((i+1)); done"#;
     }
 
     // ── `poll_nap`：收敛规则（确定性，不赌调度） ──
-    //
-    // 变异：把 `ABORT_POLL_INTERVAL.min(..)` 改成直接返回 `ABORT_POLL_INTERVAL`
-    // → 下面第一条变红。
 
     /// 剩余时间**少于**一个轮询间隔时，必须只睡剩余那么多。
     #[test]

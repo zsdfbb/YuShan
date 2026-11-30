@@ -1,43 +1,4 @@
-//! `index_block` / `index_hash` / `marker` —— 注入进上下文的索引块。**纯函数**。
-//!
-//! # 字节稳定（M2）
-//!
-//! 同 `(entries, budget)` 两次渲染必须**逐字节相同**；输入顺序打乱输出不变
-//! （排序是全序 `(id, text)`）。`text` 作为次序键是必需的：`id` 在同一份输入里可能重复
-//! （调用方不保证唯一），同 `id` 时若不定次序键，稳定排序会让顺序在输出里留下来 ⇒ 序无关失效。
-//! 这是「同哈希就不重注」判据成立的前提。
-//! 本模块**不得**引入任何易变量：没有时间戳、没有会话 id、没有路径以外的环境量。
-//!
-//! # 有界（M3）与空则一字不加（M1）
-//!
-//! 块封顶 [`MAX_BLOCK_BYTES`]：按确定序累加，放不下的收起并写一行省略统计。
-//! 省略行里的路径同样受上限约束（[`MAX_OMISSION_PATH_BYTES`]）—— 否则长路径会把
-//! 「预留」撑爆预算、兜底行又无条件塞进去，块就突破了上界。
-//! 条目为空 ⇒ **空串**（不是空壳、不是空行）—— 调用方据此决定注不注。
-//!
-//! # 不可信包裹（M5）
-//!
-//! 首行是 `<memory_index v1 fnv1a:xxxxxxxx trust="untrusted">`，`</memory_index>` 之后
-//! 是两句常量自验句：记忆必须先被声明为**过去的记录**，才谈得上「不被当指令执行」。
-//!
-//! 块边界只由渲染器产出：`id` 不过 [`is_valid_id`] 的条目**不渲**，省略行里的路径不含
-//! 控制字符，正文里的 `</memory_index>` / `<memory_index` 经 `neutralize_tags` 中和。
-//! 否则用户写入的 `\n` 能凭空造出第二条「条目行」、`</memory_index>` 能伪造闭合标签 ——
-//! `trust="untrusted"` 的前提是「块内内容不可信、边界可信」。
-//!
-//! # M4 的靶子是「渲染引入的随时刻变化的量」
-//!
-//! 禁的是 `source` 里的会话 id 与任何渲染时刻的量（设计 §4.5：「渲进块就是 M4 禁止的
-//! 随时刻变化的量」），**不是**用户正文里的日期：正文是定值的记录，渲两次逐字节相同，
-//! 不威胁 M2 与哈希判据（设计 §7 把备选写法列为「除 `YYYY-MM-DD` 与会话 id 形态外」，
-//! 也说明日期本身不是靶子）。因此白名单约束的是**结构字符**（首行 / 省略行 / 闭合 /
-//! 自验句），条目行的正文照渲。
-//!
-//! # 为什么手写 FNV-1a
-//!
-//! `DefaultHasher` 的输出**跨 Rust 版本不保证稳定**，而首行哈希是「历史里这块还是不是
-//! 当前这一份」的唯一判据 —— 哈希漂移会让每次启动都重注（费用 ×2）。FNV-1a 八行、
-//! 零依赖、永久稳定（与 `tools-web::store` 同算法、同理由）。
+//! `index_block` / `index_hash` / `marker`：纯函数的注入索引块。两次渲染逐字节相同是「同哈希不重注」的前提，故哈希手写 FNV-1a（`DefaultHasher` 跨版本不稳）、块内不得引入时刻量。
 
 use crate::entry::{MemoryEntry, is_valid_id, normalize_text, render_line};
 
@@ -60,12 +21,7 @@ pub fn index_block(entries: &[MemoryEntry]) -> String {
     index_block_with_path(entries, MEMORY_PATH)
 }
 
-/// 同 [`index_block`]，省略行里的 `grep` 路径由调用方给。
-///
-/// 条目空 ⇒ 空串；否则块 ≤ [`MAX_BLOCK_BYTES`] 恒成立（对任意 `path`、任意 N），
-/// 条目按 `(id, text)` 全序。`id` 不过 [`is_valid_id`] 的条目**不渲**，省略行的 N 因此是
-/// **未渲条数**（`id` 不合法 + 超出预算），不是「超出预算的条数」。正文为空的条目不算可
-/// `grep` 的对象，故不进 N。
+/// 同 [`index_block`]，`grep` 路径由调用方给；省略行的 N 是**未渲条数**（`id` 不合法 + 超预算），正文为空的条目不算可 grep 对象。
 pub fn index_block_with_path(entries: &[MemoryEntry], path: &str) -> String {
     let renderable: Vec<&MemoryEntry> = entries
         .iter()
@@ -122,9 +78,7 @@ pub fn index_block_with_path(entries: &[MemoryEntry], path: &str) -> String {
     )
 }
 
-/// 首行标记（含 `fnv1a:xxxxxxxx`），供 `should_inject` 判断「历史里已有当前这一份」。
-///
-/// 空块 ⇒ 空串。
+/// 首行标记（含 `fnv1a:xxxxxxxx`），供 `should_inject` 判断历史里是否已有当前这一份；空块 ⇒ 空串。
 pub fn marker(block: &str) -> String {
     block.lines().next().unwrap_or_default().to_string()
 }
@@ -157,9 +111,7 @@ fn omission_line(omitted: usize, path: &str) -> String {
     format!("- (+{omitted} more; grep {})", omission_path(path))
 }
 
-/// 省略行里的路径：控制字符折成空格（行格式要求单行），超长取尾部并加 `…`。
-///
-/// 取尾部是因为省略行的用途是让模型去 `grep` 那个文件 —— 文件名在尾部，截头比截尾有用。
+/// 省略行里的路径：控制字符折成空格、超长取尾部加 `…` —— 尾部才是模型要 `grep` 的文件名。
 fn omission_path(path: &str) -> String {
     let folded: String = path
         .chars()
@@ -260,8 +212,7 @@ mod tests {
             && tail == "trust=\"untrusted\">"
     }
 
-    /// M4：不得出现 8 位以上纯数字串（会话 id / 时间戳的形状）。
-    /// 首行哈希是 §7 列白的固定形态（hex，可能恰好全是数字）⇒ 它不参与扫描。
+    /// M4 扫描：不得出现 8 位以上纯数字串（会话 id / 时间戳形状）；首行哈希是固定 hex 形态，不参与扫描。
     fn assert_no_long_digit_runs(block: &str) {
         let mut lines = block.lines();
         let first = lines.next().unwrap_or_default();
@@ -479,8 +430,7 @@ mod tests {
         assert!(!block.contains("more"), "block = {block}");
     }
 
-    /// M4：渲出的产物里不得出现 8 位以上纯数字串（时间戳 / 会话 id 的形状），
-    /// 且 ASCII 字符全在白名单内（对每一份产物都跑，不只对 `sample()`）。
+    /// M4：对每一份产物均校验无 8 位以上纯数字串，且 ASCII 字符全在白名单内。
     #[test]
     fn m4_no_long_digit_runs() {
         let dated = vec![entry("switch-date", "2026-11-28 起该项目改用 X")];
@@ -577,10 +527,7 @@ mod tests {
         );
     }
 
-    /// M5：正文里的开标签串被中和 ⇒ 未转义的 `<memory_index` 只剩首行那一个。
-    ///
-    /// 中和后的 `\<memory_index` 仍然**包含**子串 `<memory_index`（反斜杠只是前缀），
-    /// 所以按子串扫的消费方会误命中 —— `memory_inject::message_has_marker` 因此只认行首形态。
+    /// 变异：把中和换成删除 ⇒ 首行之外会出现可被识别的开标签。
     #[test]
     fn text_cannot_forge_the_opening_tag() {
         let block = index_block(&[
@@ -638,8 +585,7 @@ mod tests {
         assert_eq!(body_of(&block), sample_body());
     }
 
-    /// 哈希稳定：同一份条目两次渲染同哈希；改一个字符 ⇒ 哈希变。
-    /// 另用**固定向量**做跨版本回归（`DefaultHasher` 换实现会在这里红）。
+    /// 哈希稳定：同一份条目两次渲染同哈希、改一字符即变；另用固定向量做跨版本回归。
     #[test]
     fn hash_is_stable_and_moves_with_content() {
         let block = index_block(&sample());

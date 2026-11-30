@@ -2,11 +2,7 @@
 
 use std::sync::{Arc, RwLock};
 
-/// 当前会话 id 的**共享槽**。
-///
-/// 工具表是**建表期产物**（进程级冻结）⇒ 会话 id 不能冻在工具里：
-/// `/new`、`/resume` 之后当前会话会变 ⇒ 只能运行时读这个槽。
-/// 槽是**进程级**的（`Arc` 共享）⇒ 一次切换对所有持有者同时可见。
+/// 当前会话 id 的共享槽：工具表是建表期冻结产物，会话 id 只能运行时从这个进程级槽读。
 #[derive(Clone, Debug)]
 pub struct SessionSlot {
     inner: Arc<RwLock<String>>,

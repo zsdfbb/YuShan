@@ -1,13 +1,4 @@
-//! `find` —— 按 glob 找文件。
-//!
-//! | 条件 | 程序 | argv 形态 | 输出形态 |
-//! |---|---|---|---|
-//! | `backends.fd` 命中 | `fd` | `--glob …` | 每行一个路径 |
-//! | 否则（**降级**） | `find` | `\( -name … \) -prune -o -name PAT -print` | 每行一个路径 |
-//!
-//! 与 `grep` 同款：后端只差 argv 与解析，控制流（spawn / 排空 / 早杀 / 截断）全在
-//! [`run_bounded`]。硬约束 F1 / F2 / F3 见 `grep` 的模块文档 —— 这里同样**直接 spawn 二进制**
-//! （绝不 `sh -c`）、**argv 总带路径参数**、**上限判定看 stdout 长度**。
+//! `find` —— 按 glob 找文件：`fd`（`--glob`）优先，否则降级 `find`；直接 spawn 二进制、argv 总带路径、上限判 stdout 长度。
 
 use std::path::{Path, PathBuf};
 
@@ -58,8 +49,7 @@ impl Tool for FindTool {
         )
     }
 
-    /// 只读工具：同一批里可与其它只读工具并发执行（`BasicLoop` Step 9 要求批内**每一个**
-    /// 都为 `true` 才走并行 ⇒ 混入 `bash`/`write`/`edit` 的批次自动退回串行）。
+    /// 只读工具：同批内可与其它只读工具并发（批内**每一个**都为 `true` 才走并行）。
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -101,11 +91,7 @@ impl Tool for FindTool {
     }
 }
 
-/// `fd --glob --color=never [--full-path] --max-results N -- PATTERN PATH`。
-///
-/// 含 `/` 的模式（如 `src/*.rs`）必须加 `--full-path`：`fd --glob` 默认只匹配 **basename**，
-/// 否则这类模式会**静默返回空**（错答案，比报错更坏）。`--full-path` 下模式要能匹配整条路径，
-/// 故按 Pi 的做法补 `**/` 前缀。
+/// `fd --glob --color=never [--full-path] --max-results N -- PATTERN PATH`；含 `/` 的模式必须 `--full-path` 并补 `**/` 前缀，否则 `fd` 只匹配 basename 会静默返回空。
 fn fd_argv(pattern: &str, path: &Path, limit: usize) -> Vec<String> {
     let mut argv: Vec<String> = vec!["--glob".into(), "--color=never".into()];
     let mut effective = pattern.to_string();
@@ -123,10 +109,7 @@ fn fd_argv(pattern: &str, path: &Path, limit: usize) -> Vec<String> {
     argv
 }
 
-/// `find PATH \( -name <每个排除目录> -o … \) -prune -o [-name|-path] PAT -print`。
-///
-/// 排除目录**只作用于降级路径**（`fd` 自带 `.gitignore`）。`-name` 只匹配 basename，
-/// 含 `/` 的模式必须走 `-path`（其 `*` 可跨 `/`，故补 `*/` 前缀让模式匹配到带根的整条路径）。
+/// `find PATH \( -name <每个排除目录> -o … \) -prune -o [-name|-path] PAT -print`；排除目录只作用于降级路径，含 `/` 的模式必须走 `-path` 并补 `*/` 前缀。
 fn find_argv(pattern: &str, path: &Path) -> Vec<String> {
     let mut argv: Vec<String> = vec![path.to_string_lossy().into_owned(), "(".into()];
     for (i, dir) in EXCLUDED_DIRS.iter().enumerate() {
@@ -176,8 +159,7 @@ fn build_result(bounded: &Bounded, search_root: &Path, limit: usize, label: &str
         }
     }
 
-    // `fd --max-results N` 一到 N 就停，我们无法区分「恰好 N 条」与「多于 N 条」，
-    // 故按 `>= limit` 判定（与 Pi 同口径，可能误报 —— 但绝不漏报"被截断"）。
+    // `fd --max-results N` 到 N 就停，无法区分「恰好 N」与「多于 N」⇒ 按 `>= limit` 判定（宁可误报，绝不漏报截断）。
     let limit_reached = lines.len() >= limit;
     lines.truncate(limit);
 
@@ -322,8 +304,6 @@ mod tests {
     }
 
     /// workspace 内绝对搜索路径追加相对路径事实；相对路径不追加。
-    ///
-    /// 变异：删掉 `absolute_notice` 或调用点的 `attach_notice` ⇒ 第一条断言变红。
     #[tokio::test]
     async fn absolute_workspace_path_adds_relative_hint() {
         let dir = test_dir("find_absolute_hint");
@@ -358,9 +338,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 降级 find **无命中** → 不是错误（`find` 退出码 0 + 空输出）。
-    ///
-    /// 变异：把「空结果」也当失败（`exit_error`）→ 本用例的 `is_error == false` 变红。
+    /// 降级 find 无命中 → 不是错误（退出码 0 + 空输出）。
     #[tokio::test]
     async fn test_find_posix_no_match_is_not_error() {
         let dir = test_dir("find_posix_nomatch");
@@ -379,10 +357,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 含 `/` 的模式必须走 `-path`（`-name` 只匹配 basename，会静默空集）→ 真能命中，
-    /// 且**不过匹配**兄弟目录。
-    ///
-    /// 变异：`find_argv` 对含 `/` 的模式也用 `-name` → 本用例的命中断言变红。
+    /// 含 `/` 的模式必须走 `-path`（`-name` 只匹配 basename，会静默空集）→ 真能命中且不过匹配兄弟目录。
     #[tokio::test]
     async fn test_find_posix_pattern_with_slash_matches_at_depth() {
         let dir = test_dir("find_posix_slash");
@@ -408,10 +383,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 降级路径的**排除目录**生效（`find` 与 `grep` 各有一份 argv 构造，各钉一条）。
-    ///
-    /// 变异：`find_argv` 不拼 `-name node_modules … -prune`（或 `EXCLUDED_DIRS` 里删掉它）
-    /// → 本用例变红。
+    /// 降级路径的排除目录生效（`find` 与 `grep` 各有一份 argv 构造，各钉一条）。
     #[tokio::test]
     async fn test_find_posix_excludes_node_modules() {
         let dir = test_dir("find_posix_exclude");
@@ -461,10 +433,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 原生 fd 的 `limit` 口径是 `>= limit`（fd 一到 N 条就停，无法区分「恰好 N」与「多于 N」，
-    /// 宁可误报也不漏报）→ 恰好 N 条时**也要**报 notice + 结果截到 N。
-    ///
-    /// 变异：`limit_reached` 改成 `lines.len() > limit` → 本用例（恰好 limit 条）变红。
+    /// 恰好 N 条时也要报 notice 并截到 N：`fd` 一到 N 就停，无法区分「恰好 N」与「多于 N」，宁可误报也不漏报。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_find_native_fd_limit_reached_notices_at_exact_limit() {
@@ -508,10 +477,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 含 `/` 的模式必须带 `--full-path` **且补 `**/` 前缀**：`fd --glob` 默认只匹配
-    /// basename，否则这类模式会**静默返回空**（错答案，比报错更坏）。
-    ///
-    /// 变异：删掉 `--full-path` 或 `**/` 归一 → argv 断言变红。
+    /// 含 `/` 的模式必须带 `--full-path` 且补 `**/` 前缀，否则 `fd --glob` 只匹配 basename、静默返回空。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_find_native_fd_pattern_with_slash_uses_full_path_and_double_star() {
@@ -554,11 +520,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 非零退码**但有结果** → 照给结果 + 说明可能不全（**不是**错误）；
-    /// 非零退码**且零结果** → 才是错误。
-    ///
-    /// 变异：把 `if lines.is_empty() { return exit_error(..) }` 的外层判定去掉（无条件当失败）
-    /// → 本用例前半段变红。
+    /// 非零退码但有结果 → 照给结果并说明可能不全（不是错误）；非零退码且零结果 → 才是错误。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_find_native_fd_nonzero_exit_with_results_is_not_error() {
@@ -612,11 +574,7 @@ mod tests {
 
     // ── ③ F1：上限判定看 **`stdout` 长度**，不看 `stop == Cap` ─────────────
 
-    /// 假 fd「吐 >1 MiB 路径后**自然退出**」→ `stop == Eof` 而 stdout 已被截到 `BYTE_CAP`；
-    /// byte_cap notice **仍必须报出**。
-    ///
-    /// 变异：把 `find.rs` 的 `bounded.stdout.len() >= BYTE_CAP` 改成 `bounded.stop == Stop::Cap`
-    /// → notice 消失 → 本用例变红。
+    /// 自然退出但 stdout 已截到 `BYTE_CAP` 时 byte_cap notice 仍必须报出（判据看长度，不看 `Stop`）。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_find_byte_cap_notice_fires_even_when_stop_is_eof() {
@@ -658,10 +616,7 @@ mod tests {
 
     // ── ④ 被我们自己杀掉时不得说「无命中」 ────────────────────────────────
 
-    /// `stop != Eof` 且零输出 → 收场原因是「被中止」，**不得**拼出
-    /// `No files found matching pattern`（搜索根本没跑完，那是误导）。
-    ///
-    /// 变异：去掉 `content.is_empty() && !killed_by_us` 里的 `!killed_by_us` → 本用例变红。
+    /// `stop != Eof` 且零输出 → 不得拼出 `No files found matching pattern`（搜索没跑完，那是误导）。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_find_aborted_run_does_not_claim_no_files_found() {

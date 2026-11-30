@@ -55,8 +55,7 @@ mod tests {
         );
     }
 
-    // 自由函数**总是**走慢路径（死锁修复）：不再先试同步快路径。
-    // 旧实现「稳态走快路径」会在信道满时把终局事件缓冲进 sink 而无人冲刷 → 死锁。
+    // 自由函数**总是**走慢路径：先试快路径会在信道满时把终局事件缓冲进 sink 而无人冲刷 → 死锁。
     #[tokio::test]
     async fn test_free_emit_always_goes_slow_path() {
         let mut sink = FailingSink::always_ok();
@@ -68,8 +67,7 @@ mod tests {
         assert_eq!(sink.emitted().len(), 1);
     }
 
-    // 自由函数经慢路径投递，且不依赖快路径是否成功
-    // （FailingSink::new(0) 的快路径必失败，但自由函数根本不调用它）。
+    // 自由函数经慢路径投递，且不依赖快路径是否成功。
     #[tokio::test]
     async fn test_free_emit_delivers_via_slow_path() {
         let mut sink = FailingSink::new(0);
@@ -137,8 +135,7 @@ mod tests {
         assert_eq!(event, back);
     }
 
-    // 压缩事件：加法式新增，序列化 / 反序列化roundtrip 必须稳定
-    // （`--json` 模式逐行打印 `Envelope`，字段名即对外契约）。
+    // 压缩事件：序列化 / 反序列化roundtrip 必须稳定（`--json` 逐行打印 `Envelope`，字段名即对外契约）。
     #[test]
     fn test_agent_event_compaction_serde_roundtrip() {
         let compacted = AgentEvent::ContextCompacted {
@@ -163,8 +160,7 @@ mod tests {
         assert_eq!(failed, back);
     }
 
-    // 两个压缩变体都是**非终局**事件 —— 消费循环（`-p` / `--json`）的退出条件
-    // 只认 `RunFinished` / `RunFailed`，故压缩事件必须能落到兜底分支、不产生输出。
+    // 两个压缩变体都是**非终局**事件 —— 消费循环只认 `RunFinished` / `RunFailed`。
     #[test]
     fn test_compaction_events_destructure_as_non_terminal() {
         let compacted = AgentEvent::ContextCompacted {
@@ -196,8 +192,7 @@ mod tests {
         );
     }
 
-    // 截断事件：加法式新增，序列化 / 反序列化 roundtrip 必须稳定
-    // （`--json` 模式逐行打印 `Envelope`，字段名即对外契约）。
+    // 截断事件：序列化 / 反序列化 roundtrip 必须稳定（`--json` 逐行打印 `Envelope`，字段名即对外契约）。
     #[test]
     fn test_agent_event_truncated_serde_roundtrip() {
         let truncated = AgentEvent::ResponseTruncated {
@@ -220,8 +215,7 @@ mod tests {
         assert_eq!(text_only, back);
     }
 
-    // `ResponseTruncated` 是**非终局**事件 —— 消费循环（`-p` / `--json`）的退出条件
-    // 只认 `RunFinished` / `RunFailed`，故截断事件必须能落到兜底分支、不产生输出。
+    // `ResponseTruncated` 是**非终局**事件 —— 消费循环只认 `RunFinished` / `RunFailed`。
     #[test]
     fn test_truncated_event_destructures_as_non_terminal() {
         let truncated = AgentEvent::ResponseTruncated {
@@ -235,8 +229,7 @@ mod tests {
         }
     }
 
-    // 轮开始事件：加法式新增，序列化 / 反序列化 roundtrip 必须稳定
-    // （`--json` 模式逐行打印 `Envelope`，字段名即对外契约）。
+    // 轮开始事件：序列化 / 反序列化 roundtrip 必须稳定（`--json` 逐行打印 `Envelope`，字段名即对外契约）。
     #[test]
     fn test_agent_event_round_started_serde_roundtrip() {
         let started = AgentEvent::RoundStarted { round: 7 };
@@ -246,8 +239,7 @@ mod tests {
         assert_eq!(started, back);
     }
 
-    // `RoundStarted` 是**非终局**事件 —— 消费循环（`-p` / `--json`）的退出条件只认
-    // `RunFinished` / `RunFailed`，故本事件必须能落到兜底分支、不产生输出。
+    // `RoundStarted` 是**非终局**事件 —— 消费循环只认 `RunFinished` / `RunFailed`。
     #[test]
     fn test_round_started_event_destructures_as_non_terminal() {
         let started = AgentEvent::RoundStarted { round: 3 };

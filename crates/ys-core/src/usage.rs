@@ -2,34 +2,21 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Usage {
-    /// provider 回报的 prompt **总量**（含缓存命中部分）。
-    ///
-    /// 与 provider 是否上报缓存明细**无关** —— 这是唯一能跨 provider 比较的量。
-    /// 缓存命中率的分母**不得**用它，用 [`Self::cache_split`]。
+    /// provider 回报的 prompt **总量**（含缓存命中部分）；跨 provider 可比的只有它，命中率分母用 [`Self::cache_split`]。
     pub input_tokens: u32,
     pub output_tokens: u32,
-    /// 命中缓存的 prompt token 数；`None` = **provider 未上报**（≠ 0 命中）。
-    ///
-    /// `#[serde(default)]` 让老会话 JSONL / 不返回该字段的 provider 一律按 `None`，
-    /// 不使反序列化失败。
+    /// 命中缓存的 prompt token 数；`None` = **provider 未上报**（≠ 0 命中），老会话 / 不报该字段的 provider 都按 `None` 读回。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_hit_tokens: Option<u32>,
-    /// **恒 `None`**：`miss = input_tokens - hit` 可推导，不再落地。
-    /// 保留字段仅为老 JSONL 能反序列化。
+    /// **恒 `None`**：`miss = input_tokens - hit` 可推导，保留字段仅为老 JSONL 能反序列化。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_miss_tokens: Option<u32>,
-    /// 推理 token 数（provider 若上报）。
-    ///
-    /// `None` = provider 未上报；`Some(0)` = 上报了真 0。两者语义不同，不能合并。
-    /// 未上报时**不序列化该键**：`RunFinished.usage` 的既有 JSON 形态逐字节不变。
+    /// 推理 token 数；`None` = 未上报与 `Some(0)` = 真 0 语义不同不可合并，且未上报时不写出该键。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u32>,
 }
 
-/// 所有 `Option` 桶共用的加法规则：两侧都上报才相加，否则继承已上报的那一侧。
-///
-/// **不得**把 `Some(0)`（真 0）折叠成 `None`（未上报）—— 若恒为 `None`，
-/// 多轮累加后已上报的值会被吞掉；若把真 0 当成缺席，`Some(0) + None` 会退化成 `None`。
+/// 加法规则：两侧都上报才相加，否则继承已上报侧；**不得**把 `Some(0)`（真 0）折叠成 `None`（未上报）。
 #[inline]
 fn add_opt(a: Option<u32>, b: Option<u32>) -> Option<u32> {
     match (a, b) {
@@ -40,19 +27,7 @@ fn add_opt(a: Option<u32>, b: Option<u32>) -> Option<u32> {
 }
 
 impl Usage {
-    /// `(hit, miss)`；`None` = 本对象**不自带**缓存读数。
-    ///
-    /// `miss = input_tokens.saturating_sub(hit)` —— 单轮可推导，故不存储。
-    ///
-    /// # 聚合前提（承重，误用会让命中率静默偏低）
-    ///
-    /// 只有在「缓存读数缺席时 `input_tokens` 也为 0」时，`input − hit` 才能在
-    /// **多轮累加**后仍等于真实 `miss`。若某个 provider 回了 prompt 却不回缓存明细，
-    /// 那些轮的整个 `input` 会被算成未命中 ⇒ 命中率偏低。
-    ///
-    /// 因此：**永远不要在聚合后的 `Usage` 上调本函数**。
-    /// 聚合必须**逐轮调用本函数**、把 `(hit, miss)` 累加进专用计数器。
-    /// 原因：`input_tokens` 无条件相加，而 `hit` 缺席时不参与相加 —— 两者不对称。
+    /// `(hit, miss)`，`miss = input − hit`；**永远不要在聚合后的 `Usage` 上调本函数**（`hit` 缺席不参与相加，二者不对称）。
     #[inline]
     pub fn cache_split(&self) -> Option<(u32, u32)> {
         self.prompt_cache_hit_tokens
@@ -97,12 +72,6 @@ mod tests {
     }
 
     /// `Add` 的各组合，含 `Some(0)`（真 0）与 `None`（未上报）的边界。
-    ///
-    /// 变异说明：
-    /// - 把 `reasoning_tokens` 的组合改成恒 `None` ⇒ 第二至五条断言变红。
-    /// - 把 `(a, None) => a` 改成「`a == Some(0)` 时退回 `None`」⇒ 第四条断言变红
-    ///   （`Some(0) + None` 不得被折叠成 `None`）。
-    /// - 把 `(None, b) => b` 同法改 ⇒ 第五条断言变红（`None + Some(0)` 同理）。
     #[test]
     fn reasoning_tokens_add() {
         let with = |reasoning_tokens| Usage {
@@ -150,9 +119,6 @@ mod tests {
     }
 
     /// `None` 序列化后不含该键；`Some(0)` 含该键且 roundtrip 仍为 `Some(0)`。
-    ///
-    /// 变异说明：去掉 `skip_serializing_if = "Option::is_none"` ⇒ 第一条断言变红；
-    /// 把字段改成裸 `u32` ⇒ 第一条断言同样变红（任何 usage 都会多出键）。
     #[test]
     fn reasoning_tokens_serialization_distinguishes_none_from_zero() {
         let none: serde_json::Value =
@@ -177,9 +143,6 @@ mod tests {
     }
 
     /// 未上报缓存 ⇒ 没有读数（**不是** `(0, input)`）。
-    ///
-    /// 变异：把 `cache_split` 改成 `unwrap_or(0)` 后恒返回 `Some` ⇒ 本用例变红，
-    /// 上层会把「测不到」渲染成「0% 命中」。
     #[test]
     fn cache_split_returns_none_without_reading() {
         let usage = Usage {
@@ -192,8 +155,6 @@ mod tests {
     }
 
     /// `miss` 由 `input − hit` 推导。
-    ///
-    /// 变异：把 `miss` 硬写成 0 ⇒ 本用例变红（命中率会永远 100%）。
     #[test]
     fn cache_split_derives_miss() {
         let usage = Usage {
@@ -216,12 +177,7 @@ mod tests {
         assert_eq!(usage.cache_split(), Some((20, 0)));
     }
 
-    /// 正常 provider 读数下 `hit + miss == input_tokens`（`miss` 由减法定义）。
-    ///
-    /// 这是 B 口径的可检不变量：`input_tokens` 是 provider 报的 prompt 总量，
-    /// `hit` 是它的一部分。**但它在 provider 异常时报废** ——
-    /// 见 `cache_split_saturates`：`hit > input` 时 `miss` 被钳到 0，
-    /// 于是 `hit + miss > input`。故本不变量用于**发现异常**，不是**保证成立**。
+    /// 正常 provider 读数下 `hit + miss == input_tokens`；provider 异常时本不变量报废，故它用于**发现异常**而非保证成立。
     #[test]
     fn cache_split_conserves_input_when_provider_is_sane() {
         let usage = Usage {

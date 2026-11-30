@@ -73,7 +73,6 @@ mod tests {
         assert!(matches!(err, ModelError::Provider(_)));
     }
 
-    // `FinishReason` 的 `Default` 正是为了保住 `#[serde(default)]` 的语义：
     // 缺字段 = 未识别，**不得**被当成 `Stop`（那不是「正常收尾」的证据）。
     #[test]
     fn test_finish_reason_default_is_other() {
@@ -177,18 +176,7 @@ mod tests {
         assert_eq!(back.finish_reason, FinishReason::default());
     }
 
-    /// N10：`boundary` 是进程内取消通道，不是数据字段。
-    ///
-    /// N11：`clone` 后 `boundary` 仍是**同一份** `Arc`（`Arc::ptr_eq`）。
-    ///
-    /// 共享语义是取消能生效的前提：loop 侧与 model 侧必须看到**同一个**
-    /// abort 状态；clone 若产生独立副本，模型侧就永远看不到 abort。
-    ///
-    /// `boundary` 不进线格式的守护在**类型层**而非运行期断言：`ModelRequest`
-    /// 不派生 `Serialize`（线格式在适配器的 `ChatCompletionRequest`），故
-    /// 「把 boundary 序列化出去」不可表达。若有人给 `ModelRequest` 加回
-    /// `Serialize`，`Arc<dyn BoundarySource>` 无 `Serialize` 会让编译失败 ——
-    /// 那正是需要重新审视「请求体是否已变成线格式契约」的时刻。
+    /// `boundary` 是进程内取消通道非数据字段：clone 后仍须指向同一份 `Arc`，否则模型侧看不到 abort。
     #[test]
     fn model_request_clone_keeps_same_boundary_arc() {
         let boundary: Arc<dyn ys_protocol::BoundarySource> =
@@ -207,8 +195,6 @@ mod tests {
         );
     }
 
-    /// 重试循环每轮都 `request.clone()`：`messages` 必须是共享 `Arc`，不能每次深拷贝。
-    ///
     /// 变异：把 `messages` 改回 `Vec<Message>` ⇒ 本用例变红。
     #[test]
     fn model_request_clone_shares_messages_arc() {
@@ -227,8 +213,6 @@ mod tests {
         );
     }
 
-    /// `tools` 同理：它是每轮请求的固定开销，clone 不得重拷整个 schema 表。
-    ///
     /// 变异：把 `tools` 改回 `Vec<ToolSpec>` ⇒ 本用例变红。
     #[test]
     fn model_request_clone_shares_tools_arc() {

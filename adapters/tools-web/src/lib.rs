@@ -74,29 +74,19 @@ pub use crate::search::{
 pub use crate::store::{SweepStats, fetched_file_name, sweep, write_fetched};
 pub use reqwest::Url;
 
-/// SearXNG 实例地址（须开 `json` 格式；自建实例常在 `http://127.0.0.1:8888`）。
-///
-/// ⚠️ SSRF 校验**只作用于模型给的 URL，绝不作用于这里** —— 自建 SearXNG 就在回环上。
+/// SearXNG 实例地址（须开 `json` 格式）；SSRF 校验只作用于模型给的 URL，绝不作用于这里。
 pub const ENV_SEARXNG_URL: &str = "YUSHAN_SEARCH_SEARXNG_URL";
 /// Tavily API key。
 pub const ENV_TAVILY_KEY: &str = "YUSHAN_SEARCH_TAVILY_KEY";
-/// Tavily 的**生态通用** API key 环境变量名（官方 SDK 与多数 Tavily 工具用它）。
-///
-/// 作为 [`ENV_TAVILY_KEY`] 的**回退**读取：已为别的 Tavily 工具配过 key 的用户
-/// 不必再复制一份到本项目命名空间。两者都设时 [`ENV_TAVILY_KEY`] 优先。
+/// Tavily 的生态通用 key 名，作为 [`ENV_TAVILY_KEY`] 的回退（两者都设时后者优先）。
 pub const ENV_TAVILY_KEY_ALIAS: &str = "TAVILY_API_KEY";
 /// Bocha（博查）API key。
 pub const ENV_BOCHA_KEY: &str = "YUSHAN_SEARCH_BOCHA_KEY";
-/// Firecrawl API key —— **必需**（官方 API 文档要求 `Authorization: Bearer`，无 key 回 401
-/// 「The API key was not provided」）。**修订（2026-09-18）**：初稿把它当作 keyless
-/// （据一篇第三方对比文），后果见 `backends::Row::keyless` 的修订记录与 ADR-0016。
+/// Firecrawl API key —— 必需（官方文档要求 `Authorization: Bearer`，无 key 回 401）。
 pub const ENV_FIRECRAWL_KEY: &str = "YUSHAN_SEARCH_FIRECRAWL_KEY";
 /// DeepSeek Search API key。
 pub const ENV_DEEPSEEK_KEY: &str = "YUSHAN_SEARCH_DEEPSEEK_KEY";
-/// DeepSeek 的**生态通用** API key 环境变量名。
-///
-/// 作为 [`ENV_DEEPSEEK_KEY`] 的**回退**读取：已为别的 DeepSeek 工具配过 key 的用户
-/// 不必再复制一份到本项目命名空间。两者都设时 [`ENV_DEEPSEEK_KEY`] 优先。
+/// DeepSeek 的生态通用 key 名，作为 [`ENV_DEEPSEEK_KEY`] 的回退（两者都设时后者优先）。
 pub const ENV_DEEPSEEK_KEY_ALIAS: &str = "DEEPSEEK_API_KEY";
 /// 抓取结果落盘目录的**显式覆盖**（测试靠它隔离）。
 pub const ENV_FETCHED_DIR: &str = "YUSHAN_FETCHED_DIR";
@@ -111,9 +101,7 @@ pub enum Kind {
     Firecrawl,
 }
 
-/// 启动期由常量表解析、**冻结**的后端 —— 「链确定」的载体。
-///
-/// 未配 key 的行在**构造期**就被剔除：调用期不再有「这个后端能不能用」的分支。
+/// 启动期由常量表解析、冻结的后端：未配 key 的行在构造期即剔除。
 #[derive(Debug, Clone)]
 pub struct Backend {
     pub kind: Kind,
@@ -121,33 +109,21 @@ pub struct Backend {
     pub key: Option<String>,
 }
 
-/// 落盘目录的**档位**。
-///
-/// 带档位而非裸 `PathBuf`，是为了让「清理只对 [`Primary`] 生效」成为
-/// **类型上的保证**（[`FetchedDir::is_cleanable`]），而不是一句约定 ——
-/// 用户显式指定的目录**只写不删**。
-///
-/// [`Primary`]: FetchedDir::Primary
+/// 落盘目录的档位；带档位而非裸 `PathBuf`，是为让「清理只对 `Primary` 生效」成为类型上的保证。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchedDir {
     /// 档 1：`$YUSHAN_FETCHED_DIR` —— 用户显式指定。**只写不删**。
     Override(PathBuf),
-    /// 档 2：`<HOME>/.yushan/fetched` —— 主目录。稳定、跨会话可 grep、重启仍在。
-    /// **清理只对这一档生效**。相对路径的**任何**档位都不是合法取值。
+    /// 档 2：`<HOME>/.yushan/fetched` —— 主目录，清理只对这一档生效。
     Primary(PathBuf),
     /// 档 3：`<temp_dir>/yushan-fetched-<pid>` —— 绝对、总是可写；可能被 OS 清、不跨重启。
     Temp(PathBuf),
-    /// 档 4：都不行 → **不落盘**（只返回头部 + 明确 notice）。
-    ///
-    /// 这是**诚实的降级**，不是「内存文件」：内存里的"文件"没有消费者
-    /// （`read`/`grep` 够不着）。
+    /// 档 4：都不行 → 不落盘（只返回头部 + 明确 notice），不假装有内存文件。
     None,
 }
 
 impl FetchedDir {
-    /// 落盘路径；[`FetchedDir::None`] 档返回 `None`。
-    ///
-    /// 返回的路径**保证是绝对路径**（`resolve_fetched_dir` 已挡掉相对取值）。
+    /// 落盘路径（保证绝对路径）；[`FetchedDir::None`] 档返回 `None`。
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::Override(p) | Self::Primary(p) | Self::Temp(p) => Some(p),
@@ -161,14 +137,7 @@ impl FetchedDir {
     }
 }
 
-/// web 工具的全部配置 —— **一个可注入的值**（不是 `static`）。
-///
-/// 字段私有：路径解析与后端表的**规则**留在这里，调用方只拿构造器与访问器。
-///
-/// `Clone` 是**给装配用的**：`build_tools` 只有一个 `WebConfig`，而
-/// [`WebSearchTool`] 与 [`WebFetchTool`] 各持一份（`Client` 内部是 `Arc`，克隆
-/// 只复制指针 —— 连接池与 UA 策略仍是同一份）。不这么做，装配点就得把配置按
-/// 工具恰好需要的字段拆开，于是「配置是一个值」这条在接缝处就散了。
+/// web 工具的全部配置 —— 一个可注入的值（不是 `static`）；`Clone` 给装配用，`Client` 内部是 `Arc`。
 #[derive(Debug, Clone)]
 pub struct WebConfig {
     /// `None` = HTTP 栈不可用。工具**照常注册**，调用期明确报错。
@@ -177,23 +146,16 @@ pub struct WebConfig {
     backends: Vec<Backend>,
     /// 解析结果带**档位**，不是裸 `PathBuf`（见 [`FetchedDir`]）。
     fetched: FetchedDir,
-    /// 落盘目录解析时的**降级说明**（如 `Override` 档不可用）。
-    ///
-    /// 存构造期的真相而非在 [`WebConfig::degraded_hint`] 里重读 env：
-    /// 提示必须描述「当时发生了什么」，不能随调用时的 env 变化。
+    /// 落盘目录解析时的降级说明；存构造期的真相，不能随调用时的 env 变化。
     fetched_note: Option<String>,
 }
 
 impl WebConfig {
-    /// 生产路径：读 env 表 + 解析落盘目录一次，之后**冻结**。
-    ///
-    /// **无副作用到"清理"为止** —— 启动期只创建目录，**绝不删除任何东西**
-    /// （清理由 `main` 在装配序列里显式调，且只对 [`FetchedDir::Primary`] 生效）。
+    /// 生产路径：读 env 表 + 解析落盘目录一次，之后冻结；启动期只创建目录，绝不删除任何东西。
     pub fn from_env() -> Self {
         let (fetched, fetched_note) = resolve_fetched_dir();
         Self {
-            // `Err`（TLS 后端初始化失败等）→ `offline()` 同款的降级：工具照常注册，
-            // 调用期明确报错。**不在启动期 panic**（见 `net::build_client` 文档）。
+            // `Err`（TLS 初始化失败等）→ `offline()` 同款的降级，不在启动期 panic。
             client: build_client().ok(),
             // 由 `const TABLE` + env key 解析一次，此后**冻结**（未配 key 的行已被剔除）。
             backends: resolve_backends(|key| std::env::var(key).ok()),
@@ -202,10 +164,7 @@ impl WebConfig {
         }
     }
 
-    /// 测试注入：用调用方提供的 `Client`。
-    ///
-    /// 便于注入 `.no_proxy()` / 自定义超时（如测试里直连回环假服务器），
-    /// 从而不必改进程级 env —— 避免同一测试二进制内并行执行时相互污染。
+    /// 测试注入：用调用方提供的 `Client`（如 `.no_proxy()` 直连回环），不必改进程级 env。
     pub fn with_client(client: Client, fetched: FetchedDir) -> Self {
         Self {
             client: Some(client),
@@ -215,22 +174,13 @@ impl WebConfig {
         }
     }
 
-    /// 链注入：**[`with_client`] / [`offline`] 的链为空**（它们刻意不读 env），
-    /// 而「链怎么驱动」的测试（降级 / 空结果停 / 预算切片）需要一条**受控的**链。
-    ///
-    /// 存在的理由与 `with_client` 同源：不该为了造一条链去改进程 env（那是数据竞争）。
-    ///
-    /// [`with_client`]: WebConfig::with_client
-    /// [`offline`]: WebConfig::offline
+    /// 链注入：`with_client` / `offline` 的链刻意为空，驱动链的测试需要受控的链；同样不该改进程 env。
     pub fn with_backends(mut self, backends: Vec<Backend>) -> Self {
         self.backends = backends;
         self
     }
 
-    /// HTTP 栈不可用（未编译进 / 初始化失败 / 显式禁网）。
-    ///
-    /// 工具**仍然注册**：按登录态增减工具会让模型看到**会变的工具面**，
-    /// 进而把"工具消失"误读成"我记错了"。降级改为**调用期**的明确错误结果。
+    /// HTTP 栈不可用：工具仍然注册（工具面会变会让模型误判），降级为调用期的明确错误结果。
     pub fn offline(fetched: FetchedDir) -> Self {
         Self {
             client: None,
@@ -255,10 +205,7 @@ impl WebConfig {
         &self.fetched
     }
 
-    /// 降级说明 —— **只产文案，绝不 print**。
-    ///
-    /// 多条问题以 `\n` 连接；一切正常返回 `None`。调用方（app 层）决定去处：
-    /// 启动期去 stderr，或（有 TUI 时）包成一行提示。
+    /// 降级说明 —— 只产文案，绝不 print；多条以 `\n` 连接，正常返回 `None`。
     pub fn degraded_hint(&self) -> Option<String> {
         let mut issues: Vec<String> = Vec::new();
 
@@ -288,22 +235,7 @@ impl WebConfig {
     }
 }
 
-/// 解析落盘目录：**尝试创建，失败则降级**（纯路径拼接会静默拿到一个写不进去的目录）。
-///
-/// ```text
-/// 1. $YUSHAN_FETCHED_DIR                          → Override
-/// 2. <HOME>/.yushan/fetched                       → Primary
-/// 3. std::env::temp_dir()/yushan-fetched-<pid>    → Temp
-/// 4. 都不行                                        → None
-/// ```
-///
-/// 返回 `(档位, 降级说明)` —— 第二项只在**用户显式配置被放弃**（相对路径 / 建不出来）
-/// 或**四档全败**时非空，且会被 [`WebConfig::degraded_hint`] 原样带出（**不静默丢配置**）。
-/// 两者**同时**成立时按 `\n` **拼接**（两条都保留，绝不互相覆盖 —— 见末尾的全败分支）。
-///
-/// **硬规则：任何一档返回的路径都是绝对路径。** 相对路径会解析到 **CWD**，
-/// 而 coding agent 的 CWD 就是**用户仓库** —— 且 `.gitignore` 里有 `tmp/`，
-/// 这种污染连 `git status` 都看不见，比看得见的污染更危险。
+/// 解析落盘目录：依次尝试 `$YUSHAN_FETCHED_DIR` → `<HOME>/.yushan/fetched` → `temp_dir()/yushan-fetched-<pid>` → 不落盘，**尝试创建、失败则降级**；返回的路径恒为绝对路径（相对路径会污染用户仓库）。
 pub fn resolve_fetched_dir() -> (FetchedDir, Option<String>) {
     let mut note: Option<String> = None;
 
@@ -319,8 +251,7 @@ pub fn resolve_fetched_dir() -> (FetchedDir, Option<String>) {
         } else if create_dir_all(&path) {
             return (FetchedDir::Override(path), None);
         } else {
-            // `HOME` 存在但只读是真实的（容器、只读挂载）；用户显式设了却建不出来，
-            // 必须**说出来**而不是静默换目录。
+            // `HOME` 存在但只读是真实的（容器、只读挂载）；用户显式设了却建不出来必须说出来。
             note = Some(format!(
                 "{ENV_FETCHED_DIR}={} 不可用（无法创建目录）—— 已降级到主目录",
                 path.display()
@@ -339,10 +270,7 @@ pub fn resolve_fetched_dir() -> (FetchedDir, Option<String>) {
         return (FetchedDir::Temp(path), note);
     }
 
-    // 四档全败。**既有的 note 与「无可用落盘目录」两条都要留下**：
-    // 早先用 `note.unwrap_or_else(…)` 会在 note 存在时把后者整个丢掉，于是提示
-    // 只报 Override 那条 —— 而它的文案（「…已忽略 → 改用主目录」/「…已降级到
-    // 主目录」）在此时**是假的**（根本没有主目录可用）。不静默、不说假话。
+    // 四档全败：既有的 note 与「无可用落盘目录」两条都要留，后者不能被前者吞掉。
     let no_dir = "无可用落盘目录（主目录与临时目录均不可写）—— 抓取结果不会落盘";
     let note = match note {
         Some(note) => format!("{note}\n{no_dir}"),
@@ -362,10 +290,7 @@ fn home_fetched_dir() -> Option<PathBuf> {
     Some(home.join(".yushan").join("fetched"))
 }
 
-/// 次档：`<temp_dir>/yushan-fetched-<pid>`。
-///
-/// 用 `std::env::temp_dir()` 而非硬编码 `/tmp`：macOS 下它是 per-user 的
-/// `/var/folders/…/T`；Linux 下是共享 `/tmp` → 目录名带 `<pid>` 使其不可预测。
+/// 次档：`<temp_dir>/yushan-fetched-<pid>`；用 `std::env::temp_dir()` 而非硬编码 `/tmp`，目录名带 pid 使其不可预测。
 fn temp_fetched_dir() -> Option<PathBuf> {
     let base = std::env::temp_dir();
     // `TMPDIR` 被设成相对路径时 `temp_dir()` 会**原样返回**它 —— 同样缺一不可。
@@ -387,11 +312,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, MutexGuard};
 
-    // ---------- 本文件自带的小设施 ----------
-    //
-    // 本 crate 跨 crate 用不了 `apps/coding-agent` 的 `test_env`（`pub(crate)` +
-    // bin crate），但进程级 env 改写与并行测试的 `getenv` 是**数据竞争**，
-    // 必须串行化 —— 故照 `logging.rs::temp_dir` 的先例在本文件自带一份最小设施。
+    // ---------- 本文件自带的小设施：进程级 env 改写与并行测试的 getenv 是数据竞争，必须串行化 ----------
 
     /// 全局串行锁：**每个**测试都先拿到它，env 的读写才不交叉。
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -401,10 +322,7 @@ mod tests {
         ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// RAII：析构时把捕获的变量**恢复**（含「本来就不存在」的情形）。
-    ///
-    /// ⚠️ 必须**先于** `env_lock` 的 guard 析构（局部变量按声明逆序析构：
-    /// `let _lock = …; let _env = …;` → `_env` 先落），恢复时仍持锁。
+    /// RAII：析构时恢复捕获的变量（含本来不存在的）；声明在 `env_lock` guard 之后才能先于它析构、恢复时仍持锁。
     struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
 
     impl EnvRestore {
@@ -430,9 +348,7 @@ mod tests {
     /// 本模块会读写的全部 env 键（恢复集合；`USERPROFILE` 是 `HOME` 的后备）。
     const TEST_KEYS: &[&str] = &[ENV_FETCHED_DIR, "HOME", "TMPDIR", "USERPROFILE"];
 
-    /// 搜索后端的全部 env 键 —— `from_env` 经 `backends::resolve_backends` **真的会消费它们**，
-    /// 故凡是要断言链的**形状**的测试都必须先把这些键清掉（否则本机配了 key 就会变红），
-    /// 并用 `EnvRestore::capture(BACKEND_KEYS)` 把清掉的动作在同一测试内**复原**。
+    /// 搜索后端的全部 env 键：要断言链形状的测试必须先用 `EnvRestore` 清掉并复原。
     const BACKEND_KEYS: &[&str] = &[
         ENV_SEARXNG_URL,
         ENV_DEEPSEEK_KEY,
@@ -453,8 +369,7 @@ mod tests {
         }
     }
 
-    /// 测试目录名含**进程内原子序号 + `process::id()`**：并行测试不得撞名
-    /// （macOS 的 `SystemTime::as_nanos()` 只到微秒，撞名会互删）。
+    /// 测试目录名含进程内原子序号 + `process::id()`，并行测试不得撞名。
     fn test_dir(name: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -467,8 +382,7 @@ mod tests {
         dir
     }
 
-    /// 一次性设好解析所依赖的三个键。`home: None` = 无 HOME（`USERPROFILE` 一并删，
-    /// 免得它作为后备被捡起来）。
+    /// 一次性设好解析所依赖的三个键；`home: None` = 无 HOME（`USERPROFILE` 一并删）。
     fn set_env(dir: Option<&Path>, home: Option<&str>, tmpdir: Option<&str>) {
         // SAFETY: 调用方持有 `ENV_LOCK`。
         unsafe {
@@ -501,22 +415,7 @@ mod tests {
 
     // ---------- S9：WebConfig 的构造器与降级提示 ----------
 
-    /// **五个后端 env 全空**时 `from_env` 的链形状 —— **链为空**，且**有一句提示**。
-    ///
-    /// ⚠️ 这条断言**改过两次**，两次都是「文档/事实对不上」被抓出来的：
-    ///
-    /// 1. T3 写下的是「链必须为空」；
-    /// 2. T9 把它改成了「只剩 keyless 的 firecrawl」 —— 当时 `TABLE` 据一篇第三方对比文把
-    ///    Firecrawl 标成 `keyless: true`，于是 `from_env` 的链**永不为空**，
-    ///    `degraded_hint` 里那句「未配置任何搜索后端」在 `from_env` 路径上**不可达**；
-    /// 3. **修订（2026-09-18，T9 review P1）**：Firecrawl 官方 API 文档要求 `Authorization`
-    ///    （无 key 回 401），`keyless` 改回 `false`。零配置用户**不该**被推到一条
-    ///    **自己从没选过**的厂商的 401 上、且链上无后备 —— 故回到最初的语义：
-    ///    **链为空 ⇒ 必须有一句可执行的提示**。
-    ///
-    /// 提示文案由 `degraded_hint` 产出（本 crate 绝不 print），去处由 app 层决定。
-    ///
-    /// `from_env` 顺带钉住本切片唯一在用的 env 键 `ENV_FETCHED_DIR`。
+    /// 五个后端 env 全空 ⇒ 链为空且有一句可执行的提示。
     #[test]
     fn test_from_env_without_backend_env_yields_empty_chain_and_hint() {
         let _lock = env_lock();
@@ -563,8 +462,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `offline()`：HTTP 栈不可用 —— 工具仍注册，但提示里**同时**出现
-    /// 「client 缺失」与「后端为空」两条，**各自独立、不互相覆盖**。
+    /// `offline()` 下提示同时出现「client 缺失」与「后端为空」两条，各自独立、不互相覆盖。
     #[test]
     fn test_offline_hint_mentions_client_and_backends_independently() {
         let web = WebConfig::offline(FetchedDir::None);
@@ -664,8 +562,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 相对 `TMPDIR` 是**真实坑**：`temp_dir()` 会把它原样返回 → 必须被
-    /// `is_absolute()` 闸挡住，**绝不能在 CWD（= 仓库）里真建出目录**。
+    /// 相对 `TMPDIR` 是真实坑：`temp_dir()` 原样返回相对路径，必须被 `is_absolute()` 挡住、绝不在仓库里建目录。
     #[test]
     fn test_relative_tmpdir_is_rejected_and_creates_nothing() {
         let _lock = env_lock();
@@ -693,14 +590,7 @@ mod tests {
         );
     }
 
-    /// **四档全败**（T3 review 的假话 bug）：`$YUSHAN_FETCHED_DIR` 相对 **且**
-    /// `HOME=""` **且** `TMPDIR` 相对。
-    ///
-    /// 旧实现用 `note.unwrap_or_else(…)` —— note 存在时会把「无可用落盘目录」
-    /// 整条丢掉，于是提示只说 Override 那条（「…已忽略 → 改用主目录」），
-    /// 而主目录根本不存在：**报了假话**。两条信息必须**都在**。
-    ///
-    /// 变异：把末尾的 `match note` 改回 `note.unwrap_or_else(|| no_dir…)` → 本测试红。
+    /// 四档全败（`$YUSHAN_FETCHED_DIR` 相对 + `HOME=""` + `TMPDIR` 相对）：两条提示都必须保留。
     #[test]
     fn test_all_tiers_fail_keeps_both_override_note_and_no_dir_notice() {
         let _lock = env_lock();
@@ -729,8 +619,7 @@ mod tests {
         assert!(!Path::new(&rel_tmp).exists());
     }
 
-    /// `Override` 档**不可用**（绝对路径但建不出来，如父路径是普通文件）→
-    /// 降级到主档**并明说**（不静默丢配置）。
+    /// `Override` 档不可用（绝对路径但建不出来）→ 降级到主档并明说。
     #[test]
     fn test_unusable_override_degrades_to_primary_with_note() {
         let _lock = env_lock();
@@ -760,12 +649,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// 降级说明必须**原样带出**到 `degraded_hint` —— 否则「不静默丢配置」
-    /// 只停在解析层，用户根本看不到。
-    ///
-    /// 这条测试刻意造成**两条问题同时存在**（用户显式配的落盘目录被放弃 + 后端 env 全空）
-    /// 并断言**两条都在**：提示是**拼接**的，谁也不许覆盖谁（与
-    /// [`test_offline_hint_mentions_client_and_backends_independently`] 同一个不变量）。
+    /// 降级说明必须原样带出到 `degraded_hint`，两条问题同时存在时都不得被覆盖。
     #[test]
     fn test_degraded_hint_carries_fetched_note() {
         let _lock = env_lock();
@@ -774,8 +658,7 @@ mod tests {
         let home = test_dir("hint_note");
         let blocker = home.join("blocker");
         std::fs::write(&blocker, b"not a dir").unwrap();
-        // 清掉后端 env 后端链必为空 —— 这里要的是「不依赖本机配了什么 key」的确定性，
-        // 而不是「链非空」。
+        // 清掉后端 env 后链必为空 —— 这里要的是「不依赖本机配了什么 key」的确定性。
         clear_backend_keys();
 
         set_env(
@@ -801,8 +684,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// **不变式**：任何档位返回的路径都必须是**绝对**路径；无档可用时宁可不落盘，
-    /// 也绝不产出相对路径（相对路径会解析到 CWD，而 CWD 就是用户仓库）。
+    /// 不变式：任何档位返回的路径都必须是绝对路径；宁可无档可用，也绝不产出相对路径。
     #[test]
     fn test_every_resolved_tier_yields_an_absolute_path() {
         let _lock = env_lock();
@@ -862,13 +744,7 @@ mod tests {
         assert!(!FetchedDir::None.is_cleanable());
     }
 
-    /// **语义钉死（有意为之，不是漏判）**：`resolve_fetched_dir` 只判「**能创建**」，
-    /// **不探测可写性** —— 已存在但只读的目录会被判为可用并选中
-    /// （`create_dir_all` 对已存在目录返回 `Ok`，见 T3 review 问题 2）。
-    ///
-    /// 计划的字面要求就是「尝试创建，失败则降级」，设计也没要求探测可写性；
-    /// 真正写不进去会在 `store::write_fetched` 的**写**路径上明确报错。
-    /// 把它写成测试，免得以后与那条错误路径打架。
+    /// 刻意只判「能创建」不探测可写性：已存在但只读的目录会被选中，真正写不进去在 `store::write_fetched` 报错。
     #[cfg(unix)]
     #[test]
     fn test_existing_but_readonly_dir_counts_as_available() {

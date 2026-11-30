@@ -1,23 +1,4 @@
-//! transcript 的**视窗化布局** —— 逐条目记住折行结果，只渲染视窗覆盖的那些行。
-//!
-//! # 为什么
-//!
-//! 旧实现每帧把整段 transcript 拼成一份 `Text`（`build_text`），再交给 `Paragraph`
-//! 全量折行 + `line_count` 计数。**滚动一次也要重做一遍** —— 于是「上下翻页」的
-//! 成本是 *O(整段 transcript 的字节数)*：实测 2 MB 的会话单次滚动数学就要 ~23 ms，
-//! 一次按键走 3～4 遍 ⇒ 明显卡顿。
-//!
-//! 本模块把折行结果**按条目记住**：每个 transcript 条目的每个渲染行折成几个视觉行
-//! （`row_starts`）只算一次，之后只随**宽度**或**该条目内容**变化而重算。于是：
-//!
-//! - **滚动数学**（总行数、视窗定位）= 查表，O(1)；
-//! - **渲染** = 只取视窗覆盖的那些行折行 = O(视窗高度)。
-//!
-//! # 承重不变量
-//!
-//! 「整段折行 == 逐行折行之和」（N4）。本模块按行切片依赖它：单独折一行与它在整段里
-//! 折出来的行数相同，故按行切片后拼起来与整段折行等价。`draw.rs` 的等价性用例
-//! （视窗渲染与整段渲染逐行相同）就是它的守卫。
+//! transcript 的**视窗化布局** —— 逐条目记住折行结果，只渲染视窗覆盖的行；承重不变量是「整段折行 == 逐行折行之和」（`draw.rs` 的等价性用例守卫它）。
 
 use std::time::Instant;
 
@@ -34,11 +15,7 @@ struct EntryMemo {
     sig: u64,
     /// 已渲染内容的哈希 —— 节流窗口内内容没真变 ⇒ 复用旧的 `row_starts`。
     render_sig: u64,
-    /// 条目级版本号：折行真的重算（`render_sig` 变，或首次渲染）时从
-    /// [`TranscriptLayout::rev_alloc`] 分配。
-    ///
-    /// **产物没变就不换号** —— 「流式节流窗口内源变、产物没变」因此不会打红任何
-    /// 以它为键的缓存（见 [`TranscriptLayout::revision_range`]）。
+    /// 条目级版本号：折行真的重算时从 [`TranscriptLayout::rev_alloc`] 分配；**产物没变就不换号**。
     rev: u64,
     /// 该条目的渲染行（**不含**前置留白）。
     lines: Vec<Line<'static>>,
@@ -63,15 +40,7 @@ pub(crate) struct Window {
     pub skip_rows: usize,
 }
 
-/// 屏幕第 y 行（0 基，相对内区顶）的来源。
-///
-/// `line` 是**窗口内第几个 `Line`**（与 [`Window::lines`] 同序、同下标），不是全局行号；
-/// `off` 是该 `Line` 内部的第几个视觉行。两者合起来足以把那一行单独重渲染，不必再查
-/// 条目表。
-///
-/// 两个字段同为 `u32`：视觉行号由「该行的显示宽度 / wrap 宽度」决定，**没有窄上界** ——
-/// 单条 200 KB 的文本在 `width = 1` 下可折出 20 万视觉行。`off` 若窄化成 `u16` 会静默
-/// 截断，让字形缓存在长行上取到**另一行**的字形。
+/// 屏幕第 y 行（0 基，相对内区顶）的来源：`line` 是**窗口内第几个 `Line`**、`off` 是该 `Line` 内的第几个视觉行。两个字段同为 `u32`（窄化会让字形缓存在长行上取到**另一行**的字形）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RowRef {
     pub line: u32,
@@ -84,12 +53,7 @@ pub(crate) struct SyncResult {
     pub total_rows: usize,
     /// 宽度是否变了（变了 ⇒ 行号空间整个换掉，补偿不适用）。
     pub width_changed: bool,
-    /// 本次同步**真正重算了折行**的条目数（= `render_sig` 变了的条目数，含首次渲染）。
-    ///
-    /// 唯一用途：「流式拖选最多 10 次/秒」由此从推论变成可断言的机制 —— 拖选期该
-    /// 计数**不得**因选区而增加。
-    ///
-    /// 消费方是 `selection.rs` 的拖选限流断言，故非测试构建里暂时无人读它。
+    /// 本次同步**真正重算了折行**的条目数；唯一用途是让「流式拖选最多 10 次/秒」可断言（拖选期不得增加）。
     #[allow(dead_code)]
     pub recomputed_entries: usize,
 }
@@ -100,10 +64,7 @@ pub(crate) struct TranscriptLayout {
     width: u16,
     /// thinking 是否可见。变了 ⇒ 可见条目集合变了 ⇒ 全部记忆作废。
     thinking_visible: bool,
-    /// 上次同步用的色板。变了 ⇒ `EntryMemo.lines` 里的颜色已过期 ⇒ 全部记忆作废。
-    ///
-    /// 不参与 `EntryMemo.sig`（`entry_sig` 只哈希条目文本）：色板是**全局**状态，
-    /// 比一次值就够，不必让每个条目各自记一份。
+    /// 上次同步用的色板：变了 ⇒ `EntryMemo.lines` 里的颜色已过期 ⇒ 全部记忆作废（不参与 `EntryMemo.sig`）。
     theme: Palette,
     /// 逐条目记忆（与 transcript 等长；不可见条目为 `None`）。
     entries: Vec<Option<EntryMemo>>,
@@ -113,9 +74,7 @@ pub(crate) struct TranscriptLayout {
     starts: Vec<usize>,
     /// 总视觉行数。
     total_rows: usize,
-    /// **结构版本**：`reset()` / 宽度变 / `thinking_visible` 翻转 / 换主题时 `+1`。
-    ///
-    /// **不随条目内容变** —— 否则窗口外条目一更新就会连带全量重建视窗字形缓存。
+    /// **结构版本**：`reset()` / 宽度变 / `thinking_visible` 翻转 / 换主题时 `+1`；**不随条目内容变**。
     structural_rev: u64,
     /// 条目版本号**分配器**（单调递增，只增不减）。
     rev_alloc: u64,
@@ -138,11 +97,7 @@ impl Default for TranscriptLayout {
 }
 
 impl TranscriptLayout {
-    /// 清空全部记忆 —— 会话回放（transcript 整体替换）专用。
-    ///
-    /// **不动 `theme`**：主题是全局偏好（`/resume` 换会话时主题不变），而本函数只清
-    /// 「按条目记下的折行 / 渲染产物」。清空后 `entries` 为空 ⇒ 下一帧无论如何都会重建，
-    /// 届时 [`Self::sync`] 会按传入的色板自行更新这个字段。
+    /// 清空全部记忆 —— 会话回放（transcript 整体替换）专用；**不动 `theme`**（主题是全局偏好）。
     pub fn reset(&mut self) {
         self.entries.clear();
         self.gaps.clear();
@@ -152,22 +107,7 @@ impl TranscriptLayout {
         self.structural_rev += 1;
     }
 
-    /// 同步布局：把 transcript 折成视觉行，并记住每个条目的折行结果。
-    ///
-    /// **只重算变化了的条目** —— 条目签名（廉价）没变就直接复用记忆；签名变了才
-    /// 重新渲染并重算折行；若重渲染后的内容哈希与上次相同（流式节流窗口内
-    /// 「源变、产物没变」），连折行结果一起复用。
-    ///
-    /// `theme` 是**必填**参数（不给默认值）：记忆里存的是已上色的行，漏传就是
-    /// 「屏上还是旧配色」这种只在缓存命中时才现形的偶发 bug。
-    ///
-    /// `intro` 是**第 0 块**：开场 logo 与身份信息（见 [`crate::draw::intro_lines`]）。
-    /// 它属于对话内容（有行高、占滚动空间）：会话一开口就被顶出视窗，往上翻能翻回来。
-    /// 故它**恒在**（不随 transcript 是否为空而增删）—— 有它没它若会改变总行数，
-    /// 首条消息到达时 `max_scroll` 会跳动，正在往上翻的视窗就会移位。
-    ///
-    /// 参数多（8 个）：每一个都是**必填的运行期输入**，打包成 struct 只是把「漏传」
-    /// 从编译错推后到运行时（与 `theme` 不得给默认值同一个理由）。
+    /// 同步布局：把 transcript 折成视觉行并记住每个条目的折行结果，**只重算变化了的条目**；`theme` 必填（记忆里存的是已上色的行），`intro` 是**恒在**的第 0 块（有它没它改变总行数会让滚动视窗在首条消息到达时移位）。
     #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
@@ -182,12 +122,10 @@ impl TranscriptLayout {
         let width = width.max(1);
         let width_changed = width != self.width;
         let theme_changed = theme != self.theme;
-        // **无论是否进下面的分支都要更新**：否则同一主题连续调用会永远判「变了」，
-        // 每帧全量重算（性能灾难）。放在判据算出之后、其它 `self` 字段可变借用之前。
+        // **无论是否进下面的分支都要更新**：否则同一主题连续调用会永远判「变了」，每帧全量重算。
         self.theme = theme;
         if width_changed || thinking_visible != self.thinking_visible || theme_changed {
-            // 宽度变了 ⇒ 折行结果全变；thinking 可见性变了 ⇒ 可见条目集合变了；
-            // 换主题 ⇒ 已渲染行里的颜色过期。
+            // 宽度变 ⇒ 折行全变；thinking 可见性变 ⇒ 可见条目集合变；换主题 ⇒ 颜色过期。
             self.entries.clear();
             self.gaps.clear();
             self.starts.clear();
@@ -196,7 +134,6 @@ impl TranscriptLayout {
             // 行号空间整个换掉 ⇒ 结构版本 +1（不随条目内容变，只随结构变）。
             self.structural_rev += 1;
         }
-        // 条目数变化（追加 / 回放替换）。
         // 记忆槽位按**块数**对齐：第 0 块是引言，其后是 transcript 的每一条。
         self.entries.resize_with(transcript.len() + 1, || None);
 
@@ -205,11 +142,7 @@ impl TranscriptLayout {
 
         let mut recomputed_entries = 0usize;
 
-        // 第 0 块：引言。`intro` 已是渲染好的行（调用方按当前主题现算）
-        // ⇒ 无缓存、无滞后产物。它没有前置留白；首条消息的「不留白」由
-        // transcript 侧的 `has_visible` 从假起算保证，两处不冲突。
-        //
-        // 空引言（仅测试会这样构造）⇒ 不占行、不消耗版本号，总行数与「无引言」完全一致。
+        // 第 0 块：引言已渲染好、无缓存无滞后；空引言（仅测试）⇒ 不占行、不消耗版本号。
         if intro.is_empty() {
             self.entries[INTRO_SLOT] = None;
         } else {
@@ -302,23 +235,12 @@ impl TranscriptLayout {
         }
     }
 
-    /// 取视窗：从 `top_row` 起、覆盖 `height` 个视觉行的那些行。
-    ///
-    /// `skip_rows` 是**窗口首行内部**要跳过的视觉行数（首行被视窗上沿切开时非零）——
-    /// 交给 `Paragraph::scroll` 的纵向分量。
-    ///
-    /// 本函数是 [`Self::window_impl`] 的薄包装（不建 `RowRef`）—— 定位逻辑只有一份。
+    /// 取视窗：从 `top_row` 起、覆盖 `height` 个视觉行；`skip_rows` 是**窗口首行内部**要跳过的视觉行数（交给 `Paragraph::scroll` 的纵向分量）。
     pub fn window(&self, top_row: usize, height: usize) -> Window {
         self.window_impl(top_row, height, None)
     }
 
-    /// 与 [`Self::window`] **共用同一次遍历**，额外给出「屏幕第 y 行来自哪个 `Line` 的
-    /// 第几个视觉行」。
-    ///
-    /// `rows.len() == min(height, 从 `top_row` 起的剩余可见行数)`：宽字符与折行仍由
-    /// `Paragraph::line_count` 定（本模块不自己算折行）。
-    ///
-    /// 消费方是 `selection.rs` 的视窗字形缓存，故非测试构建里暂时无人调用。
+    /// 与 [`Self::window`] **共用同一次遍历**，额外给出「屏幕第 y 行来自哪个 `Line` 的第几个视觉行」。
     #[allow(dead_code)]
     pub(crate) fn window_with_rows(&self, top_row: usize, height: usize) -> (Window, Vec<RowRef>) {
         let mut rows = Vec::new();
@@ -346,8 +268,7 @@ impl TranscriptLayout {
         let mut idx = self.locate_entry(top);
         let mut rel = top - self.starts[idx];
         let mut remaining = height;
-        // 窗口首行是**内容行**还是**留白行**：留白行不折行（1 行 1 视觉行），
-        // 内容行可能被视窗上沿切开（`line_off` > 0 ⇒ 渲染时要跳过它的上半截）。
+        // 窗口首行是**内容行**还是**留白行**：留白行不折行（1 行 1 视觉行），内容行可能被视窗上沿切开。
         let mut first_is_content = false;
         let mut first_line_off = 0usize;
         while idx < self.entries.len() && remaining > 0 {
@@ -426,19 +347,7 @@ impl TranscriptLayout {
         Window { lines, skip_rows }
     }
 
-    /// 窗口覆盖条目的版本号 + 窗口顶的**条目内偏移**折叠成一个 `u64`（无分配）——
-    /// 视窗字形缓存的**窗口版本键**。
-    ///
-    /// **只看窗口覆盖的条目**（不遍历整个 `entries`）：窗口外条目更新不得打红缓存，
-    /// 否则「尾部增长、视窗原地不动」会退化成全量重建。
-    ///
-    /// **必含首条目内偏移**：`top_row` 相同不代表窗口内容相同。非贴底时内容在尾部增长
-    /// Δ 行，`app` 侧把 `scroll_offset` 也加 Δ —— `top_row` 数值不变；但若增长发生在
-    /// 窗口**上方**的条目里，`starts[]` 整体下移，同一个 `top_row` 指向的行内位置就往前
-    /// 退了若干视觉行，窗口内容已经换了一批。只折叠 `rev` 会漏掉这次变化，缓存于是拿
-    /// 旧字形配新内容。
-    ///
-    /// 消费方是 `selection.rs` 的视窗字形缓存，故非测试构建里暂时无人调用。
+    /// 窗口覆盖条目的版本号 + 窗口顶的**条目内偏移**折叠成一个 `u64`（无分配）—— 视窗字形缓存的**窗口版本键**；**必含首条目内偏移**（`top_row` 相同不代表内容相同）。
     #[allow(dead_code)]
     pub(crate) fn revision_range(&self, top_row: usize, height: usize) -> u64 {
         if self.total_rows == 0 || height == 0 || self.starts.is_empty() {
@@ -448,8 +357,7 @@ impl TranscriptLayout {
         // 窗口覆盖的全局行区间（半开）：`[top, end)`。
         let end = top.saturating_add(height).min(self.total_rows);
         let first = self.locate_entry(top);
-        // 最后一个块起始 < `end` 的条目 —— 与 `window_impl` 推进条目的依据同源
-        // （`starts[i]` 是第 i 个条目的块起始、`starts[i+1]` 是块结束）。
+        // 最后一个块起始 < `end` 的条目 —— 与 `window_impl` 推进条目的依据同源。
         let last = self
             .starts
             .partition_point(|&start| start < end)
@@ -465,24 +373,13 @@ impl TranscriptLayout {
         hash
     }
 
-    /// 结构版本号：`reset()` / 宽度变 / `thinking_visible` 翻转 / 换主题时 +1。
-    /// **不随条目内容变**。
+    /// 结构版本号：`reset()` / 宽度变 / `thinking_visible` 翻转 / 换主题时 +1；**不随条目内容变**。
     #[allow(dead_code)]
     pub(crate) fn structural_rev(&self) -> u64 {
         self.structural_rev
     }
 
-    /// 条目版本号分配器的当前值 —— 「内容代次」。
-    ///
-    /// **只在某条目的折行产物真的重算时 `+1`**（`sync` 里 `render_sig` 不等才分配新号）。
-    /// 因此它不动 ⇔ 没有任何条目重渲 ⇔ 字形缓存可以整份复用。
-    ///
-    /// 与 [`Self::revision_range`] 的分工：那个是**窗口局部**的键（判断「窗口内是否需要
-    /// 重建」），本函数是**全布局**的内容代次（判断「能否整份复用 + 只做位移」）。
-    /// 两者不可互替 —— `revision_range` 把首条目内偏移折进了哈希（滚动本身就会改它），
-    /// 故拿它判「纯滚动」永远不成立。
-    ///
-    /// 消费方是 `selection.rs` 的视窗字形缓存。
+    /// 条目版本号分配器的当前值 —— 「内容代次」：只在某条目折行产物真的重算时 `+1`（不动 ⇔ 字形缓存可整份复用）。
     pub(crate) fn rev_alloc(&self) -> u64 {
         self.rev_alloc
     }
@@ -515,18 +412,12 @@ impl TranscriptLayout {
 /// 引言在记忆表里的固定槽位（第 0 块）；transcript 的第 `i` 条占 `INTRO_SLOT + 1 + i`。
 const INTRO_SLOT: usize = 0;
 
-/// 引言的内容签名 —— 行文本与行数都变过才算变。
-///
-/// 宽度变化由 `sync` 的「宽度变 ⇒ 全部记忆作废」覆盖，不必进这里。
+/// 引言的内容签名 —— 行文本与行数都变过才算变（宽度变化由 `sync` 的全量作废覆盖）。
 fn intro_signature(intro: &[Line<'static>]) -> u64 {
     lines_hash(intro)
 }
 
-/// 把一份渲染产物写进记忆 —— 「产物没变 ⇒ 沿用旧版本号与折行」的**唯一**判定点
-/// （引言与 transcript 条目共用，避免两处各写一份而慢慢分叉）。
-///
-/// 返回 `(memo, 是否真的重算了折行)`：后者是 `recomputed_entries` 的口径 ——
-/// 产物没变（流式节流窗口内「源变、产物没变」）不算一次重算。
+/// 把一份渲染产物写进记忆 —— 「产物没变 ⇒ 沿用旧版本号与折行」的**唯一**判定点（引言与 transcript 条目共用）。
 fn remember(
     previous: Option<EntryMemo>,
     sig: u64,
@@ -551,13 +442,7 @@ fn remember(
         Some(previous) if reused => previous.row_starts,
         _ => line_row_starts(&lines, width),
     };
-    // **产物滞后时不得推进 `sig`**：`sig` 的语义是「这份产物对应的源状态」。
-    // 若在这里记下源的新哈希、而产物还是上一帧的短版本，下一帧 `sig` 相同
-    // ⇒ 命中并 `continue` ⇒ 那份完整产物永远没人来取，该条永久停在半句话上
-    // （用户实测的「半句话」缺陷）。写回旧源哈希 ⇒ 下一帧必然重算。
-    //
-    // 旧 memo 被 `take()` 走了，故这里用「源长度减一」以外没有可靠旧值 —— 用一个
-    // 不可能等于任何真实 sig 的哨兵即可：它只需保证**下一帧不命中**。
+    // **产物滞后时不得推进 `sig`**：记下源的新哈希而产物还是旧短版本，会让下一帧命中并 `continue` ⇒ 该条永久停在半句话上。
     let sig = if stale { STALE_SIG } else { sig };
     (
         EntryMemo {
@@ -586,9 +471,7 @@ impl EntryMemo {
     }
 }
 
-/// 渲染一个 transcript 条目的行（**不含**前置留白）。
-///
-/// assistant 走 md 缓存（[`RenderCache`]），其余变体是 O(1) 格式化。
+/// 渲染一个 transcript 条目的行（**不含**前置留白）；assistant 走 md 缓存（[`RenderCache`]）。
 fn render_entry(
     transcript: &[TranscriptLine],
     cache: &mut RenderCache,
@@ -619,11 +502,7 @@ struct RenderedEntry {
     stale: bool,
 }
 
-/// 条目内视觉行号 → [`RowRef::off`]。
-///
-/// **不得截断**：视觉行号没有窄上界（见 [`RowRef`]）。`usize` 超出 `u32` 需要单行折出
-/// 40 亿以上视觉行（宽 ≥ 1 ⇒ 单行 40 亿字节以上），`debug_assert` 钉住该前提；
-/// 发布构建取饱和值而非回绕 —— 回绕会让第 0 个视觉行与第 2³² 个撞车。
+/// 条目内视觉行号 → [`RowRef::off`]：**不得截断**（视觉行号没有窄上界），发布构建取饱和值而非回绕。
 fn row_off(off: usize) -> u32 {
     debug_assert!(
         u32::try_from(off).is_ok(),
@@ -632,9 +511,7 @@ fn row_off(off: usize) -> u32 {
     u32::try_from(off).unwrap_or(u32::MAX)
 }
 
-/// 逐行折行，返回每行的起始行号（`len = 行数 + 1`，末位 = 总行数）。
-///
-/// **逐行折行 == 整段折行**（N4 不变式）—— 视窗切片依赖它。
+/// 逐行折行，返回每行的起始行号（`len = 行数 + 1`）；**逐行折行 == 整段折行**，视窗切片依赖它。
 fn line_row_starts(lines: &[Line<'static>], width: u16) -> Vec<usize> {
     let mut starts = Vec::with_capacity(lines.len() + 1);
     let mut acc = 0usize;
@@ -650,11 +527,7 @@ fn line_row_starts(lines: &[Line<'static>], width: u16) -> Vec<usize> {
     starts
 }
 
-/// 条目内容签名（**廉价**）—— 变了才需要重渲染 / 重算折行。
-///
-/// 只看**长度**不看内容：内容变了但长度没变（极少见，且只在原地改写时发生）
-/// 会漏检 —— 那种情况下折行结果多半也不变，故代价只是「可能没跟上」，
-/// 不是「算错」。真要严谨可换成内容哈希，代价是每次同步都 O(全部字节)。
+/// 条目内容签名（**廉价**）—— 变了才需要重渲染；只看**长度**不看内容，原地等长改写会漏检。
 fn entry_sig(item: &TranscriptLine) -> u64 {
     let mut hash = FNV_OFFSET;
     match item {
@@ -704,14 +577,7 @@ fn lines_hash(lines: &[Line<'static>]) -> u64 {
     hash
 }
 
-/// 「本条目产物滞后于源」的哨兵 sig。
-///
-/// 产物来自流式节流窗口时写入它，使**下一帧必然不命中**并重新渲染。
-/// 代价是一次多余的重算；收益是该条目不会永久停在半句话上。
-///
-/// 不需要与真实 sig 无碰撞：任何真实 sig 撞上它只会导致**多算一次**，
-/// 不会导致错误命中（命中判定是 `memo.sig == sig`，而真实 sig 撞上哨兵的那一帧
-/// 仍然要重算 —— 语义安全，只是省不下那一次）。
+/// 「本条目产物滞后于源」的哨兵 sig：写入后**下一帧必然不命中**并重新渲染；撞上真实 sig 只会多算一次，不会错误命中。
 const STALE_SIG: u64 = u64::MAX;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -736,9 +602,7 @@ mod tests {
 
     fn app_with(lines: Vec<TranscriptLine>) -> App {
         let mut app = App::new(CodingView::for_test());
-        // 本文件的用例测的是 transcript 自己的几何 / 行号空间（首条贴顶、留白行数…），
-        // 引言作为第 0 块会把那些数字整体平移 ⇒ 一律关掉；引言自身的行号占位由
-        // `intro_occupies_the_first_block` 专门钉。
+        // 本文件的用例测的是 transcript 自己的几何（首条贴顶、留白行数…），引言会把那些数字整体平移 ⇒ 一律关掉。
         app.show_intro = false;
         app.transcript = lines;
         app
@@ -756,22 +620,7 @@ mod tests {
         ])
     }
 
-    /// **回归：流式结束后静止若干帧，末条必须显示到最后一段增量。**
-    ///
-    /// 复现路径（用户实测的「半句话」）：
-    ///   1. 某个 assistant 条目正在流式增长 —— 增量之间的间隔短于 `RENDER_THROTTLE`，
-    ///      于是 `RenderCache` 沿用上次产物（**有意的节流**）；
-    ///   2. 流停了，但那一条仍是 transcript 末尾 ⇒ `sync_len` 的「增长即上一条结束」
-    ///      分支**永不触发**，`forced` 一直是 `false`；
-    ///   3. 之后每一帧的节流窗口都已过期，`RenderCache` 会重算并返回完整产物，但
-    ///      `TranscriptLayout` 的 memo 用 `entry_sig`（只含 `s.len()`）判「没变」⇒
-    ///      **直接 `continue`，根本不读那份新产物**。
-    ///
-    /// 结果：屏上的末条永久停在某个中间状态。追加新条目后才自愈 —— 这正好解释了
-    /// 「工作时半句、`/resume` 或下一段输出后又完整」。
-    ///
-    /// 变异：让第 1 帧与第 2 帧**都不追加新条目**、且把第 2 帧的时刻压在窗口内，
-    /// 而第 3 帧过窗 —— 若实现把「节流给出的旧产物」当成最终态写进 memo，本用例红。
+    /// **回归：流式结束后静止若干帧，末条必须显示到最后一段增量** —— 末条仍是 transcript 末尾时 `sync_len` 的「增长即上一条结束」永不触发，节流给出的旧产物若被当成最终态写进 memo，屏上就永久停在某个中间状态。
     #[test]
     fn streaming_tail_settles_after_idle_frames() {
         let w = 80u16;
@@ -799,8 +648,7 @@ mod tests {
         // 源文本长完了（模拟后续增量已并入 transcript）。
         app.transcript = vec![TranscriptLine::Assistant(full.to_string())];
 
-        // 第 2 帧：**落在节流窗口内** —— 缓存此时有意返回旧（更短）的产物，
-        // 但源文本已经长完了。这一帧正是把「新 sig + 旧产物」同时写进 memo 的地方。
+        // 第 2 帧：**落在节流窗口内** —— 缓存有意返回旧（更短）产物，而源文本已长完。
         layout.sync(
             &app.transcript,
             &intro,
@@ -811,8 +659,7 @@ mod tests {
             t0 + crate::cache::RENDER_THROTTLE / 2,
         );
 
-        // 第 3 帧：已过节流窗口。**源文本没再变**（sig 与上一帧相同）。
-        // 正确行为：这一帧必须重新渲染并把完整文本显示出来。
+        // 第 3 帧：已过节流窗口，**源文本没再变** ⇒ 必须重新渲染并显示完整文本。
         layout.sync(
             &app.transcript,
             &intro,
@@ -834,8 +681,7 @@ mod tests {
                     .collect::<String>()
             })
             .unwrap_or_default();
-        // 比对前剔除断点：`md::render` 给正文插了 U+200B，它会把中文子串切开。
-        // 这条测的是「流式结束后文本完整」，断点位置不在断言范围内。
+        // 比对前剔除断点：`md::render` 给正文插了 U+200B，会把中文子串切开。
         let rendered = crate::breakpoints::strip_breakpoints(&rendered);
         assert!(
             rendered.contains(full),
@@ -843,9 +689,7 @@ mod tests {
         );
     }
 
-    /// **N4（layout 层）**：逐条目的折行行数之和 == 整段折行的行数。
-    ///
-    /// 视窗切片依赖它 —— 若不成立，滚动位置与画面会错位。
+    /// **N4（layout 层）**：逐条目的折行行数之和 == 整段折行的行数（视窗切片依赖它）。
     #[test]
     fn test_total_rows_equals_whole_line_count() {
         for w in [20u16, 40, 80, 120] {
@@ -881,8 +725,7 @@ mod tests {
         }
     }
 
-    /// 剥掉零宽断点 —— 布局层产出的行含它们（见 `crate::breakpoints`），
-    /// 而断言关心的是**可见文本**。
+    /// 剥掉零宽断点 —— 布局层产出的行含它们（见 `crate::breakpoints`）。
     fn strip_zwsp(s: &str) -> String {
         s.chars().filter(|c| *c != '\u{200B}').collect()
     }
@@ -892,8 +735,7 @@ mod tests {
     fn test_window_anchors_at_both_ends() {
         let app = sample();
         let w = 40u16;
-        // 同步与取整段文本**分两段**做 —— `build_text` 自己也要借 md 缓存
-        // （`RefCell` 不可重入）。
+        // 同步与取整段文本**分两段**做 —— `build_text` 自己也要借 md 缓存（`RefCell` 不可重入）。
         let total = {
             let intro = intro_of(&app, w, ThemeKind::default().palette());
             let mut cache = app.md_cache.borrow_mut();
@@ -929,8 +771,7 @@ mod tests {
         let head = layout.window(0, 1);
         assert_eq!(head.skip_rows, 0, "顶行不必跳过行内偏移");
         assert_eq!(head.lines.len(), 1, "只要一行");
-        // 行内容含 CJK 零宽断点（`breakpoints::with_cjk_breakpoints`）⇒ 比对前先剥掉，
-        // 否则 `contains("问题")` 会被 `问\u{200B}题` 判成不匹配。
+        // 行内容含 CJK 零宽断点 ⇒ 比对前先剥掉，否则 `contains("问题")` 会判成不匹配。
         let head_text = strip_zwsp(&head.lines[0].to_string());
         assert!(
             head_text.contains("问题"),
@@ -949,8 +790,6 @@ mod tests {
     }
 
     /// **不重复渲染**：条目没变 ⇒ 再次同步**不重新解析** markdown。
-    ///
-    /// 这是「滚动不随会话长度变慢」的机制保证：折行结果按条目记住。
     #[test]
     fn test_unchanged_entries_are_not_re_rendered() {
         let app = sample();
@@ -993,10 +832,7 @@ mod tests {
         );
     }
 
-    /// 同步一次（把 `md_cache` 的 `RefCell` 守卫封在内部 —— 用例里不重入借用）。
-    ///
-    /// 主题取 [`ThemeKind::default`] 的色板：既有用例都与主题无关，用默认色板让它们
-    /// 保持「只测几何」的原意；测主题的用例走 [`sync_once_with_theme`]。
+    /// 同步一次（把 `md_cache` 的 `RefCell` 守卫封在内部 —— 用例里不重入借用）；主题取默认色板。
     fn sync_once(
         app: &App,
         layout: &mut TranscriptLayout,
@@ -1046,11 +882,7 @@ mod tests {
         layout
     }
 
-    /// 整段渲染的**逐视觉行**结果（每行拼成字符串）—— 语义对照的参考答案。
-    ///
-    /// 一次性把整份 transcript 渲进「高度 = 总视觉行数」的缓冲区。思考可见性由 `app`
-    /// 自身决定（`build_text` 从 `app` 读）—— 调用方必须先把它调成与 `layout.sync`
-    /// 传入的一致。
+    /// 整段渲染的**逐视觉行**结果 —— 语义对照的参考答案；调用方必须先让 `app` 的思考可见性与 `layout.sync` 一致。
     fn whole_render_rows(app: &App, width: u16, total: usize) -> Vec<String> {
         let text = crate::draw::build_text(app, width as usize, Instant::now());
         let backend = TestBackend::new(width.max(1), total.min(u16::MAX as usize) as u16);
@@ -1064,15 +896,7 @@ mod tests {
         buffer_rows(terminal.backend().buffer())
     }
 
-    /// 单个 `Line` 的**第 `off` 个视觉行** —— 解码 [`RowRef`] 的参考路径。
-    ///
-    /// 画到 `off + 1` 行高再取末行，**不用 `Paragraph::scroll`**：`render_paragraph`
-    /// 跳行时连续调 `next_line()`，而 `WordWrapper` 的 `pending_word` /
-    /// `pending_whitespace` 是跨 `Line` 状态，跳行结束后的残留会让折行位置偏移 ——
-    /// 解出来的行与「实画」不同（生产渲染也因此不再用 `scroll`）。
-    ///
-    /// 用 `TestBackend` 而不是 `Buffer::empty`：后者格子 `symbol` 为空，`Paragraph`
-    /// 只覆盖新内容占的格，行首旧格会残留，与「整段渲染」的参考缓冲区口径不一致。
+    /// 单个 `Line` 的**第 `off` 个视觉行** —— 解码 [`RowRef`] 的参考路径：画到 `off + 1` 行高再取末行，**不用 `Paragraph::scroll`**（跳行后 `WordWrapper` 的跨 `Line` 残留会让折行位置偏移）。
     fn rendered_row(line: &Line<'static>, width: u16, off: usize) -> String {
         let height = (off + 1).min(u16::MAX as usize) as u16;
         let backend = TestBackend::new(width.max(1), height);
@@ -1099,16 +923,7 @@ mod tests {
             .collect()
     }
 
-    /// **V1**：`RowRef` 与视窗遍历的一致性，且**与真实折行逐行对上**。
-    ///
-    /// 样本含 CJK / 折行 / 表格 / thinking，宽度取窄（12）—— 必然折行，`off` 才有非零的机会。
-    /// `top` 扫遍**每一个**行号（而非只采样几个）：折行只在特定行上把 `off` 推开，采样会
-    /// 恰好落在「行首」那些行上，变异才不会被抓到。
-    ///
-    /// 两类断言：
-    /// 1. **内部自洽**：`line` 单调、同 `Line` 内 `off` 逐行递增、首行 `off` == `skip_rows`；
-    /// 2. **语义对照**：`rows[y]` 解码出的那一视觉行，必须与「整段渲染的第 `top + y` 行」
-    ///    逐字节相同 —— 这条把 `rows` 钉在真实折行上（少记行 / `off` 起点错都会红）。
+    /// **V1**：`RowRef` 与视窗遍历的一致性，且**与真实折行逐行对上**；`top` 扫遍**每一个**行号（采样会恰落在行首、掩盖变异）。
     #[test]
     fn test_window_rows_invariants() {
         // `whole_render_rows` 从 `app` 读思考可见性 ⇒ 必须先调成与 `synced` 传入的一致。
@@ -1129,8 +944,7 @@ mod tests {
             for h in [1usize, 3, 7, total] {
                 let (window, rows) = layout.window_with_rows(top, h);
                 let ctx = format!("top={top} h={h} total={total}");
-                // 窗口恰有 `min(h, 剩余可见行)` 行 —— **等号**：少记一行（每个 `Line`
-                // 只记 1 行）或漏掉首行的剩余部分都会红。
+                // 窗口恰有 `min(h, 剩余可见行)` 行 —— **等号**：少记一行或漏掉首行剩余部分都会红。
                 assert_eq!(
                     rows.len(),
                     h.min(total - top),
@@ -1170,10 +984,7 @@ mod tests {
         }
     }
 
-    /// **`RowRef.off` 不得截断**：条目内视觉行号可以远超 `u16`。
-    ///
-    /// 宽 1 + 7 万字符的单条 `User` 行 ⇒ 7 万余视觉行。窗口顶落在其中 ⇒ `rows[0].off`
-    /// 必须是那个行号本身。（`off` 写成 `u16` 时 70000 会静默变成 4464。）
+    /// **`RowRef.off` 不得截断**：条目内视觉行号可以远超 `u16`（宽 1 + 7 万字符 ⇒ 7 万余视觉行）。
     #[test]
     fn test_row_ref_off_keeps_visual_row_beyond_u16() {
         let width = 1u16;
@@ -1197,9 +1008,7 @@ mod tests {
         assert_eq!(window.skip_rows, target, "首行偏移与 rows[0].off 同源");
     }
 
-    /// **同一遍历**：`window()` 与 `window_with_rows().0` 逐字段相同。
-    ///
-    /// 两者共用 `window_impl` —— 若哪天有人复制了第二份定位逻辑，这条用例会红。
+    /// **同一遍历**：`window()` 与 `window_with_rows().0` 逐字段相同（共用 `window_impl`）。
     #[test]
     fn test_window_with_rows_shares_traversal() {
         let app = sample();
@@ -1224,10 +1033,7 @@ mod tests {
         TranscriptLine::User(format!("{tag}1\n{tag}2\n{tag}3\n{tag}4"))
     }
 
-    /// 六个等高的 `User` 块：每个块 = 2 行留白 + 4 行内容（首块无留白）。
-    ///
-    /// 引言是第 0 块（`INTRO_SLOT`），故「第 `i` 条」在记忆表里是 `INTRO_SLOT + 1 + i`
-    /// —— 下面的用例统一用 `slot_of(i)` 换算，不手写下标。
+    /// 六个等高的 `User` 块：每个块 = 2 行留白 + 4 行内容（首块无留白）；引言是第 0 块，故「第 `i` 条」是 `INTRO_SLOT + 1 + i`。
     fn revision_sample() -> App {
         app_with((1..=6).map(|n| user_block(&"p".repeat(n))).collect())
     }
@@ -1238,9 +1044,6 @@ mod tests {
     }
 
     /// `revision_range` 只折叠**窗口内**条目 —— 窗口上方 / 下方的条目更新不得打红缓存。
-    ///
-    /// 窗口取**中部**且恰好盖住一个条目（窗口上沿 = 该条目块起点、下沿 = 下一条目块起点）：
-    /// 这样「上一条目」与「下一条目」都真实存在，且下沿**恰好压在块边界上**。
     #[test]
     fn test_revision_range_only_covers_window() {
         let mut app = revision_sample();
@@ -1322,13 +1125,7 @@ mod tests {
         );
     }
 
-    /// **窗口键必含窗口顶的条目内偏移**：`top_row` 不变不等于窗口内容不变。
-    ///
-    /// 场景（`app::sync_scroll_state` 的增量补偿）：非贴底时内容在**上方**增长 Δ 行，
-    /// `scroll_offset` 也跟着加 Δ ⇒ `top_row` 数值不变；但 `starts[]` 整体下移，
-    /// 同一个 `top_row` 在条目内的相对位置退了 Δ 行 ⇒ 窗口已换了一批行。
-    ///
-    /// 只折叠 `rev` 会漏掉这次变化（覆盖条目集合与各自的 `rev` 都没变）⇒ 字形缓存不刷新。
+    /// **窗口键必含窗口顶的条目内偏移**：非贴底时内容在**上方**增长 Δ 行、`scroll_offset` 也加 Δ ⇒ `top_row` 不变但窗口内容已换了一批。
     #[test]
     fn test_revision_range_folds_window_top_inner_offset() {
         let mut app = revision_sample();
@@ -1404,8 +1201,7 @@ mod tests {
             0,
             "内容未变 ⇒ 一次重算都不该有"
         );
-        // 改**非 assistant** 条目：`RenderCache` 的前提是 assistant 源文本只增不减
-        // （改历史须升级为内容哈希），换成 User 才能自由改写内容。
+        // 改**非 assistant** 条目：`RenderCache` 的前提是 assistant 源文本只增不减。
         app.transcript[0] = TranscriptLine::User("换一个问题：这次写得长一些。".into());
         assert_eq!(
             sync_once(
@@ -1462,18 +1258,13 @@ mod tests {
             .count()
     }
 
-    /// **主题进失效判据（布局层）**：换主题 ⇒ 全部条目重算（`EntryMemo.lines` 里的颜色
-    /// 已经烘进去了）。宽度与内容都不变，只换色板。
-    ///
-    /// **变异自检**：从全量作废分支里删掉 `|| theme_changed` ⇒ 本用例必须**红**
-    /// （`recomputed_entries` 会停在 0）。
+    /// **主题进失效判据（布局层）**：换主题 ⇒ 全部条目重算（`EntryMemo.lines` 里的颜色已经烘进去了）。
     #[test]
     fn theme_change_invalidates_all_entries() {
         let app = sample();
         let w = 40u16;
         let now = Instant::now();
-        // 起点取**非**默认主题：同时钉住「初始状态就是 `ThemeKind::default().palette()`」
-        // 这条约定（默认构造 + 非默认色板 = 真换主题，必须作废）。
+        // 起点取**非**默认主题：同时钉住「初始状态就是 `ThemeKind::default().palette()`」这条约定。
         let a = ThemeKind::Nord.palette();
         let b = ThemeKind::GruvboxDark.palette();
         assert_ne!(a, b, "前置：两套色板必须不同");
@@ -1499,19 +1290,7 @@ mod tests {
         assert_eq!(layout.theme, b, "同步后必须记住新色板");
     }
 
-    /// **同一主题连续 `sync` 不得每次判「变了」**：`self.theme` 必须**在分支之外**
-    /// 也更新，否则每帧全量重算（性能灾难）。
-    ///
-    /// 取**非**默认主题是必需的：默认主题与 `Default::default()` 的初始值相同，拿它
-    /// 测不出「忘了更新 `self.theme`」——两个色板恰好相等，仍会全算一遍却不报错。
-    ///
-    /// **变异自检（实测结论）**：
-    /// 1. 把判据改成「与常量默认色板比」（等价于字段白记）⇒ 本用例与
-    ///    [`theme_change_invalidates_all_entries`] 均**红**（`recomputed_entries` = 可见条目数）。
-    /// 2. 把 `self.theme = theme;` **包进 `if theme_changed`** 或挤进全量作废分支（条件保留
-    ///    `|| theme_changed`）是**等价变异体**：字段只在变时赋值本就不需要更新，作废分支照样
-    ///    被进 —— 任何用例都不可能捕获它。它的危害只能靠「分支外赋值」这种写法本身避开，
-    ///    故这里额外**直接断言** `layout.theme`：字段真的跟上了传入值，「不重算」才有意义。
+    /// **同一主题连续 `sync` 不得每次判「变了」**：`self.theme` 必须**在分支之外**也更新，否则每帧全量重算；取**非**默认主题才测得出这个漏更新。
     #[test]
     fn same_theme_repeated_sync_recomputes_nothing() {
         let app = sample();

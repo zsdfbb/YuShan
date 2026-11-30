@@ -1,55 +1,4 @@
-//! **`main()` 会话装配的子进程端到端**：picker 输出去向、空列表回落、模型恢复优先级、
-//! `-p` / `--json` 成功回合的收尾（落盘 meta + `session: <id>`）。
-//!
-//! 钉住设计 `docs/arch/session-default-new/design.md` 的 C8/T4（picker 输出全走 stderr）、
-//! §5.4（空列表回落默认新会话）、§5.6/§9（模型恢复优先级 env > resume meta > state.json
-//! > 首个有凭证）。
-//!
-//! # 三条被测的生产路径
-//!
-//! `main()` 的顺序（`apps/coding-agent/src/main.rs`）：
-//!
-//! 1. `parse_args`（含 `--resume [<id>]`）；
-//! 2. `resolve_resume` —— `sessions::resolve` / `sessions::pick`，**在
-//!    `ensure_configured` 之前**：picker 的列表 / 非 TTY 提示 / 空列表回落提示全部写
-//!    **stderr**，`--json` 的逐行 `Envelope` 走 stdout，两者绝不能混（C8/T4）；
-//! 3. 模型解析 —— 仅当 `config.is_configured()` 为假时按
-//!    `resume_meta`（provider 须有 auth entry）> `state.json`（last-active）>
-//!    首个有凭证的 provider 依次恢复；env 完整凭证短路整段（§5.6）。
-//!
-//! 这些分支的**单测**覆盖不了「子进程真的把 `"model"` 字段发到了网络上」——
-//! 只有本文件走得到：组 3 用回环 mock listener 观察子进程**真实发出的 HTTP 请求体**。
-//!
-//! # 组 1 / 组 2：无凭证、可离线
-//!
-//! 无模型凭证时 `ensure_configured` 在 `eprintln!("Error: No model configured.")` 后
-//! `exit(1)`。组 1 的 picker 报错发生在它**之前**，故「stdout 为空」直接证明 picker
-//! 没有污染数据流；组 2 的「没有可恢复的会话」必须先于早退出现，才证明空列表走的是
-//! **回落默认新会话**而非报错。
-//!
-//! # 组 3：回环 mock listener
-//!
-//! listener 只记录请求、回最简 400（不实现 SSE）—— 回合失败无妨，我们只断言
-//! 「请求确实发出、`"model"` 正确、路径含 `/chat/completions`」。
-//!
-//! # 组 4：成功回合（回真实 SSE 的回环 mock）
-//!
-//! 组 3 的回合**失败**，`persist_single_turn` 跑不到。组 4 用 [`success_sse`]（照搬
-//! `truncation_guard.rs` 已验证的帧形状）跑通成功回合，断言「stdout 是纯数据流」「stderr
-//! 的 `session: <id>` 与落盘文件 stem 一致」「落盘首行 meta 有 title + model + turns」
-//! （设计 §6·T1/C7、§9）。
-//!
-//! # 子进程 env 隔离
-//!
-//! 全部经 `Command` 的 **per-child** `.env()` / `.env_remove()` / `.current_dir()` 注入，
-//! **绝不改父进程 env**（改写进程级 env 会与同 binary 内并行测试的 env 读取产生数据竞争）。
-//! `HOME` 指向空临时目录（`auth.json` / `state.json` / `config.json` / 用户级 skill 根
-//! 都落这里）；`PATH` 指向空目录（把 toolset 降级提示钉成常量）；`YUSHAN_SESSIONS_DIR`
-//! 显式指向临时会话目录。
-//!
-//! # 挂起即失败
-//!
-//! 所有用例套 [`CHILD_TIMEOUT`]：挂起必须是 panic（带已捕获输出），而非测试挂死。
+//! `main()` 会话装配的子进程端到端：picker 输出去向（只走 stderr）、空列表回落默认新会话、模型恢复优先级（env > resume meta > state.json > 首个有凭证）、成功回合落盘与收尾。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -62,9 +11,7 @@ use std::time::Duration;
 /// 子进程退出上限。正常路径秒级返回；超时 = 挂起 = panic。
 const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 进程内唯一临时目录：**原子序号 + `process::id()`**（并行安全，项目硬约定）。
-///
-/// `SystemTime::as_nanos()` 在 macOS 只到微秒级，并行测试会撞名互删 —— 故用计数器。
+/// 进程内唯一临时目录：原子序号 + `process::id()`（`SystemTime::as_nanos()` 在 macOS 只到微秒级，并行会撞名互删）。
 fn unique_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -104,14 +51,7 @@ impl Roots {
     }
 }
 
-/// 所有用例共用的隔离（**全部 per-child**，不碰父进程 env）：
-///
-/// ① `HOME` → 空临时目录；② `current_dir` → 临时 workspace；③ `PATH` → 空目录；
-/// ④ 模型侧凭证（`YUSHAN_*` / `OPENAI_*`）与信道 / web 侧 env 全清；
-/// ⑤ 回环地址绕过代理（`NO_PROXY`）并清掉继承来的代理变量（组 3 才有网络）。
-///
-/// 模型侧必须清干净：否则组 1/2 不会走到「无模型配置」早退，组 3 的恢复优先级
-/// 也会被开发机 shell 里的凭证短路。
+/// 所有用例共用的隔离（全部 per-child，不碰父进程 env）：模型侧凭证必须清干净，否则组 1/2 走不到早退、组 3 的恢复优先级被 shell 凭证短路。
 fn isolate(cmd: &mut Command, roots: &Roots) {
     cmd.current_dir(&roots.workspace)
         .env_remove("YUSHAN_LOG_DIR")
@@ -195,8 +135,7 @@ fn streams(out: &Output) -> (String, String) {
     )
 }
 
-/// 落一个会话文件：首行 meta（形状见 `crates/ys-session/src/meta.rs`），随后一行裸
-/// `Message`。`model = None` ⇒ meta 的 `"model": null`。
+/// 落一个会话文件：首行 meta（形状见 `crates/ys-session/src/meta.rs`），随后一行裸 `Message`。
 fn write_session_file(
     dir: &Path,
     id: &str,
@@ -253,13 +192,9 @@ fn write_state_json(roots: &Roots, provider: &str, model: &str) {
     std::fs::write(path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
 }
 
-// ---------------------------------------------------------------------------
 // 组 3：回环 mock listener（只记录请求，回最简 400）
-// ---------------------------------------------------------------------------
 
-/// 回环地址上的极简 HTTP/1.1 listener：每个连接读完整个请求后记录原始字节，回
-/// `400 Bad Request` 并关闭。**不实现 SSE** —— 组 3 只关心请求是否发出、body 里
-/// 的 `"model"` 是什么。
+/// 回环地址上的极简 HTTP/1.1 listener：记录请求原始字节，回 `400` 并不实现 SSE —— 组 3 只关心请求是否发出。
 struct MockListener {
     port: u16,
     requests: Arc<Mutex<Vec<String>>>,
@@ -339,9 +274,7 @@ fn headers_content_length(header_bytes: &[u8]) -> usize {
 
 /// 处理一个连接：读请求行 / 头 / body，记录原始字节，回 400 后关闭。
 fn serve_once(mut stream: TcpStream, requests: &Arc<Mutex<Vec<String>>>) -> std::io::Result<()> {
-    // 监听 socket 是非阻塞的（accept 轮询 stop 标志需要）。macOS/BSD 上 `accept()`
-    // 返回的连接**会继承**监听 socket 的 O_NONBLOCK，导致下面的 `set_read_timeout`
-    // 被忽略、`read` 在客户端字节到达前就返回 EAGAIN。显式复位为阻塞模式。
+    // macOS/BSD 上 accept 的连接会继承监听 socket 的 O_NONBLOCK；显式复位为阻塞模式才能让 `set_read_timeout` 生效。
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
 
@@ -385,10 +318,7 @@ fn serve_once(mut stream: TcpStream, requests: &Arc<Mutex<Vec<String>>>) -> std:
     Ok(())
 }
 
-/// 捕获到的请求里是否有 body 的**顶层 `model` 字段**等于 `model`。
-///
-/// 从 HTTP 报文的 `\r\n\r\n` 之后取 body 并**解析为 JSON**，不依赖序列化形状 ——
-/// 硬编码 `"model":"x"` 会漏掉带空格的 `"model": "x"`（紧凑 / pretty 皆须命中）。
+/// 捕获到的请求里是否有 body 的顶层 `model` 等于 `model`：解析 JSON 而不硬编码序列化形状（会漏掉带空格的写法）。
 fn model_sent(requests: &[String], model: &str) -> bool {
     requests.iter().any(|request| {
         let Some((_, body)) = request.split_once("\r\n\r\n") else {
@@ -402,22 +332,16 @@ fn model_sent(requests: &[String], model: &str) -> bool {
     })
 }
 
-/// 捕获到的请求里是否有任意一个请求行路径含 `/chat/completions`
-/// （证明模型请求真的打到了 OpenAI 兼容端点，而非静默失败）。
+/// 捕获到的请求里是否有请求行路径含 `/chat/completions`（证明模型请求真的发出、而非静默失败）。
 fn hits_chat_completions(requests: &[String]) -> bool {
     requests
         .iter()
         .any(|request| request.contains("/chat/completions"))
 }
 
-// ---------------------------------------------------------------------------
 // 组 4 —— `-p` / `--json` **成功**回合的收尾契约（设计 §9 / §6·T1·C7）
-// ---------------------------------------------------------------------------
 
-/// 一段最简成功 SSE：一个文本增量 `hi`、`finish_reason: "stop"`、`[DONE]`。
-///
-/// 逐字照搬 `truncation_guard.rs::MockServer` 已验证的帧形状（含 `index`，终止
-/// chunk 只带 `finish_reason`）。
+/// 一段最简成功 SSE：一个文本增量 `hi`、`finish_reason: "stop"`、`[DONE]`（帧形状照搬 `truncation_guard.rs`）。
 fn success_sse() -> String {
     let mut sse = String::new();
     sse.push_str(
@@ -428,11 +352,7 @@ fn success_sse() -> String {
     sse
 }
 
-/// 回环地址上的极简 **成功** mock：每个请求都回 [`success_sse`]，并记录请求原始字节。
-///
-/// 与组 3 的 [`MockListener`] 的唯一区别是响应体（200 + `text/event-stream` 而非
-/// 400）—— 组 3 只关心「请求发了、`"model"` 对不对」，组 4 要跑通成功回合，
-/// `persist_single_turn` 才会执行。
+/// 回环地址上的极简成功 mock（200 + SSE）：组 3 的回 400 跑不到 `persist_single_turn`，这里才能跑通成功回合。
 struct SseMockServer {
     port: u16,
     requests: Arc<Mutex<Vec<String>>>,
@@ -539,8 +459,7 @@ fn serve_sse_once(
     stream.flush()
 }
 
-/// 在临时 workspace 的 `.yushan/skills/<name>/SKILL.md` 放一份 skill，使
-/// `expand_task` 命中（`Config::default_skill_roots` 的 `roots[0]` = `<cwd>/.yushan/skills`）。
+/// 在临时 workspace 的 `.yushan/skills/<name>/SKILL.md` 放一份 skill 使 `expand_task` 命中（项目级根是 `roots[0]`）。
 fn write_skill(roots: &Roots, name: &str) {
     let dir = roots.workspace.join(".yushan").join("skills").join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -575,8 +494,7 @@ fn read_meta_line(path: &Path) -> serde_json::Value {
         .expect("首行应是 meta JSON")
 }
 
-/// 捕获到的请求里 body 顶层 `"model"`（第一个命中的值）—— 用来钉住「meta.model
-/// == 请求体里发出的 model」。
+/// 捕获到的请求里 body 顶层 `"model"` 的第一个命中值（钉住「meta.model == 发出的 model」）。
 fn body_model(requests: &[String]) -> Option<String> {
     requests.iter().find_map(|request| {
         let (_, body) = request.split_once("\r\n\r\n")?;
@@ -588,19 +506,7 @@ fn body_model(requests: &[String]) -> Option<String> {
     })
 }
 
-/// **组 4·G1a —— `-p` 成功回合的收尾契约**（端到端，子进程）。
-///
-/// 组 3 的 mock 恒回 400 ⇒ 回合失败、`persist_single_turn` 从未在测试里跑过。这里
-/// 用回真实 SSE 的 mock 跑通成功回合，钉住设计 §9「`-p`/`--json` 落盘 ⇒ 必须在
-/// **stderr** 打 `session: <id>`」与 §6/T1·C7「落盘文件首行有 title + model + tokens」。
-///
-/// 任务文本形如 `/git-status …` 且临时 workspace 里放了对应 skill ⇒ `expand_task`
-/// 展开后送给模型，而 **meta.title 取展开前原文**（C3），不含 `<skill` 信封。
-///
-/// 变异：
-/// - M1 把 `persist_single_turn` 的 `eprintln!("session: {id}")` 改成 `println!`
-///   ⇒ stdout 混入 `session: …` → 「stdout 恰为模型文本」断言变红；
-/// - M2 把 title 素材换成展开后文本 ⇒ title 断言变红。
+/// 组 4·G1a：`-p` 成功回合的收尾 —— 落盘 meta 有 title + model，而 `session: <id>` 只在 TTY 打；`meta.title` 取展开前原文（不含 `<skill` 信封）。
 #[test]
 fn print_success_persists_meta_and_reports_session_to_stderr() {
     let server = SseMockServer::start();
@@ -633,8 +539,7 @@ fn print_success_persists_meta_and_reports_session_to_stderr() {
 
     let path = sole_jsonl(&roots.sessions_dir);
     let id = path.file_stem().unwrap().to_str().unwrap();
-    // ADR-0067：收尾提示行只在面向人的终端打；子进程 stdout 是管道 ⇒ 静默。
-    // 会话文件的存在性由 `sole_jsonl` 自己钉住（落盘目录里恰一个 jsonl）。
+    // 收尾提示行只在面向人的终端打；子进程 stdout 是管道 ⇒ 静默。
     assert!(
         !stderr.contains(&format!("session: {id}")),
         "非 TTY 的 stderr 不得打 `session:`；stderr:\n{stderr}"
@@ -671,12 +576,7 @@ fn print_success_persists_meta_and_reports_session_to_stderr() {
     roots.cleanup();
 }
 
-/// **组 4·G1b —— `--json` 成功回合的收尾契约**（端到端，子进程）。
-///
-/// 同一成功 mock；`--json` 的 stdout 是逐行 `Envelope`，**每一行都必须可解析为
-/// JSON**（`session: <id>` 之类人读文本只许进 stderr）；落盘 meta 同样有 title / model。
-///
-/// 变异：M1 把 `session: <id>` 改成写 stdout ⇒ 出现不可解析行 → 逐行断言变红。
+/// 组 4·G1b：`--json` 成功回合 —— stdout 每行都可解析为 JSON（人读文本只许进 stderr），落盘 meta 同样有 title / model。
 #[test]
 fn json_success_keeps_stdout_pure_json_and_persists_meta() {
     let server = SseMockServer::start();
@@ -715,8 +615,7 @@ fn json_success_keeps_stdout_pure_json_and_persists_meta() {
 
     let path = sole_jsonl(&roots.sessions_dir);
     let id = path.file_stem().unwrap().to_str().unwrap();
-    // ADR-0067：收尾提示行只在面向人的终端打；子进程 stdout 是管道 ⇒ 静默。
-    // 会话文件的存在性由 `sole_jsonl` 自己钉住（落盘目录里恰一个 jsonl）。
+    // 收尾提示行只在面向人的终端打；子进程 stdout 是管道 ⇒ 静默。
     assert!(
         !stderr.contains(&format!("session: {id}")),
         "非 TTY 的 stderr 不得打 `session:`；stderr:\n{stderr}"
@@ -743,21 +642,9 @@ fn json_success_keeps_stdout_pure_json_and_persists_meta() {
     roots.cleanup();
 }
 
-// ---------------------------------------------------------------------------
 // 组 1 —— T4/C8：picker 输出不得污染 stdout
-// ---------------------------------------------------------------------------
 
-/// **组 1**：会话目录里有 1 个会话，跑 `--json --resume "hi"`（裸 `--resume` + 任务）。
-///
-/// `--json` 的 stdout 是逐行 `Envelope`，最容易被污染 —— 而 picker 在
-/// `resolve_resume`（`main.rs`）里、`ensure_configured` 之前跑；非 TTY ⇒
-/// `sessions::pick` 写列表 + 非交互提示后返回 `Err` ⇒ `eprintln!` + `exit(1)`。
-///
-/// 断言：退出码 ≠ 0；**stdout 必须为空**（picker 一律写 stderr）；stderr 含表头（`可恢复的会话`）、该会话的
-/// **标题**与 **id**、以及 `非交互环境`（非 TTY 提示）。
-///
-/// 变异靶子：把 `pick` 的 `writeln!(err, …)` 改成 stdout ⇒ stdout 非空 ⇒ 红；
-/// 表头 / 标题 / id / 非交互提示任一被删 ⇒ 对应断言红。
+/// 组 1：会话目录里有 1 个会话，跑 `--json --resume "hi"` —— 非 TTY 下 picker 写列表后返回 `Err`，故 stdout 必须为空。
 #[test]
 fn resume_picker_keeps_json_stdout_pure_and_reports_to_stderr() {
     let roots = Roots::new("pick");
@@ -800,20 +687,9 @@ fn resume_picker_keeps_json_stdout_pure_and_reports_to_stderr() {
     roots.cleanup();
 }
 
-// ---------------------------------------------------------------------------
 // 组 2 —— 空列表回落默认新会话
-// ---------------------------------------------------------------------------
 
-/// **组 2**：会话目录为空，跑 `-p --resume "hi"`（裸 `--resume` + 任务，无凭证）。
-///
-/// 空列表**不是报错**：`resolve_resume` 写 `没有可恢复的会话` 到 stderr 后回落默认新会话。
-/// 随后无凭证在 `ensure_configured` 早退（exit 1）。
-///
-/// 断言：退出码 = 1；stdout 为空；stderr 含 `没有可恢复的会话`，含 `No model configured`，
-/// 且**前者出现在前**（证明回落发生在早退之前）。
-///
-/// 变异靶子：把空列表改成 `exit(1)` 报错 ⇒ 「没有可恢复的会话」缺席或「No model
-/// configured」不再出现 ⇒ 红。
+/// 组 2：会话目录为空 ⇒ 空列表不是报错，写「没有可恢复的会话」到 stderr 后回落默认新会话（该行必须出现在 `No model configured` 之前）。
 #[test]
 fn resume_picker_empty_dir_falls_back_to_new_session() {
     let roots = Roots::new("empty");
@@ -846,20 +722,9 @@ fn resume_picker_empty_dir_falls_back_to_new_session() {
     roots.cleanup();
 }
 
-// ---------------------------------------------------------------------------
 // 组 3 —— 模型恢复优先级（env > resume meta > state.json > 首个有凭证）
-// ---------------------------------------------------------------------------
 
-/// **组 3·C1 —— env 完整凭证胜出（env > resume meta > auth）。**
-///
-/// `YUSHAN_API_BASE / KEY / MODEL` 齐备 ⇒ `config.is_configured()` 为真 ⇒ 模型解析
-/// **整段短路**。命令带 `--resume s1`，故 `resume_meta` **确实非空**
-/// （`provider=deepseek, model=meta-model`，且该 provider 有 auth entry），
-/// 「env > resume meta」才真正被钉住；auth.json 指向**另一个不可达端口** —— env 若
-/// 没胜出，请求会打到 meta / auth 的端口，listener 什么都收不到。
-///
-/// 断言：listener 捕获到请求体 `model == env-model`，路径含 `/chat/completions`；
-/// 且**不含** meta 的 `meta-model` 与 auth 的 `auth-model`。
+/// 组 3·C1：env 完整凭证胜出（env 高于 resume meta 与 auth）—— auth.json 指向另一个不可达端口，env 若没胜出 listener 收不到任何请求。
 #[test]
 fn model_recovery_env_wins_over_resume_meta_and_auth() {
     let server = MockListener::start();
@@ -908,19 +773,7 @@ fn model_recovery_env_wins_over_resume_meta_and_auth() {
     roots.cleanup();
 }
 
-/// **组 3·C2 —— resume meta 胜出（provider 有 auth entry，且 state.json 非空）。**
-///
-/// 清掉 env 凭证后，`config.is_configured()` 为假 ⇒ 走恢复：`resume_meta.provider =
-/// "deepseek"` 有 auth entry（api_base 指向 listener），meta 的 `model` 非空 ⇒
-/// 取 `meta-model`（`entry.model` 只作兜底）。
-///
-/// **本用例同时写非空 `state.json`**（`last_active_provider=deepseek,
-/// last_active_model=state-model`）：`state.json` 非空 + `--resume <id>` 是**实际使用
-/// 后最常见**的场景 —— D10「resume 恢复会话记录的 model」正该守住它。若 state 分支
-/// 抢先于 meta 分支，`state-model` 会盖过 `meta-model` ⇒ 本用例必须变红。
-///
-/// 断言：`model == meta-model`，路径含 `/chat/completions`；**不含** `state-model`，
-/// 也**不含** `entry-fallback`。
+/// 组 3·C2：resume meta 胜出 —— 同时写非空 `state.json`（`--resume <id>` 的实际最常见形态）；若 state 分支抢先，`state-model` 会盖过 `meta-model`。
 #[test]
 fn model_recovery_resume_meta_wins_over_state_and_entry() {
     let server = MockListener::start();
@@ -966,10 +819,7 @@ fn model_recovery_resume_meta_wins_over_state_and_entry() {
     roots.cleanup();
 }
 
-/// **组 3·C2b —— resume meta 的 `model` 为 `null` ⇒ 回落 entry 的 model。**
-///
-/// 同一布局，仅把 meta 的 `model` 置为 `null`：`model.unwrap_or_else(|| entry.model)`
-/// ⇒ `entry-fallback`。
+/// 组 3·C2b：resume meta 的 `model` 为 `null` ⇒ 回落 entry 的 model。
 #[test]
 fn model_recovery_resume_meta_null_model_falls_back_to_entry() {
     let server = MockListener::start();
@@ -1004,14 +854,7 @@ fn model_recovery_resume_meta_null_model_falls_back_to_entry() {
     roots.cleanup();
 }
 
-/// **组 3·C2c —— 第 2 档降级：resume meta 的 provider 无 auth entry。**
-///
-/// `--resume s4` 的会话 meta 写 `provider=ghost`（auth.json 里**没有** ghost
-/// entry）⇒ 第 2 档（resume meta）**降级而非失败**，落回第 3 档 `state.json`
-/// （`last_active_provider=deepseek` 有 entry）⇒ 取 `state-model`。
-///
-/// 断言：请求**真的发出**且路径含 `/chat/completions`；`model == state-model`；
-/// **不含** ghost 的 `ghost-model`（未配置的 provider 不得被启用）。
+/// 组 3·C2c：resume meta 的 provider 无 auth entry ⇒ 降级而非失败，落回 `state.json` 的 `state-model`。
 #[test]
 fn model_recovery_falls_back_to_state_when_meta_provider_unconfigured() {
     let server = MockListener::start();
@@ -1057,11 +900,7 @@ fn model_recovery_falls_back_to_state_when_meta_provider_unconfigured() {
     roots.cleanup();
 }
 
-/// **组 3·C3 —— state.json 胜出。**
-///
-/// 无 env 凭证、无 `--resume`（会话目录留空）；`state.json` 记
-/// `last_active_provider=deepseek, last_active_model=state-model`，auth entry
-/// `model=entry-fallback` ⇒ 取 `state-model`（state 的 model 优先于 entry.model）。
+/// 组 3·C3：`state.json` 的 model 优先于 auth entry 的 `model`。
 #[test]
 fn model_recovery_state_json_wins_over_auth_entry_model() {
     let server = MockListener::start();

@@ -1,14 +1,4 @@
-//! `Agent::run_turn` 的轮边界语义测试。
-//!
-//! ADR-0010 后 `Agent` 无状态：会话 / 事件 / 模型 / 边界源都作为
-//! [`AgentPorts`] 借用传入。本文件覆盖**端口层面**的轮边界契约：
-//!
-//! - 预置 `Abort` → `Cancelled`，且用户消息**不落会话**；
-//! - `boundary = None` → 与无边界源时行为一致（回归保护）；
-//! - 轮中 `Steer` → 进入**下一轮** `ModelRequest`，且**不增 rounds**；
-//! - `model = None` → `LoopError::ConfigError`。
-//!
-//! 多回合驱动 / `begin_turn` 编号属 app 层语义（T13），此处不测。
+//! `Agent::run_turn` 的端口层轮边界语义测试。
 
 use std::sync::Mutex;
 
@@ -18,9 +8,7 @@ use ys_model::{
 };
 use ys_runtime::prelude::*;
 
-// ---------------------------------------------------------------------------
 // 测试工具
-// ---------------------------------------------------------------------------
 
 struct EchoTool;
 
@@ -51,8 +39,7 @@ fn content_has_text(msg: &Message, text: &str) -> bool {
         .any(|b| matches!(b, ContentBlock::Text { text: t } if t == text))
 }
 
-/// 可窥探每轮 `ModelRequest` 的 model：第 1 轮返回 `tool_call`（逼出第 2 轮），
-/// 第 2 轮返回文本；`inject` 时在第 1 轮调用中向边界源注入一条 steering。
+/// 第 1 轮返回 tool_call 逼出第 2 轮，`inject` 时在第 1 轮向边界源注一条 steering。
 struct SteeringProbeModel {
     boundary: std::sync::Arc<QueueBoundarySource>,
     inject: bool,
@@ -124,9 +111,7 @@ impl Model for SteeringProbeModel {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 预置 Abort：Cancelled，且用户消息不落会话
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn preset_abort_cancels_before_appending_user_message() {
@@ -178,9 +163,7 @@ async fn preset_abort_cancels_before_appending_user_message() {
     ));
 }
 
-// ---------------------------------------------------------------------------
 // boundary = None：正常跑完（回归保护）
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn none_boundary_runs_to_completion() {
@@ -203,9 +186,7 @@ async fn none_boundary_runs_to_completion() {
     assert!(result.final_message.is_some());
 }
 
-// ---------------------------------------------------------------------------
 // boundary = None 与「有边界源但不投递」行为一致（回归保护）
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn none_boundary_matches_idle_boundary_source() {
@@ -256,9 +237,7 @@ async fn none_boundary_matches_idle_boundary_source() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 轮中 Steer：进入下一轮 request，且不增 rounds
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn steer_mid_round_enters_next_request_without_adding_round() {
@@ -304,9 +283,7 @@ async fn steer_mid_round_enters_next_request_without_adding_round() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // model = None：ConfigError
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn missing_model_returns_config_error() {

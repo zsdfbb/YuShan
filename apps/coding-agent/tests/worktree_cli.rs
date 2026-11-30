@@ -1,44 +1,4 @@
-//! **`worktree` 子命令的子进程端到端**：`create` / `list` / `remove` 的进程级动作与
-//! `attach` 的降级路径。
-//!
-//! 用例编号沿用设计期计划 `docs/design-plans/2026-10-11-worktree.md` 的「测试合同」
-//! （N10「`.yushan` 软链」已随软链机制取消而**删除**）；当前形态见 `docs/arch/worktree/design.md`。
-//! 覆盖：N1（建树 + 分支）/ N2（免起名唯一）/ N3（非 git 硬失败）/ N4（非法名）/ N5（list）/
-//! N6（remove 留分支、脏则拒删）/ N8（attach 降级不 panic）/ N9（退出行）/
-//! A1（attach 的项目配置缺失警告）/ U3（`--resume` 恢复到记录的工作树，含失效告知），
-//! 以及干净树直接 `remove` 的回归
-//! [`clean_tree_removes_plainly_but_real_changes_refuse`]。
-//!
-//! U5 补三条「改错也不会有测试变红」的盲区：[`create_prunes_stale_registration_after_dir_removed`]
-//! （陈旧登记的 prune 副作用）、[`main_repo_is_resolved_from_inside_linked_worktree`]
-//! （树内取主仓根）、[`no_arg_attach_reports_zero_and_two_candidates`]（无参 attach 的候选提示）。
-//!
-//! 未在本文件覆盖（各有单测）：N7 `attach_target`
-//! （`src/worktree.rs::attach_target_resolves_existing_tree_and_reports_missing`）、
-//! N11 `parse_args`（`src/main.rs::parse_worktree_subcommands` /
-//! `parse_worktree_attach_modes`）、N12 全量回归（`cargo test --workspace`）。
-//!
-//! # 子进程 env 隔离
-//!
-//! 全部经 `Command` 的 **per-child** `.env()` / `.env_remove()` 注入，
-//! **绝不改父进程 env**（`crate::test_env` 只在 bin crate 的 `#[cfg(test)]` 里编译，
-//! 集成测试用不到；且改写进程级 env 会与同 binary 内并行测试产生数据竞争）。
-//!
-//! **`PATH` 必须继承**：被测二进制自身要 spawn `git`，若像 `session_cli.rs` 那样把
-//! `PATH` 清空，`worktree::git` 会 spawn 失败 ⇒ 全部用例误报 `GitUnavailable`。
-//!
-//! # 真调 git
-//!
-//! 本仓此前零 git 调用。临时仓由 [`init_repo`] 用 `git init` + 一次提交建起
-//! （`worktree add ... HEAD` 需要一个已存在的 HEAD）；所有 git 命令都带
-//! `-c user.name=… -c user.email=…`，否则 commit 会因缺身份而失败。
-//!
-//! **`GIT_DIR` / `GIT_WORK_TREE` 必须剥掉**：它们盖过 `-C`，`git init` 会落到被指向的仓上
-//! 并给那个仓写 `core.bare = true` —— 受害者是调用者自己的仓库，而非临时仓。
-//!
-//! # 挂起即失败
-//!
-//! 所有用例套 [`CHILD_TIMEOUT`]：挂起必须是 panic（带已捕获输出），而非测试挂死。
+//! `worktree` 子命令的子进程端到端（N1–N9 / A1 / U3 / U5 / U6）；`PATH` 必须继承（要 spawn `git`），`GIT_DIR` / `GIT_WORK_TREE` 必须剥掉（它们盖过 `-C`，`git init` 会落到调用者自己的仓）。
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -72,11 +32,7 @@ fn unique_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// 每个用例一套隔离根：临时 HOME / worktrees 根 / 会话目录 / 一个 git 仓 / 一个非 git 目录。
-///
-/// 仓库刻意放在 `<home>/Develop/YuShan`（HOME 之下）—— 走设计与
-/// `path_for` 的主路径（HOME 相对前缀 `Develop/YuShan`），也让 skill 根等
-/// 与真实布局一致。
+/// 每个用例一套隔离根：临时 HOME / worktrees 根 / 会话目录 / git 仓 / 非 git 目录；仓放在 `<home>/Develop/YuShan` 以走 `path_for` 的主路径。
 struct Sandbox {
     base: PathBuf,
     home: PathBuf,
@@ -91,10 +47,7 @@ struct Sandbox {
 
 impl Sandbox {
     fn new(tag: &str) -> Self {
-        // **base 取 canonical**（解析 `/var`→`/private/var` 等符号链接）：否则 `temp_dir()`
-        // 派生的落点是 `/var/…`，而 git 报告的是 `/private/var/…`；对**已删除**的路径，
-        // `canonicalize` 不再解析符号链接 ⇒ 两侧字面不等，`is_stale_registration` 会误判为
-        // 「非陈旧登记」、prune 不执行（U5-4a 会因此**空过**）。
+        // base 必须 canonical（`/var` → `/private/var`）：已删除的路径不再解析符号链接，两侧字面不等会让 `is_stale_registration` 误判为「非陈旧」。
         let base = canonical(&unique_dir(tag));
         let home = base.join("home");
         let trees = base.join("trees");
@@ -124,9 +77,7 @@ impl Drop for Sandbox {
     }
 }
 
-/// 已套好隔离的被测二进制命令（**per-child env，不碰父进程**）。
-///
-/// 刻意**不设置 `PATH`**：被测二进制需 spawn `git`（见文件头）。
+/// 已套好隔离的被测二进制命令（per-child env，刻意不设 `PATH` —— 被测二进制要 spawn `git`）。
 fn command(sb: &Sandbox, cwd: &Path) -> Command {
     command_with_debug(sb, cwd, DebugEnv::Off)
 }
@@ -146,8 +97,7 @@ fn command_with_debug(sb: &Sandbox, cwd: &Path, debug_env: DebugEnv) -> Command 
         .env_remove("OPENAI_API_BASE")
         .env_remove("OPENAI_API_KEY")
         .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        // 子进程的 `git` 只认 `current_dir`：`GIT_DIR` / `GIT_WORK_TREE` 若被继承，
-        // `worktree create` 会在别处的仓上动手（详见文件头「真调 git」）。
+        // 子进程的 `git` 只认 `current_dir`：继承来的 `GIT_DIR` / `GIT_WORK_TREE` 会让它在别处的仓上动手。
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
@@ -200,10 +150,7 @@ fn streams(out: &Output) -> (String, String) {
     )
 }
 
-/// 会话目录下的 `*.jsonl` 文件，按路径排序（文件名即会话 id）。
-///
-/// 非 TTY 下不再有 `session: <id>` 提示行（ADR-0067），故需要会话 id 的用例
-/// 直接从这里取证。
+/// 会话目录下的 `*.jsonl`，按路径排序（文件名即会话 id）：非 TTY 下没有 `session: <id>` 提示行，id 只能从这取。
 fn session_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -254,13 +201,7 @@ fn created_path(stderr: &str) -> PathBuf {
     )
 }
 
-/// 真调 `git`：`-C <dir>` + 身份 `-c`（否则 commit 因缺身份失败）+ `args`。
-///
-/// 身份用 `-c` 而非 `Command::env`：`-c` 对所有 `git` 子命令生效，无遗漏。
-///
-/// **剥掉父进程的 `GIT_DIR` / `GIT_WORK_TREE`**：它们盖过 `-C`，会让 `git init` 落到被
-/// 指向的仓上并给那个仓写 `core.bare = true`（把已存在的 `.git` 当裸库初始化）——
-/// 受害者是调用者自己的仓库，之后它的所有命令报「该操作必须在一个工作区中运行」。
+/// 真调 `git`：`-C <dir>` + 身份 `-c`（否则 commit 因缺身份失败）；`-c` 对所有子命令生效，优于 `Command::env`。
 fn git(dir: &Path, args: &[&str]) -> Output {
     Command::new("git")
         .arg("-C")
@@ -314,19 +255,9 @@ fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-// ---------------------------------------------------------------------------
-// N1 —— `create <name>` 建树 + 建分支
-// ---------------------------------------------------------------------------
+// N1 —— create <name> 建树 + 建分支
 
-/// **N1**：临时 git 仓内 `worktree create feat`（**非 TTY**，故不启 TUI）。
-///
-/// 断言：退出码 0；stdout 为空（create 的输出全走 stderr）；stderr 含 `worktree: feat`；
-/// `git worktree list` 含新路径；`git branch --list worktree-feat` 非空；
-/// 且明说「未启动 TUI」（非终端环境降级为纯建树，不报错）。
-///
-/// 变异靶子：把 `worktree_exit_line` 的 `eprintln!` 改成 `println!` ⇒ stdout 非空 ⇒ 红；
-/// 分支名少 `worktree-` 前缀 ⇒ 分支断言红；
-/// 把 `tui_available()` 守卫删掉 ⇒ 非 TTY 下尝试起 TUI 而失败 ⇒ 退出码 / 输出断言红。
+/// N1：临时 git 仓内 `worktree create feat`（非 TTY ⇒ 不启 TUI）—— 建树、`worktree-feat` 分支、告知行走 stderr。
 #[test]
 fn n1_create_makes_worktree_and_branch() {
     let sb = Sandbox::new("n1");
@@ -344,8 +275,7 @@ fn n1_create_makes_worktree_and_branch() {
         stdout.is_empty(),
         "create 的输出属于诊断，应全走 stderr；stdout:\n{stdout:?}"
     );
-    // 纯建树分支（TUI 起不来）**仍然**打告知行：它就是「未启动 TUI」这条降级说明的
-    // 一部分，不适用 ADR-0067 的「管道下静默」—— 此处本就没有会话，也没有结果流。
+    // 纯建树分支仍要打告知行 —— 它本身就是「未启动 TUI」这条降级说明的一部分。
     assert!(
         stderr.contains("worktree: feat"),
         "非终端纯建树仍应告知树名：\n{stderr}"
@@ -382,13 +312,9 @@ fn n1_create_makes_worktree_and_branch() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// N2 —— `create` 免起名（自动命名唯一）
-// ---------------------------------------------------------------------------
+// N2 —— create 免起名（自动命名唯一）
 
-/// **N2**：连跑两次 `worktree create`（不带名）。
-///
-/// 断言：两次都 exit 0；stderr 打的树名非空；两次名字**不同**；对应目录都存在。
+/// N2：连跑两次不带名的 `worktree create` ⇒ 两次都 exit 0 且树名不同。
 #[test]
 fn n2_create_without_name_autonames_uniquely() {
     let sb = Sandbox::new("n2");
@@ -416,9 +342,7 @@ fn n2_create_without_name_autonames_uniquely() {
     assert_ne!(paths[0], paths[1], "两次落点不应相同：{paths:?}");
 }
 
-// ---------------------------------------------------------------------------
 // N3 —— 非 git 目录硬失败
-// ---------------------------------------------------------------------------
 
 /// **N3**：在非 git 目录跑 `worktree create x` ⇒ 退出码非 0、stderr 含 `NotARepo`。
 #[test]
@@ -440,12 +364,9 @@ fn n3_create_outside_repo_hard_fails() {
     assert!(stdout.is_empty(), "失败路径不写 stdout：{stdout:?}");
 }
 
-// ---------------------------------------------------------------------------
 // N4 —— 非法名
-// ---------------------------------------------------------------------------
 
-/// **N4**：`create ../evil` / `create a/b` ⇒ 退出码非 0、stderr 含 `InvalidName`；
-/// 且 `YUSHAN_WORKTREES_DIR` 下**无新增目录**（校验先于任何落点拼接）。
+/// N4：`create ../evil` / `create a/b` ⇒ 退出码非 0、stderr 含 `InvalidName`，且无新增目录（校验先于落点拼接）。
 #[test]
 fn n4_invalid_names_rejected_without_side_effects() {
     let sb = Sandbox::new("n4");
@@ -469,12 +390,9 @@ fn n4_invalid_names_rejected_without_side_effects() {
     assert_eq!(count, 0, "非法名不得在 worktrees 根下留下任何目录");
 }
 
-// ---------------------------------------------------------------------------
-// N5 —— `list`
-// ---------------------------------------------------------------------------
+// N5 —— list
 
-/// **N5**：空仓 `list` ⇒ 退出码 0 且 stdout 为空；建两棵树后 `list` ⇒
-/// stdout 含两个名字与两条路径（canonical）。
+/// N5：空仓 `list` ⇒ 退出码 0 且 stdout 空；建两棵树后 `list` ⇒ stdout 含两个名字与两条 canonical 路径。
 #[test]
 fn n5_list_shows_names_and_paths_and_empty_repo_is_ok() {
     let sb = Sandbox::new("n5");
@@ -520,8 +438,7 @@ fn n5_list_shows_names_and_paths_and_empty_repo_is_ok() {
     }
 }
 
-/// 未设置 `YUSHAN_DEBUG`（默认开启）时，`worktree list` 仍在 sink 建立前早退，
-/// 不得创建 debug 文件。
+/// 未设 `YUSHAN_DEBUG`（默认开启）时 `worktree list` 仍在 sink 建立前早退，不得创建 debug 文件。
 #[test]
 fn worktree_list_early_exit_creates_no_debug_files_with_default_debug_on() {
     let sb = Sandbox::new("list_default_debug");
@@ -549,14 +466,9 @@ fn worktree_list_early_exit_creates_no_debug_files_with_default_debug_on() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// N6 —— `remove` 留分支、脏则拒删
-// ---------------------------------------------------------------------------
+// N6 —— remove 留分支、脏则拒删
 
-/// **N6**：① 树内改一个文件（未提交）⇒ `remove` 退出码非 0 + 提示、树仍在；
-/// ② `git commit` 后 `remove` ⇒ 退出码 0、树目录消失、**分支 `worktree-feat` 仍在**。
-///
-/// 变异靶子：把 `remove` 的「脏则拒删」改成无条件 `--force` ⇒ ① 退出码变 0 ⇒ 红。
+/// N6：树内有未提交改动 ⇒ `remove` 非 0 且树仍在；commit 后 ⇒ 退码 0、目录消失、分支 `worktree-feat` 仍在。
 #[test]
 fn n6_remove_refuses_dirty_and_keeps_branch() {
     let sb = Sandbox::new("n6");
@@ -605,21 +517,14 @@ fn n6_remove_refuses_dirty_and_keeps_branch() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // F1 —— 干净树直接 remove；真实改动仍拒删
-// ---------------------------------------------------------------------------
 
-/// **F1**：`create` 只做 `git worktree add`，树**天然干净**（无任何我们自建的制品）⇒
-/// 直接 `remove` 即成功（退出码 0、目录消失、分支保留），无需任何强制选项；
-/// 而树内有**真实未提交改动**时 `remove` 仍被拒（非 0、树仍在）。
-///
-/// 变异靶子：把 `remove` 改成自动加强制选项 ⇒ ② 的退出码变 0 ⇒ 红。
+/// F1：`create` 只做 `git worktree add`，树天然干净 ⇒ 无需强制选项即可 `remove`；树内有真实未提交改动则仍被拒。
 #[test]
 fn clean_tree_removes_plainly_but_real_changes_refuse() {
     let sb = Sandbox::new("f1");
     init_repo(&sb.repo);
-    // 主仓有非空的 `.yushan/skills/x`（空目录 git 看不见）—— 证明项目级配置**不妨碍**建树/删树，
-    // 也**不会**被搬进树里（无软链）。
+    // 主仓有非空的 `.yushan/skills/x`（空目录 git 看不见）—— 证明项目级配置既不妨碍建树/删树，也不会被搬进树里。
     let project = sb.repo.join(".yushan").join("skills").join("x");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("SKILL.md"), "x\n").unwrap();
@@ -664,16 +569,9 @@ fn clean_tree_removes_plainly_but_real_changes_refuse() {
     assert!(tree2.is_dir(), "拒删后树应仍存在：{tree2:?}");
 }
 
-// ---------------------------------------------------------------------------
-// N8 —— `attach` 降级（不 panic）
-// ---------------------------------------------------------------------------
+// N8 —— attach 降级（不 panic）
 
-/// **N8**：树不存在 / 非 git 目录时 `worktree attach ghost -p hi`。
-///
-/// 断言：不 panic（子进程不崩、退出码非 101、stderr 无 `panicked`）、stderr 含警告，
-/// 且**继续走到启动路径** —— 用不带凭证时的 `No model configured` 早退（exit 1）作证。
-///
-/// 变异靶子：把降级分支的 `eprintln!("警告：…")` 删掉或改成再次 `exit` ⇒ 对应断言红。
+/// N8：树不存在 / 非 git 目录时 `attach ghost -p hi` 不 panic、stderr 含警告，且继续走到启动路径（以 `No model configured` 早退作证）。
 #[test]
 fn n8_attach_degrades_without_panicking() {
     let sb = Sandbox::new("n8");
@@ -722,15 +620,9 @@ fn n8_attach_degrades_without_panicking() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// N9 —— 退出行（`session:` + `worktree:`）
-// ---------------------------------------------------------------------------
+// N9 —— 退出行（session: + worktree:）
 
-/// 回环地址上的极简 **成功** mock：每个请求都回 [`success_sse`]，并**记录请求体**。
-///
-/// 记录请求体是为了能断言「回合真正跑在哪棵树里」：系统提示首段是
-/// `Current working directory: <path>`，它直接反映 agent 装配时的工作区，
-/// 比 meta 的 `workspace` 键更难被旁路。
+/// 回环地址上的极简成功 mock（200 + SSE），并记录请求体以断言回合跑在哪棵树里（系统提示首段是 `Current working directory: <path>`）。
 struct SseServer {
     port: u16,
     requests: Arc<std::sync::Mutex<Vec<String>>>,
@@ -860,11 +752,7 @@ fn serve_sse_once(
     stream.flush()
 }
 
-/// **N9**：`-p` 的 stderr **不含** `session:` / `worktree:` 收尾行（ADR-0067：管道调用
-/// 只要结果）；而落盘侧的会话 meta **正确记录了工作树**。
-///
-/// 用回环 SSE mock 跑通成功回合（`persist_single_turn` 才会执行），故**无需真实凭证**。
-/// 变异靶子：删掉 `persist_single_turn` 里的 `worktree` 分支 ⇒ 第二段断言红。
+/// N9：`-p` 的 stderr 不含 `session:` / `worktree:` 收尾行（管道调用只要结果），而会话 meta 仍记录工作树。
 #[test]
 fn n9_exit_lines_report_worktree_only_when_attached() {
     let server = SseServer::start();
@@ -938,18 +826,9 @@ fn n9_exit_lines_report_worktree_only_when_attached() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// A1 —— `attach` 的项目配置缺失警告
-// ---------------------------------------------------------------------------
+// A1 —— attach 的项目配置缺失警告
 
-/// **A1**：主仓有 `.yushan/` ⇒ `attach` 成功注入工作区后向 stderr 打缺失警告；
-/// 主仓**无** `.yushan/` ⇒ **不打任何警告**（不制造噪声）。
-///
-/// 用无凭证时的 `No model configured` 早退（exit 1）证明 attach 成功并继续走到启动路径
-/// —— 警告在 attach 注入后、模型装配前打印。
-///
-/// 变异靶子：删掉 `main.rs` 里 attach 成功分支的警告 `eprintln!` ⇒ 情形一红；
-/// 把条件写成恒真 ⇒ 情形二红。
+/// A1：主仓有 `.yushan/` ⇒ attach 成功后向 stderr 打缺失警告（在注入后、模型装配前）；无 `.yushan/` ⇒ 不打任何警告。
 #[test]
 fn attach_warns_when_main_repo_has_project_config_only() {
     // 情形一：主仓有 `.yushan/`（目录存在即可）⇒ 打警告。
@@ -992,9 +871,7 @@ fn attach_warns_when_main_repo_has_project_config_only() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// U3 —— `--resume` 恢复到会话记录的工作树
-// ---------------------------------------------------------------------------
+// U3 —— --resume 恢复到会话记录的工作树
 
 /// 给 mock 回合注入回环凭证（成功回合才会走 `persist_single_turn`）。
 fn with_mock(cmd: &mut Command, api_base: &str) {
@@ -1003,9 +880,7 @@ fn with_mock(cmd: &mut Command, api_base: &str) {
         .env("YUSHAN_MODEL", "mock-model");
 }
 
-/// 建树 → `worktree attach <name> -p hi` 跑一个成功回合 → 返回（会话 id，树路径）。
-///
-/// 成功回合是前提：meta 与 `session: <id>` 都只在 `persist_single_turn` 里写。
+/// 建树 → `worktree attach <name> -p hi` 跑一个成功回合 ⇒（会话 id，树路径）；成功回合是前提，meta 只在 `persist_single_turn` 里写。
 fn attach_and_run(sb: &Sandbox, name: &str, api_base: &str) -> (String, PathBuf) {
     let (tree, _) = create(sb, name);
     let mut cmd = command(sb, &sb.repo);
@@ -1029,10 +904,7 @@ fn attach_and_run(sb: &Sandbox, name: &str, api_base: &str) -> (String, PathBuf)
     (id, tree)
 }
 
-/// **U3-①②**：attach 会话成功回合后 meta **记录**了树路径；随后不带 attach 的
-/// `--resume <id>` **回到该树**并告知。
-///
-/// 变异靶子：`finalize_turn_meta` 不写 `workspace` ⇒ ① 红；启动期不读 meta 工作区 ⇒ ② 红。
+/// U3-①②：attach 会话成功回合后 meta 记录了树路径；随后不带 attach 的 `--resume <id>` 回到该树并告知。
 #[test]
 fn u3_resume_restores_recorded_worktree() {
     let server = SseServer::start();
@@ -1077,8 +949,7 @@ fn u3_resume_restores_recorded_worktree() {
     );
 }
 
-/// **U3-③**：记录的工作树被删除后 `--resume <id>` ⇒ 明确告知「已不存在」，不崩，
-/// 且按共享工作区继续把回合跑完（退出码 0）。
+/// U3-③：记录的工作树被删除后 `--resume <id>` ⇒ 明确告知「已不存在」、不崩，并按共享工作区继续把回合跑完（退出码 0）。
 #[test]
 fn u3_resume_reports_missing_recorded_worktree() {
     let server = SseServer::start();
@@ -1144,11 +1015,7 @@ fn u3_explicit_attach_wins_over_recorded_worktree() {
         stderr.contains("已按显式指定的工作树使用"),
         "显式指定与记录不同时应说明：\n{stderr}"
     );
-    // 显式指定优先于 meta 记录：落盘事实是 `workspace` 已改写为 `bug`（退出行在非 TTY 静默）。
-    //
-    // 必须按字段判，不能拿整行字符串搜 —— `cwd` 是**会话归属目录**（首次写一次、
-    // 不随 `--resume` 刷新），在 `feat` 树里首跑时就已记下 `feat` 的路径，整行里
-    // 必然含 `feat`。两个字段职责不同，断言也必须分开。
+    // 显式指定优先：落盘 meta 的 `workspace` 已改写为 `bug`（退出行在非 TTY 静默）；必须按字段判 —— `cwd` 是会话归属目录，整行本身就含 `feat`。
     let sessions = session_files(&sb.sessions);
     let content = std::fs::read_to_string(&sessions[0]).unwrap();
     let first = content.lines().next().expect("首行应存在");
@@ -1169,21 +1036,9 @@ fn u3_explicit_attach_wins_over_recorded_worktree() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // U5-4a —— 陈旧登记的 prune（rm -rf 后同名 create 执行 prune）
-// ---------------------------------------------------------------------------
 
-/// **U5-4a**：① 建树 → ② 直接 `rm -rf` 掉树目录（不走 `remove`，使 git 仍持有陈旧登记）
-/// → ③ 再 `create` 同名。
-///
-/// 本机 git 下这条**重试不会成功**：失败的首个 `worktree add -b` 会留下同名分支，而 `prune`
-/// 不删分支 ⇒ 重试必撞「分支已存在」。故本用例只钉住**可观测的 prune 副作用** —— `create`
-/// 以失败告终后，陈旧登记已被 `prune` 从 git 清除（`worktree list` 不再含该落点），且错误提示
-/// 落在「分支已存在 ⇒ 换名」一侧。谓词本身由 `worktree.rs` 的单测
-/// `is_stale_registration_tracks_registered_but_missing_dir` 覆盖。
-///
-/// 变异靶子：删掉 `create` 里 `if is_stale_registration { … prune … }` 块 ⇒ ③ 后该落点仍是
-/// 陈旧登记 ⇒ 断言红。
+/// U5-4a：建树后直接 `rm -rf` 树目录（git 仍持有陈旧登记），再 `create` 同名 —— 只钉 prune 副作用：陈旧登记被清、且错误提示落在「分支已存在」一侧。
 #[test]
 fn create_prunes_stale_registration_after_dir_removed() {
     let sb = Sandbox::new("u5_prune");
@@ -1227,18 +1082,9 @@ fn create_prunes_stale_registration_after_dir_removed() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // U5-4b —— 在 linked worktree 内取主仓根（--git-common-dir，非 --show-toplevel）
-// ---------------------------------------------------------------------------
 
-/// **U5-4b**：建树 → 在**树内**跑 `worktree list`（`main_repo` 用
-/// `rev-parse --git-common-dir`，**不是** `--show-toplevel`）。
-///
-/// 断言：仓库头是**主仓**（名 `YuShan`、根 = 主仓 canonical 路径），且能列到该树；
-/// 树内 `attach` 同一棵已存在的树也**不降级**。
-///
-/// 变异靶子：把 `main_repo` 的 `--git-common-dir` 换成 `--show-toplevel` ⇒ 树内运行时返回
-/// **树根**（名 `feat`）⇒ 仓库头与落点子树都错 ⇒ 断言红。
+/// U5-4b：在树内跑 `worktree list` ⇒ 仓库头是主仓（关系名 `YuShan`、根 = 主仓），且能列到该树；树内 attach 同一棵树也不降级。
 #[test]
 fn main_repo_is_resolved_from_inside_linked_worktree() {
     let sb = Sandbox::new("u5_mainrepo");
@@ -1282,14 +1128,9 @@ fn main_repo_is_resolved_from_inside_linked_worktree() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // U5-4c —— 无参 attach 的 0 棵 / 2 棵候选提示
-// ---------------------------------------------------------------------------
 
-/// **U5-4c**：无参 `attach` 在 **0 棵**工作树时报「先 create」；在 **2 棵**时逐行列出两个
-/// 候选（名字 + 路径）。两者都**降级**为共享工作区启动（不 panic、无凭证下 exit 1）。
-///
-/// 变异靶子：删掉候选清单 / 把文案退回单行 ⇒ 对应断言红。
+/// U5-4c：无参 `attach` 在 0 棵时提示「先 create」、2 棵时逐行列出候选；两者都降级为共享工作区启动（不 panic、无凭证下 exit 1）。
 #[test]
 fn no_arg_attach_reports_zero_and_two_candidates() {
     let sb = Sandbox::new("u5_noarg");
@@ -1341,19 +1182,9 @@ fn no_arg_attach_reports_zero_and_two_candidates() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// U6 —— `create` 即启动（建树后直接以新树为工作区跑，无需 attach）
-// ---------------------------------------------------------------------------
+// U6 —— create 即启动（建树后直接以新树为工作区跑，无需 attach）
 
-/// **U6**：`worktree create feat -p hi` ⇒ 建树 **并**在新树里跑一个成功回合，
-/// 无需任何 `attach`。
-///
-/// 断言：退出码 0；stderr 含建树告知（`worktree: feat` / `路径：`）与回合结束行；
-/// **请求体里的 `Current working directory` 就是新树**（证明工具 / 提示词 / skill 根
-/// 都从新树派生，而不是只把路径记进 meta）。
-///
-/// 变异靶子：把 `main` 里 `Create` 分支的 `config.cwd = entry.path` 删掉 ⇒ 系统提示的
-/// cwd 仍是共享工作区 ⇒ 本测试红。
+/// U6：`worktree create feat -p hi` 建树并直接在新树里跑成功回合 —— 请求体的 `Current working directory` 必须是新树。
 #[test]
 fn create_launches_session_in_the_new_tree() {
     let server = SseServer::start();
@@ -1376,8 +1207,7 @@ fn create_launches_session_in_the_new_tree() {
         stdout.contains("hi"),
         "stdout 应为模型文本；stdout:\n{stdout:?}"
     );
-    // 建树告知**不进 stderr**（ADR-0067：非 TTY 不吐面向人的告知行），
-    // 但树本身确实建在受管目录下。
+    // 建树告知不进 stderr（非 TTY 不吐面向人的告知行），但树确实建在受管目录下。
     let tree = canonical(&sb.trees.join("Develop").join("YuShan").join("feat"));
     assert!(tree.is_dir(), "树应已建出：{tree:?}");
     assert!(
@@ -1413,11 +1243,7 @@ fn create_launches_session_in_the_new_tree() {
     );
 }
 
-/// **U6b**：`create` 在非终端环境（本测试即管道 stdio）**不**尝试起 TUI，
-/// 而是打印建树结果后 exit 0 —— CI / 脚本里 `create` 必须可用。
-///
-/// 变异靶子：把 `main` 里 `tui_available()` 守卫删掉 ⇒ 非 TTY 下 `enable_raw_mode`
-/// 失败 ⇒ 退出码非 0 或 stderr 出现终端错误 ⇒ 红。
+/// U6b：非终端环境下 `create` 不起 TUI，打印建树结果后 exit 0 —— CI / 脚本里 `create` 必须可用。
 #[test]
 fn create_without_tty_stays_headless() {
     let sb = Sandbox::new("u6_no_tty");

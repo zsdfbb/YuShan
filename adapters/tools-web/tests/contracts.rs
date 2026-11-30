@@ -1,24 +1,4 @@
-//! **发布契约测试套**（设计 `docs/arch/tools-web/design.md` §1.8②）。
-//!
-//! 这里是「**每次改动都必须过**」的那一组断言。它们钉的不是内部实现，而是
-//! **对外承诺**：env 变量名、工具名、`description` 的关键语义、以及「本 crate
-//! 绝不 print」这条硬约束。破坏其中任何一条 = **破坏兼容**，故值得一次显式评审。
-//!
-//! # 与既有测试的分工（**不重复**）
-//!
-//! 设计 §1.8② 的契约表里，多数条目**已有测试**，本文件只补**缺口**：
-//!
-//! | 契约 | 现有覆盖位置 |
-//! |---|---|
-//! | 工具数 11 + 装配顺序（`builtin_plugins` 的 `order`） | `apps/coding-agent/src/toolset.rs`（3 条） |
-//! | 落盘文件名形状 `<slug>-<16hex>.md` | `tests/convert_store.rs::test_fetched_file_name_matches_independent_fnv_reference` |
-//! | `offset` 与文件行号 1:1 / `read` 穿透绝对路径 | `tests/tools.rs::test_fetch_head_lines_match_saved_file_and_read_continues_at_the_same_line` |
-//! | 落盘目录解析必为绝对路径 / 不可用不写 | `src/lib.rs` 单测 + `tests/tools.rs` 降级用例 |
-//! | 清理不碰 `Override` 档（档位语义） | `src/lib.rs::test_fetched_dir_accessors` + `tests/convert_store.rs::test_only_primary_tier_is_cleanable` |
-//! | prompt snippet 的 web 两条 | `apps/coding-agent/src/tool_prompts.rs`（`prompt_for` 的声明） |
-//!
-//! 本文件**新增**的只有：env 变量名快照 · 两个工具名/`description` 的 crate 本地钉死 ·
-//! 源码无 print 扫描（`toolset.rs` 只扫了它自己，**没扫本 crate 的 8 个源文件**）。
+//! 发布契约测试套：钉的是对外承诺（env 变量名、工具名、`description` 关键语义、本 crate 不 print），破坏任一条即破坏兼容。
 
 use ys_tool::Tool;
 use ys_tools_web::{
@@ -27,22 +7,12 @@ use ys_tools_web::{
     WebFetchTool, WebSearchTool, resolve_backends,
 };
 
-/// 确定性配置：无 HTTP 栈、无后端、不落盘。
-///
-/// 本文件只读 `spec()`（纯数据），**绝不发请求**，故 `offline` 足够 ——
-/// 且刻意**不读本机 env**（`from_env` 会让断言随机器漂移）。
+/// 确定性配置：无 HTTP 栈、无后端、不落盘，且不读本机 env（否则断言会随机器漂移）。
 fn offline_cfg() -> WebConfig {
     WebConfig::offline(FetchedDir::None)
 }
 
-/// **契约：env 变量名是「发布即契约」**（设计 §1.8④「命名一次定死」）。
-///
-/// 用户把 `YUSHAN_SEARCH_TAVILY_KEY` 写进 shell profile / CI secret / 文档里。
-/// 一旦改名，用户的既有配置**静默失效**（工具照样装，只是链为空 → 搜索不可用），
-/// 且没有任何编译错误提示我们 —— 只有这条快照式断言会在改名的**当次**变红。
-///
-/// 变异：把 `src/lib.rs` 顶部任一 `ENV_*` 常量的字面量改一个字符（如
-/// `YUSHAN_SEARCH_TAVILY_KEY` → `YUSHAN_SEARCH_TAVILY_TOKEN`）→ 本用例红。
+/// 契约：env 变量名发布即契约 —— 改名会让用户既有配置静默失效，只有这条快照能当场发红。
 #[test]
 fn env_var_names_are_a_frozen_release_contract() {
     assert_eq!(
@@ -79,13 +49,7 @@ fn env_var_names_are_a_frozen_release_contract() {
     );
 }
 
-/// **契约：Tavily 的通用名是回退，不是替代** —— 只配 `TAVILY_API_KEY` 也能进链；
-/// 两个都配时 [`ENV_TAVILY_KEY`]（项目命名空间）优先；两个都不配仍被剔除。
-///
-/// 用 `resolve_backends` 的**注入式 env 闭包**确定性构造链，不改进程 env。
-///
-/// 变异：把 `TAVILY_KEY_ENVS` 的顺序反过来 → 「项目名优先」那条红；把包含
-/// `ENV_TAVILY_KEY_ALIAS` 从表里去掉 → 第一条红；把 `keyless` 打开 → 第三条红。
+/// 契约：Tavily 的通用名是回退不是替代 —— 只配 `TAVILY_API_KEY` 也能进链，两个都配时项目命名空间优先，都不配仍被剔除。
 #[test]
 fn tavily_generic_env_is_a_fallback_and_project_name_wins() {
     let chain = |env: &[(&str, &str)]| {
@@ -115,13 +79,7 @@ fn tavily_generic_env_is_a_fallback_and_project_name_wins() {
     );
 }
 
-/// **契约：DeepSeek 的通用名是回退，不是替代** —— 只配 `DEEPSEEK_API_KEY` 也能进链；
-/// 两个都配时 [`ENV_DEEPSEEK_KEY`]（项目命名空间）优先；两个都不配仍被剔除。
-///
-/// 与 Tavily 同款结构（`tavily_generic_env_is_a_fallback_and_project_name_wins`）。
-///
-/// 变异：把 `DEEPSEEK_KEY_ENVS` 的顺序反过来 → 「项目名优先」那条红；把
-/// `ENV_DEEPSEEK_KEY_ALIAS` 从表里去掉 → 第一条红；把 `keyless` 打开 → 第三条红。
+/// 契约：DeepSeek 的通用名是回退不是替代 —— 规则与 Tavily 同款。
 #[test]
 fn deepseek_generic_env_is_a_fallback_and_project_name_wins() {
     let chain = |env: &[(&str, &str)]| {
@@ -151,12 +109,7 @@ fn deepseek_generic_env_is_a_fallback_and_project_name_wins() {
     );
 }
 
-/// **契约：链序逐字** —— DeepSeek → Tavily → Bocha → Firecrawl → SearXNG。
-///
-/// 顺序完全由 `TABLE` 决定（不按延迟、不按成功率、不随机）。这条用注入式 env
-/// 同时配置五家，把**完整链**的形状钉死：任何一行被移动或漏掉都会红。
-///
-/// 变异：把 DeepSeek 行移到 Tavily 之后 → 本用例红；删掉任一行 → 红。
+/// 契约：链序逐字 DeepSeek → Tavily → Bocha → Firecrawl → SearXNG，完全由 `TABLE` 决定。
 #[test]
 fn chain_order_puts_deepseek_first() {
     let env = [
@@ -185,18 +138,7 @@ fn chain_order_puts_deepseek_first() {
     );
 }
 
-/// **契约：两个工具名逐字**（`websearch` / `webfetch`）。
-///
-/// 这两个字符串**同时**被 `apps/coding-agent/src/tool_prompts.rs` 的声明表依赖
-/// （那里按工具名索引，逐字写着 `"websearch"` / `"webfetch"`）。改名 ⇒ `prompt_for`
-/// 返回 `None` ⇒ 系统提示词里该工具的描述与 guideline **整个消失**，编译与既有测试全绿。
-///
-/// > 既有覆盖：`toolset.rs` 的顺序断言**间接**钉住了这两个名字
-/// > （装配顺序里含它们）。本条的价值是**在定义它们的 crate 里**单独钉一次 ——
-/// > 只跑 `cargo test -p ys-tools-web` 也能挡住改名，不必依赖 app 层。
-///
-/// 变异：把 `search.rs` / `fetch.rs` 的 `ToolSpec::new("websearch", …)` 改成别的名字
-/// → 本用例红（app 侧的 snippet 退化**不会**让它红，正是本条存在的理由）。
+/// 契约：两个工具名逐字 `websearch` / `webfetch`；改名会让 app 侧 `prompt_for` 返回 `None` 而编译与既有测试全绿。
 #[test]
 fn web_tool_names_are_the_release_contract() {
     let search = WebSearchTool::new(offline_cfg());
@@ -214,31 +156,19 @@ fn web_tool_names_are_the_release_contract() {
     );
 }
 
-/// **契约：`description` 的关键语义**（设计 §1.8⑤「文案即行为」）。
-///
-/// `description` **直接进 `ModelRequest.tools`**，是模型行为的输入 —— 改文案等于改行为。
-/// 这里只锁**关键短语**（不锁整段）：文案微调（换词、断行）不该红，但**语义漂移**
-/// （链变随机、落盘被拿掉、摘要能力被静默删掉）必须红。
-///
-/// 变异：
-/// ① `search.rs` 的 description 把 "fixed order" 换成 "a randomized order" → 本用例红；
-/// ② `fetch.rs` 的 description 删掉「saved / path」那两句（暗指「不再落盘」）→ 本用例红；
-/// ③ `fetch.rs` 的 description 删掉 `prompt` / `summary` 那段（可选摘要静默消失）→ 本用例红。
+/// 契约：`description` 直接进 `ModelRequest.tools`，故只锁关键短语（文案微调不该红，语义漂移必须红）。
 #[test]
 fn descriptions_pin_chain_and_save_semantics() {
     let search_desc = WebSearchTool::new(offline_cfg()).spec().description;
     let fetch_desc = WebFetchTool::new(offline_cfg()).spec().description;
 
-    // websearch：链是**确定的**（固定顺序）—— 与 §1.8①「顺序完全由常量表决定」一致。
-    // 模型若读到「随机/竞速」，就可能对同一 query 反复重试碰运气。
+    // websearch：链是确定的（固定顺序）—— 模型若读到「随机/竞速」就可能反复重试碰运气。
     assert!(
         search_desc.contains("fixed order"),
         "websearch 的 description 须说明后端按**固定顺序**尝试（链确定即契约）：{search_desc}"
     );
 
-    // webfetch：**落盘 + 返回指针**（ADR-0016 的核心决策）。
-    // 这两条短语是「正文不随响应返回、而在本机文件里」的唯一线索；缺了模型会以为
-    // 响应就是全文，进而漏读被截断的部分。
+    // webfetch：落盘 + 返回指针 —— 这两条短语是「正文不随响应返回」的唯一线索，缺了模型会漏读被截断部分。
     assert!(
         fetch_desc.contains("saved"),
         "webfetch 的 description 须说明内容被**保存**到文件：{fetch_desc}"
@@ -248,9 +178,7 @@ fn descriptions_pin_chain_and_save_semantics() {
         "webfetch 的 description 须给出**路径**（指针）以便续读：{fetch_desc}"
     );
 
-    // webfetch：**可选 `prompt`（摘要）**—— 这是「多付一次模型调用」这个代价的**唯一**出口：
-    // description 是模型判断「要不要为这次抓取多花一轮」的全部依据，缺了它模型不知道
-    // 有这个能力（功能等于不存在），或者用了却不知道它更慢。
+    // webfetch：可选 `prompt`（摘要）是多付一次模型调用的唯一出口 —— description 是模型判断要不要花的全部依据。
     assert!(
         fetch_desc.contains("prompt"),
         "webfetch 的 description 须说明**可选 prompt**（否则模型不知道有摘要能力）：{fetch_desc}"
@@ -261,14 +189,7 @@ fn descriptions_pin_chain_and_save_semantics() {
     );
 }
 
-/// **契约：`prompt` 是可选参数**（设计 §2.4 / N11）—— schema 里必须**有**它，
-/// 但 `required` 里**不许**有它。
-///
-/// 两半缺一不可：漏掉 schema 会让模型**根本传不出** `prompt`（能力静默消失）；
-/// 误进 `required` 则把「可选」变成「必填」，于是**每一次**抓取都多花一轮模型调用
-/// （设计 §7 风险 4：模型很会把「可选」用成「必选」）。
-///
-/// 变异：删掉 `properties.prompt` → 红；把 `"prompt"` 塞进 `required` → 红。
+/// 契约：`prompt` 必须在 schema 的 `properties` 里、绝不在 `required` 里（漏则能力静默消失，进了 required 则每次抓取都多烧一轮）。
 #[test]
 fn webfetch_schema_exposes_an_optional_prompt() {
     let spec = WebFetchTool::new(offline_cfg()).spec();
@@ -298,17 +219,7 @@ fn webfetch_schema_exposes_an_optional_prompt() {
     assert_eq!(required[0], "url", "{required:?}");
 }
 
-/// **契约：本 crate 的 8 个源文件都不得出现打印宏**（设计 §1.1 硬约束）。
-///
-/// 「本 crate 绝不 print」是输出三分的前提：库只**产出文案**，去处（stderr /
-/// `Outbound` / 日志文件）由 app 层决定。一旦某处直接 `eprintln!`，TUI 起屏后
-/// 它会冲掉整屏 —— 而这类改动**编译过、既有测试全绿**。
-///
-/// ⚠️ 写法照抄 `apps/coding-agent/src/toolset.rs:381` 的同名守卫：
-/// - `include_str!` 相对**当前文件**解析 → 扫的是真实随包编译的源码，不是 CWD 下的同名文件；
-/// - 针脚用 `concat!` 拼出 → 本文件源码里不出现 `println!` 字面量，否则**扫描会扫到自己**而恒红。
-///
-/// 变异：在 `src/fetch.rs` 临时插一句 `eprintln!("x")` → 本用例红。
+/// 契约：本 crate 的 8 个源文件都不得出现打印宏（输出三分的前提）；`include_str!` 扫的是随包编译的真源码。
 #[test]
 fn source_files_contain_no_print_macros() {
     let sources: [(&str, &str); 8] = [

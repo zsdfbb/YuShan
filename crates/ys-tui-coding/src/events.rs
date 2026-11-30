@@ -1,140 +1,4 @@
-//! crossterm 事件 → [`App`] 状态迁移 + 对 app 线程的请求（`Request` / `Boundary`）。
-//!
-//! 键位集：**Enter 提交或填入补全（`Shift`/`Alt` + Enter 换行，`Ctrl-J` 亦可，见下）/
-//! Ctrl-C 两段式（取消 → 退出）· Ctrl-D 退出 / **Ctrl-Z 退回后台** / Esc 取消或清空输入 /
-//! `↑` 取会话内历史（`↓` 往新还原草稿）/ `PageUp`·`PageDown` 与 `Ctrl+↑`·`Ctrl+↓` 滚聊天 /
-//! 左右与 Home·Delete 归输入光标（`Ctrl`·`⌥` + 左右 = 按词移动）/ `Home`·`End`·Ctrl-E
-//! 输入行首·行尾 / **Ctrl-A 全选、Ctrl-V 粘贴** / Tab 开补全浮层**。
-//!
-//! # 为什么把行首让给全选（`Ctrl-A` 的改义）
-//!
-//! `Ctrl-A` 在 readline 里是 `beginning-of-line`，但**本仓的行首另有两个入口**：
-//! `Home`（输入当前行行首）与 `Ctrl-A` 曾经同义。而「全选输入框」此前只有一个
-//! `Ctrl+Shift+A` —— 多数终端把 `Ctrl+Shift+字母` 压成同一个控制字符，那个键**按不出来**
-//! （ADR-0057 记的正是这个代价）。于是把全选放到裸 `Ctrl+A`：压不压得成都按得出，
-//! 且行首仍有 `Home`，没有净损失。`Ctrl+E` 保留（与 `End` 同义），行尾因此仍是两个键。
-//!
-//! # `Ctrl+V`：为什么它在这里，而终端自己的粘贴键不是
-//!
-//! 终端的粘贴键（`Ctrl+Shift+V` / `⌘V`）由**终端**完成：它把剪贴板内容包进 bracketed
-//! paste 交给应用（`Event::Paste`），应用只管插入。而裸 `Ctrl+V` 在 raw 模式下是控制字符
-//! `0x16`，终端不解释它 —— 字节到得了应用，于是这里能给它一个应用内语义：**读系统剪贴板
-//! 并插入**。读要起子进程，本模块不做 IO，故只置位 [`App::pending_paste`]，由 `run.rs`
-//! 在本轮末尾读出来插进缓冲。读不到的场合（无本机剪贴板工具、SSH / 容器）什么都不发生
-//! —— 那时用终端自己的粘贴键。
-//!
-//! # `Ctrl+Z`：为什么需要应用自己发信号
-//!
-//! raw mode 关掉了终端的 `ISIG`，`0x1a` 不再被译成 `SIGTSTP` —— 字节直接到应用，不接就
-//! 是「按了没反应」。而一旦接了，就不能只把字节当成「退出」或「取消」：用户按 `Ctrl-Z`
-//! 的预期是**回到 shell**。故这里只置位 [`App::pending_suspend`]，由 `run.rs` 恢复终端
-//! 后向**整个进程组**发 `SIGTSTP`（`kill(0, …)`），回到前台时重进 alt-screen。
-//!
-//! # 换行键：为什么除了 `Shift`/`Alt` + Enter 还要 `Ctrl-J`
-//!
-//! 输入区多行编辑要一个「换行但不提交」的键。三个候选的**可移植性**不同：
-//!
-//! | 键 | 终端发出的字节 | 依赖 |
-//! |---|---|---|
-//! | `Enter` | `\r` | —（提交） |
-//! | `Shift` + `Enter` | 支持键盘增强协议时是 `CSI 13;2u`；**不支持时与 `Enter` 同为 `\r`** | 终端 |
-//! | `Alt` + `Enter` | `\x1b\r`（Alt = ESC 前缀） | 几乎所有终端 |
-//! | `Ctrl-J` | `\x0a`（终止控制符；raw 下 crossterm 解成 `Char('j')+CONTROL`） | 无 |
-//!
-//! `Shift` + `Enter` **不是**可依赖的键：它要求终端实现 Kitty 键盘增强协议；Termux 等
-//! 终端**根本不实现**（`KeyHandler` 把 `Shift+Enter` 与 `Enter` 都映射成 `\r`），应用拿到的
-//! 字节一模一样，无从区分。故 `Alt` + `Enter` 是终端无关的换行键，`Ctrl-J` 是普适兜底
-//! （终止控制符，任何终端都能发）。三者都插入换行、都不提交。
-//!
-//! # 命令分发（T10）
-//!
-//! Enter 时把输入交给 [`crate::commands::parse_with_skills`]（内置命令 + skill 名），
-//! 按 [`crate::commands::Action`] 分派：
-//! 本地动作当场执行（写 transcript），`Request` 投给 app 线程。**唯一需要模态浮层的
-//! 是 [`Action::Prompt`]** —— 它要画屏，而画屏得握 `Terminal`，故这里只把意图记进
-//! [`App::pending_prompt`]，由 `run.rs` 的事件循环取走并跑模态循环（设计 §3
-//!「TUI 自己的浮层选择器」）。本地动作默认**不发请求**；两个例外，形态相同
-//! （UI 先本地生效，再把运行期真值经请求**单向**同步给 app 作持久化镜像 —— 设计
-//! §5.1 / §5.6）：`/thinking` → [`Request::SetThinking`]、`/theme <name>` →
-//! [`Request::SetTheme`]。
-//!
-//! # 方向键的取舍：上下归历史、左右归输入、翻页归聊天
-//!
-//! 方向键只有 4 个，却要服务三个焦点（输入历史 + 输入光标 + 聊天滚动）。本模块的划分：
-//!
-//! | 键 | 归属 |
-//! |---|---|
-//! | `Up`（历史非空） | **取回会话内历史**（[`crate::history`]），一路往旧走 |
-//! | `Up`（历史为空） | 回落成逐行滚动（新会话里不能没有滚动入口） |
-//! | `Down`（浏览态内） | **往新翻，越过最新一条即还原草稿并退出浏览态** |
-//! | `Down`（其余情形） | 逐行滚动（向下回到最新是高频操作，不依赖历史） |
-//! | `PageUp` / `PageDown` | **聊天滚动（翻页）**：步长 = 视窗高度 − 1 |
-//! | `Left` / `Right` / `Delete` / `Home` | **输入光标**（`InputBuffer`） |
-//! | `Ctrl`·`⌥` + `Left` / `Right`（或 `⌥b` / `⌥f`） | **输入按词移动** |
-//! | `Ctrl-A` | **全选输入框**（行首改走 `Home`） |
-//! | `Ctrl-E` | **输入行尾**（与 `End` 同义） |
-//! | `Ctrl-V` | **粘贴系统剪贴板**进输入框 |
-//! | `End` / `Ctrl-End` / `Ctrl-Down` | **跳到最新消息**（`scroll_offset = 0`、`follow = true`） |
-//! | `Ctrl-Home` / `Ctrl-Up` | **跳到最早消息** |
-//! | 滚轮 / 触控板上下滑 | **逐视觉行滚动聊天**（与 `↑` 的「历史为空」回落同一语义） |
-//!
-//! 即：`↑↓` 归 readline 意义上的**输入历史**，聊天滚动主用 **`PageUp` / `PageDown`**
-//! （逐页）与 **`Ctrl+↑` / `Ctrl+↓`**（跳到最早 / 最新）。`↑` 的取历史**不设前置条件**
-//! —— 输入框里正写着字也照取，`InputHistory` 会把现有内容存成草稿，`↓` 越过最新一条
-//! 就原样还回来。这样「刚发完一条、想拿回上一条改改再发」与「写到一半去翻旧提交」
-//! 是同一个动作。唯一例外：**历史为空**时 `↑` 回落成逐行滚动，否则新会话里 `↑` 什么都
-//! 不做。`↓` 更保守：**只在浏览态内**归历史，其余一律滚动 —— 向下回到最新内容不宜
-//! 依赖历史是否为空。
-//!
-//! 多行输入框里**上下不再移动输入光标** —— 这是 `↑↓` 归历史的必然代价，且 `InputBuffer`
-//! 本就只维护单个 char 索引（无「上下移动」的列位置概念）。要回到当前行的行首 / 行尾、
-//! 跨行跳转或按词移动，用 `Home`（行首）、`Ctrl-A` / `Ctrl-E`（行首 / 行尾）、
-//! `Left` / `Right`、`Ctrl`/`⌥` + 左右（按词）。
-//!
-//! `Home`/`End` 这一对**不做对称绑定** ——
-//! `End` 早在 T5 就钉住了「跳回聊天底部」的语义（有测试），`Home` 之前空着，
-//! 于是给输入行首。理由：聊天滚动已有 4 个键（且退回底部是高频操作），而输入
-//! 行首此前**无键可用**（`Home` 是唯一自然的候选）。输入的「行尾」因此**不占 `End`**：
-//! 走 `Ctrl-E`，行首走 `Ctrl-A` —— 成对且是 readline 约定。
-//!
-//! # 「跳到最新 / 最早」为什么用 `Ctrl+↑/↓` 与 `Ctrl+Home/End`
-//!
-//! - **不绑 `⌘` 组合**：macOS 的终端自己消费 `⌘`，字节**到不了应用**
-//!   （`Terminal.app` / `iTerm2` 的出厂键映射把 `⌘+←/→` 映射成 `Ctrl-A/E`，
-//!   正是这个道理）。`⌘+↓` 在应用里收不到。
-//! - **不绑 `⌥+↓`**：Terminal.app 把 `⌥+↓` 发成 `ESC[B` —— 与普通 `↓` **同形**，
-//!   终端之间还不一致（有的发 `ESC[1;3B`），无法可靠区分。
-//! - **`Ctrl+↑/↓` 与 `Ctrl+Home/End` 终端无关**（`CSI 1;5A` / `CSI 1;5B` 一类），
-//!   Mac / Linux 通用 ⇒ 取这一组。
-//!
-//! **`⌘` 组合到不了应用**：终端自己消费 `⌘`，从不把它交给程序，所以 ⌘←/⌘→ 只能靠
-//! 终端把它们映射成别的字节。Terminal.app 与 iTerm2 的出厂映射恰好是 `Ctrl-A` /
-//! `Ctrl-E` —— 绑这两个即等价于「⌘ + 左右」可用。按词移动另给 `Ctrl`/`⌥` + 左右
-//! 与 `⌥b`/`⌥f`（后者是 Terminal.app 映射 ⌥← 的形态）。
-//!
-//! **补全浮层打开时上下归浮层**（设计 §2.4）—— 焦点在浮层上，历史的上下让位；
-//! 浮层因其他键关闭时那一下会**交还给正常处理**，历史的上下随即生效。
-//!
-//! # 鼠标：拖选 + 松手即复制 + 滚轮
-//!
-//! 三条都归应用（ADR-0066）：
-//!
-//! - **滚轮 = 滚聊天**，每事件 [`WHEEL_ROWS`] 视觉行。终端把滚轮译成 `↑` / `↓` 时它
-//!   会落到输入历史上（翻出的是上一条提交的文本，不是对话）—— 故必须由应用自己
-//!   解释（ADR-0050）。
-//! - **拖选 = 应用内选区**：`Down(Left)` / `Drag(Left)` / `Up(Left)` 三态，**松手即复制**
-//!   （高亮保留）。故 `run.rs` 开 `?1000h` + `?1002h` + `?1006h`（按键 / 拖拽上报 +
-//!   SGR 编码），**不开** `?1003h`（任意移动上报：对拖选无用，却让指针一动就持续
-//!   产生 `Moved` 事件）。
-//! - **复制不挂在右键上**：右键**不一定到得了应用** —— VS Code 的终端在 DOM 层截掉
-//!   `contextmenu` 弹自己的菜单，应用发什么都改变不了它。挂右键就等于在那类终端里
-//!   永远复制不了。右键保留为**补救**入口：高亮还在时再按一次可重写剪贴板。
-//! - **代价**：鼠标追踪期间终端自己的拖选与右键菜单不生效。不要靠 `⇧` 退回终端 ——
-//!   多数终端会在按住 `⇧` 时抢走手势（xterm.js 的 `shouldForceSelection`），于是
-//!   选区归终端、应用看不到它（实测现象：「高亮两套、右键无反应」）。
-//! - **水平滚动 / `Moved` 忽略**：对话是单列竖排，无水平语义；不绑悬停。
-//! - **模态浮层不吃滚轮**：浮层自己读事件（`run.rs` 的 `Prompter` 实现），它 `_ => {}`
-//!   掉鼠标 —— 浮层内容不滚动（见 `docs/TODO.md` §D）。
+//! crossterm 事件 → [`App`] 状态迁移 + 对 app 线程的请求：`Ctrl-A` = 全选（行首让给 `Home`）、拖选松手即复制（右键到不了应用）、滚轮 = 滚聊天、`Ctrl-V`/`Ctrl-Z` 只置位由 `run.rs` 做 IO。
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -165,11 +29,8 @@ pub fn handle_event(
         // 滚轮：**滚聊天**，与 `↑↓` 的历史语义无关（见模块文档）。
         Event::Mouse(m) => handle_mouse(m, app, width, height),
         // resize 后 wrap 行数全变 ⇒ 全局视觉行号空间作废，选区里的行号已无意义。
-        // 不必重算位置：重算后的选区对用户而言已是「另一段文字」。
         Event::Resize(_, _) => {
-            // resize 后 wrap 行数全变 ⇒ 全局视觉行号空间作废，选区里的行号已无意义。
-            // 输入框的 char 索引选区**本身仍有效**（不依赖宽度），但滚动偏移冻结值
-            // 是旧宽度算的 ⇒ 拖选中的状态一并作废，否则命中映射会错位。
+            // resize 后 wrap 行数全变 ⇒ 全局视觉行号空间作废；输入框的 char 索引选区本身仍有效，但冻结的偏移是旧宽度算的 ⇒ 一并作废。
             app.selection.clear();
             app.input_drag = None;
         }
@@ -177,23 +38,7 @@ pub fn handle_event(
     }
 }
 
-/// 鼠标事件 —— 拖选 / 松手复制 / 滚轮。
-///
-/// 三态：
-///
-/// - `Down(Left)` / `Drag(Left)` / `Up(Left)` —— 应用内选区（锚点 → 拖动 → **复制**）；
-/// - **右键的任一位** —— 高亮还在时再拷一次（[`refine_gesture`]）；
-/// - 滚轮 —— 滚聊天，每事件 [`WHEEL_ROWS`] 视觉行；属**用户主动**滚动，故与批路径
-///   共用 [`scroll_wheel_batch`] —— 位移折算只有一份。
-///
-/// 水平滚动与悬停不绑（对话是单列竖排；不做 hover）。
-///
-/// **拖选依赖终端上报 `Drag`** —— 即 `?1002h`，见 `run::MOUSE_MODE_ON`。不开它时
-/// 本函数只会收到 `Down` / `Up`，选区会停在按下点（看起来就是「拖选失效」）。
-///
-/// **修饰键不参与**：`⇧` / `⌥` 按住时拖选与右键照常工作。`⇧` 交给终端做原生选区是
-/// 更坏的取舍：终端自己做完选择后，本应用看不到那个手势，右键既不知道有选区、
-/// 也收不到自己的按下 —— 表现就是「高亮两套、右键拷不了」。
+/// 鼠标事件三态：`Down/Drag/Up(Left)` = 应用内选区（锚点 → 拖动 → **松手即复制**）；右键任一位 = 高亮还在时再拷一次；滚轮 = 滚聊天；**拖选依赖终端上报 `Drag`**（`run::MOUSE_MODE_ON` 的 `?1002h`），修饰键不参与。
 pub fn handle_mouse(m: MouseEvent, app: &mut App, width: u16, height: u16) {
     if refine_gesture(m.kind, app) {
         return;
@@ -206,29 +51,12 @@ pub fn handle_mouse(m: MouseEvent, app: &mut App, width: u16, height: u16) {
         MouseEventKind::Down(MouseButton::Left) => begin_selection(app, m, width, height),
         MouseEventKind::Drag(MouseButton::Left) => extend_selection(app, m, width, height),
         MouseEventKind::Up(MouseButton::Left) => finish_selection(app, m, width, height),
-        // 水平滚动没有语义（对话是单列竖排）；悬停不绑（不做 hover）。
-        // 右键已在上面的 `finish_gesture` 里处理 —— 它只认右键的两位（见下）。
+        // 水平滚动没有语义（单列竖排）；悬停不绑；右键已在 `refine_gesture` 里处理。
         _ => {}
     }
 }
 
-/// 高亮还在 ⇒ 右键的**任一位**（按下 / 松开 / 拖动）再拷一次，返 `true` 表示
-/// **本事件已消费**。
-///
-/// 复制本身已在松手时完成（[`finish_selection`]）—— 本函数是**补救**入口：剪贴板被
-/// 别的程序抢占、或用户想再确认一次时用。因此它**不需要**「未复制过」这类资格：
-/// 有高亮就允许重写。
-///
-/// 三个位全认是因为终端上报形态不统一：只发 `Down(Right)`、只发 `Up(Right)`、两者都
-/// 不发（把右键留给原生菜单）、或都不少。**`Drag(Right)` 也算** —— SGR 编码里
-/// 「松开」没有专属按键位，它就是「右键 + 移动位」（`btn=34`）：按住右键移动两格
-/// 再松手，应用收到的就是一个 `Drag(Right)`。
-///
-/// **左键不是复制键** —— 它的语义是「清掉旧选区 + 开始新选区」，由 `begin_selection`
-/// 自己处理。**滚轮不算**：它的语义是「滚动」，由 [`scroll_wheel_batch`] 清选区。
-///
-/// 复制**不清选区**：高亮留着，用户才看得见刚拷走的是哪一段；清除交给左键点击、
-/// 用户主动滚动、resize。
+/// 高亮还在 ⇒ 右键的**任一位**再拷一次（补救入口，故不需「未复制过」资格）；`Drag(Right)` 也算（SGR 里「松开」没有专属键位，而是「右键 + 移动位」）；复制**不清选区**。
 fn refine_gesture(kind: MouseEventKind, app: &mut App) -> bool {
     let is_right = matches!(
         kind,
@@ -239,8 +67,7 @@ fn refine_gesture(kind: MouseEventKind, app: &mut App) -> bool {
     if !is_right || !(app.selection.is_active() || app.input.selection().is_some()) {
         return false;
     }
-    // 两个区各自有自己的选区，按「哪个有高亮就重拷哪个」补救：
-    // 输入框优先 —— 它是更小的范围，用户刚在那拖完的可能性更大。
+    // 两个区各自有选区，按「哪个有高亮就重拷哪个」补救（输入框优先：范围更小、刚拖完的可能性更大）。
     if app.input.selection().is_some() {
         copy_input_selection(app);
     } else {
@@ -249,23 +76,10 @@ fn refine_gesture(kind: MouseEventKind, app: &mut App) -> bool {
     true
 }
 
-/// 一个滚轮事件滚动的**视觉行数**。
-///
-/// 触控板一次滑动爆发 8–30 个事件（ADR-0050 决策 2），故单事件位移决定整次滑动的
-/// 幅度：取 1 行 ⇒ 整次滑动不到一屏（用户观感「滑不动」）；取一页 ⇒ 一次轻滑就飞过
-/// 整屏。3 行是两头之间的取值 —— 40 行终端上约 1/10 屏 / 事件。
-///
-/// 与 `PageUp` / `PageDown`（视窗高度 − 1）互不影响；`↑` / `↓` 的逐行滚动也不经过
-/// 这个常量（它们是键盘的逐行语义）。
+/// 一个滚轮事件滚动的**视觉行数**：触控板一次滑动爆发 8–30 个事件，取 1 行整次滑不到一屏、取一页一轻滑就飞过整屏，3 行两头之间。
 pub const WHEEL_ROWS: isize = 3;
 
-/// 一批滚轮事件折叠成的**净滚动量**（视觉行）。
-///
-/// 触控板一次滑动会爆发 8–30 个 `ScrollUp` / `ScrollDown`（ADR-0050 决策 2：
-/// 「触控板一次滑动会被终端合批成多个事件；按行累加才跟手」）。故批内**不能**
-/// 只取最后一个（那样一次滑动只滚一行），而是**同向累加**。
-///
-/// `ScrollUp` 为正、`ScrollDown` 为负；两者抵消后即为净位移。
+/// 一批滚轮事件折叠成的**净滚动量**：批内**同向累加**（只取最后一个会让一次滑动只滚一行）；`ScrollUp` 为正、`ScrollDown` 为负。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WheelDelta {
     /// 净向上滚动的行数（正）。
@@ -275,10 +89,7 @@ pub struct WheelDelta {
 }
 
 impl WheelDelta {
-    /// 单方向**一格**（一次 `ScrollUp` / `ScrollDown` 折算来的滚动量）。
-    ///
-    /// 单事件路径（[`handle_mouse`]）与批路径因此共用同一份折算逻辑，
-    /// 不会出现「批路径滚 3 行、单事件滚 1 行」这种只在一处生效的偏差。
+    /// 单方向**一格**（单事件路径与批路径共用同一份折算逻辑，不会只在一处生效）。
     pub fn one(up: bool) -> Self {
         let mut delta = Self::default();
         delta.push(up);
@@ -294,30 +105,18 @@ impl WheelDelta {
         }
     }
 
-    /// 净滚动量（**事件数**）：正 = 向上（远离底部），负 = 向下（回到贴底）。
-    ///
-    /// 同向抵消后取净值 —— 一次滑动里方向来回抖（触控板常见）时，
-    /// 净位移才是用户真正想要的位移。
+    /// 净滚动量（**事件数**）：正 = 向上；同向抵消取净值（触控板方向来回抖时净位移才是用户想要的）。
     pub fn net(self) -> isize {
         self.up as isize - self.down as isize
     }
 
-    /// 折算成**视觉行**的净位移 —— 正 = 向上（远离底部）。
-    ///
-    /// 这里是 [`WHEEL_ROWS`] 的**唯一**乘算点：`net()` 只数事件，换算集中在 `rows()`，
-    /// 单事件路径与批路径都读它。
+    /// 折算成**视觉行**（正 = 向上）；[`WHEEL_ROWS`] 的**唯一**乘算点 —— 单事件路径与批路径都读它。
     pub fn rows(self) -> isize {
         self.net().saturating_mul(WHEEL_ROWS)
     }
 }
 
-/// 把一批滚轮事件折叠成一个**净滚动量**。
-///
-/// 批内的滚轮事件**只累加方向**（不带坐标）—— 滚轮与坐标无关。
-///
-/// **修饰键不参与**：`⇧` / `⌥` 按住时滚轮照常滚。
-///
-/// 变异：把「同向累加」改成「只取最后一个」⇒ 一次滑动只滚一行的用例红。
+/// 把一批滚轮事件折叠成一个**净滚动量**（批内只累加方向，不带坐标；修饰键不参与）。
 pub fn fold_wheel(events: &[MouseEvent]) -> WheelDelta {
     let mut delta = WheelDelta::default();
     for m in events {
@@ -330,18 +129,9 @@ pub fn fold_wheel(events: &[MouseEvent]) -> WheelDelta {
     delta
 }
 
-/// 一批滚轮事件的滚动入口：按**净量 × [`WHEEL_ROWS`]** 滚一次。
-///
-/// **为什么批内只滚一次**：`scroll` 内部要 `compute_max_scroll` ⇒ 走
-/// `layout.sync`（O(条目数)）。批内逐事件调 `scroll` 就是 8–30 次全量同步。
-/// 净量一次性施加 ⇒ **一次同步**，且位移与逐事件累加**完全等价**（夹取是单调的）。
-///
-/// 净量为 0（方向来回抵消）⇒ **不动视窗**。单事件路径也走本函数
-/// （[`WheelDelta::one`]）—— 位移折算只有一份。
+/// 一批滚轮事件的滚动入口：按**净量 × [`WHEEL_ROWS`]** 滚**一次**（逐事件会 8–30 次全量 `layout.sync`，一次性施加位移等价）。
 pub(crate) fn scroll_wheel_batch(app: &mut App, width: u16, height: u16, delta: WheelDelta) {
-    // 用户主动滚动了 ⇒ 选区里的全局行号已对不上屏幕内容。
-    // 输入框选区不受滚动影响（它是 char 索引，不是行号）⇒ **不清**，
-    // 只丢弃拖选中的冻结偏移（否则下一次拖选的命中映射会沿用旧值）。
+    // 用户主动滚动了 ⇒ 选区里的全局行号已对不上屏幕；输入框选区是 char 索引，**不清**，只丢冻结偏移。
     app.selection.clear();
     app.input_drag = None;
     let net = delta.rows();
@@ -351,14 +141,7 @@ pub(crate) fn scroll_wheel_batch(app: &mut App, width: u16, height: u16, delta: 
     scroll(app, width, height, net);
 }
 
-/// 左键按下：**先清旧选区**，再按落点分派到聊天区或输入框。
-///
-/// 左键是**清除键**：不论旧选区是「已标记待拷」还是「已复制、高亮仍在」，一次左键
-/// 按下就把它清掉（用户看到的「点击一下高亮消失」）。两区都清 —— 切区就是换一个
-/// 选，不能让旧高亮留在另一边。
-///
-/// **分派依据是落点，不是「哪边有内容」**：两个区各自的坐标空间不同（聊天区是全局
-/// 视觉行，输入区是内区局部行 + 显示列），混用会错位。落点在两个区之外时都不建选区。
+/// 左键按下：**先清旧选区**（左键是清除键，两区都清），再按落点分派 —— **依据是落点而非「哪边有内容」**（两区坐标空间不同，混用会错位）。
 fn begin_selection(app: &mut App, m: MouseEvent, width: u16, height: u16) {
     app.selection.clear();
     // 切到聊天区：输入框的拖选态一并作废（否则高亮留在输入框里）。
@@ -385,17 +168,10 @@ fn begin_selection(app: &mut App, m: MouseEvent, width: u16, height: u16) {
     // `top_row` 从 `sync_scroll_state` 取：`compute_max_scroll` **不回**它。
     let top_row = app.sync_scroll_state(width, height, Instant::now()).top_row;
     app.selection.begin(top_row + rel_y, rel_x, Instant::now());
-    // **不在这里脱离跟随**：按下只是记下锚点，一次「点一下」（无拖动）不该冻结视窗。
-    // 真正冻结视窗的是 [`extend_selection`] 里「指针确实离开了按下点」那一刻。
+    // **不在这里脱离跟随**：按下只记锚点，一次「点一下」（无拖动）不该冻结视窗。
 }
 
-/// 按下点在输入框内区 ⇒ 在那里建拖选锚点并冻结滚动偏移，返回 `true`。
-///
-/// 坐标换算（屏幕 → 视觉行 / 显示列）全部经 [`crate::draw::input_geom`]，与渲染
-/// 同源 —— 这是「高亮与文字不错位」的唯一保证。
-///
-/// 越出内区时**钳到边界**（而不是像聊天区那样拒绝）：输入框只有几行，用户很容易
-/// 拖出去一点，钳制符合「拖到哪选到哪」的直觉。
+/// 按下点在输入框内区 ⇒ 在那里建拖选锚点并冻结滚动偏移；坐标换算全经 [`crate::draw::input_geom`]（与渲染同源，这是「高亮与文字不错位」的唯一保证）。越出内区时**钳到边界**（输入框只有几行，拖出去很常见）。
 fn begin_input_drag(app: &mut App, m: MouseEvent, width: u16, height: u16) -> bool {
     let Some((inner, inner_w, offset, inner_h)) = crate::draw::input_geom(app, width, height)
     else {
@@ -416,10 +192,7 @@ fn begin_input_drag(app: &mut App, m: MouseEvent, width: u16, height: u16) -> bo
     true
 }
 
-/// 拖动 / 松开时把屏幕坐标钳进内区，并据钳制方向定 `edge`（触发自动滚动）。
-///
-/// **输入框拖选中优先**：它有自己的坐标空间（内区局部行 + 显示列），不经过
-/// 聊天区的全局视觉行号，故在 `is_dragging()` 之前分派。
+/// 拖动 / 松开时把屏幕坐标钳进内区，并据钳制方向定 `edge`（触发自动滚动）；**输入框拖选中优先**（它不经聊天区的全局视觉行号）。
 fn extend_selection(app: &mut App, m: MouseEvent, width: u16, height: u16) {
     if extend_input_drag(app, m, width, height) {
         return;
@@ -451,22 +224,14 @@ fn extend_selection(app: &mut App, m: MouseEvent, width: u16, height: u16) {
         edge,
         Instant::now(),
     );
-    // **真的开始拖了才冻结视窗**：拖动期间视窗若继续跟着流式输出下移，已选中的
-    // 屏幕坐标就会指向别的内容。
-    //
-    // 判据是「指针离开了按下点」而不是「收到一个 Drag 事件」—— 触控板 / 高精度
-    // 鼠标在单击时也会补发一个坐标相同的 `Drag`，按事件判会把单击重新变成冻结。
+    // **真的开始拖了才冻结视窗**（否则拖动期间视窗跟流式输出下移，已选中的屏幕坐标就指向别的内容）；判据是「指针离开按下点」而非「收到 Drag 事件」（单击时也会补发一个同坐标的 Drag）。
     let (anchor, cursor) = app.selection.bounds();
     if anchor != cursor {
         app.follow = false;
     }
 }
 
-/// 输入框拖选的伸端点：`app.input_drag` 已置位才生效，返回 `true` 表示本事件已消费。
-///
-/// 坐标钳到输入框内区：拖出去（常见于选到行尾）按边界算，不丢选区。
-/// 行号加冻结的 `offset` —— 与按下时的坐标同一套，否则拖选期间一旦重算偏移
-/// （光标移动会触发）选区就会跳。
+/// 输入框拖选的伸端点：`app.input_drag` 已置位才生效；坐标钳到内区，行号加**冻结的** `offset`（否则光标移动触发重算，选区会跳）。
 fn extend_input_drag(app: &mut App, m: MouseEvent, width: u16, height: u16) -> bool {
     let Some(offset) = app.input_drag else {
         return false;
@@ -486,14 +251,9 @@ fn extend_input_drag(app: &mut App, m: MouseEvent, width: u16, height: u16) -> b
     true
 }
 
-/// 松开左键：先把选区转为「已标记」，**随即复制**。
-///
-/// 复制由松手触发而不是右键（见模块文档）：右键在 VS Code 等终端里被 DOM 拦走，
-/// 挂右键就等于那类终端永远复制不了。两端点重合（按下未拖动）⇒ `mark()` 直接清选区，
-/// 此时 `is_active()` 为假，[`copy_marked_selection`] 自然什么都不做。
+/// 松开左键：先把选区转为「已标记」，**随即复制**（不挂右键 —— 右键在部分终端被 DOM 拦走）；两端点重合时 `mark()` 清选区，复制自然无操作。
 fn finish_selection(app: &mut App, m: MouseEvent, width: u16, height: u16) {
-    // 输入框拖选：松手就是复制（与聊天区同一语义）。
-    // 复制**不清**选区 —— 高亮留着，用户才看得见刚拷走哪段；清除交给下一次按下。
+    // 输入框拖选：松手就是复制（与聊天区同一语义），复制**不清**选区。
     if app.input_drag.is_some() {
         extend_input_drag(app, m, width, height);
         app.input_drag = None;
@@ -508,10 +268,7 @@ fn finish_selection(app: &mut App, m: MouseEvent, width: u16, height: u16) {
     copy_marked_selection(app);
 }
 
-/// 把输入框选区写进剪贴板，**保留**选区（高亮不消失）。
-///
-/// 空选区（按下未拖动）⇒ 什么都不做：`selection()` 自己就返回 `None`，不会白写一次
-/// 「已复制 0 字」。
+/// 把输入框选区写进剪贴板，**保留**选区；空选区（按下未拖动）⇒ 什么都不做（不白写一次「已复制 0 字」）。
 fn copy_input_selection(app: &mut App) {
     let Some(text) = app.input.selection_text().map(str::to_owned) else {
         return;
@@ -521,12 +278,7 @@ fn copy_input_selection(app: &mut App) {
     app.pending_clipboard = Some(text);
 }
 
-/// 把选区写进剪贴板，**保留**选区（高亮不消失，用户看得见刚拷走哪段）。
-///
-/// 两个调用方：松手（主路径）与右键（补救）。高亮要等到左键点击、用户主动滚动或
-/// resize 才清。
-///
-/// 无选区时什么也不做 —— 不弹菜单、不粘贴。
+/// 把选区写进剪贴板，**保留**选区（高亮要等左键点击 / 主动滚动 / resize 才清）；无选区时什么也不做。
 fn copy_marked_selection(app: &mut App) {
     if !app.selection.is_active() {
         return;
@@ -535,8 +287,7 @@ fn copy_marked_selection(app: &mut App) {
     let outcome = crate::selection::extract(&app.layout.borrow(), anchor, cursor);
     match outcome {
         crate::selection::ExtractOutcome::Copied(text) => {
-            // 文案带字数：高亮不清时，这是用户**唯一**能看到「真的拷了东西」的地方，
-            // 且字数能让他判断这一段是不是自己想要的。
+            // 文案带字数：高亮不清时，这是用户**唯一**能看到「真的拷了东西」的地方。
             let chars = text.chars().count();
             app.note_status(format!("已复制 {chars} 字"));
             app.pending_clipboard = Some(text);
@@ -567,9 +318,7 @@ pub fn handle_key(
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-    // 补全浮层优先：↑↓ 归浮层；Tab/Enter 填入；Esc 关闭。
-    // **其他键只关闭浮层并把这一下交还给正常处理**（不吞键 —— 用户接着敲的字
-    // 必须进输入框，否则「按错一个键就丢一次输入」）。
+    // 补全浮层优先：↑↓ 归浮层；Tab/Enter 填入；Esc 关闭；**其他键只关闭浮层不吞键**（否则按错一个键就丢一次输入）。
     if handle_completion_key(app, key.code) {
         return;
     }
@@ -578,22 +327,14 @@ pub fn handle_key(
         match key.code {
             KeyCode::Char('c') => {
                 if app.input.selection().is_some() {
-                    // 有选区时 Ctrl-C 是**复制**（GUI 输入框口径）：搜一下就把选区当命令撤了
-                    // 太容易误伤 —— 而退出/取消两个动作另外都还有键（Ctrl-D / Esc / 再按一次
-                    // Ctrl-C 仅限回合中）。
+                    // 有选区时 Ctrl-C 是**复制**（GUI 口径）：把选区当命令撤太容易误伤，而退出/取消另有键。
                     app.pending_clipboard = app.input.selection_text().map(str::to_owned);
                     app.input.begin_move(false);
                     app.input.settle();
                     return;
                 }
                 if app.is_turning {
-                    // 两段式：第一次请求取消，第二次退出。
-                    //
-                    // 只做「取消」是不够的 —— `Boundary::Abort` 是消息，`BasicLoop` 只在
-                    // 轮边界（与工具轮询）里读它，**模型调用期间无人读**。于是一次挂住的
-                    // 模型请求背后，Ctrl-C 按下去毫无反应：UI 不动、进程不退，用户手里
-                    // 就没有杀死本进程的键了（默认流空闲超时 120s × 有界重试，窗口以分钟计）。
-                    // 第二段让「按到不动就再按一次」成为可靠的退出路径，且不夺走第一段的取消语义。
+                    // 两段式：第一次请求取消，第二次退出（`Abort` 是消息，**模型调用期间无人读** ⇒ 挂住时第一次按下去毫无反应，第二段是唯一可靠的退路）。
                     if app.abort_requested {
                         app.should_quit = true;
                     } else {
@@ -614,34 +355,19 @@ pub fn handle_key(
                 app.should_quit = true;
                 return;
             }
-            // `Ctrl+Z` = **退回后台**。raw 模式下终端不再解释 `0x1a`，这个键到得了应用；
-            // 若不管它，按下去毫无反应（与 shell 里 Ctrl-Z 的肌肉记忆冲突）。
-            // 这里只置位：恢复终端与发 `SIGTSTP` 都是 IO，本模块不做（见
-            // `App::pending_suspend`）。**回合中也可以挂起** —— 回合由 app 线程推进，
-            // 挂起期间照常跑，回前台时接上。
+            // `Ctrl+Z` = **退回后台**（raw 模式下 `0x1a` 到得了应用，不管它就毫无反应）：只置位，恢复终端与发 `SIGTSTP` 是 IO（见 `App::pending_suspend`）；回合中也可挂起。
             KeyCode::Char('z') => {
                 app.pending_suspend = true;
                 return;
             }
-            // `Ctrl+A` = **全选输入框**。行首 / 行尾完全交给 `Home` / `End`
-            // （多行时是**当前行**的首尾，语义更窄也更好猜），因此这里让出 `Ctrl+A`
-            // 不丢任何位置动作 —— `Ctrl+E` 仍然保留为行尾的第二个键。
-            //
-            // 全选此前只有 `Ctrl+Shift+A`，而多数终端把 `Ctrl+Shift+字母` 压成同一个
-            // 控制字符（`Ctrl+A`）⇒ 那个键根本按不出来（ADR-0057 记的正是这个代价）。
-            // 挪到裸 `Ctrl+A` 之后，**压不压得成都按得出全选**：能区分修饰键的终端
-            // （`DISAMBIGUATE_ESCAPE_CODES` ⇒ `CSI 97;6u`）里两个键都是全选；
-            // 区分不了的终端里 `Ctrl+Shift+A` 退化成 `Ctrl+A`，还是全选。
+            // `Ctrl+A` = **全选输入框**（行首 / 行尾交给 `Home` / `End`，故让出 `Ctrl+A` 不丢位置动作）：多数终端把 `Ctrl+Shift+字母` 压成同一个控制字符，裸 `Ctrl+A` 才**压不压得成都按得出**。
             KeyCode::Char('a') => app.input.select_all(),
             KeyCode::Char('e') => {
                 app.input.begin_move(false);
                 app.input.cursor_end();
                 return;
             }
-            // `Ctrl+V` = **粘贴系统剪贴板**。终端自己有粘贴键（`Ctrl+Shift+V` / `⌘V`），
-            // 但那是终端把内容塞成 bracketed paste（`Event::Paste`）—— 用户实测
-            // `Ctrl+V` 按了没反应，因为它在 raw 模式下就是控制字符 `0x16`，没人接。
-            // 这里只置位：读剪贴板要起子进程，而本模块不做 IO（见 `App::pending_paste`）。
+            // `Ctrl+V` = **粘贴系统剪贴板**（终端自己的粘贴是 bracketed paste；raw 模式下 `0x16` 没人接）；只置位，读剪贴板要起子进程（见 `App::pending_paste`）。
             KeyCode::Char('v') => {
                 app.pending_paste = true;
                 return;
@@ -652,52 +378,35 @@ pub fn handle_key(
 
     match key.code {
         KeyCode::Esc => {
-            // Esc = **全局取消**：回合中取消回合，命令在飞时取消命令（`/login` 的网络
-            // 往返最长 5s；不取消就只能 Ctrl-C 把整个进程关掉）；两者都不是才后退到
-            // 「清空输入」这条 idle 语义。在飞期间**不动输入框**：用户可能在等的时候
-            // 已经在敲下一条消息，丢掉它比保留更意外。
+            // Esc = **全局取消**：回合中取消回合，命令在飞时取消命令，都不是才退到「清空输入」；在飞期间**不动输入框**（用户可能已经在敲下一条）。
             if app.is_turning || app.command_in_flight {
                 request_abort(boundaries);
-                // **即时反馈**：abort 是消息，只在轮边界（或适配器的 100ms 轮询）被读到
-                // ⇒ 投出去之后界面可能长时间纹丝不动，用户无从区分「Esc 没生效」与
-                // 「正在取消」。故当场补一条系统行；文案说的是「**已请求**取消」——
-                // 回合此刻**尚未**结束，真正的收场消息随后才到。
+                // **即时反馈**：abort 是消息，界面可能纹丝不动 ⇒ 当场补一条系统行，文案说的是「**已请求**取消」。
                 app.transcript
                     .push(crate::transcript::TranscriptLine::System(
                         "已请求取消，正在停止…".into(),
                     ));
-                // 贴底：这行反馈的意义就是「看得见」，用户往上翻着时它不能停在视窗外
-                // （与 Ctrl-C 的取消反馈同口径）。
+                // 贴底：这行反馈的意义就是「看得见」。
                 app.follow = true;
             } else {
                 app.input.clear();
-                // 清空输入框 = 放弃这一轮翻找 ⇒ **退出浏览态**。不清的话游标会留在
-                // 某个旧条目上：此后 `↓` 会把早已丢掉的草稿还回来，而新敲的内容
-                // 也不会被当成草稿（进不了 `prev` 的存草稿分支）。
+                // 清空输入框 = 放弃这一轮翻找 ⇒ **退出浏览态**（否则游标留在旧条目上，`↓` 会还回早已丢掉的草稿）。
                 app.history.reset_nav();
             }
         }
         // Shift/Alt+Enter 换行（Alt 是 macOS Terminal.app 的兜底，设计 §2.3）
         KeyCode::Enter if shift || alt => app.input.insert_char('\n'),
         KeyCode::Enter => submit(app, requests, boundaries),
-        // Ctrl+J 换行。不支持键盘增强协议的终端（Termux 等）里 `Shift+Enter` 与 `Enter`
-        // 发**同一个字节** `\r`，无法区分 —— 故补一个通用的「不提交换行」键。raw 模式下
-        // crossterm 把终止控制符 0x0A 解成 `Char('j') + CONTROL`（实测，非 `Char('\n')`）。
+        // Ctrl+J 换行：不支持键盘增强协议的终端（Termux 等）里 `Shift+Enter` 与 `Enter` 发**同一个字节** `\r`；raw 模式下 0x0A 被解成 `Char('j') + CONTROL`（实测，非 `Char('\n')`）。
         KeyCode::Char('j') if ctrl => app.input.insert_char('\n'),
         KeyCode::Backspace => app.input.backspace(),
         KeyCode::Delete => app.input.delete_forward(),
-        // `Ctrl` + Home/End/↑/↓：**聊天**的首/末尾（与输入光标的一对 `Ctrl+A/E` 呼应）。
-        // 不进入下面的输入层分支：这是对话导航，不应碰输入框的光标与选区。
+        // `Ctrl` + Home/End/↑/↓：**聊天**的首/末尾（不进入下面的输入层分支 —— 这是对话导航）。
         KeyCode::Home if ctrl => jump_to_start(app, width, height),
         KeyCode::End if ctrl => app.jump_to_end(),
         KeyCode::Up if ctrl => jump_to_start(app, width, height),
         KeyCode::Down if ctrl => app.jump_to_end(),
-        // 方向键在**输入光标与选区**这一层的分工（readline / GUI 输入框同口径）：
-        // - 裸键：移动光标、丢弃选区；`↑↓` **先给输入框**（多行时按视觉行上下），
-        //   已到首/末行才回落历史与聊天滚动 —— 这跟「多行输入框里 ↑ 直接跳历史」
-        //   互斥：有软换行的输入框里 ↑ 是编辑操作，不是导航操作。
-        // - `Shift`：扩选（锚点钉在移动前的位置）；`Ctrl` / `Alt`：按词移动。
-        // - `Ctrl+Shift+←/→`：按词扩选（终端发的是 `CSI 1;6D` 这类，修饰键两个都有）。
+        // 方向键分层：裸键移光标并丢弃选区（`↑↓` **先给输入框**按视觉行走，到首/末行才回落历史与滚动）；`Shift` 扩选；`Ctrl`/`Alt` 按词移动；`Ctrl+Shift+←/→` 按词扩选。
         KeyCode::Left
         | KeyCode::Right
         | KeyCode::Home
@@ -762,15 +471,13 @@ pub fn handle_key(
             app.selection.clear();
             scroll(app, width, height, -page_rows(app, width, height))
         }
-        // Tab：输入 `/` 开头时按前缀开补全浮层（无命中 / 不以 `/` 开头 = no-op）。
-        // 候选含 skill（与 `submit` 的解析同源，见模块文档）。
+        // Tab：输入以 `/` 开头时按前缀开补全浮层（候选含 skill；无命中或不以 `/` 开头 = no-op）。
         KeyCode::Tab => {
             if let Some(state) = completion::open_with_skills(&app.input.text, &app.view.skills) {
                 app.completion = Some(state);
             }
         }
-        // ⌥b / ⌥f：readline 的词移动别名。macOS Terminal.app 若把 ⌥← 映射成
-        // `ESC b`，到这里就是 `Char('b') + ALT` —— 与上面的 `Left + ALT` 同源但不同形。
+        // ⌥b / ⌥f：readline 的词移动别名（Terminal.app 把 ⌥← 发成 `ESC b`，与 `Left + ALT` 同源不同形）。
         KeyCode::Char('b') if alt => app.input.cursor_word_left(),
         KeyCode::Char('f') if alt => app.input.cursor_word_right(),
         // 字符输入（Ctrl-* 已在上面 return）
@@ -779,10 +486,7 @@ pub fn handle_key(
     }
 }
 
-/// 补全浮层打开时的键位（设计 §2.4）。
-///
-/// 返回 `true` = 这一下已被浮层消费；`false` = 浮层在本次按键里被关掉，
-/// 调用方应**继续按正常键处理**（含浮层本来就关着的情况）。
+/// 补全浮层打开时的键位；`true` = 已被浮层消费，`false` = 调用方应**继续按正常键处理**。
 fn handle_completion_key(app: &mut App, code: KeyCode) -> bool {
     if app.completion.is_none() {
         return false;
@@ -821,9 +525,7 @@ fn handle_completion_key(app: &mut App, code: KeyCode) -> bool {
     }
 }
 
-/// `PageUp` / `PageDown` 的步长 —— **视窗高度 − 1** 行（留一行重叠，便于对位）。
-///
-/// 与终端尺寸相关：视窗越高，翻页越多。
+/// `PageUp` / `PageDown` 的步长 —— **视窗高度 − 1** 行（留一行重叠便于对位）。
 fn page_rows(app: &App, width: u16, height: u16) -> isize {
     let (_, inner_h) = crate::draw::chat_viewport(app, width, height);
     (inner_h as isize).saturating_sub(1).max(1)
@@ -841,10 +543,7 @@ pub(crate) fn scroll(app: &mut App, width: u16, height: u16, delta: isize) {
     scroll_with_max(app, max, delta);
 }
 
-/// [`scroll`] 的夹取部分：调用方**已经持有** `max_scroll` 时用它，省一次全量布局同步。
-///
-/// `compute_max_scroll` 内部会走 `layout.sync`（O(条目数)），而拖动期间内容不变 ⇒
-/// `max` 每拍相同。`selection::drag_tick` 已经算过一次，不该再算一次。
+/// [`scroll`] 的夹取部分：调用方**已持有** `max_scroll` 时用它，省一次全量布局同步（拖动期间内容不变，每拍相同）。
 pub(crate) fn scroll_with_max(app: &mut App, max: usize, delta: isize) {
     let next = if delta >= 0 {
         app.scroll_offset.saturating_add(delta as usize).min(max)
@@ -861,8 +560,7 @@ fn submit(app: &mut App, requests: &Sender<Request>, boundaries: &Sender<Boundar
     let text = app.input.take();
     app.completion = None;
     if text.trim().is_empty() {
-        // 空提交也把输入框清空了 ⇒ 浏览态一并结束（见 Esc 分支的同一条理由）。
-        // 注意不能靠 `record` 办这事：它只在非空时被调。
+        // 空提交也把输入框清空了 ⇒ 浏览态一并结束（不能靠 `record`：它只在非空时被调）。
         app.history.reset_nav();
         return;
     }
@@ -873,20 +571,13 @@ fn submit(app: &mut App, requests: &Sender<Request>, boundaries: &Sender<Boundar
     dispatch(app, requests, boundaries, action);
 }
 
-/// 把一段历史文本回填进输入框（光标落到末尾）。
-///
-/// 走 [`InputBuffer::clear`] + [`InputBuffer::insert_str`]：`cursor` 是 char 索引，
-/// 直接改 `text` 会让光标与多字节内容错位。
+/// 把一段历史文本回填进输入框（光标落到末尾）；走 `clear` + `insert_str`（直接改 `text` 会让光标与多字节内容错位）。
 fn set_input(app: &mut App, text: &str) {
     app.input.clear();
     app.input.insert_str(text);
 }
 
-/// 分派一个**已解析**的 [`Action`]。
-///
-/// 从 [`submit`] 里抽出来，是为了让 `parse` 目前**不产出**的动作（如
-/// [`Action::Abort`]）也能被直接构造并测到其处理路径 —— 否则那一支天然是
-/// 不可达代码，既没有测试，也说不清它还对不对。
+/// 分派一个**已解析**的 [`Action`]；从 [`submit`] 抽出，好让 `parse` 目前**不产出**的动作（如 [`Action::Abort`]）也能被测到。
 fn dispatch(
     app: &mut App,
     requests: &Sender<Request>,
@@ -896,8 +587,7 @@ fn dispatch(
     match action {
         Action::None => {}
         Action::Request(req) => {
-            // `!cmd` 是**直执行**：不产生回合，但真执行要等 app 侧拿到请求才发生。
-            // 当场回显一行，让用户看到已受理。
+            // `!cmd` 是**直执行**（不产生回合）：当场回显一行，让用户看到已受理。
             if let Request::RunShell { command } = &req {
                 app.transcript
                     .push(crate::transcript::TranscriptLine::System(format!(
@@ -905,18 +595,7 @@ fn dispatch(
                     )));
                 app.follow = true;
             }
-            // **回合进行中的普通消息 ⇒ steering 插话**（不排到下一回合）。
-            //
-            // 通路两端本来就是齐的：`BasicLoop` 在**轮边界**取 `Boundary::Steer(msg)` 后
-            // append 进会话并 emit `UserMessage`；TUI 的 `apply_event` 在
-            // `is_turning == true` 时把这条 `UserMessage` 渲染成**用户行**。
-            // 缺的只是生产者 —— 就是这里。
-            //
-            // **为什么不是「排到下一回合」**：那要等本回合彻底结束（可能是一个 965 秒的
-            // 工具调用）才轮到，用户的追问在这段时间里完全无效。
-            //
-            // 只对 `Request::Prompt` 生效：`/new` / `/model` 这类**控制操作**仍走
-            // `Request`（它们改的是接线器状态，不能当「插话」塞进对话）。
+            // **回合中的普通消息 ⇒ steering 插话**（不排到下一回合）：投 `Boundary::Steer(msg)`，`BasicLoop` 在轮边界 append 并 emit `UserMessage`，UI 把它渲染成用户行（否则要等整个回合跑完，可能是一个 965 秒的工具调用）；只对 `Request::Prompt` 生效，控制操作仍走 `Request`。
             if let Request::Prompt(msg) = &req {
                 if app.is_turning {
                     app.note_steered(message_text(msg));
@@ -925,14 +604,7 @@ fn dispatch(
                 }
                 app.begin_local_turn(message_text(msg));
             }
-            // **回合中的 `/compact` 走轮边界**（信道 ②），不排进 `request_rx`。
-            //
-            // `request_rx` 只在**回合之间**被消费 ⇒ 回合中投的 `Request::Compact`
-            // 要等整个回合跑完（可能几分钟）。压缩本就是轮边界动作（自动压缩就在
-            // `BasicLoop` 的轮边界）⇒ 回合中改投 `Boundary::Compact`，下一轮边界
-            // 立即执行。
-            //
-            // 当场补一行反馈：事件要等压缩真跑完才到，而用户此刻需要知道「敲进去了」。
+            // **回合中的 `/compact` 走轮边界**（`request_rx` 只在回合之间被读，排队要等几分钟）；压缩本就是轮边界动作，故改投 `Boundary::Compact`；当场补一行反馈。
             if matches!(req, Request::Compact) && app.is_turning {
                 app.transcript
                     .push(crate::transcript::TranscriptLine::System(
@@ -942,17 +614,7 @@ fn dispatch(
                 send_boundary(boundaries, Boundary::Compact);
                 return;
             }
-            // `/goal clear` 是**双信道**动作：两条都**无条件**投，不看是否在回合中。
-            //
-            // 目标状态只在 `request_rx` 上被消费，而它在**回合之间**才被读 ⇒ 回合中
-            // 投出的作废请求要等整个回合跑完（可能上百轮）才生效，这期间追问会按旧目标
-            // 一直继续。故同时投一条 `Boundary::Abort`：它在**轮边界**被消费，当回合立刻
-            // 收尾。倒过来，回合之间投 `Abort` 是无害的（新回合开头的残留 `Abort` 会被
-            // 排空丢弃），回合中投 `Request` 也是无害的（排队，等到回合之间再清状态）。
-            //
-            // **顺序固定：先边界、后请求。** 边界立刻打断，请求随后排队等回合之间被读；
-            // 反过来则边界可能先于请求被读到 —— 状态机看到「还在跑但没有目标」，收卷
-            // 逻辑会读到半截状态。
+            // **`/goal clear` 是双信道动作**（无条件两条都投）：`Request` 只在回合之间被读（要等上百轮），故同时投 `Boundary::Abort` 让当回合收尾；**顺序固定先边界后请求**（反过来状态机会读到「还在跑但没有目标」的半截状态）。
             if matches!(req, Request::SetGoal { text: None }) {
                 // 当场反馈：两条消息都要等各自的消费点，用户此刻需要知道「敲进去了」。
                 app.transcript
@@ -964,12 +626,7 @@ fn dispatch(
                 send_request(app, requests, req);
                 return;
             }
-            // **回合中的 `/clear` 请求照常投出**，但不当场清屏。
-            //
-            // 不静默丢弃：`request_rx` 只在**回合之间**被消费 ⇒ 请求天然排到下一回合
-            // 边界执行（那时清屏是安全的）。
-            // 不当场清屏：否则正在跑的回合的输出会被抹掉，用户看到一片空白而回合
-            // 仍在写屏。
+            // **回合中的 `/clear` 照常投出**（自然排到回合之间执行），但**不当场清屏**（否则正在跑的输出被抹掉、用户看到一片空白）。
             if matches!(req, Request::ClearSession) && app.is_turning {
                 app.transcript
                     .push(crate::transcript::TranscriptLine::System(
@@ -977,8 +634,7 @@ fn dispatch(
                     ));
                 app.follow = true;
             }
-            // 同上：`RunShell` 不走 steering（那是给 `Prompt` 的），回合中投出只会排队，
-            // 故当场说明它何时执行。
+            // `RunShell` 不走 steering（那是给 `Prompt` 的），回合中投出只会排队，故当场说明何时执行。
             if matches!(req, Request::RunShell { .. }) && app.is_turning {
                 app.transcript
                     .push(crate::transcript::TranscriptLine::System(
@@ -991,16 +647,14 @@ fn dispatch(
         Action::Quit => app.should_quit = true,
         Action::Abort => request_abort(boundaries),
         Action::Local(local) => {
-            // 需要发请求的本地动作要先**析出载荷**（`apply_local` 会消费掉 `local`）。
-            // 两者的共同点：UI 先本地生效，再把真值单向同步给 app 持久化。
+            // 需要发请求的本地动作要先**析出载荷**（`apply_local` 会消费掉 `local`）；两者都是 UI 先本地生效，再把真值单向同步给 app 持久化。
             let is_thinking = matches!(local, commands::LocalAction::Thinking(_));
             let theme = match &local {
                 commands::LocalAction::Theme(kind) => Some(*kind),
                 _ => None,
             };
             commands::apply_local(app, local);
-            // `/thinking`：`apply_local` 已改写 `app.thinking_visible`，这里把改写后
-            // 的真值回传。
+            // `/thinking`：`apply_local` 已改写 `app.thinking_visible`，这里把改写后的真值回传。
             if is_thinking {
                 send_request(
                     app,
@@ -1010,9 +664,7 @@ fn dispatch(
                     },
                 );
             }
-            // `/theme <name>`：`apply_local` 已调 `app.set_theme`，这里只把**已解析
-            // 出的规范名**（kebab-case）交给 app 落盘。协议只承载名字而不承载
-            // `ThemeKind` —— 解析归 owner crate（见 `Request::SetTheme`）。
+            // `/theme <name>`：只把**已解析出的规范名**（kebab-case）交给 app 落盘（协议不承载 `ThemeKind`）。
             if let Some(kind) = theme {
                 send_request(
                     app,
@@ -1037,18 +689,12 @@ fn send_request(app: &mut App, requests: &Sender<Request>, req: Request) {
     }
 }
 
-/// 回合中插话：投 `Boundary::Steer` 给 `BasicLoop` 的**轮边界**。
-///
-/// 与 [`request_abort`] 同一形态（`try_send` + 满则 `blocking_send`）：
-/// 队列满时**绝不静默丢掉用户输入** —— 消费者只在轮边界拉，短期内必满。
+/// 回合中插话：投 `Boundary::Steer` 给 `BasicLoop` 的**轮边界**（`try_send` 满则 `blocking_send`，绝不静默丢掉用户输入）。
 fn send_steer(boundaries: &Sender<Boundary>, message: Message) {
     send_boundary(boundaries, Boundary::Steer(message));
 }
 
-/// 投一条边界消息（轮边界信道 ②）。
-///
-/// `try_send` + 满则 `blocking_send`：队列满时**绝不静默丢掉** —— 消费者只在
-/// 轮边界拉，短期内必满。`Disconnected` 时阻塞版立即返回 `Err`，不会挂住 UI 线程。
+/// 投一条边界消息（轮边界信道 ②）：`try_send` + 满则 `blocking_send`（绝不静默丢掉；`Disconnected` 时阻塞版立即返回，不会挂住 UI 线程）。
 fn send_boundary(boundaries: &Sender<Boundary>, boundary: Boundary) {
     if let Err(err) = boundaries.try_send(boundary) {
         let _ = boundaries.blocking_send(err.into_inner());
@@ -1059,7 +705,6 @@ fn send_boundary(boundaries: &Sender<Boundary>, boundary: Boundary) {
 fn request_abort(boundaries: &Sender<Boundary>) {
     if let Err(err) = boundaries.try_send(Boundary::Abort) {
         // 队列满（消费者只在轮边界拉）：退化为阻塞投递，绝不静默丢掉取消。
-        // Disconnected 时阻塞版立即返回 Err，不会挂住 UI 线程。
         let _ = boundaries.blocking_send(err.into_inner());
     }
 }
@@ -1075,11 +720,7 @@ mod tests {
     use ys_core::{ContentBlock, EffortLevel, Role};
     use ys_protocol::Outbound;
 
-    /// 四条端点都留着 —— 两端都活着才是「信道通了」的语义，
-    /// 只留发送端会让 `try_send` 直接 Disconnected，测试会测出假象。
-    ///
-    /// 接收端用 `RefCell` 包起来，好让 `&self` 就能取（否则每个测试都要
-    /// `let mut ch`，而多数测试根本不取消息 → `unused_mut` 警告）。
+    /// 四条端点都留着 —— 只留发送端会让 `try_send` 直接 `Disconnected`，测试会测出假象；接收端用 `RefCell` 包着，好让 `&self` 就能取。
     struct TestChannels {
         req_tx: Sender<Request>,
         req_rx: std::cell::RefCell<mpsc::Receiver<Request>>,
@@ -1210,12 +851,7 @@ mod tests {
         assert_eq!(a.input.text, "\n");
     }
 
-    /// Ctrl+J（终止控制符 0x0A）：raw 模式下 crossterm 解成 `Char('j') + CONTROL`
-    /// （实测，**不是** `Char('\n')`）。这是**不支持键盘增强协议的终端**（如 Termux）
-    /// 里唯一可用的「不提交换行」键 —— 那些终端的 `Shift+Enter` 与 `Enter` 发同一个
-    /// 字节 `\r`，无法区分（见模块文档的键位说明）。
-    ///
-    /// 变异：删掉处理里的 `KeyCode::Char('j') if ctrl` 臂 ⇒ Ctrl+J 变 no-op ⇒ 本用例红。
+    /// Ctrl+J（终止控制符 0x0A）— raw 模式下 crossterm 解成 `Char('j') + CONTROL`（**不是** `Char('\n')`）；不支持键盘增强协议的终端（如 Termux）里 `Shift+Enter` 与 `Enter` 发同一个字节 `\r`，故这是唯一可用的「不提交换行」键。
     #[test]
     fn test_ctrl_j_inserts_newline_not_submit() {
         let ch = channels();
@@ -1320,12 +956,7 @@ mod tests {
         assert_eq!(ch.next_boundary().unwrap(), Boundary::Abort);
     }
 
-    /// **回归（每次都必须能杀死进程）**：turn 中 **第二次** Ctrl-C 必须退出。
-    ///
-    /// 取消是**消息**（`Boundary::Abort` 只在轮边界 / 工具轮询里被读到），而一次
-    /// 模型调用期间无人读它 —— 于是「turn 中 Ctrl-C 只取消」在真实终端里表现为
-    /// **按了毫无反应**：UI 不动、进程不退，用户唯一的手动退出键失效。
-    /// 本用例钉住第二段语义：第一次请求取消，第二次直接退出（Ctrl-C 永远能杀死本进程）。
+    /// **回归**：turn 中 **第二次** Ctrl-C 必须退出（取消是消息，模型调用期间无人读它 ⇒「只取消」在真实终端里就是按了毫无反应）。
     #[test]
     fn test_ctrl_c_second_press_quits_while_turning() {
         let ch = channels();
@@ -1359,13 +990,7 @@ mod tests {
         assert!(a.input.text.is_empty(), "idle Esc 清空输入");
     }
 
-    /// **N7：回合中按 Esc ⇒ transcript 立即多出一条系统行**（即时反馈）。
-    ///
-    /// `Boundary::Abort` 是消息，只在轮边界（或适配器的 100ms 轮询）被读到 ⇒
-    /// 投出去之后界面可能长时间纹丝不动，用户无从区分「Esc 没生效」与「正在取消」。
-    /// 故 Esc 投 abort 的**同一次按键处理内**必须落一条系统行。
-    ///
-    /// 变异：把 Esc 分支里的系统行去掉 ⇒ 本测试变红。
+    /// **N7：回合中按 Esc ⇒ transcript 立即多出一条系统行** —— `Abort` 是消息，不补这一行界面就长时间纹丝不动。
     #[test]
     fn test_esc_while_turning_appends_system_line() {
         let ch = channels();
@@ -1389,10 +1014,7 @@ mod tests {
         );
     }
 
-    /// **回归（回合外按 Esc 不多出系统行）**：idle 时 Esc 的语义是「清空输入」，
-    /// 没有 abort 可投 ⇒ **不得**追加系统行（否则每次清输入都像取消了一次）。
-    ///
-    /// 变异：把系统行移到 `if` 之外（idle 也写）⇒ 本测试变红。
+    /// **回归**：idle 时 Esc 的语义是「清空输入」，没有 abort 可投 ⇒ **不得**追加系统行。
     #[test]
     fn test_esc_when_idle_appends_no_system_line() {
         let ch = channels();
@@ -1410,12 +1032,7 @@ mod tests {
         assert!(ch.next_boundary().is_none(), "回合外不投 Abort");
     }
 
-    /// **回归（Esc 不是两段式）**：Ctrl-C 是「取消 → 再按退出」的两段式，
-    /// Esc 只是取消。两段式是 **Ctrl-C 专属**的退出保障；若 Esc 也置
-    /// `abort_requested`，用户按完 Esc 再按 Ctrl-C 就会**直接退出进程**，
-    /// 跳过了「先取消、等它停」这一步。
-    ///
-    /// 变异：把 Esc 分支也置 `abort_requested = true` ⇒ 本测试变红。
+    /// **回归**：Esc 不是两段式 —— 若它也置 `abort_requested`，用户按完 Esc 再按 Ctrl-C 就会跳过「先取消、等它停」直接退出。
     #[test]
     fn test_esc_does_not_set_abort_requested() {
         let ch = channels();
@@ -1428,12 +1045,7 @@ mod tests {
         assert!(!a.abort_requested, "Esc 不是两段式，不得置 abort_requested");
     }
 
-    /// **回归（命令在飞时 Esc 要能取消）**：`/login` 这类命令会做一次网络往返
-    /// （`/v1/models`，最长 5s，TCP 挂起时更久），而命令不经过 `BasicLoop` —— 没有任何
-    /// 人会去读 `Boundary`。若 Esc 只认 `is_turning`，这段时间里按 Esc 就毫无反应，
-    /// 用户只能 Ctrl-C 关掉整个进程。本用例钉住：在飞态的 Esc 也要投 `Abort`。
-    ///
-    /// 变异：把 Esc 的判断改回只看 `is_turning` ⇒ 第一个断言变红。
+    /// **回归**：命令在飞时（`/login` 的网络往返，最多 5s）Esc 也要投 `Abort` —— 命令不经过 `BasicLoop`，只看 `is_turning` 就是毫无反应。
     #[test]
     fn test_esc_sends_abort_while_command_in_flight() {
         let ch = channels();
@@ -1463,10 +1075,7 @@ mod tests {
         assert_eq!(a.input.text, "第二条", "取消命令不该清掉用户新敲的字");
     }
 
-    /// 在飞态由**任意一条出站消息**清除：`app_loop` 处理完每个请求都会刷一条
-    /// `Outbound::View`，故命令收场后 Esc 必须退回「清空输入」的 idle 语义。
-    ///
-    /// 变异：漏掉 `apply_outbound` 里的清位 ⇒ 完成后 Esc 仍投 Abort（且不再清输入）。
+    /// 在飞态由**任意一条出站消息**清除（每次请求都会刷一条 `Outbound::View`），故命令收场后 Esc 必退回「清空输入」。
     #[test]
     fn test_command_in_flight_cleared_by_any_outbound() {
         let ch = channels();
@@ -1491,11 +1100,7 @@ mod tests {
         assert!(a.input.text.is_empty(), "收场后的 Esc 回到清空输入");
     }
 
-    /// **排队路径的 Esc 取消**：`!cmd` 在回合中投出后会排队很久，期间的回合事件经由
-    /// `apply_outbound` 把在飞位清掉 ⇒ 它真正开跑时必须靠 `Outbound::RequestStarted`
-    /// 重亮，否则 Esc 退回 idle 语义、取消不了一条可能跑满 300s 的命令。
-    ///
-    /// 变异：把 `apply_outbound` 的例外去掉（恢复无条件清位）⇒ 第二个断言变红。
+    /// **排队路径的 Esc 取消**：`!cmd` 排队期间会被 `apply_outbound` 清掉在飞位，真开跑时靠 `Outbound::RequestStarted` 重亮。
     #[test]
     fn test_request_started_restores_command_in_flight() {
         let ch = channels();
@@ -1532,17 +1137,7 @@ mod tests {
         assert_eq!(a.input.text, "草稿", "取消命令不该清掉用户新敲的字");
     }
 
-    /// **回合中提交普通消息 ⇒ 走 `Boundary::Steer`，不走 `Request::Prompt`**。
-    ///
-    /// 承重的三点：
-    ///  1. 边界信道收到 `Steer`，且正文就是用户敲的那句；
-    ///  2. **请求信道一条都没有** —— 否则它会排到本回合之后才生效（可能是一个 965 秒
-    ///     的工具调用），追问在这段时间里完全无效；
-    ///  3. 本地**立即回显**用户行（否则工具跑 16 分钟就 16 分钟看不到自己刚发的消息），
-    ///     并登记一次回声抑制（底下 `BasicLoop` 在轮边界 emit 的 `UserMessage` 是它的回声）。
-    ///
-    /// 变异：把 `if app.is_turning` 删掉（恒走 `begin_local_turn` + `Request::Prompt`）
-    /// ⇒ 断言 1、2 变红。
+    /// **回合中提交普通消息 ⇒ 走 `Boundary::Steer`，不走 `Request::Prompt`**：正文就是用户敲的那句；请求信道一条都没有；本地立即回显用户行并登记回声抑制。
     #[test]
     fn submit_while_turning_is_steered_not_queued() {
         let ch = channels();
@@ -1587,8 +1182,6 @@ mod tests {
     }
 
     /// **回合中提交插话不得重置回合态**（时钟 / 轮号 / 已按下的 Ctrl-C）。
-    ///
-    /// 变异：把 `note_steered` 换成 `begin_local_turn` ⇒ 三条断言全红。
     #[test]
     fn steered_message_does_not_reset_turn_state() {
         let ch = channels();
@@ -1614,11 +1207,6 @@ mod tests {
     }
 
     /// **回合中提交插话 ⇒ 回到底部跟随**（用户显式敲了回车，期望看到回应）。
-    ///
-    /// 回归：`note_steered` 曾不碰 `follow`，于是先上翻看过历史再插话的用户会被
-    /// 永久留在旧位置 —— 自己那条回显与模型后续输出全落在视窗之下。
-    ///
-    /// 变异：删掉 `note_steered` 里的 `follow = true` / `scroll_offset = 0` ⇒ 两条断言红。
     #[test]
     fn note_steered_returns_to_following() {
         let mut a = app_scrollable();
@@ -1633,15 +1221,7 @@ mod tests {
         assert_eq!(a.scroll_offset, 0, "跟随 ⇒ 偏移归零");
     }
 
-    /// **回合中 `/compact` ⇒ 走 `Boundary::Compact`，不走 `Request::Compact`**。
-    ///
-    /// 承重的三点：
-    ///  1. 边界信道收到 `Compact` —— 它在下一个轮边界立即执行；
-    ///  2. **请求信道一条都没有** —— 否则要等整个回合跑完（可能几分钟）；
-    ///  3. 本地**立即出反馈行** —— 压缩事件要等真跑完才到，用户此刻需要知道敲进去了。
-    ///
-    /// 变异：把 `dispatch` 里那个 `matches!(req, Request::Compact) && app.is_turning`
-    /// 分支删掉 ⇒ 断言 1、2 变红（退回排队路径）。
+    /// **回合中 `/compact` ⇒ 走 `Boundary::Compact`，不走 `Request::Compact`**：请求信道一条都没有；下一个轮边界立即执行；本地立即出反馈行。
     #[test]
     fn compact_while_turning_goes_to_boundary() {
         let ch = channels();
@@ -1676,8 +1256,6 @@ mod tests {
     }
 
     /// **空闲时 `/compact` 仍走 `Request::Compact`**（外层循环立即处理，无需等轮边界）。
-    ///
-    /// 变异：把 `app.is_turning` 守卫去掉（恒走边界）⇒ 本用例红。
     #[test]
     fn compact_while_idle_stays_a_request() {
         let ch = channels();
@@ -1703,15 +1281,7 @@ mod tests {
         );
     }
 
-    /// **回合中 `/clear` ⇒ 照常发 `Request::ClearSession`，并当场给一行提示**。
-    ///
-    /// 承重三点：
-    ///  1. 请求信道收到 `ClearSession` —— 不静默丢弃（`request_rx` 只在回合之间被消费，
-    ///     请求天然排到下一回合边界）；
-    ///  2. **不当场清屏** —— 否则正在跑的回合输出会被抹掉；
-    ///  3. 本地**立即出反馈行** —— 清屏要等回合结束才发生，用户此刻需要知道敲进去了。
-    ///
-    /// 变异：删掉 `dispatch` 里 `is_turning` 分支的提示行 ⇒ 本用例的断言 3 变红。
+    /// **回合中 `/clear` ⇒ 照常发 `Request::ClearSession`**（不静默丢弃）**+ 不当场清屏 + 立即出反馈行**。
     #[test]
     fn clear_while_turning_defers_screen_but_reports() {
         let ch = channels();
@@ -1745,10 +1315,7 @@ mod tests {
         assert!(a.is_turning, "请求清空不改回合态");
     }
 
-    /// **空闲时 `/clear` 不发提示行** —— 请求立即执行，清屏由随后的
-    /// `Outbound::SessionCleared` 做，本地不需要先行占位。
-    ///
-    /// 变异：把 `is_turning` 守卫去掉（恒推提示行）⇒ 本用例红。
+    /// **空闲时 `/clear` 不发提示行** —— 清屏由随后的 `Outbound::SessionCleared` 做。
     #[test]
     fn clear_while_idle_sends_request_without_hint_line() {
         let ch = channels();
@@ -1767,8 +1334,6 @@ mod tests {
     }
 
     /// `!cmd` 空闲提交：**当场回显一行 + 投 `RunShell` + 进在飞态**，但不产生回合。
-    ///
-    /// 变异：删掉 `dispatch` 里的 `RunShell` 回显段 ⇒ 断言 2 变红。
     #[test]
     fn test_dispatch_run_shell_sends_request_and_echoes() {
         let ch = channels();
@@ -1801,8 +1366,6 @@ mod tests {
     }
 
     /// **回合中 `!cmd` ⇒ 排队（等本回合结束执行），并当场说明**。
-    ///
-    /// 变异：删掉 `is_turning` 分支的排队提示 ⇒ 断言 1 变红。
     #[test]
     fn test_dispatch_run_shell_while_turning_queues() {
         let ch = channels();
@@ -1838,23 +1401,7 @@ mod tests {
         assert!(a.is_turning, "回合状态不被 shell 命令打断");
     }
 
-    /// `/goal clear` 是**双信道**动作：边界（回合内立刻收尾）+ 请求（回合之间清目标）。
-    ///
-    /// 承重的三点：
-    ///  1. 边界信道收到 `Boundary::Abort` —— 回合内下一个轮边界立即打断；
-    ///  2. 请求信道收到 `SetGoal { text: None }` —— 回合之间把目标状态清掉；
-    ///  3. **各恰好一条**，不多不少。
-    ///
-    /// 两条**无条件**投（不看 `is_turning`），故本用例把「空闲」与「回合中」两种状态
-    /// 各验一遍。
-    ///
-    /// 变异：
-    /// - 把 `matches!(req, Request::SetGoal { text: None })` 那一支加回
-    ///   `&& app.is_turning` 守卫（照搬 `/compact` 的形状）⇒ 空闲那一段变红（只剩请求）；
-    /// - 删掉整支、让它走普通投递 ⇒ 两段的边界断言都红。
-    ///
-    /// ⓘ 投递**先后**（先边界、后请求）本用例抓不到：两条是独立信道，接收端天然
-    /// 观测不到跳信道的先后。那条契约由 `dispatch` 里的注释与回合内的实际行为守着。
+    /// `/goal clear` 是**双信道**动作：边界收一条 `Abort`（回合内立刻收尾）+ 请求收一条 `SetGoal { text: None }`（回合之间清目标），**各恰好一条**；两条无条件投。
     #[test]
     fn goal_clear_sends_both_channels_boundary_first() {
         let ch = channels();
@@ -1892,11 +1439,7 @@ mod tests {
         assert!(ch.next_request().is_none(), "请求恰好一条");
     }
 
-    /// `SetGoal { text: Some(_) }`（设定目标）只走命令信道：目标是回合之间的状态，
-    /// 定目标**不该**打断正在跑的回合。
-    ///
-    /// 变异：把 `matches!` 写成 `Request::SetGoal { .. }`（不看 `text`）⇒ 本用例红
-    /// （边界信道会多出一条 `Abort`，正在跑的回合被误杀）。
+    /// `SetGoal { text: Some(_) }`（设定目标）只走命令信道 —— 定目标**不该**打断正在跑的回合。
     #[test]
     fn goal_set_sends_request_only() {
         let ch = channels();
@@ -1918,11 +1461,7 @@ mod tests {
         );
     }
 
-    /// `/goal clear` 投出去就当场给一行反馈：两条消息都要等各自的消费点（轮边界 /
-    /// 回合之间），用户此刻需要知道「敲进去了」。文案说「作废」（目标作废），
-    /// 不是「取消」（那会被读成取消回合）。
-    ///
-    /// 变异：删掉 `dispatch` 里那一行 `transcript.push` ⇒ 本用例红。
+    /// `/goal clear` 投出去就当场给一行反馈；文案说「作废」（目标作废），不是「取消」。
     #[test]
     fn goal_clear_shows_feedback() {
         let ch = channels();
@@ -1943,9 +1482,7 @@ mod tests {
         assert!(a.follow, "提示行落下后贴底");
     }
 
-    /// 空闲时提交**仍是** `Request::Prompt`（既有行为逐字节不变）。
-    ///
-    /// 变异：把 `app.is_turning` 判成恒真 ⇒ 变红。
+    /// 空闲时提交**仍是** `Request::Prompt`。
     #[test]
     fn submit_while_idle_still_sends_a_prompt_request() {
         let ch = channels();
@@ -2001,13 +1538,7 @@ mod tests {
         assert!(a.should_quit);
     }
 
-    /// `Ctrl+Z` = **退回后台**：只置位挂起意图（恢复终端与发 `SIGTSTP` 是 IO，归
-    /// `run.rs`），既不退出也不取消回合。
-    ///
-    /// 变异：
-    /// - 删 `Char('z')` 那一臂 ⇒ 本用例红（`Ctrl+Z` 变 no-op）；
-    /// - 写成 `should_quit = true` ⇒ 第二个断言红（挂起不是退出）；
-    /// - 写成 `request_abort` ⇒ 第三个断言红（回合中挂起不该丢掉这一回合）。
+    /// `Ctrl+Z` = **退回后台**：只置位挂起意图（恢复终端与发 `SIGTSTP` 是 IO，归 `run.rs`），既不退出也不取消回合。
     #[test]
     fn test_ctrl_z_requests_suspend_not_quit() {
         let ch = channels();
@@ -2027,8 +1558,7 @@ mod tests {
         assert!(a.is_turning, "回合照旧跑，回前台接上");
     }
 
-    /// 挂起意图只能消费一次：`run.rs` 用 `take()` 取它，取完即清 —— 否则一次 `Ctrl+Z`
-    /// 会让每一轮都重新挂起。
+    /// 挂起意图只能消费一次（`run.rs` 用 `take()` 取），否则一次 `Ctrl+Z` 会每轮重新挂起。
     #[test]
     fn test_ctrl_z_intent_is_one_shot() {
         let ch = channels();
@@ -2045,15 +1575,7 @@ mod tests {
         assert!(!a.pending_suspend, "take 之后必须为假");
     }
 
-    /// **滚轮滚的是聊天，不是输入历史** —— 这正是接管滚轮的理由（ADR-0050）。
-    ///
-    /// 关键前提：`history` **非空**（否则 `ScrollUp` 与「`↑` 回落滚动」看起来一样，
-    /// 反而抓不到「滚轮误入历史」这个 bug）。
-    ///
-    /// 变异：
-    /// - 把 `handle_mouse` 的 `ScrollUp` 改成 `app.history.prev(..)` ⇒ 输入框断言红；
-    /// - 把步长改成 `page_rows(..)` ⇒ 精确的 +1 / -1 断言红；
-    /// - 把 `ScrollDown` 也接到历史 ⇒ 贴底断言红。
+    /// **滚轮滚的是聊天，不是输入历史**；用例要求 `history` **非空**（否则 `ScrollUp` 与「`↑` 回落滚动」看起来一样）。
     #[test]
     fn test_wheel_scrolls_chat_and_never_input_history() {
         let mut a = app_scrollable();
@@ -2083,9 +1605,7 @@ mod tests {
         assert!(a.input.text.is_empty(), "向下滑也不碰输入框");
     }
 
-    /// 一批滚轮事件**同向累加**、反向抵消 —— 一次触控板滑动不能只滚一行。
-    ///
-    /// 变异：把 `fold_wheel` 改成「只取最后一个」/ 把同向累加改成覆盖 ⇒ 红。
+    /// 一批滚轮事件**同向累加、反向抵消** —— 一次触控板滑动不能只滚一行。
     #[test]
     fn test_fold_wheel_accumulates_and_cancels() {
         let up = mouse(MouseEventKind::ScrollUp);
@@ -2116,8 +1636,6 @@ mod tests {
     }
 
     /// 其余鼠标事件**一律不滚动**：水平方向无意义、悬停未绑。
-    ///
-    /// 变异：把 `handle_mouse` 的 `_ => {}` 改成滚动 ⇒ 本用例红。
     #[test]
     fn test_other_mouse_events_are_ignored() {
         let mut a = app_scrollable();
@@ -2187,9 +1705,7 @@ mod tests {
         assert!(a.pending_clipboard.is_some(), "前置：松手即复制");
     }
 
-    // -----------------------------------------------------------------------
-    // 输入框拖选
-    // -----------------------------------------------------------------------
+    // ---- 输入框拖选 ----
 
     /// 输入区内区的屏幕坐标（`input_geom` 的唯一来源，测试不自己推几何）。
     fn input_inner(a: &App, w: u16, h: u16) -> ratatui::layout::Rect {
@@ -2216,14 +1732,7 @@ mod tests {
         }
     }
 
-    /// **在输入框里拖选 ⇒ 选中那段文字并复制**。
-    ///
-    /// 变异：
-    /// - `begin_selection` 不调 `begin_input_drag`（退回「只认聊天区」）⇒ 无选区、
-    ///   复制断言全红；
-    /// - `finish_selection` 不调 `copy_input_selection` ⇒ `pending_clipboard` 红；
-    /// - `input_geom` 的 `offset` 不冻结（拖选期间跟着光标滚）⇒ 多行用例的
-    ///   行号断言红。
+    /// **在输入框里拖选 ⇒ 选中那段文字并复制**（`offset` 必须冻结，否则拖选期间行号跟着光标滚）。
     #[test]
     fn test_drag_selects_input_and_copies() {
         let (w, h) = (120u16, 40u16);
@@ -2266,9 +1775,7 @@ mod tests {
         assert_eq!(a.pending_clipboard.as_deref(), Some("hello"));
     }
 
-    /// 按下但**不拖动**（两端点重合）⇒ 无选区、不写剪贴板。
-    ///
-    /// 这条防的是「点一下输入框就报『已复制 0 字』」那类噪声。
+    /// 按下但**不拖动**（两端点重合）⇒ 无选区、不写剪贴板（防「点一下就报『已复制 0 字』」）。
     #[test]
     fn test_click_input_without_drag_copies_nothing() {
         let (w, h) = (120u16, 40u16);
@@ -2285,8 +1792,6 @@ mod tests {
     }
 
     /// **宽字符按显示列命中**：拖到 `你` 的第二列仍算选中 `你`。
-    ///
-    /// 变异：`index_at` 改成按 char 索引当列用 ⇒ 命中偏到后一个字，断言红。
     #[test]
     fn test_drag_input_hits_wide_chars_by_display_column() {
         let (w, h) = (120u16, 40u16);
@@ -2336,14 +1841,7 @@ mod tests {
         );
     }
 
-    /// **端到端**：鼠标拖选 → 渲染一帧 → 反显落在选中的那几个字上。
-    ///
-    /// 前面几条用例断言的是「选中了哪些 char」，本用例断言「画出来的就是那几个字」——
-    /// 命中映射（`index_at`）与渲染映射（`input_selection_cells`）是两段独立代码，
-    /// 各自测通不代表拼起来对。这条把它们钉在一起。
-    ///
-    /// 变异：让 `begin_input_drag` 的 `col` 少减 `inner.x`（坐标原点错位）⇒ 高亮整体
-    /// 偏移一列，列区间断言红。
+    /// **端到端**：鼠标拖选 → 渲染一帧 → 反显落在选中的那几个字上（命中映射与渲染映射是两段独立代码）。
     #[test]
     fn test_drag_input_highlight_lands_on_selected_glyphs() {
         use ratatui::Terminal;
@@ -2357,8 +1855,7 @@ mod tests {
         a.input.cursor = 0;
         a.input.anchor = None;
 
-        // 选 "bcd"：命中列是**左闭右开**（`index_at` 落在该列起第一个 char 之前），
-        // 故右端点要给到 4 才能把 `d` 包进来。
+        // 选 "bcd"：命中列**左闭右开**，故右端点要给到 4 才能把 `d` 包进来。
         drag_input(&mut a, W, H, 1, 4);
         assert_eq!(a.input.selection_text(), Some("bcd"), "前置：选中 bcd");
 
@@ -2380,13 +1877,7 @@ mod tests {
         assert_eq!(cols, vec![2, 3, 4], "高亮应正好盖住 bcd：{cols:?}");
     }
 
-    /// **多行输入 + 视窗滚动时，命中行号要加上冻结的 offset**。
-    ///
-    /// 输入区最多 [`crate::draw::INPUT_MAX_LINES`] 行（含边框），超出则跟着光标滚。
-    /// 拖选期间若 offset 每帧重算，命中映射与画面会同时移动 ⇒ 选区追不上指针。
-    ///
-    /// 变异：`input_geom` 的 `offset` 不用 `app.input_drag`（退回「永远跟光标滚」）
-    /// ⇒ 行号断言红。
+    /// **多行输入 + 视窗滚动时，命中行号要加上冻结的 offset** —— 输入区最多 [`crate::draw::INPUT_MAX_LINES`] 行（含边框），超出则跟着光标滚。
     #[test]
     fn test_drag_input_multiline_uses_frozen_offset() {
         let (w, h) = (120u16, 40u16);
@@ -2408,17 +1899,14 @@ mod tests {
             w,
             h,
         );
-        // 按下时两端点重合 ⇒ `selection()` 返回 `None`（空选区），故直接读锚点。
-        // `L0..L7` 每行 3 个 char（"Lx\n"）⇒ 第 n 行首的 char 索引是 3n。
+        // 按下时两端点重合 ⇒ `selection()` 返回 `None`，故直接读锚点；`L0..L7` 每行 3 个 char ⇒ 第 n 行首是 3n。
         assert_eq!(
             a.input.anchor,
             Some(offset * 3),
             "按下的可见行应映射到缓冲的第 {offset} 行（offset={offset}）"
         );
 
-        // **拖动期间光标移到缓冲开头** —— 若 offset 每帧重算，它会从 3 掉回 0，
-        // 于是同一个屏幕行会被映射到缓冲第 0 行，选区整段错位。
-        // 冻结的 offset 必须让命中映射保持在按下时那一套。
+        // **拖动期间光标移到缓冲开头** —— 冻结的 offset 必须让命中映射保持在按下时那一套。
         a.input.cursor = 0;
         let (_, _, offset_after, _) = crate::draw::input_geom(&a, w, h).expect("前置：尺寸足够");
         assert_eq!(
@@ -2442,10 +1930,7 @@ mod tests {
         );
     }
 
-    /// 按下聊天区后拖到输入框：**仍在聊天选区里**（分派看按下点，不看拖动点）。
-    ///
-    /// 这条钉住「两区坐标空间不可混用」：若拖动路径按当前落点重新分派，
-    /// 选区会被从聊天区搬到输入框，用户看到的是「拖着拖着选区跑了」。
+    /// 按下聊天区后拖到输入框：**仍在聊天选区里**（分派看按下点，不看拖动点 —— 否则选区会「拖着拖着跑了」）。
     #[test]
     fn test_drag_from_chat_into_input_stays_in_chat() {
         let (w, h) = (120u16, 40u16);
@@ -2496,7 +1981,6 @@ mod tests {
         assert!(!a.follow, "向上滚即脱离跟随");
 
         // 翻页步长 = **视窗高度 − 1** 行（120×40 下 Chat 内区 34 行 ⇒ 33）。
-        // 与视窗相关（不是写死的常数）：窗口越大翻得越多。
         const PAGE: usize = 33;
         handle_key(
             press(KeyCode::PageUp),
@@ -2531,10 +2015,7 @@ mod tests {
         assert!(a.follow);
     }
 
-    /// `Ctrl+↓` / `Ctrl+End` 跳到最新内容；`Ctrl+↑` / `Ctrl+Home` 跳到最早内容。
-    ///
-    /// 这组键与终端无关（`CSI 1;5B` 一类），Mac / Linux 通用 ——
-    /// `⌘` 组合到不了应用（终端自己消费），故不绑。
+    /// `Ctrl+↓` / `Ctrl+End` 跳到最新内容；`Ctrl+↑` / `Ctrl+Home` 跳到最早内容（`⌘` 组合终端自己消费、到不了应用，故不绑）。
     #[test]
     fn test_ctrl_arrows_and_home_end_jump_to_ends() {
         let ch = channels();
@@ -2658,9 +2139,7 @@ mod tests {
         assert_eq!(a.input.cursor, a.input.text.chars().count(), "光标在末尾");
     }
 
-    // -----------------------------------------------------------------------
-    // 输入光标键（T9）
-    // -----------------------------------------------------------------------
+    // ---- 输入光标键（T9） ----
 
     /// `Left`/`Right` 经 `handle_key` 落到输入缓冲（不是聊天滚动）。
     #[test]
@@ -2717,9 +2196,6 @@ mod tests {
     }
 
     /// Ctrl/⌥ + 左右 = **按词**移动；Ctrl-A / Ctrl-E = 输入行首 / 行尾。
-    ///
-    /// **变异**：把 `Left`/`Right` 的 `if ctrl || alt` 守卫删掉（回到只看键码）
-    /// ⇒ 下面的按词断言全变红（光标只在原地动一个 char）。
     #[test]
     fn test_word_and_line_motion_keys() {
         let ch = channels();
@@ -2727,8 +2203,7 @@ mod tests {
         a.input.insert_str("foo bar");
         assert_eq!(a.input.cursor, 7, "insert_str 后光标在末尾");
 
-        // 按词左移的三个来源：⌥← / Ctrl+← / ⌥b（Terminal.app 把 ⌥← 发成 `ESC b`）。
-        // 每个来源都从同一位置起步 —— 「按词移动」不幂等（已在词首时会走到上一个词）。
+        // 按词左移的三个来源：⌥← / Ctrl+← / ⌥b；「按词移动」不幂等（已在词首会走到上一个词）。
         for key in [
             KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
             KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL),
@@ -2764,8 +2239,7 @@ mod tests {
         assert_eq!(a.input.cursor, 0, "Home 到行首");
         assert_eq!(a.input.text, "foo bar", "移动不修改文本");
 
-        // `End` 的语义**变了**：裸 `End` 归输入行尾（与 `Home` 对称），
-        // 「回到最新消息」走 `Ctrl+End` / `Ctrl+↓`。
+        // 裸 `End` 归输入行尾（与 `Home` 对称），「回到最新消息」走 `Ctrl+End` / `Ctrl+↓`。
         a.follow = false;
         a.scroll_offset = 5;
         handle_key(press(KeyCode::End), &mut a, &ch.req_tx, &ch.bnd_tx, 120, 40);
@@ -2783,8 +2257,7 @@ mod tests {
         assert!(a.follow);
     }
 
-    /// 多行输入下 `Home` / `End` / `Ctrl-E` 只到**本行**首尾（与
-    /// `cursor_home`/`cursor_end` 同语义，不是缓冲首尾）。
+    /// 多行输入下 `Home` / `End` / `Ctrl-E` 只到**本行**首尾（不是缓冲首尾）。
     #[test]
     fn test_home_end_are_line_scoped_in_multiline_input() {
         let ch = channels();
@@ -2908,10 +2381,7 @@ mod tests {
         assert_eq!(a.scroll_offset, 7, "裸 End 不滚聊天");
     }
 
-    /// 多行输入：光标上下移动**不属于**输入（那是聊天滚动/历史），
-    /// 因此输入区只能靠 Home/Left 回到行首 —— 行为必须自洽。
-    ///
-    /// 本用例的历史为空，故 `↑` 回落成滚动，输入框不受影响。
+    /// 多行输入：光标上下移动**不属于**输入（那是聊天滚动/历史），输入区只能靠 Home/Left 回行首。
     #[test]
     fn test_up_down_do_not_touch_input_cursor() {
         let ch = channels();
@@ -2934,11 +2404,7 @@ mod tests {
         assert_eq!(a.input.cursor, before, "上下键不动输入光标");
     }
 
-    /// `↑` / `↓` **取历史**：输入框空时 `↑` 拿回上一条提交，`↓` 一路上回到
-    /// 「进入浏览前的草稿」并退出浏览态；之后上下键又回到聊天滚动。
-    ///
-    /// 变异：① `prev` 的 `None` 分支不存草稿 ⇒ 草稿断言红；
-    /// ② 去掉 `next()` 的草稿还原 ⇒ 草稿断言红；③ `record` 不退出浏览态 ⇒ 重取断言红。
+    /// `↑` / `↓` **取历史**：`↑` 拿回上一条提交，`↓` 一路上回到「进入浏览前的草稿」并退出浏览态。
     #[test]
     fn test_up_down_recall_submitted_history_then_restore_draft() {
         let ch = channels();
@@ -3012,11 +2478,7 @@ mod tests {
         assert_eq!(a.input.text, "第二条", "历史非空 ⇒ ↑ 又取历史（先于滚动）");
     }
 
-    /// 输入框里有字时 `↑` **照样取历史**（readline 语义）：首次按下先把输入框现有
-    /// 内容存成草稿，`↓` 越过最新一条即把它还回来。
-    ///
-    /// 变异：恢复「输入框非空则 `↑` 只滚聊天」的闸门 ⇒ 前两条断言红
-    /// （输入框仍是「正在写」、`scroll_offset` 变成 1）。
+    /// 输入框里有字时 `↑` **照样取历史**（readline 语义）：首次按下把现有内容存成草稿，`↓` 越过最新一条即还回来。
     #[test]
     fn test_up_recalls_history_even_when_input_has_text() {
         let ch = channels();
@@ -3096,10 +2558,7 @@ mod tests {
         assert!(a.input.text.is_empty());
     }
 
-    /// Esc 清空输入框时**必须退出浏览态** —— 否则游标停在半路上，下一次 `↑`
-    /// 会接着往更旧走，而不是从最新一条重新开始。
-    ///
-    /// 变异：删掉 Esc idle 分支里的 `reset_nav()` ⇒ 最后一条断言红（拿到 "one"）。
+    /// Esc 清空输入框时**必须退出浏览态** —— 否则游标停在半路，下一次 `↑` 接着往更旧走。
     #[test]
     fn test_esc_clearing_input_leaves_history_browsing() {
         let ch = channels();
@@ -3126,8 +2585,6 @@ mod tests {
     }
 
     /// 空白提交也清空了输入框 ⇒ 同样要退出浏览态（`record` 不会被调用）。
-    ///
-    /// 变异：删掉 `submit` 空白分支里的 `reset_nav()` ⇒ 最后一条断言红。
     #[test]
     fn test_blank_submit_leaves_history_browsing() {
         let ch = channels();
@@ -3191,9 +2648,7 @@ mod tests {
         assert!(ch.next_request().is_none());
     }
 
-    // -----------------------------------------------------------------------
-    // 补全浮层（T10 / T11）
-    // -----------------------------------------------------------------------
+    // ---- 补全浮层（T10 / T11） ----
 
     fn key(a: &mut App, ch: &TestChannels, code: KeyCode) {
         handle_key(press(code), a, &ch.req_tx, &ch.bnd_tx, 120, 40);
@@ -3278,10 +2733,7 @@ mod tests {
         }
     }
 
-    /// 移动高亮后填入的必须是**高亮那一项**（不是第 0 项）。
-    ///
-    /// 按名字断言而不是「按两下到 status」：命令表会增删条目，写死下标会让
-    /// 「表里插一条」变成一个无关测试变红的理由。
+    /// 移动高亮后填入的必须是**高亮那一项**（不是第 0 项）；按名字断言，不写死下标。
     #[test]
     fn test_completion_fills_the_highlighted_item() {
         let ch = channels();
@@ -3302,13 +2754,7 @@ mod tests {
         assert_eq!(a.input.text, "/status ");
     }
 
-    /// 回归：先把正文敲好、再跳到行首补命令前缀，**接受补全不得吃掉正文**。
-    ///
-    /// 用户的正文既是 skill 的参数（`/commit 看看代码`），也可能只是命令后的任意
-    /// 文本。补全只该替换**开头那个命令词**，其余原样保留。
-    ///
-    /// 变异：把接受分支改回整段覆写（`app.input.text = replacement`）⇒ 正文丢失，
-    /// 本测试变红。
+    /// 先把正文敲好、再跳到行首补命令前缀，**接受补全不得吃掉正文**（只替换开头那个命令词）。
     #[test]
     fn test_completion_accept_keeps_text_after_command() {
         let ch = channels();
@@ -3345,8 +2791,6 @@ mod tests {
     }
 
     /// **其他键只关浮层、不吞键**：这一下必须继续按正常键处理（进输入框）。
-    ///
-    /// 变异：让 `_` 分支也 `return true`（吞掉按键）→ 本测试变红。
     #[test]
     fn test_completion_other_key_closes_overlay_and_still_types() {
         let ch = channels();
@@ -3359,9 +2803,7 @@ mod tests {
         assert_eq!(a.input.text, "/x", "这一下仍然进了输入框（没被吞）");
     }
 
-    // -----------------------------------------------------------------------
-    // 命令分发（T10 / T11）
-    // -----------------------------------------------------------------------
+    // ---- 命令分发（T10 / T11） ----
 
     /// `/help` 等本地动作：push 一条 System，**一个字节都不发给 app**。
     #[test]
@@ -3438,8 +2880,7 @@ mod tests {
         assert!(ch.next_request().is_none());
     }
 
-    /// `/skills` 无参 → **记下意图交给 run.rs**（开选择器），此刻不发任何请求。
-    /// 选中后是**回填输入框**而非发 `Request` —— 故这条路径上永远不该有请求。
+    /// `/skills` 无参 → **记下意图交给 run.rs**（开选择器）；选中后是**回填输入框**而非发 `Request`。
     #[test]
     fn test_skills_defers_to_modal_prompt_without_request() {
         let ch = channels();
@@ -3455,9 +2896,7 @@ mod tests {
         assert!(a.input.text.is_empty());
     }
 
-    /// `/logout` `/new` `/compact` `/export` 直发对应变体。
-    /// `/export` 无参必须发 `path: None`（**默认落点由 app 侧决定**，
-    /// TUI 不替 app 猜路径）。
+    /// `/logout` `/new` `/compact` `/export` 直发对应变体；`/export` 无参必须发 `path: None`（**默认落点由 app 侧定**）。
     #[test]
     fn test_direct_request_commands_send_expected_variants() {
         for (input, expected) in [
@@ -3481,12 +2920,7 @@ mod tests {
         }
     }
 
-    /// [`Action::Abort`] 是**保留**变体：`parse` 目前不产出它（Ctrl-C/Esc 在
-    /// `handle_key` 里直接投 `Boundary::Abort`），但「命令层可请求中止」这条
-    /// 路径必须仍然通畅。这里**直接构造**该动作，断言分派确实投出
-    /// `Boundary::Abort` —— 让它即使没有生产者也不再是死代码。
-    ///
-    /// 变异：把 `Action::Abort` 分支改成 `{}`（吞掉）→ 本测试变红。
+    /// [`Action::Abort`] 是**保留**变体：`parse` 目前不产出它（Ctrl-C/Esc 直接投 `Boundary::Abort`），这里直接构造以钉住分派路径。
     #[test]
     fn test_abort_action_still_routes_to_boundary() {
         let ch = channels();
@@ -3499,11 +2933,7 @@ mod tests {
         assert!(a.transcript.is_empty(), "Abort 不动 transcript");
     }
 
-    /// `/theme nord`：本地立即生效（`App.theme` 改掉）+ 恰好一条 `Request::SetTheme`
-    /// （单向同步给 app 落盘）。无参 `/theme` 则**不发请求**，只留浮层意图。
-    ///
-    /// 变异：删 `if let Some(kind) = theme` 整块 ⇒ 第一条断言变红；把载荷改成
-    /// `kind.label()`（如 `"Nord"`）⇒ 名字断言变红（协议只收 kebab-case）。
+    /// `/theme nord`：本地立即生效 + 恰好一条 `Request::SetTheme`（单向同步给 app 落盘）；无参则**不发请求**。
     #[test]
     fn test_theme_command_applies_locally_and_syncs_once() {
         use crate::theme::ThemeKind;
@@ -3544,11 +2974,7 @@ mod tests {
         );
     }
 
-    /// `/theme NORD`（大小写）与 `/theme gruvbox_dark`（下划线）同步的都是
-    /// **规范 kebab-case 名** —— 协议层不做归一，归一只能发生在这一层。
-    ///
-    /// 变异：直接把用户输入原文当载荷发出去 ⇒ 本用例变红（`state.json` 会存下
-    /// `NORD` / `gruvbox_dark`，下次启动解析反而依赖 `from_str` 的宽容度）。
+    /// `/theme NORD`与 `/theme gruvbox_dark` 同步的都是**规范 kebab-case 名** —— 协议层不做归一。
     #[test]
     fn test_theme_command_syncs_normalized_name() {
         for (input, expected) in [
@@ -3569,8 +2995,7 @@ mod tests {
         }
     }
 
-    /// `/thinking on` 当场改状态（本地动作），并把改写后的真值经
-    /// `SetThinking` **单向**同步给 app —— 只发这一条，不发别的请求。
+    /// `/thinking on` 当场改状态（本地动作），并把改写后的真值经 `SetThinking` **单向**同步给 app。
     #[test]
     fn test_thinking_command_toggles_local_state() {
         let ch = channels();
@@ -3595,11 +3020,7 @@ mod tests {
         assert!(ch.next_request().is_none());
     }
 
-    /// `/effort <level>` → 直发 `SetEffort`；`default` → `effort: None`。
-    /// **不进 transcript**（档位真值由 app 侧快照推回来，命令本身没有本地回显）。
-    ///
-    /// 变异：把 `/effort` 接进 `/thinking` 那条「本地写一行 + 镜像请求」的路径
-    /// ⇒ 下面的 `transcript.is_empty` 与「只发一条」断言变红。
+    /// `/effort <level>` → 直发 `SetEffort`；`default` → `effort: None`；**不进 transcript**。
     #[test]
     fn test_effort_with_argument_sends_set_effort_only() {
         for (input, expected) in [
@@ -3624,10 +3045,7 @@ mod tests {
         }
     }
 
-    /// 无参 `/effort` 是**纯本地**动作：恰好一条 System 行（当前档位 + 用法），
-    /// 一个请求都不发。
-    ///
-    /// 变异：让 `Action::Local` 下也替 `Effort` 镜像一条 Request ⇒ 本测试变红。
+    /// 无参 `/effort` 是**纯本地**动作：恰好一条 System 行（当前档位 + 用法），一个请求都不发。
     #[test]
     fn test_bare_effort_writes_one_local_line_and_sends_nothing() {
         let ch = channels();
@@ -3662,14 +3080,9 @@ mod tests {
         assert!(ch.next_request().is_none(), "未知命令绝不发给模型");
     }
 
-    // -----------------------------------------------------------------------
-    // skill 通路（`/skill-name` → 原文直发 app，展开归 app 侧）
-    // -----------------------------------------------------------------------
+    // ---- skill 通路（`/skill-name` → 原文直发 app，展开归 app 侧） ----
 
     /// 命中 skill ⇒ **原文（含参数）**作为 `Request::Prompt` 发出，回显的也是原文。
-    ///
-    /// 变异：`submit` 改回 `commands::parse(&text)`（不传 skills）⇒ 本测试变红
-    /// （会退化成「未知命令」本地提示，一个请求都不发）。
     #[test]
     fn test_skill_name_submits_original_text_as_prompt() {
         let ch = channels();
@@ -3693,8 +3106,6 @@ mod tests {
     }
 
     /// **内置命令 > skill 穿过整个事件层**：视图里塞一条同名 skill，`/status` 仍走本地。
-    ///
-    /// 变异：把 skill 判定提到内置表之前 ⇒ 本测试变红（`/status` 会被当 skill 发出去）。
     #[test]
     fn test_builtin_still_wins_when_view_has_same_named_skill() {
         let ch = channels();
@@ -3717,8 +3128,6 @@ mod tests {
     }
 
     /// Tab 补全的候选含 skill（生产接线是 `open_with_skills`）。
-    ///
-    /// 变异：把 Tab 分支改回 `completion::open(..)` ⇒ 浮层开不出来 → 本测试变红。
     #[test]
     fn test_tab_completion_includes_skills() {
         let ch = channels();
@@ -3732,13 +3141,9 @@ mod tests {
         assert!(ch.next_request().is_none(), "开浮层不发请求");
     }
 
-    // -----------------------------------------------------------------------
-    // 输入框选区与按视觉行移动（Ctrl+A 全选 → 退格清空；Shift+方向 扩选）
-    // -----------------------------------------------------------------------
+    // ---- 输入框选区与按视觉行移动（Ctrl+A 全选 → 退格清空；Shift+方向 扩选） ----
 
     /// **用户报的需求**：一个键选中全部输入，然后一下删掉。
-    ///
-    /// 变异：把 `Char('a')` 那一支改回 `cursor_home()` ⇒ 全选不会发生 ⇒ 退格只删一个字 ⇒ 红。
     #[test]
     fn test_ctrl_a_then_backspace_clears_input() {
         let ch = channels();
@@ -3763,8 +3168,7 @@ mod tests {
         assert!(ch.next_request().is_none(), "编辑不发请求");
     }
 
-    /// 能区分修饰键的终端会发 `Ctrl+Shift+A` —— 它**也是**全选（压不成裸键时
-    /// 退化成的就是 `Ctrl+A`，两者同义，不丢行为）。
+    /// 能区分修饰键的终端会发 `Ctrl+Shift+A` —— 它**也是**全选（不丢行为）。
     #[test]
     fn test_ctrl_shift_a_is_also_select_all() {
         let ch = channels();
@@ -3809,8 +3213,6 @@ mod tests {
     }
 
     /// `Ctrl+V` 只**置位读请求**，不碰输入框也不碰终端 —— 读剪贴板在 `run.rs` 那一侧。
-    ///
-    /// 变异：把那一支写成 `insert_str` / 直接返回而不置位 ⇒ 红（`pending_paste` 为假）。
     #[test]
     fn test_ctrl_v_requests_paste_without_touching_input() {
         let ch = channels();
@@ -3861,18 +3263,14 @@ mod tests {
             40,
         );
         assert_eq!(a.input.selection(), None, "端点重合 ⇒ 折叠成无选区");
-        // `settle()` 不只是「让 `selection()` 返回 None」：它把 `anchor` 本身清掉。
-        // 留着 `Some(cursor)` 也能被 `selection()` 归一化，但状态会变成「有锚点却没
-        // 选区」—— 下一次 `begin_move(true)` 就不再重钉锚点，选区会从旧位置长出来。
+        // `settle()` 不只让 `selection()` 返回 None：它把 `anchor` 本身清掉 —— 否则留着「有锚点却没选区」的状态，下次 `begin_move(true)` 不再重钉锚点。
         assert_eq!(
             a.input.anchor, None,
             "折叠时锚点必须清掉，不只是查询时归一化"
         );
     }
 
-    /// 有选区时 `Ctrl+C` 是**复制**（不退出、不取消回合），并把文本交给剪贴板通道。
-    ///
-    /// 变异：把那一段换成无条件取消/退出 ⇒ 本用例红（`should_quit` 或 `abort_requested`）。
+    /// 有选区时 `Ctrl+C` 是**复制**（不退出、不取消回合），文本交给剪贴板通道。
     #[test]
     fn test_ctrl_c_copies_when_input_has_selection() {
         let ch = channels();
@@ -3915,8 +3313,6 @@ mod tests {
     }
 
     /// 多行输入里裸 `↑` **动输入光标**，不跳历史、不滚聊天。
-    ///
-    /// 变异：把 `↑` 改回无条件先问历史 ⇒ 光标不动、历史被填入 ⇒ 红。
     #[test]
     fn test_bare_up_moves_input_cursor_in_multiline_input() {
         let ch = channels();
@@ -3954,9 +3350,7 @@ mod tests {
         assert_eq!(a.input.text, "abcdefgh");
     }
 
-    // -----------------------------------------------------------------------
-    // T18：左键三态迁移（ADR-0051）
-    // -----------------------------------------------------------------------
+    // ---- T18：左键三态迁移（ADR-0051） ----
 
     /// **V6：按下未拖动即松开 ⇒ 不复制**（防误触覆盖剪贴板）。
     #[test]
@@ -3984,15 +3378,7 @@ mod tests {
         assert!(!a.selection.is_active(), "松手后选区应清");
     }
 
-    /// **单击不得冻结视窗**（回归：一次点一下会让后续输出永久不可见）。
-    ///
-    /// 触发链：`begin_selection` 无条件 `follow = false` ⇒ 用户回合中点一下聊天区
-    /// （换焦点、误触）之后，`sync_scroll_state` 的增量补偿把 `scroll_offset` 与内容
-    /// 同步加 Δ ⇒ `top_row` 恒等于单击那一刻的值 ⇒ 此后所有输出都堆在视窗下方。
-    ///
-    /// 变异：把 `follow = false` 放回 `begin_selection` ⇒ 本用例变红；
-    /// 把 `extend_selection` 的「真的移动了才冻结」改回无条件冻结 ⇒ 也变红
-    /// （单击时指针没动，不该冻结）。
+    /// **单击不得冻结视窗**（否则 `scroll_offset` 的增量补偿会让 `top_row` 恒等于单击那一刻，后续输出全堆在视窗下方）。
     #[test]
     fn v6b_bare_click_does_not_stop_following() {
         let (w, h) = (120u16, 40u16);
@@ -4028,11 +3414,7 @@ mod tests {
         assert_eq!(a.scroll_offset, 0, "贴底跟随 ⇒ 偏移归零");
     }
 
-    /// **真的拖动必须冻结视窗**（守住 ADR-0051 决策 8 的契约）。
-    ///
-    /// 拖动期间若视窗继续跟着流式输出下移，已选中的屏幕坐标就会指向别的内容。
-    ///
-    /// 变异：删掉 `extend_selection` 里的 `app.follow = false` ⇒ 本用例变红。
+    /// **真的拖动必须冻结视窗** —— 否则视窗跟着流式输出下移，已选中的屏幕坐标就指向别的内容。
     #[test]
     fn v6c_real_drag_freezes_view() {
         let (w, h) = (120u16, 40u16);
@@ -4092,7 +3474,6 @@ mod tests {
         assert!(a.selection.is_active(), "复制后高亮必须保留");
 
         // **复制必须留下可见痕迹**：高亮不清时，状态行是用户唯一能确认「真的拷了」的地方。
-        // 变异：把 `note_status` 去掉 ⇒ 本段红。
         let (note, _) = a.status_note.clone().expect("复制后必须挂一条状态行提示");
         assert!(note.contains("已复制"), "提示应说明复制完成：{note}");
         assert!(
@@ -4101,7 +3482,6 @@ mod tests {
         );
 
         // **右键是补救入口**：高亮还在时再按一次可重写剪贴板（如被别的程序抢占）。
-        // 变异：把 `refine_gesture` 里 `is_active()` 改成 `is_dragging()` ⇒ 本段红。
         handle_mouse(
             mouse_at(MouseEventKind::Down(MouseButton::Right), col + 3, row + 2),
             &mut a,
@@ -4130,10 +3510,7 @@ mod tests {
         assert!(a.pending_clipboard.is_none(), "清高亮不得再复制");
     }
 
-    /// **复制提示只活在状态行，不得入 transcript**。
-    ///
-    /// transcript 是对话内容：往里面推一行会把 Chat 区往下推一行，而此刻用户正盯着
-    /// 刚选中的那几行看。
+    /// **复制提示只活在状态行，不得入 transcript** —— 推一行会把 Chat 区往下推一行，而用户正盯着刚选中的那几行。
     #[test]
     fn copy_note_never_pushes_transcript() {
         let (w, h) = (120u16, 40u16);
@@ -4155,8 +3532,6 @@ mod tests {
     }
 
     /// **到期的提示会被清掉**（否则一句「已复制」会永久占着状态行）。
-    ///
-    /// 变异：`expire_status_note` 去掉清空那句 ⇒ 本用例红。
     #[test]
     fn expired_status_note_is_cleared() {
         let mut a = app();
@@ -4185,8 +3560,6 @@ mod tests {
     }
 
     /// **V7：`⇧` 拖选与裸拖选同效** —— 两者都必须建选区、松手都必须复制。
-    ///
-    /// 变异：把 `handle_mouse` 开头的 `⇧` 提前返回加回去 ⇒ 本用例红。
     #[test]
     fn v7_shift_selects_and_copies_like_plain_drag() {
         let (w, h) = (120u16, 40u16);
@@ -4288,10 +3661,7 @@ mod tests {
         assert!(!a.selection.is_active(), "边框上按下不得建选区");
     }
 
-    /// **`Drag(Right)` 也算一次右键** —— SGR 编码里「右键 + 按住移动」与「右键松开」同为
-    /// `button=34`：按住右键移动几格再松手，应用收到的就是一个 `Drag(Right)`。
-    ///
-    /// 变异：把 `Drag(MouseButton::Right)` 从 `refine_gesture` 的集合里删掉 ⇒ 本用例红。
+    /// **`Drag(Right)` 也算一次右键** —— SGR 编码里「右键 + 按住移动」与「右键松开」同为 `button=34`。
     #[test]
     fn right_drag_also_recopies_marked_selection() {
         let (w, h) = (120u16, 40u16);
@@ -4315,10 +3685,7 @@ mod tests {
         assert!(a.selection.is_active(), "右键后高亮保留");
     }
 
-    /// **右键的任一位都能再拷** —— 终端上报形态不统一：只发 `Up(Right)`、只发
-    /// `Down(Right)`、两者都给。缺一位的终端不得变成「按了没反应」。
-    ///
-    /// 变异：把 `refine_gesture` 改回「只认 `Down(Right)`」⇒ 本用例红。
+    /// **右键的任一位都能再拷** —— 终端上报形态不统一（`Up` / `Down` / 两者都给），缺一位不得变成「按了没反应」。
     #[test]
     fn right_release_alone_recopies_marked_selection() {
         let (w, h) = (120u16, 40u16);
@@ -4341,9 +3708,6 @@ mod tests {
     }
 
     /// **左键按下清掉旧选区的高亮**，并开始新选区（不复制旧选区）。
-    ///
-    /// 变异：`begin_selection` 去掉 `selection.clear()` ⇒ 第二段断言红；
-    /// 把左键当复制键 ⇒ 第一段断言红（成了「点一下就复制」）。
     #[test]
     fn left_down_clears_finished_selection_without_copying() {
         let (w, h) = (120u16, 40u16);
@@ -4366,12 +3730,7 @@ mod tests {
         assert_eq!(a.selection.bounds().0, a.selection.bounds().1);
     }
 
-    /// 左键落在 **Chat 内区之外**也要清掉旧选区的高亮。
-    ///
-    /// 内区外的按下不建新选区（意图不是选 Chat），所以它只能靠显式的 `clear()` ——
-    /// 内区内的按下会被 `Selection::begin` 覆盖，测不出区别。
-    ///
-    /// 变异：`begin_selection` 去掉开头那句 `selection.clear()` ⇒ 本用例红。
+    /// 左键落在 **Chat 内区之外**也要清掉旧选区的高亮 —— 内区外的按下不建新选区，只能靠显式的 `clear()`。
     #[test]
     fn left_down_outside_inner_clears_finished_selection() {
         let (w, h) = (120u16, 40u16);
@@ -4397,8 +3756,6 @@ mod tests {
     }
 
     /// 滚轮**不是**复制触发：它清选区（用户主动滚动），不得把旧选区写进剪贴板。
-    ///
-    /// 变异：把 `ScrollUp` / `ScrollDown` 也算进 `refine_gesture` 的按键集合 ⇒ 本用例红。
     #[test]
     fn wheel_after_mark_clears_without_copying() {
         let (w, h) = (120u16, 40u16);
@@ -4440,13 +3797,7 @@ mod tests {
         );
     }
 
-    /// resize 也必须作废**输入框拖选中**的状态（`input_drag`）。
-    ///
-    /// 与上面那条分开的原因：它们恰是两套坐标空间。输入框的 char 索引选区不依赖宽度，
-    /// 但 [`App::input_drag`] 存的是**旧宽度**算出的滚动偏移冻结值，resize 后与新的
-    /// 命中映射对不上 ⇒ 错位。只清 `selection` 不够。
-    ///
-    /// 变异：`Event::Resize` 分支删掉 `app.input_drag = None;`（只清 `selection`）⇒ 本用例红。
+    /// resize 也必须作废**输入框拖选中**的状态 —— [`App::input_drag`] 存的是**旧宽度**算出的滚动偏移冻结值，resize 后与新的命中映射对不上。
     #[test]
     fn v9_resize_clears_input_drag_too() {
         let ch = channels();
@@ -4480,9 +3831,7 @@ mod tests {
         );
     }
 
-    /// 用户主动滚动清选区：`ScrollUp` / `PageUp` 都要清。
-    ///
-    /// 与 `drag_tick` 的自动滚动形成对照（后者**不得**清，否则拖到边缘自我取消）。
+    /// 用户主动滚动清选区：`ScrollUp` / `PageUp` 都要清（与 `drag_tick` 的自动滚动相反，后者**不得**清，否则拖到边缘自我取消）。
     #[test]
     fn user_scroll_clears_selection() {
         let ch = channels();
@@ -4524,8 +3873,7 @@ mod tests {
     /// **V10：超限 ⇒ 不复制，transcript 回一行提示**。
     #[test]
     fn v10_oversized_selection_reports_instead_of_copying() {
-        // 一屏最多装 `inner_h × w` 格，故要越过 256 KB 需要**很高的终端**：
-        // 1200 行 × 200 列 = 240000 格，仍不满，故取 1500 行。
+        // 一屏最多装 `inner_h × w` 格，要越过 256 KB 需要**很高的终端**（1200 行 × 200 列 = 240000 格仍不够）。
         let (w, h) = (200u16, 1500u16);
         let mut a = app();
         a.transcript

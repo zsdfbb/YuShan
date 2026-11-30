@@ -1,36 +1,4 @@
-//! `grep` —— 在文件内容里搜模式。
-//!
-//! # 两条后端，同一套控制流
-//!
-//! | 条件 | 程序 | argv 形态 | 输出形态 |
-//! |---|---|---|---|
-//! | `backends.rg` 命中 | `rg` | `--json …` | JSON Lines（`type:"match"` / `"context"`） |
-//! | 否则（**降级**） | `grep` | `-r -n -I …` | `path:line:text` / `path-line-text` |
-//!
-//! 后端只影响 **argv 构造 + 输出解析**；spawn / 排空 / 早杀 / 截断全在 [`run_bounded`]，
-//! 故此处用 `match` 两个分支而非 trait（本项目「不设计假想未来需求」）。
-//!
-//! # 三条硬约束（来自 T5 review，违反会造成真 bug）
-//!
-//! - **F2 直接 spawn 二进制**：`Command::new("rg")` / `("grep")`，**绝不 `sh -c` 包一层** ——
-//!   孙进程会攥住管道写端，`deadline` 就不再是返回时间的硬上界。
-//! - **F3 argv 总带路径参数**：否则 `grep` / `rg` 在非 tty 下会读 stdin 挂到 deadline。
-//! - **F1 上限判定看 stdout 长度**：见 [`BYTE_CAP`]。
-//!
-//! # 退出码：先看 `stop`，再看 `code`
-//!
-//! 子进程可能是**我们杀的**（达 `byte_cap` / 被中止 / 超时）。那种情况下退出码没有语义
-//! （多半是 `None`），已解析到的结果照常渲染 + notice，**不是错误** ——
-//! 「数够 limit 主动停」若被当成失败，工具就废了（设计 §1.4）。
-//!
-//! # glob：两条后端都不许静默给错答案
-//!
-//! `--glob` 在 `rg` 与 `fd` 上都是**按原样**匹配，而搜索根带了路径前缀，故含 `/` 的 glob
-//! （`src/*.rs`）**一条都匹配不到**却退出码为 0 —— 静默空集，比报错更坏。
-//!
-//! - 原生 `rg`：补 `**/` 前缀归一（见 `normalize_rg_glob`）；以 `/` 开头无法表达
-//!   「锚定搜索根」（rg 锚定 cwd）→ **明确报错**。
-//! - 降级 `grep`：`--include` 只匹配 basename，含 `/` 的 glob 一律**明确报错**。
+//! `grep` 在文件内容里搜模式：`rg --json` 优先，否则降级 POSIX `grep -r`；两条后端都不许静默给错答案。
 
 use std::path::{Path, PathBuf};
 
@@ -48,10 +16,7 @@ const DEFAULT_LIMIT: usize = 100;
 /// 命中行上下文的行数（`rg --context` / `grep -C`）。
 const DEFAULT_CONTEXT: usize = 0;
 
-/// `grep` 单条结果的**专用字节预算**（比通用 `ys_tool::MAX_BYTES` 更紧）。
-///
-/// 收紧是刻意的：搜索结果一旦偏大，回喂给模型的 token 就是主要成本，而模型很少用得上全部命中。
-/// 超预算即截断，并在截断 notice 里给出**可执行的收窄指引**（否则「截断而无指针」是最坏形态）。
+/// `grep` 专用字节预算（比通用 `ys_tool::MAX_BYTES` 更紧）；超预算即截断，notice 必带可执行的收窄指引。
 const GREP_MAX_RESULT_BYTES: usize = 16 * 1024;
 
 /// `context` 参数上限：`context=N` 把每条命中扩成 `2N+1` 行，是输出爆炸的主因之一，故设硬上限。
@@ -90,9 +55,7 @@ struct Entry {
 #[async_trait::async_trait]
 impl Tool for GrepTool {
     fn spec(&self) -> ToolSpec {
-        // 描述里的输出上限必须由实现常量插值：模型按描述规划取数，字面量一旦与常量分叉，
-        // 模型就会按错误预算规划。grep 的字节上限是**专用**预算 `GREP_MAX_RESULT_BYTES`
-        // （比通用 `ys_tool::MAX_BYTES` 更紧），行数上限仍是通用的 `ys_tool::MAX_LINES`。
+        // 描述里的上限必须由实现常量插值，否则模型会按错误预算规划取数。
         let description = format!(
             "Search file contents for a pattern. Returns matching lines with file paths and line \
              numbers. Respects .gitignore when ripgrep (rg) is available; the POSIX fallback \
@@ -128,8 +91,7 @@ impl Tool for GrepTool {
         )
     }
 
-    /// 只读工具：同一批里可与其它只读工具并发执行（`BasicLoop` Step 9 要求批内**每一个**
-    /// 都为 `true` 才走并行 ⇒ 混入 `bash`/`write`/`edit` 的批次自动退回串行）。
+    /// 只读工具：同批内可与其它只读工具并发（批内每个都为 `true` 才走并行）。
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -138,12 +100,7 @@ impl Tool for GrepTool {
         let pattern = input["pattern"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'pattern'".into()))?;
-        // **多目标**：`paths` 非空时优先（`path` 被它覆盖）。
-        //
-        // 存在理由（实测）：真实会话里 316 条 bash 命令含 grep，其中 56 条在**一条命令里
-        // 串了多个 grep**（`grep a && grep b`）或给了**多个目标目录**
-        // （`grep -rn pat dir1 dir2 dir3`）—— 结构化 `grep` 只吃一个 `path`，
-        // 模型只能退回 bash，代价是丢掉 `.gitignore` 语义与统一截断形态。
+        // 多目标：`paths` 非空时优先（`path` 被它覆盖），否则模型只能串 bash 并丢掉 `.gitignore` 语义。
         let targets: Vec<String> = input
             .get("paths")
             .and_then(|v| v.as_array())
@@ -163,9 +120,7 @@ impl Tool for GrepTool {
         } else {
             vec![self.workspace.join(path)]
         };
-        // 相对化根：**多目标时用 workspace**（所有目标都在其下 ⇒ 回显带目标前缀，
-        // 不会出现「三个目标下的 `lib.rs` 看起来同名」的歧义）；
-        // 单目标时沿用该目标本身（**既有行为逐字节不变**）。
+        // 相对化根：多目标用 workspace（回显带目标前缀，避免同名歧义），单目标沿用该目标本身。
         let rel_root = if multi {
             self.workspace.clone()
         } else {
@@ -190,10 +145,7 @@ impl Tool for GrepTool {
 
         let (label, argv, native) = match &self.backends.rg {
             Some(rg) => {
-                // 以 `/` 开头的 glob 在 rg 里**锚定 cwd**（= workspace，见 `run_bounded` 的
-                // `current_dir`），**不是**搜索根 —— `path=apps` + `/src/*.rs` 会去搜
-                // `<workspace>/src/` 而非 `apps/src/`。rg 的 glob 无法表达「锚定搜索根」，
-                // 故**明确报错**（与降级路径同款处理），绝不静默给错答案。
+                // 以 `/` 开头的 glob 在 rg 里锚定 cwd（不是搜索根），无法表达「锚定搜索根」⇒ 明确报错。
                 if let Some(g) = glob.filter(|g| g.starts_with('/')) {
                     return Ok(attach_notice(
                         ToolResult::text(
@@ -214,8 +166,7 @@ impl Tool for GrepTool {
                 )
             }
             None => {
-                // `grep --include=GLOB` 只按 **basename** 匹配，含 `/` 的 glob（如 `src/*.rs`）
-                // 会一条都匹配不到。**不能静默给错答案** —— 返回明确的错误结果。
+                // `grep --include=GLOB` 只按 basename 匹配，含 `/` 的 glob 会一条都不中 ⇒ 明确报错。
                 if glob.is_some_and(|g| g.contains('/')) {
                     return Ok(attach_notice(
                         ToolResult::text(
@@ -285,8 +236,7 @@ impl GrepTool {
 
         let matches = entries.iter().filter(|e| e.kind == Kind::Match).count();
 
-        // ★ 退出码 0 却一个 `type:"match"` 都解析不出来 = **输出格式漂移**。
-        // 这正是「静默当无命中」最危险的形态：模型会据此断言「代码里没有这个东西」。
+        // 退出码 0 却零 `type:"match"` = 输出格式漂移，不得当成无命中。
         if matches == 0 && !killed_by_us {
             return ToolResult::text(
                 format!(
@@ -302,8 +252,7 @@ impl GrepTool {
         // ★ 专用预算（收紧）：grep 单条结果按 `GREP_MAX_RESULT_BYTES` 截断，低于通用 `MAX_BYTES`。
         let truncated = ys_tool::head_lines(&lines, ys_tool::MAX_LINES, GREP_MAX_RESULT_BYTES);
         let rendered_bytes: usize = lines.iter().map(|l| l.len()).sum();
-        // 字节/行截断一旦发生，`limit` 就不再是瓶颈：此时再建议加大 limit 是**错误建议**
-        // （16 KiB 预算先于 limit 用尽，加大 limit 一条也多拿不到，只多烧一轮）。
+        // 字节/行截断发生时 `limit` 不再是瓶颈，故不得再建议加大 limit。
         let byte_truncated = truncated.hit.is_some() || bounded.stdout.len() >= BYTE_CAP;
 
         let mut notices: Vec<String> = Vec::new();
@@ -314,8 +263,7 @@ impl GrepTool {
             ));
         }
         if byte_truncated {
-            // 合并为**一条可执行**的 notice：总数 + 实际展示量 + 「加大 limit 无用」+ 收窄指引。
-            // 报告的是渲染后的**行数**（含 context 行），与 `head_lines` 的计数口径一致。
+            // 合并为一条可执行的 notice；报的是渲染后行数（含 context），与 `head_lines` 口径一致。
             let cap = if truncated.hit.is_some() {
                 format!("{} KiB", GREP_MAX_RESULT_BYTES / 1024)
             } else {
@@ -355,9 +303,7 @@ impl GrepTool {
                 ys_tool::GREP_MAX_LINE_CHARS
             ));
         }
-        // 软阈值（**仅未硬截断时**）：提示模型「结果偏大、下次收窄」，内容不变。
-        //
-        // 硬截断时不再重复软提示 —— 截断 notice 已带收窄指引。
+        // 软阈值只在未硬截断时出现（截断 notice 已带收窄指引）。
         if truncated.hit.is_none() && rendered_bytes >= ys_tool::SOFT_RESULT_BYTES {
             notices.push(ys_tool::size_notice(rendered_bytes, Some(matches)));
         }
@@ -370,8 +316,7 @@ impl GrepTool {
             Stop::Eof | Stop::Cap => {}
         }
 
-        // 零命中时**只在未被我们杀**的情况下说「无命中」：被中止/超时收场时
-        // 「No matches found」是误导（搜索根本没跑完），此时内容仅剩 notice，如实说明。
+        // 零命中时只在未被我们杀的情况下说「无命中」（被中止/超时收场时那句话是误导）。
         let mut content = truncated.content;
         if content.is_empty() && matches == 0 && !killed_by_us {
             content = "No matches found".into();
@@ -382,16 +327,7 @@ impl GrepTool {
     }
 }
 
-/// `rg --json --line-number --color=never --hidden --glob=!.git/ […] -- PATTERN PATH`。
-///
-/// **`--hidden` 必须配 `--glob=!.git/`**：前者让 `.github/workflows/*.yml` 这类
-/// 隐藏路径可搜（它们恰是配置排查的高频目标），后者挡住 `.git/` 对象库
-/// （否则一次搜索就把 commit 内容倒进上下文）。两个参数是一对，单独出现任一个都是错的。
-///
-/// 用户给的 `--glob` **不覆盖**这个排除：排除用 `--glob=!.git/`（等号形式）单独占一个
-/// 位置参数，不跟用户的值争参数位。
-///
-/// **绝不省路径参数**（F3）：`rg` 在非 tty 下会改读 stdin，挂到 deadline。
+/// 参数：`rg --json --line-number --color=never --hidden --glob=!.git/ […] -- PATTERN PATH`；`--hidden` 与 `--glob=!.git/` 必须成对，且路径参数绝不省（非 tty 下 rg 会改读 stdin，挂到 deadline）。
 fn rg_argv(
     pattern: &str,
     paths: &[std::path::PathBuf],
@@ -430,18 +366,7 @@ fn rg_argv(
     argv
 }
 
-/// 归一含 `/` 的 glob：补 `**/` 前缀，让它匹配「搜索根之下的**任意深度**」。
-///
-/// `rg --glob` 与 `fd --glob` 同病：模式含 `/` 时**按原样**匹配，而搜索根带了前缀
-/// （`-- PATTERN PREFIX/PATH`，回显形如 `apps/coding-agent/src/main.rs`），故 `src/*.rs`
-/// 一条都匹配不到 —— **静默返回空集**，比报错更坏（`find.rs::fd_argv` 的同类问题与同源修法）。
-///
-/// 实测（rg 15.1，搜索根为绝对路径）：`src/*.rs` 命中 0 条；`**/src/*.rs` 命中
-/// `apps/coding-agent/src/*.rs` 等目标，且**不过匹配**（`mysrc/x.rs` / `xxsrc/y.rs` 不中）。
-/// 不含 `/` 的 glob（`*.rs`）保持 rg 的 basename 语义**不动**。
-///
-/// 以 `/` 开头的 glob 在调用方**已被拒收**（rg 会锚定 cwd 而非搜索根），故此处不处理；
-/// 已带 `**/` 前缀的本就是「任意深度」语义，原样传递。
+/// 含 `/` 的 glob 补 `**/` 前缀：不补时 rg 按原样匹配带前缀的路径，静默返回空集（无前缀的 glob 保持 basename 语义）。
 fn normalize_rg_glob(glob: &str) -> String {
     if glob.contains('/') && !glob.starts_with("**/") {
         format!("**/{glob}")
@@ -450,9 +375,7 @@ fn normalize_rg_glob(glob: &str) -> String {
     }
 }
 
-/// `grep -r -n -I [--exclude-dir=…] [--include=GLOB] [-i] [-F] [-C N] -- PATTERN PATH`。
-///
-/// 排除目录**只作用于降级路径**：`rg` 自带 `.gitignore`，POSIX `grep` 没有。
+/// `grep -r -n -I [--exclude-dir=…] [--include=GLOB] [-i] [-F] [-C N] -- PATTERN PATH`；排除目录只作用于降级路径（rg 自带 `.gitignore`）。
 fn grep_argv(
     pattern: &str,
     paths: &[std::path::PathBuf],
@@ -487,9 +410,7 @@ fn grep_argv(
     argv
 }
 
-/// 解析 stdout：`rg --json` 走 JSON Lines，`grep` 走 `path:line:text` / `path-line-text`。
-///
-/// 一律**按完整行**解码（TCP/管道分片可能切在多字节字符中间 —— 字节级切分只在这里发生）。
+/// 解析 stdout（`rg --json` 走 JSON Lines，`grep` 走 `path:line:text`）；只按完整行解码，字节级切分只在这里发生。
 fn parse(stdout: &[u8], native: bool, search_root: &Path) -> Vec<Entry> {
     let text = String::from_utf8_lossy(stdout);
     let mut entries = Vec::new();
@@ -529,12 +450,7 @@ fn parse_rg_event(line: &str, search_root: &Path) -> Option<Entry> {
     })
 }
 
-/// 一行 `grep` 输出 → 条目。
-///
-/// 形态：命中 `path:LINE:text`；上下文 `path-LINE-text`（`-C N`）。路径里可能含 `:`（
-/// Windows 盘符、含冒号的文件名），故**不用 `splitn`**，而是找「分隔符 + 纯数字 + 同种分隔符」
-/// 的位置。先找命中形态（`:`）再找上下文形态（`-`）：`-` 形态判别力弱，
-/// 形如 `2026-09-16-x.md:12:foo` 的路径会被 `-` 规则误判，故必须让 `:` 形态优先。
+/// 一行 `grep` 输出 → 条目：路径可含 `:`，故找「分隔符 + 纯数字 + 同种分隔符」且先试 `:` 命中形态（`-` 判别力弱）。
 fn parse_grep_line(line: &str, search_root: &Path) -> Option<Entry> {
     let bytes = line.as_bytes();
     let candidate = |sep: u8| -> Option<(usize, usize, u64)> {
@@ -545,8 +461,7 @@ fn parse_grep_line(line: &str, search_root: &Path) -> Option<Entry> {
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
                     j += 1;
                 }
-                // 数字串溢出 u64（>20 位）只可能出现在文本里，跳过该候选继续找，
-                // **不能**因此放弃整行（`?` 会让扫描提前收束）。
+                // 数字串溢出 u64 只跳过该候选，不得因此放弃整行（`?` 会让扫描提前收束）。
                 if j > i + 1
                     && j < bytes.len()
                     && bytes[j] == sep
@@ -578,11 +493,7 @@ fn parse_grep_line(line: &str, search_root: &Path) -> Option<Entry> {
     })
 }
 
-/// 把条目渲染成输出行；`limit` 之外的命中丢弃（**context 行不计入 limit**）。
-///
-/// 返回 `(行, 是否因 limit 截断, 是否有超长行被截, 命中总数)`。末位是**截断前**的命中总数：
-/// notice 需要区分「limit 之外还有命中」与「字节预算装不下」，而 `limit` 只能看到前者。
-/// 上下文窗口按「同一文件、行号连续」收集，且不重复输出已被上一条命中的后置上下文覆盖过的行。
+/// 渲染输出行：`limit` 之外的命中丢弃（context 不计入 limit）；末位返回截断前的命中总数，供 notice 区分「还有命中」与「预算不够」。
 fn render_entries(
     entries: &[Entry],
     limit: usize,
@@ -643,8 +554,7 @@ fn render_entries(
     (lines, limit_reached, lines_truncated, total_matches)
 }
 
-/// 一行渲染：命中 `path:line: text`，上下文 `path-line- text`（与 Pi 同形）。
-/// 超长行先过 `truncate::line`（**按字符**截，不切碎 UTF-8）。
+/// 一行渲染：命中 `path:line: text`，上下文 `path-line- text`；超长行按字符截，不切碎 UTF-8。
 fn push_line(out: &mut Vec<String>, entry: &Entry, is_match: bool, truncated: &mut bool) {
     let (text, cut) = ys_tool::line(&entry.text, ys_tool::GREP_MAX_LINE_CHARS);
     if cut {
@@ -693,12 +603,7 @@ mod tests {
         )
     }
 
-    /// **描述即契约**：spec 文案里的字节上限必须等于 `GREP_MAX_RESULT_BYTES`。
-    ///
-    /// 模型按描述里的预算规划取数；若文案写成通用上限（`ys_tool::MAX_BYTES` = 50 KiB）
-    /// 而实现按 16 KiB 截断，模型会低估截断概率、给出错误的后续策略。
-    ///
-    /// 变异：把描述里的插值改回字面量 `50KB`（或任何与常量不符的值）⇒ 本用例变红。
+    /// 描述即契约：spec 文案里的字节上限必须由 `GREP_MAX_RESULT_BYTES` 插值，否则模型低估截断概率。
     #[test]
     fn spec_byte_cap_matches_result_budget() {
         let tool = GrepTool::new(PathBuf::from("."), SearchBackends::posix_only());
@@ -710,12 +615,7 @@ mod tests {
         );
     }
 
-    /// `--hidden` 与 `--glob=!.git/` 必须**成对出现**。
-    ///
-    /// 单独 `--hidden` ⇒ 搜进 `.git/` 对象库（token 灾难）；单独排除而无 `--hidden`
-    /// ⇒ `.github/workflows/*.yml` 这类隐藏路径永远搜不到（配置排查的高频目标）。
-    ///
-    /// 变异：删掉 `--hidden` ⇒ 第一条断言变红；删掉 `--glob=!.git/` ⇒ 第二条变红。
+    /// `--hidden` 与 `--glob=!.git/` 必须成对：单独 `--hidden` 会搜进 `.git/`，只排除又搜不到隐藏路径。
     #[test]
     fn rg_argv_pairs_hidden_with_git_exclusion() {
         let argv = rg_argv("pat", &[PathBuf::from(".")], None, false, false, 0);
@@ -731,12 +631,7 @@ mod tests {
         assert!(with_glob.windows(2).any(|w| w == ["--glob", "*.rs"]));
     }
 
-    /// 端到端：真的能搜到隐藏路径，且真的搜不进 `.git/`。
-    ///
-    /// 用真 `rg` 跑一个临时 git 仓库（无 rg 时跳过 —— 这是后端缺失，不是本用例要验的）。
-    ///
-    /// 变异：从 `rg_argv` 删掉 `--glob=!.git/` ⇒ 第二段「不得出现 `.git/`」变红；
-    /// 删掉 `--hidden` ⇒ 第一段「必须找到 ci.yml」变红。
+    /// 端到端：真 `rg` 能搜到隐藏路径，且不搜进 `.git/`（无 rg 时跳过）。
     #[cfg(unix)]
     #[tokio::test]
     async fn rg_searches_hidden_paths_but_not_dot_git() {
@@ -798,18 +693,7 @@ mod tests {
 
     // ── ⓪ C1：多目标（`paths`）─────────────────────────────────────────────
 
-    /// **C1**：`paths` 把多个目标一次带给 rg（而不是让模型串 bash）。
-    ///
-    /// 承重的三点：
-    ///  1. **argv 真的带上了每个目标** —— 假 `rg` 用 `printf '...%s...' "$*"` 把
-    ///     **收到的全部参数**写进命中文本，故断言文本里同时出现两个目标
-    ///     （光看回显路径验不出 argv —— 早期版本的假 rg 忽略 argv，变异漏网）；
-    ///  2. 回显路径相对化到 **workspace**（不是第一个目标）⇒ 多目标的文件名不歧义；
-    ///  3. 退出码 0 ⇒ 不报错。
-    ///
-    /// 变异：① `search_paths` 只取第一个目标 ⇒ 断言 1 变红；
-    ///       ② `argv` 只推第一个路径 ⇒ 断言 1 变红；
-    ///       ③ `rel_root` 换成第一个目标 ⇒ 断言 2 变红。
+    /// `paths` 把多个目标一次带给 rg：argv 真带上每个目标（假 rg 用 `$*` 回填），回显相对化到 workspace。
     #[cfg(unix)]
     #[tokio::test]
     async fn multi_target_paths_reach_rg_argv_and_relativize_to_workspace() {
@@ -818,8 +702,7 @@ mod tests {
         std::fs::create_dir_all(ws.join("crates/a")).unwrap();
         std::fs::create_dir_all(ws.join("docs")).unwrap();
 
-        // 假 rg：一行合法 `rg --json` 命中事件，`text` 用 `$*` 填（= 收到的全部参数）。
-        // 路径用**绝对**形态（在 workspace 下）⇒ 相对化根不同会给出不同回显。
+        // 假 rg：一行合法 `rg --json` 命中，`text` 用 `$*` 填（收到的全部参数）；路径用绝对形态。
         let abs = ws.join("crates/a/f.txt");
         let rg = fake_bin(
             &dir,
@@ -854,9 +737,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 单目标：**既有行为逐字节不变**（相对化根仍是该目标本身）。
-    ///
-    /// 变异：把 `rel_root` 无条件改成 workspace ⇒ 本用例与既有用例一起变红。
+    /// 单目标：相对化根仍是该目标本身（既有行为逐字节不变）。
     #[cfg(unix)]
     #[tokio::test]
     async fn single_target_still_relativizes_to_that_target() {
@@ -882,10 +763,7 @@ mod tests {
 
     // ── ① 退出码四态（设计 §1.4）：**先看 stop，再看 code** ────────────────
 
-    /// `Eof + 1` = **无命中**，不是错误 —— 否则模型每次搜空都会以为工具坏了。
-    ///
-    /// 变异：把 `Some(1) =>` 分支并进 `_ => exit_error(..)`（即「退出码 1 当错误」）
-    /// → 本用例的 `is_error == false` 与 `No matches found` 双双变红。
+    /// `Eof + 1` = 无命中，不是错误（否则模型每次搜空都会以为工具坏了）。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_eof_exit_1_is_no_matches_not_error() {
@@ -906,8 +784,6 @@ mod tests {
     }
 
     /// workspace 内绝对搜索路径追加相对路径事实；相对路径不追加。
-    ///
-    /// 变异：删掉 `absolute_notice` 或 `build_result` 里的 `attach_notice` ⇒ 第一条断言变红。
     #[tokio::test]
     async fn absolute_workspace_path_adds_relative_hint() {
         let dir = test_dir("grep_absolute_hint");
@@ -943,10 +819,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `Eof + ≥2` = 真出错（路径不存在 / 正则非法…）：`is_error == true` + stderr 原样可见。
-    ///
-    /// 变异：把 `_ => return exit_error(label, bounded)` 改成与 `Some(1)` 同款的
-    /// 「无命中」→ 本用例变红（`is_error` 变 false、stderr 丢失）。
+    /// `Eof + ≥2` = 真出错（路径不存在 / 正则非法…）：`is_error == true` 且 stderr 原样可见。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_eof_exit_2_is_error_and_surfaces_stderr() {
@@ -970,12 +843,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `Eof + 0` 却**零 `type:"match"` 事件** = 输出格式漂移 → **报错**。
-    ///
-    /// 这是「静默当无命中」最危险的形态：模型会据此断言「代码里没有这个东西」。
-    ///
-    /// 变异：删掉 `if matches == 0 && !killed_by_us { … }` 那段 → 本用例变红
-    /// （内容变成 `No matches found`、`is_error` 变 false）。
+    /// `Eof + 0` 却零 `type:"match"` 事件 = 输出格式漂移 ⇒ 报错，不得静默当无命中。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_eof_0_without_match_events_is_format_drift_error() {
@@ -1005,18 +873,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **`stop != Eof`（是我们杀的）→ 忽略退出码**，已解析到的结果照常渲染，**不是错误**。
-    ///
-    /// 构造：假 rg 先吐一条命中、`touch` 出哨兵（证明写入**已落进管道**），再挂住
-    /// （`exec` 让 `sh` 自身变成 `sleep` —— 避免孙进程攥住管道写端）；测试**等哨兵出现后**
-    /// 才投 `Boundary::Abort` → `stop == Aborted` 且 `code == None`。
-    /// 「数够 limit 主动停」走的正是这条路径，若把这种 `code` 当回事，工具就废了。
-    ///
-    /// 用哨兵而不是「睡固定 200ms 再投 Abort」：后者在负载高的机器上（并行跑造 2 万文件那类
-    /// 用例）可能在子进程被调度到**之前**就把它杀掉，stdout 恒空 → 用例 flaky（实测出现过）。
-    ///
-    /// 变异：去掉 `let killed_by_us = bounded.stop != Stop::Eof;` 守卫（无条件按 `code` 判定）
-    /// → `code == None` 落进 `_ => exit_error` → 本用例的 `is_error == false` 变红。
+    /// `stop != Eof`（我们杀的）⇒ 忽略退出码、已渲染结果照常给且不是错误；用哨兵文件等写入落管道，避免固定睡眠导致 flaky。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_killed_by_us_ignores_code_and_keeps_results() {
@@ -1078,11 +935,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `stop != Eof` 且零命中 → 收场原因是「被中止」，**不得**拼出 `No matches found`
-    /// （搜索根本没跑完，那是误导）。
-    ///
-    /// 变异：去掉 `content.is_empty() && matches == 0 && !killed_by_us` 里的 `!killed_by_us`
-    /// → 本用例变红。
+    /// `stop != Eof` 且零命中 ⇒ 不拼 `No matches found`（搜索根本没跑完，那是误导）。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_aborted_run_does_not_claim_no_matches() {
@@ -1122,15 +975,7 @@ mod tests {
     }
 
     // ── ② F1：上限判定看 **`stdout` 长度**，不看 `stop == Cap` ─────────────
-    /// 假 rg「吐 >1 MiB 合法 JSONL 后**自然退出**」→ `stop == Eof` 而 stdout 已被截到
-    /// `BYTE_CAP`。工具**仍必须**报出 byte_cap notice —— 证明用的是 `stdout.len() >= BYTE_CAP`。
-    ///
-    /// 前半段直接跑 [`run_bounded`] 把「`stop == Eof` 且 `stdout.len() == BYTE_CAP`」这个
-    /// 前提**钉死在测试里**（越限后子进程在下一次轮询窗口（100ms）之前就退了，
-    /// 主循环先查 `try_wait`，故先观察到的是 `Eof`）。
-    ///
-    /// 变异：把 `grep.rs` 的 `bounded.stdout.len() >= BYTE_CAP` 改成 `bounded.stop == Stop::Cap`
-    /// → notice 消失 → 本用例变红。
+    /// 自然退出但 stdout 已截到 `BYTE_CAP` 时仍必须报 byte_cap notice（判据是 `stdout.len()`，不看 `Stop`）。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_byte_cap_notice_fires_even_when_stop_is_eof() {
@@ -1231,14 +1076,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `limit` 的单位是**条命中**：超出的命中被丢弃，且 notice **必须显式报出**（不静默）。
-    /// 仅 limit 触发（总字节远小于 16 KiB）时，加大 limit 是**正确**建议，故保留
-    /// `Use limit=…`，并顺带报出命中总数。
-    ///
-    /// 变异：把 `limit_reached` 的 notice 删掉 → 本用例的文案断言变红
-    /// （结果集不变，正是「静默截断」的危险形态）。
-    /// 变异：把「仅 limit」也走字节截断的合并文案（含 `Raising \`limit\` will not return more`）
-    /// → 本用例「不含 Raising」断言变红。
+    /// `limit` 单位是条命中，超出被丢弃且 notice 必须显式报出；仅 limit 触发时建议加大 limit 是正确的。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_native_limit_truncates_and_notices() {
@@ -1286,13 +1124,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **两条 notice 并存**时的拼接形态（S10：输出逐字节不变的另一半证力）。
-    ///
-    /// 既有 notice 用例全是单条，`append_notices` 内部的 `notices.join(". ")` 不参与
-    /// → **分隔符不可观测**（变异成全绿）。本用例同时触发 `limit` 截断与长行截断，
-    /// 让真实路径产出两条 notice，钉住 `[a. b]`（`.` + 空格）。
-    ///
-    /// 变异：`append_notices` 的 `join(". ")` → `join("; ")` → 本用例的尾部断言变红。
+    /// 两条 notice 并存时钉住拼接分隔符 `[a. b]`（单条 notice 的用例观测不到 `join`）。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_two_notices_joined_by_dot_space() {
@@ -1329,13 +1161,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 含 `/` 的 glob 必须**归一为 `**/` 前缀**后再交给 rg（T7 的 I-1）。
-    ///
-    /// 不归一时 rg 会按原样匹配「带搜索根前缀的路径」→ 一条都不中却退出码 0 = **静默空集**。
-    /// 本用例断言两点：**argv 里传的是 `**/src/*.rs`**，且该次调用**报出了命中**
-    /// （不是 `No matches found`）。
-    ///
-    /// 变异：`normalize_rg_glob` 改成原样返回 → argv 断言变红。
+    /// 含 `/` 的 glob 必须归一为 `**/` 前缀后再交给 rg；不归一会静默空集却退出码 0。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_native_glob_with_slash_is_normalized_to_double_star() {
@@ -1379,11 +1205,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 以 `/` 开头的 glob：rg 会把它**锚定到 cwd**（= workspace）而非搜索根 → **明确报错**，
-    /// 且**在 spawn 之前**就拒收（不静默给错答案）。
-    ///
-    /// 变异：删掉那个 `glob.filter(|g| g.starts_with('/'))` 的 early return → 本用例变红
-    /// （`is_error` 变 false，且假 rg 的哨兵文件出现 = 真去跑了）。
+    /// 以 `/` 开头的 glob：rg 会锚定 cwd 而非搜索根 ⇒ 明确报错，且在 spawn 之前就拒收。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_native_glob_starting_with_slash_is_rejected_before_spawn() {
@@ -1413,10 +1235,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **真 rg** 端到端：`glob=src/*.rs` 必须命中 `src/a.rs`，且**不过匹配**
-    /// （`mysrc/b.rs`、`other/c.rs` 不中）—— 这是 I-1 的语义正身，假 rg 只能验 argv。
-    ///
-    /// 开发机没装 rg 时跳过（不依赖 PATH 的确定性用例已在上面）。
+    /// 真 rg 端到端：`glob=src/*.rs` 命中 `src/a.rs` 且不过匹配 `mysrc/`、`other/`（无 rg 时跳过）。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_real_rg_glob_with_slash_matches_at_depth_without_overmatching() {
@@ -1452,12 +1271,7 @@ mod tests {
 
     // ── ④ 降级（POSIX `grep`）路径 ───────────────────────────────────────
 
-    /// 降级路径的**排除目录**生效：`node_modules/` 里的命中不得出现。
-    ///
-    /// `rg` 自带 `.gitignore`，POSIX `grep` 没有 —— 漏排除就是「搜进依赖树」的 token 灾难。
-    ///
-    /// 变异：`grep_argv` 不传 `--exclude-dir=node_modules`（或 `EXCLUDED_DIRS` 里删掉它）
-    /// → 本用例变红。
+    /// 降级路径的排除目录生效：`node_modules/` 的命中不得出现（POSIX `grep` 没有 `.gitignore`）。
     #[tokio::test]
     async fn test_grep_posix_excludes_node_modules() {
         let dir = test_dir("grep_posix_exclude");
@@ -1502,11 +1316,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 降级路径：`--include` 只匹配 **basename**，含 `/` 的 glob 会**一条都不中**
-    /// → 必须**明确报错**，不静默给错答案。
-    ///
-    /// 变异：删掉 `glob.is_some_and(|g| g.contains('/'))` 的 early return → 本用例变红
-    /// （退化成 `No matches found`，而目录里其实**有**命中）。
+    /// 降级路径：`--include` 只匹配 basename，含 `/` 的 glob 会一条不中 ⇒ 必须明确报错。
     #[tokio::test]
     async fn test_grep_posix_glob_with_slash_is_rejected_not_silently_empty() {
         let dir = test_dir("grep_posix_glob");
@@ -1535,16 +1345,7 @@ mod tests {
 
     // ── 结果规模：专用预算（真收窄）+ 软阈值 + context 上限 ──────────────
 
-    /// **N1**：渲染超 `GREP_MAX_RESULT_BYTES`(16 KiB) ⇒ 正文被截到预算内，且 notice **带收窄指引**。
-    ///
-    /// 字节截断时 `limit` 已不是瓶颈（16 KiB 先于 limit 用尽），故 notice **不得**再给
-    /// `Use limit=…` 的错误建议，必须报出总数并明确「加大 limit 不会返回更多」。
-    ///
-    /// 变异：把 `head_lines(.., GREP_MAX_RESULT_BYTES)` 换回 `ys_tool::MAX_BYTES`（50 KiB）
-    /// → 「正文字节 ≤ 预算」断言变红（100 行 × ~390 B ≈ 38 KiB 不再被截）。
-    /// 变异：删掉截断 notice 里的收窄措辞 → 「含 Narrow the search」断言变红。
-    /// 变异：在字节截断时仍输出 `Use limit=…`（即把 `byte_truncated` 分支改回无条件
-    /// `if limit_reached`）→ 「notice 不含 Use limit=」断言变红。
+    /// 渲染超 `GREP_MAX_RESULT_BYTES` ⇒ 正文截到预算内，notice 报总数并带收窄指引，且不再建议加大 limit。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_truncates_to_result_budget_with_narrowing_hint() {
@@ -1600,9 +1401,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **N2**：结果偏大但**未被截断** ⇒ 软阈值 notice；小结果 ⇒ 无。
-    ///
-    /// 变异：去掉软阈值分支 → 大结果断言变红；把阈值判断写成恒真 → 小结果断言变红。
+    /// 结果偏大但未被截断 ⇒ 软阈值 notice；小结果 ⇒ 无。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_soft_size_notice_only_when_large_and_not_truncated() {
@@ -1660,10 +1459,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&small_dir);
     }
 
-    /// **N2b**：命中数 ≤ limit 且总字节远小于预算 ⇒ **无任何规模 notice**。
-    ///
-    /// 变异：把 `limit_reached` 判成 `total_matches >= limit`（等号）⇒ 本用例变红；
-    /// 变异：让 `byte_truncated` 恒真（或误用 `bounded.stdout.len() > 0`）⇒ 本用例变红。
+    /// 命中数 ≤ limit 且总字节远小于预算 ⇒ 无任何规模 notice（`limit_reached` 不得用等号）。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_no_notice_when_neither_limit_nor_bytes_trigger() {
@@ -1708,10 +1504,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **N3**：`context` 超 `MAX_CONTEXT`(5) ⇒ 被钳制 + notice；后置 context 行数 ≤ 5。
-    ///
-    /// 变异：去掉 `requested_context.min(MAX_CONTEXT)` → 上下文行数变 7，「≤ 5」断言变红。
-    /// 变异：去掉 `context_clamped` notice → 「context capped」断言变红。
+    /// `context` 超 `MAX_CONTEXT` ⇒ 被钳制并出 notice，后置 context 行数 ≤ `MAX_CONTEXT`。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_context_is_capped_with_notice() {

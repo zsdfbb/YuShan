@@ -1,34 +1,12 @@
-//! 工具装配缝：`ToolPlugin` / `ToolPrompt` / `GuidelineBlock` —— 纯数据 + 纯函数。
-//!
-//! 装配缝把「加一个工具」的连锁点（工具表位次、system prompt 的 snippet 片段、
-//! guideline 块）收敛成**一处声明**：第三方 crate 导出 `pub fn plugin() -> ToolPlugin`，
-//! 装配方加一行登记即可。
-//!
-//! **本模块只有数据与排序**：没有任何运行时回调语义（不建 hook 系统，ADR-0014），
-//! 不做 IO，也不依赖 tokio —— 插件的顺序与内容在编译期固定。
-//!
-//! # 两条彼此独立的序（缓存前缀稳定性的全部要点）
-//!
-//! - **工具序**：`ToolPlugin::order` 升序 ⇒ `tools()` 与 tools JSON 的顺序。
-//! - **guideline 序**：每块自带全局 [`GuidelineBlock::slot`]，与工具序、插件序**都无关**。
-//!
-//! 两者不能合并成一条序：guideline 从 `edit` 开始而工具表从 `read` 开始；且 `read` 的三块
-//! 被 `grep` 的块插在中间（`grep` 的门控嵌在 `read` 组的门控体内）。按工具序或插件序展开
-//! 都会重排字节 ⇒ 每轮固定前缀变化 ⇒ 所有用户的 prompt cache 失效。
+//! 工具装配缝：把「加一个工具」的连锁点收敛成一处声明，只做数据与排序，不做 IO、不建 hook 系统。
 
 use std::collections::HashMap;
 
 use crate::{Tool, ToolError};
 
-/// 一个工具连同它对**每轮固定前缀**的全部贡献。
-///
-/// `order` / `slot` 都必须来自**编译期常量**：它们一变，prompt 前缀字节就变。
-/// 不得来自 env / 登录态 / 探测结果（否则前缀逐进程抖动）。
+/// 一个工具连同它对每轮固定前缀的全部贡献；`order` / `slot` 必须来自编译期常量，否则前缀逐进程抖动。
 pub struct ToolPlugin {
     /// **工具位次**（升序折表），决定 `tools()` 与 tools JSON 的顺序。
-    ///
-    /// 同一批插件内必须互不相同 —— 相同则顺序取决于声明先后（隐式规则），
-    /// 由 [`sort_plugins`] 校验。
     pub order: u16,
     /// 本插件提供的工具；名字不得与其他插件重复（[`sort_plugins`] 校验）。
     pub tools: Vec<Box<dyn Tool>>,
@@ -52,9 +30,7 @@ impl ToolPlugin {
         self
     }
 
-    /// 本插件声明的全部 guideline 块，逐项带上**归属工具名** —— 供 [`expand_guidelines`]。
-    ///
-    /// 归属名是 `Gate::ThisTool` 的判定依据（块自己不知道属于哪个工具）。
+    /// 本插件声明的全部 guideline 块，逐项带上归属工具名（`Gate::ThisTool` 的判定依据）。
     pub fn guideline_entries(&self) -> impl Iterator<Item = (&str, &GuidelineBlock)> + '_ {
         self.prompts.iter().flat_map(|p| p.guideline_entries())
     }
@@ -78,14 +54,9 @@ impl std::fmt::Debug for ToolPlugin {
 pub struct ToolPrompt {
     /// 归属工具名：`snippet` 按它查表，`Gate::ThisTool` 也按它判定。
     pub tool: String,
-    /// `- {tool}: {snippet}` 的 snippet 部分。
-    ///
-    /// **必须独立于 [`crate::ToolSpec::description`]**：两者文本不同，复用会改前缀字节、
-    /// 废掉既有的缓存基线。
+    /// `- {tool}: {snippet}` 的 snippet 部分；**必须独立于 `ToolSpec::description`**，复用会改前缀字节。
     pub snippet: String,
-    /// 本工具贡献的 guideline 块。空 = 该工具无 guideline。
-    ///
-    /// 块在列表里的位置**不决定**渲染位置 —— 渲染序由每块的 [`GuidelineBlock::slot`] 给出。
+    /// 本工具贡献的 guideline 块；列表位置**不决定**渲染位置（渲染序由块自己的 `slot` 给出）。
     pub guidelines: Vec<GuidelineBlock>,
 }
 
@@ -112,17 +83,10 @@ impl ToolPrompt {
     }
 }
 
-/// 一块 guideline（渲染时每行加 `- ` 前缀）。
-///
-/// **不建模成「每工具一个 `Vec<String>`」**：现有 13 个门控块里，`narrate` 块夹在
-/// `read` 组与 `websearch` 之间，`grep` 块嵌在 `read` 组的门控体内，且有 3 块不是单工具门控。
-/// 简化成「每工具一串」会静默改变字节顺序。
+/// 一块 guideline（渲染时每行加 `- ` 前缀）；门控块不能简化成「每工具一串」，那会静默改变字节顺序。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuidelineBlock {
-    /// **全局渲染位次**（升序）。与插件 `order`、工具序**无关** —— 见模块文档。
-    ///
-    /// 同一批块内必须唯一（[`sort_plugins`] / [`expand_guidelines`] 校验）：
-    /// 重复会让渲染序取决于传入顺序。
+    /// **全局渲染位次**（升序），与插件 `order` 无关；批内必须唯一，否则渲染序取决于传入顺序。
     pub slot: u16,
     /// 门控：哪些工具在场时才渲染本块。
     pub gate: Gate,
@@ -148,10 +112,7 @@ impl GuidelineBlock {
         Self::new(slot, Gate::ThisTool, Scope::Always, lines)
     }
 
-    /// 本块在当前装配下是否渲染。
-    ///
-    /// `owner` 是声明本块的工具名（`Gate::ThisTool` 的判定依据）；`tools` 是**在场**的工具名；
-    /// `narrate = false` 表示子 agent。
+    /// 本块在当前装配下是否渲染；`owner` 是声明本块的工具名，`narrate = false` 表示子 agent。
     pub fn is_active(&self, owner: &str, tools: &[&str], narrate: bool) -> bool {
         self.scope.allows(narrate) && self.gate.matches(owner, tools)
     }
@@ -162,8 +123,7 @@ impl GuidelineBlock {
 pub enum Gate {
     /// 本工具在场（大多数块）。
     ThisTool,
-    /// 列出的工具**任一**在场。例：`edit || write`、`read` 组 4 工具、
-    /// narrate 块的 7 个工作型工具。
+    /// 列出的工具**任一**在场。
     AnyOf(&'static [&'static str]),
 }
 
@@ -182,10 +142,7 @@ impl Gate {
 pub enum Scope {
     /// 主 agent 与子 agent 都渲染。
     Always,
-    /// 仅主 agent 渲染（`narrate = true`）。
-    ///
-    /// 今天只有「过程叙述」那一块：它服务于面向用户的进展可见性，而子 agent 的输出
-    /// 只回给父模型。
+    /// 仅主 agent 渲染（`narrate = true`）：子 agent 的输出只回给父模型。
     MainOnly,
 }
 
@@ -199,10 +156,7 @@ impl Scope {
     }
 }
 
-/// 按 `order` 升序折表，并校验三条**声明期不变量**（任一条被违反都是装配错误）。
-///
-/// 校验：工具名跨插件唯一（错误信息点名两个插件位次）、插件 `order` 唯一、
-/// guideline `slot` 全局唯一。排序用稳定排序 —— 校验通过后同 `order` 已不可能出现。
+/// 按 `order` 升序折表，并校验三条声明期不变量：工具名跨插件唯一、`order` 唯一、`slot` 全局唯一。
 pub fn sort_plugins(plugins: Vec<ToolPlugin>) -> Result<Vec<ToolPlugin>, ToolError> {
     let mut owner_of: HashMap<String, usize> = HashMap::new();
     for (idx, plugin) in plugins.iter().enumerate() {
@@ -241,14 +195,7 @@ pub fn sort_plugins(plugins: Vec<ToolPlugin>) -> Result<Vec<ToolPlugin>, ToolErr
     Ok(sorted)
 }
 
-/// 把一组 guideline 块按 `slot` **全局升序**展开成 `- {line}` 行，并按 `gate` / `scope` 过滤。
-///
-/// 纯函数：入参是「归属工具名 + 块」，`tools` 为**在场**的工具名（顺序无关，只用于门控），
-/// `narrate = false` 表示子 agent（过滤 [`Scope::MainOnly`]）。
-///
-/// **`slot` 重复 ⇒ `Err`**：重复会让渲染序取决于传入顺序，前缀字节随之抖动。
-/// 校验在过滤**之前**做 —— 被门控掉的块今天不渲染，但门控条件一变就会暴露，
-/// 属声明期错误。
+/// 按 `slot` **全局升序**展开成 `- {line}` 行，并按 `gate` / `scope` 过滤；`slot` 重复 ⇒ `Err`（校验在过滤之前）。
 pub fn expand_guidelines<'a>(
     blocks: impl IntoIterator<Item = (&'a str, &'a GuidelineBlock)>,
     tools: &[&str],
@@ -318,7 +265,6 @@ mod tests {
     #[test]
     fn test_expand_guidelines_sorts_by_slot() {
         // 乱序传入 ⇒ 输出按 slot 升序。
-        // 变异：去掉 `sort_by_key` ⇒ 顺序变成 30,10,20 ⇒ 红。
         let a = GuidelineBlock::for_tool(30, lines(&["third"]));
         let b = GuidelineBlock::for_tool(10, lines(&["first"]));
         let c = GuidelineBlock::for_tool(20, lines(&["second"]));
@@ -330,8 +276,7 @@ mod tests {
 
     #[test]
     fn test_expand_guidelines_keeps_global_slot_order_across_plugins() {
-        // 既有事实：`read` 的三块被 `grep` 的块插在中间 ⇒ 渲染序由 slot 给出，
-        // 不是「按插件逐个吐出」。变异：按插件/按工具分组展开 ⇒ 4,6,7,5 ⇒ 红。
+        // 渲染序由 slot 全局给出，**不是**按插件逐个吐出。
         let read_group = Gate::AnyOf(&["read", "grep", "find", "ls"]);
         let read4 = GuidelineBlock::new(4, read_group, Scope::Always, lines(&["read group head"]));
         let read6 = GuidelineBlock::new(6, read_group, Scope::Always, lines(&["read group tail"]));
@@ -402,7 +347,6 @@ mod tests {
     #[test]
     fn test_scope_main_only_skipped_for_subagent() {
         // `narrate = false`（探索子 agent）只去掉 MainOnly 那一块。
-        // 变异：忽略 scope ⇒ 子 agent 多拿一条 ⇒ 红。
         let narrate = GuidelineBlock::new(
             8,
             Gate::AnyOf(&["read"]),
@@ -449,8 +393,7 @@ mod tests {
 
     #[test]
     fn test_sort_plugins_duplicate_tool_name_fails() {
-        // 跨插件重名必须 fail-fast，且错误信息点名两个插件位次 —— 否则第三方拿到
-        // 裸 `duplicate tool name` 不知道是谁撞了谁。
+        // 跨插件重名必须 fail-fast，且错误信息点名两个插件位次。
         let plugins = vec![
             ToolPlugin::new(1, vec![tool("todo")]),
             ToolPlugin::new(2, vec![tool("read")]),

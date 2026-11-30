@@ -1,57 +1,4 @@
-//! **T15 —— R8 对账：skill 目录段（`<available_skills>`）的真实 input token 成本**
-//!
-//! # 这是校准，不是判定
-//!
-//! 本文件**只做测量**：同一个请求跑两次 —— 一次**无** `<available_skills>` 段、
-//! 一次**有** —— 打印两次的**真实** `Usage.input_tokens` 之差，以及
-//! [`estimate_text_tokens`]（`ys-loop/src/token.rs`，全仓唯一的启发式估算器）对**同一段文本**
-//! 的静态估算。
-//!
-//! **输出要人看。不得用静态估算替代真实 usage。** 若拿不到真实 usage（无凭证 / provider
-//! 不回报），本文件**如实打印「未校准」**并跳过断言 —— 绝不用估算值顶上去（设计 T15 的措辞：
-//! 性质 = 尽力而为，`#[ignore]` 且不阻塞任何任务）。
-//!
-//! `#[ignore]`：需要 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`（见 `tests/e2e_tools.rs` 的同一约定）。
-//! 运行方式：
-//!
-//! ```text
-//! YUSHAN_API_BASE=https://api.deepseek.com YUSHAN_API_KEY=sk-xxx \
-//!   cargo test -p ys-coding-agent --test e2e_skills -- --ignored --nocapture
-//! ```
-//!
-//! # 为什么两次运行只差一个 skills 目录
-//!
-//! 两次用**同一个工作区**、同一份基础系统提示、同一套工具、同一句用户消息：
-//! - 跑「无」时工作区里**没有** `.yushan/skills`；
-//! - 跑「有」时**先落盘若干真实 `SKILL.md`**，再把目录段追加在系统提示**末尾**
-//!   （与 `prompt::build_system_prompt` 的形状一致：空 catalogue 的输出是含 skill 输出的
-//!   **逐字节前缀**）。
-//!
-//! 于是两次请求的差异**只**是那一段文本 ⇒ `input_tokens` 之差就是这段文本的真实成本。
-//! 固定前缀进了 KV cache 也不影响本测量（两次都命中同样的前缀；我们比的是**总量**）。
-//!
-//! # 为什么要在这里重写目录段的渲染
-//!
-//! `apps/coding-agent` **只有 bin target、没有 `lib.rs`**，故 `prompt::skill_section` /
-//! `skills::render_line` 这两个函数**在 `tests/` 里 import 不到**（集成测试不是 bin 的内部
-//! 模块）。为了让「估算 vs 真实」比的是**同一段文本**，这里的 [`skill_section`] 与
-//! [`render_line`] 是那两处的**镜像**：
-//!
-//! | 本文件 | 镜像自 | 锚点 | 与生产的差异 |
-//! |---|---|---|---|
-//! | [`skill_section`] | `apps/coding-agent/src/prompt.rs` 的 `fn skill_section` | 前言四句是承重的（指出 `read`、相对路径语义、能力边界），改动须同步 | 逐字一致 |
-//! | [`render_line`] | `apps/coding-agent/src/skills.rs` 的 `fn render_line` | 一行格式 `- <command>: <description> (location: <absolute path>)` | ⚠️ **不含 `escape_xml`**（见下） |
-//!
-//! ⚠️ **`render_line` 镜像的边界（有意声明，不是疏漏）**：生产的 `render_line` 会对
-//! `command` / `description` / `path` 三个字段做 XML 转义（`&` `<` `>` `"` `'`），
-//! 本文件的镜像**不做**。故**仅当 [`FIXTURES`] 里所有 `description` 都不含那五个字符时**，
-//! 本镜像与生产逐字一致 —— 今天的 fixture 满足这一条件（纯中文 + 括号 + 标点），量到的是同一段文本。
-//! **日后若要加含 `&` / `<` / `>` / `"` / `'` 的 fixture，本镜像会静默量到另一段字符串**：
-//! 要么同步补上等价的转义，要么按下面「偏离风险已知并接受」的口径打折看待。
-//!
-//! **偏离风险已知并接受**：若生产侧改了这两处文案而本文件没跟上，对账的**绝对值**会偏
-//! （缺常量偏移），但「真实 vs 估算」的**量级对比**仍然成立 —— 这正是本次校准要回答的问题
-//! （设计 §待核实：目录段到底值多少 token、预算安全阀该定多大）。
+//! T15 / R8 对账：skill 目录段的真实 input token 成本 —— 只校准不判定，`#[ignore]`，运行需 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`；无 usage 时打印「未校准」，绝不用估算值顶上。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,15 +18,10 @@ use ys_tools_basic::ReadTool;
 /// 单次 `run_turn` 的上限（真实网络调用，给足余量）。
 const TURN_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// 两次运行共用的用户消息：**一句话、不触发工具** ⇒ 恰好一轮模型调用 ⇒
-/// `RunResult.usage` 就是「一次请求的完整 prompt」（system + tools + 这条消息）。
-/// 若模型仍调了工具，`usage` 会跨轮累加，本测量随之失真（下面会打印 `rounds` 供人核对）。
+/// 两次运行共用的用户消息：一句话、不触发工具 ⇒ 恰好一轮模型调用，`usage` 才对得上一次请求的完整 prompt。
 const TASK: &str = "Reply with exactly the two characters: ok";
 
-/// 与生产 `prompt.rs` 的 `skill_section` **逐字一致**的镜像（见文件头）。
-///
-/// 前言四句都是承重的（设计 §CC 兼容性 偏离 3 / R7）：指出用 `read` 打开 `location`、
-/// 相对路径按 skill 自己的目录解析、以及本 runtime 没有 subagent / plan mode。
+/// 生产 `prompt.rs` 的 `skill_section` 的逐字镜像（`apps/coding-agent` 只有 bin target，`tests/` import 不到）。
 fn skill_section(lines: &str) -> String {
     format!(
         "<available_skills>\n\
@@ -94,27 +36,18 @@ fn skill_section(lines: &str) -> String {
     )
 }
 
-/// `render_line` 的镜像（见文件头的**边界声明**）：**不含 `escape_xml`**，故仅当
-/// [`FIXTURES`] 的 `description` 不含 `& < > " '` 时与生产逐字一致（今天满足）。
-///
-/// `location` 是承重的：零工具路线要求模型据此自己 `read` **绝对路径**。
+/// `render_line` 的镜像：不含 `escape_xml`，故仅当 [`FIXTURES`] 的 `description` 不含 `& < > " '` 时与生产逐字一致。
 fn render_line(command: &str, description: &str, path: &Path) -> String {
     format!("- {command}: {description} (location: {})", path.display())
 }
 
-/// 一份评测用 skill：目录名（= 命令名）+ description + 正文。
-///
-/// description 刻意写成**与真实语料同密度**的中文（含「当…时使用」触发从句）——
-/// 估算器的 CJK 分支（每字 1.5 token）正是本次要校准的对象，ASCII 桩数据测不出偏差。
+/// 一份评测用 skill：description 刻意写成与真实语料同密度的中文，否则测不出 CJK 分支（每字 1.5 token）的偏差。
 struct Fixture {
     command: &'static str,
     description: &'static str,
 }
 
-/// 评测语料的**真实 `SKILL.md`**（会真落到磁盘上，不是内存里的字符串）。
-///
-/// 12 条，正文长度参差；description 的写法照真实语料（`~/.claude/skills/*` 的实测形态：
-/// 一句中文说明 + 括号里的触发条件）。
+/// 评测语料（会真落到 `<workspace>/.yushan/skills/<command>/SKILL.md`，12 条，正文长度参差）。
 const FIXTURES: [Fixture; 12] = [
     Fixture {
         command: "git-status",
@@ -179,11 +112,7 @@ fn unique_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// 把评测语料的**真实 `SKILL.md`** 落到 `<workspace>/.yushan/skills/<command>/SKILL.md`，
-/// 返回逐行的目录段（`render_line` 的产物，`\n` 连接）。
-///
-/// 落盘是**有意**的：本用例要的就是「真实 SKILL.md 存在时，生产启动期会注入什么」，
-/// 而不是一串内存里的字面量（`-p` / `--json` / TUI 三模式共用同一份扫描结果）。
+/// 把评测语料的真实 `SKILL.md` 落盘（三模式共用同一份扫描结果），返回目录段。
 fn write_corpus(workspace: &Path) -> String {
     let root = workspace.join(".yushan").join("skills");
     let mut lines = Vec::with_capacity(FIXTURES.len());
@@ -206,10 +135,7 @@ fn write_corpus(workspace: &Path) -> String {
     lines.join("\n")
 }
 
-/// 两次运行共用的基础系统提示（不含 skill 段）。
-///
-/// 刻意**短而固定**：它进两次请求的**同一位置**，故对本测量只贡献一个常量偏移。
-/// 这里不镜像生产 `build_system_prompt` 的全文 —— 本文件要量的是**增量**，不是绝对值。
+/// 两次运行共用的基础系统提示（不含 skill 段）：刻意短而固定，对本测量只贡献一个常量偏移。
 fn base_prompt(workspace: &Path) -> String {
     format!(
         "You are a minimal coding agent runtime.\n\
@@ -219,10 +145,7 @@ fn base_prompt(workspace: &Path) -> String {
     )
 }
 
-/// 跑一次真实 `run_turn`，返回 `(usage, rounds)`。
-///
-/// 工具表**两次相同**（只有 `read`）：工具 spec 也进 prompt，故它必须是常量，
-/// 否则差值里会混进「工具面变化」这一项。
+/// 跑一次真实 `run_turn`；工具表两次相同（工具 spec 也进 prompt，必须是常量）。
 async fn measure(model: &OpenAICompatibleModel, workspace: &Path, prompt: &str) -> (Usage, u32) {
     let mut agent = AgentBuilder::new()
         .tool(ReadTool::new(workspace.to_path_buf()))
@@ -246,19 +169,7 @@ async fn measure(model: &OpenAICompatibleModel, workspace: &Path, prompt: &str) 
     (result.usage, result.rounds)
 }
 
-/// **R8 对账主用例。**
-///
-/// 同一工作区、同一请求跑两次；第二次之前才把 12 份真实 `SKILL.md` 落盘并把
-/// `<available_skills>` 段追加到系统提示末尾。打印：
-///
-/// - 两次的**真实** `input_tokens` 与 `rounds`（rounds > 1 说明模型调了工具，测量失真）；
-/// - 两者之差（= 该 skill 目录段的**真实**成本）；
-/// - `estimate_text_tokens(段文本)`（**同一段文本**的静态估算），以及真实 / 估算的比值。
-///
-/// **断言只有一条，且刻意极宽**：`delta > 0`（目录段确实被送进了请求）。
-/// 它不判断估算准不准 —— 那是人看数字后的事（校准，不是门槛）。
-///
-/// provider 不回报 usage（`input_tokens == 0`）时**不做断言**，只打印「未校准」。
+/// R8 对账主用例：同请求跑两次（第二次前落盘 12 份 SKILL.md 并把目录段追加到系统提示末尾），打印真实差值、估算与比值；唯一断言 `delta > 0`。
 #[tokio::test]
 #[ignore] // 需要真实 API 凭证。运行：cargo test -p ys-coding-agent --test e2e_skills -- --ignored --nocapture
 async fn e2e_skills_section_input_token_delta() {

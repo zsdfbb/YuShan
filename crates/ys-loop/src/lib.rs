@@ -122,9 +122,7 @@ mod tests {
         assert!(result.final_message.is_some());
         assert_eq!(result.rounds, 1);
 
-        // 检查事件（纯文本路径）。Step 7 新增一条逐轮 `RoundUsage`（在模型返回后、
-        // 终局事件前），故序列是：UserMessage → RoundStarted → ModelTextDelta →
-        // RoundUsage → RunFinished。
+        // 事件序列：UserMessage → RoundStarted → ModelTextDelta → RoundUsage → RunFinished。
         let evts = events.events();
         assert!(matches!(&evts[0], AgentEvent::UserMessage { .. }));
         assert!(
@@ -185,16 +183,7 @@ mod tests {
         assert!(has_tool_result);
     }
 
-    // U3-P1：**唯一生产接线点**的探针工具。
-    //
-    // 为什么需要它：`tools-web` 的 W4 用例是**直接注入假 `Summarizer`** 构造
-    // `ToolContext` 的，结构性绕过了 `basic.rs` 里 `.with_summarizer(&summarizer)`
-    // 那一行 —— 把整段接线删掉，全仓测试依然全绿。本探针把「接线本身」变成被测对象：
-    // 它由真实的 `BasicLoop::run_turn` 驱动，只记录拿到的 `ToolContext` 长什么样。
-    //
-    // ⚠️ 这里配 `MockModel` 是**允许**的：设计 R8 的禁令只针对「让 `ModelSummarizer`
-    // 接 `MockModel`」（那会吃掉主循环的响应队列）。探针工具**不调 `complete`**，
-    // 不消费模型队列。
+    // U3-P1：唯一生产接线点的探针工具：`tools-web` 的用例直接注入假 `Summarizer`，删掉 `.with_summarizer(...)` 也全绿。
     struct ProbeTool {
         /// 记录工具被调用时 `ToolContext.summarizer` 是否为 `Some`。
         saw_summarizer: Arc<AtomicBool>,
@@ -224,11 +213,7 @@ mod tests {
         }
     }
 
-    // U3-P1：`BasicLoop::run_turn` 必须给工具挂上 `ModelSummarizer`
-    //
-    // 通路是真实的两轮循环（tool_call → 文本），与 `test_tool_call_loop` 同构，
-    // 唯一差别是工具换成探针。变异自检：删掉 `basic.rs` 的 `.with_summarizer(...)`
-    // ⇒ 本用例必须变红。
+    // U3-P1：`BasicLoop::run_turn` 必须给工具挂上 `ModelSummarizer`；删掉 `.with_summarizer(...)` ⇒ 本用例变红。
     #[tokio::test]
     async fn test_loop_wires_summarizer_into_tool_context() {
         let model = MockModel::new("m");
@@ -465,9 +450,7 @@ mod tests {
 
     // ================= Task 16：轮边界 steering 注入 =================
 
-    /// 可窥探每轮 `ModelRequest` 的 model：
-    /// 第 1 轮返回 tool_call（迫使进入第 2 轮），第 2 轮返回文本；
-    /// `inject = true` 时在第 1 轮调用中向边界源注入一条 steering。
+    /// 可窥探每轮 `ModelRequest` 的 model：第 1 轮返回 tool_call 逼出第 2 轮，`inject` 时在第 1 轮注一条 steering。
     struct SteeringProbeModel {
         boundary: Arc<QueueBoundarySource>,
         inject: bool,
@@ -663,9 +646,7 @@ mod tests {
         assert_eq!(result.rounds, 1);
         assert!(result.final_message.is_some());
 
-        // 事件序列恰好是这五条（不得多也不得少）：
-        // UserMessage → RoundStarted → ModelTextDelta → RoundUsage → RunFinished
-        // Step 7 新增的 `RoundUsage` 每轮一条，位置在模型返回后、终局事件之前。
+        // 事件序列恰好这五条：UserMessage → RoundStarted → ModelTextDelta → RoundUsage → RunFinished。
         let evts = events.events();
         assert_eq!(evts.len(), 5, "无 boundary 时不得多出这五条以外的事件");
         assert!(matches!(&evts[0], AgentEvent::UserMessage { .. }));
@@ -718,15 +699,9 @@ mod tests {
         );
     }
 
-    // ================= Task 3：轮边界的 `Boundary::Abort` 分支 =================
+    // Task 3：轮边界的 `Boundary::Abort` 分支
 
-    /// 测试替身：把 `take()` 与 `is_aborted()` **解耦**。
-    ///
-    /// [`QueueBoundarySource::push`] 对 `Abort` 会**同时**置 `aborted` 标记，
-    /// 于是 Step 3 的 `is_aborted()` 探针总是先行命中，`basic.rs` 轮边界里的
-    /// `Boundary::Abort` 分支在真实实现下几乎不可达。本替身让 `is_aborted()`
-    /// 恒为 false 而 `take()` 照常交出 `Abort`，从而直接驱动那个分支 ——
-    /// 精确对应「Step 3 探针已过、Step 4b 压缩 `await` 期间 Abort 才到」的时序。
+    /// 测试替身：`take()` 与 `is_aborted()` 解耦 —— `push(Abort)` 会同时置位，使轮边界 Abort 分支几乎不可达。
     struct DecoupledBoundarySource {
         queue: Mutex<VecDeque<Boundary>>,
         aborted: AtomicBool,
@@ -765,8 +740,7 @@ mod tests {
         }
     }
 
-    /// 模型的每次 `complete` 都往边界源注入 `Abort`，并返回一个 tool_call
-    /// （迫使循环回到轮边界）。
+    /// 每次 `complete` 都往边界源注入 `Abort`，并返回一个 tool_call（迫使循环回到轮边界）。
     struct AbortInjectingModel {
         boundary: Arc<DecoupledBoundarySource>,
         calls: Mutex<usize>,
@@ -800,8 +774,7 @@ mod tests {
         }
     }
 
-    /// 每次都计数并返回纯文本的模型；用于断言「模型根本没被调用」。
-    /// （比 `MockModel` 的 `remove(0)` panic 给出更直白的失败信号。）
+    /// 每次计数并返回纯文本的 model：断言「模型根本没被调用」比 `MockModel` 空队列 panic 更直白。
     struct CountingModel {
         calls: Mutex<usize>,
     }
@@ -909,10 +882,7 @@ mod tests {
         );
     }
 
-    // Task 3-2：轮边界 Abort —— 第 1 轮跑完后、第 2 轮 model 调用前中止
-    //
-    // 与既有 `test_abort_during_loop` 的差别：那里 `push(Abort)` 会置位标记，
-    // 由 Step 3 探针命中；这里标记保持 false，走的是 `while let` 内的 Abort 分支。
+    // Task 3-2：轮边界 Abort —— 标记保持 false，走 `while let` 内的 Abort 分支（而非 Step 3 探针）。
     #[tokio::test]
     async fn test_abort_at_round_boundary_after_completed_round() {
         let boundary = Arc::new(DecoupledBoundarySource::new());
@@ -955,14 +925,7 @@ mod tests {
         assert_eq!(terminal_count, 1, "exactly one terminal event");
     }
 
-    /// **第 1–2 步的核心**：`Boundary::Deferred` 走与 `Steer` **同一条**处理路径
-    /// （append 进会话 + 进下一轮 `ModelRequest`），但发出的是 `DeferredResult` 事件。
-    ///
-    /// 承重的是**事件类型必须分开**：UI 把 `UserMessage` 渲染成用户行 —— 异步结果若复用它，
-    /// 用户会看到自己从没说过的话被画成自己的发言。
-    ///
-    /// 变异：① 把 `Deferred` 分支的 `DeferredResult` 改成 `UserMessage` ⇒ 第 3 断言变红；
-    ///       ② 删掉 `session.append` ⇒ 第 2 断言变红。
+    /// `Deferred` 与 `Steer` 同路径（append + 进下一轮），但事件必须是 `DeferredResult`：复用 `UserMessage` 会被 UI 画成用户说的话。
     #[tokio::test]
     async fn deferred_result_is_appended_and_emitted_as_its_own_event() {
         let model = MockModel::new("m");
@@ -1018,8 +981,7 @@ mod tests {
             }
             _ => unreachable!(),
         }
-        // 注意：回合的**初始输入**本身也会发一条 `UserMessage`（Step 2）⇒ 不能断言
-        // 「一条都没有」，只能断言「**Deferred 的正文**没有借 `UserMessage` 出现」。
+        // 初始输入本身也会发一条 `UserMessage`（Step 2）⇒ 只能断言「`Deferred` 的正文没借它出现」。
         assert!(
             !events.events().iter().any(|e| matches!(
                 e,
@@ -1067,8 +1029,7 @@ mod tests {
 
     // ============ ADR-0017：Step 4b 自动压缩的接线（片 1） ============
 
-    /// 预置 6 条各 ~100 token 的消息 + 本轮用户消息 = 601 token；
-    /// window = 1000 ⇒ `trigger_at = 101`、`keep_budget = 100` ⇒ 必然触发压缩。
+    /// 预置 6 条各 ~100 token 的消息 + 本轮用户消息 = 601 token；window = 1000 ⇒ `trigger_at = 101` ⇒ 必然触发。
     async fn seed_compaction_session(session: &mut MemorySession) {
         for i in 0..6 {
             session
@@ -1093,9 +1054,7 @@ mod tests {
         limits
     }
 
-    /// 自动压缩成功：`ContextCompacted` **排在 `RunFinished` 之前**，会话含摘要而非被清空。
-    ///
-    /// mock 的响应顺序即调用顺序：第 1 条被**摘要调用**消费，第 2 条是主对话。
+    /// 自动压缩成功：`ContextCompacted` 排在 `RunFinished` 之前，会话含摘要而非被清空。
     #[tokio::test]
     async fn test_auto_compaction_emits_context_compacted_before_run_finished() {
         let model = MockModel::new("m");
@@ -1169,10 +1128,7 @@ mod tests {
         );
     }
 
-    /// 自动压缩失败（B-3）：发 `ContextCompactionFailed`、**session 逐字节不动**、本轮照常继续。
-    ///
-    /// mock 顺序：第 1 条错误响应被摘要调用吃掉，第 2 条供主对话使用 ——
-    /// 若失败路径吞掉了 session 或改写了它，下面的断言立刻变红。
+    /// 自动压缩失败（B-3）：发 `ContextCompactionFailed`、session 逐字节不动、本轮照常继续。
     #[tokio::test]
     async fn test_auto_compaction_failure_leaves_session_untouched() {
         let model = MockModel::new("m");
@@ -1217,8 +1173,7 @@ mod tests {
             "失败不得发成功事件"
         );
 
-        // session 逐字节未变：6 条预置 + 本轮用户消息 + 本轮的 assistant 回复，
-        // 且**没有**任何摘要 / 占位符。
+        // session 逐字节未变：6 条预置 + 本轮用户消息 + 本轮 assistant 回复，无任何摘要 / 占位符。
         assert_eq!(
             session.messages().len(),
             8,

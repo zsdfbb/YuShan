@@ -13,36 +13,13 @@ use crate::proc_group;
 /// 挂载了 `boundary` 时的中止轮询间隔 —— 命令中止的感知延迟上界。
 const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// 内层 deadline 与外层预算之间的**余量** —— 内层必须**严格早于**外层到期。
-///
-/// 外层预算到点时是把工具 future **drop** 掉（`ys-loop` 的 `tokio::time::timeout`），
-/// 届时只有 `kill_on_drop` 生效（只杀直接子进程）⇒ 进程组不会被清理。
-/// 故内层留出余量，让「超时」一律由**工具自己**发现 ⇒ 走「杀进程组」的那条分支。
+/// 内层 deadline 与外层预算之间的余量：内层必须严格早于外层，否则外层 drop future 时只剩 `kill_on_drop`（只杀直接子进程），进程组不会被清理。
 const DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 
 /// 生效 deadline 的**下限** —— 外层预算过紧时不得算出 0 或负数。
 const MIN_DEADLINE: Duration = Duration::from_secs(1);
 
-/// 算出工具内的**生效 deadline**。
-///
-/// 两条上限同时生效：
-/// - 模型传了 `timeout` ⇒ 上限是**模型值**；
-/// - 外层预算（[`ToolContext::tool_budget`]）存在 ⇒ 上限是「**外层预算 − 余量**」。
-///
-/// 两者都有时取**更小**者；**模型没传 `timeout` 时仍然有 deadline**（= 外层预算 − 余量）。
-/// 两者都没有 ⇒ `None`（既无外层预算也无模型值 ⇒ 沿用「跑到自然结束」的语义）。
-///
-/// 模型值**原样**参与取小（模型传 0 ⇒ 生效 deadline 就是 0）——
-/// 那一档的超时文案写「0 seconds」（见 [`deadline_secs`]）。
-///
-/// **「无 deadline」档位的完成条件**：阶段 A 以「管道读到 EOF」为完成条件
-/// ⇒ 若有孙进程持着写端，工具会**一直阻塞**到孙进程自己退出；
-/// 唯一的打断是 boundary 的**中止**信号（`Abort`）—— 用户插话与 `/compact`
-/// 都不缩短正在跑的命令。
-/// 该档位的可达性：生产路径两路都必挂 `with_tool_budget` ⇒ **不可达**；
-/// 但「挂 boundary、不挂 `tool_budget`、模型不传 `timeout`」的组合在
-/// **直接调用工具**时可达（正常命令仍能正常返回，见
-/// `test_no_deadline_tier_returns_a_normal_command`）。
+/// 生效 deadline = 模型 `timeout` 与外层预算减余量取小；都没传则 `None`（模型值原样参与取小，传 0 即 0 秒）。
 fn effective_deadline(model: Option<Duration>, outer: Option<Duration>) -> Option<Duration> {
     match (model, outer) {
         (None, None) => None,
@@ -56,12 +33,7 @@ fn effective_deadline(model: Option<Duration>, outer: Option<Duration>) -> Optio
     }
 }
 
-/// 由外层预算推出内层 deadline —— **严格早于**外层到期，且**为正**。
-///
-/// 外层预算减得掉余量时取「外层 − 余量」；减不掉时钳到**最小正秒数**，
-/// 但仍须**严格早于**外层 ⇒ 外层本身已不足 1s 时取它的一半；
-/// 外层不足 2ns（取半后为 0）⇒ 减不出「正的且严格早于外层」的值 ⇒ **无预算可用**
-/// （`None` = 视作没有外层预算）。
+/// 由外层预算推出内层 deadline：取「外层 − 余量」，减不掉时钳到最小正秒数仍须严格早于外层（外层不足 2ns ⇒ `None`）。
 fn inner_from_outer(outer: Duration) -> Option<Duration> {
     let inner = outer.saturating_sub(DEADLINE_MARGIN);
     if inner >= MIN_DEADLINE {
@@ -74,19 +46,13 @@ fn inner_from_outer(outer: Duration) -> Option<Duration> {
     if half.is_zero() { None } else { Some(half) }
 }
 
-/// 生效 deadline 的**秒数**（写进超时文案）—— 向上取整到整秒。
-///
-/// 文案写**生效值**：模型传 900、实际生效 295 ⇒ 文案说 295；
-/// 生效值为 0（模型传 `timeout: 0`）⇒ 文案说 0 —— 与生效值**逐字一致**，
-/// 不因「秒数为 0 看着不像超时」而擅自抬到 1。
+/// 写进超时文案的秒数（向上取整）：必须与生效值逐字一致，生效 0 就写 0，不抬到 1。
 fn deadline_secs(deadline: Duration) -> u64 {
     let nanos = deadline.as_nanos();
     u64::try_from(nanos.div_ceil(1_000_000_000)).unwrap_or(u64::MAX)
 }
 
-/// 等待阶段的结局 —— 「被中止」/「撞上生效 deadline」/「等待本身失败」。
-///
-/// `TimedOut` 携带**生效时长**：超时文案必须写生效值（模型传的值可能远大于它）。
+/// 等待阶段的结局：被中止 / 撞上生效 deadline（携带生效时长供文案写生效值） / 等待本身失败。
 enum WaitOutcome {
     /// 边界发出了中止信号。
     Aborted,
@@ -103,9 +69,7 @@ enum Interrupt {
     Abort,
 }
 
-/// 等到边界发出打断信号，并返回原因。
-///
-/// `None` = 没有边界控制 ⇒ **永不完成**（调用方的 `select!` 只会等另外两个分支）。
+/// 等到边界发出打断信号；`None` = 无边界控制 ⇒ 永不完成（`select!` 只等另外两支）。
 async fn wait_interrupt(boundary: Option<&dyn BoundarySource>) -> Interrupt {
     match boundary {
         Some(boundary) => loop {
@@ -118,10 +82,7 @@ async fn wait_interrupt(boundary: Option<&dyn BoundarySource>) -> Interrupt {
     }
 }
 
-/// 等到生效 deadline 到点。
-///
-/// 携带生效时长，供超时文案写**生效值**。
-/// `None` = 没有 deadline ⇒ **永不完成**。
+/// 等到生效 deadline 到点，携带生效时长；`None` = 没有 deadline ⇒ 永不完成。
 async fn wait_deadline(deadline: Option<(Instant, Duration)>) {
     match deadline {
         Some((at, _)) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
@@ -131,10 +92,7 @@ async fn wait_deadline(deadline: Option<(Instant, Duration)>) {
 
 pub struct BashTool {
     workspace: PathBuf,
-    /// 后台注册表 —— `Some` 时超时**不杀进程，改为过继**给后台并由完成通知送达。
-    ///
-    /// 装配期决定：交互式 TUI 挂载（有回合循环消费 `Boundary::Deferred`），
-    /// `-p` / `--json` 不挂（单回合，结果无人接收）。
+    /// 后台注册表 —— `Some` 时超时不杀进程，改为过继给后台并由完成通知送达（仅交互式 TUI 挂载，`-p`/`--json` 不挂）。
     backgrounds: Option<(
         std::sync::Arc<crate::background::BackgroundTasks>,
         crate::background::SessionSlot,
@@ -149,10 +107,7 @@ impl BashTool {
         }
     }
 
-    /// 挂载后台能力 —— 超时将**过继**给注册表，而不是杀掉进程组。
-    ///
-    /// 带上 `SessionSlot` 是因为注册表按会话隔离条目，而会话 id 只能运行时读
-    /// （工具表是建表期产物 ⇒ 不能冻在工具里）。
+    /// 挂载后台能力 —— 超时改为过继给注册表；带 `SessionSlot` 是因为注册表按会话隔离且会话 id 只能运行时读。
     pub fn with_backgrounds(
         mut self,
         backgrounds: std::sync::Arc<crate::background::BackgroundTasks>,
@@ -163,11 +118,7 @@ impl BashTool {
     }
 }
 
-/// 把 stdout 与 stderr 合并成**一条**文本（stdout 在前；stderr 前若无换行补一个）。
-///
-/// 单独抽出来是因为它有两个消费者：渲染（[`render_result`]）与全文落盘
-/// （[`spill_full_output`]）。两者必须是**同一份字节**，否则落盘文件的头部
-/// 与模型看到的尾部对不上。
+/// 把 stdout 与 stderr 合并成一条文本（stdout 在前）；渲染与全文落盘必须用同一份字节，否则头部对不上。
 fn combine_output(stdout: &[u8], stderr: &[u8]) -> String {
     let stdout = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
@@ -185,15 +136,7 @@ fn combine_output(stdout: &[u8], stderr: &[u8]) -> String {
     combined
 }
 
-/// 把子进程输出组装成工具结果：stdout + stderr 合并、超限尾截断、非零退码标错。
-///
-/// `note` 是这次调用的一条**事实**（当前唯一来源：[`redundant_root_cd`]），追加在
-/// 正文之后、退码行之前。它**不影响** `is_error` —— 命令本身失败时，注记与
-/// `Command exited with code …` 并存，且退码行仍是最后一行。
-///
-/// `full_output` 是**未被截断**的完整输出；仅在发生截断时才用它落盘，
-/// 并在结果里给出路径 —— 否则被丢掉的头部对模型**永久不可达**，
-/// 它只能重跑命令重新碰运气。
+/// 组装工具结果：stdout+stderr 合并、超限尾截断、非零退码标错；`note` 追加在正文后、退码行前且不影响 `is_error`；截断时用 `full_output` 落盘并给出路径（否则丢掉的头部永久不可达）。
 fn render_result(
     stdout: &[u8],
     stderr: &[u8],
@@ -202,8 +145,7 @@ fn render_result(
     full_output: Option<&str>,
 ) -> ToolResult {
     let combined = combine_output(stdout, stderr);
-    // 尾截断由 `ys_tool::truncate` 统一实现；「丢弃了多少行」的通知由本工具前插。
-    // `total_lines - shown_lines` 即被丢弃的行数（= 原实现里的 `skipped`）。
+    // 「丢弃了多少行」的通知由本工具前插；`total_lines - shown_lines` 即被丢弃行数。
     let truncated = ys_tool::tail(&combined, ys_tool::MAX_LINES, ys_tool::MAX_BYTES);
     let mut content = truncated.content;
     if truncated.shown_lines < truncated.total_lines {
@@ -216,9 +158,7 @@ fn render_result(
         content.insert_str(0, &format!("[Truncated {dropped} lines.{pointer}]\n\n"));
     }
 
-    // 注记追加在**正文之后、退码行之前**（两条「关于本次执行」的元信息相邻）：
-    // 截断通知紧贴它要说明的正文、不被隔开，且既有不变量「失败结果的最后一行是
-    // 退码行」不发生位移。空输出（`cd <目录> && true`）时不前插空行。
+    // 注记追加在正文之后、退码行之前：截断通知紧贴正文，且「失败结果末行是退码行」不位移。
     if let Some(note) = note {
         if !content.is_empty() {
             content.push_str("\n\n");
@@ -239,27 +179,12 @@ fn render_result(
     ToolResult::text(content, false)
 }
 
-/// 把完整输出落盘，返回路径。
-///
-/// **只在发生截断时调用** —— 未截断时模型已经拿到了全部内容，落盘是纯浪费。
-///
-/// 落点：`<bg_root>/bash-full/<pid>-<seq>.log`。与后台命令输出共用同一根目录
-/// （`YUSHAN_BG_DIR` 或 `<temp_dir>/yushan-bg`），理由相同：**不落进用户仓库**。
-///
-/// **目录层次不能深于 `root/<dir>/<file>`**：启动期的 `sweep_bg_root` 只扫两层，
-/// 多一层子目录就会让这些文件**永远不被清理**。故 `bash-full` 充当「会话目录」的角色，
-/// pid 写进文件名而不是目录名。序号是进程内原子计数器 + pid：并行调用不撞名。
-///
-/// **失败一律返回 `None`**（只读文件系统、无临时目录权限等）：少了全文指针
-/// 不该把一次成功的命令变成错误结果。
+/// 把完整输出落盘并返回路径（只在截断时调用）：`<bg_root>/bash-full/<pid>-<seq>.log`；失败一律 `None`。
 fn spill_full_output(text: &str) -> Option<String> {
     spill_into(&crate::background::BackgroundTasks::default_root(), text)
 }
 
-/// [`spill_full_output`] 的**注入式**内核 —— 根目录由调用方给出。
-///
-/// 拆出来是为了可测：验证目录层次不靠改进程级 env（那在并行测试里是数据竞争，
-/// 与本仓「注入优于全局」的惯例一致，参 `SearchBackends::detect_from`）。
+/// [`spill_full_output`] 的注入式内核（根目录由调用方给出）—— 可测目录层次而不改进程级 env。
 fn spill_into(bg_root: &std::path::Path, text: &str) -> Option<String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -272,22 +197,7 @@ fn spill_into(bg_root: &std::path::Path, text: &str) -> Option<String> {
     Some(path.to_string_lossy().into_owned())
 }
 
-/// 命令是否以「`cd` 到本工具 workspace 同一个目录」开头 —— 是即判为冗余。
-///
-/// 本工具每次调用都在 `self.workspace` 起 shell（见 `call` 里的 `current_dir`），
-/// 故这条 `cd` 不产生任何位移，判定的唯一用途是**在结果里回一行事实**（模型无从
-/// 核对「我在哪」，只能自己每轮钉一次位置）。
-///
-/// 决定这次调用**实际执行哪条命令**，以及要不要回一行事实注记。
-///
-/// 返回 `(实际执行的命令, 注记)`：
-/// - 冗余前缀 **且** 逃生口关闭 ⇒ `(tail, "…was removed")` —— **真的剥离**；
-/// - 冗余前缀 **但** 逃生口打开 ⇒ `(原命令, "…changed nothing")` —— 旧行为；
-/// - 非冗余（含 `cd` 去别处）⇒ `(原命令, None)` —— **完全不动**。
-///
-/// **抽成纯函数**是为了可直接单测「剥离与否」这件事 —— 走 `call` 只能看到
-/// 命令输出，而 `cd <ws> && X` 与 `X` 在当前目录相同时**输出完全一样** ⇒
-/// 无法从输出判别是否剥离（注入假 `sh` 又要改进程 `PATH`，与并行测试冲突）。
+/// 决策冗余 `cd`：本工具每次都在 `self.workspace` 起 shell，故指向它的 `cd` 零位移；`keep_cd` 时只注记不剔除。
 fn plan_cd_strip<'a>(
     command: &'a str,
     workspace: &Path,
@@ -312,14 +222,7 @@ fn plan_cd_strip<'a>(
     }
 }
 
-/// 只认**第一段**的 `cd <path> && 余下`：`<path>` 允许裸串 / 单引号 / 双引号；
-/// `余下` 必须非空（`cd <目录> &&` 是语法错误，不是零位移）。两侧 `canonicalize`
-/// 后比较，任一侧失败则退化为「相对路径按 `workspace` 拼接后字面比较」（此时
-/// `cd .` 一类判不出来，只是少一行注记，不影响正确性）。
-///
-/// **不认**：`cd ~/…`、`cd $VAR`、`cd -`、`;` 分隔，以及 `cd <目录>` 之后不带命令的
-/// 裸 `cd` —— 前几者要展开才知道指向何处，后者没有「下文命令」可省，报了没意义。
-/// 指向 workspace **子目录**的 `cd` 是有意义的位移，一律不认。
+/// 只认第一段的 `cd <path> && 余下`（`余下` 须非空）；两侧 canonicalize 失败时退化为字面比较，`cd ~`/`$VAR`/`-`/`;`/裸 `cd` 及指向子目录的位移一概不认。
 fn redundant_root_cd<'a>(command: &'a str, workspace: &Path) -> Option<&'a str> {
     let rest = command.trim_start();
     let after = rest.strip_prefix("cd")?;
@@ -328,16 +231,14 @@ fn redundant_root_cd<'a>(command: &'a str, workspace: &Path) -> Option<&'a str> 
         return None;
     }
     let (token, tail) = take_shell_token(after.trim_start())?;
-    // 只认 `&&` 分隔：`;` 后的命令与这条 `cd` 不在同一「若非成功则不执行」链上。
-    // 其后必须**真的有命令** —— `cd <目录> &&` 会被 `sh` 判为语法错误，不是零位移的 no-op。
+    // 只认 `&&` 且其后真有命令（`cd <目录> &&` 在 `sh` 里是语法错误）。
     let rest = tail.trim_start().strip_prefix("&&")?;
     if rest.trim().is_empty() {
         return None;
     }
 
     let target = Path::new(token);
-    // 空串（`cd "" && …`）在 `sh` 里是**失败**的切目录，不是 no-op；且
-    // `workspace.join("")` 会退化成 `workspace/`，若不加这道守卫会被误判成冗余。
+    // 空串（`cd "" && …`）在 `sh` 里是失败的切目录，且 `join("")` 会退化成 `workspace/` ⇒ 不守卫会误判冗余。
     if target.as_os_str().is_empty() {
         return None;
     }
@@ -355,9 +256,7 @@ fn redundant_root_cd<'a>(command: &'a str, workspace: &Path) -> Option<&'a str> 
     same.then(|| rest.trim_start())
 }
 
-/// 从头切出一个 shell 词：裸串读到空白或 shell 元字符（`&;|<>()`），
-/// 引号串读到配对的同类引号。返回 `(词, 余下)`；引号未闭合时返回 `None`
-/// （判不出就不判）。元字符也要断词，否则 `cd /a&&ls` 会把 `&&ls` 吃进路径。
+/// 从头切一个 shell 词（裸串读到空白或 shell 元字符，引号串读到配对引号）；元字符必须断词，否则 `cd /a&&ls` 会把 `&&ls` 吃进路径。
 fn take_shell_token(s: &str) -> Option<(&str, &str)> {
     let first = s.chars().next()?;
     if first == '\'' || first == '"' {
@@ -372,19 +271,13 @@ fn take_shell_token(s: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// 尽力终止整个进程组（含孙进程）—— 委托共享内核 [`proc_group::kill_group_async`]。
-///
-/// 内核的落点与「**必须先杀后收**」「pid 复用窗口」两条告诫写在
-/// [`proc_group::kill_group`] 的文档里 —— 本 crate 只有那一份实现。
+/// 尽力终止整个进程组（含孙进程），委托 [`proc_group::kill_group_async`]（本 crate 唯一实现）。
 #[cfg(unix)]
 pub(crate) async fn kill_process_group(pid: u32) {
     proc_group::kill_group_async(pid).await;
 }
 
-/// 收场：先杀进程组（含孙进程），再杀直接子进程兜底，最后收尸组长。
-///
-/// **顺序不可颠倒**：组长一旦被收尸，它的 pid 就可能被复用，
-/// 此时 `kill -9 -{pid}` 可能打到无关的进程组（见 [`proc_group::kill_group`]）。
+/// 收场：先杀进程组（含孙进程），再杀直接子进程兜底，最后收尸组长；顺序不可颠倒（收尸后 pid 可被复用）。
 async fn terminate(child: &mut tokio::process::Child, pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
@@ -421,14 +314,10 @@ impl Tool for BashTool {
             .ok_or_else(|| ToolError::InvalidInput("missing 'command'".into()))?;
         let timeout_secs = input["timeout"].as_u64();
 
-        // 工具内**始终**有 deadline：模型传的 `timeout` 与外层预算（`ctx.tool_budget`）
-        // 取更小者；模型没传 `timeout` 时取「外层预算 − 余量」。
-        // ⇒ 超时一律由**工具自己**发现 ⇒ 走「杀进程组」的那条分支，
-        // 而非外层 drop future 时只触发 `kill_on_drop`。
+        // 超时一律由工具自己发现（取小后的 deadline）⇒ 走杀进程组分支，而非外层 drop future 时只剩 `kill_on_drop`。
         let deadline = effective_deadline(timeout_secs.map(Duration::from_secs), ctx.tool_budget);
 
-        // 工作目录不成立 ⇒ 硬报错。放行到 `spawn` 只会得到一句
-        // `Failed to spawn command`，与「命令本身有问题」无法区分。
+        // 工作目录不成立 ⇒ 硬报错（放行到 spawn 只会得到与「命令本身有问题」无法区分的报错）。
         match tokio::fs::metadata(&self.workspace).await {
             Ok(meta) if !meta.is_dir() => {
                 return Err(ToolError::Execution(format!(
@@ -446,20 +335,7 @@ impl Tool for BashTool {
             _ => {}
         }
 
-        // **冗余 `cd` 前缀：剥离后再执行**（C3）。
-        //
-        // 判定复用 [`redundant_root_cd`]（ADR-0039 已实现：canonicalize 比对、引号处理、
-        // `cd <目录> &&` 语法错误排除）。旧行为是「照原样执行 + 回一行事实」，但实测
-        // 该注记**没能降低前缀率**（真实会话 560 条 bash 里 554 条仍带前缀，99%）⇒
-        // 改为**真的剥离**：工作目录本来就是 workspace，`cd <workspace>` 是零位移。
-        //
-        // **逃生口**：`YUSHAN_KEEP_CD=1` 保留旧行为（只注记、不剥离）—— 万一某条命令
-        // 依赖「`cd` 出现在命令行里」本身（如脚本自省 `$0`/`$@`），可关掉。
-        //
-        // ⚠️ **守卫不可省**：真实会话里 **7 条**命令是 `cd <其它目录> && …`（如
-        // `cd ~/.yushan/skills/x && ls`）—— 那是**有意义的位移**，`redundant_root_cd`
-        // 的 canonicalize 比对会放过它们。这也修正了 ADR-0039 的样本结论
-        //（「无一条是 cd 去别处」在本次样本不成立）。
+        // 冗余 `cd` 前缀（指向 workspace）零位移 ⇒ 剔除后再执行；`YUSHAN_KEEP_CD=1` 保留只注记不剔除的旧行为。
         let keep_cd = std::env::var_os("YUSHAN_KEEP_CD").is_some_and(|v| !v.is_empty() && v != "0");
         let (effective_command, note) = plan_cd_strip(command, &self.workspace, keep_cd);
 
@@ -467,20 +343,11 @@ impl Tool for BashTool {
         cmd.arg("-c")
             .arg(effective_command)
             .current_dir(&self.workspace)
-            // **stdin 必须显式接 `/dev/null`**：agent 进程的 stdin 不保证会 EOF
-            // （交互式 TUI 下它是一根常开的终端/管道）。而 `rg` / `grep` / `cat` /
-            // `sed` / `wc` 在**没有文件/目录参数**时会从 stdin 读 —— 若子进程继承
-            // agent 的 stdin，这类命令会永久等不到输入结束，一直阻塞到本工具的
-            // 外层超时（实测一条无路径参数的 `rg -n …` 吃满了 300s 预算）。
-            // `Stdio::null()` 让它们立刻读到 EOF 并按正常语义返回。
+            // stdin 必须显式接 `/dev/null`：`rg`/`grep`/`cat` 无路径参数时从 stdin 读，而 agent 的 stdin 不保证 EOF。
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            // `kill_on_drop` 是**最后一道兜底**，不是主路径：
-            // 主路径是工具自己发现 deadline / 中止 ⇒ 走 [`terminate`] 的「杀整个进程组」
-            // ⇒ 孙进程随组而死。
-            // 兜底只在**工具 future 被外层预算 drop**（`Child` 随之 drop）时生效，
-            // 而它只杀**直接子进程** ⇒ 该路径下孙进程仍可能成为孤儿。
+            // `kill_on_drop` 只是最后一道兜底：主路径是工具自己发现 deadline/中止 ⇒ [`terminate`] 杀整个进程组。
             .kill_on_drop(true);
 
         // Unix 上使用进程组
@@ -497,9 +364,7 @@ impl Tool for BashTool {
 
         let pid = child.id();
 
-        // 管道由独立任务排空。**组长退出 ≠ 管道排空**：孙进程可能仍持着写端
-        // （`sh -c 'sleep 900 &'` 这类）⇒ 排空必须**自己**受生效 deadline 约束，
-        // 否则工具会越过自己的 deadline 一直阻塞（孙进程攥着写端不放）。
+        // **组长退出 ≠ 管道排空**（孙进程可能仍持写端）⇒ 排空自己也受生效 deadline 约束。
         let mut stdout_pipe = child.stdout.take().expect("stdout 已 piped");
         let mut stderr_pipe = child.stderr.take().expect("stderr 已 piped");
         let mut out_task = tokio::spawn(async move {
@@ -517,17 +382,7 @@ impl Tool for BashTool {
         let deadline_at = deadline.map(|d| (Instant::now() + d, d));
         let boundary = ctx.boundary;
 
-        // ── 阶段 A：排空管道 ──
-        // 完成条件是「管道读到 EOF」，**不是**「组长退出」——
-        // 后者会让「组长已退、孙进程持管道」的形状越过 deadline 一直阻塞。
-        //
-        // **不变量：阶段 A 绝不调用 `try_wait` / `wait`。**
-        // 「先杀后收」（见 [`terminate`]）成立的前提是「组长在阶段 A 期间仍未被收尸」：
-        // 一旦在这里收尸，组长的 pid 就可能被复用 ⇒ 随后的 `kill -9 -{pid}`
-        // 会打到无关的进程组（见 [`proc_group::kill_group`]）。
-        // 该前提依赖 tokio 的 reaper 是**惰性**的 —— 只有被 poll 才会 `waitpid`
-        // （tokio 1.53 的 `reap.rs` / `pidfd_reaper.rs` 两条路径皆如此）。
-        // ⇒ 在阶段 A 加一次 `try_wait()` 轮询前，必须先重新评估这条不变量。
+        // ── 阶段 A：排空管道 ──完成条件是管道 EOF 而非组长退出；此阶段绝不得 `try_wait`/`wait`。
         let drained = {
             let drain = async {
                 let (out, err) = tokio::join!(&mut out_task, &mut err_task);
@@ -545,9 +400,7 @@ impl Tool for BashTool {
             }
         };
 
-        // ── 阶段 B：组长退出并收尸 ──
-        // 收尸放在**最后**：组长一旦被收尸，它的 pid 就可能被复用，
-        // 此时再 `kill -9 -{pid}` 可能打到无关的进程组（见 [`proc_group::kill_group`]）。
+        // ── 阶段 B：组长退出并收尸 ──收尸放最后，否则 pid 可被复用 ⇒ `kill -9 -{pid}` 会打到无关进程组。
         let outcome = match drained {
             Err(outcome) => Err(outcome),
             Ok((stdout, stderr)) => {
@@ -585,11 +438,7 @@ impl Tool for BashTool {
                     Some(&full),
                 ))
             }
-            // **超时转后台**：进程不杀，过继给注册表，结果由完成通知送达。
-            //
-            // 前提：已挂载后台能力（交互式 TUI）。`-p` / `--json` 不挂 ——
-            // 那些模式没有回合循环消费 `Boundary::Deferred`，转后台等于丢结果，
-            // 故它们走下面的原路径（杀进程组 + 明确报错）。
+            // 超时转后台：进程不杀，过继给注册表由完成通知送达；仅在已挂后台能力（交互式 TUI）时可用。
             Err(WaitOutcome::TimedOut(deadline)) if self.backgrounds.is_some() => {
                 let (tasks, slot) = self.backgrounds.as_ref().expect("已断言 Some");
                 let tasks = tasks.clone();
@@ -603,10 +452,7 @@ impl Tool for BashTool {
                 let handle =
                     tasks.adopt_pid(pid, &session, command.to_string(), self.workspace.clone());
 
-                // watcher：接管**已经在跑**的排空任务（它们已 `take()` 走管道 ⇒
-                // 再也拿不到 `child.stdout`），等两者都结束 + 进程退出后推终态。
-                // 顺序必须是「先排空再 wait」：孙进程持写端时 `read_to_end` 不返回，
-                // 而 `wait` 也可能因此迟迟不返回 —— 与阶段 A/B 的既有纪律一致。
+                // watcher 接管已在跑的排空任务（管道已被 `take()` 走），先排空再 wait；孙进程持写端时两者都不会早返回。
                 tokio::spawn(async move {
                     let mut child = child;
                     let (out, err) = tokio::join!(out_task, err_task);
@@ -663,16 +509,7 @@ mod tests {
         ToolContext::new(None, PathBuf::from("."), PathBuf::from("."))
     }
 
-    /// **描述即契约，但只陈述事实**：`bash` 每次调用都在 `workspace` 起新 shell、
-    /// 相对路径按该目录解析、`cd` 不跨调用 —— 这三条事实必须留在模型读得到的
-    /// `description` 里（`ToolSpec` 随每轮请求发给模型，命中前缀缓存，零边际成本）。
-    ///
-    /// **刻意不写禁令**（不写「不要 cd」），也不给 `cd dir && cmd` 这类许可 ——
-    /// 禁令里夹一个许可会让模型把「这一条也需要」判给自己。实测依据见
-    /// `docs/arch/bash-cwd-contract/context.md`。
-    ///
-    /// 变异：① 描述改回一句 `Execute shell commands. Supports timeout.` ⇒ 前两条断言变红；
-    /// ② 把旧文本的 `do not prefix … or chain \`cd dir && cmd\`` 加回来 ⇒ 第三条变红。
+    /// 描述即契约：每次调用在 `workspace` 起新 shell、相对路径按它解析、`cd` 不跨调用；只陈述事实不写禁令。
     #[test]
     fn spec_description_states_the_cwd_contract() {
         let tool = BashTool::new(PathBuf::from("."));
@@ -710,17 +547,7 @@ mod tests {
         ))
     }
 
-    /// `bash` 工具的子进程**不得继承 agent 的 stdin**：`cat` / `rg` / `grep` 在无路径
-    /// 参数时从 stdin 读，若 stdin 永不 EOF 会阻塞到工具超时。
-    ///
-    /// **稳定复现**：重新执行当前测试二进制，并把它的 stdin 接成一根永不关闭的管道
-    /// （父侧持有写端且不 drop）；内层再用 [`BashTool`] 跑 `sh -c 'cat'`。
-    /// 直接在本进程里跑不够：测试自身的 stdin 可能是 TTY 或 `/dev/null`，那样即使有
-    /// bug 也读得到 EOF，缺陷不复现。
-    ///
-    /// 变异：去掉 `BashTool::call` 里 `Command` 的 `.stdin(Stdio::null())` ⇒ 内层 `cat`
-    /// 永远等不到 EOF ⇒ 撞上 2s deadline 返回 `ToolError::Timeout` ⇒ 内层断言失败、
-    /// 退出码非 0 ⇒ 本用例变红。
+    /// 子进程不得继承 agent 的 stdin（`cat`/`rg` 无路径参数时读 stdin，永不 EOF 则阻塞到超时）；故重执行测试二进制并把 stdin 接成永不关闭的管道。
     #[test]
     fn bash_does_not_inherit_agent_stdin() {
         const INNER: &str = "YS_BASH_STDIN_INNER";
@@ -776,8 +603,7 @@ mod tests {
             .stdin(std::process::Stdio::piped())
             .spawn()
             .expect("重新执行测试二进制");
-        // **关键**：把写端从 `Child` 里取出来自己持有。`Child::wait` 会 drop stdin
-        // （std 为防死锁而关闭它），那样管道就 EOF 了、缺陷不复现。
+        // 写端要自己持有：`Child::wait` 会 drop stdin（std 防死锁）⇒ 管道 EOF、缺陷不复现。
         let stdin = child.stdin.take().expect("stdin 已 piped");
         let status = child.wait().expect("等内层测试退出");
         drop(stdin);
@@ -815,13 +641,7 @@ mod tests {
         assert!(result.content.contains("exited with code 42"));
     }
 
-    /// **超时转后台**：已挂后台能力时，超时**不杀进程**，而是过继给注册表并返回句柄。
-    ///
-    /// 事件路径：`bash(sleep 30, timeout 1)` ⇒ 1s 后返回 `Ok`（`is_error: false`）
-    /// + 文案含「handle: bgN」「do NOT poll」；随后进程仍在跑，由 watcher 收尾。
-    ///
-    /// 变异：① 去掉那个 `if self.backgrounds.is_some()` 守卫 ⇒ 走回 `terminate`，
-    /// 本用例的 `Ok` 断言变红；② 文案改成不报错就返回成功但不给句柄 ⇒ `handle:` 断言红。
+    /// 已挂后台能力时超时不杀进程，而是过继给注册表并返回 `bgN` 句柄（进程继续跑，由 watcher 收尾）。
     #[tokio::test]
     async fn test_bash_timeout_hands_off_to_background_when_mounted() {
         let dir = std::env::temp_dir().join(format!(
@@ -866,10 +686,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 超时**之后**写出的输出也必须落盘 —— watcher 要接管既有的排空任务。
-    ///
-    /// 变异：让 watcher 重新 `child.stdout.take()`（管道已被排空任务 `take()` 走 ⇒
-    /// 恒 `None`）⇒ 尾部那段丢失，本用例的 `late` 断言变红。
+    /// 超时之后写出的输出也必须落盘 —— watcher 必须接管既有的排空任务，不得重新 `take()`。
     #[tokio::test]
     async fn test_handed_off_command_keeps_output_written_after_the_timeout() {
         let dir = std::env::temp_dir().join(format!(
@@ -947,22 +764,7 @@ mod tests {
         assert!(matches!(err, ToolError::Timeout(_)));
     }
 
-    /// N3（不泄漏）：超时后**直接子进程必须已被杀死**，不得继续执行后续命令。
-    ///
-    /// 原理：超时由**工具自己**发现 ⇒ 走 [`terminate`] 的收场序列
-    /// （先杀整个进程组含孙进程，再杀直接子进程兜底，最后收尸组长）。
-    /// `sh` 死于 1s，来不及在 2s 执行 `touch` ⇒ 故 3s 后 sentinel 必须不存在。
-    ///
-    /// ⚠️ 本用例只用「`sh` 亲自执行 `touch`」的形式 —— 孙进程是否随组而死，
-    /// 由 `test_bash_timeout_kills_grandchild_without_boundary` 单独覆盖；
-    /// `kill_on_drop`（外层 drop 工具 future 时的兜底）由
-    /// `test_dropping_the_tool_future_kills_the_direct_child` 单独覆盖。
-    ///
-    /// 变异：**同时**去掉两处终止 —— `.kill_on_drop(true)` 与 `terminate` 里的
-    /// 「杀进程组 + 杀直接子进程」⇒ `sh` 活过 2s 并 `touch` ⇒ sentinel 存在 ⇒ 红。
-    /// （只去掉其中一处仍绿：两处各自都能单独杀掉 `sh` ——
-    /// `terminate` 是工具自己发现超时时走的收场序列，`kill_on_drop` 是工具
-    /// 返回、`Child` 被 drop 时的兜底。）
+    /// 超时后直接子进程必须已被杀死（`sh` 死于 1s、来不及时 2s 的 `touch`）；只看进程存在性。
     #[tokio::test]
     async fn test_bash_timeout_does_not_leak_child_process() {
         let dir = test_dir();
@@ -1003,15 +805,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// 工具 future 被**外部 drop** ⇒ `kill_on_drop` 是唯一生效的终止手段。
-    ///
-    /// 场景：外层预算到点时把工具 future drop 掉（`ys-loop` 的 `tokio::time::timeout`），
-    /// 工具来不及走「杀进程组」那条收场序列 ⇒ 只剩 `kill_on_drop` 杀**直接子进程**。
-    /// 该路径**只覆盖直接子进程**（孙进程仍可能成孤儿）。
-    ///
-    /// 判据是**进程存在性**（按 pid 查 `ps`），不是错误文案。
-    ///
-    /// 变异：删掉 `.kill_on_drop(true)` → 直接子进程活过 5s → 断言变红。
+    /// 工具 future 被外部 drop ⇒ 只剩 `kill_on_drop` 杀直接子进程（孙进程仍可能成孤儿）；判据是进程存在性。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_dropping_the_tool_future_kills_the_direct_child() {
@@ -1025,8 +819,7 @@ mod tests {
 
         let tool = BashTool::new(dir.clone());
         let ctx = make_ctx();
-        // `exec sleep <secs>` 让组长**自己**变成那个 `sleep`（pid 不变）⇒ 没有孙进程，
-        // 残留面只有这一个进程。
+        // `exec sleep <secs>` 让组长自己变成那个 `sleep`（pid 不变）⇒ 没有孙进程。
         let input = json!({
             "command": format!("echo $$ > '{}'; exec sleep {secs}", pid_file.display())
         });
@@ -1067,12 +860,7 @@ mod tests {
             .unwrap_or_else(|e| format!("<ps 调用失败: {e}>"))
     }
 
-    /// 失败路径的清理：把**残留**的孙进程按 pid 杀掉。
-    ///
-    /// 只在孙进程**仍然活着**（按唯一的 `sleep <secs>` 标记确认身份）时才动手
-    /// ⇒ 不会误伤 pid 已被复用的无关进程。
-    ///
-    /// 只杀孙进程本身：它的进程组 leader（`sh`）由工具自己的清理 / `kill_on_drop` 负责。
+    /// 失败路径清理：按 pid 杀掉仍活着的残留孙进程（按唯一 `sleep` 标记确认身份，不误伤 pid 复用）。
     #[cfg(unix)]
     async fn kill_leftover_grandchild(pid_file: &Path, marker: &str) {
         let Ok(text) = tokio::fs::read_to_string(pid_file).await else {
@@ -1084,31 +872,20 @@ mod tests {
         kill_grandchild(pid, marker);
     }
 
-    /// 拼一条「后台跑 `sleep` 并把它的 pid 写进文件」的命令 —— **按 pid** 认领孙进程，
-    /// 不靠进程名猜。
-    ///
-    /// `sleep` 的秒数取自测试目录名里的序号 ⇒ 本进程内唯一 ⇒ 判「还在不在」时
-    /// 不会撞上别的同名 `sleep`（pid 复用也不怕）。
+    /// 拼一条「后台跑 `sleep` 并把 pid 写进文件」的命令：秒数取自测试目录序号 ⇒ 本进程内唯一，按 pid 认领不靠进程名。
     fn grandchild_command(pid_file: &Path, secs: u64) -> String {
         format!("sleep {secs} & echo $! > '{}'; wait", pid_file.display())
     }
 
-    /// 拼一条「**组长先退出**」的命令 —— 与 [`grandchild_command`] 只差一个 `wait`。
-    ///
-    /// 组长 `sh` 执行完 `echo $!` 就退出（`&` 之后不再等待）⇒
-    /// **孙进程独自持有 stdout 管道写端** ⇒ 「组长已退出」与「管道已排空」是两件事。
+    /// 拼一条「组长先退出」的命令（与 [`grandchild_command`] 只差一个 `wait`）⇒ 孙进程独自持有 stdout 管道写端。
     fn leader_exits_first_command(pid_file: &Path, secs: u64) -> String {
         format!("sleep {secs} & echo $! > '{}'", pid_file.display())
     }
 
-    /// 工具调用的**墙钟上界** —— 工具内若没有 deadline，命令会挂到 `sleep` 自然结束
-    /// ⇒ 没有这个上界，测试会**永久挂起**而不是快速失败。
+    /// 工具调用的墙钟上界 —— 没有它，缺 deadline 时会挂到 `sleep` 自然结束而不是快速失败。
     const TOOL_CALL_GUARD: Duration = Duration::from_secs(10);
 
-    /// 残留孙进程的清理守卫 —— `Drop` 时按 pid 杀掉**残留**的孙进程。
-    ///
-    /// 让「断言 panic」这条路径也不留孤儿（`sleep 900000+` ≈ 10.4 天）。
-    /// 只杀**按标记确认过身份**的进程 ⇒ 不会误伤 pid 已被复用的无关进程。
+    /// 残留孙进程的清理守卫：`Drop` 时按标记确认身份后杀掉，让断言 panic 也不留孤儿。
     struct LeftoverGuard {
         pid_file: PathBuf,
         marker: String,
@@ -1147,12 +924,7 @@ mod tests {
         900_000 + seq
     }
 
-    /// 该 pid 是否仍是**活着的孙进程**：进程存在、非僵尸、且命令就是那个 `sleep`。
-    ///
-    /// 用 `ps` 而不是 `kill -0`：僵尸进程仍然「存在」，但已不再运行。
-    ///
-    /// `None` = **`ps` 调用失败** ⇒ **无法判定**。调用方不得把它当成「进程已死」——
-    /// 那会让「孙进程还在跑」的断言**假绿**。
+    /// 该 pid 是否仍是活着的孙进程（存在、非僵尸、命令就是那个 `sleep`）；`None` = `ps` 失败 = 无法判定，不得当成已死。
     fn grandchild_alive(pid: u32, marker: &str) -> Option<bool> {
         let out = std::process::Command::new("ps")
             .arg("-p")
@@ -1172,11 +944,7 @@ mod tests {
         Some(command.contains(marker))
     }
 
-    /// 查一个 pid 的 `ps` 状态。
-    ///
-    /// - `None`：**`ps` 调用失败** ⇒ 无法判定（不得当成「进程已消失」）。
-    /// - `Some(None)`：`ps` 跑通但查无此进程 ⇒ **已被收尸**（pid 已释放）。
-    /// - `Some(Some(stat))`：状态字符串（`Z` = 僵尸 = 已退出、**未收尸**）。
+    /// 查 pid 的 `ps` 状态：`None` = `ps` 失败（无法判定） / `Some(None)` = 已收尸 / `Some(Some)` = 状态串（`Z` 为僵尸）。
     fn ps_stat(pid: u32) -> Option<Option<String>> {
         let out = std::process::Command::new("ps")
             .arg("-p")
@@ -1193,10 +961,7 @@ mod tests {
         )
     }
 
-    /// 按 pid 杀掉**残留**的孙进程（同步内核 —— `Drop` 守卫与异步清理共用）。
-    ///
-    /// 只在孙进程**仍然活着**（按唯一的 `sleep <secs>` 标记确认身份）时才动手
-    /// ⇒ 不会误伤 pid 已被复用的无关进程。`ps` 调用失败 ⇒ 无法确认身份 ⇒ 不动手。
+    /// 按 pid 杀残留孙进程（`Drop` 守卫与异步清理共用）：`ps` 失败 ⇒ 无法确认身份 ⇒ 不动手。
     fn kill_grandchild(pid: u32, marker: &str) {
         if grandchild_alive(pid, marker) != Some(true) {
             return;
@@ -1231,9 +996,7 @@ mod tests {
         }
     }
 
-    /// 等到该 pid 不再是活着的孙进程（或预算耗尽）。
-    ///
-    /// `ps` **无法判定**时返回 `false` —— 「判不出」不得当成「已消失」。
+    /// 等到该 pid 不再是活着的孙进程（或预算耗尽）；`ps` 无法判定时返回 `false`。
     async fn wait_until_gone(pid: u32, marker: &str, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
         loop {
@@ -1249,21 +1012,14 @@ mod tests {
         }
     }
 
-    /// D2 · 无 boundary 路径：超时后**孙进程**必须不存在。
-    ///
-    /// 判据是**进程存在性**（按 pid 查 `ps`），不是错误文案 ——
-    /// 错误文案在修与不修时一模一样。
-    ///
-    /// 变异：删掉无 boundary 分支的进程组杀 ⇒ `sleep` 活下来 ⇒ 断言变红。
+    /// 无 boundary 路径：超时后孙进程必须不存在（按 pid 查 `ps`，错误文案在修与不修时一模一样）。
     #[tokio::test]
     #[cfg(unix)]
     async fn test_bash_timeout_kills_grandchild_without_boundary() {
         assert_grandchild_killed(make_ctx()).await;
     }
 
-    /// D2 · 有 boundary 路径：同样按进程存在性断言 —— 两路走同一份内核，行为必须一致。
-    ///
-    /// 变异：把有 boundary 分支的进程组杀去掉 ⇒ `sleep` 活下来 ⇒ 断言变红。
+    /// 有 boundary 路径：与无 boundary 同款进程存在性判据（两路走同一份内核）。
     #[tokio::test]
     #[cfg(unix)]
     async fn test_bash_timeout_kills_grandchild_with_boundary() {
@@ -1271,14 +1027,7 @@ mod tests {
         assert_grandchild_killed(ctx_with(&boundary)).await;
     }
 
-    /// D2 断言的公共体：跑一条「后台 `sleep` + `wait`」的命令 ⇒ 断言**孙进程**消失。
-    ///
-    /// **三处等待都有明确上界**（工具调用 ≤ [`TOOL_CALL_GUARD`]、pid 文件出现 ≤ 3s、
-    /// 孙进程消失 ≤ 3s）⇒ 注入 bug 时是**快速失败**（红），不会把测试/CI 挂死。
-    ///
-    /// 孙进程的 `sleep` 秒数是 900000+ 序号量级（**正常路径下绝不会被真的等到** ——
-    /// 工具在 1s 处超时并杀掉进程组，孙进程随即消失）；这个量级只保证
-    /// 「`sleep` 命令行在本进程内唯一」，判存活时不撞上别的同名 `sleep`。
+    /// D2 断言的公共体：跑「后台 `sleep` + `wait`」后断言孙进程消失；三处等待都有上界 ⇒ 注入 bug 快速失败而不挂死。
     #[cfg(unix)]
     async fn assert_grandchild_killed(ctx: ToolContext<'_>) {
         let dir = test_dir();
@@ -1329,16 +1078,7 @@ mod tests {
 
     // ── 组长先退出：管道排空必须同样受生效 deadline 约束 ──────────────
 
-    /// 「组长先退出 + 孙进程持管道」的公共断言体。
-    ///
-    /// 命令形状：`sleep <secs> & echo $! > <pid_file>`（**不带 `wait`**）——
-    /// 组长 `sh` 立刻退出，孙进程独自持有 stdout 管道写端。
-    ///
-    /// 判据：① 工具在**生效 deadline** 内返回 `Timeout`；
-    /// ② **孙进程按 pid 查 `ps` 不存在**（进程组被杀）。
-    ///
-    /// 三处等待都有明确上界（工具调用 ≤ [`TOOL_CALL_GUARD`]、pid 文件出现 ≤ 3s、
-    /// 孙进程消失 ≤ 3s）⇒ 注入 bug 时是**快速失败**（红），不会把测试挂死。
+    /// 「组长先退出 + 孙进程持管道」的公共断言体：工具在生效 deadline 内返回 `Timeout`，且孙进程按 pid 查 `ps` 不存在。
     #[cfg(unix)]
     async fn assert_leader_exited_grandchild_killed(
         ctx: ToolContext<'_>,
@@ -1392,13 +1132,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// 边界路径 · **组长先退出**：孙进程独自持有 stdout 管道写端。
-    ///
-    /// 这条路径是**生产默认**（每回合都挂 boundary）⇒ 越过 deadline 阻塞会直接
-    /// 卡住整轮。
-    ///
-    /// 变异：删掉「管道排空也受生效 deadline 约束」那一支 ⇒ 工具挂到 `sleep` 的
-    /// 自然结束 ⇒ 墙钟守卫爆掉 ⇒ 断言变红。
+    /// 边界路径 · 组长先退出：这是生产默认形状（每回合都挂 boundary），越过 deadline 阻塞会卡住整轮。
     #[tokio::test]
     #[cfg(unix)]
     async fn test_boundary_path_kills_grandchild_when_leader_exits_first() {
@@ -1406,18 +1140,14 @@ mod tests {
         assert_leader_exited_grandchild_killed(ctx_with(&boundary), Some(1)).await;
     }
 
-    /// 无边界路径 · **组长先退出**：与有 boundary 路径同款判据。
-    ///
-    /// 变异：把无 boundary 路径的管道排空改成「组长退出即算完」⇒ 孙进程留活 ⇒ 变红。
+    /// 无边界路径 · 组长先退出：与有 boundary 路径同款判据（排空不以组长退出为完成）。
     #[tokio::test]
     #[cfg(unix)]
     async fn test_no_boundary_path_kills_grandchild_when_leader_exits_first() {
         assert_leader_exited_grandchild_killed(make_ctx(), Some(1)).await;
     }
 
-    /// 切片 0a 验收 ②：模型**不传** `timeout` + 外层预算到点 ⇒ **进程组被杀**。
-    ///
-    /// 判据是**进程存在性**（按 pid 查 `ps`），不是错误文案。
+    /// 模型不传 `timeout` + 外层预算到点 ⇒ 进程组被杀（判据是进程存在性，不是错误文案）。
     #[tokio::test]
     #[cfg(unix)]
     async fn test_outer_budget_kills_grandchild_without_model_timeout() {
@@ -1425,14 +1155,7 @@ mod tests {
         assert_leader_exited_grandchild_killed(ctx, None).await;
     }
 
-    /// 「先杀后收」的顺序判据。
-    ///
-    /// 组长一旦被收尸，它的 pid 就可能被复用 ⇒ 此时再 `kill -9 -{pid}` 可能打到
-    /// 无关的进程组（见 `proc_group::kill_group`）⇒ 超时分支必须**先杀组、再收尸**。
-    ///
-    /// 观测（工具运行期间持续轮询组长的 `ps` 状态）：
-    /// ① 组长已退出但仍是**僵尸**（状态含 `Z`）⇒ 收尸发生在杀组**之后**；
-    /// ② **孙进程还活着**时组长不得被回收 —— 组长消失即说明顺序是「先收后杀」。
+    /// 「先杀后收」的顺序判据：轮询组长 `ps` —— 退出的组长须仍是僵尸（`Z`），且孙进程活着时组长不得被回收。
     #[tokio::test]
     #[cfg(unix)]
     async fn test_group_is_killed_before_the_leader_is_reaped() {
@@ -1639,16 +1362,7 @@ mod tests {
         );
     }
 
-    /// 命令运行**期间**用户插话 ⇒ 命令**不被杀**、跑到自然结束，插话**仍在队列里**。
-    ///
-    /// 四条断言各钉一条不变量：
-    /// ① 命令跑满自身时长（插话不缩短它，只有 `Abort` 能）；
-    /// ② 结果是 `Ok`、`is_error == false`、 stdout 完整（自然结束后才有）；
-    /// ③ 孙进程按 pid 自然退出（不是被我们杀的）；
-    /// ④ 插话**仍在队列里**（工具不得偷吃用户的插话 —— 它只该在轮边界被消费）。
-    ///
-    /// 变异：把 `wait_interrupt` 的 `is_aborted()` 换成 `has_pending_steer()`
-    /// ⇒ 200ms 后杀进程组 → ③ 红、且命令未跑满 → ① 红。
+    /// 命令运行期间用户插话 ⇒ 命令不被杀、跑满自身时长、结果完整，且插话仍在队列里（工具不得偷吃）。
     #[tokio::test]
     #[cfg(unix)]
     async fn test_bash_steer_mid_command_does_not_stop_it() {
@@ -1657,8 +1371,7 @@ mod tests {
         let dir = test_dir();
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let pid_file = dir.join("grandchild.pid");
-        // 短命令：本用例要的不是「提前收口」而是「不被打断」⇒ 等到自然结束就行，
-        // 无需 30s 级的 leftover 防御预算。
+        // 短命令：要验的是「不被打断」而非提前收口，等到自然结束即可。
         let secs = 2;
         let marker = format!("sleep {secs}");
         let _guard = LeftoverGuard::new(&pid_file, &marker);
@@ -1735,8 +1448,7 @@ mod tests {
         assert_eq!(result.shown_lines, result.total_lines);
     }
 
-    /// 超限：保留末尾（含最后一行），且确有行被丢弃 —— 后者等价于「调用方会拼出
-    /// `[Truncated N lines.]` 通知」（文案由调用方拼，不在本模块）。
+    /// 超限：保留末尾（含最后一行）且确有行被丢弃（= 调用方会拼出 `[Truncated N lines.]`）。
     #[test]
     fn test_tail_truncate_long() {
         let lines: Vec<String> = (1..=3000).map(|i| format!("line{i}")).collect();
@@ -1746,15 +1458,7 @@ mod tests {
         assert!(result.content.contains("line3000"));
     }
 
-    /// 走**完整 `call` 路径**，钉住 `[Truncated N lines.]` 的字面文案与**具体 N**。
-    ///
-    /// 关键构造：输入必须让**字节闸**（51200）而非行数闸（2000）成为约束 ——
-    /// 3000 行 × 40 字节 = 123000 字节，行数（3000）并未超过行数上限（2000），
-    /// 故 `shown_lines` 完全由 `tail` 的字节规则（单行成本 `len() + 1`，含换行）决定：
-    /// `51200 / 41 = 1248` 行可留 ⇒ 丢弃 `3000 - 1248 = 1752` 行。
-    ///
-    /// 变异：`crates/ys-tool/src/truncate.rs::tail` 里 `lines[i].len() + 1` 改成 `len()`
-    /// → `51200 / 40 = 1280` 行可留 ⇒ N 变 1720 → 本测试的 `1752` 断言变红。
+    /// 走完整 `call` 路径钉住 `[Truncated N lines.]` 的字面文案与具体 N：3000 行 × 40 B 让字节闸先于行数闸生效，`51200 / 41 = 1248` ⇒ N = 1752。
     #[tokio::test]
     async fn test_bash_truncation_notice_reports_exact_line_count() {
         let tool = BashTool::new(PathBuf::from("."));
@@ -1788,13 +1492,7 @@ mod tests {
         );
     }
 
-    /// 截断时必须给出**完整输出**的落盘路径，且该路径真的能读到被丢掉的那部分。
-    ///
-    /// 没有它，被尾截断丢掉的**头部**（往往就是第一个报错）对模型永久不可达，
-    /// 它只能重跑命令重新碰运气。
-    ///
-    /// 变异：把 `render_result` 里的 `spill_full_output` 调用改成 `None` ⇒
-    /// 第一段「必须带 Full output」变红。
+    /// 截断时必须给出完整输出的落盘路径，且该路径真能读到被丢掉的头部（否则头部对模型永久不可达）。
     #[tokio::test]
     async fn test_bash_truncation_spills_full_output() {
         let tool = BashTool::new(PathBuf::from("."));
@@ -1835,12 +1533,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// 落盘路径的**目录层次必须与 `sweep_bg_root` 对得上**（`root/<dir>/<file>`）。
-    ///
-    /// 多一层子目录 ⇒ 启动期清扫扫不到 ⇒ 这些文件**永远不被清理**，
-    /// 长期运行在 `<temp_dir>` 里无界累积。
-    ///
-    /// 变异：把落点改回 `<bg_root>/bash-full/<pid>/<n>.log`（三层）⇒ 本用例变红。
+    /// 落盘目录层次必须与 `sweep_bg_root` 对得上（`root/<dir>/<file>`），多一层就永远不被清理。
     #[test]
     fn spill_path_is_two_levels_below_bg_root() {
         let dir = test_dir();
@@ -1862,9 +1555,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **未截断时不得落盘** —— 模型已经拿到全部内容，写盘是纯浪费。
-    ///
-    /// 变异：把 `spill_full_output` 提到截断判断之外 ⇒ 本用例变红。
+    /// 未截断时不得落盘（模型已拿到全部内容，写盘是纯浪费）。
     #[tokio::test]
     async fn test_bash_no_spill_when_not_truncated() {
         let tool = BashTool::new(PathBuf::from("."));
@@ -1879,10 +1570,7 @@ mod tests {
 
     // ==================== 冗余 `cd` 的事实回显（见 `redundant_root_cd`） ====================
 
-    /// 判定只认「命令开头的 `cd` 落回 workspace 本身」= 零位移。纯函数用例，不起进程。
-    ///
-    /// 变异：① `(Ok(a), Ok(b)) => a == b` 改成恒真 ⇒ 下面「子目录不算冗余」那条变红；
-    /// ② 丢掉 canonicalize、直接比 `resolved == workspace` ⇒ `cd <ws>/.` 那条变红。
+    /// 只认「命令开头的 `cd` 落回 workspace 本身」= 零位移（纯函数用例，不起进程）。
     #[test]
     fn test_redundant_root_cd_accepts_only_zero_displacement_forms() {
         let dir = test_dir();
@@ -1915,13 +1603,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 判定的**反例**：有真实位移的、不在开头的、静态判不出指向的，一律不判冗余。
-    ///
-    /// 变异：去掉 `after.starts_with(char::is_whitespace)` 词边界 ⇒ `cd<ws> …` 变红；
-    /// 去掉 `&&` 之后的非空检查 ⇒ `cd <ws> &&` 变红。
-    ///
-    /// `ls && cd <ws> && make` 那条**不具变异敏感性**：实现是 `strip_prefix` 在
-    /// `trim_start` 之后直接取首段，结构上就不可能匹配中段 —— 该用例只作意图记录。
+    /// 判定的反例：有真实位移的、不在开头的、静态判不出指向的，一律不判冗余。
     #[test]
     fn test_redundant_root_cd_rejects_everything_else() {
         let dir = test_dir();
@@ -1943,8 +1625,7 @@ mod tests {
             "cd && ls".to_string(),
             // 词边界与空输入
             "cdx && ls".to_string(),
-            // ↑ 这条其实是被「路径不等于 ws」挡下的；**下面这条**才是词边界守卫
-            //   唯一的可观测点：没有守卫时 `cd<abs>` 会被切成 `cd` + `<abs>` ⇒ 误报。
+            // 词边界守卫唯一的可观测点：没有守卫时 `cd<abs>` 会被切成 `cd` + `<abs>` ⇒ 误报。
             format!("cd{abs} && ls"),
             "cd".to_string(),
             "echo hi".to_string(),
@@ -1964,14 +1645,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **C3 的核心**：冗余前缀**真的被剥离**，且注记文案随之改变。
-    ///
-    /// 走纯函数而非 `call`：`cd <ws> && X` 与 `X` 在当前目录相同时**输出完全一样**
-    /// ⇒ 从 `call` 的输出无法判别是否剥离；注入假 `sh` 又得改进程 `PATH`
-    /// （与同 crate 的并行用例冲突）。
-    ///
-    /// 变异：① `Some(tail) if !keep_cd` 分支返回 `command` ⇒ 第 ① 段变红；
-    ///       ② 注记文案写回 "changed nothing" ⇒ 第 ① 段变红。
+    /// 冗余前缀真的被剥离且注记文案随之改变；走纯函数是因为 `cd <ws> && X` 与 `X` 的输出完全一样。
     #[test]
     fn plan_cd_strip_actually_strips_redundant_prefix() {
         let dir = test_dir();
@@ -2007,13 +1681,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 走完整 `call` 路径：冗余 `cd` **被剥掉**（C3），结果里回一行**工具自撰的事实**，
-    /// 其余调用一概没有；且命令自身的输出**逐字节不变**，`is_error` 语义不变。
-    ///
-    /// 变异：① 删掉 `render_result` 里的注记追加 ⇒ 第 ②③④ 段全红；
-    /// ② 把追加改成 `insert_str(0, …)` ⇒ 「退码行仍在最后一行」变红；
-    /// ③ 把 `effective_command` 换回 `command`（即不剥离）⇒ 仍绿（注记照旧）——
-    ///    这一条**由 `plan_cd_strip_actually_strips_redundant_prefix` 单独钉住**。
+    /// 走完整 `call`：冗余 `cd` 被剥掉、且只这类调用回一行工具自撰事实；命令输出与 `is_error` 语义逐字节不变。
     #[tokio::test]
     async fn test_redundant_cd_note_is_added_only_when_the_cd_has_no_displacement() {
         let dir = test_dir();
@@ -2071,10 +1739,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// 注记与既有 `[Truncated N lines.]` 通知同时出现时的**相对顺序**：
-    /// 截断通知在最前（必须紧贴它说明的正文），注记在最后。
-    ///
-    /// 变异：把注记改成前插 ⇒ 本用例的前两条断言变红。
+    /// 注记与 `[Truncated N lines.]` 的相对顺序：截断通知在最前（紧贴正文），注记在最后。
     #[tokio::test]
     async fn test_redundant_cd_note_does_not_displace_the_truncation_notice() {
         let dir = test_dir();
@@ -2108,10 +1773,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// 工作目录不成立 ⇒ **硬报错**，而不是让 `spawn` 报一句与「命令本身有问题」
-    /// 无法区分的 `Failed to spawn command`（对齐 pi 的 `Working directory does not exist`）。
-    ///
-    /// 变异：删掉 `call` 里的前置校验 ⇒ 退回 spawn 失败路径 ⇒ 两条断言都变红。
+    /// 工作目录不成立 ⇒ 硬报错，而不是让 `spawn` 报一句与「命令本身有问题」无法区分的失败。
     #[tokio::test]
     async fn test_missing_workspace_is_an_explicit_error() {
         let dir = test_dir();
@@ -2165,10 +1827,7 @@ mod tests {
             .with_tool_budget(budget)
     }
 
-    /// 模型传 `timeout: 900` + 外层 300s ⇒ 生效 deadline = **295s**（外层 − 余量），
-    /// 取「模型值」的那支被否。
-    ///
-    /// 变异：把 `min` 改成直接取模型值 ⇒ 断言变红。
+    /// 模型传 `timeout: 900` + 外层 300s ⇒ 生效 deadline = 295s（取外层 − 余量，不是模型值）。
     #[test]
     fn test_effective_deadline_takes_the_smaller_of_model_value_and_outer_minus_margin() {
         let effective = effective_deadline(
@@ -2183,9 +1842,7 @@ mod tests {
         assert_eq!(deadline_secs(effective.unwrap()), 295);
     }
 
-    /// 模型**不传** `timeout` + 外层 300s ⇒ **仍有 deadline**（295s），不是「无 deadline」。
-    ///
-    /// 变异：删掉「未传值时取外层 − 余量」那一支 ⇒ 断言变红。
+    /// 模型不传 `timeout` + 外层 300s ⇒ 仍有 deadline（295s），不是「无 deadline」。
     #[test]
     fn test_effective_deadline_without_model_timeout_is_outer_minus_margin() {
         let effective = effective_deadline(None, Some(Duration::from_secs(300)));
@@ -2230,10 +1887,7 @@ mod tests {
         !deadline.is_zero() && deadline_secs(deadline) >= 1
     }
 
-    /// 生效 deadline 必须**严格早于**外层预算 —— 等于或大于外层，外层就会先赢
-    /// （drop 工具 future ⇒ 只剩 `kill_on_drop`，孙进程成孤儿）。
-    ///
-    /// 外层预算小到减不出内层（不足 2ns）⇒ **无预算可用** ⇒ 不算 deadline。
+    /// 生效 deadline 必须严格早于外层预算（否则外层先赢 ⇒ 只剩 `kill_on_drop`）；外层不足 2ns ⇒ `None`。
     #[test]
     fn test_effective_deadline_is_strictly_earlier_than_the_outer_budget() {
         for outer_ms in [1u64, 3, 10, 100, 999, 1000, 5000, 6000, 60_000, 300_000] {
@@ -2262,11 +1916,7 @@ mod tests {
         );
     }
 
-    /// 模型传 `timeout: 900`、外层预算 6s ⇒ 生效 1s ⇒ **文案写 1**（不是 900）。
-    ///
-    /// 挂钟约 1s（不真等 295s）—— 断言落在「文案里的秒数」上。
-    ///
-    /// 变异：把文案改回写模型值 ⇒ 断言变红。
+    /// 模型传 `timeout: 900`、外层预算 6s ⇒ 生效 1s，文案写 1（不写模型值）。
     #[tokio::test]
     async fn test_timeout_message_writes_the_effective_seconds_not_the_model_value() {
         let tool = BashTool::new(PathBuf::from("."));
@@ -2297,13 +1947,7 @@ mod tests {
         );
     }
 
-    /// 模型**不传** `timeout` + 外层预算 6s ⇒ **无 boundary 路径**同样有 deadline。
-    ///
-    /// 完成条件是「**工具自己**发现 deadline 到点」⇒ 命令由工具终止
-    /// （先杀进程组、再收尸），而不是等外层 drop 工具 future
-    /// （那条路径只剩 `kill_on_drop`，孙进程会成孤儿）。
-    ///
-    /// 变异：删掉「未传值时取外层 − 余量」那一支 ⇒ 挂住（10s 兜底超时）⇒ 断言变红。
+    /// 模型不传 `timeout` + 外层预算 6s ⇒ 无 boundary 路径同样有 deadline，由工具自己终止（先杀组、再收尸）。
     #[tokio::test]
     async fn test_no_boundary_path_still_times_out_on_the_outer_budget_without_model_timeout() {
         let tool = BashTool::new(PathBuf::from("."));
@@ -2363,11 +2007,7 @@ mod tests {
         );
     }
 
-    /// 模型传 `timeout: 0` ⇒ 生效 deadline 为 **0** ⇒ 文案逐字写 **0**。
-    ///
-    /// 合同是「文案写**生效值**」⇒ 生效值是 0 就写 0，不得抬到 1。
-    ///
-    /// 变异：把 `deadline_secs` 的取值改回「至少 1 秒」⇒ 文案变 "1 seconds" ⇒ 变红。
+    /// 模型传 `timeout: 0` ⇒ 生效 deadline 为 0 ⇒ 文案逐字写 0，不得抬到 1。
     #[tokio::test]
     async fn test_timeout_message_writes_zero_when_the_effective_deadline_is_zero() {
         let tool = BashTool::new(PathBuf::from("."));
@@ -2400,14 +2040,7 @@ mod tests {
         );
     }
 
-    /// 「无 deadline」档位（挂 boundary、不挂 `tool_budget`、模型不传 `timeout`）
-    /// ⇒ 正常命令必须**正常返回**：不误超时、输出完整、不挂死。
-    ///
-    /// 该档位的完成条件是「管道读到 EOF」⇒ 孙进程持着写端时会一直阻塞
-    /// （见 `effective_deadline` 的文档）；本用例只钉「正常命令能返回」这一条。
-    ///
-    /// 变异：把阶段 A 的完成条件改成「不等 EOF」⇒ 输出被截断 ⇒ 断言变红；
-    /// 或让该档位永不完成 ⇒ 10s 兜底超时 ⇒ 断言变红。
+    /// 「无 deadline」档位（挂 boundary、不挂 `tool_budget`、不传 `timeout`）下正常命令必须正常返回。
     #[tokio::test]
     async fn test_no_deadline_tier_returns_a_normal_command() {
         let boundary = ys_protocol::QueueBoundarySource::new();

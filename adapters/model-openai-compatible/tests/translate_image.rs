@@ -1,17 +1,4 @@
-//! `translate_request` 的图像通路：**K2 的两半**与六条降级占位。
-//!
-//! 为什么这些用例必须在**集成测试**里：`translate_request` 是 `pub`，而本文件断言的是
-//! **线上形态**（`messages[]` 里到底有没有 `image_url`、占位串是否逐字一致）——
-//! 那是模型实际看到的东西，不是内部状态的推论。
-//!
-//! 三条承重不变量（违反即返工）：
-//!
-//! 1. **消息数守恒**：入站 N 条非空消息（含**仅含 Image** 的）⇒ 出站 `messages.len() >= N`。
-//!    K2 是两处：`:1311` 的显式 `Image` 臂**和** `:1316` 的推送条件；只改前者时
-//!    仅含 Image 的消息仍整条不出场（`"messages":[]`）。
-//! 2. **占位绝不写回** `ContentBlock`（D11）：占位只存在于**出站临时副本**，
-//!    否则原图补齐后永不重试。
-//! 3. **门控 fail-closed**：识别不出模型 ⇒ 不发图，走占位。
+//! `translate_request` 的图像通路：断言线上形态（`messages[]` 里有没有 `image_url`、占位串是否逐字一致），三条承重不变量 —— 消息数守恒（仅含 Image 的消息也必须出站）、占位绝不写回 `ContentBlock`、门控 fail-closed。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -151,13 +138,7 @@ fn wire(req: &ChatCompletionRequest) -> String {
 
 // ---------------------------------------------------------------- 消息数守恒（P0）
 
-/// **K2 的另一半**：仅含 `Image` 块的消息必须出站。
-///
-/// 这是本单元的核心回归点。只改 `:1311`（`_ => {}` → 显式 `Image` 臂）而**不改**
-/// `:1316` 的推送条件（`text_content` / `tool_calls` 都为空）时，这条消息整条不出场
-/// ⇒ 序列化成 `"messages":[]`，模型收到空上下文却没有任何报错。
-///
-/// 变异：删掉 `|| !image_parts.is_empty()` ⇒ 本用例变红（`messages` 为空）。
+/// 仅含 `Image` 块的消息必须出站：推送条件漏了它，消息整条不出场 ⇒ `"messages":[]`，模型收到空上下文却不报错。
 #[test]
 fn image_only_message_is_not_dropped() {
     let dir = test_dir();
@@ -179,9 +160,7 @@ fn image_only_message_is_not_dropped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 消息数守恒：入站 N 条非空消息（文本 / 工具 / 图片混合）⇒ 出站 ≥ N。
-///
-/// 上限不给死：`ToolResult` 会额外展开成一条 `role:"tool"` 消息，故只断言下界。
+/// 消息数守恒：入站 N 条非空消息 ⇒ 出站 ≥ N（`ToolResult` 会额外展开成 `role:"tool"`，故只断言下界）。
 #[test]
 fn message_count_is_conserved() {
     let dir = test_dir();
@@ -207,9 +186,7 @@ fn message_count_is_conserved() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 纯文本请求的**线上字节不变**：`content` 仍是字符串，不是块数组。
-///
-/// 这是 U5 的 golden 在本文件里的守卫 —— 加图像通路不得改变既有请求形态。
+/// 纯文本请求的线上字节不变：`content` 仍是字符串而非块数组。
 #[test]
 fn text_only_request_keeps_string_content() {
     let req = request(vec![user_msg(vec![text("hello")])]);
@@ -245,9 +222,7 @@ fn unsupported_model_gets_placeholder_and_no_image() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **同一批内只发一次**：三张图 ⇒ 占位只出现一次（逐图重复路径/句子只是烧 token）。
-///
-/// 变异：把去重标志删掉 ⇒ 占位出现三次，本用例变红。
+/// 同一批内只发一次：三张图 ⇒ 占位只出现一次（逐图重复路径/句子只是烧 token）。
 #[test]
 fn unsupported_placeholder_appears_once_per_batch() {
     let dir = test_dir();
@@ -343,9 +318,7 @@ fn placeholder_invalid_image_is_verbatim() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 格式不支持：``yushan cannot attach image at `{path}`: unsupported image `{mime}`.``
-///
-/// BMP 能被嗅探出尺寸，但不进视觉请求 ⇒ 走这条而非「非法」。
+/// 格式不支持：``yushan cannot attach image at `{path}`: unsupported image `{mime}`.``（BMP 能嗅探出尺寸但不进视觉请求）。
 #[test]
 fn placeholder_unsupported_format_is_verbatim() {
     let dir = test_dir();
@@ -374,9 +347,7 @@ fn placeholder_unsupported_format_is_verbatim() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 单图超限（**编码后**）：``yushan cannot attach image at `{path}`: too large ({size} > 32 MiB).``
-///
-/// 用小上限注入（512 B），不真造 32 MiB（C8.6：逻辑与尺寸无关）。
+/// 单图超限（判据是编码后）：``yushan cannot attach image at `{path}`: too large ({size} > 32 MiB).``，用小上限注入而非真造 32 MiB。
 #[test]
 fn placeholder_single_too_large_is_verbatim() {
     let dir = test_dir();
@@ -409,14 +380,7 @@ fn placeholder_single_too_large_is_verbatim() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 累计超预算：``[image too large: {path} (would exceed the 48 MiB request budget)]``
-///
-/// C8.6 的注入版：预算改到 4 KiB，两张各 1536 B 原图的 PNG ⇒ **第二张**降级。
-/// 第一张仍须正常出图（预算计数器不给降级图记账）。
-///
-/// 算术必须摆明（否则夹具前提一错就看起来像生产 bug）：
-/// 原图 1536 B ⇒ base64 `ceil(1536/3)*4` = 2048 B，加 `data:image/png;base64,` 22 B
-/// ⇒ **2070 B**/张。单张 2070 ≤ 4096 通过；两张 4140 > 4096 ⇒ 第二张降级。
+/// 累计超预算：``[image too large: {path} (would exceed the 48 MiB request budget)]``，预算注入 4 KiB、单张 2070 B ⇒ 第二张降级且第一张仍出图（降级图不记账）。
 #[test]
 fn placeholder_request_budget_is_verbatim_and_second_image_degrades() {
     let dir = test_dir();
@@ -451,9 +415,7 @@ fn placeholder_request_budget_is_verbatim_and_second_image_degrades() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 图数超限：``[image too large: {path} (over the 600 images per request limit)]``
-///
-/// 上限注入成 2，第三张降级（不真造 600 张）。
+/// 图数超限：``[image too large: {path} (over the 600 images per request limit)]``，上限注入成 2、第三张降级。
 #[test]
 fn placeholder_image_count_is_verbatim() {
     let dir = test_dir();
@@ -486,12 +448,7 @@ fn placeholder_image_count_is_verbatim() {
 
 // ---------------------------------------------------------------- 占位不写回（D11）
 
-/// **占位只存在于出站临时副本**：调用后原 `ModelRequest` 里的 `Image` 块仍在、未被改写。
-///
-/// 若把占位写回 `ContentBlock`，降级就会被固化进会话 —— 原图补齐后再也不会重试送图。
-///
-/// 变异：把 `image_parts.push(...)` 改成 `text_content.push_str(...)` 之外的写回路径
-/// （如 `msg.content` 的 `into_iter` 可变迭代）⇒ 本条与「原图补齐后重试」都会变红。
+/// 占位只存在于出站临时副本：写回 `ContentBlock` 会把降级固化进会话，原图补齐后永不再重试。
 #[test]
 fn placeholder_is_not_written_back_to_the_request() {
     let dir = test_dir();

@@ -1,33 +1,4 @@
-//! 后台命令注册表 —— **进程级注册表 + 会话级内容**。
-//!
-//! 注册表对象随进程存活（工具表是进程级的 ⇒ 注册表也放在进程级），
-//! 内容（条目）随会话失效：每条条目带 `session` 字段，查询时必须核对。
-//!
-//! **两道防线**：句柄号进程内单调递增、永不复用（第一道）；
-//! 条目带 `session`、查询时核对（第二道）—— 即便某个清理点漏了，
-//! 上个会话的句柄也命中不到本会话的条目（对模型表现为「未知句柄」）。
-//!
-//! 全部**同步**实现（`std::process` + `std::fs`）：注册表是进程级共享状态，
-//! 句柄分配、条目淘汰、子进程回收都在同一把锁内完成。
-//!
-//! # 两个正交的状态机
-//!
-//! - [`BgState`]：进程**在跑 / 已退出 / 被杀**；
-//! - `Delivery`：结果**还没投出 / 投递中 / 已投出**。
-//!
-//! 两者互不派生：一条命令可以先退出、再被 abort 有意丢弃（`Delivered` 但不投递）；
-//! 也可以仍在跑却已被取消。
-//!
-//! # 清扫分三段（锁内只标记，重活在锁外）
-//!
-//! [`BackgroundTasks::sweep`] 分三段：段 1 持锁推进状态并认领候选（`Pending → InFlight`）、
-//! 收集待杀 pid；段 2 **无锁**执行 `kill_group`（同步 fork/exec/join）与正文渲染
-//! （读输出文件）；段 3 持锁落 `Delivered` / 回 `Pending`。
-//!
-//! **不变量：清扫路径的锁内绝不 fork / exec / 读输出文件。**
-//! 反例代价：`snapshot` / `start` / `take_completions` 都走同一把锁 ⇒
-//! 锁内 fork 会把「一条命令到期」的代价摊到**所有**工具调用上（低端设备尤其明显）。
-//! 例外只有两个非阻塞操作：`try_wait`（子进程状态）与 `stat`（取输出字节数）。
+//! 后台命令注册表：注册表随进程存活、条目随会话失效；句柄单调递增不复用 + 查询核对 session 是两道防线；全部同步实现，清扫锁内只标记（绝不在锁内 fork/exec/读输出文件）。
 
 use std::fmt;
 use std::fs::{self, File};
@@ -48,22 +19,10 @@ use std::os::unix::process::ExitStatusExt;
 /// 落盘根目录的环境变量名 —— 覆盖默认的 `<temp_dir>/yushan-bg`。
 pub const BG_DIR_ENV: &str = "YUSHAN_BG_DIR";
 
-/// 启动包装脚本：**先设写盘上限（内核侧粗闸门），再 `exec` 用户命令**。
-///
-/// `exec` 让用户命令**接管同一个 pid** ⇒ 进程组 leader 仍是记录在册的那个 pid，
-/// 「杀进程组」的语义不变（`kill -9 -<pid>` 仍然命中整个组）。
-///
-/// 用户命令经**位置参数**传入（`$2` / `$3`）⇒ 不拼进脚本体 ⇒ 命令里的引号
-/// 不会被二次解析。
+/// 启动包装脚本：先设写盘上限再 `exec` 用户命令（用户命令接管同一 pid ⇒ 「杀进程组」语义不变）；命令经位置参数传入，不拼进脚本体。
 const FILE_LIMIT_SCRIPT: &str = "ulimit -f \"$1\" 2>/dev/null || true; shift; exec sh \"$@\"";
 
-/// `ulimit -f` 的块大小（字节）—— **运行时探测**。
-///
-/// POSIX 规定 512 字节，但各 shell 实现不同（macOS 的 bash 用 1024）⇒ 猜错会让
-/// 限额差一倍（要么提前砍掉输出，要么放行两倍）⇒ 探测一次：把上限设成 1 块，
-/// 写一个远超一块的文件，看它被截到多少字节。
-///
-/// 探测结果**按进程缓存** ⇒ 只付一次子进程开销。
+/// `ulimit -f` 的块大小（字节）：POSIX 说 512、macOS 的 bash 用 1024，猜错限额差一倍 ⇒ 运行时探测一次并按进程缓存。
 fn ulimit_block_bytes() -> u64 {
     static BLOCK: OnceLock<u64> = OnceLock::new();
     *BLOCK.get_or_init(probe_ulimit_block)
@@ -71,8 +30,7 @@ fn ulimit_block_bytes() -> u64 {
 
 /// 探测 `ulimit -f` 的块大小（字节）—— 探测失败时退回 POSIX 的 512。
 fn probe_ulimit_block() -> u64 {
-    /// 探测用的写入块大小 —— 必须大于任何真实的块大小，
-    /// 否则「限额没生效」与「块本身很大」分不开。
+    /// 探测用的写入块大小：必须大于任何真实块大小，否则「限额没生效」与「块本身很大」分不开。
     const PROBE_BLOCK: u64 = 64 * 1024;
     /// POSIX 规定的块大小（探测失败时的兜底）。
     const POSIX_BLOCK: u64 = 512;
@@ -106,28 +64,7 @@ fn probe_ulimit_block() -> u64 {
     }
 }
 
-/// 内核侧**写盘兜底**的最低字节数 —— `RLIMIT_FSIZE` 粗闸门的下限。
-///
-/// `RLIMIT_FSIZE` 是**进程级**上限（**被子孙继承**）⇒ 它拦的是「这个进程往
-/// **任何**文件写超过这么多字节」，**不是**「输出文件超过 2 MiB」。
-/// 把它设成输出上限 ⇒ 正常写大文件的命令（构建产物、打包、落盘日志）会被内核
-/// 以 `SIGXFSZ` 杀掉 ⇒ 后台命令的主要用途被内核限额打断。
-///
-/// 故内核侧的职责收窄为「**兜住失控写盘**」：限额取 `max(输出上限, 8 GiB)`，
-/// 对齐到 `ulimit -f` 的块大小 ⇒ 正常工作的命令不受影响，疯狂往磁盘灌数据的
-/// 进程仍会被内核杀掉。
-///
-/// 取值依据 —— **普通后台命令（含重型构建、打包、落盘大产物）一律不得被这个闸门
-/// 打断**：本仓带调试符号的测试二进制实测 65–134 MiB，而带符号的全量测试与
-/// 容器镜像类产物可达数 GiB ⇒ 8 GiB 同时保证「正常写盘不被误杀」与
-/// 「真失控（灌磁盘）仍被兜住」。
-///
-/// 注意 `ulimit -f` 只能**下调**软限制：硬限制低于本值时设置会失败并被
-/// `2>/dev/null || true` 吞掉 ⇒ 实际生效的是平台默认值（通常是硬限制本身）。
-///
-/// 实际兜住失控写盘的主力是 [`SWEEP_TICK`]（100 ms）轮询的 `stat` 闸门：
-/// 输出上限（默认 2 MiB）在**一个 tick 内**就命中并杀进程组；本阈值只兜住
-/// 「不往输出文件写、而往别处狂写」那一类。
+/// 内核侧写盘兜底（`RLIMIT_FSIZE`，进程级且被子孙继承）下限取 `max(输出上限, 8 GiB)`：正常写盘（构建/打包，实测 65–134 MiB 到数 GiB）不得被 `SIGXFSZ` 杀掉，失控灌盘仍被兜住。
 pub const KERNEL_WRITE_BACKSTOP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// 内核侧写盘兜底（粗闸门）的**生效**字节数 —— 取 `max(输出上限, 8 GiB)`。
@@ -135,23 +72,17 @@ pub fn kernel_write_backstop_bytes(max_output_bytes: u64) -> u64 {
     max_output_bytes.max(KERNEL_WRITE_BACKSTOP_BYTES)
 }
 
-/// 内核侧写盘兜底（粗闸门）换算成 `ulimit -f` 的块数。
-///
-/// 至少 1 块 —— `ulimit -f 0` 的语义是「不许写任何文件」，与「不许写输出」不同义。
+/// 兜底字节数换算成 `ulimit -f` 的块数，至少 1 块（`0` 意为「不许写任何文件」）。
 fn kernel_write_backstop_blocks(max_output_bytes: u64) -> u64 {
     kernel_write_backstop_bytes(max_output_bytes)
         .div_ceil(ulimit_block_bytes())
         .max(1)
 }
 
-/// `SIGXFSZ` —— 内核的文件大小限额触发时送给进程的信号。
-///
-/// Linux / macOS / BSD 的信号编号一致（25）⇒ 硬编码即可，不引 `libc` 依赖。
+/// `SIGXFSZ`：文件大小限额触发时内核送的信号，Linux/macOS/BSD 编号一致（25）⇒ 硬编码免引 `libc`。
 pub const KERNEL_FSIZE_SIGNAL: i32 = 25;
 
-/// 模型可见的后台命令句柄 —— **进程内单调递增、永不复用**。
-///
-/// 句柄号在**启动成功时**才落账 ⇒ 模型看到的句柄号严格连续且单调递增。
+/// 模型可见的后台命令句柄：进程内单调递增、永不复用，且启动成功时才落账 ⇒ 句柄号严格连续。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BgHandle(pub u32);
 
@@ -173,26 +104,18 @@ pub enum BgState {
     Killed,
 }
 
-/// 结果的**投递状态** —— 与 [`BgState`] 正交（进程状态 vs 通知状态）。
-///
-/// 用三态而不是「一位两用」：从「取候选（锁内）→ 渲染（锁外）→ 投递（锁外）→
-/// 落状态（锁内）」这条链上，两态没有正确的写入时刻 —— 先标记则中途换回合会
-/// **静默丢失**，后标记则中途崩溃会**重复投递**。三态把窗口压成
-/// 「可能重复、绝不丢失」，这是有意的方向选择（重复对模型可见，丢失不可见）。
+/// 结果的投递状态，与 [`BgState`] 正交；用三态而非一位两用：把窗口压成「可能重复、绝不丢失」（重复对模型可见，丢失不可见）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Delivery {
     /// 还没投出去 —— 每个 tick / 每个回合开头都会重试。
     Pending,
-    /// 已取得候选、正在锁外渲染与投递。**只有清扫路径会设它**，
-    /// 且必定离开（成功 ⇒ `Delivered`，失败或被中断 ⇒ 回 `Pending`）。
+    /// 已取得候选、正在锁外渲染与投递；只有清扫路径会设它，且必定离开（成功 ⇒ `Delivered`，否则回 `Pending`）。
     InFlight,
     /// 已投出，或被**有意丢弃**（abort / `/new`）。此后不再尝试。
     Delivered,
 }
 
-/// 一条**已终态**的后台命令 —— 投递的输入，**不含正文**。
-///
-/// 正文渲染在锁外做（要读输出文件，最多 50 KiB）⇒ 这里只带定位与描述信息。
+/// 一条已终态的后台命令（投递的输入，不含正文 —— 正文在锁外读文件渲染）。
 #[derive(Clone, Debug)]
 pub struct BgCompletion {
     pub handle: BgHandle,
@@ -204,17 +127,10 @@ pub struct BgCompletion {
     pub output_path: PathBuf,
 }
 
-/// 完成正文的渲染回调 —— 由 `bg_output::render_completion` 提供。
-///
-/// 注册表**不渲染正文**：渲染要读输出文件 ⇒ 必须在锁外做；且正文口径只有一处
-/// （`bg_output`），两份实现必然漂移。未装载回调时清扫**不投递**（回 `Pending`），
-/// 绝不投空正文 —— 空正文会让模型以为「命令没有输出」。
+/// 完成正文的渲染回调（`bg_output::render_completion`）：注册表不渲染正文；未装载回调时清扫回 `Pending`，绝不投空正文。
 pub type CompletionRenderer = fn(&BgCompletion) -> Message;
 
-/// 一条待杀条目 —— 锁内「标记 + 交出 `Child`」，锁外再真正杀（[`Doomed::kill`]）。
-///
-/// 把 `Child` 一并带出锁，是为了让锁外那段时间**没有任何线程**能收尸：
-/// 「先杀后收」成立的前提是「杀之前 pid 没被复用」。
+/// 一条待杀条目：锁内标记并交出 `Child`，锁外才真正杀 —— 这样锁外那段时间没有线程能收尸，pid 不会被复用。
 struct Doomed {
     handle: BgHandle,
     pid: u32,
@@ -222,10 +138,7 @@ struct Doomed {
 }
 
 impl Doomed {
-    /// 真正动手：杀进程组，再收尸（顺序不可反）。
-    ///
-    /// 返回 `Some(child)` = 它还没退 ⇒ 必须交回注册表，下一轮再收：
-    /// 直接丢掉句柄会把它留成**僵尸**（僵尸仍占 pid，`kill -0` 对它照样成功）。
+    /// 真正动手：先杀进程组再收尸（顺序不可反）；返回 `Some(child)` = 还没退，必须交回注册表，丢掉会留成僵尸。
     fn kill(self) -> Option<(BgHandle, Child)> {
         kill_group(self.pid);
         let mut child = self.child?;
@@ -238,19 +151,14 @@ impl Doomed {
 
 /// 后台命令条目 —— **会话级内容**（注册表对象是进程级，条目随会话失效）。
 struct BgEntry {
-    /// 启动时的会话标识 —— **查询时必须核对**。
-    ///
-    /// 句柄不复用是第一道防线；这条是第二道：即便某个清理点漏了，
-    /// 上个会话的句柄也命中不到本会话的条目（只会得到「未知句柄」）。
+    /// 启动时的会话标识 —— 查询时必须核对（句柄不复用是第一道防线，这是第二道）。
     session: String,
     handle: BgHandle,
     pid: u32,
     command: String,
     cwd: PathBuf,
     state: BgState,
-    /// 进程被**信号**杀死时的信号号（`None` = 正常退出或尚未收尸）。
-    ///
-    /// 用来区分「被内核文件大小限额杀掉」（`SIGXFSZ`）与「被别的信号杀掉」。
+    /// 进程被信号杀死时的信号号（`None` = 正常退出或尚未收尸），用来区分 `SIGXFSZ` 与别的信号。
     signal: Option<i32>,
     /// 结果的投递状态（与 `state` 正交）。
     delivery: Delivery,
@@ -279,13 +187,7 @@ pub struct BgSnapshot {
     pub timeout: Duration,
     pub output_path: PathBuf,
     pub output_bytes: u64,
-    /// 进程是否**已经收尸**（子进程句柄已丢弃）—— 输出文件**不会再增长**。
-    ///
-    /// `Exited` 恒为 `true`（退出码就是收尸的结果）；`Killed` 只有在进程真死了
-    /// 之后才为 `true`（被信号打断到收尸之间，进程还可能再写几个字节）。
-    ///
-    /// 交付侧用它判定「末行是否**就是完整行**」：只有进程确实没了，
-    /// 末段才可以整段交付（否则运行中的半行会被切掉）。
+    /// 进程是否已收尸（此后输出文件不再增长）：交付侧据此判定末行是否就是完整行，否则运行中的半行会被切掉。
     pub process_gone: bool,
 }
 
@@ -294,10 +196,7 @@ pub struct BgSnapshot {
 pub struct BgLimits {
     /// 并发在跑的后台命令上限 —— 超限**同步报错**（不排队、不静默）。
     pub max_running: usize,
-    /// **未投出的完成项**上限 —— 到上限淘汰最旧的一条（连同它的输出文件）。
-    ///
-    /// 与在跑项**分开计数**：两者共用名额会让「启动构建 → 回合结束 → 下回合再启动」
-    /// 这种正常用法把上一回合的结果挤掉（结果被静默丢弃）。
+    /// 未投出的完成项上限，到上限淘汰最旧的一条；与在跑项分开计数，否则「启动构建 → 回合结束 → 下回合再启动」会挤掉上一回合的结果。
     pub max_entries: usize,
     /// 单命令输出的磁盘上限。
     pub max_output_bytes: u64,
@@ -350,8 +249,7 @@ impl fmt::Display for BgError {
             BgError::Io { path, source } => {
                 write!(f, "background io error at {}: {source}", path.display())
             }
-            // 措辞只指向**调用方真能做的动作** —— 模型面没有 kill 入口
-            // （`bash_bg` 只能 start，结果由完成通知送达）⇒ 只能「等一条跑完」。
+            // 措辞只指向调用方真能做的动作（模型面没有 kill 入口，`bash_bg` 只能 start）。
             BgError::TooManyRunning { limit } => write!(
                 f,
                 "too many background commands are running ({limit}) — \
@@ -378,10 +276,7 @@ impl std::error::Error for BgError {
     }
 }
 
-/// 清扫节奏（sweeper 的 tick）—— **`InFlight` 的超时基准**：
-///
-/// 投递是同步短操作（读 ≤ 50 KiB + 一次 `push`）⇒ 200ms 走完绰绰有余；
-/// 超过就说明那次投递被中断（回合切换 / panic）⇒ 回 `Pending` 重投。
+/// 清扫 tick 节奏，也是 `InFlight` 的超时基准：投递是同步短操作（读 ≤ 50 KiB + 一次 `push`），超时即视为被中断 ⇒ 回 `Pending` 重投。
 const SWEEP_TICK: Duration = Duration::from_millis(100);
 
 /// `InFlight` 超过这么多个 tick 仍未被落状态 ⇒ 视为那次投递被中断。
@@ -397,19 +292,11 @@ struct Inner {
 
 pub use ys_tool::SessionSlot;
 
-/// 把「本回合的投递落点」绑定到注册表。
-///
-/// 工具表是**进程级**的，而真实边界源**每回合新建** ⇒ 启动那刻记住边界源毫无意义
-/// （回合 5 起的命令可能回合 7 才结束，那时的边界源早已销毁）。所以落点存在注册表上，
-/// 由 app 层每回合绑一次，**回合结束即解绑**。
-///
-/// 解绑走 [`Drop`]（RAII）：app 层有多处 `?` 提前返回，手动 unbind 必漏。
-/// 解绑只断开「后续投递的落点」，**不改变**已投出条目的状态。
+/// 把本回合的投递落点绑定到注册表（工具表是进程级的而边界源每回合新建，故不能记在工具里）；解绑走 `Drop`，只断开后续投递的落点。
 #[must_use = "守卫 drop 即解绑 ⇒ 立即丢弃等于什么都没绑"]
 pub struct DeferredBinding {
     tasks: Arc<BackgroundTasks>,
-    /// 绑定时那格的代数 —— `unbind` 只在代数仍相同时清空，
-    /// 避免晚 drop 的旧守卫把新回合刚绑的落点抹掉。
+    /// 绑定时那格的代数：`unbind` 只在代数仍相同时清空，避免晚 drop 的旧守卫抹掉新回合的落点。
     generation: u64,
 }
 
@@ -429,15 +316,7 @@ pub struct BackgroundTasks {
     deferred: Mutex<SinkSlot>,
     /// 完成正文的渲染回调（未装载 ⇒ 清扫不投递，回 `Pending`）。
     renderer: Mutex<Option<CompletionRenderer>>,
-    /// 「有新完成项落地」的一次性唤醒 —— **让回合外的完成也能被看见**。
-    ///
-    /// 回合结束后落点即解绑，完成项只能停回 `Pending`；而表在回合外没有读者
-    /// （唯一的补投入口是回合开头的 `take_completions`）⇒ 不加唤醒，用户会以为
-    /// 「命令还在跑」而它其实早就跑完了。
-    ///
-    /// **只在 `Running` / `Killed` 首次推进到终态时播报**：每 tick 无条件播报会让
-    /// 空闲态每 100ms 醒一次（忙转），而「可能有了」不等于「一定有」⇒ 消费端仍须
-    /// 用 [`BackgroundTasks::has_pending`] 复核。
+    /// 「有新完成项落地」的一次性唤醒：回合外没有读者，不唤醒用户会以为命令还在跑；只在首次推进到终态时播报，免得空闲态每 tick 忙转。
     wake: tokio::sync::Notify,
 }
 
@@ -467,10 +346,7 @@ impl BackgroundTasks {
         }
     }
 
-    /// 某会话是否还有「已终态但尚未投出」的完成项。
-    ///
-    /// 唤醒只是「**可能**有了」的信号（`notify_waiters` 不区分事件类型，也可能来自
-    /// 别的写入方）⇒ 醒来后必须复核，不能假定一定非空。
+    /// 某会话是否还有已终态但未投出的完成项；唤醒只是「可能有了」，醒来必须复核。
     pub fn has_pending(&self, session: &str) -> bool {
         let inner = self.lock();
         inner.entries.iter().any(|entry| {
@@ -480,18 +356,12 @@ impl BackgroundTasks {
         })
     }
 
-    /// 等到「可能有新的完成项待投」。
-    ///
-    /// 只报「可能有」，不报具体是什么 —— 消费端一律先用
-    /// [`has_pending`](Self::has_pending) 复核，空则无动作。
+    /// 等到「可能有新的完成项待投」—— 只报可能，消费端一律先用 `has_pending` 复核。
     pub async fn notified(&self) {
         self.wake.notified().await;
     }
 
-    /// 装载完成正文的渲染回调 —— 只需装一次（进程级）。
-    ///
-    /// 未装载时清扫**不投递**：宁可把结果留在表里等下回合，也不投空正文
-    /// （空正文会让模型以为「命令没有输出」，是静默的谎）。
+    /// 装载完成正文的渲染回调（进程级只装一次）；未装载时清扫不投递 —— 宁可留到下回合，也不投空正文。
     pub fn set_completion_renderer(&self, renderer: CompletionRenderer) {
         *self
             .renderer
@@ -499,9 +369,7 @@ impl BackgroundTasks {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(renderer);
     }
 
-    /// 绑定本回合的投递完成正文的落点 —— 守卫 drop 时解绑。
-    ///
-    /// 后一次绑定替换前一次（同一回合重复绑定会换到新队列，最后一个生效）。
+    /// 绑定本回合的投递落点，守卫 drop 时解绑；后一次绑定替换前一次。
     pub fn bind_deferred(self: &Arc<Self>, sink: Arc<QueueBoundarySource>) -> DeferredBinding {
         let generation = {
             let mut slot = self
@@ -538,10 +406,7 @@ impl BackgroundTasks {
             .clone()
     }
 
-    /// 按约定解析落盘根目录：`$YUSHAN_BG_DIR`（须绝对路径）或 `<temp_dir>/yushan-bg`。
-    ///
-    /// 不用相对路径 —— coding agent 的工作目录就是用户的仓库，
-    /// 相对路径会把产物落进用户的 git 工作区。
+    /// 落盘根目录：`$YUSHAN_BG_DIR`（须绝对路径）或 `<temp_dir>/yushan-bg` —— 不用相对路径，否则产物落进用户的 git 工作区。
     pub fn default_root() -> PathBuf {
         match std::env::var(BG_DIR_ENV) {
             Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
@@ -580,10 +445,7 @@ impl BackgroundTasks {
             .collect()
     }
 
-    /// 启动一条后台命令并**立刻**返回句柄；失败**同步返回 `Err`**。
-    ///
-    /// 失败**不产生条目** —— 注册表里不会出现「永远就绪」的句柄。
-    /// 句柄号在**启动成功时**才落账 ⇒ 模型看到的句柄号严格连续且单调递增。
+    /// 启动一条后台命令并立刻返回句柄，失败同步返回 `Err` 且不产生条目（句柄号只在成功时落账）。
     pub fn start(
         &self,
         session: &str,
@@ -601,8 +463,7 @@ impl BackgroundTasks {
             .unwrap_or(self.limits.default_timeout)
             .min(self.limits.max_timeout);
 
-        // 整段在锁内完成 ⇒ 句柄分配、在跑计数、条目淘汰不会与并发 `start` 竞态。
-        // 但**杀进程**不在这段里：上一轮的到期 / 超限条目先在锁外处理完。
+        // 整段在锁内完成 ⇒ 句柄分配、在跑计数、条目淘汰不会与并发 `start` 竞态；杀进程不在这段里。
         self.mark_and_kill_expired();
         let mut inner = self.lock();
 
@@ -623,8 +484,7 @@ impl BackgroundTasks {
             source,
         })?;
 
-        // 未投出的完成项到上限 ⇒ 淘汰**最旧的一条**（删文件）。
-        // 与在跑项**分开计数**：在跑项只受 `max_running` 约束。
+        // 未投出的完成项到上限 ⇒ 淘汰最旧的一条（删文件）；与在跑项分开计数。
         while Self::pending_completions(&inner) >= self.limits.max_entries {
             if !Self::evict_oldest_completed(&mut inner) {
                 return Err(BgError::TableFull {
@@ -645,10 +505,7 @@ impl BackgroundTasks {
             source,
         })?;
 
-        // 启动命令时把**写盘兜底**交给内核（`ulimit -f`）——
-        // 它是**粗闸门**：只兜住「进程往任何文件无限灌数据」这种失控写盘，
-        // 不表达输出上限（输出上限由 `enforce_output_cap` 的 stat 闸门精确执行）。
-        // 限额与用户命令都经**位置参数**传入 ⇒ 不拼进脚本体 ⇒ 引号不被二次解析。
+        // 写盘兜底交给内核（`ulimit -f`，只管失控灌盘，不表达输出上限）；限额与命令都经位置参数传入，不拼进脚本体。
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
             .arg(FILE_LIMIT_SCRIPT)
@@ -696,17 +553,11 @@ impl BackgroundTasks {
         Ok(handle)
     }
 
-    /// 状态快照（顺带执行输出上限闸门 + 回收已退出的子进程）。
-    ///
-    /// 输出上限闸门在这里执行（不只在 `sweep` 里）⇒ 每次查状态都是一次闸门检查
-    /// ⇒ 「查状态」这条路径上的超限命令会被立刻杀掉，不靠后台清扫任务的节奏。
-    ///
-    /// `session` 不匹配 ⇒ 返回 `None`（对模型表现为「未知句柄」）。
+    /// 状态快照，顺带执行输出上限闸门并回收已退出的子进程；`session` 不匹配 ⇒ `None`（对模型表现为「未知句柄」）。
     pub fn snapshot(&self, handle: BgHandle, session: &str) -> Option<BgSnapshot> {
         let (snapshot, to_kill) = {
             let mut inner = self.lock();
-            // 闸门**先标记后收**：顺序不可颠倒（收尸 ⇒ pid 可被复用 ⇒ `kill -9 -<pid>`
-            // 会打到无关的进程组）。
+            // 闸门先标记后收尸：顺序不可颠倒（收尸后 pid 可被复用 ⇒ 会打到无关的进程组）。
             let mut to_kill = self.enforce_output_cap(&mut inner);
             to_kill.extend(self.reap(&mut inner));
             let snapshot = inner
@@ -734,34 +585,18 @@ impl BackgroundTasks {
         snapshot
     }
 
-    /// 清扫：回收子进程 / 标记超限项 / 认领并投递完成项 / 淘汰超额完成项。
-    ///
-    /// **三段式（P0-1）**：
-    ///
-    /// | 段 | 锁 | 做什么 |
-    /// |---|---|---|
-    /// | 1 | 持锁 | tick 修复、收尸（`try_wait`）、标记输出超限、认领候选（`Pending → InFlight`）、收集待杀 pid |
-    /// | 2 | **无锁** | `kill_group`（fork/exec/join）、渲染正文（读输出文件）、`push` 入边界源 |
-    /// | 3 | 持锁 | 落 `Delivered` / 回 `Pending`，并淘汰超额完成项 |
-    ///
-    /// **不变量：段 1 / 段 3 绝不 fork / exec / 读输出文件（`try_wait` 与 `stat` 除外）。**
-    /// 违反它的代价不是「清扫变慢」，而是**所有工具调用一起卡** —— 同一把锁是
-    /// `start` / `snapshot` / `take_completions` 的必经之路。
+    /// 清扫三段式：锁内推进状态并认领候选、锁外杀进程与渲染正文、再锁内落状态；锁内绝不 fork/exec/读输出文件，否则所有工具调用一起卡。
     pub fn sweep(&self) {
         // ── 段 1（持锁）：状态推进 + 认领，**不做 IO、不 fork** ──
         let (to_kill, claimed, newly_terminal) = {
             let mut inner = self.lock();
             Self::repair_inflight(&mut inner);
-            // 输出上限闸门**先标记后收尸**，顺序不可颠倒
-            // （收尸 ⇒ pid 可被复用 ⇒ `kill -9 -<pid>` 会打到无关的进程组）。
-            // 段 1 内所有状态写入都在同一把锁里 ⇒ 在跑数的减少量恰好是「本次推进
-            // 到终态的条目数」：认领不改 `state`，淘汰只删已在终态的条目。
+            // 输出上限闸门先标记后收尸（顺序不可颠倒）；段 1 内状态写入都在同一把锁里。
             let running = Self::running_count(&inner);
             let mut to_kill = self.enforce_output_cap(&mut inner);
             to_kill.extend(self.reap(&mut inner));
             let newly_terminal = running - Self::running_count(&inner);
-            // 认领候选 —— **任何会话**的（清扫是进程级的）：
-            // 未绑定落点 / 不属当前会话的结果会停回 `Pending` 等下一回合补投。
+            // 认领任何会话的候选（清扫是进程级的）；未绑落点或不属当前会话的会停回 `Pending` 等下回合补投。
             let claimed = Self::claim_completions(&mut inner, None);
             (to_kill, claimed, newly_terminal)
         };
@@ -780,15 +615,9 @@ impl BackgroundTasks {
             }
         }
 
-        // 唤醒在**锁外**：`notify` 会调外部代码（唤醒等待者），不应持锁。
-        // 只在「本次有新完成」时播报 ⇒ 空闲态不会每 tick 醒一次（忙转）。
-        // 时段 3 之后：该投的已投出（`Delivered`）⇒ 消费端复核 `has_pending` 看到的
-        // 正是「真的还没投出」的那些。
+        // 唤醒在锁外（会调外部代码），且只在本次有新完成时播报，免得空闲态忙转。
         if newly_terminal > 0 {
-            // `notify_one`（存 permit）而不是 `notify_waiters`：消费端大部分时间不挂在
-            // `notified()` 上（回合进行中 / 正在处理别的请求），而 `notify_waiters`
-            // **不存 permit** ⇒ 完成项正好落在那段间隙里，唤醒就落空，那行提示要等到
-            // 下一次（可能不来的）完成或用户输入。代价是一次可被复核吸收的假醒。
+            // 用 `notify_one`（存 permit）而非 `notify_waiters`：消费端多数时间没挂在 `notified()` 上，后者不存 permit 会让唤醒落空。
             self.wake.notify_one();
         }
     }
@@ -802,21 +631,13 @@ impl BackgroundTasks {
             .count()
     }
 
-    /// 取「已终态且 `Pending`」的完成项（**当前回合**）—— 内部置 `InFlight`。
-    ///
-    /// 回合开头的补投入口：调用方渲染 + `push` 后调 `finish_delivery`；
-    /// 投不出去则调 [`Self::requeue`] 退回 `Pending`（下回合重试）。
-    ///
-    /// 条目取出后仍留在表里（`InFlight`）⇒ 同一 tick 内不会被重复取出。
+    /// 取本回合已终态且 `Pending` 的完成项并置 `InFlight`；调用方渲染 + `push` 后调 `finish_delivery`，投不出去则 `requeue`。
     pub fn take_completions(&self, session: &str) -> Vec<BgCompletion> {
         let mut inner = self.lock();
         Self::claim_completions(&mut inner, Some(session))
     }
 
-    /// 落投递结果：成功 ⇒ `Delivered`（此后不再尝试）；失败 ⇒ 回 `Pending`。
-    ///
-    /// 只对仍处于 `InFlight` 的条目生效 —— 期间被 abort / `/new` 改成 `Delivered`
-    /// 或已被淘汰的条目，不得因迟到的一次调用又回到可投递状态。
+    /// 落投递结果（成功 ⇒ `Delivered`，失败 ⇒ 回 `Pending`），只对仍处 `InFlight` 的条目生效。
     pub fn finish_delivery(&self, handle: BgHandle, delivered: bool) {
         let mut inner = self.lock();
         let Some(entry) = inner
@@ -842,20 +663,7 @@ impl BackgroundTasks {
         self.finish_delivery(handle, false);
     }
 
-    /// 超时过继：登记一只**已经启动**的子进程，由同一 sweeper 检测退出并投递结果。
-    ///
-    /// `child` 必须来自 `tokio::process::Command`（`kill_on_drop(true)` ⇒ 被丢弃时
-    /// 内核仍会杀掉它）。这里只拿它当 `Child` 用：`try_wait` 能检测退出并收尸，
-    /// 不依赖 tokio 的 reaper。
-    /// 登记成功后它与 `start` 启动的条目**完全同构** —— 同样受 `max_running`
-    /// 名额约束、同样受寿命上限与输出上限约束、同样在完成时投递结果。
-    ///
-    /// **登记必定成功**（不因名额 / 路径问题拒绝）：过继的进程**已经在跑**，
-    /// 拒绝登记只会让它成为没人管的孤儿 —— 连调用方的清理点都碰不到它。
-    /// 代价是「在跑数量」可能短暂超过 `max_running`（最多被后一条启动的报错拒绝）。
-    ///
-    /// 输出文件在**第一次补录时**才建 —— 过继的进程写的是它自己的管道（由 `bash` 排空），
-    /// 调用方用 [`Self::append_output`] 把管道里已读到的那段补进来。
+    /// 超时过继：登记一只已启动的 `tokio::process::Child`，与 `start` 的条目同构（同受名额/寿命/输出上限约束）；登记必定成功 —— 拒绝只会留下没人管的孤儿。
     pub fn adopt(&self, child: Child, session: &str, command: String, cwd: PathBuf) -> BgHandle {
         // 登记前先把上一轮的到期 / 超限条目处理掉 —— 这一步要 fork，故在锁外。
         self.mark_and_kill_expired();
@@ -887,13 +695,7 @@ impl BackgroundTasks {
         handle
     }
 
-    /// 过继一个**已在跑**的进程 —— 只登记 `pid`，不持有 `Child`。
-    ///
-    /// `bash` 超时转后台走这条：tokio 的 `Child` 无法转成 `std::process::Child`
-    /// （`tokio 1.53` 只提供 `Command::into_std`），故收尸由调用方的 watcher 负责，
-    /// 完成后调 [`Self::mark_finished`] 推终态。
-    ///
-    /// **登记必定成功**：进程已经在跑，拒绝登记只会让它成为没人管的孤儿。
+    /// 过继一个已在跑的进程，只登记 `pid` 不持有 `Child`（tokio 的 `Child` 转不了 `std`）⇒ 收尸由调用方 watcher 负责，完成后调 `mark_finished`。
     pub fn adopt_pid(&self, pid: u32, session: &str, command: String, cwd: PathBuf) -> BgHandle {
         self.mark_and_kill_expired();
         let session_dir = self.root.join(session);
@@ -923,10 +725,7 @@ impl BackgroundTasks {
         handle
     }
 
-    /// 把一条仍在跑的条目推入**终态** —— 供过继侧的 watcher 调。
-    ///
-    /// 与 `sweep` 的 `reap` 互补：那条路径靠 `try_wait` 观察，这条靠 watcher 主动告知。
-    /// 已终态的条目不重复改写（可能已被 `Killed`）。
+    /// 把一条仍在跑的条目推入终态，供过继侧 watcher 调；已终态的条目不重复改写。
     pub fn mark_finished(&self, handle: BgHandle, exit_code: Option<i32>) {
         let advanced = {
             let mut inner = self.lock();
@@ -938,9 +737,7 @@ impl BackgroundTasks {
                 _ => false,
             }
         };
-        // 这条路径同样是一次「新完成」（只是由 watcher 告知，不靠 `sweep` 的收尸）
-        // ⇒ 同样要播报，否则过继的条目在空闲态永远等不到告知。
-        // 唤醒在**锁外**（见 [`Self::sweep`]）。
+        // 这也是一次「新完成」⇒ 同样要播报，否则过继的条目在空闲态永远等不到告知；唤醒在锁外。
         if advanced {
             self.wake.notify_one();
         }
@@ -956,13 +753,7 @@ impl BackgroundTasks {
             .map(|e| e.output_path.clone())
     }
 
-    /// 输出正文落盘：把一段文本**追加**进 `handle` 的输出文件。
-    ///
-    /// [`Self::adopt`] 过继的进程写的是它自己的管道，注册表里没有那条管道 ——
-    /// 调用方用这个口子把「已经读到的那段」补进输出文件，投递时才能读到完整行。
-    ///
-    /// 返回 `false` = 句柄不存在（已被淘汰 / 从未登记）。
-    /// **不在锁内写文件**：写入可能慢（磁盘），走同一把锁会拖慢所有工具调用。
+    /// 把一段文本追加进句柄的输出文件（`adopt` 的进程写的是它自己的管道）；返回 `false` = 句柄不存在，且不在锁内写文件。
     pub fn append_output(&self, handle: BgHandle, text: &str) -> bool {
         use std::io::Write;
 
@@ -973,18 +764,14 @@ impl BackgroundTasks {
                 None => return false,
             }
         };
-        // 文件打不开（已被淘汰删掉）也就不必追加 —— 但不报错：追加是尽力而为。
-        // `create` 是必要的：过继的条目在登记时还没有输出文件（它的输出走自己的管道）。
+        // 文件打不开（已被淘汰删掉）就不追加也不报错；`create` 是必要的，过继条目登记时还没有输出文件。
         if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
             let _ = file.write_all(text.as_bytes());
         }
         true
     }
 
-    /// 杀掉一个后台命令的**整个进程组**（**按会话过滤**）。
-    ///
-    /// 返回 `false` = 句柄不存在或不属于该会话（对模型表现为「未知句柄」）。
-    /// **先杀后收**：先杀进程组，再收尸（告诫见 [`crate::proc_group::kill_group`]）。
+    /// 杀掉某个后台命令的整个进程组（按会话过滤）；返回 `false` = 句柄不存在或不属于该会话；先杀后收。
     pub fn kill(&self, handle: BgHandle, session: &str) -> bool {
         let mut inner = self.lock();
         let Some(entry) = inner
@@ -998,9 +785,7 @@ impl BackgroundTasks {
         true
     }
 
-    /// 杀掉**某会话**的全部（abort / `/new` / `/resume` / 退出）。
-    ///
-    /// **按会话过滤**（不是全局清空）⇒ 漏掉的清理点不会波及别的会话。
+    /// 杀掉某会话的全部（abort / `/new` / `/resume` / 退出）；按会话过滤而非全局清空。
     pub fn kill_all(&self, session: &str) {
         let mut inner = self.lock();
         for entry in inner
@@ -1012,19 +797,7 @@ impl BackgroundTasks {
         }
     }
 
-    /// 删除某会话的落盘目录（`<root>/<session>/`）—— 整体删除。
-    ///
-    /// `/new` 时旧会话整体作废 ⇒ 它的输出目录一并删掉（否则磁盘上留着一整个会话的
-    /// 产物，而那些进程已经被杀掉，文件永远不会再被写）。
-    ///
-    /// # 路径穿越防护
-    ///
-    /// 只允许删 `<root>` 的**直接子目录**：
-    ///
-    /// - 会话 id 为空、`.`、`..` 或含 `/`、`\` ⇒ **一律拒绝**（`InvalidInput`）；
-    /// - 拼出的路径的父目录必须**就是** `<root>`（二次核对，不依赖上一步的判断）。
-    ///
-    /// 目录不存在时返回 `Ok(())`（幂等）—— 清理点不该因「已经删过了」而报错。
+    /// 删除某会话的落盘目录（`/new` 时旧会话整体作废）；只允许删 `<root>` 的直接子目录（拒空/`.`/`..`/含分隔符，并二次核对父目录），不存在时幂等返回 `Ok`。
     pub fn remove_session_dir(&self, session: &str) -> std::io::Result<()> {
         if !is_safe_session(session) {
             return Err(std::io::Error::new(
@@ -1047,13 +820,7 @@ impl BackgroundTasks {
         }
     }
 
-    /// 执行一批已在锁内标记的待杀条目（**必须在锁外调**）。
-    ///
-    /// 先杀进程组，再收尸 —— 顺序不可反：收尸 ⇒ pid 可被复用 ⇒ `kill -9 -<pid>`
-    /// 会打到无关的进程组。锁内已把 `Child` 从条目里取走 ⇒ 这段时间没有别的线程
-    /// 能收这个尸，这条不变量才站得住。
-    ///
-    /// 没退出的子进程交回注册表（**这一处重取锁是收尸，不是 fork**）。
+    /// 执行一批已在锁内标记的待杀条目（必须在锁外调）：先杀进程组再收尸，锁内已把 `Child` 取走 ⇒ 这段时间没有别的线程能收尸。
     fn kill_outside(&self, doomed: Vec<Doomed>) {
         let leftovers: Vec<(BgHandle, Child)> =
             doomed.into_iter().filter_map(Doomed::kill).collect();
@@ -1073,10 +840,7 @@ impl BackgroundTasks {
         }
     }
 
-    /// 「到期 / 输出超限 ⇒ 标记 + 锁外杀」的独立一遍 —— 供 `start` / `adopt` 在取锁前调。
-    ///
-    /// 独立成一遍是为了让登记路径的锁内**只做登记**：锁内 fork 会把一条过期命令的
-    /// 代价摊到所有走同一把锁的调用上。
+    /// 「到期 / 输出超限 ⇒ 标记 + 锁外杀」的独立一遍，供 `start` / `adopt` 在取锁前调 ⇒ 登记路径的锁内只做登记。
     fn mark_and_kill_expired(&self) {
         let doomed = {
             let mut inner = self.lock();
@@ -1086,10 +850,7 @@ impl BackgroundTasks {
         };
         self.kill_outside(doomed);
     }
-    /// 取候选并认领：已终态 + `Pending` ⇒ 置 `InFlight`。
-    ///
-    /// `session` 为 `None` 取所有会话（清扫是进程级的），`Some` 只取该会话（补投）。
-    /// **不取 `InFlight`**：重复认领会把一个结果投两次。
+    /// 取候选并认领（已终态 + `Pending` ⇒ `InFlight`）；`session = None` 取所有会话，绝不取 `InFlight`（否则一个结果投两次）。
     fn claim_completions(inner: &mut Inner, session: Option<&str>) -> Vec<BgCompletion> {
         let now = Instant::now();
         let mut claimed = Vec::new();
@@ -1114,11 +875,7 @@ impl BackgroundTasks {
         claimed
     }
 
-    /// tick 修复：`InFlight` 超时 ⇒ 回 `Pending` 重投。
-    ///
-    /// 投递是同步短操作（读 ≤ 50 KiB + 一次 `push`）⇒ 超过 2 个 tick 仍未落状态，
-    /// 只能是一次被中断的投递（回合切换 / panic）。这里选**宁可重复，绝不丢失**：
-    /// 丢失对模型不可见（它以为命令还没结束），重复至少看得见。
+    /// tick 修复：`InFlight` 超时 ⇒ 回 `Pending` 重投（宁可重复，绝不丢失 —— 丢失对模型不可见）。
     fn repair_inflight(inner: &mut Inner) {
         let deadline = SWEEP_TICK * INFLIGHT_TICKS;
         let now = Instant::now();
@@ -1136,10 +893,7 @@ impl BackgroundTasks {
         }
     }
 
-    /// 渲染 + 投递一批已认领的完成项，并**逐条**落状态。
-    ///
-    /// 无渲染回调 / 无落点 ⇒ 回 `Pending`（下回合补投）：绝不投空正文，也绝不
-    /// 把条目留在 `InFlight` 卡死。
+    /// 渲染 + 投递一批已认领的完成项并逐条落状态；无渲染回调或无落点 ⇒ 回 `Pending`，绝不投空正文、也不留在 `InFlight` 卡死。
     fn deliver(&self, claimed: Vec<BgCompletion>) {
         for candidate in claimed {
             let delivered = match (self.renderer(), self.sink()) {
@@ -1182,13 +936,7 @@ impl BackgroundTasks {
         }
     }
 
-    /// 输出上限闸门（**精确闸门**）：输出文件到上限 ⇒ 标记 `Killed` 并**交出 `Child`**，
-    /// 由调用方在**锁外**杀进程组。
-    ///
-    /// 精确表达「输出文件不得超过 `max_output_bytes`」的**只有这一处** ——
-    /// 内核侧的 `ulimit -f` 是**粗闸门**（进程级、被子孙继承）⇒ 拦不住
-    /// 「输出文件超限但命令没在写别的大文件」这一形态。
-    /// 已经退出的子进程不再杀（免得把正常结束误报成「被 harness 杀掉」）。
+    /// 输出上限闸门（精确闸门）：输出文件到上限 ⇒ 标记 `Killed` 并在锁外交出 `Child` 去杀；已退出的子进程不再杀。
     fn enforce_output_cap(&self, inner: &mut Inner) -> Vec<Doomed> {
         if self.limits.max_output_bytes == 0 {
             return Vec::new();
@@ -1217,10 +965,7 @@ impl BackgroundTasks {
         doomed
     }
 
-    /// 把子进程状态推进到终态：到寿命上限 ⇒ 标记 `Killed` 并**交出 `Child`**（锁外杀）；
-    /// 已退出的 ⇒ 收尸并落 `Exited`。
-    ///
-    /// **先杀后收**的顺序不可反：反了可能打到已被复用的 pid。
+    /// 推进子进程状态到终态：到寿命上限 ⇒ `Killed`（锁外杀），已退出 ⇒ 收尸落 `Exited`；先杀后收的顺序不可反。
     fn reap(&self, inner: &mut Inner) -> Vec<Doomed> {
         let mut doomed = Vec::new();
         for entry in inner.entries.iter_mut() {
@@ -1242,8 +987,7 @@ impl BackgroundTasks {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     if entry.state == BgState::Running {
-                        // 信号号只在「自己跑完 / 自己被信号打死」时才有意义 ——
-                        // 被 harness 杀的条目归因是 harness，不看信号。
+                        // 信号号只在「自己跑完 / 被信号打死」时有意义；被 harness 杀的归因是 harness。
                         entry.signal = exit_signal(&status);
                         entry.state = match status.code() {
                             Some(code) => BgState::Exited(Some(code)),
@@ -1259,9 +1003,7 @@ impl BackgroundTasks {
         doomed
     }
 
-    /// 未投出完成项的数量 —— `Pending` 与 `InFlight` 都算（它们都占着结果）。
-    ///
-    /// `Delivered` 不算：投出去的条目只等淘汰，不该拿来跟「等着结果的新命令」抢名额。
+    /// 未投出完成项的数量（`Pending` + `InFlight`）；`Delivered` 不算，否则会跟新命令抢名额。
     fn pending_completions(inner: &Inner) -> usize {
         inner
             .entries
@@ -1272,12 +1014,7 @@ impl BackgroundTasks {
             .count()
     }
 
-    /// 淘汰**最旧的已完成**条目（按启动顺序）并删除其落盘文件。
-    ///
-    /// 只淘汰 `Pending` / `Delivered` 的完成项 —— `InFlight` 正在锁外投递，
-    /// 此时把它删掉会让那次投递把正文写进一个已被清空的名字。
-    ///
-    /// 返回 `false` = 没有可淘汰的条目（都在跑，或都在投递中）。
+    /// 淘汰最旧的已完成条目（按启动顺序）并删其落盘文件；只淘汰 `Pending`/`Delivered`（`InFlight` 正在锁外投递）。
     fn evict_oldest_completed(inner: &mut Inner) -> bool {
         let Some(index) = inner.entries.iter().position(|entry| {
             entry.state != BgState::Running && entry.delivery != Delivery::InFlight
@@ -1293,8 +1030,7 @@ impl BackgroundTasks {
         true
     }
 
-    /// 取锁 —— 锁中毒时取回内部值继续：中毒只说明某次调用 panic 过，
-    /// 不改变条目数据本身的结构。
+    /// 取锁 —— 锁中毒时取回内部值继续：中毒只说明某次调用 panic 过，数据本身没坏。
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
             .lock()
@@ -1302,13 +1038,7 @@ impl BackgroundTasks {
     }
 }
 
-/// panic / unwind 兜底：杀掉**全部**后台进程组。
-///
-/// 只能用**同步** kill（`Drop` 里不能 await）⇒ 复用
-/// [`crate::proc_group::kill_group`] 的同步内核。
-///
-/// 进程退出路径（`std::process::exit`）**不跑析构** ⇒ 那条路径由 app 层的
-/// 显式清理点负责（见设计 §4.5 的六个清理点）。
+/// panic/unwind 兜底：用同步内核杀掉全部后台进程组（`Drop` 里不能 await）；`std::process::exit` 不跑析构，那条路径由 app 层清理点负责。
 impl Drop for BackgroundTasks {
     fn drop(&mut self) {
         let mut inner = self.lock();
@@ -1369,10 +1099,7 @@ mod tests {
         }
     }
 
-    /// **内核粗闸门不得误杀正常构建**：本仓带调试符号的测试二进制实测 65–134 MiB，
-    /// 故阈值必须**显著高于**它，且不随输出上限（默认 2 MiB）联动。
-    ///
-    /// 变异：把 `KERNEL_WRITE_BACKSTOP_BYTES` 改回 `64 * 1024 * 1024` ⇒ 首条断言红。
+    /// 内核粗闸门不得误杀正常构建（本仓带符号测试二进制实测 65–134 MiB），故阈值须显著更高且不随输出上限联动。
     #[test]
     fn kernel_backstop_leaves_room_for_debug_builds() {
         // 实测最大产物 134 MiB；8 GiB 留给它 60× 余量。
@@ -1406,10 +1133,7 @@ mod tests {
         );
     }
 
-    /// 等一条目离开 `Running`（最多 6s）—— 子进程退出有竞态，不能假设立即可见。
-    ///
-    /// 并行测试负载下子进程调度延迟可达数秒，2s 上限不足；放宽只是等真实进程退出，
-    /// 真卡死仍会 panic，不会掩盖逻辑错误。
+    /// 等一条目离开 `Running`（最多 6s）：并行测试下子进程调度延迟可达数秒，放宽只是等真实退出，真卡死仍 panic。
     fn wait_done(tasks: &BackgroundTasks, handle: BgHandle, session: &str) -> BgState {
         for _ in 0..600 {
             tasks.sweep();
@@ -1423,9 +1147,7 @@ mod tests {
         panic!("等待条目 {:?} 结束超时", handle);
     }
 
-    /// 句柄号**单调递增、永不复用**：连开两条 ⇒ `bg1` / `bg2`；淘汰后下一条是 `bg3`。
-    ///
-    /// 变异：把句柄号落账改成固定值 ⇒ 第三条断言变红。
+    /// 句柄号单调递增、永不复用：连开两条得 `bg1`/`bg2`，淘汰后下一条是 `bg3`。
     #[test]
     fn handles_are_monotonic_and_never_reused() {
         let dir = test_dir("bg_handles");
@@ -1452,9 +1174,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// **会话核对**：用会话 A 的句柄去问会话 B ⇒ 未知句柄。
-    ///
-    /// 变异：查询时去掉会话条件 ⇒ 第二条断言变红。
+    /// 会话核对：用会话 A 的句柄问会话 B ⇒ 未知句柄。
     #[test]
     fn snapshot_rejects_a_mismatched_session() {
         let dir = test_dir("bg_session");
@@ -1471,9 +1191,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// **启动失败不产生条目**：命令的工作目录不存在 ⇒ `start` 返回 `Err`，条目数不变。
-    ///
-    /// 变异：失败分支留下条目 ⇒ 第三条断言变红。
+    /// 启动失败不产生条目：工作目录不存在 ⇒ `start` 返回 `Err` 且条目数不变。
     #[test]
     fn a_failed_start_leaves_no_entry() {
         let dir = test_dir("bg_failed_start");
@@ -1517,9 +1235,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 条目数到 `max_entries`（**未投出的完成项**）时淘汰**最旧的一条**；在跑的条目不参与计数。
-    ///
-    /// 变异：把在跑项也计入名额（回到「共用一个 max_entries」）⇒ 第一条断言变红。
+    /// 条目数到 `max_entries`（只算未投出的完成项）时淘汰最旧的一条；在跑项不参与计数。
     #[test]
     fn a_full_table_evicts_the_oldest_completed_entry() {
         let dir = test_dir("bg_evict");
@@ -1554,9 +1270,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 完成时**恰好一条** `Deferred`；连续多次 `sweep` 不重发。
-    ///
-    /// 变异：去掉 `Delivery` 判断（每 tick 重新取候选）⇒ 「只投一条」断言变红。
+    /// 完成时恰好一条 `Deferred`，连续多次 `sweep` 不重发。
     #[test]
     fn a_completion_is_delivered_exactly_once() {
         let dir = test_dir("bg_deliver_once");
@@ -1594,9 +1308,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 未绑落点 ⇒ 结果留表；绑定后补投**只补一次**。
-    ///
-    /// 变异：不写 `Delivery::Delivered`（补投后仍是 `Pending`）⇒ 第二次补投又多一条。
+    /// 未绑落点时结果留表；绑定后补投只补一次。
     #[test]
     fn an_unbound_completion_waits_for_the_next_turn() {
         let dir = test_dir("bg_unbound");
@@ -1629,9 +1341,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// `take_completions` 只取本会话、只取 `Pending`，且取出后同一 tick 不再取。
-    ///
-    /// 变异：`claim_completions` 不看 `delivery` ⇒ 第二次取又拿到同一条。
+    /// `take_completions` 只取本会话、只取 `Pending`，取出后同一 tick 不再取。
     #[test]
     fn take_completions_claims_once_and_filters_by_session() {
         let dir = test_dir("bg_take_completions");
@@ -1662,18 +1372,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// **渲染在锁外完成** —— `sweep` 三段式的段 2（设计 §2.4 不变量 1）。
-    ///
-    /// 判据不是计时，而是**可重入性**：`std::sync::Mutex` 不可重入 ⇒ 若清扫在**持锁**
-    /// 期间调渲染回调，回调里再取注册表（`entry_count`）就会死锁。故这里让探针
-    /// 渲染器**故意取一次注册表锁**，并把 `sweep` 放进独立线程限时 join ⇒
-    /// 那个变异表现为**确定性超时**（而不是整个测试挂死、无定位信息）。
-    ///
-    /// 变异：把 `deliver` 挪进段 1（持锁渲染）⇒ 探针取锁时互相等 ⇒ 超时变红。
-    ///
-    /// **已知缺口**：「锁内不读**输出文件**」这条无法在本模块黑盒验证 ——
-    /// 读取只在渲染回调里发生（`bg_output`），而回调是 `fn` 指针、不可测；
-    /// 设计 §7 要求的 `#[cfg(test)]` 计数器未实现（不属本次测试改动范围）。
+    /// 判据是可重入性而非计时：`Mutex` 不可重入，持锁渲染时探针再取注册表锁会死锁（独立线程限时 join ⇒ 确定性超时）；「锁内不读输出文件」本模块黑盒验不到。
     #[test]
     fn the_renderer_runs_outside_the_registry_lock() {
         let dir = test_dir("bg_lock_render");
@@ -1688,8 +1387,7 @@ mod tests {
         let handle = tasks
             .start("s", "true", &std::env::temp_dir(), None)
             .unwrap();
-        // 用 `snapshot` 收尸（**不认领**完成项）⇒ 条目落到「Exited + Pending」，
-        // 等即将进行的那一次清扫去投递。不能走 `wait_done`（它自己会 sweep 并已投完）。
+        // 用 `snapshot` 收尸（不认领完成项）⇒ 条目落到 Exited + Pending，等下一次清扫投递。
         for _ in 0..200 {
             if tasks.snapshot(handle, "s").unwrap().state != BgState::Running {
                 break;
@@ -1729,9 +1427,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 探针渲染器能拿到的注册表 —— 只在本用例里被设上。
-    ///
-    /// `CompletionRenderer` 是 `fn` 指针（不能捕获环境）⇒ 只能经静态变量取注册表。
+    /// 探针渲染器能拿到的注册表（只在本用例里设上）：`CompletionRenderer` 是 `fn` 指针，不能捕获环境。
     static RENDERER_PROBE: Mutex<Option<Arc<BackgroundTasks>>> = Mutex::new(None);
 
     /// 探针渲染器每次被调用时，在注册表里读到的条目数。
@@ -1757,9 +1453,7 @@ mod tests {
         }
     }
 
-    /// `InFlight` 超 2 tick 未落状态 ⇒ 回归 `Pending` 重投（**宁可重复，绝不丢失**）。
-    ///
-    /// 变异：去掉 tick 修复 ⇒ 条目永久卡在 `InFlight`，第二次清扫取不到它。
+    /// `InFlight` 超 2 tick 未落状态 ⇒ 回 `Pending` 重投（宁可重复，绝不丢失）。
     #[test]
     fn an_interrupted_delivery_is_repaired_by_the_next_ticks() {
         let dir = test_dir("bg_inflight_repair");
@@ -1792,9 +1486,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 在跑项（上限 4）与未投出完成项（上限 8）**分开计数**，互不挤占。
-    ///
-    /// 变异：两者共用一个名额计数 ⇒ 「4 在跑 + 2 完成」时就报 `TooManyRunning` 或开始淘汰。
+    /// 在跑项（上限 4）与未投出完成项（上限 8）分开计数，互不挤占。
     #[test]
     fn running_and_pending_are_counted_separately() {
         let dir = test_dir("bg_separate_quota");
@@ -1830,10 +1522,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 投递中的条目（`InFlight`）不得被淘汰，也不得被投出去：abort 掉的条目不投。
-    ///
-    /// 变异①：`evict_oldest_completed` 不看 `InFlight` ⇒ 第一条断言变红。
-    /// 变异②：`kill_entry` 不置 `Delivered` ⇒ 第二条断言变红。
+    /// 投递中的条目既不得被淘汰也不得被投出：abort 掉的条目不投。
     #[test]
     fn inflight_entries_are_neither_evicted_nor_killed_after_abort() {
         let dir = test_dir("bg_inflight_evict");
@@ -1870,10 +1559,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// `adopt` 的输出正文由调用方补录 —— 不建文件也不会丢（`append_output` 负责创建）。
-    ///
-    /// 变异：`append_output` 在锁内写文件（把 `path` 解析与写写在同一临界区）⇒
-    /// 本用例仍绿，但锁内 IO 不变量破 —— 那条靠 code review 守。
+    /// `adopt` 的输出正文由调用方补录（`append_output` 负责创建文件），且必须在锁外写。
     #[test]
     fn an_adopted_child_accepts_appended_output() {
         let dir = test_dir("bg_adopt_append");
@@ -1904,9 +1590,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 过期的条目必须被**真的杀掉** —— 「锁外杀」不是「不杀」。
-    ///
-    /// 变异：`kill_outside` 只丢 `Child` 不调 `kill_group` ⇒ 进程仍然活着，断言变红。
+    /// 过期的条目必须真的被杀掉 —— 「锁外杀」不是「不杀」。
     #[test]
     fn an_expired_entry_is_actually_killed_outside_the_lock() {
         let dir = test_dir("bg_timeout_kill");
@@ -1921,8 +1605,7 @@ mod tests {
         let snapshot = tasks.snapshot(handle, "s").unwrap();
         assert_eq!(snapshot.state, BgState::Killed, "到期条目应标 Killed");
 
-        // 杀进程组在锁外完成 ⇒ 稍等它真的死掉（`kill` 是异步的，且死后要先收尸
-        // —— 僵尸仍占 pid，`kill -0` 对它照样成功）。
+        // `kill` 是异步的，且死后要先收尸（僵尸仍占 pid，`kill -0` 对它照样成功）。
         let mut gone = false;
         for _ in 0..200 {
             tasks.sweep();
@@ -1949,10 +1632,7 @@ mod tests {
             .unwrap_or(false)
     }
 
-    /// `adopt` 登记的子进程与 `start` 启动的条目同构：被清扫收尸 ⇒ 可投递。
-    ///
-    /// 变异：`adopt` 不写 `delivery: Pending`（比如复用某个已 `Delivered` 的默认）
-    /// ⇒ 完成项取不出来。
+    /// `adopt` 登记的条目与 `start` 的条目同构：被清扫收尸后即可投递。
     #[test]
     fn an_adopted_child_is_reaped_and_deliverable() {
         let dir = test_dir("bg_adopt");
@@ -1987,9 +1667,7 @@ mod tests {
         assert_eq!(tasks.entry_count(), 0);
     }
 
-    /// `remove_session_dir` 删掉整个会话目录，且**拒绝路径穿越**。
-    ///
-    /// 变异：把 `is_safe_session` 的检查去掉 ⇒ 第二条断言变红。
+    /// `remove_session_dir` 删掉整个会话目录，且拒绝路径穿越。
     #[test]
     fn remove_session_dir_deletes_the_directory_and_rejects_traversal() {
         let dir = test_dir("bg_remove_dir");
@@ -2032,12 +1710,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// **`/new` 之后新会话收不到旧会话的完成项**（设计 §7）。
-    ///
-    /// `/new` 的语义是「旧会话整体作废」：旧会话已结束的条目不投给新会话，
-    /// 也没必要重复杀已死的进程。老条目只等淘汰 —— 它不挤占新会话的任何东西。
-    ///
-    /// 变异：取候选时去掉会话过滤 ⇒ 第二条断言变红（新会话收到别的会话的结果）。
+    /// `/new` 之后新会话收不到旧会话的完成项：老条目只等淘汰，不挤占新会话。
     #[test]
     fn after_new_session_the_old_completions_are_not_delivered() {
         let dir = test_dir("bg_new_session");
@@ -2073,13 +1746,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// `has_pending` 只认「已终态 **且** 未投递」；`notify` 只在**有新完成**时播报。
-    ///
-    /// 变异：把 `sweep` 里的 `if newly_terminal > 0` 去掉（每 tick 无条件播报）
-    /// ⇒ 空闲态将每 100ms 醒来一次 —— 本用例的「无新完成时不得返回」会变红。
-    ///
-    /// 变异：把 `has_pending` 的状态条件去掉（只按 `Pending` 算）⇒ 第三条断言变红
-    /// （还在跑的命令不得算「待投」）。
+    /// `has_pending` 只认「已终态且未投递」；`notify` 只在有新完成时播报，否则空闲态每 100ms 醒一次。
     #[tokio::test]
     async fn notify_only_on_new_completion() {
         let dir = test_dir("bg_notify");

@@ -1,6 +1,4 @@
-/// 消费者消失后的生命周期策略。
-///
-/// 第三种策略若出现，加变体即可（`#[non_exhaustive]` 已备）。
+/// 消费者消失后的生命周期策略（`#[non_exhaustive]`：加变体不算破坏性改动）。
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum LifecyclePolicy {

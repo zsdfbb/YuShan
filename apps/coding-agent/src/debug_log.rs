@@ -1,27 +1,4 @@
-//! `--debug` 结构化执行日志（`yushan.debug/1` JSONL）。
-//!
-//! 设计：`docs/arch/agent-observability/design.md` §4；决策见
-//! `docs/arch/agent-observability/adr-debug-log.md`。
-//!
-//! # 职责
-//!
-//! - 开关解析（`YUSHAN_DEBUG` 默认开启，`--debug` 兼容保留）；
-//! - 单行一条记录的 JSONL 信封（`schema`/`ev`/`t_ms`/`dt_ms`/`seq`/`run`/相关 id）；
-//! - **独立 OS 写线程 + 有界记录队列**：调用线程只序列化并 `try_send`，绝不碰
-//!   文件 IO；控制命令（`Switch` / `BeginRun` / `Stop`）走独立无界通道；
-//! - 工具参数摘要与脱敏（debug 是索引，不是内容副本）。
-//!
-//! # 硬约束
-//!
-//! 1. **时间戳先取**：`dt_ms` / `t_ms` / `seq` 在任何格式化之前取得；序列化与入队
-//!    的耗时只进 `hot_path_ns`，不污染 `dt_ms`。
-//! 2. **绝不阻塞生产者**：记录队列满即丢当前记录并 `dropped += 1`；控制命令
-//!    不经过有界队列（无界通道，绝不丢失）；只有 `flush` 在 2 秒预算内等
-//!    writer 收尾确认。
-//! 3. **每行一次 `write_all`**（`\n` 预先拼好）：进程被杀最多丢整行，不留半行 JSON。
-//! 4. **best-effort**：目录创建、打开、写入、flush 的任何 IO 错误都静默吞掉，
-//!    不 panic、不传播，也**不改变任何执行路径**。
-//! 5. 关闭 debug 时调用方持有 `None`，本模块不建线程、不建文件、不分配。
+//! `--debug` 结构化执行日志（`yushan.debug/1` JSONL）：时间戳先取（序列化与入队只进 `hot_path_ns`）、生产者绝不阻塞（记录队列满即丢并计 `dropped`，控制命令走无界通道）、每行一次 `write_all`、任何 IO 错误都静默吞且不改变执行路径，关闭时零线程零文件零分配。
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -53,8 +30,7 @@ pub(crate) const DEFAULT_FILE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// `flush` 的总预算：等 writer 排空记录、写 `run_end` 并收尾确认。
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
-/// writer 空闲时轮询控制通道的间隔：控制命令不携带记录负载，最长延迟即该
-/// 值；远小于 [`FLUSH_TIMEOUT`]。
+/// writer 空闲时轮询控制通道的间隔（控制命令不携带记录负载，最长延迟即该值）；远小于 [`FLUSH_TIMEOUT`]。
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// 连续 IO 错误达到该次数后停写（线程仍继续排空队列，保证 `flush` 能返回）。
 const MAX_CONSECUTIVE_WRITE_ERRORS: u32 = 8;
@@ -63,8 +39,7 @@ const HEAD_BUDGET_BYTES: usize = 512;
 /// `full` 档工具参数总预算。
 const FULL_BUDGET_BYTES: usize = 8 * 1024;
 
-/// 解析开关：未设置或空字符串默认开启；非空值为 `1/true/yes/on` 时开启，
-/// 其余非空值关闭。`--debug` 仅为命令行兼容保留，不再影响结果。
+/// 解析开关：未设置或空串默认开启；非空值 `1/true/yes/on` 开启、其余关闭（`--debug` 仅为命令行兼容保留，不再影响结果）。
 pub(crate) fn debug_enabled(_cli_flag: bool) -> bool {
     match std::env::var_os(DEBUG_ENV) {
         Some(value) if !value.is_empty() => {
@@ -75,11 +50,7 @@ pub(crate) fn debug_enabled(_cli_flag: bool) -> bool {
     }
 }
 
-/// 在已解析的日志目录中构造 debug 文件路径：
-/// `log_dir/debug-<session stem>.jsonl`。
-///
-/// 无 session 文件（会话尚未落盘）时用 `debug-<pid>-<unix_ms>.jsonl`；
-/// 本函数不读取环境变量。
+/// 在已解析的日志目录中构造 debug 文件路径（`log_dir/debug-<session stem>.jsonl`，无会话文件时用 `debug-<pid>-<unix_ms>.jsonl`）；本函数不读环境变量。
 pub(crate) fn debug_path_for(session_path: Option<&Path>, log_dir: &logging::LogDir) -> PathBuf {
     let name = session_path
         .and_then(Path::file_stem)
@@ -93,10 +64,7 @@ pub(crate) fn debug_path_for(session_path: Option<&Path>, log_dir: &logging::Log
 /// debug 文件默认保留期。
 const DEBUG_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// 正常启动时清理默认日志目录中的过期 debug 文件。
-///
-/// 清理独立于 [`open_enabled`]：即使 `YUSHAN_DEBUG=0` 关闭写入，正常启动仍会
-/// 调用本函数。覆盖目录属于调用方，只写不删。
+/// 正常启动时清理默认日志目录中的过期 debug 文件：**独立于** [`open_enabled`]（`YUSHAN_DEBUG=0` 也照清），而 Override 目录属于调用方、只写不删。
 pub(crate) fn sweep_default_logs(log_dir: Option<&logging::LogDir>) {
     sweep_default_logs_at(log_dir, SystemTime::now());
 }
@@ -111,9 +79,7 @@ fn sweep_default_logs_at(log_dir: Option<&logging::LogDir>, now: SystemTime) {
     sweep_debug_files(&log_dir.path, now);
 }
 
-/// 只删除目录中超过保留期、文件名匹配 `debug-*.jsonl` 的普通文件。
-///
-/// `DirEntry::file_type()` 不跟随符号链接；任何读取或删除失败都静默跳过。
+/// 只删超过保留期且文件名匹配 `debug-*.jsonl` 的普通文件（`file_type()` 不跟随符号链接，任何读写失败都静默跳过）。
 fn sweep_debug_files(dir: &Path, now: SystemTime) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -144,10 +110,7 @@ fn sweep_debug_files(dir: &Path, now: SystemTime) {
     }
 }
 
-/// 接线入口：关闭 debug 时**在解析路径与起线程之前**早退。
-///
-/// `None` 同时表示「开关关闭」与「路径不可得」—— 两种情况调用方都只需持有
-/// `None`，不解析路径、不建目录、不起线程。
+/// 接线入口：关闭 debug 时**在解析路径与起线程之前**早退；`None` 同时表示「开关关闭」与「路径不可得」。
 pub(crate) fn open_enabled(
     cli_flag: bool,
     session_path: Option<&Path>,
@@ -160,8 +123,7 @@ pub(crate) fn open_enabled(
     let path = debug_path_for(session_path, log_dir);
     let mut sink = DebugSink::open(path.clone(), DEFAULT_QUEUE_CAPACITY)?;
     sink.log_dir = Some(log_dir.clone());
-    // 跨进程 `--resume` 会追加同一个 session 的 debug 文件：`run` 必须接着已有
-    // 记录递增，否则文件里会出现两条 `run=0` 的 `run_start`，失去区分 run 的能力。
+    // 躺进程 `--resume` 会追加同一个 session 的 debug 文件，`run` 必须续号，否则会出现两条 `run=0`。
     let run = next_run(&path);
     if run > 0 {
         sink.begin_run(run, now_unix_ms());
@@ -217,9 +179,7 @@ impl ArgsMode {
     }
 }
 
-/// 一条待写记录的**内容部分**。信封字段（时间、序号、run、id）由
-/// [`DebugSink::record`] 统一补齐；`round` / `tool_call_id` 供调用方构造
-/// [`DebugIds`] 时复用。
+/// 一条待写记录的内容部分：信封字段（时间、序号、run、id）由 [`DebugSink::record`] 统一补齐。
 #[derive(Debug)]
 pub(crate) struct DebugRecord {
     pub ev: &'static str,
@@ -237,8 +197,7 @@ pub(crate) struct DebugIds<'a> {
     pub tool_call_id: Option<&'a str>,
 }
 
-/// 计数器。`seq` 由调用线程在取时间时分配，其余由 writer 线程或调用线程按
-/// 各自语义累计。
+/// 计数器：`seq` 由调用线程在取时间时分配，其余由 writer 线程或调用线程各自累计。
 #[derive(Default)]
 pub(crate) struct DebugStats {
     pub(crate) seq: AtomicU64,
@@ -250,8 +209,7 @@ pub(crate) struct DebugStats {
     pub(crate) hot_path_ns: AtomicU64,
 }
 
-/// 记录队列上的一条消息。`order` 是 sink 内单调序号：`order` 更小的控制命令
-/// 必须先于该行生效，`order` 更大的则不得影响该行。
+/// 记录队列上的一条消息：`order` 是 sink 内单调序号，`order` 更小的控制命令必须先于该行生效、更大的则不得影响该行。
 struct LineMessage {
     order: u64,
     line: String,
@@ -283,14 +241,7 @@ struct ControlMessage {
     command: Control,
 }
 
-/// 记录路径的共享上下文：`DebugSink` 与 [`DebugHandle`] 都必须能写记录。
-///
-/// `record` 与回合执行必须**并发**（有界信道若无并发消费者会死锁），但二者
-/// 不能同时持有 `&mut DebugSink`。故把「写一条记录」所需的字段抽成可克隆的
-/// 上下文：sink 持有它的原件，回合开始前克隆一个 [`DebugHandle`] 交给执行侧。
-///
-/// 因果序号 `next_order` 是 `Arc<AtomicU64>`：两个写者必须共用同一个计数器，
-/// 否则 writer 的 `order` 比较会错乱。
+/// 记录路径的共享上下文：`record` 与回合执行必须**并发**（有界信道无并发消费者会死锁）但不能同时持 `&mut DebugSink`，故抽出可克隆上下文，`next_order` 必须是 `Arc<AtomicU64>` 共用。
 #[derive(Clone)]
 struct RecordContext {
     tx: SyncSender<LineMessage>,
@@ -304,19 +255,13 @@ struct RecordContext {
     args_mode: ArgsMode,
 }
 
-/// 可克隆的记录句柄：只暴露 `record`，不持有 writer / 控制通道。
-///
-/// 生命周期约束：在 `begin_run` / `switch_file` **之后**创建；这两个操作
-/// 只在回合之间发生（CLI 在启动期，TUI 在请求处理中）。
+/// 可克隆的记录句柄：只暴露 `record`，不持有 writer / 控制通道；必须在 `begin_run` / `switch_file` 之后创建（二者只在回合间发生）。
 #[derive(Clone)]
 pub(crate) struct DebugHandle {
     ctx: RecordContext,
 }
 
-/// 退出时写入 `run_end` 的元数据（design §4.2）。
-///
-/// `stop_reason` 是**终局事件名**（`RunFinished` / `RunFailed`）；预算取消、
-/// 无输出等仍属 `RunFinished`，由 `exit_code` 区分。
+/// 退出时写入 `run_end` 的元数据：`stop_reason` 是**终局事件名**（`RunFinished` / `RunFailed`），预算取消与无输出仍属 `RunFinished`、由 `exit_code` 区分。
 pub(crate) struct RunEndMeta<'a> {
     pub stop_reason: &'a str,
     pub rounds: u32,
@@ -441,10 +386,7 @@ impl DebugSink {
         }
     }
 
-    /// 记录一条事件。
-    ///
-    /// 契约顺序：**先取时间与序号，再拼 JSON**。`hot_path_ns` 只累计序列化 +
-    /// 入队，用于自证扰动上界。
+    /// 记录一条事件：**先取时间与序号、再拼 JSON**（`hot_path_ns` 只累计序列化 + 入队）。
     pub(crate) fn record(
         &mut self,
         ev: &'static str,
@@ -462,11 +404,7 @@ impl DebugHandle {
     }
 }
 
-/// 适配器尝试读数的进程级路由器。
-///
-/// 模型 factory 在 debug 文件打开之前构造，而真实文件路径又取决于会话路径；
-/// 故模型只持有这个可克隆路由器，等 sink 就绪后由各入口 `attach` 当前会话的
-/// `DebugHandle`。debug 关闭时调用方不创建路由器，也不注入回调。
+/// 适配器尝试读数的进程级路由器：模型 factory 早于 debug 文件打开，故模型只持这个可克隆路由器，等 sink 就绪后由入口 `attach`；debug 关闭时不创建、也不注入回调。
 #[derive(Clone, Default)]
 pub(crate) struct ModelTraceRouter {
     target: Arc<RwLock<Option<TraceTarget>>>,
@@ -654,8 +592,7 @@ impl DebugSink {
         });
     }
 
-    /// `/resume` 后重置单调原点与 `run`：同一文件里的新 run 以新的
-    /// `run_start_unix_ms` 为基准。
+    /// `/resume` 后重置单调原点与 `run`：同一文件里的新 run 以新的 `run_start_unix_ms` 为基准。
     pub(crate) fn begin_run(&mut self, run: u64, run_start_unix_ms: u64) {
         self.ctx.run = run;
         self.ctx.run_start_unix_ms = run_start_unix_ms;
@@ -671,16 +608,7 @@ impl DebugSink {
         });
     }
 
-    /// 排空队列并写 `run_end`，最多等 [`FLUSH_TIMEOUT`]；超时放弃（best-effort）。
-    ///
-    /// **终止性、一次性**：本函数只用于退出路径。writer 写完 `run_end` 后线程
-    /// 退出、记录信道断开，此后本 sink 不再接受记录（`record` 命中 `Disconnected`
-    /// 时既不写也不计 `dropped`），重复调用也不再有意义。
-    ///
-    /// 若将来需要「运行中途落盘」，那是另一个接口，**不要复用本函数**。
-    ///
-    /// 测试与内部调用方用这个简化形态；生产退出路径用 [`Self::flush_run`]
-    /// 提供 `run_end` 的完整字段（rounds / exit_code / 累计 usage）。
+    /// 排空队列并写 `run_end`，最多等 [`FLUSH_TIMEOUT`]；**终止性、一次性、只用于退出路径** —— writer 退出后信道断开，此后记录既不写也不计 `dropped`。
     pub(crate) fn flush(&mut self, stop_reason: &str) {
         self.flush_run(RunEndMeta {
             stop_reason,
@@ -723,9 +651,7 @@ impl DebugSink {
         }
     }
 
-    /// 测试缝：注入自定义 writer（慢 writer / 小文件上限）。
-    ///
-    /// 生产路径不暴露；`Box<dyn Write>` 只在 writer 线程内使用。
+    /// 测试缝：注入自定义 writer（慢 writer / 小文件上限）；生产路径不暴露。
     #[cfg(test)]
     fn open_with_writer<W: Write + Send + 'static>(
         writer: W,
@@ -774,11 +700,7 @@ struct StopCommand {
     ack: SyncSender<()>,
 }
 
-/// 单写者循环：唯一的文件 IO 发生在这里。
-///
-/// 记录与控制走两条通道，靠每条消息的 `order` 恢复因果顺序：
-/// **写某条记录之前**先应用所有 `order` 更小的控制命令；`order` 更大的控制
-/// 命令留在 `pending_control`，等后续记录越过它再生效。
+/// 单写者循环：唯一的文件 IO 发生在这里；记录与控制走两条通道，靠每条消息的 `order` 恢复因果顺序（写某条记录前先应用所有 `order` 更小的控制命令）。
 fn writer_loop(
     writer: Box<dyn Write + Send>,
     data_rx: Receiver<LineMessage>,
@@ -814,8 +736,7 @@ fn writer_loop(
             Err(RecvTimeoutError::Timeout) => {
                 state.pull_control(&control_rx);
                 if state.has_stop_pending() {
-                    // `flush` 已发出：不再有新记录。先把 `Stop` 之前入队的
-                    // 记录按各自 `order` 写完，再收尾。
+                    // `flush` 已发出：不再有新记录，先把 `Stop` 之前入队的按各自 `order` 写完再收尾。
                     while let Ok(message) = data_rx.try_recv() {
                         state.pull_control(&control_rx);
                         if let Some(stop) = state.apply_control_before(Some(message.order)) {
@@ -855,8 +776,7 @@ impl WriterState {
             .any(|message| matches!(message.command, Control::Stop { .. }))
     }
 
-    /// 应用 `pending_control` 队首中 `order < limit` 的命令；`limit = None`
-    /// 表示全部应用。返回遇到的 `Stop`（若应用到了它）。
+    /// 应用 `pending_control` 队首中 `order < limit` 的命令（`limit = None` 为全部），返回遇到的 `Stop`。
     fn apply_control_before(&mut self, limit: Option<u64>) -> Option<StopCommand> {
         loop {
             let order = self.pending_control.front()?.order;
@@ -1046,9 +966,7 @@ fn run_end_line(stats: &DebugStats, stop: &StopCommand) -> String {
     line
 }
 
-// ---------------------------------------------------------------------------
 // 工具参数摘要与脱敏
-// ---------------------------------------------------------------------------
 
 /// 工具参数摘要。`arguments` 是**安全投影**；完整内容以 session JSONL 为准。
 #[derive(Debug)]
@@ -1058,13 +976,7 @@ pub(crate) struct ToolArgsSummary {
     pub truncated: bool,
     pub keys: Vec<String>,
     pub redacted_keys: Vec<String>,
-    /// **命令串指纹**（`fnv1a64`）：只对命令类工具给，其余工具为 `None`。
-    ///
-    /// 它是「同一回合内同一条命令串出现 >1 次」的唯一落点：参数投影里的命令串
-    /// 是**有界截断**的（`head` 档为「头 160 B + 尾 64 B」），两条不同的长命令会被
-    /// 投影成同一串 ⇒ 拿投影聚合会误报「重复」。
-    ///
-    /// 只落指纹、不落正文 ⇒ 不泄密、不增体积。
+    /// **命令串指纹**（`fnv1a64`）：只对命令类工具给。它是「同一回合内同一条命令串出现 >1 次」的唯一落点 —— 参数投影有界截断（`head` 档头 160 B + 尾 64 B），拿投影聚合会误报「重复」。
     pub command_fp: Option<u64>,
 }
 
@@ -1078,12 +990,7 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// 命令类工具名：其参数里含**决定外部进程产出**的输入串。
-///
-/// 判定按工具名而非参数形状 —— 只有命令类工具才落指纹，其余工具一律 `None`。
-/// `ocr` 也在此列：它 spawn 外部引擎（`tesseract` / Vision）、外部进程的输出决定结果内容，
-/// 与 `bash` 同类；区别是它**没有 `command` 键**，指纹对象是输入三元组（见
-/// [`command_fingerprint`]）。
+/// 命令类工具名：其参数里含决定外部进程产出的输入串；`ocr` 也在此列（spawn 外部引擎、输出决定结果内容），但它没有 `command` 键。
 fn is_command_tool(tool: &str) -> bool {
     matches!(
         tool.to_ascii_lowercase().as_str(),
@@ -1091,17 +998,7 @@ fn is_command_tool(tool: &str) -> bool {
     )
 }
 
-/// 命令串指纹：命令类工具给 `Some`，其余工具给 `None`。
-///
-/// 指纹取**脱敏后**的输入原文：`command` 键不在敏感键名单里，脱敏不改它；
-/// 取脱敏后的值是为了让「指纹不泄密」这条契约不依赖名单的变更。
-///
-/// `ocr` 没有 `command` 键：它的输入是 `(path, lang, word_boxes)`，按
-/// `path ‖ \0 ‖ lang ‖ \0 ‖ granularity` 求 `fnv1a64`。分隔符不可省 —— 否则
-/// `path="a", lang="b"` 与 `path="a\0b", lang=""` 会拼成同一串。
-///
-/// 该三元组与 `ocr` 落盘名用的是**同一算法、同一输入**（`ocr/engine.rs::file_name`）⇒
-/// 一个数字同时索引「重复输入」与「落盘产物」。
+/// 命令串指纹（只给命令类工具）：取**脱敏后**的原文 —— `command` 不在敏感键名单里，故「指纹不泄密」不依赖名单的变更；`ocr` 没有 `command` 键，改取 `path ‖ \0 ‖ lang ‖ \0 ‖ granularity`（分隔符不可省，否则会拼出歧义串），与 `ocr/engine.rs::file_name` 同算法同输入 ⇒ 一个数字同时索引「重复输入」与「落盘产物」。
 fn command_fingerprint(tool: &str, redacted_args: &Value) -> Option<u64> {
     if !is_command_tool(tool) {
         return None;
@@ -1142,8 +1039,7 @@ pub(crate) fn summarize_tool_args(tool: &str, args: &Value, mode: ArgsMode) -> T
     redacted_keys.sort();
     redacted_keys.dedup();
 
-    // 指纹是**索引**而非内容 ⇒ 任何摘要档位都算（含 `none`）：
-    // 否则「重复命令数」会随档位而变，读数不可比。
+    // 指纹是索引而非内容 ⇒ 任何摘要档位都算（含 `none`），否则「重复命令数」会随档位变。
     let command_fp = command_fingerprint(tool, &redacted);
 
     let mut out = Map::new();
@@ -1439,9 +1335,7 @@ fn floor_boundary(value: &str, max: usize) -> usize {
     index
 }
 
-/// 只留 `scheme://host/path`：去掉 userinfo 与 query/fragment 的内容。
-///
-/// 返回 `(脱敏后的 URL, 是否丢弃了任何内容)`。
+/// 只留 `scheme://host/path`（去掉 userinfo —— 可能含密码 —— 与 query/fragment），返回 `(脱敏后的 URL, 是否丢弃了任何内容)`。
 fn redact_url(url: &str) -> (String, bool) {
     let without_fragment = url.split_once('#').map(|(base, _)| base).unwrap_or(url);
     let had_fragment = without_fragment.len() < url.len();
@@ -1505,9 +1399,7 @@ fn halve_strings_of_len(value: &mut Value, length: usize) {
             } else {
                 let keep = floor_boundary(string, length / 2);
                 string.truncate(keep);
-                // `…` 本身占 3 字节：长度 5/6 时 `keep + 3` 不小于原长，
-                // 补省略号不会让字符串变短 ⇒ 预算永不收敛（64 轮后放弃）。
-                // 这类退化情形直接清空。
+                // `…` 占 3 字节：长度 5/6 时补省略号不会变短 ⇒ 这类退化情形直接清空（预算永不收敛，64 轮后放弃）。
                 if keep + '…'.len_utf8() < length {
                     string.push('…');
                 } else {
@@ -1536,9 +1428,7 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-// ---------------------------------------------------------------------------
 // 测试缝
-// ---------------------------------------------------------------------------
 
 // 测试用：模拟“序列化很慢”。记录时间戳在此之前取得，`dt_ms` 不应包含它。
 #[cfg(test)]
@@ -1554,7 +1444,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU64;
 
-    /// 测试目录名含**进程内原子序号 + `process::id()`**：并行测试不得撞名。
+    /// 测试目录名含原子序号 + `process::id()`：并行测试不得撞名。
     fn temp_dir(name: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1663,10 +1553,7 @@ mod tests {
 
     // ---- T1 / 开关矩阵 ----
 
-    /// 关闭 debug：`open_enabled` 在解析路径、建目录、起线程之前早退。
-    ///
-    /// 变异：删掉 `open_enabled` 里的 `if !debug_enabled { return None }` 早退
-    /// ⇒ 会走到 `DebugSink::open` 并创建 `debug-*.jsonl`，文件数断言变红。
+    /// 关闭 debug：`open_enabled` 在解析路径、建目录、起线程之前早退，不得创建任何文件。
     #[test]
     fn test_disabled_debug_writes_nothing() {
         let _guard = crate::test_env::env_lock();
@@ -1687,8 +1574,7 @@ mod tests {
             "YUSHAN_DEBUG=0 时 open_enabled 必须返回 None"
         );
 
-        // 只检查本模块能产出的 `debug-*`：`YUSHAN_LOG_DIR` 是进程级覆盖，
-        // 并发执行的其他用例经 `logging::log` 也可能写 `yushan.log`。
+        // 只检查本模块能产出的 `debug-*`：其他用例经 `logging::log` 也会写 `yushan.log`。
         let debug_files: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(Result::ok)
@@ -1707,12 +1593,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 打开 debug 的正向路径：`YUSHAN_DEBUG=1` + `YUSHAN_LOG_DIR` 时确实创建
-    /// `debug-<session stem>.jsonl`，且记录能落盘成合法 JSON 行。
-    ///
-    /// 变异：让 `open_enabled` 永远返回 `None`（debug 永远打不开）⇒ 本用例
-    /// `expect` 直接 panic；把路径规则改成 `debug-<pid>-<ms>.jsonl` ⇒
-    /// 文件名断言变红。
+    /// 锁住打开路径：`YUSHAN_DEBUG=1` + `YUSHAN_LOG_DIR` 时确实创建 `debug-<session stem>.jsonl`，且记录能落盘成合法 JSON 行。
     #[test]
     fn test_open_enabled_creates_debug_file_for_session() {
         let _guard = crate::test_env::env_lock();
@@ -1771,8 +1652,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 适配器回调经 router 落到当前 debug 文件：空 router 静默，attach 后
-    /// 每个字段按 schema 写出；没有会话时不 panic、不写盘。
+    /// 锁住 router 语义：回调经 router 落到当前 debug 文件（空 router 静默，attach 后按 schema 写）；无会话时不 panic、不写盘。
     #[test]
     fn model_trace_router_writes_attempt_records() {
         let buf = SharedBuf::default();
@@ -1827,10 +1707,7 @@ mod tests {
         }
     }
 
-    /// 开关矩阵：未设置 / 空串默认开；`1/true/yes/on` 为开、其余非空为关。
-    ///
-    /// 变异：把未设置 / 空串回落到 `cli_flag` ⇒ 默认开断言变红；
-    /// 去掉 env 分支 ⇒ 显式关闭断言变红。
+    /// 锁住开关矩阵：未设置 / 空串默认开；`1/true/yes/on` 开、其余非空关。
     #[test]
     fn test_debug_enabled_matrix() {
         let _guard = crate::test_env::env_lock();
@@ -2092,9 +1969,7 @@ mod tests {
 
     // ---- 记录信封 / 序号 / 时间基准 ----
 
-    /// 10k 条记录：每行合法 JSON、`seq` 严格 +1、`t_ms - dt_ms` 恒定。
-    ///
-    /// 变异：把 `t_ms` 改成 `now_unix_ms()`（而非 `run_start + dt`）⇒ 恒定断言变红。
+    /// 锁住 10k 条记录：每行合法 JSON、`seq` 严格 +1、`t_ms - dt_ms` 恒定。
     #[test]
     fn test_records_have_valid_envelope_and_monotonic_seq() {
         let dir = temp_dir("envelope");
@@ -2164,9 +2039,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `run_end.debug` 必须自报序列化失败数，否则「记录缺失」无法解释。
-    ///
-    /// 变异：从 `run_end_line` 删掉 `serde_failures` 字段 ⇒ 断言变红。
+    /// 锁住 `run_end.debug` 自报序列化失败数，否则「记录缺失」无法解释。
     #[test]
     fn test_run_end_reports_serde_failures() {
         let buffer = SharedBuf::default();
@@ -2189,9 +2062,7 @@ mod tests {
         assert_eq!(last["debug"]["serde_failures"], 3);
     }
 
-    /// 时间戳先取：模拟 30 ms 的慢序列化，`dt_ms` 不含它，`hot_path_ns` 含它。
-    ///
-    /// 变异：把 `dt_ms` 的取得挪到序列化之后 ⇒ `dt_ms < 20` 断言变红。
+    /// 锁住时间戳先取：模拟 30 ms 慢序列化，`dt_ms` 不含它、`hot_path_ns` 含它。
     #[test]
     fn test_slow_serialize_is_excluded_from_dt_ms() {
         let buffer = SharedBuf::default();
@@ -2227,9 +2098,7 @@ mod tests {
 
     // ---- T4：队列满 ----
 
-    /// 慢 writer + 入队 > 1024：`dropped > 0`，已写出的每行仍是完整 JSON。
-    ///
-    /// 变异：`try_send` 改成阻塞 `send` ⇒ 本用例在生产者循环里挂住（超时红）。
+    /// 锁住队列满不阻塞生产者：慢 writer + 入队 > 1024 ⇒ `dropped > 0`，且已写出的每行仍是完整 JSON。
     #[test]
     fn test_queue_full_drops_but_written_lines_are_complete() {
         let buffer = SharedBuf::default();
@@ -2264,11 +2133,7 @@ mod tests {
         assert!(buffer.bytes().ends_with(b"\n"), "快照必须以完整行结尾");
     }
 
-    /// 连续 [`MAX_CONSECUTIVE_WRITE_ERRORS`] 次 IO 错误后必须停写：
-    /// 第 9 条记录不得再调用 writer。
-    ///
-    /// 变异：把 `halted = true` 的阈值改大，或删掉 `write_line` 入口的
-    /// `if self.halted { return }` ⇒ 尝试次数 > 8，断言变红。
+    /// 锁住连续 [`MAX_CONSECUTIVE_WRITE_ERRORS`] 次 IO 错误后停写（第 9 条记录不得再调 writer）。
     #[test]
     fn test_writer_stops_after_consecutive_io_errors() {
         // 设计规格是 8；改常量必须同步改契约（本断言防止常量与用例一起漂移）。
@@ -2305,9 +2170,7 @@ mod tests {
         );
     }
 
-    /// writer 被卡住时，`flush` 必须在 2 秒预算附近返回，而不是无限等 ack。
-    ///
-    /// 变异：把 `FLUSH_TIMEOUT` 改成 60 秒 ⇒ `flush` 跑 60 秒，3 秒断言变红。
+    /// 锁住 `flush` 的 2 秒预算：writer 被卡住时必须在预算附近返回，而不是无限等 ack。
     #[test]
     fn test_flush_returns_within_budget_when_writer_is_stuck() {
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2338,9 +2201,7 @@ mod tests {
         );
     }
 
-    /// 文件上限：触顶后写一条 `log_truncated`，之后彻底停写（不再写 `run_end`）。
-    ///
-    /// 变异：去掉上限判断 ⇒ 出现 `run_end` 且行数远超预期。
+    /// 锁住文件上限：触顶后写一条 `log_truncated`，之后彻底停写（不再写 `run_end`）。
     #[test]
     fn test_file_limit_writes_truncation_marker_and_stops() {
         let buffer = SharedBuf::default();
@@ -2407,10 +2268,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 记录队列满时 `switch` 也必须送达：控制命令走独立无界通道。
-    ///
-    /// 变异：把 `switch_file` 改回记录队列上的 `try_send` ⇒ 队列满时 switch
-    /// 被丢弃，第二个文件根本不会创建，`read_to_string` 直接 panic。
+    /// 锁住「记录队列满时 `switch` 也必须送达」：控制命令走独立无界通道。
     #[test]
     fn test_switch_is_not_lost_when_record_queue_is_full() {
         let dir = temp_dir("switch_full");
@@ -2433,8 +2291,7 @@ mod tests {
             sink.record("round_start", ids("old"), record_fields(index));
         }
         sink.switch_file(&second);
-        // 等 writer 排空容量为 1 的队列并应用 switch，避免新记录本身被丢弃
-        // （本用例验证的是 switch 不丢，不是 record 不丢）。
+        // 等 writer 排空容量为 1 的队列并应用 switch（本用例验证的是 switch 不丢）。
         std::thread::sleep(Duration::from_millis(400));
         sink.record("round_start", ids("new"), record_fields(999));
         sink.flush("RunFinished");
@@ -2478,10 +2335,7 @@ mod tests {
 
     // ---- 命令串指纹 ----
 
-    /// 指纹取**命令串本身**：同串同指纹；**等长异串**也必须分开。
-    ///
-    /// 变异：把 `command_fp` 换成 `args_original_bytes`（整个参数对象的字节数）
-    /// ⇒ 「等长异串」断言变红（两个参数的字节数相同 ⇒ 指纹相同）。
+    /// 锁住指纹取命令串本身：同串同指纹，**等长异串**也必须分开。
     #[test]
     fn test_command_fingerprint_separates_equal_length_commands() {
         let first = summarize_tool_args(
@@ -2513,8 +2367,7 @@ mod tests {
         assert_ne!(first.command_fp, shorter.command_fp, "不同长度 ⇒ 指纹不同");
     }
 
-    /// 指纹取**未截断**的命令串：两条**投影完全相同**（头尾一致、中段不同）的长命令
-    /// 必须有不同指纹 —— 否则默认 `head` 档会把它们误判成「重复命令」。
+    /// 锁住指纹取**未截断**的命令串：两条投影完全相同（头尾一致、中段不同）的长命令必须有不同指纹。
     #[test]
     fn test_command_fingerprint_survives_projection_truncation() {
         let head = "H".repeat(160);
@@ -2581,8 +2434,7 @@ mod tests {
         );
     }
 
-    /// 档位不影响指纹：`none` / `head` / `full` 三档给同一个值 ——
-    /// 指纹是**索引**而非内容，故 `none` 档（参数投影为空）也照算。
+    /// 锁住档位不影响指纹：`none` / `head` / `full` 三档同值（指纹是索引而非内容）。
     #[test]
     fn test_command_fingerprint_is_independent_of_args_mode() {
         let args = json!({ "command": "cargo build" });
@@ -2598,13 +2450,7 @@ mod tests {
         assert_eq!(none.arguments, json!({}), "`none` 档参数投影仍为空");
     }
 
-    /// `ocr` 是**唯一没有 `command` 键的命令类工具**：指纹取
-    /// `path ‖ \0 ‖ lang ‖ \0 ‖ granularity`，与 `ocr/engine.rs::file_name` 同一算法、
-    /// 同一输入 ⇒ 一个数字双重索引「重复输入」与「落盘产物」。
-    ///
-    /// 变异 1：`is_command_tool` 去掉 `"ocr"` ⇒ 首条断言变红。
-    /// 变异 2：删掉两个 `\0` ⇒ 拼接歧义断言变红。
-    /// 变异 3：`word_boxes` 不进指纹 ⇒ 词级 / 行级同指纹的断言变红。
+    /// 锁住 `ocr` 的指纹口径：取 `path ‖ \0 ‖ lang ‖ \0 ‖ granularity`，与 `ocr/engine.rs::file_name` 同算法同输入。
     #[test]
     fn test_ocr_fingerprint_indexes_the_input_triple() {
         let line = summarize_tool_args(
@@ -2649,9 +2495,7 @@ mod tests {
         );
     }
 
-    /// `ocr` 的参数投影只留 `path` / `lang` / `word_boxes`；缺省 `word_boxes` 不写（省字节）。
-    ///
-    /// 变异：把 `false` 也写进去 ⇒ `truncated` 之外多一个无信息键 ⇒ 首条反向断言变红。
+    /// 锁住 `ocr` 的参数投影只留 `path` / `lang` / `word_boxes`，缺省 `word_boxes` 不写（省字节）。
     #[test]
     fn test_ocr_summary_records_three_keys_and_omits_the_default() {
         let line = summarize_tool_args(
@@ -2674,8 +2518,7 @@ mod tests {
         assert_eq!(word.arguments["word_boxes"], true);
     }
 
-    /// 脱敏在所有档位都生效；指纹**不因脱敏而变** —— `command` 键不在敏感键名单里，
-    /// 脱敏改的是别的键（如 `api_key`）。
+    /// 锁住卸敏在所有档位都生效，且指纹不因卸敏而变（`command` 不在敏感键名单里）。
     #[test]
     fn test_command_fingerprint_survives_redaction() {
         let args = json!({ "command": "curl -H 'x'", "api_key": "sk-secret" });
@@ -2725,10 +2568,7 @@ mod tests {
         assert!(read.truncated);
     }
 
-    /// `write` / `edit` 的正文字节零记录，只留尺寸 —— `head` 与 `full` 两档都
-    /// 必须如此（正文省略与摘要档位无关）。
-    ///
-    /// 变异：把 `content` / `oldText` / `newText` 放进投影（任意一档）⇒ 断言变红。
+    /// 锁住 `write` / `edit` 的正文字节零记录、只留尺寸，`head` 与 `full` 两档都如此（正文省略与档位无关）。
     #[test]
     fn test_summarize_write_and_edit_record_no_bodies() {
         for mode in [ArgsMode::Head, ArgsMode::Full] {
@@ -2768,11 +2608,7 @@ mod tests {
         }
     }
 
-    /// `truncated` 只在**确实省略或截断了内容**时为真：空正文 / 空 edits /
-    /// 空 prompt 都不算。
-    ///
-    /// 变异：把 `summarize_write` / `summarize_edit` / `summarize_webfetch`
-    /// 里改回无条件的 `*truncated = true` ⇒ 对应断言变红。
+    /// 锁住 `truncated` 只在**确实省略或截断了内容**时为真（空正文 / 空 edits / 空 prompt 都不算）。
     #[test]
     fn test_truncated_only_when_content_was_omitted() {
         for mode in [ArgsMode::Head, ArgsMode::Full] {
@@ -2828,9 +2664,7 @@ mod tests {
         assert_eq!(full.arguments["api_key"], "[REDACTED]");
     }
 
-    /// 脱敏在 `none` / `head` / `full` 三档都生效；原文一个字节都不落进摘要。
-    ///
-    /// 变异：删掉 `redact_sensitive` 调用 ⇒ 本用例变红。
+    /// 锁住卸敏在 `none` / `head` / `full` 三档都生效：原文一个字节都不落进摘要。
     #[test]
     fn test_redaction_applies_in_all_modes() {
         let args = json!({
@@ -2866,9 +2700,7 @@ mod tests {
         }
     }
 
-    /// T3 的文件大小证据：10,000 条增量只累计计数，debug 文件远小于 200 KiB。
-    ///
-    /// 变异：给 `ModelTextDelta` / `ModelThinkingDelta` 任一条加记录 ⇒ 本用例红。
+    /// 锁住 T3 的文件大小：10,000 条增量只累计计数，debug 文件远小于 200 KiB。
     #[test]
     fn test_ten_thousand_deltas_keep_debug_file_under_200_kib() {
         use ys_event::AgentEvent;

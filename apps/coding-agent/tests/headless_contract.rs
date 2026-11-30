@@ -1,20 +1,4 @@
-//! 程序化入口（headless worker）的三处契约：`--json` 首行会话记录、`SIGTERM` 收尾、
-//! 退出码三档。设计见 `docs/arch/headless-worker-api/design.md` §5，
-//! 决策见 `adr-001-headless-worker-contract.md`。
-//!
-//! 被测的是**真实二进制**（`env!("CARGO_BIN_EXE_ys-coding-agent")`）。这三处都是对外
-//! 契约（调用方直接解析 stdout / 读退出码），单测只能钉住判定函数，钉不住进程行为。
-//!
-//! # 隔离
-//!
-//! 每个用例一套临时 `HOME` / workspace / 空 `PATH` / 会话目录，全部经 `Command` 的
-//! per-child `.env()` 注入 —— **不改父进程 env**（改写进程级 env 会与同 binary 内并行
-//! 测试的 env 读取产生数据竞争）。
-//!
-//! # 挂起即失败
-//!
-//! 所有用例套 [`CHILD_TIMEOUT`]：超时**先 `kill` 子进程再 panic**（带已捕获输出），
-//! 而非测试挂死。
+//! 程序化入口（headless worker）的三处对外契约：`--json` 首行会话记录、`SIGTERM` 收尾、退出码三档（设计 §5，单测钉不住进程行为）。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -27,15 +11,10 @@ use std::time::{Duration, Instant};
 /// 子进程退出上限。正常路径秒级返回；超时 = 挂起 = kill + panic。
 const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// SIGTERM 用例里 mock 写响应前的停留时长。
-///
-/// 必须**显著大于**本用例发信号的时刻，否则回合可能在信号到达前就收场，
-/// 测的就不再是「信号打断在飞的回合」。取 2s（信号在回合确认开跑后立即发出）留足余量。
+/// SIGTERM 用例里 mock 写响应前的停留时长，须显著大于发信号的时刻，否则测不到「信号打断在飞的回合」。
 const SLOW_RESPONSE_DELAY: Duration = Duration::from_millis(2000);
 
-// ---------------------------------------------------------------------------
 // 临时目录 / 子进程隔离
-// ---------------------------------------------------------------------------
 
 /// 进程内唯一临时目录：**原子序号 + `process::id()`**（项目硬约定）。
 fn unique_dir(tag: &str) -> PathBuf {
@@ -193,17 +172,14 @@ fn streams(out: &Output) -> (String, String) {
     )
 }
 
-// ---------------------------------------------------------------------------
 // 回环 mock HTTP 服务
-// ---------------------------------------------------------------------------
 
 /// mock 的响应脚本。
 #[derive(Clone, Copy)]
 enum Script {
     /// 立即回一段纯文本 —— 回合在超时内以 `Completed` 收场。
     FastText,
-    /// 停留 [`SLOW_RESPONSE_DELAY`] 后回一个 `noop` tool call —— 让回合在信号到达后
-    /// 仍能跨过轮边界，使 `Abort` 被 `BasicLoop` 的轮边界探针命中。
+    /// 停留 [`SLOW_RESPONSE_DELAY`] 后回一个 `noop` tool call ⇒ 回合在信号到达后仍能跨过轮边界，`Abort` 才被探针命中。
     SlowToolCall,
 }
 
@@ -255,12 +231,7 @@ impl MockServer {
         format!("http://127.0.0.1:{}/v1", self.port)
     }
 
-    /// 等到**至少一条**连接被接受（= 回合已真的向模型发请求）。
-    ///
-    /// SIGTERM 用例靠它把「信号送达时刻」钉在回合内：此刻信号监听器必然已建好
-    /// （它在回合循环之前创建，而请求发生在回合里）。单纯按墙钟 sleep 会在慢机器上
-    /// 落到启动期 —— 那时 SIGTERM 走默认处置，进程被信号杀死（退出码 `None`），
-    /// 用例会以一个与信号处理无关的原因变红。
+    /// 等到至少一条连接被接受：把「信号送达时刻」钉在回合内，否则慢机器上信号会落到启动期（SIGTERM 走默认处置，进程被直接杀死）。
     fn wait_for_first_request(&self) {
         let deadline = Instant::now() + CHILD_TIMEOUT;
         while self.hits.load(Ordering::SeqCst) == 0 {
@@ -286,11 +257,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// 处理一个连接：读请求行 / 头 / body，按 [`Script`] 回一段 SSE。
-///
-/// 返回值 = 本次是否**模型调用**（`POST …/chat/completions`）。`-p` / `--json` 在启动期
-/// 还会同步拉一次 `GET /v1/models` 解析上下文窗口 —— 那一次必须**立即**应答，
-/// 否则信号会在进程仍处于启动期时送达（那时监听器还没建，SIGTERM 走默认处置直接杀进程）。
+/// 处理一个连接，返回值 = 本次是否模型调用；启动期的 `GET /v1/models` 必须立即应答，否则信号会落在启动期而非回合内。
 fn serve_once(mut stream: TcpStream, script: Script) -> std::io::Result<bool> {
     // 监听 socket 是非阻塞的；BSD/macOS 上 `accept()` 的连接会继承 O_NONBLOCK。
     stream.set_nonblocking(false)?;
@@ -379,9 +346,7 @@ fn serve_once(mut stream: TcpStream, script: Script) -> std::io::Result<bool> {
     Ok(true)
 }
 
-// ---------------------------------------------------------------------------
 // 断言辅助
-// ---------------------------------------------------------------------------
 
 /// stdout 的非空行，全部解析为 JSON。
 fn json_lines(stdout: &str) -> Vec<serde_json::Value> {
@@ -444,15 +409,9 @@ fn write_resumable_session(dir: &Path, id: &str) {
     .unwrap();
 }
 
-// ---------------------------------------------------------------------------
 // 用例
-// ---------------------------------------------------------------------------
 
-/// 1. `--json` 的**首行**是会话记录 `{"type":"session","id":…}`，id 非空且等于落盘的
-///    会话文件名；其后每行都是 `Envelope`。调用方拿到这个 id 就能 `--resume`。
-///
-/// 变异：把首行写进共用的 `consume_events` ⇒「`-p` 不输出该行」用例变红；
-/// 把它挪到 `ensure_configured` 之前 ⇒ 无配置早退也会报一个不会被落盘的 id。
+/// 1. `--json` 首行是会话记录 `{"type":"session","id":…}`，id 等于落盘的会话文件名；其后每行都是 `Envelope`。
 #[test]
 fn json_first_line_is_session_record() {
     let server = MockServer::start(Script::FastText);
@@ -499,9 +458,7 @@ fn json_first_line_is_session_record() {
     roots.cleanup();
 }
 
-/// 2. `-p` 的 stdout **不含**会话记录：它只放正文，多一行就污染了逐字输出。
-///
-/// 变异：把首行输出挪到两条入口共用的 `consume_events` ⇒ 本用例变红。
+/// 2. `-p` 的 stdout 不含会话记录 —— 它只放正文，多一行就污染了逐字输出。
 #[test]
 fn print_stdout_has_no_session_record() {
     let server = MockServer::start(Script::FastText);
@@ -526,10 +483,7 @@ fn print_stdout_has_no_session_record() {
     roots.cleanup();
 }
 
-/// 3. `--json --resume <id>` 的首行 id **等于**传入的 id —— 钉住调用方存下的 id 不漂。
-///
-/// 变异：首行改取「本次新建的会话 id」而不是当前会话路径 ⇒ 本用例变红
-/// （恢复态下二者不同：`--resume` 续写目标文件，不新建）。
+/// 3. `--json --resume <id>` 的首行 id 等于传入的 id（恢复态下不能改取「本次新建」的 id）。
 #[test]
 fn json_resume_first_line_echoes_requested_id() {
     let server = MockServer::start(Script::FastText);
@@ -567,15 +521,7 @@ fn json_resume_first_line_echoes_requested_id() {
     roots.cleanup();
 }
 
-/// 4. `SIGTERM` ⇒ 只向回合边界源投 `Abort`，回合以 `Cancelled` 收场 ⇒ **退出码 75**
-///    （可重试档）。进程**不被信号直接杀死**，故退出码是 `Some(75)` 而不是 `None`。
-///
-/// 时序不变量：信号在**回合已向模型发出请求之后**才发 ⇒ 监听器必然已建好，
-/// 且回合正卡在模型调用里（不是启动期，也不是回合之间）。
-///
-/// 变异：把信号分支写成直接退进程 ⇒ 退出码不再是 75（且 `kill_backgrounds_on_exit`
-/// 与 debug 尾部收尾都被绕过）；把信号监听器改成每回合新建 ⇒ 信号可能落进
-/// 没人 `recv` 的窗口，本用例会以超时（挂起）变红。
+/// 4. `SIGTERM` ⇒ 只向回合边界源投 `Abort`，回合 `Cancelled` ⇒ 退出码 75，而非被信号直接杀死（`None`）。
 #[cfg(unix)]
 #[test]
 fn sigterm_aborts_turn_and_exits_75() {
@@ -624,11 +570,7 @@ fn sigterm_aborts_turn_and_exits_75() {
     roots.cleanup();
 }
 
-/// 5. **无配置早退 ⇒ 不输出会话行**：首行必须写在 `ensure_configured` **之后**，
-///    否则一个马上要退出的进程会先报出一个连自己都没落盘的 id。
-///
-/// 变异：把 `emit_session_line` 挪到 `ensure_configured` 之前 ⇒ 本用例变红
-/// （stdout 会出现一行 `{"type":"session",…}`）。
+/// 5. 无配置早退 ⇒ 不输出会话行：首行必须写在 `ensure_configured` 之后，否则会报出一个连自己都没落盘的 id。
 #[test]
 fn no_config_early_exit_prints_no_session_record() {
     let server = MockServer::start(Script::FastText);
@@ -662,10 +604,7 @@ fn no_config_early_exit_prints_no_session_record() {
     roots.cleanup();
 }
 
-/// 6. `SIGTERM` 收尾后 **debug 尾部完好**：文件以完整 JSON 行结尾、最后一行为
-///    `run_end` 且 `exit_code == 75`。硬停（信号走默认处置）会丢掉这段尾部。
-///
-/// 变异：信号分支改成直接 `process::exit` ⇒ 本用例变红（`run_end` 缺席或码不对）。
+/// 6. `SIGTERM` 收尾后 debug 尾部完好：以完整 JSON 行结尾、最后一行为 `run_end` 且 `exit_code == 75`。
 #[cfg(unix)]
 #[test]
 fn sigterm_still_writes_debug_run_end() {

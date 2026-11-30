@@ -1,10 +1,4 @@
-//! `ls` —— 列目录。
-//!
-//! **纯 Rust，不起子进程**（`tokio::fs::read_dir`）：没有后端分歧，也就没有 argv、没有退出码、
-//! 没有 deadline。三个上限里的两个仍然适用 —— 条目数 `limit` 与 `head_lines(2000 行 / 50KB)`。
-//!
-//! 另有一个**安全上限**：`read_dir` 边读边计数，**超 [`SCAN_CAP`] 即停**。
-//! 超大目录（几十万条）若先全部读入再排序，是一次无界读；停在上限处是刻意的取舍。
+//! `ls` —— 列目录：纯 Rust 不起子进程，`read_dir` 边读边计数，超 [`SCAN_CAP`] 即停（防超大目录无界读）。
 
 use std::path::{Path, PathBuf};
 
@@ -48,8 +42,7 @@ impl Tool for LsTool {
         )
     }
 
-    /// 只读工具：同一批里可与其它只读工具并发执行（`BasicLoop` Step 9 要求批内**每一个**
-    /// 都为 `true` 才走并行 ⇒ 混入 `bash`/`write`/`edit` 的批次自动退回串行）。
+    /// 只读工具：同批内可与其它只读工具并发（批内**每一个**都为 `true` 才走并行）。
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -61,8 +54,7 @@ impl Tool for LsTool {
         let limit = (input["limit"].as_u64().unwrap_or(DEFAULT_LIMIT as u64) as usize).max(1);
         let dir = self.workspace.join(path);
 
-        // 路径不存在 / 不是目录：**模型可见的错误结果**（不是基础设施失败）——
-        // 模型给出错误路径是它的输入问题，应由它自己改正，不该中断循环。
+        // 路径不存在 / 不是目录：**模型可见的错误结果**（不是基础设施失败），应由模型自己改正。
         let meta = match tokio::fs::metadata(&dir).await {
             Ok(meta) => meta,
             Err(e) => {
@@ -151,11 +143,7 @@ struct Entry {
     is_dir: bool,
 }
 
-/// 读目录项，**边读边计数**，到 [`SCAN_CAP`] 即停。返回 `(条目, 是否因上限截停)`。
-///
-/// 条目类型用 `DirEntry::file_type()`（多数平台不起额外 syscall）；只对符号链接回退到
-/// `metadata()`（跟随链接，与 `ls` 的直觉一致）。取不到类型的条目**跳过**（不因一个坏条目
-/// 让整次列举失败）。
+/// 读目录项，到 [`SCAN_CAP`] 即停；取不到类型的条目跳过（不因一个坏条目让整次列举失败）。
 async fn read_entries(dir: &Path) -> std::io::Result<(Vec<Entry>, bool)> {
     let mut rd = tokio::fs::read_dir(dir).await?;
     let mut entries: Vec<Entry> = Vec::new();
@@ -208,9 +196,6 @@ mod tests {
     // ── ① 基本语义 ───────────────────────────────────────────────────────
 
     /// 大小写不敏感排序、目录带 `/` 后缀、**含 dotfile**。
-    ///
-    /// 变异：把 `sort_by` 换成 `a.name.cmp(&b.name)`（区分大小写）→ 顺序断言变红；
-    /// 把 dotfile 过滤掉（`!name.starts_with('.')`）→ `.hidden` 断言变红。
     #[tokio::test]
     async fn test_ls_sorts_case_insensitively_with_dir_suffix_and_dotfiles() {
         let dir = test_dir("ls_basic");
@@ -236,8 +221,6 @@ mod tests {
     }
 
     /// workspace 内绝对目录路径追加相对路径事实；相对路径不追加。
-    ///
-    /// 变异：删掉 `absolute_notice` 或调用点的 `attach_notice` ⇒ 第一条断言变红。
     #[tokio::test]
     async fn absolute_workspace_path_adds_relative_hint() {
         let dir = test_dir("ls_absolute_hint");
@@ -279,8 +262,6 @@ mod tests {
     }
 
     /// `limit` 截断 + notice（上限一律显式报出，不得静默）。
-    ///
-    /// 变异：删掉 `limit_reached` 的 notice → 本用例的文案断言变红。
     #[tokio::test]
     async fn test_ls_limit_truncates_and_notices() {
         let dir = test_dir("ls_limit");
@@ -313,8 +294,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 路径不存在 / 不是目录 → **模型可见的错误结果**（不是基础设置失败 `Err`）：
-    /// 模型给错路径该由它自己改正，不该中断循环。
+    /// 路径不存在 / 不是目录 → **模型可见的错误结果**（不是基础设施失败 `Err`）：不该中断循环。
     #[tokio::test]
     async fn test_ls_missing_path_and_file_path_are_error_results() {
         let dir = test_dir("ls_errors");
@@ -343,13 +323,7 @@ mod tests {
 
     // ── ② 扫描上限（`SCAN_CAP = 20000`） ─────────────────────────────────
 
-    /// 恰好 **20000** 条：**不**报扫描上限；再加 1 条（20001）→ **报**。
-    ///
-    /// 这是「`read_dir` 边读边计数、**超** 20000 即停」的边界正身（阈值写死在这里，
-    /// 与 `SCAN_CAP` 常量一致）。`limit` 给足（> 20000）以免被条数上限掩盖。
-    ///
-    /// 变异：把 `SCAN_CAP` 调大（如 30000）或删掉 `if entries.len() >= SCAN_CAP { … }`
-    /// → 20001 那次不再报 notice → 本用例变红；调小（如 19999）→ 20000 那次误报 → 变红。
+    /// 恰好 20000 条不报扫描上限；20001 条报（`limit` 需给足，以免被条数上限掩盖）。
     #[tokio::test]
     async fn test_ls_scan_cap_notice_exactly_at_20001_entries() {
         let dir = test_dir("ls_scancap");

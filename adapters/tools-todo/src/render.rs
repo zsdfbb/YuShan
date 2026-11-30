@@ -1,17 +1,4 @@
-//! `render_block` —— 把清单渲染成推进上下文的那一段文本。**纯函数**。
-//!
-//! # 字节稳定是硬要求
-//!
-//! 同内容两次渲染必须**逐字节相同**。因此本模块**不得**引入任何进程外状态：
-//! 没有时间戳、没有 turn 号、没有 session id、没有路径、没有随机量、没有 `HashMap` 迭代序。
-//! 这是「状态没变就不注入」判据成立的前提 —— 判据比较的是内容，一旦渲染引入易变量，
-//! 同样内容就会产出不同字节，判据随之失效。
-//!
-//! # 有界
-//!
-//! 清单进上下文的成本必须可算：块大小封顶 [`MAX_BLOCK_TOKENS`]（≈4 B/token ⇒
-//! [`MAX_BLOCK_BYTES`]），单条内容另封顶 [`MAX_CONTENT_CHARS`] —— 否则一条超长内容就能
-//! 把整块挤空，模型反而看不到计划。
+//! `render_block` —— 把清单渲染成推进上下文的那一段文本（纯函数）：同内容两次渲染须逐字节相同，故本模块不得引入时间戳 / turn 号 / session id / 路径 / 随机量 / `HashMap` 迭代序。
 
 use crate::item::{TodoItem, normalize_content};
 
@@ -21,17 +8,10 @@ pub const MAX_BLOCK_TOKENS: usize = 600;
 /// 注入块的字节上限（由 [`MAX_BLOCK_TOKENS`] 折算）。
 pub const MAX_BLOCK_BYTES: usize = MAX_BLOCK_TOKENS * 4;
 
-/// 单条内容进入渲染时的字符上限（超出部分以 `…` 收尾）。
-///
-/// 这是**显示**上限，不影响 `TodoStore` 里存的原文 —— 截断只发生在这里。
+/// 单条内容的**显示**上限（不影响 store 里存的原文），超出以 `…` 收尾。
 pub const MAX_CONTENT_CHARS: usize = 240;
 
-/// 渲染成 `<todo_list revision="…">` + 每项一行 + 省略统计。
-///
-/// 输出只由 `(items, revision)` 决定；`items` 的顺序即模型给的顺序（不排序、不去重）。
-///
-/// ⚠️ **不得含时间戳 / turn 号 / session id** —— 那些会让同样内容产出不同字节，
-/// 而「字节稳定」是「状态没变就不注入」判据成立的前提。
+/// 渲染成 `<todo_list revision="…">` + 每项一行 + 省略统计；顺序即入参顺序，**不得含时间戳 / turn 号 / session id**。
 pub fn render_block(items: &[TodoItem], revision: u64) -> String {
     let open = items
         .iter()
@@ -42,8 +22,7 @@ pub fn render_block(items: &[TodoItem], revision: u64) -> String {
     let mut out = String::with_capacity(64 + items.len() * 48);
     out.push_str(&format!("<todo_list revision=\"{revision}\">\n"));
 
-    // 省略行按**最坏情况**（全部条目都被省略）预留长度：随展示条数增加它只会变短，
-    // 故一次预留即可，不必迭代求解。
+    // 省略行按最坏情况（全部条目都被省略）预留长度：展示条数增加只会变短，一次预留即可。
     let reserve = omission_line(items.len(), open, terminal).len() + 1;
     let closing = "</todo_list>\n".len();
 
@@ -102,10 +81,7 @@ mod tests {
         TodoItem::new(content, status)
     }
 
-    /// 同内容两次渲染**逐字节相同**。
-    ///
     /// 变异：往块里加时间戳 / turn 号 / session id / 随机量 ⇒ 本用例变红。
-    /// 这是「状态没变就不注入」判据成立的前提，故它是本模块的第一条不变量。
     #[test]
     fn render_is_byte_stable_for_same_input() {
         let items = vec![
@@ -127,9 +103,7 @@ mod tests {
         );
     }
 
-    /// 块的形状：头 + 每项一行（`序号. [状态] 内容`）+ 尾；顺序即入参顺序。
-    ///
-    /// 变异：改成按内容排序 / 去重 ⇒ 顺序断言变红；漏掉状态名 ⇒ 逐行断言变红。
+    /// 变异：改成按内容排序 / 去重，或漏掉状态名 ⇒ 逐行断言变红。
     #[test]
     fn render_shape_and_order() {
         let items = vec![
@@ -157,9 +131,7 @@ mod tests {
         );
     }
 
-    /// 内容里的换行 / 连续空白被折叠成单个空格 ⇒ **一项恒占一行**。
-    ///
-    /// 变异：不折叠 ⇒ 一项变多行，块的行结构（以及按行解析的下游）失效。
+    /// 变异：不折叠空白 ⇒ 一项变多行，按行解析的下游全失效。
     #[test]
     fn render_collapses_whitespace_so_each_item_is_one_line() {
         let items = vec![item("  第一行\n\t第二行   第三段  ", TodoStatus::Pending)];
@@ -173,9 +145,7 @@ mod tests {
         );
     }
 
-    /// 超长内容按**字符**截断并加 `…`，绝不切在多字节字符中间。
-    ///
-    /// 变异：改成按字节切片 ⇒ 中文内容会 panic 或产出非法 UTF-8 ⇒ 本用例变红。
+    /// 变异：改成按字节切片 ⇒ 中文内容 panic 或产出非法 UTF-8。
     #[test]
     fn render_truncates_long_content_on_char_boundary() {
         let long = "中".repeat(MAX_CONTENT_CHARS + 50);
@@ -193,8 +163,6 @@ mod tests {
         assert_eq!(content_part.chars().count(), MAX_CONTENT_CHARS + 1);
     }
 
-    /// 条目多到装不下时：块**不超上限**，并给出省略统计。
-    ///
     /// 变异：去掉上限（无条件渲染全部）⇒ 断言变红。
     #[test]
     fn render_caps_block_size_and_reports_omissions() {

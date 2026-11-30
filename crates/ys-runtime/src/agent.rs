@@ -9,33 +9,17 @@ use ys_protocol::BoundarySource;
 use ys_session::Session;
 use ys_tool::{ApprovalHandler, SubagentRunner, ToolRegistry};
 
-/// 一次 `run_turn` 所需的**外部端口**。
-///
-/// **ADR-0010**：会话与配置（当前模型）的所有权归**接线器**，Agent 不持有它们。
-/// 故这些能力经此结构**借用**传入——Agent 只执行、只产出事件。
-///
-/// 选择「端口结构」(a) 而非「多参数」(b)：与会话的端口概念一致，且后续
-/// 再加端口（如工具审批流、记忆）时**不破签名**。
+/// 一次 `run_turn` 所需的外部端口；会话与配置归接线器，Agent 只借用不持有。
 pub struct AgentPorts<'a> {
-    /// 当前模型。`None` = 未配置（`run_turn` **先发 `RunFailed`**，再返回
-    /// [`LoopError::ConfigError`]）。
+    /// 当前模型；`None` = 未配置（`run_turn` 先发 `RunFailed` 再返回 `ConfigError`）。
     pub model: Option<&'a dyn Model>,
-    /// 会话（消息历史）。归接线器所有；`/new` 换的就是它。
+    /// 会话（消息历史），归接线器所有。
     pub session: &'a mut dyn Session,
-    /// 事件出口。归接线器所有。
+    /// 事件出口，归接线器所有。
     pub events: &'a mut dyn EventSink,
-    /// 轮边界控制源（steering 插话 + abort 中止）。`None` = 无边界控制。
-    ///
-    /// 取代了旧的 `CancelToken`：取消与插话共享同一条有序通道，由
-    /// `BasicLoop` 在**轮**边界拉取。
-    ///
-    /// **共享所有权**（`Arc`）而非借用：模型适配器侧需要在 `await` 期间
-    /// 持有**同一份** abort 状态，而它必须 `'static`。
+    /// 轮边界控制源；`None` = 无边界控制。模型适配器需在 `await` 期间共享同一份 abort 状态 ⇒ `Arc`。
     pub boundary: Option<Arc<dyn BoundarySource>>,
-    /// 一次性派发能力（可选）。`None` = 本回合不支持 `subagent` 派发工具。
-    ///
-    /// 由接线器每回合构造并注入（照 `boundary` 的先例）—— 「造子执行环境」的能力
-    /// 归 app 层，`ys-*` 只经此窄接口穿透。
+    /// 一次性派发能力；`None` = 本回合不支持 `subagent` 派发工具。
     pub subagent: Option<&'a dyn SubagentRunner>,
 }
 
@@ -56,18 +40,14 @@ impl<'a> AgentPorts<'a> {
         }
     }
 
-    /// 链式挂载派发能力（`AgentPorts::new` 签名不变，保持既有调用点不动）。
+    /// 链式挂载派发能力。
     pub fn with_subagent(mut self, subagent: &'a dyn SubagentRunner) -> Self {
         self.subagent = Some(subagent);
         self
     }
 }
 
-/// **无状态**执行器。
-///
-/// 持有的是*执行所需*的东西（工具、限制、系统提示、工作目录），
-/// **不持有**会话态（历史、当前模型选择、事件出口、边界控制）——那些归接线器
-/// （ADR-0010）。「当前是哪个会话」由调用方经 [`AgentPorts`] 每次传入。
+/// **无状态**执行器：只持有工具、限制、系统提示与工作目录，不持有会话态。
 pub struct Agent {
     loop_impl: Box<dyn AgentLoop>,
     registry: ToolRegistry,
@@ -100,15 +80,7 @@ impl Agent {
         }
     }
 
-    /// 运行单个 turn。取 `&mut self` 以保证同时只运行一次。
-    ///
-    /// 轮边界控制（steering 注入 / abort 中止）经 [`AgentPorts::boundary`]
-    /// 借用传入 —— Agent 不持有它（与 session / events 同构）。`None` 时
-    /// 行为与历史实现逐字节一致（无插话、无取消）。
-    ///
-    /// **无模型 ≠ 静默空回合**：未配置模型时不启动循环，但会先发
-    /// `RunFailed` 再返回 `ConfigError` —— 每次运行都必须以终局事件收场，
-    /// 否则接线器只能把 `Err` 落进日志，UI 收到零事件。
+    /// 运行单个 turn；取 `&mut self` 保证同时只跑一次，未配模型则先发 `RunFailed` 再返回 `ConfigError`。
     pub async fn run_turn(
         &mut self,
         input: AgentInput,
@@ -116,8 +88,7 @@ impl Agent {
     ) -> Result<RunResult, LoopError> {
         let Some(model) = ports.model else {
             let message = "No model configured. Use /login to configure an API provider.";
-            // 投递失败**不覆盖**原始配置错误（与 `BasicLoop` 的 `let _ = emit(..)`
-            // 同规）：消费者消失时，「没配模型」仍是最能说明问题的原因。
+            // 投递失败不覆盖原始配置错误：消费者消失时「没配模型」仍是最有说明力的原因。
             let _ = ys_event::emit(
                 ports.events,
                 AgentEvent::RunFailed {
@@ -143,9 +114,7 @@ impl Agent {
         self.loop_impl.run_turn(input, &mut ctx).await
     }
 
-    /// 返回工具名称（自有 String 列表）。供 banner/footer 展示可用工具。
-    ///
-    /// ADR-0007 保留：只读查询，不依赖 `&mut Agent`，消费者仍需要。
+    /// 返回工具名称，供 banner/footer 展示可用工具。
     pub fn tool_names(&self) -> Vec<String> {
         self.registry
             .names()
@@ -155,42 +124,21 @@ impl Agent {
     }
 
     /// 返回以 token 计的 model context window 大小。
-    ///
-    /// ADR-0007 保留：只读查询，不依赖 `&mut Agent`。
     pub fn context_window(&self) -> usize {
         self.limits.context_window
     }
 
-    /// 返回**每轮固定开销**的 token 估算（system prompt + 工具表 spec）。
-    ///
-    /// 这部分**每次请求都要重发**，却既不在会话消息里、也不参与压缩切分
-    /// ⇒ 压缩后的「真实占用」= 会话消息估算 **+ 本值**。
-    ///
-    /// **为什么需要暴露**：`/compact`（app 侧第二个调用方）要按**同一口径**
-    /// 报「压完还剩多少」⇒ 需要与自动压缩**同一个**数。
-    ///
-    /// ADR-0007 保留：只读查询，不依赖 `&mut Agent`。
+    /// 返回每轮固定开销（system prompt + 工具表 spec）的 token 估算；压缩后的真实占用 = 会话估算 + 本值。
     pub fn fixed_prompt_tokens(&self) -> usize {
         self.limits.fixed_prompt_tokens
     }
 
-    /// 返回**活对话的 system prompt**（`None` = 未设置）。
-    ///
-    /// **为什么需要暴露**：压缩的摘要调用要**复用活对话前缀**才能命中 KV cache
-    /// （B4 / ADR-0017 决策 10）⇒ 摘要请求的 `system` 必须与主调用**逐字相同**。
-    ///
-    /// ADR-0007 保留：只读查询，不依赖 `&mut Agent`。
+    /// 返回活对话的 system prompt（`None` = 未设置）；压缩摘要调用必须逐字复用它才能命中 KV cache。
     pub fn system_prompt(&self) -> Option<&str> {
         self.system_prompt.as_deref()
     }
 
-    /// 设置 model 的 context window 大小（运行期刷新）。
-    ///
-    /// **为什么需要**：`/login`、`/model` 会在运行中换 provider/model，窗口差可达 16 倍。
-    /// 只在 `build_agent` 解析的话，用户 `/login` 到 1M 模型后仍按旧窗口压缩 ——
-    /// 这正是「1M 模型在 11 万 token 就被压缩」这个 bug 的另一半。
-    ///
-    /// ADR-0007：本 API 由 ADR-0017 覆盖。
+    /// 设置 model 的 context window（运行期刷新：`/login`、`/model` 可换到差 16 倍的窗口）。
     pub fn set_context_window(&mut self, window: usize) {
         self.limits.context_window = window;
     }
@@ -266,9 +214,6 @@ mod tests {
     }
 
     /// 入口即中止：预置 `Abort` → `run_turn` 返回 `Cancelled`。
-    ///
-    /// 取代旧的 `test_cancel_handle_triggers_cancellation`：语义不变
-    /// （`BasicLoop` 在入口边界检查取消，命中后立即返回）。
     #[tokio::test]
     async fn test_abort_boundary_triggers_cancellation() {
         let model = MockModel::new("test");

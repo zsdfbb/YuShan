@@ -1,14 +1,4 @@
-//! 有界信道 `EventSink`（接线器唯一持有 `tokio::mpsc` 的地方）。
-//!
-//! 把 `AgentEvent` 包成 [`Envelope`] 投进有界 `mpsc`。契约见
-//! `docs/arch/gap-closure/design-core-channel.md` §3「移植 1」：
-//! `try_emit` 同步快路径（满则内部缓冲，**不失败**），`emit` 异步慢路径
-//! （先冲 overflow，再发本次；这是背压点）。
-//!
-//! **死锁勘误（实施后）**：自由函数 `ys_event::emit()` 现在**总是**走
-//! `emit().await`，不再先试 `try_emit`。若走同步快路径，信道满时终局事件会被
-//! 缓冲进 `overflow` 并返回 `Ok`，其后无人再冲刷 → 消费者等不到终局事件 →
-//! 死锁，且背压失效。`try_emit` 的唯一消费者是 `Forwarder`（同步回调，不能 await）。
+//! 有界信道 `EventSink`（接线器唯一持有 `tokio::mpsc` 的地方）：满时内部缓冲、`try_emit` 不返回 `Err`；自由函数 `emit()` 总走异步慢路径（先试同步会让终局事件滞留 overflow ⇒ 死锁）。
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -23,10 +13,7 @@ use ys_core::EventError;
 use ys_event::{AgentEvent, EventSink};
 use ys_protocol::{Envelope, LifecyclePolicy, Source};
 
-/// 背压可观测读数（设计修订 R6）。
-///
-/// 由 [`ChannelSink::stats`] 读取，`-p`/`--json` 收尾时经 [`format_stats`]
-/// 渲染到 **stderr**（不污染 stdout 的 JSON / 文本流）。见 `--stats`。
+/// 背压读数：`-p`/`--json` 收尾时经 [`format_stats`] 渲染到 **stderr**（不污染 stdout 的 JSON / 文本流）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelStats {
     /// `try_send` 撞满次数（backpressure 次数）。
@@ -37,8 +24,7 @@ pub struct ChannelStats {
     pub consumer_gone: bool,
 }
 
-/// `ChannelStats` 的共享内核：`ChannelSink` 装箱为 `Box<dyn EventSink>` 后，
-/// 调用方仍能经 [`ChannelStatsHandle`] 读取读数（Arc 共享 + 原子计数）。
+/// `ChannelStats` 的共享内核：装箱为 `Box<dyn EventSink>` 后仍能经 [`ChannelStatsHandle`] 读数。
 #[derive(Debug, Default)]
 struct StatsCell {
     backpressure_waits: AtomicU64,
@@ -46,10 +32,7 @@ struct StatsCell {
     consumer_gone: AtomicBool,
 }
 
-/// 背压读数的跨生命周期句柄：在 `ChannelSink` 被装箱/移交后仍可观测。
-///
-/// 构造方式：[`ChannelSink::stats_handle`]。每次 [`snapshot`](Self::snapshot)
-/// 取当前值（非缓存），故可在 turn 结束后读到终态。
+/// 背压读数的跨生命周期句柄：每次 [`snapshot`](Self::snapshot) 取当前值（非缓存），故 turn 结束后可读终态。
 #[derive(Debug, Clone, Default)]
 pub struct ChannelStatsHandle {
     cell: Arc<StatsCell>,
@@ -66,10 +49,7 @@ impl ChannelStatsHandle {
     }
 }
 
-/// 把背压读数渲染为一行 stderr 摘要；三项全为「无事发生」时返回 `None`
-/// （正常运行时保持 stderr 干净，不刷屏）。
-///
-/// 有事发生的判据：`backpressure_waits > 0 || buffered > 0 || consumer_gone`。
+/// 把背压读数渲染为一行 stderr 摘要；三项全为「无事发生」时返回 `None`（正常运行时保持 stderr 干净）。
 pub fn format_stats(s: &ChannelStats) -> Option<String> {
     if s.backpressure_waits == 0 && s.buffered == 0 && !s.consumer_gone {
         return None;
@@ -94,16 +74,10 @@ fn render_stats(s: &ChannelStats) -> String {
     line
 }
 
-/// 有界信道的 `EventSink`：把 `AgentEvent` 包成 `Envelope` 投递。
-///
-/// overflow 缓冲**长生命周期**（随 sink，不随 `Forwarder` drop），
-/// 由每次 `emit().await` 自动冲掉，故撞满时快路径不失败。
+/// 有界信道的 `EventSink`：overflow 随 sink 长生命周期（不随 `Forwarder` drop），撞满时快路径不失败。
 pub struct ChannelSink {
     tx: mpsc::Sender<Envelope>,
-    /// 仅 `try_send` 撞满时使用；长生命周期，不随 `Forwarder` drop。
-    ///
-    /// 存**已包装好的 `Envelope`**（而非裸 `AgentEvent`）：信封携带包装时的
-    /// `turn`，冲刷时原样发送，故积压跨回合存活也不会被改写成当前回合号（R4）。
+    /// 存**已包装好的 `Envelope`**：携带包装时的 `turn`，冲刷时原样发送 ⇒ 积压跨回合不被改写（R4）。
     overflow: VecDeque<Envelope>,
     source: Source,
     turn: u32,
@@ -113,8 +87,7 @@ pub struct ChannelSink {
 }
 
 impl ChannelSink {
-    /// 新建 sink 与配套接收端。容量由调用方传：
-    /// 交互模式（`-p`/`--json`/TUI）建议 1024，后台长任务 4096。
+    /// 新建 sink 与接收端。容量由调用方传：交互模式建议 1024，后台长任务 4096。
     pub fn new(capacity: usize, policy: LifecyclePolicy) -> (Self, mpsc::Receiver<Envelope>) {
         let (tx, rx) = mpsc::channel(capacity);
         (
@@ -136,9 +109,7 @@ impl ChannelSink {
         Envelope::new(self.source.clone(), self.turn, event)
     }
 
-    /// overflow 变更后同步 `buffered` 读数。
-    ///
-    /// 所有 overflow 写操作都必须经下面三个 `overflow_*` 包装，保证读数不漏更新。
+    /// overflow 变更后同步 `buffered`；所有 overflow 写都必须经下面三个 `overflow_*` 包装。
     #[inline]
     fn sync_buffered(&self) {
         self.stats
@@ -166,8 +137,7 @@ impl ChannelSink {
         env
     }
 
-    /// 顺手冲积压：同步 `try_send` 循环，按序尽力发送。
-    /// 撞满即把**整个信封**放回队首并停止（保序）；消费者消失则记标记并停止。
+    /// 顺手冲积压：同步 `try_send` 循环；撞满或消费者消失即把整个信封放回队首并停止（保序、不丢）。
     fn drain_overflow_best_effort(&mut self) {
         while let Some(env) = self.overflow_pop_front() {
             match self.tx.try_send(env) {
@@ -199,16 +169,12 @@ impl ChannelSink {
         self.mark_consumer_gone();
         match self.policy {
             LifecyclePolicy::ContinueWithoutConsumer => Ok(()), // 丢弃，继续跑
-            // StopWhenConsumerGone 及未来新增变体：交回循环 → 终止
-            // （`#[non_exhaustive]` 强制此处兜底；保守起见不静默丢弃）
+            // StopWhenConsumerGone 及未来变体：交回循环 → 终止（`#[non_exhaustive]` 兜底，不静默丢弃）
             _ => Err(event),
         }
     }
 
-    /// 背压可观测读数（持有**具体** sink 时的便捷读取）。
-    ///
-    /// 仅测试直接调用；生产路径中 sink 已被装箱为 `dyn EventSink`，
-    /// 读数经 [`Self::stats_handle`] 的 [`ChannelStatsHandle`] 读取。
+    /// 背压读数便捷读取（仅测试用；生产路径经 [`Self::stats_handle`] 的 [`ChannelStatsHandle`] 读）。
     #[allow(dead_code)] // 生产读计数走 stats_handle()，此便捷方法目前仅测试用
     pub fn stats(&self) -> ChannelStats {
         self.stats.snapshot()
@@ -226,8 +192,7 @@ impl EventSink for ChannelSink {
         match self.tx.try_send(self.wrap(event)) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(env)) => {
-                // 撞满 → 缓冲，**不算失败**（契约：满时内部缓冲，不得返回 Err）
-                // 存整个信封（含包装时的 turn），冲刷时原样发送
+                // 撞满 → 缓冲，**不算失败**（契约：满时内部缓冲，不得返回 `Err`）；存整个信封保 turn
                 self.stats
                     .cell
                     .backpressure_waits
@@ -244,12 +209,10 @@ impl EventSink for ChannelSink {
         event: AgentEvent,
     ) -> Pin<Box<dyn Future<Output = Result<(), EventError>> + Send + 'a>> {
         Box::pin(async move {
-            // 先按序冲干 overflow —— 背压点在此；信封原样发送，不重新包装，
-            // 故积压事件的 turn 保持包装时的值（不随当前回合漂移）。
+            // 先按序冲干 overflow —— 背压点在此；信封原样发送，turn 不随当前回合漂移
             while let Some(env) = self.overflow_pop_front() {
                 if let Err(SendError(env)) = self.tx.send(env).await {
-                    // 消费者消失：把事件放回队首保留（与 drain 的 Closed 分支一致，
-                    // 不静默丢弃），再按 policy 返回。
+                    // 消费者消失：放回队首保留（与 drain 的 Closed 分支一致），再按 policy 返回
                     self.mark_consumer_gone();
                     self.overflow_push_front(env);
                     return if self.policy == LifecyclePolicy::ContinueWithoutConsumer {
@@ -441,8 +404,7 @@ mod tests {
         assert_eq!(stats.buffered, 3);
     }
 
-    /// 8. 跨回合保真：overflow 事件按**包装时**的 turn 原样投出，
-    ///    不会被冲刷时的当前回合号改写（R4）。
+    /// 8. 跨回合保真：overflow 事件按**包装时**的 turn 原样投出（R4）。
     #[tokio::test]
     async fn overflow_preserves_turn_across_turns() {
         let (mut sink, rx) = ChannelSink::new(1, LifecyclePolicy::StopWhenConsumerGone);
@@ -494,14 +456,7 @@ mod tests {
         assert_eq!(retained.turn, 0);
     }
 
-    /// **死锁回归（关键）**：小容量下经**自由函数** `emit`（总走慢路径）
-    /// 连续投递多于容量的事件，含终局事件在最后，并发消费。
-    ///
-    /// 断言：不挂起（timeout）、全部按序送达、无丢失、终局事件在最后。
-    ///
-    /// 旧实现下本测试必死锁：自由函数先试 `try_emit`，信道满时把事件
-    /// （含终局事件）缓冲进 `overflow` 并返回 `Ok`。`try_emit` 不 yield，
-    /// 生产者一口气跑完；此后无人再冲刷 `overflow`，消费者永远等不到终局事件。
+    /// **死锁回归（关键）**：自由函数 `emit` 总走慢路径 ⇒ 超容量投递也按序送达、终局事件在最后、不挂起。
     async fn assert_no_deadlock_at_capacity(capacity: usize, deltas: usize) {
         let (mut sink, mut rx) = ChannelSink::new(capacity, LifecyclePolicy::StopWhenConsumerGone);
 
@@ -555,11 +510,7 @@ mod tests {
         assert_no_deadlock_at_capacity(2, 6).await;
     }
 
-    /// 自由函数走慢路径时背压确实生效：无消费者时，投递多于容量后
-    /// overflow 不再无界增长（生产者阻塞在 `send().await`，而非无限缓冲）。
-    ///
-    /// 用 `timeout` 证明生产者**确实被阻塞**（这正是背压），
-    /// 而非「假成功」地继续把事件塞进 overflow。
+    /// 慢路径确实背压：无消费者时投满容量后生产者阻塞在 `send().await`（用 timeout 证明），overflow 不无界增长。
     #[tokio::test]
     async fn slow_path_applies_backpressure_when_consumer_stalls() {
         let (mut sink, _rx) = ChannelSink::new(2, LifecyclePolicy::StopWhenConsumerGone);

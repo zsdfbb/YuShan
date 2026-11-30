@@ -1,44 +1,4 @@
-//! 采集工具：打**真实端点**，把响应按原样冻进 `tests/fixtures/`。
-//!
-//! # 这是人工采集工具，**不进 CI**
-//!
-//! 每个测试都带 `#[ignore]` —— 它们要真实 key、真实实例、真实网络，而且**会写仓库里的文件**。
-//! `cargo test --workspace` 只会看到它们被跳过（`ignored` 计数 +5）。
-//!
-//! ```bash
-//! export YUSHAN_SEARCH_DEEPSEEK_KEY=sk-…   # 亦可 export DEEPSEEK_API_KEY（通用名，作为回退）
-//! export YUSHAN_SEARCH_TAVILY_KEY=tvly-…
-//! export YUSHAN_SEARCH_BOCHA_KEY=sk-…
-//! export YUSHAN_SEARCH_FIRECRAWL_KEY=fc-…                  # 必需（ADR-0016 修订：它不免 key）
-//! export YUSHAN_SEARCH_SEARXNG_URL=http://127.0.0.1:8888   # 自建实例（JSON 需开）
-//! cargo test -p ys-tools-web --test harvest -- --ignored --nocapture
-//! # 只采一家：`… -- --ignored harvest_tavily --nocapture`
-//! ```
-//!
-//! 缺哪个 env，对应那条测试就**红**并告诉你要 export 什么 —— 不静默跳过。
-//! （Firecrawl 也一样要 key：官方 API 要求 `Authorization`，不带凭证只会换回一个 401，
-//! 采不到任何有用的东西 —— 见 ADR-0016 的修订。）
-//!
-//! # ⚠️ 跑完请检查 fixture 里没有个人信息
-//!
-//! 脚本能机械保证的只有两条：**拒收 `set-cookie` 头**、**写盘前断言 key 不出现在响应里**
-//! （密钥卫生做成断言，而不是指望人记得）。**做不到**的是响应正文本身 ——
-//! 查询词、站点名、`request_id` / `log_id` 都是对端给的，提交前请自己扫一眼。
-//!
-//! # 为什么每个后端都要「用产品同款请求」
-//!
-//! `ok` / `empty` 两个用例走的是 [`ys_tools_web::plan`] —— 也就是**产品真正会发出去的那条
-//! 请求**（方法 / 路径 / 鉴权头 / 请求体全在里面）。再用 [`ys_tools_web::parse`] 解析回来的
-//! 响应并断言「至少认出 1 条」。于是这份脚本同时是**一次端到端自检**：
-//! 字段名写错、鉴权头写错，在这里就红，而不是等到线上由模型替我们发现。
-//!
-//! `error` 用例是**手搓**的（坏 key / 故意不带 `format=json`）—— 那正是「产品不该发出的
-//! 请求」，只能绕开 `plan` 构造。
-//!
-//! # 一份 fixture = 一个「响应事实」
-//!
-//! 信封形态是 `{status, headers, body}`（不是裸 body）：SearXNG 的静默失败是
-//! **一个 header 事实**（`200 + text/html`），只存 body 测不出。
+//! 人工采集工具（全部 `#[ignore]`、不进 CI、会写仓库文件）：用 `plan` 发**产品同款请求**，把响应按 `{status, headers, body}` 信封冻进 `tests/fixtures/` —— 信封而非裸 body，因为 SearXNG 的静默失败是 `200 + text/html` 这一个 header 事实。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -55,9 +15,7 @@ use ys_tools_web::{
 /// 单次请求的超时。比产品里的预算宽（这是人跑的，宁可等也不愿意少采一份）。
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 「空结果」用例的查询串 —— 挑一个几乎不可能命中的长随机串。
-///
-/// ⚠️ 别用「空字符串」：那在部分后端是**参数错误**（400），会把「空结果」采成「错误」。
+/// 「空结果」用例的查询串：长随机串而非空串（空串在部分后端是 400，会把空结果采成错误）。
 const EMPTY_QUERY: &str = "yushan-zzq9-no-such-page-7f3a4c1e";
 
 /// 取一个必需 env；缺失或为空即**红**（harvest 不做「静默跳过」）。
@@ -65,8 +23,7 @@ fn require_env(name: &str) -> String {
     require_env_any(&[name])
 }
 
-/// 同 [`require_env`]，但接受**多个候选名**（返回第一个非空的）——
-/// Tavily 的项目命名空间名与生态通用名都认。
+/// 同 [`require_env`] 但接受多个候选名（项目命名空间名与生态通用名都认）。
 fn require_env_any(names: &[&str]) -> String {
     for name in names {
         if let Ok(v) = std::env::var(name)
@@ -82,11 +39,7 @@ fn require_env_any(names: &[&str]) -> String {
     )
 }
 
-/// 从**产品那份 `TABLE`** 取这一家的端点（`plan` 用的就是它）—— 这里**刻意不硬编码地址**。
-///
-/// 硬编码会让「改了 `TABLE` 的端点、忘了改脚本」两件事**静默分叉**：脚本继续打旧地址，
-/// 而且**一路绿灯**（T9 review P3）。`key` 由调用方给 —— `error` 用例要用**故意的坏 key**，
-/// 那正是产品不该发出的请求，只能绕开 env 解析自己造。
+/// 从产品那份 `TABLE` 取端点（刻意不硬编码，否则改了表脚本会静默打旧地址且一路绿灯）；`key` 由调用方给以支持坏 key 用例。
 fn backend_of(kind: Kind, key: Option<String>) -> Backend {
     let mut backend = resolve_backends(|k| std::env::var(k).ok())
         .into_iter()
@@ -138,14 +91,7 @@ fn fixture_path(kind: Kind, case: &str) -> PathBuf {
         .join(format!("{}_{case}.json", kind_slug(kind)))
 }
 
-/// 把一份响应**按原样**冻进 `tests/fixtures/<kind>_<case>.json`。
-///
-/// 三件必须发生的事（任何一条不满足就 panic，**绝不写一份可疑的 fixture**）：
-///
-/// 1. **密钥卫生做成断言**（`secrets` 里的任何串出现在正文或响应头里就拒绝写盘）——
-///    fixture 是要进仓库的，而「人记得检查」在深夜跑脚本时必然失效；
-/// 2. **正文必须是合法 UTF-8** —— 信封的 `body` 是字符串，非 UTF-8 无法忠实表示；
-/// 3. **排除 `set-cookie`** —— 唯一会带会话信息的响应头。
+/// 把响应原样冻进 `tests/fixtures/<kind>_<case>.json`：密钥卫生做成断言（含则拒写）、正文须合法 UTF-8、排除 `set-cookie`。
 fn freeze(kind: Kind, case: &str, status: u16, headers: &HeaderMap, body: &[u8], secrets: &[&str]) {
     let text = std::str::from_utf8(body).unwrap_or_else(|e| {
         panic!(
@@ -197,13 +143,7 @@ fn freeze(kind: Kind, case: &str, status: u16, headers: &HeaderMap, body: &[u8],
     );
 }
 
-/// 信封 → **与人读的顺序一致**的 JSON 文本：`status` → `headers` → `body`。
-///
-/// 手工拼，而不是 `to_string_pretty(&json!{…})`：`serde_json::Map` 默认按键名**排序**，
-/// 会把信封排成 `body, headers, status` —— 与本目录**手写件**的顺序不一致，
-/// 于是 harvest 覆写一次就产生满屏「只是换了行序」的 diff，把真正的变化埋掉。
-///
-/// 转义仍交给 `serde_json`（不手搓字符串转义：正文里引号、换行、中文都有）。
+/// 信封 → `status` → `headers` → `body` 的 JSON：手工拼键序（`serde_json::Map` 会按键名排序，覆写就产生满屏行序 diff）。
 fn write_envelope(status: u16, headers: &Map<String, Value>, body: &str) -> String {
     /// JSON 字符串字面量（含转义）。
     fn quoted(s: &str) -> String {
@@ -242,10 +182,7 @@ async fn harvest_ok_like(client: &Client, backend: &Backend, secrets: &[&str]) {
     freeze(backend.kind, "ok", status, &headers, &body, secrets);
 }
 
-/// `empty` 用例：采「对端对空查询回什么」。
-///
-/// **不对状态码下断言**：真正的采集对象就是这个事实（常见是 `200 + results: []`，
-/// 但也可能是 400 / 429）。冻下来 + 把异常状态打出来。
+/// `empty` 用例：采「对端对空查询回什么」，不对状态码下断言（采集对象就是这个事实）。
 async fn harvest_empty(client: &Client, backend: &Backend, secrets: &[&str]) {
     let label = format!("{}/empty", kind_slug(backend.kind));
     let req = plan(client, backend, EMPTY_QUERY, 3)
@@ -261,10 +198,7 @@ async fn harvest_empty(client: &Client, backend: &Backend, secrets: &[&str]) {
 
 // ---------- 五家各一个采集测试 ----------
 
-/// DeepSeek：`POST /v1/tools/search`，`Authorization: Bearer`。
-///
-/// 端点**不硬编码**：由 [`backend_of`] 从产品那份 `TABLE` 经 [`resolve_backends`] 取，
-/// 与 `plan` / `harvest_ok_like` 走的是同一条地址真值。
+/// DeepSeek：`POST /v1/tools/search`，`Authorization: Bearer`（端点由 [`backend_of`] 从产品的 `TABLE` 取）。
 #[tokio::test]
 #[ignore = "人工采集：需真实 key + 真实网络，不进 CI"]
 async fn harvest_deepseek() {
@@ -275,8 +209,7 @@ async fn harvest_deepseek() {
     harvest_ok_like(&client, &backend, &[&key]).await;
     harvest_empty(&client, &backend, &[&key]).await;
 
-    // error 用例：坏 key（真 key 加后缀）。采的是「这家怎么报鉴权失败」。
-    // ⚠️ 卫生断言仍传**真 key** —— 坏 key 以它为前缀，回显里可能带出来。
+    // error 用例：坏 key（真 key 加后缀）采鉴权失败的形态；卫生断言仍传真 key（回显可能带出前缀）。
     let bad = Backend {
         key: Some(format!("{key}-invalid")),
         ..backend.clone()
@@ -302,8 +235,7 @@ async fn harvest_tavily() {
     harvest_ok_like(&client, &backend, &[&key]).await;
     harvest_empty(&client, &backend, &[&key]).await;
 
-    // error 用例：坏 key（真 key 加后缀）。采的是「这家怎么报鉴权失败」。
-    // ⚠️ 卫生断言仍传**真 key** —— 坏 key 以它为前缀，回显里可能带出来。
+    // error 用例：坏 key（真 key 加后缀）采鉴权失败的形态；卫生断言仍传真 key（回显可能带出前缀）。
     let bad = Backend {
         key: Some(format!("{key}-invalid")),
         ..backend.clone()
@@ -341,11 +273,7 @@ async fn harvest_bocha() {
     freeze(Kind::Bocha, "error", status, &headers, &body, &[&key]);
 }
 
-/// Firecrawl：`POST /v2/search`，`Authorization: Bearer`（**必需**）。
-///
-/// 曾经这里允许不配 key（把「keyless 到底行不行」当作要采集的未决项）。**已定案**：
-/// 官方 API 文档要求 `Authorization`，不带凭证只会 401（ADR-0016 修订 / T9 review P1）
-/// —— 那一轮「不带 key 的探测」除了一个 401 之外采不到任何东西，故改为 `require_env`。
+/// Firecrawl：`POST /v2/search`，`Authorization: Bearer` 必需（官方文档要求，不带只回 401）。
 #[tokio::test]
 #[ignore = "人工采集：需真实 key + 真实网络，不进 CI"]
 async fn harvest_firecrawl() {
@@ -370,10 +298,7 @@ async fn harvest_firecrawl() {
     freeze(Kind::Firecrawl, "error", status, &headers, &body, &secrets);
 }
 
-/// SearXNG：`GET /search?q=&format=json`，免 key，地址来自 `YUSHAN_SEARCH_SEARXNG_URL`。
-///
-/// 用**自建实例**（`docker run … searxng/searxng`，`settings.yml` 的
-/// `search.formats` 要含 `json`）。公共实例多数没开 JSON。
+/// SearXNG：`GET /search?q=&format=json`，免 key，地址来自 `YUSHAN_SEARCH_SEARXNG_URL`（`settings.yml` 的 `search.formats` 须含 `json`）。
 #[tokio::test]
 #[ignore = "人工采集：需真实实例（自建 docker 或公共实例）+ 真实网络，不进 CI"]
 async fn harvest_searxng() {
@@ -384,10 +309,7 @@ async fn harvest_searxng() {
     harvest_ok_like(&client, &backend, &[]).await;
     harvest_empty(&client, &backend, &[]).await;
 
-    // error 用例：**故意不带 `format=json`** —— 采的正是设计 §1.5 的**静默失败**
-    // （`200 + text/html`：状态码是成功、正文是完整的搜索页 HTML）。
-    // ⚠️ 这一份比「5xx / 限流」有价值得多：非 2xx 在 fetch_capped 里就被拦了、parse 根本
-    // 看不到；而静默失败**只有 parse 的 ctype 检查**能拦。
+    // error 用例：故意不带 `format=json`，采静默失败（`200 + text/html`）—— 非 2xx 在 fetch_capped 就被拦，只有 parse 的 ctype 检查能拦这一形态。
     let req = client
         .get(format!("{}/search", backend.endpoint.trim_end_matches('/')))
         .query(&[("q", "rust error handling")]);

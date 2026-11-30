@@ -1,30 +1,4 @@
-//! assistant 渲染产物的记忆 + 流式节流（设计 §2.5）。
-//!
-//! **纯 memo 契约**：本模块不参与任何业务逻辑；槽位失效只损失 CPU，绝不改变渲染输出
-//! （不变量 4）。槽位与 transcript 等长，**仅 Assistant 槽位被填充**（其余变体每帧现算，
-//! 是 O(1) 格式化、不解析）。
-//!
-//! 键 = `(槽下标, src.len(), width)`：槽下标即槽位位置，故槽内只存 `(len, width)`。
-//! **必须含 width** —— 库输出对表格依赖宽度（resize 后必须重算）。
-//! 「长度相等即内容相同」的前提：transcript **只增不减**、Assistant 只经**尾部 `push_str`**
-//! 增长（无编辑历史）；用 `debug_assert!` 钉住这条前提。
-//!
-//! **回放（`/resume`）与 `/clear` 都会用更短的内容替换 transcript**（而非追加），
-//! 两者都打破「只增不减」这条前提 ⇒ 调用方**都必须显式 [`RenderCache::reset`]**
-//! （两者共用 `App::reset_for_replay` 这一个清屏入口）。
-//! `/new` **不触**重置（它只换 session 句柄、不清 transcript）；`/resume` 与 `/clear` **触**。
-//!
-//! ⚠️ **不能指望 `sync_len` 自动兜住**：[`RenderCache::sync_len`] 的「缩短」分支只在长度
-//! **变小**时走到。若调用方先 clear、再立刻 extend 到**相同长度**，长度看起来没变，会走
-//! 「增长」分支而**绕过**缩短 ⇒ 等长内容假命中（旧槽位的 `len`/`width` 与新内容恰好相同即
-//! 直接复用旧产物）。故必须显式 `reset()`。
-//!
-//! # 主题不在键里
-//!
-//! 槽位存的是**已上色**的 `Line`，而键只有 `(len, width)` —— 换主题若不作废，屏上就是旧配色。
-//! 故换主题必须走显式的 [`RenderCache::set_theme`]（比值 ⇒ 色板变了才全量作废），
-//! **不把主题塞进键**：逐槽记一份色板等于给每个槽位多一份状态，而切主题是低频操作，
-//! 全量作废的代价可接受。
+//! assistant 渲染产物的记忆 + 流式节流：键为 `(槽下标, src.len(), width)`，仅 Assistant 槽位被填充；回放与 `/clear` 替换 transcript 后**必须显式 [`RenderCache::reset`]** —— 等长替换会绕开 `sync_len` 的缩短分支而假命中。
 
 use std::time::{Duration, Instant};
 
@@ -54,11 +28,7 @@ struct Slot {
     forced: bool,
 }
 
-/// [`RenderCache::lines_for`] 的返回：行 + **这份行是否滞后于源**。
-///
-/// `stale = true` 只可能出现在流式节流窗口内 —— 此时返回的是上一帧的（更短的）产物。
-/// 它存在的唯一理由：让调用方能区分「源已渲染完」与「源还在长、这是旧图」。
-/// 若把后者当成前者记住，那一条就会**永久**停在半句话上（`layout::EntryMemo.sig` 契约）。
+/// [`RenderCache::lines_for`] 的返回：行 + **这份行是否滞后于源**；`stale` 只出现在节流窗口内，调用方若把它当成「源已渲染完」记下，那一条会**永久**停在半句话上。
 pub(crate) struct Rendered<'a> {
     /// 渲染产物（借用缓存槽位）。
     pub lines: &'a [Line<'static>],
@@ -66,9 +36,7 @@ pub(crate) struct Rendered<'a> {
     pub stale: bool,
 }
 
-/// 让只关心「拿到行」的调用方（测试与退出回放）继续按切片用 —— `.iter()` / `.len()` /
-/// 索引都能直接写在返回值上，不必逐处改成 `.lines`。**`stale` 必须显式读**，
-/// 不存在隐式丢弃。
+/// 让只关心「拿到行」的调用方继续按切片用；**`stale` 必须显式读**，不存在隐式丢弃。
 impl<'a> std::ops::Deref for Rendered<'a> {
     type Target = [Line<'static>];
     fn deref(&self) -> &Self::Target {
@@ -76,28 +44,19 @@ impl<'a> std::ops::Deref for Rendered<'a> {
     }
 }
 
-/// assistant 渲染产物的记忆缓存 + 流式节流状态。
-///
-/// 节流状态**存在本结构内**（它记住每条上次算出什么、何时算的），令布局同步
-/// （[`crate::layout`]）与画面读到**同一份**上次产物 —— 否则滚动按新内容、画面按旧内容，
-/// 二者错位（设计 §2.5 边界 ①，风险 R11）。
+/// assistant 渲染产物的记忆缓存 + 流式节流状态（节流状态存在本结构内，令布局与画面读到同一份上次产物）。
 pub(crate) struct RenderCache {
     slots: Vec<Option<Slot>>,
     /// 最近一次被 `lines_for` 请求的槽位 —— `sync_len` 增长时据此把「上一条」标记为结束。
     streaming: Option<usize>,
-    /// 超长单条（`> MAX_CACHED_SRC`）的**暂存产物**：只服务退化路径，**不写 slot**（内存意图：
-    /// 超长单条真的不入缓存，设计 §2.5）。每次退化渲染覆写它。
+    /// 超长单条（`> MAX_CACHED_SRC`）的**暂存产物**：只服务退化路径，**不写 slot**，每次退化渲染覆写它。
     scratch: Vec<Line<'static>>,
-    /// 当前色板。**只由 [`RenderCache::set_theme`] 改**，且不参与命中判定（键仍是
-    /// `(len, width)`）—— 它唯一的用途是「换主题 ⇒ 全量作废」的比值判据。
-    // 消费方是 `App::set_theme`（`app.rs`）→ `RenderCache::set_theme`，两者同步落地；
-    // 在接线前这里只有本模块的用例读它。与 `SyncResult::recomputed_entries` 同一处置。
+    /// 当前色板。**只由 [`RenderCache::set_theme`] 改**，不参与命中判定（键仍是 `(len, width)`）；非测试构建下只被本模块用例读。
     #[allow(dead_code)]
     theme: Palette,
 }
 
-/// 手写而非 `derive`：[`Palette`] 刻意不实现 `Default`（无主题的色板没有合理默认值），
-/// 故这里显式取 [`ThemeKind::default`] 的色板作为初始状态。
+/// 手写而非 `derive`：[`Palette`] 刻意不实现 `Default`，故这里显式取 [`ThemeKind::default`] 的色板。
 impl Default for RenderCache {
     fn default() -> Self {
         Self {
@@ -110,11 +69,7 @@ impl Default for RenderCache {
 }
 
 impl RenderCache {
-    /// 令槽位数量与 transcript 对齐（transcript 只增不减；缩短按「会话重置」语义截掉尾部）。
-    ///
-    /// **增长即意味着「上一条」结束**：正在流式增长的那条（`streaming`）不再是尾部，标记其
-    /// `forced`，使下一次取用忽略节流、做一次完整渲染 —— 否则该条最后一段增量会永久停留
-    /// 不显示（设计 §2.5 边界 ②）。
+    /// 令槽位数量与 transcript 对齐；**增长即意味着「上一条」结束**，标记其 `forced` 以免最后一段增量永久不显示。
     pub fn sync_len(&mut self, transcript_len: usize) {
         if transcript_len > self.slots.len() {
             if let Some(prev) = self.streaming
@@ -131,14 +86,7 @@ impl RenderCache {
         }
     }
 
-    /// 作废 `idx` 及其之后的全部槽位 —— **作废尾部**专用：transcript 被截短、随后同一槽位
-    /// 会装上**另一段**文本（流式尝试作废后重放，见 `App::discard_stream_attempt`）。
-    ///
-    /// 必须显式作废，不能靠 [`Self::sync_len`] 兜：重放把长度补回原值时，若新文本更短，
-    /// 旧槽位仍满足 `width` 相同且 `src.len() >= slot.len` ⇒ 缓存命中并返回**已作废的**产物
-    /// （且能绕过 [`Self::lines_for`] 里「源文本只增不减」的 `debug_assert`）。
-    ///
-    /// `streaming` 指向被作废的槽位时归零：它只用于「增长即上一条结束」的收尾。
+    /// 作废 `idx` 及其之后的全部槽位 —— 流式尝试被丢弃后重放同一槽位时必须显式作废，不能靠 [`Self::sync_len`] 兜。
     pub fn reset_from(&mut self, idx: usize) {
         self.slots.truncate(idx);
         if self.streaming.is_some_and(|s| s >= idx) {
@@ -146,25 +94,13 @@ impl RenderCache {
         }
     }
 
-    /// 清空全部槽位 —— **回放（`/resume`）专用**：transcript 将被整体替换，任何按「槽下标」
-    /// 记忆的产物都已失效（见模块头的不变量与等长碰撞陷阱）。
-    ///
-    /// `streaming` 一并归零，避免它继续指向已被丢弃的槽位。`scratch` **不清**：它只服务超长
-    /// 单条的退化路径，每次退化渲染都**整体覆写**它，且不参与任何命中判定 —— 留着既不污染
-    /// 输出、也不会造成误命中。
-    ///
-    /// 消费方是 app 侧的 `reset_for_replay`（`/resume`）。
+    /// 清空全部槽位 —— **回放（`/resume`）专用**，transcript 将被整体替换；`scratch` 不清（每次退化渲染都整体覆写它，不参与命中判定）。
     pub fn reset(&mut self) {
         self.slots.clear();
         self.streaming = None;
     }
 
-    /// 换主题 ⇒ 所有渲染产物作废（槽位里存的是**已上色**的行，而键不含主题）。
-    ///
-    /// **色板未变时直接返回**：主题浮层逐键预览会反复调用它，同值重入不该白清一屏产物。
-    ///
-    /// 与 [`Self::reset`] 的区别只有一条：本函数记住新色板，`reset()` 不改它（`/resume`
-    /// 的回放清屏与主题无关，两者语义不得混）。
+    /// 换主题 ⇒ 所有渲染产物作废（槽位里存的是**已上色**的行，而键不含主题）；**色板未变时直接返回**，主题浮层逐键预览不该白清一屏。
     // 消费方是 `App::set_theme`（`app.rs`，唯一失效入口）。
     #[allow(dead_code)]
     pub fn set_theme(&mut self, palette: Palette) {
@@ -175,32 +111,14 @@ impl RenderCache {
         self.reset();
     }
 
-    /// 显式标记某槽位「该条结束」：下次取用忽略节流、必算。
-    ///
-    /// 与 [`Self::sync_len`] 的增长路径互补 —— 当该条结束**不必**紧跟一条新 transcript 行
-    /// （例如 turn 结算而不追加行）时，由调用方显式收尾。
+    /// 显式标记某槽位「该条结束」：下次取用忽略节流、必算（该条结束不必紧跟一条新 transcript 行时用）。
     pub fn finish(&mut self, idx: usize) {
         if let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) {
             slot.forced = true;
         }
     }
 
-    /// 取该槽位的渲染行：命中则复用，否则调 [`md::render`] 并记住。
-    ///
-    /// 命中规则（宽度不同、`forced`、超长单条一律不命中）：
-    /// - **内容相同**（`src.len()` 与宽度都与上次一致）⇒ **永久命中**，与 `now` 无关；
-    /// - **正在增长**（`src.len()` 变大）⇒ 距上次渲染 < [`RENDER_THROTTLE`] 时沿用上次产物，
-    ///   到点则重算。节流让"增长中的那条"不被每个 delta 整条重解析（设计 §2.5）。
-    ///
-    /// `now` **必须由调用方注入** —— 本模块不得调用 `Instant::now()`，否则节流无法确定性单测。
-    ///
-    /// **借用纪律（设计 §2.3）**：返回的切片生命周期**绑在调用方持有的 `RefMut` 守卫上** ——
-    /// 不得带出守卫作用域。唯一正确写法是在守卫内 clone 进目标：
-    /// ```ignore
-    /// { let mut c = app.md_cache.borrow_mut();
-    ///   out.extend(c.lines_for(i, s, w, styles, now).iter().cloned()); }
-    /// ```
-    /// 缓存省的是**解析**、不是拷贝；每次命中仍会 clone 一遍。**不得重入** `borrow_mut()`。
+    /// 取该槽位的渲染行：命中则复用，否则调 [`md::render`] 并记住；`now` **必须由调用方注入**（否则节流无法确定性单测），返回切片不得带出 `RefMut` 守卫、不得重入 `borrow_mut()`。
     pub fn lines_for(
         &mut self,
         idx: usize,
@@ -220,13 +138,11 @@ impl RenderCache {
                 && (slot.len == src.len()
                     // 键未变（内容相同）⇒ 永久命中，与时刻无关。
                     || (src.len() > slot.len
-                        // 正在增长：键（len）每 delta 都变，整条重解析收益为零 ——
-                        // 节流窗口内沿用上次产物（设计 §2.5）。到点则落到下面重算。
+                        // 正在增长：键（len）每 delta 都变，整条重解析收益为零 ⇒ 节流窗口内沿用上次产物。
                         && now.saturating_duration_since(slot.rendered_at) < RENDER_THROTTLE))
         });
         if oversized {
-            // 超长单条**不入缓存**：渲染进 scratch 并返回，不写 slot（内存意图，设计 §2.5）。
-            // 不写 slot ⇒ 每次取用都重算（`hit` 已因 oversized 恒 false）。非重入 `borrow_mut`。
+            // 超长单条**不入缓存**：渲染进 scratch 并返回，不写 slot ⇒ 每次取用都重算（非重入 `borrow_mut`）。
             self.scratch = md::render(src, width, styles);
             self.streaming = Some(idx);
             return Rendered {
@@ -234,10 +150,7 @@ impl RenderCache {
                 stale: false,
             };
         }
-        // **产物是否滞后于源**：命中但源已更长 ⇒ 本次返回的是上一帧的（更短）产物。
-        // 这只能发生在节流窗口内（`hit` 的第二条分支）。调用方若把这个中间态当成
-        // 「这份源已经渲染完」记下来，那一条就会永久停在半句话上 —— 见 layout 的
-        // `EntryMemo.sig` 契约。
+        // **产物是否滞后于源**：命中但源已更长 ⇒ 本次返回的是上一帧的（更短）产物（只在节流窗口内发生）。
         let stale = hit && src.len() > self.slots[idx].as_ref().map_or(0, |s| s.len);
         if !hit {
             // 「长度相等即内容相同」的前提：同宽度下源文本只增不减。
@@ -348,8 +261,7 @@ mod tests {
         assert_eq!(md::render_calls(), 1, "窗口内应复用、不重算");
     }
 
-    /// 键的**长度**要素独立失效：同宽度、同内容长度 ⇒ 永久命中；长度一变（且过了节流窗口）
-    /// ⇒ 必重算。（节流窗口内增长沿用上次产物，故这里把时刻推到窗口之外以隔离「长度」因素。）
+    /// 键的**长度**要素独立失效：同宽度、同内容长度 ⇒ 永久命中；长度一变（且过了节流窗口）⇒ 必重算。
     #[test]
     fn len_change_forces_rerender_after_window() {
         md::reset_render_calls();
@@ -506,15 +418,7 @@ mod tests {
         assert_eq!(md::render_calls(), 2);
     }
 
-    /// **N6（最易假绿）**：回放用等长内容**替换** transcript 时，不得复用旧槽位的产物。
-    ///
-    /// 构造两条**字节长度相同、width 也相同**的 assistant 文本（`"AAAA"` / `"BBBB"`）：
-    /// 键 = `(槽下标, src.len(), width)` 三者全同，若不清槽位就会命中 A 的产物。
-    /// 又因 `reset()` 后立刻渲染到**相同长度**，`sync_len` 的「缩短」分支不会走到（长度没变小）
-    /// —— 这正是「不能指望 `sync_len` 自动兜住、必须显式 `reset()`」的原因。
-    ///
-    /// **变异自检**：把 `reset()` 里的 `self.slots.clear();` 注释掉 ⇒ 本用例必须**红**
-    /// （`lines_for` 得到 `"AAAA"`；且渲染调用数停在 1）。
+    /// **N6（最易假绿）**：回放用**等长**内容替换 transcript 时，不得复用旧槽位的产物。
     #[test]
     fn n6_reset_prevents_equal_length_collision() {
         md::reset_render_calls();
@@ -624,19 +528,7 @@ mod tests {
         );
     }
 
-    /// **N13 首帧基准（`#[ignore]`）**：量 `/resume` **新增**的那笔成本 —— `reset()` 之后
-    /// **首帧**把整段历史全部重渲染一遍（每条 assistant 重解析 markdown）。先渲染一轮把槽位
-    /// 占上再 `reset()`，复刻「已有旧会话 → 回放替换」的真实产品路径（空 cache 上 `reset()`
-    /// 是 no-op，量不到等长碰撞面）。
-    ///
-    /// 只量首帧，**不**量稳态每帧的 `line_count` —— 后者是任何长会话今天就在付的既有成本，
-    /// 与本改动无关（设计 I7）。断言不做硬失败，仅 `eprintln!` 出耗时供人读；100 ms 是给人看的
-    /// 参照阈值（设计 I7）。
-    ///
-    /// 之所以是本模块内的**内联**单测而非 `tests/replay_bench.rs`：`RenderCache` 是
-    /// `pub(crate)`，集成测试文件访问不到。
-    ///
-    /// 运行：`cargo test -p ys-tui-coding --release n13_first_frame_baseline -- --ignored --nocapture`
+    /// **N13 首帧基准（`#[ignore]`）**：量 `/resume` **新增**的首帧重渲染成本（先渲染一轮占满槽位再 `reset()`），只 `eprintln!` 耗时、不做硬失败。
     #[test]
     #[ignore = "基准，需 --release --ignored --nocapture 手动读耗时"]
     fn n13_first_frame_baseline() {
@@ -655,9 +547,7 @@ mod tests {
             .collect();
         let total_bytes: usize = docs.iter().map(|s| s.len()).sum();
 
-        // 复刻 `/resume` 的**真实**失效路径：先有一屏旧产物（槽位已填），再 `reset()` 整体
-        // 失效，然后量重渲首帧。空 cache 上 `reset()` 是 no-op，量不到「等长旧槽位」这一
-        // 真正会走的碰撞面（cache.rs 模块头 / I6）。
+        // 复刻 `/resume` 的真实失效路径：空 cache 上 `reset()` 是 no-op，量不到等长旧槽位的碰撞面。
         let mut cache = RenderCache::default();
         let warm = Instant::now();
         for (i, src) in docs.iter().enumerate() {
@@ -689,8 +579,7 @@ mod tests {
         assert_eq!(docs.len(), N, "基准规模自检（不参与性能断言）");
     }
 
-    /// 产物里出现的**前景色集合**（去重后按出现顺序排）—— 比「产物不同」更精确：
-    /// 换主题必须真的换成另一套颜色，而不是仅仅多算一次。
+    /// 产物里出现的**前景色集合**（去重后按出现顺序排）：换主题必须真的换成另一套颜色，而不是仅仅多算一次。
     fn fg_colors(lines: &[Line<'static>]) -> Vec<ratatui::style::Color> {
         let mut out = Vec::new();
         for line in lines {
@@ -708,11 +597,7 @@ mod tests {
         out
     }
 
-    /// **主题进失效判据（缓存层）**：换主题后即便 `(槽下标, src.len(), width)` 全同，
-    /// 也不得复用旧槽位的产物 —— 槽里存的是**已上色**的行，键里却没有主题。
-    ///
-    /// **变异自检**：把 `set_theme` 改成空操作（或删掉它的 `self.reset()`）⇒ 本用例必须**红**
-    /// （第二次取到的是 A 的旧产物：颜色集合不变、渲染调用数仍为 1）。
+    /// **主题进失效判据（缓存层）**：换主题后即便 `(槽下标, src.len(), width)` 全同，也不得复用旧槽位的产物。
     #[test]
     fn set_theme_invalidates_rendered_slots() {
         md::reset_render_calls();
@@ -766,11 +651,7 @@ mod tests {
         }
     }
 
-    /// **同值 `set_theme` 不白清缓存**：主题浮层逐键预览会反复调用它，色板没变时
-    /// 不得把已渲染产物丢掉重算。
-    ///
-    /// **变异自检**：删掉 `set_theme` 开头那句 `if palette == self.theme { return; }`
-    /// ⇒ 本用例必须**红**（渲染调用数会涨到 2）。
+    /// **同值 `set_theme` 不白清缓存**：主题浮层逐键预览会反复调用它，色板没变时不得把已渲染产物丢掉重算。
     #[test]
     fn set_theme_with_same_palette_keeps_cache() {
         md::reset_render_calls();

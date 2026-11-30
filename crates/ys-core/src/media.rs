@@ -1,20 +1,8 @@
-//! 图像媒体：容器格式嗅探与细节偏好的**纯函数**（零 IO、零依赖）。
-//!
-//! 本模块只吃前缀字节，不打开文件、不解码像素、不引入图像库。判定**只看内容**，
-//! 不看扩展名 —— 一个叫 `x.png` 实为 JPEG 的文件必须判成 [`ImageFormat::Jpeg`]。
-//!
-//! 两条对外契约：
-//!
-//! - [`ImageDetail`] / [`ImageFormat`] 的 serde 形态是**小写**（`"high"` / `"png"`），
-//!   因为它们会落进会话 JSONL、并出现在给模型/用户看的占位文案里。
-//! - [`sniff_image`] **绝不 panic**：头不足、魔数不匹配、尺寸字段异常一律返回 `None`。
+//! 图像媒体：只吃前缀字节判容器格式与尺寸的纯函数（零 IO、零依赖），结果不 panic。
 
 use serde::{Deserialize, Serialize};
 
-/// 图像容器格式，按**内容**判定（不认扩展名）。
-///
-/// serde 形态是**对外契约**：落盘为 `"png"` / `"jpeg"` / `"webp"` 等小写形态，
-/// 因为同一个拼写也出现在给用户看的占位文案（`(detected: bmp)`）里。
+/// 图像容器格式，按**内容**判定（不认扩展名）；serde 小写拼写是落盘与占位文案共用的对外契约。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ImageFormat {
@@ -39,19 +27,13 @@ impl ImageFormat {
         }
     }
 
-    /// 是否属于**视觉模型普遍接受**的四种（PNG / JPEG / GIF / WebP）。
-    ///
-    /// BMP / TIFF 判为 `false`：它们能被嗅探出尺寸，但不能直接送进视觉请求，
-    /// 调用方据此改走文本占位而不是发出去等 provider 报错。
+    /// 是否属于**视觉模型普遍接受**的四种；BMP / TIFF 为 `false`，调用方据此刻走文本占位而不是发出去等 provider 报错。
     pub fn is_vision_supported(self) -> bool {
         matches!(self, Self::Png | Self::Jpeg | Self::Gif | Self::WebP)
     }
 }
 
-/// 图像细节偏好的**意图值**。
-///
-/// 它是数据（用户/模型的意图），不是 wire 值：各 provider 的拼写由适配器翻译，
-/// 不认识该字段的 provider 由适配器**丢弃**。
+/// 图像细节偏好的**意图值**，不是 wire 值：拼写翻译与丢弃归适配器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ImageDetail {
@@ -63,10 +45,7 @@ pub enum ImageDetail {
     Auto,
 }
 
-/// 随工具结果一起回喂给模型的媒体附件。
-///
-/// 只存**路径与意图**，不存字节 —— 字节在适配器出站时现读（design.md §3.7）。
-/// 落盘形态是对外契约：`{"Image":{"path":"…","detail":"high"}}`（外部标签，serde 默认表示）。
+/// 随工具结果一起回喂给模型的媒体附件；只存路径与意图，不存字节（出站时现读）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MediaAttachment {
     Image {
@@ -77,13 +56,7 @@ pub enum MediaAttachment {
     },
 }
 
-/// 从文件头字节判定格式与像素尺寸。
-///
-/// 返回 `None` 表示：头不足、魔数不匹配、或尺寸字段异常（含任一维为 0）。
-/// **绝不 panic** —— 所有切片都走 `.get(..)`，任何越界都退化成 `None`。
-///
-/// 支持 PNG / JPEG / GIF / WebP（VP8 / VP8L / VP8X）/ BMP / TIFF（小端与大端）。
-/// 尺寸只读头里的字段，不解码像素：解压炸弹的防线不在本函数。
+/// 从文件头字节判定格式与像素尺寸；头不足 / 魔数不匹配 / 尺寸字段异常（含任一维为 0）一律 `None`，**绝不 panic**。
 pub fn sniff_image(head: &[u8]) -> Option<(ImageFormat, u32, u32)> {
     let (format, dims) = if head.starts_with(b"\x89PNG\r\n\x1a\n") {
         (ImageFormat::Png, png_dims(head)?)
@@ -113,9 +86,7 @@ pub fn sniff_image(head: &[u8]) -> Option<(ImageFormat, u32, u32)> {
     Some((format, w, h))
 }
 
-/// PNG：`IHDR` 恒是第一个 chunk，宽高是 chunk 体内的两个大端 u32。
-///
-/// 文件布局：8 字节魔数 + 4 字节 chunk 长度 + `IHDR`(12..16) + 宽(16..20) + 高(20..24)。
+/// PNG：`IHDR` 恒是第一个 chunk，宽高是 chunk 体内 16..20 / 20..24 的两个大端 u32。
 fn png_dims(head: &[u8]) -> Option<(u32, u32)> {
     if head.get(12..16)? != b"IHDR".as_slice() {
         return None;
@@ -130,20 +101,14 @@ fn gif_dims(head: &[u8]) -> Option<(u32, u32)> {
     Some((u32::from(w), u32::from(h)))
 }
 
-/// BMP：`BITMAPINFOHEADER` 的宽高是有符号 32 位小端，取绝对值。
-///
-/// 高度为负表示 top-down 位图（行序从上到下），其**绝对值**才是像素行数。
-/// 偏移是文件偏移：`BM`(0..2) + `BITMAPFILEHEADER` 余下 12 字节 + DIB 头长度(14..18)
-/// + 宽(18..22) + 高(22..26)。
+/// BMP：宽（18..22）高（22..26）是有符号小端 i32，高度为负表示 top-down，取绝对值。
 fn bmp_dims(head: &[u8]) -> Option<(u32, u32)> {
     let w = le_i32(head.get(18..)?)?;
     let h = le_i32(head.get(22..)?)?;
     Some((w.unsigned_abs(), h.unsigned_abs()))
 }
 
-/// WebP：`RIFF` + `WEBP` 之后按子 chunk 分三种容器，宽高各在各自子头里。
-///
-/// 子格式签名在 12..16；各子格式字段的偏移都是**文件偏移**。
+/// WebP：`RIFF` + `WEBP` 后在 12..16 分 VP8 / VP8L / VP8X 三种容器，宽高各在各自子头里。
 fn webp_dims(head: &[u8]) -> Option<(u32, u32)> {
     match head.get(12..16)? {
         // 有损：帧头里的 14 位宽 / 14 位高各带 2 位缩放，故用 `& 0x3FFF` 截出量级。
@@ -167,15 +132,7 @@ fn webp_dims(head: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// TIFF：IFD0 里 tag 256 / 257 是宽高，`little` 决定字节序。
-///
-/// 布局：4 字节签名后的 4 字节是 IFD0 的**文件偏移**（相对文件起点，不是相对签名之后），
-/// IFD0 自身是条目数（u16）+ 每项 12 字节的条目（tag / 类型 / 数量 / 值）。
-/// 只有 SHORT(3) 与 LONG(4) 是内联在值字段里的标量 —— 其余类型（如 RATIONAL）一律不猜。
-///
-/// 条目区必须**完整**落入给定的头里：SHORT 的值只占值字段的低 2 字节，若只看这 2 字节，
-/// 被截断的头也会给出一个看似合理的尺寸。要求整个 IFD0 条目区在头内，才满足
-/// 「头不足 ⇒ `None`」的总契约。
+/// TIFF：IFD0 里 tag 256 / 257 是宽高，`little` 决定字节序；条目区必须完整落在头内，否则截断的头会给出看似合理的尺寸。
 fn tiff_dims(head: &[u8], little: bool) -> Option<(u32, u32)> {
     let read16 = |b: &[u8]| -> Option<u16> {
         let arr: [u8; 2] = b.get(..2)?.try_into().ok()?;
@@ -221,8 +178,7 @@ fn tiff_dims(head: &[u8], little: bool) -> Option<(u32, u32)> {
     Some((width?, height?))
 }
 
-/// JPEG：逐段走到 `SOFn`（`0xC0`–`0xCF`，排除 `C4` DHT / `C8` JPG / `CC` DAC），
-/// 段内 +5..7 是高、+7..9 是宽（大端 u16，相对标记起始偏移）。
+/// JPEG：逐段走到 `SOFn`（`0xC0`–`0xCF`，排除 `C4` DHT / `C8` JPG / `CC` DAC），段内 +5..7 是高、+7..9 是宽（大端 u16）。
 fn jpeg_dims(head: &[u8]) -> Option<(u32, u32)> {
     let mut i = 2;
     while i + 3 < head.len() {
@@ -286,10 +242,7 @@ fn le24(b: &[u8]) -> Option<u32> {
 mod tests {
     use super::*;
 
-    // ---- 夹具：手工构造的**最小**合法头 ----
-    //
-    // 每个夹具的长度都恰是嗅探所需的最少字节数：这样「逐字节截断」的用例里，
-    // 任何真前缀（长度 < len）都必然返回 `None`，不需要额外的长度阈值。
+    // ---- 夹具：手工构造的**最小**合法头（恰为嗅探所需字节数，故任何真前缀必返回 `None`）----
 
     fn png_head(w: u32, h: u32) -> Vec<u8> {
         let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -364,8 +317,7 @@ mod tests {
         v
     }
 
-    /// TIFF：签名 + IFD0 偏移(8) + 条目数(2) + tag 256 / 257 两条。
-    /// `kind` 是值类型：3 = SHORT（内联 2 字节）或 4 = LONG（内联 4 字节）。
+    /// TIFF：签名 + IFD0 偏移(8) + 条目数(2) + tag 256 / 257 两条；`kind` 3 = SHORT、4 = LONG。
     fn tiff_head(w: u32, h: u32, little: bool, kind: u16) -> Vec<u8> {
         fn u16b(v: u16, little: bool) -> [u8; 2] {
             if little {
@@ -498,8 +450,7 @@ mod tests {
         assert_eq!(sniff_image(&jpeg_head(100, 0)), None);
         assert_eq!(sniff_image(&gif_head(0, 480)), None);
         assert_eq!(sniff_image(&webp_vp8_head(300, 0)), None);
-        // VP8L / VP8X 的字段存的是「尺寸-1」，故最小可表达尺寸是 1x1；零尺寸只能由
-        // 直接存尺寸的格式（PNG / JPEG / GIF / BMP / TIFF）构造出来。
+        // VP8L / VP8X 存的是「尺寸-1」，故零尺寸只能由直接存尺寸的格式（PNG / JPEG / GIF / BMP / TIFF）构造。
         assert_eq!(sniff_image(&bmp_head(0, 9)), None);
         assert_eq!(sniff_image(&bmp_head(7, 0)), None);
         assert_eq!(sniff_image(&tiff_head(0, 720, true, 3)), None);
@@ -579,9 +530,6 @@ mod tests {
     // ---- 不 panic 的证明 ----
 
     /// 把每种格式的合法头逐字节截断到 0..len，**全部**返回 `None` 且不 panic。
-    ///
-    /// 夹具长度恰为嗅探所需的最小值 ⇒ 任何真前缀都缺字段，`None` 是唯一正确结果；
-    /// 同时这条用例把「越界访问」这类 panic 源全部走一遍。
     #[test]
     fn every_prefix_of_a_valid_head_is_rejected_without_panicking() {
         let heads = [

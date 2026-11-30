@@ -1,11 +1,4 @@
-//! 模型调用**超时 + 有界重试**的端到端验收（ADR-0028）。
-//!
-//! 用**本地回环 TCP mock 服务器**驱动 [`OpenAICompatibleModel::complete`]：
-//! 按预设序列逐个返回响应、记录请求数，覆盖空闲超时、`x-should-retry` 头、
-//! 额度名单否决、状态码分类、`Retry-After` 硬上限、已吐 delta 不重试、退避日志。
-//!
-//! 回环地址需绕过代理：用 `reqwest::Client` 的 `.no_proxy()` 直连，**不改进程级 env**
-//! （同 binary 内并行测试改 env 会数据竞争）；端口交给内核分配（`bind(:0)`）避免撞名。
+//! 模型调用超时 + 有界重试的端到端验收：本地回环 TCP mock 服务器按预设序列应答并记录请求数；`.no_proxy()` 直连且不改进程级 env（同 binary 内并行测试改 env 会数据竞争），端口交给内核分配。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -22,9 +15,7 @@ use ys_model_openai_compat::{
 };
 use ys_protocol::{Boundary, QueueBoundarySource};
 
-// ---------------------------------------------------------------------------
-// 本地 mock HTTP 服务
-// ---------------------------------------------------------------------------
+// ---- 本地 mock HTTP 服务 ----
 
 /// 一条预设响应。
 #[derive(Clone)]
@@ -39,13 +30,9 @@ enum Reply {
     Sse(Vec<u8>),
     /// 200 + 一段 SSE 后**保持连接沉默**（不关、不再发字节）——用于流空闲超时。
     SseThenSilence(Vec<u8>),
-    /// 200 + 一段 SSE 后**立即关闭**，且 `Content-Length` 声明得比实发字节大 ——
-    /// 客户端读到 delta 后连接关闭，hyper 判定消息不完整 ⇒ 传输层错误。
-    /// 用于「已吐 delta 后断连」。
+    /// 200 + 一段 SSE 后立即关闭，且 `Content-Length` 声明得比实发字节大：hyper 判定消息不完整 ⇒ 传输层错误（用于「已吐 delta 后断连」）。
     SseThenTruncate(Vec<u8>),
-    /// **先睡一段**再回 200 + SSE —— 用于「请求已发出、服务端尚未应答」的窗口。
-    ///
-    /// 头**不**提前发（否则客户端会认为响应头已到，进入流阶段）。
+    /// 先睡一段再回 200 + SSE，且头不提前发（否则客户端会进入流阶段）。
     DelayThenSse { delay: Duration, sse: Vec<u8> },
 }
 
@@ -127,8 +114,7 @@ fn handle_connection(
     requests: &Arc<Mutex<Vec<String>>>,
     stop: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    // 监听 socket 非阻塞（accept 轮询 stop 需要）；macOS/BSD 上 accept 返回的连接
-    // 会继承 O_NONBLOCK，导致后续 `set_read_timeout` 被忽略。显式复位为阻塞。
+    // macOS/BSD 上 accept 返回的连接会继承监听 socket 的 O_NONBLOCK，导致 `set_read_timeout` 被忽略，故显式复位为阻塞。
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
 
@@ -220,8 +206,7 @@ fn handle_connection(
             Ok(())
         }
         Reply::DelayThenSse { delay, sse } => {
-            // 头也延后发：客户端在整个 `delay` 内都停在「等待响应头」，
-            // 即发送阶段的 `select!` 里。
+            // 头也延后发：客户端在整个 `delay` 内都停在发送阶段的 `select!` 里等响应头。
             std::thread::sleep(*delay);
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -234,9 +219,7 @@ fn handle_connection(
     }
 }
 
-// ---------------------------------------------------------------------------
-// 测试脚手架
-// ---------------------------------------------------------------------------
+// ---- 测试脚手架 ----
 
 /// 只记录事件的空 sink。
 struct NullSink;
@@ -256,8 +239,7 @@ fn fast_retry(max_attempts: u32, max_delay_ms: u64) -> RetryConfig {
     }
 }
 
-/// 关闭 `stream_options` 的配置：避免 400 触发既有的「剥参数回退」，
-/// 让请求计数可预测（回退会在同一次尝试内多发一次请求）。
+/// 关闭 `stream_options` 的配置：避免 400 触发「剥参数回退」，让请求计数可预测。
 fn base_config(api_base: String) -> OpenAICompatibleConfig {
     OpenAICompatibleConfig {
         api_base,
@@ -316,8 +298,7 @@ fn one_delta_sse() -> Vec<u8> {
     b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n".to_vec()
 }
 
-/// 只吐一条**思考**增量（内联 `<think>` 标签，经 `inline_thinking` 过滤器
-/// 转成 `ThinkingDelta`），不含任何正文 delta。
+/// 只吐一条思考增量（内联 `<think>` 标签经 `inline_thinking` 过滤器转成 `ThinkingDelta`），不含正文 delta。
 fn thinking_delta_sse() -> Vec<u8> {
     b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<think>secret</think>\"}}]}\n\n"
         .to_vec()
@@ -351,10 +332,7 @@ fn model_for(
     }
 }
 
-/// 断言在**线路上**（而不只是 builder 内部）能看到额外头。
-///
-/// 网关接入要求走这条路（OpenCode Go 的 `x-opencode-session`）：头必须出现在
-/// 真实请求里，光有 `with_extra_header` 的返回值不算数。
+/// 断言额外头出现在真实线路上而不只是 builder 内部（`with_extra_header` 的返回值不算数）。
 #[tokio::test]
 async fn extra_headers_are_sent_on_the_wire() {
     let server = MockServer::start(vec![Reply::Sse(full_sse())]);
@@ -391,9 +369,7 @@ async fn invalid_extra_header_is_dropped_without_failing_the_call() {
     assert!(!raw.contains("bad header name"));
 }
 
-// ---------------------------------------------------------------------------
-// 测试
-// ---------------------------------------------------------------------------
+// ---- 测试 ----
 
 /// 1. **空闲超时**：server 200 + 一条 delta 后沉默 ⇒ `Err`，消息含 `idle timeout`。
 #[tokio::test]
@@ -409,8 +385,7 @@ async fn idle_timeout_surfaces_error() {
     );
 }
 
-/// 2. **429 ⇒ 退避后成功**：第 1 个请求 429，第 2 个 200 + 完整 SSE ⇒ `Ok`；
-///    server 收到 2 个请求；日志里有 ≥1 条 `retry attempt`。
+/// 2. 429 ⇒ 退避后成功：第 2 个请求 200 + 完整 SSE ⇒ `Ok`、server 收到 2 个请求、日志有 `retry attempt`。
 #[tokio::test]
 async fn retry_after_429_then_success() {
     let logs = logs();
@@ -490,11 +465,7 @@ async fn quota_exhaustion_vetoes_429() {
     );
 }
 
-/// 6. **`Retry-After` 超硬上限 ⇒ 放弃**：`Retry-After: 999`、`max_delay_ms = 1000`
-///    ⇒ `Err`，只 1 个请求，消息含服务端要求的秒数，且**立即返回**（不睡满）。
-///
-/// 外层 `timeout` 是给变异测试的针脚：若把硬上限改成「与上界取 max」，
-/// `complete` 会睡满 999s，外层超时 ⇒ 断言失败（红）。
+/// 6. `Retry-After` 超硬上限 ⇒ 放弃：`Retry-After: 999` 配 `max_delay_ms = 1000` ⇒ `Err`、只 1 个请求、立即返回；外层 `timeout` 是防「睡满 999s」的针脚。
 #[tokio::test]
 async fn retry_after_exceeding_hard_cap_gives_up_immediately() {
     let server = MockServer::start(vec![json_reply(
@@ -519,10 +490,7 @@ async fn retry_after_exceeding_hard_cap_gives_up_immediately() {
     );
 }
 
-/// 7. **已吐 delta 不重试**：200 + 一条 delta 后断连 ⇒ `Err`，只 1 个请求。
-///
-/// 变异靶：去掉 `DeltaWatchingSink` 的 `emitted` 判断后本用例必须变红
-/// （流中途传输错误可重试 ⇒ 会多发请求）。
+/// 7. 已吐 delta 不重试：200 + 一条 delta 后断连 ⇒ `Err`、只 1 个请求（`DeltaWatchingSink` 的 `emitted` 判据）。
 #[tokio::test]
 async fn no_retry_after_delta_emitted() {
     let server = MockServer::start(vec![Reply::SseThenTruncate(one_delta_sse())]);
@@ -533,9 +501,7 @@ async fn no_retry_after_delta_emitted() {
     assert_eq!(server.request_count(), 1, "吐过 delta 后不得重试");
 }
 
-/// 8. **确定性 4xx 不重试**：各状态码一条，均 `Err` 且只 1 个请求。
-///
-/// （配置关闭了 `stream_options`，否则 400 会走既有的「剥参数回退」改变请求数。）
+/// 8. 确定性 4xx 不重试：各状态码一条，均 `Err` 且只 1 个请求（配置关闭了 `stream_options`，否则 400 会走剥参数回退）。
 #[tokio::test]
 async fn deterministic_4xx_never_retried() {
     let cases: [(&'static str, &'static str); 6] = [
@@ -556,8 +522,7 @@ async fn deterministic_4xx_never_retried() {
     }
 }
 
-/// 9. **重试日志可见**：连续 500 直到次数耗尽 —— 日志含 `retry attempt`（退避前）
-///    与 `giving up`（最终放弃）两行；错误消息带尝试次数。
+/// 9. 重试日志可见：连续 500 直到次数耗尽 —— 日志有 `retry attempt` 与 `giving up`，错误消息带尝试次数。
 #[tokio::test]
 async fn retry_logs_are_visible() {
     let logs = logs();
@@ -583,8 +548,7 @@ async fn retry_logs_are_visible() {
     );
 }
 
-/// 11. 结构化尝试读数覆盖 429 → 成功：第一次可重试且记录了退避，第二次成功；
-///     成功尝试的 `ttfb_ms` 来自响应体首个非空 chunk，而不是连接建立时间。
+/// 11. 结构化尝试读数覆盖 429 → 成功：第一次记录退避，成功尝试的 `ttfb_ms` 来自响应体首个非空 chunk 而非连接建立时间。
 #[tokio::test]
 async fn model_attempt_trace_retry_then_success() {
     let traces = traces();
@@ -665,8 +629,7 @@ async fn model_attempt_trace_marks_exhausted_retry() {
     assert!(!records[1].retried);
 }
 
-/// 13. 端点拒绝 `stream_options` 后的单次内部回退仍属同一 attempt，但必须由
-///     `fallback_retry` 标明；否则 2 次 HTTP 请求会看起来像 1 次。
+/// 13. 端点拒绝 `stream_options` 后的内部回退仍属同一 attempt，须由 `fallback_retry` 标明，否则 2 次 HTTP 请求会看起来像 1 次。
 #[tokio::test]
 async fn model_attempt_trace_marks_stream_options_fallback() {
     let traces = traces();
@@ -719,8 +682,6 @@ async fn model_attempt_trace_marks_stream_options_fallback() {
 }
 
 /// 普通 400 不是兼容性信号：tool call 配对错误必须原样失败，不能剥参数重发。
-///
-/// 变异：把 fallback 条件退回“任意 400 + stream_options 存在” ⇒ request_count 变 2。
 #[tokio::test]
 async fn unrelated_bad_request_does_not_trigger_stream_options_fallback() {
     let server = MockServer::start(vec![json_reply(
@@ -742,15 +703,7 @@ async fn unrelated_bad_request_does_not_trigger_stream_options_fallback() {
     );
 }
 
-/// 非法工具参数 JSON 是运行期诊断：必须进入 logger，并按设计降级为**空对象**。
-///
-/// 降级目标不是 `Value::Null`：`arguments` 会随会话历史回传成
-/// `function.arguments` 字符串，`Value::Null` 序列化为字面量 `"null"`，实测
-/// minimax 对此返回 `400 (2013) invalid params`，且坏块已落盘 ⇒ 之后每个回合
-/// 都在 round=1 失败（只能 `/new` 自救）。空对象在工具层语义相同且线上合法。
-///
-/// 变异：把降级改回 `Value::Null` ⇒ `is_object` 与 `"{}"` 断言变红；
-/// 改回 `eprintln!` ⇒ logger 为空且 TUI 会被污染。
+/// 非法工具参数 JSON 必须进 logger 并降级为空对象 `{}` 而非 `Value::Null`：`arguments` 会随历史回传成字符串，`null` 字面量会让部分端点 400 且坏块已落盘、之后每回合都在 round=1 失败。
 #[tokio::test]
 async fn invalid_tool_arguments_warning_uses_logger() {
     let logs = logs();
@@ -783,9 +736,7 @@ data: [DONE]\n\n"
     );
 }
 
-/// 适配器生产源不得绕过 logger 直写终端。
-///
-/// `concat!` 拼针脚，避免测试源码自身命中扫描。
+/// 适配器生产源不得绕过 logger 直写终端（`concat!` 拼针脚，避免测试源码自身命中扫描）。
 #[test]
 fn production_source_has_no_direct_terminal_prints() {
     let source = include_str!("../src/lib.rs");
@@ -797,9 +748,7 @@ fn production_source_has_no_direct_terminal_prints() {
     }
 }
 
-/// 10. **默认值被钉住**：生产接线落地前，这两组默认值**就是实际生效值**，
-///     且是 48h 自愈面的参数 —— 被人静默改大/改小必须被测试发现。
-///     （真实环境校准记为 debt，届时连同此断言一并更新。）
+/// 10. 默认值被钉住：这两组默认值就是实际生效值，被静默改大/改小必须被发现。
 #[test]
 fn retry_config_default_is_pinned() {
     assert_eq!(
@@ -839,9 +788,7 @@ async fn max_attempts_zero_disables_retry() {
     assert_eq!(server.request_count(), 1, "max_attempts=0 不得重试");
 }
 
-/// 12b. **极大 `max_attempts`（`u32::MAX`）不 panic / 不溢出**：上限极大时
-///      循环仍应在成功时终止（`0..=u32::MAX` 不至于引发范围溢出）。
-///      （退避在 `attempt` 极大时的算术由 lib.rs 的 `backoff_delay_saturates_without_overflow` 覆盖。）
+/// 12b. 极大 `max_attempts`（`u32::MAX`）不 panic / 不溢出，循环仍应在成功时终止。
 #[tokio::test]
 async fn huge_max_attempts_terminates_on_success() {
     let server = MockServer::start(vec![
@@ -864,10 +811,7 @@ async fn huge_max_attempts_terminates_on_success() {
     assert_eq!(server.request_count(), 2, "应恰好重试一次后终止");
 }
 
-/// 13. **`ThinkingDelta` 同样触发 `emitted` 锁**：只吐思考增量后断流 ⇒ 不重试。
-///
-/// 变异靶：`DeltaWatchingSink::emit` 只对 `TextDelta` 置位（漏掉 `ThinkingDelta`）
-/// 时本用例必须变红 —— 断流的传输错误可重试 ⇒ 会多发请求（max_attempts=2 ⇒ 3 次）。
+/// 13. `ThinkingDelta` 同样触发 `emitted` 锁：只吐思考增量后断流 ⇒ 不重试。
 #[tokio::test]
 async fn no_retry_after_thinking_delta_emitted() {
     let server = MockServer::start(vec![Reply::SseThenTruncate(thinking_delta_sse())]);
@@ -878,14 +822,7 @@ async fn no_retry_after_thinking_delta_emitted() {
     assert_eq!(server.request_count(), 1, "吐过思考增量后不得重试");
 }
 
-/// 14. **`with_client` 注入的 client 归调用方，`with_timeouts` 不得重建它**。
-///
-/// 判别手法（对进程级代理 env 免疫，故比「死代理 + 对照」更确定）：
-/// 给注入的 client 挂一个指向「哨兵服务 B」的**显式代理**，`api_base` 指向另一台
-/// 服务 A。
-/// - client 未被重建 ⇒ 请求经代理 B；B 收到、A 收不到；
-/// - client 被重建（`owns_client` 守卫失效）⇒ 请求直连 A（或经 env 代理），B 收不到。
-/// 断言「B 恰好收到 1 个请求」即可区分两种实现，且与是否存在 env 代理无关。
+/// 14. `with_client` 注入的 client 归调用方，`with_timeouts` 不得重建它：给注入的 client 挂指向哨兵服务 B 的显式代理、`api_base` 指向 A，则「B 恰好收到 1 个请求」即证明未被重建（且对进程级代理 env 免疫）。
 #[tokio::test]
 async fn with_client_injected_client_survives_with_timeouts() {
     let origin = MockServer::start(vec![Reply::Sse(full_sse())]);
@@ -917,9 +854,7 @@ async fn with_client_injected_client_survives_with_timeouts() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 中止（cancel）—— ADR-0046
-// ---------------------------------------------------------------------------
+// ---- 中止（cancel） ----
 
 /// 收集所有 `TextDelta` / `ThinkingDelta` 的 sink（中止用例需要看已吐内容）。
 struct RecordingSink {
@@ -952,10 +887,7 @@ impl ModelEventSink for RecordingSink {
     }
 }
 
-/// 可控的边界源：**测试**能随时置位 abort。
-///
-/// 用 `QueueBoundarySource`（生产实现）而不是另写一个：这样测试覆盖的
-/// 就是生产路径的语义（`push(Abort)` 即置位）。
+/// 可控的边界源：用生产实现 `QueueBoundarySource`（`push(Abort)` 即置位），使测试覆盖生产路径语义。
 type SharedBoundary = std::sync::Arc<QueueBoundarySource>;
 
 fn boundary() -> SharedBoundary {
@@ -970,10 +902,7 @@ fn request_with(boundary: &SharedBoundary) -> ModelRequest {
     }
 }
 
-/// N1：**已 abort 的 boundary** ⇒ `Model::complete` 返回 `ModelError::Cancelled`。
-///
-/// 变异靶：去掉发送阶段的 `select!`（退化为直接 `await`）⇒ 本用例变红
-/// （`complete` 会拿到 200 + SSE 并返回 `Ok`）。
+/// N1：已 abort 的 boundary ⇒ `Model::complete` 返回 `ModelError::Cancelled`（去掉发送阶段的 `select!` 就会拿到 200 + SSE）。
 #[tokio::test]
 async fn already_aborted_boundary_returns_cancelled() {
     let server = MockServer::start(vec![Reply::Sse(full_sse())]);
@@ -992,16 +921,7 @@ async fn already_aborted_boundary_returns_cancelled() {
     );
 }
 
-/// N1b：**事先已 abort** ⇒ 请求**根本不上线**（`request_count() == 0`）。
-///
-/// 依据：发送阶段的 `select!` 里中止分支在前（`biased`）且**立即就绪**
-/// （`wait_abort` 先探针后睡）⇒ 边界已 abort 时，请求还没发出就被中止。
-///
-/// 变异靶：去掉发送阶段的 `select!`（退化为裸 `await`）⇒ 本用例变红
-/// （请求照发，`request_count()` 变成 1）。
-///
-/// 注意：断言的是「**一个都不发**」而非「至多一个」——
-/// 「至多一个」无法区分「中止前没发」与「中止后重试了一次」。
+/// N1b：事先已 abort ⇒ 请求根本不上线（`request_count() == 0`）：发送阶段 `select!` 的中止分支在前（`biased`）且立即就绪；断言「一个都不发」而非「至多一个」，后者区分不出「中止前没发」与「中止后重试了一次」。
 #[tokio::test]
 async fn already_aborted_boundary_sends_no_request() {
     let server = MockServer::start(vec![Reply::Sse(full_sse())]);
@@ -1020,12 +940,7 @@ async fn already_aborted_boundary_sends_no_request() {
     );
 }
 
-/// N2：**先吐 delta 再取消** ⇒ `partial` 含已吐文本。
-///
-/// 手法：mock server 先发一段带正文的 SSE，**然后保持连接沉默**（不关、不再发），
-/// 测试在收到第一个 delta 后才 push `Abort`。
-///
-/// 变异靶：把 `into_partial` 改成恒返回 `None` ⇒ 本用例变红。
+/// N2：先吐 delta 再取消 ⇒ `partial` 含已吐文本（mock 先发正文后保持沉默，测试收到首个 delta 才 push `Abort`）。
 #[tokio::test]
 async fn cancelled_after_delta_carries_partial_text() {
     let server = MockServer::start(vec![Reply::SseThenSilence(one_delta_sse())]);
@@ -1034,8 +949,7 @@ async fn cancelled_after_delta_carries_partial_text() {
     let boundary = boundary();
     let mut sink = RecordingSink::new();
 
-    // 并发：一边跑模型（让它吐 delta），一边在 300ms 后取消。
-    // `join!` 而非 `spawn` ⇒ sink 留在本任务里，事后可断言「确实吐过 delta」。
+    // 用 `join!` 而非 `spawn`：sink 留在本任务里，事后才能断言「确实吐过 delta」。
     let cancel = {
         let boundary = boundary.clone();
         async move {
@@ -1070,15 +984,7 @@ async fn cancelled_after_delta_carries_partial_text() {
     );
 }
 
-/// N3：**先吐 tool call 的部分参数再取消** ⇒ `partial` 的 content blocks
-/// **全部**是 `Text`，无 `ToolUse`。
-///
-/// 理由：中止时未完成的工具调用参数可能残缺，执行它等于拿半个 payload 去改状态。
-///
-/// 手法：先吐一段**正文**，再吐一个**参数只写一半**的 tool call ——
-/// 这样 `partial` 非空（正文在），断言「只有 Text、没有 ToolUse」才有意义。
-///
-/// 变异靶：把 `into_partial` 改成也吐 `ToolUse` ⇒ 本用例变红。
+/// N3：先吐 tool call 的部分参数再取消 ⇒ `partial` 的 content blocks 全是 `Text`、无 `ToolUse`（残缺参数拿去执行等于拿半个 payload 改状态）。
 #[tokio::test]
 async fn cancelled_with_partial_tool_call_carries_no_tool_use() {
     // 正文 + 参数只写一半的 tool call，随后沉默。
@@ -1151,16 +1057,7 @@ async fn cancelled_before_any_output_has_no_partial() {
     assert!(partial.is_none(), "尚无可见输出 ⇒ partial 应为 None");
 }
 
-/// N5：**请求已发出、服务端尚未应答**时取消 ⇒ 立即 `Cancelled`（不等应答）。
-///
-/// 场景：mock 收到请求后先睡 3s 才回 200 + SSE。测试在 300ms 时取消 ⇒
-/// `complete` 应**立即**以 `Cancelled` 收场，而不是等 3s 后拿到响应。
-///
-/// 这是发送阶段 `select!` 的**唯一可观测**用例：只有在「请求已上线、
-/// 响应头未到」这个窗口里取消，才能证明发送阶段真的可中止。
-///
-/// 变异靶：把发送阶段的 `select!` 退回裸 `await` ⇒ 本用例变红
-/// （`complete` 会等满 5s，外层 2s 超时 ⇒ 断言失败）。
+/// N5：请求已发出、服务端尚未应答时取消 ⇒ 立即 `Cancelled`；这是发送阶段 `select!` 唯一可观测用例（mock 先睡 3s 才回，测试 300ms 时取消）。
 #[tokio::test]
 async fn cancellation_while_awaiting_response_headers_returns_promptly() {
     let server = MockServer::start(vec![Reply::DelayThenSse {
@@ -1198,13 +1095,7 @@ async fn cancellation_while_awaiting_response_headers_returns_promptly() {
     );
 }
 
-/// N4：**退避期间取消** ⇒ 立即返回 `Cancelled`，不睡满退避。
-///
-/// 场景：server 回 429 + `Retry-After: 5`（在硬上限内）⇒ 适配器进入 5s 退避；
-/// 测试在退避中 push `Abort` ⇒ `complete` 应**立即**以 `Cancelled` 收场。
-///
-/// 变异靶：把退避的 `select!` 退回裸 `sleep` ⇒ 本用例变红
-/// （`complete` 会睡满 5s，外层 2s 超时 ⇒ 断言失败）。
+/// N4：退避期间取消 ⇒ 立即返回 `Cancelled`（429 + `Retry-After: 5` 进入退避后 push `Abort`）。
 #[tokio::test]
 async fn cancellation_during_backoff_returns_promptly() {
     let server = MockServer::start(vec![json_reply(

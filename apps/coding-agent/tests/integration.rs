@@ -11,10 +11,7 @@ use ys_tool::{Tool, ToolContext};
 use ys_tools_basic::exec::SearchBackends;
 use ys_tools_basic::{EditTool, GrepTool, ReadTool, WriteTool};
 
-/// 进程内唯一临时目录：**原子序号 + `process::id()`**。
-///
-/// 固定名（如 `yushan_test`）在并行测试下会互相 `remove_dir_all`（血的教训）；
-/// `SystemTime::as_nanos()` 在 macOS 只到微秒级，单靠它也会撞名。
+/// 进程内唯一临时目录：原子序号 + `process::id()`（固定名在并行测试下会互相 `remove_dir_all`）。
 fn unique_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -80,9 +77,7 @@ impl Model for MockCodingModel {
     }
 }
 
-/// 仿 [`MockCodingModel`]，但首次回一个 **`grep`** tool call（N12：搜索工具经循环的端到端）。
-///
-/// 第二次（看到 tool result 后）回文本 → 循环以 `Completed` 收束。
+/// 仿 [`MockCodingModel`]，但首次回一个 `grep` tool call，第二次回文本。
 struct MockGrepModel;
 
 #[async_trait::async_trait]
@@ -224,15 +219,7 @@ async fn test_full_agent_turn_with_mock_model() {
     std::fs::remove_dir_all(&tmp).ok();
 }
 
-/// **N12 —— 搜索工具经循环的端到端**：mock model 回一个 `grep` tool call，
-/// `BasicLoop::run_turn` 必须真正执行它、把**非错误**的工具结果喂回模型，并以
-/// `Completed` 收束。
-///
-/// 后端用 [`SearchBackends::posix_only`]**注入降级路径**：不读进程 `PATH`、不依赖
-/// 开发机是否装了 `rg`，结果确定（POSIX `grep -r` 到处都有）。
-///
-/// 变异：把 `GrepTool` 从 `ToolRegistry::build(...)` 里去掉（或让 mock 的 grep 调用
-/// 失败）→ 循环拿到的 tool result `is_error == true` → 本用例红。
+/// N12：搜索工具经循环的端到端 —— 循环须真正执行 `grep`、把非错误的工具结果喂回模型并以 `Completed` 收束；后端用 `posix_only` 注入降级路径，不依赖开发机是否装了 `rg`。
 #[tokio::test]
 async fn test_grep_tool_via_loop_end_to_end() {
     let tmp = unique_dir("grep_e2e");

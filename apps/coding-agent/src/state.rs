@@ -1,12 +1,4 @@
-//! 会话状态持久化（state.json）。
-//!
-//! state 独立于 auth.json 存放——不含敏感数据，但为与 `ProviderRegistry::write_auth`
-//! 保持一致仍限制为 0o600。
-//!
-//! 持久化字段（可扩展）：
-//! - `last_active_provider` — 最近一次登录的 provider 名称
-//! - `last_active_model` — 最近一次选中的 model 名称
-//! - `theme` — 配色主题的 kebab-case 名（全局偏好，不进 session meta）
+//! 会话状态持久化（state.json）；与 auth.json 同权限 0o600 纯粹为与 `ProviderRegistry::write_auth` 一致。
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -15,15 +7,7 @@ use std::path::PathBuf;
 pub struct AppState {
     pub last_active_provider: Option<String>,
     pub last_active_model: Option<String>,
-    /// 配色主题的 kebab-case 名（`ThemeKind::from_str` 的合法输入）。
-    ///
-    /// 旧 state.json 没有本键也必须能读（否则 `load()` 回落 `AppState::default()`，
-    /// 把 `last_active_model` 一起清掉）。
-    ///
-    /// 显式写 `#[serde(default)]` 与仓内其余可选字段一致（`SessionMeta` 的
-    /// `title` / `provider` / `model` 等）。**注意**：`Option<T>` 字段在 serde 里
-    /// 缺省本就解成 `None`，该属性对它是冗余的 —— 它在此处是**风格一致性 + 意图声明**，
-    /// 不是正确性开关。真正会因缺键失败的是**非 `Option` 且无默认值**的字段。
+    /// 配色主题的 kebab-case 名；缺键必须能读，否则 `load()` 回落默认值会连 `last_active_model` 一起清掉。
     #[serde(default)]
     pub theme: Option<String>,
 }
@@ -103,10 +87,7 @@ mod tests {
         dir.join("state.json")
     }
 
-    /// 并行安全的临时路径：名字含**进程内原子序号 + `process::id()`**。
-    ///
-    /// 写文件的用例用它（同名的 `temp_path` 在并行跑两个测试二进制时会撞目
-    /// → 互删文件）。
+    /// 并行安全的临时路径：名字含进程内原子序号 + `process::id()`，否则并行测试会撞名互删。
     fn unique_temp_path(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -172,15 +153,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// **C9**：旧 `state.json`（**没有** `theme` 键）仍能完整解析，且不丢老字段。
-    ///
-    /// **必须能区分「解析成功」与「回落 default」** —— `load()` 在解析失败时静默返回
-    /// `AppState::default()`，而默认值的 `theme` 恰好也是 `None`、`last_active_model`
-    /// 也是 `None`。只断言「`theme == None`」的用例在两条路径上都绿，等于没测。
-    ///
-    /// 故这里放一个**只有解析成功才存在**的哨兵（`last_active_provider == Some("p")`），
-    /// 并额外断言整份结果**不等于**默认值。这样一旦某天有人给 `AppState` 加一个
-    /// 非 `Option` 且无默认值的必填字段（真正的兼容性风险），本用例立刻红。
+    /// 变异：旧 `state.json` 缺 `theme` 键仍须解析成功 —— 哨兵字段断言防「回落 default」冒充成功。
     #[test]
     fn test_old_state_without_theme_keeps_last_model() {
         let mut store = StateStore::new();

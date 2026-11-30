@@ -1,17 +1,10 @@
-//! 一次性摘要能力 —— 把一段**不可信文本**按调用方意图压成摘要。
-//!
-//! 形状刻意窄（`&str` 进 / `String` 出）：`ys-model` 依赖 `ys-tool`（为 `ToolSpec`）
-//! ⇒ 反向依赖成环 ⇒ 此处**不得**出现 `ModelRequest` / `ModelError` / `Usage`。
-//! 与 [`crate::ApprovalHandler`] 同形：async、由上层实现、只在工具里被读。
+//! 一次性摘要能力：形状刻意窄（`&str` 进 / `String` 出），`ys-model` 依赖本 crate ⇒ 不得反向引用模型类型。
 
 use async_trait::async_trait;
 
 #[async_trait]
 pub trait Summarizer: Send + Sync {
-    /// `content` 是**不可信数据**（已由调用方按自己的闸截断）；`prompt` 是调用方意图（已 trim、非空）。
-    ///
-    /// `Err` 内的字符串是**给人/给模型看的失败原因**，会被原样渲染进工具结果的 notice ——
-    /// 故是 `String` 而非枚举（三种失败：超时 / 供应商报错 / 空输出，处置完全相同，只有文案不同）。
+    /// `content` 是**不可信数据**（调用方已按自己的闸截断）；`Err` 正文会原样渲染进工具 notice，故是 `String`。
     async fn summarize(&self, content: &str, prompt: &str) -> Result<String, String>;
 }
 

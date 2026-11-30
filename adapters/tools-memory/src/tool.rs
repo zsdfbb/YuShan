@@ -1,31 +1,4 @@
-//! `RememberTool` —— 模型唯一能写长期记忆的入口：三动作闭集 → `MemoryStore` → 回显。
-//!
-//! # 三个动作就是全部写入面（设计 §4.2）
-//!
-//! `add` / `revise` / `retire`。不设 `kind` 分类、不收件箱、不复用 `write` / `edit` ——
-//! 硬规则（撞 id、未命中、条数与字节上限、单条 ≤160 B）全在 [`MemoryStore`] 里，
-//! 本模块只负责解析入参与渲染回显，**不重复实现任何一条护栏**。
-//!
-//! # 失败一律是 `ToolResult { is_error: true }`，不是 `Err(ToolError)`
-//!
-//! 模型必须看见拒绝原因才能改正（`is_error` 是模型可见的失败，进上下文）；
-//! `Err` 会中断/冒泡到循环层，那是基础设施失败的位置。故**入参错误与 store 拒绝都走
-//! 结果文本**，`call` 只在真的无法产出结果时才可能出错 —— 本模块的 `call` 恒 `Ok`。
-//!
-//! # 回显 = 回读即所见（设计 §1.3）
-//!
-//! 本会话**不重注**索引，工具结果里的那一行就是模型唯一的确认源。因此第一行用
-//! [`render_line`]（注入块里那一行的形态，**不带** `{src:…}`）—— 磁盘行尾的来源
-//! 会话只存不渲（设计 §4.5 / D10）。
-//!
-//! # 永不声明 `is_concurrency_safe`
-//!
-//! 默认 `false`：写入会落盘，与同批的其他写操作（`todo`）不并行才是唯一的防线。
-//!
-//! # `source` 从 [`SessionSlot`] 现取
-//!
-//! 工具表是建表期冻结的进程级产物，会话 id 会在 `/new` / `/resume` 后变 —— 故每次调用
-//! 现读槽，不缓存。
+//! `RememberTool` —— 模型唯一能写长期记忆的入口（`add` / `revise` / `retire`）。失败一律是 `ToolResult { is_error: true }` 而非 `Err`：模型必须看见拒绝原因才能改正，`Err` 只留给真的产不出结果（故 `call` 恒 `Ok`）。
 
 use std::sync::Arc;
 
@@ -377,9 +350,7 @@ mod tests {
         assert!(store.is_empty(), "没有一个入参错误能写进 store");
     }
 
-    /// `source` 每次调用从 [`SessionSlot`] 现取，不缓存建表期的值。
-    ///
-    /// 变异：把 `source` 换成固定字符串（不读 slot）⇒ 本用例变红。
+    /// 变异：不读 slot、换成固定字符串 ⇒ 本用例变红。
     #[tokio::test]
     async fn source_comes_from_session_slot() {
         let (tool, store, slot) = tool("sess-old");
@@ -399,8 +370,6 @@ mod tests {
         );
     }
 
-    /// **永不**声明并发安全 —— 写入会落盘。
-    ///
     /// 变异：加上 `fn is_concurrency_safe(&self) -> bool { true }` ⇒ 本用例变红。
     #[test]
     fn never_concurrency_safe() {

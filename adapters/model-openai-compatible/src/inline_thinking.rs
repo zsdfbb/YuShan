@@ -1,13 +1,6 @@
-//! 剥离 `content` 内联思考标签 → `Thinking` 段。
-//!
-//! 部分 OpenAI 兼容 provider 把思考塞在 `delta.content` 里（如 MiniMax-M3 单条消息内
-//! 多段 `<think>…</think>`）。本模块是纯逻辑状态机：跨片扣留「可能是标签真前缀」的尾部，
-//! 完整命中的标签不进任何段，标签外的文本原样透传。它不知道 SSE / 网络 / tokio。
-//!
-//! `reasoning` 标签映射到 `ThinkingDelta`（与领域词 `Thinking` 同义）。
+//! 剥离 `content` 内联思考标签 → `Thinking` 段：纯逻辑状态机，跨片扣留「可能是标签真前缀」的尾部，标签外的文本原样透传，不知道 SSE / 网络 / tokio。
 
-/// D3：内置三对标签（精确、成对；默认开启，不做 per-provider 配置）。
-/// 注：`<think>` 与 `<thinking>` 互不为前缀（第 7 字节 `>` vs `i`），精确匹配无歧义。
+/// 内置三对标签（精确、成对；默认开启，不做 per-provider 配置）：`<think>` 与 `<thinking>` 互不为前缀（第 7 字节 `>` vs `i`），精确匹配无歧义。
 const TAGS: [(&str, &str); 3] = [
     ("<think>", "</think>"),
     ("<thinking>", "</thinking>"),
@@ -38,9 +31,7 @@ pub(crate) enum SegmentKind {
 }
 
 pub(crate) struct InlineThinkingFilter {
-    /// Some(i) = 正在 TAGS[i] 包裹的思考内；None = 正文。
-    /// 用下标而非 bool：闭标签**严格配对**，`<think>a<reasoning>b</reasoning>c</think>`
-    /// 的内层标签原样留在 Thinking 中，不会被 `</reasoning>` 提前关闭。
+    /// Some(i) = 正在 TAGS[i] 包裹的思考内：用下标而非 bool，闭标签严格配对，内层标签原样留在 Thinking 中。
     inside: Option<usize>,
     /// 跨片扣留：当前模式下某分隔符的**真前缀**。恒为 ASCII，≤ MAX_HOLD 字节。
     hold: String,
@@ -54,8 +45,7 @@ impl InlineThinkingFilter {
         }
     }
 
-    /// 快路径：`hold` 空且本片不含 `<` ⇒ 整片同属当前段，调用方可直接 move 转发。
-    /// （分隔符必含 `<`，故无 `<` 必无标签。）
+    /// 快路径：`hold` 空且本片不含 `<` ⇒ 整片同属当前段（分隔符必含 `<`）。
     pub(crate) fn passthrough(&self, content: &str) -> Option<SegmentKind> {
         if self.hold.is_empty() && !content.contains('<') {
             Some(kind(self.inside))
@@ -82,8 +72,7 @@ impl InlineThinkingFilter {
         out
     }
 
-    /// 流末冲刷 `hold`：思考态 → Thinking（未闭合思考不外泄）；
-    /// 正文态 → Text（末尾半截 `<thi` 确属字面文本，不吞字）。幂等。
+    /// 流末冲刷 `hold`：思考态 → Thinking（未闭合思考不外泄），正文态 → Text（末尾半截 `<thi` 确属字面文本，不吞字）。幂等。
     pub(crate) fn flush(&mut self) -> Vec<Segment> {
         if self.hold.is_empty() {
             return Vec::new();
@@ -106,8 +95,7 @@ fn kind(inside: Option<usize>) -> SegmentKind {
     }
 }
 
-/// 扫一片 hay（可能已含此前扣留的前缀），就地切分；返回需扣留的尾部（`""` = 无）。
-/// 前置不变量：`pos` 单调、每个切点都在 char 边界、返回值是当前模式某分隔符的真前缀。
+/// 扫一片 hay（可能已含此前扣留的前缀），就地切分：前置不变量 `pos` 单调、切点在 char 边界、返回值是当前模式某分隔符的真前缀。
 fn scan<'a>(hay: &'a str, inside: &mut Option<usize>, out: &mut Vec<Segment>) -> &'a str {
     let mut pos = 0usize;
     while pos < hay.len() {
@@ -142,8 +130,7 @@ fn scan<'a>(hay: &'a str, inside: &mut Option<usize>, out: &mut Vec<Segment>) ->
     ""
 }
 
-/// 追加一段，并合并同 kind 的相邻段（否则「字面量 `<`」会把一段正文切成两段）。
-/// 跨 feed 不合并 —— 下游 TUI 的 append_stream 本就会合并相邻同 kind 行。
+/// 追加一段并合并同 kind 的相邻段（否则「字面量 `<`」会把一段正文切成两段）。跨 feed 不合并 —— 下游 append_stream 本就会合并。
 fn push_seg(out: &mut Vec<Segment>, kind: SegmentKind, s: &str) {
     if s.is_empty() {
         return;
@@ -156,8 +143,7 @@ fn push_seg(out: &mut Vec<Segment>, kind: SegmentKind, s: &str) {
     }
 }
 
-/// 按**当前模式**的分隔符表取第一个 `d` 满足 `s.starts_with(d)`；
-/// 正文模式 = 三开标签，思考模式 = 该标签自己的闭标签。
+/// 按当前模式的分隔符表取第一个 `d` 满足 `s.starts_with(d)`：正文模式 = 三开标签，思考模式 = 该标签自己的闭标签。
 fn match_delimiter(s: &str, inside: Option<usize>) -> Option<(&'static str, usize)> {
     match inside {
         Some(i) => {

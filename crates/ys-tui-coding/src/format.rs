@@ -1,9 +1,6 @@
 //! 数值与时长的小格式化（纯函数，无状态）。
 
-/// 压缩后的 token 计数：`320` / `1.2k` / `3.4M`。
-///
-/// 单位按**四舍五入后**的量级选择 —— 否则 `999_999` 会渲染成 `1000.0k`
-/// 而不进位到 `M`（v1 曾有的显示瑕疵）。
+/// 压缩后的 token 计数：`320` / `1.2k` / `3.4M`；单位按**四舍五入后**的量级选，否则 `999_999` 会成 `1000.0k`。
 pub fn format_tokens(n: u32) -> String {
     let n = n as f64;
     // `{:.1}` 会把 >= 999_950 的值进位到 1000.0k，故阈值取在四舍五入点之前
@@ -16,13 +13,7 @@ pub fn format_tokens(n: u32) -> String {
     }
 }
 
-/// token 计数的显示值：**0 写成 `-`**（状态行与 `/status` 的 tokens 行共用）。
-///
-/// 「有没有读数」这个判断不在渲染层 —— `-` 只表示「这个计数是零」，
-/// 而「provider 未上报」由 `cache` 行单独说明。
-///
-/// 变异：把 `n == 0` 分支去掉 ⇒ 无读数的会话会被渲染成 `↑0 ↓0`
-/// （把「没测到」当成「用了 0」），`draw` 与 `commands` 两侧的断言变红。
+/// token 计数的显示值：**0 写成 `-`**（状态行与 `/status` tokens 行共用）；`-` 只表示「计为零」，「provider 未上报」不由它表达。
 pub fn format_tokens_or_dash(n: u32) -> String {
     if n == 0 {
         "-".to_string()
@@ -31,9 +22,7 @@ pub fn format_tokens_or_dash(n: u32) -> String {
     }
 }
 
-/// 会话时长：`Ns` / `Nm Ms` / `Nh Mm`（设计 §2.2 的 `1m23s` 形态）。
-///
-/// 最小单位是秒 —— 秒以下的精度对「会话开了多久」没有意义。
+/// 会话时长：`Ns` / `Nm Ms` / `Nh Mm`；最小单位是秒。
 pub fn format_duration(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
@@ -59,8 +48,6 @@ mod tests {
     }
 
     /// `format_tokens_or_dash`：**零写成 `-`**、非零照旧走 `format_tokens`。
-    ///
-    /// 变异：去掉 `n == 0` 分支 ⇒ 首次断言变红（`0` 会渲染成「0」）。
     #[test]
     fn test_format_tokens_or_dash() {
         assert_eq!(format_tokens_or_dash(0), "-", "零 = 无读数，不是 0");
@@ -68,9 +55,7 @@ mod tests {
         assert_eq!(format_tokens_or_dash(1_200), "1.2k", "非零走原阶梯");
     }
 
-    /// 阶梯**边界**必须钉死（进位点两侧）。
-    ///
-    /// 单位按四舍五入后的量级选择：`999_999` → `1.0M`（不是 `1000.0k`）。
+    /// 阶梯**边界**必须钉死：`999_999` → `1.0M`（不是 `1000.0k`）。
     #[test]
     fn test_format_tokens_boundaries() {
         assert_eq!(format_tokens(999), "999", "k 阈值前一个数原样");

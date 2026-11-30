@@ -2,9 +2,7 @@ use std::time::Duration;
 use ys_core::Usage;
 use ys_loop::RunResult;
 
-/// TUI 层累加器。数据来源：每个 turn 结束时的 `RunResult.usage`。
-///
-/// **不实现 `Copy`**：压缩桶是 `Usage`（含 `Option` 桶，只 `Clone`）。调用方按引用传。
+/// TUI 层累加器：数据源是每个 turn 的 `RunResult.usage`；不实现 `Copy`（压缩桶是含 `Option` 的 `Usage`）。
 #[derive(Default, Clone, Debug)]
 pub struct TurnStats {
     pub total_input_tokens: u32,
@@ -18,56 +16,31 @@ pub struct TurnStats {
     pub cache_reported: bool,
     /// 推理 token 累计；`None` = 本 run 内没有任何一轮上报过。
     pub total_reasoning_tokens: Option<u32>,
-    /// **执行时长**累计（Σ 各回合实际占用的墙钟）。
-    ///
-    /// 与「存活时长」（进程起止，`CodingView.session_started`）是**两个口径**：
-    /// 二者之差 = 用户不在时 TUI 空等输入的时长。
-    ///
-    /// **为什么要分开**：一次 15 小时的会话可能只实际执行了 3 小时 ——
-    /// 只报存活时长会把「空等」误读成「干了 15 小时」。
+    /// **执行时长**累计（Σ 各回合实际占用墙钟），与「存活时长」是两个口径：15 小时会话可能只跑了 3 小时。
     pub executed: Duration,
-    /// 本 run 内压缩（自动 + 手动 `/compact`）消耗的累计。
-    ///
-    /// 与 `total_input_tokens` / `total_output_tokens` 是**并列**的：
-    /// 后者只含主对话轮（`RunFinished.usage` 的语义），压缩在这里单独记。
-    /// **失败路径不计**（已知缺口，ADR-0061 D5）。
+    /// 本 run 内压缩（自动 + 手动）的累计；与主对话轮并列记账（后者只含主轮），失败路径不计。
     pub total_compaction_usage: Usage,
 }
 
 impl TurnStats {
-    /// 记账一批 usage。
-    ///
-    /// 缓存桶按 `cache_split()` **逐次**累加：`miss = input − hit` 只在**单次**里是
-    /// 恒等式，故绝不在聚合后的 `Usage` 上派生（见 `Usage::cache_split` 的聚合前提）。
-    /// 「没上报」的轮不碰分母 —— 既不进 `hit` 也不进 `miss`。
+    /// 记账一批 usage；缓存桶按 `cache_split()` **逐次**累加（`miss = input − hit` 只在单次里成立）。
     #[inline]
-    /// 记账一个**单轮** usage（测试与单轮调用方用）。
-    ///
-    /// 生产路径走 [`Self::record_result`]：回合聚合值不能用来派生缓存读数。
+    /// 记账一个**单轮** usage（生产路径走 [`Self::record_result`]：聚合值不能派生缓存读数）。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn record(&mut self, usage: &Usage) {
         // 单轮输入：`input − hit` 在单轮里是恒等式，可直接派生。
         self.record_with_cache(usage, usage.cache_split())
     }
 
-    /// 记账一个**回合结果**：token 取累计值，缓存读数取 loop 的**逐轮**累加值。
-    ///
-    /// 缓存桶**不得**从 `result.usage` 派生：`miss = input − hit` 只在单轮里成立，
-    /// 而 `usage.input_tokens` 无条件相加、`hit` 缺席时不参与相加（不对称）。
-    /// 详见 `ys_loop::RunResult::cache_reading`。
+    /// 记账一个回合结果：token 取累计，缓存读数取 loop 的逐轮累加值（`usage.input_tokens` 无条件相加、`hit` 缺席不参与，不对称）。
     pub fn record_result(&mut self, result: &RunResult) {
         self.record_with_cache(&result.usage, result.cache_reading);
-        // 压缩与主对话轮**并列**记账：`result.usage` 不含压缩消耗。
-        // `Add for Usage` 是 move 语义，故两侧都要 clone。
+        // 压缩与主对话轮并列记账；`Add for Usage` 是 move 语义，故两侧 clone。
         self.total_compaction_usage =
             self.total_compaction_usage.clone() + result.compaction_usage.clone();
     }
 
-    /// 单次记账：`cache` **只取调用方给的值**，不再从 `usage` 兜底派生。
-    ///
-    /// 兜底看似安全（无读数时两边都是 `None`），但它留下一条活路径：
-    /// 一旦有人把聚合 `usage` 传到 [`Self::record`]，`input − hit` 会静默算错。
-    /// 故派生只发生在**明确的单轮入口** `record()` 里。
+    /// 单次记账：`cache` **只取调用方给的值**，不从 `usage` 兜底派生（否则聚合值会静默算错）。
     fn record_with_cache(&mut self, usage: &Usage, cache: Option<(u32, u32)>) {
         self.total_input_tokens = self.total_input_tokens.saturating_add(usage.input_tokens);
         self.total_output_tokens = self.total_output_tokens.saturating_add(usage.output_tokens);
@@ -89,29 +62,17 @@ impl TurnStats {
         &self.total_compaction_usage
     }
 
-    /// 本 run 是否发生过压缩。
-    ///
-    /// 判据是全零 usage：`RunResult.compaction_usage` 全零 = 没压过或压失败，
-    /// 两种情形在显示上同为「无压缩读数」，不区分。
+    /// 本 run 是否压过：判据是全零 usage（压失败与没压过在显示上同为「无读数」）。
     pub fn has_compaction(&self) -> bool {
         self.total_compaction_usage != Usage::default()
     }
 
-    /// 累计本回合实际占用的墙钟（**执行口径**）。
-    ///
-    /// 调用点在**回合返回后** —— 与 [`Self::record`] 同一位置，
-    /// 保证「token 统计」与「时长统计」覆盖同一批回合。
+    /// 累计本回合实际占用墙钟；调用点在回合返回后，与 [`Self::record`] 同位置。
     pub fn record_elapsed(&mut self, elapsed: Duration) {
         self.executed = self.executed.saturating_add(elapsed);
     }
 
-    /// 命中率整数百分比；`None` = 无读数（渲染成 `-`）。
-    ///
-    /// 分母恒为 `hit + miss`（只含上报过的轮），**不是** `input_tokens`。
-    /// 只有 `hit == hit + miss` 才给 100，避免四舍五入把 99.x 说成满命中。
-    ///
-    /// 展示面的消费点：状态栏的 `缓存 {p}%` 子段与 `/status` 的 `cache` 行 ——
-    /// 二者都靠它把「有读数但算不出百分比」与「没有读数」分开。
+    /// 命中率整数百分比（分母 `hit + miss`，非 `input_tokens`）；`None` = 无读数，只有 `hit == total` 才给 100。
     pub fn cache_hit_pct(&self) -> Option<u8> {
         if !self.cache_reported {
             return None;
@@ -127,13 +88,7 @@ impl TurnStats {
         Some((hit * 100 / total) as u8)
     }
 
-    /// 本 run 的累计 usage（`run_end` 用）。
-    ///
-    /// 缓存命中桶按「是否上报过」投影回 `Option`：一次都没上报 ⇒ `None`，
-    /// 不得写成 `Some(0)`（那会把「测不到」与「真 0 命中」混同）。
-    ///
-    /// `prompt_cache_miss_tokens` **恒 `None`**：它是 `input − hit` 的推导值，
-    /// 本仓不落地该字段（`None` 与 `hit` 都在 `skip_serializing_if` 下，故不产生新键）。
+    /// 本 run 累计 usage（`run_end` 用）：命中桶按「是否上报过」投影回 `Option`，不得把「测不到」写成 `Some(0)`。
     pub fn cumulative_usage(&self) -> Usage {
         Usage {
             input_tokens: self.total_input_tokens,
@@ -159,10 +114,7 @@ mod tests {
         assert_eq!(*stats.compaction_usage(), Usage::default());
     }
 
-    /// 压缩桶**跨回合累加**，且与主对话轮桶**互不污染**。
-    ///
-    /// 变异：把 `record_result` 里那行累加删掉（或改成赋值而非 `+`）⇒
-    /// 累计只剩最后一个回合的量 ⇒ 本用例变红。
+    /// 变异：把 `record_result` 里那行累加删掉或改成赋值 ⇒ 累计只剩最后一个回合的量。
     #[test]
     fn compaction_usage_accumulates_across_turns() {
         let mut stats = TurnStats::default();
@@ -273,13 +225,7 @@ mod tests {
         assert_eq!(stats.total_output_tokens, 3);
     }
 
-    /// A1 的承重不变量：**执行时长**与**存活时长**是两个口径。
-    ///
-    /// 执行时长只能由 `record_elapsed` 累加；默认必须是零
-    /// （否则「还没跑任何回合」会被误报成已执行）。
-    ///
-    /// 变异：删掉 `record_elapsed` 里的 `saturating_add` ⇒ 第二次累加后
-    /// 仍停在第一次的值 ⇒ 变红。
+    /// 变异：删掉 `record_elapsed` 里的 `saturating_add` ⇒ 第二次累加后仍停在第一次的值。
     #[test]
     fn executed_duration_accumulates_independently_of_token_stats() {
         let mut stats = TurnStats::default();
@@ -303,9 +249,7 @@ mod tests {
         assert_eq!(stats.total_input_tokens, 100);
     }
 
-    /// 一次都没上报缓存 ⇒ 命中率是 `None`（渲染成 `-`），**不是** `0%`。
-    ///
-    /// 变异：把 `cache_reported` 的判据去掉（按 `total != 0` 判）⇒ 本用例变红。
+    /// 变异：把 `cache_reported` 的判据去掉（改按 `total != 0` 判）⇒ 本用例变红。
     #[test]
     fn cache_hit_pct_none_when_never_reported() {
         let mut stats = TurnStats::default();
@@ -323,10 +267,7 @@ mod tests {
         );
     }
 
-    /// 显式报 0 命中 ⇒ `Some(0)`，与「没上报」可区分。
-    ///
-    /// 变异：把 `record` 的 `if let Some(..)` 改成「`hit > 0` 才算上报」
-    /// ⇒ 本用例变成 `None`，断言变红。
+    /// 变异：把 `record` 的 `if let Some(..)` 改成「`hit > 0` 才算上报」⇒ 结果变成 `None`。
     #[test]
     fn cache_hit_pct_zero_is_distinct_from_unreported() {
         let mut stats = TurnStats::default();
@@ -343,11 +284,7 @@ mod tests {
         );
     }
 
-    /// 分母是 `hit + miss`（`hit + (input − hit)`），**不是** `input_tokens`：
-    /// 缺报轮次不得进入分母。
-    ///
-    /// 变异：把分母换成 `total_input_tokens` ⇒ 缺报轮那 1000 个 prompt 会被算成
-    /// 未命中，命中率从 98.8% 跌到 49.4% ⇒ 本用例变红。
+    /// 变异：把分母换成 `total_input_tokens` ⇒ 缺报轮被算成未命中，命中率 98.8% 跌到 49.4%。
     #[test]
     fn cache_hit_pct_uses_hit_plus_miss() {
         let mut stats = TurnStats::default();
@@ -372,17 +309,7 @@ mod tests {
         assert_eq!(stats.total_cache_miss_tokens, 2, "缺报轮不碰未命中桶");
     }
 
-    /// **M7 变异测试**：跨轮混合上报时，命中率必须按「逐轮累加」算。
-    ///
-    /// 构造与 loop 一致的输入：一个回合里 1 轮报 `(1000, hit=900)`、另 1 轮完全不报。
-    /// loop 的 `total_usage` 会把两轮的 input 都加进 `input_tokens`（2000），
-    /// 而不报那轮的 `hit` 缺席、不参与相加 —— **两者不对称**。
-    ///
-    /// 因此若从聚合后的 `usage` 派生（`input − hit` = 2000 − 900 = 1100），
-    /// 命中率会跌到 45%；正确值（只看有读数的轮）是 90%。
-    ///
-    /// 变异：把 `record_result` 改成 `record_with_cache(&result.usage, None)`
-    /// （即退回从聚合值派生）⇒ 本用例从 90% 变 45% ⇒ 变红。
+    /// 变异：改成从聚合 usage 派生（`record_with_cache(&result.usage, None)`）⇒ 90% 变 45%。
     #[test]
     fn cache_hit_pct_accumulates_per_round_not_per_turn() {
         let mut stats = TurnStats::default();
@@ -407,9 +334,7 @@ mod tests {
         );
     }
 
-    /// 只有 `hit == hit + miss` 才给 100，`99.6%` 必须显示 99。
-    ///
-    /// 变异：改用四舍五入（`(hit * 100 + total / 2) / total`）⇒ 本用例变红。
+    /// 变异：改用四舍五入（`(hit * 100 + total / 2) / total`）⇒ `99.6%` 会显示 100。
     #[test]
     fn cache_hit_pct_exact_only_at_full() {
         let mut stats = TurnStats::default();

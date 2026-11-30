@@ -1,62 +1,11 @@
-//! 内置主题：编译期常量色板 + 名称解析 + 紫色色相守卫。
-//!
-//! # 为什么是编译期常量表
-//!
-//! 5 套色板全是 `static` 常量，`ThemeKind::palette()` **按值**返回一份 `Palette`。
-//! `Palette` 是 10 个 `Color::Rgb`（40 字节）且 `Copy`：解析与取色都在常量上完成，
-//! 零运行时分配；按值传递让调用方可自由持有 / 比较色板（缓存失效可直接比值，
-//! 无需维护版本计数器），而渲染层的 `Clone + Send + Sync + 'static` 由 `Copy`
-//! 自动满足。
-//!
-//! # 10 个槽位是「语义 → 颜色」的唯一映射来源
-//!
-//! | 槽位 | 用途 |
-//! |---|---|
-//! | `bg` | 画布背景（整屏铺色 + 所有 `Clear` 之后的补铺） |
-//! | `fg` | 正文（`md::render` 给库未上色的 span 补前景）/ 用户消息正文 / `Error:` 正文 / 定义列表 / 表格 |
-//! | `accent` | 标题 / 数学 |
-//! | `code` | 行内码 / 围栏代码块 |
-//! | `muted` | 引用 / 系统 / 状态行 / 行动块 / 表格框线 / 列表标记 / 脚注 / HTML / 图片占位 |
-//! | `user` | 用户消息前缀 |
-//! | `ok` | 工具成功标记 |
-//! | `warn` | alert `Warning` + `Important` |
-//! | `fail` | 工具失败标记 / `Error:` 前缀 / alert `Caution` |
-//! | `info` | 链接 / alert `Note` + `Tip` |
-//! | `land` | 开场 logo 的**山体**（绿系） |
-//! | `sea` | 开场 logo 的**水面**（蓝/青系） |
-//!
-//! 渲染层（`styles.rs` / `draw.rs` / `md.rs`）**只准**从这 12 个槽位取色，不得出现
-//! 具名色 —— 否则「默认色泄漏」与「主题漂移」都失去单一判据。
-//!
-//! `land` / `sea` 只服务开场 logo：它是唯一需要「具象颜色」的地方（山是绿的、
-//! 海是蓝的），归到 `ok` / `user` 会让换主题时 logo 变色成「成功标记色」。两个新
-//! 槽位仍走同一色板、同一紫色守卫。
-//!
-//! # 为什么不做用户自定义主题
-//!
-//! 本 crate **零文件 IO**（不出现 `std::fs` / `File`）：主题若来自文件，读写、校验、
-//! 热重载、错误呈现全部要落在 UI crate 内，与其职责（渲染 + 输入）不符。故本 crate
-//! 只认 [`ThemeKind`] 这 5 个取值；偏好持久化由 app 侧（`~/.yushan/state.json`）负责，
-//! 本 crate 既不知道也不关心它存在。
-//!
-//! # 紫色守卫
-//!
-//! 产品需求：任何主题的 11 个非 `bg` 槽位（5 套 × 11 = 55 色）都不得落在紫色色相区。
-//! 判据见 [`is_purple`]，由单测 C2 守卫。改色板时若触发它，**改色板而不是放宽判据**。
-//!
-//! **已知合法撞色**（不属紫色守卫范围，允许）：`gruvbox-dark` 的 `user` 与 `info` 同色；
-//! `everforest-dark` 与 `solarized-dark` 的 `code` 与 `info` 同色。原因是这几套调色板的
-//! 非紫色相不足，硬拉开会破坏原本的配色语言。
+//! 内置主题：编译期常量色板 + 名称解析 + 紫色色相守卫；渲染层**只准**从 [`Palette`] 的 12 个槽位取色，不得出现具名色。
 
 use std::fmt;
 use std::str::FromStr;
 
 use ratatui::style::Color;
 
-/// 内置主题。
-///
-/// `/theme` 的合法取值即 [`ThemeKind::name`]（kebab-case，解析时大小写不敏感，
-/// `'_'` 归一化为 `'-'`）。`Default` 为 [`ThemeKind::AyuMirage`]。
+/// 内置主题；`/theme` 的合法取值即 [`ThemeKind::name`]（kebab-case，大小写不敏感，`'_'` 归一化为 `'-'`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ThemeKind {
     #[default]
@@ -68,8 +17,7 @@ pub enum ThemeKind {
 }
 
 impl ThemeKind {
-    /// 全部主题，**顺序即浮层展示顺序**，且与变体声明顺序一致 ——
-    /// [`ThemeKind::next`] / [`ThemeKind::prev`] 以判别值取下标，依赖这条不变量。
+    /// 全部主题，**顺序即浮层展示顺序**：与变体声明顺序一致，[`ThemeKind::next`] / [`ThemeKind::prev`] 依赖这条不变量。
     pub const ALL: [ThemeKind; 5] = [
         ThemeKind::AyuMirage,
         ThemeKind::GruvboxDark,
@@ -110,8 +58,7 @@ impl ThemeKind {
         ThemeKind::ALL[(*self as usize + ThemeKind::ALL.len() - 1) % ThemeKind::ALL.len()]
     }
 
-    /// 本主题的色板。**按值返回**：`Palette` 是 10 个 `Color::Rgb`（40 字节）且 `Copy`
-    /// —— 按值传递的约束更少，调用方可自由持有 / 比较一份色板值。
+    /// 本主题的色板，**按值返回**（`Palette` 是 `Copy`，按值传递约束更少）。
     pub fn palette(&self) -> Palette {
         match self {
             ThemeKind::AyuMirage => AYU_MIRAGE,
@@ -156,10 +103,7 @@ impl FromStr for ThemeKind {
     }
 }
 
-/// 10 槽位色板，全部取自 [`rgb`] ⇒ 恒为 `Color::Rgb`。
-///
-/// **不实现 `Default`**：无主题的色板没有合理默认值，显式写出 `ThemeKind` 才能取色，
-/// 否则「漏传主题」会被一个静默的默认色板掩盖。
+/// 12 槽位色板，全部取自 [`rgb`] ⇒ 恒为 `Color::Rgb`；**不实现 `Default`**，否则「漏传主题」会被静默的默认色板掩盖。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub bg: Color,
@@ -258,14 +202,8 @@ static SOLARIZED_DARK: Palette = Palette {
     sea: rgb(0x268bd2),
 };
 
-/// 紫色守卫：`Color::Rgb` → sRGB → HSL，判「色相 ∈ [255°, 330°] 且 sat ≥ 0.20 且
-/// light ∈ [0.15, 0.90]」。四个端点**全为闭区间**。
-///
-/// 非 `Color::Rgb` 变体返回 `false`：本设计不产生具名色 / 索引色，故对它们没有
-/// 「落紫色区」可言，返回 `false` 让「是否漏用了 RGB」由另一条断言负责
-/// （色板全是 `Color::Rgb`）。
-// 只有单测（C2）调用它：守卫是对编译期色板的检查项，运行期渲染路径不需要它
-// ⇒ 非 test 构建下允许未使用，不必为「消 warning」而造一个假调用点。
+/// 紫色守卫：判「色相 ∈ [255°, 330°] 且 sat ≥ 0.20 且 light ∈ [0.15, 0.90]」（四个端点全为闭区间，判据由单测 C2 守卫）；改色板时若触发它，**改色板而不是放宽判据**。
+// 只有单测（C2）调用：守卫是对编译期色板的检查项，运行期渲染路径不需要它。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_purple(c: Color) -> bool {
     let Color::Rgb(r, g, b) = c else {
@@ -275,11 +213,7 @@ pub(crate) fn is_purple(c: Color) -> bool {
     (255.0..=330.0).contains(&hue) && sat >= 0.20 && (0.15..=0.90).contains(&light)
 }
 
-/// 8 位 sRGB → HSL（色相角度 / 饱和度 / 亮度，三者均按 0–1 或 0–360 归一）。
-///
-/// 纯浮点最小实现：本 crate 不引色彩库（只为一个守卫不值得进依赖树）。
-///
-/// 无彩色（`delta == 0`）在函数开头早退，故饱和度分支里 `0 < light < 1`，分母非零。
+/// 8 位 sRGB → HSL（色相角度 / 饱和度 / 亮度）；无彩色在开头早退，故饱和度分支分母非零。
 fn hsl(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
     let r = f64::from(r) / 255.0;
     let g = f64::from(g) / 255.0;
@@ -397,10 +331,7 @@ mod tests {
         assert!(!is_purple(Color::Red));
         assert!(!is_purple(Color::Indexed(5)));
 
-        // 三道具门限**各自**都要有「只有它决定结果」的样本 —— 否则删掉某道门限
-        // 仍可能全绿（真实色板的 45 个色饱和度最低也是 0.056，不足以钉住 sat 门限）。
-        //
-        // ① 只有色相越界（348° > 330°）：sat 0.56、light 0.63 都在区内。
+        // 三道门限各自都要有「只有它决定结果」的样本：① 只有色相越界（348° > 330°）：sat 0.56、light 0.63 都在区内。
         assert!(!is_purple(rgb(0xf05070)), "#f05070（348°）应判为否");
         // ② 只有饱和度不足：#8a7a9a 色相 270°、亮度 0.54 都合规，sat 仅 0.137。
         assert!(!is_purple(rgb(0x8a7a9a)), "#8a7a9a 饱和度 0.137 应判为否");
@@ -458,8 +389,7 @@ mod tests {
             }
         }
 
-        // bg 与 accent 逐字节钉住配色表（独立于 `rgb()` 的通道拆分：
-        // 这里直接写 RGB 三元组，`rgb()` 若把通道挪错位置就会红）。
+        // bg 与 accent 逐字节钉住配色表（直接写 RGB 三元组，`rgb()` 若把通道挪错位置就会红）。
         let pinned = [
             (ThemeKind::AyuMirage, (0x1f, 0x24, 0x30), (0xff, 0xcc, 0x66)),
             (
@@ -490,7 +420,6 @@ mod tests {
             );
         }
 
-        // 已知合法撞色：gruvbox-dark 的 user == info；everforest-dark / solarized-dark 的
-        // code == info。这几套调色板的非紫色相不足，故不写全局「各槽位互不相同」断言。
+        // 已知合法撞色：gruvbox-dark 的 user == info；everforest/solarized-dark 的 code == info ⇒ 不做全局互不相同断言。
     }
 }

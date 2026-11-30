@@ -1,15 +1,4 @@
-//! `TodoTool` —— 模型唯一能写清单的入口：解析 → `store.apply` → 回喂渲染结果。
-//!
-//! # 为什么是 Tool 而不是别的东西
-//!
-//! 判断链（`docs/extension-points.md`）：**模型决定何时做 ⇒ Tool**。写计划是模型的决定，
-//! 因此它是工具；而「回合结束后要不要再来一轮」无论模型怎么想都必然发生 ⇒ 那是 follow-up，
-//! 不是工具。两个机制各管一半，没有第三个。
-//!
-//! # 永不声明 `is_concurrency_safe`
-//!
-//! 默认 `false`。清单是**共享状态**，「同一批里不并行两个 `todo`」是唯一的防线 ——
-//! 打开它等于允许两个 `apply` 交错，后一个的「既有项」会是前一个刚写完的中间态。
+//! `TodoTool` —— 模型唯一能写清单的入口（解析 → `store.apply` → 回喂渲染结果）。永不声明 `is_concurrency_safe`：清单是共享状态，同批并行两个 `apply` 会让后一个的「既有项」是前一个的中间态。
 
 use std::sync::Arc;
 
@@ -150,9 +139,7 @@ mod tests {
         TodoStore::open(Some(&dir.join(format!("{stem}.jsonl"))))
     }
 
-    /// spec 的硬形状：名字是 `todo`，`todos` 必填，状态枚举含 `cancelled`。
-    ///
-    /// 变异：把 `cancelled` 从 enum 里去掉 ⇒ 模型失去「诚实停下」的出口 ⇒ 本用例变红。
+    /// 变异：把 `cancelled` 从 enum 里去掉 ⇒ 模型失去「诚实停下」的出口。
     #[test]
     fn spec_shape() {
         let store = TodoStore::open(None);
@@ -180,8 +167,6 @@ mod tests {
         );
     }
 
-    /// **永不**声明并发安全 —— 共享状态 + 并行是唯一防线。
-    ///
     /// 变异：加上 `fn is_concurrency_safe(&self) -> bool { true }` ⇒ 本用例变红。
     #[test]
     fn never_concurrency_safe() {
@@ -227,8 +212,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 被拒绝时 ⇒ `is_error = true`，且**文案说明怎么改**（不只说错在哪）。
-    ///
     /// 变异：把 `apply` 的错误吞成 `is_error = false` ⇒ 模型看不见拒绝原因，会原样重试。
     #[tokio::test]
     async fn rejection_is_visible_to_model() {

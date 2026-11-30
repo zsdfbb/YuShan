@@ -15,10 +15,7 @@ pub enum MockResponse {
         arguments: serde_json::Value,
     },
     Error(String),
-    /// **流已开始后中断**的失败（适配器给出 `ModelError::StreamInterrupted`）。
-    ///
-    /// 与 [`Self::Error`] 分开：两者在上层重试判定里待遇不同 —— 本变体可丢弃增量后
-    /// 整次重发，`Error` 不重发。依 stderr（没有增量）时上层无从区分二者。
+    /// 流已开始后中断；与 `Error` 分开，因为本变体可丢弃增量整次重发而 `Error` 不重发。
     StreamInterrupted(String),
     /// 被截断的纯文本响应（`finish_reason = Length`）。
     TruncatedText(String),
@@ -27,14 +24,7 @@ pub enum MockResponse {
         name: String,
         arguments: serde_json::Value,
     },
-    /// **只输出思考内容、无正文**的响应。
-    ///
-    /// 终态 message 的 `content` **无 `Text` 块** —— 与「模型只回 reasoning、
-    /// 没回正文」的真实形态同构（适配器把 reasoning 走 `ThinkingDelta`、
-    /// 不进 `Text` block）。
-    ///
-    /// 存在理由：摘要调用在**没有正文**时必须能降级到思考内容
-    /// （否则报「the model returned no text」而白丢一次满载调用）。
+    /// 只输出思考、无正文；摘要调用据此降级到思考内容，不白丢一次满载调用。
     ThinkingOnly(String),
 }
 
@@ -68,10 +58,7 @@ impl MockModel {
         });
     }
 
-    /// 压入一个**只输出思考、无正文**的响应。
-    ///
-    /// 终态 `content` 无 `Text` 块；思考内容经 `ThinkingDelta` 发出
-    /// ⇒ 与「模型只回 reasoning」的真实形态同构。
+    /// 压入一个只输出思考、无正文的响应（思考经 `ThinkingDelta` 发出）。
     pub fn push_thinking_only(&self, text: impl Into<String>) {
         self.responses
             .lock()
@@ -87,10 +74,7 @@ impl MockModel {
             .push(MockResponse::Error(msg.into()));
     }
 
-    /// 压入一个**流已开始后中断**的失败响应。
-    ///
-    /// 前置 `TextDelta` 不发 —— 与真实 "已吐 delta 再断" 不完全同形，但重试链路上的
-    /// 差异点只有错误类别，故足以钉住上层行为（`ModelStreamDiscarded` 与重发次数）。
+    /// 压入一个流已开始后中断的失败响应；企向前置 `TextDelta`，差异点只在错误类别。
     pub fn push_stream_interrupted(&self, msg: impl Into<String>) {
         self.responses
             .lock()
@@ -171,8 +155,7 @@ impl Model for MockModel {
             }
             MockResponse::Error(msg) => Err(ModelError::Provider(msg)),
             MockResponse::StreamInterrupted(msg) => Err(ModelError::StreamInterrupted(msg)),
-            // 截断分支**不** emit `TextDelta` —— 与 `push_tool_call` 一致，
-            // 只有 `push_text` 才发增量。
+            // 截断分支不发 `TextDelta`：只有 `push_text` 才发增量。
             MockResponse::TruncatedText(text) => Ok(ModelResponse {
                 message: Message {
                     role: Role::Assistant,

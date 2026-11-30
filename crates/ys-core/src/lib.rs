@@ -35,11 +35,7 @@ mod tests {
         assert_eq!(msg, back);
     }
 
-    /// `Role::Harness` 的落盘形态是**对外契约**（`/resume` 按它认来源）
-    /// ⇒ 序列化字符串必须钉死，且必须与 `User` 区分得开。
-    ///
-    /// 变异：变体改名 / 把它合并回 `User`（同一变体或 `#[serde(alias)]`）
-    /// ⇒ 字面量断言与「与 User 不同」断言同时变红。
+    /// `Role::Harness` 的落盘形态是**对外契约**（`/resume` 按它认来源），必须与 `User` 区分得开。
     #[test]
     fn test_role_harness_serde_roundtrip() {
         let json = serde_json::to_string(&Role::Harness).unwrap();
@@ -112,11 +108,7 @@ mod tests {
         );
     }
 
-    /// 三个 `Option` 桶共用同一条 `Add` 规则：两侧都 `Some` 才相加，
-    /// 否则继承已上报侧，**不得**把 `Some(0)` 折叠成 `None`。
-    ///
-    /// 变异：把任一侧的 `(x, None) => x` / `(None, y) => y` 改成「`Some(0)` 也退回 `None`」
-    /// ⇒ 前两条断言变红；把相加分支删掉 ⇒ 第三条变红。
+    /// 三个 `Option` 桶共用同一条 `Add` 规则：两侧都 `Some` 才相加，否则继承已上报侧，**不得**把 `Some(0)` 折叠成 `None`。
     #[test]
     fn test_usage_add_shares_one_rule_across_option_buckets() {
         let with = |hit, miss, reasoning| Usage {
@@ -163,8 +155,7 @@ mod tests {
         }
     }
 
-    // `Truncated` 是加法式新增变体，但它会出现在 `RunFinished.stop_reason` 里，
-    // 经 `--json` 模式逐行打印 —— 序列化出的字符串是**对外契约**，必须钉死。
+    // `Truncated` 会出现在 `RunFinished.stop_reason` 里并经 `--json` 打印 —— 序列化字符串是**对外契约**，必须钉死。
     #[test]
     fn test_stop_reason_truncated_serde_roundtrip() {
         let json = serde_json::to_string(&StopReason::Truncated).unwrap();
@@ -173,10 +164,7 @@ mod tests {
         assert_eq!(back, StopReason::Truncated);
     }
 
-    // `NoOutput` 同 `Truncated`：加法式新增，会出现在 `RunFinished.stop_reason` 里并经 `--json`
-    // 打印 —— 序列化字符串是**对外契约**，必须钉死。
-    //
-    // 变异：把变体改名为 `Empty` ⇒ 本用例变红（字面量变了）。
+    // `NoOutput` 会出现在 `RunFinished.stop_reason` 里并经 `--json` 打印 —— 序列化字符串是**对外契约**，必须钉死。
     #[test]
     fn test_stop_reason_no_output_serde_roundtrip() {
         let json = serde_json::to_string(&StopReason::NoOutput).unwrap();
@@ -185,10 +173,7 @@ mod tests {
         assert_eq!(back, StopReason::NoOutput);
     }
 
-    // `Failed` 同 `Truncated` / `NoOutput`：加法式新增，会出现在 `RunFinished.stop_reason`
-    // 里并经 `--json` 打印 —— 序列化字符串是**对外契约**，必须钉死。
-    //
-    // 变异：把变体改名为 `Error` / `ProviderError` ⇒ 本用例变红（字面量变了）。
+    // `Failed` 会出现在 `RunFinished.stop_reason` 里并经 `--json` 打印 —— 序列化字符串是**对外契约**，必须钉死。
     #[test]
     fn test_stop_reason_failed_serde_roundtrip() {
         let json = serde_json::to_string(&StopReason::Failed).unwrap();

@@ -25,9 +25,7 @@ use ys_protocol::BoundarySource;
 /// 挂载了 `boundary` 时的中止轮询间隔 —— 模型调用期间中止的感知延迟上界。
 const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// 等到边界发出中止信号。
-///
-/// `None` = 没有边界控制 ⇒ **永不完成**（调用方的 `select!` 只会等另外两个分支）。
+/// 等到边界发出中止信号：`None` = 没有边界控制 ⇒ 永不完成（调用方的 `select!` 只等另外两个分支）。
 async fn wait_abort(boundary: Option<&dyn BoundarySource>) {
     match boundary {
         Some(boundary) => loop {
@@ -48,17 +46,7 @@ pub struct OpenAICompatibleConfig {
     pub temperature: Option<f32>,
     /// 可选推理强度；`None` = 不发送该字段（默认，兼容所有端点）。
     pub reasoning_effort: Option<String>,
-    /// 构造期是否**确定要求关闭思考**（来自配置层的 `off`）。
-    ///
-    /// 与 `reasoning_effort` 的分工：
-    /// - `reasoning_effort` 是**强度**，且经 `ProviderCompat::effort_for` 折叠；
-    ///   对未声明支持的 provider 它会是 `None` ⇒ **携带不了「用户要 off」这个意愿**。
-    /// - 本字段是**开关**，与能力位 `supports_thinking_control` 配对。
-    ///
-    /// 两者独立：即使 `reasoning_effort` 被折叠或丢弃，本字段仍能生效。
-    /// 这是「`/effort off` 对 deepseek 曾是空操作」这个缺陷的修复点。
-    ///
-    /// 默认 `false`（既有行为不变）；只有配置层显式给 `off` 时才置 `true`。
+    /// 构造期是否确定要求关闭思考（来自配置层的 `off`）：与 `reasoning_effort`（强度，会被折叠成 `None`）是两个独立字段，配 `supports_thinking_control` 生效。
     pub disable_thinking: bool,
     pub compat: ProviderCompat,
 }
@@ -83,11 +71,7 @@ impl Default for RetryConfig {
     }
 }
 
-/// 模型调用的两个超时旋钮（ADR-0028 决策 5）。
-///
-/// 连接建立与流空闲分开设：长思考模型（如 `deepseek-reasoner`）首字节可达数十秒，
-/// 若用单一总超时会把正常的「慢首字节」误判为失败。「首字节延迟」与「中途停顿」
-/// 语义不同，必须分开。
+/// 模型调用的两个超时旋钮：连接建立与流空闲分开设 —— 单一总超时会把长思考模型的「慢首字节」误判为失败。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeoutConfig {
     /// 连接建立超时（秒）。
@@ -105,10 +89,7 @@ impl Default for TimeoutConfig {
     }
 }
 
-/// 诊断日志的去处由调用方注入 —— 适配器不认识 app 侧的 logging 文件（ADR-0028 决策 7）。
-///
-/// 重试痕迹只走这条回调：**对 TUI 不可见、对排障可见**，
-/// 不往 `Envelope` / `AgentEvent` / `ModelEvent` 加任何变体。
+/// 诊断日志的去处由调用方注入：重试痕迹只走这条回调，对 TUI 不可见、对排障可见，不往事件枚举加变体。
 pub type ModelLogger = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// 一次模型 HTTP 尝试的结果分类。
@@ -129,8 +110,7 @@ impl ModelAttemptOutcome {
     }
 }
 
-/// 失败为何发生。主分类按 HTTP 状态 / 传输层来源给出；端点可通过
-/// `x-should-retry` 覆盖是否重试，但不会改变底层失败分类。
+/// 失败为何发生：主分类按 HTTP 状态 / 传输层来源给出，`x-should-retry` 只覆盖是否重试、不改变分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelAttemptReason {
     Transport,
@@ -174,11 +154,7 @@ impl ModelAttemptRetrySuppressed {
     }
 }
 
-/// 一次 HTTP 尝试的结构化读数。
-///
-/// `attempt` 从 1 起；`max_attempts` 是**总尝试次数**（配置里的额外重试次数 + 1）。
-/// `ttfb_ms` 只在成功解析到非空响应体字节后给出；HTTP 错误与传输失败为 `None`，
-/// 它们的等待时间由 `response_headers_ms` / `duration_ms` 解释。
+/// 一次 HTTP 尝试的结构化读数：`attempt` 从 1 起、`max_attempts` 是总尝试次数（额外重试 + 1）；`ttfb_ms` 只在解析到非空响应体字节后给出。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelAttempt {
     pub attempt: u32,
@@ -207,17 +183,11 @@ pub struct OpenAICompatibleModel {
     timeouts: TimeoutConfig,
     log: Option<ModelLogger>,
     trace: Option<ModelTrace>,
-    /// 随**每个请求**发送的额外头。空的默认值覆盖绝大多数端点；
-    /// 少数网关有接入要求（如 OpenCode Go 的 `x-opencode-session`）。
+    /// 随每个请求发送的额外头（少数网关有接入要求，如 OpenCode Go 的 `x-opencode-session`）。
     extra_headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
-    /// client 是本模型自建（`new`）还是调用方注入（`with_client`）。
-    /// 自建时 `with_timeouts` 按新超时重建 client；注入时其连接策略归调用方。
+    /// client 是本模型自建（`new`）还是调用方注入（`with_client`）：自建时 `with_timeouts` 可重建，注入时连接策略归调用方。
     owns_client: bool,
-    /// 出站图片解析的缓存（路径 + mtime + len → data URL）。
-    ///
-    /// 跨请求存活：同一张图在多个回合里重放时命中缓存，不必重读盘、重编码。
-    /// 这个字段也是 [`translate_request`] 需要 `&MediaCache` 的原因 —— 翻译是
-    /// **本仓唯一读图字节的地方**。
+    /// 出站图片解析的缓存（路径 + mtime + len → data URL），跨请求存活，也是 [`translate_request`] 需要 `&MediaCache` 的原因。
     media: Arc<MediaCache>,
 }
 
@@ -239,11 +209,7 @@ impl OpenAICompatibleModel {
         }
     }
 
-    /// 用调用方提供的 `reqwest::Client` 构造。
-    ///
-    /// 便于注入自定义超时、连接池或代理策略（如测试里 `.no_proxy()` 直连回环），
-    /// 从而不必改进程级 env——避免同一测试二进制内并行执行时相互污染。
-    /// 连接策略归调用方，故 `with_timeouts` 不会重建此 client。
+    /// 用调用方提供的 `reqwest::Client` 构造（注入自定义超时 / 连接池 / 代理策略，不必改进程级 env）；连接策略归调用方，`with_timeouts` 不会重建它。
     pub fn with_client(config: OpenAICompatibleConfig, client: reqwest::Client) -> Self {
         Self {
             config,
@@ -258,10 +224,7 @@ impl OpenAICompatibleModel {
         }
     }
 
-    /// 注入出站图片解析的缓存（默认是新建的空缓存）。
-    ///
-    /// 主要用于测试注入小上限（`MediaLimits`）：真实上限 32 MiB / 48 MiB 在用例
-    /// 里无法构造夹具，而逻辑与尺寸无关（C8.6）。
+    /// 注入出站图片解析的缓存（默认新建空缓存）：测试借此注入小上限，真实上限在用例里无法构造夹具。
     pub fn with_media_cache(mut self, cache: Arc<MediaCache>) -> Self {
         self.media = cache;
         self
@@ -273,8 +236,7 @@ impl OpenAICompatibleModel {
         self
     }
 
-    /// 设置两个超时旋钮。仅当 client 由本模型自建时按新值重建；
-    /// 调用方注入的 client（`with_client`）其连接策略归调用方，不改动。
+    /// 设置两个超时旋钮：仅当 client 由本模型自建时按新值重建，`with_client` 注入的不改动。
     pub fn with_timeouts(mut self, timeouts: TimeoutConfig) -> Self {
         self.timeouts = timeouts;
         if self.owns_client {
@@ -295,14 +257,7 @@ impl OpenAICompatibleModel {
         self
     }
 
-    /// 追加一个随每个请求发送的额外头（可重复调用来追加多个）。
-    ///
-    /// 这是**传输层**契约，与 [`RetryConfig`] / [`TimeoutConfig`] / 日志回调同类；
-    /// 不进 [`OpenAICompatibleConfig`] —— 后者描述的是**方言**（字段名与 payload
-    /// 形状），而网关要求的是「每个请求都得带上这个头」。
-    ///
-    /// 头名 / 头值不合法（`HeaderName` / `HeaderValue` 校验失败）时**丢弃该条**：
-    /// 一个拼错的头不该让整次请求失败，而校验结果在构建期就固定，不需要每请求重判。
+    /// 追加一个随每个请求发送的额外头（可重复调用）：属传输层契约而非 `OpenAICompatibleConfig` 的方言；头名 / 头值不合法时丢弃该条，一个拼错的头不该让整次请求失败。
     pub fn with_extra_header(mut self, name: &str, value: &str) -> Self {
         if let (Ok(name), Ok(value)) = (
             reqwest::header::HeaderName::try_from(name),
@@ -313,8 +268,7 @@ impl OpenAICompatibleModel {
         self
     }
 
-    /// 落一行诊断日志；未注入 logger 时静默。**不得**改为直接打印 ——
-    /// 适配器的任何直接输出都会在 TUI 起屏后冲掉整屏。
+    /// 落一行诊断日志，未注入 logger 时静默；不得改为直接打印 —— 会冲掉整个 TUI 屏。
     fn log(&self, message: &str) {
         if let Some(log) = &self.log {
             log(message);
@@ -327,11 +281,7 @@ impl OpenAICompatibleModel {
         }
     }
 
-    /// 发送一次 `/chat/completions` 请求。只负责传输层错误与序列化错误，不解读状态码——
-    /// 状态码由 [`Model::complete`] 统一处理（便于实现一次性回退）。
-    ///
-    /// 请求体经 [`cached_body`] 取得：命中共用缓存 ⇒ **不重复序列化**（带图请求体
-    /// 可达几十 MiB）。缓存由调用方持有并负责失效，本方法只读 `chat_request`。
+    /// 发送一次 `/chat/completions`：只报传输层与序列化错误、不解读状态码（归 [`Model::complete`]），请求体经 [`cached_body`] 取以免重复序列化几十 MiB 的带图请求体。
     async fn send(
         &self,
         url: &str,
@@ -348,27 +298,19 @@ impl OpenAICompatibleModel {
         for (name, value) in &self.extra_headers {
             request = request.header(name.clone(), value.clone());
         }
-        // `Vec` → `reqwest::Body` 会拷一次内容；换 `bytes::Bytes` 可免掉这次拷贝，
-        // 但那要多一条显式依赖 —— MB 级拷贝比新依赖便宜。
+        // `Vec` → `reqwest::Body` 会拷一次内容：MB 级拷贝比多一条 `bytes` 依赖便宜。
         let response = request.body((*body).clone()).send().await;
         response.map_err(SendError::Transport)
     }
 }
 
-/// `send` 的失败分类。
-///
-/// 序列化发生在**发请求之前**，与传输层失败不是同一类故障：同一份 `chat_request`
-/// 无论重发多少次都会序列化失败（确定性），而连接 / 超时抖动值得重试。
-/// 两者重试分类相反，故不挤进同一个 `reqwest::Error`（后者无法承载 `serde_json::Error`）。
+/// `send` 的失败分类：序列化失败是确定性的、传输层抖动值得重试，两者重试分类相反，故不挤进同一个 `reqwest::Error`。
 enum SendError {
     Serialize(serde_json::Error),
     Transport(reqwest::Error),
 }
 
-/// `send` 失败 → attempt 分类。
-///
-/// 传输层仍走 [`retryable_transport_error`]（分类与阈值一字不变）；序列化是确定性
-/// 失败 ⇒ [`AttemptError::Fatal`]，不消耗重试预算 —— 重试只会把同一个错误再报一遍。
+/// `send` 失败 → attempt 分类：传输层走 [`retryable_transport_error`]，序列化是确定性失败 ⇒ [`AttemptError::Fatal`]、不消耗重试预算。
 fn send_error_to_attempt(error: SendError) -> AttemptError {
     match error {
         SendError::Transport(error) => retryable_transport_error(error),
@@ -379,10 +321,7 @@ fn send_error_to_attempt(error: SendError) -> AttemptError {
     }
 }
 
-/// 取请求体字节：已有缓存则复用，否则序列化后写回缓存。
-///
-/// **缓存的有效性由调用方维护**：`chat_request` 一旦被写入，缓存就必须置 `None`；
-/// 否则重发会带上陈旧字节（例如仍含 `stream_options` ⇒ 回退永远失败）。
+/// 取请求体字节：命中缓存则复用，否则序列化后写回；缓存有效性由调用方维护 —— `chat_request` 一旦被写入就必须把缓存置 `None`。
 fn cached_body(
     chat_request: &ChatCompletionRequest,
     body_cache: &mut Option<Arc<Vec<u8>>>,
@@ -398,10 +337,7 @@ fn cached_body(
     }
 }
 
-/// 按超时配置建 client。
-///
-/// `build()` 失败（极罕见：TLS 后端初始化失败等）时回退到 `Client::new()` ——
-/// 这是一个**保命**分支（宁可丢掉自定义超时也不让整个 agent 起不来），而非正常路径。
+/// 按超时配置建 client：`build()` 失败时回退到 `Client::new()`（宁可丢自定义超时也不让 agent 起不来）。
 fn build_client(timeouts: &TimeoutConfig) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(timeouts.connect_secs))
@@ -409,15 +345,7 @@ fn build_client(timeouts: &TimeoutConfig) -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-/// 一次尝试的失败分类。只在本模块内活 —— `ModelError` 是纯 `String` 且非
-/// `#[non_exhaustive]`（ADR-0028 决策 1），不承载分类。
-///
-/// ## 两处重试机制各管一段，不相乘
-///
-/// 本模块的 attempt 循环只处理**传输层**抖动（连接 / 超时 / 429 / 5xx）；
-/// **流已开始后中断**在 ARM 的 `meta.stream_started` 处就停手（重放会把已渲染
-/// 文本再渲染一遍），改以 [`ModelError::StreamInterrupted`] 上报，交给上层循环
-/// 丢弃增量后重发。于是一次用户请求的 HTTP 次数上限是两者之和，不是之积。
+/// 一次尝试的失败分类，只在本模块内活（`ModelError` 是纯 `String` 不承载分类）：本模块只管传输层抖动，流已开始后中断改以 [`ModelError::StreamInterrupted`] 上报交上层，故一次用户请求的 HTTP 次数上限是两套机制之和而非之积。
 enum AttemptError {
     /// 值得在本模块内重试。`server_delay` 是服务端要求的等待（`Retry-After` / `Retry-After-ms`）。
     Retryable {
@@ -430,10 +358,7 @@ enum AttemptError {
         error: ModelError,
         reason_class: ModelAttemptReason,
     },
-    /// **被中止** —— 不是故障，是用户的意图。
-    ///
-    /// 绝**不**归入 `Retryable`：重试会重放请求，违背用户意图。
-    /// `partial` 是中止瞬间已收到的可见文本（`None` = 尚无可见输出）。
+    /// 被中止 —— 不是故障而是用户意图，绝不归入 `Retryable`；`partial` 是中止瞬间已收到的可见文本（`None` = 尚无输出）。
     Cancelled { partial: Option<Message> },
 }
 
@@ -453,10 +378,7 @@ struct AttemptCall {
     meta: AttemptMeta,
 }
 
-/// 额度 / 计费耗尽的错误体措辞（大小写不敏感的子串匹配）。
-///
-/// `429` 语义二义：瞬时限流（该重试）与账户额度耗尽（重试无用）状态码相同。
-/// 该名单是**开放的常量** —— 为新增 provider 加措辞是加法，**不得**演变成规则引擎。
+/// 额度 / 计费耗尽的错误体措辞（大小写不敏感子串）：`429` 语义二义（瞬时限流该重试、额度耗尽重试无用），名单是开放常量，不得演变成规则引擎。
 const QUOTA_MARKERS: &[&str] = &[
     "insufficient_quota",
     "quota exceeded",
@@ -466,15 +388,7 @@ const QUOTA_MARKERS: &[&str] = &[
     "available balance",
 ];
 
-/// 记「本次尝试是否已经吐出过 delta」。
-///
-/// 一旦发出过 `TextDelta` / `ThinkingDelta`，其后的任何失败**直接上报、不重试**——
-/// 重放会把已渲染的文本再渲染一遍。**受损的只有渲染，不是会话**：`BasicLoop` 的
-/// `Forwarder` 只把 delta 转成 UI 事件，会话里的 assistant 内容来自适配器收敛出的
-/// `ModelResponse`，delta 从不进会话。但渲染侧重复同样不可接受：TUI 会把它接进同一条
-/// `Assistant` 行，而 `-p` 把增量直写 stdout、**无法撤回**。
-///
-/// **只看这两个事件**：工具参数增量**不冒泡**（在适配器内部组装），不构成「已显示」。
+/// 记「本次尝试是否已吐出过 delta」：发出过 `TextDelta` / `ThinkingDelta` 后任何失败都直接上报、不重试（重放会把已渲染文本再渲染一遍，`-p` 直写 stdout 无法撤回）；工具参数增量不冒泡、不构成「已显示」。
 struct DeltaWatchingSink<'s> {
     inner: &'s mut dyn ModelEventSink,
     emitted: bool,
@@ -512,12 +426,9 @@ impl Model for OpenAICompatibleModel {
         request: ModelRequest,
         sink: &mut dyn ModelEventSink,
     ) -> Result<ModelResponse, ModelError> {
-        // 1. 翻译 v0 内部格式 → OpenAI API 格式（`stream: true`）。
-        //    `supports_stream_usage` 决定是否带 `stream_options.include_usage`。
+        // 1. 翻译内部格式 → OpenAI API 格式（`stream: true`）；`supports_stream_usage` 决定是否带 `stream_options.include_usage`。
         let mut chat_request = translate_request(&request, &self.config, &self.media)?;
-        // 请求体的序列化缓存。**跨外层重试复用**（带图请求体可达几十 MiB，重复序列化
-        // 是纯浪费），但**任何对 `chat_request` 的写入都必须同时把它置 `None`** ——
-        // 目前唯一写点是 `attempt` 里剥 `stream_options` 的那处。
+        // 请求体的序列化缓存，跨外层重试复用；任何对 `chat_request` 的写入都必须同时把它置 `None`。
         let mut body_cache: Option<Arc<Vec<u8>>> = None;
 
         // 2. URL：base 已 trim 尾部 `/`，统一追加 `/chat/completions`。
@@ -526,11 +437,9 @@ impl Model for OpenAICompatibleModel {
             self.config.api_base.trim_end_matches('/')
         );
 
-        // 3. 有界重试循环。`max_attempts` 是**额外**重试次数，故总尝试数为 max_attempts + 1。
-        //    每次尝试用 DeltaWatchingSink 记「本次是否已吐出 delta」——吐过就不许重试。
+        // 3. 有界重试循环：`max_attempts` 是额外重试次数（总尝试 max_attempts + 1），每次尝试用 DeltaWatchingSink 记是否已吐 delta。
         let max_attempts = self.retry.max_attempts.saturating_add(1);
-        // 边界源：模型调用期间的中止通道（`None` = 不支持中止）。
-        // 借自 `request` 的 `Arc` ⇒ 生命周期短于 `Arc` 持有期。
+        // 边界源：模型调用期间的中止通道（`None` = 不支持中止），借自 `request` 的 `Arc`。
         let boundary = request.boundary.as_deref();
         for attempt in 0..max_attempts {
             let started = Instant::now();
@@ -591,9 +500,7 @@ impl Model for OpenAICompatibleModel {
                 }) => {
                     record.outcome = ModelAttemptOutcome::Retryable;
                     record.reason_class = Some(reason_class);
-                    // 已吐出 delta ⇒ **本模块不重发**（重放会把已渲染文本再渲染一遍）。
-                    // 能丢弃增量后重发的只有上层循环，故以独立变体上报而不是 `Provider`：
-                    // `Provider` 还装“适配器已退避耗尽”，上层若一律重试会把预算再乘一遍。
+                    // 已吐 delta ⇒ 本模块不重发：用独立变体而非 `Provider`（后者含「适配器已退避耗尽」，上层一律重试会把预算乘一遍）。
                     if meta.stream_started {
                         record.retry_suppressed = Some(ModelAttemptRetrySuppressed::StreamStarted);
                         self.trace(&record);
@@ -634,8 +541,7 @@ impl Model for OpenAICompatibleModel {
                         self.retry.max_attempts,
                         delay.as_millis()
                     ));
-                    // 退避期间也要能被中止：否则一个长 `Retry-After` 会把取消请求
-                    // 拖到退避结束才生效。
+                    // 退避期间也要可中止：否则长 `Retry-After` 会把取消拖到退避结束。
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
                         _ = wait_abort(boundary) => {
@@ -652,8 +558,7 @@ impl Model for OpenAICompatibleModel {
 }
 
 impl OpenAICompatibleModel {
-    /// 执行**一次**尝试：发请求 → 处理非成功状态 → 流式解析并收敛。
-    /// 分类（可重试 / 确定性）只活在本方法内。
+    /// 执行一次尝试：发请求 → 处理非成功状态 → 流式解析并收敛；可重试 / 确定性的分类只活在本方法内。
     async fn attempt(
         &self,
         url: &str,
@@ -664,20 +569,13 @@ impl OpenAICompatibleModel {
     ) -> AttemptCall {
         let started = Instant::now();
         let mut meta = AttemptMeta::default();
-        // 发送阶段的中止：请求发出后、服务端应答前被中止 ⇒ 无部分输出。
-        //
-        // `select!` 的结果先落到一个中间枚举再 `match`：`select!` 本身已是
-        // `match` 展开，直接嵌进 `match` 的臂里会破坏解析。
+        // 发送阶段中止 ⇒ 无部分输出；`select!` 结果先落中间枚举再 `match`（嵌进 `match` 的臂里会破坏解析）。
         enum SendOutcome {
             Sent(Result<reqwest::Response, SendError>),
             Cancelled,
         }
         let send_outcome = tokio::select! {
-            // `biased` + **中止分支在前** ⇒ 中止**确定性地**胜出。
-            //
-            // `select!` 默认随机挑选就绪分支 ⇒ 当 abort 与发送**同时**就绪时
-            // 胜负不定（实测会时而发请求、时而中止）。已 abort 的 boundary
-            // 必须**确定性地**走到中止分支 —— 否则请求照发，取消请求形同虚设。
+            // `biased` + 中止分支在前 ⇒ 中止确定性地胜出：默认随机挑就绪分支时 abort 与发送同时就绪会时而发请求，取消形同虚设。
             biased;
             _ = wait_abort(boundary) => SendOutcome::Cancelled,
             result = self.send(url, chat_request, body_cache) => SendOutcome::Sent(result),
@@ -700,10 +598,7 @@ impl OpenAICompatibleModel {
         meta.response_headers_ms = Some(started.elapsed().as_millis() as u64);
         meta.http_status = Some(response.status().as_u16());
 
-        // 一次性回退：端点明确表示不认识 `stream_options.include_usage` 时返回 400。
-        // 只有响应体把该字段本身归为不支持时才剥掉重发；普通 400（例如历史里的
-        // tool call 未配对）必须原样进入错误分类，不能被误判成兼容性问题。
-        // 请求本来就没带（`supports_stream_usage = false`）→ 不触发。
+        // 一次性回退：只有响应体明确把 `stream_options` 归为不支持才剥掉重发，普通 400（如 tool call 未配对）必须原样进错误分类；请求本来就没带则不触发。
         let response = if response.status() == reqwest::StatusCode::BAD_REQUEST
             && chat_request.stream_options.is_some()
         {
@@ -734,8 +629,7 @@ impl OpenAICompatibleModel {
                  token usage for this run will be reported as 0"
             ));
             chat_request.stream_options = None;
-            // **写 `chat_request` 必须紧跟失效缓存**：否则下面这次重发会带上仍含
-            // `stream_options` 的陈旧字节 ⇒ 端点再回 400，回退形同失效。
+            // 写 `chat_request` 必须紧跟失效缓存：否则重发仍带 `stream_options`，回退形同失效。
             *body_cache = None;
             match self.send(url, chat_request, body_cache).await {
                 Ok(response) => {
@@ -761,30 +655,19 @@ impl OpenAICompatibleModel {
             };
         }
 
-        // 流式解析：SSE 每解析出一个 delta 就立刻推给 sink（真增量，不缓冲）。
-        // 每次 `stream.next()` 都由流空闲超时包住 —— 黑洞端点「接受连接但不应答」
-        // 会让 complete 永久挂起，超时是重试的前置。
+        // 流式解析：每个 delta 立刻推给 sink（不缓冲）；每次 `stream.next()` 都由流空闲超时包住，否则黑洞端点会让 complete 永久挂起。
         let idle = Duration::from_secs(self.timeouts.idle_secs);
-        // `accumulator` 声明在 `select!` **之外**（栈上存活）⇒ 中止时可取到已收到的
-        // 部分文本。`select!` 只 drop 借用它的闭包 future，不动它本身。
+        // `accumulator` 声明在 `select!` 之外 ⇒ 中止时仍能取到已收到的部分文本。
         let mut accumulator =
             StreamAccumulator::new(&mut *sink, self.config.compat.has_reasoning_content);
         let mut first_byte_at = None;
-        //
-        // `select!` 的结果先落到一个中间枚举再 `match`：
-        // 1. `select!` 本身已是 `match` 展开，直接嵌进 `match` 的臂里会破坏解析；
-        // 2. 两个臂分别要「可变借用 `accumulator`」与「**移走** `accumulator`」，
-        //    放在同一个 `match` 里会同时存活 ⇒ 借用检查不通过。
-        //    拆成两步后，`select!` 结束时借用的 future 已被 drop，移走才合法。
+        // 结果先落中间枚举再 `match`：两个臂分别可变借用与移走 `accumulator`，同一个 `match` 里会同时存活而借用检查不通过。
         enum StreamOutcome {
             Finished(Result<(), ModelError>),
             Cancelled,
         }
         let stream_outcome = tokio::select! {
-            // `biased` + **中止分支在前** ⇒ 中止**确定性地**胜出。
-            //
-            // 不加 `biased` 时，若 abort 与「流已读完」同时就绪，胜负随机
-            // ⇒ 同一个输入可能时而 `Cancelled`、时而 `Ok`，不可复现。
+            // `biased` + 中止分支在前 ⇒ 中止确定性胜出：不加时 abort 与「流已读完」同时就绪胜负随机、不可复现。
             biased;
             _ = wait_abort(boundary) => StreamOutcome::Cancelled,
             result = parse_sse_stream(
@@ -798,13 +681,7 @@ impl OpenAICompatibleModel {
         };
         let result = match stream_outcome {
             StreamOutcome::Finished(Ok(())) => {
-                // `finish()` 仅在 `StreamEvent::Error` 置位后报错，而该事件只由传输层错误
-                // 产生（见 `stream::parse_sse_stream` 的 `Ok(Some(Err(..)))` 分支）——
-                // 故此处把它的 `Err` 无条件归为可重试是安全的。
-                // sink 自身的 `Err` 不会落到这里：`StreamAccumulator::handle` 内以
-                // `let _ = self.sink.emit(..)` 吞掉它，`handle` 恒返回 `Ok`，从不外抛。
-                // 因此下面 `Err` 分支当前只由流空闲超时（`stream.rs`）到达，
-                // `classify_stream_error` 的 `Fatal` 分支在当前路径下不可达。
+                // `finish()` 只在传输层错误置位 `StreamEvent::Error` 后报错（sink 自身的 `Err` 被 `handle` 吞掉）⇒ 它的 `Err` 无条件归为可重试是安全的，`Fatal` 分支当前不可达。
                 accumulator
                     .finish_with_logger(&|message| self.log(message))
                     .map_err(|error| AttemptError::Retryable {
@@ -825,13 +702,7 @@ impl OpenAICompatibleModel {
         AttemptCall { result, meta }
     }
 
-    /// 计算下一次退避时长。
-    ///
-    /// 服务端给了 `Retry-After` 时**尊重它**，但以 `max_delay_ms` 为**硬上限**：
-    /// 超过上限 ⇒ 返回 `Err` 让调用方立即上报，**绝不取「与上界取 max」**
-    /// （那等于允许服务端让本仓无界地等下去，与「必须有界」自相矛盾）。
-    /// 无服务端要求时用指数退避 + 抖动，抖动位置取当前时钟，
-    /// 由 [`backoff_delay_with_fraction`] 完成「先抖后夹」。
+    /// 计算下一次退避时长：`Retry-After` 被尊重但以 `max_delay_ms` 为硬上限，超过则返回 `Err` 立即上报，绝不与上界取 max（那等于允许无界等待）。
     fn backoff_delay(
         &self,
         attempt: u32,
@@ -856,11 +727,7 @@ impl OpenAICompatibleModel {
     }
 }
 
-/// 无服务端要求时的退避计算，抖动位置由 `fraction` 注入。
-///
-/// `fraction ∈ [0.0, 1.0]` 是抖动在区间内的位置：`0.0 ⇒ 0.75×exp`、`1.0 ⇒ 1.25×exp`。
-/// 指数项为 `base_delay_ms × 2^min(attempt,32)`，用 `saturating_mul` 兜住乘法饱和。
-/// **先抖后夹**：抖动施加于夹取之前，故 `max_delay_ms` 是绝对上界，抖动不得使其越界。
+/// 无服务端要求时的退避计算：`fraction` 注入抖动位置（`0.0 ⇒ 0.75×exp`、`1.0 ⇒ 1.25×exp`），指数项 `base_delay_ms × 2^min(attempt,32)` 用 `saturating_mul`，先抖后夹使 `max_delay_ms` 是绝对上界。
 fn backoff_delay_with_fraction(attempt: u32, retry: &RetryConfig, fraction: f64) -> u64 {
     let exp_ms = retry.base_delay_ms.saturating_mul(1u64 << attempt.min(32));
     let jittered_ms = (exp_ms as f64 * (0.75 + 0.5 * fraction)) as u64;
@@ -876,14 +743,7 @@ fn jitter_fraction() -> f64 {
     (nanos % 1001) as f64 / 1000.0
 }
 
-/// 取 `ModelError` 的**无前缀**消息文本。
-///
-/// `ModelError` 的 provider 类变体 `Display` 自带 `model provider error: ` 前缀，
-/// 而调用方会在自己的上下文里再包一层 —— 直接用 `to_string()`
-/// 会让同一前缀出现两次（`model provider error: model provider error: …`）。
-///
-/// 只用于构造 `AttemptError::Retryable.reason`：那些 reason 随后会在 `complete`
-/// 里被重新包进 provider 类错误，而日志（`self.log(..)`）不用它。
+/// 取 `ModelError` 的无前缀消息文本，避免下游再包一层时出现 `model provider error: model provider error:`；只用于构造 `AttemptError::Retryable.reason`。
 fn bare_message(error: &ModelError) -> String {
     match error {
         ModelError::Provider(message) | ModelError::StreamInterrupted(message) => message.clone(),
@@ -902,8 +762,7 @@ fn retryable_transport_error(error: reqwest::Error) -> AttemptError {
 
 /// 流阶段错误分类：空闲超时可重试（属传输层）；其余（`on_event` / sink 错误）不可重试。
 fn classify_stream_error(error: ModelError) -> AttemptError {
-    // 用 `bare_message` 匹配：空闲超时的标记子串在 `Provider` 的内层文本里，
-    // 无论带不带前缀都包含它。
+    // 用 `bare_message` 匹配：空闲超时的标记子串在内层文本里，带不带前缀都包含它。
     if bare_message(&error).contains(stream::IDLE_TIMEOUT_MARKER) {
         AttemptError::Retryable {
             reason: bare_message(&error),
@@ -918,8 +777,7 @@ fn classify_stream_error(error: ModelError) -> AttemptError {
     }
 }
 
-/// 非成功响应的可重试性判定，三级从左到右短路：
-/// ① 响应头 `x-should-retry` 定论（不看状态码）→ ② 额度名单否决 → ③ 状态码。
+/// 非成功响应的可重试性判定，三级从左到右短路：`x-should-retry` 头定论（不看状态码）→ 额度名单否决 → 状态码。
 async fn classify_error_response(response: reqwest::Response) -> AttemptError {
     let status = response.status();
     let should_retry = response
@@ -997,10 +855,7 @@ fn looks_like_quota_exhausted(body: &str) -> bool {
     QUOTA_MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
-/// 400 响应体是否明确把 `stream_options` 归为不支持。
-///
-/// 仅凭状态码不足以触发兼容回退：协议错误、参数错误与鉴权错误同样可能返回 400。
-/// 这里要求响应体同时出现字段名与「不支持 / 未知 / 未识别」语义。
+/// 400 响应体是否明确把 `stream_options` 归为不支持：仅凭 400 不够（协议错误、参数错误、鉴权错误都可能是 400），要求响应体同时出现字段名与「不支持 / 未知 / 未识别」语义。
 fn is_stream_options_unsupported(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     lower.contains("stream_options")
@@ -1016,9 +871,7 @@ fn is_stream_options_unsupported(body: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
-/// 解析服务端要求的等待：`Retry-After-ms`（毫秒）优先于 `Retry-After`（秒）。
-///
-/// 只识别整数形式（HTTP-date 形式的 `Retry-After` 忽略——国内兼容端点不用它）。
+/// 解析服务端要求的等待：`Retry-After-ms`（毫秒）优先于 `Retry-After`（秒），只认整数形式（HTTP-date 形式忽略）。
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     if let Some(ms) = headers
         .get("retry-after-ms")
@@ -1034,11 +887,7 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-/// 单个 tool call 的流式累积器：按 `index` 分组。
-///
-/// 流式协议把 `id` / `name` / `arguments` 切成任意片段分多片下发：
-/// `id` / `name` 通常只在首片出现（`id` 用首个非空值），`arguments` 是
-/// **JSON 字符串片段**，必须逐片拼接后才能反序列化。
+/// 单个 tool call 的流式累积器（按 `index` 分组）：`id` / `name` 通常只在首片出现（`id` 取首个非空值），`arguments` 是 JSON 字符串片段、须逐片拼接后再反序列化。
 #[derive(Default)]
 struct ToolCallAccumulator {
     id: Option<String>,
@@ -1064,17 +913,7 @@ impl ToolCallAccumulator {
 
     /// 收敛为一个 `ToolUse` block。参数为空串（无参工具）时退化为 `{}`。
     fn into_content_block(self, log: &dyn Fn(&str)) -> ContentBlock {
-        // 降级目标是**空对象 `{}`**，不是 `Value::Null`。
-        //
-        // `ContentBlock::ToolUse.arguments` 会随会话历史回传成
-        // `function.arguments` 字符串：`Value::Null` 序列化后是字面量 `"null"`，
-        // 而多家端点（实测 minimax 返回 `400 (2013) invalid params`）拒绝这个
-        // 形状——`arguments` 必须是 JSON **对象**。空对象在工具层语义相同
-        // （无参数），线上却是合法形态。
-        //
-        // 保守兜底：不 panic、不回喂错误结果（回喂涉及工具层协议，超出适配器
-        // 职责）；非空但解析失败时打一条警告以便观测。空串是「无参工具」的
-        // 正常形态，不作为异常告警。
+        // 降级目标是空对象 `{}` 而非 `Value::Null`：`arguments` 会随历史回传成字符串，`null` 字面量被多家端点 400 拒；空串是「无参工具」的正常形态不告警，非空解析失败才打警告。
         let arguments = if self.arguments.trim().is_empty() {
             serde_json::Value::Object(serde_json::Map::new())
         } else {
@@ -1099,10 +938,7 @@ impl ToolCallAccumulator {
     }
 }
 
-/// 流式响应的累积器：边收增量边发 [`ModelEvent`]，流结束后收敛为 `ModelResponse`。
-///
-/// 这是 [`Model::complete`] 的流式核心，与 `reqwest::Response` 解耦——
-/// 测试可直接喂 [`StreamEvent`] 驱动它，无需网络。
+/// 流式响应的累积器：边收增量边发 [`ModelEvent`]，流结束后收敛为 `ModelResponse`；与 `reqwest::Response` 解耦，测试可直接喂 [`StreamEvent`]。
 struct StreamAccumulator<'s> {
     sink: &'s mut dyn ModelEventSink,
     /// provider 是否声明支持 `reasoning_content`；否则该字段不可信，忽略。
@@ -1144,8 +980,7 @@ impl<'s> StreamAccumulator<'s> {
                 usage,
             } => {
                 if let Some(content) = content {
-                    // 保留空 delta 守卫：否则快路径会发出空 `TextDelta`，
-                    // TUI 会落一条空 Assistant 行。
+                    // 空 delta 守卫：否则快路径会发出空 `TextDelta`，TUI 会落一条空 Assistant 行。
                     if !content.is_empty() {
                         match self.filter.passthrough(&content) {
                             Some(SegmentKind::Text) => {
@@ -1183,9 +1018,7 @@ impl<'s> StreamAccumulator<'s> {
 
                 // usage 尾包：累积最后一个非空值（末包覆盖前值即可）。
                 if let Some(usage) = usage {
-                    // 两种方言的缓存读数在这里归一：DeepSeek 报 `prompt_cache_*`，
-                    // OpenAI 兼容网关报 `prompt_tokens_details.cached_tokens`。
-                    // 只认一家 ⇒ 另一家的读数恒为「无」，会把「缓存生效」误判成「测不到」。
+                    // 两种方言的缓存读数在此归一（DeepSeek 的 `prompt_cache_*`、OpenAI 形状的 `cached_tokens`），只认一家会把「缓存生效」误判成「测不到」。
                     let (prompt_total, cache_hit) = usage.cache_reading();
                     self.usage = Some(Usage {
                         // `input_tokens` = provider 回报的 prompt **总量**（含缓存命中）。
@@ -1194,8 +1027,7 @@ impl<'s> StreamAccumulator<'s> {
                         prompt_cache_hit_tokens: cache_hit,
                         // `miss = input − hit` 可推导，不落地。
                         prompt_cache_miss_tokens: None,
-                        // `None`（明细块缺失）与 `Some(0)`（显式报 0）原样保留，
-                        // 供上层决定是否写出该字段。
+                        // `None`（明细块缺失）与 `Some(0)`（显式报 0）原样保留，供上层决定是否写出该字段。
                         reasoning_tokens: usage.reasoning_tokens(),
                     });
                 }
@@ -1210,9 +1042,7 @@ impl<'s> StreamAccumulator<'s> {
         Ok(())
     }
 
-    /// 把过滤器产出的段落到「累积 `text` + emit 事件」两点。
-    /// Text 段同时写 `self.text`（终态 `ContentBlock::Text` 的来源）；
-    /// Thinking 段只 emit，不写 `self.reasoning`。
+    /// 把过滤器产出的段落落到「累积 `text` + emit 事件」两点：Text 段同时写 `self.text`，Thinking 段只 emit、不写 `self.reasoning`。
     fn emit_segment(&mut self, seg: Segment) {
         match seg {
             Segment::Text(t) => {
@@ -1231,13 +1061,7 @@ impl<'s> StreamAccumulator<'s> {
         self.finish_with_logger(&|_| {})
     }
 
-    /// 取出中止瞬间已收到的**可见文本**，作为 partial 交回。
-    ///
-    /// **只取 `self.text`**（非空才产出）：reasoning 不入 partial
-    /// （与「Thinking 段只 emit」的既有约定一致）。
-    ///
-    /// **不碰 `self.tool_calls`**：中止时未完成的工具调用参数可能残缺，
-    /// 执行它等于拿半个 payload 去改状态 ⇒ partial 里绝不带工具调用。
+    /// 取出中止瞬间已收到的可见文本作为 partial：只取 `self.text`（reasoning 不入），也绝不带 tool call —— 未完成的参数可能残缺。
     fn into_partial(self) -> Option<Message> {
         let block = text_block(self.text)?;
         Some(Message {
@@ -1253,8 +1077,7 @@ impl<'s> StreamAccumulator<'s> {
             return Err(ModelError::Provider(format!("SSE stream error: {message}")));
         }
 
-        // 冲刷跨片扣留：思考态残留 → Thinking（未闭合思考不外泄）、
-        // 正文态假前缀 → Text（不丢字）。须在错误检查之后、构造 content_blocks 之前。
+        // 冲刷跨片扣留：思考态残留 → Thinking（未闭合思考不外泄），正文态假前缀 → Text（不丢字）。
         for seg in self.filter.flush() {
             self.emit_segment(seg);
         }
@@ -1275,20 +1098,14 @@ impl<'s> StreamAccumulator<'s> {
                 role: Role::Assistant,
                 content: content_blocks,
             },
-            // 流式响应仅在 provider 声明支持 `stream_options.include_usage`
-            // 时才会在末包附带 usage；此处取流中最后一个非空值。
-            // 端点不支持该选项时始终收不到 → 退回 `Usage::default()`（token 统计为 0），
-            // 这是保守兼容的已知代价，不 panic。
+            // usage 只在 provider 支持 `stream_options.include_usage` 时随末包到达，取流中最后一个非空值；收不到就退回 `Usage::default()`（统计为 0，保守兼容的已知代价）。
             usage: self.usage.unwrap_or_default(),
             finish_reason: normalize_finish_reason(self.finish_reason),
         })
     }
 }
 
-/// 空文本 → 无 block；非空 → 一个 [`ContentBlock::Text`]。
-///
-/// 终态构造（[`StreamAccumulator::finish_with_logger`]）与中止时的部分输出
-/// （[`StreamAccumulator::into_partial`]）共用 ⇒ 两条路径的文本形态一致。
+/// 空文本 → 无 block，非空 → 一个 [`ContentBlock::Text`]：终态构造与中止时的部分输出共用，保证两条路径的文本形态一致。
 fn text_block(text: String) -> Option<ContentBlock> {
     if text.is_empty() {
         None
@@ -1297,35 +1114,24 @@ fn text_block(text: String) -> Option<ContentBlock> {
     }
 }
 
-/// provider 的 finish_reason 方言 → [`FinishReason`]。
-///
-/// 分工：**方言归适配器，词汇归 `ys-model`** —— 因此 `ys-loop` 永远不必认识
-/// 任何 provider 的字符串。别名（`end_turn` / `max_tokens` / `tool_use`）是
-/// 零成本的保险，覆盖 Anthropic 系词汇。
+/// provider 的 finish_reason 方言 → [`FinishReason`]：方言归适配器、词汇归 `ys-model`，故 `ys-loop` 不必认识任何 provider 字符串；别名（`end_turn` / `max_tokens` / `tool_use`）覆盖 Anthropic 系词汇。
 fn normalize_finish_reason(raw: Option<String>) -> FinishReason {
     match raw.as_deref() {
         Some("stop") | Some("end_turn") => FinishReason::Stop,
         Some("tool_calls") | Some("tool_use") => FinishReason::ToolCalls,
         Some("length") | Some("max_tokens") => FinishReason::Length,
         Some("content_filter") => FinishReason::ContentFilter,
-        // 未识别的方言与「provider 压根没给」都落到 Other —— 语义是「没结论」，
-        // 绝不猜成 Stop（那会让下游把未知当正常收尾）。
+        // 未识别的方言与「provider 压根没给」都落到 Other（「没结论」），绝不猜成 Stop。
         Some(other) => FinishReason::Other(other.to_string()),
         None => FinishReason::Other(String::new()),
     }
 }
 
-/// 「你的模型看不了图」的占位。
-///
-/// **不带路径**（照 `docs/design-plans/2026-11-05-vision-input.md` C3）：模型对「看不了图」
-/// 这件事无能为力，逐图重复路径只是烧 token。因此同一批里只发一次。
+/// 「你的模型看不了图」的占位：不带路径且同一批只发一次 —— 模型对此无能为力，逐图重复路径只是烧 token。
 pub const UNSUPPORTED_IMAGE_PLACEHOLDER: &str =
     "image content omitted because you do not support image input";
 
-/// [`MediaError`] → 给模型看的一条文本占位。
-///
-/// 除了「模型不支持图像」那条（不带路径、每批只发一次），其余每种失败都带**路径与原因**：
-/// 模型据此能改策略（换路径、换文件、改用 `ocr`），这正是占位串存在的意义。
+/// [`MediaError`] → 给模型看的一条文本占位：除「模型不支持图像」那条外都带路径与原因，模型据此能换路径 / 换文件 / 改用 `ocr`。
 pub fn media_error_placeholder(path: &str, err: &MediaError) -> String {
     match err {
         MediaError::ReadFailed { reason, .. } => {
@@ -1337,8 +1143,7 @@ pub fn media_error_placeholder(path: &str, err: &MediaError) -> String {
         MediaError::UnsupportedFormat { mime, .. } => {
             format!("yushan cannot attach image at `{path}`: unsupported image `{mime}`.")
         }
-        // 本仓无缩放能力 ⇒ 只能拒绝并说明。报「超了哪个上限」而不是裸字节数：
-        // 上限会经 `MediaLimits` 注入变化，拼死一个数值会与真实判定脱钩。
+        // 本仓无缩放能力 ⇒ 只能拒绝并说明；报「超了哪个上限」而不是拼死字节数，因上限会经 `MediaLimits` 注入变化。
         MediaError::SingleTooLarge { bytes, limit } => format!(
             "yushan cannot attach image at `{path}`: too large ({} > {}).",
             human_bytes(*bytes),
@@ -1360,14 +1165,7 @@ pub fn image_count_placeholder(path: &str, limit: usize) -> String {
     format!("[image too large: {path} (over the {limit} images per request limit)]")
 }
 
-/// 字节数 → 给模型看的可读单位（`1.5 KiB` / `32 MiB` / `900 B`）。
-///
-/// 单位取 1024 进制；只保留一位小数，**向上去整**（`ceil`）。
-///
-/// 取整方向是承重的：该函数的主要用途是报「实际有多大」。若四舍五入
-/// （32.04 MiB → `32 MiB`），就会印出 `too large (32 MiB > 32 MiB)` 这种自相矛盾的句子；
-/// 向上取整保证「报出的尺寸 > 上限」总是写成严格大于。上限值本身都是整齐的
-/// 2 的幂（32 MiB / 48 MiB / 1 KiB），向上取整对它们是无害的恒等。
+/// 字节数 → 给模型看的可读单位（`1.5 KiB` / `32 MiB` / `900 B`）：1024 进制、一位小数、向上取整 —— 四舍五入会印出 `too large (32 MiB > 32 MiB)` 这种自相矛盾的句子。
 fn human_bytes(bytes: usize) -> String {
     const KIB: usize = 1024;
     const MIB: usize = KIB * 1024;
@@ -1381,8 +1179,7 @@ fn human_bytes(bytes: usize) -> String {
 }
 
 fn format_unit(bytes: usize, unit: usize, suffix: &str) -> String {
-    // 整数运算得到「十分位」并**向上去整**：`(bytes * 10 + unit - 1) / unit`。
-    // 不用 f64：这里的输入都是 ≤ 48 MiB 的整数，整数运算无精度问题且更好读。
+    // 整数运算得到「十分位」并向上取整：输入都 ≤ 48 MiB，用整数而非 f64 无精度问题。
     let tenths = bytes.saturating_mul(10).div_ceil(unit);
     if tenths.is_multiple_of(10) {
         format!("{} {suffix}", tenths / 10)
@@ -1398,11 +1195,7 @@ pub fn translate_request(
 ) -> Result<ChatCompletionRequest, ModelError> {
     let mut messages = Vec::new();
 
-    // 请求级图片限额（C8 / D19）。两张 32 MiB 的图就是 64 MiB，已超 48 MiB
-    // 请求体预算 ⇒ 单图上限与累计预算必须**同时**判，否则两条限额自相矛盾。
-    //
-    // 计数只在本轮**真的 push 了一幅图**时前进（降级的图不占预算、不占位）：
-    // 否则一串降级图会把后面本来合法的图也拖下水。
+    // 请求级图片限额：两张 32 MiB 已超 48 MiB 预算，故单图上限与累计预算必须同时判；计数只在真的 push 了一幅图时前进，否则降级图会把后面合法的图拖下水。
     let mut image_bytes: usize = 0;
     let mut image_count: usize = 0;
 
@@ -1428,11 +1221,9 @@ pub fn translate_request(
 
         let mut text_content = String::new();
         let mut tool_calls = Vec::new();
-        // 本消息的图像部分。为空时主消息走 `Content::Text`（纯文本线上字节不变）；
-        // 非空时 `text_content` 与它合并成 `Content::Parts`。
+        // 本消息的图像部分：为空时主消息走 `Content::Text`（纯文本线上字节不变），非空时与 `text_content` 合并成 `Content::Parts`。
         let mut image_parts: Vec<ContentPart> = Vec::new();
-        // 「你的模型看不了图」在**本消息内**只发一次（C3 第四条）。按消息去重而非按请求：
-        // 请求级去重会让后续只含图的消息整条消失，破坏消息数守恒。
+        // 「你的模型看不了图」按消息去重而非按请求：请求级去重会让后续只含图的消息整条消失，破坏消息数守恒。
         let mut unsupported_notice_sent = false;
 
         for block in &msg.content {
@@ -1443,15 +1234,7 @@ pub fn translate_request(
                     name,
                     arguments,
                 } => {
-                    // 出口兜底：`arguments` 必须是 JSON **对象**。
-                    //
-                    // 非对象值（尤其 `null`）序列化后会是字面量 `null` / `[]`，
-                    // 多家端点直接 400（实测 minimax：`400 (2013) invalid params`）。
-                    // 这里是**最后一道关口**：历史可能来自旧版本落盘的会话、手工编辑
-                    // 的 JSONL，或任何在别处生成的坏块 —— 只要放过去，就会每回合重放
-                    // 同一个错误，用户只能 `/new` 自救。
-                    //
-                    // 归一化不改语义（工具层看到的就是「无参数」），但保证线上合法。
+                    // 出口兜底：`arguments` 必须是 JSON 对象，非对象值（尤其 `null`）会让多家端点 400；历史可能来自旧版本落盘的会话或手工编辑，放过去就会每回合重放同一个错误。
                     let arguments = if arguments.is_object() {
                         arguments.to_string()
                     } else {
@@ -1485,18 +1268,9 @@ pub fn translate_request(
                     });
                 }
                 ContentBlock::Image { path, detail } => {
-                    // **判定顺序不得调换**（design.md §5 / C8.4）：
-                    // 门控 → 单图（`resolve_image` 内部判 32 MiB）→ 图数 → 累计 → push。
-                    //
-                    // 每一级不满足都写一条文本占位（**不静默**），且占位只进
-                    // `image_parts` 这个**出站临时副本**：`ContentBlock::Image` 保持
-                    // 原样，原图补齐后下一回合仍会重试送图（D11）。
-                    //
-                    // 门控只问 `supports_image` 一处；`image_detail_for` 内部会再问它，
-                    // 本分支**不得**自己按 id 再判一遍（否则两条逻辑会漂移）。
+                    // 判定顺序不得调换：门控 → 单图 → 图数 → 累计 → push；每级不满足都写占位（不静默），且占位只进出站临时副本 `image_parts`，`ContentBlock::Image` 保持原样以便下一回合重试。门控只问 `supports_image` 一处，本分支不得自己按 id 再判。
                     if !config.compat.supports_image(&config.model) {
-                        // 模型看不了图：它对此无能为力，故**不带路径**，且本消息内
-                        // 只发一次 —— 逐图重复同一句话只烧 token（C3 第四条）。
+                        // 模型看不了图：不带路径且本消息内只发一次，重复同一句话只烧 token。
                         if !unsupported_notice_sent {
                             unsupported_notice_sent = true;
                             image_parts.push(ContentPart::Text {
@@ -1508,8 +1282,7 @@ pub fn translate_request(
 
                     let url = match resolve_image(path, cache) {
                         Ok(url) => url,
-                        // 读不到 / 不是图 / 格式不支持 / 单图超限：带路径与原因，
-                        // 模型可以据此换策略（换路径、改用 `ocr`）。
+                        // 读不到 / 不是图 / 格式不支持 / 单图超限：带路径与原因，模型据此换策略（换路径、改用 `ocr`）。
                         Err(err) => {
                             image_parts.push(ContentPart::Text {
                                 text: media_error_placeholder(path, &err),
@@ -1525,8 +1298,7 @@ pub fn translate_request(
                         });
                         continue;
                     }
-                    // 请求体累计预算：单图 32 MiB × 2 = 64 MiB 已超 48 MiB，
-                    // 所以两条限额必须**协调**判（D19）。计数器只在真正 push 时前进。
+                    // 请求体累计预算：单图 32 MiB × 2 已超 48 MiB，故两条限额必须协调判，计数器只在真正 push 时前进。
                     let projected = image_bytes.saturating_add(url.len());
                     if projected > limits.request_budget_bytes {
                         image_parts.push(ContentPart::Text {
@@ -1543,18 +1315,12 @@ pub fn translate_request(
                         },
                     });
                 }
-                // 本臂因 `ContentBlock` 的 `#[non_exhaustive]` 而**必须存在**（跨 crate 消费时
-                // Rust 强制要求覆盖 `_`；删掉即 `E0004`）。它也因此是**唯一**会静默吞掉新增
-                // 变体的位置 —— 落进这里既不报错也不告警。守护靠 `tests/translate_image.rs`
-                // 的块集合用例（按 `ContentBlock` 全集断言出站结果），而不是靠编译器。
+                // 本臂因 `ContentBlock` 的 `#[non_exhaustive]` 必须存在（删掉即 `E0004`），也是唯一会静默吞掉新增变体的位置：守护靠 `tests/translate_image.rs` 的块集合用例。
                 _ => {}
             }
         }
 
-        // 追加主消息。
-        //
-        // `image_parts` 必须参与条件：只含 `Image` 块的消息没有文本也没有工具调用，
-        // 漏了它就是整条消息不出场（`"messages":[]`）—— 那是 K2 的另一半（D10）。
+        // 追加主消息：`image_parts` 必须参与条件 —— 只含 `Image` 块的消息没有文本也没有工具调用，漏了它就整条不出场。
         if !text_content.is_empty() || !tool_calls.is_empty() || !image_parts.is_empty() {
             let content = if image_parts.is_empty() {
                 // 纯文本 / 纯工具消息：线上仍是 `"content":"…"`，逐字节不变。
@@ -1620,28 +1386,12 @@ pub fn translate_request(
             }),
         max_tokens: config.max_tokens.or(request.max_tokens),
         temperature: config.temperature.or(request.temperature),
-        // 强度：请求级覆盖**优先**，否则沿用实例冻结的档位。
-        //
-        // 两条路的门控**不在同一处**，不要合并：
-        // - config 侧：构造实例时已由 app 通过 `reasoning_effort_for` →
-        //   [`ProviderCompat::effort_for`] 门控与折叠过，此处**原样透传**
-        //   （再调一次 `effort_for` 会对 `standard()` 之类重复门控，改变既有字节）。
-        // - 请求侧：app 看不到每次调用的覆盖值，故**必须在这里**穿过同一套
-        //   `effort_for`（能力位 + 模型级代际 + 方言折叠），否则会把非法值
-        //   发给严格端点（GLM 对不认识的档位直接 400）。
+        // 强度：请求级覆盖优先。两条路的门控不在同一处，不要合并 —— config 侧已在构造时门控过、此处原样透传（再门控一遍会改变既有字节），请求侧是 app 看不到的逐调用值必须在这里过 [`ProviderCompat::effort_for`]。
         reasoning_effort: match request.thinking.as_ref().and_then(|p| p.effort.as_deref()) {
             Some(level) => config.compat.effort_for(&config.model, Some(level)),
             None => config.reasoning_effort.clone(),
         },
-        // 思考开关：**两条来源取或**。
-        //
-        // - 构造期（配置层 `off`）⇒ `config.disable_thinking`
-        // - 调用期（如摘要路径）⇒ `request.thinking` 要求关
-        //
-        // 取或而非「请求优先」：`/effort off` 是用户的**全局意图**，
-        // 不能被任何单个调用面推翻；反之单个调用面要求关时也必须生效。
-        //
-        // 刻不发 `enabled`：那是 provider 默认值，发它只给不认识该字段的端点添风险。
+        // 思考开关：构造期（`config.disable_thinking`）与调用期（`request.thinking`）取或 —— `/effort off` 是全局意图不能被单个调用面推翻；从不发 `enabled`，那是 provider 默认值。
         thinking: ((config.disable_thinking
             || request
                 .thinking
@@ -1694,14 +1444,7 @@ mod tests {
         assert_eq!(chat_req.messages[1].role, "user");
     }
 
-    /// **出口兜底**：`translate_request` 必须把非法 `arguments` 归一化为 `{}`。
-    ///
-    /// 这是最后一圈护栏：会话历史可能来自旧版本落盘的 JSONL、手工编辑，或任何在
-    /// 别处生成的坏块。只要 `null` 被发上线，minimax 就回 `400 (2013)`，且这个坏块
-    /// 已在历史里 ⇒ **每回合重放同一个错误**。
-    ///
-    /// 变异：把 `arguments.is_object()` 分支删掉（改回直接 `arguments.to_string()`）
-    /// ⇒ 本用例变红（拿到 `"null"` / `"[]"`）。
+    /// 出口兜底：`translate_request` 必须把非法 `arguments` 归一化为 `{}` —— 坏块已在历史里，`null` 上线会让每回合重放同一个 400。
     #[test]
     fn translate_request_never_emits_non_object_tool_arguments() {
         let config = OpenAICompatibleConfig {
@@ -1775,10 +1518,7 @@ mod tests {
         assert_eq!(parsed, serde_json::json!({"path": "a.rs"}));
     }
 
-    /// **`Harness` 出站仍是 `user`**：本地用 `Role` 区分来源，线上语义不变。
-    ///
-    /// 变异：把 `Role::Harness` 从 `"user"` 分支里拆出（映射成 `"harness"` /
-    /// 合并到 `"system"`）⇒ 断言变红。
+    /// `Harness` 出站仍是 `user`：本地用 `Role` 区分来源，线上语义不变。
     #[test]
     fn translate_request_maps_harness_role_to_user() {
         let config = OpenAICompatibleConfig {
@@ -1871,9 +1611,7 @@ mod tests {
         }
     }
 
-    /// 把一段原始 SSE 字节喂给累积器（与 `parse_sse_stream` 共用解析核心）。
-    ///
-    /// `buffer` 必须在多次调用间复用——否则跨 chunk 的半行会被丢弃。
+    /// 把一段原始 SSE 字节喂给累积器（与 `parse_sse_stream` 共用解析核心）：`buffer` 必须在多次调用间复用，否则跨 chunk 的半行会被丢弃。
     fn drive(buffer: &mut Vec<u8>, acc: &mut StreamAccumulator<'_>, bytes: &[u8]) {
         stream::feed_sse_bytes(buffer, bytes, &mut |ev| acc.handle(ev)).unwrap();
     }
@@ -1938,9 +1676,7 @@ mod tests {
             .collect()
     }
 
-    /// 关键不变量（design §12「增量拼接与终态消息一致」）：
-    /// 逐片 emit 的 `TextDelta` 拼接结果，与最终 `ModelResponse` 里
-    /// `ContentBlock::Text` 的文本**逐字节相等**。含跨 chunk 的行边界。
+    /// 关键不变量：逐片 emit 的 `TextDelta` 拼接结果与终态 `ContentBlock::Text` 逐字节相等，含跨 chunk 的行边界。
     #[test]
     fn streamed_text_deltas_concatenate_to_final_text_byte_for_byte() {
         let mut sink = RecordingModelSink::default();
@@ -1987,16 +1723,7 @@ mod tests {
         assert_eq!(response.finish_reason, FinishReason::Stop);
     }
 
-    /// 空 `arguments` / 非法 JSON 的降级目标是**空对象 `{}`**，绝不是 `Value::Null`。
-    ///
-    /// 为什么必须钉住：`ToolUse.arguments` 会随会话历史回传为
-    /// `function.arguments` **字符串**。`Value::Null` 序列化后是字面量 `"null"`，
-    /// 实测 minimax 对此直接返回 `400 (2013) invalid params`（`arguments` 必须是
-    /// JSON 对象）。更糟的是这个 400 会**永久污染会话**：坏块已落盘，之后每个回合
-    /// 都在 round=1 失败（实测 turn 3 / turn 4 皆如此），用户只能 `/new` 自救。
-    ///
-    /// 变异：把任一降级分支改回 `serde_json::Value::Null`
-    /// ⇒ 下面的 `is_object` 断言变红。
+    /// 空 `arguments` / 非法 JSON 的降级目标是空对象 `{}` 而非 `Value::Null`：`null` 字面量会被端点 400 拒，且坏块已落盘 ⇒ 污染整个会话。
     #[test]
     fn empty_or_invalid_tool_arguments_degrade_to_empty_object_not_null() {
         let mut sink = RecordingModelSink::default();
@@ -2051,8 +1778,7 @@ mod tests {
         }
     }
 
-    /// 工具参数增量：同一 `index` 的 id/name/arguments 分多片下发，
-    /// 在适配器内组装成**一个**完整 `ToolUse`；工具参数不冒泡为 `ModelEvent`。
+    /// 工具参数增量：同一 `index` 的 id/name/arguments 分多片下发，在适配器内组装成一个完整 `ToolUse`，不冒泡为 `ModelEvent`。
     #[test]
     fn tool_call_deltas_assemble_into_one_tool_use() {
         let mut sink = RecordingModelSink::default();
@@ -2121,9 +1847,7 @@ mod tests {
         assert!(sink.events.is_empty(), "compat 关闭时 reasoning 必须被忽略");
     }
 
-    /// 内联思考跨片流：`<think>…</think>` 被切成任意片段时，
-    /// TextDelta 不含思考、`ContentBlock::Text` == TextDelta 拼接、
-    /// ThinkingDelta 拼接 == 思考原文，且思考不进最终文本。
+    /// 内联思考跨片流：TextDelta 不含思考、`ContentBlock::Text` == TextDelta 拼接、ThinkingDelta 拼接 == 思考原文。
     #[test]
     fn inline_thinking_tags_split_across_content_chunks() {
         let mut sink = RecordingModelSink::default();
@@ -2146,8 +1870,7 @@ mod tests {
         }
     }
 
-    /// 内联思考与 `reasoning_content` 并存时互不串扰：
-    /// 两个来源都进 ThinkingDelta，正文各自独立。
+    /// 内联思考与 `reasoning_content` 并存时互不串扰：两个来源都进 ThinkingDelta，正文各自独立。
     #[test]
     fn inline_thinking_coexists_with_reasoning_content() {
         let mut sink = RecordingModelSink::default();
@@ -2187,8 +1910,7 @@ mod tests {
         );
     }
 
-    /// 未闭合内联思考在 `feed` 阶段即已作为 Thinking 发出，`flush` 无产出。
-    /// （本用例不覆盖 `finish` 的 flush 接线——那由下方两条半截标签用例守。）
+    /// 未闭合内联思考在 `feed` 阶段即已作为 Thinking 发出，`flush` 无产出（`finish` 的 flush 接线由下方半截标签用例守）。
     #[test]
     fn unclosed_inline_thinking_emitted_during_feed() {
         let mut sink = RecordingModelSink::default();
@@ -2205,7 +1927,6 @@ mod tests {
     }
 
     /// `finish` 的 flush：正文态流末半截开标签（`<thi`）须释放为 Text，不丢字。
-    /// 删掉 `finish` 里的 flush 循环后本用例必须变红。
     #[test]
     fn finish_flush_releases_trailing_partial_open_tag() {
         let mut sink = RecordingModelSink::default();
@@ -2221,8 +1942,7 @@ mod tests {
         assert_eq!(thinking_deltas(&sink), "");
     }
 
-    /// `finish` 的 flush：思考态流末半截闭标签（`</thi`）须释放为 Thinking，
-    /// 且不进入正文。删掉 `finish` 里的 flush 循环后本用例必须变红。
+    /// `finish` 的 flush：思考态流末半截闭标签（`</thi`）须释放为 Thinking，且不进入正文。
     #[test]
     fn finish_flush_releases_partial_close_tag_in_thinking() {
         let mut sink = RecordingModelSink::default();
@@ -2290,10 +2010,7 @@ mod tests {
         assert_eq!(chat_req.stream, Some(true));
     }
 
-    /// 推理强度默认不出现；显式设置时按 provider 字段名发送。
-    ///
-    /// 变异：去掉 `skip_serializing_if` ⇒ 默认请求多出 `"reasoning_effort":null`；
-    /// 把字段名改成 `reasoning` ⇒ 显式断言变红。
+    /// 推理强度默认不出现（`skip_serializing_if`），显式设置时按 provider 字段名发送。
     #[test]
     fn reasoning_effort_is_optional_on_the_wire() {
         let mut config = config_with(ProviderCompat::standard());
@@ -2309,18 +2026,7 @@ mod tests {
         assert_eq!(json["reasoning_effort"], "low", "{json}");
     }
 
-    /// 「关闭思考」的 wire 形状与门控。
-    ///
-    /// 三件事一起钉：
-    ///  1. `thinking: None`（既有调用）⇒ **整个 `thinking` 字段不出现** ——
-    ///     这是「既有行为逐字节不变」的结构保证；
-    ///  2. `ThinkingOverride::off()` + provider 支持 ⇒ 发 `{"type": "disabled"}`（不是 `off`，
-    ///     `off` 是非法 wire 值，实测 422）；
-    ///  3. 要求关闭 + provider **不支持** ⇒ 静默不发，不得因为调用方要求而误发。
-    ///
-    /// 变异：① 把 `None` 也当成关闭 ⇒ 第一条变红；② 去掉
-    /// `supports_thinking_control` 门控 ⇒ 第三条变红；③ 把 `disabled` 写成 `off`
-    /// ⇒ 第二条变红。
+    /// 「关闭思考」的 wire 形状与门控：`None` ⇒ 整个字段不出现；要求关 + 支持 ⇒ 发 `{"type":"disabled"}`（`off` 是非法 wire 值）；要求关 + 不支持 ⇒ 静默不发。
     #[test]
     fn thinking_control_is_gated_and_optional_on_the_wire() {
         // ① 既有调用（None）⇒ 字段不出现。
@@ -2368,13 +2074,7 @@ mod tests {
         assert!(json.get("thinking").is_none(), "json = {json}");
     }
 
-    /// 配置层 `off`（构造期 `disable_thinking`）也要能落到 wire。
-    ///
-    /// 这是「`/effort off` 对 deepseek 曾是空操作」的修复点：`off` 不是合法的
-    /// `reasoning_effort` 值，只能走 `thinking` 开关。故它与强度字段**相互独立**。
-    ///
-    /// 变异：把 `config.disable_thinking` 从接线里去掉（只留 `request.disable_thinking`）
-    /// ⇒ 本用例变红。
+    /// 配置层 `off`（构造期 `disable_thinking`）也要落到 wire：`off` 不是合法 `reasoning_effort` 值，只能走 `thinking` 开关，故与强度字段相互独立。
     #[test]
     fn config_level_off_maps_to_thinking_disabled() {
         let mut config = config_with(ProviderCompat::deepseek());
@@ -2408,14 +2108,7 @@ mod tests {
         assert!(json.get("thinking").is_none(), "json = {json}");
     }
 
-    /// 请求级强度覆盖：**穿过 `effort_for` 的门控与折叠**，config 侧仍原样透传。
-    ///
-    /// 两条路刻意不同：config 侧在实例构造时已由 app 门控过，适配器再门控一次会改变
-    /// 既有字节；请求侧是 app 看不到的逐调用值，**必须**在此门控，否则 GLM 会把不认识的
-    /// 档位当 400 拒。
-    ///
-    /// 变异：把请求侧改成 `Some(level) => Some(level.to_string())`（跳过门控）⇒
-    /// `standard()` 那两条断言变红；把 config 侧也改成 `effort_for` ⇒ 最后一条变红。
+    /// 请求级强度覆盖穿过 `effort_for` 的门控与折叠，config 侧仍原样透传：config 已由 app 门控过，再门控一次会改变既有字节。
     #[test]
     fn request_level_effort_override_is_gated_but_config_side_passes_through() {
         // 声明支持强度的方言：请求覆盖生效。
@@ -2455,14 +2148,7 @@ mod tests {
         );
     }
 
-    /// **能力位置位 ≠ 发送**：opencode-go 上默认请求体逐字节不变。
-    ///
-    /// 这是 P1 最关键的行为保证 —— 置位后若不配 `/effort off`，那些经网关的会话
-    /// **不得**开始收到一个它们以前没见过的字段。两者取或再门控，但两源默认都是「不干预」。
-    ///
-    /// 变异：把 `thinking` 的 `.then_some(...)` 改成无条件构造 ⇒ 本用例第一条变红；
-    /// 把 `config.disable_thinking || request.disable_thinking == Some(false)` 改成
-    /// 只看 `request` ⇒ 第二条变红。
+    /// 能力位置位 ≠ 发送：opencode-go 上默认请求体逐字节不变（两源取或再门控，但默认都是「不干预」）。
     #[test]
     fn enabling_opencode_go_does_not_change_the_default_request_body() {
         let config = config_with(ProviderCompat::opencode_go());
@@ -2525,8 +2211,7 @@ mod tests {
         );
     }
 
-    /// `supports_stream_usage = false` 时 `skip_serializing_if` 生效，
-    /// 整个 `stream_options` 字段不出现。
+    /// `supports_stream_usage = false` 时整个 `stream_options` 字段不出现。
     #[test]
     fn stream_options_omitted_when_unsupported() {
         let request = ModelRequest::default();
@@ -2543,8 +2228,7 @@ mod tests {
         );
     }
 
-    /// 流末包带 usage（OpenAI 形状：`choices: []` + `usage`）时，
-    /// 累积为 `ModelResponse.usage` 的实际值，而非默认 0。
+    /// 流末包带 usage（`choices: []` + `usage`）时累积为 `ModelResponse.usage` 的实际值而非默认 0。
     #[test]
     fn streamed_usage_is_captured_from_final_chunk() {
         let mut sink = RecordingModelSink::default();
@@ -2588,8 +2272,7 @@ mod tests {
         );
     }
 
-    /// 未上报缓存字段的端点：`ChatUsage` 仍能反序列化（按 0），不失败；
-    /// 但落进 `Usage` 时是 **`None`**（无读数），不是 `Some(0)`。
+    /// 未上报缓存字段的端点：反序列化不失败，但落进 `Usage` 时是 `None`（无读数）而非 `Some(0)`。
     #[test]
     fn streamed_usage_without_cache_fields_defaults_to_zero() {
         let mut sink = RecordingModelSink::default();
@@ -2636,8 +2319,7 @@ mod tests {
         );
     }
 
-    /// 流里从头到尾没有 usage（端点不支持 `include_usage`）时，
-    /// 退回 `Usage::default()`，不 panic。
+    /// 流里从头到尾没有 usage（端点不支持 `include_usage`）时退回 `Usage::default()`，不 panic。
     #[test]
     fn streamed_without_usage_defaults_to_zero() {
         let mut sink = RecordingModelSink::default();
@@ -2662,9 +2344,7 @@ mod tests {
         assert_eq!(response.usage.output_tokens, 0);
     }
 
-    /// 映射表：**全部已知方言**逐条覆盖，含 Anthropic 系别名与未知值的兜底。
-    ///
-    /// 用参数化表而非散装 `assert`，是为了让「新增一种方言」时只需加一行。
+    /// 映射表：全部已知方言逐条覆盖（含 Anthropic 系别名与未知值兜底），参数化表让新增方言只需加一行。
     #[test]
     fn normalize_finish_reason_maps_every_known_dialect() {
         let cases: Vec<(Option<&str>, FinishReason)> = vec![
@@ -2691,8 +2371,7 @@ mod tests {
         }
     }
 
-    /// **下游截断保护的判据来源**：只有 `length` / `max_tokens` 算截断；
-    /// `stop` / `None` / 未知值都**不是** —— 未知绝不能伪装成正常收尾。
+    /// 下游截断保护的判据来源：只有 `length` / `max_tokens` 算截断，未知值绝不能伪装成正常收尾。
     #[test]
     fn normalize_finish_reason_truncation_flag() {
         assert!(normalize_finish_reason(Some("length".into())).is_truncated());
@@ -2706,9 +2385,7 @@ mod tests {
         );
     }
 
-    /// 端到端（合成 SSE）：provider 给 `finish_reason: "length"` 时，
-    /// 收敛出的 `ModelResponse.finish_reason` 必须已归一化且 `is_truncated()`。
-    /// 这条守着 `finish()` 的接线，而不仅是映射函数本身。
+    /// 端到端（合成 SSE）：`finish_reason: "length"` 收敛后必须已归一化且 `is_truncated()` —— 守的是 `finish()` 的接线而非映射函数。
     #[test]
     fn streamed_length_finish_reason_is_normalized_to_truncated() {
         let mut sink = RecordingModelSink::default();
@@ -2741,12 +2418,7 @@ mod tests {
         .with_retry(retry)
     }
 
-    /// **`max_delay_ms` 是绝对上界**：先抖后夹，抖动不得越过它。
-    ///
-    /// 抖动位置由 `fraction` 确定注入（不经时钟、无 `sleep`），故断言对区间内
-    /// 任一位置都确定成立。`base` 远大于上限 ⇒ 先抖后夹恒夹到**恰好上限**（此处仅断言
-    /// `<= cap`）；旧式（先夹后抖）会对上限本身再乘抖动，采到 `fraction > 0.5`
-    /// （如 0.75 / 1.0）即 `> max` ⇒ 必红，不依赖采样概率。
+    /// `max_delay_ms` 是绝对上界：先抖后夹，抖动不得越过它；抖动位置由 `fraction` 注入，故断言不依赖采样概率。
     #[test]
     fn backoff_delay_never_exceeds_hard_cap() {
         let retry = RetryConfig {
@@ -2776,26 +2448,13 @@ mod tests {
         );
     }
 
-    /// **已吐 delta 后断流**：错误消息只带一份 `model provider error:` 前缀，
-    /// 且带出底层根因。
-    ///
-    /// 两条守卫合在一个真实路径上（构造 `reqwest::Error` 只能靠真回环）：
-    /// 1. `attempt` 把流阶段错误包成 `Provider` 后，`complete` 又包一层 `Provider` ——
-    ///    reason 若取自 `ModelError::to_string()`（自带前缀），用户会看到
-    ///    `model provider error: model provider error: …`。
-    /// 2. `parse_sse_stream` 只用 `reqwest::Error` 的 `Display` 时只剩
-    ///    `error decoding response body`一句空壳，根因全在 `source()` 链里。
-    ///
-    /// 变异：把 `finish_with_logger` 那处的 `bare_message` 改回 `error.to_string()`
-    /// ⇒ 前缀计数变 2；把 `parse_sse_stream` 改回 `e.to_string()` ⇒ 消息里
-    /// 不再有 ` ← ` 分段。两条都会让本用例变红。
+    /// 已吐 delta 后断流：错误消息只带一份 `model provider error:` 前缀，且带出 `source()` 链里的底层根因（`Display` 只剩一句空壳）。
     #[tokio::test]
     async fn stream_truncation_error_has_single_provider_prefix() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        // 回环 mock：200 + 半截 SSE，声明的 `Content-Length` 大于实发字节 ⇒
-        // 客户端读到 delta 后连接关闭，hyper 判定消息不完整 ⇒ 传输层错误。
+        // 回环 mock：200 + 半截 SSE，`Content-Length` 大于实发字节 ⇒ hyper 判定消息不完整 ⇒ 传输层错误。
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -2860,13 +2519,7 @@ mod tests {
         );
     }
 
-    /// 饱和 + 硬上限：`base = 2^63` 时 `base × 2^32` 溢出 `u64` ⇒ `saturating_mul`
-    /// 饱和到 `u64::MAX`，抖动后仍远大于上限，被夹到**恰好上限**。
-    ///
-    /// 把 `saturating_mul` 换成 `*`：release（wrapping）下 `2^63 × 2^32 ≡ 0 (mod 2^64)`
-    /// ⇒ `exp = 0` ⇒ 结果为 `0 ≠ 上限` ⇒ 红；debug 下算术溢出 panic ⇒ 红。
-    /// 故断言「结果恒等于 `max_delay_ms`」这一确定值，在 debug 与 release 下均有判别力
-    /// （断言本身不依赖 panic）。极大 `attempt` 亦不 panic。
+    /// 饱和 + 硬上限：`base = 2^63` 时 `base × 2^32` 溢出 `u64`，`saturating_mul` 饱和到 `u64::MAX` 后被夹到恰好上限；断言确定值使 debug 与 release 下都有判别力。
     #[test]
     fn backoff_delay_saturates_without_overflow() {
         let retry = RetryConfig {
@@ -2885,12 +2538,9 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // 请求体序列化缓存（C9）
-    // -----------------------------------------------------------------------
+    // ---- 请求体序列化缓存 ----
 
-    /// 带 `stream_options` 的最小请求体 —— 供缓存用例观察「写 `chat_request`
-    /// （剥 `stream_options`）后字节是否变了」。
+    /// 带 `stream_options` 的最小请求体，供缓存用例观察「写 `chat_request` 后字节是否变了」。
     fn request_with_stream_options() -> ChatCompletionRequest {
         translate_request(
             &ModelRequest::default(),
@@ -2900,10 +2550,7 @@ mod tests {
         .expect("translate ok")
     }
 
-    /// **缓存真的被用上**（正向）：同请求体两次取值 ⇒ 同一份字节。
-    ///
-    /// 断言的是**内容**而不是「序列化次数」（后者不可观测）：两次取值逐字节相等，
-    /// 且第二次必须与缓存里那份 `Arc` 指向同一分配 ⇒ 命中而非重新序列化。
+    /// 缓存真的被用上：两次取值逐字节相等且与缓存里那份 `Arc` 指向同一分配（序列化次数不可观测）。
     #[test]
     fn cached_body_reuses_the_serialized_bytes() {
         let request = request_with_stream_options();
@@ -2921,11 +2568,7 @@ mod tests {
         assert_eq!(*first, serde_json::to_vec(&request).unwrap());
     }
 
-    /// **反向用例（核心）**：改了 `chat_request` 却**不**失效缓存 ⇒ 拿到的仍是
-    /// 旧字节（仍带 `stream_options`）。
-    ///
-    /// 这就是 `attempt` 里必须紧跟 `*body_cache = None;` 的理由：一旦漏掉，回退重发
-    /// 会带着陈旧请求体，端点再回 400，回退失效。
+    /// 反向用例（核心）：改了 `chat_request` 却不失效缓存 ⇒ 仍拿到带 `stream_options` 的旧字节，回退因此永远失败。
     #[test]
     fn stale_cache_would_resend_the_old_body() {
         let mut request = request_with_stream_options();
@@ -2957,11 +2600,7 @@ mod tests {
         );
     }
 
-    /// **序列化失败归类**：确定性失败 ⇒ `Fatal`，**不得**归入 `Retryable`。
-    ///
-    /// 同一份请求体重发多少次都还是同一个序列化错误，重试只会把预算耗在同一处。
-    /// `to_vec` 对非有限浮点写 `null` 而不报错，在请求体上造不出真失败；
-    /// 这里用 `from_str` 造一个 `serde_json::Error`，走的就是 `send` 同一条映射。
+    /// 序列化失败归类：确定性失败 ⇒ `Fatal` 而非 `Retryable`，重试只会把预算耗在同一处；请求体上造不出真失败，故用 `from_str` 造 `serde_json::Error` 走 `send` 同一条映射。
     #[test]
     fn serialization_failure_is_fatal_not_retryable() {
         let error = serde_json::from_str::<u8>("not-an-int").expect_err("类型不符必出错");
@@ -2988,12 +2627,9 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // 回退分支的请求体（C9 的核心行为）
-    // -----------------------------------------------------------------------
+    // ---- 回退分支的请求体 ----
 
-    /// 本地回环 mock：先读完请求（头 + `Content-Length` 体），记下**请求体字节**，
-    /// 再依次回预设响应。请求体按字节记（不是字符串）—— 本组的断言是逐字节相等。
+    /// 本地回环 mock：先读完请求（头 + `Content-Length` 体）并按字节记下请求体，再依次回预设响应（断言是逐字节相等）。
     fn spawn_loopback(replies: Vec<Vec<u8>>) -> (String, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock");
         let port = listener.local_addr().unwrap().port();
@@ -3088,13 +2724,7 @@ data: [DONE]\n\n"
         })
     }
 
-    /// **核心用例**：`stream_options` 回退分支发出的请求体**不含**该字段。
-    ///
-    /// 这是缓存失效的唯一理由：一旦漏掉 `*body_cache = None;`，第二次请求就会
-    /// 复用带 `stream_options` 的陈旧字节 ⇒ 端点再回 400 ⇒ 回退永远失败。
-    ///
-    /// 变异：删掉 `:chat_request.stream_options = None;` 后的 `*body_cache = None;`
-    /// ⇒ 本用例第二次请求体仍含 `stream_options`，且调用链以 400 失败 ⇒ 红。
+    /// 核心用例：`stream_options` 回退分支发出的请求体不含该字段（漏掉缓存失效就会复用陈旧字节、回退永远失败）。
     #[tokio::test]
     async fn stream_options_fallback_resends_a_body_without_the_field() {
         let (api_base, seen) = spawn_loopback(vec![
@@ -3125,10 +2755,7 @@ data: [DONE]\n\n"
         );
     }
 
-    /// 429 触发**外层重试**时，第二次请求体与第一次**逐字节相同**（缓存命中）。
-    ///
-    /// 断言是行为级的（不观测序列化次数）：`chat_request` 在重试间未被修改，
-    /// 故线上字节必须一致 —— 重现了“带图请求体被重写一遍”的反面。
+    /// 429 触发外层重试时第二次请求体与第一次逐字节相同（缓存命中，`chat_request` 在重试间未被修改）。
     #[tokio::test]
     async fn retry_after_429_resends_byte_identical_body() {
         let (api_base, seen) = spawn_loopback(vec![

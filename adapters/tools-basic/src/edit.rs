@@ -1,28 +1,4 @@
-//! `edit` 工具：在同一份原文上做一次或多次定点替换。
-//!
-//! **匹配口径**（每条 edit 各自选空间）：先按原始字节精确查找；精确命中就在**精确空间**里
-//! 计数唯一性，精确找不到才在[归一化视图](NormalizedView)里查找并按**归一化空间**计数与
-//! 报 notice。计数与命中永远同一口径 —— 精确唯一的上文不会因同批别处走了归一化而变成
-//! 「歧义」，归一化命中也不会漏报。归一化**逐行只去行尾空白**、不做整体 `trim`：行首缩进
-//! 是匹配语义的一部分。
-//!
-//! **落回原文**：视图带「归一化区间 ↔ 原文区间」映射，归一化空间的命中端点一次性映射回
-//! 原文，替换在**原文空间**里做。命中区间之外的字节（同行的弯引号、零宽字符、行尾空白）
-//! 逐字节保留 —— 归一化只影响匹配，从不改写文件。
-//!
-//! **兼容字符不切半用**：NFKC 展开成多个字符的簇（`ﬁ` → `fi`、`½` → `1⁄2`）是 atomic 的。
-//! 命中端点落在簇**内部**时报错并提示把整个字符写进 `oldText`，而不是整簇替换 —— 后者会
-//! 吞掉同簇其余的归一化字符，破坏「区间之外逐字节保留」。
-//!
-//! **无改动即错误**：落盘字节与读入字节相同、或 `oldText` 与 `newText` 本身相同（替换请求
-//! 没有提出任何改动），都报错且不写文件。判据只在**原文/请求**层面，不在归一化空间里
-//! ——`"foo\nbar"` → `"foo \nbar"` 是真实的空白改写，必须成功。
-//!
-//! **被并入的行尾空白要揭示**：归一化命中的区间可能连带命中行尾空白（Markdown 的行尾两空格
-//! 即 `<br>`），它们随 `newText` 一起消失，因此结果里必须点名，模型才能察觉。
-//!
-//! **换行**：读入先把 `\r\n` / `\r` 归一为 LF 再匹配；写回按**第一个换行符**判定的风格
-//! （`\r\n` / `\r` / `\n`）统一还原。先在 LF 空间里完成全部编辑，是「绝不产生 `\r\r\n`」的前提。
+//! `edit` 做定点替换：先按原文精确查找，否则走归一化视图（逐行只去行尾空白，NFKC 展开簇不可只盖一半）；区间外的字节逐字节保留。
 
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -44,13 +20,9 @@ impl EditTool {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 文本规范化
-// ---------------------------------------------------------------------------
 
-/// 单字符映射：NFKC 之后的智能引号 / 破折号 / 特殊空格 → ASCII 等价物。
-///
-/// ASCII 输入恒等（NFKC 对 ASCII 稳定，且 ASCII 不在任何映射表里）。
+/// 单字符映射：NFKC 之后的智能引号 / 破折号 / 特殊空格 → ASCII 等价物（ASCII 恒等）。
 fn map_char(ch: char) -> char {
     match ch {
         // 单引号 → '
@@ -66,10 +38,7 @@ fn map_char(ch: char) -> char {
     }
 }
 
-/// `next` 是否应并入以 `cluster` 结尾的这一簇 —— 即 NFKC 会把两者合成为一个字符。
-///
-/// 组合字符（`canonical_combining_class != 0`）必然并入；此外只有合成序列（例如谚文字母
-/// L + V + T、字母 + 重音的组合形式）会并入。ASCII 不可能是任何归一化等价物的后半部分。
+/// `next` 是否并入以 `cluster` 结尾的簇（组合字符必然并入；ASCII 不可能是归一化等价物的后半部分）。
 fn joins_cluster(cluster: &str, next: char) -> bool {
     if next.is_ascii() {
         return false;
@@ -81,15 +50,7 @@ fn joins_cluster(cluster: &str, next: char) -> bool {
     last.is_some_and(|last| compose(last, next).is_some())
 }
 
-/// 一行正文（不含 `\n`）的归一化单元，逐个交给 `emit(ch, 原文区间)`。
-///
-/// 只服务 [`normalize_for_fuzzy_match`]（短串路径）；文件内容走 [`NormalizedView::new`]，
-/// 那里对纯 ASCII 行有整行快路径。两处的单元语义相同：每个单元的原文区间要么是单个字符，
-/// 要么是整簇（起始字符 + 其后的组合字符），都起止于字符边界；**行尾空白不产出单元** ——
-/// 它不在归一化内容里，因此永远不属于任何命中区间。
-///
-/// 整串 NFKC 与逐簇 NFKC 等价（合成只发生在簇内），因此这样产出的归一化内容与
-/// [`normalize_for_fuzzy_match`] 逐字节相同。
+/// 逐簇归一化一行（不含 `\n`）：每个单元要么单个字符要么整簇，行尾空白不产出单元；整串 NFKC 与逐簇等价。
 fn emit_line_units(body: &str, base: usize, emit: &mut impl FnMut(char, usize, usize)) {
     if body.is_ascii() {
         // ASCII 恒等：直接逐字节产出，无需 NFKC 与簇判定
@@ -107,17 +68,10 @@ fn emit_line_units(body: &str, base: usize, emit: &mut impl FnMut(char, usize, u
     }
 }
 
-/// 一个归一化单元：归一化后的字符 + 它在原文里的区间 + 所属簇是否 atomic。
-///
-/// 同一 NFKC 簇展开出的多个单元共享同一个原文区间。
-///
-/// `atomic` 表示该簇展开后**不止一个**字符（兼容字符：`ﬁ` → `fi`、`½` → `1⁄2`、`℃` → `°C`）。
-/// 这类簇的原文区间无法只覆盖其中一个展开字符，因此命中端点落在簇内部时不能替换。
+/// 一个归一化单元：归一化字符 + 原文区间 + 是否 atomic（同簇的多个展开字符共享同一区间，故不可只盖住其中一个）。
 type Unit = (char, usize, usize, bool);
 
-/// 收集一行正文（不含 `\n`）的归一化单元，**已去掉行尾空白**。
-///
-/// 单元顺序即输出顺序；每个单元的原文区间落在字符边界上。
+/// 收集一行正文（不含 `\n`）的归一化单元，已去掉行尾空白。
 fn collect_units(body: &str, base: usize, out: &mut Vec<Unit>) {
     let mut cluster_start = 0;
     let mut cluster_end = 0;
@@ -153,10 +107,7 @@ fn collect_units(body: &str, base: usize, out: &mut Vec<Unit>) {
     }
 }
 
-/// 遍历整份内容的归一化单元：`(归一化字符, 原文起点, 原文终点)`，行序与换行不变。
-///
-/// 入参必须是 LF 归一化后的内容。这是**唯一**的归一化实现 —— 归一化内容、命中定位、原文
-/// 映射都由它派生，三者不可能漂移。
+/// 遍历整份内容的归一化单元（行序与换行不变）；入参必须是 LF 归一化后的内容。
 fn for_each_unit(original: &str, mut emit: impl FnMut(char, usize, usize)) {
     let mut offset = 0;
     for raw_line in original.split_inclusive('\n') {
@@ -172,19 +123,14 @@ fn for_each_unit(original: &str, mut emit: impl FnMut(char, usize, usize)) {
     }
 }
 
-/// 归一化空间的内容：单字符规范化 + **逐行**去行尾空白。
-///
-/// 只去行尾是刻意的：行首缩进参与匹配，整体 `trim` 会让「带缩进的 `oldText`」与
-/// 「不带缩进的 `oldText`」混为一谈。只用于短串（`oldText`）；文件内容走 [`NormalizedView`]。
+/// 归一化后的短串：单字符规范化 + 逐行去行尾空白（行首缩进参与匹配，故不做整体 `trim`）。
 fn normalize_for_fuzzy_match(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for_each_unit(s, |ch, _, _| out.push(ch));
     out
 }
 
-/// 把 `\r\n` 与孤立的 `\r` 统一折叠为 `\n`；此后内容中不再含 `\r`。
-///
-/// 无 `\r` 时不分配（LF 文件占绝对多数，正文动辄 MiB 级）。
+/// 把 `\r\n` 与孤立的 `\r` 统一折叠为 `\n`；无 `\r` 时不分配（LF 文件占绝对多数）。
 fn normalize_to_lf(text: &str) -> Cow<'_, str> {
     if text.contains('\r') {
         Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
@@ -193,9 +139,7 @@ fn normalize_to_lf(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// 非重叠出现次数（歧义报错要给出真实次数，模型据此才能判断加了上下文是否够）。
-///
-/// `needle` 为空时返回 0：空 needle 的「出现次数」没有定义，调用方必须先行拒绝它。
+/// 非重叠出现次数（歧义报错要给出真实次数）；`needle` 为空时返回 0，调用方须先行拒绝。
 fn count_occurrences(content: &str, needle: &str) -> usize {
     if needle.is_empty() {
         return 0;
@@ -209,11 +153,7 @@ fn count_occurrences(content: &str, needle: &str) -> usize {
     count
 }
 
-// 视图构造次数计数器（**仅测试构建**）。
-//
-// 性能契约的护栅：精确命中不走归一化，一批模糊 edit 只建一次视图。按线程计数（每个测试
-// 各占一线程，且 `#[tokio::test]` 默认为单线程运行时），故并行测试间互不干扰。
-// 变异 `always_build_view` / `rebuild_view_per_edit` 会把它打红。
+// 视图构造次数计数器（仅测试构建）：按线程计数，护栅「精确命中不建视图、一批模糊 edit 只建一次」。
 #[cfg(test)]
 thread_local! {
     static VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -237,11 +177,7 @@ enum LineEnding {
     Cr,
 }
 
-/// 行尾风格：由**第一个**换行符决定。
-///
-/// `\r\n` 与 `\n` 按首字节位置比较。**孤立的 `\r` 只在全文没有任何 `\n` 时才算风格候选** ——
-/// 否则 CSV 字段内嵌回车、Windows 工具输出、源码字符串字面量里的 `\r` 都会把整文件的
-/// 换行风格判成 CR，落盘时把全文换行改写。
+/// 行尾风格由第一个换行符决定；孤立 `\r` 只在全文无 `\n` 时算候选，否则字段内嵌回车会改写整文件换行。
 fn detect_line_ending(content: &str) -> LineEnding {
     let mut first: Option<(usize, LineEnding)> = None;
     let mut consider = |at: usize, ending: LineEnding| {
@@ -263,10 +199,7 @@ fn detect_line_ending(content: &str) -> LineEnding {
     first.map_or(LineEnding::Lf, |(_, ending)| ending)
 }
 
-/// 按检测到的风格还原换行。LF 档不复制。
-///
-/// 入参必须是 [`normalize_to_lf`] 的产物（不含 `\r`），因此这里的 `\n` → `\r\n` / `\n` → `\r`
-/// 不会与既有 `\r` 叠加。
+/// 按检测到的风格还原换行（LF 档不复制）；入参必须已由 [`normalize_to_lf`] 去过 `\r`，否则会叠加。
 fn restore_line_endings(text: &str, ending: LineEnding) -> Cow<'_, str> {
     match ending {
         LineEnding::Crlf => Cow::Owned(text.replace('\n', "\r\n")),
@@ -283,21 +216,9 @@ fn split_bom(content: &str) -> (bool, &str) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 归一化视图
-// ---------------------------------------------------------------------------
 
-/// 一段归一化内容里连续的一段「归一化区间 ↔ 原文区间」。
-///
-/// `direct` 为 true 表示这段里原文与归一化**逐字节相同**，因此 `orig_start + (pos -
-/// norm_start)` 是精确的偏移映射；为 false 时这段只含一个归一化单元（单个字符或一个 NFKC
-/// 簇的一个展开字符），映射一律取整段边界，保证端点绝不落进字符内部。
-///
-/// `atomic` 表示这个单元属于一个**展开成多个字符**的 NFKC 簇（`ﬁ` → `fi`）。同簇的多个单元
-/// 共享同一个原文区间；该区间无法只覆盖其中一个展开字符，因此命中只能覆盖整簇或完全不碰。
-///
-/// 相邻的直通单元合并成长运行，因此运行表规模与**行数**同阶（纯 ASCII 正文整行一个运行），
-/// 而不是与字节数同阶。
+/// 一段连续映射：`direct` 时原文与归一化逐字节相同（偏移可精确计算），否则只含一个单元、映射取整段边界。
 #[derive(Debug, Clone, Copy)]
 struct Run {
     norm_start: usize,
@@ -308,11 +229,7 @@ struct Run {
     atomic: bool,
 }
 
-/// `find` 的三种结果。
-///
-/// `PartialCluster` 是**拒绝**而不是降级：命中只覆盖了兼容字符簇的一部分（`ﬁ` 里的 `f`），
-/// 整簇替换会吞掉同簇其余字节，而按半簇切片又会把字符切碎 —— 唯一正确的动作是报错让模型
-/// 把整个字符写进 `oldText`。
+/// `find` 的结果：`PartialCluster` 是拒绝而非降级（命中只盖住兼容字符簇的一部分时报错，让模型写整个字符）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FuzzyFind {
     /// 命中区间（原文空间）。
@@ -328,25 +245,15 @@ enum FuzzyFind {
     Miss,
 }
 
-/// 一份内容的归一化视图：归一化内容 + 把归一化区间映射回原文的运行表。
-///
-/// 构造是**一次** O(n) 顺扫，同一次调用里的多条 edit 复用它。精确命中的 edit 完全不触发
-/// 构造 —— 精确路径没有任何全量归一化开销。
+/// 一份内容的归一化视图：归一化内容 + 映射回原文的运行表（构造是一次 O(n) 顺扫，精确命中不触发）。
 struct NormalizedView {
     normalized: String,
     runs: Vec<Run>,
-    /// 被逐行去尾去掉的空白在原文里的区间，升序。
-    ///
-    /// 这些字节不在归一化内容里，因此永远不属于任何 `oldText` 的命中区间，但它们可能**落在**
-    /// 一个跨行命中的原文区间之内（例如 `oldText` 以 `\n` 收尾时）。命中时据此揭示被命中的它们。
+    /// 被逐行去尾去掉的空白（原文区间，升序）：它们可能落在跨行命中的区间内，命中时据此揭示。
     trimmed_whitespace: Vec<(usize, usize)>,
 }
 
-/// 登记刚追加的那段归一化字节 ↔ 原文区间 `orig` 的映射关系。
-///
-/// `norm_len` 是**刚追加**的字节数（`normalized` 已经包含它）。与上一段同为直通且首尾相接时
-/// 延长上一段，而不是新增一项 —— 纯 ASCII 正文因此整行只占一个 `Run`。`atomic` 段不参与合并
-/// （簇的每个展开字符必须各自留一个运行，才能识别出「命中落在簇内部」）。
+/// 登记刚追加的归一化字节 ↔ 原文区间；与上一段同为直通且相接则延长，`atomic` 段各自留一项以便识别「命中落在簇内部」。
 fn register_run(
     runs: &mut Vec<Run>,
     normalized: &str,
@@ -380,10 +287,7 @@ fn register_run(
 }
 
 impl NormalizedView {
-    /// 建视图。`original` 必须是 LF 归一化后的内容（视图不改换行语义）。
-    ///
-    /// 逐行构建：纯 ASCII 行整行一次追加、登记成一段直通运行；只有含非 ASCII 的行才逐单元
-    /// 展开。因此运行表规模与**行数**同阶，而不是与字节数同阶。
+    /// 建视图（`original` 必须已 LF 归一化）：纯 ASCII 行整行登记成一段直通运行，故运行表与行数同阶。
     fn new(original: &str) -> Self {
         #[cfg(test)]
         note_view_build();
@@ -457,17 +361,7 @@ impl NormalizedView {
         count_occurrences(&self.normalized, needle)
     }
 
-    /// 归一化空间里 `needle` 的第一处命中。
-    ///
-    /// 空 needle 返回 [`FuzzyFind::Miss`]（调用方必须先行拒绝纯空白 needle）。命中端点在
-    /// 归一化空间里贴合，因此映射回原文后区间绝不会落进字符内部。
-    ///
-    /// 区间是**最小覆盖**：两端各扩到所属单元的边界。因此命中跨行（needle 以 `\n` 收尾）时，
-    /// 行尾被去掉的空白会落进区间 —— 它是「命中那段原文」的一部分，随 `newText` 一起被替换，
-    /// 而不是留给下游变成孤立残留。被并入的空白由 [`Self::removed_trailing_whitespace`] 报告。
-    ///
-    /// 命中只盖住兼容字符簇的一部分时返回 [`FuzzyFind::PartialCluster`]：该类簇的原文区间无法
-    /// 只覆盖其中一个展开字符（`ﬁ` 的 `f` 与 `i` 共享同一段原文），整簇替换会吞掉同簇其余字节。
+    /// 归一化空间里 `needle` 的第一处命中，区间为最小覆盖（两端扩到单元边界，故跨行时连带行尾空白并随 `newText` 消失）。
     fn find(&self, needle: &str) -> FuzzyFind {
         if needle.is_empty() {
             return FuzzyFind::Miss;
@@ -488,8 +382,7 @@ impl NormalizedView {
             if !run.atomic {
                 continue;
             }
-            // 端点落在簇内部 ⇒ 按半簇替换会吞掉（或切碎）同簇其余字节。端点贴合簇边界则
-            // 命中要么盖住整簇、要么完全不碰，安全。
+            // 端点落在簇内部 ⇒ 半簇替换会吞掉或切碎同簇其余字节；贴合簇边界则要么盖整簇、要么完全不触碰。
             let (cluster_start, cluster_end) = self.cluster_bounds(index);
             if cluster_start < norm_start || cluster_end > norm_end {
                 return FuzzyFind::PartialCluster {
@@ -509,9 +402,7 @@ impl NormalizedView {
         }
     }
 
-    /// 命中区间 `[start, end)` 内被归一化去掉的**行尾空白**（原文区间，按出现顺序）。
-    ///
-    /// 这些字节会随 `newText` 一起消失，但它们不在 `oldText` 的重现里 —— 不揭示就是静默改文件。
+    /// 命中区间内被归一化去掉的行尾空白（原文区间）：不揭示就是静默改文件。
     fn removed_trailing_whitespace(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
         self.trimmed_whitespace
             .iter()
@@ -527,9 +418,7 @@ impl NormalizedView {
         (run.norm_start <= pos).then_some(index)
     }
 
-    /// 含第 `index` 个运行的 **NFKC 展开簇**在归一化空间的区间（非 atomic 单元即自身）。
-    ///
-    /// 同簇的所有运行共享同一段原文区间且首尾相接。命中必须要么盖整簇、要么完全不碰。
+    /// 第 `index` 个运行所属 NFKC 簇的归一化区间（非 atomic 即自身）；命中必须盖整簇或完全不碰。
     fn cluster_bounds(&self, index: usize) -> (usize, usize) {
         let mut first = index;
         let mut last = index;
@@ -561,9 +450,7 @@ impl NormalizedView {
         (self.runs[first].norm_start, self.runs[last].norm_end)
     }
 
-    /// 归一化位置 `pos` 所在单元的**原文起点**。
-    ///
-    /// 直通运行按偏移内插；非直通（单字符或 NFKC 簇）取整段起点。
+    /// 归一化位置 `pos` 所在单元的原文起点（直通运行按偏移内插，否则取整段起点）。
     fn orig_start_at(&self, pos: usize) -> Option<usize> {
         let index = self.runs.partition_point(|run| run.norm_end <= pos);
         let run = self.runs.get(index)?;
@@ -577,9 +464,7 @@ impl NormalizedView {
         })
     }
 
-    /// 归一化位置 `pos` **之前**那个单元（`norm_start < pos <= norm_end`）的原文终点。
-    ///
-    /// 右端点用它映射：`pos` 恰为单元终点时不吞掉其后被去掉的行尾空白。
+    /// `pos` 之前那个单元的原文终点（`pos` 恰为单元终点时不吞掉其后被去掉的行尾空白）。
     fn orig_end_at(&self, pos: usize) -> Option<usize> {
         if pos == 0 {
             return None;
@@ -594,14 +479,9 @@ impl NormalizedView {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 匹配
-// ---------------------------------------------------------------------------
 
-/// 一条 edit 的命中结果（`edit_index` 是它在入参 `edits[]` 里的序号，报错要用）。
-///
-/// 区间一律落在**原文空间**。`fuzzy` 记录这条 edit 最终走的是哪个空间：为 true 时结果里必须
-/// 告知模型，否则它会以为自己精确命中，继续基于错误假设改文件。
+/// 一条 edit 的命中（`edit_index` 是在 `edits[]` 里的序号）；区间一律落在原文空间，`fuzzy` 决定是否必须告知模型。
 struct MatchedEdit {
     edit_index: usize,
     match_index: usize,
@@ -622,9 +502,7 @@ impl MatchedEdit {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 应用
-// ---------------------------------------------------------------------------
 
 /// 应用结果：新内容 + 条条命中需要告知模型的细节。
 struct AppliedEdits {
@@ -633,10 +511,7 @@ struct AppliedEdits {
     notices: Vec<EditNotice>,
 }
 
-/// 一条 edit 需要告知模型的事实：走了归一化命中，以及因此被吞掉的行尾空白。
-///
-/// 两件事都必须说：归一化命中不说，模型会以为自己精确命中；被吞的空白不说（Markdown 的行尾
-/// 两空格就是 `<br>`），下游会看到一份与预期不同的文本却没有人提过。
+/// 一条 edit 必须告知模型的事实：走了归一化命中，以及因此被吞掉的行尾空白。
 struct EditNotice {
     edit_index: usize,
     matched: String,
@@ -705,10 +580,7 @@ fn no_change_error(path: &str, total: usize) -> ToolError {
     })
 }
 
-/// 命中只盖住兼容字符簇的一部分（`ﬁ` 里的 `f`）时的错误。
-///
-/// 整簇替换会吞掉同簇的其余字节，半簇切片又会把字符切碎 —— 只能让模型把整个字符写进
-/// `oldText`，否则它无从知道命中的不是它以为的那个字符。
+/// 命中只盖住兼容字符簇的一部分（`ﬁ` 里的 `f`）时的错误：只能让模型把整个字符写进 `oldText`。
 fn partial_cluster_error(
     path: &str,
     index: usize,
@@ -739,10 +611,7 @@ fn invalid_range_error(path: &str, edit_index: usize, start: usize, len: usize) 
     ))
 }
 
-/// 在**原文空间**里应用全部命中：只替换命中区间，区间前后的字节逐字节保留。
-///
-/// 调用方保证 `matched` 按 `match_index` 升序、区间互不重叠。切片端点来自 `str::find` 与原文
-/// 映射，正常路径必然落在字符边界上；不满足时返回错误而不是 panic。
+/// 在原文空间里应用全部命中：只替换命中区间，其余字节逐字节保留；端点不在字符边界时返回错误而非 panic。
 fn apply_matched(original: &str, matched: &[MatchedEdit], path: &str) -> Result<String, ToolError> {
     let mut result = String::with_capacity(original.len());
     let mut cursor = 0;
@@ -771,24 +640,14 @@ fn apply_matched(original: &str, matched: &[MatchedEdit], path: &str) -> Result<
     Ok(result)
 }
 
-/// 在一份 **LF 归一化**的内容上应用全部 `edits`。
-///
-/// 顺序是强制的：先校验全部 `oldText` 非空 → 逐条在自己的空间里定位（先精确、精确 miss 才
-/// 归一化）、并按**同一空间**计数唯一性 → 排序查重叠 → 统一在原文空间里替换。任何一步失败
-/// 都返回错误，文件不会被写。
-///
-/// 纯空白 `oldText` 的拒绝在**精确 miss 之后**：「原文恰好只有一个 tab」这种请求是精确唯一且
-/// 完全可判定的，一律拒绝会把「缩进从 tab 改成空格」这类正常编辑变成无法表达。
+/// 在 LF 归一化后的内容上应用全部 `edits`：逐条定位并按同一空间计唯一性 → 排序查重叠 → 统一在原文空间替换；任一步失败即不写文件。
 fn apply_edits_to_normalized_content(
     content: &str,
     edits: &[(String, String)],
     path: &str,
 ) -> Result<AppliedEdits, ToolError> {
     let total = edits.len();
-    // LF 归一化后的 edits + oldText 的归一化形态。
-    //
-    // `oldText` 是模型给的短串，归一化它没有成本；**内容**的归一化才是贵的，而它只由
-    // [`NormalizedView`] 承担、且只在某条 edit 精确找不到时才构造。
+    // 归一化 `oldText` 无成本；**内容**归一化才是贵的，只由 [`NormalizedView`] 且仅在精确 miss 时承担。
     let prepared: Vec<(Cow<'_, str>, Cow<'_, str>, String)> = edits
         .iter()
         .map(|(old, new)| {
@@ -810,8 +669,7 @@ fn apply_edits_to_normalized_content(
     let mut matched: Vec<MatchedEdit> = Vec::with_capacity(total);
 
     for (index, (old, new, old_needle)) in prepared.iter().enumerate() {
-        // 1. 精确命中：唯一性按**精确口径**计数，且完全不触发归一化。
-        //    这里不拒绝纯空白 —— 精确唯一的空白就是可判定的。
+        // 1. 精确命中：唯一性按精确口径计数，不触发归一化；也不拒纯空白（精确唯一的空白可判定）。
         if let Some(position) = content.find(old.as_ref()) {
             let occurrences = count_occurrences(content, old);
             if occurrences > 1 {
@@ -833,9 +691,7 @@ fn apply_edits_to_normalized_content(
             return Err(blank_old_text_error(path, index, total, old));
         }
 
-        // 3. 请求本身没有提出任何改动（oldText 与 newText 字节相同）⇒ 不是改写请求。
-        //    判据必须是**字节**相等：归一化后再比会把 `"foo\nbar"` → `"foo \nbar"` 这类
-        //    真实的空白改写误判为 no-op。
+        // 3. oldText 与 newText 字节相同 ⇒ 不是改写请求；判据必须是字节（归一化后再比会误判真实空白改写）。
         if old == new {
             return Err(no_change_error(path, total));
         }
@@ -885,8 +741,7 @@ fn apply_edits_to_normalized_content(
 
     let new_content = apply_matched(content, &matched, path)?;
 
-    // 无改动判定只在**结果**层面：拼回去和原文一模一样就不算改动。不做「oldText 与 newText
-    // 归一化后相同」这层——那会把 `"foo\nbar"` → `"foo \nbar"` 这种真实的空白改写误判为 no-op。
+    // 无改动判定只在**结果**层面：拼回去与原文一模一样就不算改动。
     if new_content == content {
         return Err(no_change_error(path, total));
     }
@@ -920,9 +775,7 @@ fn snippet(text: &str, max_bytes: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-// ---------------------------------------------------------------------------
 // 输入解析
-// ---------------------------------------------------------------------------
 
 fn resolve_path(input: &Value, path_field: &str) -> Result<String, ToolError> {
     input[path_field]
@@ -931,20 +784,14 @@ fn resolve_path(input: &Value, path_field: &str) -> Result<String, ToolError> {
         .map(String::from)
 }
 
-/// 缺 `newText` 的错误。
-///
-/// 删除必须显式写成 `""`：模型漏字段而无提示地当成空串，就会静默删掉文件里的一段内容。
-/// 数组形态与 legacy 顶层形态共用这一个口子，两者行为不会漂移。
+/// 缺 `newText` 的错误：删除必须显式写成 `""`，否则模型漏字段会静默删掉内容。
 fn missing_new_text_error(subject: &str) -> ToolError {
     ToolError::InvalidInput(format!(
         "{subject}: missing 'newText' (send \"\" to delete the matched text)"
     ))
 }
 
-/// 解析单个 `{oldText, newText}` 对象。
-///
-/// 缺 `oldText` 或 `newText` 都是错误：删除必须显式写成 `""`，否则模型漏字段就会静默删掉
-/// 文件里的一段内容。
+/// 解析单个 `{oldText, newText}`：缺任一都是错误。
 fn parse_edit_object(value: &Value, index: usize) -> Result<(String, String), ToolError> {
     let old = value
         .get("oldText")
@@ -957,15 +804,7 @@ fn parse_edit_object(value: &Value, index: usize) -> Result<(String, String), To
     Ok((old.to_string(), new.to_string()))
 }
 
-/// 解析 `edits`，兼容模型实际会发的几种形态：
-///
-/// 1. `edits: [{oldText, newText}, ...]`（标准形态）；
-/// 2. `edits: "{...}"` —— JSON **字符串**，解析后是数组则用、是单对象则包成一条；
-/// 3. `edits: {oldText, newText}` —— 单个对象；
-/// 4. 顶层 `oldText` / `newText`（legacy）—— 追加为最后一条。
-///
-/// 空数组、形态不认识、字符串不是合法 JSON、数组元素不是对象 ⇒ `InvalidInput`。空 `oldText`
-/// 不在此处拒，它属于内容层错误（见 [`apply_edits_to_normalized_content`]），一并报给模型。
+/// 解析 `edits`：兼容标准数组、JSON 字符串（数组/单对象）、单对象、legacy 顶层 `oldText`/`newText`；空数组与不识别形态报 `InvalidInput`。
 fn parse_edits(input: &Value) -> Result<Vec<(String, String)>, ToolError> {
     let mut edits: Vec<(String, String)> = Vec::new();
 
@@ -1023,9 +862,7 @@ fn parse_edits(input: &Value) -> Result<Vec<(String, String)>, ToolError> {
     Ok(edits)
 }
 
-// ---------------------------------------------------------------------------
 // 工具实现
-// ---------------------------------------------------------------------------
 
 #[async_trait::async_trait]
 impl Tool for EditTool {
@@ -1100,9 +937,7 @@ impl Tool for EditTool {
             .await
             .map_err(|e| ToolError::Execution(format!("Failed to write {path}: {e}")))?;
 
-        // 归一化命中与被吞的行尾空白必须在结果里说明：模型否则会以为自己精确命中，继续基于
-        // 错误假设改文件；行尾空白（Markdown 的 `<br>`）消失而不报，下游只会看到一份与预期不同
-        // 的文本却无人提过。
+        // 归一化命中与被吞的行尾空白必须在结果里说明，否则模型会基于「精确命中」的错误假设继续改文件。
         let total = edits.len();
         let mut notices: Vec<String> = Vec::new();
         for notice in &applied.notices {
@@ -1212,8 +1047,6 @@ mod tests {
     }
 
     /// workspace 内绝对路径成功替换后追加相对路径事实。
-    ///
-    /// 变异：删掉 `absolute_notice` 或 `attach_notice` ⇒ 断言变红。
     #[tokio::test]
     async fn absolute_workspace_path_adds_relative_hint() {
         let (dir, file) = workspace_with("absolute.txt", "hello world");
@@ -1325,10 +1158,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 归一化命中时的替换范围必须按**实际匹配到的文本**计算。
-    ///
-    /// 变异：把切片长度换回原始 `old_text.len()`（`"hello world  "` 13 字节 vs 实际 11）⇒
-    /// `apply_matched` 的越界校验报 `replacement range ... is invalid`（不 panic）⇒ 断言变红。
+    /// 归一化命中的替换范围必须按实际匹配到的文本计算，否则会越界或切进多字节字符。
     #[tokio::test]
     async fn fuzzy_match_uses_actual_matched_length() {
         let (dir, file) = workspace_with("fuzzy.txt", "hello world");
@@ -1357,10 +1187,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `oldText` 里含多字节字符、归一化后被压缩时，命中长度按原文映射计。
-    ///
-    /// 变异：把切片长度换回原始 `old_text.len()`（17 字节 vs 实际 12）⇒ `apply_matched` 的
-    /// 越界/字符边界校验报 `replacement range ... is invalid`（不 panic）⇒ 断言变红。
+    /// `oldText` 含多字节字符、归一化后长度变化时，命中长度按原文映射计。
     #[tokio::test]
     async fn fuzzy_match_multibyte_old_text_uses_normalized_length() {
         let (dir, file) = workspace_with("smart_quote.txt", "say \"hi\" now\n");
@@ -1384,10 +1211,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 命中范围跨多字节字符（NBSP 占 2 字节）时，切片端点仍须落在字符边界上。
-    ///
-    /// 变异：用 `old_text.len()` 之外的错误长度 ⇒ 端点落进多字节字符内部 ⇒ 由 `apply_matched`
-    /// 里的 `is_char_boundary` 检查转成 `invalid_range_error`（不 panic）⇒ 断言变红。
+    /// 命中范围跨多字节字符时，切片端点仍须落在字符边界上。
     #[tokio::test]
     async fn fuzzy_match_range_keeps_char_boundaries() {
         let (dir, file) = workspace_with("nbsp.txt", "x a\u{00A0}b y");
@@ -1410,10 +1234,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 归一化命中只替换命中区间：`oldText` 多带的行尾空白不属于命中范围，
-    /// 其余行原样保留。
-    ///
-    /// 变异：整行从归一化 base 取 ⇒ 第 2 行内容或被吞、或行尾空白丢失。
+    /// 归一化命中只替换命中区间：`oldText` 多带的行尾空白不属于命中范围，其余行原样保留。
     #[tokio::test]
     async fn fuzzy_match_preserves_original_boundary_whitespace() {
         let (dir, file) = workspace_with("boundary.txt", "hello world\nsecond line\n");
@@ -1452,9 +1273,7 @@ mod tests {
         assert!(message.contains("must match exactly once"), "{message}");
     }
 
-    /// T1a：CRLF 文件编辑后不得出现 `\r\r`（归一化后再还原，不能对已有 `\r\n` 二次展开）。
-    ///
-    /// 变异：去掉 `normalize_to_lf`、直接对含 `\r\n` 的内容做 `\n` → `\r\n` ⇒ 断言变红。
+    /// CRLF 文件编辑后不得出现 `\r\r`（先归一化到 LF 再按风格展开）。
     #[tokio::test]
     async fn crlf_file_edit_produces_no_double_cr() {
         let (dir, file) = workspace_with("crlf_roundtrip.txt", "alpha\r\nbeta\r\ngamma\r\n");
@@ -1502,9 +1321,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// T2：`oldText` 带行首缩进、命中从行首之后开始时，缩进原样保留；未触及行不变。
-    ///
-    /// 变异：把归一化实现改成整体 `trim` ⇒ 文件首行的行首缩进被吞 ⇒ 断言变红。
+    /// `oldText` 带行首缩进、命中从行首之后开始时，缩进原样保留；未触及行不变。
     #[tokio::test]
     async fn fuzzy_match_keeps_indent_of_untouched_lines() {
         let (dir, file) = workspace_with(
@@ -1579,12 +1396,7 @@ mod tests {
         .await;
     }
 
-    /// P0：oldText 与 newText 字节相同 ⇒ 没有任何改写请求，必须拒绝且文件字节不变。
-    ///
-    /// 原文是 `foo<Nbsp>bar` + 两个行尾空格；模型把两边都写作 `foo bar`。这就是一次纯 no-op，
-    /// 落到原文上只会抹平 NBSP 与行尾空白。
-    ///
-    /// 变异：删掉 `new_content == content` 判定 ⇒ 返回成功且文件被改写 ⇒ 断言变红。
+    /// oldText 与 newText 字节相同 ⇒ 没有任何改写请求，必须拒绝且文件字节不变。
     #[tokio::test]
     async fn normalizing_no_op_is_rejected() {
         expect_rejected(
@@ -1598,12 +1410,7 @@ mod tests {
         .await;
     }
 
-    /// P1-2：归一化空间看起来「old == new」，但落在原文上是**真实改写** —— 必须成功。
-    ///
-    /// 原文行尾两个空格，`newText` 只留一个：这是一次普通而明确的空白改写。若把「oldText 与
-    /// newText 归一化后相同」当作 no-op 判据，它会被误报为「没改动」。
-    ///
-    /// 变异：加回「归一化 old == new」那一层 ⇒ 本例报 `No changes made` ⇒ 断言变红。
+    /// 归一化空间看似「old == new」但落到原文是真实改写（行尾两空格 → 一空格）时必须成功。
     #[tokio::test]
     async fn normalized_equality_is_not_a_no_op() {
         for (new_text, expected) in [("foo \nbar", "foo \nbar\n"), ("foo\t\nbar", "foo\t\nbar\n")] {
@@ -1630,12 +1437,7 @@ mod tests {
         }
     }
 
-    /// P1-1：纯空白 `oldText` 精确且**唯一**时必须正常应用 —— 「把 tab 缩进改成空格」是
-    /// 完全可判定的常规编辑，一律拒绝会让模型无法表达。
-    ///
-    /// 四个族：tab → 空格、NBSP → 空格、全角空格 → 半角、四空格 → 两空格。
-    ///
-    /// 变异：把「归一化后为空」的拒绝改回无条件前置 ⇒ 四例全报 `contains only whitespace`。
+    /// 纯空白 `oldText` 精确且唯一时必须正常应用（tab、NBSP、全角空格等均可判定）。
     #[tokio::test]
     async fn unique_blank_old_text_is_applied() {
         let cases = [
@@ -1668,10 +1470,7 @@ mod tests {
         }
     }
 
-    /// P1-1：精确**多处**命中时是歧义（不是「只有空白」）—— 模型需要的建议是「加上下文」，
-    /// 而不是「补上非空白字符」。
-    ///
-    /// 变异：把空白拒绝移到精确查找之前 ⇒ 报 `contains only whitespace` ⇒ 断言变红。
+    /// 精确多处命中时报歧义（建议加上下文），而非报「只有空白」。
     #[tokio::test]
     async fn whitespace_only_old_text_is_rejected() {
         let message = expect_rejected(
@@ -1687,10 +1486,7 @@ mod tests {
         assert!(!message.contains("contains only whitespace"), "{message}");
     }
 
-    /// P1-1：精确 miss 且归一化后为空 ⇒ 无法定位，报「只有空白」并给出可自修提示。
-    ///
-    /// 原文没有裸的 tab（只有 NBSP 开头的行），所以 `"\t"` 精确 miss；归一化后它是空串，
-    /// 不可能指任何位置。
+    /// 精确 miss 且归一化后为空 ⇒ 无法定位，报「只有空白」并给出可自修提示。
     #[tokio::test]
     async fn blank_old_text_that_never_matches_is_reported_as_blank() {
         expect_rejected(
@@ -1718,11 +1514,7 @@ mod tests {
         .await;
     }
 
-    /// P1：同批混入一条归一化命中，不得让另一条精确唯一的 oldText 变成「歧义」。
-    ///
-    /// `"p  \n"` 在原文恰好出现一次；只有 `"q r"`（原文是 `q<Nbsp>r`）需要归一化。
-    ///
-    /// 变异：唯一性一律在归一化 base 上计数 ⇒ `edits[0] matches 2 times` ⇒ 断言变红。
+    /// 同批混入一条归一化命中，不得让另一条精确唯一的 oldText 变成「歧义」。
     #[tokio::test]
     async fn exact_uniqueness_survives_a_fuzzy_sibling_edit() {
         let (dir, file) = workspace_with("mixed.txt", "p  \np\nq\u{00A0}r\n");
@@ -1755,11 +1547,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// P1：notice 覆盖**所有**实际走归一化命中的 edit。
-    ///
-    /// 两条都只因空白差异而走归一化（第一条多一个行尾空格，第二条是 NBSP）。
-    ///
-    /// 变异：notice 取首轮判定 / 只报第一条 ⇒ 条数不足 ⇒ 断言变红。
+    /// notice 覆盖所有实际走归一化命中的 edit（不是只报第一条）。
     #[tokio::test]
     async fn every_fuzzy_hit_gets_a_notice() {
         let (dir, file) = workspace_with("notices.txt", "foo  \nbar\nbase\u{00A0}x\n");
@@ -1823,10 +1611,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// P1：被触及行内、命中区间之外的字符必须逐字节保留（零宽字符与弯引号）。
-    ///
-    /// 变异①：把零宽字符加回删除集 ⇒ 归一化把它们吞掉 ⇒ 断言变红。
-    /// 变异②：整行从归一化 base 取 ⇒ 弯引号与 NBSP 被抹平、ZWSP / ZWJ 被删 ⇒ 断言变红。
+    /// 被触及行内、命中区间之外的字符必须逐字节保留（零宽字符与弯引号）。
     #[tokio::test]
     async fn bytes_outside_the_match_are_preserved() {
         let original = "pre\u{200B}post \u{201C}q\u{201D} foo\u{00A0}bar \u{200D}\u{FEFF}\n";
@@ -1851,9 +1636,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 命中区间落在行尾时，行尾空白不得被吞（它就是「区间之外的字节」）。
-    ///
-    /// 变异：把命中区间扩到整行（整行从归一化 base 取回）⇒ 行尾两个空格丢失 ⇒ 断言变红。
+    /// 命中区间落在行尾时，行尾空白不得被吞（它就是区间之外的字节）。
     #[tokio::test]
     async fn trailing_whitespace_after_the_match_is_preserved() {
         let (dir, file) = workspace_with("trailing_ws.txt", "foo\u{00A0}bar  \n");
@@ -1874,9 +1657,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// T6：全部 edits 都按**原始内容**匹配 —— 第一条的替换会移动第二条的原始位置。
-    ///
-    /// 变异：改成在已改过的内容上增量匹配 ⇒ 第二条命中第一条插入的 `bbb` ⇒ 结果变红。
+    /// 全部 edits 都按原始内容匹配（前一条的替换会移动后一条的原始位置）。
     #[tokio::test]
     async fn all_edits_match_against_original_content() {
         let (dir, file) = workspace_with("non_incremental.txt", "aaa bbb");
@@ -1902,9 +1683,6 @@ mod tests {
     }
 
     /// 精确口径优先：两处仅行尾空白不同时，精确命中的那一处唯一，直接改它。
-    ///
-    /// 归一化口径只在精确找不到时才启用；否则「加多少上下文都无解」的假歧义会让模型无法
-    /// 表达这种编辑。
     #[tokio::test]
     async fn exact_occurrence_wins_over_trailing_whitespace_sibling() {
         let (dir, file) = workspace_with("trailing.txt", "foo\nfoo  \n");
@@ -1926,9 +1704,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// T8：归一化命中后，未触及的行与原文件**字节级相同**（含尾随空白、缩进、多字节字符）。
-    ///
-    /// 变异：把整个归一化内容写回 ⇒ 未触及行的尾随空白丢失 ⇒ 断言变红。
+    /// 归一化命中后，未触及的行与原文件字节级相同（含尾随空白、缩进、多字节字符）。
     #[tokio::test]
     async fn untouched_lines_keep_original_bytes() {
         let original = "keep  \r\nfoo\u{00A0}bar\r\n  尾行  \r\n";
@@ -1954,9 +1730,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 归一化不整个 `trim`：`oldText` 多带行首空白不算命中。
-    ///
-    /// 变异：给归一化加整体 `trim` ⇒ 本例变成成功 ⇒ 断言变红。
+    /// 归一化不整体 `trim`：`oldText` 多带行首空白不算命中。
     #[tokio::test]
     async fn leading_indent_in_old_text_is_not_stripped() {
         expect_rejected(
@@ -1970,13 +1744,9 @@ mod tests {
         .await;
     }
 
-    // -----------------------------------------------------------------------
     // 输入形态与错误分支
-    // -----------------------------------------------------------------------
 
-    /// T10：`edits` 传成 JSON 字符串时按数组解析（不是「删除这段文本」）。
-    ///
-    /// 变异：回退成「字符串 = 单个 oldText + 空 newText」⇒ 文件被清空 ⇒ 断言变红。
+    /// `edits` 传成 JSON 字符串时按数组解析（不是「删除这段文本」）。
     #[tokio::test]
     async fn edits_as_json_string_are_parsed() {
         let (dir, file) = workspace_with("json_string.txt", "aaa bbb ccc");
@@ -2108,9 +1878,7 @@ mod tests {
         .await;
     }
 
-    /// legacy 顶层 `oldText` 缺 `newText` 时同样报错，口径与 `edits[]` 数组形态一致。
-    ///
-    /// 变异：退回 `unwrap_or("")` ⇒ 静默把文件里的 `keep` 删掉 ⇒ 断言变红。
+    /// legacy 顶层 `oldText` 缺 `newText` 时同样报错，口径与数组形态一致。
     #[tokio::test]
     async fn legacy_missing_new_text_is_rejected() {
         expect_rejected(
@@ -2145,17 +1913,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // -----------------------------------------------------------------------
     // 换行
-    // -----------------------------------------------------------------------
 
-    /// 全是孤立 `\r` 的文件：换行风格属于 `LineEnding::Cr` 一档，编辑后仍保持 `\r`（不能把整个
-    /// 文件的换行风格改成 LF），也不得出现 `\r\r`。
-    ///
-    /// 变异：`detect_line_ending` 不认 `\r`-only（归为 LF）⇒ 落盘变成 LF ⇒ 断言变红。
-    /// 全文只要有 `\n`，孤立的 `\r` 就只是内容里的一个字符 —— 不得把整文件换行风格判成 CR。
-    ///
-    /// 变异：把孤立 `\r` 无条件当作风格候选 ⇒ 落盘把全文换成 `\r` ⇒ 断言变红。
+    /// 全是孤立 `\r` 的文件换行风格属 `Cr` 一档（编辑后仍保持 `\r`、不得出现 `\r\r`）；全文只要有一个 `\n`，孤立 `\r` 就只是内容字符。
     #[tokio::test]
     async fn isolated_cr_does_not_change_the_line_ending() {
         let (dir, file) = workspace_with("csv_cr.txt", "a\rb,c\r\nid,name\r\n1,x\r\n");
@@ -2172,8 +1932,7 @@ mod tests {
         .unwrap();
 
         let text = std::fs::read_to_string(&file).unwrap();
-        // 关键不变量：CRLF 骨架不得被换成 CR-only（否则整个 CSV 被重写）。
-        // 字段内嵌的孤立 `\r` 属于内容，会被归一到文件行尾风格。
+        // CRLF 骨架不得被换成 CR-only（否则整个 CSV 被重写）；字段内嵌的孤立 `\r` 属内容。
         assert_eq!(text, "a\r\nb,c\r\nid,name\r\n1,y\r\n");
         assert!(!text.contains("\r\r"), "text = {text:?}");
         assert!(
@@ -2206,17 +1965,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // -----------------------------------------------------------------------
     // 兼容字符簇（NFKC 展开）
-    // -----------------------------------------------------------------------
 
-    /// P1-3：命中只盖住一个展开成多字符的兼容字符的**一部分**时，必须报错而不是整簇替换。
-    ///
-    /// 整簇替换会吞掉同簇其余字节（`ﬁ` → 只剩 `F`，`°` / `1⁄` 同理），这是「区间之外逐字节
-    /// 保留」在字符内部的破口；按半簇切片则会把字符切碎。
-    ///
-    /// 变异：`find` 遇到 atomic 簇仍取整簇区间（不算 PartialCluster）⇒ 四例都返回成功且
-    /// 文件字节被改（丢了同簇其余字节）⇒ 断言变红。
+    /// 命中只盖住展开成多字符的兼容字符的一部分时必须报错：整簇替换会吞掉同簇其余字节，切半则会切碎字符。
     #[tokio::test]
     async fn partial_compatibility_cluster_is_rejected() {
         let cases = [
@@ -2246,11 +1997,7 @@ mod tests {
         }
     }
 
-    /// 把整个兼容字符写进 `oldText` 时可以正常编辑：拒绝的是「半簇」，不是「簇」。
-    ///
-    /// 原文带 NBSP，所以 `oldText` 只能走归一化路径（精确 miss）—— 这正是 atomic 簇的路径。
-    ///
-    /// 变异：atomic 簇一律拒绝（不区分是否盖住整簇）⇒ 本例报错 ⇒ 断言变红。
+    /// 把整个兼容字符写进 `oldText` 时可以正常编辑：拒绝的是半簇，不是簇。
     #[tokio::test]
     async fn whole_compatibility_cluster_can_be_edited() {
         let (dir, file) = workspace_with("ligature.txt", "deﬁne\u{00A0}x\n");
@@ -2273,16 +2020,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // -----------------------------------------------------------------------
     // 被并入命中区间的行尾空白
-    // -----------------------------------------------------------------------
 
-    /// P1-4：归一化命中把行尾空白一起吞掉时必须**点名**它（Markdown 的行尾两空格就是 `<br>`）。
-    ///
-    /// 原文是 `intro` + 两个行尾空格；`oldText` 以 `\n` 收尾，命中区间必然包含这两个空格。
-    /// 「能删就不静默」：不说，模型会以为自己只改了 `intro`。
-    ///
-    /// 变异：不生成行尾空白 notice ⇒ 断言变红。
+    /// 归一化命中把行尾空白一起吞掉时必须点名它（Markdown 的行尾两空格就是 `<br>`），否则模型会以为自己只改了正文。
     #[tokio::test]
     async fn swallowed_trailing_whitespace_is_reported() {
         let (dir, file) = workspace_with("hardbreak.txt", "intro  \nbody\n");
@@ -2311,8 +2051,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 命中区间没碰到行尾空白时**不得**建这个 notice（否则提示本身会变成噪音）：
-    /// 原文 `foo<Nbsp>bar` + 两个行尾空格，`oldText` 停在 `bar` 前。
+    /// 命中区间没碰到行尾空白时不得建这个 notice（否则提示本身会变成噪音）。
     #[tokio::test]
     async fn untouched_trailing_whitespace_is_not_reported() {
         let (dir, file) = workspace_with("no_hardbreak.txt", "foo\u{00A0}bar  \nbaz\n");
@@ -2370,13 +2109,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // -----------------------------------------------------------------------
     // 性能契约护栏（视图构造次数）
-    // -----------------------------------------------------------------------
 
-    /// 纯精确批次**不构造**归一化视图：精确路径没有任何全量归一化开销。
-    ///
-    /// 变异：`always_build_view`（在循环前无条件建视图）⇒ 计数变 1 ⇒ 断言变红。
+    /// 纯精确批次不构造归一化视图（精确路径无任何全量归一化开销）。
     #[tokio::test]
     async fn exact_only_batch_builds_no_view() {
         let (dir, file) = workspace_with("perf_exact.txt", "aaa bbb ccc\n");
@@ -2404,9 +2139,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 一批 N 条归一化 edit 只构造**一次**视图（N 与文件大小相乘才是不可接受的代价）。
-    ///
-    /// 变异：`rebuild_view_per_edit`（每条 edit 各自建视图）⇒ 计数变 3 ⇒ 断言变红。
+    /// 一批 N 条归一化 edit 只构造一次视图（N 与文件大小相乘才是不可接受的代价）。
     #[tokio::test]
     async fn fuzzy_batch_builds_the_view_once() {
         let (dir, file) = workspace_with("perf_fuzzy.txt", "a\u{00A0}b\nc\u{00A0}d\ne\u{00A0}f\n");
@@ -2489,12 +2222,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // -----------------------------------------------------------------------
     // 归一化与映射的单元测试
-    // -----------------------------------------------------------------------
     /// 零宽字符 needle 直接命中（不再被归一化吞掉），且只改命中那一处。
-    ///
-    /// 变异：把 U+200B-200D 加回删除集 ⇒ needle 归一化后为空 ⇒ 报「只有空白」而不是成功。
     #[tokio::test]
     async fn zero_width_needle_matches_exactly() {
         let (dir, file) = workspace_with("zw.txt", "a\u{200B}b\n");
@@ -2518,9 +2247,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// emoji 的 ZWJ 序列：编辑同行的其他内容时，ZWJ 必须逐字节保留（拆开会变成多个独立字形）。
-    ///
-    /// 变异：把 ZWJ 加回删除集 ⇒ 家庭 emoji 被拆散 ⇒ 断言变红。
+    /// emoji 的 ZWJ 序列：编辑同行的其他内容时 ZWJ 必须逐字节保留（拆开会变成多个独立字形）。
     #[tokio::test]
     async fn emoji_zwj_sequence_survives_a_sibling_fuzzy_edit() {
         let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
@@ -2547,8 +2274,6 @@ mod tests {
     }
 
     /// 组合字符（NFKC 会合成）作为命中边界时端点不落进字符内部。
-    ///
-    /// 变异：按字节而非按簇推进映射 ⇒ 端点停在中文字符 / 组合序列中间 ⇒ 报错或 panic。
     #[tokio::test]
     async fn combining_and_wide_chars_keep_boundaries_on_fuzzy_edit() {
         let (dir, file) = workspace_with("combining.txt", "cafe\u{301} \u{4E2D}\u{6587}\n");
@@ -2594,11 +2319,7 @@ mod tests {
         assert_eq!(normalize_for_fuzzy_match(&once), once);
     }
 
-    /// 精确命中路径不得构造归一化视图（否则「精确也要全量归一化」的退化会回来）。
-    ///
-    /// 两层断言：①构造计数为 0（直接可判定）；②其它位置的弯引号 / 全角空格 / 行尾空白
-    /// 逐字节保留。变异 `always_build_view` 只靠②看不出来（精确命中本来就不会拿归一化内容
-    /// 写回），必须靠①。
+    /// 精确命中路径不得构造归一化视图，且其它位置的弯引号 / 全角空格 / 行尾空白逐字节保留。
     #[tokio::test]
     async fn exact_path_leaves_surrounding_bytes_untouched() {
         let original = "\u{201C}a\u{201D}  \nkey\n\u{3000}b\u{3000}\n";
@@ -2677,9 +2398,6 @@ mod tests {
     }
 
     /// 逐簇归一化必须与整串 NFKC 等价，且所有映射端点落在字符边界上。
-    ///
-    /// 变异：簇判定漏掉组合字符（只认 ASCII）⇒ 组合字符样例的归一化比对变红；映射按字节推进
-    /// ⇒ 边界断言变红。
     #[test]
     fn unit_normalization_matches_whole_string_normalization() {
         let samples = [
@@ -2720,8 +2438,7 @@ mod tests {
                 normalize_reference(sample),
                 "view diverged for {sample:?}"
             );
-            // 运行表规模由**行数**（纯 ASCII 行整行一个运行）与非 ASCII 簇数界定，与字节数
-            // 无关 —— 这是模糊路径在 MiB 级文件上仍然 O(n) 的前提。
+            // 运行表规模由行数与非 ASCII 簇数界定、与字节数无关 —— 这是 MiB 级文件仍 O(n) 的前提。
             let lines = sample.split_inclusive('\n').count();
             if sample.is_ascii() {
                 assert!(
@@ -2807,9 +2524,7 @@ mod tests {
         );
     }
 
-    /// 行尾风格由第一个换行符决定，而不是按数量投票。
-    ///
-    /// `\r`-only（经典 Mac）是独立一档：否则落盘时整个文件的换行风格被改成 LF。
+    /// 行尾风格由第一个换行符决定，而非按数量投票；`\r`-only 是独立一档。
     #[test]
     fn line_ending_comes_from_first_newline() {
         assert_eq!(detect_line_ending("a\r\nb\nc\nd\n"), LineEnding::Crlf);
@@ -2819,16 +2534,12 @@ mod tests {
         // 混合：`\r\n` 与 `\n` 谁先出现就听谁
         assert_eq!(detect_line_ending("a\nb\rc\n"), LineEnding::Lf);
         assert_eq!(detect_line_ending("a\r\nb\rc\n"), LineEnding::Crlf);
-        // 孤立的 `\r` 只算内容里一个字符，不参与风格投票：只要全文有 `\n`，
-        // 前面的裸 `\r`（CSV 字段内嵌回车、Windows 工具输出、字符串字面量）不得把整文件判成 CR。
+        // 孤立 `\r` 只算内容字符，不参与风格投票（否则 CSV 内嵌回车会把整文件判成 CR）。
         assert_eq!(detect_line_ending("a\rb\nc\r"), LineEnding::Lf);
         assert_eq!(detect_line_ending("a\rb\r\nc\n"), LineEnding::Crlf);
     }
 
-    /// 兼容字符簇的映射层级行为：半簇命中报 `PartialCluster`（原告文本区间），整簇命中报 `Hit`，
-    /// 簇外的普通字符不受影响。
-    ///
-    /// 变异：不给展开簇打 atomic 标记 ⇒ 半簇命中变成 `Hit` ⇒ 断言变红。
+    /// 兼容字符簇的映射层级：半簇命中报 `PartialCluster`（带原告文本区间）、整簇命中报 `Hit`。
     #[test]
     fn atomic_cluster_is_only_matched_whole() {
         let original = "deﬁne ½ x\n";

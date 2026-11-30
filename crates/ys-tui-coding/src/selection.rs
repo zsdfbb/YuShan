@@ -1,48 +1,4 @@
-//! 文本选区：拖选状态机 + 视窗字形缓存（ADR-0051）。
-//!
-//! 本模块只负责「选中了哪一段」与「那一段在屏幕上长什么样」；把结果写进剪贴板、
-//! 画高亮、驱动自动滚动分别由 `events.rs` / `draw.rs` / 本模块的自由函数承担。
-//!
-//! # 三条契约
-//!
-//! ## 1. 坐标是**全局视觉行**，不是屏幕行
-//!
-//! `anchor_row` / `cursor_row` 是 [`crate::layout::TranscriptLayout`] 的视觉行号空间
-//! 里的行号（按下时 = `top_row` + 内区相对 y）。这带来两个直接后果：
-//!
-//! - 「拖到边缘自动滚动」（`drag_tick`）能选中**超过一屏**的内容 —— 屏幕只有一屏，
-//!   但行号空间没有这个上限；
-//! - `anchor_row` 是**逻辑坐标**，不随 `scroll_offset` 改变。滚动只改「哪一行画在
-//!   屏幕第 0 行」（`top_row`）与 `cursor_row`，按下点始终指向同一行内容。
-//!
-//! 因此 `x` 是屏幕列（`u16`），而 `row` 是全局行（`usize`）—— 两者量纲不同，不可互换。
-//!
-//! ## 2. 字形从 `Buffer` 读回，不自己算
-//!
-//! [`GlyphGrid`] 缓存的是「用 `Paragraph` 渲染进 `Buffer` 之后」的真实字形。屏幕字形
-//! 是唯一真源：折行位置、宽字符续格（CJK / 全角标点 / emoji 的第二格留空）都由 ratatui
-//! 决定，自己按 `unicode-width` 复算会与之漂移 —— 漂移的表现是「复制的文字多一个空格
-//! 或少一个字」，而高亮看起来完全正常。
-//!
-//! ## 3. 松手即复制，右键只是「再复制一次」
-//!
-//! 复制不挂在右键上，因为右键**不一定到得了应用**：VS Code 的终端把 `contextmenu`
-//! 截在 DOM 层弹自己的菜单（`terminal.integrated.rightClickBehavior`），应用发出什么都
-//! 改变不了它。挂右键就等于「在这类终端里永远复制不了」。故松手（`Up(Left)`）当场写
-//! 剪贴板；右键保留为**补救**入口 —— 高亮还在时再按一次可以重写（含跨终端的上报形态
-//! 差异：`Down(Right)` / `Up(Right)` / `Drag(Right)` 都算）。
-//!
-//! 复制**不清**选区 —— 用户要看得见刚拷走的是哪一段。清除只由左键点击、用户主动滚动、
-//! resize、回放替换触发。于是 `Phase::Marked` 同时是「高亮的依据」与「右键可补救的依据」，
-//! 不需要额外的子状态。
-//!
-//! ## 4. 槽环的等价性前提
-//!
-//! 字形缓存用「槽环」表示滚动：`order` 把屏幕行映射到槽位，滚动 k 行 = `order` 旋转 k
-//! 位 + 只重建换进来的那 k 行，不搬 cell。该做法成立的**唯一前提**是
-//! 「逐行渲染 == 整窗渲染」：滚动 k 行后的画面，必须与「整窗重渲后上移 k 行」逐格相同。
-//! 这一条由针对该等价性的用例（V2）守住 —— 若哪天 `Paragraph` 的渲染变成依赖上下文的，
-//! 槽环会静默错位，只有那条用例能发现。
+//! 文本选区：拖选状态机 + 视窗字形缓存；`row` 是**全局视觉行**（不随 `scroll_offset` 变）、`x` 是屏幕列；字形一律从 `Buffer` 读回而不自己算。
 
 use std::time::{Duration, Instant};
 
@@ -55,12 +11,7 @@ use ratatui::widgets::{Paragraph, Widget, Wrap};
 use crate::app::App;
 use crate::layout::{RowRef, TranscriptLayout, Window};
 
-/// 一次拖选的生命周期。
-///
-/// **三态**：`Idle` → `Dragging` →（松手）`Marked` →（左键点击 / 滚动）`Idle`。
-/// 松手**当场复制**（[`Selection::mark`] 的调用方负责），右键可再拷一次。
-///
-/// 消费方是 `events.rs` 的鼠标分支与 `draw.rs` 的高亮层。
+/// 一次拖选的生命周期：`Idle` → `Dragging` →（松手）`Marked` →（左键点击 / 滚动）`Idle`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Phase {
     /// 无选区：初始 / 已清 / resize / 用户主动滚动。
@@ -68,19 +19,11 @@ pub(crate) enum Phase {
     Idle,
     /// 左键已按下（可能尚未移动 ⇒ 两端点相等，松手不复制）。
     Dragging,
-    /// 左键已松开，选区**保留**为「已标记」状态，等右键复制。
-    ///
-    /// 与 `Dragging` 分开是承重的：高亮在两种状态下都要画，但只有 `Dragging`
-    /// 才接 `Drag` 事件、才跑自动滚动（[`Selection::is_dragging`]）。
-    ///
-    /// 复制后**仍是**本状态 —— 高亮照画，右键也仍能再拷一次。
+    /// 左键已松开，选区**保留**（高亮照画、右键仍能再拷）；与 `Dragging` 分开是承重的：只有 `Dragging` 接 `Drag` 事件、跑自动滚动。
     Marked,
 }
 
-/// 贴边方向：`1` = 上沿（要看**更早**的行，对应 `scroll` 的 `delta > 0`）；
-/// `-1` = 下沿（要看**更新**的行）；`0` = 未贴边。
-///
-/// 消费方是 `events.rs` 的鼠标分支（写入）与 [`Selection::edge`]（读出）。
+/// 贴边方向：`1` = 上沿（看**更早**的行，对应 `scroll` 的 `delta > 0`），`-1` = 下沿，`0` = 未贴边。
 type Edge = i8;
 
 #[derive(Debug, Default)]
@@ -95,8 +38,7 @@ pub(crate) struct Selection {
     cursor_x: u16,
     phase: Phase,
     edge: Edge,
-    /// 贴边开始时刻 —— `step = clamp(1 + held_ms / 40, 1, MAX_STEP)` 的输入。
-    /// 只在**贴边方向变更**时重置，故按住不动会持续加速。
+    /// 贴边开始时刻 —— 只在**贴边方向变更**时重置，故按住不动会持续加速。
     edge_since: Option<Instant>,
     /// 视窗字形缓存。消费方是 `draw.rs` 的高亮层与 `selection::extract`。
     pub(crate) grid: GlyphGrid,
@@ -105,17 +47,13 @@ pub(crate) struct Selection {
 }
 
 /// 选择状态机：按下 / 拖动 / 清理 / 高亮矩形。
-///
-/// 消费方是 `events.rs` 的鼠标分支、`draw.rs` 的高亮层与 `run.rs` 的自动滚动触发。
 impl Selection {
     /// 左键是否仍按着。
     pub(crate) fn is_dragging(&self) -> bool {
         self.phase == Phase::Dragging
     }
 
-    /// 是否存在（或正在进行）选区。
-    ///
-    /// `Dragging` 与 `Marked` 都算 —— 两者都要画高亮；只有前者接拖拽事件。
+    /// 是否存在（或正在进行）选区：`Dragging` 与 `Marked` 都算（只有前者接拖拽事件）。
     pub(crate) fn is_active(&self) -> bool {
         self.phase != Phase::Idle
     }
@@ -139,10 +77,7 @@ impl Selection {
         }
     }
 
-    /// 两端点 `(anchor, cursor)` 的 **Copy 值**，**不**做 min/max 归一化。
-    ///
-    /// 返回裸值而非 `&self` 的借用，是为了让调用方能同时持 `&mut app` 改写其它字段；
-    /// 归一化留给真正需要方向的消费方（提取按「行号小的那端」定首行区间）。
+    /// 两端点 `(anchor, cursor)` 的 **Copy 值**，**不**做 min/max 归一化（返回值而非借用，令调用方能同时持 `&mut app`）。
     pub(crate) fn bounds(&self) -> ((usize, u16), (usize, u16)) {
         (
             (self.anchor_row, self.anchor_x),
@@ -162,10 +97,7 @@ impl Selection {
         self.edge_since = None;
     }
 
-    /// 拖动：移动当前点，并在**贴边方向变更**时重置计时。
-    ///
-    /// 不重置的规则是自动滚动加速的前提：按住不动时每一拍都会 `extend` 同一个方向，
-    /// 若每次都重置 `edge_since`，`edge_held` 恒为 0，速度永远停在第一档。
+    /// 拖动：移动当前点，并在**贴边方向变更**时重置计时；不重置是自动滚动加速的前提（每拍都重置会让速度永远停在第一档）。
     pub(crate) fn extend(&mut self, row: usize, x: u16, edge: i8, now: Instant) {
         self.cursor_row = row;
         self.cursor_x = x;
@@ -177,10 +109,7 @@ impl Selection {
         self.edge = edge;
     }
 
-    /// 松手：保留选区并转入 `Marked`，**不**改两端点。
-    ///
-    /// 两端点重合（按下未拖动）⇒ 回 `Idle`：空选区没有可复制的，留着高亮只会
-    /// 让下一次点击多一步清理。
+    /// 松手：保留选区并转入 `Marked`；两端点重合（按下未拖动）⇒ 回 `Idle`（空选区没东西可拷）。
     pub(crate) fn mark(&mut self) {
         if self.anchor_row == self.cursor_row && self.anchor_x == self.cursor_x {
             self.clear();
@@ -191,17 +120,12 @@ impl Selection {
         self.edge_since = None;
     }
 
-    /// 清选区：连字形缓存与矩形缓冲一起回到初始态。
-    ///
-    /// 丢弃 `rects` 的容量是可接受的 —— 清选区是低频动作，而正确性优先于省一次分配。
+    /// 清选区：连字形缓存与矩形缓冲一起回到初始态（低频动作，正确性优先于省一次分配）。
     pub(crate) fn clear(&mut self) {
         *self = Selection::default();
     }
 
-    /// 让字形缓存跟上当前帧；无选区时**释放**它（设计 §2.3 第 9 条）。
-    ///
-    /// 无选区时不单不重建，还要把一屏字形还回去（`GlyphGrid` 与 `layout` 各存一份，
-    /// 视窗期约 120 KB）；`release` 保留 `Vec` 容量，下次拖选不必重分配。
+    /// 让字形缓存跟上当前帧；无选区时**释放**它（一屏字形约 120 KB，`release` 保留容量）。
     pub(crate) fn ensure_grid(&mut self, layout: &TranscriptLayout, inner: Rect, top_row: usize) {
         if self.is_active() {
             self.grid.ensure(layout, inner, top_row);
@@ -210,13 +134,7 @@ impl Selection {
         }
     }
 
-    /// 把两端点转成**内区局部**矩形（复用缓冲 ⇒ 稳态帧零分配）。
-    ///
-    /// 调用顺序：必须先 [`Self::ensure_grid`] 再调本函数 —— 宽字符边界要问
-    /// [`GlyphGrid::head_col`]，而它只有缓存就位后才准。
-    ///
-    /// 端点落在宽字符的续格上时，矩形边界**收拢到该字符首格**（右端额外 +1 使整字宽
-    /// 入内）：否则高亮只盖半个字，看得见的剩余半字与选中范围不一致。
+    /// 把两端点转成**内区局部**矩形（复用缓冲 ⇒ 稳态帧零分配）；**必须先 [`Self::ensure_grid`]**，且端点落在宽字符续格时矩形边界**收拢到该字符首格**。
     pub(crate) fn rects(&mut self, top_row: usize, inner: Rect) -> &[Rect] {
         self.rects.clear();
         if !self.is_active() || inner.width == 0 || inner.height == 0 {
@@ -283,9 +201,7 @@ impl Selection {
         }
     }
 
-    /// 贴边方向对应的**全局视觉行**（`drag_tick` 据此把 `cursor_row` 推到新边缘）。
-    ///
-    /// `edge > 0` ⇒ 视窗顶行；`edge < 0` ⇒ 视窗底行；未贴边 ⇒ `cursor_row` 不动。
+    /// 贴边方向对应的**全局视觉行**（`drag_tick` 据此把 `cursor_row` 推到新边缘）；未贴边 ⇒ `cursor_row` 不动。
     pub(crate) fn edge_row(&self, top_row: usize, inner_h: u16) -> usize {
         match self.edge {
             1 => top_row,
@@ -295,25 +211,12 @@ impl Selection {
     }
 }
 
-/// 视窗字形缓存的键 —— 「属性全等 ⇒ 画面必然相同」的判据。
-///
-/// 五个字段合起来覆盖设计 §2.3 的失效集合：`layout_rev` 管结构（宽度 / thinking /
-/// 回放替换），`win_rev` 管**窗口内**条目内容，`inner` 管几何，`base_row` 管滚动位置。
-///
-/// `skip` 是窗口首行内部要跳过的视觉行数。**恒 `0`**：[`GlyphGrid::ensure`] 要在取窗口
-/// **之前**算出键（取了窗口才知道 `skip_rows`），故拿不到它；而它随 `base_row` 变化，
-/// 已被 `base_row` 覆盖，不需要单独的区分能力。字段保留是为了键的形态固定（下游缓存
-/// 按全字段比较），也为了槽环换实现时不必再动结构定义。
+/// 视窗字形缓存的键 —— 「属性全等 ⇒ 画面必然相同」的判据；`skip` 恒 `0`（取窗口之前算不出它，而它随 `base_row` 变化已被覆盖）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct GlyphKey {
     /// `TranscriptLayout::structural_rev()`。
     layout_rev: u64,
-    /// `TranscriptLayout::rev_alloc()` —— 全布局内容代次（某条目真的重渲才 +1）。
-    ///
-    /// **不是** `revision_range`：那个把窗口首条目内偏移折进了哈希，而滚动本身就会改这个
-    /// 偏移 ⇒ 用它做键的话「纯滚动」永远被误判为内容变化，槽环永远不会生效。
-    /// 代价是：窗口**外**条目重渲也会打红缓存（多一次全量重建）。这是有意的取舍——
-    /// 正确性优先，且流式结束时本来就要一次全量。
+    /// `TranscriptLayout::rev_alloc()` —— 全布局内容代次（某条目真的重渲才 +1）；**不是** `revision_range`（那个含窗口首条目内偏移，滚动就会改它 ⇒ 纯滚动永远被误判为内容变化）。
     win_rev: u64,
     /// 内区几何（含 `x` / `y`：内区整体平移也会改变屏幕列的含义）。
     inner: Rect,
@@ -323,28 +226,14 @@ pub(crate) struct GlyphKey {
     skip: u16,
 }
 
-/// 视窗字形缓存：屏幕内区每格的字形。
-///
-/// **只从 `Paragraph` 渲出来的 `Buffer` 读**（模块头契约 2）：折行位置与宽字符续格由
-/// ratatui 决定，自己复算会漂移。
-///
-/// 滚动走**槽环**：[`Self::shift`] 旋转 `order` 并只重渲换进来的那几行；
-/// 其余失效（结构 / 窗口内容 / 几何）走 [`Self::rebuild`] 整窗重渲。
-///
-/// 坐标口径：`y` / `x` 都是**内区相对**（`y` = 屏幕行、`x` = 屏幕列），与
-/// [`Selection::bounds`] 的 `x` 同源。
-///
-/// 消费方是 `draw.rs` 的高亮层与 [`extract`]。
+/// 视窗字形缓存：屏幕内区每格的字形；滚动走**槽环**（[`Self::shift`] 旋转 `order` 并只重渲换进来的几行），其余失效走 [`Self::rebuild`]；`y` / `x` 都是**内区相对**坐标。
 #[derive(Debug, Default)]
 pub(crate) struct GlyphGrid {
     /// `Buffer` 的宽度 = 折行宽度（**必须**等于 `layout.width()`，否则折行不同 ⇒ 字形错位）。
     width: u16,
     /// `Buffer` 的高度 = 内区高度。
     height: u16,
-    /// 屏幕第 0 行对应的全局视觉行 —— 槽环 `shift` 据它算位移 `k`。
-    ///
-    /// 与 `key.base_row` 恒等（同一个值写两处），但两者用途不同：`key` 整体参与
-    /// 「键是否全等」，而位移只需要一个数，不必构造一次 `GlyphKey`。
+    /// 屏幕第 0 行对应的全局视觉行 —— 槽环 `shift` 据它算位移 `k`（与 `key.base_row` 恒等，但位移只需一个数）。
     base_row: usize,
     /// `width × height` 的字形槽，`Paragraph` 直接渲进来。
     slots: Buffer,
@@ -361,19 +250,7 @@ pub(crate) struct GlyphGrid {
 }
 
 impl GlyphGrid {
-    /// 每帧调用：让缓存与 `(layout, inner, top_row)` 对齐。
-    ///
-    /// **三档判定**，顺序不可换（设计 §2.3）：
-    ///
-    /// 1. 键全等 ⇒ **零动作**（画面必然相同）；
-    /// 2. 只有 `base_row` 变（结构、窗口内容、几何全等）⇒ [`Self::shift`] **增量移行**；
-    /// 3. 其余 ⇒ 全量 [`Self::rebuild`]。
-    ///
-    /// 先排掉结构/内容/几何变化再判位移：否则滚动（只改 `base_row`）会被当成内容变化
-    /// 而每帧全量重建，「滚动」与「重渲」就绑在一起了。
-    ///
-    /// `inner.height == 0`（尺寸不足）或 `layout.width() == 0`（尚未同步过布局）⇒ 面积为空，
-    /// 全部查询返回空白。
+    /// 每帧调用：让缓存与 `(layout, inner, top_row)` 对齐 —— 键全等 ⇒ 零动作，只有 `base_row` 变 ⇒ [`Self::shift`]，其余 ⇒ 全量 [`Self::rebuild`]；**顺序不可换**（否则滚动会被当成内容变化而每帧全量重建）。
     pub(crate) fn ensure(&mut self, layout: &TranscriptLayout, inner: Rect, top_row: usize) {
         let key = GlyphKey {
             layout_rev: layout.structural_rev(),
@@ -385,8 +262,7 @@ impl GlyphGrid {
         if key == self.key {
             return;
         }
-        // 只有 `base_row` 不同 ⇒ 内容逐行上/下移，槽环旋转即可，不必重渲。
-        // 结构（`layout_rev`）/ 窗口内容（`win_rev`）/ 几何（`inner`）任一变化都不能走这条。
+        // 只有 `base_row` 不同 ⇒ 槽环旋转即可；结构 / 窗口内容 / 几何任一变化都不能走这条。
         if self.key.layout_rev == key.layout_rev
             && self.key.win_rev == key.win_rev
             && self.key.inner == key.inner
@@ -395,8 +271,7 @@ impl GlyphGrid {
         {
             let k = top_row as isize - self.base_row as isize;
             if k.unsigned_abs() >= self.height as usize {
-                // 换进来的行覆盖整屏：`rotate` 会绕回来，把「几乎全新的画面」当成
-                // 「原地不动」，故退化为全量重建。
+                // 换进来的行覆盖整屏：`rotate` 会绕回来把「几乎全新的画面」当成原地不动。
                 self.rebuild(layout, inner, top_row, key);
             } else {
                 let (window, rows) = layout.window_with_rows(top_row, self.height as usize);
@@ -431,9 +306,7 @@ impl GlyphGrid {
             .is_some_and(|word| word & (1u64 << (x % 64)) != 0)
     }
 
-    /// 屏幕第 `y` 行第 `x` 列所属字符的**首格**列号（非续格 ⇒ 自身）。
-    ///
-    /// 终端的字符宽度不超过 2 列，故续格的首格必在左邻一格。
+    /// 屏幕第 `y` 行第 `x` 列所属字符的**首格**列号（终端字符宽度不超 2 列，故续格的首格必在左邻）。
     pub(crate) fn head_col(&self, y: u16, x: u16) -> u16 {
         if self.is_cont(y, x) {
             x.saturating_sub(1)
@@ -451,10 +324,7 @@ impl GlyphGrid {
         (slot < self.height).then_some(slot)
     }
 
-    /// 整窗重渲：按 [`crate::layout::RowRef`] **逐行**把字形渲进各自的 1 行高小矩形。
-    ///
-    /// 逐行渲染是槽环的前提（模块头契约 3）：只重建换进来的那几行，就必须能单独渲染一行，
-    /// 且结果与整窗渲染逐格相同。等价性由测试里的「整窗对帐」用例守住。
+    /// 整窗重渲：按 [`crate::layout::RowRef`] **逐行**渲进各自的 1 行高小矩形 —— 逐行渲染是槽环的前提（滚动后必须能单独渲染一行且与整窗逐格相同）。
     fn rebuild(&mut self, layout: &TranscriptLayout, inner: Rect, top_row: usize, key: GlyphKey) {
         #[cfg(test)]
         {
@@ -475,16 +345,7 @@ impl GlyphGrid {
         self.rebuild_cont();
     }
 
-    /// 槽环位移：`k > 0` ⇒ 视窗朝**文档后方**移动（`top_row` 变大）⇒ 内容在屏幕上**上移**。
-    ///
-    /// `k > 0` 走 `order.rotate_left(k)`（屏幕行 `i` 从此看到 slot `i + k`），
-    /// `k < 0` 走 `order.rotate_right(-k)`；随后只把**新换进来的那 `|k|` 行**渲进它们
-    /// 各自的槽位（`k > 0` ⇒ 屏幕底部进来的行；`k < 0` ⇒ 屏幕顶部进来的行）。
-    ///
-    /// **方向不得反写**：`rotate_left` 写反就是「拖到边缘内容反向」，而 `symbol` / `is_cont`
-    /// 都经 [`Self::slot_of`] 读 `order` ⇒ 反向会逐格错位，被 V3 的对帐用例抓住。
-    ///
-    /// 调用方保证 `0 < |k| < height` —— 整屏都换掉的情形由 [`Self::rebuild`] 处理。
+    /// 槽环位移：`k > 0` ⇒ 视窗朝**文档后方**移动（内容在屏幕上**上移**）：`order.rotate_left(k)`，随后只把**新换进来的那 `|k|` 行**渲进各自的槽位。
     fn shift(&mut self, k: isize, window: &Window, rows: &[RowRef]) {
         debug_assert!(k != 0 && k.unsigned_abs() < self.height as usize);
         let h = self.height as usize;
@@ -500,8 +361,7 @@ impl GlyphGrid {
             let slot = self.order[y];
             match rows.get(y) {
                 Some(row) => self.blit_row(window, *row, slot),
-                // 窗口比内区短（滚到内容尾部）⇒ 这一行**不存在**内容，必须擦掉该槽位
-                // 里环转进来的旧字形，否则内容尾之后会露出别的行。
+                // 窗口比内区短 ⇒ 这一行没有内容，必须擦掉该槽位里环转进来的旧字形。
                 None => self.clear_row(slot),
             }
         }
@@ -518,10 +378,7 @@ impl GlyphGrid {
         }
     }
 
-    /// 把 `row` 指的那一行的字形写到 `slots` 的第 `slot` 行。
-    ///
-    /// `off` 是**该 `Line` 内**的视觉行偏移：首行被视窗上沿切开时非零，交给 `scroll`
-    /// 跳过它的上半截 —— 与整窗渲染的 `scroll((skip_rows, 0))` 是同一机制。
+    /// 把 `row` 指的那一行的字形写到 `slots` 的第 `slot` 行；`off` 是**该 `Line` 内**的视觉行偏移（首行被切时非零，交给 `scroll` 跳过上半截）。
     fn blit_row(&mut self, window: &Window, row: RowRef, slot: u16) {
         let Some(line) = window.lines.get(row.line as usize) else {
             return;
@@ -534,17 +391,13 @@ impl GlyphGrid {
             .render(Rect::new(0, slot, self.width, 1), &mut self.slots);
     }
 
-    /// 全量重建次数快照 —— 供跨模块（`draw.rs`）的「稳态零重建」断言读。
-    ///
-    /// 字段本身只在 `cfg(test)` 下存在，故本访问器也只在测试构建里有定义。
+    /// 全量重建次数快照 —— 供跨模块的「稳态零重建」断言读（只在测试构建里存在）。
     #[cfg(test)]
     pub(crate) fn rebuild_count_snapshot(&self) -> usize {
         self.rebuild_count
     }
 
-    /// 释放槽位面积但**保留容量**：无选区时不再占一屏字形（设计 §2.3 第 9 条）。
-    ///
-    /// `slots.resize(Rect::ZERO)` 只把面积置空，底层 `Vec` 容量留着，下次 `ensure` 不必重分配。
+    /// 释放槽位面积但**保留容量**：无选区时不再占一屏字形，下次 `ensure` 不必重分配。
     pub(crate) fn release(&mut self) {
         self.slots.resize(Rect::ZERO);
         self.cont.clear();
@@ -566,13 +419,7 @@ impl GlyphGrid {
         self.order.extend(0..height);
     }
 
-    /// 整窗渲染一块（[`extract`] 用）：`top_row` 起的 `height` 个视觉行一目渲进 `slots`。
-    ///
-    /// 与 [`Self::rebuild`] 的两点差异都是**有意的**：本函数直接交给 `Paragraph` 渲一整块
-    /// （提取是一次性动作，不必按行分槽）；也不动 `key`（提取不参与缓存判定）。
-    ///
-    /// `top_row` 必须 `<= layout.total_rows()`：`window()` 会把越界的顶行夹到最后一行，
-    /// 越界调用会渲染出**别的行**的字形。越界块由调用方跳过。
+    /// 整窗渲染一块（[`extract`] 用）：一次交给 `Paragraph` 渲一整块，也不动 `key`；`top_row` 必须 `<= layout.total_rows()`，否则会渲出**别的行**的字形。
     fn load_window(&mut self, layout: &TranscriptLayout, top_row: usize, height: u16) {
         self.layout_slots(layout.width(), height);
         if self.width == 0 || self.height == 0 {
@@ -589,15 +436,7 @@ impl GlyphGrid {
         self.rebuild_cont();
     }
 
-    /// 重建续格位图：某格是**宽字符**（终端宽度 > 1）⇒ 它右邻那一格是续格。
-    ///
-    /// 判据用 `Cell::cell_width()`（`ratatui::buffer::CellWidth`）—— 那正是
-    /// `Buffer::set_stringn` / `Paragraph::render` 排字时用的同一个函数（`unicode-width`
-    /// 外加半角浊点的补偿），故与实际渲染的占格严格一致，且不需要新引依赖。
-    /// 不能用 `symbol().chars().count()`：CJK / 全角 / emoji 都是「一个字符、两格」。
-    ///
-    /// 续格自身在 `Buffer` 里是空 `Cell`（`symbol()` = `" "`），与真正的空格无法区分 ——
-    /// 故位图必须由**左邻是宽字符**反推，不能靠读续格的符号。
+    /// 重建续格位图：判据用 `Cell::cell_width()`（正是 `Paragraph::render` 排字时用的同一个函数），不能用 `symbol().chars().count()`；续格自身在 `Buffer` 里是空格，故必须由**左邻是宽字符**反推。
     fn rebuild_cont(&mut self) {
         self.words_per_row = self.width.div_ceil(64) as usize;
         self.cont.clear();
@@ -618,45 +457,27 @@ impl GlyphGrid {
     }
 }
 
-// `begin` 的 `now` 目前不参与状态（贴边计时从第一次 `extend` 起算），保留参数是为了
-// 与 `extend` 对称、且事件层无需区分两者 —— 后续若加入「按住不动也算贴边」的语义，
-// 起点就在这里。
+// `begin` 的 `now` 目前不参与状态（贴边计时从第一次 `extend` 起算），保留参数只为与 `extend` 对称。
 
-// ---------------------------------------------------------------------------
 // 提取
-// ---------------------------------------------------------------------------
 
-/// OSC 52 载荷多数终端约 100 KB 封顶。超限**不复制**、不静默截断（ADR-0051「代价」）。
+/// OSC 52 载荷多数终端约 100 KB 封顶；超限**不复制**、不静默截断。
 const COPY_MAX_BYTES: usize = 256 * 1024;
 
 /// 提取分块行数：每块用 `layout.window(row, chunk)` 取行，渲进复用 `Buffer` 后读回。
 const EXTRACT_CHUNK_ROWS: usize = 64;
 
-/// 「200 拍自动滚动」的**选区增量**上限。
-///
-/// 实测（debug，2026-10）：增量落在测量噪声内（0 ~ 数 ms），对照组本身约 220 ms。
-/// 取 **20 ms** 是有意宽松的：它只为抓「选区成本随行数/会话增长」这类量级回归，
-/// 不是微基准 —— 微基准在 debug 构建 + 并行测试下不可靠。
+/// 「200 拍自动滚动」的**选区增量**上限（取 20 ms 是有意宽松的：只为抓量级回归，debug 构建下微基准不可靠）。
 #[cfg(test)]
 #[cfg(test)]
 const DRAG_TICK_BUDGET: Duration = Duration::from_millis(20);
 
-/// 「提取跨 200 行选区」的耗时上限。
-///
-/// 实测基线（`cargo test -p ys-tui-coding --lib -- --ignored perf_extract_200rows`，
-/// debug 构建，2026-10）：≈ **5.2 ms**，波动 ±0.3 ms。取 **12 ms** 留约 2.3 倍余量 ——
-/// 够宽以吸收 CI 机器的差异，又能在「提取退化成 O(n²)」这类真回归时变红。
-///
-/// 设计计划原先写的 1.5 ms 是按槽环旋转成本估的，漏算了 `Paragraph` 的折行 ——
-/// 提取必须重新折行（`layout.window()` 给的是未折行的逻辑行）。
+/// 「提取跨 200 行选区」的耗时上限（基线 ≈5.2 ms，取 12 ms 只抓「退化成 O(n²)」这类真回归）。
 #[cfg(test)]
 #[cfg(test)]
 const EXTRACT_BUDGET: Duration = Duration::from_millis(12);
 
-/// 一次提取的结局。
-///
-/// 消费方是 `events.rs` 的松手分支：`Copied` 写进 `app.pending_clipboard`，`Empty` 与
-/// `TooLarge` 都不动剪贴板（后者在 transcript 回一行提示）。
+/// 一次提取的结局；`Empty` 与 `TooLarge` 都不动剪贴板（后者在 transcript 回一行提示）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExtractOutcome {
     /// 要写进 `app.pending_clipboard` 的文本。
@@ -667,17 +488,7 @@ pub(crate) enum ExtractOutcome {
     TooLarge(usize),
 }
 
-/// 把 `anchor..=cursor` 两个端点之间的屏幕内容读成文本。
-///
-/// **只吃 `&TranscriptLayout` + 两个坐标**，不碰 `App`：既好测，也避开「`&mut app.selection`
-/// 与 `&app` 同时借用」。
-///
-/// 两端点**无方向**（行号小的那端定首行区间，另一端定末行）：反向拖选与正向拖选逐字节相同。
-///
-/// 字形**重新渲一遍**再读，不复用 [`GlyphGrid`] 的视窗缓存 —— 选区可以超出一屏（拖到边缘
-/// 自动滚动选中的就是这种），而缓存只有一屏。
-///
-/// 消费方是 `events.rs` 的松手分支。
+/// 把 `anchor..=cursor` 两个端点之间的屏幕内容读成文本：只吃 `&TranscriptLayout` + 两个坐标（不碰 `App`），两端点**无方向**，且字形**重新渲一遍**（选区可超出一屏，缓存只有一屏）。
 pub(crate) fn extract(
     layout: &TranscriptLayout,
     anchor: (usize, u16),
@@ -698,8 +509,7 @@ pub(crate) fn extract(
         (cursor, anchor)
     };
     let row_lo = first.0;
-    // 拖到视窗底部时行号会越过内容尾（内区高度大于剩余行数）—— 那些行**不存在**，
-    // 不产出任何字符（连换行也没有），否则复制会带出一大片空行。
+    // 拖到视窗底部时行号会越过内容尾 —— 那些行**不存在**，不产出任何字符（连换行也没有）。
     let row_hi = last.0.min(total_rows - 1);
     if row_lo > row_hi {
         return ExtractOutcome::Empty;
@@ -718,8 +528,7 @@ pub(crate) fn extract(
     let mut grid = GlyphGrid::default();
     let mut block_row = row_lo;
     while block_row <= row_hi {
-        // 分块只为**限制单次 `Buffer` 的分配面积**（一屏以外的选区可能有上万行）。
-        // `Paragraph` 的折行成本按实际渲染行数计，故分块不增加总成本，只把峰值内存压住。
+        // 分块只为**限制单次 `Buffer` 的分配面积**，而 `Paragraph` 的折行成本按实际渲染行数计 ⇒ 分块不增加总成本。
         let chunk_len = (row_hi - block_row + 1).min(EXTRACT_CHUNK_ROWS);
         grid.load_window(layout, block_row, chunk_len as u16);
         for y in 0..chunk_len as u16 {
@@ -738,8 +547,7 @@ pub(crate) fn extract(
                 out.push('\n');
             }
             started = true;
-            // **按内容裁剪**：矩形选区跨出内容边界时，把那一段空白当成内容就会复制出
-            // 大片空格；`trim_end` 只救行尾，救不了「选区跨到短行」与「中间的空行」。
+            // **按内容裁剪**：矩形选区跨出内容边界时，把那一段空白当成内容就会复制出大片空格。
             if let Some(line) = row_slice(&grid, y, xa, xb, width) {
                 out.push_str(&line);
             }
@@ -749,19 +557,14 @@ pub(crate) fn extract(
         }
         block_row += chunk_len;
     }
-    // 选区与内容**全无交集**（拖在块间空白里）⇒ 没有可复制的东西。返回空串会让调用方
-    // 把空载荷写进剪贴板，等于**清空**用户的剪贴板 —— 与「按下未拖动不复制」是同一类
-    // 防误触，故同样归到 [`ExtractOutcome::Empty`]。
+    // 选区与内容**全无交集**⇒ 归到 [`ExtractOutcome::Empty`]：返回空串会让调用方把空载荷写进剪贴板，等于**清空**用户的剪贴板。
     if out.trim_matches('\n').is_empty() {
         return ExtractOutcome::Empty;
     }
     ExtractOutcome::Copied(out)
 }
 
-/// 读回第 `y` 行的 `[xa..=xb]`：把选区区间与该行**实际内容区间**求交后再逐格读。
-///
-/// `None` = 交集为空（该行在选区里但没有内容）—— 调用方仍保留它的换行，否则前后两段
-/// 会被拼成一行。
+/// 读回第 `y` 行的 `[xa..=xb]`：把选区区间与该行**实际内容区间**求交后再逐格读；`None` = 交集为空（调用方仍保留换行）。
 fn row_slice(grid: &GlyphGrid, y: u16, xa: u16, xb: u16, width: u16) -> Option<String> {
     let (first, last) = content_range(grid, y, width)?;
     let lo = xa.max(first);
@@ -769,16 +572,13 @@ fn row_slice(grid: &GlyphGrid, y: u16, xa: u16, xb: u16, width: u16) -> Option<S
     if lo > hi {
         return None;
     }
-    // 端点落在宽字符的续格上 ⇒ 收拢到该字符的首格。从续格起读会**丢掉那个字**
-    // （续格在 `Buffer` 里就是一个空格），「逐字等于源文本」随之不成立。
+    // 端点落在宽字符的续格上 ⇒ 收拢到首格：从续格起读会**丢掉那个字**（续格在 `Buffer` 里就是空格）。
     let lo = grid.head_col(y, lo);
     let hi = grid.head_col(y, hi);
     Some(read_back(grid, y, lo, hi))
 }
 
-/// 第 `y` 行的**实际内容区间** `[首个非空白格, 末个非空白格]`；整行空白 ⇒ `None`。
-///
-/// 空白判据是 `" "`：`Buffer` 里未写过的格与宽字符的续格都是这个符号。
+/// 第 `y` 行的**实际内容区间** `[首个非空白格, 末个非空白格]`；整行空白 ⇒ `None`（空白判据是 `" "`）。
 fn content_range(grid: &GlyphGrid, y: u16, width: u16) -> Option<(u16, u16)> {
     let mut first = None;
     let mut last = 0u16;
@@ -791,14 +591,7 @@ fn content_range(grid: &GlyphGrid, y: u16, width: u16) -> Option<(u16, u16)> {
     first.map(|first| (first, last))
 }
 
-/// 读回单行的 `[xa..=xb]`，续格按 `skip = max(skip, cell_width) - 1` 跳过，行尾去空格。
-///
-/// 这条规则与 ratatui 写屏时的 diff-writer 同形（`ratatui-core-0.1.2/src/buffer/buffer.rs:589-598`）：
-/// 宽字符只写首格，它**右侧那一格保持空白**。故读回时必须把续格一并吃掉，否则每个 CJK
-/// 字后面会多出一个空格。
-///
-/// `cell_width` 由 [`GlyphGrid::is_cont`] 判定 —— 下一格是续格 ⇒ 本格宽 2。**不看**
-/// `Cell::skip`（0.30 已废弃且恒 `false`），也不看 `symbol().is_empty()`（续格是空格，不是空串）。
+/// 读回单行的 `[xa..=xb]`：续格按 `skip = max(skip, cell_width) - 1` 跳过（宽字符只写首格、右侧留空），行尾去空格，否则每个 CJK 字后多一个空格。
 fn read_back(grid: &GlyphGrid, y: u16, xa: u16, xb: u16) -> String {
     let mut out = String::new();
     if xa > xb {
@@ -820,20 +613,9 @@ fn read_back(grid: &GlyphGrid, y: u16, xa: u16, xb: u16) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 高亮覆盖层
-// ---------------------------------------------------------------------------
 
-/// 选区高亮：把每格**样式**改成反显，**不动 symbol**。
-///
-/// 三个约束都是承重的：
-/// - **不 clobber symbol** —— 宽字符不能被拆成两半；
-/// - **不用 `Clear`** —— `Clear` 会清 symbol，正是要避免的；
-/// - **只写样式** —— `Buffer::diff_iter` 只下发真变了的格，加高亮不增加 diff 量。
-///
-/// 用 `REVERSED` 而不猜主题：对已着色的错误行 / 代码块同样可见，且不引依赖。
-///
-/// 矩形先与 `area` 求交再遍历 —— `rects` 可能含超出内区的成分。
+/// 选区高亮：把每格**样式**改成反显 —— **不动 symbol**（宽字符不能被拆成两半）、**不用 `Clear`**（它会清 symbol）、**只写样式**（`diff_iter` 只下发真变了的格）；用 `REVERSED` 而不猜主题。
 pub(crate) struct Highlight<'a> {
     pub(crate) rects: &'a [Rect],
 }
@@ -842,9 +624,7 @@ impl Widget for Highlight<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let style = Style::default().add_modifier(Modifier::REVERSED);
         for r in self.rects {
-            // `rects` 是**内区相对**坐标（与 `Selection::bounds` 的 `x` 同源），
-            // 而本 widget 画在 `area` 上（通常是 Chat 内区）：必须把相对坐标平移成
-            // 屏幕绝对坐标，否则内区不在原点时高亮会整体跳动一个偏移。
+            // `rects` 是**内区相对**坐标，而本 widget 画在 `area` 上 ⇒ 必须平移成屏幕绝对坐标。
             let abs = Rect::new(
                 r.x.saturating_add(area.x),
                 r.y.saturating_add(area.y),
@@ -864,33 +644,17 @@ impl Widget for Highlight<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 自动滚动
-// ---------------------------------------------------------------------------
 
 /// 自动滚动单拍的最大步长（视觉行）。
 const MAX_STEP: usize = 8;
 
-/// 按住越久滚得越快：`1` 行/拍起步，每多 40 ms 加一行，封顶 [`MAX_STEP`]。
-///
-/// 起步就得是 `1`（`held < 40 ms` 时不能是 `0`，否则刚贴边的那几拍完全不动，手感像卡死）。
+/// 按住越久滚得越快：`1` 行/拍起步，每多 40 ms 加一行，封顶 [`MAX_STEP`]；起步不能是 `0`（否则刚贴边的几拍完全不动，手感像卡死）。
 fn drag_step(held: Duration) -> usize {
     (1 + held.as_millis() as usize / 40).clamp(1, MAX_STEP)
 }
 
-/// 拖到边缘时推进自动滚动，并把 `cursor_row` 跟到新边缘。
-///
-/// **六步顺序不可换**（设计 §5.5 / review.md R6），每一步都有具体后果：
-///
-/// 1. 未拖 / 未贴边 ⇒ 什么都不做；
-/// 2. **先**置 `follow = false` —— `compute_max_scroll` 会同步布局，而 `follow == true` 时
-///    它强制 `scroll_offset = 0`，锚点会与实际画面脱节；
-/// 3. 内容不足一屏（`max == 0`）⇒ 无可滚，直接返回（也不能让 `scroll()` 把 `follow` 置回）；
-/// 4. 复用 [`crate::events::scroll`] 的夹取逻辑（`delta > 0` = 向上，与 `edge > 0` 同向）；
-/// 5. **再**置一次 `follow = false` —— 第 4 步在滚回底（`next == 0`）时会把它设真；
-/// 6. `cursor_row` 推到新边缘行（`anchor_row` **不动** —— 锚点是按下点，不因滚动而变）。
-///
-/// **不得**调 [`Selection::clear`]：自动滚动 ≠ 用户主动滚动，混了就会「拖到边缘自我取消」。
+/// 拖到边缘时推进自动滚动并把 `cursor_row` 跟到新边缘行：**顺序不可换**（先、后都要置 `follow = false`，否则 `scroll_offset` 被强制为 0），`anchor_row` 不动，且**不得**调 [`Selection::clear`]（否则「拖到边缘自我取消」）。
 pub(crate) fn drag_tick(app: &mut App, width: u16, height: u16, now: Instant) {
     if !app.selection.is_dragging() || app.selection.edge() == 0 {
         return;
@@ -903,13 +667,10 @@ pub(crate) fn drag_tick(app: &mut App, width: u16, height: u16, now: Instant) {
     let step = drag_step(app.selection.edge_held(now));
     let delta = app.selection.edge() as isize * step as isize;
     crate::events::scroll_with_max(app, max, delta);
-    // 第 4 步滚回 `next == 0` 时 `scroll()` 会把 `follow` 置真 —— 必须压回，
-    // 否则下一帧 `sync_scroll_state` 会强制 `scroll_offset = 0`。
+    // 第 4 步滚回 `next == 0` 时 `scroll()` 会把 `follow` 置真 —— 必须压回。
     app.follow = false;
     debug_assert!(!app.follow, "自动滚动期间必须脱离底部跟随");
-    // `top_row` 用算术求，**不再调 `sync_scroll_state`**：那是一次 O(条目数) 的全量
-    // 布局同步，而 `scroll()` 刚做过一次。拖动期间内容不变 ⇒ `max` 不变，
-    // 而 `top_row = max - scroll_offset` 是 `sync_scroll_state` 的同一个式子。
+    // `top_row` 用算术求，**不再调 `sync_scroll_state`**（拖动期间内容不变 ⇒ `max` 不变）。
     let top_row = max.saturating_sub(app.scroll_offset);
     let inner_h = crate::draw::chat_viewport(app, width, height).1;
     // 先取值再赋值：RHS 借 `app.selection`，LHS 写 `app.selection`。
@@ -922,10 +683,7 @@ mod tests {
     use super::*;
     use crate::transcript::TranscriptLine;
 
-    /// 显式时钟基准：所有用例只用 `t0() + 偏移` 造 `Instant`，不读真实时钟。
-    ///
-    /// 基准必须是**进程内唯一且只取一次**的：每次调用都 `Instant::now()` 会让两次
-    /// `at(100)` 相差数微秒，`edge_held` 的精确 `Duration` 断言随之失败。
+    /// 显式时钟基准：所有用例只用 `t0() + 偏移` 造 `Instant`；基准必须**只取一次**（否则 `edge_held` 的精确 `Duration` 断言会失败）。
     fn t0() -> Instant {
         static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         *BASE.get_or_init(Instant::now)
@@ -1058,15 +816,9 @@ mod tests {
         assert_eq!(s.edge_held(at(300)), Duration::ZERO);
     }
 
-    // -----------------------------------------------------------------------
-    // T5 / T6：字形缓存与提取（A1，整窗重渲）
-    // -----------------------------------------------------------------------
+    // T5 / T6：字形缓存与提取（整窗重渲）
 
-    /// 用真实的 `TranscriptLayout` 行号空间造样本（**不**直接摆字串）——
-    /// 提取读的是「`Paragraph` 渲出来的字形」，只有经过 `sync` 才有那份产物。
-    ///
-    /// 引言传空（`&[]`）：本文件的用例只看 transcript 的字形，不需要开场块 ——
-    /// 它只占 0 行，行号空间与「无引言」完全一致。
+    /// 用真实的 `TranscriptLayout` 行号空间造样本（提取读的是 `Paragraph` 渲出来的字形）；引言传空（只占 0 行）。
     fn layout_of(lines: Vec<TranscriptLine>, width: u16) -> TranscriptLayout {
         let mut cache = crate::cache::RenderCache::default();
         let mut layout = TranscriptLayout::default();
@@ -1099,10 +851,7 @@ mod tests {
         }
     }
 
-    /// **V4 续格无损**：整行作为选区 ⇒ 读回文本逐字等于源文本。
-    ///
-    /// 宽字符的第二格在 `Buffer` 里是一个空格，若读回时不按续格跳过，每个 CJK 字后面
-    /// 都会多出一个空格 —— 高亮看起来完全正常，只有这条用例能发现。
+    /// **V4 续格无损**：整行作为选区 ⇒ 读回文本逐字等于源文本（不按续格跳过则每个 CJK 字后都多一个空格）。
     #[test]
     fn v4_wide_chars_round_trip_without_extra_spaces() {
         let sources = [
@@ -1128,8 +877,7 @@ mod tests {
         for (row, source) in sources.iter().enumerate() {
             let whole = copied(extract(&layout, (row, 0), (row, width - 1)));
             assert_eq!(&whole, source, "第 {row} 行：续格读回必须无损");
-            // 逐字对照：`assert_eq!` 已能报差异，这里额外钉住「字符序列本身相同」
-            // （两者不同 ⇒ 差异不在空白上，而在字形丢失）。
+            // 逐字对照：`assert_eq!` 已能报差异，这里额外钉住「字符序列本身相同」。
             assert_eq!(
                 whole.chars().collect::<Vec<_>>(),
                 source.chars().collect::<Vec<_>>(),
@@ -1251,10 +999,7 @@ mod tests {
         assert_eq!(extract(&fresh, (5, 0), (9, 2)), ExtractOutcome::Empty);
     }
 
-    /// **界面等价（V2 的雏形）**：`GlyphGrid` 的字形 / 续格位图与「整窗渲一次」逐格相同。
-    ///
-    /// 这是槽环的成立前提（模块头契约 3）：只重建换进来的那几行，结果必须与整窗重渲后
-    /// 上移 k 行逐格相同。`rebuild` 走的是**逐行**渲染，故本用例同时守住两条路径不漂移。
+    /// **界面等价**：`GlyphGrid` 的字形 / 续格位图与「整窗渲一次」逐格相同 —— 这是槽环的成立前提（`rebuild` 走逐行渲染，故本用例同时守住两条路径不漂移）。
     #[test]
     fn glyph_grid_matches_whole_window_render() {
         let width = 18u16;
@@ -1322,9 +1067,7 @@ mod tests {
         assert!(!empty.is_cont(0, 0));
     }
 
-    // -----------------------------------------------------------------------
-    // T7 / T8：槽环（A2）
-    // -----------------------------------------------------------------------
+    // T7 / T8：槽环
 
     /// 四类样本：短行 / 折行 / CJK / 空行 —— 覆盖 `Paragraph` 折行与续格的两条路径。
     fn ring_lines() -> Vec<TranscriptLine> {
@@ -1354,11 +1097,7 @@ mod tests {
         }
     }
 
-    /// **行尾不产出空格**（`trim_end` 的守卫）。
-    ///
-    /// `content_range` 已把区间收窄到末个非空白格，故正常路径不会产出尾部空格；
-    /// 本用例直接调 `read_back` 传一个**故意超出内容**的右端点，钉住「即使如此也不带
-    /// 尾部空白」这条输出契约（变异：删掉 `trim_end_matches` ⇒ 本用例红）。
+    /// **行尾不产出空格**：`content_range` 已收窄区间，本用例故意传超出的右端点钉住输出契约。
     #[test]
     fn read_back_never_leaves_trailing_spaces() {
         let width = 20u16;
@@ -1371,10 +1110,7 @@ mod tests {
         assert!(out.contains("abc"), "内容应完整读回：{out:?}");
     }
 
-    /// **V3 `shift(k)` == 全量重建**（槽环正确性守卫，等价于 ADR-0045 的 N4）。
-    ///
-    /// `k` 逐个取值（含负向）与「直接在新 `top_row` 上重建」逐格对帐（**含 `cont` 位图**）。
-    /// 方向写反就是「拖到边缘内容反向」，只有这条用例能发现。
+    /// **V3 `shift(k)` == 全量重建**（槽环正确性守卫）：`k` 逐个取值（含负向）逐格对帐（含 `cont` 位图），方向写反只有这条能发现。
     #[test]
     fn v3_shift_matches_full_rebuild() {
         let width = 24u16;
@@ -1412,10 +1148,7 @@ mod tests {
         assert!(tested >= 5, "应实际测到多个方向与幅度（实际 {tested}）");
     }
 
-    /// **V3 的尾部边界**：从满屏窗口滚到尾段（窗口比内区短）与反向滚回来，都要逐格一致。
-    ///
-    /// `v3_shift_matches_full_rebuild` 只从**中段**出发（两头都满屏），测不到
-    /// 「`rows.len() < height`」这条分支 —— 那里换进来的行有一部分是空的。
+    /// **V3 的尾部边界**：从满屏窗口滚到尾段（`rows.len() < height`）与反向滚回来都要逐格一致。
     #[test]
     fn v3_shift_matches_rebuild_at_both_ends() {
         let width = 20u16;
@@ -1452,13 +1185,7 @@ mod tests {
         }
     }
 
-    /// **滚到内容尾部时 `shift` 必须擦掉环转进来的旧字形**。
-    ///
-    /// 窗口比内区短（`rows.len() < height`）时，换进来的行里有一部分**不存在内容**
-    /// （`rows` 里没有对应项）：若只是「有就渲、没有就跳过」，那些槽位会保留环转进来的
-    /// 别的行 —— 表现是「内容尾之后露出上面几行的字」。
-    ///
-    /// 变异：把 `shift` 里 `None => self.clear_row(slot)` 改回跳过 ⇒ 本用例红。
+    /// **滚到内容尾部时 `shift` 必须擦掉环转进来的旧字形**：否则内容尾之后会露出上面几行的字。
     #[test]
     fn shift_clears_rows_past_the_end_of_content() {
         let width = 24u16;
@@ -1509,9 +1236,7 @@ mod tests {
         assert_eq!(grid.rebuild_count, after_first, "键全等 ⇒ 零动作");
     }
 
-    /// **缓存键必须含 `inner` 的宽与高**（变异注入 #1 的锚点）。
-    ///
-    /// 漏掉 `width` ⇒ resize 后仍用旧字形（折行宽度变了，字形却还是旧列宽的）。
+    /// **缓存键必须含 `inner` 的宽与高**：漏掉 `width` ⇒ resize 后仍用旧列宽的字形。
     #[test]
     fn inner_geometry_change_forces_rebuild() {
         let width = 24u16;
@@ -1562,9 +1287,7 @@ mod tests {
         assert!(grid.slots.area().width > 0, "release 后可重建");
     }
 
-    // -----------------------------------------------------------------------
-    // T9 / T10：高亮与矩形（A2）
-    // -----------------------------------------------------------------------
+    // T9 / T10：高亮与矩形
 
     /// 造一份 `width × height` 的缓冲区，交 `Highlight` 上样式。
     fn render_highlight(rects: &[Rect], width: u16, height: u16) -> Buffer {
@@ -1622,10 +1345,7 @@ mod tests {
         );
     }
 
-    /// **`rects` 是内区相对坐标**：渲在偏移的内区上时，必须平移成绝对坐标。
-    ///
-    /// 漏了平移 ⇒ 高亮整体跳一个偏移（`inner.y == 1` 时看不出，因为只差一行；
-    /// 故这里直接违背一个明显偏移的内区）。
+    /// **`rects` 是内区相对坐标**：渲在偏移的内区上时必须平移成绝对坐标。
     #[test]
     fn highlight_translates_relative_rects_by_area_origin() {
         let area = Rect::new(3, 4, 10, 5);
@@ -1645,11 +1365,7 @@ mod tests {
         }
     }
 
-    /// **宽字符边界（右端）**：选区右端落在 CJK 续格上 ⇒ 矩形右边界是首格 + 1（整字宽）。
-    ///
-    /// User 行带 `"> "` 前缀 ⇒ 内容从列 2 起：「中」占 2-3、续格在 3。
-    ///
-    /// 变异：`wide_aware_right` 改成直接返回 `x` ⇒ 右端停在续格上，矩形宽变 1 ⇒ 本用例红。
+    /// **宽字符边界（右端）**：选区右端落在 CJK 续格上 ⇒ 矩形右边界是首格 + 1（整字宽）；`x` 直接返回会把矩形宽变 1。
     #[test]
     fn rects_widen_wide_char_right_edge() {
         let width = 20u16;
@@ -1668,10 +1384,7 @@ mod tests {
         );
     }
 
-    /// **跨行选区的三块形态**：首行 `[x_lo..行尾]`、中间行满宽、末行 `[0..=x_hi]`。
-    ///
-    /// 三个矩形都必须是**内区相对**坐标（`y` 相对 `top_row`），且中间行是连续一整块 ——
-    /// 逐行各推一个会退化成「每行一个矩形」，在高亮与差集上都更贵。
+    /// **跨行选区的三块形态**：首行 `[x_lo..行尾]`、中间行满宽、末行 `[0..=x_hi]`；中间行必须是连续一整块（逐行各推一个会退化成每行一个矩形）。
     #[test]
     fn rects_multi_line_shape() {
         let width = 16u16;
@@ -1700,12 +1413,7 @@ mod tests {
         assert_eq!(rects[2].width, 4, "末行宽度 = x_hi + 1");
     }
 
-    /// **宽字符边界（左端）**：选区左端落在 CJK 续格上 ⇒ 矩形左边界是**首格**。
-    ///
-    /// 只测右端会漏掉这一半：左端不收拢时高亮从续格开始，`中` 的左半格露在选区外
-    /// —— 视觉上是「选中的字少了一半」，而右端的断言依然全绿。
-    ///
-    /// 变异：`rects` 里左端的 `grid.head_col(y, x_lo)` 改成直接用 `x_lo` ⇒ 本用例红。
+    /// **宽字符边界（左端）**：选区左端落在续格上 ⇒ 矩形左边界是**首格**（否则 `中` 的左半格露在选区外）。
     #[test]
     fn rects_collapse_wide_char_left_edge_to_head() {
         let width = 20u16;
@@ -1761,9 +1469,7 @@ mod tests {
         assert_eq!(sel.edge_row(4, 6), 9, "下沿 ⇒ top_row + inner_h - 1");
     }
 
-    // -----------------------------------------------------------------------
-    // T11 / T12：自动滚动（A2）
-    // -----------------------------------------------------------------------
+    // T11 / T12：自动滚动
 
     /// 造一个装得下 200+ 视觉行的 `App`（每行都折行，凑够行数）。
     fn app_with_many_rows() -> App {
@@ -1785,11 +1491,7 @@ mod tests {
         assert_eq!(drag_step(Duration::from_secs(10)), 8, "封顶 MAX_STEP");
     }
 
-    /// **V8 自动滚动全程 `follow == false`**（变异注入 #7 的锚点）。
-    ///
-    /// `scroll()` 在滚回底（`next == 0`）时会把 `follow` 置真，若 `drag_tick` 不压回，
-    /// 下一帧 `sync_scroll_state` 会强制 `scroll_offset = 0`，`anchor_row` 与实际画面脱节。
-    /// 故刻意从**远离底部**出发、向下沿贴边，一直滚到 `scroll_offset == 0`（回底那一刻）。
+    /// **V8 自动滚动全程 `follow == false`**：`scroll()` 滚回底时会把 `follow` 置真，故刻意从远底出发一直滚到 `scroll_offset == 0`。
     #[test]
     fn v8_drag_tick_never_restores_follow() {
         let (w, h) = (40u16, 12u16);
@@ -1837,10 +1539,7 @@ mod tests {
         );
     }
 
-    /// 方向：`edge = 1`（上沿，看更早的内容）⇒ `scroll_offset` 递增；
-    /// `edge = -1`（下沿，看更新的内容）⇒ 递减。
-    ///
-    /// `scroll_offset` 是「距底部的视觉行数」，故与 `top_row` 反向。
+    /// 方向：`edge = 1`（上沿）⇒ `scroll_offset` 递增，`edge = -1` ⇒ 递减（`scroll_offset` 是距底行数，与 `top_row` 反向）。
     #[test]
     fn drag_tick_direction_follows_edge_sign() {
         let (w, h) = (40u16, 12u16);
@@ -1882,10 +1581,7 @@ mod tests {
         );
     }
 
-    /// 多拍**单调**：`edge = -1` ⇒ `scroll_offset` 逐拍不增（且真的在推进）；
-    /// `edge = 1` ⇒ 逐拍不减。`cursor_row` 每拍都跟到新的边缘行。
-    ///
-    /// 单拍用例只看了一次差值，抓不到「第一拍对、第二拍被夹回」这类回归。
+    /// 多拍**单调**：`edge = -1` 逐拍不增、`edge = 1` 逐拍不减，且 `cursor_row` 每拍跟到新边缘（单拍用例抓不到「第二拍被夹回」）。
     #[test]
     fn drag_tick_multi_tick_is_monotonic_and_moves_cursor() {
         let (w, h) = (40u16, 12u16);
@@ -1961,9 +1657,7 @@ mod tests {
         assert!(!app.follow, "即使无可滚也要置 false（防 sync 归零）");
     }
 
-    // -----------------------------------------------------------------------
     // T21：性能基准（`#[ignore]`，只测量内容，不做内容判定）
-    // -----------------------------------------------------------------------
 
     /// 造 500 个视觉行左右的 transcript。
     fn perf_app() -> App {
@@ -1976,10 +1670,7 @@ mod tests {
         app
     }
 
-    /// **稳态帧**：渲 100 次同一选区，取 p99 与重建次数。
-    ///
-    /// 门槛（设计计划的临时值）：p99 ≤ 基线 + 10 µs（基线在首个测量里打印）；
-    /// 且 `rebuild_count == 1`（无流式输出时「每次拖选 1 次」）。
+    /// **稳态帧**：渲 100 次同一选区，取 p99 与重建次数；门槛 p99 ≤ 基线 + 10 µs 且 `rebuild_count == 1`。
     #[test]
     #[ignore = "性能基准：cargo test -p ys-tui-coding --lib -- --ignored perf_ --nocapture"]
     fn perf_drag_steady() {
@@ -2012,15 +1703,7 @@ mod tests {
         );
     }
 
-    /// **200 行自动滚动**：`drag_tick` 的**选区自身**开销。
-    ///
-    /// 设计计划的 5 ms 是按「槽环 8–12 µs/步 × 200」估的，**只算选区增量**。而 `drag_tick`
-    /// 每拍还必然做两件与选区无关的既有工作：`compute_max_scroll`（全量 `layout.sync`）
-    /// 与 `chat_viewport`（输入框软折行）。二者合计约 1 ms/拍，远大于选区成本，
-    /// 故本基准用**同频次对照**把它们减掉，只断言选区增量的上限。
-    ///
-    /// 结论：选区增量应为 **0**（槽环搬 cell 的成本低于测量噪声），这正是设计
-    /// §2.5「单步成本与 `inner_h`、会话长度、已滚行数均无关」要的结果。
+    /// **200 行自动滚动**：`drag_tick` 的**选区自身**开销（用同频次对照减掉与选区无关的 `compute_max_scroll` / `chat_viewport`，只断言选区增量）。
     #[test]
     #[ignore = "性能基准：cargo test -p ys-tui-coding --lib -- --ignored perf_ --nocapture"]
     fn perf_drag_scroll200() {
@@ -2064,14 +1747,7 @@ mod tests {
         );
     }
 
-    /// **提取跨 200 行的选区**。
-    ///
-    /// 设计计划给的临时阈值是 1.5 ms —— 那是按「槽环旋转成本」估的量级，**没有算**
-    /// `Paragraph::render` 的折行开销（提取必须重新折行：`layout.window()` 给的是
-    /// 未折行的逻辑行）。实测 debug 构建 ≈ 5.2 ms、release ≈ 见下方实测值。
-    ///
-    /// 阈值按**实际基线留 2 倍余量**定，而不是照抄估算值 —— 一个永远红的基准等于没有基准。
-    /// 收紧后的值与测量日期见常量 [`EXTRACT_BUDGET`]。
+    /// **提取跨 200 行的选区**；阈值按**实际基线（≈5.2 ms）留 2 倍余量**定，而非按估算值（提取必须重新折行，估算漏算了它）。
     #[test]
     #[ignore = "性能基准：cargo test -p ys-tui-coding --lib -- --ignored perf_ --nocapture"]
     fn perf_extract_200rows() {

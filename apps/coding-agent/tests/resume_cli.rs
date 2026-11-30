@@ -1,35 +1,4 @@
-//! **`--resume <id>` 子进程端到端**：恢复既有会话、续写同一文件、退出提示的 id。
-//!
-//! 钉住设计 `docs/arch/runtime-resume/design.md` 的 D3/§9（`--resume` 加载既有历史）
-//! 与 §5 的 I3（会话路径快照必须指向目标会话）。本文件覆盖执行计划的 T13：
-//!
-//! - **N5**：退出时 stderr 的 `session: <id>` 与**目标**会话文件 stem 一致；
-//! - **N12**：`--resume` 启动期把既有历史带进本轮对话（见下「关于 TUI 回放」）。
-//!
-//! # 关于 TUI 回放（N12 的取舍）
-//!
-//! 设计 D3 修的是「`--resume` 启动后屏上恒空」—— 正解是启动期发
-//! `Outbound::SessionResumed` 让 UI 回放。但**捕获 TUI 屏幕需要 pty**，而本仓
-//! **不引入新依赖**（无 `libc` / `nix`），crossterm 在无 tty 的子进程里起不了屏。
-//! 故 N12 在子进程侧验证其**可离线观测的等价事实**：恢复的历史确实被加载进会话，
-//! 并随本轮请求发给模型（`body_contains` 断言）。启动期出站**顺序**（`SessionResumed`
-//! 排在 `startup_hint` 之前，I10）由 `src/main.rs` 的
-//! `startup_outbound_sequence_puts_replay_before_hint` 进程内单测钉住。
-//! 这样不写不稳定的 pty 测试，也不为凑覆盖率放松断言。
-//!
-//! # 关于 `session: <id>`（ADR-0067）
-//!
-//! 退出提示行**只在面向人的终端里打**（`stdout` 是 TTY）。本文件的子进程用管道捕获
-//! 输出，故 stderr **永远不含** `session:` —— 这不是缺陷，是契约。I3 的等价断言改为
-//! 直接看落盘事实：会话文件只有一个、且就是目标 id、新消息 append 进去了。
-//! `session_exit_line` 自身的 TTY 门控由 `src/main.rs` 的
-//! `exit_line_is_silent_when_stderr_is_not_human_facing` 钉住。
-//!
-//! # 子进程 env 隔离
-//!
-//! 全部经 `Command` 的 **per-child** `.env()` / `.env_remove()` / `.current_dir()` 注入，
-//! **绝不改父进程 env**。`HOME` 指向空临时目录；`PATH` 指向空目录（钉住 toolset 降级
-//! 提示为常量）；`YUSHAN_SESSIONS_DIR` 指向临时会话目录。模型侧凭证指向回环 SSE mock。
+//! `--resume <id>` 子进程端到端：续写目标会话文件、退出提示 id。TUI 回放（N12）在子进程侧只能验证可离线观测的等价事实 —— 启动期出站顺序由 `src/main.rs` 的进程内单测钉住。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -144,8 +113,7 @@ fn streams(out: &Output) -> (String, String) {
     )
 }
 
-/// 落一个**可恢复的**会话文件：首行 meta + 一条历史 user 消息（形状见
-/// `crates/ys-session/src/meta.rs` 与 `ys-core` 的 `Message`）。
+/// 落一个可恢复的会话文件：首行 meta + 一条历史 user 消息（形状见 `crates/ys-session/src/meta.rs`）。
 fn write_resumable_session(dir: &Path, id: &str, title: &str, historical: &str) -> PathBuf {
     let meta = serde_json::json!({
         "type": "meta",
@@ -159,8 +127,7 @@ fn write_resumable_session(dir: &Path, id: &str, title: &str, historical: &str) 
         "turns": 0,
         "created_at": 0,
     });
-    // `Role` / `ContentBlock` 是 serde **外部标签**：role 是变体名 `"User"`，
-    // 文本块是 `{"Text":{"text":…}}`（不是 `{"type":"text",…}`）。
+    // `Role` / `ContentBlock` 是 serde 外部标签：role 是变体名 `"User"`，文本块是 `{"Text":{"text":…}}`。
     let message = serde_json::json!({
         "role": "User",
         "content": [{ "Text": { "text": historical } }],
@@ -182,9 +149,7 @@ fn jsonl_count(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-// ---------------------------------------------------------------------------
 // 回环 SSE mock：跑通成功回合（`persist_single_turn` 才会执行）
-// ---------------------------------------------------------------------------
 
 /// 一段最简成功 SSE（照搬 `session_cli.rs` / `truncation_guard.rs` 已验证的帧形状）。
 fn success_sse() -> String {
@@ -318,23 +283,14 @@ fn serve_sse_once(
     stream.flush()
 }
 
-/// 捕获到的请求里是否有任意一条的 body 含 `needle`（历史文本会被 JSON 原样内嵌，
-/// 不做转义 —— `serde_json` 默认输出 UTF-8）。
+/// 捕获到的请求里是否有任意一条的 body 含 `needle`（`serde_json` 默认输出 UTF-8，历史文本原样内嵌）。
 fn body_contains(requests: &[String], needle: &str) -> bool {
     requests.iter().any(|request| request.contains(needle))
 }
 
-// ---------------------------------------------------------------------------
 // T13 e2e —— N5 / N12
-// ---------------------------------------------------------------------------
 
-/// **T13 —— `--resume <id>` 续写目标会话 + 回放既有历史 + 退出提示 id**。
-///
-/// 变异的靶子：
-/// - M1 把 `-p` 的 `session_exit_line` 改成写 stdout ⇒ stdout 混入人读文本（本用例
-///   断言 stdout 恰为模型文本）；
-/// - M2 让 `--resume` 落回**默认新会话**（忽略 `resume_path`）⇒ 新消息写进**新文件**、
-///   原目标文件不含 `NEW-TASK`，且 `jsonl_count == 2` ⇒ 多条断言变红。
+/// T13：`--resume <id>` 续写目标会话、回放既有历史、退出提示只在 TTY 打；非 TTY 下改钉落盘事实。
 #[test]
 fn resume_continues_target_session_and_replays_history() {
     let server = SseMockServer::start();
@@ -368,8 +324,7 @@ fn resume_continues_target_session_and_replays_history() {
         "-p 的 stdout 恰为模型文本（不得混入 `session:` 等）：{stdout:?}\nstderr:\n{stderr}"
     );
 
-    // N5（ADR-0067 后的等价形态）：子进程 stdout 是管道 ⇒ 退出提示行按契约静默，
-    // 故 I3 直接钉**落盘事实**：唯一会话文件就是目标 id、新消息与历史都在里面。
+    // 子进程 stdout 是管道 ⇒ 退出提示行按契约静默，故改钉落盘事实：唯一会话文件就是目标 id。
     assert!(
         !stderr.contains(&format!("session: {id}")),
         "非 TTY 的 stderr 不得打 `session:`（管道调用只要结果）：\n{stderr}"

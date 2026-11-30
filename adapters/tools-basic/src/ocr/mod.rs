@@ -1,31 +1,4 @@
-//! `ocr` 工具：把图片里的文字**连同位置信息**取成文本（设计 `docs/arch/ocr-tool/design.md`）。
-//!
-//! 本模块是**编排层**：spec、参数解析与校验、notice 拼装、可观测性字段。它**不含后端细节**
-//! —— 探测 / argv / 落盘在 [`engine`]，解析 / 过滤 / 渲染在 [`tsv`]。
-//!
-//! # 流水线
-//!
-//! [`Tool::call`] 的顺序固定（design §关键数据流 ①②③④⑤）：参数校验 → 引擎探测 →
-//! 逐候选 spawn（**成功即停**，全失败则拼接每个候选的原因）→ 解析 / 过滤 / 渲染 →
-//! 内联还是落盘。参数面（[`Args`]、[`OcrTool::spec`]）与校验（design §3.3 / §7 的
-//! **文件存在性三态**）已定型 —— 改流水线时不要动它们的既有语义。
-//!
-//! 头行的 `WxH` 取自 [`image_dims`]（**只读文件头，不解码像素**，故零新增依赖）：
-//! `w,h` 是坐标系的一部分，用结果坐标的上界冒充原图尺寸会让「右上角」这类判断静默错位。
-//!
-//! # 为什么参数是「意图」而不是「引擎旋钮」
-//!
-//! `--psm` / `--oem` / `dpi` **不暴露**（design §2.5：`psm 7` 在多行图上静默吐空，是读图
-//! 工具最坏的失败模式）。参数面只有三个字段，加第三后端时接口不变。
-//!
-//! # `Tool::timeout()` 刻意不实现（**承重**，design §3.1）
-//!
-//! `None` ⇒ 外层回落到 `RunLimits::bash_timeout`（默认 300s），内层用 `search::DEADLINE`
-//! （60s）。外层预算到点是把工具 future **drop** 掉，届时只有 `kill_on_drop` 生效（只杀
-//! 直接子进程，进程组不清理）；杀组逻辑只在内层超时路径上跑。内外层相等 ⇒ 外层先赢 ⇒
-//! `swiftc` 编出的 `swift-frontend` 孙进程漏网成孤儿。故实现 `timeout()` 时必须从
-//! `ctx.tool_budget` 推导内层（照 `bash.rs::effective_deadline`，外层 − 余量），绝不能直接
-//! 返回与内层 `DEADLINE` 相等的值。
+//! `ocr` 工具（编排层）：图片里的文字连同位置信息取成文本；探测/argv/落盘在 [`engine`]，解析/过滤/渲染在 [`tsv`]。
 
 pub mod engine;
 pub mod tsv;
@@ -45,12 +18,7 @@ use ys_tool::{MAX_BYTES, MAX_LINES, SOFT_RESULT_BYTES, Truncation, head};
 /// `lang` 的默认值（design §2.4：7 图逐图 CER 实测，`chi_sim+eng` 7/7 不劣于 `eng`）。
 const DEFAULT_LANG: &str = "chi_sim+eng";
 
-/// 参数结构 —— schema（[`OcrTool::spec`]）与解析的**同一份定义**。
-///
-/// `lang` 与 `word_boxes` 走字段级 `default`：它们有设计规定的缺省值，且缺省必须与
-/// [`Default`] 逐字一致（`Default` 是唯一真值，字段属性只是把它接到 serde 上）。
-/// `path` **无默认**：`required: ["path"]` 的语义要在解析层也成立 —— 缺 `path` 时
-/// 走 [`ToolError::InvalidInput`]，而不是静默取空串。
+/// 参数结构（schema 与解析的同一份定义）；`lang`/`word_boxes` 的缺省必须与 [`Default`] 逐字一致，`path` 无默认。
 #[derive(Debug, Clone, Deserialize)]
 struct Args {
     /// 图像路径。相对路径以 workspace 根为解析根（与 `read` / `ls` 同口径）。
@@ -63,10 +31,7 @@ struct Args {
     word_boxes: bool,
 }
 
-/// 落盘路径的**临时性自述**（design §3.4）。
-///
-/// 不说这句，`--resume` 之后 `read` 该路径得到 `not found`，模型无法区分「被系统清理」与
-/// 「OCR 失败」——前者该重新 OCR，后者该检查引擎。
+/// 落盘路径的临时性自述：不说这句，`--resume` 后 `read` 得 `not found` 时模型分不清「被清理」与「OCR 失败」。
 const TEMP_FILE_WARNING: &str = "that path is a temp file — the system may clean it up at any \
      time; `read` or `cp` it now if you need it later";
 
@@ -91,14 +56,10 @@ impl Default for Args {
     }
 }
 
-/// `ocr` 工具。
-///
-/// 字段私有：`workspace` 是相对路径的解析根，测试与将来的装配端可经
-/// [`OcrTool::with_workspace`] 注入（**构造器注入**优于 env：无 `env_lock`、无并行污染）。
+/// `ocr` 工具；`workspace` 是相对路径的解析根，经 [`OcrTool::with_workspace`] 注入。
 pub struct OcrTool {
     workspace: PathBuf,
-    /// 探测结果（**值**）：生产路径是 [`OcrEngine::detect`]，测试经
-    /// [`OcrTool::with_engine`] 注入假后端目录 —— 开发机不装任何引擎也能跑全部用例。
+    /// 探测结果（值）：测试经 [`OcrTool::with_engine`] 注入假后端目录。
     engine: OcrEngine,
 }
 
@@ -158,15 +119,13 @@ impl Tool for OcrTool {
                                         temp file; Vision degrades to line boxes split on spaces."
                     }
                 },
-                // 只有 `path` 必填：另外两个有设计缺省值，列进 `required` 会逼模型
-                // 每次重复默认值（工具表是常驻付费的）。
+                // 只有 `path` 必填：另外两个有缺省值，列进 `required` 会逼模型每次重复默认值。
                 "required": ["path"]
             }),
         )
     }
 
-    /// 只读输入 + 幂等落盘（内容哈希命名 + 原子写）⇒ 与 `read` 同类，可与批内其它
-    /// 并发安全的工具并行（design §7）。
+    /// 只读输入 + 幂等落盘（内容哈希命名 + 原子写）⇒ 可与批内其它并发安全的工具并行。
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -197,8 +156,7 @@ impl Tool for OcrTool {
             ));
         }
 
-        // ② 逐候选 spawn，成功即停。失败原因**逐个累积**：只报最后一个会让「Vision 挂了 +
-        // tesseract 没装」退化成「tesseract 没装」，模型永远查不出前者（design §2.2）。
+        // ② 逐候选 spawn，成功即停。失败原因逐个累积：只报最后一个会让「Vision 挂了 + tesseract 没装」退化。
         let mut failures: Vec<String> = Vec::new();
         let mut attempt = None;
         for kind in candidates {
@@ -236,23 +194,13 @@ impl Tool for OcrTool {
             ));
         };
 
-        // ③ 解析 + 过滤（纯函数）。空结果的**四**种成因靠 stdout 是否有任何输出 +
-        // `FilterStats` + stderr 区分（§3.2）。
+        // ③ 解析 + 过滤（纯函数）；空结果的成因靠 stdout 是否有输出 + `FilterStats` + stderr 区分。
         let parsed = tsv::parse_tsv(&String::from_utf8_lossy(&bounded.stdout));
         let (lines, stats) = tsv::filter(parsed);
         let stderr = String::from_utf8_lossy(&bounded.stderr);
         // 「语言包缺失」是**惰性发现**、不进进程状态（§7）：每次调用都重新扫 stderr。
         let lang_missing = stderr.contains("Failed loading language");
-        // **静默失败**：`exit 0` 但 stdout 一个字节都没有 ⇒ 引擎没跑通（例：Tesseract 的 argv
-        // 漏了 outputbase，结果写进文件而 stdout 全空）。exit code 在这里**不是判据** ——
-        // 「图里真没字」也是 0，两者只能靠「有没有任何输出」区分。
-        //
-        // 判据按后端分：Tesseract 的 TSV 模式**即使图中无字**也会吐头行 + level 1-3（页 /
-        // 块 / 段），故空 stdout 不可能是「真没字」；`vision.swift` 不吐头行，空图本来就是
-        // 零字节，把它算成失败会误杀正常结果 ⇒ 该档只对 Tesseract 成立。
-        //
-        // "没有输出" = 没有**任何一个非空白字节**：只剩一个 `\n` 同样是没输出（否则一个
-        // 空行就能绕过本档，把静默失败退化成「图里没字」）。
+        // 静默失败：`exit 0` 但 stdout 没有非空白字节 ⇒ 引擎没跑通（exit code 不是判据，只对 Tesseract 成立）。
         let silent_failure = is_silent_failure(kind, &bounded.stdout);
 
         // ④ 渲染。头行的 `lang=` 走 `header_lang`：Vision 下回显入参会因果倒置。
@@ -267,9 +215,7 @@ impl Tool for OcrTool {
         } else {
             Granularity::Line
         };
-        // `FilterStats::kept` 把词级与行级行**一起**计数（它只负责「丢掉哪些」），而 `lines=`
-        // 必须等于本粒度实际渲染的行数 —— 否则头行的 `lines=` 与下文行数对不上，模型无法
-        // 判断模型是否读全。故按粒度重数一遍。
+        // `FilterStats::kept` 把词级与行级一起计数，而 `lines=` 必须是本粒度实际渲染的行数，故重数一遍。
         let rendered_rows = visible_rows(&lines, granularity);
         let header = Header {
             name: &name,
@@ -283,10 +229,7 @@ impl Tool for OcrTool {
         };
         let rendered = tsv::render_at(&header, &lines, granularity);
 
-        // ⑤ 用量控制（§4.3）：`word_boxes` 恒落盘；否则 8 KiB 是**软**阈值。
-        //
-        // 静默失败**整份替换**渲染结果：此时 stdout 是空的，剩下的只有一行头行 + 一条
-        // notice —— 那个头行会被读成「引擎跑通了，只是图里没字」（`lines=0 filtered=0`）。
+        // ⑤ 用量控制：`word_boxes` 恒落盘；静默失败时整份替换渲染结果，否则头行会被读成「引擎跑通了，只是没字」。
         let content = if silent_failure {
             silent_failure_message(&name, stderr.as_bytes(), lang_missing)
         } else {
@@ -326,10 +269,7 @@ impl Tool for OcrTool {
 /// `degraded=` 的原因之一（design §1 头行）。
 const DEGRADED_LANG_MISSING: &str = "lang-missing";
 
-/// 单次尝试是否算失败：`None` ⇒ 采用本后端；`Some(原因)` ⇒ 记录并试下一个。
-///
-/// `stop != Eof` 是**我们杀的**（超限 / 中止 / 超时），此时 `code` 不承载语义 ⇒ 一律算失败，
-/// 且原因要说清是哪一种，否则模型会把「超时」当成「引擎坏了」（`find.rs` 同口径）。
+/// 单次尝试是否算失败：`None` ⇒ 采用本后端；`stop != Eof` 是我们杀的（超限/中止/超时），一律算失败且要说清哪种。
 fn attempt_error(bounded: &Bounded, kind: Kind, prog: &Path) -> Option<String> {
     let label = kind.as_str();
     match bounded.stop {
@@ -382,25 +322,12 @@ fn visible_rows(lines: &[tsv::OcrLine], granularity: Granularity) -> usize {
         .count()
 }
 
-/// 静默失败判据：`exit 0` 但 stdout **没有非空白字节** ⇒ 引擎没跑通。
-///
-/// 只对 **Tesseract** 成立：它的 TSV 模式即使图中无字也会吐头行 + level 1-3（页 / 块 / 段），
-/// 故空 stdout 不可能是「真没字」；`vision.swift` 不吐头行，空图本来就是零字节，把它算成
-/// 失败会误杀 Vision 的正常「图里没字」。
-///
-/// 「没有输出」= 没有任何非空白字节：只剩一个 `\n` 同样是没输出，否则一个空行就能绕过本档、
-/// 把静默失败退化成「图里没字」。
-///
-/// 提成纯函数使判据可脱离平台候选链测试 —— [`Kind::order`] 在非 macOS 上不含 Vision，
-/// 端到端用例在那些平台上跑不到 Vision 分支。
+/// 静默失败判据（只对 Tesseract 成立）：`exit 0` 但 stdout 没有非空白字节；提成纯函数以便脱离平台候选链测试。
 fn is_silent_failure(kind: Kind, stdout: &[u8]) -> bool {
     matches!(kind, Kind::Tesseract) && !stdout.iter().any(|byte| !byte.is_ascii_whitespace())
 }
 
-/// 空结果**第四**种成因的文案：`exit 0` 但引擎 stdout 一个字节都没有（静默失败）。
-///
-/// **不得**说「图中没字」—— 那会把「引擎没跑通」说成「图里真没东西」，模型据此会
-/// 放弃重试或改成手工描述图片。措辞必须把成因钉在引擎上，并交出 stderr（唯一线索）。
+/// 静默失败的文案：成因必须钉在引擎上并交出 stderr，不得说「图中没字」（模型会据此放弃重试）。
 fn silent_failure_message(name: &str, stderr: &[u8], lang_missing: bool) -> String {
     let detail = summarize_stderr(stderr);
     let mut message = format!(
@@ -417,13 +344,7 @@ fn silent_failure_message(name: &str, stderr: &[u8], lang_missing: bool) -> Stri
     message
 }
 
-/// 空结果三分的 notice（design §3.2，**不可合并**）。
-///
-/// 三种成因在头行上的读数不同：真没字（`lines=0 filtered=0`）、全被滤（`lines=0
-/// filtered>0`）、缺语言包（stderr 有话说）。合并成同一句会让模型对第一种反复重试。
-///
-/// **第四种成因（引擎 stdout 全空）不在这里** —— 它不再是「空结果 + notice」而是错误，
-/// 见 [`silent_failure_message`]：此时若走本条函数，notice 会声称「图里真没字」。
+/// 空结果三分的 notice（**不可合并**）：三种成因在头行上的读数不同，合并会让模型对第一种反复重试。
 fn empty_result_notices(
     rendered_rows: usize,
     stats: &FilterStats,
@@ -455,10 +376,7 @@ fn empty_result_notices(
     notices
 }
 
-/// 落盘判定 + 半文件防护（§4.3）。返回 `Some(路径)` ⇒ 已落盘且内联必须截断。
-///
-/// **顺序是承重的**：写入的永远是 [`rendered`] 全量，截断只发生在其后的回显上。
-/// `word_boxes` 恒落盘（词级内联会被误读成「词表只有这么多行」）。
+/// 落盘判定 + 半文件防护：顺序承重 —— 写入的永远是 [`rendered`] 全量，截断只发生在其后的回显上。
 fn spill_if_needed(
     rendered: &str,
     word_boxes: bool,
@@ -509,11 +427,7 @@ fn record_truncation(
     notices.push(ys_tool::size_notice(total_bytes, None));
 }
 
-/// 读图像头得出 `(W, H)`；任何不认识 / 读不到的形态都返回 `(0, 0)`。
-///
-/// **只读文件头，不解码像素**：解码要引图像库（违零新增依赖），而解压炸弹的防线靠
-/// `metadata.len()`（见 [`validate`]）；头行里的尺寸只是为了给坐标系一个参照。
-/// 支持 PNG / JPEG / GIF / BMP / WebP / TIFF 六种（与 `spec` 的扩展名白名单同集）。
+/// 读图像头得出 `(W, H)`（只读文件头、不解码像素）；任何不认识/读不到的形态返回 `(0, 0)`。
 fn image_dims(image: &Path) -> (u32, u32) {
     use std::io::Read;
 
@@ -677,12 +591,7 @@ fn jpeg_dims(head: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// 校验 `path` 并返回**生效路径**（相对路径按 `workspace` 解析）。
-///
-/// 返回 `Err(文案)` 的三态取自 design §3.3：空 / 不存在 / 不是常规文件。文案**必须**说出是
-/// 哪一种并回显路径 —— 模型据此区分「路径写错」与「工具坏了」，否则只会盲重试或换参数。
-///
-/// `workspace` 总是参与拼接（`Path::join` 对绝对路径原样返回）⇒ 两条路径共用一次解析。
+/// 校验 `path` 并返回生效路径（相对路径按 `workspace` 解析）：空/不存在/不是常规文件三态的文案必须说清是哪种并回显路径。
 fn validate(workspace: &Path, raw: &Path) -> Result<PathBuf, String> {
     if raw.as_os_str().is_empty() {
         return Err(
@@ -847,8 +756,7 @@ mod tests {
         assert!(OcrTool::new().is_concurrency_safe());
     }
 
-    /// **承重**（design §3.1）：不实现 `timeout()` ⇒ 外层回落到 `bash_timeout`（300s），
-    /// 内层 60s 严格早于外层，内层超时才走「杀进程组」那条路径。
+    /// **承重**：不实现 `timeout()` ⇒ 外层回落到 `bash_timeout`（300s），内层 60s 严格早于外层才能走「杀进程组」。
     #[test]
     fn timeout_is_not_declared() {
         assert!(
@@ -858,13 +766,8 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // 流水线（假 `tesseract` 走 `test_support::fake_bin`：开发机不装引擎也能跑）
-    // ---------------------------------------------------------------------
 
-    /// 一张**只读头就够**的假 PNG：签名 + IHDR（宽高）—— 让头行的 `WxH` 有确定值。
-    ///
-    /// 尾随的 `noise` 用来让同一次测试运行内的**内容哈希**各不相同：落盘名取自
-    /// `image_bytes ‖ lang ‖ granularity`，两份字节相同的图会命中同一个文件。
+    /// 一张只读头就够的假 PNG（签名 + IHDR）；尾随 `noise` 让同一次运行内的内容哈希各不相同。
     fn write_png(dir: &Path, name: &str, w: u32, h: u32, noise: &str) -> PathBuf {
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
         bytes.extend_from_slice(&[0, 0, 0, 13]);
@@ -903,9 +806,7 @@ mod tests {
         format!("cat <<'YUSHAN_TSV_EOF'\n{tsv}\nYUSHAN_TSV_EOF\n")
     }
 
-    /// 正常路径：假引擎吐 2 行 TSV ⇒ 头行正确、两行行级记录、`is_error == false`。
-    ///
-    /// 头行文案是 design §1 的**逐字节**契约（`WxH` 来自 PNG 文件头，不是结果坐标的上界）。
+    /// 正常路径：假引擎吐 2 行 TSV ⇒ 头行正确、两行行级记录、`is_error == false`；`WxH` 来自 PNG 文件头。
     #[tokio::test]
     async fn pipeline_renders_two_line_records_with_correct_header() {
         let dir = dir("pipeline_ok");
@@ -938,9 +839,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `word_boxes=true` ⇒ **恒落盘**（即使结果很小），且落盘文件是**未截断的全量**。
-    ///
-    /// 变异测试的靶心：把写入改成「先 `head` 再写」⇒ 本用例的逐字节比对变红。
+    /// `word_boxes=true` ⇒ 恒落盘（即使结果很小），且落盘文件是未截断的全量。
     #[tokio::test]
     async fn word_boxes_always_spills_and_file_is_the_full_render() {
         let dir = dir("word_boxes_spill");
@@ -1026,9 +925,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 全部候选失败 ⇒ error 结果，且**每个**后端的原因都在（design §2.2 / §7）。
-    ///
-    /// 只报最后一个会让「Vision 挂了 + tesseract 没装」退化成「tesseract 没装」。
+    /// 全部候选失败 ⇒ error 结果，且每个后端的原因都在（只报最后一个会掩盖「Vision 挂了」）。
     #[tokio::test]
     async fn all_backends_failing_reports_every_reason() {
         let dir = dir("all_fail");
@@ -1054,11 +951,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 空结果三分之二：`lines == 0 && filtered == 0` **且有 TSV 输出** ⇒ **成功**说
-    /// 「图中未检出文字」。
-    ///
-    /// 假引擎必须吐 tesseract 的**真实无字形态**（头行 + level 1-3 的页/块/段记录）：
-    /// 真 tesseract 即使图是空白图也吐这两行，一字节不吐是引擎静默失败（见下一条用例）。
+    /// 空结果三分之二：`lines == 0 && filtered == 0` 且有 TSV 输出 ⇒ 成功说「图中未检出文字」。
     #[tokio::test]
     async fn empty_output_is_a_success_saying_no_text_was_detected() {
         let dir = dir("empty_output");
@@ -1090,11 +983,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 空结果第四档（**静默失败**）：`exit 0` 但 stdout **一个字节都没有** ⇒ error，且措辞
-    /// 把成因钉在引擎上（**不得**说「图中没字」，见 `silent_failure_message`）。
-    ///
-    /// 这条是 Tesseract argv 漏 `outputbase` 那一类 bug 的现场：结果被写进文件、stdout
-    /// 全空、退出码 0 —— exit code 在这里完全不可用，判据只能是「有没有任何输出」。
+    /// 空结果第四档（静默失败）：`exit 0` 但 stdout 一个字节都没有 ⇒ error，措辞把成因钉在引擎上。
     #[tokio::test]
     async fn silent_engine_with_no_output_is_an_error_not_an_empty_image() {
         let dir = dir("silent_engine");
@@ -1135,8 +1024,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 只看空白的 stdout（只有一个换行）不能绕过静默失败档 —— 判据是「没有任何非空白
-    /// 字节」，不是「字节数为 0」。
+    /// 只有空白的 stdout 不能绕过静默失败档 —— 判据是「没有任何非空白字节」。
     #[tokio::test]
     async fn whitespace_only_output_still_counts_as_no_output() {
         let dir = dir("blank_line_output");
@@ -1155,11 +1043,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 静默失败判据（[`is_silent_failure`]）**只对 Tesseract 成立**，与平台无关。
-    ///
-    /// 这是下面那条 macOS 端到端用例在**所有平台**上的替身：`Kind::order` 在非 macOS 上
-    /// 不含 Vision，端到端到不了该分支，但判据本身必须钉死 —— 否则「零字节 = 失败」会误杀
-    /// Vision 的正常「图里没字」。
+    /// 静默失败判据只对 Tesseract 成立，与平台无关（替身：非 macOS 的候选链里没有 Vision）。
     #[test]
     fn silent_failure_is_tesseract_only() {
         // Tesseract：零字节 / 只有空白 ⇒ 静默失败（引擎没跑通）。
@@ -1183,12 +1067,7 @@ mod tests {
         }
     }
 
-    /// 静默失败档**只对 Tesseract** 成立：`vision.swift` 不吐头行，空白图本来就是零字节
-    /// 输出 —— 把它判成失败会把 Vision 的正常「图里没字」误报成引擎坏了。
-    ///
-    /// 限 macOS：本用例靠 `detect_from` 走**平台候选链**，而 [`Kind::order`] 在非 macOS 上
-    /// 只有 Tesseract ⇒ 探不到 Vision、根本到不了该分支。判据本身与平台无关，由
-    /// [`silent_failure_is_tesseract_only`] 钉住。
+    /// 静默失败档只对 Tesseract 成立：`vision.swift` 不吐头行，空白图本来就是零字节输出。
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn zero_byte_vision_output_is_still_a_plain_empty_result() {
@@ -1221,8 +1100,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 空结果三分之三：`lines == 0 && filtered > 0`（全被 `width<6` 滤掉）⇒ 成功 + 建议
-    /// `word_boxes=true`。与上一条**不可合并**：成因不同，处置也不同。
+    /// 空结果三分之三：`lines == 0 && filtered > 0`（全被 `width<6` 滤掉）⇒ 成功 + 建议 `word_boxes=true`。
     #[tokio::test]
     async fn all_rows_filtered_suggests_word_boxes() {
         let dir = dir("all_filtered");
@@ -1250,8 +1128,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 语言包缺失：stderr 含 `Failed loading language` ⇒ **成功**结果 + `degraded=lang-missing`
-    /// （不是 error —— 引擎确实跑出了结果，只是用了别的语言包）。
+    /// 语言包缺失：stderr 含 `Failed loading language` ⇒ 成功结果 + `degraded=lang-missing`（不是 error）。
     #[tokio::test]
     async fn missing_language_pack_degrades_instead_of_failing() {
         let dir = dir("lang_missing");
@@ -1281,21 +1158,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **最关键的一条**（design §4.3）：渲染结果 > 硬闸门 ⇒ 内联被截断（≤ 硬闸门），
-    /// 而**落盘是全量** —— 断言 `落盘内容.len() > 内联.len()`。
-    ///
-    /// **数据必须越过 50 KiB，不能只越过 8 KiB 软阈值**：软阈值只决定「是否落盘」，
-    /// 内联是否被截断取决于 [`MAX_BYTES`] / [`MAX_LINES`]。8 KiB–50 KiB 区间内落盘是
-    /// 保险、内联是全量 ⇒ 此时 `落盘 > 内联` 必然不成立（见下一条用例）。
-    ///
-    /// 变异测试的靶心：把「落盘内容」改成先 `head` 再写，或把内联的 `head` 换成软阈值
-    /// ⇒ 本用例变红。
+    /// 最关键的契约：渲染结果越过 50 KiB 硬闸门 ⇒ 内联被截断而落盘是全量；数据必须越过 50 KiB 而非 8 KiB 软阈值。
     #[tokio::test]
     async fn oversized_result_truncates_inline_but_spills_everything() {
         let dir = dir("oversized");
         write_png(&dir, "long.png", 1200, 2000, "oversized_result");
-        // 900 行 × ~240 字节 ≈ 210 KiB —— 越过 50 KiB 硬闸门（行数仍 < 2000），
-        // 故内联**必定**被 `head` 截断，而落盘是全量。
+        // 900 行 × ~240 字节 ≈ 210 KiB —— 越过 50 KiB 硬闸门（行数仍 < 2000），内联必定被截断。
         let script = "pad=$(printf '%0200d' 0)\ni=0\nwhile [ \"$i\" -lt 900 ]; do \
                       printf '4\\t1\\t1\\t1\\t1\\t1\\t10\\t10\\t200\\t20\\t90\\tline %s %s\\n' \"$i\" \"$pad\"; \
                       i=$((i+1)); \
@@ -1320,11 +1188,7 @@ mod tests {
             written.len(),
             inline.len()
         );
-        // `head_lines` 的字节预算**不含**行分隔符（与 `read` 逐字节一致），故内联正文最多
-        // 超出一个「每行一个 `\n`」的余量。
-        // 下界同样承重：内联取的是落盘正文的**头**（`head` 保首行无条件），只靠「内联 ≤ 硬闸门」
-        // 一条断言在「把 MAX_BYTES 误改成 SOFT_RESULT_BYTES」时仍会成立 —— 那是更宽的错，
-        // 不是更窄的错。
+        // `head_lines` 的字节预算不含行分隔符，故内联正文最多多出一个每行一个 `\n` 的余量（下界同样承重）。
         assert!(
             inline.len() >= MAX_BYTES && inline.len() <= MAX_BYTES + MAX_LINES,
             "内联应恰好填满硬闸门 {MAX_BYTES}（+ 行分隔符余量），实际 {} —— 太小说明截断阈值\
@@ -1347,10 +1211,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 渲染在 8 KiB–50 KiB 之间时，落盘是保险而非必需 —— 内联就是全量（design §4.3）。
-    ///
-    /// 这条防止有人把 `spill_if_needed` 的 8 KiB 软阈值误当成截断阈值（「一超 8 KiB 就
-    /// 截断」）：那样内联会比落盘短，本用例变红。
+    /// 渲染在 8 KiB–50 KiB 之间时内联就是全量：8 KiB 软阈值只决定是否落盘，不是截断阈值。
     #[tokio::test]
     async fn result_between_soft_and_hard_limit_spills_without_truncating_inline() {
         let dir = dir("midband");
@@ -1367,8 +1228,7 @@ mod tests {
 
         let target = spill_path_from(&result.content);
         let written = std::fs::read_to_string(&target).expect("落盘文件应存在");
-        // 路径行与正文之间是 `\n\n`，`inline_body` 会把那个空隔行当成正文首行 —— 去掉它
-        // 才能与文件内容**逐字节**比。
+        // 路径行与正文之间是 `\n\n`，去掉那个空隔行才能与文件内容逐字节比。
         let inline = inline_body(&result.content);
         let inline = inline.trim_start_matches('\n');
 
@@ -1401,10 +1261,7 @@ mod tests {
         PathBuf::from(line[start..].trim())
     }
 
-    /// 内联正文 = 落盘路径行之后的全部内容（截止到 notice 段）。
-    ///
-    /// 行尾的 `[truncated: …]` 与末尾的 `[notice. notice]` 都属于**元信息**，不是内联的
-    /// OCR 正文 —— 要是不剔除，一个只剩 3 行的内联会被它们撑得比落盘还「长」。
+    /// 内联正文 = 落盘路径行之后的全部内容（截止 notice 段）：行尾 `[truncated: …]` 与 `[notice. …]` 属元信息，不算正文。
     fn inline_body(content: &str) -> String {
         let mut seen_path = false;
         let mut body: Vec<&str> = Vec::new();

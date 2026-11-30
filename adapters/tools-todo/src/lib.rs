@@ -44,9 +44,7 @@ use std::sync::Arc;
 
 use ys_tool::Tool;
 
-/// 装配入口：把 store 交给工具，返回可登记的 `Box<dyn Tool>`。
-///
-/// 工具持的是**同一个 `Arc`** —— `/new` 时接线器 `retarget` 它，身份不变，工具不会用到过期快照。
+/// 装配入口；工具持的是**同一个 `Arc`** —— `/new` 走 `retarget`，身份不变。
 pub fn todo_tool(store: Arc<TodoStore>) -> Box<dyn Tool> {
     Box::new(TodoTool::new(store))
 }
@@ -58,9 +56,7 @@ pub(crate) mod test_support {
 
     use ys_tool::ToolContext;
 
-    /// 临时目录名含**进程内原子序号 + `process::id()`**（并行安全的既有样板）。
-    ///
-    /// `SystemTime::as_nanos()` 在 macOS 只到微秒级，单靠它会撞名 ⇒ 并行测试互删文件。
+    /// 临时目录名须含进程内原子序号 + `process::id()`：nanos 在 macOS 只到微秒级，单靠它会撞名。
     pub fn test_dir(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);

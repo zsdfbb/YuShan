@@ -115,7 +115,23 @@ iLink 只有 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全
 `<state>/instance.lock` + `flock(LOCK_EX|LOCK_NB)`。崩溃残留的 pid 文件会永久阻塞启动，
 而「pid 是否存活」判定有 PID 复用问题；`flock` 随进程退出自动释放。
 
-### D10. `YUSHAN_SESSIONS_DIR` 独占
+### D10. 默认续上一次会话；`/new` 或 `/reset` 才换
+
+`state.json` 里存在该发送者的 `session_id`、且对应 jsonl 存在 ⇒ 每条普通消息都带
+`--resume <id>`；`/new` 或 `/reset` 把它置空 ⇒ 下一条不带 `--resume`，子进程分配新 id。
+
+**为什么默认续**：通道的价值就是「跨消息记得上文」。每次从零开始等于把 agent 当无状态 CLI，
+用户得反复重述路径与意图 —— 那不是通道，是远程输入框。
+
+**否决「每条消息都开新会话」**：若选它，第二句「刚才那个报错还在吗」拿不到上文，
+回答必然跑偏；S1 也退化成单轮问答。
+
+**否决「显式 `/resume` 命令」**：默认已是最常见意图，加命令只是把默认成本转嫁给每条消息。
+
+**已知代价**：用户忘了 `/new` 会把上个任务的上下文带进无关问题。
+用 `/status` 显示当前 `session_id` 与消息数，使「串味」可发现。
+
+### D11. `YUSHAN_SESSIONS_DIR` 独占
 
 设为 `<state>/sessions`。理由：`JsonlSession` **无文件锁**（全仓 `flock` 零命中）。
 独占目录 + 同 sender 串行 + session id 不复用 ⇒ 结构上不可能并发写同一文件。

@@ -74,8 +74,7 @@
 | 接缝 | 现状 | 对本需求意味着 |
 |---|---|---|
 | **G4 先例** | ✅ 已闭环，**判据是「不在本仓内」** —— 入站由桥项目负责 | 微信可以直接沿用这条已成立的路径，**零核心改动** |
-| `--json` 程序化入口 | 首行 `{"type":"session","id":…}`、逐行 `Envelope`、SIGTERM 收尾、退出码 `0/1/75` 三档 | 桥侧已有成熟消费方式（`argv.ts:34`、`translate.ts`） |
-| `-p` / `--json` 消费循环 | `run_print_mode`（`apps/coding-agent/src/main.rs:2535`）、`run_json_mode`（`:2728`）→ `consume_events`（`:2786`）；`tokio::join!` 并发跑回合与消费 | 第三种消费者可以照此形状写 |
+| `--json` 程序化入口 | 首行 `{"id":…,"type":"session"}`（**实测字段序 `id` 在前**）、逐行 `Envelope`、SIGTERM 收尾、退出码 `0/1/75` 三档 | 桥侧已有成熟消费方式（`argv.ts:34`、`translate.ts`） || `-p` / `--json` 消费循环 | `run_print_mode`（`apps/coding-agent/src/main.rs:2535`）、`run_json_mode`（`:2728`）→ `consume_events`（`:2786`）；`tokio::join!` 并发跑回合与消费 | 第三种消费者可以照此形状写 |
 | 事件出口 | `EventSink`（`crates/ys-event/src/sink.rs:11`）：`try_emit`/`emit`/`begin_turn`；`ChannelSink` 包装成有界 mpsc（`apps/coding-agent/src/channel.rs:101,223`） | 已有「把事件翻译成外部协议」的既有实现 |
 | 能力平面 | `ys-protocol`：`Request`（17 变体，`request.rs:14`）、`Outbound<V>`（`:149`）、`Boundary`、`Envelope`、`LifecyclePolicy`、`FollowUp` | 纯数据 + 零 tokio，**可被任何前端复用**；但 `Request` 是**人操作**的词汇（`/model`、`/compact`、`SetTheme`） |
 | Agent 无状态 | ADR-0010：model / session / events **不进** agent，全部经 `AgentPorts` 每次传入 | 同进程多会话 = 每会话各自持有 `Session` + `AgentPorts`，**核心无需改** |
@@ -198,46 +197,49 @@
 
 - [x] **Q4. 入站图片要不要进视觉？** —— ✅ **已裁定：v1 不做**。收图片只丢弃并回「暂不支持图片」。
       走视觉要落盘 + 提示词给路径（零改动），但那是 v2，需单独论证（会推翻 `vision-input.md:27`
-      的「用户输入侧不解析路径」）。见 `design.md` §1.1、§11。
+      的「用户输入侧不解析路径」）。见 `design.md` §9。
 - [x] **Q5. 谁能给这个 bot 发消息？** —— ✅ **已裁定：默认全拒**。
       `state.json` 无 `allowed_users` ⇒ 拒绝所有消息并提示如何配置；`from_user_id` 只进日志，
       **不回显给发送者**。与 `pi-weixin-bridge` 的「未配置 = 允许所有人 + full 权限」相反。
-      见 `design.md` §10、`adr-weixin-channel.md` D6。
+      见 `design.md` §8 D6、`adr-weixin-channel.md` D6。
 - [x] **Q6. 输出形态做到哪一档？** —— ✅ **已裁定**：做 markdown 降级 + 4000 字素簇切分 + typing；
       **不做**工具调用进度（与 typing 收益重叠）、**不做**流式（C2 禁止）、**不做**卡片（微信没有）。
-      见 `design.md` §6.1–6.3。
+      见 `design.md` §3、§8 D5。
 - [x] **Q7. 回合中控制**：—— ✅ **已裁定：只能整回合**。
       `SIGTERM` ⇒ 轮边界 `Cancelled` ⇒ 退出 75，桥回「已中断」，宽限 10s 再 `SIGKILL`。
-      **这是 A′ 与 B 之间唯一实质性的能力差**，已列为重开条件之一。见 `design.md` §7.3、§13.2。
+      **这是 A′ 与 B 之间唯一实质性的能力差**，已列为重开条件之一。见 `design.md` §8 D8、§11.1。
 
 ### 块三：与 YuShan 语义的对齐
 
-- [x] **Q8. 微信会话 ↔ YuShan 会话的映射粒度？** —— ✅ **已裁定：按 `from_user_id` 一对一**。
+- [x] **Q8. 微信会话 ↔ YuShan 会话的映射粒度？** —— ✅ **已裁定：按 `from_user_id` 一对一，且默认续上一次会话**。
       **不用**参考实现的两段键（账号 + 微信会话）：单 bot token 下「账号」维度只有 1，两段键是纯冗余。
-      映射表由 app 持有（`state.json`），session id 由子进程分配、桥从首行读回。见 `design.md` §8。
+      映射表由 app 持有（`state.json`），session id 由子进程分配、桥从首行读回。
+      粘性规则：`session_id` 非空且 jsonl 存在 ⇒ 带 `--resume <id>`；`/new` 或 `/reset` ⇒ 置空 ⇒ 新会话。
+      见 `design.md` §1.2、§3、§8 D10。
 - [x] **Q9. 「项目/工作目录」怎么定？** —— ✅ **已裁定：固定** `--workspace` 参数（默认 `cwd`）。
-      v1 不做 `/cd`：微信里换目录的需求未验证，且 `/cd` 是提权面。见 `design.md` §1.1。
+      v1 不做 `/cd`：微信里换目录的需求未验证，且 `/cd` 是提权面。见 `design.md` §9。
 - [x] **Q10. 工具审批怎么办？** —— ✅ **已裁定：恒 `AutoApprove`**，沿用飞书桥结论。
       `ys-coding-agent` 侧已硬编码 `AutoApprove`（`main.rs:1092`），且 YuShan 无 sandbox CLI 面 ——
-      在微信里做逐条确认只是**假审批**。见 `design.md` §1.2、`adr-weixin-channel.md` D7。
+      在微信里做逐条确认只是**假审批**。见 `design.md` §8 D7、`adr-weixin-channel.md` D7。
 
 ### 块四：契约与风险
 
 - [x] **Q11. C1–C3 三处 `--json` 契约缺陷，本次修还是各自绕？** —— ✅ **已裁定：各自绕**。
       C1 只认 `RunFinished.usage`；C2 缓冲 delta、见 `ModelStreamDiscarded` 清空；C3 读终局事件区分。
       结论写进 app README。真要修属另一个需求（会破坏 `headless-worker-contract` 的 I1–I11）。
-      见 `design.md` §6.4、`adr-weixin-channel.md` D5。
+      见 `design.md` §8 D5、`adr-weixin-channel.md` D5。
 - [ ] **Q12. ClawBot 插件灰度**（**唯一未裁定项**）：确认你的微信账号**已开通**该插件吗？若没有，整个需求的
       验收会停在「登录不上」——建议先花 10 分钟验证这一点。
       **这条现在是唯一的「一票否决」**：形态已定，但协议拿不到就无从验收。
       设计与 ADR 不因此失效（形态与协议事实独立于灰度），但实现前应先验证。
-      **怎么验（已查证，非猜测）**：ClawBot 内置于 **iOS 微信 8.0.70+**，路径「我→设置→插件」；
-      安卓与 PC 端未提及支持，且处于**逐步放量**（不是全体可见）。列表里无该条目 ⇒ 未被放量，需求暂停。
+      **怎么验（已查证）**：路径「我→设置→插件」；**iOS 与安卓均有**（安卓为使用者实机确认）。
+      版本下限以本机微信更新可见的为准（社区资料提到 iOS 8.0.70+，安卓未核实）。
+      列表里无该条目 ⇒ 未被放量，需求暂停。
       有则跑 `weixin-channel login` 扫码至 `confirmed` 拿 `bot_token` 即验通。
       另：每个 ClawBot **绑定一个微信用户、只能连一个 agent 实例**，已绑其他 agent 需先解绑。
       本机 `~/.pi-weixin-bridge` 不存在 ⇒ 从未配对过，无法从本地数据判定。
 - [x] **Q13. 常驻形态**：—— ✅ **已裁定：不做 daemon**（systemd / launchd 属部署）。
-      但做 `flock` 单实例锁 + 凭证可恢复，使外部 daemon 化成为可能。见 `design.md` §7.4。
+      但做 `flock` 单实例锁 + 凭证可恢复，使外部 daemon 化成为可能。见 `design.md` §8 D9。
 
 ---
 
@@ -329,11 +331,11 @@ A′ 下前三条由内核（进程隔离）天然解决；后两条**两个形�
 2. **`JsonlSession` 无文件锁**：⇒ 桥 **必须独占** session id 分配，
    绝不让两个进程拿同一个 id。飞书桥的做法可照抄：把 `YUSHAN_SESSIONS_DIR` 设成
    per-profile（`adapter.ts:88`）。
-3. ~~**唯一没测准的数**~~ ⇒ ✅ **已测（2026-11-30，`design.md` §13.4）**：
+3. ~~**唯一没测准的数**~~ ⇒ ✅ **已测（2026-11-30，`design.md` §5 / §11.2）**：
    从 `spawn` 到子进程分配会话 id，**p50 ≈ 1.1 s**（min 0.84 / max 3.4）；
    临时 HOME 只放 `auth.json` 时 **≈ 0.48 s**。方法：会话 id 的 `{secs}_{nanos}` 就是装配完成时刻
    （`wiring.rs:266`），而 `run_start` 落在装配之后故量不到。
-   已**越过本节自己定的 500ms 重开阈值**，但不足以单独转 B（理由与完整数据见 `design.md` §13.2 / §13.4）。
+   已**越过本节自己定的 500ms 重开阈值**，但不足以单独转 B（理由与完整数据见 `design.md` §5、§8 D1、§11.1）。
    另发现一条：`--json` 模式在启动期**同步**拉 `/v1/models`（`main.rs:2882-2891`，超时 5s），
    是抖动主因；TUI 走后台 `rt.spawn`。
 

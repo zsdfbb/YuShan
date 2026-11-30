@@ -1,6 +1,6 @@
 # ADR — 微信通道采用「本仓新 app + spawn `--json`」并保持核心零改动
 
-- **Status**：Proposed（待评审；Q12 一票否决项未确认）
+- **Status**：Proposed（设计已定；评审结论见 `review.md`）
 - **Date**：2026-11-30
 - **Deciders**：项目所有者
 - **相关**：`docs/arch/weixin-channel/context.md`（§5 形态裁决）、`docs/arch/weixin-channel/design.md`
@@ -184,7 +184,8 @@ iLink 只有 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全
    否则流出去的半句无法撕回。
 4. **多终局事件成为常态**（用户普遍用清单驱动追问）⇒ 进程边界语义开始碍事，转 B。
 
-## 一票否决
+## 不再有否决项
 
-**Q12 未确认**：微信账号是否已开通 ClawBot 插件。若不支持，整个需求的验收停在「登录不上」。
-本 ADR 与 `design.md` 不因此失效（形态与协议事实独立于灰度），但实现前应先花 10 分钟验证。
+原 Q12（ClawBot 插件是否开通）已解除：插件对所有用户开放，启用路径「我 → 设置 → 插件」。
+剩下的唯一前置是**每个 ClawBot 只绑一个微信用户、只能连一个 agent 实例** ——
+已绑其它 agent 时需先解绑，否则登录拿不到 `bot_token`。

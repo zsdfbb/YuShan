@@ -380,7 +380,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 | **R6 · 多终局事件的边界依赖 EOF** | 提前 break 会丢追问回合 | 清单驱动追问 | 以「进程退出」为边界；靠 `SIGKILL` 兜底保证一定退出 |
 | **R7 · 默认续会话可能「串味」** | 把上一个任务的上下文带进无关问题 | 用户忘了 `/new` | 接受：这是用户要的默认（D10）；`/new` 与 `/reset` 都在 `/status` 里列明 |
 | **R8 · 桥被 `SIGKILL`** | 子进程成孤儿 | 强杀桥 | 未覆盖：`kill_on_drop` 只在正常退出有效。**实现时应落 pid 供下次启动清理** |
-| **R9 · Q12 未确认** | 全部验收无法进行 | 账号未开通 ClawBot | **动手前必须先验证**，见 §8 D12 / §11 |
+| **R9 · ClawBot 已绑其它 agent** | 登录拿不到 `bot_token` | 该微信账号已绑 OpenClaw 等 | 先解绑；每个 ClawBot 只能连一个 agent 实例 |
 
 ---
 
@@ -546,12 +546,12 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 设为 `<state>/sessions`。理由：`JsonlSession` **无文件锁**（全仓 `flock` 零命中），
 两进程拿同一 id 会互撕 append。独占目录 + 同 sender 串行 + id 不复用 ⇒ 结构上不可能并发写同一文件。
 
-### D12 Q12 是动手前必须先验证的唯一一条
+### D12 ClawBot 插件对所有用户开放，不构成阻塞
 
-ClawBot 插件路径「我 → 设置 → 插件」，**iOS 与安卓均有**（安卓为使用者实机确认；
-社区资料提到的 iOS 8.0.70+ 下限在安卓上未核实）。列表里有 ⇒ 跑 `weixin-channel login`
-扫码至 `confirmed` 拿 `bot_token` 即验通。**每个 ClawBot 只绑一个微信用户、只能连一个 agent 实例**，
-已绑其它 agent 需先解绑。
+启用路径「我 → 设置 → 插件」，**iOS 与安卓均有**。因此「登录拿不到 `bot_token`」只剩一种真实原因：
+该 ClawBot **已绑到其它 agent**（每个只绑一个微信用户、只能连一个 agent 实例）⇒ 先解绑。
+
+这条不改变任何设计决策，只影响部署第一步（§1.4 第 1 步 `weixin-channel login`）。
 
 ---
 

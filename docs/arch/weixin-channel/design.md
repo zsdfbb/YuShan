@@ -41,6 +41,8 @@
 
 - `session_id` 不在磁盘上现造：它由子进程分配、桥从 stdout 第一行读回。写成 `""` 就是「下条消息开新会话」。
 - `generation` 每次 `/new` 或 `/reset` +1，用来丢弃「用户已经不要了」的在跑回合。
+  **它由 `bridge` 持有并比较**：`run_turn` 返回 `TurnOutcome { gen, .. }`，`bridge` 拿回来自查
+  `outcome.gen == state.users[uid].generation`，不等就丢弃出站（用户已经 `/new` 了）。
 - 一对键一行、无版本号；未知键忽略不报错（前向兼容）。`allowed_users` 缺失或为空 = **拒绝所有人**。
 
 全量写走 `open(tmp, O_CREAT|O_EXCL, 0600)` → `sync_all` → `rename` → fsync 父目录，
@@ -288,7 +290,8 @@ openclaw 的渲染失败分支**就是**只打印 URL（`tmp/openclaw-weixin/src
         │       │   ModelStreamDiscarded → 清空（C2）       │
         │       │   RunFinished.usage    → 唯一用量（C1）   │
         │       │   RunFailed            → 终局             │
-        │       │ 并发 B：typing 心跳，每 25s，上限 150s    │
+        │       │ 并发 B：typing 心跳（按整次 spawn 计）    │
+        │       │   每 25s，全程上限 150s，追问不重置       │
         │       └────────────────────┬────────────────────┘
         │                            ▼
         │              进程退出 + 最后一个终局事件
@@ -315,6 +318,10 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 
 **串行点**：长轮询循环本身、同一 sender 的回合、同一回复的分段发送（乱序会被微信拼成乱码）。
 **并发点**：不同 sender 的回合、typing 心跳与读流、长轮询与所有回合。
+
+**平台**：`flock` 与 `SIGTERM` 都是 Unix 语义，本通道**只支持 Unix**。`state.rs` 的加锁块
+与 turn 收尾的信号处理各自 `#[cfg(unix)]` 隔离，非 Unix 目标给出编译期 `compile_error!`
+与其移植点（`LockFileEx` / `TerminateProcess`），不写一个「能编过但行为错」的 fallback。
 
 ---
 
@@ -347,6 +354,9 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
   变异靶：把缺省当允许 ⇒ 用例看到正文被发送。
 - **M11 · 尺寸有界**：单回合正文缓冲 ≤ 4 MB、单条入站 ≤ 256 KB、`state.json` ≤ 1 MB。
   变异靶：去掉上限 ⇒ 内存无界增长用例失败。
+- **M12 · typing 按 spawn 计**：心跳从 `spawn` 前起算，每 25 s 一次，**整次 spawn 累计 150 s 后停发**；
+  追问不重置计时，终局后必发一次 `status:2`。
+  变异靶：把上限改成按回合重置 ⇒ 追问场景用例看到超过 7 次 `status:1`。
 
 ---
 
@@ -361,7 +371,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 | 同上 + 拷入 32 个 skills | **≈ 0.50 s** | 实测 ⇒ skills 只 +20 ms |
 | 启动期 `/v1/models` 同步往返 | 抖动主因；不可达时 p50 仍 1.2 s | 实测，`main.rs:2882-2891` |
 | 首字可见延迟（发消息 → 第一段正文） | **1–2 s**（启动 1.1 s + 推理首字） | 估算，基于上两行 |
-| 每回合 typing 请求 | 首 1 + 每 25 s 一次，上限 150 s ⇒ ≤ 7 次 | 估算，按 §6.3 参数 |
+| 每次 spawn 的 typing 请求 | 首 1 + 每 25 s 一次，全程上限 150 s ⇒ ≤ 7 次 | 估算；参数见 §4 长任务不变量 |
 | 单会话 `state.json` 增量 | 每用户 ~200 B | 估算，按 §1.1 字段 |
 | 会话 jsonl 增长 | 1000 回合可达几十 MB，无 GC | 估算；`--resume` 装配成本随历史线性增长 |
 | 若改为进程内集成（被否的 B） | 省掉 1.1 s 启动，但需重构 6919 行 `main.rs` | `wc -l` 实测 |
@@ -409,7 +419,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 | 场景 | 断言 | 变异靶 |
 |---|---|---|
 | S1 最小成功 | mock `getupdates` 出一条文本 → mock `sendmessage` 收到正文 | — |
-| S2 长任务 | 子进程 3 分钟不退出 ⇒ 每 25 s 一次 `sendtyping{status:1}`，结束 `status:2` | M11 |
+| S2 长任务 | 子进程 3 分钟不退出 ⇒ 每 25 s 一次 `sendtyping{status:1}`；150 s 后停发；结束 `status:2` | M11 |
 | S3 长回答 | 8000 字回答 ⇒ ≥2 次 `sendmessage`，每段 ≤4000 字素，围栏完整 | M4、M5 |
 | S4 重启续会话 | 跑一回合 → 杀桥 → 重启 → 第二句 argv 含 `--resume <id>` | M6 |
 | **S8 `/new` 断粘性** | 第二句续上后发 `/new` → 第三句 argv **不含** `--resume` | M6 |
@@ -439,7 +449,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 | 删掉 `ModelStreamDiscarded` 的清空 | 正文「ABAB」 | M2 |
 | 切分改用 `chars()` 而非 `graphemes()` | 字素簇 | M4 |
 | 切分去掉围栏闭合 | 围栏 | M5 |
-| typing 硬上限去掉 | S2 的「150 s 后不再发」 | M11 |
+| typing 硬上限去掉 / 改成按回合重置 | S2 的「150 s 后不再发」 | M11 |
 | `generation` 校验去掉 | `/new` 竞态 | M6 |
 | **`--resume` 恒加上 / 恒不加** | S8 / S4 | M6 |
 | **去掉会话文件存在性检查** | S10 | M7 |

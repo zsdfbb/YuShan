@@ -275,6 +275,12 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("yushan_prompt_{tag}_{}_{}", std::process::id(), n))
+    }
+
     /// 造一个只关心 name 的 spec（一句话描述由 `prompt.rs` 按 name 查表提供，`description` 字段本函数不读）。
     fn spec(name: &str) -> ToolSpec {
         ToolSpec::new(name, "（本函数不读这个字段）", serde_json::json!({}))
@@ -347,9 +353,10 @@ mod tests {
     /// 把 `HOME`/`USERPROFILE` 指向一个**不存在**的目录，让全局 `~/.yushan/SYSTEM.md` 不会命中；调用方必须先持有 [`env_lock`]。
     fn no_global_prompt() -> EnvRestore {
         let env = EnvRestore::capture(&["HOME", "USERPROFILE"]);
+        let home = unique_tmp_dir("no_global_home");
         // SAFETY: 调用方持有 env_lock，独占这两个 key 的修改与恢复。
         unsafe {
-            std::env::set_var("HOME", "/nonexistent-yushan-test-home");
+            std::env::set_var("HOME", &home);
             std::env::remove_var("USERPROFILE");
         }
         env

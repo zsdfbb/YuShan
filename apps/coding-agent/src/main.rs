@@ -4799,13 +4799,14 @@ mod tests {
         );
 
         // 主目录存在时仍走主目录档（绝对路径）——确认改动没有把正常路径也换掉（SAFETY: 同上，仍持锁）。
+        let home = unique_tmp_dir("home_probe");
         unsafe {
-            std::env::set_var("HOME", "/tmp/yushan-home-probe");
+            std::env::set_var("HOME", &home);
         }
         let with_home = sessions_dir();
         assert_eq!(
             with_home,
-            PathBuf::from("/tmp/yushan-home-probe/.yushan/sessions"),
+            home.join(".yushan").join("sessions"),
             "有 HOME 时应走主目录档"
         );
     }
@@ -5728,9 +5729,10 @@ mod tests {
     fn custom_prompt_note_requires_both_conditions() {
         let _guard = env_lock();
         let _env = EnvRestore::capture(&["HOME", "USERPROFILE"]);
+        let home = unique_tmp_dir("nonexistent_note_home");
         // SAFETY: 调用方持有 env_lock，独占这两个 key 的修改与恢复。
         unsafe {
-            std::env::set_var("HOME", "/nonexistent-yushan-note-home");
+            std::env::set_var("HOME", &home);
             std::env::remove_var("USERPROFILE");
         }
 

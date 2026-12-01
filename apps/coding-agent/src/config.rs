@@ -760,6 +760,12 @@ mod tests {
     use crate::test_env::{EnvRestore, env_lock};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("yushan_config_{tag}_{}_{}", std::process::id(), n))
+    }
+
     /// 测试侧入口：本模块只验解析结果，诊断行不该落盘（`None` = 不落）。
     fn parse_user_config(data: &str) -> Result<UserConfig, serde_json::Error> {
         super::parse_user_config(data, None)
@@ -1549,9 +1555,10 @@ mod tests {
     fn default_skill_roots_are_project_first_and_never_claude() {
         let _guard = env_lock();
         let _env = EnvRestore::capture(&["HOME", "USERPROFILE"]);
+        let home = unique_tmp_dir("skills_home");
         // SAFETY: 调用方持有 env_lock，独占这两个 key 的修改与恢复。
         unsafe {
-            std::env::set_var("HOME", "/tmp/yushan-skills-home-probe");
+            std::env::set_var("HOME", &home);
             std::env::remove_var("USERPROFILE");
         }
 
@@ -1565,7 +1572,7 @@ mod tests {
         );
         assert_eq!(
             roots[1],
-            PathBuf::from("/tmp/yushan-skills-home-probe/.yushan/skills"),
+            home.join(".yushan").join("skills"),
             "第二条才是用户级"
         );
         assert!(
@@ -1589,19 +1596,20 @@ mod tests {
     #[test]
     fn default_skill_roots_dedup_when_cwd_is_home() {
         let _guard = env_lock();
-        let home = "/tmp/yushan-skills-home-dedup";
+        let home = unique_tmp_dir("skills_home_dedup");
+        let home_str = home.to_string_lossy().into_owned();
         let _env = EnvRestore::capture(&["HOME", "USERPROFILE"]);
         // SAFETY: 调用方持有 env_lock，独占这两个 key 的修改与恢复。
         unsafe {
-            std::env::set_var("HOME", home);
+            std::env::set_var("HOME", &home);
             std::env::remove_var("USERPROFILE");
         }
 
         // cwd == $HOME ⇒ 两条根同一路径，去重成一条。
-        let roots = Config::default_skill_roots(std::path::Path::new(home));
+        let roots = Config::default_skill_roots(std::path::Path::new(&home_str));
         assert_eq!(
             roots,
-            vec![PathBuf::from(format!("{home}/.yushan/skills"))],
+            vec![home.join(".yushan").join("skills")],
             "cwd == HOME 时只应有一条根（去重）：{roots:?}"
         );
 
@@ -1613,7 +1621,7 @@ mod tests {
             PathBuf::from("/work/proj/.yushan/skills"),
             "project 仍必须在第一条"
         );
-        assert_eq!(roots[1], PathBuf::from(format!("{home}/.yushan/skills")));
+        assert_eq!(roots[1], home.join(".yushan").join("skills"));
     }
 
     // 这些用例直接调 `parse_user_config`（传 JSON 字符串），**不碰文件系统**。

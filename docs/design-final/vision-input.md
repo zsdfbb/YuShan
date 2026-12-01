@@ -146,7 +146,7 @@
 | `v` 恒为 1 | `wiring.rs:593` 的 `assert_eq!(meta.v, 1)` | `apps/coding-agent/src/wiring.rs:593` |
 
 **当前状态**：`./scripts/par-test.sh` 全绿（40 个测试二进制，并行度 8）；
-`python3 scripts/vision-mutation.py` **18/18 全部被抓住**（§7.1）。
+`python3 scripts/mutation.py vision` **18/18 全部被抓住**（§7.1）。
 
 ### 5.1 `as_text` 的编译期守护（不是运行期用例）
 
@@ -156,7 +156,7 @@
 
 这条**无法用 `cargo test` 表达**（红的是编译，不是断言）。`as_text_returns_none_for_image_block`
 （`:197`）只锁语义，其 doc 注释明确写了「删臂 ⇒ 本用例不变红，但编译失败」。
-`scripts/vision-mutation.py` **有意不收录**这条变异（理由见 §7.1）：注入后运行期行为不变，只会有
+`scripts/mutation.py` 的 vision 组**有意不收录**这条变异（理由见 §7.1）：注入后运行期行为不变，只会有
 一条永远绿的假 mutant。⇒ 目前**没有任何自动化在跑这条编译检查**，靠代码审查与 D17 纪律保证。
 
 ## 6. 已知边界
@@ -228,11 +228,11 @@ provider 侧提示缓存全部失效，冷启动一次（只影响首回合的 `
 
 ## 7. 变异测试
 
-### 7.1 `scripts/vision-mutation.py`：18 个 mutant，**18/18 全部被抓住**
+### 7.1 `scripts/mutation.py` 的 vision 组：18 个 mutant，**18/18 全部被抓住**
 
-脚本已落盘（`scripts/vision-mutation.py`，603 行），`--list` 给 **18 条**。实现要点：
+数据在 `scripts/mutation.py` 的 `VISION` 表（18 条），`--list` 全量给 68 条、vision 占 18 条。实现要点：
 逐 mutant 前**快照**、跑完**还原**（`finally` 兜底，不用 `git` 命令）；`old` 文本必须**恰好命中
-一次**（`apply_edits`，`:426`–`:442`）—— 命中 0 次即 `InjectionError`，**不算**“被抓住”。
+一次**（`apply_edits`）—— 命中 0 次即 `InjectionError`，**不算**“被抓住”。
 
 | # | 目标 | 包 | 期望红 | 实测 |
 |---|---|---|---|---|
@@ -256,27 +256,25 @@ provider 侧提示缓存全部失效，冷启动一次（只影响首回合的 `
 | 18 | E1：删掉编码后的体积闸门（`media.rs:375`） | 同上 | `truncated_read_is_caught_by_the_encoded_size_gate` | ✅ |
 
 **实测结果：18/18 被抓住**。注入失败的判定是 `InjectionError`（`old` 文本找不到或命中多次），
-**不被当成"通过"也不算"覆盖缺口"**：脚本会以非 0 退出并点名哪条锚点失效（`scripts/vision-mutation.py:426`–`442`）。
+**不被当成"通过"也不算"覆盖缺口"**：脚本会以非 0 退出并点名哪条锚点失效（`scripts/mutation.py:1472` 的 `check_anchors`）。
 这层判定是承重的 —— 锚点随源码演进而失效是常态，静默算绿就是测试套件在做假承诺。
 
 **为什么没有 `as_text()` 的 mutant**：把 `ContentBlock::Image` 臂并进 `_ => None` 后**运行期
 行为不变**（两者都返回 `None`），`cargo test -p ys-core` 全绿 —— 实测确认无任何用例能抓。
 它是**类型层契约**，不是运行期不变量；写进来只会是永远绿的假 mutant。同理
-`Mutant.compile_is_catch` 字段保留但**当前无条目使用**（`scripts/vision-mutation.py:23`–`26`）。
+`Mutant.compile_is_catch` 字段保留但 vision 组**当前无条目使用**（`scripts/mutation.py:71`）。
 
 ### 7.2 已接入 `scripts/verify.sh`
 
-`scripts/verify.sh:60` 的变异循环已列入 `vision-mutation`（与
-`cancellation-mutation wheel-mutation selection-mutation theme-mutation` 同批）⇒
-`./scripts/verify.sh` 会跑到这 18 条。`scripts/verify.sh:32` 的注释说明了它**不需要**别的
-变异脚本共用的前置步骤。
+`scripts/verify.sh` 的变异阶段调用 `python3 scripts/mutation.py`（全量 68 条，vision 18 条在其中）⇒
+`./scripts/verify.sh` 会跑到这 18 条。找不到 `scripts/mutation.py` 时它会大声失败，不静默跳过。
 
 ### 7.3 手工运行方式
 
 ```
-python3 scripts/vision-mutation.py        # 全部 18 条
-python3 scripts/vision-mutation.py --list # 只列清单
-python3 scripts/vision-mutation.py 8      # 只跑第 8 条
+python3 scripts/mutation.py vision       # 只跑 vision 组 18 条
+python3 scripts/mutation.py --list       # 只列清单
+python3 scripts/mutation.py vision 8     # 只跑该组第 8 条
 ```
 
 ## 8. 未做 / 不做

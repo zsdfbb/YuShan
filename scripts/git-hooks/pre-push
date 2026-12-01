@@ -9,7 +9,7 @@
 #
 # # 安装
 #
-#   ./scripts/install-hooks.sh
+#   ./scripts/install.sh hooks
 #
 # git 不从仓库里自动加载钩子（`.git/hooks` 是本地目录），必须显式安装。
 #

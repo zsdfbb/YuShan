@@ -83,8 +83,9 @@ YuShan/
   - ⚠️ 直接跑 `cargo test --workspace` **不算跑过测试**；只在需要 cargo 原生输出（如 `--ignored` 的 e2e、基准）时单独用它。
 - `cargo nextest run --workspace` — 已装（`~/.cargo/bin`）。每用例独立进程、隔离更严，但本机 fork 贵 ⇒ **≈14.1s**，比脚本慢；需要重试 / 慢测试报告时用它。
 - `./scripts/build-baseline.sh <label>` — 构建耗时基线（冷 / 改底层 crate / 改叶文件 / 无改动），对比构建配置收益用
-- `python3 scripts/cancellation-mutation.py` — **取消链路的变异测试**（ADR-0046）：注入 12 处 bug ⇒ 期望用例变红；一次跑完全部并给汇总表（`--list` 只列清单，数字参数只跑指定编号）
-- `python3 scripts/wheel-mutation.py` — **滚轮接管的变异测试**（ADR-0050）：注入 6 处 bug ⇒ 期望用例变红
+- `python3 scripts/mutation.py` — **变异测试的唯一入口**：68 个注入点分 6 组（cancellation 12 / goal 11 / selection 13 / theme 3 / vision 18 / wheel 11），注入 bug ⇒ 期望用例变红。`--list` 只列清单、`--check-anchors` 只做锚点自检（不编译）、`<组名>` 只跑该组、`<组名> 3 7` 只跑该组指定编号。⚠️ 单个全量跑要几分钟（每条都重编译），收尾验证时跑 |
+- `./scripts/install.sh [coding-agent|weixin-channel|hooks]` — 从本仓源码构建并安装（默认 `coding-agent`），`--dry-run` 看计划、`--uninstall` 卸载、`--dest DIR` 换目录、`--with-skills` 顺带铺 skill；`hooks` 目标装 git 钩子（写 `core.hooksPath`，不构建）
+- `python3 scripts/audit.py <comments|cost|cd-rate|ram>` — 只读审计工具集：注释规则 / 会话成本拆解 / `cd` 前缀率 / 启动内存对比。参数见 `audit.py <子命令> --help`
 - `./scripts/install-skills.sh` — 把仓库 `skills/` 下的 skill 铺进 `~/.yushan/skills`（默认**软链**，`git pull` 即生效；`--copy` 改复制、`--dest` 换目标、`--list` 列清单、`--dry-run` 预演）。**不覆盖**目标已有的非本仓库条目。重启 agent 后生效（skill 目录只在启动期扫一次）
 - `cargo run -p ys-coding-agent` — 交互式 TUI
 - `cargo run -p ys-coding-agent -- --resume [<id>]` — 恢复既有会话（**默认新会话**；裸 `--resume` 列表选择，`--resume <id>` 指定 id / 路径；`=` 形态已移除）
@@ -142,7 +143,7 @@ YuShan/
     其余一切（含其它文件的 `//!`、所有 `///`、所有 `//`）仍受一行上限。
   - 禁止：连续 `//` 块 > 1 行、无主的 `// TODO`、被注释掉的代码。
   - 长 rationale 的落点是 `docs/`（`design-final` / `adr`），不是注释。
-  - 存量已按本规则全仓清理一次；`python3 scripts/comment-audit.py` 是唯一的审计口径（只读，`--paths` / `--json` 供派发用）。
+  - 存量已按本规则全仓清理一次；`python3 scripts/audit.py comments` 是唯一的审计口径（只读，`--paths` / `--json` 供派发用）。
 - **注释只写当前设计 —— 不写历史，也不写竞品**：
   - **要写**：这段代码**现在**的行为契约、不变量、约束；以及**属于本设计自身**的取舍理由（依赖方向、性能、安全、数据格式）。用现在时或条件句（「若 X 则 Y」）。
   - **不写**：**变更叙事**（「曾经在这里…」「以前是…」「修过…」「长期未被发现」）；**拿别的产品的做法当本设计的理由**（「X 是这么做的」「X 用 80%，我们取中」）。

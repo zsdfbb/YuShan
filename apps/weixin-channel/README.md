@@ -31,9 +31,9 @@ cargo build -p ys-weixin-channel
 装到 `~/.local/bin`（而不是跑 `target/debug`）：
 
 ```console
-$ ./scripts/install-weixin.sh            # 构建 release 并安装
-$ ./scripts/install-weixin.sh --dry-run  # 只看计划
-$ ./scripts/install-weixin.sh --uninstall
+$ ./scripts/install.sh weixin-channel            # 构建 release 并安装
+$ ./scripts/install.sh weixin-channel --dry-run  # 只看计划
+$ ./scripts/install.sh weixin-channel --uninstall
 ```
 
 脚本装完会检查 PATH 里的 `ys-coding-agent`：缺了只提示、不代装。

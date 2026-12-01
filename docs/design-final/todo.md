@@ -190,7 +190,7 @@
 
 ### 1.11 变异测试
 
-`scripts/goal-mutation.py` 共 **11** 条：判据（空清单反转 / `GoalReached` 错报 `AllDone`）、
+`scripts/mutation.py` 的 goal 组共 **11** 条：判据（空清单反转 / `GoalReached` 错报 `AllDone`）、
 预算（收卷前先 `consume` / 无目标也设上限 / 目标块含回合序号）、提醒（去掉上限）、
 注入（自愈分支 / revision / 空清单）。**11/11 全红**。
 
@@ -247,8 +247,8 @@
 
 理由：`todo` 工具的回喂块与 `injection_text` 里的渲染**同源**（同 `items`、同 `revision`），
 它还在历史里就说明模型已经看得见这一版清单 —— 只扫 `Text` 会在「模型刚写完清单」的那个回合边界
-多注一份完全相同的块。变异测试「去掉 revision 检查」（`scripts/goal-mutation.py:282`）与
-「空清单也注入」（`:297`）守这条判据的两个方向。
+多注一份完全相同的块。变异测试「去掉 revision 检查」（`scripts/mutation.py:597`）与
+「空清单也注入」（`scripts/mutation.py:614`）守这条判据的两个方向。
 
 ### 2.5 `follow_up_text`：输入由推进理由决定，两个入口共用
 
@@ -312,4 +312,4 @@ TUI 在 `app_loop.rs:861-870` 直接构造 `Message`。追问回合**不再**「
 | 两条入口接线 | `apps/coding-agent/src/app_loop.rs:783-1004`、`apps/coding-agent/src/main.rs:2320` |
 | 工具表位次（16 / 11） | `apps/coding-agent/src/toolset.rs:811-880`、`apps/coding-agent/src/assembly.rs:237-280` |
 | 多回合不死锁 | `apps/coding-agent/src/main.rs:4649` |
-| 变异测试清单 | `scripts/goal-mutation.py` |
+| 变异测试清单 | `scripts/mutation.py`（goal 组 11 条） |

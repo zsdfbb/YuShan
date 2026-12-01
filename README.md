@@ -59,10 +59,10 @@ $ ys-coding-agent --json "跑一遍测试"    # 事件流，给别的程序吃
 
 同一台机器（Ryzen 9 7945HX，Linux 7.0），每个 CLI 在伪终端里起来，等 6 秒，
 按进程名把相关进程的 `VmRSS` 加起来，每种跑 3 遍取范围。
-脚本在 [`scripts/ram-compare.py`](scripts/ram-compare.py)，一遍不到 10 秒：
+脚本在 [`scripts/audit.py`](scripts/audit.py) 的 `ram` 子命令，一遍不到 10 秒：
 
 ```console
-$ python3 scripts/ram-compare.py --rounds 3 -v
+$ python3 scripts/audit.py ram --rounds 3 -v
 ```
 
 两个容易被测错的地方，脚本里都处理了：
@@ -196,7 +196,7 @@ docs/        设计、决策记录、现状文档
 ## 开发
 
 ```console
-$ ./scripts/install-hooks.sh   # 装 pre-push 钩子（clone 后跑一次；推送前自动跑测试）
+$ ./scripts/install.sh hooks   # 装 pre-push 钩子（clone 后跑一次；推送前自动跑测试）
 $ ./scripts/cargo-build.sh     # 构建（别直接用 cargo build，有增量垃圾清理）
 $ ./scripts/par-test.sh        # 跑全部测试，约 7 秒
 $ ./scripts/verify.sh          # 完整门：测试 + 变异测试（发版 / 改关键逻辑前）

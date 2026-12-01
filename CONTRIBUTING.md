@@ -169,7 +169,7 @@ Loop       按什么规则推进
   那一句，其余不写**。只写读代码读不出来的东西（不变量、外部契约、踩过的坑）。
   **唯一例外：`src/lib.rs` 的 `//!` 模块头不限行数**（crate 级契约的唯一落点）。
   禁止连续 `//` 块 > 1 行、无主 `// TODO`、被注释掉的代码。
-  审计口径：`python3 scripts/comment-audit.py`（只读，支持 `--paths` / `--json`）。
+  审计口径：`python3 scripts/audit.py comments`（只读，支持 `--paths` / `--json`）。
 - **注释只写当前设计**——不写变更叙事（「以前是…」「修过…」），不拿别的产品当理由。
   设计的 why 进 `docs/adr/`，变更过程进 `git log`
 - **测试隔离**（踩过坑）：临时目录名必须含进程内原子序号 + `process::id()`；
@@ -196,13 +196,14 @@ $ cargo test -p ys-coding-agent --test e2e_skills -- --ignored --nocapture  # sk
 
 **关键逻辑要做变异测试**：注入 bug 验证测试能抓到。本项目多个真 bug（死锁、UTF-8 损坏、
 `/new` 失效、单击冻结视窗）都是「测试全绿时依然存在」，靠变异测试与端到端复现才暴露。
-仓库里现成的变异脚本（每个都会跑完给汇总表，并保证还原）：
+仓库里现成的变异入口（跑完给汇总表，并保证还原）：
 
 ```console
-$ python3 scripts/cancellation-mutation.py   # 取消链路（ADR-0046），12 处注入
-$ python3 scripts/wheel-mutation.py          # 滚轮接管（ADR-0050），6 处注入
-$ python3 scripts/selection-mutation.py      # TUI 选区
-$ python3 scripts/theme-mutation.py          # 配色主题
+$ python3 scripts/mutation.py              # 全部 68 条，6 组
+$ python3 scripts/mutation.py --list       # 只列清单
+$ python3 scripts/mutation.py wheel        # 只跑一组（cancellation / goal / selection / theme / vision / wheel）
+$ python3 scripts/mutation.py cancellation 3 7   # 只跑该组指定编号
+$ python3 scripts/mutation.py --check-anchors    # 只做锚点自检（不编译、不改文件）
 ```
 
 PR 里请写明：跑了哪些测试、多少条通过、做过哪些变异注入。**不要为了让测试变绿去放宽断言**——
@@ -254,8 +255,8 @@ ADR: docs/adr/0057-input-selection-and-system-clipboard.md
 **先装一次钩子**（git 不从仓库自动加载钩子，clone 后必须手动跑一次）：
 
 ```console
-$ ./scripts/install-hooks.sh          # core.hooksPath = scripts/git-hooks
-$ ./scripts/install-hooks.sh --status # 确认已装
+$ ./scripts/install.sh hooks          # core.hooksPath = scripts/git-hooks
+$ ./scripts/install.sh hooks --status # 确认已装
 ```
 
 装好后 `git push` 会自动跑 `./scripts/verify.sh --tests-only`（约 10–12s）。**只跑测试，

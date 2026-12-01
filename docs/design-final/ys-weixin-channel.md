@@ -148,9 +148,9 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 ## 7. 安装
 
 ```console
-$ ./scripts/install-weixin.sh          # 构建 release，装到 ~/.local/bin
-$ ./scripts/install-weixin.sh --dry-run
-$ ./scripts/install-weixin.sh --uninstall
+$ ./scripts/install.sh weixin-channel          # 构建 release，装到 ~/.local/bin
+$ ./scripts/install.sh weixin-channel --dry-run
+$ ./scripts/install.sh weixin-channel --uninstall
 ```
 
 脚本装完会检查 PATH 里的 `ys-coding-agent`：缺了只打印一行提示，**不代装**

@@ -1148,7 +1148,7 @@ App::set_theme(kind)                       // 唯一入口
 | `state.rs` / `view.rs` / `app_loop.rs` / `capabilities.rs` | 旧 `state.json`（无 `theme` 键）仍解析且不丢老字段；`state.json` → 视图 → `App`；未知主题名回落默认；`SetTheme` 真落盘 + 真更新镜像 + 非法名不改镜像；`login` / `logout` 不清 `theme` | `login` 整份重建 `AppState` |
 | `ys-protocol/src/request.rs` | 往返逐字节保真，且钉住线格式（变体名 `SetTheme` + 字段名 `theme`） | 改变体名 / 字段名 |
 
-**变异脚本 `scripts/theme-mutation.py`** 三条注入，全部实测「红（抓到）」：
+**变异脚本 `scripts/mutation.py` 的 theme 组**三条注入，全部实测「红（抓到）」：
 
 1. **M1** 删 `App::set_theme` 里的 `md_cache.set_theme(...)` → `app::tests::test_set_theme_invalidates_both_caches`
 2. **M2** `login` 整份重建 `AppState` 清掉 `theme` → `capabilities::tests::test_login_and_logout_preserve_theme`
@@ -1160,7 +1160,7 @@ App::set_theme(kind)                       // 唯一入口
   会以退出码 0 静默通过，被当成「测试抓不到」的反面（假红）。
 - **`ys-coding-agent` 没有 lib target**（单测长在 bin crate 里）⇒ 对该 crate 必须用 `--bins`；
   `cargo test --lib` 会显示「running 0 tests」并**静默通过**。
-- 与 `wheel-mutation.py` 不同，本脚本**不用 `git checkout --` 还原**（注入落在尚未提交的工作区，整份还原则
+- 与其他组不同，theme 组**不用 `git checkout --` 还原**（注入落在尚未提交的工作区，整份还原则
   会抹掉整批改动）：它在内存里保存原文、`finally` 写回，粒度是「只还原自己动过的那一处」。
 
 #### 分歧与已知限制（逐条，缺一即文档滞后）

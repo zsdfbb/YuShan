@@ -30,3 +30,6 @@ thiserror = "2"
 aes = "0.8"
 base64 = "0.22"
 md-5 = "0.10"
+heic-rs = "0.1"
+# 只要 JPEG 编码器，不拉整套格式解码器。
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

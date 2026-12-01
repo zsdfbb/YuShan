@@ -2,6 +2,7 @@
 
 pub mod aes;
 pub mod cdn;
+pub mod heic;
 pub mod mime;
 pub mod store;
 
@@ -93,12 +94,31 @@ async fn image_note(http: &reqwest::Client, img: &ImageItem, dir: &Path, limit: 
         Ok(bytes) => bytes,
         Err(err) => return fail_note(LABEL, &err),
     };
+    let (bytes, converted) = if heic::is_heic(&bytes) {
+        match tokio::task::spawn_blocking(move || heic::to_jpeg(&bytes)).await {
+            Ok(Ok(jpeg)) => (jpeg, true),
+            Ok(Err(e)) => {
+                return fail_note(LABEL, &MediaError::Transport(format!("HEIC 转码失败：{e}")));
+            }
+            Err(e) => {
+                return fail_note(
+                    LABEL,
+                    &MediaError::Transport(format!("HEIC 转码任务失败：{e}")),
+                );
+            }
+        }
+    } else {
+        (bytes, false)
+    };
     let kind = mime::detect_image_mime(&bytes);
     let path = store::unique_path(dir, &format!("image.{}", image_ext(kind)));
     if let Err(err) = tokio::fs::write(&path, &bytes).await {
         return fail_note(LABEL, &MediaError::Io(err));
     }
     let mut note = format!("[{LABEL}] {}（{kind}）", path.display());
+    if converted {
+        note.push_str("，由 HEIC 转换");
+    }
     if kind == "application/octet-stream" {
         note.push_str("，格式不受支持");
     }
@@ -183,6 +203,7 @@ fn image_ext(mime: &str) -> &'static str {
         "image/png" => "png",
         "image/gif" => "gif",
         "image/webp" => "webp",
+        "image/heic" => "heic",
         _ => "bin",
     }
 }
@@ -562,5 +583,124 @@ mod tests {
             .next()
             .expect("路径");
         assert_eq!(std::fs::read(path).expect("文件已落盘"), plain);
+    }
+
+    fn note_path(note: &str) -> &str {
+        note.trim_start_matches("[图片] ")
+            .split('（')
+            .next()
+            .expect("路径")
+    }
+
+    fn heic_header() -> Vec<u8> {
+        let mut buf = vec![0, 0, 0, 24];
+        buf.extend_from_slice(b"ftypheic");
+        buf.extend_from_slice(&[0, 0, 0, 0]);
+        buf
+    }
+
+    fn real_jpeg() -> Vec<u8> {
+        let img = image::RgbImage::from_raw(8, 8, vec![0x40; 8 * 8 * 3]).expect("构造像素");
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut out),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("编码 JPEG");
+        out
+    }
+
+    /// 系统自带的 HEIC 样本；缺失时返回 None 由调用方跳过。
+    fn heic_sample() -> Option<Vec<u8>> {
+        let sample = Path::new("/System/Library/Desktop Pictures/Mac Blue.heic");
+        if !sample.exists() {
+            eprintln!("跳过：本机无 HEIC 样本 {}", sample.display());
+            return None;
+        }
+        Some(std::fs::read(sample).expect("读取 HEIC 样本"))
+    }
+
+    fn dir_entries(dir: &Path) -> usize {
+        let inbound = store::media_dir(dir);
+        match std::fs::read_dir(&inbound) {
+            Ok(entries) => entries.count(),
+            Err(_) => 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn image_note_converts_heic_to_jpeg() {
+        let Some(heic) = heic_sample() else {
+            return;
+        };
+        let mock = Mock::start(move |_| Reply::ok(heic.clone()));
+        let dir = tmp_dir("heic-ok");
+
+        let got = download_inbound(
+            &reqwest::Client::new(),
+            &[image_item(media_at(&mock.base, "/download?p=heic"))],
+            &dir,
+            crate::config::DOWNLOAD_HARD_CAP,
+        )
+        .await
+        .expect("下载成功");
+
+        let note = only_note(&got);
+        assert!(note.contains("由 HEIC 转换"), "{note}");
+        assert!(note.contains("image/jpeg"), "{note}");
+        let path = note_path(note);
+        assert!(path.ends_with(".jpg"), "{path}");
+        let saved = std::fs::read(path).expect("转码结果已落盘");
+        assert_eq!(&saved[..3], &[0xFF, 0xD8, 0xFF], "必须是真 JPEG");
+        assert_eq!(dir_entries(&dir), 1, "只应落一个文件");
+    }
+
+    #[tokio::test]
+    async fn image_note_keeps_jpeg_unchanged() {
+        let plain = real_jpeg();
+        let served = plain.clone();
+        let mock = Mock::start(move |_| Reply::ok(served.clone()));
+        let dir = tmp_dir("heic-skip");
+
+        let got = download_inbound(
+            &reqwest::Client::new(),
+            &[image_item(media_at(&mock.base, "/download?p=jpg"))],
+            &dir,
+            crate::config::DOWNLOAD_HARD_CAP,
+        )
+        .await
+        .expect("下载成功");
+
+        let note = only_note(&got);
+        assert!(!note.contains("由 HEIC 转换"), "{note}");
+        let path = note_path(note);
+        assert!(path.ends_with(".jpg"), "{path}");
+        assert_eq!(
+            std::fs::read(path).expect("文件已落盘"),
+            plain,
+            "不得重编码"
+        );
+    }
+
+    #[tokio::test]
+    async fn image_note_heic_failure_reports_clearly() {
+        let mut bad = heic_header();
+        bad.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+        let mock = Mock::start(move |_| Reply::ok(bad.clone()));
+        let dir = tmp_dir("heic-bad");
+
+        let got = download_inbound(
+            &reqwest::Client::new(),
+            &[image_item(media_at(&mock.base, "/download?p=bad"))],
+            &dir,
+            crate::config::DOWNLOAD_HARD_CAP,
+        )
+        .await
+        .expect("单条失败不算整体失败");
+
+        let note = only_note(&got);
+        assert!(note.contains("HEIC 转码失败"), "{note}");
+        assert_eq!(dir_entries(&dir), 0, "失败不得落盘：{note}");
     }
 }

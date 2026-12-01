@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use super::heic;
+
 /// 出站媒体种类：决定 getuploadurl 的 media_type 与消息 item 类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -33,6 +35,8 @@ pub fn detect_image_mime(head: &[u8]) -> &'static str {
         "image/gif"
     } else if head.len() >= 12 && head.starts_with(b"RIFF") && &head[8..12] == b"WEBP" {
         "image/webp"
+    } else if heic::is_heic(head) {
+        "image/heic"
     } else {
         "application/octet-stream"
     }
@@ -110,6 +114,14 @@ mod tests {
             detect_image_mime(b"RIFF\x24\x00\x00\x00WAVEfmt "),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn detect_image_mime_heic() {
+        let mut head = vec![0, 0, 0, 24];
+        head.extend_from_slice(b"ftypheic");
+        head.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(detect_image_mime(&head), "image/heic");
     }
 
     #[test]

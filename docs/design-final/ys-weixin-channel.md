@@ -127,9 +127,16 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 
 ## 6.1 媒体收发的已知缺口
 
-- **HEIC 入站不可见**：微信 iOS 客户端发图可能是 HEIC。落盘后 `ys-core::sniff_image`
-  （`crates/ys-core/src/media.rs:60-87`）只认 PNG / GIF / BMP / WebP / TIFF / JPEG，
-  故 `view_image` 会回 `not a supported image`。当前只落盘并告知格式不支持，不做转码。
+- **HEIC 入站已转码**：微信 iOS 客户端发图可能是 HEIC，而 `ys-core::sniff_image`
+  （`crates/ys-core/src/media.rs:60-87`）只认 PNG / GIF / BMP / WebP / TIFF / JPEG —— 落盘原样
+  HEIC 会让 `view_image` 回 `not a supported image`。故落盘**前**转码：`media/heic.rs` 的
+  `is_heic` 按 major_brand 判定，`to_jpeg` 解码后缩到长边 ≤ 2048 再编码 JPEG，产出 `image.jpg`
+  并在 note 标注「由 HEIC 转换」。转码在 `spawn_blocking` 里跑（9.3 MB / 6016×6016 实测
+  6.8 s，直接跑会堵死 tokio worker），失败则 `fail_note` 且**不落盘**。
+  小图不放大（`fit_within` 先判尺寸）：120×120 实测 21 ms、尺寸原样。
+  7 种 `PixelLayout` 全部显式处理，`Bgr8`/`Bgra8` 做 R/B 通道交换（直接当 RGB 会静默错色），
+  16bit 取高字节降位。`crates/` 零改动 —— 转码发生在入站，`view_image` 拿到时已是标准 JPEG。
+  仍存缺口：**出站 HEIC 不转码**（`send` 原样上传），且真机未验。
 - **`send` 拿不到 agent 真实身份**：`send` 是独立进程，靠 env `YUSHAN_WEIXIN_SEND_TO`
   （桥在 `bridge.rs` 的 `run_and_reply` 注入）确定收件人；缺 env 时退化为「`updated_at`
   最大的用户」，同一时刻多用户并发可能发错人。

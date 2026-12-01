@@ -229,13 +229,62 @@ src/cmd_send.rs  # send 子命令：读 state → 校验 → 上传 → 发消�
 2. **出站**：`ys-coding-agent` 要发文件时**经桥**（工具调用或命令脚本皆可）。
 3. **上限**：跟随微信，不用内存硬上限做约束。
 
-## 7. 已知缺口
+## 7. HEIC 转码
 
-**HEIC 入站不可见**。微信 iOS 客户端发图可能是 HEIC。`mime.rs` 把 `.heic` 归为图片，但
-`ys-core::sniff_image`（`crates/ys-core/src/media.rs:60-87`）只认 PNG / GIF / BMP / WebP / TIFF / JPEG，
-所以 `view_image` 会回 `not a supported image`。
+微信 iOS 客户端发图可能是 HEIC。`ys-core::sniff_image`（`crates/ys-core/src/media.rs:60-87`）
+只认 PNG / GIF / BMP / WebP / TIFF / JPEG，`view_image` 会回 `not a supported image`。
+且视觉模型只接受 PNG / JPEG / GIF / WebP（`is_vision_supported`，`:31-33`）。
 
-当前处置：落盘并告知 agent 路径与「格式不受支持」。转码属另一件事（需新依赖），不在本次范围。
+**因此必须真转码，不能只做嗅探认识**。
+
+### 7.1 方案
+
+入站图片落盘前插入一步：若字节是 HEIC ⇒ 解码 → 缩到长边 ≤ 2048 → 编码 JPEG ⇒ 落盘 `.jpg`。
+
+```
+下载解密 → 是 HEIC？ ─否→ 原样落盘（现有路径）
+                └是→ heic-rs 解码 → thumbnail(2048) → JPEG 编码 → 落盘 .jpg
+```
+
+插入点在 `media/mod.rs` 的 `image_note`：拿到 `bytes` 之后、`store::unique_path` 之前。
+**不动 `crates/` 任何代码** —— `view_image` 拿到的已经是 JPEG。
+
+### 7.2 HEIC 魔数
+
+```
+偏移 [4..8]  == b"ftyp"
+偏移 [8..12] ∈ {heic, heix, hevc, hevx, heim, heis, hevm, hevs, mif1, msf1}
+```
+
+只用 `major_brand` 判，**不再看兼容品牌**：实测 6 个 macOS 自带 HEIC，`major_brand` 全是 `heic`，
+而 `mif1` 等兼容品牌亦可能出现在纯 AVIF 里，看了反而误判。
+
+### 7.3 代价（实测）
+
+本机 `Mac Blue.heic`（9.3 MB，6016×6016）：
+
+| 阶段 | 耗时 |
+|---|---|
+| `heic-rs` 解码 | 3.6s（产出 108 MB RGB） |
+| `thumbnail(2048)` | 2.6s |
+| JPEG 编码 | 0.7s |
+| **合计** | **≈7s**，输出 256 KB |
+
+12MP iPhone 照片（4032×3024）像素内存约 35 MB。
+
+### 7.4 新增依赖
+
+```toml
+heic-rs = "0.1"                                    # 纯 Rust，无 C，MIT/Apache
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+```
+
+长边上限 2048 写成常量 `HEIC_MAX_EDGE`，可按需调整。
+
+### 7.5 失败处置
+
+转码失败（损坏的 HEIC / 超长耗时）⇒ 按现有 `fail_note` 报错，**不静默落盘原始 HEIC**。
+理由：落了也用不了，不如说清楚。
 
 ## 8. 已确认的取舍
 

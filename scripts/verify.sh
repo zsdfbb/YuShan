@@ -25,14 +25,11 @@
 #
 # # 变异脚本的前置约束
 #
-# `selection-mutation.py` 要求 `selection.rs` / `events.rs` **无未提交改动**
-# （它在启动时快照这两份源码）。故本脚本在跑变异前不检查工作区，由各脚本
-# 自己把关；带着未提交改动跑会在前置阶段硬失败，属预期行为。
-#
-# `vision-mutation.py` **不要**这个前置：它与 `cancellation-mutation.py` 一样靠
-# **进程内快照**还原（不用 `git checkout`），因此可以带着未提交改动跑。
-# 它在跑第一个 mutant 之前会做一遍**锚点自检**：任何 `old` 文本不再唯一命中就
-# 整体失败（退出码 1）—— 那是「代码变了而脚本没跟上」，必须算失败。
+# `scripts/mutation.py` 是唯一的变异入口（68 个变异点分 6 组）。
+# `selection` / `theme` 组要求目标源码**无未提交改动**（启动时快照）；其余组靠
+# **进程内快照**还原，可以带着未提交改动跑。跑第一个 mutant 之前它会做一遍
+# **锚点自检**：任何 `old` 文本不再唯一命中就整体失败（退出码 1）—— 那是「代码变了
+# 而脚本没跟上」，必须算失败。
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
@@ -57,17 +54,21 @@ fi
 
 if [ "$tests_only" -eq 0 ]; then
     printf '\n=== 2/2 变异测试（注入 bug，期望测试变红）===\n'
-    for s in scripts/*-mutation.py; do
-        [ -f "$s" ] || continue
-        name=$(basename "$s" .py)
-        printf '\n--- %s ---\n' "$name"
-        if python3 "$s"; then
-            printf '✓ %s\n' "$name"
+    # 显式检查而非 glob：glob 无匹配时返回字面量，`[ -f ]` 为假就静默跳过，
+    # 于是 verify 谎报「通过」而变异测试从未运行。
+    mut_runner=scripts/mutation.py
+    if [ ! -f "$mut_runner" ]; then
+        printf '✗ 找不到 %s —— 变异测试无法运行\n' "$mut_runner"
+        fail=1
+    else
+        printf '\n--- mutation ---\n'
+        if python3 "$mut_runner"; then
+            printf '✓ mutation\n'
         else
-            printf '✗ %s 有未抓到（或锚点失效）\n' "$name"
+            printf '✗ mutation 有未抓到（或锚点失效）\n'
             fail=1
         fi
-    done
+    fi
 fi
 
 if [ "$fail" -ne 0 ]; then

@@ -13,7 +13,7 @@
 #
 # # 用法
 #
-#   ./scripts/verify.sh                # 全量：测试 + 5 个变异脚本
+#   ./scripts/verify.sh                # 全量：测试 + 全部变异脚本
 #   ./scripts/verify.sh --tests-only   # 只跑测试（改动很小、想快速过一遍时）
 #   ./scripts/verify.sh --jobs 4       # 传给 par-test.sh 的并行度
 #
@@ -57,12 +57,14 @@ fi
 
 if [ "$tests_only" -eq 0 ]; then
     printf '\n=== 2/2 变异测试（注入 bug，期望测试变红）===\n'
-    for s in cancellation-mutation wheel-mutation selection-mutation theme-mutation vision-mutation; do
-        printf '\n--- %s ---\n' "$s"
-        if python3 "scripts/$s.py"; then
-            printf '✓ %s\n' "$s"
+    for s in scripts/*-mutation.py; do
+        [ -f "$s" ] || continue
+        name=$(basename "$s" .py)
+        printf '\n--- %s ---\n' "$name"
+        if python3 "$s"; then
+            printf '✓ %s\n' "$name"
         else
-            printf '✗ %s 有未抓到（或锚点失效）\n' "$s"
+            printf '✗ %s 有未抓到（或锚点失效）\n' "$name"
             fail=1
         fi
     done

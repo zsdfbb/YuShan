@@ -120,9 +120,23 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 - **`run` 存续期间 `status` / `allow` 的并发行为只做了单进程验证**：用「持排他锁的
   `StateFile` 活着」模拟 `run`，覆盖了锁共存与读改写落盘，但没有起真 `run` 进程。
 - `send_text` 的真 HTTP 与段间 80 ms（只测了抽出的 `plan_segments`）
-- **文件与图片收发**：`ImageItem` / `VoiceItem` / `FileItem` / `VideoItem` 在
-  `ilink/proto.rs` 里都是**空结构体**（无字段），且 `inbound_text`（`bridge.rs`）只取
-  `text_item`，其他 item 类型整条丢弃 —— 用户发图片/文件会**静默无响应**。出站也只发文本。
+- **文件与图片收发已实现，但真机未验**。协议字段已按参考实现填实（`ilink/proto.rs`），
+  入站落盘到 `<state>/media/inbound/` 并把路径拼进 prompt，出站走 `send` 子命令。
+  mock 覆盖了协议交互（164 + 40 用例），**但未对真实微信服务端收发过任何媒体** ——
+  这是本次最大的未验项，见 §6.1。
+
+## 6.1 媒体收发的已知缺口
+
+- **HEIC 入站不可见**：微信 iOS 客户端发图可能是 HEIC。落盘后 `ys-core::sniff_image`
+  （`crates/ys-core/src/media.rs:60-87`）只认 PNG / GIF / BMP / WebP / TIFF / JPEG，
+  故 `view_image` 会回 `not a supported image`。当前只落盘并告知格式不支持，不做转码。
+- **`send` 拿不到 agent 真实身份**：`send` 是独立进程，靠 env `YUSHAN_WEIXIN_SEND_TO`
+  （桥在 `bridge.rs` 的 `run_and_reply` 注入）确定收件人；缺 env 时退化为「`updated_at`
+  最大的用户」，同一时刻多用户并发可能发错人。
+- **允许根 = 会话 cwd 及子目录**：canonicalize 后按 `Path::starts_with` 分量比较
+  （`cmd_send.rs` 的 `ensure_within_root`），拦住 `../` 逃逸、前缀陷阱与符号链接逃逸。
+- **`send` 的真实上传未验**：`getuploadurl` → AES 加密 → CDN 上传 → `sendmessage`
+  全链路只在 mock 上跑过 image 一路；file / video 只到消息构造单测。
 
 ## 7. 安装
 

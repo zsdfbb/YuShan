@@ -22,6 +22,7 @@ pub const PATH_UPDATES: &str = "ilink/bot/getupdates";
 pub const PATH_SEND_MESSAGE: &str = "ilink/bot/sendmessage";
 pub const PATH_CONFIG: &str = "ilink/bot/getconfig";
 pub const PATH_SEND_TYPING: &str = "ilink/bot/sendtyping";
+pub const PATH_GET_UPLOAD_URL: &str = "ilink/bot/getuploadurl";
 
 #[derive(Debug, thiserror::Error)]
 pub enum IlinkError {
@@ -65,6 +66,10 @@ impl IlinkClient {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
     }
 
     pub async fn get_bot_qrcode(&self) -> Result<QRCodeResp, IlinkError> {
@@ -157,6 +162,24 @@ impl IlinkClient {
             .unwrap_or_default();
         check_codes(resp.ret, resp.errcode, resp.errmsg)?;
         Ok(())
+    }
+
+    /// 请求 CDN 上传预签名 URL；空响应体视为协议错误。
+    pub async fn get_upload_url(
+        &self,
+        req: &GetUploadUrlReq,
+    ) -> Result<GetUploadUrlResp, IlinkError> {
+        let timeout = Some(Duration::from_secs(crate::config::CDN_FETCH_TIMEOUT_SECS));
+        let resp: GetUploadUrlResp = self
+            .post(PATH_GET_UPLOAD_URL, req, timeout)
+            .await?
+            .ok_or_else(|| IlinkError::Business {
+                ret: None,
+                errcode: None,
+                errmsg: "getuploadurl 响应体为空".into(),
+            })?;
+        check_codes(resp.ret, resp.errcode, resp.errmsg.clone())?;
+        Ok(resp)
     }
 
     fn endpoint(&self, path: &str) -> String {

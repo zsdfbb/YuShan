@@ -1,8 +1,10 @@
 //! 入口：子命令分派。
 
 mod bridge;
+mod cmd_send;
 mod config;
 mod ilink;
+mod media;
 mod outbound;
 mod qr;
 mod render;
@@ -28,6 +30,7 @@ const USAGE: &str = "\
   run      长轮询微信消息并驱动 ys-coding-agent
   status   打印当前登录与白名单状态
   allow    把微信用户加入白名单
+  send <路径> [--text 说明]  发送文件或图片给最近活跃的微信用户
 ";
 
 /// 驱动回合的外部可执行文件名，必须在 PATH 里。
@@ -48,6 +51,7 @@ fn dispatch(args: &[String]) -> ExitCode {
         "run" => cmd_run(),
         "status" => cmd_status(),
         "allow" => cmd_allow(args.get(1).map(String::as_str)),
+        "send" => cmd_send::run(&args[1..]),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -211,7 +215,7 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn runtime() -> Option<tokio::runtime::Runtime> {
+pub fn runtime() -> Option<tokio::runtime::Runtime> {
     match tokio::runtime::Runtime::new() {
         Ok(runtime) => Some(runtime),
         Err(err) => {

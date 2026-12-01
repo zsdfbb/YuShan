@@ -1,5 +1,4 @@
 //! 入站分发：路由 → 会话粘性 → 并发守卫 → typing 心跳 → 回合 → 回发。
-
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -9,9 +8,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
-use crate::config::{MAX_GRAPHEMES, MAX_INBOUND_BYTES, QUEUE_DEPTH, QUEUE_WAIT_SECS, sessions_dir};
+use crate::config::{
+    DOWNLOAD_HARD_CAP, MAX_GRAPHEMES, MAX_INBOUND_BYTES, QUEUE_DEPTH, QUEUE_WAIT_SECS, sessions_dir,
+};
 use crate::ilink::poll::Poller;
-use crate::ilink::{IlinkClient, IlinkError, WeixinMessage};
+use crate::ilink::{
+    ITEM_TYPE_FILE, ITEM_TYPE_IMAGE, ITEM_TYPE_VIDEO, ITEM_TYPE_VOICE, IlinkClient, IlinkError,
+    WeixinMessage,
+};
+use crate::media::{self, InboundMedia};
 use crate::outbound::{send_text, send_typing, typing_should_fire};
 use crate::state::{State, StateError, StateFile, UserState};
 use crate::turn::argv::{TurnRequest, should_resume};
@@ -84,8 +89,10 @@ pub fn route(msg: &WeixinMessage, state: &State) -> Route {
     if msg.message_type != Some(MSG_TYPE_USER) {
         return Route::Ignore;
     }
-    let Some(text) = inbound_text(msg) else {
-        return Route::Ignore;
+    let text = match inbound_text(msg) {
+        Some(text) => text,
+        None if has_media(msg) => String::new(),
+        None => return Route::Ignore,
     };
     // 白名单先于命令解析：否则 /cd 变成任意人的本机路径探测。
     if !is_allowed(msg, state) {
@@ -95,6 +102,17 @@ pub fn route(msg: &WeixinMessage, state: &State) -> Route {
         return Route::Command(command);
     }
     Route::Ask { prompt: text }
+}
+
+/// 有媒体即不得静默丢弃；具体路径在 `handle_message` 落盘后补。
+fn has_media(msg: &WeixinMessage) -> bool {
+    msg.item_list.iter().any(|item| match item.item_type {
+        Some(ITEM_TYPE_IMAGE) => item.image_item.is_some(),
+        Some(ITEM_TYPE_VOICE) => item.voice_item.is_some(),
+        Some(ITEM_TYPE_FILE) => item.file_item.is_some(),
+        Some(ITEM_TYPE_VIDEO) => item.video_item.is_some(),
+        _ => false,
+    })
 }
 
 fn is_allowed(msg: &WeixinMessage, state: &State) -> bool {
@@ -219,6 +237,7 @@ pub async fn handle_message(
             let now = now_secs();
             persist_user(cfg, &user, |entry| save_context(entry, &context, now))?;
             let entry = state.users.get(&user).cloned().unwrap_or_default();
+            let prompt = with_media(client, msg, &prompt).await;
             let request = plan_turn(&entry, &prompt, cfg.model.clone());
             let ticket = ensure_ticket(cfg, client, state, &user, &context).await;
             run_and_reply(
@@ -293,7 +312,14 @@ async fn run_and_reply(
     let (mut elapsed, mut last_sent) = (0u64, 0u64);
     let mut ticker = tokio::time::interval(Duration::from_secs(TYPING_TICK_SECS));
     ticker.tick().await;
-    let turn = run_turn(request, &cfg.agent_binary, &[]);
+    let envs = [
+        ("YUSHAN_WEIXIN_SEND_TO".to_string(), user.to_string()),
+        (
+            "YUSHAN_WEIXIN_STATE_DIR".to_string(),
+            crate::config::state_dir().display().to_string(),
+        ),
+    ];
+    let turn = run_turn(request, &cfg.agent_binary, &envs);
     tokio::pin!(turn);
     let mut result = loop {
         tokio::select! {
@@ -402,6 +428,32 @@ fn persist_user<F: FnOnce(&mut UserState)>(
         edit(state.users.entry(user.to_string()).or_default());
     })?;
     Ok(())
+}
+
+/// 把媒体落盘并拼进 prompt；无媒体时原样返回，不付网络代价。
+async fn with_media(client: &IlinkClient, msg: &WeixinMessage, text: &str) -> String {
+    if !has_media(msg) {
+        return text.to_string();
+    }
+    let dir = crate::config::state_dir();
+    match media::download_inbound(client.http(), &msg.item_list, &dir, DOWNLOAD_HARD_CAP).await {
+        Ok(found) => compose_prompt(text, &found),
+        Err(err) => compose_prompt(
+            text,
+            &InboundMedia {
+                notes: vec![format!("[媒体] 下载失败：{err}")],
+            },
+        ),
+    }
+}
+
+fn compose_prompt(text: &str, media: &InboundMedia) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if !text.trim().is_empty() {
+        parts.push(text.trim());
+    }
+    parts.extend(media.notes.iter().map(String::as_str));
+    parts.join("\n")
 }
 
 async fn deliver(client: &IlinkClient, user: &str, context: &str, text: &str) {
@@ -746,6 +798,28 @@ mod tests {
         }
     }
 
+    fn media_only(user: &str, item_type: i32) -> WeixinMessage {
+        let item = crate::ilink::MessageItem {
+            item_type: Some(item_type),
+            image_item: (item_type == crate::ilink::ITEM_TYPE_IMAGE)
+                .then(crate::ilink::ImageItem::default),
+            voice_item: (item_type == crate::ilink::ITEM_TYPE_VOICE)
+                .then(crate::ilink::VoiceItem::default),
+            file_item: (item_type == crate::ilink::ITEM_TYPE_FILE)
+                .then(crate::ilink::FileItem::default),
+            video_item: (item_type == crate::ilink::ITEM_TYPE_VIDEO)
+                .then(crate::ilink::VideoItem::default),
+            ..Default::default()
+        };
+        WeixinMessage {
+            from_user_id: Some(user.to_string()),
+            message_type: Some(1),
+            context_token: Some("ctx-1".to_string()),
+            item_list: vec![item],
+            ..Default::default()
+        }
+    }
+
     fn state_allowing(users: &[&str]) -> State {
         State {
             allowed_users: users.iter().map(|u| u.to_string()).collect(),
@@ -973,6 +1047,70 @@ mod tests {
             Route::Ask {
                 prompt: "你好".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn route_ignores_message_without_text_or_media() {
+        let state = state_allowing(&["wxid_a"]);
+        assert_eq!(route(&inbound("wxid_a", None), &state), Route::Ignore);
+        assert_eq!(
+            route(&inbound("wxid_a", Some("   ")), &state),
+            Route::Ignore
+        );
+        // 声明了类型但缺对应字段，等同于无内容
+        let broken = WeixinMessage {
+            from_user_id: Some("wxid_a".to_string()),
+            message_type: Some(1),
+            item_list: vec![crate::ilink::MessageItem {
+                item_type: Some(crate::ilink::ITEM_TYPE_IMAGE),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(route(&broken, &state), Route::Ignore);
+    }
+
+    #[test]
+    fn route_asks_for_image_only_message() {
+        let state = state_allowing(&["wxid_a"]);
+        let msg = media_only("wxid_a", crate::ilink::ITEM_TYPE_IMAGE);
+        assert_eq!(
+            route(&msg, &state),
+            Route::Ask {
+                prompt: String::new()
+            },
+            "纯图片必须产生回合，不得静默丢弃"
+        );
+    }
+
+    #[test]
+    fn route_asks_for_file_only_message() {
+        let state = state_allowing(&["wxid_a"]);
+        for item_type in [
+            crate::ilink::ITEM_TYPE_FILE,
+            crate::ilink::ITEM_TYPE_VIDEO,
+            crate::ilink::ITEM_TYPE_VOICE,
+        ] {
+            let msg = media_only("wxid_a", item_type);
+            assert!(
+                matches!(route(&msg, &state), Route::Ask { .. }),
+                "item_type={item_type} 必须产生回合"
+            );
+        }
+    }
+
+    #[test]
+    fn route_denied_before_media() {
+        let state = state_allowing(&["wxid_b"]);
+        assert_eq!(
+            route(&media_only("wxid_a", crate::ilink::ITEM_TYPE_IMAGE), &state),
+            Route::Denied,
+            "白名单先于媒体判定"
+        );
+        assert_eq!(
+            route(&media_only("wxid_a", crate::ilink::ITEM_TYPE_FILE), &state),
+            Route::Denied
         );
     }
 

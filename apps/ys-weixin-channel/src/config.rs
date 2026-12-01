@@ -16,6 +16,14 @@ pub const QUEUE_WAIT_SECS: u64 = 180;
 pub const MAX_INBOUND_BYTES: usize = 256 * 1024;
 pub const MAX_TURN_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
+/// 微信 CDN 基址；登录响应里没有这个字段，写死与参考实现一致。
+pub const CDN_BASE: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
+pub const CDN_FETCH_TIMEOUT_SECS: u64 = 120;
+pub const CDN_FETCH_RETRIES: u32 = 3;
+/// 入站下载硬上限，超过即拒（与出站上限同一档）。
+#[allow(dead_code)] // U5 入站接线时使用
+pub const DOWNLOAD_HARD_CAP: u64 = 100 * 1024 * 1024;
+
 /// major<<16 | minor<<8 | patch
 pub fn client_version(v: &str) -> u32 {
     let mut parts = v.split('.').map(|p| {

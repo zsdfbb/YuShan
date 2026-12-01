@@ -34,7 +34,7 @@
 
 ## 决策
 
-### D1. 形态：本仓新增 `apps/ys-weixin-channel/`，spawn `ys-coding-agent --json`
+### D1. 形态：本仓新增 `apps/weixin-channel/`，spawn `ys-coding-agent --json`
 
 不选另外两条：
 
@@ -59,7 +59,7 @@ iLink 只有 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全
 
 ### D3. 协议类型落 app 内，**不进 `ys-protocol`**
 
-落点：`apps/ys-weixin-channel/src/ilink/proto.rs`。
+落点：`apps/weixin-channel/src/ilink/proto.rs`。
 
 明确否掉进 `ys-protocol` —— 那里是**多产品共用的能力平面**，微信是**某一产品的通道**。
 出现第二个消费方再上提。
@@ -87,7 +87,7 @@ iLink 只有 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全
 **不修契约的理由**：修它要动 `docs/design-final/headless-worker-contract.md` 的 I1–I11，
 属另一个需求。绕法已被 `-p` 模式的 `PrintBuffer` 验证过（`main.rs:484-500`），桥侧照搬同一语义。
 
-结论写进 `apps/ys-weixin-channel/README.md`，让下一个消费者不必重新踩。
+结论写进 `apps/weixin-channel/README.md`，让下一个消费者不必重新踩。
 
 ### D6. 安全边界在 weixin-channel 侧：**默认全拒**
 

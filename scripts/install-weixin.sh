@@ -77,8 +77,8 @@ fi
 
 # ---- 1. 确认是在本仓库里跑 ------------------------------------------------
 [ -f "$ROOT/Cargo.toml" ] || die "找不到 $ROOT/Cargo.toml —— 请在仓库的 checkout 里运行（git clone 后执行 ./scripts/install-weixin.sh）"
-grep -q 'apps/ys-weixin-channel' "$ROOT/Cargo.toml" \
-    || die "$ROOT 不是 YuShan 仓库（workspace 成员表里没有 apps/ys-weixin-channel）"
+grep -q 'apps/weixin-channel' "$ROOT/Cargo.toml" \
+    || die "$ROOT 不是 YuShan 仓库（workspace 成员表里没有 apps/weixin-channel）"
 
 [ -z "${SUDO_USER:-}" ] \
     || say "警告：正以 sudo 运行。rustup 工具链与 cargo 缓存都在 $SUDO_USER 的家目录，建议去掉 sudo 重跑。"

@@ -5,7 +5,7 @@
 关机重开再发一句「刚才那个报错还在吗」，它记得上下文（会话跨消息保留）。
 每条消息都是**本机一次独立的 `ys-coding-agent --json` 进程**，`crates/` 一行不改。
 
-新增三件东西：**一个二进制**（`apps/ys-weixin-channel`，带 `login` / `run` / `status` 三个子命令）、
+新增三件东西：**一个二进制**（`apps/weixin-channel`，带 `login` / `run` / `status` 三个子命令）、
 **一个状态文件**（`state.json`，存凭证与「谁在用同一个会话」）、
 **一种会话粘性**（同一发送者的消息默认续上一次的会话，说 `/new` 才换）。
 
@@ -158,7 +158,7 @@ YUSHAN_API_BASE / YUSHAN_API_KEY / YUSHAN_MODEL / …   # 从桥的 env 原样�
 
 | # | 决策 | 一句话 |
 |---|---|---|
-| **D1** | 本仓新增 `apps/ys-weixin-channel/`，spawn `ys-coding-agent --json` | `apps/coding-agent` 只有 binary、没有 `lib.rs`，进程内集成要重构 6919 行 `main.rs` |
+| **D1** | 本仓新增 `apps/weixin-channel/`，spawn `ys-coding-agent --json` | `apps/coding-agent` 只有 binary、没有 `lib.rs`，进程内集成要重构 6919 行 `main.rs` |
 | **D2** | Rust，只用 `reqwest` 默认 native-tls | `adapters/tools-web/Cargo.toml:16-18` 已钉死不引第二套 TLS 栈 |
 | **D3** | 协议类型落 `src/ilink/proto.rs`，不进 `ys-protocol` | 那里是多产品共用的能力平面，微信只是某个产品的通道 |
 | **D4** | 不建 `Messenger` / `TurnRunner` 抽象 | 唯一消费者是测试替身，而测试替身不需要 trait |
@@ -174,11 +174,11 @@ YUSHAN_API_BASE / YUSHAN_API_KEY / YUSHAN_MODEL / …   # 从桥的 env 原样�
 
 ## 2. 模块划分与落点
 
-**先决条件**：`Cargo.toml` 的 `members` 增一行 `"apps/ys-weixin-channel"`。
+**先决条件**：`Cargo.toml` 的 `members` 增一行 `"apps/weixin-channel"`。
 这是本需求对**仓根**的唯一修改（不放 intra-workspace 依赖，只引第三方 crate）。
 
 ```
-apps/ys-weixin-channel/
+apps/weixin-channel/
 ├── Cargo.toml
 ├── README.md              ← 运维：登录、白名单、`--json` 契约绕法
 └── src/
@@ -201,7 +201,7 @@ apps/ys-weixin-channel/
 
 | 模块 | 职责 | 新/改 | 落点 |
 |---|---|---|---|
-| `main.rs` | 子命令分派、信号、装配 | 新 | `apps/ys-weixin-channel/src/main.rs` |
+| `main.rs` | 子命令分派、信号、装配 | 新 | `apps/weixin-channel/src/main.rs` |
 | `state.rs` | 原子写、`flock`、损坏隔离、`session_id` 存取 | 新 | 同上 `state.rs` |
 | `bridge.rs` | 主循环、per-sender 队列、**会话粘性判定**、命令 | 新 | 同上 `bridge.rs` |
 | `turn/argv.rs` | `--resume` 的**加与不加**、前置校验 | 新 | 同上 `turn/argv.rs` |
@@ -231,13 +231,13 @@ apps/ys-weixin-channel/
 （子命令现在是 stub，真正的编排在 bridge），`login.rs` / `poll.rs` 比预估薄
 （协议细节集中在 `proto.rs` 与 `mod.rs`）。含测试共 3123 行。
 
-**依赖方向**：`apps/ys-weixin-channel` 是叶子，不被任何 crate 依赖，自身也不依赖 `ys-*` 任何 crate ——
+**依赖方向**：`apps/weixin-channel` 是叶子，不被任何 crate 依赖，自身也不依赖 `ys-*` 任何 crate ——
 它通过**进程边界**（argv + env + stdout）而非 Rust 类型与 agent 耦合。
 这条约束必须成立：一旦它 `use ys_runtime`，就等于把 A′ 退化成 B 的一半（还白付进程开销）。
 
 新增依赖：**无新下载**。`unicode-segmentation`（1.13.3）与 `libc`（0.2.189）都已在
 `Cargo.lock` 且被工作区依赖树命中（前者经 `ratatui`/`crossterm`，后者经 `reqwest`），
-但在 `apps/ys-weixin-channel` 里是**新增的两个直接依赖**。
+但在 `apps/weixin-channel` 里是**新增的两个直接依赖**。
 
 **引 `qrcodegen`**：`get_bot_qrcode` 返回的 `qrcode_img_content` 是 URL
 （形如 `https://ilinkai.weixin.qq.com/ilink/q/<id>`）。参考实现用 `qrcode-terminal` 把这个 URL 编成
@@ -468,7 +468,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 
 ## 8. 决策与否决理由
 
-### D1 形态：本仓新增 `apps/ys-weixin-channel/`，spawn `ys-coding-agent --json`
+### D1 形态：本仓新增 `apps/weixin-channel/`，spawn `ys-coding-agent --json`
 
 桥与 agent 之间只有一次 `spawn`，无 Rust 类型耦合，`crates/` 零改动。
 
@@ -493,7 +493,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 | 构建链多一条（`npm install` 与 `cargo build` 两套） | — |
 | 可能引入 `rustls` 之外的第二套 TLS 实现 | `adapters/tools-web/Cargo.toml:16-18` 已钉死不引第二套 TLS 栈 |
 
-### D3 协议类型落 `apps/ys-weixin-channel/src/ilink/proto.rs`，**不进 `ys-protocol`**
+### D3 协议类型落 `apps/weixin-channel/src/ilink/proto.rs`，**不进 `ys-protocol`**
 
 `ys-protocol` 是**多产品共用**的能力平面；微信是某一产品的通道。出现第二个消费方再上提。
 

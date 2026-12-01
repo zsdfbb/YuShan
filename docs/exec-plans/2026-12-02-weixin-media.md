@@ -3,7 +3,7 @@
 - 需求：`ys-weixin-channel` 支持收发图片与文件
 - 设计：`docs/arch/weixin-channel/media.md`
 - 基线：`e3ab698`（备份分支 `sw-backup/weixin-media`）
-- 范围：**只改 `apps/ys-weixin-channel/`**。`crates/` / `adapters/` / `apps/coding-agent/` 零改动
+- 范围：**只改 `apps/weixin-channel/`**。`crates/` / `adapters/` / `apps/coding-agent/` 零改动
 
 ## 接口冻结
 

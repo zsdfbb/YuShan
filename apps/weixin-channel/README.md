@@ -126,4 +126,4 @@ $ ./scripts/install-weixin.sh --uninstall
 - 审批恒为 `AutoApprove` —— 这是 `ys-coding-agent` 在 `-p`/`--json` 下的既有行为，桥无法干预
 - 不支持中途打断单个回合（`/stop` 之类），只能整回合杀；`SIGTERM` 会拿到干净的 `RunFinished{Cancelled}`
 - 真发 HTTP 的部分路径（非 2xx 映射、长轮询超时转空、`redirect_host` 换主机）目前只有
-  等价物测试，没有直连集成测 —— 见 `tests/` 与 `docs/arch/ys-weixin-channel/design.md` §7
+  等价物测试，没有直连集成测 —— 见 `tests/` 与 `docs/arch/weixin-channel/design.md` §7

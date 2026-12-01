@@ -162,7 +162,7 @@
 
 | | A. 仓外桥（沿用 G4） | B. 仓内 `apps/` 新二进制 | C. 仓内 adapter crate |
 |---|---|---|---|
-| 形态 | 新仓库 `YuShan-weixin-bridge`（TS 或 Rust），spawn `ys-coding-agent --json` | 本仓 `apps/ys-weixin-channel/`，**同进程**跑 runtime | 本仓 `adapters/channel-weixin/`，只出协议客户端与翻译层，app 仍由别人写 |
+| 形态 | 新仓库 `YuShan-weixin-bridge`（TS 或 Rust），spawn `ys-coding-agent --json` | 本仓 `apps/weixin-channel/`，**同进程**跑 runtime | 本仓 `adapters/channel-weixin/`，只出协议客户端与翻译层，app 仍由别人写 |
 | 核心改动 | **零** | 新 app（不碰 `crates/`） | 新 adapter（若是纯协议，零 tokio ⇒ 可放较低层） |
 | 优点 | 与 G4 完全同构；故障隔离（桥崩不影响 agent）；可独立发布 | 免进程往返；可用内部 `Boundary` 做中途 `/stop`；无 C1–C3 那类序列化损耗 | 可复用性强、边界最干净；避免把微信词汇灌进 `ys-protocol` |
 | 缺点 | 无法中途停（只能 SIGTERM 整个回合）；每次消息一个进程冷启动；C1–C4 的坑全落在桥侧 | 一台机器只能有一个"自己的"微信 bot；常驻进程生命周期、日志、崩溃恢复都要自己写 | 谁会用它？目前只有 YuShan 一家 ⇒ **可能是有意的过度抽象**（`hooks-and-plugins` 同款问题） |
@@ -181,7 +181,7 @@
 ### 块一：形态与落点（决定后面一切）
 
 - [x] **Q1. 走 A / B / C 哪条路？** —— ✅ **已裁决（2026-11-30）：A′**，
-      即「本仓内新增 `apps/ys-weixin-channel/`，spawn `ys-coding-agent --json` 子进程」。
+      即「本仓内新增 `apps/weixin-channel/`，spawn `ys-coding-agent --json` 子进程」。
       既不是纯仓外桥（A），也不是进程内集成（B）。依据、否决理由与重开条件见 **§5 决策记录**。
 - [x] **Q2. 桥用 Rust 还是 TypeScript？** —— ✅ **已裁决：Rust**（落在 A′ 的新 workspace 成员内）。
       理由：iLink 只 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全在 `ys-coding-agent` 一侧；
@@ -189,7 +189,7 @@
       ⚠️ `../YuShan-lark-agent-bridge/docs/arch/bridge-rust-rewrite/adr-001` 判过「**不重写**飞书桥」，
       那条结论**不适用**于此处，差异：飞书桥是**已运行**的存量（重写=推倒重来），
       微信是**新建**（选语言没有沉没成本），且不需要飞书那套卡片/WS/官方 SDK。
-- [x] **Q3. 微信协议类型放哪一层？** —— ✅ **已裁定：`apps/ys-weixin-channel/src/ilink/proto.rs`**，
+- [x] **Q3. 微信协议类型放哪一层？** —— ✅ **已裁定：`apps/weixin-channel/src/ilink/proto.rs`**，
       **不进 `ys-protocol`**（那里是多产品共用的能力平面，微信是某一产品的通道）。出现第二个消费方再上提。
       见 `design.md` §3、`adr-weixin-channel.md` D3。
 
@@ -309,7 +309,7 @@ A′ 下前三条由内核（进程隔离）天然解决；后两条**两个形�
 | 测试 | binary-only ⇒ 只能起子进程做集成测 | 与 `tests/headless_contract.rs`（732 行）同形 |
 
 **最后一行是本次最重要的理由**：微信一旦进了 `ys-coding-agent`，下一个 Discord / Telegram / Slack
-会提同样的要求，而本仓硬约束写着「最小核心」「不做安全」。`apps/ys-weixin-channel` spawning `--json`
+会提同样的要求，而本仓硬约束写着「最小核心」「不做安全」。`apps/weixin-channel` spawning `--json`
 保住了边界：**agent 还是 agent，通道还是通道，中间是那份已冻结的契约**。
 
 ### 5.5 为何不选纯仓外桥（A）
@@ -343,7 +343,7 @@ A′ 下前三条由内核（进程隔离）天然解决；后两条**两个形�
 ### 5.8 目标形态（交给 `arch-design` 细化）
 
 ```
-apps/ys-weixin-channel/          ← 新 workspace 成员，独立二进制
+apps/weixin-channel/          ← 新 workspace 成员，独立二进制
   ├─ ilink/                   ← 协议客户端（端点 / 类型 / 登录 / 长轮询）
   ├─ session/                 ← 微信会话 ↔ YuShan session id 映射（桥独占）
   ├─ render/                  ← markdown 降级 + 4000 字字素簇切分

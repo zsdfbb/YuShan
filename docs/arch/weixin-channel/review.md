@@ -109,7 +109,7 @@ Err(format!("找不到会话：{id_or_path}"))
 ### B2. 「零真实新增依赖」表述过强
 
 `unicode-segmentation` 在 `Cargo.lock` 里是因为 **`ratatui` / `crossterm`**（经 `ys-tui-coding`），
-而不在 `weixin-channel` 的父依赖链上。加进 `apps/ys-weixin-channel/Cargo.toml` 不会触发
+而不在 `weixin-channel` 的父依赖链上。加进 `apps/weixin-channel/Cargo.toml` 不会触发
 新下载（版本 1.13.3 已被锁定），但它是**新增的直接依赖**，应写成
 「无新下载，但新增两个直接依赖（`unicode-segmentation`、`libc`）」。
 

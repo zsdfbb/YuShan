@@ -8,11 +8,11 @@
 
 | 缺口 | 位置 | 事实 |
 |---|---|---|
-| 协议类型是空壳 | `apps/ys-weixin-channel/src/ilink/proto.rs:103-112` | `ImageItem` / `VoiceItem` / `FileItem` / `VideoItem` 都是 `{}`，无字段 |
-| 入站只认文本 | `apps/ys-weixin-channel/src/bridge.rs:420-432` | `inbound_text` 只 `filter_map(text_item)`，其他 item 整条丢弃 |
-| 纯媒体消息被忽略 | `apps/ys-weixin-channel/src/bridge.rs:80-95` | `inbound_text` 返回 `None` ⇒ `Route::Ignore`，连拒绝回复都没有 |
-| 出站只发文本 | `apps/ys-weixin-channel/src/outbound.rs:72-85` | `text_message` 只构造 `ITEM_TYPE_TEXT` |
-| 无 CDN / AES 能力 | `apps/ys-weixin-channel/Cargo.toml` | 只有 serde/tokio/reqwest/qrcodegen/libc/thiserror |
+| 协议类型是空壳 | `apps/weixin-channel/src/ilink/proto.rs:103-112` | `ImageItem` / `VoiceItem` / `FileItem` / `VideoItem` 都是 `{}`，无字段 |
+| 入站只认文本 | `apps/weixin-channel/src/bridge.rs:420-432` | `inbound_text` 只 `filter_map(text_item)`，其他 item 整条丢弃 |
+| 纯媒体消息被忽略 | `apps/weixin-channel/src/bridge.rs:80-95` | `inbound_text` 返回 `None` ⇒ `Route::Ignore`，连拒绝回复都没有 |
+| 出站只发文本 | `apps/weixin-channel/src/outbound.rs:72-85` | `text_message` 只构造 `ITEM_TYPE_TEXT` |
+| 无 CDN / AES 能力 | `apps/weixin-channel/Cargo.toml` | 只有 serde/tokio/reqwest/qrcodegen/libc/thiserror |
 
 **agent 侧已有能力**（决定方案的关键）：
 

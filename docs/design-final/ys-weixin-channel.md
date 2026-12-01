@@ -3,7 +3,7 @@
 微信通道：长轮询 iLink，把消息变成一次 `ys-coding-agent --json` 子进程调用。
 设计与裁决见 `docs/arch/weixin-channel/design.md`；本文只记**实际做成了什么样**。
 
-- 落点：`apps/ys-weixin-channel/`（workspace 成员，仓根 `Cargo.toml` 仅 +1 行）
+- 落点：`apps/weixin-channel/`（workspace 成员，仓根 `Cargo.toml` 仅 +1 行）
 - **`crates/` / `adapters/` / `apps/coding-agent/` 零改动**
 - 15 个源文件（新增 `src/qr.rs`），非测试代码 **2724 行**，含测试 4600 余行
 - 测试：crate 内 73 项 + 集成 29 项，全绿；全仓 46 个测试二进制全绿

@@ -91,11 +91,10 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 | **未开 `--allow-shell` 不执行** | `shell_without_switch_never_runs_the_command` | 去掉 `shell_reply` 里的开关判断 |
 | **`/shell` 拿整行原文** | `shell_takes_the_whole_rest_of_the_line` | 只取首个 token |
 | **超时杀整组（含孙进程）** | `timeout_kills_the_whole_group` / `timeout_kills_grandchildren_too` | `kill(-group)` → `kill(group)` |
+| **杀组时 leader 未被收尸** | `wait_until_stopped_keeps_zombie_unreaped` | 去掉 `WNOWAIT` |
 | **正常退出也收尾整组** | `normal_exit_still_kills_background_children` | 去掉 leader 退出后的 `kill_group` |
 | **超长输出留尾部** | `keeps_tail_of_long_output_with_notice` | 改成留头部 |
-| **截断量报丢弃而非保留** | `truncation_notice_reports_dropped_bytes` | `text.len()-tail.len()` → `tail.len()` |
-| **按字素切不切坏 UTF-8** | `clip_tail_keeps_graphemes_intact` | `graphemes()` → `chars()` |
-| **输出不被降级改写** | `outbound_safe_wraps_only_when_needed` | 去掉 `outbound_safe` 围栏 |
+| **输出原样返回** | `output_is_returned_verbatim` | 在 `shell.rs` 里改输出 |
 
 ## 5. 实现与设计的偏差（全部已核实）
 
@@ -136,20 +135,20 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
     **收尾杀不是只在超时时做**：leader 正常退出不代表组空了，`cmd &` 的残留会握着
     管道让 `drain` 等到它自然结束（实测 `sleep 5 &` 把返回拖到 5.02s）。故 leader 退出后
     无条件再 `kill(-pgid)` 一次；此时 `drain` 已拿到 EOF，输出不会丢。
-    ⚠️ **已知残留风险**：收尾 `kill` 在 `child.wait()` 回收 leader **之后**才发，
-    两步之间理论上存在 pgid 复用窗口（微秒级）。解法（先 `try_wait` 探测、后 `kill`、
-    最后 `wait`）见 `../seabox` 的 `src/macos/imp.rs:405-424`，
-    引入计划记在 `docs/TODO.md` §D。
-13. **`/shell` 输出需要预转义，因为 `degrade_markdown` 会改写它**。实测：`ls` / `df -h` /
-    `git status` / 反引号 / `ps` 等完全不变；但 `[文字](链接)` 会变成 `文字 (链接)`，
-    `![图](链接)` **整行被删** —— `ls` 一个带方括号的文件名或 `grep` 到 markdown 就会踩到。
-    因不改 `outbound.rs`，改在 `shell.rs` 里条件预转义：先跑一次 `degrade_markdown`，
-    结果与原文相同则原样返回（普通输出不加围栏），不同才套围栏 —— 围栏内是透传的。
-    围栏长度取「内容里最长反引号串 + 1」，以免被内容自己的短围栏提前闭合。
-    ⚠️ **已知限制**：`degrade_markdown` 用布尔量翻转判断围栏（`render.rs:12`），
-    内容自带的围栏行会把状态翻转错位 —— 此时外层围栏护不住，后半段仍会失真。
-    用例 `outbound_safe_cannot_protect_output_with_its_own_fences` 固定了当前行为
-    （断言**保不住**），若哪天变绿说明根因已修，应改成正向断言。
+    ⚠️ **pgid 复用窗口已关**：收尾 `kill` 不再在 `child.wait()` 之后发。
+    改用 `waitid(WNOWAIT)` 阻塞到 leader 停止但**不回收它** —— 僵尸期间 pid/pgid
+    都被占用，`kill(-pgid)` 不可能误中复用了同一号的无关进程；杀完才 `wait()` 收尸。
+    `waitid` 是阻塞调用，放在 `spawn_blocking` 里，超时提前返回时那个任务不取消
+    （`kill_group` 一杀 leader 就让它自然返回）。
+    用例 `wait_until_stopped_keeps_zombie_unreaped` 钉住「只探测不收尸」：去掉
+    `WNOWAIT` 它就变红。
+13. **`/shell` 不做 markdown 处理**。输出原样返回，不预转义、不包装。
+    降级是上层（`outbound.rs` 的 `deliver`）的事 —— 本层不该猜上层怎么渲染，
+    也不该为它的实现细节（如围栏布尔翻转的缺陷）补偿。
+    代价：命令输出若含 `[文字](链接)` / `![图](链接)`，会被上层降级成
+    `文字 (链接)` / 整行删除。这是**已知且接受**的损失：典型 bash 输出
+    （`ls` / `df -h` / `git status`）实测不被改写。
+    用例 `output_is_returned_verbatim` 钉住「本层不改写」。
 14. **`bridge.log` 收紧到 `0600`**。`/shell` 是第一个会把任意命令原文写进日志的命令
     （`curl -H 'Authorization: …'`、`export TOKEN=…`），而该文件原先继承 umask 得到 `0644`
     （同目录 `state.json` 早已是 `0600`）。`record()` 现在建文件时带 `mode(0o600)`，

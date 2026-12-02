@@ -55,19 +55,7 @@ pub async fn run_shell(command: &str, cwd: &str, limit: Duration) -> String {
     let mut out_task = tokio::spawn(drain(child.stdout.take()));
     let mut err_task = tokio::spawn(drain(child.stderr.take()));
 
-    let (status, timed_out) = match tokio::time::timeout(limit, child.wait()).await {
-        Ok(Ok(status)) => (Some(status), false),
-        Ok(Err(err)) => return format!("等待进程失败：{err}"),
-        Err(_) => {
-            kill_group(group);
-            match child.wait().await {
-                Ok(status) => (Some(status), true),
-                Err(err) => return format!("终止进程失败：{err}"),
-            }
-        }
-    };
-    // leader 退出不代表组空了：`cmd &` 的残留会握着管道让 drain 等下去。
-    kill_group(group);
+    let (status, timed_out) = wait_and_kill_group(&mut child, group, limit).await;
     let (stdout, stderr) = match capture(&mut out_task, &mut err_task, limit).await {
         Some(pair) => pair,
         None => {
@@ -88,6 +76,59 @@ fn kill_group(group: i32) {
     // SAFETY: 只传信号与进程组号，无内存访问。
     unsafe {
         libc::kill(-group, libc::SIGKILL);
+    }
+}
+
+/// 等 leader 结束，在它**仍占着 pid** 时杀整组，然后才收尸。
+///
+/// 不能用 `wait()` 等：它返回时 leader 已被回收，pgid 可能被系统复用，
+/// 此后的 `kill(-pgid)` 就会误中无关进程。改用 `waitid(WNOWAIT)` ——
+/// 它报告子进程已停止但不回收它，僵尸期间 pid 与 pgid 都不会被复用。
+///
+/// `waitid` 是阻塞系统调用，放 blocking 线程池里跑，避免轮询延迟与 CPU 空转。
+/// 超时提前返回时那个任务不取消：`kill_group` 一杀 leader 就会让它自然返回。
+///
+/// 返回 `(status, timed_out)`；`status` 为 `None` 仅当收尸本身失败。
+async fn wait_and_kill_group(
+    child: &mut tokio::process::Child,
+    group: i32,
+    limit: Duration,
+) -> (Option<ExitStatus>, bool) {
+    let waited = tokio::task::spawn_blocking(move || wait_until_stopped(group));
+    let timed_out = tokio::time::timeout(limit, waited).await.is_err();
+    // 此刻 leader 必定未被回收（自己退出或是被杀前都是），杀组安全。
+    kill_group(group);
+    (child.wait().await.ok(), timed_out)
+}
+
+/// 阻塞到 leader 停止但**不回收它**；已无可等子进程时直接返回。
+fn wait_until_stopped(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `info` 是零初始化的栈上值；WNOWAIT 下只写不释放子进程。
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 {
+            if (unsafe { info.si_pid() }) != 0 {
+                return;
+            }
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        // ECHILD（已被别人收走）等：不再等下去。
+        return;
     }
 }
 
@@ -145,7 +186,7 @@ fn compose(
         reply.push('\n');
         reply.push_str(&note);
     }
-    outbound_safe(&reply)
+    reply
 }
 
 fn exit_note(status: Option<&ExitStatus>) -> Option<String> {
@@ -172,29 +213,6 @@ fn clip_tail(text: &str, max: usize) -> String {
     let tail: String = graphemes[graphemes.len() - max..].concat();
     let dropped = text.len() - tail.len();
     format!("{REPLY_TRUNCATED} {dropped} 字节之前的内容）\n{tail}")
-}
-
-/// `deliver` 会做 markdown 降级，降级会改写 `[文字](链接)` 甚至删掉 `![图](链接)`；
-/// 输出会被降级改动时套一层围栏，围栏内 `degrade_markdown` 原样透传。
-///
-/// 围栏长度必须比内容里最长的一串反引号更长，否则会被内容自己的围栏提前闭合，
-/// 后半段照样被降级。
-fn outbound_safe(reply: &str) -> String {
-    if crate::render::degrade_markdown(reply) == reply {
-        return reply.to_string();
-    }
-    let mut longest = 0usize;
-    let mut run = 0usize;
-    for ch in reply.chars() {
-        if ch == '`' {
-            run += 1;
-            longest = longest.max(run);
-        } else {
-            run = 0;
-        }
-    }
-    let fence = "`".repeat(longest.max(2) + 1);
-    format!("{fence}\n{reply}\n{fence}")
 }
 
 #[cfg(test)]
@@ -351,29 +369,24 @@ mod tests {
         assert!(dropped > 3000, "丢弃量应接近原长减额度，实得 {dropped}");
     }
 
-    fn wrapped_lossless(reply: &str) -> bool {
-        let wrapped = outbound_safe(reply);
-        crate::render::degrade_markdown(&wrapped).contains(reply)
-    }
-
-    #[test]
-    fn outbound_safe_wraps_only_when_needed() {
-        let plain = "total 8\n-rw-r--r-- 1 zs staff 0 Dec 2 19:34 a.txt";
-        assert_eq!(outbound_safe(plain), plain, "普通输出不该加围栏");
-        assert!(wrapped_lossless("see [doc](http://x/y)"));
-        assert!(wrapped_lossless("see ![pic](http://x/y.png)"));
-        assert!(wrapped_lossless("[a](http://x)\n\n[b](http://y)"));
-    }
-
-    /// 已知限制：内容自带围栏行时 `degrade_markdown` 的布尔翻转会错位，外层围栏护不住。
-    /// 记在这里是为了不让它悄悄变化，不是期望行为。
-    #[test]
-    fn outbound_safe_cannot_protect_output_with_its_own_fences() {
-        let reply = "[a](http://x)\n```\n[b](http://y)\n```";
-        assert!(
-            !wrapped_lossless(reply),
-            "若这条变绿说明围栏缺陷已修，请改成正向断言"
-        );
+    /// `wait_until_stopped` 必须“只探测、不收尸”：它返回后 leader 仍是僵尸，
+    /// pid 仍被占用。收尸过早会让 pgid 可被复用，杀组就会误中无关进程。
+    #[tokio::test]
+    async fn wait_until_stopped_keeps_zombie_unreaped() {
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .process_group(0)
+            .spawn()
+            .expect("spawn");
+        let pid = child.id().expect("pid") as i32;
+        tokio::task::spawn_blocking(move || wait_until_stopped(pid))
+            .await
+            .expect("join");
+        // 仍是僵尸：signal 0 成功说明 pid 未被回收
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(alive, "leader 被提前收尸了，pgid 复用窗口重新出现");
+        let _ = child.wait().await;
     }
 
     #[test]
@@ -438,19 +451,11 @@ mod tests {
         assert_eq!(blank, REPLY_USAGE);
     }
 
-    /// 降级会改写链接与图片语法，这类输出必须靠围栏保住原文。
-    #[test]
-    fn output_is_not_degraded_by_outbound() {
-        let plain = "total 8\n-rw-r--r-- 1 zs staff 0 Dec 2 19:34 a.txt\n";
-        assert_eq!(outbound_safe(plain), plain, "普通输出不该加围栏");
-
+    /// 输出原样返回，不在本层做任何 markdown 包装。
+    #[tokio::test]
+    async fn output_is_returned_verbatim() {
         let link = "see [doc](http://x/y) here";
-        let wrapped = outbound_safe(link);
-        assert_eq!(
-            crate::render::degrade_markdown(&wrapped),
-            wrapped,
-            "围栏内仍被降级"
-        );
-        assert!(wrapped.contains(link), "原文被改写：{wrapped}");
+        let reply = run_shell(&format!("echo '{link}'"), "", LIMIT).await;
+        assert_eq!(reply, link, "输出被改写：{reply}");
     }
 }

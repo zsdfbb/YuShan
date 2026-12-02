@@ -232,20 +232,6 @@ ADR-0022（accepted）`:132-133` 同文）。
   就会在窗口期内拿到 ENOENT ⇒ 表现为「命令静默启动失败、留下孤儿进程」。
   本仓后台命令用例已整段持 `env_lock` 绕开，**隐患本身仍在**（`AGENTS.md`「测试隔离」条）。
 
-- **`weixin-channel` 的 `/shell` 收尾 kill 有 pgid 复用窗口**（本轮改动遗留，未修）：
-  `apps/weixin-channel/src/shell.rs:58` 的 `child.wait()` 会回收 leader，之后 `:70` 的
-  `kill_group(group)` 才发 `kill(-pgid)`。一旦 pid/pgid 在两步之间被系统复用，就会误杀
-  **无关进程组**。窗口极窄（微秒级）但非零。
-  `../seabox` 已解决这个问题，做法见 `src/macos/imp.rs:405-424`：**先 `try_wait` 探测、
-  未退出才 `kill(-pgid)`、最后才 `wait`** —— 查的时候进程是僵尸，pid 尚未被回收，
-  故不会被复用；`ESRCH`（组已空/未建立）退化为单杀。
-  ⬜ **待办**：把 `../seabox` 引入成 `weixin-channel` 的依赖，用它的
-  `Sandbox::spawn` / `SandboxChild`（`src/lib.rs:793` 的 `Sandbox`、`:661` 的 `SandboxChild`）
-  创建 `/shell` 子进程。分两步：先只借它的进程管理与 kill 语义（沙箱权限全开，等价于现状），
-  再单独处理权限收紧。注意 `seabox` 是**同步** API（`run_to_output` 在 `src/child.rs:33`
-  是单线程 poll 循环），接入时要么包 `spawn_blocking`，要么只借它的 `MacChild::kill`
-  语义自己实现等待顺序（后者改动面小得多）。
-
 ## E. 待裁决摘要
 
 本段**不是待办**，是一张**需要用户表态的短清单**；裁决后各自转入上面 A / B / C 或 ADR。

@@ -335,6 +335,15 @@ fn check_codes(
     Ok(())
 }
 
+/// 每条出站消息唯一的客户端 ID，参考实现用 `前缀:毫秒-随机hex`。
+pub(crate) fn new_client_id() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("yushan-weixin:{millis}-{:08x}", random_u32())
+}
+
 fn random_u32() -> u32 {
     let mut hasher = RandomState::new().build_hasher();
     let nanos = std::time::SystemTime::now()

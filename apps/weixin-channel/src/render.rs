@@ -192,8 +192,15 @@ fn window(gs: &[&str], budget: usize, limit: usize) -> usize {
     while n < gs.len() && n < budget {
         n += 1;
         if gs[n - 1] == "\n" && n >= floor {
-            return rollback_backticks(gs, n);
+            return if n < gs.len() {
+                rollback_backticks(gs, n)
+            } else {
+                n
+            };
         }
+    }
+    if n >= gs.len() {
+        return n;
     }
     rollback_backticks(gs, n)
 }
@@ -230,10 +237,21 @@ fn scan_fence(slice: &str, in_fence0: bool, lang0: &str) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::config::MAX_GRAPHEMES;
 
     fn count(hay: &str, pat: &str) -> usize {
         hay.matches(pat).count()
+    }
+
+    /// 整段放得下时不得因末尾反引号凭空多切一段。
+    #[test]
+    fn window_keeps_whole_text_when_it_fits() {
+        let text = "a\n`";
+        let gs: Vec<&str> = text.graphemes(true).collect();
+        assert_eq!(window(&gs, 4000, 4000), gs.len(), "整段放得下不该回退");
+        assert_eq!(split_message(text, 4000).len(), 1, "不该切成多段");
+        assert_eq!(split_message("a\n`\nb", 4000), vec!["a\n`\nb".to_string()]);
     }
 
     #[test]

@@ -85,6 +85,8 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 | **命令不进 Ask** | `new_commands_never_route_to_ask` | 删掉 `parse_command` 分支 |
 | **二维码画得出** | `renders_uniform_width_lines` / `top_left_finder_pattern_is_drawn` | `render_terminal` 恒 `None` |
 | **URL 兜底不消失** | `announce_prints_qr_and_url` | 编码失败时连 URL 一起跳过 |
+| **每条出站带唯一 `client_id`** | `every_message_carries_a_unique_client_id` | `client_id: None` |
+| **整段放得下就不切** | `window_keeps_whole_text_when_it_fits` | `window` 恒走 `rollback_backticks` |
 
 ## 5. 实现与设计的偏差（全部已核实）
 
@@ -110,6 +112,13 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
     故共享锁方案行不通。`status` / `allow` 改用 `open_shared`（不开 flock），
     跨进程读改写靠独立的 `state.json.write.lock` 短时独占。
     读侧安全来自原子写（整份 `rename`），不需要锁。
+11. **出站消息必须带唯一 `client_id`**。`sendmessage` 对缺失的 `client_id`
+    **照样返回 `200 {"message_id":...}`**，但服务端投递时按它去重：缺字段时所有消息
+    共用一个空值，**只有该会话第一条漏过，之后全被当重复丢弃**。所以 HTTP 层、
+    `check_codes`、`deliver` 都报成功，日志写「回发成功 N 段」，而微信里什么都没有。
+    格式对齐参考实现（`tmp/openclaw-weixin/src/messaging/send.ts:112`）：
+    `前缀:毫秒-随机hex`，见 `src/ilink/mod.rs` 的 `new_client_id`。
+    真机验收只能看出「某一条收到」，看不出后面全丢 —— 这是该 bug 藏得深的原因。
 
 ## 6. 没有测试覆盖的部分（诚实清单）
 
@@ -119,7 +128,8 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
   两处都与协议不符（应为 GET+query、只带 `local_token_list`），mock 跟着错实现一起绿。
   现已按 `tmp/openclaw-weixin/docs/protocol_zh_CN.md:140,286` 与
   `tmp/pi-weixin-bridge/src/ilink/client.ts:173,182` 改正，并断言方法/头/query。
-- **微信里真实收发消息**（`run` + 手机）——只能人工验收
+- **微信里真实收发消息**（`run` + 手机）——只能人工验收。出站 `client_id` 去重
+  就是这类：mock 会返回 200 加 `message_id`，看不出服务端后续把重复消息丢了。
 - `handle_message` 完整链路里真发 HTTP 的部分（mock 覆盖协议反应，不覆盖服务端一致性）
 - typing 心跳的真实节拍（只测了判定函数 `typing_should_fire`）
 - 全局并发上限 4、排队 180 s 超时的提示文案

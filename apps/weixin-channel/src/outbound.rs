@@ -72,6 +72,7 @@ pub async fn send_typing(
 fn text_message(to_user_id: &str, context_token: &str, text: String) -> WeixinMessage {
     WeixinMessage {
         to_user_id: Some(to_user_id.to_string()),
+        client_id: Some(crate::ilink::new_client_id()),
         context_token: Some(context_token.to_string()),
         message_type: Some(MSG_TYPE_BOT),
         message_state: Some(MSG_STATE_FINISH),
@@ -120,6 +121,17 @@ mod tests {
         for segment in &segments {
             assert!(segment.chars().count() <= MAX_GRAPHEMES, "段内字符越界");
         }
+    }
+
+    /// 服务端按 client_id 去重：缺了它或两条同 id 都会被当重复丢弃。
+    #[test]
+    fn every_message_carries_a_unique_client_id() {
+        let a = text_message("u", "ctx", "一".to_string());
+        let b = text_message("u", "ctx", "二".to_string());
+        let id_a = a.client_id.expect("必须带 client_id");
+        let id_b = b.client_id.expect("必须带 client_id");
+        assert!(!id_a.trim().is_empty(), "client_id 不得为空串");
+        assert_ne!(id_a, id_b, "同 id 会被服务端当重复丢弃");
     }
 
     #[test]

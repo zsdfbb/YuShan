@@ -210,6 +210,7 @@ pub async fn handle_message(
         }
         Route::Command(command) => {
             let cwd = stored_cwd(cfg, &user);
+            record(&log_path(), &format!("{user} 命令 {command:?}"));
             let reply = match &command {
                 Command::New | Command::Reset => {
                     let now = now_secs();
@@ -227,6 +228,10 @@ pub async fn handle_message(
                 },
             };
             if context.is_empty() {
+                record(
+                    &log_path(),
+                    &format!("{user} 命令 {command:?} 无 context_token，丢弃回复"),
+                );
                 return Ok(());
             }
             deliver(client, &user, &context, &reply).await;
@@ -474,8 +479,15 @@ fn compose_prompt(text: &str, media: &InboundMedia) -> String {
 }
 
 async fn deliver(client: &IlinkClient, user: &str, context: &str, text: &str) {
-    if let Err(err) = send_text(client, user, context, text, MAX_GRAPHEMES).await {
-        record(&log_path(), &format!("回发失败（{user}）：{err}"));
+    match send_text(client, user, context, text, MAX_GRAPHEMES).await {
+        Ok(segments) => record(
+            &log_path(),
+            &format!(
+                "回发成功（{user}）{segments} 段 {} 字符",
+                text.chars().count()
+            ),
+        ),
+        Err(err) => record(&log_path(), &format!("回发失败（{user}）：{err}")),
     }
 }
 

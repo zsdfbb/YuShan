@@ -6,9 +6,9 @@
 > 日期：2026-09-19
 
 > **本期变更（2026-10-29，A5）**：窗口入口改为**有效窗口**
-> `Config::effective_context_window() = min(声明, context_cap_tokens)`，默认 cap **200_000**、
+> `Config::effective_context_window() = min(声明, context_cap_tokens)`，默认 cap **500_000**、
 > `0` = 不封顶（`apps/coding-agent/src/config.rs`）。`trigger_at` / `keep_budget` 的公式与
-> `CompactPolicy` 一行未改，二者随窗口一起下移（200k ⇒ 触发 170k、保留 20k）。
+> `CompactPolicy` 一行未改，二者随窗口一起下移（500k ⇒ 触发 425k、保留 50k）。
 > 生产调用点见 `docs/design-final/task-latency-levers.md` §A5。
 
 ## 一句话

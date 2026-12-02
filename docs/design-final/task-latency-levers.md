@@ -11,7 +11,7 @@
 
 第一刀只做**低风险、可回滚**的七项：**A1** 回合级读数（一条定形行 + 四个出口）、
 **A2** `read` schema 与 `paths` 对齐、**A3** 探索聚合命令 + 写入结构化工具指引、
-**A4** 回合内累计调用数批处理提醒（`tpr` 过滤）、**A5** 有效窗口封顶（默认 200k）、
+**A4** 回合内累计调用数批处理提醒（`tpr` 过滤）、**A5** 有效窗口封顶（默认 500k）、
 **A6** 轮数软提醒、**A7** 任务边界 guideline。
 第二刀 **B1 `batch`** 与 **B2 三层重复验证防止**未实现（门禁读数未出）。
 
@@ -220,29 +220,29 @@ rounds as usize >= soft_round_advice_at` ⇒ 置标志并 `saturating_mul(2)`（
 
 `apps/coding-agent/src/config.rs`：
 
-- `DEFAULT_CONTEXT_CAP_TOKENS = 200_000`（`:15`）；
-- `effective_context_window_for(model)`（`:359-365`）：`match context_cap_tokens() { 0 => declared,
+- `DEFAULT_CONTEXT_CAP_TOKENS = 500_000`；
+- `effective_context_window_for(model)`：`match context_cap_tokens() { 0 => declared,
   cap => declared.min(cap) }` —— `0` = 不封顶。用 `match` 而非 `min(declared, 0)`，避免把
   `0` 当成真实上限；
-- `effective_context_window()`（`:351`）取当前 model；`context_cap_tokens()`（`:373`）缺省 200k。
+- `effective_context_window()` 取当前 model；`context_cap_tokens()` 缺省 500k。
 
 ### 五个生产调用点
 
 | 调用点 | 用途 |
 |---|---|
-| `main.rs:1138` | `limits.context_window` |
-| `main.rs:1146` | `max_turn_tool_result_tokens = effective / 4`（200k ⇒ 50k） |
-| `app_loop.rs:798` | `/compact` 的窗口 |
-| `app_loop.rs:1341` | 每回合 `set_context_window` |
-| `subagent.rs:966` | `child_limits_for`（子 agent 不绕过父级封顶） |
+| `main.rs` `resolve_limits` | `limits.context_window` |
+| `main.rs` `resolve_limits` | `max_turn_tool_result_tokens = effective / 4`（500k ⇒ 125k） |
+| `app_loop.rs` `/compact` 分支 | 压缩用的窗口 |
+| `app_loop.rs` 每回合开头 | `set_context_window` |
+| `subagent.rs` `child_limits_for` | 子 agent 不绕过父级封顶 |
 
 ### 展示
 
 - `CodingView` 新增 `context_window_declared`（`crates/ys-tui-coding/src/view.rs`）；
-- `/status` 的 context 行（`crates/ys-tui-coding/src/commands.rs:797-805`）：
-  declared 与 effective **都存在且不等**时渲染 `200k / 1M (capped)`；相等或 declared 缺失时
+- `/status` 的 context 行（`crates/ys-tui-coding/src/commands.rs` status 渲染）：
+  declared 与 effective **都存在且不等**时渲染 `500k / 1M (capped)`；相等或 declared 缺失时
   **逐字节退回原样**单值；
-- `/model` 同口径（`apps/coding-agent/src/capabilities.rs:289-297`）；
+- `/model` 同口径（`apps/coding-agent/src/capabilities.rs` 的 `set_model`）；
 - `format_context_window`（`commands.rs:737-750`）的 k / M 档均为**截断**（`999_999` ⇒ `999k`，
   `1_999_999` ⇒ `1.9M`，不进位）；
 - 启动期 debug `run_start` 并列 `context_window`（声明）与 `context_window_effective`

@@ -3703,7 +3703,7 @@ mod tests {
                 .child_limits_for(Some("MiniMax-M3"), SubagentMode::General)
                 .context_window,
             200_000,
-            "子模型声明 1M 也必须被父级 cap 封到 200k"
+            "子模型声明 1M 也必须被父级显式 cap 封住"
         );
         assert_eq!(
             runner

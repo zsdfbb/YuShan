@@ -1058,9 +1058,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 
-    /// `/model` 的输出带**窗口值与来源**：声明值超默认上限（200k）时并列 effective 与声明值并标 `(capped)`，否则保持单值。
+    /// `/model` 的输出带**窗口值与来源**：声明值超上限时并列 effective 与声明值并标 `(capped)`，否则保持单值。
     #[test]
     fn test_set_model_reports_context_window_and_source() {
+        // 上限可调，测试只锚「机制」：声明值取「比上限多一点」以稳定跨入封顶分支。
+        let cap = crate::config::DEFAULT_CONTEXT_CAP_TOKENS;
+        let over_cap = cap + 100_000;
+
         let (mut config, dir) = test_config();
         config.api_base = Some("https://api.deepseek.com".into());
         config.api_key = Some("sk-x".into());
@@ -1071,9 +1075,7 @@ mod tests {
         let cfg_path = cfg_dir.join("config.json");
         std::fs::write(
             &cfg_path,
-            r#"{
-                "context_window": { "deepseek-reasoner": 258400 }
-            }"#,
+            format!(r#"{{ "context_window": {{ "deepseek-reasoner": {over_cap} }} }}"#),
         )
         .unwrap();
         config.load_user_config(&cfg_path);
@@ -1083,24 +1085,25 @@ mod tests {
 
         let out = set_model(&mut config, &mut wiring, &state, "deepseek-reasoner", None);
         assert!(
-            out.iter()
-                .any(|l| l == "Context window: 200000 / 258400 (capped) (source: user override)"),
+            out.iter().any(|l| l
+                == &format!("Context window: {cap} / {over_cap} (capped) (source: user override)")),
             "窗口值与来源都要报出来，封顶时并列：{out:?}"
         );
 
-        // 换模型 ⇒ 来源跟着变（内建兜底表）；1M 声明值被默认 200k 封顶。
+        // 换模型 ⇒ 来源跟着变（内建兜底表）；1M 声明值被默认上限封顶。
         let out = set_model(&mut config, &mut wiring, &state, "MiniMax-M3", None);
         assert!(
-            out.iter()
-                .any(|l| l == "Context window: 200000 / 1000000 (capped) (source: builtin table)"),
+            out.iter().any(|l| l
+                == &format!("Context window: {cap} / 1000000 (capped) (source: builtin table)")),
             "换模型后来源要跟着变：{out:?}"
         );
 
-        // 再换到没人报过窗口的模型 ⇒ 兜底默认值（同样被 200k 封顶）。
+        // 再换到没人报过窗口的模型 ⇒ 兜底默认值（同样被默认上限封顶）。
         let out = set_model(&mut config, &mut wiring, &state, "my-local-model", None);
         assert!(
-            out.iter()
-                .any(|l| l == "Context window: 200000 / 1000000 (capped) (source: default)"),
+            out.iter().any(
+                |l| l == &format!("Context window: {cap} / 1000000 (capped) (source: default)")
+            ),
             "未知模型回退默认值：{out:?}"
         );
 
@@ -1117,7 +1120,7 @@ mod tests {
         config.api_key = Some("sk-x".into());
         config.provider = Some("deepseek".into());
 
-        // 128k 声明值 < 默认 200k 上限 ⇒ effective == declared。
+        // 128k 声明值 < 默认上限 ⇒ effective == declared。
         let cfg_dir = temp_dir("user_config_uncapped");
         let cfg_path = cfg_dir.join("config.json");
         std::fs::write(

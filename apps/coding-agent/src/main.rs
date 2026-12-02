@@ -4914,19 +4914,22 @@ mod tests {
 
         let limits = resolve_limits(&config);
 
-        assert_eq!(
-            limits.context_window, 200_000,
-            "有效窗口 = min(声明 262144, 默认 cap 200000)"
-        );
+        // 声明 262144 在默认上限下可能封顶、也可能不封；断言机制而不是数字（上限可调）。
+        let cap = config::DEFAULT_CONTEXT_CAP_TOKENS;
         assert_eq!(
             limits.context_window,
             config.effective_context_window(),
             "resolve_limits 必须走 effective 口径"
         );
+        assert_eq!(
+            limits.context_window,
+            262_144.min(cap),
+            "有效窗口 = min(声明 262144, 默认上限)"
+        );
         assert_ne!(
             limits.context_window,
             ys_component::RunLimits::default().context_window,
-            "若等于默认 1_000_000，说明装配没引用 config"
+            "若等于库默认窗口，说明装配没引用 config"
         );
         assert_eq!(
             limits.compaction.trigger_ratio, 0.5,
@@ -5049,7 +5052,7 @@ mod tests {
         }
     }
 
-    /// N16：`resolve_limits` 把回合级工具结果预算设为有效窗口的 1/4（声明 262144 被 cap 200000 封顶 ⇒ 50000），派生值是必需的默认值。
+    /// N16：`resolve_limits` 把回合级工具结果预算设为有效窗口的 1/4；派生值是必需的默认值。
     #[test]
     fn resolve_limits_sets_turn_budget_from_window() {
         let _guard = crate::test_env::env_lock();
@@ -5063,12 +5066,9 @@ mod tests {
 
         let limits = resolve_limits(&config);
         assert_eq!(
-            limits.context_window, 200_000,
-            "前置：有效窗口被封到默认 cap"
-        );
-        assert_eq!(
-            limits.max_turn_tool_result_tokens, 50_000,
-            "回合级预算必须 == effective_context_window / 4"
+            limits.max_turn_tool_result_tokens,
+            limits.context_window / 4,
+            "回合级预算必须 == 有效窗口 / 4"
         );
         assert_ne!(
             limits.max_turn_tool_result_tokens, 0,
@@ -5132,8 +5132,8 @@ mod tests {
         );
         assert_eq!(
             fields["limits"]["context_window_effective"],
-            json!(200_000),
-            "新增字段给出默认 cap 下的有效窗口"
+            json!(config.effective_context_window()),
+            "新增字段给出默认上限下的有效窗口"
         );
     }
 

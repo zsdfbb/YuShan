@@ -21,7 +21,7 @@ pub(crate) const FOLLOW_UP_ON_COMMIT_ENV: &str = "YUSHAN_FOLLOW_UP_ON_COMMIT";
 pub(crate) const MEMORY_ENV: &str = "YUSHAN_MEMORY";
 
 /// 有效上下文窗口的默认上限（token）。`context_cap_tokens = 0` 表示不封顶。
-pub const DEFAULT_CONTEXT_CAP_TOKENS: usize = 200_000;
+pub const DEFAULT_CONTEXT_CAP_TOKENS: usize = 500_000;
 
 /// 主轮思考开关的 **A/B 开关**：只有 `off` 生效，未设或其余值 ⇒ `None`（不干预）。
 pub(crate) const MAIN_THINKING_ENV: &str = "YUSHAN_MAIN_THINKING";
@@ -2013,12 +2013,11 @@ mod tests {
         assert_eq!(config.soft_round_advice_at(), 0, "0 = 关闭");
     }
 
-    /// 三个标量缺省时回落到产品默认值（200k / 12 / 60）。
+    /// 三个标量缺省时回落到产品默认值（上限 / 12 / 60）。
     #[test]
     fn test_latency_scalars_default_when_unconfigured() {
         let config = test_config("deepseek-chat");
         assert_eq!(config.context_cap_tokens(), DEFAULT_CONTEXT_CAP_TOKENS);
-        assert_eq!(config.context_cap_tokens(), 200_000);
         assert_eq!(config.batch_nudge_at_tool_calls(), 12);
         assert_eq!(config.soft_round_advice_at(), 60);
     }
@@ -2081,9 +2080,9 @@ mod tests {
         assert_eq!(user.soft_round_advice_at, Some(120));
     }
 
-    /// `min(声明, cap)`：1M 声明 + 200k cap ⇒ 200k，且**声明值不变**。
+    /// `min(声明, cap)`：1M 声明 + 显式 cap ⇒ 封到 cap，且**声明值不变**。
     #[test]
-    fn effective_context_window_caps_declared_1m_to_200k() {
+    fn effective_context_window_caps_declared_1m() {
         let mut config = test_config("MiniMax-M3");
         assert_eq!(config.context_window(), 1_000_000);
         config.user_config = parse_user_config(r#"{"context_cap_tokens": 200000}"#).unwrap();
@@ -2099,7 +2098,7 @@ mod tests {
         assert_eq!(config.effective_context_window(), 1_000_000);
     }
 
-    /// 声明窗口低于上限时保持声明值（128k + cap 200k ⇒ 128k）。
+    /// 声明窗口低于上限时保持声明值。
     #[test]
     fn effective_context_window_keeps_declared_below_cap() {
         let mut config = test_config("small-model");
@@ -2134,7 +2133,7 @@ mod tests {
         );
     }
 
-    /// 未配置任何键时，默认 cap 200k 会把 1M 声明封到 200k（未知模型的 1M 兜底同样被封）。
+    /// 未配置任何键时，默认上限会把 1M 声明封到 cap（未知模型的 1M 兜底同样被封）。
     #[test]
     fn effective_context_window_default_caps_unconfigured_1m_model() {
         let config = test_config("MiniMax-M3");

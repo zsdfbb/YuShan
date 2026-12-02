@@ -3860,8 +3860,13 @@ mod tests {
         model.push_text("HANDOFF SUMMARY");
         let mut h = spawn_app_loop(Box::new(model), true, Vec::new()).await;
 
-        // 200k 个 ASCII 字符 ⇒ ≈50k 估算 token ⇒ 必超出保留预算（窗口的 10%），且远低于自动触发点（85%）。
-        h.requests.send(prompt(&"a".repeat(200_000))).await.unwrap();
+        // 构造足够长的正文：估算 token 低于自动触发点（85%）但远超保留预算（窗口的 10%）。
+        // 按字面量与窗口无关 —— 窗口小了会让自动触发抢先，故取窗口的 1/8。
+        let window = crate::config::DEFAULT_CONTEXT_CAP_TOKENS;
+        h.requests
+            .send(prompt(&"a".repeat(window / 8)))
+            .await
+            .unwrap();
         let _ = collect_until_view(&mut h).await;
 
         h.requests.send(Request::Compact).await.unwrap();

@@ -39,6 +39,7 @@ const REPLY_EMPTY: &str = "这轮没有产出可发的正文。";
 const REPLY_FAILED: &str = "这轮失败了，详情见本机日志。";
 const REPLY_PONG: &str = "pong：";
 const REPLY_AGENT_DOWN: &str = "agent 不可用：";
+const REPLY_SHELL_OFF: &str = "未开启 /shell。需要时用 run --allow-shell 重启。";
 /// /ping 卡住时会占着全局回合槽，必须有上限。
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -48,6 +49,8 @@ pub struct BridgeConfig {
     pub state: StateFile,
     /// 开启后才校验 `allowed_users`；默认不拦。
     pub allow_list: bool,
+    /// 开启后才允许 `/shell` 执行任意命令。
+    pub allow_shell: bool,
 }
 
 /// 一条入站消息的处理结果（便于单测，不依赖网络）。
@@ -69,6 +72,8 @@ pub enum Command {
     Pwd,
     /// None = 未带参数，等同 /pwd
     Cd(Option<String>),
+    /// 整行剩余原文，保留内部空白。
+    Shell(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -227,6 +232,7 @@ pub async fn handle_message(
                     Some(target) => persist_cd(cfg, &user, target)?,
                     None => render_pwd(&cwd),
                 },
+                Command::Shell(command) => shell_reply(cfg, &cwd, command).await,
             };
             if context.is_empty() {
                 record(
@@ -534,8 +540,10 @@ fn truncate_inbound_to(text: &str, log: &std::path::Path) -> String {
 }
 
 fn parse_command(text: &str) -> Option<Command> {
-    let mut parts = text.split_whitespace();
-    let head = parts.next()?.to_ascii_lowercase();
+    let trimmed = text.trim_start();
+    let head_len = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let head = trimmed[..head_len].to_ascii_lowercase();
+    let rest = trimmed[head_len..].trim();
     match head.as_str() {
         "/new" => Some(Command::New),
         "/reset" => Some(Command::Reset),
@@ -543,7 +551,10 @@ fn parse_command(text: &str) -> Option<Command> {
         "/ping" => Some(Command::Ping),
         "/help" => Some(Command::Help),
         "/pwd" => Some(Command::Pwd),
-        "/cd" => Some(Command::Cd(parts.next().map(str::to_string))),
+        "/cd" => Some(Command::Cd(
+            rest.split_whitespace().next().map(str::to_string),
+        )),
+        "/shell" => Some(Command::Shell(rest.to_string())),
         _ => None,
     }
 }
@@ -557,6 +568,7 @@ fn render_help() -> String {
         "/help：列出全部命令",
         "/pwd：看当前工作目录",
         "/cd <目录>：换工作目录，之后的回合都在该目录下启动；不带参数等同 /pwd",
+        "/shell <命令>：直接执行 bash（需 run --allow-shell）",
         "白名单默认不校验；需要拦截时用 `ys-weixin-channel run --allow-list`，加人用 `allow <wxid>`",
     ]
     .join("\n")
@@ -620,6 +632,14 @@ async fn ping_with_timeout(binary: &std::path::Path, limit: Duration) -> String 
         return format!("{REPLY_AGENT_DOWN}没有版本输出");
     }
     format!("{REPLY_PONG}{first}")
+}
+
+/// `/shell` 的唯一入口：开关判断必须先于任何执行。
+async fn shell_reply(cfg: &BridgeConfig, cwd: &str, command: &str) -> String {
+    if !cfg.allow_shell {
+        return REPLY_SHELL_OFF.to_string();
+    }
+    crate::shell::run_shell(command, cwd, crate::shell::SHELL_TIMEOUT).await
 }
 
 fn render_status(state: &State, user: &str) -> String {
@@ -1050,9 +1070,68 @@ mod tests {
     #[test]
     fn help_lists_commands_and_allow_hint() {
         let help = render_help();
-        for needle in ["/new", "/cd", "allow"] {
+        for needle in ["/new", "/cd", "/shell", "allow"] {
             assert!(help.contains(needle), "{needle} 未出现在 {help}");
         }
+    }
+
+    /// `/shell` 必须拿整行原文：只取首个 token 会让 `ls -la /tmp` 退化成 `ls`。
+    #[test]
+    fn shell_takes_the_whole_rest_of_the_line() {
+        assert_eq!(
+            parse_command("/shell ls -la /tmp"),
+            Some(Command::Shell("ls -la /tmp".to_string()))
+        );
+        assert_eq!(
+            parse_command("  /shell   echo a   b  "),
+            Some(Command::Shell("echo a   b".to_string())),
+            "内部空白必须保留"
+        );
+        assert_eq!(parse_command("/shell"), Some(Command::Shell(String::new())));
+        assert_eq!(
+            parse_command("/shell sh -c 'echo hi; exit 3'"),
+            Some(Command::Shell("sh -c 'echo hi; exit 3'".to_string()))
+        );
+    }
+
+    /// 走完整路径：解析 → 开关 → 执行；参数里的空格不能被切碎。
+    #[tokio::test]
+    async fn shell_runs_whole_line_with_spaces_intact() {
+        let root = tmp_dir("shell-on");
+        let file = StateFile::open(&root.join("state")).expect("open");
+        let cfg = BridgeConfig {
+            agent_binary: PathBuf::from("/nonexistent/agent"),
+            model: None,
+            state: file,
+            allow_list: false,
+            allow_shell: true,
+        };
+        let command = parse_command("/shell echo a b").expect("命令");
+        let Command::Shell(command) = command else {
+            panic!("应解析成 Shell");
+        };
+        let reply = shell_reply(&cfg, &root.to_string_lossy(), &command).await;
+        assert!(reply.contains("a b"), "参数被切碎：{reply}");
+    }
+
+    /// 未开 `--allow-shell` 时 `/shell` 必须一行命令都不执行。
+    #[tokio::test]
+    async fn shell_without_switch_never_runs_the_command() {
+        let root = tmp_dir("shell-off");
+        let marker = root.join("must-not-exist");
+        let file = StateFile::open(&root.join("state")).expect("open");
+        let cfg = BridgeConfig {
+            agent_binary: PathBuf::from("/nonexistent/agent"),
+            model: None,
+            state: file,
+            allow_list: false,
+            allow_shell: false,
+        };
+        let command = format!("touch {}", marker.display());
+        let reply = shell_reply(&cfg, "/tmp", &command).await;
+
+        assert!(reply.contains("未开启"), "应回未开启文案：{reply}");
+        assert!(!marker.exists(), "未开启时不得执行任何命令");
     }
 
     #[test]
@@ -1066,6 +1145,7 @@ mod tests {
             model: None,
             state: file,
             allow_list: true,
+            allow_shell: false,
         };
 
         let entry = target.to_string_lossy().to_string();
@@ -1092,6 +1172,7 @@ mod tests {
             model: None,
             state: file,
             allow_list: true,
+            allow_shell: false,
         };
         cfg.state
             .update(|state| {

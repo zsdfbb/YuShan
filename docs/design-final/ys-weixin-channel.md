@@ -38,6 +38,7 @@
 | `/help` | 列全部命令 + 白名单加人提示 | |
 | `/pwd` | 该用户当前工作目录 | 空则报进程 cwd |
 | `/cd <dir>` | `canonicalize` 后写入 `UserState.cwd`，影响后续 spawn | 失败不改 state；**不做路径白名单** |
+| `/shell <命令>` | 在 `cwd` 下 `sh -c` 执行，回传 stdout+stderr | **需 `run --allow-shell`**；默认关，未开时一行命令都不执行；取**整行剩余原文**（`ls -la /tmp` 不会被切成 `ls`）；30s 超时后整组 `SIGKILL`；输出只留**尾部** 4000 字素簇 |
 
 **没有 `/model`**：`--json` 的事件信封只有 `source` / `turn` / `event`
 （`crates/ys-protocol/src/envelope.rs:39-43`），没有任何模型名字段。
@@ -51,7 +52,7 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 | 子命令 | 行为 | 退出码 |
 |---|---|---|
 | `login` | 画终端二维码 + 打印 URL；`Confirmed` 写 `bot_token` / `ilink_user_id` / `base_url` / `logged_in_at`，并把扫码者幂等加入 `allowed_users` | 0 成功；1 过期/被拒/错误 |
-| `run` | **先查** PATH 里的 `ys-coding-agent`，查不到打一行错误 | 0 正常退出；1 缺 agent 或 bridge 出错 |
+| `run [--allow-list] [--allow-shell]` | **先查** PATH 里的 `ys-coding-agent`，查不到打一行错误 | 0 正常退出；1 缺 agent 或 bridge 出错 |
 | `status` | 登录状态、`base_url`、`ilink_user_id`、白名单条目 | 0 |
 | `allow <wxid>` | 去重追加白名单 | 0；缺参 2 |
 
@@ -87,6 +88,11 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 | **URL 兜底不消失** | `announce_prints_qr_and_url` | 编码失败时连 URL 一起跳过 |
 | **每条出站带唯一 `client_id`** | `every_message_carries_a_unique_client_id` | `client_id: None` |
 | **整段放得下就不切** | `window_keeps_whole_text_when_it_fits` | `window` 恒走 `rollback_backticks` |
+| **未开 `--allow-shell` 不执行** | `shell_without_switch_never_runs_the_command` | 去掉 `shell_reply` 里的开关判断 |
+| **`/shell` 拿整行原文** | `shell_takes_the_whole_rest_of_the_line` | 只取首个 token |
+| **超时杀整组（含孙进程）** | `timeout_kills_the_whole_group` | `kill(-group)` → `kill(group)` |
+| **超长输出留尾部** | `keeps_tail_of_long_output_with_notice` | 改成留头部 |
+| **输出不被降级改写** | `output_is_not_degraded_by_outbound` | 去掉 `outbound_safe` 围栏 |
 
 ## 5. 实现与设计的偏差（全部已核实）
 
@@ -119,6 +125,16 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
     格式对齐参考实现（`tmp/openclaw-weixin/src/messaging/send.ts:112`）：
     `前缀:毫秒-随机hex`，见 `src/ilink/mod.rs` 的 `new_client_id`。
     真机验收只能看出「某一条收到」，看不出后面全丢 —— 这是该 bug 藏得深的原因。
+12. **`/shell` 默认关，且它是一道硬通道而非软边界**。开启后任何能给这个 ClawBot 发消息的人
+    都能执行任意命令（且经 `/cd` 还能换目录）。进程侧只做三件事：`sh -c` 原样执行、
+    30s 超时后对**整个进程组** `SIGKILL`（`process_group(0)` + `kill(-pgid)`，避免 `cmd &` 残留）、
+    输出只留尾部 4000 字素簇。**不做命令白名单、不做路径限制** —— 按 `AGENTS.md`
+    「不做安全」，沙箱与审批归上层项目。开关判断在 `shell_reply` 最前面，早于任何 spawn。
+13. **`/shell` 输出需要预转义，因为 `degrade_markdown` 会改写它**。实测：`ls` / `df -h` /
+    `git status` / 反引号 / `ps` 等完全不变；但 `[文字](链接)` 会变成 `文字 (链接)`，
+    `![图](链接)` **整行被删** —— `ls` 一个带方括号的文件名或 `grep` 到 markdown 就会踩到。
+    因不改 `outbound.rs`，改在 `shell.rs` 里条件预转义：先跑一次 `degrade_markdown`，
+    结果与原文相同则原样返回（普通输出不加围栏），不同才套 ` ``` ` 围栏 —— 围栏内是透传的。
 
 ## 6. 没有测试覆盖的部分（诚实清单）
 

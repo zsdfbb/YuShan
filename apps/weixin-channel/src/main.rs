@@ -8,6 +8,7 @@ mod media;
 mod outbound;
 mod qr;
 mod render;
+mod shell;
 mod state;
 #[cfg(test)]
 mod test_env;
@@ -27,7 +28,9 @@ const USAGE: &str = "\
 
 子命令:
   login                扫码配对一个 ClawBot，凭证写入状态目录（顺带把自己加入白名单）
-  run [--allow-list]   长轮询微信消息并驱动 ys-coding-agent；--allow-list 开启白名单校验
+  run [--allow-list] [--allow-shell]
+                       长轮询微信消息并驱动 ys-coding-agent
+                       --allow-list 开启白名单校验；--allow-shell 允许 /shell 执行命令
   status               打印当前登录与白名单状态
   allow <wxid>         把微信用户加入白名单
   send <路径> [--text 说明]  发送文件或图片给最近活跃的微信用户
@@ -129,29 +132,36 @@ fn read_pin(prompt: &str) -> std::io::Result<String> {
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {
-    let allow_list = match parse_run_flags(args) {
-        Ok(allow) => allow,
+    let flags = match parse_run_flags(args) {
+        Ok(flags) => flags,
         Err(err) => {
             eprintln!("错误: {err}");
             return ExitCode::from(2);
         }
     };
-    start_run(find_in_path(AGENT_BINARY), &config::state_dir(), allow_list)
+    start_run(find_in_path(AGENT_BINARY), &config::state_dir(), flags)
 }
 
-fn parse_run_flags(args: &[String]) -> Result<bool, String> {
-    let mut allow_list = false;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RunFlags {
+    allow_list: bool,
+    allow_shell: bool,
+}
+
+fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
+    let mut flags = RunFlags::default();
     for arg in args {
         match arg.as_str() {
-            "--allow-list" => allow_list = true,
+            "--allow-list" => flags.allow_list = true,
+            "--allow-shell" => flags.allow_shell = true,
             other => return Err(format!("run 不认识这个参数：{other}")),
         }
     }
-    Ok(allow_list)
+    Ok(flags)
 }
 
 /// 缺 agent 一律在这里短路；不得走进轮询。
-fn start_run(agent_binary: Option<PathBuf>, state_dir: &Path, allow_list: bool) -> ExitCode {
+fn start_run(agent_binary: Option<PathBuf>, state_dir: &Path, flags: RunFlags) -> ExitCode {
     let Some(agent_binary) = agent_binary else {
         eprintln!("错误: 找不到 ys-coding-agent（把它放进 PATH 再来）");
         return ExitCode::from(1);
@@ -170,7 +180,8 @@ fn start_run(agent_binary: Option<PathBuf>, state_dir: &Path, allow_list: bool) 
         agent_binary,
         model: None,
         state,
-        allow_list,
+        allow_list: flags.allow_list,
+        allow_shell: flags.allow_shell,
     };
     match runtime.block_on(bridge::run(cfg)) {
         Ok(()) => ExitCode::SUCCESS,
@@ -430,12 +441,30 @@ mod tests {
     }
 
     #[test]
-    fn run_flags_accept_only_allow_list() {
-        assert!(!parse_run_flags(&[]).expect("无参数合法"));
-        assert!(
-            parse_run_flags(&["--allow-list".to_string()]).expect("开关合法"),
-            "--allow-list 应开启校验"
+    fn run_flags_accept_only_known_switches() {
+        assert_eq!(
+            parse_run_flags(&[]).expect("无参数合法"),
+            RunFlags::default()
         );
+        assert_eq!(
+            parse_run_flags(&["--allow-list".to_string()]).expect("开关合法"),
+            RunFlags {
+                allow_list: true,
+                allow_shell: false
+            },
+            "--allow-list 应只开校验"
+        );
+        assert_eq!(
+            parse_run_flags(&["--allow-shell".to_string()]).expect("开关合法"),
+            RunFlags {
+                allow_list: false,
+                allow_shell: true
+            },
+            "--allow-shell 应只开命令执行"
+        );
+        let both = parse_run_flags(&["--allow-list".to_string(), "--allow-shell".to_string()])
+            .expect("两个开关可共存");
+        assert!(both.allow_list && both.allow_shell);
         let err = parse_run_flags(&["--nope".to_string()]).expect_err("未知参数必须拒");
         assert!(err.contains("--nope"), "{err}");
     }
@@ -515,7 +544,7 @@ mod tests {
     #[test]
     fn run_without_agent_exits_1_and_stays_out_of_bridge() {
         let dir = TempDir::new("no-agent");
-        let code = start_run(None, dir.path(), false);
+        let code = start_run(None, dir.path(), RunFlags::default());
         assert_eq!(code, ExitCode::from(1), "缺 agent 必须退 1");
         let entries: Vec<_> = fs::read_dir(dir.path())
             .expect("列目录")

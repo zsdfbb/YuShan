@@ -95,7 +95,8 @@ $ ys-weixin-channel status                  # 看名单内容
 
 ```console
 $ ys-weixin-channel run
-$ ys-weixin-channel run --allow-list   # 额外开启白名单校验
+$ ys-weixin-channel run --allow-list    # 额外开启白名单校验
+$ ys-weixin-channel run --allow-shell   # 额外开启 /shell（任意命令执行）
 ```
 
 长轮询 iLink（35 s 一轮），收到消息就 spawn 一个 agent 回合。按 `Ctrl-C` 或发 `SIGTERM`
@@ -127,7 +128,30 @@ $ ys-weixin-channel run --allow-list   # 额外开启白名单校验
 | `/pwd` | 当前工作目录 |
 | `/cd <dir>` | 换目录，影响之后 spawn 的 agent |
 | `/ping` | 跑一次 `ys-coding-agent --version`，验证二进制可用（**不花 API 调用**） |
+| `/shell <命令>` | 在 `cwd` 下执行 shell 命令，回传 stdout+stderr（**需 `run --allow-shell`**） |
 | `/help` | 列出全部命令 |
+
+### `/shell`：默认关闭的直执行通道
+
+不开 `--allow-shell` 时，`/shell` 只回一行提示，**一行命令都不会执行**。
+
+开启后行为：
+
+```
+/shell ls -la /tmp          # 取整行剩余原文，不会被切成 `ls`
+/shell git log --oneline -5
+```
+
+- 在当前工作目录（`/cd` 改的那个）下跑 `sh -c <命令>`
+- stdout 与 stderr 都回传；非 0 退出码附「（退出码 N）」
+- 30 s 超时后**整组进程** `SIGKILL` —— `cmd &` 派生的子进程也会一起死
+- 输出超过 4000 字素簇时**只留尾部**（报错与结论都在最后），并标注截断了多少字节
+- 输出若会被 markdown 降级改写（典型：`[文字](链接)`、`![图](链接)`）则套一层代码围栏保住原文；
+  普通命令输出不会被加围栏
+
+**风险提示**：这是一道硬通道，不是软边界。开启后**任何能给这个 ClawBot 发消息的人**
+都能在你机器上执行任意命令，还能配合 `/cd` 换到任意目录。不做命令白名单、不做路径限制 ——
+沙箱与审批归上层项目。只在完全信任的环境下开，且不要把这个 ClawBot 分享给别人。
 
 **没有 `/model`** —— `--json` 的事件信封不带模型名，桥报不出真值就不报，换模型请用
 `YUSHAN_MODEL`。**没有 `/resume`** —— 续会话是默认行为。**没有 `/stop`** —— 不支持

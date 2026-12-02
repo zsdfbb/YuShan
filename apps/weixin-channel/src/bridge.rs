@@ -232,7 +232,19 @@ pub async fn handle_message(
                     Some(target) => persist_cd(cfg, &user, target)?,
                     None => render_pwd(&cwd),
                 },
-                Command::Shell(command) => shell_reply(cfg, &cwd, command).await,
+                Command::Shell(command) => {
+                    let started = std::time::Instant::now();
+                    let reply = shell_reply(cfg, &cwd, command).await;
+                    record(
+                        &log_path(),
+                        &format!(
+                            "{user} /shell 完成：回复 {} 字节，耗时 {:?}",
+                            reply.len(),
+                            started.elapsed()
+                        ),
+                    );
+                    reply
+                }
             };
             if context.is_empty() {
                 record(
@@ -685,17 +697,22 @@ fn log_path() -> PathBuf {
 
 fn record(path: &std::path::Path, line: &str) {
     use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    // `/shell` 会把任意命令原文写进来，可能带密钥；只给本用户读。
     let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(path)
     else {
         return;
     };
     let _ = writeln!(file, "[{}] {line}", now_secs());
+    // 已存在的文件不受 `mode` 影响，补一次收紧（幂等）。
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 }
 
 fn turn_slot() -> Arc<Semaphore> {

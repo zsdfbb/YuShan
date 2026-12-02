@@ -93,7 +93,9 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 | **超时杀整组（含孙进程）** | `timeout_kills_the_whole_group` / `timeout_kills_grandchildren_too` | `kill(-group)` → `kill(group)` |
 | **正常退出也收尾整组** | `normal_exit_still_kills_background_children` | 去掉 leader 退出后的 `kill_group` |
 | **超长输出留尾部** | `keeps_tail_of_long_output_with_notice` | 改成留头部 |
-| **输出不被降级改写** | `output_is_not_degraded_by_outbound` | 去掉 `outbound_safe` 围栏 |
+| **截断量报丢弃而非保留** | `truncation_notice_reports_dropped_bytes` | `text.len()-tail.len()` → `tail.len()` |
+| **按字素切不切坏 UTF-8** | `clip_tail_keeps_graphemes_intact` | `graphemes()` → `chars()` |
+| **输出不被降级改写** | `outbound_safe_wraps_only_when_needed` | 去掉 `outbound_safe` 围栏 |
 
 ## 5. 实现与设计的偏差（全部已核实）
 
@@ -142,7 +144,18 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
     `git status` / 反引号 / `ps` 等完全不变；但 `[文字](链接)` 会变成 `文字 (链接)`，
     `![图](链接)` **整行被删** —— `ls` 一个带方括号的文件名或 `grep` 到 markdown 就会踩到。
     因不改 `outbound.rs`，改在 `shell.rs` 里条件预转义：先跑一次 `degrade_markdown`，
-    结果与原文相同则原样返回（普通输出不加围栏），不同才套 ` ``` ` 围栏 —— 围栏内是透传的。
+    结果与原文相同则原样返回（普通输出不加围栏），不同才套围栏 —— 围栏内是透传的。
+    围栏长度取「内容里最长反引号串 + 1」，以免被内容自己的短围栏提前闭合。
+    ⚠️ **已知限制**：`degrade_markdown` 用布尔量翻转判断围栏（`render.rs:12`），
+    内容自带的围栏行会把状态翻转错位 —— 此时外层围栏护不住，后半段仍会失真。
+    用例 `outbound_safe_cannot_protect_output_with_its_own_fences` 固定了当前行为
+    （断言**保不住**），若哪天变绿说明根因已修，应改成正向断言。
+14. **`bridge.log` 收紧到 `0600`**。`/shell` 是第一个会把任意命令原文写进日志的命令
+    （`curl -H 'Authorization: …'`、`export TOKEN=…`），而该文件原先继承 umask 得到 `0644`
+    （同目录 `state.json` 早已是 `0600`）。`record()` 现在建文件时带 `mode(0o600)`，
+    并对已存在的文件补一次 `set_permissions` —— 建新文件的 `mode` 不会改动旧文件。
+15. **`/shell` 执行会落一条摘要日志**：回复字节数与耗时，**不记命令原文与输出内容**
+    （原文那行在 `bridge.rs:219` 已有，受上面第 14 条保护）。
 
 ## 6. 没有测试覆盖的部分（诚实清单）
 

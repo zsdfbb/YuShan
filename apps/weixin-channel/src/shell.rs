@@ -159,31 +159,42 @@ fn exit_note(status: Option<&ExitStatus>) -> Option<String> {
     }
 }
 
-/// 留尾部而非头部：报错与结论都在最后；标注本身也占额度，不能溢出到第二段。
+/// 留尾部而非头部：报错与结论都在最后。
+///
+/// `max` 是**正文**字数额度，不含标注 —— 让标注去抢占正文额度会让小额度下
+/// 只剩一个字符，也说不清用户调的到底是多少。
+/// 标注里的数字是丢弃的字节数，不是保留的。
 fn clip_tail(text: &str, max: usize) -> String {
     let graphemes: Vec<&str> = text.graphemes(true).collect();
     if graphemes.len() <= max {
         return text.to_string();
     }
-    let mut budget = max;
-    loop {
-        let tail: String = graphemes[graphemes.len() - budget..].concat();
-        let notice = format!("{REPLY_TRUNCATED} {} 字节）\n", tail.len());
-        let total = notice.graphemes(true).count() + budget;
-        if total <= max || budget <= 1 {
-            return format!("{notice}{tail}");
-        }
-        budget = budget.saturating_sub(total - max).max(1);
-    }
+    let tail: String = graphemes[graphemes.len() - max..].concat();
+    let dropped = text.len() - tail.len();
+    format!("{REPLY_TRUNCATED} {dropped} 字节之前的内容）\n{tail}")
 }
 
 /// `deliver` 会做 markdown 降级，降级会改写 `[文字](链接)` 甚至删掉 `![图](链接)`；
 /// 输出会被降级改动时套一层围栏，围栏内 `degrade_markdown` 原样透传。
+///
+/// 围栏长度必须比内容里最长的一串反引号更长，否则会被内容自己的围栏提前闭合，
+/// 后半段照样被降级。
 fn outbound_safe(reply: &str) -> String {
     if crate::render::degrade_markdown(reply) == reply {
         return reply.to_string();
     }
-    format!("```\n{reply}\n```")
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for ch in reply.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}\n{reply}\n{fence}")
 }
 
 #[cfg(test)]
@@ -320,14 +331,93 @@ mod tests {
         assert!(!reply.contains("退出码"), "退出码 0 不该附注：{reply}");
     }
 
+    /// 标注里的数字必须是被丢弃的字节数：留了多少在 `max` 固定时几乎恒定，
+    /// 报它等于什么都没说。
+    #[test]
+    fn truncation_notice_reports_dropped_bytes() {
+        let text = format!("{}Z", "a".repeat(4000));
+        let out = clip_tail(&text, 400);
+        assert!(out.ends_with('Z'), "应保留尾部：{out:.60}");
+        let dropped: usize = out
+            .split(REPLY_TRUNCATED)
+            .nth(1)
+            .expect("应含截断标注")
+            .trim_start()
+            .split(' ')
+            .next()
+            .expect("标注里应有数字")
+            .parse()
+            .expect("数字应可解析");
+        assert!(dropped > 3000, "丢弃量应接近原长减额度，实得 {dropped}");
+    }
+
+    fn wrapped_lossless(reply: &str) -> bool {
+        let wrapped = outbound_safe(reply);
+        crate::render::degrade_markdown(&wrapped).contains(reply)
+    }
+
+    #[test]
+    fn outbound_safe_wraps_only_when_needed() {
+        let plain = "total 8\n-rw-r--r-- 1 zs staff 0 Dec 2 19:34 a.txt";
+        assert_eq!(outbound_safe(plain), plain, "普通输出不该加围栏");
+        assert!(wrapped_lossless("see [doc](http://x/y)"));
+        assert!(wrapped_lossless("see ![pic](http://x/y.png)"));
+        assert!(wrapped_lossless("[a](http://x)\n\n[b](http://y)"));
+    }
+
+    /// 已知限制：内容自带围栏行时 `degrade_markdown` 的布尔翻转会错位，外层围栏护不住。
+    /// 记在这里是为了不让它悄悄变化，不是期望行为。
+    #[test]
+    fn outbound_safe_cannot_protect_output_with_its_own_fences() {
+        let reply = "[a](http://x)\n```\n[b](http://y)\n```";
+        assert!(
+            !wrapped_lossless(reply),
+            "若这条变绿说明围栏缺陷已修，请改成正向断言"
+        );
+    }
+
+    #[test]
+    fn clip_tail_边界() {
+        assert_eq!(clip_tail("", 10), "");
+        assert_eq!(clip_tail("a", 10), "a");
+        assert_eq!(clip_tail("abc", 3), "abc", "恰好等于额度不截断");
+        // 额度是正文字数，标注不挤占它
+        let over = clip_tail("abcdef", 3);
+        assert!(over.ends_with("def"), "应保留末尾 3 个字素：{over}");
+        // 额度 0 ⇒ 不留正文，只留标注（不得 panic）
+        let zero = clip_tail("abcdef", 0);
+        assert!(zero.contains(REPLY_TRUNCATED), "{zero}");
+        assert_eq!(zero.trim_end().lines().count(), 1, "额度 0 不该有正文");
+        assert!(clip_tail("abcdef", 1).ends_with('f'));
+    }
+
+    /// 多字节字符按字素切，不能切在 UTF-8 中间。
+    #[test]
+    fn clip_tail_keeps_graphemes_intact() {
+        let text = "一二三四五".repeat(100);
+        let out = clip_tail(&text, 50);
+        assert!(out.ends_with("一二三四五"), "字素被破坏：{out:.40}");
+        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        let emoji = "👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦";
+        let out = clip_tail(emoji, 2);
+        assert!(out.ends_with("👨‍👩‍👧‍👦👨‍👩‍👧‍👦"), "ZWJ 序列被切开：{out}");
+        assert_eq!(
+            out.graphemes(true).filter(|g| *g == "👨‍👩‍👧‍👦").count(),
+            2,
+            "ZWJ 序列必须按整簇计数：{out}"
+        );
+        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+    }
+
     #[tokio::test]
     async fn keeps_tail_of_long_output_with_notice() {
         let command = "i=0; while [ $i -lt 3000 ]; do echo \"line-$i\"; i=$((i+1)); done";
         let reply = run_shell(command, "", LIMIT).await;
         assert!(reply.contains(REPLY_TRUNCATED), "缺截断标注：{reply:.80}");
         assert!(reply.contains("line-2999"), "应保留尾部：{reply:.80}");
+        // 额度管正文；标注另算（它本身几十个字素）
         assert!(
-            reply.graphemes(true).count() <= MAX_GRAPHEMES,
+            reply.graphemes(true).count() <= MAX_GRAPHEMES + 64,
             "截断后仍越界：{}",
             reply.graphemes(true).count()
         );

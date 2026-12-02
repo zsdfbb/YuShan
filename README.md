@@ -147,6 +147,32 @@ $ ./scripts/cargo-build.sh build --release && ./target/release/ys-coding-agent
 $ ys-coding-agent -p "这个项目是做什么的"
 ```
 
+## 从手机微信驱动
+
+仓库里还有一个 `ys-weixin-channel`：把手机微信（ClawBot 插件）接到本机 agent 上。
+你用微信发一句话，它长轮询 iLink 收下来，`spawn` 一个 `ys-coding-agent --json`，
+再把结果降级成纯文本分批发回去。
+
+```console
+$ ./scripts/install.sh weixin-channel   # 构建 release，装到 ~/.local/bin
+$ ys-weixin-channel login               # 终端画二维码（同时打印 URL 兜底），手机扫码
+$ ys-weixin-channel allow wxid_xxxxxx   # 加白名单
+$ ys-weixin-channel run                 # 开始长轮询
+```
+
+微信里能用的：发任务、`/new` 换会话、`/cd` 换目录、`/status` / `/pwd` / `/ping` / `/help`。
+**同一个用户连发几句默认续上次的会话**，不用显式 `--resume`。
+
+需要微信 8.0.70+ 并启用 ClawBot 插件，且**仅 Unix**。两个默认值值得先知道：
+
+- **白名单默认全拒** —— `allowed_users` 为空就拒绝所有人，先 `allow` 再加。
+- **发图、发文件会存到本机再交给 agent** —— 入站媒体落盘到状态目录的 `media/inbound/`，
+  路径拼进 prompt；反向用 `ys-weixin-channel send <路径>` 发回微信。
+
+它不改动任何 `crates/` —— 与 agent 只经进程边界（argv + env + stdout）耦合，
+所以 `ys-coding-agent` 怎么变它都不用跟着编。完整说明见
+[`apps/weixin-channel/README.md`](apps/weixin-channel/README.md)。
+
 ## 现在能做什么
 
 **模型**
@@ -155,8 +181,8 @@ $ ys-coding-agent -p "这个项目是做什么的"
 - 拉不到模型列表时也能降级启动，不会卡住
 
 **干活**
-- 12 个工具：9 个基础（`read` `write` `edit` `bash` `grep` `find` `ls` `websearch` `webfetch`）
-  + `bash_bg` + `subagent_async` + `subagent_send`（后三者追加在末位，顺序即契约）
+- 15 个工具：11 个基础（`read` `write` `edit` `bash` `grep` `find` `ls` `ocr` `view_image` `websearch` `webfetch`）
+  + `bash_bg` + `subagent_async` / `subagent_send` / `subagent_list`（后四个追加在末位，顺序即契约）
 - 搜索后端可配多个（SearXNG / DeepSeek / Tavily / Bocha / Firecrawl），配了哪个用哪个
 - **子 agent**：派一个出去干子任务，父回合不等它、继续干自己的，结果回来时自动起一轮接着处理
 - **Skill**：把 `SKILL.md` 丢进 `.yushan/skills`，模型需要时才读正文——不占上下文
@@ -188,7 +214,7 @@ $ ys-coding-agent -p "这个项目是做什么的"
 ```
 crates/      运行时核心，10 个 ys-* crate
 adapters/    可选的模型和工具实现
-apps/        可执行程序（coding-agent）
+apps/        可执行程序（coding-agent / weixin-channel）
 skills/      仓库自带的 skill
 docs/        设计、决策记录、现状文档
 ```
@@ -198,7 +224,7 @@ docs/        设计、决策记录、现状文档
 ```console
 $ ./scripts/install.sh hooks   # 装 pre-push 钩子（clone 后跑一次；推送前自动跑测试）
 $ ./scripts/cargo-build.sh     # 构建（别直接用 cargo build，有增量垃圾清理）
-$ ./scripts/par-test.sh        # 跑全部测试，约 7 秒
+$ ./scripts/par-test.sh        # 跑全部测试，约半分钟（跨二进制并行）
 $ ./scripts/verify.sh          # 完整门：测试 + 变异测试（发版 / 改关键逻辑前）
 $ cargo clippy --all-targets && cargo fmt
 ```
@@ -215,14 +241,15 @@ $ cargo clippy --all-targets && cargo fmt
 | 还没做什么 | [`docs/TODO.md`](docs/TODO.md) |
 | 怎么贡献 | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 
-仓库自带 5 个开发用 skill（架构探索 / 设计 / 校验、诊断、顺序工作流），外加 `pdf-analysis` 示例。
+仓库自带 8 个 skill：6 个开发用（架构探索 / 设计 / 校验、诊断、顺序工作流、HTML 截图），
+外加 `pdf-analysis`（PDF 提取）与 `company-report`（财报抓取解析）两个示例。
 clone 后跑 `./scripts/install-skills.sh` 即可在 agent 里通过 `/` 调用 —— 这个项目本身就是用它们迭代的，
 哪种任务用哪个、在本 runtime 下怎么落地（无 plan mode）见
 [`CONTRIBUTING.md`](CONTRIBUTING.md#用本项目自己开发)。
 
 ## 状态
 
-`v0.0.1`，接口还会动。核心循环和 CLI 已经能日常使用，其余按 [`docs/TODO.md`](docs/TODO.md) 推进。
+`v0.0.2`，接口还会动。核心循环和 CLI 已经能日常使用，其余按 [`docs/TODO.md`](docs/TODO.md) 推进。
 配套的沙箱 [seabox](https://github.com/zsdfbb/seabox) 同为 `v0.0.1`。
 
 ## License

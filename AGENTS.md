@@ -76,8 +76,8 @@ YuShan/
     `CARGO_GUARD_QUIET` 不打印清理信息。
 - `cargo clippy --all-targets` / `cargo fmt`
 - **`./scripts/par-test.sh` —— 全量测试的唯一入口，必须用它**
-  - `cargo test --workspace` **串行**跑各测试二进制（总耗时 = 各二进制之和），实测 **≈34s**；
-    本脚本跨二进制并行（默认 8 路），**≈7.4s**，用例完全相同。
+  - `cargo test --workspace` **串行**跑各测试二进制（总耗时 = 各二进制之和），实测 **≈59s**；
+    本脚本跨二进制并行（默认 8 路），**≈37s**，用例完全相同。
   - 选项：`--jobs N` 改并行度、`-- --ignored` 透传给每个二进制、`--no-build` 跳过构建。
   - 失败时退出码非 0，完整输出落在 `$TMPDIR/yushan-par-test-keep-*.log`。
   - ⚠️ 直接跑 `cargo test --workspace` **不算跑过测试**；只在需要 cargo 原生输出（如 `--ignored` 的 e2e、基准）时单独用它。

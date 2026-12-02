@@ -66,6 +66,8 @@ pub async fn run_shell(command: &str, cwd: &str, limit: Duration) -> String {
             }
         }
     };
+    // leader 退出不代表组空了：`cmd &` 的残留会握着管道让 drain 等下去。
+    kill_group(group);
     let (stdout, stderr) = match capture(&mut out_task, &mut err_task, limit).await {
         Some(pair) => pair,
         None => {
@@ -250,6 +252,72 @@ mod tests {
             assert!(!alive, "超时后 pid {pid} 仍存活，进程组没被杀掉");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 三层嵌套：leader → 子 sh → 孙 sleep。整组杀必须把孙进程也带走。
+    #[tokio::test]
+    async fn timeout_kills_grandchildren_too() {
+        let dir = tmp_dir("grandchild");
+        let pid_file = dir.join("pids");
+        let script = dir.join("nest.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "echo $$ >> {p}\nsh -c 'sleep 5 & echo $! >> {p}; wait' &\necho $! >> {p}\nwait\n",
+                p = pid_file.display()
+            ),
+        )
+        .expect("写脚本");
+        let command = format!("sh {}", script.display());
+        let reply = run_shell(&command, "", Duration::from_millis(400)).await;
+        assert!(reply.contains("超时"), "{reply}");
+        let pids: Vec<i32> = std::fs::read_to_string(&pid_file)
+            .expect("应留下 pid")
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        assert!(pids.len() >= 3, "应留下三层 pid，实得 {pids:?}");
+        for pid in &pids {
+            // SAFETY: signal 0 只探测信号可达性，不投递任何信号。
+            let alive = unsafe { libc::kill(*pid, 0) } == 0;
+            assert!(!alive, "超时后 pid {pid} 仍存活（层：{pids:?}）");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 命令正常退出但留了后台进程：这种也得收掉，否则 /shell 会攒孤儿。
+    #[tokio::test]
+    async fn normal_exit_still_kills_background_children() {
+        let dir = tmp_dir("orphan");
+        let pid_file = dir.join("pid");
+        let command = format!("sleep 5 & echo $! > {}; echo done", pid_file.display());
+        let started = std::time::Instant::now();
+        let reply = run_shell(&command, "", LIMIT).await;
+        assert!(reply.contains("done"), "{reply}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "后台进程拖住了返回，用了 {:?}",
+            started.elapsed()
+        );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("应留下 pid")
+            .trim()
+            .parse()
+            .expect("pid 应是整数");
+        // 给收尾一点时间
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "正常退出后后台 pid {pid} 仍存活");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 收尾 kill 不能吃掉已正常结束命令的输出。
+    #[tokio::test]
+    async fn normal_command_output_survives_cleanup() {
+        let reply = run_shell("echo one; echo two >&2; exit 0", "", LIMIT).await;
+        assert!(reply.contains("one"), "stdout 丢了：{reply}");
+        assert!(reply.contains("two"), "stderr 丢了：{reply}");
+        assert!(!reply.contains("退出码"), "退出码 0 不该附注：{reply}");
     }
 
     #[tokio::test]

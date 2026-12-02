@@ -90,7 +90,8 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 | **整段放得下就不切** | `window_keeps_whole_text_when_it_fits` | `window` 恒走 `rollback_backticks` |
 | **未开 `--allow-shell` 不执行** | `shell_without_switch_never_runs_the_command` | 去掉 `shell_reply` 里的开关判断 |
 | **`/shell` 拿整行原文** | `shell_takes_the_whole_rest_of_the_line` | 只取首个 token |
-| **超时杀整组（含孙进程）** | `timeout_kills_the_whole_group` | `kill(-group)` → `kill(group)` |
+| **超时杀整组（含孙进程）** | `timeout_kills_the_whole_group` / `timeout_kills_grandchildren_too` | `kill(-group)` → `kill(group)` |
+| **正常退出也收尾整组** | `normal_exit_still_kills_background_children` | 去掉 leader 退出后的 `kill_group` |
 | **超长输出留尾部** | `keeps_tail_of_long_output_with_notice` | 改成留头部 |
 | **输出不被降级改写** | `output_is_not_degraded_by_outbound` | 去掉 `outbound_safe` 围栏 |
 
@@ -127,9 +128,12 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
     真机验收只能看出「某一条收到」，看不出后面全丢 —— 这是该 bug 藏得深的原因。
 12. **`/shell` 默认关，且它是一道硬通道而非软边界**。开启后任何能给这个 ClawBot 发消息的人
     都能执行任意命令（且经 `/cd` 还能换目录）。进程侧只做三件事：`sh -c` 原样执行、
-    30s 超时后对**整个进程组** `SIGKILL`（`process_group(0)` + `kill(-pgid)`，避免 `cmd &` 残留）、
+    **每次都以整组 `SIGKILL` 收尾**（`process_group(0)` + `kill(-pgid)`）、
     输出只留尾部 4000 字素簇。**不做命令白名单、不做路径限制** —— 按 `AGENTS.md`
     「不做安全」，沙箱与审批归上层项目。开关判断在 `shell_reply` 最前面，早于任何 spawn。
+    **收尾杀不是只在超时时做**：leader 正常退出不代表组空了，`cmd &` 的残留会握着
+    管道让 `drain` 等到它自然结束（实测 `sleep 5 &` 把返回拖到 5.02s）。故 leader 退出后
+    无条件再 `kill(-pgid)` 一次；此时 `drain` 已拿到 EOF，输出不会丢。
 13. **`/shell` 输出需要预转义，因为 `degrade_markdown` 会改写它**。实测：`ls` / `df -h` /
     `git status` / 反引号 / `ps` 等完全不变；但 `[文字](链接)` 会变成 `文字 (链接)`，
     `![图](链接)` **整行被删** —— `ls` 一个带方括号的文件名或 `grep` 到 markdown 就会踩到。

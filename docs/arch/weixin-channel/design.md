@@ -43,7 +43,8 @@
 - `generation` 每次 `/new` 或 `/reset` +1，用来丢弃「用户已经不要了」的在跑回合。
   **它由 `bridge` 持有并比较**：`run_turn` 返回 `TurnOutcome { gen, .. }`，`bridge` 拿回来自查
   `outcome.gen == state.users[uid].generation`，不等就丢弃出站（用户已经 `/new` 了）。
-- 一对键一行、无版本号；未知键忽略不报错（前向兼容）。`allowed_users` 缺失或为空 = **拒绝所有人**。
+- 一对键一行、无版本号；未知键忽略不报错（前向兼容）。`allowed_users` 默认不校验，
+  仅在 `run --allow-list` 时拦截，见 ADR-0078。
 
 全量写走 `open(tmp, O_CREAT|O_EXCL, 0600)` → `sync_all` → `rename` → fsync 父目录，
 不先写再 `chmod`（那有权限窗口期）。JSON 解析失败时改名 `state.json.corrupt-<ts>` 并重建，
@@ -115,8 +116,8 @@ YUSHAN_API_BASE / YUSHAN_API_KEY / YUSHAN_MODEL / …   # 从桥的 env 原样�
 
 1. **装**：`cargo build`，然后 `ys-weixin-channel login` —— 打印一个二维码 URL，手机微信扫码确认，
    凭证落 `state.json`。全程约 30 秒。
-2. **配白名单**：首次启动会往 stderr 打一行「白名单为空，所有人都会被拒」，
-   并在拒绝消息里给出 `ys-weixin-channel allow <你的 wxid>`。执行一次即可。
+2. **可选加固**：默认不校验白名单。需要额外一道门时用 `run --allow-list`；
+   开启且名单为空时 `run` 会在 stderr 警告一次。`login` 已把扫码者自动加入名单。
 3. **第一次提问**：`run` 起桥（前台可见日志），手机发「你好」→ 先看到「正在输入」，
    1–2 秒后收到回复。这轮子进程**不带** `--resume`，是全新会话。
 4. **第二句**：不发任何命令，直接追问 —— 桥自动带上 `--resume <上一轮的 id>`，它记得上文。
@@ -163,7 +164,7 @@ YUSHAN_API_BASE / YUSHAN_API_KEY / YUSHAN_MODEL / …   # 从桥的 env 原样�
 | **D3** | 协议类型落 `src/ilink/proto.rs`，不进 `ys-protocol` | 那里是多产品共用的能力平面，微信只是某个产品的通道 |
 | **D4** | 不建 `Messenger` / `TurnRunner` 抽象 | 唯一消费者是测试替身，而测试替身不需要 trait |
 | **D5** | C1–C3 各自绕，不改 `--json` 输出 | 改它要动 `headless-worker-contract` 的 I1–I11，属另一个需求 |
-| **D6** | 默认全拒，白名单显式配置 | 能给 bot 发消息 = 能在本机执行命令；参考实现的「未配置即放行」不可接受 |
+| **D6** | 白名单改为可选校验，默认不拦 | 原「默认全拒」在单用户私有 ClawBot 下只造成首次使用死锁；见 ADR-0078 |
 | **D7** | 审批恒 `AutoApprove` | `main.rs:1092` 已硬编码；YuShan 无 sandbox CLI 面，窄档只是假窄档 |
 | **D8** | `/stop` 只能整回合 | 实测 SIGTERM ⇒ 轮边界 `Cancelled` ⇒ 退 75，拿到的是干净终局 |
 | **D9** | 单实例用 `flock`，不用 pid 文件 | 崩溃残留的 pid 文件会永久阻塞启动，`flock` 随进程退出自动释放 |
@@ -261,7 +262,7 @@ apps/weixin-channel/
           │ 1. message_type == 1 ?           │  ← 只处理 USER，忽略自己（BOT）
           │ 1b. group_id 为空 ?              │  ← 群聊排除；群内他人发言 type 也为 1
           │ 2. message_id 不在去重环 ?       │  ← 环形缓冲 512
-          │ 3. from_user_id 在白名单 ?       │  ← 否 ⇒ 拒绝并提示配置
+          │ 3. allow_list && 不在白名单 ?   │  ← 开启校验且不在名单 ⇒ 拒绝
           │ 4. item.type == 1 → text         │  ← 非文本丢弃并提示
           │ 5. 刷新 context_token → State    │
           └──────────┬───────────────────────┘
@@ -357,8 +358,8 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
   变异靶：让两条分支共用一句文案 ⇒ 用例变红。
 - **M9 · 单实例唯一**：同 state 目录起第二个桥必须退出 1。
   变异靶：去掉 `flock` ⇒ 第二个桥正常启动。
-- **M10 · 白名单默认全拒**：无 `allowed_users` 时零条出站正文。
-  变异靶：把缺省当允许 ⇒ 用例看到正文被发送。
+- **M10 · 白名单可选**：默认不校验（陌生人也能进）；`--allow-list` 下名单外的人被拒。
+  变异靶：把 `allow_list` 短路去掉 ⇒ 开启校验时用例看到陌生人进回合。
 - **M11 · 尺寸有界**：单回合正文缓冲 ≤ 4 MB、单条入站 ≤ 256 KB、`state.json` ≤ 1 MB。
   变异靶：去掉上限 ⇒ 内存无界增长用例失败。
 - **M12 · typing 按 spawn 计**：心跳从 `spawn` 前起算，每 25 s 一次，**整次 spawn 累计 150 s 后停发**；
@@ -435,7 +436,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 | S5 `-14` | mock 返回 `ret:-14` ⇒ 退出码 3 + stderr 含「登录已失效」 | — |
 | S6 并发 | 两个 sender 并发 ⇒ 两个子进程、正文不串 | — |
 | S7 启动失败无终局 | 非法 argv ⇒ 桥不无限等 EOF，报「启动失败：<stderr 首行>」 | M8 |
-| 白名单 | 未配置 ⇒ 零 `sendmessage` 正文（只发拒绝提示）；配置后放行 | M10 |
+| 白名单 | 默认不拦；`--allow-list` 下名单外被拒 | M10 |
 | 单实例 | 启动第二个桥 ⇒ 退出 1 + 打印已有 pid | M9 |
 
 **已实测的底层契约**（`ys-coding-agent` v0.0.2，`target/release`，不需 mock 即可复现）：
@@ -513,12 +514,15 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 
 真要修属另一个需求（会破坏 `headless-worker-contract` 的 I1–I11）。
 
-### D6 安全：默认全拒
+### D6 安全：白名单改为可选校验
 
-`state.json` 无 `allowed_users` ⇒ 拒绝所有消息。**与参考实现相反**：
-`pi-weixin-bridge` 未配置时 `allowed=true, admin=true, permission="full"`
-（`features/policy.ts:33-40`）。对「能给 bot 发消息即可在你机器上执行命令」的场景，
-默认允许是不可接受的默认值。
+**已由 ADR-0078 替换**（2026-12-02）。原决定「`state.json` 无 `allowed_users` ⇒ 拒绝所有消息」
+在单用户私有 ClawBot 下只制造了首次使用死锁：`login` 不写白名单，第一条消息必被拒，
+而被拒提示不给自己 id。现改为默认不校验、`run --allow-list` 显式开启，
+`login` 自动把扫码者加入名单。
+
+仍与参考实现不同：`pi-weixin-bridge` 未配置时 `allowed=true, permission="full"`
+（`features/policy.ts:33-40`），我们保留了可选的名单开关而不接受「无名单概念」。
 
 拒绝提示**必须给出路**：带 `state.json` 绝对路径 + 一行可复制的 `ys-weixin-channel allow <wxid>`，
 否则安全默认就是死锁。

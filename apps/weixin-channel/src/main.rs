@@ -26,10 +26,10 @@ const USAGE: &str = "\
 用法: ys-weixin-channel <子命令>
 
 子命令:
-  login    扫码配对一个 ClawBot，凭证写入状态目录
-  run      长轮询微信消息并驱动 ys-coding-agent
-  status   打印当前登录与白名单状态
-  allow    把微信用户加入白名单
+  login                扫码配对一个 ClawBot，凭证写入状态目录（顺带把自己加入白名单）
+  run [--allow-list]   长轮询微信消息并驱动 ys-coding-agent；--allow-list 开启白名单校验
+  status               打印当前登录与白名单状态
+  allow <wxid>         把微信用户加入白名单
   send <路径> [--text 说明]  发送文件或图片给最近活跃的微信用户
 ";
 
@@ -48,7 +48,7 @@ fn dispatch(args: &[String]) -> ExitCode {
     };
     match cmd {
         "login" => cmd_login(),
-        "run" => cmd_run(),
+        "run" => cmd_run(&args[1..]),
         "status" => cmd_status(),
         "allow" => cmd_allow(args.get(1).map(String::as_str)),
         "send" => cmd_send::run(&args[1..]),
@@ -85,12 +85,7 @@ fn cmd_login() -> ExitCode {
             base_url,
         } => {
             let result = open_state().and_then(|file| {
-                file.update(|state| {
-                    state.bot_token = bot_token;
-                    state.ilink_user_id = ilink_user_id;
-                    state.base_url = base_url;
-                    state.logged_in_at = now_secs();
-                })
+                file.update(|state| apply_login(state, bot_token, &ilink_user_id, base_url))
             });
             match result {
                 Ok(state) => {
@@ -98,6 +93,13 @@ fn cmd_login() -> ExitCode {
                         "登录成功，凭证已写入状态目录（{base}）",
                         base = state.base_url
                     );
+                    let count = state.allowed_users.len();
+                    if count > 1 {
+                        println!(
+                            "白名单共 {count} 人（已把扫码者 {ilink_user_id} 纳入；校验默认不开，\
+                             需要时用 run --allow-list）"
+                        );
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -126,12 +128,30 @@ fn read_pin(prompt: &str) -> std::io::Result<String> {
     Ok(line.trim().to_string())
 }
 
-fn cmd_run() -> ExitCode {
-    start_run(find_in_path(AGENT_BINARY), &config::state_dir())
+fn cmd_run(args: &[String]) -> ExitCode {
+    let allow_list = match parse_run_flags(args) {
+        Ok(allow) => allow,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    start_run(find_in_path(AGENT_BINARY), &config::state_dir(), allow_list)
+}
+
+fn parse_run_flags(args: &[String]) -> Result<bool, String> {
+    let mut allow_list = false;
+    for arg in args {
+        match arg.as_str() {
+            "--allow-list" => allow_list = true,
+            other => return Err(format!("run 不认识这个参数：{other}")),
+        }
+    }
+    Ok(allow_list)
 }
 
 /// 缺 agent 一律在这里短路；不得走进轮询。
-fn start_run(agent_binary: Option<PathBuf>, state_dir: &Path) -> ExitCode {
+fn start_run(agent_binary: Option<PathBuf>, state_dir: &Path, allow_list: bool) -> ExitCode {
     let Some(agent_binary) = agent_binary else {
         eprintln!("错误: 找不到 ys-coding-agent（把它放进 PATH 再来）");
         return ExitCode::from(1);
@@ -150,6 +170,7 @@ fn start_run(agent_binary: Option<PathBuf>, state_dir: &Path) -> ExitCode {
         agent_binary,
         model: None,
         state,
+        allow_list,
     };
     match runtime.block_on(bridge::run(cfg)) {
         Ok(()) => ExitCode::SUCCESS,
@@ -235,6 +256,15 @@ pub fn runtime() -> Option<tokio::runtime::Runtime> {
 }
 
 /// 白名单按原串去重；重复加入不改变顺序。
+/// 写入登录凭证，并把扫码者（服务端确认的授权人）纳入白名单。
+fn apply_login(state: &mut State, bot_token: String, ilink_user_id: &str, base_url: String) {
+    state.bot_token = bot_token;
+    state.ilink_user_id = ilink_user_id.to_string();
+    state.base_url = base_url;
+    state.logged_in_at = now_secs();
+    allow_user(state, ilink_user_id);
+}
+
 fn allow_user(state: &mut State, wxid: &str) -> bool {
     if state.allowed_users.iter().any(|allowed| allowed == wxid) {
         return false;
@@ -254,6 +284,12 @@ fn render_status(state: &State) -> String {
     let _ = writeln!(out, "白名单：{} 人", state.allowed_users.len());
     for wxid in &state.allowed_users {
         let _ = writeln!(out, "  - {wxid}");
+    }
+    if state.allowed_users.is_empty() {
+        let _ = writeln!(
+            out,
+            "  （名单为空；白名单默认不校验，需要拦截时用 run --allow-list）"
+        );
     }
     out
 }
@@ -387,6 +423,63 @@ mod tests {
             anonymous.contains("未登录"),
             "空状态应报未登录：{anonymous}"
         );
+        assert!(
+            anonymous.contains("默认不校验"),
+            "空白名单必须说清默认不拦：{anonymous}"
+        );
+    }
+
+    #[test]
+    fn run_flags_accept_only_allow_list() {
+        assert!(!parse_run_flags(&[]).expect("无参数合法"));
+        assert!(
+            parse_run_flags(&["--allow-list".to_string()]).expect("开关合法"),
+            "--allow-list 应开启校验"
+        );
+        let err = parse_run_flags(&["--nope".to_string()]).expect_err("未知参数必须拒");
+        assert!(err.contains("--nope"), "{err}");
+    }
+
+    /// login 成功要把扫码者写进白名单，且重复登录不重复追加。
+    #[test]
+    fn login_records_scanner_once() {
+        let mut state = State::default();
+        assert!(allow_user(&mut state, "o9cq@im.wechat"));
+        assert!(!allow_user(&mut state, "o9cq@im.wechat"));
+        assert_eq!(state.allowed_users, vec!["o9cq@im.wechat".to_string()]);
+    }
+
+    /// `apply_login` 是 login 的落盘逻辑：漏写白名单或覆盖已有名单都算错。
+    #[test]
+    fn apply_login_records_scanner_and_keeps_others() {
+        let mut state = State::default();
+        allow_user(&mut state, "already@im.wechat");
+        apply_login(
+            &mut state,
+            "tok".to_string(),
+            "o9cq@im.wechat",
+            "https://h".to_string(),
+        );
+        assert_eq!(state.bot_token, "tok");
+        assert_eq!(state.ilink_user_id, "o9cq@im.wechat");
+        assert_eq!(state.base_url, "https://h");
+        assert_eq!(
+            state.allowed_users,
+            vec![
+                "already@im.wechat".to_string(),
+                "o9cq@im.wechat".to_string()
+            ],
+            "扫码者必须进名单，且不得抹掉已有条目"
+        );
+        assert!(state.logged_in_at > 0, "必须盖时间戳");
+
+        apply_login(
+            &mut state,
+            "tok2".to_string(),
+            "o9cq@im.wechat",
+            "https://h".to_string(),
+        );
+        assert_eq!(state.allowed_users.len(), 2, "重复登录不得重复追加");
     }
 
     #[test]
@@ -422,7 +515,7 @@ mod tests {
     #[test]
     fn run_without_agent_exits_1_and_stays_out_of_bridge() {
         let dir = TempDir::new("no-agent");
-        let code = start_run(None, dir.path());
+        let code = start_run(None, dir.path(), false);
         assert_eq!(code, ExitCode::from(1), "缺 agent 必须退 1");
         let entries: Vec<_> = fs::read_dir(dir.path())
             .expect("列目录")

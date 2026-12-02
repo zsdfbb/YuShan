@@ -91,6 +91,9 @@ iLink 只有 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全
 
 ### D6. 安全边界在 weixin-channel 侧：**默认全拒**
 
+> **已由 ADR-0078 替换（2026-12-02）**：现为默认不校验、`run --allow-list` 显式开启。
+> 以下保留原始理由，仅作为什么当初这样定的记录。
+
 `state.json` 无 `allowed_users` ⇒ 拒绝所有消息并提示如何配置。
 
 与参考实现**相反**：`pi-weixin-bridge` 未配置时 `allowed=true, admin=true, permission="full"`。

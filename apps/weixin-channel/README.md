@@ -65,24 +65,37 @@ $ ys-weixin-channel login
 - 这个 ClawBot 已绑过别的 agent 实例时报 `binded_redirect`，先解绑再登
 
 登录成功后 `bot_token`、`ilink_user_id`、`base_url` 落到状态文件，之后不用重复登录。
+**同时把扫码者自己写进白名单**（幂等，重复登录不会重复追加）。
 
-## 4. 白名单：默认全拒
+## 4. 白名单：默认不校验，可选开启
 
-**`state.json` 里没有 `allowed_users` 或为空 ⇒ 拒绝所有人。** 这是刻意的默认值：
-微信那头任何人都能加这个 ClawBot，不放行就等于不存在。
+`run` **默认不校验白名单** —— 谁给这个 ClawBot 发消息，谁就能用。
+理由：协议上每个 ClawBot 只绑一个微信用户、只连一个 agent 实例，
+能做隔离的是这层绑定，而不是一份要手工维护的名单。
+
+需要额外一道门时显式开启：
 
 ```console
-$ ys-weixin-channel allow wxid_xxxxxxxx   # 加入白名单
-$ ys-weixin-channel status                # 看登录状态、白名单人数、当前会话
+$ ys-weixin-channel run --allow-list        # 开启校验：名单外的人被拒
+$ ys-weixin-channel allow o9cq...@im.wechat # 加人
+$ ys-weixin-channel status                  # 看名单内容
 ```
 
-白名单是**唯一的一道门**。`/cd` 不做路径限制 —— 能通过白名单的人可以在任意目录下
-驱动 agent。沙箱与权限按本项目硬约束归上层（[seabox](https://github.com/zsdfbb/seabox)）。
+开启且名单为空时，`run` 会在 stderr 警告一次 —— 那种状态所有人都会被拒。
+
+**名单填的是 `from_user_id`**，形如 `o9cq809Tyaljq80Vew6I5hvQN8mc@im.wechat`
+（你自己的可以在 `status` 的 `ilink_user_id` 或 `bridge.log` 里找到）。
+协议里没有微信号 / 昵称字段，所以**填不了微信号**。
+
+**安全提醒**：不开启校验时，`/cd` 也不做路径限制 —— 能给它发消息的人可以在任意
+目录下驱动 agent。所以**不要把这个 ClawBot 分享给别人**；要分享就先开 `--allow-list`。
+沙箱与权限按本项目硬约束归上层（[seabox](https://github.com/zsdfbb/seabox)）。
 
 ## 5. 运行
 
 ```console
 $ ys-weixin-channel run
+$ ys-weixin-channel run --allow-list   # 额外开启白名单校验
 ```
 
 长轮询 iLink（35 s 一轮），收到消息就 spawn 一个 agent 回合。按 `Ctrl-C` 或发 `SIGTERM`

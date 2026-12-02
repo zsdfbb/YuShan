@@ -45,6 +45,8 @@ pub struct BridgeConfig {
     pub agent_binary: PathBuf,
     pub model: Option<String>,
     pub state: StateFile,
+    /// 开启后才校验 `allowed_users`；默认不拦。
+    pub allow_list: bool,
 }
 
 /// 一条入站消息的处理结果（便于单测，不依赖网络）。
@@ -81,7 +83,7 @@ pub enum BridgeError {
 }
 
 /// 纯函数：决定怎么路由。无 IO。
-pub fn route(msg: &WeixinMessage, state: &State) -> Route {
+pub fn route(msg: &WeixinMessage, state: &State, allow_list: bool) -> Route {
     let group = msg.group_id.as_deref().map(str::trim).unwrap_or("");
     if !group.is_empty() {
         return Route::Ignore;
@@ -95,7 +97,7 @@ pub fn route(msg: &WeixinMessage, state: &State) -> Route {
         None => return Route::Ignore,
     };
     // 白名单先于命令解析：否则 /cd 变成任意人的本机路径探测。
-    if !is_allowed(msg, state) {
+    if allow_list && !is_allowed(msg, state) {
         return Route::Denied;
     }
     if let Some(command) = parse_command(&text) {
@@ -197,7 +199,7 @@ pub async fn handle_message(
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    match route(msg, state) {
+    match route(msg, state, cfg.allow_list) {
         Route::Ignore => Ok(()),
         Route::Denied => {
             if user.is_empty() || context.is_empty() {
@@ -259,6 +261,7 @@ pub async fn run(cfg: BridgeConfig) -> Result<(), BridgeError> {
     let cfg = Arc::new(cfg);
     let poller = Arc::new(AsyncMutex::new(Poller::new()));
     let log = log_path();
+    let mut warned = false;
     loop {
         let state = cfg.state.read()?;
         if state.bot_token.trim().is_empty() || state.base_url.trim().is_empty() {
@@ -266,6 +269,13 @@ pub async fn run(cfg: BridgeConfig) -> Result<(), BridgeError> {
                 std::io::ErrorKind::NotFound,
                 "状态里缺 bot_token / base_url，先跑 login",
             )));
+        }
+        if cfg.allow_list && !warned && state.allowed_users.is_empty() {
+            warned = true;
+            eprintln!(
+                "警告: 已启用白名单但名单为空，所有人都会被拒。\n\
+                 加人：ys-weixin-channel allow <wxid>（id 见 bridge.log）"
+            );
         }
         let client =
             Arc::new(IlinkClient::new(state.base_url.clone()).with_token(state.bot_token.clone()));
@@ -532,7 +542,7 @@ fn render_help() -> String {
         "/help：列出全部命令",
         "/pwd：看当前工作目录",
         "/cd <目录>：换工作目录，之后的回合都在该目录下启动；不带参数等同 /pwd",
-        "白名单默认全拒，加人用 `ys-weixin-channel allow <wxid>`",
+        "白名单默认不校验；需要拦截时用 `ys-weixin-channel run --allow-list`，加人用 `allow <wxid>`",
     ]
     .join("\n")
 }
@@ -841,7 +851,7 @@ mod tests {
         let mut group = inbound("wxid_a", Some("hi"));
         group.group_id = Some("group-1".to_string());
         assert_eq!(
-            route(&group, &state),
+            route(&group, &state, true),
             Route::Ignore,
             "群聊要先于 message_type 排除"
         );
@@ -850,18 +860,18 @@ mod tests {
         peer.group_id = Some("group-1".to_string());
         peer.message_type = Some(1);
         assert_eq!(
-            route(&peer, &state),
+            route(&peer, &state, true),
             Route::Ignore,
             "群内他人发言 type 也是 1"
         );
 
         let mut bot = inbound("wxid_a", Some("hi"));
         bot.message_type = Some(2);
-        assert_eq!(route(&bot, &state), Route::Ignore);
+        assert_eq!(route(&bot, &state, true), Route::Ignore);
 
-        assert_eq!(route(&inbound("wxid_a", None), &state), Route::Ignore);
+        assert_eq!(route(&inbound("wxid_a", None), &state, true), Route::Ignore);
         assert_eq!(
-            route(&inbound("wxid_a", Some("   ")), &state),
+            route(&inbound("wxid_a", Some("   ")), &state, true),
             Route::Ignore
         );
     }
@@ -869,11 +879,46 @@ mod tests {
     #[test]
     fn route_denies_when_not_allowlisted() {
         assert_eq!(
-            route(&inbound("wxid_a", Some("hi")), &state_allowing(&[])),
+            route(&inbound("wxid_a", Some("hi")), &state_allowing(&[]), true),
             Route::Denied
         );
         let state = state_allowing(&["wxid_b"]);
-        assert_eq!(route(&inbound("wxid_a", Some("hi")), &state), Route::Denied);
+        assert_eq!(
+            route(&inbound("wxid_a", Some("hi")), &state, true),
+            Route::Denied
+        );
+    }
+
+    /// 默认不校验：名单为空、甚至名单里有别人，陌生人也照样进。
+    #[test]
+    fn without_allow_list_everyone_passes() {
+        for state in [state_allowing(&[]), state_allowing(&["wxid_b"])] {
+            assert_eq!(
+                route(&inbound("wxid_a", Some("hi")), &state, false),
+                Route::Ask {
+                    prompt: "hi".to_string()
+                },
+                "默认不启用白名单时不得拦截"
+            );
+            assert_eq!(
+                route(&inbound("wxid_a", Some("/cd /tmp")), &state, false),
+                Route::Command(Command::Cd(Some("/tmp".to_string()))),
+                "命令同样不拦"
+            );
+        }
+    }
+
+    /// 群聊 / Bot 消息 / 空文本在任何开关下都忽略，白名单不改变前置过滤。
+    #[test]
+    fn ignore_filter_precedes_allow_list() {
+        let state = state_allowing(&["wxid_a"]);
+        let mut group = inbound("wxid_a", Some("hi"));
+        group.group_id = Some("group-1".to_string());
+        assert_eq!(route(&group, &state, false), Route::Ignore);
+
+        let mut bot = inbound("wxid_a", Some("hi"));
+        bot.message_type = Some(2);
+        assert_eq!(route(&bot, &state, false), Route::Ignore);
     }
 
     #[test]
@@ -891,7 +936,7 @@ mod tests {
             ("/cd /tmp", Command::Cd(Some("/tmp".to_string()))),
         ] {
             assert_eq!(
-                route(&inbound("wxid_a", Some(raw)), &state),
+                route(&inbound("wxid_a", Some(raw)), &state, true),
                 Route::Command(command),
                 "{raw}"
             );
@@ -915,12 +960,12 @@ mod tests {
     fn new_commands_never_route_to_ask() {
         let allowed = state_allowing(&["wxid_a"]);
         for raw in ["/ping", "/help", "/pwd", "/cd /tmp", "/cd"] {
-            match route(&inbound("wxid_a", Some(raw)), &allowed) {
+            match route(&inbound("wxid_a", Some(raw)), &allowed, true) {
                 Route::Command(_) => {}
                 other => panic!("{raw} 不得进回合，实际 {other:?}"),
             }
             assert_eq!(
-                route(&inbound("wxid_a", Some(raw)), &state_allowing(&[])),
+                route(&inbound("wxid_a", Some(raw)), &state_allowing(&[]), true),
                 Route::Denied,
                 "{raw} 对非白名单用户必须拒绝"
             );
@@ -943,14 +988,18 @@ mod tests {
             "/cd",
         ] {
             assert_eq!(
-                route(&inbound("wxid_a", Some(raw)), &stranger),
+                route(&inbound("wxid_a", Some(raw)), &stranger, true),
                 Route::Denied,
                 "{raw} 来自非白名单用户时必须 Denied"
             );
         }
         for raw in ["/cd /tmp", "/help"] {
             assert_eq!(
-                route(&inbound("wxid_a", Some(raw)), &state_allowing(&["wxid_a"])),
+                route(
+                    &inbound("wxid_a", Some(raw)),
+                    &state_allowing(&["wxid_a"]),
+                    true
+                ),
                 Route::Command(parse_command(raw).expect("命令")),
                 "白名单用户 {raw} 行为不得变"
             );
@@ -975,6 +1024,7 @@ mod tests {
             agent_binary: PathBuf::from("/nonexistent/agent"),
             model: None,
             state: file,
+            allow_list: true,
         };
 
         let entry = target.to_string_lossy().to_string();
@@ -1000,6 +1050,7 @@ mod tests {
             agent_binary: PathBuf::from("/nonexistent/agent"),
             model: None,
             state: file,
+            allow_list: true,
         };
         cfg.state
             .update(|state| {
@@ -1050,7 +1101,7 @@ mod tests {
     fn route_asks_with_trimmed_prompt() {
         let state = state_allowing(&["wxid_a"]);
         assert_eq!(
-            route(&inbound("wxid_a", Some("  你好  ")), &state),
+            route(&inbound("wxid_a", Some("  你好  ")), &state, true),
             Route::Ask {
                 prompt: "你好".to_string()
             }
@@ -1060,9 +1111,9 @@ mod tests {
     #[test]
     fn route_ignores_message_without_text_or_media() {
         let state = state_allowing(&["wxid_a"]);
-        assert_eq!(route(&inbound("wxid_a", None), &state), Route::Ignore);
+        assert_eq!(route(&inbound("wxid_a", None), &state, true), Route::Ignore);
         assert_eq!(
-            route(&inbound("wxid_a", Some("   ")), &state),
+            route(&inbound("wxid_a", Some("   ")), &state, true),
             Route::Ignore
         );
         // 声明了类型但缺对应字段，等同于无内容
@@ -1075,7 +1126,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(route(&broken, &state), Route::Ignore);
+        assert_eq!(route(&broken, &state, true), Route::Ignore);
     }
 
     #[test]
@@ -1083,7 +1134,7 @@ mod tests {
         let state = state_allowing(&["wxid_a"]);
         let msg = media_only("wxid_a", crate::ilink::ITEM_TYPE_IMAGE);
         assert_eq!(
-            route(&msg, &state),
+            route(&msg, &state, true),
             Route::Ask {
                 prompt: String::new()
             },
@@ -1101,7 +1152,7 @@ mod tests {
         ] {
             let msg = media_only("wxid_a", item_type);
             assert!(
-                matches!(route(&msg, &state), Route::Ask { .. }),
+                matches!(route(&msg, &state, true), Route::Ask { .. }),
                 "item_type={item_type} 必须产生回合"
             );
         }
@@ -1111,12 +1162,20 @@ mod tests {
     fn route_denied_before_media() {
         let state = state_allowing(&["wxid_b"]);
         assert_eq!(
-            route(&media_only("wxid_a", crate::ilink::ITEM_TYPE_IMAGE), &state),
+            route(
+                &media_only("wxid_a", crate::ilink::ITEM_TYPE_IMAGE),
+                &state,
+                true
+            ),
             Route::Denied,
             "白名单先于媒体判定"
         );
         assert_eq!(
-            route(&media_only("wxid_a", crate::ilink::ITEM_TYPE_FILE), &state),
+            route(
+                &media_only("wxid_a", crate::ilink::ITEM_TYPE_FILE),
+                &state,
+                true
+            ),
             Route::Denied
         );
     }

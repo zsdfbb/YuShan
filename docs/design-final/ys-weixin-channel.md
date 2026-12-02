@@ -12,7 +12,7 @@
 
 | 文件 | 职责 |
 |---|---|
-| `src/main.rs` | 子命令分派（`login` / `run` / `status` / `allow`），**已接线** |
+| `src/main.rs` | 子命令分派（`login` / `run [--allow-list]` / `status` / `allow`），**已接线** |
 | `src/qr.rs` | `render_terminal`：文本 → 终端块字符二维码（纯函数，零 IO） |
 | `src/config.rs` | 常量（含 `DEFAULT_ILINK_BASE`）、`client_version` 打包、目录解析 |
 | `src/render.rs` | `degrade_markdown` + `split_message`（字素簇、围栏跨段闭合） |
@@ -50,7 +50,7 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 
 | 子命令 | 行为 | 退出码 |
 |---|---|---|
-| `login` | 画终端二维码 + 打印 URL；`Confirmed` 写 `bot_token` / `ilink_user_id` / `base_url` / `logged_in_at` | 0 成功；1 过期/被拒/错误 |
+| `login` | 画终端二维码 + 打印 URL；`Confirmed` 写 `bot_token` / `ilink_user_id` / `base_url` / `logged_in_at`，并把扫码者幂等加入 `allowed_users` | 0 成功；1 过期/被拒/错误 |
 | `run` | **先查** PATH 里的 `ys-coding-agent`，查不到打一行错误 | 0 正常退出；1 缺 agent 或 bridge 出错 |
 | `status` | 登录状态、`base_url`、`ilink_user_id`、白名单条目 | 0 |
 | `allow <wxid>` | 去重追加白名单 | 0；缺参 2 |
@@ -93,7 +93,8 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 2. **引了 `qrcodegen`**（设计原写「不引 qrcode」）。理由见 `design.md` §2：纯 Rust 单用途，
    只进叶子 crate；URL 始终兼任兜底。
 3. **`/cd` 做了且不限制路径**（设计原写「不做 `/cd`」）。用户明确要求；路径白名单按
-   `AGENTS.md` 归上层项目。**代价**：白名单是唯一的门，能发消息的人可在任意目录驱动 agent。
+   `AGENTS.md` 归上层项目。**代价**：不开启 `--allow-list` 时没有任何门，能发消息的人
+   可在任意目录驱动 agent —— 故 README 明写「不要分享这个 ClawBot」。
 4. **`--model` 不存在于 argv 层**。模型只能经 `YUSHAN_MODEL` 选
    （`apps/coding-agent/src/help.rs:31`），故 `turn/argv.rs` 不拼 `--model`。
 5. **`gen` 是 edition 2024 保留字**。字段对外仍叫 `gen`，写法 `pub r#gen: u64`。

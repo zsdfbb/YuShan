@@ -17,11 +17,29 @@ use std::time::{Duration, Instant};
 use ilink::login::{LoginOutcome, login_flow};
 use ilink::{IlinkClient, IlinkError};
 
-type Route = Arc<dyn Fn(&str) -> (u16, String) + Send + Sync>;
+type Route = Arc<dyn Fn(&Req) -> (u16, String) + Send + Sync>;
+
+struct Req {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+const MAX_REFRESH: u32 = 3;
+
+impl Req {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
 
 struct Mock {
     base: String,
-    hits: Arc<Mutex<Vec<String>>>,
+    log: Arc<Mutex<Vec<Req>>>,
 }
 
 impl Mock {
@@ -32,31 +50,51 @@ impl Mock {
     fn start_after(route: Route, delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("绑定回环端口");
         let base = format!("http://{}", listener.local_addr().expect("本地地址"));
-        let hits = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&hits);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&log);
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(mut stream) = conn else { break };
-                let Some(path) = read_path(&mut stream) else {
+                let Some(req) = read_request(&mut stream) else {
                     continue;
                 };
-                recorded.lock().expect("mock 记录锁").push(path.clone());
+                let (status, body) = route(&req);
+                recorded.lock().expect("mock 记录锁").push(req);
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
                 }
-                let (status, body) = route(&path);
                 respond(&mut stream, status, &body);
             }
         });
-        Self { base, hits }
+        Self { base, log }
     }
 
     fn hits(&self) -> Vec<String> {
-        self.hits.lock().expect("mock 记录锁").clone()
+        self.log
+            .lock()
+            .expect("mock 记录锁")
+            .iter()
+            .map(|r| r.path.clone())
+            .collect()
+    }
+
+    fn requests(&self) -> Vec<Req> {
+        self.log.lock().expect("mock 记录锁").clone()
     }
 }
 
-fn read_path(stream: &mut TcpStream) -> Option<String> {
+impl Clone for Req {
+    fn clone(&self) -> Self {
+        Self {
+            method: self.method.clone(),
+            path: self.path.clone(),
+            headers: self.headers.clone(),
+            body: self.body.clone(),
+        }
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<Req> {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .ok()?;
@@ -71,14 +109,20 @@ fn read_path(stream: &mut TcpStream) -> Option<String> {
     }
     let end = find_head_end(&buf)?;
     let head = String::from_utf8_lossy(&buf[..end]).to_string();
-    let path = head.lines().next()?.split_whitespace().nth(1)?.to_string();
-    let declared = head
-        .lines()
-        .find_map(|line| {
+    let mut lines = head.lines();
+    let mut first = lines.next()?.split_whitespace();
+    let method = first.next()?.to_string();
+    let path = first.next()?.to_string();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| {
             let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())?
+            Some((name.trim().to_string(), value.trim().to_string()))
         })
+        .collect();
+    let declared = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse::<usize>().ok())
         .unwrap_or(0);
     let mut need = declared.saturating_sub(buf.len() - end - 4);
     while need > 0 {
@@ -92,7 +136,13 @@ fn read_path(stream: &mut TcpStream) -> Option<String> {
         }
         need -= n;
     }
-    Some(path)
+    let body = String::from_utf8_lossy(&buf[end + 4..]).to_string();
+    Some(Req {
+        method,
+        path,
+        headers,
+        body,
+    })
 }
 
 fn find_head_end(buf: &[u8]) -> Option<usize> {
@@ -126,8 +176,8 @@ fn fixed_route(status: u16, body: &'static str) -> Route {
 #[tokio::test]
 async fn confirmed_path_draws_qr_and_keeps_url() {
     let url = "https://ilinkai.weixin.qq.com/ilink/q/abc123";
-    let login = Mock::start(Arc::new(move |path: &str| {
-        if path.starts_with("/ilink/bot/get_bot_qrcode") {
+    let login = Mock::start(Arc::new(move |req: &Req| {
+        if req.path.starts_with("/ilink/bot/get_bot_qrcode") {
             (
                 200,
                 format!(r#"{{"ret":0,"qrcode":"QR1","qrcode_img_content":"{url}"}}"#),
@@ -141,9 +191,13 @@ async fn confirmed_path_draws_qr_and_keeps_url() {
         }
     }));
     let mut out = Vec::new();
-    let outcome = login_flow(&IlinkClient::new(login.base.clone()), &mut out)
-        .await
-        .expect("登录流程不报错");
+    let outcome = login_flow(
+        &IlinkClient::new(login.base.clone()),
+        &mut out,
+        &mut |_: &str| Ok(String::new()),
+    )
+    .await
+    .expect("登录流程不报错");
     assert!(
         matches!(outcome, LoginOutcome::Confirmed { .. }),
         "{outcome:?}"
@@ -154,6 +208,74 @@ async fn confirmed_path_draws_qr_and_keeps_url() {
         "必须画出二维码：{printed}"
     );
     assert!(printed.contains(url), "URL 必须在：{printed}");
+}
+
+/// 取码得 POST 且只带 `local_token_list`；状态轮询得 GET + query，且不带鉴权头。
+#[tokio::test]
+async fn qrcode_status_is_get_with_query_and_app_headers_only() {
+    let login = Mock::start(Arc::new(|req: &Req| {
+        if req.path.starts_with("/ilink/bot/get_bot_qrcode") {
+            (
+                200,
+                r#"{"ret":0,"qrcode":"QR/1 &x","qrcode_img_content":"https://qr.example/1"}"#
+                    .to_string(),
+            )
+        } else {
+            (
+                200,
+                r#"{"ret":0,"status":"confirmed","bot_token":"tok","ilink_user_id":"u1"}"#
+                    .to_string(),
+            )
+        }
+    }));
+    let mut out = Vec::new();
+    let _ = login_flow(
+        &IlinkClient::new(login.base.clone()),
+        &mut out,
+        &mut |_: &str| Ok(String::new()),
+    )
+    .await
+    .expect("登录流程不报错");
+
+    let reqs = login.requests();
+    let fetch = reqs
+        .iter()
+        .find(|r| r.path.starts_with("/ilink/bot/get_bot_qrcode"))
+        .expect("必须请求过取码");
+    assert_eq!(fetch.method, "POST");
+    assert!(
+        fetch
+            .path
+            .starts_with("/ilink/bot/get_bot_qrcode?bot_type=3"),
+        "{}",
+        fetch.path
+    );
+    let body: serde_json::Value = serde_json::from_str(&fetch.body).expect("取码 body 为 JSON");
+    assert_eq!(
+        body,
+        serde_json::json!({ "local_token_list": [] }),
+        "取码只带 local_token_list"
+    );
+
+    let poll = reqs
+        .iter()
+        .find(|r| r.path.starts_with("/ilink/bot/get_qrcode_status"))
+        .expect("必须请求过状态轮询");
+    assert_eq!(poll.method, "GET", "状态轮询必须是 GET");
+    assert_eq!(
+        poll.path,
+        "/ilink/bot/get_qrcode_status?qrcode=QR%2F1%20%26x"
+    );
+    assert!(poll.body.is_empty(), "GET 不得带 body：{:?}", poll.body);
+    assert_eq!(poll.header("ilink-app-id"), Some("bot"));
+    assert!(poll.header("ilink-app-clientversion").is_some());
+    assert!(
+        poll.header("authorizationtype").is_none()
+            && poll.header("x-wechat-uin").is_none()
+            && poll.header("authorization").is_none(),
+        "状态轮询不得带鉴权头：{:?}",
+        poll.headers
+    );
 }
 
 #[tokio::test]
@@ -271,8 +393,8 @@ async fn scaned_but_redirect_switches_polling_host() {
         r#"{"ret":0,"status":"confirmed","bot_token":"tok","ilink_user_id":"u1"}"#,
     ));
     let target_base = target.base.clone();
-    let login = Mock::start(Arc::new(move |path: &str| {
-        if path.starts_with("/ilink/bot/get_bot_qrcode") {
+    let login = Mock::start(Arc::new(move |req: &Req| {
+        if req.path.starts_with("/ilink/bot/get_bot_qrcode") {
             (
                 200,
                 r#"{"ret":0,"qrcode":"QR1","qrcode_img_content":"https://qr.example/1"}"#
@@ -288,9 +410,13 @@ async fn scaned_but_redirect_switches_polling_host() {
         }
     }));
     let mut out = Vec::new();
-    let outcome = login_flow(&IlinkClient::new(login.base.clone()), &mut out)
-        .await
-        .expect("登录流程不报错");
+    let outcome = login_flow(
+        &IlinkClient::new(login.base.clone()),
+        &mut out,
+        &mut |_: &str| Ok(String::new()),
+    )
+    .await
+    .expect("登录流程不报错");
     assert_eq!(
         outcome,
         LoginOutcome::Confirmed {
@@ -299,9 +425,13 @@ async fn scaned_but_redirect_switches_polling_host() {
             base_url: target.base.clone()
         }
     );
-    assert_eq!(
-        target.hits(),
-        vec!["/ilink/bot/get_qrcode_status".to_string()]
+    assert!(
+        target
+            .hits()
+            .iter()
+            .all(|p| p.starts_with("/ilink/bot/get_qrcode_status?qrcode=")),
+        "重定向后得带 query：{:?}",
+        target.hits()
     );
     assert!(
         login
@@ -309,14 +439,126 @@ async fn scaned_but_redirect_switches_polling_host() {
             .iter()
             .all(|p| !p.starts_with("/ilink/bot/getupdates"))
     );
+    let printed = String::from_utf8(out).expect("输出为 UTF-8");
+    assert!(printed.contains("切换轮询主机"), "{printed}");
+}
+
+/// 返回 `need_verifycode` 时读数字，下一次轮询把它带上；`scaned` 后丢掉。
+#[tokio::test]
+async fn need_verifycode_reads_pin_and_resends_it() {
+    let login = Mock::start(Arc::new(|req: &Req| {
+        if req.path.starts_with("/ilink/bot/get_bot_qrcode") {
+            return (
+                200,
+                r#"{"ret":0,"qrcode":"QR1","qrcode_img_content":"https://qr.example/1"}"#
+                    .to_string(),
+            );
+        }
+        if req.path.contains("verify_code=123456") {
+            return (
+                200,
+                r#"{"ret":0,"status":"confirmed","bot_token":"tok","ilink_user_id":"u1"}"#
+                    .to_string(),
+            );
+        }
+        (200, r#"{"ret":0,"status":"need_verifycode"}"#.to_string())
+    }));
+    let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = Arc::clone(&asked);
+    let mut prompt = move |_: &str| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok("123456".to_string())
+    };
+    let mut out = Vec::new();
+    let outcome = login_flow(&IlinkClient::new(login.base.clone()), &mut out, &mut prompt)
+        .await
+        .expect("登录流程不报错");
+    assert!(
+        matches!(outcome, LoginOutcome::Confirmed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "每次 need_verifycode 问一次，且只问一次"
+    );
+    assert!(
+        login
+            .hits()
+            .iter()
+            .any(|p| p.contains("verify_code=123456")),
+        "数字得随下一次轮询发出：{:?}",
+        login.hits()
+    );
+    let first = login
+        .hits()
+        .iter()
+        .find(|p| p.starts_with("/ilink/bot/get_qrcode_status"))
+        .expect("首次轮询")
+        .clone();
+    assert!(
+        !first.contains("verify_code"),
+        "返回 need_verifycode 的那一次不带数字：{first}"
+    );
+}
+
+#[tokio::test]
+async fn verify_code_blocked_refreshes_qrcode_then_gives_up() {
+    let login = Mock::start(Arc::new(|req: &Req| {
+        if req.path.starts_with("/ilink/bot/get_bot_qrcode") {
+            return (
+                200,
+                r#"{"ret":0,"qrcode":"QR1","qrcode_img_content":"https://qr.example/1"}"#
+                    .to_string(),
+            );
+        }
+        (
+            200,
+            r#"{"ret":0,"status":"verify_code_blocked"}"#.to_string(),
+        )
+    }));
+    let mut out = Vec::new();
+    let outcome = login_flow(
+        &IlinkClient::new(login.base.clone()),
+        &mut out,
+        &mut |_: &str| Ok(String::new()),
+    )
+    .await
+    .expect("登录流程不报错");
+    assert_eq!(outcome, LoginOutcome::Expired, "{outcome:?}");
     assert_eq!(
         login
             .hits()
             .iter()
-            .filter(|p| **p == "/ilink/bot/get_qrcode_status")
+            .filter(|p| p.starts_with("/ilink/bot/get_bot_qrcode"))
             .count(),
-        1
+        MAX_REFRESH as usize + 1,
+        "每次 blocked 换一张码，上限后停"
     );
-    let printed = String::from_utf8(out).expect("输出为 UTF-8");
-    assert!(printed.contains("切换轮询主机"), "{printed}");
+}
+
+#[tokio::test]
+async fn binded_redirect_is_blocked_not_logged_in() {
+    let login = Mock::start(Arc::new(|req: &Req| {
+        if req.path.starts_with("/ilink/bot/get_bot_qrcode") {
+            return (
+                200,
+                r#"{"ret":0,"qrcode":"QR1","qrcode_img_content":"https://qr.example/1"}"#
+                    .to_string(),
+            );
+        }
+        (200, r#"{"ret":0,"status":"binded_redirect"}"#.to_string())
+    }));
+    let mut out = Vec::new();
+    let outcome = login_flow(
+        &IlinkClient::new(login.base.clone()),
+        &mut out,
+        &mut |_: &str| Ok(String::new()),
+    )
+    .await
+    .expect("登录流程不报错");
+    match outcome {
+        LoginOutcome::Blocked(reason) => assert!(reason.contains("已绑定"), "{reason}"),
+        other => panic!("期望 Blocked，实为 {other:?}"),
+    }
 }

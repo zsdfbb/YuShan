@@ -19,7 +19,7 @@
 | `src/state.rs` | `State`/`UserState`（含 `cwd`）、原子写、`0600`、损坏隔离、`flock` 单实例 |
 | `src/ilink/proto.rs` | 纯 serde 类型、`is_session_expired` |
 | `src/ilink/mod.rs` | `IlinkClient`：6 端点、鉴权头、错误码映射 |
-| `src/ilink/login.rs` | 二维码 8 态机 + `announce_qrcode`（画码 + URL 兜底） |
+| `src/ilink/login.rs` | 二维码 8 态机 + PIN 输入 + `announce_qrcode`（画码 + URL 兜底） |
 | `src/ilink/poll.rs` | `Poller`：游标仅响应非空才覆盖 |
 | `src/turn/argv.rs` | argv 拼装 + `should_resume`；`TurnRequest` 带 `cwd` |
 | `src/turn/reduce.rs` | `Reducer`：行流 → `TurnOutcome`（C1/C2/C3） |
@@ -112,7 +112,12 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 
 ## 6. 没有测试覆盖的部分（诚实清单）
 
-- **真机扫码登录**（`login` 走真 iLink 服务端）——只能人工验收
+- **真机扫码登录**（`login` 走真 iLink 服务端）——只能人工验收。
+  mock 打到的是本项目的实现假设，**不充当「服务端一致」的证据**：
+  `get_qrcode_status` 曾用 POST+body、`get_bot_qrcode` 曾发 `base_info`，
+  两处都与协议不符（应为 GET+query、只带 `local_token_list`），mock 跟着错实现一起绿。
+  现已按 `tmp/openclaw-weixin/docs/protocol_zh_CN.md:140,286` 与
+  `tmp/pi-weixin-bridge/src/ilink/client.ts:173,182` 改正，并断言方法/头/query。
 - **微信里真实收发消息**（`run` + 手机）——只能人工验收
 - `handle_message` 完整链路里真发 HTTP 的部分（mock 覆盖协议反应，不覆盖服务端一致性）
 - typing 心跳的真实节拍（只测了判定函数 `typing_should_fire`）

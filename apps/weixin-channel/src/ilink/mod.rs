@@ -12,7 +12,12 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::config::{BOT_TYPE, CHANNEL_VERSION, ILINK_APP_ID, client_version};
+use crate::config::{
+    BOT_TYPE, CHANNEL_VERSION, ILINK_APP_ID, LONG_POLL_TIMEOUT_MS, client_version,
+};
+
+/// 服务端下载超时比长轮询单次等待多留的余量。
+const POLL_SLACK_MS: u64 = 5_000;
 
 pub use proto::*;
 
@@ -32,6 +37,8 @@ pub enum IlinkError {
     Unauthorized(u16),
     #[error("网络失败：{0}")]
     Http(#[from] reqwest::Error),
+    #[error("读取输入失败：{0}")]
+    Io(#[from] std::io::Error),
     #[error("响应解析失败：{0}")]
     Json(#[from] serde_json::Error),
     #[error("服务端返回 ret={ret:?} errcode={errcode:?}：{errmsg}")]
@@ -72,29 +79,39 @@ impl IlinkClient {
         &self.http
     }
 
+    /// 请求体只带 `local_token_list`：服务端按它判断本机是否已有可用凭证。
     pub async fn get_bot_qrcode(&self) -> Result<QRCodeResp, IlinkError> {
         let path = format!("{PATH_QRCODE}?bot_type={BOT_TYPE}");
-        let body = serde_json::json!({ "base_info": BaseInfo::default() });
+        let body = serde_json::json!({ "local_token_list": [] });
         let resp: QRCodeResp = self.post(&path, &body, None).await?.unwrap_or_default();
         check_codes(resp.ret, resp.errcode, resp.errmsg.clone())?;
         Ok(resp)
     }
 
+    /// 二维码状态是 GET + query：服务端只在查询串上读 `qrcode` / `verify_code`。
     pub async fn get_qrcode_status(
         &self,
         qrcode: &str,
+        verify_code: Option<&str>,
         base_url: Option<&str>,
     ) -> Result<QRStatusResp, IlinkError> {
-        let body = serde_json::json!({ "qrcode": qrcode, "base_info": BaseInfo::default() });
-        let timeout = Some(Duration::from_millis(crate::config::LONG_POLL_TIMEOUT_MS));
-        let resp: QRStatusResp = match base_url {
-            Some(base) => {
-                self.post_at(base, PATH_QRCODE_STATUS, &body, timeout)
-                    .await?
-            }
-            None => self.post(PATH_QRCODE_STATUS, &body, timeout).await?,
+        let mut path = format!("{PATH_QRCODE_STATUS}?qrcode={}", percent_encode(qrcode));
+        if let Some(code) = verify_code.map(str::trim).filter(|c| !c.is_empty()) {
+            path.push_str("&verify_code=");
+            path.push_str(&percent_encode(code));
         }
-        .unwrap_or_default();
+        let url = match base_url {
+            Some(base) => join_url(base, &path),
+            None => self.endpoint(&path),
+        };
+        let resp: QRStatusResp = self
+            .read_json(
+                url,
+                app_headers(),
+                Duration::from_millis(LONG_POLL_TIMEOUT_MS),
+            )
+            .await?
+            .unwrap_or_default();
         check_codes(resp.ret, resp.errcode, resp.errmsg.clone())?;
         Ok(resp)
     }
@@ -109,7 +126,9 @@ impl IlinkClient {
             get_updates_buf: cursor.to_string(),
             base_info: BaseInfo::default(),
         };
-        let timeout = Some(Duration::from_millis(timeout_ms.saturating_add(5_000)));
+        let timeout = Some(Duration::from_millis(
+            timeout_ms.saturating_add(POLL_SLACK_MS),
+        ));
         match self
             .post::<_, GetUpdatesResp>(PATH_UPDATES, &body, timeout)
             .await
@@ -196,17 +215,6 @@ impl IlinkClient {
         self.post_url(&url, body, timeout).await
     }
 
-    async fn post_at<B: Serialize, T: DeserializeOwned>(
-        &self,
-        base: &str,
-        path: &str,
-        body: &B,
-        timeout: Option<Duration>,
-    ) -> Result<Option<T>, IlinkError> {
-        let url = join_url(base, path);
-        self.post_url(&url, body, timeout).await
-    }
-
     async fn post_url<B: Serialize, T: DeserializeOwned>(
         &self,
         url: &str,
@@ -217,6 +225,23 @@ impl IlinkClient {
         if let Some(t) = timeout {
             rb = rb.timeout(t);
         }
+        self.read_json_rb(rb).await
+    }
+
+    async fn read_json<T: DeserializeOwned>(
+        &self,
+        url: String,
+        headers: HeaderMap,
+        timeout: Duration,
+    ) -> Result<Option<T>, IlinkError> {
+        let rb = self.http.get(url).headers(headers).timeout(timeout);
+        self.read_json_rb(rb).await
+    }
+
+    async fn read_json_rb<T: DeserializeOwned>(
+        &self,
+        rb: reqwest::RequestBuilder,
+    ) -> Result<Option<T>, IlinkError> {
         let resp = rb.send().await?;
         let status = resp.status();
         if !status.is_success() {
@@ -241,12 +266,26 @@ impl IlinkClient {
     }
 }
 
-fn join_url(base: &str, path: &str) -> String {
+pub(crate) fn join_url(base: &str, path: &str) -> String {
     format!(
         "{}/{}",
         base.trim_end_matches('/'),
         path.trim_start_matches('/')
     )
+}
+
+/// 只保留 RFC 3986 unreserved 字符，其余按 UTF-8 字节百分号编码。
+pub(crate) fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 pub(crate) fn app_headers() -> HeaderMap {
@@ -367,6 +406,15 @@ mod tests {
     fn join_url_tolerates_slashes() {
         assert_eq!(join_url("https://h/", "/a"), "https://h/a");
         assert_eq!(join_url("https://h", "a"), "https://h/a");
+    }
+
+    #[test]
+    fn percent_encode_keeps_unreserved_only() {
+        assert_eq!(percent_encode("QR1"), "QR1");
+        assert_eq!(percent_encode("a-b_c.d~e"), "a-b_c.d~e");
+        assert_eq!(percent_encode("a b"), "a%20b");
+        assert_eq!(percent_encode("1&2=3"), "1%262%3D3");
+        assert_eq!(percent_encode("码"), "%E7%A0%81");
     }
 
     #[test]

@@ -69,7 +69,7 @@ fn cmd_login() -> ExitCode {
         return ExitCode::from(1);
     };
     let client = IlinkClient::new(config::DEFAULT_ILINK_BASE);
-    let outcome = runtime.block_on(login_flow(&client, &mut std::io::stdout()));
+    let outcome = runtime.block_on(login_flow(&client, &mut std::io::stdout(), &mut read_pin));
     drop(runtime);
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -115,6 +115,15 @@ fn cmd_login() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// 阻塞读 stdin；登录是终端交互，不占 async worker。
+fn read_pin(prompt: &str) -> std::io::Result<String> {
+    eprint!("{prompt}");
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
 }
 
 fn cmd_run() -> ExitCode {

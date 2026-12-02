@@ -8,7 +8,9 @@ use std::time::Duration;
 use md5::{Digest, Md5};
 
 use crate::config::{CDN_BASE, CDN_FETCH_RETRIES, CDN_FETCH_TIMEOUT_SECS};
-use crate::ilink::{BaseInfo, CDNMedia, GetUploadUrlReq, GetUploadUrlResp, IlinkClient};
+use crate::ilink::{
+    BaseInfo, CDNMedia, GetUploadUrlReq, GetUploadUrlResp, IlinkClient, percent_encode,
+};
 
 use super::{MediaError, aes};
 
@@ -133,20 +135,6 @@ fn upload_url(resp: &GetUploadUrlResp, filekey: &str) -> Result<String, MediaErr
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
-}
-
-/// 只保留 RFC 3986 unreserved 字符，其余按 UTF-8 字节百分号编码。
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char)
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }
 
 /// 确定性失败（4xx / 超限 / 缺响应头）不进重试。

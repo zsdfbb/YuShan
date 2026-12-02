@@ -10,6 +10,9 @@ use super::{IlinkClient, IlinkError};
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_REFRESH: u32 = 3;
 
+/// 向用户取配对码；返回空串表示未填。
+pub type LoginPrompt = dyn FnMut(&str) -> std::io::Result<String>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginOutcome {
     Confirmed {
@@ -25,11 +28,13 @@ pub enum LoginOutcome {
 pub async fn login_flow(
     client: &IlinkClient,
     out: &mut impl Write,
+    prompt: &mut LoginPrompt,
 ) -> Result<LoginOutcome, IlinkError> {
     let home = client.base_url().to_string();
     let mut host = home.clone();
     let mut refresh = 0u32;
     let mut qrcode = String::new();
+    let mut pending_code: Option<String> = None;
 
     loop {
         if qrcode.is_empty() {
@@ -41,22 +46,27 @@ pub async fn login_flow(
             let _ = out.flush();
             qrcode = qr.qrcode;
             host = home.clone();
+            pending_code = None;
         }
 
         tokio::time::sleep(POLL_INTERVAL).await;
         let alt = (host != home).then_some(host.as_str());
-        let resp = client.get_qrcode_status(&qrcode, alt).await?;
+        let resp = client
+            .get_qrcode_status(&qrcode, pending_code.as_deref(), alt)
+            .await?;
         match resp.status {
             LoginStatus::Wait | LoginStatus::Unknown => {}
             LoginStatus::Scaned => {
+                pending_code = None;
                 let _ = writeln!(out, "已扫码，等待手机确认");
                 let _ = out.flush();
             }
             LoginStatus::ScanedButRedirect => {
                 if let Some(h) = resp.redirect_host.as_deref().filter(|h| !h.is_empty()) {
-                    let _ = writeln!(out, "切换轮询主机：{h}");
+                    let next = with_scheme(h);
+                    let _ = writeln!(out, "切换轮询主机：{next}");
                     let _ = out.flush();
-                    host = h.to_string();
+                    host = next;
                 }
             }
             LoginStatus::Confirmed => match confirmed(resp, &host) {
@@ -68,17 +78,41 @@ pub async fn login_flow(
                 refresh += 1;
             }
             LoginStatus::NeedVerifycode => {
-                let _ = writeln!(out, "需要输入验证码，请在手机端完成");
-                let _ = out.flush();
+                let ask = if pending_code.is_some() {
+                    "数字不匹配，请重新输入手机微信显示的数字："
+                } else {
+                    "请输入手机微信显示的数字："
+                };
+                let input = prompt(ask)?;
+                let code = input.trim();
+                pending_code = (!code.is_empty()).then(|| code.to_string());
             }
-            LoginStatus::VerifyCodeBlocked | LoginStatus::BindedRedirect => {
-                return Ok(LoginOutcome::Blocked(format!("{:?}", resp.status)));
+            LoginStatus::VerifyCodeBlocked => {
+                let _ = writeln!(out, "数字错误次数过多，刷新二维码");
+                let _ = out.flush();
+                qrcode.clear();
+                pending_code = None;
+                refresh += 1;
+            }
+            LoginStatus::BindedRedirect => {
+                return Ok(LoginOutcome::Blocked(
+                    "该 ClawBot 已绑定其它 agent 实例，先解绑再登录".into(),
+                ));
             }
         }
 
         if refresh > MAX_REFRESH {
             return Ok(LoginOutcome::Expired);
         }
+    }
+}
+
+/// `redirect_host` 是裸主机（`host:port`），缺 scheme 时补 `https`。
+fn with_scheme(host: &str) -> String {
+    if host.contains("://") {
+        host.to_string()
+    } else {
+        format!("https://{host}")
     }
 }
 
@@ -192,5 +226,15 @@ mod tests {
             }
         }
         assert_eq!(rounds, 4);
+    }
+
+    #[test]
+    fn redirect_host_gets_https_scheme() {
+        assert_eq!(with_scheme("h.example.com"), "https://h.example.com");
+        assert_eq!(
+            with_scheme("h.example.com:8443"),
+            "https://h.example.com:8443"
+        );
+        assert_eq!(with_scheme("http://h"), "http://h");
     }
 }

@@ -60,6 +60,9 @@ $ ys-weixin-channel login
 
 - 二维码过期会**自动重拉，超过 3 次**则终止
 - 客户端超时一律按 `wait` 处理，不会误报失败
+- 手机让你输数字时，在终端**输入后回车**，数字随下一次轮询发出；输错会再问一次
+- 数字错得太多（`verify_code_blocked`）会换一张码重来，仍受 3 次上限约束
+- 这个 ClawBot 已绑过别的 agent 实例时报 `binded_redirect`，先解绑再登
 
 登录成功后 `bot_token`、`ilink_user_id`、`base_url` 落到状态文件，之后不用重复登录。
 

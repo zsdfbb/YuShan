@@ -306,7 +306,7 @@ pub struct QRStatusResp {
     pub errcode: Option<i64>,
     #[serde(default)]
     pub errmsg: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_status")]
     pub status: LoginStatus,
     #[serde(default)]
     pub bot_token: Option<String>,
@@ -319,6 +319,8 @@ pub struct QRStatusResp {
 }
 
 /// 扫码状态机取值。
+///
+/// 服务端会下发 `confirmed_but_need_verifycode` 这类复合状态，故按前缀降级到原子状态。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginStatus {
@@ -335,9 +337,33 @@ pub enum LoginStatus {
     Unknown,
 }
 
+impl LoginStatus {
+    pub fn parse(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.contains("need_verifycode") {
+            return Self::NeedVerifycode;
+        }
+        match lower.as_str() {
+            "wait" => Self::Wait,
+            "scaned" => Self::Scaned,
+            "confirmed" => Self::Confirmed,
+            "expired" => Self::Expired,
+            "scaned_but_redirect" => Self::ScanedButRedirect,
+            "verify_code_blocked" => Self::VerifyCodeBlocked,
+            "binded_redirect" => Self::BindedRedirect,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// body 业务码命中 -14 即登录失效。
 pub fn is_session_expired(ret: Option<i64>, errcode: Option<i64>) -> bool {
     ret == Some(SESSION_EXPIRED_CODE) || errcode == Some(SESSION_EXPIRED_CODE)
+}
+
+fn de_status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LoginStatus, D::Error> {
+    let raw = Option::<String>::deserialize(d)?;
+    Ok(raw.as_deref().map(LoginStatus::parse).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -355,18 +381,33 @@ mod tests {
     #[test]
     fn login_status_takes_eight_values_plus_unknown() {
         for (s, want) in [
-            ("\"wait\"", LoginStatus::Wait),
-            ("\"scaned\"", LoginStatus::Scaned),
-            ("\"confirmed\"", LoginStatus::Confirmed),
-            ("\"expired\"", LoginStatus::Expired),
-            ("\"scaned_but_redirect\"", LoginStatus::ScanedButRedirect),
-            ("\"need_verifycode\"", LoginStatus::NeedVerifycode),
-            ("\"verify_code_blocked\"", LoginStatus::VerifyCodeBlocked),
-            ("\"binded_redirect\"", LoginStatus::BindedRedirect),
-            ("\"whatever\"", LoginStatus::Unknown),
+            ("wait", LoginStatus::Wait),
+            ("scaned", LoginStatus::Scaned),
+            ("confirmed", LoginStatus::Confirmed),
+            ("expired", LoginStatus::Expired),
+            ("scaned_but_redirect", LoginStatus::ScanedButRedirect),
+            ("need_verifycode", LoginStatus::NeedVerifycode),
+            ("verify_code_blocked", LoginStatus::VerifyCodeBlocked),
+            ("binded_redirect", LoginStatus::BindedRedirect),
+            ("whatever", LoginStatus::Unknown),
         ] {
-            assert_eq!(serde_json::from_str::<LoginStatus>(s).unwrap(), want, "{s}");
+            assert_eq!(LoginStatus::parse(s), want, "{s}");
+            assert_eq!(
+                serde_json::from_str::<LoginStatus>(&format!("\"{s}\"")).unwrap(),
+                want
+            );
         }
+    }
+
+    #[test]
+    fn status_with_pin_suffix_degrades_to_need_verifycode() {
+        for s in ["need_verifycode", "confirmed_but_need_verifycode"] {
+            let resp: QRStatusResp =
+                serde_json::from_str(&format!(r#"{{"ret":0,"status":"{s}"}}"#)).unwrap();
+            assert_eq!(resp.status, LoginStatus::NeedVerifycode, "{s}");
+        }
+        let resp: QRStatusResp = serde_json::from_str(r#"{"ret":0}"#).unwrap();
+        assert_eq!(resp.status, LoginStatus::Unknown);
     }
 
     #[test]

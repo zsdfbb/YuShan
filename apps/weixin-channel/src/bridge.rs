@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -513,6 +514,11 @@ fn inbound_text(msg: &WeixinMessage) -> Option<String> {
 }
 
 fn truncate_inbound(text: &str) -> String {
+    truncate_inbound_to(text, &log_path())
+}
+
+/// 日志落点可注入：测试不得污染生产 `bridge.log`。
+fn truncate_inbound_to(text: &str, log: &std::path::Path) -> String {
     if let Some(hint) = quote_hint(text) {
         return hint;
     }
@@ -523,10 +529,7 @@ fn truncate_inbound(text: &str) -> String {
         .rev()
         .find(|i| text.is_char_boundary(*i))
         .unwrap_or(0);
-    record(
-        &log_path(),
-        &format!("入站超限，截断 {} 字节", text.len() - cut),
-    );
+    record(log, &format!("入站超限，截断 {} 字节", text.len() - cut));
     text[..cut].to_string()
 }
 
@@ -627,11 +630,21 @@ fn render_status(state: &State, user: &str) -> String {
     } else {
         "（新会话）".to_string()
     };
-    format!(
+    let mut out = format!(
         "会话：{session}\ngeneration：{}\n白名单：{} 人",
         entry.map(|e| e.generation).unwrap_or(0),
         state.allowed_users.len()
-    )
+    );
+    for wxid in &state.allowed_users {
+        let _ = writeln!(out, "  - {wxid}");
+    }
+    if state.allowed_users.is_empty() {
+        let _ = writeln!(
+            out,
+            "  （名单为空；白名单默认不校验，需要拦截时用 run --allow-list）"
+        );
+    }
+    out
 }
 
 fn save_context(entry: &mut UserState, context: &str, now: u64) {
@@ -854,6 +867,22 @@ mod tests {
             allowed_users: users.iter().map(|u| u.to_string()).collect(),
             ..State::default()
         }
+    }
+
+    /// 微信内 `/status` 与 CLI `status` 必须一致：都要列名单、都要说清默认不拦。
+    #[test]
+    fn status_lists_allow_list_and_flags_opt_in() {
+        let state = state_allowing(&["wxid_a", "wxid_b"]);
+        let out = render_status(&state, "wxid_a");
+        assert!(out.contains("白名单：2 人"), "应报人数：{out}");
+        assert!(out.contains("  - wxid_a"), "应逐个列出：{out}");
+        assert!(out.contains("  - wxid_b"), "应逐个列出：{out}");
+
+        let empty = render_status(&State::default(), "wxid_a");
+        assert!(
+            empty.contains("默认不校验"),
+            "空白名单必须说清默认不拦：{empty}"
+        );
     }
 
     #[test]
@@ -1307,13 +1336,16 @@ mod tests {
     #[test]
     fn inbound_text_truncates_over_limit() {
         let long = "x".repeat(MAX_INBOUND_BYTES + 64);
-        let out = inbound_text(&inbound("wxid_a", Some(&long))).expect("有文本");
+        let log = tmp_dir("inbound-truncate").join("bridge.log");
+        let out = truncate_inbound_to(&long, &log);
         assert!(
             out.len() <= MAX_INBOUND_BYTES,
             "截断后仍越界：{}",
             out.len()
         );
         assert!(!out.is_empty());
+        let logged = std::fs::read_to_string(&log).expect("截断必须留日志");
+        assert!(logged.contains("入站超限"), "日志缺记录：{logged}");
     }
 
     #[test]

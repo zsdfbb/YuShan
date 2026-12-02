@@ -134,6 +134,10 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
     **收尾杀不是只在超时时做**：leader 正常退出不代表组空了，`cmd &` 的残留会握着
     管道让 `drain` 等到它自然结束（实测 `sleep 5 &` 把返回拖到 5.02s）。故 leader 退出后
     无条件再 `kill(-pgid)` 一次；此时 `drain` 已拿到 EOF，输出不会丢。
+    ⚠️ **已知残留风险**：收尾 `kill` 在 `child.wait()` 回收 leader **之后**才发，
+    两步之间理论上存在 pgid 复用窗口（微秒级）。解法（先 `try_wait` 探测、后 `kill`、
+    最后 `wait`）见 `../seabox` 的 `src/macos/imp.rs:405-424`，
+    引入计划记在 `docs/TODO.md` §D。
 13. **`/shell` 输出需要预转义，因为 `degrade_markdown` 会改写它**。实测：`ls` / `df -h` /
     `git status` / 反引号 / `ps` 等完全不变；但 `[文字](链接)` 会变成 `文字 (链接)`，
     `![图](链接)` **整行被删** —— `ls` 一个带方括号的文件名或 `grep` 到 markdown 就会踩到。

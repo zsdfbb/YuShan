@@ -99,6 +99,7 @@ impl Reducer {
         self.bad_lines
     }
 
+    #[cfg(test)]
     pub fn finished(&self) -> bool {
         self.stop.is_some()
     }

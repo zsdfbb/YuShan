@@ -368,6 +368,13 @@ async fn run_and_reply(
             started.elapsed()
         ),
     );
+    // 非法 JSON 行只计数不中断；没有这条就无人能发现协议漂移。
+    if result.bad_lines > 0 {
+        record(
+            &log_path(),
+            &format!("{user} stdout 有 {} 行无法解析", result.bad_lines),
+        );
+    }
     deliver(client, user, context, &outbound_body(&result.outcome)).await;
     Ok(())
 }

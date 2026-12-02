@@ -298,12 +298,7 @@ pub struct QRCodeResp {
     pub qrcode_img_content: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QRStatusReq {
-    pub qrcode: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct QRStatusResp {
     #[serde(default)]
     pub ret: Option<i64>,
@@ -315,8 +310,6 @@ pub struct QRStatusResp {
     pub status: LoginStatus,
     #[serde(default)]
     pub bot_token: Option<String>,
-    #[serde(default)]
-    pub ilink_bot_id: Option<String>,
     #[serde(default)]
     pub ilink_user_id: Option<String>,
     #[serde(default)]

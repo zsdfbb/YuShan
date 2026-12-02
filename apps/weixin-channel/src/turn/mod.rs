@@ -20,11 +20,6 @@ pub use reduce::{TurnOutcome, TurnStop, Usage};
 /// stderr 只留尾部这么多字节。
 const STDERR_TAIL_BYTES: usize = 4 * 1024;
 
-/// 已 spawn 的子进程（kill_on_drop，未 `wait` 即 drop 会被杀掉）。
-pub struct SpawnedTurn {
-    pub child: tokio::process::Child,
-}
-
 pub struct TurnResult {
     pub outcome: TurnOutcome,
     pub session_id: Option<String>,

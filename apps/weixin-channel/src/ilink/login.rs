@@ -2,7 +2,9 @@
 
 use std::io::Write;
 
-use super::proto::{LoginStatus, QRStatusResp, is_session_expired};
+#[cfg(test)]
+use super::proto::is_session_expired;
+use super::proto::{LoginStatus, QRStatusResp};
 use super::{IlinkClient, IlinkError};
 
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -103,6 +105,7 @@ fn confirmed(resp: QRStatusResp, host: &str) -> Option<LoginOutcome> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn check_expired(resp: &QRStatusResp) -> Result<(), IlinkError> {
     if is_session_expired(resp.ret, resp.errcode) {
         Err(IlinkError::SessionExpired)

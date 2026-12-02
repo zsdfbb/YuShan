@@ -28,10 +28,6 @@ impl Poller {
         }
     }
 
-    pub fn cursor(&self) -> &str {
-        &self.cursor
-    }
-
     /// 拉一次；网络错误按 1/2/4s 退避，3 次后上抛。
     pub async fn next_batch(
         &mut self,

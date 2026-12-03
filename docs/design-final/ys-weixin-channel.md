@@ -33,7 +33,7 @@
 | 命令 | 行为 | 备注 |
 |---|---|---|
 | `/new` `/reset` | 清 `session_id` + `generation += 1` | 两者等价 |
-| `/status` | 会话 id、generation、白名单人数 | |
+| `/status` | 会话 id、generation、白名单条目（与 CLI `status` 同文案） | |
 | `/ping` | 跑 `ys-coding-agent --version`，回 `pong：<首行>` | 失败回「agent 不可用：…」，**不花 API 调用**，不返回 `Err` |
 | `/help` | 列全部命令 + 白名单加人提示 | |
 | `/pwd` | 该用户当前工作目录 | 空则报进程 cwd |
@@ -79,6 +79,7 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 | 同 sender 串行 | `per_user_turns_are_serial` | 单信号量 5 许可 |
 | **缺 agent 不进轮询** | `run_without_agent_exits_1_and_stays_out_of_bridge` | 「查不到就继续跑」 |
 | **status 不漏 token** | `status_output_never_contains_bot_token` | 直接打印 `bot_token` |
+| **两个 status 白名单同文案** | `allow_list_reply_shapes_both_callers_identically` | `write!` → `writeln!`（条目间多空行） |
 | **allow 去重** | `allow_twice_keeps_single_entry` | 无条件 push |
 | **cwd 传到 spawn** | `run_turn_spawns_child_in_requested_cwd` | 去掉 `current_dir` |
 | **`/cd` 写 state** | `cd_writes_canonical_cwd_to_state` | 不写 state |

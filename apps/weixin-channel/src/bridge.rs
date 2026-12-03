@@ -662,18 +662,24 @@ fn render_status(state: &State, user: &str) -> String {
     } else {
         "（新会话）".to_string()
     };
-    let mut out = format!(
-        "会话：{session}\ngeneration：{}\n白名单：{} 人",
+    format!(
+        "会话：{session}\ngeneration：{}\n{}",
         entry.map(|e| e.generation).unwrap_or(0),
-        state.allowed_users.len()
-    );
-    for wxid in &state.allowed_users {
-        let _ = writeln!(out, "  - {wxid}");
+        allow_list_reply(&state.allowed_users)
+    )
+}
+
+/// 白名单逐项渲染。`status` 两个入口（CLI 与微信内）共用同一份文案，
+/// 避免口径漂移 —— 分开写时两边的「空名单」提示就很难保证一致。
+pub fn allow_list_reply(allowed: &[String]) -> String {
+    let mut out = format!("白名单：{} 人", allowed.len());
+    for wxid in allowed {
+        let _ = write!(out, "\n  - {wxid}");
     }
-    if state.allowed_users.is_empty() {
-        let _ = writeln!(
+    if allowed.is_empty() {
+        let _ = write!(
             out,
-            "  （名单为空；白名单默认不校验，需要拦截时用 run --allow-list）"
+            "\n  （名单为空；白名单默认不校验，需要拦截时用 run --allow-list）"
         );
     }
     out
@@ -904,6 +910,20 @@ mod tests {
             allowed_users: users.iter().map(|u| u.to_string()).collect(),
             ..State::default()
         }
+    }
+
+    /// 两个渲染白名单的入口必须字字一致 —— 分开写时口径迟早漂移。
+    #[test]
+    fn allow_list_reply_shapes_both_callers_identically() {
+        let names = vec!["wxid_a".to_string(), "wxid_b".to_string()];
+        assert_eq!(
+            allow_list_reply(&names),
+            "白名单：2 人\n  - wxid_a\n  - wxid_b"
+        );
+        assert_eq!(
+            allow_list_reply(&[]),
+            "白名单：0 人\n  （名单为空；白名单默认不校验，需要拦截时用 run --allow-list）"
+        );
     }
 
     /// 微信内 `/status` 与 CLI `status` 必须一致：都要列名单、都要说清默认不拦。

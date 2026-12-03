@@ -200,7 +200,7 @@ fn cmd_status() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    print!("{}", render_status(&state));
+    println!("{}", render_status(&state));
     ExitCode::SUCCESS
 }
 
@@ -292,16 +292,7 @@ fn render_status(state: &State) -> String {
     let _ = writeln!(out, "登录状态：{login}");
     let _ = writeln!(out, "base_url：{}", or_dash(&state.base_url));
     let _ = writeln!(out, "ilink_user_id：{}", or_dash(&state.ilink_user_id));
-    let _ = writeln!(out, "白名单：{} 人", state.allowed_users.len());
-    for wxid in &state.allowed_users {
-        let _ = writeln!(out, "  - {wxid}");
-    }
-    if state.allowed_users.is_empty() {
-        let _ = writeln!(
-            out,
-            "  （名单为空；白名单默认不校验，需要拦截时用 run --allow-list）"
-        );
-    }
+    out.push_str(&bridge::allow_list_reply(&state.allowed_users));
     out
 }
 

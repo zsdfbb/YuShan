@@ -155,9 +155,9 @@ $ ys-coding-agent -p "这个项目是做什么的"
 
 ```console
 $ ./scripts/install.sh weixin-channel   # 构建 release，装到 ~/.local/bin
-$ ys-weixin-channel login               # 终端画二维码（同时打印 URL 兜底），手机扫码
+$ ys-weixin-channel login               # 终端画二维码（同时打印 URL 兜底），手机扫码，扫完就地开始收发
 $ ys-weixin-channel allow wxid_xxxxxx   # 加白名单
-$ ys-weixin-channel run                 # 开始长轮询
+$ ys-weixin-channel run                 # 以后再启动时用这个（不必重新扫码）
 ```
 
 微信里能用的：发任务、`/new` 换会话、`/cd` 换目录、`/status` / `/pwd` / `/ping` / `/help`。

@@ -12,7 +12,7 @@
 
 | 文件 | 职责 |
 |---|---|
-| `src/main.rs` | 子命令分派（`login` / `run [--allow-list]` / `status` / `allow`），**已接线** |
+| `src/main.rs` | 子命令分派（`login` / `run [--allow-list]` / `status` / `allow`），**已接线**；`login` 成功后**就地进入轮询**（不再是两个进程） |
 | `src/qr.rs` | `render_terminal`：文本 → 终端块字符二维码（纯函数，零 IO） |
 | `src/config.rs` | 常量（含 `DEFAULT_ILINK_BASE`）、`client_version` 打包、目录解析 |
 | `src/render.rs` | `degrade_markdown` + `split_message`（字素簇、围栏跨段闭合） |
@@ -51,13 +51,18 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 
 | 子命令 | 行为 | 退出码 |
 |---|---|---|
-| `login` | 画终端二维码 + 打印 URL；`Confirmed` 写 `bot_token` / `ilink_user_id` / `base_url` / `logged_in_at`，并把扫码者幂等加入 `allowed_users` | 0 成功；1 过期/被拒/错误 |
+| `login [开关]` | 画终端二维码 + 打印 URL；`Confirmed` 写 `bot_token` / `ilink_user_id` / `base_url` / `logged_in_at`，并把扫码者幂等加入 `allowed_users`；**随即就地进入长轮询**（同进程、同一把 `state.json.lock`，开关同 `run`） | 0 正常退出；1 过期/被拒/错误，或缺 agent（凭证已落盘） |
 | `run [--allow-list] [--allow-shell]` | **先查** PATH 里的 `ys-coding-agent`，查不到打一行错误 | 0 正常退出；1 缺 agent 或 bridge 出错 |
 | `status` | 登录状态、`base_url`、`ilink_user_id`、白名单条目 | 0 |
 | `allow <wxid>` | 去重追加白名单 | 0；缺参 2 |
 
-缺 agent 时**不碰状态目录**，也不进轮询 —— 用例
+缺 agent 时 `run` **不碰状态目录**，也不进轮询 —— 用例
 `run_without_agent_exits_1_and_stays_out_of_bridge` 靠「状态目录零条目」断言这一点。
+`login` 的顺序相反：**先落盘凭证再查 agent**，缺 agent 只退 1，不得抹掉刚拿到的东西 ——
+用例 `continue_to_run_without_agent_keeps_credentials`。
+
+登录后的轮询与 `run` 走同一条 `bridge::run`，区别只在状态文件句柄：`login` 把扫码期间
+已握住的排他锁原样传下去，中间不给第二个实例插进来的窗口。
 
 ## 4. 落地确认的不变量
 

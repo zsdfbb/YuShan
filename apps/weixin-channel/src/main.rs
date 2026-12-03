@@ -27,9 +27,11 @@ const USAGE: &str = "\
 用法: ys-weixin-channel <子命令>
 
 子命令:
-  login                扫码配对一个 ClawBot，凭证写入状态目录（顺带把自己加入白名单）
+  login [--allow-list] [--allow-shell]
+                       扫码配对一个 ClawBot，凭证写入状态目录（顺带把自己加入白名单），
+                       成功后直接进入长轮询，参数含义同 run
   run [--allow-list] [--allow-shell]
-                       长轮询微信消息并驱动 ys-coding-agent
+                       不扫码，用已保存的凭证长轮询微信消息并驱动 ys-coding-agent
                        --allow-list 开启白名单校验；--allow-shell 允许 /shell 执行命令
   status               打印当前登录与白名单状态
   allow <wxid>         把微信用户加入白名单
@@ -50,7 +52,7 @@ fn dispatch(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     match cmd {
-        "login" => cmd_login(),
+        "login" => cmd_login(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "status" => cmd_status(),
         "allow" => cmd_allow(args.get(1).map(String::as_str)),
@@ -67,59 +69,67 @@ fn dispatch(args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_login() -> ExitCode {
+/// 扫码成功即就地进入长轮询，不必再手动起一次 `run`。
+fn cmd_login(args: &[String]) -> ExitCode {
+    let flags = match parse_flags(args) {
+        Ok(flags) => flags,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            return ExitCode::from(2);
+        }
+    };
     let Some(runtime) = runtime() else {
         return ExitCode::from(1);
     };
     let client = IlinkClient::new(config::DEFAULT_ILINK_BASE);
     let outcome = runtime.block_on(login_flow(&client, &mut std::io::stdout(), &mut read_pin));
-    drop(runtime);
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
+    let (bot_token, ilink_user_id, base_url) = match outcome {
+        Ok(LoginOutcome::Confirmed {
+            bot_token,
+            ilink_user_id,
+            base_url,
+        }) => (bot_token, ilink_user_id, base_url),
+        Ok(LoginOutcome::Expired) => {
+            eprintln!("二维码刷新次数过多，请重试");
+            return ExitCode::from(1);
+        }
+        Ok(LoginOutcome::Blocked(reason)) => {
+            eprintln!("登录被拒绝: {reason}");
+            return ExitCode::from(1);
+        }
         Err(err) => {
             eprintln!("错误: {err}");
             return ExitCode::from(1);
         }
     };
-    match outcome {
-        LoginOutcome::Confirmed {
-            bot_token,
-            ilink_user_id,
-            base_url,
-        } => {
-            let result = open_state().and_then(|file| {
-                file.update(|state| apply_login(state, bot_token, &ilink_user_id, base_url))
-            });
-            match result {
-                Ok(state) => {
-                    println!(
-                        "登录成功，凭证已写入状态目录（{base}）",
-                        base = state.base_url
-                    );
-                    let count = state.allowed_users.len();
-                    if count > 1 {
-                        println!(
-                            "白名单共 {count} 人（已把扫码者 {ilink_user_id} 纳入；校验默认不开，\
-                             需要时用 run --allow-list）"
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("错误: {err}");
-                    ExitCode::from(1)
-                }
+    let file = match open_state() {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    // 排他锁一直握到进轮询，中间不给第二个实例插进来的窗口。
+    match file.update(|state| apply_login(state, bot_token, &ilink_user_id, base_url)) {
+        Ok(state) => {
+            println!(
+                "登录成功，凭证已写入状态目录（{base}）",
+                base = state.base_url
+            );
+            let count = state.allowed_users.len();
+            if count > 1 {
+                println!(
+                    "白名单共 {count} 人（已把扫码者 {ilink_user_id} 纳入；校验默认不开，\
+                     需要时用 --allow-list）"
+                );
             }
         }
-        LoginOutcome::Expired => {
-            eprintln!("二维码刷新次数过多，请重试");
-            ExitCode::from(1)
-        }
-        LoginOutcome::Blocked(reason) => {
-            eprintln!("登录被拒绝: {reason}");
-            ExitCode::from(1)
+        Err(err) => {
+            eprintln!("错误: {err}");
+            return ExitCode::from(1);
         }
     }
+    continue_to_run(&runtime, find_in_path(AGENT_BINARY), file, flags)
 }
 
 /// 阻塞读 stdin；登录是终端交互，不占 async worker。
@@ -132,7 +142,7 @@ fn read_pin(prompt: &str) -> std::io::Result<String> {
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {
-    let flags = match parse_run_flags(args) {
+    let flags = match parse_flags(args) {
         Ok(flags) => flags,
         Err(err) => {
             eprintln!("错误: {err}");
@@ -148,13 +158,13 @@ struct RunFlags {
     allow_shell: bool,
 }
 
-fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
+fn parse_flags(args: &[String]) -> Result<RunFlags, String> {
     let mut flags = RunFlags::default();
     for arg in args {
         match arg.as_str() {
             "--allow-list" => flags.allow_list = true,
             "--allow-shell" => flags.allow_shell = true,
-            other => return Err(format!("run 不认识这个参数：{other}")),
+            other => return Err(format!("不认识这个参数：{other}")),
         }
     }
     Ok(flags)
@@ -176,6 +186,33 @@ fn start_run(agent_binary: Option<PathBuf>, state_dir: &Path, flags: RunFlags) -
     let Some(runtime) = runtime() else {
         return ExitCode::from(1);
     };
+    run_bridge(&runtime, agent_binary, state, flags)
+}
+
+/// 登录成功后的延续：缺 agent 只报错，凭证已经落盘、可直接重起 `run`。
+fn continue_to_run(
+    runtime: &tokio::runtime::Runtime,
+    agent_binary: Option<PathBuf>,
+    state: StateFile,
+    flags: RunFlags,
+) -> ExitCode {
+    let Some(agent_binary) = agent_binary else {
+        eprintln!(
+            "错误: 找不到 ys-coding-agent（把它放进 PATH 再来）。\n\
+             凭证已保存，装好后直接 ys-weixin-channel run"
+        );
+        return ExitCode::from(1);
+    };
+    eprintln!("开始长轮询（Ctrl-C 退出）；之后可用 ys-weixin-channel run 再启动");
+    run_bridge(runtime, agent_binary, state, flags)
+}
+
+fn run_bridge(
+    runtime: &tokio::runtime::Runtime,
+    agent_binary: PathBuf,
+    state: StateFile,
+    flags: RunFlags,
+) -> ExitCode {
     let cfg = BridgeConfig {
         agent_binary,
         model: None,
@@ -433,12 +470,9 @@ mod tests {
 
     #[test]
     fn run_flags_accept_only_known_switches() {
+        assert_eq!(parse_flags(&[]).expect("无参数合法"), RunFlags::default());
         assert_eq!(
-            parse_run_flags(&[]).expect("无参数合法"),
-            RunFlags::default()
-        );
-        assert_eq!(
-            parse_run_flags(&["--allow-list".to_string()]).expect("开关合法"),
+            parse_flags(&["--allow-list".to_string()]).expect("开关合法"),
             RunFlags {
                 allow_list: true,
                 allow_shell: false
@@ -446,18 +480,61 @@ mod tests {
             "--allow-list 应只开校验"
         );
         assert_eq!(
-            parse_run_flags(&["--allow-shell".to_string()]).expect("开关合法"),
+            parse_flags(&["--allow-shell".to_string()]).expect("开关合法"),
             RunFlags {
                 allow_list: false,
                 allow_shell: true
             },
             "--allow-shell 应只开命令执行"
         );
-        let both = parse_run_flags(&["--allow-list".to_string(), "--allow-shell".to_string()])
+        let both = parse_flags(&["--allow-list".to_string(), "--allow-shell".to_string()])
             .expect("两个开关可共存");
         assert!(both.allow_list && both.allow_shell);
-        let err = parse_run_flags(&["--nope".to_string()]).expect_err("未知参数必须拒");
+        let err = parse_flags(&["--nope".to_string()]).expect_err("未知参数必须拒");
         assert!(err.contains("--nope"), "{err}");
+    }
+
+    /// login 成功后直接进轮询，故它必须认 run 的两个开关，且同样拒绝未知参数。
+    #[test]
+    fn login_accepts_run_switches_and_rejects_unknown() {
+        assert_eq!(dispatch(&args(&["login", "--nope"])), ExitCode::from(2));
+        assert_eq!(
+            dispatch(&args(&["run", "--nope"])),
+            ExitCode::from(2),
+            "run 与 login 共用同一套参数校验"
+        );
+        let flags = parse_flags(&["--allow-shell".to_string()]).expect("开关合法");
+        assert!(flags.allow_shell, "login 要把开关透传给轮询");
+    }
+
+    /// 登录已落盘但 PATH 里没有 agent：必须退 1，且不能把凭证删掉。
+    #[test]
+    fn continue_to_run_without_agent_keeps_credentials() {
+        let dir = TempDir::new("login-no-agent");
+        let file = StateFile::open(dir.path()).expect("持锁");
+        file.update(|state| {
+            apply_login(
+                state,
+                "tok".to_string(),
+                "o9cq@im.wechat",
+                "https://h".to_string(),
+            );
+        })
+        .expect("写入凭证");
+
+        let runtime = runtime().expect("建运行时");
+        let code = continue_to_run(&runtime, None, file, RunFlags::default());
+        assert_eq!(code, ExitCode::from(1), "缺 agent 必须退 1");
+
+        let back = StateFile::open_shared(dir.path())
+            .and_then(|shared| shared.read())
+            .expect("读回状态");
+        assert_eq!(back.bot_token, "tok", "缺 agent 不得抹掉已登录凭证");
+        assert_eq!(
+            back.allowed_users,
+            vec!["o9cq@im.wechat".to_string()],
+            "缺 agent 不得抹掉白名单"
+        );
     }
 
     /// login 成功要把扫码者写进白名单，且重复登录不重复追加。

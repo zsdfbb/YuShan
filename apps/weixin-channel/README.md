@@ -67,6 +67,18 @@ $ ys-weixin-channel login
 登录成功后 `bot_token`、`ilink_user_id`、`base_url` 落到状态文件，之后不用重复登录。
 **同时把扫码者自己写进白名单**（幂等，重复登录不会重复追加）。
 
+**登录成功即直接进入长轮询**，不用再手动起一次 `run` —— 终端里看到「登录成功」
+之后立刻就能在手机上发消息。`login` 接受与 `run` 相同的两个开关：
+
+```console
+$ ys-weixin-channel login --allow-list    # 配完直接带白名单校验跑起来
+$ ys-weixin-channel login --allow-shell   # 配完直接带 /shell 跑起来
+```
+
+`Ctrl-C` 退出后凭证仍在，下次用 `ys-weixin-channel run` 起（不必再扫码）。
+若 PATH 里没有 `ys-coding-agent`，`login` 仍会保存凭证、然后退 1 并提示 ——
+装好 agent 之后 `run` 一次即可。
+
 ## 4. 白名单：默认不校验，可选开启
 
 `run` **默认不校验白名单** —— 谁给这个 ClawBot 发消息，谁就能用。
@@ -99,6 +111,9 @@ $ ys-weixin-channel run --allow-list    # 额外开启白名单校验
 $ ys-weixin-channel run --allow-shell   # 额外开启 /shell（任意命令执行）
 ```
 
+已登录时用它启动；**首次仍然用 `login`**，它扫码成功后就地进轮询。
+两个开关本身也是**运行期开关**：`run` 的开关状态不落盘，换开关就是重启一次。
+
 长轮询 iLink（35 s 一轮），收到消息就 spawn 一个 agent 回合。按 `Ctrl-C` 或发 `SIGTERM`
 退出 —— 若正在跑回合，会拿到干净的终止结果而不是半截输出。
 
@@ -110,7 +125,7 @@ $ ys-weixin-channel run --allow-shell   # 额外开启 /shell（任意命令执�
 |---|---|
 | `YUSHAN_MODEL` | **选模型的唯一通道** —— argv 层没有 `--model` |
 | `YUSHAN_SESSIONS_DIR` | 会话目录覆盖（默认 `~/.yushan/sessions`），用于判断 `--resume` 目标是否存在 |
-| `YS_WEIXIN_CHANNEL_STATE_DIR` | 状态目录覆盖（默认 `~/.ys-weixin-channel`） |
+| `YS_WEIXIN_CHANNEL_STATE_DIR` | 状态目录覆盖（默认 `~/.ys-weixin-channel`）；`login` 成功后起的轮询会把它注入回合子进程，`send` 靠它找到同一个人 |
 
 ## 6. 在微信里怎么用
 

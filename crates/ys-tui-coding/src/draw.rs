@@ -158,12 +158,32 @@ fn frame_areas(app: &App, total: Rect) -> FrameAreas {
         let h = Layout::horizontal([Constraint::Min(1), Constraint::Length(side_w)]).split(v[0]);
         (h[0], Some(h[1]))
     };
+    // 内区奇数宽时让 1 列给侧栏：否则宽字符坐在最后一列，右半格画到侧栏左框上。
+    let (chat, side) = match side {
+        Some(side) if even_inner(chat).is_none() => (
+            Rect {
+                width: chat.width - 1,
+                ..chat
+            },
+            Some(Rect {
+                x: chat.x + chat.width - 1,
+                width: side.width + 1,
+                ..side
+            }),
+        ),
+        other => (chat, other),
+    };
     FrameAreas {
         chat,
         input: v[1],
         status: v[2],
         side,
     }
+}
+
+/// 内区宽偶数时原样返回，否则 `None`。
+fn even_inner(area: Rect) -> Option<Rect> {
+    (chat_block().inner(area).width.is_multiple_of(2)).then_some(area)
 }
 
 /// 输入区的几何 + 可视窗口：`(内区矩形, 折行宽度, 滚动偏移, 可视行数)`；**渲染与鼠标命中共用**，`offset` 取拖选期间冻结的值。
@@ -4373,6 +4393,66 @@ mod tests {
             let app = app_with_panel(true);
             let a = frame_areas(&app, Rect::new(0, 0, w, H));
             assert_eq!(a.side, None, "w={w} 低于 MIN_WIDTH ⇒ 不得有侧栏");
+        }
+    }
+
+    /// 侧栏开着时 Chat 内区宽恒为偶数（奇数宽下宽字符会跨进侧栏左框列）。
+    #[test]
+    fn chat_inner_width_stays_even_when_sidebar_is_open() {
+        const H: u16 = 40;
+        for w in 22u16..=140 {
+            let app = app_with_panel(true);
+            let a = frame_areas(&app, Rect::new(0, 0, w, H));
+            let inner_w = chat_block().inner(a.chat).width;
+            assert_eq!(
+                inner_w % 2,
+                0,
+                "w={w}：Chat 内区必须偶数宽（实得 {inner_w}），否则宽字符跨进侧栏"
+            );
+            assert_eq!(
+                a.chat.x + a.chat.width,
+                a.side.expect("w={w} 应有侧栏").x,
+                "w={w}：Chat 与侧栏必须紧邻无缝隙"
+            );
+        }
+        // 侧栏关着时**不动** Chat 宽度（无侧栏可挡，保持整宽）。
+        for w in [23u16, 41, 55] {
+            let app = app_with_panel(false);
+            let a = frame_areas(&app, Rect::new(0, 0, w, H));
+            assert_eq!(a.chat.width, w, "w={w}：关态不得收窄 Chat");
+        }
+    }
+
+    /// 真渲染：CJK 长行不得在侧栏左框列写出任何字节。
+    #[test]
+    fn cjk_transcript_never_paints_into_sidebar_border_column() {
+        // 只用侧栏取满 30 列（Chat 不被压窄）的宽度：退化档另有用例覆盖。
+        for w in [55u16, 57, 79, 81, 101] {
+            let mut app = app_with_panel(true);
+            app.transcript.push(TranscriptLine::User("字".repeat(60)));
+            app.view.panel = PanelView {
+                todos: vec![crate::view::TodoLine {
+                    mark: crate::view::RowMark::Plain,
+                    text: "t".into(),
+                }],
+                ..PanelView::default()
+            };
+            let backend = TestBackend::new(w, 14);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| ui(f, &mut app)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let side = frame_areas(&app, Rect::new(0, 0, w, 14))
+                .side
+                .expect("应有侧栏");
+            let border_x = side.x;
+            for y in side.y..side.bottom() {
+                let sym = buf[(border_x, y)].symbol();
+                // 侧栏自己的边框字符（含上下框转角）总是允许的。
+                if matches!(sym, "│" | "┌" | "└" | "─") {
+                    continue;
+                }
+                panic!("w={w} y={y}：侧栏左框列被正文盖成 {sym:?}");
+            }
         }
     }
 

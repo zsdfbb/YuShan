@@ -299,6 +299,16 @@ pub async fn run(cfg: BridgeConfig) -> Result<(), BridgeError> {
     let cfg = Arc::new(cfg);
     let poller = Arc::new(AsyncMutex::new(Poller::new()));
     let log = log_path();
+    print!("{}", render_startup_banner(&cfg.state.read()?, &cfg, &log));
+    record(
+        &log,
+        &format!(
+            "启动：agent={} allow_list={} allow_shell={}",
+            cfg.agent_binary.display(),
+            cfg.allow_list,
+            cfg.allow_shell
+        ),
+    );
     let mut warned = false;
     loop {
         let state = cfg.state.read()?;
@@ -730,6 +740,50 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// 启动横幅：状态一眼可见，但绝不带出 bot_token。
+fn render_startup_banner(state: &State, cfg: &BridgeConfig, log: &std::path::Path) -> String {
+    let mut out = String::new();
+    out.push_str("微信通道已启动（长轮询中，Ctrl-C / SIGTERM 退出）\n");
+    if state.bot_token.trim().is_empty() || state.base_url.trim().is_empty() {
+        out.push_str("  登录：未登录（先跑 ys-weixin-channel login）\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "  登录：已登录 · base_url={} · ilink_user_id={}",
+            state.base_url.trim(),
+            dash_if_empty(&state.ilink_user_id)
+        );
+    }
+    let count = state.allowed_users.len();
+    if cfg.allow_list {
+        let _ = writeln!(out, "  白名单：开启校验 · 名单 {count} 人");
+    } else {
+        let _ = writeln!(
+            out,
+            "  白名单：不校验 · 名单 {count} 人（需要拦截时 run --allow-list）"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  /shell：{}",
+        if cfg.allow_shell {
+            "开启 · 任何能发消息的人都能执行命令"
+        } else {
+            "关闭（需要时 run --allow-shell）"
+        }
+    );
+    let _ = writeln!(out, "  agent：{}", cfg.agent_binary.display());
+    let _ = writeln!(out, "  会话：{} 个微信用户有记录", state.users.len());
+    let _ = writeln!(out, "  状态目录：{}", cfg.state.dir().display());
+    let _ = writeln!(out, "  日志：{}", log.display());
+    out
+}
+
+fn dash_if_empty(value: &str) -> &str {
+    let value = value.trim();
+    if value.is_empty() { "-" } else { value }
+}
+
 fn log_path() -> PathBuf {
     crate::config::state_dir().join("bridge.log")
 }
@@ -1007,6 +1061,72 @@ mod tests {
             allowed_users: users.iter().map(|u| u.to_string()).collect(),
             ..State::default()
         }
+    }
+
+    fn banner_cfg(dir: &Path, allow_list: bool, allow_shell: bool) -> BridgeConfig {
+        BridgeConfig {
+            agent_binary: PathBuf::from("/opt/bin/ys-coding-agent"),
+            model: None,
+            state: StateFile::open(&dir.join("state")).expect("open"),
+            allow_list,
+            allow_shell,
+        }
+    }
+
+    /// 启动横幅必须说清开关状态、agent 与日志位置；token 不得出现。
+    #[test]
+    fn startup_banner_reports_state_and_log_path_without_token() {
+        let root = tmp_dir("banner");
+        let cfg = banner_cfg(&root, true, true);
+        let mut state = state_allowing(&["wxid_a", "wxid_b"]);
+        state.bot_token = "bot-token-do-not-leak".to_string();
+        state.base_url = "https://h".to_string();
+        state.ilink_user_id = "o9cq@im.wechat".to_string();
+        state
+            .users
+            .insert("wxid_a".to_string(), UserState::default());
+        let log = cfg.state.dir().join("bridge.log");
+
+        let out = render_startup_banner(&state, &cfg, &log);
+        assert!(
+            !out.contains("bot-token-do-not-leak"),
+            "横幅泄露了 token：{out}"
+        );
+        assert!(out.contains("已登录"), "应报已登录：{out}");
+        assert!(out.contains("https://h"), "应打印 base_url：{out}");
+        assert!(
+            out.contains("o9cq@im.wechat"),
+            "应打印 ilink_user_id：{out}"
+        );
+        assert!(out.contains("名单 2 人"), "应打印白名单人数：{out}");
+        assert!(out.contains("开启校验"), "开了 allow-list 必须说明：{out}");
+        assert!(
+            out.contains("/shell：开启"),
+            "开了 allow-shell 必须说明：{out}"
+        );
+        assert!(
+            out.contains("/opt/bin/ys-coding-agent"),
+            "应打印 agent 路径：{out}"
+        );
+        assert!(out.contains("1 个微信用户"), "应打印会话用户数：{out}");
+        assert!(
+            out.contains(log.display().to_string().as_str()),
+            "应打印日志文件路径：{out}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 未登录时横幅必须指向 login，且不能凭空报「已登录」。
+    #[test]
+    fn startup_banner_says_unlogged_without_token() {
+        let root = tmp_dir("banner-empty");
+        let cfg = banner_cfg(&root, false, false);
+        let out = render_startup_banner(&State::default(), &cfg, &root.join("bridge.log"));
+        assert!(out.contains("未登录"), "空状态应报未登录：{out}");
+        assert!(out.contains("login"), "应提示先登录：{out}");
+        assert!(out.contains("不校验"), "默认不校验必须说明：{out}");
+        assert!(out.contains("/shell：关闭"), "应说明 /shell 关闭：{out}");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// 两个渲染白名单的入口必须字字一致 —— 分开写时口径迟早漂移。

@@ -211,7 +211,8 @@ impl StateFile {
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
-    fn dir(&self) -> &Path {
+    /// 状态目录；启动横幅要把它打印出来，好让用户知道文件在哪。
+    pub fn dir(&self) -> &Path {
         self.path.parent().unwrap_or_else(|| Path::new("."))
     }
 

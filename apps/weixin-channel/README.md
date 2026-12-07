@@ -117,6 +117,23 @@ $ ys-weixin-channel run --allow-shell   # 额外开启 /shell（任意命令执�
 长轮询 iLink（35 s 一轮），收到消息就 spawn 一个 agent 回合。按 `Ctrl-C` 或发 `SIGTERM`
 退出 —— 若正在跑回合，会拿到干净的终止结果而不是半截输出。
 
+启动后会打印一段状态横幅（不带出 `bot_token`）：
+
+```console
+$ ys-weixin-channel run
+微信通道已启动（长轮询中，Ctrl-C / SIGTERM 退出）
+  登录：已登录 · base_url=https://ilinkai.weixin.qq.com · ilink_user_id=o9cq...@im.wechat
+  白名单：不校验 · 名单 1 人（需要拦截时 run --allow-list）
+  /shell：关闭（需要时 run --allow-shell）
+  agent：/home/you/.local/bin/ys-coding-agent
+  会话：1 个微信用户有记录
+  状态目录：/home/you/.ys-weixin-channel
+  日志：/home/you/.ys-weixin-channel/bridge.log
+```
+
+它同时往 `bridge.log` 写一行启动记录。启动期若状态里缺 `bot_token` / `base_url`，
+横幅会报「未登录」并退出、提示先跑 `login`。
+
 **单实例**：靠 `state.json.lock` 的 `flock` 独占。第二个实例会直接退出并打印已有 pid。
 
 ### 环境变量
@@ -233,7 +250,7 @@ $ ys-weixin-channel send <路径> [--text 说明]
 | `state.json.lock` | 单实例锁（`flock`），`run` 独占 |
 | `state.json.write.lock` | 跨进程读改写的短时独占锁（`status` / `allow` 用） |
 | `state.json.corrupt-<ts>` | 解析失败时隔离出的旧文件，**保留供人工检查** |
-| `bridge.log` | 运行日志 |
+| `bridge.log` | 运行日志（`0600`，`/shell` 原文可能含密钥） |
 | `media/inbound/` | 入站媒体落盘 |
 
 `status` / `allow` 不抢单实例锁，可以在 `run` 存续期间执行 —— 加白名单不用停机。
@@ -243,8 +260,8 @@ $ ys-weixin-channel send <路径> [--text 说明]
 **`run` 直接退 1，一键不动** —— 大概率 PATH 里没有 `ys-coding-agent`。先用
 `/ping` 或 `ys-coding-agent --version` 验证一次。
 
-**发了消息没反应** —— 先查 `bridge.log`，再确认自己在白名单里（`status` 能看到人数）。
-群聊默认忽略，请私聊。
+**发了消息没反应** —— 先查 `bridge.log`（`run` 启动横幅的最后一行就是它的路径），
+再确认自己在白名单里（`status` 能看到人数）。群聊默认忽略，请私聊。
 
 **启动期失败是「静默」的** —— 配置错、`--resume` 目标不存在这类情况，agent 的
 **stdout 完全为空**，错误只在 stderr 一行。桥据此把「stdout 空 + 非 0 退出」报成

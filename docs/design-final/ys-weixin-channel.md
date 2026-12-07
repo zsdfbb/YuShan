@@ -53,7 +53,7 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 | 子命令 | 行为 | 退出码 |
 |---|---|---|
 | `login [开关]` | 画终端二维码 + 打印 URL；`Confirmed` 写 `bot_token` / `ilink_user_id` / `base_url` / `logged_in_at`，并把扫码者幂等加入 `allowed_users`；**随即就地进入长轮询**（同进程、同一把 `state.json.lock`，开关同 `run`） | 0 正常退出；1 过期/被拒/错误，或缺 agent（凭证已落盘） |
-| `run [--allow-list] [--allow-shell]` | **先查** PATH 里的 `ys-coding-agent`，查不到打一行错误 | 0 正常退出；1 缺 agent 或 bridge 出错 |
+| `run [--allow-list] [--allow-shell]` | **先查** PATH 里的 `ys-coding-agent`，查不到打一行错误；进轮询后打一段启动横幅（登录态、白名单开关与人数、`/shell` 开关、agent 路径、状态目录、`bridge.log` 路径，**不含 `bot_token`**，用例 `startup_banner_*`），并往 `bridge.log` 记一行 | 0 正常退出；1 缺 agent 或 bridge 出错 |
 | `status` | 登录状态、`base_url`、`ilink_user_id`、白名单条目 | 0 |
 | `allow <wxid>` | 去重追加白名单 | 0；缺参 2 |
 

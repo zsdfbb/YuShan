@@ -226,6 +226,75 @@ ADR-0022（accepted）`:132-133` 同文）。
   而 as-built 是**有意绕开**（`crates/ys-loop/src/compact.rs:328-329`：不复用 `tools` ⇒ 不需要
   `tool_choice`，`ModelRequest` 无此字段）—— 这属设计偏离，该进 ADR，**不是本清单的待办**。
 
+- **会话级「信道」提示（weixin 长文本治理）—— 已裁决选「会话 meta」，代码零落地**：
+  weixin 桥把**整回合**正文一次性回发，长回合（实测一次 `rounds=55`、771 s）产出巨量文本且
+  `ret=-2 prepare failed` 直接失败（`~/.ys-weixin-channel/bridge.log`）。用户裁决：**信道上限提示
+  写进会话（一次性），不做每轮注入**。
+  - ⬜ **凭什么说没做**：`SessionMeta` **无**信道字段（`crates/ys-session/src/meta.rs:22` 的字段表止于
+    `provider` / `model` / `effort` / `workspace` / `cwd`）；`build_system_prompt` **无**追加能力
+    （`apps/coding-agent/src/prompt.rs:8`）。
+  - ⚠️ **不能用 `.yushan/SYSTEM.md` 实现** —— 它是**整体替换**（`prompt.rs:10-13` 命中即 `return`），
+    会连带丢掉工具清单 / guidelines / skill 目录段（`main.rs:1148` 的启动期告警就是这个代价）。
+  - 方案四步：① `SessionMeta` 加 `channel: Option<String>`（`#[serde(default)]`，照 `workspace` 的
+    向后兼容先例 `meta.rs:75`）；② `build_system_prompt` 增一个**追加**段（段序固定，不参与短路）；
+    ③ weixin 建会话时写 `channel: "weixin"`；④ **恢复时按需补齐** —— 存量会话（`1796613075_256444135`）
+    没有该字段，而 weixin 复用同一 session id（`apps/weixin-channel/src/bridge.rs` 的 `should_resume`）
+    ⇒ 只做「创建时写」覆盖不到已有会话。
+  - 成本口径：system prompt **每进程只建一次**（`apps/coding-agent/src/assembly.rs:198`）⇒ 会话级写入的
+    增量是 0/轮；对照方案「每轮拼前缀」的成本点在 `bridge.rs:491` 的 `compose_prompt`。
+  - ❗ **提示词只减少浪费，不保证长度**：兜底须在回发边界**确定性截断**，即下面两条。
+
+> **实施顺序（已定）**：先 W1 → W3 → W2，会话级信道提示放最后。
+> 理由：W1/W2 共用 `deliver` 一处，宜相邻实现；W3 改 `dispatch` 结构，夹在中间不与两者冲突；
+> 第四条跨 `ys-session` + `prompt.rs`，是本批唯一的跨 crate 改动。
+
+- **weixin 回发边界确定性截断（W1，已定优先级最高）**：
+  正文长度现在只受 `MAX_TURN_BUFFER_BYTES = 4 MiB` 约束（`apps/weixin-channel/src/config.rs:17`），
+  等价于无上限；能发出的实际粒度是 `MAX_GRAPHEMES = 4000`（`config.rs:13`）⇒ 超长正文被切成几十段陆续发，
+  每多一段就多一次可失败的发送。
+  - 改法：`TurnOutcome.text` 送出前截断 + 一句「已截断，完整内容见本地日志」；
+    在 `apps/weixin-channel/src/turn/reduce.rs:118-123` 的产出处做。
+  - 另在 `apps/weixin-channel/src/bridge.rs:501` 的 `send_text` 加**段数上限**，超出不再切分。
+  - 不碰跨 crate 契约（纯函数 + 一处调用），可直接测。
+  - ✅ **已裁决（口径按字素）**：截断上限就用 **`MAX_GRAPHEMES = 4000` 字素**，不另立字节数 ——
+    8 KB 按中文 3 字节/字只有 ≈2700 汉字，比现有分段粒度还小，会先截断再分段（口径打两套）。
+
+- **weixin 回发失败必须对用户可见（W2，已定第二优先级）**：
+  失败目前只进 `~/.ys-weixin-channel/bridge.log`（`apps/weixin-channel/src/bridge.rs:509` 的 `record`）⇒ 用户侧表现为
+  「等了 771 秒，什么都没收到」，无法区分「还在跑」/「发失败」/「桥死了」三种状态。
+  - 实测证据：`ret=Some(-2) errcode=None：prepare failed` 两条连发失败。
+  - 改法：失败时补发一条**短**提示说明失败原因；
+    调用点在 `apps/weixin-channel/src/bridge.rs:500-510` 的 `deliver`。
+  - ✅ **已裁决（形态）**：补发内容为**简短中文 + 错误码**（如「发送失败：prepare failed」）；
+    **只试一次不递归**（否则失败→补发→再失败会成环）。
+  - 前置：短提示本身也要走同一个 `send_text` ⇒ 与 W1 的段数上限同一处，宜合并实现。
+
+- **weixin `/stop`：终止当前 Agent 执行（W3，用户提出，代码零落地）**：
+  现状下**没有任何办法从手机停掉一个跑疯的回合** —— `run_turn` 传的 limit 是 `None`
+  （`apps/weixin-channel/src/turn/mod.rs:35`）⇒ **根本没有超时封顶**；`Command` 枚举
+  （`apps/weixin-channel/src/bridge.rs:66-77`）与 `parse_command`（`:560-570`）都没有 stop。
+  - ❗ **第一道坑：命令会排在当前回合后面**。`dispatch`（`bridge.rs:815-825`）在路由**之前**就
+    拿用户的串行锁（`acquire_turn`，`:761-776`，等 `QUEUE_WAIT_SECS = 180`）⇒ 直接加一条
+    `Command::Stop` **永远在最需要它的时候失效**（等 180 s 超时后丑拒）。
+    ⇒ `/stop` 必须**绕过 `acquire_turn`**：在 `dispatch` 里先做一次轻量解析，是 stop 就走无锁旁路。
+  - 改法（三步）：① `Command` 加 `Stop`，`parse_command` 加 `"/stop"`；② `turn/mod.rs` 给每回合一个
+    **signal 通道**（照本仓「取消即消息」范式，`run_turn` 内部 `select!` 它）；③ stop 旁路经该通道
+    向 agent 发 **SIGTERM**。
+  - ✅ **已裁决（不上全局 pid 表）**：用 signal 通道而非 `user → pid` 全局表 —— 与 `BoundarySource` /
+    `Abort` 范式一致，且天然避开 pid 复用的坑；代价是 `run_turn` 签名要改、测试跟着改。
+  - 选 SIGTERM 不选 SIGKILL：coding-agent 已把它接成「只投 `Abort` 让回合在轮边界收手」
+    （`apps/coding-agent/src/main.rs:1793-1801`），退出码 `75`，不是硬杀；SIGKILL 会留孤儿工具进程。
+  - 与 W2 的联动：被终止的回合没有终局事件 ⇒ 落到 `TurnStop::Crashed { exit_code: 75 }`，
+    **正是需要 W2 把它说出来的那种情况**。
+  - ⚠️ **已知边界**：只杀 agent 主进程，其已起的工具子进程（如 `bash`）不在同一进程组管理内
+    —— 彻底解决需复用 `adapters/tools-basic/src/proc_group.rs` 的组杀语义，本条目先不包含。
+  - ✅ **已裁决（语义）**：只停**当前回合**，**不清空**排队（排队的是用户自己后续的话，不该连带丢弃）；
+    无活在跑时回「当前无任务」。
+
+- **（已否决，仅存判据）weixin 「只回发最后一段正文」**：`reduce.rs:152` 的
+  `last_text = Some(take(text_buf))` 已为追问回合服务，改成「只发最后一轮」会**改变所有现存会话的观感**
+  （中间说明 / 确认 / 提问全消失）；而巨量文本属**异常输出**，不值得用日常行为去换。
+
 - **`toolset.rs` 的 `PATH` 改写会波及不持锁的用例**：`apps/coding-agent/src/toolset.rs:205`
   的 `set_path` 把进程 `PATH` 指向空目录（它自己持 `env_lock` + RAII 还原，纪律是对的），
   但**别的**用例若要 `spawn` 一个按 `PATH` 解析的二进制（`sh` 等）而**不持同一把锁**，

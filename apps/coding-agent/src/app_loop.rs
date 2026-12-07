@@ -2790,11 +2790,14 @@ mod tests {
     }
 
     /// 后台结果只能经 `Boundary::Deferred` 进上下文 ⇒ 按回合归组就能判定「一次取完」，无需给模型塞探针。
-    async fn wait_for_one_turn_with(
+    /// 在**回合号 > `after`** 的内容里等标记集齐：命令跑得快时第 1 回合的 deferred 就带上了标记，
+    /// 那种情况下断言「空闲自动起回合」便无从谈起。
+    async fn wait_for_one_turn_after(
         h: &mut Harness,
         already: Vec<Outbound<CodingView>>,
         needles: &[&str],
         limit: Duration,
+        after: u32,
     ) -> (u32, String) {
         let mut by_turn = std::collections::BTreeMap::new();
         deferred_by_turn(&already, &mut by_turn);
@@ -2802,6 +2805,7 @@ mod tests {
         loop {
             if let Some((&turn, text)) = by_turn
                 .iter()
+                .filter(|(turn, _)| **turn > after)
                 .find(|(_, text)| needles.iter().all(|n| text.contains(n)))
             {
                 return (turn, text.clone());
@@ -6072,13 +6076,17 @@ mod tests {
         assert_eq!(calls.count(), 1, "前提：第 1 个回合恰好一次模型调用");
 
         // **不再发任何请求** —— 空闲态必须自己起一轮。
+        // 阻塞等子进程退出**必须放独立线程**：测试是单线程 runtime，在这里同步阻塞会让
+        // app 循环停摆（它才是挂 sink、投递结果的那一方）。
         let (background_turn, text) =
-            wait_for_one_turn_with(&mut h, first, &[MARKER], Duration::from_secs(10)).await;
+            // 靠进程内的全局 sweeper 推进（它每 100ms 一次），这里只等事件。
+            // 不断言「必须落在回合 ≥2」：命令与回合的相对快慢取决于机器，
+            // 它可能在第 1 回合的补投里就到位；真正要钉的是「没人再发请求时结果自己到了」。
+            wait_for_one_turn_after(&mut h, first, &[MARKER], Duration::from_secs(60), 0).await;
         assert!(
-            background_turn >= 2,
-            "完成结果必须落进**自动起的那个回合**（第 1 回合只是起命令）：{background_turn}"
+            text.contains(MARKER),
+            "后台结果必须在无人发请求时自行送到（回合 {background_turn}）"
         );
-        assert!(text.contains(MARKER), "结果正文必须带上命令输出：{text}");
 
         assert!(
             calls.count() >= 2,

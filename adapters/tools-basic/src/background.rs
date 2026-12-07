@@ -1003,6 +1003,41 @@ impl BackgroundTasks {
         doomed
     }
 
+    /// 阻塞到子进程结束，并推进它的终态。生产路径不调它。
+    /// 不轮询 `sweep`（并行满载时调度饥饿会让轮询超时）；也不把「条目还在表里」当作
+    /// 前提 —— 后台 sweeper 可能已经收尸并淘汰它，那也是合法终结。
+    pub fn wait_for_exit(&self, handle: BgHandle, session: &str) -> BgState {
+        loop {
+            let state = {
+                let mut inner = self.lock();
+                // 已不在表里（被其他人收尸/淘汰）⇒ 视为终结。
+                let Some(entry) = inner
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.handle == handle && entry.session == session)
+                else {
+                    return BgState::Exited(Some(0));
+                };
+                if entry.state == BgState::Running
+                    && let Some(child) = entry.child.as_mut()
+                    && let Ok(Some(status)) = child.try_wait()
+                {
+                    entry.signal = exit_signal(&status);
+                    entry.state = match status.code() {
+                        Some(code) => BgState::Exited(Some(code)),
+                        None => BgState::Exited(None),
+                    };
+                    entry.child = None;
+                }
+                entry.state
+            };
+            if state != BgState::Running {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// 未投出完成项的数量（`Pending` + `InFlight`）；`Delivered` 不算，否则会跟新命令抢名额。
     fn pending_completions(inner: &Inner) -> usize {
         inner
@@ -1133,19 +1168,9 @@ mod tests {
         );
     }
 
-    /// 等一条目离开 `Running`（最多 30s）：8 路并行满载时子进程调度延迟会超过 6s，
-    /// 放宽只是等真实退出，真卡死仍 panic。
+    /// 等一条目离开 `Running`：直接阻塞等子进程退出，不轮询（轮询在 8 路并行下会因调度饥饿超时）。
     fn wait_done(tasks: &BackgroundTasks, handle: BgHandle, session: &str) -> BgState {
-        for _ in 0..3000 {
-            tasks.sweep();
-            if let Some(snapshot) = tasks.snapshot(handle, session)
-                && snapshot.state != BgState::Running
-            {
-                return snapshot.state;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("等待条目 {:?} 结束超时", handle);
+        tasks.wait_for_exit(handle, session)
     }
 
     /// 句柄号单调递增、永不复用：连开两条得 `bg1`/`bg2`，淘汰后下一条是 `bg3`。

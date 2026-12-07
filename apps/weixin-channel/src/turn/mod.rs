@@ -300,7 +300,8 @@ mod tests {
     fn write_script(dir: &Path, body: &str) -> std::path::PathBuf {
         use std::io::Write as _;
         let path = dir.join("fake-agent.sh");
-        // 交给子进程写：多线程下 fork 会继承本进程未关的写 fd，exec 该文件即 ETXTBSY。
+        // 由子进程写并 chmod：本进程全程不持目标文件的写 fd。
+        // 否则其他线程同时 fork 时会把那个 fd 继承给新子进程，exec 自己就撞 ETXTBSY。
         let mut child = std::process::Command::new("sh")
             .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
             .arg(&path)
@@ -313,8 +314,7 @@ mod tests {
             .expect("stdin")
             .write_all(body.as_bytes())
             .expect("写脚本");
-        let status = child.wait().expect("等写文件进程");
-        assert!(status.success(), "写脚本失败：{status:?}");
+        assert!(child.wait().expect("等写文件进程").success(), "写脚本失败");
         path
     }
 

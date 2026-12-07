@@ -536,6 +536,9 @@ mod tests {
         let back = running.read().expect("run 能看到新白名单");
         assert!(back.allowed_users.contains(&"wxid_c".to_string()));
 
+        // 共享 fd 必须先放（它们持有自己的锁 fd）；否则 drop(running) 后重取排他会撞上它们。
+        drop(allow);
+        drop(status);
         drop(running);
         StateFile::open(dir.path()).expect("之后排他锁仍能拿到");
     }

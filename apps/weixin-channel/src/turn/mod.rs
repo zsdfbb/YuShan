@@ -261,14 +261,15 @@ async fn wait_gone(pid: u32, grace: Duration) -> bool {
 
 #[cfg(unix)]
 fn is_gone(pid: u32) -> bool {
-    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+    // 只有 ESRCH 才是真没了；EPERM 表示进程还在，只是不归我们管。
+    let ret = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if ret != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
         return true;
     }
-    // 僵尸进程仍占着 pid，但已不再执行：不能为了等它退位就升级成 SIGKILL。
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    match stat.rsplit_once(") ") {
-        Some((_, rest)) => rest.starts_with('Z'),
-        None => false,
+    // 僵尸仍占 pid 但已不执行；读到就按已结束算，读不到不能当已结束（否则会误升级成 SIGKILL）。
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => matches!(stat.rsplit_once(") "), Some((_, rest)) if rest.starts_with('Z')),
+        Err(_) => false,
     }
 }
 
@@ -298,19 +299,22 @@ mod tests {
     #[cfg(unix)]
     fn write_script(dir: &Path, body: &str) -> std::path::PathBuf {
         use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let path = dir.join("fake-agent.sh");
-        // 直接以 0755 建文件：写完再 chmod 会留下一段「可执行但仍在写」的窗口，
-        // 并行下 spawn 撞上它即 ETXTBSY（Text file busy）。
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o755)
-            .open(&path)
-            .expect("建脚本");
-        file.write_all(body.as_bytes()).expect("写脚本");
-        file.flush().expect("落盘");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("可执行位");
+        // 交给子进程写：多线程下 fork 会继承本进程未关的写 fd，exec 该文件即 ETXTBSY。
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("起写文件进程");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(body.as_bytes())
+            .expect("写脚本");
+        let status = child.wait().expect("等写文件进程");
+        assert!(status.success(), "写脚本失败：{status:?}");
         path
     }
 
@@ -455,6 +459,18 @@ mod tests {
         let exited = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
         assert!(exited.is_ok(), "子进程应在终止后退位");
         unregister_turn_pid(&user);
+    }
+
+    /// `kill(pid,0)` 因 EPERM 失败时进程其实还活着：不能当已退出。
+    #[cfg(unix)]
+    #[test]
+    fn is_gone_distinguishes_esrch_from_others() {
+        assert!(!is_gone(std::process::id()), "自己肯定还活着");
+        assert!(is_gone(4_000_000), "不存在的 pid（ESRCH）应判已退出");
+        // pid 1 存在但探测回 EPERM（非 root 运行）：绝不能判成已退出，否则 10s 后误发 SIGKILL。
+        if std::env::var("USER").as_deref() != Ok("root") {
+            assert!(!is_gone(1), "EPERM 应判为仍在跑");
+        }
     }
 
     /// 忽略 SIGTERM 的进程在宽限后被 SIGKILL —— 早杀会留半写会话文件。

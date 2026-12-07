@@ -149,6 +149,14 @@ pub fn clip_tail(text: &str, max: usize) -> String {
     format!("{REPLY_TRUNCATED} {dropped} 字节之前的内容）\n{tail}")
 }
 
+/// 截断后总长（含标注）必须仍装得进一条消息：否则 `split_message` 会把标注与正文拆成两条。
+pub fn clip_for_message(text: &str, limit: usize) -> String {
+    let note = format!("{REPLY_TRUNCATED} {} 字节之前的内容）", u64::MAX)
+        .graphemes(true)
+        .count();
+    clip_tail(text, limit.saturating_sub(note).max(1))
+}
+
 /// 按字素簇切分，单段 ≤ limit；切点落在未闭合围栏内时补闭合/重开。
 pub fn split_message(text: &str, limit: usize) -> Vec<String> {
     if limit == 0 || text.trim().is_empty() {

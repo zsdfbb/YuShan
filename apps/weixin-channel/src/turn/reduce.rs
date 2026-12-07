@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::config::{MAX_GRAPHEMES, MAX_TURN_BUFFER_BYTES};
-use crate::render::clip_tail;
+use crate::render::clip_for_message;
 
 /// 一个回合的最终结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,7 +122,7 @@ impl Reducer {
         } else {
             text_buf
         };
-        let text = clip_tail(&text, MAX_GRAPHEMES);
+        let text = clip_for_message(&text, MAX_GRAPHEMES);
         let stop = match stop {
             Some(stop) => stop,
             None if lines == 0 && exit_code != Some(0) => {
@@ -226,6 +226,7 @@ fn startup_reason(stderr_tail: &str, exit_code: Option<i32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_segmentation::UnicodeSegmentation;
 
     use crate::render::REPLY_TRUNCATED;
 
@@ -338,28 +339,35 @@ mod tests {
     /// 无终局事件时正文走 `text_buf` 分支，超限仍需截断。
     #[test]
     fn overlong_text_buf_is_clipped() {
-        let long = format!("{}TAIL", "a".repeat(MAX_GRAPHEMES + 10));
+        // 用多字节字符：按字节断言就抓不到「按字素截」的回归。
+        let long = format!("{}尾", "中".repeat(MAX_GRAPHEMES + 10));
         let mut r = Reducer::new();
         r.push_line(&delta(&long));
         let out = r.finish(Some(1), "boom").text;
         assert!(out.contains(REPLY_TRUNCATED), "缺截断标注：{out:.80}");
-        assert!(out.ends_with("TAIL"), "应保留尾部：{out:.80}");
-        let body = out.rsplit_once('\n').expect("标注后应换行").1;
-        assert_eq!(body.len(), MAX_GRAPHEMES, "正文应恰为额度）；{body:.20}");
+        assert!(out.ends_with('尾'), "应保留尾部：{out:.80}");
+        assert!(
+            out.graphemes(true).count() <= MAX_GRAPHEMES,
+            "截断后仍装不进一条消息：{}",
+            out.graphemes(true).count()
+        );
     }
 
     /// 追问回合取 `last_text`，截断必须作用在最终选定的正文上。
     #[test]
     fn overlong_last_text_is_clipped() {
-        let long = format!("{}TAIL", "a".repeat(MAX_GRAPHEMES + 10));
+        let long = format!("{}尾", "中".repeat(MAX_GRAPHEMES + 10));
         let mut r = Reducer::new();
         r.push_line(&delta(&long));
         r.push_line(&run_finished("Completed", 1, 1, 1));
         let out = r.finish(Some(0), "").text;
         assert!(out.contains(REPLY_TRUNCATED), "缺截断标注：{out:.80}");
-        assert!(out.ends_with("TAIL"), "应保留尾部：{out:.80}");
-        let body = out.rsplit_once('\n').expect("标注后应换行").1;
-        assert_eq!(body.len(), MAX_GRAPHEMES, "正文应恰为额度：{body:.20}");
+        assert!(out.ends_with('尾'), "应保留尾部：{out:.80}");
+        assert!(
+            out.graphemes(true).count() <= MAX_GRAPHEMES,
+            "截断后仍装不进一条消息：{}",
+            out.graphemes(true).count()
+        );
     }
 
     #[test]

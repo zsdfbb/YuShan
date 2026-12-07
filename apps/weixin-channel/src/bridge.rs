@@ -842,26 +842,36 @@ async fn exit_signal() -> String {
     }
 }
 
-/// 无锁旁路：只认 `/stop`，命中就执行终止并返回回复文案；`None` = 不是 stop，走常规路径。
-/// 旁路入口：先过白名单再终止。未开白名单时不拦（与 `route` 的 `allow_list` 口径一致）。
+/// 旁路入口：白名单**先于**一切解析（与 `route` 同口径），只有确认是 `/stop` 才终止。
 async fn stop_bypass_gated(cfg: &BridgeConfig, user: &str, msg: &WeixinMessage) -> Option<String> {
-    let text = inbound_text(msg)?;
-    if !matches!(parse_command(&text), Some(Command::Stop)) {
-        return None;
-    }
     if cfg.allow_list {
         let Ok(state) = cfg.state.read() else {
             return Some(REPLY_FAILED.to_string());
         };
         if !is_allowed(msg, &state) {
-            return Some(REPLY_DENIED.to_string());
+            // 非白名单只在确认是 `/stop` 时回拒，免得给普通消息也回一句。
+            return is_stop_text(msg).then(|| REPLY_DENIED.to_string());
         }
+    }
+    if !is_stop_text(msg) {
+        return None;
     }
     Some(match crate::turn::terminate_turn(user, STOP_GRACE).await {
         crate::turn::StopOutcome::NoTask => REPLY_NO_TASK.to_string(),
         crate::turn::StopOutcome::Terminated => REPLY_STOPPED.to_string(),
         crate::turn::StopOutcome::Killed => REPLY_STOP_KILLED.to_string(),
     })
+}
+
+/// 不经 `inbound_text`（那会展开 `content=` 引文、超限时截断并写日志）：旁路只做只读判定。
+fn is_stop_text(msg: &WeixinMessage) -> bool {
+    let text = msg
+        .item_list
+        .iter()
+        .filter_map(|item| item.text_item.as_ref())
+        .map(|item| item.text.as_str())
+        .collect::<String>();
+    matches!(parse_command(text.trim()), Some(Command::Stop))
 }
 
 /// 无锁旁路：只认 `/stop`，命中就执行终止并返回回复文案；`None` = 不是 stop，走常规路径。
@@ -1166,6 +1176,26 @@ mod tests {
             stop_bypass(&user, &inbound(&user, Some("/status"))).await,
             None
         );
+        // 「/stop 后面带参数」仍算 /stop（与 `/cd /tmp` 同口径）；只有粘连成另一个词才不算。
+        assert_eq!(
+            stop_bypass(&user, &inbound(&user, Some("/stop me"))).await,
+            Some(REPLY_NO_TASK.to_string())
+        );
+        for longer in ["/stopper", "/stop-now"] {
+            assert_eq!(
+                stop_bypass(&user, &inbound(&user, Some(longer))).await,
+                None,
+                "{longer} 不是 /stop"
+            );
+        }
+    }
+
+    /// 旁路不得走 `inbound_text`：那会展开引文、超限时截断并写日志。
+    #[test]
+    fn is_stop_text_does_not_touch_inbound_text() {
+        assert!(is_stop_text(&inbound("wxid_a", Some("/stop"))));
+        assert!(!is_stop_text(&inbound("wxid_a", Some("/stopper"))));
+        assert!(!is_stop_text(&inbound("wxid_a", Some("hi"))));
     }
 
     /// `/stop` 旁路绕过了 `handle_message`，白名单必须在这里自己查 —— 否则任何能给 bot 发消息的人都能停别人的回合。

@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::task::JoinHandle;
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::config::MAX_GRAPHEMES;
+use crate::render::clip_tail;
 
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -17,7 +17,6 @@ const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 
 const REPLY_EMPTY: &str = "（无输出）";
 const REPLY_USAGE: &str = "用法：/shell <命令>";
-const REPLY_TRUNCATED: &str = "（已截断，仅保留最后";
 
 /// 空 cwd 落到进程自身目录，与 `/pwd` 的展示一致。
 pub fn resolve_cwd(cwd: &str) -> String {
@@ -200,24 +199,30 @@ fn exit_note(status: Option<&ExitStatus>) -> Option<String> {
     }
 }
 
-/// 留尾部而非头部：报错与结论都在最后。
-///
-/// `max` 是**正文**字数额度，不含标注 —— 让标注去抢占正文额度会让小额度下
-/// 只剩一个字符，也说不清用户调的到底是多少。
-/// 标注里的数字是丢弃的字节数，不是保留的。
-fn clip_tail(text: &str, max: usize) -> String {
-    let graphemes: Vec<&str> = text.graphemes(true).collect();
-    if graphemes.len() <= max {
-        return text.to_string();
-    }
-    let tail: String = graphemes[graphemes.len() - max..].concat();
-    let dropped = text.len() - tail.len();
-    format!("{REPLY_TRUNCATED} {dropped} 字节之前的内容）\n{tail}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 僵尸也算已结束：`kill(pid, 0)` 对已被杀但未被回收的进程仍返回 0。
+    fn alive(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        !matches!(stat.rsplit_once(") "), Some((_, rest)) if rest.starts_with('Z'))
+    }
+
+    /// 信号送达与观测有竞争：轮询到截止，别用一次瞬时读卡结果。
+    fn wait_dead(pid: i32) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -276,9 +281,7 @@ mod tests {
             .collect();
         assert_eq!(pids.len(), 2, "应留下 shell 与后台子进程两个 pid：{pids:?}");
         for pid in pids {
-            // SAFETY: signal 0 只探测信号可达性，不投递任何信号。
-            let alive = unsafe { libc::kill(pid, 0) } == 0;
-            assert!(!alive, "超时后 pid {pid} 仍存活，进程组没被杀掉");
+            assert!(wait_dead(pid), "超时后 pid {pid} 仍存活，进程组没被杀掉");
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -307,9 +310,7 @@ mod tests {
             .collect();
         assert!(pids.len() >= 3, "应留下三层 pid，实得 {pids:?}");
         for pid in &pids {
-            // SAFETY: signal 0 只探测信号可达性，不投递任何信号。
-            let alive = unsafe { libc::kill(*pid, 0) } == 0;
-            assert!(!alive, "超时后 pid {pid} 仍存活（层：{pids:?}）");
+            assert!(wait_dead(*pid), "超时后 pid {pid} 仍存活（层：{pids:?}）");
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -349,26 +350,6 @@ mod tests {
         assert!(!reply.contains("退出码"), "退出码 0 不该附注：{reply}");
     }
 
-    /// 标注里的数字必须是被丢弃的字节数：留了多少在 `max` 固定时几乎恒定，
-    /// 报它等于什么都没说。
-    #[test]
-    fn truncation_notice_reports_dropped_bytes() {
-        let text = format!("{}Z", "a".repeat(4000));
-        let out = clip_tail(&text, 400);
-        assert!(out.ends_with('Z'), "应保留尾部：{out:.60}");
-        let dropped: usize = out
-            .split(REPLY_TRUNCATED)
-            .nth(1)
-            .expect("应含截断标注")
-            .trim_start()
-            .split(' ')
-            .next()
-            .expect("标注里应有数字")
-            .parse()
-            .expect("数字应可解析");
-        assert!(dropped > 3000, "丢弃量应接近原长减额度，实得 {dropped}");
-    }
-
     /// `wait_until_stopped` 必须“只探测、不收尸”：它返回后 leader 仍是僵尸，
     /// pid 仍被占用。收尸过早会让 pgid 可被复用，杀组就会误中无关进程。
     #[tokio::test]
@@ -389,44 +370,15 @@ mod tests {
         let _ = child.wait().await;
     }
 
-    #[test]
-    fn clip_tail_边界() {
-        assert_eq!(clip_tail("", 10), "");
-        assert_eq!(clip_tail("a", 10), "a");
-        assert_eq!(clip_tail("abc", 3), "abc", "恰好等于额度不截断");
-        // 额度是正文字数，标注不挤占它
-        let over = clip_tail("abcdef", 3);
-        assert!(over.ends_with("def"), "应保留末尾 3 个字素：{over}");
-        // 额度 0 ⇒ 不留正文，只留标注（不得 panic）
-        let zero = clip_tail("abcdef", 0);
-        assert!(zero.contains(REPLY_TRUNCATED), "{zero}");
-        assert_eq!(zero.trim_end().lines().count(), 1, "额度 0 不该有正文");
-        assert!(clip_tail("abcdef", 1).ends_with('f'));
-    }
-
-    /// 多字节字符按字素切，不能切在 UTF-8 中间。
-    #[test]
-    fn clip_tail_keeps_graphemes_intact() {
-        let text = "一二三四五".repeat(100);
-        let out = clip_tail(&text, 50);
-        assert!(out.ends_with("一二三四五"), "字素被破坏：{out:.40}");
-        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
-        let emoji = "👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦";
-        let out = clip_tail(emoji, 2);
-        assert!(out.ends_with("👨‍👩‍👧‍👦👨‍👩‍👧‍👦"), "ZWJ 序列被切开：{out}");
-        assert_eq!(
-            out.graphemes(true).filter(|g| *g == "👨‍👩‍👧‍👦").count(),
-            2,
-            "ZWJ 序列必须按整簇计数：{out}"
-        );
-        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
-    }
-
     #[tokio::test]
     async fn keeps_tail_of_long_output_with_notice() {
+        use unicode_segmentation::UnicodeSegmentation;
         let command = "i=0; while [ $i -lt 3000 ]; do echo \"line-$i\"; i=$((i+1)); done";
         let reply = run_shell(command, "", LIMIT).await;
-        assert!(reply.contains(REPLY_TRUNCATED), "缺截断标注：{reply:.80}");
+        assert!(
+            reply.contains(crate::render::REPLY_TRUNCATED),
+            "缺截断标注：{reply:.80}"
+        );
         assert!(reply.contains("line-2999"), "应保留尾部：{reply:.80}");
         // 额度管正文；标注另算（它本身几十个字素）
         assert!(

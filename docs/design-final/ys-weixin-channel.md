@@ -39,6 +39,7 @@
 | `/pwd` | 该用户当前工作目录 | 空则报进程 cwd |
 | `/cd <dir>` | `canonicalize` 后写入 `UserState.cwd`，影响后续 spawn | 失败不改 state；**不做路径白名单** |
 | `/shell <命令>` | 在 `cwd` 下 `sh -c` 执行，回传 stdout+stderr | **需 `run --allow-shell`**；默认关，未开时一行命令都不执行；取**整行剩余原文**（`ls -la /tmp` 不会被切成 `ls`）；30s 超时后整组 `SIGKILL`；输出只留**尾部** 4000 字素簇 |
+| `/stop` | 终止当前在跑的回合 | **在锁之前旁路**（见下文）；SIGTERM ⇒ 10s 宽限 ⇒ SIGKILL；只停当前回合，**不清空排队**；无任务回「当前无任务」 |
 
 **没有 `/model`**：`--json` 的事件信封只有 `source` / `turn` / `event`
 （`crates/ys-protocol/src/envelope.rs:39-43`），没有任何模型名字段。
@@ -161,6 +162,19 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
     并对已存在的文件补一次 `set_permissions` —— 建新文件的 `mode` 不会改动旧文件。
 15. **`/shell` 执行会落一条摘要日志**：回复字节数与耗时，**不记命令原文与输出内容**
     （原文那行在 `bridge.rs:219` 已有，受上面第 14 条保护）。
+16. **`/stop` 必须在 `acquire_turn` 之前旁路**。`dispatch` 原先对**每条**消息先抢用户串行锁
+    （等 `QUEUE_WAIT_SECS = 180s`）再路由命令，故一个走常规路径的 `/stop` 会被排在
+    当前回合之后。`stop_bypass` 在抢锁之前只认 `/stop` 并直接终止 ——
+    用例 `stop_bypass_does_not_wait_for_the_user_lock` 钉住它（改成先抢锁即变红）。
+17. **pid 登记靠 RAII 注销**。`run_and_reply` 的 `break done?` 会提前返回，手写注销会漏；
+    改为 `PidRegistration` 的 `Drop`，覆盖 `?` 与 `select!` 的所有返回路径。
+    表本身是 `std::sync::Mutex`，但 `running_pid` 取锁即返回、**不跨 await 持锁**。
+18. **截断只有一份实现**。`clip_tail` 在 `render.rs`（pub），`shell.rs` 的 `/shell` 输出与
+    `turn/reduce.rs` 的回合正文**共用它**；`max` 是**正文**字素额度、标注另算，
+    所以出站长度是 `MAX_GRAPHEMES` + 标注。出现在 `REPLY_TRUNCATED` 里的数字是**丢弃的字节数**。
+19. **回发失败补发一条短提示**（`REPLY_SEND_FAILED` + 错误），文案由纯函数
+    `failure_notice` 给出 ⇒ 不会递归成环。这正是 `ret=-2 prepare failed`
+    从前表现为「等完什么都没收到」的那个洞。
 
 ## 6. 没有测试覆盖的部分（诚实清单）
 

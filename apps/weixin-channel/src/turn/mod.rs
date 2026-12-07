@@ -5,6 +5,7 @@ pub mod reduce;
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -20,6 +21,42 @@ pub use reduce::{TurnOutcome, TurnStop, Usage};
 /// stderr 只留尾部这么多字节。
 const STDERR_TAIL_BYTES: usize = 4 * 1024;
 
+/// `user → 正在跑的子进程 pid`：`/stop` 靠它寻址，无锁旁路因此不必拿回合锁。
+fn pid_table() -> &'static Mutex<std::collections::HashMap<String, u32>> {
+    static TABLE: OnceLock<Mutex<std::collections::HashMap<String, u32>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 登记当前回合的子进程 pid；`None` = 拿不到 pid（子进程已退出）。
+pub fn register_turn_pid(user: &str, pid: Option<u32>) {
+    let mut table = pid_table().lock().unwrap_or_else(|e| e.into_inner());
+    match pid {
+        Some(pid) => {
+            table.insert(user.to_string(), pid);
+        }
+        None => {
+            table.remove(user);
+        }
+    }
+}
+
+/// 回合收尾必须调，否则 `/stop` 会朝一个可能已被复用的 pid 发信号。
+pub fn unregister_turn_pid(user: &str) {
+    pid_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(user);
+}
+
+/// 有无活在跑（仅测试与日志用）。
+pub fn running_pid(user: &str) -> Option<u32> {
+    pid_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(user)
+        .copied()
+}
+
 pub struct TurnResult {
     pub outcome: TurnOutcome,
     pub session_id: Option<String>,
@@ -27,6 +64,7 @@ pub struct TurnResult {
 }
 
 /// spawn 子进程，逐行读 stdout 喂 Reducer，同时读 stderr 留尾部 4KB。
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn run_turn(
     req: &TurnRequest,
     binary: &Path,
@@ -36,12 +74,27 @@ pub async fn run_turn(
 }
 
 /// 同 [`run_turn`]，可注入超时；到点杀子进程并按「无终局事件」判定。
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn run_turn_with_timeout(
     req: &TurnRequest,
     binary: &Path,
     envs: &[(String, String)],
     limit: Option<Duration>,
 ) -> Result<TurnResult, std::io::Error> {
+    run_turn_with_hook::<fn(Option<u32>)>(req, binary, envs, limit, None).await
+}
+
+/// 带 spawn 钩子的版本：`on_spawn` 拿到子进程 pid，供 `/stop` 寻址。
+pub async fn run_turn_with_hook<F>(
+    req: &TurnRequest,
+    binary: &Path,
+    envs: &[(String, String)],
+    limit: Option<Duration>,
+    on_spawn: Option<&F>,
+) -> Result<TurnResult, std::io::Error>
+where
+    F: Fn(Option<u32>) + Send + Sync,
+{
     let argv =
         argv::build(req).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let mut cmd = Command::new(binary);
@@ -66,6 +119,10 @@ pub async fn run_turn_with_timeout(
         cmd.env("YUSHAN_MODEL", model);
     }
     let mut child = cmd.spawn()?;
+    // 登记 pid 供 `/stop` 寻址；`None` = 不带登记钩子（测试路径）。
+    if let Some(on_spawn) = on_spawn {
+        on_spawn(child.id());
+    }
     let stdout = child
         .stdout
         .take()
@@ -142,6 +199,88 @@ async fn read_stderr_tail(mut stderr: tokio::process::ChildStderr) -> String {
     text.trim_start_matches('\u{FFFD}').to_string()
 }
 
+/// 终止结果：区分「没任务」「已干净退出」「需强杀」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    NoTask,
+    Terminated,
+    Killed,
+}
+
+/// 向该用户的在飞子进程发 SIGTERM，`grace` 内未退出再 SIGKILL。
+/// SIGTERM 在本 runtime 内等价于 TUI 的 Esc：coding-agent 收到后只投 `Abort`，轮边界收手、退 75。
+pub async fn terminate_turn(user: &str, grace: Duration) -> StopOutcome {
+    let Some(pid) = running_pid(user) else {
+        return StopOutcome::NoTask;
+    };
+    if !signal(pid, TERM) {
+        return StopOutcome::NoTask;
+    }
+    if wait_gone(pid, grace).await {
+        return StopOutcome::Terminated;
+    }
+    signal(pid, KILL);
+    StopOutcome::Killed
+}
+
+#[cfg(unix)]
+const TERM: i32 = libc::SIGTERM;
+#[cfg(unix)]
+const KILL: i32 = libc::SIGKILL;
+
+#[cfg(unix)]
+fn signal(pid: u32, sig: i32) -> bool {
+    // 负返回值 = 进程已不在（ESRCH 等），按「没有在飞任务」处理。
+    unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
+}
+
+#[cfg(not(unix))]
+const TERM: i32 = 15;
+#[cfg(not(unix))]
+const KILL: i32 = 9;
+
+#[cfg(not(unix))]
+fn signal(_pid: u32, _sig: i32) -> bool {
+    false
+}
+
+/// 进程是否已消失。`kill(pid, 0)` 只看存在性；已退出但未被 reap 的僵尸也算消失。
+#[cfg(unix)]
+async fn wait_gone(pid: u32, grace: Duration) -> bool {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        if is_gone(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(unix)]
+fn is_gone(pid: u32) -> bool {
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+        return true;
+    }
+    // 僵尸进程仍占着 pid，但已不再执行：不能为了等它退位就升级成 SIGKILL。
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    match stat.rsplit_once(") ") {
+        Some((_, rest)) => rest.starts_with('Z'),
+        None => false,
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_gone(_pid: u32, _grace: Duration) -> bool {
+    true
+}
+
+/// 测试用的终止宽限：真实值在 bridge 侧（10s），这里只验证「宽限后升级 SIGKILL」。
+#[cfg(all(test, unix))]
+const STOP_TEST_GRACE: Duration = Duration::from_millis(300);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,9 +297,19 @@ mod tests {
 
     #[cfg(unix)]
     fn write_script(dir: &Path, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let path = dir.join("fake-agent.sh");
-        std::fs::write(&path, body).expect("写脚本");
+        // 直接以 0755 建文件：写完再 chmod 会留下一段「可执行但仍在写」的窗口，
+        // 并行下 spawn 撞上它即 ETXTBSY（Text file busy）。
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&path)
+            .expect("建脚本");
+        file.write_all(body.as_bytes()).expect("写脚本");
+        file.flush().expect("落盘");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("可执行位");
         path
     }
@@ -246,5 +395,87 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&elsewhere).ok();
+    }
+
+    /// 登记钩子必须拿到真 pid，且收尾后注销干净（否则 `/stop` 会朝已复用的 pid 发信号）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_registers_and_unregisters_pid() {
+        let dir = tmp_dir("hook");
+        let script = write_script(&dir, "#!/bin/sh\necho done\n");
+        let req = TurnRequest {
+            prompt: "hi".to_string(),
+            session_id: None,
+            model: None,
+            cwd: None,
+        };
+        let user = format!("wxid-hook-{}", std::process::id());
+        let seen = std::sync::Arc::new(Mutex::new(None));
+        let seen2 = std::sync::Arc::clone(&seen);
+        let hook = move |pid: Option<u32>| {
+            *seen2.lock().unwrap_or_else(|e| e.into_inner()) = pid;
+        };
+        let result = run_turn_with_hook(&req, &script, &[], None, Some(&hook))
+            .await
+            .expect("回合跑通");
+        let _ = result;
+        assert!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            "钩子应拿到 pid"
+        );
+        // 本用例只验证钩子传达，注销由 bridge 侧调；此处直接验证两个函数对称。
+        register_turn_pid(&user, Some(4242));
+        assert_eq!(running_pid(&user), Some(4242));
+        unregister_turn_pid(&user);
+        assert_eq!(running_pid(&user), None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// SIGTERM 能停住一个正在跑的回合；无任务时返回 NoTask。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_stops_a_running_child() {
+        let user = format!("wxid-term-{}", std::process::id());
+        assert_eq!(
+            terminate_turn(&user, Duration::from_millis(50)).await,
+            StopOutcome::NoTask
+        );
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("起子进程");
+        let pid = child.id().expect("pid");
+        register_turn_pid(&user, Some(pid));
+
+        let outcome = terminate_turn(&user, STOP_TEST_GRACE).await;
+        assert_eq!(outcome, StopOutcome::Terminated, "SIGTERM 应能停住 sleep");
+        let exited = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        assert!(exited.is_ok(), "子进程应在终止后退位");
+        unregister_turn_pid(&user);
+    }
+
+    /// 忽略 SIGTERM 的进程在宽限后被 SIGKILL —— 早杀会留半写会话文件。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_kills_a_child_that_ignores_sigterm() {
+        let user = format!("wxid-term2-{}", std::process::id());
+        // 必须用纯内建循环：dash 在执行外部命令期间会把 trap 恢复默认，那样测不到「忽略 SIGTERM」。
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; while :; do :; done"])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("起子进程");
+        let pid = child.id().expect("pid");
+        register_turn_pid(&user, Some(pid));
+        // 等 `trap` 生效：spawn 返回时 sh 还没跑到那一行，此时发 TERM 会被默认动作杀掉。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let outcome = terminate_turn(&user, Duration::from_millis(300)).await;
+        assert_eq!(outcome, StopOutcome::Killed, "宽限后仍活 => SIGKILL");
+        let _ = child.wait().await;
+        unregister_turn_pid(&user);
     }
 }

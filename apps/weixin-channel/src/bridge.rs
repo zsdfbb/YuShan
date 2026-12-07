@@ -21,7 +21,7 @@ use crate::media::{self, InboundMedia};
 use crate::outbound::{send_text, send_typing, typing_should_fire};
 use crate::state::{State, StateError, StateFile, UserState};
 use crate::turn::argv::{TurnRequest, should_resume};
-use crate::turn::{TurnOutcome, TurnStop, run_turn};
+use crate::turn::{TurnOutcome, TurnStop};
 
 /// 全局并发上限。
 const MAX_CONCURRENT_TURNS: usize = 4;
@@ -40,6 +40,12 @@ const REPLY_FAILED: &str = "这轮失败了，详情见本机日志。";
 const REPLY_PONG: &str = "pong：";
 const REPLY_AGENT_DOWN: &str = "agent 不可用：";
 const REPLY_SHELL_OFF: &str = "未开启 /shell。需要时用 run --allow-shell 重启。";
+const REPLY_NO_TASK: &str = "当前无任务。";
+const REPLY_SEND_FAILED: &str = "发送失败";
+const REPLY_STOPPED: &str = "已请求中断，本回合在轮边界收手。";
+const REPLY_STOP_KILLED: &str = "已强制结束。";
+/// SIGTERM 后等这么久仍未退出则 SIGKILL（早杀会留半写会话文件，见 design.md D8）。
+const STOP_GRACE: Duration = Duration::from_secs(10);
 /// /ping 卡住时会占着全局回合槽，必须有上限。
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -74,6 +80,8 @@ pub enum Command {
     Cd(Option<String>),
     /// 整行剩余原文，保留内部空白。
     Shell(String),
+    /// 终止当前回合；只能整回合（见 design.md D8）。
+    Stop,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -232,6 +240,12 @@ pub async fn handle_message(
                     Some(target) => persist_cd(cfg, &user, target)?,
                     None => render_pwd(&cwd),
                 },
+                // 正常路径下跑到这里（dispatch 已先旁路），只回报结果；不重复终止。
+                Command::Stop => match crate::turn::terminate_turn(&user, STOP_GRACE).await {
+                    crate::turn::StopOutcome::NoTask => REPLY_NO_TASK.to_string(),
+                    crate::turn::StopOutcome::Terminated => REPLY_STOPPED.to_string(),
+                    crate::turn::StopOutcome::Killed => REPLY_STOP_KILLED.to_string(),
+                },
                 Command::Shell(command) => {
                     let started = std::time::Instant::now();
                     let reply = shell_reply(cfg, &cwd, command).await;
@@ -353,8 +367,11 @@ async fn run_and_reply(
             crate::config::state_dir().display().to_string(),
         ),
     ];
-    let turn = run_turn(request, &cfg.agent_binary, &envs);
+    let on_spawn = |pid: Option<u32>| crate::turn::register_turn_pid(user, pid);
+    let turn =
+        crate::turn::run_turn_with_hook(request, &cfg.agent_binary, &envs, None, Some(&on_spawn));
     tokio::pin!(turn);
+    let _pid_guard = PidRegistration(user.to_string());
     let mut result = loop {
         tokio::select! {
             done = &mut turn => break done?,
@@ -498,7 +515,8 @@ fn compose_prompt(text: &str, media: &InboundMedia) -> String {
 }
 
 async fn deliver(client: &IlinkClient, user: &str, context: &str, text: &str) {
-    match send_text(client, user, context, text, MAX_GRAPHEMES).await {
+    let result = send_text(client, user, context, text, MAX_GRAPHEMES).await;
+    match &result {
         Ok(segments) => record(
             &log_path(),
             &format!(
@@ -508,6 +526,17 @@ async fn deliver(client: &IlinkClient, user: &str, context: &str, text: &str) {
         ),
         Err(err) => record(&log_path(), &format!("回发失败（{user}）：{err}")),
     }
+    if let Some(notice) = failure_notice(&result) {
+        let _ = send_text(client, user, context, &notice, MAX_GRAPHEMES).await;
+    }
+}
+
+/// 失败时的补发文案；`None` = 成功、不必补发。纯函数，好让「只补一条」可单测。
+fn failure_notice(result: &Result<usize, crate::ilink::IlinkError>) -> Option<String> {
+    result
+        .as_ref()
+        .err()
+        .map(|err| format!("{REPLY_SEND_FAILED}（{err}）"))
 }
 
 async fn stop_typing(client: &IlinkClient, user: &str, ticket: &str) {
@@ -567,6 +596,7 @@ fn parse_command(text: &str) -> Option<Command> {
             rest.split_whitespace().next().map(str::to_string),
         )),
         "/shell" => Some(Command::Shell(rest.to_string())),
+        "/stop" => Some(Command::Stop),
         _ => None,
     }
 }
@@ -581,6 +611,7 @@ fn render_help() -> String {
         "/pwd：看当前工作目录",
         "/cd <目录>：换工作目录，之后的回合都在该目录下启动；不带参数等同 /pwd",
         "/shell <命令>：直接执行 bash（需 run --allow-shell）",
+        "/stop：终止当前回合（排队不受影响）",
         "白名单默认不校验；需要拦截时用 `ys-weixin-channel run --allow-list`，加人用 `allow <wxid>`",
     ]
     .join("\n")
@@ -751,6 +782,15 @@ fn user_lock(user: &str) -> Arc<AsyncMutex<()>> {
 }
 
 /// 回合槽位：队列额度、串行锁、全局并发额度。
+/// 回合收尾注销 pid 登记；靠 Drop 保证每条返回路径（含 `?` 提前返回）都执行。
+struct PidRegistration(String);
+
+impl Drop for PidRegistration {
+    fn drop(&mut self) {
+        crate::turn::unregister_turn_pid(&self.0);
+    }
+}
+
 struct TurnGuard {
     _queue: OwnedSemaphorePermit,
     _serial: tokio::sync::OwnedMutexGuard<()>,
@@ -802,6 +842,41 @@ async fn exit_signal() -> String {
     }
 }
 
+/// 无锁旁路：只认 `/stop`，命中就执行终止并返回回复文案；`None` = 不是 stop，走常规路径。
+/// 旁路入口：先过白名单再终止。未开白名单时不拦（与 `route` 的 `allow_list` 口径一致）。
+async fn stop_bypass_gated(cfg: &BridgeConfig, user: &str, msg: &WeixinMessage) -> Option<String> {
+    let text = inbound_text(msg)?;
+    if !matches!(parse_command(&text), Some(Command::Stop)) {
+        return None;
+    }
+    if cfg.allow_list {
+        let Ok(state) = cfg.state.read() else {
+            return Some(REPLY_FAILED.to_string());
+        };
+        if !is_allowed(msg, &state) {
+            return Some(REPLY_DENIED.to_string());
+        }
+    }
+    Some(match crate::turn::terminate_turn(user, STOP_GRACE).await {
+        crate::turn::StopOutcome::NoTask => REPLY_NO_TASK.to_string(),
+        crate::turn::StopOutcome::Terminated => REPLY_STOPPED.to_string(),
+        crate::turn::StopOutcome::Killed => REPLY_STOP_KILLED.to_string(),
+    })
+}
+
+/// 无锁旁路：只认 `/stop`，命中就执行终止并返回回复文案；`None` = 不是 stop，走常规路径。
+pub async fn stop_bypass(user: &str, msg: &WeixinMessage) -> Option<String> {
+    let text = inbound_text(msg)?;
+    if !matches!(parse_command(&text), Some(Command::Stop)) {
+        return None;
+    }
+    Some(match crate::turn::terminate_turn(user, STOP_GRACE).await {
+        crate::turn::StopOutcome::NoTask => REPLY_NO_TASK.to_string(),
+        crate::turn::StopOutcome::Terminated => REPLY_STOPPED.to_string(),
+        crate::turn::StopOutcome::Killed => REPLY_STOP_KILLED.to_string(),
+    })
+}
+
 /// 每条消息一个任务，槽位在任务内争抢，sender 之间才真并行。
 async fn dispatch(
     cfg: &Arc<BridgeConfig>,
@@ -814,6 +889,16 @@ async fn dispatch(
         let cfg = Arc::clone(cfg);
         let client = Arc::clone(client);
         tokio::spawn(async move {
+            // `/stop` 必须在 `acquire_turn` 之前分流：那锁要等当前回合跑完，走常规路径会被排到 180s 后拒掉。
+            // 白名单必须在这里先查：旁路跳过了 `handle_message`，不查就等于任何能给 bot 发消息的人都能停别人的回合。
+            if let Some(reply) = stop_bypass_gated(&cfg, &user, &msg).await {
+                let context = msg.context_token.clone().unwrap_or_default();
+                if !user.is_empty() && !context.is_empty() {
+                    deliver(&client, &user, &context, &reply).await;
+                }
+                record(&log_path(), &format!("{user} 命令 Stop：{reply}"));
+                return;
+            }
             let Some(guard) = acquire_turn(&user).await else {
                 let context = msg.context_token.clone().unwrap_or_default();
                 if !user.is_empty() && !context.is_empty() {
@@ -1051,6 +1136,89 @@ mod tests {
             Some(Command::Cd(Some("/tmp".to_string())))
         );
         assert_eq!(parse_command("/cd"), Some(Command::Cd(None)));
+    }
+
+    /// `/stop` 必须过大小写与空白三态；dispatch 的无锁旁路直接依赖它。
+    #[test]
+    fn parse_command_reads_stop() {
+        assert_eq!(parse_command("/stop"), Some(Command::Stop));
+        assert_eq!(parse_command("/STOP"), Some(Command::Stop));
+        assert_eq!(parse_command("  /stop  "), Some(Command::Stop));
+        assert_eq!(parse_command("/stop now"), Some(Command::Stop));
+    }
+
+    /// 无任务时旁路要回「当前无任务」，而不是报错或沉默。
+    #[tokio::test]
+    async fn stop_bypass_reports_no_task() {
+        let user = format!("wxid-stop-{}", std::process::id());
+        assert_eq!(
+            stop_bypass(&user, &inbound(&user, Some("/stop"))).await,
+            Some(REPLY_NO_TASK.to_string())
+        );
+    }
+
+    /// 普通消息不得被旁路吞掉。
+    #[tokio::test]
+    async fn stop_bypass_ignores_non_stop() {
+        let user = format!("wxid-stop2-{}", std::process::id());
+        assert_eq!(stop_bypass(&user, &inbound(&user, Some("hi"))).await, None);
+        assert_eq!(
+            stop_bypass(&user, &inbound(&user, Some("/status"))).await,
+            None
+        );
+    }
+
+    /// `/stop` 旁路绕过了 `handle_message`，白名单必须在这里自己查 —— 否则任何能给 bot 发消息的人都能停别人的回合。
+    #[tokio::test]
+    async fn stop_bypass_respects_allow_list() {
+        let root = tmp_dir("stop-gate");
+        let file = StateFile::open(&root.join("state")).expect("open");
+        let mut state = state_allowing(&["wxid_a"]);
+        file.update(|s| *s = std::mem::take(&mut state))
+            .expect("写 state");
+        let cfg = BridgeConfig {
+            agent_binary: PathBuf::from("/nonexistent/agent"),
+            model: None,
+            state: file,
+            allow_list: true,
+            allow_shell: false,
+        };
+        let got = stop_bypass_gated(&cfg, "wxid_evil", &inbound("wxid_evil", Some("/stop"))).await;
+        assert_eq!(
+            got,
+            Some(REPLY_DENIED.to_string()),
+            "非白名单不得停别人的回合"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 失败补发文案只由纯函数给出 ⇒ 补发必然只一条（调用点不递归）。
+    #[test]
+    fn failure_notice_only_on_error() {
+        assert_eq!(failure_notice(&Ok(1)), None);
+        let notice = failure_notice(&Err(crate::ilink::IlinkError::Business {
+            ret: Some(-2),
+            errcode: None,
+            errmsg: "prepare failed".to_string(),
+        }))
+        .expect("失败应有补发文案");
+        assert!(notice.starts_with(REPLY_SEND_FAILED), "{notice}");
+        assert!(notice.contains("prepare failed"), "应带原因：{notice}");
+    }
+
+    /// `/stop` 必须绕开用户串行锁：锁被占时仍要立刻回，不能等 `QUEUE_WAIT_SECS`。
+    #[tokio::test]
+    async fn stop_bypass_does_not_wait_for_the_user_lock() {
+        let user = format!("wxid-stop3-{}", std::process::id());
+        let held = user_lock(&user).lock_owned().await;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            stop_bypass(&user, &inbound(&user, Some("/stop"))),
+        )
+        .await;
+        drop(held);
+        assert!(reply.is_ok(), "锁被占时 /stop 不得阻塞");
+        assert_eq!(reply.unwrap(), Some(REPLY_NO_TASK.to_string()));
     }
 
     /// 命令不得进 Route::Ask；非白名单一律 Denied（含全部命令）。

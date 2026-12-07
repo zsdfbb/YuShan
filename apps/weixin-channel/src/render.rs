@@ -136,6 +136,19 @@ fn find_closing(chars: &[char], from: usize, marker: usize) -> Option<usize> {
     None
 }
 
+pub const REPLY_TRUNCATED: &str = "（已截断，仅保留最后";
+
+/// 留尾部而非头部（报错与结论都在最后）；`max` 只计正文字素，标注里的数字是丢弃的字节数。
+pub fn clip_tail(text: &str, max: usize) -> String {
+    let graphemes: Vec<&str> = text.graphemes(true).collect();
+    if graphemes.len() <= max {
+        return text.to_string();
+    }
+    let tail: String = graphemes[graphemes.len() - max..].concat();
+    let dropped = text.len() - tail.len();
+    format!("{REPLY_TRUNCATED} {dropped} 字节之前的内容）\n{tail}")
+}
+
 /// 按字素簇切分，单段 ≤ limit；切点落在未闭合围栏内时补闭合/重开。
 pub fn split_message(text: &str, limit: usize) -> Vec<String> {
     if limit == 0 || text.trim().is_empty() {
@@ -311,5 +324,57 @@ mod tests {
     #[test]
     fn degrade_link_keeps_url() {
         assert_eq!(degrade_markdown("[t](http://u)"), "t (http://u)");
+    }
+
+    #[test]
+    fn clip_tail_边界() {
+        assert_eq!(clip_tail("", 10), "");
+        assert_eq!(clip_tail("a", 10), "a");
+        assert_eq!(clip_tail("abc", 3), "abc", "恰好等于额度不截断");
+        // 额度是正文字数，标注不挤占它
+        let over = clip_tail("abcdef", 3);
+        assert!(over.ends_with("def"), "应保留末尾 3 个字素：{over}");
+        // 额度 0 ⇒ 不留正文，只留标注（不得 panic）
+        let zero = clip_tail("abcdef", 0);
+        assert!(zero.contains(REPLY_TRUNCATED), "{zero}");
+        assert_eq!(zero.trim_end().lines().count(), 1, "额度 0 不该有正文");
+        assert!(clip_tail("abcdef", 1).ends_with('f'));
+    }
+
+    /// 多字节字符按字素切，不能切在 UTF-8 中间。
+    #[test]
+    fn clip_tail_keeps_graphemes_intact() {
+        let text = "一二三四五".repeat(100);
+        let out = clip_tail(&text, 50);
+        assert!(out.ends_with("一二三四五"), "字素被破坏：{out:.40}");
+        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        let emoji = "👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦";
+        let out = clip_tail(emoji, 2);
+        assert!(out.ends_with("👨‍👩‍👧‍👦👨‍👩‍👧‍👦"), "ZWJ 序列被切开：{out}");
+        assert_eq!(
+            out.graphemes(true).filter(|g| *g == "👨‍👩‍👧‍👦").count(),
+            2,
+            "ZWJ 序列必须按整簇计数：{out}"
+        );
+        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+    }
+
+    /// 标注里的数字必须是被丢弃的字节数：留了多少在 `max` 固定时几乎恒定。
+    #[test]
+    fn truncation_notice_reports_dropped_bytes() {
+        let text = format!("{}Z", "a".repeat(4000));
+        let out = clip_tail(&text, 400);
+        assert!(out.ends_with('Z'), "应保留尾部：{out:.60}");
+        let dropped: usize = out
+            .split(REPLY_TRUNCATED)
+            .nth(1)
+            .expect("应含截断标注")
+            .trim_start()
+            .split(' ')
+            .next()
+            .expect("标注里应有数字")
+            .parse()
+            .expect("数字应可解析");
+        assert!(dropped > 3000, "丢弃量应接近原长减额度，实得 {dropped}");
     }
 }

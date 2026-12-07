@@ -248,8 +248,9 @@ ADR-0022（accepted）`:132-133` 同文）。
 > 理由：W1/W2 共用 `deliver` 一处，宜相邻实现；W3 改 `dispatch` 结构，夹在中间不与两者冲突；
 > 第四条跨 `ys-session` + `prompt.rs`，是本批唯一的跨 crate 改动。
 >
-> ✅ **2026-12-07：W1 / W2 / W3 已落地**（commit `1a7bd6e`）。验收合同、变异证据与计划外改动
-> 见 `docs/reports/2026-12-07-weixin-guard-report.md`。**本段只剩会话级信道提示未做**。
+> ✅ **2026-12-07：W1 / W2 / W3 已落地**（`1a7bd6e`，review 后的 P1 修复与并发 flaky 根治在 `a6b1786`）。
+> 验收合同、变异证据与计划外改动见 `docs/reports/2026-12-07-weixin-guard-report.md`。
+> **本段只剩会话级信道提示未做**；下面三条（W1/W2/W3）正文保留为设计依据，不再当待办读。
 
 - **weixin 回发边界确定性截断（W1，已定优先级最高）**：
   正文长度现在只受 `MAX_TURN_BUFFER_BYTES = 4 MiB` 约束（`apps/weixin-channel/src/config.rs:17`），

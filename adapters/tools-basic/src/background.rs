@@ -1133,9 +1133,10 @@ mod tests {
         );
     }
 
-    /// 等一条目离开 `Running`（最多 6s）：并行测试下子进程调度延迟可达数秒，放宽只是等真实退出，真卡死仍 panic。
+    /// 等一条目离开 `Running`（最多 30s）：8 路并行满载时子进程调度延迟会超过 6s，
+    /// 放宽只是等真实退出，真卡死仍 panic。
     fn wait_done(tasks: &BackgroundTasks, handle: BgHandle, session: &str) -> BgState {
-        for _ in 0..600 {
+        for _ in 0..3000 {
             tasks.sweep();
             if let Some(snapshot) = tasks.snapshot(handle, session)
                 && snapshot.state != BgState::Running

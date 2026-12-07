@@ -6,6 +6,37 @@ use crate::skills::Catalogue;
 
 /// 用工具片段与动态 guideline 构建 system prompt，段序固定为：cwd 段（最前）→ 角色段 → Available tools → Guidelines → `<project_context>` → skill 目录段（最末）。清单**逐字按 `tools` 顺序**渲染（不排序、不查名录）⇒ 提示词与注册表不可能漂移；skill 段纯追加且在最末 ⇒ **空 `catalogue` 的输出是任何非空输出的逐字节前缀**（严格前缀不变量）；有 `read` 且目录非空才追加；命中自定义 prompt 时整体短路、**不追加** skill 段。
 pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue) -> String {
+    build_system_prompt_for_channel(cwd, tools, catalogue, None)
+}
+
+/// 信道段文案：只说读代码读不出来的外部约束（字数上限 + 不支持渲染）。
+pub fn channel_section(channel: &str) -> Option<String> {
+    match channel {
+        "weixin" => Some(
+            "You are replying through WeChat, not a terminal. Keep answers short: one message is \
+             capped at about 4000 characters and markdown is flattened, so prefer plain prose, \
+             avoid large tables and long code blocks, and state the conclusion first."
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+/// 主 agent 用：命中已知信道时在**末尾**追加一段；子 agent 必须传 `None`（它们在跑本地工具，不在那个信道上说话）。
+pub fn build_system_prompt_for_channel(
+    cwd: &Path,
+    tools: &[ToolSpec],
+    catalogue: &Catalogue,
+    channel: Option<&str>,
+) -> String {
+    let base = build_base_prompt(cwd, tools, catalogue);
+    match channel.and_then(channel_section) {
+        Some(section) => format!("{base}\n\n{section}"),
+        None => base,
+    }
+}
+
+fn build_base_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue) -> String {
     // 1. 检查是否有自定义 prompt 文件
     if let Some(custom) = find_custom_prompt(cwd) {
         return custom;
@@ -289,6 +320,38 @@ mod tests {
     /// **空** catalogue（= 没有 skill，或预算把整表收起）—— 严格前缀不变量的左端。
     fn no_skills() -> crate::skills::Catalogue {
         crate::skills::catalogue(Vec::new(), crate::skills::Budget::default())
+    }
+
+    /// 信道段只在末尾追加；`None` 与未知信道都必须一字不加。
+    #[test]
+    fn channel_section_is_appended_last_and_only_when_known() {
+        let _env = no_global_prompt();
+        let specs = vec![spec("read")];
+        let base = build_system_prompt(Path::new("/tmp"), &specs, &no_skills());
+
+        let weixin = build_system_prompt_for_channel(
+            Path::new("/tmp"),
+            &specs,
+            &no_skills(),
+            Some("weixin"),
+        );
+        assert!(
+            weixin.starts_with(&base),
+            "信道段必须是纯追加：{weixin:.120}"
+        );
+        assert!(
+            weixin.ends_with("state the conclusion first."),
+            "{weixin:.120}"
+        );
+        assert!(weixin.contains("4000 characters"));
+
+        for none in [None, Some("unknown-channel")] {
+            assert_eq!(
+                build_system_prompt_for_channel(Path::new("/tmp"), &specs, &no_skills(), none),
+                base,
+                "未知信道不得改变提示词"
+            );
+        }
     }
 
     /// 含一个 skill 的 catalogue（合成条目，不落盘）。

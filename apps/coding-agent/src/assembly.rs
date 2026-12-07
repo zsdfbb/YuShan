@@ -22,6 +22,8 @@ use crate::{fixed_prompt_tokens, toolset};
 pub struct AgentFactory {
     /// web 配置（工具表与子表共用；`Clone` 值，连接池共享）。
     web: WebConfig,
+    /// 会话所属信道（`None` = 终端）：只给**主 agent** 的提示词追加信道段，子 agent 永不继承。
+    channel: Option<String>,
     /// skill 目录（进系统提示词的固定段；工作区无关 —— 扫描根取自启动 cwd，不随切换重扫）。
     catalogue: Catalogue,
     /// 父预算**基值**（`fixed_prompt_tokens` 每次按新提示词重算）。
@@ -79,6 +81,7 @@ impl AgentFactory {
     ) -> Self {
         Self {
             web,
+            channel: None,
             catalogue,
             limits,
             child_budget,
@@ -103,6 +106,12 @@ impl AgentFactory {
         // 会话槽**借用后台上下文那一份**：各持一份会让 `remember` 的 `source` 在换会话后永久停在初值。
         self.session = backgrounds.session().clone();
         self.backgrounds = Some(backgrounds);
+        self
+    }
+
+    /// 会话所属信道（只影响主 agent 提示词；子 agent 不继承）。
+    pub fn with_channel(mut self, channel: Option<String>) -> Self {
+        self.channel = channel;
         self
     }
 
@@ -195,7 +204,12 @@ impl AgentFactory {
                 )
             })
             .collect();
-        let system_prompt = prompt::build_system_prompt(workspace, &specs, &self.catalogue);
+        let system_prompt = prompt::build_system_prompt_for_channel(
+            workspace,
+            &specs,
+            &self.catalogue,
+            self.channel.as_deref(),
+        );
 
         // **压缩耦合修正**（设计 §选择理由 E）：量一次每轮固定开销交给 `BasicLoop`。
         let mut limits = self.limits.clone();

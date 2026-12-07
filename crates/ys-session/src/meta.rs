@@ -52,6 +52,9 @@ pub struct SessionMeta {
     /// 会话运行时的进程 cwd：**仅供外部工具按目录筛选会话，读取方绝不可据此切换工作区**（切换只认 `workspace`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    /// 会话所属信道（`weixin` 等）；决定是否往系统提示追加该信道的输出约束。无此键的旧会话 ⇒ `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 impl SessionMeta {
@@ -93,6 +96,33 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<SessionMeta>(null).unwrap().workspace,
             None
+        );
+    }
+
+    /// `channel` 同样是可缺省字段：无此键的旧会话照常加载（存量会话靠它保住兼容）。
+    #[test]
+    fn channel_is_optional_and_omitted_when_none() {
+        let old = r#"{"type":"meta","v":1,"created_at":42}"#;
+        assert_eq!(
+            serde_json::from_str::<SessionMeta>(old)
+                .expect("旧首行可反序列化")
+                .channel,
+            None
+        );
+
+        let mut meta = SessionMeta::new(1);
+        let none = serde_json::to_string(&meta).expect("序列化");
+        assert!(!none.contains("channel"), "None 不应落盘：{none}");
+
+        meta.channel = Some("weixin".into());
+        let some = serde_json::to_string(&meta).expect("序列化");
+        assert!(some.contains(r#""channel":"weixin""#), "{some}");
+        assert_eq!(
+            serde_json::from_str::<SessionMeta>(&some)
+                .unwrap()
+                .channel
+                .as_deref(),
+            Some("weixin")
         );
     }
 

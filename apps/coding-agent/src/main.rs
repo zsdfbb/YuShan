@@ -78,6 +78,18 @@ fn attach_background_context(wiring: &mut Wiring) {
     }
 }
 
+/// 把信道声明写进会话 meta（只在缺省时写一次）：存量会话首次跑到这里补齐，之后读回同一值。
+fn persist_channel(rt: &tokio::runtime::Runtime, wiring: &mut Wiring) {
+    let Some(channel) = crate::config::channel_from_env() else {
+        return;
+    };
+    let _ = rt.block_on(wiring.update_meta(|meta| {
+        if meta.channel.is_none() {
+            meta.channel = Some(channel.clone());
+        }
+    }));
+}
+
 /// 运行模式。
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
@@ -2428,6 +2440,7 @@ fn run_interactive(
         }
     })?;
     attach_background_context(&mut wiring);
+    persist_channel(&rt, &mut wiring);
     // 清单真值跟随本会话的落盘文件（新会话路径只有 `Wiring` 建好才知道）。
     factory.todo().retarget(wiring.session_path());
     let startup_hint = with_session_recovery_hint(startup_hint, wiring.take_recovery());
@@ -3001,6 +3014,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(context) => factory.with_backgrounds(context.clone()),
         None => factory,
     };
+    // 信道只由外部通道声明（如 weixin 桥的 `YUSHAN_CHANNEL`）；终端下路为空，提示词一字不变。
+    let factory = factory.with_channel(config::channel_from_env());
     // 清单真值的生产路径句柄：`todo` 工具持的就是这份 `Arc`（`Arc` 身份不变，改名不影响已发出的句柄）。
     let todo_store = factory.todo();
     // 一次装配：工具表 / working_dir / system prompt 三者同源于 `workspace`。
@@ -3058,6 +3073,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             })?;
             attach_background_context(&mut wiring);
+            persist_channel(&rt, &mut wiring);
             // `remember` 的 `source` 取当前会话 id：不挂后台上下文的入口由这里同步。
             factory.sync_session(session_id_for(wiring.session_path()));
             if let Some(recovery) = wiring.take_recovery() {
@@ -3153,6 +3169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             })?;
             attach_background_context(&mut wiring);
+            persist_channel(&rt, &mut wiring);
             // `remember` 的 `source` 取当前会话 id：不挂后台上下文的入口由这里同步。
             factory.sync_session(session_id_for(wiring.session_path()));
             if let Some(recovery) = wiring.take_recovery() {

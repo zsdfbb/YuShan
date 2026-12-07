@@ -20,6 +20,16 @@ pub(crate) const FOLLOW_UP_ON_COMMIT_ENV: &str = "YUSHAN_FOLLOW_UP_ON_COMMIT";
 /// 跨会话长期记忆开关的环境变量名（优先于 `config.json` 的 `memory`）。
 pub(crate) const MEMORY_ENV: &str = "YUSHAN_MEMORY";
 
+/// 会话所属信道（由外部通道声明，如 weixin 桥）；终端不设 ⇒ `None`。
+pub(crate) const CHANNEL_ENV: &str = "YUSHAN_CHANNEL";
+
+/// 读信道声明：空串/未设 ⇒ `None`；其余归一为小写。
+pub(crate) fn channel_from_env() -> Option<String> {
+    let raw = std::env::var(CHANNEL_ENV).ok()?;
+    let channel = raw.trim().to_ascii_lowercase();
+    (!channel.is_empty()).then_some(channel)
+}
+
 /// 有效上下文窗口的默认上限（token）。`context_cap_tokens = 0` 表示不封顶。
 pub const DEFAULT_CONTEXT_CAP_TOKENS: usize = 500_000;
 

@@ -366,6 +366,8 @@ async fn run_and_reply(
             "YUSHAN_WEIXIN_STATE_DIR".to_string(),
             crate::config::state_dir().display().to_string(),
         ),
+        // 让 agent 知道自己在微信里回话：提示词追加字数/排版约束。
+        ("YUSHAN_CHANNEL".to_string(), "weixin".to_string()),
     ];
     let on_spawn = |pid: Option<u32>| crate::turn::register_turn_pid(user, pid);
     let turn =

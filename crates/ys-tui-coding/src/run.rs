@@ -694,6 +694,12 @@ impl<B: Backend<Error = std::io::Error> + Write> ModalHost<'_, B> {
                 },
                 // 粘贴进来的多行也只是一段筛选串（与 `text_modal` 同规，不与 Enter 混淆）
                 Event::Paste(text) => query.insert_str(&text),
+                // 浮层吃滚轮：候选超一屏时不必逐项按键；窗口位置由 `selected` 推出，故滚轮只移高亮。
+                Event::Mouse(m) => {
+                    if let Some(up) = wheel_direction(m.kind) {
+                        selected = modal_wheel(selected, filtered.len(), up);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1131,6 +1137,29 @@ fn spawn_tty_hangup_watchdog() {
 fn spawn_tty_hangup_watchdog() {}
 
 /// 模态选择器里 ↑↓ 的落点（回卷；空列表原地不动）。
+/// 浮层滚轮：方向 `true` = 向上（前一页）。与 `modal_move` 的区别是不环绕 ——
+/// 滚到两端就停，否则滚过头会突然跳回另一端。
+fn modal_wheel(selected: usize, len: usize, up: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if up {
+        selected.saturating_sub(1)
+    } else {
+        (selected + 1).min(len - 1)
+    }
+}
+
+/// 滚轮事件的归一：只有垂直两个方向有语义（单列竖排）。
+fn wheel_direction(kind: crossterm::event::MouseEventKind) -> Option<bool> {
+    use crossterm::event::MouseEventKind as K;
+    match kind {
+        K::ScrollUp => Some(true),
+        K::ScrollDown => Some(false),
+        _ => None,
+    }
+}
+
 fn modal_move(selected: usize, len: usize, up: bool) -> usize {
     if len == 0 {
         return 0;
@@ -1562,6 +1591,28 @@ mod tests {
     fn test_modal_move_single_option_stays() {
         assert_eq!(modal_move(0, 1, true), 0);
         assert_eq!(modal_move(0, 1, false), 0);
+    }
+
+    /// 浮层滚轮**不环绕**：滚到两端就停，否则滚过头会突然跳回另一端。
+    #[test]
+    fn test_modal_wheel_stops_at_ends() {
+        assert_eq!(modal_wheel(0, 3, true), 0, "已在顶 ⇒ 不动");
+        assert_eq!(modal_wheel(2, 3, false), 2, "已在底 ⇒ 不动");
+        assert_eq!(modal_wheel(1, 3, true), 0);
+        assert_eq!(modal_wheel(1, 3, false), 2);
+        assert_eq!(modal_wheel(0, 0, true), 0, "空列表不得 panic");
+        assert_eq!(modal_wheel(0, 0, false), 0);
+    }
+
+    /// 只有垂直滚轮有语义；水平与按键都返回 `None`（不得被当成上下。
+    #[test]
+    fn test_wheel_direction_only_vertical() {
+        use crossterm::event::MouseEventKind as K;
+        assert_eq!(wheel_direction(K::ScrollUp), Some(true));
+        assert_eq!(wheel_direction(K::ScrollDown), Some(false));
+        assert_eq!(wheel_direction(K::ScrollLeft), None);
+        assert_eq!(wheel_direction(K::ScrollRight), None);
+        assert_eq!(wheel_direction(K::Moved), None);
     }
 
     fn opts(v: &[&str]) -> Vec<String> {

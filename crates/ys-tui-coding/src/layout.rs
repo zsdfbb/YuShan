@@ -156,7 +156,6 @@ impl TranscriptLayout {
                     previous,
                     intro_sig,
                     intro.to_vec(),
-                    false,
                     width,
                     &mut self.rev_alloc,
                 );
@@ -172,13 +171,9 @@ impl TranscriptLayout {
                 continue;
             }
             let sig = entry_sig(item);
-            if self.entries[slot]
-                .as_ref()
-                .is_some_and(|memo| memo.sig == sig)
-            {
-                continue;
-            }
-            let RenderedEntry { lines, stale } = render_entry(
+            // 不过早短路：源没变但**产物可能滞后**（节流窗口内），光看源会永久停在半句话上。
+            // 复用与否统一交给 `remember` 的 `render_sig` 判定（产物没变 ⇒ 沿用旧折行与版本号）。
+            let lines = render_entry(
                 transcript,
                 cache,
                 idx,
@@ -188,8 +183,7 @@ impl TranscriptLayout {
                 now,
             );
             let previous = self.entries[slot].take();
-            let (memo, recomputed) =
-                remember(previous, sig, lines, stale, width, &mut self.rev_alloc);
+            let (memo, recomputed) = remember(previous, sig, lines, width, &mut self.rev_alloc);
             recomputed_entries += usize::from(recomputed);
             self.entries[slot] = Some(memo);
         }
@@ -422,7 +416,6 @@ fn remember(
     previous: Option<EntryMemo>,
     sig: u64,
     lines: Vec<Line<'static>>,
-    stale: bool,
     width: u16,
     rev_alloc: &mut u64,
 ) -> (EntryMemo, bool) {
@@ -443,7 +436,6 @@ fn remember(
         _ => line_row_starts(&lines, width),
     };
     // **产物滞后时不得推进 `sig`**：记下源的新哈希而产物还是旧短版本，会让下一帧命中并 `continue` ⇒ 该条永久停在半句话上。
-    let sig = if stale { STALE_SIG } else { sig };
     (
         EntryMemo {
             sig,
@@ -480,9 +472,9 @@ fn render_entry(
     thinking_visible: bool,
     theme: Palette,
     now: Instant,
-) -> RenderedEntry {
+) -> Vec<Line<'static>> {
     let mut out = Vec::new();
-    let stale = crate::draw::push_transcript_line(
+    let _ = crate::draw::push_transcript_line(
         &mut out,
         &transcript[idx],
         width,
@@ -492,14 +484,7 @@ fn render_entry(
         idx,
         now,
     );
-    RenderedEntry { lines: out, stale }
-}
-
-/// [`render_entry`] 的产物：行 + **这份行是否滞后于源**。
-struct RenderedEntry {
-    lines: Vec<Line<'static>>,
-    /// `true` = 源比产物长（流式节流窗口内）。此时**不得**把本条目的 `sig` 推进到源的新状态。
-    stale: bool,
+    out
 }
 
 /// 条目内视觉行号 → [`RowRef::off`]：**不得截断**（视觉行号没有窄上界），发布构建取饱和值而非回绕。
@@ -578,8 +563,6 @@ fn lines_hash(lines: &[Line<'static>]) -> u64 {
 }
 
 /// 「本条目产物滞后于源」的哨兵 sig：写入后**下一帧必然不命中**并重新渲染；撞上真实 sig 只会多算一次，不会错误命中。
-const STALE_SIG: u64 = u64::MAX;
-
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 

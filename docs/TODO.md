@@ -226,7 +226,9 @@ ADR-0022（accepted）`:132-133` 同文）。
   而 as-built 是**有意绕开**（`crates/ys-loop/src/compact.rs:328-329`：不复用 `tools` ⇒ 不需要
   `tool_choice`，`ModelRequest` 无此字段）—— 这属设计偏离，该进 ADR，**不是本清单的待办**。
 
-- **会话级「信道」提示（weixin 长文本治理）—— 已裁决选「会话 meta」，代码零落地**：
+- ~~**会话级「信道」提示（weixin 长文本治理）**~~ —— ✅ **2026-12-07 已落地**（`8a95c76`）：
+  架构为 `SessionMeta.channel` + `prompt::build_system_prompt_for_channel`（末尾追加、只在缺省时写一次），
+  weixin 桥传 `YUSHAN_CHANNEL=weixin`，子 agent 明确不继承。以下保留为设计依据，不再是待办：
   weixin 桥把**整回合**正文一次性回发，长回合（实测一次 `rounds=55`、771 s）产出巨量文本且
   `ret=-2 prepare failed` 直接失败（`~/.ys-weixin-channel/bridge.log`）。用户裁决：**信道上限提示
   写进会话（一次性），不做每轮注入**。

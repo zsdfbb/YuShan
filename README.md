@@ -137,15 +137,46 @@ $ ./scripts/install.sh --dest ~/bin     # 换安装目录（或 YUSHAN_INSTALL_D
 $ ./scripts/cargo-build.sh build --release && ./target/release/ys-coding-agent
 ```
 
-首次启动在界面里输入 `/login` 选 provider 并填入 key（`deepseek` / `minimax` /
-`opencode-go` / `glm` / `glm-coding` / `mimo` 已内置端点，`custom` 这类没内置 base 的
-会再问一句 base URL）。登录后直接说话即可。
+首次启动在界面里输入 `/login` 选 provider 并填入 key（内置端点的 provider 直接可用，`custom`
+这类没内置 base 的会再问一句 base URL）。登录后直接说话即可。支持哪些平台见下面的
+[模型后端](#模型后端)。
 
 不想开界面：
 
 ```console
 $ ys-coding-agent -p "这个项目是做什么的"
 ```
+
+## 模型后端
+
+模型调用走 **OpenAI 兼容面**（`<base>/chat/completions`），因此任何说这套协议的端点都能接。
+内置了下列 provider —— `/login` 里直接选，不用记 base URL：
+
+| provider | 端点 | 说明 |
+|---|---|---|
+| `deepseek` | `api.deepseek.com` | 思考内容、图像输入、思考开关 |
+| `glm` | `open.bigmodel.cn/api/paas/v4` | 思考档位按模型代际折叠 |
+| `glm-coding` | `open.bigmodel.cn/api/coding/paas/v4` | Coding Plan 专属端点，key 与 `glm` **不通用** |
+| `minimax` | `api.minimax.chat/v1` | `tool_calls` 可能以文本返回 |
+| `mimo` | `api.xiaomimimo.com/v1` | 目录含语音模型，按能力类型过滤 |
+| `opencode-go` | `opencode.ai/zen/go/v1` | 需会话头做路由与缓存亲和 |
+| `strata` | `127.0.0.1:8080/v1` | **本机** [Strata](https://github.com/Niko1221/Strata) 本地服务，key 可选 |
+| `custom` | 自己填 | 任何 OpenAI 兼容端点 |
+
+各家方言（思考字段怎么解析、`reasoning_effort` 怎么折叠、是否认 `thinking` 开关）由
+`ProviderCompat` 描述，实现见 `adapters/model-openai-compatible/src/compat.rs`。
+思考档位按 provider 能力位 + 模型 id **两层门控**，不支持的 provider 不会收到该字段。
+
+也可以用环境变量直连，不经过 `/login`：
+
+```console
+$ export YUSHAN_API_BASE=https://api.deepseek.com
+$ export YUSHAN_API_KEY=sk-...
+$ export YUSHAN_MODEL=deepseek-chat
+```
+
+注意 env 直连没有 provider 名 ⇒ 不走该家方言，思考档位不随请求发送、思考内容也不解析。
+需要这些时用 `/login`。
 
 ## 从手机微信驱动
 
@@ -176,7 +207,7 @@ $ ys-weixin-channel run                 # 以后再启动时用这个（不必�
 ## 现在能做什么
 
 **模型**
-- 多 provider：`/login` 登录、`/logout` 登出、`/model` 运行中换模型
+- 多 provider：`/login` 登录、`/logout` 登出、`/model` 运行中换模型（清单见[模型后端](#模型后端)）
 - 思考档位可调（minimal → max）
 - 拉不到模型列表时也能降级启动，不会卡住
 
@@ -237,6 +268,7 @@ $ cargo clippy --all-targets && cargo fmt
 | 约定和硬性约束 | [`AGENTS.md`](AGENTS.md) |
 | 架构图（分层 / 信道 / 时序 / 数据流） | [`docs/architecture.md`](docs/architecture.md) |
 | 现在实际是什么样（含与设计的分歧） | [`docs/design-final/`](docs/design-final/) |
+| 各家 provider 的实测契约（方言 / 目录 / 思考字段） | [`docs/design-final/`](docs/design-final/) 下的 `glm.md` / `mimo.md` / `opencode-go.md` / `strata.md` |
 | 每个决策为什么这么定 | [`docs/adr/`](docs/adr/) |
 | 还没做什么 | [`docs/TODO.md`](docs/TODO.md) |
 | 怎么贡献 | [`CONTRIBUTING.md`](CONTRIBUTING.md) |

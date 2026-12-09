@@ -130,6 +130,15 @@ $ ys-coding-agent
 `--with-skills` 顺带装仓库自带的 skill，`--dry-run` 只看计划，`--uninstall` 只删二进制、
 不动 `~/.yushan`；升级就是 `git pull && ./scripts/install.sh`。
 
+一次装齐两个二进制：
+
+```console
+$ ./scripts/install.sh all
+```
+
+也可以只给某几个目标：`./scripts/install.sh coding-agent weixin-channel`。skill 与 git 钩子
+不在 `all` 里，需要时单独跑 `./scripts/install.sh skills` / `./scripts/install.sh hooks`。
+
 不想装到 `~/.local/bin`，或者只想跑一下不安装：
 
 ```console

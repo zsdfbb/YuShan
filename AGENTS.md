@@ -84,7 +84,7 @@ YuShan/
 - `cargo nextest run --workspace` — 已装（`~/.cargo/bin`）。每用例独立进程、隔离更严，但本机 fork 贵 ⇒ **≈14.1s**，比脚本慢；需要重试 / 慢测试报告时用它。
 - `./scripts/build-baseline.sh <label>` — 构建耗时基线（冷 / 改底层 crate / 改叶文件 / 无改动），对比构建配置收益用
 - `python3 scripts/mutation.py` — **变异测试的唯一入口**：68 个注入点分 6 组（cancellation 12 / goal 11 / selection 13 / theme 3 / vision 18 / wheel 11），注入 bug ⇒ 期望用例变红。`--list` 只列清单、`--check-anchors` 只做锚点自检（不编译）、`<组名>` 只跑该组、`<组名> 3 7` 只跑该组指定编号。⚠️ 单个全量跑要几分钟（每条都重编译），收尾验证时跑 |
-- `./scripts/install.sh [coding-agent|weixin-channel|hooks]` — 从本仓源码构建并安装（默认 `coding-agent`），`--dry-run` 看计划、`--uninstall` 卸载、`--dest DIR` 换目录、`--with-skills` 顺带铺 skill；`hooks` 目标装 git 钩子（写 `core.hooksPath`，不构建）
+- `./scripts/install.sh [coding-agent|weixin-channel|skills|hooks|all]` — 从本仓源码构建并安装（默认 `coding-agent`），可给多个目标；`all` = 两个二进制。`--dry-run` 看计划、`--uninstall` 卸载、`--dest DIR` 换目录、`--with-skills` 顺带铺 skill；`hooks` / `skills` 目标不构建
 - `python3 scripts/audit.py <comments|cost|cd-rate|ram>` — 只读审计工具集：注释规则 / 会话成本拆解 / `cd` 前缀率 / 启动内存对比。参数见 `audit.py <子命令> --help`
 - `./scripts/install-skills.sh` — 把仓库 `skills/` 下的 skill 铺进 `~/.yushan/skills`（默认**软链**，`git pull` 即生效；`--copy` 改复制、`--dest` 换目标、`--list` 列清单、`--dry-run` 预演）。**不覆盖**目标已有的非本仓库条目。重启 agent 后生效（skill 目录只在启动期扫一次）
 - `cargo run -p ys-coding-agent` — 交互式 TUI

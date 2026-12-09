@@ -10,6 +10,8 @@ pub enum EffortDialect {
     Glm,
     /// MiMo（小米）：只能发实测合法集 `none|low|medium|high|max`，`minimal` / `xhigh` / `off` 直接 400，故本地必须先映射。
     Mimo,
+    /// Strata 本地服务：七档全接受（`off` 由服务端折叠成 `enable_thinking=false`），且**只有它**由 `reasoning_effort: off` 真正关掉思考。
+    Strata,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +101,19 @@ impl ProviderCompat {
         }
     }
 
+    /// Strata 本地服务（`127.0.0.1:8080`，同时提供 OpenAI 与 Anthropic 两个兼容面）：思考增量走 `delta.reasoning_content`，工具调用走标准 `tool_calls`，`/v1/models` 报 `context_window`。
+    pub fn strata() -> Self {
+        Self {
+            has_reasoning_content: true,
+            supports_stream_usage: true,
+            supports_reasoning_effort: true,
+            // `off` 原样发出：该服务把它折叠成 `enable_thinking: false`（见 qwen4 方言的 `effort_kwargs`），故不需要 `thinking` 开关那一路。
+            effort_dialect: EffortDialect::Strata,
+            // 本次实测的端点虽然接受 `image_url` 内容块，但模型没看到图 ⇒ 不声明图像能力（声明了会静默丢内容）。
+            ..Default::default()
+        }
+    }
+
     /// 标准 / 未知端点：默认开启流式 usage 以拿到 token 统计，严格端点返回 400 时由 `complete` 剥掉该字段一次性重试。
     pub fn standard() -> Self {
         Self {
@@ -117,6 +132,8 @@ impl ProviderCompat {
             EffortDialect::Verbatim => true,
             EffortDialect::Glm => glm_generation(model).is_some(),
             EffortDialect::Mimo => is_mimo_chat_model(model),
+            // 本地服务的方言词表随加载的模型家族而变（qwen4 认 `xhigh|high|low|off`），而一轮一个家族且都能折叠，故不按 id 门控。
+            EffortDialect::Strata => true,
         }
     }
 
@@ -166,6 +183,13 @@ impl ProviderCompat {
                     _ => None,
                 }
             }
+            // Strata 服务端自己做折叠（`medium`→`high`、`max`→`xhigh`、`minimal`→关思考），七档全不报错 ⇒ 原样透传。
+            EffortDialect::Strata => match configured {
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {
+                    Some(configured.to_string())
+                }
+                _ => None,
+            },
         }
     }
 
@@ -321,6 +345,7 @@ mod tests {
             ProviderCompat::glm(),
             ProviderCompat::mimo(),
             ProviderCompat::minimax(),
+            ProviderCompat::strata(),
         ] {
             assert!(
                 !compat.supports_thinking_control,
@@ -339,6 +364,7 @@ mod tests {
         assert!(ProviderCompat::opencode_go().supports_reasoning_effort);
         assert!(ProviderCompat::glm().supports_reasoning_effort);
         assert!(ProviderCompat::mimo().supports_reasoning_effort);
+        assert!(ProviderCompat::strata().supports_reasoning_effort);
     }
 
     /// GLM 的能力位：思考走 `reasoning_content`，接受顶层 `reasoning_effort`，tool_calls 仍在 `tool_calls` 里。
@@ -376,6 +402,10 @@ mod tests {
         );
         assert_eq!(ProviderCompat::glm().effort_dialect, EffortDialect::Glm);
         assert_eq!(ProviderCompat::mimo().effort_dialect, EffortDialect::Mimo);
+        assert_eq!(
+            ProviderCompat::strata().effort_dialect,
+            EffortDialect::Strata
+        );
     }
 
     /// `Verbatim` 方言逐字透传：不 trim、不改写，`None` 仍为 `None`。
@@ -713,6 +743,39 @@ mod tests {
         for model in ["glm-5.3-flash", "mimo-v2.6-flash", "claude-3-5-haiku-flash"] {
             assert!(!super::is_vision_model(model), "model = {model}");
         }
+    }
+
+    /// Strata 的能力位：思考走 `reasoning_content`，`tool_calls` 在标准字段里，七档 effort 全接受。
+    #[test]
+    fn strata_capabilities() {
+        let compat = ProviderCompat::strata();
+        assert!(compat.has_reasoning_content);
+        assert!(compat.supports_stream_usage);
+        assert!(compat.supports_reasoning_effort);
+        assert!(!compat.tool_calls_as_text);
+        // 实测该端点接受 `image_url` 内容块但模型没看到图 ⇒ 不得声明图像能力。
+        assert!(!compat.supports_image_input());
+        // 服务端把 `off` 折叠成 `enable_thinking: false`，故不走 `thinking` 开关那一路。
+        assert!(!compat.supports_thinking_control);
+    }
+
+    /// Strata 方言原样透传全部七档（且保留 `off`）：服务端自己折叠，任何一档都不会 400。
+    #[test]
+    fn strata_passes_every_tier_through() {
+        let compat = ProviderCompat::strata();
+        for model in ["qwen4-35b-a3b-compact", "unknown-model"] {
+            assert!(compat.supports_effort(model), "model = {model}");
+            for tier in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+                assert_eq!(
+                    compat.effort_for(model, Some(tier)).as_deref(),
+                    Some(tier),
+                    "model = {model}, tier = {tier}"
+                );
+            }
+        }
+        assert_eq!(compat.effort_for("anything", None), None);
+        // 白名单外的取值不猜映射，直接不发。
+        assert_eq!(compat.effort_for("anything", Some("turbo")), None);
     }
 
     /// `detail` 取值：请求了什么发什么，`None` 与门控不过都不发。

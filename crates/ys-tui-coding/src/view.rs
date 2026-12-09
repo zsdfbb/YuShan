@@ -14,6 +14,8 @@ pub struct ProviderEntry {
     pub name: String,
     /// 内置 API base。**空串 = 该 provider 需要用户显式提供 URL**。
     pub api_base: String,
+    /// 该端点的 key **可选**（本地服务默认不校验）：`/login` 允许留空，留空即存空串。
+    pub optional_api_key: bool,
 }
 
 /// 一个已知 skill（`/` 补全浮层的候选 + `/status` 可列举项）；`command` 是**目录名**（`/` 后要敲的词），`label` 是 frontmatter 的 `name`（**仅用于显示**）。
@@ -234,6 +236,13 @@ impl CodingView {
             .any(|p| p.name == name && p.api_base.is_empty())
     }
 
+    /// 该 provider 的 key 是否**可选**（本地服务默认不校验）：`/login` 据此允许留空；未知 provider 一律 `false`。
+    pub fn provider_accepts_empty_api_key(&self, name: &str) -> bool {
+        self.providers
+            .iter()
+            .any(|p| p.name == name && p.optional_api_key)
+    }
+
     /// 会话已开时长：每次调用现算（快照里的必然是起点）。
     pub fn session_duration_str(&self) -> String {
         format_duration(self.session_started.elapsed().as_secs())
@@ -264,10 +273,12 @@ impl CodingView {
                 ProviderEntry {
                     name: "deepseek".into(),
                     api_base: "https://api.deepseek.com".into(),
+                    optional_api_key: false,
                 },
                 ProviderEntry {
                     name: "custom".into(),
                     api_base: String::new(),
+                    optional_api_key: false,
                 },
             ],
             available_models: vec![ModelEntry {
@@ -369,6 +380,31 @@ mod tests {
         assert_eq!(
             v.provider_names(),
             vec!["deepseek".to_string(), "custom".to_string()]
+        );
+    }
+
+    /// key 可选判据：只有显式声明的 provider 允许留空，未知 / 默认一律不允许。
+    #[test]
+    fn test_provider_accepts_empty_api_key_only_when_declared() {
+        let mut v = CodingView::for_test();
+        v.providers = vec![
+            ProviderEntry {
+                name: "strata".into(),
+                api_base: "http://127.0.0.1:8080/v1".into(),
+                optional_api_key: true,
+            },
+            ProviderEntry {
+                name: "deepseek".into(),
+                api_base: "https://api.deepseek.com".into(),
+                optional_api_key: false,
+            },
+        ];
+
+        assert!(v.provider_accepts_empty_api_key("strata"));
+        assert!(!v.provider_accepts_empty_api_key("deepseek"));
+        assert!(
+            !v.provider_accepts_empty_api_key("nope"),
+            "未知 provider → 不放开空 key"
         );
     }
 

@@ -26,6 +26,8 @@ pub struct ProviderInfo {
     pub compat: ProviderCompat,
     /// 需要随**每个模型请求**发送的会话 id 头名（`None` = 无此要求）；值是 [`session_id`] 给的**进程级稳定** id —— 网关只要求「一段对话用同一个 id」，不要求跨进程延续。
     pub session_header: Option<String>,
+    /// 该端点的 key **可选**（本地服务默认不校验）：`/login` 允许留空，空串原样存进 `auth.json`。
+    pub optional_api_key: bool,
     /// 该端点能给出模型名的方式（见 [`CatalogSource`]）。
     pub catalog: CatalogSource,
     /// `/model` 候选与 `/login` 起始模型最多取目录的多少条（`None` = 全部）；厂商目录是**全量**模型表（含多代已过时模型），而服务端返回顺序本身即优先级（当代在前），取前 N 条即可只展示当代模型。只作用于**展示**（[`ProviderRegistry::models_for_provider`]）—— [`ProviderRegistry::model_cache`] 本体始终是全量目录。
@@ -101,6 +103,7 @@ impl ProviderRegistry {
                 api_base: "https://api.deepseek.com".into(),
                 compat: ProviderCompat::deepseek(),
                 session_header: None,
+                optional_api_key: false,
                 catalog: CatalogSource::Endpoint,
                 catalog_limit: None,
                 catalog_exclude: None,
@@ -110,6 +113,7 @@ impl ProviderRegistry {
                 api_base: "https://api.minimax.chat/v1".into(),
                 compat: ProviderCompat::minimax(),
                 session_header: None,
+                optional_api_key: false,
                 catalog: CatalogSource::Endpoint,
                 catalog_limit: None,
                 catalog_exclude: None,
@@ -119,6 +123,7 @@ impl ProviderRegistry {
                 api_base: "https://opencode.ai/zen/go/v1".into(),
                 compat: ProviderCompat::opencode_go(),
                 session_header: Some(OPENCODE_SESSION_HEADER.into()),
+                optional_api_key: false,
                 catalog: CatalogSource::Endpoint,
                 catalog_limit: None,
                 catalog_exclude: None,
@@ -128,6 +133,7 @@ impl ProviderRegistry {
                 api_base: "https://open.bigmodel.cn/api/paas/v4".into(),
                 compat: ProviderCompat::glm(),
                 session_header: None,
+                optional_api_key: false,
                 catalog: CatalogSource::Seed(GLM_SEED_MODELS),
                 // 服务端顺序当代在前，取前 3 条即是当代模型（`glm-5.3-flash` / `glm-5.3-flashx` / `glm-5.3`），第 4 条起已是上一代。
                 catalog_limit: Some(3),
@@ -138,6 +144,7 @@ impl ProviderRegistry {
                 api_base: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
                 compat: ProviderCompat::glm(),
                 session_header: None,
+                optional_api_key: false,
                 catalog: CatalogSource::Seed(GLM_SEED_MODELS),
                 // 同 `glm`：编码端点与通用端点同一套模型表。
                 catalog_limit: Some(3),
@@ -148,6 +155,7 @@ impl ProviderRegistry {
                 api_base: "https://api.xiaomimimo.com/v1".into(),
                 compat: ProviderCompat::mimo(),
                 session_header: None,
+                optional_api_key: false,
                 catalog: CatalogSource::Endpoint,
                 // 过滤掉语音模型后只剩 3 条 chat 模型，故不设展示上限。
                 catalog_limit: None,
@@ -155,10 +163,22 @@ impl ProviderRegistry {
                 catalog_exclude: Some(MIMO_EXCLUDED_TOKENS),
             },
             ProviderInfo {
+                name: "strata".into(),
+                api_base: "http://127.0.0.1:8080/v1".into(),
+                compat: ProviderCompat::strata(),
+                session_header: None,
+                // 本地服务默认不校验 key（`/health` 的 `api_key: false`）⇒ `/login` 允许留空。
+                optional_api_key: true,
+                catalog: CatalogSource::Endpoint,
+                catalog_limit: None,
+                catalog_exclude: None,
+            },
+            ProviderInfo {
                 name: "custom".into(),
                 api_base: String::new(),
                 compat: ProviderCompat::standard(),
                 session_header: None,
+                optional_api_key: false,
                 catalog: CatalogSource::Endpoint,
                 catalog_limit: None,
                 catalog_exclude: None,
@@ -691,6 +711,24 @@ mod tests {
         );
         // 路由与 prompt cache 亲和都靠 `reasoning_content` 方言解析思考增量。
         assert!(reg.compat_for("opencode-go").has_reasoning_content);
+    }
+
+    /// strata 的内置元数据：本地服务，base 带 `/v1`（适配器直接拼 `/chat/completions`），无会话头。
+    #[test]
+    fn test_strata_provider_metadata() {
+        let reg = ProviderRegistry::new();
+        let provider = reg.find_provider("strata").expect("已注册");
+        assert_eq!(provider.api_base, "http://127.0.0.1:8080/v1");
+        assert_eq!(provider.session_header, None);
+        // 本地服务的目录接口能报出模型与窗口，故不需要种子兜底。
+        assert!(reg.seed_catalog("strata").is_none());
+        let compat = reg.compat_for("strata");
+        assert!(compat.has_reasoning_content);
+        assert!(compat.supports_reasoning_effort);
+        assert_eq!(
+            build_models_url(&provider.api_base),
+            "http://127.0.0.1:8080/v1/models"
+        );
     }
 
     /// 按 provider 名给出会话头（`/login` / `/model` 那条路径）。

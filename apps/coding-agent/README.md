@@ -58,7 +58,7 @@ $ ys-coding-agent --json --stats "..." 2>stats.log  # 背压统计单独进 stde
 首次启动没有凭证也能进界面，状态行会显示未配置模型。在 TUI 里：
 
 ```
-/login     选 provider（deepseek / minimax / opencode-go / glm / glm-coding / mimo 有内置端点；
+/login     选 provider（deepseek / minimax / opencode-go / glm / glm-coding / mimo / strata 有内置端点；
            custom 这类没内置 base 的会再问一句 URL）→ 填 API key
 /model     无参开浮层选模型；也可 /model <name> 直接点名
 ```
@@ -70,6 +70,11 @@ $ ys-coding-agent --json --stats "..." 2>stats.log  # 背压统计单独进 stde
 `mimo`（小米 MiMo）有模型列表接口，但那个目录把**语音模型排在最前**（`mimo-v2.5-asr` 等，
 在 chat 端点上必然报错）⇒ 本仓按能力类型过滤，目录里只剩 chat 模型
 （`mimo-v2.6-flash` / `mimo-v2.6-pro`）。详见 `docs/design-final/mimo.md`。
+
+`strata` 指向**本机的 Strata 本地模型服务**（默认 `http://127.0.0.1:8080/v1`）。那里只有你自己的
+机器和模型，故服务端默认**不校验 API key** —— `strata` 是唯一将 key 标为**可选**的 provider，
+`/login` 时 **直接回车（留空）即可**，不必填占位值。换了端口就在 `/login` 时手填完整 base。
+详见 `docs/design-final/strata.md`。
 
 凭证写入 `~/.yushan/auth.json`（Unix 上权限收紧），**之后启动自动加载**。
 `/logout` 清除。

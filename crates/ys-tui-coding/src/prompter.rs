@@ -80,8 +80,8 @@ pub fn resolve_prompt(
             let provider =
                 prompter.select("Select provider", view.provider_names(), PROMPT_PAGE_SIZE)?;
             let api_key = prompter.text("API key", Some(&provider))?;
-            if api_key.trim().is_empty() {
-                // 空 key 等同取消：绝不用空凭证去覆盖已有的 auth.json
+            if api_key.trim().is_empty() && !view.provider_accepts_empty_api_key(&provider) {
+                // 空 key 等同取消：绝不用空凭证去覆盖已有的 auth.json（key 可选的本地端点例外）
                 return Err(PromptError::Cancelled);
             }
             // 该 provider **没有内置 base**（`custom` 这类）→ 追问 URL；判据来自视图，UI 不硬编码 provider 名单。
@@ -280,7 +280,17 @@ mod tests {
         ProviderEntry {
             name: name.to_string(),
             api_base: api_base.to_string(),
+            optional_api_key: false,
         }
+    }
+
+    /// 视图里全是「key 可选」的 provider（本地服务）：`/login` 允许 key 留空。
+    fn view_with_optional_key(names: &[&str]) -> CodingView {
+        let mut v = view_with(names, &[]);
+        for p in &mut v.providers {
+            p.optional_api_key = true;
+        }
+        v
     }
 
     /// 视图里的 provider **都有内置 base** —— `/login` 不该多问 URL；模型候选一律挂在**第一个** provider 名下。
@@ -447,6 +457,34 @@ mod tests {
             Ok("sk-secret".into()),
             Ok("   ".into()),
         ]);
+        assert_eq!(
+            resolve_prompt(PromptKind::Login, &p, &view),
+            Err(PromptError::Cancelled)
+        );
+    }
+
+    /// key 可选的 provider（本地服务）留空 key 也能登录：存空串，不当作取消。
+    #[test]
+    fn test_login_blank_key_accepted_when_provider_makes_it_optional() {
+        let view = view_with_optional_key(&["strata"]);
+        let p = FakePrompter::with_answers(vec![Ok("strata".into()), Ok(String::new())]);
+
+        let outcome = resolve_prompt(PromptKind::Login, &p, &view).expect("应产出 Request");
+        assert_eq!(
+            outcome,
+            PromptOutcome::Request(Request::Login {
+                provider: "strata".into(),
+                api_key: String::new(),
+                api_base: None,
+            })
+        );
+    }
+
+    /// 反向对照：key 不可选的 provider 留空仍然是取消 —— 不得因一家放开而扩散。
+    #[test]
+    fn test_login_blank_key_still_cancelled_for_key_requiring_provider() {
+        let view = view_with(&["deepseek"], &[]);
+        let p = FakePrompter::with_answers(vec![Ok("deepseek".into()), Ok("   ".into())]);
         assert_eq!(
             resolve_prompt(PromptKind::Login, &p, &view),
             Err(PromptError::Cancelled)

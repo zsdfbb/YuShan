@@ -326,7 +326,13 @@ mod tests {
             .collect();
         assert_eq!(
             got,
-            vec!["/copy ", "/compact ", "/commit ", "/compact-notes "],
+            vec![
+                "/copy ",
+                "/context ",
+                "/compact ",
+                "/commit ",
+                "/compact-notes "
+            ],
             "内置（表序）在前，skill（升序）在后"
         );
 

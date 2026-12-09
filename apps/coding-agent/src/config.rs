@@ -188,7 +188,9 @@ pub enum ContextWindowSource {
     ProviderCatalog,
     /// ③ 内建兜底表 [`crate::provider::builtin_context_window`]（目录报不出时的第二手来源）。
     BuiltinTable,
-    /// ④ 兜底默认值（`RunLimits::default().context_window` = 1_000_000）。
+    /// ④ provider 级兜底表 [`crate::provider::provider_fallback_window`]（如本地服务的 128K）。
+    ProviderFallback,
+    /// ⑤ 兜底默认值（`RunLimits::default().context_window` = 1_000_000）。
     Default,
 }
 
@@ -199,6 +201,7 @@ impl ContextWindowSource {
             Self::UserOverride => "user override",
             Self::ProviderCatalog => "provider catalog",
             Self::BuiltinTable => "builtin table",
+            Self::ProviderFallback => "provider default",
             Self::Default => "default",
         }
     }
@@ -229,6 +232,8 @@ pub struct Config {
     user_config: UserConfig,
     /// 诊断日志文件路径，**装配期解析一次**即冻结 —— `YUSHAN_LOG_DIR` 是进程级可变状态，写入点再读 env 会落进别的回合的目录。`None` ⇒ 静默不落盘。
     log_path: Option<PathBuf>,
+    /// `config.json` 的**写入路径**覆盖（测试用）：未设时用 [`Config::default_user_config_path`]。
+    user_config_path: Option<PathBuf>,
     model_factory: Option<ModelFactory>,
     model_factory_for: Option<ModelFactoryFor>,
 }
@@ -266,6 +271,7 @@ impl Config {
             reasoning_effort,
             user_config: UserConfig::default(),
             log_path,
+            user_config_path: None,
             model_factory: None,
             model_factory_for: None,
         })
@@ -274,6 +280,12 @@ impl Config {
     /// 诊断日志文件的落点（装配期冻结，见 `log_path` 字段）。
     pub(crate) fn log_path(&self) -> Option<&Path> {
         self.log_path.as_deref()
+    }
+
+    /// 只改 `config.json` 的写入落点 —— 仅测试需要（生产固定用 `~/.yushan/config.json`）。
+    #[cfg(test)]
+    pub(crate) fn set_user_config_path(&mut self, path: PathBuf) {
+        self.user_config_path = Some(path);
     }
 
     /// 只改日志落点 —— 仅测试与恢复路径需要（生产落点由 [`Config::from_env`] 一次定死）。
@@ -306,6 +318,14 @@ impl Config {
         }
         if let Some(window) = crate::provider::builtin_context_window(model) {
             return (window, ContextWindowSource::BuiltinTable);
+        }
+        // provider 级兜底必须排在全局默认之前：本地服务的真实窗口远小于 1M，按 1M 算就不会压缩。
+        if let Some(window) = self
+            .provider
+            .as_deref()
+            .and_then(crate::provider::provider_fallback_window)
+        {
+            return (window, ContextWindowSource::ProviderFallback);
         }
         (
             ys_component::RunLimits::default().context_window,
@@ -477,6 +497,73 @@ impl Config {
     pub fn default_user_config_path() -> Option<PathBuf> {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
         Some(PathBuf::from(home).join(".yushan").join("config.json"))
+    }
+
+    /// 运行中写单个模型的窗口覆盖并落盘；`None` 删掉覆盖。返回 `true` 表示曾有一份覆盖被删。
+    ///
+    /// `config.json` 的铁律是「用户写、app 只读」，这里是**唯一写路径**，故只动 `context_window` 一个键，
+    /// 其余键由既存的原始 JSON 保原样（用 `serde_json::Value` 读-改-写，不反序列化整份 `UserConfig`，
+    /// 否则未知键与非法条目都会被丢掉）。
+    pub fn set_context_window_override(&mut self, model: &str, tokens: Option<usize>) -> bool {
+        let existed = match tokens {
+            Some(tokens) => {
+                self.user_config.windows.insert(model.to_string(), tokens);
+                true
+            }
+            None => self.user_config.windows.remove(model).is_some(),
+        };
+
+        let Some(path) = self
+            .user_config_path
+            .clone()
+            .or_else(Self::default_user_config_path)
+        else {
+            return existed;
+        };
+        // 先把盘上的原文件读成 `Value`：读不到就当空对象（首次写）。
+        let mut root: serde_json::Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if !root.is_object() {
+            root = serde_json::json!({});
+        }
+        let map = root
+            .as_object_mut()
+            .map(|top| {
+                top.entry("context_window".to_string())
+                    .or_insert_with(|| serde_json::json!({}))
+            })
+            .and_then(serde_json::Value::as_object_mut);
+        let Some(map) = map else {
+            return existed;
+        };
+        match tokens {
+            Some(tokens) => {
+                map.insert(model.to_string(), serde_json::json!(tokens));
+            }
+            None => {
+                map.remove(model);
+            }
+        }
+        if map.is_empty() {
+            if let Some(top) = root.as_object_mut() {
+                top.remove("context_window");
+            }
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&root).unwrap_or_default(),
+        ) {
+            crate::log_line(
+                self.log_path.as_deref(),
+                &format!("failed to persist context_window override: {e}"),
+            );
+        }
+        existed
     }
 
     /// skill 扫描根 `[<cwd>/.yushan/skills, <home>/.yushan/skills]`：**顺序即语义**（`roots[0]` = 项目级，同名时 project 胜），两条路径相等时只返回一条，否则每个 skill 会多一条假的遮蔽诊断。
@@ -796,6 +883,7 @@ mod tests {
             reasoning_effort: None,
             user_config: UserConfig::default(),
             log_path: None,
+            user_config_path: None,
             model_factory: None,
             model_factory_for: None,
         }
@@ -1243,7 +1331,27 @@ mod tests {
                 ys_component::RunLimits::default().context_window,
                 ContextWindowSource::Default
             ),
-            "④ 未知 model 回退默认值"
+            "⑤ 未知 model 且无 provider 兜底 ⇒ 回退默认值"
+        );
+
+        // provider 级兜底：目录与内置表都报不出时，本地服务用 128K 而非全局 1M。
+        let mut local = test_config("some-unlisted-model");
+        local.provider = Some("strata".into());
+        assert_eq!(
+            local.context_window_with_source(),
+            (131_072, ContextWindowSource::ProviderFallback),
+            "本地服务的真实窗口远小于 1M，按 1M 算就不会压缩"
+        );
+        // 未设 provider / 不识别的 provider ⇒ 仍回退全局默认。
+        local.provider = None;
+        assert_eq!(
+            local.context_window_with_source().1,
+            ContextWindowSource::Default
+        );
+        local.provider = Some("unknown-provider".into());
+        assert_eq!(
+            local.context_window_with_source().1,
+            ContextWindowSource::Default
         );
 
         // 窗口值与来源**必须出自同一次判定**：老接口拿到的值要和成对接口一致。
@@ -1255,6 +1363,65 @@ mod tests {
                 "窗口值与来源不得漂移：{model}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `/context` 的写盘：新增覆盖能读回，且**未知键与其它用户配置必须保留**（读-改-写不得整份重写）。
+    #[test]
+    fn test_set_context_window_override_persists_and_preserves_other_keys() {
+        let dir = temp_dir("ctx_override_persist");
+        let path = dir.join("config.json");
+        // 预置一个未知键 + 一条其它已知配置：写窗口时它们都不得消失。
+        std::fs::write(
+            &path,
+            r#"{"max_rounds": 7, "some_future_key": {"keep": true}, "context_window": {"other-model": 1024}}"#,
+        )
+        .unwrap();
+
+        let mut config = test_config("harness-model");
+        config.set_user_config_path(path.clone());
+        config.load_user_config(&path);
+        config.set_context_window_override("harness-model", Some(65_536));
+
+        // 读回来：新条目在，老条目也在。
+        let mut reloaded = test_config("harness-model");
+        reloaded.set_user_config_path(path.clone());
+        reloaded.load_user_config(&path);
+        assert_eq!(
+            reloaded.context_window_with_source(),
+            (65_536, ContextWindowSource::UserOverride),
+            "写盘后重启应生效"
+        );
+        assert_eq!(reloaded.context_window_for("other-model"), 1_024);
+        assert_eq!(reloaded.max_rounds(), 7, "其它用户配置不得被写丢");
+
+        // 未知键必须原样保留（用 Value 读-改-写而非整份反序列化）。
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw.get("some_future_key").and_then(|v| v.get("keep")),
+            Some(&serde_json::Value::Bool(true)),
+            "未知键不得被丢掉"
+        );
+
+        // 清除覆盖：条目消失，其它键仍在。
+        let existed = config.set_context_window_override("harness-model", None);
+        assert!(existed, "刚写过，删时必须报告曾经存在");
+        let mut cleared = test_config("harness-model");
+        cleared.set_user_config_path(path.clone());
+        cleared.load_user_config(&path);
+        assert_ne!(
+            cleared.context_window_with_source().1,
+            ContextWindowSource::UserOverride,
+            "清除后不得再命中用户覆盖"
+        );
+        assert_eq!(cleared.max_rounds(), 7, "清除窗口不得动其它键");
+
+        // 不存在的覆盖 ⇒ 返回 `false`（供 `/context default` 报「本来就没设」）。
+        let mut scorer = test_config("harness-model");
+        scorer.set_user_config_path(dir.join("scratch.json"));
+        assert!(!scorer.set_context_window_override("never-set", None));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

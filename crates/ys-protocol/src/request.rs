@@ -22,6 +22,8 @@ pub enum Request {
     SetThinking { visible: bool },
     /// 设置发送给 provider 的思考档位；`None` = 删除已持久化的设置（不用伪档位）。
     SetEffort { effort: Option<EffortLevel> },
+    /// 运行中覆盖当前模型的 context window；`None` = 删除覆盖、回到目录/兜底解析。
+    SetContextWindow { tokens: Option<usize> },
     /// 切换配色主题：载荷是 kebab-case 名，协议层不解析不校验（合法名表归 owner crate）。
     SetTheme { theme: String },
     /// 登录一个 provider 并持久化凭证；`api_base` 的 `None` 表示按 app 侧三级回退解析，UI 绝不猜 URL。

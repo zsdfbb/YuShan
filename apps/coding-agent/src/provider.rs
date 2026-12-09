@@ -535,6 +535,17 @@ fn cache_key(api_base: &str) -> &str {
     api_base.trim_end_matches('/')
 }
 
+/// provider 级窗口兜底（`provider 名 → 窗口`）：目录报不出窗口时用它；默认值 1M 对本地服务过于乐观（真实 128K）。
+const PROVIDER_FALLBACK_WINDOWS: &[(&str, usize)] = &[("strata", 131_072)];
+
+/// provider 级兜底窗口；未声明的 provider 返回 `None`（调用方回退全局默认值）。
+pub fn provider_fallback_window(provider: &str) -> Option<usize> {
+    PROVIDER_FALLBACK_WINDOWS
+        .iter()
+        .find(|(name, _)| *name == provider)
+        .map(|(_, window)| *window)
+}
+
 /// 内置的 model → context window（token）兜底表：**只收录端点的 `/v1/models` 报不出窗口的模型**，是 ③ 级（目录报的值永远比这里新）。表中值**刻意不取兜底默认值**：若表里全是它，这一级就**测不出来**。MiniMax 其余模型**刻意未收录** —— 官方「训练 1M / 推理可达 4M」两条口径差 4 倍，API 实际放行哪个无法确证，宁可不填也不编造一个可能让上下文溢出的值（用户可写 `~/.yushan/config.json` 覆盖，或让端点自己在目录里报）。
 const KNOWN_MODEL_WINDOWS: &[(&str, usize)] = &[
     ("MiniMax-M3", 1_000_000),
@@ -776,6 +787,21 @@ mod tests {
     fn test_session_id_is_process_stable() {
         assert_eq!(session_id(), session_id());
         assert!(session_id().starts_with("ys-"));
+    }
+
+    /// provider 级兜底表：只覆盖本地服务，且不得溢出到其他 provider。
+    #[test]
+    fn test_provider_fallback_window_only_for_local_service() {
+        assert_eq!(provider_fallback_window("strata"), Some(131_072));
+        // 云端 provider 的窗口由目录自报，不得在此写死一个可能过时的值。
+        for name in ["deepseek", "glm", "glm-coding", "mimo", "minimax", "custom"] {
+            assert_eq!(
+                provider_fallback_window(name),
+                None,
+                "{name} 不该有兜底窗口"
+            );
+        }
+        assert_eq!(provider_fallback_window("unknown"), None);
     }
 
     /// 兜底表只覆盖**目录报不出窗口**的模型；DeepSeek 的窗口由目录自己报，表里**不该**再有它的名字。

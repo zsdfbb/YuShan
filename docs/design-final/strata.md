@@ -45,6 +45,10 @@
 | `adapters/model-openai-compatible/src/compat.rs` | `EffortDialect::Strata`；`ProviderCompat::strata()`；`supports_effort` / `effort_for` 的 `Strata` 分支 |
 | `apps/coding-agent/src/provider.rs` | `strata` 内置项（base `http://127.0.0.1:8080/v1`，`CatalogSource::Endpoint`，无会话头，`optional_api_key: true`）；`ProviderInfo.optional_api_key` |
 | `apps/coding-agent/src/view.rs` | 内置 provider 计数 7 → 8；`strata` 有内置 base（`/login` 不多问 URL）；`ProviderEntry.optional_api_key` 透传 |
+| `apps/coding-agent/src/config.rs` | 窗口解析四→五级：新增 `ContextWindowSource::ProviderFallback`；`set_context_window_override`（唯一写 `config.json` 的路径） |
+| `apps/coding-agent/src/capabilities.rs` | `set_context_window`；登录时窗口落到全局默认才告警 |
+| `crates/ys-protocol/src/request.rs` | `Request::SetContextWindow { tokens: Option<usize> }` |
+| `crates/ys-tui-coding/src/commands.rs` | `/context` 命令、`parse_token_count`（`131072` / `128k` / `0.5m`） |
 | `crates/ys-tui-coding/src/view.rs` | `ProviderEntry.optional_api_key`；`provider_accepts_empty_api_key` |
 | `crates/ys-tui-coding/src/prompter.rs` | `/login` 的空 key 校验加上 key 可选例外 |
 
@@ -78,3 +82,20 @@
 上游两个下游门也必须能接受空串，否则登录后会静默变成「未配置」：
 `Config::is_configured()` 只判 `is_some()`（`Some("")` 算已配置），模型工厂也只做
 `as_ref()?`（不校验非空）。适配器照常发 `Authorization: Bearer `，该端点实测返回 200。
+
+**为什么需要 provider 级窗口兜底 128K**：目录能报出 `context_length` 时本来就准（实测 131072
+被读到并写进 `context_window_effective`），但**目录拉不到时**（服务未起 / 端口不对）会一路回退到
+全局默认 `RunLimits::default().context_window = 1_000_000`，再被 `context_cap_tokens` 封顶到 500K
+—— 是真实窗口的 **3.8 倍**。后果是压缩永不触发，直到请求撞上引擎上限；而该引擎对超窗是
+**静默截断**而非报错，用户看到的只是回复变差。故新增第四级 `ContextWindowSource::ProviderFallback`
+（`PROVIDER_FALLBACK_WINDOWS`），排在全局默认**之前**；它只对 `strata` 生效，不动全局 1M 语义
+（云端 1M 模型靠那一级才是对的）。
+
+**运行时改窗口**：`/context <tokens>` 写入用户级 `windows`（① 级）并落盘 `config.json`，
+`/context default` 清除。写盘用 `serde_json::Value` 读-改-写，只动 `context_window` 一个键
+—— 反序列化整份 `UserConfig` 会把用户的未知键与非法条目一并丢掉。窗口**不重建 model**：
+它是每回合开头从 `config` 读的（`app_loop` 的 `set_context_window` 是唯一消费点），
+与 `reasoning_effort` 不同（后者落在 `OpenAICompatibleConfig` 上，不重建就不发）。
+
+**登录时的诚实提示**：仅当窗口真的是**猜的**（落到⑤全局默认）才输出 warning —— 目录、内置表、
+provider 兜底都是有依据的值，对它们报警只会让人对警告脱敏。

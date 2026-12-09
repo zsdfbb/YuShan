@@ -119,6 +119,7 @@ $ ./target/release/ys-coding-agent -p "你好"
 | `/quit` | 退出 |
 | `/thinking [on\|off]` | 开关思考内容（reasoning）的显示；无参 toggle |
 | `/effort [off\|minimal\|low\|medium\|high\|xhigh\|max\|default]` | 设置思考档位；`default` 清除设置，无参显示当前档位与用法 |
+| `/context [tokens\|default]` | 设置当前模型的上下文窗口（接受 `131072` / `128k` / `0.5m`）；无参显示当前值与封顶后的有效值，`default` 清除覆盖 |
 | `/theme [name]` | 切换配色；无参开浮层（带实时预览）。可选：`ayu-mirage`(默认) / `gruvbox-dark` / `nord` / `everforest-dark` / `solarized-dark` |
 | `/model [model_name]` | 切换模型；无参开浮层 |
 | `/login` | 选 provider → 填 key →（无内置 base 时）填 API base，保存凭证 |
@@ -254,12 +255,29 @@ $ ys-coding-agent worktree remove feat-a          # 删树（分支保留）
 
 skill **没有任何环境变量**：扫描根固定为 `<cwd>/.yushan/skills` + `~/.yushan/skills`。
 
+## 上下文窗口从哪来
+
+窗口决定压缩何时触发，算错了只会静默变差（不会报错），故解析顺序固定为五级，前者压过后者：
+
+| 级 | 来源 | 怎么用 |
+|---|---|---|
+| ① | 用户覆盖 | `/context <tokens>` 运行中设；或手写 `~/.yushan/config.json` 的 `context_window` |
+| ② | provider 目录 | `/v1/models` 里厂商自己报的 `context_window` / `context_length` |
+| ③ | 内置模型表 | 少数目录报不出窗口的模型（如部分 MiniMax） |
+| ④ | provider 兜底 | 本地服务按 128K（`strata`），而非全局默认 1M |
+| ⑤ | 全局默认 | 1,000,000 |
+
+另有 `context_cap_tokens`（默认 500,000）只封顶**有效值**，不影响声明值；
+两者不等时 `/context` 与 `/status` 显示 `200k / 1M (capped)`。
+
+没拿到窗口就登录时，`/login` 会明说它在猜（`assume 1000000`）并提示用 `/context` 改。
+
 ## 文件与目录
 
 ```
 ~/.yushan/
 ├── auth.json         provider 凭证（/login 写，/logout 清；Unix 权限收紧）
-├── config.json       用户覆盖：context_window、压缩比例等
+├── config.json       用户覆盖：context_window、压缩比例等（`/context` 也会写这里）
 ├── sessions/         会话 *.jsonl（会话 id = 文件名 stem，--resume 用它）
 ├── logs/             debug-<pid>-<ts>.jsonl（默认保留 7 天，启动期清理超龄）
 ├── skills/           用户级 skill

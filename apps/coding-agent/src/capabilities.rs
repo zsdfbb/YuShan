@@ -119,6 +119,15 @@ pub fn login(
     }
 
     out.push(format!("✓ Logged in to {provider_name} ({model_name})."));
+
+    // 只剩全局默认值时窗口是猜的：压缩会按错误大小触发，静默出错 ⇒ 必须在登录时告知。
+    let (declared, source) = config.context_window_with_source();
+    if source == crate::config::ContextWindowSource::Default {
+        out.push(format!(
+            "Warning: no context window known for {model_name} — assuming {declared}. \
+             Set the real one with `/context <tokens>`."
+        ));
+    }
     out
 }
 
@@ -208,6 +217,47 @@ pub fn set_model(
     }
 
     // 窗口值与**来源**同源报出；声明值（未封顶）与 effective 不等时并列并标 `(capped)` —— 只报一个都会误导。
+    let (declared, source) = config.context_window_with_source();
+    let effective = config.effective_context_window();
+    if effective != declared {
+        out.push(format!(
+            "Context window: {effective} / {declared} (capped) (source: {source})"
+        ));
+    } else {
+        out.push(format!("Context window: {declared} (source: {source})"));
+    }
+
+    out
+}
+
+/// `/context <tokens>`：运行中覆盖当前模型的窗口；`None` = 删掉覆盖、回到目录/兜底解析。写进用户级 `windows`（四级里的①级）并落盘 `config.json`，重启后仍生效。
+///
+/// **不重建 model**：窗口是每回合开头从 `config` 读的（`app_loop` 的 `set_context_window` 是唯一消费点），
+/// 与 `reasoning_effort` 不同 —— 后者落在 `OpenAICompatibleConfig` 上，不重建就不发。
+/// 注：`config.json` 本仓约定「用户写、app 只读」，这里是唯一的写路径，故只改 `windows` 一个键并整份重写。
+pub fn set_context_window(config: &mut Config, model: &str, tokens: Option<usize>) -> Vec<String> {
+    if model.is_empty() {
+        return vec!["No model selected; set one with /login or /model first.".to_string()];
+    }
+    let mut out = Vec::new();
+
+    match tokens {
+        Some(tokens) => {
+            config.set_context_window_override(model, Some(tokens));
+            out.push(format!(
+                "Context window for {model} set to {tokens} tokens."
+            ));
+        }
+        None => {
+            if config.set_context_window_override(model, None) {
+                out.push(format!("Context window override removed for {model}."));
+            } else {
+                out.push(format!("No override was set for {model}."));
+            }
+        }
+    }
+
+    // 写入后必须重新报出**生效值**：声明值可能被 `context_cap_tokens` 封顶，只报声明值会误导。
     let (declared, source) = config.context_window_with_source();
     let effective = config.effective_context_window();
     if effective != declared {

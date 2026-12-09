@@ -30,11 +30,14 @@ const EFFORT_USAGE: &str = "用法：/effort [off|minimal|low|medium|high|xhigh|
 /// `/effort` 的「清除设置」令牌 —— 对应 `Option<EffortLevel>` 的 `None`。
 const EFFORT_DEFAULT_TOKEN: &str = "default";
 
+/// `/context` 的用法与非法输入提示。
+const CONTEXT_USAGE: &str = "用法：/context <tokens> | 128k | default";
+
 /// `!` 直执行命令的用法串 —— `!` 后为空时的本地提示。
 pub const SHELL_USAGE: &str = "用法：!<shell 命令>（例如 !git status）；直接在本机执行，不经过模型";
 
 /// 内置命令表（顺序即显示顺序）；补全浮层、`/help` 与 [`parse`] **同源**，故「看得到却不认识」结构上不可能。
-static COMMANDS: [CommandSpec; 20] = [
+static COMMANDS: [CommandSpec; 21] = [
     CommandSpec {
         name: "help",
         description: "显示可用命令",
@@ -79,6 +82,11 @@ static COMMANDS: [CommandSpec; 20] = [
         name: "effort",
         description: "设置模型思考档位",
         arg_hint: Some("[off|minimal|low|medium|high|xhigh|max|default]"),
+    },
+    CommandSpec {
+        name: "context",
+        description: "设置模型的上下文窗口大小",
+        arg_hint: Some("[tokens|default]"),
     },
     CommandSpec {
         name: "theme",
@@ -179,6 +187,8 @@ pub enum LocalAction {
     Panel(Option<bool>),
     /// 无参 `/effort`：显示当前档位与用法（**不发请求**；真值在 `CodingView.effort`）。
     Effort,
+    /// 无参 `/context`：显示当前窗口、封顶后有效值与来源（**不发请求**；真值在视图快照）。
+    ContextWindow,
     /// 无参 `/goal`：打印当前目标与进度（**不发请求**；真值在 `CodingView.goal`）。
     GoalStatus,
     /// `/theme <name>`：**已解析**的主题；携带 [`ThemeKind`] 而不是 `String`，非法输入已在解析时落成 [`Self::Hint`]（无参走浮层）。
@@ -276,6 +286,24 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
                             effort: Some(level),
                         }),
                         Err(_) => Action::Local(LocalAction::Hint(EFFORT_USAGE.to_string())),
+                    }
+                }
+            }
+        }
+        // 无参 → 本地显示当前窗口；有参 → 直发 `SetContextWindow`，`default` 是**清除**令牌（发 `None`）。
+        "context" => {
+            if args.is_empty() {
+                Action::Local(LocalAction::ContextWindow)
+            } else {
+                let value = arg();
+                if value.eq_ignore_ascii_case(EFFORT_DEFAULT_TOKEN) {
+                    Action::Request(Request::SetContextWindow { tokens: None })
+                } else {
+                    match parse_token_count(&value) {
+                        Some(tokens) => Action::Request(Request::SetContextWindow {
+                            tokens: Some(tokens),
+                        }),
+                        None => Action::Local(LocalAction::Hint(CONTEXT_USAGE.to_string())),
                     }
                 }
             }
@@ -767,6 +795,30 @@ pub fn spec_line(spec: &CommandSpec) -> String {
     line
 }
 
+/// 解析 `/context` 的窗口大小：接受 `131072` / `128k` / `0.5m`（大小写不敏感），非正数与畸形一律 `None`。
+fn parse_token_count(raw: &str) -> Option<usize> {
+    let text = raw.trim().to_ascii_lowercase();
+    let (digits, scale) = match text.strip_suffix('k') {
+        Some(rest) => (rest, 1_000usize),
+        None => match text.strip_suffix('m') {
+            Some(rest) => (rest, 1_000_000usize),
+            None => (text.as_str(), 1usize),
+        },
+    };
+    // 小数只允许一位（`0.5m`）；更细的精度超出 k/m 档位能表达的范围，不猜。
+    let value = match digits.split_once('.') {
+        Some((int_part, frac_part)) if frac_part.len() == 1 => {
+            let int: usize = int_part.parse().ok()?;
+            let frac: usize = frac_part.parse().ok()?;
+            (int * 10 + frac, scale / 10)
+        }
+        Some(_) => return None,
+        None => (digits.parse::<usize>().ok()?, scale),
+    };
+    let tokens = value.0.checked_mul(value.1)?;
+    (tokens > 0).then_some(tokens)
+}
+
 /// context window 的缩写：`200k` / `1M` / `262k`；整千/整百万不带小数，**向下取整不越级**（`999_999` 不会进位成 `1000k`）。
 fn format_context_window(n: usize) -> String {
     if n >= 1_000_000 {
@@ -949,6 +1001,21 @@ pub fn apply_local(app: &mut App, action: LocalAction) {
                 .map(|level| level.to_string())
                 .unwrap_or_else(|| EFFORT_DEFAULT_TOKEN.to_string())
         ),
+        // **只读视图**：窗口的真值在 app 侧（`/context` 发请求后由下一份快照推回来）。
+        LocalAction::ContextWindow => match app.view.context_window {
+            None => format!("context: -（{CONTEXT_USAGE}）"),
+            Some(effective) => match app.view.context_window_declared {
+                Some(declared) if declared != effective => format!(
+                    "context: {} / {} (capped)（{CONTEXT_USAGE}）",
+                    format_context_window(effective),
+                    format_context_window(declared)
+                ),
+                _ => format!(
+                    "context: {}（{CONTEXT_USAGE}）",
+                    format_context_window(effective)
+                ),
+            },
+        },
         // **只读视图**：目标的真值在 app 侧（`/goal <目标>` 发请求后由下一份快照推回来）。
         LocalAction::GoalStatus => goal_status_text(&app.view),
         // 主题**只有一份真值**（`App.theme`，纯 UI 状态）：本地改完即最终值，落盘由 `events.rs` 单向同步。
@@ -1139,12 +1206,12 @@ mod tests {
         assert!(has(|r| matches!(r, Request::Export { .. })), "缺 Export");
     }
 
-    /// `all_commands()` 恰好 20 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
+    /// `all_commands()` 恰好 21 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
     #[test]
-    fn all_commands_len_is_20() {
+    fn all_commands_len_is_21() {
         assert_eq!(
             all_commands().len(),
-            20,
+            21,
             "命令表增删必须同步本断言与 `&[CommandSpec; N]` 的 N"
         );
     }
@@ -1333,6 +1400,58 @@ mod tests {
             Action::Local(LocalAction::Hint(t)) => assert!(t.contains("on|off"), "{t}"),
             other => panic!("非法参数应本地提示，得到 {other:?}"),
         }
+    }
+
+    /// `/context` 的四种形态：无参本地显示、纯数字/带单位直发、`default` 清除、非法值本地提示。
+    #[test]
+    fn test_context_parse_forms() {
+        assert_eq!(parse("/context"), Action::Local(LocalAction::ContextWindow));
+        assert_eq!(
+            parse("/context 131072"),
+            Action::Request(Request::SetContextWindow {
+                tokens: Some(131_072)
+            })
+        );
+        assert_eq!(
+            parse("/context 128k"),
+            Action::Request(Request::SetContextWindow {
+                tokens: Some(128_000)
+            })
+        );
+        assert_eq!(
+            parse("/context DEFAULT"),
+            Action::Request(Request::SetContextWindow { tokens: None }),
+            "default 是清除令牌，不是模型名"
+        );
+        for bad in [
+            "/context 0",
+            "/context -1",
+            "/context abc",
+            "/context 1.25m",
+        ] {
+            match parse(bad) {
+                Action::Local(LocalAction::Hint(t)) => assert!(t.contains("tokens"), "{t}"),
+                other => panic!("{bad} 应本地提示，得到 {other:?}"),
+            }
+        }
+    }
+
+    /// 单位解析：k/m 大小写不敏感、一位小数、拒绝非正数与溢出。
+    #[test]
+    fn test_parse_token_count_units() {
+        assert_eq!(parse_token_count("131072"), Some(131_072));
+        assert_eq!(parse_token_count(" 128K "), Some(128_000));
+        assert_eq!(parse_token_count("0.5m"), Some(500_000));
+        assert_eq!(parse_token_count("1M"), Some(1_000_000));
+        // 非正数会让压缩退化，与 config.json 的校验同规。
+        assert_eq!(parse_token_count("0"), None);
+        assert_eq!(parse_token_count("0k"), None);
+        assert_eq!(parse_token_count("0.0m"), None);
+        // 两位小数不猜（k/m 档位表达不了 1000 以下的步长）。
+        assert_eq!(parse_token_count("1.25m"), None);
+        assert_eq!(parse_token_count("k"), None);
+        assert_eq!(parse_token_count(""), None);
+        assert_eq!(parse_token_count("-5k"), None);
     }
 
     /// `/effort` 的四种形态：无参本地显示、合法档位直发、`default` 清除、非法值本地提示。
@@ -1613,8 +1732,8 @@ mod tests {
             names,
             vec![
                 "help", "keybind", "status", "skills", "copy", "quit", "thinking", "panel",
-                "effort", "theme", "model", "login", "logout", "new", "clear", "resume", "compact",
-                "loop", "goal", "export",
+                "effort", "context", "theme", "model", "login", "logout", "new", "clear", "resume",
+                "compact", "loop", "goal", "export",
             ],
             "命令表与设计 §6 逐条对应（顺序即显示顺序）"
         );

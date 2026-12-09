@@ -940,6 +940,19 @@ pub async fn run(
                 record_model_change(&mut debug, &debug_session_id, &before, &config, "effort");
             }
 
+            Request::SetContextWindow { tokens } => {
+                let before = model_snapshot(&config);
+                let model = config.model.clone();
+                lines = capabilities::set_context_window(&mut config, &model, tokens);
+                record_model_change(
+                    &mut debug,
+                    &debug_session_id,
+                    &before,
+                    &config,
+                    "context_window",
+                );
+            }
+
             Request::SetModel { model, provider } => {
                 let before = model_snapshot(&config);
                 lines = capabilities::set_model(

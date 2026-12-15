@@ -655,6 +655,25 @@ impl OpenAICompatibleModel {
             };
         }
 
+        // 200 但 Content-Type 不是 SSE（网关登录页 / JSON 错误体）⇒ 确定性失败，必须报错而非落成空回答。
+        if let Some(content_type) = non_sse_content_type(&response) {
+            let status = response.status();
+            let idle = Duration::from_secs(self.timeouts.idle_secs);
+            let body = read_bounded_body(response, NON_SSE_BODY_LIMIT, idle).await;
+            let summary = summary_for_error(&body);
+            return AttemptCall {
+                result: Err(AttemptError::Fatal {
+                    error: ModelError::Provider(format!(
+                        "non-SSE response body (HTTP {}, Content-Type: {content_type}): \
+                         unexpected gateway page instead of an SSE stream; body starts with: {summary}",
+                        status.as_u16()
+                    )),
+                    reason_class: ModelAttemptReason::Fatal,
+                }),
+                meta,
+            };
+        }
+
         // 流式解析：每个 delta 立刻推给 sink（不缓冲）；每次 `stream.next()` 都由流空闲超时包住，否则黑洞端点会让 complete 永久挂起。
         let idle = Duration::from_secs(self.timeouts.idle_secs);
         // `accumulator` 声明在 `select!` 之外 ⇒ 中止时仍能取到已收到的部分文本。
@@ -749,6 +768,66 @@ fn bare_message(error: &ModelError) -> String {
         ModelError::Provider(message) | ModelError::StreamInterrupted(message) => message.clone(),
         other => other.to_string(),
     }
+}
+
+/// 非 SSE 响应体最多读取的字节数（只是给错误消息取样，不能把整页网关 HTML 读进内存）。
+const NON_SSE_BODY_LIMIT: usize = 8 * 1024;
+
+/// 错误消息里摘要截断的字符数上限。
+const NON_SSE_SUMMARY_CHARS: usize = 200;
+
+/// `Content-Type` 存在且 essence（`;` 前、trim、小写）不是 `text/event-stream` 时返回原值；缺失头视为不确定、不判错。
+fn non_sse_content_type(response: &reqwest::Response) -> Option<String> {
+    let raw = response.headers().get(reqwest::header::CONTENT_TYPE)?;
+    let raw = String::from_utf8_lossy(raw.as_bytes()).to_string();
+    let essence = raw
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    (essence != "text/event-stream").then_some(raw)
+}
+
+/// 按上限读取响应体（读到上限即停），并用流空闲超时兜底，免得卡住不发的网关把错误路径永久挂起。
+async fn read_bounded_body(response: reqwest::Response, limit: usize, idle: Duration) -> String {
+    use futures::StreamExt;
+    let collect = async move {
+        let mut body: Vec<u8> = Vec::new();
+        let mut stream = response.bytes_stream();
+        while body.len() < limit {
+            match stream.next().await {
+                Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        body
+    };
+    let body = tokio::time::timeout(idle, collect)
+        .await
+        .unwrap_or_default();
+    let body = &body[..body.len().min(limit)];
+    String::from_utf8_lossy(body).to_string()
+}
+
+/// 错误消息用的 body 摘要：空 / 读超时（此时 `read_bounded_body` 返回空串）给出占位，免得消息以 `body starts with: ` 结尾像被截断。
+fn summary_for_error(body: &str) -> String {
+    let summary = body_summary(body, NON_SSE_SUMMARY_CHARS);
+    if summary.is_empty() {
+        "(empty body)".to_string()
+    } else {
+        summary
+    }
+}
+
+/// 压成一行并截断（换行去掉了才不会把错误消息和日志切碎）。
+fn body_summary(text: &str, max_chars: usize) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max_chars {
+        return one_line;
+    }
+    let head: String = one_line.chars().take(max_chars).collect();
+    format!("{head}…")
 }
 
 /// 传输层错误（连接 / DNS / TLS / 超时）一律可重试。
@@ -2629,6 +2708,42 @@ mod tests {
 
     // ---- 回退分支的请求体 ----
 
+    /// 读掉一个请求（头 + `Content-Length` 体），返回整份字节与头结束位置的下标。
+    fn read_request(stream: &mut std::net::TcpStream) -> (Vec<u8>, usize) {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break 0,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+        let len = headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + len {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        (buf, header_end)
+    }
+
     /// 本地回环 mock：先读完请求（头 + `Content-Length` 体）并按字节记下请求体，再依次回预设响应（断言是逐字节相等）。
     fn spawn_loopback(replies: Vec<Vec<u8>>) -> (String, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock");
@@ -2640,40 +2755,7 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let header_end = loop {
-                    use std::io::Read;
-                    match stream.read(&mut tmp) {
-                        Ok(0) | Err(_) => break 0,
-                        Ok(n) => {
-                            buf.extend_from_slice(&tmp[..n]);
-                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                break pos + 4;
-                            }
-                        }
-                    }
-                };
-                let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
-                let len = headers
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.trim()
-                            .eq("content-length")
-                            .then(|| v.trim().parse::<usize>().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                {
-                    use std::io::Read;
-                    while buf.len() < header_end + len {
-                        match stream.read(&mut tmp) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                        }
-                    }
-                }
+                let (buf, header_end) = read_request(&mut stream);
                 seen_thread.lock().unwrap().push(buf[header_end..].to_vec());
                 use std::io::Write;
                 let _ = stream.write_all(&reply);
@@ -2681,6 +2763,372 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}/v1"), seen)
+    }
+
+    /// 回环 mock：写完 `reply` 后**保持连接沉默**（不关不发），验证有界读取与超时兜底不会挂死。
+    fn spawn_loopback_then_silence(reply: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_request(&mut stream);
+            use std::io::Write;
+            let _ = stream.write_all(&reply);
+            let _ = stream.flush();
+            // 沉默大于任何一例的 idle 超时，免得连接意外关闭把「超时」变成 EOF。
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            drop(stream);
+        });
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    /// 200 + 网关登录页（`text/html`）：必须报 `Provider` 错，不得静默溶成空回答。
+    #[tokio::test]
+    async fn non_sse_html_gateway_page_errors() {
+        let page = "<html><body><h1>login</h1>please sign in</body></html>";
+        let (api_base, seen) =
+            spawn_loopback(vec![raw_response("200 OK", Some("text/html"), page)]);
+        let model = loopback_model(api_base, 0);
+        let mut sink = RecordingModelSink::default();
+
+        let error = model
+            .complete(ModelRequest::default(), &mut sink)
+            .await
+            .expect_err("非 SSE 响应体必须报错");
+
+        let ModelError::Provider(message) = &error else {
+            panic!("必须是 Provider 变体，实际是 {error}");
+        };
+        assert!(message.contains("non-SSE"), "必须明示非 SSE：{message}");
+        assert!(
+            message.contains("text/html"),
+            "必须带实际 Content-Type：{message}"
+        );
+        assert!(message.contains("200"), "必须带 HTTP 状态：{message}");
+        assert!(
+            message.contains("login"),
+            "必须带 body 摘要关键词：{message}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// 200 + `application/json` 错误体：同样报错（以前会被当成零 delta 空回答）。
+    #[tokio::test]
+    async fn non_sse_json_error_body_errors() {
+        let body = "{\"error\":{\"message\":\"quota or auth problem\"}}";
+        let (api_base, _seen) = spawn_loopback(vec![http_response("200 OK", body)]);
+        let model = loopback_model(api_base, 0);
+        let mut sink = RecordingModelSink::default();
+
+        let error = model
+            .complete(ModelRequest::default(), &mut sink)
+            .await
+            .expect_err("200 + JSON 错误体必须报错");
+
+        let ModelError::Provider(message) = &error else {
+            panic!("必须是 Provider 变体，实际是 {error}");
+        };
+        assert!(
+            message.contains("application/json"),
+            "必须带实际 Content-Type：{message}"
+        );
+        assert!(message.contains("error"), "必须带 body 摘要：{message}");
+    }
+
+    /// 非 SSE 是确定性失败 ⇒ `Fatal`，`max_attempts=3` 也只能发一次请求（不耗重试预算）。
+    #[tokio::test]
+    async fn non_sse_response_is_fatal_and_not_retried() {
+        let (api_base, seen) = spawn_loopback(vec![
+            raw_response("200 OK", Some("text/html"), "<html>login</html>"),
+            sse_response(super::tests::full_sse_bytes().as_slice()),
+            sse_response(super::tests::full_sse_bytes().as_slice()),
+            sse_response(super::tests::full_sse_bytes().as_slice()),
+        ]);
+        let model = loopback_model(api_base, 3);
+        let mut sink = RecordingModelSink::default();
+
+        model
+            .complete(ModelRequest::default(), &mut sink)
+            .await
+            .expect_err("非 SSE 必须失败");
+
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "Fatal 不重试：重试的话第二次会命中后面的 SSE 响应并变绿"
+        );
+    }
+
+    /// `text/event-stream; charset=utf-8` 带参数必须放行（essence 比较，不做全串等值）。
+    #[tokio::test]
+    async fn sse_with_charset_parameter_is_accepted() {
+        let sse = super::tests::full_sse_bytes();
+        let (api_base, _seen) = spawn_loopback(vec![raw_response(
+            "200 OK",
+            Some("text/event-stream; charset=utf-8"),
+            &String::from_utf8_lossy(&sse),
+        )]);
+        let model = loopback_model(api_base, 0);
+        let mut sink = RecordingModelSink::default();
+
+        model
+            .complete(ModelRequest::default(), &mut sink)
+            .await
+            .expect("带 charset 参数的 SSE 必须成功");
+
+        assert_eq!(text_deltas(&sink), "hi");
+    }
+
+    /// 缺失 `Content-Type` 头视为不确定、不判错（有些兼容端点不发这个头）。
+    #[tokio::test]
+    async fn missing_content_type_is_not_rejected() {
+        let (api_base, _seen) = spawn_loopback(vec![raw_response(
+            "200 OK",
+            None,
+            &String::from_utf8_lossy(&super::tests::full_sse_bytes()),
+        )]);
+        let model = loopback_model(api_base, 0);
+        let mut sink = RecordingModelSink::default();
+
+        model
+            .complete(ModelRequest::default(), &mut sink)
+            .await
+            .expect("缺 Content-Type 不得误伤");
+
+        assert_eq!(text_deltas(&sink), "hi");
+    }
+
+    /// `body_summary` 去空白：换行与连续空白折叠成单个空格。
+    #[test]
+    fn body_summary_collapses_whitespace_to_one_line() {
+        let summary = body_summary(
+            "<html>\n  <body>\t\t<h1>login</h1>\r\n\n</body>\n</html>",
+            200,
+        );
+        assert_eq!(summary, "<html> <body> <h1>login</h1> </body> </html>");
+        assert!(!summary.contains('\n'), "不得含换行：{summary}");
+    }
+
+    /// `body_summary` 截断：超长（含中文多字节）时只保留 `max_chars` 个**字符**再缀 `…`。
+    #[test]
+    fn body_summary_truncates_by_chars_not_bytes() {
+        let text = "中".repeat(250);
+        let summary = body_summary(&text, NON_SSE_SUMMARY_CHARS);
+        assert_eq!(
+            summary.chars().count(),
+            NON_SSE_SUMMARY_CHARS + 1,
+            "截断到 max_chars 个字符 + 尾 `…`：{summary}"
+        );
+        assert!(summary.ends_with('…'), "被截断时必须缀省略号：{summary}");
+        assert_eq!(
+            summary
+                .chars()
+                .take(NON_SSE_SUMMARY_CHARS)
+                .collect::<String>(),
+            "中".repeat(NON_SSE_SUMMARY_CHARS),
+            "必须保留前 max_chars 个字符"
+        );
+    }
+
+    /// `body_summary` 不过限：≤ `max_chars` 时只折叠空白、不截断也不缀 `…`。
+    #[test]
+    fn body_summary_keeps_short_text_untruncated() {
+        let summary = body_summary("{\n  \"error\": \"quota\"\n}", 200);
+        assert_eq!(summary, "{ \"error\": \"quota\" }");
+        assert!(!summary.ends_with('…'), "未超限不得缀省略号：{summary}");
+    }
+
+    /// 300+ 字符的网关 HTML：错误消息只带截断后的摘要，且读取不会卡（8 KiB 上限 + 超时兜底）。
+    #[tokio::test]
+    async fn non_sse_oversized_body_summary_is_bounded_and_does_not_hang() {
+        let mut page = String::from("<html><body><h1>gateway login</h1>");
+        for i in 0..40 {
+            page.push_str(&format!("<p>row {i} please sign in to continue</p>"));
+        }
+        page.push_str("<script>");
+        page.push_str(&"x".repeat(12 * 1024));
+        page.push_str("</script></body></html>");
+        assert!(page.len() > NON_SSE_BODY_LIMIT, "夹具必须超过 8 KiB 上限");
+
+        let (api_base, _seen) =
+            spawn_loopback(vec![raw_response("200 OK", Some("text/html"), &page)]);
+        let model = loopback_model(api_base, 0);
+        let mut sink = RecordingModelSink::default();
+
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            model.complete(ModelRequest::default(), &mut sink),
+        )
+        .await
+        .expect("有界读取不得挂死")
+        .expect_err("非 SSE 响应体必须报错");
+
+        let ModelError::Provider(message) = &error else {
+            panic!("必须是 Provider 变体，实际是 {error}");
+        };
+        let summary = message
+            .split("body starts with: ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("消息必须带 body 摘要：{message}"));
+        assert!(
+            summary.chars().count() <= NON_SSE_SUMMARY_CHARS + 1,
+            "摘要必须被截到 ≤{} 字符，不得把整页塞进错误文案：{}",
+            NON_SSE_SUMMARY_CHARS + 1,
+            summary.chars().count()
+        );
+        assert!(
+            summary.ends_with('…'),
+            "超长 body 的摘要必须带省略号：{summary}"
+        );
+        assert!(
+            message.chars().count() < 500,
+            "整个错误消息必须长度有界：{} 字符",
+            message.chars().count()
+        );
+    }
+
+    /// `read_bounded_body` 达到上限即停：不得等 EOF 也不得等空闲超时（否则网关页会把错误路径拖到超时）。
+    #[tokio::test]
+    async fn read_bounded_body_stops_at_limit_without_waiting_for_eof() {
+        let mut reply = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n"
+            .to_vec();
+        reply.extend_from_slice(&[b'x'; 200]);
+        let url = spawn_loopback_then_silence(reply);
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{url}/anything"))
+            .send()
+            .await
+            .expect("回环请求应拿到响应头");
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read_bounded_body(response, 16, std::time::Duration::from_secs(5)),
+        )
+        .await
+        .expect("达到 limit 即返回，不得等到空闲超时或 EOF");
+
+        assert_eq!(body, "x".repeat(16), "超限部分必须裁掉：{body}");
+    }
+
+    /// 发完头后不吐 body 也不关连接：必须在流空闲超时内返回错误，不得永久挂起。
+    #[tokio::test]
+    async fn non_sse_body_that_never_arrives_times_out() {
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n<div>partial".to_vec();
+        let api_base = spawn_loopback_then_silence(reply);
+        let model = loopback_model_with_idle(api_base, 0, 1);
+        let mut sink = RecordingModelSink::default();
+
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            model.complete(ModelRequest::default(), &mut sink),
+        )
+        .await
+        .expect("流空闲超时必须在外部守卫内生效")
+        .expect_err("非 SSE 响应体必须报错");
+
+        let ModelError::Provider(message) = &error else {
+            panic!("必须是 Provider 变体，实际是 {error}");
+        };
+        assert!(message.contains("non-SSE"), "必须明示非 SSE：{message}");
+        assert!(
+            message.contains("text/html"),
+            "必须带实际 Content-Type：{message}"
+        );
+        assert!(
+            !message.ends_with("body starts with: "),
+            "空摘要必须以占位收尾，不得留个悬空的 `body starts with: `：{message}"
+        );
+    }
+
+    /// 大写 `Content-Type` 必须放行（essence 比较前先小写化）。
+    #[tokio::test]
+    async fn uppercase_sse_content_type_is_accepted() {
+        let sse = super::tests::full_sse_bytes();
+        let (api_base, _seen) = spawn_loopback(vec![raw_response(
+            "200 OK",
+            Some("TEXT/EVENT-STREAM"),
+            &String::from_utf8_lossy(&sse),
+        )]);
+        let model = loopback_model(api_base, 0);
+        let mut sink = RecordingModelSink::default();
+
+        model
+            .complete(ModelRequest::default(), &mut sink)
+            .await
+            .expect("大写 SSE Content-Type 必须成功");
+
+        assert_eq!(text_deltas(&sink), "hi");
+    }
+
+    /// `;` 前带空格（`text/event-stream ; charset=utf-8`）必须放行（essence 要 trim）。
+    #[tokio::test]
+    async fn sse_content_type_with_space_before_parameter_is_accepted() {
+        let sse = super::tests::full_sse_bytes();
+        let (api_base, _seen) = spawn_loopback(vec![raw_response(
+            "200 OK",
+            Some("text/event-stream ; charset=utf-8"),
+            &String::from_utf8_lossy(&sse),
+        )]);
+        let model = loopback_model(api_base, 0);
+        let mut sink = RecordingModelSink::default();
+
+        model
+            .complete(ModelRequest::default(), &mut sink)
+            .await
+            .expect("`;` 前有空格也必须放行");
+
+        assert_eq!(text_deltas(&sink), "hi");
+    }
+
+    /// essence 精确比较：`application/x-text/event-stream` 不得被误放行（`contains` 会）。
+    #[tokio::test]
+    async fn non_sse_content_type_containing_marker_is_rejected() {
+        let (api_base, _seen) = spawn_loopback(vec![raw_response(
+            "200 OK",
+            Some("application/x-text/event-stream"),
+            "<html>login</html>",
+        )]);
+        let model = loopback_model(api_base, 0);
+        let mut sink = RecordingModelSink::default();
+
+        let error = model
+            .complete(ModelRequest::default(), &mut sink)
+            .await
+            .expect_err("非 text/event-stream essence 必须报错");
+
+        let ModelError::Provider(message) = &error else {
+            panic!("必须是 Provider 变体，实际是 {error}");
+        };
+        assert!(
+            message.contains("application/x-text/event-stream"),
+            "必须带实际 Content-Type：{message}"
+        );
+    }
+
+    /// 空 body 的错误消息用占位而非空串（否则文案以 `body starts with: ` 结尾像被截断）。
+    #[test]
+    fn empty_body_summary_uses_placeholder() {
+        assert_eq!(summary_for_error(""), "(empty body)");
+        assert_eq!(summary_for_error("  \n\t "), "(empty body)");
+        assert_eq!(summary_for_error("login page"), "login page");
+    }
+
+    /// 拼一个回环响应，`content_type` 为 `None` 时故意不发该头。
+    fn raw_response(status: &str, content_type: Option<&str>, body: &str) -> Vec<u8> {
+        let header = match content_type {
+            Some(value) => format!("Content-Type: {value}\r\n"),
+            None => String::new(),
+        };
+        format!(
+            "HTTP/1.1 {status}\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
     }
 
     fn http_response(status: &str, body: &str) -> Vec<u8> {
@@ -2721,6 +3169,18 @@ data: [DONE]\n\n"
             max_attempts,
             base_delay_ms: 1,
             max_delay_ms: 10,
+        })
+    }
+
+    /// 同 [`loopback_model`]，但把流空闲超时压到 `idle_secs`（非 SSE 读取路径的超时兜底要靠它，默认 120s 太慢）。
+    fn loopback_model_with_idle(
+        api_base: String,
+        max_attempts: u32,
+        idle_secs: u64,
+    ) -> OpenAICompatibleModel {
+        loopback_model(api_base, max_attempts).with_timeouts(TimeoutConfig {
+            connect_secs: 5,
+            idle_secs,
         })
     }
 

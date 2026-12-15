@@ -14,7 +14,6 @@
 
 ## 待办
 
-- **网关 200 + 非 SSE 错误体被当成正常空回答** —— 背景：网关返回登录页 / 502 页时 HTTP 200 但正文不是 SSE，现在只判 `status.is_success()` 不看 `Content-Type`，最终落成 `StopReason::NoOutput`（可见但不是故障判定）；要做：在 `adapters/model-openai-compatible/src/lib.rs:651` 后校验响应类型，非 SSE 时按故障报错而非空输出（`crates/ys-loop/src/basic.rs:921`）。
 - **`Explore` 子 agent 的轮数软提醒永不触发** —— 背景：`Explore` 硬上限 16 轮，`child_limits_for` 只压 `max_rounds`，`soft_round_advice_at` 仍继承父级默认 60（`apps/coding-agent/src/subagent.rs:1126`、`crates/ys-component/src/limits.rs:14`）；要做：为 `Explore` 定一个小于 16 的软提醒阈值（待定，如 10）。
 - **子 agent 结果表进程级、跨会话串台** —— 背景：`PendingResults` 不分会话，别的会话遗留的未投递结果会投给当前会话（`apps/coding-agent/src/subagent.rs:198`、`:275`）；要做：按会话隔离投递，或未投递结果退回上游并永不过期。
 - **`BoundarySource::has_pending_steer()` 无生产消费者** —— 背景：探针自标「供将来的长工具使用」（`crates/ys-protocol/src/boundary.rs:333`），唯一消费者是 `adapters/tools-basic/src/bash.rs:1504` 的测试；要做：确认无外部实现方后删除，或接上真实的长工具消费者。

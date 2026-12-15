@@ -5,6 +5,8 @@
 > （`StopReason::NoOutput`），并声明了**顺序依赖**：传输层空（本文管辖，应为 `Err`）在该上游落地前
 > 也会先显示为 `NoOutput`，待本文落地后由其接管成 `RunFailed`。
 
+> **2026-12-15 更新**：缺口 2（200 + 非 SSE 响应体）已落地 —— 适配器在 200 分支校验 Content-Type，非 SSE 报 Provider 错（Fatal、不重试）；as-built 见 `docs/design-final/non-sse-response-error.md`。
+
 ## 概述
 
 需求：**`ys-coding-agent` 在 LLM API 不可用时必须报错并终止执行。**
@@ -74,7 +76,7 @@ ys-loop basic.rs Step 6  ◄─────────────────�
 | 连接被拒 / DNS 失败 / TLS 失败 | `Err(Provider("HTTP request failed: …"))` | ✅ 报错终止 |
 | HTTP 4xx / 5xx | `Err(Provider("API error {status}: {body}"))` | ✅ 报错终止 |
 | 流中途字节错误 | `Err(Provider("SSE stream error: …"))` | ✅ 报错终止 |
-| 200 + 非 SSE 错误体（网关/门户/代理错误页） | `Ok(空响应, Other(""))` → `RunFinished{Completed}` | ❌ **静默成功，零输出** |
+| 200 + 非 SSE 错误体（网关/门户/代理错误页） | `Ok(空响应, Other(""))` → `RunFinished{Completed}` | ❌ **静默成功，零输出**（✅ 2026-12-15 已修） |
 | 200 + SSE 半截后断流（无 `[DONE]`、无字节错误） | `Ok(半截文本, Other(""))` → `RunFinished{Completed}` | ❌ **把残缺当完整** |
 | 服务端接受连接但不应答（黑洞 / 半开） | 客户端 2s 内**未返回**；无超时 → 无限挂起 | ❌ **不报错、不终止** |
 
@@ -87,7 +89,7 @@ ys-loop basic.rs Step 6  ◄─────────────────�
      而 `Abort` 只在轮边界被读 → 用户按 Ctrl-C 毫无反应，只能 Ctrl-D 强退（UI 退出时
      `shutdown_timeout(APP_THREAD_GRACE=1s)` 把在途请求连同 runtime 一起丢弃）。
    - 没有任何超时旋钮：CLI 只有 `-p` / `--json` / `--stats`，也没有 `YUSHAN_*` 超时环境变量。
-2. **非 SSE 响应体不报错**：`feed_sse_bytes` 对不带 `data:` 前缀的行一律跳过。代理/网关返回
+2. **非 SSE 响应体不报错**（✅ 已修）：`feed_sse_bytes` 对不带 `data:` 前缀的行一律跳过。代理/网关返回
    200 + HTML 或 200 + `{"error": …}` 时，累积到零 delta，`finish()` 仍然 `Ok`。
 3. **流干净结束不等于响应完整**：`parse_sse_stream` 内部**知道**自己是否见过 `[DONE]`
    （见到即提前 `Ok(true)` 返回），但这个事实**没有**向 `finish()` 传递 —— 两条路径都收敛成

@@ -1,5 +1,7 @@
 # Termux 下 subagent 派发导致「环境重启」—— 原因排查记录
 
+> **2026-12-15 更新**：R2 已落地（2 MiB 尾部收集，见 `docs/design-final/bash-output-cap.md`）；§2.3 的现状描述已成历史。
+
 - **日期**：2026-10-27
 - **性质**：**排查记录，不是验收报告**。代码侧的成因全部有指针；系统侧的机制属**待现场验证的假设**（见 §5）。
 - **触发**：用户报告「Termux 环境里 coding-agent 经常导致当前环境重启，尤其在用 subagent 时」。
@@ -146,7 +148,7 @@ Android 12 起系统限制 App 派生的「phantom process」（App 自身不追
 | # | 修法 | 作用点 | 影响面 / 代价 |
 |---|---|---|---|
 | R1 | **给在跑子 agent 加全局准入闸**（`Semaphore`，如 4），超出的**排队**而不是同时起 | `apps/coding-agent/src/subagent.rs:347`（`LiveSubagents`） | 直接砍进程数峰值。改动 `enter()` 为 `async` ⇒ 派发路径变 async；语义从「最多 16 次派发」变为「最多 16 次派发、最多 N 并发」⇒ **需补 ADR**（改动 ADR-0022 决策 15 / ADR-0055 的语义边界）+ 变异测试（闸失效 ⇒ 并发数断言变红） |
-| R2 | **`bash` 输出改成有界收集**：累积到 N MiB 后继续读并丢弃，只置标志 | `adapters/tools-basic/src/bash.rs:511` | 复用 `exec.rs::run_bounded` 的既有语义（`exec.rs:179`），行为对模型**可见变化仅一条截断通知**。**无需 ADR**，属实现收敛；需补「达上限仍读到 EOF」的用例（照 `grep.rs:1037` 的先例） |
+| R2 | **`bash` 输出改成有界收集**：累积到 N MiB 后继续读并丢弃，只置标志 | `adapters/tools-basic/src/bash.rs:511` | 复用 `exec.rs::run_bounded` 的既有语义（`exec.rs:179`），行为对模型**可见变化仅一条截断通知**。**无需 ADR**，属实现收敛；需补「达上限仍读到 EOF」的用例（照 `grep.rs:1037` 的先例）（✅ 2026-12-15 已落地） |
 | R3 | **`CollectingSink` 只留必要事件**（子 agent 消费方只用到 `ToolResult` 原文，见 `subagent.rs:1193`）+ 转录流式落盘 | `crates/ys-event/src/collecting.rs:8`、`subagent.rs:1246` | 砍掉约一半峰值。风险：sink 是通用类型，收窄会波及测试断言 ⇒ 宜新增受限变体而非改默认 |
 | R4 | 显式设 `worker_threads` / `max_blocking_threads` | `apps/coding-agent/src/main.rs:2835` | 次要收益；Termux 上 worker 数降到 2–4 可省 RSS |
 | R5 | **系统侧**（非代码）：关闭 phantom monitor 或给 Termux 加电池优化白名单 | 系统设置 / adb | 立刻见效但不属本仓；且**不该**作为本仓的解法 |

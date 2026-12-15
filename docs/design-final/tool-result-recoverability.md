@@ -65,6 +65,10 @@ rg --hidden --glob=!.git/ …
 **现行为**：截断时把**未截断**的完整输出落盘，通知变成
 `[Truncated N lines. Full output: <path>]`。模型用已有的 `read` 工具按 offset 取任意片段。
 
+**2026-12-15 更新**：内存收集加了 2 MiB 上限（`docs/design-final/bash-output-cap.md`）⇒
+超过上限时落盘的那份**只是尾部**，通知随之改用 `Partial output: <path>` 并显式写出上限。
+未超限时本节描述的 `Full output:` 契约逐字节不变。
+
 **只在截断时落盘**：未截断时模型已拿到全部内容，写盘是纯浪费。
 
 **落点**：`<bg_root>/bash-full/<pid>-<seq>.log`，其中 `bg_root` 与后台命令输出

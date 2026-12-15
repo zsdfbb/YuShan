@@ -19,6 +19,15 @@ const DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 /// 生效 deadline 的**下限** —— 外层预算过紧时不得算出 0 或负数。
 const MIN_DEADLINE: Duration = Duration::from_secs(1);
 
+/// 每路（stdout / stderr 各自）内存保留上限 —— 与后台命令的磁盘输出上限同额。
+const OUTPUT_CAP_BYTES: usize = 2 * 1024 * 1024;
+
+/// 上限的展示值（MiB）—— 由 `OUTPUT_CAP_BYTES` 推导，文案不会与常量漂移。
+const OUTPUT_CAP_MIB: usize = OUTPUT_CAP_BYTES / (1024 * 1024);
+
+/// 管道单次读取块大小（与 `exec::run_bounded` 的 `STREAM_CHUNK` 同额）。
+const STREAM_CHUNK: usize = 8 * 1024;
+
 /// 生效 deadline = 模型 `timeout` 与外层预算减余量取小；都没传则 `None`（模型值原样参与取小，传 0 即 0 秒）。
 fn effective_deadline(model: Option<Duration>, outer: Option<Duration>) -> Option<Duration> {
     match (model, outer) {
@@ -118,7 +127,97 @@ impl BashTool {
     }
 }
 
-/// 把 stdout 与 stderr 合并成一条文本（stdout 在前）；渲染与全文落盘必须用同一份字节，否则头部对不上。
+/// 有界尾部收集器：定长环形缓冲，每字节只写一次（摊销 O(1)）；超出上限即丢最旧前缀并置 `dropped`。
+struct TailCapture {
+    buf: Vec<u8>,
+    cap: usize,
+    /// 环形缓冲中有效数据的最旧字节下标。
+    start: usize,
+    /// 有效字节数（≤ `cap`）。
+    filled: usize,
+    dropped: bool,
+}
+
+impl TailCapture {
+    /// 一次按上限定长分配：写满后不再扩容、也不再整体搬移。
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: vec![0u8; cap],
+            cap,
+            start: 0,
+            filled: 0,
+            dropped: false,
+        }
+    }
+
+    /// 把 `bytes` 接到逻辑尾部（可环绕，至多两次 memcpy）。
+    fn write_tail(&mut self, bytes: &[u8]) {
+        let pos = (self.start + self.filled) % self.cap;
+        let first = bytes.len().min(self.cap - pos);
+        self.buf[pos..pos + first].copy_from_slice(&bytes[..first]);
+        let rest = &bytes[first..];
+        if !rest.is_empty() {
+            self.buf[..rest.len()].copy_from_slice(rest);
+        }
+        self.filled += bytes.len();
+    }
+
+    /// 追加一段；超出上限时只留最后 `cap` 字节（不按 UTF-8 字符边界调整）。
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.cap == 0 {
+            self.dropped = true;
+            return;
+        }
+        if bytes.len() >= self.cap {
+            // 本段已填满上限：之前缓冲的字节全作废，仅「此前为空且恰好填满」不算丢字节。
+            if self.filled > 0 || bytes.len() > self.cap {
+                self.dropped = true;
+            }
+            self.buf.copy_from_slice(&bytes[bytes.len() - self.cap..]);
+            self.start = 0;
+            self.filled = self.cap;
+            return;
+        }
+        if self.filled + bytes.len() <= self.cap {
+            self.write_tail(bytes);
+            return;
+        }
+        self.dropped = true;
+        let overflow = self.filled + bytes.len() - self.cap;
+        self.start = (self.start + overflow) % self.cap;
+        self.filled -= overflow;
+        self.write_tail(bytes);
+    }
+
+    /// 取出尾部字节（按序展开，容量恰为字节数）与「是否丢过早期字节」的标记。
+    fn into_vec(self) -> (Vec<u8>, bool) {
+        let mut out = Vec::with_capacity(self.filled);
+        if self.filled > 0 {
+            let first = self.filled.min(self.cap - self.start);
+            out.extend_from_slice(&self.buf[self.start..self.start + first]);
+            out.extend_from_slice(&self.buf[..self.filled - first]);
+        }
+        (out, self.dropped)
+    }
+}
+
+/// 读尽管道（`Ok(0)` / `Err` 才停），全程只保留最后 `cap` 字节 —— 达上限也不提前返回，写入方不会因管道关闭被杀。
+async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+    let mut capture = TailCapture::new(cap);
+    let mut chunk = [0u8; STREAM_CHUNK];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => capture.push(&chunk[..n]),
+        }
+    }
+    capture.into_vec()
+}
+
+/// 把 stdout 与 stderr 合并成一条文本（stdout 在前）；渲染与落盘必须用同一份字节，否则尾部对不上。
 fn combine_output(stdout: &[u8], stderr: &[u8]) -> String {
     let stdout = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
@@ -136,26 +235,43 @@ fn combine_output(stdout: &[u8], stderr: &[u8]) -> String {
     combined
 }
 
-/// 组装工具结果：stdout+stderr 合并、超限尾截断、非零退码标错；`note` 追加在正文后、退码行前且不影响 `is_error`；截断时用 `full_output` 落盘并给出路径（否则丢掉的头部永久不可达）。
+/// 组装工具结果：stdout+stderr 合并、超限尾截断、非零退码标错；`note` 追加在正文后、退码行前且不影响 `is_error`；截断或 `capped` 时用 `spill_text` 落盘并给出路径（`capped` 时落盘的只是尾部，措辞为 `Partial output`）。
 fn render_result(
     stdout: &[u8],
     stderr: &[u8],
     exit_code: Option<i32>,
     note: Option<&str>,
-    full_output: Option<&str>,
+    spill_text: Option<&str>,
+    capped: bool,
 ) -> ToolResult {
     let combined = combine_output(stdout, stderr);
     // 「丢弃了多少行」的通知由本工具前插；`total_lines - shown_lines` 即被丢弃行数。
     let truncated = ys_tool::tail(&combined, ys_tool::MAX_LINES, ys_tool::MAX_BYTES);
     let mut content = truncated.content;
-    if truncated.shown_lines < truncated.total_lines {
-        let dropped = truncated.total_lines - truncated.shown_lines;
-        // 完整输出落盘失败不影响主结果 —— 只是少了「去哪看全文」这条路。
-        let pointer = full_output
+    let dropped = truncated.total_lines - truncated.shown_lines;
+    if dropped > 0 || capped {
+        // 落盘失败不影响主结果 —— 只是少了「去哪看落盘文本」这条路。
+        let pointer = spill_text
             .and_then(spill_full_output)
-            .map(|p| format!(" Full output: {p}"))
+            .map(|p| {
+                let label = if capped {
+                    "Partial output"
+                } else {
+                    "Full output"
+                };
+                format!(" {label}: {p}")
+            })
             .unwrap_or_default();
-        content.insert_str(0, &format!("[Truncated {dropped} lines.{pointer}]\n\n"));
+        let notice = match (capped, dropped) {
+            (true, 0) => format!(
+                "[Output exceeded the {OUTPUT_CAP_MIB} MiB capture limit; earlier output was dropped.{pointer}]"
+            ),
+            (true, n) => format!(
+                "[Output exceeded the {OUTPUT_CAP_MIB} MiB capture limit; earlier output was dropped. Truncated {n} lines.{pointer}]"
+            ),
+            (false, n) => format!("[Truncated {n} lines.{pointer}]"),
+        };
+        content.insert_str(0, &format!("{notice}\n\n"));
     }
 
     // 注记追加在正文之后、退码行之前：截断通知紧贴正文，且「失败结果末行是退码行」不位移。
@@ -179,7 +295,7 @@ fn render_result(
     ToolResult::text(content, false)
 }
 
-/// 把完整输出落盘并返回路径（只在截断时调用）：`<bg_root>/bash-full/<pid>-<seq>.log`；失败一律 `None`。
+/// 把给定文本落盘并返回路径（stdout+stderr 合并；被 cap 截断时只是尾部）：`<bg_root>/bash-full/<pid>-<seq>.log`；失败一律 `None`。
 fn spill_full_output(text: &str) -> Option<String> {
     spill_into(&crate::background::BackgroundTasks::default_root(), text)
 }
@@ -365,18 +481,12 @@ impl Tool for BashTool {
         let pid = child.id();
 
         // **组长退出 ≠ 管道排空**（孙进程可能仍持写端）⇒ 排空自己也受生效 deadline 约束。
-        let mut stdout_pipe = child.stdout.take().expect("stdout 已 piped");
-        let mut stderr_pipe = child.stderr.take().expect("stderr 已 piped");
-        let mut out_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf).await;
-            buf
-        });
-        let mut err_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf).await;
-            buf
-        });
+        let stdout_pipe = child.stdout.take().expect("stdout 已 piped");
+        let stderr_pipe = child.stderr.take().expect("stderr 已 piped");
+        let mut out_task =
+            tokio::spawn(async move { drain_tail(stdout_pipe, OUTPUT_CAP_BYTES).await });
+        let mut err_task =
+            tokio::spawn(async move { drain_tail(stderr_pipe, OUTPUT_CAP_BYTES).await });
 
         // 生效 deadline 的**绝对时刻**与时长 —— 两个阶段共用同一份上界。
         let deadline_at = deadline.map(|d| (Instant::now() + d, d));
@@ -403,7 +513,7 @@ impl Tool for BashTool {
         // ── 阶段 B：组长退出并收尸 ──收尸放最后，否则 pid 可被复用 ⇒ `kill -9 -{pid}` 会打到无关进程组。
         let outcome = match drained {
             Err(outcome) => Err(outcome),
-            Ok((stdout, stderr)) => {
+            Ok(((stdout, out_capped), (stderr, err_capped))) => {
                 let wait = child.wait();
                 tokio::pin!(wait);
                 let exited = tokio::select! {
@@ -420,15 +530,15 @@ impl Tool for BashTool {
                     )),
                 };
                 match exited {
-                    Ok(exit_code) => Ok((stdout, stderr, exit_code)),
+                    Ok(exit_code) => Ok((stdout, stderr, exit_code, out_capped || err_capped)),
                     Err(outcome) => Err(outcome),
                 }
             }
         };
 
         match outcome {
-            Ok((stdout, stderr, exit_code)) => {
-                // 未截断的完整输出（与 `render_result` 内的合并顺序逐字节一致）。
+            Ok((stdout, stderr, exit_code, capped)) => {
+                // 落盘文本（与 `render_result` 内的合并顺序逐字节一致）；`capped` 时它只是尾部。
                 let full = combine_output(&stdout, &stderr);
                 Ok(render_result(
                     &stdout,
@@ -436,6 +546,7 @@ impl Tool for BashTool {
                     exit_code,
                     note.as_deref(),
                     Some(&full),
+                    capped,
                 ))
             }
             // 超时转后台：进程不杀，过继给注册表由完成通知送达；仅在已挂后台能力（交互式 TUI）时可用。
@@ -456,8 +567,8 @@ impl Tool for BashTool {
                 tokio::spawn(async move {
                     let mut child = child;
                     let (out, err) = tokio::join!(out_task, err_task);
-                    let tail_out = out.unwrap_or_default();
-                    let tail_err = err.unwrap_or_default();
+                    let (tail_out, _) = out.unwrap_or_default();
+                    let (tail_err, _) = err.unwrap_or_default();
                     if !tail_out.is_empty() || !tail_err.is_empty() {
                         let mut tail = String::new();
                         tail.push_str(&String::from_utf8_lossy(&tail_out));
@@ -1566,6 +1677,208 @@ mod tests {
         assert!(!result.is_error);
         assert!(!result.content.contains("Full output:"));
         assert!(!result.content.contains("[Truncated"));
+    }
+
+    // ==================== 有界尾部收集（`OUTPUT_CAP_BYTES`） ====================
+
+    /// 收集器：多段总量超 cap ⇒ 只留最后 cap 字节、置 `dropped`；恰好 cap ⇒ 不置且内容完整。
+    #[test]
+    fn tail_capture_keeps_last_cap_bytes_and_flags_drops() {
+        let mut capture = TailCapture::new(10);
+        capture.push(b"0123456");
+        capture.push(b"789abc");
+        let (kept, dropped) = capture.into_vec();
+        assert_eq!(kept, b"3456789abc", "只留最后 10 字节（丢了最旧的 3 个）");
+        assert!(dropped, "超过上限必须置 dropped");
+        assert_eq!(kept.len(), 10);
+
+        // 恰好等于上限：不丢字节、不置标记。
+        let mut exact = TailCapture::new(6);
+        exact.push(b"abc");
+        exact.push(b"def");
+        let (kept, dropped) = exact.into_vec();
+        assert_eq!(kept, b"abcdef");
+        assert!(!dropped, "恰好等于上限不算丢弃");
+
+        // 单块大于 cap：只留该块的最后 cap 字节，且后续小块仍按尾滑动。
+        let mut big = TailCapture::new(4);
+        big.push(b"0123456789");
+        big.push(b"XY");
+        let (kept, dropped) = big.into_vec();
+        assert_eq!(kept, b"89XY");
+        assert!(dropped, "单块超限也必须置 dropped");
+    }
+
+    /// 非对齐的变长分块 + 环绕：结果必须等于朴素尾截断（钉住环形缓冲的 wrap 边界）。
+    #[test]
+    fn tail_capture_matches_naive_tail_for_irregular_chunks() {
+        const CAP: usize = 37;
+        let source: Vec<u8> = (0..5000u32).map(|i| (i % 256) as u8).collect();
+
+        let mut capture = TailCapture::new(CAP);
+        let mut naive: Vec<u8> = Vec::new();
+        let mut at = 0usize;
+        let mut step = 1usize;
+        while at < source.len() {
+            let end = (at + step).min(source.len());
+            capture.push(&source[at..end]);
+            naive.extend_from_slice(&source[at..end]);
+            if naive.len() > CAP {
+                naive.drain(..naive.len() - CAP);
+            }
+            at = end;
+            step = (step * 3 + 1) % 91 + 1;
+        }
+
+        let (kept, dropped) = capture.into_vec();
+        assert_eq!(kept, naive, "环形缓冲结果必须等于「保留最后 CAP 字节」");
+        assert!(dropped);
+        assert_eq!(kept.len(), CAP);
+    }
+
+    /// 总量 10× cap：展开后恰为 cap 字节（旧缓冲不得泄漏进结果），内容等于最后 cap 字节；内部缓冲定长由 `TailCapture::new` 保证，本用例不观测私有字段。
+    #[test]
+    fn tail_capture_bounded_over_ten_times_cap() {
+        const CHUNK: usize = 8 * 1024;
+        let cap = OUTPUT_CAP_BYTES;
+        let total_chunks = cap * 10 / CHUNK;
+
+        let mut capture = TailCapture::new(cap);
+        let chunk_of = |i: usize| vec![(i % 251) as u8; CHUNK];
+        for i in 0..total_chunks {
+            capture.push(&chunk_of(i));
+        }
+        let (kept, dropped) = capture.into_vec();
+
+        assert_eq!(
+            kept.len(),
+            cap,
+            "展开后必须恰为 cap 字节（旧缓冲不得泄漏进结果）"
+        );
+        assert_eq!(
+            kept.capacity(),
+            cap,
+            "展开后容量必须恰为 cap（不得为旧缓冲多分配或泄漏多余容量）"
+        );
+        assert!(dropped, "总量超上限必须置 dropped");
+
+        // 期望值：最后 cap/CHUNK 段逐段拼接的分布。
+        let mut expected = Vec::with_capacity(cap);
+        for i in (total_chunks - cap / CHUNK)..total_chunks {
+            expected.extend_from_slice(&chunk_of(i));
+        }
+        assert_eq!(kept, expected, "内容必须是输入的最后 cap 字节");
+    }
+
+    /// 超限不杀进程且仍读到 EOF：先 2.5 MiB 输出、再写哨兵文件，调用必须成功且哨兵文件存在。
+    #[tokio::test]
+    async fn test_bash_output_beyond_cap_does_not_kill_command_and_still_reads_to_eof() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let tool = BashTool::new(dir.clone());
+
+        // 60000 行 × 41 B ≈ 2.46 MiB > 2 MiB 上限；尾部与哨兵文件在超限输出之后。
+        let command = "echo FIRST_LINE_SENTINEL; \
+             awk 'BEGIN { s=\"\"; for (i=0;i<40;i++) s=s \"x\"; for (i=0;i<60000;i++) print s }'; \
+             echo LAST_LINE_SENTINEL; echo done > marker";
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            tool.call(json!({ "command": command }), make_ctx()),
+        )
+        .await
+        .expect("超限输出不得让调用挂起")
+        .expect("超限不杀进程 ⇒ 应正常返回");
+
+        assert!(!result.is_error, "超限不是错误：{}", result.content);
+        let notice = result.content.lines().next().unwrap_or_default();
+        assert!(
+            result.content.starts_with('[') && notice.ends_with(']'),
+            "通知必须是一行 [..] 前缀；实际 = {notice:?}"
+        );
+        assert!(
+            notice.contains(&format!("{OUTPUT_CAP_MIB} MiB"))
+                && notice.contains("earlier output was dropped"),
+            "通知须显式说明 {OUTPUT_CAP_MIB} MiB 上限与早期输出被丢弃；实际 = {notice:?}"
+        );
+        assert!(
+            notice.contains("Partial output: "),
+            "被 cap 截断时落盘指针不得叫 Full output；实际 = {notice:?}"
+        );
+        assert!(!notice.contains("Full output"), "实际 = {notice:?}");
+        // 正文是尾截断后的内容：最早的行不见、最后一行的哨兵仍在。
+        assert!(
+            !result.content.contains("FIRST_LINE_SENTINEL"),
+            "最早的输出必须已被丢弃"
+        );
+        assert!(
+            result.content.contains("LAST_LINE_SENTINEL"),
+            "末尾的输出必须保留"
+        );
+        assert!(
+            dir.join("marker").exists(),
+            "超限后命令必须继续跑到 EOF（哨兵文件证明未被杀）"
+        );
+
+        if let Some(path) = notice
+            .split("Partial output: ")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+        {
+            let _ = std::fs::remove_file(path.trim());
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// 被 cap 截断时落盘文件是 cap 后的尾部：可读、≤ 2 MiB 且接近满是 cap、含末尾哨兵、不含最早的行。
+    #[tokio::test]
+    async fn test_bash_output_beyond_cap_spills_partial_output() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let tool = BashTool::new(dir.clone());
+
+        let command = "echo FIRST_LINE_SENTINEL; \
+             awk 'BEGIN { s=\"\"; for (i=0;i<40;i++) s=s \"x\"; for (i=0;i<60000;i++) print s }'; \
+             echo LAST_LINE_SENTINEL";
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            tool.call(json!({ "command": command }), make_ctx()),
+        )
+        .await
+        .expect("超限输出不得让调用挂起")
+        .expect("超限不杀进程 ⇒ 应正常返回");
+
+        assert!(!result.is_error);
+        let path = result
+            .content
+            .split("Partial output: ")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .expect("被 cap 截断时通知里应有 Partial output 路径")
+            .trim()
+            .to_string();
+        let spilled = std::fs::read(&path).expect("落盘文件必须可读");
+        assert!(
+            spilled.len() <= OUTPUT_CAP_BYTES,
+            "落盘的只是 cap 后的尾部，不得超过 2 MiB；实际 = {} 字节",
+            spilled.len()
+        );
+        assert!(
+            spilled.len() > OUTPUT_CAP_BYTES - 8192,
+            "落盘的尾部应接近满 cap（至多短一个 8 KiB 读块）；实际 = {} 字节",
+            spilled.len()
+        );
+        let text = String::from_utf8_lossy(&spilled);
+        assert!(
+            text.contains("LAST_LINE_SENTINEL"),
+            "落盘文件必须含最后一行"
+        );
+        assert!(
+            !text.contains("FIRST_LINE_SENTINEL"),
+            "落盘文件不得含最早的行（它已被 cap 丢弃）"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     // ==================== 冗余 `cd` 的事实回显（见 `redundant_root_cd`） ====================

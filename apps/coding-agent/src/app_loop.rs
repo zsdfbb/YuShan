@@ -331,9 +331,7 @@ pub async fn run(
             }
             Wake::SubagentReturned => {
                 // 复核必须留：唤醒只说「可能有」；`has_pending` **只读不取** —— 真正取走结果的是本回合开头的补投，双取会重复送达。
-                let has_pending = subagent
-                    .as_ref()
-                    .is_some_and(|s| s.pending_results().has_pending());
+                let has_pending = subagent.as_ref().is_some_and(|s| s.has_pending_results());
                 if !has_pending {
                     continue;
                 }

@@ -834,9 +834,10 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 
 - **派发即返回**：`SubagentAsyncTool` 只登记后台任务（`tokio::spawn`），立刻回句柄 `sa{turn}.{n}`；取消机制**不适用**（它本来就不阻塞父回合）。句柄带回合段是为 `subagent_send` 寻址 —— 只写回合内序号会重到上一个回合的同序号任务。
 - **任务是真的分离**：`spawn` 的 `JoinHandle` 被丢弃、没有 abort 路径 ⇒ 父回合结束后子 agent **继续运行**（实测转录在回合结束后 2~6 分钟才落盘）。「回合结束即取消」从来不是实现行为。
-- **结果跨回合送达**：完成结果交给 `PendingResults`（**进程级**、`Arc` 跨工作区重建共享）——
-  - 本回合**已绑定**落点（`SubagentSetup::bind_results`，守卫活到回合块末）⇒ 直接 `push` 成 `Boundary::Deferred`，`BasicLoop` 在轮边界 append 并 emit `DeferredResult`；
-  - **未绑定**（回合已结束）⇒ 留表（上限 `MAX_PENDING_RESULTS = 32`，超限淘汰最旧并留日志）并唤醒 app 循环 ⇒ `Wake::SubagentReturned` 臂**自动起一个新回合**，该回合开头一次性补投（§20.6；自动回合只在 TUI 的 app 循环存在，`-p` / `--json` 单回合模式无后续回合）。
+- **结果跨回合送达**：完成结果交给 `PendingResults`（**进程级**、`Arc` 跨工作区重建共享、**按会话隔离**）——
+  - 本回合**已绑定**落点且属同一会话（`SubagentSetup::bind_results`，守卫活到回合块末）⇒ 直接 `push` 成 `Boundary::Deferred`，`BasicLoop` 在轮边界 append 并 emit `DeferredResult`；
+  - **未绑定**（回合已结束）或**落点属别的会话** ⇒ 留表（上限 `MAX_PENDING_RESULTS = 32`，按会话名额淘汰最旧并留日志）并唤醒 app 循环 ⇒ `Wake::SubagentReturned` 臂复核（`has_pending_results` 只读本会话）后**自动起一个新回合**，该回合开头一次性补投（§20.6；自动回合只在 TUI 的 app 循环存在，`-p` / `--json` 单回合模式无后续回合）。
+  - **会话归属来自共享槽**（与后台命令/`remember` 同一份 `SessionSlot`，`/new` / `/resume` 写槽即同步）；子 agent 的会话 id 在 `spawn` 时**快照** — 子收尾前用户可能已换会话，那时不得投进新会话。
 - **补投不限流**：派发数量已被 `DEFAULT_MAX_DISPATCHES_PER_TURN` 封顶，且每条结果都在等一个明确答复 —— 限流只会让模型继续误以为「还没回来」。
 - **提示词据此约束模型行为**：`subagent_async` 在场时的 guideline 明确「结束回合不丢结果，下一回合开头送达」，并禁止未核实就声称「还在跑」。
 
@@ -1958,7 +1959,7 @@ beta
 取出的条目先落 `InFlight`，投递失败才回 `Pending`，而那只等下一次新终态唤醒。
 
 **子 agent 结果同构地自动起回合**：`Wake::SubagentReturned` 与 `Wake::BackgroundReturned`
-走同一条回路 —— 复核（`PendingResults::has_pending`，只读不取；permit 可能残留）⇒ 用一条
+走同一条回路 —— 复核（`PendingResults::has_pending`，按会话、只读不取；permit 可能残留）⇒ 用一条
 `subagent_placeholder()`（`Role::Harness`）当输入起一个回合 ⇒ 回合开头
 `take_pending_results` 取空并逐条 `push` 成 `Boundary::Deferred`。两条都满足同一个前提：
 **完成本身就是「工作内容已经变了」** —— 后台命令跑完、子 agent 跑完，都是模型必须接手的输入，

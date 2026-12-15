@@ -32,6 +32,9 @@ pub const DEFAULT_MAX_DISPATCHES_PER_TURN: u32 = 16;
 /// `explore` 轮数上限：到点强制交卷返回已找到的内容；真正的约束是轮数而非时间，实测撞满时每轮只 1.9–4.7 s。
 pub const EXPLORE_MAX_ROUNDS: u32 = 16;
 
+/// `explore` 的轮数软提醒阈值：硬上限的 2/3，留 6 轮收尾余量；继承父级默认 60 会让它永不触发。
+pub const EXPLORE_SOFT_ROUND_ADVICE_AT: usize = 10;
+
 /// `explore` 墙钟预算：与 [`EXPLORE_MAX_ROUNDS`] 是**或**关系，任一先到即进入收卷轮；它约束的是工具卡住 / 单轮特别慢。
 pub const EXPLORE_WALL_CLOCK: Duration = Duration::from_secs(300);
 
@@ -189,11 +192,13 @@ impl UsageTotals {
 
 /// 一条已跑完、尚未送达的后台派发结果：只在「完成时本回合已结束」或「落点未绑定」时入表，正常路径直接进本回合边界源。
 struct PendingResult {
+    /// 派发时所属会话：结果只能回到该会话，别的会话不得代收。
+    session: String,
     handle: String,
     message: Message,
 }
 
-/// 后台派发结果的**进程级**投递表：`tokio::spawn` 是分离任务，子 agent 在父回合结束后仍会跑（实测转录晚 2~6 分钟落盘），故先落本表跨回合存活、再由每回合开头补投进**当前**边界源。
+/// 后台派发结果的**进程级**投递表：`tokio::spawn` 是分离任务，子 agent 在父回合结束后仍会跑（实测转录晚 2~6 分钟落盘），故先落本表跨回合存活、再由每回合开头补投进**当前**边界源；**按会话隔离** —— 别的会话遗留的结果只留在表里，不得投给当前会话。
 #[derive(Default)]
 pub struct PendingResults {
     inner: Mutex<PendingInner>,
@@ -203,8 +208,8 @@ pub struct PendingResults {
 
 #[derive(Default)]
 struct PendingInner {
-    /// 本回合的投递落点（`None` = 未绑定 ⇒ 结果留表等下回合补投）。
-    sink: Option<Arc<QueueBoundarySource>>,
+    /// 本回合的投递落点与它所属会话（`None` = 未绑定 ⇒ 结果留表等下回合补投）。
+    sink: Option<(String, Arc<QueueBoundarySource>)>,
     /// 绑定时那格的代数：解绑只在代数仍相同时生效，避免晚 drop 的旧守卫抹掉新回合刚绑的落点。
     generation: u64,
     /// 未送达的结果，**入表顺序**（最旧在前）。
@@ -212,12 +217,16 @@ struct PendingInner {
 }
 
 impl PendingResults {
-    /// 绑定本回合的落点（守卫 drop 时解绑）；后一次绑定替换前一次。
-    pub fn bind(self: &Arc<Self>, sink: Arc<QueueBoundarySource>) -> PendingResultsBinding {
+    /// 绑定本回合的落点与会话（守卫 drop 时解绑）；后一次绑定替换前一次。
+    pub fn bind(
+        self: &Arc<Self>,
+        sink: Arc<QueueBoundarySource>,
+        session: impl Into<String>,
+    ) -> PendingResultsBinding {
         let generation = {
             let mut inner = self.lock();
             inner.generation = inner.generation.wrapping_add(1);
-            inner.sink = Some(sink);
+            inner.sink = Some((session.into(), sink));
             inner.generation
         };
         PendingResultsBinding {
@@ -233,58 +242,77 @@ impl PendingResults {
         }
     }
 
-    /// 交付一条结果：已绑定 ⇒ 直接进本回合边界源；未绑定 ⇒ 留表。返回 `true` = 已投出。
-    fn deliver(self: &Arc<Self>, handle: String, message: Message) -> bool {
+    /// 交付一条结果：已绑定落点且属同一会话 ⇒ 直接进本回合边界源；未绑定或落点属别的会话 ⇒ 留表（只算本会话名额）。返回 `true` = 已投出。
+    fn deliver(self: &Arc<Self>, session: &str, handle: String, message: Message) -> bool {
         // **先取落点、释放锁，再 push**：`push` 会唤醒等待者，持锁调外部代码是坏习惯。
         let sink = {
             let mut inner = self.lock();
-            if let Some(sink) = inner.sink.clone() {
-                sink
-            } else {
-                // 未绑定（回合已结束 / 尚未开始）⇒ 留表，下一回合补投。
-                if inner.queue.len() >= MAX_PENDING_RESULTS {
-                    let dropped = inner.queue.remove(0);
-                    crate::logging::log(&format!(
-                        "subagent: 未投出的结果超过 {MAX_PENDING_RESULTS} 条，淘汰最旧的一条（{}）—— \
-                         完整转录仍在该次派发的产物文件里",
-                        dropped.handle
-                    ));
+            match inner.sink.clone() {
+                Some((bound, sink)) if bound == session => sink,
+                _ => {
+                    // 未绑定（回合已结束 / 尚未开始）⇒ 留表，本会话下一回合补投。
+                    // 名额按会话算：一个会话的结果不得挤掉另一个会话的。
+                    let full = inner.queue.iter().filter(|p| p.session == session).count()
+                        >= MAX_PENDING_RESULTS;
+                    if full && let Some(pos) = inner.queue.iter().position(|p| p.session == session)
+                    {
+                        let dropped = inner.queue.remove(pos);
+                        crate::logging::log(&format!(
+                            "subagent: 会话 {session} 未投出的结果超过 {MAX_PENDING_RESULTS} 条，淘汰最旧的一条（{}）—— \
+                             完整转录仍在该次派发的产物文件里",
+                            dropped.handle
+                        ));
+                    }
+                    inner.queue.push(PendingResult {
+                        session: session.to_string(),
+                        handle,
+                        message,
+                    });
+                    drop(inner);
+                    // 唤醒在**锁外**：持锁调外部代码是坏习惯（`push` 也会唤醒等待者）。
+                    self.wake.notify_one();
+                    return false;
                 }
-                inner.queue.push(PendingResult { handle, message });
-                drop(inner);
-                // 唤醒在**锁外**：持锁调外部代码是坏习惯（`push` 也会唤醒等待者）。
-                self.wake.notify_one();
-                return false;
             }
         };
         sink.push(Boundary::Deferred { handle, message });
         true
     }
 
-    /// 是否还有未投出的结果 —— [`notified`](Self::notified) 唤醒后的必要复核（permit 可能跨回合残留）。
-    pub fn has_pending(&self) -> bool {
-        !self.lock().queue.is_empty()
+    /// 该会话是否还有未投出的结果 —— [`notified`](Self::notified) 唤醒后的必要复核（permit 可能跨回合残留）。
+    pub fn has_pending(&self, session: &str) -> bool {
+        self.lock().queue.iter().any(|p| p.session == session)
     }
 
-    /// 等到「有新结果入表」：只报**可能有**，消费端一律 `take_pending()` 全量取走。
+    /// 等到「有新结果入表」：只报**可能有**，消费端一律核对会话后再取。
     pub async fn notified(&self) {
         self.wake.notified().await;
     }
 
-    /// 取走全部未投出的结果（当前回合的补投入口），按入表顺序。
-    pub fn take_pending(&self) -> Vec<(String, Message)> {
+    /// 取走该会话全部未投出的结果（当前回合的补投入口），按入表顺序；别的会话的条目原样留表。
+    pub fn take_pending(&self, session: &str) -> Vec<(String, Message)> {
         let mut inner = self.lock();
-        inner
-            .queue
-            .drain(..)
-            .map(|p| (p.handle, p.message))
-            .collect()
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for p in inner.queue.drain(..) {
+            if p.session == session {
+                taken.push((p.handle, p.message));
+            } else {
+                kept.push(p);
+            }
+        }
+        inner.queue = kept;
+        taken
     }
 
-    /// 未投出条数（**仅供测试** —— 生产路径不需要它，故不进非测试构建）。
+    /// 该会话未投出条数（**仅供测试** —— 生产路径不需要它，故不进非测试构建）。
     #[cfg(test)]
-    pub fn pending_len(&self) -> usize {
-        self.lock().queue.len()
+    pub fn pending_len(&self, session: &str) -> usize {
+        self.lock()
+            .queue
+            .iter()
+            .filter(|p| p.session == session)
+            .count()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PendingInner> {
@@ -454,9 +482,10 @@ fn live_guard_returns_the_slot_on_drop() {
 #[test]
 fn pending_results_has_pending_matches_the_queue() {
     let results = Arc::new(PendingResults::default());
-    assert!(!results.has_pending(), "初始为空");
+    assert!(!results.has_pending("s1"), "初始为空");
 
     let delivered = results.deliver(
+        "s1",
         "sa1".to_string(),
         Message {
             role: Role::User,
@@ -464,12 +493,12 @@ fn pending_results_has_pending_matches_the_queue() {
         },
     );
     assert!(!delivered, "未绑定落点时不算已投出");
-    assert!(results.has_pending(), "入表后 has_pending 必须为真");
+    assert!(results.has_pending("s1"), "入表后 has_pending 必须为真");
 
-    let taken = results.take_pending();
+    let taken = results.take_pending("s1");
     assert_eq!(taken.len(), 1);
     assert_eq!(taken[0].0, "sa1");
-    assert!(!results.has_pending(), "取走后必须为空");
+    assert!(!results.has_pending("s1"), "取走后必须为空");
 }
 
 /// **唤醒必须存 permit**：结果在消费端还没开始等时落地，也不能丢通知。
@@ -479,6 +508,7 @@ async fn pending_results_wakeup_survives_no_waiter() {
 
     // 先入表（此刻没有 waiter）、再开始等 —— 子 agent 收尾时 app 循环多半正阻塞在 `request_rx.recv()`。
     results.deliver(
+        "s1",
         "sa1".to_string(),
         Message {
             role: Role::User,
@@ -487,7 +517,7 @@ async fn pending_results_wakeup_survives_no_waiter() {
             }],
         },
     );
-    assert!(results.has_pending(), "应已入表");
+    assert!(results.has_pending("s1"), "应已入表");
 
     // 若唤醒没存 permit，这里会永远挂住。
     tokio::time::timeout(Duration::from_secs(2), results.notified())
@@ -741,6 +771,8 @@ pub struct AppSubagentRunner<'a> {
     live: Arc<LiveSubagents>,
     /// handle → 在跑的子 agent 的注册项；与 `results` / `live` 同一条共享路径（后台在跑的子 agent 不随 `/resume` 重建）。
     handles: Arc<SubagentHandles>,
+    /// 当前会话槽：派发时读它快照会话 id，结果只在同会话内投递。
+    session: ys_tool::SessionSlot,
 }
 
 impl<'a> AppSubagentRunner<'a> {
@@ -784,7 +816,14 @@ impl<'a> AppSubagentRunner<'a> {
             results,
             live,
             handles: Arc::new(SubagentHandles::default()),
+            session: ys_tool::SessionSlot::new(""),
         }
+    }
+
+    /// 绑定会话槽（从 [`SubagentSetup`] 转递）：结果投递与句柄的会话归属都读它（派发时快照）。
+    pub fn with_session(mut self, session: ys_tool::SessionSlot) -> Self {
+        self.session = session;
+        self
     }
 
     /// 绑定句柄注册表（从 [`SubagentSetup`] 转递）；不放进 [`new`](Self::new) 是为了不改其签名。
@@ -820,6 +859,8 @@ pub struct SubagentSetup {
     turn: Arc<AtomicU32>,
     /// handle → 在跑的子 agent 的注册项：与 `results` / `live` 同理由跨重建共享，以汇入**同一份**表。
     handles: Arc<SubagentHandles>,
+    /// 当前会话槽：结果只投给同会话（`/new` / `/resume` 后读新值）。
+    session: ys_tool::SessionSlot,
 }
 
 impl SubagentSetup {
@@ -848,6 +889,7 @@ impl SubagentSetup {
             live,
             turn: Arc::new(AtomicU32::new(0)),
             handles: Arc::new(SubagentHandles::default()),
+            session: ys_tool::SessionSlot::new(""),
         }
     }
 
@@ -869,6 +911,12 @@ impl SubagentSetup {
         self
     }
 
+    /// 绑定会话槽（生产路径必须注入：不注入则所有会话共享空 id ⇒ 隔离形同虚设）。
+    pub fn with_session(mut self, session: ys_tool::SessionSlot) -> Self {
+        self.session = session;
+        self
+    }
+
     /// 显式给出探索模式的系统提示；未设置时探索模式退化为通用提示。
     pub fn with_explore_prompt(mut self, explore_prompt: String) -> Self {
         self.explore_prompt = explore_prompt;
@@ -877,12 +925,17 @@ impl SubagentSetup {
 
     /// 绑定**本回合**的结果落点（守卫 drop 时解绑）；调用方必须让守卫活到回合结束，中途解绑只会平白晚一回合送达。
     pub fn bind_results(&self, sink: Arc<QueueBoundarySource>) -> PendingResultsBinding {
-        self.results.bind(sink)
+        self.results.bind(sink, self.session.get())
     }
 
-    /// 取走**上一回合遗留**的完成结果：**不在这里 push**，落点由调用方持有（与 `bash_bg` 的补投同形）。
+    /// 取走**本会话上一回合遗留**的完成结果：**不在这里 push**，落点由调用方持有（与 `bash_bg` 的补投同形）。
     pub fn take_pending_results(&self) -> Vec<(String, Message)> {
-        self.results.take_pending()
+        self.results.take_pending(&self.session.get())
+    }
+
+    /// 本会话是否有未投出的结果（唤醒后的复核口；别的会话的结果不算）。
+    pub fn has_pending_results(&self) -> bool {
+        self.results.has_pending(&self.session.get())
     }
 
     /// 造一份 runner（每回合一次 ⇒ 派发计数器天然 per-turn）。
@@ -911,6 +964,7 @@ impl SubagentSetup {
         )
         .with_turn(self.turn.clone())
         .with_handles(self.handles.clone())
+        .with_session(self.session.clone())
     }
 
     /// 结果投递表（供 app 循环在**回合之间**等它落地）。
@@ -938,6 +992,8 @@ impl SubagentRunner for AppSubagentRunner<'_> {
         self.take_dispatch_slot()?;
         let child_limits = self.child_limits_for(model, mode);
         let results = self.results.clone();
+        // 会话归属在**派发时**快照：子 agent 收尾前用户可能已经 `/new` / `/resume`，那时槽里已是新会话。
+        let session = self.session.get();
 
         // 句柄 = `sa{turn}.{n}`：回合段 + 回合内序号 ⇒ 全局唯一，`subagent_send` 按它寻址。
         let handle = subagent_handle(
@@ -956,7 +1012,7 @@ impl SubagentRunner for AppSubagentRunner<'_> {
         tokio::spawn(async move {
             let outcome = task.execute(prompt).await;
             // 角色用 `Harness` ⇒ 落盘与 `/resume` 回放都认得出「这不是用户说的话」（回放时已无事件流，只能靠角色）。
-            results.deliver(handle_for_task, outcome_message(&outcome));
+            results.deliver(&session, handle_for_task, outcome_message(&outcome));
         });
         Ok(handle)
     }
@@ -1128,6 +1184,10 @@ impl AppSubagentRunner<'_> {
         }
         if mode == SubagentMode::Explore {
             limits.max_rounds = limits.max_rounds.min(EXPLORE_MAX_ROUNDS);
+            // 父值更紧时听父的；`0` = 关闭，保持关闭。
+            limits.soft_round_advice_at = limits
+                .soft_round_advice_at
+                .min(EXPLORE_SOFT_ROUND_ADVICE_AT);
             limits.wall_clock = Some(EXPLORE_WALL_CLOCK);
             limits.final_report_grace = EXPLORE_FINAL_REPORT_GRACE;
             limits.final_report_prompt = Some(EXPLORE_FINAL_REPORT_PROMPT.to_string());
@@ -1991,24 +2051,71 @@ mod tests {
         let sink = Arc::new(QueueBoundarySource::new());
 
         // ① 未绑定 ⇒ 留表，边界源看不到。
-        assert!(!results.deliver("sa1".into(), user_msg("早到")));
-        assert_eq!(results.pending_len(), 1);
+        assert!(!results.deliver("s1", "sa1".into(), user_msg("早到")));
+        assert_eq!(results.pending_len("s1"), 1);
         assert!(sink.take().is_none(), "未绑定时不得进任何队列");
 
         // ② 绑定后 ⇒ 直接进队列，不再留表。
-        let _binding = results.bind(sink.clone());
-        assert!(results.deliver("sa2".into(), user_msg("在位")));
-        assert_eq!(results.pending_len(), 1, "留表的仍只有那条早到的");
+        let _binding = results.bind(sink.clone(), "s1");
+        assert!(results.deliver("s1", "sa2".into(), user_msg("在位")));
+        assert_eq!(results.pending_len("s1"), 1, "留表的仍只有那条早到的");
         match sink.take() {
             Some(Boundary::Deferred { handle, .. }) => assert_eq!(handle, "sa2"),
             other => panic!("应取到 sa2 的 Deferred，得到 {other:?}"),
         }
 
         // ③ 补投：把留表的取走，之后再取为空（不会重复投递）。
-        let pending = results.take_pending();
+        let pending = results.take_pending("s1");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].0, "sa1");
-        assert!(results.take_pending().is_empty(), "取走后不得重复投递");
+        assert!(results.take_pending("s1").is_empty(), "取走后不得重复投递");
+    }
+
+    /// **会话隔离**：别的会话遗留的结果不得投给当前会话，也不得被当前会话取走（串台）。
+    #[test]
+    fn pending_results_are_isolated_by_session() {
+        let results = Arc::new(PendingResults::default());
+        // 会话 A 的结果在它自己回合结束后入表。
+        assert!(!results.deliver("session-a", "sa1.1".into(), user_msg("A 的")));
+
+        // 会话 B 绑定落点：A 的结果不得进 B 的边界源；B 自己的结果照常进。
+        let sink_b = Arc::new(QueueBoundarySource::new());
+        let _binding_b = results.bind(sink_b.clone(), "session-b");
+        assert!(
+            results.deliver("session-b", "sa2.1".into(), user_msg("B 的")),
+            "本会话结果应直接投出"
+        );
+        assert!(sink_b.take().is_some(), "B 的 Deferred 应进 B 的边界源");
+        assert!(sink_b.take().is_none(), "A 的结果不得进 B 的边界源");
+
+        // 补投也只给本会话：B 取不到 A 的。
+        assert!(
+            results.take_pending("session-b").is_empty(),
+            "B 不得取走 A 遗留的结果"
+        );
+        assert!(!results.has_pending("session-b"), "B 视角：没有待投结果");
+        assert!(results.has_pending("session-a"), "A 的结果仍在表里");
+        assert_eq!(results.pending_len("session-a"), 1, "A 的条目原样留存");
+
+        // A 回来时仍能拿到自己的结果（没有被 B 代收销掉）。
+        let taken = results.take_pending("session-a");
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0, "sa1.1");
+    }
+
+    /// 落点已绑定但**属别的会话**时，本会话的结果不得进那个落点（否则跨会话串台）。
+    #[test]
+    fn pending_results_do_not_use_another_sessions_sink() {
+        let results = Arc::new(PendingResults::default());
+        let sink_a = Arc::new(QueueBoundarySource::new());
+        let _binding_a = results.bind(sink_a.clone(), "session-a");
+
+        assert!(
+            !results.deliver("session-b", "sa2.1".into(), user_msg("B 的")),
+            "落点属 A ⇒ B 的结果只能留表"
+        );
+        assert!(sink_a.take().is_none(), "B 的结果不得进 A 的落点");
+        assert_eq!(results.pending_len("session-b"), 1, "B 的结果应留表");
     }
 
     /// 解绑只在**代数仍相同**时生效：晚 drop 的旧守卫不得抹掉新回合的落点。
@@ -2018,13 +2125,13 @@ mod tests {
         let first = Arc::new(QueueBoundarySource::new());
         let second = Arc::new(QueueBoundarySource::new());
 
-        let old = results.bind(first.clone());
-        let _new = results.bind(second.clone());
+        let old = results.bind(first.clone(), "s1");
+        let _new = results.bind(second.clone(), "s2");
         // 旧守卫**晚于**新绑定才 drop（顺序被调度打乱时的真实情形）。
         drop(old);
 
         assert!(
-            results.deliver("sa1".into(), user_msg("x")),
+            results.deliver("s2", "sa1".into(), user_msg("x")),
             "旧守卫 drop 不得清掉新落点"
         );
         assert!(second.take().is_some(), "结果应进最新的落点");
@@ -3732,6 +3839,8 @@ mod tests {
         // 必须 > explore 上限，否则 `min` 与直接赋值不可区分。
         limits.max_rounds = 40;
         limits.context_window = 200_000;
+        // 生产侧发下来的就是 60（`DEFAULT_SOFT_ROUND_ADVICE_AT`）：不设则 min 无从区分。
+        limits.soft_round_advice_at = 60;
 
         let runner = test_runner(RecordingModel::new("m"), &base, dir, limits.clone());
 
@@ -3779,6 +3888,55 @@ mod tests {
         assert_eq!(
             general.final_report_prompt, None,
             "general 不得被加上收卷提示"
+        );
+
+        // **软提醒不得继承父级 60**（> 硬上限 16 ⇒ 永不触发）：explore 必须压到小于 16 的阈值。
+        assert_eq!(
+            explore.soft_round_advice_at, EXPLORE_SOFT_ROUND_ADVICE_AT,
+            "explore 软提醒阈值必须小于硬上限"
+        );
+        // 字面量锤死：写成 10 也不能悄悄变成 12。
+        assert_eq!(explore.soft_round_advice_at, 10, "explore 软提醒阈值锚点");
+        assert!(
+            explore.soft_round_advice_at < explore.max_rounds as usize,
+            "阈值必须小于硬上限，否则永不触发"
+        );
+        // general 仍继承父值（继承语义不得被 explore 的压缩污染）。
+        assert_eq!(
+            general.soft_round_advice_at, 60,
+            "general 必须继承父的软提醒阈值"
+        );
+
+        // 父配置更紧时，explore 不得把阈值**放宽**；父值为 0（关闭）必须保持关闭。
+        let mut tighter_limits = RunLimits::default();
+        tighter_limits.soft_round_advice_at = 3;
+        let tighter_runner = test_runner(
+            RecordingModel::new("m3"),
+            &base,
+            Arc::new(SubagentsDir::at(base.join("subagents-soft"), false)),
+            tighter_limits,
+        );
+        assert_eq!(
+            tighter_runner
+                .child_limits_for(None, SubagentMode::Explore)
+                .soft_round_advice_at,
+            3,
+            "父值更低时必须取父值（min 语义）"
+        );
+        let mut off_limits = RunLimits::default();
+        off_limits.soft_round_advice_at = 0;
+        let off_runner = test_runner(
+            RecordingModel::new("m4"),
+            &base,
+            Arc::new(SubagentsDir::at(base.join("subagents-off"), false)),
+            off_limits,
+        );
+        assert_eq!(
+            off_runner
+                .child_limits_for(None, SubagentMode::Explore)
+                .soft_round_advice_at,
+            0,
+            "0 = 关闭，explore 不得把它打开"
         );
 
         // 父配置更紧时，explore 不得把轮数**放大**。
@@ -3877,7 +4035,7 @@ mod tests {
         let sink = StdArc::new(QueueBoundarySource::new());
         // 结果落点每回合绑定（生产路径同形）；守卫活到用例末。
         let results = StdArc::new(PendingResults::default());
-        let _binding = results.bind(sink.clone());
+        let _binding = results.bind(sink.clone(), "s1");
 
         let runner = AppSubagentRunner::new(
             Some(Arc::new(model)),
@@ -3894,7 +4052,9 @@ mod tests {
             Some(sink.clone()),
             results,
             Arc::new(LiveSubagents::default()),
-        );
+        )
+        // 会话槽必须与上面的 `bind` 一致：否则结果归到空 id，进不了本用例的落点。
+        .with_session(ys_tool::SessionSlot::new("s1"));
 
         // ① `spawn` 立刻返回（不等子 agent 跑完）。
         let started = Instant::now();

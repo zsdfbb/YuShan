@@ -48,36 +48,47 @@ SubagentAsyncTool::call            apps/coding-agent/src/subagent.rs:2026
 - **分离任务**：`tokio::spawn` 的任务不随回合结束被取消 —— 回合收场后子 agent 继续跑。
 - **模型与额度在 spawn 之前解析**：`resolve_model` / `take_dispatch_slot` 都要读 `config`，
   不能带进后台；失败 ⇒ `Err`（`spawn` 返回值），**绝不静默回退到父模型**。
-- **投递表 `PendingResults`**（`apps/coding-agent/src/subagent.rs:268`）是**进程级**的：
-  以 `Arc` 经 `SubagentSetup`（`:1003`）跨 `/resume` 重建共享。
-- **补投**：每回合开头 `take_pending_results`（`apps/coding-agent/src/subagent.rs:1113`）
-  取走全部遗留结果，由 `apps/coding-agent/src/app_loop.rs:1574-1578` 推成 `Boundary::Deferred`
+- **投递表 `PendingResults`**（`apps/coding-agent/src/subagent.rs:203`）是**进程级**的：
+  以 `Arc` 经 `SubagentSetup`（`:869`）跨 `/resume` 重建共享；**按会话隔离** ——
+  `PendingResult` 与绑定落点都带会话 id（`bind` 取 `:221`；`deliver` 取 `:246`）。
+- **会话归属的读口**：`SubagentSetup` 持与后台工具 / `remember` **同一份**
+  `ys_tool::SessionSlot`（`with_session`，`apps/coding-agent/src/assembly.rs:165` 注入、
+  `apps/coding-agent/src/subagent.rs:824` 兜底），`/new` / `/resume` 写槽即同步；
+  子 agent 的会话 id 在 `spawn` 时**快照**（子收尾前用户可能已换会话）。
+- **补投**：每回合开头 `take_pending_results`（`apps/coding-agent/src/subagent.rs:932`）
+  只取**本会话**遗留结果，由 `apps/coding-agent/src/app_loop.rs:1867-1869` 推成 `Boundary::Deferred`
   进本回合边界源。
-- **本回合落点每回合绑定**：`bind_results`（`apps/coding-agent/src/subagent.rs:1105`）
-  → `bind`（`:303`）返回 `PendingResultsBinding`（`:397`），drop 时按代数解绑（`unbind`，`:316`）。
-  守卫写 `_subagent_binding`（`apps/coding-agent/src/app_loop.rs:1589`、`apps/coding-agent/src/main.rs:1955`）
+- **本回合落点每回合绑定**：`bind_results`（`apps/coding-agent/src/subagent.rs:927`）
+  → `bind`（`:221`）返回 `PendingResultsBinding`（`:326`），drop 时按代数解绑（`unbind`，`:238`）。
+  守卫写 `_subagent_binding`（`apps/coding-agent/src/app_loop.rs:1872`、`apps/coding-agent/src/main.rs:1752`）
   —— 写成 `_` 会立即 drop，落点当回合就没了。
 
 ## 3. 结果的两种到达路径
 
-`PendingResults::deliver`（`apps/coding-agent/src/subagent.rs:326`）按「此刻是否已绑定落点」二分：
+`PendingResults::deliver`（`apps/coding-agent/src/subagent.rs:246`）按「此刻是否已绑定**且属同一会话**的落点」二分：
 
 | 情形 | 行为 | 指针 |
 |---|---|---|
-| **(a) 回合还活着**（已绑定） | 直接 `sink.push(Boundary::Deferred { handle, message })` ⇒ `BasicLoop` 在下一个轮边界 append 进会话并 emit `DeferredResult` ⇒ 同一回合的下一轮就送到 | `subagent.rs:349`；`crates/ys-loop/src/basic.rs:206-215`（`Deferred` 走 append + 事件） |
-| **(b) 回合已结束**（未绑定） | 留表（入表顺序，最旧在前）+ `wake.notify_one()` ⇒ app 循环空闲分支拿到 `Wake::SubagentReturned` ⇒ **自动起一个新回合**（`run_turn_chain`，`apps/coding-agent/src/app_loop.rs:1304`），该回合开头补投 | `subagent.rs:333-346`；`apps/coding-agent/src/app_loop.rs:402`（唤醒）、`:413-445`（自动起回合） |
+| **(a) 回合还活着**（已绑定且同会话） | 直接 `sink.push(Boundary::Deferred { handle, message })` ⇒ `BasicLoop` 在下一个轮边界 append 进会话并 emit `DeferredResult` ⇒ 同一回合的下一轮就送到 | `subagent.rs:246-281`；`crates/ys-loop/src/basic.rs:206-215`（`Deferred` 走 append + 事件） |
+| **(b) 回合已结束或落点属别的会话**（未绑定 / 会话不匹配） | 留表（入表顺序，最旧在前）+ `wake.notify_one()` ⇒ app 循环空闲分支拿到 `Wake::SubagentReturned` ⇒ **自动起一个新回合**（`run_turn_chain`，`apps/coding-agent/src/app_loop.rs:343`），该回合开头补投 | `subagent.rs:252-279`；`apps/coding-agent/src/app_loop.rs:332`（唤醒）、`:343`（自动起回合） |
 
-自动回合的占位输入是 `Role::Harness` 的一条固定文本（`apps/coding-agent/src/app_loop.rs:1429`
+自动回合的占位输入是 `Role::Harness` 的一条固定文本（`apps/coding-agent/src/app_loop.rs:1758`
 的 `subagent_placeholder`），真正内容随后经 `Boundary::Deferred` 注入 —— 用户没有发言。
 
-**`has_pending()` 只读不取**（`apps/coding-agent/src/subagent.rs:357`）。它只回答「表里还有没有」，
+**会话隔离**（`apps/coding-agent/src/subagent.rs:246-305`）：`PendingResult` 带 `session`；
+落点绑定也带会话（`Option<(String, Arc<QueueBoundarySource>)>`）⇒ 未绑定、或落点属别的会话，
+结果**只留表不投出**；`has_pending(session)` / `take_pending(session)` 只读、只取本会话的条目，
+别的会话的条目原样留表（不丢弃、不过期），等它的会话回来再取。淘汰名额也按会话算
+（一个会话不得挤掉另一个会话的结果）。
+
+**`has_pending()` 只读不取**（`apps/coding-agent/src/subagent.rs:283`）。它只回答「本会话表里还有没有」，
 取走永远是 `take_pending` / `take_pending_results`。唤醒只是「可能有」：
-`notify_one` 存 permit，permit 可能跨回合残留 ⇒ `apps/coding-agent/src/app_loop.rs:417-422`
-必须复核，空则 `continue`。若 `has_pending` 改成「读出即取」，补投再取一次
+`notify_one` 存 permit，permit 可能跨回合残留 ⇒ `apps/coding-agent/src/app_loop.rs:334`
+必须复核（`SubagentSetup::has_pending_results`），空则 `continue`。若 `has_pending` 改成「读出即取」，补投再取一次
 就会把同一条结果送达两遍。
 
-**表容量**：`MAX_PENDING_RESULTS = 32`（`apps/coding-agent/src/subagent.rs:85`）。超限时淘汰最旧一条
-并落一条日志（`:334-341`）—— 完整转录仍在产物文件里。
+**表容量**：`MAX_PENDING_RESULTS = 32`（`apps/coding-agent/src/subagent.rs:71`）。超限时淘汰**本会话**最旧一条
+并落一条日志（`subagent.rs:254-271`）—— 完整转录仍在产物文件里。
 
 ## 4. `subagent_send` 通路
 
@@ -139,8 +150,8 @@ SubagentSendTool::call                          apps/coding-agent/src/subagent.r
    自动回合只存在于 TUI 的 app 循环（`Wake::SubagentReturned`）。
 4. **广播语义未做**。`subagent_send` 的 `handle` 是单个字符串，一次只投一个子 agent；
    没有「发给所有在跑的子 agent」的形态。
-5. **`PendingResults` 是进程级、会话无关**。同一进程内别的会话遗留的结果会投给当前会话
-   （`/resume` 跨会话串台属已知缺口，未做会话归属）。
+5. **`PendingResults` 按会话隔离**。结果带派发时所属会话，只投给同会话；别的会话遗留的结果
+   原样留表（不过期、不被代收），等它的会话回来再补投。`/new` / `/resume` 后新会话看不到旧会话的结果。
 6. **两个不同的上限**。回合总**派发次数**由 `take_dispatch_slot`（`apps/coding-agent/src/subagent.rs:1344`）封顶（`DEFAULT_MAX_DISPATCHES_PER_TURN = 16`，`:37`），
    超出 ⇒ `Err`（**不排队**）；回合内**并行槽位**数另由 `max_parallel_tools` 控制，
    超出的**工具调用**在批内排队（提示词里的 “extra calls queue” 说的是后者）。

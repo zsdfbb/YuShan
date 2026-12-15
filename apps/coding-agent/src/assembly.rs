@@ -160,7 +160,9 @@ impl AgentFactory {
             self.subagent_live.clone(),
         )
         .with_explore_prompt(explore_prompt)
-        .with_handles(self.subagent_handles.clone());
+        .with_handles(self.subagent_handles.clone())
+        // 与后台工具 / `remember` 共用同一份会话槽：`/new` / `/resume` 写槽即同时刷新子 agent 结果的会话归属。
+        .with_session(self.session.clone());
 
         // 父表 = 基础 11 元 + `bash_bg` + 派发工具 + `todo` **追加末位**（追加段只能长在子表之后 ⇒ 父 JSON 仍以子 JSON 去末尾 `]` 开头；后台结果由注册表主动投递，故无 `bash_poll`）。
         let mut tools: Vec<Box<dyn Tool>> = base_tools;

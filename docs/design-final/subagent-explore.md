@@ -38,6 +38,11 @@ apps/coding-agent/src/assembly.rs     build 装配 explore_specs / explore_promp
 `max_rounds` / 子墙钟预算取 `min`（`child_limits_for`、`ChildTask::execute`）；`general` 不受影响。
 两者是**或**关系：任一先到即触发收卷。
 
+**软提醒**：`EXPLORE_SOFT_ROUND_ADVICE_AT = 10`（`subagent.rs:36`）—— 硬上限的 2/3，留 6 轮收尾余量。
+`child_limits_for` 取 `min(父值, 10)`（`subagent.rs:1188-1190`）：父配置更低时听父的，`0`（关闭）保持关闭。
+不设则继承父级默认 60 > 16 ⇒ 该提醒**永不触发**。它只是往下一轮请求末尾补一条提醒、不终止回合
+（与 `final_report_prompt` 的一次性硬终止是两回事，别混）。
+
 **收卷轮**（`final_report_prompt`）：预算到点后**不直接切断**，而是注入一条收卷指令
 （`EXPLORE_FINAL_REPORT_PROMPT` + 固定尾句，要求先回答、再列 `file:line` 级发现、并标明
 未能确认的部分），再跑一轮。收卷轮**保留原工具表** —— `tools` 在请求最前面，一变即整段

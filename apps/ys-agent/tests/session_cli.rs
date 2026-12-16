@@ -90,7 +90,7 @@ fn isolate(cmd: &mut Command, roots: &Roots) {
 
 /// 已套好隔离的 Command（供需要额外 env 的组 3 追加）。
 fn isolated_command(roots: &Roots) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     isolate(&mut cmd, roots);
     cmd
 }
@@ -119,9 +119,9 @@ fn run_guarded_cmd(mut cmd: Command, argv: &[&str]) -> Output {
     });
 
     match rx.recv_timeout(CHILD_TIMEOUT) {
-        Ok(out) => out.expect("spawn ys-coding-agent"),
+        Ok(out) => out.expect("spawn ys-agent"),
         Err(_) => panic!(
-            "ys-coding-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
+            "ys-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
              （必须表现为失败，而非测试挂死）"
         ),
     }

@@ -3,7 +3,7 @@ name = "ys-weixin-channel"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "微信 iLink 通道：把本机 ys-coding-agent --json 接到手机微信"
+description = "微信 iLink 通道：把本机 ys-agent --json 接到手机微信"
 publish = false
 
 # 叶子 crate：不依赖任何 `ys-*`，与 agent 只经进程边界（argv + env + stdout）耦合。

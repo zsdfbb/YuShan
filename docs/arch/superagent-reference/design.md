@@ -57,7 +57,7 @@
 中间缺那句「系统判定还没完 ⇒ 再推一次」。
 
 **已经走了一半**：`bash_bg` 完成与子 agent 完成都会**自动起一个新回合**
-（`Wake::BackgroundReturned` / `Wake::SubagentReturned`，`apps/coding-agent/src/app_loop.rs:402`
+（`Wake::BackgroundReturned` / `Wake::SubagentReturned`，`apps/ys-agent/src/app_loop.rs:402`
 的 `select!` 臂 → `:413` 的 `Wake::SubagentReturned` 分支）。
 但那两条的触发源都是「某个后台任务干完了」，不是「工作还没完」。
 
@@ -82,7 +82,7 @@
 与 `UserMessage` 分开（`crates/ys-event/src/event.rs:43`）。**规则是对的。**
 
 **差距的本质**：事实的**归属**与**寿命**都绑在了最短命的那个单位上。
-`PendingResults` 是内存 `Vec`（`apps/coding-agent/src/subagent.rs:296`），进程退即丢；
+`PendingResults` 是内存 `Vec`（`apps/ys-agent/src/subagent.rs:296`），进程退即丢；
 表满 32 条（`:85`）就**淘汰最旧一条**（`:334`）；且它进程级、不区分会话
 （同类边界见 `docs/TODO.md` §D）。
 
@@ -193,12 +193,12 @@
 
 | 项 | 今天的形态 | 为什么不是核心 |
 |---|---|---|
-| 结果落盘 | 内存 `Vec`，满 32 条淘汰最旧（`apps/coding-agent/src/subagent.rs:296`、`:334`） | 落盘是寿命问题；寿命服务于不变量 B，本身不产生新语义 |
+| 结果落盘 | 内存 `Vec`，满 32 条淘汰最旧（`apps/ys-agent/src/subagent.rs:296`、`:334`） | 落盘是寿命问题；寿命服务于不变量 B，本身不产生新语义 |
 | 会话归属 | 进程级、不区分会话 | 同上 |
-| 单回合模式补投 | `-p` / `--json` 回合结束即失效：落点照绑（`apps/coding-agent/src/main.rs:2027`），但「本回合专属的边界源」随函数返回销毁，结果落表后**没有下一回合可补投**（同一处注释 `:2029-2032`） | 同上 |
-| 准入闸 | 派发次数超限即 `Err`、不排队（`take_dispatch_slot`，`apps/coding-agent/src/subagent.rs:1310`）；无运行期并发闸 | 是资源管理，不是执行语义。⚠️ 做的时候必须区分**准入拒绝**与**运行失败**（槽满不算故障），照 `007-architecture.md` § Effects 的 `Later` |
+| 单回合模式补投 | `-p` / `--json` 回合结束即失效：落点照绑（`apps/ys-agent/src/main.rs:2027`），但「本回合专属的边界源」随函数返回销毁，结果落表后**没有下一回合可补投**（同一处注释 `:2029-2032`） | 同上 |
+| 准入闸 | 派发次数超限即 `Err`、不排队（`take_dispatch_slot`，`apps/ys-agent/src/subagent.rs:1310`）；无运行期并发闸 | 是资源管理，不是执行语义。⚠️ 做的时候必须区分**准入拒绝**与**运行失败**（槽满不算故障），照 `007-architecture.md` § Effects 的 `Later` |
 | 健康统计 | 无；连续失败无汇总 | 可观察性的配套 |
-| 状态板 | `LiveSubagents::count` 是 `#[cfg(test)]`（`apps/coding-agent/src/subagent.rs:524-525`） | 价值取决于有没有人看。**先有 §4 的事实可推导，它才有意义** |
+| 状态板 | `LiveSubagents::count` 是 `#[cfg(test)]`（`apps/ys-agent/src/subagent.rs:524-525`） | 价值取决于有没有人看。**先有 §4 的事实可推导，它才有意义** |
 
 ---
 
@@ -210,7 +210,7 @@
 | 域级两阶段判定（确定性门 + 模型研判） | 判断归上层。我们只送事实 |
 | 常驻服务、SQLite 持久域、outbox 回执、schema 迁移 | 我们是库 + 单进程 CLI |
 | 动态插件注册 | ADR-0021 有意推迟 |
-| 子 agent 嵌套（深度 >1） | 子表 `General` 即基础 9 元（`apps/coding-agent/src/subagent.rs:1409` 的 `child_tools`），无二次派发工具 ⇒ 深度恒 1。**是选择**：深度 >1 会把「谁占槽位」变成二维，而我们连一维的闸都还没有 |
+| 子 agent 嵌套（深度 >1） | 子表 `General` 即基础 9 元（`apps/ys-agent/src/subagent.rs:1409` 的 `child_tools`），无二次派发工具 ⇒ 深度恒 1。**是选择**：深度 >1 会把「谁占槽位」变成二维，而我们连一维的闸都还没有 |
 
 ---
 

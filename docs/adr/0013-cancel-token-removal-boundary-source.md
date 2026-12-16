@@ -91,9 +91,9 @@ pub trait BoundarySource: Send + Sync {
 
 - **波及面广（~110 处调用点）**：`CancelToken` 的移除牵动 `ys-core` / `ys-component` / `ys-loop` /
   `ys-runtime` / `adapters/tools-basic`；`Inbox` 的移除动 `ys-component` / `ys-loop` / `ys-runtime` /
-  `apps/coding-agent`。这不是「加一个类型」，是**一次拓扑替换**。
+  `apps/ys-agent`。这不是「加一个类型」，是**一次拓扑替换**。
 - **`ys-runtime` 的 actor 测试重写**：`tests/actor_run.rs`（7 条，测 `Agent::run(inbox)` 自转）删除；
-  多回合 / followUp 语义上移到 `apps/coding-agent/src/app_loop.rs`，等价覆盖落在该模块的测试
+  多回合 / followUp 语义上移到 `apps/ys-agent/src/app_loop.rs`，等价覆盖落在该模块的测试
   与 `crates/ys-runtime/tests/run_turn_boundary.rs`（`run_turn` + `BoundarySource`）。
 - **`Agent` 公开面收窄**：只剩 `run_turn` + 只读查询（`tool_names` / `context_window`）。
   `run` / `RunSummary` / `cancel` / `cancel_handle` 全删 —— `Agent` 更纯粹地是「无状态执行器」（ADR-0010 结论不变）。

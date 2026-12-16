@@ -6,7 +6,7 @@
 
 ## 上下文
 
-YuShan coding-agent 的 TUI (`apps/coding-agent/src/tui.rs`) 是极简 REPL：启动 banner + `> ` 提示符 + 打印 AI 回复。**完全没有状态展示**——用户不知道当前用的是什么模型、累计消耗多少 token、本轮是正常完成还是触发了 MaxRounds。
+YuShan coding-agent 的 TUI (`apps/ys-agent/src/tui.rs`) 是极简 REPL：启动 banner + `> ` 提示符 + 打印 AI 回复。**完全没有状态展示**——用户不知道当前用的是什么模型、累计消耗多少 token、本轮是正常完成还是触发了 MaxRounds。
 
 每次 `RunResult` 在 `tui.rs:54-68` 被消费后，`usage` / `rounds` / `stop_reason` 字段被丢弃。
 

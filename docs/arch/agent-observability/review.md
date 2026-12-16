@@ -25,7 +25,7 @@
 
 ### R1 · 设计声称「子 agent 的 usage 自然可见」—— **事实错误**（影响 高 / 可能性 已发生）
 
-**证据**：`apps/coding-agent/src/subagent.rs:4` 明写
+**证据**：`apps/ys-agent/src/subagent.rs:4` 明写
 
 > `子事件**不进**父事件流（`NoopEventSink`）`
 
@@ -65,7 +65,7 @@
 
 ### R4 · `process::exit` 有 **14 处**，flush 极易漏（影响 中高 / 可能性 中高）
 
-`apps/coding-agent/src/main.rs` 里 `std::process::exit` 出现 **14 次**。
+`apps/ys-agent/src/main.rs` 里 `std::process::exit` 出现 **14 次**。
 `process::exit` 不跑析构 ⇒ 任何一条漏调 `debug.flush()` 就丢队列尾部。
 
 设计只说"所有退出路径必须显式 flush"，没有给出**结构保证**。

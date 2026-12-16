@@ -301,7 +301,7 @@ let parallel_ok = pending.len() > 1
 ### 模块边界
 
 ```text
-apps/coding-agent
+apps/ys-agent
 ├── app_loop.rs      回合循环 / Request 分发 / 边界 / 计时 / debug 收尾
 ├── prompt.rs        system prompt 派生（cwd 契约、并发槽位文案、压缩口径）
 ├── toolset.rs       工具装配 + 「并发准入表」断言
@@ -408,7 +408,7 @@ Request::Prompt
   - `execution-efficiency` 的后台命令机制**已落地**（`bash_bg`/`bash_poll`）⇒
     subagent 异步化可复用其形态，不必新造机制。
   - `CompactPolicy` 的 `keep_ratio` / `trigger_ratio` 是**可配置项**
-    （`Config::compact_policy()`，`apps/coding-agent/src/config.rs`）⇒
+    （`Config::compact_policy()`，`apps/ys-agent/src/config.rs`）⇒
     调参是**零代码改动**的可行手段，应先于改算法。
 - **组织**：
   - 本仓约定：设计 → 实现 → 归档三段走；实现顺序遵循路线图

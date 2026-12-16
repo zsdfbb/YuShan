@@ -2532,7 +2532,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ys-coding-agent"
+name = "ys-agent"
 version = "0.0.2"
 dependencies = [
  "async-trait",

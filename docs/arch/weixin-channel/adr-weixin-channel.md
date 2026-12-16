@@ -12,7 +12,7 @@
 希望 YuShan 能连接微信：在微信里给一个 Bot 发消息，驱起 YuShan 的一个回合，结果发回微信。
 
 这件事本仓已有先例：G4「连接飞书」被判为已闭环，理由是**入站由仓外的桥项目负责** ——
-`../YuShan-lark-agent-bridge` 每条飞书消息 spawn 一个 `ys-coding-agent --json` 进程跑回合。
+`../YuShan-lark-agent-bridge` 每条飞书消息 spawn 一个 `ys-agent --json` 进程跑回合。
 
 微信的技术底座是 iLink HTTP 协议（5 个端点，HTTPS + JSON，无 WebSocket），两块参考实现已存在：
 `tmp/openclaw-weixin`（腾讯官方，协议权威）与 `tmp/pi-weixin-bridge`（第三方常驻桥，工程形态参考）。
@@ -21,11 +21,11 @@
 
 ### 决定性事实
 
-`apps/coding-agent/` **没有 `lib.rs`**（binary-only）⇒ 任何 `crates/` 成员都不能依赖它。
-所以「在 crate 里写微信 + 让 `ys-coding-agent` 集成」的真实形态是：协议客户端进 crate，
+`apps/ys-agent/` **没有 `lib.rs`**（binary-only）⇒ 任何 `crates/` 成员都不能依赖它。
+所以「在 crate 里写微信 + 让 `ys-agent` 集成」的真实形态是：协议客户端进 crate，
 而**驱动逻辑（登录态、会话映射、出站切分、并发、重启恢复）仍要落进 6919 行的 `main.rs`**。
 
-`apps/coding-agent/src/app_loop.rs:227` 的 `run` 有 20 个参数，其中三个把它钉死在 TUI 上
+`apps/ys-agent/src/app_loop.rs:227` 的 `run` 有 20 个参数，其中三个把它钉死在 TUI 上
 （`Outbound<CodingView>` + 双信道）；唯一可复用的 `run_single_turn` 是私有函数。
 真要进程内跑，前置工作是**把 `Wiring` / `AgentFactory` / `run_single_turn` 抽成 lib** —— 那是重构，
 不是「加一个 crate」。
@@ -34,20 +34,20 @@
 
 ## 决策
 
-### D1. 形态：本仓新增 `apps/weixin-channel/`，spawn `ys-coding-agent --json`
+### D1. 形态：本仓新增 `apps/weixin-channel/`，spawn `ys-agent --json`
 
 不选另外两条：
 
 - **纯仓外桥（A）**：与 G4 完全同构、边际成本近乎 0，但它是**另一个仓库**，享受不到本仓的
   `cargo clippy` / `par-test.sh` / 版本对齐。
-- **进程内集成（B）**：需要前置重构 6919 行 `main.rs`；且把 `ys-coding-agent` 从「编码 agent」
+- **进程内集成（B）**：需要前置重构 6919 行 `main.rs`；且把 `ys-agent` 从「编码 agent」
   变成「多租户聊天守护进程」，与「最小核心」「不做安全」的硬约束冲突。
 
 A′（新 app + spawn）取两边代价小的一边：**新二进制进本仓 workspace，但不改任何现有 crate**。
 
 ### D2. 语言：Rust
 
-iLink 只有 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全在 `ys-coding-agent` 一侧。
+iLink 只有 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全在 `ys-agent` 一侧。
 本仓已有 `reqwest` 0.12。
 
 **硬约束：不引第二套 TLS 栈。** 只用 `reqwest` 默认的 native-tls，绝不加 `rustls-tls`
@@ -99,11 +99,11 @@ iLink 只有 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全
 与参考实现**相反**：`pi-weixin-bridge` 未配置时 `allowed=true, admin=true, permission="full"`。
 对「能给 bot 发消息即可在你机器上执行命令」的场景，默认允许是不可接受的默认值。
 
-⚠️ A′ 是**独立进程**，有自己的信任边界 ⇒ **不能指望 `ys-coding-agent` 侧兜底**。
+⚠️ A′ 是**独立进程**，有自己的信任边界 ⇒ **不能指望 `ys-agent` 侧兜底**。
 
 ### D7. 审批恒 `AutoApprove`
 
-`ys-coding-agent` 侧已硬编码 `AutoApprove`（`apps/coding-agent/src/main.rs:1092`），
+`ys-agent` 侧已硬编码 `AutoApprove`（`apps/ys-agent/src/main.rs:1092`），
 且 YuShan 无 sandbox CLI 面 —— 在微信里做逐条确认只是**假审批**。沿用飞书桥同一结论。
 
 ### D8. `/stop` 只能是整回合
@@ -149,7 +149,7 @@ iLink 只有 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全
 
 - **`crates/` 零改动**：A′ 的边界是那份已冻结的 `--json` 契约，不新增跨 crate 耦合。
 - **故障隔离**：桥崩不影响 agent，agent 崩不影响登录态；改 iLink 代码只重启桥。
-- **可测试**：与 `apps/coding-agent/tests/headless_contract.rs` 同形，端口级 mock 即可覆盖 S1–S6。
+- **可测试**：与 `apps/ys-agent/tests/headless_contract.rs` 同形，端口级 mock 即可覆盖 S1–S6。
 - **定位清晰**：agent 还是 agent，通道还是通道。下一个 Discord / Slack 走同一条路。
 
 ### 负面（必须接受）

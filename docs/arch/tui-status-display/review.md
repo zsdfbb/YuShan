@@ -36,7 +36,7 @@
 | 检查项 | 判断 | 关键发现 |
 |--------|------|----------|
 | 2.1 模块边界 | 🟢 | `status.rs`（数据）+ `format.rs`（渲染）+ `tui.rs`（编排）三层职责清晰，单向依赖：`tui.rs → status.rs/format.rs → agent-core/agent-loop`。无循环依赖风险 |
-| 2.2 接口稳定性 | 🟢 | **不扩展 crate 公共 API** 是核心决策，避免污染 `Agent` / `Usage` / `StopReason` 契约。新增模块全在 `apps/coding-agent/` 内，崩溃影响面有限 |
+| 2.2 接口稳定性 | 🟢 | **不扩展 crate 公共 API** 是核心决策，避免污染 `Agent` / `Usage` / `StopReason` 契约。新增模块全在 `apps/ys-agent/` 内，崩溃影响面有限 |
 | 2.3 测试难度 | 🟢 | `format_tokens` / `status_symbol` / `format_cwd_tilde` / `TurnStats::accumulate` 全部纯函数 + 注入式 `&mut W: Write`，可灌 `Vec<u8>` 测试，无需 mock |
 | 2.4 错误传播 | 🟢 | `&mut W: Write` 返回 `io::Result<()>`，错误可向上传播至 `run_interactive` 的 `Result<(), Box<dyn Error>>`。当前 tui.rs 已用相同模式（`io::stdout().flush()?`）|
 | 2.5 并发安全 | 🟢 | REPL 单线程，无锁无 channel。`TurnStats` 栈上 owned，`&mut` 借用 |
@@ -50,14 +50,14 @@
 | 3.1 概念一致性 | 🟢 | 术语与 codebase 对齐：`TurnStats`（vs Pi `usage-totals`）/ `RunResult` / `StopReason` / `Usage` 全部沿用现有命名 |
 | 3.2 抽象层次 | 🟢 | 数据（status.rs）/ 渲染（format.rs）/ 编排（tui.rs）分层清晰；无 trait object 引入；不存在「过度抽象」 |
 | 3.3 文档完整度 | 🟡 | 🟡 context.md / design.md / ADR 三件套齐全；但 `format.rs` / `status.rs` 的 doc comment 规范需在实现时明确（建议每个 pub 函数 1 行 `///`）|
-| 3.4 新人上手 | 🟢 | 改动集中在 `apps/coding-agent/`，新人读 3 个新文件 + tui.rs 改动即可理解；`prompt.rs` 复用声明需修正（见事实核查）|
+| 3.4 新人上手 | 🟢 | 改动集中在 `apps/ys-agent/`，新人读 3 个新文件 + tui.rs 改动即可理解；`prompt.rs` 复用声明需修正（见事实核查）|
 
 ### 4. 性能与可靠性
 
 | 检查项 | 判断 | 关键发现 |
 |--------|------|----------|
 | 4.1 性能模型 | 🟢 | 文本输出量级 < 100 字节/秒；`saturating_add` 一次 / turn；零分配路径（`String::with_capacity(64)` 可选但非必须）。绝对热路径在 LLM 调用（秒级），展示层纳秒级无关紧要 |
-| 4.2 故障模式 | 🟢 | 故障域隔离在 `apps/coding-agent/`，不影响 `crates/`；`format.rs` 内部 `writeln!` 失败 → `io::Result` 上抛 → 触发 REPL 退出（与现有 flush 失败同路径） |
+| 4.2 故障模式 | 🟢 | 故障域隔离在 `apps/ys-agent/`，不影响 `crates/`；`format.rs` 内部 `writeln!` 失败 → `io::Result` 上抛 → 触发 REPL 退出（与现有 flush 失败同路径） |
 | 4.3 可观测性 | 🟡 | 🟡 当前不记录 banner / summary 的输出到日志（仅 stdout）。如果未来加 telemetry，summary 中的 token 数字正是想要的 metric——但 v0 不需要 |
 | 4.4 退化策略 | 🟢 | `format_cwd_tilde` 在 HOME 不存在时退化到绝对路径（设计明确）；`(not configured)` 在 provider/model 缺失时退化（设计明确）；`saturating_add` 防止累计溢出（设计明确） |
 

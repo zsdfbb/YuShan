@@ -54,7 +54,7 @@
 
 见 [`context.md`](./context.md) §约束（技术 / 性能 / 演进 / 组织）全文。此处只强调三条**承重**的：
 
-1. **工具表是进程级**（`apps/coding-agent/src/main.rs:2618` 建工厂一次，`apps/coding-agent/src/assembly.rs:100` 装表一次，
+1. **工具表是进程级**（`apps/ys-agent/src/main.rs:2618` 建工厂一次，`apps/ys-agent/src/assembly.rs:100` 装表一次，
    `/new` 只换 session）⇒ 任何跨轮状态**默认跨会话存活**，必须有显式清理边界。
 2. **`Tool::call(&self, …)` 无状态**，`ToolContext` 的**三个可选挂载点**（`boundary` / `summarizer` / `subagent`）全是**只读借用**（`crates/ys-tool/src/context.rs:8-26`），
    且 `ToolContext` 由 `BasicLoop` **逐次构造**（`crates/ys-loop/src/basic.rs` 的 Step 9）⇒ **没有会话级持有者**。
@@ -134,7 +134,7 @@
    （`crates/ys-tool/src/truncate.rs:131`）对「测试失败在开头」不友好 —— 这正是模型补跑一遍的直接诱因。
    后台工具改用**头尾混合**（同一 `MAX_BYTES` / `MAX_LINES` 预算内取头 1/4 + 尾 3/4），
    并把输出**落成真实文件**交给已有的 `read` / `grep` 工具取任意片段
-   （`webfetch` 已是同一形态的先例，`apps/coding-agent/src/prompt.rs` 的 webfetch 条目）。
+   （`webfetch` 已是同一形态的先例，`apps/ys-agent/src/prompt.rs` 的 webfetch 条目）。
 3. **轮询不许重读整份输出。** 每次只读「上次交付位置 → 当前文件尾」，单次读**恒 ≤ 50 KiB**
    （与 `MAX_BYTES` 同额），总拷贝量 O(n) 而非 O(n²)。
 
@@ -155,7 +155,7 @@
 | **父表元素数** | 10（不变） | 11 | 12 |
 | **子表元素数** | 9 | 9 | 9 |
 | **「不做后台时逐字节不变」** | ✗ `bash` 的 spec 变了 + `required` 放宽 | ✗ `bash` 的 spec 变了 | ✔ **`bash` 一字不改** |
-| **工具表指纹锚点** | ✗ 必重锚（`0xeced4483ff29ef22`） | ✗ 必重锚 | ✔ **不动**（锚点只覆盖 `build_tools` 的 9 元，`apps/coding-agent/src/toolset.rs:601-606`） |
+| **工具表指纹锚点** | ✗ 必重锚（`0xeced4483ff29ef22`） | ✗ 必重锚 | ✔ **不动**（锚点只覆盖 `build_tools` 的 9 元，`apps/ys-agent/src/toolset.rs:601-606`） |
 | **核心 crate 改动** | 0 | **4**（`ys-tool` / `ys-component` / `ys-runtime` / `ys-loop`） | **2 crate / 3 处**（`ys-tool` 加 `head_tail` + `ToolContext` 字段；`ys-loop` 填一处） |
 | **新 trait / 新挂载点** | 0 / 0 | **2 / 1** | 0 / 0 |
 | **新增文件** | 1 | 4 | 2 |
@@ -215,7 +215,7 @@ round 10 工具 31.3s、round 11 工具 27.1s（**同一条命令跑两遍**，�
 
 ⇒ 真正的杠杆是**提示词**（「把 `bash_poll` 与其它调用放进同一条消息」），
 不是并发闸门。验收指标随之改为：**每回合 `bash_poll` 所在的 assistant 消息里有几个工具调用**
-（`apps/coding-agent/src/round_clock.rs` 的逐调用记录已能给出批内序列）。
+（`apps/ys-agent/src/round_clock.rs` 的逐调用记录已能给出批内序列）。
 
 **校正 3 · `bash_poll` 的 `is_concurrency_safe` 应判 `false`（偏离候选 C）。**
 
@@ -281,7 +281,7 @@ round 10 工具 31.3s、round 11 工具 27.1s（**同一条命令跑两遍**，�
 **两处都要填**（各填各自的工具预算，语义正确：预算本就是**按工具**的）。
 
 为什么仍走 `ToolContext` 而不是在工具里缓存预算：预算**每回合刷新**
-（`apps/coding-agent/src/app_loop.rs` 每回合重算 limits），而工具是**建表期产物**
+（`apps/ys-agent/src/app_loop.rs` 每回合重算 limits），而工具是**建表期产物**
 ⇒ 任何在工具里缓存预算的静态做法都会过期。
 
 ⇒ 对 §3.4「B 的 blast radius」的**重新记账**：B 要改 **4** 个 crate 的签名，
@@ -330,14 +330,14 @@ round 10 工具 31.3s、round 11 工具 27.1s（**同一条命令跑两遍**，�
 | `adapters/tools-basic/src/bash.rs`（超时分支） | **修 D1/D2**：内层 deadline = `min(模型值, 外层预算 − Δ)`；**模型未传 `timeout` 时也用外层预算** ⇒ 到点必走**杀进程组**的那条分支，不再依赖 future 被 drop 时的 `kill_on_drop`。 |
 | `adapters/tools-basic/src/proc_group.rs`（新增） | **进程组内核的共享落点**：同步 `kill_group(pid)` + 「必须先杀后收」的告诫（`bash.rs:158-162`） |
 | `adapters/tools-basic/src/lib.rs:1-17` | 加 `background` / `bg_tools` / `bg_output` / `proc_group` 四个 `pub mod` 与 re-export |
-| `apps/coding-agent/src/assembly.rs:117-119` | 父表在 `subagent` **之前**插入 `bash_bg` + `bash_poll` ⇒ 父表 12 元，**子表 9 元仍是父 JSON 的字节前缀**（保住 `apps/coding-agent/src/assembly.rs:117` 注释记的缓存性质）。 |
-| `apps/coding-agent/src/assembly.rs:81` | `AgentFactory::new` 多收一个 `Arc<BackgroundTasks>`（与工作区无关 ⇒ 属 `AgentFactory` 冻结的那类量） |
-| `apps/coding-agent/src/main.rs:2618` | 创建 `Arc<BackgroundTasks>`（进程级）+ 启 sweeper |
-| `apps/coding-agent/src/main.rs:2058` | `std::process::exit(code)` **之前**显式 `kill_all(全部)`（该行跳过析构 ⇒ `Drop` 兜底在此路径无效） |
-| `apps/coding-agent/src/app_loop.rs:555` / `:620` / `:1034` | 三个清理点：`/new` → `kill_all(session)` + 删会话输出目录；`/resume` → `kill_all(session)`；`Boundary::Abort` → `kill_all(session)` |
-| `apps/coding-agent/src/prompt.rs` | 两条 guideline（§4.6） |
-| `apps/coding-agent/src/debug_log.rs` | **四个**度量字段（§6.1）—— 三个的原始数据**已有**，只有「重复命令数」要**新增 `command_fp` 字段** |
-| `apps/coding-agent/src/assembly.rs`（新增断言） | **父表前缀不变量的真实守卫**：断言真实父表 JSON 以「子表 JSON 去末尾 `]`」开头、且 `subagent` 仍是**末位**（现有 `apps/coding-agent/src/toolset.rs:596` 的测试**自己拼**父表 ⇒ 插入新工具后它照样全绿，却不再描述真实父表）。 |
+| `apps/ys-agent/src/assembly.rs:117-119` | 父表在 `subagent` **之前**插入 `bash_bg` + `bash_poll` ⇒ 父表 12 元，**子表 9 元仍是父 JSON 的字节前缀**（保住 `apps/ys-agent/src/assembly.rs:117` 注释记的缓存性质）。 |
+| `apps/ys-agent/src/assembly.rs:81` | `AgentFactory::new` 多收一个 `Arc<BackgroundTasks>`（与工作区无关 ⇒ 属 `AgentFactory` 冻结的那类量） |
+| `apps/ys-agent/src/main.rs:2618` | 创建 `Arc<BackgroundTasks>`（进程级）+ 启 sweeper |
+| `apps/ys-agent/src/main.rs:2058` | `std::process::exit(code)` **之前**显式 `kill_all(全部)`（该行跳过析构 ⇒ `Drop` 兜底在此路径无效） |
+| `apps/ys-agent/src/app_loop.rs:555` / `:620` / `:1034` | 三个清理点：`/new` → `kill_all(session)` + 删会话输出目录；`/resume` → `kill_all(session)`；`Boundary::Abort` → `kill_all(session)` |
+| `apps/ys-agent/src/prompt.rs` | 两条 guideline（§4.6） |
+| `apps/ys-agent/src/debug_log.rs` | **四个**度量字段（§6.1）—— 三个的原始数据**已有**，只有「重复命令数」要**新增 `command_fp` 字段** |
+| `apps/ys-agent/src/assembly.rs`（新增断言） | **父表前缀不变量的真实守卫**：断言真实父表 JSON 以「子表 JSON 去末尾 `]`」开头、且 `subagent` 仍是**末位**（现有 `apps/ys-agent/src/toolset.rs:596` 的测试**自己拼**父表 ⇒ 插入新工具后它照样全绿，却不再描述真实父表）。 |
 | `AGENTS.md` | 环境变量段登记 `YUSHAN_BG_DIR`（**须绝对路径**，与 `YUSHAN_FETCHED_DIR` 同规矩）。AGENTS.md 是「每一轮都需要」的入口文件 ⇒ 新环境变量不登记就等于不存在。 |
 
 **零改动**：`ys-core` / `ys-event` / `ys-protocol` / `ys-model` / `ys-session` /
@@ -485,7 +485,7 @@ pub struct ToolContext<'a> {
 ```
 
 **为什么是它，而不是工具自己缓存预算**：预算**每回合刷新**
-（`apps/coding-agent/src/app_loop.rs` 每回合重算 limits），而工具是**建表期产物**
+（`apps/ys-agent/src/app_loop.rs` 每回合重算 limits），而工具是**建表期产物**
 ⇒ 工具里缓存的任何预算都会过期。
 
 **字段名与既有命名的关系**：`ToolContext` 现有 5 个字段，其中**可选挂载点 3 个**
@@ -641,18 +641,18 @@ poll 时核对**是第二道：即便某个清理点漏了（新增清理路径�
 **落盘目录**：`<bg_root>/<session_id>/bg<N>.log`。`bg_root` = `$YUSHAN_BG_DIR`（**须绝对路径**，
 与 `YUSHAN_FETCHED_DIR` 同规矩）或 `<temp_dir>/yushan-bg`。
 **不用相对路径** —— coding agent 的 CWD 就是用户的仓库，相对路径会把产物落进用户的 git 工作区
-（`apps/coding-agent/src/main.rs` 的 fetched 目录约定已把这条理由写死）。
+（`apps/ys-agent/src/main.rs` 的 fetched 目录约定已把这条理由写死）。
 会话目录在 `/new` 时整体删除；`bg_root` 下残留旧目录在**启动期**清扫（照 `sweep_fetched` 的形态）。
 
 **六个清理点**（时机各不相同，全部显式）
 
 | 时机 | 落点 | 动作 |
 |---|---|---|
-| **abort** | `apps/coding-agent/src/app_loop.rs:1034` 的 `Boundary::Abort` 臂 | `kill_all(session)` |
+| **abort** | `apps/ys-agent/src/app_loop.rs:1034` 的 `Boundary::Abort` 臂 | `kill_all(session)` |
 | **回合预算到点** | `app_loop.rs` 的 `sleep_until(deadline)` 臂（同样 push `Boundary::Abort`） | 同一路径 ⇒ 同样 `kill_all(session)` |
-| **`/new`** | `apps/coding-agent/src/app_loop.rs:555`（换会话**之前**） | `kill_all(session)` + 删除该会话输出目录 |
-| **`/resume`** | `apps/coding-agent/src/app_loop.rs:620`（恢复成功后） | `kill_all(session)`（旧工作区的命令对新工作区无意义） |
-| **进程退出** | `apps/coding-agent/src/main.rs:2058` **之前** | `kill_all(全部)`（`std::process::exit` 不跑析构 ⇒ `Drop` 兜底在此路径无效） |
+| **`/new`** | `apps/ys-agent/src/app_loop.rs:555`（换会话**之前**） | `kill_all(session)` + 删除该会话输出目录 |
+| **`/resume`** | `apps/ys-agent/src/app_loop.rs:620`（恢复成功后） | `kill_all(session)`（旧工作区的命令对新工作区无意义） |
+| **进程退出** | `apps/ys-agent/src/main.rs:2058` **之前** | `kill_all(全部)`（`std::process::exit` 不跑析构 ⇒ `Drop` 兜底在此路径无效） |
 | **panic（unwind）** | `impl Drop for BackgroundTasks` | 兜底杀全部进程组（`Drop` 只能用同步 kill） |
 
 **为什么不用 `ToolContext` 的第 4 个挂载点**（Q3 的答案）：
@@ -666,8 +666,8 @@ poll 时核对**是第二道：即便某个清理点漏了（新增清理路径�
 > （`Option<Duration>`，Copy，无生命周期），**不是**「挂载点持有会话级状态」。
 > 两者是不同的事：**预算**要穿过 `ToolContext`，**会话级持有者**不能。
 
-**子 agent**：子表 9 元（`apps/coding-agent/src/assembly.rs:99` 的 base 9 +
-`apps/coding-agent/src/subagent.rs:400` 的子表装配）**不含** bg 工具 ⇒ 子 agent **天然没有**该能力。
+**子 agent**：子表 9 元（`apps/ys-agent/src/assembly.rs:99` 的 base 9 +
+`apps/ys-agent/src/subagent.rs:400` 的子表装配）**不含** bg 工具 ⇒ 子 agent **天然没有**该能力。
 （这比候选 B 的「挂载点为 `None` ⇒ 明确错误」更简单：工具压根不存在。）
 
 ### 4.6 模型可见契约
@@ -747,7 +747,7 @@ Collect it with bash_poll(handle="bg7"). The command is killed when this session
    **上限 20 而不是 60**：一次模型往返实测均值 17.3s ⇒ 等 60s 只为省一次往返，期望为负；
    20s 仍小于一次往返。等待用 `tokio::time::sleep`，不阻塞 runtime 线程。
 
-**两条 guideline**（`apps/coding-agent/src/prompt.rs` 的 `tool_guidelines`，按工具名派生）：
+**两条 guideline**（`apps/ys-agent/src/prompt.rs` 的 `tool_guidelines`，按工具名派生）：
 
 ```
 - Run a command that takes more than a few seconds with bash_bg, then keep working; collect it
@@ -789,16 +789,16 @@ Collect it with bash_poll(handle="bg7"). The command is killed when this session
 |---|---|
 | `bash` 的命令执行语义 | **不变** —— 只把 `kill -9 -<pid>` 的实现提取共享（`adapters/tools-basic/src/bash.rs:167`），命令串、cwd 契约、进程组、`kill_on_drop` 全不动 |
 | `bash` 的输出字节 | **不变** —— 截断仍走 `ys_tool::tail`（`adapters/tools-basic/src/bash.rs:49` → `crates/ys-tool/src/truncate.rs:131`）；新增的 `head_tail` **只被新工具调用** |
-| `bash` 的 spec / 工具表 | **不变** ⇒ `apps/coding-agent/src/toolset.rs:601-606` 的指纹锚点 `0xeced4483ff29ef22` **不动** |
+| `bash` 的 spec / 工具表 | **不变** ⇒ `apps/ys-agent/src/toolset.rs:601-606` 的指纹锚点 `0xeced4483ff29ef22` **不动** |
 | 「不做后台时逐字节不变」 | **✔ 成立** |
 | `ys-loop` 轮次模型 | **零改动** —— 「工具全部完成才回喂」原样保留；**未引入「工具未完成」状态**。（Step 9 会多填一个 `ToolContext` 字段，**不碰**轮次编排。） |
 | 核心 crate | `ys-core`/`ys-event`/`ys-protocol`/`ys-model`/`ys-session`/`ys-component`/`ys-runtime`/`ys-tui-coding` **零改动**；**`ys-tool` 加一个纯函数 + `ToolContext` 一个只读字段**；**`ys-loop` 填一处**（§3.5 修正 6）。`ToolContext` 是 `#[non_exhaustive]` ⇒ 加字段不破坏外部实现。 |
 | 并行准入 | 既有工具不变；新工具：`bash_bg` 不 safe、`bash_poll` 不 safe（§3.3 校正 3） |
-| 回合级输出闸门 | 不变（`context_window / 4`，`apps/coding-agent/src/main.rs:1034`） |
+| 回合级输出闸门 | 不变（`context_window / 4`，`apps/ys-agent/src/main.rs:1034`） |
 | 子 agent | 工具表仍 9 元 ⇒ **无后台能力**（显式非目标） |
 | Agent 无状态 | 注册表既不在 `Agent` 里，也不在 `RuntimeContext` / `ToolContext` 里；`Tool::call(&self, …)` 签名不变 |
 | 取消即消息 | 不引入 `CancelToken`；abort 走既有 `Boundary::Abort` 通道，只把清理挂在同一处 |
-| 既有断言与文档 | `docs/design.md` §12（`:537`）的「父 10 元 / 子 9 元」→ **父 12 / 子 9**；`docs/design-final/coding-agent-tui.md` 的「父工具表 = 基础 n + `SubagentTool` 追加末位」→ 基础 n + bg×2 + `SubagentTool`。`apps/coding-agent/src/toolset.rs:596` 的 9 元顺序用例**不动**，但它**自拼父表** ⇒ 插入新工具后照样全绿却不再描述真实父表 ⇒ **需补一条 assembly 级断言**（真实父表 JSON 以子表 JSON 去末尾 `]` 开头、`subagent` 仍是末位） |
+| 既有断言与文档 | `docs/design.md` §12（`:537`）的「父 10 元 / 子 9 元」→ **父 12 / 子 9**；`docs/design-final/coding-agent-tui.md` 的「父工具表 = 基础 n + `SubagentTool` 追加末位」→ 基础 n + bg×2 + `SubagentTool`。`apps/ys-agent/src/toolset.rs:596` 的 9 元顺序用例**不动**，但它**自拼父表** ⇒ 插入新工具后照样全绿却不再描述真实父表 ⇒ **需补一条 assembly 级断言**（真实父表 JSON 以子表 JSON 去末尾 `]` 开头、`subagent` 仍是末位） |
 
 ### 4.9 切片与落地顺序
 
@@ -806,7 +806,7 @@ Collect it with bash_poll(handle="bg7"). The command is killed when this session
 |---|---|---|---|
 | **0a** | **修 D1**：外层工具预算经 `ToolContext` 传给工具（`ys-tool` 加字段 + `ys-loop` 填一处）；内层 deadline = `min(模型值, 外层 − Δ)`，**模型未传值时也用外层** ⇒ 工具**始终**有 deadline（§3.5 修正 4/5） | 无 | 两条用例：① 模型传 `timeout: 900` ⇒ 实际在 ~295s 被砍、文案写**生效值**、**进程组被杀**；② 模型**不传** `timeout` ⇒ 外层预算到点时**进程组被杀**（不靠 `kill_on_drop`） |
 | **0b** | **修 D2**：无 boundary 路径的超时补上进程组杀（`adapters/tools-basic/src/bash.rs:265-268`），与有 boundary 路径同款内核 | 无 | 用例：`bash("sleep 60 & wait", timeout 1)` ⇒ **孙进程**（`sleep`）不在了 |
-| **0c** | **G3 窗口声明**：把 `minimax-m3.1-flash-free` 的窗口从 128000 提到实测可用值，走**已有**的用户级覆盖（`~/.yushan/config.json` 的 **JSON 键是 `context_window`**，内部字段名才叫 `windows` —— `apps/coding-agent/src/config.rs:31`）；并把「窗口值从哪来」写进 `/model` | 无 | 长会话跑到 150k token ⇒ **不**在 108800 处被静默压缩 |
+| **0c** | **G3 窗口声明**：把 `minimax-m3.1-flash-free` 的窗口从 128000 提到实测可用值，走**已有**的用户级覆盖（`~/.yushan/config.json` 的 **JSON 键是 `context_window`**，内部字段名才叫 `windows` —— `apps/ys-agent/src/config.rs:31`）；并把「窗口值从哪来」写进 `/model` | 无 | 长会话跑到 150k token ⇒ **不**在 108800 处被静默压缩 |
 | **0d** | **提示词两条准则**（§4.6） | 无 | 同批 prompt 对照：重复执行次数 1 → 0 |
 | **0e** | **debug 度量补齐**（§6） | 无 | 日志里能直接读出三个指标 + **按工具名分桶**的耗时 |
 | **0f** | **文档同步**：`AGENTS.md` 环境变量段登记 `YUSHAN_BG_DIR`；`docs/design.md` §12 与 `docs/design-final/coding-agent-tui.md` 的父表元素数 | 无 | 三处都能查到同一份数字 |
@@ -880,15 +880,15 @@ Collect it with bash_poll(handle="bg7"). The command is killed when this session
 
 ### 6.1 度量补齐（切片 0e）
 
-在 `yushan.debug/1`（`apps/coding-agent/src/debug_log.rs:48`，**同一 major 内只许加字段** ⇒ 可直接加）
+在 `yushan.debug/1`（`apps/ys-agent/src/debug_log.rs:48`，**同一 major 内只许加字段** ⇒ 可直接加）
 里补四个可判定指标（**其中三个的原始数据已有**，只有「重复命令数」需要新字段）：
 
 | 指标 | 定义 | 落点 |
 |---|---|---|
-| **重复命令数** | 同一回合内**同一条命令串**出现 >1 次的次数 | ⚠ **不能用 `args_original_bytes`** —— 它是**整个参数对象的字节数**（`apps/coding-agent/src/debug_log.rs:1069`），不是命令串的指纹 ⇒ 不同命令同长度会**碰撞**；命令串本身在默认 `head` 档被截断成「头 160 + 尾 64」（`apps/coding-agent/src/debug_log.rs:1147`）⇒ 两条不同的长命令会被误判为重复。⇒ 切片 0e **要新加一个字段** `command_fp`（命令串的 `fnv1a64` 指纹；**不落正文** ⇒ 不泄密、不增体积；`fnv1a64` 的现成实现在 `apps/coding-agent/src/toolset.rs:546`，但那是 `#[cfg(test)]` 内的 ⇒ 生产代码要自己放一份） |
-| **真命令耗时** | 单条工具调用耗时超过阈值（如 5s）的分布 | 已有：`tool_result.duration_ms`（`apps/coding-agent/src/round_clock.rs:214`） |
-| **按工具名分桶的耗时** | 逐调用耗时按工具名分桶（`bash` / `bash_bg` / `bash_poll` / 其它） | **已有、可离线分桶、无需新字段**：`tool_call` 带 `gen_ai.tool.name` + `tool_call_id`（`apps/coding-agent/src/round_clock.rs:181`），`tool_result` 带 `tool_call_id` + `duration_ms`（`:224`）⇒ 按 id 关联即得。**必须有它**，否则分不清「那 58.4s 是经 `bash` 阻塞的还是经 `bash_bg` 的」，主假设就无法证伪 |
-| **工具阻塞占比** | `tools_ms` / 回合墙钟 | 已有：`round_end.tools_ms`（`apps/coding-agent/src/round_clock.rs:362`）与 `turn_end.elapsed_ms`（`apps/coding-agent/src/main.rs:890`） |
+| **重复命令数** | 同一回合内**同一条命令串**出现 >1 次的次数 | ⚠ **不能用 `args_original_bytes`** —— 它是**整个参数对象的字节数**（`apps/ys-agent/src/debug_log.rs:1069`），不是命令串的指纹 ⇒ 不同命令同长度会**碰撞**；命令串本身在默认 `head` 档被截断成「头 160 + 尾 64」（`apps/ys-agent/src/debug_log.rs:1147`）⇒ 两条不同的长命令会被误判为重复。⇒ 切片 0e **要新加一个字段** `command_fp`（命令串的 `fnv1a64` 指纹；**不落正文** ⇒ 不泄密、不增体积；`fnv1a64` 的现成实现在 `apps/ys-agent/src/toolset.rs:546`，但那是 `#[cfg(test)]` 内的 ⇒ 生产代码要自己放一份） |
+| **真命令耗时** | 单条工具调用耗时超过阈值（如 5s）的分布 | 已有：`tool_result.duration_ms`（`apps/ys-agent/src/round_clock.rs:214`） |
+| **按工具名分桶的耗时** | 逐调用耗时按工具名分桶（`bash` / `bash_bg` / `bash_poll` / 其它） | **已有、可离线分桶、无需新字段**：`tool_call` 带 `gen_ai.tool.name` + `tool_call_id`（`apps/ys-agent/src/round_clock.rs:181`），`tool_result` 带 `tool_call_id` + `duration_ms`（`:224`）⇒ 按 id 关联即得。**必须有它**，否则分不清「那 58.4s 是经 `bash` 阻塞的还是经 `bash_bg` 的」，主假设就无法证伪 |
+| **工具阻塞占比** | `tools_ms` / 回合墙钟 | 已有：`round_end.tools_ms`（`apps/ys-agent/src/round_clock.rs:362`）与 `turn_end.elapsed_ms`（`apps/ys-agent/src/main.rs:890`） |
 
 ### 6.2 前后对照
 
@@ -955,7 +955,7 @@ Collect it with bash_poll(handle="bg7"). The command is killed when this session
 1. 本设计交 `exec-plan` 落地切片 **0a–0f**（P0，含两条既存缺陷的修正与文档同步）。
    §3.5 的三处修正**已在设计层落定**，exec-plan 不必再重新判断 deadline 归属与钳位规则。
 2. 切片 0e 的度量落地后，用它**重采基线**（多会话、多 prompt），再动切片 1。
-3. 切片 2 用 `apps/coding-agent/tests/e2e_bench.rs` 的既有脚手架做 A/B；
+3. 切片 2 用 `apps/ys-agent/tests/e2e_bench.rs` 的既有脚手架做 A/B；
    `YUSHAN_BENCH_ONLY` 可指定子集，`YUSHAN_BENCH_REPEATS` 控制重复次数。
 4. 若切片 1 的收益被验收证伪，**回退成本很低** —— 因为 `bash` 一字未改，
    新工具可整组摘掉而不留残余。

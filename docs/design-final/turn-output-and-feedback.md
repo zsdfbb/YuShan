@@ -22,8 +22,8 @@ adapters/tools-basic/src/read.rs           大结果软阈值提示（与「Show
 crates/ys-loop/src/basic.rs                空分支：text.trim().is_empty() ⇒ NoOutput
 crates/ys-tui-coding/src/draw.rs           stop_symbol(NoOutput) = "∅"
 crates/ys-tui-coding/src/app.rs            RunFinished{NoOutput} ⇒ 一行 System 提示
-apps/coding-agent/src/main.rs              single_turn_exit_code：NoOutput ⇒ 75 + stderr 一行
-apps/coding-agent/src/prompt.rs            guideline「先窄后宽」（read/grep 在场时）
+apps/ys-agent/src/main.rs              single_turn_exit_code：NoOutput ⇒ 75 + stderr 一行
+apps/ys-agent/src/prompt.rs            guideline「先窄后宽」（read/grep 在场时）
 ```
 
 ## 关键行为（实现期定死，勿凭直觉改）
@@ -58,7 +58,7 @@ TUI 一行 `System` 提示 + `-p`/`--json` 的非零退出码 + stderr 一行。
    不适用现签名；`None` 走「read a narrower range with `offset` / `limit`」措辞。功能等价、更诚实。
    `design.md` 接口概要已同步。
 2. **无其它偏差。** 阈值（16 KiB / 8 KiB / 5）、命名（`NoOutput`）均按设计执行。退出码由
-   本批次的 `headless-worker-api` 改为三档（`NoOutput` 从 `1` 改为 `75`），见 `apps/coding-agent/README.md`。
+   本批次的 `headless-worker-api` 改为三档（`NoOutput` 从 `1` 改为 `75`），见 `apps/ys-agent/README.md`。
 
 ## 量化验收（实测）
 
@@ -78,7 +78,7 @@ TUI 一行 `System` 提示 + `-p`/`--json` 的非零退出码 + stderr 一行。
   `test_read_large_range_gets_soft_size_notice`
 - `ys-loop`：`empty_response_ends_with_no_output_not_completed`
 - `ys-tui-coding`：`test_no_output_turn_pushes_visible_system_note`（+ 反向 `completed_turn_does_not_push_no_output_note`）
-- `coding-agent`：`single_turn_exit_code_has_three_tiers`（扩写）、
+- `ys-agent`：`single_turn_exit_code_has_three_tiers`（扩写）、
   `narrow_before_broad_guideline_appears_only_with_read_or_grep`
 
 ## 相关文档

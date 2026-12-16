@@ -13,7 +13,7 @@ accepted（2026-10-22；依据 `docs/arch/input-delivery-latency/review.md` 的 
 
 用户在**模型正要收尾**时插一句话 —— 那句话**既不生效，下一回合也不会带上**，静默消失。
 
-实测（修复前的探针用例，`apps/coding-agent/src/app_loop.rs`）：
+实测（修复前的探针用例，`apps/ys-agent/src/app_loop.rs`）：
 
 ```
 [PROBE] 本回合模型调用次数 = 1
@@ -145,7 +145,7 @@ ADR-0047 决策 1 的论证是：
 |---|---|---|---|
 | 收场前到达的插话不丢 | `crates/ys-loop/src/basic.rs` | 插话进了会话；`rounds == 2`；发出 `UserMessage` | 跳过收场前的 `drain_boundary` ⇒ 变红（实测） |
 | 收场前到达的 `Abort` 取消回合 | 同上 | `stop_reason == Cancelled` | 把 `Aborted` 当 `Empty` ⇒ 变红 |
-| 端到端：插话被模型看到 | `apps/coding-agent/src/app_loop.rs` | 插话出现在某次模型请求里 | 同上 ⇒ 变红（实测） |
+| 端到端：插话被模型看到 | `apps/ys-agent/src/app_loop.rs` | 插话出现在某次模型请求里 | 同上 ⇒ 变红（实测） |
 | 既有路径逐字节不变 | 全仓 | `cargo test --workspace` 全绿 | — |
 
 **变异测试已实测**：两处（`ys-loop` 与 app 层）各自注入「跳过收场前的拉取」，

@@ -29,10 +29,10 @@ main.rs ──► skills::scan(roots) ──► catalogue() ──┬─► prom
 
 | 模块 | 文件 | 职责 |
 |---|---|---|
-| **M1 领域逻辑**（新） | `apps/coding-agent/src/skills.rs` | 扫描（显式 `&[PathBuf]` roots、有界读）/ frontmatter 自写解析 / `catalogue()` 纯函数（去重→排序→准入→预算）/ `load_body()`（激活时即时读盘）/ `expand_invocation()` |
-| **M2 提示注入** | `apps/coding-agent/src/prompt.rs` | `build_system_prompt` 末尾追加 `<available_skills>` 段；自定义 prompt 短路时**不注入但发启动提示** |
+| **M1 领域逻辑**（新） | `apps/ys-agent/src/skills.rs` | 扫描（显式 `&[PathBuf]` roots、有界读）/ frontmatter 自写解析 / `catalogue()` 纯函数（去重→排序→准入→预算）/ `load_body()`（激活时即时读盘）/ `expand_invocation()` |
+| **M2 提示注入** | `apps/ys-agent/src/prompt.rs` | `build_system_prompt` 末尾追加 `<available_skills>` 段；自定义 prompt 短路时**不注入但发启动提示** |
 | **M3 TUI 通路** | `crates/ys-tui-coding/src/{view,commands,completion}.rs` | `CodingView.skills: Vec<SkillEntry>`；`parse` 认名 → 复用 `Request::Prompt`；补全/`/help` 追加 skill 段 |
-| **M4 装配与耦合** | `apps/coding-agent/src/{main,app_loop,config}.rs` | 启动期扫描（紧跟 `load_user_config`）；`Request::Prompt` 臂里展开 `/skill-name`；计算 `fixed_prompt_tokens` |
+| **M4 装配与耦合** | `apps/ys-agent/src/{main,app_loop,config}.rs` | 启动期扫描（紧跟 `load_user_config`）；`Request::Prompt` 臂里展开 `/skill-name`；计算 `fixed_prompt_tokens` |
 | **M5 压缩耦合**（改） | `crates/ys-component/src/limits.rs` + `crates/ys-loop/src/basic.rs` | `RunLimits.fixed_prompt_tokens`（默认 0）+ 触发条件改为 `estimated + fixed > trigger_at(window)` |
 
 **为什么放 app 层而不是新 crate**：skill 是**产品概念**（启动期扫描 + 提示词拼装），不是运行时能力。前身文档把 `ys-skill` crate 列为「不做」，本设计**维持该裁决** —— 不是推翻，是在其范围内实现。TUI 只拿到 `SkillEntry`（纯数据），`ys-tui-coding` 仍不认识任何 app 类型。
@@ -73,7 +73,7 @@ main.rs ──► skills::scan(roots) ──► catalogue() ──┬─► prom
 ### 接口概要
 
 ```rust
-// apps/coding-agent/src/skills.rs
+// apps/ys-agent/src/skills.rs
 pub struct SkillEntry {
     pub command: String,       // **目录名** —— `/` 命令名 + 去重键（Claude Code 语义，见 §CC 兼容性）
     pub label: String,         // frontmatter `name` —— **仅显示用**（缺省 = command）
@@ -280,7 +280,7 @@ if estimated + ctx.limits.fixed_prompt_tokens > policy.trigger_at(window) {
 
 ### `prototype` 验证结果（R1，2026-09-20 —— 已完成）
 
-用**真实模型**（MiniMax-M3，真凭证）+ **真实 agent**（`target/debug/ys-coding-agent --json`）跑探针：
+用**真实模型**（MiniMax-M3，真凭证）+ **真实 agent**（`target/debug/ys-agent --json`）跑探针：
 把设计里的 `<available_skills>` 块写进临时 git 仓库的 `.yushan/SYSTEM.md`（借 `find_custom_prompt` 短路点注入，**零生产代码改动**），任务用「这个仓库现在有什么未提交的改动？」。
 
 | 观测 | 结果 |

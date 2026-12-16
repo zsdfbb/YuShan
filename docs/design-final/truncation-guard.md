@@ -24,9 +24,9 @@ adapters/model-openai-compatible/src/lib.rs    normalize_finish_reason（方言 
 crates/ys-loop/src/basic.rs                    ★ TRUNCATED_TOOL_NOTICE + Step 8b 截断保护分支
 crates/ys-tui-coding/src/draw.rs               stop_symbol 新增 ✂
 crates/ys-tui-coding/src/app.rs                ResponseTruncated → 一行 System 警告
-apps/coding-agent/src/app_loop.rs              改名收尾
-apps/coding-agent/tests/integration.rs         改名收尾
-apps/coding-agent/tests/truncation_guard.rs    ★ 端到端：文件不得被截断的调用覆盖
+apps/ys-agent/src/app_loop.rs              改名收尾
+apps/ys-agent/tests/integration.rs         改名收尾
+apps/ys-agent/tests/truncation_guard.rs    ★ 端到端：文件不得被截断的调用覆盖
 crates/ys-runtime/tests/run_turn_boundary.rs   改名收尾
 docs/CONTEXT.md                                终止原因定义加「被截断」
 docs/design.md                                 §5 失败与终止语义 + §12 测试矩阵
@@ -61,7 +61,7 @@ N4 用「恰好 2」钉住这条。
 **⑧ 字段名 `finish_reason` 与 `StopReason` 刻意区分。** `ModelResponse.stop_reason` 旧名与
 `ys_core::StopReason` 撞车 —— 这正是它此前被所有人忽略、从来没被读过的原因。改名是修复的一部分，**不得**改回。
 
-**⑨ 截断分支不发模型调用。** `apps/coding-agent/src/app_loop.rs` 的 `every_request_variant_is_handled`
+**⑨ 截断分支不发模型调用。** `apps/ys-agent/src/app_loop.rs` 的 `every_request_variant_is_handled`
 依赖「走到 `run_turn` 时不消费 `MockModel` 的空队列」（空队列 `remove(0)` 会 panic）。分支只 `continue`。
 
 ## 与设计的偏差
@@ -93,7 +93,7 @@ N4 用「恰好 2」钉住这条。
 - **[未做] `MockModel` 不支持「一次响应多个 tool call」** —— 本片因此自建了 model。
 - **[未验证] MANUAL_ACK_REQUIRED** —— 「真实 provider 确实会报 `length`」需要凭证，未做：
   调小 `max_tokens` 让它重写一个大文件，`git diff` 确认目标文件**没被改坏**。
-- **[仓库既有，非本片引入] `cargo fmt --all -- --check` 在 `apps/coding-agent/src/*.rs` 报差异** ——
+- **[仓库既有，非本片引入] `cargo fmt --all -- --check` 在 `apps/ys-agent/src/*.rs` 报差异** ——
   本机 rustfmt 与该仓库 CJK 文本的既有分歧，与本次改动无关。**给后续 agent 的警告：不要跑裸
   `cargo fmt`**，它会重排一批无关文件污染 diff。
 
@@ -112,7 +112,7 @@ N4 用「恰好 2」钉住这条。
 - `ys-tui-coding`：`✂` 符号表 + `ResponseTruncated` 推行且**不**调 `finish_turn`
 
 **端到端（1 条）**
-- `apps/coding-agent/tests/truncation_guard.rs::truncated_tool_batch_is_never_executed`
+- `apps/ys-agent/tests/truncation_guard.rs::truncated_tool_batch_is_never_executed`
   —— 回环 SSE 吐 `finish_reason:"length"` + 一个完整 `write`/一个残缺 `write`；
   断言**预置文件未被覆盖**、残缺文件未创建、`ResponseTruncated{dropped_tool_calls:2}`、
   终局仍是 `RunFinished` 且进程 exit 0、回喂结果全 `is_error` 且含 `"truncated"`、
@@ -132,4 +132,4 @@ N4 用「恰好 2」钉住这条。
   （决策 5）与 `StopReason::Truncated`（决策 4 的词汇）都不变；诚实性仍由「绝不因截断判 `Completed`」保证。
 - **测试资产变更**：`truncated_text_ends_turn_as_truncated`（N2）→ `truncated_text_twice_ends_turn_as_truncated`
   （两次截断才收场）；新增 `truncated_text_continues_once_then_completes`（首次截断续写后完成，`rounds == 2`、`Completed`）。
-  其余 3 条 ys-loop 截断用例、`apps/coding-agent/tests/truncation_guard.rs`（工具批）**逐字节不变**。
+  其余 3 条 ys-loop 截断用例、`apps/ys-agent/tests/truncation_guard.rs`（工具批）**逐字节不变**。

@@ -25,7 +25,7 @@
 
 **W1 的直接推论**：
 
-1. `ToolSpec.parameters` 加 `prompt`，**`description` 文本必改** —— 而 description 是**行为**（它整段进 `ModelRequest.tools`）。`adapters/tools-web/tests/contracts.rs:108` 已**逐字钉死** `saved` / `path` 短语，`apps/coding-agent/src/prompt.rs:76,122-127,410` 另钉一份 snippet + guideline + 断言 ⇒ **两侧都要同步改**
+1. `ToolSpec.parameters` 加 `prompt`，**`description` 文本必改** —— 而 description 是**行为**（它整段进 `ModelRequest.tools`）。`adapters/tools-web/tests/contracts.rs:108` 已**逐字钉死** `saved` / `path` 短语，`apps/ys-agent/src/prompt.rs:76,122-127,410` 另钉一份 snippet + guideline + 断言 ⇒ **两侧都要同步改**
 2. 「固定提示词」的含义收窄为**固定系统提示词**；用户意图由 `prompt` 承载（这正是 **W1 强于「固定提示词恒总结」** 的地方：通用摘要命不中调用方真正要的信息）
 
 **W3 的直接推论**：
@@ -97,13 +97,13 @@ ADR `docs/adr/0016-web-tools-design.md:80-83` 原文：
 
 ### 技术
 
-1. **`ToolContext::new` 有 15 处调用点**（`crates/ys-tool/src/lib.rs` 2 处、`crates/ys-loop/src/basic.rs:308` 1 处、`adapters/tools-web/tests/tools.rs:91` 1 处、`adapters/tools-basic/` 7 处、`apps/coding-agent/tests/integration.rs` 4 处）⇒ **不得改 `new()` 签名**；用 `with_summarizer` builder，**只动 `basic.rs:308` 这一处生产路径**
+1. **`ToolContext::new` 有 15 处调用点**（`crates/ys-tool/src/lib.rs` 2 处、`crates/ys-loop/src/basic.rs:308` 1 处、`adapters/tools-web/tests/tools.rs:91` 1 处、`adapters/tools-basic/` 7 处、`apps/ys-agent/tests/integration.rs` 4 处）⇒ **不得改 `new()` 签名**；用 `with_summarizer` builder，**只动 `basic.rs:308` 这一处生产路径**
 
 > **更正（2026-09-19，设计阶段实测）**：初稿误记为 13 处；`grep -rn "ToolContext::new" --include="*.rs"` 实测为 **15**（漏计 `tools-basic/src/bash.rs:358`、`tools-basic/src/lib.rs:106` 两处 `Some(boundary)` 的）。生产路径仍**只有 1 处**，结论不变。
 2. **`ys-tool` 无 `ys-model`、也不该有** ⇒ `Summarizer` trait 必须**自带窄签名**（`&str` 进、`String` 出），不得泄漏 `ModelRequest` / `ModelError`
 3. **`ys-core`/`ys-event`/`ys-protocol` 不含 tokio**；`Summarizer` 是 async IO 能力 ⇒ 落 **`ys-tool`**（已有 `async-trait` + `ApprovalHandler` 先例），**不进 `ys-protocol`**（那里是纯数据 + sync 协议）
 4. **`ys-tui-coding` 不依赖 `ys-runtime`**（编译器强制）⇒ 摘要**不可能**流式显示在 TUI 上（工具无事件出口，见 §性能 8）
-5. **改工具面/工具描述的连锁点**：ADR-0016:103-104 记了「加工具触及 9 处」。本次**不加工具**，但**改 `webfetch` 的 schema + description** ⇒ 至少触及：`adapters/tools-web/tests/contracts.rs:108`（短语钉死）、`apps/coding-agent/src/prompt.rs:76`（snippet）、`:122-127`（guideline）、`:410,439-444`（断言）
+5. **改工具面/工具描述的连锁点**：ADR-0016:103-104 记了「加工具触及 9 处」。本次**不加工具**，但**改 `webfetch` 的 schema + description** ⇒ 至少触及：`adapters/tools-web/tests/contracts.rs:108`（短语钉死）、`apps/ys-agent/src/prompt.rs:76`（snippet）、`:122-127`（guideline）、`:410,439-444`（断言）
 6. **依赖基线**（ADR-0015/0016）：本设计**零新增 crate**（`async-trait` ys-tool 已有）✅
 
 ### 性能
@@ -139,7 +139,7 @@ ADR `docs/adr/0016-web-tools-design.md:80-83` 原文：
 - **W3** `fetch.rs::call` 分流：有 prompt ⇒ `## Summary` 块（**带不可信来源标注**）+ 指针；无 prompt ⇒ 现状
 - **W3** 摘要**失败/超时 ⇒ 降级**为现状（头 + 指针）+ 一句失败原因 notice（`is_error: false`，照 ADR-0001「网络族失败是错误结果不是工具失败」）
 - **W4** 无 prompt 路径**逐字节不变**（既有 23 个 fetch 用例全绿不动）
-- 两侧文本同步：`tools-web/tests/contracts.rs` + `apps/coding-agent/src/prompt.rs`
+- 两侧文本同步：`tools-web/tests/contracts.rs` + `apps/ys-agent/src/prompt.rs`
 - 新增测试：有 prompt 走摘要、无 prompt 不变、摘要失败降级、默认不调模型（**断言无 prompt 时 summarizer 未被调用** —— 这是 W4 的核心不变量）
 
 ### 范围外（明确不做）

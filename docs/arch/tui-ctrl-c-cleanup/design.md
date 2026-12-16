@@ -45,7 +45,7 @@ pub fn cancel_handle(&self) -> agent_core::CancelToken {
 }
 ```
 
-### apps/coding-agent/src/ui/mod.rs 改造
+### apps/ys-agent/src/ui/mod.rs 改造
 
 ```rust
 async fn dispatch_input(...) -> Result<...> {
@@ -115,7 +115,7 @@ async fn run_turn_with_ticks(
 }
 ```
 
-### apps/coding-agent/src/ui/events.rs 改造
+### apps/ys-agent/src/ui/events.rs 改造
 
 ```rust
 // 2. Ctrl-C — 调 token.cancel()（不需 &mut Agent）
@@ -142,7 +142,7 @@ if key.code == KeyCode::Esc {
 }
 ```
 
-### apps/coding-agent/src/ui/app.rs 扩展
+### apps/ys-agent/src/ui/app.rs 扩展
 
 ```rust
 pub struct App {
@@ -151,7 +151,7 @@ pub struct App {
 }
 ```
 
-### event_loop 改造（apps/coding-agent/src/ui/mod.rs）
+### event_loop 改造（apps/ys-agent/src/ui/mod.rs）
 
 ```rust
 let cancel_token = agent.cancel_handle();    // &self 借用
@@ -188,9 +188,9 @@ loop {
 | 文件 | 改动 | 行数 |
 |------|------|------|
 | `crates/agent-runtime/src/agent.rs` | + `pub fn cancel_handle(&self) -> CancelToken` | +5 |
-| `apps/coding-agent/src/ui/app.rs` | + `cancel_token: Option<CancelToken>` | +2 |
-| `apps/coding-agent/src/ui/mod.rs` | event_loop set cancel_token；`run_turn_with_ticks` 加参数 + select! 三路；`dispatch_input` 调 `cancel_handle()` | +20 |
-| `apps/coding-agent/src/ui/events.rs` | Ctrl-C + Esc 分流（turn 进行中 token.cancel()；idle 清空 input） | +10 |
+| `apps/ys-agent/src/ui/app.rs` | + `cancel_token: Option<CancelToken>` | +2 |
+| `apps/ys-agent/src/ui/mod.rs` | event_loop set cancel_token；`run_turn_with_ticks` 加参数 + select! 三路；`dispatch_input` 调 `cancel_handle()` | +20 |
+| `apps/ys-agent/src/ui/events.rs` | Ctrl-C + Esc 分流（turn 进行中 token.cancel()；idle 清空 input） | +10 |
 | `docs/adr/0008-agent-cancel-handle.md` | NEW — 标注扩展边界 | ~40 |
 | **总计** | **+1 crate getter + 3 ui 改 + 1 adr** | **~80 行** |
 

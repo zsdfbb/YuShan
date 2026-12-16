@@ -19,12 +19,12 @@
 ## 落点
 
 ```
-apps/coding-agent/src/status.rs      TurnStats 增 executed: Duration + record_elapsed()
-apps/coding-agent/src/app_loop.rs    回合末累加时长（成功与失败两条路径都算）
+apps/ys-agent/src/status.rs      TurnStats 增 executed: Duration + record_elapsed()
+apps/ys-agent/src/app_loop.rs    回合末累加时长（成功与失败两条路径都算）
                                      + model_snapshot() / record_model_change()
                                      + /compact 臂取 agent.fixed_prompt_tokens()
-apps/coding-agent/src/view.rs        build_view 透传 stats.executed
-apps/coding-agent/src/capabilities.rs /compact 增 fixed_prompt_tokens 参数
+apps/ys-agent/src/view.rs        build_view 透传 stats.executed
+apps/ys-agent/src/capabilities.rs /compact 增 fixed_prompt_tokens 参数
 crates/ys-tui-coding/src/view.rs     CodingView 增 executed + executed_duration_str()
 crates/ys-tui-coding/src/commands.rs /status 增「executed」行
 crates/ys-loop/src/compact.rs         execute() 增 fixed_prompt_tokens 参数
@@ -115,7 +115,7 @@ crates/ys-runtime/src/agent.rs        Agent::fixed_prompt_tokens() getter（ADR-
 | **C1** | `grep` 多目标 `paths` | `adapters/tools-basic/src/grep.rs` | 316 条 bash 含 grep，56 条串了多个 |
 | **C2** | `read` 多文件 `paths` | `adapters/tools-basic/src/read.rs` | 10 条 bash 用 `cat a && cat b` |
 | **C3** | 冗余 `cd <ws>` **真剥离** | `adapters/tools-basic/src/bash.rs` | 554/560（99%）带前缀 |
-| **C4** | 长命令指引**点名**构建/测试 | `apps/coding-agent/src/prompt.rs` | 44 次 `cargo test` 走 bash，`bash_bg` 仅 7 次 |
+| **C4** | 长命令指引**点名**构建/测试 | `apps/ys-agent/src/prompt.rs` | 44 次 `cargo test` 走 bash，`bash_bg` 仅 7 次 |
 | **C5** | 连续只读段调度 | `crates/ys-loop/src/basic.rs` + **ADR-0040** | 97% 的多调用轮拿不到并行 |
 | **C6** | 结果预算是**可配**的（`YUSHAN_RESULT_BUDGET_BYTES`） | `crates/ys-tool/src/truncate.rs` | 为 A/B 留口子 |
 | **C7** | `read` 预算收窄到 **16 KiB** | `crates/ys-tool/src/truncate.rs` + `read.rs` | read 占字节 40.8%；50 KiB 从未撞到 |

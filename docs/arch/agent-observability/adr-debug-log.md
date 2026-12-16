@@ -1,6 +1,6 @@
 # ADR — debug 结构化执行日志：事件流而非旁路回调，只记段不记增量
 
-`ys-coding-agent` 默认写结构化执行日志（`--debug` / `YUSHAN_DEBUG`）：未设置或空串时开启，
+`ys-agent` 默认写结构化执行日志（`--debug` / `YUSHAN_DEBUG`）：未设置或空串时开启，
 显式关闭时不创建 sink、debug 文件或 writer 线程；正常启动无论开关值仍解析一次日志目录并
 清理 `Default` 目录。开启时把**段边界**（轮、工具调用、模型尝试、状态变化）写成
 `$YUSHAN_LOG_DIR/debug-<session>.jsonl`，字段名对齐 OTel GenAI semconv。

@@ -20,24 +20,24 @@
 ## 落点
 
 ```text
-apps/coding-agent/src/round_clock.rs   TurnTotals 累加；summary_fields / summary_line / cache_pct
-apps/coding-agent/src/main.rs          finish_after_reading（stderr 出口）、record_run_reading[_fields]
+apps/ys-agent/src/round_clock.rs   TurnTotals 累加；summary_fields / summary_line / cache_pct
+apps/ys-agent/src/main.rs          finish_after_reading（stderr 出口）、record_run_reading[_fields]
                                        （debug 出口）、resolve_limits（effective + A4/A6 默认）
-apps/coding-agent/src/app_loop.rs      TUI 回合末读数行走 Outbound::Output + debug run_reading；
+apps/ys-agent/src/app_loop.rs      TUI 回合末读数行走 Outbound::Output + debug run_reading；
                                        /compact 与每回合 set_context_window 改 effective
-apps/coding-agent/src/config.rs        context_cap_tokens / batch_nudge_at_tool_calls /
+apps/ys-agent/src/config.rs        context_cap_tokens / batch_nudge_at_tool_calls /
                                        soft_round_advice_at 三个顶层标量 + effective_context_window[_for]
-apps/coding-agent/src/subagent.rs      child_limits_for 改 effective_context_window_for
-apps/coding-agent/src/view.rs          build_view 的 effective 与 declared 均取自 cfg
-apps/coding-agent/src/capabilities.rs  /model 的窗口行同口径（effective / declared (capped)）
-apps/coding-agent/src/prompt.rs        A3 探索聚合 / 写入结构化两条指引 + A7 任务边界 guideline
+apps/ys-agent/src/subagent.rs      child_limits_for 改 effective_context_window_for
+apps/ys-agent/src/view.rs          build_view 的 effective 与 declared 均取自 cfg
+apps/ys-agent/src/capabilities.rs  /model 的窗口行同口径（effective / declared (capped)）
+apps/ys-agent/src/prompt.rs        A3 探索聚合 / 写入结构化两条指引 + A7 任务边界 guideline
 adapters/tools-basic/src/read.rs       schema 的 required 整键省略
 crates/ys-component/src/limits.rs      RunLimits +batch_nudge_at_tool_calls / soft_round_advice_at（核心默认 0）
 crates/ys-loop/src/basic.rs            BATCH_NUDGE_PROMPT / SOFT_ROUND_ADVICE、
                                        advance_batch_nudge、优先级注入
 crates/ys-tui-coding/src/view.rs       CodingView +context_window_declared
 crates/ys-tui-coding/src/commands.rs   /status 的 context 行 `(capped)` 形态 + format_context_window
-apps/coding-agent/tests/e2e_bench.rs   Reading 新字段、bench-summary.json、YUSHAN_BENCH_OUT、损坏备份
+apps/ys-agent/tests/e2e_bench.rs   Reading 新字段、bench-summary.json、YUSHAN_BENCH_OUT、损坏备份
 ~/.yushan/skills/sequential-workflow/SKILL.md    Phase 4/5 验证范围限定
 ```
 
@@ -45,7 +45,7 @@ apps/coding-agent/tests/e2e_bench.rs   Reading 新字段、bench-summary.json、
 
 ### 累加与定形
 
-`apps/coding-agent/src/round_clock.rs`：
+`apps/ys-agent/src/round_clock.rs`：
 
 - `TurnTotals`（`:65-78`）累加 `rounds` / `tool_calls` / `ttft_ms` / `gen_ms` / `tools_ms` /
   `input_tokens` / `cache_hit` / `cache_miss` / `cache_reported`。
@@ -69,7 +69,7 @@ apps/coding-agent/tests/e2e_bench.rs   Reading 新字段、bench-summary.json、
 | `-p` / `--json` | **不出任何读数行**（ADR-0067）：stdout 只承载结果，stderr 只在异常时说话 —— `finish_after_reading`（`main.rs:2141`）仅当消费侧 `Err` 时写一行 `<错误>`；回合错误仍优先于消费错误传播。读数只落 debug。 |
 | TUI | **不进 transcript**。状态行尾段给 locale 钟点 `HH:MM` + 会话时长（`draw.rs` 的 `status_text`）；`/status` 给 `duration` / `executed` 两个口径。 |
 | debug | `ev="run_reading"`：`record_run_reading` / `record_run_reading_fields`（`main.rs:965` / `:975`）写 `line` **加**顶层结构化字段 `turn / rounds / tools / tpr_x100 / ttft_ms / gen_ms / tools_ms / input_med`。TUI 路径只拿到文本，故从 `line` 反解数字字段（`:993-1019`），键顺序与 `summary_fields` 一致。 |
-| bench | `apps/coding-agent/tests/e2e_bench.rs` 每条结果追加一条到 `bench-summary.json`；`YUSHAN_BENCH_OUT` 非空时改指固定路径（`:547-552`）。文件存在但不是合法 JSON 数组时**改名备份**为 `<name>.corrupt-<pid>-<序号>`（`:579-634`），不静默清空历史基准。 |
+| bench | `apps/ys-agent/tests/e2e_bench.rs` 每条结果追加一条到 `bench-summary.json`；`YUSHAN_BENCH_OUT` 非空时改指固定路径（`:547-552`）。文件存在但不是合法 JSON 数组时**改名备份**为 `<name>.corrupt-<pid>-<序号>`（`:579-634`），不静默清空历史基准。 |
 
 **读数行现在只有 debug + bench 两个消费者**：它度量的是「本回合花了多少」，属于运行
 内部记录；用户看的是对话本身与「现在几点 / 跑了多久」。
@@ -98,7 +98,7 @@ apps/coding-agent/tests/e2e_bench.rs   Reading 新字段、bench-summary.json、
 
 ## A3 · 探索聚合与写入工具
 
-`apps/coding-agent/src/prompt.rs` 的 `tool_guidelines`（`:194`）分两侧：
+`apps/ys-agent/src/prompt.rs` 的 `tool_guidelines`（`:194`）分两侧：
 
 ### 探索侧：一条聚合命令
 
@@ -175,7 +175,7 @@ apps/coding-agent/tests/e2e_bench.rs   Reading 新字段、bench-summary.json、
   `soft_round_advice_at`（`:169`），**核心默认均为 0（关闭）** ⇒ 老调用方逐字节不变；
   应用默认常量 `DEFAULT_BATCH_NUDGE_AT_TOOL_CALLS = 12`（`:29`）/
   `DEFAULT_SOFT_ROUND_ADVICE_AT = 60`（`:34`）。
-- `apps/coding-agent/src/config.rs`：两者是 `config.json` **顶层标量**，缺省走应用默认常量
+- `apps/ys-agent/src/config.rs`：两者是 `config.json` **顶层标量**，缺省走应用默认常量
   （访问器 `batch_nudge_at_tool_calls` `:382` / `soft_round_advice_at` `:391`）；
   `resolve_limits`（`main.rs:1149-1150`）写入 `RunLimits`。
 
@@ -218,7 +218,7 @@ rounds as usize >= soft_round_advice_at` ⇒ 置标志并 `saturating_mul(2)`（
 
 ### 解析
 
-`apps/coding-agent/src/config.rs`：
+`apps/ys-agent/src/config.rs`：
 
 - `DEFAULT_CONTEXT_CAP_TOKENS = 500_000`；
 - `effective_context_window_for(model)`：`match context_cap_tokens() { 0 => declared,
@@ -242,27 +242,27 @@ rounds as usize >= soft_round_advice_at` ⇒ 置标志并 `saturating_mul(2)`（
 - `/status` 的 context 行（`crates/ys-tui-coding/src/commands.rs` status 渲染）：
   declared 与 effective **都存在且不等**时渲染 `500k / 1M (capped)`；相等或 declared 缺失时
   **逐字节退回原样**单值；
-- `/model` 同口径（`apps/coding-agent/src/capabilities.rs` 的 `set_model`）；
+- `/model` 同口径（`apps/ys-agent/src/capabilities.rs` 的 `set_model`）；
 - `format_context_window`（`commands.rs:737-750`）的 k / M 档均为**截断**（`999_999` ⇒ `999k`，
   `1_999_999` ⇒ `1.9M`，不进位）；
 - 启动期 debug `run_start` 并列 `context_window`（声明）与 `context_window_effective`
   （`main.rs:850-858`）。
 
-**`build_view` 的 effective 与 declared 都从 `cfg` 派生**（`apps/coding-agent/src/view.rs:158-165`），
+**`build_view` 的 effective 与 declared 都从 `cfg` 派生**（`apps/ys-agent/src/view.rs:158-165`），
 **不是** `agent.context_window()`。理由：`cfg` 在 `/model` / `/login` 时立即更新，而 agent 的窗口
 要到回合开头才刷新；若 effective 取 agent，从 1M（effective 200k）切到 128k 后会显示
 `200k / 128k (capped)` —— effective 大于 declared 却标 capped，与 `/model` 自己的输出打架。
 
 ## A7 · 任务边界
 
-- `apps/coding-agent/src/prompt.rs:419-429`：**无条件渲染**（不挂任何工具分支），文案含
+- `apps/ys-agent/src/prompt.rs:419-429`：**无条件渲染**（不挂任何工具分支），文案含
   「必要步骤免问」与「不能问就只做被要求的部分并列出未做项」两句；
 - `~/.yushan/skills/sequential-workflow/SKILL.md` 的 Phase 4/5：验证范围限定为「由该 workflow 驱动的
   实现任务」，不适用于用户临时插入的纯 git 请求。
 
 ## 实测读数
 
-**方法**：`cargo test -p ys-coding-agent --test e2e_bench -- --ignored --nocapture`，
+**方法**：`cargo test -p ys-agent --test e2e_bench -- --ignored --nocapture`，
 `YUSHAN_BENCH_REPEATS=3`；基线侧为独立 worktree `/tmp/ys-baseline-wt` @ `1f3e72b`；
 两侧**串行**跑，避免争抢 CPU / API 并发。模型 `opencode-go` / `deepseek-v4.1-flash`，
 协议 `chat`。完整报告见
@@ -341,7 +341,7 @@ rounds as usize >= soft_round_advice_at` ⇒ 置标志并 `saturating_mul(2)`（
 | **D1** | `RoundClock` 已有 `input_tokens` / 缓存累加字段 | 原本**没有**；这些值只在 `RoundUsage` debug 记录里路过。A1 必须在 `RoundClock` 内新增 `TurnTotals` 累加。 |
 | **D2** | `e2e_bench` 已有 JSON 落盘与 `YUSHAN_BENCH_OUT` | 原本**都没有**。A1 新增 `bench-summary.json`、env 覆盖与损坏备份，且不改 stdout 表格。 |
 | **D3** | `child_limits_for` 已用 effective | 原本用 `cfg.context_window_for(name)` ⇒ **子 agent 绕过父级封顶**。已改为 `effective_context_window_for`，回归钉 `child_limits_for_uses_effective_window_not_declared`。 |
-| **D4** | `/status` 渲染在 `apps/coding-agent/src/view.rs` | 实际渲染在 `crates/ys-tui-coding/src/commands.rs`；`CodingView` 只带 effective，故新增 `context_window_declared` 跨 crate 传递。 |
+| **D4** | `/status` 渲染在 `apps/ys-agent/src/view.rs` | 实际渲染在 `crates/ys-tui-coding/src/commands.rs`；`CodingView` 只带 effective，故新增 `context_window_declared` 跨 crate 传递。 |
 | **D5** | `main.rs:4434/4440` 是启动日志 | 那是**测试断言**；真实启动出口是 debug `run_start` 的 `limits` 字段（`main.rs:850-858`）。 |
 | **R-bench** | bench 读 `run_reading` 顶层键 | 生产一度只写 `line` ⇒ bench 会读成**假 0**。现生产**同时**写顶层数字字段，bench 顶层缺失时再从 `line` 反解。 |
 | **R-corrupt** | `bench-summary.json` 损坏时新建数组 | 原实现会把非法 JSON **静默当空数组覆盖**（丢掉付费历史基准）。现先改名备份，备份失败则跳过写入。 |

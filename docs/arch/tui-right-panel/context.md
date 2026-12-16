@@ -22,7 +22,7 @@
 > ① 它只被父侧工具行摘要用掉（`transcript.rs` 的 `SUMMARY_KEYS` 末位）；
 > ② `Tool::call` 没把它交给 runner —— `spawn(prompt, model, mode, boundary)` 四个形参里没有位置（`subagent.rs:2042`）。
 > ⇒ 必须动一次 `ys-tool::SubagentRunner` 的签名。波及面已核实：**生产实现方只有一处**
-> （`apps/coding-agent/src/subagent.rs:1151`），另有 `debug_log.rs:374` 的转发层、
+> （`apps/ys-agent/src/subagent.rs:1151`），另有 `debug_log.rs:374` 的转发层、
 > `crates/ys-tool/src/context.rs:99` 的测试 FakeRunner、`subagent.rs:4370` 的用例调用。
 >
 > 本文只记录**现状基线**与**约束**，不含方案。证据均带 `文件:行号`，基线为本工作区当前 HEAD。
@@ -68,7 +68,7 @@ ys-tui-coding                  App（transcript + is_turning + current_round）
   ├── events.rs    鼠标/键盘命中（消费 chat_inner_rect）
   └── view.rs      CodingView / LoopView / GoalView —— **纯显示快照**
      ↑ 只认 Outbound<CodingView>（事件 + 视图），**不依赖 ys-runtime，也不依赖任何 adapter**
-apps/coding-agent
+apps/ys-agent
   ├── view.rs            build_view / build_view_with_loop —— 快照的唯一生产者
   ├── app_loop.rs        run 主循环；18 处 `Outbound::View(...)` 推送点
   ├── todo_inject.rs     回合边界注入（**不是** UI 通路）
@@ -91,7 +91,7 @@ adapters/tools-todo      TodoStore（状态唯一真值 + 落盘 + `todo` 工具
 | `LoopView` / `GoalView` | `view.rs:164` / `:179` | **「已投影的显示值」范式**：UI 不算时间、不做判断，app 算好字符串（见 `LoopView.next_label` 的注释） |
 | `TodoItem` / `TodoStatus` | `adapters/tools-todo/src/item.rs:50` / `:15` | `Pending` / `InProgress` / `Completed` / `Cancelled`；`is_terminal()` 是唯一终态判据（`item.rs:27`） |
 | `TodoStore` | `adapters/tools-todo/src/store.rs` | `snapshot()`(`:160`) / `revision()`(`:165`) / `has_open_items()`(`:170`)；`Arc` 共享，`/new` 时 `retarget` 而非重建 |
-| `LiveSubagents` | `apps/coding-agent/src/subagent.rs:508` | **只有计数**（RAII `LiveGuard`）；`count()` 是 `#[cfg(test)]`(`:524`) ⇒ **生产侧今天连读数接口都没有** |
+| `LiveSubagents` | `apps/ys-agent/src/subagent.rs:508` | **只有计数**（RAII `LiveGuard`）；`count()` 是 `#[cfg(test)]`(`:524`) ⇒ **生产侧今天连读数接口都没有** |
 | `SubagentHandles` | `subagent.rs:420` | `live_handles() -> Vec<String>`(`:468`) —— **唯一现成的「谁在跑」名单**，`Weak` 失效即视为收尾 |
 | `PendingResults` | `subagent.rs:268` | 已完成但未投递的结果（`has_pending`(`:357`)）；「已回来但主 agent 还没看到」的唯一真值 |
 | `SubagentSetup` | `subagent.rs:986` | `{ results, live, turn, handles }` 四元，`Arc` 跨 `/resume` 重建共享 |
@@ -110,7 +110,7 @@ adapters/tools-todo      TodoStore（状态唯一真值 + 落盘 + `todo` 工具
                  └─ draw::ui(frame, app)              ← 每帧重画
 ```
 
-`build_view_with_loop`（`apps/coding-agent/src/view.rs:194`）已有 9 个形参，并在注释（`:35-40`）里立了规矩：
+`build_view_with_loop`（`apps/ys-agent/src/view.rs:194`）已有 9 个形参，并在注释（`:35-40`）里立了规矩：
 **「不再加参数」—— 再加就收进 `ViewInputs`**。侧栏要的新数据（todos + subagents）正是第 10、11 个。
 
 **subagent 结果回到前台的现成通路（与侧栏无直接关系，但决定「已送达」语义）：**
@@ -190,7 +190,7 @@ adapters/tools-todo      TodoStore（状态唯一真值 + 落盘 + `todo` 工具
 ### 组织约束
 
 - 单人维护、单仓 workspace；无多版本兼容要求。变更面预计 =
-  `ys-tui-coding`（`view.rs` / `draw.rs` / `layout.rs` / `events.rs`）+ `apps/coding-agent`（`view.rs` / `app_loop.rs`）。
+  `ys-tui-coding`（`view.rs` / `draw.rs` / `layout.rs` / `events.rs`）+ `apps/ys-agent`（`view.rs` / `app_loop.rs`）。
 - 构建用 `./scripts/cargo-build.sh`，全量测试用 `./scripts/par-test.sh`（见 `AGENTS.md`）。
 - 「关键逻辑要做变异测试」是既有约定：切分同源、空栏不塌陷（框照画）、UTF-8 截断三处都应有变异用例。
 
@@ -238,7 +238,7 @@ adapters/tools-todo      TodoStore（状态唯一真值 + 落盘 + `todo` 工具
 这与既有设施完全吻合：
 
 - `subagent_async` 的 spec 里 `description` 本就是 **required**，原文是「3-5 word label for the user
-  (shown in the tool line)」（`apps/coding-agent/src/subagent.rs:2015`、`:2021`）—— 它**就是**为展示造的词。
+  (shown in the tool line)」（`apps/ys-agent/src/subagent.rs:2015`、`:2021`）—— 它**就是**为展示造的词。
 - `transcript.rs` 的 `SUMMARY_KEYS` 已把 `description` 当作工具行摘要的末位候选（该数组注释就引了
   ADR-0022 决策 11），所以「主题」这个概念在 UI 侧已有先例，不需要新词汇。
 
@@ -255,11 +255,11 @@ fn spawn(&self, prompt: &str, model: Option<&str>, mode: SubagentMode,
 | 位置 | 性质 | 改动 |
 |---|---|---|
 | `crates/ys-tool/src/subagent.rs:76` | trait 默认实现 | 加形参（默认实现返回 `Err`，不动逻辑） |
-| `apps/coding-agent/src/subagent.rs:1171` | **唯一生产实现** | 收下主题并记录 |
-| `apps/coding-agent/src/debug_log.rs:374` | 转发/包装层 | 跟着透传 |
+| `apps/ys-agent/src/subagent.rs:1171` | **唯一生产实现** | 收下主题并记录 |
+| `apps/ys-agent/src/debug_log.rs:374` | 转发/包装层 | 跟着透传 |
 | `crates/ys-tool/src/context.rs:99` | 测试 `FakeRunner {}` | 默认实现 ⇒ 不一定要改 |
-| `apps/coding-agent/src/subagent.rs:2042` | 调用点（`SubagentAsyncTool::call`） | 把已有的 `description` 传下去 |
-| `apps/coding-agent/src/subagent.rs:4370` | 用例里的直接调用 | 补一个实参 |
+| `apps/ys-agent/src/subagent.rs:2042` | 调用点（`SubagentAsyncTool::call`） | 把已有的 `description` 传下去 |
+| `apps/ys-agent/src/subagent.rs:4370` | 用例里的直接调用 | 补一个实参 |
 
 > **签名的兼容性退路**（若不想动 `spawn`）：在 trait 上**新增一个带默认实现的平行方法**（如
 > `spawn_labeled(...)` 默认返回「不支持」）。但那样会得到两条派发路径，且模型工具只有一个入口

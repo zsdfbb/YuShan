@@ -56,11 +56,11 @@
 | 部件 | 位置 | 对本需求的意义 |
 |---|---|---|
 | `TodoStore` + `todo` 工具 | `adapters/tools-todo/src/store.rs:126` | **已有「独立 crate + 落盘 + 唯一写工具」的完整形状**，记忆的写入面可照它做 |
-| `todo_inject` 的注入判据 | `apps/coding-agent/src/todo_inject.rs:29` | **已有「内容变了才注、看不到标记就补」的判据**，正是记忆召回需要的「不重复计费」性质 |
+| `todo_inject` 的注入判据 | `apps/ys-agent/src/todo_inject.rs:29` | **已有「内容变了才注、看不到标记就补」的判据**，正是记忆召回需要的「不重复计费」性质 |
 | `Role::Harness` | `crates/ys-core/src/message.rs:11` | 注入消息的现成角色：本地不当作你说的话，出站映射成 user |
-| `skills::catalogue` 的预算 + 归一 | `apps/coding-agent/src/skills.rs:366` | **按字节封顶 + 确定性排序**的现成范式（`DEFAULT_BUDGET_BYTES = 32 KiB`） |
-| `SkillEntry` / `Scope` | `apps/coding-agent/src/skills.rs:69`、`:99` | **`Project > User` 的遮蔽模型**与「顺序即优先级」，记忆若分作用域应复用同一套语义 |
-| `prompt::build_system_prompt` | `apps/coding-agent/src/prompt.rs:33` | 唯一的提示装配点；**段序已定死**（cwd → 角色 → 工具 → Guidelines → `<project_context>` → skill 段最末），新段插哪里是决策 |
+| `skills::catalogue` 的预算 + 归一 | `apps/ys-agent/src/skills.rs:366` | **按字节封顶 + 确定性排序**的现成范式（`DEFAULT_BUDGET_BYTES = 32 KiB`） |
+| `SkillEntry` / `Scope` | `apps/ys-agent/src/skills.rs:69`、`:99` | **`Project > User` 的遮蔽模型**与「顺序即优先级」，记忆若分作用域应复用同一套语义 |
+| `prompt::build_system_prompt` | `apps/ys-agent/src/prompt.rs:33` | 唯一的提示装配点；**段序已定死**（cwd → 角色 → 工具 → Guidelines → `<project_context>` → skill 段最末），新段插哪里是决策 |
 | `SessionMeta`（首行） | `crates/ys-session/src/meta.rs:26` | 若记忆要不要跨会话归因，`cwd` / `created_at` 已在那 |
 
 ### 明确**不该**复用的三处
@@ -165,7 +165,7 @@
 - **记忆为空**：**一字不加**到提示词（同 skill 段的门控：空目录不留空行）。
 - **记忆过大**：需要**字节安全阀**（同 `Budget`），且超出后**确定性截断**（不能随机丢）。
 - **子 agent**：子 agent 要不要继承父的记忆？要不要能写？（现有 `child_tools`
-  每次派发重建，`apps/coding-agent/src/subagent.rs:1409`）
+  每次派发重建，`apps/ys-agent/src/subagent.rs:1409`）
 - **`/new` 之后**：记忆**必须**存活（那是它的全部意义）；但工具实例跨会话存活
   ⇒ 需显式决定「谁是真值」（磁盘还是内存）。
 

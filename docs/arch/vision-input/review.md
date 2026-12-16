@@ -104,9 +104,9 @@ Image 分支若不把内容注入 `text_content` / 新增的 `image_url` 数组�
 
 | 文件 | 通配臂数 | 后果 |
 |---|---|---|
-| `apps/coding-agent/src/main.rs` | 10 | `message_bytes` 少算（静默） |
+| `apps/ys-agent/src/main.rs` | 10 | `message_bytes` 少算（静默） |
 | `adapters/model-openai-compatible/src/lib.rs` | 6 | **正是 R2** |
-| `apps/coding-agent/src/subagent.rs` | 6 | `[unknown content block]` |
+| `apps/ys-agent/src/subagent.rs` | 6 | `[unknown content block]` |
 | `crates/ys-tui-coding/src/draw.rs` | 6 | 不渲染 |
 | `crates/ys-tui-coding/src/transcript.rs` | 3 | 不渲染 |
 | `crates/ys-session/src/jsonl.rs` | 3 | — |

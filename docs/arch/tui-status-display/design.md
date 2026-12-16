@@ -2,7 +2,7 @@
 
 ## 概述
 
-为 coding-agent TUI 添加启动 banner 和 turn 结束 summary。v0 只展示 4 个字段：**cwd / provider · model / 累计 ↑↓tokens / rounds · stop_reason**。展示层限定在 `apps/coding-agent/` 内，**不动任何 crate 公开 API**。
+为 coding-agent TUI 添加启动 banner 和 turn 结束 summary。v0 只展示 4 个字段：**cwd / provider · model / 累计 ↑↓tokens / rounds · stop_reason**。展示层限定在 `apps/ys-agent/` 内，**不动任何 crate 公开 API**。
 
 完整背景见 [`context.md`](./context.md)。Pi 全功能 footer 的对照也在其中。
 
@@ -70,7 +70,7 @@ TUI 每秒输出量级：
 ### 最终结构
 
 ```
-apps/coding-agent/src/
+apps/ys-agent/src/
 ├── tui.rs          [MODIFY]   run_interactive 添加 TurnStats 句柄 + 调 format 模块
 ├── main.rs         [MODIFY]   创建 TurnStats 传入 tui，1-2 行改动
 ├── status.rs       [NEW]      TurnStats 结构 + accumulate 纯函数

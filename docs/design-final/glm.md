@@ -32,12 +32,12 @@
 | 文件 | 改动点 |
 |---|---|
 | `adapters/model-openai-compatible/src/compat.rs` | `EffortDialect { Verbatim, Glm }`（`Default = Verbatim`）；`ProviderCompat.effort_dialect` 字段；`ProviderCompat::glm()`；模型级门控 `supports_effort(model)`；实际下发值 `effort_for(model, configured)`；`glm_generation` / `read_digits` 解析代际 |
-| `apps/coding-agent/src/provider.rs` | `CatalogSource { Endpoint, Seed(&'static [(&'static str, usize)]) }` + `ProviderInfo.catalog`；`GLM_SEED_MODELS`；`glm` / `glm-coding` 两个内置项；`ProviderRegistry::new()` 构造期把种子写进 `model_cache`；`seed_catalog(name)`；`fetch_targets` 跳过 `Seed` |
-| `apps/coding-agent/src/app_loop.rs` | `Request::Login` 按 `seed_catalog` 分两条路径；`record_model_change` 的 `model_changed.reasoning_effort` 记 **wire 值** |
-| `apps/coding-agent/src/config.rs` | `accepts_reasoning_effort()`（= `current_compat().supports_effort(&self.model)`，模型级） |
-| `apps/coding-agent/src/capabilities.rs` | `/effort` 的 warning 改用模型级门控，文案含 provider **与 model** |
-| `apps/coding-agent/src/main.rs` | `reasoning_effort_for(compat, model, configured)` 委派 `compat.effort_for`；两个 model factory 都传模型名；启动期 `gen_ai.request.reasoning_effort` 记 wire 值 |
-| `apps/coding-agent/src/view.rs` | 内置 provider 计数 6；`glm` / `glm-coding` 均有内置 base（`/login` 不再追问 URL） |
+| `apps/ys-agent/src/provider.rs` | `CatalogSource { Endpoint, Seed(&'static [(&'static str, usize)]) }` + `ProviderInfo.catalog`；`GLM_SEED_MODELS`；`glm` / `glm-coding` 两个内置项；`ProviderRegistry::new()` 构造期把种子写进 `model_cache`；`seed_catalog(name)`；`fetch_targets` 跳过 `Seed` |
+| `apps/ys-agent/src/app_loop.rs` | `Request::Login` 按 `seed_catalog` 分两条路径；`record_model_change` 的 `model_changed.reasoning_effort` 记 **wire 值** |
+| `apps/ys-agent/src/config.rs` | `accepts_reasoning_effort()`（= `current_compat().supports_effort(&self.model)`，模型级） |
+| `apps/ys-agent/src/capabilities.rs` | `/effort` 的 warning 改用模型级门控，文案含 provider **与 model** |
+| `apps/ys-agent/src/main.rs` | `reasoning_effort_for(compat, model, configured)` 委派 `compat.effort_for`；两个 model factory 都传模型名；启动期 `gen_ai.request.reasoning_effort` 记 wire 值 |
+| `apps/ys-agent/src/view.rs` | 内置 provider 计数 6；`glm` / `glm-coding` 均有内置 base（`/login` 不再追问 URL） |
 
 ## 关键行为（实现期定死，勿凭直觉改）
 
@@ -114,7 +114,7 @@
 YUSHAN_API_BASE=https://open.bigmodel.cn/api/paas/v4 \
 YUSHAN_API_KEY=sk-... \
 YUSHAN_MODEL=glm-5.3 \
-  cargo run -p ys-coding-agent -- -p "任务"
+  cargo run -p ys-agent -- -p "任务"
 ```
 
 env 直连的已知限制（见「未做」）：`provider` 恒为 `None` ⇒ `current_compat()` 回落到

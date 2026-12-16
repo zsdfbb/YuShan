@@ -33,7 +33,7 @@ adapters/model-openai-compatible/src/lib.rs   ToolCallAccumulator::into_content_
                                               translate_request（发送前兜底）
 crates/ys-session/src/jsonl.rs                normalize_tool_arguments + open() 接线
 crates/ys-session/src/lib.rs                  SessionRecovery.normalized_tool_arguments
-apps/coding-agent/src/capabilities.rs         session_recovery_notice 新增一个分句
+apps/ys-agent/src/capabilities.rs         session_recovery_notice 新增一个分句
 ```
 
 ## 三道护栏（彼此独立，不可互相替代）

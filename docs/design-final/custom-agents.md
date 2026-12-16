@@ -14,20 +14,20 @@
 ## 落点
 
 ```text
-apps/coding-agent/src/roles.rs           RoleDef / scan / find / available（新建）
-apps/coding-agent/src/skills.rs          frontmatter 加 tools/model/effort；解析助手 pub(crate)
-apps/coding-agent/src/toolset.rs         APPENDED_TOOL_NAMES、build_tools_filtered、builtin_tool_names
-apps/coding-agent/src/prompt.rs          RoleTail、build_system_prompt_with_tail
-apps/coding-agent/src/config.rs          user_model / role_model / role_effort / current_agent / meta_agent、
+apps/ys-agent/src/roles.rs           RoleDef / scan / find / available（新建）
+apps/ys-agent/src/skills.rs          frontmatter 加 tools/model/effort；解析助手 pub(crate)
+apps/ys-agent/src/toolset.rs         APPENDED_TOOL_NAMES、build_tools_filtered、builtin_tool_names
+apps/ys-agent/src/prompt.rs          RoleTail、build_system_prompt_with_tail
+apps/ys-agent/src/config.rs          user_model / role_model / role_effort / current_agent / meta_agent、
                                          effective_model()、default_agent_roots()
-apps/coding-agent/src/assembly.rs        AgentFactory::roles()、build_role()、append_parent_tools()
-apps/coding-agent/src/subagent.rs        plan_for()、resolve_model(model, effort)、child_tools()、
+apps/ys-agent/src/assembly.rs        AgentFactory::roles()、build_role()、append_parent_tools()
+apps/ys-agent/src/subagent.rs        plan_for()、resolve_model(model, effort)、child_tools()、
                                          parse_subagent_mode（agent 优先，mode 别名）
-apps/coding-agent/src/app_loop.rs        Request::SetAgent 臂、apply_agent_switch()、
+apps/ys-agent/src/app_loop.rs        Request::SetAgent 臂、apply_agent_switch()、
                                          apply_resumed_workspace（工作区变或角色变判据）
-apps/coding-agent/src/view.rs            agent_view()、build_view(_with_loop) 带 AgentView
-apps/coding-agent/src/main.rs            --agent 参数、启动期 roles::scan、finalize_turn_meta 的 agent 三态
-apps/coding-agent/src/capabilities.rs    /model /login 写 user_model、/logout 清、/resume 恢复、ResumedSession.agent
+apps/ys-agent/src/view.rs            agent_view()、build_view(_with_loop) 带 AgentView
+apps/ys-agent/src/main.rs            --agent 参数、启动期 roles::scan、finalize_turn_meta 的 agent 三态
+apps/ys-agent/src/capabilities.rs    /model /login 写 user_model、/logout 清、/resume 恢复、ResumedSession.agent
 crates/ys-tool/src/subagent.rs           SubagentMode::Custom(String)（Clone，非 Copy）
 crates/ys-protocol/src/request.rs        Request::SetAgent { name: Option<String> }
 crates/ys-session/src/meta.rs            SessionMeta.agent: Option<String>

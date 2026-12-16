@@ -7,7 +7,7 @@
 >
 > 本文只记录**现状基线**与**约束**。方案见 [`design.md`](design.md)。
 >
-> 证据均带 `文件:行号`，基线为本工作区（`apps/coding-agent/src/subagent.rs` 2628 行版本）。
+> 证据均带 `文件:行号`，基线为本工作区（`apps/ys-agent/src/subagent.rs` 2628 行版本）。
 
 ---
 
@@ -40,7 +40,7 @@ ys-loop          BasicLoop Step 9：ToolContext 挂 subagent（basic.rs:916-924 
    ↑
 ys-runtime       AgentPorts { model, session, events, boundary, subagent }（agent.rs:18-31）
    ↑
-apps/coding-agent
+apps/ys-agent
   ├── subagent.rs         AppSubagentRunner / ChildTask / SubagentTool / SubagentAsyncTool
   │                       PendingResults（跨回合投递表）/ SubagentsDir / UsageTotals
   ├── assembly.rs         AgentFactory：父表 12 元 = 9 + bash_bg + subagent + subagent_async
@@ -65,10 +65,10 @@ ys-tui-coding            App（transcript + is_turning + current_round）/ draw:
 |---|---|---|---|
 | `SubagentRunner::run` / `spawn` | `crates/ys-tool/src/subagent.rs:45` / `:70` | `run` 返 `SubagentOutcome`；`spawn` 返 `handle: String` | **`spawn` 只给句柄，不给任何状态** ⇒ R1/R2 的结构缺口 |
 | `SubagentOutcome` | `crates/ys-tool/src/subagent.rs:16-30` | `{ summary, artifact, stop_reason, diagnostic, usage }` | **没有 rounds / tool_calls / elapsed** ⇒ R3 的「报现状」缺读数。非 `#[non_exhaustive]` ⇒ 加字段是 breaking |
-| `PendingResults` | `apps/coding-agent/src/subagent.rs:192-283` | 进程级 `Mutex`；`sink`（每回合绑）+ `generation` + `queue` | **本方案的状态板与它并列**，形状照抄 |
-| `ChildTask::execute` | `apps/coding-agent/src/subagent.rs:749-882` | 建子 `Agent` + `MemorySession` + **本地 `CollectingSink`**（`:801`）+ watchdog | **唯一的采集点**：sink 是 `&mut` 传入（`:803-810`），可换包装 |
-| `SubagentsDir::write_transcript` | `apps/coding-agent/src/subagent.rs:356-363` | `&str` → 路径；`{pid}_{seq}.md`；`static COUNTER` | **跑完才分配路径**；无 append 形态 ⇒ R1 的「看做了什么」没有可 tail 的文件 |
-| `UsageTotals` | `apps/coding-agent/src/subagent.rs:121-168` | 4+2 个 `AtomicU64/Bool`，`drain()` 一次清零 | **全局累加，不可按句柄查** |
+| `PendingResults` | `apps/ys-agent/src/subagent.rs:192-283` | 进程级 `Mutex`；`sink`（每回合绑）+ `generation` + `queue` | **本方案的状态板与它并列**，形状照抄 |
+| `ChildTask::execute` | `apps/ys-agent/src/subagent.rs:749-882` | 建子 `Agent` + `MemorySession` + **本地 `CollectingSink`**（`:801`）+ watchdog | **唯一的采集点**：sink 是 `&mut` 传入（`:803-810`），可换包装 |
+| `SubagentsDir::write_transcript` | `apps/ys-agent/src/subagent.rs:356-363` | `&str` → 路径；`{pid}_{seq}.md`；`static COUNTER` | **跑完才分配路径**；无 append 形态 ⇒ R1 的「看做了什么」没有可 tail 的文件 |
+| `UsageTotals` | `apps/ys-agent/src/subagent.rs:121-168` | 4+2 个 `AtomicU64/Bool`，`drain()` 一次清零 | **全局累加，不可按句柄查** |
 | `Boundary::Deferred { handle, message }` | `crates/ys-protocol/src/boundary.rs:23` | 子结果进会话的唯一载体 | 「送达」与「完成」是两个时刻 ⇒ 状态机必须区分 |
 | `AgentEvent::DeferredResult` | `crates/ys-event/src/event.rs:35-40` | `{ handle, message }`，非终局 | **「主 agent 收到通知」的唯一可观测点** |
 | `CodingView` | `crates/ys-tui-coding/src/view.rs:83-131` | 18 个字段（cwd / model / tokens / tools / skills / …） | **没有任何「正在跑什么」的字段** |

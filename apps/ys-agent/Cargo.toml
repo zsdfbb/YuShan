@@ -1,5 +1,5 @@
 [package]
-name = "ys-coding-agent"
+name = "ys-agent"
 version.workspace = true
 edition.workspace = true
 

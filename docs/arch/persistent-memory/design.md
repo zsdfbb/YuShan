@@ -56,7 +56,7 @@ AGENTS.md 优先于记忆。
 ```
 
 `fnv1a:9a3c1f07` 是块正文的指纹（用于判断「历史里这块是不是当前这一份」，见 §4.1）；
-`trust="untrusted"` 是结构护栏（M5）。**块之外一个字都不加**，也不改 `apps/coding-agent/src/prompt.rs`。
+`trust="untrusted"` 是结构护栏（M5）。**块之外一个字都不加**，也不改 `apps/ys-agent/src/prompt.rs`。
 
 ### 1.3 产物三：`remember` 工具的往返
 
@@ -95,7 +95,7 @@ AGENTS.md 优先于记忆。
 ### 1.5 决策摘要
 
 **推荐：以「最小复杂度」候选为骨架，补入「成本优先」候选的两条纪律与「可扩展优先」候选的一处接口。**
-不新增 `crates/ys-*` 的任何业务 crate，不动 `apps/coding-agent/src/prompt.rs`；但**把 `SessionSlot` 从 `tools-basic`
+不新增 `crates/ys-*` 的任何业务 crate，不动 `apps/ys-agent/src/prompt.rs`；但**把 `SessionSlot` 从 `tools-basic`
 提到 `ys-tool`**（见 §5：避免 adapter → adapter 的生产依赖——仓内唯一先例是 `[dev-dependencies]`）。
 
 | # | 决策 | 一句话 |
@@ -286,7 +286,7 @@ AGENTS.md 优先于记忆。
 |---|---|
 | **`/new` 之后索引陈旧** —— 刚让它记住的事，新会话读不到 | system prompt 在 `assembly.rs:253` 构建、只 `factory.build()` 一次 ⇒ 进程级冻结（`assembly.rs:116`）|
 | **省不到钱** | §2.2：绝对差恒为 ≈499 当量 / 会话，不随轮数增长 |
-| **炸半径更大** | 要改 `build_system_prompt` 签名（`apps/coding-agent/src/prompt.rs:33`）与两处调用（`assembly.rs:166`、`:253`）|
+| **炸半径更大** | 要改 `build_system_prompt` 签名（`apps/ys-agent/src/prompt.rs:33`）与两处调用（`assembly.rs:166`、`:253`）|
 
 第一条**不是性能瑕疵，是功能缺陷**，且丙自己也认领了（「只有进程重启才重算」）。
 
@@ -527,11 +527,11 @@ adapters/tools-memory/
 
 | 文件 | 改动 |
 |---|---|
-| `apps/coding-agent/src/memory_inject.rs`（**新**） | `should_inject` / `injection_text`：纯函数，照 `todo_inject.rs` 的形（可变异测试） |
-| `apps/coding-agent/src/toolset.rs` | `builtin_plugins` 追加第 12 条声明（`order` 排最后） |
-| `apps/coding-agent/src/assembly.rs` | 父表 `tools.push` 追加 `remember`（在 `:239` 的 `todo` 之后）+ 随工厂持有 `Arc<MemoryStore>` |
-| `apps/coding-agent/src/app_loop.rs` | 在清单注入（`:829`）之后再并列一个 `if` 块 |
-| `apps/coding-agent/src/main.rs` | `MemoryStore::open(&[workspace 级, home 级])` 紧挨 `TodoStore::open`（`:3760`） |
+| `apps/ys-agent/src/memory_inject.rs`（**新**） | `should_inject` / `injection_text`：纯函数，照 `todo_inject.rs` 的形（可变异测试） |
+| `apps/ys-agent/src/toolset.rs` | `builtin_plugins` 追加第 12 条声明（`order` 排最后） |
+| `apps/ys-agent/src/assembly.rs` | 父表 `tools.push` 追加 `remember`（在 `:239` 的 `todo` 之后）+ 随工厂持有 `Arc<MemoryStore>` |
+| `apps/ys-agent/src/app_loop.rs` | 在清单注入（`:829`）之后再并列一个 `if` 块 |
+| `apps/ys-agent/src/main.rs` | `MemoryStore::open(&[workspace 级, home 级])` 紧挨 `TodoStore::open`（`:3760`） |
 
 **依赖方向**：`adapters/tools-memory` → `ys-core` / `ys-tool`。**没有 adapter → adapter**。
 
@@ -616,10 +616,10 @@ AGENTS.md 优先于记忆。
 
 ## 7. 有界性与可测不变量
 
-照 `build_system_prompt` 的严格前缀不变量（`apps/coding-agent/src/prompt.rs:22-25`）那种形式，为记忆块立五条：
+照 `build_system_prompt` 的严格前缀不变量（`apps/ys-agent/src/prompt.rs:22-25`）那种形式，为记忆块立五条：
 
 - **M1 · 空则一字不加**：索引为空 ⇒ 注入块为空串（不是空壳、不是空行）。
-  与 `apps/coding-agent/src/prompt.rs:72` 的 skill 门控同形。
+  与 `apps/ys-agent/src/prompt.rs:72` 的 skill 门控同形。
 - **M2 · 确定性**：同 `(entries, budget)` 两次渲染逐字节相同；把输入顺序**打乱**，
   输出不变（排序是全序：`id`）。这是「同一台机器两次启动块相同」的前提，
   也是§4.1 哈希判据成立的前提（渲得不稳定 ⇒ 哈希不稳定 ⇒ 每回合重注）。

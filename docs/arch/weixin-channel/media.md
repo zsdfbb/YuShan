@@ -20,7 +20,7 @@
 - `adapters/tools-basic/src/view_image.rs` — `view_image` 工具，按路径读图并交给适配器
 - `adapters/model-openai-compatible/src/compat.rs:182-193` — `image_url.detail` 门控已就绪
 
-⇒ 桥只要**把媒体落盘并把路径写进 prompt**，agent 就能用 `view_image` 自己看。**`crates/` 与 `apps/coding-agent/` 零改动。**
+⇒ 桥只要**把媒体落盘并把路径写进 prompt**，agent 就能用 `view_image` 自己看。**`crates/` 与 `apps/ys-agent/` 零改动。**
 
 ## 2. 协议事实（来自参考实现，非推测）
 
@@ -83,7 +83,7 @@ upload   = {base}/upload?encrypted_query_param=<urlencoded upload_param>&filekey
 |---|---|---|
 | **用户** | 拿手机的人 | 在微信里直接发文件/图片，**不敲任何命令** |
 | **桥** | `ys-weixin-channel` 进程 | 唯一的网络出口：CDN 上传/下载、加密、发消息 |
-| **agent** | `ys-coding-agent` 子进程 | 干活；要发文件时**必须经由桥** |
+| **agent** | `ys-agent` 子进程 | 干活；要发文件时**必须经由桥** |
 
 两条方向，两条都由桥执行网络动作：
 
@@ -226,7 +226,7 @@ src/cmd_send.rs  # send 子命令：读 state → 校验 → 上传 → 发消�
 ## 9. 已确认
 
 1. **入站**：用户在微信里**直接发**文件/图片，不敲命令。
-2. **出站**：`ys-coding-agent` 要发文件时**经桥**（工具调用或命令脚本皆可）。
+2. **出站**：`ys-agent` 要发文件时**经桥**（工具调用或命令脚本皆可）。
 3. **上限**：跟随微信，不用内存硬上限做约束。
 
 ## 7. HEIC 转码
@@ -289,6 +289,6 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 ## 8. 已确认的取舍
 
 1. **入站**：用户在微信里**直接发**文件/图片，不敲命令。
-2. **出站**：`ys-coding-agent` 要发文件时**经桥**，形态为 `ys-weixin-channel send` 子命令。
+2. **出站**：`ys-agent` 要发文件时**经桥**，形态为 `ys-weixin-channel send` 子命令。
 3. **上限**：跟随微信（普通文件 100 MiB / 图片 10 MiB / 视频 25 MiB）。
 4. **允许根**：会话 cwd 及其子目录（用户选 A）。

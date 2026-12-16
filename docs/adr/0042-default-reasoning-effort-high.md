@@ -1,6 +1,6 @@
 # 0042 — 默认推理强度取 `high`，只在 provider 声明支持时发送
 
-`ys-coding-agent` 默认向支持该字段的 provider 发送 `reasoning_effort: "high"`。
+`ys-agent` 默认向支持该字段的 provider 发送 `reasoning_effort: "high"`。
 `YUSHAN_REASONING_EFFORT` 可覆盖为 `minimal|low|medium|high|xhigh|max`；
 未知 provider / 方言默认**不发送**该字段。
 
@@ -38,8 +38,8 @@ accepted（2026-10-17）
 
 ## 关联
 
-- `apps/coding-agent/src/config.rs` — 默认值与环境变量校验
-- `apps/coding-agent/src/main.rs` — provider 能力门控与 `run_start`
+- `apps/ys-agent/src/config.rs` — 默认值与环境变量校验
+- `apps/ys-agent/src/main.rs` — provider 能力门控与 `run_start`
 - `adapters/model-openai-compatible/src/request.rs` — wire 字段
 - `adapters/model-openai-compatible/src/compat.rs` — provider 能力声明
 - `docs/arch/explore-speed/cost-model.md` §8.5 — 真实 A/B 口径

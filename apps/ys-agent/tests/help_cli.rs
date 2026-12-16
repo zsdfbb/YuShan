@@ -84,7 +84,7 @@ fn isolated_command(roots: &Roots) -> Command {
 }
 
 fn isolated_command_with_debug(roots: &Roots, debug_env: DebugEnv) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     cmd.current_dir(&roots.workspace)
         .env("HOME", &roots.home)
         .env_remove("USERPROFILE")
@@ -124,7 +124,7 @@ fn run_guarded(argv: &[&str], roots: &Roots) -> String {
     let (stdout, stderr) = streams(&out);
     assert!(
         out.status.success(),
-        "ys-coding-agent {name:?} 应 exit 0\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        "ys-agent {name:?} 应 exit 0\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
     );
     stdout
 }
@@ -151,9 +151,9 @@ fn run_guarded_cmd(mut cmd: Command, argv: &[&str]) -> Output {
         let _ = tx.send(cmd.output());
     });
     match rx.recv_timeout(CHILD_TIMEOUT) {
-        Ok(out) => out.expect("spawn ys-coding-agent"),
+        Ok(out) => out.expect("spawn ys-agent"),
         Err(_) => panic!(
-            "ys-coding-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
+            "ys-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
              （必须表现为失败，而非测试挂死）"
         ),
     }

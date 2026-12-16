@@ -61,8 +61,8 @@ accepted（2026-10-21，切片 1 落地）· 提议（2026-10-20）· **评审�
    若给 `bash` 加 `background` / `handle` 参数，`required` 必须从 `["command"]` 放宽到 `[]`，
    schema 便不再拦任何东西，两种模式混在同一个工具里模型容易混用。
 2. **工具表指纹锚点不动** —— `0xeced4483ff29ef22` 覆盖的是 `build_tools` 的 9 元基础表
-   （`apps/coding-agent/src/toolset.rs`），其测试注释写明「顺序即语义」；
-   改 `bash` 的 spec 就必须重锚，而新工具加在 `apps/coding-agent/src/assembly.rs` 不进该表。
+   （`apps/ys-agent/src/toolset.rs`），其测试注释写明「顺序即语义」；
+   改 `bash` 的 spec 就必须重锚，而新工具加在 `apps/ys-agent/src/assembly.rs` 不进该表。
 3. **父表前缀不变量保住** —— 新工具插在 `subagent` **之前**，
    父表 12 元，子表仍是 9 元且**仍是父 JSON 的字节前缀**（缓存性质）。
 
@@ -134,7 +134,7 @@ D1 的修法仍要用 `ToolContext` 传**外层预算**（只读、可 Copy、�
   **绝不重复执行**（完整输出在磁盘上，要哪段 `grep` 哪段）；② **不用 `sleep` 假装在等**。
 - **窗口声明修正**：本仓 `KNOWN_MODEL_WINDOWS` 是**精确匹配**，
   匹配不到 `minimax-m3.1-flash-free` ⇒ 落到 128000 默认值（网关 `/v1/models` 对该模型不报窗口），
-  压缩触发点因此比应有的早约 2×。先用**已有的**用户级覆盖修掉（`~/.yushan/config.json` 的 **JSON 键是 `context_window`** —— `apps/coding-agent/src/config.rs:31`；内部字段名才叫 `windows`），
+  压缩触发点因此比应有的早约 2×。先用**已有的**用户级覆盖修掉（`~/.yushan/config.json` 的 **JSON 键是 `context_window`** —— `apps/ys-agent/src/config.rs:31`；内部字段名才叫 `windows`），
   再决定要不要动内建表的匹配策略。
 
 ### 6. 度量先行（Slice 0e）

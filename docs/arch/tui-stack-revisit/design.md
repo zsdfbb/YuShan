@@ -68,7 +68,7 @@
 ## 2. 组件
 
 ```
-apps/coding-agent/src/
+apps/ys-agent/src/
   repl.rs          ← 新增：行式 REPL 主循环（替代 ui/mod.rs）
   repl_complete.rs ← 新增：Completer + Hinter（替代 ui/events.rs 的补全部分）
   format.rs        ← 恢复 print_banner / print_turn_summary / print_status 等纯文本输出

@@ -41,9 +41,9 @@ accepted（2026-10-08；评审修订 2026-10-09）
 
 ### 1. 单回合预算可配；核心默认不动，app 默认不设（`u32::MAX`）
 
-- `apps/coding-agent/src/config.rs` 按 `context_window` / `compaction` 的既有「Raw → 校验 → 规整」形状加
+- `apps/ys-agent/src/config.rs` 按 `context_window` / `compaction` 的既有「Raw → 校验 → 规整」形状加
   **顶层标量** `max_rounds`（非按 model 的 map —— 预算是回合属性，与 model 无关）；非法值**只丢该条并落日志**。
-- `apps/coding-agent/src/main.rs` 的 `resolve_limits`（TUI / `-p` / `--json` 三入口共用的唯一 limits 接线点）加一行 `limits.max_rounds = config.max_rounds();`
+- `apps/ys-agent/src/main.rs` 的 `resolve_limits`（TUI / `-p` / `--json` 三入口共用的唯一 limits 接线点）加一行 `limits.max_rounds = config.max_rounds();`
   —— **唯一接线点**，三种模式（TUI / `-p` / `--json`）一次修复。
 - **`RunLimits::default().max_rounds` 保持 `10`**（结构性理由：`crates/ys-component/src/lib.rs:18` 有断言；
   且 app_loop 测试 `abort_yields_cancelled_and_view_still_emitted` 靠核心默认 10 收尾）。⇒「库的保守默认」与
@@ -54,7 +54,7 @@ accepted（2026-10-08；评审修订 2026-10-09）
 
 ### 2. 完工复核 = 就地兑现 follow-up 缝，判据是一条纯函数
 
-- 新建 `apps/coding-agent/src/follow_up.rs`：`enum TurnKind { Initial, Review }` +
+- 新建 `apps/ys-agent/src/follow_up.rs`：`enum TurnKind { Initial, Review }` +
   `fn should_review(kind, &RunResult) -> Option<AgentInput>` + 常量 `REVIEW_PROMPT`。**不引 `trait` / registry**（ADR-0014/0021）。
 - `app_loop` 的 `Request::Prompt` 臂包成 `while let Some((input, kind)) = pending.take()`（**逐字采用设计稿**），
   抽出 `run_turn_once(...)` 消除重复。**不另起第二套「回合边界续跑」机制。**
@@ -100,7 +100,7 @@ accepted（2026-10-08；评审修订 2026-10-09）
   （`BasicLoop` 的 Step 1 / Step 3 / 轮边界 `take()`），而**模型调用发生在 Step 6** ⇒ 若该次调用不返回，
   到点推入的 `Abort` **不会被观察**，停止实际推迟到**该次在途模型调用返回**、由**适配器的流空闲超时**（默认 120s）界住。
   ⇒ 最坏 = **一次在途模型调用**（**非**「多一轮」）。
-- **`-p` / `--json`**：其 `run_single_turn`（`apps/coding-agent/src/main.rs`）不传 `boundary` ⇒ 需给它一条**合成边界源** + 同一计时器分支，方能同样兜底；
+- **`-p` / `--json`**：其 `run_single_turn`（`apps/ys-agent/src/main.rs`）不传 `boundary` ⇒ 需给它一条**合成边界源** + 同一计时器分支，方能同样兜底；
   预算到点**非零退出**（无人值守的调度器 / CI 必须能看出「没跑完」）。
 - **这是一次「细阀换粗阀」（如实记账）**：去掉轮数上限后，回合内**唯一的**防失控阀就是这条 wall-clock 预算，而它**很粗**
   —— 小输出空转可持续数小时才到点（`MAX_CONSECUTIVE_ERRORS` 仍是空分支）。不是「无损失」。
@@ -127,7 +127,7 @@ accepted（2026-10-08；评审修订 2026-10-09）
 
 ## Consequences
 
-- **`apps/coding-agent` 三处新增责任**：`config.rs` 多一个解析项与取数口；`main.rs` `resolve_limits` 多一行；
+- **`apps/ys-agent` 三处新增责任**：`config.rs` 多一个解析项与取数口；`main.rs` `resolve_limits` 多一行；
   `app_loop` 的 `Request::Prompt` 臂多一层循环、抽出 `run_turn_once`、排空前移。**零 core crate 改动。**
 - **`follow_up.rs` 新文件**（~25 行 + 测试）：`TurnKind` + `should_review` + `REVIEW_PROMPT`。
 - **既有测试需更新（预期副作用，非 bug）**：`steer_is_injected_at_round_boundary`、
@@ -151,8 +151,8 @@ accepted（2026-10-08；评审修订 2026-10-09）
 
 实际落点（符号 → 文件）：
 
-- **复核缝**：`apps/coding-agent/src/follow_up.rs` —— `enum TurnKind { Initial, Review }`、`fn should_review(kind, &RunResult) -> Option<AgentInput>`、常量 `REVIEW_MIN_ROUNDS = 5` 与 `REVIEW_PROMPT`；`app_loop` 的 `Request::Prompt` 臂包成 `while let Some((input, kind)) = pending.take()`，回合体抽为 `run_turn_once`（`apps/coding-agent/src/app_loop.rs`）。
-- **`resolve_limits` 一行**：`apps/coding-agent/src/main.rs::resolve_limits` 加 `limits.max_rounds = config.max_rounds();`（三入口唯一接线点）。`Config::max_rounds()`（`config.rs`，缺省 `u32::MAX`）与 `Config::max_turn_duration()`（缺省 `172_800`s）为两个新取数口。
+- **复核缝**：`apps/ys-agent/src/follow_up.rs` —— `enum TurnKind { Initial, Review }`、`fn should_review(kind, &RunResult) -> Option<AgentInput>`、常量 `REVIEW_MIN_ROUNDS = 5` 与 `REVIEW_PROMPT`；`app_loop` 的 `Request::Prompt` 臂包成 `while let Some((input, kind)) = pending.take()`，回合体抽为 `run_turn_once`（`apps/ys-agent/src/app_loop.rs`）。
+- **`resolve_limits` 一行**：`apps/ys-agent/src/main.rs::resolve_limits` 加 `limits.max_rounds = config.max_rounds();`（三入口唯一接线点）。`Config::max_rounds()`（`config.rs`，缺省 `u32::MAX`）与 `Config::max_turn_duration()`（缺省 `172_800`s）为两个新取数口。
 - **预算计时器形状**：`deadline` 在 `Request::Prompt` 入口算一次（覆盖整个 `pending` 循环）；每回合新建 `QueueBoundarySource`；`select!` 计时器臂带 `if !budget_exhausted` 前置条件，到点**先**发 `Outbound::Output` 说明行、**再** `boundary.push(Boundary::Abort)`（`app_loop.rs`）。
 - **`-p` / `--json` 兜底**：`main.rs::run_single_turn` 合成 `QueueBoundarySource` + 同一计时器，到点先写说明行再 push `Abort`；`single_turn_exit_code` 令 `Cancelled ⇒ 1`（其余 `⇒ 0`）；`exit_with_code` 非零时先 `flush` stdout 再 `exit`。
 - **UI 判别式**：`ys-tui-coding/src/app.rs` 的 `AgentEvent::UserMessage` 分支按 `is_turning` 真假区分 steering 插话（`User` 行）与复核回合（`System` 行 + 点亮 `Working`），零 `ys-protocol` 改动。
@@ -163,5 +163,5 @@ accepted（2026-10-08；评审修订 2026-10-09）
 
 - **A. 未校准初值**（用户裁定跳过 prototype、按设计初值实现并记账；本环境无模型凭证）：`REVIEW_MIN_ROUNDS = 5`。
 - **B. 设计层缺口 —— 预算管不住在途模型调用**：`Boundary::Abort` 只在轮边界被读（`crates/ys-loop/src/basic.rs:58` Step 1、`:95` Step 3、`:212` 轮边界 `take()`），模型调用在 Step 6（`basic.rs:258`）；调用不返回则到点的 `Abort` 不被观察，实际由适配器流空闲超时（`stream.rs` 的 `timeout(idle, …)`，默认 120s）界住 ⇒ 最坏 = 一次在途模型调用。
-- **C. `-p` / `--json` 说明行落点与计划不符**：计划写 `Outbound::Output`，实际走 **stderr**（该路径无 outbound 信道、stdout 须保持干净），`apps/coding-agent/tests/budget_exit.rs` 进程级钉住。
+- **C. `-p` / `--json` 说明行落点与计划不符**：计划写 `Outbound::Output`，实际走 **stderr**（该路径无 outbound 信道、stdout 须保持干净），`apps/ys-agent/tests/budget_exit.rs` 进程级钉住。
 - **D. 复核层残余**：`app_loop` 的 §4.9 可观测行在 `Err` 路径记 `rounds = 0`（低估真实轮数，仅影响排障行）；计时器说明行同一 poll 内至多一条（正例，非债务）。详见 `docs/design-final/coding-agent-tui.md` §12。

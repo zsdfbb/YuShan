@@ -29,13 +29,13 @@ crates/ys-tui-coding        UI crate（不认识 Agent / Session）
    draw.rs      ratatui 渲染（Chat / Input / Status 三 pane）
    │  ① Request（提交）      ▲ ③ Outbound（快照 / 回放）
    ▼                        │
-apps/coding-agent           接线器（app_loop / capabilities / wiring / sessions / state）
+apps/ys-agent           接线器（app_loop / capabilities / wiring / sessions / state）
        每回合 append 进 JSONL 会话文件（ys-session）
 ```
 
 - **TUI 侧**：`crates/ys-tui-coding/src/events.rs:247` `submit()` 是唯一提交点 —— `let text = app.input.take()`
   取出全文，`commands::parse_with_skills` 分派本地命令或 `Request::Prompt`。
-- **app 侧**：`apps/coding-agent/src/app_loop.rs:268` 的 `Request::Prompt(message)` 分支是唯一回合入口；
+- **app 侧**：`apps/ys-agent/src/app_loop.rs:268` 的 `Request::Prompt(message)` 分支是唯一回合入口；
   消息随即进会话（`expand_skill_invocation` → `run_turn_once` → append）。
 - **谁有「原文」**：只有 TUI 侧持有用户**原样**敲入的文本；app 侧只看到消息对象，且 `/skill-name`
   已在 `app_loop.rs:278` 被改写成 `<skill …>` 信封（标题素材为此专门保留 `raw_user_text`，见 `app_loop.rs:271`）。
@@ -48,9 +48,9 @@ apps/coding-agent           接线器（app_loop / capabilities / wiring / sessi
 | `App` | `crates/ys-tui-coding/src/app.rs:23` | UI 状态：`transcript` / `scroll_offset` / `follow` / `input` / `completion` / `pending_prompt` / `pending_sessions` … |
 | `handle_key` | `crates/ys-tui-coding/src/events.rs:74` | 唯一的键 → 状态迁移入口（补全浮层 → Ctrl 组合 → 普通键） |
 | `CodingView` | `crates/ys-tui-coding/src/view.rs:43` | app 推来的**快照**（`session_path` / `is_first_run` / `model` / tokens …），不含任何输入历史 |
-| `StateStore` / `AppState` | `apps/coding-agent/src/state.rs:14,19` | `~/.yushan/state.json`，字段仅 `last_active_provider` / `last_active_model`；0o600，可扩展 |
-| `logging::default_log_path()` | `apps/coding-agent/src/logging.rs:22` | `~/.yushan/logs/yushan.log`（追加、best-effort、无 HOME 时静默） |
-| `Config::default_user_config_path()` | `apps/coding-agent/src/config.rs:293` | `~/.yushan/config.json`（**用户手写、app 只读**） |
+| `StateStore` / `AppState` | `apps/ys-agent/src/state.rs:14,19` | `~/.yushan/state.json`，字段仅 `last_active_provider` / `last_active_model`；0o600，可扩展 |
+| `logging::default_log_path()` | `apps/ys-agent/src/logging.rs:22` | `~/.yushan/logs/yushan.log`（追加、best-effort、无 HOME 时静默） |
+| `Config::default_user_config_path()` | `apps/ys-agent/src/config.rs:293` | `~/.yushan/config.json`（**用户手写、app 只读**） |
 
 ### 关键数据流
 
@@ -82,7 +82,7 @@ apps/coding-agent           接线器（app_loop / capabilities / wiring / sessi
   - `ys-tui-coding` **不依赖 `ys-runtime`**、不认识 `Agent`（编译器强制，`architecture.md` §1 依赖表）；
     输入历史若落盘，只能由本 crate 自己用 `std::fs`，或经协议层交给 app —— **不能直接借 app 侧类型**。
   - **UI 线程是同步 `fn`，不跑 tokio runtime**（`run.rs:103` 文档）；落盘要么同步小 IO，要么不落盘。
-  - 依赖方向：`ys-protocol → ys-tui-coding → apps/coding-agent`。往 `ys-protocol` 加类型可行但需评估必要性。
+  - 依赖方向：`ys-protocol → ys-tui-coding → apps/ys-agent`。往 `ys-protocol` 加类型可行但需评估必要性。
   - `InputBuffer.cursor` 是 char 索引 —— 回填历史必须走既有 `insert_str`（`input.rs:41`），不得直接改 `text`。
 - **性能**：事件循环 `poll(50ms)`（`run.rs:61`）；落盘若同步且每次提交都写，需控制为**追加一行**级别，
   不得每次全量重写大文件（参考 `ys-session/src/jsonl.rs` 的历史教训：append 全量重写是 O(n²)）。

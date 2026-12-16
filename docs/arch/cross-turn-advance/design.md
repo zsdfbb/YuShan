@@ -471,7 +471,7 @@ C4 决定了什么能放进 `has_work`：
 | 层 | 落点 | 改什么 |
 |---|---|---|
 | 协议/视图 | `crates/ys-tui-coding/src/view.rs` `CodingView` | 加 `loop_state: Option<LoopView>` |
-| 快照 | `apps/coding-agent/src/view.rs` `build_view_with_loop` | 在 `build_view` 之上填 `loop_state`（`build_view` 有十余处调用点，其中绝大多数与定时器无关，所以另开一个入口而不是拉长签名） |
+| 快照 | `apps/ys-agent/src/view.rs` `build_view_with_loop` | 在 `build_view` 之上填 `loop_state`（`build_view` 有十余处调用点，其中绝大多数与定时器无关，所以另开一个入口而不是拉长签名） |
 | 渲染 | `crates/ys-tui-coding/src/draw.rs` `status_text` | 插一段（位置见下） |
 
 ```rust
@@ -773,7 +773,7 @@ CodeWhale 靠模型**自填** `verification` 回执且 harness 不校验（`goal
 | token 预算 | **不设** | — | — |
 
 **轮数只做软提醒，不做硬顶。** 依据 ADR-0027 决策 6（「真正的兜底是这条**小时级**阀门，不是轮数」）与
-仓库既有形态：`Config::max_rounds` 的 app 默认是 `u32::MAX`（`apps/coding-agent/src/config.rs:434`）、
+仓库既有形态：`Config::max_rounds` 的 app 默认是 `u32::MAX`（`apps/ys-agent/src/config.rs:434`）、
 `Config::max_turn_duration` 默认 48 h（`config.rs:441`）、回合内轮数软提醒默认 60 轮且**触发后翻倍**
 （`crates/ys-component/src/limits.rs:34`）。三期的轮数提醒沿用同一形态（60 轮起、翻倍、只提醒），
 **不引入比仓库现状更紧的硬顶**。
@@ -855,7 +855,7 @@ stall_digest = DefaultHasher( Σ(归一化内容 ‖ 状态) for 非终态项 )
 ADR-0041 的 Consequences 明写：重新引入机制时「应先解决本案暴露的真问题：
 **它不该只在一条入口上生效**」。
 
-**事实**：一期的追问只在 TUI 生效 —— `-p`/`--json` 的 `run_single_turn`（`apps/coding-agent/src/main.rs:2059`）
+**事实**：一期的追问只在 TUI 生效 —— `-p`/`--json` 的 `run_single_turn`（`apps/ys-agent/src/main.rs:2059`）
 **没有 Request 通道**，追问判据不在那条路径上。
 
 ⇒ 三期的求值函数**只有一份**（`goal::evaluate` / `goal::after_turn`），**两条入口都调用它**：
@@ -887,12 +887,12 @@ continue = todo.has_open_items()          // 清单层（ADR-0024，无开关）
 | `crates/ys-protocol/src/goal.rs` | 新增 | `GoalSpec` / `Verdict` / `ItemVerdict`（纯数据、**无 tokio**） |
 | `crates/ys-protocol/src/request.rs` | 改 | `Request::Goal { objective }` / `Request::GoalOff` |
 | `crates/ys-tui-coding/src/commands.rs` | 改 | `parse_goal`（紧邻 `parse_loop`） |
-| `apps/coding-agent/src/goal.rs` | 新增 | `GoalState` / `Evidence` / `EvidenceBuilder` / `evaluate` / 闸门 / `after_turn` / stall 指纹 |
-| `apps/coding-agent/src/goal_judge.rs` | 新增 | 判官提示词、请求构造、`VERDICT`/`ITEMS` 解析、引用校验、usage 累计 |
-| `apps/coding-agent/src/toolset.rs` | 不改 | `EXPECTED_ORDER` 与 `vec!` **都不动** —— `todo` 不进子表 |
-| `apps/coding-agent/src/assembly.rs` | 改 | 父表追加段加 `todo`（**末位**，在 `subagent_send` 之后）；父表 `assert_eq!(len, 15)` |
-| `apps/coding-agent/src/app_loop.rs` | 改 | `Request::Goal` 处理；回合边界注入；回合结束求值；抑制一期/二期自驱 |
-| `apps/coding-agent/src/main.rs` | 改 | `--goal` 等旗标；`-p`/`--json` 的目标循环；退出码 |
+| `apps/ys-agent/src/goal.rs` | 新增 | `GoalState` / `Evidence` / `EvidenceBuilder` / `evaluate` / 闸门 / `after_turn` / stall 指纹 |
+| `apps/ys-agent/src/goal_judge.rs` | 新增 | 判官提示词、请求构造、`VERDICT`/`ITEMS` 解析、引用校验、usage 累计 |
+| `apps/ys-agent/src/toolset.rs` | 不改 | `EXPECTED_ORDER` 与 `vec!` **都不动** —— `todo` 不进子表 |
+| `apps/ys-agent/src/assembly.rs` | 改 | 父表追加段加 `todo`（**末位**，在 `subagent_send` 之后）；父表 `assert_eq!(len, 15)` |
+| `apps/ys-agent/src/app_loop.rs` | 改 | `Request::Goal` 处理；回合边界注入；回合结束求值；抑制一期/二期自驱 |
+| `apps/ys-agent/src/main.rs` | 改 | `--goal` 等旗标；`-p`/`--json` 的目标循环；退出码 |
 
 **依赖方向检查**：`adapters/tools-todo` 与 `tools-basic` / `tools-web` 同形（项目既有的工具落点惯例），
 依赖 `ys-tool` + `ys-core` ✅；`ys-protocol` 新增的是纯数据（无 tokio ✅）；
@@ -1039,7 +1039,7 @@ continue = todo.has_open_items()          // 清单层（ADR-0024，无开关）
 | 基准取在**回合之后** | `TimerFired` 起完回合**才** `last_head = git_head()`，不是起之前 | 取之前 ⇒ 本回合自己提交的代码在下一周期被当成「外部有新变化」⇒ 空闲循环每个间隔白跑一次，退化成 §4.2 明令禁止的「到点就跑」 |
 | 状态行用**相对时长** | `[loop] 5m · 14 分后`，不是 `next 14:32` | `Instant → 本地钟点` 要时区偏移，而 `ys-tui-coding::clock::hhmm_at` 是 `pub(crate)`、app 侧拿不到。冒充 UTC 钟点比不显示更糟（用户按错的时间等） |
 
-**变异测试实测**（`apps/coding-agent/src/app_loop.rs` 的 `loop_*` 用例，8 个变异体全部被抓）：
+**变异测试实测**（`apps/ys-agent/src/app_loop.rs` 的 `loop_*` 用例，8 个变异体全部被抓）：
 
 | 变异 | 抓它的用例 |
 |---|---|
@@ -1073,7 +1073,7 @@ continue = todo.has_open_items()          // 清单层（ADR-0024，无开关）
 | 7 | `/loop` 不在 `COMMANDS` 表 ⇒ 补全浮层 / `/help` / 未知命令提示都看不到它 | 只加了分派分支 | 表内条目 + `test_every_command_maps_to_the_designed_action` |
 | 8 | `--help` 手写清单与 `COMMANDS` 漂移（`/clear` 描述、`/compact` 措辞、`/loop` 缺 `off`） | 两份独立文案，对账只比命令名 | 命令段改为生成 + `help_text_embeds_command_list_verbatim` |
 
-**`--help` 的命令段改为生成**（顺带修掉一类同源偏离）：`apps/coding-agent/src/help.rs`
+**`--help` 的命令段改为生成**（顺带修掉一类同源偏离）：`apps/ys-agent/src/help.rs`
 曾手写一份斜杠命令清单，与 `COMMANDS` 是**两份独立文案**。对账测试只比命令名，
 于是 `/clear` 的描述、`/compact` 的措辞、`/loop` 的 `arg_hint`（少了个 `off`）三处
 已经静默漂移。现在该段由 `ys_tui_coding::command_list_text()` 从 `COMMANDS` 生成，

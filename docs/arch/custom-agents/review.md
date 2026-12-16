@@ -24,7 +24,7 @@
 
 ### 🔴 G1 `SYSTEM.md` 自定义 prompt 短路会把 `<role>` 段一起吃掉（§1.5 D4 / §3A 未处置）
 
-`build_base_prompt` 命中 `.yushan/SYSTEM.md` 时**整体短路直接 return**（`apps/coding-agent/src/prompt.rs:37-40`、`:285-299`），后续 `<project_context>` / `<available_skills>` 一律不渲染。设计的新段序把 `<role>` 尾插在 `head` 之后 ⇒ 同一短路路径下 **`<role>` 段也消失**，模型拿到 reviewer 的 5 元工具表 + 一段无关的 SYSTEM.md。
+`build_base_prompt` 命中 `.yushan/SYSTEM.md` 时**整体短路直接 return**（`apps/ys-agent/src/prompt.rs:37-40`、`:285-299`），后续 `<project_context>` / `<available_skills>` 一律不渲染。设计的新段序把 `<role>` 尾插在 `head` 之后 ⇒ 同一短路路径下 **`<role>` 段也消失**，模型拿到 reviewer 的 5 元工具表 + 一段无关的 SYSTEM.md。
 
 - 这属于本仓明确拒绝的静默降级：模型看到的能力声明（工具表）与实际指令（SYSTEM.md）互相矛盾。
 - `context.md` D3 表里已把它标成「谁优先」的未定项（`context.md:151`），但 `design.md` 没有裁定，§9「明确不做」也没列。
@@ -32,7 +32,7 @@
 
 ### 🔴 G2 `apply_resumed_workspace` 的早退判据不带角色维度 ⇒ 同工作区切角色静默失效（§3D）
 
-设计 §3D 写 `apply_resumed_workspace → factory.build_role(target, role_from_meta)`。但该函数在「已在目标工作区」时**先 `return None`、根本不重建**（`apps/coding-agent/src/app_loop.rs:1446-1448`）：
+设计 §3D 写 `apply_resumed_workspace → factory.build_role(target, role_from_meta)`。但该函数在「已在目标工作区」时**先 `return None`、根本不重建**（`apps/ys-agent/src/app_loop.rs:1446-1448`）：
 
 ```rust
 if crate::same_dir(&current_path, &target_path) {
@@ -60,7 +60,7 @@ D7 要求优先级「用户 `/model` `/effort` > 角色 > 配置」，但真实�
 
 ### 🟠 G6 `SessionMeta.agent` 的写穿点写错（§2 说 `app_loop.rs:1298` 附近）
 
-meta 的唯一生产写入入口是 `finalize_turn_meta`（`apps/coding-agent/src/main.rs:1276`，由 `app_loop.rs:1671` 调），`app_loop.rs:1298` 是 `/resume` 分支的视图刷新处、**不写 meta**。⇒ `SessionMeta.agent` 要作为 `finalize_turn_meta` 的**新参数**加进去（照 `effort` 三态写法，`main.rs:1306-1308`）。不改则切角色后落盘不生效、`--resume` 还原丢失。
+meta 的唯一生产写入入口是 `finalize_turn_meta`（`apps/ys-agent/src/main.rs:1276`，由 `app_loop.rs:1671` 调），`app_loop.rs:1298` 是 `/resume` 分支的视图刷新处、**不写 meta**。⇒ `SessionMeta.agent` 要作为 `finalize_turn_meta` 的**新参数**加进去（照 `effort` 三态写法，`main.rs:1306-1308`）。不改则切角色后落盘不生效、`--resume` 还原丢失。
 
 ### 🟠 G7 `PromptKind::PickAgent` 的 `PromptOutcome` 形态未写
 

@@ -91,7 +91,7 @@
 **一句话**：todo 是 app 层的 `Arc<Mutex<TodoStore>>`（`<session-id>.todo.json`），工具持这个 `Arc`；
 `app_loop` 回合开始「变了才追加一次」；回合结束一个纯函数问「还有 open 项吗」。
 
-- **模块**：全部落在 `apps/coding-agent`（`todo.rs` / `todo_tool.rs` / `follow_up.rs`）+ TUI 两个文件。**零核心 crate 改动。**
+- **模块**：全部落在 `apps/ys-agent`（`todo.rs` / `todo_tool.rs` / `follow_up.rs`）+ TUI 两个文件。**零核心 crate 改动。**
 - **注入**：`should_inject(store, last_rev, session)` —— `非空 && (revision 变 ∨ 会话里找不到 TODO_MARKER)`。
 - **推进**：`should_continue(open_items, stop_reason, used)`，上限 8。
 - **终止态**：加 `Cancelled`；删除判据 = **无 open 项**。
@@ -209,12 +209,12 @@
 | 模块 | 归属 | 职责 | 改动 |
 |---|---|---|---|
 | `adapters/tools-todo/` | **新 crate** | `TodoItem` / `TodoStatus` / `TodoStore`（唯一真值 + 落盘 + 归一化）+ `render_block()`（纯函数，字节稳定）+ `TodoTool` | 新增 ~420 行 + ~120 测试 |
-| `assembly` | `apps/coding-agent` | 父表追加段加 `todo`（**末位**）；`build_tools` **不变**（子表无 `todo`）；父表 `assert_eq!(len, 15)` | 改 ~10 行 |
-| `prompt` | `apps/coding-agent` | `tool_snippet("todo")` + **门控**的 guideline（`if tools.contains(&"todo")`）⇒ 子 agent 的提示词里两样都没有 | 改 ~14 行 |
-| `follow_up` | `apps/coding-agent` | `decide()` 纯函数（返回 `StopCause`）+ 五道护栏 + 追问提示词渲染 | 新增 ~150 行 |
-| `app_loop` | `apps/coding-agent` | `Prompt` 臂包 follow-up 循环；回合边界注入；`NewSession` 臂 retarget store；**用户输入抢占** | 改 ~70 行 |
-| `wiring` | `apps/coding-agent` | 持 `Arc<TodoStore>`；`/new` 时 retarget（**同一 `Arc`，身份不变**） | 改 ~35 行 |
-| `view` / `draw` | `apps/coding-agent` + `ys-tui-coding` | `CodingView.todos` + 侧栏（**空列表 ⇒ 0 宽 ⇒ 逐字节不变**） | 改 ~100 行 |
+| `assembly` | `apps/ys-agent` | 父表追加段加 `todo`（**末位**）；`build_tools` **不变**（子表无 `todo`）；父表 `assert_eq!(len, 15)` | 改 ~10 行 |
+| `prompt` | `apps/ys-agent` | `tool_snippet("todo")` + **门控**的 guideline（`if tools.contains(&"todo")`）⇒ 子 agent 的提示词里两样都没有 | 改 ~14 行 |
+| `follow_up` | `apps/ys-agent` | `decide()` 纯函数（返回 `StopCause`）+ 五道护栏 + 追问提示词渲染 | 新增 ~150 行 |
+| `app_loop` | `apps/ys-agent` | `Prompt` 臂包 follow-up 循环；回合边界注入；`NewSession` 臂 retarget store；**用户输入抢占** | 改 ~70 行 |
+| `wiring` | `apps/ys-agent` | 持 `Arc<TodoStore>`；`/new` 时 retarget（**同一 `Arc`，身份不变**） | 改 ~35 行 |
+| `view` / `draw` | `apps/ys-agent` + `ys-tui-coding` | `CodingView.todos` + 侧栏（**空列表 ⇒ 0 宽 ⇒ 逐字节不变**） | 改 ~100 行 |
 | **核心 crate** | `ys-core` / `ys-event` / `ys-protocol` / `ys-tool` / `ys-component` / `ys-loop` / `ys-runtime` / `ys-session` | **零改动** | **0** |
 
 > **为什么 `adapters/tools-todo` 而非 app 内模块**（甲的做法）：与 `tools-basic` / `tools-web` 同形（项目既有的工具落点惯例），
@@ -295,7 +295,7 @@ pub fn todo_tool(store: Arc<TodoStore>) -> Box<dyn Tool>;
 去处由接线器决定）。
 
 ```rust
-// apps/coding-agent/src/follow_up.rs —— 「一个函数一个 seam」，**不引 trait / registry**
+// apps/ys-agent/src/follow_up.rs —— 「一个函数一个 seam」，**不引 trait / registry**
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowUp { Push, Stop(StopCause) }
 
@@ -319,7 +319,7 @@ pub fn injection(store: &TodoStore) -> Option<String>;
 ```
 
 ```rust
-// apps/coding-agent/src/todo_inject.rs —— 注入判据（甲的形态，纯函数）
+// apps/ys-agent/src/todo_inject.rs —— 注入判据（甲的形态，纯函数）
 pub const TODO_MARKER: &str = "<todo_list";
 
 /// 状态变了 **或** 会话里已找不到标记 ⇒ 注入。
@@ -416,7 +416,7 @@ Manus 明知扰动 KV cache 仍每次重写，因为它 (i) 没有压缩做上�
 | **P1** | `ToolPlugin` 装配缝（零行为变化） | ✅ **已实现**（`crates/ys-tool/src/plugin.rs:27`） | **W1–W3** |
 | **P2** | `subagent`（父表第 12–14 元） | ✅ **已实现** | — |
 | **P3（本设计）** | `todo` + store + 注入 + 推进闭环 | ✅ **已实现**（`adapters/tools-todo/`） | **W4–W6** |
-| — | 验收层（ADR-0072） | ✅ **已实现**（`apps/coding-agent/src/goal.rs`） | **W7–W8** |
+| — | 验收层（ADR-0072） | ✅ **已实现**（`apps/ys-agent/src/goal.rs`） | **W7–W8** |
 
 **本设计新增的四类锚点**（§8.5 已指出 P0 的字节指纹**盖不住前两类**）：
 
@@ -465,7 +465,7 @@ Manus 明知扰动 KV cache 仍每次重写，因为它 (i) 没有压缩做上�
 | **ADR-0022 D17**（并行派发） | **不冲突** | 子表无 `todo` ⇒ 无并发写。**写下**：将来若给子表加回 `todo`，会**同时**打破字节前缀与单写者两个不变量 |
 | **`design-plans/2026-09-15-follow-up.md`** | **新增判据、seam 复用** | 一期 HEAD 判据已上线并保留（`post_turn.rs:66`，`follow_up_on_commit` 开关）；本设计只是**同一 `while let Some(msg) = pending.take()` 循环里的第二个判据**（加法） |
 | **`design-plans` §3.3 护栏上限默认 1** | 改为 **8** + 停滞护栏 + 抢占 | 上限 1 对长程显然太小 |
-| **动 `BasicLoop`** | **零** | 开新路记账：本设计全部新机制在 `apps/coding-agent` + 一个新 adapter crate |
+| **动 `BasicLoop`** | **零** | 开新路记账：本设计全部新机制在 `apps/ys-agent` + 一个新 adapter crate |
 
 ---
 

@@ -22,7 +22,7 @@
 | 12 | 响应流 | 无需改：图片只影响**出站**请求体 | `AgentEvent::ToolResult` 原样携带 `ToolResult`（`crates/ys-event/src/event.rs:107`） |
 | 13 | TUI 渲染 | `crates/ys-tui-coding/src/app.rs:933` `image_marker` | `[image: /tmp/a.png (high)]`；路径按**字符**截到 120（`app.rs:923`） |
 | 14 | 回放同源 | `crates/ys-tui-coding/src/transcript.rs:162` | 回放与 live 共用 `image_marker`，同一段历史画出同一行 |
-| 15 | 子 agent 回传 | `apps/coding-agent/src/subagent.rs:1778` / `:1789` | 不重传字节，只回传同形态的 `[image: /path (high)]` 引用 |
+| 15 | 子 agent 回传 | `apps/ys-agent/src/subagent.rs:1778` / `:1789` | 不重传字节，只回传同形态的 `[image: /path (high)]` 引用 |
 
 **用户输入侧不解析路径**：文本里的 `/tmp/a.png` 原样留在 `Text` 块里，由模型自己决定调用
 `view_image`。全仓没有任何代码从文本中提取图片路径。
@@ -86,13 +86,13 @@
 | # | 计划怎么说 | 实现实际怎么做 | 指针 |
 |---|---|---|---|
 | C1 | `SessionMeta.v → 2`（design.md §11 步 11）；plan C1 裁决「不做」 | **保持 1**，`default_version()` 与 `new()` 都写 1；全仓唯一读点是 `wiring.rs:593` 的测试断言 ⇒ `v` 只写不读 | `crates/ys-session/src/meta.rs:22`、`:35`、`:71` |
-| C2 | `ocr` 文案改为「陈述作用域」，不再声明独家；`view_image` 的 description **写明何时改用 `ocr`**（design.md §3.3） | 已落地：`ocr` 的 description 只说「取图内文字 + 像素位置」；`view_image` 为三层 —— 场景（visual inspection）→ 分流（“use `ocr` instead when you need the text … together with its pixel coordinates”）→ 消歧（`URLs are not accepted`）。分流句在 `spec()` 与 `prompt.rs` 的 `tool_snippet` **逐字同一份**，两处各有钉死用例 | `adapters/tools-basic/src/ocr/mod.rs:138`、`adapters/tools-basic/src/view_image.rs:92`–`100`、`apps/coding-agent/src/prompt.rs:283`–`285` |
+| C2 | `ocr` 文案改为「陈述作用域」，不再声明独家；`view_image` 的 description **写明何时改用 `ocr`**（design.md §3.3） | 已落地：`ocr` 的 description 只说「取图内文字 + 像素位置」；`view_image` 为三层 —— 场景（visual inspection）→ 分流（“use `ocr` instead when you need the text … together with its pixel coordinates”）→ 消歧（`URLs are not accepted`）。分流句在 `spec()` 与 `prompt.rs` 的 `tool_snippet` **逐字同一份**，两处各有钉死用例 | `adapters/tools-basic/src/ocr/mod.rs:138`、`adapters/tools-basic/src/view_image.rs:92`–`100`、`apps/ys-agent/src/prompt.rs:283`–`285` |
 | C6 | 5 处取文本统一到 `as_text()`，分隔符由 `TextJoin` 枚举三档 | `message_text` / `user_text` / `summarize` / `compact` 已收口；`User` 检查与空白过滤**留在原处** | `message.rs:60`（穷尽 match）、`:82`（`TextJoin`）、`:108`（`joined_text`）；`sessions.rs:185`–`200` |
 | C7 | `turn_budget` 计入图片 | **有意不计入**：`_ => 0` + 四处注释 + 三条反向用例 | `crates/ys-loop/src/turn_budget.rs:38`–`42` |
 | C8 | 体积按 **base64 后**判 | 已实现，两道闸门（编码前按 `metadata().len()` 预估、编码后按 `url.len()` 复核） | `adapters/model-openai-compatible/src/media.rs:345`、`:358`、`:375` |
 | C9 | 循环外序列化一次 | **改为惰性缓存** `Option<Arc<Vec<u8>>>`，只在剥掉 `stream_options` 时失效 | `adapters/model-openai-compatible/src/lib.rs:386` `cached_body`、`:521` 分配、`:739` 失效 |
 | E1 | `ToolResult` 构造点 77/91（design.md）→ 43/28（plan） | 当前 **47 生产 + 35 测试/集成 = 82 处**（44 处 `::text(..)` 生产 + 1 处字面量 + 3 处集成 `::text`；测试 30 处 `::text` + 2 处字面量） | 唯一的带 `media` 字面量：`view_image.rs:217`；`::text` 主体在 `crates/ys-loop/src/basic.rs`（11 处生产） |
-| E3 | `sessions.rs` 的 `user_text` 改用 `TextJoin::Space` | 已改，但 `Role::User` 检查与「非空 `Text`」过滤仍在原处（两类约束不外包） | `apps/coding-agent/src/sessions.rs:185`–`200` |
+| E3 | `sessions.rs` 的 `user_text` 改用 `TextJoin::Space` | 已改，但 `Role::User` 检查与「非空 `Text`」过滤仍在原处（两类约束不外包） | `apps/ys-agent/src/sessions.rs:185`–`200` |
 | E4 | `draw.rs` 有 6 处 `ContentBlock` 通配臂 | 实测 **0 处**：该文件不出现 `ContentBlock` 符号。6 处 `_ =>` 分属 `TranscriptLine` 缩进/可见性（`:1170`、`:1187`）、`StopReason` 渲染/序号/文案（`:1441`、`:1457`、`:1473`）与测试里的 `TranscriptLine` 过滤（`:4677`）—— 均与图片无关 | `crates/ys-tui-coding/src/draw.rs:1170`、`:1187`、`:1441`、`:1457`、`:1473`、`:4677` |
 
 ### 4.1 未被计划列出的三条实现选择
@@ -139,11 +139,11 @@
 | `ToolResult` 事件无 `media` 键 | `tool_result_event_without_media_has_no_media_key` | `crates/ys-event/src/event.rs:305` |
 | 块集合白名单（TUI 两条路径） | `u4_message_text_includes_image_marker`（`app.rs:2825`）、`u4_replay_lines_must_render_image_block`（`transcript.rs:588`）、`u9_replay_renders_image_on_both_paths_with_and_without_detail`（`transcript.rs:636`）、`p2_3_only_text_and_tool_use_produce_lines`（`transcript.rs:545`） | `crates/ys-tui-coding` |
 | 回放与 live 逐行相等 | `u9_replay_user_image_matches_local_echo_text`（`transcript.rs:665`）；另有一条不含图的一般性回放相等断言（`transcript.rs:533`–`537`） | `crates/ys-tui-coding/src/transcript.rs` |
-| 子 agent 回传只带引用 | `text_of_renders_image_as_reference` `:3048`、`transcript_body_renders_image_refs` `:3006` | `apps/coding-agent/src/subagent.rs` |
+| 子 agent 回传只带引用 | `text_of_renders_image_as_reference` `:3048`、`transcript_body_renders_image_refs` `:3006` | `apps/ys-agent/src/subagent.rs` |
 | 两层门控各自成立 + 合并判据 | `image_input_bit_is_conservative_by_default` `:863`（含 `opencode_go()` 为 `true`）、`image_gate_needs_both_layers` `:901`、`unknown_model_ids_fail_closed` `:917`、`image_detail_folds_through_the_gate` `:946`、`flash_alone_is_not_a_vision_marker` `:935` | `adapters/model-openai-compatible/src/compat.rs` |
 | `opencode_go` 图像位的**实际射程**（只放行 `deepseek-*flash`；`glm-5.3-flash` 不得放行） | `opencode_go_image_bit_only_reaches_deepseek_flash` `:887` | 同上 |
-| 两个工具表指纹锚（工具表未被静默改动） | `prefix_fingerprint_is_anchored_and_stable` | `apps/coding-agent/src/toolset.rs:635` |
-| `v` 恒为 1 | `wiring.rs:593` 的 `assert_eq!(meta.v, 1)` | `apps/coding-agent/src/wiring.rs:593` |
+| 两个工具表指纹锚（工具表未被静默改动） | `prefix_fingerprint_is_anchored_and_stable` | `apps/ys-agent/src/toolset.rs:635` |
+| `v` 恒为 1 | `wiring.rs:593` 的 `assert_eq!(meta.v, 1)` | `apps/ys-agent/src/wiring.rs:593` |
 
 **当前状态**：`./scripts/par-test.sh` 全绿（40 个测试二进制，并行度 8）；
 `python3 scripts/mutation.py vision` **18/18 全部被抓住**（§7.1）。
@@ -210,9 +210,9 @@
 
 | 锚点 | 覆盖范围 | 断言行 |
 |---|---|---|
-| `fp_tools` | **只**基础 11 元（子 agent 的工具表） | `apps/coding-agent/src/toolset.rs:726` |
-| `fp_parent` | 基础 11 元 + 追加段（`bash_bg` / `subagent_async` / `subagent_send`） | `apps/coding-agent/src/toolset.rs:736` |
-| 提示主体 | `<project_context>` 之前的整段（含工具清单与全部 guideline） | `apps/coding-agent/src/prompt.rs:2112` |
+| `fp_tools` | **只**基础 11 元（子 agent 的工具表） | `apps/ys-agent/src/toolset.rs:726` |
+| `fp_parent` | 基础 11 元 + 追加段（`bash_bg` / `subagent_async` / `subagent_send`） | `apps/ys-agent/src/toolset.rs:736` |
+| 提示主体 | `<project_context>` 之前的整段（含工具清单与全部 guideline） | `apps/ys-agent/src/prompt.rs:2112` |
 
 面向上游的后果：工具清单进了系统提示的常驻段，指纹一变即代表**提示前缀改变** ⇒ 既有用户的
 provider 侧提示缓存全部失效，冷启动一次（只影响首回合的 `cache_read`，不影响正确性）。
@@ -244,7 +244,7 @@ provider 侧提示缓存全部失效，冷启动一次（只影响首回合的 `
 | 6 | A2：图片另起一条消息 | `ys-loop` | 同上 | ✅ |
 | 7 | A3：`app.rs` `message_text` 的 `Image` 臂改回丢弃 | `ys-tui-coding` | `u9_message_text_renders_image_marker_with_and_without_detail` | ✅ |
 | 8 | A4：`transcript.rs` 回放 assistant 侧 `Image` 臂改回 `None` | `ys-tui-coding` | `u4_replay_lines_must_render_image_block` | ✅ |
-| 9 | A5：`expand_skill_invocation` 只建一个 `Text` 块 | `ys-coding-agent` | `skill_expansion_keeps_image_block` | ✅ |
+| 9 | A5：`expand_skill_invocation` 只建一个 `Text` 块 | `ys-agent` | `skill_expansion_keeps_image_block` | ✅ |
 | 10 | M1：单图判据改回按原图判（两处闸门） | `ys-model-openai-compat` | `limit_is_judged_on_encoded_bytes_not_raw_bytes` | ✅ |
 | 11 | M2：缓存键去掉 `mtime` | 同上 | `mtime_is_part_of_the_cache_key` | ✅ |
 | 12 | M3：缓存键去掉 `len` | 同上 | `len_is_part_of_the_cache_key` | ✅ |

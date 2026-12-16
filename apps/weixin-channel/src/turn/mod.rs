@@ -208,7 +208,7 @@ pub enum StopOutcome {
 }
 
 /// 向该用户的在飞子进程发 SIGTERM，`grace` 内未退出再 SIGKILL。
-/// SIGTERM 在本 runtime 内等价于 TUI 的 Esc：coding-agent 收到后只投 `Abort`，轮边界收手、退 75。
+/// SIGTERM 在本 runtime 内等价于 TUI 的 Esc：ys-agent 收到后只投 `Abort`，轮边界收手、退 75。
 pub async fn terminate_turn(user: &str, grace: Duration) -> StopOutcome {
     let Some(pid) = running_pid(user) else {
         return StopOutcome::NoTask;

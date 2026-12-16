@@ -26,7 +26,7 @@
 ### 模块边界
 
 ```text
-apps/coding-agent/src/
+apps/ys-agent/src/
   toolset.rs        工具表装配的唯一接缝（build_tools / EXPECTED_ORDER）
   assembly.rs       AgentFactory：按工作区装配 agent
   prompt.rs         系统提示组装
@@ -47,7 +47,7 @@ adapters/tools-basic/                   bash / 文件 / 搜索工具
 | `ToolContext` | `crates/ys-tool/src/context.rs` | **每次调用新建**（`basic.rs:1337` 并行、`:1409` 串行）。已有四个可选挂载点：`boundary` / `summarizer` / `subagent` / `tool_budget`，共性是不挂载即逐字节不变，且均不进 `ToolSpec` |
 | `ApprovalHandler` | `crates/ys-tool/src/approval.rs` | `needs_approval` / `request_approval` → `Approved \| Denied{reason}`。已接入生产（`toolset.rs:258`、`main.rs:1112`）但注入 no-op `AutoApprove`；调用点 `basic.rs:1274-1286`，拒绝渲染为 `operation denied: {reason}` + `is_error` |
 | `SubagentMode` | `crates/ys-tool/src/subagent.rs:18` | `General \| Explore`，行为散在六处 `match` |
-| `child_tools` | `apps/coding-agent/src/subagent.rs:1082` | 子表由 `toolset::build_tools()` **独立构造**，不经过主 agent 状态 |
+| `child_tools` | `apps/ys-agent/src/subagent.rs:1082` | 子表由 `toolset::build_tools()` **独立构造**，不经过主 agent 状态 |
 | `AgentFactory::build` | `assembly.rs:141` | 唯一的 agent 装配序列 |
 
 ### 数据流
@@ -192,7 +192,7 @@ the user runs /yolo to start executing.
 
 **这是本设计的已知边界，必须显式写明。**
 
-`child_tools`（`apps/coding-agent/src/subagent.rs:1082`）从 `toolset::build_tools()` 独立构造子表，**不经过主 agent 的模式状态**。因此：
+`child_tools`（`apps/ys-agent/src/subagent.rs:1082`）从 `toolset::build_tools()` 独立构造子表，**不经过主 agent 的模式状态**。因此：
 
 | 派发 | 子工具表 | `Plan` 下能写吗 |
 |---|---|---|
@@ -442,10 +442,10 @@ plan mode is read-only; produce the plan as text. The user runs /yolo to start e
 
 | 位置 | 现文 |
 |---|---|
-| `apps/coding-agent/src/prompt.rs:224` | `it has no plan mode — ignore instructions that ask for plan mode` |
-| `apps/coding-agent/src/prompt.rs:226` | `has no subagents and no plan mode` |
-| `apps/coding-agent/src/prompt.rs:1310` | 断言 `contains("no plan mode")` |
-| `apps/coding-agent/tests/e2e_skills.rs:90` | 逐字拷贝 |
+| `apps/ys-agent/src/prompt.rs:224` | `it has no plan mode — ignore instructions that ask for plan mode` |
+| `apps/ys-agent/src/prompt.rs:226` | `has no subagents and no plan mode` |
+| `apps/ys-agent/src/prompt.rs:1310` | 断言 `contains("no plan mode")` |
+| `apps/ys-agent/tests/e2e_skills.rs:90` | 逐字拷贝 |
 
 `docs/arch/skills/design.md:278` 记录：约 20 个 skill 依赖这句话判断能力边界，故改写不是删句，而是**换成准确的现状**。
 

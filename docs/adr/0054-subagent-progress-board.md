@@ -15,7 +15,7 @@ append）；⑦ 可选只读工具 `subagent_status`，**无 wait 语义**。
 现状基线见 [`context.md`](../arch/subagent-progress/context.md)）
 
 > **落地状态**：决策 ⑤（句柄全局唯一）**已落地** —— 句柄现为 `sa{turn}.{n}`
-> （`apps/coding-agent/src/subagent.rs` 的 `subagent_handle`），见 ADR-0065 决策 5。
+> （`apps/ys-agent/src/subagent.rs` 的 `subagent_handle`），见 ADR-0065 决策 5。
 > 其余决策（`SubagentBoard` / `ProgressTap` / `AgentEvent::SubagentProgress` / 四态状态机 /
 > 决策 ⑥ 增量落盘 / 决策 ⑦ `subagent_status` 工具）**仍未实现**，全仓无
 > `SubagentBoard` / `ProgressTap` / `SubagentProgress` 命中 ⇒ 本文其余部分仍是目标形态，不是 as-built。
@@ -42,7 +42,7 @@ append）；⑦ 可选只读工具 `subagent_status`，**无 wait 语义**。
 四件事同时成立，缺一条本 ADR 的形状就会变：
 
 1. **`subagent_async` 的工具行在启动后立刻闭合** —— `runner.spawn()` 立刻返回句柄，`ToolResult`
-   当场返回（`apps/coding-agent/src/subagent.rs:1293`）。此后父侧事件流里**再没有任何东西**
+   当场返回（`apps/ys-agent/src/subagent.rs:1293`）。此后父侧事件流里**再没有任何东西**
    指向这次派发。
 2. **子 agent 的事件不进父流**（[ADR-0022](0022-subagent-dispatch.md) 决策 2），而唯一的采集点
    `CollectingSink`（`subagent.rs:801`）**跑完才被读**（`:816`）⇒ 跑着的时候零可观测。
@@ -59,7 +59,7 @@ is still running **without checking**」，而模型没有任何检查手段。
 
 ### 1. 进程级状态板，与 `PendingResults` 并置
 
-`SubagentBoard` 住在 `apps/coding-agent/src/subagent_board.rs`，以 `Arc` 经 `SubagentSetup`
+`SubagentBoard` 住在 `apps/ys-agent/src/subagent_board.rs`，以 `Arc` 经 `SubagentSetup`
 跨 `/resume` 重建共享（与 `results` 逐字同形，`subagent.rs:444-460` / `assembly.rs:66-70`）。
 
 - **进程级、不按会话分片**：与 `PendingResults` 同一理由（`subagent.rs:258-262`）—— 在跑的子
@@ -234,5 +234,5 @@ drain 有**两个**调用点（缺一不可）：
 - [ADR-0044](0044-subagent-observability-and-debug-defaults.md) — 失败诊断与转录口径
 - [`subagent-progress/design.md`](../arch/subagent-progress/design.md) — 分刀与验收
 - [`bg-notify/design.md`](../arch/bg-notify/design.md) §1 — 为什么查询工具不能带 wait
-- `apps/coding-agent/src/subagent.rs` / `subagent_board.rs` / `app_loop.rs`
+- `apps/ys-agent/src/subagent.rs` / `subagent_board.rs` / `app_loop.rs`
 - `crates/ys-tui-coding/src/{draw,app,view}.rs`

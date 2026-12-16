@@ -59,7 +59,7 @@
 采纳：
 
 1. **调参优先** —— `keep_ratio`/`trigger_ratio` 已在 `Config::compact_policy()`
-   （`apps/coding-agent/src/config.rs:303`）可配 ⇒ 零代码改动，先离线验证再上。
+   （`apps/ys-agent/src/config.rs:303`）可配 ⇒ 零代码改动，先离线验证再上。
    ⚠️ **但实测显示调参收益极低**（§1.1 结论 1）⇒ **只作低成本微调，不作主要杠杆**。
 2. **修正压缩事件的 token 口径**（**而非新增 `TokenLedger`** ——
    `RunLimits.fixed_prompt_tokens` + `main.rs:1085` `fixed_prompt_tokens()` **已实现**，

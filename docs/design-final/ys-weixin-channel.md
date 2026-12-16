@@ -1,10 +1,10 @@
 # ys-weixin-channel（as-built）
 
-微信通道：长轮询 iLink，把消息变成一次 `ys-coding-agent --json` 子进程调用。
+微信通道：长轮询 iLink，把消息变成一次 `ys-agent --json` 子进程调用。
 设计与裁决见 `docs/arch/weixin-channel/design.md`；本文只记**实际做成了什么样**。
 
 - 落点：`apps/weixin-channel/`（workspace 成员，仓根 `Cargo.toml` 仅 +1 行）
-- **`crates/` / `adapters/` / `apps/coding-agent/` 零改动**
+- **`crates/` / `adapters/` / `apps/ys-agent/` 零改动**
 - 15 个源文件（新增 `src/qr.rs`），非测试代码 **2724 行**，含测试 4600 余行
 - 测试：crate 内 73 项 + 集成 29 项，全绿；全仓 46 个测试二进制全绿
 
@@ -34,7 +34,7 @@
 |---|---|---|
 | `/new` `/reset` | 清 `session_id` + `generation += 1` | 两者等价 |
 | `/status` | 会话 id、generation、白名单条目（与 CLI `status` 同文案） | |
-| `/ping` | 跑 `ys-coding-agent --version`，回 `pong：<首行>` | 失败回「agent 不可用：…」，**不花 API 调用**，不返回 `Err` |
+| `/ping` | 跑 `ys-agent --version`，回 `pong：<首行>` | 失败回「agent 不可用：…」，**不花 API 调用**，不返回 `Err` |
 | `/help` | 列全部命令 + 白名单加人提示 | |
 | `/pwd` | 该用户当前工作目录 | 空则报进程 cwd |
 | `/cd <dir>` | `canonicalize` 后写入 `UserState.cwd`，影响后续 spawn | 失败不改 state；**不做路径白名单** |
@@ -44,7 +44,7 @@
 **没有 `/model`**：`--json` 的事件信封只有 `source` / `turn` / `event`
 （`crates/ys-protocol/src/envelope.rs:39-43`），没有任何模型名字段。
 桥侧的 `cfg.model` 只是「要不要给子进程注入 `YUSHAN_MODEL`」，而 agent 的
-`resolve_model_from_meta`（`apps/coding-agent/src/main.rs:1471`）还有
+`resolve_model_from_meta`（`apps/ys-agent/src/main.rs:1471`）还有
 env → resume meta → state.json → `/v1/models` 首条四条来源，
 **桥侧配置与 agent 实际使用的模型不是一回事**。报不出真值就不报。
 
@@ -53,7 +53,7 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 | 子命令 | 行为 | 退出码 |
 |---|---|---|
 | `login [开关]` | 画终端二维码 + 打印 URL；`Confirmed` 写 `bot_token` / `ilink_user_id` / `base_url` / `logged_in_at`，并把扫码者幂等加入 `allowed_users`；**随即就地进入长轮询**（同进程、同一把 `state.json.lock`，开关同 `run`） | 0 正常退出；1 过期/被拒/错误，或缺 agent（凭证已落盘） |
-| `run [--allow-list] [--allow-shell]` | **先查** PATH 里的 `ys-coding-agent`，查不到打一行错误；进轮询后打一段启动横幅（登录态、白名单开关与人数、`/shell` 开关、agent 路径、状态目录、`bridge.log` 路径，**不含 `bot_token`**，用例 `startup_banner_*`），并往 `bridge.log` 记一行 | 0 正常退出；1 缺 agent 或 bridge 出错 |
+| `run [--allow-list] [--allow-shell]` | **先查** PATH 里的 `ys-agent`，查不到打一行错误；进轮询后打一段启动横幅（登录态、白名单开关与人数、`/shell` 开关、agent 路径、状态目录、`bridge.log` 路径，**不含 `bot_token`**，用例 `startup_banner_*`），并往 `bridge.log` 记一行 | 0 正常退出；1 缺 agent 或 bridge 出错 |
 | `status` | 登录状态、`base_url`、`ilink_user_id`、白名单条目 | 0 |
 | `allow <wxid>` | 去重追加白名单 | 0；缺参 2 |
 
@@ -113,7 +113,7 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
    `AGENTS.md` 归上层项目。**代价**：不开启 `--allow-list` 时没有任何门，能发消息的人
    可在任意目录驱动 agent —— 故 README 明写「不要分享这个 ClawBot」。
 4. **`--model` 不存在于 argv 层**。模型只能经 `YUSHAN_MODEL` 选
-   （`apps/coding-agent/src/help.rs:31`），故 `turn/argv.rs` 不拼 `--model`。
+   （`apps/ys-agent/src/help.rs:31`），故 `turn/argv.rs` 不拼 `--model`。
 5. **`gen` 是 edition 2024 保留字**。字段对外仍叫 `gen`，写法 `pub r#gen: u64`。
 6. **同 sender 串行 = 1 个 `AsyncMutex` + 5 个队列额度**（`QUEUE_DEPTH + 1`）。
 7. **仅 Unix**。`state.rs` 里 `#[cfg(not(unix))] compile_error!` 直接阻断。
@@ -225,5 +225,5 @@ $ ./scripts/install.sh weixin-channel --dry-run
 $ ./scripts/install.sh weixin-channel --uninstall
 ```
 
-脚本装完会检查 PATH 里的 `ys-coding-agent`：缺了只打印一行提示，**不代装**
+脚本装完会检查 PATH 里的 `ys-agent`：缺了只打印一行提示，**不代装**
 （运行期依赖，缺了 `run` 会直接报错退出）。

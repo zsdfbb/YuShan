@@ -13,7 +13,7 @@
 
 ## 概述
 
-本需求解决的是「同一任务，ys-coding-agent 比 Codex / 另一个 harness 慢 2–5 倍」。
+本需求解决的是「同一任务，ys-agent 比 Codex / 另一个 harness 慢 2–5 倍」。
 现有测量把差距定位到**轮数**与**每轮固定延迟**，而不是工具执行或 harness 内部开销。
 本文件给出可落地的杠杆清单、分批路线与验收方式。
 
@@ -28,10 +28,10 @@
 | `ys-loop` | 回合 / 轮推进、工具分段、压缩、回合预算 | `crates/ys-loop/src/basic.rs`、`compact.rs`、`turn_budget.rs`、`token.rs` |
 | `ys-component` | 运行时配置与限制 | `crates/ys-component/src/limits.rs`、`compact.rs` |
 | `ys-session` | 会话持久化 | `crates/ys-session/src/jsonl.rs` |
-| `ys-event` / `channel` | 事件出口与背压 | `crates/ys-event/src/sink.rs`、`apps/coding-agent/src/channel.rs` |
+| `ys-event` / `channel` | 事件出口与背压 | `crates/ys-event/src/sink.rs`、`apps/ys-agent/src/channel.rs` |
 | `adapters/model-openai-compatible` | 请求构造、SSE 解析、重试 | `lib.rs`、`request.rs`、`stream.rs` |
 | `adapters/tools-basic` | 文件 / shell 工具 | `read.rs`、`bash.rs`、`grep.rs`、`exec.rs` |
-| `apps/coding-agent` | 装配、提示词、指标、命令 | `prompt.rs`、`assembly.rs`、`main.rs`、`debug_log.rs` |
+| `apps/ys-agent` | 装配、提示词、指标、命令 | `prompt.rs`、`assembly.rs`、`main.rs`、`debug_log.rs` |
 
 ### 核心抽象
 
@@ -43,7 +43,7 @@
   （`crates/ys-component/src/limits.rs:9`）。
 - **压缩**：`CompactPolicy` 以**声明窗口**的比例触发（默认 85%），保留 10%
   （`crates/ys-component/src/compact.rs:45-75`）；回合级工具结果降级阈值为窗口的 1/4
-  （`apps/coding-agent/src/main.rs:1053`）。
+  （`apps/ys-agent/src/main.rs:1053`）。
 - **运行限制**：`RunLimits`（`crates/ys-component/src/limits.rs:147-175`）承载
   `context_window` / `max_rounds` / `max_parallel_tools` / `narration_silence_tool_calls` 等。
 
@@ -90,10 +90,10 @@ debug JSONL 已记录足够归因的数据（`schema: yushan.debug/1`）：
 - **技术**：`ys-core` / `ys-event` / `ys-protocol` 不含 tokio；`ys-tui-coding` 不依赖 `ys-runtime`；
   `ModelEventSink` 必须保持同步 `fn`。任何新机制不得跨这些边界。
 - **缓存前缀**：工具表顺序、system prompt 逐字性、skill 目录顺序都是缓存前缀契约
-  （`apps/coding-agent/src/assembly.rs:162-191`、`toolset.rs` 的顺序守卫）。
+  （`apps/ys-agent/src/assembly.rs:162-191`、`toolset.rs` 的顺序守卫）。
   新增工具或改工具描述会**整体平移前缀**，须一次性完成并接受一次冷启动。
 - **性能**：墙钟优先，但不得显著抬高 token 成本；不得让单轮生成长度失控
-  （当前主模型 `max_tokens` 不发送，`apps/coding-agent/src/main.rs:2622-2625`）。
+  （当前主模型 `max_tokens` 不发送，`apps/ys-agent/src/main.rs:2622-2625`）。
 - **演进**：`RunLimits` 是 `#[non_exhaustive]`；新字段默认值须保持老调用方逐字节不变
   （既有惯例，见 `limits.rs` 注释）。
 - **质量**：报告已有 `fact/1` 一次质量退化读数（`docs/adr/0060-...`），任何降推理强度 /
@@ -144,7 +144,7 @@ debug JSONL 已记录足够归因的数据（`schema: yushan.debug/1`）：
 - 风险：无（纯输出）。
 
 **L2. `e2e_bench` 结果落盘**
-- 证据：`Reading` 的质量位只打印不落盘（`apps/coding-agent/tests/e2e_bench.rs:834-855`）。
+- 证据：`Reading` 的质量位只打印不落盘（`apps/ys-agent/tests/e2e_bench.rs:834-855`）。
 - 改法：每轮 bench 写一份 JSON（prompt、rounds、wall、ttft/gen/tools、cache、quality）。
 - 收益：A/B 有可回溯证据，不依赖临时目录。
 - 风险：无。
@@ -153,7 +153,7 @@ debug JSONL 已记录足够归因的数据（`schema: yushan.debug/1`）：
 
 **L3. 强化「一条消息多个只读调用」的提示与工具描述**
 - 证据：526 个有工具的轮里 **426 轮只有 1 个调用**；跨 harness 对照中 codex ≈5.5 个/轮。
-- 机制：现有指引在 `apps/coding-agent/src/prompt.rs:228-245`，但执行率低；`read` 与 `grep`
+- 机制：现有指引在 `apps/ys-agent/src/prompt.rs:228-245`，但执行率低；`read` 与 `grep`
   **已支持 `paths` 数组**（`adapters/tools-basic/src/read.rs:30-34`、`grep.rs`）。
 - 改法：把「批处理」从建议升级为**默认动作**的具体形状（给出「一次读 3–5 个文件 +
   一次 grep 多路径」的示例），并收窄「整目录可以退回 shell」的口子（`prompt.rs:236-245`）。
@@ -188,7 +188,7 @@ debug JSONL 已记录足够归因的数据（`schema: yushan.debug/1`）：
 - 风险：误判副作用命令；allowlist 维护成本；与 L4/L5 目标相反（鼓励 bash）。
 
 **L7. 轮数软护栏**
-- 证据：`max_rounds` 默认 `u32::MAX`（`apps/coding-agent/src/config.rs:333`，ADR-0027 有意为之）；
+- 证据：`max_rounds` 默认 `u32::MAX`（`apps/ys-agent/src/config.rs:333`，ADR-0027 有意为之）；
   实测单个 turn 166 轮，3 个 turn 占 54% 主循环时间。
 - 改法：保留硬上限语义，新增**软阈值**：到阈值后注入一次「收敛或汇报」提醒
   （复用 `narration_silence_tool_calls` 的注入通道），不中断回合。
@@ -199,7 +199,7 @@ debug JSONL 已记录足够归因的数据（`schema: yushan.debug/1`）：
 
 **L8. 压缩触发与真实上下文对齐**
 - 证据：`context_window` 默认声明 **1,000,000**（`crates/ys-component/src/limits.rs:153`），
-  四级解析见 `apps/coding-agent/src/config.rs:275-300`；实测会话长到 **41.8 万 token 未压缩**
+  四级解析见 `apps/ys-agent/src/config.rs:275-300`；实测会话长到 **41.8 万 token 未压缩**
   （触发点 85 万）。
 - 改法：给压缩加**绝对触发上限**（或 `compaction.trigger_tokens` 配置），取
   `min(窗口×85%, 绝对上限)`；同时把 `fixed_prompt_tokens`（系统提示 + 工具表）计入判定
@@ -208,7 +208,7 @@ debug JSONL 已记录足够归因的数据（`schema: yushan.debug/1`）：
 - 风险：压缩本身是一次模型调用；压缩后首轮必然 cache miss；过早压缩可能丢细节导致重复读文件。
 
 **L9. 回合级工具结果降级的绝对上限**
-- 证据：阈值为 `context_window / 4`（`apps/coding-agent/src/main.rs:1053`），1M 窗口下为 25 万。
+- 证据：阈值为 `context_window / 4`（`apps/ys-agent/src/main.rs:1053`），1M 窗口下为 25 万。
 - 改法与风险：同 L8，随 L8 一起调整。
 
 **L10. 按调用类型分推理强度**
@@ -269,7 +269,7 @@ debug JSONL 已记录足够归因的数据（`schema: yushan.debug/1`）：
 - 收益：大文件读取；通常 < 100 ms。
 
 **L18. 日志与后台 sweeper 的同步文件 IO**
-- 证据：`apps/coding-agent/src/logging.rs:84-100` 每行 open/write/close；
+- 证据：`apps/ys-agent/src/logging.rs:84-100` 每行 open/write/close；
   `adapters/tools-basic/src/bg_output.rs:174` 整份读输出文件。
 - 收益：低；只在长回合与后台命令密集时可见。
 

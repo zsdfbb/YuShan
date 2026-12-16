@@ -7,7 +7,7 @@
 
 ## 一句话
 
-`ys-coding-agent worktree {create, attach, list, remove}` —— 一个需求 = 一棵 git 工作树，
+`ys-agent worktree {create, attach, list, remove}` —— 一个需求 = 一棵 git 工作树，
 安置在 ys 自己的目录下（`~/.yushan/worktrees/`）。`list` / `remove` 是 `git worktree` 的薄包装；
 **`create` = 建树 + 以新树为工作区启动**，**`attach` = 启动（或 resume）时绑定到既有树**
 —— 两者共用同一注入点与同一套尾部 flag。无工具、无斜杠命令、无中途切换、无 IPC。
@@ -15,13 +15,13 @@
 ## 落点
 
 ```
-apps/coding-agent/src/worktree.rs       唯一 git 调用点（全仓仅此模块 spawn git）
-apps/coding-agent/src/assembly.rs       AgentFactory：启动与会话内重建共用的装配序列
-apps/coding-agent/src/main.rs           WorktreeCmd / parse_worktree / resolve_attach_target /
+apps/ys-agent/src/worktree.rs       唯一 git 调用点（全仓仅此模块 spawn git）
+apps/ys-agent/src/assembly.rs       AgentFactory：启动与会话内重建共用的装配序列
+apps/ys-agent/src/main.rs           WorktreeCmd / parse_worktree / resolve_attach_target /
                                         run_worktree_early / attach 注入 / --resume 恢复 / 退出行
-apps/coding-agent/src/app_loop.rs       WorktreeBinding + WorktreeHandle + apply_resumed_workspace
+apps/ys-agent/src/app_loop.rs       WorktreeBinding + WorktreeHandle + apply_resumed_workspace
 crates/ys-session/src/meta.rs           SessionMeta.workspace: Option<PathBuf>（**唯一核心 crate 改动**）
-apps/coding-agent/tests/worktree_cli.rs 子进程 e2e（真起 git 仓）
+apps/ys-agent/tests/worktree_cli.rs 子进程 e2e（真起 git 仓）
 ```
 
 **落点是嵌套目录** `<worktrees_dir>/<仓库的 HOME 相对路径，逐分量作目录>/<name>/`

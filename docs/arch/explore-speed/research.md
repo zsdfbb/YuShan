@@ -38,7 +38,7 @@
 **本仓现状（2026-10-17 更新）**：已接入可选 `reasoning_effort`，默认 `high` 且仅在
 provider compat 声明支持时发送（当前 `opencode-go`）；`thinking_budget` / `enable_thinking`
 仍未接入。实现见 `adapters/model-openai-compatible/src/request.rs` 与
-`apps/coding-agent/src/config.rs::parse_reasoning_effort`。
+`apps/ys-agent/src/config.rs::parse_reasoning_effort`。
 `src/compat.rs` 只能**解析** `reasoning_content`（DeepSeek 方言），**不能控制**它。
 
 > **可用性判断（已验证）**：`opencode-go/deepseek-v4.1-flash` 接受顶层
@@ -67,8 +67,8 @@ provider compat 声明支持时发送（当前 `opencode-go`）；`thinking_budg
 
 | 项 | 状态 |
 |---|---|
-| 易变内容不进稳定前缀 | ✅ 已做对 —— `apps/coding-agent/src/prompt.rs` 中 grep `date` / `git status` / `now()` **无命中** |
-| 工具序确定 | ✅ `apps/coding-agent/src/toolset.rs:34-40` 的 `EXPECTED_ORDER` + `vec![...]` 字面量（测试钉死，改一处即红） |
+| 易变内容不进稳定前缀 | ✅ 已做对 —— `apps/ys-agent/src/prompt.rs` 中 grep `date` / `git status` / `now()` **无命中** |
+| 工具序确定 | ✅ `apps/ys-agent/src/toolset.rs:34-40` 的 `EXPECTED_ORDER` + `vec![...]` 字面量（测试钉死，改一处即红） |
 | **"易变内容最后"成文为不变量** | ❌ **未成文** —— 行为对，但没有断言保护，后人加一段日期/环境块不会被任何测试拦住 |
 | 压缩调用是否复用热前缀 | ❌ 未见此设计 —— 压缩摘要走独立系统提示词（`crates/ys-loop/src/compact.rs::generate_summary`），**不重放对话前缀**，与 dsh 的"重放前缀 + 尾部指令"形态相反 |
 

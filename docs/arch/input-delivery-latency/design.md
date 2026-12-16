@@ -34,10 +34,10 @@
 
 | 去处 | 消费者 | 生效时机 | 生产者 |
 |---|---|---|---|
-| `Request::Prompt(Message)` | `app_loop` 外层循环（`apps/coding-agent/src/app_loop.rs:375`） | **整个回合结束后** | TUI `submit()`（`crates/ys-tui-coding/src/events.rs:307`） |
+| `Request::Prompt(Message)` | `app_loop` 外层循环（`apps/ys-agent/src/app_loop.rs:375`） | **整个回合结束后** | TUI `submit()`（`crates/ys-tui-coding/src/events.rs:307`） |
 | `Boundary::Steer(Message)` | `BasicLoop` 轮边界（`crates/ys-loop/src/basic.rs`） | 下一轮模型调用前 | ✅ **已接上**（`8a08bd6`） |
 
-回合内的 `select!`（`apps/coding-agent/src/app_loop.rs:1039` 附近）只监听
+回合内的 `select!`（`apps/ys-agent/src/app_loop.rs:1039` 附近）只监听
 `sink_rx` 与 `boundary_rx`，**不监听 `request_rx`** ⇒ 回合中提交的 `Request::Prompt`
 在信道里排队，直到回合结束才被取出。
 
@@ -85,7 +85,7 @@ TUI 回合中提交 ⇒ 改发 `Boundary::Steer`；app 侧把 `Steer` 注入当�
 | 丢弃点 | 位置 | 后果 |
 |---|---|---|
 | 回合末未被轮边界消费 | 模型直接给最终答复 ⇒ 不再有下一次 `take()` | 消息滞留，下一回合头部排空时被丢 |
-| 头部排空 | `apps/coding-agent/src/app_loop.rs:952` | 同上，**静默丢失** |
+| 头部排空 | `apps/ys-agent/src/app_loop.rs:952` | 同上，**静默丢失** |
 | 命令期间 | `cancel_on_abort`（`app_loop.rs:745`）收到 `Steer` **直接丢弃** | 静默丢失 |
 | 回合已结束但 TUI 仍认为在跑 | 消息落在回合边界之外 | 同上 |
 
@@ -189,8 +189,8 @@ graph TD
 | 模块 | 职责 | 变更 | crate |
 |---|---|---|---|
 | `Delivery` / `DeliveryTarget` | 投递条目的形状与去向 | **新增** | `ys-protocol`（纯数据，零 tokio） |
-| `DeliveryQueue` | 跨回合存活的投递队列 | **新增**（app 侧持有） | `apps/coding-agent` |
-| `app_loop` | 回合内收投递、回合边界消费、回合末兜底 | 修改 | `apps/coding-agent` |
+| `DeliveryQueue` | 跨回合存活的投递队列 | **新增**（app 侧持有） | `apps/ys-agent` |
+| `app_loop` | 回合内收投递、回合边界消费、回合末兜底 | 修改 | `apps/ys-agent` |
 | `Boundary` | 轮边界通道 | **不动** | `ys-protocol` |
 | `BasicLoop` | 轮边界拉取 | **不动** | `ys-loop` |
 | TUI `submit` / `dispatch` | 附带投递目标 | 修改 | `ys-tui-coding` |
@@ -313,7 +313,7 @@ pub enum DeliveryTarget { Steer, NextTurn }
 pub enum DeliveryOrigin { User, System }
 pub struct Delivery { pub message: Message, pub target: DeliveryTarget, pub origin: DeliveryOrigin }
 
-// apps/coding-agent/src/app_loop.rs
+// apps/ys-agent/src/app_loop.rs
 impl DeliveryQueue {
     fn push(&mut self, d: Delivery);
     /// 回合边界消费：取出所有 `NextTurn` 条目（按提交顺序）。

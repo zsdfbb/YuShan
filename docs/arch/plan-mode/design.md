@@ -76,9 +76,9 @@ crates/ys-tool/src/context.rs        ToolContext 第五、六挂载点
        ↓
 crates/ys-loop/src/basic.rs          两处 ToolContext 构造串上挂载点（串并行同形）
        ↓
-apps/coding-agent/src/plan.rs        PlanModeCell（Arc<AtomicBool> 的 PlanModeState 实现）
-apps/coding-agent/src/plan_prompt.rs PlanPromptImpl（Outbound + 应答信道 + 模式真值）
-apps/coding-agent/src/plan_tools.rs  EnterPlanMode / ExitPlanMode 两个 Tool
+apps/ys-agent/src/plan.rs        PlanModeCell（Arc<AtomicBool> 的 PlanModeState 实现）
+apps/ys-agent/src/plan_prompt.rs PlanPromptImpl（Outbound + 应答信道 + 模式真值）
+apps/ys-agent/src/plan_tools.rs  EnterPlanMode / ExitPlanMode 两个 Tool
        ↓
 crates/ys-protocol/src/request.rs    Request::SetPlanMode / Outbound::PlanPrompt
        ↓
@@ -298,7 +298,7 @@ pub struct ToolContext<'a> {
 `as_deref()` 借出去）。`ToolContext::new` 里填 `None`（既有调用点零改动）+
 `with_plan_mode` / `with_plan_prompt`（照 `with_summarizer` 的形状）。
 
-### 4.4 两个工具（`apps/coding-agent/src/plan_tools.rs`，新建）
+### 4.4 两个工具（`apps/ys-agent/src/plan_tools.rs`，新建）
 
 ```rust
 /// 等用户作答的上界。取值理由：读一份长计划 + 想 + 打 `yes` 的 p99 远小于 180s；
@@ -339,7 +339,7 @@ mode now: Yolo | Plan
 ```
 
 `PlanModeState` 需要 `enter` / `exit` 才算完整 —— 但它们**只被 app 侧调用**，
-故定义在 `apps/coding-agent/src/plan.rs` 的 `PlanModeCell` 上，不进 `ys-tool` 的 trait：
+故定义在 `apps/ys-agent/src/plan.rs` 的 `PlanModeCell` 上，不进 `ys-tool` 的 trait：
 
 ```rust
 /// 模式真值。`Arc<AtomicBool>` ⇒ 一份挂 `ToolContext`、一份留 `app_loop`。
@@ -354,7 +354,7 @@ impl PlanModeCell {
 impl PlanModeState for PlanModeCell { fn is_plan(&self) -> bool { … } }
 ```
 
-### 4.5 第四通道的两个端（`crates/ys-protocol` + `apps/coding-agent/src/plan_prompt.rs`）
+### 4.5 第四通道的两个端（`crates/ys-protocol` + `apps/ys-agent/src/plan_prompt.rs`）
 
 ```rust
 // ys-protocol/src/request.rs
@@ -376,7 +376,7 @@ pub enum Request {
 ```
 
 ```rust
-// apps/coding-agent/src/plan_prompt.rs
+// apps/ys-agent/src/plan_prompt.rs
 pub struct PlanPromptImpl {
     out_tx: mpsc::Sender<Outbound<CodingView>>,
     /// **锁纪律**：`tokio::Mutex`，只在 `ask_exit` 的整个等待期间持有。
@@ -683,19 +683,19 @@ Outbound::PlanPrompt { text, resolved } => {
 | `adapters/tools-basic/src/write.rs:35` | 首行 `deny_if_plan(ctx.plan_mode, "write")?`（`_ctx` → `ctx`） |
 | `adapters/tools-basic/src/edit.rs:1072` | 同上，`"edit"` |
 | `adapters/tools-basic/src/bg_tools.rs:84` | 同上，`"bash_bg"` |
-| `apps/coding-agent/src/plan.rs` | **新建**：`PlanModeCell` |
-| `apps/coding-agent/src/plan_prompt.rs` | **新建**：`PlanPromptImpl` |
-| `apps/coding-agent/src/plan_tools.rs` | **新建**：`EnterPlanMode` / `ExitPlanMode` / `EXIT_PLAN_WAIT` |
-| `apps/coding-agent/src/lib.rs` | 三个新 mod |
-| `apps/coding-agent/src/assembly.rs:200` | 追加两个工具 |
-| `apps/coding-agent/src/assembly.rs:313-317` | `chain` 追加两项 |
-| `apps/coding-agent/src/toolset.rs:646-660` | 父表 `12` → `14` + 追加段断言 +两项 |
-| `apps/coding-agent/src/toolset.rs:714` | `fp_parent` 字面值 |
-| `apps/coding-agent/src/prompt.rs:224-228` | 删 `no plan mode` 从句 |
-| `apps/coding-agent/src/prompt.rs:1310` | 断言同步删 |
-| `apps/coding-agent/tests/e2e_skills.rs:90` | 逐字拷贝同步删 |
-| `apps/coding-agent/src/view.rs:41` | 引入 `ViewInputs`（或按 §5.8 替代方案） |
-| `apps/coding-agent/src/view.rs:98` | 填 `plan` |
+| `apps/ys-agent/src/plan.rs` | **新建**：`PlanModeCell` |
+| `apps/ys-agent/src/plan_prompt.rs` | **新建**：`PlanPromptImpl` |
+| `apps/ys-agent/src/plan_tools.rs` | **新建**：`EnterPlanMode` / `ExitPlanMode` / `EXIT_PLAN_WAIT` |
+| `apps/ys-agent/src/lib.rs` | 三个新 mod |
+| `apps/ys-agent/src/assembly.rs:200` | 追加两个工具 |
+| `apps/ys-agent/src/assembly.rs:313-317` | `chain` 追加两项 |
+| `apps/ys-agent/src/toolset.rs:646-660` | 父表 `12` → `14` + 追加段断言 +两项 |
+| `apps/ys-agent/src/toolset.rs:714` | `fp_parent` 字面值 |
+| `apps/ys-agent/src/prompt.rs:224-228` | 删 `no plan mode` 从句 |
+| `apps/ys-agent/src/prompt.rs:1310` | 断言同步删 |
+| `apps/ys-agent/tests/e2e_skills.rs:90` | 逐字拷贝同步删 |
+| `apps/ys-agent/src/view.rs:41` | 引入 `ViewInputs`（或按 §5.8 替代方案） |
+| `apps/ys-agent/src/view.rs:98` | 填 `plan` |
 | `crates/ys-tui-coding/src/view.rs:83` | `CodingView.plan` + `Default` |
 | `crates/ys-tui-coding/src/prompter.rs:374` / `:393` | 测试构造补字段 |
 | `crates/ys-tui-coding/src/commands.rs:53` | `17` → `19` + 两条 `CommandSpec` |
@@ -707,12 +707,12 @@ Outbound::PlanPrompt { text, resolved } => {
 | `crates/ys-tui-coding/src/events.rs:180-193` | `run` / `event_loop` 签名 |
 | `crates/ys-tui-coding/src/run.rs:183` | `App::new` + 传 `plan_answers` |
 | `crates/ys-tui-coding/src/draw.rs:749` | `segs.insert(1, "PLAN")` |
-| `apps/coding-agent/src/app_loop.rs:295` | `run` 加 `plan_mode` / `plan_answers` |
-| `apps/coding-agent/src/app_loop.rs:467` | `SetPlanMode` 分支 |
-| `apps/coding-agent/src/app_loop.rs:748` | `/clear` 追加半句 |
-| `apps/coding-agent/src/main.rs:2576` | 建 `plan` 信道 |
-| `apps/coding-agent/src/main.rs:2631` | `ys_tui_coding::run` 传参 |
-| `apps/coding-agent/src/main.rs:2603` | `app_loop::run` 传参 |
+| `apps/ys-agent/src/app_loop.rs:295` | `run` 加 `plan_mode` / `plan_answers` |
+| `apps/ys-agent/src/app_loop.rs:467` | `SetPlanMode` 分支 |
+| `apps/ys-agent/src/app_loop.rs:748` | `/clear` 追加半句 |
+| `apps/ys-agent/src/main.rs:2576` | 建 `plan` 信道 |
+| `apps/ys-agent/src/main.rs:2631` | `ys_tui_coding::run` 传参 |
+| `apps/ys-agent/src/main.rs:2603` | `app_loop::run` 传参 |
 | `skills/sequential-workflow/REFERENCE.md:23/30/352/359/373` | `ExitPlanMode` 措辞改为「请求退出，TUI 请用户在输入框确认」 |
 
 **不动**：`toolset.rs:40` `EXPECTED_ORDER`（9 元）、`fp_tools`、`child_tools`、

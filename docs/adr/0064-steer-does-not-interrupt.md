@@ -16,7 +16,7 @@ accepted（2026-10-31）
 |---|---|
 | `adapters/tools-basic/src/exec.rs` | `break Stop::Steered` ⇒ 杀**整个进程组** |
 | `adapters/tools-basic/src/bash.rs` | `return Interrupt::Steer` ⇒ 杀**整个进程组** |
-| `apps/coding-agent/src/subagent.rs` | `run_or_steer` 的 `select!` 分支 ⇒ **drop 掉 runner future** |
+| `apps/ys-agent/src/subagent.rs` | `run_or_steer` 的 `select!` 分支 ⇒ **drop 掉 runner future** |
 
 第三条最重：`runner.run(..)` 的 future 被 drop ⇒ 子 agent 直接取消、partial work 丢失。
 用户看到的是这条工具结果：
@@ -27,7 +27,7 @@ accepted（2026-10-31）
 按模式分：同步 `subagent` 会因此丢弃在跑的子 agent；`subagent_async` 本来就不阻塞父回合，
 不受影响。
 
-`ChildBoundary::has_pending_steer()` 从一开始就**恒 `false`** —— `apps/coding-agent/src/subagent.rs:134-139`
+`ChildBoundary::has_pending_steer()` 从一开始就**恒 `false`** —— `apps/ys-agent/src/subagent.rs:134-139`
 的注释已写明理由：“若让它透传，父的插话会以『孩子命令莫名提前中止』的形式表现出来”。
 设计上早已认定「子的工作不该因父的插话被打断」。**父侧从未对齐到同一条判断。**
 

@@ -43,10 +43,10 @@
 | 文件 | 改动点 |
 |---|---|
 | `adapters/model-openai-compatible/src/compat.rs` | `EffortDialect::Strata`；`ProviderCompat::strata()`；`supports_effort` / `effort_for` 的 `Strata` 分支 |
-| `apps/coding-agent/src/provider.rs` | `strata` 内置项（base `http://127.0.0.1:8080/v1`，`CatalogSource::Endpoint`，无会话头，`optional_api_key: true`）；`ProviderInfo.optional_api_key` |
-| `apps/coding-agent/src/view.rs` | 内置 provider 计数 7 → 8；`strata` 有内置 base（`/login` 不多问 URL）；`ProviderEntry.optional_api_key` 透传 |
-| `apps/coding-agent/src/config.rs` | 窗口解析四→五级：新增 `ContextWindowSource::ProviderFallback`；`set_context_window_override`（唯一写 `config.json` 的路径） |
-| `apps/coding-agent/src/capabilities.rs` | `set_context_window`；登录时窗口落到全局默认才告警 |
+| `apps/ys-agent/src/provider.rs` | `strata` 内置项（base `http://127.0.0.1:8080/v1`，`CatalogSource::Endpoint`，无会话头，`optional_api_key: true`）；`ProviderInfo.optional_api_key` |
+| `apps/ys-agent/src/view.rs` | 内置 provider 计数 7 → 8；`strata` 有内置 base（`/login` 不多问 URL）；`ProviderEntry.optional_api_key` 透传 |
+| `apps/ys-agent/src/config.rs` | 窗口解析四→五级：新增 `ContextWindowSource::ProviderFallback`；`set_context_window_override`（唯一写 `config.json` 的路径） |
+| `apps/ys-agent/src/capabilities.rs` | `set_context_window`；登录时窗口落到全局默认才告警 |
 | `crates/ys-protocol/src/request.rs` | `Request::SetContextWindow { tokens: Option<usize> }` |
 | `crates/ys-tui-coding/src/commands.rs` | `/context` 命令、`parse_token_count`（`131072` / `128k` / `0.5m`） |
 | `crates/ys-tui-coding/src/view.rs` | `ProviderEntry.optional_api_key`；`provider_accepts_empty_api_key` |

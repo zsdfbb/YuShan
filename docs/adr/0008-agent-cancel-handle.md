@@ -29,7 +29,7 @@ pub fn cancel_handle(&self) -> agent_core::CancelToken {
 }
 ```
 
-调用方（`apps/coding-agent/src/ui/mod.rs::run_turn_with_ticks`）改造：
+调用方（`apps/ys-agent/src/ui/mod.rs::run_turn_with_ticks`）改造：
 
 ```rust
 let cancel_token = agent.cancel_handle();   // &self 借用一次
@@ -79,7 +79,7 @@ if key.code == KeyCode::Esc {
 
 ### 为什么不是 Notify（方案 B）
 
-- **多 1 个文件**：`apps/coding-agent/src/ui/cancel.rs`
+- **多 1 个文件**：`apps/ys-agent/src/ui/cancel.rs`
 - **多 1 个字段**：`App.cancel_pending: bool` + signal 触发点修改
 - **收益相同**：borrow checker 同样解，cancel 延迟同样（round 边界）
 - **CancelToken 已是 token 抽象**——UI 层再加 Notify 是双重抽象

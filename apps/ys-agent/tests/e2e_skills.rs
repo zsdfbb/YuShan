@@ -21,7 +21,7 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(120);
 /// 两次运行共用的用户消息：一句话、不触发工具 ⇒ 恰好一轮模型调用，`usage` 才对得上一次请求的完整 prompt。
 const TASK: &str = "Reply with exactly the two characters: ok";
 
-/// 生产 `prompt.rs` 的 `skill_section` 的逐字镜像（`apps/coding-agent` 只有 bin target，`tests/` import 不到）。
+/// 生产 `prompt.rs` 的 `skill_section` 的逐字镜像（`apps/ys-agent` 只有 bin target，`tests/` import 不到）。
 fn skill_section(lines: &str) -> String {
     format!(
         "<available_skills>\n\
@@ -171,7 +171,7 @@ async fn measure(model: &OpenAICompatibleModel, workspace: &Path, prompt: &str) 
 
 /// R8 对账主用例：同请求跑两次（第二次前落盘 12 份 SKILL.md 并把目录段追加到系统提示末尾），打印真实差值、估算与比值；唯一断言 `delta > 0`。
 #[tokio::test]
-#[ignore] // 需要真实 API 凭证。运行：cargo test -p ys-coding-agent --test e2e_skills -- --ignored --nocapture
+#[ignore] // 需要真实 API 凭证。运行：cargo test -p ys-agent --test e2e_skills -- --ignored --nocapture
 async fn e2e_skills_section_input_token_delta() {
     let api_base = std::env::var("YUSHAN_API_BASE")
         .or_else(|_| std::env::var("OPENAI_API_BASE"))

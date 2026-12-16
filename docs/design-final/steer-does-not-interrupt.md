@@ -13,7 +13,7 @@
 |---|---|
 | `adapters/tools-basic/src/exec.rs` | 主循环只探 `is_aborted()`。`Stop` 只剩 `Eof` / `Cap` / `Aborted` / `TimedOut` |
 | `adapters/tools-basic/src/bash.rs` | `wait_interrupt` 只探 `is_aborted()`。`Interrupt` 只剩 `Abort` 一个变体；`WaitOutcome` 只剩 `Aborted` / `TimedOut` / `Failed` |
-| `apps/coding-agent/src/subagent.rs` | `SubagentTool::call` 直接 `runner.run(..).await`，无 `select!` |
+| `apps/ys-agent/src/subagent.rs` | `SubagentTool::call` 直接 `runner.run(..).await`，无 `select!` |
 | `adapters/tools-basic/src/{grep,find}.rs` | `Bounded.stop` 的匹配无 `Steered` 臂 |
 | `crates/ys-protocol/src/boundary.rs` | `has_pending_steer` **已删除**（无生产消费者）；探针不消费队列那一段随之消失 |
 

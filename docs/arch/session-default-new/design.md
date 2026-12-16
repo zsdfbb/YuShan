@@ -56,16 +56,16 @@ D9 明确不做标题策略配置）。C 的「有界读取 + 只读首行」是
 | `crates/ys-session/src/meta.rs`（新增） | `SessionMeta` | 纯数据；序列化形状 |
 | `crates/ys-session/src/lib.rs`（改） | `Session::meta()` / `set_meta()`（**默认实现**：`None` / `Ok(())`） | `MemorySession` 零改动 |
 | `crates/ys-session/src/jsonl.rs`（改） | `meta: Option<SessionMeta>`；`flush_to_file` **先写 meta 行再写消息**；`load_from_file` 逐行「Message → SessionMeta → 坏行跳过」 | meta 在 `append`/`clear`/`replace_all` 三条路径天然保住（D7） |
-| `apps/coding-agent/src/sessions.rs`（新增） | `list` / `resolve` / `pick` / `derive_title` / `derive_stored_title` | 目录只读视图 + 起屏前选择器；纯同步、无 TUI 依赖 |
-| `apps/coding-agent/src/wiring.rs`（改） | `persistent_new` / `resume`；删 `latest_session_path` 与隐式恢复；`meta()` / `update_meta(f)` | 会话生命周期 |
-| `apps/coding-agent/src/main.rs`（改） | `parse_args` 增 `--resume[=<id>]` + `split_leading_flags`；起屏前 `resolve`/`pick`；三模式统一持久化；**公共 `finalize_turn_meta`**；`-p`/`--json` 经 `run_single_turn` 调它 | 入口 + 装配 + 三模式写穿 meta |
-| `apps/coding-agent/src/app_loop.rs`（改） | 接入公共 `finalize_turn_meta`（首回合标题 + 回合末刷新 model/tokens/thinking；**TUI 路径**） | 写穿 meta |
+| `apps/ys-agent/src/sessions.rs`（新增） | `list` / `resolve` / `pick` / `derive_title` / `derive_stored_title` | 目录只读视图 + 起屏前选择器；纯同步、无 TUI 依赖 |
+| `apps/ys-agent/src/wiring.rs`（改） | `persistent_new` / `resume`；删 `latest_session_path` 与隐式恢复；`meta()` / `update_meta(f)` | 会话生命周期 |
+| `apps/ys-agent/src/main.rs`（改） | `parse_args` 增 `--resume[=<id>]` + `split_leading_flags`；起屏前 `resolve`/`pick`；三模式统一持久化；**公共 `finalize_turn_meta`**；`-p`/`--json` 经 `run_single_turn` 调它 | 入口 + 装配 + 三模式写穿 meta |
+| `apps/ys-agent/src/app_loop.rs`（改） | 接入公共 `finalize_turn_meta`（首回合标题 + 回合末刷新 model/tokens/thinking；**TUI 路径**） | 写穿 meta |
 | `crates/ys-tui-coding/src/view.rs` + `app.rs`（改） | `CodingView.thinking_visible`（**启动初值**）；`App::new` 消费一次 | D10 的 thinking 恢复 |
 | `crates/ys-protocol/src/request.rs`（改） | `Request::SetThinking { visible: bool }` | UI → app 回传 thinking 开关 |
-| `apps/coding-agent/src/capabilities.rs`（改） | `/compact` 经 `replace_all` 保住 meta（由 `JsonlSession` 保证，无需特判） | — |
+| `apps/ys-agent/src/capabilities.rs`（改） | `/compact` 经 `replace_all` 保住 meta（由 `JsonlSession` 保证，无需特判） | — |
 
 **meta 写入点必须三模式共用（review T1）**：`app_loop::run` 是 **TUI 专用**；`-p` / `--json` 走
-`run_single_turn`（`apps/coding-agent/src/main.rs:488`），**不经 `app_loop`、也无 `TurnStats`**。
+`run_single_turn`（`apps/ys-agent/src/main.rs:488`），**不经 `app_loop`、也无 `TurnStats`**。
 故把「首回合写 title（素材在 skill 展开前）、回合末刷新 model/tokens/thinking」抽成 `main.rs` 的公共函数
 `finalize_turn_meta(&mut Wiring, raw_user_text: Option<&str>, usage: Option<&Usage>)`，`app_loop` 与
 `run_single_turn` 两条路径都调；`run_print_mode` / `run_json_mode` 必须保留 `RunResult.usage`（现状直接丢弃）。
@@ -116,7 +116,7 @@ pub trait Session {
 ```
 
 ```rust
-// apps/coding-agent/src/wiring.rs
+// apps/ys-agent/src/wiring.rs
 impl Wiring {
     pub async fn persistent_new(model, events, dir: PathBuf) -> Result<Self, SessionError>;
     pub async fn resume(model, events, dir: PathBuf, path: PathBuf) -> Result<Self, SessionError>;
@@ -126,7 +126,7 @@ impl Wiring {
 ```
 
 ```rust
-// apps/coding-agent/src/sessions.rs —— 纯同步函数，无 trait
+// apps/ys-agent/src/sessions.rs —— 纯同步函数，无 trait
 pub struct Listing { pub id: String, pub path: PathBuf, pub mtime: SystemTime, pub title: String }
 pub fn list(dir: &Path) -> Vec<Listing>;                       // mtime DESC；只读首行（封顶 4 KiB）；不可读文件跳过
 pub fn resolve(dir: &Path, id_or_path: &str) -> Result<PathBuf, String>;  // 先 dir/{id}.jsonl，再按路径
@@ -173,9 +173,9 @@ sessions::list(dir) → mtime DESC 的 Listing（时间 = mtime；主题 = meta.
 ### 5.5 CLI 契约
 
 ```text
-ys-coding-agent [--resume[=<id>]]                          # TUI
-ys-coding-agent -p     [--stats] [--resume[=<id>]] <task>  # Print
-ys-coding-agent --json [--stats] [--resume[=<id>]] <task>  # JSON
+ys-agent [--resume[=<id>]]                          # TUI
+ys-agent -p     [--stats] [--resume[=<id>]] <task>  # Print
+ys-agent --json [--stats] [--resume[=<id>]] <task>  # JSON
 ```
 
 - **裸 `--resume`** = 列表选择；**`--resume=<id>`** = 指定会话（`=` 形式**消除与任务文本的歧义**）。
@@ -199,7 +199,7 @@ ys-coding-agent --json [--stats] [--resume[=<id>]] <task>  # JSON
 ```
 
 **`main()` 顺序必须调整（review T3）**：现状 `parse_args` 在 state.json 恢复与 `resolve_limits`
-**之后**（`apps/coding-agent/src/main.rs:722` → `:771` → `:792`），而 meta 只有 `parse_args` +
+**之后**（`apps/ys-agent/src/main.rs:722` → `:771` → `:792`），而 meta 只有 `parse_args` +
 `resolve`/`pick` 之后才拿得到。故顺序改为：
 
 ```text
@@ -255,7 +255,7 @@ parse_args（含 --resume）→ sessions_dir() → sessions::resolve/pick → �
 ## 7. 实施步骤
 
 1. `ys-session`：加 `SessionMeta` + trait 默认方法 + `JsonlSession` 首行读写（先写单测，红→绿）
-2. `apps/coding-agent/src/sessions.rs`：`list`/`resolve`/`pick`/`derive_title`/`derive_stored_title` + 单测
+2. `apps/ys-agent/src/sessions.rs`：`list`/`resolve`/`pick`/`derive_title`/`derive_stored_title` + 单测
 3. `wiring.rs`：`persistent_new`/`resume`/`update_meta`；删 `latest_session_path` 与隐式恢复
 4. `main.rs`：`parse_args` 增 `--resume[=<id>]` + `split_leading_flags` 循环剥离；**把 `parse_args` 与
    起屏前 `resolve`/`pick` 提到模型解析之前**（T3）；公共 `finalize_turn_meta`；`-p`/`--json` 改走
@@ -313,8 +313,8 @@ parse_args（含 --resume）→ sessions_dir() → sessions::resolve/pick → �
 ## 参考
 
 - [`context.md`](./context.md) · [`research.md`](./research.md)
-- `apps/coding-agent/src/wiring.rs`（`Wiring` / `latest_session_path`）
+- `apps/ys-agent/src/wiring.rs`（`Wiring` / `latest_session_path`）
 - `crates/ys-session/src/jsonl.rs`（`flush_to_file` / `load_from_file`）
 - `crates/ys-protocol/src/request.rs`（`Request`）
 - `crates/ys-tui-coding/src/commands.rs:428`（`/thinking` 本地开关）
-- `apps/coding-agent/src/skills.rs:543`（`expand_invocation` 信封形状）
+- `apps/ys-agent/src/skills.rs:543`（`expand_invocation` 信封形状）

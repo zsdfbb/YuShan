@@ -4,7 +4,7 @@
 #
 # # 用法
 #
-#   ./scripts/install.sh                  # 默认装 ys-coding-agent
+#   ./scripts/install.sh                  # 默认装 ys-agent
 #   ./scripts/install.sh weixin-channel   # 装 ys-weixin-channel
 #   ./scripts/install.sh hooks            # 装 git 钩子（改 core.hooksPath，不构建）
 #   ./scripts/install.sh all              # 两个二进制（钩子有单独目标）
@@ -12,14 +12,14 @@
 #   ./scripts/install.sh --dry-run        # 只报告将做什么，不构建、不落盘
 #   ./scripts/install.sh --uninstall      # 删除已安装的二进制
 #
-# 目标名可写在任意位置，也可给多个（如 `coding-agent weixin-channel`）；默认 `coding-agent`
+# 目标名可写在任意位置，也可给多个（如 `ys-agent weixin-channel`）；默认 `ys-agent`
 # （历史行为，等价 `./scripts/install.sh`）。`all` 单独使用，不与其它目标并写。
 #
 # # 设计取舍
 #
 # - **不联网下载二进制**：只从当前 checkout 构建（ADR-0015 的自我定位）。升级 = `git pull`
 #   后重跑本脚本，它会原地覆盖安装。
-# - **默认只装一个目标**：`weixin-channel` 要 spawn `ys-coding-agent` 才能工作，两个组件的
+# - **默认只装一个目标**：`weixin-channel` 要 spawn `ys-agent` 才能工作，两个组件的
 #   安装时机由用户决定；要两个都装就显式写 `all`。git 钩子不在 `all` 里 ——
 #   它改的是仓库 git 配置，与装二进制无关，各自单独跑。
 # - 可重复执行：构建走 cargo 增量（第二次起只重链），安装用 临时文件 + `mv` 原子替换。
@@ -50,10 +50,10 @@ step() { printf '\n==> %s\n' "$1"; }
 # 目标名归一化：短名 → 规范名；`all` 展开成两个二进制目标（顺序即执行顺序）。
 expand_target() {
     case "$1" in
-        coding-agent|coding)   printf 'coding-agent\n' ;;
+        ys-agent|coding-agent|coding)   printf 'ys-agent\n' ;;
         weixin-channel|weixin) printf 'weixin-channel\n' ;;
         hooks)                 printf 'hooks\n' ;;
-        all)                   printf 'coding-agent\nweixin-channel\n' ;;
+        all)                   printf 'ys-agent\nweixin-channel\n' ;;
         *)  return 1 ;;
     esac
 }
@@ -62,13 +62,13 @@ expand_target() {
 # 目录名与 crate 名不一致（`apps/weixin-channel` vs `ys-weixin-channel`），故两者分开。
 set_target() {
     case "$1" in
-        coding-agent)
-            NAME="coding-agent"; BIN="ys-coding-agent"; AGENT_BIN=""
+        ys-agent)
+            NAME="ys-agent"; BIN="ys-agent"; AGENT_BIN=""
             STATE_DIR=".yushan"
             NEXT_CODING=1
             ;;
         weixin-channel)
-            NAME="weixin-channel"; BIN="ys-weixin-channel"; AGENT_BIN="ys-coding-agent"
+            NAME="weixin-channel"; BIN="ys-weixin-channel"; AGENT_BIN="ys-agent"
             STATE_DIR=".ys-weixin-channel"
             NEXT_CODING=0
             ;;
@@ -95,7 +95,7 @@ done
 if [ ${#POSITIONAL[@]} -gt 0 ]; then
     for t in "${POSITIONAL[@]}"; do
         [ "$t" = "all" ] && [ ${#POSITIONAL[@]} -gt 1 ] \
-            && die "all 不能与其它目标同时给（它已包含 coding-agent / weixin-channel）"
+            && die "all 不能与其它目标同时给（它已包含 ys-agent / weixin-channel）"
     done
 fi
 
@@ -107,11 +107,11 @@ add_target() {
 }
 
 if [ ${#POSITIONAL[@]} -eq 0 ]; then
-    POSITIONAL=(coding-agent)
+    POSITIONAL=(ys-agent)
 fi
 for t in "${POSITIONAL[@]}"; do
     names="$(expand_target "$t")" \
-        || die "未知目标: $t（可选 coding-agent / weixin-channel / hooks / all）"
+        || die "未知目标: $t（可选 ys-agent / weixin-channel / hooks / all）"
     while IFS= read -r n; do add_target "$n"; done <<< "$names"
 done
 
@@ -125,7 +125,7 @@ VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$ROOT/Cargo.toml" 2>/dev/null 
 
 has_binary_target() {
     case " ${TARGETS[*]} " in
-        *" coding-agent "*|*" weixin-channel "*) return 0 ;;
+        *" ys-agent "*|*" weixin-channel "*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -328,10 +328,10 @@ say "下一步："
 if has_binary_target; then
     for t in "${TARGETS[@]}"; do
         case "$t" in
-            coding-agent)
-                say "  [coding-agent]"
+            ys-agent)
+                say "  [ys-agent]"
                 say "    1) 启动后输入 /login 选 provider 并填 API key（凭证存在 ~/.yushan）"
-                say "    2) ys-coding-agent -p \"这个项目是做什么的\"    # 一次性输出"
+                say "    2) ys-agent -p \"这个项目是做什么的\"    # 一次性输出"
                 ;;
             weixin-channel)
                 set_target "$t"
@@ -346,7 +346,7 @@ if has_binary_target; then
                 else
                     say "    警告：PATH 里找不到 $AGENT_BIN。"
                     say "    本通道靠 spawn 它来跑回合，缺了它 \`$BIN run\` 会直接报错退出。"
-                    say "    装它：./scripts/install.sh coding-agent"
+                    say "    装它：./scripts/install.sh ys-agent"
                 fi
                 ;;
         esac

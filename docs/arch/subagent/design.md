@@ -5,7 +5,7 @@
 > 决策记录：[ADR-0022](../../adr/0022-subagent-dispatch.md)。
 >
 > ⚠️ **成本数字待重算**：本文的固定开销实测值（子 system ~18,100、每轮 ~24,630）是**在 `CLAUDE.md` 仍被加载时**量的。
-> 现 `apps/coding-agent/src/prompt.rs::load_project_context` **不再读 `CLAUDE.md`** ⇒ 本仓实测已降为
+> 现 `apps/ys-agent/src/prompt.rs::load_project_context` **不再读 `CLAUDE.md`** ⇒ 本仓实测已降为
 > **系统提示 4,539 / 每轮固定 ~6,168**。§4.3/§4.4 的派发成本按旧基线推算，**待重算，勿按旧数引用**。
 
 ---
@@ -74,7 +74,7 @@
 | `ys-tui-coding` 不依赖 `ys-runtime`（编译器强制） | `CLAUDE.md` |
 | 不跨动态库边界传 trait object ⇒ pi 的子进程路线出局 | `CLAUDE.md` |
 | `ToolResult` 只有 `{content, is_error}`，**无 `details`** | `crates/ys-core/src/tool.rs:14-17`；ADR-0021 决策 2 |
-| `BoundarySource` **每回合必须新建**（`Abort` 永久置位） | `CLAUDE.md`；`apps/coding-agent/src/app_loop.rs:122-123` |
+| `BoundarySource` **每回合必须新建**（`Abort` 永久置位） | `CLAUDE.md`；`apps/ys-agent/src/app_loop.rs:122-123` |
 | `Agent::run_turn(&mut self)` ⇒ 同实例不可被工具重入，子 agent 必须**另建** `Agent` | `crates/ys-runtime/src/agent.rs:92` |
 | 「不设计假想未来需求」 | ADR-0014 |
 | 判断链：模型决定何时做 ⇒ **Tool**，不是 Hook | `docs/extension-points.md:16-26` |
@@ -121,7 +121,7 @@
 
 | | **甲：窄能力注入**（3 subagent 中的 1 与 3 收敛到这条） | **乙：app 侧工具自带 factory** | **丙：循环内一等概念** |
 |---|---|---|---|
-| 形状 | `ys-tool` 加 `SubagentRunner` 窄 trait；经 `AgentPorts → RuntimeContext → ToolContext` 三跳注入；app 侧实现 | `apps/coding-agent` 建一个持有「造子环境」句柄的 `TaskTool`，直接注册进表；**`ys-*` 零改动** | `BasicLoop` 识别某个工具名 / ContentBlock，自己跑嵌套回合 |
+| 形状 | `ys-tool` 加 `SubagentRunner` 窄 trait；经 `AgentPorts → RuntimeContext → ToolContext` 三跳注入；app 侧实现 | `apps/ys-agent` 建一个持有「造子环境」句柄的 `TaskTool`，直接注册进表；**`ys-*` 零改动** | `BasicLoop` 识别某个工具名 / ContentBlock，自己跑嵌套回合 |
 | 新增概念数 | **1**（`SubagentRunner`，与 `Summarizer` 同形同层） | **1**（`TaskTool` 自带的状态束：子 `Agent` + `ModelResolver` + 产物目录） | **1**（但落在 `BasicLoop` 里 —— 最高爆炸半径） |
 | `ys-*` 改动 | `ys-tool` +1 trait +1 字段；`ys-component` +1 字段；`ys-runtime` +1 字段；`ys-loop` +1 行 | **0** | `ys-loop` 内改流程 |
 | 工具可否住 plugin crate | **可以**（只依赖 `ys-tool`） | 不可以（需要 `Agent`/`Config`） | 不适用 |
@@ -131,7 +131,7 @@
 | 主要风险 | 3 个 crate 各加 1 个可选字段 | **`/model` 后静默用错模型**（正确性 bug，非性能问题） | 把策略塞进 `BasicLoop`，违反判断链 |
 | 判定 | **✅ 推荐** | ❌ 否决（模型失效 + 不可测 + 与插件缝背道而驰） | ❌ 否决（违反 `docs/extension-points.md` 判断链） |
 
-> **关于乙的一个诚实说明**：乙的「零核心改动」表面上很吸引人。但它的成立依赖「工具能拿到**当前**模型」，而这是假的：`capabilities::set_model` 只换 `Wiring` 里的模型，**不重建 `Agent`**（`apps/coding-agent/src/app_loop.rs:161-163` → `capabilities::set_model`）。工具若在启动期快照模型，用户 `/model` 之后派发的子 agent 会**静默用旧模型**。要修就得在每次换模型时重建整个 `Agent` + 工具 —— 那比甲的三跳注入重得多。**「零核心改动」不是免费的，它的代价是把一个正确性问题藏起来。**
+> **关于乙的一个诚实说明**：乙的「零核心改动」表面上很吸引人。但它的成立依赖「工具能拿到**当前**模型」，而这是假的：`capabilities::set_model` 只换 `Wiring` 里的模型，**不重建 `Agent`**（`apps/ys-agent/src/app_loop.rs:161-163` → `capabilities::set_model`）。工具若在启动期快照模型，用户 `/model` 之后派发的子 agent 会**静默用旧模型**。要修就得在每次换模型时重建整个 `Agent` + 工具 —— 那比甲的三跳注入重得多。**「零核心改动」不是免费的，它的代价是把一个正确性问题藏起来。**
 
 ### 4.2 对比矩阵（Step 4）
 
@@ -303,7 +303,7 @@
 
 #### 纪律 3 —— 把变化的部分**推后**
 
-✅ **本仓已按这条组织**，而且写在注释里（`apps/coding-agent/src/prompt.rs:17-21`）：
+✅ **本仓已按这条组织**，而且写在注释里（`apps/ys-agent/src/prompt.rs:17-21`）：
 
 > *「段落在**整条提示的最末尾**（`Current working directory: …` 之后），故**空 `catalogue` 的输出是任何非空 `catalogue` 输出的逐字节前缀** —— 这是「同一台机器上先后两次启动的提示前缀稳定」的可测形式（**严格前缀不变量**）。」*
 
@@ -399,16 +399,16 @@
 | `AgentPorts.subagent` | `ys-runtime` | 穿透用（app 只能经此注入） | +1 字段 |
 | `BasicLoop` 接线 | `ys-loop` | 在**既有的单点接线处**（`basic.rs:459-474`）多挂一个 | ~1 行 |
 | `Tool::timeout()` | `ys-tool` | **默认方法**，per-tool 超时（D6 的解）。**不进 `ToolSpec` ⇒ 不改 prompt 前缀** | +5 行 |
-| `app_subagent.rs`（`AppSubagentRunner` + `ChildBoundary` + `SubagentTool`） | **`apps/coding-agent`** | 唯一真活：造子执行环境、跑、落盘、截断 | 新增 ~200 行 |
-| `toolset` / `prompt` | `apps/coding-agent` | 父表加第 10 项（**末位**）；子表 = 前 9 项启动期预建；两张手抄表加 `subagent`；`:107` 改条件式 | 改 |
+| `app_subagent.rs`（`AppSubagentRunner` + `ChildBoundary` + `SubagentTool`） | **`apps/ys-agent`** | 唯一真活：造子执行环境、跑、落盘、截断 | 新增 ~200 行 |
+| `toolset` / `prompt` | `apps/ys-agent` | 父表加第 10 项（**末位**）；子表 = 前 9 项启动期预建；两张手抄表加 `subagent`；`:107` 改条件式 | 改 |
 | `AgentEvent` / `Source` / `Envelope` / `ChannelSink` / `ys-tui-coding` / 三个消费者 | — | **零改动** | **0** |
 
-> **`SubagentTool` 先放 `apps/coding-agent/src/subagent.rs`，不建新 crate**：它的唯一消费者是自己；等 `ToolPlugin`（待办②）落地、装配缝成形之后，它天然只需依赖 `ys-tool`，届时搬迁是机械动作。**今天建 crate 是为一个不存在的消费者设计。**
+> **`SubagentTool` 先放 `apps/ys-agent/src/subagent.rs`，不建新 crate**：它的唯一消费者是自己；等 `ToolPlugin`（待办②）落地、装配缝成形之后，它天然只需依赖 `ys-tool`，届时搬迁是机械动作。**今天建 crate 是为一个不存在的消费者设计。**
 
 **依赖方向自证（不构成环）**：
 
 ```text
-ys-core ──► ys-tool（+ subagent.rs 纯 trait）──► ys-component ──► ys-runtime ──► apps/coding-agent
+ys-core ──► ys-tool（+ subagent.rs 纯 trait）──► ys-component ──► ys-runtime ──► apps/ys-agent
                                                         ▲                              │
                                                         └──── AppSubagentRunner 实现 ──┘
                                                     （注意：ys-tool 侧**没有** Model/Session/Usage）
@@ -500,7 +500,7 @@ pub trait Tool: Send + Sync {
 ```
 
 ```rust
-// apps/coding-agent/src/subagent.rs —— 只透传探针，不偷父的 Steer（方案丙的修正 ①）
+// apps/ys-agent/src/subagent.rs —— 只透传探针，不偷父的 Steer（方案丙的修正 ①）
 /// 子 agent 的边界源：`is_aborted` 透传父的，`take()` **恒 `None`**。
 ///
 /// 为什么不能直接把父的 `boundary` 传下去：`take()` 会**消费**父队列里的消息 ——
@@ -571,11 +571,11 @@ impl BoundarySource for ChildBoundary<'_> {
 | `Agent` | **每次派发现建一个**（`AppSubagentRunner` 持有一份「造子 Agent」的能力） | **这是 D17 并行的前提**：`Agent::run_turn` 取 `&mut self`，一个 `Agent` 实例无法被两个并发派发共用。原设计用 `Mutex<Agent>` 会在并行时**退化成串行**。⚠️ 但「每 child 重建 runtime」正是 CodeWhale 自认的坑 —— **本仓不适用**：`ToolRegistry::build` 只是 9 个小结构体的 `HashMap`（`crates/ys-tool/src/registry.rs:25-41`），**微秒级**；CodeWhale 的问题是克隆重 runtime + 每 child 渲染一张卡。子 system prompt 也**启动期预算一次**（`String` clone） |
 | `Limits` | 复用父的 `context_window`/`compaction`；**`max_rounds` 单独设（建议 16）**；**`fixed_prompt_tokens` 必须填子表的真值（本仓 ≈18.1k，修待办 10 后 ≈9.3k）** | `max_rounds` 是成本闸门之一。**16 的来源**：peer 默认值 Goose 25 / Gemini 30 / Cline 5 分钟超时；Anthropic 的经验是「简单任务 3–10 次工具调用」⇒ 8 偏紧、30 偏松。⚠️ 反例 Goose #11999：轮数上限**太小**会让子 agent 停滞、父误判成死循环。⚠️ `fixed_prompt_tokens` 填错（尤其填成 0 或父表的值）会让子会话**系统性晚触发压缩** —— 按 §4.3，这个数占了子 agent 可用预算的 ~18% |
 
-> 实现需给 `Config` 加一个 `build_model_for(&self, name: &str)`（现有 `build_model` 是「按 `config.model`」的单例形态，`apps/coding-agent/src/config.rs:237-238`）。
+> 实现需给 `Config` 加一个 `build_model_for(&self, name: &str)`（现有 `build_model` 是「按 `config.model`」的单例形态，`apps/ys-agent/src/config.rs:237-238`）。
 
 #### c. `Source` 怎么表达身份 —— **不表达；子事件根本不进父事件流**
 
-**这是对 context.md 的一处自我推翻，必须说明白。** context.md 的结论 2 与「后续建议」把「身份」列为**第 1 刀**，理由是「三个消费者都不读 `source` ⇒ 子 agent 的 `RunFinished` 会误关 `is_turning`、让 `--json` 提前收尾」。**那个 bug 是真的**（`crates/ys-tui-coding/src/app.rs:133-144`、`apps/coding-agent/src/main.rs:217-223`）。但它的**触发前提是「子 agent 的事件进了父事件流」** —— 而那个前提本身不成立：
+**这是对 context.md 的一处自我推翻，必须说明白。** context.md 的结论 2 与「后续建议」把「身份」列为**第 1 刀**，理由是「三个消费者都不读 `source` ⇒ 子 agent 的 `RunFinished` 会误关 `is_turning`、让 `--json` 提前收尾」。**那个 bug 是真的**（`crates/ys-tui-coding/src/app.rs:133-144`、`apps/ys-agent/src/main.rs:217-223`）。但它的**触发前提是「子 agent 的事件进了父事件流」** —— 而那个前提本身不成立：
 
 - 需求 ② 明说「**具体内容不用展示**」。⇒ 子事件没有要展示的东西。
 - **「不发射」是比「发射后过滤」更强的保证**：今天三个消费者都不读 `source`，若把子 `ModelTextDelta` 灌进同一 channel，`-p` 的 stdout 会**直接吐出子 agent 正文** —— 那是正确性 bug，不是成本问题。
@@ -595,7 +595,7 @@ impl BoundarySource for ChildBoundary<'_> {
 三道闸叠加（缺一不可）：
 
 1. **回传封顶**：摘要 ≤ 8 KB（~2k tok），**在代码里硬截断**，不依赖模型自觉。
-2. **落盘 + 指针**：完整子转录写 `~/.yushan/subagents/`，回传尾部附绝对路径；父按需 `read offset=` / `grep`（**照 `webfetch` 的 ADR-0016 惯用法**，snippet 已写在 `apps/coding-agent/src/prompt.rs:133-135`）。
+2. **落盘 + 指针**：完整子转录写 `~/.yushan/subagents/`，回传尾部附绝对路径；父按需 `read offset=` / `grep`（**照 `webfetch` 的 ADR-0016 惯用法**，snippet 已写在 `apps/ys-agent/src/prompt.rs:133-135`）。
    - **保留策略（✅ 裁决）**：照 `fetched` 的先例 —— **启动期 sweep 超过 7 天的文件**（只清 Primary 档，`Override` 档只写不删）。理由是它是**派生物**（源子会话已终止），且**悬空指针是优雅降级**（`read` 失败，模型自会 adapt），不是正确性 bug。
    - ⚠️ **不照 `sessions` 的「永不清理」** —— 那是**既存缺口**（`sessions/` 确实无界），不是本需求该复制到新目录的先例。**本轮不顺手改它**（独立的一刀）。
    - **测试覆盖口**：`YUSHAN_SUBAGENTS_DIR`（照 `YUSHAN_SESSIONS_DIR` / `YUSHAN_FETCHED_DIR` 的惯例）—— 否则测试会写进用户真实的 `~/.yushan/subagents/`，本仓对此有明文警惕。
@@ -605,7 +605,7 @@ impl BoundarySource for ChildBoundary<'_> {
 
 **为什么不直接照 Claude Code（只回最终消息）**：那会**永久丢掉细节**。加一个指针的成本是一行字符串，换来的是「父可以按需取回全部」。这正是 #23463 官方建议的形态。
 
-**为什么落盘在 `~/.yushan/` 而不是工作区**：会话与抓取内容都已在 `~/.yushan/`（`sessions/`、`fetched/`）。写进用户仓库会污染其 git 工作区 —— 本仓对此有明文警惕（见 `apps/coding-agent/src/main.rs:437-439` 关于「会话文件落进用户 git 工作区比看得见的污染更危险」）。
+**为什么落盘在 `~/.yushan/` 而不是工作区**：会话与抓取内容都已在 `~/.yushan/`（`sessions/`、`fetched/`）。写进用户仓库会污染其 git 工作区 —— 本仓对此有明文警惕（见 `apps/ys-agent/src/main.rs:437-439` 关于「会话文件落进用户 git 工作区比看得见的污染更危险」）。
 
 **「产物」的尾巴由 runner 保证（✅ 裁决）**：提示词要求子 agent 按 `## Files` 节汇报；**runner 在结果尾部保证一段固定形状的产物节**，子 agent 不报就写 `(none)`。
 ⇒ 把「这一段在不在」从**子 agent 的自觉**变成 **runner 的保证**：父能可靠区分「没产物」与「忘了报」。**它只保证格式，不保证内容完整** —— 不包装成「内容保证」。
@@ -813,7 +813,7 @@ context.md 原本把「身份」列为第 1 刀。**按 §5.6 决策 c，这一�
 1. `ys-tool`：`subagent.rs`（`SubagentRunner` / `SubagentOutcome`）+ `ToolContext.subagent` + `Tool::timeout()` + **`Tool::is_concurrency_safe()`**（均默认零行为）。
 2. `ys-component` / `ys-runtime`：`RuntimeContext.subagent` / `AgentPorts.subagent` / `RunLimits.max_parallel_tools`。
 3. `ys-loop`：既有单点接线处多挂一个；Step 9 超时改用 `tool.timeout()`；**Step 9 加条件并行路径**（§5.7 —— 本轮唯一动 `BasicLoop` 的地方，混批/非安全工具一律退回原串行路径）。
-4. `apps/coding-agent/src/subagent.rs`：`AppSubagentRunner`（**每次派发建全新子 `Agent`**）+ `ChildBoundary` + `SubagentTool` + 增量落盘。
+4. `apps/ys-agent/src/subagent.rs`：`AppSubagentRunner`（**每次派发建全新子 `Agent`**）+ `ChildBoundary` + `SubagentTool` + 增量落盘。
 5. `toolset.rs`：`EXPECTED_ORDER` 加第 10 项（**末位**）；启动期建 child registry；三处 `assert_eq!(len, 9)` 改 10。
 6. `prompt.rs`：两张手抄表加 `subagent`（含 **D12 的规模规则 + §5.7 的并发槽位数 + 写目标不相交护栏**）；`:107` 改条件式派生；`:627` 与 `e2e_skills.rs:90` 同步。
 7. `Config::build_model_for(name)`（`model` 参数的数据通路）。
@@ -926,7 +926,7 @@ context.md 原本把「身份」列为第 1 刀。**按 §5.6 决策 c，这一�
 - 直接交汇（P0 与待办②）：[`../hooks-and-plugins/design.md`](../hooks-and-plugins/design.md) §4.2（实测基线）、§6 P0（指纹测试写法）；[`../hooks-and-plugins/notes.md`](../hooks-and-plugins/notes.md) ⑤ 待办 ①②
 - 判据：[`../../extension-points.md`](../../extension-points.md)、[ADR-0014](../../adr/0014-follow-up-without-hook-system.md)
 - 形状先例：`crates/ys-tool/src/summarizer.rs`（窄能力）、`crates/ys-tool/src/approval.rs`（同形）
-- 落盘惯用法：[ADR-0016](../../adr/0016-web-tools-design.md)（`webfetch` 落盘 + 指针）、`apps/coding-agent/src/prompt.rs:133-135`
+- 落盘惯用法：[ADR-0016](../../adr/0016-web-tools-design.md)（`webfetch` 落盘 + 指针）、`apps/ys-agent/src/prompt.rs:133-135`
 - 产物清单格式先例：`crates/ys-component/src/compact.rs:87,109,154`（`## Files` 节）
 - 失败双通道：[ADR-0001](../../adr/0001-tool-failure-dual-channel.md)
 - **本地参照实现（未入版本库）**：`tmp/deepseek-harness/packages/subagent/`（**最有价值**）、`tmp/pi`、`tmp/Codewhale`

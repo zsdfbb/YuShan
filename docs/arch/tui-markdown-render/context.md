@@ -25,7 +25,7 @@
 ### 模块边界
 
 - **唯一 TUI crate**：`crates/ys-tui-coding/`（不存在独立的 `ys-tui`）。
-- **依赖方向（编译器强制）**：`ys-protocol → ys-tui-coding → apps/coding-agent`。
+- **依赖方向（编译器强制）**：`ys-protocol → ys-tui-coding → apps/ys-agent`。
   `ys-tui-coding` **不依赖 `ys-runtime`**（不认识 `Agent`）——由 crate 边界强制（`CLAUDE.md:33`）。
 - 对外只经 `ys-protocol` 的 `Request` / `Boundary` / `Outbound<V>` 与 app 线程通话。
 - **UI 线程是普通同步 `fn`，无 runtime 上下文**（用 `blocking_send`，async 上下文会 panic）。
@@ -57,7 +57,7 @@ TranscriptLine::Assistant(s) => {
 
 ```
 ModelTextDelta{text}  (ys-event/src/event.rs:11-13)
-  └─ app 侧包成 Outbound::Event(Envelope)      apps/coding-agent/src/app_loop.rs
+  └─ app 侧包成 Outbound::Event(Envelope)      apps/ys-agent/src/app_loop.rs
        └─ mpsc → UI 线程 rx_out
             └─ run.rs event_loop 排空: app.apply_outbound(out)   run.rs:161
                  └─ App::apply_event → append_stream(Assistant)   app.rs:147,293

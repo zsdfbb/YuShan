@@ -79,7 +79,7 @@
 ### 形态
 保持 blocking 的 `dispatch_input` 调用链，但 turn 期间由一个**自渲染的内层三路 select** 驱动：`agent.run_turn` future + crossterm 事件 + "Working" 动画节拍。取消统一走事件路径，内层 `tokio::signal::ctrl_c` 删除；渲染在状态变化时发生（事件/入场/turn 完成），不加全局定时器。退出时打印完整对话文档。
 
-### 改动清单（全部在 `apps/coding-agent/src/ui/`，不碰 agent-loop/agent-model）
+### 改动清单（全部在 `apps/ys-agent/src/ui/`，不碰 agent-loop/agent-model）
 
 **① `mod.rs` event_loop（:121-146）—— 外层纯事件驱动，删死代码**
 ```rust

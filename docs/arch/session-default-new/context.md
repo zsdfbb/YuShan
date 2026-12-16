@@ -12,9 +12,9 @@
 | 层 | 位置 | 职责 |
 |---|---|---|
 | 会话存储 | `crates/ys-session/` | `Session` trait（`messages` / `append` / `clear` / `replace_all`）；`MemorySession`、`JsonlSession` |
-| 接线器 | `apps/coding-agent/src/wiring.rs` | `Wiring::persistent`（持久，落盘 + 启动恢复）/ `ephemeral`（一次性）/ `new_session`（`/new`） |
-| 入口 | `apps/coding-agent/src/main.rs` | `parse_args`（flag 解析）、`sessions_dir`（落盘目录四档降级）、`run_interactive` / `run_single_turn` |
-| 命令 | `crates/ys-tui-coding/src/commands.rs` | 12 条 `CommandSpec`（UI 侧表）；实现在 `apps/coding-agent/src/capabilities.rs` |
+| 接线器 | `apps/ys-agent/src/wiring.rs` | `Wiring::persistent`（持久，落盘 + 启动恢复）/ `ephemeral`（一次性）/ `new_session`（`/new`） |
+| 入口 | `apps/ys-agent/src/main.rs` | `parse_args`（flag 解析）、`sessions_dir`（落盘目录四档降级）、`run_interactive` / `run_single_turn` |
+| 命令 | `crates/ys-tui-coding/src/commands.rs` | 12 条 `CommandSpec`（UI 侧表）；实现在 `apps/ys-agent/src/capabilities.rs` |
 | 快照 | `crates/ys-tui-coding/src/view.rs` | `CodingView.session_path`，状态行显示当前会话文件 |
 
 ### 核心抽象

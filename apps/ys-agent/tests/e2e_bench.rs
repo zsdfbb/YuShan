@@ -39,7 +39,7 @@ const PROMPTS: &[(&str, &str, bool)] = &[
     ),
     (
         "daily/4",
-        "找出 apps/coding-agent/src 下所有模块文件，按职责各一句话归类。",
+        "找出 apps/ys-agent/src 下所有模块文件，按职责各一句话归类。",
         false,
     ),
     (
@@ -800,7 +800,7 @@ fn summary_row(row: &Summary, protocol: Protocol) -> String {
 fn bench_report() {
     // 与改写进程级 env 的用例串行：否则子进程可能读到被临时清掉的 key。
     let _env_guard = env_lock();
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_ys-coding-agent"));
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_ys-agent"));
     // 工作区固定为仓库根：跨运行可比的前提是「同一个工作区、只读任务」。
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")

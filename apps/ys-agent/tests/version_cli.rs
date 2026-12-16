@@ -16,7 +16,7 @@ enum DebugEnv {
 }
 
 /// `--version` 输出的固定前缀：`<bin> <version>`，版本来自 `CARGO_PKG_VERSION`。
-const VERSION_PREFIX: &str = "ys-coding-agent ";
+const VERSION_PREFIX: &str = "ys-agent ";
 
 /// 进程内唯一临时目录：原子序号 + `process::id()`（`SystemTime::as_nanos()` 在 macOS 只到微秒级，并行会撞名互删）。
 fn unique_dir(tag: &str) -> PathBuf {
@@ -68,7 +68,7 @@ impl Drop for Roots {
 
 /// 已套好隔离的被测二进制命令（per-child env，不碰父进程）。
 fn isolated_command_with_debug(roots: &Roots, debug_env: DebugEnv) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     cmd.current_dir(&roots.workspace)
         .env("HOME", &roots.home)
         .env_remove("USERPROFILE")
@@ -117,9 +117,9 @@ fn run_guarded_cmd(mut cmd: Command, argv: &[&str]) -> Output {
         let _ = tx.send(cmd.output());
     });
     match rx.recv_timeout(CHILD_TIMEOUT) {
-        Ok(out) => out.expect("spawn ys-coding-agent"),
+        Ok(out) => out.expect("spawn ys-agent"),
         Err(_) => panic!(
-            "ys-coding-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
+            "ys-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
              （必须表现为失败，而非测试挂死）"
         ),
     }

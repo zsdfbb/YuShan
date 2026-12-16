@@ -290,7 +290,7 @@ fn event_payloads(stdout: &str, name: &str) -> Vec<Value> {
 
 /// 以 env-var 配置（→ custom provider）启动二进制跑 `--json <task>`；env 全部经 `Command::env()` 注入子进程。
 fn run_json(api_base: &str, task: &str, home: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"))
+    Command::new(env!("CARGO_BIN_EXE_ys-agent"))
         .args(["--json", task])
         .env_remove("YUSHAN_LOG_DIR")
         .env("YUSHAN_DEBUG", "0")
@@ -309,7 +309,7 @@ fn run_json(api_base: &str, task: &str, home: &Path) -> Output {
         .env_remove("https_proxy")
         .env_remove("all_proxy")
         .output()
-        .expect("spawn ys-coding-agent")
+        .expect("spawn ys-agent")
 }
 
 // 测试

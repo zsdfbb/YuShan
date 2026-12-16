@@ -57,7 +57,7 @@ flowchart TB
 
     subgraph L4["L4 · 产品层"]
         TUI["ys-tui-coding<br/>CodingView / 三 pane / 输入 / 补全<br/>（不依赖 ys-runtime）"]
-        CA["coding-agent<br/>app_loop / capabilities / wiring / channel"]
+        CA["ys-agent<br/>app_loop / capabilities / wiring / channel"]
     end
 
     CORE --> EVENT
@@ -174,7 +174,7 @@ app 侧多跑一个转发循环把它转成 `Outbound::Event`，换来事件与 
 
 ```mermaid
 flowchart TB
-    subgraph WIRING["接线器（apps/coding-agent · Wiring）"]
+    subgraph WIRING["接线器（apps/ys-agent · Wiring）"]
         W_MODEL["model: Option&lt;Box&lt;dyn Model&gt;&gt;"]
         W_SESS["session: Box&lt;dyn Session&gt;"]
         W_EVENTS["events: Box&lt;dyn EventSink&gt;"]
@@ -217,7 +217,7 @@ pub async fn run_turn(&mut self, input: AgentInput, ports: AgentPorts<'_>) -> Re
 命令只改接线器，agent 全程不知情（ADR-0010）。
 
 > **附注（2026-09-14）**：`Agent::run(inbox)` 与 `RunSummary` **已删除**。**actor 循环**（多回合 /
-> followUp 的驱动）**上移到 `apps/coding-agent/src/app_loop.rs`**（ADR-0010 附注、ADR-0013）。
+> followUp 的驱动）**上移到 `apps/ys-agent/src/app_loop.rs`**（ADR-0010 附注、ADR-0013）。
 > `Agent` 的公开面收窄为 `run_turn` + 只读查询（`tool_names` / `context_window`）——
 > 「只持执行能力、不持会话」的结论**一字未改**，只是承载者换了。
 > `-p` / `--json` 不再经 `Agent::run`：直接 `run_turn` + `begin_turn(1)`，一次运行恒为 turn 1。
@@ -751,14 +751,14 @@ TUI 展示的是**现在几点**（状态行尾段 `HH:MM`，本地时区）与*
 `input_tokens` 是 provider 回报的 prompt **总量（含缓存命中）**（ADR-0061 D1），
 拿它当分母会算出错误的百分比。
 
-**日志文件**（`apps/coding-agent/src/logging.rs`）：手写极简 logger —— 追加写、行首 `[unix秒]` 前缀、
+**日志文件**（`apps/ys-agent/src/logging.rs`）：手写极简 logger —— 追加写、行首 `[unix秒]` 前缀、
 **best-effort**（目录创建 / 打开 / 写入的任何 IO 错误一律静默忽略，返回值 `()`，不 panic、不传播）。
 **不引新依赖**。`app_loop` 也用它记录「回合失败」与「app 循环异常退出」（不打扰用户）。
 
 > **只有 2 处（`provider.rs` / `state.rs`）严格需要日志文件** —— 其余靠「启动期 stderr / 命令期
 > `Output`」就够。日志文件的价值是**通用兜底**：TUI 应用没有「历史输出」可看。
 
-**debug 结构化记录**（`apps/coding-agent/src/debug_log.rs`）：与 `yushan.log` 同目录、独立文件，
+**debug 结构化记录**（`apps/ys-agent/src/debug_log.rs`）：与 `yushan.log` 同目录、独立文件，
 一行一条 JSON（`schema: yushan.debug/1`）。`YUSHAN_DEBUG` 未设置或为空串时默认开启；
 非空值中 `1/true/yes/on` 开启、其余关闭，且优先于命令行 `--debug`（`--debug` 仅为兼容保留）。
 契约：
@@ -847,7 +847,7 @@ app 先发 `Outbound::RequestStarted`，TUI 据此点亮在飞位（`command_in_
 `resolve_prompt(PromptKind, &dyn Prompter, &CodingView)` 里，单测注入 `FakePrompter`；TUI 实现
 `TuiPrompter` 把同一套问答画成嵌套事件循环的模态浮层。任一问答步骤取消 → **不产生任何 `Request`**。
 
-**app 侧能力**（`apps/coding-agent/src/capabilities.rs`）：`login` / `logout` / `set_model` /
+**app 侧能力**（`apps/ys-agent/src/capabilities.rs`）：`login` / `logout` / `set_model` /
 `set_effort` / `new_session` / `compact` / `export` 每个返回 `Vec<String>`（每项一行），由 `app_loop` 包成
 `Outbound::Output`；`clear_session` 返回 `(Vec<String>, bool)` —— 那个 `bool` 就是「要不要清屏」，
 为真时 `app_loop` 先发 `Outbound::SessionCleared`、再发那些行；`list_sessions` 返回 `Vec<SessionSummary>`（走 `Outbound::SessionList`）；
@@ -893,13 +893,13 @@ flowchart TB
     subgraph INTEG["集成测试（tests/ 目录）"]
         I1["ys-runtime/tests/run_turn_boundary.rs<br/>run_turn + BoundarySource 轮边界语义"]
         I2["ys-runtime/tests/v0_integration.rs<br/>跨 crate 闭环"]
-        I3["coding-agent/tests/integration.rs<br/>工具层"]
-        I4["coding-agent/tests/stream_usage_fallback.rs<br/>流式 usage 门控与 400 回退"]
-        I5["coding-agent/tests/session_cli.rs<br/>子进程：会话装配 / --resume / 模型恢复优先级"]
+        I3["ys-agent/tests/integration.rs<br/>工具层"]
+        I4["ys-agent/tests/stream_usage_fallback.rs<br/>流式 usage 门控与 400 回退"]
+        I5["ys-agent/tests/session_cli.rs<br/>子进程：会话装配 / --resume / 模型恢复优先级"]
     end
 
-    APP["apps/coding-agent/src/app_loop.rs 内联<br/>app 循环：Prompt→事件、残留 Abort 丢弃（变异测试）"]
-    E2E["coding-agent/tests/e2e_tools.rs<br/>真实 API（#[ignore]）"]
+    APP["apps/ys-agent/src/app_loop.rs 内联<br/>app 循环：Prompt→事件、残留 Abort 丢弃（变异测试）"]
+    E2E["ys-agent/tests/e2e_tools.rs<br/>真实 API（#[ignore]）"]
 
     UNIT --> INTEG --> E2E
     APP --> E2E

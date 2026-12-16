@@ -24,7 +24,7 @@
 
 > ⚠️ **本表 2026-11-28 前的版本把 G3/G4 归因为「缺跨回合推进」，那是错的** ——
 > 该能力已于 2026-11-06 落地（`docs/arch/cross-turn-advance/design.md` 头部自标「✅ 已实现」；
-> 代码：`crates/ys-protocol/src/goal.rs:16` `FollowUp` + `apps/coding-agent/src/turn_advance.rs:58` `advance`），
+> 代码：`crates/ys-protocol/src/goal.rs:16` `FollowUp` + `apps/ys-agent/src/turn_advance.rs:58` `advance`），
 > 只是当时未回写到本台账。**不要再据旧版重做这一项**。
 
 ---
@@ -102,7 +102,7 @@ MCP 买的是「一次接 N 个」，而当前已接的外部服务是 **1 个**
 照欠账 A 的同一判据：**第三遍再说**。
 
 若将来重启，前置决策仍是：**外部工具表是否进子表前缀锚**
-（`apps/coding-agent/src/toolset.rs:822` 的字节前缀契约）。
+（`apps/ys-agent/src/toolset.rs:822` 的字节前缀契约）。
 - 不进：改动小，但子 agent 拿不到外部工具。
 - 进：要保持「基础段在前、追加段在后」的相对顺序不变。
 
@@ -116,8 +116,8 @@ MCP 买的是「一次接 N 个」，而当前已接的外部服务是 **1 个**
 | 原步骤 | 实际落地形态 | 证据 |
 |---|---|---|
 | **页面截图**（旧「第 2 步」） | 装成 `~/.yushan/skills/html-screenshot`（`scripts/shot.py`）；**未建 `apps/yushan-shot/`**，符合「不进核心」决议。剩余只有「屏幕捕获」，归 `TODO.md` §C（两条需求不可合并） | `~/.yushan/skills/html-screenshot/SKILL.md:100`「截完用 `view_image` 看。**这是本 skill 的落点**」 |
-| **跨回合推进**（旧「第 4 步」/ 欠账 B） | 不走 `Boundary` 新格 —— `advance` 在**回合结束的那一刻**问「要不要再来一轮」，要就顺序调下一个回合 | `docs/arch/cross-turn-advance/design.md:4`（自标「✅ 已实现」）；`crates/ys-protocol/src/goal.rs:16`（`FollowUp`）、`apps/coding-agent/src/goal.rs:49`（`decide`）、`apps/coding-agent/src/turn_advance.rs:58`（`advance`） |
-| **长任务状态：todo + follow-up**（旧「第 5 步」） | `ToolPlugin` 装配缝 + todo store + 注入判据均已落 | `crates/ys-tool/src/plugin.rs:27`、`adapters/tools-todo/src/store.rs:264`、`apps/coding-agent/src/todo_inject.rs:29`；as-built 见 `docs/design-final/todo.md` |
+| **跨回合推进**（旧「第 4 步」/ 欠账 B） | 不走 `Boundary` 新格 —— `advance` 在**回合结束的那一刻**问「要不要再来一轮」，要就顺序调下一个回合 | `docs/arch/cross-turn-advance/design.md:4`（自标「✅ 已实现」）；`crates/ys-protocol/src/goal.rs:16`（`FollowUp`）、`apps/ys-agent/src/goal.rs:49`（`decide`）、`apps/ys-agent/src/turn_advance.rs:58`（`advance`） |
+| **长任务状态：todo + follow-up**（旧「第 5 步」） | `ToolPlugin` 装配缝 + todo store + 注入判据均已落 | `crates/ys-tool/src/plugin.rs:27`、`adapters/tools-todo/src/store.rs:264`、`apps/ys-agent/src/todo_inject.rs:29`；as-built 见 `docs/design-final/todo.md` |
 
 **两条遗留断言的最新状态**（已核销，但字面仍真，防止被当成缺口重查）：
 
@@ -132,13 +132,13 @@ MCP 买的是「一次接 N 个」，而当前已接的外部服务是 **1 个**
   are experimental`）；`const &[&str]` 的元素位**可以**。⇒ 工具表要改 `push` 序列。
 - **粒度只到"整块能力"**（`web`、`ocr-vision`），不做每工具一个 feature —— 否则 `EXPECTED_ORDER_FOR_TESTS`
   会拆成 2^n 种形态，而它是"顺序即语义"的唯一真值，被 15 处引用
-  （`apps/coding-agent/src/toolset.rs:221` 定义；`assembly.rs:425` 与 `toolset.rs:822` 两处断言都依赖它）。
+  （`apps/ys-agent/src/toolset.rs:221` 定义；`assembly.rs:425` 与 `toolset.rs:822` 两处断言都依赖它）。
 - **硬规则**：cfg 只允许在**段尾追加**，不允许插队 —— 否则子表字节前缀契约断裂。
-- **成本在测试不在代码**：`apps/coding-agent/src/toolset.rs:819`（`specs.len(), 11`）、
+- **成本在测试不在代码**：`apps/ys-agent/src/toolset.rs:819`（`specs.len(), 11`）、
   `:838`（`parent_specs.len(), 15`）把**基础表元数 / 父表元数**写成了字面量，
   要改成由 `expected_order_for_tests()` 推；`./scripts/par-test.sh` 只跑默认组合
   ⇒ 非默认组合会静默腐烂，除非 CI 加 `--no-default-features` 矩阵。
-- **不变量不能动**：`apps/coding-agent/src/toolset.rs:822` 与 `apps/coding-agent/src/assembly.rs:425` 两处
+- **不变量不能动**：`apps/ys-agent/src/toolset.rs:822` 与 `apps/ys-agent/src/assembly.rs:425` 两处
   都断言「父表 JSON 是子表 JSON 的字节前缀」（后者在生产侧），
   cfg 唯一允许的形态是**段尾追加**，插队即破。反过来说：只要守住这条，
   feature 开关就**不需要**改这条断言。

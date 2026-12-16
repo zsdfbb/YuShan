@@ -28,7 +28,7 @@
 **三条硬规则**（`lib.rs` 模块头）：真值在磁盘、镜像可重建；坏行丢弃不影响其余行；
 本 crate 绝不 `print`（去处由接线器决定）。
 
-### 1.2 `apps/coding-agent/src/memory_inject.rs`（701 行 / 19 测试）
+### 1.2 `apps/ys-agent/src/memory_inject.rs`（701 行 / 19 测试）
 
 纯函数判据，无 IO。对外两个口：
 
@@ -143,7 +143,7 @@ token 成本，且**写歪的记忆跨会话静默放大**。这类不可逆风�
 |---|---|
 | `ys-tools-memory` | 71 |
 | `memory_inject` | 19 |
-| `ys-coding-agent` 全体 | 704 |
+| `ys-agent` 全体 | 704 |
 | `par-test.sh` | 44 个二进制全过 |
 
 关键变异（均已实测变红后再改回）：

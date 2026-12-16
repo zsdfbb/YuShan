@@ -176,7 +176,7 @@ fn isolate_home(tag: &str) -> std::path::PathBuf {
 fn run_json(api_base: &str, home: &Path) -> (Output, std::path::PathBuf) {
     let log_dir = home.join("logs");
     std::fs::create_dir_all(&log_dir).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"))
+    let out = Command::new(env!("CARGO_BIN_EXE_ys-agent"))
         .args(["--json", "hi"])
         .env_remove("YUSHAN_LOG_DIR")
         .env("YUSHAN_DEBUG", "1")
@@ -219,7 +219,7 @@ fn run_json_as_strata(api_base: &str, home: &Path) -> (Output, std::path::PathBu
     )
     .unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"))
+    let out = Command::new(env!("CARGO_BIN_EXE_ys-agent"))
         .args(["--json", "hi"])
         .env_remove("YUSHAN_LOG_DIR")
         .env("YUSHAN_DEBUG", "1")

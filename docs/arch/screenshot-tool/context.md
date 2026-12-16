@@ -46,7 +46,7 @@ CDP 类（`chromiumoxide` / `headless_chrome`）**仍需同一份浏览器二进
 纯 Rust 渲染器（`blitz` beta、`hyper-render` v0.2.2 仅 813 下载）**不执行 JavaScript**，
 对 JS 渲染页面会截出空图。
 
-⇒ 这是 **skill + 脚本**形态，不进 `adapters/tools-basic`（不破 `apps/coding-agent/src/toolset.rs:648-661`
+⇒ 这是 **skill + 脚本**形态，不进 `adapters/tools-basic`（不破 `apps/ys-agent/src/toolset.rs:648-661`
 的前缀指纹锚，符合 `goals.md:94` 的边界）。
 
 ---
@@ -179,4 +179,4 @@ pub fn capture_image(&self) -> XCapResult<RgbaImage> { ... }
 3. **屏幕捕获要不要限定平台**？无头环境（SSH / 容器 / CI / Termux）应**明确报错**而非降级；
    是否在文档层面写死「仅桌面环境可用」。
 4. **是否与页面截图合成一个 skill**（两个子命令）还是拆两个 —— 影响 `description` 的可写法
-   （`apps/coding-agent/src/skills.rs:22`：命令名 = 目录名）。
+   （`apps/ys-agent/src/skills.rs:22`：命令名 = 目录名）。

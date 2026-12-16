@@ -113,7 +113,7 @@ ToolSpec::new("write", "Create or overwrite files. Automatically creates parent 
 ## 6. 另两个已在库、但本记录**未采用**的通道
 
 **① 测试（源码扫描）** —— 守规则的**机械那半**（「不写什么」的词表），**零常驻成本**。
-- 本仓有强先例：`apps/coding-agent/src/toolset.rs:382` 的 `include_str!("toolset.rs")`、
+- 本仓有强先例：`apps/ys-agent/src/toolset.rs:382` 的 `include_str!("toolset.rs")`、
   `adapters/tools-web/tests/contracts.rs` 扫 5 个源文件。
 - ⚠️ **两处软肋**：词表是启发式的（实测有**假阳性**「从一开始就是 true」被误判成叙事，
   与**假阴性**「裸 `pi`」两字母不敢列）；`include_str!` 到不了全仓（先例是显式列文件），

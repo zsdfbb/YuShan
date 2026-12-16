@@ -390,7 +390,7 @@ if !text_content.is_empty() || !tool_calls.is_empty() {
 ## 7. 会话格式与兼容
 
 - **旧变体字节不变**：`Image` 是新增外部标签 `{"Image":{"path":…}}`。
-  既有 golden 基线（`apps/coding-agent/tests/golden/json_no_debug_baseline.jsonl:1`）不受影响。
+  既有 golden 基线（`apps/ys-agent/tests/golden/json_no_debug_baseline.jsonl:1`）不受影响。
 - **老版本读新会话**：`jsonl.rs:170` 的 `from_str::<Message>` 失败 ⇒ 落到 `SessionMeta`
   分支 ⇒ 再失败则 `skipped_lines += 1` 跳过（`:179`）⇒ 该条消息消失。
   缓解：写入首个 `Image` 块时把 `SessionMeta.v` 升为 **2**（`meta.rs:36` 已有该字段，
@@ -421,9 +421,9 @@ if !text_content.is_empty() || !tool_calls.is_empty() {
 | `crates/ys-loop/src/compact.rs` | 确认 `merge_summary_into`（`:301`）/ `contains_tool_result` 语义 | — |
 | `crates/ys-tui-coding/src/transcript.rs:157`（`match`）+ `:163`（通配臂） | 渲染 `[image: path]` | ⚠️ 治 B 档 |
 | `crates/ys-tui-coding/src/app.rs:905` | `message_text` 加 Image 分支 | ⚠️ 治 B 档 |
-| `apps/coding-agent/src/subagent.rs:1824` | `[unknown content block]` → 明确渲染 | ⚠️ 治 B 档 |
-| `apps/coding-agent/src/main.rs:673` `message_bytes` | Image 计入（路径长度即可） | — |
-| `apps/coding-agent/src/app_loop.rs:1821` | ⚠️ `expand_skill_invocation` **重建 Message 会丢 Image 块** —— 必须保留非 Text 块 | **A 档，静默丢数据** |
+| `apps/ys-agent/src/subagent.rs:1824` | `[unknown content block]` → 明确渲染 | ⚠️ 治 B 档 |
+| `apps/ys-agent/src/main.rs:673` `message_bytes` | Image 计入（路径长度即可） | — |
+| `apps/ys-agent/src/app_loop.rs:1821` | ⚠️ `expand_skill_invocation` **重建 Message 会丢 Image 块** —— 必须保留非 Text 块 | **A 档，静默丢数据** |
 | `crates/ys-session/src/meta.rs:36` | v→2（首个 Image 块出现时） | — |
 
 > **为何本表必须完整**：`ContentBlock` 是 `#[non_exhaustive]`，加变体**不会**产生编译错误

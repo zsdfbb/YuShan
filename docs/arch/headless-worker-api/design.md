@@ -160,7 +160,7 @@ tokio::select! {
 
 ### 5.2 信号接线
 
-`apps/coding-agent/Cargo.toml:29` 的 tokio features 加 `signal`。
+`apps/ys-agent/Cargo.toml:29` 的 tokio features 加 `signal`。
 
 - **`signal()` 建在 `loop` 之前，循环内 reborrow**（`run_print_mode:2413` /
   `run_json_mode:2572`）。不能在每回合新建：`SingleTurnInputs` 是每回合建的
@@ -208,11 +208,11 @@ StopReason::Cancelled | StopReason::NoOutput => 75,
 
 | # | 文件 | 改动 | 风险 |
 |---|---|---|---|
-| 1 | `apps/coding-agent/Cargo.toml:29` | tokio 加 `signal` | 低 |
-| 2 | `apps/coding-agent/src/main.rs` | ①首行 session 记录 ②`single_turn_exit_code` 三档 ③`select!` 加信号分支 ④`SingleTurnInputs` 加字段 ⑤两个 `run_*_mode` 各建一次 `signal()` | 中 |
-| 3 | `apps/coding-agent/README.md:267-283` | 退出码表 + `--json` 首行说明 | 无（文档） |
+| 1 | `apps/ys-agent/Cargo.toml:29` | tokio 加 `signal` | 低 |
+| 2 | `apps/ys-agent/src/main.rs` | ①首行 session 记录 ②`single_turn_exit_code` 三档 ③`select!` 加信号分支 ④`SingleTurnInputs` 加字段 ⑤两个 `run_*_mode` 各建一次 `signal()` | 中 |
+| 3 | `apps/ys-agent/README.md:267-283` | 退出码表 + `--json` 首行说明 | 无（文档） |
 | 4 | `docs/design-final/turn-output-and-feedback.md:48` | 同步退出码；顺手修正函数名（该行写 `exit_with_code`，实际是 `exit_with_run_end`） | 无（文档） |
-| 5 | `apps/coding-agent/tests/debug_log.rs:567-584` | `without_round_usage` 兼丢「无 `event` 字段」的行（**不改 golden**，见 §7） | 低 |
+| 5 | `apps/ys-agent/tests/debug_log.rs:567-584` | `without_round_usage` 兼丢「无 `event` 字段」的行（**不改 golden**，见 §7） | 低 |
 
 **不碰**：`crates/` 下任何 crate、`AgentEvent`、`Envelope`、工具表、系统提示词。
 ⇒ `toolset.rs:813` 的字节锚不受影响。

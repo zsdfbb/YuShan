@@ -25,8 +25,8 @@ ADR-0024 已经设计了长程 todo 闭环（清单落盘、回合边界注入�
 
 本 ADR 补上那一层**验收**，并同时满足 ADR-0041 的两条硬要求。
 
-一期的跨回合追问（`apps/coding-agent/src/post_turn.rs`）与二期的定时 tick
-（`apps/coding-agent/src/app_loop.rs` 的 `should_tick`）都只回答「**该不该醒**」。
+一期的跨回合追问（`apps/ys-agent/src/post_turn.rs`）与二期的定时 tick
+（`apps/ys-agent/src/app_loop.rs` 的 `should_tick`）都只回答「**该不该醒**」。
 ADR-0024 回答了「**还剩什么**」。两者都不回答「**声称做完的那条，真做完了吗**」。
 
 ## 决策
@@ -157,7 +157,7 @@ CodeWhale 靠模型**自填** `verification { status, check, summary }` 回执�
 2. **关闭思考** —— 思考计入 `max_tokens`，能把预算吃光导致正文为 0 词。
    判官 `max_tokens = 128` 比摘要的 1024 更紧 ⇒ 关闭思考是**必需**而非可选。
 
-判官**不扩 `ys-event`、不加 `AgentEvent` 变体**：目标属 coding-agent，
+判官**不扩 `ys-event`、不加 `AgentEvent` 变体**：目标属 ys-agent，
 进核心词汇会让所有消费者都得认识目标概念。
 
 ### D8：判官自由文本永不回灌进 session
@@ -204,7 +204,7 @@ CodeWhale 靠模型**自填** `verification { status, check, summary }` 回执�
 | token 预算 | **不设** | — | — |
 
 **轮数只做软提醒，不做硬顶。** 依据 ADR-0027 决策 6（「真正的兜底是这条**小时级**阀门，不是轮数」）
-与仓库既有形态：`Config::max_rounds` 的 app 默认是 `u32::MAX`（`apps/coding-agent/src/config.rs:434`）、
+与仓库既有形态：`Config::max_rounds` 的 app 默认是 `u32::MAX`（`apps/ys-agent/src/config.rs:434`）、
 `Config::max_turn_duration` 默认 48 h（`config.rs:441`）、回合内轮数软提醒默认 60 轮且触发后翻倍
 （`crates/ys-component/src/limits.rs:34`）。不引入比仓库现状更紧的硬顶。
 
@@ -268,7 +268,7 @@ ADR-0041 的硬要求。本期实现的落点：
 
 同一时刻只有一个活动目标，无多态需求 ⇒ 不建 trait（trait 会退化成投机泛化）。
 判据类型（`GoalSpec` / `Verdict` / `ItemVerdict`）放 `crates/ys-protocol`（纯数据、无 tokio），
-判官实现放 app 层（`apps/coding-agent/src/goal.rs` + `goal_judge.rs`）。
+判官实现放 app 层（`apps/ys-agent/src/goal.rs` + `goal_judge.rs`）。
 
 ### D14：目标不落盘，`--resume` 不恢复
 

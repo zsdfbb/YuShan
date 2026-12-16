@@ -26,7 +26,7 @@
 | **1.2 依赖成熟度** | 🟢 | 零新第三方依赖；只用 `tokio` 既有 feature（`adapters/tools-basic/Cargo.toml` 已含 `process`） |
 | **1.3 增量实现路径** | 🟡 | 切片 0a–0e → 1 → 2 依赖关系清晰，但 **0a 的修法与「核心 crate 零改动」自相矛盾**（R3） |
 | **2.1 模块边界** | 🟡 | 「不改 `bash`、新增双工具」边界干净；但进程级状态落在**可选适配器 crate**（R10），且「会话级内容」在 API 上无落点（R6） |
-| **2.2 接口稳定性** | 🟢 | `bash` 的 spec 一字不改 ⇒ 工具表指纹锚点（`apps/coding-agent/src/toolset.rs:658` 记 `0xeced4483ff29ef22`）不动；`Tool::timeout()` 不进 `ToolSpec`（`crates/ys-tool/src/lib.rs:36`） |
+| **2.2 接口稳定性** | 🟢 | `bash` 的 spec 一字不改 ⇒ 工具表指纹锚点（`apps/ys-agent/src/toolset.rs:658` 记 `0xeced4483ff29ef22`）不动；`Tool::timeout()` 不进 `ToolSpec`（`crates/ys-tool/src/lib.rs:36`） |
 | **2.3 错误处理** | 🟢（**已处置**，见「处置」章 R1/R2） | 原为 🔴：**D1/D2 的修法覆盖不到「模型不传 `timeout`」这一主路径**（R1）；内层外层同刻竞态（R2）⇒ 已改为「工具内**始终**有 deadline」+「钳位严格小于外层 + 余量」 |
 | **2.4 并发安全** | 🟡 | 准入纪律正确（`bash_bg`/`bash_poll` 均判 `false`，符合 `crates/ys-tool/src/lib.rs:53`）；但**增量读的行边界**未定（R5）、**kill 与收尸的先后**未定（R7） |
 | **2.5 资源管理** | 🟢 | fd / 内存 / 磁盘 / tokio 任务四项均有上限与推导；**2 MiB 闸门是轮询式**⇒ 可瞬时超限（R12） |
@@ -137,7 +137,7 @@
   `crates/ys-tool/src/lib.rs:36` 写明的既有语义（「工具声明值优先于 `bash_timeout`」，
   理由是长任务工具如 subagent 不该被 `bash_timeout` 砍掉），**属既有契约变更，须走 ADR**。
 
-**倾向 (a)**：预算每回合刷新（`apps/coding-agent/src/app_loop.rs` 每回合重算 limits），
+**倾向 (a)**：预算每回合刷新（`apps/ys-agent/src/app_loop.rs` 每回合重算 limits），
 而工具是**建表期产物** ⇒ 任何在工具里缓存预算的静态做法都会过期。`ToolContext` 路线是唯一正确的。
 
 ### R4 · 「`consumed ← size`」与「头尾混合」互斥 —— 中间段永久丢失（影响 中高 / 可能性 中）
@@ -203,7 +203,7 @@
 不知道它存在 ⇒ 会去改默认目录或问用户。
 
 **修**：AGENTS.md 的环境变量段加一行（保持该文件「只留一行指针」的纪律）。
-另：`bg_root` 的启动期清扫照 `sweep_fetched` 的形态（`apps/coding-agent/src/main.rs:2613` 只清 Primary 档），
+另：`bg_root` 的启动期清扫照 `sweep_fetched` 的形态（`apps/ys-agent/src/main.rs:2613` 只清 Primary 档），
 语义要一并写明。
 
 ### R9 · `wait_seconds` 把「阻塞」原样引回来，且期望值为负（影响 中 / 可能性 中高）
@@ -232,12 +232,12 @@
 **修（二选一）**：
 
 - (a) **显式记账**：在 ADR 的「后果」里写明这条语义变化，并说明为何不选 (b)。
-- (b) 把 bg 工具**与注册表一起放 app**（`apps/coding-agent/src/bg_tools.rs` + `background.rs`）⇒
-  零跨 crate 问题，代价是「bash 的兄弟工具」被拆出 adapter，`apps/coding-agent` 继续变大。
+- (b) 把 bg 工具**与注册表一起放 app**（`apps/ys-agent/src/bg_tools.rs` + `background.rs`）⇒
+  零跨 crate 问题，代价是「bash 的兄弟工具」被拆出 adapter，`apps/ys-agent` 继续变大。
 
 ### R11 · 现有指纹测试不会因插入 bg 工具而变红 ⇒ 父表前缀不变量**失去测试守卫**（影响 中 / 可能性 高）
 
-**证据**：`apps/coding-agent/src/toolset.rs:596-666` 的 `prefix_fingerprint_is_anchored_and_stable`
+**证据**：`apps/ys-agent/src/toolset.rs:596-666` 的 `prefix_fingerprint_is_anchored_and_stable`
 **自己拼** `parent_specs = base9 + subagent`，断言 `len == 10`、`last == "subagent"`、
 `parent_json.starts_with(&json[..json.len()-1])`。它**不调用 `assembly`**。
 
@@ -313,11 +313,11 @@
 
 **证据**：
 
-- `apps/coding-agent/src/debug_log.rs:1069`：`original_bytes = serde_json::to_vec(args).len()`
+- `apps/ys-agent/src/debug_log.rs:1069`：`original_bytes = serde_json::to_vec(args).len()`
   —— 是**整个参数对象的字节数**，**不是命令串的指纹** ⇒ 两条不同但等长的命令会**碰撞**。
-- `apps/coding-agent/src/debug_log.rs:1147`：命令串在默认档下被截断成「头 160 + 尾 64」
+- `apps/ys-agent/src/debug_log.rs:1147`：命令串在默认档下被截断成「头 160 + 尾 64」
   ⇒ 两条不同的长命令会被截成**同一串** ⇒ 误报「重复」。
-- 默认档就是 `Head`（`apps/coding-agent/src/debug_log.rs:203-211`，未设 `YUSHAN_DEBUG_ARGS` 时）⇒
+- 默认档就是 `Head`（`apps/ys-agent/src/debug_log.rs:203-211`，未设 `YUSHAN_DEBUG_ARGS` 时）⇒
   **默认配置下就有这个问题**（`Full` 档才有完整命令串，但那是环境变量，不是默认）。
 
 ⇒ 「重复命令数」是 G1b 的**唯一直接判据**（design §6.2「1 → 0」），
@@ -325,7 +325,7 @@
 
 **修**：切片 0e 新加一个字段 `command_fp` = 命令串的 `fnv1a64` 指纹 ——
 **只落指纹、不落正文** ⇒ 不泄密、不增体积。`fnv1a64` 的现成实现在
-`apps/coding-agent/src/toolset.rs:546`，但它在 `#[cfg(test)] mod tests` 内
+`apps/ys-agent/src/toolset.rs:546`，但它在 `#[cfg(test)] mod tests` 内
 ⇒ 生产代码要自己放一份（不引 `sha2`，与既有锚点同一取舍）。
 
 ---

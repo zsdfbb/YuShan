@@ -25,7 +25,7 @@ YuShan 只需要成为**第三个适配器**，不需要 bridge 改协议。
 飞书事件 ──▶ YuShan-lark-agent-bridge（TypeScript，长期驻留）
                   │  spawn(每次一个回合) + 解析 stdout + SIGTERM 收尾
                   ▼
-            ys-coding-agent -p / --json（Rust，短命进程）
+            ys-agent -p / --json（Rust，短命进程）
                   │
                   ▼
             session jsonl（落盘，续跑的唯一真值）
@@ -43,17 +43,17 @@ YuShan 只需要成为**第三个适配器**，不需要 bridge 改协议。
 | `crates/ys-protocol/src/envelope.rs:48` | `Envelope { source, turn, event }` | `--json` 的逐行输出单元。**不含会话标识** |
 | `crates/ys-event/src/event.rs:39` | `AgentEvent` | 13 个变体；终局只有 `RunFinished` / `RunFailed` |
 | `crates/ys-core/src/stop.rs:5` | `StopReason` | `Completed` / `MaxRounds` / `Cancelled` / `Truncated` / `Failed` / `NoOutput` |
-| `apps/coding-agent/src/wiring.rs:167` | `Wiring::new_session()` | 生成 id 并落盘：`new_session_id()` = `{secs}_{nanos:09}`（`:361`） |
-| `apps/coding-agent/src/wiring.rs:197` | `Wiring::resume_into(path)` | 运行期换会话；`JsonlSession::open` 成功后才替换 |
-| `apps/coding-agent/src/main.rs:2689` | `single_turn_exit_code()` | `Cancelled` / `NoOutput` / `Failed` ⇒ `1`；其余 ⇒ `0` |
-| `apps/coding-agent/src/main.rs:2745` | `kill_backgrounds_on_exit()` | 进程退出**前**杀全部会话的后台进程组 |
-| `apps/coding-agent/src/main.rs:1445` | `stderr_is_human_facing()` | 口径 = **stdout 是终端**；决定是否打 `session: <id>` |
+| `apps/ys-agent/src/wiring.rs:167` | `Wiring::new_session()` | 生成 id 并落盘：`new_session_id()` = `{secs}_{nanos:09}`（`:361`） |
+| `apps/ys-agent/src/wiring.rs:197` | `Wiring::resume_into(path)` | 运行期换会话；`JsonlSession::open` 成功后才替换 |
+| `apps/ys-agent/src/main.rs:2689` | `single_turn_exit_code()` | `Cancelled` / `NoOutput` / `Failed` ⇒ `1`；其余 ⇒ `0` |
+| `apps/ys-agent/src/main.rs:2745` | `kill_backgrounds_on_exit()` | 进程退出**前**杀全部会话的后台进程组 |
+| `apps/ys-agent/src/main.rs:1445` | `stderr_is_human_facing()` | 口径 = **stdout 是终端**；决定是否打 `session: <id>` |
 
 ### 关键数据流
 
 **首次回合（bridge 视角）**
 
-1. bridge `spawn(ys-coding-agent, ['--json', '<任务>'], {cwd})`
+1. bridge `spawn(ys-agent, ['--json', '<任务>'], {cwd})`
 2. 进程建**新**会话（`--resume` 缺席）⇒ `Wiring::new_session` 生成 id，惰性落盘
 3. 逐行输出 `Envelope`
 4. **`session: <id>` 只打到 stderr，且仅当 stdout 是终端**（`main.rs:1582`）⇒ 管道下**永远看不到**
@@ -68,7 +68,7 @@ YuShan 只需要成为**第三个适配器**，不需要 bridge 改协议。
 | 依赖 | 用途 | 版本 | 备注 |
 |---|---|---|---|
 | `../YuShan-lark-agent-bridge` | 消费方，只读参考 | — | 不在本仓，不进 CI |
-| `tokio` | 进程内定时/信号 | 1.x | `apps/coding-agent/Cargo.toml:29` 的 features **不含 `signal`** |
+| `tokio` | 进程内定时/信号 | 1.x | `apps/ys-agent/Cargo.toml:29` 的 features **不含 `signal`** |
 | 现有信号处理 | 仅 TUI 挂断看守 | — | `crates/ys-tui-coding/src/run.rs:1472` 是独立看守线程，与单回合模式无关 |
 
 ---

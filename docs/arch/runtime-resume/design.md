@@ -76,7 +76,7 @@ C 的「每轮 2×`line_count`」实测依据（`run.rs:160` + `run.rs:201-203`�
 | 层 | 职责 | 不做什么 |
 |---|---|---|
 | `ys-protocol` | 两个新 `Request`、两个新 `Outbound`、纯数据类型 `SessionSummary` | 不认识任何 TUI 类型；零 tokio |
-| `apps/coding-agent` | 扫目录、解析目标、**原子恢复** `Wiring`、跟随 meta 重建模型与 thinking、播种统计、刷新会话路径快照 | 不 print；不做会话生命周期管理（archive/prune） |
+| `apps/ys-agent` | 扫目录、解析目标、**原子恢复** `Wiring`、跟随 meta 重建模型与 thinking、播种统计、刷新会话路径快照 | 不 print；不做会话生命周期管理（archive/prune） |
 | `ys-tui-coding` | 命令表与解析、选择器浮层、`Message → TranscriptLine` 回放映射、清屏与全部同源状态重置 | 不读 `Session`/文件系统；不认识 `Agent` |
 
 **`sessions.rs` 保持模块函数集**，但**删掉本地的 `Listing`，改用 `ys_protocol::SessionSummary`** ——

@@ -13,7 +13,7 @@
 ### 模块边界
 
 ```text
-ys-protocol ──► ys-tui-coding ──► apps/coding-agent
+ys-protocol ──► ys-tui-coding ──► apps/ys-agent
 ```
 
 选区的落点**全在 `ys-tui-coding` 内部**：
@@ -236,7 +236,7 @@ M1 复制屏幕字形 ⇒ **完全继承上述行为**。若需要 Markdown 原�
       与子进程，ADR-0050 曾以「三平台三份实现」为理由选了 OSC 52。**倾向**：不加，维持 OSC 52
       单向写 + `/copy` 的不探测策略。
 - [ ] **文档同步**：`/help` 两处 `/copy` 文案已过时（
-      `crates/ys-tui-coding/src/commands.rs` 的 `KEY_HELP` 与 `apps/coding-agent/src/help.rs:52`
+      `crates/ys-tui-coding/src/commands.rs` 的 `KEY_HELP` 与 `apps/ys-agent/src/help.rs:52`
       均写「复制最后一条回复（v1：写进对话区，手动选中）」）。实际实现早已走 OSC 52，
       且未说明复制的是 **Markdown 原文**。→ 改为「复制最后一条回复的 Markdown 原文到系统剪贴板」。
 - [ ] ADR-0030 / ADR-0050 / `docs/arch/tui-markdown-render/design.md` §2.8 /

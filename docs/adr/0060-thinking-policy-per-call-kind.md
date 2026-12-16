@@ -137,5 +137,5 @@ provider 差异极大（`deepseek` 18.4% vs `MiniMax-M3.1-Flash` 5.0%）⇒ **�
 - `crates/ys-component/src/limits.rs` — `main_disable_thinking`
 - `crates/ys-loop/src/{basic,summarize,compact}.rs` — 三个调用面
 - `adapters/model-openai-compatible/src/lib.rs:1347` — wire 合成（能力位门控不绕过）
-- `apps/coding-agent/src/{config,main}.rs` — `resolve_limits` 与 A/B env
+- `apps/ys-agent/src/{config,main}.rs` — `resolve_limits` 与 A/B env
 - `docs/arch/effort-per-call-type/design.md` — 完整设计、测试矩阵、被否决方案

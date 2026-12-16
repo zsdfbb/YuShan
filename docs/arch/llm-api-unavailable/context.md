@@ -9,7 +9,7 @@
 
 ## 概述
 
-需求：**`ys-coding-agent` 在 LLM API 不可用时必须报错并终止执行。**
+需求：**`ys-agent` 在 LLM API 不可用时必须报错并终止执行。**
 
 「不可用」不是一个错误，而是一族：从连接层（DNS / 拒绝 / TLS / 无应答）到 HTTP 层（4xx/5xx）
 再到流层（中断、半截、非 SSE 错误体）。本文件梳理现状：哪些族**已经**报错终止、哪些族
@@ -25,7 +25,7 @@
 |---|---|---|---|
 | 适配器 | `adapters/model-openai-compatible/src/{lib,stream}.rs` | 传输、状态码、SSE 解析；**只报传输/协议错，不解读业务语义** | `ModelError::Provider(String)` |
 | 循环 | `crates/ys-loop/src/basic.rs` | Step 6 `ctx.model.complete`；失败即发终局事件 + 返回 `Err` | `LoopError::Model(..)` |
-| 应用 | `apps/coding-agent/src/{main,app_loop}.rs` | TUI 落 Error 行后继续；`-p`/`--json` 冒泡到 `main` 退出 | `Box<dyn Error>` |
+| 应用 | `apps/ys-agent/src/{main,app_loop}.rs` | TUI 落 Error 行后继续；`-p`/`--json` 冒泡到 `main` 退出 | `Box<dyn Error>` |
 
 ### 核心抽象
 

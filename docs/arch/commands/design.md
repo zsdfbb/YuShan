@@ -52,7 +52,7 @@ commands.rs: Command enum + parse + dispatch，rebuild_agent() 从 Config 重新
 | 维度 | 评估 |
 |------|------|
 | 代码量 | ~255 行 |
-| 核心改动 | **零**。所有变更在 apps/coding-agent 内 |
+| 核心改动 | **零**。所有变更在 apps/ys-agent 内 |
 | 扩展性 | 中。加命令 = 加 enum variant + match arm |
 | /help | 硬编码 |
 | 代价 | /model 切换丢失会话；messages 与 Agent 内部 session 重复 |
@@ -182,7 +182,7 @@ async fn clear(&mut self) -> Result<(), SessionError> {
 为解耦 Command 对 adapter 类型的直接依赖，引入 model factory 模式。Config 持有工厂函数，Command 通过 `ctx.config.build_model()` 构造模型，不需要知道具体适配器类型。
 
 ```rust
-// apps/coding-agent/src/config.rs
+// apps/ys-agent/src/config.rs
 
 use agent_model::Model;
 
@@ -242,7 +242,7 @@ ctx.agent.set_model(Some(model));
 ## 文件结构
 
 ```
-apps/coding-agent/src/
+apps/ys-agent/src/
   main.rs              — 构建 CommandRegistry，注册 ModelFactory，传入 tui
   tui.rs               — 检测 '/' 前缀，调用 registry.execute()
   config.rs            — Config + ModelFactory（模型构造解耦）

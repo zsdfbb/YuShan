@@ -38,7 +38,7 @@
 ### 模块边界
 
 ```text
-apps/coding-agent/src/toolset.rs   build_tools()  ← 工具装配的唯一接缝
+apps/ys-agent/src/toolset.rs   build_tools()  ← 工具装配的唯一接缝
         │  Vec<Box<dyn Tool>>（有序）
         ▼
 crates/ys-tool/src/registry.rs     ToolRegistry（保序 Vec<ToolSpec>）
@@ -49,9 +49,9 @@ crates/ys-loop/src/basic.rs        Step 9 逐次构造 ToolContext → tool.call
         └── 结果作为 ToolResult 进 session.messages()（下一轮模型必然看见）
 ```
 
-- **装配顺序即语义**：`apps/coding-agent/src/toolset.rs:40` 的 `EXPECTED_ORDER` 是**唯一真值**，
+- **装配顺序即语义**：`apps/ys-agent/src/toolset.rs:40` 的 `EXPECTED_ORDER` 是**唯一真值**，
   现为 **9 元**（`read/write/edit/bash/grep/find/ls/websearch/webfetch`；`bash_bg`/`bash_poll`/
-  `subagent` 由别处追加，见 `toolset.rs:88` 的 `build_tools` 与 `apps/coding-agent/src/assembly.rs`）。
+  `subagent` 由别处追加，见 `toolset.rs:88` 的 `build_tools` 与 `apps/ys-agent/src/assembly.rs`）。
 - **工具接口只有四个方法**：`spec()` / `timeout()` / `is_concurrency_safe()` / `call()`，
   见 `crates/ys-tool/src/lib.rs:31`、`:42`、`:53`、`:58`。
 - **`ToolContext` 是只读借用**：`crates/ys-tool/src/context.rs:9`，含 `boundary` / `cwd` /
@@ -75,11 +75,11 @@ crates/ys-loop/src/basic.rs        Step 9 逐次构造 ToolContext → tool.call
 **每轮固定前缀**（决定 LSP 的 token 成本）：
 
 ```text
-build_tools() → specs → prompt::build_system_prompt(cwd, &specs, &catalogue)   // apps/coding-agent/src/prompt.rs:33
+build_tools() → specs → prompt::build_system_prompt(cwd, &specs, &catalogue)   // apps/ys-agent/src/prompt.rs:33
                        ├─ 工具清单：由 &[ToolSpec] 派生（顺序 = 工具表顺序）
                        ├─ tool_snippet(name)   （prompt.rs:161，按 name 查表，逐个手写）
                        └─ tool_guidelines(names)（prompt.rs:197，条件式追加）
-→ limits.fixed_prompt_tokens = fixed_prompt_tokens(&system_prompt, &specs)     // apps/coding-agent/src/main.rs:1085
+→ limits.fixed_prompt_tokens = fixed_prompt_tokens(&system_prompt, &specs)     // apps/ys-agent/src/main.rs:1085
 ```
 
 **工具调用**（决定 LSP 的墙钟成本）：
@@ -117,7 +117,7 @@ BasicLoop Step 9 → tool_budget(tool, limits) → tool.timeout() ?? limits.bash
   `async-lsp`/`tower-lsp`，是一个需要单独论证的破例。**
 - **单工具 spec 预算 ≤ 400 B**（≈100 est tok）是既有设计约束（`docs/arch/hooks-and-plugins/design.md:385`），
   只有 `websearch`/`webfetch` 有显式豁免。「讲清 LSP 怎么用」很容易撞这条线。
-- **工具面必须恒定**：`apps/coding-agent/src/toolset.rs` 的工具表**绝不按登录态 / 配置有无增减**，
+- **工具面必须恒定**：`apps/ys-agent/src/toolset.rs` 的工具表**绝不按登录态 / 配置有无增减**，
   降级一律发生在**调用期**（明确错误结果）。⇒ LSP 工具若采用「探测到 server 才注册」，**与本条冲突**（见 D6）。
 - **每回合必须新建 `BoundarySource`**；**取消即消息**（ADR-0013）。LSP 查询是**长驻进程上的等待**，
   必须能被 `Boundary::Abort` 探针看见，且中止后不留孤儿。
@@ -153,8 +153,8 @@ BasicLoop Step 9 → tool_budget(tool, limits) → tool.timeout() ?? limits.bash
 - **加工具仍是「6 处手工连锁点」**：`EXPECTED_ORDER` / `build_tools` 的 `vec!` / 三处
   `assert_eq!(len, 9)`（`toolset.rs:226`、`:316`、`:493`）/ `prompt.rs` 的 snippet + guideline
   / 指纹锚。`ToolPlugin` 装配缝**尚未落地**（`docs/TODO.md` §B），所以**没有**「一行登记」的捷径。
-- **subagent 的工具表是显式决策**：子表 = 父表去掉派发工具（`apps/coding-agent/src/assembly.rs`、
-  `apps/coding-agent/src/subagent.rs`）。LSP 工具**要不要给子 agent** 是一个必须回答的问题 ——
+- **subagent 的工具表是显式决策**：子表 = 父表去掉派发工具（`apps/ys-agent/src/assembly.rs`、
+  `apps/ys-agent/src/subagent.rs`）。LSP 工具**要不要给子 agent** 是一个必须回答的问题 ——
   给，则多个子 agent 争用同一台 server 的文档状态；不给，子 agent 就查不了定义。
 - **`-p` / `--json` 三模式共用同一套工具**：LSP 不能只在 TUI 下可用。
 
@@ -177,7 +177,7 @@ BasicLoop Step 9 → tool_budget(tool, limits) → tool.timeout() ?? limits.bash
 | F5 | 本机 **rust-analyzer 不可用**：`~/.cargo/bin/rust-analyzer` 只是 rustup shim，stable toolchain **未装该组件** | `rustup component list --installed` 无 `rust-analyzer-*`；运行报 `Unknown binary 'rust-analyzer'`（2026-10-21） |
 | F6 | 本机 **Python LSP 一个都没装**：`pyright` / `pylsp` / `basedpyright` 均不在 `PATH` | `which pyright pylsp basedpyright` 全空；`python3` 3.9、`pip` 25.2 在（2026-10-21） |
 | F7 | **异步长命令路径已存在**：`bash_bg` + `bash_poll` 已落地 | `docs/design-final/` 与 `adapters/tools-basic/src/bg_tools.rs` |
-| F8 | 工具表**当前 9 元**（`EXPECTED_ORDER`），另有 `bash_bg`/`bash_poll`/`subagent` 由别处追加 | `apps/coding-agent/src/toolset.rs:40`、`:88` |
+| F8 | 工具表**当前 9 元**（`EXPECTED_ORDER`），另有 `bash_bg`/`bash_poll`/`subagent` 由别处追加 | `apps/ys-agent/src/toolset.rs:40`、`:88` |
 
 > F5/F6 的意义：**「支持 LSP」在本机今天是「先装 server」** —— 参照 ADR-0015 的「绝不下载」立场，
 > 本项目**不该替用户装 LSP server**，只能「环境有就用、没有就用明确错误结果告知」。
@@ -280,7 +280,7 @@ BasicLoop Step 9 → tool_budget(tool, limits) → tool.timeout() ?? limits.bash
 ### D7 · 与 subagent 的关系
 
 LSP 工具是否进子表？给 ⇒ 子 agent 也能查定义，但多进程/多连接争用；不给 ⇒ 子 agent 能力受限。
-（子表是显式决策：`apps/coding-agent/src/assembly.rs` / `subagent.rs`。）
+（子表是显式决策：`apps/ys-agent/src/assembly.rs` / `subagent.rs`。）
 
 ---
 

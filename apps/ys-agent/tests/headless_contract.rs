@@ -107,7 +107,7 @@ impl Spawned {
 
     /// [`Self::new`] 的额外 env 版本（`isolate` 之后再覆盖，用于 --debug 这类开关）。
     fn new_with_env(argv: &[&str], roots: &Roots, api_base: &str, extra: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
         isolate(&mut cmd, roots, api_base);
         for (key, value) in extra {
             cmd.env(key, value);
@@ -116,7 +116,7 @@ impl Spawned {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn ys-coding-agent");
+        let mut child = cmd.spawn().expect("spawn ys-agent");
 
         // 两个读取线程持续排空管道：输出超过管道缓冲时子进程会阻塞在 write 上而非退出。
         let mut out_pipe = child.stdout.take().expect("piped stdout");
@@ -149,7 +149,7 @@ impl Spawned {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("ys-coding-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起");
+                panic!("ys-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起");
             }
             std::thread::sleep(Duration::from_millis(20));
         };
@@ -577,14 +577,14 @@ fn no_config_early_exit_prints_no_session_record() {
     let roots = Roots::new("no_config");
     // `YUSHAN_API_KEY` 被清掉 ⇒ 无任何可用凭证 ⇒ `ensure_configured` 早退。
     let argv = ["--json", "hi"];
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     isolate(&mut cmd, &roots, &server.api_base());
     cmd.env_remove("YUSHAN_API_KEY")
         .args(argv)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let out = cmd.output().expect("spawn ys-coding-agent");
+    let out = cmd.output().expect("spawn ys-agent");
     let (stdout, stderr) = streams(&out);
 
     assert_eq!(

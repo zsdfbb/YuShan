@@ -20,11 +20,11 @@
 | 关注点 | 层 | 关键文件 |
 |---|---|---|
 | usage 解析 | adapter | `adapters/model-openai-compatible/src/{compat,stream,response}.rs` |
-| usage 累计 | app | `apps/coding-agent/src/status.rs`（`TurnStats`） |
+| usage 累计 | app | `apps/ys-agent/src/status.rs`（`TurnStats`） |
 | usage 展示 | TUI | `crates/ys-tui-coding/src/{view,draw}.rs` |
 | 压缩阈值 | 组件（纯函数） | `crates/ys-component/src/compact.rs` |
 | 压缩触发 | loop | `crates/ys-loop/src/basic.rs` |
-| 提示词 | app | `apps/coding-agent/src/prompt.rs` |
+| 提示词 | app | `apps/ys-agent/src/prompt.rs` |
 
 ### 核心抽象
 
@@ -62,7 +62,7 @@ async fn request_approval(&self, tool_name: &str, input: &Value) -> ApprovalDeci
 ```
 
 loop 侧接线**已存在**（`crates/ys-loop/src/basic.rs:965-967`），但两个装配点都装的是
-`AutoApprove`（`apps/coding-agent/src/toolset.rs:258`、`apps/coding-agent/src/main.rs:1024`，
+`AutoApprove`（`apps/ys-agent/src/toolset.rs:258`、`apps/ys-agent/src/main.rs:1024`，
 恒放行）。本需求**不使用**它，记录在此是因为讨论中曾考虑过「bash 层拦截」，见「范围外」。
 
 ### 关键数据流
@@ -72,10 +72,10 @@ loop 侧接线**已存在**（`crates/ys-loop/src/basic.rs:965-967`），但两�
 ```text
 SSE 末包 usage  ──► ChatUsage::cache_tokens() 归一化
                  └─► ys-loop 逐轮累加 → RoundUsage 事件（带完整 Usage，已可用）
-                     └─► TurnStats::record()       apps/coding-agent/src/status.rs:28
+                     └─► TurnStats::record()       apps/ys-agent/src/status.rs:28
                          └─► 已累计 total_cache_hit_tokens / total_cache_miss_tokens（:11-13）
                              └─► ✗ 断裂：CodingView 无对应字段
-                                 apps/coding-agent/src/view.rs:114 附近只推 ↑↓ 总量
+                                 apps/ys-agent/src/view.rs:114 附近只推 ↑↓ 总量
                                  └─► ✗ 断裂：draw.rs:768 总量为 0 时整段不渲染
 ```
 
@@ -107,7 +107,7 @@ RunLimits.compaction (CompactPolicy)
   - **UI 线程必须无 runtime 上下文**：TUI 用 `blocking_send`，在 async 上下文会 panic
     （`AGENTS.md`）。任何「app 向 UI 请求交互」的设计都受此约束。
   - `CompactPolicy` 是 `#[non_exhaustive]` ⇒ 加字段是加法式改动，不破坏既有构造。
-  - `apps/coding-agent/src/config.rs:643` 已注明「`CompactPolicy::trigger_at` 自己会用
+  - `apps/ys-agent/src/config.rs:643` 已注明「`CompactPolicy::trigger_at` 自己会用
     `output_reserve` 钳住」⇒ 新阈值必须沿用同一钳制，不能绕开它。
 - **语义**
   - `Usage` 的字段一旦改 `Option`，**累加语义必须定义**：照 `reasoning_tokens`
@@ -117,7 +117,7 @@ RunLimits.compaction (CompactPolicy)
   - 压缩阈值改动会改变**既有会话的压缩时机** ⇒ 需要 `config.json` 可覆盖，
     且缺省行为要能说清是「变了」还是「没变」。
   - 提示词改动会改变**前缀字节** ⇒ 一次性破所有用户的缓存。此项须与
-    「前缀指纹锚」测试（`apps/coding-agent/src/toolset.rs:572`）一起评估。
+    「前缀指纹锚」测试（`apps/ys-agent/src/toolset.rs:572`）一起评估。
 - **组织**
   - 网络出口拦截归 seabox，本仓**不实现、不定义抽象**（`docs/design.md:52`）。
 
@@ -207,7 +207,7 @@ RunLimits.compaction (CompactPolicy)
 ### 异常 / 边界
 
 - **`cap` 低于 `fixed_prompt_tokens`**：会在第一轮就触发压缩，而压缩无从下手
-  （消息已到底）。`apps/coding-agent/src/main.rs:1091` 的 `fixed_cost_note` 只**诊断**
+  （消息已到底）。`apps/ys-agent/src/main.rs:1091` 的 `fixed_cost_note` 只**诊断**
   不拦截 ⇒ 需要新增一条启动期提示，或让 `cap` 自动抬到 `fixed_prompt_tokens` 之上。
 - **`window` 配小后的钳制区**：`trigger_at` 是 `min(window × 0.85, window − 5120)`
   （`output_reserve 4096` + `CONTEXT_HEADROOM 1024`，`compact.rs:11,47`）。
@@ -241,7 +241,7 @@ RunLimits.compaction (CompactPolicy)
 - [ ] **提示词改动要不要与其它前缀改动合并发一次？**
       两者都会破一次缓存前缀；分开做等于破两次。**待用户确认**。
 - [ ] **`cap` 是否应该同时钳住 `max_turn_tool_result_tokens`？**
-      后者当前是 `window/4`（`apps/coding-agent/src/main.rs:1053`），
+      后者当前是 `window/4`（`apps/ys-agent/src/main.rs:1053`），
       大窗口下同样线性放大。**待用户确认是否纳入本次范围**。
 - [ ] **seabox 侧的交接内容**：需向对方点明两点 ——
       ① 受控端点清单建议来自 `auth.json` 的 `api_base`（不硬编码厂商列表）；

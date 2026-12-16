@@ -2,7 +2,7 @@
 
 > 日期：2026-10-12
 > 产出：`/arch-explore`。证据均带 `文件:行号` 或会话 JSONL 行号（基线 `3c9aef5`）。
-> 缘起（用户原话）：看 `ys-coding-agent` 的会话 `1791776859_054505669`，两个问题需要改进：
+> 缘起（用户原话）：看 `ys-agent` 的会话 `1791776859_054505669`，两个问题需要改进：
 > ① **一次性读取太多内容**；② **改进过程迟迟没有回复**。
 > **用户决策（本轮）**：A、B **一起做**、作为**同一需求**；改进要**可量化、可测试**（见「量化验收」）。
 
@@ -91,7 +91,7 @@
 | 循环 | Step 5 组装请求（工具表每轮重发）/ Step 6 `model.complete` / Step 7 append / Step 8 判 `tool_calls` / Step 9 执行 | `crates/ys-loop/src/basic.rs` |
 | 模型适配器 | SSE 累积 → `ModelResponse`（只含 text + tool_calls） | `adapters/model-openai-compatible/src/{lib,stream}.rs` |
 | 事件 | 观察层：`AgentEvent`（含非终局 `ResponseTruncated` / `ContextCompacted`） | `crates/ys-event/src/event.rs` |
-| 应用 / TUI | transcript 渲染、状态行、`/thinking` 开关 | `apps/coding-agent/src/`、`crates/ys-tui-coding/src/{app,draw}.rs` |
+| 应用 / TUI | transcript 渲染、状态行、`/thinking` 开关 | `apps/ys-agent/src/`、`crates/ys-tui-coding/src/{app,draw}.rs` |
 
 ### 核心抽象
 
@@ -175,7 +175,7 @@ grep.rs call → run_bounded(BYTE_CAP=1MiB, DEADLINE) → parse → build_result
 4. **回合级工具输出总量闸门**（第二批 · **已落地**，`crates/ys-loop/src/turn_budget.rs` + `basic.rs` Step 11）：
    一个回合内累积工具结果超 `RunLimits::max_turn_tool_result_tokens` 时，把**更早**的结果降级为
    「头部 + 显式续读指针」；最新一条永不降级，配对完整，`budget = 0` 逐字节不变。
-5. `apps/coding-agent/src/prompt.rs` 的 `tool_guidelines`（`:154`）补一条
+5. `apps/ys-agent/src/prompt.rs` 的 `tool_guidelines`（`:154`）补一条
    「先窄后宽：先 `grep` 定位再 `read` 指定区间，避免整文件 / 大 `context`」。**进 `fixed_prompt_tokens`**，按 token 计价。
 
 **子问题 B · 让回合输出与进展可见**
@@ -185,7 +185,7 @@ grep.rs call → run_bounded(BYTE_CAP=1MiB, DEADLINE) → parse → build_result
    并在 stderr 写一行说明 —— **不可静默装作成功**。与 `llm-api-unavailable` 的边界见 `design.md`（谁负责把传输层空转成错误）。
 7. **空响应重试一次**（第二批 · **已落地**，`basic.rs` 空产出分支 + `RunLimits::retry_empty_response`）：
    无正文无工具调用时带一句催促重发一次（消耗一个轮），仍空才如实上报；`false` 时与第一批逐字节一致。
-8. **长循环过程叙述**（第二批 · **已落地**，`apps/coding-agent/src/prompt.rs::tool_guidelines`）：
+8. **长循环过程叙述**（第二批 · **已落地**，`apps/ys-agent/src/prompt.rs::tool_guidelines`）：
    加「多轮工具任务每批前用一句话说明正在做什么」（便宜、可测），仅工作型工具在场时出现；
    （叠加）状态行补「当前工具」后置。
 

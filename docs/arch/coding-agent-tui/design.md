@@ -358,13 +358,13 @@ agent ──emit──► ChannelSink ──mpsc──► app 循环 ──Outbo
 ys-protocol          通用能力面：Request / Boundary / Outbound<V>    ← 所有产品共用
 ys-tui-coding        CodingView（自己定义）+ ratatui 渲染/输入/补全    ← 本文描述的 crate
 ys-tui-invest        InvestView + 自己的渲染                         ← 将来的第二个
-apps/coding-agent    接线器：构造 CodingView、实现 app 侧循环、驱动 agent
+apps/ys-agent    接线器：构造 CodingView、实现 app 侧循环、驱动 agent
 ```
 
 依赖方向（单向、无环）：
 
 ```
-ys-protocol ──► ys-tui-coding ──► apps/coding-agent
+ys-protocol ──► ys-tui-coding ──► apps/ys-agent
      ▲                                    │
      └────────────────────────────────────┘
         （app 也依赖 ys-protocol，用同一套类型）
@@ -383,7 +383,7 @@ ys-protocol ──► ys-tui-coding ──► apps/coding-agent
 
 - 它是「**UI 想显示什么**」的定义 —— UI 自己的事
 - 各产品不同（coding：provider/tokens/tools/session；投资：净值/持仓/标的）
-- `apps/coding-agent` 依赖 `ys-tui-coding` 来**构造**它（app 本就依赖该 crate 以调 `run()`）
+- `apps/ys-agent` 依赖 `ys-tui-coding` 来**构造**它（app 本就依赖该 crate 以调 `run()`）
 
 所以 `ys-protocol` 里的 `Outbound<V>` 是**泛型**的 —— 通用壳 + 产品视图。
 
@@ -405,7 +405,7 @@ ys-protocol ──► ys-tui-coding ──► apps/coding-agent
 
 ### 待定
 
-- **crate 放哪**：`crates/` 还是 `apps/coding-agent-tui/`（它是产品专属的，不是通用组件 —— 倾向前者放 `crates/` 以便与 `ys-protocol` 平级）
+- **crate 放哪**：`crates/` 还是 `apps/ys-agent-tui/`（它是产品专属的，不是通用组件 —— 倾向前者放 `crates/` 以便与 `ys-protocol` 平级）
 
 
 ---

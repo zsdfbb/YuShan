@@ -82,7 +82,7 @@
 
 **F3 —— `truncate_to_width` 的可见性（R3，P1）｜✅ 已修**
 
-`truncate_to_width` 是私有 `fn`、`display_width` 是 `pub(crate)` ⇒ `apps/coding-agent` 用不了。
+`truncate_to_width` 是私有 `fn`、`display_width` 是 `pub(crate)` ⇒ `apps/ys-agent` 用不了。
 **选定：显示列截断改在 UI 侧做**（`draw_sidebar` 画每行时调一次）；app 侧只封「条数」与「字符数」。
 理由：「字符数」与「显示列」是两个不同的量（CJK 一字 = 2 列），而只有 UI 知道内区宽。
 

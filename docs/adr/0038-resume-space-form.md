@@ -59,5 +59,5 @@ accepted（2026-10-13）
 
 - `docs/design-final/session-default-new.md` §CLI 契约 / §恢复的三条分支 — as-built 同步
 - `docs/architecture.md` §`/new` 与恢复流程 — 同步
-- `apps/coding-agent/src/{main,sessions}.rs` — 解析与提示
+- `apps/ys-agent/src/{main,sessions}.rs` — 解析与提示
 - [ADR-0026](./0026-session-default-new-and-resume.md) / [ADR-0033](./0033-runtime-resume-command.md) — 恢复会话的既有决策（形态由本 ADR 修订）

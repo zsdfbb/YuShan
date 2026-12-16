@@ -1065,7 +1065,7 @@ mod tests {
 
     fn banner_cfg(dir: &Path, allow_list: bool, allow_shell: bool) -> BridgeConfig {
         BridgeConfig {
-            agent_binary: PathBuf::from("/opt/bin/ys-coding-agent"),
+            agent_binary: PathBuf::from("/opt/bin/ys-agent"),
             model: None,
             state: StateFile::open(&dir.join("state")).expect("open"),
             allow_list,
@@ -1105,7 +1105,7 @@ mod tests {
             "开了 allow-shell 必须说明：{out}"
         );
         assert!(
-            out.contains("/opt/bin/ys-coding-agent"),
+            out.contains("/opt/bin/ys-agent"),
             "应打印 agent 路径：{out}"
         );
         assert!(out.contains("1 个微信用户"), "应打印会话用户数：{out}");
@@ -1745,8 +1745,7 @@ mod tests {
     /// 二进制不存在时早于 limit 返回，不许直接判超时。
     #[tokio::test]
     async fn ping_reports_missing_binary() {
-        let reply =
-            ping_with_timeout(Path::new("/nonexistent/ys-coding-agent"), PING_TIMEOUT).await;
+        let reply = ping_with_timeout(Path::new("/nonexistent/ys-agent"), PING_TIMEOUT).await;
         assert!(reply.starts_with(REPLY_AGENT_DOWN), "{reply}");
         assert!(!reply.contains("超时"), "{reply}");
     }

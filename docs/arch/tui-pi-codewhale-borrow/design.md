@@ -14,7 +14,7 @@
 > - `tmp/pi/packages/coding-agent/src/{main,core/skills,core/slash-commands,modes/interactive/interactive-mode}.ts`
 > - `tmp/codewhale/crates/tui/src/`—— 808 个 .rs 文件 / 966k 行（CodeWhale TUI 全量；HEAD `06b44cc`）
 > - `tmp/codewhale/docs/design/{TUI_DECONSTRUCTION,TIDELINE_RATATUI_TRANSLATION,STATUS_BAR_COLOR_GRAMMAR,SUBAGENT_FOCUS,AUTO_MODE_PARITY,CLAUDE_CODE_PARITY}.md`
-> - `apps/coding-agent/src/ui/*`——YuShan 现状基线（1684 行）
+> - `apps/ys-agent/src/ui/*`——YuShan 现状基线（1684 行）
 >
 > 约束（来自 `docs/arch/gap-closure/context.md` 与 `docs/design.md`）：
 > - **不做渲染器**（无 `Frame/Buffer/cell diff`）
@@ -129,7 +129,7 @@ Rust 实现就一个 `enum CompletionKind { SlashCmd, SlashArg(&'static str), Pa
 - 注册中心结构（`OnceLock` + groups）：**不借鉴**——我们 trait object 注册已经够用
 
 `Command` trait / `CommandRegistry` / `CommandContext` / `Prompter` /
-`HelpEntry`（`apps/coding-agent/src/commands/{mod,builtin}.rs`）已经覆盖 80% 借
+`HelpEntry`（`apps/ys-agent/src/commands/{mod,builtin}.rs`）已经覆盖 80% 借
 鉴内容；**只补两件**：
 
 1. **补全触发**：把 `ui/events.rs:100-118` 的 `complete_inline` 改成 **rustyline
@@ -380,8 +380,8 @@ P5–P8 全部与 origin 行式 REPL 主线正交，**任何阶段延后/取消�
 
 ### YuShan 现状
 
-- 入口：`apps/coding-agent/src/ui/{mod.rs,app.rs,draw.rs,events.rs,completion.rs}`
-- 接线器：`apps/coding-agent/src/{wiring.rs,channel.rs}`
-- 命令：`apps/coding-agent/src/commands/{mod.rs,builtin.rs}`
-- 显示快照：`apps/coding-agent/src/{view.rs,format.rs,status.rs}`
+- 入口：`apps/ys-agent/src/ui/{mod.rs,app.rs,draw.rs,events.rs,completion.rs}`
+- 接线器：`apps/ys-agent/src/{wiring.rs,channel.rs}`
+- 命令：`apps/ys-agent/src/commands/{mod.rs,builtin.rs}`
+- 显示快照：`apps/ys-agent/src/{view.rs,format.rs,status.rs}`
 - 设计：`docs/arch/tui-stack-revisit/{analysis.md,design.md}`

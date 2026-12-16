@@ -30,7 +30,7 @@ crates/ys-protocol         Boundary / BoundarySource / QueueBoundarySource（零
 crates/ys-tool             Tool / ToolContext（含 boundary、subagent 窄 trait）
 crates/ys-loop             BasicLoop::drain_boundary —— 轮边界消费 Steer/Deferred/Abort
 adapters/tools-basic       bash.rs（键）、background.rs（注册表）、bg_tools.rs（bash_bg/bash_poll）
-apps/coding-agent          assembly.rs（装配工具表）、app_loop.rs（每回合造 runner）、subagent.rs
+apps/ys-agent          assembly.rs（装配工具表）、app_loop.rs（每回合造 runner）、subagent.rs
 ```
 
 ### 核心抽象
@@ -42,7 +42,7 @@ apps/coding-agent          assembly.rs（装配工具表）、app_loop.rs（每�
 | `AgentEvent::DeferredResult` | `crates/ys-event/src/event.rs:35` | **已存在** |
 | UI 渲染分支 | `crates/ys-tui-coding/src/app.rs:380` | **已存在**：`↓ {handle} finished: {首行}` |
 | `SubagentRunner::spawn` | `crates/ys-tool/src/subagent.rs:70` | **先例**：注释原话「**不需要 poll**」 |
-| `result_sink: Option<Arc<QueueBoundarySource>>` | `apps/coding-agent/src/subagent.rs:256` | **先例**：每回合由 `app_loop.rs:1150` 注入同一份边界源 |
+| `result_sink: Option<Arc<QueueBoundarySource>>` | `apps/ys-agent/src/subagent.rs:256` | **先例**：每回合由 `app_loop.rs:1150` 注入同一份边界源 |
 | `BackgroundTasks` | `adapters/tools-basic/src/background.rs:321` | 进程注册表：`spawn` / `sweep` / `snapshot` |
 | `BashBgTool` / `BashPollTool` | `adapters/tools-basic/src/bg_tools.rs:69,93` | 装配期构造一次（`assembly.rs:156-165`） |
 | `ToolContext.boundary` | `crates/ys-tool/src/context.rs:13` | **每回合**的真实边界源（借用） |
@@ -74,7 +74,7 @@ apps/coding-agent          assembly.rs（装配工具表）、app_loop.rs（每�
   - `ys-protocol` / `ys-core` / `ys-event` **零 tokio** —— 注入只用 `QueueBoundarySource::push`。
   - **工具表进程级、`BoundarySource` 每回合新建** ⇒ 后台 task 不能持有构造期的边界源
     （那是**上一回合**的，结果会注入已死的回合）。必须学 `SubagentRunner`：**每回合造一份 runner**。
-  - `BackgroundTasks` 在 `adapters/tools-basic`，**不得**依赖 `apps/coding-agent`（依赖方向）。
+  - `BackgroundTasks` 在 `adapters/tools-basic`，**不得**依赖 `apps/ys-agent`（依赖方向）。
   - `ys-tool` 可依赖 `ys-protocol`（`ToolContext` 已用）⇒ 窄 trait 放 `ys-tool` 可行。
 - **性能**：注入本身零成本（一次 `push`）。共享 sweeper 100ms tick 已存在（`app_loop.rs:113`），
   检测进程退出**复用**它，不新增后台任务。

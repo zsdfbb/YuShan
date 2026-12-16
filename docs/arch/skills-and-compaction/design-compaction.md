@@ -20,7 +20,7 @@
 | M3 | `crates/ys-loop/src/basic.rs` | Step 4b 唯一自动触发点：算账 → 调 M1 → emit 事件 | 改（~10 行） |
 | M4 | `crates/ys-event` | `ContextCompacted` / `ContextCompactionFailed` 两个变体 | 改（+2 变体） |
 | M5 | `crates/ys-session` | `Session::replace_all`（**带默认实现**，零破坏）+ `JsonlSession` 覆写为单次原子写 | 改（+1 trait 方法） |
-| M6 | `apps/coding-agent` | `config.json` 读取 + 三级解析；`build_agent` 接 `.limits()`；每回合刷新；`/compact` 接真压缩 | 改 |
+| M6 | `apps/ys-agent` | `config.json` 读取 + 三级解析；`build_agent` 接 `.limits()`；每回合刷新；`/compact` 接真压缩 | 改 |
 
 **为什么不建 `Compactor` trait / `TriggerSource` trait / 压缩 hook**：
 
@@ -319,12 +319,12 @@ impl Agent { pub fn set_context_window(&mut self, window: usize); }  // 与既�
 | **`crates/ys-model/src/request.rs:7-16`** | `ModelRequest` | **+`tool_choice: Option<String>`**（`#[serde(default)]`）—— 评审 R1，需 ADR 补记 |
 | **`adapters/model-openai-compatible/src/lib.rs:400-420`** | 请求序列化 | `tool_choice` 直通（API 顶层参数，**不进 prompt 前缀、不影响缓存**）—— 评审 R1 |
 | **`crates/ys-loop/src/compact.rs`** | 摘要请求构造 | **复用活对话前缀**：不改 `system`、不改 `tools`，摘要指令作**最后一条 user 消息** + **`tool_choice: Some("none")`** —— K-1 / R1 |
-| `apps/coding-agent/src/provider.rs:9-14, 69-88` | `ProviderInfo` / `new()` | +`context_window: Option<usize>`；deepseek/minimax 填值，`custom` = `None`（见风险 4） |
-| `apps/coding-agent/src/config.rs` | 字段 / 新方法 | `context_window`/`compaction` 覆盖 + `load_user_config` + `context_window()` |
-| `apps/coding-agent/src/main.rs` | `build_agent`(258-269) + 3 个调用点 | +`limits` 形参 → `.limits(limits)`；`main` 里紧随 `load_auth` 后加载 config.json |
-| `apps/coding-agent/src/app_loop.rs` | `Prompt` 臂开头(100-102) | 一行 `agent.set_context_window(config.context_window())` |
+| `apps/ys-agent/src/provider.rs:9-14, 69-88` | `ProviderInfo` / `new()` | +`context_window: Option<usize>`；deepseek/minimax 填值，`custom` = `None`（见风险 4） |
+| `apps/ys-agent/src/config.rs` | 字段 / 新方法 | `context_window`/`compaction` 覆盖 + `load_user_config` + `context_window()` |
+| `apps/ys-agent/src/main.rs` | `build_agent`(258-269) + 3 个调用点 | +`limits` 形参 → `.limits(limits)`；`main` 里紧随 `load_auth` 后加载 config.json |
+| `apps/ys-agent/src/app_loop.rs` | `Prompt` 臂开头(100-102) | 一行 `agent.set_context_window(config.context_window())` |
 | 同上 | `Request::Compact` 臂(173-175) | 传 window + policy |
-| `apps/coding-agent/src/capabilities.rs` | `compact`(194-200) + 测试 | 签名改 `(wiring, policy, window)`；调 M1；**无 model 时明确提示，绝不静默退回 `clear_session`** |
+| `apps/ys-agent/src/capabilities.rs` | `compact`(194-200) + 测试 | 签名改 `(wiring, policy, window)`；调 M1；**无 model 时明确提示，绝不静默退回 `clear_session`** |
 | `crates/ys-tui-coding/src/app.rs` | `apply_event`(88-150) | +2 臂 → `TranscriptLine::System`（失败用 `Error`）。`transcript.rs`/`draw.rs` 零改动 |
 | `docs/adr/0017-*.md` | **新增** | 决策记录（见下） |
 

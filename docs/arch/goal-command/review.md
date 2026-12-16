@@ -98,7 +98,7 @@ R1 比例未实测。这三条不是文档缺陷，而是**已知缺口**，不�
 追问循环体在 `app_loop.rs:812-895`，其内部**不读取 `requests`**：
 
 ```
-$ awk 'NR>=812 && NR<=895' apps/coding-agent/src/app_loop.rs | grep -n "recv()\|requests\."
+$ awk 'NR>=812 && NR<=895' apps/ys-agent/src/app_loop.rs | grep -n "recv()\|requests\."
   → 无：循环内不轮询 requests
 ```
 

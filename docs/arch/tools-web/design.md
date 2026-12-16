@@ -182,7 +182,7 @@ host 拒 `localhost`/`*.localhost`/`*.local`/**无点单标签**；IP 字面量�
 - **第 4 档是诚实的降级，不是「内存文件」**：内存里的「文件」**没有消费者**（`read`/`grep` 够不着）→ 只回头部 + 明说。
 - **落盘用 tmp + rename，tmp 名必须唯一**（`<name>.<pid>.<进程内原子序号>.tmp`）—— 否则**跨进程**（多实例 / 并行测试）
   同 URL 并发写会**互相截断或 rename 失败**。项目已有此硬约定，照搬。
-- **同族的既有 bug 一并修**：`apps/coding-agent/src/main.rs::sessions_dir()` 用
+- **同族的既有 bug 一并修**：`apps/ys-agent/src/main.rs::sessions_dir()` 用
   `unwrap_or_else(|| PathBuf::from(".yushan/sessions"))`（**相对路径**）→ 无 HOME 时**会话文件落进用户仓库**。
   同一契约适用，**本切片同批修**（比 fetched 更严重：会话文件是用户数据）。
 

@@ -1,4 +1,4 @@
-//! 端到端测试：agent 用全部 4 个工具（Write、Bash、Edit、Read）完成任务；`#[ignore]`，运行需 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`（`cargo test -p ys-coding-agent e2e_tools -- --ignored --nocapture`）。
+//! 端到端测试：agent 用全部 4 个工具（Write、Bash、Edit、Read）完成任务；`#[ignore]`，运行需 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`（`cargo test -p ys-agent e2e_tools -- --ignored --nocapture`）。
 
 use std::path::PathBuf;
 use ys_event::NoopEventSink;

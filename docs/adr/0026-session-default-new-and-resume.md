@@ -21,7 +21,7 @@ accepted（2026-10-07）· **修订（2026-10-07，review 后）**：见
 
 - **需求**（原话）：「考虑 coding-agent 的 session 管理，默认不 resume 而是使用新的 session。
   可以通过 resume 选项提供 resume session 的支持。」
-- **现状**：`Wiring::persistent`（`apps/coding-agent/src/wiring.rs`）启动即 `latest_session_path()`
+- **现状**：`Wiring::persistent`（`apps/ys-agent/src/wiring.rs`）启动即 `latest_session_path()`
   取文件名最大者恢复 —— 用户**没有「开新的」入口**；`-p` / `--json` 用 `Wiring::ephemeral`
   （`MemorySession`，不落盘）。
 - **JSONL 只存 `Message`**（`crates/ys-session/src/jsonl.rs`，一行一条），无任何会话级元数据；
@@ -111,7 +111,7 @@ provider 无凭证时**降级而非失败**（不挡起屏）。`TurnStats` 用 
 - **`/compact` 与 meta**：靠 `JsonlSession` 的「先写 meta」保证，须**变异测试**钉死（删 meta 写分支 → 红）。
 - **协议新增** `Request::SetThinking { visible: bool }`（`ys-protocol`）+ `CodingView.thinking_visible`
   初值 —— `ys-tui-coding` 仍不依赖 `ys-runtime`，依赖方向不破。
-- **新增文件** `crates/ys-session/src/meta.rs`、`apps/coding-agent/src/sessions.rs`；
+- **新增文件** `crates/ys-session/src/meta.rs`、`apps/ys-agent/src/sessions.rs`；
   改 `jsonl.rs` / `lib.rs` / `wiring.rs` / `main.rs` / `app_loop.rs` / `request.rs` / `view.rs` / `app.rs`。
 - 方案对比与实施步骤：[`../arch/session-default-new/design.md`](../arch/session-default-new/design.md)；
   需求上下文：[`../arch/session-default-new/context.md`](../arch/session-default-new/context.md)；

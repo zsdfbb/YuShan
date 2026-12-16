@@ -4,7 +4,7 @@
 
 - **对象**：设计方案 `docs/arch/runtime-resume/design.md` + 决策 `docs/adr/0033-runtime-resume-command.md`
 - **维度**：全量（可行性 / 可维护性 / 可理解性 / 性能与可靠性）
-- **来源**：design.md + context.md + 三份候选 + **直接读码交叉核对**（`apps/coding-agent` / `crates/ys-tui-coding` / `crates/ys-protocol` / `crates/ys-session`）
+- **来源**：design.md + context.md + 三份候选 + **直接读码交叉核对**（`apps/ys-agent` / `crates/ys-tui-coding` / `crates/ys-protocol` / `crates/ys-session`）
 - **方法**：两轮**独立对抗性复核**（一轮攻可行性/错误处理/并发/资源，一轮攻可理解性/性能/否决理由），
   再与设计自述交叉验证；每条标注**核实**（读了代码）或**推断**
 - **日期**：2026-10-10

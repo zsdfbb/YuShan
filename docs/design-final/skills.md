@@ -16,14 +16,14 @@ coding agent 支持 **skills**：启动期扫描 `SKILL.md`（自写 frontmatter
 
 | 路径 | 角色 | 新建？ |
 |---|---|---|
-| `apps/coding-agent/src/skills.rs` | **M1 领域逻辑**（全部）：`scan` / frontmatter 子集解析 / `catalogue` / `load_body` / `expand_invocation` / `escape_xml`。纯数据、**不 print**、不读 env | ✅ 新建（~1750 行，含 34 条测试） |
-| `apps/coding-agent/tests/skills_cli.rs` | T14：skill 诊断在 `-p` / `--json` 下的**去向**（子进程、无凭证） | ✅ 新建（3 条） |
-| `apps/coding-agent/tests/e2e_skills.rs` | T15：R8 对账 —— 真实 `Usage.input_tokens` 差 vs 静态估算 | ✅ 新建（`#[ignore]`，**已校准**：真实/估算 = 0.704，见下） |
-| `apps/coding-agent/src/main.rs` | 启动期装配（扫描 / 归一 / 提示合并 / `fixed_prompt_tokens`）；`-p` / `--json` 的 `expand_task` | 改 |
-| `apps/coding-agent/src/prompt.rs` | `build_system_prompt(…, &Catalogue)` 末尾追加 `<available_skills>`；`has_custom_prompt` | 改 |
-| `apps/coding-agent/src/config.rs` | `Config.skills` / `skills_omitted`；`default_skill_roots` / `load_skills` | 改 |
-| `apps/coding-agent/src/view.rs` | `build_view` 透传 `skills` / `skills_omitted`，**并在此过滤 `user_invocable`** | 改 |
-| `apps/coding-agent/src/app_loop.rs` | `Request::Prompt` 臂里**唯一**的展开点 `expand_skill_invocation` | 改 |
+| `apps/ys-agent/src/skills.rs` | **M1 领域逻辑**（全部）：`scan` / frontmatter 子集解析 / `catalogue` / `load_body` / `expand_invocation` / `escape_xml`。纯数据、**不 print**、不读 env | ✅ 新建（~1750 行，含 34 条测试） |
+| `apps/ys-agent/tests/skills_cli.rs` | T14：skill 诊断在 `-p` / `--json` 下的**去向**（子进程、无凭证） | ✅ 新建（3 条） |
+| `apps/ys-agent/tests/e2e_skills.rs` | T15：R8 对账 —— 真实 `Usage.input_tokens` 差 vs 静态估算 | ✅ 新建（`#[ignore]`，**已校准**：真实/估算 = 0.704，见下） |
+| `apps/ys-agent/src/main.rs` | 启动期装配（扫描 / 归一 / 提示合并 / `fixed_prompt_tokens`）；`-p` / `--json` 的 `expand_task` | 改 |
+| `apps/ys-agent/src/prompt.rs` | `build_system_prompt(…, &Catalogue)` 末尾追加 `<available_skills>`；`has_custom_prompt` | 改 |
+| `apps/ys-agent/src/config.rs` | `Config.skills` / `skills_omitted`；`default_skill_roots` / `load_skills` | 改 |
+| `apps/ys-agent/src/view.rs` | `build_view` 透传 `skills` / `skills_omitted`，**并在此过滤 `user_invocable`** | 改 |
+| `apps/ys-agent/src/app_loop.rs` | `Request::Prompt` 臂里**唯一**的展开点 `expand_skill_invocation` | 改 |
 | `crates/ys-tui-coding/src/{view,commands,completion,events,lib}.rs` | `CodingView.skills`；`parse_with_skills` / `help_text_with_skills`；补全候选两段；`SkillEntry` 导出 | 改 |
 | `crates/ys-component/src/limits.rs` | `RunLimits.fixed_prompt_tokens`（默认 0） | 改 |
 | `crates/ys-loop/src/basic.rs` | Step 4b 触发含固定开销 + **R5 早退** | 改 |
@@ -32,7 +32,7 @@ coding agent 支持 **skills**：启动期扫描 `SKILL.md`（自写 frontmatter
 `crates/ys-protocol`、`crates/ys-tui-coding/src/{draw,prompter}.rs`（这两处测试里的 `CodingView`
 字面量走 `..CodingView::for_test()`，加字段不需要它们改 —— 设计计划 §4 D4 预判的「9 处穷尽字面量
 都要显式补字段」**未发生**，实际只有 `view.rs` 的 `Default` / `for_test` 与
-`apps/coding-agent/src/view.rs:71` 需要动）。
+`apps/ys-agent/src/view.rs:71` 需要动）。
 
 ## 实际形态
 
@@ -109,7 +109,7 @@ This runtime has no subagents and no plan mode — ignore instructions that ask 
 
 ## 接口
 
-`apps/coding-agent/src/skills.rs` 的公开面（照实际签名）：
+`apps/ys-agent/src/skills.rs` 的公开面（照实际签名）：
 
 ```rust
 pub const DEFAULT_BUDGET_BYTES: usize = 32 * 1024;   // 整表字节安全阀（默认，今天恒不触发）
@@ -236,7 +236,7 @@ pub fn expand_invocation(text: &str, skills: &[SkillEntry]) -> Option<String>;
 ## R8 对账结果（2026-09-21 实测，已校准）
 
 用真实凭证（`~/.yushan/auth.json` 的 minimax + `state.json` 的 `MiniMax-M3`）跑
-`cargo test -p ys-coding-agent --test e2e_skills -- --ignored --nocapture`：
+`cargo test -p ys-agent --test e2e_skills -- --ignored --nocapture`：
 
 | 指标 | 值 |
 |---|---|
@@ -315,7 +315,7 @@ skills 落地后补的第四个**用户可见面**（此前三个：`/help` 只�
 
 ## 测试资产
 
-- `apps/coding-agent/src/skills.rs`：**34 条** —— 四种值形态（裸/引号/`>`/`>-`/`|` + 顶格 key 终止续行）、
+- `apps/ys-agent/src/skills.rs`：**34 条** —— 四种值形态（裸/引号/`>`/`>-`/`|` + 顶格 key 终止续行）、
   `description` 缺失或空 ⇒ 不加载、CRLF/BOM、command=目录名 vs label=name、流集合丢弃 + 诊断、
   有界读（4 KB 边界切在多字节字符中间 + 1 MB 非法 UTF-8 尾巴）、**「闭合符落在 4 KB 之后 ⇒ 不加载」**
   （专门抓「全量读」实现）、project > user 整条替换、`catalogue` **与输入顺序无关**（正/逆序逐字节相同）、
@@ -326,13 +326,13 @@ skills 落地后补的第四个**用户可见面**（此前三个：`/help` 只�
   `Err`。**模块内注释列了 6 条实测跑过的变异注入**（去掉 description 守卫 / 对调 `Scope::priority` /
   `BTreeMap` 换保序 `Vec` / 去掉 `escape_xml` 的 `<` / `read_prefix` 换 `fs::read` /
   注释掉目录名检查）。
-- `apps/coding-agent/tests/skills_cli.rs`：**3 条**（子进程 + per-child env，**不碰父进程 env**，
+- `apps/ys-agent/tests/skills_cli.rs`：**3 条**（子进程 + per-child env，**不碰父进程 env**，
   套 30s 超时防挂死）—— `-p` 下遮蔽与非法值两类诊断**进 stderr 且 stdout 为空**；
   `--json` 下 **stdout 逐行纯 JSON 且为空**；无 skills 目录 / 空目录时**零诊断且两次 stderr 逐字节相同**。
-- `apps/coding-agent/tests/e2e_skills.rs`：**1 条 `#[ignore]`** —— R8 对账（真实 `usage` 差 vs
+- `apps/ys-agent/tests/e2e_skills.rs`：**1 条 `#[ignore]`** —— R8 对账（真实 `usage` 差 vs
   `estimate_text_tokens`，比值打印给人看；provider 不回报 usage 时**只打印「未校准」**、不做断言）。
   **已于 2026-09-21 用真实凭证跑通并回写比值**（见上文「R8 对账结果」）。
-- `apps/coding-agent/src/{main,prompt,config,view,app_loop}.rs`：启动提示四源合并 / R5 提示触发的
+- `apps/ys-agent/src/{main,prompt,config,view,app_loop}.rs`：启动提示四源合并 / R5 提示触发的
   两侧边界 / 自定义 prompt 提示的两个必要条件 / `-p` task 展开 / **严格前缀不变量** /
   skill 段内容契约（三句承重前言）/ 门控（无 `read` 或空目录 ⇒ 一字不加）/ `default_skill_roots`
   的顺序与去重 / `load_skills` 尊重 roots 顺序 / `fixed_prompt_tokens` 由 prompt + 工具表派生 /

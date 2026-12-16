@@ -1,6 +1,6 @@
 # 0036 — 不设人为输出上限：主循环请求省略 `max_tokens`，交由 provider 自身的模型上限
 
-去掉 coding-agent 写死的单次输出上限：`apps/coding-agent/src/main.rs` 构造模型时的
+去掉 coding-agent 写死的单次输出上限：`apps/ys-agent/src/main.rs` 构造模型时的
 `OpenAICompatibleConfig.max_tokens` 由 `Some(4096)` 改为 **`None`**。主循环请求
 （`ModelRequest.max_tokens` 也是 `None`）经适配器的 `config.max_tokens.or(request.max_tokens)`
 解析为 `None` ⇒ `ChatCompletionRequest` 的 `max_tokens` 字段**整条不序列化** ⇒ 请求交给

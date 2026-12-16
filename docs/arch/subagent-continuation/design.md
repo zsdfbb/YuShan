@@ -85,7 +85,7 @@
 **不复用完整状态板**（它是 ADR-0054 的 P1 项），本轮只需要一个**进程级计数**：
 
 ```rust
-// apps/coding-agent/src/subagent.rs
+// apps/ys-agent/src/subagent.rs
 /// 进程级的「在跑子 agent 数」—— **不是** runner 的字段（runner 每回合新建）。
 ///
 /// 与 `PendingResults` 并列、同样以 `Arc` 经 `SubagentSetup` 跨 `/resume` 重建共享。
@@ -294,7 +294,7 @@ runner，runner drop ⇒ 取消」。**这与实现相反**（`tokio::spawn` 是
 > 后台任务**不与 runner 同生命周期**（`tokio::spawn` 分离任务）：回合结束后仍会继续跑，
 > 结果经 `PendingResults` 跨回合送达。取消靠 `ChildBoundary` 的 `is_aborted` 透传与子预算 watchdog。
 
-### 4.3 `apps/coding-agent/src/subagent.rs`（+45 行）
+### 4.3 `apps/ys-agent/src/subagent.rs`（+45 行）
 
 1. `LiveSubagents` / `LiveGuard`（§2.2）；
 2. `SubagentSetup` 加 `live: Arc<LiveSubagents>` 字段，与 `results` 并列以 `Arc` 跨重建共享；
@@ -312,7 +312,7 @@ runner，runner drop ⇒ 取消」。**这与实现相反**（`tokio::spawn` 是
 > **`enter()` 的位置必须早于解析模型之后、`tokio::spawn` 之前** —— 否则「已 spawn 但未计数」
 > 的窗口里父回合可能收场。
 
-### 4.4 `apps/coding-agent/src/app_loop.rs`（+35 行 / 2 处）
+### 4.4 `apps/ys-agent/src/app_loop.rs`（+35 行 / 2 处）
 
 1. **每回合刷新 `subagent_wait`**：与 `set_context_window` 同一处（`run_turn_once` 开头），
    取 `min(config.subagent_wait(), 剩余 deadline)`；
@@ -331,7 +331,7 @@ runner，runner drop ⇒ 取消」。**这与实现相反**（`tokio::spawn` 是
 而多跑一轮的代价在一次等待里最多一次，可接受；若要精确区分，`BoundaryDrain` 需加变体，
 影响 4 个匹配点，留 P1）。
 
-### 4.6 提示词（`apps/coding-agent/src/prompt.rs`，+8 行）
+### 4.6 提示词（`apps/ys-agent/src/prompt.rs`，+8 行）
 
 `subagent_async` 段（`:321-332`）三处：
 

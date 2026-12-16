@@ -310,5 +310,5 @@ if (L.size > 0) {   // 有工具在飞
 - 验证软提醒有效性：把 `General` 阈值设 50，跑几个真实派发，对比轮数分布。
   这是区分「提醒生效」与「模型自然收敛」的唯一办法。
 - 未澄清问题 2（`bash` 挂死）与本次改动正交，建议单独走 `diagnose`。
-- 实现落点集中在 `apps/coding-agent/src/subagent.rs` 的 `child_limits_for`，
+- 实现落点集中在 `apps/ys-agent/src/subagent.rs` 的 `child_limits_for`，
   不涉及 `crates/` 的默认值改动 ⇒ 改动面小。

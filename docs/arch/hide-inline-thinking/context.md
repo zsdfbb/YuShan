@@ -32,7 +32,7 @@
 | **Xiaomi MiMo** | 独立字段 `reasoning_content` | 本仓库**尚无该 provider**；pi changelog 记录 MiMo thinking 模式多轮用 `reasoning_content` 回放（#4678） | **不需要** |
 | **MiniMax** | **内容内联标签** | `ProviderCompat::minimax()` 的 `has_reasoning_content = false`，标签**原样进对话** | **需要** |
 
-MiniMax 是**本仓库内有真凭实据的一例**：`tmp/skill-probe/`（真实 `ys-coding-agent --json` + 真实凭证，
+MiniMax 是**本仓库内有真凭实据的一例**：`tmp/skill-probe/`（真实 `ys-agent --json` + 真实凭证，
 模型 MiniMax-M3）的输出中，`content` 里是**多段**内联思考，标签后再接正文：
 
 ```text
@@ -67,7 +67,7 @@ MiniMax 是**本仓库内有真凭实据的一例**：`tmp/skill-probe/`（真�
 | 适配器 | `adapters/model-openai-compatible/src/lib.rs` | 解析 SSE，边收边 emit `ModelEvent`；流末收敛 `ContentBlock::Text` |
 | 通用循环 | `crates/ys-loop/src/basic.rs` | `Forwarder` 把 `ModelEvent` 1:1 映射为 `AgentEvent` |
 | TUI | `crates/ys-tui-coding/` | `App` 累积 transcript；`draw.rs` 渲染；`commands.rs` 处理 `/thinking`、`/copy` |
-| 应用 | `apps/coding-agent/src/main.rs` | `-p` / `--json` 消费事件；退出时回放 transcript |
+| 应用 | `apps/ys-agent/src/main.rs` | `-p` / `--json` 消费事件；退出时回放 transcript |
 
 ### 核心抽象
 

@@ -13,7 +13,7 @@ accepted（2026-10-25）—— **已实施**：5 套内置主题（`ayu-mirage` 
 `cache.rs`（`RenderCache::set_theme`）、`layout.rs`（`sync` 的 `theme` 判据）、
 `app.rs`（`App::set_theme` 唯一失效入口）、`commands.rs` / `run.rs` / `events.rs`（`/theme` 三态与浮层）、
 `crates/ys-protocol/src/request.rs`（`SetTheme { theme: String }`）、
-`apps/coding-agent/src/{state,view,app_loop,capabilities}.rs`（持久化与视图透传）。
+`apps/ys-agent/src/{state,view,app_loop,capabilities}.rs`（持久化与视图透传）。
 
 ## 背景与问题
 
@@ -195,16 +195,16 @@ accepted（2026-10-25）—— **已实施**：5 套内置主题（`ayu-mirage` 
 | 两个记忆都被作废（直接断言 `total_rows() == 0`） | `app.rs` `test_set_theme_invalidates_both_caches` |
 | `/theme` 三态；本地生效 + 恰好一条 `SetTheme` | `commands.rs` `test_theme_parse_three_forms`；`events.rs` `test_theme_command_applies_locally_and_syncs_once` |
 | 浮层 `Esc` 还原、`Enter` 确认、环形移动 | `run.rs` `test_theme_modal_escape_restores_opened_with` / `test_theme_modal_confirm_requests_set_theme` / `test_theme_modal_wraps_around` |
-| 旧 `state.json`（无 `theme` 键）仍可解析且不丢老字段 | `apps/coding-agent/src/state.rs` `test_old_state_without_theme_keeps_last_model` |
-| `state.json` → 视图 → `App`；未知主题名回落默认 | `apps/coding-agent/src/view.rs` `test_state_theme_reaches_view_and_app` |
-| `SetTheme` 真落盘、真更新镜像、非法名不改镜像 | `apps/coding-agent/src/app_loop.rs` `theme_request_persists_and_updates_mirror` |
-| `/login`、`/logout` 不清掉 `theme` | `apps/coding-agent/src/capabilities.rs` `test_login_and_logout_preserve_theme` |
+| 旧 `state.json`（无 `theme` 键）仍可解析且不丢老字段 | `apps/ys-agent/src/state.rs` `test_old_state_without_theme_keeps_last_model` |
+| `state.json` → 视图 → `App`；未知主题名回落默认 | `apps/ys-agent/src/view.rs` `test_state_theme_reaches_view_and_app` |
+| `SetTheme` 真落盘、真更新镜像、非法名不改镜像 | `apps/ys-agent/src/app_loop.rs` `theme_request_persists_and_updates_mirror` |
+| `/login`、`/logout` 不清掉 `theme` | `apps/ys-agent/src/capabilities.rs` `test_login_and_logout_preserve_theme` |
 | 协议往返（变体名 + 字段名 + 逐字节保真） | `ys-protocol/src/request.rs` `test_request_set_theme_roundtrip` |
 
 **变异测试**：`python3 scripts/theme-mutation.py` 三条注入（M1 删 `App::set_theme` 里的
 `md_cache.set_theme` → 缓存用例红；M2 `login` 整份重建 `AppState` 清掉 `theme` → 能力用例红；
 M3 `theme_modal_step` 的 `Esc` 改成 `Confirm` → 还原用例红），且只认「预期用例名出现在 FAILED 列表」
-（防「空测试骗过」）。`ys-coding-agent` **没有 lib target**，对该 crate 必须用 `--bins`，
+（防「空测试骗过」）。`ys-agent` **没有 lib target**，对该 crate 必须用 `--bins`，
 否则 `cargo test --lib` 显示「running 0 tests」而静默通过。
 
 **真实终端的观感仍是人工项**：5 套的对比度、浮层无黑洞、`✓` / `✗` 可辨、markdown 各元素可读 ——

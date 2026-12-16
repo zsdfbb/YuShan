@@ -261,7 +261,7 @@ token 作为约束（不得显著变差，方向应更省）。
 
 ### 6.1 A1 度量
 
-**落点**：`apps/coding-agent/src/round_clock.rs`（已接收 `RoundStarted` / `ToolCall` /
+**落点**：`apps/ys-agent/src/round_clock.rs`（已接收 `RoundStarted` / `ToolCall` /
 `ToolResult` / `RoundUsage`，`round_clock.rs:139-305`）。
 
 ```rust
@@ -308,7 +308,7 @@ input_med=121344 cache_pct=98
 
 ### 6.3 A3 批处理指引
 
-`apps/coding-agent/src/prompt.rs:227-245`：
+`apps/ys-agent/src/prompt.rs:227-245`：
 
 - 保留「read-only calls in a batch run in parallel」。
 - 明确给出形状：**一次消息里发 2–4 个彼此独立的调用**；`read` 用 `paths=[...]`、
@@ -359,7 +359,7 @@ const SINGLE_CALL_NUDGE_PROMPT: &str =
 
 ### 6.5 A5 有效窗口上限
 
-**落点**：`apps/coding-agent/src/config.rs:275-307`（四级窗口解析）。
+**落点**：`apps/ys-agent/src/config.rs:275-307`（四级窗口解析）。
 
 ```rust
 pub const DEFAULT_CONTEXT_CAP_TOKENS: usize = 200_000;
@@ -374,14 +374,14 @@ impl Config {
 
 生产调用点全部换成 effective：
 
-- `apps/coding-agent/src/main.rs:1048`（`limits.context_window`）
-- `apps/coding-agent/src/main.rs:1053`（`max_turn_tool_result_tokens = effective/4`）
-- `apps/coding-agent/src/app_loop.rs:798`（`/compact`）
-- `apps/coding-agent/src/app_loop.rs:1340`（每回合 `set_context_window`）
+- `apps/ys-agent/src/main.rs:1048`（`limits.context_window`）
+- `apps/ys-agent/src/main.rs:1053`（`max_turn_tool_result_tokens = effective/4`）
+- `apps/ys-agent/src/app_loop.rs:798`（`/compact`）
+- `apps/ys-agent/src/app_loop.rs:1340`（每回合 `set_context_window`）
 
 **展示口径（评审 R3）**：`agent.context_window()` 直接读 `limits.context_window`
 （`crates/ys-runtime/src/agent.rs:160-162`），TUI `/status` 由它渲染
-（`apps/coding-agent/src/view.rs:158`）。因此设了上限后界面会显示 200k。
+（`apps/ys-agent/src/view.rs:158`）。因此设了上限后界面会显示 200k。
 **这是有意的**，但必须同时显示声明值，避免用户误以为模型只有 200k：
 
 ```

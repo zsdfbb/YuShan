@@ -11,16 +11,16 @@
 
 结论先行（四条，按承重程度排）：
 
-1. **派发侧已经有「换一张表 = 换一个角色」的成型先例，且设计文档明确留了这个口子**：`SubagentMode::Explore` 与 `General` 的全部差别只有三处 —— 工具表过滤、系统提示串、预算覆盖（`crates/ys-tool/src/subagent.rs:6-14`；`apps/coding-agent/src/subagent.rs:1189-1198` 的 `child_tools`、`:1206-1209` 的 prompt 二选一、`:1124-1136` 的 `child_limits_for`）。`docs/arch/subagent/design.md:647` 原话是「**子 agent 的能力 = 创建时给它的工具表** …… 将来若要只读子 agent，**不需要新机制** —— 只是换一张表」。**故「自定义角色被派发」本质是把这条硬编码分叉改成数据。**
+1. **派发侧已经有「换一张表 = 换一个角色」的成型先例，且设计文档明确留了这个口子**：`SubagentMode::Explore` 与 `General` 的全部差别只有三处 —— 工具表过滤、系统提示串、预算覆盖（`crates/ys-tool/src/subagent.rs:6-14`；`apps/ys-agent/src/subagent.rs:1189-1198` 的 `child_tools`、`:1206-1209` 的 prompt 二选一、`:1124-1136` 的 `child_limits_for`）。`docs/arch/subagent/design.md:647` 原话是「**子 agent 的能力 = 创建时给它的工具表** …… 将来若要只读子 agent，**不需要新机制** —— 只是换一张表」。**故「自定义角色被派发」本质是把这条硬编码分叉改成数据。**
 
-2. **「当主 agent 用」今天完全没有接缝，但主 agent 的重建路径已经存在**：`Agent` 是不可变的装配产物（`crates/ys-runtime/src/agent.rs:51-59`：`loop_impl / registry / limits / cwd / workspace_root / approval / system_prompt`），切换只能**整体重建**。全仓唯一的生产重建点是 `apply_resumed_workspace`（`apps/coding-agent/src/app_loop.rs:1403`，`:1439` 调 `factory.build(&target_path)`），它在 `/resume` 换工作区时正是同时替换 `agent` + `subagent`（`:1440-1441`）。**「切主 agent」需要的机械动作与它一一对应**，缺的只是「换角色」这个维度的输入与持久化。
+2. **「当主 agent 用」今天完全没有接缝，但主 agent 的重建路径已经存在**：`Agent` 是不可变的装配产物（`crates/ys-runtime/src/agent.rs:51-59`：`loop_impl / registry / limits / cwd / workspace_root / approval / system_prompt`），切换只能**整体重建**。全仓唯一的生产重建点是 `apply_resumed_workspace`（`apps/ys-agent/src/app_loop.rs:1403`，`:1439` 调 `factory.build(&target_path)`），它在 `/resume` 换工作区时正是同时替换 `agent` + `subagent`（`:1440-1441`）。**「切主 agent」需要的机械动作与它一一对应**，缺的只是「换角色」这个维度的输入与持久化。
 
-3. **装配接缝只有一处，但它被三条路径共享，且带两个硬锚点**：工具表唯一装配接缝是 `toolset::build_tools(workspace, web)`（`apps/coding-agent/src/toolset.rs:78`），签名零策略参数；生产构建点只有 `assembly::AgentFactory::build`（`apps/coding-agent/src/assembly.rs:120`，装配父表 + 子表 + explore 表）与派发期 `child_tools`（`apps/coding-agent/src/subagent.rs:1189`，每次派发**重建**一次）。两个硬锚点：
-   - **前缀指纹**：`prefix_fingerprint_is_anchored_and_stable`（`apps/coding-agent/src/toolset.rs:559`，锚值 `:648` / `:653`）；基础表恒 11 元（`:563`）。
-   - **子表 JSON 必须是父表 JSON 的字节前缀**（`apps/coding-agent/src/toolset.rs:648-661` 的断言，`assembly.rs:156-184` 的追加顺序契约）。
+3. **装配接缝只有一处，但它被三条路径共享，且带两个硬锚点**：工具表唯一装配接缝是 `toolset::build_tools(workspace, web)`（`apps/ys-agent/src/toolset.rs:78`），签名零策略参数；生产构建点只有 `assembly::AgentFactory::build`（`apps/ys-agent/src/assembly.rs:120`，装配父表 + 子表 + explore 表）与派发期 `child_tools`（`apps/ys-agent/src/subagent.rs:1189`，每次派发**重建**一次）。两个硬锚点：
+   - **前缀指纹**：`prefix_fingerprint_is_anchored_and_stable`（`apps/ys-agent/src/toolset.rs:559`，锚值 `:648` / `:653`）；基础表恒 11 元（`:563`）。
+   - **子表 JSON 必须是父表 JSON 的字节前缀**（`apps/ys-agent/src/toolset.rs:648-661` 的断言，`assembly.rs:156-184` 的追加顺序契约）。
    ⇒ 任何「按角色换工具表」都必须做成**装配期预建的多张表**，绝不能改成「每次派发动态裁表」（`docs/TODO.md:84-86` 已经把这条写成落地约束）。
 
-4. **最贵的一处不是工具表，是「身份 / 归属」四处分散且互不相干**：模型侧拿到的身份只有系统提示串（`build_system_prompt` / `build_explore_prompt`，`apps/coding-agent/src/prompt.rs:8`、`:82`），事件侧的身份只有 `Source`（`crates/ys-protocol/src/envelope.rs:13`，且 `Source::agent()` 是唯一构造，`:13-16`），会话侧的身份只有 `SessionMeta.model / provider / effort`（`crates/ys-session/src/meta.rs:33-40`，**无角色字段**），UI 侧只有 `CodingView` 的显示串。⇒ **「当前是哪个 agent」今天没有任何单一真值**，这是本需求最需要在设计阶段定形的一块。
+4. **最贵的一处不是工具表，是「身份 / 归属」四处分散且互不相干**：模型侧拿到的身份只有系统提示串（`build_system_prompt` / `build_explore_prompt`，`apps/ys-agent/src/prompt.rs:8`、`:82`），事件侧的身份只有 `Source`（`crates/ys-protocol/src/envelope.rs:13`，且 `Source::agent()` 是唯一构造，`:13-16`），会话侧的身份只有 `SessionMeta.model / provider / effort`（`crates/ys-session/src/meta.rs:33-40`，**无角色字段**），UI 侧只有 `CodingView` 的显示串。⇒ **「当前是哪个 agent」今天没有任何单一真值**，这是本需求最需要在设计阶段定形的一块。
 
 ---
 
@@ -37,7 +37,7 @@ ys-loop                                  （BasicLoop）
    ↑
 ys-runtime                               （AgentBuilder + 无状态 Agent + AgentPorts）
    ↑
-apps/coding-agent                        （接线器：装配工厂 + 三信道 + 两线程）
+apps/ys-agent                        （接线器：装配工厂 + 三信道 + 两线程）
    └── ys-tui-coding                      （独立 crate，不依赖 ys-runtime）
 ```
 
@@ -53,16 +53,16 @@ apps/coding-agent                        （接线器：装配工厂 + 三信道
 | `ToolContext` | `crates/ys-tool/src/context.rs:8-20` | `boundary / cwd / workspace_root / summarizer / subagent / tool_budget` | 派发能力的挂载点（`with_subagent`，`:45`） |
 | `AgentPorts` | `crates/ys-runtime/src/agent.rs:13-31` | `model / session / events / boundary / subagent` | 一次 `run_turn` 的全部外部端口 |
 | `Agent`（无状态不可变） | `crates/ys-runtime/src/agent.rs:51-59` | `loop_impl / registry / limits / cwd / workspace_root / approval / system_prompt` | **不可热改** ⇒ 换角色 = 重建 |
-| `AgentFactory` | `apps/coding-agent/src/assembly.rs:22-47`、`:120` | 持有工作区无关的量，`build(&workspace) -> BuiltAgent` | **唯一装配接缝**；已持 `catalogue` / `limits` / `child_budget` / `subagents_dir` 等 |
-| `BuiltAgent` | `apps/coding-agent/src/assembly.rs:50-65` | `agent / subagent / limits / hint / tool_specs` | 返回值即「一次完整装配」 |
-| `SubagentSetup` | `apps/coding-agent/src/subagent.rs:804-823` | `child_prompt / explore_prompt / child_limits / child_budget / workspace / web / dir / model_cache / results / live / turn / handles` | 装配期冻结的派发输入 ⇒ **目前只够装两个角色** |
-| `AppSubagentRunner` | `apps/coding-agent/src/subagent.rs:717-744` | 每回合构造一份（`make_runner`，`:889`） | 派发计数器天然 per-turn |
-| `ChildTask` | `apps/coding-agent/src/subagent.rs:1169-1188` | 一次子执行的全部 owned 输入 | 角色选择在此折进 `child_tools` / prompt / budget 三处 |
+| `AgentFactory` | `apps/ys-agent/src/assembly.rs:22-47`、`:120` | 持有工作区无关的量，`build(&workspace) -> BuiltAgent` | **唯一装配接缝**；已持 `catalogue` / `limits` / `child_budget` / `subagents_dir` 等 |
+| `BuiltAgent` | `apps/ys-agent/src/assembly.rs:50-65` | `agent / subagent / limits / hint / tool_specs` | 返回值即「一次完整装配」 |
+| `SubagentSetup` | `apps/ys-agent/src/subagent.rs:804-823` | `child_prompt / explore_prompt / child_limits / child_budget / workspace / web / dir / model_cache / results / live / turn / handles` | 装配期冻结的派发输入 ⇒ **目前只够装两个角色** |
+| `AppSubagentRunner` | `apps/ys-agent/src/subagent.rs:717-744` | 每回合构造一份（`make_runner`，`:889`） | 派发计数器天然 per-turn |
+| `ChildTask` | `apps/ys-agent/src/subagent.rs:1169-1188` | 一次子执行的全部 owned 输入 | 角色选择在此折进 `child_tools` / prompt / budget 三处 |
 | `Source` / `Envelope` | `crates/ys-protocol/src/envelope.rs:13-16`、`:47-52` | `Source(Arc<str>)`，唯一构造 `Source::agent()` | **身份缝**；子事件不进父流（ADR-0022），故今天只有单值 |
 | `SessionMeta` | `crates/ys-session/src/meta.rs:22-52` | `provider / model / effort / workspace / …` | **无角色字段**；`workspace` 是「会话绑定可重建量」的现成先例（`:49-51`） |
 | `Request`（UI→app） | `crates/ys-protocol/src/request.rs:10` | `SetModel / SetEffort / SetTheme / ResumeSession / …` 穷尽 `match`（`app_loop.rs:584`） | 主 agent 切换的请求通道；加变体是**编译期穷尽**，不会漏实现 |
-| `Config.skills` / `Catalogue` | `apps/coding-agent/src/config.rs:214-219`、`skills.rs:80-89` | 启动期扫描一次、去重、按 command 升序 | **「用户自定义条目的发现 + 诊断 + 预算」已有完整先例** |
-| `StateStore` / `AppState` | `apps/coding-agent/src/state.rs:7-14` | `last_active_provider / last_active_model / theme` | 跨会话「上次选的什么」的落点 |
+| `Config.skills` / `Catalogue` | `apps/ys-agent/src/config.rs:214-219`、`skills.rs:80-89` | 启动期扫描一次、去重、按 command 升序 | **「用户自定义条目的发现 + 诊断 + 预算」已有完整先例** |
+| `StateStore` / `AppState` | `apps/ys-agent/src/state.rs:7-14` | `last_active_provider / last_active_model / theme` | 跨会话「上次选的什么」的落点 |
 
 ### 关键数据流：今天的一次装配
 
@@ -98,7 +98,7 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 
 ### 外部依赖
 
-无新增依赖需求。「角色定义」若走文件（照 `SKILL.md` 先例）只需 `serde` / 现有 frontmatter 解析器（`apps/coding-agent/src/skills.rs:493` 的 `parse_frontmatter`，已能解析 `disable-model-invocation` / `user-invocable` 这类布尔键，`:402-413`）。
+无新增依赖需求。「角色定义」若走文件（照 `SKILL.md` 先例）只需 `serde` / 现有 frontmatter 解析器（`apps/ys-agent/src/skills.rs:493` 的 `parse_frontmatter`，已能解析 `disable-model-invocation` / `user-invocable` 这类布尔键，`:402-413`）。
 
 ---
 
@@ -112,7 +112,7 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 
 | 候选 | 形状 | 先例 / 代价 |
 |---|---|---|
-| **a. 配置驱动（`config.json`）** | `agents: { name: { tools, prompt, model, limits } }` | 最小落点；但 `config.json` 今天是**扁平覆盖项**（`apps/coding-agent/src/config.rs:143-163` 的 `UserConfig`），且无多条目结构 |
+| **a. 配置驱动（`config.json`）** | `agents: { name: { tools, prompt, model, limits } }` | 最小落点；但 `config.json` 今天是**扁平覆盖项**（`apps/ys-agent/src/config.rs:143-163` 的 `UserConfig`），且无多条目结构 |
 | **b. 目录扫（`.yushan/agents/<name>/AGENT.md`）** | 照 `SKILL.md`：两层根、项目级胜、frontmatter + 正文 | **先例最完整**（`skills.rs:92-105` 的 `scan`、`config.rs:473` 的 `default_skill_roots`）；代价是多一套扫描 + 诊断 + 预算 + 测试 |
 | **c. 纯内置（保持枚举，只加值）** | `enum { General, Explore, Plan, … }` | 零机制成本；但「自定义」这条用户诉求直接落空 |
 | **d. 代码内注册（`AgentFactory` 构造时给闭集）** | `Vec<AgentSpec>` 由 app 组装 | 对第三方不可见；但**是 a/b 的实现形态**，不是替代 |
@@ -129,7 +129,7 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 
 未定项：
 
-1. 切换**何时生效** —— 只能在回合边界（与 `/model` 的「下一回合生效」同规，`capabilities::set_model` `apps/coding-agent/src/capabilities.rs:156`）。
+1. 切换**何时生效** —— 只能在回合边界（与 `/model` 的「下一回合生效」同规，`capabilities::set_model` `apps/ys-agent/src/capabilities.rs:156`）。
 2. 回合**中途**切（TUI 忙碌期 `/agent xxx`）是拒绝、排队、还是 `Steer`。
 3. 切换后**历史怎么办** —— 同一 `Session` 继续追加（消息历史是角色无关的 `Message`，可行），还是新会话（Claude Code 的 subagent 语义是隔离）。
 4. **切换是否持久化** —— 落到 `SessionMeta`（照 `workspace` 先例 `meta.rs:49-51`；`app_loop.rs:1298` 的写入点）还是 `AppState`（`state.rs:7-14`，跨会话「上次选的谁」）。**两者语义不同**：会话级 = 恢复时还原；用户级 = 新会话默认。
@@ -145,7 +145,7 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 | **系统提示** | `build_system_prompt`（父/子）与 `build_explore_prompt`（探索） | 第三份提示；`prompt.rs` 的两个函数是第一处要收敛的重复（`render_guidelines` 已被两者共用，`:195`） |
 | **是否加载 `<project_context>`** | 父：加载（`prompt.rs:38-52`）；explore：**显式不加载**（`:82` 的文档注释 + `:207` 的 `load_project_context`） | 变成角色参数（约 6.8k token 的开关） |
 | **skill 目录段** | 有 `read` 且目录非空才追加（`prompt.rs:47`、`:99`） | 随工具表自动派生 ⇒ 零额外工作 |
-| **能力边界声明** | 按「表里有没有 `subagent_async`」派生（`prompt.rs:131-136`） | **同上，自动**；但注意 `apps/coding-agent/tests/e2e_skills.rs:32` 逐字钉住了子表的说法 |
+| **能力边界声明** | 按「表里有没有 `subagent_async`」派生（`prompt.rs:131-136`） | **同上，自动**；但注意 `apps/ys-agent/tests/e2e_skills.rs:32` 逐字钉住了子表的说法 |
 | **模型** | 子：`model` 参数按名构造（`subagent.rs:1075`）；父：`config.model` | 父侧角色带默认模型 ⇒ 与 `/model` 的优先级要定 |
 | **预算** | `child_limits_for`（`subagent.rs:1124-1136`）：explore 压到 16 轮 + 300s + 60s 宽限 | 父侧角色带 `max_rounds` / 墙钟 ⇒ 与 `resolve_limits`（`main.rs:1112`）的合并规则 |
 | **自定义 prompt 短路** | `.yushan/SYSTEM.md` 存在即整体替换（`prompt.rs:254`） | 与「角色自带提示」冲突：谁优先 |
@@ -193,7 +193,7 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 
 ### D7 UI 面（成本最低、但决定可发现性）
 
-- 命令表集中在 `crates/ys-tui-coding/src/commands.rs`（`parse` `:206`，`command_list_text` `:726`，帮助段落由命令表生成 `apps/coding-agent/src/help.rs:60-73`）。加 `/agent` 需同步：命令表、`Action`、`Request` 变体、`app_loop` 的穷尽 `match`（`app_loop.rs:584`）。
+- 命令表集中在 `crates/ys-tui-coding/src/commands.rs`（`parse` `:206`，`command_list_text` `:726`，帮助段落由命令表生成 `apps/ys-agent/src/help.rs:60-73`）。加 `/agent` 需同步：命令表、`Action`、`Request` 变体、`app_loop` 的穷尽 `match`（`app_loop.rs:584`）。
 - **`ys-tui-coding` 不依赖 `ys-runtime`（编译器强制）** ⇒ 角色列表只能经 `Outbound` / `CodingView` 送给 UI，不能在 UI 侧读配置文件。
 - 状态行（`status.rs`、`commands.rs:836-844` 的 `/status`）是否显示当前角色。
 
@@ -234,16 +234,16 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 
 | # | 问题 | 答复 | 设计后果 |
 |---|---|---|---|
-| **①** | 定义载体 | **文件** | **D1 定**：照 `.yushan/agents/` 两层根（`<cwd>/.yushan/agents` 项目级 → `<home>/.yushan/agents` 用户级，同名项目级胜），frontmatter 解析复用 [`parse_frontmatter`](`apps/coding-agent/src/skills.rs:493`) 的先例。启动期**扫一次**（与 `catalogue` 同寿命，`assembly.rs:26`），诊断不阻断启动（照 `load_skills`，`config.rs:499`） |
+| **①** | 定义载体 | **文件** | **D1 定**：照 `.yushan/agents/` 两层根（`<cwd>/.yushan/agents` 项目级 → `<home>/.yushan/agents` 用户级，同名项目级胜），frontmatter 解析复用 [`parse_frontmatter`](`apps/ys-agent/src/skills.rs:493`) 的先例。启动期**扫一次**（与 `catalogue` 同寿命，`assembly.rs:26`），诊断不阻断启动（照 `load_skills`，`config.rs:499`） |
 | **②** | 能力维度 | **最小 + `model` + `effort`** | 「最小」= 名字 + 一句话描述 + 系统提示正文 + 工具表（含过滤名单）。**不带**轮数 / 墙钟预算（`child_limits_for` 的 explore 分支 `subagent.rs:1124` 保持内置专用）；**不带** `<project_context>` 开关（由运行位置决定，见 Q7）。`model` / `effort` 各新增一条通道 —— 见下文 **B** |
 | **③** | 主 agent 切换的生效点 | **只在回合边界生效** | 与 `/model` 同规。这条**不需要新机制**：`request_rx` 本来就只在回合之间被读（`app_loop.rs:303` 的 `select!` 位于回合之间的循环里）。要定的只剩「忙碌期按下的动作怎么处置」—— 见 **Q3b** |
-| **④** | 定义的文件形态 | **目录形态** | `.yushan/agents/<name>/AGENT.md`，两层根、项目级同名胜。判据与 [`skills.rs:145-149`](`apps/coding-agent/src/skills.rs:145`) 同构（「含 `AGENT.md` 的目录才是角色」⇒ 未来可带 `references/`，`.md` 散文件天然被忽略） |
+| **④** | 定义的文件形态 | **目录形态** | `.yushan/agents/<name>/AGENT.md`，两层根、项目级同名胜。判据与 [`skills.rs:145-149`](`apps/ys-agent/src/skills.rs:145`) 同构（「含 `AGENT.md` 的目录才是角色」⇒ 未来可带 `references/`，`.md` 散文件天然被忽略） |
 | **⑤** | 切换时的历史 | **沿用当前会话** | 消息历史是角色无关的 `Message`；不换 `Session` ⇒ 不碰 `Wiring` / `SessionResumed` / 回放，切换代价只剩一次 `factory.build` |
 | **⑥** | 切换入口 | **Tab 键切换 + 一条命令切换，已定方案 A** | `/agent [name]` 是唯一真入口（无参开 `PromptKind::PickAgent` 浮层、有参直发）；**Tab 仅在输入框为空时轮转到下一个角色**（空输入时补全本就 no-op，`events.rs:474-478` 处是死键，占它零语义损失；既有 9 条 Tab 测试断言不必改）。三条配套硬要求：状态行必须显示当前角色（`draw.rs:924-975`，紧跟 `[goal]` 后、`model` 前）、`is_turning` 时不轮转只排队、`CodingView` 加 `agent: Option<String>`（6 处构造点，`view.rs:256`） |
 
 ### 由 ①② 直接推出的两条形状约束
 
-1. **角色定义只能由 app 层解析**：`ys-tool` 不得依赖 `ys-model` / `ys-runtime`（`crates/ys-tool/src/subagent.rs:1`），故核心层跨边界的「角色」只能是一个**名字**；富定义（提示正文 / 工具名单 / model / effort）留在 `apps/coding-agent`。`SubagentMode` 是保留还是被名字取代，是 design 阶段的第一处分叉。
+1. **角色定义只能由 app 层解析**：`ys-tool` 不得依赖 `ys-model` / `ys-runtime`（`crates/ys-tool/src/subagent.rs:1`），故核心层跨边界的「角色」只能是一个**名字**；富定义（提示正文 / 工具名单 / model / effort）留在 `apps/ys-agent`。`SubagentMode` 是保留还是被名字取代，是 design 阶段的第一处分叉。
 2. **`effort` 是唯一需要新增机制的一项**（①②③ 的其余部分都是参数化）。详见下文 **B**。
 
 ---
@@ -280,9 +280,9 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 - 工具名写错（角色定义里的 `tools: [...]` 引用不存在的工具）—— 静默丢弃还是启动期报错？`skills.rs` 的先例是**产诊断不阻断**。
 - 角色定义文件坏（frontmatter 非法 / 缺键）。
 - 同名角色两层根冲突（照 `skills.rs:103` 的 `shadow_diagnostics`）。
-- **TUI 侧的类型不能共用**：`ys-tui-coding` 不依赖 app crate，它已自带一份投影类型（`crates/ys-tui-coding/src/view.rs:15-27` 的 `SkillEntry`，字段是 command/label/description 的子集），由 `apps/coding-agent/src/view.rs:92-103` 逐字段转过去。角色清单必须照此**再开一份投影**（`AgentEntry` 之类），否则会破「`ys-tui-coding` 不认识 `ys-runtime`」这条编译器强制的边界。
-- **`fixed_cost_note` 可直接复用**：`apps/coding-agent/src/main.rs:1135-1146` 的「每轮固定开销已达压缩触发点」判定对每个角色各算一份即可（它读的就是 `RunLimits.fixed_prompt_tokens`），不需要新机制。
-- **文档同步点**：`apps/coding-agent/README.md:235-245`（环境变量表）、`:252-265`（`~/.yushan/` 目录树）；AGENTS.md 里「skills 没有任何环境变量」那条声明需要补一句角色是否同样无 env。
+- **TUI 侧的类型不能共用**：`ys-tui-coding` 不依赖 app crate，它已自带一份投影类型（`crates/ys-tui-coding/src/view.rs:15-27` 的 `SkillEntry`，字段是 command/label/description 的子集），由 `apps/ys-agent/src/view.rs:92-103` 逐字段转过去。角色清单必须照此**再开一份投影**（`AgentEntry` 之类），否则会破「`ys-tui-coding` 不认识 `ys-runtime`」这条编译器强制的边界。
+- **`fixed_cost_note` 可直接复用**：`apps/ys-agent/src/main.rs:1135-1146` 的「每轮固定开销已达压缩触发点」判定对每个角色各算一份即可（它读的就是 `RunLimits.fixed_prompt_tokens`），不需要新机制。
+- **文档同步点**：`apps/ys-agent/README.md:235-245`（环境变量表）、`:252-265`（`~/.yushan/` 目录树）；AGENTS.md 里「skills 没有任何环境变量」那条声明需要补一句角色是否同样无 env。
 - 角色定义里出现派发工具 ⇒ 必须被拒（否则破「结构上不可递归」）。
 - 正在跑回合时切换角色。
 - 角色数量为 0 / 只有内置那一个 ⇒ 行为必须与今天逐字节一致。
@@ -301,7 +301,7 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 
 ### Q4 当前角色的持久化 —— 建议只落 `SessionMeta`，`AppState` 不加
 
-- `SessionMeta.agent: Option<String>`，`#[serde(default)]`，`None` = 默认角色（= 今天行为逐字节不变），照 `workspace` 的先例（`crates/ys-session/src/meta.rs:49-51`）。- 写入点与 `workspace` 同一处（`apps/coding-agent/src/app_loop.rs:1298` 附近），读取点复用 `apply_resumed_workspace`（`:1403`）—— 它已经是「按 meta 整体重建 agent」的唯一生产落点。
+- `SessionMeta.agent: Option<String>`，`#[serde(default)]`，`None` = 默认角色（= 今天行为逐字节不变），照 `workspace` 的先例（`crates/ys-session/src/meta.rs:49-51`）。- 写入点与 `workspace` 同一处（`apps/ys-agent/src/app_loop.rs:1298` 附近），读取点复用 `apply_resumed_workspace`（`:1403`）—— 它已经是「按 meta 整体重建 agent」的唯一生产落点。
 - **`AppState` 不加角色**（`state.rs:7-14`）：`last_active_model` 是「上次活动的模型」这种展示性记忆，再加一个角色会和 meta 形成**双真值**，而 `/resume` 的还原语义必须以会话为准。
 
 > 不定会怎样：角色与工作区两套还原逻辑分家，`--resume` 后 agent 与 meta 不一致。
@@ -371,7 +371,7 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 
 - **状态行必须显示当前角色**。Tab 是盲轮转，看不到「现在是哪个角色」就等于没切。落点：`status_text` 的段序固定（`draw.rs:924-975`），角色段建议紧跟 `[goal]` 之后、`model` 之前 —— 因为**角色自带 model 时它会改变 model 段**，两者相邻才读得通。
 - **`is_turning` 时不能轮转**（否则 UI 显示已切、app 还在旧角色上跑一回合，成了双真值）。建议与 Q3b 一致：忙碌期按下 ⇒ transcript 一行「已排队，本回合结束后切换」，不轮转视图。
-- **`CodingView` 要加字段** —— 它有 6 处构造点（`apps/coding-agent/src/view.rs`、`app_loop.rs`、`crates/ys-tui-coding/src/{view,commands,prompter,draw}.rs`），且 `for_test` 里逐字段手写（`view.rs:256`）；照 `panel` / `effort` 的加法式先例加一个 `agent: Option<String>` 即可（`None` = 默认角色）。
+- **`CodingView` 要加字段** —— 它有 6 处构造点（`apps/ys-agent/src/view.rs`、`app_loop.rs`、`crates/ys-tui-coding/src/{view,commands,prompter,draw}.rs`），且 `for_test` 里逐字段手写（`view.rs:256`）；照 `panel` / `effort` 的加法式先例加一个 `agent: Option<String>` 即可（`None` = 默认角色）。
 
 ---
 

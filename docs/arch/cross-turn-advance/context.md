@@ -38,10 +38,10 @@
 |---|---|---|
 | 协议 | `crates/ys-protocol/src/boundary.rs` | **否**——四格全是回合内 |
 | 执行 | `crates/ys-loop/src/basic.rs` | 否——只跑单回合 |
-| 接线 | `apps/coding-agent/src/app_loop.rs` | **是**——外层循环跑多回合 |
+| 接线 | `apps/ys-agent/src/app_loop.rs` | **是**——外层循环跑多回合 |
 
 `app_loop` 拥有回合间的一切（ADR-0010 附注：actor 循环已上移）。⇒ **跨回合推进天然属于
-`apps/coding-agent`，不属于 runtime 核心。**
+`apps/ys-agent`，不属于 runtime 核心。**
 
 ### 核心抽象
 
@@ -56,7 +56,7 @@
 
 **四格全是「回合内」的**——没有一格表达「排到**下一个回合**」。
 
-**`PendingResults`（`apps/coding-agent/src/subagent.rs:268`）** 是**进程级投递表 + `Notify` 唤醒**：
+**`PendingResults`（`apps/ys-agent/src/subagent.rs:268`）** 是**进程级投递表 + `Notify` 唤醒**：
 
 - `deliver`：结果落地；未绑定时静默留表
 - `notify_one`（存 permit，不用 `notify_waiters`）——理由见该字段注释：消费端是事件驱动的，
@@ -65,7 +65,7 @@
 
 ### 关键数据流（as-built）
 
-`app_loop` 的空闲等待（`apps/coding-agent/src/app_loop.rs:397`）已经是 **4 条 `select!` 分支**，
+`app_loop` 的空闲等待（`apps/ys-agent/src/app_loop.rs:397`）已经是 **4 条 `select!` 分支**，
 其中**两条已经在做「系统自动起回合」**：
 
 ```rust
@@ -119,7 +119,7 @@ Wake::SubagentReturned => {
 设计存在且已修订：`docs/design-plans/2026-09-15-follow-up.md`（详情见同目录 `follow-up.md`）。
 ADR-0014（accepted 2026-09-15）。
 
-⚠️ 该设计曾被**实现过又删掉**：`apps/coding-agent/src/follow_up.rs`（ADR-0027 决策 2）→
+⚠️ 该设计曾被**实现过又删掉**：`apps/ys-agent/src/follow_up.rs`（ADR-0027 决策 2）→
 **ADR-0041（2026-10-17）整体删除**。现设计已按 as-built 重写，不再复用该文件名。
 
 ### 2. 那两条自动起回合**不等于**协议格
@@ -127,7 +127,7 @@ ADR-0014（accepted 2026-09-15）。
 `docs/TODO.md` §B 的表述仍然成立：「`PendingResults` 是**进程级投递表 + `Notify` 唤醒**，
 不是 `Boundary` 变体」。
 
-> ⚠️ **但其中一句已过期**：`apps/coding-agent/src/subagent.rs:273` 的注释仍写
+> ⚠️ **但其中一句已过期**：`apps/ys-agent/src/subagent.rs:273` 的注释仍写
 > 「`take_pending` 唯一的入口是 `Request::Prompt`」。自 ADR-0065 起，
 > `Wake::SubagentReturned`（`app_loop.rs:413`）也经 `run_turn_chain` → `take_pending_results`
 > （`app_loop.rs:1575`）取走结果 ⇒ **该注释需要修**，但它不影响「不是协议变体」这个结论。
@@ -205,7 +205,7 @@ Claude Code 的 `/loop`（从 `bin/claude.exe` 的字符串提取，**仅作形�
 - **webhook / 飞书入站**——用户已明确暂不考虑；归 `lark-agent-bridge`
 - **`Boundary` 新格（ADR-0047 的 G1 / G3 / G5 / G6）**——Loop 不需要，暂不碰
 - **MCP / `ToolPlugin` 接入缝**——与跨回合推进无关
-- **进 runtime 核心**——跨回合推进属 `apps/coding-agent`，不动 `ys-loop` / `ys-protocol`
+- **进 runtime 核心**——跨回合推进属 `apps/ys-agent`，不动 `ys-loop` / `ys-protocol`
 - **落盘持久化调度**——跨进程重启的语义没有好答案，第一版不做
 
 ### 关键场景

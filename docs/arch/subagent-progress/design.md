@@ -22,10 +22,10 @@
 
 | # | 缺口 | 现状证据 | 后果 |
 |---|---|---|---|
-| **G1** | **完成了才知道**：子 agent 跑着的时候没有任何可读状态 | `ChildTask::execute` 用本地 `CollectingSink`（`apps/coding-agent/src/subagent.rs:801`），只在**跑完**后读它生成摘要；`CollectingSink` 不暴露任何增量快照（`crates/ys-event/src/collecting.rs:17`） | `subagent_async` 的 `ToolResult` **立刻**返回句柄（`subagent.rs:1293`）⇒ 工具行当场闭合 ⇒ TUI 之后完全看不出它还在跑。用户原话「TUI 能展示是否还在工作」正是这一条 |
+| **G1** | **完成了才知道**：子 agent 跑着的时候没有任何可读状态 | `ChildTask::execute` 用本地 `CollectingSink`（`apps/ys-agent/src/subagent.rs:801`），只在**跑完**后读它生成摘要；`CollectingSink` 不暴露任何增量快照（`crates/ys-event/src/collecting.rs:17`） | `subagent_async` 的 `ToolResult` **立刻**返回句柄（`subagent.rs:1293`）⇒ 工具行当场闭合 ⇒ TUI 之后完全看不出它还在跑。用户原话「TUI 能展示是否还在工作」正是这一条 |
 | **G2** | **产物跑完才落盘**，与既有设计**直接矛盾** | 三处 `write_transcript` 全在收尾分支（`subagent.rs:769` / `:836` / `:865`），路径也是那时才分配（`subagent.rs:356-360` 的 `static COUNTER`） | `docs/arch/subagent-rebaseline/design.md:184`（「产物路径由工具**先分配**、再交给 runner」）与 `:186-187`（「**按轮 append**，不是收尾时一次写」）**是写成要求的，代码没做**。⇒ 外闸 `drop` future 时产物全丢；也意味着**跑着的子 agent 没有文件可 tail** |
 | **G3** | **句柄不唯一** | `handle = format!("sa{}", self.dispatched.load(...))`（`subagent.rs:595`，注释自认「不需要全局唯一」），而 runner **每回合新建**（`app_loop.rs:1245`）⇒ 计数器从 0 重来 | 跨回合两个 `sa1` 并存：TUI 两行 `sa1 finished` 无法区分（`crates/ys-tui-coding/src/app.rs:442`）、模型拿到两个同句柄回执（`subagent.rs:1294-1299`）。**任何按句柄索引的状态结构都会被它压垮** ⇒ 必须先修 |
-| **G4** | **要求了一个不存在的检查** | 提示词原文「never claim a dispatched sub-agent is still running **without checking**」（`apps/coding-agent/src/prompt.rs:321-332`） | 模型没有检查手段：没有状态工具、也读不到子状态 ⇒ 它只能二选一：撒谎或闭嘴。这条 guideline 当前**无法遵守** |
+| **G4** | **要求了一个不存在的检查** | 提示词原文「never claim a dispatched sub-agent is still running **without checking**」（`apps/ys-agent/src/prompt.rs:321-332`） | 模型没有检查手段：没有状态工具、也读不到子状态 ⇒ 它只能二选一：撒谎或闭嘴。这条 guideline 当前**无法遵守** |
 | — | 附带：usage 无法按句柄查 | `UsageTotals` 是全局累加器，`drain()` 一次清零全部（`subagent.rs:121-168`），上卷点 `app_loop.rs:1336-1341` | 「这个 subagent 烧了多少」只有回合总量。**本轮不改**（见 §6） |
 
 ---
@@ -102,7 +102,7 @@ agent 正文**、`--json` 提前收尾、TUI 的 `is_turning` 被子的 `RunFini
 
 ### 3.2 `SubagentBoard` —— 进程级状态板
 
-新模块 `apps/coding-agent/src/subagent_board.rs`（与 `subagent.rs` 并列，后者已 2628 行）。
+新模块 `apps/ys-agent/src/subagent_board.rs`（与 `subagent.rs` 并列，后者已 2628 行）。
 
 ```rust
 /// 进程级：一次派发一条，**跑着就在写**。
@@ -202,7 +202,7 @@ let handle = format!("sa{turn}.{n}");
 （`crates/ys-loop/src/basic.rs:507` 的 `Forwarder`、`:937`）。
 
 ```rust
-// apps/coding-agent/src/subagent.rs
+// apps/ys-agent/src/subagent.rs
 struct ProgressTap {
     inner: CollectingSink,               // 保留：`raw_tool_results` 仍从这里取（:816）
     board: Arc<SubagentBoard>,
@@ -512,7 +512,7 @@ subagent_status(handle?: string) -> 每个派发一行
 | `AgentEvent` +1 变体 | 零消费者改动 | `#[non_exhaustive]` + 四处兜底 |
 | `Outbound` 变体 | **0**（明确不加） | 避免打红 `app_loop.rs:2216-2219` |
 | 每轮固定前缀 | +110 字节（guideline）；+~500 字节（**仅**若做 P1 工具） | 命中缓存，非每轮重付 |
-| 新增 tokio feature | **无**（`sync` 已在 `apps/coding-agent/Cargo.toml:27`） | — |
+| 新增 tokio feature | **无**（`sync` 已在 `apps/ys-agent/Cargo.toml:27`） | — |
 | 每子 agent 每轮事件 | ≤ 1 条 | 与父 agent 自己的 `RoundStarted` 同阶 |
 | 板上内存 | ≈ 32 × (handle + label + live ≈ 300B) ≈ 10 KB | 可忽略 |
 | TUI 重绘 | 无新节拍（`POLL_INTERVAL = 50ms` 已有帧循环，`run.rs:60` / `:165`） | 事件驱动 |

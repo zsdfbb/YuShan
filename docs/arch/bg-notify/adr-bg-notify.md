@@ -122,8 +122,8 @@ accepted（2026-10-23）。已实现，见 [`review-impl.md`](./review-impl.md) 
 3. 回合收尾顺序写死：先 `drop(binding)` 再排空事件信道。
 
 **须同步更新的文档与锚点**
-- `apps/coding-agent/src/prompt.rs` 的两条 bg guideline
-- `apps/coding-agent/src/toolset.rs` 的父/子工具表指纹锚点（12 → 11 元）
+- `apps/ys-agent/src/prompt.rs` 的两条 bg guideline
+- `apps/ys-agent/src/toolset.rs` 的父/子工具表指纹锚点（12 → 11 元）
 - `docs/arch/execution-efficiency/design.md` §4.6 / §4.7
 - `docs/design-final/coding-agent-tui.md` 的工具表描述
 
@@ -134,4 +134,4 @@ accepted（2026-10-23）。已实现，见 [`review-impl.md`](./review-impl.md) 
 - [ADR-0017](./0017-compaction-hardening.md) — 决策 12：系统注入走 `User` 角色
 - [ADR-0049](./0049-final-answer-boundary-drain.md) — `Boundary` 消费语义
 - `crates/ys-protocol/src/boundary.rs:23` — `Boundary::Deferred` 既有定义
-- `apps/coding-agent/src/subagent.rs` — 异步 subagent「不需要 poll」的先例
+- `apps/ys-agent/src/subagent.rs` — 异步 subagent「不需要 poll」的先例

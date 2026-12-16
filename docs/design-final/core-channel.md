@@ -25,7 +25,7 @@
 > | `crates/ys-channel`（整 crate） | **已删除**；`Envelope` / `Source` / `LifecyclePolicy` 迁入 `crates/ys-protocol` |
 > | `Inbox` / `Intent` / `QueueMode`（§3 的 `ys-channel` 小节） | **已移除**；由 `ys_protocol::Request`（回合边界）+ `BoundarySource`（轮边界）取代 |
 > | `CancelToken` / `Agent::cancel()` / `cancel_handle()`（§2.7 相关） | **已移除**；由 `Boundary::Abort` 取代（取消是队列里的一条消息，不是跨线程原子） |
-> | `Agent::run(inbox)` / `RunSummary`（§3 `ys-runtime`） | **已删除**；多回合 / followUp 语义上移到 `apps/coding-agent/src/app_loop.rs`（见 ADR-0010 附注） |
+> | `Agent::run(inbox)` / `RunSummary`（§3 `ys-runtime`） | **已删除**；多回合 / followUp 语义上移到 `apps/ys-agent/src/app_loop.rs`（见 ADR-0010 附注） |
 > | `RuntimeContext.inbox`（§3 `ys-component`） | 改为 `RuntimeContext.boundary: Option<&dyn BoundarySource>` + `with_boundary()` |
 > | `ToolContext.cancel: &CancelToken` | 改为 `ToolContext.boundary: Option<&dyn BoundarySource>` |
 >
@@ -41,11 +41,11 @@
 | 计划项 | 计划内容 | 实际结果 | 状态 |
 |---|---|---|---|
 | Task 0 / 0T | 修 `tools-basic` 三处 `test_dir()` 竞态 | 三处加 `AtomicU64` + `process::id()`；**额外**修 `prompt.rs`（`ENV_LOCK` + `EnvRestore`）与 `commands/builtin.rs`（计数器 + pid），共 5 文件 | 完成（范围扩 3→5） |
-| 步 0 / Task 1-2 | 全仓 `agent-*` → `ys-*` 重命名 | 8 个 `crates/ys-*` + `ys-model-openai-compat`（缩短）+ `ys-tools-basic` + `ys-coding-agent`；白名单未误伤；`docs/design.md` §9 同步 | 完成 |
+| 步 0 / Task 1-2 | 全仓 `agent-*` → `ys-*` 重命名 | 8 个 `crates/ys-*` + `ys-model-openai-compat`（缩短）+ `ys-tools-basic` + `ys-agent`；白名单未误伤；`docs/design.md` §9 同步 | 完成 |
 | 步 1.1 / Task 3-4 | `EventSink` 改 try/await 双路径 + `begin_turn` | trait 三方法 + 自由函数 `emit`；8 处调用点、`Forwarder` 1 处适配；**`ModelEventSink` 零改动**（验收点达成） | 完成 |
 | 步 1.2 / Task 5-6 | 生产导出 `FailingSink` + `SendFailed` 首覆盖 | `failing.rs` 生产导出，含 `fail_slow` 开关；`SendFailed → LoopError::Event` 有覆盖 | 完成 |
 | 步 2.1 / Task 7-8 | 新建 `ys-channel` 契约 crate | `Envelope`/`Source`/`Inbox`/`Intent`/`QueueMode`/`LifecyclePolicy`；零 tokio；单测纯同步 | 完成 |
-| 步 2.2 / Task 9-10 | `ChannelSink` 接线器 | `apps/coding-agent/src/channel.rs`：有界 mpsc + overflow(Envelope) + `begin_turn` + `stats`；tokio 显式加 `"sync"` | 完成 |
+| 步 2.2 / Task 9-10 | `ChannelSink` 接线器 | `apps/ys-agent/src/channel.rs`：有界 mpsc + overflow(Envelope) + `begin_turn` + `stats`；tokio 显式加 `"sync"` | 完成 |
 | 步 2.3 / Task 11-12 | `main.rs` 模式分发 + `--json` | 「先定模式 → 选消费者 → 建 agent」；`parse_args`、`write_json_envelope`、并发消费 | **偏离**（见 §1.1） |
 | 步 2.4 / Task 13-14 | `-p` 流式打印 | `print_delta_text` + `consume_print_events<W: Write>`；增量按序写出 | **偏离**（随步 3 commit 落地） |
 | 步 3.1 / Task 15-16 | `RuntimeContext.inbox` + 轮边界 steering | `Option<&Inbox>` + `with_inbox()`（`new()` 10 参数未变）；轮边界 drain → append + emit | 完成 |
@@ -56,8 +56,8 @@
 | 项 | 计划写法 | 实际写法 | 原因 |
 |---|---|---|---|
 | `parse_args` 返回 | `Args { task: Option<String>, print_only: bool, json: bool }` | `Args { mode: Mode }`，`Mode { Print(String), Json(String), Interactive }` | 单枚举互斥模式更诚实：`--json -p` 两 flag 同真在计划里语义未定，枚举化后不可能同真；并新增 `sink_choice(&Mode)` 纯函数锁定「Interactive 用 Noop、Print/Json 用 Channel」 |
-| `write_json_envelope` 落点 | `apps/coding-agent/src/{main,format}.rs` | 落 `main.rs` | 与消费循环同处，避免为一个 3 行函数新增模块 |
-| `json_output.rs` / `stream_output.rs` | 计划新建两个集成测试文件 | **未创建**；`--json`/`-p` 行为并入 `main.rs` 内联 `mod tests` | 可注入 writer（`Vec<u8>` / `CountingWriter`）内联即可覆盖，且能直接调私有 `consume_events`；`apps/coding-agent/tests/` 仍只有 `integration.rs` + `e2e_tools.rs` |
+| `write_json_envelope` 落点 | `apps/ys-agent/src/{main,format}.rs` | 落 `main.rs` | 与消费循环同处，避免为一个 3 行函数新增模块 |
+| `json_output.rs` / `stream_output.rs` | 计划新建两个集成测试文件 | **未创建**；`--json`/`-p` 行为并入 `main.rs` 内联 `mod tests` | 可注入 writer（`Vec<u8>` / `CountingWriter`）内联即可覆盖，且能直接调私有 `consume_events`；`apps/ys-agent/tests/` 仍只有 `integration.rs` + `e2e_tools.rs` |
 | `run_turn` 降级 | 「降级为内部 `run_one_turn`」 | `run_turn` **仍为 pub 兼容入口**，内部委托 `run_one_turn(input, None)` | 既有测试与 TUI 仍直调 `run_turn`；保留公开面避免大面积改测试 |
 | capacity 下限 | 未提 | CLI 层 `clamp_capacity` 到 16，`YUSHAN_CHANNEL_CAPACITY` 可覆盖并告警 | 性能护栏（非正确性补丁）；真极小容量由 `ChannelSink::new(1/2, …)` 单测直接覆盖 |
 | `ys-channel` dev-dep | 计划写 `tokio = full` | 实际只加 `serde_json` | 契约层测试全纯同步，不需要 tokio——这本身就是 ADR-0012 约束的验证 |
@@ -125,7 +125,7 @@
 - **实际**：只加 `ThinkingDelta`；**不加 `ToolCallDelta`**。工具参数增量在适配器内部按 `index` 分组累积（`ToolCallAccumulator`，`arguments` 为 JSON 字符串片段拼接），流结束后一次性产出完整 `ContentBlock::ToolUse`。
 - **理由**：设计已定「**工具参数不冒泡**到 `AgentEvent`」——没有任何 `AgentEvent` 与之对应。若仍把 `ToolCallDelta` 做成 `ModelEvent` 变体，`Forwarder` 的 `_ => Ok(())` 兜底会静默吞掉它，它就是一个**无人消费的 dead variant**。与其留空壳，不如把组装完全关在适配器内（那里才拿得到 `index` 顺序与分片语义），职责更内聚。
 - **同批落地**：请求 `stream: true`；`parse_sse_stream` 从「返回缓冲 `Vec`」改为**边解析边回调**（可测核心 `feed_sse_bytes` 支持跨 chunk 行边界；缓冲为**字节级** `Vec<u8>`，只在字节层面切出完整行后才做 UTF-8 解码，避免多字节字符被 TCP 分片切在中间时损坏）；`TextDelta` / `ThinkingDelta` 实时冒泡（thinking 仅在 `ProviderCompat::has_reasoning_content` 为真时）；`usage` 由 `ProviderCompat::supports_stream_usage` 门控——**默认开启**（`standard()` 与 `Default` 均如此，故 env-var 配置落到 `custom` 时 token 统计正确），请求携带 `stream_options.include_usage` 并在流末包取 `usage`；只有严格校验端点的 400 响应体**明确**把该字段归为不支持 / 未知时，适配器才剥掉 `stream_options` **重试一次**（warning 经注入 logger、本次 `usage` 退回 `Usage::default()`）；其他 400 原样失败、不重发。仅显式关闭者（`minimax()`，其兼容层放行行为未经验证）不带该字段、直接退回 `Usage::default()`。
-- **验证**：`ys-model-openai-compat::stream::tests::feed_sse_bytes_*`（分片/多行/`[DONE]`/非 JSON/`reasoning_content`/`data:` 无空格前缀/末包缺 `delta`）、`tests::feed_sse_bytes_preserves_multibyte_utf8_split_across_chunks`（多字节 UTF-8 被切在字符中间，断言无 U+FFFD）、`tests::streamed_text_deltas_concatenate_to_final_text_byte_for_byte`（增量拼接 == 终态，逐字节）、`tests::tool_call_deltas_assemble_into_one_tool_use`（多片 → 一个完整 `ToolUse`）、`ys-loop::basic::tests::forwarder_maps_thinking_delta_to_agent_event`。端到端本地 SSE mock：`--json` 输出 3 条 `ModelTextDelta`，`-p` 在 0.21/0.41/0.62s 分三次写出（真增量）。**usage 门控修复**：`ys-model-openai-compat::compat::tests::standard_enables_stream_usage`（`standard()`/`Default` 默认 true）、`ys-coding-agent::provider::tests::test_compat_mapping`（custom/未知 → true）；端到端 `tests/stream_usage_fallback.rs`——env-var 配置＋容忍该字段的 mock 拿回 `usage {input:11, output:7}`；对带 `stream_options` 的请求返 400 的 mock 触发一次性回退（exit 0、有警告、重试请求不含该字段、`usage` 为 0）；不带该字段却遇 400 则直接失败、只发 1 次请求。
+- **验证**：`ys-model-openai-compat::stream::tests::feed_sse_bytes_*`（分片/多行/`[DONE]`/非 JSON/`reasoning_content`/`data:` 无空格前缀/末包缺 `delta`）、`tests::feed_sse_bytes_preserves_multibyte_utf8_split_across_chunks`（多字节 UTF-8 被切在字符中间，断言无 U+FFFD）、`tests::streamed_text_deltas_concatenate_to_final_text_byte_for_byte`（增量拼接 == 终态，逐字节）、`tests::tool_call_deltas_assemble_into_one_tool_use`（多片 → 一个完整 `ToolUse`）、`ys-loop::basic::tests::forwarder_maps_thinking_delta_to_agent_event`。端到端本地 SSE mock：`--json` 输出 3 条 `ModelTextDelta`，`-p` 在 0.21/0.41/0.62s 分三次写出（真增量）。**usage 门控修复**：`ys-model-openai-compat::compat::tests::standard_enables_stream_usage`（`standard()`/`Default` 默认 true）、`ys-agent::provider::tests::test_compat_mapping`（custom/未知 → true）；端到端 `tests/stream_usage_fallback.rs`——env-var 配置＋容忍该字段的 mock 拿回 `usage {input:11, output:7}`；对带 `stream_options` 的请求返 400 的 mock 触发一次性回退（exit 0、有警告、重试请求不含该字段、`usage` 为 0）；不带该字段却遇 400 则直接失败、只发 1 次请求。
 
 ### 2.10 后续块 B：所有权收敛（ADR-0010）+ `/new` 命令层
 
@@ -136,7 +136,7 @@
   `Agent::run(ports, inbox)` / `run_turn(input, ports)` 均经端口取用，Agent 只执行、只产事件。
   选择「端口结构」而非「多参数」：后续再加端口（工具审批流、记忆）时**不破签名**。
   `AgentBuilder::build()` 不再要求 session/events/model —— 空 builder（无工具、无端口）也能构建。
-- **`Wiring`（新）**：`apps/coding-agent/src/wiring.rs` 持有 model + session + inbox + events + `sessions_dir`/`session_path`。
+- **`Wiring`（新）**：`apps/ys-agent/src/wiring.rs` 持有 model + session + inbox + events + `sessions_dir`/`session_path`。
   `ports()` 把三样借给 `Agent::run`；`persistent()` 启动时恢复 `sessions_dir` 下**最近**的 `*.jsonl`（无则新建），
   `ephemeral()` 用 `MemorySession`、不落盘不恢复（保持 `-p`/`--json` 行为）。
   **后续已变（2026-10-07，ADR-0026）**：`persistent()` 拆为 `persistent_new` / `resume`；启动默认**新会话**、
@@ -234,7 +234,7 @@ impl Agent {
 ```
 新增 `ys-channel` 依赖；`prelude` 导出 `RunSummary`。
 
-### `ys-coding-agent`（产品层）
+### `ys-agent`（产品层）
 
 | 模块 | 公开/关键项 |
 |---|---|
@@ -251,7 +251,7 @@ impl Agent {
 | 基线（重命名前） | 178 |
 | 现状 | **242 passed / 0 failed / 1 ignored** |
 | 净增 | **+64** |
-| ignored | `ys-coding-agent/tests/e2e_tools.rs`（真实 API，需凭证） |
+| ignored | `ys-agent/tests/e2e_tools.rs`（真实 API，需凭证） |
 
 ### 4.2 各 crate 分布（`cargo test --workspace` 实测）
 
@@ -270,16 +270,16 @@ impl Agent {
 | `ys-runtime`（lib） | 18 | 含 `run` 语义单测 |
 | `ys-runtime` / `actor_run`（集成） | 7 | 新增，跨 crate 自转 |
 | `ys-runtime` / `v0_integration`（集成） | 9 | 存量 |
-| `ys-coding-agent`（bin） | 110 | 全模块内联单测（含 `channel::tests`、`main::tests`） |
-| `ys-coding-agent` / `integration` | 2 | 存量 |
-| `ys-coding-agent` / `e2e_tools` | 0（1 ignored） | 需凭证 |
+| `ys-agent`（bin） | 110 | 全模块内联单测（含 `channel::tests`、`main::tests`） |
+| `ys-agent` / `integration` | 2 | 存量 |
+| `ys-agent` / `e2e_tools` | 0（1 ignored） | 需凭证 |
 | **合计** | **242** | |
 
 ### 4.3 集成测试落点
 
-- `crates/ys-runtime/tests/actor_run.rs`（7 条）：`followup` 自转、空 inbox 立即返回、`begin_turn` 编号从 1、消费者消失 `Err(SendFailed)`、steering × followUp 协同、`QueueMode::All` / `OneAtATime` 粒度。自带 `SharedSink` / `CountingModel` / `SteeringProbeModel` 替身，不反向依赖 `apps/coding-agent`。
-- `apps/coding-agent` 内联：`channel.rs` 11 条（含 2 条死锁回归 + 1 条背压阻塞 + overflow turn 保真）；`main.rs` 12 条（`parse_args`、`write_json_envelope`、`-p` 增量顺序 + `CountingWriter` 断言分次写出、消费终止条件、并发不死锁、`run` 接线 turn 从 1）。
-- **未创建** `apps/coding-agent/tests/{json_output,stream_output}.rs`（见 §1.1）。
+- `crates/ys-runtime/tests/actor_run.rs`（7 条）：`followup` 自转、空 inbox 立即返回、`begin_turn` 编号从 1、消费者消失 `Err(SendFailed)`、steering × followUp 协同、`QueueMode::All` / `OneAtATime` 粒度。自带 `SharedSink` / `CountingModel` / `SteeringProbeModel` 替身，不反向依赖 `apps/ys-agent`。
+- `apps/ys-agent` 内联：`channel.rs` 11 条（含 2 条死锁回归 + 1 条背压阻塞 + overflow turn 保真）；`main.rs` 12 条（`parse_args`、`write_json_envelope`、`-p` 增量顺序 + `CountingWriter` 断言分次写出、消费终止条件、并发不死锁、`run` 接线 turn 从 1）。
+- **未创建** `apps/ys-agent/tests/{json_output,stream_output}.rs`（见 §1.1）。
 
 ### 4.4 变异测试的使用（本次 review 大量采用）
 
@@ -311,7 +311,7 @@ impl Agent {
 
 起一个返回固定响应的本地 OpenAI 兼容 mock（`POST /v1/chat/completions` → `"Hello world"`），设 `YUSHAN_API_BASE/KEY/MODEL`：
 
-`./target/debug/ys-coding-agent --json "hi"`（exit 0）：
+`./target/debug/ys-agent --json "hi"`（exit 0）：
 ```json
 {"source":"agent","turn":1,"event":{"UserMessage":{"message":{"role":"User","content":[{"Text":{"text":"hi"}}]}}}}
 {"source":"agent","turn":1,"event":{"ModelTextDelta":{"text":"Hello world"}}}
@@ -319,16 +319,16 @@ impl Agent {
 ```
 - 每行均为合法 JSON，`source` 为可读字符串，`turn == 1`（`begin_turn` 生效），**末行为终局事件**。
 
-`./target/debug/ys-coding-agent -p "hi"`（exit 0）：输出 `Hello world` + 换行；无 JSON 混入。
+`./target/debug/ys-agent -p "hi"`（exit 0）：输出 `Hello world` + 换行；无 JSON 混入。
 
-`YUSHAN_CHANNEL_CAPACITY=1 ./target/debug/ys-coding-agent --json "hi"`（exit 0）：stderr 警告 clamp 到 16，stdout 三行事件完整、含 `RunFinished`——**不复现旧死锁**。
+`YUSHAN_CHANNEL_CAPACITY=1 ./target/debug/ys-agent --json "hi"`（exit 0）：stderr 警告 clamp 到 16，stdout 三行事件完整、含 `RunFinished`——**不复现旧死锁**。
 
 无凭证路径（隔离 `HOME`）：`--json` / `-p` 均打印可操作提示（`No model configured…`）并 exit 1；`--nope` → `未知参数`；`-p` 无任务 → 参数错误提示。均 exit 1。
 
 ### 5.3 MANUAL_ACK（不在自动验收内）
 
-1. 真实 API 端到端：`cargo test -p ys-coding-agent e2e -- --ignored`（需 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`）。
-2. TUI 终端观感：`cargo run -p ys-coding-agent` 跑一轮，人工确认渲染/滚动/Ctrl-C。本轮 TUI 未改（仍 `NoopEventSink` + `run_turn`）。
+1. 真实 API 端到端：`cargo test -p ys-agent e2e -- --ignored`（需 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`）。
+2. TUI 终端观感：`cargo run -p ys-agent` 跑一轮，人工确认渲染/滚动/Ctrl-C。本轮 TUI 未改（仍 `NoopEventSink` + `run_turn`）。
 
 ## 6. 明确未做（留待后续）
 
@@ -391,7 +391,7 @@ CLI 形态下 `run` 是「喂一条 followUp → 跑完退出」，运行期**�
 | `Agent::cancel()` / `Agent::cancel_handle()` | ADR-0007 / 0008 接口 | 同上（ADR-0008 相应结论被 ADR-0013 修订） |
 | `Agent::run(inbox)` / `RunSummary` | §3 `ys-runtime` | `app_loop::run` 的多回合循环（见 ADR-0010 附注） |
 | `RuntimeContext.inbox` + `with_inbox()` | §3 `ys-component` | `RuntimeContext.boundary: Option<&'a dyn BoundarySource>` + `with_boundary()` |
-| `apps/coding-agent/src/ui/`（1684 行）、`ansi.rs`、`commands/`、`inquire` 依赖、`tui-ratatui` feature | 产品层 | `crates/ys-tui-coding`（独立 crate）+ `capabilities.rs` + `ys-tui-coding` 的浮层选择器 |
+| `apps/ys-agent/src/ui/`（1684 行）、`ansi.rs`、`commands/`、`inquire` 依赖、`tui-ratatui` feature | 产品层 | `crates/ys-tui-coding`（独立 crate）+ `capabilities.rs` + `ys-tui-coding` 的浮层选择器 |
 
 ### 8.2 迁移与改写
 
@@ -402,7 +402,7 @@ CLI 形态下 `run` 是「喂一条 followUp → 跑完退出」，运行期**�
   从 `ys-channel` 变 `ys-protocol`。`ChannelSink` 仍写自己的事件信道，app 侧多跑一个转发循环
   转成 `Outbound::Event`。
 - **`ys-runtime/tests/actor_run.rs` 删除**（测 `Agent::run` 自转）：多回合 / followUp 语义不在
-  `ys-runtime` 了，等价覆盖落在 `apps/coding-agent/src/app_loop.rs`（2 条）与
+  `ys-runtime` 了，等价覆盖落在 `apps/ys-agent/src/app_loop.rs`（2 条）与
   `crates/ys-runtime/tests/run_turn_boundary.rs`（5 条，`run_turn` + `BoundarySource`）。
 - **`-p` / `--json` 不再经 `Inbox` + `Agent::run`**：直接 `run_turn` + `begin_turn(1)`，
   一次运行恒为 turn 1（原 §2.8 的「turn 从 1 起」不变量保留，承载方式改为显式 `begin_turn(1)`）。

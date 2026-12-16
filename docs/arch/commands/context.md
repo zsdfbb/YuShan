@@ -8,7 +8,7 @@
 
 ### 模块边界
 
-当前交互循环位于 `apps/coding-agent/src/tui.rs`，是一个极简的 stdin 行读取器：
+当前交互循环位于 `apps/ys-agent/src/tui.rs`，是一个极简的 stdin 行读取器：
 
 ```
 stdin → 检查 exit/quit → AgentInput::text(line) → agent.run_turn() → 打印结果
@@ -20,7 +20,7 @@ stdin → 检查 exit/quit → AgentInput::text(line) → agent.run_turn() → �
 
 | 抽象 | 位置 | 现状 |
 |------|------|------|
-| `Config` | `apps/coding-agent/src/config.rs` | 仅从环境变量加载，一次性读取，不可变 |
+| `Config` | `apps/ys-agent/src/config.rs` | 仅从环境变量加载，一次性读取，不可变 |
 | `AgentBuilder` | `crates/agent-runtime/src/builder.rs` | 一次性构建，build() 后返回 `Agent`，无法重建 |
 | `Agent` | `crates/agent-runtime/src/agent.rs` | 持有 `model`、`registry`、`session` 等所有组件的 owned 值 |
 | `OpenAICompatibleModel` | `adapters/model-openai-compatible/src/lib.rs` | `new()` 时创建 `reqwest::Client`，持有 `config: OpenAICompatibleConfig` |

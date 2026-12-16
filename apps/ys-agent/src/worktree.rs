@@ -39,7 +39,7 @@ impl std::fmt::Display for WorktreeError {
             ),
             WorktreeError::NotFound(name) => write!(
                 f,
-                "未找到 worktree `{name}`（NotFound）；可先 `ys-coding-agent worktree create {name}`"
+                "未找到 worktree `{name}`（NotFound）；可先 `ys-agent worktree create {name}`"
             ),
             WorktreeError::NoAttachTarget(msg) => write!(f, "{msg}"),
             WorktreeError::Git(msg) => write!(f, "git 命令失败（Git）：{msg}"),

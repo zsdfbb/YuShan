@@ -59,7 +59,7 @@
 1. 🔴 **`design.md` §5 不变量 #1 与已拍板范围冲突**。不变量写「**零新协议变体**」，
    但 UI 修复（用户已确认「修」）需要 TUI 区分「这条 `UserMessage` 是系统复核」——
    而实测确认 TUI 侧**拿不到任何回合开始信号**：`is_turning` 只由 `begin_local_turn`（`app.rs:194-198`）置位，
-   `begin_turn` 是 sink 侧、不发事件（`apps/coding-agent/src/channel.rs:277`），
+   `begin_turn` 是 sink 侧、不发事件（`apps/ys-agent/src/channel.rs:277`），
    `apply_event` 对 `UserMessage`（`app.rs:91-101`）**不置 `is_turning`**。
    ⇒ 要么改 `Outbound` / `AgentEvent` 加变体（**打破不变量 #1**），要么在 TUI 里「按内容匹配复核文案」（脆弱、违反「不嗅探内容」的直觉）。
    **设计必须就此补一节，不能只写「修」。**（另见 §6-风险 2。）

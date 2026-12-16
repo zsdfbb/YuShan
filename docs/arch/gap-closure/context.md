@@ -217,7 +217,7 @@ pi 的三层（`agent._state.messages` 工作上下文 / `steeringQueue`+`follow
 
 **本轮不做**：投资 agent 等 Runtime 成熟后再组装；这里只确保设计不拦它。
 
-**pi 的组装层参考**：`packages/protocol`（RPC 协议 + CBOR 编解码）↔ `ys-channel`；`packages/tui`（零 agent 依赖）↔ `ys-tui`；`packages/coding-agent`（总装）↔ `ys-coding-agent`。
+**pi 的组装层参考**：`packages/protocol`（RPC 协议 + CBOR 编解码）↔ `ys-channel`；`packages/tui`（零 agent 依赖）↔ `ys-tui`；`packages/coding-agent`（总装）↔ `ys-agent`。
 
 ### 存储：pi 两种都用，主线是 JSONL
 
@@ -263,7 +263,7 @@ pi 的三层（`agent._state.messages` 工作上下文 / `steeringQueue`+`follow
 **边界切法（看 ↔ 开）**：
 
 - **"看"** → `ys-tui`：只认 `AppView`（只读快照）、`AgentEvent`（事件）、自身 UI 状态。
-- **"开"** → 留在 `ys-coding-agent`（接线器）：持有 `Agent`/`Config`，真正调 `run_turn()`。
+- **"开"** → 留在 `ys-agent`（接线器）：持有 `Agent`/`Config`，真正调 `run_turn()`。
 
 **当前耦合点**（已核对代码）：整条脏边界压在 **`ui/mod.rs` 一个文件**——它直接持 `&mut Agent`(L30)、调 `agent.run_turn()`(L344)、`agent.cancel_handle()`(L61,286)、`&mut Config`/`StateStore`/`CommandRegistry`。`ui/app.rs`（纯状态）、`ui/draw.rs`（纯渲染）、`ui/events.rs`（纯输入）三个文件**已经干净**。
 
@@ -283,7 +283,7 @@ pi 的三层（`agent._state.messages` 工作上下文 / `steeringQueue`+`follow
 | 适配器 | `agent-model-openai-compatible` | `ys-model-openai-compat` |
 | | `agent-tools-basic` | `ys-tools-basic` |
 | 界面（新） | — | `ys-tui` |
-| 接线器 | `yushan-coding-agent` | `ys-coding-agent` |
+| 接线器 | `yushan-coding-agent` | `ys-agent` |
 
 采用**方案 A**：包名与 `use` 标识符**全改**（`agent_core` → `ys_core`），不加 `[lib] name` 覆盖。
 
@@ -320,7 +320,7 @@ agent-component   RuntimeContext + RunLimits
 agent-loop        AgentLoop + BasicLoop（含 compact_session 私有实现 + Forwarder 桥接）
 agent-runtime     AgentBuilder + Agent（set_model 热替换、clear_session）
 adapters/          model-openai-compatible（stream 解析已写未接）、tools-basic（4 工具）
-apps/coding-agent config/provider/commands/ui/view/state
+apps/ys-agent config/provider/commands/ui/view/state
 ```
 
 ### 与本次工作强相关的现状事实
@@ -332,8 +332,8 @@ apps/coding-agent config/provider/commands/ui/view/state
 | F3 | 流式响应类型 `ChunkToolCall`/`ChunkFunction` **已存在**（工具增量解析数据结构就绪） | `adapters/model-openai-compatible/src/response.rs:49-63` |
 | F4 | `Forwarder` 只把 `TextDelta` 映射到 `AgentEvent::ModelTextDelta`，其余 `_ => Ok(())` | `crates/agent-loop/src/basic.rs:24-31` |
 | F5 | `AgentEvent` 只有 `ModelTextDelta` 一个模型增量事件 | `crates/agent-event/src/event.rs:11` |
-| F6 | **生产环境挂的是 `NoopEventSink`** —— 即使发出 `ModelTextDelta` 也被丢弃 | `apps/coding-agent/src/main.rs:139` |
-| F7 | TUI turn 期间只画「Working 动画」，turn 结束后一次性追加 `final_message`；不消费增量事件 | `apps/coding-agent/src/ui/mod.rs:290-316`、`draw.rs:176-179` |
+| F6 | **生产环境挂的是 `NoopEventSink`** —— 即使发出 `ModelTextDelta` 也被丢弃 | `apps/ys-agent/src/main.rs:139` |
+| F7 | TUI turn 期间只画「Working 动画」，turn 结束后一次性追加 `final_message`；不消费增量事件 | `apps/ys-agent/src/ui/mod.rs:290-316`、`draw.rs:176-179` |
 | F8 | `main.rs` 硬编码 `MemorySession::new()`；`JsonlSession` 已完整实现（原子写 + 损坏行跳过） | `main.rs:138`、`crates/agent-session/src/jsonl.rs` |
 | F9 | `JsonlSession::open` 是 **async**，而 `AgentBuilder.session()` 是同步链式调用 | `jsonl.rs:14`、`builder.rs:52` |
 | F10 | `model_factory` 是**单一闭包**，永远构造 `OpenAICompatibleModel`；新增 Anthropic 意味着闭包必须按 provider 分支 | `main.rs:72-86`、`config.rs:9,50-66` |
@@ -342,7 +342,7 @@ apps/coding-agent config/provider/commands/ui/view/state
 | F13 | `BasicLoop::compact_session` **已做真摘要**（`generate_summary` 调模型）；但 `/compact` 命令只调 `clear_session()`，二者没接上 | `basic.rs:323-388`、`commands/builtin.rs:528-534` |
 | F14 | `RuntimeContext` 无 hooks 字段；HookDispatcher 零代码 | `crates/agent-component/src/context.rs` |
 | F15 | 工具仅 4 个：read/write/edit/bash | `adapters/tools-basic/src/lib.rs` |
-| F16 | TUI 对 assistant 文本是**纯文本单行**渲染，无 Markdown/代码高亮/diff（本轮明确不做） | `apps/coding-agent/src/ui/draw.rs:176-179` |
+| F16 | TUI 对 assistant 文本是**纯文本单行**渲染，无 Markdown/代码高亮/diff（本轮明确不做） | `apps/ys-agent/src/ui/draw.rs:176-179` |
 | F17 | `EventSink::emit` 是**同步** push 接口（ADR-0004 点 3）；**全仓无任何 channel**（`mpsc`/`Sender` 零命中） | `crates/agent-event/src/sink.rs:6` |
 
 ### 外部依赖
@@ -524,7 +524,7 @@ design.md §6 已把 Hook 规范完整（Observer/Transform/Control + 8 个 hook
 - [ ] **Q3（Provider 分发）**：1.3 的 adapter 分发用「`ModelAdapter` 门面」还是「provider→构造器 HashMap」？影响 `config::ModelFactory` 现有签名是否要动。
 - [ ] **Q4（Anthropic 范围）**：本轮 Anthropic 只做 `messages` 基础（无 thinking、无 cache_control），还是直接覆盖 thinking？影响 1.3 与 1.4 的合流方式。
 - [ ] **Q7（交互入口，本轮不动）**：rustyline 是否替换 ratatui。本轮已决定**先不动**，留到事件出口那一半落地后再评估。
-- [ ] **Q8（接线器拆分）**：`ys-coding-agent`（库/接线器）与 `ys-cli`（薄 bin）是否拆成两个 crate？倾向拆（照 pi：`packages/coding-agent` 是库、`bin/` 是入口），使装配逻辑可测。
+- [ ] **Q8（接线器拆分）**：`ys-agent`（库/接线器）与 `ys-cli`（薄 bin）是否拆成两个 crate？倾向拆（照 pi：`packages/coding-agent` 是库、`bin/` 是入口），使装配逻辑可测。
 - [ ] **Q9（改名时机）**：改名与「新增 `ys-tui`/`ys-channel` crate」的先后。倾向**先改名**（新增前统一，避免新旧混名），一次全仓机械替换 + `cargo test` 验证。
 - [ ] **Q10（`Envelope` 放哪层）**：已定放**新增的 `ys-channel`**（不塞进 `ys-event`），与 `ys-event` 平级。
 - [ ] **Q11（信道容量默认值）**：`-p` / `--json` / TUI 各自的默认容量。已定「足够大 + 可配」，具体数值在设计阶段定。

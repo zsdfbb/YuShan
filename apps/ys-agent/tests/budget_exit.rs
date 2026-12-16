@@ -114,7 +114,7 @@ fn run_guarded(mut cmd: Command, argv: &[&str]) -> Output {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn ys-coding-agent");
+    let mut child = cmd.spawn().expect("spawn ys-agent");
 
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
@@ -138,7 +138,7 @@ fn run_guarded(mut cmd: Command, argv: &[&str]) -> Output {
             let _ = child.kill();
             let _ = child.wait();
             panic!(
-                "ys-coding-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
+                "ys-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
                  （已 kill，必须表现为失败，而非测试挂死）"
             );
         }
@@ -154,7 +154,7 @@ fn run_guarded(mut cmd: Command, argv: &[&str]) -> Output {
 
 /// 已套好隔离的 Command，跑 `argv`。
 fn run_child(argv: &[&str], roots: &Roots, api_base: &str) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     isolate(&mut cmd, roots, api_base);
     cmd.args(argv);
     run_guarded(cmd, argv)

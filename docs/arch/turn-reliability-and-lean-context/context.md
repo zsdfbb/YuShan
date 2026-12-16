@@ -69,14 +69,14 @@
 
 **R3 · 「非收工原因」没有接力。**
 唯一的自动追问只对 `Completed ∧ rounds ≥ REVIEW_MIN_ROUNDS` 开门
-（`apps/coding-agent/src/follow_up.rs:38`，ADR-0027）。于是：
+（`apps/ys-agent/src/follow_up.rs:38`，ADR-0027）。于是：
 `NoOutput`（模型没说话）与 `Truncated`（输出被截断）都以「回合结束」收场，**不会自动续**。
 同一文件里的 `MAX_CONSECUTIVE_ERRORS = 3` 是**空守卫**（`crates/ys-loop/src/basic.rs:634-641`
 只有注释、无行为），`max_rounds` 在 app 侧默认 `u32::MAX`（ADR-0027 决策 1）——
 即「原地打转」在代码层**没有任何防线**，只有 48 h wall-clock。
 
 **R4 · 输出预算与推理型模型相乘。**
-两个 model factory 都写死 `max_tokens: Some(4096)`（`apps/coding-agent/src/main.rs:1667,1706`），
+两个 model factory 都写死 `max_tokens: Some(4096)`（`apps/ys-agent/src/main.rs:1667,1706`），
 而实测该模型 ~95% 的输出 token 花在 `reasoning_content`。思考吃满 4096 ⇒ 可见答案被截断
 （`finish_reason=length` ⇒ 现走 `Truncated`），或干脆没有正文。这一档与「传输丢答复」
 在**上层看起来同样是「回合没产出」**，但今天的处理路径完全不同（R1 那条连 `Err` 都不是）。
@@ -85,9 +85,9 @@
 
 - `bash` 的 cwd 契约已写进工具描述（`adapters/tools-basic/src/bash.rs:92-96`）；
 - `read`/`grep`/`find`/`ls` 已声明 `is_concurrency_safe()`，批内全只读才并行
-  （`apps/coding-agent/src/toolset.rs:504` 起的准入表测试）—— `tool-call-efficiency` 的 R1/R3 已闭合；
+  （`apps/ys-agent/src/toolset.rs:504` 起的准入表测试）—— `tool-call-efficiency` 的 R1/R3 已闭合；
 - 「先窄后宽」与「多目标 ⇒ 一条消息多个调用」两条 guideline 已在系统提示里
-  （`apps/coding-agent/src/prompt.rs:187-209`）。
+  （`apps/ys-agent/src/prompt.rs:187-209`）。
   ⇒ **本次要回答的不是「再加一句提示」，而是「提示不够时谁兜底」。**
 
 ## 现有架构
@@ -101,7 +101,7 @@ adapters/model-openai-compatible   流解析 + 收敛（StreamAccumulator::finis
 crates/ys-loop/basic.rs            回合内推进：模型调用 → 工具批次 → 回喂；判 StopReason
         │  RunResult{ stop_reason, rounds, usage, final_message }
         ▼
-apps/coding-agent/app_loop.rs      回合边界：stats / meta / follow-up（pending.take() 循环）
+apps/ys-agent/app_loop.rs      回合边界：stats / meta / follow-up（pending.take() 循环）
         │
         ├── follow_up.rs           唯一的「自动追问」纯函数（ADR-0027）
         └── prompt.rs / toolset.rs 工具表与行为纪律的唯一装配点

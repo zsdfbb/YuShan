@@ -26,14 +26,14 @@
 （本项目配套的是 [seabox](https://github.com/zsdfbb/seabox)）。
 
 同类工具都在往「大而全」走：语音、代码模式、插件市场、IDE 集成。**本项目反着走**：
-只做骨架，把重量留给别人。但仓库里有一个**能直接用的命令行 agent**，叫 `ys-coding-agent`——
+只做骨架，把重量留给别人。但仓库里有一个**能直接用的命令行 agent**，叫 `ys-agent`——
 有 TUI，能读写文件、跑 shell、联网搜索，能开子 agent，能装 skill。
-不是 Demo，是日常真能拿来干活的工具。本项目已经使用 ys-coding-agent 开发.
+不是 Demo，是日常真能拿来干活的工具。本项目已经使用 ys-agent 开发.
 
 ```console
-$ ys-coding-agent                       # 交互界面
-$ ys-coding-agent -p "解释这个仓库"      # 一次性输出
-$ ys-coding-agent --json "跑一遍测试"    # 事件流，给别的程序吃
+$ ys-agent                       # 交互界面
+$ ys-agent -p "解释这个仓库"      # 一次性输出
+$ ys-agent --json "跑一遍测试"    # 事件流，给别的程序吃
 ```
 
 ## 内存占用
@@ -108,7 +108,7 @@ flowchart TB
     end
     L3 --> L4
     subgraph L4["产品层"]
-        TUI["ys-tui-coding<br/>不认识 Agent"] --- CA[coding-agent]
+        TUI["ys-tui-coding<br/>不认识 Agent"] --- CA[ys-agent]
     end
 ```
 
@@ -123,7 +123,7 @@ flowchart TB
 ```console
 $ git clone https://github.com/zsdfbb/YuShan.git && cd YuShan
 $ ./scripts/install.sh                  # 构建 release，装到 ~/.local/bin
-$ ys-coding-agent
+$ ys-agent
 ```
 
 脚本会先查一遍工具链，缺什么就打印对应的 `apt-get` / `rustup` 命令，不代跑。
@@ -136,14 +136,14 @@ $ ys-coding-agent
 $ ./scripts/install.sh all
 ```
 
-也可以只给某几个目标：`./scripts/install.sh coding-agent weixin-channel`。git 钩子
+也可以只给某几个目标：`./scripts/install.sh ys-agent weixin-channel`。git 钩子
 不在 `all` 里，需要时单独跑 `./scripts/install.sh hooks`。
 
 不想装到 `~/.local/bin`，或者只想跑一下不安装：
 
 ```console
 $ ./scripts/install.sh --dest ~/bin     # 换安装目录（或 YUSHAN_INSTALL_DIR）
-$ ./scripts/cargo-build.sh build --release && ./target/release/ys-coding-agent
+$ ./scripts/cargo-build.sh build --release && ./target/release/ys-agent
 ```
 
 首次启动在界面里输入 `/login` 选 provider 并填入 key（内置端点的 provider 直接可用，`custom`
@@ -153,7 +153,7 @@ $ ./scripts/cargo-build.sh build --release && ./target/release/ys-coding-agent
 不想开界面：
 
 ```console
-$ ys-coding-agent -p "这个项目是做什么的"
+$ ys-agent -p "这个项目是做什么的"
 ```
 
 ## 模型后端
@@ -190,7 +190,7 @@ $ export YUSHAN_MODEL=deepseek-chat
 ## 从手机微信驱动
 
 仓库里还有一个 `ys-weixin-channel`：把手机微信（ClawBot 插件）接到本机 agent 上。
-你用微信发一句话，它长轮询 iLink 收下来，`spawn` 一个 `ys-coding-agent --json`，
+你用微信发一句话，它长轮询 iLink 收下来，`spawn` 一个 `ys-agent --json`，
 再把结果降级成纯文本分批发回去。
 
 ```console
@@ -210,7 +210,7 @@ $ ys-weixin-channel run                 # 以后再启动时用这个（不必�
   路径拼进 prompt；反向用 `ys-weixin-channel send <路径>` 发回微信。
 
 它不改动任何 `crates/` —— 与 agent 只经进程边界（argv + env + stdout）耦合，
-所以 `ys-coding-agent` 怎么变它都不用跟着编。完整说明见
+所以 `ys-agent` 怎么变它都不用跟着编。完整说明见
 [`apps/weixin-channel/README.md`](apps/weixin-channel/README.md)。
 
 ## 现在能做什么
@@ -254,7 +254,7 @@ $ ys-weixin-channel run                 # 以后再启动时用这个（不必�
 ```
 crates/      运行时核心，10 个 ys-* crate
 adapters/    可选的模型和工具实现
-apps/        可执行程序（coding-agent / weixin-channel）
+apps/        可执行程序（ys-agent / weixin-channel）
 docs/        设计、决策记录、现状文档
 ```
 
@@ -272,7 +272,7 @@ $ cargo clippy --all-targets && cargo fmt
 
 | 想看什么 | 去哪 |
 |---|---|
-| **怎么用 `ys-coding-agent`**（CLI / 内置命令 / 键位） | [`apps/coding-agent/README.md`](apps/coding-agent/README.md) |
+| **怎么用 `ys-agent`**（CLI / 内置命令 / 键位） | [`apps/ys-agent/README.md`](apps/ys-agent/README.md) |
 | 约定和硬性约束 | [`AGENTS.md`](AGENTS.md) |
 | 架构图（分层 / 信道 / 时序 / 数据流） | [`docs/architecture.md`](docs/architecture.md) |
 | 现在实际是什么样（含与设计的分歧） | [`docs/design-final/`](docs/design-final/) |

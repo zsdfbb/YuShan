@@ -29,7 +29,7 @@ tui-ratatui （保留）现有全屏 TUI —— 1684 行，不删
 
 ## 现有架构
 
-### 模块边界（`apps/coding-agent/src/`）
+### 模块边界（`apps/ys-agent/src/`）
 
 **实测行数**（`total / 生产代码`）：
 

@@ -18,7 +18,7 @@
    （`crates/ys-protocol/src/envelope.rs:48`）；`session: <id>` 只在 stdout 是终端时
    打到 stderr（`main.rs:1445`、`:1582`）⇒ 管道调用永远无法 `--resume`。
 2. **不处理信号**。全仓无 `SIGTERM` 处理（tokio features 不含 `signal`，
-   `apps/coding-agent/Cargo.toml:29`）⇒ 硬停，`kill_backgrounds_on_exit()` 不跑、
+   `apps/ys-agent/Cargo.toml:29`）⇒ 硬停，`kill_backgrounds_on_exit()` 不跑、
    debug sink 尾部丢失、后台进程组变孤儿。
 3. **退出码只有 `0` / `1`**，`1` 同时表示故障 / 预算耗尽 / 无输出（`main.rs:2689`）。
 

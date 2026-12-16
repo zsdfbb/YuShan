@@ -1,12 +1,12 @@
 # ys-weixin-channel
 
-**在手机微信里用本机的 `ys-coding-agent`。**
+**在手机微信里用本机的 `ys-agent`。**
 
 你发一条微信，它收下来，在本机起一个 agent 回合去干活，再把结果发回微信。人在外面、
 只有手机的时候，也能让家里的机器读代码、跑测试、查资料。
 
 ```
-微信  ──► ys-weixin-channel ──► ys-coding-agent --json ──► 你的工作目录
+微信  ──► ys-weixin-channel ──► ys-agent --json ──► 你的工作目录
       ◄──（纯文本分批发回）◄───── stdout 事件流 ◄──────────
 ```
 
@@ -22,7 +22,7 @@
 | 系统 | **仅 Unix**（`flock` 与 `SIGTERM` 是 Unix 语义，非 Unix 目标编译期报错） |
 | Rust | 1.88+ |
 | 微信 | App 8.0.70+，且已启用 **ClawBot 插件**（路径「我 → 设置 → 插件」，iOS / 安卓均有） |
-| agent | PATH 里要有 `ys-coding-agent` —— 它是运行期依赖 |
+| agent | PATH 里要有 `ys-agent` —— 它是运行期依赖 |
 
 **一个 ClawBot 只绑一个微信用户、只能连一个 agent 实例。** 该微信号已绑 OpenClaw 等
 其它 agent 时，先解绑，否则登录拿不到 `bot_token`。
@@ -35,7 +35,7 @@ $ ./scripts/install.sh weixin-channel --dry-run  # 只看计划
 $ ./scripts/install.sh weixin-channel --uninstall
 ```
 
-装完脚本会检查 PATH 里的 `ys-coding-agent`：缺了只提示、**不代装**。这条检查很重要 ——
+装完脚本会检查 PATH 里的 `ys-agent`：缺了只提示、**不代装**。这条检查很重要 ——
 `run` 启动时找不到它就直接退 1，不进轮询。
 
 也可以从源码直接跑（开发时）：
@@ -76,7 +76,7 @@ $ ys-weixin-channel login --allow-shell   # 配完直接带 /shell 跑起来
 ```
 
 `Ctrl-C` 退出后凭证仍在，下次用 `ys-weixin-channel run` 起（不必再扫码）。
-若 PATH 里没有 `ys-coding-agent`，`login` 仍会保存凭证、然后退 1 并提示 ——
+若 PATH 里没有 `ys-agent`，`login` 仍会保存凭证、然后退 1 并提示 ——
 装好 agent 之后 `run` 一次即可。
 
 ## 4. 白名单：默认不校验，可选开启
@@ -125,7 +125,7 @@ $ ys-weixin-channel run
   登录：已登录 · base_url=https://ilinkai.weixin.qq.com · ilink_user_id=o9cq...@im.wechat
   白名单：不校验 · 名单 1 人（需要拦截时 run --allow-list）
   /shell：关闭（需要时 run --allow-shell）
-  agent：/home/you/.local/bin/ys-coding-agent
+  agent：/home/you/.local/bin/ys-agent
   会话：1 个微信用户有记录
   状态目录：/home/you/.ys-weixin-channel
   日志：/home/you/.ys-weixin-channel/bridge.log
@@ -159,7 +159,7 @@ $ ys-weixin-channel run
 | `/status` | 会话 id、generation、白名单人数 |
 | `/pwd` | 当前工作目录 |
 | `/cd <dir>` | 换目录，影响之后 spawn 的 agent |
-| `/ping` | 跑一次 `ys-coding-agent --version`，验证二进制可用（**不花 API 调用**） |
+| `/ping` | 跑一次 `ys-agent --version`，验证二进制可用（**不花 API 调用**） |
 | `/shell <命令>` | 在 `cwd` 下执行 shell 命令，回传 stdout+stderr（**需 `run --allow-shell`**） |
 | `/help` | 列出全部命令 |
 
@@ -235,7 +235,7 @@ $ ys-weixin-channel send <路径> [--text 说明]
 ## 9. 已知限制
 
 - **群聊一概忽略**（`group_id` 非空即排除）
-- **审批恒为 `AutoApprove`** —— 这是 `ys-coding-agent` 在 `-p` / `--json` 下的既有行为，桥无法干预
+- **审批恒为 `AutoApprove`** —— 这是 `ys-agent` 在 `-p` / `--json` 下的既有行为，桥无法干预
 - **出站 HEIC 不转码** —— `send` 原样上传
 - **真机未验的部分**：媒体收发（协议字段已填实，但只跑过 mock）、真机扫码登录、真实消息往返。
   这几项只能人工验收，详见 [`docs/design-final/ys-weixin-channel.md`](../../docs/design-final/ys-weixin-channel.md) §6
@@ -257,8 +257,8 @@ $ ys-weixin-channel send <路径> [--text 说明]
 
 ## 11. 排错
 
-**`run` 直接退 1，一键不动** —— 大概率 PATH 里没有 `ys-coding-agent`。先用
-`/ping` 或 `ys-coding-agent --version` 验证一次。
+**`run` 直接退 1，一键不动** —— 大概率 PATH 里没有 `ys-agent`。先用
+`/ping` 或 `ys-agent --version` 验证一次。
 
 **发了消息没反应** —— 先查 `bridge.log`（`run` 启动横幅的最后一行就是它的路径），
 再确认自己在白名单里（`status` 能看到人数）。群聊默认忽略，请私聊。

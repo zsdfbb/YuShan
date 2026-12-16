@@ -76,7 +76,7 @@ D-O 的推论：`/loop` 每 tick **只跑一个 turn**，那个 turn 自成一�
 ADR-0072 声称「token 预算不设 ⇒ 极端情况下花费无上界（由墙钟 48 h 兜底）」。
 代码里这个兜底不成立：
 
-- `run_turn_chain` **每次都重新取时钟**：`apps/coding-agent/src/app_loop.rs:1705-1706`
+- `run_turn_chain` **每次都重新取时钟**：`apps/ys-agent/src/app_loop.rs:1705-1706`
   ```rust
   let request_started = Instant::now();
   let deadline = request_started + config.max_turn_duration();   // 默认 48h
@@ -85,7 +85,7 @@ ADR-0072 声称「token 预算不设 ⇒ 极端情况下花费无上界（由墙
 - 全仓**无任务级预算**（`grep chain_deadline` / `turn_chain_deadline` / `request_deadline` 全零命中）。
 
 ⇒ 48 h 是**每轮**预算。整个任务的实际上界 = `MAX_FOLLOW_UPS × 48h` ≈ **16 天**，
-而 `MAX_FOLLOW_UPS = 8`（`apps/coding-agent/src/goal.rs:39`，全仓**仅一处引用**：`:186`）
+而 `MAX_FOLLOW_UPS = 8`（`apps/ys-agent/src/goal.rs:39`，全仓**仅一处引用**：`:186`）
 就是那个唯一的绝对阀。
 
 **上限不能删**，但它**形式错了**：轮数上限会误杀正当前的任务（需要 12 轮、每轮都在推进
@@ -123,25 +123,25 @@ ADR-0072 声称「token 预算不设 ⇒ 极端情况下花费无上界（由墙
 | 模块 | 关键项 | 位置 |
 |---|---|---|
 | `ys-protocol` 词汇层 | `FollowUp { Push, Stop(StopCause) }`；`StopCause` 七种（`NoPlan` / `AllDone` / `CapReached` / `Stalled`（**待删**，D-F）/ `Aborted` / `NotContinuable` / `JudgeUnreliable`） | `crates/ys-protocol/src/goal.rs:14`、`:24` |
-| 判据（纯函数、同步） | `decide(store, used, last_stop, model_claims_done, stall, judge_failures) -> FollowUp`，八条判据按序短路 | `apps/coding-agent/src/goal.rs:129` |
-| 闸门常量 | `MAX_FOLLOW_UPS = 8`（**待删**，D-J）、`STALL_LIMIT = 3`（**待删**，D-F）、`JUDGE_FAILURE_LIMIT = 2`（**待删**，D-P） | `apps/coding-agent/src/goal.rs:38`、`:45`、`:48` |
-| ~~判官提示词 / 请求~~ | **D-P 删除**：`JUDGE_SYSTEM`；`judge_request(evidence, open_items)` | `apps/coding-agent/src/goal_judge_call.rs:45`、`:174` |
-| ~~判官调用~~ | **D-P 删除**：`call_judge(model, evidence, open_items)` | `apps/coding-agent/src/goal_judge_call.rs:202` |
-| ~~输出解析 + 引用校验~~ | **D-P 删除**：`parse_judge_output` / `Verdict` | `apps/coding-agent/src/goal_judge.rs:66`、`:87` |
-| ~~证据窗口~~ | **D-P 删除**：`evidence_window` 只取最后一条 `ToolUse` 之后（只读**最后一轮**） | `apps/coding-agent/src/goal_judge_call.rs:102`、`:146` |
-| stall 指纹（**待删**，D-F） | `stall_digest(&[TodoItem]) -> u64`（折叠空白→小写→排序→去重；状态进摘要；只算非终态项） | `apps/coding-agent/src/goal.rs:61` |
-| 判官提示词 / 请求 | `JUDGE_SYSTEM`；`judge_request(evidence, open_items)` —— 不带工具表、关思考、`max_tokens` 封顶 | `apps/coding-agent/src/goal_judge_call.rs:45`、`:174` |
-| 判官调用 | `call_judge(model, evidence, open_items)`：失败重试 1 次，**不落盘、不发事件** | `apps/coding-agent/src/goal_judge_call.rs:202` |
-| 输出解析 + 引用校验 | `parse_judge_output(raw, evidence, open_items)`：`MET` 三条件（逐项 `OK` ∧ 每项引用逐字命中证据 ∧ 至少一条命中），任一不满足降级 `NOT_MET` | `apps/coding-agent/src/goal_judge.rs:66`、`Verdict` `:87` |
-| 证据窗口 | `evidence_window(messages)`：只取最后一条 `ToolUse` 之后；`evidence_text` 拼 `<harness_facts>` + `<tool_trace>` | `apps/coding-agent/src/goal_judge_call.rs:102`、`:146` |
-| 入口合并层 | `turn_advance::advance(...)`（判据 + 一期 git 兜底）、`judge_failure_delta(...)`（**待删**，D-P） | `apps/coding-agent/src/turn_advance.rs:64`、`:172` |
+| 判据（纯函数、同步） | `decide(store, used, last_stop, model_claims_done, stall, judge_failures) -> FollowUp`，八条判据按序短路 | `apps/ys-agent/src/goal.rs:129` |
+| 闸门常量 | `MAX_FOLLOW_UPS = 8`（**待删**，D-J）、`STALL_LIMIT = 3`（**待删**，D-F）、`JUDGE_FAILURE_LIMIT = 2`（**待删**，D-P） | `apps/ys-agent/src/goal.rs:38`、`:45`、`:48` |
+| ~~判官提示词 / 请求~~ | **D-P 删除**：`JUDGE_SYSTEM`；`judge_request(evidence, open_items)` | `apps/ys-agent/src/goal_judge_call.rs:45`、`:174` |
+| ~~判官调用~~ | **D-P 删除**：`call_judge(model, evidence, open_items)` | `apps/ys-agent/src/goal_judge_call.rs:202` |
+| ~~输出解析 + 引用校验~~ | **D-P 删除**：`parse_judge_output` / `Verdict` | `apps/ys-agent/src/goal_judge.rs:66`、`:87` |
+| ~~证据窗口~~ | **D-P 删除**：`evidence_window` 只取最后一条 `ToolUse` 之后（只读**最后一轮**） | `apps/ys-agent/src/goal_judge_call.rs:102`、`:146` |
+| stall 指纹（**待删**，D-F） | `stall_digest(&[TodoItem]) -> u64`（折叠空白→小写→排序→去重；状态进摘要；只算非终态项） | `apps/ys-agent/src/goal.rs:61` |
+| 判官提示词 / 请求 | `JUDGE_SYSTEM`；`judge_request(evidence, open_items)` —— 不带工具表、关思考、`max_tokens` 封顶 | `apps/ys-agent/src/goal_judge_call.rs:45`、`:174` |
+| 判官调用 | `call_judge(model, evidence, open_items)`：失败重试 1 次，**不落盘、不发事件** | `apps/ys-agent/src/goal_judge_call.rs:202` |
+| 输出解析 + 引用校验 | `parse_judge_output(raw, evidence, open_items)`：`MET` 三条件（逐项 `OK` ∧ 每项引用逐字命中证据 ∧ 至少一条命中），任一不满足降级 `NOT_MET` | `apps/ys-agent/src/goal_judge.rs:66`、`Verdict` `:87` |
+| 证据窗口 | `evidence_window(messages)`：只取最后一条 `ToolUse` 之后；`evidence_text` 拼 `<harness_facts>` + `<tool_trace>` | `apps/ys-agent/src/goal_judge_call.rs:102`、`:146` |
+| 入口合并层 | `turn_advance::advance(...)`（判据 + 一期 git 兜底）、`judge_failure_delta(...)`（**待删**，D-P） | `apps/ys-agent/src/turn_advance.rs:64`、`:172` |
 
 ### 未实现的部分（缺口清单）
 
 | 缺口 | 证据 | 影响 |
 |---|---|---|
 | **`/goal` 命令解析** | `crates/ys-tui-coding/src/commands.rs` 无 `goal` 分支（`COMMANDS` 长度 `18`，`:53`；`"loop" => parse_loop(&args)` 在 `:367`） | 用户敲不出来 |
-| **`--goal <目标>` CLI 参数** | `apps/coding-agent/src/main.rs` 的 `parse_args` 只认 `--help` / `--json` / `-p` / `--resume` / `--debug` / `--stats` / `worktree` | Print / JSON 模式无法设目标 |
+| **`--goal <目标>` CLI 参数** | `apps/ys-agent/src/main.rs` 的 `parse_args` 只认 `--help` / `--json` / `-p` / `--resume` / `--debug` / `--stats` / `worktree` | Print / JSON 模式无法设目标 |
 | **`Request` 协议格** | `crates/ys-protocol/src/request.rs:14` 的 `Request` 无 `Goal` / `GoalClear`；`Loop` / `LoopOff`（`:120`、`:133`）是唯一的跨回合驱动命令 | TUI → app 无通路 |
 | **目标状态的持有者** | `app_loop.rs` 里只有 `LoopState`（`:330`）；全仓无 `GoalState`，`App`/`Wiring` 也没有目标字段 | 目标无处存 |
 | **`GoalSpec` / `Verdict` / `ItemVerdict` 类型** | design 要求放 `crates/ys-protocol`（`design.md:887`）；实际只有 `FollowUp` / `StopCause` | D-P 删除判官后 **`Verdict` / `ItemVerdict` 不再需要**；`GoalSpec` 仍要（目标原文 + 已跑 turn 数） |

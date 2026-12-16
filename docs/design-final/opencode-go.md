@@ -26,9 +26,9 @@
 ```
 adapters/model-openai-compatible/src/lib.rs      OpenAICompatibleModel::with_extra_header + send() 注入
 adapters/model-openai-compatible/src/compat.rs   ProviderCompat::opencode_go()
-apps/coding-agent/src/provider.rs                ProviderInfo.session_header + request_headers() + session_id()
-apps/coding-agent/src/config.rs                  Config::request_headers()
-apps/coding-agent/src/main.rs                    两个 model factory 逐头 with_extra_header
+apps/ys-agent/src/provider.rs                ProviderInfo.session_header + request_headers() + session_id()
+apps/ys-agent/src/config.rs                  Config::request_headers()
+apps/ys-agent/src/main.rs                    两个 model factory 逐头 with_extra_header
 ```
 
 ## 关键行为（实现期定死，勿凭直觉改）
@@ -68,7 +68,7 @@ model 先于 wiring）。网关只要求对话内稳定，故同一进程内 `/n
 # ① 持久（推荐）：写 ~/.yushan/auth.json（0o600）与 state.json，之后直接起 TUI
 # ② 一次性 env
 YUSHAN_API_BASE=https://opencode.ai/zen/go/v1 YUSHAN_API_KEY=oc_sk_... YUSHAN_MODEL=deepseek-flash \
-  cargo run -p ys-coding-agent -- -p "任务"
+  cargo run -p ys-agent -- -p "任务"
 ```
 
 ## 未做

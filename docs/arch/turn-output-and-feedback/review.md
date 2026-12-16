@@ -9,7 +9,7 @@
 - **对象**：本需求的设计方案（第一批：`StopReason::NoOutput` + 软阈值提示 / `context` 钳制）。
 - **维度**：全量（可行性 / 可维护性 / 可理解性 / 性能与可靠性），并启用基础软件重点（错误处理、资源管理）。
 - **来源**：`design.md` / `adr` / `context.md`，并对照 `crates/ys-loop/src/basic.rs`、`crates/ys-core/src/stop.rs`、
-  `adapters/model-openai-compatible/src/lib.rs`、`apps/coding-agent/src/main.rs`、`crates/ys-tool/src/*` 等实现。
+  `adapters/model-openai-compatible/src/lib.rs`、`apps/ys-agent/src/main.rs`、`crates/ys-tool/src/*` 等实现。
 
 ## 各维度判断
 
@@ -50,7 +50,7 @@
   （`grep.rs:230-256` 的 notice 只在命中 `limit` 或超 50KB 时出）。**⇒ 该次调用只有新增的软阈值提示会触发，
   而 45KB（≈11k token）已先行进入上下文**。设计选择「不削内容」是有意的，但 `context.md` 的验收指标
   「单条偏大且无 notice → 0」**只测到「有没有提示」，测不到「体积是否受控」** —— 指标可被满足而危害仍在。
-- **R2**：`apps/coding-agent/src/main.rs:1166-1176` 的 `single_turn_exit_code`：`Cancelled ⇒ 1`，其余（含新的 `NoOutput`）⇒ **0**；
+- **R2**：`apps/ys-agent/src/main.rs:1166-1176` 的 `single_turn_exit_code`：`Cancelled ⇒ 1`，其余（含新的 `NoOutput`）⇒ **0**；
   `-p` 只打印流式文本增量，空响应 ⇒ stdout 空、exit 0。
 - **R3**：适配器 `finish()` 对「200 + 非 SSE 体 / 零 delta」无条件返回 `Ok(空响应)`（`docs/arch/llm-api-unavailable/context.md:44,72`），
   到 loop 层与「合法空回复」**不可区分**。

@@ -272,12 +272,12 @@ input_budget_ceiling = window − clamp(output_cap, ≤65536) − 1024
 
 | 环节 | Codewhale | YuShan 现状 | 缺口性质 |
 |---|---|---|---|
-| 前缀稳定性 | SHA-256 pin + drift 不重 pin + contributor 义务 | 有序渲染 + 指纹锚测试（`apps/coding-agent/src/toolset.rs:572`） | **有测试、无运行时检测**：无 pin、无 drift 计数、无 `/cache stats` |
-| 工作区漂移 | `<context_update>` 追加，80 行/6 KB | 拼进 system prompt（`apps/coding-agent/src/prompt.rs:57`） | 漂移**改写前缀** ⇒ 读 AGENTS.md 相关场景可能破缓存 |
+| 前缀稳定性 | SHA-256 pin + drift 不重 pin + contributor 义务 | 有序渲染 + 指纹锚测试（`apps/ys-agent/src/toolset.rs:572`） | **有测试、无运行时检测**：无 pin、无 drift 计数、无 `/cache stats` |
+| 工作区漂移 | `<context_update>` 追加，80 行/6 KB | 拼进 system prompt（`apps/ys-agent/src/prompt.rs:57`） | 漂移**改写前缀** ⇒ 读 AGENTS.md 相关场景可能破缓存 |
 | `cache_control` | Anthropic 最多 4 断点 + 工具末位 1 个 | 无（OpenAI 兼容协议，靠服务端自动） | 协议不同，**不构成缺口** |
 | 工具面 | 12 eager + deferred + 程序内查询不激活 | 父表 12 / 子表 9，全常驻 | 无 deferred 概念 |
 | 多步编排 | `execute_tools` 代码模式 | 无（`docs/TODO.md` 的 PTC 条明确不做） | 轮数是乘数，**无收敛机制** |
-| 输出默认 | `min(目录, 65536)` | `max_tokens` 永远 `None`（`apps/coding-agent/src/main.rs:2601`） | 完全交给服务端默认 |
+| 输出默认 | `min(目录, 65536)` | `max_tokens` 永远 `None`（`apps/ys-agent/src/main.rs:2601`） | 完全交给服务端默认 |
 | 工具结果 | 窗口 3%、上限 100 K 字符、可读回 | 50 KiB 硬截断（`crates/ys-tool/src/truncate.rs:26`） | 量级接近；无窗口自适应、无读回闭环 |
 | 回合级工具预算 | **无** | `max_turn_tool_result_tokens = window/4` | **我们更强** |
 | skill 索引 | 窗口 5%、上限 40 K 字符、`explicit-only` 零占用 | 固定 ~9.6 k token 常驻 | 无上限、无零占用档位 |
@@ -307,7 +307,7 @@ provider = minimax / `MiniMax-M3.1-Flash`，**9 turn / 159 次模型往返 / 单
 3. **minimax 的 usage 被硬关**（`adapters/model-openai-compatible/src/compat.rs:63`
    `supports_stream_usage: false`）⇒ `cache_hit=0 cache_miss=0` ⇒ 成本完全不可见。
    适配器本就有 400 一次回退（`adapters/model-openai-compatible/src/lib.rs:603`）。
-4. **无预算型闸门**：`max_rounds` 缺省 `u32::MAX`（`apps/coding-agent/src/config.rs:326`）、
+4. **无预算型闸门**：`max_rounds` 缺省 `u32::MAX`（`apps/ys-agent/src/config.rs:326`）、
    墙钟 48 h、`max_tokens` 永远 `None`。
 
 > 🔐 **凭据泄漏**：该会话把 MiMo API key 以明文写进了几十条

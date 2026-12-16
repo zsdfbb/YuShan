@@ -19,7 +19,7 @@
 
 | 根因 | 位置 | 现象 |
 |---|---|---|
-| **R1 预算写死** | `RunLimits.max_rounds = 10`（`crates/ys-component/src/limits.rs:39`），app 侧无覆盖路径（`apps/coding-agent/src/main.rs` 的 `resolve_limits` 只写 `context_window` / `compaction`） | 撞硬顶，`final_message: None`，**无收尾机会** |
+| **R1 预算写死** | `RunLimits.max_rounds = 10`（`crates/ys-component/src/limits.rs:39`），app 侧无覆盖路径（`apps/ys-agent/src/main.rs` 的 `resolve_limits` 只写 `context_window` / `compaction`） | 撞硬顶，`final_message: None`，**无收尾机会** |
 | **R2 回合边界是死墙** | `app_loop` 的 `Request::Prompt` 臂恰好一个回合，且**不看 `stop_reason`** | 撞顶 / 正常完成**走同一条路**：回到 `request_rx.recv().await` 等下一条输入 |
 
 **用户裁决**（原话）：
@@ -100,14 +100,14 @@ Claude Code 的 **Stop hook** 在「主 agent 结束一次回应、即将把控�
 不新建文件、不抽函数；`max_rounds` 默认 `u32::MAX`。
 
 ### 3.2 候选乙（可扩展优先）
-新建 `apps/coding-agent/src/follow_up.rs`：`enum TurnKind { Initial, Review }` + 纯函数
+新建 `apps/ys-agent/src/follow_up.rs`：`enum TurnKind { Initial, Review }` + 纯函数
 `should_review(kind, &RunResult) -> Option<AgentInput>` + 常量 `REVIEW_PROMPT`；
 `app_loop` 抽出 `run_turn_once(...)` 并把回合前的边界排空**移进**该函数；
 循环**逐字**采用设计稿的 `while let Some((input, kind)) = pending.take()`。
 「只问一次」由 `kind != Initial ⇒ None` 保证。
 
 ### 3.3 候选丙（成本 / 资源优先）
-新建 `apps/coding-agent/src/completion_check.rs`；`Request::Prompt` 臂**直线式（`if`，非循环）** 跑两个回合，
+新建 `apps/ys-agent/src/completion_check.rs`；`Request::Prompt` 臂**直线式（`if`，非循环）** 跑两个回合，
 复核回合的 `used_tools` / `stop_reason` 直接丢弃 —— 「不问第二次」由**控制流形状**保证。
 `used_tools` 在**两处事件转发点**扫描 `AgentEvent::ToolCall` 置位。
 `max_rounds` 默认取**有限大** `1_000`（见 §4.2 的定量理由），并建议补一条软警告。
@@ -133,7 +133,7 @@ Claude Code 的 **Stop hook** 在「主 agent 结束一次回应、即将把控�
 
 ### 4.1 缝的形状
 
-新建 `apps/coding-agent/src/follow_up.rs`，只放三样（**不引 `trait` / registry / 规则列表** —— ADR-0014/0021）：
+新建 `apps/ys-agent/src/follow_up.rs`，只放三样（**不引 `trait` / registry / 规则列表** —— ADR-0014/0021）：
 
 ```rust
 /// 二态而非计数器：`Review` 永远不可能再产出续跑 —— 「只问一次」的**全部**实现。
@@ -176,11 +176,11 @@ pub(crate) const REVIEW_PROMPT: &str = "..."; // §4.5
 
 **落点**（照 `context_window` / `compaction` 的既有「Raw → 校验 → 规整」形状）：
 
-- `apps/coding-agent/src/config.rs`：`RawUserConfig` 增 `#[serde(default)] max_rounds: Option<serde_json::Value>`
+- `apps/ys-agent/src/config.rs`：`RawUserConfig` 增 `#[serde(default)] max_rounds: Option<serde_json::Value>`
   （**顶层标量**，非按 model 的 map —— 预算是回合属性，与 model 无关）；`UserConfig` 增 `max_rounds: Option<u32>`；
   `parse_user_config` 增一支校验（`as_u64()` → `u32::try_from` → `>= 1`；非法**只丢该条并落日志**，
   与既有宽容语义同规）；`Config::max_rounds()` 取数口。
-- `apps/coding-agent/src/main.rs` 的 `resolve_limits`（TUI / `-p` / `--json` 三入口共用的唯一 limits 接线点）加一行 `limits.max_rounds = config.max_rounds();`。
+- `apps/ys-agent/src/main.rs` 的 `resolve_limits`（TUI / `-p` / `--json` 三入口共用的唯一 limits 接线点）加一行 `limits.max_rounds = config.max_rounds();`。
   **唯一接线点**，`build_agent` 已 `.limits(limits)` ⇒ **TUI / `-p` / `--json` 三模式一次修复**。
 - `Agent` **不加 setter**：`max_rounds` 不随 model 变，启动定死即可（不像 `context_window` 需每回合刷新）。
 
@@ -224,7 +224,7 @@ pub(crate) const REVIEW_PROMPT: &str = "..."; // §4.5
      靠上面那条 `Outbound::Output` 行区分。要真正区分需新增 `StopReason`（改 `BasicLoop`，本轮**不做**）。
   2. `Abort` **只在轮边界被读**（见 `llm-api-unavailable/context.md` §关键数据流的挂起路径）——
      若到点时模型正卡在一次 `complete()` 里，真正的停止会**推迟到下一次轮边界**（最坏再多一轮，含单工具 300s 超时）。
-- **`-p` / `--json`**：这两条路径的 `run_single_turn`（`apps/coding-agent/src/main.rs`）**不传 `boundary`**。
+- **`-p` / `--json`**：这两条路径的 `run_single_turn`（`apps/ys-agent/src/main.rs`）**不传 `boundary`**。
   要同样兜底，需给它一条**合成边界源** + 同一个计时器分支（同一处改动，属加法）；
   本轮**建议一并做**，否则 `-p` 的 48h 任务没有任何时长上限。
 - **数值**：默认 `48h`（172,800 s），可经 `config.json` 的 `max_turn_duration_secs` 调；它**只是 backstop** ——
@@ -307,7 +307,7 @@ pub(crate) const REVIEW_PROMPT: &str = "Before we wrap up: verify that the origi
     genuinely complete, reply with a short confirmation and stop.";
 ```
 
-- **语言英文**：与 system prompt（`apps/coding-agent/src/prompt.rs` 全英文：`You are a coding agent…`）一致。
+- **语言英文**：与 system prompt（`apps/ys-agent/src/prompt.rs` 全英文：`You are a coding agent…`）一致。
 - **角色 `Role::User`，经 `AgentInput::text(REVIEW_PROMPT)` 进入会话**：
   `run_turn` 的 Step 2 强制 `session.append(input.message)` 并 emit `AgentEvent::UserMessage` ⇒
   复核与普通回合**同一条路径**，且复核消息在 transcript 里**可见**（需求要的就是「主动发一条消息」）。
@@ -336,7 +336,7 @@ pub(crate) const REVIEW_PROMPT: &str = "Before we wrap up: verify that the origi
 #### 4.6.1 完工复核的 UI 呈现（本轮修，**零协议变体**）
 
 评审实测确认：TUI 侧**没有回合开始的信号** —— `is_turning` 只由 `begin_local_turn` 置位
-（`crates/ys-tui-coding/src/app.rs:194-199`），而 app 侧的 `begin_turn` 是 sink 行为、**不发事件**（`apps/coding-agent/src/channel.rs`）；
+（`crates/ys-tui-coding/src/app.rs:194-199`），而 app 侧的 `begin_turn` 是 sink 行为、**不发事件**（`apps/ys-agent/src/channel.rs`）；
 且**非回显 `UserMessage` 已被 TUI 占用**为「轮边界 steering 插话」并渲染成**用户行**（`app.rs:97-100`）。
 ⇒ 「非回显 ⇒ 是复核」这条捷径**不成立**（steering 也是非回显）。
 
@@ -482,7 +482,7 @@ self.follow = true;
 
 ### 5.1 不变量
 
-1. **零 `BasicLoop` 改动、零 core crate 改动、零协议变体** —— ①②落 `apps/coding-agent`，③落适配器，
+1. **零 `BasicLoop` 改动、零 core crate 改动、零协议变体** —— ①②落 `apps/ys-agent`，③落适配器，
    **零 `Model` trait / `ModelError` 改动**；UI 修复（§4.6.1）只改 `ys-tui-coding` 的**渲染分支** ⇒ `ys-protocol` 一字节不改。
 2. **`system` / `tools` 一字节不改**；复核只走 `messages` 尾部。
 3. **每用户输入至多多出一个复核回合**（结构保证，非计数）。

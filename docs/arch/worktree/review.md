@@ -3,9 +3,9 @@
 ## 分析范围
 
 - **对象**：设计方案（`docs/arch/worktree/design.md` + `context.md` + `docs/adr/0034-worktree-cli.md`），
-  对照 `apps/coding-agent` 现有代码基线（`main.rs` / `config.rs` / `toolset.rs` / `prompt.rs`）。
+  对照 `apps/ys-agent` 现有代码基线（`main.rs` / `config.rs` / `toolset.rs` / `prompt.rs`）。
 - **维度**：全量（可行性 / 可维护性 / 可理解性 / 性能与可靠性），重点在**错误处理、资源管理、故障模式**。
-- **形态**：`ys-coding-agent worktree {create, attach, list, remove}`，`attach` = 启动即绑定；
+- **形态**：`ys-agent worktree {create, attach, list, remove}`，`attach` = 启动即绑定；
   无中途切换 ⇒ 无工具、无命令、零核心改动。
 
 ## 各维度判断

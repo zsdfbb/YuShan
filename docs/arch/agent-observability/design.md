@@ -112,11 +112,11 @@ debug 已开、且已发出过模型请求，但整个 session 一条 `model_att
 
 | 文件 | 职责 |
 |---|---|
-| `apps/coding-agent/src/debug_log.rs`（新增） | 开关解析、默认目录 sweep、记录信封、**异步单写者**、有界队列与丢弃计数、工具参数摘要与脱敏 |
-| `apps/coding-agent/src/round_clock.rs`（改） | 既有文本行**逐字节不变**；新增把事件翻成 debug 记录（thinking/text 分段、计数、工具元数据） |
-| `apps/coding-agent/src/main.rs`（改） | `YUSHAN_DEBUG` 默认开关、`--debug` 兼容解析、日志目录一次解析、sink 创建、`-p`/`--json` 接线、退出前 flush |
-| `apps/coding-agent/src/app_loop.rs`（改） | TUI 接线、turn 边界、`/new` `/resume` 切文件、Abort 记录 |
-| `apps/coding-agent/src/logging.rs`（改） | 一次解析 `LogDir { path, source: Default | Override }`，供日志、debug 写入与 Default sweep 共用 |
+| `apps/ys-agent/src/debug_log.rs`（新增） | 开关解析、默认目录 sweep、记录信封、**异步单写者**、有界队列与丢弃计数、工具参数摘要与脱敏 |
+| `apps/ys-agent/src/round_clock.rs`（改） | 既有文本行**逐字节不变**；新增把事件翻成 debug 记录（thinking/text 分段、计数、工具元数据） |
+| `apps/ys-agent/src/main.rs`（改） | `YUSHAN_DEBUG` 默认开关、`--debug` 兼容解析、日志目录一次解析、sink 创建、`-p`/`--json` 接线、退出前 flush |
+| `apps/ys-agent/src/app_loop.rs`（改） | TUI 接线、turn 边界、`/new` `/resume` 切文件、Abort 记录 |
+| `apps/ys-agent/src/logging.rs`（改） | 一次解析 `LogDir { path, source: Default | Override }`，供日志、debug 写入与 Default sweep 共用 |
 | `adapters/model-openai-compatible/src/response.rs`（改） | `ChatUsage` 增 `completion_tokens_details.reasoning_tokens` |
 | `adapters/model-openai-compatible/src/lib.rs`（改） | attempt / 首字节 / 重试 trace（与既有 `with_logger` 并列） |
 | `crates/ys-core/src/usage.rs`（改） | `Usage` 增 **`reasoning_tokens: Option<u32>`**（`#[serde(default, skip_serializing_if = "Option::is_none")]`），纳入 `Add`。**必须是 `Option` 而非裸 `u32`**：裸写会让每条 `RunFinished.usage` 都多一个键，直接破坏 §8 验收 T2 的「过滤后逐字节不变」；`None` 同时精确表达 §4.2 的「没上报 ≠ 0」 |

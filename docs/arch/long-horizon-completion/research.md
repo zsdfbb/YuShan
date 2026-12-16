@@ -226,7 +226,7 @@ Pi 之所以敢在「已经吐过 delta」之后重试，靠的是 §2.3 的 **�
   会话里的 assistant 内容来自适配器收敛出的 `ModelResponse`。
   ⇒ 重试**不会污染对话历史**（Pi 的「keep in session for history」在本仓天然成立，因为没有中间态可留）。
 - **渲染侧不安全**：TUI 把 delta 累积进 `TranscriptLine::Assistant`（`crates/ys-tui-coding/src/app.rs:241-261`
-  `append_stream`），`-p` 把它直接写 stdout（`apps/coding-agent/src/main.rs:727`）。
+  `append_stream`），`-p` 把它直接写 stdout（`apps/ys-agent/src/main.rs:727`）。
   ⇒ 重放会让**已经显示过的文本再显示一遍**；且 `-p` 的 stdout **无法撤回**。
 
 要照搬 Pi，需要一条「本次尝试作废」的信号。技术上门开着 ——

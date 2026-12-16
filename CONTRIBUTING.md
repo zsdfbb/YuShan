@@ -46,7 +46,7 @@
 ```console
 $ ./scripts/cargo-build.sh build --release   # 先有二进制
 $ ln -sfn ~/Develop/JackCC/claude/skills/<name> ~/.yushan/skills/<name>   # 逐个软链
-$ ./target/release/ys-coding-agent           # 重启后生效：skill 目录只在启动期扫一次
+$ ./target/release/ys-agent           # 重启后生效：skill 目录只在启动期扫一次
 ```
 
 软链而非复制：上游改了立刻生效，不用重跑。
@@ -85,7 +85,7 @@ review 靠 `git diff <baseline>` 拿证据，而不是看返回消息。
 skill 是从 Claude Code 生态里搬来并改造过的。正文里出现的 **plan mode、
 `EnterPlanMode` / `ExitPlanMode`、Explore agent** 指的是 Claude Code 的机制；
 **本 runtime 没有 plan mode**（系统提示里明确写了 "no plan mode"，
-见 `apps/coding-agent/src/prompt.rs`）。
+见 `apps/ys-agent/src/prompt.rs`）。
 
 遇到这类指令时的等价做法：
 
@@ -183,14 +183,14 @@ Loop       按什么规则推进
 | 层次 | 位置 | 怎么跑 |
 |---|---|---|
 | 单元 | 各 crate 的 `#[cfg(test)]` | `./scripts/par-test.sh` |
-| 集成 | `apps/coding-agent/tests/*.rs`（子进程、无凭证） | 同上 |
-| 端到端 | `tests/e2e*.rs`（`#[ignore]`，要真凭证） | `cargo test -p ys-coding-agent e2e -- --ignored --nocapture` |
+| 集成 | `apps/ys-agent/tests/*.rs`（子进程、无凭证） | 同上 |
+| 端到端 | `tests/e2e*.rs`（`#[ignore]`，要真凭证） | `cargo test -p ys-agent e2e -- --ignored --nocapture` |
 
 端到端与基准需要 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`：
 
 ```console
-$ cargo test -p ys-coding-agent --test e2e_bench -- --ignored --nocapture   # 轮数 / 墙钟 / ttft·gen·tools 切分
-$ cargo test -p ys-coding-agent --test e2e_skills -- --ignored --nocapture  # skill 目录段的真实 token 成本
+$ cargo test -p ys-agent --test e2e_bench -- --ignored --nocapture   # 轮数 / 墙钟 / ttft·gen·tools 切分
+$ cargo test -p ys-agent --test e2e_skills -- --ignored --nocapture  # skill 目录段的真实 token 成本
 ```
 
 **关键逻辑要做变异测试**：注入 bug 验证测试能抓到。本项目多个真 bug（死锁、UTF-8 损坏、
@@ -315,7 +315,7 @@ $ bash scripts/doc-consistency.sh             # 文档对账（改过文档时�
 ```
 adapters/tools-basic/src/ls.rs       实现 Tool，含 spec() 与执行
 adapters/tools-basic/src/lib.rs      pub use
-apps/coding-agent/src/toolset.rs     builtin_plugins() 里声明 ToolPlugin，order 即顺序
+apps/ys-agent/src/toolset.rs     builtin_plugins() 里声明 ToolPlugin，order 即顺序
 ```
 
 ⚠️ **工具面恒定**是硬约束（见「硬性约束」）。另有四处连带影响：
@@ -325,7 +325,7 @@ apps/coding-agent/src/toolset.rs     builtin_plugins() 里声明 ToolPlugin，or
   这正是它要拦的漂移。
 - `order` **必须唯一**（`sort_plugins` 校验）：重复会让工具序退化为「声明先后」，
   与「序必须是显式常量」相违。
-- **工具描述与 guideline 声明在 `apps/coding-agent/src/tool_prompts.rs`**，按工具名索引
+- **工具描述与 guideline 声明在 `apps/ys-agent/src/tool_prompts.rs`**，按工具名索引
   （`prompt_for(name)`）。新工具没在那里声明 ⇒ 系统提示词里该工具的描述退化为兑底文案，
   编译与既有测试全绿。
 - 工具表的**顺序即契约**：子表 JSON 必须是父表的字节前缀，这样 prompt cache 才命中。

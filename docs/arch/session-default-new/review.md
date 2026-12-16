@@ -4,7 +4,7 @@
 
 - **对象**：设计方案 `docs/arch/session-default-new/design.md`（融合方案 A+C）+ 决策 `docs/adr/0026-session-default-new-and-resume.md`
 - **维度**：全量（可行性 / 可维护性 / 可理解性 / 性能与可靠性）
-- **来源**：design.md + context.md + research.md + **直接读码交叉核对**（`apps/coding-agent` / `crates/ys-session` / `crates/ys-tui-coding` / `crates/ys-protocol`）
+- **来源**：design.md + context.md + research.md + **直接读码交叉核对**（`apps/ys-agent` / `crates/ys-session` / `crates/ys-tui-coding` / `crates/ys-protocol`）
 - **日期**：2026-10-07
 
 > 立场：对抗式审查。**🔴/P0 项建议在开工前改设计文档**（尤其是 T1）。
@@ -81,8 +81,8 @@
 
 设计的意图是「三模式共通」（design §5.4 流程 A），但：
 
-- `app_loop::run`（写 title / 刷新 tokens/model 的位置）是 **TUI 专用**：`apps/coding-agent/src/app_loop.rs:72`、Prompt 分支 `:101`、`expand_skill_invocation` `:107`。
-- `-p` / `--json` 走的是 **另一条路径**：`Mode::Print` / `Mode::Json`（`apps/coding-agent/src/main.rs:834`、`:857`）→ `run_single_turn`（`apps/coding-agent/src/main.rs:488`）——**不经 `app_loop`，也没有 `TurnStats`**（`run_print_mode` 直接丢弃 `RunResult.usage`）。
+- `app_loop::run`（写 title / 刷新 tokens/model 的位置）是 **TUI 专用**：`apps/ys-agent/src/app_loop.rs:72`、Prompt 分支 `:101`、`expand_skill_invocation` `:107`。
+- `-p` / `--json` 走的是 **另一条路径**：`Mode::Print` / `Mode::Json`（`apps/ys-agent/src/main.rs:834`、`:857`）→ `run_single_turn`（`apps/ys-agent/src/main.rs:488`）——**不经 `app_loop`，也没有 `TurnStats`**（`run_print_mode` 直接丢弃 `RunResult.usage`）。
 
 后果：D4 说 `-p`/`--json` 也要可被 resume，但它们落盘的文件**永远没有 title/model/tokens**，列表里全是「新会话」。设计 §7 第 4 步只提「三模式统一持久化 + stderr 打 id」，第 5 步只提 `app_loop` —— **写入点漏了**，测试计划（§6）也只列了 `app_loop.rs`。
 
@@ -95,13 +95,13 @@
 
 ### T3（P1）模型恢复优先级与 `main()` 现有顺序冲突
 
-现状顺序（`apps/coding-agent/src/main.rs`）：`state_store.load()` `:722` → 从 state.json 恢复 provider/model `:729` → `resolve_limits(&config)` `:771` → `parse_args` `:792`。
+现状顺序（`apps/ys-agent/src/main.rs`）：`state_store.load()` `:722` → 从 state.json 恢复 provider/model `:729` → `resolve_limits(&config)` `:771` → `parse_args` `:792`。
 
 而 D10 / §5.6 要求 `env > meta > state.json`——**meta 只有在 `parse_args` 之后、`resolve/pick` 之后才拿得到**。要落实就得把 `parse_args`（及 resume 解析）提到配置恢复之前，或把「resume 目标」作为输入注入配置解析阶段。设计把这条列为「待端到端复现」，但它是**结构性顺序问题**，不是偶发验证项。
 
 ### T4（P1）空列表与输出流未定义
 
-- `ys-coding-agent --resume` 且 `sessions/` 为空：列表为空 → 报错？还是开新会话？§5.4/§5.5/§9 均未写。
+- `ys-agent --resume` 且 `sessions/` 为空：列表为空 → 报错？还是开新会话？§5.4/§5.5/§9 均未写。
 - picker 的打印走 stdout 还是 stderr 未写。若走 stdout，`-p --resume`（stdout 是模型文本）与 `--json --resume`（stdout 是逐行 `Envelope`）都会被污染。design §5.4 C 只对**非 TTY** 路径写了 stderr。
 
 ### T6（P2）写放大
@@ -115,7 +115,7 @@
 
 ### T8（P2）`turns` 双计数
 
-`meta.turns` 播种 `TurnStats`（显示累计），而 `app_loop` 的 `turns` 局部计数器（`apps/coding-agent/src/app_loop.rs:85`）决定 `Envelope.turn`。resume 后后者从 1 重来。两者是否应一致（如 resume 后 `Envelope.turn` 也从累计值续）需明确——否则 `/compact`、事件消费方会看到「回合号回退」。
+`meta.turns` 播种 `TurnStats`（显示累计），而 `app_loop` 的 `turns` 局部计数器（`apps/ys-agent/src/app_loop.rs:85`）决定 `Envelope.turn`。resume 后后者从 1 重来。两者是否应一致（如 resume 后 `Envelope.turn` 也从累计值续）需明确——否则 `/compact`、事件消费方会看到「回合号回退」。
 
 ### 可维护性补充
 

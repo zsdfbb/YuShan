@@ -1208,7 +1208,7 @@ fn tool_guidelines(tools: &[&str]) -> String {
 
 ### CLI Binary
 
-**位置**：`apps/coding-agent/`（新 binary crate）
+**位置**：`apps/ys-agent/`（新 binary crate）
 
 **依赖**：`agent-runtime` + `agent-model-openai-compatible` + `tools-basic`
 
@@ -1243,7 +1243,7 @@ yushan-coding-agent
 ### 完整组装
 
 ```rust
-// apps/coding-agent/src/main.rs
+// apps/ys-agent/src/main.rs
 
 fn build_agent(config: &Config) -> Agent {
     let model = OpenAICompatibleModel::new(OpenAICompatibleConfig {

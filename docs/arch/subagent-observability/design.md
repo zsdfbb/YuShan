@@ -3,7 +3,7 @@
 ## 要解决的两个具体问题
 
 1. **子 agent 崩了就什么都没留下**：转录只在 `run_turn` 返回后一次性写
-   （`apps/coding-agent/src/subagent.rs:1123/1190/1225`）。进程被 SIGKILL、OOM、panic，
+   （`apps/ys-agent/src/subagent.rs:1123/1190/1225`）。进程被 SIGKILL、OOM、panic，
    或卡在 48 h 的 `General` 派发里 ⇒ `~/.yushan/subagents/` 下一个字节都没有。
 2. **harness 提醒完全不可见**：四条提醒（narration / batch / soft-round / final-report）
    注入的是 `request_messages` 这个**局部 Vec**（`crates/ys-loop/src/basic.rs:780`），
@@ -90,7 +90,7 @@ pub enum AdviceKind {
 
 ### 3. `ys-event` 保持零 IO、零 tokio
 
-`JournalingSink` 放 `apps/coding-agent`，不进 `ys-event`。`ys-event` 只加一个纯数据
+`JournalingSink` 放 `apps/ys-agent`，不进 `ys-event`。`ys-event` 只加一个纯数据
 枚举变体与 `AdviceKind`。
 
 ### 4. journal 必须有界（修正：原设计漏了）
@@ -137,9 +137,9 @@ round=100 kind=soft_round threshold=100
 |---|---|
 | `crates/ys-event/src/event.rs` | 加 `AdviceKind` + `AgentEvent::AdviceInjected` |
 | `crates/ys-loop/src/basic.rs` | 4 个注入点各 emit；`SoftRound`/`Batch` 存旧阈值；`FinalReport` 延到 `rounds += 1` 之后发 |
-| `apps/coding-agent/src/subagent.rs` | 新 `JournalingSink`（含上限与正文截断）；`transcript_body` 加 `## Advice`；md 成功后删 journal |
+| `apps/ys-agent/src/subagent.rs` | 新 `JournalingSink`（含上限与正文截断）；`transcript_body` 加 `## Advice`；md 成功后删 journal |
 | `crates/ys-tui-coding/src/app.rs` 等 | 若编译器要求补臂 —— TUI 一律忽略该事件 |
-| `apps/coding-agent/src/debug_log.rs` | 可选：记进 debug log（`advice_injected`） |
+| `apps/ys-agent/src/debug_log.rs` | 可选：记进 debug log（`advice_injected`） |
 
 ## 测试矩阵
 

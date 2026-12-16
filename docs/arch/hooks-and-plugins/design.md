@@ -50,7 +50,7 @@
 |---|---|
 | `ys-core` / `ys-event` / `ys-protocol` 零 tokio；`ys-tui-coding` 不依赖 `ys-runtime`（编译器强制） | `CLAUDE.md` |
 | **不跨动态库边界传 Rust trait object** ⇒ 运行期动态加载出局 | `CLAUDE.md` |
-| **工具面必须恒定**（不按登录态/配置增减），降级只发生在调用期 | `apps/coding-agent/src/toolset.rs:66-72` |
+| **工具面必须恒定**（不按登录态/配置增减），降级只发生在调用期 | `apps/ys-agent/src/toolset.rs:66-72` |
 | `ContentBlock::ToolResult` 是 **JSONL 落盘契约**，且变体上**无** `#[non_exhaustive]` | `crates/ys-core/src/message.rs:19-33` |
 | 判断链：模型决定何时做 ⇒ **Tool**；不加工「别人的」工具结果就不需要 Hook | `docs/extension-points.md:16-43` |
 | 「不设计假想未来需求」 | `docs/adr/0014` |
@@ -90,7 +90,7 @@
 
 ### 4.2 成本模型（方案丙的量化，已独立复现）
 
-**测量方法**：在 `apps/coding-agent` 内走真实装配路径（`build_tools` → `specs()` → `build_system_prompt`），cwd 取空临时目录（无 `AGENTS.md`）、catalogue 为空 ⇒ 只量工具面。
+**测量方法**：在 `apps/ys-agent` 内走真实装配路径（`build_tools` → `specs()` → `build_system_prompt`），cwd 取空临时目录（无 `AGENTS.md`）、catalogue 为空 ⇒ 只量工具面。
 
 **实测结果（今日，9 工具）**：
 
@@ -138,11 +138,11 @@
 | 模块 | 归属 | 职责 | 改动 |
 |---|---|---|---|
 | `ToolPlugin` / `ToolPrompt` | **`ys-tool`**（新模块 `plugin.rs`） | 纯数据：`order: u16` + `tools: Vec<Box<dyn Tool>>` + `prompts: Vec<ToolPrompt>`（guideline 的渲染序由每块的 `slot` 给，**不是**插件序 —— 见 §5.2） | 新增 ~50 行 |
-| `toolset` | `apps/coding-agent` | `build_toolset(workspace, web, plugins)`；内置 **11 元**逐字不变，扩展块按 `order` 追加；`EXPECTED_ORDER` / `assert_eq!(len,11)` 降为**派生量** | 改（净减） |
-| `prompt` | `apps/coding-agent` | `tool_snippet` / `tool_guidelines` **两张手抄表删除**，改查 `ToolPlugin` 声明 | 改（净减） |
+| `toolset` | `apps/ys-agent` | `build_toolset(workspace, web, plugins)`；内置 **11 元**逐字不变，扩展块按 `order` 追加；`EXPECTED_ORDER` / `assert_eq!(len,11)` 降为**派生量** | 改（净减） |
+| `prompt` | `apps/ys-agent` | `tool_snippet` / `tool_guidelines` **两张手抄表删除**，改查 `ToolPlugin` 声明 | 改（净减） |
 | `plugins/todo` | **新 crate** | ~~`TodoTool`（无状态）~~ → **已移交**：`adapters/tools-todo`（有状态 `TodoStore` + 落盘），见 ADR-0024 §7.1。本文只管装配，不管 todo 的形状 | 见 ADR-0024 |
 | `CodingView` | `ys-tui-coding` | 新增 `todos: Vec<TodoItem>`（先例：`skills` 字段） | 见 ADR-0024 |
-| `view.rs` | `apps/coding-agent` | ~~`latest_todos()` 反向扫 `arguments`~~ → **已作废**：真值在 `TodoStore`，不在会话里 | 见 ADR-0024 |
+| `view.rs` | `apps/ys-agent` | ~~`latest_todos()` 反向扫 `arguments`~~ → **已作废**：真值在 `TodoStore`，不在会话里 | 见 ADR-0024 |
 | `draw.rs` | `ys-tui-coding` | 固定高度 todo 面板（≤5 行 + `… N more` 折叠，照 pi） | 改 |
 | `ys-core` / `ys-event` / `ys-protocol` / `ys-runtime` | 核心 | **零改动** | **0** |
 | `ys-component`（`RuntimeContext`）/ `ys-loop`（`basic.rs`） | 核心 | **P1.5**（§6）：加一个**可选**端口 + `None` 时就地回落。不挂载时逐字节不变 | +~10 行 |
@@ -266,7 +266,7 @@ pub enum Scope {
 >    （`prompt.rs:869` 的注释写「10 元」，实际已是 11 —— W1 一并订正。）
 
 ```rust
-// apps/coding-agent/src/toolset.rs —— 唯一装配接缝
+// apps/ys-agent/src/toolset.rs —— 唯一装配接缝
 pub struct Toolset {
     pub tools: Vec<Box<dyn Tool>>,  // 按 order 升序
     pub prompts: Vec<ToolPrompt>,
@@ -303,7 +303,7 @@ pub struct CodingView { /* …既有字段… */ pub todos: Vec<TodoItem> }
 **依赖方向自证（不构成环）**：
 
 ```text
-ys-core ──► ys-tool（+plugin.rs，只加纯数据）──► apps/coding-agent
+ys-core ──► ys-tool（+plugin.rs，只加纯数据）──► apps/ys-agent
                   ▲
                   └── adapters/tools-todo（只依赖 ys-tool + ys-core，零 tokio）
 
@@ -370,7 +370,7 @@ ys-tui-coding ──► ys-core / ys-event / ys-protocol   ← 依赖集合**一
 
 ### P0（前置，必做）：prefix 指纹测试 —— **已实现**
 
-> ✅ **2026-11-06 核实：本节已完成。** 实际实现位于 `apps/coding-agent/src/toolset.rs:635`
+> ✅ **2026-11-06 核实：本节已完成。** 实际实现位于 `apps/ys-agent/src/toolset.rs:635`
 > 的 `prefix_fingerprint_is_anchored_and_stable`。**实际形态与本节原设计有四处不同，以代码为准**：
 >
 > | 本节原写 | 代码实际 | 为什么代码更好 |
@@ -475,9 +475,9 @@ todo 的完整设计见：
 
 ### 7.1 功能退化（必须如实说明）
 
-**第三方仍不能在不改 `apps/coding-agent` 的前提下挂插件。** 这不是方案没做够，是两条硬约束的交集：①「工具面恒定」要求全集**编译期可知**；②`CLAUDE.md` 禁止跨动态库边界传 trait object ⇒ 运行期注册不可行。
+**第三方仍不能在不改 `apps/ys-agent` 的前提下挂插件。** 这不是方案没做够，是两条硬约束的交集：①「工具面恒定」要求全集**编译期可知**；②`CLAUDE.md` 禁止跨动态库边界传 trait object ⇒ 运行期注册不可行。
 
-因此**插件缝的上限 = 「不改 `ys-*` 核心 crate，但改 `apps/coding-agent` 的 `Cargo.toml` + 一行登记」**。本方案的贡献是把「6 处人工连锁点、散落 3 个文件」压成「1 个 crate + 1 行」——**不是消除登记**。若真要做到零改动装配，代价是接受运行期工具面 ⇒ 每轮 9,000 tok；那是个**产品决策**，不该由插件机制偷偷替用户做。
+因此**插件缝的上限 = 「不改 `ys-*` 核心 crate，但改 `apps/ys-agent` 的 `Cargo.toml` + 一行登记」**。本方案的贡献是把「6 处人工连锁点、散落 3 个文件」压成「1 个 crate + 1 行」——**不是消除登记**。若真要做到零改动装配，代价是接受运行期工具面 ⇒ 每轮 9,000 tok；那是个**产品决策**，不该由插件机制偷偷替用户做。
 
 **显示缝同理未开**：第三方工具若要不塌成一行，仍需有人给 `CodingView` 加字段 + 写 `draw.rs`。这是「数据/显示分离」原则的直接后果 —— 在本仓，**显示是一等产品决策，不是插件的权利**。这与 pi 的设计哲学**恰好相反**，是有意的。
 

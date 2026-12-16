@@ -190,27 +190,27 @@ graph TD
 
 | 模块 | 职责 | 新/改 | 落点 |
 |---|---|---|---|
-| `roles.rs`（新，~220 行） | 两层根扫描、frontmatter → `RoleDef`、允许集校验、`find` 唯一取名字口、诊断 | **新** | `apps/coding-agent/src/roles.rs` |
-| frontmatter 复用 | 加 3 个 key（`tools` / `model` / `effort`）+ 三处 `pub(crate)` | 改 | `apps/coding-agent/src/skills.rs:468`（`Frontmatter`）、`:492`（`parse_frontmatter`）、`:180`（`read_head`）、`:186`（`read_prefix`）、`:646`（`non_empty`）、`Scope` 已 `pub`（`:20-44`） |
-| 扫描根 | `agent_roots(cwd)`，照 `default_skill_roots` 形状（含「两路径相等只返回一条」） | 改 | `apps/coding-agent/src/config.rs:473` 之后 |
-| 工具表接缝 | `build_tools` 签名不变、委托新兄弟 `build_tools_filtered(ws, web, allow)`；过滤在 `builtin_plugins_from` 折平**之前**按名 retain；**降级 `hint` 按过滤后剩下的工具名派生**（无搜索类工具不报搜索降级、无 web 类不报 web） | 改 | `apps/coding-agent/src/toolset.rs:78`、`:30-42` |
-| 提示尾插段 | `build_system_prompt` 不变、委托 `build_system_prompt_with_tail(cwd, tools, catalogue, tail: Option<&RoleTail>)` | 改 | `apps/coding-agent/src/prompt.rs:8`、新函数在 `:113` 后 |
-| 装配 | `AgentFactory::new` 第 8 参数 `roles: Arc<Vec<RoleDef>>`；`build` → `build_role(ws, None)`；新增 `build_role(ws, Option<&RoleDef>)`（**只重算父表 + 父提示 + 父 `fixed_prompt_tokens`**，不重建子/explore） | 改 | `apps/coding-agent/src/assembly.rs:129`、`:73-96` |
+| `roles.rs`（新，~220 行） | 两层根扫描、frontmatter → `RoleDef`、允许集校验、`find` 唯一取名字口、诊断 | **新** | `apps/ys-agent/src/roles.rs` |
+| frontmatter 复用 | 加 3 个 key（`tools` / `model` / `effort`）+ 三处 `pub(crate)` | 改 | `apps/ys-agent/src/skills.rs:468`（`Frontmatter`）、`:492`（`parse_frontmatter`）、`:180`（`read_head`）、`:186`（`read_prefix`）、`:646`（`non_empty`）、`Scope` 已 `pub`（`:20-44`） |
+| 扫描根 | `agent_roots(cwd)`，照 `default_skill_roots` 形状（含「两路径相等只返回一条」） | 改 | `apps/ys-agent/src/config.rs:473` 之后 |
+| 工具表接缝 | `build_tools` 签名不变、委托新兄弟 `build_tools_filtered(ws, web, allow)`；过滤在 `builtin_plugins_from` 折平**之前**按名 retain；**降级 `hint` 按过滤后剩下的工具名派生**（无搜索类工具不报搜索降级、无 web 类不报 web） | 改 | `apps/ys-agent/src/toolset.rs:78`、`:30-42` |
+| 提示尾插段 | `build_system_prompt` 不变、委托 `build_system_prompt_with_tail(cwd, tools, catalogue, tail: Option<&RoleTail>)` | 改 | `apps/ys-agent/src/prompt.rs:8`、新函数在 `:113` 后 |
+| 装配 | `AgentFactory::new` 第 8 参数 `roles: Arc<Vec<RoleDef>>`；`build` → `build_role(ws, None)`；新增 `build_role(ws, Option<&RoleDef>)`（**只重算父表 + 父提示 + 父 `fixed_prompt_tokens`**，不重建子/explore） | 改 | `apps/ys-agent/src/assembly.rs:129`、`:73-96` |
 | 跨边界标识 | `SubagentMode::Custom(String)`（`Copy` → `Clone`） | 改 | `crates/ys-tool/src/subagent.rs:8-14` |
-| 派发期 | `plan_for(mode)` → `Option<&RoleDef>`；`child_tools` / `ChildTask` / `child_limits_for` 接受 `&SubagentMode` + `Option<&RoleDef>` | 改 | `apps/coding-agent/src/subagent.rs`（`child_limits_for` / `child_tools` / `ChildTask` / `plan_for` / `resolve_model`） |
-| 主切换 | `apply_agent_switch(…)`，与 `apply_resumed_workspace` 同形同邻；`match req` 新臂 | **新** | `apps/coding-agent/src/app_loop.rs`（`match req` 在 `:582`；`apply_resumed_workspace` 后邻） |
-| 会话落盘 | `SessionMeta.agent: Option<String>`，`#[serde(default)]`；**经 `finalize_turn_meta` 新形参写**（非 `app_loop.rs:1298`） | 改 | `crates/ys-session/src/meta.rs`（`cwd` 之后）、`apps/coding-agent/src/main.rs:1276`（`finalize_turn_meta`）+ `app_loop.rs` 调用点 |
-| 恢复/启动 | `restore_agent_from_meta` 与 `resolve_resume` / `ResumedSession` 并排；`--agent <name>` 参数在 `Args::parse` | 改 | `apps/coding-agent/src/main.rs`（`resolve_resume` / `restore_effort_from_meta` 邻）、`apps/coding-agent/src/capabilities.rs:527`（`ResumedSession` 加 `agent`） |
+| 派发期 | `plan_for(mode)` → `Option<&RoleDef>`；`child_tools` / `ChildTask` / `child_limits_for` 接受 `&SubagentMode` + `Option<&RoleDef>` | 改 | `apps/ys-agent/src/subagent.rs`（`child_limits_for` / `child_tools` / `ChildTask` / `plan_for` / `resolve_model`） |
+| 主切换 | `apply_agent_switch(…)`，与 `apply_resumed_workspace` 同形同邻；`match req` 新臂 | **新** | `apps/ys-agent/src/app_loop.rs`（`match req` 在 `:582`；`apply_resumed_workspace` 后邻） |
+| 会话落盘 | `SessionMeta.agent: Option<String>`，`#[serde(default)]`；**经 `finalize_turn_meta` 新形参写**（非 `app_loop.rs:1298`） | 改 | `crates/ys-session/src/meta.rs`（`cwd` 之后）、`apps/ys-agent/src/main.rs:1276`（`finalize_turn_meta`）+ `app_loop.rs` 调用点 |
+| 恢复/启动 | `restore_agent_from_meta` 与 `resolve_resume` / `ResumedSession` 并排；`--agent <name>` 参数在 `Args::parse` | 改 | `apps/ys-agent/src/main.rs`（`resolve_resume` / `restore_effort_from_meta` 邻）、`apps/ys-agent/src/capabilities.rs:527`（`ResumedSession` 加 `agent`） |
 | 协议 | `Request::SetAgent { name: Option<String> }`（末位变体；`None` = 回 `general`） | 改 | `crates/ys-protocol/src/request.rs:10` |
-| model/effort 通道 | 新增 `Config.role_model: Option<String>` / `role_effort: Option<EffortLevel>` 与 **`Config.user_model: Option<String>`**；`effective_model()` / `effective_reasoning_effort()` / `effective_effort_level()` / `disable_thinking()` / `context_window*` 全改读优先级；`build_model_for(name, effort)`；`ModelFactoryFor` 类型别名 + `set_model_factory_for` + `main.rs:2925` 注册闭包同改 | 改 | `apps/coding-agent/src/config.rs`（`Config` 字段、`:40-43`、`:451-465`、`:613-630`、`:618`）、`apps/coding-agent/src/capabilities.rs`（`set_model` / `set_effort` / `resume_session`）、`main.rs` |
+| model/effort 通道 | 新增 `Config.role_model: Option<String>` / `role_effort: Option<EffortLevel>` 与 **`Config.user_model: Option<String>`**；`effective_model()` / `effective_reasoning_effort()` / `effective_effort_level()` / `disable_thinking()` / `context_window*` 全改读优先级；`build_model_for(name, effort)`；`ModelFactoryFor` 类型别名 + `set_model_factory_for` + `main.rs:2925` 注册闭包同改 | 改 | `apps/ys-agent/src/config.rs`（`Config` 字段、`:40-43`、`:451-465`、`:613-630`、`:618`）、`apps/ys-agent/src/capabilities.rs`（`set_model` / `set_effort` / `resume_session`）、`main.rs` |
 | 命令 | `/agent [name]`：无参 → 浮层，有参 → 直发；`PromptKind::PickAgent`（回 `PromptOutcome::Request`） | 改 | `crates/ys-tui-coding/src/commands.rs:40`（`COMMANDS` 21→22）、`:202-212`（`PromptKind`）、`:221`（`parse_with_skills`）、`:1211`（`all_commands_len_is_21` 断言改 22） |
 | 浮层 | `PickAgent` 走 `Prompter::select`（真值在 `CodingView.agents`）⇒ `resolve_prompt` 回 `PromptOutcome::Request(Request::SetAgent{…})` | 改 | `crates/ys-tui-coding/src/prompter.rs:73`（`resolve_prompt`） |
 | Tab | 空输入 + 非回合中 ⇒ 轮转；否则原补全行为逐字不变 | 改 | `crates/ys-tui-coding/src/events.rs:475-478`（`KeyCode::Tab` 分支） |
-| 视图/状态行 | `CodingView.agent: AgentView`（`current` + `order`）；状态行插在 `[goal]` 后、`model` 前 | 改 | `crates/ys-tui-coding/src/view.rs:57-106`（+ `:190` `impl Default`、`:347` `for_test`）、`apps/coding-agent/src/view.rs`（`build_view` + `:7728` 测试构造）；`crates/ys-tui-coding/src/draw.rs:924-975`（`status_text`） |
-| 追加段常量 | 新增 `toolset::APPENDED_TOOL_NAMES: &[&str]`，`assembly.rs` 的 push 序列与 `roles.rs` 校验同源读它 | **新** | `apps/coding-agent/src/toolset.rs`（`build_tools` 旁）+ `assembly.rs` |
-| `/help` 命令段 | 由命令表生成，自动出现 | **不改** | `apps/coding-agent/src/help.rs:60-73` |
+| 视图/状态行 | `CodingView.agent: AgentView`（`current` + `order`）；状态行插在 `[goal]` 后、`model` 前 | 改 | `crates/ys-tui-coding/src/view.rs:57-106`（+ `:190` `impl Default`、`:347` `for_test`）、`apps/ys-agent/src/view.rs`（`build_view` + `:7728` 测试构造）；`crates/ys-tui-coding/src/draw.rs:924-975`（`status_text`） |
+| 追加段常量 | 新增 `toolset::APPENDED_TOOL_NAMES: &[&str]`，`assembly.rs` 的 push 序列与 `roles.rs` 校验同源读它 | **新** | `apps/ys-agent/src/toolset.rs`（`build_tools` 旁）+ `assembly.rs` |
+| `/help` 命令段 | 由命令表生成，自动出现 | **不改** | `apps/ys-agent/src/help.rs:60-73` |
 
-**依赖方向说明**：`ys-tui-coding` 不依赖 `ys-runtime`（编译器强制）⇒ 角色清单要从 app 侧的 `RoleDef` **投影**成 TUI 自己的类型（照 `apps/coding-agent/src/view.rs:92-103` 转 `SkillEntry` 的先例）。`ys-tool` 不得依赖 `ys-model` ⇒ 跨边界只能传名字，不能传 `RoleDef`。
+**依赖方向说明**：`ys-tui-coding` 不依赖 `ys-runtime`（编译器强制）⇒ 角色清单要从 app 侧的 `RoleDef` **投影**成 TUI 自己的类型（照 `apps/ys-agent/src/view.rs:92-103` 转 `SkillEntry` 的先例）。`ys-tool` 不得依赖 `ys-model` ⇒ 跨边界只能传名字，不能传 `RoleDef`。
 
 ---
 

@@ -25,10 +25,10 @@
 | `ys-tui-coding::prompter` | `resolve_prompt` 加 `PickSession` 臂 | 改 |
 | `ys-tui-coding::app` | `App::new` 消费 `view.replay`；`apply_outbound(View)` 消费 replay / 列表 | 改 |
 | `ys-tui-coding::run` | 事件循环在**排空 Outbound 之后**也检查 `pending_prompt` | 改（小） |
-| `apps/coding-agent::wiring` | 新增 `resume_session(path)`（原子换会话）+ `sessions_dir()` getter | 改 |
-| `apps/coding-agent::main` | 抽 `restore_model_from_meta(config, meta)`；启动期 resume 顺带填充 `view0.replay` | 改 |
-| `apps/coding-agent::app_loop` | 处理 `Request::Resume`：列表 / 切换 / 失败原子性 / 统计播种 | 改 |
-| `apps/coding-agent::view` | `build_view` 把两个载荷字段置空 | 改 |
+| `apps/ys-agent::wiring` | 新增 `resume_session(path)`（原子换会话）+ `sessions_dir()` getter | 改 |
+| `apps/ys-agent::main` | 抽 `restore_model_from_meta(config, meta)`；启动期 resume 顺带填充 `view0.replay` | 改 |
+| `apps/ys-agent::app_loop` | 处理 `Request::Resume`：列表 / 切换 / 失败原子性 / 统计播种 | 改 |
+| `apps/ys-agent::view` | `build_view` 把两个载荷字段置空 | 改 |
 
 **不新增 crate、不新增模块、不新增 Outbound 变体、不搬 `Listing`。**
 
@@ -123,7 +123,7 @@ pub enum PromptKind { /* … */ PickSession }
 // crates/ys-tui-coding/src/prompter.rs：resolve_prompt 的 PickSession 臂返回
 //   PromptOutcome::Request(Request::Resume { target: Some(entry.id) })
 
-// apps/coding-agent/src/wiring.rs
+// apps/ys-agent/src/wiring.rs
 impl Wiring {
     /// 先 `JsonlSession::open(&path)`，**成功后**才替换 session / session_path（与 `new_session` 同不变量）。
     /// `sessions_dir` 为 `None`（一次性）时返回 `Ok(None)`。
@@ -131,7 +131,7 @@ impl Wiring {
     pub fn sessions_dir(&self) -> Option<&Path>;
 }
 
-// apps/coding-agent/src/main.rs
+// apps/ys-agent/src/main.rs
 /// D2 的唯一实现：meta.provider 有凭证 ⇒ 落 api_base/api_key/model/provider，返回 true；
 /// 否则**什么都不改**并返回 false（降级而非失败）。**启动期与运行期共用此函数。**
 pub(crate) fn restore_model_from_meta(config: &mut Config, meta: &SessionMeta) -> bool;

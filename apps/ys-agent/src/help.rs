@@ -1,19 +1,19 @@
 //! `--help` 文案：静态四段（用法 / flag / 环境变量 / 示例）留常量，TUI 斜杠命令段由命令表生成。
 
 /// 静态四段 + 命令段的插入点（命令段内容由 [`help_text`] 从命令表生成填入）。
-const HELP_TEXT: &str = r#"ys-coding-agent —— 轻量、组件化的 Agent 运行时
+const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
 
 用法：
-  ys-coding-agent                       启动交互式 TUI（默认）
-  ys-coding-agent -p <任务>              单次 print 模式（整回合跑完才输出正文）
-  ys-coding-agent --json <任务>          JSON 事件模式（逐行 Envelope）
-  ys-coding-agent --resume [<id>]        恢复既有会话（默认新会话；裸 --resume 列出候选并选择，
+  ys-agent                       启动交互式 TUI（默认）
+  ys-agent -p <任务>              单次 print 模式（整回合跑完才输出正文）
+  ys-agent --json <任务>          JSON 事件模式（逐行 Envelope）
+  ys-agent --resume [<id>]        恢复既有会话（默认新会话；裸 --resume 列出候选并选择，
                                         --resume <id> 指定会话 id 或文件路径）
-  ys-coding-agent worktree <动词> …      create [name] | attach [name] | list | remove <name>
+  ys-agent worktree <动词> …      create [name] | attach [name] | list | remove <name>
                                         create / attach 可带 -p / --json / --resume；
                                         create 建完树即以新树为工作区启动
-  ys-coding-agent --help | -h | help     打印本帮助后退出（不读凭证、不建运行时）
-  ys-coding-agent --version              打印版本后退出
+  ys-agent --help | -h | help     打印本帮助后退出（不读凭证、不建运行时）
+  ys-agent --version              打印版本后退出
 
 公共 flag：
   --debug         兼容旧脚本；结构化执行日志默认开启，设置 YUSHAN_DEBUG=0 可关闭
@@ -51,9 +51,9 @@ const HELP_TEXT: &str = r#"ys-coding-agent —— 轻量、组件化的 Agent �
 TUI 斜杠命令：
 
 示例：
-  ys-coding-agent -p "解释这个仓库的架构"
-  ys-coding-agent --json --stats "跑一遍测试"
-  ys-coding-agent --resume 2026-10-07-abc"#;
+  ys-agent -p "解释这个仓库的架构"
+  ys-agent --json --stats "跑一遍测试"
+  ys-agent --resume 2026-10-07-abc"#;
 
 /// 帮助文档全文：静态四段 + **生成**的 TUI 斜杠命令段（插在环境变量之后）。
 pub fn help_text() -> String {

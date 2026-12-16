@@ -37,7 +37,7 @@ ys-core ──► ys-tool（Tool trait / ToolSpec / is_concurrency_safe / trunca
               ├── adapters/tools-basic（read / write / edit / bash / grep / find / ls）
               └── adapters/tools-web（websearch / webfetch）
                       ▲
-apps/coding-agent（toolset.rs 装配 / prompt.rs 派生提示 / subagent.rs 派发）
+apps/ys-agent（toolset.rs 装配 / prompt.rs 派生提示 / subagent.rs 派发）
 ```
 
 ### 核心抽象（与本需求相关的三个闸门）
@@ -58,7 +58,7 @@ let parallel_ok = pending.len() > 1
 |---|---|---|---|
 | **并行度** | `DEFAULT_MAX_PARALLEL_TOOLS = 4` | `crates/ys-component/src/limits.rs:8` | 同批并发上限（`buffered(n)`，**保序**） |
 | **单条输出** | `MAX_LINES = 2000` / `MAX_BYTES = 50KB` | `crates/ys-tool/src/truncate.rs:22,24` | 一条工具结果的上限 |
-| **回合级输出** | `context_window / 4`（128k ⇒ 32k tok） | 设于 `apps/coding-agent/src/main.rs:529`，算法 `crates/ys-loop/src/turn_budget.rs` | 一回合内**多条**结果之和超预算 ⇒ 更早的结果被头部截断（40 行 / 2KB）+ 续读指针 |
+| **回合级输出** | `context_window / 4`（128k ⇒ 32k tok） | 设于 `apps/ys-agent/src/main.rs:529`，算法 `crates/ys-loop/src/turn_budget.rs` | 一回合内**多条**结果之和超预算 ⇒ 更早的结果被头部截断（40 行 / 2KB）+ 续读指针 |
 
 ### 关键数据流
 
@@ -68,7 +68,7 @@ let parallel_ok = pending.len() > 1
   Step 7            append(assistant message，含 N 个 ToolUse block)
   Step 9            pending.len() > 1 且逐个 safe ⇒ 并行（buffered，保序）；否则串行
   Step 10+          turn_budget 降级更早结果
-回合边界日志：`turn={} rounds={} elapsed={}s …`（apps/coding-agent/src/app_loop.rs:731）
+回合边界日志：`turn={} rounds={} elapsed={}s …`（apps/ys-agent/src/app_loop.rs:731）
 TUI 显示：rounds + elapsed_secs（crates/ys-tui-coding/src/app.rs:265-277）
 ```
 

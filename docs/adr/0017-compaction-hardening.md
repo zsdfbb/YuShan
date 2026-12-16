@@ -11,7 +11,7 @@ accepted（2026-09-19）· **修订（2026-09-19）**：并入 `arch-validate` �
 - 上游：`docs/arch/skills-and-compaction/context.md`（约束 + 决策 D1–D6）、`design-compaction.md`（融合方案 + 三候选对比）、`docs/arch/skills-and-compaction/` 的 pi / Codewhale 调研。
 - **压缩早已实现且在跑**（`crates/ys-loop/src/basic.rs:130-137` Step 4b）—— 本 ADR 不引入新机制，只加固既有的。`docs/extension-points.md:51` 已经把「自动压缩上下文」归入 **Compaction（回合内，已有）**。
 - **驱动本 ADR 的两个事实**：
-  1. `context_window` **恒为 `128_000`**：`apps/coding-agent/src/main.rs::build_agent`（`:257-269`）**从不调 `.limits()`**，`ApiModel`（`provider.rs:26-27`）只解析 `id`，且无任何 env/文件入口。**用户跑 1M 上下文的模型，实际在 ≈111,616 token 就触发压缩**，其余 ~89 万 token 从未被使用；`/status` 还显示错的窗口值。
+  1. `context_window` **恒为 `128_000`**：`apps/ys-agent/src/main.rs::build_agent`（`:257-269`）**从不调 `.limits()`**，`ApiModel`（`provider.rs:26-27`）只解析 `id`，且无任何 env/文件入口。**用户跑 1M 上下文的模型，实际在 ≈111,616 token 就触发压缩**，其余 ~89 万 token 从未被使用；`/status` 还显示错的窗口值。
   2. **压缩零测试、零事件**：全仓 `compact_session`/`generate_summary` 只出现在 `basic.rs` 自身；压缩不发任何 `AgentEvent` → transcript 完全看不见，静默丢历史。
 - 关键约束（决定了模块边界，不是审美）：
   - **`ys-component` 零外部依赖**（`Cargo.toml` 实测只有 5 个 `ys-*`，无 `async-trait`）→ 它**放不下** async 策略 trait。

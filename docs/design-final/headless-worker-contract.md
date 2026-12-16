@@ -3,7 +3,7 @@
 > 性质：**实际建成记录**。设计见 `docs/arch/headless-worker-api/design.md`（+ `context.md`），
 > 决策见 `docs/arch/headless-worker-api/adr-001-headless-worker-contract.md`，
 > 审查见 `docs/arch/headless-worker-api/review.md`（R1–R7，全部回修进设计）。
-> 对外说明见 `apps/coding-agent/README.md`「退出码与输出约定」（`:267`）。
+> 对外说明见 `apps/ys-agent/README.md`「退出码与输出约定」（`:267`）。
 > 日期：2026-11-10 ｜ 基线 `3d991fb`
 
 ## 一句话
@@ -33,7 +33,7 @@
 
 ## 改动清单（按层）
 
-全部落在 `apps/coding-agent/`。**`crates/` 零改动**（`git diff 3d991fb -- crates/` 空输出）。
+全部落在 `apps/ys-agent/`。**`crates/` 零改动**（`git diff 3d991fb -- crates/` 空输出）。
 
 | 文件 | 改动 |
 |---|---|
@@ -130,11 +130,11 @@ _ = async {
 | 检查 | 命令 | 结果 |
 |---|---|---|
 | 全量测试 | `./scripts/par-test.sh` | **42 个测试二进制全部通过** |
-| 新契约用例 | `cargo test -p ys-coding-agent --test headless_contract` | **6 passed**（4.21s） |
-| 既有 debug 用例 | `cargo test -p ys-coding-agent --test debug_log` | **9 passed / 1 ignored**（2.74s；`write_baseline_golden` 手动生成基线） |
-| 静态检查 | `cargo clippy -p ys-coding-agent --all-targets` | 无告警 |
+| 新契约用例 | `cargo test -p ys-agent --test headless_contract` | **6 passed**（4.21s） |
+| 既有 debug 用例 | `cargo test -p ys-agent --test debug_log` | **9 passed / 1 ignored**（2.74s；`write_baseline_golden` 手动生成基线） |
+| 静态检查 | `cargo clippy -p ys-agent --all-targets` | 无告警 |
 | 核心库零改动 | `git diff 3d991fb -- crates/` | **空** |
-| golden 未动 | `wc -l apps/coding-agent/tests/golden/json_no_debug_baseline.jsonl` | **4 行**，字节未变 |
+| golden 未动 | `wc -l apps/ys-agent/tests/golden/json_no_debug_baseline.jsonl` | **4 行**，字节未变 |
 
 ## 测试钉子（用例 → 不变量 → 变异自检）
 
@@ -194,5 +194,5 @@ golden 是**基线二进制的产物**（`write_baseline_golden` 要求 `YUSHAN_
 - 设计：`docs/arch/headless-worker-api/design.md`（§4.3 退出码 / §4.4 SIGTERM / §5 详细设计）
 - 决策：`docs/arch/headless-worker-api/adr-001-headless-worker-contract.md`（4 条）
 - 审查：`docs/arch/headless-worker-api/review.md`（R1–R7）
-- 对外契约：`apps/coding-agent/README.md` §退出码与输出约定（`:267`）
+- 对外契约：`apps/ys-agent/README.md` §退出码与输出约定（`:267`）
 - 相邻 as-built：`docs/design-final/turn-output-and-feedback.md`（退出码语义的三处可见性，`:47-50`）

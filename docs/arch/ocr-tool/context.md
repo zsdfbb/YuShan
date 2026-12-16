@@ -30,8 +30,8 @@
 | 层 | 文件 | 职责 |
 |---|---|---|
 | 工具实现 | `adapters/tools-basic/src/ocr.rs`（**新建**） | 参数解析、spawn tesseract、解析 TSV、渲染、落盘 |
-| 装配 | `apps/coding-agent/src/toolset.rs:88` `build_tools` | 唯一装配接缝 |
-| 提示词派生 | `apps/coding-agent/src/prompt.rs:249` `tool_snippet` | 工具清单文案 |
+| 装配 | `apps/ys-agent/src/toolset.rs:88` `build_tools` | 唯一装配接缝 |
+| 提示词派生 | `apps/ys-agent/src/prompt.rs:249` `tool_snippet` | 工具清单文案 |
 
 ### 核心抽象（复用，不新建）
 
@@ -161,7 +161,7 @@ Vision 给的是归一化 0–1、**左下原点**，换算全部在 Swift 脚�
 | 层 | 现状 | 证据 |
 |---|---|---|
 | `ContentBlock` | 只有 `Text` / `ToolUse` / `ToolResult`，无 image 变体 | `crates/ys-core/src/message.rs:25-38` |
-| JSONL 契约 | 外部标签形态 `{"Text":{"text":...}}`，加变体会改字节 | `apps/coding-agent/tests/golden/json_no_debug_baseline.jsonl:1` |
+| JSONL 契约 | 外部标签形态 `{"Text":{"text":...}}`，加变体会改字节 | `apps/ys-agent/tests/golden/json_no_debug_baseline.jsonl:1` |
 | `ModelRequest` | 无多模态字段 | `crates/ys-model/src/request.rs:9-36` |
 | 适配器 wire 类型 | `content: Option<String>`（**不是数组**），无 `image_url` | `adapters/model-openai-compatible/src/request.rs:50-61` |
 | 适配器转换 | `_ => {}` 显式吞掉未来变体 | `lib.rs:1311` |
@@ -474,7 +474,7 @@ ui_zh 147→146，real3 62→36）。**不要按 `conf` 过滤** —— 实测 `
 
 | 锚 | 位置 | 现值 |
 |---|---|---|
-| `fp_tools` | `apps/coding-agent/src/toolset.rs:714` 附近 | `0xc3a96ba4de69115a` |
+| `fp_tools` | `apps/ys-agent/src/toolset.rs:714` 附近 | `0xc3a96ba4de69115a` |
 | `fp_parent` | `:723` 附近 | `0x4ff39b05aba679ef` |
 
 **位置不能随便选**：子表必须是父表 JSON 的**字节前缀**（`:673` 断言）。

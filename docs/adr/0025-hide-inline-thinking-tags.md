@@ -16,7 +16,7 @@ accepted（2026-10-03）
 - **实测三类 provider 的通道不同**（见 [`../arch/hide-inline-thinking/context.md`](../arch/hide-inline-thinking/context.md)）：
   DeepSeek / 小米 MiMo 用**独立字段** `reasoning_content`（适配器已处理）；
   **MiniMax-M3 走 `delta.content` 内联多段 `<think>`** —— 这是本仓库内有真凭实据的一例
-  （`tmp/skill-probe/`，真实 `ys-coding-agent --json` + 真实凭证）。内联标签因此被当作正文。
+  （`tmp/skill-probe/`，真实 `ys-agent --json` + 真实凭证）。内联标签因此被当作正文。
 - **污染面不止 TUI**：`content` 会经 `ContentBlock::Text` 进**会话历史**（下回合回喂给模型），
   并由 `-p` 的 `print_delta_text` 写 stdout、由 `--json` 逐行输出。
 - **既有能力可复用**：`reasoning_content` 已经走 `ModelThinkingDelta` → `TranscriptLine::Thinking`，

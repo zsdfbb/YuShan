@@ -50,7 +50,7 @@
 | `cargo test --workspace --lib`（只 881 个单测） | 6s |
 | 无改动构建（noop） | 0.32s |
 | 改 `ys-core`（底层，几乎所有 crate 依赖它）后重建 | **11.0s** |
-| 改 `apps/coding-agent/src/app_loop.rs`（叶文件）后重建 | **3.6s** |
+| 改 `apps/ys-agent/src/app_loop.rs`（叶文件）后重建 | **3.6s** |
 | 冷构建（空 target，`--tests`） | 75–176s |
 
 ### 已试过但没有收益的杠杆
@@ -183,8 +183,8 @@
 
 ### 2. app 是最大的单一编译单元
 
-- `apps/coding-agent`：src **30,176 行**（22 文件）+ `tests/` **9,730 行**（16 文件）；
-  `apps/coding-agent/Cargo.toml` **没有 lib target**，只有 bin `ys-coding-agent`。
+- `apps/ys-agent`：src **30,176 行**（22 文件）+ `tests/` **9,730 行**（16 文件）；
+  `apps/ys-agent/Cargo.toml` **没有 lib target**，只有 bin `ys-agent`。
 - `cargo test --no-run` 会把该 bin 编译两次（bin 目标 + bin test harness，428 个单测）；
   app 约一半行数是内联 `#[cfg(test)]` 测试。
 - 近 6 个月文件级 churn：`main.rs` 54、`app_loop.rs` 37、`prompt.rs` 26、
@@ -193,7 +193,7 @@
 ### 3. 测试目标与忽略用例
 
 - `par-test.sh` 当前发现 **39 个测试二进制**；11 个 app 集成测试通过
-  `env!("CARGO_BIN_EXE_ys-coding-agent")` 启动 34 MB 的真实二进制。
+  `env!("CARGO_BIN_EXE_ys-agent")` 启动 34 MB 的真实二进制。
 - `tests/e2e_tools.rs` 与 `tests/e2e_skills.rs` 各只有 1 个 `#[ignore]` 用例；
   `adapters/tools-web/tests/harvest.rs` 的 5 个用例全 `#[ignore]` —— 这三个文件
   适合用 `required-features` 移出默认构建。
@@ -202,7 +202,7 @@
 
 ### 4. 解耦判断
 
-- **值得拆**：`apps/coding-agent` 按依赖深度拆成 4 个产品 lib + 薄 bin
+- **值得拆**：`apps/ys-agent` 按依赖深度拆成 4 个产品 lib + 薄 bin
   （`ys-coding-base` → `ys-coding-domain` → `ys-coding-app` → `ys-coding-cli`）。
   高频编辑的 `main.rs`/`app_loop.rs` 会落进小得多的编译单元。
 - **不值得拆**：
@@ -286,7 +286,7 @@ plan mode 下不能跑构建，因此 **macOS 上的增量/冷构建/测试执�
 
 | 清理对象 | 耗时 | 条目变化 | 之后的构建 |
 |---|---:|---|---:|
-| 1 个 crate（`ys-coding-agent`） | **2.17s** | 51,938 → 49,632 | 6.92s |
+| 1 个 crate（`ys-agent`） | **2.17s** | 51,938 → 49,632 | 6.92s |
 | 4 个高 churn crate | 2.17s | 51,938 → 45,953 | 8.69s |
 | **全部 14 个 workspace 成员** | **5.54s** | 81,500 → **928** | **16.04s** |
 | 对照：全量 `cargo clean` | 92s | → 0 | 24.96s |

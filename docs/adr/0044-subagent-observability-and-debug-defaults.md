@@ -128,7 +128,7 @@ TUI、`-p`、`--json` 和 `worktree attach` 的正常启动路径共享同一 `o
 - [ADR-0022](./0022-subagent-dispatch.md) — subagent 派发形态
 - [ADR-0029](./0029-subagent-landing-decisions.md) — subagent 落地裁定
 - [`adr-debug-log.md`](../arch/agent-observability/adr-debug-log.md) — debug 日志结构
-- `apps/coding-agent/src/subagent.rs` — 诊断、原始事件结果与转录
+- `apps/ys-agent/src/subagent.rs` — 诊断、原始事件结果与转录
 - `crates/ys-loop/src/basic.rs` — 并行工具完成即发与消息保序
-- `apps/coding-agent/src/debug_log.rs` — 默认开关与保留清理
-- `apps/coding-agent/src/logging.rs` — 日志目录来源解析
+- `apps/ys-agent/src/debug_log.rs` — 默认开关与保留清理
+- `apps/ys-agent/src/logging.rs` — 日志目录来源解析

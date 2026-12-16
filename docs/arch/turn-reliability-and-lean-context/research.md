@@ -82,7 +82,7 @@ this._overflowRecoveryAttempted = true;
 | 既有能力 | 落点 | 与本设计的关系 |
 |---|---|---|
 | 截断保护（整批作废 + 回喂话术） | ADR-0020 / `crates/ys-loop/src/basic.rs` Step 8b | 本设计**沿用**，不动 |
-| 完工复核（至多一次） | ADR-0027 / `apps/coding-agent/src/follow_up.rs` | 本设计**扩它的门**，不改它的结构 |
+| 完工复核（至多一次） | ADR-0027 / `apps/ys-agent/src/follow_up.rs` | 本设计**扩它的门**，不改它的结构 |
 | 模型调用超时 + 有界重试（仅 `Err`） | ADR-0028 / `adapters/model-openai-compatible/src/lib.rs` | 本设计的 `Err` 自动落入它 |
 | 单条结果收窄（grep 16 KiB / 软阈值 8 KiB） | `docs/arch/turn-output-and-feedback/`、`crates/ys-tool/src/{truncate,notice}.rs` | 本设计**复用**这两个常量与 notice 形态 |
 | 落盘 + 指针（唯一实现） | `adapters/tools-web/src/store.rs`（`webfetch`） | 本设计 v1 **不做**，列为 v2 的第一候选 |

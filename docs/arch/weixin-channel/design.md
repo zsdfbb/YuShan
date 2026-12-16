@@ -3,7 +3,7 @@
 现在：在微信里跟自己的电脑对话这条路只能靠逆向协议或绕过账号，随时封号。
 做完之后：手机微信里给一个 bot 发一句「帮我把 xxx 的测试跑一遍」，30 秒后收到结果；
 关机重开再发一句「刚才那个报错还在吗」，它记得上下文（会话跨消息保留）。
-每条消息都是**本机一次独立的 `ys-coding-agent --json` 进程**，`crates/` 一行不改。
+每条消息都是**本机一次独立的 `ys-agent --json` 进程**，`crates/` 一行不改。
 
 新增三件东西：**一个二进制**（`apps/weixin-channel`，带 `login` / `run` / `status` 三个子命令）、
 **一个状态文件**（`state.json`，存凭证与「谁在用同一个会话」）、
@@ -82,7 +82,7 @@ bot → 我没有上一轮的上下文（这是新会话）。（← 前后对�
 **请求**（续会话时多两个 token；`--` 永远显式给）：
 
 ```
-ys-coding-agent --json --resume 1796032087_122161000 -- <prompt>
+ys-agent --json --resume 1796032087_122161000 -- <prompt>
 ```
 
 ```
@@ -126,7 +126,7 @@ YUSHAN_API_BASE / YUSHAN_API_KEY / YUSHAN_MODEL / …   # 从桥的 env 原样�
 7. **纠错路径**：手删了 `sessions/<id>.jsonl` ⇒ 桥发现文件不在就静默开新会话；不会每条消息都退 1。
 8. **兜底路径**：会话真值永远在 `~/.yushan/weixin/sessions/<id>.jsonl`，
    桥只是记着「该用哪个 id」。桥的状态文件删了不影响会话文件本身，
-   用 `ys-coding-agent --resume <id>` 手工接着跑也行。
+   用 `ys-agent --resume <id>` 手工接着跑也行。
 
 ### 1.5 运维看到的日志
 
@@ -159,7 +159,7 @@ YUSHAN_API_BASE / YUSHAN_API_KEY / YUSHAN_MODEL / …   # 从桥的 env 原样�
 
 | # | 决策 | 一句话 |
 |---|---|---|
-| **D1** | 本仓新增 `apps/weixin-channel/`，spawn `ys-coding-agent --json` | `apps/coding-agent` 只有 binary、没有 `lib.rs`，进程内集成要重构 6919 行 `main.rs` |
+| **D1** | 本仓新增 `apps/weixin-channel/`，spawn `ys-agent --json` | `apps/ys-agent` 只有 binary、没有 `lib.rs`，进程内集成要重构 6919 行 `main.rs` |
 | **D2** | Rust，只用 `reqwest` 默认 native-tls | `adapters/tools-web/Cargo.toml:16-18` 已钉死不引第二套 TLS 栈 |
 | **D3** | 协议类型落 `src/ilink/proto.rs`，不进 `ys-protocol` | 那里是多产品共用的能力平面，微信只是某个产品的通道 |
 | **D4** | 不建 `Messenger` / `TurnRunner` 抽象 | 唯一消费者是测试替身，而测试替身不需要 trait |
@@ -289,7 +289,7 @@ apps/weixin-channel/
         │            └────────────┬───────────────┘
         │                         ▼
         │       ┌─────────────────────────────────────────┐
-        │       │ spawn ys-coding-agent                    │
+        │       │ spawn ys-agent                    │
         │       │   --json [--resume id] -- <prompt>       │
         │       │                                          │
         │       │ 并发 A：stdout 逐行 → reduce()           │
@@ -439,7 +439,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 | 白名单 | 默认不拦；`--allow-list` 下名单外被拒 | M10 |
 | 单实例 | 启动第二个桥 ⇒ 退出 1 + 打印已有 pid | M9 |
 
-**已实测的底层契约**（`ys-coding-agent` v0.0.2，`target/release`，不需 mock 即可复现）：
+**已实测的底层契约**（`ys-agent` v0.0.2，`target/release`，不需 mock 即可复现）：
 
 | 情形 | 实测结果 |
 |---|---|
@@ -469,7 +469,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 
 ## 8. 决策与否决理由
 
-### D1 形态：本仓新增 `apps/weixin-channel/`，spawn `ys-coding-agent --json`
+### D1 形态：本仓新增 `apps/weixin-channel/`，spawn `ys-agent --json`
 
 桥与 agent 之间只有一次 `spawn`，无 Rust 类型耦合，`crates/` 零改动。
 
@@ -477,8 +477,8 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 
 | 若选进程内集成，会观察到 | 依据 |
 |---|---|
-| 必须改 6919 行的 `main.rs` 才能把装配暴露成库 API | `wc -l apps/coding-agent/src/main.rs` = 6919；该 crate **无 `lib.rs`** |
-| 每加一个通道就要重构一次装配链 | `run(` 有 20 个参数（`apps/coding-agent/src/app_loop.rs:227`） |
+| 必须改 6919 行的 `main.rs` 才能把装配暴露成库 API | `wc -l apps/ys-agent/src/main.rs` = 6919；该 crate **无 `lib.rs`** |
+| 每加一个通道就要重构一次装配链 | `run(` 有 20 个参数（`apps/ys-agent/src/app_loop.rs:227`） |
 
 代价是每回合多付 ≈1.1 s 启动（§5 实测）。判它可接受，因为人类打字间隔是秒级。
 
@@ -510,7 +510,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 |---|---|---|
 | C1 用量双计 | 只认 `RunFinished.usage` | `crates/ys-loop/src/basic.rs:696-704` 先发 `RoundUsage` 再累加 |
 | C2 流式重发 | delta 累积，见 `ModelStreamDiscarded` 清空 | `basic.rs:631-645` |
-| C3 两种 75 | 读终局事件区分 | `apps/coding-agent/src/main.rs:2286-2296` |
+| C3 两种 75 | 读终局事件区分 | `apps/ys-agent/src/main.rs:2286-2296` |
 
 真要修属另一个需求（会破坏 `headless-worker-contract` 的 I1–I11）。
 
@@ -529,7 +529,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 
 ### D7 审批恒 `AutoApprove`
 
-`apps/coding-agent/src/main.rs:1092` 已硬编码，且 YuShan 无 sandbox CLI 面 ——
+`apps/ys-agent/src/main.rs:1092` 已硬编码，且 YuShan 无 sandbox CLI 面 ——
 在微信里做逐条确认只是**假审批**。沿用飞书桥同一结论。
 
 ### D8 `/stop` 只能是整回合
@@ -601,7 +601,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 | 换会话的更多命令（`/resume <id>`、`/sessions`） | `bridge.rs` 的命令分派 + `state.rs` 的 `session_id` 读写 | 默认已是续会话，列历史的需求未验证 |
 | 群聊 | §3 数据流第 1b 步的 `group_id` 判断 | 参考实现无路由逻辑，无从抄 |
 | 出站图片 | `outbound.rs` 加一个 `send_image`，走 `getuploadurl` + CDN | CDN + AES 是独立链路 |
-| 换成进程内集成 | `turn/mod.rs` 的 `run_turn` 换成库调用 | 需先给 `apps/coding-agent` 建 `lib.rs`（§8 D1） |
+| 换成进程内集成 | `turn/mod.rs` 的 `run_turn` 换成库调用 | 需先给 `apps/ys-agent` 建 `lib.rs`（§8 D1） |
 | 多通道（飞书 + 微信共用） | 抽出 `Messenger` trait | 唯一消费者是测试替身（§8 D4） |
 | 回合中流式回传 | `turn/reduce.rs` 不再等终局 | 需先修 `ModelStreamDiscarded` 重放（§8 D5） |
 
@@ -622,11 +622,11 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 ### 11.2 附录：启动成本怎么测的（可复跑）
 
 `run_start` 事件在装配**之后**才落，所以调试日志的 `dt_ms` **量不到装配**。
-改用会话 id 反推 —— `new_session_id()`（`apps/coding-agent/src/wiring.rs:266`）的
+改用会话 id 反推 —— `new_session_id()`（`apps/ys-agent/src/wiring.rs:266`）的
 `{secs}_{nanos:09}` 就是分配时刻，即装配完成时刻：
 
 ```
-Popen([ys-coding-agent, --json, --, ok]) → 读 stdout 首行 → 解析 id → t_id - t_spawn
+Popen([ys-agent, --json, --, ok]) → 读 stdout 首行 → 解析 id → t_id - t_spawn
 ```
 
 | 环境 | 到分配会话 id（p50） |
@@ -653,7 +653,7 @@ Popen([ys-coding-agent, --json, --, ok]) → 读 stdout 首行 → 解析 id →
 
 - `context.md` — 本需求的架构上下文与 §5 形态裁决
 - `docs/design-final/headless-worker-contract.md` — `--json` 的 as-built 契约（I1–I11、退出码三档）
-- `apps/coding-agent/README.md:267-300` — 退出码与输出约定的对外说明
+- `apps/ys-agent/README.md:267-300` — 退出码与输出约定的对外说明
 - `adr-weixin-channel.md` — 本文档的决策记录
 - `review.md` — arch-validate 评审（P1 四条已回写本文档）
 - 参考实现：`tmp/pi-weixin-bridge`（工程形态）、`tmp/openclaw-weixin`（协议权威）

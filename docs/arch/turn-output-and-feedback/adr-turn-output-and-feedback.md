@@ -32,7 +32,7 @@
 - `crates/ys-loop/src/basic.rs:448` 的空分身改判 `NoOutput`（**不再** `Completed`，**也不**复用 `RunFailed`）；
   判定用 `text.trim().is_empty()`，**空白响应也算**。
 - `crates/ys-tui-coding/src/app.rs:263` 在 `RunFinished` 臂推**一行可见 `System` 提示**；`draw.rs:605` 补符号。
-- `apps/coding-agent/src/main.rs:1166` 的 `single_turn_exit_code`：`NoOutput ⇒ 1` + stderr 一行（**不可静默装作成功**）。
+- `apps/ys-agent/src/main.rs:1166` 的 `single_turn_exit_code`：`NoOutput ⇒ 1` + stderr 一行（**不可静默装作成功**）。
 
 **理由**：本仓 ADR-0020（`Truncated`）已确立「给终止一个诚实的名字」；`RunFailed` 会把它和传输/基础设施失败
 混为一谈，破坏 `llm-api-unavailable` 的边界。只给符号不够（用户实测会继续追问），故叠加一行文字。

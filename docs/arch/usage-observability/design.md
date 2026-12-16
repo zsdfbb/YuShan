@@ -27,7 +27,7 @@
 | M1 | 口径层（零 tokio） | `input_tokens` 含义的唯一出处；`cache_split()` / `is_cache_reported()` 是**唯一**读取入口 | `crates/ys-core/src/usage.rs` |
 | M2 | 方言归一 | 两种缓存方言 → `(prompt, Option<hit>)`；`miss` 不落地 | `adapters/model-openai-compatible/src/{response,lib}.rs` |
 | M3 | 回合累计 | 主对话与压缩各一个累计对象，随 `RunResult` 出去 | `crates/ys-loop/src/{basic,result}.rs` |
-| M4 | 汇总 + 呈现 | app 算结论（`Option<u8>`），TUI 只画 | `apps/coding-agent/src/*`、`crates/ys-tui-coding/src/{view,draw,commands}.rs` |
+| M4 | 汇总 + 呈现 | app 算结论（`Option<u8>`），TUI 只画 | `apps/ys-agent/src/*`、`crates/ys-tui-coding/src/{view,draw,commands}.rs` |
 
 **承重边界**：
 
@@ -184,7 +184,7 @@ async fn run_compaction(
     compaction: &mut Usage,     // 回填；`&mut` 而非返回值 ⇒ 调用点无需 `?` 后处理
 ) -> Result<bool, LoopError>;
 
-// ── M4 · apps/coding-agent/src/status.rs + ys-tui-coding/src/view.rs ────────
+// ── M4 · apps/ys-agent/src/status.rs + ys-tui-coding/src/view.rs ────────
 impl TurnStats {
     /// **逐轮**记账：缓存读数只在这里累加。
     ///
@@ -401,8 +401,8 @@ B 下该字段与上报完整度无关，是唯一能无条件比较的量。
 | `crates/ys-core/src/lib.rs` | 既有 `Usage` 用例改 `Some(_)`；新增「三个 Option 桶同一条 Add 规则」用例 |
 | `adapters/model-openai-compatible/src/response.rs` | `ChatUsage` 缓存字段 → `Option<u32>`；`cache_tokens()` → `(u32, Option<u32>)`；doc 写明两种方言 |
 | `adapters/model-openai-compatible/src/lib.rs` | `Usage` 构造改用新签名；补「只报 hit」「都不报」「显式 0」三态单测 |
-| `apps/coding-agent/src/subagent.rs` | `UsageTotals` 两个缓存桶加 `reported` 位（照抄 `reasoning_reported`） |
-| `apps/coding-agent/src/round_clock.rs` | `turn_cache()` 改用 `cache_split()`；日志按 `Option` 写 `null` |
+| `apps/ys-agent/src/subagent.rs` | `UsageTotals` 两个缓存桶加 `reported` 位（照抄 `reasoning_reported`） |
+| `apps/ys-agent/src/round_clock.rs` | `turn_cache()` 改用 `cache_split()`；日志按 `Option` 写 `null` |
 
 **二期 · P0-3（归因）**
 
@@ -410,21 +410,21 @@ B 下该字段与上报完整度无关，是唯一能无条件比较的量。
 |---|---|
 | `crates/ys-loop/src/result.rs` | `RunResult.compaction_usage` |
 | `crates/ys-loop/src/basic.rs` | `run_compaction` 加 `&mut Usage` 参数；`run_turn` 局部 `compaction_usage`；`drain_boundary` 透传；5 处 `RunResult` / `RunFinished` 字面量；3 条用例 |
-| `apps/coding-agent/src/{main,app_loop}.rs` | 6 处字面量补字段；`stats.record_compaction(...)` |
+| `apps/ys-agent/src/{main,app_loop}.rs` | 6 处字面量补字段；`stats.record_compaction(...)` |
 
 **三期 · P0-2（可见）**
 
 | 文件 | 改动 |
 |---|---|
-| `apps/coding-agent/src/status.rs` | `TurnStats` 拆 `record_round`（逐轮，缓存桶只在此累加）与 `record_turn`（逐回合）；`unreported_rounds` 计数；`cache_hit_pct()` |
-| `apps/coding-agent/src/view.rs` | 投影 `cache_tokens` / `cache_hit_pct` / `compaction_usage`；三态透传用例 |
+| `apps/ys-agent/src/status.rs` | `TurnStats` 拆 `record_round`（逐轮，缓存桶只在此累加）与 `record_turn`（逐回合）；`unreported_rounds` 计数；`cache_hit_pct()` |
+| `apps/ys-agent/src/view.rs` | 投影 `cache_tokens` / `cache_hit_pct` / `compaction_usage`；三态透传用例 |
 | `crates/ys-tui-coding/src/view.rs` | `CodingView` 加三字段；`Default` / `for_test()` 补字段 |
 | `crates/ys-tui-coding/src/draw.rs` | 状态栏隐藏条件由「总量为 0」改为「无读数」；追加 `· 缓存 N%` |
 | `crates/ys-tui-coding/src/commands.rs` | `/status` 新增 `cache` 行（`-` 展开成「provider 未上报」）与 `compaction` 行 |
 
 **不做改动（刻意）**：`crates/ys-loop/src/compact.rs`（`CompactOutcome.usage` 已存在）、
 `crates/ys-loop/src/token.rs`、`crates/ys-runtime`（`Agent` 公开面不变）、
-`apps/coding-agent/tests/{e2e_bench,e2e_skills}.rs`（B 下数值不变）、
+`apps/ys-agent/tests/{e2e_bench,e2e_skills}.rs`（B 下数值不变）、
 `crates/ys-session/src/meta.rs`（口径不变，无需迁移）。
 
 ### 8.3 变异测试清单（`AGENTS.md` 硬性要求）
@@ -450,7 +450,7 @@ B 下该字段与上报完整度无关，是唯一能无条件比较的量。
 - [ ] **工具侧摘要（`summarize.rs`）的成本接入**：需 `ys_tool::Summarizer` 返回值带 usage，
       属公开 trait 变更，不在本需求。若它先落地，D3 的「兄弟字段」需再加一个。
 - [ ] **`e2e_skills` 复核**：B 下数值不变，但建议在 ① 落地后跑一次
-      `cargo test -p ys-coding-agent --test e2e_skills -- --ignored` 确认。
+      `cargo test -p ys-agent --test e2e_skills -- --ignored` 确认。
       ⚠️ 若当前凭证仍是 minimax，则该用例只会打印「未校准」——这是 provider 限制，不是回归。
 
 ---

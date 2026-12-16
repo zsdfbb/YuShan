@@ -65,18 +65,18 @@ TUI(ys-tui-coding)  ──Request──►  app_loop  ──run_turn──►  A
 ```
 
 - 命令的**用户可见行为**：`crates/ys-tui-coding/src/commands.rs`（表 `COMMANDS`，`45-101`；`/model` 解析 `193-199`）
-- 命令的**能力实现**：`apps/coding-agent/src/capabilities.rs`（`set_model` `149-180`）
+- 命令的**能力实现**：`apps/ys-agent/src/capabilities.rs`（`set_model` `149-180`）
 - 唯一契约：`ys_protocol::Request`（`crates/ys-protocol/src/request.rs:14-42`，**7 个变体**；`Prompt(Message)` `:16`，`SetModel { model }` `:18`）
 
 ### 核心抽象
 
 | 抽象 | 位置 | 与本需求的关系 |
 |---|---|---|
-| `Wiring.model: Option<Box<dyn Model>>` | `apps/coding-agent/src/wiring.rs:31` | **当前模型的唯一持有者**；`set_model` `:134`、`ports()` `:115-122`、`model_id()` `:129-131` |
+| `Wiring.model: Option<Box<dyn Model>>` | `apps/ys-agent/src/wiring.rs:31` | **当前模型的唯一持有者**；`set_model` `:134`、`ports()` `:115-122`、`model_id()` `:129-131` |
 | `AgentPorts.model` | `crates/ys-runtime/src/agent.rs:20-21` | 每回合经端口借出；`None` → `ConfigError`（`agent.rs:97-101`） |
 | `RuntimeContext.model: &'a dyn Model` | `crates/ys-component/src/context.rs:12` | **整回合一个模型**（不可变引用，无 per-round 选型点） |
 | `Model` trait | `crates/ys-model/src/trait_def.rs:7-17` | `model_id()` + `complete()` —— **`model_id()` 是归因的唯一现成信息源** |
-| `Config` + `model_factory` | `apps/coding-agent/src/config.rs:11-19,58-60` | 重建模型的地方（`build_model`）；工厂读 `cfg.model` / `api_base` / `api_key` / `current_compat()`（`main.rs:601-615`） |
+| `Config` + `model_factory` | `apps/ys-agent/src/config.rs:11-19,58-60` | 重建模型的地方（`build_model`）；工厂读 `cfg.model` / `api_base` / `api_key` / `current_compat()`（`main.rs:601-615`） |
 | `Request::SetModel { model: String }` | `crates/ys-protocol/src/request.rs:18` | 只带 **model 名**，**不带 provider** —— 跨 provider 切换的协议缺口 |
 | `Envelope { source, turn, event }` | `crates/ys-protocol/src/envelope.rs:47-52` | **无 model 字段** —— 归因缺口 |
 | `RunLimits.context_window` | `crates/ys-component/src/limits.rs` | `Agent` 构建期冻结（`main.rs:257-269` 无 `.limits()`）；换模型**不改**窗口（与 `skills-and-compaction` 的 D5 耦合） |

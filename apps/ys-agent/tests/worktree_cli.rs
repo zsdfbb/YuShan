@@ -83,7 +83,7 @@ fn command(sb: &Sandbox, cwd: &Path) -> Command {
 }
 
 fn command_with_debug(sb: &Sandbox, cwd: &Path, debug_env: DebugEnv) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     cmd.current_dir(cwd)
         .env("HOME", &sb.home)
         .env_remove("USERPROFILE")
@@ -134,9 +134,9 @@ fn run_cmd(mut cmd: Command, argv: &[&str]) -> Output {
         let _ = tx.send(cmd.output());
     });
     match rx.recv_timeout(CHILD_TIMEOUT) {
-        Ok(out) => out.expect("spawn ys-coding-agent"),
+        Ok(out) => out.expect("spawn ys-agent"),
         Err(_) => panic!(
-            "ys-coding-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
+            "ys-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
              （必须表现为失败，而非测试挂死）"
         ),
     }

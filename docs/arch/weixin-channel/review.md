@@ -34,7 +34,7 @@
 
 ### A1. `--resume` 要求 `{id}.jsonl` **已存在**，全新会话的首次追问会裸退 1
 
-`apps/coding-agent/src/sessions.rs:79-89`：
+`apps/ys-agent/src/sessions.rs:79-89`：
 
 ```rust
 let by_id = dir.join(format!("{id_or_path}.jsonl"));
@@ -127,7 +127,7 @@ Err(format!("找不到会话：{id_or_path}"))
 
 ### B5. 两处文档指针需同步修正（非本设计的问题，但会被本设计引用）
 
-- `docs/design-final/headless-worker-contract.md:13` 与 `apps/coding-agent/README.md:289`
+- `docs/design-final/headless-worker-contract.md:13` 与 `apps/ys-agent/README.md:289`
   都写 `{"type":"session","id":…}`，**实测是 `{"id":…,"type":"session"}`**。
 - 建议在实现该通道时顺手修这两处（一行改动），否则下一个集成方还会踩。
 

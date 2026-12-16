@@ -54,7 +54,7 @@
 
 - **事实**：`agent.context_window()` 直接读 `self.limits.context_window`
   （`crates/ys-runtime/src/agent.rs:160-162`）；TUI 的 `/status` 用它
-  （`apps/coding-agent/src/view.rs:158`）。
+  （`apps/ys-agent/src/view.rs:158`）。
 - **风险**：`app_loop.rs:1340` 把 `limits.context_window` 设为 effective 后，
   `/status` 会显示 200k；而设计 §6.5 写「展示仍用 `context_window()`」。
   两处说法冲突，且用户会困惑「模型不是 1M 吗」。
@@ -82,9 +82,9 @@
 
 ### R6（中）· `batch` 的挂载位置与子 agent 可见性未定
 
-- **事实**：子表 = 基础 9 元（`apps/coding-agent/src/toolset.rs:40-50`），
+- **事实**：子表 = 基础 9 元（`apps/ys-agent/src/toolset.rs:40-50`），
   父表追加段顺序断言为 `bash_bg + subagent + subagent_async`
-  （`apps/coding-agent/src/assembly.rs:379-397`）。
+  （`apps/ys-agent/src/assembly.rs:379-397`）。
 - **风险**：若 `batch` 放进基础 9 元，子 agent 也会看到它；但子 agent 的
   `ToolContext` 若未挂 `ToolInvoker`，调用会得到「cannot be nested」——
   一个**可见但不可用**的工具（本仓明确反对这种形态）。
@@ -191,7 +191,7 @@ ADR-0039 明确选择「命令照原样执行，不剥离、不拒绝」。B2 �
 ## 4. 可以直接放行的部分
 
 - **A1 度量**：`RoundClock` 在两条入口都是「回合内构造一次」
-  （`apps/coding-agent/src/main.rs:961`、`app_loop.rs:1367`），累加口径成立。
+  （`apps/ys-agent/src/main.rs:961`、`app_loop.rs:1367`），累加口径成立。
 - **A2 schema 修正**：代码已支持只给 `paths`（`read.rs:72-75`），修 `required` 是消除矛盾，零语义风险。
 - **A5 有效窗口**：`CompactPolicy` 算法与不变量一行不改；四个生产调用点已核对
   （`main.rs:1048/1053`、`app_loop.rs:798/1340`）。

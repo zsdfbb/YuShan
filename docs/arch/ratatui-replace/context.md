@@ -2,13 +2,13 @@
 
 ## 概述
 
-将 `apps/coding-agent/src/tui.rs` 从「rustyline + println 循环」重构为「ratatui 立即模式 + crossterm event loop」，实现**真 sticky 底部 footer、右侧 status 面板、transcript 独立滚动**——rustyline 方案无法做到的事。
+将 `apps/ys-agent/src/tui.rs` 从「rustyline + println 循环」重构为「ratatui 立即模式 + crossterm event loop」，实现**真 sticky 底部 footer、右侧 status 面板、transcript 独立滚动**——rustyline 方案无法做到的事。
 
 ## 现有架构
 
 ### TUI 现状（commit 1ee2d57 后）
 
-`apps/coding-agent/src/tui.rs`（205 行）—— **rustyline + println 循环**：
+`apps/ys-agent/src/tui.rs`（205 行）—— **rustyline + println 循环**：
 
 ```
 启动 banner + first-run 提示
@@ -35,17 +35,17 @@ loop {
 
 | 文件 | 职责 |
 |------|------|
-| `apps/coding-agent/src/main.rs` (177 行) | 启动入口 + 启动恢复 + 构造 agent |
-| `apps/coding-agent/src/tui.rs` (205 行) | REPL 主循环（rustyline 阻塞 + dispatch） |
-| `apps/coding-agent/src/tui_completer.rs` | rustyline Completer impl |
-| `apps/coding-agent/src/format.rs` (393 行) | 4 个 print_* 函数（**print_banner / print_footer / print_turn_summary / render_status**） |
-| `apps/coding-agent/src/view.rs` | `AppView` 数据集中层（14 字段） |
-| `apps/coding-agent/src/status.rs` | `TurnStats` 累加器 |
-| `apps/coding-agent/src/state.rs` | `AppState` + `StateStore`（~/.yushan/state.json） |
-| `apps/coding-agent/src/ansi.rs` | inline ANSI helpers |
-| `apps/coding-agent/src/provider.rs` | `ProviderRegistry` + auth.json |
-| `apps/coding-agent/src/commands/{mod,builtin}.rs` | Command trait + 10 个命令 |
-| `apps/coding-agent/src/{config,prompt}.rs` | Config + system prompt |
+| `apps/ys-agent/src/main.rs` (177 行) | 启动入口 + 启动恢复 + 构造 agent |
+| `apps/ys-agent/src/tui.rs` (205 行) | REPL 主循环（rustyline 阻塞 + dispatch） |
+| `apps/ys-agent/src/tui_completer.rs` | rustyline Completer impl |
+| `apps/ys-agent/src/format.rs` (393 行) | 4 个 print_* 函数（**print_banner / print_footer / print_turn_summary / render_status**） |
+| `apps/ys-agent/src/view.rs` | `AppView` 数据集中层（14 字段） |
+| `apps/ys-agent/src/status.rs` | `TurnStats` 累加器 |
+| `apps/ys-agent/src/state.rs` | `AppState` + `StateStore`（~/.yushan/state.json） |
+| `apps/ys-agent/src/ansi.rs` | inline ANSI helpers |
+| `apps/ys-agent/src/provider.rs` | `ProviderRegistry` + auth.json |
+| `apps/ys-agent/src/commands/{mod,builtin}.rs` | Command trait + 10 个命令 |
+| `apps/ys-agent/src/{config,prompt}.rs` | Config + system prompt |
 
 ### 已有 `AppView` 数据层
 
@@ -120,7 +120,7 @@ crossterm_winapi 0.9.1    (via inquire)
 
 ### 演进
 
-- AppView / crates API 不变 —— ratatui 是纯 `apps/coding-agent/` 内渲染层
+- AppView / crates API 不变 —— ratatui 是纯 `apps/ys-agent/` 内渲染层
 - rustyline 命令兼容：ratatui 替换只动 tui.rs + 新增 ui/ 模块
 - 旧 print_* 函数可保留为「rustyline fallback mode」（debug 用）
 
@@ -135,10 +135,10 @@ crossterm_winapi 0.9.1    (via inquire)
 ### 范围内
 
 1. **ratatui 替换 rustyline 主循环**：
-   - `apps/coding-agent/src/ui/mod.rs` — ratatui 主入口
-   - `apps/coding-agent/src/ui/app.rs` — `App` struct（transcript + view + input）
-   - `apps/coding-agent/src/ui/draw.rs` — `ui(&mut Frame, &mut App)` 函数
-   - `apps/coding-agent/src/ui/events.rs` — crossterm event → App action
+   - `apps/ys-agent/src/ui/mod.rs` — ratatui 主入口
+   - `apps/ys-agent/src/ui/app.rs` — `App` struct（transcript + view + input）
+   - `apps/ys-agent/src/ui/draw.rs` — `ui(&mut Frame, &mut App)` 函数
+   - `apps/ys-agent/src/ui/events.rs` — crossterm event → App action
 2. **三栏布局**（垂直分割）：
    - **顶部**：transcript 区（滚动，70% 宽 × 顶部高度）
    - **底部**：input + footer（30% 高度）
@@ -239,7 +239,7 @@ ratatui 0.29 提供 feature flag 选 backend——但仍依赖具体版本。
 ## 模块结构（目标）
 
 ```
-apps/coding-agent/src/
+apps/ys-agent/src/
 ├── main.rs             [MODIFY]   启动时按 cfg 选 rustyline 或 ratatui 路径
 ├── tui.rs              [REFACTOR] rustyline 路径保留为 `--no-tui` fallback
 ├── format.rs           [KEEP]     print_* 函数保留给 fallback；新加 draw_* 函数
@@ -267,16 +267,16 @@ apps/coding-agent/src/
 
 | 文件 | 改动 |
 |------|------|
-| `apps/coding-agent/Cargo.toml` | MODIFY — 加 ratatui + crossterm |
-| `apps/coding-agent/src/main.rs` | MODIFY — 按 flag 选 ui 入口 |
-| `apps/coding-agent/src/tui.rs` | KEEP — fallback（功能不变） |
-| `apps/coding-agent/src/tui_completer.rs` | KEEP — fallback |
-| `apps/coding-agent/src/format.rs` | MODIFY — 加 draw_* widget 函数；print_* 保留 |
-| `apps/coding-agent/src/ui/mod.rs` | NEW — pub fn run() |
-| `apps/coding-agent/src/ui/app.rs` | NEW — App struct |
-| `apps/coding-agent/src/ui/draw.rs` | NEW — ui() function |
-| `apps/coding-agent/src/ui/events.rs` | NEW — handle_key / handle_resize |
-| `apps/coding-agent/src/ui/completion.rs` | NEW — popup 补全 |
+| `apps/ys-agent/Cargo.toml` | MODIFY — 加 ratatui + crossterm |
+| `apps/ys-agent/src/main.rs` | MODIFY — 按 flag 选 ui 入口 |
+| `apps/ys-agent/src/tui.rs` | KEEP — fallback（功能不变） |
+| `apps/ys-agent/src/tui_completer.rs` | KEEP — fallback |
+| `apps/ys-agent/src/format.rs` | MODIFY — 加 draw_* widget 函数；print_* 保留 |
+| `apps/ys-agent/src/ui/mod.rs` | NEW — pub fn run() |
+| `apps/ys-agent/src/ui/app.rs` | NEW — App struct |
+| `apps/ys-agent/src/ui/draw.rs` | NEW — ui() function |
+| `apps/ys-agent/src/ui/events.rs` | NEW — handle_key / handle_resize |
+| `apps/ys-agent/src/ui/completion.rs` | NEW — popup 补全 |
 
 ## 复用与约束
 

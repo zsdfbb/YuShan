@@ -19,14 +19,14 @@
 ys-core ──► ys-tool（Tool trait / truncate） ──► adapters/tools-basic（无网络）
                                             └─► adapters/tools-web（★新，有网络）
                                                         │
-                             apps/coding-agent/src/toolset.rs（唯一装配接缝）
+                             apps/ys-agent/src/toolset.rs（唯一装配接缝）
 ```
 
 - **`Tool` trait**（`crates/ys-tool/src/lib.rs:23-31`，`#[async_trait]`）：
   `fn spec(&self) -> ToolSpec;` + `async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError>;`
 - **`ToolContext`**（`crates/ys-tool/src/context.rs`）**只有 3 个字段**：`boundary` / `cwd` / `workspace_root`。
   → **工具拿不到任何配置/凭证**（见「约束」）。
-- **装配接缝**：`apps/coding-agent/src/toolset.rs:61-78` 的 `build_tools(workspace: &Path) -> (Vec<Box<dyn Tool>>, Option<String>)`。
+- **装配接缝**：`apps/ys-agent/src/toolset.rs:61-78` 的 `build_tools(workspace: &Path) -> (Vec<Box<dyn Tool>>, Option<String>)`。
   调用点 `main.rs:554`，**此处 `config` 在作用域内** → 扩签名即可注入 web 配置。
 
 ### 核心抽象（切片一已确立、切片二应照抄）
@@ -54,7 +54,7 @@ main()（main.rs:546-559）
 
 | 依赖 | 用途 | 现状 | 备注 |
 |---|---|---|---|
-| `reqwest` 0.12 | HTTP | **已在 workspace**（`adapters/model-openai-compatible/Cargo.toml:12`、`apps/coding-agent/Cargo.toml:28`） | **不算新依赖**；`tools-web` 需自己声明（无 `[workspace.dependencies]` 表） |
+| `reqwest` 0.12 | HTTP | **已在 workspace**（`adapters/model-openai-compatible/Cargo.toml:12`、`apps/ys-agent/Cargo.toml:28`） | **不算新依赖**；`tools-web` 需自己声明（无 `[workspace.dependencies]` 表） |
 | TLS 后端 | — | **`native-tls`/OpenSSL（默认 `default-tls`）**，活跃图中**无 rustls** | ⚠️ 新 crate **不要**加 `rustls-tls` → 否则同二进制**双 TLS 栈** |
 | HTML→Markdown crate | `webfetch` 转换 | **全仓零 HTML/Markdown 处理**；`Cargo.lock` 无任何候选 | **唯一的真·新增依赖**；候选 `htmd`（待 prototype） |
 | `tokio` | 运行时 | 已用（`tools-basic` 含 `process`/`time`） | — |

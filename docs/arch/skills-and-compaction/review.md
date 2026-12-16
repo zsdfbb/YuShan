@@ -92,7 +92,7 @@
 
 设计的 `CompactPolicy` 有字段 `summary_max_tokens: usize // 1024（今日值）`。
 
-但 adapter 的取值是 **`config.max_tokens.or(request.max_tokens)`**（`adapters/model-openai-compatible/src/lib.rs:415`），而 app 装配写死 **`max_tokens: Some(4096)`**（`apps/coding-agent/src/main.rs:610`）⇒ **config 覆盖 request** ⇒ 请求里设的 `1024` 被静默丢弃，**线上真实发出的是 4096**。
+但 adapter 的取值是 **`config.max_tokens.or(request.max_tokens)`**（`adapters/model-openai-compatible/src/lib.rs:415`），而 app 装配写死 **`max_tokens: Some(4096)`**（`apps/ys-agent/src/main.rs:610`）⇒ **config 覆盖 request** ⇒ 请求里设的 `1024` 被静默丢弃，**线上真实发出的是 4096**。
 
 > 这不是新发现 —— `crates/ys-loop/src/summarize.rs:37-38, 71-77, 234-241` **已经把这个坑记录在案并明确选择「不设值」**（"在这里设值会被静默覆盖 —— 那是句假话，故不设"）。同样的判断**没有传导到压缩设计**。
 

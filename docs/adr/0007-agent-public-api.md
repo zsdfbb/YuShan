@@ -6,7 +6,7 @@ status: accepted
 
 ## Context
 
-`apps/coding-agent` TUI 改进（`docs/arch/tui-resident-status/`）需要在 banner/footer 展示：
+`apps/ys-agent` TUI 改进（`docs/arch/tui-resident-status/`）需要在 banner/footer 展示：
 
 - 工具列表（用户想知道 agent 有什么能力）
 - Context window size（未来要展示 context % 占比）

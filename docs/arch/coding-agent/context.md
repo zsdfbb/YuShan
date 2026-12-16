@@ -108,7 +108,7 @@ agent-runtime (AgentBuilder + Agent)
 
 **E. CLI Binary**
 
-16. `yushan-coding-agent` 二进制入口（apps/coding-agent/）
+16. `yushan-coding-agent` 二进制入口（apps/ys-agent/）
     - Print 模式：`yushan-coding-agent -p "task"` — 单次任务
     - 简易 TUI：`yushan-coding-agent` — stdin/stdout 交互循环
     - 配置：环境变量或配置文件读取 `api_base`、`api_key`、`model`

@@ -6,7 +6,7 @@
 
 ## 1. 结论先行
 
-**CLI 子命令组 `ys-coding-agent worktree {create, attach, list, remove}`；工作区只在进程启动时选定一次。**
+**CLI 子命令组 `ys-agent worktree {create, attach, list, remove}`；工作区只在进程启动时选定一次。**
 
 | 动词 | 性质 | 实现 |
 |---|---|---|
@@ -82,7 +82,7 @@ if let Some(WorktreeCmd::Attach(name)) = &args.worktree {
   `cwd/.yushan/SYSTEM.md`（`prompt.rs:323-327`）⇒ 两者都跟随同一个 `cwd`（§1.1）；树内可见性**不成立**
   （项目级 `.yushan/` 不随树迁入，§5.3-d′），故 `attach` 时按需打缺失警告。
 - **参数解析是手写的** `parse_args`（`main.rs:161-222`），match 首 token。加 `"worktree"` 臂是纯增量；
-  ⚠️ 今天的 `_ =>` 兜底会**静默忽略**非 flag 首 token（`ys-coding-agent worktree` 现在会直接进交互模式）。
+  ⚠️ 今天的 `_ =>` 兜底会**静默忽略**非 flag 首 token（`ys-agent worktree` 现在会直接进交互模式）。
 - `parse_args` 之后立刻是 `Config::from_env()`（`main.rs:1207`） ⇒ `worktree list/create/remove`
   **在此前分流并早退**（它们不需要 model / session / TUI）；`attach` 继续走正常启动。
 - `ys-core`/`ys-event`/`ys-protocol` **零 tokio** ⇒ git 只在 apps 层调。
@@ -148,11 +148,11 @@ if let Some(WorktreeCmd::Attach(name)) = &args.worktree {
 ### 5.1 CLI 表面
 
 ```text
-ys-coding-agent worktree create [<name>]   # 建树：落 ys 目录、分支 worktree-<name>、base HEAD；unspecified ⇒ 自动命名
+ys-agent worktree create [<name>]   # 建树：落 ys 目录、分支 worktree-<name>、base HEAD；unspecified ⇒ 自动命名
                                           # 建完**即以新树为工作区启动**（可带 -p / --json / --resume）
-ys-coding-agent worktree attach [<name>]   # 启动/resume 会话，工作区 = 该树（可带 -p / --json / --resume）；unspecified ⇒ 列表选取
-ys-coding-agent worktree list              # 列出 ys 目录下的工作树（含路径 / 分支 / 是否脏）
-ys-coding-agent worktree remove <name>     # 删树：直套 git worktree remove（留分支、脏则拒删）
+ys-agent worktree attach [<name>]   # 启动/resume 会话，工作区 = 该树（可带 -p / --json / --resume）；unspecified ⇒ 列表选取
+ys-agent worktree list              # 列出 ys 目录下的工作树（含路径 / 分支 / 是否脏）
+ys-agent worktree remove <name>     # 删树：直套 git worktree remove（留分支、脏则拒删）
 ```
 
 `attach` **要求树已存在**（否则见 §5.3-b 的降级）。`create` = **建树 + 以新树为工作区启动**，
@@ -162,7 +162,7 @@ ys-coding-agent worktree remove <name>     # 删树：直套 git worktree remove
 ### 5.2 模块与接口
 
 ```rust
-// 新：apps/coding-agent/src/worktree.rs —— 唯一 git 调用点
+// 新：apps/ys-agent/src/worktree.rs —— 唯一 git 调用点
 pub fn dir() -> PathBuf;                            // ~/.yushan/worktrees/（YUSHAN_WORKTREES_DIR 覆盖）
 pub fn main_repo(cwd: &Path) -> Result<RepoInfo, WorktreeError>;  // ← 主仓根 + 名
 pub fn path_for(repo: &RepoInfo, name: &str) -> Result<PathBuf, WorktreeError>;  // 校验后按「仓库的 HOME 相对路径」逐分量作目录，再拼 <name>
@@ -183,7 +183,7 @@ pub enum WorktreeError { NotARepo, GitUnavailable, InvalidName(String), NotFound
 （`tmp/pi` 的 `dirname(commonGitDir)` 同款。）
 
 ```rust
-// 改：apps/coding-agent/src/main.rs（§1.2）+ 新文件 worktree.rs；config.rs / prompt.rs 不动
+// 改：apps/ys-agent/src/main.rs（§1.2）+ 新文件 worktree.rs；config.rs / prompt.rs 不动
 struct Args { mode: Mode, stats: bool, resume: Resume, worktree: Option<WorktreeCmd> }
 enum WorktreeCmd { Create(String), Attach(String), List, Remove(String) }
 ```
@@ -300,7 +300,7 @@ git 仍持有登记 ⇒ 同名 `create` 会报 `already registered`。⇒ `creat
 - `/status` 的 `cwd` 经 `CodingView.cwd`（取自 `config.cwd`）刷新 —— 切工作区后 `app_loop` 每次
   请求末尾重推 `Outbound::View`，无需新 `Outbound` 变体。
 
-参见 ADR-0034 的 U4 修订与 `apps/coding-agent/src/assembly.rs` / `app_loop.rs::apply_resumed_workspace`。
+参见 ADR-0034 的 U4 修订与 `apps/ys-agent/src/assembly.rs` / `app_loop.rs::apply_resumed_workspace`。
 
 ## 6. 分阶段落地
 

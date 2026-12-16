@@ -21,7 +21,7 @@
 
 | 维度 | 判断 | 关键发现 |
 |---|---|---|
-| 1.1 技术可实现性 | 🟢 | 全部机制有仓内先例：窄能力注入照 `Summarizer`（`crates/ys-tool/src/summarizer.rs`）、超时/watchdog 照 `app_loop` 的父预算（`apps/coding-agent/src/app_loop.rs:131-133`）、并行 `buffered` 是标准库能。无「黑科技」。 |
+| 1.1 技术可实现性 | 🟢 | 全部机制有仓内先例：窄能力注入照 `Summarizer`（`crates/ys-tool/src/summarizer.rs`）、超时/watchdog 照 `app_loop` 的父预算（`apps/ys-agent/src/app_loop.rs:131-133`）、并行 `buffered` 是标准库能。无「黑科技」。 |
 | 1.2 依赖成熟度 | 🟢 | 唯一新增直接依赖 `futures-util` **已在 `Cargo.lock:345`（0.3.34）** ⇒ 无新下载、无新供应链面。 |
 | 1.3 实现周期 | 🟢 | 刀 0/1/2 不依赖 subagent，可独立交付并单独验证；刀序依赖关系清晰。 |
 | 2.1 模块边界 | 🟢 | 改动落 `ys-tool`（trait 默认方法）/`ys-component`（常量+字段）/`ys-runtime`（字段）/`ys-core`（`Usage` 字段），真活集中 app 侧 `subagent.rs`。**无循环依赖**。 |
@@ -55,7 +55,7 @@
 ADR-0022 决策 15 专门加了「**每回合派发总量上限**（建议 16）」，理由写得很重：上界 = 父 10 轮 × 每轮 4 个 = 40 次/回合 ≈ 200 万 token，正是 Codex #9748（*"instantly drains entire Pro plan"*）那类事故的形状。
 
 本轮复核里这条**不见了**（`design.md` 与 ADR-0029 均无「派发总量 / 决策 15」字样），而**两个前提同时变松了**：
-- `Config::max_rounds()` 默认已是 **`u32::MAX`**（不设，`apps/coding-agent/src/config.rs:230`）；
+- `Config::max_rounds()` 默认已是 **`u32::MAX`**（不设，`apps/ys-agent/src/config.rs:230`）；
 - 按本轮裁定 5，**子也取同一份 `Config`** ⇒ 子的 `max_rounds` 同为不设。
 
 ⇒ 「子必有界」被裁定 5 废弃（复核已如实记账），而「**父侧派发总量**」这条独立防线又被漏掉 ⇒ 只剩 48h wall-clock 一根刹车。**两条防线同时消失**，而它们防护的正是同类软件被骂得最惨的失败模式。

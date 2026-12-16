@@ -53,7 +53,7 @@ A 的方案要额外保证「输入框高度不随开关变化」，而那条保
 
 **分岔二：回合中要不要刷新？**
 
-已核实（`rg -n "Outbound::View" apps/coding-agent/src/app_loop.rs`）：**`run_turn_chain`
+已核实（`rg -n "Outbound::View" apps/ys-agent/src/app_loop.rs`）：**`run_turn_chain`
 （`app_loop.rs:1841-2800`）区间内零 `Outbound::View`**，回合中只发 `Outbound::Event`
 （`:2203`、`:2288`）。而 todo 变更（`todo` 工具在回合内被调用）与 subagent 起落**都发生在回合中**。
 
@@ -111,9 +111,9 @@ A 选择接受这个限制并记为风险；B 与 C 都选择修。**采纳修**
 | `crates/ys-tui-coding/src/view.rs` | `PanelView` / `TodoLine` / `RunningLine`（自建投影类型，owned `String`）+ `CodingView.panel` | +~45 |
 | `crates/ys-tui-coding/src/app.rs` | `panel_visible: bool`；`set_theme` / `reset_for_replay` 补失效 | +~15 |
 | `crates/ys-tui-coding/src/commands.rs` | `COMMANDS` 加一条、`LocalAction::Panel(Option<bool>)`、`apply_local` 一臂 | +~30 |
-| `apps/coding-agent/src/view.rs` | `build_view_with_loop` 加 `panel` 形参；新增 `panel_view()` 投影 | +~70 |
-| `apps/coding-agent/src/app_loop.rs` | 六处调用点补 `panel`、同步写 `last_view`；回合中事件臂加变更检测推送；`TurnCtx` + `run_turn_chain` 加四形参（§5.1） | +~85 |
-| `apps/coding-agent/src/subagent.rs` | `SubagentHandles` 存 `(Weak, Arc<str>)` + `live_labels()`；`spawn` 透传 label | +~60 |
+| `apps/ys-agent/src/view.rs` | `build_view_with_loop` 加 `panel` 形参；新增 `panel_view()` 投影 | +~70 |
+| `apps/ys-agent/src/app_loop.rs` | 六处调用点补 `panel`、同步写 `last_view`；回合中事件臂加变更检测推送；`TurnCtx` + `run_turn_chain` 加四形参（§5.1） | +~85 |
+| `apps/ys-agent/src/subagent.rs` | `SubagentHandles` 存 `(Weak, Arc<str>)` + `live_labels()`；`spawn` 透传 label | +~60 |
 | `crates/ys-tool/src/subagent.rs` | `spawn` 加一个 `&str` 形参（默认实现不动） | +2 |
 
 **零改动**（列出是为了守住边界）：`ys-protocol`（全部）、`layout.rs`（`width` 失效判据已覆盖）、
@@ -122,7 +122,7 @@ A 选择接受这个限制并记为风险；B 与 C 都选择修。**采纳修**
 
 ```mermaid
 graph LR
-  T["TodoStore<br/>(Arc, adapters/tools-todo)"] --> P["panel_view()<br/>apps/coding-agent/view.rs"]
+  T["TodoStore<br/>(Arc, adapters/tools-todo)"] --> P["panel_view()<br/>apps/ys-agent/view.rs"]
   S["SubagentHandles<br/>(Arc, 存 label)"] --> P
   P --> V["CodingView.panel<br/>(纯数据)"]
   V -->|Outbound::View| A["App.apply_outbound"]
@@ -263,7 +263,7 @@ context.md 要求「不能靠手算假设」，我实测了 ratatui 0.30（`prob
 
 ⚠️ **它是私有 `fn`**（`draw.rs` 的 `truncate_to_width`），`display_width` 也只是 `pub(crate)`
 （`draw.rs` 的 `display_width`）——
-`apps/coding-agent` **用不了**。两个选项，**选后者**：
+`apps/ys-agent` **用不了**。两个选项，**选后者**：
 
 1. 提升可见性 ⇒ 新增公开 API，需 doc 与稳定性考虑；
 2. **显示列截断放在 UI 侧**（`draw_sidebar` 画每一行时调一次 `truncate_to_width`）。
@@ -288,7 +288,7 @@ context.md 要求「不能靠手算假设」，我实测了 ratatui 0.30（`prob
 | `SIDE_MIN_WIDTH` | 12 | 同上 | 内区 10 列 ≈ 5 汉字；栏宽低于此 ⇒ 不画栏（1–2 列时 `Block::inner` 内区为 0，只剩边框） |
 | `PANEL_TODO_MAX` | 24 | `view.rs` | 一屏（~40 行）可见上限的 2 倍；更长时靠 `+N` 提示（§3.3） |
 | `PANEL_RUNNING_MAX` | 8 | 同上 | 与侧栏内区高匹配：40 行屏 ⇒ 每栏 ~19 行，扣标题与 `+N` 后 8 条能完整显示（不挂派发上限） |
-| `MAX_TODO_CONTENT_CHARS` | 96 | `apps/coding-agent/view.rs` | ≤288 B/项（CJK 3 B） |
+| `MAX_TODO_CONTENT_CHARS` | 96 | `apps/ys-agent/view.rs` | ≤288 B/项（CJK 3 B） |
 | `MAX_DESCRIPTION_CHARS` | 120 | 同上 | 8 只在跑 × 120 = 960 B |
 | `PANEL_THROTTLE` | 300 ms | `app_loop.rs` | 合并一次批量 `apply` 的连跳 `revision`（不是「与心跳对齐」—— 本设计不新增定时器） |
 
@@ -460,7 +460,7 @@ fn spawn(
 **键存在哪：不新开表，扩既有的那张。**
 
 ```rust
-// apps/coding-agent/src/subagent.rs
+// apps/ys-agent/src/subagent.rs
 struct HandleEntry {
     target: Weak<QueueBoundarySource>,
     label: Arc<str>,          // 子 agent 生命周期内不变 ⇒ 共享一份，避免每次快照 clone
@@ -516,7 +516,7 @@ pub fn live_labels(&self) -> Vec<(String, Arc<str>)>;   // 同样先 retain 清�
 | `draw.rs`：`draw_sidebar` + 两栏 pane | ~110 | ~40 |
 | `view.rs`：`PanelView` / `TodoLine` / `RunningLine` + `CodingView.panel` | ~45 | ~10 |
 | `app.rs` / `commands.rs`：字段 + 命令 + `apply_local` + `selection.clear` | ~45 | ~60 |
-| `apps/coding-agent/view.rs`：`panel_view()` + 形参 | ~70 | ~40 |
+| `apps/ys-agent/view.rs`：`panel_view()` + 形参 | ~70 | ~40 |
 | `app_loop.rs`：六处调用点 + `last_view` 同步写 + 回合中推送 | ~85 | ~30 |
 | `subagent.rs` + `ys-tool` trait | ~62 | ~40 |
 | **合计** | **≈ 510** | **≈ 340** |

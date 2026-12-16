@@ -31,7 +31,7 @@ const USAGE: &str = "\
                        扫码配对一个 ClawBot，凭证写入状态目录（顺带把自己加入白名单），
                        成功后直接进入长轮询，参数含义同 run
   run [--allow-list] [--allow-shell]
-                       不扫码，用已保存的凭证长轮询微信消息并驱动 ys-coding-agent
+                       不扫码，用已保存的凭证长轮询微信消息并驱动 ys-agent
                        --allow-list 开启白名单校验；--allow-shell 允许 /shell 执行命令
   status               打印当前登录与白名单状态
   allow <wxid>         把微信用户加入白名单
@@ -39,7 +39,7 @@ const USAGE: &str = "\
 ";
 
 /// 驱动回合的外部可执行文件名，必须在 PATH 里。
-const AGENT_BINARY: &str = "ys-coding-agent";
+const AGENT_BINARY: &str = "ys-agent";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -173,7 +173,7 @@ fn parse_flags(args: &[String]) -> Result<RunFlags, String> {
 /// 缺 agent 一律在这里短路；不得走进轮询。
 fn start_run(agent_binary: Option<PathBuf>, state_dir: &Path, flags: RunFlags) -> ExitCode {
     let Some(agent_binary) = agent_binary else {
-        eprintln!("错误: 找不到 ys-coding-agent（把它放进 PATH 再来）");
+        eprintln!("错误: 找不到 ys-agent（把它放进 PATH 再来）");
         return ExitCode::from(1);
     };
     let state = match StateFile::open(state_dir) {
@@ -198,7 +198,7 @@ fn continue_to_run(
 ) -> ExitCode {
     let Some(agent_binary) = agent_binary else {
         eprintln!(
-            "错误: 找不到 ys-coding-agent（把它放进 PATH 再来）。\n\
+            "错误: 找不到 ys-agent（把它放进 PATH 再来）。\n\
              凭证已保存，装好后直接 ys-weixin-channel run"
         );
         return ExitCode::from(1);
@@ -585,27 +585,27 @@ mod tests {
         // 目录存在但里面没有该二进制
         let path = dir.path().to_string_lossy().to_string();
         assert_eq!(
-            find_in_path_with("ys-coding-agent", &path),
+            find_in_path_with("ys-agent", &path),
             None,
             "空目录里不该找到 agent"
         );
-        assert_eq!(find_in_path_with("ys-coding-agent", ""), None);
+        assert_eq!(find_in_path_with("ys-agent", ""), None);
         // 普通文件但没有执行位
-        let plain = dir.path().join("ys-coding-agent");
+        let plain = dir.path().join("ys-agent");
         fs::write(&plain, b"#!/bin/sh\n").expect("写文件");
-        assert_eq!(find_in_path_with("ys-coding-agent", &path), None);
+        assert_eq!(find_in_path_with("ys-agent", &path), None);
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).expect("加执行位");
             assert_eq!(
-                find_in_path_with("ys-coding-agent", &path),
+                find_in_path_with("ys-agent", &path),
                 Some(plain.clone()),
                 "带执行位的应被找到"
             );
             let mixed = format!("/nonexistent-dir:{}", dir.path().to_string_lossy());
-            assert_eq!(find_in_path_with("ys-coding-agent", &mixed), Some(plain));
+            assert_eq!(find_in_path_with("ys-agent", &mixed), Some(plain));
         }
     }
 

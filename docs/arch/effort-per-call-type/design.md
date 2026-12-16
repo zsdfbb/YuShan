@@ -331,7 +331,7 @@ python3 scripts/cost-audit.py    # 当前 provider 上关思考能省多少（�
 （当前 22 处 / 11 个文件），而它只需 2–3 轮，比 `fact/1` 的 11 轮便宜一个量级：
 
 ```bash
-cargo test -p ys-coding-agent --test e2e_bench -- --ignored --nocapture --
+cargo test -p ys-agent --test e2e_bench -- --ignored --nocapture --
 # 默认集里就包含 daily/2；两臂各 1 次，不是 3 次
 ```
 
@@ -341,7 +341,7 @@ cargo test -p ys-coding-agent --test e2e_bench -- --ignored --nocapture --
 
 ```bash
 YUSHAN_BENCH_ONLY=fact/1 YUSHAN_BENCH_REPEATS=2 \
-  cargo test -p ys-coding-agent --test e2e_bench -- --ignored --nocapture
+  cargo test -p ys-agent --test e2e_bench -- --ignored --nocapture
 ```
 
 **判「基本效果保持」**（三条件全中）：

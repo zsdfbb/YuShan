@@ -26,7 +26,7 @@ proposed（2026-10-29；设计见 [`design.md`](design.md)，上游 [`context.md
 
 ### 1. 度量先行（A1），其余每项都以它验收
 
-`RoundClock`（`apps/coding-agent/src/round_clock.rs`）已接收全部事件，扩展 `TurnTotals`
+`RoundClock`（`apps/ys-agent/src/round_clock.rs`）已接收全部事件，扩展 `TurnTotals`
 并输出定形一行；`-p` 写 stderr、TUI 走 `Outbound::Output`、debug 落 `run_reading`、
 `e2e_bench` 落 JSON。**没有这一项，后续任何改动都无法判断好坏。**
 

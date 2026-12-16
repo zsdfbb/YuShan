@@ -16,7 +16,7 @@
 
 ### TUI 现状（d73054f 后）
 
-`apps/coding-agent/src/tui.rs:10-82`：
+`apps/ys-agent/src/tui.rs:10-82`：
 
 ```
 启动 banner（4 行）
@@ -140,7 +140,7 @@ pub struct AppState {
 }
 ```
 
-**新模块**：`apps/coding-agent/src/state.rs`
+**新模块**：`apps/ys-agent/src/state.rs`
 
 ```rust
 pub struct StateStore { path_override: Option<PathBuf> }
@@ -212,16 +212,16 @@ if !config.is_configured() {
 
 | 文件 | 改动 | 来源 |
 |------|------|------|
-| `apps/coding-agent/src/state.rs` | **NEW** — AppState + StateStore | 设计 2 |
-| `apps/coding-agent/src/tui/completer.rs` | **NEW** — CmdCompleter (rustyline Completer) | 设计 3-P3-13 |
-| `apps/coding-agent/src/format.rs` | MODIFY — 新增 `print_footer` 函数 | 设计 1 |
-| `apps/coding-agent/src/tui.rs` | MODIFY — footer 调用 + rustyline 替换 read_line + Ctrl-C 处理 | 设计 1 + 3 |
-| `apps/coding-agent/src/main.rs` | MODIFY — 加载 StateStore；恢复流程升级；构造 completer entries | 设计 2 |
-| `apps/coding-agent/src/commands/builtin.rs` | MODIFY — `/login` `/model` `/logout` 写 state.json；输出精简 | 设计 2 + 3-P1 |
-| `apps/coding-agent/src/format.rs` | MODIFY — banner 加 Tools 行 / Config 行 / 版本号 | 设计 3-P1 |
-| `apps/coding-agent/src/provider.rs` | MODIFY — pub `auth_path()`、`logged_in_count()` getter | 设计 3-P1 |
+| `apps/ys-agent/src/state.rs` | **NEW** — AppState + StateStore | 设计 2 |
+| `apps/ys-agent/src/tui/completer.rs` | **NEW** — CmdCompleter (rustyline Completer) | 设计 3-P3-13 |
+| `apps/ys-agent/src/format.rs` | MODIFY — 新增 `print_footer` 函数 | 设计 1 |
+| `apps/ys-agent/src/tui.rs` | MODIFY — footer 调用 + rustyline 替换 read_line + Ctrl-C 处理 | 设计 1 + 3 |
+| `apps/ys-agent/src/main.rs` | MODIFY — 加载 StateStore；恢复流程升级；构造 completer entries | 设计 2 |
+| `apps/ys-agent/src/commands/builtin.rs` | MODIFY — `/login` `/model` `/logout` 写 state.json；输出精简 | 设计 2 + 3-P1 |
+| `apps/ys-agent/src/format.rs` | MODIFY — banner 加 Tools 行 / Config 行 / 版本号 | 设计 3-P1 |
+| `apps/ys-agent/src/provider.rs` | MODIFY — pub `auth_path()`、`logged_in_count()` getter | 设计 3-P1 |
 | `agent-runtime/src/agent.rs` | MODIFY — pub `tool_names()`、`context_window()`、`cancel()` | 设计 3-P1/P2 |
-| `apps/coding-agent/Cargo.toml` | MODIFY — 加 `rustyline = "14"` | 设计 3-P3 |
+| `apps/ys-agent/Cargo.toml` | MODIFY — 加 `rustyline = "14"` | 设计 3-P3 |
 
 ---
 

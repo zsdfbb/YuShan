@@ -13,7 +13,7 @@ ADR-0014（不建 hook 系统）、ADR-0024（长程 todo 闭环）、ADR-0072�
 
 `/loop <间隔> <提示词>` 是会话内的定时推进：到点醒来，先跑一个**零 token 判据**，
 通过才起回合。当前判据只有一条 —— `git rev-parse HEAD` 是否与上次不同
-（`apps/coding-agent/src/app_loop.rs` 的 `should_tick` → `post_turn::git_head`）。
+（`apps/ys-agent/src/app_loop.rs` 的 `should_tick` → `post_turn::git_head`）。
 取不到 `HEAD`（非 git 工作区、空仓库、`.git` 只在子目录）⇒ `Request::Loop` 直接拒绝登记。
 
 **这个判据不是为定时器设计的。** 它来自一期 follow-up（提交后追加一个回合，工作定义就是
@@ -37,9 +37,9 @@ ADR-0014（不建 hook 系统）、ADR-0024（长程 todo 闭环）、ADR-0072�
 
 | 删除项 | 位置 | 现状 |
 |---|---|---|
-| `should_tick` 及其四条件 | `apps/coding-agent/src/app_loop.rs` | 「有工作区 / 取得到 `HEAD` / `last_head` 为空或与当前不同」⇒ 到点判一次 |
-| `LoopState.last_head` | `apps/coding-agent/src/app_loop.rs`（`LoopState` 定义处） | 判据基准：`/loop` 创建时取一次、定时回合结束后再取一次 |
-| `Request::Loop` 的非 git 拒绝分支 | `apps/coding-agent/src/app_loop.rs` 的 `Request::Loop` 臂 | `git_head(cwd)` 为 `None` ⇒ 报一行诊断、不登记 |
+| `should_tick` 及其四条件 | `apps/ys-agent/src/app_loop.rs` | 「有工作区 / 取得到 `HEAD` / `last_head` 为空或与当前不同」⇒ 到点判一次 |
+| `LoopState.last_head` | `apps/ys-agent/src/app_loop.rs`（`LoopState` 定义处） | 判据基准：`/loop` 创建时取一次、定时回合结束后再取一次 |
+| `Request::Loop` 的非 git 拒绝分支 | `apps/ys-agent/src/app_loop.rs` 的 `Request::Loop` 臂 | `git_head(cwd)` 为 `None` ⇒ 报一行诊断、不登记 |
 
 新语义：**到点就起回合**。`Wake::TimerFired` 仍先 `advance()`（把 `next_at` 推远，防忙转），
 然后**不再**求值任何判据，直接走既有的 `loop_placeholder()` + `run_turn_chain`。

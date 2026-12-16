@@ -29,11 +29,11 @@
 
 | 去处 | 消费者 | 生效时机 | 生产者 |
 |---|---|---|---|
-| `Request::Prompt(Message)` | `app_loop` 外层循环（`apps/coding-agent/src/app_loop.rs`） | **整个回合结束后** | TUI `submit()`（`crates/ys-tui-coding/src/events.rs`） |
+| `Request::Prompt(Message)` | `app_loop` 外层循环（`apps/ys-agent/src/app_loop.rs`） | **整个回合结束后** | TUI `submit()`（`crates/ys-tui-coding/src/events.rs`） |
 | `Boundary::Steer(Message)` | `BasicLoop` 轮边界（`crates/ys-loop/src/basic.rs`） | 下一轮模型调用前 | ✅ **已接上**（`8a08bd6`） |
 | `Boundary::Compact` | 同上 | 下一轮边界（**回合中立即压**，不等回合结束） | ✅ **已接上**（ADR-0052） |
 
-回合内的 `select!`（`apps/coding-agent/src/app_loop.rs`）只监听 `sink_rx`
+回合内的 `select!`（`apps/ys-agent/src/app_loop.rs`）只监听 `sink_rx`
 与 `boundary_rx`，**不监听 `request_rx`** ⇒ 回合中提交的 `Request::Prompt`
 在信道里排队，直到回合结束才被取出。
 
@@ -50,7 +50,7 @@
 | 丢弃点 | 位置 | 后果 | 现状 |
 |---|---|---|---|
 | 回合末未被轮边界消费 | 模型直接给最终答复 ⇒ 不再有下一次 `take()` | 消息滞留，下一回合头部排空时被丢 | ✅ **已修**（`6bb8552` / ADR-0049：收场前也拉一次边界） |
-| 回合头部排空 | `apps/coding-agent/src/app_loop.rs` `while ctx.boundary_rx.try_recv().is_ok() {}` | 同上，**无差别丢弃** | ✅ **已修**（`8a08bd6`：改为只丢 `Abort`、保留 `Steer`） |
+| 回合头部排空 | `apps/ys-agent/src/app_loop.rs` `while ctx.boundary_rx.try_recv().is_ok() {}` | 同上，**无差别丢弃** | ✅ **已修**（`8a08bd6`：改为只丢 `Abort`、保留 `Steer`） |
 | 命令期间 | `cancel_on_abort` 收到 `Steer` **直接 `continue`** | 同上（有既存测试 `cancel_on_abort_ignores_steer` 钉住「丢弃」语义） | ⚠️ **仍在**（但该路径只跑命令、不跑回合 ⇒ 收不到 `Steer`） |
 | 回合已结束但 TUI 仍认为在跑 | 消息落在回合边界之外 | 同上 | ⚠️ 仍在（app 侧是权威 ⇒ 后果是多起一个回合而非丢失） |
 
@@ -123,7 +123,7 @@ pub enum DeliveryOrigin { User, System }
 
 ### 决策 3：**app 侧**最小队列是唯一状态源（单处真相）
 
-队列住在 `app_loop`（`apps/coding-agent`），**不进 `ys-protocol` 的组件层**。
+队列住在 `app_loop`（`apps/ys-agent`），**不进 `ys-protocol` 的组件层**。
 
 **为什么不是独立的投递层组件**（候选方案 C）：它需要引入
 「投递状态机 + 模式枚举」共 5 个新概念，而 MVP 阶段真实的状态机只有
@@ -246,7 +246,7 @@ UI 收到它即可把本地行从「已提交」标为「已生效」。
 
 | 用例 | 位置 | 断言 |
 |---|---|---|
-| 回合中提交 ⇒ 下一轮生效 | `apps/coding-agent/src/app_loop.rs` | mock model 的**第二次**调用上下文里**含**该消息 |
+| 回合中提交 ⇒ 下一轮生效 | `apps/ys-agent/src/app_loop.rs` | mock model 的**第二次**调用上下文里**含**该消息 |
 | 回合中提交 ⇒ 回合末未消费则降级 | 同上 | 回合末后队列里**有**该消息；下一回合**首个**模型调用上下文含它 |
 | 头部排空**保留** `Steer` | 同上 | 排空后队列非空 |
 | `cancel_on_abort` **不丢** `Steer` | 同上 | 命令结束后队列里有该消息（更新既存用例） |

@@ -19,7 +19,7 @@
 
 | 层 | 承载物 | 可配？ | 证据 |
 |---|---|---|---|
-| 配置层 | `Config.effort`（`/effort` 覆盖）→ `Config.reasoning_effort`（配置文件/env 默认） | ✅ | `apps/coding-agent/src/config.rs:358`（`effective_reasoning_effort`） |
+| 配置层 | `Config.effort`（`/effort` 覆盖）→ `Config.reasoning_effort`（配置文件/env 默认） | ✅ | `apps/ys-agent/src/config.rs:358`（`effective_reasoning_effort`） |
 | 适配器配置层 | `OpenAICompatibleConfig.reasoning_effort: Option<String>` | 构造期定死 | `adapters/model-openai-compatible/src/lib.rs:48` |
 | wire 层 | `ChatCompletionRequest.reasoning_effort` | 只读 | `adapters/model-openai-compatible/src/request.rs:24` |
 
@@ -444,8 +444,8 @@ provider 上**基本不成立**。
 | 接线：`disable_thinking == Some(false) && supports_thinking_control` ⇒ 发 `{"type":"disabled"}` | `translate_request` |
 | 摘要路径设 `disable_thinking: Some(false)` | `crates/ys-loop/src/summarize.rs` |
 | `OpenAICompatibleConfig.disable_thinking: bool`（构造期，来自配置层 `off`） | `adapters/.../lib.rs` |
-| `Config::disable_thinking()`：只看生效档位是否 `off` | `apps/coding-agent/src/config.rs` |
-| `parse_reasoning_effort` 白名单补 `off`（原先 env 设 `off` 被静默丢弃） | `apps/coding-agent/src/config.rs` |
+| `Config::disable_thinking()`：只看生效档位是否 `off` | `apps/ys-agent/src/config.rs` |
+| `parse_reasoning_effort` 白名单补 `off`（原先 env 设 `off` 被静默丢弃） | `apps/ys-agent/src/config.rs` |
 
 **几个刻意的取舍**：
 

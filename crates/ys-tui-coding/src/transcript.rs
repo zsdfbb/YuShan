@@ -252,7 +252,7 @@ mod tests {
     /// 护栏**不是**显示宽度：常见的多词 `bash` 命令必须原样保留（不截到 40）。
     #[test]
     fn test_summarize_keeps_realistic_commands_intact() {
-        let cmd = "cargo test -p ys-coding-agent --test e2e_skills -- --ignored --nocapture";
+        let cmd = "cargo test -p ys-agent --test e2e_skills -- --ignored --nocapture";
         assert!(cmd.chars().count() > 40, "前提：长于旧的硬上限");
         assert_eq!(
             summarize_tool_args("bash", &json!({ "command": cmd })),

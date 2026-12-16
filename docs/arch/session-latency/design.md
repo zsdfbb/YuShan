@@ -185,7 +185,7 @@ spec decoding、**子 agent 关思考的运行时自动策略**。
 | 轮数 | 11 | 15 ❌ | **7** ✅ |
 | 墙钟 | 114 s | 115 s | **76 s（−33%）** |
 
-改的两处（`apps/coding-agent/src/prompt.rs`）：`Explore narrow before broad` → `Start wide…`；
+改的两处（`apps/ys-agent/src/prompt.rs`）：`Explore narrow before broad` → `Start wide…`；
 `do not chain them through bash` → 允许 shell 通配/循环做「面」操作。
 ⇒ **这两处已在代码里**（`prompt.rs:254` 可见 "Start wide"）⇒ **本轮不重复做**。
 
@@ -403,13 +403,13 @@ graph TD
 
 | 模块 | 职责 | 核心抽象 | 落点 |
 |---|---|---|---|
-| `status.rs` | 执行/存活时长分离展示 | `SessionDurations { executed_ms, alive_ms }` | `apps/coding-agent/src/status.rs` |
+| `status.rs` | 执行/存活时长分离展示 | `SessionDurations { executed_ms, alive_ms }` | `apps/ys-agent/src/status.rs` |
 | `ys-loop/compact.rs` | 压缩事件的 token 口径 + 摘要调用加固 | `estimated_tokens_*` 计入固定开销 | `crates/ys-loop/src/compact.rs` |
 | `tools-basic/grep.rs` | 多目标/多 pattern | `GrepTool` 参数面 | `adapters/tools-basic/src/grep.rs` |
 | `tools-basic/read.rs` | 目录/glob 读 | `ReadTool` 参数面 | `adapters/tools-basic/src/read.rs` |
 | `tools-basic/bash.rs` | `cd` 前缀剥离（**复用已有 `redundant_root_cd()`**） | `normalize_command()` 纯函数 | `adapters/tools-basic/src/bash.rs` |
-| `prompt.rs` | 长命令（构建/测试）走 `bash_bg` 的**引导**（机制已存在） | guideline | `apps/coding-agent/src/prompt.rs` |
-| `subagent.rs` | 异步派发 | `SubagentHandle`（句柄 + poll） | `apps/coding-agent/src/subagent.rs` |
+| `prompt.rs` | 长命令（构建/测试）走 `bash_bg` 的**引导**（机制已存在） | guideline | `apps/ys-agent/src/prompt.rs` |
+| `subagent.rs` | 异步派发 | `SubagentHandle`（句柄 + poll） | `apps/ys-agent/src/subagent.rs` |
 
 ### 6.2 关键数据流
 
@@ -469,7 +469,7 @@ redundant_root_cd(command, workspace)     ← 已存在于 bash.rs:213（ADR-003
 
 ### 6.3 核心接口概要
 
-**（1）度量分离** —— `apps/coding-agent/src/status.rs`
+**（1）度量分离** —— `apps/ys-agent/src/status.rs`
 
 ```rust
 /// 会话的两个时长口径：**执行**（回合耗时之和）与**存活**（进程起止）。
@@ -514,7 +514,7 @@ fn summary_request(
 pub fn strip_redundant_cd(command: &str, workspace: &Path) -> StripOutcome;
 ```
 
-**（4）subagent 异步句柄** —— `apps/coding-agent/src/subagent.rs`
+**（4）subagent 异步句柄** —— `apps/ys-agent/src/subagent.rs`
 
 ⚠️ **修正自 review.md R4**：`bash_bg` 与 subagent **不同构**
 （`bash_bg` 是「进程组 + 落盘输出 + sweeper」；subagent 是「独立 Agent 实例 + 独立会话 +

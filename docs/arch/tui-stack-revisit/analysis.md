@@ -144,7 +144,7 @@
 ```
 crates/                                          （不变）
 adapters/                                        （不变）
-apps/coding-agent/src/
+apps/ys-agent/src/
   main.rs        模式分发（TUI 分支改为调 repl::run）
   repl.rs        ← 替代 ui/mod.rs：readline 循环 + slash 分发 + turn 驱动
   repl_complete.rs ← 替代 ui/events.rs 的补全部分

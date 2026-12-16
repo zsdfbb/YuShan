@@ -113,7 +113,7 @@ loop {
 ## 最终结构
 
 ```
-apps/coding-agent/src/
+apps/ys-agent/src/
 ├── main.rs              [MODIFY] — 加载 StateStore；构造 view；恢复升级
 ├── view.rs              [NEW]    — AppView + from_sources + session_duration_str()
 ├── state.rs             [NEW]    — AppState + StateStore（独立于 auth.json）
@@ -145,7 +145,7 @@ docs/adr/
 ## 关键数据结构
 
 ```rust
-// apps/coding-agent/src/view.rs
+// apps/ys-agent/src/view.rs
 
 #[derive(Clone, Debug)]
 pub struct AppView {
@@ -201,7 +201,7 @@ impl AppView {
 ```
 
 ```rust
-// apps/coding-agent/src/format.rs (新签名)
+// apps/ys-agent/src/format.rs (新签名)
 
 pub fn print_banner<W: Write>(out: &mut W, view: &AppView) -> io::Result<()>;
 pub fn print_footer<W: Write>(out: &mut W, view: &AppView) -> io::Result<()>;
@@ -216,7 +216,7 @@ pub fn render_status<W: Write>(out: &mut W, view: &AppView) -> io::Result<()>;
 ```
 
 ```rust
-// apps/coding-agent/src/commands/mod.rs (改造)
+// apps/ys-agent/src/commands/mod.rs (改造)
 
 pub struct CommandContext<'a> {
     pub agent: &'a mut Agent,
@@ -426,7 +426,7 @@ Type /help for commands, 'exit' to quit
 
 ### Code doc comment 模板
 
-在 `apps/coding-agent/src/commands/mod.rs::CommandContext` 字段处加：
+在 `apps/ys-agent/src/commands/mod.rs::CommandContext` 字段处加：
 
 ```rust
 /// Commands modify sources (Config / Agent / StateStore) directly — this is

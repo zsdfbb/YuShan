@@ -35,7 +35,7 @@ accepted（2026-09-23）
 
 - **判据**：`store.has_open_items()`。它**取代** [`design-plans/2026-09-15-follow-up.md`](../design-plans/2026-09-15-follow-up.md) §3.2 的 git HEAD 对比作为**todo 的推进判据** —— 后者是为「commit 后同步文档」设的，与 todo 无关。
 
-  ⚠️ **与已上线的一期是并存，不是替换**：一期的 HEAD 判据已实现并生效（`apps/coding-agent/src/post_turn.rs:66` 的 `should_follow_up`，`app_loop.rs:801` 调用，受 `follow_up_on_commit` 开关控制）。本 ADR 的 `has_open_items()` 是**同一循环里的第二个判据**，两者各管一种触发源：
+  ⚠️ **与已上线的一期是并存，不是替换**：一期的 HEAD 判据已实现并生效（`apps/ys-agent/src/post_turn.rs:66` 的 `should_follow_up`，`app_loop.rs:801` 调用，受 `follow_up_on_commit` 开关控制）。本 ADR 的 `has_open_items()` 是**同一循环里的第二个判据**，两者各管一种触发源：
 
   | 判据 | 触发源 | 开关 |
   |---|---|---|
@@ -84,7 +84,7 @@ accepted（2026-09-23）
 
 ## Considered Options
 
-- **候选甲（最小复杂度）**：全部落 `apps/coding-agent`，`Arc<Mutex<TodoStore>>` 由工具直接持有，零核心改动。**部分采纳** —— 注入判据（状态变 ∨ 标记丢失）与 `Arc` 持有被采纳；**拒其护栏不足**（只有计数上限，无停滞护栏、无防逃逸）。
+- **候选甲（最小复杂度）**：全部落 `apps/ys-agent`，`Arc<Mutex<TodoStore>>` 由工具直接持有，零核心改动。**部分采纳** —— 注入判据（状态变 ∨ 标记丢失）与 `Arc` 持有被采纳；**拒其护栏不足**（只有计数上限，无停滞护栏、无防逃逸）。
 - **候选乙（可扩展优先）**：`ys-tool::TodoStore` **窄 trait** + 三跳注入（`ToolContext → RuntimeContext → AgentPorts`）+ **`basic.rs` 1 行** + `FollowUpRule` trait 列表。**部分采纳** —— **停滞护栏**被采纳；**拒其抽象与落点**：0022 用窄 trait 注入的**唯一理由**是「工具不能快照 `Model`（`/model` 之后静默用旧模型）」，**todo 没有这个面**（真值是一份文件，`/new` 由接线器**就地改指向**，不存在过期快照）；且把 app 生命周期绑定的 store 做成核心 trait 今天**没有第二个实现者**。另：它选的 `Steer` 补注入实测会 emit `UserMessage`（`basic.rs:222`），使 todo 块显示成用户消息。
 - **候选丙（缓存/成本优先）**：新 adapter crate + `~/.yushan/todos/` 新目录 + **每回合无条件重放** + `StopCause` 六态枚举 + 防逃逸。**部分采纳** —— **adapter crate 落点**、**防逃逸**、**`StopCause` 显式枚举**被采纳；**拒其注入频率**：「每回合无条件重放」在状态未变时是**纯浪费**（`prompt-delivery/notes.md:37` 的结论：内容不变却注入 = 纯浪费），且它自陈的「轮级新鲜度缺失」用一个更贵的默认去补，方向相反。另：新目录 + 新环境变量相对「会话同级」无收益、多一处需处理「会话删了 todo 怎么办」。
 - **让计划免疫压缩**（给 session 加保留标记）：需要新的核心契约 + 改 `compact.rs` 的切分算法。0021 已判过同一件事。**否决** —— 真值搬到压缩够不着的地方，是同一个问题的零成本解。
@@ -94,7 +94,7 @@ accepted（2026-09-23）
 
 ## Consequences
 
-- **`apps/coding-agent` 的 `wiring` / `app_loop` 各增一份生命周期责任**：`Wiring` 持 `Arc<TodoStore>` 并在 `/new` 时 retarget（同一 `Arc`，身份不变）；`app_loop` 多一层 `while` 循环与一次回合边界注入。
+- **`apps/ys-agent` 的 `wiring` / `app_loop` 各增一份生命周期责任**：`Wiring` 持 `Arc<TodoStore>` 并在 `/new` 时 retarget（同一 `Arc`，身份不变）；`app_loop` 多一层 `while` 循环与一次回合边界注入。
 - **`build_tools(workspace, web)` 签名多一个 `Arc<TodoStore>` 参数**（app 内部函数）。
 - **`EXPECTED_ORDER` 不变（11 项，全是基础表）**，`todo` 不进它 —— 它描述的是**子表**。父表的顺序由 `assembly.rs` 的追加段决定，已由 `fp_parent` 钉住。
 - **`prompt.rs` 的 `tool_snippet` / `tool_guidelines` 各加一支**（门控），且有既有测试 `every_real_toolset_tool_has_non_fallback_snippet` 强制这一点。

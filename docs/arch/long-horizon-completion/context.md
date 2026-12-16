@@ -113,7 +113,7 @@
 
 ### 2.4 外部依赖
 
-无新增。全部能力已在 `ys-loop` / `ys-component` / `apps/coding-agent` 内。
+无新增。全部能力已在 `ys-loop` / `ys-component` / `apps/ys-agent` 内。
 
 ---
 

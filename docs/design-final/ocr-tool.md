@@ -20,10 +20,10 @@ adapters/tools-basic/src/ocr/tsv.rs       542 行  纯函数：parse_tsv / filte
 adapters/tools-basic/src/ocr/engine.rs    514 行  Kind / OcrEngine / Spill（探测 + argv + 落盘）
 adapters/tools-basic/src/ocr/vision.swift 239 行  macOS Vision 后端，include_str! 内嵌
 adapters/tools-basic/src/lib.rs                    pub mod ocr; + pub use ocr::OcrTool;
-apps/coding-agent/src/toolset.rs                  注册进 base_tools + EXPECTED_ORDER + 4 处 len()
-apps/coding-agent/src/assembly.rs                 explore 准入（补集推导 + 注释约定）
-apps/coding-agent/src/prompt.rs                   tool_snippet 的 "ocr" arm
-apps/coding-agent/src/debug_log.rs                is_command_tool / command_fingerprint / summarize_ocr
+apps/ys-agent/src/toolset.rs                  注册进 base_tools + EXPECTED_ORDER + 4 处 len()
+apps/ys-agent/src/assembly.rs                 explore 准入（补集推导 + 注释约定）
+apps/ys-agent/src/prompt.rs                   tool_snippet 的 "ocr" arm
+apps/ys-agent/src/debug_log.rs                is_command_tool / command_fingerprint / summarize_ocr
 docs/design.md                                    §10 默认工具表与 §12 元数契约
 ```
 
@@ -278,7 +278,7 @@ debug 日志的 `command_fp` 对 `ocr` 取
 > 9 / 13 / 17；实现与真机阶段在这三组分别增了 `conf` 四形态 + 真机 12 行 fixture + 行锤点四例（tsv）、
 > `stdout` 位置回归（engine）、以及引擎零输出三例（流水线）。
 
-### `ys-coding-agent` 侧
+### `ys-agent` 侧
 
 - `toolset::tests` 的 4 处 `assert_eq!(tools.len(), 10)` / `specs.len(), 10`：
   工具表构造、装配不受影响、装配顺序、基础表指纹。
@@ -292,7 +292,7 @@ debug 日志的 `command_fp` 对 `ocr` 取
   键的命令类工具；三个分量任一变化换指纹；两个 `\0` 的拼接歧义；`word_boxes` 进指纹。
 - `summarize_tool_args` 对 `ocr` 的投影（`summarize_ocr`）。
 
-`ys-coding-agent` 全量 **556 条**（含上述）。
+`ys-agent` 全量 **556 条**（含上述）。
 
 ### 变异测试（design §8 的 6 条）
 

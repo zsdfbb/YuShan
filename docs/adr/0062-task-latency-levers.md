@@ -29,7 +29,7 @@ proposed（2026-10-29）；A3 / A4 于 2026-10-30 按实测返工（见「实测
 
 ### 1. 度量先行（A1），其余每项都以它验收
 
-`RoundClock`（`apps/coding-agent/src/round_clock.rs`）已接收全部事件，扩展 `TurnTotals`
+`RoundClock`（`apps/ys-agent/src/round_clock.rs`）已接收全部事件，扩展 `TurnTotals`
 并输出定形一行；`-p` 写 stderr、TUI 走 `Outbound::Output`、debug 落 `run_reading`、
 `e2e_bench` 落 JSON。**没有这一项，后续任何改动都无法判断好坏。**
 
@@ -58,7 +58,7 @@ proposed（2026-10-29）；A3 / A4 于 2026-10-30 按实测返工（见「实测
 每次 25–45 s，净收益为负。200k 是「至少 200k」这一约束下的默认；300k 是观察到重读后的备选。
 
 > **后续变更（默认值 200k → 500k）**：上段结论保留作为当时的判断依据。默认 cap 已改为
-> `500_000`（`apps/coding-agent/src/config.rs`），目标是长会话少触发几次压缩；
+> `500_000`（`apps/ys-agent/src/config.rs`），目标是长会话少触发几次压缩；
 > 压缩比例未变（`trigger_ratio = 0.85`），故触发点随窗口一起上移到 425k。
 > 若 TTFT 在 300k–500k 段的跳升被证实不可接受，把 `context_cap_tokens` 调回去即可
 > （用户配置项已存在，无需改代码）。
@@ -134,7 +134,7 @@ proposed（2026-10-29）；A3 / A4 于 2026-10-30 按实测返工（见「实测
 
 **语境已变**：
 
-- `max_rounds` 今天默认 `u32::MAX`（`apps/coding-agent/src/config.rs:415-421` 的
+- `max_rounds` 今天默认 `u32::MAX`（`apps/ys-agent/src/config.rs:415-421` 的
   `max_rounds()` 访问器；`RawUserConfig` 缺省回落 `u32::MAX`）⇒ 轮数硬上限事实上不设；
 - ADR-0041 已删掉完工复核回合 ⇒ 回合末不再有「再检查一遍」的收敛点；
 - 于是回合内唯一兜底只剩 48h wall-clock，且它对「小输出空转」很粗（可空转数小时才到点）

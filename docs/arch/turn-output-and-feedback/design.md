@@ -65,7 +65,7 @@
 | `ys-loop` | 判「本轮有没有可见产出」并选停止原因 | 复用已有 `content` 扫描 + `trim()` | **复用** |
 | `ys-tool` | 软阈值常量 + notice 文案形态 | `SOFT_RESULT_BYTES` + `size_notice(...)` | **新增常量/小助手**（grep、read 两个真实消费者） |
 | `tools-basic` | 单条结果**收窄**与提示 | `GREP_MAX_RESULT_BYTES`、`grep::build_result`、`read` 软阈值 | 改动 |
-| `apps/coding-agent` + `ys-tui-coding` | 提示词纪律 + 可见性 + 退出码 | `tool_guidelines`、`stop_symbol`、`RunFinished` 臂、`single_turn_exit_code` | 改动 |
+| `apps/ys-agent` + `ys-tui-coding` | 提示词纪律 + 可见性 + 退出码 | `tool_guidelines`、`stop_symbol`、`RunFinished` 臂、`single_turn_exit_code` | 改动 |
 
 ### 关键数据流
 
@@ -79,7 +79,7 @@ basic.rs:448  if tool_calls.is_empty()
         └─ 空（含空白）     ──► RunFinished{ NoOutput }  + final_message = None        ← 本次改动
                                     │
    ys-tui-coding/app.rs  RunFinished 臂：NoOutput ⇒ Summary(NoOutput) + 一行 System（可见）
-   apps/coding-agent/main.rs  single_turn_exit_code：NoOutput ⇒ 1 + stderr 一行        ← 不可静默装作成功
+   apps/ys-agent/main.rs  single_turn_exit_code：NoOutput ⇒ 1 + stderr 一行        ← 不可静默装作成功
 ```
 
 **A · 工具结果收窄**
@@ -106,7 +106,7 @@ pub fn size_notice(bytes: usize, matches: Option<usize>) -> String;  // 统一�
 pub const GREP_MAX_RESULT_BYTES: usize = 16 * 1024;          // ★ 专用预算（收紧，真收窄）
 const MAX_CONTEXT: usize = 5;                                // context 上限
 
-// ⑤ apps/coding-agent/src/main.rs —— single_turn_exit_code 增加 NoOutput 臂（⇒ 1）
+// ⑤ apps/ys-agent/src/main.rs —— single_turn_exit_code 增加 NoOutput 臂（⇒ 1）
 ```
 
 ### 落点清单
@@ -118,13 +118,13 @@ const MAX_CONTEXT: usize = 5;                                // context 上限
 | A2 | `crates/ys-tool/src/notice.rs` | 加 `size_notice`（形态统一） |
 | A3 | `adapters/tools-basic/src/grep.rs` | `context` 钳到 `MAX_CONTEXT` |
 | A4 | `adapters/tools-basic/src/read.rs` | 软阈值 notice（`offset/limit` 提示已有，**不设**专用预算） |
-| A5 | `apps/coding-agent/src/prompt.rs:154` | `tool_guidelines` 加「先窄后宽」一条 |
+| A5 | `apps/ys-agent/src/prompt.rs:154` | `tool_guidelines` 加「先窄后宽」一条 |
 | B1 | `crates/ys-core/src/stop.rs` | 加 `NoOutput` 变体 + 文档注释 |
 | B2 | `crates/ys-core/src/lib.rs:92-95,107` | 变体列表补一项 + 照 `Truncated` 加 roundtrip 测试 |
 | B3 | `crates/ys-loop/src/basic.rs:448-469` | `text.trim().is_empty()` ⇒ `stop_reason = NoOutput` |
 | B4 | `crates/ys-tui-coding/src/draw.rs:605-613` | `stop_symbol` 加 `NoOutput` 分支 + 表测补一行 |
 | B5 | `crates/ys-tui-coding/src/app.rs:263-274` | `RunFinished` 臂：`NoOutput` ⇒ 推一行可见 `System` 提示 |
-| B6 | `apps/coding-agent/src/main.rs:1166-1176` | `single_turn_exit_code`：`NoOutput ⇒ 1`；stderr 一行；更新 doc 注释（原因集合补 `NoOutput`） |
+| B6 | `apps/ys-agent/src/main.rs:1166-1176` | `single_turn_exit_code`：`NoOutput ⇒ 1`；stderr 一行；更新 doc 注释（原因集合补 `NoOutput`） |
 | 文档 | `docs/CONTEXT.md`、`docs/design.md` §5/§12 | 终止原因定义 + 测试矩阵 |
 
 ### 边界：与 `llm-api-unavailable`（谁负责什么）

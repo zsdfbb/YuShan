@@ -36,9 +36,9 @@ crates/ys-tool/src/context.rs        ToolContext.summarizer: Option<&dyn Summari
 crates/ys-loop/src/summarize.rs      SUMMARIZE_SYSTEM 固定提示词 + ModelSummarizer + NoopModelEventSink
 crates/ys-loop/src/basic.rs          ★**唯一生产接线点**：就地构造 ModelSummarizer + .with_summarizer(...)
 adapters/tools-basic/src/{lib,grep,find,ls}.rs   三处改一行：委托 `ys_tool::append_notices`（输出逐字节不变）
-apps/coding-agent/src/toolset.rs     build_tools(workspace, web)；EXPECTED_ORDER 追加 websearch/webfetch
-apps/coding-agent/src/main.rs        WebConfig::from_env() + sweep_fetched(&web, FETCHED_MAX_AGE) 显式调；修 sessions_dir
-Cargo.toml（workspace）/ apps/coding-agent/Cargo.toml
+apps/ys-agent/src/toolset.rs     build_tools(workspace, web)；EXPECTED_ORDER 追加 websearch/webfetch
+apps/ys-agent/src/main.rs        WebConfig::from_env() + sweep_fetched(&web, FETCHED_MAX_AGE) 显式调；修 sessions_dir
+Cargo.toml（workspace）/ apps/ys-agent/Cargo.toml
 ```
 
 `tests/` 布局：`common/mod.rs`（假服务器：脚本化应答 + delay + 超时护栏）、`fixtures/*.json`（**17 个**五家后端冻结响应，
@@ -66,7 +66,7 @@ DeepSeek 的三份 fixture：`deepseek_ok.json`（正常 `results`）、`deepsee
 | `MIN_SLICE` | 8s | `search.rs`（单后端硬下界；`remaining < MIN_SLICE` 就**不试这一家**） |
 | `SNIPPET_MAX_CHARS` | 300 | `search.rs`（按**字符**截，不切碎 UTF-8） |
 | `MAX_LIMIT` / `MIN_LIMIT` | 20 / 1 | `backends.rs`（`limit.clamp`；未给 `limit` 时 `DEFAULT_LIMIT = 10`） |
-| `FETCHED_MAX_AGE` | 7 天 | **`apps/coding-agent/src/main.rs`**（非 tools-web，见「偏离 2」） |
+| `FETCHED_MAX_AGE` | 7 天 | **`apps/ys-agent/src/main.rs`**（非 tools-web，见「偏离 2」） |
 | `RESPONSE_CAP` | 2 MiB | `search.rs`（搜索响应体上限；截断的 JSON 必然解析失败 → 单列理由） |
 
 **链是确定的**：`WebConfig::from_env()` 启动期读 env 一次、**冻结** `backends`；顺序只由 `backends.rs::TABLE` 决定，
@@ -158,7 +158,7 @@ Firecrawl 一家撑起一条用户从没选过的链）。DeepSeek 与 Tavily �
 
 1. **`sweep_fetched` 签名参数化**：设计稿写 `sweep_fetched(web)`，实现是 **`sweep_fetched(web, max_age)`**。
    参数化**仅为可测**（测试能传小 `max_age` 而不真等 7 天）；`main` 恒传 `FETCHED_MAX_AGE`，**行为不变**。
-2. **`FETCHED_MAX_AGE` 未进 tools-web**：定义在 `apps/coding-agent/src/main.rs`（设计稿只把它列在散文常量表里）。
+2. **`FETCHED_MAX_AGE` 未进 tools-web**：定义在 `apps/ys-agent/src/main.rs`（设计稿只把它列在散文常量表里）。
    这是**调用方策略**、与库的保留时长解耦。⚠️ **若将来上提为 pub 常量，`main.rs` 应改为引用**（否则两处真值会漂移）。
 3. **`ChainOutcome::Answered` 带 `reasons: Vec<String>`**：胜出前有失败者时，输出**不止** `[via x]`，还附
    `[fell back after: <逐条理由>]`。**实现比设计 §1.8① 的措辞更强**（原措辞只说「用了非第一顺位就明说 `[via searxng]`」）。
@@ -219,7 +219,7 @@ Firecrawl 一家撑起一条用户从没选过的链）。DeepSeek 与 Tavily �
    （会破坏「工具无事件出口」的结构不变式）。
 7. **注入面上升是净负面**：摘要把**不可信内容改写成同级模型口吻的段落**。全部防御 = 标题行来源标注 +
    系统提示词一条规则 —— **安慰剂级，不得被宣传为防护**。
-8. **`temperature` 在 coding-agent 装配下被静默覆盖**：`model-openai-compatible` 是
+8. **`temperature` 在 ys-agent 装配下被静默覆盖**：`model-openai-compatible` 是
    `config.X.or(request.X)`，app 侧写死 config 级 `temperature = Some(0.7)` ⇒ 线上实际发出 0.7。
    `max_tokens` **不再**被覆盖 —— app 的 config 级 `max_tokens` 已改为 `None`（ADR-0036），
    故我们请求的 1024 **就是**线上生效值。
@@ -276,7 +276,7 @@ Firecrawl 一家撑起一条用户从没选过的链）。DeepSeek 与 Tavily �
   `max_tokens` ⇒ 即为线上生效值）、空响应 ⇒ `Err`。
 - `crates/ys-loop/src/lib.rs`：**接线探针**（`ProbeTool` 读 `ctx.summarizer.is_some()`）——
   这是**唯一**能抓住「**删掉生产接线**」的用例。
-- `apps/coding-agent/src/toolset.rs` / `prompt.rs` / `main.rs`：9 工具顺序、两条 hint 合并、`sessions_dir` 回归、
+- `apps/ys-agent/src/toolset.rs` / `prompt.rs` / `main.rs`：9 工具顺序、两条 hint 合并、`sessions_dir` 回归、
   `sweep_fetched` 只清 `Primary` 且保留新文件、prompt snippet 逐字断言。
 - `tests/harvest.rs`：**5 条 `#[ignore]`**（真实端点人工采集，写盘前断言 key 不出现在响应里；含 DeepSeek）。
 - **全局**：`cargo test --workspace` **659 passed / 0 failed**（上切片基线 636 → 摘要切片 **+23**，

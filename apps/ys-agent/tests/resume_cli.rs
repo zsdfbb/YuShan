@@ -85,7 +85,7 @@ fn isolate(cmd: &mut Command, roots: &Roots) {
 
 /// 跑一次被测二进制（**套 timeout**；挂起 → panic，而非测试挂死）。
 fn run_guarded_with_env(argv: &[&str], roots: &Roots, envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     isolate(&mut cmd, roots);
     cmd.args(argv);
     for (key, value) in envs {
@@ -97,9 +97,9 @@ fn run_guarded_with_env(argv: &[&str], roots: &Roots, envs: &[(&str, &str)]) -> 
         let _ = tx.send(cmd.output());
     });
     match rx.recv_timeout(CHILD_TIMEOUT) {
-        Ok(out) => out.expect("spawn ys-coding-agent"),
+        Ok(out) => out.expect("spawn ys-agent"),
         Err(_) => panic!(
-            "ys-coding-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
+            "ys-agent {argv:?} 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起\
              （必须表现为失败，而非测试挂死）"
         ),
     }

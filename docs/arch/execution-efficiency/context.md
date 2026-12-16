@@ -47,7 +47,7 @@ ys-core ──► ys-tool（Tool trait / ToolSpec / ToolContext / truncate / not
                       ▲
 crates/ys-loop（BasicLoop：轮次编排 / 并行准入 / 回合级预算）
                       ▲
-apps/coding-agent（toolset 装配 / prompt 派生 / app_loop 回合边界 / debug 日志）
+apps/ys-agent（toolset 装配 / prompt 派生 / app_loop 回合边界 / debug 日志）
 ```
 
 ### 核心抽象（与本需求相关的五个闸门）
@@ -73,11 +73,11 @@ pub subagent: Option<&'a dyn SubagentRunner>,
 | **轮次时序** | 模型 → 工具**全部完成** → 回喂 | `crates/ys-loop/src/basic.rs:599`（Step 9） | 严格交替，**没有「工具未完成」这个状态** |
 | **并行准入** | `pending.len() > 1 && 每个工具 is_concurrency_safe()` | `crates/ys-loop/src/basic.rs:633`；上限 `DEFAULT_MAX_PARALLEL_TOOLS = 4`（`crates/ys-component/src/limits.rs:8`） | 默认 false ⇒ 全部串行 |
 | **单条输出** | `MAX_LINES = 2000` / `MAX_BYTES = 50KB` | `crates/ys-tool/src/truncate.rs:22,24`；`tail()` 保尾丢头（`:131`） | 工具结果上限 |
-| **回合级输出** | `context_window / 4` | `apps/coding-agent/src/main.rs:1034` | 一回合内多条结果之和超预算 ⇒ 更早的结果被削 |
+| **回合级输出** | `context_window / 4` | `apps/ys-agent/src/main.rs:1034` | 一回合内多条结果之和超预算 ⇒ 更早的结果被削 |
 | **上下文窗口** | 默认 `128_000`；`trigger_ratio 0.85` / `keep_ratio 0.10` | `crates/ys-component/src/limits.rs:65`；`crates/ys-component/src/compact.rs:70-71` | 压缩触发点 = 窗口 × 0.85 |
 
-**工具表的生命周期是进程级**：`AgentFactory` 在 `apps/coding-agent/src/main.rs:2618` 构建一次，
-`toolset::build_tools` 在 `apps/coding-agent/src/assembly.rs:100` 调用一次；`/new` 只换 session，
+**工具表的生命周期是进程级**：`AgentFactory` 在 `apps/ys-agent/src/main.rs:2618` 构建一次，
+`toolset::build_tools` 在 `apps/ys-agent/src/assembly.rs:100` 调用一次；`/new` 只换 session，
 **不重建工具表** ⇒ 任何放进工具实例的跨轮状态都会**跨会话存活**。
 
 ### 关键数据流
@@ -186,9 +186,9 @@ pub subagent: Option<&'a dyn SubagentRunner>,
 ### G3 · 上下文窗口少报一半
 
 - YuShan 侧 `RunLimits::default().context_window = 128_000`（`crates/ys-component/src/limits.rs:65`）。
-- 解析链（`apps/coding-agent/src/config.rs:235` `context_window_for`）三级：
+- 解析链（`apps/ys-agent/src/config.rs:235` `context_window_for`）三级：
   ① 用户配置 `context_window`（JSON 键；内部字段名 `windows`）→ ② 网关 `/v1/models` 目录自报 → ③ 内建表
-  `KNOWN_MODEL_WINDOWS`（`apps/coding-agent/src/provider.rs:488`）。
+  `KNOWN_MODEL_WINDOWS`（`apps/ys-agent/src/provider.rs:488`）。
 - ②级实测**对 `minimax-m3.1-flash-free` 不报窗口**（`/v1/models` 返回的 `context_length` 为 `None`）。
 - ③级内建表**只精确收录** `MiniMax-M3` / `MiniMax-M2.7`，匹配不到本模型 ⇒ **落到 128000**。
 - 对照组运行时用 **258400**。
@@ -199,7 +199,7 @@ pub subagent: Option<&'a dyn SubagentRunner>,
 但它是**长会话的真实风险**，且属于**静默**行为（用户只看到「上下文被压缩了」）。
 
 > ✅ **用户级覆盖已存在**：`~/.yushan/config.json` 的 `context_window` 字段是 ①级，
-> 改配置即可覆盖（`apps/coding-agent/src/config.rs:236`）。
+> 改配置即可覆盖（`apps/ys-agent/src/config.rs:236`）。
 > ⇒ **本条是「立即可用但没人知道」的配置问题**，不是必须改代码的问题。
 > 真正的代码问题是 ③级表为什么是精确匹配 —— 但那是另一个话题。
 
@@ -209,12 +209,12 @@ pub subagent: Option<&'a dyn SubagentRunner>,
 |---|---|---|
 | **轮次严格交替** | Step 9 同步执行完才回喂（`crates/ys-loop/src/basic.rs:599`） | 「后台执行」要求引入「工具未完成」这个**新的状态** |
 | **工具无状态** | `Tool::call(&self, ...)`；`ToolContext` 全是只读借用（`crates/ys-tool/src/context.rs:8`） | 跨轮句柄表需要**新的存放点** |
-| **工具表进程级** | `/new` 不重建（`apps/coding-agent/src/main.rs:2618`） | 放进工具实例的状态**跨会话存活** ⇒ 需要显式的清理边界 |
+| **工具表进程级** | `/new` 不重建（`apps/ys-agent/src/main.rs:2618`） | 放进工具实例的状态**跨会话存活** ⇒ 需要显式的清理边界 |
 | **并行准入默认 false** | `crates/ys-loop/src/basic.rs:594` | 后台化的 bash 若能被并发启动，会**绕过**「同批串行」保证 |
 | **子进程随 future drop 而杀** | `kill_on_drop(true)`（`adapters/tools-basic/src/bash.rs:240`） | 后台化后**不能**沿用这条：进程必须活过工具调用 |
 | **中止语义** | `Boundary::Abort` + `BoundarySource`（ADR-0013） | 后台进程在 abort 后必须被杀；但 abort 发生在**工具调用之间**，工具早已返回 |
 | **已有杀整组能力** | `process_group(0)` + `kill_process_group`（`adapters/tools-basic/src/bash.rs:247,167`） | 可复用，不必新写 |
-| **回合级输出闸门** | `context_window / 4`（`apps/coding-agent/src/main.rs:1034`） | 后台命令的输出回喂时会被降级 |
+| **回合级输出闸门** | `context_window / 4`（`apps/ys-agent/src/main.rs:1034`） | 后台命令的输出回喂时会被降级 |
 | **单条输出上限** | 2000 行 / 50KB，保尾丢头（`crates/ys-tool/src/truncate.rs:22,24,131`） | 后台命令的输出同样受限；**保尾丢头**对「测试失败在开头」不友好 |
 
 ---
@@ -255,7 +255,7 @@ pub subagent: Option<&'a dyn SubagentRunner>,
 
 - **P0 · 零契约改动**（当天可落地）
   1. **窗口声明修正**：把 `minimax-m3.1-flash-free` 的窗口从 128000 提到实测可用值，
-     走**已有**的用户级覆盖（`~/.yushan/config.json` 的 **JSON 键是 `context_window`**，内部字段名才叫 `windows` —— `apps/coding-agent/src/config.rs:31`）；并把「窗口值从哪来」写进 `/model` 或 `docs/`。
+     走**已有**的用户级覆盖（`~/.yushan/config.json` 的 **JSON 键是 `context_window`**，内部字段名才叫 `windows` —— `apps/ys-agent/src/config.rs:31`）；并把「窗口值从哪来」写进 `/model` 或 `docs/`。
   2. **「长命令一次取全量」提示准则**：在 guideline / prompt 层点明「要统计口径就一次跑完并带聚合过滤器，
      不要先 `tail` 再补跑」⇒ 直接治 G1 的**重复执行**那一半。
   3. **度量补齐**：在 debug 日志里加三个可判定指标（设计已细化为四个，见 [`design.md`](./design.md) §6.1）—— **重复命令识别**（同一条命令串在一回合内出现 >1 次）、
@@ -356,7 +356,7 @@ pub subagent: Option<&'a dyn SubagentRunner>,
    ③ 「启动后台进程」**不算**并发安全 —— 并行准入判定不能被绕过。
 4. **P2 用 `prototype` 或现有 `e2e_bench` 脚手架做 A/B**：目标是把 G2 的三个候选归因
    （协议面 / 提示词面 / 服务端排队）**分开**，而不是直接得出「换协议更快」的结论。
-   `apps/coding-agent/tests/e2e_bench.rs` 已有固定提示集与 `YUSHAN_BENCH_*` 开关可复用。
+   `apps/ys-agent/tests/e2e_bench.rs` 已有固定提示集与 `YUSHAN_BENCH_*` 开关可复用。
 5. **本文的对照组数据建议单独落 `research.md`**（按本仓文档约定：跨产品对照放 research，
    `context.md` 只留结论与指针），并在其中标注那两份日志的**采集口径与时间**。
 6. 与 `docs/TODO.md` 的关系：P0 的第 3 项（度量补齐）可考虑作为一条新的待办登记；

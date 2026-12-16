@@ -1,7 +1,7 @@
 # git worktree 支持 — 架构上下文
 
 > 本轮范围经用户三轮裁定收敛（见「需求范围」）。**一句话**：给 coding-agent 一套
-> `ys-coding-agent worktree {create,attach,list,remove}` CLI，把「一个需求」安置在自己的
+> `ys-agent worktree {create,attach,list,remove}` CLI，把「一个需求」安置在自己的
 > git worktree 里；`attach` = **启动即绑定**（无中途切换）。需求内多 agent 的写冲突靠
 > **skill 协商**，运行时不做机制兜底；**只隔离不回流**；非 git / git 不可用 ⇒ **显式报错并指出退路**。
 >
@@ -22,16 +22,16 @@
 ### 模块边界
 
 - **workspace 是进程级、启动期冻结的量**。`Config::from_env` 取 `std::env::current_dir()`
-  （`apps/coding-agent/src/config.rs:176`），`main` 里
+  （`apps/ys-agent/src/config.rs:176`），`main` 里
   `let cwd = config.cwd.clone(); let workspace = cwd.clone();`（`main.rs:1341-1342`），此后**再不改动**。
-- **工具装配的唯一接缝**是 `toolset::build_tools(workspace, web)`（`apps/coding-agent/src/toolset.rs:88`），
+- **工具装配的唯一接缝**是 `toolset::build_tools(workspace, web)`（`apps/ys-agent/src/toolset.rs:88`），
   把 `workspace` 的 clone 交给每个工具。
 - **子 agent 复用父的 workspace**：`AppSubagentRunner::run` 里
   `build_tools(&self.workspace, …)` + `working_dir(self.workspace, self.workspace)`
   （`subagent.rs:349-353`），`self.workspace` 来自装配期 `SubagentSetup::new(…, workspace.clone(), …)`
   （`main.rs:1362`）。
 - **CLI 参数解析是手写的** `parse_args`（`main.rs:161-222`），match **首 token**；
-  ⚠️ 今天的 `_ =>` 兜底会**静默忽略**非 flag 首 token（`ys-coding-agent worktree` 现在会直接进交互模式）。
+  ⚠️ 今天的 `_ =>` 兜底会**静默忽略**非 flag 首 token（`ys-agent worktree` 现在会直接进交互模式）。
 - **命令系统**（以代码为准，不是旧 ADR）：`ys-tui-coding/src/commands.rs` 静态表 `COMMANDS` + `parse()`
   → `Action::{Local, Request, Prompt, …}`，**纯用户输入驱动**；有副作用的命令走 `Request` → app 线程。
   ⚠️ `docs/arch/commands/adr-command-architecture.md` 写「选 Command trait + Registry」是**过期稿**
@@ -60,8 +60,8 @@
 ### 关键数据流（目标形态）
 
 ```
-ys-coding-agent worktree create <name>   ── git worktree add ──► $HOME/.yushan/worktrees/<仓库的 HOME 相对路径，逐分量作目录>/<name>
-ys-coding-agent worktree attach <name>   ── main: config.cwd = worktree::attach_target(...)
+ys-agent worktree create <name>   ── git worktree add ──► $HOME/.yushan/worktrees/<仓库的 HOME 相对路径，逐分量作目录>/<name>
+ys-agent worktree attach <name>   ── main: config.cwd = worktree::attach_target(...)
                                             └─► 四路扇出（build_tools / working_dir /
                                                 build_system_prompt / SubagentSetup）**原样不动**
 ```
@@ -108,7 +108,7 @@ ys-coding-agent worktree attach <name>   ── main: config.cwd = worktree::att
 ### 范围内
 
 - **一个需求 ⇒ 一个 git worktree**。
-- **CLI 子命令组**：`ys-coding-agent worktree {create, attach, list, remove}`。
+- **CLI 子命令组**：`ys-agent worktree {create, attach, list, remove}`。
   - `create` / `list` / `remove` = `git worktree {add, list, remove}` 的薄包装（`remove` 天然留分支、脏则拒删）；
   - **`attach` = 启动（或 resume）一个会话，工作区绑定到该树** —— 唯一的 ys 特有动词（git 无对应物）。
 - **`create` 可不给名字**（用户追加）：无参 ⇒ 自动命名（复用 `new_session_id` 形态）；`attach` 无参 ⇒ 列表选取。

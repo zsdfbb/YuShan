@@ -26,7 +26,7 @@
 | 取数 | `python3 -c` / heredoc 调 `akshare`，无封装 |
 | 计算 | 同左；**无强制验算环节** |
 | 落盘 | 无约定。文档直接由模型生成 Markdown |
-| 待办台账 | `todo` 工具（`apps/coding-agent/src/toolset.rs:858`）管**当前任务**，不管报告内的 `[ ]` |
+| 待办台账 | `todo` 工具（`apps/ys-agent/src/toolset.rs:858`）管**当前任务**，不管报告内的 `[ ]` |
 | 文档内 `[x]/[ ]` | 与正文、数据表**三方无对账机制** |
 
 ### 关键数据流（目标形态 vs 现状）

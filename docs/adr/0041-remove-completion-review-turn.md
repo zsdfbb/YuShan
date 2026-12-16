@@ -30,7 +30,7 @@ ADR-0027 决策 2 是为「长程任务撞预算后烂尾」加的兜底：模�
 
 移除完工复核，连同它的缝：
 
-- 删 `apps/coding-agent/src/follow_up.rs`（`should_review` / `TurnKind` / `REVIEW_PROMPT` /
+- 删 `apps/ys-agent/src/follow_up.rs`（`should_review` / `TurnKind` / `REVIEW_PROMPT` /
   `REVIEW_MIN_ROUNDS` 及其 4 个用例）。
 - `app_loop` 的 `Request::Prompt` 臂由 `pending.take()` 循环收成**单回合**
   （`run_turn_once` 一次，随后写穿 meta）。

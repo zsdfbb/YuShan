@@ -456,7 +456,7 @@ fn run_bin_with_debug_env(
         }
     }
 
-    let mut child = cmd.spawn().expect("spawn ys-coding-agent");
+    let mut child = cmd.spawn().expect("spawn ys-agent");
     // 必须边跑边读管道：输出（压缩用例的 80 KB 用户消息）超过管道缓冲时子进程会阻塞在 write 上。
     let mut child_stdout = child.stdout.take().expect("stdout piped");
     let mut child_stderr = child.stderr.take().expect("stderr piped");
@@ -507,7 +507,7 @@ fn run_bin_with_debug_env(
 }
 
 fn current_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_ys-coding-agent"))
+    PathBuf::from(env!("CARGO_BIN_EXE_ys-agent"))
 }
 
 // 解析辅助
@@ -838,7 +838,7 @@ fn t2_json_is_additive_and_filtered_output_matches_baseline_golden() {
     let golden = std::fs::read(&golden_path).unwrap_or_else(|e| {
         panic!(
             "缺少基线 golden（{e}）：用 7987b4b 构建的二进制运行\n\
-             YUSHAN_BASELINE_BIN=... cargo test -p ys-coding-agent --test debug_log -- \
+             YUSHAN_BASELINE_BIN=... cargo test -p ys-agent --test debug_log -- \
              --ignored write_baseline_golden"
         )
     });

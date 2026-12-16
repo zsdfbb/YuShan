@@ -9,7 +9,7 @@
 
 ## 概述
 
-给 `ys-coding-agent` 加**一个显式开关的、结构化的执行日志**：不开时一个字节不多写，
+给 `ys-agent` 加**一个显式开关的、结构化的执行日志**：不开时一个字节不多写，
 开时每一轮、每一次工具调用、每一次模型交互、每一次内部状态变化都留下**带时间戳、可机器聚合**的记录。
 
 它要回答的是两类问题：
@@ -35,7 +35,7 @@
 
 | 面 | 内容 | 去处 | 是否开关 |
 |---|---|---|---|
-| **日志文件** `apps/coding-agent/src/logging.rs` | 35 个调用点：config/auth 解析失败、model refresh、回合失败、**逐轮 `round=` / 回合 `turn=` / 逐调用 `tools round=`** | `$YUSHAN_LOG_DIR/yushan.log`（默认 `~/.yushan/logs/`） | ❌ 恒开 |
+| **日志文件** `apps/ys-agent/src/logging.rs` | 35 个调用点：config/auth 解析失败、model refresh、回合失败、**逐轮 `round=` / 回合 `turn=` / 逐调用 `tools round=`** | `$YUSHAN_LOG_DIR/yushan.log`（默认 `~/.yushan/logs/`） | ❌ 恒开 |
 | **`--json`** | 逐行 `Envelope`（完整事件流） | stdout | ✅ 模式选择 |
 | **`--stats`** | 信道背压读数（`channel.rs`） | stderr（仅非 TUI） | ✅ |
 | **启动期** | 容量 clamp、`No model configured` | stderr | ❌ |
@@ -44,12 +44,12 @@
 ### 核心抽象（本需求相关的三个）
 
 ```rust
-// apps/coding-agent/src/logging.rs —— 手写极简 logger
+// apps/ys-agent/src/logging.rs —— 手写极简 logger
 pub fn log(msg: &str);                       // 追加到默认路径，best-effort
 pub fn log_to(path: &Path, msg: &str);       // 指定路径
 pub const LOG_DIR_ENV: &str = "YUSHAN_LOG_DIR";   // 目录覆盖
 
-// apps/coding-agent/src/round_clock.rs —— 逐轮/逐调用计时（本轮新增逐调用）
+// apps/ys-agent/src/round_clock.rs —— 逐轮/逐调用计时（本轮新增逐调用）
 struct RoundClock {
     // 三段：ttft（排队+prefill）/ gen（首个可观测输出→生成终点）/ tools（首末 ToolResult）
     // 逐调用：in_flight: HashMap<ToolCallId, (name, Instant)> → calls: Vec<(name, ms)>

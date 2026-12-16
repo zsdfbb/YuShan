@@ -170,7 +170,7 @@ accepted（2026-10-08；同类软件调研增补 2026-10-09）
 
 实际落点（符号 → 文件）：
 
-- **构造面**：`adapters/model-openai-compatible/src/lib.rs` 的 `RetryConfig` / `TimeoutConfig` + builder `with_retry` / `with_timeouts` / `with_logger`（`with_timeouts` 只在 client 自建时按新值重建，`with_client` 注入的 client 连接策略归调用方）。生产路径在 `apps/coding-agent/src/main.rs` 的 model factory 里显式 `with_retry` / `with_timeouts` / `with_logger(Arc::new(|msg| crate::logging::log(msg)))`；取数口为 `Config::model_retry()` / `Config::model_timeout()`（`config.rs`）。
+- **构造面**：`adapters/model-openai-compatible/src/lib.rs` 的 `RetryConfig` / `TimeoutConfig` + builder `with_retry` / `with_timeouts` / `with_logger`（`with_timeouts` 只在 client 自建时按新值重建，`with_client` 注入的 client 连接策略归调用方）。生产路径在 `apps/ys-agent/src/main.rs` 的 model factory 里显式 `with_retry` / `with_timeouts` / `with_logger(Arc::new(|msg| crate::logging::log(msg)))`；取数口为 `Config::model_retry()` / `Config::model_timeout()`（`config.rs`）。
 - **重试循环**：`lib.rs::complete` 的 `for attempt in 0..=max_attempts`（`max_attempts` 是**额外**次数，总尝试 = max_attempts + 1）；单次尝试体为 `attempt`。
 - **可重试判定**：`AttemptError::{Retryable, Fatal}`、额度名单常量 `QUOTA_MARKERS`、三级判定 `classify_error_response`（`x-should-retry` 头 → 额度否决 → 状态码）；流侧 `classify_stream_error` + `retryable_transport_error`。
 - **有界退避**：`backoff_delay` / `backoff_delay_with_fraction`（指数 + 抖动，先抖后夹到 `max_delay_ms`）；`parse_retry_after` 尊重 `Retry-After`，超 `max_delay_ms` 硬上限即放弃。

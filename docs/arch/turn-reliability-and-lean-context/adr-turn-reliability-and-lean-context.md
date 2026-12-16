@@ -45,7 +45,7 @@
 
 ### 2. 自动追问扩到「空产出」与「被截断」，结构不变
 
-- `apps/coding-agent/src/follow_up.rs` 的 `follow_up_for` 加两个门：`StopReason::NoOutput` ⇒ 追补文案、
+- `apps/ys-agent/src/follow_up.rs` 的 `follow_up_for` 加两个门：`StopReason::NoOutput` ⇒ 追补文案、
   `StopReason::Truncated` ⇒ 续写文案；**两者都不看 `rounds`**（它们正是「第 1 轮就停摆」的形态，
   加门槛等于不修）。`Completed ∧ rounds ≥ REVIEW_MIN_ROUNDS` 的复核门不变。
 - **「至多一次」仍由 `TurnKind` 的二态结构保证**（ADR-0027）：追问回合（`FollowUp`）恒不再追问
@@ -76,7 +76,7 @@
 
 - `RunLimits` 加 `tool_result_turn_bytes: usize`，**默认 `0` = 关闭**（既有调用方与全部既有测试行为
   逐字节不变，照 `fixed_prompt_tokens` 的承重默认先例）。
-- **唯一接线点**：`apps/coding-agent/src/main.rs::resolve_limits` 由当前窗口派生
+- **唯一接线点**：`apps/ys-agent/src/main.rs::resolve_limits` 由当前窗口派生
   `= context_window / 8 * 4`（128k ⇒ 64 KiB）。**不进 `system` / 工具描述**（参数恒定 ⇒ 不需要
   每轮注入；模型可见的前缀逐字节不变 ⇒ 缓存前缀零损伤）。
 - **定价在循环、收窄在工具**：`BasicLoop` 的 `ToolLedger` 按批均摊剩余预算

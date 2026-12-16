@@ -15,14 +15,14 @@
 
 ```text
 crates/ys-tool/src/subagent.rs        SubagentMode（:18；General 默认 / Explore）
-apps/coding-agent/src/subagent.rs     EXPLORE_MAX_ROUNDS（:42）、EXPLORE_WALL_CLOCK（:49）、
+apps/ys-agent/src/subagent.rs     EXPLORE_MAX_ROUNDS（:42）、EXPLORE_WALL_CLOCK（:49）、
                                       EXPLORE_FINAL_REPORT_GRACE（:55）、
                                       AppSubagentRunner（:587）、child_limits_for（:1005）、
                                       ChildTask（:1044）、child_tools（:1068）、
                                       parse_subagent_mode（:1561）
-apps/coding-agent/src/prompt.rs       EXPLORE_REPORT_FORMAT（:105）、EXPLORE_SEARCH_METHOD（:121）、
+apps/ys-agent/src/prompt.rs       EXPLORE_REPORT_FORMAT（:105）、EXPLORE_SEARCH_METHOD（:121）、
                                       build_explore_prompt（:147）、render_guidelines（:285）
-apps/coding-agent/src/assembly.rs     build 装配 explore_specs / explore_prompt（:141-171）
+apps/ys-agent/src/assembly.rs     build 装配 explore_specs / explore_prompt（:141-171）
 ```
 
 ## 与 `general` 的三处差异

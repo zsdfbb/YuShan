@@ -3,7 +3,7 @@
 > 分析对象：`docs/design-plans/2026-09-15-follow-up.md`（分析时 144 行，2026-09-15；
 > **修订后 257 行，2026-11-06**）
 > 决策记录：ADR-0014（accepted 2026-09-15）
-> 对照 as-built：`apps/coding-agent/src/app_loop.rs`（2026-11-06 核实）
+> 对照 as-built：`apps/ys-agent/src/app_loop.rs`（2026-11-06 核实）
 > 日期：2026-11-06
 >
 > ⚠️ **本文记录的是修订前的状态**。§6.1 的 F1–F6 已全部落地，F1–F2 / F4–F6 的状态见
@@ -43,7 +43,7 @@
 | 时间 | 事件 | 证据 |
 |---|---|---|
 | 2026-09-15 | design plan 写定，骨架 = `Request::Prompt` 臂内包 `while let Some(msg) = pending.take()` | `design-plans/2026-09-15-follow-up.md:55` |
-| 2026-09-15 → 10-17 之间 | **同一个骨架真的实现过**：`apps/coding-agent/src/follow_up.rs`（`should_review` / `TurnKind` / `REVIEW_PROMPT` / `REVIEW_MIN_ROUNDS`） | `git show 466ab11~1:apps/coding-agent/src/follow_up.rs` |
+| 2026-09-15 → 10-17 之间 | **同一个骨架真的实现过**：`apps/ys-agent/src/follow_up.rs`（`should_review` / `TurnKind` / `REVIEW_PROMPT` / `REVIEW_MIN_ROUNDS`） | `git show 466ab11~1:apps/ys-agent/src/follow_up.rs` |
 | **2026-10-17** | **ADR-0041 删除该文件与整个 `pending.take()` 循环**，并把「每次用户输入恰好跑一个回合」升为不变量 | `docs/adr/0041-remove-completion-review-turn.md`；`app_loop.rs:54`（不变量 ④） |
 | 2026-10-22 | ADR-0047 说「follow-up 缺协议格」 | `adr/0047:184` |
 | 2026-11-06 | 本分析 | — |
@@ -52,8 +52,8 @@
 
 ADR-0041 的决策原文包含两条：
 
-1. **删 `apps/coding-agent/src/follow_up.rs`** —— 与 follow-up 设计计划的落点**同名**
-   （计划的 §3.4 要求「新增小模块（如 `apps/coding-agent/src/follow_up.rs`）」）。
+1. **删 `apps/ys-agent/src/follow_up.rs`** —— 与 follow-up 设计计划的落点**同名**
+   （计划的 §3.4 要求「新增小模块（如 `apps/ys-agent/src/follow_up.rs`）」）。
    即：**这个文件名曾经被占用、用来实现另一种语义的追问，然后被显式删掉。** 现在要重新建它，
    必须说明「为什么这次不一样」，否则后人读 ADR-0041 会以为这是回退。
 2. **`Request::Prompt` 臂由 `pending.take()` 循环收成单回合** —— 计划的 §3.1 正是要把它加回去。
@@ -113,7 +113,7 @@ match req { ... }      // 各臂
 | # | 检查项 | 判断 | 说明 |
 |---|---|---|---|
 | 1 | 模块职责清晰 | 🟢 | `git_head` + `post_turn_follow_up` 纯函数，易测 |
-| 2 | 依赖方向稳定 | 🟢 | 全在 `apps/coding-agent` |
+| 2 | 依赖方向稳定 | 🟢 | 全在 `apps/ys-agent` |
 | 3 | 可隔离测试 | 🟢 | 计划 §5 的 6 条测试设计良好（含变异测试） |
 | 4 | 影响 1–2 个模块 | 🟢 | app_loop + 新模块 + config |
 

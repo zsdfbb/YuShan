@@ -7,7 +7,7 @@
 
 > **本期变更（2026-10-29，A5）**：回合级预算现由**有效窗口**派生 ——
 > `resolve_limits` 设 `max_turn_tool_result_tokens = effective_context_window() / 4`
-> （200k ⇒ **50k**；`apps/coding-agent/src/main.rs`）。该值**只在 `resolve_limits` 算一次**：
+> （200k ⇒ **50k**；`apps/ys-agent/src/main.rs`）。该值**只在 `resolve_limits` 算一次**：
 > 运行中 `/model` 换模型时 `set_context_window` 只刷新窗口，**不重算**本值。
 > 详见 `docs/design-final/task-latency-levers.md` §A5。
 
@@ -23,8 +23,8 @@ crates/ys-component/src/limits.rs   RunLimits +max_turn_tool_result_tokens（默
 crates/ys-loop/src/turn_budget.rs   新增：回合级闸门纯算法（估算 / 计划 / 降级），零 IO、无 async
 crates/ys-loop/src/lib.rs           mod turn_budget; pub use turn_budget::*;
 crates/ys-loop/src/basic.rs         run_turn：turn_start 锚；Step 11 闸门接线；空产出分支一次性重试
-apps/coding-agent/src/main.rs       resolve_limits：max_turn_tool_result_tokens = context_window / 4
-apps/coding-agent/src/prompt.rs     guideline「多轮工具任务每批前一句话叙述」（工作型工具在场时）
+apps/ys-agent/src/main.rs       resolve_limits：max_turn_tool_result_tokens = context_window / 4
+apps/ys-agent/src/prompt.rs     guideline「多轮工具任务每批前一句话叙述」（工作型工具在场时）
 ```
 
 ## 关键行为（实现期定死，勿凭直觉改）
@@ -49,7 +49,7 @@ apps/coding-agent/src/prompt.rs     guideline「多轮工具任务每批前一�
 
 - **ys-component**：N17 —— 两字段默认值（`0` / `true`）+ 可显式设置。
 - **ys-loop**：`turn_budget` 单测覆盖 N10 算法内核 + N15（幂等 / 不误伤 / 边界）；接线测试覆盖 N10（降最旧、保留最新、条数不变）、N11（`budget = 0` 逐字节不变）、N12（首轮空 + 次轮正常 ⇒ `Completed`、`rounds == 2`）、N13（两轮空 ⇒ `NoOutput`、`rounds == 2`，并更新既有 `empty_response_*` 用例喂两次空）、N14（`retry_empty_response = false` ⇒ 首轮即 `NoOutput`、`rounds == 1`）。
-- **ys-coding-agent**：N16（`resolve_limits` 预算 == `context_window / 4`）、N18（叙述 guideline 就位 / 缺席）。
+- **ys-agent**：N16（`resolve_limits` 预算 == `context_window / 4`）、N18（叙述 guideline 就位 / 缺席）。
 - **N19 回归**：`cargo test --workspace` 全绿且不降级；`cargo clippy --all-targets` 与 `cargo fmt --check` 对本批改动文件干净（基线本有**无关** fmt 漂移，本轮未触碰）。
 - **变异测试（已实测）**：去掉 `plan_elisions` 的「最新一条永不降级」保护 ⇒ `turn_budget` 与接线两用例变红；去掉 `retry_empty_response` 闸门 ⇒ N14 变红。
 
@@ -61,5 +61,5 @@ apps/coding-agent/src/prompt.rs     guideline「多轮工具任务每批前一�
 | `crates/ys-loop/src/turn_budget.rs` | **新增**：纯算法模块 + N10/N15 单测 |
 | `crates/ys-loop/src/lib.rs` | 挂载 `turn_budget` 模块 |
 | `crates/ys-loop/src/basic.rs` | `turn_start` 锚 + Step 11 闸门接线 + 空产出重试 + N10–N14 测试 |
-| `apps/coding-agent/src/main.rs` | `resolve_limits` 设回合级预算 + N16 测试 |
-| `apps/coding-agent/src/prompt.rs` | 过程叙述 guideline + N18 测试 |
+| `apps/ys-agent/src/main.rs` | `resolve_limits` 设回合级预算 + N16 测试 |
+| `apps/ys-agent/src/prompt.rs` | 过程叙述 guideline + N18 测试 |

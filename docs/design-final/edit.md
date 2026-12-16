@@ -22,7 +22,7 @@
   并发安全工具上组 `Segment::Parallel`，非安全者自成 `Segment::Serial`
   （`crates/ys-loop/src/basic.rs:316`、`350`–`362`）—— 即 `edit` 永不与任何工具并发，也不会把两侧的
   只读段粘在一起。工具表这一侧有精确集合断言守着：并发安全者恰是 `read`/`grep`/`find`/`ls`
-  （`apps/coding-agent/src/toolset.rs:517`，用例 `only_read_only_tools_are_concurrency_safe`）。
+  （`apps/ys-agent/src/toolset.rs:517`，用例 `only_read_only_tools_are_concurrency_safe`）。
 - **不做 diff**：`ToolResult` 只有 `content` / `is_error` 两个字段（`crates/ys-core/src/tool.rs:14`），
   结果是一行计数 + notice，不带 patch。
 
@@ -32,7 +32,7 @@
 adapters/tools-basic/src/edit.rs            全部实现（归一化、视图、匹配、应用、解析、测试）
 crates/ys-tool/src/notice.rs                append_notices —— notice 拼接的唯一实现
 crates/ys-tool/src/lib.rs                   Tool::is_concurrency_safe 默认 false
-apps/coding-agent/src/toolset.rs            并发准入表（edit 必须在「不安全」一侧）
+apps/ys-agent/src/toolset.rs            并发准入表（edit 必须在「不安全」一侧）
 ```
 
 ## 参数契约

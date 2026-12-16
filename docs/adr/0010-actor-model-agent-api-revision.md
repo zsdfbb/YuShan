@@ -82,7 +82,7 @@ tool_names / context_window / cancel / cancel_handle
 循环的承载者**：
 
 - `Agent::run(inbox)` 与 `RunSummary` **已删除**。多回合 / followUp 的驱动语义上移到
-  `apps/coding-agent/src/app_loop.rs`（`app_loop::run` 持 `Wiring` + `Agent`，逐条 `recv` `Request`、
+  `apps/ys-agent/src/app_loop.rs`（`app_loop::run` 持 `Wiring` + `Agent`，逐条 `recv` `Request`、
   调 `run_turn`、转发事件）。
 - 原因：路线 B（拆 crate + 分线程 + 三信道，见 `docs/design-final/coding-agent-tui.md`）让
   **回合边界在 app 侧**（`Request::Prompt` 到达即跑一回合），`Inbox` 连同其 two-vec / `Intent` /

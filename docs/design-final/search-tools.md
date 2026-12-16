@@ -18,8 +18,8 @@ crates/ys-runtime/src/builder.rs     AgentBuilder::tools(Vec<Box<dyn Tool>>)
 adapters/tools-basic/src/exec.rs     SearchBackends（探测）+ run_bounded（有界子进程）
 adapters/tools-basic/src/{grep,find,ls}.rs
 adapters/tools-basic/src/{bash,read}.rs  改用 truncate；bash 补 kill_on_drop（B3）
-apps/coding-agent/src/toolset.rs     唯一装配接缝（探测一次 + 建工具表 + 降级提示）
-apps/coding-agent/src/prompt.rs      build_system_prompt(cwd, &[ToolSpec])，清单从 registry 派生
+apps/ys-agent/src/toolset.rs     唯一装配接缝（探测一次 + 建工具表 + 降级提示）
+apps/ys-agent/src/prompt.rs      build_system_prompt(cwd, &[ToolSpec])，清单从 registry 派生
 ```
 
 ## 关键行为（实现期定死，勿凭直觉改）
@@ -51,6 +51,6 @@ apps/coding-agent/src/prompt.rs      build_system_prompt(cwd, &[ToolSpec])，清
 - `crates/ys-tool/src/truncate.rs`：19 条（含 `tail` 字节闸为约束、`head` 首行保留、UTF-8 字符切分）
 - `adapters/tools-basic/src/exec.rs`：13 条（四态 + stderr 狂写不挂 + **越限杀满进程组** + 探测 + F1 护栏）
 - `adapters/tools-basic/src/{grep,find,ls}.rs`：30 条（退出码四态、F1、原生解析用**假二进制注入**、降级排除、glob、ls 上限）
-- `apps/coding-agent/src/toolset.rs`：5 条（顺序、穿透 agent、降级提示、不 print 源码扫描）
-- `apps/coding-agent/src/prompt.rs`：5 条（派生顺序、漂移、snippet 字面量）
-- `apps/coding-agent/tests/{integration,degraded_search}.rs`：grep 经循环端到端；CLI 降级（stderr 有提示 + **stdout 为空**）
+- `apps/ys-agent/src/toolset.rs`：5 条（顺序、穿透 agent、降级提示、不 print 源码扫描）
+- `apps/ys-agent/src/prompt.rs`：5 条（派生顺序、漂移、snippet 字面量）
+- `apps/ys-agent/tests/{integration,degraded_search}.rs`：grep 经循环端到端；CLI 降级（stderr 有提示 + **stdout 为空**）

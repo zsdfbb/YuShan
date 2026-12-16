@@ -113,7 +113,7 @@ A 的改动面可在一次 `cargo test --workspace` 里验完。
 
 **否掉 B** 的理由（ADR-0014「零消费者 ⇒ 不建」，逐条给证据）：
 - ADR-0027 的复核回合**不是**第二个预算消费者 —— 它是**同一个** `Request::Prompt` 里的第二个
-  回合，与主回合**共享同一条 deadline**（`apps/coding-agent/src/app_loop.rs:131-133`：
+  回合，与主回合**共享同一条 deadline**（`apps/ys-agent/src/app_loop.rs:131-133`：
   `deadline` 在 `pending` 循环**之外**算一次）。它今天已被正确覆盖，无须抽象。
 - todo（ADR-0024）尚未驱动模型调用 ⇒ 第三个消费者是**假想的**。
 - 吸收 B 的一条**已成立**的部分：子预算与父预算**共用同一份 `Config`** —— 这条不需要
@@ -130,7 +130,7 @@ A 的改动面可在一次 `cargo test --workspace` 里验完。
 超时走 `:498-501` 的 `Err(_elapsed) => "Command timed out"`。
 
 两个后果：① 工具没有发言权（`bash_timeout` 是**全局**值，`resolve_limits` 根本不设它 ⇒ 恒 300s，
-见 `apps/coding-agent/src/main.rs:365-371`）；② **超时会 drop future** ⇒ 被杀的派发产物不落盘。
+见 `apps/ys-agent/src/main.rs:365-371`）；② **超时会 drop future** ⇒ 被杀的派发产物不落盘。
 
 ### 3.2 裁定
 
@@ -166,7 +166,7 @@ let budget = tool.timeout()
 
 ADR-0022 决策 6 写「`subagent` 声明一个长的（如 1800s）」。**这与本轮裁定 5 直接冲突**：
 子的墙钟预算 = 主的墙钟预算 = `config.max_turn_duration()`，**默认 48h**
-（`apps/coding-agent/src/config.rs:237-240`）。若外闸 1800s，则 30 分钟时外闸先响、
+（`apps/ys-agent/src/config.rs:237-240`）。若外闸 1800s，则 30 分钟时外闸先响、
 drop 掉子 future ⇒ 长派发被静默杀，**正是决策 6 要修的那个 bug 复现一遍**。
 
 **裁定**：`subagent` 的外闸 = **子自己的预算 + 宽限**，且该值在**构造期**由 `Config` 注入。
@@ -174,7 +174,7 @@ drop 掉子 future ⇒ 长派发被静默杀，**正是决策 6 要修的那个 
 - `GRACE`（建议 60s）的用途：让**协作路径先赢** —— 子的 watchdog 到点后经
   `Boundary::Abort` 在**轮边界**停下，返回一个带产物路径的完整 `SubagentOutcome`；
   外闸只用于「连轮边界都到不了」的挂死兜底。
-- 代价（如实记账）：`toolset::build_tools(workspace, web)`（`apps/coding-agent/src/toolset.rs:88`）
+- 代价（如实记账）：`toolset::build_tools(workspace, web)`（`apps/ys-agent/src/toolset.rs:88`）
   需要多收一个参数（承载该时长），连带更新 `prompt.rs:456` 与 `toolset.rs` 内的 ~8 处测试调用。
   **否掉的替代**：写死常量 48h+宽限 —— 用户把 `max_turn_duration_secs` 调大后**静默失效**。
 
@@ -259,7 +259,7 @@ waker 管理，单测覆盖不到竞态）。
 ### 5.1 形状
 
 ```rust
-// apps/coding-agent/src/subagent.rs（新）—— app 侧，不是库
+// apps/ys-agent/src/subagent.rs（新）—— app 侧，不是库
 pub struct ChildBoundary<'a> {
     own: Arc<QueueBoundarySource>,      // 子自己的轮边界（watchdog 往这里 push(Abort)）
     parent: Option<&'a dyn BoundarySource>,
@@ -316,7 +316,7 @@ impl BoundarySource for ChildBoundary<'_> {
 预算 = 刹车（独立），记账 = 成本（上卷）。runner 持 `Arc<AtomicU64>` ×4
 （输入 / 输出 / 缓存命中 / 缓存未命中），`app_loop` 在**每个 `run_turn_once` 之后** drain 进
 `TurnStats`；`TurnStats` 需加一个**不增 `turn_count`** 的记账入口
-（今天的 `record` 同时 `turn_count += 1`，`apps/coding-agent/src/status.rs:11-18`）。
+（今天的 `record` 同时 `turn_count += 1`，`apps/ys-agent/src/status.rs:11-18`）。
 
 ---
 
@@ -342,7 +342,7 @@ pub struct Usage {
 
 - **JSONL 会话契约零改动**：session 存 `Message`、不存 `Usage` ⇒ 加字段不影响落盘与恢复。
 - **`--json` 事件流是加法式变更**：`RunFinished { usage }` 多两个字段。
-  `apps/coding-agent/tests/stream_usage_fallback.rs` / `budget_exit.rs` / `truncation_guard.rs`
+  `apps/ys-agent/tests/stream_usage_fallback.rs` / `budget_exit.rs` / `truncation_guard.rs`
   都只取 `usage` 里的既有键做断言（`stream_usage_fallback.rs:281-286` 等）⇒ 不破。
 
 ### 6.3 已知缺口（如实记账）
@@ -392,7 +392,7 @@ ADR-0022 §4.3/4.4 的「子 system ~18,100 / 每轮 ~24,630」是在
 | **7** | **成本回填**（§6.4）：装完读数 + 跑一次真实派发 ⇒ 把固定前缀 / 每轮的真实数字**写回 §6.4** | 2, 4 | 真实派发的 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` 非 0 且可解释；回填后的数字替换本文件的估算 |
 
 **加第 10 个工具 = 一次预期内的前缀漂移**：`EXPECTED_ORDER`
-（`apps/coding-agent/src/toolset.rs:40-52`）从 9 元变 10 元，`subagent` **追加末位**
+（`apps/ys-agent/src/toolset.rs:40-52`）从 9 元变 10 元，`subagent` **追加末位**
 ⇒ 子的 tools JSON 仍是父的字节前缀。刀 0 先锚 9 元、刀 4 后重新锚 10 元。
 
 ---
@@ -423,7 +423,7 @@ ADR-0022 §4.3/4.4 的「子 system ~18,100 / 每轮 ~24,630」是在
 **父回合不因此失败**。ADR-0022 决策 15 的原话理由：上界 = 父 10 轮 × 每轮 4 = **40 次/回合 ≈ 200 万 token**，
 正是 Codex #9748（*"instantly drains entire Pro plan"*）那类事故的形状。
 
-**本轮它比写 ADR-0022 时更关键**：`Config::max_rounds()` 默认已是 `u32::MAX`（`apps/coding-agent/src/config.rs:230`），
+**本轮它比写 ADR-0022 时更关键**：`Config::max_rounds()` 默认已是 `u32::MAX`（`apps/ys-agent/src/config.rs:230`），
 且裁定 5 让**子也取同一份 `Config`** ⇒「子必有界」被废弃，**这条总量闸是仅剩的代码级成本防线**
 （另一根只是 48h wall-clock）。⚠️ 首轮复核同时丢了「子必有界」与这条闸 —— **两层防线一起消失**，
 这正是 review 判它为唯一 P0 的原因。

@@ -19,15 +19,15 @@
 | 层 | 落点 | 职责 |
 |---|---|---|
 | 命令解析 | `crates/ys-tui-coding/src/commands.rs:414` → `Request::Loop { interval_secs, prompt }`（`crates/ys-protocol/src/request.rs:108`） | 只解析间隔与提示词，不判工作区 |
-| 登记 / 拒绝 | `apps/coding-agent/src/app_loop.rs:923-967`（`Request::Loop` 臂） | 取一次 `HEAD` 作基准；取不到 ⇒ 报一行诊断、**不登记** |
-| 运行期状态 | `apps/coding-agent/src/app_loop.rs:334-350`（`LoopState`） | `next_at` / `interval` / `prompt` / `last_head`；`app_loop::run` 的局部变量，不进 `Wiring` |
+| 登记 / 拒绝 | `apps/ys-agent/src/app_loop.rs:923-967`（`Request::Loop` 臂） | 取一次 `HEAD` 作基准；取不到 ⇒ 报一行诊断、**不登记** |
+| 运行期状态 | `apps/ys-agent/src/app_loop.rs:334-350`（`LoopState`） | `next_at` / `interval` / `prompt` / `last_head`；`app_loop::run` 的局部变量，不进 `Wiring` |
 | 唤醒 | `app_loop.rs:493-501`（`sleep_until(next_at)` → `Wake::TimerFired`）、`:628` 臂 | **只负责醒来**，不判断有没有活 |
-| 判据 | `app_loop.rs:1860-1875`（`should_tick`）→ `apps/coding-agent/src/post_turn.rs:33-50`（`git_head`） | 零 token、不 append、快 |
+| 判据 | `app_loop.rs:1860-1875`（`should_tick`）→ `apps/ys-agent/src/post_turn.rs:33-50`（`git_head`） | 零 token、不 append、快 |
 | 动作 | `app_loop.rs:666-685`（`run_turn_chain` + `loop_placeholder`） | 真正起一个回合 |
 | 基准更新 | `app_loop.rs:692-701` | 只在「`/loop` 创建」与「定时回合结束后」两处 |
 
 **`ys-loop`（`BasicLoop`）与 git 无关**：crate 里没有任何 git 调用，定时策略完全在
-`apps/coding-agent`。所以本需求的全部改动面在 app 层（外加 `post_turn.rs` 的纯函数）。
+`apps/ys-agent`。所以本需求的全部改动面在 app 层（外加 `post_turn.rs` 的纯函数）。
 
 ### 核心抽象
 
@@ -77,7 +77,7 @@
   任何替代判据必须给出**遍历上限**（文件数 / 字节 / 耗时）与超时退化行为。
 - **演进**：设计已预留「只换判据」的位置（§4.2 的 `has_work` 接线口、§494 的「甲→乙是加法」）；
   二期/三期本来就要换判据（mtime → todo 清单），所以**多信号判据不是新增复杂度**。
-- **组织**：无并发改动者；改动集中在 `apps/coding-agent/src/{app_loop,post_turn}.rs` + 对应用例。
+- **组织**：无并发改动者；改动集中在 `apps/ys-agent/src/{app_loop,post_turn}.rs` + 对应用例。
 
 ## 为什么今天的判据是 git HEAD（原始依据）
 

@@ -40,7 +40,7 @@
 | 容器 | `crates/ys-component/src/limits.rs` | `RunLimits.tool_result_turn_bytes`（**默认 0 = 关**，加法式，既有调用方行为逐字节不变） | 不动 |
 | 工具契约 | `crates/ys-tool/src/{context.rs,truncate.rs}` | `ToolContext.result_budget: Option<ResultBudget>`（默认 `None`）；`FLOOR_BYTES` 常量 | 不动 |
 | 工具实现 | `adapters/tools-basic/src/{read,grep,find,ls,bash}.rs` | `cap = min(自身上限, 预算)`，各自保留自己的截断方向与通知 | 不动 |
-| App | `apps/coding-agent/src/{follow_up.rs,main.rs}` | 追问判据扩门 + 派生预算值 | 不动 |
+| App | `apps/ys-agent/src/{follow_up.rs,main.rs}` | 追问判据扩门 + 派生预算值 | 不动 |
 
 **不新增 crate、不新增 trait、不新增事件变体、不新增配置文件项。**
 
@@ -123,7 +123,7 @@ const EMPTY_RESAMPLE_ATTEMPTS: u32 = 2;
 // Step 8 空产出分支：若 `empty_attempts < EMPTY_RESAMPLE_ATTEMPTS` ⇒ 不 append / 不 emit，`continue`
 // （`rounds` 与 `total_usage` 照常推进）；耗尽才按现状 append + 判 `StopReason::NoOutput`。
 
-// ⑤ apps/coding-agent/src/follow_up.rs —— 追问判据扩门（结构不变）
+// ⑤ apps/ys-agent/src/follow_up.rs —— 追问判据扩门（结构不变）
 pub(crate) const RECOVER_PROMPT: &str = "…你上一条回复没有可见产出，请继续：要么用工具推进，要么给出答复…";
 pub(crate) const TRUNCATED_PROMPT: &str = "…上一条回复被输出预算截断，请接着写；必要时拆成更短的步骤…";
 
@@ -144,15 +144,15 @@ pub(crate) fn follow_up_for(kind: TurnKind, result: &RunResult) -> Option<AgentI
 | A3-1 | `crates/ys-loop/src/basic.rs`（常量区，`MAX_CONSECUTIVE_ERRORS` 旁） | 加 `EMPTY_RESAMPLE_ATTEMPTS = 2`（**初值，待校准**） |
 | A3-2 | 同上 Step 8 的 `tool_calls.is_empty()` 分支 | 空产出且 `empty_attempts < EMPTY_RESAMPLE_ATTEMPTS` ⇒ `empty_attempts += 1`、**跳过 Step 7 的 append**、`continue`；耗尽 ⇒ 现状路径（append + `NoOutput`） |
 | A3-3 | 同上 Step 7 | append 改为「除空产出重采样外一律 append」：判据与 Step 8 的空产出判定同源（`text.trim().is_empty() && tool_calls.is_empty()`，截断分支不受影响） |
-| A2-1 | `apps/coding-agent/src/follow_up.rs` | 加两条常量；`follow_up_for` 扩两个门（`NoOutput` / `Truncated`），`TurnKind` 二态不动 |
-| A2-2 | `apps/coding-agent/src/app_loop.rs:343` | **不改**（判据全在 `follow_up_for`） |
+| A2-1 | `apps/ys-agent/src/follow_up.rs` | 加两条常量；`follow_up_for` 扩两个门（`NoOutput` / `Truncated`），`TurnKind` 二态不动 |
+| A2-2 | `apps/ys-agent/src/app_loop.rs:343` | **不改**（判据全在 `follow_up_for`） |
 | B1-1 | `crates/ys-component/src/limits.rs` | `RunLimits` 加 `tool_result_turn_bytes: usize`，`Default` 填 **0**（承重：库侧行为不变） |
 | B1-2 | `crates/ys-tool/src/truncate.rs` | 加 `FLOOR_BYTES = 1024` |
 | B1-3 | `crates/ys-tool/src/context.rs` | 加 `result_budget: Option<ResultBudget>` + `with_result_budget`（默认 `None`） |
 | B1-4 | `crates/ys-loop/src/basic.rs`（Step 9 前 / 并行 / 串行 / 9c） | 建 `ToolLedger`；批前 `allowance`、批后 `record`；两处 `ToolContext::new(…)` 挂 `.with_result_budget(…)` |
 | B1-5 | `adapters/tools-basic/src/{read,grep,find,ls}.rs` | `cap = min(自身上限, budget.visible_bytes)`；`None` ⇒ 现状（逐字节不变） |
 | B1-6 | `adapters/tools-basic/src/bash.rs` | 同上，但保**尾** |
-| B1-7 | `apps/coding-agent/src/main.rs`（`resolve_limits`） | `limits.tool_result_turn_bytes = config.context_window() / 8 * 4`（128k ⇒ 64 KiB；**唯一接线点**，三种模式共用） |
+| B1-7 | `apps/ys-agent/src/main.rs`（`resolve_limits`） | `limits.tool_result_turn_bytes = config.context_window() / 8 * 4`（128k ⇒ 64 KiB；**唯一接线点**，三种模式共用） |
 
 ### 测试与变异点
 

@@ -21,7 +21,7 @@
 
 关键代码事实（决定本 ADR 的结论）：
 
-- workspace 是**启动期单点量**：`apps/coding-agent/src/main.rs:1341-1342`
+- workspace 是**启动期单点量**：`apps/ys-agent/src/main.rs:1341-1342`
   `let cwd = config.cwd.clone(); let workspace = cwd.clone();`，此后四路扇出全从它派生
   （`toolset.rs:88` / `AgentBuilder::working_dir` / `prompt.rs:28` / `main.rs:1362`）。
 - 工具**构造期捕获** workspace（`tools-basic/src/read.rs:48` 等）⇒ 工作区必须在建工具**之前**定死。

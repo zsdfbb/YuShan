@@ -160,7 +160,7 @@ pub async fn emit(sink: &mut dyn EventSink, event: AgentEvent) -> Result<(), Eve
 
 **第二个后果**：旧实现下 `overflow` 只增不减（自由函数永不进慢路径冲刷），跨回合持续累积——与「有界信道防 DoS」相悖，背压失效。触发条件仅为「信道被填满」（`YUSHAN_CHANNEL_CAPACITY` 很小，或接上流式后 20–200 events/s 持续超过消费速率），默认容量 1024 + 当前非流式下不可达，故潜伏至今。修复后的作用范围见下「背压的作用范围」。
 
-**修法**：自由函数**一律** `sink.emit(event).await`（见上伪代码）。`try_emit` 的契约**不变**（满时内部缓冲、返 `Ok`；`Err` 仅表示消费者消失），它仍服务 `Forwarder`；`ChannelSink::emit`（慢路径）本就先冲 `overflow` 再发本次，无需改动。回归测试：`apps/coding-agent/src/channel.rs` 的 `small_channel_no_deadlock_capacity_{1,2}`（直接 `ChannelSink::new(1/2, …)` + 自由函数 `emit`）、`apps/coding-agent/src/main.rs` 的 `run_turn_and_consume_do_not_deadlock_at_small_capacity`（`run_turn` 与 `consume_events` 并发，容量 2）。三者均在旧实现下超时挂起、修复后通过。
+**修法**：自由函数**一律** `sink.emit(event).await`（见上伪代码）。`try_emit` 的契约**不变**（满时内部缓冲、返 `Ok`；`Err` 仅表示消费者消失），它仍服务 `Forwarder`；`ChannelSink::emit`（慢路径）本就先冲 `overflow` 再发本次，无需改动。回归测试：`apps/ys-agent/src/channel.rs` 的 `small_channel_no_deadlock_capacity_{1,2}`（直接 `ChannelSink::new(1/2, …)` + 自由函数 `emit`）、`apps/ys-agent/src/main.rs` 的 `run_turn_and_consume_do_not_deadlock_at_small_capacity`（`run_turn` 与 `consume_events` 并发，容量 2）。三者均在旧实现下超时挂起、修复后通过。
 
 **背压的作用范围（精确表述）**：异步路径（自由函数 `emit` → `ChannelSink::emit`）背压生效；同步路径（`Forwarder` → `try_emit`）不生效——`Forwarder` 实现同步的 `ModelEventSink`（async trait 跨动态库边界困难，ADR-0004 点 2），不能 `await`，满时只能缓冲。其 `overflow` 上界 ≈ **单次模型响应的增量事件数**，非严格无界（也远大于信道容量）。这是「同步回调无法背压」的固有取舍，非缺陷。若将来需要模型流式期间的强背压，需改 `Forwarder` 的异步形态（会牵动模型适配器 ABI），本设计明确不做。
 
@@ -402,7 +402,7 @@ pub struct RunSummary { pub turns: u32, pub usage: Usage, pub last_stop: Option<
 ```
 
 ```rust
-// ============ 接线器（apps/coding-agent/src/channel.rs，唯一持有 tokio::mpsc）============
+// ============ 接线器（apps/ys-agent/src/channel.rs，唯一持有 tokio::mpsc）============
 // 完整实现见 §3「移植 1」。要点：
 //  - policy 在此持有（唯一一处）
 //  - overflow 在此持有（长生命周期，不随 Forwarder drop）

@@ -91,7 +91,7 @@ TUI(ys-tui-coding)  ──Request──►  app_loop  ──run_turn──►  A
 ```
 
 - 命令的**用户可见行为**在 `crates/ys-tui-coding/src/commands.rs`（表 `COMMANDS`，`45-101`）
-- 命令的**能力实现**在 `apps/coding-agent/src/capabilities.rs`（app 侧）
+- 命令的**能力实现**在 `apps/ys-agent/src/capabilities.rs`（app 侧）
 - 二者唯一契约是 `ys_protocol::Request`（`crates/ys-protocol/src/request.rs:13-42`，7 个变体）；**漏实现是编译错误**
 
 ### 核心抽象
@@ -128,13 +128,13 @@ TUI(ys-tui-coding)  ──Request──►  app_loop  ──run_turn──►  A
 
 **模型请求组装** —— `basic.rs:182-190`：`messages: session.messages().to_vec()`，`tools: registry.specs().to_vec()`，`system: ctx.system_prompt.clone()`。
 
-**系统提示词构建** —— `apps/coding-agent/src/prompt.rs:13-56`：
+**系统提示词构建** —— `apps/ys-agent/src/prompt.rs:13-56`：
 1. `find_custom_prompt(cwd)`（`.yushan/SYSTEM.md` → `~/.yushan/SYSTEM.md`）命中即**整体短路**（14-18）
 2. 工具清单从传入 `specs` **逐字保序**渲染（20-26），snippet 按 **name** 查表（`tool_snippet`，61-81）
 3. guideline 按工具是否在场条件生成（`tool_guidelines`，83-138）
 4. `<project_context>`：`~/.yushan/AGENTS.md` + 从 cwd 逐级向上遍历 `AGENTS.override.md`/`AGENTS.md`/`YUSHAN.md`/`CLAUDE.md`（`load_project_context`，145-173）
 
-**装配顺序** —— `apps/coding-agent/src/main.rs`：
+**装配顺序** —— `apps/ys-agent/src/main.rs`：
 ```
 635: let (tools, hint) = toolset::build_tools(&workspace, web);
 640: let system_prompt = prompt::build_system_prompt(&cwd, &specs);
@@ -148,8 +148,8 @@ TUI(ys-tui-coding)  ──Request──►  app_loop  ──run_turn──►  A
 
 | 检查点 | 证据 | 结论 |
 |---|---|---|
-| `build_agent` 是否设 limits | `apps/coding-agent/src/main.rs:257-269` —— 只调 `.tools()`/`.system_prompt()`/`.working_dir()`/`.approval()`，**无 `.limits()`** | 落回 `AgentBuilder::default()` 的 `RunLimits::default()`（`crates/ys-runtime/src/builder.rs:28`）→ **`context_window = 128_000`**（`crates/ys-component/src/limits.rs:27`） |
-| `/v1/models` 是否带回窗口 | `apps/coding-agent/src/provider.rs:26-27` —— `ApiModel { id }`，**只解析 id** | 无 per-model 窗口元数据 |
+| `build_agent` 是否设 limits | `apps/ys-agent/src/main.rs:257-269` —— 只调 `.tools()`/`.system_prompt()`/`.working_dir()`/`.approval()`，**无 `.limits()`** | 落回 `AgentBuilder::default()` 的 `RunLimits::default()`（`crates/ys-runtime/src/builder.rs:28`）→ **`context_window = 128_000`**（`crates/ys-component/src/limits.rs:27`） |
+| `/v1/models` 是否带回窗口 | `apps/ys-agent/src/provider.rs:26-27` —— `ApiModel { id }`，**只解析 id** | 无 per-model 窗口元数据 |
 | 是否有 env 覆盖 | `YUSHAN_*` 全集（实测 grep）含 `API_BASE`/`API_KEY`/`MODEL`/`CHANNEL_CAPACITY`/`FETCHED_DIR`/`SESSIONS_DIR`/`SEARCH_*` | **无 `YUSHAN_CONTEXT_WINDOW` 类变量** |
 | `/status` 显示什么 | `crates/ys-tui-coding/src/view.rs:47,77` + `commands.rs:288-290` | 显示 `agent.context_window()` = **恒 128000（对 1M 模型是错的）** |
 
@@ -249,7 +249,7 @@ TUI(ys-tui-coding)  ──Request──►  app_loop  ──run_turn──►  A
 
 | 需求 | 需要的依赖 | 现状 |
 |---|---|---|
-| `config.json` 解析（D5） | `serde` + `serde_json` | **app 层已有**（`apps/coding-agent/Cargo.toml`）→ **零新增** ✅ |
+| `config.json` 解析（D5） | `serde` + `serde_json` | **app 层已有**（`apps/ys-agent/Cargo.toml`）→ **零新增** ✅ |
 | `RunLimits` 加比例字段（D6） | 无 | `ys-component` **零外部依赖**（实测）→ 加 `f32` 字段**零代价** ✅ |
 | 压缩可见性事件 | 无 | `ys-event` 加变体即可 ✅ |
 | **skill frontmatter 解析（Q4）** | YAML | **`Cargo.lock` 里零 YAML crate**（实测）。`serde_yaml` 已于 2024-03 被上游**归档弃用**，引它需谨慎；0015/0016 立的「不引依赖」基线 ⇒ **无论选哪条路都要显式决策** |
@@ -353,7 +353,7 @@ TUI(ys-tui-coding)  ──Request──►  app_loop  ──run_turn──►  A
 
 **skills 设计前仍需回答**
 
-- [ ] **Q3 是否需要新 crate？** 前身文档把 `ys-skill` 列为「不做」且与 `ys-` 命名方案冲突。放在 app 层（`apps/coding-agent/src/skills.rs`）是否够？（**倾向 app 层** —— skill 是产品概念，不是核心能力；但若 TUI 侧补全浮层需要读 skill 列表，则 `ys-tui-coding` 也要拿到数据，需定数据通路）
+- [ ] **Q3 是否需要新 crate？** 前身文档把 `ys-skill` 列为「不做」且与 `ys-` 命名方案冲突。放在 app 层（`apps/ys-agent/src/skills.rs`）是否够？（**倾向 app 层** —— skill 是产品概念，不是核心能力；但若 TUI 侧补全浮层需要读 skill 列表，则 `ys-tui-coding` 也要拿到数据，需定数据通路）
 - [ ] **Q4 YAML frontmatter 怎么解析？** 自写极简行解析（守住不引依赖基线）／引 `serde_yaml`（需 ADR）／改格式？**实测 57 个 skill 的 frontmatter 结构简单**（`name:` / `description:` 两种标量 + 少量 `metadata.*` 嵌套 + 折叠 `>`/`>-` 块），自写解析器可行但需覆盖 4 种 description 写法（纯文本 / `>` / `>-` / 双引号）
 - [ ] **Q6 `disable-model-invocation` 的 3 个 skill**（`domain-model` / `ubiquitous-language` / `zoom-out`）如何表现？—— 不进模型候选列表（省 ~1KB 常驻），但仍需 `/zoom-out` 可调用
 - [ ] **Q7 正文里的 Claude 专有工具名**（`Agent` 16 个 / `WebFetch` 5 个 / `EnterPlanMode` / `TaskCreate` / `WebSearch`）要不要做**符号映射或降级提示**，还是原样注入、失效自负？（影响 20/57 个 skill）

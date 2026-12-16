@@ -67,7 +67,7 @@ let parallel_ok = pending.len() > 1
 只能在调度器里按工具名特例（与项目一贯做法相左），或给 `Tool` trait 加上限方法（动核心契约）。
 
 **接受**单一真值不拆分（ADR-0022 决策 14 的「单一真值 ⇒ 前缀稳定」是承重的），代价是
-`apps/coding-agent/src/prompt.rs:283-288` 那句 subagent 槽位文案从 4 变 10。
+`apps/ys-agent/src/prompt.rs:283-288` 那句 subagent 槽位文案从 4 变 10。
 实测支撑：批次的众数是 2、最大 6，`subagent` 调用在 212 轮里总共 2 次 ⇒ 4→10 几乎从不生效。
 「拆成两个常量」列为**已考虑并推迟**，触发条件是实测成本超标。
 
@@ -132,7 +132,7 @@ fn split_segments(pending: &[usize], tool_calls: &[…], registry: &ToolRegistry
 - **混合批首次出现 `C`/`R` 不相邻**。下游全部按 `ToolCallId` 配对、不要求相邻，但须在 ADR 里
   附消费者清单作为证据：`crates/ys-tui-coding/src/app.rs:247-276`（`tool_index: HashMap`）、
   `crates/ys-tui-coding/src/transcript.rs:116-122,178-181`（全局预扫）、`crates/ys-session/src/jsonl.rs`（原样存取）。
-- **`subagent` 参与只读段**（`apps/coding-agent/src/subagent.rs:519` 声明 `true`）⇒
+- **`subagent` 参与只读段**（`apps/ys-agent/src/subagent.rs:519` 声明 `true`）⇒
   `[read, subagent]` 由串行变并发。这是 ADR-0022 决策 11 已知的「并行写冲突无人管」缺口**面扩大**，须点名。
 - **`bash` 屏障会切碎 subagent 组**：`[sub, sub, bash, sub]` 跑成 `(s1‖s2) → bash → s3`。
   这是**正确**的（屏障语义），但比「忽略屏障」的假想世界慢 —— 相比今日仍是变快。
@@ -146,8 +146,8 @@ fn split_segments(pending: &[usize], tool_calls: &[…], registry: &ToolRegistry
 `crates/ys-component/src/limits.rs:8`：`DEFAULT_MAX_PARALLEL_TOOLS: usize = 4` → `10`。
 `RunLimits::default()`（`:69`）取该常量，自动跟随。
 
-`apps/coding-agent/src/main.rs:522-531` 的 `resolve_limits` **没有**设置该字段 ⇒ 线上恒取默认值（本轮不动）。
-`config.json`（`apps/coding-agent/src/config.rs:24-40`）与 env 均**无**覆盖路径，本轮不加。
+`apps/ys-agent/src/main.rs:522-531` 的 `resolve_limits` **没有**设置该字段 ⇒ 线上恒取默认值（本轮不动）。
+`config.json`（`apps/ys-agent/src/config.rs:24-40`）与 env 均**无**覆盖路径，本轮不加。
 
 ---
 
@@ -172,7 +172,7 @@ fn split_segments(pending: &[usize], tool_calls: &[…], registry: &ToolRegistry
 | T6 | `zero_or_one_max_parallel_tools_run_one_at_a_time` | 上限 0 与 1 ⇒ `peak == 1`、形状仍 `C1,C2,R1,R2`（`.max(1)` 的守卫） |
 | T7–T9 | 保留 `:1483` / `:1502` / `:1546`，补变异说明 | 分别守住：非安全屏障无重叠、全安全批 = 单段、上限是**每段**的上限 |
 | T10 | `crates/ys-component/src/limits.rs` 新增 | `DEFAULT_MAX_PARALLEL_TOOLS == 10` **且** `RunLimits::default().max_parallel_tools == 10`（引用常量，不写字面量） |
-| T12 | `apps/coding-agent/src/toolset.rs:504-532` 改注释 | 断言集合**不变**（本轮不重分类任何工具）；把「批内每一个为 `true` 才走并行」改写为分段模型 |
+| T12 | `apps/ys-agent/src/toolset.rs:504-532` 改注释 | 断言集合**不变**（本轮不重分类任何工具）；把「批内每一个为 `true` 才走并行」改写为分段模型 |
 
 **每条用例带变异说明注释**（「把 X 改成 Y ⇒ 本用例变红」），中文、只写当前设计。
 本批全是纯内存用例（无临时目录、无 env），不需要 `env_lock` / `EnvRestore`。
@@ -206,10 +206,10 @@ fn split_segments(pending: &[usize], tool_calls: &[…], registry: &ToolRegistry
 
 ## 8. 验证
 
-1. `cargo test -p ys-loop -p ys-component -p ys-tool -p ys-coding-agent`
+1. `cargo test -p ys-loop -p ys-component -p ys-tool -p ys-agent`
 2. `cargo test --workspace`（基线 1147 passed / 9 ignored）—— 重点看 `toolset.rs` 的准入表与前缀指纹测试
 3. **变异验证**（本仓惯例）：手工注入 ① `split_segments` 把 unsafe 也并入段 ② 段内 `buffered(1)`
    ③ 输入从 `pending` 改成 `0..len` —— 确认 T1/T2/T4 各自变红
-4. **端到端**：`cargo run -p ys-coding-agent -- --json "读一下 crates/ys-loop 和 docs 的结构"`，
+4. **端到端**：`cargo run -p ys-agent -- --json "读一下 crates/ys-loop 和 docs 的结构"`，
    看事件流是否出现「只读段先 `C…C R…R`、`bash` 单独 `C,R`」的形状
 5. **不要跑裸 `cargo fmt`**（本机 rustfmt 与该仓库 CJK 文本有既有分歧，会污染无关文件）

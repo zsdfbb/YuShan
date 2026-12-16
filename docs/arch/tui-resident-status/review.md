@@ -67,7 +67,7 @@
 |--------|-------|------|
 | 不引入 TUI 框架 | ✅ | rustyline 是行编辑库，不算框架 |
 | 不跨动态库边界传 trait/Tokio 类型 | ✅ | `CancelToken` 是 value type（Arc<AtomicBool>），Clone 廉价 |
-| 最小核心（CLAUDE.md） | ✅ | render 层抽象限定在 `apps/coding-agent/`，不渗透到 `crates/` |
+| 最小核心（CLAUDE.md） | ✅ | render 层抽象限定在 `apps/ys-agent/`，不渗透到 `crates/` |
 | 演进收敛 | ✅ | Agent API 收敛；AppView 字段可分组重构 |
 
 ---

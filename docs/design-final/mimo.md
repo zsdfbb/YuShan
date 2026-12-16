@@ -36,10 +36,10 @@
 | 文件 | 改动点 |
 |---|---|
 | `adapters/model-openai-compatible/src/compat.rs` | `EffortDialect { Verbatim, Glm, Mimo }`；`ProviderCompat.effort_dialect`；`ProviderCompat::mimo()`；`MIMO_AUDIO_TOKENS` / `MIMO_DISABLED_TOKENS` / `id_has_token` / `is_mimo_audio_model` / `is_mimo_disabled_model` / `is_mimo_chat_model`；`effort_for` 的 `Mimo` 折叠分支 |
-| `apps/coding-agent/src/provider.rs` | `ProviderInfo.catalog_exclude`；`MIMO_EXCLUDED_TOKENS`；`mimo` 内置项；`ProviderRegistry::filter_catalog` / `catalog_exclude_for_base`；`apply_model_cache` 写入前过滤；`KNOWN_MODEL_WINDOWS` 补 MiMo 两条 |
-| `apps/coding-agent/src/app_loop.rs` | `/login` 在**选起始模型之前**过滤目录 |
-| `apps/coding-agent/src/main.rs` | 启动期 `adopt_first_catalog_model` 在取第一条之前过滤 |
-| `apps/coding-agent/src/view.rs` | 内置 provider 计数 6 → 7；`mimo` 进 `/login` 选择器 |
+| `apps/ys-agent/src/provider.rs` | `ProviderInfo.catalog_exclude`；`MIMO_EXCLUDED_TOKENS`；`mimo` 内置项；`ProviderRegistry::filter_catalog` / `catalog_exclude_for_base`；`apply_model_cache` 写入前过滤；`KNOWN_MODEL_WINDOWS` 补 MiMo 两条 |
+| `apps/ys-agent/src/app_loop.rs` | `/login` 在**选起始模型之前**过滤目录 |
+| `apps/ys-agent/src/main.rs` | 启动期 `adopt_first_catalog_model` 在取第一条之前过滤 |
+| `apps/ys-agent/src/view.rs` | 内置 provider 计数 6 → 7；`mimo` 进 `/login` 选择器 |
 
 ## 关键行为（实现期定死，勿凭直觉改）
 
@@ -104,7 +104,7 @@
 YUSHAN_API_BASE=https://api.xiaomimimo.com/v1 \
 YUSHAN_API_KEY=sk-... \
 YUSHAN_MODEL=mimo-v2.6-pro \
-  cargo run -p ys-coding-agent -- -p "任务"
+  cargo run -p ys-agent -- -p "任务"
 ```
 
 env 直连的已知限制（与 GLM 同）：`provider` 恒为 `None` ⇒ `current_compat()` 回落到

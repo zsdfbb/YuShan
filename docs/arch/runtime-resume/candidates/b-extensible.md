@@ -41,7 +41,7 @@ ADR-0026 决策 4 否决候选 B 的理由是「**无第二消费者**：唯一�
 ## 2. 模块划分与职责
 
 ```
-ys-protocol（纯数据、零 tokio）          apps/coding-agent（能力实现）        ys-tui-coding（显示）
+ys-protocol（纯数据、零 tokio）          apps/ys-agent（能力实现）        ys-tui-coding（显示）
 ──────────────────────────────          ──────────────────────────────      ──────────────────────
 SessionSummary         ← 由 Listing 上移 SessionCatalog (trait, 单实现)      commands: +/resume
 SessionActivation      （新）            activate_session()  ← 启动/运行共用   PromptKind::PickSession
@@ -53,7 +53,7 @@ Outbound += SessionList/SessionActivated resume_session                      app
 **职责边界（沿用既有不变量）**：
 
 - `ys-protocol`：只装**数据**（列表项、激活载荷、新请求/出站变体）。零 tokio；`SessionSummary` 里 `mtime: SystemTime` 无 tokio 依赖且 serde 原生支持。
-- `apps/coding-agent`：**能力实现**——扫目录、解析目标、原子加载、重建 model、播种 stats、产出激活载荷。**绝不 print**（`capabilities.rs` 契约）。
+- `apps/ys-agent`：**能力实现**——扫目录、解析目标、原子加载、重建 model、播种 stats、产出激活载荷。**绝不 print**（`capabilities.rs` 契约）。
 - `ys-tui-coding`：**显示**——命令表、浮层、回放渲染。**不认识 `Session`**；只消费协议里的纯数据。
 
 ---
@@ -172,7 +172,7 @@ pub enum Outbound<V> {
 
 > `-p` / `--json` 的消费循环匹配的是 `Envelope`（`main.rs:835/875` 收 `Receiver<Envelope>`），**不碰 `Outbound`** ⇒ 新增 `Outbound` 变体**不影响**一次性模式（与 `context.md`「那两模式也要处理它」的揣测相反）。真实改动面只有 `ys-tui-coding::App::apply_outbound`（穷尽 match）与 `app_loop` 的构造点。
 
-### 4.2 `apps/coding-agent` —— `SessionCatalog` 接缝（单实现）
+### 4.2 `apps/ys-agent` —— `SessionCatalog` 接缝（单实现）
 
 ```rust
 // sessions.rs
@@ -193,7 +193,7 @@ pub struct LocalDirCatalog { dir: PathBuf }
 impl SessionCatalog for LocalDirCatalog { /* 转调既有 list/resolve/read_meta/JsonlSession::open */ }
 ```
 
-### 4.3 `apps/coding-agent` —— 共用的激活路径
+### 4.3 `apps/ys-agent` —— 共用的激活路径
 
 ```rust
 // capabilities.rs（或新 activation.rs）

@@ -67,7 +67,7 @@ workspace_packages() {
         | grep -o '"[^"]*"' \
         | tr -d '"' \
         | while read -r m; do
-            # 包名通常与目录名不同（apps/coding-agent → ys-coding-agent），
+            # 包名通常与目录名不同（apps/ys-agent → ys-agent），
             # 故从各自 Cargo.toml 读 `name`。
             sed -n 's/^name *= *"\(.*\)"/\1/p' "$m/Cargo.toml" 2>/dev/null
         done

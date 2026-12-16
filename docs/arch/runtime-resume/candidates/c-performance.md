@@ -17,7 +17,7 @@
 
 ### (a) 会话列表扫描
 
-`sessions::list()`（`apps/coding-agent/src/sessions.rs:56`）每个 `*.jsonl` 做：`std::fs::metadata`（1 stat）+ `File::open` + `read`（封顶 4 KiB）。→ **每文件 ≈ 1 stat + 1 open + 1 read**。数量增长后是 N 次 open。
+`sessions::list()`（`apps/ys-agent/src/sessions.rs:56`）每个 `*.jsonl` 做：`std::fs::metadata`（1 stat）+ `File::open` + `read`（封顶 4 KiB）。→ **每文件 ≈ 1 stat + 1 open + 1 read**。数量增长后是 N 次 open。
 
 - 关键结构事实：**id 是 `{unix秒}_{纳秒9位}`**（`wiring.rs:209` `new_session_id`），字典序 ≈ 时间序。当前 `list()` 用 **mtime**（全量重写 ⇒ ≈「最近活动」），因此 **mtime 才是正确排序键，filename 只是代理**。
 - 结论：**stat 必须全做**（拿 mtime）；**open/read 可以只做 top-K**。这是本候选扫描优化的全部。
@@ -35,7 +35,7 @@
 ## 2. 模块划分与职责
 
 ```
-UI(ys-tui-coding)                          app 线程（apps/coding-agent）
+UI(ys-tui-coding)                          app 线程（apps/ys-agent）
 ──────────────────                          ──────────────────────────────
 / /resume
   parse → Action::Request(Request::ListSessions)
@@ -115,7 +115,7 @@ pub enum ReplayLine {
 }
 ```
 
-### 3.2 apps/coding-agent
+### 3.2 apps/ys-agent
 
 ```rust
 // sessions.rs —— 有界扫描（复用 read_first_line / FIRST_LINE_CAP，不复制 4 KiB 细节）

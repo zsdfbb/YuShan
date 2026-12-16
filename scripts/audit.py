@@ -475,7 +475,7 @@ RAM_DOC = """对比同类 coding agent CLI 的启动内存。
     python3 scripts/audit.py ram                  # 默认清单，每个跑 1 遍
     python3 scripts/audit.py ram --rounds 3       # 每个跑 3 遍看稳定性
     python3 scripts/audit.py ram -v               # 逐个进程打印
-    python3 scripts/audit.py ram yushan:./target/release/ys-coding-agent
+    python3 scripts/audit.py ram yushan:./target/release/ys-agent
 
 每条参数形态 `<标签>:<命令>`。每轮会先清掉上一轮残留的同名进程，否则会把旧进程算进来。
 某个 CLI 没装就跳过并说明，不算失败。
@@ -485,7 +485,7 @@ RAM_HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # (标签, 命令, 进程匹配正则)。正则要用进程命令行去匹配，带边界。
 RAM_DEFAULT = [
-    ("yushan", os.path.join(RAM_HERE, "target/release/ys-coding-agent"), r"ys-coding-agent"),
+    ("yushan", os.path.join(RAM_HERE, "target/release/ys-agent"), r"ys-agent"),
     ("codewhale", "codewhale", r"codewhale"),
     ("pi", "pi", r"(^|[\s/])pi(\s|$)"),
     ("claude", "claude", r"claude"),

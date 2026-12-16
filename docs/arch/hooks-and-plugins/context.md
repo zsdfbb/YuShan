@@ -22,7 +22,7 @@
 - **pi 的答案是 `ExtensionAPI`**：工具是「**四件套 + 自带渲染**」的对象，状态藏在**工具结果的 `details`** 里，
   生命周期靠 `pi.on(...)` 的 30+ 个事件；扩展从**目录扫描 + 运行期 import**。
 - **本仓今天没有「装配方 = 第三方」的缝**：工具表是 `toolset::build_tools` 里一个 `vec![...]` 字面量
-  （`apps/coding-agent/src/toolset.rs:94`），加一个工具要动 ~6 处、且必须改 `apps/coding-agent`。
+  （`apps/ys-agent/src/toolset.rs:94`），加一个工具要动 ~6 处、且必须改 `apps/ys-agent`。
   核心 crate（`ys-*`）**确实**不用改 —— 但也**只到这一层为止**。
 - **五条缝**按「todo 是否必须」排：① 加工具（必须）、② 工具自带显示（可选）、③ 结构化状态 `details`（可选）、
   ④ 会话生命周期事件（可选）、⑤ 每回合注入（可选，**这是唯一真正的 hook 形状**）。
@@ -112,7 +112,7 @@ pi.registerTool({
 | 结构化状态 | `AgentToolResult.details`（入 session、可重放） | `ToolResult { content, is_error }` —— **无 details** |
 | 每回合注入 / 改请求 | `before_provider_request` / `transform_context` / `before_run_end` | **无**（`system_prompt` 启动期定死） |
 | 生命周期 | `pi.on(...)` 30+ 点 | `AgentEvent` 10 个变体，**只观察** |
-| 装配 | 目录扫描 + 运行期 import | crate + Cargo feature（静态），装配点在 `apps/coding-agent` |
+| 装配 | 目录扫描 + 运行期 import | crate + Cargo feature（静态），装配点在 `apps/ys-agent` |
 
 ---
 
@@ -129,11 +129,11 @@ ys-loop                                  （BasicLoop；压缩在轮边界）
    ↑
 ys-runtime                               （AgentBuilder + 无状态 Agent + AgentPorts）
    ↑
-apps/coding-agent                        （接线器：三信道 + 两线程 + TUI）
+apps/ys-agent                        （接线器：三信道 + 两线程 + TUI）
    └── ys-tui-coding                     （独立 crate，**不依赖 ys-runtime**）
 ```
 
-**所有「加工具」的动作都发生在 `apps/coding-agent`**，核心 crate 一动不动 —— 这就是
+**所有「加工具」的动作都发生在 `apps/ys-agent`**，核心 crate 一动不动 —— 这就是
 「静态组合优先」的兑现方式。代价见下。
 
 ### 核心抽象
@@ -173,7 +173,7 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
 
 ## 差距：本仓今天的「缝」有哪几条
 
-> 判据统一为：**「不改 `ys-*` 核心 crate」之外，还允许改谁？** 今天答案是「必须改 `apps/coding-agent`」。
+> 判据统一为：**「不改 `ys-*` 核心 crate」之外，还允许改谁？** 今天答案是「必须改 `apps/ys-agent`」。
 
 ### 缝 ①：加一个工具（todo **必须**）
 
@@ -181,15 +181,15 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
 
 | 落点 | 内容 |
 |---|---|
-| `apps/coding-agent/src/toolset.rs:40-53` | `EXPECTED_ORDER` 常量（**现为 9 元**） |
-| `apps/coding-agent/src/toolset.rs:94` | `build_tools` 里 `vec![...]` 字面量（**与常量人工对齐**） |
-| `apps/coding-agent/src/toolset.rs:226, 316, 493` | 三处 `assert_eq!(tools.len(), 9)` |
-| `apps/coding-agent/src/prompt.rs:117` `tool_snippet` | 新工具的提示词片段（**测试 `every_real_toolset_tool_has_non_fallback_snippet` 强制补**） |
-| `apps/coding-agent/src/prompt.rs:140` `tool_guidelines` | 新工具的 guideline 段 |
+| `apps/ys-agent/src/toolset.rs:40-53` | `EXPECTED_ORDER` 常量（**现为 9 元**） |
+| `apps/ys-agent/src/toolset.rs:94` | `build_tools` 里 `vec![...]` 字面量（**与常量人工对齐**） |
+| `apps/ys-agent/src/toolset.rs:226, 316, 493` | 三处 `assert_eq!(tools.len(), 9)` |
+| `apps/ys-agent/src/prompt.rs:117` `tool_snippet` | 新工具的提示词片段（**测试 `every_real_toolset_tool_has_non_fallback_snippet` 强制补**） |
+| `apps/ys-agent/src/prompt.rs:140` `tool_guidelines` | 新工具的 guideline 段 |
 | 新 crate / 新模块 | `Tool` impl + `ToolSpec`（含 JSON Schema） |
 
 **结论**：加工具**不需要 hook**，今天就能做；痛点是**连锁点分散**（6 处手改、两处「改一处必须改两处」），
-且**装配权在 `apps/coding-agent` 手里，不在第三方手里**。
+且**装配权在 `apps/ys-agent` 手里，不在第三方手里**。
 
 ### 缝 ②：工具自带的显示（todo **可选**）
 
@@ -220,7 +220,7 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
   `ContextCompacted` / `ContextCompactionFailed` / `ResponseTruncated`（10 个）。
 - pi 的 `reconstructState` 挂在 `session_start` / `session_tree` 上。本仓若要等价物，
   得先有「会话开始」事件 —— 或者换个思路：**todo 状态直接从 `wiring.session_messages()` 里扫**
-  （`apps/coding-agent/src/view.rs:91` 已有 `message_count` 的用法先例）。
+  （`apps/ys-agent/src/view.rs:91` 已有 `message_count` 的用法先例）。
 
 ### 缝 ⑤：每回合注入 / 改请求（唯一**真正的 hook 形状**）
 
@@ -253,7 +253,7 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
     `ys-core` / `ys-event` / `ys-protocol` **零 tokio**；`ys-tui-coding` **不依赖 `ys-runtime`**（编译器强制）。
   - **跨动态库边界不传 Rust trait object / Tokio 类型**（`CLAUDE.md`）⇒ 真动态插件（路线图第 4 步）成本极高，
     与本轮「静态优先」一致地**排除**。
-  - **工具面必须恒定**（`apps/coding-agent/src/toolset.rs` 注释 + skills context）：工具不得按登录态/配置增减，
+  - **工具面必须恒定**（`apps/ys-agent/src/toolset.rs` 注释 + skills context）：工具不得按登录态/配置增减，
     否则模型会把「工具消失」误读成「我记错了」，且会废掉 prompt cache 前缀。
   - **`ContentBlock` 是 JSONL 会话落盘的对外契约**（`crates/ys-core/src/lib.rs` 的 serde 契约测试）。
 - **性能**
@@ -264,7 +264,7 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
 - **演进**
   - 本仓**没有** branch / fork（pi 有）⇒ 缝 ④ 的「分支正确性」论据在本仓**不成立**，
     不应照抄 `details` + 重放的复杂度。
-  - follow-up（`docs/design-plans/2026-09-15-follow-up.md`）**已设计、未实现**（`apps/coding-agent/src/` 下
+  - follow-up（`docs/design-plans/2026-09-15-follow-up.md`）**已设计、未实现**（`apps/ys-agent/src/` 下
     **无** `follow_up.rs`）。ADR-0014 称它是「**可长成 hook 的 seam**」——本轮若动 hook，须先与之对齐。
   - ADR-0014 的触发条件原文：**「等第二个真实消费者出现再抽」**。todo 是第 7 个用例
     （extension-points.md 已列 6 个），且**第 7 个仍然落 Tool 桶**。
@@ -279,13 +279,13 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
 
 | 含义 | 本仓对应物 | 今天状态 |
 |---|---|---|
-| **A. 第三方 Rust crate 提供工具**（用户选定的语义） | crate + Cargo feature 静态组合；但**装配点**在 `apps/coding-agent` | 能加工具，但**装配权没开放**（缝 ①） |
+| **A. 第三方 Rust crate 提供工具**（用户选定的语义） | crate + Cargo feature 静态组合；但**装配点**在 `apps/ys-agent` | 能加工具，但**装配权没开放**（缝 ①） |
 | **B. 功能可插拔（口语）** | 就是「加一个能力」，判据走 `docs/extension-points.md` | 可用 Tool / Event / Follow-up 承载 |
 | **C. 运行期动态加载** | `design.md` §8（Manifest / ABI / `.so`） | 路线图第 4 步，**本轮排除** |
 
 ### 范围内（本轮 arch-design 应回答的）
 
-- [ ] **「缝」到底开到哪一层**：只到「不改 `ys-*` 核心 crate」，还是到「不改 `apps/coding-agent`」？
+- [ ] **「缝」到底开到哪一层**：只到「不改 `ys-*` 核心 crate」，还是到「不改 `apps/ys-agent`」？
       （前者今天已成立；后者需要把工具装配从 `vec![...]` 字面量抽成**可扩展的注册入口**）
 - [ ] **todo 作为试金石**：给出一个**最小可跑**的 todo 方案，并标注它踩了上面哪几条缝
 - [ ] **缝 ② 的等价物设计**：`details` + UI 侧渲染注册表 vs 塌成一行 —— 二选一并给判据
@@ -304,7 +304,7 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
 
 - 场景 1：用户向 agent 说「把这件事拆成 todo 并开始做」→ 模型调 `todo` 工具 → 列表可见 → 逐项推进打勾。
 - 场景 2：会话重启 / `/new` 后，todo 列表是否还在？（取决于状态承载 —— 本轮未定）
-- 场景 3：第三方（或 AI 自己）**不改 `apps/coding-agent`** 就挂上一个新工具。（**今天做不到**）
+- 场景 3：第三方（或 AI 自己）**不改 `apps/ys-agent`** 就挂上一个新工具。（**今天做不到**）
 
 ---
 
@@ -312,7 +312,7 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
 
 - [ ] **Q1（最关键）**：本轮「不改核心代码」的边界在哪？
       「只不改 `ys-*`」今天已成立，那「探索新缝」就只剩缝 ②③⑤；
-      「连 `apps/coding-agent` 也不改」才是真正的**插件缝**，但那要先定义「谁来装配」。
+      「连 `apps/ys-agent` 也不改」才是真正的**插件缝**，但那要先定义「谁来装配」。
 - [ ] **Q2**：todo 的显示形态度量 —— 接受**塌成 transcript 一行**吗？（接受则缝 ② 可整体跳过，
       改动面缩到只剩缝 ①）
 - [ ] **Q3**：todo 状态要不要**跨 `/new`、跨重启**保留？（要 → 缝 ③/④ 上升为必须；不要 → 内存态即可）
@@ -335,7 +335,7 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
     第三方可注入；顺带把 `EXPECTED_ORDER` / prompt snippet 的连锁点收敛。
   - **丙：引入 `details` + UI 渲染注册表**（缝 ②③）—— 真正的「插件缝」形状，但触及 `ys-core`。
 - **若要动 hook，先回答「第二个消费者是谁」**（ADR-0014 的原文门槛）。todo **不是**。
-- 验证假设可考虑 `prototype`（先在 `apps/coding-agent` 里跑通一个最土的 todo 工具，看真实痛点落在哪条缝）。
+- 验证假设可考虑 `prototype`（先在 `apps/ys-agent` 里跑通一个最土的 todo 工具，看真实痛点落在哪条缝）。
 
 ---
 

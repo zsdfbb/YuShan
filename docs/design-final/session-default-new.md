@@ -34,9 +34,9 @@ tokens / turns / cwd）写进**同一 JSONL 文件的首行 meta**（无 sidecar
 | # | 不变量 | 落点 |
 |---|---|---|
 | **C1** | meta 永不因重写丢失 | `crates/ys-session/src/jsonl.rs::flush_to_file`：唯一落盘点，**先写 meta 行、再写消息**；`append`/`clear`/`replace_all`/`set_meta` 全经它 |
-| **C2** | 主题只算一次、幂等 | `apps/coding-agent/src/main.rs::finalize_turn_meta`：仅 `meta.title.is_none()` 时写 `sessions::derive_stored_title(raw)` |
+| **C2** | 主题只算一次、幂等 | `apps/ys-agent/src/main.rs::finalize_turn_meta`：仅 `meta.title.is_none()` 时写 `sessions::derive_stored_title(raw)` |
 | **C3** | 主题素材 = skill 展开前的用户原文 | TUI：`app_loop.rs` 在 `expand_skill_invocation` **之前**取 `sessions::user_text`；`-p`/`--json`：`main::raw_and_expanded_task` 先留底稿 |
-| **C4** | 列表不解析消息、默认启动零目录扫描 | `apps/coding-agent/src/sessions.rs::list` 只 `stat` + 读首行；`wiring.rs::persistent_new` 不扫目录 |
+| **C4** | 列表不解析消息、默认启动零目录扫描 | `apps/ys-agent/src/sessions.rs::list` 只 `stat` + 读首行；`wiring.rs::persistent_new` 不扫目录 |
 | **C5** | 依赖方向不破 | `sessions.rs` 只依赖 `ys-session` + std；`ys-tui-coding` 仍不依赖 `ys-runtime`；`Request::SetThinking` 只是 `ys-protocol` 数据变体 |
 | **C6** | meta 行有界 | `sessions::derive_stored_title` 写入前 `chars().take(500)`（UTF-8 安全）⇒ 撑起 C4 的 4 KiB 封顶 |
 | **C7** | 三模式共用唯一 meta 写入点 | `main::finalize_turn_meta`；TUI 经 `app_loop`、`-p`/`--json` 经 `persist_single_turn` 调用 |
@@ -49,12 +49,12 @@ crates/ys-session/src/meta.rs（新建）        SessionMeta / MetaKind：JSONL 
 crates/ys-session/src/lib.rs（改）           Session::meta() / set_meta()（默认实现，MemorySession 零改动）；pub use meta::SessionMeta
 crates/ys-session/src/jsonl.rs（改）         meta 字段；load_from_file 逐行「Message → SessionMeta → 坏行跳过」；flush_to_file 先写 meta
 crates/ys-session/Cargo.toml（改）           + serde（derive）
-apps/coding-agent/src/sessions.rs（新建）     list / resolve / pick / read_meta / user_text / derive_title / derive_stored_title
-apps/coding-agent/src/wiring.rs（改）         persistent_new / resume / meta / update_meta / new_session（惰性）；删 latest_session_path；ephemeral 标 #[cfg(test)]
-apps/coding-agent/src/main.rs（改）           parse_args --resume + split_leading_flags；resolve_resume；四档模型恢复；finalize_turn_meta；session_exit_line（三模式退出的 session: <id> → stderr，ADR-0032）；raw_and_expanded_task
-apps/coding-agent/src/app_loop.rs（改）       回合末 finalize_turn_meta；thinking 进程级镜像；SetThinking 臂；/new 后 thinking 不重置；SessionPathHandle（退出提示取号，/new 后刷新）
-apps/coding-agent/src/view.rs（改）           build_view 填 CodingView.thinking_visible 初值
-apps/coding-agent/src/capabilities.rs（改）   /new 惰性（不再预建空文件）
+apps/ys-agent/src/sessions.rs（新建）     list / resolve / pick / read_meta / user_text / derive_title / derive_stored_title
+apps/ys-agent/src/wiring.rs（改）         persistent_new / resume / meta / update_meta / new_session（惰性）；删 latest_session_path；ephemeral 标 #[cfg(test)]
+apps/ys-agent/src/main.rs（改）           parse_args --resume + split_leading_flags；resolve_resume；四档模型恢复；finalize_turn_meta；session_exit_line（三模式退出的 session: <id> → stderr，ADR-0032）；raw_and_expanded_task
+apps/ys-agent/src/app_loop.rs（改）       回合末 finalize_turn_meta；thinking 进程级镜像；SetThinking 臂；/new 后 thinking 不重置；SessionPathHandle（退出提示取号，/new 后刷新）
+apps/ys-agent/src/view.rs（改）           build_view 填 CodingView.thinking_visible 初值
+apps/ys-agent/src/capabilities.rs（改）   /new 惰性（不再预建空文件）
 crates/ys-protocol/src/request.rs（改）       Request::SetThinking { visible: bool }
 crates/ys-tui-coding/src/app.rs（改）         App::new 消费 view.thinking_visible 一次；View 快照不覆盖
 crates/ys-tui-coding/src/view.rs（改）        CodingView.thinking_visible
@@ -67,11 +67,11 @@ crates/ys-tui-coding/src/events.rs（改）      /thinking 本地生效后单向
 ## CLI 契约
 
 ```text
-ys-coding-agent [--debug] [--resume [<id>]]                                      # TUI
-ys-coding-agent -p     [--stats] [--debug] [--resume [<id>]] [--] <task>        # Print
-ys-coding-agent --json [--stats] [--debug] [--resume [<id>]] [--] <task>        # JSON
-ys-coding-agent worktree <create|attach> [name] [-p|--json …] | list | remove <name>
-ys-coding-agent --help | -h | help | --version                                  # 纯打印，不读凭证
+ys-agent [--debug] [--resume [<id>]]                                      # TUI
+ys-agent -p     [--stats] [--debug] [--resume [<id>]] [--] <task>        # Print
+ys-agent --json [--stats] [--debug] [--resume [<id>]] [--] <task>        # JSON
+ys-agent worktree <create|attach> [name] [-p|--json …] | list | remove <name>
+ys-agent --help | -h | help | --version                                  # 纯打印，不读凭证
 ```
 
 - 裸 `--resume` = 列表选择；`--resume <id>` = 指定会话（id 或路径，**空格形态**）；`--resume=<id>`
@@ -176,10 +176,10 @@ provider 无凭证时**降级而非失败**（不挡起屏）。四档以及「m
 | 位置 | 覆盖 |
 |---|---|
 | `crates/ys-session/src/jsonl.rs` + `meta.rs` 内联 | meta 往返；meta 在首行；`clear` 与 `replace_all` 后 meta 仍在；纯消息文件无 meta 不告警；坏行跳过；`Message` serde 形状不含 `type` 的快照 |
-| `apps/coding-agent/src/sessions.rs` 内联（12 例） | `list` mtime DESC / 只读首行与 4 KiB 封顶 / 不可读与 `.tmp` 跳过 / `resolve` 命中与未命中 / `pick` 非 TTY 注入式写者断言 / `derive_title` 与 `derive_stored_title` |
-| `apps/coding-agent/src/main.rs` 内联 | `parse_args` 解析矩阵（三模式 × `--resume [<id>]`/`--stats`，含两种 flag 顺序）；`finalize_turn_meta_*`（title 幂等 + provider/model 不被清空）；`persist_single_turn_*`；`raw_and_expanded_task_*` |
-| `apps/coding-agent/src/app_loop.rs` 内联 | `title_uses_pre_expansion_user_text`（C3）；`thinking_cache_survives_new_session`（T7）；`every_request_variant_is_handled` 的 `SetThinking` 臂 |
-| `apps/coding-agent/tests/session_cli.rs`（新增 9 例，子进程 + 无凭证 + 回环 mock） | 非 TTY picker 不污染 stdout（退出码 ≠ 0 / stdout 空 / stderr 含表头+标题+id+非交互提示）；空列表回落（`没有可恢复的会话` 先于 `No model configured`）；模型恢复优先级端到端（读真实 HTTP 请求体的 `model` 字段）：env 胜出 → resume meta 胜出 → meta.model 为 `null` 回落 entry.model → meta.provider 无凭证降级 state.json → state.json 胜出，五例均断言路径含 `/chat/completions`；成功回合（回真实 SSE 的回环 mock，2 例）：`-p` / `--json` 的 stdout 保持纯数据流、`session: <id>` 走 stderr 且与落盘 stem 一致、落盘首行 meta 有 title / model / turns |
+| `apps/ys-agent/src/sessions.rs` 内联（12 例） | `list` mtime DESC / 只读首行与 4 KiB 封顶 / 不可读与 `.tmp` 跳过 / `resolve` 命中与未命中 / `pick` 非 TTY 注入式写者断言 / `derive_title` 与 `derive_stored_title` |
+| `apps/ys-agent/src/main.rs` 内联 | `parse_args` 解析矩阵（三模式 × `--resume [<id>]`/`--stats`，含两种 flag 顺序）；`finalize_turn_meta_*`（title 幂等 + provider/model 不被清空）；`persist_single_turn_*`；`raw_and_expanded_task_*` |
+| `apps/ys-agent/src/app_loop.rs` 内联 | `title_uses_pre_expansion_user_text`（C3）；`thinking_cache_survives_new_session`（T7）；`every_request_variant_is_handled` 的 `SetThinking` 臂 |
+| `apps/ys-agent/tests/session_cli.rs`（新增 9 例，子进程 + 无凭证 + 回环 mock） | 非 TTY picker 不污染 stdout（退出码 ≠ 0 / stdout 空 / stderr 含表头+标题+id+非交互提示）；空列表回落（`没有可恢复的会话` 先于 `No model configured`）；模型恢复优先级端到端（读真实 HTTP 请求体的 `model` 字段）：env 胜出 → resume meta 胜出 → meta.model 为 `null` 回落 entry.model → meta.provider 无凭证降级 state.json → state.json 胜出，五例均断言路径含 `/chat/completions`；成功回合（回真实 SSE 的回环 mock，2 例）：`-p` / `--json` 的 stdout 保持纯数据流、`session: <id>` 走 stderr 且与落盘 stem 一致、落盘首行 meta 有 title / model / turns |
 | `crates/ys-tui-coding` | `App::new` 消费 `CodingView.thinking_visible` 初值；`Outbound::View` 快照不覆盖 thinking；`/thinking` 变化触发 `Request::SetThinking` |
 | `crates/ys-protocol` | `Request::SetThinking` roundtrip |
 

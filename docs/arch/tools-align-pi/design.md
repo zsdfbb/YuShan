@@ -38,7 +38,7 @@ graph TD
   subgraph s2["切片二 · adapters/tools-web（新 crate）"]
     WL["lib.rs / search.rs / fetch.rs / html.rs"]
   end
-  subgraph app["apps/coding-agent"]
+  subgraph app["apps/ys-agent"]
     TS["toolset.rs<br/>唯一装配接缝 + 启动期探测"]
     PR["prompt.rs<br/>build_system_prompt(cwd, &[ToolSpec])"]
   end
@@ -60,8 +60,8 @@ graph TD
 | `adapters/tools-basic/src/{grep,find,ls}.rs`（新） | 工具主体：参数 → argv → `run_bounded` → 解析 → 限流 → `truncate::head` → `ToolResult`。**`ls` 不起子进程** | 三个 `Tool` impl |
 | `adapters/tools-basic/src/{bash,read}.rs`（改） | 改用 `truncate::{tail,head}`（**输出逐字节不变**，既有测试是锚点）；bash 补 `kill_on_drop` | — |
 | `adapters/tools-web/`（新 crate） | `websearch` / `webfetch`。**`tools-basic` 保持无网络**（crate 边界强制） | `SearchHit` + provider 映射函数 |
-| `apps/coding-agent/src/toolset.rs`（新） | 唯一装配接缝：启动期探测一次、降级提示 stderr、`build_tools()` | — |
-| `apps/coding-agent/src/prompt.rs`（改） | 签名改 `(cwd, &[ToolSpec])`，清单从 spec 派生 | — |
+| `apps/ys-agent/src/toolset.rs`（新） | 唯一装配接缝：启动期探测一次、降级提示 stderr、`build_tools()` | — |
+| `apps/ys-agent/src/prompt.rs`（改） | 签名改 `(cwd, &[ToolSpec])`，清单从 spec 派生 | — |
 
 > **偏离 context.md 一处**：截断模块落 **`ys-tool`** 而非 `adapters/tools-basic`（三方案一致）。理由：切片二的 `tools-web` 也要用它，放 `tools-basic` 会让 adapter 依赖 adapter 并把 tokio 拖进网络 crate。`ys-tool` 本就零新增依赖。
 

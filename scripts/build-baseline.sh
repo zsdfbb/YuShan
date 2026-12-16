@@ -27,7 +27,7 @@ run "$@" > "$out/bb-${label}-incr-core.log" 2>&1; incr_core=$?
 t2=$(now_ms)
 
 # 场景 B：改叶子 app 的单个源文件 —— 最常见的编辑循环
-touch apps/coding-agent/src/app_loop.rs
+touch apps/ys-agent/src/app_loop.rs
 run "$@" > "$out/bb-${label}-incr-app.log" 2>&1; incr_app=$?
 t3=$(now_ms)
 

@@ -11,7 +11,7 @@ accepted（2026-10-24）
 ### as-built（改动前）
 
 `/compact` 是 `Request`（信道 ①，`ys-protocol/src/request.rs` 的 `Request::Compact`）。
-而 `request_rx` **只在回合之间**被消费（`apps/coding-agent/src/app_loop.rs` 的外层循环
+而 `request_rx` **只在回合之间**被消费（`apps/ys-agent/src/app_loop.rs` 的外层循环
 `request_rx.recv()`）；回合内的 `select!` 只监听 `sink_rx` 与 `boundary_rx`。
 
 ⇒ **回合中敲的 `/compact` 会一直躺在信道里，直到整个回合结束。**

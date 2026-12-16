@@ -5,7 +5,7 @@
 ## 背景
 
 `SubagentHandles` 一直维护着「谁在跑」的真值（`live_labels()`），但只有 TUI 侧栏读它
-（`apps/coding-agent/src/view.rs:157`）。模型侧的可见性只有派发那一刻拿到的 handle 字符串。
+（`apps/ys-agent/src/view.rs:157`）。模型侧的可见性只有派发那一刻拿到的 handle 字符串。
 
 后果在本仓真实发生过：一个单元的 subagent 变慢（仍在正常输出，只是文件还没落盘），
 主 agent 把它判成「挂了」又派了一个同任务的 —— 两个 writer 交替写同一批文件，

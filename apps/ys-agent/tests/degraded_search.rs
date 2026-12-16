@@ -21,9 +21,9 @@ fn unique_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// 跑一次 `ys-coding-agent --json x`（`PATH` 只含 `path_dir`），套 timeout 且 env 全部 per-child 注入。
+/// 跑一次 `ys-agent --json x`（`PATH` 只含 `path_dir`），套 timeout 且 env 全部 per-child 注入。
 fn run_guarded(path_dir: &Path, home: &Path) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-coding-agent"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     cmd.args(["--json", "x"]);
     isolate(&mut cmd, home);
     cmd.env("PATH", path_dir);
@@ -34,10 +34,10 @@ fn run_guarded(path_dir: &Path, home: &Path) -> Output {
     });
 
     match rx.recv_timeout(CHILD_TIMEOUT) {
-        Ok(out) => out.expect("spawn ys-coding-agent"),
-        Err(_) => panic!(
-            "ys-coding-agent 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起（必须表现为失败，而非测试挂死）"
-        ),
+        Ok(out) => out.expect("spawn ys-agent"),
+        Err(_) => {
+            panic!("ys-agent 在 {CHILD_TIMEOUT:?} 内未退出 = 挂起（必须表现为失败，而非测试挂死）")
+        }
     }
 }
 

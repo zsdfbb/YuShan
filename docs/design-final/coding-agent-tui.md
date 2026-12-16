@@ -22,13 +22,13 @@
 ys-protocol          能力平面（协议）—— Request / Boundary / Outbound<V> / BoundarySource    ← 所有产品共用
 ys-tui-coding        coding agent 的 TUI —— CodingView + ratatui 渲染/输入/补全               ← 本设计，独立 crate
 ys-tui-invest        投资 agent 的 TUI（将来）
-apps/coding-agent    接线器 —— 构造 CodingView、实现 app 侧循环、驱动 agent
+apps/ys-agent    接线器 —— 构造 CodingView、实现 app 侧循环、驱动 agent
 ```
 
 依赖方向（单向、无环，**编译器强制**）：
 
 ```
-ys-protocol ──► ys-tui-coding ──► apps/coding-agent
+ys-protocol ──► ys-tui-coding ──► apps/ys-agent
      ▲                                    │
      └────────────────────────────────────┘   （app 也依赖 ys-protocol，用同一套类型）
 ```
@@ -365,7 +365,7 @@ turn 进行中照常显示输入缓冲与光标（键入立即可见，`Enter` �
 对 `!` 开头的整行产出 `Action::Request(Request::RunShell { command })`；`!` 后只剩空白 ⇒
 `LocalAction::Hint(SHELL_USAGE)`，不发空命令。
 
-语义是**直执行**：整行交给本机 `sh -c`（`apps/coding-agent/src/app_loop.rs` 的 `RunShell` 臂用
+语义是**直执行**：整行交给本机 `sh -c`（`apps/ys-agent/src/app_loop.rs` 的 `RunShell` 臂用
 `ys_tools_basic::BashTool` 在 `config.cwd` 跑），**不经过模型、不起回合**。工具上下文挂两样东西：
 **本地 `BoundarySource`** 与 **300s `tool_budget`**（取 `RunLimits.bash_timeout` 的缺省兜底值）。
 取消因此由**工具自己**推动 —— Esc 的 `Abort` 被投进那个本地源，工具走「杀整个进程组」收场；
@@ -407,7 +407,7 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 里，单测注入 `FakePrompter` 即可覆盖全部路径；TUI 实现 `TuiPrompter`（`run.rs`）只把同一套问答画成
 嵌套事件循环的模态浮层。任一问答步骤取消（Esc / 空 key）→ **不产生任何 `Request`**（半截登录比什么都不做更糟）。
 
-**app 侧能力**（`apps/coding-agent/src/capabilities.rs`）：`login` / `logout` / `set_model` /
+**app 侧能力**（`apps/ys-agent/src/capabilities.rs`）：`login` / `logout` / `set_model` /
 `set_effort` / `new_session` / `compact` / `export`，每个返回 `Vec<String>`（每项一行），由 `app_loop` 包成
 `Outbound::Output`；`clear_session` 返回 `(Vec<String>, bool)` —— 第二个值即「要不要清屏」。**本模块绝不 print**（TUI 起屏后 stderr/stdout 会冲掉整屏）。
 `new_session` / `clear_session` / `compact` 是 `async`（碰 `Session`），`export` 是**同步**（见 §8）。
@@ -480,7 +480,7 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 > 发消息由运行时的 `No model configured` 拦下），不会拿空名去撞端点。
 > 给了 `YUSHAN_MODEL`、或凭证来自 auth.json 且带着模型名，就完全不走这条路。
 
-**日志文件**（`apps/coding-agent/src/logging.rs`）：手写极简 logger —— 追加写、行首 `[unix秒]` 前缀、
+**日志文件**（`apps/ys-agent/src/logging.rs`）：手写极简 logger —— 追加写、行首 `[unix秒]` 前缀、
 **best-effort**（目录创建 / 打开 / 写入任何 IO 错误一律静默忽略，返回值 `()`，不 panic、不传播）。
 **不引新依赖**（只有两个调用点，`tracing` 杀鸡用牛刀；时间戳用 `SystemTime` 的 unix 秒，不引 `chrono`）。
 `app_loop` 也用它记录「回合失败」与「app 循环异常退出」（不打扰用户）。
@@ -519,25 +519,25 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 | M1 | **`resolve_prompt` 纯函数**：模态命令的决策逻辑（问什么、按什么顺序、取消怎么办）与渲染分离 | `ys-tui-coding/src/prompter.rs` |
 | M2 | **`TuiPrompter` 用嵌套事件循环**把问答画成模态浮层（不切屏、不 suspend/resume） | `ys-tui-coding/src/run.rs` |
 | M3 | **`/login` 的 api_base 解析**：TUI 在所选 provider **没有内置 base** 时（`custom` 这类）**追加一问 URL**，随 `Request::Login { api_base: Option<String> }` 交给 app；app 侧按 ① 用户显式 URL → ② provider 内置 base → ③ 回退 `config.api_base`（`YUSHAN_API_BASE`）→ ④ 都没有则**明确提示**要设环境变量（不静默失败、不写空 base 的 auth）。**协议因此比 design §6 多一个 `api_base` 字段**（初版实现漏了它，导致 `custom` 的交互式 URL 失效——已修） | `ys-tui-coding::prompter::resolve_prompt` + `capabilities::login` |
-| M4 | **`/model` 无参的模型列表来自 `CodingView.available_models`** —— 由**后台拉取**的目录填充：`main` 在起屏**前**只从 registry 摘出要拉的 `(api_base, api_key)`（`fetch_targets`：每个已登录 provider + env 直连端点），起屏**后** `rt.spawn` 一个后台任务 `ProviderRegistry::fetch_all`（`JoinSet` 并发，5s 超时），结果经 `mpsc` 送回 `app_loop`，由它 `apply_model_cache` 写回 registry 并**自发刷一次视图**（无 `Request`）。**模型名只有「该端点 `/v1/models` 的目录」这一个来源**（`/login` 也拉一次该 provider 的目录取第一条当起始模型）—— 代码里没有任何写死的模型名，拉不到就没有那一家，**不做静态回退**。候选 = **所有已登录 provider 已拉到的目录** + env 直连端点按 base 取的目录，**按 `(provider, model)` 去重**（同名 id 跨 provider **各占一行** —— 按 id 去重会把其中一条吃掉，用户既看不到也选不到）+ 当前正在跑的模型。每条是 `ModelEntry { provider, model, current }`：浮层显示 `provider/model`，归属未知（无 `cfg.provider`，如 env 直连）时退化为裸模型名，当前那条缀 `[current]`。**正在跑那条的归属取 `cfg.provider`（权威）**，不靠反查 —— 接线器的 model 就是用它那套凭证建出来的。**起屏不再等网络**（开屏即用；例外是「有凭证、无模型名」的启动期同步拉取，其失败在 TUI 下降级为无模型启动，见上）；**渲染路径一次 HTTP 都不发**（重绘不得触发 HTTP）—— registry 的写与 `build_view` 的读同在 app 循环那一线程，是唯一写者 | `apps/coding-agent/src/{provider,view,main,app_loop}.rs` |
-| M9 | **跨 provider 选模型**：候选是多个 provider 的并集，故归属**显式带过来** —— `Request::SetModel` 带 `provider: Option<String>`（浮层选中时由 UI 带上；`/model provider/model` 限定名由 `capabilities::set_model` 拆出，**仅当 `/` 前逐字命中已知 provider 名**才拆，否则网关那种 `vendor/model` 形态的 id 会被误切）。**只有裸模型名**才回退 `ProviderRegistry::provider_for_model` 反查 —— 它遍历 `model_cache`（`HashMap`，迭代顺序不确定）返回第一个含该 id 的 provider，**同名 id 的归属是任意的**，会静默把端点切到错的一家。归属与当前 provider 不同则**连端点一起切**（api_base / api_key / provider，取自该 provider 的 auth 条目）。目录里都没有的手敲名字**保持当前 provider 不变** —— 只改 `config.model` 会把 A 家的模型名发到 B 家的 base | `apps/coding-agent/src/capabilities.rs`；`crates/ys-protocol/src/request.rs` |
+| M4 | **`/model` 无参的模型列表来自 `CodingView.available_models`** —— 由**后台拉取**的目录填充：`main` 在起屏**前**只从 registry 摘出要拉的 `(api_base, api_key)`（`fetch_targets`：每个已登录 provider + env 直连端点），起屏**后** `rt.spawn` 一个后台任务 `ProviderRegistry::fetch_all`（`JoinSet` 并发，5s 超时），结果经 `mpsc` 送回 `app_loop`，由它 `apply_model_cache` 写回 registry 并**自发刷一次视图**（无 `Request`）。**模型名只有「该端点 `/v1/models` 的目录」这一个来源**（`/login` 也拉一次该 provider 的目录取第一条当起始模型）—— 代码里没有任何写死的模型名，拉不到就没有那一家，**不做静态回退**。候选 = **所有已登录 provider 已拉到的目录** + env 直连端点按 base 取的目录，**按 `(provider, model)` 去重**（同名 id 跨 provider **各占一行** —— 按 id 去重会把其中一条吃掉，用户既看不到也选不到）+ 当前正在跑的模型。每条是 `ModelEntry { provider, model, current }`：浮层显示 `provider/model`，归属未知（无 `cfg.provider`，如 env 直连）时退化为裸模型名，当前那条缀 `[current]`。**正在跑那条的归属取 `cfg.provider`（权威）**，不靠反查 —— 接线器的 model 就是用它那套凭证建出来的。**起屏不再等网络**（开屏即用；例外是「有凭证、无模型名」的启动期同步拉取，其失败在 TUI 下降级为无模型启动，见上）；**渲染路径一次 HTTP 都不发**（重绘不得触发 HTTP）—— registry 的写与 `build_view` 的读同在 app 循环那一线程，是唯一写者 | `apps/ys-agent/src/{provider,view,main,app_loop}.rs` |
+| M9 | **跨 provider 选模型**：候选是多个 provider 的并集，故归属**显式带过来** —— `Request::SetModel` 带 `provider: Option<String>`（浮层选中时由 UI 带上；`/model provider/model` 限定名由 `capabilities::set_model` 拆出，**仅当 `/` 前逐字命中已知 provider 名**才拆，否则网关那种 `vendor/model` 形态的 id 会被误切）。**只有裸模型名**才回退 `ProviderRegistry::provider_for_model` 反查 —— 它遍历 `model_cache`（`HashMap`，迭代顺序不确定）返回第一个含该 id 的 provider，**同名 id 的归属是任意的**，会静默把端点切到错的一家。归属与当前 provider 不同则**连端点一起切**（api_base / api_key / provider，取自该 provider 的 auth 条目）。目录里都没有的手敲名字**保持当前 provider 不变** —— 只改 `config.model` 会把 A 家的模型名发到 B 家的 base | `apps/ys-agent/src/capabilities.rs`；`crates/ys-protocol/src/request.rs` |
 | M5 | **`Action::Abort` 目前是保留变体**：`parse()` 不产出它；Ctrl+C / Esc 在 `handle_key` 里直接投 `Boundary::Abort`。留作将来 `/abort`。turn 中 Ctrl+C 是**两段式**（第一次取消、第二次退出），见 M17 | `ys-tui-coding/src/commands.rs` |
 | M6 | **`app_loop` 的回合失败只落日志、不刷 transcript**：`BasicLoop` 返回错误前已发 `RunFailed`（UI 已看到 Error 行）；**开跑前**的无模型错误由 `Agent::run_turn` 自己发同一条 `RunFailed`（不启动循环，但终局事件不变量照旧） | `app_loop::run`、`ys-runtime::agent` |
 | M7 | **`/new` 后 `session_started` 重置**（状态行时长据此归零） | `app_loop::run` |
 | M8 | **`export` 为同步 `std::fs::copy`**：会话是本地小文件；把一个非 `Sync` 的 `&Wiring` 借进 app 循环的 future 跨 `await` 会让整个循环不再 `Send`、无法 `spawn` | `capabilities::export` |
 | M10 | **`/skills` 命令（skills 特性落地后补）**：TUI 浮层列全部 skill（`/command  — description`，按 `command` 升序、**排除被内置命令遮蔽的**——与 `/` 浮层同一条规则），选中后**回填输入框** `/<command> `（尾随空格）而**不发 `Request`**：skill 常带参数（`/git-status --short`），用户补完再回车；`-p` / `--json` 无 TUI，不涉及此路。为此 `resolve_prompt` 的返回类型由 `Result<Request, _>` 改为 **`Result<PromptOutcome, _>`**（`PromptOutcome::Request` \| `PromptOutcome::Prefill(String)`），`run_prompt` 据此分支「发送」或「回填输入框」。选项文本与 `/` 补全**共用** `completion::skill_label` —— `Prompter::select` 只回传**显示串**，反解回 `command` 靠的就是这条格式（**故它是承重的**） | `ys-tui-coding/src/{commands,prompter,run,completion}.rs` |
-| M11 | **`/new` 惰性不预建会话文件**：默认新会话 + 显式 `--resume` 落地后 `latest_session_path` 已删，「预建空文件以免重启选回旧文件」的旧理由失效 —— `/new` 只换 `session` 句柄，新文件首次 `append` 才落盘（旧文件保留） | `apps/coding-agent/src/{wiring,capabilities}.rs`；见 `docs/design-final/session-default-new.md` |
+| M11 | **`/new` 惰性不预建会话文件**：默认新会话 + 显式 `--resume` 落地后 `latest_session_path` 已删，「预建空文件以免重启选回旧文件」的旧理由失效 —— `/new` 只换 `session` 句柄，新文件首次 `append` 才落盘（旧文件保留） | `apps/ys-agent/src/{wiring,capabilities}.rs`；见 `docs/design-final/session-default-new.md` |
 | M12 | **`chat_block() -> Block<'static>`**：Chat 内区统一取自同一 `Block` 实例的 `inner(area)` —— `max_scroll_offset_at` 与 `draw_transcript` 共用同一构造，杜绝各处手写 `saturating_sub(2)` 漂移（`inner_h` 漏改是合法 `usize` 减法、编译器不抓） | `ys-tui-coding/src/draw.rs` |
 | M13 | **表格行判定 `is_table_line`**：行内含 `│┌┬┐├┼┤└┴┘` 任一即视为表格行（**不含 `─`**）；raw 路径按 `\n` **原样切行、无样式、不预折行**（正文折行归消费方 `Paragraph`，预折行会把单词 / URL 从中间截断）。`tui_markdown::` 路径**只出现在** `md.rs` 与 `styles.rs`（可 grep 断言） | `ys-tui-coding/src/md.rs` |
 | M14 | **缓存 + 节流状态落在 `RenderCache` 内**：键 `(槽下标, src.len(), width)`；`now: Instant` **由调用方注入**（缓存内不调 `Instant::now()`，否则无法确定性单测）；`RENDER_THROTTLE = 100ms`；单条 > `MAX_CACHED_SRC`(256 KiB) 渲染进 `scratch` 暂存并返回、**不写 slot**（真的不入缓存）；`finish(idx)` 由 `App::finish_turn` 调用，而 `finish_turn` **只在 `RunFinished` / `RunFailed` 两个分支**被调 —— **不是每帧**（每帧调会让每条消息每帧整条重解析，缓存完全失效） | `ys-tui-coding/src/{cache,app}.rs` |
 | M15 | **panic hook 的 `panic_hook_body<T>(restore, delegate, info)` 泛型化**：泛型 `T` 是为**可单测**（`PanicHookInfo` 无法在测试里构造，单测传一个假 `T` 即可断言「先恢复、后 delegate」）；`restore_sequence()` 由 `exit_payload`（正常退出）与 panic hook **共用**（四条命令各改一个互不相干的模式位；唯一先后约束是「退 alt-screen 必须在回放段之前」—— 回放落点靠 `?1049l` 恢复） | `ys-tui-coding/src/run.rs` |
 | M16 | **绘制路径不得 panic**：`push_non_assistant` 的 `Assistant` 分支从 `unreachable!()` 改为**降级为 raw** + `debug_assert!(false, …)`（测试期大声、生产期降级）—— 绘制 panic 会把终端留在 raw mode（§14.7）。该分支正常不可达（两个调用点都提前分流 Assistant） | `ys-tui-coding/src/draw.rs` |
 | M17 | **turn 中 Ctrl+C 两段式**（ADR-0031）：第一次投 `Boundary::Abort` + 写一行 transcript 回执「再按一次 Ctrl-C 退出」；第二次 `should_quit = true`（与 Ctrl-D 同一条退出路径）。标记 `App.abort_requested` **随回合生命周期复位**（进 turn 的三处 + `finish_turn`），否则上一回合按过的 Ctrl-C 会让下一回合的第一次直接退出 | `ys-tui-coding/src/{events,app}.rs` |
-| M18 | **退出后打 `session: <id>`**（ADR-0032）：TUI 退出（alt-screen 已恢复、**一行退出摘要**已写回主屏）后由 `main` 往 **stderr** 写一行 `session: <id>`，与 `-p` / `--json` 同文案同去处；只在**已落盘**时打（惰性新会话没跑过回合就没有文件）。会话号取自 `app_loop::SessionPathHandle` —— 启动态由 `run_interactive` 从 `Wiring` 播种、`/new` 后由 app 循环刷新，**不等 app 线程收摊**（长回合中途退出时正卡在模型调用里，等就取不到） | `apps/coding-agent/src/{main,app_loop}.rs` |
-| M19 | **`/resume` 运行期切换会话**（ADR-0033，取代 ADR-0026 决策 6）：无参 → 浮层（候选挂 `App.pending_sessions`，由 `resolve_session_pick` 决策、标签含**完整 id** 以供反解、Esc 取消、空列表只提示不弹浮层）；有参 → 直切。app 侧 `resume_session` **可失败步全部前置**（解析 → 读 meta → 纯解析模型四字段 → 构建候选 model），`wiring.resume_into` **open 成功才替换**句柄（失败 ⇒ 当前会话全不变）。UI 侧回放经 `Outbound::SessionResumed` → `reset_for_replay()` + `replay_lines()`，**必须显式 `RenderCache::reset()`**（回放是本 app **第一个**清屏/缩短 transcript 的操作）。启动期 `--resume` 复用同一通路、顺带修掉空屏（出站顺序 `SessionResumed` 先于启动提示）。**`-p` / `--json` 不受影响**（不收 `Outbound`） | `ys-protocol/src/{session,request,lib}.rs`；`ys-tui-coding/src/{cache,transcript,commands,prompter,app,run,lib}.rs`；`apps/coding-agent/src/{wiring,capabilities,main,app_loop,sessions}.rs`；`apps/coding-agent/tests/resume_cli.rs`；见 `docs/design-final/runtime-resume.md` |
+| M18 | **退出后打 `session: <id>`**（ADR-0032）：TUI 退出（alt-screen 已恢复、**一行退出摘要**已写回主屏）后由 `main` 往 **stderr** 写一行 `session: <id>`，与 `-p` / `--json` 同文案同去处；只在**已落盘**时打（惰性新会话没跑过回合就没有文件）。会话号取自 `app_loop::SessionPathHandle` —— 启动态由 `run_interactive` 从 `Wiring` 播种、`/new` 后由 app 循环刷新，**不等 app 线程收摊**（长回合中途退出时正卡在模型调用里，等就取不到） | `apps/ys-agent/src/{main,app_loop}.rs` |
+| M19 | **`/resume` 运行期切换会话**（ADR-0033，取代 ADR-0026 决策 6）：无参 → 浮层（候选挂 `App.pending_sessions`，由 `resolve_session_pick` 决策、标签含**完整 id** 以供反解、Esc 取消、空列表只提示不弹浮层）；有参 → 直切。app 侧 `resume_session` **可失败步全部前置**（解析 → 读 meta → 纯解析模型四字段 → 构建候选 model），`wiring.resume_into` **open 成功才替换**句柄（失败 ⇒ 当前会话全不变）。UI 侧回放经 `Outbound::SessionResumed` → `reset_for_replay()` + `replay_lines()`，**必须显式 `RenderCache::reset()`**（回放是本 app **第一个**清屏/缩短 transcript 的操作）。启动期 `--resume` 复用同一通路、顺带修掉空屏（出站顺序 `SessionResumed` 先于启动提示）。**`-p` / `--json` 不受影响**（不收 `Outbound`） | `ys-protocol/src/{session,request,lib}.rs`；`ys-tui-coding/src/{cache,transcript,commands,prompter,app,run,lib}.rs`；`apps/ys-agent/src/{wiring,capabilities,main,app_loop,sessions}.rs`；`apps/ys-agent/tests/resume_cli.rs`；见 `docs/design-final/runtime-resume.md` |
 | M20 | **模态选择器带常驻筛选输入框**：`select_modal`（`run.rs`）在候选列表**之上**加一行输入框 —— 打开即可敲字，大小写不敏感**子串**匹配**整条候选串**，↑↓ 在**过滤后**的列表里移动，Enter 确认（**无匹配时不动作**，取消的唯一出口是 Esc），Esc 取消；`Backspace/Delete/←→/Home/End` 与 `Paste` 编辑筛选串。空查询 ⇒ 过滤结果 = 全体 ⇒ 行为与「纯列表」逐字一致。四个模态命令（provider / model / skill / session）**共用** `select_modal`，故筛选对它们一并生效。两条纯函数（`filter_indices` / `clamp_selection`）与 `modal_move` 并列抽出，理由相同：模态循环要真终端，语义只能靠纯函数钉进单测 —— 尤其 `clamp_selection`，查询收窄后不收敛 `selected` 会让 `filtered[selected]` 越界 panic。**筛选框为空时显示占位文案「输入以筛选…」**（可筛选这件事在输入框里说，**不进标题** —— 标题塞提示会把框撑到 60+ 列，窄终端下反被裁掉） | `crates/ys-tui-coding/src/{run,draw}.rs` |
-| M21 | **`/effort` 不镜像本地状态，且设置走模型重建**：① 与 `/thinking` 不同，`/effort <level>` **不经**「本地先写一行 + 镜像 Request」——档位真值在 app 侧 `Config.effort`，TUI 只读 `CodingView.effort`；本地先改会让 UI 早于 app 显示一个**尚未重建模型**的档位，命令成功与否也无从区分。无参显示是纯本地读快照。② 档位**随会话 meta 持久化**（`SessionMeta.effort`）：它描述「本会话想用什么思考深度」，与 `/thinking` 的显示偏好同属会话级状态；`/new` 不重置（同 `thinking_visible`），`/resume` 从目标 meta 还原并重建，`-p` / `--json` **只读不写**（不覆盖既有会话）。③ 有效档位经 `Config::effective_reasoning_effort()`（会话覆盖优先，否则配置默认 `high`）交给 `ProviderCompat::effort_for(model, ..)`（provider 级能力位 + 模型级代际两层门控，并按方言折叠），产出写进 `OpenAICompatibleConfig.reasoning_effort`；只有**重建 model** 才能进请求；`set_effort` 与 `set_model` 同路径（无凭证 ⇒ `wiring.set_model(None)`），故下一个回合（含 subagent / compact 的工厂构造）自动继承，回合内不热切换 | `ys-tui-coding/src/{commands,events,view}.rs`；`apps/coding-agent/src/{config,capabilities,app_loop,main,view}.rs`；`crates/ys-protocol/src/request.rs`；`crates/ys-session/src/meta.rs`；见 `docs/design-final/effort.md` |
-| M22 | **`/clear`：清屏 + 清空上下文，旧会话文件保留**：TUI 侧 `parse` 把 `/clear` 映射为 `Action::Request(Request::ClearSession)`；app 侧 `capabilities::clear_session` 复用 `Wiring::new_session()`（**换一个新会话文件**，旧文件一个字节不动 ⇒ 可 `/resume` 找回，也留给事后分析）。**不用 `Session::clear()`**：`JsonlSession::append` 每次都把内存里的 messages 全量重写目标文件，原地清空后再发一条消息，文件就被重写成只剩新消息，旧内容永久丢失。成功时 app 先发 `Outbound::SessionCleared`（UI 见它即 `App::reset_for_replay()` 清屏 —— 同一函数包含 `RenderCache` / 布局记忆 / 选区的重置），**再**发 `Output` 提示行；失败时只有 `Output` 错误行，屏上内容不动。回合中敲 `/clear`：当场给一行「已请求清空，将在本回合结束后执行…」，`Request` 照常投出、由 `request_rx` 在回合边界被消费（不改投 `Boundary`），当场**不清屏**（否则正在跑的回合输出会被抹掉）。与 `/new` 的差别：`/clear` 清屏，`/new` 不清；两者都保留旧会话文件 | `ys-protocol/src/request.rs`；`ys-tui-coding/src/{commands,app,events,cache}.rs`；`apps/coding-agent/src/{capabilities,app_loop}.rs` |
+| M21 | **`/effort` 不镜像本地状态，且设置走模型重建**：① 与 `/thinking` 不同，`/effort <level>` **不经**「本地先写一行 + 镜像 Request」——档位真值在 app 侧 `Config.effort`，TUI 只读 `CodingView.effort`；本地先改会让 UI 早于 app 显示一个**尚未重建模型**的档位，命令成功与否也无从区分。无参显示是纯本地读快照。② 档位**随会话 meta 持久化**（`SessionMeta.effort`）：它描述「本会话想用什么思考深度」，与 `/thinking` 的显示偏好同属会话级状态；`/new` 不重置（同 `thinking_visible`），`/resume` 从目标 meta 还原并重建，`-p` / `--json` **只读不写**（不覆盖既有会话）。③ 有效档位经 `Config::effective_reasoning_effort()`（会话覆盖优先，否则配置默认 `high`）交给 `ProviderCompat::effort_for(model, ..)`（provider 级能力位 + 模型级代际两层门控，并按方言折叠），产出写进 `OpenAICompatibleConfig.reasoning_effort`；只有**重建 model** 才能进请求；`set_effort` 与 `set_model` 同路径（无凭证 ⇒ `wiring.set_model(None)`），故下一个回合（含 subagent / compact 的工厂构造）自动继承，回合内不热切换 | `ys-tui-coding/src/{commands,events,view}.rs`；`apps/ys-agent/src/{config,capabilities,app_loop,main,view}.rs`；`crates/ys-protocol/src/request.rs`；`crates/ys-session/src/meta.rs`；见 `docs/design-final/effort.md` |
+| M22 | **`/clear`：清屏 + 清空上下文，旧会话文件保留**：TUI 侧 `parse` 把 `/clear` 映射为 `Action::Request(Request::ClearSession)`；app 侧 `capabilities::clear_session` 复用 `Wiring::new_session()`（**换一个新会话文件**，旧文件一个字节不动 ⇒ 可 `/resume` 找回，也留给事后分析）。**不用 `Session::clear()`**：`JsonlSession::append` 每次都把内存里的 messages 全量重写目标文件，原地清空后再发一条消息，文件就被重写成只剩新消息，旧内容永久丢失。成功时 app 先发 `Outbound::SessionCleared`（UI 见它即 `App::reset_for_replay()` 清屏 —— 同一函数包含 `RenderCache` / 布局记忆 / 选区的重置），**再**发 `Output` 提示行；失败时只有 `Output` 错误行，屏上内容不动。回合中敲 `/clear`：当场给一行「已请求清空，将在本回合结束后执行…」，`Request` 照常投出、由 `request_rx` 在回合边界被消费（不改投 `Boundary`），当场**不清屏**（否则正在跑的回合输出会被抹掉）。与 `/new` 的差别：`/clear` 清屏，`/new` 不清；两者都保留旧会话文件 | `ys-protocol/src/request.rs`；`ys-tui-coding/src/{commands,app,events,cache}.rs`；`apps/ys-agent/src/{capabilities,app_loop}.rs` |
 
 ---
 
@@ -548,8 +548,8 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 | 资产 | 处置 |
 |---|---|
 | `crates/ys-channel` 全部单测（15 条） | **删**（`Inbox`/`Intent`/`QueueMode` 语义消失）；`Envelope`/`LifecyclePolicy` 的相关断言随之迁到 `ys-protocol` |
-| `apps/coding-agent/src/ui/`（含 `draw.rs` 的 ~500 行 `TestBackend` 断言） | **重写**进 `ys-tui-coding`（按新 pane 布局与结构化 transcript） |
-| `apps/coding-agent/src/ui/` 的 `TranscriptLine` 快照测试 | **搬**进 `ys-tui-coding/src/transcript.rs`（改为结构化形态） |
+| `apps/ys-agent/src/ui/`（含 `draw.rs` 的 ~500 行 `TestBackend` 断言） | **重写**进 `ys-tui-coding`（按新 pane 布局与结构化 transcript） |
+| `apps/ys-agent/src/ui/` 的 `TranscriptLine` 快照测试 | **搬**进 `ys-tui-coding/src/transcript.rs`（改为结构化形态） |
 | `commands/builtin.rs` 的命令单测 | **拆**：用户可见行为 → `ys-tui-coding/src/commands.rs`；能力实现 → `capabilities.rs` |
 | `ys-runtime/tests/actor_run.rs`（7 条，测 `Agent::run` 自转） | **删 / 重写**：`Agent::run` 已不存在；多回合语义改由 app 循环承担，等价测试落在 `app_loop.rs` 与 `crates/ys-runtime/tests/run_turn_boundary.rs` |
 
@@ -560,9 +560,9 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 | `crates/ys-protocol` | 45（其中 `boundary` 15） | `Boundary` FIFO / `Abort` 置位即见 / `is_aborted` 非破坏性 / Steer 不置位 / `Send+Sync` trait 对象；`Request`/`Outbound`/`Envelope` 序列化 |
 | `crates/ys-tui-coding` | 501（**当前值**） | 三 pane `TestBackend` 渲染、状态行四档宽度、输入区（多行 + 粘贴 + 中文退格）、补全浮层、命令表逐条映射、`resolve_prompt` 决策路径、`FakePrompter`、`/skills` 选择器（回填 / 遮蔽过滤 / 取消）；**本轮 md 渲染 +30**（逐项见 §9.4） |
 | `crates/ys-runtime/tests/run_turn_boundary.rs` | 5 | `run_turn` + `AgentPorts` 带 `BoundarySource` 的轮边界语义（跨 crate，不反向依赖 app） |
-| `apps/coding-agent/src/app_loop.rs` | 2 | Prompt → 事件（turn 从 1）→ View；`NewSession` → Output + 刷新快照；**残留 `Abort` 被空闲期丢弃**（变异测试钉住） |
-| `apps/coding-agent/src/capabilities.rs` | 13 | `/login`（成功 / 未知 provider / custom 无 base / 回退）、`/logout`、`/model`（成功 / 缺凭证置空）、`/new`、`/compact`、`/export`（含**自拷贝护栏**变异测试） |
-| `apps/coding-agent/src/logging.rs` | 5 | 追加语义、父目录自建、不可写静默、无 HOME、`[unix秒]` 前缀 |
+| `apps/ys-agent/src/app_loop.rs` | 2 | Prompt → 事件（turn 从 1）→ View；`NewSession` → Output + 刷新快照；**残留 `Abort` 被空闲期丢弃**（变异测试钉住） |
+| `apps/ys-agent/src/capabilities.rs` | 13 | `/login`（成功 / 未知 provider / custom 无 base / 回退）、`/logout`、`/model`（成功 / 缺凭证置空）、`/new`、`/compact`、`/export`（含**自拷贝护栏**变异测试） |
+| `apps/ys-agent/src/logging.rs` | 5 | 追加语义、父目录自建、不可写静默、无 HOME、`[unix秒]` 前缀 |
 
 ### 9.3 变异测试（本次重点）
 
@@ -613,15 +613,15 @@ workspace 975 → 1005 passed，ignored 7 → 8（新增的 1 个 `ignore` 是 `
 | `crates/ys-protocol/src/request.rs` | `SetEffort { Some(..) }` / `{ None }` 双向往返；老 JSON 形态仍可反序列化（外部标签 + 小写拼写） | 删 `None` 形态的往返 ⇒ 真实信道上清除请求解析失败；改变体标签 ⇒ legacy 用例 |
 | `crates/ys-session/src/meta.rs` | `effort` 往返（落盘为小写）；缺键 / `null` ⇒ `None`，旧首行仍可反序列化 | 删 `#[serde(default)]` / 把字段改成非 `Option` ⇒ 缺键用例 |
 | `adapters/model-openai-compatible/src/lib.rs` | `reasoning_effort` 显式值时原样序列化、`None` 时整个字段不出现；`constructors_pin_reasoning_effort_support` 钉住哪些 provider 声明支持（当前 `opencode-go` 与 `glm`），`effort_dialect_defaults_to_verbatim` 钉住默认方言 | 去掉 `skip_serializing_if` ⇒ 默认请求多出 `null`；关掉 `opencode-go` 能力位 ⇒ 构造器用例 |
-| `apps/coding-agent/src/capabilities.rs` | `set_effort` 保存 + 重建（factory 收到有效档位）+ 输出 `effort: high`；`None` 清除覆盖并输出配置默认 `high`；无凭证 ⇒ `wiring.model == None`；不发该字段时（provider 级或模型代际级）仍保存并给 warning，文案含 provider 与 model；`/resume` 从目标 meta 还原并重建 | 只写 `config.effort` 不重建 ⇒ factory 断言；无凭证仍保留旧 model ⇒ 置空断言；漏 `cfg.effort = effort` ⇒ resume 用例；把 `accepts_reasoning_effort()` 换回 `supports_reasoning_effort()` ⇒ 无法解析模型的 warning 用例 |
-| `apps/coding-agent/src/app_loop.rs` | `SetEffort` 臂产出 `Output` + 刷新 `View.effort`；`None` 清除覆盖后视图回到默认 `high`；`every_request_variant_is_handled` 覆盖该变体；回合末写入 / `/new` 保留 | 漏 `SetEffort` 臂 ⇒ `match` 不穷尽编译失败；只改 config 不刷视图 ⇒ `set_effort_updates_view`；回合末不写 ⇒ meta 用例 |
-| `apps/coding-agent/src/{main,view}.rs` | `finalize_turn_meta` 三态（写入 / 清除 / 不写）；启动期 `restore_effort_from_meta`；`CodingView.effort` 透传**有效**档位（覆盖或配置默认） | 无条件写 ⇒ 三态用例；视图写死 `None` ⇒ `test_build_view_passes_effort` |
+| `apps/ys-agent/src/capabilities.rs` | `set_effort` 保存 + 重建（factory 收到有效档位）+ 输出 `effort: high`；`None` 清除覆盖并输出配置默认 `high`；无凭证 ⇒ `wiring.model == None`；不发该字段时（provider 级或模型代际级）仍保存并给 warning，文案含 provider 与 model；`/resume` 从目标 meta 还原并重建 | 只写 `config.effort` 不重建 ⇒ factory 断言；无凭证仍保留旧 model ⇒ 置空断言；漏 `cfg.effort = effort` ⇒ resume 用例；把 `accepts_reasoning_effort()` 换回 `supports_reasoning_effort()` ⇒ 无法解析模型的 warning 用例 |
+| `apps/ys-agent/src/app_loop.rs` | `SetEffort` 臂产出 `Output` + 刷新 `View.effort`；`None` 清除覆盖后视图回到默认 `high`；`every_request_variant_is_handled` 覆盖该变体；回合末写入 / `/new` 保留 | 漏 `SetEffort` 臂 ⇒ `match` 不穷尽编译失败；只改 config 不刷视图 ⇒ `set_effort_updates_view`；回合末不写 ⇒ meta 用例 |
+| `apps/ys-agent/src/{main,view}.rs` | `finalize_turn_meta` 三态（写入 / 清除 / 不写）；启动期 `restore_effort_from_meta`；`CodingView.effort` 透传**有效**档位（覆盖或配置默认） | 无条件写 ⇒ 三态用例；视图写死 `None` ⇒ `test_build_view_passes_effort` |
 | `crates/ys-tui-coding/src/{commands,events,app,cache}.rs` | 命令表 17 条；`/effort` 四形态（无参本地、合法档位、`default`、非法值）；无参恰好一条 System 行且不发请求；有参只发一条 `SetEffort`、不改 transcript；`/status` 用规范拼写；`/clear` 映射到 `Request::ClearSession`、空闲时不写本地提示行、回合中照常投请求**不投 `Boundary`**、当场只多一条提示行；`Outbound::SessionCleared` 清屏且使 md 缓存失效；`/clear` 前后的旧会话文件逐字节不变 | 删 `default` 分支 ⇒ 四形态用例；把 `/effort` 接进 `/thinking` 的镜像路径 ⇒ 事件用例；删 `dispatch` 里 `/clear` 的 `is_turning` 提示行 ⇒ 回合中用例；把 `/clear` 改成 `Session::clear()` ⇒ 旧文件保留用例 |
 | `crates/ys-protocol/src/boundary.rs` | `Compact` 不置 `aborted`、参与 FIFO、`Debug` 不泄露正文 | 把 `push` 的 `Abort` 判定放宽到 `Compact` ⇒ abort 用例 |
 | `crates/ys-loop/src/basic.rs` | 轮边界收到 `Compact` ⇒ 就地压（**不判阈值**）+ `purpose=Compaction` 上报 + 本轮只跑一轮；**收场前**收到 `Compact` ⇒ 压了但 `rounds` 不增 | 删 `Boundary::Compact` 臂 ⇒ 不压缩；把它设成 `consumed = true` ⇒ `rounds` 1→2 |
 | `crates/ys-tui-coding/src/events.rs` | 回合中 `/compact` ⇒ 投 `Boundary::Compact`、**不**投 `Request`、当场出一行反馈；空闲 `/compact` ⇒ 仍投 `Request::Compact` | 删 `is_turning` 分流分支 ⇒ 回合中用例；去掉守卫 ⇒ 空闲用例 |
-| `apps/coding-agent/src/app_loop.rs` | 回合中投 `Boundary::Compact` ⇒ 本回合出站序列里出现 `ContextCompacted`（不等回合结束） | 删 `Compact` 臂 ⇒ 不压缩 ⇒ 红 |
-| `apps/coding-agent/src/{capabilities,app_loop}.rs` | `clear_session` 换新会话文件且**旧文件逐字节不变**；成功返回 `(lines, true)`、失败返回 `(一行错误, false)`；`ClearSession` 臂的 `SessionCleared` 排在 `Output` **之前**、失败时**不发** `SessionCleared`（`clear_session_failure_sends_no_session_cleared`）；与 `/new` 一样切新 debug 文件并重置 `session_started` | 把 `true` 改成 `false` ⇒ 顺序 / 清屏断言变红；失败臂也发 `SessionCleared` ⇒ 失败路径用例（`clear_session_reports_failure_without_clearing` + `clear_session_failure_sends_no_session_cleared`）；退回 `Session::clear()` ⇒ 旧文件保留用例 |
+| `apps/ys-agent/src/app_loop.rs` | 回合中投 `Boundary::Compact` ⇒ 本回合出站序列里出现 `ContextCompacted`（不等回合结束） | 删 `Compact` 臂 ⇒ 不压缩 ⇒ 红 |
+| `apps/ys-agent/src/{capabilities,app_loop}.rs` | `clear_session` 换新会话文件且**旧文件逐字节不变**；成功返回 `(lines, true)`、失败返回 `(一行错误, false)`；`ClearSession` 臂的 `SessionCleared` 排在 `Output` **之前**、失败时**不发** `SessionCleared`（`clear_session_failure_sends_no_session_cleared`）；与 `/new` 一样切新 debug 文件并重置 `session_started` | 把 `true` 改成 `false` ⇒ 顺序 / 清屏断言变红；失败臂也发 `SessionCleared` ⇒ 失败路径用例（`clear_session_reports_failure_without_clearing` + `clear_session_failure_sends_no_session_cleared`）；退回 `Session::clear()` ⇒ 旧文件保留用例 |
 | `scripts/doc-consistency.sh` | architecture.md 命令表含 `/effort` 与 `/clear` 且计数为 17 条 | 计数回退 / 命令表漏行 ⇒ 脚本非零退出 |
 
 ---
@@ -700,7 +700,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 三条生产改动：① `max_rounds` 可配 + **wall-clock 预算**；② 一次性**完工复核**；③ 适配器模型调用**超时 + 有界重试**。
 **零 `ys-protocol` 改动、零 `BasicLoop` 改动、零 core crate 改动**（复核的 UI 呈现只改 `ys-tui-coding` 的渲染分支）。
 
-### 11.1 配置层：四个取数口（`apps/coding-agent/src/config.rs`）
+### 11.1 配置层：四个取数口（`apps/ys-agent/src/config.rs`）
 
 | 取数口 | `config.json` 键 | 缺省 | 校验 |
 |---|---|---|---|
@@ -713,7 +713,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 - `max_rounds` **刻意与库默认分离**：`RunLimits::default().max_rounds` 保持 `10`（库的保守默认），app 的产品默认是 `u32::MAX`（不设）。
 - `model_retry` / `model_timeout` 是**回合 / 进程属性**，落顶层对象段，**不做「按 model 的 map」**（同 `max_rounds` 的理由：重试 / 超时不属于某个 model 的方言）。
 
-### 11.2 limits 注入（`apps/coding-agent/src/main.rs`）
+### 11.2 limits 注入（`apps/ys-agent/src/main.rs`）
 
 - `resolve_limits` 只注入三行：`context_window` / `compaction` / `max_rounds`（本轮新增最后一行）。**`model_retry` / `model_timeout` 不经 `resolve_limits`** —— 它们是适配器构造参数，经模型工厂 `Config::set_model_factory`（定义于 `config.rs`，由 `main.rs` 调用；`with_retry(cfg.model_retry())` / `with_timeouts(cfg.model_timeout())` 的调用在 `main.rs` 的工厂闭包内）显式传入（生产路径**总是**显式调用，故生效的是 app 侧常量）。
 - `resolve_limits` 是 TUI / `-p` / `--json` 三入口**唯一** limits 接线点，一处修复三模式。
@@ -765,13 +765,13 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 
 | 落点 | 条数 | 覆盖 |
 |---|---|---|
-| `apps/coding-agent/src/follow_up.rs` | 4 | `Review` 恒不复核 / 非 `Completed` 不续 / 门槛两侧边界 / 复核输入逐字节 `== REVIEW_PROMPT` |
-| `apps/coding-agent/src/app_loop.rs` | 11 | 复核正例（主回合 5 轮 ⇒ 恰一个复核回合）/ 纯文本·`Cancelled`·`MaxRounds`·`Truncated` 不复核 / **不问第二次** / 跨回合残留 `Abort` 不取消复核 / 标题不被复核覆盖 / 复核回合不交自己的输入作标题 / wall-clock 到点发说明行 + `Cancelled` / `max_rounds = u32::MAX` 不被核心默认 10 截断 |
-| `apps/coding-agent/src/config.rs` | 6 | 四个取数口的采纳 / 非法值逐条丢弃 / 重试·超时逐字段独立 |
-| `apps/coding-agent/src/main.rs` | 4（含 1 条更新） | `resolve_limits` 注入 `max_rounds` 与缺省 `u32::MAX` / `single_turn_exit_code`（`Cancelled ⇒ 1`）/ `budget_exhaustion_cancels_single_turn` / 适配器与 app 侧默认常数不漂移 |
+| `apps/ys-agent/src/follow_up.rs` | 4 | `Review` 恒不复核 / 非 `Completed` 不续 / 门槛两侧边界 / 复核输入逐字节 `== REVIEW_PROMPT` |
+| `apps/ys-agent/src/app_loop.rs` | 11 | 复核正例（主回合 5 轮 ⇒ 恰一个复核回合）/ 纯文本·`Cancelled`·`MaxRounds`·`Truncated` 不复核 / **不问第二次** / 跨回合残留 `Abort` 不取消复核 / 标题不被复核覆盖 / 复核回合不交自己的输入作标题 / wall-clock 到点发说明行 + `Cancelled` / `max_rounds = u32::MAX` 不被核心默认 10 截断 |
+| `apps/ys-agent/src/config.rs` | 6 | 四个取数口的采纳 / 非法值逐条丢弃 / 重试·超时逐字段独立 |
+| `apps/ys-agent/src/main.rs` | 4（含 1 条更新） | `resolve_limits` 注入 `max_rounds` 与缺省 `u32::MAX` / `single_turn_exit_code`（`Cancelled ⇒ 1`）/ `budget_exhaustion_cancels_single_turn` / 适配器与 app 侧默认常数不漂移 |
 | `adapters/model-openai-compatible/tests/retry.rs` | 15 | 回环 TCP：空闲超时上报 / `429` 后成功 / `x-should-retry` 双向定论 / 额度否决 `429` / `Retry-After` 超硬上限放弃 / 吐 delta（含 thinking）后不重 / 确定性 4xx 不重 / 重试日志可见 / 两组默认常数 pinned / `max_attempts = 0` / 注入 client 保超时 |
 | `crates/ys-tui-coding/src/app.rs` | 7 | 判别式两侧（`!is_turning` ⇒ `System` 行 + 点亮；`is_turning` ⇒ `User` 行）+ 回显抑制路径不受影响；`pending_echo_texts` 迟到回声认领四条（§11.6 已记为 as-built）：迟到的排队回声不被误标 `System` / 连续排队提交都被认领 / 排队回合保持 `is_turning` / 与复核回合撞车时仍能认领 |
-| `apps/coding-agent/tests/budget_exit.rs` | 4 | **子进程级**（真实二进制）：`-p` / `--json` 预算到点非零退出 / 说明行落 stderr / `--json` 的 stdout 每行皆合法 JSON（说明行不污染）/ 正常路径退出码 0 |
+| `apps/ys-agent/tests/budget_exit.rs` | 4 | **子进程级**（真实二进制）：`-p` / `--json` 预算到点非零退出 / 说明行落 stderr / `--json` 的 stdout 每行皆合法 JSON（说明行不污染）/ 正常路径退出码 0 |
 
 ---
 
@@ -787,7 +787,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 
 ### 12.B 设计层缺口
 
-- **预算管不住在途模型调用**（`apps/coding-agent/tests/budget_exit.rs` 实证）：`Boundary::Abort` **只在轮边界被 `BasicLoop` 读取** —— Step 1 入口（`crates/ys-loop/src/basic.rs:137`）、Step 3 模型调用前（`basic.rs:174`）、轮边界 `take()`（`basic.rs:292`，`Abort` 分支在 `:303`）；而**模型调用发生在 Step 6**（`basic.rs:348`）。若该调用不返回，预算到点推入的 `Abort` **不会被观察** ⇒ 该调用实际由**适配器的流空闲超时**（`stream.rs:123` 的 `tokio::time::timeout(idle, …)`，默认 120s）界住。预算不打断在途模型调用；最坏 = **一次在途模型调用**（由该空闲超时界住）。
+- **预算管不住在途模型调用**（`apps/ys-agent/tests/budget_exit.rs` 实证）：`Boundary::Abort` **只在轮边界被 `BasicLoop` 读取** —— Step 1 入口（`crates/ys-loop/src/basic.rs:137`）、Step 3 模型调用前（`basic.rs:174`）、轮边界 `take()`（`basic.rs:292`，`Abort` 分支在 `:303`）；而**模型调用发生在 Step 6**（`basic.rs:348`）。若该调用不返回，预算到点推入的 `Abort` **不会被观察** ⇒ 该调用实际由**适配器的流空闲超时**（`stream.rs:123` 的 `tokio::time::timeout(idle, …)`，默认 120s）界住。预算不打断在途模型调用；最坏 = **一次在途模型调用**（由该空闲超时界住）。
 - **`-p` / `--json` 说明行落点与计划不符**：exec-plan 写 `Outbound::Output`，实际走 **stderr**（`main.rs::run_single_turn`）—— 因为该路径**无 outbound 信道**；这是「stdout 承载模型增量 / JSON 流必须保持干净」的必然结果（`tests/budget_exit.rs` 用例 2 钉住）。
 - **记账**（指向既有 ADR，不展开）：细阀换粗阀（`MAX_CONSECUTIVE_ERRORS` 空分支仍在 —— `basic.rs:14` 常量、`basic.rs:517` 空体只有注释）；`Cancelled` 三义（预算到点与 Ctrl+C 同态，靠一行说明区分）；退避不可中止（`Model::complete` 无取消入参）；重试治抖动不治停服（>~150s 故障仍终止回合）；会话 `append` 每次全量重写 JSONL（48h ≈ 10⁵ 次全文件重写）。
 
@@ -804,7 +804,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 
 ### 13.1 装配（启动期一次，之后冻结）
 
-- **父工具表 = 基础 9 元 + `bash_bg` / `subagent_async` / `subagent_send` 追加末位**（`apps/coding-agent/src/assembly.rs` 的 `AgentFactory::build()`：基础 9 元之后依次 `push`，顺序即契约）。末位保证**子 tools JSON 是父的字节前缀** ⇒ 命中 prompt cache。
+- **父工具表 = 基础 9 元 + `bash_bg` / `subagent_async` / `subagent_send` 追加末位**（`apps/ys-agent/src/assembly.rs` 的 `AgentFactory::build()`：基础 9 元之后依次 `push`，顺序即契约）。末位保证**子 tools JSON 是父的字节前缀** ⇒ 命中 prompt cache。
 - **子工具表 = 基础 9 元**（无 `subagent_async` / `subagent_send`）⇒ 派发**结构上不可能递归**（`registry.get("subagent_async")` 未命中 ⇒ 走 `tool not found`）。
 - **两份系统提示**：父（12 工具，能力边界声明改为「CAN delegate tasks to subagents」）、子（9 工具，逐字保留「no subagents」）。由 `prompt::build_system_prompt` 按**工具表派生**，不是常量。
 - **子 `RunLimits`**：与主 agent 同源（同一份 `Config`），但 `fixed_prompt_tokens` 填**子表**的真值（否则子会话系统性晚触发压缩）。
@@ -822,7 +822,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 
 - **回传**：摘要文本主体按 `MAX_SUMMARY_BYTES = 8 KiB` 做 UTF-8 安全截断；截断标记与随后由 runner 保证的 `## Files` 节不在这 8 KiB 预算内，因此最终 `summary` 可略超 8 KiB。完整转录落 `~/.yushan/subagents/`（`YUSHAN_SUBAGENTS_DIR` 覆盖口；Primary 档启动期 sweep 7 天）。
 - **完整转录**：按子会话内容块保留 `Text`、`ToolUse` 的 id/name/参数 JSON、`ToolResult` 的 id/is_error/正文。工具结果正文优先取 `CollectingSink` 中的原始 `ToolResult` 事件，只有事件缺失时才回退会话正文（turn budget 可能已把较早结果改写为降级文本）。末尾记录 `stop_reason`、取消来源、`elapsed_ms` 与诊断。
-- **失败**：子撞 `max_rounds` / 被取消 ⇒ `SubagentOutcome` 带非 `Completed` 的 `stop_reason` + `diagnostic`，渲染成一条 `Role::Harness` 消息交给投递表，**父回合不失败**。`render_outcome_text`（`apps/coding-agent/src/subagent.rs`）的正文顺序为诊断 → 摘要 → 转录路径（无诊断时摘要在前）。诊断固定以 `[diagnostic: ` 开头，控制字符替换为空格，整条最多 1024 字节并在 UTF-8 边界截断；`Cancelled` 带 `cause=parent-turn-cancelled|child-budget|unknown`，父取消优先于子预算。转录写失败不 panic，错误并入诊断；摘要保留。
+- **失败**：子撞 `max_rounds` / 被取消 ⇒ `SubagentOutcome` 带非 `Completed` 的 `stop_reason` + `diagnostic`，渲染成一条 `Role::Harness` 消息交给投递表，**父回合不失败**。`render_outcome_text`（`apps/ys-agent/src/subagent.rs`）的正文顺序为诊断 → 摘要 → 转录路径（无诊断时摘要在前）。诊断固定以 `[diagnostic: ` 开头，控制字符替换为空格，整条最多 1024 字节并在 UTF-8 边界截断；`Cancelled` 带 `cause=parent-turn-cancelled|child-budget|unknown`，父取消优先于子预算。转录写失败不 panic，错误并入诊断；摘要保留。
 - **错误分界**：发生在子回合**之前**的错误走 `SubagentRunner::spawn` 的 `Err` —— 模型名解析失败、派发次数超限（`take_dispatch_slot`）。`SubagentAsyncTool::call` 把它映射成 `ToolError::Execution`（本回合未挂载 subagent 能力同样落这一档），**没有** diagnostic 前缀。子回合一旦启动，`ChildTask::execute` 恒返回 `SubagentOutcome`（**不返回 `Err`**）：`child.run_turn` 返回 `Err` 落成 `stop_reason=Failed` 的诊断（故障不是取消 ⇒ 不带 `cause`），`AgentBuilder` 组装失败同为 `Failed` + 诊断。
 - **`model` 参数**：按名构造（`Config::build_model_for`）+ `Arc<dyn Model>` 缓存（复用连接池/TLS）；构造失败 **fail-closed**，绝不静默回退父模型。
 - **usage 上卷**：子 usage 累加进 `Arc<UsageTotals>`，回合末 drain 并追加进 `RunResult.usage` ⇒ `TurnStats` / meta / 退出码看到真实总消耗。
@@ -841,7 +841,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 ### 13.4 并行批（Step 9）
 
 - 准入：批次 `len > 1` **且每一个**工具都 `is_concurrency_safe()` ⇒ 走 `futures_util::stream::iter(..).buffer_unordered(max_parallel_tools.max(1))`（单任务内并发、完成即交出一个结果、不需 `'static`）；否则**原串行路径**。`max_parallel_tools = 0` 钳为 1。
-- 事件顺序：并行批先按原始调用顺序 emit 全部 `ToolCall`；执行阶段每个工具完成时立即 emit 对应 `ToolResult`，因此结果事件按完成顺序出现。结果同时写回原始 index，Step 9c 仍按原 `tool_calls` 顺序组装单条回喂消息。**串行批保持逐个 `C1,R1,C2,R2`**。默认 `is_concurrency_safe() == false` 是准入守卫；当前声明为 `true` 的集合是 `read` / `grep` / `find` / `ls` 与 `subagent_async` / `subagent_send`（`apps/coding-agent/src/toolset.rs` 的 `only_read_only_tools_are_concurrency_safe` 钉的是 `build_tools` 那 4 个只读工具；后两个在 `subagent.rs` 里各自声明，由 `main` 追加进父表）。`bash_bg` 虽然只登记后台任务，但它启动会 spawn 进程，仍声明 `false`。
+- 事件顺序：并行批先按原始调用顺序 emit 全部 `ToolCall`；执行阶段每个工具完成时立即 emit 对应 `ToolResult`，因此结果事件按完成顺序出现。结果同时写回原始 index，Step 9c 仍按原 `tool_calls` 顺序组装单条回喂消息。**串行批保持逐个 `C1,R1,C2,R2`**。默认 `is_concurrency_safe() == false` 是准入守卫；当前声明为 `true` 的集合是 `read` / `grep` / `find` / `ls` 与 `subagent_async` / `subagent_send`（`apps/ys-agent/src/toolset.rs` 的 `only_read_only_tools_are_concurrency_safe` 钉的是 `build_tools` 那 4 个只读工具；后两个在 `subagent.rs` 里各自声明，由 `main` 追加进父表）。`bash_bg` 虽然只登记后台任务，但它启动会 spawn 进程，仍声明 `false`。
 
 ### 13.5 已知缺口（承接 §10/§12 的口径）
 
@@ -970,7 +970,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 | `AssistantStyles::new(palette: Palette)` | 收**色板值**而非 `ThemeKind`：渲染层只需要 10 个颜色槽位，中间不出现「色板 → 主题 → 色板」的反查 | `styles.rs` |
 | `draw::chrome(app) -> Palette` | 渲染层**唯一**取色入口（`app.theme.palette()`） | `draw.rs` |
 | `App::set_theme(kind)` | **唯一**失效入口（见下） | `app.rs` |
-| `AppState.theme: Option<String>` | 全局偏好的持久化载体 | `apps/coding-agent/src/state.rs` |
+| `AppState.theme: Option<String>` | 全局偏好的持久化载体 | `apps/ys-agent/src/state.rs` |
 
 **`ThemeKind` 的解析**（`FromStr`）：大小写不敏感，`'_'` 归一化为 `'-'`；未知名返回 `ThemeParseError`，
 其 `Display` **回显输入原文**并列出全部合法名。
@@ -1156,7 +1156,7 @@ App::set_theme(kind)                       // 唯一入口
 
 - **只认「预期用例名出现在 FAILED 列表」**，不看退出码 —— 否则「过滤后 0 个用例」的 `cargo test`
   会以退出码 0 静默通过，被当成「测试抓不到」的反面（假红）。
-- **`ys-coding-agent` 没有 lib target**（单测长在 bin crate 里）⇒ 对该 crate 必须用 `--bins`；
+- **`ys-agent` 没有 lib target**（单测长在 bin crate 里）⇒ 对该 crate 必须用 `--bins`；
   `cargo test --lib` 会显示「running 0 tests」并**静默通过**。
 - 与其他组不同，theme 组**不用 `git checkout --` 还原**（注入落在尚未提交的工作区，整份还原则
   会抹掉整批改动）：它在内存里保存原文、`finally` 写回，粒度是「只还原自己动过的那一处」。
@@ -1327,7 +1327,7 @@ span 级 `fg` 覆写成 `palette.fg`，那样判据对代码行与正文同样�
 ### 15.4 落地数字
 
 - `cargo test --workspace`：**1257 passed / 0 failed / 11 ignored**。
-- 新增集成验收 `apps/coding-agent/tests/debug_log.rs`（7 个用例 + 1 个手动 golden 生成器）：
+- 新增集成验收 `apps/ys-agent/tests/debug_log.rs`（7 个用例 + 1 个手动 golden 生成器）：
   T1（debug 关零文件、既有诊断不变、stdout/stderr 不被污染）、T2（过滤 `RoundUsage` 后与
   基线 golden 逐字节相同）、T5（flush 后文件完整、末行 `run_end`、run_end 字段齐全）、
   T7（强制压缩时 `turn` 与 `compaction` 同时出现）、失败退出仍有 `run_end`、预算 Abort 的
@@ -1338,7 +1338,7 @@ span 级 `fg` 覆写成 `palette.fg`，那样判据对代码行与正文同样�
 
 ### 15.5 基准接线
 
-`apps/coding-agent/tests/e2e_bench.rs` 现在以 `-p --debug` 运行，并**优先解析本运行会话的
+`apps/ys-agent/tests/e2e_bench.rs` 现在以 `-p --debug` 运行，并**优先解析本运行会话的
 debug JSONL**（按 `run_start.pid` 选中，避免模型自起子进程的文件混入）；文本日志仅作回退。
 逐次运行与中位数汇总新增：
 
@@ -1712,32 +1712,32 @@ Mission Control」里取消勾选）；MacBook 内置键盘**没有独立 PageUp
 
 ### 19.1 父/子工具表元素数
 
-- **父表 = 12 元**：基础 9 元（`apps/coding-agent/src/toolset.rs` 的 `build_tools`）+
-  `bash_bg` / `subagent_async` / `subagent_send` **追加末位**（`apps/coding-agent/src/assembly.rs`
+- **父表 = 12 元**：基础 9 元（`apps/ys-agent/src/toolset.rs` 的 `build_tools`）+
+  `bash_bg` / `subagent_async` / `subagent_send` **追加末位**（`apps/ys-agent/src/assembly.rs`
   的 `AgentFactory::build()`）；追加段顺序即契约。
 - **子表 = 9 元**（不含 `bash_bg` / `subagent_async` / `subagent_send`）⇒ 派发**结构上**不可能递归，
   子 agent 天然没有后台能力。
 - 前缀性质：子表 JSON 是父表 JSON 的**字节前缀**（父表 = 子表去掉末尾 `]` +
   追加段 `,{bash_bg…},{subagent_async…},{subagent_send…}]`）⇒ 命中 prompt cache。
-  真实装配产物的字节级断言在 `apps/coding-agent/src/assembly.rs` 的
+  真实装配产物的字节级断言在 `apps/ys-agent/src/assembly.rs` 的
   `real_parent_table_keeps_the_child_table_as_its_byte_prefix`（元素数 + 前缀 + 追加段逐字节）
   与 `real_parent_table_ends_with_the_subagent_tools`（末位）。
-  `apps/coding-agent/src/toolset.rs` 的 `prefix_fingerprint_is_anchored_and_stable` 断言的是 12 元 + 追加段顺序 + 不含 `subagent`。
+  `apps/ys-agent/src/toolset.rs` 的 `prefix_fingerprint_is_anchored_and_stable` 断言的是 12 元 + 追加段顺序 + 不含 `subagent`。
 - **装配条件**：后台上下文未注入时父表少一项（`bash_bg`）；生产装配路径恒注入 ⇒ 父表恒为 12 元。
 
 ### 19.2 六个清理点
 
 后台命令的**注册表**（`adapters/tools-basic/src/background.rs` 的 `BackgroundTasks`，
-进程级单例经 `apps/coding-agent/src/wiring.rs` 的 `BackgroundContext` 持有）与
+进程级单例经 `apps/ys-agent/src/wiring.rs` 的 `BackgroundContext` 持有）与
 **回收机制**（app 侧的六个显式清理点）**均已落地**；六处时机各不相同：
 
 | 时机 | 落点 | 动作 |
 |---|---|---|
-| abort | `apps/coding-agent/src/app_loop.rs:1034`（`Boundary::Abort` 臂） | `kill_all(session)` |
-| 回合预算到点 | `apps/coding-agent/src/app_loop.rs:1062`（`sleep_until(deadline)` 臂，同样 push `Boundary::Abort`） | 同一路径 ⇒ 同一动作 |
-| `/new` | `apps/coding-agent/src/app_loop.rs:555`（换会话**之前**） | `kill_all(session)` + 删除该会话输出目录 |
-| `/resume` | `apps/coding-agent/src/app_loop.rs:620`（恢复成功后） | `kill_all(session)` |
-| 进程退出 | `apps/coding-agent/src/main.rs:2058` **之前**（清理调用在 `main.rs:2057`） | `kill_all(全部)`（`std::process::exit` 不跑析构 ⇒ `Drop` 兜底在此路径无效） |
+| abort | `apps/ys-agent/src/app_loop.rs:1034`（`Boundary::Abort` 臂） | `kill_all(session)` |
+| 回合预算到点 | `apps/ys-agent/src/app_loop.rs:1062`（`sleep_until(deadline)` 臂，同样 push `Boundary::Abort`） | 同一路径 ⇒ 同一动作 |
+| `/new` | `apps/ys-agent/src/app_loop.rs:555`（换会话**之前**） | `kill_all(session)` + 删除该会话输出目录 |
+| `/resume` | `apps/ys-agent/src/app_loop.rs:620`（恢复成功后） | `kill_all(session)` |
+| 进程退出 | `apps/ys-agent/src/main.rs:2058` **之前**（清理调用在 `main.rs:2057`） | `kill_all(全部)`（`std::process::exit` 不跑析构 ⇒ `Drop` 兜底在此路径无效） |
 | panic（unwind） | `impl Drop for BackgroundTasks` | 兜底杀全部进程组（`Drop` 只能用同步 kill） |
 
 - `kill_all` **按会话过滤** ⇒ 漏掉的清理点不会波及别的会话。
@@ -1749,30 +1749,30 @@ Mission Control」里取消勾选）；MacBook 内置键盘**没有独立 PageUp
 - `/new` 的删目录走 `BackgroundTasks::remove_session_dir`
   （`adapters/tools-basic/src/background.rs:587`）：只允许删 `<root>` 的**直接子目录**，
   会话 id 含路径分隔符或 `..` 一律拒绝；目录删不掉（权限 / 并发占用）**不影响控制流**。
-- **共享 sweeper**：`apps/coding-agent/src/app_loop.rs:106`
+- **共享 sweeper**：`apps/ys-agent/src/app_loop.rs:106`
   （`ensure_background_sweeper`），在 `app_loop::run`（`app_loop.rs:321`）启动 ——
   **全局 1 个** tokio 任务，100ms tick 调 `BackgroundTasks::sweep`；
   已有活着的就不重复启，注册表被丢弃后任务自行收摊（只持**弱引用**）。
-- **回合末计数**：`apps/coding-agent/src/app_loop.rs:1163` 记 debug 记录
+- **回合末计数**：`apps/ys-agent/src/app_loop.rs:1163` 记 debug 记录
   `ev = "background_tasks"`、字段 `running` = 本会话仍在跑的条数 ——
   **只进 debug 文件**，不进模型上下文、不进 transcript。
 
 ### 19.3 `/model` 的窗口来源
 
 - 窗口值与来源**成对**产出：`Config::context_window_with_source_for`
-  （`apps/coding-agent/src/config.rs:280`）在**一次判定**里同时给出两个值 ——
+  （`apps/ys-agent/src/config.rs:280`）在**一次判定**里同时给出两个值 ——
   分开两次判定会漂移，值与来源会对不上。
-- 四级来源（`ContextWindowSource`，`apps/coding-agent/src/config.rs:149`）：
+- 四级来源（`ContextWindowSource`，`apps/ys-agent/src/config.rs:149`）：
 
   | 级 | 来源 | 标签 |
   |---|---|---|
   | ① | `~/.yushan/config.json` 的 `context_window` 覆盖 | `user override` |
   | ② | provider 目录（`/v1/models`）自报的窗口 | `provider catalog` |
-  | ③ | 内建兜底表 `KNOWN_MODEL_WINDOWS`（`apps/coding-agent/src/provider.rs:488`） | `builtin table` |
+  | ③ | 内建兜底表 `KNOWN_MODEL_WINDOWS`（`apps/ys-agent/src/provider.rs:488`） | `builtin table` |
   | ④ | `RunLimits::default().context_window` = 1000000 | `default` |
 
 - `/model` 的输出追加一行 `Context window: <值> (source: <标签>)`
-  （`apps/coding-agent/src/capabilities.rs:279`）；走 `Outbound::Output` → transcript，**绝不 print**。
+  （`apps/ys-agent/src/capabilities.rs:279`）；走 `Outbound::Output` → transcript，**绝不 print**。
 - **`/status` 的 context 行同口径（2026-10-29，A5）**：`CodingView.context_window` 是
   **effective**（封顶后的值）、`context_window_declared` 是声明值；两者都存在且不等时渲染
   `200k / 1M (capped)`，相等或 declared 缺失时逐字节退回单值原样
@@ -1780,7 +1780,7 @@ Mission Control」里取消勾选）；MacBook 内置键盘**没有独立 PageUp
   k / M 档均为**截断**（`999_999` ⇒ `999k`）。详见 `docs/design-final/task-latency-levers.md` §A5。
 - 内建兜底表是**精确匹配**，只收录 `MiniMax-M3` / `MiniMax-M2.7`；其余模型落 ④。
   用户级覆盖的 JSON 键是 `context_window`（内部字段名才叫 `windows`，
-  `apps/coding-agent/src/config.rs:31`）。
+  `apps/ys-agent/src/config.rs:31`）。
 - **② 级的目录在三种模式下的到达方式不同**（窗口能否命中 ② 级的关键）：
   - TUI：起屏后**后台**拉目录（`run_interactive` 的 2b 段），到手后由 `app_loop`
     每回合重算窗口。
@@ -1791,14 +1791,14 @@ Mission Control」里取消勾选）；MacBook 内置键盘**没有独立 PageUp
 
 ### 19.4 后台工具的形态
 
-`bash_bg` **已注册**（`apps/coding-agent/src/assembly.rs` 的
+`bash_bg` **已注册**（`apps/ys-agent/src/assembly.rs` 的
 `AgentFactory::build()`，排在 `subagent_async` / `subagent_send` **之前**）。契约位有两处：
 
 - 提示词侧：工具说明与两条 guideline 已按名字备好
-  （`apps/coding-agent/src/prompt.rs` 的 `bash_bg` 片段与 guideline），沿用既有工具的
+  （`apps/ys-agent/src/prompt.rs` 的 `bash_bg` 片段与 guideline），沿用既有工具的
   **「在场才出现」**守卫形态 ⇒ 子表不含这个工具 ⇒ 子 agent 天然看不到那两条 guideline。
 - debug 侧：命令串指纹已把 `bash_bg` 计入命令类工具
-  （`apps/coding-agent/src/debug_log.rs:1088`）。
+  （`apps/ys-agent/src/debug_log.rs:1088`）。
 
 形态要点：
 
@@ -1989,7 +1989,7 @@ beta
 | 产出点 | 位置 |
 |---|---|
 | 后台命令的完成结果 | `adapters/tools-basic/src/bg_output.rs:128` `render_completion`（末段构造 `Message { role: Role::Harness, .. }`） |
-| 子 agent 的派发结果 | `apps/coding-agent/src/subagent.rs:1266` `outcome_message` → `render_outcome_text`（诊断 → 摘要 → 转录指针） |
+| 子 agent 的派发结果 | `apps/ys-agent/src/subagent.rs:1266` `outcome_message` → `render_outcome_text`（诊断 → 摘要 → 转录指针） |
 
 两者都只装**单个** `ContentBlock::Text` —— 这条内容形态是下面「6 处 `==` 保持原样」的依据。
 
@@ -2033,8 +2033,8 @@ beta
 
 | 位置 | 判断 | `Harness` 被跳过是正确的，因为 |
 |---|---|---|
-| `apps/coding-agent/src/sessions.rs:183` | `message.role != Role::User` ⇒ `None` | 标题素材只取用户原文；占位消息不是用户说的话 |
-| `apps/coding-agent/src/app_loop.rs:1796` | `message.role != Role::User` ⇒ 不展开 | 见下「角色门控」 |
+| `apps/ys-agent/src/sessions.rs:183` | `message.role != Role::User` ⇒ `None` | 标题素材只取用户原文；占位消息不是用户说的话 |
+| `apps/ys-agent/src/app_loop.rs:1796` | `message.role != Role::User` ⇒ 不展开 | 见下「角色门控」 |
 | `crates/ys-session/src/jsonl.rs:214` | `messages[index].role != Role::Assistant` | 会话修复只给 `Assistant` 的悬空 `ToolUse` 合成结果 |
 | `crates/ys-session/src/jsonl.rs:252` | `message.role == Role::User` ⇒ 结果组 | `Harness` 消息里没有 `ContentBlock::ToolResult`（只装 `Text`）⇒ 它们不是结果组 |
 | `crates/ys-loop/src/compact.rs:266` | `to_keep[0].role == Role::User` ⇒ 摘要并入 | 见 §20.7 第三条 |
@@ -2080,8 +2080,8 @@ beta
 | 栏宽下限 | `SIDE_MIN_WIDTH = 12`；低于此 **不画栏** | `draw.rs:103` |
 | 上栏条数上限 | `PANEL_TODO_MAX = 24` | `crates/ys-tui-coding/src/view.rs:202` |
 | 下栏条数上限 | `PANEL_RUNNING_MAX = 8` | `crates/ys-tui-coding/src/view.rs:212` |
-| 单项字符上限 | `MAX_TODO_CONTENT_CHARS = 96` | `apps/coding-agent/src/view.rs:202` |
-| 在跑 label 上限 | `MAX_DESCRIPTION_CHARS = 120` | `apps/coding-agent/src/view.rs:208` |
+| 单项字符上限 | `MAX_TODO_CONTENT_CHARS = 96` | `apps/ys-agent/src/view.rs:202` |
+| 在跑 label 上限 | `MAX_DESCRIPTION_CHARS = 120` | `apps/ys-agent/src/view.rs:208` |
 | 回合中推送节流 | `PANEL_THROTTLE = 300 ms` | `app_loop.rs:94` |
 
 **开关默认关**（`App.panel_visible = false`），纯 UI 本地状态：不落盘、不进 `Outbound::View`、
@@ -2181,7 +2181,7 @@ todo 行的截断预算是 `width.saturating_sub(2)` —— 字形占 1 列 + 1 
 
 ### 21.7 投影：`panel_view(todo, subagent)` → `PanelView`
 
-`apps/coding-agent/src/view.rs:219`，**两参**（无 `theme`）：主题是渲染参数，不进投影结果，
+`apps/ys-agent/src/view.rs:219`，**两参**（无 `theme`）：主题是渲染参数，不进投影结果，
 否则会污染 `PartialEq` 变更检测。
 
 `PanelView`（`crates/ys-tui-coding/src/view.rs:225`）是 UI 唯一认识的侧栏类型，
@@ -2248,7 +2248,7 @@ send(out_tx, Outbound::View(base.clone())).await
 `SubagentRunner::spawn` 新增 `label: &str` 形参（`ys-tool`），值取派发工具入参里**已有**的
 `description`（schema 里是 `required`，原文「3-5 word label for the user」）。
 
-`apps/coding-agent/src/subagent.rs` 的 `SubagentHandles` 表 **value 从 `Weak<...>` 改成
+`apps/ys-agent/src/subagent.rs` 的 `SubagentHandles` 表 **value 从 `Weak<...>` 改成
 `HandleEntry { target: Weak<...>, label: Arc<str> }`** —— 不新开第二张表，否则两张会有一张先过期。
 `live_labels()`（`:506`）按 handle 升序返回 `(handle, label)`，且只含**仍在跑**的：
 生死判据是 `Weak::upgrade`，子 agent 收尾即从列表消失。

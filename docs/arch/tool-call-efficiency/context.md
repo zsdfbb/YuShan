@@ -78,13 +78,13 @@ ys-core ──► ys-tool（Tool trait / ToolSpec / Registry / truncate / notice
               ├── adapters/tools-basic（read / write / edit / bash / grep / find / ls）
               └── adapters/tools-web（websearch / webfetch）
                       ▲
-apps/coding-agent（toolset.rs 唯一装配接缝；prompt.rs 派生 system prompt）
+apps/ys-agent（toolset.rs 唯一装配接缝；prompt.rs 派生 system prompt）
 ```
 
 - **工具实现**：`adapters/tools-basic`（通用适配器，无网络）。
-- **装配**：`apps/coding-agent/src/toolset.rs::build_tools` —— 顺序即真值
+- **装配**：`apps/ys-agent/src/toolset.rs::build_tools` —— 顺序即真值
   （`read, write, edit, bash, grep, find, ls, websearch, webfetch`，父表再追加 `subagent`）。
-- **提示词**：`apps/coding-agent/src/prompt.rs::build_system_prompt(cwd, &specs, &catalogue)` ——
+- **提示词**：`apps/ys-agent/src/prompt.rs::build_system_prompt(cwd, &specs, &catalogue)` ——
   工具清单一句话由 `tool_snippet(name)` 按 **name** 查表（`prompt.rs:127`），行为纪律由
   `tool_guidelines(&names)` 按 name 拼装（`prompt.rs:154`）。
 

@@ -109,7 +109,7 @@
 ## 5. 杠杆清单（通用口径，按性价比）
 
 **前置 · 先让一切可测**
-1. ~~逐轮落读数：模型耗时 / 工具耗时 / 首 token 延迟。~~ **已落地**（`apps/coding-agent/src/round_clock.rs`，TUI 与 `-p`/`--json` 两条入口同格式）。
+1. ~~逐轮落读数：模型耗时 / 工具耗时 / 首 token 延迟。~~ **已落地**（`apps/ys-agent/src/round_clock.rs`，TUI 与 `-p`/`--json` 两条入口同格式）。
 2. ~~把 `Usage` 里已解析好的缓存命中/未命中 token 落盘并显示。~~ **已落地**，
    且**修好了方言 bug 之后读数真实可用** —— 见 §10（缓存确实生效，实测 99% 命中）。
 
@@ -138,7 +138,7 @@
 
 ## 6. 实测（2026-10-16，逐轮读数落地之后）
 
-读数落点：`apps/coding-agent/src/round_clock.rs`，每条事件流经消费者时按
+读数落点：`apps/ys-agent/src/round_clock.rs`，每条事件流经消费者时按
 `RoundStarted → 首个模型增量 → 末个模型增量 → 首/末个 ToolResult` 切段，
 写进 `~/.yushan/logs/yushan.log`：
 
@@ -258,7 +258,7 @@ codex 的轮数由 stderr 的 `codex` 发言标记推出（4/10/5/9/4 个 exec �
 
 | # | 候选 | 判别性预测 | 怎么测 |
 |---|---|---|---|
-| 1 | **不知道可以** —— 提示词没给尺度。现状 guideline 只说 *"send several tool calls in one message"*（`apps/coding-agent/src/prompt.rs:229-233`），**从不说"几个"** | 给出**具体尺度**后，每轮调用数上升 | 同一组提示的前后对照 |
+| 1 | **不知道可以** —— 提示词没给尺度。现状 guideline 只说 *"send several tool calls in one message"*（`apps/ys-agent/src/prompt.rs:229-233`），**从不说"几个"** | 给出**具体尺度**后，每轮调用数上升 | 同一组提示的前后对照 |
 | 2 | **知道但不敢** —— 回合级降级闸门（§3）会削掉批量结果，且**标记在带内**（模型看得见）⇒ 学会了小步取 | 在一次会话里**故意制造降级**后，该会话后续每轮的调用数**下降** | 逐轮调用数序列 |
 | 3 | **不需要** —— 探索本身有依赖链：第 N 轮才知道第 N+1 轮要读什么 | 「第 N+1 轮的目标路径**出现于**第 N 轮的工具结果」的比例**很高** | 从 `tmp/exp` 的 212 轮事件流**离线算，零成本** |
 
@@ -423,7 +423,7 @@ codex 的轮数由 stderr 的 `codex` 发言标记推出（4/10/5/9/4 个 exec �
 > `cache_miss` 上升是"一次读更多"的直接后果 —— 不经分析处理：**读更多是因为需要读，
 > 压缩早晚要来**，本轮不作为改进的评价项。
 
-**改的两处**（`apps/coding-agent/src/prompt.rs` 的 `tool_guidelines`）：
+**改的两处**（`apps/ys-agent/src/prompt.rs` 的 `tool_guidelines`）：
 
 1. `Explore narrow before broad` → `Start wide when you don't know where the answer is`。
    窄探索省上下文，却把**轮数**推高 —— 而轮数才是墙钟与输入 token 的乘数

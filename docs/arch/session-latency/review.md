@@ -51,7 +51,7 @@
 
 | # | 措施 | 核实 |
 |---|---|---|
-| **A1** | 度量口径分离 | `TurnStats`（`apps/coding-agent/src/status.rs:6`）已有累加器结构，加时长字段是**同形扩展** ✅ |
+| **A1** | 度量口径分离 | `TurnStats`（`apps/ys-agent/src/status.rs:6`）已有累加器结构，加时长字段是**同形扩展** ✅ |
 | **A2** | 压缩参数调优 | `config.rs:303` `compact_policy()` 已逐字段独立覆盖 `trigger_ratio`/`keep_ratio` ✅ **真零代码改动** |
 | **B3** | 摘要 `tool_choice: none` | `compact.rs:297-298` 注释明写「复用活对话前缀 + `tool_choice`」是**片 2 的事，本片不做** ✅ 未落地，设计正确 |
 | **B4** | 摘要复用活前缀 | 同上 ✅ 未落地 |

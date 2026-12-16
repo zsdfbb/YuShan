@@ -16,7 +16,7 @@ accepted（2026-09-12）
 | `ys-session` | ✅ | `tokio::fs`（`JsonlSession` 文件 IO） |
 | `ys-loop` | ✅ | `tokio::time`（工具超时，`basic.rs:239`） |
 | `ys-runtime` | ❌ 直接，✅ 间接 | 依赖 `ys-loop` |
-| `apps/coding-agent` | ✅ | `#[tokio::main]` |
+| `apps/ys-agent` | ✅ | `#[tokio::main]` |
 
 CLAUDE.md 的硬约束原话是「**`agent-core`** 不依赖 Tokio、HTTP、数据库、TUI 或具体模型 SDK」——**主语是 `agent-core`，不是全仓**。这一点此前被误读为「全仓零 tokio」，进而在设计讨论中引出错误论据（见 ADR-0011 的更正）。
 

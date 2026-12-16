@@ -111,9 +111,9 @@ design.md:242 只列了 `EXPECTED_ORDER` 9→10 与两个指纹锚（`fp_tools` 
 
 | 位置 | 现有断言 |
 |---|---|
-| `apps/coding-agent/src/toolset.rs:228` | `assert_eq!(tools.len(), 9, "工具表应为 9 个")` |
+| `apps/ys-agent/src/toolset.rs:228` | `assert_eq!(tools.len(), 9, "工具表应为 9 个")` |
 | `toolset.rs:318` / `:495` / `:630` | 另外三处 `9`（后者是「基础表…子 agent 的表」） |
-| `apps/coding-agent/src/assembly.rs:145` | 注释与逻辑：`子 agent 的工具表 = 基础 9 元表` |
+| `apps/ys-agent/src/assembly.rs:145` | 注释与逻辑：`子 agent 的工具表 = 基础 9 元表` |
 | `docs/design.md` §12 | 多处「9 基础 + 3 追加 = 12」的元数契约描述 |
 
 更要紧的是一个**未决策项**：`ocr` 插进 `base_tools` 后，explore 子表由

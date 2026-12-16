@@ -4,7 +4,7 @@
 
 >
 > ⚠️ **成本数字待重算**：本文的固定开销实测值（子 system ~18,100、每轮 ~24,630）是**在 `CLAUDE.md` 仍被加载时**量的。
-> 现 `apps/coding-agent/src/prompt.rs::load_project_context` **不再读 `CLAUDE.md`** ⇒ 本仓实测已降为
+> 现 `apps/ys-agent/src/prompt.rs::load_project_context` **不再读 `CLAUDE.md`** ⇒ 本仓实测已降为
 > **系统提示 4,539 / 每轮固定 ~6,168**。§4.3/§4.4 的派发成本按旧基线推算，**待重算，勿按旧数引用**。
 
 ## Status
@@ -16,7 +16,7 @@ accepted（2026-09-23）
 - **需求原话**：「我需要 subagent 的能力，至少能够区分主 agent 和 subagent，主 agent 可以派发 subagent 完成一些任务。」经澄清四点：① 子 agent **不能自嵌套**（工具表裁剪）；② TUI **只显示「在工作」即可、内容不展示**，但父 agent 需处理**返回和产物**；③ 模型**可指定**（工具参数）；④ **先补 P0 prefix 指纹测试再加工具**。
 - **今天结构上不可能**：`Tool::call` 拿到的 `ToolContext`（`crates/ys-tool/src/context.rs:6-18`）只有 `boundary / cwd / workspace_root / summarizer`，**没有 Model**；且 `Agent::run_turn(&mut self)`（`crates/ys-runtime/src/agent.rs:92`）在外层回合期间已把 `&mut Agent` 借走 ⇒ 同一个 `Agent` 实例在借用层面也不可能被工具重入。子 agent 必须**另建** `Agent`。
 - **形状被依赖图压死**：**`ys-model` 依赖 `ys-tool`**（为 `ModelRequest.tools: Vec<ToolSpec>`，`crates/ys-model/src/request.rs:3`）⇒ 反向成环被编译器禁止。故落在 `ys-tool` 的任何新能力 trait **不得出现 `Model` / `ModelRequest` / `Session` / `AgentEvent`**（`ys-core` 的 `StopReason` / `Usage` 可用 —— `ys-tool` 已依赖 `ys-core`）。**这不是设计偏好，是依赖图的硬结论。**
-- **身份缝早就留好了，但今天没有消费者**：`Envelope { source, turn, event }` 的 `Source` 文档原话是「单 agent 阶段的唯一来源」（`crates/ys-protocol/src/envelope.rs:19`）。三个消费者（TUI `crates/ys-tui-coding/src/app.rs:86-186`、`-p`/`--json` 的 `is_terminal` `apps/coding-agent/src/main.rs:217-223`、`app_loop` 转发 `apps/coding-agent/src/app_loop.rs:129-152`）**一个都不读 `source`** —— **若**把子 agent 事件灌进同一信道，TUI 的 `is_turning` 会被子 agent 的 `RunFinished` 误关、`--json` 会提前收尾、`-p` 的 stdout 会直接吐出子 agent 正文。
+- **身份缝早就留好了，但今天没有消费者**：`Envelope { source, turn, event }` 的 `Source` 文档原话是「单 agent 阶段的唯一来源」（`crates/ys-protocol/src/envelope.rs:19`）。三个消费者（TUI `crates/ys-tui-coding/src/app.rs:86-186`、`-p`/`--json` 的 `is_terminal` `apps/ys-agent/src/main.rs:217-223`、`app_loop` 转发 `apps/ys-agent/src/app_loop.rs:129-152`）**一个都不读 `source`** —— **若**把子 agent 事件灌进同一信道，TUI 的 `is_turning` 会被子 agent 的 `RunFinished` 误关、`--json` 会提前收尾、`-p` 的 stdout 会直接吐出子 agent 正文。
 - **同类软件：12 个项目里 11 个有 subagent**（Codex / Gemini / Kimi / deepseek-harness / opencode / Roo / Cline / OpenHands / Goose / Amp / pi-示例扩展），**唯独本仓没有**。工具参数**高度收敛**为 `{description（给用户看）, prompt（自包含任务）, [model]}`；结果几乎都是「最后一条消息」；隔离几乎都是 fresh。
 - ⚠️ **但它们共同的失败模式才是本轮真正吸收的东西**（详见 `research.md` §3）：**成本不聚合**（opencode #45417、Roo #5376、Goose #7877、Codex #9748、Kimi #2024、Amp 的 HN 吐槽 —— **六个独立项目同一件事**）；**失控的孤儿**（Kimi #2647 孤儿 subagent **烧 14 小时**、#2615 `TaskStop` 后仍跑 **26 分钟**）；**静默失败**（Goose #11803 名字打错 ⇒ **静默造出无工具的子 agent**）；**结果无界**（Gemini/Roo/Kimi/OpenHands 都无上限，Roo #11364 截断而无指针 ⇒ **父自己重读**）。
 - **一个前置阻塞项（三个候选方案各自独立发现）**：`BasicLoop` 用 `ctx.limits.bash_timeout.unwrap_or(300)` 包住**每一个** `tool.call`（`crates/ys-loop/src/basic.rs:470-475`），且 `tokio::time::timeout` 超时会 **drop future** ⇒ 超过 5 分钟的派发被静默杀掉、产物可能没落盘。
@@ -49,7 +49,7 @@ pub trait SubagentRunner: Send + Sync {
 
 注入路径 `AgentPorts.subagent → RuntimeContext.subagent → ToolContext.subagent`，在 `BasicLoop` 既有的单点接线处（`basic.rs:459-474`，注释自称「唯一的摘要适配器接线点」）多挂一个。三处都是 `#[non_exhaustive]` 结构体的**加法式**新字段。
 
-**为什么不是「app 侧工具自带 factory」（零核心改动）**：工具若在启动期快照 `Box<dyn Model>`，**`/model` 之后会静默用旧模型** —— `capabilities::set_model` 只换 `Wiring` 里的模型（`apps/coding-agent/src/wiring.rs:129-131`），**不重建 `Agent`**。修它得在每次换模型时重建整个 `Agent` + 工具，比三跳注入重。**「零核心改动」不是免费的，代价是把一个正确性问题藏起来。**
+**为什么不是「app 侧工具自带 factory」（零核心改动）**：工具若在启动期快照 `Box<dyn Model>`，**`/model` 之后会静默用旧模型** —— `capabilities::set_model` 只换 `Wiring` 里的模型（`apps/ys-agent/src/wiring.rs:129-131`），**不重建 `Agent`**。修它得在每次换模型时重建整个 `Agent` + 工具，比三跳注入重。**「零核心改动」不是免费的，代价是把一个正确性问题藏起来。**
 
 **为什么不是「循环内一等概念」**：违反 `docs/extension-points.md:16-26` 的判断链（模型决定何时做 ⇒ **Tool**，不是 Hook），且把策略塞进 `BasicLoop`（最高爆炸半径）。
 
@@ -91,7 +91,7 @@ pub trait SubagentRunner: Send + Sync {
 - **`stop_reason` 复用 `ys-core::StopReason`，不新造词汇**：`Completed` ↔ 正常收尾；`MaxRounds` ↔ 撞轮数上限（部分结果）；`Cancelled` ↔ 被取消；`Truncated` ↔ 输出被截断。非 `Completed` ⇒ 父侧 `ToolResult{is_error: true}`（ADR-0001 错误结果通道）。（对照：deepseek-harness 需要自造 `SubagentStopReason`，因为它没有共享的 `StopReason` 类型 —— **本仓有，直接复用。**）
 - **`diagnostic`**：非 `Completed` 或因转录写入失败产生的安全失败详情，包含 `stop_reason`、整数耗时和可选取消来源；控制字符替换为空格，总长上限 1024 字节，超出时按 UTF-8 边界截断。**绝不允许「返回空且无错误」** —— opencode #37852 正是该形态（aborted stream 被记成正常结束 ⇒ 子返回空且无错误），Kimi #11364 是它的下游后果（父只好自己重读）。
 - **落 `~/.yushan/subagents/`，保留策略照 `fetched` 的先例：启动期 sweep 超过 7 天的文件**（只清 Primary 档，`Override` 档不清理）。理由是它是**派生物**（源子会话已终止），且**悬空指针是优雅降级**（`read` 失败，模型自会 adapt），不是正确性 bug。⚠️ **不照 `sessions` 的「永不清理」** —— 那是既存缺口，不是该复制到新目录的先例；**本轮不顺手改它**。配套 `YUSHAN_SUBAGENTS_DIR` 测试覆盖口（否则测试会写进用户真实的 `~/.yushan/subagents/`）。
-- **落 `~/.yushan/` 而非工作区**：会话与抓取内容都已在 `~/.yushan/`；写进用户仓库会污染其 git 工作区，本仓对此有明文警惕（`apps/coding-agent/src/main.rs:437-439`）。
+- **落 `~/.yushan/` 而非工作区**：会话与抓取内容都已在 `~/.yushan/`；写进用户仓库会污染其 git 工作区，本仓对此有明文警惕（`apps/ys-agent/src/main.rs:437-439`）。
 - **不照抄 Claude Code 的「只回最终消息」**：那会永久丢掉细节；加一个指针的成本是一行字符串。**调研确认这是差异化优势** —— 9 家里只有 2 家做到「截断 + 指针」的组合。
 - **「产物」的另一半**（子写进工作区的文件）父本就能 `read` 到；要设计的是**父怎么知道去哪找** ⇒ 在子的**输入消息**里要求按 `## Files` 节汇报。**格式不发明** —— 本仓压缩摘要已用且承重该节（`crates/ys-component/src/compact.rs:87,109,154`）。**放 messages 不放 system**（放 system 就是每轮前缀变动）。这与 deepseek-harness 的 *"runtime-context contribution rather than a system-prompt section"* 是同一条纪律。
 - **失败**：子回合启动后撞 `max_rounds` / 模型或运行时报错 / 被取消 ⇒ `Ok` + 非 `Completed` 的 `stop_reason` ⇒ `ToolResult{is_error: true}` ⇒ 照 ADR-0001 回喂父模型，**父回合不因此失败**。无可用模型、派发次数超限、`AgentBuilder` 失败等「跑都跑不起来」的前置错误直接返回 `Err`；`SubagentTool` 映射为 `ToolError::Execution`，不生成 `[diagnostic: ...]`。
@@ -110,7 +110,7 @@ pub trait SubagentRunner: Send + Sync {
 
 ### 7. `prompt.rs:107` 改条件式派生
 
-那句「This runtime has no subagents and no plan mode」不再是常量字符串，改为**按工具表派生**：父表有派发工具 ⇒ 不说；**子表没有 ⇒ 逐字保留**（对子 agent 而言那句是真话）。连带 `apps/coding-agent/src/prompt.rs:627` 的测试与 `apps/coding-agent/tests/e2e_skills.rs:90` 的拷贝同步。
+那句「This runtime has no subagents and no plan mode」不再是常量字符串，改为**按工具表派生**：父表有派发工具 ⇒ 不说；**子表没有 ⇒ 逐字保留**（对子 agent 而言那句是真话）。连带 `apps/ys-agent/src/prompt.rs:627` 的测试与 `apps/ys-agent/tests/e2e_skills.rs:90` 的拷贝同步。
 
 ### 8. 子 agent 的 usage **必须**上卷进 `TurnStats`
 
@@ -188,7 +188,7 @@ pub max_parallel_tools: usize,                     // 建议默认 4
 
 ### 17. 「模型可指定」的完整连带范围
 
-除 `build_model_for(name)` 外，**必须同时**做：① ⚠️ **`Config::context_window_for(name)`** —— `context_window()` 读的是 `self.model`（`apps/coding-agent/src/config.rs:119-127`），**子 agent 换模型却继承父窗口是静默错**（32k 模型按 1M 判 ⇒ 不压缩 ⇒ 撞窗）；② **按模型名缓存实例** —— `OpenAICompatibleModel::new` 内部 `reqwest::Client::new()`（`adapters/model-openai-compatible/src/lib.rs:33-35`），不缓存则每次派发新建连接池 + TLS 握手；③ 未登录 provider 的模型名 ⇒ 立即 `Err`（fail-closed）。
+除 `build_model_for(name)` 外，**必须同时**做：① ⚠️ **`Config::context_window_for(name)`** —— `context_window()` 读的是 `self.model`（`apps/ys-agent/src/config.rs:119-127`），**子 agent 换模型却继承父窗口是静默错**（32k 模型按 1M 判 ⇒ 不压缩 ⇒ 撞窗）；② **按模型名缓存实例** —— `OpenAICompatibleModel::new` 内部 `reqwest::Client::new()`（`adapters/model-openai-compatible/src/lib.rs:33-35`），不缓存则每次派发新建连接池 + TLS 握手；③ 未登录 provider 的模型名 ⇒ 立即 `Err`（fail-closed）。
 ⚠️ **不缓解、只记录的代价**：`model: Some(不同模型)` **使 prompt cache 全失效**，**包括决策 12 的兄弟间共享**（缓存按模型分池）。这是用户显式选择的必然代价，**默认继承时自动消失**。
 
 ### 18. 「**缓存相干**」是一等设计要求 + **捕获缓存读数**

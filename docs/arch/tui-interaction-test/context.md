@@ -10,8 +10,8 @@
 
 ### 模块边界
 
-- TUI **不是独立 crate**：`ui/` 是 `apps/coding-agent`（bin crate，package `yushan-coding-agent`）内的模块，feature `tui-ratatui`。
-- 命令在 `apps/coding-agent/src/commands/`（builtin.rs），经 `CommandContext { agent, config, state }`（commands/mod.rs:41-45）执行，`execute(&self, input, &mut ctx) -> Result<CommandResult, CommandError>`。
+- TUI **不是独立 crate**：`ui/` 是 `apps/ys-agent`（bin crate，package `yushan-coding-agent`）内的模块，feature `tui-ratatui`。
+- 命令在 `apps/ys-agent/src/commands/`（builtin.rs），经 `CommandContext { agent, config, state }`（commands/mod.rs:41-45）执行，`execute(&self, input, &mut ctx) -> Result<CommandResult, CommandError>`。
 - `dispatch_input` slash 分支（ui/mod.rs:237-258）：`suspend_terminal → commands.execute → resume_terminal`（提交 ec5e57c）。
 
 ### 核心抽象（与可测试性直接相关）

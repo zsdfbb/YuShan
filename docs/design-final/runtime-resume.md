@@ -56,7 +56,7 @@ crates/ys-tui-coding/
   src/run.rs（改）           三处检查点：排空 Outbound 之后、按键处理后（原有）、模态内 ModalHost::drain_outbound
   src/lib.rs（改）           导出 replay_lines / SessionSummary 相关
 
-apps/coding-agent/
+apps/ys-agent/
   src/wiring.rs（改）        resume_into(&mut self, path) -> Result<SessionMeta,_>（镜像 new_session 的 open-then-replace）；
                              sessions_dir_path() getter
   src/capabilities.rs（改）  list_sessions / resume_session / ResumedSession / session_summary / build_candidate_model
@@ -217,7 +217,7 @@ JSON stdout 也不会混入非 `Envelope` 行。
 运行期修复摘要与一次性消费、启动提示合并。既有 `/resume` 出站顺序用例同时扩为真实悬空工具调用，
 断言合成结果进入回放历史且摘要随 `Output` 抵达。
 `cargo clippy -p ys-session -p ys-model-openai-compat --all-targets --no-deps -- -D warnings`
-通过；全 workspace clippy 仍受基线既有的 `ys-protocol` / coding-agent lint 阻塞，本次未顺手修改
+通过；全 workspace clippy 仍受基线既有的 `ys-protocol` / ys-agent lint 阻塞，本次未顺手修改
 范围外代码。
 
 ## 参考

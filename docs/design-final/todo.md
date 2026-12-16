@@ -73,13 +73,13 @@
 - 落盘**尽力而为**：写失败不回滚内存（内存是本进程真值，磁盘只是下次启动的起点，`store.rs:18-22`）。
 - `TodoTool` **永不声明** `is_concurrency_safe`：清单是共享状态，打开它等于允许两个 `apply` 交错（`tool.rs:9-12`）。
 
-### 1.3 `apps/coding-agent/src/tool_prompts.rs`（390 行）
+### 1.3 `apps/ys-agent/src/tool_prompts.rs`（390 行）
 
 14 个 `ToolPrompt` 声明（`builtin_prompts()`，`:122`），覆盖 `builtin_plugins` 的 11 条 + 父表追加段 3 个
 （`bash_bg` / `subagent_async` / `subagent_send`）。`slot` 命名常量 25 个，最后一个 `TODO_MAINTAIN = 24`（`:84`），
 `todo` 的块在 `:396-402`。
 
-### 1.4 `apps/coding-agent/src/todo_inject.rs`（205 行）
+### 1.4 `apps/ys-agent/src/todo_inject.rs`（205 行）
 
 | 项 | 形态 | 行 |
 |---|---|---|
@@ -102,7 +102,7 @@
 `Request::SetGoal { text: Option<String> }`（`crates/ys-protocol/src/request.rs:134`）是 harness 的
 **配置动作**：只改 app 侧的目标状态，**不起回合**（与 `Prompt` 的根本区别，`:129`）。
 
-### 1.6 `apps/coding-agent/src/goal.rs`（321 行）
+### 1.6 `apps/ys-agent/src/goal.rs`（321 行）
 
 | 项 | 形态 | 行 |
 |---|---|---|
@@ -123,7 +123,7 @@
 判据 4 是本设计唯一的「目标不会白设」保证：无清单时把它报成 `NoPlan` 会让目标被**静默忽略**，
 因此有目标时走 `Push`，代价是模型若坚持不拆清单会一路跑到回合预算耗尽。
 
-### 1.7 `apps/coding-agent/src/goal_state.rs`（215 行）
+### 1.7 `apps/ys-agent/src/goal_state.rs`（215 行）
 
 | 项 | 形态 | 行 |
 |---|---|---|
@@ -146,7 +146,7 @@
 达成判定靠「清单清空」⇒ 目标块必须把「先拆成可验收的清单项、每完成一项就更新清单」写进去：
 这是 R1（“达成”退化为“清单清空”）唯一的非技术缓解。
 
-### 1.8 `apps/coding-agent/src/turn_advance.rs`（478 行）
+### 1.8 `apps/ys-agent/src/turn_advance.rs`（478 行）
 
 | 项 | 形态 | 行 |
 |---|---|---|
@@ -186,7 +186,7 @@
 + 追加段 `bash_bg` → `subagent_async` → `subagent_send` → `todo` → `remember`；子表 **11 元**（general）/ **9 元**（explore，去掉 `write` / `edit`）。
 `remember` 仅在 `YUSHAN_MEMORY` 开时进表（关时父表仍是 15 元）。
 `todo` / `remember` 排在追加段**末位**：父 JSON 仍以子 JSON 去掉末尾 `]` 开头 ⇒ 子表命中父的前缀缓存。
-锚点与位次断言在 `apps/coding-agent/src/toolset.rs:811-880`（`parent_specs.len() == 16` 在 `:854`，追加段顺序在 `:877-879`）。
+锚点与位次断言在 `apps/ys-agent/src/toolset.rs:811-880`（`parent_specs.len() == 16` 在 `:854`，追加段顺序在 `:877-879`）。
 
 ### 1.11 变异测试
 
@@ -303,13 +303,13 @@ TUI 在 `app_loop.rs:861-870` 直接构造 `Message`。追问回合**不再**「
 |---|---|
 | 装配缝类型与排序 | `crates/ys-tool/src/plugin.rs:27-300` |
 | 清单真值与两条硬规则 | `adapters/tools-todo/src/store.rs:114-291` |
-| 注入判据与渲染 | `apps/coding-agent/src/todo_inject.rs:22-66`、`adapters/tools-todo/src/render.rs:35` |
-| 推进五条判据 | `apps/coding-agent/src/goal.rs:49-105` |
-| 目标状态与三段文案 | `apps/coding-agent/src/goal_state.rs:22-115` |
+| 注入判据与渲染 | `apps/ys-agent/src/todo_inject.rs:22-66`、`adapters/tools-todo/src/render.rs:35` |
+| 推进五条判据 | `apps/ys-agent/src/goal.rs:49-105` |
+| 目标状态与三段文案 | `apps/ys-agent/src/goal_state.rs:22-115` |
 | 停机分类与文案 | `crates/ys-protocol/src/goal.rs:28-57` |
-| 三态推进 | `apps/coding-agent/src/turn_advance.rs:58-125` |
+| 三态推进 | `apps/ys-agent/src/turn_advance.rs:58-125` |
 | `/goal` 命令解析 | `crates/ys-tui-coding/src/commands.rs` |
-| 两条入口接线 | `apps/coding-agent/src/app_loop.rs:783-1004`、`apps/coding-agent/src/main.rs:2320` |
-| 工具表位次（16 / 11） | `apps/coding-agent/src/toolset.rs:811-880`、`apps/coding-agent/src/assembly.rs:237-280` |
-| 多回合不死锁 | `apps/coding-agent/src/main.rs:4649` |
+| 两条入口接线 | `apps/ys-agent/src/app_loop.rs:783-1004`、`apps/ys-agent/src/main.rs:2320` |
+| 工具表位次（16 / 11） | `apps/ys-agent/src/toolset.rs:811-880`、`apps/ys-agent/src/assembly.rs:237-280` |
+| 多回合不死锁 | `apps/ys-agent/src/main.rs:4649` |
 | 变异测试清单 | `scripts/mutation.py`（goal 组 11 条） |

@@ -128,7 +128,7 @@ app 侧 `main.rs:610` 写死 `max_tokens: Some(4096)` ⇒ **摘要请求实际�
 | **R10** | 摘要产物进 session ⇒ 成为 compaction 的输入，compaction 的提示词只说「保留关键决策与事实」，**untrusted 标注可能被洗掉** | 低 | 中 | 🟢 P3 |
 | **R11** | 第二条腿用 `head.content.clone()`（≤50KB 无谓拷贝），与 Q1「`&str` 避免拷贝」的自我要求矛盾 | 低 | 高 | 🟢 P3 |
 
-> **R8 的一处澄清（设计未提但值得记住）**：今天 `apps/coding-agent/tests/integration.rs` 躲过 MockModel 队列错位纯属**结构上的侥幸** —— 那里的模型是手写的、按 `has_tool_results` 分支的无状态实现（`integration.rs:44-52`），而不是队列式 `MockModel`。真正用队列式 `MockModel` 的是 `ys-loop/src/lib.rs` 与 `ys-runtime/tests/*`，今天不碰 webfetch，但往后的用例很容易踩。
+> **R8 的一处澄清（设计未提但值得记住）**：今天 `apps/ys-agent/tests/integration.rs` 躲过 MockModel 队列错位纯属**结构上的侥幸** —— 那里的模型是手写的、按 `has_tool_results` 分支的无状态实现（`integration.rs:44-52`），而不是队列式 `MockModel`。真正用队列式 `MockModel` 的是 `ys-loop/src/lib.rs` 与 `ys-runtime/tests/*`，今天不碰 webfetch，但往后的用例很容易踩。
 
 ---
 

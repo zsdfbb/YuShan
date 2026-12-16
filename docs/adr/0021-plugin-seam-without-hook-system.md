@@ -13,7 +13,7 @@ accepted（2026-09-23）
 
 - **需求原话**：「考虑 hook 的支持，方便实现 todo 清单之类 plugin 功能」。经澄清：本轮真正目标是**澄清 plugin 的含义与缝**；plugin 语义 = **静态优先**（第三方 Rust crate 编译期装配）；todo 只是试金石。
 - **todo 在本仓既有判据下落 Tool 桶，不是 Hook**：`docs/extension-points.md:16-26` 的判断链第 2 条 ——「模型决定何时做 ⇒ Tool」。它是该文档列的**第 7 个用例**，**第 7 个仍然不需要 Hook**。ADR-0014 的触发门槛原话是「等**第二个真实消费者**出现再抽」，**依旧未满足**。
-- **本仓今天没有「装配方 = 第三方」的缝**：工具表是 `apps/coding-agent/src/toolset.rs:94` 里一个 `vec![Box::new(..), ..]` 字面量。加一个工具要手改 **6 处**：`EXPECTED_ORDER`（`:40-53`）、`vec!` 字面量、三处 `assert_eq!(tools.len(), 9)`（`:226,:316,:493`）、`prompt.rs:117` 的 `tool_snippet` 分支、`prompt.rs:140` 的 `tool_guidelines` 分支。核心 crate（`ys-*`）**确实**不用改 —— 但也**只到这一层为止**。
+- **本仓今天没有「装配方 = 第三方」的缝**：工具表是 `apps/ys-agent/src/toolset.rs:94` 里一个 `vec![Box::new(..), ..]` 字面量。加一个工具要手改 **6 处**：`EXPECTED_ORDER`（`:40-53`）、`vec!` 字面量、三处 `assert_eq!(tools.len(), 9)`（`:226,:316,:493`）、`prompt.rs:117` 的 `tool_snippet` 分支、`prompt.rs:140` 的 `tool_guidelines` 分支。核心 crate（`ys-*`）**确实**不用改 —— 但也**只到这一层为止**。
 - **量化（本机实测，见 `docs/arch/hooks-and-plugins/design.md` §4.2）**：今日 9 工具的每轮固定开销 = 工具表 JSON **6,517 B / 1,629 est token** + system prompt **1,823 B / 455 est token** = **2,084 est token**。加一个克制写法的 todo 工具 ≈ **+173 token/轮（+8.3%）**。
 - **缓存经济学是总开关**：prompt cache 前缀按 `tools → system → messages` 分级，**任一级变化即该级及其后全部失效**。⇒ 工具面**每轮变动**的代价（取 `P ≈ 10k`）是 **+9,000 token/轮**，静态加一个工具的 **52 倍**。「工具面必须恒定」因此不是风格偏好，是定量约束。
 - **参照实现 pi**（`tmp/pi`，本仓认定的范本）：`ExtensionAPI` 运行期注册 + 工具**自带 `renderCall`/`renderResult`** + 状态藏在 `AgentToolResult.details` 靠 `session_start`/`session_tree` 重放。**这条路线在本仓结构上不可行**：`ys-tool` 是核心 crate，`ys-tui-coding` 不依赖 `ys-runtime`（编译器强制）⇒ 工具拿不到 `Theme`/`Component`；且本仓**没有 branch/fork** ⇒ 重放的价值锚不存在。
@@ -85,7 +85,7 @@ UI 侧改从 `TodoStore::snapshot()` 取，不再反向扫 `arguments`。
 
 - **ADR-0014 继续有效**，其「等第二个真实消费者」的门槛**仍未满足**。本 ADR 补充了它缺的一条：**若将来做 hook，注入必须走 `messages` 尾部而非 `system`**。
 - **`design.md` §6 保持推迟状态**（`:291-293` 的状态注继续有效）。
-- **插件缝的上限被明确写死**：**「不改 `ys-*` 核心 crate，但改 `apps/coding-agent` 的 `Cargo.toml` + 一行登记」**。零改动装配需要运行期工具面 ⇒ 每轮 9,000 token —— 那是**产品决策**，不该由插件机制替用户做。这个边界写进文档，避免后人误以为「已经支持插件了」。
+- **插件缝的上限被明确写死**：**「不改 `ys-*` 核心 crate，但改 `apps/ys-agent` 的 `Cargo.toml` + 一行登记」**。零改动装配需要运行期工具面 ⇒ 每轮 9,000 token —— 那是**产品决策**，不该由插件机制替用户做。这个边界写进文档，避免后人误以为「已经支持插件了」。
 - **加一个工具的连锁点从 6 处降到 1 处**，且 snippet/guidelines 不再散落在 `prompt.rs` 的两张手抄表里（`EXPECTED_ORDER` 与 `vec!` 的「改一处必须改两处」随之消失）。测试侧保留一份**独立硬编码**的名字序列，维持装配端/测试端两份真值的交叉校验。
 - **补记（2026-11-06 重写）**：决策 3 的 `ToolPlugin` / `ToolPrompt` 里，**guideline 的渲染序不能由插件序派生**。实测 `render_guidelines`（`prompt.rs:305-599`）是 **13 个门控块 + 3 条无条件**：
   - **块序是全局量** —— `read` 的三块（`:357` / `:383` / `:394`）被 `grep` 的块（`:376`，嵌在 `:357` 的 `if` 体内）**插在中间**；

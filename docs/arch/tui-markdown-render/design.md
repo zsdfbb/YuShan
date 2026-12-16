@@ -368,7 +368,7 @@ result
 | 每帧固定成本 | `build_text` ×1/帧（§2.4 落地订正）+ 每命中行 clone 一遍（§2.3 借用纪律）| `draw.rs` 现状 |
 | 依赖增量（默认特性关掉后）| 传递依赖 **81 → 44** 个；**syntect/onig C 库全不进入** | `cargo tree` 实测 |
 | 边际新依赖 | `pulldown-cmark` + `itertools` + `tracing`（其余 44 个多来自 ratatui-core，升级 ratatui 本就要）。**`tracing` 本仓不消费**（库的传递依赖，无 subscriber）| 实测 |
-| release 体积增量 | **实测 +453,120 B（≈ 442.5 KiB）< 500 KiB**（基线 7,747,024 B → 8,200,144 B；同工具链、同 cargo 默认 release profile）| `cargo build --release -p ys-coding-agent` 前后 `stat -f%z` 对比 |
+| release 体积增量 | **实测 +453,120 B（≈ 442.5 KiB）< 500 KiB**（基线 7,747,024 B → 8,200,144 B；同工具链、同 cargo 默认 release profile）| `cargo build --release -p ys-agent` 前后 `stat -f%z` 对比 |
 
 **可测验收目标**：
 ① **依赖接入 + 最小 `md::render` 编译通过**（`cargo add tui-markdown` 后 `cargo build -p ys-tui-coding`）——

@@ -2,7 +2,7 @@
 
 ## 概述
 
-将 `apps/coding-agent/src/tui.rs` 从「rustyline 阻塞 + println」迁移到「ratatui 立即模式 + crossterm event loop」。**所有数据已在 `AppView` 数据集中层准备好**，ratatui 替换只动渲染层；crates/* 公开 API 零修改。
+将 `apps/ys-agent/src/tui.rs` 从「rustyline 阻塞 + println」迁移到「ratatui 立即模式 + crossterm event loop」。**所有数据已在 `AppView` 数据集中层准备好**，ratatui 替换只动渲染层；crates/* 公开 API 零修改。
 
 3 个并行 subagent 基于 [`context.md`](./context.md) + WebSearch 调研（[ratatui BREAKING-CHANGES](https://docs.rs/crate/ratatui/latest/source/BREAKING-CHANGES.md) / [inquire issue #252](https://github.com/mikaelmello/inquire/issues/252)）给出三方案。本文综合后推荐**方案 C**——数据集中 + 4 个 draw_* 直传。
 
@@ -47,7 +47,7 @@
 ### 模块边界
 
 ```
-apps/coding-agent/
+apps/ys-agent/
 ├── Cargo.toml                        [MODIFY] +ratatui=0.29, +crossterm=0.28, inquire=0.7→0.8
 └── src/
     ├── main.rs                       [MODIFY] 按 --no-tui flag 选 ui::run 或 tui::run_interactive
@@ -256,14 +256,14 @@ fn status_symbol(stop: &StopReason) -> String { ... }  // 改 pub(super)
 
 | 文件 | 改动 |
 |------|------|
-| `apps/coding-agent/Cargo.toml` | +ratatui=0.29 +crossterm=0.28 +inquire=0.8 |
-| `apps/coding-agent/src/main.rs` | +5 行（`--no-tui` flag + `ui::run` 入口） |
-| `apps/coding-agent/src/format.rs` | +draw_* 函数（~120 行）；print_* 不删 |
-| `apps/coding-agent/src/ui/mod.rs` | NEW — `run()` + alt-screen guard |
-| `apps/coding-agent/src/ui/app.rs` | NEW — App + TranscriptLine enum |
-| `apps/coding-agent/src/ui/draw.rs` | NEW — `ui()` + 4 个 `draw_*` |
-| `apps/coding-agent/src/ui/events.rs` | NEW — crossterm Event → App action |
-| `apps/coding-agent/src/ui/completion.rs` | NEW — popup 补全 |
+| `apps/ys-agent/Cargo.toml` | +ratatui=0.29 +crossterm=0.28 +inquire=0.8 |
+| `apps/ys-agent/src/main.rs` | +5 行（`--no-tui` flag + `ui::run` 入口） |
+| `apps/ys-agent/src/format.rs` | +draw_* 函数（~120 行）；print_* 不删 |
+| `apps/ys-agent/src/ui/mod.rs` | NEW — `run()` + alt-screen guard |
+| `apps/ys-agent/src/ui/app.rs` | NEW — App + TranscriptLine enum |
+| `apps/ys-agent/src/ui/draw.rs` | NEW — `ui()` + 4 个 `draw_*` |
+| `apps/ys-agent/src/ui/events.rs` | NEW — crossterm Event → App action |
+| `apps/ys-agent/src/ui/completion.rs` | NEW — popup 补全 |
 | **总计** | **+5 NEW + 3 MODIFY** |
 
 ## 验证清单

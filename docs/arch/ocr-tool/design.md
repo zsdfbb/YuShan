@@ -331,13 +331,13 @@ v1 的「内联 vs 落盘」二选一有个洞：8 KiB 是**软**阈值，而 `S
 
 | # | 位置 | 改动 | 断言后果 |
 |---|---|---|---|
-| 1 | `apps/coding-agent/src/toolset.rs:94-106` `build_tools` | 在 `base_tools` **段内**追加 `ocr` | 子表必须是父表 JSON 的**字节前缀**（`toolset.rs:673`） |
+| 1 | `apps/ys-agent/src/toolset.rs:94-106` `build_tools` | 在 `base_tools` **段内**追加 `ocr` | 子表必须是父表 JSON 的**字节前缀**（`toolset.rs:673`） |
 | 2 | `toolset.rs:40-50` `EXPECTED_ORDER` | 9 元 → 10 元 | 顺序即工具清单顺序 |
 | 3 | `toolset.rs:228 / :318 / :495 / :630` | 4 处 `assert_eq!(…, 9)` → `10` | 4 条用例同时变红 |
 | 4 | `toolset.rs:~700` `fp_tools` 锚 | 重算 | 「工具表指纹漂移」 |
 | 5 | `toolset.rs:~715` `fp_parent` 锚 | 重算 | 覆盖追加段 |
-| 6 | `apps/coding-agent/src/assembly.rs:145-152` | 见下「explore 子表的决策」 | explore 表 7→8 元 |
-| 7 | `apps/coding-agent/src/prompt.rs:249` `tool_snippet` | 加 `"ocr" => …` | 无 arm 则编译错误（`match` 穷尽） |
+| 6 | `apps/ys-agent/src/assembly.rs:145-152` | 见下「explore 子表的决策」 | explore 表 7→8 元 |
+| 7 | `apps/ys-agent/src/prompt.rs:249` `tool_snippet` | 加 `"ocr" => …` | 无 arm 则编译错误（`match` 穷尽） |
 | 8 | `docs/design.md` §12 | 「9 基础 + 3 追加 = 12」→「10 + 3 = 13」；explore 条目 7→8 | 文档契约 |
 
 ### explore 子表：`ocr` **进**，但必须显式而不是副作用
@@ -355,7 +355,7 @@ v1 的「内联 vs 落盘」二选一有个洞：8 KiB 是**软**阈值，而 `S
 
 ## §6 可观测性
 
-工具的 debug 记录沿用既有 `tool_call` 形态（`apps/coding-agent/src/debug_log.rs:1068`）：
+工具的 debug 记录沿用既有 `tool_call` 形态（`apps/ys-agent/src/debug_log.rs:1068`）：
 
 - `command_fp`：**`is_command_tool` 加 `ocr`**（现为 `matches!("bash"|"bash_bg")`）。
   `ocr` spawn 外部进程、外部进程的输出决定结果内容 ⇒ 与 `bash` 同类。**它是唯一没有

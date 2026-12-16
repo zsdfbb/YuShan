@@ -64,7 +64,7 @@ Esc ⇒ request_abort ⇒ Abort 入队（is_aborted 立即置位）
     ⇒ 等 ys-loop 下一个探针点
        ├─ 模型调用中 → 必须等 complete 返回  ★ 阻塞点
        │    ├─ 正常流式：等本轮剩余 token（实测 1.6–3.5s）
-       │    ├─ 挂死流：等流空闲超时 idle_secs = 120s（`apps/coding-agent/src/config.rs:115`）
+       │    ├─ 挂死流：等流空闲超时 idle_secs = 120s（`apps/ys-agent/src/config.rs:115`）
        │    └─ 退避重试：`tokio::time::sleep(delay)` 不可中断（`adapters/model-openai-compatible/src/lib.rs:503`）
        │         最坏 = max_attempts(5) × max_delay_ms(30s) = 150s
        ├─ 工具执行中 → 取决于工具是否自查
@@ -528,13 +528,13 @@ let request = ModelRequest {
 `BoundarySource` trait object 在**构造时**就 `Arc` 化。
 
 **但 `ys-loop` 的 `ctx.boundary` 是 `Option<&dyn BoundarySource>`**（`ys-loop/src/lib.rs` 的 `RunContext`），
-且 `QueueBoundarySource` 只在 `ys-protocol`（`apps/coding-agent` 与 `ys-runtime` 都用它）。
+且 `QueueBoundarySource` 只在 `ys-protocol`（`apps/ys-agent` 与 `ys-runtime` 都用它）。
 
 **更简单的做法（采纳）**：**不改 `RunContext.boundary` 的类型**，而是在 `ModelRequest` 里放
 `Option<Arc<dyn BoundarySource>>`，由 **`ys-loop` 之外**（app 层）在构造 `AgentPorts` 时
 就把 `Arc` 化的边界源交给 `ys-loop`。
 
-**核实当前接线**：`apps/coding-agent/src/app_loop.rs:998` 建 `QueueBoundarySource::new()`，
+**核实当前接线**：`apps/ys-agent/src/app_loop.rs:998` 建 `QueueBoundarySource::new()`，
 `:1004` 交给 `AgentPorts::new(..., Some(&boundary))` ⇒ `ys-loop` 拿到 `&dyn BoundarySource`。
 
 ⇒ **改动**：`app_loop.rs:998` 改为 `let boundary = Arc::new(QueueBoundarySource::new());`，

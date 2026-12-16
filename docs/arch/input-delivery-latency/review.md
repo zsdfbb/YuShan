@@ -43,7 +43,7 @@
 
 ADR-0047 决策 5 与 design §3 方案 C 的「致命缺陷 1」互相矛盾，**ADR 是对的**：
 
-- 外层循环 `apps/coding-agent/src/app_loop.rs:329` 起，`await` 在 `request_rx.recv()`（`:340`）；
+- 外层循环 `apps/ys-agent/src/app_loop.rs:329` 起，`await` 在 `request_rx.recv()`（`:340`）；
 - `Request::Prompt` 分支（`:375`）内 `await run_turn_once(...)`（`:419`）；
 - `run_turn_once` 内的回合 `select!`（`:1021`）消费 `request_rx` 时，外层循环**正挂在 `run_turn_once` 上，不在 `recv()`**。
 
@@ -121,7 +121,7 @@ design §3 的 back-of-envelope 同样据此写「最好 = 下一个轮边界（
 >
 > ✅ **已补**：`crates/ys-loop/src/basic.rs` 的 `steer_arriving_during_final_answer_is_not_lost`
 > （断言插话进会话 + `rounds == 2` + 发出 `UserMessage`）与
-> `apps/coding-agent/src/app_loop.rs` 的 `steer_during_final_answer_reaches_the_model`（端到端）。
+> `apps/ys-agent/src/app_loop.rs` 的 `steer_during_final_answer_reaches_the_model`（端到端）。
 > **变异已实测**：两处各自注入「跳过收场前的拉取」⇒ 对应用例**均变红**。
 
 ---

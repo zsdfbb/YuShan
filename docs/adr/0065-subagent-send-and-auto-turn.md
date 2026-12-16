@@ -66,7 +66,7 @@ ADR-0055 的出发点是「子 agent 的回复必须推进父侧工作」，做�
 
 ### 3. 子结果自动起回合，走 `bash_bg` 的既有通路
 
-`Wake::SubagentReturned` 与 `Wake::BackgroundReturned` **同构**（`apps/coding-agent/src/app_loop.rs:413`
+`Wake::SubagentReturned` 与 `Wake::BackgroundReturned` **同构**（`apps/ys-agent/src/app_loop.rs:413`
 的臂、`:1429` 的 `subagent_placeholder`）：
 
 1. 复核 `pending_results().has_pending()` —— 唤醒只说「可能有」（`Notify` 存 permit，跨回合
@@ -90,7 +90,7 @@ ADR-0055 的出发点是「子 agent 的回复必须推进父侧工作」，做�
 ### 4. `subagent_send`：一条普通消息，不限制语义
 
 工具把 `message` 包成 `Message { role: Role::User, .. }` 推成 `Boundary::Steer`，投进
-**该子 agent 自己那份**边界源（`SubagentHandles`，`apps/coding-agent/src/subagent.rs:420`），
+**该子 agent 自己那份**边界源（`SubagentHandles`，`apps/ys-agent/src/subagent.rs:420`），
 子在下一个轮边界 `take` 到、append 进自己的会话并继续。trait 侧是
 `SubagentRunner::send`（`crates/ys-tool/src/subagent.rs`），在 `ToolContext` 上**不开新字段**
 —— 它本来就与 `spawn` 同属「派发能力」。
@@ -102,7 +102,7 @@ ADR-0055 的出发点是「子 agent 的回复必须推进父侧工作」，做�
 无用失败；而且「什么算收敛」不可判定，能判定的只有「是否入队成功」。
 
 **为何用 `Role::User` 而不是 `Role::Harness`**：子转录会打印角色名
-（`transcript_body`，`apps/coding-agent/src/subagent.rs:1814`）。写 `Harness` 会让子转录里出现
+（`transcript_body`，`apps/ys-agent/src/subagent.rs:1814`）。写 `Harness` 会让子转录里出现
 「父 harness 说过话」的误导 —— 那是**父侧**的角色语义，在子会话里没有对应物。对子 agent 而言，
 这条消息确实是一次外部输入，`User` 更准确。
 
@@ -112,7 +112,7 @@ ADR-0055 的出发点是「子 agent 的回复必须推进父侧工作」，做�
 
 ### 5. 句柄全局唯一 `sa{turn}.{n}`（落实 ADR-0054 决策 ⑤）
 
-`subagent_handle(turn, n)`（`apps/coding-agent/src/subagent.rs:1258`）= 回合号 + 回合内派发序号，
+`subagent_handle(turn, n)`（`apps/ys-agent/src/subagent.rs:1258`）= 回合号 + 回合内派发序号，
 `n` 仍是 per-runner 计数（计数逻辑不变，只加前缀）。回合段由 `run_turn_once` 写入共享原子，
 `sa1.1` / `sa1.2` / `sa2.1` 既唯一也可读（一眼对上第几回合）。
 
@@ -172,7 +172,7 @@ ADR-0055 的出发点是「子 agent 的回复必须推进父侧工作」，做�
   还在跑时收场）。
 - 被插话后仍能收尾：`steer_mid_run_still_finishes_completed`。
 - 工具表：父表 12 元 = 9 基础 + `bash_bg` + `subagent_async` + `subagent_send`，名字集合**不含**
-  `subagent`（`apps/coding-agent/src/toolset.rs:668` 的锚点）。
+  `subagent`（`apps/ys-agent/src/toolset.rs:668` 的锚点）。
 
 ## 相关
 
@@ -182,6 +182,6 @@ ADR-0055 的出发点是「子 agent 的回复必须推进父侧工作」，做�
 - [ADR-0029](0029-subagent-landing-decisions.md) — 子边界 `take()` 取自己那份（本设计依赖它）
 - [ADR-0022](0022-subagent-dispatch.md) — 子事件不进父流
 - [ADR-0013](0013-cancel-token-removal-boundary-source.md) — `Boundary` / `Abort` 的出处
-- `apps/coding-agent/src/subagent.rs`（`SubagentHandles` / `SubagentSendTool` / `subagent_handle`）、
-  `apps/coding-agent/src/app_loop.rs`（`Wake::SubagentReturned` / `subagent_placeholder`）、
+- `apps/ys-agent/src/subagent.rs`（`SubagentHandles` / `SubagentSendTool` / `subagent_handle`）、
+  `apps/ys-agent/src/app_loop.rs`（`Wake::SubagentReturned` / `subagent_placeholder`）、
   `crates/ys-tool/src/subagent.rs`（`SubagentRunner::send`）

@@ -9,14 +9,14 @@
 ### 模块边界
 
 ```
-apps/coding-agent/src/ui/
+apps/ys-agent/src/ui/
 ├── mod.rs       # 入口 run() + setup/restore_terminal + event_loop + dispatch_input + run_turn_with_ticks
 ├── app.rs       # App（UI 全部状态）+ TranscriptLine + CompletionState
 ├── events.rs    # 键盘事件 → App 状态变更（Char/Esc/Tab/Enter/滚动/Ctrl-C/Ctrl-D）
 ├── draw.rs      # ratatui 渲染：transcript / input / footer / status 四块
 └── completion.rs# Tab 补全（slash command 列表）
-apps/coding-agent/src/view.rs  # AppView 显示快照（transcript 之外的 status 数据源）
-apps/coding-agent/src/main.rs  # 入口：交互模式调用 ui::run(...).await
+apps/ys-agent/src/view.rs  # AppView 显示快照（transcript 之外的 status 数据源）
+apps/ys-agent/src/main.rs  # 入口：交互模式调用 ui::run(...).await
 ```
 
 feature flag：`tui-ratatui`（默认开启）。`ui/` 模块整个在 `#![cfg(feature = "tui-ratatui")]` 下编译。

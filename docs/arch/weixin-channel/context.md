@@ -15,7 +15,7 @@
 
 这件事在本仓的历史上**已经有一份答案**：G4「连接飞书」被判为 ✅ 已闭环，理由是
 出站走 `bash` + `curl`、入站由**仓外的桥项目**负责 —— `docs/goals.md:20`。消费方
-`../YuShan-lark-agent-bridge` 就摆在本仓旁边：每条飞书消息 spawn 一个 `ys-coding-agent --json`
+`../YuShan-lark-agent-bridge` 就摆在本仓旁边：每条飞书消息 spawn 一个 `ys-agent --json`
 进程跑一个回合（`../YuShan-lark-agent-bridge/src/agent/yushan/argv.ts:34`）。
 
 所以本次探索真正要问的**不是**「怎么连微信」（协议已经很清楚，见 §2），而是：
@@ -74,11 +74,11 @@
 | 接缝 | 现状 | 对本需求意味着 |
 |---|---|---|
 | **G4 先例** | ✅ 已闭环，**判据是「不在本仓内」** —— 入站由桥项目负责 | 微信可以直接沿用这条已成立的路径，**零核心改动** |
-| `--json` 程序化入口 | 首行 `{"id":…,"type":"session"}`（**实测字段序 `id` 在前**）、逐行 `Envelope`、SIGTERM 收尾、退出码 `0/1/75` 三档 | 桥侧已有成熟消费方式（`argv.ts:34`、`translate.ts`） || `-p` / `--json` 消费循环 | `run_print_mode`（`apps/coding-agent/src/main.rs:2535`）、`run_json_mode`（`:2728`）→ `consume_events`（`:2786`）；`tokio::join!` 并发跑回合与消费 | 第三种消费者可以照此形状写 |
-| 事件出口 | `EventSink`（`crates/ys-event/src/sink.rs:11`）：`try_emit`/`emit`/`begin_turn`；`ChannelSink` 包装成有界 mpsc（`apps/coding-agent/src/channel.rs:101,223`） | 已有「把事件翻译成外部协议」的既有实现 |
+| `--json` 程序化入口 | 首行 `{"id":…,"type":"session"}`（**实测字段序 `id` 在前**）、逐行 `Envelope`、SIGTERM 收尾、退出码 `0/1/75` 三档 | 桥侧已有成熟消费方式（`argv.ts:34`、`translate.ts`） || `-p` / `--json` 消费循环 | `run_print_mode`（`apps/ys-agent/src/main.rs:2535`）、`run_json_mode`（`:2728`）→ `consume_events`（`:2786`）；`tokio::join!` 并发跑回合与消费 | 第三种消费者可以照此形状写 |
+| 事件出口 | `EventSink`（`crates/ys-event/src/sink.rs:11`）：`try_emit`/`emit`/`begin_turn`；`ChannelSink` 包装成有界 mpsc（`apps/ys-agent/src/channel.rs:101,223`） | 已有「把事件翻译成外部协议」的既有实现 |
 | 能力平面 | `ys-protocol`：`Request`（17 变体，`request.rs:14`）、`Outbound<V>`（`:149`）、`Boundary`、`Envelope`、`LifecyclePolicy`、`FollowUp` | 纯数据 + 零 tokio，**可被任何前端复用**；但 `Request` 是**人操作**的词汇（`/model`、`/compact`、`SetTheme`） |
 | Agent 无状态 | ADR-0010：model / session / events **不进** agent，全部经 `AgentPorts` 每次传入 | 同进程多会话 = 每会话各自持有 `Session` + `AgentPorts`，**核心无需改** |
-| 会话 | `Wiring`（`apps/coding-agent/src/wiring.rs:102/115/124/167`）；`JsonlSession` 落盘、截断自愈；id = `{秒}_{纳秒}` 字典序即时间序 | 微信会话 ↔ YuShan 会话需要一张映射表（谁持有？见 Q8） |
+| 会话 | `Wiring`（`apps/ys-agent/src/wiring.rs:102/115/124/167`）；`JsonlSession` 落盘、截断自愈；id = `{秒}_{纳秒}` 字典序即时间序 | 微信会话 ↔ YuShan 会话需要一张映射表（谁持有？见 Q8） |
 | 出站媒体 | `ToolResult.media` + `view_image`（`adapters/tools-basic/src/view_image.rs:217`） | 工具产出的图片**可以**发回微信，链路已存在 |
 | 入站图片 | ❌ **没有路径**：`AgentInput` 只有 `Message`（`crates/ys-loop/src/input.rs:4`），理论上 `ContentBlock::Image` 可放，但**全仓没有任何代码从外部注入用户侧图片**；`docs/design-final/vision-input.md:27` 明确「用户输入侧不解析路径」 | 微信发图 ⇒ 先落盘 + 提示词里给路径，让模型自己 `view_image`（**零改动**）；要直接进视觉则需动 `crates/`（Q4） |
 | 后台任务/通知 | `bg-notify`：`Boundary::Deferred` + `BackgroundTasks`（`adapters/tools-basic/src/background.rs:423`） | 「长任务每 30s 报进度」可复用这条注入链，不必新造 |
@@ -98,7 +98,7 @@
 
 | 依赖 | 用途 | 版本 | 备注 |
 |---|---|---|---|
-| `reqwest` | iLink HTTPS 客户端 | `0.12`（`features=["json"]`） | 仓内已有：`adapters/model-openai-compatible`、`adapters/tools-web`、`apps/coding-agent`。⚠️ `tools-web/Cargo.toml:16-18` 明令**不得**引入第二套 TLS 栈，新 crate 沿用默认 native-tls |
+| `reqwest` | iLink HTTPS 客户端 | `0.12`（`features=["json"]`） | 仓内已有：`adapters/model-openai-compatible`、`adapters/tools-web`、`apps/ys-agent`。⚠️ `tools-web/Cargo.toml:16-18` 明令**不得**引入第二套 TLS 栈，新 crate 沿用默认 native-tls |
 | `serde` / `serde_json` | 协议类型 | workspace | —— |
 | AES（媒体加解密） | iLink CDN | 未知 | 仓内**目前没有**任何加解密依赖；出站/入站图片才需要，纯文本通道可完全不引（Q9） |
 | 二维码渲染 | 登录 | 未知 | 终端二维码：`qrcode-terminal`（Node）。Rust 侧需选 `qrcode` 之类；或先把二维码内容打印成 URL 让用户自己转（临时方案） |
@@ -162,11 +162,11 @@
 
 | | A. 仓外桥（沿用 G4） | B. 仓内 `apps/` 新二进制 | C. 仓内 adapter crate |
 |---|---|---|---|
-| 形态 | 新仓库 `YuShan-weixin-bridge`（TS 或 Rust），spawn `ys-coding-agent --json` | 本仓 `apps/weixin-channel/`，**同进程**跑 runtime | 本仓 `adapters/channel-weixin/`，只出协议客户端与翻译层，app 仍由别人写 |
+| 形态 | 新仓库 `YuShan-weixin-bridge`（TS 或 Rust），spawn `ys-agent --json` | 本仓 `apps/weixin-channel/`，**同进程**跑 runtime | 本仓 `adapters/channel-weixin/`，只出协议客户端与翻译层，app 仍由别人写 |
 | 核心改动 | **零** | 新 app（不碰 `crates/`） | 新 adapter（若是纯协议，零 tokio ⇒ 可放较低层） |
 | 优点 | 与 G4 完全同构；故障隔离（桥崩不影响 agent）；可独立发布 | 免进程往返；可用内部 `Boundary` 做中途 `/stop`；无 C1–C3 那类序列化损耗 | 可复用性强、边界最干净；避免把微信词汇灌进 `ys-protocol` |
 | 缺点 | 无法中途停（只能 SIGTERM 整个回合）；每次消息一个进程冷启动；C1–C4 的坑全落在桥侧 | 一台机器只能有一个"自己的"微信 bot；常驻进程生命周期、日志、崩溃恢复都要自己写 | 谁会用它？目前只有 YuShan 一家 ⇒ **可能是有意的过度抽象**（`hooks-and-plugins` 同款问题） |
-| 先例 | `../YuShan-lark-agent-bridge`（已运行） | `apps/coding-agent` | `adapters/tools-web` |
+| 先例 | `../YuShan-lark-agent-bridge`（已运行） | `apps/ys-agent` | `adapters/tools-web` |
 
 > ~~我的**倾向**（供反驳）：**先 A，把 B 作为 A 跑不动之后的升级**。~~ —— **已被 §5 取代**：
 > 裁决为 **A′（本仓新 app + spawn）**，它取了 A 的「不改核心」与 B 的「进本仓」两边的小代价。
@@ -181,10 +181,10 @@
 ### 块一：形态与落点（决定后面一切）
 
 - [x] **Q1. 走 A / B / C 哪条路？** —— ✅ **已裁决（2026-11-30）：A′**，
-      即「本仓内新增 `apps/weixin-channel/`，spawn `ys-coding-agent --json` 子进程」。
+      即「本仓内新增 `apps/weixin-channel/`，spawn `ys-agent --json` 子进程」。
       既不是纯仓外桥（A），也不是进程内集成（B）。依据、否决理由与重开条件见 **§5 决策记录**。
 - [x] **Q2. 桥用 Rust 还是 TypeScript？** —— ✅ **已裁决：Rust**（落在 A′ 的新 workspace 成员内）。
-      理由：iLink 只 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全在 `ys-coding-agent` 一侧；
+      理由：iLink 只 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全在 `ys-agent` 一侧；
       本仓已有 `reqwest` 0.12，不引第二套 TLS 栈（`adapters/tools-web/Cargo.toml:16-18` 的硬约束）。
       ⚠️ `../YuShan-lark-agent-bridge/docs/arch/bridge-rust-rewrite/adr-001` 判过「**不重写**飞书桥」，
       那条结论**不适用**于此处，差异：飞书桥是**已运行**的存量（重写=推倒重来），
@@ -219,7 +219,7 @@
 - [x] **Q9. 「项目/工作目录」怎么定？** —— ✅ **已裁定：固定** `--workspace` 参数（默认 `cwd`）。
       v1 不做 `/cd`：微信里换目录的需求未验证，且 `/cd` 是提权面。见 `design.md` §9。
 - [x] **Q10. 工具审批怎么办？** —— ✅ **已裁定：恒 `AutoApprove`**，沿用飞书桥结论。
-      `ys-coding-agent` 侧已硬编码 `AutoApprove`（`main.rs:1092`），且 YuShan 无 sandbox CLI 面 ——
+      `ys-agent` 侧已硬编码 `AutoApprove`（`main.rs:1092`），且 YuShan 无 sandbox CLI 面 ——
       在微信里做逐条确认只是**假审批**。见 `design.md` §8 D7、`adr-weixin-channel.md` D7。
 
 ### 块四：契约与风险
@@ -251,25 +251,25 @@
 
 ## 5. 决策记录：形态选 A′（本仓新 app + spawn）
 
-> 2026-11-30。用户提案的二选一：「crate 里写微信、`ys-coding-agent` 直接集成」vs
-> 「新 app spawn `ys-coding-agent`」。裁决为**后者**，但入口从「仓外仓」改为「**本仓内新 workspace 成员**」
+> 2026-11-30。用户提案的二选一：「crate 里写微信、`ys-agent` 直接集成」vs
+> 「新 app spawn `ys-agent`」。裁决为**后者**，但入口从「仓外仓」改为「**本仓内新 workspace 成员**」
 > —— 两边的代价它都取了小的一边。
 
-### 5.1 决定性事实：`ys-coding-agent` 是 binary-only
+### 5.1 决定性事实：`ys-agent` 是 binary-only
 
-`apps/coding-agent/` **没有 `lib.rs`**（`ls` 零命中）⇒ **任何 `crates/` 成员都不能依赖它**。
+`apps/ys-agent/` **没有 `lib.rs`**（`ls` 零命中）⇒ **任何 `crates/` 成员都不能依赖它**。
 所以「crate 里写微信」的真实形态是：
 
 ```
 crates/ys-channel-weixin/     只能装协议客户端（端点 + 类型 + 消息映射）
-apps/coding-agent/src/main.rs  ← 驱动逻辑（登录态、会话映射、出站切分、并发、重启恢复）仍落这里
+apps/ys-agent/src/main.rs  ← 驱动逻辑（登录态、会话映射、出站切分、并发、重启恢复）仍落这里
 ```
 
 而 `main.rs` 已 **6919 行**。 ⇒ 对比「新 app」，对现有代码的改动量是 **零 vs 数千行**。
 
 ### 5.2 `app_loop::run` 不是可复用的运行器，是 UI driver
 
-`apps/coding-agent/src/app_loop.rs:227` 的签名有 20 个参数，其中三个把它钉在 TUI 上：
+`apps/ys-agent/src/app_loop.rs:227` 的签名有 20 个参数，其中三个把它钉在 TUI 上：
 `out_tx: mpsc::Sender<Outbound<CodingView>>`（`ys-tui-coding` 的类型）、
 `request_rx: mpsc::Receiver<Request>`、`boundary_rx: mpsc::Receiver<Boundary>`。
 
@@ -288,27 +288,27 @@ apps/coding-agent/src/main.rs  ← 驱动逻辑（登录态、会话映射、出
 
 | 障碍 | 证据 | 后果 |
 |---|---|---|
-| `AgentFactory.session` 是**单个** `SessionSlot` | `apps/coding-agent/src/assembly.rs:145`（`SessionSlot::new("")`） | N 个微信会话 ⇒ N 个 factory |
+| `AgentFactory.session` 是**单个** `SessionSlot` | `apps/ys-agent/src/assembly.rs:145`（`SessionSlot::new("")`） | N 个微信会话 ⇒ N 个 factory |
 | `TodoStore::retarget` 会 **删掉旧路径** | `adapters/tools-todo/src/store.rs:277`（`remove_file(&old_path)`） | 共享一个 store 会让会话互删清单 |
 | 每 factory 重扫 skills + 重建工具表 | `assembly.rs:186` `build(workspace)` | N 倍的启动开销与内存 |
-| `state.json` 无锁（裸 `fs::write`） | `apps/coding-agent/src/state.rs:64` | 多进程也是 last-writer-wins（**A′ 同样存在**，见 §5.6） |
+| `state.json` 无锁（裸 `fs::write`） | `apps/ys-agent/src/state.rs:64` | 多进程也是 last-writer-wins（**A′ 同样存在**，见 §5.6） |
 | `JsonlSession` 无文件锁 | `grep 'flock\|file_lock'` 全仓零命中 | ⇒ **桥必须独占会话 id 分配**，否则 append 互撕 |
 
 A′ 下前三条由内核（进程隔离）天然解决；后两条**两个形态都有**，需要显式处理。
 
 ### 5.4 两形态逐项对比
 
-| | B: crate + 集成进 `ys-coding-agent` | **A′: 新 app spawn `--json`** |
+| | B: crate + 集成进 `ys-agent` | **A′: 新 app spawn `--json`** |
 |---|---|---|
 | 现有代码改动 | `main.rs` 加一套常驻循环（+ 抽 lib 的前置重构） | **零** |
 | 契约 | 进程内直读 `AgentEvent`，**绕开 C1–C4 全部四个坑** | 走已冻结的 `headless-worker-contract`（I1–I11）；C1–C4 均需绕（修法已被飞书桥踩出：`translate.ts:20-30`） |
 | `/stop` 中途打断 | `Boundary::Abort` 精确收手 | `SIGTERM` 整回合（退出码 75），桥侧 10s 宽限（`../YuShan-lark-agent-bridge/src/agent/yushan/adapter.ts:65`） |
 | 故障隔离 | 微信循环 panic/挂死 = agent 一起死；bot token 与 TUI 会话同信任域 | 桥崩不影响 agent；agent 崩不影响登录态 |
 | 重启代价 | 改一行 iLink 代码要重启整个 coding agent | 独立重启 |
-| 定位 | `ys-coding-agent` 从「编码 agent」变成「多租户聊天守护进程」 | 各归各位 |
+| 定位 | `ys-agent` 从「编码 agent」变成「多租户聊天守护进程」 | 各归各位 |
 | 测试 | binary-only ⇒ 只能起子进程做集成测 | 与 `tests/headless_contract.rs`（732 行）同形 |
 
-**最后一行是本次最重要的理由**：微信一旦进了 `ys-coding-agent`，下一个 Discord / Telegram / Slack
+**最后一行是本次最重要的理由**：微信一旦进了 `ys-agent`，下一个 Discord / Telegram / Slack
 会提同样的要求，而本仓硬约束写着「最小核心」「不做安全」。`apps/weixin-channel` spawning `--json`
 保住了边界：**agent 还是 agent，通道还是通道，中间是那份已冻结的契约**。
 
@@ -347,7 +347,7 @@ apps/weixin-channel/          ← 新 workspace 成员，独立二进制
   ├─ ilink/                   ← 协议客户端（端点 / 类型 / 登录 / 长轮询）
   ├─ session/                 ← 微信会话 ↔ YuShan session id 映射（桥独占）
   ├─ render/                  ← markdown 降级 + 4000 字字素簇切分
-  └─ spawn/                   ← ys-coding-agent --json [--resume id] -- <prompt>
+  └─ spawn/                   ← ys-agent --json [--resume id] -- <prompt>
 ```
 
 先做**纯文本最小闭环**（S1 / S2 / S4），不碰图片、不碰群聊、不碰审批。

@@ -60,7 +60,7 @@ pub fn cancel(&mut self) {
 
 ### tui.rs / tui_completer.rs 当前状态
 
-仍然在 `apps/coding-agent/src/` 顶层。feature-gate 由 main.rs 决定：
+仍然在 `apps/ys-agent/src/` 顶层。feature-gate 由 main.rs 决定：
 
 - `tui-stdout` 模式：编译，main.rs 调用 `tui::run_interactive`
 - `tui-ratatui` 模式：**完全不编译**（mod gate 不引入）
@@ -103,8 +103,8 @@ pub fn cancel(&mut self) {
    - 现有 Esc 清空 input 行为**保留**（turn 不进行时）
 
 3. **c — 删除 tui.rs / tui_completer.rs**：
-   - 删除 `apps/coding-agent/src/tui.rs`
-   - 删除 `apps/coding-agent/src/tui_completer.rs`
+   - 删除 `apps/ys-agent/src/tui.rs`
+   - 删除 `apps/ys-agent/src/tui_completer.rs`
    - main.rs:15 移除 `mod tui; mod tui_completer;`
    - Cargo.toml `rustyline` 依赖改为 `optional = true` + `tui-stdout = ["dep:rustyline"]`
    - stdout mode 必须保留（feature flag 设计要求）
@@ -159,14 +159,14 @@ cargo build --release --features tui-stdout       # ❌ 编译失败：rustyline
 
 | 文件 | 改动 | 范围 |
 |------|------|------|
-| `apps/coding-agent/src/ui/mod.rs` | `run_turn_with_ticks` 加 `tokio::select!` 三路 | b |
-| `apps/coding-agent/src/ui/events.rs` | Esc 处理分支：turn 进行中也触发 cancel | b |
-| `apps/coding-agent/src/ui/mod.rs` | `dispatch_input` 等待 `cancel_requested` 标志 | b |
-| `apps/coding-agent/src/ui/events.rs` | `CmdEntry` 复制到 `ui::` 内部（避免依赖 `tui_completer`） | c |
-| `apps/coding-agent/src/tui.rs` | **DELETE** | c |
-| `apps/coding-agent/src/tui_completer.rs` | **DELETE** | c |
-| `apps/coding-agent/src/main.rs` | 移除 `mod tui; mod tui_completer;` + 简化 dispatch（无 --stdout 路径） | c |
-| `apps/coding-agent/Cargo.toml` | `rustyline = "14"` 改 optional + `tui-stdout = ["dep:rustyline"]` | c |
+| `apps/ys-agent/src/ui/mod.rs` | `run_turn_with_ticks` 加 `tokio::select!` 三路 | b |
+| `apps/ys-agent/src/ui/events.rs` | Esc 处理分支：turn 进行中也触发 cancel | b |
+| `apps/ys-agent/src/ui/mod.rs` | `dispatch_input` 等待 `cancel_requested` 标志 | b |
+| `apps/ys-agent/src/ui/events.rs` | `CmdEntry` 复制到 `ui::` 内部（避免依赖 `tui_completer`） | c |
+| `apps/ys-agent/src/tui.rs` | **DELETE** | c |
+| `apps/ys-agent/src/tui_completer.rs` | **DELETE** | c |
+| `apps/ys-agent/src/main.rs` | 移除 `mod tui; mod tui_completer;` + 简化 dispatch（无 --stdout 路径） | c |
+| `apps/ys-agent/Cargo.toml` | `rustyline = "14"` 改 optional + `tui-stdout = ["dep:rustyline"]` | c |
 
 ## 复用与约束
 

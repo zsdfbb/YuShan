@@ -298,7 +298,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 split_leading_flags(&argv[idx + 1..])?;
             let task = rest.join(" ");
             if task.is_empty() {
-                Err("-p 需要一个任务参数，例如：ys-coding-agent -p \"修复这个 bug\"".into())
+                Err("-p 需要一个任务参数，例如：ys-agent -p \"修复这个 bug\"".into())
             } else {
                 let mut args = Args {
                     mode: Mode::Print(task),
@@ -317,7 +317,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 split_leading_flags(&argv[idx + 1..])?;
             let task = rest.join(" ");
             if task.is_empty() {
-                Err("--json 需要一个任务参数，例如：ys-coding-agent --json \"修复这个 bug\"".into())
+                Err("--json 需要一个任务参数，例如：ys-agent --json \"修复这个 bug\"".into())
             } else {
                 let mut args = Args {
                     mode: Mode::Json(task),
@@ -2644,7 +2644,7 @@ fn resolve_attach_target(
             let entries = worktree::list(&repo.root)?;
             match entries.as_slice() {
                 [] => Err(worktree::WorktreeError::NoAttachTarget(
-                    "本仓还没有工作树（NoAttachTarget）；先用 `ys-coding-agent worktree create` 建一棵，\
+                    "本仓还没有工作树（NoAttachTarget）；先用 `ys-agent worktree create` 建一棵，\
                      再 `worktree attach <名字>`（省略名字 = 从候选里选用唯一一棵）"
                         .into(),
                 )),
@@ -2826,7 +2826,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         eprintln!(
                             "非交互环境（stdin/stdout 不是终端），未启动 TUI；\
-                             要在该树里开会话：ys-coding-agent worktree attach {}",
+                             要在该树里开会话：ys-agent worktree attach {}",
                             entry.name
                         );
                         exit_with_debug(&mut None, 0);
@@ -3851,7 +3851,7 @@ mod tests {
             "--help",
             "-h",
             " help ",
-            "ys-coding-agent",
+            "ys-agent",
             "-p <任务>",
             "--json <任务>",
             "--resume [<id>]",

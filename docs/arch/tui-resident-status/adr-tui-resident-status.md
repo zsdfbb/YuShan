@@ -21,7 +21,7 @@ YuShan coding-agent TUI 三波改进需求：
 ### 1. 新增 `AppView` 作为唯一展示数据源
 
 ```rust
-// apps/coding-agent/src/view.rs
+// apps/ys-agent/src/view.rs
 pub struct AppView {
     pub cwd: PathBuf,
     pub provider: Option<String>,

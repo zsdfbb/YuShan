@@ -9,7 +9,7 @@
 
 用户要「让 YuShan 支持自定义 agent（不同的预定义），可以作为主 agent 切换，或者作为 subagent 被调用」。
 
-今天只有两个硬编码角色：`SubagentMode::{General, Explore}`（`crates/ys-tool/src/subagent.rs:6-14`）。它们的全部差异是三处硬编码分支 —— 工具表过滤（`apps/coding-agent/src/subagent.rs:1189`）、提示串二选一（`:1206-1209`）、预算覆盖（`:1124-1136`）。主 agent 侧**没有任何角色概念**，且 `Agent` 不可变（`crates/ys-runtime/src/agent.rs:51-59`）⇒ 换角色只能整体重建。
+今天只有两个硬编码角色：`SubagentMode::{General, Explore}`（`crates/ys-tool/src/subagent.rs:6-14`）。它们的全部差异是三处硬编码分支 —— 工具表过滤（`apps/ys-agent/src/subagent.rs:1189`）、提示串二选一（`:1206-1209`）、预算覆盖（`:1124-1136`）。主 agent 侧**没有任何角色概念**，且 `Agent` 不可变（`crates/ys-runtime/src/agent.rs:51-59`）⇒ 换角色只能整体重建。
 
 ## 决策
 

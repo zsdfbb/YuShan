@@ -84,5 +84,5 @@ accepted（2026-10-25）
 
 - As-built：[`docs/design-final/coding-agent-tui.md`](../design-final/coding-agent-tui.md) §7、§8.2 M4
 - 模型名唯一来源的历史决策：commit `4e94239`（feat(model): 删掉写死的模型名）
-- `/login` 在拿不到目录时只存凭证：`apps/coding-agent/src/capabilities.rs::login`
+- `/login` 在拿不到目录时只存凭证：`apps/ys-agent/src/capabilities.rs::login`
 - 无模型运行时语义：`crates/ys-runtime/src/agent.rs`

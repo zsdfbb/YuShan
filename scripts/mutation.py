@@ -99,12 +99,12 @@ TUI_APP = "crates/ys-tui-coding/src/app.rs"
 TUI_RUN = "crates/ys-tui-coding/src/run.rs"
 TUI_SEL = "crates/ys-tui-coding/src/selection.rs"
 TUI_TRANSCRIPT = "crates/ys-tui-coding/src/transcript.rs"
-APP_LOOP = "apps/coding-agent/src/app_loop.rs"
-GOAL = "apps/coding-agent/src/goal.rs"
-GOAL_STATE = "apps/coding-agent/src/goal_state.rs"
-ADVANCE = "apps/coding-agent/src/turn_advance.rs"
-INJECT = "apps/coding-agent/src/todo_inject.rs"
-CAPS = "apps/coding-agent/src/capabilities.rs"
+APP_LOOP = "apps/ys-agent/src/app_loop.rs"
+GOAL = "apps/ys-agent/src/goal.rs"
+GOAL_STATE = "apps/ys-agent/src/goal_state.rs"
+ADVANCE = "apps/ys-agent/src/turn_advance.rs"
+INJECT = "apps/ys-agent/src/todo_inject.rs"
+CAPS = "apps/ys-agent/src/capabilities.rs"
 
 
 # ─────────────────────── cancellation：取消链路（ADR-0046） ───────────────────────
@@ -412,7 +412,7 @@ pub struct ModelRequest {""",
 GOAL_GROUP: list[Mutant] = [
     Mutant(
         group="goal",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="① 判据 4 反转失效：有目标 + 从未写过清单也报 NoPlan",
         desc="用户设了目标、模型还没拆清单 ⇒ 运行时当场 Stop(NoPlan) 收场，"
         "目标被静默忽略（退回成立即放弃）。这条判据是本设计唯一的『目标不会白设』保证。",
@@ -432,7 +432,7 @@ GOAL_GROUP: list[Mutant] = [
     ),
     Mutant(
         group="goal",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="② 收卷回合计入 200：收卷之前先 consume()",
         desc="收卷回合记账 ⇒ 收尾报账变成「已用 201 回合」，任务级 200 上限被自己突破一次；"
         "此后任何按 `turns()` 算的读数都偏移一格。",
@@ -452,7 +452,7 @@ GOAL_GROUP: list[Mutant] = [
     ),
     Mutant(
         group="goal",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="③ 无目标也设 200：`advance` 里 `used` 到了上限也判耗尽",
         desc="无目标追问（一期的 HEAD 追问）被加上 200 回合阀 ⇒ 与 D-K 直接冲突；"
         "而它本来靠判据 2/3/4 收场，多这一条只会让人反复遮蔽其中一条。",
@@ -476,7 +476,7 @@ GOAL_GROUP: list[Mutant] = [
     ),
     Mutant(
         group="goal",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="④ 目标块含回合序号：`marker_text()` 里带上回合数",
         desc="注入块每回合都变 ⇒ 每回合都是一笔全价尾字节（前缀缓存全破），"
         "而模型知道回合序号也不能改变行为（结局由 harness 判定）。",
@@ -496,7 +496,7 @@ GOAL_GROUP: list[Mutant] = [
     ),
     Mutant(
         group="goal",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="⑤ `GoalReached` 错报 `AllDone`",
         desc="有目标的达成被报成普通回合收尾 ⇒ UI 无法区分「目标达成」与「清单清空」，"
         "`/goal` 的结果对用户不可见。",
@@ -516,7 +516,7 @@ GOAL_GROUP: list[Mutant] = [
     ),
     Mutant(
         group="goal",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="⑥ stall 残留：把 `stall_digest` / `StallTracker` 判据加回 `decide`",
         desc="【等价注入】stall 检测（集合指纹 + 连续 N 回合不变 ⇒ 停机）已随 T21 整体删除，"
         "当前没有可逐字复原的注入点。设计 §8 要验的是『有人把它加回来时测试会不会红』，"
@@ -539,7 +539,7 @@ GOAL_GROUP: list[Mutant] = [
     ),
     Mutant(
         group="goal",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="⑦ 提醒不封顶：`plan_remind()` 去掉上限判断",
         desc="同一句「还没写清单」无限重复进上下文 ⇒ 每回合白烧 token 且稀释真正的追问文案；"
         "它不改变判据，只会污染长任务的前缀。",
@@ -557,7 +557,7 @@ GOAL_GROUP: list[Mutant] = [
     ),
     Mutant(
         group="goal",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="⑧ 收卷回合丢目标原文（替换设计 §8 的『收卷回合被削工具』）",
         desc="【等价替换】设计 §8 第 8 条要的是「收卷回合工具被削」。当前结构下**无法注入**："
         "工具表由 `agent` 内部持有，`run_turn_chain` 的参数里没有工具表，追问与收卷两个"
@@ -578,7 +578,7 @@ GOAL_GROUP: list[Mutant] = [
     ),
     Mutant(
         group="goal",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="注入：去掉「历史里找不到标记」的自愈分支",
         desc="压缩（含手敲 /compact）吃掉注入块后永不补回 ⇒ 长任务中途失明",
         cmd=CMD_PKG,
@@ -593,7 +593,7 @@ GOAL_GROUP: list[Mutant] = [
     ),
     Mutant(
         group="goal",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="注入：去掉 revision 检查",
         desc="清单变了也不重注 ⇒ 模型一直看着旧版本，按已作废的计划干活",
         cmd=CMD_PKG,
@@ -610,7 +610,7 @@ GOAL_GROUP: list[Mutant] = [
     ),
     Mutant(
         group="goal",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="注入：空清单也注入",
         desc="没有计划时白注一份空块 ⇒ 每回合多花 token 且暗示「有计划」",
         cmd=CMD_PKG,
@@ -822,7 +822,7 @@ SELECTION: list[Mutant] = [
 
 
 # ───────────────────────── theme：配色主题（TUI theme switch） ─────────────────────────
-# 每条自带 `--lib` / `--bins` 与过滤器：`ys-coding-agent` 没有 lib target（单测长在 bin 里）。
+# 每条自带 `--lib` / `--bins` 与过滤器：`ys-agent` 没有 lib target（单测长在 bin 里）。
 # 基线编译不过时跳过而不算失败（依赖的用例可能还没合入）。
 THEME: list[Mutant] = [
     Mutant(
@@ -837,7 +837,7 @@ THEME: list[Mutant] = [
     ),
     Mutant(
         group="theme",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="M2 login 整份重建 AppState 清掉 theme",
         desc="",
         cmd=("cargo", "test", "-p", "{pkg}", "--bins", "test_login_and_logout_preserve_theme"),
@@ -1036,7 +1036,7 @@ VISION: list[Mutant] = [
     ),
     Mutant(
         group="vision",
-        package="ys-coding-agent",
+        package="ys-agent",
         name="A5：`expand_skill_invocation` 改回只建一个 `Text` 块",
         desc="`/demo` + 截图 ⇒ 展开后图片静默消失（无编译错误、无运行期告警）",
         cmd=CMD_PKG_NFF,

@@ -16,7 +16,7 @@ members = [
     "adapters/tools-memory",
     "adapters/tools-todo",
     "adapters/tools-web",
-    "apps/coding-agent",
+    "apps/ys-agent",
     "apps/weixin-channel",
 ]
 

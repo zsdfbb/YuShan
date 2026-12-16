@@ -1,4 +1,4 @@
-# ys-coding-agent
+# ys-agent
 
 > 仓库里**唯一**的可执行程序：把 `ys-*` 那套运行时组装成一个能日常用的 coding agent。
 > 架构与分层见 [`docs/architecture.md`](../../docs/architecture.md)，仓库总览见 [根 `README.md`](../../README.md)。
@@ -24,10 +24,10 @@
 
 ```console
 $ ./scripts/cargo-build.sh build --release     # 别直接用 cargo build，见根 CONTRIBUTING「环境」
-$ ./target/release/ys-coding-agent             # 交互式 TUI（默认）
+$ ./target/release/ys-agent             # 交互式 TUI（默认）
 ```
 
-开发期也可以 `cargo run -p ys-coding-agent`（同上，官方入口是脚本）。
+开发期也可以 `cargo run -p ys-agent`（同上，官方入口是脚本）。
 需要 Rust 1.88+（edition 2024）。
 
 **工作区是当前目录**：所有文件工具（`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls`）
@@ -37,15 +37,15 @@ $ ./target/release/ys-coding-agent             # 交互式 TUI（默认）
 
 | 模式 | 启动方式 | stdout 是什么 | 适合 |
 |---|---|---|---|
-| **TUI** | `ys-coding-agent` | 无（画面走 alt-screen） | 交互干活、看过程、翻历史 |
-| **Print** | `ys-coding-agent -p "<任务>"` | 模型正文（整回合结束后一次写出） | 一次性任务、管道、跑脚本 |
-| **JSON** | `ys-coding-agent --json "<任务>"` | 首行会话记录 + 每行一个 `Envelope` JSON | 给别的程序吃事件流 |
+| **TUI** | `ys-agent` | 无（画面走 alt-screen） | 交互干活、看过程、翻历史 |
+| **Print** | `ys-agent -p "<任务>"` | 模型正文（整回合结束后一次写出） | 一次性任务、管道、跑脚本 |
+| **JSON** | `ys-agent --json "<任务>"` | 首行会话记录 + 每行一个 `Envelope` JSON | 给别的程序吃事件流 |
 
 ```console
-$ ys-coding-agent                                   # 交互
-$ ys-coding-agent -p "解释这个仓库的架构"            # 单次
-$ ys-coding-agent --json "跑一遍测试" | jq .event    # 事件流
-$ ys-coding-agent --json --stats "..." 2>stats.log  # 背压统计单独进 stderr
+$ ys-agent                                   # 交互
+$ ys-agent -p "解释这个仓库的架构"            # 单次
+$ ys-agent --json "跑一遍测试" | jq .event    # 事件流
+$ ys-agent --json --stats "..." 2>stats.log  # 背压统计单独进 stderr
 ```
 
 - **TUI 只在终端里起**：`stdin` / `stdout` 不是终端（CI、管道、重定向）时不会启动 ——
@@ -85,7 +85,7 @@ $ ys-coding-agent --json --stats "..." 2>stats.log  # 背压统计单独进 stde
 $ export YUSHAN_API_BASE=https://api.deepseek.com
 $ export YUSHAN_API_KEY=sk-...
 $ export YUSHAN_MODEL=deepseek-chat
-$ ./target/release/ys-coding-agent -p "你好"
+$ ./target/release/ys-agent -p "你好"
 ```
 
 同样形态换成 GLM 标准 API（编码套餐把 base 换成
@@ -95,7 +95,7 @@ $ ./target/release/ys-coding-agent -p "你好"
 $ export YUSHAN_API_BASE=https://open.bigmodel.cn/api/paas/v4
 $ export YUSHAN_API_KEY=sk-...
 $ export YUSHAN_MODEL=glm-5.3
-$ ./target/release/ys-coding-agent -p "你好"
+$ ./target/release/ys-agent -p "你好"
 ```
 
 注意：env 直连没有 provider 名（`provider` 恒为 `None`）⇒ 不走该家的方言，思考档位
@@ -180,13 +180,13 @@ skill 是 `SKILL.md` 目录，启动期扫描两条根（顺序即优先级）�
 ## CLI 参数
 
 ```
-ys-coding-agent                          交互式 TUI（默认；无参数时忽略多余裸词）
-ys-coding-agent -p [flags] <任务>         单次 print
-ys-coding-agent --json [flags] <任务>     JSON 事件
-ys-coding-agent --resume [<id>]          恢复会话（裸 --resume = 列表选择）
-ys-coding-agent worktree <动词> …        见下一节
-ys-coding-agent --help | -h | help       打印帮助后退出（不读凭证、不建运行时）
-ys-coding-agent --version                打印版本后退出（不读凭证、不建运行时）
+ys-agent                          交互式 TUI（默认；无参数时忽略多余裸词）
+ys-agent -p [flags] <任务>         单次 print
+ys-agent --json [flags] <任务>     JSON 事件
+ys-agent --resume [<id>]          恢复会话（裸 --resume = 列表选择）
+ys-agent worktree <动词> …        见下一节
+ys-agent --help | -h | help       打印帮助后退出（不读凭证、不建运行时）
+ys-agent --version                打印版本后退出（不读凭证、不建运行时）
 ```
 
 公共 flag：
@@ -197,7 +197,7 @@ ys-coding-agent --version                打印版本后退出（不读凭证、
 | `--stats` | 把背压统计摘要写到 stderr（有背压时本来也会打；`--stats` 是无条件打） |
 | `--resume <id>` | 恢复指定会话，`<id>` 是会话文件名 stem 或 **文件路径**；`--resume=<id>` 已移除 |
 | `-h` | `--help` 别名 |
-| `--version` | 打印 `ys-coding-agent <version>` 一行后退出；无 `-V` 别名 |
+| `--version` | 打印 `ys-agent <version>` 一行后退出；无 `-V` 别名 |
 | `--` | 终止 flag 解析：自身不进任务文本，其后的全部 token 逐字当任务文本。**只在 `-p` / `--json` 的 flag 区生效**（`worktree create\|attach` 带 `-p` / `--json` 时同权），见下方位置规则 |
 
 **flag 的位置规则**：
@@ -218,11 +218,11 @@ ys-coding-agent --version                打印版本后退出（不读凭证、
 分支名 `worktree-<name>`。
 
 ```console
-$ ys-coding-agent worktree create feat-a          # 建树 + 以新树为工作区启动 TUI
-$ ys-coding-agent worktree create -p "做个任务"    # 自动命名 + 单次执行
-$ ys-coding-agent worktree list                   # 名字<TAB>路径<TAB>分支<TAB>clean|dirty
-$ ys-coding-agent worktree attach feat-a          # 在既有树里启动（可配 -p / --json / --resume）
-$ ys-coding-agent worktree remove feat-a          # 删树（分支保留）
+$ ys-agent worktree create feat-a          # 建树 + 以新树为工作区启动 TUI
+$ ys-agent worktree create -p "做个任务"    # 自动命名 + 单次执行
+$ ys-agent worktree list                   # 名字<TAB>路径<TAB>分支<TAB>clean|dirty
+$ ys-agent worktree attach feat-a          # 在既有树里启动（可配 -p / --json / --resume）
+$ ys-agent worktree remove feat-a          # 删树（分支保留）
 ```
 
 - `create` 失败是**硬失败**（非零退出 + 原因 + 退路）；`attach` 失败则保留共享工作区继续启动。
@@ -319,7 +319,7 @@ worktree: feat-a
 **stdout 只放数据**：`-p` 放正文（`RunFinished` 时一次写出，失败回合零输出），
 `--json` 放首行会话记录 + 逐行 `Envelope`。
 启动提示、最后一条回复的排版、背压统计、错误说明**全部走 stderr**，所以
-`ys-coding-agent --json "..." > events.jsonl` 是干净的。
+`ys-agent --json "..." > events.jsonl` 是干净的。
 
 `--json` 除首行会话记录外，每一行是 `{"source","turn","event"}`，`event` 是 `AgentEvent`
 （`RoundStarted` / `ModelTextDelta` / `ToolCall` / `ToolResult` / `RoundUsage` /

@@ -8,7 +8,7 @@ license.workspace = true
 # 无 [features] —— 默认全开（本 crate 只有一种形态）。
 #
 # 硬约束：**不得依赖 ys-runtime**（不认识 `Agent`）。依赖方向由 crate 边界强制：
-#   ys-protocol ──► ys-tui-coding ──► apps/coding-agent
+#   ys-protocol ──► ys-tui-coding ──► apps/ys-agent
 [dependencies]
 ys-protocol = { path = "../ys-protocol" }
 ys-core = { path = "../ys-core" }

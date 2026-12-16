@@ -136,19 +136,19 @@
 
 | 文件 | 职责 | 改 / 新建 | 量级 |
 |---|---|---|---|
-| `apps/coding-agent/src/goal.rs` | 只留 `decide()` 5 条判据；删 `MAX_FOLLOW_UPS` / `STALL_LIMIT` / 判官常量 | 改（净删） | −200 行 |
-| `apps/coding-agent/src/goal_judge.rs` | 判官解析 | **删** | −622 行 |
-| `apps/coding-agent/src/goal_judge_call.rs` | 判官调用 | **删** | −388 行 |
-| `apps/coding-agent/src/turn_advance.rs` | `AdvanceState` 瘦成 `used` + `git_follow_up_used`；删 `judge_failure_delta` / `harness_facts` | 改（净删） | −200 行 |
-| `apps/coding-agent/src/goal_state.rs` | `GoalState` + `GOAL_TURN_CAP` + 目标块渲染 + 收卷文案 | **新建** | ~110 行 |
-| `apps/coding-agent/src/app_loop.rs` | 持有 `Option<GoalState>`；追问循环加 turn 记账；`Request::SetGoal` 臂；收卷回合 | 改 | +120 / −40 |
-| `apps/coding-agent/src/main.rs` | 删判官模块声明；`advance` 调用点适配签名 | 改 | +15 / −30 |
+| `apps/ys-agent/src/goal.rs` | 只留 `decide()` 5 条判据；删 `MAX_FOLLOW_UPS` / `STALL_LIMIT` / 判官常量 | 改（净删） | −200 行 |
+| `apps/ys-agent/src/goal_judge.rs` | 判官解析 | **删** | −622 行 |
+| `apps/ys-agent/src/goal_judge_call.rs` | 判官调用 | **删** | −388 行 |
+| `apps/ys-agent/src/turn_advance.rs` | `AdvanceState` 瘦成 `used` + `git_follow_up_used`；删 `judge_failure_delta` / `harness_facts` | 改（净删） | −200 行 |
+| `apps/ys-agent/src/goal_state.rs` | `GoalState` + `GOAL_TURN_CAP` + 目标块渲染 + 收卷文案 | **新建** | ~110 行 |
+| `apps/ys-agent/src/app_loop.rs` | 持有 `Option<GoalState>`；追问循环加 turn 记账；`Request::SetGoal` 臂；收卷回合 | 改 | +120 / −40 |
+| `apps/ys-agent/src/main.rs` | 删判官模块声明；`advance` 调用点适配签名 | 改 | +15 / −30 |
 | `crates/ys-protocol/src/request.rs` | 新增 `SetGoal { text: Option<String> }` | 改 | +25 |
 | `crates/ys-protocol/src/goal.rs` | `StopCause` 删 3（`Stalled` / `JudgeUnreliable` / `CapReached`），增 1（`GoalReached`） | 改 | +2 / −9 |
 | `crates/ys-tui-coding/src/commands.rs` | `COMMANDS` 加一行；`parse_goal` | 改 | +40 |
 | `crates/ys-tui-coding/src/view.rs` | `CodingView.goal: Option<GoalView>` | 改 | +18 |
 | `crates/ys-tui-coding/src/draw.rs` | 状态行 `[goal]` 段（照 `[loop]` 同规） | 改 | +10 |
-| `apps/coding-agent/src/view.rs` | `build_view_with_loop` 加 `goal` 形参 | 改 | +8 |
+| `apps/ys-agent/src/view.rs` | `build_view_with_loop` 加 `goal` 形参 | 改 | +8 |
 
 **没有新 crate、没有新 trait、没有改 `ys-loop` / `ys-component` / `ys-runtime`。**
 
@@ -255,7 +255,7 @@ pub enum StopCause {
     // 表达（它是动作，不是停机原因）。`Stop(..)` 的语义恒为「到此为止，不再跑」。
 }
 
-// ── apps/coding-agent/src/goal_state.rs（新）───────────────────────
+// ── apps/ys-agent/src/goal_state.rs（新）───────────────────────
 /// 一个任务的**活动目标**。生命周期 = 一个任务（D-O）。
 /// **不落盘**：`/resume` 后目标是新任务的空白起点（D14）。
 pub(crate) struct GoalState {
@@ -279,7 +279,7 @@ impl GoalState {
     pub(crate) fn wrap_up_text(&self) -> String;
 }
 
-// ── apps/coding-agent/src/goal.rs（改后）──────────────────────────
+// ── apps/ys-agent/src/goal.rs（改后）──────────────────────────
 /// 5 条判据，**只管清单与回合形态**，返回两态 [`FollowUp`]。
 ///
 /// `goal` 只影响两个走向：无清单时是 `Push` 还是 `Stop(NoPlan)`（判据 4），
@@ -298,7 +298,7 @@ pub(crate) fn decide(
     goal: Option<&GoalState>,
 ) -> FollowUp;
 
-// ── apps/coding-agent/src/turn_advance.rs（改后）──────────────────
+// ── apps/ys-agent/src/turn_advance.rs（改后）──────────────────
 pub(crate) struct AdvanceState {
     pub(crate) used: u32,                 // 追问回合数（诊断）
     pub(crate) git_follow_up_used: bool,  // 一期至多一次
@@ -501,6 +501,6 @@ pub(crate) fn advance(
    要做到确定性需在追问循环体内轮询 `SetGoal` —— 那会打破“`Request` 只在回合之间消费”
    这个迄今成立的不变量，**本设计不做**。若后续确实需要，再单独立需求。
 5. ~~**TUI 追问输入误用 `harness_input()`**~~ **已修**：追问输入现由
-   [`todo_inject::follow_up_text`](../../../apps/coding-agent/src/todo_inject.rs:72) 统一给出，
+   [`todo_inject::follow_up_text`](../../../apps/ys-agent/src/todo_inject.rs:72) 统一给出，
    TUI（`app_loop.rs:861-870`）与 `-p`/`--json`（`main.rs:2348`）共用同一份三分支判据；
    清单非空时不再出现「git 历史变了」这句假前提。

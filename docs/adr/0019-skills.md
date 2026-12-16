@@ -81,7 +81,7 @@ TUI 只「认名」（`parse` 未命中内置表但命中 `view.skills` ⇒ 发 
 - **保留**自定义 prompt（`SYSTEM.md`）短路，但**发一行启动提示**（不静默）。
 - `/` 命名空间冲突：**内置命令 > skill**。
 - 正文**不缓存**，每次激活即时读盘（skill 目录可写）。
-- Q3 落点 = **app 层**（`apps/coding-agent/src/skills.rs`），**维持**前身文档「不做 `ys-skill` crate」的裁决。
+- Q3 落点 = **app 层**（`apps/ys-agent/src/skills.rs`），**维持**前身文档「不做 `ys-skill` crate」的裁决。
 
 ## 后果
 

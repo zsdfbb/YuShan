@@ -62,7 +62,7 @@ ADR 文件按项目惯例**是历史记录，不就地改写**（参照 `docs/ad
 ### 模块边界（与本需求相关的部分）
 
 ```
-UI(ys-tui-coding)                     app 线程（apps/coding-agent）
+UI(ys-tui-coding)                     app 线程（apps/ys-agent）
 ────────────────                      ────────────────────────────────
 / 输入 → commands::parse              app_loop::run { recv Request → capabilities }
   → Action::Request(NewSession)  ──①──►  Request::NewSession
@@ -71,7 +71,7 @@ UI(ys-tui-coding)                     app 线程（apps/coding-agent）
 ```
 
 - 命令的**用户可见行为**：`crates/ys-tui-coding/src/commands.rs`（静态表 `COMMANDS` `:45`，本文件成稿时 12 条；**`/resume` 落地后为 13 条**；`CommandSpec` `:32`）
-- 命令的**能力实现**：`apps/coding-agent/src/capabilities.rs`
+- 命令的**能力实现**：`apps/ys-agent/src/capabilities.rs`
 - 唯一契约：`ys_protocol::Request`（8 变体，`crates/ys-protocol/src/request.rs:14-47`）与 `Outbound<V>`（4 变体，`request.rs:55-64`）
 - **app 侧 `match` 穷尽** ⇒ 加变体漏实现是编译错误（这是设计上的优点，也是本需求的改动成本）
 
@@ -83,15 +83,15 @@ UI(ys-tui-coding)                     app 线程（apps/coding-agent）
 | `enum Outbound<V>` | `request.rs:55-64` | `Event / View / Output / Quit` 四变体。若回放走这里，需新增变体。**`-p` / `--json` 不消费它** —— 那两个模式直接收 `Receiver<Envelope>`（`main.rs:802 / :838 / :878`），故新增 `Outbound` 变体的改动面只有 `ys-tui-coding::App::apply_outbound` 与 `app_loop` 的构造点 |
 | `enum Action` / `PromptKind` | `crates/ys-tui-coding/src/commands.rs:115` / `:151` | `PromptKind` 现有 3 个：`Login \| PickModel \| PickSkill` —— 浮层选择器的既有范式，`PickSession` 照它加 |
 | `CommandSpec` / `COMMANDS[12]` | `commands.rs:32` / `:45` | 表是 `/help`、`/` 补全、`parse` 的**唯一来源**（三处派生）⇒ 加命令只改这一处 |
-| `Wiring { model, session, events, sessions_dir, session_path }` | `apps/coding-agent/src/wiring.rs:34` | **切换 = 换 `session` + `session_path` + 可能的 `model`** |
+| `Wiring { model, session, events, sessions_dir, session_path }` | `apps/ys-agent/src/wiring.rs:34` | **切换 = 换 `session` + `session_path` + 可能的 `model`** |
 | `Wiring::new_session` | `wiring.rs:114-129` | **运行期替换 `session` 的既有先例** —— 且带一条必须保持的不变量：**先 `open` 成功后才替换**（失败时状态保持原样） |
 | `Wiring::resume` | `wiring.rs:71-78` | 启动期加载既有会话的入口（转调 `persistent_at` `:84-105`）；**运行期可直接复用** |
-| `sessions::{list, resolve, pick}` | `apps/coding-agent/src/sessions.rs:56 / :102 / :118` | `list` 给出 `Listing { id, path, mtime, title }`（`:26-34`，**无消息数/token**）；`pick` 是 **stdin 交互**（`:132-170`），**TUI 用不了** ⇒ TUI 浮层需要另做 |
+| `sessions::{list, resolve, pick}` | `apps/ys-agent/src/sessions.rs:56 / :102 / :118` | `list` 给出 `Listing { id, path, mtime, title }`（`:26-34`，**无消息数/token**）；`pick` 是 **stdin 交互**（`:132-170`），**TUI 用不了** ⇒ TUI 浮层需要另做 |
 | `JsonlSession` / `SessionMeta` | `crates/ys-session/src/jsonl.rs` / `meta.rs:26-51` | 目标会话的读取与 meta（provider/model/thinking/tokens/turns/title） |
-| `SessionPathHandle` | `apps/coding-agent/src/app_loop.rs:90-113` | 退出提示用的会话路径快照；`/new` 后在 `app_loop.rs:272` 刷新 —— **切换也必须刷新** |
+| `SessionPathHandle` | `apps/ys-agent/src/app_loop.rs:90-113` | 退出提示用的会话路径快照；`/new` 后在 `app_loop.rs:272` 刷新 —— **切换也必须刷新** |
 | `CodingView` | `crates/ys-tui-coding/src/view.rs:43-72` | UI 侧唯一数据入口；`session_path: Option<PathBuf>`（`:66`）、`message_count`（`:59`）；**无 messages** |
 | `App::transcript` | `crates/ys-tui-coding/src/app.rs:25` | UI 侧渲染缓冲，**启动恒为空**（`:87`）—— D3 的落点 |
-| `Listing` | `apps/coding-agent/src/sessions.rs:26-34` | 若列表要经协议送到 UI，它是**候选搬迁对象**（apps → `ys-protocol`，须保持纯数据、零 tokio） |
+| `Listing` | `apps/ys-agent/src/sessions.rs:26-34` | 若列表要经协议送到 UI，它是**候选搬迁对象**（apps → `ys-protocol`，须保持纯数据、零 tokio） |
 
 ### 关键数据流
 
@@ -134,7 +134,7 @@ parse_args(main.rs:161-222) → resolve_resume(main.rs:643-680)
 
 | 依赖 | 用途 | 备注 |
 |---|---|---|
-| （无新 crate） | — | 本需求不引入新依赖；改动集中在 `ys-protocol` + `ys-tui-coding` + `apps/coding-agent` |
+| （无新 crate） | — | 本需求不引入新依赖；改动集中在 `ys-protocol` + `ys-tui-coding` + `apps/ys-agent` |
 | `serde` | `Request` 的序列化契约 | 新增变体须照 `Request::Login.api_base` 的 `#[serde(default)]` 范式考虑向后兼容（`request.rs:27-31`）。**TUI 内进程内传 `Request` 不落盘**，但 `--json` 模式的契约稳定性仍需确认 |
 
 ---

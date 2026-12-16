@@ -9,7 +9,7 @@
 //! ys-protocol          能力平面：Request / Boundary / Outbound<V>   ← 所有产品共用
 //! ys-tui-coding        coding agent 的 TUI（自己定义 CodingView）
 //! ys-tui-invest        投资 agent 的 TUI（将来）
-//! apps/coding-agent    接线器：构造视图、实现 app 侧循环、驱动 agent
+//! apps/ys-agent    接线器：构造视图、实现 app 侧循环、驱动 agent
 //! ```
 //!
 //! 本 crate 的公开面：

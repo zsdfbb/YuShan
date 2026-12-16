@@ -23,13 +23,13 @@
 ### 模块边界
 
 ```
-ys-core  ──►  ys-tool  ──►  adapters/tools-basic  ──►  apps/coding-agent
+ys-core  ──►  ys-tool  ──►  adapters/tools-basic  ──►  apps/ys-agent
 （ToolResult） （Tool trait /          （BashTool / ReadTool /        （main.rs 注册）
               Registry / Context）     WriteTool / EditTool）
 ```
 
 - **`adapters/tools-basic`**：本需求的主战场。当前导出 4 个工具（`lib.rs`）。
-- **消费方**：`apps/coding-agent/src/main.rs:249-252`（`AgentBuilder::tool(...)` × 4）。
+- **消费方**：`apps/ys-agent/src/main.rs:249-252`（`AgentBuilder::tool(...)` × 4）。
 - **`ys-tool`**：`Tool` trait + `ToolRegistry` + `ToolContext` + `ToolSpec` + 审批。
 - **`ys-core`**：`ToolResult { content: String, is_error: bool }`（**扁平字符串**，无图像承载）。
 
@@ -94,7 +94,7 @@ BasicLoop Step 9: registry.get(name) ──► tool.call(args, ToolContext{bound
 ### 系统提示词现状（**硬编码，会漂移**）
 
 ```rust
-// apps/coding-agent/src/prompt.rs
+// apps/ys-agent/src/prompt.rs
 let tools = ["read", "write", "edit", "bash"];   // ← 硬编码
 fn tool_snippet(name) / tool_guidelines(tools)   // ← 按名字 match
 // 调用点：main.rs:537 prompt::build_system_prompt(&cwd) —— 拿不到 registry

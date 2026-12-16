@@ -25,11 +25,11 @@
 | 用量词汇 | 核心（零 tokio） | `crates/ys-core/src/usage.rs:4`（`Usage`） | ⚠️ 字段语义未写全（见 P0-1） |
 | 逐轮上报 | loop | `crates/ys-loop/src/basic.rs:720`（`RoundUsage`） | ✅ 每轮一条，带 `purpose` |
 | 回合累计 | loop | `crates/ys-loop/src/basic.rs:427`（`total_usage`） | ⚠️ **只累计主对话轮**（见 P0-3） |
-| app 侧累计 | app | `apps/coding-agent/src/status.rs:28`（`TurnStats::record`） | ✅ 缓存桶已累加（`:31`、`:35`） |
-| 进 View | app → TUI | `apps/coding-agent/src/view.rs:114` | ❌ **只推 ↑↓ 总量** |
+| app 侧累计 | app | `apps/ys-agent/src/status.rs:28`（`TurnStats::record`） | ✅ 缓存桶已累加（`:31`、`:35`） |
+| 进 View | app → TUI | `apps/ys-agent/src/view.rs:114` | ❌ **只推 ↑↓ 总量** |
 | 渲染 | TUI | `crates/ys-tui-coding/src/draw.rs:768`、`commands.rs:734` | ❌ 无缓存段；总量为 0 整段隐藏 |
 | 落盘 | 持久化 | `crates/ys-session/src/meta.rs:52-56` | ❌ **meta 只有 input/output/turns** |
-| 结构化日志 | app | `apps/coding-agent/src/round_clock.rs:236-290` | ✅ **唯一完整的一处**（带 `purpose`） |
+| 结构化日志 | app | `apps/ys-agent/src/round_clock.rs:236-290` | ✅ **唯一完整的一处**（带 `purpose`） |
 
 > 关键观察：**`round_clock.rs` 的调试日志已经是完整的**——它逐轮记 `purpose`、
 > `gen_ai.usage.cache_read.input_tokens`、`reasoning_tokens`（未上报写 `null`）。
@@ -54,7 +54,7 @@ pub output_tokens: u32,
 `RoundUsage{purpose}`（`:60`）是**唯一**能区分「主对话花的」与「压缩花的」的信号，
 且它**不影响**消费循环退出条件（非终局）。
 
-**`TurnStats`**（`apps/coding-agent/src/status.rs:6`）—— app 侧累加器：
+**`TurnStats`**（`apps/ys-agent/src/status.rs:6`）—— app 侧累加器：
 已含 `total_cache_hit_tokens` / `total_cache_miss_tokens`（`:11`、`:13`）与
 `total_reasoning_tokens: Option<u32>`，`cumulative_usage()`（`:56`）能原样吐出四个桶 + Option。
 
@@ -134,7 +134,7 @@ app 侧：stats.record(&result.usage)                    app_loop.rs:514 / main.
   - **`ys-tui-coding` 不依赖 `ys-runtime`**（编译器强制）⇒ TUI 侧的缓存字段必须由 app 经
     `CodingView` 推入，TUI **不能**自己去读 `Usage`。
   - **UI 线程必须无 runtime 上下文**（`blocking_send`）⇒ 任何「向 UI 异步请求」的设计都不可行。
-  - `round_clock.rs` 的 `turn_cache()` 是 `pub(crate)`（`apps/coding-agent`）⇒ 复用它不需要改 API，
+  - `round_clock.rs` 的 `turn_cache()` 是 `pub(crate)`（`apps/ys-agent`）⇒ 复用它不需要改 API，
     但**若要在 TUI 侧显示同样的判别，判别必须先在 app 侧完成**（符合上一条）。
 - **语义（本需求最要紧的约束）**
   - **P0-1 未定则 P0-2 必错**：命中率的分母取决于 `input_tokens` 是否含缓存。
@@ -143,12 +143,12 @@ app 侧：stats.record(&result.usage)                    app_loop.rs:514 / main.
     否则继承已上报的一侧）。**不得**折叠 `Some(0)` 成 `None`。
   - `#[serde(default)]` 的旧 JSON（老会话、老日志）必须仍能反序列化。
 - **行为兼容**
-  - `RunFinished.usage` 的 JSON 形态有逐字节断言（`apps/coding-agent/src/main.rs:5835`、
+  - `RunFinished.usage` 的 JSON 形态有逐字节断言（`apps/ys-agent/src/main.rs:5835`、
     `:5843`：`reasoning_tokens: None` 时该键**不出现**）。P0-3 **不得**改变该字段的含义，
     否则破坏既有消费者与这些断言。
   - `docs/design-final/skills.md:244` 的 R8 对账（真实/估算 = 0.704）以 `Usage.input_tokens`
     为基准实测。**P0-1 若选「input 不含缓存」，该标定即失效**，须重跑
-    `e2e_skills`（`cargo test -p ys-coding-agent --test e2e_skills -- --ignored`）。
+    `e2e_skills`（`cargo test -p ys-agent --test e2e_skills -- --ignored`）。
   - `meta.json` 的 `input_tokens` 是**跨会话播种值**（`main.rs:1254-1262` → `seed_stats`）。
     语义一改，老会话恢复后 `total_input_tokens` 与新会话**不同口径**，需决定是否迁移。
 - **组织**
@@ -279,5 +279,5 @@ app 侧：stats.record(&result.usage)                    app_loop.rs:514 / main.
   「未上报比例」来支撑 `cost-optimization` 里悬着的 `cap` 缺省值 ——
   那项目前是「拍一个数」，本需求能给它第一手数据。
 - 若本需求落地，「上下文组成拆分」（system / tools / messages）可接着单独立项 ——
-  它能把 `RunLimits::fixed_prompt_tokens`（`apps/coding-agent/src/main.rs:1089` 的手工派生值）
+  它能把 `RunLimits::fixed_prompt_tokens`（`apps/ys-agent/src/main.rs:1089` 的手工派生值）
   从「调用方必填的魔数」降级为「兜底覆盖值」。

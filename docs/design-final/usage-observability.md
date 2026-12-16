@@ -61,12 +61,12 @@ SSE 尾包 usage
 
 上卷 + 记账
   ├─ 子 agent：UsageTotals::drain() ⇒ (usage, Option<(hit,miss)>)，合并进 RunResult
-  │     apps/coding-agent/src/app_loop.rs:1533-1543 / apps/coding-agent/src/main.rs:1924-1931
+  │     apps/ys-agent/src/app_loop.rs:1533-1543 / apps/ys-agent/src/main.rs:1924-1931
   └─ TurnStats::record_result(&RunResult)
-        apps/coding-agent/src/status.rs:58
+        apps/ys-agent/src/status.rs:58
 
 投影 → CodingView { cache_tokens, cache_hit_pct, compaction_tokens }
-        apps/coding-agent/src/view.rs:118-127
+        apps/ys-agent/src/view.rs:118-127
 
 渲染（TUI 不做判别、不做除法）
   ├─ 状态栏  crates/ys-tui-coding/src/draw.rs:773-797
@@ -80,7 +80,7 @@ debug 日志有一条**段记录** `ev="run_reading"`，每回合一条、随回
 - **载荷**：`line`（人读的定形行）+ 顶层结构化数字字段
   `turn / rounds / tools / tpr_x100 / ttft_ms / gen_ms / tools_ms / input_med`；
   `cache_pct` 只在 `line` 里（它可能是 `n/a`，不是数字）。
-- **落点**：`apps/coding-agent/src/main.rs` 的 `record_run_reading[_fields]`；
+- **落点**：`apps/ys-agent/src/main.rs` 的 `record_run_reading[_fields]`；
   TUI 路径（`app_loop.rs`）只拿到文本，故从 `line` 反解数字字段，键顺序与
   `RoundClock::summary_fields` 一致。
 - **它不是人读出口**：三模式都不再把读数行打给用户 ——
@@ -99,7 +99,7 @@ debug 日志有一条**段记录** `ev="run_reading"`，每回合一条、随回
 |---|---|---|---|
 | 主对话轮 | `RunResult.usage` | ✅ 是 | `crates/ys-loop/src/basic.rs:752` |
 | 压缩（自动 Step 4b + 手动 `/compact`） | `RunResult.compaction_usage` | ❌ **不含** | `crates/ys-loop/src/basic.rs:267` |
-| 子 agent | 上卷进 `RunResult.usage`（含其缓存读数） | ✅ 是 | `apps/coding-agent/src/app_loop.rs:1533` |
+| 子 agent | 上卷进 `RunResult.usage`（含其缓存读数） | ✅ 是 | `apps/ys-agent/src/app_loop.rs:1533` |
 | 工具侧摘要（`summarize.rs`） | **未接入**（见「已知缺口」） | ❌ 无数据 | — |
 
 **三个数的关系**（与 `architecture.md` §13 同一份契约）：
@@ -130,9 +130,9 @@ debug 日志有一条**段记录** `ev="run_reading"`，每回合一条、随回
 - `RunResult.cache_reading` —— loop 内逐轮累加（`crates/ys-loop/src/basic.rs:745`），
   `None` = 本回合没有任何一轮上报过。
 - `TurnStats` —— `record_result` 只取 `result.cache_reading`
-  （`apps/coding-agent/src/status.rs:59`）；派生只发生在**明确的单轮入口** `record()`
+  （`apps/ys-agent/src/status.rs:59`）；派生只发生在**明确的单轮入口** `record()`
   （`:48`，`#[cfg_attr(not(test), allow(dead_code))]`，生产路径不走它）。
-- `UsageTotals` —— `hit` 与 `miss` 在**同一条件**下累加（`apps/coding-agent/src/subagent.rs:157-160`），
+- `UsageTotals` —— `hit` 与 `miss` 在**同一条件**下累加（`apps/ys-agent/src/subagent.rs:157-160`），
   `drain()` 把 `(hit, miss)` **单独**带出（`:191`），不从聚合 `input` 派生。
 
 `Usage::cache_split()` 的 doc 写死了这条禁令（`crates/ys-core/src/usage.rs:53`：
@@ -140,7 +140,7 @@ debug 日志有一条**段记录** `ev="run_reading"`，每回合一条、随回
 
 ## 展示契约（三态）
 
-**`TurnStats::cache_hit_pct() -> Option<u8>`**（`apps/coding-agent/src/status.rs:115`）：
+**`TurnStats::cache_hit_pct() -> Option<u8>`**（`apps/ys-agent/src/status.rs:115`）：
 
 | 条件 | 结果 | 显示 |
 |---|---|---|
@@ -174,7 +174,7 @@ debug 日志有一条**段记录** `ev="run_reading"`，每回合一条、随回
 （`crates/ys-tui-coding/src/view.rs:99`、`:101`、`:106`），**不收 `Usage`**。
 理由不是「看不到」（`ys-tui-coding` 依赖 `ys-core`，技术上能读），而是 ①UI 线程无 runtime
 上下文（它用 `blocking_send`）②provider 语义的解释权集中在 `ys-core` 一处，不撒到渲染层。
-三态的拍定点在 `apps/coding-agent/src/view.rs:118-127`。
+三态的拍定点在 `apps/ys-agent/src/view.rs:118-127`。
 
 ## 对外 JSON 契约
 
@@ -203,10 +203,10 @@ debug 日志有一条**段记录** `ev="run_reading"`，每回合一条、随回
 4. `RunFinished.usage` **不是**本回合总花费；总花费 ≈ `RunFinished.usage`
    + 所有 `RoundUsage{purpose:"compaction"}` 行的和。
 
-golden 文件 `apps/coding-agent/tests/golden/json_no_debug_baseline.jsonl` 存的是
+golden 文件 `apps/ys-agent/tests/golden/json_no_debug_baseline.jsonl` 存的是
 **过滤后**的形态（`without_round_usage`），与 T2 的比较对象同形；`tests/debug_log.rs`
 同时反向钉住「未上报时不得写出这两个键」。`run_end` 的 `usage` 走同一个 `Usage` 序列化器
-（`apps/coding-agent/src/debug_log.rs:1041`），故 debug 日志同口径变化。
+（`apps/ys-agent/src/debug_log.rs:1041`），故 debug 日志同口径变化。
 
 ## 落点
 
@@ -219,15 +219,15 @@ adapters/model-openai-compatible/src/lib.rs       Usage 构造改用 cache_readi
 crates/ys-loop/src/result.rs            RunResult +cache_reading +compaction_usage
 crates/ys-loop/src/basic.rs             逐轮累加 cache_reading；run_compaction/drain_boundary
                                         加 &mut Usage 回填
-apps/coding-agent/src/status.rs         TurnStats +cache_reported +total_compaction_usage；
+apps/ys-agent/src/status.rs         TurnStats +cache_reported +total_compaction_usage；
                                         record_result / record_with_cache / cache_hit_pct；
                                         Copy → Clone（Usage 只 Clone）
-apps/coding-agent/src/view.rs           三态投影（cache_tokens / cache_hit_pct / compaction_tokens）
-apps/coding-agent/src/subagent.rs        UsageTotals +miss 原子桶 +hit_reported；
+apps/ys-agent/src/view.rs           三态投影（cache_tokens / cache_hit_pct / compaction_tokens）
+apps/ys-agent/src/subagent.rs        UsageTotals +miss 原子桶 +hit_reported；
                                         add/add_run/drain 的 (hit, miss) 单独带出
-apps/coding-agent/src/app_loop.rs       stats.record_result；子 agent 缓存读数上卷
-apps/coding-agent/src/main.rs           同上（-p/--json 路径）
-apps/coding-agent/src/round_clock.rs    turn_cache() 直接取 RunResult.cache_reading；
+apps/ys-agent/src/app_loop.rs       stats.record_result；子 agent 缓存读数上卷
+apps/ys-agent/src/main.rs           同上（-p/--json 路径）
+apps/ys-agent/src/round_clock.rs    turn_cache() 直接取 RunResult.cache_reading；
                                         日志未上报写 null
 crates/ys-tui-coding/src/view.rs        CodingView 三个已投影字段
 crates/ys-tui-coding/src/draw.rs        隐藏条件改为「完全无读数」；缓存/压缩子段
@@ -245,7 +245,7 @@ crates/ys-tui-coding/src/format.rs      format_tokens_or_dash（draw / commands 
 1. **压缩失败路径不计成本。** `Err` 分支拿不到 `outcome.usage`
    （`crates/ys-loop/src/basic.rs:237` 起的 `run_compaction`）。故 `compaction_usage` 全零
    = **没压过 或 压失败**，两者在展示上不可区分；`has_compaction()` 同理
-   （`apps/coding-agent/src/status.rs:96`）。失败的压缩可能已真实烧掉 token。
+   （`apps/ys-agent/src/status.rs:96`）。失败的压缩可能已真实烧掉 token。
    修它要改 `CompactError` 的公开形态（ADR-0061 D5，本次不修）。
 2. **`prompt_cache_miss_tokens` 是死字段。** 恒 `None`，只为老 JSONL 能反序列化
    （`crates/ys-core/src/usage.rs:20`）。删除会让老会话静默丢值。
@@ -260,11 +260,11 @@ crates/ys-tui-coding/src/format.rs      format_tokens_or_dash（draw / commands 
    （`crates/ys-loop/src/summarize.rs:100-117`）。接入它要改公开 trait ⇒ 需再加一个兄弟字段。
 5. **子 agent 的 `cache_reading` 是逐次累加的，不是从聚合 `Usage` 派生。**
    `UsageTotals::drain()` 同时返回 `(Usage, Option<(u32,u32)>)`
-   （`apps/coding-agent/src/subagent.rs:175`），上卷时与回合自身的 `cache_reading` 相加
-   （`apps/coding-agent/src/app_loop.rs:1538` 与 `apps/coding-agent/src/main.rs:1926`）。故这条路径**不受**缺口 3 影响，
+   （`apps/ys-agent/src/subagent.rs:175`），上卷时与回合自身的 `cache_reading` 相加
+   （`apps/ys-agent/src/app_loop.rs:1538` 与 `apps/ys-agent/src/main.rs:1926`）。故这条路径**不受**缺口 3 影响，
    但反过来也不能用 `RunResult.usage` 复算它。
 6. **`TurnStats` 不再 `Copy`。** `total_compaction_usage: Usage` 只实现 `Clone`
-   （`apps/coding-agent/src/status.rs:7`）；调用方按引用传，别处若依赖 `Copy` 需改成 `clone()`。
+   （`apps/ys-agent/src/status.rs:7`）；调用方按引用传，别处若依赖 `Copy` 需改成 `clone()`。
 
 ## 测试覆盖
 
@@ -276,10 +276,10 @@ crates/ys-tui-coding/src/format.rs      format_tokens_or_dash（draw / commands 
 | **M2** | `miss` 不用 `input − hit`（如恒 0） | `cache_split_derives_miss` —— `input=100, hit=98` ⇒ `(98, 2)`，恒 0 会让命中率永远 100% | `crates/ys-core/src/usage.rs:198` |
 | **M3** | `run_compaction` 只 emit 不 `+= outcome.usage` | `compaction_usage_has_compaction_purpose_and_summary_usage` —— `compaction_usage` 变零值 | `crates/ys-loop/src/basic.rs:1860`（断言在 `:1892`） |
 | **M4** | `RunResult.usage` 并入 `compaction_usage` | 同上用例的后两条断言 —— `usage` 只含主对话轮、两者必然不同 | `crates/ys-loop/src/basic.rs:1896` |
-| **M5** | `Some(0)` 被折叠成 `None` | `cache_hit_pct_zero_is_distinct_from_unreported` + `streamed_usage_with_explicit_zero_cache_is_reported` | `apps/coding-agent/src/status.rs:331`、`adapters/model-openai-compatible/src/lib.rs:2265` |
-| **M6** | 「`hit == total` 才 100%」改成四舍五入 | `cache_hit_pct_exact_only_at_full` —— 99.6% 必须是 99 | `apps/coding-agent/src/status.rs:414` |
-| **M7** | `TurnStats` 在回合聚合 `Usage` 上算 `input − hit` | `cache_hit_pct_accumulates_per_round_not_per_turn` —— 90% 跌到 45% | `apps/coding-agent/src/status.rs:387` |
-| **M8** | `UsageTotals::drain` 的第二个返回值改成 `usage.cache_split()` | `usage_totals_cache_readings_accumulate_per_call` —— 子 agent 的 `(hit, miss)` 必须逐次累加 | `apps/coding-agent/src/subagent.rs:1711` |
+| **M5** | `Some(0)` 被折叠成 `None` | `cache_hit_pct_zero_is_distinct_from_unreported` + `streamed_usage_with_explicit_zero_cache_is_reported` | `apps/ys-agent/src/status.rs:331`、`adapters/model-openai-compatible/src/lib.rs:2265` |
+| **M6** | 「`hit == total` 才 100%」改成四舍五入 | `cache_hit_pct_exact_only_at_full` —— 99.6% 必须是 99 | `apps/ys-agent/src/status.rs:414` |
+| **M7** | `TurnStats` 在回合聚合 `Usage` 上算 `input − hit` | `cache_hit_pct_accumulates_per_round_not_per_turn` —— 90% 跌到 45% | `apps/ys-agent/src/status.rs:387` |
+| **M8** | `UsageTotals::drain` 的第二个返回值改成 `usage.cache_split()` | `usage_totals_cache_readings_accumulate_per_call` —— 子 agent 的 `(hit, miss)` 必须逐次累加 | `apps/ys-agent/src/subagent.rs:1711` |
 | **M9** | 删掉 `run_turn` 里 `round_usage.cache_split()` 的累加 | `cache_reading_accumulates_per_round_not_from_total` —— `cache_reading` 变 `None` 或错成 `(900, 1100)` | `crates/ys-loop/src/basic.rs:1669` |
 
 **其余钉住的行为**：
@@ -289,17 +289,17 @@ crates/ys-tui-coding/src/format.rs      format_tokens_or_dash（draw / commands 
 - 两方言归一（DeepSeek / OpenAI / 都没有 / 只报 miss）——
   `adapters/model-openai-compatible/src/response.rs:147` `cache_reading_handles_both_dialects`。
 - 三态投影（无读数 / 真 0 / 有百分比）——
-  `apps/coding-agent/src/view.rs:465` `test_build_view_projects_cache_three_states`；
+  `apps/ys-agent/src/view.rs:465` `test_build_view_projects_cache_three_states`；
   压缩投影 `:531` `test_build_view_projects_compaction_tokens`。
 - 状态栏三态（隐藏条件、`↑- ↓-`、`缓存 -`、`压缩 4.6k`）——
   `crates/ys-tui-coding/src/draw.rs:2431`、`:2443`、`:2458`、`:2470` 四条用例。
 - `/status` 的 `cache` 行三态与 `compaction` 行「仅压缩过时出现」——
   `crates/ys-tui-coding/src/commands.rs:1273` `status_text_reports_cache_readings_and_unreported`、
   `:1337` `status_text_compaction_line_only_when_compacted`。
-- 日志侧「未上报 ≠ 0 命中」—— `apps/coding-agent/src/round_clock.rs:709`
+- 日志侧「未上报 ≠ 0 命中」—— `apps/ys-agent/src/round_clock.rs:709`
   `turn_cache_separates_unreported_from_zero_hit`。
 - `--json` 契约的逐字节断言与「未上报不得写键」——
-  `apps/coding-agent/tests/debug_log.rs:862`（T2 用例 `t2_json_is_additive_and_filtered_output_matches_baseline_golden`，`raw` 自 `:834`）与 golden 文件。
+  `apps/ys-agent/tests/debug_log.rs:862`（T2 用例 `t2_json_is_additive_and_filtered_output_matches_baseline_golden`，`raw` 自 `:834`）与 golden 文件。
 
 ## 文件清单
 
@@ -310,10 +310,10 @@ crates/ys-tui-coding/src/format.rs      format_tokens_or_dash（draw / commands 
 | `adapters/model-openai-compatible/src/{response,lib}.rs` | `cache_tokens()` → `cache_reading()`；判据 `> 0` → `is_some()`；只报 miss 时反推 hit；三态单测 |
 | `crates/ys-loop/src/result.rs` | `+cache_reading`、`+compaction_usage`（各带「不要从聚合派生」「成功限定」doc） |
 | `crates/ys-loop/src/basic.rs` | 逐轮累加缓存读数、压缩回填、三处签名透传、M3/M4/M9 用例 |
-| `apps/coding-agent/src/status.rs` | `TurnStats` +两个字段、`record_result` / `record_with_cache`、`cache_hit_pct`；M5/M6/M7 |
-| `apps/coding-agent/src/view.rs` | 三态投影 + 用例 |
-| `apps/coding-agent/src/subagent.rs` | `UsageTotals` +`miss` / `hit_reported`、`add` / `add_run` / `drain`；M8 |
-| `apps/coding-agent/src/{app_loop,main}.rs` | `record_result`；子 agent 缓存读数上卷（两处） |
-| `apps/coding-agent/src/round_clock.rs` | `turn_cache()` 取 `cache_reading`；日志未上报写 `null` |
+| `apps/ys-agent/src/status.rs` | `TurnStats` +两个字段、`record_result` / `record_with_cache`、`cache_hit_pct`；M5/M6/M7 |
+| `apps/ys-agent/src/view.rs` | 三态投影 + 用例 |
+| `apps/ys-agent/src/subagent.rs` | `UsageTotals` +`miss` / `hit_reported`、`add` / `add_run` / `drain`；M8 |
+| `apps/ys-agent/src/{app_loop,main}.rs` | `record_result`；子 agent 缓存读数上卷（两处） |
+| `apps/ys-agent/src/round_clock.rs` | `turn_cache()` 取 `cache_reading`；日志未上报写 `null` |
 | `crates/ys-tui-coding/src/{view,draw,commands,format}.rs` | `CodingView` 三字段、隐藏条件改「完全无读数」、`/status` 两行、`format_tokens_or_dash` |
-| `apps/coding-agent/tests/{debug_log.rs,golden/*.jsonl}` | 反向断言 + golden 更新到新形态 |
+| `apps/ys-agent/tests/{debug_log.rs,golden/*.jsonl}` | 反向断言 + golden 更新到新形态 |

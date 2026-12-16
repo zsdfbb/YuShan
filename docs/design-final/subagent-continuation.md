@@ -27,11 +27,11 @@
 | `crates/ys-component/src/limits.rs` | `subagent_wait`（30 min）/ `subagent_poll`（200 ms） | 改（+50） |
 | `crates/ys-tool/src/subagent.rs` | `SubagentRunner::running` / `settled`，**两个都带默认实现** | 改（+39） |
 | `crates/ys-runtime/src/agent.rs` | `Agent::set_subagent_wait` / `subagent_wait`（getter 供取 min） | 改（+17） |
-| `apps/coding-agent/src/subagent.rs` | `LiveSubagents` / `LiveGuard`；`PendingResults::notify` + `has_pending` + `notified` | 改（+245） |
-| `apps/coding-agent/src/app_loop.rs` | 每回合收紧等待上限；空闲态 `Wake::SubagentReturned` | 改（+401） |
-| `apps/coding-agent/src/main.rs` | `-p` / `--json` 路径也收紧等待上限 | 改（+11） |
-| `apps/coding-agent/src/assembly.rs` / `config.rs` | `subagent_live` 跨重建共享；`subagent_wait_secs` | 改（+27） |
-| `apps/coding-agent/src/prompt.rs` | 删假承诺、加汇报纪律 | 改（+43） |
+| `apps/ys-agent/src/subagent.rs` | `LiveSubagents` / `LiveGuard`；`PendingResults::notify` + `has_pending` + `notified` | 改（+245） |
+| `apps/ys-agent/src/app_loop.rs` | 每回合收紧等待上限；空闲态 `Wake::SubagentReturned` | 改（+401） |
+| `apps/ys-agent/src/main.rs` | `-p` / `--json` 路径也收紧等待上限 | 改（+11） |
+| `apps/ys-agent/src/assembly.rs` / `config.rs` | `subagent_live` 跨重建共享；`subagent_wait_secs` | 改（+27） |
+| `apps/ys-agent/src/prompt.rs` | 删假承诺、加汇报纪律 | 改（+43） |
 | `crates/ys-tui-coding/src/app.rs` | `↓ finished` → `↓ 结果已注入会话` | 改（1 行） |
 
 **没有新增文件。** 全部落在既有模块里。

@@ -8,7 +8,7 @@
 交互式 TUI 里，用户在回合（turn）进行中提交一条消息，**它不会在本回合内生效**——它被排进
 请求信道，等到**整个回合结束**（所有轮 + 所有工具跑完）才被取出并另起一个回合。
 
-用户原话：「ys-coding-agent 在工作过程中，我输入并没有得到及时回复。」
+用户原话：「ys-agent 在工作过程中，我输入并没有得到及时回复。」
 
 **核心结论**：缺的不是性能，是**一条消息投递通道的第三格**。`Boundary` 枚举只有 `Steer` / `Abort`
 两格，其中 `Steer` 在生产侧**没有生产者**；「排到下一回合」这一路（pi 的 `nextTurn`）**连格子都没有**。
@@ -30,7 +30,7 @@ crates/ys-tui-coding/src/events.rs:307   submit() ──► dispatch()
    │                            ① Request 信道 │ ② Boundary 信道
    │                                          │
    ▼                                          ▼
-apps/coding-agent/src/app_loop.rs:329   外层循环：request_rx.recv().await
+apps/ys-agent/src/app_loop.rs:329   外层循环：request_rx.recv().await
    │                                     │
    │                          Request::Prompt ──► run_turn_once()  (:947)
    │                                                          │
@@ -55,7 +55,7 @@ crates/ys-loop/src/basic.rs   BasicLoop::run_turn ──► 每轮 boundary.take
 | `BoundarySource` / `QueueBoundarySource` | `crates/ys-protocol/src/boundary.rs:118` | 单队列（`VecDeque`）；`take()` 取一条、`is_aborted()` 看标志位 |
 | `QueueBoundarySource::push` | `crates/ys-protocol/src/boundary.rs` | `Abort` 入队即置 `is_aborted` 标志位，**永久生效**（ADR-0013） |
 | `BasicLoop` 轮边界拉取 | `crates/ys-loop/src/basic.rs:305-316` | `while let Some(bnd) = boundary.take()` → `Steer` 追加进 session + emit `UserMessage` |
-| `app_loop` 回合内 `select!` | `apps/coding-agent/src/app_loop.rs:1021-1086` | **只监听 `sink_rx` + `boundary_rx`，不监听 `request_rx`** |
+| `app_loop` 回合内 `select!` | `apps/ys-agent/src/app_loop.rs:1021-1086` | **只监听 `sink_rx` + `boundary_rx`，不监听 `request_rx`** |
 | `App::begin_local_turn` | `crates/ys-tui-coding/src/app.rs:394-412` | 回合中提交 ⇒ 登记 `pending_echo_texts`（迟到回声认领）；**不**改变投递语义 |
 | `App::pending_echo_texts` | `crates/ys-tui-coding/src/app.rs:117` | 专治「排队提交的回声被误标 System」 |
 
@@ -120,7 +120,7 @@ basic.rs:305 每轮模型调用**前** take() → session.append + emit UserMess
 - **中止感知上界 100ms**（`adapters/model-openai-compatible/src/lib.rs:24` `ABORT_POLL_INTERVAL`），
   bash 工具同量级（`adapters/tools-basic/src/bash.rs:13`）⇒ 取消是及时的，
   **唯独「投递新消息」这条路断了**。
-- **默认 `reasoning_effort = high`**（`apps/coding-agent/src/config.rs:11`）：直接决定首 token 时间，
+- **默认 `reasoning_effort = high`**（`apps/ys-agent/src/config.rs:11`）：直接决定首 token 时间，
   是与投递问题**正交**的第二个杠杆（`YUSHAN_REASONING_EFFORT=low` 零改动可试）。
 
 ### 演进

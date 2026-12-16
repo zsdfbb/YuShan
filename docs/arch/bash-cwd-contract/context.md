@@ -2,7 +2,7 @@
 
 > 日期：2026-10-13
 > 性质：arch-explore 产出（现状 + 约束 + 范围）。**不做方案设计** —— 方案交 `arch-design`。
-> 缘起（用户原话）：「优化 ys-coding-agent，为什么**总是** `bash cd xxx`？」
+> 缘起（用户原话）：「优化 ys-agent，为什么**总是** `bash cd xxx`？」
 > 承接：`docs/arch/tool-call-efficiency/context.md`（2026-10-10）的 **R1**，那一轮已由
 > commit `d553740` 落了「把 cwd 契约写进 `bash` 描述」。**本轮的新事实是：那条修复只在部分模型上生效。**
 
@@ -236,8 +236,8 @@ pi **也保留了**「模型仍可能 cd」这个问题 —— 它没有禁令�
 ### 已澄清的既有事实（避免重复劳动）
 
 - **`cd` 在语义上确为 no-op**：工具表 / `working_dir` / system prompt / **子 agent 的 child_prompt**
-  全部同源于同一个 `workspace`（`apps/coding-agent/src/assembly.rs:96-118`；装配见
-  `apps/coding-agent/src/toolset.rs:83-110`；换工作区时四者一起换，`app_loop.rs:485`）。⇒
+  全部同源于同一个 `workspace`（`apps/ys-agent/src/assembly.rs:96-118`；装配见
+  `apps/ys-agent/src/toolset.rs:83-110`；换工作区时四者一起换，`app_loop.rs:485`）。⇒
   prompt 承诺的 cwd **就是** bash 的 cwd，**不存在**「prompt 说 A、bash 在 B」的分歧。
 - **`d553740` 已落的三件事**：bash 描述写 cwd 契约、`read` 区间提示、只读工具并行
   （`is_concurrency_safe`）。R2（多目标参数面）与「布局快照」当时**未做**。
@@ -254,7 +254,7 @@ ys-tool（Tool trait / ToolSpec / truncate / notice）
    ├── adapters/tools-basic（read / write / edit / bash / grep / find / ls）
    └── adapters/tools-web
            ▲
-apps/coding-agent
+apps/ys-agent
    ├── toolset.rs   build_tools(workspace) → Vec<Box<dyn Tool>>（顺序即真值）
    ├── prompt.rs    build_system_prompt(cwd, &specs, &catalogue)
    └── assembly.rs  三者同源：工具表 / working_dir / system prompt / child_prompt
@@ -571,7 +571,7 @@ pi 真的是 bash，我们硬编码 `sh`。）
 **接缝（临时，实验后删）**：`prompt.rs::variant()` 读 `YUSHAN_PROMPT_VARIANT`（`a`/`b`/`c`/`d`，
 缺省 = `a`）。刻意**不做成正式配置项** —— 项目对新增配置的口径是「第二个消费者是谁」
 （ADR-0014），一次实验不算消费者。干跑工具：
-`cargo test -p ys-coding-agent --bin ys-coding-agent dump_prompt_variants -- --ignored --nocapture`
+`cargo test -p ys-agent --bin ys-agent dump_prompt_variants -- --ignored --nocapture`
 （实测抓到了装配 bug：初版 `b` 分支漏推 cwd 段，长度少 104 字节 —— 干跑工具的价值当场兑现）。
 
 **任务**：`T1` = 「统计 crates/ 下每个 crate 的 src 目录里的 .rs 文件数和总行数，输出一张表。」
@@ -651,7 +651,7 @@ b/c/d 一个都没有。**但样本过小（bash 1–4 次/变体）⇒ 只能�
 
 `e` 落地之后（`d49c66a` cwd 段置顶并说完整；`34b79ba` 又清掉 `bash` 描述里的禁令与逃生口），
 本机又跑了一次真实开发会话 `1791990139`（10-14 23:06 起）。**它跑在含全部修复的二进制上**：
-`target/debug/ys-coding-agent` 构建于 23:00，而 `prompt.rs` 为 08:34、`bash.rs` 为 22:58 的修复版。
+`target/debug/ys-agent` 构建于 23:00，而 `prompt.rs` 为 08:34、`bash.rs` 为 22:58 的修复版。
 
 | 会话 | 模型 | bash 调用 | 以 `cd ` 开头 | 其中 `cd <根> &&` | 首次出现在第几次调用 |
 |---|---|---:|---:|---:|---:|

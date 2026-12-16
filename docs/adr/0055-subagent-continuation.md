@@ -18,7 +18,7 @@
 ### 1. 回合内已经是「新的一轮」了
 
 子 agent 在回合内完成 ⇒ `PendingResults::deliver` 直接 `push(Boundary::Deferred)`
-（`apps/coding-agent/src/subagent.rs:234-256`）⇒ `BasicLoop::drain_boundary` append 进会话并发
+（`apps/ys-agent/src/subagent.rs:234-256`）⇒ `BasicLoop::drain_boundary` append 进会话并发
 `DeferredResult`（`crates/ys-loop/src/basic.rs:102-111`）⇒ 返回 `Consumed` ⇒ **收场前那次 drain
 也会 `continue`**（`basic.rs:769-782`）。⇒ 模型下一轮立刻看到结果。
 
@@ -35,7 +35,7 @@
 
 ### 3. 提示词此刻在说谎
 
-`apps/coding-agent/src/prompt.rs:321-332` 告诉模型：
+`apps/ys-agent/src/prompt.rs:321-332` 告诉模型：
 
 > If you end the turn before it finishes, the sub-agent keeps running and its result is
 > delivered **at the start of your next turn**
@@ -169,4 +169,4 @@ TUI 显示「sa3.1 已返回，将在你下次发言时进入上下文」。
 - [ADR-0054](0054-subagent-progress-board.md) — 状态板（**降为 P1**；本决策用进程级计数，签名兼容）
 - [ADR-0014](0014-follow-up-without-hook-system.md) — 零消费者 ⇒ 不建
 - [`subagent-continuation/design.md`](../arch/subagent-continuation/design.md) — 分刀与验收
-- `crates/ys-loop/src/basic.rs`（Step 9c）/ `apps/coding-agent/src/subagent.rs`（投递表）
+- `crates/ys-loop/src/basic.rs`（Step 9c）/ `apps/ys-agent/src/subagent.rs`（投递表）

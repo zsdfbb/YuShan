@@ -68,7 +68,7 @@
 ### 模块结构
 
 ```
-apps/coding-agent/src/
+apps/ys-agent/src/
 ├── config.rs              # Config struct（持有 registry 引用）
 ├── provider.rs            # NEW: ProviderRegistry + ProviderInfo + AuthEntry
 ├── commands/

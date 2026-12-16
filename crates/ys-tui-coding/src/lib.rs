@@ -5,7 +5,7 @@
 //! ```text
 //! ys-protocol          能力平面：Request / Boundary / Outbound<V>
 //! ys-tui-coding        本 crate：CodingView + ratatui 渲染/输入/补全
-//! apps/coding-agent    接线器：构造视图、实现 app 侧循环、驱动 agent
+//! apps/ys-agent    接线器：构造视图、实现 app 侧循环、驱动 agent
 //! ```
 //!
 //! # 边界纪律（编译器强制）

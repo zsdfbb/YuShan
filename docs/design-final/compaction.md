@@ -7,7 +7,7 @@
 
 > **本期变更（2026-10-29，A5）**：窗口入口改为**有效窗口**
 > `Config::effective_context_window() = min(声明, context_cap_tokens)`，默认 cap **500_000**、
-> `0` = 不封顶（`apps/coding-agent/src/config.rs`）。`trigger_at` / `keep_budget` 的公式与
+> `0` = 不封顶（`apps/ys-agent/src/config.rs`）。`trigger_at` / `keep_budget` 的公式与
 > `CompactPolicy` 一行未改，二者随窗口一起下移（500k ⇒ 触发 425k、保留 50k）。
 > 生产调用点见 `docs/design-final/task-latency-levers.md` §A5。
 
@@ -32,12 +32,12 @@ crates/ys-loop/src/lib.rs            mod compact 私有，pub use compact::*; �
 crates/ys-loop/src/token.rs          估算器（estimate_tokens / estimate_session_tokens）—— 兼作阈值与切分
 crates/ys-session/src/lib.rs         Session::replace_all（默认 = clear + N append，非原子）
 crates/ys-session/src/jsonl.rs       JsonlSession 覆写 replace_all（赋值一次 + 单次 flush_to_file）
-apps/coding-agent/src/provider.rs    KNOWN_MODEL_WINDOWS 内置表 + builtin_context_window()
-apps/coding-agent/src/config.rs      三级窗口解析 context_window() + compact_policy() + load_user_config()
-apps/coding-agent/src/main.rs        读 config.json → 算启动初值 limits → build_agent(..).limits(limits)
-apps/coding-agent/src/app_loop.rs    Prompt 臂开头 set_context_window；Compact 臂 → compact_opening 先发开始行，再 capabilities::compact
-apps/coding-agent/src/capabilities.rs /compact 真压缩（无 model / 无事可压 / 成功 / 失败，四路径）+ compact_opening（开场判定）
-apps/coding-agent/src/wiring.rs      clear_session 已删（见「偏离」）
+apps/ys-agent/src/provider.rs    KNOWN_MODEL_WINDOWS 内置表 + builtin_context_window()
+apps/ys-agent/src/config.rs      三级窗口解析 context_window() + compact_policy() + load_user_config()
+apps/ys-agent/src/main.rs        读 config.json → 算启动初值 limits → build_agent(..).limits(limits)
+apps/ys-agent/src/app_loop.rs    Prompt 臂开头 set_context_window；Compact 臂 → compact_opening 先发开始行，再 capabilities::compact
+apps/ys-agent/src/capabilities.rs /compact 真压缩（无 model / 无事可压 / 成功 / 失败，四路径）+ compact_opening（开场判定）
+apps/ys-agent/src/wiring.rs      clear_session 已删（见「偏离」）
 crates/ys-tui-coding/src/app.rs      ContextCompacted → System 行；Failed → Error 行（**不** finish_turn）
 crates/ys-runtime/src/agent.rs       Agent::context_window() / set_context_window()（limits 最小暴露面）
 ```
@@ -190,7 +190,7 @@ Compacted: ~N → ~M tokens (S summarized, K kept).
 ## 已知遗留 / 后续
 
 1. **[部分已关闭] 估算器不计 system prompt / 工具表** —— **触发判定侧已关闭**：
-   `RunLimits.fixed_prompt_tokens`（由 `apps/coding-agent/src/main.rs` 的 `fixed_prompt_tokens()`
+   `RunLimits.fixed_prompt_tokens`（由 `apps/ys-agent/src/main.rs` 的 `fixed_prompt_tokens()`
    按 system prompt + 工具表 spec 算出）**已存在**，且 `crates/ys-loop/src/basic.rs` 的 Step 4b
    已把它计入判定（`estimated + fixed > trigger`）⇒ **压缩的「该不该触发」不再漏算固定开销**。
    **但「压完还剩多少」的口径仍漏算**：`crates/ys-loop/src/compact.rs` 的
@@ -230,9 +230,9 @@ Compacted: ~N → ~M tokens (S summarized, K kept).
   B-2（tool-call / 全空白）、B-3（失败后输入未变 + **不多消费**响应）、R7（并入 vs 独立 + 零伪造 Assistant）、摘要请求形状
 - `crates/ys-loop/src/lib.rs`：Step 4b 自动压缩成功（事件序 `ContextCompacted` → `RunFinished`、数字自洽、会话含摘要）/ 失败（session 逐字节不动、本轮照常）
 - `crates/ys-session/src/{lib,jsonl}.rs`：`replace_all` 默认实现语义、`JsonlSession` 恰好一次落盘、空 vec 截断文件
-- `apps/coding-agent/src/{config,provider,main,capabilities,app_loop}.rs`：三级解析优先级与非法条目丢弃、
+- `apps/ys-agent/src/{config,provider,main,capabilities,app_loop}.rs`：三级解析优先级与非法条目丢弃、
   内置表、`build_agent` 挂 limits 回归、`/compact` 四路径、`prompt_refreshes_context_window_each_turn`
-- `apps/coding-agent/src/{capabilities,app_loop}.rs`：**开始 / 结束两行提示** ——
+- `apps/ys-agent/src/{capabilities,app_loop}.rs`：**开始 / 结束两行提示** ——
   开场判定的估算口径（含固定开销）、无 model / 无事可压时**只有一行**、
   以及 `app_loop` 的出站序列「开始行 → 收场行」/「只有收场提示」。
   变异（均已验证变红）：删开始行、无条件先发开始行、开始行漏算固定开销、开场判定不拦无 model。

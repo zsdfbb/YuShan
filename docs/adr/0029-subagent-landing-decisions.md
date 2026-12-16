@@ -14,11 +14,11 @@ accepted（2026-10-09；本轮四项待决已全部裁定为「本轮做」，�
 ## 背景
 
 - **ADR-0022 零落地**：`SubagentRunner` / `SubagentOutcome` 在源码里不存在；`subagent` 只作为字符串出现在系统提示的
-  能力边界声明（`apps/coding-agent/src/prompt.rs:107`）与两份测试拷贝里。`ToolContext` / `RuntimeContext` / `AgentPorts`
+  能力边界声明（`apps/ys-agent/src/prompt.rs:107`）与两份测试拷贝里。`ToolContext` / `RuntimeContext` / `AgentPorts`
   都没有派发字段。
 - **设计后代码库已演进**：[ADR-0027](./0027-completion-check-and-round-budget.md)（单回合预算可配，默认 `u32::MAX`；48h wall-clock 预算；完工复核回合）、
   [ADR-0028](./0028-model-call-retry-and-timeout.md)（模型调用重试/超时）、skills 上线（ADR-0019 ⇒ 常驻 skill 目录进 `RunLimits::fixed_prompt_tokens`）。
-  ⇒ ADR-0022 引用的「follow-up 已设计未实现」**现已实现**（`apps/coding-agent/src/follow_up.rs`），其成本数字**前提已变**。
+  ⇒ ADR-0022 引用的「follow-up 已设计未实现」**现已实现**（`apps/ys-agent/src/follow_up.rs`），其成本数字**前提已变**。
 - **本轮（2026-10-09）用户裁定**：① **先复核**、不落地；② **需要并行**；③ per-tool 超时闸**先于** `subagent` 工具落地；
   ④ **子独立预算**；⑤ 子预算**取值与主 agent 一致**；⑥ 成本读数**本轮做**。
 - **ADR-0022 自认的前置阻塞项仍未解**：`crates/ys-loop/src/basic.rs:470` 仍用 `ctx.limits.bash_timeout.unwrap_or(300)`
@@ -74,7 +74,7 @@ ADR-0022 写的「子必有界」在「取值与主一致」下**实际废弃**�
 ① **每回合派发总量上限（ADR-0022 决策 15，P0）**：每回合派发次数上限（建议 **16**），超限返回
 **响亮的 `Err`** ⇒ `is_error` 结果回喂父模型，**父回合不因此失败**。ADR-0022 的原话理由（父 10 轮 × 每轮 4 = 40 次/回合 ≈ 200 万 token）
 正是 Codex #9748（*"instantly drains entire Pro plan"*）的形状；而本轮 `Config::max_rounds()` 默认已是 `u32::MAX`
-（`apps/coding-agent/src/config.rs:230`）且子也取同一份 `Config` ⇒ 这是**仅剩的代码级成本防线**。
+（`apps/ys-agent/src/config.rs:230`）且子也取同一份 `Config` ⇒ 这是**仅剩的代码级成本防线**。
 机制零新增：runner 本按回合构造 ⇒ 计数器做成 runner 字段（`AtomicU32`）即天然 per-turn。
 
 ② **产物目录保留策略 + 测试覆盖口（ADR-0022 决策 4）**：`~/.yushan/subagents/` 启动期 sweep 超过 7 天
@@ -105,7 +105,7 @@ ADR-0022 写的「子必有界」在「取值与主一致」下**实际废弃**�
 
 - **A 最小复杂度**（**取**）：2 个 trait 默认方法 + 1 个 `RunLimits` 字段；Step 9 就地分叉；子预算直接调 `Config` 访问器，**不加 `Budget` 类型**。
 - **B 可扩展优先**（**否**）：把预算升为一等类型 `RunBudget { deadline, rounds_left, dispatches_left }` 穿过 `ys-component → ys-loop`；把工具批收成 `ToolBatchExecutor`；成本用 `CostLedger`。
-  否的理由（ADR-0014「零消费者 ⇒ 不建」）：ADR-0027 的复核回合**不是**第二个预算消费者 —— 它与主回合**共享同一条 deadline**（`apps/coding-agent/src/app_loop.rs:131-133` 在 `pending` 循环之外算一次），今天已被正确覆盖；todo（ADR-0024）尚未驱动模型调用 ⇒ 第三个消费者是假想的。
+  否的理由（ADR-0014「零消费者 ⇒ 不建」）：ADR-0027 的复核回合**不是**第二个预算消费者 —— 它与主回合**共享同一条 deadline**（`apps/ys-agent/src/app_loop.rs:131-133` 在 `pending` 循环之外算一次），今天已被正确覆盖；todo（ADR-0024）尚未驱动模型调用 ⇒ 第三个消费者是假想的。
 - **C 性能/资源优先**（**吸收三项**）：启动期冻结父子 spec 与 system prompt；`buffer_unordered` 完成即发、会话消息保序；`AtomicU64` 记账；三条守卫测试。
   其中三项被吸收 —— 它们不是性能优化，是**正确性守卫**：父/子前缀 `sha256` 锚（P0 指纹）；「同一子表构造两次逐字节相同」（ADR-0022 决策 19 的新抖动面）；并行必须用 `buffer_unordered` 完成即发，会话消息另行按原始 tool-call 顺序组装。
 - **按批等齐后按原序发结果（`buffered` 或先收集再重排）**（否决）：虽然事件顺序稳定，但先完成的结果被延迟，无法满足完成即发的可观测性契约。现行实现是 `buffer_unordered(max(1))`；事件按完成顺序，模型消息按原始 tool-call 顺序。

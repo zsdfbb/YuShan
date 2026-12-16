@@ -18,7 +18,7 @@ OpenAI 兼容的 `content` 块数组 —— 本仓的 provider 默认端点之�
 ### 模块边界
 
 ```
-用户输入(TUI/-p/--json) → apps/coding-agent → ys-loop(BasicLoop) → ys-model::Model
+用户输入(TUI/-p/--json) → apps/ys-agent → ys-loop(BasicLoop) → ys-model::Model
                                    ↓                                    ↓
                             ys-session(JSONL 落盘)          adapters/model-openai-compatible
                                    ↓                                    ↓
@@ -83,9 +83,9 @@ system/assistant 带图返回 400」的限制直接相关。
 |---|---|---|
 | TUI 输入 | `crates/ys-tui-coding/src/commands.rs:387` `prompt_message` | `Message{Role::User, vec![Text]}` |
 | TUI 提交 | `crates/ys-tui-coding/src/events.rs:844` `submit()` 取 `app.input.take()`（纯 `String`） | 同上 |
-| `-p` / `--json` | `apps/coding-agent/src/main.rs:2320` / `:2409` → `ys-loop/src/input.rs:14` `AgentInput::text` | 同上 |
-| 接线器 | `apps/coding-agent/src/wiring.rs:379` | 同上 |
-| skill 展开 | `apps/coding-agent/src/app_loop.rs:1799` `expand_skill_invocation`（只看首块 Text，命中则**重建** Message） | 同上 —— ⚠️ **会重建**，新增块若不处理会被丢掉 |
+| `-p` / `--json` | `apps/ys-agent/src/main.rs:2320` / `:2409` → `ys-loop/src/input.rs:14` `AgentInput::text` | 同上 |
+| 接线器 | `apps/ys-agent/src/wiring.rs:379` | 同上 |
+| skill 展开 | `apps/ys-agent/src/app_loop.rs:1799` `expand_skill_invocation`（只看首块 Text，命中则**重建** Message） | 同上 —— ⚠️ **会重建**，新增块若不处理会被丢掉 |
 
 关键：`ys_protocol::Request::Prompt(Message)`（`crates/ys-protocol/src/request.rs:14`）的载荷
 **已经是 `Message`** ⇒ protocol 层无需改动；`AgentInput`（`crates/ys-loop/src/input.rs:4`）只有
@@ -123,7 +123,7 @@ Ctrl+V 剪贴板）都落到**纯字符串插入输入框**（`crates/ys-tui-cod
 | `adapters/model-openai-compatible/src/lib.rs:1311` | `_ => {}` → **图根本不上线路**（致命） |
 | `crates/ys-loop/src/token.rs:7-14` | `_ => 0` → 上下文预算不计图（致命，见 K3） |
 | `adapters/model-openai-compatible/src/lib.rs:1673-1683` `final_text` | `filter_map Text` → 响应侧文本收集（图片本不应出现在 assistant，但需显式拒绝） |
-| `apps/coding-agent/src/app_loop.rs:1821` `expand_skill_invocation` | **重建整条消息为 `vec![Text]`** → skill 展开时**静默丢图** |
+| `apps/ys-agent/src/app_loop.rs:1821` `expand_skill_invocation` | **重建整条消息为 `vec![Text]`** → skill 展开时**静默丢图** |
 | `crates/ys-session/src/jsonl.rs:91-102` `load_from_file` | 整行解析失败 ⇒ **整条消息跳过**（卡点 K5） |
 
 **B 档 —— 不渲染 / 统计失真（需给用户可见降级，不得静默）**
@@ -132,9 +132,9 @@ Ctrl+V 剪贴板）都落到**纯字符串插入输入框**（`crates/ys-tui-cod
 |---|---|
 | `crates/ys-tui-coding/src/app.rs:905` `message_text` | 只拼 `Text`，图被丢弃 ⇒ `events.rs:897` `note_steered` / `begin_local_turn` 里图消失 |
 | `crates/ys-tui-coding/src/transcript.rs:155-166` `replay_lines` | 只拼 `Text`；**代码注释已明写**「加变体时必须同步本函数与 `message_text`，漏了就静默不渲染」 |
-| `apps/coding-agent/src/subagent.rs:1819` `transcript_body` | `_ => out.push_str("[unknown content block]\n")` —— 有占位但不渲染图 |
-| `apps/coding-agent/src/main.rs:676` `message_bytes` | `_ => 0` ⇒ 输入字节统计失真 |
-| `apps/coding-agent/src/sessions.rs:182` `user_text` | 只取 `Text`，用**空格**拼接（与其他处 `\n` 不同） |
+| `apps/ys-agent/src/subagent.rs:1819` `transcript_body` | `_ => out.push_str("[unknown content block]\n")` —— 有占位但不渲染图 |
+| `apps/ys-agent/src/main.rs:676` `message_bytes` | `_ => 0` ⇒ 输入字节统计失真 |
+| `apps/ys-agent/src/sessions.rs:182` `user_text` | 只取 `Text`，用**空格**拼接（与其他处 `\n` 不同） |
 
 **C 档 —— 语义上不应受影响（仍建议逐个过目）**
 
@@ -146,9 +146,9 @@ Ctrl+V 剪贴板）都落到**纯字符串插入输入框**（`crates/ys-tui-cod
 `app_loop.rs:1829` `first_text`（首块非 Text ⇒ 不展开 skill —— 与 A 档那条联动）。
 
 **测试已完成的部分保护**：`crates/ys-tui-coding/src/transcript.rs:538-560` 就是专测「白名单漏变体
-静默不渲染」的用例；`apps/coding-agent/tests/resume_cli.rs:162-167` 把**外部标签**形态写死
+静默不渲染」的用例；`apps/ys-agent/tests/resume_cli.rs:162-167` 把**外部标签**形态写死
 （`{"Text":{"text":…}}`，并据此手写 JSONL）；字节级基线在
-`apps/coding-agent/tests/golden/json_no_debug_baseline.jsonl:1`。⇒ 新增变体**不破**旧格式，
+`apps/ys-agent/tests/golden/json_no_debug_baseline.jsonl:1`。⇒ 新增变体**不破**旧格式，
 但**改成块数组会破**（K1）。
 
 ### 外部依赖（本轮新增能力的上游约束）
@@ -167,7 +167,7 @@ Ctrl+V 剪贴板）都落到**纯字符串插入输入框**（`crates/ys-tui-cod
 |---|---|---|
 | **图片格式嗅探** | `adapters/tools-basic/src/ocr/mod.rs:512` `image_dims` / `:537` `dims_from_header`（读前 256 KiB，按**魔数**分派 PNG/GIF/BMP/WebP/TIFF/JPEG） | 直接给出「是不是图片、什么格式、多大」—— 正是 DeepSeek 要求的「按内容判断格式」。当前是 `tools-basic` 私有函数，复用需上提或复制（试探：上提到 `ys-tool` 或独立小 crate） |
 | **两层能力门控骨架** | `adapters/model-openai-compatible/src/compat.rs:166` `supports_effort` + `:186` `effort_for` | 结构可照搬：`supports_*` 判身份、`*_for` 出最终值、「门控只在一处判」。新增一个能力位的**完整改动面**已确认：`compat.rs`（字段 + `Default` + 各构造器 + 门控 ×2 + 单测）、`request.rs`（wire 字段）、`lib.rs:translate_request`、`provider.rs:181-253`（内置表）、`config.rs`（用户开关时）、`main.rs:2904`（构造 config） |
-| **provider 解析入口** | `apps/coding-agent/src/provider.rs:303` `find_provider` / `:308` `compat_for`（未知 → `standard()`）/ `:667` `provider_for_model` | 按名或 api_base 都能定位；`/model` 改 `config.provider` 与 `config.model` 后，compat 由 `config.rs:602` `current_compat()` **每次重新取** ⇒ 切模型后能力位自动跟随，无需额外失效逻辑 |
+| **provider 解析入口** | `apps/ys-agent/src/provider.rs:303` `find_provider` / `:308` `compat_for`（未知 → `standard()`）/ `:667` `provider_for_model` | 按名或 api_base 都能定位；`/model` 改 `config.provider` 与 `config.model` 后，compat 由 `config.rs:602` `current_compat()` **每次重新取** ⇒ 切模型后能力位自动跟随，无需额外失效逻辑 |
 | **路径即参数的工具范式** | `adapters/tools-basic/src/ocr/mod.rs:135-166`（`required: ["path"]`） | 用户侧输入「图片路径」与工具侧一致；也说明本仓既有心智是「给路径、由实现读盘」 |
 
 ### 已知不可复用 / 硬阻塞（复核后）
@@ -202,7 +202,7 @@ Ctrl+V 剪贴板）都落到**纯字符串插入输入框**（`crates/ys-tui-cod
     的「门控只在一处判」不变量。
   - **模型级门控的现实**：DeepSeek 的图像能力绑在 `deepseek-flash` 上（旧名
     `deepseek-v4-flash-vision-exp` 已下线但请求仍被承接）。目录来自 `/v1/models`
-    端点（`apps/coding-agent/src/provider.rs:188`），模型名**不写死** ⇒ 无法靠种子列表
+    端点（`apps/ys-agent/src/provider.rs:188`），模型名**不写死** ⇒ 无法靠种子列表
     「认识」哪些模型支持图像，需从 id 判别（未澄清 Q3）。
 - **性能**
   - 图片以 base64 进请求体 ⇒ **每回合重放**同一张图都要重付传输与 token 成本

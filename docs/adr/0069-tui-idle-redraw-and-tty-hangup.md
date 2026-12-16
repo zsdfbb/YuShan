@@ -63,7 +63,7 @@ loop {
 
 - **看守 fd：按 0 → 1 → 2 找第一个 `isatty` 为真的 fd，用 `F_DUPFD_CLOEXEC` 复制一份。**
   三者都不是 tty 时返回 `None`、不启动线程。理由有三层：
-  - 必须盯**与 crossterm 读取的同一个终端**：硬编码 fd 0 时，`echo x | ys-coding-agent`
+  - 必须盯**与 crossterm 读取的同一个终端**：硬编码 fd 0 时，`echo x | ys-agent`
     的 stdin 是管道，写端关闭后 fd 0 读到 EOF ⇒ 终端仍健康却被误判挂断并退出。
   - **不能 `open("/dev/tty")`**：Darwin 上新打开的 `/dev/tty` fd 在 `poll` 里恒报
     `POLLNVAL`（32），mio / kevent 注册报 `EINVAL`（22）；`select` 正常。实测：

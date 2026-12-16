@@ -55,7 +55,7 @@ TUI(ys-tui-coding)  ──Request──►  app_loop  ──run_turn──►  A
 ```
 
 - 命令的**用户可见行为**在 `crates/ys-tui-coding/src/commands.rs`（表 `COMMANDS`，**现为 11 条**，`33-101`）
-- 命令的**能力实现**在 `apps/coding-agent/src/capabilities.rs`（app 侧）
+- 命令的**能力实现**在 `apps/ys-agent/src/capabilities.rs`（app 侧）
 - 二者唯一契约是 `ys_protocol::Request`（`crates/ys-protocol/src/request.rs`，**7 个变体**）；**漏实现是编译错误**（app 侧 `match Request` 穷尽）
 
 ### 核心抽象（skills 可能触及）
@@ -75,7 +75,7 @@ TUI(ys-tui-coding)  ──Request──►  app_loop  ──run_turn──►  A
 
 ### 关键数据流
 
-**系统提示词构建** —— `apps/coding-agent/src/prompt.rs:13-56`：
+**系统提示词构建** —— `apps/ys-agent/src/prompt.rs:13-56`：
 
 ```
 build_system_prompt(cwd, tools: &[ToolSpec]) -> String
@@ -86,14 +86,14 @@ build_system_prompt(cwd, tools: &[ToolSpec]) -> String
   5. 末尾 current working directory
 ```
 
-**装配顺序** —— `apps/coding-agent/src/main.rs`：
+**装配顺序** —— `apps/ys-agent/src/main.rs`：
 
 ```
 build_tools(&workspace, web)  →  specs  →  build_system_prompt(&cwd, &specs)
                               →  AgentBuilder::… .system_prompt(...) .build()   ← system_prompt 冻结
 ```
 
-**每回合刷新** —— `apps/coding-agent/src/app_loop.rs:100-150`：
+**每回合刷新** —— `apps/ys-agent/src/app_loop.rs:100-150`：
 
 ```
 Request::Prompt(message) =>
@@ -221,7 +221,7 @@ Request::Prompt(message) =>
 
 **设计前仍须回答**
 
-- [ ] **Q3 是否需要新 crate？落在哪一层？** 前身文档把 `ys-skill` 列为「不做」（已作废前身，需显式裁决）。**倾向 app 层**（`apps/coding-agent/src/skills.rs`）——skill 是**产品概念**，不是核心能力。**但**：若 `/` 浮层要列出 skill，数据须经 `CodingView`（`ys-tui-coding` 不依赖 `ys-runtime`，也不认识 app 的类型）**流到 TUI** ⇒ 需定「skill 列表在 `CodingView` 里长什么样」（一个新字段 `skills: Vec<SkillEntry>`？），以及补全 `matches()`/`open()` 如何同时读静态 `COMMANDS` 与动态 `view.skills`。
+- [ ] **Q3 是否需要新 crate？落在哪一层？** 前身文档把 `ys-skill` 列为「不做」（已作废前身，需显式裁决）。**倾向 app 层**（`apps/ys-agent/src/skills.rs`）——skill 是**产品概念**，不是核心能力。**但**：若 `/` 浮层要列出 skill，数据须经 `CodingView`（`ys-tui-coding` 不依赖 `ys-runtime`，也不认识 app 的类型）**流到 TUI** ⇒ 需定「skill 列表在 `CodingView` 里长什么样」（一个新字段 `skills: Vec<SkillEntry>`？），以及补全 `matches()`/`open()` 如何同时读静态 `COMMANDS` 与动态 `view.skills`。
 - [ ] **Q4 YAML frontmatter 怎么解析？** 自写极简行解析（守住不引依赖基线）／引 `serde_yaml`（已被上游归档，需 ADR）／改格式？实测结构简单（标量 + `metadata.*` + `>`/`>-` 折叠块），**自写解析器可行**，但须覆盖 4 种 description 写法。
 - [ ] **Q6 `disable-model-invocation` 的 3 个 skill 如何表现？** 不进模型候选列表（省常驻），但 `/zoom-out` 可调用。是否也支持 `config.json` 覆盖该开关？
 - [ ] **Q7 正文里的 Claude 专有工具名**（`Agent` / `WebFetch` / `EnterPlanMode` / `TaskCreate` / `WebSearch`）要不要**符号映射或降级提示**，还是原样注入、失效自负？（影响约 20 个 skill。）

@@ -49,7 +49,7 @@ adapters/tools-basic
   bg_output.rs    ← 新增 render_completion（唯一渲染点）
   bg_tools.rs     ← 删 BashPollTool 全族；BashBgTool 文案改写
 
-apps/coding-agent
+apps/ys-agent
   app_loop.rs     ← 每回合 bind 守卫 + 回合开头补投 + sweeper tick 调用
   toolset.rs / assembly.rs ← 不再构造 BashPollTool
   prompt.rs       ← 两条 bg guideline 改写
@@ -407,7 +407,7 @@ main.rs: 构造 backgrounds 的条件从「无条件」改为
 - [ADR-0017](../../adr/0017-compaction-hardening.md) — 系统注入走 `User` 角色
 - [ADR-0049](../../adr/0049-final-answer-boundary-drain.md) — `Boundary` 消费语义
 - `crates/ys-protocol/src/boundary.rs:23` — `Boundary::Deferred` 既有定义
-- `apps/coding-agent/src/subagent.rs` — 异步 subagent「不需要 poll」先例
+- `apps/ys-agent/src/subagent.rs` — 异步 subagent「不需要 poll」先例
 
 ## 实现期修正（后续需求）
 

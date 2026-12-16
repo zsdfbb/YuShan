@@ -886,11 +886,12 @@ pub(crate) fn run_start_fields(
         "gen_ai.system".into(),
         json!(config.provider.as_deref().unwrap_or("custom")),
     );
-    fields.insert("gen_ai.request.model".into(), json!(config.model));
+    let model_name = config.effective_model();
+    fields.insert("gen_ai.request.model".into(), json!(model_name));
     // 记录的是 wire 值（模型代际门控与方言折叠之后），非原始配置值；不含会话内 `/effort` 覆盖。
     let wire_reasoning_effort = reasoning_effort_for(
         &config.current_compat(),
-        &config.model,
+        &model_name,
         config.reasoning_effort(),
     );
     fields.insert(
@@ -1529,6 +1530,8 @@ pub(crate) struct ModelChoice {
     pub api_base: String,
     pub api_key: String,
     pub model: String,
+    /// `true` = 档 1「原样保留」：调用方**不得**把 `model` 写回模型格（否则会把角色模型/空串固化）。
+    pub preserve: bool,
 }
 
 /// 按优先级链纯解析模型四字段（不写 `cfg`）：env 完整凭证 > `meta`（provider 须有凭证）> `state` last-active > 第一个有凭证的 provider；某档无凭证即降级而非失败。
@@ -1537,13 +1540,14 @@ pub(crate) fn resolve_model_from_meta(
     meta: Option<&ys_session::SessionMeta>,
     state: Option<&state::AppState>,
 ) -> Option<ModelChoice> {
-    // 档 1：env 完整凭证 —— 原样保留（等价于启动期的 `if !is_configured()` 短路）。
+    // 档 1：env 完整凭证 —— 原样保留（等价于启动期的 `if !is_configured()` 短路）；模型名取**生效格**，`Config.model` 只是启动期默认。
     if cfg.is_configured() {
         return Some(ModelChoice {
             provider: cfg.provider.clone(),
             api_base: cfg.api_base.clone().unwrap_or_default(),
             api_key: cfg.api_key.clone().unwrap_or_default(),
-            model: cfg.model.clone(),
+            model: cfg.effective_model(),
+            preserve: true,
         });
     }
 
@@ -1559,6 +1563,7 @@ pub(crate) fn resolve_model_from_meta(
             api_base: entry.api_base.clone(),
             api_key: entry.api_key.clone(),
             model,
+            preserve: false,
         });
     }
 
@@ -1585,6 +1590,7 @@ pub(crate) fn resolve_model_from_meta(
             api_base: entry.api_base.clone(),
             api_key: entry.api_key.clone(),
             model,
+            preserve: false,
         });
     }
 
@@ -1596,11 +1602,22 @@ pub(crate) fn resolve_model_from_meta(
                 api_base: entry.api_base.clone(),
                 api_key: entry.api_key.clone(),
                 model: entry.model.clone(),
+                preserve: false,
             });
         }
     }
 
     None
+}
+
+/// 把启动期解析结果写回 `Config`：档 1 只补凭证、不写模型格；其余档落 `user_model`，**空名不落**（`Some("")` 会永久压过目录采用器写的 `Config.model`）。
+pub(crate) fn apply_model_choice(config: &mut config::Config, choice: ModelChoice) {
+    config.provider = choice.provider;
+    config.api_base = Some(choice.api_base);
+    config.api_key = Some(choice.api_key);
+    if !choice.preserve && !choice.model.is_empty() {
+        config.user_model = Some(choice.model);
+    }
 }
 
 /// 按会话 meta 恢复思考档位：**必须在 model factory 注册与首次 `build_model()` 之前** —— factory 在构建实例时读 `cfg.effort`。
@@ -2979,11 +2996,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(choice) = resolve_model_from_meta(&config, resume_meta.as_ref(), Some(&saved_state))
     {
-        config.provider = choice.provider;
-        config.api_base = Some(choice.api_base);
-        config.api_key = Some(choice.api_key);
-        // 启动期解析出的模型是**本次请求实际要用的那个**（env / meta / state 链）⇒ 落 `user_model`（D13：用户显式选择那格）。
-        config.user_model = Some(choice.model);
+        crate::apply_model_choice(&mut config, choice);
     }
     // 思考档位随会话恢复，必须在 model factory 注册与首次 `build_model()` 之前。
     restore_effort_from_meta(&mut config, resume_meta.as_ref());
@@ -6653,6 +6666,62 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 档 1 `preserve` + 空名不落：启动期不得把空串或角色模型固化成 `user_model`（`Some("")` 会永久压过目录采用器写的 `Config.model`）。
+    #[test]
+    fn apply_model_choice_preserves_and_ignores_empty() {
+        let _guard = crate::test_env::env_lock();
+
+        // 档 1：env 凭证完整且三格皆空 ⇒ 不写 `user_model`（后续目录采用器还能把 `config.model` 立起来）。
+        let (mut cfg, dir) = unconfigured_config("amc_preserve");
+        cfg.api_base = Some("http://env-base/v1".into());
+        cfg.api_key = Some("sk-env".into());
+        let choice = resolve_model_from_meta(&cfg, None, None).expect("档 1 应有结果");
+        assert!(choice.preserve, "档 1 必须标记 preserve");
+        apply_model_choice(&mut cfg, choice);
+        assert_eq!(cfg.user_model, None, "档 1 不得写模型格");
+        // 目录采用器随后写 `config.model` ⇒ 生效模型必须看得到（否则被 Some("") 永远压住）。
+        cfg.model = "from-catalog".into();
+        assert_eq!(cfg.effective_model(), "from-catalog");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 档 1 且角色有模型 ⇒ 不得把角色模型固化成用户选择（D13 分格）。
+        let (mut cfg, dir) = unconfigured_config("amc_role");
+        cfg.api_base = Some("http://env-base/v1".into());
+        cfg.api_key = Some("sk-env".into());
+        cfg.role_model = Some("role-model".into());
+        let choice = resolve_model_from_meta(&cfg, None, None).expect("档 1 应有结果");
+        assert_eq!(choice.model, "role-model", "档 1 取生效格（用于构建候选）");
+        apply_model_choice(&mut cfg, choice);
+        assert_eq!(cfg.user_model, None, "角色模型不得被固化进用户格");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 非档 1 但模型名为空（auth entry 的 model 为空串）⇒ 同样不落 `Some("")`。
+        let (mut cfg, dir) = unconfigured_config("amc_empty");
+        cfg.registry
+            .save_auth("minimax", &auth("http://minimax/v1", "sk-mm", ""))
+            .unwrap();
+        let choice = resolve_model_from_meta(&cfg, None, None).expect("档 4 应有结果");
+        assert!(!choice.preserve);
+        apply_model_choice(&mut cfg, choice);
+        assert_eq!(cfg.user_model, None, "空模型名不得落格");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `run_start` 的 `gen_ai.request.model` 记**生效模型**（不是启动期默认 `Config.model` 那一格）。
+    #[test]
+    fn run_start_records_effective_model() {
+        let _guard = crate::test_env::env_lock();
+        let mut config = config::Config::from_env().unwrap();
+        config.model = "cfg-default".into();
+        config.user_model = Some("user-picked".into());
+        let fields = run_start_fields(&config, None, &[]);
+        assert_eq!(
+            fields["gen_ai.request.model"],
+            json!("user-picked"),
+            "必须记生效模型，而非启动期默认"
+        );
     }
 
     /// 模型名没有内置默认值：缺失时取目录第一条当起始模型，并同时把目录并入缓存（窗口解析的目录级立刻生效）。

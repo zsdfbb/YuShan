@@ -587,8 +587,10 @@ pub async fn resume_session(
     cfg.provider = choice.provider;
     cfg.api_base = Some(choice.api_base);
     cfg.api_key = Some(choice.api_key);
-    // 目标会话 meta 记录的 model 是用户当时的显式选择 ⇒ 恢复进 `user_model`（D13）；未记录 ⇒ 清掉旧会话的用户选择。
-    cfg.user_model = meta.as_ref().and_then(|m| m.model.clone());
+    // 档 1 原样保留：不写模型格（写 meta.model 会换掉刚用当前模型构建出来的实例）；其余档落 user_model（D13），未记录则清。
+    if !choice.preserve {
+        cfg.user_model = meta.as_ref().and_then(|m| m.model.clone());
+    }
     cfg.effort = effort;
     wiring.set_model(Some(built));
 
@@ -2322,6 +2324,7 @@ mod tests {
             api_base: "https://new.example".into(),
             api_key: "new-key".into(),
             model: "new-model".into(),
+            preserve: false,
         };
         let built = build_candidate_model(&mut cfg, &choice, Some(EffortLevel::Max));
 
@@ -2381,6 +2384,59 @@ mod tests {
             "模型解析失败时模型不得变"
         );
         assert_eq!(lines.len(), 1, "应恰回一条错误文案：{lines:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// `/login` 或启动期目录取首条后，模型名住在 `user_model`，`Config.model` 留空；此时 `/resume` 不得把**空的**模型名当结果（否则构建失败、整条恢复被拒）。
+    #[tokio::test]
+    async fn resume_session_uses_effective_model_not_cfg_model() {
+        let dir = temp_dir("resume_effective_model");
+
+        let target_path = dir.join("target.jsonl");
+        let mut meta = SessionMeta::new(0);
+        meta.provider = Some("deepseek".into());
+        meta.model = Some("deepseek-chat".into());
+        std::fs::write(
+            &target_path,
+            format!("{}\n", serde_json::to_string(&meta).unwrap()),
+        )
+        .unwrap();
+
+        let mut wiring = Wiring::persistent_new(None, Box::new(CollectingSink::new()), dir.clone())
+            .await
+            .unwrap();
+        let mut cfg = {
+            let _guard = crate::test_env::env_lock();
+            Config::from_env().unwrap()
+        };
+        cfg.provider = Some("deepseek".into());
+        cfg.api_base = Some("https://api.deepseek.com".into());
+        cfg.api_key = Some("sk-test".into());
+        // 分格形态：用户显式选择的模型只在 `user_model`，`Config.model` 停在上一次的默认值。
+        cfg.model = "stale-default".into();
+        cfg.user_model = Some("live-model".into());
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen_factory = seen.clone();
+        cfg.set_model_factory(move |cfg| {
+            let name = cfg.effective_model();
+            seen_factory.lock().unwrap().push(name.clone());
+            (!name.is_empty()).then(|| Box::new(DummyModel) as Box<dyn Model>)
+        });
+        let (state, state_dir) = test_state();
+
+        let (lines, resumed) = resume_session(&mut cfg, &mut wiring, &state, "target").await;
+
+        assert!(
+            resumed.is_some(),
+            "有效模型名非空 ⇒ 必须能恢复成功：{lines:?}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["live-model".to_string()],
+            "候选模型必须按当前生效的模型构建（变异：读 `cfg.model` ⇒ 构建空名 ⇒ 变红）"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&state_dir);

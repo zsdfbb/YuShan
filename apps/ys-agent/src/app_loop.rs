@@ -22,7 +22,7 @@ use crate::provider::{ApiModel, FetchModelsResult, ModelCache, ProviderRegistry}
 use crate::state::StateStore;
 use crate::status::TurnStats;
 use crate::view::{agent_view, build_view_with_loop, panel_view};
-use crate::wiring::Wiring;
+use ys_wiring::Wiring;
 
 /// 共享 sweeper 的 tick 间隔 —— 100ms。
 const BG_SWEEPER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -66,8 +66,10 @@ fn ensure_background_sweeper(tasks: Arc<BackgroundTasks>) {
 }
 
 /// 当前会话 id（后台注册表的会话键）—— `None` = 本接线器不带后台能力。
-fn background_session_id(wiring: &Wiring) -> Option<String> {
-    wiring.backgrounds().map(|context| context.session_id())
+fn background_session_id(
+    backgrounds: Option<&crate::backgrounds::BackgroundContext>,
+) -> Option<String> {
+    backgrounds.map(|context| context.session_id())
 }
 
 /// 用 `Some(..) = …` 接住：源为 `None` 时模式不匹配，tokio **禁用**该 `select!` 分支 ⇒ 既不忙转也不会被它抢先返回。
@@ -79,15 +81,21 @@ async fn optional_wake<F: std::future::Future>(source: Option<F>) -> Option<F::O
 }
 
 /// 不带后台上下文时静默跳过 —— 清理点不得因「没有后台能力」而 panic。
-fn kill_background_session(wiring: &Wiring, session: &str) {
-    if let Some(context) = wiring.backgrounds() {
+fn kill_background_session(
+    backgrounds: Option<&crate::backgrounds::BackgroundContext>,
+    session: &str,
+) {
+    if let Some(context) = backgrounds {
         context.tasks().kill_all(session);
     }
 }
 
 /// `/new` 用它；`/resume` 只杀进程组、**不删目录**（目标会话的产物要留着）。
-fn discard_session_backgrounds(wiring: &Wiring, session: &str) {
-    if let Some(context) = wiring.backgrounds() {
+fn discard_session_backgrounds(
+    backgrounds: Option<&crate::backgrounds::BackgroundContext>,
+    session: &str,
+) {
+    if let Some(context) = backgrounds {
         context.tasks().kill_all(session);
         // 目录删不掉（权限 / 并发占用）**不影响控制流**：残留只占磁盘。
         let _ = context.tasks().remove_session_dir(session);
@@ -253,17 +261,19 @@ pub async fn run(
     model_trace: Option<crate::debug_log::ModelTraceRouter>,
     // `run_start` 的工具元数据（启动装配期量好；工具表不随 `/new` / `/resume` 变）。
     debug_tools: Vec<(String, usize)>,
+    // 后台命令上下文（`None` = 无后台能力）：会话 id 由 `wiring` 的槽同步。
+    backgrounds: Option<crate::backgrounds::BackgroundContext>,
 ) -> Result<(), AppLoopError> {
     // 回合号从 1 起（`Envelope.turn` 靠 `begin_turn` 携带）。
     let mut turns: u32 = 0;
     // 本 run 累计模型轮数（`run_end.rounds`；失败回合取事件流累计）。
     let mut run_rounds: u32 = 0;
     // debug 记录的会话 id（`/new` / `/resume` 后刷新）与 run 序号（启动期 `main` 已写 run=0 的 `run_start`）。
-    let mut debug_session_id = crate::session_id_for(wiring.session_path());
+    let mut debug_session_id = ys_wiring::session_id_for(wiring.session_path());
     let mut debug_run: u64 = 0;
 
     // **共享 sweeper**：全局 1 个 tokio 任务（100ms tick 调 `sweep()`）；不带后台能力时**不启**。
-    if let Some(context) = wiring.backgrounds() {
+    if let Some(context) = &backgrounds {
         ensure_background_sweeper(context.tasks().clone());
     }
 
@@ -305,8 +315,8 @@ pub async fn run(
         let wake = {
             // 这两条分支只在挂了对应能力时存在：源为 `None` 时 `Some(..) = …` 模式不匹配，tokio **禁用**该分支，不会忙转。
             let pending = subagent.as_ref().map(|s| s.pending_results().notified());
-            let background = wiring
-                .backgrounds()
+            let background = backgrounds
+                .as_ref()
                 .map(|context| context.tasks().notified());
             // 定时唤醒：`None`（没设循环）时该分支被 tokio **禁用**，不忙转。
             let timer = loop_state
@@ -360,6 +370,7 @@ pub async fn run(
                     &mut last_view,
                     &mut last_panel,
                     &mut last_push,
+                    backgrounds.as_ref(),
                 )
                 .await?;
                 // 本臂 `continue`，走不到循环尾部那次刷新，故回合收场后在此刷一次视图。
@@ -392,7 +403,7 @@ pub async fn run(
             }
             Wake::BackgroundReturned => {
                 // 会话 id 在**唤醒时**从共享槽读（`/new` / `/resume` 会换槽）⇒ 只看本会话的完成项；复核必须留：唤醒只说「可能有」，清扫是进程级的。
-                let has_pending = wiring.backgrounds().is_some_and(|context| {
+                let has_pending = backgrounds.as_ref().is_some_and(|context| {
                     should_start_background_turn(context.tasks(), &context.session_id())
                 });
                 if !has_pending {
@@ -423,6 +434,7 @@ pub async fn run(
                     &mut last_view,
                     &mut last_panel,
                     &mut last_push,
+                    backgrounds.as_ref(),
                 )
                 .await?;
                 // 本臂 `continue`，走不到循环尾部那次刷新 —— 否则状态行会停在自动回合**之前**的读数上。
@@ -514,6 +526,7 @@ pub async fn run(
                     &mut last_view,
                     &mut last_panel,
                     &mut last_push,
+                    backgrounds.as_ref(),
                 )
                 .await;
 
@@ -587,7 +600,7 @@ pub async fn run(
         match req {
             Request::Prompt(message) => {
                 // **标题素材取 skill 展开之前的用户原文**（C3）—— 展开后的正文是 `<skill …>` 信封，不能当标题。
-                let raw_user_text = crate::sessions::user_text(&message);
+                let raw_user_text = ys_wiring::sessions::user_text(&message);
                 // **`/skill-name` 展开**（唯一的 skill 接线点）：复用 `Request::Prompt` 而**不加协议变体**；必须在 `run_turn_once` 之前（展开后的正文才是本回合真正的输入），且**只作用于用户原文**。
                 let message = expand_skill_invocation(message, &config.skills, config.log_path());
 
@@ -672,6 +685,7 @@ pub async fn run(
                     &mut last_view,
                     &mut last_panel,
                     &mut last_push,
+                    backgrounds.as_ref(),
                 )
                 .await?;
 
@@ -769,6 +783,7 @@ pub async fn run(
                         &mut last_view,
                         &mut last_panel,
                         &mut last_push,
+                        backgrounds.as_ref(),
                     )
                     .await?;
                     advance_state.used = advance_state.used.saturating_add(1);
@@ -805,6 +820,7 @@ pub async fn run(
                         &mut last_view,
                         &mut last_panel,
                         &mut last_push,
+                        backgrounds.as_ref(),
                     )
                     .await?;
                     // 这里的回合数就是**收卷之后**的计数：它若被 consume，这里会是 201。
@@ -1077,10 +1093,10 @@ pub async fn run(
 
             Request::NewSession => {
                 // **清理点（`/new`）**：必须在换会话**之前**记住**旧**会话 id —— 注册表条目按**启动时**的槽值打标签，拿新 id 去清理会**打空**。
-                let old_session = background_session_id(&wiring);
+                let old_session = background_session_id(backgrounds.as_ref());
                 // 旧会话整体作废 ⇒ 杀它的后台命令进程组 + 删它的落盘目录；落在换会话**之前**。
                 if let Some(session) = old_session.as_deref() {
-                    discard_session_backgrounds(&wiring, session);
+                    discard_session_backgrounds(backgrounds.as_ref(), session);
                 }
                 lines = capabilities::new_session(&mut wiring).await;
                 // **定时循环随会话作废**：循环归 session，新会话没有定时器、旧的那条便无主语；不静默继承（`/new` 想的是「重新开始」）。
@@ -1098,7 +1114,7 @@ pub async fn run(
                     }
                     debug_run += 1;
                     sink.begin_run(debug_run, crate::unix_now_ms());
-                    debug_session_id = crate::session_id_for(wiring.session_path());
+                    debug_session_id = ys_wiring::session_id_for(wiring.session_path());
                     if let Some(trace) = &model_trace {
                         trace.attach(sink.handle(), debug_session_id.clone());
                     }
@@ -1114,9 +1130,9 @@ pub async fn run(
 
             Request::ClearSession => {
                 // **清理点（`/clear`）**：与 `/new` 完全一致 —— 旧会话整体作废（进程组要杀、落盘目录要删），且必须在换会话**之前**取旧 id。
-                let old_session = background_session_id(&wiring);
+                let old_session = background_session_id(backgrounds.as_ref());
                 if let Some(session) = old_session.as_deref() {
-                    discard_session_backgrounds(&wiring, session);
+                    discard_session_backgrounds(backgrounds.as_ref(), session);
                 }
                 let (out_lines, ok) = capabilities::clear_session(&mut wiring).await;
                 lines = out_lines;
@@ -1135,7 +1151,7 @@ pub async fn run(
                     }
                     debug_run += 1;
                     sink.begin_run(debug_run, crate::unix_now_ms());
-                    debug_session_id = crate::session_id_for(wiring.session_path());
+                    debug_session_id = ys_wiring::session_id_for(wiring.session_path());
                     if let Some(trace) = &model_trace {
                         trace.attach(sink.handle(), debug_session_id.clone());
                     }
@@ -1210,7 +1226,7 @@ pub async fn run(
                 // `/resume` 前后的会话路径：相同 ⇒ 追加同一文件；不同 ⇒ 切文件。
                 let path_before = wiring.session_path().map(Path::to_path_buf);
                 // **清理点（`/resume`）**：记住**旧**会话 id —— 恢复成功后槽里就是新 id，旧会话的命令要按旧 id 才能命中。
-                let old_session = background_session_id(&wiring);
+                let old_session = background_session_id(backgrounds.as_ref());
                 let (out_lines, resumed) =
                     capabilities::resume_session(&mut config, &mut wiring, &state_store, &target)
                         .await;
@@ -1225,9 +1241,9 @@ pub async fn run(
                     }
                     // 目标会话与当前会话**不同** ⇒ 旧会话的后台命令对新工作区无意义 ⇒ 杀掉；同一会话 ⇒ 不动，否则会杀掉本会话自己的命令。
                     if let Some(old) = old_session.as_deref()
-                        && background_session_id(&wiring).as_deref() != Some(old)
+                        && background_session_id(backgrounds.as_ref()).as_deref() != Some(old)
                     {
-                        kill_background_session(&wiring, old);
+                        kill_background_session(backgrounds.as_ref(), old);
                     }
                     // **I9：thinking 三方真值必须一次对齐** —— `thinking_visible` **每回合末无条件写进 meta**，只改 UI 真值而漏了它 ⇒ 切换后第一个回合就把旧会话的值写进新会话 meta。
                     thinking_visible = r.thinking_visible;
@@ -1261,7 +1277,7 @@ pub async fn run(
                         }
                         debug_run += 1;
                         sink.begin_run(debug_run, crate::unix_now_ms());
-                        debug_session_id = crate::session_id_for(path_after.as_deref());
+                        debug_session_id = ys_wiring::session_id_for(path_after.as_deref());
                         if let Some(trace) = &model_trace {
                             trace.attach(sink.handle(), debug_session_id.clone());
                         }
@@ -1605,6 +1621,8 @@ struct TurnCtx<'a> {
     last_panel: &'a mut Option<PanelView>,
     /// 上次推送的时刻（节流判据）。
     last_push: &'a mut Instant,
+    /// 后台命令上下文（`None` = 无后台能力）。
+    backgrounds: Option<&'a crate::backgrounds::BackgroundContext>,
 }
 
 /// `Err` 是模型 / 工具失败（`BasicLoop` 已在返回前发 `RunFailed`），不是 [`AppLoopError`]（「UI 侧已收摊」才终止整个 app 循环）。
@@ -1732,6 +1750,7 @@ async fn run_turn_chain(
     last_view: &mut Option<CodingView>,
     last_panel: &mut Option<PanelView>,
     last_push: &mut Instant,
+    backgrounds: Option<&crate::backgrounds::BackgroundContext>,
 ) -> Result<TurnOutcome, AppLoopError> {
     let request_started = Instant::now();
     let deadline = request_started + config.max_turn_duration();
@@ -1759,6 +1778,7 @@ async fn run_turn_chain(
         last_view,
         last_panel,
         last_push,
+        backgrounds,
     };
     // 外层 `Err` = UI 已收摊（出站失败）⇒ 退出；内层 `TurnOutcome` 的 `Err` 只是本回合模型/工具失败，app 继续；返回值交给调用方（追问判据需要 `StopReason`）。
     match run_turn_once(&mut ctx, AgentInput::new(message)).await {
@@ -1941,8 +1961,7 @@ async fn run_turn_once(
     let mut clock = RoundClock::new(args_mode);
     // 后台清理句柄**必须在借用 `wiring` 之前取出**：回合内 `ctx.wiring.ports()` 是可变借用，持有期间碰不到 `ctx.wiring`。
     let background = ctx
-        .wiring
-        .backgrounds()
+        .backgrounds
         .map(|context| (context.tasks().clone(), context.session_id()));
     let outcome = {
         // 模型取**共享所有权**副本（异步派发的后台任务要 `'static`），且在 `ports()` 的可变借用之前取。
@@ -2246,8 +2265,8 @@ mod tests {
         ModelResponse,
     };
 
-    use crate::channel::ChannelSink;
     use ys_tools_web::{FetchedDir, WebConfig};
+    use ys_wiring::ChannelSink;
 
     /// 所有跨任务 `await` 都套这个超时：死锁回归必须表现为**失败**，而不是把测试挂住；取 15s 是为了避免并行测试负载下的误报。
     const TIMEOUT: Duration = Duration::from_secs(15);
@@ -2298,7 +2317,11 @@ mod tests {
         worktree: WorktreeHandle,
         tmp: TempDir,
         /// 后台命令上下文（`None` = 本轮没挂后台能力）；会话槽与接线器**共享同一份** ⇒ 清理点与工具看到的会话 id 必然一致。
-        backgrounds: Option<(Arc<BackgroundTasks>, ys_tools_basic::SessionSlot)>,
+        backgrounds: Option<(
+            Arc<BackgroundTasks>,
+            ys_tools_basic::SessionSlot,
+            crate::backgrounds::BackgroundContext,
+        )>,
         /// 与 app 循环**同一个 `Arc`** 的清单真值：用例可在回合进行中直接 `apply`，验证「回合中的侧栏推送真能到 UI」。
         todo: Arc<ys_tools_todo::TodoStore>,
     }
@@ -2523,11 +2546,10 @@ mod tests {
             // 完成正文的渲染回调：生产侧由 `main` 装载，未装载则清扫不投递。
             tasks.set_completion_renderer(ys_tools_basic::render_completion);
             let slot = ys_tools_basic::SessionSlot::new("pending");
-            wiring.attach_backgrounds(crate::wiring::BackgroundContext::new(
-                Arc::clone(&tasks),
-                slot.clone(),
-            ));
-            Some((tasks, slot))
+            let context =
+                crate::backgrounds::BackgroundContext::new(Arc::clone(&tasks), slot.clone());
+            wiring.attach_session_slot(context.session().clone());
+            Some((tasks, slot, context))
         } else {
             None
         };
@@ -2560,7 +2582,7 @@ mod tests {
             crate::debug_log::open_enabled(false, wiring.session_path(), Some(&harness_log_dir))
         };
         if let Some(sink) = debug.as_mut() {
-            let session_id = crate::session_id_for(wiring.session_path());
+            let session_id = ys_wiring::session_id_for(wiring.session_path());
             crate::emit_run_start(sink, &config, wiring.session_path(), &session_id, &[]);
         }
 
@@ -2613,6 +2635,7 @@ mod tests {
             boundaries.try_send(b).unwrap();
         }
 
+        let app_backgrounds = backgrounds.as_ref().map(|(_, _, c)| c.clone());
         let handle = tokio::spawn(run(
             agent,
             wiring,
@@ -2635,6 +2658,7 @@ mod tests {
             debug,
             None,
             Vec::new(),
+            app_backgrounds,
         ));
 
         Harness {
@@ -6008,11 +6032,10 @@ mod tests {
         let _env = BgEnv::set(&logs.0);
         let (model, mut probe) = probe_model(ProbePlan::AlwaysToolCall);
         let mut h = spawn_app_loop_backgrounds(Box::new(model), true).await;
-        let (tasks, slot) = h
-            .backgrounds
-            .as_ref()
-            .expect("本用例挂了后台上下文")
-            .clone();
+        let (tasks, slot) = {
+            let (tasks, slot, _) = h.backgrounds.as_ref().expect("本用例挂了后台上下文");
+            (tasks.clone(), slot.clone())
+        };
         let session = slot.get();
         let mut cleanup = BgCleanup::new(&tasks);
         let (_handle, pid) = cleanup.start(&session);
@@ -6039,11 +6062,10 @@ mod tests {
             config.load_user_config(&path);
         })
         .await;
-        let (tasks, slot) = h
-            .backgrounds
-            .as_ref()
-            .expect("本用例挂了后台上下文")
-            .clone();
+        let (tasks, slot) = {
+            let (tasks, slot, _) = h.backgrounds.as_ref().expect("本用例挂了后台上下文");
+            (tasks.clone(), slot.clone())
+        };
         let session = slot.get();
         let mut cleanup = BgCleanup::new(&tasks);
         let (_handle, pid) = cleanup.start(&session);
@@ -6079,11 +6101,10 @@ mod tests {
         let model = MockModel::new("mock");
         model.push_text("hi");
         let mut h = spawn_app_loop_backgrounds(Box::new(model), true).await;
-        let (tasks, slot) = h
-            .backgrounds
-            .as_ref()
-            .expect("本用例挂了后台上下文")
-            .clone();
+        let (tasks, slot) = {
+            let (tasks, slot, _) = h.backgrounds.as_ref().expect("本用例挂了后台上下文");
+            (tasks.clone(), slot.clone())
+        };
         let session = slot.get();
         let mut cleanup = BgCleanup::new(&tasks);
         let (_handle, pid) = cleanup.start(&session);
@@ -6125,11 +6146,10 @@ mod tests {
             },
         )
         .await;
-        let (tasks, slot) = h
-            .backgrounds
-            .as_ref()
-            .expect("本用例挂了后台上下文")
-            .clone();
+        let (tasks, slot) = {
+            let (tasks, slot, _) = h.backgrounds.as_ref().expect("本用例挂了后台上下文");
+            (tasks.clone(), slot.clone())
+        };
         let session = slot.get();
         let mut cleanup = BgCleanup::new(&tasks);
         let (_handle, pid) = cleanup.start(&session);
@@ -6157,11 +6177,10 @@ mod tests {
         let _env = BgEnv::set(&logs.0);
         let (model, mut probe) = probe_model(ProbePlan::AlwaysToolCall);
         let mut h = spawn_app_loop_backgrounds(Box::new(model), true).await;
-        let (tasks, slot) = h
-            .backgrounds
-            .as_ref()
-            .expect("本用例挂了后台上下文")
-            .clone();
+        let (tasks, slot) = {
+            let (tasks, slot, _) = h.backgrounds.as_ref().expect("本用例挂了后台上下文");
+            (tasks.clone(), slot.clone())
+        };
         let session = slot.get();
         let mut cleanup = BgCleanup::new(&tasks);
         let (_own, own_pid) = cleanup.start(&session);
@@ -6189,11 +6208,10 @@ mod tests {
         let _env = BgEnv::set(&logs.0);
         let model = MockModel::new("mock");
         let h = spawn_app_loop_backgrounds(Box::new(model), true).await;
-        let (tasks, slot) = h
-            .backgrounds
-            .as_ref()
-            .expect("本用例挂了后台上下文")
-            .clone();
+        let (tasks, slot) = {
+            let (tasks, slot, _) = h.backgrounds.as_ref().expect("本用例挂了后台上下文");
+            (tasks.clone(), slot.clone())
+        };
         let session = slot.get();
         let mut cleanup = BgCleanup::new(&tasks);
         // 命令自己跑完 ⇒ 之后只剩「僵尸」与「被收尸」两种状态。
@@ -6223,11 +6241,10 @@ mod tests {
         let calls = Arc::new(CallLog::default());
         let mut h =
             spawn_app_loop_backgrounds(Box::new(CountingModel(Arc::clone(&calls))), true).await;
-        let (tasks, slot) = h
-            .backgrounds
-            .as_ref()
-            .expect("本用例挂了后台上下文")
-            .clone();
+        let (tasks, slot) = {
+            let (tasks, slot, _) = h.backgrounds.as_ref().expect("本用例挂了后台上下文");
+            (tasks.clone(), slot.clone())
+        };
         let session = slot.get();
         let mut cleanup = BgCleanup::new(&tasks);
         // marker 只进**工具输出**（渲染成 `Deferred` 正文）；占位消息里没有它。
@@ -6287,11 +6304,10 @@ mod tests {
         let calls = Arc::new(CallLog::default());
         let mut h =
             spawn_app_loop_backgrounds(Box::new(CountingModel(Arc::clone(&calls))), true).await;
-        let (tasks, slot) = h
-            .backgrounds
-            .as_ref()
-            .expect("本用例挂了后台上下文")
-            .clone();
+        let (tasks, slot) = {
+            let (tasks, slot, _) = h.backgrounds.as_ref().expect("本用例挂了后台上下文");
+            (tasks.clone(), slot.clone())
+        };
         let session = slot.get();
         let mut cleanup = BgCleanup::new(&tasks);
         // 最多等 30s（含负载极高的场景）：正常情形下三条脚本几毫秒内就位。
@@ -6355,11 +6371,10 @@ mod tests {
         let _env = BgEnv::set(&logs.0);
         let calls = Arc::new(CallLog::default());
         let h = spawn_app_loop_backgrounds(Box::new(CountingModel(Arc::clone(&calls))), true).await;
-        let (tasks, slot) = h
-            .backgrounds
-            .as_ref()
-            .expect("本用例挂了后台上下文")
-            .clone();
+        let (tasks, slot) = {
+            let (tasks, slot, _) = h.backgrounds.as_ref().expect("本用例挂了后台上下文");
+            (tasks.clone(), slot.clone())
+        };
         let session = slot.get();
         let cwd = h.temp_path("bg-cwd");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -6432,11 +6447,10 @@ mod tests {
         let model = MockModel::new("m");
         model.push_text("done");
         let mut h = spawn_app_loop_debug_backgrounds(Box::new(model), true).await;
-        let (tasks, slot) = h
-            .backgrounds
-            .as_ref()
-            .expect("本用例挂了后台上下文")
-            .clone();
+        let (tasks, slot) = {
+            let (tasks, slot, _) = h.backgrounds.as_ref().expect("本用例挂了后台上下文");
+            (tasks.clone(), slot.clone())
+        };
         let session = slot.get();
         let mut cleanup = BgCleanup::new(&tasks);
         let (_handle, _pid) = cleanup.start(&session);

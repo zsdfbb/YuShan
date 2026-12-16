@@ -2,8 +2,8 @@
 
 mod app_loop;
 mod assembly;
+mod backgrounds;
 mod capabilities;
-mod channel;
 mod config;
 mod debug_log;
 mod goal;
@@ -16,7 +16,6 @@ mod prompt;
 mod provider;
 mod roles;
 mod round_clock;
-mod sessions;
 mod skills;
 mod state;
 mod status;
@@ -26,7 +25,6 @@ mod tool_prompts;
 mod toolset;
 mod turn_advance;
 mod view;
-mod wiring;
 mod worktree;
 
 /// 测试专用：进程级 env 互斥与恢复，供各模块测试复用。
@@ -56,10 +54,10 @@ use ys_tools_basic::{BackgroundTasks, BgLimits, SessionSlot};
 use ys_tools_web::WebConfig;
 use ys_tui_coding::{CodingView, ThemeKind};
 
-use channel::{ChannelSink, ChannelStatsHandle};
+use crate::backgrounds::BackgroundContext;
 use debug_log::{ArgsMode, DebugIds, DebugRecord, DebugSink};
 use round_clock::RoundClock;
-use wiring::{BackgroundContext, Wiring};
+use ys_wiring::{ChannelSink, ChannelStatsHandle, Wiring, sessions};
 
 /// OTel GenAI semconv 版本：与 `SCHEMA_VERSION` 一起钉死并写进 `run_start`。
 const SEMCONV_VERSION: &str = "otel-genai/1.36.0";
@@ -75,7 +73,7 @@ pub(crate) fn backgrounds() -> Option<&'static BackgroundContext> {
 /// 把进程级后台命令上下文挂到接线器上 —— 三模式挂的是同一份 `Arc`，故工具与清理点看到的会话 id 必然一致。
 fn attach_background_context(wiring: &mut Wiring) {
     if let Some(context) = backgrounds() {
-        wiring.attach_backgrounds(context.clone());
+        wiring.attach_session_slot(context.session().clone());
     }
 }
 
@@ -598,15 +596,6 @@ where
     'b: 'a,
 {
     debug.as_mut().map(|sink| &mut **sink)
-}
-
-/// 会话 id：与 session 文件 stem 同源；无文件（一次性会话）时退回进程级稳定值。
-pub(crate) fn session_id_for(path: Option<&Path>) -> String {
-    path.and_then(Path::file_stem)
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("ephemeral-{}", std::process::id()))
 }
 
 /// 一次性的回合边界记忆注入（`-p` / `--json`）：判据与 TUI 的 `app_loop` 逐字同源，否则同一任务在两条入口看到不同上下文。
@@ -1968,9 +1957,9 @@ async fn consume_print_events<W: Write>(
 fn report_channel_stats(handle: &ChannelStatsHandle, force: bool) {
     let snapshot = handle.snapshot();
     let line = if force {
-        Some(channel::format_stats_forced(&snapshot))
+        Some(ys_wiring::format_stats_forced(&snapshot))
     } else {
-        channel::format_stats(&snapshot)
+        ys_wiring::format_stats(&snapshot)
     };
     if let Some(line) = line {
         eprintln!("{line}");
@@ -2487,6 +2476,7 @@ fn run_interactive(
     log_dir: Option<&logging::LogDir>,
     model_trace: Option<debug_log::ModelTraceRouter>,
     tool_specs: Vec<(String, usize)>,
+    backgrounds: Option<crate::backgrounds::BackgroundContext>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 1. 事件出口：有界信道 + 既定 policy（R7 的阻塞早退不影响它 —— 没 turn 就没有事件）。
     let (sink, sink_rx) =
@@ -2517,7 +2507,7 @@ fn run_interactive(
     // debug sink 必须在 `Wiring` 建好、会话路径已知之后打开（文件名取自它）；`run_start` 是文件里的第一条。
     let mut debug = debug_log::open_enabled(debug_flag, wiring.session_path(), log_dir);
     if let Some(sink) = debug.as_mut() {
-        let session_id = session_id_for(wiring.session_path());
+        let session_id = ys_wiring::session_id_for(wiring.session_path());
         if let Some(trace) = &model_trace {
             trace.attach(sink.handle(), session_id.clone());
         }
@@ -2584,6 +2574,8 @@ fn run_interactive(
     let app_worktree = worktree.clone();
     // `view0` 要交给两方（app 循环的侧栏基线 + TUI 首屏），故须在 `async move` 之前 clone。
     let view0_for_app = view0.clone();
+    // 后台上下文要交进 app 线程，而 `main` 之后退出清理还要用它。
+    let app_backgrounds = backgrounds.clone();
     rt.spawn(async move {
         if let Err(e) = app_loop::run(
             agent,
@@ -2606,6 +2598,7 @@ fn run_interactive(
             debug,
             model_trace,
             tool_specs,
+            app_backgrounds,
         )
         .await
         {
@@ -3198,11 +3191,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             attach_background_context(&mut wiring);
             persist_channel(&rt, &mut wiring);
             // `remember` 的 `source` 取当前会话 id：不挂后台上下文的入口由这里同步。
-            factory.sync_session(session_id_for(wiring.session_path()));
+            factory.sync_session(ys_wiring::session_id_for(wiring.session_path()));
             if let Some(recovery) = wiring.take_recovery() {
                 eprintln!("{}", capabilities::session_recovery_notice(recovery));
             }
-            let debug_session_id = session_id_for(wiring.session_path());
+            let debug_session_id = ys_wiring::session_id_for(wiring.session_path());
             let mut debug = debug_log::open_enabled(
                 args.debug,
                 wiring.session_path(),
@@ -3294,11 +3287,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             attach_background_context(&mut wiring);
             persist_channel(&rt, &mut wiring);
             // `remember` 的 `source` 取当前会话 id：不挂后台上下文的入口由这里同步。
-            factory.sync_session(session_id_for(wiring.session_path()));
+            factory.sync_session(ys_wiring::session_id_for(wiring.session_path()));
             if let Some(recovery) = wiring.take_recovery() {
                 eprintln!("{}", capabilities::session_recovery_notice(recovery));
             }
-            let debug_session_id = session_id_for(wiring.session_path());
+            let debug_session_id = ys_wiring::session_id_for(wiring.session_path());
             let mut debug = debug_log::open_enabled(
                 args.debug,
                 wiring.session_path(),
@@ -3386,6 +3379,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 resolved_log_dir.as_ref(),
                 model_trace,
                 tool_specs,
+                backgrounds,
             )?;
         }
         // `main` 在 `parse_args` 之后立即打印并退出，不应到达此处。

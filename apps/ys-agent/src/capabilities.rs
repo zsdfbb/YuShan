@@ -11,7 +11,7 @@ use ys_session::SessionMeta;
 use crate::config::Config;
 use crate::provider::{ApiModel, AuthEntry, ProviderRegistry};
 use crate::state::StateStore;
-use crate::wiring::Wiring;
+use ys_wiring::Wiring;
 
 /// `/login` 的 api_base 解析（回退：显式 `requested_api_base` > provider 目录 > `config.api_base`），空串一律视同未提供；调用方须先用它拉 `/v1/models` 再交给 [`login`]，两处必须是同一个 base。
 pub fn resolve_login_base(
@@ -485,7 +485,7 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
 
 /// 列出会话目录下的既有会话（`/resume` 无参的能力）：**同步**调用，单次总成本毫秒量级，不为此引入 `spawn_blocking`；不落盘、不发网络。
 pub fn list_sessions(dir: &Path) -> Vec<SessionSummary> {
-    crate::sessions::list(dir)
+    ys_wiring::sessions::list(dir)
 }
 
 /// 会话恢复摘要的用户可见文案：只列实际发生的修复，不输出「0 个」这类噪声。
@@ -555,12 +555,12 @@ pub async fn resume_session(
         );
     };
     // 2. 解析目标（id 或路径）—— 失败 ⇒ 只报错，状态未动。
-    let path = match crate::sessions::resolve(&dir, target) {
+    let path = match ys_wiring::sessions::resolve(&dir, target) {
         Ok(p) => p,
         Err(e) => return (vec![e], None),
     };
     // 3. 读目标 meta（只读首行）—— 复用启动期的读法。
-    let meta = crate::sessions::read_meta(&path);
+    let meta = ys_wiring::sessions::read_meta(&path);
     // 目标会话记录的思考档位（`None` = 未设置 ⇒ provider 默认）。
     let effort = meta.as_ref().and_then(|m| m.effort);
     // 4. **纯解析**模型四字段（不写 `cfg`）；无可用凭证 ⇒ 报错、状态未动。
@@ -649,8 +649,8 @@ pub(crate) fn session_summary(path: &Path, meta: Option<&SessionMeta>) -> Sessio
         .unwrap_or(UNIX_EPOCH);
     let title = meta
         .and_then(|m| m.title.as_deref())
-        .map(crate::sessions::derive_title)
-        .unwrap_or_else(|| crate::sessions::DEFAULT_TITLE.to_string());
+        .map(ys_wiring::sessions::derive_title)
+        .unwrap_or_else(|| ys_wiring::sessions::DEFAULT_TITLE.to_string());
     SessionSummary {
         id,
         path: path.to_path_buf(),

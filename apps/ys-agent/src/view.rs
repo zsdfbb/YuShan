@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::provider::ProviderRegistry;
 use crate::state::StateStore;
 use crate::status::TurnStats;
-use crate::wiring::Wiring;
+use ys_wiring::Wiring;
 
 /// 从实时数据源构造显示快照（view₀ + 每个 `Request` 处理完之后调）：`theme` 由调用方传入、**本函数不读盘**（否则变成每轮读一次 `state.json`）；形参多也不收进结构体，因为这一整类值都由 `app_loop` 的局部状态现算。
 #[allow(clippy::too_many_arguments)]

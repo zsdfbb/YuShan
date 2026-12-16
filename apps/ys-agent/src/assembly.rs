@@ -10,12 +10,12 @@ use ys_tool::Tool;
 use ys_tools_basic::{BashBgTool, BashTool};
 use ys_tools_web::WebConfig;
 
+use crate::backgrounds::BackgroundContext;
 use crate::prompt;
 use crate::skills::Catalogue;
 use crate::subagent::{
     SubagentHandles, SubagentListTool, SubagentSendTool, SubagentSetup, SubagentsDir,
 };
-use crate::wiring::BackgroundContext;
 use crate::{fixed_prompt_tokens, toolset};
 
 /// 装配工厂：持有工作区**无关**的不变量，按给定工作区产出 agent + 子派发配置。

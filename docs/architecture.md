@@ -48,6 +48,7 @@ flowchart TB
         COMP["ys-component<br/>RuntimeContext / RunLimits"]
         LOOP["ys-loop<br/>AgentLoop / BasicLoop"]
         RT["ys-runtime<br/>Agent / AgentBuilder / AgentPorts"]
+        WIRING["ys-wiring<br/>Wiring / ChannelSink / sessions"]
     end
 
     subgraph L3["L3 · 适配器（可选）"]
@@ -57,7 +58,7 @@ flowchart TB
 
     subgraph L4["L4 · 产品层"]
         TUI["ys-tui-coding<br/>CodingView / 三 pane / 输入 / 补全<br/>（不依赖 ys-runtime）"]
-        CA["ys-agent<br/>app_loop / capabilities / wiring / channel"]
+        CA["ys-agent<br/>app_loop / capabilities / toolset / prompt"]
     end
 
     CORE --> EVENT
@@ -79,6 +80,9 @@ flowchart TB
     PROTO --> TUI
     TUI --> CA
     RT --> CA
+    PROTO --> WIRING
+    RT --> WIRING
+    WIRING --> CA
     OAI --> CA
     TB --> CA
 ```
@@ -89,6 +93,7 @@ flowchart TB
 |---|---|
 | `ys-core` 无任何出边 | 它是最底层词汇表，零外部依赖 |
 | `ys-protocol` 只依赖 core + event | 它装的是**数据与纯 trait**（能力平面/协议），不依赖任何组件接口，且**零 tokio** |
+| `ys-wiring` 是通用接线器 | 会话归属 / 有界事件信道 / 会话目录视图；**不认识 coding 语义**（无工具表 / prompt / worktree），不依赖任何 `adapters/` |
 | `ys-component` 汇聚 model/tool/session/event/protocol | `RuntimeContext` 是「运行时能用到的全部东西」的容器 |
 | 适配器只依赖接口层，**不依赖 `ys-runtime`** | 工具/模型不认识 Agent |
 | `ys-tui-coding` **不依赖 `ys-runtime`** | TUI 不认识 `Agent` —— **编译器强制**（crate 边界），只经 `ys-protocol` 与 app 通话 |
@@ -174,7 +179,7 @@ app 侧多跑一个转发循环把它转成 `Outbound::Event`，换来事件与 
 
 ```mermaid
 flowchart TB
-    subgraph WIRING["接线器（apps/ys-agent · Wiring）"]
+    subgraph WIRING["接线器（ys-wiring · Wiring）"]
         W_MODEL["model: Option&lt;Box&lt;dyn Model&gt;&gt;"]
         W_SESS["session: Box&lt;dyn Session&gt;"]
         W_EVENTS["events: Box&lt;dyn EventSink&gt;"]

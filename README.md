@@ -109,6 +109,7 @@ flowchart TB
     L3 --> L4
     subgraph L4["产品层"]
         TUI["ys-tui-coding<br/>不认识 Agent"] --- CA[ys-agent]
+        WIRING["ys-wiring<br/>接线器"] --- CA
     end
 ```
 

@@ -2556,6 +2556,7 @@ dependencies = [
  "ys-tools-todo",
  "ys-tools-web",
  "ys-tui-coding",
+ "ys-wiring",
 ]
 
 [[package]]
@@ -2782,6 +2783,21 @@ dependencies = [
  "thiserror",
  "tokio",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "ys-wiring"
+version = "0.0.2"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "ys-core",
+ "ys-event",
+ "ys-model",
+ "ys-protocol",
+ "ys-runtime",
+ "ys-session",
+ "ys-tool",
 ]
 
 [[package]]

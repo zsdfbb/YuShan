@@ -13,7 +13,7 @@ use ys_session::SessionMeta;
 const FIRST_LINE_CAP: u64 = 4096;
 
 /// 无 meta / 无标题时的占位标题；缺省标题的唯一定义，`capabilities::session_summary` 复用本条。
-pub(crate) const DEFAULT_TITLE: &str = "新会话";
+pub const DEFAULT_TITLE: &str = "新会话";
 
 /// 读文件首行（字节级切行 + 封顶后才解码）；打不开 / 非 UTF-8 / 切在多字节字符中间 ⇒ `None`。
 fn read_first_line(path: &Path) -> Option<String> {

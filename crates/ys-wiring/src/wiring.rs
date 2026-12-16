@@ -13,7 +13,7 @@ use ys_session::{
 };
 // `Session` trait 需在作用域内才能对 `Box<dyn Session>` 调方法。
 use ys_session::Message;
-use ys_tools_basic::{BackgroundTasks, SessionSlot};
+use ys_tool::SessionSlot;
 
 /// 接线器：agent 之外的所有权所在。持久形态（[`Wiring::persistent_new`] / [`Wiring::resume`]）落盘，[`Wiring::ephemeral`]（仅测试）不落盘。
 pub struct Wiring {
@@ -25,44 +25,12 @@ pub struct Wiring {
     sessions_dir: Option<PathBuf>,
     /// 当前会话文件路径（持久形态）。
     session_path: Option<PathBuf>,
-    /// 后台命令上下文（**进程级**）—— `None` = 本接线器不带后台能力。
-    backgrounds: Option<BackgroundContext>,
-}
-
-/// 后台命令的**进程级**上下文（注册表 + 会话槽）：**克隆共享同一份** —— 工具表建表期冻结而会话 id 运行期变，故 id 住共享槽、由工具调用时读。
-#[derive(Clone)]
-pub struct BackgroundContext {
-    /// 后台命令注册表（进程级）—— 条目按会话过滤。
-    tasks: Arc<BackgroundTasks>,
-    /// 当前会话 id 的共享槽。
-    session: SessionSlot,
-}
-
-impl BackgroundContext {
-    /// 装配上下文 —— 注册表与会话槽。
-    pub fn new(tasks: Arc<BackgroundTasks>, session: SessionSlot) -> Self {
-        Self { tasks, session }
-    }
-
-    /// 注册表（进程级）—— 清理点用它杀后台进程组。
-    pub fn tasks(&self) -> &Arc<BackgroundTasks> {
-        &self.tasks
-    }
-
-    /// 会话槽 —— 工具读它拿当前会话 id（**运行时读**，不是建表期冻结）。
-    pub fn session(&self) -> &SessionSlot {
-        &self.session
-    }
-
-    /// 当前会话 id。
-    pub fn session_id(&self) -> String {
-        self.session.get()
-    }
+    /// 当前会话 id 的共享槽（**进程级**；工具表建表期冻结、id 运行期变，故由调用方注入同一份）。
+    session_slot: SessionSlot,
 }
 
 impl Wiring {
     /// 一次性会话：`MemorySession` 是「不落盘」构造的唯一入口（生产路径已持久化）。
-    #[cfg(test)]
     pub fn ephemeral(model: Option<Box<dyn Model>>, events: Box<dyn EventSink>) -> Self {
         Self {
             model: model.map(Arc::from),
@@ -70,7 +38,7 @@ impl Wiring {
             events,
             sessions_dir: None,
             session_path: None,
-            backgrounds: None,
+            session_slot: SessionSlot::new(session_id_for(None)),
         }
     }
 
@@ -109,7 +77,7 @@ impl Wiring {
             events,
             sessions_dir: Some(sessions_dir),
             session_path: Some(path),
-            backgrounds: None,
+            session_slot: SessionSlot::new(session_id_for(None)),
         })
     }
 
@@ -123,13 +91,13 @@ impl Wiring {
                 let session = JsonlSession::open(&path).await?;
                 self.session = Box::new(session);
                 self.session_path = Some(path.clone());
-                self.sync_background_session();
+                self.sync_session();
                 Ok(Some(path))
             }
             None => {
                 self.session = Box::new(MemorySession::new());
                 self.session_path = None;
-                self.sync_background_session();
+                self.sync_session();
                 Ok(None)
             }
         }
@@ -144,31 +112,29 @@ impl Wiring {
         let meta = session.meta().cloned();
         self.session = Box::new(session);
         self.session_path = Some(path);
-        self.sync_background_session();
+        self.sync_session();
         Ok(meta)
     }
 
-    /// 挂上后台上下文（**进程级**）并立刻把会话槽同步到**当前**会话；之后每次换会话再同步。
-    pub fn attach_backgrounds(&mut self, context: BackgroundContext) {
-        context.session().set(self.session_id());
-        self.backgrounds = Some(context);
+    /// 注入会话 id 的共享槽（**进程级**）：工具表建表期冻结而会话 id 运行期变，换会话时本结构替它写槽。
+    pub fn attach_session_slot(&mut self, slot: SessionSlot) {
+        slot.set(self.session_id());
+        self.session_slot = slot;
     }
 
-    /// 后台命令上下文 —— 清理点用（`None` = 本接线器不带后台能力）。
-    pub fn backgrounds(&self) -> Option<&BackgroundContext> {
-        self.backgrounds.as_ref()
+    /// 会话 id 的共享槽 —— 调用方（后台注册表等）与工具读的是同一份。
+    pub fn session_slot(&self) -> &SessionSlot {
+        &self.session_slot
     }
 
-    /// 本接线器当前会话的 id —— 落盘目录名与注册表条目的会话键。
-    fn session_id(&self) -> String {
-        crate::session_id_for(self.session_path())
+    /// 本接线器当前会话的 id —— 落盘目录名与会话键。
+    pub fn session_id(&self) -> String {
+        session_id_for(self.session_path())
     }
 
-    /// 换会话后同步会话槽：工具在**调用时**读槽 ⇒ 不同步会把后台命令挂到**旧会话**（清理点也就找不到）。
-    fn sync_background_session(&self) {
-        if let Some(context) = &self.backgrounds {
-            context.session().set(self.session_id());
-        }
+    /// 换会话后同步会话槽：工具在**调用时**读槽 ⇒ 不同步会挂到**旧会话**。
+    fn sync_session(&self) {
+        self.session_slot.set(self.session_id());
     }
 
     /// 会话落盘目录（`None` = 一次性 / 内存会话）—— 运行期 `/resume` 扫目录的取数口。
@@ -262,6 +228,15 @@ fn ensure_sessions_dir(dir: &Path) -> Result<(), SessionError> {
     })
 }
 
+/// 会话 id：与 session 文件 stem 同源；无文件（一次性会话）时退回进程级稳定值。
+pub fn session_id_for(path: Option<&Path>) -> String {
+    path.and_then(Path::file_stem)
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("ephemeral-{}", std::process::id()))
+}
+
 /// 会话 id：`{unix 秒}_{纳秒零填充}`。按字典序即时间序。
 fn new_session_id() -> String {
     let d = SystemTime::now()
@@ -285,7 +260,6 @@ mod tests {
 
     use ys_core::{ContentBlock, Role};
     use ys_event::CollectingSink;
-    use ys_tools_basic::BgLimits;
 
     fn text_message(text: &str) -> Message {
         Message {
@@ -325,18 +299,15 @@ mod tests {
             .await
             .unwrap();
         let slot = SessionSlot::new("placeholder");
-        w.attach_backgrounds(BackgroundContext::new(
-            Arc::new(BackgroundTasks::new(dir.join("bg"), BgLimits::default())),
-            slot.clone(),
-        ));
+        w.attach_session_slot(slot.clone());
 
         // 挂载即同步到当前会话（会话文件名的 stem）。
-        let current = crate::session_id_for(w.session_path());
+        let current = session_id_for(w.session_path());
         assert_eq!(slot.get(), current, "挂载后槽必须等于当前会话 id");
 
         // `/new` ⇒ 换会话 ⇒ 槽跟着换。
         w.new_session().await.unwrap();
-        let after_new = crate::session_id_for(w.session_path());
+        let after_new = session_id_for(w.session_path());
         assert_ne!(after_new, current, "换会话后会话 id 必须变");
         assert_eq!(slot.get(), after_new, "`/new` 后槽必须同步到新会话");
 

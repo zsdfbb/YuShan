@@ -1,0 +1,37 @@
+[package]
+name = "ys-seabox"
+version = "0.1.0"
+edition = "2021"
+description = "OS 级沙箱：Linux（Landlock + seccomp + namespaces）与 macOS（Seatbelt），无容器运行时"
+license = "MIT"
+readme = "README.md"
+keywords = ["sandbox", "landlock", "seccomp", "isolation", "security"]
+categories = ["command-line-utilities", "os"]
+
+# `ys-seabox` 是**独立可发布 crate**：不依赖本仓任何其它 crate（不引入 workspace 的
+# `version.workspace = true` / `edition.workspace = true`），可单独 `cargo publish`。
+# `default = ["cli"]`：crate API（SandboxConfig / CommandSpec）不拉 clap/dirs；
+# 需要 CLI（二进制）才开 `cli`。
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:dirs"]     # anyhow/libc 恒为核心依赖；landlock 仅 Linux
+
+[dependencies]
+clap = { version = "4", features = ["derive"], optional = true }
+anyhow = "1"                       # 核心，保持
+dirs = { version = "6", optional = true }
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+
+[[bin]]
+name = "ys-seabox"
+path = "src/main.rs"
+required-features = ["cli"]        # --no-default-features 下二进制不构建
+
+[dev-dependencies]
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

@@ -11,6 +11,7 @@ members = [
     "crates/ys-runtime",
     "crates/ys-protocol",
     "crates/ys-wiring",
+    "crates/ys-seabox",
     "crates/ys-tui-coding",
     "adapters/model-openai-compatible",
     "adapters/tools-basic",

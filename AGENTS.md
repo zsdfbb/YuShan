@@ -15,7 +15,7 @@
 
 ```
 YuShan/
-├── crates/                       # 运行时核心库：11 个 ys-* crate（分层见 docs/architecture.md §1）
+├── crates/                       # 运行时核心库：12 个 ys-* crate（分层见 docs/architecture.md §1）
 │   ├── ys-core                   # 共享词汇与原语（零 tokio）
 │   ├── ys-event                  # 事件枚举与推式出口
 │   ├── ys-model                  # LLM 后端抽象
@@ -26,6 +26,7 @@ YuShan/
 │   ├── ys-runtime                # 组装 facade，锁定外部导入路径
 │   ├── ys-protocol               # 能力平面（三模式共用）
 │   ├── ys-wiring                 # 接线器（会话归属 / 有界事件信道 / 会话目录视图）
+│   ├── ys-seabox                 # OS 级沙箱（Linux Landlock+seccomp / macOS Seatbelt；独立可发布）
 │   └── ys-tui-coding             # TUI 渲染层（不依赖 ys-runtime，编译器强制）
 ├── adapters/                     # 可选实现，各自独立 crate
 │   ├── model-openai-compatible   # OpenAI 兼容模型后端

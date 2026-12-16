@@ -23,11 +23,6 @@ pub trait BoundarySource: Send + Sync + std::fmt::Debug {
 
     /// 是否已收到 `Abort`；标记一旦置位即永久，`take` 不清除。
     fn is_aborted(&self) -> bool;
-
-    /// 队列里是否有 `Steer` / `Compact`（`Deferred` 不算）；探针不消费队列、不改变生效点，默认 `false`。
-    fn has_pending_steer(&self) -> bool {
-        false
-    }
 }
 
 /// 刻意不派生 `Debug`：派生会把插话正文带进日志。
@@ -70,14 +65,6 @@ impl QueueBoundarySource {
         self.lock().aborted
     }
 
-    /// 队列里是否有未消费的 `Steer` / `Compact`（`Abort` / `Deferred` 不算，它们不打断工具）。
-    pub fn has_pending_steer(&self) -> bool {
-        self.lock()
-            .queue
-            .iter()
-            .any(|b| matches!(b, Boundary::Steer(_) | Boundary::Compact))
-    }
-
     /// 队列是否为空。
     pub fn is_empty(&self) -> bool {
         self.lock().queue.is_empty()
@@ -113,10 +100,6 @@ impl BoundarySource for QueueBoundarySource {
 
     fn is_aborted(&self) -> bool {
         self.lock().aborted
-    }
-
-    fn has_pending_steer(&self) -> bool {
-        QueueBoundarySource::has_pending_steer(self)
     }
 }
 
@@ -316,99 +299,9 @@ mod tests {
         assert!(out.contains("queued: 2"), "queued 应反映长度：{out}");
     }
 
-    /// `has_pending_steer` 包含 `Compact`：它同样要让轮边界尽快取走。
+    /// 只实现 `take` / `is_aborted` 的边界源仍能编译（trait 只要求这两个方法）。
     #[test]
-    fn test_has_pending_steer_includes_compact() {
-        let src = QueueBoundarySource::new();
-        assert!(!src.has_pending_steer());
-        src.push(Boundary::Compact);
-        assert!(
-            src.has_pending_steer(),
-            "Compact 也应打断长工具，让轮边界尽快取走它"
-        );
-        assert_eq!(src.take(), Some(Boundary::Compact));
-        assert!(!src.has_pending_steer(), "取走后不得再报");
-    }
-
-    // ── 插话探针（供将来的长工具使用；当前无生产消费者） ─────────────
-
-    /// 队列里有 `Steer` ⇒ 探针为 true（与它在队列中的位置无关）。
-    #[test]
-    fn test_has_pending_steer_true_when_steer_queued() {
-        let src = QueueBoundarySource::new();
-        assert!(!src.has_pending_steer(), "空队列为 false");
-        src.push(steer_msg("steer"));
-        assert!(src.has_pending_steer());
-
-        // 排在后面的 Steer 同样可见（扫描全队列，不只看队首）。
-        let src2 = QueueBoundarySource::new();
-        src2.push(Boundary::Deferred {
-            handle: "h1".into(),
-            message: msg("d"),
-        });
-        src2.push(steer_msg("later"));
-        assert!(src2.has_pending_steer(), "队列尾部的 Steer 也要看得到");
-    }
-
-    /// `take` 掉 `Steer` ⇒ 探针回到 false（探针不应该有「粘性」）。
-    #[test]
-    fn test_has_pending_steer_false_after_take() {
-        let src = QueueBoundarySource::new();
-        src.push(steer_msg("only"));
-        assert!(src.has_pending_steer());
-        assert_eq!(src.take(), Some(steer_msg("only")));
-        assert!(!src.has_pending_steer(), "取走后不得再报有插话");
-    }
-
-    /// 只有 `Abort` / `Deferred` ⇒ 为 false：两者不需要打断正在跑的工具。
-    #[test]
-    fn test_has_pending_steer_ignores_abort_and_deferred() {
-        let abort_only = QueueBoundarySource::new();
-        abort_only.push(Boundary::Abort);
-        assert!(!abort_only.has_pending_steer(), "Abort 不算插话");
-
-        let deferred_only = QueueBoundarySource::new();
-        deferred_only.push(Boundary::Deferred {
-            handle: "h".into(),
-            message: msg("bg"),
-        });
-        assert!(
-            !deferred_only.has_pending_steer(),
-            "后台结果不打断工具（等到轮边界即可）"
-        );
-    }
-
-    /// 探针**不消费**队列：反复探之后队列长度不变，消息仍可取回。
-    #[test]
-    fn test_has_pending_steer_is_non_destructive() {
-        let src = QueueBoundarySource::new();
-        src.push(steer_msg("a"));
-        src.push(Boundary::Abort);
-        let before_len = src.len();
-        for _ in 0..5 {
-            assert!(src.has_pending_steer());
-        }
-        assert_eq!(src.len(), before_len, "探针不得改变队列长度");
-        assert!(!src.is_empty());
-        assert_eq!(src.take(), Some(steer_msg("a")));
-        assert_eq!(src.take(), Some(Boundary::Abort));
-        assert_eq!(src.take(), None);
-    }
-
-    /// 探针不得把插话正文带进 `Debug` 输出。
-    #[test]
-    fn test_has_pending_steer_does_not_leak_text() {
-        const SENTINEL: &str = "SENTINEL_PROBE_TEXT_7";
-        let src = QueueBoundarySource::new();
-        src.push(steer_msg(SENTINEL));
-        assert!(src.has_pending_steer());
-        let out = format!("{:?}", src);
-        assert!(!out.contains(SENTINEL), "Debug 输出泄露了插话正文：{out}");
-    }
-
-    /// 默认实现恒为 false —— 只实现 `take` / `is_aborted` 的边界源仍能编译。
-    #[test]
-    fn test_default_has_pending_steer_is_false() {
+    fn test_minimal_boundary_source_compiles() {
         #[derive(Debug)]
         struct Minimal;
         impl BoundarySource for Minimal {
@@ -419,6 +312,7 @@ mod tests {
                 false
             }
         }
-        assert!(!Minimal.has_pending_steer());
+        assert!(Minimal.take().is_none());
+        assert!(!Minimal.is_aborted());
     }
 }

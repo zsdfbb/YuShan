@@ -141,10 +141,8 @@ SubagentSendTool::call                          apps/coding-agent/src/subagent.r
    工具、任何子 agent 都**不因插话而中止** —— 只探 `is_aborted()`。详见
    `docs/design-final/steer-does-not-interrupt.md` 与 ADR-0064。
    推论：`subagent_send` 的那一刻，子 agent 可能正卡在一次长工具调用里，消息要等那次调用返回才被看到。
-2. **`has_pending_steer()` 恒 `false`**（`apps/coding-agent/src/subagent.rs:166`）。它是
-   `BoundarySource` 的可选探针，「是否有插话待消费」；当前**无生产消费者**
-   （`crates/ys-tool/src/context.rs:12` 已注明）。子侧恒 `false`，因为插话是给子模型下一轮的输入，
-   不是给工具的中止信号 —— 透传只会让父的插话表现成「孩子的命令莫名提前中止」。
+2. **`has_pending_steer()` 已删除**（`BoundarySource` 探针）。它本来就没有生产消费者 ⇒ 探针与 `ChildBoundary` 的恒 `false` 实现一并删掉。
+   语义不变：子 agent 不因父插话而中止（只探 `is_aborted()`）。
 3. **`-p` / `--json` 单回合模式不自动起回合**。一次性模式只有一个回合（`apps/coding-agent/src/main.rs:1952-1957`）：
    落点照绑，回合结束后才完成的结果留表、无后续回合补投（进程随即退出）。
    自动回合只存在于 TUI 的 app 循环（`Wake::SubagentReturned`）。

@@ -14,5 +14,4 @@
 
 ## 待办
 
-- **`BoundarySource::has_pending_steer()` 无生产消费者** —— 背景：探针自标「供将来的长工具使用」（`crates/ys-protocol/src/boundary.rs:333`），唯一消费者是 `adapters/tools-basic/src/bash.rs:1504` 的测试；要做：确认无外部实现方后删除，或接上真实的长工具消费者。
-- **后台命令杀进程仍是同步 fork** —— 背景：`sweep` / `kill_entry` 路径调同步 `kill_group`（`adapters/tools-basic/src/background.rs:143`、`:924`），fork 期间会卡住协调线程；要做：把 `sweep` 改成 async 并改用 `kill_group_async`。
+- （无）

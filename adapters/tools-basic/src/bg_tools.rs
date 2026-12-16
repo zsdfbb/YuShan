@@ -154,9 +154,9 @@ mod tests {
     }
 
     /// 收尾：杀掉该会话的全部后台进程组并收尸，删掉落盘目录 —— 不留孤儿进程。
-    fn cleanup(tasks: &BackgroundTasks, root: &Path) {
+    async fn cleanup(tasks: &BackgroundTasks, root: &Path) {
         tasks.kill_all("session-a");
-        tasks.sweep();
+        tasks.sweep().await;
         let _ = fs::remove_dir_all(root);
     }
 
@@ -269,7 +269,7 @@ mod tests {
             "模型面已没有轮询工具 ⇒ 文案不得指向它：{content}"
         );
 
-        cleanup(&tasks, &root);
+        cleanup(&tasks, &root).await;
     }
 
     /// `timeout()` 与并发标志 —— **不准开并行**。
@@ -339,7 +339,7 @@ mod tests {
             "模型面没有 kill 入口 ⇒ 文案不得指向 kill：got {message}"
         );
 
-        cleanup(&tasks, &root);
+        cleanup(&tasks, &root).await;
     }
 
     /// 两条限额分开：`max_running` 数在跑的，`max_entries` 数条目表。
@@ -391,7 +391,7 @@ mod tests {
             "got {error}"
         );
 
-        cleanup(&tasks, &root);
+        cleanup(&tasks, &root).await;
     }
 
     // ---------- 输出闸门 ----------
@@ -425,7 +425,7 @@ mod tests {
         );
 
         tasks.kill_all("session-a");
-        tasks.sweep();
+        tasks.sweep().await;
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -461,7 +461,7 @@ mod tests {
         );
 
         tasks.kill_all("session-a");
-        tasks.sweep();
+        tasks.sweep().await;
         let _ = fs::remove_dir_all(&root);
     }
 

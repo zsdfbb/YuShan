@@ -202,8 +202,7 @@ impl QueueBoundarySource {
 未挂载 `boundary` 时行为与改动前完全一致（有测试钉住）。`timeout` 语义在挂载 `boundary`
 时仍生效。
 
-> `BoundarySource::has_pending_steer()` 仍存在（非破坏性、只看 `Steer` / `Compact`），
-> 但**当前生产代码无消费者** —— 保留供将来的长工具选用。
+> `BoundarySource::has_pending_steer()` 已删除（原本就无生产消费者）；`take` / `is_aborted` 两个必需方法不变。
 
 **UI 侧的两个时刻要分开说**（`App::note_steered`）：提交后立即画用户行 + 紧跟一条系统行
 「已插话：将在当前工具调用结束后生效」。用户行只证明「已送达」，不代表「模型已看到」——
@@ -558,7 +557,7 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 
 | 落点 | 条数 | 覆盖 |
 |---|---|---|
-| `crates/ys-protocol` | 52（其中 `boundary` 22） | `Boundary` FIFO / `Abort` 置位即见 / `is_aborted` 非破坏性 / Steer 不置位 / `has_pending_steer`（只看 Steer、不消费、不泄露正文、默认 false）/ `Send+Sync` trait 对象；`Request`/`Outbound`/`Envelope` 序列化 |
+| `crates/ys-protocol` | 45（其中 `boundary` 15） | `Boundary` FIFO / `Abort` 置位即见 / `is_aborted` 非破坏性 / Steer 不置位 / `Send+Sync` trait 对象；`Request`/`Outbound`/`Envelope` 序列化 |
 | `crates/ys-tui-coding` | 501（**当前值**） | 三 pane `TestBackend` 渲染、状态行四档宽度、输入区（多行 + 粘贴 + 中文退格）、补全浮层、命令表逐条映射、`resolve_prompt` 决策路径、`FakePrompter`、`/skills` 选择器（回填 / 遮蔽过滤 / 取消）；**本轮 md 渲染 +30**（逐项见 §9.4） |
 | `crates/ys-runtime/tests/run_turn_boundary.rs` | 5 | `run_turn` + `AgentPorts` 带 `BoundarySource` 的轮边界语义（跨 crate，不反向依赖 app） |
 | `apps/coding-agent/src/app_loop.rs` | 2 | Prompt → 事件（turn 从 1）→ View；`NewSession` → Output + 刷新快照；**残留 `Abort` 被空闲期丢弃**（变异测试钉住） |
@@ -618,7 +617,7 @@ workspace 975 → 1005 passed，ignored 7 → 8（新增的 1 个 `ignore` 是 `
 | `apps/coding-agent/src/app_loop.rs` | `SetEffort` 臂产出 `Output` + 刷新 `View.effort`；`None` 清除覆盖后视图回到默认 `high`；`every_request_variant_is_handled` 覆盖该变体；回合末写入 / `/new` 保留 | 漏 `SetEffort` 臂 ⇒ `match` 不穷尽编译失败；只改 config 不刷视图 ⇒ `set_effort_updates_view`；回合末不写 ⇒ meta 用例 |
 | `apps/coding-agent/src/{main,view}.rs` | `finalize_turn_meta` 三态（写入 / 清除 / 不写）；启动期 `restore_effort_from_meta`；`CodingView.effort` 透传**有效**档位（覆盖或配置默认） | 无条件写 ⇒ 三态用例；视图写死 `None` ⇒ `test_build_view_passes_effort` |
 | `crates/ys-tui-coding/src/{commands,events,app,cache}.rs` | 命令表 17 条；`/effort` 四形态（无参本地、合法档位、`default`、非法值）；无参恰好一条 System 行且不发请求；有参只发一条 `SetEffort`、不改 transcript；`/status` 用规范拼写；`/clear` 映射到 `Request::ClearSession`、空闲时不写本地提示行、回合中照常投请求**不投 `Boundary`**、当场只多一条提示行；`Outbound::SessionCleared` 清屏且使 md 缓存失效；`/clear` 前后的旧会话文件逐字节不变 | 删 `default` 分支 ⇒ 四形态用例；把 `/effort` 接进 `/thinking` 的镜像路径 ⇒ 事件用例；删 `dispatch` 里 `/clear` 的 `is_turning` 提示行 ⇒ 回合中用例；把 `/clear` 改成 `Session::clear()` ⇒ 旧文件保留用例 |
-| `crates/ys-protocol/src/boundary.rs` | `Compact` 不置 `aborted`、参与 FIFO、`Debug` 不泄露正文、`has_pending_steer` **包含** `Compact` | 把 `push` 的 `Abort` 判定放宽到 `Compact` ⇒ abort 用例；扫描改回只匹配 `Steer(_)` ⇒ 探针用例 |
+| `crates/ys-protocol/src/boundary.rs` | `Compact` 不置 `aborted`、参与 FIFO、`Debug` 不泄露正文 | 把 `push` 的 `Abort` 判定放宽到 `Compact` ⇒ abort 用例 |
 | `crates/ys-loop/src/basic.rs` | 轮边界收到 `Compact` ⇒ 就地压（**不判阈值**）+ `purpose=Compaction` 上报 + 本轮只跑一轮；**收场前**收到 `Compact` ⇒ 压了但 `rounds` 不增 | 删 `Boundary::Compact` 臂 ⇒ 不压缩；把它设成 `consumed = true` ⇒ `rounds` 1→2 |
 | `crates/ys-tui-coding/src/events.rs` | 回合中 `/compact` ⇒ 投 `Boundary::Compact`、**不**投 `Request`、当场出一行反馈；空闲 `/compact` ⇒ 仍投 `Request::Compact` | 删 `is_turning` 分流分支 ⇒ 回合中用例；去掉守卫 ⇒ 空闲用例 |
 | `apps/coding-agent/src/app_loop.rs` | 回合中投 `Boundary::Compact` ⇒ 本回合出站序列里出现 `ContextCompacted`（不等回合结束） | 删 `Compact` 臂 ⇒ 不压缩 ⇒ 红 |
@@ -814,9 +813,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 
 - 三条入口（TUI `app_loop` / `-p` / `--json`）**每回合**造一份 `AppSubagentRunner`（派发计数器因此天然 per-turn），经 `AgentPorts::with_subagent` → `RuntimeContext.subagent` → `ToolContext.subagent` 三跳送达工具。
 - 一次派发：建**全新子 `Agent`**（`Agent::run_turn` 取 `&mut self`，实例不可共享） + `MemorySession` + 本地 `CollectingSink`（**子事件只用于本地转录，不进父事件流**）+ `ChildBoundary`。
-- **取消**：`ChildBoundary::take()` 只取自己那份、`is_aborted()` = 自己 **或** 父 —— 父 Abort 经探针向下传播，子吃不到父的 `Steer`；
-  `has_pending_steer()` **恒 `false`**（不透传）—— 插话是给父模型的输入，若透传，父的插话会表现为
-  「子 agent 的命令莫名提前中止」并让孩子那边生成一条语义矛盾的「用户插话了」结果。
+- **取消**：`ChildBoundary::take()` 只取自己那份、`is_aborted()` = 自己 **或** 父 —— 父 Abort 经探针向下传播，子吃不到父的 `Steer`。
 - **子预算**：watchdog（`tokio::spawn(sleep(budget) → 子边界源 push(Abort))`，用 **`AbortOnDropHandle`** 防孤儿任务）；子预算与主 agent 同值 ⇒ 真实天花板是父回合那条 deadline。
 - **超时**：`Tool::timeout()` 的优先级链（工具声明 → `bash_timeout` → 300s）；`subagent_async` / `subagent_send` 都不声明 `timeout()` ⇒ 走 300s 默认值（它们只登记任务 / 入队，立刻返回）。
 - **插话**：**不打断子 agent**。`subagent_send` 只把消息推进子 agent 自己那份边界源（`Boundary::Steer`），子在下一个轮边界 append 进自己的会话并 `continue`；那一刻子可能正卡在一次长工具调用里，消息要等那次调用返回才被看到。工具本身入队即返回，不等子 agent。
@@ -1907,13 +1904,18 @@ beta
 
 ### 20.3 锁纪律
 
-`sweep()` **三段式**：
+`sweep()` **三段式**（`pub async fn sweep`）：
 1. 段 1（持锁）：`repair_inflight` + `enforce_output_cap`（标记）+ `reap` + `claim_completions`
    —— **不 fork、不读输出文件**（`try_wait` / `stat` 除外）；
-2. 段 2（无锁）：`kill_outside` + `deliver`（渲染要读文件，最多 50 KiB）；
+2. 段 2（无锁）：`kill_outside_async`（`kill_group_async` 走阻塞线程池）+ `deliver`（渲染要读文件，最多 50 KiB）；
 3. 段 3（持锁）：淘汰超额完成项。
 
-`snapshot()` / `mark_and_kill_expired()` 同规：锁内标记、锁外杀。
+`snapshot()` / `mark_and_kill_expired()` 同规：锁内标记、锁外杀（这两条路径仍调同步 `kill_group`，
+它们不在 100ms 循环上）。**不能 await 的收尾路径**（`Drop`、同步测试清理）用 `sweep_blocking()`：
+同形，只把杀进程换回同步内核。
+
+异步化由 `sweep_kills_on_a_blocking_thread_not_the_caller` 钉住：单线程 runtime 下记下杀进程
+所在的线程 id，同步实现会把自己记进去 ⇒ 断言变红。
 
 ### 20.4 名额
 

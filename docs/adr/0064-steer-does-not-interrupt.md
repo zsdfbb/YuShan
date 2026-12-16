@@ -54,6 +54,9 @@ accepted（2026-10-31）
 删掉会破坏 `BoundarySource` 的对外形状。trait 文档如实写明「当前无消费者，保留供将来
 的长工具选用」，`QueueBoundarySource` 的实现（含 `Compact` 在内）不变。
 
+> ⚠️ **本条已被取代**：确认无外部实现方后，`BoundarySource::has_pending_steer` 与其实现
+> 已删除（死代码）。「插话不打断工具」的语义不变 —— 它只靠 `is_aborted()` 控制。
+
 ## 已接受的代价
 
 **`/compact` 也会等。**

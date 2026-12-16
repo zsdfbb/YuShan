@@ -129,11 +129,6 @@ impl BoundarySource for ChildBoundary {
     fn is_aborted(&self) -> bool {
         self.own.is_aborted() || self.parent.as_ref().is_some_and(|p| p.is_aborted())
     }
-
-    /// **恒 `false`**：插话是给父模型的输入、孩子的上下文里看不到它，透传只会表现成「孩子命令莫名提前中止」；孩子只该因中止收口。
-    fn has_pending_steer(&self) -> bool {
-        false
-    }
 }
 
 /// 子 agent usage 的累加器（跨并发派发无锁）。父回合末 drain 进 `TurnStats`。

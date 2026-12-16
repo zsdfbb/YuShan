@@ -139,8 +139,19 @@ struct Doomed {
 
 impl Doomed {
     /// 真正动手：先杀进程组再收尸（顺序不可反）；返回 `Some(child)` = 还没退，必须交回注册表，丢掉会留成僵尸。
-    fn kill(self) -> Option<(BgHandle, Child)> {
+    fn kill_blocking(self) -> Option<(BgHandle, Child)> {
         kill_group(self.pid);
+        self.reap()
+    }
+
+    /// [`kill_blocking`](Self::kill_blocking) 的异步外壳：fork 挪进阻塞线程池，不占 runtime 工作线程（`sweep` 走这条）。
+    async fn kill(self) -> Option<(BgHandle, Child)> {
+        kill_group_async(self.pid).await;
+        self.reap()
+    }
+
+    /// 收尸：已退出就返回 `None`，还没退则交回句柄。
+    fn reap(self) -> Option<(BgHandle, Child)> {
         let mut child = self.child?;
         match child.try_wait() {
             Ok(Some(_)) => None,
@@ -585,36 +596,54 @@ impl BackgroundTasks {
         snapshot
     }
 
-    /// 清扫三段式：锁内推进状态并认领候选、锁外杀进程与渲染正文、再锁内落状态；锁内绝不 fork/exec/读输出文件，否则所有工具调用一起卡。
-    pub fn sweep(&self) {
-        // ── 段 1（持锁）：状态推进 + 认领，**不做 IO、不 fork** ──
-        let (to_kill, claimed, newly_terminal) = {
-            let mut inner = self.lock();
-            Self::repair_inflight(&mut inner);
-            // 输出上限闸门先标记后收尸（顺序不可颠倒）；段 1 内状态写入都在同一把锁里。
-            let running = Self::running_count(&inner);
-            let mut to_kill = self.enforce_output_cap(&mut inner);
-            to_kill.extend(self.reap(&mut inner));
-            let newly_terminal = running - Self::running_count(&inner);
-            // 认领任何会话的候选（清扫是进程级的）；未绑落点或不属当前会话的会停回 `Pending` 等下回合补投。
-            let claimed = Self::claim_completions(&mut inner, None);
-            (to_kill, claimed, newly_terminal)
-        };
-
-        // ── 段 2（无锁）：重活 ──
+    /// 同步版清扫：给**不能 await 的收尾路径**用（`Drop` 与同步注册器收尾）。它与 [`sweep`](Self::sweep) 同形，只把杀进程换回同步内核。
+    pub fn sweep_blocking(&self) {
+        let (to_kill, claimed, newly_terminal) = self.begin_sweep();
         self.kill_outside(to_kill);
-        self.deliver(claimed);
+        self.end_sweep(claimed, newly_terminal);
+    }
 
-        // ── 段 3（持锁）：淘汰超额的完成项（只碰 `Pending` / `Delivered`）──
-        {
-            let mut inner = self.lock();
-            while Self::pending_completions(&inner) > self.limits.max_entries {
-                if !Self::evict_oldest_completed(&mut inner) {
-                    break;
-                }
+    /// 段 3：淘汰超额的完成项（只碰 `Pending` / `Delivered`）。
+    fn evict_excess(&self) {
+        let mut inner = self.lock();
+        while Self::pending_completions(&inner) > self.limits.max_entries {
+            if !Self::evict_oldest_completed(&mut inner) {
+                break;
             }
         }
+    }
 
+    /// 清扫三段式：锁内推进状态并认领候选、锁外杀进程与渲染正文、再锁内落状态；锁内绝不 fork/exec/读输出文件，否则所有工具调用一起卡。
+    /// 杀进程走 [`kill_group_async`]（fork 进阻塞线程池）—— 每 100ms 一次调用不得占住 runtime 工作线程。
+    pub async fn sweep(&self) {
+        // ── 段 1（持锁）：状态推进 + 认领，**不做 IO、不 fork** ──
+        let (to_kill, claimed, newly_terminal) = self.begin_sweep();
+
+        // ── 段 2（无锁）：重活 ──
+        self.kill_outside_async(to_kill).await;
+
+        // ── 段 3（持锁）：淘汰超额的完成项 ──
+        self.end_sweep(claimed, newly_terminal);
+    }
+
+    /// 清扫段 1（**持锁**，不做 IO / 不 fork）：修复投递态、推终态并认领候选。
+    fn begin_sweep(&self) -> (Vec<Doomed>, Vec<BgCompletion>, usize) {
+        let mut inner = self.lock();
+        Self::repair_inflight(&mut inner);
+        // 输出上限闸门先标记后收尸（顺序不可颠倒）；状态写入都在同一把锁里。
+        let running = Self::running_count(&inner);
+        let mut to_kill = self.enforce_output_cap(&mut inner);
+        to_kill.extend(self.reap(&mut inner));
+        let newly_terminal = running - Self::running_count(&inner);
+        // 认领任何会话的候选（清扫是进程级的）；未绑落点或不属当前会话的会停回 `Pending` 等下回合补投。
+        let claimed = Self::claim_completions(&mut inner, None);
+        (to_kill, claimed, newly_terminal)
+    }
+
+    /// 清扫段 3：投递已认领的完成项、淘汰超额项，并在有新终态时播报唤醒。
+    fn end_sweep(&self, claimed: Vec<BgCompletion>, newly_terminal: usize) {
+        self.deliver(claimed);
+        self.evict_excess();
         // 唤醒在锁外（会调外部代码），且只在本次有新完成时播报，免得空闲态忙转。
         if newly_terminal > 0 {
             // 用 `notify_one`（存 permit）而非 `notify_waiters`：消费端多数时间没挂在 `notified()` 上，后者不存 permit 会让唤醒落空。
@@ -822,8 +851,26 @@ impl BackgroundTasks {
 
     /// 执行一批已在锁内标记的待杀条目（必须在锁外调）：先杀进程组再收尸，锁内已把 `Child` 取走 ⇒ 这段时间没有别的线程能收尸。
     fn kill_outside(&self, doomed: Vec<Doomed>) {
-        let leftovers: Vec<(BgHandle, Child)> =
-            doomed.into_iter().filter_map(Doomed::kill).collect();
+        let leftovers: Vec<(BgHandle, Child)> = doomed
+            .into_iter()
+            .filter_map(Doomed::kill_blocking)
+            .collect();
+        self.reinstall(leftovers);
+    }
+
+    /// [`kill_outside`](Self::kill_outside) 的异步版：fork 进阻塞线程池，不占 runtime 工作线程。
+    async fn kill_outside_async(&self, doomed: Vec<Doomed>) {
+        let mut leftovers: Vec<(BgHandle, Child)> = Vec::with_capacity(doomed.len());
+        for entry in doomed {
+            if let Some(kept) = entry.kill().await {
+                leftovers.push(kept);
+            }
+        }
+        self.reinstall(leftovers);
+    }
+
+    /// 把「杀完还没退」的句柄放回表里（丢掉会留成僵尸）。
+    fn reinstall(&self, leftovers: Vec<(BgHandle, Child)>) {
         if leftovers.is_empty() {
             return;
         }
@@ -1117,6 +1164,15 @@ fn kill_group(pid: u32) {
 #[cfg(not(unix))]
 fn kill_group(_pid: u32) {}
 
+/// [`kill_group`] 的异步外壳：fork 进阻塞线程池，不占 runtime 工作线程。
+#[cfg(unix)]
+async fn kill_group_async(pid: u32) {
+    crate::proc_group::kill_group_async(pid).await;
+}
+
+#[cfg(not(unix))]
+async fn kill_group_async(_pid: u32) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1262,8 +1318,8 @@ mod tests {
     }
 
     /// 条目数到 `max_entries`（只算未投出的完成项）时淘汰最旧的一条；在跑项不参与计数。
-    #[test]
-    fn a_full_table_evicts_the_oldest_completed_entry() {
+    #[tokio::test]
+    async fn a_full_table_evicts_the_oldest_completed_entry() {
         let dir = test_dir("bg_evict");
         let tasks = BackgroundTasks::new(dir.clone(), limits(1));
         let cwd = std::env::temp_dir();
@@ -1291,14 +1347,14 @@ mod tests {
         // 清理：杀掉还在跑的进程组并收尸，不留孤儿。
         let snapshot = tasks.snapshot(running, "s").unwrap();
         kill_group(snapshot.pid);
-        tasks.sweep();
+        tasks.sweep().await;
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     /// 完成时恰好一条 `Deferred`，连续多次 `sweep` 不重发。
-    #[test]
-    fn a_completion_is_delivered_exactly_once() {
+    #[tokio::test]
+    async fn a_completion_is_delivered_exactly_once() {
         let dir = test_dir("bg_deliver_once");
         let tasks = Arc::new(BackgroundTasks::new(dir.clone(), BgLimits::default()));
         tasks.set_completion_renderer(|candidate| Message {
@@ -1317,7 +1373,7 @@ mod tests {
 
         // 再跑几轮：落 `Delivered` 后不得重发。
         for _ in 0..5 {
-            tasks.sweep();
+            tasks.sweep().await;
         }
         let mut delivered = 0;
         while let Some(boundary) = sink.take() {
@@ -1335,8 +1391,8 @@ mod tests {
     }
 
     /// 未绑落点时结果留表；绑定后补投只补一次。
-    #[test]
-    fn an_unbound_completion_waits_for_the_next_turn() {
+    #[tokio::test]
+    async fn an_unbound_completion_waits_for_the_next_turn() {
         let dir = test_dir("bg_unbound");
         let tasks = Arc::new(BackgroundTasks::new(dir.clone(), BgLimits::default()));
         tasks.set_completion_renderer(|candidate| Message {
@@ -1351,7 +1407,7 @@ mod tests {
             .unwrap();
         wait_done(&tasks, handle, "s");
         // 未绑定 ⇒ 清扫只把条目留在表里（`Pending`），不投。
-        tasks.sweep();
+        tasks.sweep().await;
         assert!(
             tasks.snapshot(handle, "s").is_some(),
             "未投出的完成项必须留在表里"
@@ -1359,9 +1415,9 @@ mod tests {
 
         let sink = Arc::new(QueueBoundarySource::new());
         let _binding = tasks.bind_deferred(Arc::clone(&sink));
-        tasks.sweep();
+        tasks.sweep().await;
         assert!(sink.take().is_some(), "绑定后的第一轮清扫应补投");
-        tasks.sweep();
+        tasks.sweep().await;
         assert!(sink.take().is_none(), "已投出的结果不得重复补投");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1399,8 +1455,8 @@ mod tests {
     }
 
     /// 判据是可重入性而非计时：`Mutex` 不可重入，持锁渲染时探针再取注册表锁会死锁（独立线程限时 join ⇒ 确定性超时）；「锁内不读输出文件」本模块黑盒验不到。
-    #[test]
-    fn the_renderer_runs_outside_the_registry_lock() {
+    #[tokio::test]
+    async fn the_renderer_runs_outside_the_registry_lock() {
         let dir = test_dir("bg_lock_render");
         let tasks = Arc::new(BackgroundTasks::new(dir.clone(), BgLimits::default()));
         *RENDERER_PROBE
@@ -1429,7 +1485,8 @@ mod tests {
         let sweep_tasks = Arc::clone(&tasks);
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            sweep_tasks.sweep();
+            // 同步入口：本用例要证的是「渲染不在锁内」，独立线程里不能 await。
+            sweep_tasks.sweep_blocking();
             let _ = sender.send(());
         });
         receiver
@@ -1480,8 +1537,8 @@ mod tests {
     }
 
     /// `InFlight` 超 2 tick 未落状态 ⇒ 回 `Pending` 重投（宁可重复，绝不丢失）。
-    #[test]
-    fn an_interrupted_delivery_is_repaired_by_the_next_ticks() {
+    #[tokio::test]
+    async fn an_interrupted_delivery_is_repaired_by_the_next_ticks() {
         let dir = test_dir("bg_inflight_repair");
         let tasks = BackgroundTasks::new(dir.clone(), BgLimits::default());
         let cwd = std::env::temp_dir();
@@ -1497,12 +1554,12 @@ mod tests {
         );
 
         // 未超时前不得抢回（否则同一 tick 内会重投多次）。
-        tasks.sweep();
+        tasks.sweep().await;
         assert!(tasks.take_completions("s").is_empty(), "未超时就不该重取");
 
         // 超过 2 tick ⇒ 回 `Pending`，可重投。
         std::thread::sleep(SWEEP_TICK * INFLIGHT_TICKS + Duration::from_millis(50));
-        tasks.sweep();
+        tasks.sweep().await;
         assert_eq!(
             tasks.take_completions("s").len(),
             1,
@@ -1513,8 +1570,8 @@ mod tests {
     }
 
     /// 在跑项（上限 4）与未投出完成项（上限 8）分开计数，互不挤占。
-    #[test]
-    fn running_and_pending_are_counted_separately() {
+    #[tokio::test]
+    async fn running_and_pending_are_counted_separately() {
         let dir = test_dir("bg_separate_quota");
         let tasks = BackgroundTasks::new(dir.clone(), BgLimits::default());
         let cwd = std::env::temp_dir();
@@ -1543,14 +1600,14 @@ mod tests {
             let snapshot = tasks.snapshot(handle, "s").unwrap();
             kill_group(snapshot.pid);
         }
-        tasks.sweep();
+        tasks.sweep().await;
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     /// 投递中的条目既不得被淘汰也不得被投出：abort 掉的条目不投。
-    #[test]
-    fn inflight_entries_are_neither_evicted_nor_killed_after_abort() {
+    #[tokio::test]
+    async fn inflight_entries_are_neither_evicted_nor_killed_after_abort() {
         let dir = test_dir("bg_inflight_evict");
         let tasks = BackgroundTasks::new(dir.clone(), limits(1));
         let cwd = std::env::temp_dir();
@@ -1571,7 +1628,7 @@ mod tests {
         // ── ② abort 杀掉的条目不投递 ──
         let doomed = tasks.start("s", "sleep 30", &cwd, None).unwrap();
         assert!(tasks.kill(doomed, "s"));
-        tasks.sweep();
+        tasks.sweep().await;
         assert!(
             !tasks
                 .take_completions("s")
@@ -1580,14 +1637,14 @@ mod tests {
             "被 harness 杀掉的命令不得投递"
         );
         // 清理：收掉可能还没退的进程。
-        tasks.sweep();
+        tasks.sweep().await;
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     /// `adopt` 的输出正文由调用方补录（`append_output` 负责创建文件），且必须在锁外写。
-    #[test]
-    fn an_adopted_child_accepts_appended_output() {
+    #[tokio::test]
+    async fn an_adopted_child_accepts_appended_output() {
         let dir = test_dir("bg_adopt_append");
         let tasks = BackgroundTasks::new(dir.clone(), BgLimits::default());
 
@@ -1611,14 +1668,14 @@ mod tests {
 
         // 清理：杀掉收养的进程组并收尸，不留孤儿。
         kill_group(snapshot.pid);
-        tasks.sweep();
+        tasks.sweep().await;
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     /// 过期的条目必须真的被杀掉 —— 「锁外杀」不是「不杀」。
-    #[test]
-    fn an_expired_entry_is_actually_killed_outside_the_lock() {
+    #[tokio::test]
+    async fn an_expired_entry_is_actually_killed_outside_the_lock() {
         let dir = test_dir("bg_timeout_kill");
         let tasks = BackgroundTasks::new(dir.clone(), BgLimits::default());
         let cwd = std::env::temp_dir();
@@ -1627,14 +1684,14 @@ mod tests {
         let handle = tasks
             .start("s", "sleep 30", &cwd, Some(Duration::ZERO))
             .unwrap();
-        tasks.sweep();
+        tasks.sweep().await;
         let snapshot = tasks.snapshot(handle, "s").unwrap();
         assert_eq!(snapshot.state, BgState::Killed, "到期条目应标 Killed");
 
         // `kill` 是异步的，且死后要先收尸（僵尸仍占 pid，`kill -0` 对它照样成功）。
         let mut gone = false;
         for _ in 0..200 {
-            tasks.sweep();
+            tasks.sweep().await;
             if process_is_gone(snapshot.pid) {
                 gone = true;
                 break;
@@ -1799,7 +1856,7 @@ mod tests {
         // 等它自己跑完，再由**清扫**推进到终态 —— 这就是生产侧的那条路径。
         let mut announced = false;
         for _ in 0..200 {
-            tasks.sweep();
+            tasks.sweep().await;
             if tokio::time::timeout(Duration::from_millis(20), tasks.notified())
                 .await
                 .is_ok()
@@ -1826,7 +1883,7 @@ mod tests {
         });
         let sink = Arc::new(QueueBoundarySource::new());
         let _binding = tasks.bind_deferred(Arc::clone(&sink));
-        tasks.sweep();
+        tasks.sweep().await;
         assert!(sink.take().is_some(), "绑定后应投出那条完成项");
         assert!(!tasks.has_pending("s"), "已投出的不得再算待投");
         assert!(
@@ -1838,8 +1895,44 @@ mod tests {
 
         // 清理：确认没有遗留进程（`running` 早已跑完）。
         tasks.kill_all("s");
-        tasks.sweep();
+        tasks.sweep().await;
         assert!(tasks.running_handles("s").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// **异步化可判定**：`sweep` 的杀进程必须在**别的线程**上跑（`spawn_blocking`），不能在调用线程同步 fork。
+    /// 单线程运行时下「调用线程就是 runtime 线程」 ⇒ 同步实现在这里会记录到自己这个 id，断言变红。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn sweep_kills_on_a_blocking_thread_not_the_caller() {
+        let dir = test_dir("bg_async_kill");
+        let tasks = BackgroundTasks::new(dir.clone(), BgLimits::default());
+        let cwd = std::env::temp_dir();
+
+        // 寿命 0 ⇒ 第一次清扫就到期，必然走到杀进程那条路径。
+        tasks
+            .start("s", "sleep 30", &cwd, Some(Duration::ZERO))
+            .unwrap();
+
+        crate::proc_group::KILL_THREADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        tasks.sweep().await;
+
+        let recorded = crate::proc_group::KILL_THREADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert!(!recorded.is_empty(), "前提：这一趟必须真的杀了进程组");
+        let me = std::thread::current().id();
+        assert!(
+            recorded.iter().all(|id| *id != me),
+            "杀进程组必须在阻塞线程池上跑，不得占住调用线程（实际线程：{recorded:?}）"
+        );
+
+        tasks.kill_all("s");
+        tasks.sweep().await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

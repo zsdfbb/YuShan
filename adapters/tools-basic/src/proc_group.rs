@@ -3,9 +3,19 @@
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 
+/// 测试可见：每次杀进程组的执行线程 —— 用来钉住「异步路径真的把 fork 挪出了调用线程」。
+#[cfg(test)]
+pub(crate) static KILL_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// 尽力终止整个进程组；**必须在 `wait()` 收尸之前调用**（leader 被收尸后 pid 可被复用，会误杀无关进程组）。
 #[cfg(unix)]
 pub(crate) fn kill_group(pid: u32) {
+    #[cfg(test)]
+    KILL_THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(std::thread::current().id());
     let _ = Command::new("sh")
         .arg("-c")
         .arg(format!("kill -9 -{pid}"))

@@ -15,7 +15,7 @@
 | `adapters/tools-basic/src/bash.rs` | `wait_interrupt` 只探 `is_aborted()`。`Interrupt` 只剩 `Abort` 一个变体；`WaitOutcome` 只剩 `Aborted` / `TimedOut` / `Failed` |
 | `apps/coding-agent/src/subagent.rs` | `SubagentTool::call` 直接 `runner.run(..).await`，无 `select!` |
 | `adapters/tools-basic/src/{grep,find}.rs` | `Bounded.stop` 的匹配无 `Steered` 臂 |
-| `crates/ys-protocol/src/boundary.rs` | `has_pending_steer` 保留，文档标注「当前无生产消费者」 |
+| `crates/ys-protocol/src/boundary.rs` | `has_pending_steer` **已删除**（无生产消费者）；探针不消费队列那一段随之消失 |
 
 ## 承重的不变量
 
@@ -35,8 +35,8 @@
 
 ### 3. 探针不消费队列
 
-`has_pending_steer()` 与 `take()` 互不影响，正文也不进日志（`boundary.rs` 的既有约定）。
-现在它没有生产消费者，但这条性质仍由 6 条单测钉住。
+`has_pending_steer()` 已删（无生产消费者）；「探针与 `take()` 互不影响」这条性质随它离场。
+`Debug` 仍只输出 `aborted` / `queued`，不泄露正文。
 
 ## TUI 侧
 
@@ -50,8 +50,9 @@
   现被接受为代价（ADR-0064 已标注取代）。
 - **插话的可见延迟从「一个轮询周期」变成「当前工具跑完」。** 若模型正在跑一个 10 分钟的
   `bash`，用户敲的话要 10 分钟后才进上下文。这是设计选择，不是缺陷。
-- **`has_pending_steer` 是死代码（无生产消费者）。** 保留它是为了不破坏 `BoundarySource`
-  的对外形状；若将来确认无用，可以删（属破坏性变更）。
+- **`has_pending_steer` 已删（无生产消费者）。** 删掉会破坏 `BoundarySource` 的对外形状，
+  但它是本仓公共 API，无消费方就是死代码；`take` / `is_aborted` 两个必需方法保留。
+  `QueueBoundarySource::len` / `is_empty` 仍在（测试与 `Debug` 用），已无探针语义。
 - `subagent_async` 本来就通过 `tokio::spawn` 后台跑，不受插话影响 —— 本次未改动它。
 
 ## 测试
@@ -65,6 +66,8 @@
 | `subagent::tests::subagent_tool_steer_mid_dispatch_does_not_abandon_it` | 派发跑满自身时长、结果是子 agent 的正常结果 |
 
 变异验证：把 `has_pending_steer()` 塞回 `exec.rs` 主循环 ⇒ 第一条变红。
+
+> 探针已删除（只影响「是否打断工具」这一探，不改变上述三条语义）。
 
 ## 与设计的偏差
 

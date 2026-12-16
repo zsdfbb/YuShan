@@ -836,7 +836,7 @@ mod tests {
         let mut text = String::new();
         for _ in 0..40 {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            tasks.sweep();
+            tasks.sweep().await;
             let handles = tasks.running_handles("tail-test");
             let done = handles.iter().all(|h| {
                 tasks
@@ -1501,7 +1501,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             producer.push(steer_for_task);
         });
-        assert!(!boundary.has_pending_steer(), "插话尚未到达");
+        assert!(boundary.is_empty(), "插话尚未到达");
 
         let tool = BashTool::new(dir.clone());
         // 先把输出吐出来，再挂到 `wait` 上 —— 插话到达时命令正卡在阶段 B。
@@ -1544,7 +1544,6 @@ mod tests {
 
         // ④ 插话**未被消费**：仍排着，等轮边界
         assert_eq!(boundary.len(), 1, "工具不得消费用户的插话");
-        assert!(boundary.has_pending_steer());
         assert_eq!(boundary.take(), Some(steer), "插话原样留在队列里");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;

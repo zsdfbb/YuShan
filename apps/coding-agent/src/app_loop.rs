@@ -59,7 +59,7 @@ fn ensure_background_sweeper(tasks: Arc<BackgroundTasks>) {
             let Some(tasks) = task_weak.upgrade() else {
                 return; // 注册表没了 ⇒ 收摊
             };
-            tasks.sweep();
+            tasks.sweep().await;
         }
     });
     guard.push((weak, handle));
@@ -5970,7 +5970,7 @@ mod tests {
                 self.tasks.kill_all(session);
             }
             for _ in 0..100 {
-                self.tasks.sweep();
+                self.tasks.sweep_blocking();
                 if self.pids.iter().all(|pid| !process_alive(*pid)) {
                     return;
                 }
@@ -5992,7 +5992,7 @@ mod tests {
     /// 被 SIGKILL 的进程要先被**收尸**才从进程表消失（僵尸仍占着 pid，`kill -0` 对它照样成功）⇒ 每轮先让注册表收尸再探活。
     async fn wait_process_gone(tasks: &BackgroundTasks, pid: u32) {
         for _ in 0..500 {
-            tasks.sweep();
+            tasks.sweep().await;
             if !process_alive(pid) {
                 return;
             }

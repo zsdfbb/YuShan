@@ -6,7 +6,16 @@ use crate::skills::Catalogue;
 
 /// 用工具片段与动态 guideline 构建 system prompt，段序固定为：cwd 段（最前）→ 角色段 → Available tools → Guidelines → `<project_context>` → skill 目录段（最末）。清单**逐字按 `tools` 顺序**渲染（不排序、不查名录）⇒ 提示词与注册表不可能漂移；skill 段纯追加且在最末 ⇒ **空 `catalogue` 的输出是任何非空输出的逐字节前缀**（严格前缀不变量）；有 `read` 且目录非空才追加；命中自定义 prompt 时整体短路、**不追加** skill 段。
 pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue) -> String {
-    build_system_prompt_for_channel(cwd, tools, catalogue, None)
+    build_system_prompt_with_tail(cwd, tools, catalogue, None, None)
+}
+
+/// 系统提示的**尾插段**输入：`name` 为空表示当前不是自定义角色（`<role>` 不渲染），`agents` 为 `Some` 且非空时照常渲染 `<available_agents>`。
+pub struct RoleTail<'a> {
+    pub name: &'a str,
+    pub source: &'a Path,
+    pub tools: &'a [String],
+    pub body: &'a str,
+    pub agents: Option<&'a [(String, String)]>,
 }
 
 /// 信道段文案：只说读代码读不出来的外部约束（字数上限 + 不支持渲染）。
@@ -23,23 +32,102 @@ pub fn channel_section(channel: &str) -> Option<String> {
 }
 
 /// 主 agent 用：命中已知信道时在**末尾**追加一段；子 agent 必须传 `None`（它们在跑本地工具，不在那个信道上说话）。
+#[allow(dead_code)]
 pub fn build_system_prompt_for_channel(
     cwd: &Path,
     tools: &[ToolSpec],
     catalogue: &Catalogue,
     channel: Option<&str>,
 ) -> String {
-    let base = build_base_prompt(cwd, tools, catalogue);
+    build_system_prompt_with_tail(cwd, tools, catalogue, None, channel)
+}
+
+/// [`build_system_prompt`] 的尾插版本：段序 `cwd → head → <project_context> → <role> → <available_agents> → <available_skills>`，`tail = None` 时输出逐字节等于 [`build_system_prompt`]。
+pub fn build_system_prompt_with_tail(
+    cwd: &Path,
+    tools: &[ToolSpec],
+    catalogue: &Catalogue,
+    tail: Option<&RoleTail<'_>>,
+    channel: Option<&str>,
+) -> String {
+    let (base, skills) = build_base_blocks(cwd, tools, catalogue);
+    let mut segments: Vec<String> = vec![base];
+    if let Some(tail) = tail {
+        // 尾段拼在 `build_base_blocks` 的短路之外：`SYSTEM.md` 命中时仍照常追加（D12）。
+        if !tail.name.is_empty() {
+            segments.push(role_section(tail));
+        }
+        let has_subagent = tools.iter().any(|t| t.name == "subagent_async");
+        if has_subagent
+            && let Some(agents) = tail.agents
+            && !agents.is_empty()
+        {
+            segments.push(agents_section(agents));
+        }
+    }
+    if let Some(skills) = skills {
+        segments.push(skills);
+    }
+    let base = segments.join("\n\n");
     match channel.and_then(channel_section) {
         Some(section) => format!("{base}\n\n{section}"),
         None => base,
     }
 }
 
-fn build_base_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue) -> String {
+/// `<role>` 段：角色正文**尾插**在通用正文之后，段内显式声明优先级。
+fn role_section(tail: &RoleTail<'_>) -> String {
+    format!(
+        "<role name=\"{}\" source=\"{}\">\n\
+         This session runs as the `{}` agent. The instructions below take precedence over the\n\
+         generic guidance above; where they conflict, follow this block.\n\
+         Tools available to this role: {}. Calls outside this set are rejected\n\
+         by the runtime, not by you — do not attempt them.\n\
+         \n\
+         {}\n\
+         </role>",
+        escape_attr(tail.name),
+        escape_attr(&tail.source.display().to_string()),
+        tail.name,
+        tail.tools.join(", "),
+        tail.body.trim()
+    )
+}
+
+/// 属性值 / 清单项的 XML 转义：角色名来自目录名、路径来自磁盘，裸 `"` 会破坏 `<role>` 属性结构。
+fn escape_attr(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// `<available_agents>` 段：可派发角色清单（每项 `- <name>: <description>`）。
+fn agents_section(agents: &[(String, String)]) -> String {
+    let lines: Vec<String> = agents
+        .iter()
+        .map(|(name, description)| format!("- {}: {}", escape_attr(name), escape_attr(description)))
+        .collect();
+    format!(
+        "<available_agents>\n\
+         The following agents are defined and can be dispatched via the `agent` field of the\n\
+         `subagent_async` tool. Each entry is `- <name>: <description>`.\n\
+         {}\n\
+         </available_agents>",
+        lines.join("\n")
+    )
+}
+
+/// 通用正文与 skill 段**分开返回**：尾插段必须落在两者之间，`SYSTEM.md` 短路只短路前者。
+fn build_base_blocks(
+    cwd: &Path,
+    tools: &[ToolSpec],
+    catalogue: &Catalogue,
+) -> (String, Option<String>) {
     // 1. 检查是否有自定义 prompt 文件
     if let Some(custom) = find_custom_prompt(cwd) {
-        return custom;
+        return (custom, None);
     }
 
     // 2. 构建默认 prompt —— 清单顺序 == `tools` 顺序。
@@ -72,8 +160,6 @@ fn build_base_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue) -> S
         head.push_str("</project_context>");
     }
 
-    let cwd_block = cwd_section(cwd);
-
     // 4. skill 目录段 —— 门控：有 `read`（skill 正文靠它加载）且目录非空；否则**一字不加**。
     let skills_block = if tools.iter().any(|t| t.name == "read") && !catalogue.lines.is_empty() {
         // 能力边界声明**按工具表派生**：父表有派发工具 ⇒ 不说「no subagents」，子表没有 ⇒ 逐字保留（对子 agent 是真话）。
@@ -85,12 +171,8 @@ fn build_base_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue) -> S
         None
     };
 
-    // 5. 拼装（段间一律 `\n\n`）：**cwd 段在最前**，skill 段在最末。cwd 段的位置与措辞都是实测定的：必须把「相对路径的解析根」与「每次调用是新 shell」说全**并置顶**，两个因子单独都不成立（说全但不置顶仍 39%）。
-    let mut segments: Vec<String> = vec![cwd_block, head];
-    if let Some(s) = skills_block {
-        segments.push(s);
-    }
-    segments.join("\n\n")
+    // 5. head 已含 `<project_context>`：cwd 段置顶，skill 段由调用方放到最末。
+    (format!("{}\n\n{head}", cwd_section(cwd)), skills_block)
 }
 
 /// 探索子 agent 的输出契约：读者是父模型，要的是可核对结论；**必须有界**（要「列出搜过哪里」会鼓励穷举，交卷成本必须低于继续探索）。
@@ -1574,5 +1656,214 @@ mod tests {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
         hash
+    }
+    /// `tail = None` ⇒ 与 [`build_system_prompt`] 逐字节相同（零漂移）。
+    #[test]
+    fn prompt_with_tail_none_is_byte_equal_to_today() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let dir = unique_dir("tail_none");
+
+        let specs = vec![spec("read"), spec("bash")];
+        let today = build_system_prompt(&dir, &specs, &no_skills());
+        let with_tail = build_system_prompt_with_tail(&dir, &specs, &no_skills(), None, None);
+        assert_eq!(today, with_tail, "tail = None 必须逐字节不变");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `tail = Some` ⇒ 只在末尾追加 `<role>`，前置正文逐字节不变（尾插）。
+    #[test]
+    fn role_tail_is_appended_after_the_common_prefix() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let dir = unique_dir("tail_some");
+
+        let specs = vec![spec("read"), spec("bash")];
+        let base = build_system_prompt(&dir, &specs, &no_skills());
+        let tools = vec!["read".to_string(), "bash".to_string()];
+        let tail = RoleTail {
+            name: "reviewer",
+            source: Path::new("/abs/path/AGENT.md"),
+            tools: &tools,
+            body: "You are a senior code reviewer.",
+            agents: None,
+        };
+        let with_role =
+            build_system_prompt_with_tail(&dir, &specs, &no_skills(), Some(&tail), None);
+
+        assert!(
+            with_role.starts_with(&base),
+            "角色段必须是纯尾插：前缀一字不动"
+        );
+        let suffix = &with_role[base.len()..];
+        assert!(
+            suffix.starts_with("\n\n<role name=\"reviewer\" source=\"/abs/path/AGENT.md\">"),
+            "段形不对：{suffix}"
+        );
+        assert!(suffix.contains(
+            "This session runs as the `reviewer` agent. The instructions below take precedence over the"
+        ));
+        assert!(suffix.contains(
+            "Tools available to this role: read, bash. Calls outside this set are rejected"
+        ));
+        assert!(suffix.contains("You are a senior code reviewer."));
+        assert!(suffix.ends_with("</role>"), "段末须闭合：{suffix}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `<available_agents>` 仅在面含 `subagent_async` **且** `agents` 非空时渲染（含「有角色但当前是 general」那半边）。
+    #[test]
+    fn available_agents_is_gated_on_subagent_tool_and_non_empty_agents() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let dir = unique_dir("agents_gate");
+        let agents = vec![("reviewer".to_string(), "Code review specialist".to_string())];
+
+        // ① 无 subagent_async（子面）⇒ 永不渲染。
+        let child_specs = vec![spec("read"), spec("bash")];
+        let tail_child = RoleTail {
+            name: "",
+            source: Path::new("/a/AGENT.md"),
+            tools: &[],
+            body: "",
+            agents: Some(&agents),
+        };
+        let child_prompt = build_system_prompt_with_tail(
+            &dir,
+            &child_specs,
+            &no_skills(),
+            Some(&tail_child),
+            None,
+        );
+        assert!(
+            !child_prompt.contains("<available_agents>"),
+            "子面不得出现 <available_agents>；prompt = {child_prompt}"
+        );
+
+        // ② 有 subagent_async 但 agents 为空 ⇒ 不渲染。
+        let parent_specs = vec![spec("read"), spec("subagent_async")];
+        let tail_empty = RoleTail {
+            name: "",
+            source: Path::new("/a/AGENT.md"),
+            tools: &[],
+            body: "",
+            agents: Some(&[]),
+        };
+        let empty_prompt = build_system_prompt_with_tail(
+            &dir,
+            &parent_specs,
+            &no_skills(),
+            Some(&tail_empty),
+            None,
+        );
+        assert!(
+            !empty_prompt.contains("<available_agents>"),
+            "空角色表不得渲染；prompt = {empty_prompt}"
+        );
+
+        // ③ 当前是 general（name 空）但有角色 ⇒ 仍渲染清单，且不含 <role>。
+        let general_prompt = build_system_prompt_with_tail(
+            &dir,
+            &parent_specs,
+            &no_skills(),
+            Some(&tail_child),
+            None,
+        );
+        assert!(
+            !general_prompt.contains("<role "),
+            "general 不渲染 <role>；prompt = {general_prompt}"
+        );
+        assert!(
+            general_prompt.contains("<available_agents>")
+                && general_prompt.contains("- reviewer: Code review specialist"),
+            "有角色但当前 general 时须渲染清单；prompt = {general_prompt}"
+        );
+        assert!(general_prompt.ends_with("</available_agents>"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `<available_agents>` 在 `<role>` 之后、`<available_skills>` 之前。
+    #[test]
+    fn tail_segment_order_is_role_then_agents_then_skills() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let dir = unique_dir("tail_order");
+
+        let specs = vec![spec("read"), spec("subagent_async")];
+        let tools = vec!["read".to_string(), "subagent_async".to_string()];
+        let agents = vec![("reviewer".to_string(), "Review code".to_string())];
+        let tail = RoleTail {
+            name: "reviewer",
+            source: Path::new("/a/AGENT.md"),
+            tools: &tools,
+            body: "ROLE-BODY",
+            agents: Some(&agents),
+        };
+        let prompt = build_system_prompt_with_tail(
+            &dir,
+            &specs,
+            &one_skill("git-status", "状态"),
+            Some(&tail),
+            None,
+        );
+
+        let role_at = prompt.find("<role ").expect("应有 <role>");
+        let agents_at = prompt
+            .find("<available_agents>")
+            .expect("应有 <available_agents>");
+        let skills_at = prompt
+            .find("<available_skills>")
+            .expect("应有 <available_skills>");
+        assert!(
+            role_at < agents_at && agents_at < skills_at,
+            "段序须为 <role> → <available_agents> → <available_skills>"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D12：命中 `SYSTEM.md` 短路时 `<role>` / `<available_agents>` 仍追加在自定义正文之后。
+    #[test]
+    fn custom_system_prompt_short_circuit_keeps_role_and_agents_tail() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let dir = unique_dir("tail_custom");
+        let system_dir = dir.join(".yushan");
+        std::fs::create_dir_all(&system_dir).unwrap();
+        std::fs::write(system_dir.join("SYSTEM.md"), "Custom system prompt").unwrap();
+
+        let specs = vec![spec("read"), spec("subagent_async")];
+        let tools = vec!["read".to_string()];
+        let agents = vec![("scout".to_string(), "Recon".to_string())];
+        let tail = RoleTail {
+            name: "reviewer",
+            source: Path::new("/a/AGENT.md"),
+            tools: &tools,
+            body: "ROLE-BODY",
+            agents: Some(&agents),
+        };
+        let prompt = build_system_prompt_with_tail(&dir, &specs, &no_skills(), Some(&tail), None);
+
+        assert!(
+            prompt.starts_with("Custom system prompt"),
+            "自定义正文仍在最前：{prompt}"
+        );
+        let role_at = prompt
+            .find("<role ")
+            .expect("SYSTEM.md 短路时仍须有 <role>");
+        let body_at = prompt.find("ROLE-BODY").expect("角色正文仍在");
+        let agents_at = prompt
+            .find("<available_agents>")
+            .expect("SYSTEM.md 短路时仍须有 <available_agents>");
+        assert!(
+            role_at > "Custom system prompt".len(),
+            "尾段须在自定义正文之后"
+        );
+        assert!(body_at > role_at && agents_at > body_at);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -199,6 +199,7 @@ U1 独立可并行于任何候选（`crates/` 侧自成闭环），但 U2–U5 �
 
 ### U4 — `SetAgent` 主切换 + 恢复判据 + 角色投影 [deep]
 
+- **ET0**：`SetAgent { name: Some("general") }` 必须归一为**回 general**（与 `None` 同义）—— `roles::find("general")` 是 `Err`（接口冻结 4），不归一就会走进「未知角色 general」。
 - **不变量**：`SetAgent` 回合边界生效且**未知名四处全不变**；历史一字不动；同工作区、不同角色的 `--resume` 也重建；已删角色 ⇒ 提示 + 回退 general，meta 保留原值。
 - **涉及文件**：
   - `apps/coding-agent/src/app_loop.rs`：`match req` 加 `Request::SetAgent { name }` 臂 + `apply_agent_switch`（与 `apply_resumed_workspace` 同形同邻）；`apply_resumed_workspace` 判据扩成「工作区变 **或** 角色变」（不是单一 `same_dir` 早退）；已删角色回退 general + meta 保留原值；`finalize_turn_meta` 调用点加 `Some(role_opt)`（按接口冻结签名写，U5 落定义）；`build_view_with_loop` 传角色投影；`/new` / `/clear` 不动角色（断言锚）。
@@ -226,6 +227,12 @@ U1 独立可并行于任何候选（`crates/` 侧自成闭环），但 U2–U5 �
   - `--agent` 值写进 meta ⇒ M14 断言红。
   - `/model` 不写 `user_model` ⇒ M13 断言红。
   - `/new` 分支强制回 general ⇒ M15 断言红。
+
+## 遗留（U2 review 的 P1，不阻断）
+
+- [x] `roles.rs` 补「目录名含空白/控制字符 ⇒ 诊断 + 跳过」与 `find` 边界（空白裁剪）直接用例
+- [x] `build_tools_filtered_none_is_byte_equal_to_build_tools`：断言 hint 两侧相等**且至少一侧非 None**（或加空 PATH 变体），否则宿主有 rg/fd 时断言退化恒真
+- [ ] U4 调用点确认：`find` 对 `general`/空串的 `Err` 正文不原样展示给用户（归一为回 general 分支，不输出「不是自定义角色」）
 
 ## 验证清单
 

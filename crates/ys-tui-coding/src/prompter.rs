@@ -132,6 +132,27 @@ pub fn resolve_prompt(
             };
             Ok(PromptOutcome::Prefill(format!("/{} ", skill.command)))
         }
+        // 选 agent → `SetAgent { name: Some(…  }`（**立即切**，不是回填）：候选来自 `view.agent.order`（排除 `general`），选中串即名字故无需反解表格。
+        PromptKind::PickAgent => {
+            let options: Vec<String> = view
+                .agent
+                .order
+                .iter()
+                .filter(|n| n.as_str() != "general")
+                .cloned()
+                .collect();
+            if options.is_empty() {
+                return Err(PromptError::Cancelled);
+            }
+            let picked = prompter.select("Select agent", options.clone(), PROMPT_PAGE_SIZE)?;
+            // 反解不出 ⇒ 视图在问答期间变了这类不可能情形：当作取消，什么都不改。
+            if !options.contains(&picked) {
+                return Err(PromptError::Cancelled);
+            }
+            Ok(PromptOutcome::Request(Request::SetAgent {
+                name: Some(picked),
+            }))
+        }
         // 会话候选来自 `App.pending_sessions`，由 [`resolve_session_pick`] 处理。
         PromptKind::PickSession => Err(PromptError::Other(
             "PickSession 须经 resolve_session_pick 处理".into(),
@@ -798,6 +819,70 @@ mod tests {
         assert_eq!(
             relative_time(UNIX_EPOCH + Duration::from_secs(100), UNIX_EPOCH),
             "刚刚"
+        );
+    }
+
+    /// `PickAgent` **回 `PromptOutcome::Request`**（不是 `Prefill`）：选中即切，不要求再敲回车。
+    #[test]
+    fn test_pick_agent_returns_set_agent_request() {
+        let view = CodingView {
+            agent: crate::view::AgentView {
+                current: None,
+                order: vec!["general".into(), "reviewer".into(), "scout".into()],
+            },
+            ..CodingView::for_test()
+        };
+        let p = FakePrompter::ok(["scout"]);
+
+        let outcome = resolve_prompt(PromptKind::PickAgent, &p, &view).expect("应产出 Request");
+        assert_eq!(
+            outcome,
+            PromptOutcome::Request(Request::SetAgent {
+                name: Some("scout".into())
+            }),
+            "选中即切：必须是 Request，不得是 Prefill"
+        );
+        assert_eq!(
+            p.calls(),
+            vec!["select:Select agent[reviewer,scout]".to_string()],
+            "候选排除 general"
+        );
+    }
+
+    /// 无自定义角色（`order` 空或只有 `general`）⇒ `Cancelled`，**不向 `Prompter` 发问**。
+    #[test]
+    fn test_pick_agent_without_custom_roles_cancels() {
+        for order in [vec![], vec!["general".to_string()]] {
+            let view = CodingView {
+                agent: crate::view::AgentView {
+                    current: None,
+                    order,
+                },
+                ..CodingView::for_test()
+            };
+            let p = FakePrompter::ok(["scout"]);
+            assert_eq!(
+                resolve_prompt(PromptKind::PickAgent, &p, &view),
+                Err(PromptError::Cancelled)
+            );
+            assert!(p.calls().is_empty(), "无候选不得开浮层：{:?}", p.calls());
+        }
+    }
+
+    /// 选中的串不在候选集里（视图在问答期间变了）⇒ 当作取消，什么都不改。
+    #[test]
+    fn test_pick_agent_unknown_pick_cancels() {
+        let view = CodingView {
+            agent: crate::view::AgentView {
+                current: None,
+                order: vec!["general".into(), "reviewer".into()],
+            },
+            ..CodingView::for_test()
+        };
+        let p = FakePrompter::ok(["nope"]);
+        assert_eq!(
+            resolve_prompt(PromptKind::PickAgent, &p, &view),
+            Err(PromptError::Cancelled)
         );
     }
 

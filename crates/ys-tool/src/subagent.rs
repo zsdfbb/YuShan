@@ -4,13 +4,22 @@ use ys_core::{StopReason, Usage};
 use ys_protocol::BoundarySource;
 
 /// 子 agent 的用途：决定子 agent 的系统提示与工具集，不影响父回合。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SubagentMode {
     /// 通用派发：能读写，拿回摘要（默认）。
     #[default]
     General,
     /// 只读探索：调查并回报带 `文件:行号` 的结论，不给写工具。
     Explore,
+    /// 自定义角色：按工作区里该名字的定义装配提示与工具表（名字由 app 侧解析，本 crate 不认）。
+    Custom(String),
+}
+
+impl SubagentMode {
+    /// 构造自定义角色模式（`name` 是角色目录名）。
+    pub fn custom(name: &str) -> Self {
+        Self::Custom(name.to_string())
+    }
 }
 
 /// 一次派发的结果；**摘要已由实现方按预算硬截断** —— 截断责任在代码，不在提示词。
@@ -88,5 +97,22 @@ mod tests {
     #[test]
     fn default_live_is_empty() {
         assert!(NoDispatch.live().is_empty());
+    }
+
+    /// `Custom` 的名字必须能往返比较；`Default` 仍是 `General`。
+    #[test]
+    fn custom_mode_roundtrips_and_default_is_general() {
+        assert_eq!(SubagentMode::default(), SubagentMode::General);
+        assert_eq!(
+            SubagentMode::custom("reviewer"),
+            SubagentMode::Custom("reviewer".into())
+        );
+        assert_ne!(
+            SubagentMode::custom("reviewer"),
+            SubagentMode::custom("scout")
+        );
+        assert_ne!(SubagentMode::custom("general"), SubagentMode::General);
+        let mode = SubagentMode::custom("reviewer");
+        assert_eq!(mode.clone(), mode, "Clone 必须等值（已去 Copy）");
     }
 }

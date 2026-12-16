@@ -55,6 +55,9 @@ pub struct SessionMeta {
     /// 会话所属信道（`weixin` 等）；决定是否往系统提示追加该信道的输出约束。无此键的旧会话 ⇒ `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    /// 会话当前的主 agent 名（`None` = general）；无此键的旧会话 ⇒ `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 impl SessionMeta {
@@ -188,6 +191,31 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<SessionMeta>(null).unwrap().effort,
             None
+        );
+    }
+
+    /// `agent` 可缺省且 `None` 不落盘：无该键的旧 JSONL 照常反序列化，旧形状不因本字段变宽。
+    #[test]
+    fn agent_is_optional_and_backward_compatible() {
+        let old = r#"{"type":"meta","v":1,"title":"t","provider":"p","model":"m",
+            "thinking_visible":false,"input_tokens":3,"output_tokens":4,"turns":1,"created_at":42}"#;
+        let meta: SessionMeta = serde_json::from_str(old).expect("旧首行应仍可反序列化");
+        assert_eq!(meta.agent, None, "无 agent 键 ⇒ None");
+        assert_eq!(meta.title.as_deref(), Some("t"), "其余字段不受影响");
+
+        let json = serde_json::to_string(&SessionMeta::new(7)).unwrap();
+        assert!(!json.contains("agent"), "None 不应落盘：{json}");
+
+        let mut m = SessionMeta::new(7);
+        m.agent = Some("reviewer".into());
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""agent":"reviewer""#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<SessionMeta>(&json)
+                .unwrap()
+                .agent
+                .as_deref(),
+            Some("reviewer")
         );
     }
 }

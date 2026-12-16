@@ -471,8 +471,22 @@ pub fn handle_key(
             app.selection.clear();
             scroll(app, width, height, -page_rows(app, width, height))
         }
-        // Tab：输入以 `/` 开头时按前缀开补全浮层（候选含 skill；无命中或不以 `/` 开头 = no-op）。
+        // Tab：空输入且不在回合中 ⇒ 轮转角色；否则输入以 `/` 开头时开补全浮层（无命中或非 `/` 开头 = no-op）。
         KeyCode::Tab => {
+            if app.input.text.is_empty() {
+                if app.is_turning {
+                    app.transcript
+                        .push(crate::transcript::TranscriptLine::System(
+                            "已请求切换，将在本回合结束后生效…".into(),
+                        ));
+                    app.follow = true;
+                    return;
+                }
+                if let Some(next) = app.view.agent.next_in_rotation().map(str::to_owned) {
+                    send_request(app, requests, Request::SetAgent { name: Some(next) });
+                }
+                return;
+            }
             if let Some(state) = completion::open_with_skills(&app.input.text, &app.view.skills) {
                 app.completion = Some(state);
             }
@@ -3139,6 +3153,80 @@ mod tests {
         assert_eq!(state.items.len(), 1, "{:?}", state.items);
         assert_eq!(state.items[0].replacement, "/commit ");
         assert!(ch.next_request().is_none(), "开浮层不发请求");
+    }
+
+    // ---- 空输入 Tab 轮转角色 ----
+
+    fn app_with_agents(current: Option<&str>, order: &[&str]) -> App {
+        let mut a = app();
+        a.view.agent = crate::view::AgentView {
+            current: current.map(str::to_string),
+            order: order.iter().map(|s| s.to_string()).collect(),
+        };
+        a
+    }
+
+    /// 空输入 + 非回合中按 Tab ⇒ 轮转到下一个自定义角色（发 `SetAgent`）。
+    #[test]
+    fn test_tab_empty_input_rotates_agent() {
+        let ch = channels();
+        let mut a = app_with_agents(None, &["general", "a", "b"]);
+        key(&mut a, &ch, KeyCode::Tab);
+        assert_eq!(
+            ch.next_request(),
+            Some(Request::SetAgent {
+                name: Some("a".into())
+            }),
+            "general → a"
+        );
+        assert!(a.completion.is_none(), "空输入不升补全浮层");
+
+        let ch = channels();
+        let mut a = app_with_agents(Some("a"), &["general", "a", "b"]);
+        key(&mut a, &ch, KeyCode::Tab);
+        assert_eq!(
+            ch.next_request(),
+            Some(Request::SetAgent {
+                name: Some("b".into())
+            }),
+            "a → b"
+        );
+    }
+
+    /// 只有一个角色（无自定义）⇒ 空输入 Tab **不发请求**、不写 transcript。
+    #[test]
+    fn test_tab_empty_input_without_custom_role_sends_nothing() {
+        for order in [vec![], vec!["general"]] {
+            let ch = channels();
+            let mut a = app_with_agents(None, &order);
+            key(&mut a, &ch, KeyCode::Tab);
+            assert!(ch.next_request().is_none(), "无自定义角色不轮转");
+            assert!(
+                a.transcript.is_empty(),
+                "不得多出提示行：{:?}",
+                a.transcript
+            );
+        }
+    }
+
+    /// 回合中按空输入 Tab ⇒ **不轮转、不发请求**，只写一行「已请求切换…」系统行。
+    #[test]
+    fn test_tab_empty_input_while_turning_queues_without_rotating() {
+        let ch = channels();
+        let mut a = app_with_agents(Some("a"), &["general", "a", "b"]);
+        a.is_turning = true;
+        key(&mut a, &ch, KeyCode::Tab);
+        assert!(ch.next_request().is_none(), "回合中不轮转、不发请求");
+        assert_eq!(
+            a.view.agent.current.as_deref(),
+            Some("a"),
+            "视图不得被轮转（双真值）"
+        );
+        assert!(
+            matches!(a.transcript.last(), Some(TranscriptLine::System(s)) if s.contains("已请求切换")),
+            "{:?}",
+            a.transcript
+        );
     }
 
     // ---- 输入框选区与按视觉行移动（Ctrl+A 全选 → 退格清空；Shift+方向 扩选） ----

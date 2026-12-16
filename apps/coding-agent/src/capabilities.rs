@@ -101,7 +101,8 @@ pub fn login(
 
     config.api_base = Some(api_base);
     config.api_key = Some(api_key.to_string());
-    config.model = model_name.clone();
+    // `/login` 同样是一次用户显式选择 ⇒ 写 `user_model`（D13），`Config.model` 只保留启动期默认。
+    config.user_model = Some(model_name.clone());
     config.provider = Some(provider_name.to_string());
 
     // 经 factory 重建 model 交给接线器（ADR-0010：配置归接线器）。
@@ -146,6 +147,8 @@ pub fn logout(config: &mut Config, wiring: &mut Wiring, state: &StateStore) -> V
     config.api_base = None;
     config.api_key = None;
     config.provider = None;
+    // `/logout` 清用户显式 model（D13：否则旧模型会接着压过之后选的角色/默认）。
+    config.user_model = None;
     // 配置归接线器，不伸手进 agent（ADR-0010）。
     wiring.set_model(None);
 
@@ -193,7 +196,8 @@ pub fn set_model(
         out.push(format!("Provider switched: {from} → {owner}"));
     }
 
-    config.model = model.clone();
+    // `/model` 是用户显式选择 ⇒ 写 `user_model`（D13）；`effective_model()` 由它压过角色 model 与配置默认。
+    config.user_model = Some(model.clone());
 
     // 读现有 state 再改自己的字段 —— 直接构字面量会**清掉 `theme`**。
     let mut st = state.load();
@@ -287,7 +291,7 @@ pub fn set_effort(
         let provider = config.provider.as_deref().unwrap_or("custom");
         lines.push(format!(
             "warning: provider {provider} / model {} 不接受思考参数；请求中不会发送思考字段",
-            config.model
+            config.effective_model()
         ));
     }
     // 与 `/model` 同规：无凭证时**清空**接线器的 model，绝不留下与 config 不一致的旧实例。
@@ -532,6 +536,8 @@ pub struct ResumedSession {
     pub workspace: Option<PathBuf>,
     /// 目标会话的完整历史（`app_loop` 随 `SessionResumed` 交给 UI 回放）。
     pub history: Vec<Message>,
+    /// 目标会话 meta 记录的角色名（`None` = general）；`app_loop` 据此判恢复判据。
+    pub agent: Option<String>,
 }
 
 /// `/resume` 的运行期恢复：**所有可失败步前置到替换会话之前** —— `wiring.resume_into` 之后只有不可失败的提交步，任一步失败都只回一条文案、**不改动**会话/模型/thinking/统计。
@@ -581,7 +587,8 @@ pub async fn resume_session(
     cfg.provider = choice.provider;
     cfg.api_base = Some(choice.api_base);
     cfg.api_key = Some(choice.api_key);
-    cfg.model = choice.model;
+    // 目标会话 meta 记录的 model 是用户当时的显式选择 ⇒ 恢复进 `user_model`（D13）；未记录 ⇒ 清掉旧会话的用户选择。
+    cfg.user_model = meta.as_ref().and_then(|m| m.model.clone());
     cfg.effort = effort;
     wiring.set_model(Some(built));
 
@@ -601,6 +608,7 @@ pub async fn resume_session(
             thinking_visible,
             workspace,
             history,
+            agent: meta.as_ref().and_then(|m| m.agent.clone()),
         }),
     )
 }
@@ -614,7 +622,8 @@ fn build_candidate_model(
     let prev_provider = cfg.provider.take();
     let prev_api_base = cfg.api_base.take();
     let prev_api_key = cfg.api_key.take();
-    let prev_model = std::mem::replace(&mut cfg.model, choice.model.clone());
+    // 候选模型名经 `user_model` 生效（`effective_model()` 首读它），故不碰 `cfg.model`。
+    let prev_model = cfg.user_model.replace(choice.model.clone());
     let prev_effort = std::mem::replace(&mut cfg.effort, effort);
     cfg.provider = choice.provider.clone();
     cfg.api_base = Some(choice.api_base.clone());
@@ -623,7 +632,7 @@ fn build_candidate_model(
     cfg.provider = prev_provider;
     cfg.api_base = prev_api_base;
     cfg.api_key = prev_api_key;
-    cfg.model = prev_model;
+    cfg.user_model = prev_model;
     cfg.effort = prev_effort;
     built
 }
@@ -840,7 +849,11 @@ mod tests {
         assert_eq!(config.provider.as_deref(), Some("deepseek"));
         assert_eq!(config.api_base.as_deref(), Some("https://api.deepseek.com"));
         assert_eq!(config.api_key.as_deref(), Some("sk-test"));
-        assert_eq!(config.model, "deepseek-flash", "起始模型 = 目录第一条");
+        assert_eq!(
+            config.user_model.as_deref(),
+            Some("deepseek-flash"),
+            "起始模型 = 目录第一条（D13：写 user_model）"
+        );
         assert_eq!(wiring.model_id(), Some("dummy"), "应经 factory 构建 model");
         assert!(
             out.iter().any(|l| l.contains("Logged in to deepseek")),
@@ -885,7 +898,11 @@ mod tests {
             Some("minimax"),
             "未取到目录 ⇒ 不切端点：{out:?}"
         );
-        assert_eq!(config.model, "MiniMax-M3", "未取到目录 ⇒ 不改模型");
+        assert_eq!(
+            config.effective_model(),
+            "MiniMax-M3",
+            "未取到目录 ⇒ 不改模型"
+        );
         assert!(
             out.iter()
                 .any(|l| l.contains("Could not read the model list")),
@@ -1068,7 +1085,7 @@ mod tests {
 
         let out = set_model(&mut config, &mut wiring, &state, "deepseek-reasoner", None);
 
-        assert_eq!(config.model, "deepseek-reasoner");
+        assert_eq!(config.effective_model(), "deepseek-reasoner");
         assert_eq!(wiring.model_id(), Some("dummy"), "应重建并交给接线器");
         assert_eq!(
             state.load().last_active_model.as_deref(),
@@ -1094,7 +1111,7 @@ mod tests {
 
         let out = set_model(&mut config, &mut wiring, &state, "gpt-4o", None);
 
-        assert_eq!(config.model, "gpt-4o");
+        assert_eq!(config.effective_model(), "gpt-4o");
         assert!(
             wiring.model_id().is_none(),
             "构建失败 → 接线器不得留着旧模型"
@@ -1823,7 +1840,7 @@ mod tests {
             "端点必须跟着切，否则模型名会发到别家 base"
         );
         assert_eq!(config.api_key.as_deref(), Some("sk-mm"));
-        assert_eq!(config.model, "MiniMax-M3");
+        assert_eq!(config.effective_model(), "MiniMax-M3");
         assert!(
             out.iter()
                 .any(|l| l.contains("Provider switched: deepseek → minimax")),
@@ -1915,7 +1932,7 @@ mod tests {
             "端点必须跟显式归属走，而不是反查挑中的那家"
         );
         assert_eq!(config.api_key.as_deref(), Some("sk-oc"));
-        assert_eq!(config.model, "shared-flash");
+        assert_eq!(config.effective_model(), "shared-flash");
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&state_dir);
@@ -1951,7 +1968,11 @@ mod tests {
         );
 
         assert_eq!(config.provider.as_deref(), Some("deepseek"), "{out:?}");
-        assert_eq!(config.model, "deepseek-chat", "model 必须是裸名，不带前缀");
+        assert_eq!(
+            config.effective_model(),
+            "deepseek-chat",
+            "model 必须是裸名，不带前缀"
+        );
         assert!(
             out.iter()
                 .any(|l| l.contains("Provider switched: minimax → deepseek")),
@@ -1975,7 +1996,8 @@ mod tests {
         let out = set_model(&mut config, &mut wiring, &state, "anthropic/claude-3", None);
 
         assert_eq!(
-            config.model, "anthropic/claude-3",
+            config.effective_model(),
+            "anthropic/claude-3",
             "前缀非已知 provider ⇒ 整串是模型 id：{out:?}"
         );
         assert_eq!(
@@ -2308,7 +2330,7 @@ mod tests {
         assert_eq!(cfg.provider.as_deref(), Some("old-provider"));
         assert_eq!(cfg.api_base.as_deref(), Some("https://old.example"));
         assert_eq!(cfg.api_key.as_deref(), Some("old-key"));
-        assert_eq!(cfg.model, "old-model");
+        assert_eq!(cfg.effective_model(), "old-model");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

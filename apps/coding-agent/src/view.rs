@@ -27,6 +27,7 @@ pub fn build_view(
     stats: &TurnStats,
     session_started: Instant,
     theme: ThemeKind,
+    role_view: ys_tui_coding::AgentView,
 ) -> CodingView {
     let logged_in = registry.logged_in_providers();
 
@@ -123,6 +124,7 @@ pub fn build_view(
         goal: None,
         // 侧栏同样是中性初值（本函数不接触 todo / subagent），真值由 [`panel_view`] 经 [`build_view_with_loop`] 覆盖。
         panel: PanelView::default(),
+        agent: role_view,
     }
 }
 
@@ -190,6 +192,7 @@ pub fn build_view_with_loop(
     loop_state: Option<ys_tui_coding::LoopView>,
     goal: Option<ys_tui_coding::GoalView>,
     panel: PanelView,
+    role_view: ys_tui_coding::AgentView,
 ) -> CodingView {
     let mut view = build_view(
         cfg,
@@ -200,11 +203,20 @@ pub fn build_view_with_loop(
         stats,
         session_started,
         theme,
+        role_view,
     );
     view.loop_state = loop_state;
     view.goal = goal;
     view.panel = panel;
     view
+}
+
+/// 当前角色的视图投影：`current: None` = `general`；`order` = `roles::available`（`general` + 自定义按名升序）。
+pub fn agent_view(cfg: &Config, roles: &[crate::roles::RoleDef]) -> ys_tui_coding::AgentView {
+    ys_tui_coding::AgentView {
+        current: cfg.current_agent.clone(),
+        order: crate::roles::available(roles),
+    }
 }
 
 /// 往 `/model` 候选里加一条：按 `(provider, model)` 判重，重复时只升 `current` 标记、不新增行。
@@ -278,6 +290,7 @@ mod tests {
             &TurnStats::default(),
             Instant::now(),
             ThemeKind::default(),
+            Default::default(),
         );
 
         assert_eq!(view.cwd, PathBuf::from("/tmp/proj"));
@@ -377,6 +390,7 @@ mod tests {
             &TurnStats::default(),
             Instant::now(),
             theme,
+            Default::default(),
         );
         assert_eq!(view.theme, ThemeKind::Nord, "视图必须带上持久化的主题");
 
@@ -417,6 +431,7 @@ mod tests {
             &TurnStats::default(),
             Instant::now(),
             ThemeKind::default(),
+            Default::default(),
         );
 
         assert_eq!(view.effort, Some(ys_core::EffortLevel::High));
@@ -461,6 +476,7 @@ mod tests {
             &stats,
             started,
             ThemeKind::default(),
+            Default::default(),
         );
 
         assert_eq!(view.total_input_tokens, 121);
@@ -496,6 +512,7 @@ mod tests {
                 stats,
                 Instant::now(),
                 ThemeKind::default(),
+                Default::default(),
             )
         };
 
@@ -558,6 +575,7 @@ mod tests {
                 stats,
                 Instant::now(),
                 ThemeKind::default(),
+                Default::default(),
             )
         };
 
@@ -637,6 +655,7 @@ mod tests {
             &TurnStats::default(),
             Instant::now(),
             ThemeKind::default(),
+            Default::default(),
         );
 
         assert!(
@@ -696,6 +715,7 @@ mod tests {
             &TurnStats::default(),
             Instant::now(),
             ThemeKind::default(),
+            Default::default(),
         );
 
         assert!(
@@ -759,6 +779,7 @@ mod tests {
             &TurnStats::default(),
             Instant::now(),
             ThemeKind::default(),
+            Default::default(),
         );
 
         for expected in ["deepseek-v4", "MiniMax-M3", "MiniMax-M2.7"] {
@@ -823,6 +844,7 @@ mod tests {
             &TurnStats::default(),
             Instant::now(),
             ThemeKind::default(),
+            Default::default(),
         );
 
         for id in ["glm-5.3", "glm-5.3-flash"] {
@@ -904,6 +926,7 @@ mod tests {
             &TurnStats::default(),
             Instant::now(),
             ThemeKind::default(),
+            Default::default(),
         );
 
         let rows: Vec<_> = view
@@ -966,6 +989,7 @@ mod tests {
             &TurnStats::default(),
             Instant::now(),
             ThemeKind::default(),
+            Default::default(),
         );
 
         let row = view
@@ -1032,6 +1056,7 @@ mod tests {
             &TurnStats::default(),
             Instant::now(),
             ThemeKind::default(),
+            Default::default(),
         );
 
         let carried: Vec<(String, String, String)> = view
@@ -1113,6 +1138,7 @@ mod tests {
             &TurnStats::default(),
             Instant::now(),
             ThemeKind::default(),
+            Default::default(),
         );
 
         let commands: Vec<&str> = view.skills.iter().map(|s| s.command.as_str()).collect();
@@ -1164,6 +1190,7 @@ mod tests {
             Some(loop_view.clone()),
             Some(goal_view.clone()),
             PanelView::default(),
+            Default::default(),
         );
 
         assert_eq!(view.loop_state, Some(loop_view), "loop_state 必须原样透传");
@@ -1194,6 +1221,7 @@ mod tests {
             None,
             None,
             PanelView::default(),
+            Default::default(),
         );
 
         assert_eq!(view.loop_state, None, "没循环时 loop_state 必须是 None");

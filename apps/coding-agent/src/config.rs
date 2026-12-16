@@ -39,8 +39,9 @@ pub(crate) const MAIN_THINKING_ENV: &str = "YUSHAN_MAIN_THINKING";
 /// Model factory：config 不完整（缺 api_base/api_key）时返回 `None`。
 type ModelFactory = Box<dyn Fn(&Config) -> Option<Box<dyn Model>> + Send + Sync>;
 
-/// 按**模型名**构造的 factory（subagent 的 `model` 参数）。
-type ModelFactoryFor = Box<dyn Fn(&Config, &str) -> Option<Box<dyn Model>> + Send + Sync>;
+/// 按**模型名 + 档位**构造的 factory（subagent 的 `model` 参数 / 角色的 `effort`）。
+type ModelFactoryFor =
+    Box<dyn Fn(&Config, &str, Option<&str>) -> Option<Box<dyn Model>> + Send + Sync>;
 
 /// `~/.yushan/config.json` 的**原始**反序列化形态：值先落 `Value`，再由 [`parse_user_config`] 逐项校验 ⇒ 一条非法只丢自己。
 #[derive(Debug, Default, Deserialize)]
@@ -221,6 +222,16 @@ pub struct Config {
     pub provider: Option<String>,
     /// 会话级思考档位覆盖（`/effort`）；`None` ⇒ [`Config::reasoning_effort`] 的配置默认。随会话 meta 持久化，但**不**进 `config.json`。
     pub effort: Option<EffortLevel>,
+    /// 用户显式选的模型（`/model` / `/login` 写、`/logout` 清、`/resume` 恢复）；**恒压过** [`Config::role_model`] 与 [`Config::model`]。
+    pub user_model: Option<String>,
+    /// 当前自定义角色的模型（`None` = 角色未指定 ⇒ 继承）。
+    pub role_model: Option<String>,
+    /// 当前自定义角色的思考档位（`None` = 角色未指定 ⇒ 继承）；优先级低于 [`Config::effort`]。
+    pub role_effort: Option<EffortLevel>,
+    /// 当前生效的角色名（`None` = `general`）：状态行投影、`/agent` 切换与 `/resume` 判据都读它。
+    pub current_agent: Option<String>,
+    /// 会话 meta 里应记录的角色（`--agent` 只改 `current_agent` 不改它 ⇒ 不写回 meta，D14）。
+    pub meta_agent: Option<String>,
     pub registry: ProviderRegistry,
     /// 启动期扫描到的 skill（**已去重、已按 `command` 升序**）；⚠️ **绝不写进 `state.json`**（那是 `StateStore::save()` 会覆盖的文件）。
     pub skills: Vec<crate::skills::SkillEntry>,
@@ -265,6 +276,11 @@ impl Config {
             cwd,
             provider: None,
             effort: None,
+            user_model: None,
+            role_model: None,
+            role_effort: None,
+            current_agent: None,
+            meta_agent: None,
             registry: ProviderRegistry::new(),
             skills: Vec::new(),
             skills_omitted: 0,
@@ -275,6 +291,14 @@ impl Config {
             model_factory: None,
             model_factory_for: None,
         })
+    }
+
+    /// 请求实际使用的模型名：用户显式选择 > 当前角色 > 配置默认。
+    pub fn effective_model(&self) -> String {
+        self.user_model
+            .clone()
+            .or_else(|| self.role_model.clone())
+            .unwrap_or_else(|| self.model.clone())
     }
 
     /// 诊断日志文件的落点（装配期冻结，见 `log_path` 字段）。
@@ -300,7 +324,7 @@ impl Config {
 
     /// 解析当前 model 的 context window（四级：config.json → 目录 → 内置表 → 默认）；**每回合都要重算**，`/login`、`/model` 会在运行中换 model。
     pub fn context_window(&self) -> usize {
-        self.context_window_for(&self.model)
+        self.context_window_for(&self.effective_model())
     }
 
     /// 按**给定模型名**解析 context window（同 [`Self::context_window`] 的四级）；子 agent 换模型却继承父窗口是**静默错**。
@@ -335,12 +359,12 @@ impl Config {
 
     /// 当前 model 的 context window **及其来源**（同 [`Self::context_window_with_source_for`]）。
     pub fn context_window_with_source(&self) -> (usize, ContextWindowSource) {
-        self.context_window_with_source_for(&self.model)
+        self.context_window_with_source_for(&self.effective_model())
     }
 
     /// 压缩与预算实际使用的窗口 `min(context_window(), context_cap_tokens)`（`0` ⇒ 不封顶）；声明值口径另见 [`context_window`](Self::context_window)。
     pub fn effective_context_window(&self) -> usize {
-        self.effective_context_window_for(&self.model)
+        self.effective_context_window_for(&self.effective_model())
     }
 
     /// 按**给定模型名**取有效窗口（同 [`Self::effective_context_window`]，复用四级解析不复制判定）。
@@ -447,16 +471,17 @@ impl Config {
         self.reasoning_effort.as_deref()
     }
 
-    /// 请求实际使用的推理强度：会话覆盖优先，否则回落配置默认。
+    /// 请求实际使用的推理强度：`/effort` > 当前角色 > 配置默认（三读者同源见 [`Config::effective_effort_level`]）。
     pub fn effective_reasoning_effort(&self) -> Option<String> {
         self.effort
+            .or(self.role_effort)
             .map(|effort| effort.as_wire().to_string())
             .or_else(|| self.reasoning_effort().map(str::to_owned))
     }
 
     /// 请求实际生效的思考档位（`/effort` 无参与 `/status` 显示）；配置默认解析不出 [`EffortLevel`] 时 `None`。
     pub fn effective_effort_level(&self) -> Option<EffortLevel> {
-        self.effort.or_else(|| {
+        self.effort.or(self.role_effort).or_else(|| {
             self.reasoning_effort()
                 .and_then(|value| value.parse::<EffortLevel>().ok())
         })
@@ -546,10 +571,10 @@ impl Config {
                 map.remove(model);
             }
         }
-        if map.is_empty() {
-            if let Some(top) = root.as_object_mut() {
-                top.remove("context_window");
-            }
+        if map.is_empty()
+            && let Some(top) = root.as_object_mut()
+        {
+            top.remove("context_window");
         }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -572,6 +597,19 @@ impl Config {
         let mut roots = vec![project.clone()];
         if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             let user = PathBuf::from(home).join(".yushan").join("skills");
+            if user != project {
+                roots.push(user);
+            }
+        }
+        roots
+    }
+
+    /// 角色扫描根 `[<cwd>/.yushan/agents, <home>/.yushan/agents]`：与 [`Self::default_skill_roots`] 同锚点、同顺序语义。
+    pub fn default_agent_roots(cwd: &std::path::Path) -> Vec<PathBuf> {
+        let project = cwd.join(".yushan").join("agents");
+        let mut roots = vec![project.clone()];
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let user = PathBuf::from(home).join(".yushan").join("agents");
             if user != project {
                 roots.push(user);
             }
@@ -614,17 +652,19 @@ impl Config {
         self.model_factory.as_ref().and_then(|f| f(self))
     }
 
-    /// 注册「按**模型名**构造」的 factory（subagent 的 `model` 参数）；未注册时 [`Config::build_model_for`] 恒 `None` ⇒ fail-closed，**绝不静默回退**当前模型。
+    /// 注册「按**模型名 + 档位**构造」的 factory（subagent 的 `model` 参数 / 角色的 `effort`）；未注册时 [`Config::build_model_for`] 恒 `None` ⇒ fail-closed，**绝不静默回退**当前模型。
     pub fn set_model_factory_for(
         &mut self,
-        factory: impl Fn(&Config, &str) -> Option<Box<dyn Model>> + Send + Sync + 'static,
+        factory: impl Fn(&Config, &str, Option<&str>) -> Option<Box<dyn Model>> + Send + Sync + 'static,
     ) {
         self.model_factory_for = Some(Box::new(factory));
     }
 
-    /// 按**给定模型名**构造 model。未注册 factory 或无法构造 ⇒ `None`。
-    pub fn build_model_for(&self, name: &str) -> Option<Box<dyn Model>> {
-        self.model_factory_for.as_ref().and_then(|f| f(self, name))
+    /// 按**给定模型名 + 档位**构造 model（`effort` = 该角色的档位，`None` = 走本 config 的有效强度）。未注册 factory 或无法构造 ⇒ `None`。
+    pub fn build_model_for(&self, name: &str, effort: Option<&str>) -> Option<Box<dyn Model>> {
+        self.model_factory_for
+            .as_ref()
+            .and_then(|f| f(self, name, effort))
     }
 
     /// 返回当前 provider 的 ProviderCompat（未设置时为 "custom"）。
@@ -635,7 +675,8 @@ impl Config {
 
     /// 当前 provider **与当前模型**是否接受 `reasoning_effort`：provider 能力位 + 模型 id 可识别性，两条门都要过，解析不出一律 fail-closed。
     pub fn accepts_reasoning_effort(&self) -> bool {
-        self.current_compat().supports_effort(&self.model)
+        self.current_compat()
+            .supports_effort(&self.effective_model())
     }
 
     /// 当前 provider / api_base 要求的额外请求头；每次 `build_model` 都重取，故换 provider 后头也跟着换。
@@ -877,6 +918,11 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             provider: None,
             effort: None,
+            user_model: None,
+            role_model: None,
+            role_effort: None,
+            current_agent: None,
+            meta_agent: None,
             registry: ProviderRegistry::new(),
             skills: Vec::new(),
             skills_omitted: 0,
@@ -966,14 +1012,14 @@ mod tests {
         let _env = clear_api_env();
         let mut config = Config::from_env().unwrap();
         assert!(
-            config.build_model_for("anything").is_none(),
+            config.build_model_for("anything", None).is_none(),
             "未注册 factory 时必须返回 None（fail-closed）"
         );
-        config.set_model_factory_for(|_, name| {
+        config.set_model_factory_for(|_, name, _effort| {
             (name == "ok").then(|| Box::new(DummyModel) as Box<dyn ys_model::Model>)
         });
-        assert!(config.build_model_for("ok").is_some());
-        assert!(config.build_model_for("nope").is_none());
+        assert!(config.build_model_for("ok", None).is_some());
+        assert!(config.build_model_for("nope", None).is_none());
     }
 
     #[test]
@@ -1060,6 +1106,67 @@ mod tests {
             Some("xhigh"),
             "覆盖优先于 env 默认"
         );
+    }
+
+    /// **M13**：`effective_model` 优先级 `user_model > role_model > model`；请求路径读者随之变。
+    #[test]
+    fn effective_model_prefers_user_then_role_then_config() {
+        let _guard = env_lock();
+        let _env = clear_api_env();
+        let mut config = Config::from_env().unwrap();
+        config.model = "cfg-model".into();
+
+        assert_eq!(config.effective_model(), "cfg-model", "无覆盖时回配置默认");
+
+        config.role_model = Some("role-model".into());
+        assert_eq!(
+            config.effective_model(),
+            "role-model",
+            "角色 model 压过配置"
+        );
+
+        config.user_model = Some("user-model".into());
+        assert_eq!(
+            config.effective_model(),
+            "user-model",
+            "用户显式 model 压过角色 model"
+        );
+
+        config.user_model = None;
+        config.role_model = None;
+        assert_eq!(config.effective_model(), "cfg-model");
+    }
+
+    /// **R9**：三个读者同源 —— 角色 `effort: off` 时 `disable_thinking()` 必须为 `true`；`/effort` 仍压过角色。
+    #[test]
+    fn effort_readers_all_share_the_role_level() {
+        let _guard = env_lock();
+        let _env = clear_api_env();
+        let mut config = Config::from_env().unwrap();
+
+        config.role_effort = Some(EffortLevel::Off);
+        assert_eq!(
+            config.effective_reasoning_effort().as_deref(),
+            Some("off"),
+            "角色档位必须进入有效强度"
+        );
+        assert_eq!(config.effective_effort_level(), Some(EffortLevel::Off));
+        assert!(
+            config.disable_thinking(),
+            "角色 effort = off ⇒ 三读者中的 disable_thinking 也必须为 true"
+        );
+
+        // 用户 `/effort max` 压过角色档位。
+        config.effort = Some(EffortLevel::Max);
+        assert_eq!(config.effective_reasoning_effort().as_deref(), Some("max"));
+        assert_eq!(config.effective_effort_level(), Some(EffortLevel::Max));
+        assert!(!config.disable_thinking());
+
+        // 无用户覆盖时，角色档位压过配置默认。
+        config.effort = None;
+        config.role_effort = Some(EffortLevel::Low);
+        assert_eq!(config.effective_reasoning_effort().as_deref(), Some("low"));
+        assert_eq!(config.effective_effort_level(), Some(EffortLevel::Low));
     }
 
     /// `context_window_for(name)` 与 `context_window()` 对当前 model 必须一致；未知模型回落默认窗口。

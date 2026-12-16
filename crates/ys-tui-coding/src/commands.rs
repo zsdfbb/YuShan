@@ -37,7 +37,7 @@ const CONTEXT_USAGE: &str = "用法：/context <tokens> | 128k | default";
 pub const SHELL_USAGE: &str = "用法：!<shell 命令>（例如 !git status）；直接在本机执行，不经过模型";
 
 /// 内置命令表（顺序即显示顺序）；补全浮层、`/help` 与 [`parse`] **同源**，故「看得到却不认识」结构上不可能。
-static COMMANDS: [CommandSpec; 21] = [
+static COMMANDS: [CommandSpec; 22] = [
     CommandSpec {
         name: "help",
         description: "显示可用命令",
@@ -146,6 +146,11 @@ static COMMANDS: [CommandSpec; 21] = [
         description: "导出会话到文件",
         arg_hint: Some("[path]"),
     },
+    CommandSpec {
+        name: "agent",
+        description: "切换主 agent（无参时浮层选择）",
+        arg_hint: Some("[name]"),
+    },
 ];
 
 /// 内置命令表（顺序即显示顺序）。
@@ -210,6 +215,8 @@ pub enum PromptKind {
     PickSession,
     /// 选主题 → `Request::SetTheme { theme }`；**不走 [`crate::prompter::resolve_prompt`]**（主题浮层要实时预览，而 `Prompter::select` 结构上拿不到逐键）。
     PickTheme,
+    /// 选 agent → `Request::SetAgent { name }`（选中即切，**不是**回填）。
+    PickAgent,
 }
 
 /// 解析一次提交的输入：非 `/` 开头 ⇒ 普通消息，`!` 开头 ⇒ 本机 shell 直执行，未知 `/xxx` ⇒ 本地提示；**不认识 skill**（等价于 [`parse_with_skills`]`(input, &[])`）。
@@ -331,6 +338,14 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
             }
         }
         "login" => Action::Prompt(PromptKind::Login),
+        // 有参直发（`general` 是合法名字：发 `Some("general")` 由 app 侧归一）；无参开浮层。
+        "agent" => {
+            if args.is_empty() {
+                Action::Prompt(PromptKind::PickAgent)
+            } else {
+                Action::Request(Request::SetAgent { name: Some(arg()) })
+            }
+        }
         "logout" => Action::Request(Request::Logout),
         "new" => Action::Request(Request::NewSession),
         // 与 `/new` 兄弟（都换新会话文件、旧文件不动），差别只在 UI 见 `SessionCleared` 即清屏。
@@ -889,6 +904,12 @@ pub fn status_text(view: &CodingView) -> String {
         .effort
         .map(|level| level.to_string())
         .unwrap_or_else(|| EFFORT_DEFAULT_TOKEN.to_string());
+    // 角色行**仅在有角色时出现**：general（`current: None`）不出现。
+    let agent_line = view
+        .agent
+        .current
+        .clone()
+        .map(|name| format!("agent      {name}"));
 
     [
         format!("provider   {}", view.provider.clone().unwrap_or_else(dash)),
@@ -927,6 +948,7 @@ pub fn status_text(view: &CodingView) -> String {
         format!("skills     {skills}"),
         format!("cwd        {}", view.cwd.display()),
     ])
+    .chain(agent_line)
     .collect::<Vec<_>>()
     .join("\n")
 }
@@ -1121,6 +1143,13 @@ mod tests {
                     path: Some(PathBuf::from("a.jsonl")),
                 }),
             ),
+            ("/agent", Action::Prompt(PromptKind::PickAgent)),
+            (
+                "/agent reviewer",
+                Action::Request(Request::SetAgent {
+                    name: Some("reviewer".into()),
+                }),
+            ),
         ];
         for (input, expected) in cases {
             assert_eq!(&parse(input), expected, "输入 `{input}`");
@@ -1143,6 +1172,7 @@ mod tests {
             "/loop 5m 查 CI",
             "/loop off",
             "/export p",
+            "/agent reviewer",
         ]
         .iter()
         .filter_map(|i| match parse(i) {
@@ -1204,14 +1234,18 @@ mod tests {
         );
         assert!(has(|r| matches!(r, Request::Compact)), "缺 Compact");
         assert!(has(|r| matches!(r, Request::Export { .. })), "缺 Export");
+        assert!(
+            has(|r| matches!(r, Request::SetAgent { name: Some(_) })),
+            "缺 SetAgent"
+        );
     }
 
-    /// `all_commands()` 恰好 21 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
+    /// `all_commands()` 恰好 22 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
     #[test]
-    fn all_commands_len_is_21() {
+    fn all_commands_len_is_22() {
         assert_eq!(
             all_commands().len(),
-            21,
+            22,
             "命令表增删必须同步本断言与 `&[CommandSpec; N]` 的 N"
         );
     }
@@ -1733,7 +1767,7 @@ mod tests {
             vec![
                 "help", "keybind", "status", "skills", "copy", "quit", "thinking", "panel",
                 "effort", "context", "theme", "model", "login", "logout", "new", "clear", "resume",
-                "compact", "loop", "goal", "export",
+                "compact", "loop", "goal", "export", "agent",
             ],
             "命令表与设计 §6 逐条对应（顺序即显示顺序）"
         );
@@ -2577,5 +2611,62 @@ mod tests {
         assert!(!a.panel_visible);
         a.apply_outbound(ys_protocol::Outbound::View(with_todos()));
         assert!(!a.panel_visible, "快照不得覆盖运行期开关（关态）");
+    }
+
+    /// `/agent <name>` 直发 `SetAgent { name: Some(原话) }`；无参（含纯空白）走浮层。
+    #[test]
+    fn parse_agent_command() {
+        assert_eq!(parse("/agent"), Action::Prompt(PromptKind::PickAgent));
+        assert_eq!(parse("/agent   "), Action::Prompt(PromptKind::PickAgent));
+        assert_eq!(
+            parse("/agent reviewer"),
+            Action::Request(Request::SetAgent {
+                name: Some("reviewer".into())
+            })
+        );
+        assert_eq!(
+            parse("/agent general"),
+            Action::Request(Request::SetAgent {
+                name: Some("general".into())
+            }),
+            "general 是合法名字（归一由 app 侧做）"
+        );
+    }
+
+    /// `/agent` 在命令表里、带 `[name]` 提示；`/help` 与补全浮层同源自动包含它。
+    #[test]
+    fn agent_command_is_registered() {
+        let spec = all_commands()
+            .iter()
+            .find(|c| c.name == "agent")
+            .expect("命令表里必须有 agent");
+        assert_eq!(spec.arg_hint, Some("[name]"));
+        assert!(!spec.description.is_empty());
+        assert!(help_text().contains("/agent [name]"), "{}", help_text());
+    }
+
+    /// `/status`：有角色时多一行 `agent <name>`；general（`current: None`）时**完全不出现**该行。
+    #[test]
+    fn status_text_shows_agent_only_when_not_general() {
+        let general = CodingView::for_test();
+        assert_eq!(general.agent.current, None, "for_test 默认 general");
+        let text = status_text(&general);
+        assert!(
+            !text.lines().any(|l| l.starts_with("agent")),
+            "general 不得出现角色行：{text}"
+        );
+
+        let view = CodingView {
+            agent: crate::view::AgentView {
+                current: Some("reviewer".into()),
+                order: vec!["general".into(), "reviewer".into()],
+            },
+            ..CodingView::for_test()
+        };
+        let text = status_text(&view);
+        assert!(
+            text.lines().any(|l| l == "agent      reviewer"),
+            "有角色时必须列出：{text}"
+        );
     }
 }

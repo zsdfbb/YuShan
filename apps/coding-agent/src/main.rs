@@ -14,6 +14,7 @@ mod memory_inject;
 mod post_turn;
 mod prompt;
 mod provider;
+mod roles;
 mod round_clock;
 mod sessions;
 mod skills;
@@ -139,15 +140,21 @@ struct Args {
     debug: bool,
     /// 启动期会话形态。
     resume: Resume,
+    /// `--agent <name>`：启动期压过 `--resume` meta 的角色（不写回 meta，D14）。
+    agent: Option<String>,
     /// `worktree` 子命令；`None` = 未走该子命令。
     worktree: Option<WorktreeCmd>,
 }
 
+#[allow(clippy::type_complexity)]
 /// 循环剥离「模式 flag 之后、任务文本之前」的 flag 区：`--` 是终止符（自身不进任务文本，其后逐字归任务），重复 flag last-wins 静默丢弃，任务文本一旦开始便逐字保留。
-fn split_leading_flags(rest: &[String]) -> Result<(bool, bool, Resume, &[String]), String> {
+fn split_leading_flags(
+    rest: &[String],
+) -> Result<(bool, bool, Resume, Option<String>, &[String]), String> {
     let mut stats = false;
     let mut debug = false;
     let mut resume = Resume::New;
+    let mut agent: Option<String> = None;
     let mut idx = 0;
     while idx < rest.len() {
         match rest[idx].as_str() {
@@ -158,6 +165,16 @@ fn split_leading_flags(rest: &[String]) -> Result<(bool, bool, Resume, &[String]
             "--debug" => {
                 debug = true;
                 idx += 1;
+            }
+            "--agent" => match rest.get(idx + 1) {
+                Some(name) if !name.starts_with('-') => {
+                    agent = Some(name.clone());
+                    idx += 2;
+                }
+                _ => return Err("--agent 需要一个角色名：`--agent <name>`".into()),
+            },
+            s if s.starts_with("--agent=") => {
+                return Err("--agent 改为空格形态：`--agent <name>`（不再支持 `=`）".into());
             }
             "--resume" => {
                 // `--resume` 只在后面还留着任务文本时才吃掉下一 token 当 id：`-p` 的任务文本是必需的，绝不能被它吃光。
@@ -185,7 +202,7 @@ fn split_leading_flags(rest: &[String]) -> Result<(bool, bool, Resume, &[String]
             _ => break,
         }
     }
-    Ok((stats, debug, resume, &rest[idx..]))
+    Ok((stats, debug, resume, agent, &rest[idx..]))
 }
 
 /// 解析 argv（不含 argv[0]）：模式 flag 只在首个位置判定（任务文本可本身以 `-` 开头），其后的 flag 区见 [`split_leading_flags`]。
@@ -193,12 +210,23 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     // TUI 首部的 flag 区：与 `split_leading_flags` 同一套循环语义（顺序无关，遇非 flag 即停）。
     let mut debug = false;
     let mut resume = Resume::New;
+    let mut agent: Option<String> = None;
     let mut idx = 0;
     while idx < argv.len() {
         match argv[idx].as_str() {
             "--debug" => {
                 debug = true;
                 idx += 1;
+            }
+            "--agent" => match argv.get(idx + 1) {
+                Some(name) if !name.starts_with('-') => {
+                    agent = Some(name.clone());
+                    idx += 2;
+                }
+                _ => return Err("--agent 需要一个角色名：`--agent <name>`".into()),
+            },
+            f if f.starts_with("--agent=") => {
+                return Err("--agent 改为空格形态：`--agent <name>`（不再支持 `=`）".into());
             }
             "--resume" => match argv.get(idx + 1).filter(|t| !t.starts_with('-')) {
                 Some(id) => {
@@ -218,13 +246,22 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
 
     // 模式 flag 之后的 flag 区在此解析；其中的 `--resume` 按 last-wins 覆盖首部。
-    let merge = |args: &mut Args, flag_stats: bool, flag_debug: bool, flag_resume: Resume| {
+    let merge = |args: &mut Args,
+                 flag_stats: bool,
+                 flag_debug: bool,
+                 flag_resume: Resume,
+                 flag_agent: Option<String>| {
         args.stats |= flag_stats;
         args.debug |= debug || flag_debug;
         if flag_resume != Resume::New {
             args.resume = flag_resume;
         } else if args.resume == Resume::New {
             args.resume = resume.clone();
+        }
+        if flag_agent.is_some() {
+            args.agent = flag_agent;
+        } else if args.agent.is_none() {
+            args.agent = agent.clone();
         }
     };
 
@@ -234,6 +271,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             stats: false,
             debug,
             resume,
+            agent,
             worktree: None,
         });
     };
@@ -244,6 +282,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             stats: false,
             debug,
             resume,
+            agent: None,
             worktree: None,
         }),
         "--version" => Ok(Args {
@@ -251,10 +290,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             stats: false,
             debug,
             resume,
+            agent: None,
             worktree: None,
         }),
         "-p" => {
-            let (stats, flag_debug, flag_resume, rest) = split_leading_flags(&argv[idx + 1..])?;
+            let (stats, flag_debug, flag_resume, flag_agent, rest) =
+                split_leading_flags(&argv[idx + 1..])?;
             let task = rest.join(" ");
             if task.is_empty() {
                 Err("-p 需要一个任务参数，例如：ys-coding-agent -p \"修复这个 bug\"".into())
@@ -264,14 +305,16 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     stats: false,
                     debug: false,
                     resume: Resume::New,
+                    agent: None,
                     worktree: None,
                 };
-                merge(&mut args, stats, flag_debug, flag_resume);
+                merge(&mut args, stats, flag_debug, flag_resume, flag_agent);
                 Ok(args)
             }
         }
         "--json" => {
-            let (stats, flag_debug, flag_resume, rest) = split_leading_flags(&argv[idx + 1..])?;
+            let (stats, flag_debug, flag_resume, flag_agent, rest) =
+                split_leading_flags(&argv[idx + 1..])?;
             let task = rest.join(" ");
             if task.is_empty() {
                 Err("--json 需要一个任务参数，例如：ys-coding-agent --json \"修复这个 bug\"".into())
@@ -281,9 +324,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     stats: false,
                     debug: false,
                     resume: Resume::New,
+                    agent: None,
                     worktree: None,
                 };
-                merge(&mut args, stats, flag_debug, flag_resume);
+                merge(&mut args, stats, flag_debug, flag_resume, flag_agent);
                 Ok(args)
             }
         }
@@ -303,6 +347,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             stats: false,
             debug,
             resume,
+            agent,
             worktree: None,
         }),
     }
@@ -315,6 +360,7 @@ fn new_interactive() -> Args {
         stats: false,
         debug: false,
         resume: Resume::New,
+        agent: None,
         worktree: None,
     }
 }
@@ -360,7 +406,7 @@ fn parse_worktree_binding(verb: &str, rest: &[String]) -> Result<Args, String> {
         Some(s) if s.starts_with('-') && s != "-" => (None, rest),
         Some(_) => (Some(rest[0].clone()), &rest[1..]),
     };
-    let (mode, stats, debug, resume) = parse_mode_tail(tail, verb)?;
+    let (mode, stats, debug, resume, agent) = parse_mode_tail(tail, verb)?;
     let worktree = if verb == "create" {
         WorktreeCmd::Create(name)
     } else {
@@ -371,47 +417,55 @@ fn parse_worktree_binding(verb: &str, rest: &[String]) -> Result<Args, String> {
         stats,
         debug,
         resume,
+        agent,
         worktree: Some(worktree),
     })
 }
 
 /// 解析名参之后的模式 flag 区（照顶层 [`parse_args`] 的形态，`verb` 只用于报错文案）。
-fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, bool, bool, Resume), String> {
+fn parse_mode_tail(
+    tail: &[String],
+    verb: &str,
+) -> Result<(Mode, bool, bool, Resume, Option<String>), String> {
     let Some(first) = tail.first().map(String::as_str) else {
-        return Ok((Mode::Interactive, false, false, Resume::New));
+        return Ok((Mode::Interactive, false, false, Resume::New, None));
     };
     match first {
         "-p" => {
-            let (stats, debug, resume, rest) = split_leading_flags(&tail[1..])?;
+            let (stats, debug, resume, agent, rest) = split_leading_flags(&tail[1..])?;
             let task = rest.join(" ");
             if task.is_empty() {
                 Err("-p 需要一个任务参数".into())
             } else {
-                Ok((Mode::Print(task), stats, debug, resume))
+                Ok((Mode::Print(task), stats, debug, resume, agent))
             }
         }
         "--json" => {
-            let (stats, debug, resume, rest) = split_leading_flags(&tail[1..])?;
+            let (stats, debug, resume, agent, rest) = split_leading_flags(&tail[1..])?;
             let task = rest.join(" ");
             if task.is_empty() {
                 Err("--json 需要一个任务参数".into())
             } else {
-                Ok((Mode::Json(task), stats, debug, resume))
+                Ok((Mode::Json(task), stats, debug, resume, agent))
             }
         }
         // 交互式 flag 区与 `-p` / `--json` 共用同一套循环（顺序无关）。
-        f if f == "--resume" || f.starts_with("--resume=") => {
-            let (stats, debug, resume, rest) = split_leading_flags(tail)?;
+        f if f == "--resume"
+            || f.starts_with("--resume=")
+            || f == "--agent"
+            || f.starts_with("--agent=") =>
+        {
+            let (stats, debug, resume, agent, rest) = split_leading_flags(tail)?;
             if !rest.is_empty() {
                 return Err(format!(
                     "worktree {verb} 的交互式 flag 之后不能再跟任务文本：{}",
                     rest.join(" ")
                 ));
             }
-            Ok((Mode::Interactive, stats, debug, resume))
+            Ok((Mode::Interactive, stats, debug, resume, agent))
         }
         other => Err(format!(
-            "worktree {verb} 只接受 -p / --json / --resume [<id>] / --debug 与可选名字；\
+            "worktree {verb} 只接受 -p / --json / --resume [<id>] / --agent <name> / --debug 与可选名字；\
              未知参数：{other}"
         )),
     }
@@ -1173,6 +1227,7 @@ fn custom_prompt_note(cwd: &std::path::Path, skill_count: usize) -> Option<Strin
 fn startup_hints(
     tool_hint: Option<String>,
     skill_diags: &[String],
+    role_diags: &[String],
     custom_prompt: Option<String>,
     fixed_cost: Option<String>,
     memory_hint: Option<String>,
@@ -1180,6 +1235,7 @@ fn startup_hints(
     let mut parts: Vec<String> = Vec::new();
     parts.extend(tool_hint);
     parts.extend(skill_diags.iter().cloned());
+    parts.extend(role_diags.iter().cloned());
     parts.extend(custom_prompt);
     parts.extend(fixed_cost);
     parts.extend(memory_hint);
@@ -1280,6 +1336,7 @@ pub(crate) async fn finalize_turn_meta(
     model: Option<&str>,
     thinking_visible: Option<bool>,
     effort: Option<Option<EffortLevel>>,
+    agent: Option<Option<&str>>,
     workspace: Option<&Path>,
     cwd: Option<&Path>,
     stats: &status::TurnStats,
@@ -1305,6 +1362,12 @@ pub(crate) async fn finalize_turn_meta(
             }
             if let Some(e) = effort {
                 meta.effort = e;
+            }
+            // 三态：`Some(Some(n))` 写 / `Some(None)` 清 / `None` 不动（照 effort）。
+            match agent {
+                Some(Some(n)) => meta.agent = Some(n.to_owned()),
+                Some(None) => meta.agent = None,
+                None => {}
             }
             if let Some(w) = workspace {
                 meta.workspace = Some(w.to_path_buf());
@@ -1644,6 +1707,8 @@ async fn persist_single_turn(
         model.as_deref(),
         None,
         // `-p` / `--json` 不写档位（不改变既有会话 meta 里的值）。
+        None,
+        // 同上：无头一次性路径不写角色（`--agent` 不写回 meta，D14）。
         None,
         binding.map(|b| b.path.as_path()),
         // 启动 cwd 三模式都写（与 `workspace` 无关，仅供外部工具按目录筛选会话）。
@@ -2498,6 +2563,7 @@ fn run_interactive(
         &stats,
         session_started,
         theme,
+        view::agent_view(&config, &factory.roles()),
     );
 
     // 4. 三条信道：① Request（回合边界）/ ② Boundary（轮边界）/ ③ Outbound（app → UI）。
@@ -2648,14 +2714,15 @@ fn build_configured_model(
     cfg: &config::Config,
     trace: Option<&debug_log::ModelTraceRouter>,
 ) -> Option<Box<dyn ys_model::Model>> {
-    if cfg.model.is_empty() {
+    let model_name = cfg.effective_model();
+    if model_name.is_empty() {
         return None;
     }
     let base = cfg.api_base.as_ref()?;
     let key = cfg.api_key.as_ref()?;
     let compat = cfg.current_compat();
     let effective_effort = cfg.effective_reasoning_effort();
-    let reasoning_effort = reasoning_effort_for(&compat, &cfg.model, effective_effort.as_deref());
+    let reasoning_effort = reasoning_effort_for(&compat, &model_name, effective_effort.as_deref());
     // 与 `reasoning_effort` 相互独立：`off` 不是 DeepSeek 的合法强度值（422），只能走 `thinking` 开关。
     let disable_thinking = cfg.disable_thinking();
     // `new` 自建 client（`owns_client == true`），故 `with_timeouts` 按配置重建带 `connect_timeout` 的 client。
@@ -2664,7 +2731,7 @@ fn build_configured_model(
     let mut model = OpenAICompatibleModel::new(OpenAICompatibleConfig {
         api_base: base.clone(),
         api_key: key.clone(),
-        model: cfg.model.clone(),
+        model: model_name,
         // 不设输出上限：交由 provider 自身的模型上限（`max_tokens: None` ⇒ 适配器整个字段不序列化）。
         max_tokens: None,
         temperature: Some(0.7),
@@ -2851,6 +2918,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let catalogue = skills::catalogue(config.skills.clone(), skills::Budget::default());
     config.skills_omitted = catalogue.omitted;
 
+    // 角色扫描：两层根一次；诊断进启动期提示通道（绝不 print from roles），坏定义只让那一条失效。
+    let agent_roots = config::Config::default_agent_roots(&config.cwd);
+    let (role_defs, role_diags) = crate::roles::scan(&agent_roots);
+    let roles: std::sync::Arc<Vec<crate::roles::RoleDef>> = std::sync::Arc::new(role_defs);
+    // `--agent <name>`：fail-closed（未知名 ⇒ 报错退出，**不进入回合**）；`general` / 空串 ⇒ 显式回 general。
+    let flag_agent: Option<Option<String>> = match args.agent.as_deref().map(str::trim) {
+        None => None,
+        Some("") | Some("general") => Some(None),
+        Some(name) => match crate::roles::find(&roles, name) {
+            Ok(def) => Some(Some(def.name.clone())),
+            Err(e) => {
+                eprintln!("{e}");
+                exit_with_debug(&mut None, 1);
+            }
+        },
+    };
+    // 启动角色真值：`--agent` 压过 `--resume` meta（D14）；`meta_agent` 是会话 meta 的应写值，`--agent` 不动它。
+    let (start_role, start_meta_agent) = match flag_agent {
+        Some(Some(name)) => (
+            Some(name),
+            resume_meta.as_ref().and_then(|m| m.agent.clone()),
+        ),
+        Some(None) => (None, resume_meta.as_ref().and_then(|m| m.agent.clone())),
+        None => {
+            let recorded = resume_meta.as_ref().and_then(|m| m.agent.clone());
+            let resolved = match recorded.as_deref() {
+                None => None,
+                Some(name) => match crate::roles::find(&roles, name) {
+                    Ok(def) => Some(def.name.clone()),
+                    Err(_) => {
+                        eprintln!("记录的角色 `{name}` 已不存在，以 general 恢复");
+                        None
+                    }
+                },
+            };
+            (resolved, recorded)
+        }
+    };
+    config.current_agent = start_role.clone();
+    config.meta_agent = start_meta_agent.clone();
+    let start_role_def = config
+        .current_agent
+        .as_deref()
+        .and_then(|name| crate::roles::find(&roles, name).ok().cloned());
+    config.role_model = start_role_def.as_ref().and_then(|d| d.model.clone());
+    config.role_effort = start_role_def
+        .as_ref()
+        .and_then(|d| d.effort.as_deref())
+        .and_then(|s| s.parse().ok());
+
     // 从 state.json 加载已保存的会话状态
     let state_store = state::StateStore::new();
     let saved_state = state_store.load();
@@ -2872,14 +2989,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.provider = choice.provider;
         config.api_base = Some(choice.api_base);
         config.api_key = Some(choice.api_key);
-        config.model = choice.model;
+        // 启动期解析出的模型是**本次请求实际要用的那个**（env / meta / state 链）⇒ 落 `user_model`（D13：用户显式选择那格）。
+        config.user_model = Some(choice.model);
     }
     // 思考档位随会话恢复，必须在 model factory 注册与首次 `build_model()` 之前。
     restore_effort_from_meta(&mut config, resume_meta.as_ref());
 
     // 仍无模型名而端点凭证齐全 ⇒ 同步拉一次 `/v1/models` 取第一条：这是启动期唯一可能等网络的路径；拉不到则交互式降级、一次性硬失败。
     let mut catalog_hint: Option<String> = None;
-    if config.model.is_empty() && config.is_configured() {
+    if config.effective_model().is_empty() && config.is_configured() {
         let base = config.api_base.clone().unwrap_or_default();
         let key = config.api_key.clone().unwrap_or_default();
         let result = rt.block_on(provider::ProviderRegistry::fetch_models(&base, &key));
@@ -2922,14 +3040,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.set_model_factory(move |cfg| build_configured_model(cfg, trace_for_main.as_ref()));
 
     // 按模型名构造（subagent 的 `model` 参数）：未配置凭证 / 名字为空 ⇒ `None`，调用方必须 fail-closed，绝不回退到父模型。
-    config.set_model_factory_for(move |cfg, name| {
+    config.set_model_factory_for(move |cfg, name, effort| {
         if name.is_empty() {
             return None;
         }
         let base = cfg.api_base.as_ref()?;
         let key = cfg.api_key.as_ref()?;
         let compat = cfg.current_compat();
-        let effective_effort = cfg.effective_reasoning_effort();
+        // 角色 `effort` 优先于本 config 的有效强度（`/effort` > 角色 > 配置默认），与 `effective_reasoning_effort` 同源。
+        let effective_effort = effort
+            .map(str::to_owned)
+            .or_else(|| cfg.effective_reasoning_effort());
         // 门控与折叠都按**本次构造的**模型名判：同一 provider 上的不同代际取值集合不同。
         let reasoning_effort = reasoning_effort_for(&compat, name, effective_effort.as_deref());
         let disable_thinking = cfg.disable_thinking();
@@ -3009,6 +3130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         }),
         memory.clone(),
+        roles.clone(),
     );
     let factory = match &backgrounds {
         Some(context) => factory.with_backgrounds(context.clone()),
@@ -3026,13 +3148,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         hint: tool_hint,
         tool_specs,
         ..
-    } = factory.build(&workspace)?;
+    } = factory.build_role(&workspace, start_role_def.as_ref())?;
 
     // 启动期提示合并成一条（多行、绝不互相覆盖）：TUI → `Outbound::Output`，`-p` / `--json` → stderr。
     let memory_hint = memory.as_ref().and_then(|store| store.take_degraded_hint());
     let hint = startup_hints(
         tool_hint,
         &skill_diags,
+        &role_diags,
         custom_prompt_note(&workspace, config.skills.len()),
         fixed_cost_note(&agent_limits),
         memory_hint,
@@ -3553,6 +3676,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::New,
+                agent: None,
                 worktree: None,
             }
         );
@@ -3568,6 +3692,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::New,
+                agent: None,
                 worktree: None,
             }
         );
@@ -3583,6 +3708,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::New,
+                agent: None,
                 worktree: None,
             }
         );
@@ -3808,6 +3934,7 @@ mod tests {
                 stats: true,
                 debug: false,
                 resume: Resume::New,
+                agent: None,
                 worktree: None,
             }
         );
@@ -3818,6 +3945,7 @@ mod tests {
                 stats: true,
                 debug: false,
                 resume: Resume::New,
+                agent: None,
                 worktree: None,
             }
         );
@@ -3833,6 +3961,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::New,
+                agent: None,
                 worktree: None,
             }
         );
@@ -3844,6 +3973,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::New,
+                agent: None,
                 worktree: None,
             }
         );
@@ -3869,6 +3999,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::Pick,
+                agent: None,
                 worktree: None,
             }
         );
@@ -3879,6 +4010,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::Id("abc".into()),
+                agent: None,
                 worktree: None,
             }
         );
@@ -3896,6 +4028,7 @@ mod tests {
                 stats: true,
                 debug: false,
                 resume: Resume::Id("x".into()),
+                agent: None,
                 worktree: None,
             }
         );
@@ -3908,6 +4041,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::Id("abc".into()),
+                agent: None,
                 worktree: None,
             }
         );
@@ -3920,6 +4054,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::Pick,
+                agent: None,
                 worktree: None,
             }
         );
@@ -3930,6 +4065,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::Pick,
+                agent: None,
                 worktree: None,
             }
         );
@@ -3942,6 +4078,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::New,
+                agent: None,
                 worktree: None,
             }
         );
@@ -3961,6 +4098,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::New,
+                agent: None,
                 worktree: Some(WorktreeCmd::Create(Some("x".into()))),
             }
         );
@@ -4016,6 +4154,7 @@ mod tests {
                 stats: false,
                 debug: false,
                 resume: Resume::New,
+                agent: None,
                 worktree: Some(WorktreeCmd::Attach(Some("feat".into()))),
             }
         );
@@ -5613,6 +5752,7 @@ mod tests {
         let merged = startup_hints(
             Some("tool-hint".into()),
             &["skill-diag-a".to_string(), "skill-diag-b".to_string()],
+            &[],
             Some("custom-note".into()),
             Some("fixed-note".into()),
             Some("memory-note".into()),
@@ -5647,17 +5787,17 @@ mod tests {
         );
 
         // 全空 ⇒ None（不留空行）。
-        assert!(startup_hints(None, &[], None, None, None).is_none());
+        assert!(startup_hints(None, &[], &[], None, None, None).is_none());
 
         // **只有 skill 诊断**也要出（工具侧没有不能把 skill 侧吞掉）。
         assert_eq!(
-            startup_hints(None, &["x".into()], None, None, None).as_deref(),
+            startup_hints(None, &["x".into()], &[], None, None, None).as_deref(),
             Some("x")
         );
 
         // **只有记忆降级**也要出（别的源全空不能把它吞掉）。
         assert_eq!(
-            startup_hints(None, &[], None, None, Some("mem".into())).as_deref(),
+            startup_hints(None, &[], &[], None, None, Some("mem".into())).as_deref(),
             Some("mem")
         );
     }
@@ -5834,6 +5974,7 @@ mod tests {
             Some("deepseek-chat"),
             None,
             None,
+            None,
             Some(Path::new("/tmp/yushan-tree")),
             Some(Path::new("/tmp/ys-cwd/A")),
             &stats,
@@ -5874,6 +6015,7 @@ mod tests {
             Some("第二条"),
             Some("deepseek"),
             Some("deepseek-chat"),
+            None,
             None,
             None,
             None,
@@ -5928,6 +6070,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &stats,
         )
         .await
@@ -5944,6 +6087,7 @@ mod tests {
         finalize_turn_meta(
             &mut wiring,
             Some("第二条"),
+            None,
             None,
             None,
             None,
@@ -5992,6 +6136,7 @@ mod tests {
             Some(Some(EffortLevel::High)),
             None,
             None,
+            None,
             &stats,
         )
         .await
@@ -6001,6 +6146,7 @@ mod tests {
         // 2) 外层 None ⇒ 不改动（仍是 High）。
         finalize_turn_meta(
             &mut wiring,
+            None,
             None,
             None,
             None,
@@ -6028,6 +6174,7 @@ mod tests {
             Some(None),
             None,
             None,
+            None,
             &stats,
         )
         .await
@@ -6035,6 +6182,111 @@ mod tests {
         assert_eq!(wiring.meta().unwrap().effort, None, "Some(None) 应清除");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `finalize_turn_meta` 的 agent 三态（照 effort）：`Some(Some(..))` 写、`Some(None)` 清、外层 `None` 不动。
+    #[tokio::test]
+    async fn finalize_turn_meta_agent_three_states() {
+        let dir = unique_tmp_dir("finalize_agent");
+        let mut wiring =
+            Wiring::persistent_new(None, Box::new(ys_event::CollectingSink::new()), dir.clone())
+                .await
+                .unwrap();
+        let stats = status::TurnStats::default();
+
+        // 1) Some(Some("reviewer")) ⇒ 写。
+        finalize_turn_meta(
+            &mut wiring,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some("reviewer")),
+            None,
+            None,
+            &stats,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wiring.meta().unwrap().agent.as_deref(), Some("reviewer"));
+
+        // 2) 外层 None ⇒ 不改动（仍是 reviewer）。
+        finalize_turn_meta(
+            &mut wiring,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &stats,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wiring.meta().unwrap().agent.as_deref(),
+            Some("reviewer"),
+            "外层 None 不得改动既有角色"
+        );
+
+        // 3) Some(None) ⇒ 清除。
+        finalize_turn_meta(
+            &mut wiring,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(None),
+            None,
+            None,
+            &stats,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wiring.meta().unwrap().agent, None, "Some(None) 应清除");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--agent <name>`：三模式共用；`--agent <name>` 与 `--resume <id>` 共存可解析；`=` 形态错误。
+    #[test]
+    fn parse_agent_flag_across_modes() {
+        assert_eq!(
+            parse_args(&s(&["--agent", "reviewer"]))
+                .unwrap()
+                .agent
+                .as_deref(),
+            Some("reviewer")
+        );
+        assert_eq!(
+            parse_args(&s(&["-p", "--agent", "reviewer", "do it"]))
+                .unwrap()
+                .agent
+                .as_deref(),
+            Some("reviewer")
+        );
+        assert_eq!(
+            parse_args(&s(&["--json", "--agent", "reviewer", "do it"]))
+                .unwrap()
+                .agent
+                .as_deref(),
+            Some("reviewer")
+        );
+        let both = parse_args(&s(&["--resume", "abc", "--agent", "reviewer"])).unwrap();
+        assert_eq!(both.agent.as_deref(), Some("reviewer"));
+        assert_eq!(both.resume, Resume::Id("abc".into()));
+        assert!(
+            parse_args(&s(&["--agent"])).is_err(),
+            "--agent 缺名字必须 Err"
+        );
+        assert!(
+            parse_args(&s(&["--agent=reviewer"])).is_err(),
+            "--agent= 形态不支持（同 --resume）"
+        );
     }
 
     /// 启动期档位恢复的三态：`meta = None` 或未记录 ⇒ 未设置；记录了 `Some(High)` ⇒ 恢复（不得用 `unwrap_or` 兜底）。

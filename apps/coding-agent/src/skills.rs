@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 /// 扫描期每份 `SKILL.md` 只读的前缀字节数：frontmatter 够用，正文不进启动期内存。
 const HEAD_BYTES: usize = 4096;
 
-/// `/skill-name` 展开时正文的字节上限（安全阀）：正常 `SKILL.md` 远小于此，撞上只可能是坏文件。
-const BODY_CAP_BYTES: usize = 64 * 1024;
+/// 正文加载时按字节上限截断的可见契约口径（`roles.rs` 复用同一上限）。
+pub(crate) const BODY_CAP_BYTES: usize = 64 * 1024;
 
 /// 默认整表字节预算：安全阀口径而非节流阀，**按字节定义、不按字符** —— CJK 的 token 密度会打穿任何字符预算。
 pub const DEFAULT_BUDGET_BYTES: usize = 32 * 1024;
@@ -25,7 +25,7 @@ pub enum Scope {
 
 impl Scope {
     /// 归一优先级：大者胜。**唯一真值** —— 去重与遮蔽诊断都读它。
-    fn priority(self) -> u8 {
+    pub(crate) fn priority(self) -> u8 {
         match self {
             Scope::User => 0,
             Scope::Project => 1,
@@ -33,7 +33,7 @@ impl Scope {
     }
 
     /// 诊断文案里的名字。
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Scope::User => "user",
             Scope::Project => "project",
@@ -153,6 +153,9 @@ fn scan_root(root: &Path, scope: Scope, diags: &mut Vec<String>) -> Vec<SkillEnt
         };
         let fm = parse_frontmatter(&head);
         for (key, ch) in &fm.dropped {
+            if !key.is_skill_key() {
+                continue;
+            }
             diags.push(format!(
                 "skill /{command}: frontmatter 字段 `{}` 的值以 `{ch}` 开头（非字符串），已丢弃",
                 key.as_str()
@@ -177,13 +180,13 @@ fn scan_root(root: &Path, scope: Scope, diags: &mut Vec<String>) -> Vec<SkillEnt
 }
 
 /// 读文件前缀（最多 [`HEAD_BYTES`] 字节）并 lossy 解码：切在多字节字符中间或本身是二进制都不 panic，读失败 ⇒ `None`。
-fn read_head(path: &Path) -> Option<String> {
+pub(crate) fn read_head(path: &Path) -> Option<String> {
     let buf = read_prefix(path, HEAD_BYTES).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// **有界读**：从 `path` 至多读 `limit` 字节，扫描（[`read_head`]）与正文加载（[`load_body`]）的唯一读入口；不预读文件长度，故 `metadata()` 撒谎也不会越界。
-fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
     let mut buf = vec![0u8; limit];
     let mut filled = 0usize;
@@ -387,11 +390,14 @@ pub fn expand_invocation(text: &str, skills: &[SkillEntry]) -> Option<String> {
 
 /// 被消费的 key。其余 key（`version` / `metadata` / `license` / `argument-hint` …）整体忽略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Key {
+pub(crate) enum Key {
     Name,
     Description,
     DisableModelInvocation,
     UserInvocable,
+    Tools,
+    Model,
+    Effort,
 }
 
 impl Key {
@@ -401,16 +407,30 @@ impl Key {
             "description" => Self::Description,
             "disable-model-invocation" => Self::DisableModelInvocation,
             "user-invocable" => Self::UserInvocable,
+            "tools" => Self::Tools,
+            "model" => Self::Model,
+            "effort" => Self::Effort,
             _ => return None,
         })
     }
 
-    fn as_str(self) -> &'static str {
+    /// 是否是 skill 自己消费的 key（角色专用三键对 skill 而言是未知 key，不得产诊断）。
+    fn is_skill_key(self) -> bool {
+        matches!(
+            self,
+            Self::Name | Self::Description | Self::DisableModelInvocation | Self::UserInvocable
+        )
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Name => "name",
             Self::Description => "description",
             Self::DisableModelInvocation => "disable-model-invocation",
             Self::UserInvocable => "user-invocable",
+            Self::Tools => "tools",
+            Self::Model => "model",
+            Self::Effort => "effort",
         }
     }
 }
@@ -461,19 +481,26 @@ impl Pending {
                     fm.user_invocable = flag;
                 }
             }
+            Key::Tools => fm.tools = Some(value),
+            Key::Model => fm.model = Some(value),
+            Key::Effort => fm.effort = Some(value),
         }
     }
 }
 
-/// 解析出的 frontmatter（私有 —— 对外只暴露 [`SkillEntry`]）。
+/// 解析出的 frontmatter（对外只暴露 [`SkillEntry`] 与 `roles.rs` 的 `RoleDef`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Frontmatter {
-    name: Option<String>,
-    description: Option<String>,
-    model_visible: bool,
-    user_invocable: bool,
+pub(crate) struct Frontmatter {
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) model_visible: bool,
+    pub(crate) user_invocable: bool,
+    /// 角色定义专用三键（skill 侧忽略）。
+    pub(crate) tools: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
     /// 值形态非法（`[` / `{` 开头）被丢弃的字段，供 `scan` 产诊断。
-    dropped: Vec<(Key, char)>,
+    pub(crate) dropped: Vec<(Key, char)>,
 }
 
 impl Default for Frontmatter {
@@ -484,13 +511,16 @@ impl Default for Frontmatter {
             description: None,
             model_visible: true,
             user_invocable: true,
+            tools: None,
+            model: None,
+            effort: None,
             dropped: Vec::new(),
         }
     }
 }
 
-/// 解析一份文件的前缀（或整份文件）：只认块内的 4 个 key，`command` 不来自 frontmatter。
-fn parse_frontmatter(head: &str) -> Frontmatter {
+/// 解析一份文件的前缀（或整份文件）：只认块内的 7 个 key，`command` 不来自 frontmatter。
+pub(crate) fn parse_frontmatter(head: &str) -> Frontmatter {
     match frontmatter_block(head) {
         Some((block, _)) => parse_block(block),
         None => Frontmatter::default(),
@@ -643,7 +673,7 @@ fn parse_bool(text: &str) -> Option<bool> {
 }
 
 /// trim 后非空则取出（`description` 与 `name` 共用）。
-fn non_empty(value: Option<&str>) -> Option<String> {
+pub(crate) fn non_empty(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -908,6 +938,27 @@ mod tests {
         let (entry, diags) = scan_one("quoted-flow", "---\ndescription: \"[a, b]\"\n---\n正文\n");
         assert_eq!(entry.description, "[a, b]");
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 角色专用三键对 skill 是未知 key：不影响 skill 的表面、也不产诊断（含 `tools: [a, b]` 的流集合形态）。
+    #[test]
+    fn test_role_keys_are_ignored_by_skill_scan() {
+        let (entry, diags) = scan_one(
+            "role-keys",
+            "---\ndescription: 有描述\ntools: read, grep\nmodel: glm-5\neffort: high\n---\n正文\n",
+        );
+        assert_eq!(entry.description, "有描述");
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let (entry, diags) = scan_one(
+            "role-flow",
+            "---\ndescription: 有描述\ntools: [read, grep]\n---\n正文\n",
+        );
+        assert_eq!(entry.description, "有描述");
+        assert!(
+            diags.is_empty(),
+            "skill 侧不得因角色键的流集合值产诊断（既有诊断契约按 skill 自己的 key 过滤）：{diags:?}"
+        );
     }
 
     // ──────────────── 6. 有界读：4 KB 边界切在多字节字符中间 + 非法 UTF-8 ────────────────

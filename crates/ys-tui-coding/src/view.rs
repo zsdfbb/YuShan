@@ -52,6 +52,37 @@ impl ModelEntry {
     }
 }
 
+/// 当前主 agent 的**显示投影**：`current: None` = general（状态行不出现角色段），`order` 是按名升序的可用名清单（Tab 轮转用）。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct AgentView {
+    pub current: Option<String>,
+    pub order: Vec<String>,
+}
+
+impl AgentView {
+    /// 空输入 Tab 轮转的**下一个**名字（`None` = 无自定义角色可轮转）：按 `order` 循环，当前是 general 时取第一个。
+    pub fn next_in_rotation(&self) -> Option<&str> {
+        // 保留名 `general` 不参与轮转（回到它靠循环回头）。
+        let custom: Vec<&str> = self
+            .order
+            .iter()
+            .map(String::as_str)
+            .filter(|n| *n != "general")
+            .collect();
+        if custom.is_empty() {
+            return None;
+        }
+        let next = match self.current.as_deref() {
+            None => 0,
+            Some(cur) => match custom.iter().position(|n| *n == cur) {
+                Some(i) => (i + 1) % (custom.len() + 1),
+                None => 0,
+            },
+        };
+        (next < custom.len()).then(|| custom[next])
+    }
+}
+
 /// coding agent 的显示快照。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodingView {
@@ -105,6 +136,8 @@ pub struct CodingView {
     pub goal: Option<GoalView>,
     /// 右侧栏的内容投影（todo 清单 + subagent 运行状态），**非 `Option`**：随整份视图整表替换；侧栏的**开关**是 UI 本地状态 `App.panel_visible`，不在本字段里。
     pub panel: PanelView,
+    /// 当前角色与可用角色清单的显示投影；`current: None` = general。
+    pub agent: AgentView,
 }
 
 /// 定时循环的**显示投影**（不含任何时刻真值，那在 app 侧）。
@@ -219,6 +252,7 @@ impl Default for CodingView {
             loop_state: None,
             goal: None,
             panel: PanelView::default(),
+            agent: AgentView::default(),
         }
     }
 }
@@ -324,6 +358,8 @@ impl CodingView {
             goal: None,
             // 中性值：侧栏空态（两个空 Vec），用例需要内容时自己填。
             panel: PanelView::default(),
+            // 中性值：general（`current: None`）+ 无可轮转角色。
+            agent: AgentView::default(),
         }
     }
 }
@@ -606,5 +642,71 @@ mod tests {
             };
             assert!(!glyph.is_empty(), "每个变体都有字形");
         }
+    }
+
+    /// `Default` 的 `agent` 是 general（`current: None`）且无可轮转角色，默认视图不带角色段。
+    #[test]
+    fn default_coding_view_has_general_agent() {
+        let agent = CodingView::default().agent;
+        assert_eq!(agent, AgentView::default(), "默认即 AgentView::default");
+        assert_eq!(agent.current, None, "默认 general");
+        assert!(agent.order.is_empty(), "默认无角色清单");
+        assert_eq!(
+            agent.next_in_rotation(),
+            None,
+            "无自定义角色 ⇒ 轮转无下一项"
+        );
+    }
+
+    /// 轮转顺序：general → a → b → general；当前不在 `order` 里时回到第一个；无自定义角色时不轮转。
+    #[test]
+    fn agent_view_rotation_cycles_through_order() {
+        let view = AgentView {
+            current: None,
+            order: vec!["general".into(), "a".into(), "b".into()],
+        };
+        assert_eq!(view.next_in_rotation(), Some("a"), "general → 第一个自定义");
+
+        let view = AgentView {
+            current: Some("a".into()),
+            order: vec!["general".into(), "a".into(), "b".into()],
+        };
+        assert_eq!(view.next_in_rotation(), Some("b"), "a → b");
+
+        let view = AgentView {
+            current: Some("b".into()),
+            order: vec!["general".into(), "a".into(), "b".into()],
+        };
+        assert_eq!(view.next_in_rotation(), None, "b 之后回到 general");
+
+        let view = AgentView {
+            current: Some("gone".into()),
+            order: vec!["general".into(), "a".into()],
+        };
+        assert_eq!(
+            view.next_in_rotation(),
+            Some("a"),
+            "当前已不可用 ⇒ 从头轮转"
+        );
+
+        let bare = AgentView {
+            current: None,
+            order: vec!["general".into()],
+        };
+        assert_eq!(bare.next_in_rotation(), None, "只有 general ⇒ 不轮转");
+        assert_eq!(AgentView::default().next_in_rotation(), None);
+    }
+
+    /// `agent` 必须真参与 `CodingView` 的 `PartialEq`（app 侧靠它决定要不要再推快照）。
+    #[test]
+    fn coding_view_partial_eq_is_sensitive_to_agent() {
+        let a = CodingView::default();
+        let mut b = a.clone();
+        assert_eq!(a, b, "除 agent 外全同 ⇒ 相等");
+        b.agent.current = Some("reviewer".into());
+        assert_ne!(a, b, "只改当前角色 ⇒ 必须判「变了」");
+        let mut c = a.clone();
+        c.agent.order = vec!["general".into(), "reviewer".into()];
+        assert_ne!(a, c, "只改可用清单 ⇒ 仍判「变了」");
     }
 }

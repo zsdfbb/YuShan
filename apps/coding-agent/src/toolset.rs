@@ -1,13 +1,13 @@
 //! 工具装配的唯一接缝：启动期探测一次后端 → 折平插件声明成有序工具表 → 产出降级提示（本模块不 print，与 `capabilities.rs` 同规）。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ys_tool::{Tool, ToolPlugin, sort_plugins};
 use ys_tools_basic::exec::SearchBackends;
 use ys_tools_basic::{
     BashTool, EditTool, FindTool, GrepTool, LsTool, OcrTool, ReadTool, ViewImageTool, WriteTool,
 };
-use ys_tools_web::{WebConfig, WebFetchTool, WebSearchTool};
+use ys_tools_web::{FetchedDir, WebConfig, WebFetchTool, WebSearchTool};
 
 /// 装配顺序的派生量；测试必须用独立的 `EXPECTED_ORDER_FOR_TESTS` 而非本函数，两份真值才能交叉校验。
 #[cfg_attr(not(test), allow(dead_code))]
@@ -74,20 +74,69 @@ fn with_prompt_declaration(plugin: ToolPlugin) -> ToolPlugin {
     plugin.with_prompts(declared)
 }
 
+/// 基础表（11 元）之外父表才追加的工具名清单 —— 角色的允许集不得含它们（否则子表可递归派发）。
+pub const APPENDED_TOOL_NAMES: &[&str] = &[
+    "bash_bg",
+    "subagent_async",
+    "subagent_list",
+    "subagent_send",
+    "todo",
+    "remember",
+];
+
+/// 内置基础工具的名字表（11 元）—— 角色的 `tools` 校验用它判「存在 / 拼错」；用 [`builtin_order`] 而非测试常量，保证与真实装配同源。
+pub(crate) fn builtin_tool_names() -> Vec<String> {
+    builtin_order(Path::new("."), web_stub())
+}
+
+/// 仅需工具**名**的调用（无 IO 语义）用的占位 `WebConfig`：不读 env、不触碰落盘目录。
+fn web_stub() -> WebConfig {
+    WebConfig::offline(FetchedDir::Temp(PathBuf::new()))
+}
+
 /// 探测一次搜索后端，把插件声明折平成有序工具表；该顺序即注册顺序，决定 `ToolRegistry::specs()` 与系统提示词工具清单。
 pub fn build_tools(workspace: &Path, web: WebConfig) -> (Vec<Box<dyn Tool>>, Option<String>) {
+    build_tools_filtered(workspace, web, None)
+}
+
+/// [`build_tools`] 的允许集版本：`allow` 每项按名 retain（**保序子序列**，不排序），`None` = 全给；降级 `hint` 只按过滤后剩下的工具名派生。
+pub fn build_tools_filtered(
+    workspace: &Path,
+    web: WebConfig,
+    allow: Option<&[String]>,
+) -> (Vec<Box<dyn Tool>>, Option<String>) {
     // 探测一次：同一份 `backends` 既进 `grep` / `find` 又出降级提示。
     let backends = SearchBackends::detect();
-    let hint = merge_hints(backends.degraded_hint(), web.degraded_hint());
 
-    let plugins = sort_plugins(builtin_plugins_from(workspace, web, backends))
-        .expect("内置 11 条声明必须通过 sort_plugins 的三条声明期校验");
-    let tools: Vec<Box<dyn Tool>> = plugins
+    let plugins = sort_plugins(builtin_plugins_from(
+        workspace,
+        web.clone(),
+        backends.clone(),
+    ))
+    .expect("内置 11 条声明必须通过 sort_plugins 的三条声明期校验");
+    let mut tools: Vec<Box<dyn Tool>> = plugins
         .into_iter()
         .flat_map(|plugin| plugin.tools)
         .collect();
+    if let Some(allow) = allow {
+        tools.retain(|tool| allow.iter().any(|name| *name == tool.spec().name));
+    }
+    let hint = merge_hints(
+        backends
+            .degraded_hint()
+            .filter(|_| has_any(&tools, &["grep", "find"])),
+        web.degraded_hint()
+            .filter(|_| has_any(&tools, &["websearch", "webfetch"])),
+    );
 
     (tools, hint)
+}
+
+/// 过滤后的表里是否还存在 `names` 中的任一工具。
+fn has_any(tools: &[Box<dyn Tool>], names: &[&str]) -> bool {
+    tools
+        .iter()
+        .any(|tool| names.contains(&tool.spec().name.as_str()))
 }
 
 /// 合并两条彼此独立的启动期降级提示（搜索后端 + web 配置）—— 绝不互相覆盖；两侧都非空时按 `\n` 拼接。
@@ -648,12 +697,107 @@ pub(crate) mod tests {
             fp_tools, 0xf017256b30c9d6f7u64,
             "工具表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
-        // 父表指纹锚：覆盖基础 11 元 + 追加段，补上 `fp_tools` 对追加段 schema 漂移的静默盲区。
+        // 父表指纹锚：覆盖基础 11 元 + 追加段，补上 `fp_tools` 对追加段 schema 漂移的静默盲区（新值随 `subagent_async` 的 `agent` 字段契约）。
         assert_eq!(
-            fp_parent, 0x746521a6e1f6d434_u64,
+            fp_parent, 0x7699afda29b6db80_u64,
             "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 追加段常量本身：6 项且顺序为设计值（与父表真实 push 序列同源的锚留给 assembly 测试）。
+    #[test]
+    fn appended_tool_names_match_design_order() {
+        assert_eq!(
+            APPENDED_TOOL_NAMES,
+            &[
+                "bash_bg",
+                "subagent_async",
+                "subagent_list",
+                "subagent_send",
+                "todo",
+                "remember"
+            ],
+            "追加段名清单的顺序即父表尾段契约"
+        );
+    }
+
+    /// 允许集 ⇒ 基础表的**保序子序列**（不排序、不重排）。
+    #[test]
+    fn filtered_tools_are_ordered_subsequence_of_base_table() {
+        let _guard = env_lock();
+        let dir = unique_dir("filtered_subseq");
+
+        let allow = vec!["ls".to_string(), "read".to_string()];
+        let (tools, _hint) = build_tools_filtered(&dir, offline_web(), Some(&allow));
+        let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
+        assert_eq!(
+            names,
+            vec!["read", "ls"],
+            "过滤后顺序必须跟基础表（`read` 在 `ls` 前），不跟允许集顺序"
+        );
+        let base = expected_order_for_tests();
+        let positions: Vec<usize> = names
+            .iter()
+            .map(|n| {
+                base.iter()
+                    .position(|b| b == n)
+                    .expect("允许集只含基础工具")
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "必须是基础表的保序子序列：{names:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `allow = None` 与 `build_tools` 逐字节相同（工具表 JSON + 降级 hint）。
+    #[test]
+    fn build_tools_filtered_none_is_byte_equal_to_build_tools() {
+        let _guard = env_lock();
+        let dir = unique_dir("filtered_none");
+        let empty_path = unique_dir("filtered_none_path");
+        let _env = set_path(&empty_path);
+
+        let (tools_a, hint_a) = build_tools(&dir, offline_web());
+        let (tools_b, hint_b) = build_tools_filtered(&dir, offline_web(), None);
+        let specs_a: Vec<ys_tool::ToolSpec> = tools_a.iter().map(|t| t.spec()).collect();
+        let specs_b: Vec<ys_tool::ToolSpec> = tools_b.iter().map(|t| t.spec()).collect();
+        assert_eq!(
+            serde_json::to_string(&specs_a).unwrap(),
+            serde_json::to_string(&specs_b).unwrap(),
+            "allow = None 时工具表必须与 build_tools 逐字节相同"
+        );
+        assert_eq!(hint_a, hint_b, "hint 也必须逐字节相同");
+        assert!(
+            hint_a.is_some(),
+            "空 PATH 下应有降级 hint，否则 hint 断言退化为恒真"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty_path);
+    }
+
+    /// 允许集不含任何搜索 / 抓取工具时，hint 不得报搜索后端 / web 降级（R10）。
+    #[test]
+    fn hint_is_derived_from_filtered_tool_names() {
+        let _guard = env_lock();
+        let dir = unique_dir("filtered_hint");
+        let empty_path = unique_dir("filtered_hint_path");
+        let _env = set_path(&empty_path);
+
+        let allow = vec!["read".to_string(), "ls".to_string()];
+        let (tools, hint) = build_tools_filtered(&dir, offline_web(), Some(&allow));
+        let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
+        assert_eq!(names, vec!["read", "ls"]);
+        assert_eq!(
+            hint, None,
+            "无 grep/find 不报搜索后端降级、无 websearch/webfetch 不报 web 降级；hint = {hint:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty_path);
     }
 }

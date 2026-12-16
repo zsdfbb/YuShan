@@ -46,6 +46,8 @@ pub struct AgentFactory {
     memory: Option<Arc<ys_tools_memory::MemoryStore>>,
     /// 当前会话 id 的共享槽 —— 后台工具与 `remember` 共读同一份。
     session: ys_tool::SessionSlot,
+    /// 扫描得到的自定义角色（启动期一次、`Arc` 跨重建共享）：父提示的 `<available_agents>` 与派发期 `plan_for` 同源读它。
+    roles: Arc<Vec<crate::roles::RoleDef>>,
 }
 
 /// [`AgentFactory::build`] 的产物：`agent` 交运行时；`subagent` 交 `app_loop`；`limits` / `hint` 供启动期提示。
@@ -78,6 +80,7 @@ impl AgentFactory {
         subagents_dir: Arc<SubagentsDir>,
         todo: Arc<ys_tools_todo::TodoStore>,
         memory: Option<Arc<ys_tools_memory::MemoryStore>>,
+        roles: Arc<Vec<crate::roles::RoleDef>>,
     ) -> Self {
         Self {
             web,
@@ -93,6 +96,7 @@ impl AgentFactory {
             todo,
             memory,
             session: ys_tool::SessionSlot::new(""),
+            roles,
         }
     }
 
@@ -125,15 +129,34 @@ impl AgentFactory {
         self.todo.clone()
     }
 
-    /// 按 `workspace` 装配：先装工具（`toolset` 是唯一装配接缝），再由工具表派生提示词的工具清单（清单顺序 == 注册顺序）。
+    /// 扫描得到的角色定义（`app_loop` 的角色投影与 `/agent` 切换读同一份）。
+    pub fn roles(&self) -> Arc<Vec<crate::roles::RoleDef>> {
+        self.roles.clone()
+    }
+
+    /// 按 `workspace` 装配 general 视图：逐字节等于 [`build_role`](Self::build_role)`(workspace, None)`。
+    #[allow(dead_code)]
     pub fn build(&self, workspace: &Path) -> Result<BuiltAgent, BuildError> {
+        self.build_role(workspace, None)
+    }
+
+    /// 按 `workspace` + 角色装配：`role = None` ⇒ general（与今天逐字节相同），`Some(def)` ⇒ 父表 = 基础 11 元按 `def.tools` 过滤 + 追加段恒在、父提示带 `<role>`；子/explore 视图同源过滤。
+    pub fn build_role(
+        &self,
+        workspace: &Path,
+        role: Option<&crate::roles::RoleDef>,
+    ) -> Result<BuiltAgent, BuildError> {
         // 作用域随工作区重算：会话内 `/resume` 换工作区后记忆必须换读那一份 `MEMORY.md`。
         if let Some(memory) = &self.memory {
             memory.reopen(&crate::config::Config::memory_roots(workspace));
         }
 
-        // 子 agent 的工具表 = 基础 11 元表（**去掉派发工具**）—— 结构上不可能递归。
-        let (base_tools, hint) = toolset::build_tools(workspace, self.web.clone());
+        // 子 agent 的工具表 = 基础 11 元（按角色允许集过滤；`None` 时逐字节同 `build_tools`）—— 永远无追加段。
+        let (base_tools, hint) = toolset::build_tools_filtered(
+            workspace,
+            self.web.clone(),
+            role.and_then(|def| def.tools.as_deref()),
+        );
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
         let child_prompt = prompt::build_system_prompt(workspace, &child_specs, &self.catalogue);
 
@@ -160,12 +183,94 @@ impl AgentFactory {
             self.subagent_live.clone(),
         )
         .with_explore_prompt(explore_prompt)
+        .with_roles(self.roles.clone(), self.catalogue.clone())
         .with_handles(self.subagent_handles.clone())
         // 与后台工具 / `remember` 共用同一份会话槽：`/new` / `/resume` 写槽即同时刷新子 agent 结果的会话归属。
         .with_session(self.session.clone());
 
-        // 父表 = 基础 11 元 + `bash_bg` + 派发工具 + `todo` **追加末位**（追加段只能长在子表之后 ⇒ 父 JSON 仍以子 JSON 去末尾 `]` 开头；后台结果由注册表主动投递，故无 `bash_poll`）。
-        let mut tools: Vec<Box<dyn Tool>> = base_tools;
+        // 父表 = 子表 + 追加段末位（追加段恒在，过滤只作用于基础 11 元）。
+        let tools = self.append_parent_tools(workspace, base_tools);
+        let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
+        // `run_start` 的工具元数据：名字 + spec 的 JSON 字节数（不记内容）。
+        let tool_specs: Vec<(String, usize)> = specs
+            .iter()
+            .map(|spec| {
+                (
+                    spec.name.clone(),
+                    serde_json::to_string(spec)
+                        .map(|json| json.len())
+                        .unwrap_or(0),
+                )
+            })
+            .collect();
+
+        // `<available_agents>` 列全部自定义角色（按名升序；`def` 自己也在列）；空角色集 ⇒ `None`（不渲染）。
+        let roster: Option<Vec<(String, String)>> = if self.roles.is_empty() {
+            None
+        } else {
+            let mut roster: Vec<(String, String)> = self
+                .roles
+                .iter()
+                .map(|def| (def.name.clone(), def.description.clone()))
+                .collect();
+            roster.sort();
+            Some(roster)
+        };
+        // `general` 且无自定义角色 ⇒ `tail = None`（逐字节同今天）；有自定义角色 ⇒ 只渲染 `<available_agents>`。
+        let role_tool_names: Vec<String> = child_specs.iter().map(|s| s.name.clone()).collect();
+        let tail = match role {
+            Some(def) => Some(prompt::RoleTail {
+                name: &def.name,
+                source: &def.path,
+                tools: &role_tool_names,
+                body: &def.prompt,
+                agents: roster.as_deref(),
+            }),
+            None => roster.as_ref().map(|agents| prompt::RoleTail {
+                name: "",
+                source: Path::new(""),
+                tools: &[],
+                body: "",
+                agents: Some(agents.as_slice()),
+            }),
+        };
+        let system_prompt = prompt::build_system_prompt_with_tail(
+            workspace,
+            &specs,
+            &self.catalogue,
+            tail.as_ref(),
+            self.channel.as_deref(),
+        );
+
+        // **压缩耦合修正**（设计 §选择理由 E）：量一次每轮固定开销交给 `BasicLoop`。
+        let mut limits = self.limits.clone();
+        limits.fixed_prompt_tokens = fixed_prompt_tokens(&system_prompt, &specs);
+
+        let agent = crate::build_agent(
+            system_prompt,
+            workspace.to_path_buf(),
+            tools,
+            limits.clone(),
+        )?;
+        Ok(BuiltAgent {
+            agent,
+            subagent,
+            limits,
+            hint,
+            tool_specs,
+            #[cfg(test)]
+            parent_specs: specs,
+            #[cfg(test)]
+            child_specs,
+        })
+    }
+
+    /// 在子表后追加父表专属工具（顺序是契约：只会往后长）。
+    fn append_parent_tools(
+        &self,
+        workspace: &Path,
+        mut tools: Vec<Box<dyn Tool>>,
+    ) -> Vec<Box<dyn Tool>> {
         if let Some(context) = &self.backgrounds {
             // 父表的 `bash` 换成挂后台能力的版本（超时不杀进程组，过继给注册表）：**位置不能动**（仍在原位，否则前缀契约失败）。
             if let Some(bash) = tools.iter_mut().find(|t| t.spec().name == "bash") {
@@ -193,47 +298,7 @@ impl AgentFactory {
                 self.session.clone(),
             ));
         }
-        let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
-        // `run_start` 的工具元数据：名字 + spec 的 JSON 字节数（不记内容）。
-        let tool_specs: Vec<(String, usize)> = specs
-            .iter()
-            .map(|spec| {
-                (
-                    spec.name.clone(),
-                    serde_json::to_string(spec)
-                        .map(|json| json.len())
-                        .unwrap_or(0),
-                )
-            })
-            .collect();
-        let system_prompt = prompt::build_system_prompt_for_channel(
-            workspace,
-            &specs,
-            &self.catalogue,
-            self.channel.as_deref(),
-        );
-
-        // **压缩耦合修正**（设计 §选择理由 E）：量一次每轮固定开销交给 `BasicLoop`。
-        let mut limits = self.limits.clone();
-        limits.fixed_prompt_tokens = fixed_prompt_tokens(&system_prompt, &specs);
-
-        let agent = crate::build_agent(
-            system_prompt,
-            workspace.to_path_buf(),
-            tools,
-            limits.clone(),
-        )?;
-        Ok(BuiltAgent {
-            agent,
-            subagent,
-            limits,
-            hint,
-            tool_specs,
-            #[cfg(test)]
-            parent_specs: specs,
-            #[cfg(test)]
-            child_specs,
-        })
+        tools
     }
 }
 
@@ -278,6 +343,7 @@ mod tests {
             Arc::new(SubagentsDir::at(base.join("subagents"), false)),
             ys_tools_todo::TodoStore::open(Some(&base.join("assembly-test.todo.json"))),
             None,
+            Arc::new(Vec::new()),
         )
         .with_backgrounds(backgrounds)
     }
@@ -298,6 +364,7 @@ mod tests {
             Arc::new(SubagentsDir::at(base.join("subagents"), false)),
             ys_tools_todo::TodoStore::open(Some(&base.join("assembly-test.todo.json"))),
             Some(ys_tools_memory::MemoryStore::open(&[])),
+            Arc::new(Vec::new()),
         )
         .with_backgrounds(backgrounds)
     }
@@ -501,6 +568,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// 带自定义角色的工厂：`roles` 非空 ⇒ `general` 的提示也带 `<available_agents>`（只改提示，不改表）。
+    fn factory_with_roles(base: &Path, roles: Vec<crate::roles::RoleDef>) -> AgentFactory {
+        let web = WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
+        let catalogue = crate::skills::catalogue(Vec::new(), crate::skills::Budget::default());
+        let backgrounds = BackgroundContext::new(
+            Arc::new(BackgroundTasks::new(base.join("bg"), BgLimits::default())),
+            SessionSlot::new("assembly-test"),
+        );
+        AgentFactory::new(
+            web,
+            catalogue,
+            RunLimits::default(),
+            Duration::from_secs(30),
+            Arc::new(SubagentsDir::at(base.join("subagents"), false)),
+            ys_tools_todo::TodoStore::open(Some(&base.join("assembly-test.todo.json"))),
+            None,
+            Arc::new(roles),
+        )
+        .with_backgrounds(backgrounds)
+    }
+
+    /// 合成角色定义（不落盘）：断言 `build_role` 的表 / 提示派生用。
+    fn role_def(name: &str, tools: Option<Vec<&str>>) -> crate::roles::RoleDef {
+        crate::roles::RoleDef {
+            name: name.to_string(),
+            label: name.to_string(),
+            description: format!("{name} role"),
+            tools: tools.map(|list| list.into_iter().map(str::to_string).collect()),
+            model: None,
+            effort: None,
+            prompt: format!("You are the {name}."),
+            path: PathBuf::from(format!("/agents/{name}/AGENT.md")),
+            scope: crate::skills::Scope::Project,
+        }
+    }
+
+    /// **M1**：`build_role(ws, None)` == `build(ws)`（逐字节：两表 JSON、`fixed_prompt_tokens`、`tool_specs`、`hint`）。
+    #[test]
+    fn build_role_none_is_byte_equal_to_build() {
+        let base = unique_dir("role_none");
+        let f = factory(&base);
+        let a = f.build(&base).unwrap();
+        let b = f.build_role(&base, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&a.parent_specs).unwrap(),
+            serde_json::to_string(&b.parent_specs).unwrap(),
+            "父表 JSON 必须逐字节相同"
+        );
+        assert_eq!(
+            serde_json::to_string(&a.child_specs).unwrap(),
+            serde_json::to_string(&b.child_specs).unwrap(),
+            "子表 JSON 必须逐字节相同"
+        );
+        assert_eq!(
+            a.limits.fixed_prompt_tokens, b.limits.fixed_prompt_tokens,
+            "fixed_prompt_tokens 必须相同"
+        );
+        assert_eq!(a.hint, b.hint, "降级 hint 必须相同");
+        assert_eq!(a.tool_specs, b.tool_specs, "工具元数据必须相同");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **M5 / M3**：每个角色父表 JSON 以自己的子表 JSON（去末尾 `]`）为前缀；子表永无追加段。
+    #[test]
+    fn role_parent_table_keeps_its_own_child_table_as_byte_prefix() {
+        let base = unique_dir("role_prefix");
+        let roles = vec![
+            role_def("reviewer", Some(vec!["read", "grep", "ls"])),
+            role_def("scout", None),
+        ];
+        let f = factory_with_roles(&base, roles.clone());
+        for def in &roles {
+            let built = f.build_role(&base, Some(def)).unwrap();
+            let parent_json = serde_json::to_string(&built.parent_specs).unwrap();
+            let child_json = serde_json::to_string(&built.child_specs).unwrap();
+            assert!(
+                parent_json.starts_with(&child_json[..child_json.len() - 1]),
+                "角色 {} 的父表必须以自己的子表为前缀",
+                def.name
+            );
+            for appended in toolset::APPENDED_TOOL_NAMES {
+                assert!(
+                    !built.child_specs.iter().any(|s| s.name == *appended),
+                    "角色 {} 的子表不得含追加段 `{appended}`",
+                    def.name
+                );
+            }
+            // 追加段仍恒在父表尾（过滤只作用于基础表）。
+            assert!(
+                built
+                    .parent_specs
+                    .iter()
+                    .any(|s| s.name == "subagent_async"),
+                "角色 {} 的父表必须含追加段",
+                def.name
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **§5**：角色的 `fixed_prompt_tokens` 与 general 不同值（提示多了 `<role>` + 工具表不同）。
+    #[test]
+    fn role_has_its_own_fixed_prompt_tokens() {
+        let base = unique_dir("role_fixed");
+        let def = role_def("reviewer", Some(vec!["read", "grep", "ls"]));
+        let f = factory_with_roles(&base, vec![def.clone()]);
+        let general = f.build_role(&base, None).unwrap();
+        let role = f.build_role(&base, Some(&def)).unwrap();
+        assert_ne!(
+            general.limits.fixed_prompt_tokens, role.limits.fixed_prompt_tokens,
+            "角色固定开销必须与 general 不同"
+        );
+        // 有角色而当前是 general ⇒ 提示多 <available_agents>（只变 fixed_prompt_tokens）。
+        let plain = factory(&base).build_role(&base, None).unwrap();
+        assert_ne!(
+            plain.limits.fixed_prompt_tokens, general.limits.fixed_prompt_tokens,
+            "有自定义角色时 general 的提示应多 <available_agents>"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// `build(workspace)` 重算记忆作用域（`/resume` 换工作区的支撑，设计 §4.3）。
     #[test]
     fn build_rescopes_memory_to_the_new_workspace() {
@@ -537,6 +725,7 @@ mod tests {
             Arc::new(SubagentsDir::at(boot.join("subagents"), false)),
             ys_tools_todo::TodoStore::open(None),
             Some(store.clone()),
+            Arc::new(Vec::new()),
         );
 
         f.build(&a).unwrap();

@@ -948,6 +948,10 @@ fn status_text(app: &App, width: usize) -> String {
             truncate_to_width(&goal.text, GOAL_TEXT_MAX_WIDTH),
         ));
     }
+    // 角色段：在 `[goal]` 后、model 前；general（`current: None`）时**完全不出现**。
+    if let Some(agent) = &app.view.agent.current {
+        segs.push(format!("agent {agent}"));
+    }
     segs.push(app.view.model_label());
     // 「下方有新内容」提示：脱离底部时才有 —— 排在 model 之后，窄终端下先被剥的是常驻读数。
     if app.new_content_below {
@@ -2883,6 +2887,46 @@ mod tests {
             shown.chars().count()
         );
         assert!(!shown.contains('\u{FFFD}'), "不得出现替换字符：{shown}");
+    }
+
+    // ── `agent` 段 ────────────────────────────────────────────────────────
+
+    /// `general`（`current: None`）时状态行**完全不出现**角色段（也按字首断言，防只改文案不改判据）。
+    #[test]
+    fn agent_segment_absent_for_general() {
+        let app = app_with(CodingView::for_test());
+        assert_eq!(app.view.agent.current, None, "for_test 默认 general");
+        let text = status_text(&app, 200);
+        assert!(!text.contains("agent "), "general 不得有 agent 段：{text}");
+        assert!(!text.contains(" ·  · "), "不得留下空段：{text}");
+    }
+
+    /// 有角色时角色段在 `[goal]` 后、model 前；窄屏先丢 model、角色段还留着。
+    #[test]
+    fn agent_segment_sits_between_goal_and_model() {
+        let view = CodingView {
+            goal: Some(GoalView {
+                text: "修好 flaky 测试".to_string(),
+                turns: 3,
+                cap: 200,
+            }),
+            agent: crate::view::AgentView {
+                current: Some("reviewer".into()),
+                order: vec!["general".into(), "reviewer".into()],
+            },
+            ..CodingView::for_test()
+        };
+        let app = app_with(view);
+        let text = status_text(&app, 200);
+        let goal_at = text.find("[goal] 3/200").expect("应有 goal 段");
+        let agent_at = text.find("agent reviewer").expect("应有 agent 段");
+        let model_at = text.find("deepseek-chat").expect("应有 model 段");
+        assert!(goal_at < agent_at && agent_at < model_at, "段序错：{text}");
+
+        // `[goal]` 与 model 之间就是角色段 ⇒ 只到 agent 的宽度下 model 已被剥掉、agent 还在。
+        let up_to_agent = "⏸ Ready · [goal] 3/200 修好 flaky 测试 · agent reviewer";
+        let narrow = status_text(&app, display_width(up_to_agent));
+        assert_eq!(narrow, up_to_agent, "角色段比 model 晚被剥：{narrow}");
     }
 
     /// 回合进行中：`⏳ Working…` 与 model 之后补两个**进度段**（本回合轮号、已用秒数），它是回合内唯一的进度刻度。

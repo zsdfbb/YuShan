@@ -60,6 +60,8 @@ pub enum Request {
     LoopOff,
     /// 设 / 作废跨回合目标（`Some` = 设，`None` = `/goal clear`）：**不起回合**，只改 app 侧状态。
     SetGoal { text: Option<String> },
+    /// 切主 agent；`None` = 回到 general。
+    SetAgent { name: Option<String> },
 }
 
 /// app → UI 的出站消息；`V` 是产品视图类型，故用标准 derive 自动为 `V` 加 serde 约束。
@@ -292,6 +294,33 @@ mod tests {
             Request::SetGoal { text: None },
             Request::SetGoal { .. }
         ));
+    }
+
+    /// `Some(name)` 与 `None`（回 general）往返保真，且线格式钉住变体名 `SetAgent` 与字段名 `name`。
+    #[test]
+    fn set_agent_roundtrips_through_json() {
+        assert_roundtrip(&Request::SetAgent {
+            name: Some("reviewer".into()),
+        });
+        assert_roundtrip(&Request::SetAgent { name: None });
+
+        let json = serde_json::to_string(&Request::SetAgent {
+            name: Some("reviewer".into()),
+        })
+        .unwrap();
+        assert!(json.contains("\"SetAgent\""), "变体名变化：{json}");
+        assert!(json.contains("\"name\":\"reviewer\""), "字段名变化：{json}");
+    }
+
+    /// `Option` 必须真参与比较：切某角色与回 general 是两个不同的请求。
+    #[test]
+    fn set_agent_variants_differ() {
+        assert_ne!(
+            Request::SetAgent {
+                name: Some("reviewer".into())
+            },
+            Request::SetAgent { name: None },
+        );
     }
 
     #[test]

@@ -25,6 +25,10 @@ use ys_tool::{
 };
 use ys_tools_web::WebConfig;
 
+use crate::prompt::{RoleTail, build_system_prompt_with_tail};
+use crate::roles::RoleDef;
+use crate::skills::Catalogue;
+
 /// 回传摘要的**硬上限**（截断责任在代码，不在提示词）。
 pub const MAX_SUMMARY_BYTES: usize = 8 * 1024;
 /// 每回合派发次数上限（ADR-0022 决策 15；ADR-0029 §5①）。超限返回**响亮的 `Err`**。
@@ -740,6 +744,16 @@ impl EventSink for JournalingSink {
     }
 }
 
+/// 空 skill 目录：未注入 catalogue 时的占位（自定义角色子面不含 skill 段）。
+fn empty_catalogue() -> Catalogue {
+    Catalogue {
+        lines: String::new(),
+        bytes: 0,
+        omitted: 0,
+        entries: Vec::new(),
+    }
+}
+
 /// 按名构造的模型实例缓存，键 = **模型名 + 构建时的有效推理强度**；结果含旧档位实例的风险由键承担（`/effort` 只重建主模型）。
 pub(crate) type SubagentModelCache = Arc<Mutex<HashMap<(String, Option<String>), Arc<dyn Model>>>>;
 
@@ -773,6 +787,10 @@ pub struct AppSubagentRunner<'a> {
     handles: Arc<SubagentHandles>,
     /// 当前会话槽：派发时读它快照会话 id，结果只在同会话内投递。
     session: ys_tool::SessionSlot,
+    /// 扫描得到的自定义角色（派发期按名查同一份定义）；空 ⇒ 只能派发内置两条。
+    roles: Arc<Vec<RoleDef>>,
+    /// skill 目录（自定义角色子面提示的固定段）。
+    catalogue: Catalogue,
 }
 
 impl<'a> AppSubagentRunner<'a> {
@@ -817,7 +835,16 @@ impl<'a> AppSubagentRunner<'a> {
             live,
             handles: Arc::new(SubagentHandles::default()),
             session: ys_tool::SessionSlot::new(""),
+            roles: Arc::new(Vec::new()),
+            catalogue: empty_catalogue(),
         }
+    }
+
+    /// 绑定角色定义与 skill 目录（从 [`SubagentSetup`] 转递）；未注入时只能派发 `general` / `explore`。
+    pub fn with_roles(mut self, roles: Arc<Vec<RoleDef>>, catalogue: Catalogue) -> Self {
+        self.roles = roles;
+        self.catalogue = catalogue;
+        self
     }
 
     /// 绑定会话槽（从 [`SubagentSetup`] 转递）：结果投递与句柄的会话归属都读它（派发时快照）。
@@ -861,6 +888,10 @@ pub struct SubagentSetup {
     handles: Arc<SubagentHandles>,
     /// 当前会话槽：结果只投给同会话（`/new` / `/resume` 后读新值）。
     session: ys_tool::SessionSlot,
+    /// 扫描得到的自定义角色（派发期按名查同一份定义）；空 ⇒ 只能派发内置两条。
+    roles: Arc<Vec<RoleDef>>,
+    /// skill 目录（自定义角色子面提示的固定段）。
+    catalogue: Catalogue,
 }
 
 impl SubagentSetup {
@@ -890,7 +921,16 @@ impl SubagentSetup {
             turn: Arc::new(AtomicU32::new(0)),
             handles: Arc::new(SubagentHandles::default()),
             session: ys_tool::SessionSlot::new(""),
+            roles: Arc::new(Vec::new()),
+            catalogue: empty_catalogue(),
         }
+    }
+
+    /// 绑定角色定义与 skill 目录：`build_role` 注入（自定义角色子面提示 / 派发期 `plan_for` 都读它）。
+    pub fn with_roles(mut self, roles: Arc<Vec<RoleDef>>, catalogue: Catalogue) -> Self {
+        self.roles = roles;
+        self.catalogue = catalogue;
+        self
     }
 
     /// 句柄 `sa{turn}.{n}` 的回合段由此读出：指向**当前**回合（`make_runner` 转递同一个 `Arc`）。
@@ -965,6 +1005,7 @@ impl SubagentSetup {
         .with_turn(self.turn.clone())
         .with_handles(self.handles.clone())
         .with_session(self.session.clone())
+        .with_roles(self.roles.clone(), self.catalogue.clone())
     }
 
     /// 结果投递表（供 app 循环在**回合之间**等它落地）。
@@ -988,9 +1029,22 @@ impl SubagentRunner for AppSubagentRunner<'_> {
         mode: SubagentMode,
         _boundary: Option<&dyn BoundarySource>,
     ) -> Result<String, String> {
-        let resolved = self.resolve_model(model)?;
+        let def = self.plan_for(&mode)?;
+        let role_model = def.as_ref().and_then(|d| d.model.as_deref());
+        // 两个真值只留一个：工具参数与角色定义同时给且不同 ⇒ fail-closed。
+        if let (Some(given), Some(role)) = (model, role_model)
+            && given != role
+        {
+            return Err(format!(
+                "模型冲突：`.yushan/agents/{}/AGENT.md` 写了 `model: {role}`，工具参数又给了 `{given}` —— 二者只能留一个",
+                def.as_ref().map(|d| d.name.as_str()).unwrap_or_default()
+            ));
+        }
+        let effective_model = model.or(role_model);
+        let effort = def.as_ref().and_then(|d| d.effort.as_deref());
+        let resolved = self.resolve_model(effective_model, effort)?;
         self.take_dispatch_slot()?;
-        let child_limits = self.child_limits_for(model, mode);
+        let child_limits = self.child_limits_for(effective_model, mode.clone());
         let results = self.results.clone();
         // 会话归属在**派发时**快照：子 agent 收尾前用户可能已经 `/new` / `/resume`，那时槽里已是新会话。
         let session = self.session.get();
@@ -1127,22 +1181,38 @@ fn render_outcome_text(out: &SubagentOutcome) -> String {
 }
 
 impl AppSubagentRunner<'_> {
+    /// 把 `SubagentMode` 解成角色定义：`General` / `Explore` ⇒ `None`（今天的路径）；未知角色 ⇒ `Err`（父回合不失败）。
+    fn plan_for(&self, mode: &SubagentMode) -> Result<Option<RoleDef>, String> {
+        match mode {
+            SubagentMode::General | SubagentMode::Explore => Ok(None),
+            SubagentMode::Custom(name) => {
+                crate::roles::find(&self.roles, name).map(|def| Some(def.clone()))
+            }
+        }
+    }
+
     /// 按名解析模型（`None` ⇒ 父模型）；fail-closed 纪律只有这一处。
-    fn resolve_model(&self, model: Option<&str>) -> Result<Arc<dyn Model>, String> {
+    fn resolve_model(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Arc<dyn Model>, String> {
         let owned: Option<Arc<dyn Model>> = match model {
             None => None,
             Some(name) => {
-                // 键含构建时档位：`/effort` 只重建主模型，只按名缓存会让同名派发命中旧档位实例。
+                // 键含构建时档位（角色 `effort` 优先，其次本 config 有效强度）：`/effort` 只重建主模型，只按名缓存会让同名派发命中旧档位实例。
                 let key = (
                     name.to_string(),
-                    self.config.and_then(|c| c.effective_reasoning_effort()),
+                    effort
+                        .map(str::to_owned)
+                        .or_else(|| self.config.and_then(|c| c.effective_reasoning_effort())),
                 );
                 if let Some(hit) = self.model_cache.lock().unwrap().get(&key).cloned() {
                     Some(hit)
                 } else {
                     let built = self
                         .config
-                        .and_then(|c| c.build_model_for(name))
+                        .and_then(|c| c.build_model_for(name, effort))
                         .ok_or_else(|| {
                             format!(
                                 "按名指定模型 `{name}` 无法构造（未配置凭证 / 名字非法）—— \
@@ -1203,17 +1273,20 @@ impl AppSubagentRunner<'_> {
         mode: SubagentMode,
         own: Arc<QueueBoundarySource>,
     ) -> ChildTask {
+        let def = self.plan_for(&mode).ok().flatten();
+        let child_budget = match mode {
+            SubagentMode::Explore => self.child_budget.min(EXPLORE_WALL_CLOCK),
+            SubagentMode::General | SubagentMode::Custom(_) => self.child_budget,
+        };
         ChildTask {
             model,
             child_prompt: self.child_prompt.clone(),
             explore_prompt: self.explore_prompt.clone(),
             mode,
+            def,
+            catalogue: self.catalogue.clone(),
             child_limits,
-            // 探索是调查任务，墙钟必须有界：与父预算取 `min`，父配置更紧时听父的。
-            child_budget: match mode {
-                SubagentMode::Explore => self.child_budget.min(EXPLORE_WALL_CLOCK),
-                SubagentMode::General => self.child_budget,
-            },
+            child_budget,
             workspace: self.workspace.clone(),
             web: self.web.clone(),
             dir: self.dir.clone(),
@@ -1232,6 +1305,10 @@ struct ChildTask {
     explore_prompt: String,
     /// 本次派发的用途：决定工具集与系统提示。
     mode: SubagentMode,
+    /// 自定义角色定义（`Custom` 且已知名）；`None` ⇒ 走内置两套提示 / 表。
+    def: Option<RoleDef>,
+    /// skill 目录（自定义角色子面提示的固定段）。
+    catalogue: Catalogue,
     child_limits: RunLimits,
     child_budget: Duration,
     workspace: PathBuf,
@@ -1245,15 +1322,30 @@ struct ChildTask {
     _live: LiveGuard,
 }
 
-/// 按模式产出子 agent 的工具表：探索表从同一张基础表**按名字**去掉 `write` / `edit`，装配接缝仍只有一处。
-fn child_tools(mode: SubagentMode, workspace: &Path, web: WebConfig) -> Vec<Box<dyn Tool>> {
-    let (tools, _hint) = crate::toolset::build_tools(workspace, web);
+/// 子 agent 的工具表：允许集只作用于基础 11 元，追加段永不参与；`Explain`/`General` 逐字同今天。
+fn child_tools(
+    mode: &SubagentMode,
+    def: Option<&RoleDef>,
+    workspace: &Path,
+    web: WebConfig,
+) -> Vec<Box<dyn Tool>> {
     match mode {
-        SubagentMode::General => tools,
-        SubagentMode::Explore => tools
-            .into_iter()
-            .filter(|tool| !matches!(tool.spec().name.as_str(), "write" | "edit"))
-            .collect(),
+        SubagentMode::Explore => {
+            let (tools, _hint) = crate::toolset::build_tools(workspace, web);
+            tools
+                .into_iter()
+                .filter(|tool| !matches!(tool.spec().name.as_str(), "write" | "edit"))
+                .collect()
+        }
+        SubagentMode::Custom(_) => {
+            let (tools, _hint) = crate::toolset::build_tools_filtered(
+                workspace,
+                web,
+                def.and_then(|d| d.tools.as_deref()),
+            );
+            tools
+        }
+        SubagentMode::General => crate::toolset::build_tools(workspace, web).0,
     }
 }
 
@@ -1262,10 +1354,37 @@ impl ChildTask {
     async fn execute(self, prompt: String) -> SubagentOutcome {
         let started = Instant::now();
         let parent_cancelled_probe = self.parent_boundary.clone();
-        let tools = child_tools(self.mode, &self.workspace, self.web.clone());
-        let system_prompt = match self.mode {
+        let tools = child_tools(
+            &self.mode,
+            self.def.as_ref(),
+            &self.workspace,
+            self.web.clone(),
+        );
+        let system_prompt = match &self.mode {
             SubagentMode::General => self.child_prompt.clone(),
             SubagentMode::Explore => self.explore_prompt.clone(),
+            SubagentMode::Custom(_) => {
+                let def = self
+                    .def
+                    .as_ref()
+                    .expect("Custom 模式已由 plan_for 解析出角色定义");
+                let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
+                let tools_names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+                build_system_prompt_with_tail(
+                    &self.workspace,
+                    &specs,
+                    &self.catalogue,
+                    Some(&RoleTail {
+                        name: &def.name,
+                        source: &def.path,
+                        tools: &tools_names,
+                        body: &def.prompt,
+                        // 子表无 `subagent_async` ⇒ 永不渲染 `<available_agents>`。
+                        agents: None,
+                    }),
+                    None,
+                )
+            }
         };
         let mut child = match AgentBuilder::new()
             .tools(tools)
@@ -1744,8 +1863,18 @@ fn journal_json_line(event: &AgentEvent) -> Option<String> {
     Some(line)
 }
 
-/// 解析 `mode` 参数；其余任何值（含非字符串）⇒ `InvalidInput`：静默回退 `general` 会让调用方以为拿到了只读 agent、实际却有写权限。
+/// 解析 `agent`（优先）+ `mode`（旧闭集别名， `bogus` 仍 `InvalidInput`）；非字符串 ⇒ `InvalidInput`：静默回退 `general` 会让调用方以为拿到了只读 agent、实际却有写权限。
 fn parse_subagent_mode(input: &Value) -> Result<SubagentMode, ToolError> {
+    if let Some(agent) = input.get("agent") {
+        return match agent {
+            Value::String(s) if s == "general" => Ok(SubagentMode::General),
+            Value::String(s) if s == "explore" => Ok(SubagentMode::Explore),
+            Value::String(s) if !s.trim().is_empty() => Ok(SubagentMode::custom(s)),
+            other => Err(ToolError::InvalidInput(format!(
+                "`agent` 只能是 `general` / `explore` 或自定义角色名，收到 {other}"
+            ))),
+        };
+    }
     match input.get("mode") {
         None => Ok(SubagentMode::General),
         Some(Value::String(s)) if s == "general" => Ok(SubagentMode::General),
@@ -1786,8 +1915,8 @@ impl Tool for SubagentAsyncTool {
                     "description": {"type": "string", "description": "3-5 word label for the user (shown in the tool line)"},
                     "prompt": {"type": "string", "description": "Complete self-contained task; the sub-agent does NOT see this conversation"},
                     "model": {"type": "string", "description": "Optional model override"},
-                    "mode": {"type": "string", "enum": ["general", "explore"],
-                             "description": "Set to `explore` for a read-only investigation agent that returns findings with exact `path:line` citations and cannot write. It has a hard budget of about 16 rounds and 300s; when either runs out it is told to stop and report what it has. Use it when you have SEVERAL INDEPENDENT exploration questions that would each take many rounds — send them in ONE message so they run in parallel. For one or two small lookups, search directly: spawning an agent costs more than the lookup. Ask each agent ONE cohesive question and state what a complete answer looks like — open-ended audits make it explore without end, and a task with many sub-questions will spend its whole budget without finishing any of them."}
+                    "agent": {"type": "string",
+                             "description": "Optional agent name: omit for a general sub-agent; use `explore` for a read-only investigation agent that returns findings with exact `path:line` citations and cannot write. Explore has a hard budget of about 16 rounds and 300s; when either runs out it is told to stop and report what it has. Use it when you have SEVERAL INDEPENDENT exploration questions that would each take many rounds — send them in ONE message so they run in parallel. For one or two small lookups, search directly: spawning an agent costs more than the lookup. Ask each agent ONE cohesive question and state what a complete answer looks like — open-ended audits make it explore without end, and a task with many sub-questions will spend its whole budget without finishing any of them. Other names refer to custom agents defined in the workspace."}
                 },
                 "required": ["description", "prompt"]
             }),
@@ -2349,22 +2478,63 @@ mod tests {
         ));
     }
 
+    /// `agent` 解析：优先于旧 `mode`；`general` / `explore` 走内置，其余字符串 ⇒ `Custom`。
+    #[test]
+    fn subagent_agent_field_overrides_mode_alias() {
+        assert_eq!(
+            parse_subagent_mode(&serde_json::json!({"agent": "reviewer"})).unwrap(),
+            SubagentMode::custom("reviewer")
+        );
+        assert_eq!(
+            parse_subagent_mode(&serde_json::json!({"agent": "general"})).unwrap(),
+            SubagentMode::General
+        );
+        assert_eq!(
+            parse_subagent_mode(&serde_json::json!({"agent": "explore"})).unwrap(),
+            SubagentMode::Explore
+        );
+        // `agent` 优先于 `mode`（即使二者冲突）。
+        assert_eq!(
+            parse_subagent_mode(&serde_json::json!({"agent": "reviewer", "mode": "explore"}))
+                .unwrap(),
+            SubagentMode::custom("reviewer")
+        );
+        // 旧的 `mode` 仍被接受。
+        assert_eq!(
+            parse_subagent_mode(&serde_json::json!({"mode": "explore"})).unwrap(),
+            SubagentMode::Explore
+        );
+        // 非字符串 / 空串 ⇒ InvalidInput。
+        assert!(matches!(
+            parse_subagent_mode(&serde_json::json!({"agent": 1})).unwrap_err(),
+            ToolError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            parse_subagent_mode(&serde_json::json!({"agent": "  "})).unwrap_err(),
+            ToolError::InvalidInput(_)
+        ));
+    }
+
     /// `mode` 描述必须交代**何时**该用 `explore` 及小查找**不该**派发，否则模型只看到「只读、带引用」，会把它当廉价查找工具。
     #[test]
     fn subagent_mode_description_states_when_to_explore() {
         let tool = SubagentAsyncTool::new();
         let spec = tool.spec();
-        let description = spec.parameters["properties"]["mode"]["description"]
+        let description = spec.parameters["properties"]["agent"]["description"]
             .as_str()
-            .unwrap_or_else(|| panic!("{} 的 mode 描述必须是字符串", spec.name));
+            .unwrap_or_else(|| panic!("{} 的 agent 描述必须是字符串", spec.name));
+        assert!(
+            spec.parameters["properties"].get("mode").is_none(),
+            "schema 只留 `agent`（旧 `mode` 仅解析层兼容）"
+        );
         assert!(
             description.contains("SEVERAL INDEPENDENT exploration questions"),
-            "{} 的 mode 描述须交代触发条件；description = {description}",
+            "{} 的 agent 描述须交代触发条件；description = {description}",
             spec.name
         );
         assert!(
             description.contains("search directly"),
-            "{} 的 mode 描述须交代小查找自己搜；description = {description}",
+            "{} 的 agent 描述须交代小查找自己搜；description = {description}",
             spec.name
         );
     }
@@ -2377,13 +2547,13 @@ mod tests {
         let base = unique_subagent_test_dir("mode_tools");
         let web = || WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
 
-        let general = child_tools(SubagentMode::General, &base, web());
+        let general = child_tools(&SubagentMode::General, None, &base, web());
         let general_names: Vec<String> = general.iter().map(|t| t.spec().name).collect();
         assert_eq!(general_names.len(), 11, "通用子表仍是 11 元");
         assert!(general_names.contains(&"write".to_string()));
         assert!(general_names.contains(&"edit".to_string()));
 
-        let explore = child_tools(SubagentMode::Explore, &base, web());
+        let explore = child_tools(&SubagentMode::Explore, None, &base, web());
         let explore_names: Vec<String> = explore.iter().map(|t| t.spec().name).collect();
         assert_eq!(explore_names.len(), 9, "探索子表应为 9 元");
         assert_eq!(
@@ -2665,7 +2835,8 @@ mod tests {
         type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let recorder = seen.clone();
-        config.set_model_factory_for(move |cfg, name| {
+        config.set_model_factory_for(move |cfg, name, effort| {
+            let _ = (cfg, effort);
             let effort = cfg.effective_reasoning_effort();
             recorder
                 .lock()
@@ -3750,9 +3921,14 @@ mod tests {
         model: Option<&str>,
         mode: SubagentMode,
     ) -> Result<SubagentOutcome, String> {
-        let resolved = runner.resolve_model(model)?;
+        let def = runner.plan_for(&mode)?;
+        let effective_model = model.or_else(|| def.as_ref().and_then(|d| d.model.as_deref()));
+        let resolved = runner.resolve_model(
+            effective_model,
+            def.as_ref().and_then(|d| d.effort.as_deref()),
+        )?;
         runner.take_dispatch_slot()?;
-        let child_limits = runner.child_limits_for(model, mode);
+        let child_limits = runner.child_limits_for(effective_model, mode.clone());
         Ok(runner
             .child_task(
                 resolved,
@@ -4688,5 +4864,118 @@ mod tests {
             matches!(err, ToolError::InvalidInput(_)),
             "缺必填主题应是 InvalidInput；实际 {err:?}"
         );
+    }
+
+    /// 合成角色定义（不落盘）：`agent:"reviewer"` 子表过滤与冲突判据用。
+    fn role_def_for_test(name: &str, tools: Option<Vec<&str>>, model: Option<&str>) -> RoleDef {
+        RoleDef {
+            name: name.to_string(),
+            label: name.to_string(),
+            description: format!("{name} role"),
+            tools: tools.map(|list| list.into_iter().map(str::to_string).collect()),
+            model: model.map(str::to_string),
+            effort: None,
+            prompt: format!("You are the {name}."),
+            path: PathBuf::from(format!("/tmp/roles/{name}/AGENT.md")),
+            scope: crate::skills::Scope::Project,
+        }
+    }
+
+    /// **M3 / M5**：`agent:"reviewer"` 的子表 == 基础 11 元按允许集过滤（保序子序列），且**永无**追加段。
+    #[test]
+    fn custom_agent_child_toolset_is_filtered_base_without_appended() {
+        use ys_tools_web::FetchedDir;
+
+        let base = unique_subagent_test_dir("custom_child_tools");
+        let web = || WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
+        let def = role_def_for_test("reviewer", Some(vec!["read", "ls", "grep"]), None);
+
+        let tools = child_tools(&SubagentMode::custom("reviewer"), Some(&def), &base, web());
+        let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
+        assert_eq!(
+            names,
+            vec!["read", "grep", "ls"],
+            "allow 集过滤必须保序（基础表顺序的保序子序列，M3/M4）"
+        );
+        for n in crate::toolset::APPENDED_TOOL_NAMES {
+            assert!(
+                !names.iter().any(|x| x == n),
+                "自定义角色子表永无追加段名字 {n}；实际 {names:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **M6**：未知角色派发 fail-closed —— `plan_for` 返回 `Err`，**绝不**静默回退 general。
+    #[test]
+    fn custom_agent_unknown_name_is_err_not_general() {
+        let base = unique_subagent_test_dir("custom_unknown");
+        let model = Arc::new(RecordingModel::new("rec"));
+        let runner = AppSubagentRunner::new(
+            Some(model),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+            "child prompt".to_string(),
+            "explore prompt".to_string(),
+            RunLimits::new(2),
+            Duration::from_secs(30),
+            base.clone(),
+            WebConfig::offline(ys_tools_web::FetchedDir::Temp(base.join("fetched"))),
+            Arc::new(SubagentsDir::at(base.join("artifacts"), false)),
+            Arc::new(UsageTotals::default()),
+            None,
+            Arc::new(PendingResults::default()),
+            Arc::new(LiveSubagents::default()),
+        );
+
+        let err = runner
+            .plan_for(&SubagentMode::custom("nope"))
+            .expect_err("未知角色必须 Err");
+        assert!(err.contains("nope"), "Err 正文必须点名未知角色：{err}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 工具 `model` 参数与角色定义 `model` 同时给出且不同 ⇒ `Err`（两个真值只留一个）。
+    #[test]
+    fn custom_agent_model_conflict_is_err() {
+        let base = unique_subagent_test_dir("custom_model_conflict");
+        let model = Arc::new(RecordingModel::new("rec"));
+        let def = role_def_for_test("reviewer", None, Some("role-model"));
+        let roles: Arc<Vec<RoleDef>> = Arc::new(vec![def]);
+        let runner = AppSubagentRunner::new(
+            Some(model),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+            "child prompt".to_string(),
+            "explore prompt".to_string(),
+            RunLimits::new(2),
+            Duration::from_secs(30),
+            base.clone(),
+            WebConfig::offline(ys_tools_web::FetchedDir::Temp(base.join("fetched"))),
+            Arc::new(SubagentsDir::at(base.join("artifacts"), false)),
+            Arc::new(UsageTotals::default()),
+            None,
+            Arc::new(PendingResults::default()),
+            Arc::new(LiveSubagents::default()),
+        )
+        .with_roles(
+            roles,
+            crate::skills::catalogue(Vec::new(), crate::skills::Budget::default()),
+        );
+
+        let err = runner
+            .spawn(
+                "查一下",
+                "label",
+                Some("tool-model"),
+                SubagentMode::custom("reviewer"),
+                None,
+            )
+            .expect_err("双真值冲突必须 Err");
+        assert!(err.contains("冲突"), "Err 正文必须点明模型冲突：{err}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

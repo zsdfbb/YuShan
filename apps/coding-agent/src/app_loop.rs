@@ -21,7 +21,7 @@ use crate::logging;
 use crate::provider::{ApiModel, FetchModelsResult, ModelCache, ProviderRegistry};
 use crate::state::StateStore;
 use crate::status::TurnStats;
-use crate::view::{build_view_with_loop, panel_view};
+use crate::view::{agent_view, build_view_with_loop, panel_view};
 use crate::wiring::Wiring;
 
 /// 共享 sweeper 的 tick 间隔 —— 100ms。
@@ -375,6 +375,7 @@ pub async fn run(
                     loop_state.as_ref().map(|s| s.view(false)),
                     None,
                     panel_view(&todo_store, subagent.as_ref()),
+                    agent_view(&config, &factory.roles()),
                 );
                 last_view = Some(view.clone());
                 // 只写 `last_view` 不写 `last_panel` 会让回合中推送认为「从没推过」⇒ 回合开头立刻推一份陈旧视图。
@@ -437,6 +438,7 @@ pub async fn run(
                     loop_state.as_ref().map(|s| s.view(false)),
                     None,
                     panel_view(&todo_store, subagent.as_ref()),
+                    agent_view(&config, &factory.roles()),
                 );
                 last_view = Some(view.clone());
                 // 侧栏基线同上（`last_view` / `last_panel` 必须同进）。
@@ -476,6 +478,7 @@ pub async fn run(
                     turning_view.clone(),
                     None,
                     panel_view(&todo_store, subagent.as_ref()),
+                    agent_view(&config, &factory.roles()),
                 );
                 last_view = Some(view.clone());
                 // 侧栏基线同上（`last_view` / `last_panel` 必须同进）。
@@ -528,6 +531,7 @@ pub async fn run(
                     idle_view,
                     None,
                     panel_view(&todo_store, subagent.as_ref()),
+                    agent_view(&config, &factory.roles()),
                 );
                 last_view = Some(view.clone());
                 // 侧栏基线同上（`last_view` / `last_panel` 必须同进）。
@@ -558,6 +562,7 @@ pub async fn run(
                         loop_state.as_ref().map(|s| s.view(false)),
                         None,
                         panel_view(&todo_store, subagent.as_ref()),
+                        agent_view(&config, &factory.roles()),
                     );
                     last_view = Some(view.clone());
                     // 侧栏基线同上（`last_view` / `last_panel` 必须同进）。
@@ -931,6 +936,21 @@ pub async fn run(
                 }
             }
 
+            Request::SetAgent { name } => {
+                // 回合边界消费（`request_rx` 只在回合之间被读）；切换不动历史、不写 meta（由下一回合末 `finalize_turn_meta` 落盘）。
+                let before = model_snapshot(&config);
+                lines = apply_agent_switch(
+                    &factory,
+                    &mut agent,
+                    &mut config,
+                    &mut subagent,
+                    &worktree,
+                    &default_workspace,
+                    name.as_deref(),
+                );
+                record_model_change(&mut debug, &debug_session_id, &before, &config, "agent");
+            }
+
             Request::SetEffort { effort } => {
                 // 设置照常保存 + 重建 model；不支持的 provider 由能力函数给出 warning。
                 let before = model_snapshot(&config);
@@ -940,7 +960,7 @@ pub async fn run(
 
             Request::SetContextWindow { tokens } => {
                 let before = model_snapshot(&config);
-                let model = config.model.clone();
+                let model = config.effective_model();
                 lines = capabilities::set_context_window(&mut config, &model, tokens);
                 record_model_change(
                     &mut debug,
@@ -1227,6 +1247,7 @@ pub async fn run(
                         &worktree,
                         &default_workspace,
                         r.workspace.as_deref(),
+                        r.agent.as_deref(),
                     ) {
                         lines.push(msg);
                     }
@@ -1291,6 +1312,7 @@ pub async fn run(
             loop_state.as_ref().map(|s| s.view(false)),
             None,
             panel_view(&todo_store, subagent.as_ref()),
+            agent_view(&config, &factory.roles()),
         );
         last_view = Some(view.clone());
         // 侧栏基线同上（`last_view` / `last_panel` 必须同进）。
@@ -1411,6 +1433,7 @@ fn final_plan_snapshot(store: &ys_tools_todo::TodoStore) -> Vec<String> {
 }
 
 /// 按目标 meta 的 `workspace` 决定是否**重建 agent** 切工作区，返回要附加到输出里的一行（`None` = 维持现状）；四情形：记录在且树在（不同才重建）/ 树已不在（告知 + 保持）/ 无记录且在工作树（切回共享）/ 无记录且已在共享（不动）—— **铁律：目标工作区只来自 meta 记录或共享工作区，绝不回退成调用方 cwd**（那会静默扩大可写根）。
+#[allow(clippy::too_many_arguments)]
 fn apply_resumed_workspace(
     factory: &crate::assembly::AgentFactory,
     agent: &mut Agent,
@@ -1419,6 +1442,7 @@ fn apply_resumed_workspace(
     handle: &WorktreeHandle,
     default_workspace: &Path,
     recorded: Option<&Path>,
+    recorded_agent: Option<&str>,
 ) -> Option<String> {
     let current = handle.get();
     let current_path = current
@@ -1443,23 +1467,104 @@ fn apply_resumed_workspace(
         .map(|b| b.path.clone())
         .unwrap_or_else(|| default_workspace.to_path_buf());
 
-    if crate::same_dir(&current_path, &target_path) {
-        return None; // 已在目标工作区（含「都在共享工作区」）⇒ 不重建。
+    // 判据 = 工作区变 **或** 角色变（不是单一 `same_dir` 早退；G2）。
+    let same_workspace = crate::same_dir(&current_path, &target_path);
+    let same_role = recorded_agent == config.current_agent.as_deref();
+    if same_workspace && same_role {
+        return None;
     }
 
-    match factory.build(&target_path) {
+    // 已删角色 ⇒ 回退 general + 提示；meta 保留原值（用户把定义放回去再 `/resume` 即恢复）。
+    let mut lines: Vec<String> = Vec::new();
+    let role = match recorded_agent {
+        None | Some("general") => None,
+        Some(name) => match crate::roles::find(&factory.roles(), name) {
+            Ok(def) => Some(def.clone()),
+            Err(_) => {
+                lines.push(format!("记录的角色 `{name}` 已不存在，以 general 恢复"));
+                None
+            }
+        },
+    };
+
+    match factory.build_role(&target_path, role.as_ref()) {
         Ok(built) => {
             *agent = built.agent;
             *subagent = Some(built.subagent);
             config.cwd = target_path;
-            let message = match &target {
-                Some(b) => format!("已恢复到工作树：{}（{}）", b.name, b.path.display()),
-                None => format!("已切回共享工作区（{}）", default_workspace.display()),
-            };
-            handle.record(target);
-            Some(message)
+            if !same_workspace {
+                let message = match &target {
+                    Some(b) => format!("已恢复到工作树：{}（{}）", b.name, b.path.display()),
+                    None => format!("已切回共享工作区（{}）", default_workspace.display()),
+                };
+                lines.push(message);
+                handle.record(target);
+            }
+            // 角色真值整体替换：`current_agent` 生效、`meta_agent` 是会话 meta 的应写值（已删角色保留原名，D14 不写回）。
+            config.current_agent = role.as_ref().map(|def| def.name.clone());
+            config.meta_agent = recorded_agent.map(str::to_string);
+            config.role_model = role.as_ref().and_then(|def| def.model.clone());
+            config.role_effort = role
+                .as_ref()
+                .and_then(|def| def.effort.as_deref())
+                .and_then(|s| s.parse().ok());
         }
-        Err(e) => Some(format!("警告：无法切换到工作区（{e}），保持当前工作区不变")),
+        Err(e) => lines.push(format!("警告：无法切换到工作区（{e}），保持当前工作区不变")),
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+/// 主 agent 切换（`Request::SetAgent` 臂）：`None` / `general` / 空串 ⇒ 回 `general`；未知名 ⇒ 一行提示且**状态一字不改**。
+fn apply_agent_switch(
+    factory: &crate::assembly::AgentFactory,
+    agent: &mut Agent,
+    config: &mut Config,
+    subagent: &mut Option<crate::subagent::SubagentSetup>,
+    handle: &WorktreeHandle,
+    default_workspace: &Path,
+    name: Option<&str>,
+) -> Vec<String> {
+    // ET0 归一：`Some("general")` / `Some("")` / `None` 都是回 general（`roles::find` 对它们是 `Err`）。
+    let target = match name.map(str::trim) {
+        None | Some("") | Some("general") => None,
+        Some(other) => match crate::roles::find(&factory.roles(), other) {
+            Ok(def) => Some(def.clone()),
+            Err(msg) => return vec![msg],
+        },
+    };
+    if target.as_ref().map(|d| d.name.clone()) == config.current_agent {
+        let shown = target
+            .as_ref()
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "general".to_string());
+        return vec![format!("agent: {shown}（未变）")];
+    }
+    let workspace = handle
+        .get()
+        .map(|b| b.path)
+        .unwrap_or_else(|| default_workspace.to_path_buf());
+    match factory.build_role(&workspace, target.as_ref()) {
+        Ok(built) => {
+            *agent = built.agent;
+            *subagent = Some(built.subagent);
+            config.current_agent = target.as_ref().map(|d| d.name.clone());
+            config.meta_agent = config.current_agent.clone();
+            config.role_model = target.as_ref().and_then(|d| d.model.clone());
+            config.role_effort = target
+                .as_ref()
+                .and_then(|d| d.effort.as_deref())
+                .and_then(|s| s.parse().ok());
+            let shown = target
+                .as_ref()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "general".to_string());
+            vec![format!("agent: {shown}")]
+        }
+        Err(e) => vec![format!("警告：无法切换到角色（{e}），保持当前角色不变")],
     }
 }
 
@@ -1524,7 +1629,7 @@ struct ModelSnapshot {
 fn model_snapshot(config: &Config) -> ModelSnapshot {
     ModelSnapshot {
         provider: config.provider.clone(),
-        model: Some(config.model.clone()),
+        model: Some(config.effective_model()),
         effort: config.effective_reasoning_effort(),
     }
 }
@@ -1555,7 +1660,7 @@ fn record_model_change(
     fields.insert(
         "reasoning_effort".into(),
         serde_json::json!(config.current_compat().effort_for(
-            &config.model,
+            &config.effective_model(),
             config.effective_reasoning_effort().as_deref()
         )),
     );
@@ -1676,6 +1781,8 @@ async fn run_turn_chain(
                         Some(ctx.thinking_visible),
                         // TUI 模式：档位随回合末写穿会话 meta。
                         Some(ctx.config.effort),
+                        // 角色三态：写的是 `meta_agent`（`--agent` 只改 `current_agent` ⇒ 不写回 meta，D14）。
+                        Some(ctx.config.meta_agent.as_deref()),
                         ws.as_ref().map(|b| b.path.as_path()),
                         // 启动 cwd 三模式都写（与工作区绑定无关，仅供外部工具筛选会话）。
                         Some(ctx.config.cwd.as_path()),
@@ -2211,6 +2318,28 @@ mod tests {
         spawn_app_loop_with(model, persistent, prefilled, |_, _| {}).await
     }
 
+    /// 带角色定义的 harness（`SetAgent` / 角色投影用例用）。
+    async fn spawn_app_loop_with_roles(
+        model: Box<dyn Model>,
+        roles: Vec<crate::roles::RoleDef>,
+    ) -> Harness {
+        spawn_app_loop_full(
+            model,
+            false,
+            Vec::new(),
+            |_, _| {},
+            |b| b,
+            |_| None,
+            None,
+            false,
+            false,
+            false,
+            None,
+            roles,
+        )
+        .await
+    }
+
     /// 允许起循环前改写 `Config`（第二个参数是临时目录，可往里写 `config.json`）—— 供「窗口每回合刷新」用。
     async fn spawn_app_loop_with(
         model: Box<dyn Model>,
@@ -2230,6 +2359,7 @@ mod tests {
             false,
             false,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -2252,6 +2382,7 @@ mod tests {
             true,
             false,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -2274,6 +2405,7 @@ mod tests {
             true,
             false,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -2301,6 +2433,7 @@ mod tests {
             true,
             true,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -2319,6 +2452,7 @@ mod tests {
             true,
             true,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -2340,6 +2474,8 @@ mod tests {
         with_backgrounds: bool,
         // 记忆真值（`None` = 空 store + 开关关 ⇒ 父表 15 元、永不注入）。
         memory: Option<Vec<ys_tools_memory::MemoryEntry>>,
+        // 角色定义（`SetAgent` / 角色投影用例注入）。
+        roles: Vec<crate::roles::RoleDef>,
     ) -> Harness {
         let tmp = TempDir::new("harness");
         let subagent = subagent(&tmp.0);
@@ -2468,6 +2604,7 @@ mod tests {
                     store
                 })
             },
+            Arc::new(roles),
         );
         // 共享工作区 = harness 临时目录（生产侧是进程启动目录）。
         let default_workspace = tmp.0.clone();
@@ -4660,6 +4797,7 @@ mod tests {
             false,
             false,
             None,
+            Vec::new(),
         )
         .await;
 
@@ -4773,6 +4911,7 @@ mod tests {
             false,
             false,
             None,
+            Vec::new(),
         )
         .await;
 
@@ -4830,6 +4969,7 @@ mod tests {
             false,
             false,
             None,
+            Vec::new(),
         )
         .await;
 
@@ -5195,6 +5335,15 @@ mod tests {
         binding: Option<WorktreeBinding>,
         script: impl Fn(&MockModel) + Send + Sync + 'static,
     ) -> Harness {
+        spawn_for_workspace_with_roles(binding, Vec::new(), script).await
+    }
+
+    /// 同 [`spawn_for_workspace`]，但注入角色定义（`/resume` 换角色的 M12 用例用）。
+    async fn spawn_for_workspace_with_roles(
+        binding: Option<WorktreeBinding>,
+        roles: Vec<crate::roles::RoleDef>,
+        script: impl Fn(&MockModel) + Send + Sync + 'static,
+    ) -> Harness {
         spawn_app_loop_full(
             Box::new(MockModel::new("initial")),
             true,
@@ -5215,6 +5364,7 @@ mod tests {
             false,
             false,
             None,
+            roles,
         )
         .await
     }
@@ -5636,6 +5786,7 @@ mod tests {
             true,
             false,
             None,
+            Vec::new(),
         )
         .await;
 
@@ -5728,6 +5879,7 @@ mod tests {
             true,
             false,
             None,
+            Vec::new(),
         )
         .await;
         h.requests.send(prompt("hi")).await.unwrap();
@@ -6385,6 +6537,7 @@ mod tests {
             true,
             false,
             None,
+            Vec::new(),
         )
         .await
     }
@@ -7419,6 +7572,7 @@ mod tests {
                 "build-rule",
                 "构建用 ./scripts/cargo-build.sh，别用裸 cargo",
             )]),
+            Vec::new(),
         )
         .await;
 
@@ -8007,6 +8161,7 @@ mod tests {
             false,
             false,
             None,
+            Vec::new(),
         )
         .await;
 
@@ -8404,5 +8559,216 @@ mod tests {
             Some(ContentBlock::Text { text }) => text.clone(),
             other => panic!("应为文本块，得到 {other:?}"),
         }
+    }
+
+    /// 合成角色定义（不落盘）：`SetAgent` / 角色投影用例用。
+    fn role_def_for_test(name: &str, tools: Option<Vec<&str>>) -> crate::roles::RoleDef {
+        crate::roles::RoleDef {
+            name: name.to_string(),
+            label: name.to_string(),
+            description: format!("{name} role"),
+            tools: tools.map(|list| list.into_iter().map(str::to_string).collect()),
+            model: None,
+            effort: None,
+            prompt: format!("You are the {name}."),
+            path: PathBuf::from(format!("/tmp/roles/{name}/AGENT.md")),
+            scope: crate::skills::Scope::Project,
+        }
+    }
+
+    /// **M6**：`/agent nope` 未知角色 ⇒ 一行提示，状态（角色 / 视图 / 历史）**一字不动**；ET0：`Some("general")` 归一（不报未知）。
+    #[tokio::test]
+    async fn set_agent_unknown_is_reported_without_state_change() {
+        let model = MockModel::new("mock");
+        let mut h = spawn_app_loop_with_roles(
+            Box::new(model),
+            vec![role_def_for_test("reviewer", Some(vec!["read", "ls"]))],
+        )
+        .await;
+
+        // 首个请求就发未知名：`Output` + 刷新后的 `View` 一并回来。
+        h.requests
+            .send(Request::SetAgent {
+                name: Some("nope".into()),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let out = msgs
+            .iter()
+            .find_map(|m| match m {
+                Outbound::Output(text) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("未知角色必须有一行提示");
+        assert!(out.contains("未知角色") && out.contains("nope"), "{out}");
+        let view = take_view(&mut msgs);
+        assert_eq!(view.agent.current, None, "未知名不得改当前角色");
+        assert_eq!(
+            view.agent.order,
+            vec!["general", "reviewer"],
+            "可用角色清单（general + 自定义按名升序）"
+        );
+
+        // ET0：`Some("general")` 归一为回 general（不该报「未知角色 general」）。
+        h.requests
+            .send(Request::SetAgent {
+                name: Some("general".into()),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let out = msgs
+            .iter()
+            .find_map(|m| match m {
+                Outbound::Output(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert!(
+            !out.contains("未知角色"),
+            "general 必须归一，不得报未知：{out}"
+        );
+        let view = take_view(&mut msgs);
+        assert_eq!(view.agent.current, None);
+    }
+
+    /// **M9 / M6**：`SetAgent` 成功 ⇒ 角色投影切换到新角色，历史一字不动（不得 `append_message`）。
+    #[tokio::test]
+    async fn set_agent_switches_projection_and_keeps_history() {
+        let model = MockModel::new("mock");
+        model.push_text("ok");
+        let mut h = spawn_app_loop_with_roles(
+            Box::new(model),
+            vec![role_def_for_test("reviewer", Some(vec!["read", "ls"]))],
+        )
+        .await;
+
+        h.requests.send(prompt("hi")).await.unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let _ = take_view(&mut msgs);
+
+        h.requests
+            .send(Request::SetAgent {
+                name: Some("reviewer".into()),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let view = take_view(&mut msgs);
+        assert_eq!(view.agent.current.as_deref(), Some("reviewer"));
+        // 历史仍在：回合 1 的 user+assistant 没被切换清掉。
+        let history_len = view.message_count;
+        assert!(
+            history_len >= 2,
+            "切换不得动历史：message_count={history_len}"
+        );
+
+        // 回 general 亦归零角色投影。
+        h.requests
+            .send(Request::SetAgent {
+                name: Some("general".into()),
+            })
+            .await
+            .unwrap();
+        let view = take_view(&mut collect_until_view(&mut h).await);
+        assert_eq!(view.agent.current, None, "回 general 后无角色段");
+        assert_eq!(view.message_count, history_len, "回 general 也不得动历史");
+    }
+
+    /// **M15**：`/new` 保留当前角色（工具表与视图投影都不变）。
+    #[tokio::test]
+    async fn new_session_keeps_current_agent() {
+        let model = MockModel::new("mock");
+        model.push_text("ok");
+        let mut h = spawn_app_loop_with_roles(
+            Box::new(model),
+            vec![role_def_for_test("reviewer", Some(vec!["read", "ls"]))],
+        )
+        .await;
+
+        h.requests
+            .send(Request::SetAgent {
+                name: Some("reviewer".into()),
+            })
+            .await
+            .unwrap();
+        let view = take_view(&mut collect_until_view(&mut h).await);
+        assert_eq!(view.agent.current.as_deref(), Some("reviewer"));
+
+        h.requests.send(Request::NewSession).await.unwrap();
+        let view = take_view(&mut collect_until_view(&mut h).await);
+        assert_eq!(
+            view.agent.current.as_deref(),
+            Some("reviewer"),
+            "`/new` 只换会话，不清角色（D15）"
+        );
+    }
+
+    /// **M12**：同工作区、不同角色的 `/resume` 也必须重建 —— 角色真的换过来（视图投影与工具表变）。
+    #[tokio::test]
+    async fn resume_same_workspace_different_agent_switches_role() {
+        let roles = vec![
+            role_def_for_test("reviewer", Some(vec!["read", "ls"])),
+            role_def_for_test("planner", Some(vec!["read", "todo"])),
+        ];
+        let mut h = spawn_for_workspace_with_roles(None, roles, |m| m.push_text("done")).await;
+
+        // 目标会话：与当前共用同一工作区（`meta.workspace = None` = 共享）但角色是 `reviewer`。
+        let mut meta = ys_session::SessionMeta::new(0);
+        meta.agent = Some("reviewer".into());
+        write_target_session(&h, "same-ws-other-role", &meta, &[user_message("prior")]);
+
+        h.requests
+            .send(Request::ResumeSession {
+                target: "same-ws-other-role".into(),
+            })
+            .await
+            .unwrap();
+        let view = take_view(&mut collect_until_view(&mut h).await);
+        assert_eq!(
+            view.agent.current.as_deref(),
+            Some("reviewer"),
+            "同工作区但角色不同 ⇒ /resume 必须重建并换角色（M12 变异靶：早退写回单一 same_dir ⇒ 此断言红）"
+        );
+    }
+
+    /// **N7 已删角色**：目标会话记录的角色已不存在 ⇒ 提示 + 回退 general，会话正常恢复，**meta 保留原值**（不得被清成 None）。
+    #[tokio::test]
+    async fn resume_deleted_agent_falls_back_to_general_keeping_meta() {
+        let roles = vec![role_def_for_test("planner", Some(vec!["read"]))];
+        let mut h = spawn_for_workspace_with_roles(None, roles, |m| m.push_text("done")).await;
+
+        let mut meta = ys_session::SessionMeta::new(0);
+        meta.agent = Some("ghost".into());
+        let target = write_target_session(&h, "deleted-role", &meta, &[user_message("prior")]);
+
+        h.requests
+            .send(Request::ResumeSession {
+                target: "deleted-role".into(),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let view = take_view(&mut msgs);
+        let out = output_text(&msgs);
+        assert!(
+            out.contains("ghost") && out.contains("general"),
+            "已删角色必须提示并回退 general：{out}"
+        );
+        assert_eq!(view.agent.current, None, "回退 general ⇒ 无角色段");
+
+        // meta 保留原值：`/resume` 后第一回合末 `finalize_turn_meta` 仍写 `ghost`（不写回 general，不然用户把定义放回去就再也恢复不到）。
+        h.requests.send(prompt("next")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        let content = std::fs::read_to_string(&target).unwrap_or_default();
+        let first = content.lines().next().unwrap_or("");
+        let saved: ys_session::SessionMeta = serde_json::from_str(first)
+            .unwrap_or_else(|e| panic!("会话首行应为 meta：{e}；content = {content}"));
+        assert_eq!(
+            saved.agent.as_deref(),
+            Some("ghost"),
+            "已删角色 meta 必须保留原值（不得清成 None）"
+        );
     }
 }

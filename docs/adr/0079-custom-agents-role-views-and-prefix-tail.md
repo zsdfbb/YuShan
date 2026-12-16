@@ -1,6 +1,6 @@
 # ADR-0079：自定义 Agent —— 一份定义、两个视图、前缀尾插
 
-- 状态：proposed
+- 状态：accepted
 - 日期：2026-11-05
 - 设计：[`docs/arch/custom-agents/design.md`](../arch/custom-agents/design.md)
 - 上下文：[`docs/arch/custom-agents/context.md`](../arch/custom-agents/context.md)

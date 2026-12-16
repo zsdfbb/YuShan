@@ -501,6 +501,21 @@ mod tests {
         assert_eq!(fs::read_to_string(&backups[0]).expect("读备份"), broken);
     }
 
+    /// drop 后重取排他锁：并行时别的测试 fork 的子进程会短暂继承锁 fd，
+    /// fd 关闭后锁要等那个子进程 exec / 退出才释放，故给一个短窗口重试而不是一次断言。
+    fn reopen_exclusive(dir: &Path) -> StateFile {
+        for _ in 0..200 {
+            match StateFile::open(dir) {
+                Ok(file) => return file,
+                Err(StateError::Locked(_)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Err(err) => panic!("重取排他锁失败：{err:?}"),
+            }
+        }
+        panic!("drop 之后排他锁仍拿不到（等了 2s）");
+    }
+
     #[test]
     fn second_open_is_locked_until_first_dropped() {
         let dir = TempDir::new("lock");
@@ -515,7 +530,7 @@ mod tests {
             other => panic!("第二次 open 应 Locked，实际 {:?}", other.map(|_| "ok")),
         }
         drop(first);
-        StateFile::open(dir.path()).expect("drop 后可再次 open");
+        drop(reopen_exclusive(dir.path()));
     }
 
     #[test]
@@ -541,7 +556,7 @@ mod tests {
         drop(allow);
         drop(status);
         drop(running);
-        StateFile::open(dir.path()).expect("之后排他锁仍能拿到");
+        drop(reopen_exclusive(dir.path()));
     }
 
     #[test]

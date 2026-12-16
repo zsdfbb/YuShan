@@ -266,11 +266,42 @@ fn is_gone(pid: u32) -> bool {
     if ret != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
         return true;
     }
-    // 僵尸仍占 pid 但已不执行；读到就按已结束算，读不到不能当已结束（否则会误升级成 SIGKILL）。
+    is_zombie(pid)
+}
+
+/// 僵尸仍占 pid 但已不执行；读不到不能当已结束（否则会误升级成 SIGKILL）。
+#[cfg(target_os = "macos")]
+fn is_zombie(pid: u32) -> bool {
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            &mut info as *mut libc::proc_bsdshortinfo as *mut libc::c_void,
+            size,
+        )
+    };
+    if n == size {
+        return info.pbsi_status == libc::SZOMB;
+    }
+    // 僵尸没有 task 可查：`proc_pidinfo` 返回 0 + ESRCH，而 `kill(pid,0)` 仍成功。
+    n == 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Linux 走 `/proc`：僵尸进程的 stat 第 3 列是 `Z`。
+#[cfg(target_os = "linux")]
+fn is_zombie(pid: u32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => matches!(stat.rsplit_once(") "), Some((_, rest)) if rest.starts_with('Z')),
         Err(_) => false,
     }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn is_zombie(_pid: u32) -> bool {
+    false
 }
 
 #[cfg(not(unix))]

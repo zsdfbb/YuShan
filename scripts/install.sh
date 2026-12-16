@@ -6,11 +6,9 @@
 #
 #   ./scripts/install.sh                  # 默认装 ys-coding-agent
 #   ./scripts/install.sh weixin-channel   # 装 ys-weixin-channel
-#   ./scripts/install.sh skills           # 铺仓库自带 skill（不构建）
 #   ./scripts/install.sh hooks            # 装 git 钩子（改 core.hooksPath，不构建）
-#   ./scripts/install.sh all              # 两个二进制（skill / 钩子各有单独目标）
+#   ./scripts/install.sh all              # 两个二进制（钩子有单独目标）
 #   ./scripts/install.sh --dest DIR       # 换安装目录（等价 --prefix DIR）
-#   ./scripts/install.sh --with-skills    # 顺带把仓库 skill 铺到 ~/.yushan/skills
 #   ./scripts/install.sh --dry-run        # 只报告将做什么，不构建、不落盘
 #   ./scripts/install.sh --uninstall      # 删除已安装的二进制
 #
@@ -22,17 +20,16 @@
 # - **不联网下载二进制**：只从当前 checkout 构建（ADR-0015 的自我定位）。升级 = `git pull`
 #   后重跑本脚本，它会原地覆盖安装。
 # - **默认只装一个目标**：`weixin-channel` 要 spawn `ys-coding-agent` 才能工作，两个组件的
-#   安装时机由用户决定；要两个都装就显式写 `all`。skill 与 git 钩子不在 `all` 里 ——
-#   它们改的是用户级目录与仓库 git 配置，与装二进制无关，各自单独跑。
+#   安装时机由用户决定；要两个都装就显式写 `all`。git 钩子不在 `all` 里 ——
+#   它改的是仓库 git 配置，与装二进制无关，各自单独跑。
 # - 可重复执行：构建走 cargo 增量（第二次起只重链），安装用 临时文件 + `mv` 原子替换。
 # - 二进制名 = crate 名，都带 `ys-` 前缀；目录名不带，故 NAME（目录）与 BIN（产物）分开。
-# - `hooks` / `skills` 不参与构建：前者写 git 配置而非拷文件，后者委托 `install-skills.sh`。
+# - `hooks` 不参与构建：写 git 配置而非拷文件。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MIN_RUST="1.88"                 # 与 Cargo.toml 的 `rust-version` 一致
 DEST="${YUSHAN_INSTALL_DIR:-$HOME/.local/bin}"
-DO_SKILLS=0
 DRY_RUN=0
 UNINSTALL=0
 POSITIONAL=()
@@ -55,7 +52,6 @@ expand_target() {
     case "$1" in
         coding-agent|coding)   printf 'coding-agent\n' ;;
         weixin-channel|weixin) printf 'weixin-channel\n' ;;
-        skills)                printf 'skills\n' ;;
         hooks)                 printf 'hooks\n' ;;
         all)                   printf 'coding-agent\nweixin-channel\n' ;;
         *)  return 1 ;;
@@ -85,7 +81,6 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --dest|--prefix)  [ $# -ge 2 ] || die "$1 需要一个目录参数"; DEST="$2"; shift 2 ;;
         --dest=*|--prefix=*) DEST="${1#*=}"; shift ;;
-        --with-skills)    DO_SKILLS=1; shift ;;
         --dry-run)        DRY_RUN=1; shift ;;
         --uninstall)      UNINSTALL=1; HK="--uninstall"; shift ;;
         --status)         HK="--status"; shift ;;
@@ -116,16 +111,9 @@ if [ ${#POSITIONAL[@]} -eq 0 ]; then
 fi
 for t in "${POSITIONAL[@]}"; do
     names="$(expand_target "$t")" \
-        || die "未知目标: $t（可选 coding-agent / weixin-channel / skills / hooks / all）"
+        || die "未知目标: $t（可选 coding-agent / weixin-channel / hooks / all）"
     while IFS= read -r n; do add_target "$n"; done <<< "$names"
 done
-# --with-skills 等价于「再多一个 skills 目标」，放在最前保证与显式写 `skills` 的去重结果一致。
-if [ "$DO_SKILLS" -eq 1 ]; then
-    case " ${TARGETS[*]} " in
-        *" skills "*) ;;
-        *) TARGETS=(skills "${TARGETS[@]}") ;;
-    esac
-fi
 
 # 目标目录统一成绝对路径，避免在子 shell 里 `cd` 后变成相对路径。
 case "$DEST" in
@@ -161,7 +149,6 @@ uninstall_binary() {
 [ -f "$ROOT/Cargo.toml" ] || die "找不到 $ROOT/Cargo.toml —— 请在仓库的 checkout 里运行（git clone 后执行 ./scripts/install.sh）"
 for t in "${TARGETS[@]}"; do
     case "$t" in
-        skills) [ -d "$ROOT/skills" ] || die "找不到 $ROOT/skills" ;;
         hooks)  [ -d "$ROOT/scripts/git-hooks" ] || die "找不到 $ROOT/scripts/git-hooks" ;;
         *)      grep -q "apps/$t" "$ROOT/Cargo.toml" \
                     || die "$ROOT 不是 YuShan 仓库（workspace 成员表里没有 apps/$t）" ;;
@@ -171,9 +158,6 @@ done
 if [ "$UNINSTALL" -eq 1 ]; then
     for t in "${TARGETS[@]}"; do
         case "$t" in
-            skills)
-                say "（未卸载 skill：~/.yushan/skills 属用户数据，删掉软链即可）"
-                ;;
             hooks)
                 if [ "$DRY_RUN" -eq 1 ]; then
                     say "将清除 git 配置 core.hooksPath"
@@ -240,7 +224,6 @@ if [ "$DRY_RUN" -eq 1 ]; then
     say ""
     for t in "${TARGETS[@]}"; do
         case "$t" in
-            skills) say "将运行 ./scripts/install-skills.sh 装 skill 到 ~/.yushan/skills" ;;
             hooks)  say "将设置 git 配置 core.hooksPath = scripts/git-hooks" ;;
             *)      set_target "$t"; say "将构建并安装 $DEST/$BIN" ;;
         esac
@@ -288,16 +271,6 @@ install_binary() {
     printf '    已安装：%s\n' "$DEST/$BIN"
 }
 
-install_skills() {
-    step "安装仓库自带 skill 到 ~/.yushan/skills"
-    [ -x "$ROOT/scripts/install-skills.sh" ] \
-        || die "找不到 $ROOT/scripts/install-skills.sh —— 无法装 skill"
-    # 已装好的让别人顶过的同名 skill 会被那个脚本「跳过并提示」（它不覆盖非本仓库条目），
-    # 故这里把非零退出码当作提示而非失败。
-    ( cd "$ROOT" && ./scripts/install-skills.sh ) \
-        || say "注意：skills 未全部安装（见上方提示；常见原因是 ~/.yushan/skills 里已有同名条目）。"
-}
-
 # git 钩子不走二进制安装那条路：装的是 `core.hooksPath`，不构建也不拷文件。
 # git **不会**自动加载仓库里的钩子（`.git/hooks/` 不受版本控制），故 clone 后必须跑一次。
 # 与 ADR-0014 / ADR-0021 无关 —— 那两条说的是**运行时**不建 hook 系统，这里是 git 钩子。
@@ -333,7 +306,6 @@ install_hooks() {
 
 for t in "${TARGETS[@]}"; do
     case "$t" in
-        skills) install_skills ;;
         hooks)  install_hooks ;;
         *)      install_binary "$t" ;;
     esac

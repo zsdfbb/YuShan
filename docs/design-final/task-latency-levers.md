@@ -38,7 +38,7 @@ crates/ys-loop/src/basic.rs            BATCH_NUDGE_PROMPT / SOFT_ROUND_ADVICE、
 crates/ys-tui-coding/src/view.rs       CodingView +context_window_declared
 crates/ys-tui-coding/src/commands.rs   /status 的 context 行 `(capped)` 形态 + format_context_window
 apps/coding-agent/tests/e2e_bench.rs   Reading 新字段、bench-summary.json、YUSHAN_BENCH_OUT、损坏备份
-skills/sequential-workflow/SKILL.md    Phase 4/5 验证范围限定
+~/.yushan/skills/sequential-workflow/SKILL.md    Phase 4/5 验证范围限定
 ```
 
 ## A1 · 度量
@@ -257,7 +257,7 @@ rounds as usize >= soft_round_advice_at` ⇒ 置标志并 `saturating_mul(2)`（
 
 - `apps/coding-agent/src/prompt.rs:419-429`：**无条件渲染**（不挂任何工具分支），文案含
   「必要步骤免问」与「不能问就只做被要求的部分并列出未做项」两句；
-- `skills/sequential-workflow/SKILL.md` 的 Phase 4/5：验证范围限定为「由该 workflow 驱动的
+- `~/.yushan/skills/sequential-workflow/SKILL.md` 的 Phase 4/5：验证范围限定为「由该 workflow 驱动的
   实现任务」，不适用于用户临时插入的纯 git 请求。
 
 ## 实测读数

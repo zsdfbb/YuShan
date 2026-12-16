@@ -451,7 +451,7 @@ If you cannot ask (single-shot run), do only what was asked and list the extra w
 
 - **纯 git 操作**：`status` / `add` / `commit` / `push` 不重跑「自上次验证后工作区未变」的
   测试；只用 `git status` / `git diff --stat` 确认范围。
-- `skills/sequential-workflow/SKILL.md:129`、`:154`：Phase 4/5 的验证限定为
+- `~/.yushan/skills/sequential-workflow/SKILL.md:129`、`:154`：Phase 4/5 的验证限定为
   「由该 workflow 驱动的实现任务」，不适用于用户临时插入的 git 请求。
 
 **代价与风险**：

@@ -6,7 +6,7 @@
 三条总纲，后文都在展开它们：
 
 1. **先归类，再动手** —— 想法落在 Event / Tool / Follow-up / Hook 哪个桶，决定了它该不该做。
-2. **用本项目自己开发** —— 仓库自带 5 个开发 skill，clone 完装一次即可；它们不是装饰。
+2. **用本项目自己开发** —— 开发用 skill 来自 `JackCC/claude/skills`，软链到 `~/.yushan/skills` 即可；它们不是装饰。
 3. **文档是事实来源** —— 代码改动必须同步 `docs/`，否则下次谁都不知道现在是什么状态。
 
 ## 目录
@@ -37,22 +37,21 @@
 
 ## 用本项目自己开发
 
-仓库自带 5 个**开发用 skill**（外加一个 `pdf-analysis` 示例）。它们不是示例代码，
-是这个项目日常就是这样迭代的——设计、实现、评审、归档都由这些流程串起来。
+仓库不内置 skill：skill 的**单一来源是 `JackCC/claude/skills`**。
+开发用 skill（`arch-*` / `diagnose` / `sequential-workflow` / `pdf-analysis` 等）从那里软链到
+`~/.yushan/skills` 即可——这个项目日常就是这样迭代的。
 
 ### 装一次
 
 ```console
 $ ./scripts/cargo-build.sh build --release   # 先有二进制
-$ ./scripts/install-skills.sh --list         # 看有哪些
-$ ./scripts/install-skills.sh                # 默认软链到 ~/.yushan/skills
+$ ln -sfn ~/Develop/JackCC/claude/skills/<name> ~/.yushan/skills/<name>   # 逐个软链
 $ ./target/release/ys-coding-agent           # 重启后生效：skill 目录只在启动期扫一次
 ```
 
-- 默认是**软链**，`git pull` 后立刻生效，不用重跑；不支持软链的环境用 `--copy`。
-- 脚本**不覆盖**目标目录已有的非本仓库同名条目（避免顶掉你自己装的 skill）。
-- 扫描根恒为 `<cwd>/.yushan/skills` 与 `~/.yushan/skills`，**顺序即优先级**（项目级胜出）。
-  没有环境变量可配——这是 ADR-0019 的 D2′。
+软链而非复制：上游改了立刻生效，不用重跑。
+扫描根恒为 `<cwd>/.yushan/skills` 与 `~/.yushan/skills`，**顺序即优先级**（项目级胜出）。
+没有环境变量可配——这是 ADR-0019 的 D2′。
 
 ### 哪个 skill 配哪个任务
 

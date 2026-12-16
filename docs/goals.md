@@ -14,11 +14,11 @@
 
 | 场景 | 判定「能端到端」的标准 | 现状 | 缺口类别 |
 |---|---|---|---|
-| **G1 代码编写** | 给定一个真实仓库任务，agent 能改代码、跑测试、自我修正到绿 | ✅ **已闭环**：工具表 + `subagent_async` 派发 + 自带 skill（`skills/`） | 无结构性缺口 |
-| **G2 网页制作** | 写完页面 → **自己看图验收** → 改到满意 | ✅ **已闭环**（2026-11-28 校准）：`skills/html-screenshot` 提供「HTML/URL → PNG」（`scripts/shot.py`），产出交给 `view_image` 看（`skills/html-screenshot/SKILL.md:100` 「截完用 `view_image` 看。**这是本 skill 的落点**」） | 无 |
+| **G1 代码编写** | 给定一个真实仓库任务，agent 能改代码、跑测试、自我修正到绿 | ✅ **已闭环**：工具表 + `subagent_async` 派发 + 用户级 skill（`~/.yushan/skills/`） | 无结构性缺口 |
+| **G2 网页制作** | 写完页面 → **自己看图验收** → 改到满意 | ✅ **已闭环**（2026-11-28 校准）：`~/.yushan/skills/html-screenshot` 提供「HTML/URL → PNG」（`scripts/shot.py`），产出交给 `view_image` 看（`~/.yushan/skills/html-screenshot/SKILL.md:100` 「截完用 `view_image` 看。**这是本 skill 的落点**」） | 无 |
 | **G3 GitHub 项目维护** | 拉 issue → 改 → 测 → 提交 → 回写 issue/PR | 🟢 **能力齐备**：`gh` + `git` 走 `bash`；凭证用 `gh auth login`（不自建）；**跨回合推进已实现** | 无结构性缺口（仅「一键批量」未做） |
 | **G4 连接飞书** | 收到事件 → 处理 → 回发消息 | ✅ **已闭环**（2026-11-28 校准）：出站 `bash`+`curl`；**入站已落** —— `--json` 从「人也能用」提升为「进程可编排」（`docs/design-final/headless-worker-contract.md:11-15`），消费方 `../YuShan-lark-agent-bridge` 每条消息 spawn 一个短命进程跑一个回合 | **不在本仓内**（入站由桥项目负责） |
-| **G5 投资分析** | 取数据 → 算指标 → 出报告（图表 + 结论） | 🟡 **skill 层已可用**：`skills/company-report`（巨潮年报/季报 → Markdown + CSV）+ `html-screenshot`（图表验收） | 缺「第一份真实报告」与 **etf 数据源**；`adapters/tools-finance` 仍不存在 |
+| **G5 投资分析** | 取数据 → 算指标 → 出报告（图表 + 结论） | 🟡 **skill 层已可用**：`~/.yushan/skills/company-report`（巨潮年报/季报 → Markdown + CSV）+ `html-screenshot`（图表验收） | 缺「第一份真实报告」与 **etf 数据源**；`adapters/tools-finance` 仍不存在 |
 
 一句话读法：**G1 / G2 / G4 已通；G3 能力齐备；G5 差数据源与第一份真实产出。**
 
@@ -47,7 +47,7 @@
 
 **这不必然是缺陷**：`bash` + `curl` 能覆盖大部分场景，且不必在工具层重建鉴权/重试/分页抽象。
 **判定何时该建**：同一份「多步鉴权 + 重试 + 分页」逻辑在 skill 里被抄第三遍时。
-**当前计数：1 遍**（`skills/company-report/scripts/fetch-report.py`）⇒ **未达阀值**。
+**当前计数：1 遍**（`~/.yushan/skills/company-report/scripts/fetch-report.py`）⇒ **未达阀值**。
 
 ### 欠账 C：外部资源没有接入缝（已降级）
 
@@ -87,7 +87,7 @@ MCP 买的是「一次接 N 个」，而当前已接的外部服务是 **1 个**
 
 ### 第 2 步 · 投资分析（S–M）—— **先用 skill，不建 crate**
 
-`skills/company-report` 已能把巨潮年报/季报拉成 Markdown + CSV；`skills/html-screenshot`
+`~/.yushan/skills/company-report` 已能把巨潮年报/季报拉成 Markdown + CSV；`~/.yushan/skills/html-screenshot`
 能把报告页渲成 PNG 供 `view_image` 验收。**取数 + 算指标 + 出图三段都已各有一块。**
 仍缺的是：① 一份真实报告跑通到底；② **etf 数据源**（`docs/arch/etf-display-tool/` 只有 `context.md`）。
 
@@ -115,7 +115,7 @@ MCP 买的是「一次接 N 个」，而当前已接的外部服务是 **1 个**
 
 | 原步骤 | 实际落地形态 | 证据 |
 |---|---|---|
-| **页面截图**（旧「第 2 步」） | 装成 `skills/html-screenshot`（`scripts/shot.py`）；**未建 `apps/yushan-shot/`**，符合「不进核心」决议。剩余只有「屏幕捕获」，归 `TODO.md` §C（两条需求不可合并） | `skills/html-screenshot/SKILL.md:100`「截完用 `view_image` 看。**这是本 skill 的落点**」 |
+| **页面截图**（旧「第 2 步」） | 装成 `~/.yushan/skills/html-screenshot`（`scripts/shot.py`）；**未建 `apps/yushan-shot/`**，符合「不进核心」决议。剩余只有「屏幕捕获」，归 `TODO.md` §C（两条需求不可合并） | `~/.yushan/skills/html-screenshot/SKILL.md:100`「截完用 `view_image` 看。**这是本 skill 的落点**」 |
 | **跨回合推进**（旧「第 4 步」/ 欠账 B） | 不走 `Boundary` 新格 —— `advance` 在**回合结束的那一刻**问「要不要再来一轮」，要就顺序调下一个回合 | `docs/arch/cross-turn-advance/design.md:4`（自标「✅ 已实现」）；`crates/ys-protocol/src/goal.rs:16`（`FollowUp`）、`apps/coding-agent/src/goal.rs:49`（`decide`）、`apps/coding-agent/src/turn_advance.rs:58`（`advance`） |
 | **长任务状态：todo + follow-up**（旧「第 5 步」） | `ToolPlugin` 装配缝 + todo store + 注入判据均已落 | `crates/ys-tool/src/plugin.rs:27`、`adapters/tools-todo/src/store.rs:264`、`apps/coding-agent/src/todo_inject.rs:29`；as-built 见 `docs/design-final/todo.md` |
 

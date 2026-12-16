@@ -148,7 +148,7 @@ skill 是 `SKILL.md` 目录，启动期扫描两条根（顺序即优先级）�
   需要时才用 `read` 打开。
 - 用户侧：`/<目录名> [参数]`。三条入口（TUI / `-p` / `--json`）行为一致。
 - 目录只在**启动期扫一次** ⇒ 新装 skill 要重启 agent。
-- 仓库自带的开发用 skill 用 `./scripts/install-skills.sh` 安装。
+- skill 不入本仓：单一来源是 `JackCC/claude/skills`，软链到 `~/.yushan/skills` 即可。
 
 ## TUI 键位
 

@@ -127,7 +127,7 @@ $ ys-coding-agent
 ```
 
 脚本会先查一遍工具链，缺什么就打印对应的 `apt-get` / `rustup` 命令，不代跑。
-`--with-skills` 顺带装仓库自带的 skill，`--dry-run` 只看计划，`--uninstall` 只删二进制、
+`--dry-run` 只看计划，`--uninstall` 只删二进制、
 不动 `~/.yushan`；升级就是 `git pull && ./scripts/install.sh`。
 
 一次装齐两个二进制：
@@ -136,8 +136,8 @@ $ ys-coding-agent
 $ ./scripts/install.sh all
 ```
 
-也可以只给某几个目标：`./scripts/install.sh coding-agent weixin-channel`。skill 与 git 钩子
-不在 `all` 里，需要时单独跑 `./scripts/install.sh skills` / `./scripts/install.sh hooks`。
+也可以只给某几个目标：`./scripts/install.sh coding-agent weixin-channel`。git 钩子
+不在 `all` 里，需要时单独跑 `./scripts/install.sh hooks`。
 
 不想装到 `~/.local/bin`，或者只想跑一下不安装：
 
@@ -255,7 +255,6 @@ $ ys-weixin-channel run                 # 以后再启动时用这个（不必�
 crates/      运行时核心，10 个 ys-* crate
 adapters/    可选的模型和工具实现
 apps/        可执行程序（coding-agent / weixin-channel）
-skills/      仓库自带的 skill
 docs/        设计、决策记录、现状文档
 ```
 
@@ -282,9 +281,7 @@ $ cargo clippy --all-targets && cargo fmt
 | 还没做什么 | [`docs/TODO.md`](docs/TODO.md) |
 | 怎么贡献 | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 
-仓库自带 8 个 skill：6 个开发用（架构探索 / 设计 / 校验、诊断、顺序工作流、HTML 截图），
-外加 `pdf-analysis`（PDF 提取）与 `company-report`（财报抓取解析）两个示例。
-clone 后跑 `./scripts/install-skills.sh` 即可在 agent 里通过 `/` 调用 —— 这个项目本身就是用它们迭代的，
+skill 不入本仓 —— 单一来源是 `JackCC/claude/skills`，装好后在 agent 里通过 `/` 调用；
 哪种任务用哪个、在本 runtime 下怎么落地（无 plan mode）见
 [`CONTRIBUTING.md`](CONTRIBUTING.md#用本项目自己开发)。
 

@@ -33,11 +33,6 @@ YuShan/
 ├── apps/
 │   ├── coding-agent              # 可执行入口：TUI / -p / --json 三模式（用法见其 README.md）
 │   └── ys-weixin-channel         # 微信 iLink 通道：把手机微信接到本机 `ys-coding-agent --json`
-├── skills/                       # 仓库自带的 skill（**不编译进二进制**，由安装脚本铺到 ~/.yushan/skills）
-│   ├── arch-explore/ arch-design/ arch-validate/   # 探索 → 多方案设计 → 校验（产出 docs/arch/<需求>/）
-│   ├── diagnose/                 # 疑难 bug / 性能回退的规范诊断循环
-│   ├── sequential-workflow/      # 端到端功能开发：plan → exec → 归档，实现全经 subagent 派发
-│   └── pdf-analysis/             # PDF 提取与分析：setup.sh 自举后端 → 分页落盘 → read 续读
 ├── docs/                         # 设计与过程产物；**「去哪找什么」就在这一层**
 │   ├── architecture.md           # 架构全貌（15 节：分层 / 信道 / 时序 / 数据流 / 输出三分 / TUI 形态 / 测试分层）
 │   ├── design.md                 # 架构规范、核心 trait、Hook/Event 边界、测试矩阵
@@ -84,9 +79,8 @@ YuShan/
 - `cargo nextest run --workspace` — 已装（`~/.cargo/bin`）。每用例独立进程、隔离更严，但本机 fork 贵 ⇒ **≈14.1s**，比脚本慢；需要重试 / 慢测试报告时用它。
 - `./scripts/build-baseline.sh <label>` — 构建耗时基线（冷 / 改底层 crate / 改叶文件 / 无改动），对比构建配置收益用
 - `python3 scripts/mutation.py` — **变异测试的唯一入口**：68 个注入点分 6 组（cancellation 12 / goal 11 / selection 13 / theme 3 / vision 18 / wheel 11），注入 bug ⇒ 期望用例变红。`--list` 只列清单、`--check-anchors` 只做锚点自检（不编译）、`<组名>` 只跑该组、`<组名> 3 7` 只跑该组指定编号。⚠️ 单个全量跑要几分钟（每条都重编译），收尾验证时跑 |
-- `./scripts/install.sh [coding-agent|weixin-channel|skills|hooks|all]` — 从本仓源码构建并安装（默认 `coding-agent`），可给多个目标；`all` = 两个二进制。`--dry-run` 看计划、`--uninstall` 卸载、`--dest DIR` 换目录、`--with-skills` 顺带铺 skill；`hooks` / `skills` 目标不构建
+- `./scripts/install.sh [coding-agent|weixin-channel|hooks|all]` — 从本仓源码构建并安装（默认 `coding-agent`），可给多个目标；`all` = 两个二进制。`--dry-run` 看计划、`--uninstall` 卸载、`--dest DIR` 换目录；`hooks` 目标不构建
 - `python3 scripts/audit.py <comments|cost|cd-rate|ram>` — 只读审计工具集：注释规则 / 会话成本拆解 / `cd` 前缀率 / 启动内存对比。参数见 `audit.py <子命令> --help`
-- `./scripts/install-skills.sh` — 把仓库 `skills/` 下的 skill 铺进 `~/.yushan/skills`（默认**软链**，`git pull` 即生效；`--copy` 改复制、`--dest` 换目标、`--list` 列清单、`--dry-run` 预演）。**不覆盖**目标已有的非本仓库条目。重启 agent 后生效（skill 目录只在启动期扫一次）
 - `cargo run -p ys-coding-agent` — 交互式 TUI
 - `cargo run -p ys-coding-agent -- --resume [<id>]` — 恢复既有会话（**默认新会话**；裸 `--resume` 列表选择，`--resume <id>` 指定 id / 路径；`=` 形态已移除）
 - `cargo run -p ys-coding-agent -- -p "任务"` — 单次 Print 模式（整回合跑完才输出正文；失败回合零输出）
@@ -127,7 +121,7 @@ YuShan/
 
 ## 工作约定
 
-- **开发流程由仓库自带的 skill 承担**：`./scripts/install-skills.sh` 装一次，之后
+- **开发流程由 skill 承担**：skill 不入本仓，单一来源是 `JackCC/claude/skills`（软链到 `~/.yushan/skills`）。
   `arch-explore` → `arch-design` → `arch-validate` 管设计，`sequential-workflow` 管端到端实现
   （所有代码修改经 subagent 派发），`diagnose` 管疑难 bug。**产物落点与本仓库目录一致**
   （`docs/arch/` / `design-plans/` / `exec-plans/` / `reports/` / `design-final/`），不另建结构。

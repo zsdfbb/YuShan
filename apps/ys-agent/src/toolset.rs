@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use ys_tool::{Tool, ToolPlugin, sort_plugins};
 use ys_tools_basic::exec::SearchBackends;
 use ys_tools_basic::{
-    BashTool, EditTool, FindTool, GrepTool, LsTool, OcrTool, ReadTool, ViewImageTool, WriteTool,
+    BashTool, EditTool, Exec, FindTool, GrepTool, LsTool, OcrTool, ReadTool, ViewImageTool,
+    WriteTool,
 };
 use ys_tools_web::{FetchedDir, WebConfig, WebFetchTool, WebSearchTool};
 
@@ -23,14 +24,20 @@ pub fn builtin_order(workspace: &Path, web: WebConfig) -> Vec<String> {
 /// 内置工具面的唯一声明：11 条、每条一个工具，`order` 是编译期常量且互不相同 —— 它决定工具序与 prompt 缓存前缀，故网侧工具恒注册、降级只在调用期发生，且本函数不得清理落盘目录。
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn builtin_plugins(workspace: &Path, web: WebConfig) -> Vec<ToolPlugin> {
-    builtin_plugins_from(workspace, web, SearchBackends::detect())
+    builtin_plugins_from(
+        workspace,
+        web,
+        SearchBackends::detect(),
+        &Exec::unsandboxed(),
+    )
 }
 
-/// [`builtin_plugins`] 的本体：后端认知由调用方传入，使「探测一次」可被机械保证。
+/// [`builtin_plugins`] 的本体：后端认知与执行器由调用方传入，使「探测一次」可被机械保证。
 fn builtin_plugins_from(
     workspace: &Path,
     web: WebConfig,
     backends: SearchBackends,
+    exec: &Exec,
 ) -> Vec<ToolPlugin> {
     let ws = workspace.to_path_buf();
 
@@ -38,13 +45,23 @@ fn builtin_plugins_from(
         ToolPlugin::new(0, vec![Box::new(ReadTool::new(ws.clone()))]),
         ToolPlugin::new(1, vec![Box::new(WriteTool::new(ws.clone()))]),
         ToolPlugin::new(2, vec![Box::new(EditTool::new(ws.clone()))]),
-        ToolPlugin::new(3, vec![Box::new(BashTool::new(ws.clone()))]),
+        ToolPlugin::new(
+            3,
+            vec![Box::new(BashTool::new(ws.clone()).with_exec(exec.clone()))],
+        ),
         // `grep` 拿 clone、`find` 拿走本体：同一次探测的后端认知，两工具不得分歧。
         ToolPlugin::new(
             4,
-            vec![Box::new(GrepTool::new(ws.clone(), backends.clone()))],
+            vec![Box::new(
+                GrepTool::new(ws.clone(), backends.clone()).with_exec(exec.clone()),
+            )],
         ),
-        ToolPlugin::new(5, vec![Box::new(FindTool::new(ws.clone(), backends))]),
+        ToolPlugin::new(
+            5,
+            vec![Box::new(
+                FindTool::new(ws.clone(), backends).with_exec(exec.clone()),
+            )],
+        ),
         ToolPlugin::new(6, vec![Box::new(LsTool::new(ws.clone()))]),
         // `ocr` 只读本地输入，与文件类工具同组。
         ToolPlugin::new(7, vec![Box::new(OcrTool::new().with_workspace(ws.clone()))]),
@@ -95,25 +112,69 @@ fn web_stub() -> WebConfig {
 }
 
 /// 探测一次搜索后端，把插件声明折平成有序工具表；该顺序即注册顺序，决定 `ToolRegistry::specs()` 与系统提示词工具清单。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_tools(workspace: &Path, web: WebConfig) -> (Vec<Box<dyn Tool>>, Option<String>) {
     build_tools_filtered(workspace, web, None)
 }
 
 /// [`build_tools`] 的允许集版本：`allow` 每项按名 retain（**保序子序列**，不排序），`None` = 全给；降级 `hint` 只按过滤后剩下的工具名派生。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_tools_filtered(
     workspace: &Path,
     web: WebConfig,
     allow: Option<&[String]>,
 ) -> (Vec<Box<dyn Tool>>, Option<String>) {
+    build_tools_filtered_with_sandbox(workspace, web, allow, None)
+}
+
+/// [`build_tools_filtered`] 的本体：`sandbox_config` 是 `~/.yushan/config.json` 的 `sandbox` 键（`YUSHAN_SANDBOX` 仍优先）；执行器只探测一次并随表返回，供父表追加段复用。
+pub fn build_tools_filtered_with_exec(
+    workspace: &Path,
+    web: WebConfig,
+    allow: Option<&[String]>,
+    sandbox_config: Option<&str>,
+) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
     // 探测一次：同一份 `backends` 既进 `grep` / `find` 又出降级提示。
     let backends = SearchBackends::detect();
+    let (exec, sandbox_hint) = Exec::detect(workspace, sandbox_config);
 
-    let plugins = sort_plugins(builtin_plugins_from(
-        workspace,
-        web.clone(),
-        backends.clone(),
-    ))
-    .expect("内置 11 条声明必须通过 sort_plugins 的三条声明期校验");
+    let tools = assemble_tools(workspace, web.clone(), backends.clone(), &exec, allow);
+    // 沙箱提示只在表里还有会 spawn 的命令类工具时给出。
+    let exec_hint = sandbox_hint.filter(|_| has_any(&tools, &["bash", "bash_bg", "grep", "find"]));
+    let hint = merge_hints(
+        backends
+            .degraded_hint()
+            .filter(|_| has_any(&tools, &["grep", "find"])),
+        web.degraded_hint()
+            .filter(|_| has_any(&tools, &["websearch", "webfetch"])),
+        exec_hint,
+    );
+
+    (tools, hint, exec)
+}
+
+/// 用**给定**执行器建表（不重新 `Exec::detect`）：子表与父表共用装配期那一份（M8：每工作区只构造一次沙箱）。
+pub fn build_tools_with_exec(
+    workspace: &Path,
+    web: WebConfig,
+    allow: Option<&[String]>,
+    exec: &Exec,
+) -> Vec<Box<dyn Tool>> {
+    // `backends` 仍现扫 `PATH`（只读路径扫描、不 spawn、不碰沙箱）。
+    let backends = SearchBackends::detect();
+    assemble_tools(workspace, web, backends, exec, allow)
+}
+
+/// 表本体的唯一构造：按声明排序 → 折平 → 按 `allow` 保序 retain（`None` = 全给）。
+fn assemble_tools(
+    workspace: &Path,
+    web: WebConfig,
+    backends: SearchBackends,
+    exec: &Exec,
+    allow: Option<&[String]>,
+) -> Vec<Box<dyn Tool>> {
+    let plugins = sort_plugins(builtin_plugins_from(workspace, web, backends, exec))
+        .expect("内置 11 条声明必须通过 sort_plugins 的三条声明期校验");
     let mut tools: Vec<Box<dyn Tool>> = plugins
         .into_iter()
         .flat_map(|plugin| plugin.tools)
@@ -121,14 +182,19 @@ pub fn build_tools_filtered(
     if let Some(allow) = allow {
         tools.retain(|tool| allow.iter().any(|name| *name == tool.spec().name));
     }
-    let hint = merge_hints(
-        backends
-            .degraded_hint()
-            .filter(|_| has_any(&tools, &["grep", "find"])),
-        web.degraded_hint()
-            .filter(|_| has_any(&tools, &["websearch", "webfetch"])),
-    );
+    tools
+}
 
+/// [`build_tools_filtered`] 的 `sandbox_config` 版：只要表和提示。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn build_tools_filtered_with_sandbox(
+    workspace: &Path,
+    web: WebConfig,
+    allow: Option<&[String]>,
+    sandbox_config: Option<&str>,
+) -> (Vec<Box<dyn Tool>>, Option<String>) {
+    let (tools, hint, _exec) =
+        build_tools_filtered_with_exec(workspace, web, allow, sandbox_config);
     (tools, hint)
 }
 
@@ -139,14 +205,23 @@ fn has_any(tools: &[Box<dyn Tool>], names: &[&str]) -> bool {
         .any(|tool| names.contains(&tool.spec().name.as_str()))
 }
 
-/// 合并两条彼此独立的启动期降级提示（搜索后端 + web 配置）—— 绝不互相覆盖；两侧都非空时按 `\n` 拼接。
-fn merge_hints(search: Option<String>, web: Option<String>) -> Option<String> {
-    match (search, web) {
-        (Some(search), Some(web)) => Some(format!("{search}\n{web}")),
-        (Some(search), None) => Some(search),
-        (None, Some(web)) => Some(web),
-        (None, None) => None,
+/// 合并三条彼此独立的启动期降级提示（搜索后端 + web 配置 + 沙箱）—— 绝不互相覆盖；非空侧按 `\n` 拼接。
+fn merge_hints(
+    search: Option<String>,
+    web: Option<String>,
+    sandbox: Option<String>,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(search) = search {
+        parts.push(search);
     }
+    if let Some(web) = web {
+        parts.push(web);
+    }
+    if let Some(sandbox) = sandbox {
+        parts.push(sandbox);
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 #[cfg(test)]
@@ -258,6 +333,7 @@ pub(crate) mod tests {
     /// 锁住声明本身：11 条、每条一个工具、`order` 升序逐字等于 [`EXPECTED_ORDER_FOR_TESTS`]（不经 `sort_plugins`）。
     #[test]
     fn builtin_plugins_declares_eleven_in_test_side_order() {
+        let _guard = env_lock();
         let dir = unique_dir("plugins_decl");
 
         let plugins = builtin_plugins(&dir, offline_web());
@@ -283,6 +359,7 @@ pub(crate) mod tests {
     /// 交叉校验：装配端派生量 [`builtin_order`] 必须逐项等于测试端硬编码序。
     #[test]
     fn derived_order_matches_test_side_literal() {
+        let _guard = env_lock();
         let dir = unique_dir("plugins_derived");
 
         assert_eq!(
@@ -297,6 +374,7 @@ pub(crate) mod tests {
     /// 锁住「折表结果由 `order` 决定、与传入顺序无关」：整表反向传入后仍须折回期望序。
     #[test]
     fn sort_plugins_folds_reversed_declarations_back_to_order() {
+        let _guard = env_lock();
         let dir = unique_dir("plugins_sort");
 
         let mut plugins = builtin_plugins(&dir, offline_web());
@@ -502,6 +580,7 @@ pub(crate) mod tests {
     /// 锁住 `build_tools` 的无副作用：装配路径不得清理落盘目录（清理只由 `main` 在装配序列里显式调）。
     #[test]
     fn build_tools_has_no_sweep_side_effect() {
+        let _guard = env_lock();
         let workspace = unique_dir("no_sweep_ws");
         let fetched = unique_dir("no_sweep_fetched");
         let aged = write_aged_fetched(&fetched, "https://example.com/aged-page");
@@ -583,6 +662,7 @@ pub(crate) mod tests {
     /// 锁住「所有带 `path` 参数的文件工具都说明相对路径的解析根」—— 系统提示的 cwd 段可能被 `SYSTEM.md` 短路，但工具 schema 每次请求都发给模型。
     #[test]
     fn path_parameters_state_workspace_relative_resolution() {
+        let _guard = env_lock();
         let dir = unique_dir("path-contract");
         let (tools, _) = build_tools(&dir, offline_web());
 
@@ -799,5 +879,146 @@ pub(crate) mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&empty_path);
+    }
+
+    // ==================== 沙箱装配（U6） ====================
+
+    /// `YUSHAN_SANDBOX=off` ⇒ `Exec::detect` 得直通且无提示（`off` 是显式要求）。
+    #[test]
+    fn detect_off_env_gives_unsandboxed_without_hint() {
+        let _guard = env_lock();
+        let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
+        let dir = unique_dir("sandbox_off");
+        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
+        unsafe { std::env::set_var("YUSHAN_SANDBOX", "off") };
+
+        let (exec, hint) = Exec::detect(&dir, Some("rw"));
+        assert!(hint.is_none(), "off ⇒ 无提示: {hint:?}");
+        #[cfg(feature = "sandbox")]
+        assert!(exec.sandbox().is_none(), "off ⇒ 直通（即使 config 写 rw）");
+        let _ = &exec;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 非法 `YUSHAN_SANDBOX` 的提示必须**并入** `hint`，且不覆盖搜索后端 / web 两侧的提示。
+    #[cfg(feature = "sandbox")]
+    #[test]
+    fn sandbox_hint_is_merged_into_returned_hint() {
+        let _guard = env_lock();
+        let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
+        let dir = unique_dir("sandbox_hint");
+        let empty_path = unique_dir("sandbox_hint_path");
+        let _path = set_path(&empty_path);
+        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
+        unsafe { std::env::set_var("YUSHAN_SANDBOX", "bogus") };
+
+        let (_tools, hint) = build_tools(&dir, offline_web());
+        let hint = hint.expect("非法沙箱档位必须给提示");
+        assert!(
+            hint.contains("invalid sandbox policy"),
+            "提示须含非法档位文案；hint = {hint}"
+        );
+        assert!(hint.contains("bogus"), "提示须点名非法值；hint = {hint}");
+        // 另两侧（空 PATH + offline web）同时降级：三条提示必须共存，不得互相覆盖。
+        assert!(hint.contains("rg"), "搜索后端侧不得被覆盖；hint = {hint}");
+        assert!(
+            hint.contains("未配置任何搜索后端"),
+            "web 侧不得被覆盖；hint = {hint}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty_path);
+    }
+
+    /// 表里就那两根：沙箱档位由 `config.json` 值传进来时同样生效（env 未设）。
+    #[cfg(feature = "sandbox")]
+    #[test]
+    fn sandbox_config_value_reaches_detect() {
+        let _guard = env_lock();
+        let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
+        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
+        unsafe { std::env::remove_var("YUSHAN_SANDBOX") };
+        let dir = unique_dir("sandbox_config_value");
+        let empty_path = unique_dir("sandbox_config_value_path");
+        let _path = set_path(&empty_path);
+
+        let (_tools, hint, exec) =
+            build_tools_filtered_with_exec(&dir, offline_web(), None, Some("bogus"));
+        let hint = hint.expect("非法 config 值必须给提示");
+        assert!(
+            hint.contains("invalid sandbox policy") && hint.contains("config"),
+            "提示须说明非法值来自 config 源；hint = {hint}"
+        );
+        // 非法值回落默认 `rw` ⇒ 沙箱仍建起来（不可用平台上此处为降级，仍不应 panic）。
+        assert!(
+            exec.sandbox().is_some() || hint.contains("unavailable"),
+            "hint = {hint}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty_path);
+    }
+
+    /// `with_exec` 真落到表里的 `bash`：`ro` 档写 workspace 与临时目录之外必须报 `sandbox denied:`。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn bash_tool_in_table_runs_under_sandbox() {
+        use crate::test_env::env_lock;
+
+        // 锁只圈住 env 改写与构建（不跨 await，`MutexGuard` 非 `Send`）。
+        let (dir, mut tools, target) = {
+            let _guard = env_lock();
+            let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
+            // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
+            unsafe { std::env::remove_var("YUSHAN_SANDBOX") };
+            let dir = unique_dir("sandbox_in_table");
+            let (probe, _) = Exec::detect(&dir, Some("ro"));
+            if probe.sandbox().is_none() {
+                // macOS 上 `sandbox-exec` 缺失即真失败，不得静默跳过。
+                if cfg!(target_os = "macos") {
+                    panic!("macOS 必须能构造沙箱（/usr/bin/sandbox-exec 缺失？）");
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            // 目标必须在 workspace 与临时目录之外：两平台都把 TMPDIR 列为可写，故取 `$HOME`。
+            let Some(home) = std::env::var_os("HOME") else {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            };
+            let target = PathBuf::from(home).join(format!(
+                "yushan_toolset_sandbox_probe_{}.txt",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&target);
+            let (tools, _hint, _exec) =
+                build_tools_filtered_with_exec(&dir, offline_web(), None, Some("ro"));
+            (dir, tools, target)
+        };
+
+        let bash = tools
+            .iter_mut()
+            .find(|t| t.spec().name == "bash")
+            .expect("表里应有 bash");
+        let ctx = ys_tool::ToolContext::new(None, dir.clone(), dir.clone());
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            bash.call(
+                serde_json::json!({ "command": format!("echo x > '{}'", target.display()) }),
+                ctx,
+            ),
+        )
+        .await
+        .expect("沙箱内命令不得挂起")
+        .expect("沙箱拒绝走结果，不是 ToolError");
+        assert!(
+            result.content.contains("sandbox denied:"),
+            "ro 档写 workspace 外必须被拒——否则说明表里的 bash 没拿到执行器；实际：{}",
+            result.content
+        );
+
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

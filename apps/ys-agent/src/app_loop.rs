@@ -250,6 +250,8 @@ pub async fn run(
     mut subagent: Option<crate::subagent::SubagentSetup>,
     // 装配工厂：会话内 `/resume` 换工作区时按新工作区**重建** agent（工具表 + `working_dir` + system prompt 一起换）。
     factory: crate::assembly::AgentFactory,
+    // 装配期探测**一次**的执行器：`! command` 复用它，不每命令重建沙箱（M8）。
+    mut exec: ys_tools_basic::Exec,
     // 共享工作区（进程启动目录）：`/resume` 到**无工作区记录**的会话时切回它。
     default_workspace: PathBuf,
     session_path: SessionPathHandle,
@@ -845,7 +847,7 @@ pub async fn run(
                 .await?;
                 // 取消**只由工具自己**推动：drop future 只剩 `kill_on_drop`，它只杀直接子进程 ⇒ 孙进程成孤儿。
                 let local = Arc::new(QueueBoundarySource::new());
-                let tool = ys_tools_basic::BashTool::new(config.cwd.clone());
+                let tool = run_shell_tool(&config.cwd, &exec);
                 let ctx = run_shell_tool_context(local.as_ref(), &config.cwd);
                 let call = async {
                     use ys_tool::Tool as _;
@@ -960,6 +962,7 @@ pub async fn run(
                     &mut agent,
                     &mut config,
                     &mut subagent,
+                    &mut exec,
                     &worktree,
                     &default_workspace,
                     name.as_deref(),
@@ -1260,6 +1263,7 @@ pub async fn run(
                         &mut agent,
                         &mut config,
                         &mut subagent,
+                        &mut exec,
                         &worktree,
                         &default_workspace,
                         r.workspace.as_deref(),
@@ -1378,6 +1382,11 @@ const RUN_SHELL_TOOL_BUDGET: Duration = Duration::from_secs(300);
 /// 工具因**用户中止**收场时返回的消息（措辞由 `BashTool` 给出）。
 const ABORTED_BY_USER: &str = "aborted by user";
 
+/// `! command` 的执行器：复用装配期那份 `Exec`（每工作区只构造一次沙箱，M8）；提示已在启动期报过，这里不再重复。
+fn run_shell_tool(cwd: &Path, exec: &ys_tools_basic::Exec) -> ys_tools_basic::BashTool {
+    ys_tools_basic::BashTool::new(cwd.to_path_buf()).with_exec(exec.clone())
+}
+
 /// 未挂 `backgrounds` ⇒ 预算到点时工具走「杀进程组 + 报 Timeout」原路径，不会把命令转成后台。
 fn run_shell_tool_context<'a>(
     local: &'a dyn ys_protocol::BoundarySource,
@@ -1455,6 +1464,7 @@ fn apply_resumed_workspace(
     agent: &mut Agent,
     config: &mut Config,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
+    exec: &mut ys_tools_basic::Exec,
     handle: &WorktreeHandle,
     default_workspace: &Path,
     recorded: Option<&Path>,
@@ -1507,6 +1517,8 @@ fn apply_resumed_workspace(
         Ok(built) => {
             *agent = built.agent;
             *subagent = Some(built.subagent);
+            // 沙箱写根绑 workspace ⇒ 换工作区后必须换成新装配期那份（否则 `! command` 沿用旧写根）。
+            *exec = built.exec;
             config.cwd = target_path;
             if !same_workspace {
                 let message = match &target {
@@ -1535,11 +1547,13 @@ fn apply_resumed_workspace(
 }
 
 /// 主 agent 切换（`Request::SetAgent` 臂）：`None` / `general` / 空串 ⇒ 回 `general`；未知名 ⇒ 一行提示且**状态一字不改**。
+#[allow(clippy::too_many_arguments)]
 fn apply_agent_switch(
     factory: &crate::assembly::AgentFactory,
     agent: &mut Agent,
     config: &mut Config,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
+    exec: &mut ys_tools_basic::Exec,
     handle: &WorktreeHandle,
     default_workspace: &Path,
     name: Option<&str>,
@@ -1567,6 +1581,7 @@ fn apply_agent_switch(
         Ok(built) => {
             *agent = built.agent;
             *subagent = Some(built.subagent);
+            *exec = built.exec;
             config.current_agent = target.as_ref().map(|d| d.name.clone());
             config.meta_agent = config.current_agent.clone();
             config.role_model = target.as_ref().and_then(|d| d.model.clone());
@@ -2652,6 +2667,8 @@ mod tests {
             Some(models_rx),
             subagent,
             factory,
+            // 测试不需真沙箱（`Exec::detect` 会读 env ⇒ 不持 `env_lock` 就调会互相踩）。
+            ys_tools_basic::Exec::unsandboxed(),
             default_workspace,
             app_session_path,
             app_worktree,
@@ -8271,7 +8288,7 @@ mod tests {
     async fn bash_tool_runs_shell_command_in_workspace() {
         let tmp = TempDir::new("run_shell");
         let boundary = QueueBoundarySource::new();
-        let tool = ys_tools_basic::BashTool::new(tmp.0.clone());
+        let tool = run_shell_tool(&tmp.0, &ys_tools_basic::Exec::unsandboxed());
         let ctx = run_shell_tool_context(&boundary, &tmp.0);
         use ys_tool::Tool as _;
         let result = tool
@@ -8299,6 +8316,63 @@ mod tests {
             ctx.boundary.is_some(),
             "必须挂本地边界源，否则取消只能靠 drop future（孙进程成孤儿）"
         );
+    }
+
+    /// `! command` 的执行器必须拿到沙箱：`ro` 档写 workspace 与临时目录之外必须报 `sandbox denied:`。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn run_shell_tool_runs_under_sandbox() {
+        use crate::test_env::{EnvRestore, env_lock};
+
+        let tmp = TempDir::new("run_shell_sandbox");
+        let ws = tmp.0.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // 锁只圈住 env 改写与构建（不跨 await，`MutexGuard` 非 `Send`）。
+        let (tool, outside) = {
+            let _guard = env_lock();
+            let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
+            // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
+            unsafe { std::env::remove_var("YUSHAN_SANDBOX") };
+            let (probe, _) = ys_tools_basic::Exec::detect(&ws, Some("ro"));
+            if probe.sandbox().is_none() {
+                // macOS 上 `sandbox-exec` 缺失即真失败，不得静默跳过。
+                if cfg!(target_os = "macos") {
+                    panic!("macOS 必须能构造沙箱（/usr/bin/sandbox-exec 缺失？）");
+                }
+                return;
+            }
+            // 目标必须落 workspace 与临时目录之外（两平台都把 TMPDIR 列为可写），故取 `$HOME`。
+            let Some(home) = std::env::var_os("HOME") else {
+                return;
+            };
+            let outside = PathBuf::from(home).join(format!(
+                "yushan_run_shell_sandbox_probe_{}.txt",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&outside);
+            (run_shell_tool(&ws, &probe), outside)
+        };
+
+        let boundary = QueueBoundarySource::new();
+        let ctx = run_shell_tool_context(&boundary, &ws);
+        use ys_tool::Tool as _;
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            tool.call(
+                serde_json::json!({ "command": format!("echo x > '{}'", outside.display()) }),
+                ctx,
+            ),
+        )
+        .await
+        .expect("沙箱内命令不得挂起")
+        .expect("沙箱拒绝走结果，不是 ToolError");
+        assert!(
+            result.content.contains("sandbox denied:"),
+            "`! command` 的执行器必须挂上沙箱（否则直通、静默写出 workspace）；实际：{}",
+            result.content
+        );
+
+        let _ = std::fs::remove_file(&outside);
     }
 
     /// 端到端：`RunShell` 不起回合，出站有输出，会话末尾多一条 `Role::Harness`；模型**没有**预写响应 ⇒ 本分支若意外起回合，`MockModel` 会 panic。

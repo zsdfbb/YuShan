@@ -58,6 +58,8 @@ pub struct BuiltAgent {
     pub limits: RunLimits,
     /// 工具表装配的降级提示（`rg`/`fd` 缺失等）—— **仅在启动期**消费。
     pub hint: Option<String>,
+    /// 装配期探测**一次**的执行器（`!command` / 子表复用同一份，不每命令重建沙箱）。
+    pub exec: ys_tools_basic::Exec,
     /// `debug` 的 `run_start` 用：工具名 + JSON spec 字节数（与提示词清单同源、顺序即注册顺序 ⇒ 三者不可能漂移）。
     pub tool_specs: Vec<(String, usize)>,
     /// 真实**父表**的 spec（基础 11 元 + `bash_bg` + 派发工具 + `todo`，后四者追加末位）—— assembly 级断言用。
@@ -152,10 +154,12 @@ impl AgentFactory {
         }
 
         // 子 agent 的工具表 = 基础 11 元（按角色允许集过滤；`None` 时逐字节同 `build_tools`）—— 永远无追加段。
-        let (base_tools, hint) = toolset::build_tools_filtered(
+        let sandbox_config = crate::config::Config::configured_sandbox();
+        let (base_tools, hint, exec) = toolset::build_tools_filtered_with_exec(
             workspace,
             self.web.clone(),
             role.and_then(|def| def.tools.as_deref()),
+            sandbox_config.as_deref(),
         );
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
         let child_prompt = prompt::build_system_prompt(workspace, &child_specs, &self.catalogue);
@@ -186,10 +190,11 @@ impl AgentFactory {
         .with_roles(self.roles.clone(), self.catalogue.clone())
         .with_handles(self.subagent_handles.clone())
         // 与后台工具 / `remember` 共用同一份会话槽：`/new` / `/resume` 写槽即同时刷新子 agent 结果的会话归属。
-        .with_session(self.session.clone());
+        .with_session(self.session.clone())
+        .with_exec(exec.clone());
 
         // 父表 = 子表 + 追加段末位（追加段恒在，过滤只作用于基础 11 元）。
-        let tools = self.append_parent_tools(workspace, base_tools);
+        let tools = self.append_parent_tools(workspace, base_tools, &exec);
         let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
         // `run_start` 的工具元数据：名字 + spec 的 JSON 字节数（不记内容）。
         let tool_specs: Vec<(String, usize)> = specs
@@ -257,6 +262,7 @@ impl AgentFactory {
             subagent,
             limits,
             hint,
+            exec,
             tool_specs,
             #[cfg(test)]
             parent_specs: specs,
@@ -270,20 +276,25 @@ impl AgentFactory {
         &self,
         workspace: &Path,
         mut tools: Vec<Box<dyn Tool>>,
+        exec: &ys_tools_basic::Exec,
     ) -> Vec<Box<dyn Tool>> {
         if let Some(context) = &self.backgrounds {
             // 父表的 `bash` 换成挂后台能力的版本（超时不杀进程组，过继给注册表）：**位置不能动**（仍在原位，否则前缀契约失败）。
             if let Some(bash) = tools.iter_mut().find(|t| t.spec().name == "bash") {
                 *bash = Box::new(
                     BashTool::new(workspace.to_path_buf())
+                        .with_exec(exec.clone())
                         .with_backgrounds(context.tasks().clone(), context.session().clone()),
                 );
             }
-            tools.push(Box::new(BashBgTool::new(
-                context.tasks().clone(),
-                workspace.to_path_buf(),
-                context.session().clone(),
-            )));
+            tools.push(Box::new(
+                BashBgTool::new(
+                    context.tasks().clone(),
+                    workspace.to_path_buf(),
+                    context.session().clone(),
+                )
+                .with_exec(exec.clone()),
+            ));
         }
         // **追加顺序是契约**：`subagent_async` 必须排在 `bash_bg` **之后**，追加段只能往后长 —— 子表仍是父表 JSON 的字节前缀。
         tools.push(Box::new(crate::subagent::SubagentAsyncTool::new()));
@@ -372,6 +383,7 @@ mod tests {
     /// 同一工厂两个工作区：工具表恒 13 元，而 system prompt 的 `Current working directory` 跟着工作区变；观测手段是 `limits.fixed_prompt_tokens`（目录名长度不同 ⇒ 估算值不同）。
     #[test]
     fn build_tracks_workspace_in_prompt_fixed_cost() {
+        let _guard = crate::test_env::env_lock();
         let base = unique_dir("tracks");
         let short = base.join("a");
         let long = base.join("a-much-longer-workspace-name");
@@ -426,6 +438,7 @@ mod tests {
     /// **assembly 级断言**：真实父表 13 元 / 子表 10 元、父表 JSON 以子表 JSON 去末尾 `]` 开头、派发工具族收尾 —— 断言的是 `build` 的真实产物，不是另拼一份。
     #[test]
     fn real_parent_table_keeps_the_child_table_as_its_byte_prefix() {
+        let _guard = crate::test_env::env_lock();
         let base = unique_dir("parent_prefix");
         let f = factory(&base);
         let built = f.build(&base).unwrap();
@@ -485,6 +498,7 @@ mod tests {
     /// **assembly 级断言（末位）**：子表是父表前缀，追加段里 `bash_bg` 在前、`subagent_async` / `subagent_list` / `subagent_send` / `todo` 收尾。
     #[test]
     fn real_parent_table_ends_with_the_subagent_tools() {
+        let _guard = crate::test_env::env_lock();
         let base = unique_dir("parent_last");
         let f = factory(&base);
         let built = f.build(&base).unwrap();
@@ -531,6 +545,7 @@ mod tests {
     /// **开关开 ⇒ 父表 16 元，`remember` 在末位（`todo` 之后），子表仍是父表字节前缀。**
     #[test]
     fn real_parent_table_appends_remember_when_memory_is_enabled() {
+        let _guard = crate::test_env::env_lock();
         let base = unique_dir("parent_memory");
         let f = factory_with_memory(&base);
         let built = f.build(&base).unwrap();
@@ -604,9 +619,84 @@ mod tests {
         }
     }
 
+    /// 父表追加段的 `bash` 必须真拿到执行器：`ro` 档写 workspace 外必须报 `sandbox denied:`。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn parent_bash_runs_under_sandbox() {
+        use crate::test_env::{EnvRestore, env_lock};
+
+        // 锁只圈住 env 改写与装配（不跨 await，`MutexGuard` 非 `Send`）。
+        let prepared = {
+            let _guard = env_lock();
+            let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
+            // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
+            unsafe { std::env::remove_var("YUSHAN_SANDBOX") };
+            let base = unique_dir("parent_sandbox");
+            let ws = unique_dir("parent_sandbox_ws");
+            let (exec, _hint) = ys_tools_basic::Exec::detect(&ws, Some("ro"));
+            if exec.sandbox().is_none() {
+                // macOS 上 `sandbox-exec` 缺失即真失败，不得静默跳过。
+                if cfg!(target_os = "macos") {
+                    panic!("macOS 必须能构造沙箱（/usr/bin/sandbox-exec 缺失？）");
+                }
+                let _ = std::fs::remove_dir_all(&base);
+                let _ = std::fs::remove_dir_all(&ws);
+                return;
+            }
+            // 目标必须落 workspace 与临时目录之外（两平台都把 TMPDIR 列为可写），故取 `$HOME`。
+            let Some(home) = std::env::var_os("HOME") else {
+                let _ = std::fs::remove_dir_all(&base);
+                let _ = std::fs::remove_dir_all(&ws);
+                return;
+            };
+            let outside = std::path::PathBuf::from(home).join(format!(
+                "yushan_assembly_sandbox_probe_{}.txt",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&outside);
+            let (base_tools, _hint, _exec2) = crate::toolset::build_tools_filtered_with_exec(
+                &ws,
+                WebConfig::offline(FetchedDir::Temp(base.join("fetched"))),
+                None,
+                Some("ro"),
+            );
+            let f = factory(&base);
+            let tools = f.append_parent_tools(&ws, base_tools, &exec);
+            (base, ws, outside, tools)
+        };
+        let (base, ws, outside, mut tools) = prepared;
+
+        let bash = tools
+            .iter_mut()
+            .find(|t| t.spec().name == "bash")
+            .expect("父表里应有 bash");
+        let ctx = ys_tool::ToolContext::new(None, ws.clone(), ws.clone());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            ys_tool::Tool::call(
+                bash.as_ref(),
+                serde_json::json!({ "command": format!("echo x > '{}'", outside.display()) }),
+                ctx,
+            ),
+        )
+        .await
+        .expect("沙箱内命令不得挂起")
+        .expect("沙箱拒绝走结果，不是 ToolError");
+        assert!(
+            result.content.contains("sandbox denied:"),
+            "父表的 bash 必须挂上执行器（否则直通、静默写出 workspace）；实际：{}",
+            result.content
+        );
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     /// **M1**：`build_role(ws, None)` == `build(ws)`（逐字节：两表 JSON、`fixed_prompt_tokens`、`tool_specs`、`hint`）。
     #[test]
     fn build_role_none_is_byte_equal_to_build() {
+        let _guard = crate::test_env::env_lock();
         let base = unique_dir("role_none");
         let f = factory(&base);
         let a = f.build(&base).unwrap();
@@ -633,6 +723,7 @@ mod tests {
     /// **M5 / M3**：每个角色父表 JSON 以自己的子表 JSON（去末尾 `]`）为前缀；子表永无追加段。
     #[test]
     fn role_parent_table_keeps_its_own_child_table_as_byte_prefix() {
+        let _guard = crate::test_env::env_lock();
         let base = unique_dir("role_prefix");
         let roles = vec![
             role_def("reviewer", Some(vec!["read", "grep", "ls"])),
@@ -671,6 +762,7 @@ mod tests {
     /// **§5**：角色的 `fixed_prompt_tokens` 与 general 不同值（提示多了 `<role>` + 工具表不同）。
     #[test]
     fn role_has_its_own_fixed_prompt_tokens() {
+        let _guard = crate::test_env::env_lock();
         let base = unique_dir("role_fixed");
         let def = role_def("reviewer", Some(vec!["read", "grep", "ls"]));
         let f = factory_with_roles(&base, vec![def.clone()]);

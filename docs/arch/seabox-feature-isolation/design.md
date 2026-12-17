@@ -81,7 +81,7 @@ pub fn classify_output(&self, exit_code: i32, blocked: Option<(u32, u32)>, stder
 | **D2** | 不引入 trait 抽象层；用 `Child` 封闭枚举 + `Exec` 集中构造点 | plan-mode 决策 5 已禁抽象层；枚举没有 trait object 的跨动态库问题，关闭态 `Exec` 是 ZST |
 | **D3** | `Exec` 是**参数**（`BashTool::with_exec`），不是 `OnceLock` 全局 | 全局无法在多策略/多 workspace 测试里隔离；macOS 策略绑 cwd（`macos/imp.rs:95`）必须按 workspace 构造 |
 | **D4** | 走 `Sandbox::spawn(Piped)` + 复用 `drain_tail`，**不用** `execute()` | `execute()` 无输出上限（`child.rs:206`）且跑到底（丢 `bash.rs:553` 的超时过继后台） |
-| **D5** | `OwnedFd` → `AsyncFd`（不用 `tokio::fs::File`） | `File::from_std` 每次 read 走 `spawn_blocking`（2 MiB = 256 次切换）；`AsyncFd` 需新增 tokio `net` feature（拉 `socket2`，已在 lock）。注：**用 `AsyncFd::register`**，`new` 已弃用 |
+| **D5** | `OwnedFd` → `AsyncFd`（不用 `tokio::fs::File`） | `File::from_std` 每次 read 走 `spawn_blocking`（2 MiB = 256 次切换）；`AsyncFd` 需新增 tokio `net` feature（拉 `socket2`，已在 lock）。用 `AsyncFd::new`（本仓锁 tokio **1.53.1**，见下） |
 | **D6** | `try_wait`/`kill` 内联同步调，`wait` 与 `spawn` 走 `spawn_blocking` | 前两者是 WNOHANG / `kill(2)` 不阻塞；`Sandbox::spawn` 可能阻塞 ≤2s（`linux/mod.rs:103`） |
 | **D7** | 策略一维两档（`WorkspaceRw` 默认 / `WorkspaceRo`）+ `off`；来源 env > `config.json`，无 CLI flag | 加 CLI flag 会让关闭态 `--help` 变字节；`over` 参数留着给将来 |
 | **D8** | 策略 → `SandboxConfig` 的翻译只有一处（`build_config`），按 `cfg(target_os)` 分支 | 两平台配置面互斥（context:52）；Linux 基线必须有 `/:ro` + `/tmp:rw` + `/dev/null:rw`（否则连 `2>/dev/null` 都失败，见 §6） |
@@ -159,7 +159,7 @@ toolset.rs:103  Exec::detect(workspace, user_config.sandbox)
 ```
 Exec::spawn(SpawnSpec)
   ├─ sandbox 开: spawn_blocking(Sandbox::spawn(spec, Piped|Fd))   # ≤2s 有界阻塞被吸收
-  │      ll take_stdout/stderr → AsyncFd::register（unsafe）→ AsyncRead → drain_tail   # bash.rs:208 不改
+  │      ll take_stdout/stderr → AsyncPipe（AsyncFd）→ AsyncRead → drain_tail   # bash.rs:208 不改
   │      ll drop(take_stdin())                                   # 必须：等价 /dev/null，不 drop 会死锁
   │      ll try_wait（内联轮询，poll_nap）/ kill（内联 kill(-pgid)）/ spawn_blocking(wait)
   │      ↘ Denied: Sandbox::classify_output(exit, blocked, stderr) → 结果末段追加「sandbox denied: …」
@@ -180,7 +180,7 @@ Exec::spawn(SpawnSpec)
 - **M2 · 每流 2 MiB 上限与尾保留**：沙箱路径下 `dd` 10 MiB 仍只保留尾 2 MiB、超限落盘且截断行数提示正确。变异靶：把 `drain_tail` 换成 `read_to_end` ⇒ 内存断言该红。
 - **M3 · 超时过继后台不丢**：挂 `backgrounds` 时超时返回「已转后台」而非 `Err`。变异靶：改回 `execute()`（拿不到活 pid）⇒ 过继分支该红。
 - **M4 · 中止即杀整组**：abort 后孙进程在 3s 内消失、无僵尸。变异靶：把 `ChildGuard::Drop` 的 `kill()` 去掉 ⇒ 现有 `test_bash_timeout_kills_grandchild_with_boundary` 该红。
-- **M5 · 环境透传完整（值非空）**：子进程的 `PATH` / `HOME` / `TMPDIR` **值非空**，且 `touch "$TMPDIR/x"` 成功。变异靶：不写 `spec.env` ⇒ 子进程 `PATH` 为空、`ls` not found、`$TMPDIR/x` 变成 `/x` 该红。
+- **M5 · 环境透传完整（值非空）**：子进程的 `PATH` / `HOME` / `TMPDIR` **值非空**，且 `touch "$TMPDIR/x"` 成功。变异靶：不写 `spec.env` ⇒ **`TMPDIR` 为空**（`sh` 的 `$TMPDIR/x` 退化成 `/x` 被拒）。⚠️ 实测（macOS）：`PATH` 在 `sh` 里有内建默认值，清空 env 后仍非空 ⇒ **真正抓住变异的是 `TMPDIR` 空与 `touch` 失败**；`PATH` 断言保留但判别力弱于 `TMPDIR`（U4 fix 实测，2026-12-17）。
 - **M6 · 拒绝与失败可区分（两平台都命中）**：`ro` 档下写 workspace 外 ⇒ 末段有 `sandbox denied:`；写内 ⇒ 无。变异靶：把 `classify_output` 的 stderr 判据去掉（macOS）或把 `126/159` 判据去掉（Linux）⇒ 均该红。
 - **M7 · 不可用即出提示且不静默**：把 `landlock::is_available()` 打桩为 false ⇒ 启动期 hint 出现且 `Exec.sandbox` 为 `None`。变异靶：探测恒 true ⇒ hint 断言该红。
 - **M8 · 冷却成本**：`Sandbox` 每 workspace 只构造一次（`detect` 一次），不每命令重建。变异靶：把 `detect` 挪进 `spawn` ⇒ macOS `canary` 计数断言该红。
@@ -271,7 +271,11 @@ seabox 开专属用例挂在 `#[cfg(feature = "sandbox")] mod`；关闭遍自动
 
 `SandboxChild::take_stdout()` 给的是 `OwnedFd`（`lib.rs:694`），而 `drain_tail` 要 `AsyncRead + Unpin`（`bash.rs:208`）。`AsyncFd` 直接在内核 fd 上做 readiness，2 MiB 读不产生线程切换。
 
-⚠️ **用 `AsyncFd::register` 而不是 `AsyncFd::new`**：tokio 1.54 把 `new`/`with_interest`/`try_new`/`try_with_interest` 全标了 `#[deprecated]`（unsound，`tokio-1.54.1/src/io/async_fd.rs:908`）；`register` 是 `unsafe fn` 且**需在 runtime 上下文**里调（`async_fd.rs:239`/`:247`）——`Exec::spawn` 本身就是 async，满足。SAFETY 理由：`OwnedFd` 拥有该 fd、不会被别人关掉。实测：`tmp/seabox-spike` 第 1 步跑通（10 MiB → 尾 2 MiB，260 ms）。
+⚠️ **版本事实（实施期纠正）**：`AsyncFd::register` 是 tokio **1.54** 引人并同时把 `new` 标 `#[deprecated]`（unsound）。**本仓 `Cargo.lock` 锁的是 tokio 1.53.1**（`Cargo.lock:2211`），它**没有 `register`** 且 `new` 未弃用（已 `grep` 核实）⇒ 实现用 `AsyncFd::new`，并在 `AsyncPipe` 旁注释「升 1.54 时换 `unsafe { register }`」。
+
+（spike 用的 /tmp 独立 crate 解析到 1.54.1，所以我当初写「必须 register」是错的——实施 U2 把它纠了。）
+
+SAFETY（升级后）：`register` 是 `unsafe fn` 且**需在 runtime 上下文**里调；`OwnedFd` 拥有该 fd、不会被别人关掉。实测：`tmp/seabox-spike` 第 1 步跑通（10 MiB → 尾 2 MiB，260 ms）。
 
 **否决「`tokio::fs::File::from_std`」**：若选它，会观察到：每次 `read` 都 `spawn_blocking`（2 MiB ÷ 8 KiB = 256 次切换）；且 `tokio` 的 `fs` 只支持 seekable 文件语义，管道读端走它纯属绕远。
 
@@ -341,7 +345,7 @@ D4/D5/D6 全押在「`spawn(Piped)` → `AsyncFd` → 有界轮询 wait」这条
 
 - `context.md` — 上下文、约束与已定决策 D1–D8
 - `review.md` — 质量分析（R1–R8 已全部处置，见该文末「处置」）
-- `spike.md` — 0 号 spike 实测结果（D4/D5/D6/D10 已被证实；`AsyncFd::register` 的弃用）
+- `spike.md` — 0 号 spike 实测结果（D4/D5/D6/D10 已被证实；`AsyncFd` 的版本差异）
 - `../adr/0080-seabox-feature-isolation.md` — 决策记录
 - `../plan-mode/context.md` — 切片 ① 的由来（决策 5/6）
 - `../../docs/arch/plan-mode/context.md:82` — 前缀缓存契约（指纹锚）

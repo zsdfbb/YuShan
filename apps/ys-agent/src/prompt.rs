@@ -407,6 +407,7 @@ mod tests {
     /// 信道段只在末尾追加；`None` 与未知信道都必须一字不加。
     #[test]
     fn channel_section_is_appended_last_and_only_when_known() {
+        let _guard = env_lock();
         let _env = no_global_prompt();
         let specs = vec![spec("read")];
         let base = build_system_prompt(Path::new("/tmp"), &specs, &no_skills());

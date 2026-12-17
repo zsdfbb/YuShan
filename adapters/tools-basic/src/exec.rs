@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use ys_protocol::BoundarySource;
 use ys_tool::ToolError;
+
+use crate::launch::{Exec, SpawnSpec, StdioTarget};
 
 #[cfg(unix)]
 use crate::proc_group::kill_group_async;
@@ -146,33 +147,27 @@ pub async fn run_bounded(
     byte_cap: usize,
     deadline: Duration,
     boundary: Option<&dyn BoundarySource>,
+    exec: &Exec,
 ) -> Result<Bounded, ToolError> {
-    let mut cmd = Command::new(prog);
-    cmd.args(args)
-        .current_dir(cwd)
-        // stdin 必须显式接 `/dev/null`：无路径参数时 `rg`/`grep` 会从 stdin 读，而 agent 的 stdin 不保证 EOF。
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        // 外层超时 drop future 时连带杀子进程（与 `bash.rs` 同款，防泄漏）。
-        .kill_on_drop(true);
+    let program = prog.to_str().ok_or_else(|| {
+        ToolError::Execution(format!(
+            "Program path is not valid UTF-8: {}",
+            prog.display()
+        ))
+    })?;
+    let mut child = exec
+        .spawn(SpawnSpec {
+            program,
+            args,
+            cwd,
+            stdio: StdioTarget::Piped,
+        })
+        .await?;
 
-    // 独立进程组（pgid == 子进程 pid）：只有进了自己的组，`kill -9 -<pid>` 才覆盖得到孙进程。
-    #[cfg(unix)]
-    {
-        #[allow(unused_imports)]
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ToolError::Execution(format!("Failed to spawn {}: {e}", prog.display())))?;
-
-    let mut stdout = child.stdout.take().ok_or_else(|| {
+    let mut stdout = child.take_stdout().ok_or_else(|| {
         ToolError::Execution(format!("Failed to capture stdout of {}", prog.display()))
     })?;
-    let mut stderr = child.stderr.take().ok_or_else(|| {
+    let mut stderr = child.take_stderr().ok_or_else(|| {
         ToolError::Execution(format!("Failed to capture stderr of {}", prog.display()))
     })?;
 
@@ -231,7 +226,7 @@ pub async fn run_bounded(
             }
             Ok(None) => {}
             Err(e) => {
-                let _ = child.start_kill();
+                let _ = child.kill();
                 let _ = child.wait().await;
                 return Err(ToolError::Execution(format!(
                     "Failed to wait for {}: {e}",
@@ -256,12 +251,15 @@ pub async fn run_bounded(
     };
 
     if stop != Stop::Eof {
-        // 是我们杀的：先杀整个进程组（含孙进程），再 `start_kill()` 兜底、`wait()` 收尸；必须赶在 `wait()` 之前。
+        // 是我们杀的：先杀整个进程组（含孙进程），再 `kill()` 兜底、`wait()` 收尸；顺序不可颠倒（收尸后 pid 可被复用）。
         #[cfg(unix)]
-        if let Some(pid) = child.id() {
-            kill_group_async(pid).await;
+        if matches!(child, crate::launch::Child::Plain(_)) {
+            let pid = child.id();
+            if pid != 0 {
+                kill_group_async(pid).await;
+            }
         }
-        let _ = child.start_kill();
+        let _ = child.kill();
         if let Ok(status) = child.wait().await {
             code = status.code();
         }
@@ -309,7 +307,15 @@ mod tests {
         let started = Instant::now();
         let result = tokio::time::timeout(
             guard,
-            run_bounded(Path::new(prog), &args, cwd, byte_cap, deadline, boundary),
+            run_bounded(
+                Path::new(prog),
+                &args,
+                cwd,
+                byte_cap,
+                deadline,
+                boundary,
+                &Exec::unsandboxed(),
+            ),
         )
         .await
         .unwrap_or_else(|_| {
@@ -374,6 +380,7 @@ mod tests {
                         1024 * 1024,
                         Duration::from_secs(2),
                         None,
+                        &Exec::unsandboxed(),
                     ),
                 )
                 .await

@@ -1,0 +1,1128 @@
+//! 命令启动的统一入口：`Exec` 探测一次并按环境走沙箱或直通，`Child` 封闭枚举收拢三种真实句柄，策略解析与平台配置翻译各只有一处。
+
+use std::path::Path;
+use std::sync::Arc;
+
+use ys_tool::ToolError;
+
+#[cfg(feature = "sandbox")]
+use std::collections::HashMap;
+
+/// 沙箱档位：workspace 可写（默认）/ 只读。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxPolicy {
+    WorkspaceRw,
+    WorkspaceRo,
+}
+
+/// 解析档位（`over > env > config > 默认 WorkspaceRw`，`"off"` 得 `Ok(None)`）；非法值返回 `Err` 且策略按默认 `WorkspaceRw`。
+pub fn resolve_policy(
+    over: Option<&str>,
+    env: Option<&str>,
+    config: Option<&str>,
+) -> Result<Option<SandboxPolicy>, String> {
+    let candidates = [("over", over), ("YUSHAN_SANDBOX", env), ("config", config)];
+    let Some((source, raw)) = candidates
+        .into_iter()
+        .find_map(|(source, value)| value.filter(|v| !v.trim().is_empty()).map(|v| (source, v)))
+    else {
+        return Ok(Some(SandboxPolicy::WorkspaceRw));
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rw" => Ok(Some(SandboxPolicy::WorkspaceRw)),
+        "ro" => Ok(Some(SandboxPolicy::WorkspaceRo)),
+        "off" => Ok(None),
+        other => Err(format!(
+            "invalid sandbox policy '{other}' in {source} (expected rw|ro|off) — using rw"
+        )),
+    }
+}
+
+/// 子进程标准流的接法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioTarget {
+    /// 捕获 stdout/stderr 为管道；stdin 一律接 /dev/null。
+    Piped,
+    /// 把 stdout/stderr 落到给定 fd（`bash_bg` 的落盘）；stdin 一律接 /dev/null。
+    Fds { stdout: i32, stderr: i32 },
+}
+
+/// 一条命令的规格（`program` / `args` / `cwd` / `stdio`）。
+pub struct SpawnSpec<'a> {
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub cwd: &'a Path,
+    pub stdio: StdioTarget,
+}
+
+/// 子进程句柄的封闭枚举（不引入 trait object）；三个臂各自对应一个真实句柄类型。
+pub enum Child {
+    /// tokio 异步子进程（`bash` / `run_bounded` 的直通路径）。
+    Plain(tokio::process::Child),
+    /// 同步 `std::process::Child`（`background.rs` 的 `start` / `adopt`）。
+    PlainSync(std::process::Child),
+    /// 沙箱子进程（`kill` 是 `kill(-pgid)` 组杀）。
+    #[cfg(feature = "sandbox")]
+    Sandbox(ys_seabox::SandboxChild),
+}
+
+impl Child {
+    /// 进程 id；`Plain` 收尸后 tokio 丢掉 pid ⇒ 返回 0，调用方须在 spawn 后立刻记录。
+    pub fn id(&self) -> u32 {
+        match self {
+            Child::Plain(child) => child.id().unwrap_or(0),
+            Child::PlainSync(child) => child.id(),
+            #[cfg(feature = "sandbox")]
+            Child::Sandbox(child) => child.id(),
+        }
+    }
+
+    /// 取 stdout 读端；仅 `Piped` 时有，且沙箱臂须在 tokio runtime 上下文内调用（`AsyncFd` 注册）。
+    pub fn take_stdout(&mut self) -> Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> {
+        match self {
+            Child::Plain(child) => child
+                .stdout
+                .take()
+                .map(|pipe| Box::new(pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+            Child::PlainSync(_) => None,
+            #[cfg(feature = "sandbox")]
+            Child::Sandbox(child) => child.take_stdout().and_then(async_pipe),
+        }
+    }
+
+    /// 取 stderr 读端；约束同 [`Child::take_stdout`]。
+    pub fn take_stderr(&mut self) -> Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> {
+        match self {
+            Child::Plain(child) => child
+                .stderr
+                .take()
+                .map(|pipe| Box::new(pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+            Child::PlainSync(_) => None,
+            #[cfg(feature = "sandbox")]
+            Child::Sandbox(child) => child.take_stderr().and_then(async_pipe),
+        }
+    }
+
+    /// 取 stdin 写端；`Exec::spawn` 已关掉沙箱臂的写端（等价 /dev/null），故沙箱臂恒为 `None`。
+    pub fn take_stdin(&mut self) -> Option<std::os::fd::OwnedFd> {
+        match self {
+            Child::Plain(child) => child
+                .stdin
+                .take()
+                .and_then(|pipe| pipe.into_owned_fd().ok()),
+            Child::PlainSync(_) => None,
+            #[cfg(feature = "sandbox")]
+            Child::Sandbox(_) => None,
+        }
+    }
+
+    /// seccomp USER_NOTIF 拦截到的 syscall（只有沙箱臂有值），供 `Sandbox::classify_output` 归因。
+    pub fn blocked(&self) -> Option<(u32, u32)> {
+        match self {
+            Child::Plain(_) | Child::PlainSync(_) => None,
+            #[cfg(feature = "sandbox")]
+            Child::Sandbox(child) => child.blocked(),
+        }
+    }
+
+    /// 非阻塞收割（`WNOHANG`）。
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Child::Plain(child) => child.try_wait(),
+            Child::PlainSync(child) => child.try_wait(),
+            #[cfg(feature = "sandbox")]
+            Child::Sandbox(child) => child.try_wait(),
+        }
+    }
+
+    /// 杀进程（`Plain` 用 `start_kill`，沙箱臂是整组杀）；不收割。
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Child::Plain(child) => child.start_kill(),
+            Child::PlainSync(child) => child.kill(),
+            #[cfg(feature = "sandbox")]
+            Child::Sandbox(child) => child.kill(),
+        }
+    }
+
+    /// 异步等待退出；非 `Plain` 臂用 20ms 轮询 `try_wait`（阻塞等待会占住线程并饿死并发 `kill`）。
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        if let Child::Plain(child) = self {
+            return child.wait().await;
+        }
+        poll_wait(self).await
+    }
+}
+
+/// 20ms 轮询收尸（`PlainSync` 与沙箱臂共用）。
+async fn poll_wait(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// 把沙箱 stdout/stderr 的 `OwnedFd` 包成 `AsyncRead`；注册失败时按「没有这个流」处理。
+#[cfg(feature = "sandbox")]
+fn async_pipe(fd: std::os::fd::OwnedFd) -> Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> {
+    AsyncPipe::new(fd)
+        .ok()
+        .map(|pipe| Box::new(pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)
+}
+
+/// `OwnedFd` → `AsyncRead`（`AsyncFd` 而非 `tokio::fs::File`：后者每次 read 走一次 `spawn_blocking`）。
+#[cfg(feature = "sandbox")]
+struct AsyncPipe(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>);
+
+#[cfg(feature = "sandbox")]
+impl AsyncPipe {
+    /// 前置条件：调用点必须在 tokio runtime 上下文内（`AsyncFd` 注册需要 reactor）。
+    fn new(fd: std::os::fd::OwnedFd) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd as _;
+
+        set_nonblocking(fd.as_raw_fd())?;
+        // 锁文件锁在 tokio 1.53.1，该版本 `AsyncFd::new` 未弃用（1.54 起弃用，届时换 `unsafe { register }`）。
+        Ok(Self(tokio::io::unix::AsyncFd::new(fd)?))
+    }
+}
+
+/// 置 fd 为非阻塞（`fcntl(F_SETFL, O_NONBLOCK)`）—— `AsyncFd` 不替我们设。
+#[cfg(feature = "sandbox")]
+fn set_nonblocking(fd: i32) -> std::io::Result<()> {
+    // SAFETY: `fcntl(2)` 纯 syscall；fd 由调用方的 `OwnedFd` 持有，调用期间有效。
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: 同上。
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sandbox")]
+impl tokio::io::AsyncRead for AsyncPipe {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::os::fd::AsRawFd as _;
+
+        loop {
+            let mut guard = match self.0.poll_read_ready(cx) {
+                std::task::Poll::Ready(Ok(guard)) => guard,
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            };
+            let outcome = guard.try_io(|inner| {
+                let unfilled = buf.initialize_unfilled();
+                // SAFETY: 缓冲区由 `ReadBuf` 保证有效且长度匹配；fd 有效（`AsyncFd` 持有 `OwnedFd`）。
+                let n = unsafe {
+                    libc::read(
+                        inner.get_ref().as_raw_fd(),
+                        unfilled.as_mut_ptr() as *mut libc::c_void,
+                        unfilled.len(),
+                    )
+                };
+                if n < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            });
+            match outcome {
+                Ok(Ok(n)) => {
+                    buf.advance(n);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                Ok(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                // WouldBlock：fd 已不可读 ⇒ 回到 `poll_read_ready` 等下一次就绪。
+                Err(_would_block) => continue,
+            }
+        }
+    }
+}
+
+/// 进程级执行器：探测一次、构造一次，之后每条命令 `spawn`；`Clone` 便宜（内部 `Arc`）。
+#[derive(Clone)]
+pub struct Exec(#[cfg_attr(not(feature = "sandbox"), allow(dead_code))] Arc<ExecInner>);
+
+#[cfg(feature = "sandbox")]
+#[derive(Default)]
+struct ExecInner {
+    sandbox: Option<Arc<ys_seabox::Sandbox>>,
+    /// 进程环境快照（构造期一次）：`CommandSpec` 的 env 只接受 owned UTF-8 串。
+    env: HashMap<String, String>,
+}
+
+/// 关闭 feature 时零字段。
+#[cfg(not(feature = "sandbox"))]
+struct ExecInner;
+
+impl Exec {
+    /// 探测一次并构造；`None` = 一切正常，`Some(hint)` 是启动期提示（降级 / 非法配置值）。幂等。
+    pub fn detect(workspace: &Path, config_value: Option<&str>) -> (Self, Option<String>) {
+        #[cfg(not(feature = "sandbox"))]
+        {
+            let _ = (workspace, config_value);
+            (Self::unsandboxed(), None)
+        }
+        #[cfg(feature = "sandbox")]
+        {
+            let env_value = std::env::var("YUSHAN_SANDBOX").ok();
+            let mut hints: Vec<String> = Vec::new();
+            let policy = match resolve_policy(None, env_value.as_deref(), config_value) {
+                Ok(policy) => policy,
+                Err(message) => {
+                    hints.push(format!("[yushan] {message}"));
+                    Some(SandboxPolicy::WorkspaceRw)
+                }
+            };
+            // `off` 是用户显式要求 ⇒ 直通且不出降级文案。
+            let Some(policy) = policy else {
+                return (Self::unsandboxed(), None);
+            };
+            let env = snapshot_env();
+            match build_sandbox(policy, workspace) {
+                Ok(sandbox) => {
+                    let hint = (!hints.is_empty()).then(|| hints.join("\n"));
+                    let inner = ExecInner {
+                        sandbox: Some(Arc::new(sandbox)),
+                        env,
+                    };
+                    (Exec(Arc::new(inner)), hint)
+                }
+                Err(reason) => {
+                    hints.push(unavailable_hint(&reason));
+                    (Self::unsandboxed(), Some(hints.join("\n")))
+                }
+            }
+        }
+    }
+
+    /// 无沙箱执行器（`off` / 降级 / 关闭 feature）。
+    pub fn unsandboxed() -> Self {
+        #[cfg(feature = "sandbox")]
+        {
+            Exec(Arc::new(ExecInner::default()))
+        }
+        #[cfg(not(feature = "sandbox"))]
+        {
+            Exec(Arc::new(ExecInner))
+        }
+    }
+
+    /// 指定档位造一个执行器（不经 env/config）；`Err` 是沙箱不可用的原因。
+    #[cfg(feature = "sandbox")]
+    pub fn sandboxed(workspace: &Path, policy: SandboxPolicy) -> Result<Self, String> {
+        let sandbox = build_sandbox(policy, workspace)?;
+        Ok(Exec(Arc::new(ExecInner {
+            sandbox: Some(Arc::new(sandbox)),
+            env: snapshot_env(),
+        })))
+    }
+
+    /// 沙箱本体（`None` = 直通路径）；拒绝归因走 `Sandbox::classify_output`。
+    #[cfg(feature = "sandbox")]
+    pub fn sandbox(&self) -> Option<&ys_seabox::Sandbox> {
+        self.0.sandbox.as_deref()
+    }
+
+    /// 同步 spawn：与 [`spawn`](Self::spawn) 同语义，但在当前线程直接 fork（`background.rs::start` 是同步 API）。
+    pub fn spawn_sync(&self, spec: SpawnSpec<'_>) -> Result<Child, ToolError> {
+        #[cfg(feature = "sandbox")]
+        if let Some(sandbox) = self.0.sandbox.as_deref() {
+            return spawn_sandbox_sync(sandbox, self.0.env.clone(), spec);
+        }
+        spawn_plain_sync(&spec)
+    }
+
+    /// 起一条命令：沙箱可用时走 `Sandbox::spawn`（`spawn_blocking` 吸收 ≤2s 阻塞），否则走 `tokio::process::Command`。
+    pub async fn spawn(&self, spec: SpawnSpec<'_>) -> Result<Child, ToolError> {
+        #[cfg(feature = "sandbox")]
+        if let Some(sandbox) = self.0.sandbox.clone() {
+            return spawn_sandbox(sandbox, self.0.env.clone(), spec).await;
+        }
+        spawn_plain(&spec)
+    }
+}
+
+/// 直通路径（同步）：`std::process::Command`，与 [`spawn_plain`] 同语义。
+fn spawn_plain_sync(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
+    let mut cmd = std::process::Command::new(spec.program);
+    cmd.args(spec.args)
+        .current_dir(spec.cwd)
+        .stdin(std::process::Stdio::null());
+    match spec.stdio {
+        StdioTarget::Piped => {
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+        }
+        StdioTarget::Fds { stdout, stderr } => {
+            cmd.stdout(dup_to_stdio(stdout, "stdout")?)
+                .stderr(dup_to_stdio(stderr, "stderr")?);
+        }
+    }
+    // 独立进程组（pgid == 子进程 pid）：只有进自己的组，整组杀才覆盖得到孙进程。
+    #[cfg(unix)]
+    {
+        #[allow(unused_imports)]
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| ToolError::Execution(format!("Failed to spawn {}: {e}", spec.program)))?;
+    Ok(Child::PlainSync(child))
+}
+
+/// 沙箱路径（同步）：`Sandbox::spawn` 本身是同步 API，阻塞发生在当前线程。
+#[cfg(feature = "sandbox")]
+fn spawn_sandbox_sync(
+    sandbox: &ys_seabox::Sandbox,
+    env: HashMap<String, String>,
+    spec: SpawnSpec<'_>,
+) -> Result<Child, ToolError> {
+    let command = sandbox_command(env, &spec);
+    let program = spec.program.to_string();
+    // `_devnull` 必须活到 spawn 返回：seabox 自己 dup 这三个 fd。
+    let (stdio, _devnull) = sandbox_stdio(spec.stdio)
+        .map_err(|e| ToolError::Execution(format!("Failed to spawn {program}: {e}")))?;
+    let mut child = sandbox
+        .spawn(&command, stdio)
+        .map_err(|e| ToolError::Execution(format!("Failed to spawn {program}: {e}")))?;
+    drop(child.take_stdin());
+    Ok(Child::Sandbox(child))
+}
+
+/// `SpawnSpec` + 进程级 env 快照 → `CommandSpec`（沙箱两臂共用）。
+#[cfg(feature = "sandbox")]
+fn sandbox_command(env: HashMap<String, String>, spec: &SpawnSpec<'_>) -> ys_seabox::CommandSpec {
+    let mut command = ys_seabox::CommandSpec::default()
+        .with_program(spec.program)
+        .with_args(spec.args.iter().cloned())
+        .with_cwd(spec.cwd.to_path_buf());
+    for (key, value) in env {
+        command = command.with_env(key, value);
+    }
+    command
+}
+
+/// `StdioTarget` → 沙箱 stdio；返回的 `File`（`/dev/null`）必须活到 spawn 返回。
+#[cfg(feature = "sandbox")]
+fn sandbox_stdio(
+    target: StdioTarget,
+) -> Result<(ys_seabox::StdioConfig, Option<std::fs::File>), String> {
+    match target {
+        StdioTarget::Piped => Ok((ys_seabox::StdioConfig::Piped, None)),
+        // `Fd` 的 `-1` 是「不修改该标准流」= 继承 agent 的 fd 0 ⇒ stdin 必须显式给 /dev/null。
+        StdioTarget::Fds { stdout, stderr } => {
+            let devnull = std::fs::File::open("/dev/null").map_err(|e| e.to_string())?;
+            let stdio = ys_seabox::StdioConfig::Fd {
+                stdin: std::os::fd::AsRawFd::as_raw_fd(&devnull),
+                stdout,
+                stderr,
+            };
+            Ok((stdio, Some(devnull)))
+        }
+    }
+}
+
+/// 直通路径：`tokio::process::Command`（原 `bash.rs` / `exec.rs` 的构造）。
+fn spawn_plain(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
+    let mut cmd = tokio::process::Command::new(spec.program);
+    cmd.args(spec.args)
+        .current_dir(spec.cwd)
+        // stdin 必须接 /dev/null：无路径参数时 `rg`/`grep` 从 stdin 读，而 agent 的 stdin 不保证 EOF。
+        .stdin(std::process::Stdio::null())
+        // 兜底：`Child` 被 drop 时连带杀子进程。
+        .kill_on_drop(true);
+    match spec.stdio {
+        StdioTarget::Piped => {
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+        }
+        StdioTarget::Fds { stdout, stderr } => {
+            cmd.stdout(dup_to_stdio(stdout, "stdout")?)
+                .stderr(dup_to_stdio(stderr, "stderr")?);
+        }
+    }
+    // 独立进程组（pgid == 子进程 pid）：只有进自己的组，整组杀才覆盖得到孙进程。
+    #[cfg(unix)]
+    {
+        #[allow(unused_imports)]
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| ToolError::Execution(format!("Failed to spawn {}: {e}", spec.program)))?;
+    Ok(Child::Plain(child))
+}
+
+/// 调用方 fd → `Stdio`：**必须 dup**，直接交出调用方的 fd 会被 `Command` 的 drop 关掉。
+fn dup_to_stdio(fd: i32, what: &str) -> Result<std::process::Stdio, ToolError> {
+    use std::os::fd::BorrowedFd;
+
+    // SAFETY: `fd` 在本次调用期间由调用方持有有效（`Fds` 的契约）。
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let owned = borrowed
+        .try_clone_to_owned()
+        .map_err(|e| ToolError::Execution(format!("Failed to dup {what} fd {fd}: {e}")))?;
+    Ok(std::process::Stdio::from(std::fs::File::from(owned)))
+}
+
+/// 沙箱路径：`Sandbox::spawn`（可能阻塞 ≤2s ⇒ 阻塞线程池）+ 立刻关掉 stdin 写端。
+#[cfg(feature = "sandbox")]
+async fn spawn_sandbox(
+    sandbox: Arc<ys_seabox::Sandbox>,
+    env: HashMap<String, String>,
+    spec: SpawnSpec<'_>,
+) -> Result<Child, ToolError> {
+    let command = sandbox_command(env, &spec);
+    let target = spec.stdio;
+    let program = spec.program.to_string();
+    let child = tokio::task::spawn_blocking(move || -> Result<ys_seabox::SandboxChild, String> {
+        // `_devnull` 必须活到 spawn 返回：seabox 自己 dup 这三个 fd。
+        let (stdio, _devnull) = sandbox_stdio(target)?;
+        sandbox.spawn(&command, stdio).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| ToolError::Execution(format!("Failed to spawn {program}: {e}")))?
+    .map_err(|e| ToolError::Execution(format!("Failed to spawn {program}: {e}")))?;
+    let mut child = child;
+    // 必须先 drop 关闭 stdin 写端：`Piped` 恒建三条管道，不关写端子进程读 stdin 就挂起（等价 /dev/null）。
+    drop(child.take_stdin());
+    Ok(Child::Sandbox(child))
+}
+
+/// 探测 + 构造 `Sandbox`；`Err` 是降级原因（会被拼进启动提示）。
+#[cfg(feature = "sandbox")]
+fn build_sandbox(policy: SandboxPolicy, workspace: &Path) -> Result<ys_seabox::Sandbox, String> {
+    // Linux 空规则集 = 不施加任何限制 ⇒ 必须先查 landlock 可用性。
+    #[cfg(target_os = "linux")]
+    if !ys_seabox::linux::landlock::is_available() {
+        return Err("landlock not available".to_string());
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let config = build_config(policy, workspace, home.as_deref()).map_err(|e| e.to_string())?;
+    ys_seabox::Sandbox::from_config(config).map_err(|e| {
+        // macOS 没有公开探测入口，构造期的 `require_sandbox_exec` 就是判据；缺文件时给一句短原因。
+        #[cfg(target_os = "macos")]
+        if !Path::new("/usr/bin/sandbox-exec").exists() {
+            return "/usr/bin/sandbox-exec missing".to_string();
+        }
+        e.to_string()
+    })
+}
+
+/// 降级提示文案（启动期一条，`merge_hints` 的输入）。
+#[cfg(feature = "sandbox")]
+fn unavailable_hint(reason: &str) -> String {
+    format!(
+        "[yushan] sandbox unavailable ({reason}) — bash and bash_bg run unrestricted; `cargo test` etc. can write anywhere the user can."
+    )
+}
+
+/// 环境快照（构造期一次）：非 UTF-8 用 `to_string_lossy` 兜底，不 panic。
+#[cfg(feature = "sandbox")]
+fn snapshot_env() -> HashMap<String, String> {
+    snapshot_env_from(std::env::vars_os())
+}
+
+#[cfg(feature = "sandbox")]
+fn snapshot_env_from<I>(vars: I) -> HashMap<String, String>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    vars.into_iter()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
+}
+
+/// 策略 → 平台配置的唯一翻译点（两平台配置面互斥）；Linux 基线强制 `/:ro` + `/tmp:rw` + `/dev/null:rw`。
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+pub fn build_config(
+    policy: SandboxPolicy,
+    workspace: &Path,
+    _home: Option<&Path>,
+) -> anyhow::Result<ys_seabox::SandboxConfig> {
+    let perms = match policy {
+        SandboxPolicy::WorkspaceRw => "rw",
+        SandboxPolicy::WorkspaceRo => "ro",
+    };
+    ys_seabox::SandboxConfig::default()
+        .with_landlock("/:ro")?
+        .with_landlock("/tmp:rw")?
+        .with_landlock("/dev/null:rw")?
+        .with_landlock(&format!("{}:{perms}", workspace.display()))
+}
+
+/// 策略 → 平台配置的唯一翻译点；写根固定补 `~/.cargo` 与 `~/.rustup`（`cargo build` 要写它们）。
+#[cfg(all(feature = "sandbox", target_os = "macos"))]
+pub fn build_config(
+    policy: SandboxPolicy,
+    workspace: &Path,
+    home: Option<&Path>,
+) -> anyhow::Result<ys_seabox::SandboxConfig> {
+    use ys_seabox::macos::config::MacPreset;
+
+    let preset = match policy {
+        SandboxPolicy::WorkspaceRw => MacPreset::WorkspaceWrite,
+        SandboxPolicy::WorkspaceRo => MacPreset::ReadOnly,
+    };
+    let mut config = ys_seabox::SandboxConfig::default()
+        .with_mac_preset(preset)
+        .with_mac_workspace(workspace.to_path_buf());
+    if let Some(home) = home {
+        config = config
+            .with_mac_write(home.join(".cargo"))
+            .with_mac_write(home.join(".rustup"));
+    }
+    Ok(config)
+}
+
+/// 其它平台没有沙箱配置面 ⇒ 硬错（`ys-seabox` 本身也只支持 Linux / macOS）。
+#[cfg(all(
+    feature = "sandbox",
+    not(any(target_os = "linux", target_os = "macos"))
+))]
+pub fn build_config(
+    policy: SandboxPolicy,
+    workspace: &Path,
+    home: Option<&Path>,
+) -> anyhow::Result<ys_seabox::SandboxConfig> {
+    let _ = (policy, workspace, home);
+    anyhow::bail!("unsupported platform: sandbox config is defined for Linux and macOS only")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// 进程级 env 改写护栏：本 crate 暂无 `test_env` / `env_lock` 模块（现状），故在本模块内用一把互斥锁串行化 + RAII 恢复。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 设 `YUSHAN_SANDBOX` 并在 drop 时恢复原值（持锁期间独占该变量）。
+    struct SandboxEnvGuard {
+        prev: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SandboxEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("YUSHAN_SANDBOX");
+            match value {
+                // SAFETY: 持 `ENV_LOCK` 独占，测试内不并发读该变量。
+                Some(v) => unsafe { std::env::set_var("YUSHAN_SANDBOX", v) },
+                // SAFETY: 同上。
+                None => unsafe { std::env::remove_var("YUSHAN_SANDBOX") },
+            }
+            Self { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for SandboxEnvGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                // SAFETY: 与 `set` 同锁；`Drop` 先于字段 `_lock` 释放运行。
+                Some(v) => unsafe { std::env::set_var("YUSHAN_SANDBOX", v) },
+                // SAFETY: 同上。
+                None => unsafe { std::env::remove_var("YUSHAN_SANDBOX") },
+            }
+        }
+    }
+
+    fn echo_args(script: &str) -> Vec<String> {
+        vec!["-c".to_string(), script.to_string()]
+    }
+
+    #[test]
+    fn resolve_policy_priority_is_over_env_config_default() {
+        assert_eq!(
+            resolve_policy(Some("ro"), Some("rw"), Some("rw")),
+            Ok(Some(SandboxPolicy::WorkspaceRo))
+        );
+        assert_eq!(
+            resolve_policy(None, Some("ro"), Some("rw")),
+            Ok(Some(SandboxPolicy::WorkspaceRo))
+        );
+        assert_eq!(
+            resolve_policy(None, None, Some("ro")),
+            Ok(Some(SandboxPolicy::WorkspaceRo))
+        );
+        assert_eq!(
+            resolve_policy(None, None, None),
+            Ok(Some(SandboxPolicy::WorkspaceRw))
+        );
+        // `over` 压过 `env` 的 off；空串视为未设。
+        assert_eq!(
+            resolve_policy(Some("rw"), Some("off"), None),
+            Ok(Some(SandboxPolicy::WorkspaceRw))
+        );
+        assert_eq!(
+            resolve_policy(None, Some("  "), Some("ro")),
+            Ok(Some(SandboxPolicy::WorkspaceRo))
+        );
+    }
+
+    #[test]
+    fn resolve_policy_off_disables_sandbox() {
+        assert_eq!(resolve_policy(None, Some("off"), Some("ro")), Ok(None));
+        assert_eq!(resolve_policy(Some("OFF"), None, None), Ok(None));
+    }
+
+    #[test]
+    fn resolve_policy_invalid_value_is_err() {
+        let err = resolve_policy(None, Some("bogus"), Some("ro")).expect_err("非法值必须报错");
+        assert!(err.contains("bogus"), "{err}");
+        assert!(err.contains("YUSHAN_SANDBOX"), "{err}");
+        let err = resolve_policy(None, None, Some("yes")).expect_err("config 非法值必须报错");
+        assert!(err.contains("config"), "{err}");
+        assert!(err.contains("yes"), "{err}");
+        let err = resolve_policy(Some("nope"), None, None).expect_err("over 非法值必须报错");
+        assert!(err.contains("over"), "{err}");
+        assert!(err.contains("nope"), "{err}");
+    }
+
+    #[test]
+    fn resolve_policy_error_means_default_rw() {
+        // `detect` 对 `Err` 取 `WorkspaceRw`：这里锁住「Err 时不返回 Ok(None)」这一约定。
+        assert!(!matches!(resolve_policy(None, Some("x"), None), Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn unsandboxed_spawn_runs_sh_and_reads_piped_output() {
+        let dir = crate::test_support::test_dir("launch_plain_echo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = echo_args("echo hi");
+        let mut child = Exec::unsandboxed()
+            .spawn(SpawnSpec {
+                program: "sh",
+                args: &args,
+                cwd: &dir,
+                stdio: StdioTarget::Piped,
+            })
+            .await
+            .expect("spawn sh");
+        assert_ne!(child.id(), 0, "spawn 后 id 必须可用");
+        let mut stdout = child.take_stdout().expect("Piped 必须有 stdout 管道");
+        let mut out = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut out)
+            .await
+            .unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "{status:?}");
+        assert_eq!(out.trim(), "hi");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn plain_child_try_wait_kill_wait() {
+        let dir = crate::test_support::test_dir("launch_plain_kill");
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = echo_args("sleep 30");
+        let mut child = Exec::unsandboxed()
+            .spawn(SpawnSpec {
+                program: "sh",
+                args: &args,
+                cwd: &dir,
+                stdio: StdioTarget::Piped,
+            })
+            .await
+            .expect("spawn sleep");
+        assert!(child.take_stderr().is_some(), "Piped 必须有 stderr 管道");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "命令还在跑时 try_wait 必须为 None"
+        );
+        child.kill().expect("kill");
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("wait 超时（kill 未生效）")
+            .unwrap();
+        assert!(!status.success(), "被杀的进程不应成功退出");
+        // 收尸后 try_wait 幂等返回同一状态。
+        assert_eq!(
+            child.try_wait().unwrap().map(|s| s.code()),
+            Some(status.code())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn plain_fds_target_dups_caller_fds() {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        use std::os::fd::AsRawFd as _;
+
+        let dir = crate::test_support::test_dir("launch_plain_fds");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("out.log");
+        let err_path = dir.join("err.log");
+        let mut out_file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_path)
+            .unwrap();
+        let mut err_file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&err_path)
+            .unwrap();
+        let args = echo_args("echo out; echo err >&2");
+        let mut child = Exec::unsandboxed()
+            .spawn(SpawnSpec {
+                program: "sh",
+                args: &args,
+                cwd: &dir,
+                stdio: StdioTarget::Fds {
+                    stdout: out_file.as_raw_fd(),
+                    stderr: err_file.as_raw_fd(),
+                },
+            })
+            .await
+            .expect("spawn sh");
+        assert!(child.take_stdout().is_none(), "Fds 模式没有管道");
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("wait 超时")
+            .unwrap();
+        assert!(status.success(), "{status:?}");
+
+        // 调用方的 fd 必须仍可用（spawn 内是 dup 后交出去的，不是原 fd）。
+        out_file.seek(SeekFrom::Start(0)).unwrap();
+        let mut out = String::new();
+        out_file.read_to_string(&mut out).unwrap();
+        assert_eq!(out.trim(), "out");
+        err_file.seek(SeekFrom::Start(0)).unwrap();
+        let mut err = String::new();
+        err_file.read_to_string(&mut err).unwrap();
+        assert_eq!(err.trim(), "err");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sandbox")]
+    #[test]
+    fn detect_off_env_gives_unsandboxed_without_hint() {
+        let _guard = SandboxEnvGuard::set(Some("off"));
+        let (exec, hint) = Exec::detect(Path::new("/tmp"), None);
+        assert!(exec.0.sandbox.is_none(), "off ⇒ 直通");
+        assert!(exec.sandbox().is_none());
+        assert!(hint.is_none(), "off 是显式要求 ⇒ 不出提示: {hint:?}");
+    }
+
+    #[cfg(feature = "sandbox")]
+    #[test]
+    fn detect_invalid_env_value_reports_hint() {
+        let _guard = SandboxEnvGuard::set(Some("bogus"));
+        let (_, hint) = Exec::detect(Path::new("/tmp"), None);
+        let hint = hint.expect("非法值必须给提示");
+        assert!(hint.contains("bogus"), "{hint}");
+    }
+
+    #[cfg(not(feature = "sandbox"))]
+    #[tokio::test]
+    async fn detect_without_feature_is_plain_and_hintless() {
+        let _guard = SandboxEnvGuard::set(Some("bogus"));
+        let (exec, hint) = Exec::detect(Path::new("/tmp"), None);
+        assert!(hint.is_none(), "关闭 feature ⇒ 无沙箱也无提示: {hint:?}");
+        // 关闭 feature 时 `sandbox()` 不存在（无 `ys-seabox` 类型）⇒ 用一次直通 spawn 钉住行为。
+        let dir = crate::test_support::test_dir("launch_no_feature_echo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = echo_args("echo hi");
+        let mut child = exec
+            .spawn(SpawnSpec {
+                program: "sh",
+                args: &args,
+                cwd: &dir,
+                stdio: StdioTarget::Piped,
+            })
+            .await
+            .expect("spawn sh");
+        let mut stdout = child.take_stdout().expect("Piped 必须有 stdout 管道");
+        let mut out = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut out)
+            .await
+            .unwrap();
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(out.trim(), "hi");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "sandbox", unix))]
+    #[test]
+    fn env_snapshot_handles_non_utf8_without_panicking() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let key = OsString::from_vec(b"YUSHAN_SNAP_\xFF".to_vec());
+        let value = OsString::from_vec(b"va\xfflue".to_vec());
+        let snapshot = snapshot_env_from(vec![
+            (key, value),
+            (OsString::from("OK"), OsString::from("1")),
+        ]);
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot.get("OK").map(String::as_str), Some("1"));
+        assert!(
+            snapshot
+                .keys()
+                .any(|k| k.starts_with("YUSHAN_SNAP_") && k.contains('\u{FFFD}')),
+            "{:?}",
+            snapshot.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
+    #[test]
+    fn build_config_linux_has_baseline_and_workspace_rules() {
+        use ys_seabox::LandlockPerm;
+
+        let ws = Path::new("/work/ws");
+        let config = build_config(SandboxPolicy::WorkspaceRw, ws, None).unwrap();
+        assert!(
+            config.landlock.len() >= 4,
+            "规则集必须 ≥4 条：{:?}",
+            config
+                .landlock
+                .iter()
+                .map(|r| r.path.clone())
+                .collect::<Vec<_>>()
+        );
+        let rule = |path: &str| {
+            config
+                .landlock
+                .iter()
+                .find(|r| r.path == Path::new(path))
+                .unwrap_or_else(|| panic!("缺规则 {path}"))
+        };
+        let root = rule("/");
+        assert!(root.perms.contains(&LandlockPerm::ReadFile));
+        assert!(
+            !root.perms.contains(&LandlockPerm::WriteFile),
+            "/ 基线必须只读"
+        );
+        assert!(
+            rule("/tmp").perms.contains(&LandlockPerm::WriteFile),
+            "/tmp 必须可写"
+        );
+        assert!(
+            rule("/dev/null").perms.contains(&LandlockPerm::WriteFile),
+            "/dev/null 必须可写"
+        );
+        assert!(
+            rule("/work/ws").perms.contains(&LandlockPerm::WriteFile),
+            "rw 档 workspace 必须可写"
+        );
+
+        let ro = build_config(SandboxPolicy::WorkspaceRo, ws, None).unwrap();
+        let ro_ws = ro
+            .landlock
+            .iter()
+            .find(|r| r.path == ws)
+            .expect("ro 档缺 workspace 规则");
+        assert!(ro_ws.perms.contains(&LandlockPerm::ReadFile));
+        assert!(
+            !ro_ws.perms.contains(&LandlockPerm::WriteFile),
+            "ro 档 workspace 必须只读"
+        );
+    }
+
+    #[cfg(all(feature = "sandbox", target_os = "macos"))]
+    #[test]
+    fn build_config_macos_preset_workspace_and_write_roots() {
+        use ys_seabox::macos::config::MacPreset;
+
+        let ws = Path::new("/work/ws");
+        let home = Path::new("/home/u");
+        let config = build_config(SandboxPolicy::WorkspaceRw, ws, Some(home)).unwrap();
+        assert_eq!(config.macos.preset, Some(MacPreset::WorkspaceWrite));
+        assert_eq!(config.macos.workspace.as_deref(), Some(ws));
+        assert!(
+            config.macos.write.contains(&home.join(".cargo")),
+            "{:?}",
+            config.macos.write
+        );
+        assert!(config.macos.write.contains(&home.join(".rustup")));
+
+        let ro = build_config(SandboxPolicy::WorkspaceRo, ws, Some(home)).unwrap();
+        assert_eq!(ro.macos.preset, Some(MacPreset::ReadOnly));
+
+        // home 为 None ⇒ 不补那两条写根。
+        let no_home = build_config(SandboxPolicy::WorkspaceRw, ws, None).unwrap();
+        assert!(no_home.macos.write.is_empty(), "{:?}", no_home.macos.write);
+    }
+
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn detect_then_spawn_echo_under_sandbox() {
+        let dir = crate::test_support::test_dir("launch_sandbox_echo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exec, hint) = {
+            let _guard = SandboxEnvGuard::set(Some("rw"));
+            Exec::detect(&dir, None)
+        };
+        #[cfg(target_os = "macos")]
+        assert!(exec.sandbox().is_some(), "macOS 应能构造沙箱: {hint:?}");
+        let args = echo_args("echo hi");
+        let mut child = exec
+            .spawn(SpawnSpec {
+                program: "sh",
+                args: &args,
+                cwd: &dir,
+                stdio: StdioTarget::Piped,
+            })
+            .await
+            .expect("沙箱内 spawn sh");
+        let mut stdout = child.take_stdout().expect("Piped 必须有 stdout 管道");
+        let mut out = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut out)
+            .await
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await
+            .expect("wait 超时")
+            .unwrap();
+        assert!(status.success(), "{status:?} hint={hint:?}");
+        assert_eq!(out.trim(), "hi");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_piped_stdin_is_closed_so_reader_exits() {
+        let dir = crate::test_support::test_dir("launch_sandbox_stdin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exec, hint) = {
+            let _guard = SandboxEnvGuard::set(Some("rw"));
+            Exec::detect(&dir, None)
+        };
+        // 沙箱不可用（如无 landlock / sandbox-exec）⇒ 走不到 spawn_sandbox，跳过。
+        if exec.sandbox().is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let args = echo_args("cat; echo cat_done");
+        let mut child = exec
+            .spawn(SpawnSpec {
+                program: "sh",
+                args: &args,
+                cwd: &dir,
+                stdio: StdioTarget::Piped,
+            })
+            .await
+            .expect("沙箱内 spawn sh");
+        // spawn_sandbox 必须关掉 stdin 写端：否则 cat 读 stdin 挂起，wait 超时。
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("cat 读 stdin 挂起（stdin 写端未关）: hint={hint:?}"))
+            .unwrap();
+        assert!(status.success(), "{status:?} hint={hint:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_fds_target_stdin_is_devnull_so_reader_exits() {
+        use std::os::fd::AsRawFd as _;
+
+        let dir = crate::test_support::test_dir("launch_sandbox_fds_stdin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exec, hint) = {
+            let _guard = SandboxEnvGuard::set(Some("rw"));
+            Exec::detect(&dir, None)
+        };
+        // 沙箱不可用 ⇒ 走不到 spawn_sandbox_sync 的 Fds 臂，跳过。
+        if exec.sandbox().is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        // 把本进程 fd 0 换成不关写端的管道读端：后继 fd 0 的 `-1` 必挂，/dev/null 不受影响。
+        let stdin_guard = BlockingStdin::install();
+        // 两个 File 必须活到 spawn_sync 返回：seabox 在 spawn 时自己 dup 这几个 fd。
+        let out_file = std::fs::File::create(dir.join("out")).unwrap();
+        let err_file = std::fs::File::create(dir.join("err")).unwrap();
+        let args = echo_args("cat; echo cat_done");
+        let mut child = exec
+            .spawn_sync(SpawnSpec {
+                program: "sh",
+                args: &args,
+                cwd: &dir,
+                stdio: StdioTarget::Fds {
+                    stdout: out_file.as_raw_fd(),
+                    stderr: err_file.as_raw_fd(),
+                },
+            })
+            .expect("沙箱内 spawn_sync sh");
+        // Fds 臂的 stdin 必须显式接 /dev/null：`-1` 会继承 agent 的 fd 0，cat 读不到 EOF 挂起。
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("cat 读 stdin 挂起（Fds 臂 stdin 未接 /dev/null）: hint={hint:?}")
+            })
+            .unwrap();
+        assert!(status.success(), "{status:?} hint={hint:?}");
+        drop((out_file, err_file));
+        drop(stdin_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 把本进程 fd 0 换成「写端不关的管道读端」，模拟 agent 的 stdin 不是 /dev/null（drop 时还原）。
+    #[cfg(all(feature = "sandbox", unix))]
+    struct BlockingStdin {
+        saved: i32,
+        write_fd: i32,
+        /// 改写的是进程级 fd 0 ⇒ 持到 `Drop` 还原之后才释放（字段 drop 晚于 `Drop::drop`）。
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(all(feature = "sandbox", unix))]
+    impl BlockingStdin {
+        fn install() -> Self {
+            // 与 `SandboxEnvGuard` 共用 `ENV_LOCK`：避免并发测试的子进程被换成阻塞 stdin。
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: 仅 syscall；`fds` 是两个 i32 的栈数组。
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe failed");
+            // SAFETY: 同上。
+            let saved = unsafe { libc::dup(0) };
+            assert!(saved >= 0, "dup(0) failed");
+            // SAFETY: `fds[0]` 是本函数刚建的读端，fd 0 可覆盖。
+            assert_eq!(unsafe { libc::dup2(fds[0], 0) }, 0, "dup2 failed");
+            // SAFETY: 同上。
+            unsafe { libc::close(fds[0]) };
+            Self {
+                saved,
+                write_fd: fds[1],
+                _lock: lock,
+            }
+        }
+    }
+
+    #[cfg(all(feature = "sandbox", unix))]
+    impl Drop for BlockingStdin {
+        fn drop(&mut self) {
+            // SAFETY: 先还原 fd 0 再关写端，让可能残留的读者得 EOF。
+            unsafe {
+                libc::dup2(self.saved, 0);
+                libc::close(self.saved);
+                libc::close(self.write_fd);
+            }
+        }
+    }
+}

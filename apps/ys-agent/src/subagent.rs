@@ -786,6 +786,8 @@ pub struct AppSubagentRunner<'a> {
     roles: Arc<Vec<RoleDef>>,
     /// skill 目录（自定义角色子面提示的固定段）。
     catalogue: Catalogue,
+    /// 装配期探测**一次**的执行器（子表复用同一份，不每次派发重建沙箱）。
+    exec: ys_tools_basic::Exec,
 }
 
 impl<'a> AppSubagentRunner<'a> {
@@ -832,6 +834,7 @@ impl<'a> AppSubagentRunner<'a> {
             session: ys_tool::SessionSlot::new(""),
             roles: Arc::new(Vec::new()),
             catalogue: empty_catalogue(),
+            exec: ys_tools_basic::Exec::unsandboxed(),
         }
     }
 
@@ -857,6 +860,12 @@ impl<'a> AppSubagentRunner<'a> {
     /// 绑定回合号（从 [`SubagentSetup`] 转递）；不放进 [`new`](Self::new) 是为了不改其签名。
     pub fn with_turn(mut self, turn: Arc<AtomicU32>) -> Self {
         self.turn = turn;
+        self
+    }
+
+    /// 绑定装配期那份执行器（子表与父表同源；不每派发重建沙箱）。
+    pub fn with_exec(mut self, exec: ys_tools_basic::Exec) -> Self {
+        self.exec = exec;
         self
     }
 }
@@ -887,6 +896,8 @@ pub struct SubagentSetup {
     roles: Arc<Vec<RoleDef>>,
     /// skill 目录（自定义角色子面提示的固定段）。
     catalogue: Catalogue,
+    /// 装配期探测**一次**的执行器（子表复用同一份 ⇒ 不每次派发重建沙箱；策略来源与父表同源）。
+    exec: ys_tools_basic::Exec,
 }
 
 impl SubagentSetup {
@@ -918,6 +929,7 @@ impl SubagentSetup {
             session: ys_tool::SessionSlot::new(""),
             roles: Arc::new(Vec::new()),
             catalogue: empty_catalogue(),
+            exec: ys_tools_basic::Exec::unsandboxed(),
         }
     }
 
@@ -955,6 +967,12 @@ impl SubagentSetup {
     /// 显式给出探索模式的系统提示；未设置时探索模式退化为通用提示。
     pub fn with_explore_prompt(mut self, explore_prompt: String) -> Self {
         self.explore_prompt = explore_prompt;
+        self
+    }
+
+    /// 绑定装配期那份执行器（`build_role` 注入）：子表与父表同源，且不每派发重建沙箱。
+    pub fn with_exec(mut self, exec: ys_tools_basic::Exec) -> Self {
+        self.exec = exec;
         self
     }
 
@@ -1001,6 +1019,7 @@ impl SubagentSetup {
         .with_handles(self.handles.clone())
         .with_session(self.session.clone())
         .with_roles(self.roles.clone(), self.catalogue.clone())
+        .with_exec(self.exec.clone())
     }
 
     /// 结果投递表（供 app 循环在**回合之间**等它落地）。
@@ -1289,6 +1308,7 @@ impl AppSubagentRunner<'_> {
             parent_boundary: self.parent_boundary.clone(),
             own,
             _live: guard,
+            exec: self.exec.clone(),
         }
     }
 }
@@ -1315,6 +1335,8 @@ struct ChildTask {
     own: Arc<QueueBoundarySource>,
     /// 本子 agent 的「在跑」额度：字段名带下划线因为**只持有不读取**，靠 `Drop` 在每个退出路径归还。
     _live: LiveGuard,
+    /// 装配期探测一次的执行器：子表用它建表，不重新 `Exec::detect`（M8）。
+    exec: ys_tools_basic::Exec,
 }
 
 /// 子 agent 的工具表：允许集只作用于基础 11 元，追加段永不参与；`Explain`/`General` 逐字同今天。
@@ -1323,24 +1345,23 @@ fn child_tools(
     def: Option<&RoleDef>,
     workspace: &Path,
     web: WebConfig,
+    exec: &ys_tools_basic::Exec,
 ) -> Vec<Box<dyn Tool>> {
     match mode {
         SubagentMode::Explore => {
-            let (tools, _hint) = crate::toolset::build_tools(workspace, web);
+            let tools = crate::toolset::build_tools_with_exec(workspace, web, None, exec);
             tools
                 .into_iter()
                 .filter(|tool| !matches!(tool.spec().name.as_str(), "write" | "edit"))
                 .collect()
         }
-        SubagentMode::Custom(_) => {
-            let (tools, _hint) = crate::toolset::build_tools_filtered(
-                workspace,
-                web,
-                def.and_then(|d| d.tools.as_deref()),
-            );
-            tools
-        }
-        SubagentMode::General => crate::toolset::build_tools(workspace, web).0,
+        SubagentMode::Custom(_) => crate::toolset::build_tools_with_exec(
+            workspace,
+            web,
+            def.and_then(|d| d.tools.as_deref()),
+            exec,
+        ),
+        SubagentMode::General => crate::toolset::build_tools_with_exec(workspace, web, None, exec),
     }
 }
 
@@ -1354,6 +1375,7 @@ impl ChildTask {
             self.def.as_ref(),
             &self.workspace,
             self.web.clone(),
+            &self.exec,
         );
         let system_prompt = match &self.mode {
             SubagentMode::General => self.child_prompt.clone(),
@@ -2539,16 +2561,30 @@ mod tests {
     fn explore_child_toolset_is_eight_without_writers() {
         use ys_tools_web::FetchedDir;
 
+        // `build_tools_with_exec` 仍现扫 `PATH`（`SearchBackends::detect`）⇒ 与改写 `PATH` 的用例串行。
+        let _guard = crate::test_env::env_lock();
         let base = unique_subagent_test_dir("mode_tools");
         let web = || WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
 
-        let general = child_tools(&SubagentMode::General, None, &base, web());
+        let general = child_tools(
+            &SubagentMode::General,
+            None,
+            &base,
+            web(),
+            &ys_tools_basic::Exec::unsandboxed(),
+        );
         let general_names: Vec<String> = general.iter().map(|t| t.spec().name).collect();
         assert_eq!(general_names.len(), 11, "通用子表仍是 11 元");
         assert!(general_names.contains(&"write".to_string()));
         assert!(general_names.contains(&"edit".to_string()));
 
-        let explore = child_tools(&SubagentMode::Explore, None, &base, web());
+        let explore = child_tools(
+            &SubagentMode::Explore,
+            None,
+            &base,
+            web(),
+            &ys_tools_basic::Exec::unsandboxed(),
+        );
         let explore_names: Vec<String> = explore.iter().map(|t| t.spec().name).collect();
         assert_eq!(explore_names.len(), 9, "探索子表应为 9 元");
         assert_eq!(
@@ -2571,6 +2607,71 @@ mod tests {
             "探索子 agent 不得拿到写工具"
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 子表用**传入的 `&Exec`**（M8 / D7）：装配期已 `detect` 一次 `ro` 档，子表 `bash` 必须真带沙箱（写 workspace 外报 `sandbox denied:`），而非重建默认 `rw` 或直通。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn child_tools_bash_runs_under_the_passed_exec_sandbox() {
+        use ys_tools_web::FetchedDir;
+
+        // 锁只圈住 env 改写与建表（不跨 await，`MutexGuard` 非 `Send`）。
+        let prepared = {
+            let _guard = crate::test_env::env_lock();
+            let _env = crate::test_env::EnvRestore::capture(&["YUSHAN_SANDBOX"]);
+            // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
+            unsafe { std::env::remove_var("YUSHAN_SANDBOX") };
+            let base = unique_subagent_test_dir("child_exec_sandbox");
+            let ws = base.join("ws");
+            std::fs::create_dir_all(&ws).unwrap();
+            let (probe, _) = ys_tools_basic::Exec::detect(&ws, Some("ro"));
+            if probe.sandbox().is_none() {
+                // macOS 上 `sandbox-exec` 缺失即真失败，不得静默跳过。
+                if cfg!(target_os = "macos") {
+                    panic!("macOS 必须能构造沙箱（/usr/bin/sandbox-exec 缺失？）");
+                }
+                let _ = std::fs::remove_dir_all(&base);
+                return;
+            }
+            // 目标必须落 workspace 与临时目录之外（两平台都把 TMPDIR 列为可写），故取 `$HOME`。
+            let Some(home) = std::env::var_os("HOME") else {
+                let _ = std::fs::remove_dir_all(&base);
+                return;
+            };
+            let target = PathBuf::from(home).join(format!(
+                "yushan_child_tools_probe_{}.txt",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&target);
+            let web = WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
+            let tools = child_tools(&SubagentMode::General, None, &ws, web, &probe);
+            (base, ws, target, tools)
+        };
+        let (base, ws, target, mut tools) = prepared;
+
+        let bash = tools
+            .iter_mut()
+            .find(|t| t.spec().name == "bash")
+            .expect("子表里应有 bash");
+        let ctx = ys_tool::ToolContext::new(None, ws.clone(), ws.clone());
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            bash.call(
+                serde_json::json!({ "command": format!("echo x > '{}'", target.display()) }),
+                ctx,
+            ),
+        )
+        .await
+        .expect("沙箱内命令不得挂起")
+        .expect("沙箱拒绝走结果，不是 ToolError");
+        assert!(
+            result.content.contains("sandbox denied:"),
+            "子表 `bash` 必须复用传入的那份 `Exec`（否则直通、静默写出 workspace）；实际：{}",
+            result.content
+        );
+
+        let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4881,11 +4982,18 @@ mod tests {
     fn custom_agent_child_toolset_is_filtered_base_without_appended() {
         use ys_tools_web::FetchedDir;
 
+        let _guard = crate::test_env::env_lock();
         let base = unique_subagent_test_dir("custom_child_tools");
         let web = || WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
         let def = role_def_for_test("reviewer", Some(vec!["read", "ls", "grep"]), None);
 
-        let tools = child_tools(&SubagentMode::custom("reviewer"), Some(&def), &base, web());
+        let tools = child_tools(
+            &SubagentMode::custom("reviewer"),
+            Some(&def),
+            &base,
+            web(),
+            &ys_tools_basic::Exec::unsandboxed(),
+        );
         let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
         assert_eq!(
             names,

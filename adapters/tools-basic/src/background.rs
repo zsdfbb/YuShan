@@ -4,15 +4,17 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use ys_core::Message;
 use ys_protocol::{Boundary, QueueBoundarySource};
 
+use crate::launch::{Child, Exec, SpawnSpec, StdioTarget};
+
 #[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use std::os::fd::AsRawFd as _;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
@@ -456,13 +458,25 @@ impl BackgroundTasks {
             .collect()
     }
 
-    /// 启动一条后台命令并立刻返回句柄，失败同步返回 `Err` 且不产生条目（句柄号只在成功时落账）。
+    /// 启动一条后台命令并立刻返回句柄（直通路径）；失败同步返回 `Err` 且不产生条目（句柄号只在成功时落账）。
     pub fn start(
         &self,
         session: &str,
         command: &str,
         cwd: &Path,
         timeout: Option<Duration>,
+    ) -> Result<BgHandle, BgError> {
+        self.start_with_exec(session, command, cwd, timeout, &Exec::unsandboxed())
+    }
+
+    /// 同 [`start`](Self::start)，但子进程经 `exec` 启动（沙箱可用时后台命令也受约束）。
+    pub fn start_with_exec(
+        &self,
+        session: &str,
+        command: &str,
+        cwd: &Path,
+        timeout: Option<Duration>,
+        exec: &Exec,
     ) -> Result<BgHandle, BgError> {
         if !self.root.is_absolute() {
             return Err(BgError::RelativeRoot(self.root.clone()));
@@ -517,28 +531,30 @@ impl BackgroundTasks {
         })?;
 
         // 写盘兜底交给内核（`ulimit -f`，只管失控灌盘，不表达输出上限）；限额与命令都经位置参数传入，不拼进脚本体。
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(FILE_LIMIT_SCRIPT)
-            .arg("sh")
-            .arg(kernel_write_backstop_blocks(self.limits.max_output_bytes).to_string())
-            .arg("-c")
-            .arg(command)
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(stderr_file));
-        // 进程组 id == 子进程 pid ⇒ 超时/中止时能连孙进程一起杀掉。
-        #[cfg(unix)]
-        cmd.process_group(0);
-
-        let child = match cmd.spawn() {
+        let args = vec![
+            "-c".to_string(),
+            FILE_LIMIT_SCRIPT.to_string(),
+            "sh".to_string(),
+            kernel_write_backstop_blocks(self.limits.max_output_bytes).to_string(),
+            "-c".to_string(),
+            command.to_string(),
+        ];
+        let spec = SpawnSpec {
+            program: "sh",
+            args: &args,
+            cwd,
+            stdio: StdioTarget::Fds {
+                stdout: file.as_raw_fd(),
+                stderr: stderr_file.as_raw_fd(),
+            },
+        };
+        let child = match exec.spawn_sync(spec) {
             Ok(child) => child,
-            Err(source) => {
+            Err(error) => {
                 let _ = fs::remove_file(&output_path);
                 return Err(BgError::Spawn {
                     command: command.to_string(),
-                    source,
+                    source: io::Error::other(error.to_string()),
                 });
             }
         };
@@ -1656,7 +1672,12 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let handle = tasks.adopt(child, "s", "sleep 30".to_string(), std::env::temp_dir());
+        let handle = tasks.adopt(
+            Child::PlainSync(child),
+            "s",
+            "sleep 30".to_string(),
+            std::env::temp_dir(),
+        );
 
         assert!(tasks.append_output(handle, "alpha\n"));
         let snapshot = tasks.snapshot(handle, "s").unwrap();
@@ -1729,7 +1750,12 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let handle = tasks.adopt(child, "s", "true".to_string(), std::env::temp_dir());
+        let handle = tasks.adopt(
+            Child::PlainSync(child),
+            "s",
+            "true".to_string(),
+            std::env::temp_dir(),
+        );
 
         wait_done(&tasks, handle, "s");
         let claimed = tasks.take_completions("s");

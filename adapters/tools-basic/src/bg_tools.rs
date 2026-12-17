@@ -9,6 +9,7 @@ use ys_core::ToolResult;
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec};
 
 use crate::background::{BackgroundTasks, BgError, SessionSlot};
+use crate::launch::Exec;
 
 /// `bash_bg` 的工具级墙钟上限 —— 启动本身只是几个同步 syscall（~1ms）。
 const BG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -20,6 +21,8 @@ pub struct BashBgTool {
     workspace: PathBuf,
     /// 当前会话 id 的共享槽（`/new`、`/resume` 后由 app 层切换）。
     session: SessionSlot,
+    /// 执行器（`unsandboxed` 默认 = 直通路径）；沙箱探测结果由装配处经 [`BashBgTool::with_exec`] 注入。
+    exec: Exec,
 }
 
 impl BashBgTool {
@@ -33,7 +36,14 @@ impl BashBgTool {
             backgrounds,
             workspace,
             session,
+            exec: Exec::unsandboxed(),
         }
+    }
+
+    /// 注入执行器 —— 沙箱可用时 `bash_bg` 启的进程走沙箱，否则与直通路径等价。
+    pub fn with_exec(mut self, exec: Exec) -> Self {
+        self.exec = exec;
+        self
     }
 }
 
@@ -80,7 +90,7 @@ impl Tool for BashBgTool {
         // 启动失败**同步报错** —— 绝不返回「永远就绪」的句柄，注册表里也不留条目。
         let handle = self
             .backgrounds
-            .start(&session, command, &self.workspace, timeout)
+            .start_with_exec(&session, command, &self.workspace, timeout, &self.exec)
             .map_err(|error| match error {
                 // 文案只指向模型真能做的动作：模型面没有 kill 入口。
                 BgError::TooManyRunning { limit } => ToolError::Execution(format!(
@@ -463,6 +473,98 @@ mod tests {
         tasks.kill_all("session-a");
         tasks.sweep().await;
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---------- 沙箱 ----------
+
+    /// 沙箱档位下 `bash_bg` 启的命令能跑、能被收尸推进到终态，且输出真的落到 `bg1.log`。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn a_sandboxed_bg_command_runs_and_writes_its_output_file() {
+        use crate::launch::SandboxPolicy;
+
+        let root = test_dir("bg_sandbox_run");
+        let workspace = root.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let tasks = Arc::new(BackgroundTasks::new(root.join("bg"), BgLimits::default()));
+        let Ok(exec) = Exec::sandboxed(&workspace, SandboxPolicy::WorkspaceRw) else {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        };
+        let bg = BashBgTool::new(
+            tasks.clone(),
+            workspace.clone(),
+            SessionSlot::new("session-a"),
+        )
+        .with_exec(exec);
+
+        let result = bg
+            .call(json!({ "command": "echo hello-from-sandbox" }), ctx())
+            .await
+            .expect("沙箱档下启动必须成功");
+        assert!(
+            result.content.contains("handle: bg1"),
+            "必须给出句柄：{}",
+            result.content
+        );
+
+        let snapshot = wait_until_done(&tasks, BgHandle(1), Duration::from_secs(20)).await;
+        assert_eq!(
+            snapshot.state,
+            BgState::Exited(Some(0)),
+            "沙箱内命令必须正常跑完：{snapshot:?}"
+        );
+        let text = fs::read_to_string(&snapshot.output_path).unwrap_or_default();
+        assert_eq!(text.trim(), "hello-from-sandbox", "输出必须落到 bg1.log");
+
+        cleanup(&tasks, &root).await;
+    }
+
+    /// `ro` 档：写 workspace 与临时目录之外的位置必须被沙箱拒绝（命令以非零退出）。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn a_sandboxed_bg_command_cannot_write_outside_the_workspace_in_ro() {
+        use crate::launch::SandboxPolicy;
+
+        let root = test_dir("bg_sandbox_ro");
+        let workspace = root.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let tasks = Arc::new(BackgroundTasks::new(root.join("bg"), BgLimits::default()));
+        let Ok(exec) = Exec::sandboxed(&workspace, SandboxPolicy::WorkspaceRo) else {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        };
+        let bg = BashBgTool::new(
+            tasks.clone(),
+            workspace.clone(),
+            SessionSlot::new("session-a"),
+        )
+        .with_exec(exec);
+        // 目标必须在 workspace 与临时目录**之外**（两平台都把 TMPDIR 列为可写），故取 `$HOME`。
+        let Some(home) = std::env::var_os("HOME") else {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        };
+        let target =
+            PathBuf::from(home).join(format!(".yushan_sandbox_probe_{}", std::process::id()));
+        let _ = fs::remove_file(&target);
+
+        bg.call(
+            json!({ "command": format!("echo x > {}", target.display()) }),
+            ctx(),
+        )
+        .await
+        .expect("启动本身应成功（拒绝发生在命令内部）");
+        let snapshot = wait_until_done(&tasks, BgHandle(1), Duration::from_secs(20)).await;
+        assert_ne!(
+            snapshot.state,
+            BgState::Exited(Some(0)),
+            "ro 档下写 workspace 外必须失败：{snapshot:?}"
+        );
+        assert!(!target.exists(), "被拒的写不得真的落下文件");
+
+        let _ = fs::remove_file(&target);
+        cleanup(&tasks, &root).await;
     }
 
     // ---------- 组装的**单一真源** ----------

@@ -75,6 +75,9 @@ struct RawUserConfig {
     /// 跨会话长期记忆开关（`true` / `false`）。
     #[serde(default)]
     memory: Option<serde_json::Value>,
+    /// `sandbox` 档位（`"rw"` / `"ro"` / `"off"`），缺省不写。
+    #[serde(default)]
+    sandbox: Option<serde_json::Value>,
     #[serde(default)]
     model_retry: RawModelRetry,
     #[serde(default)]
@@ -174,6 +177,8 @@ struct UserConfig {
     follow_up_on_commit: Option<bool>,
     /// 跨会话长期记忆开关。`None` = 未给 ⇒ 默认**关**。
     memory: Option<bool>,
+    /// 沙箱档位覆盖（`rw` / `ro` / `off`）。`None` = 未给 ⇒ 默认 `rw`。
+    sandbox: Option<String>,
     /// 重试策略（逐字段独立，缺省已由 [`ModelRetryConfig::default`] 填好）。
     model_retry: ModelRetryConfig,
     /// 超时旋钮（逐字段独立，缺省已由 [`ModelTimeoutConfig::default`] 填好）。
@@ -464,6 +469,18 @@ impl Config {
             }
         }
         self.user_config.memory.unwrap_or(false)
+    }
+
+    /// 沙箱档位覆盖（`config.json` 的 `sandbox`）；未给 ⇒ `None`，由 [`ys_tools_basic::Exec::detect`] 回落默认 `rw`。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn sandbox_policy(&self) -> Option<&str> {
+        self.user_config.sandbox.as_deref()
+    }
+
+    /// 直读 `~/.yushan/config.json` 的 `sandbox` 键（装配工厂没有 `Config`、且只需这一个值）；读不到 / 畸形 ⇒ `None`。
+    pub(crate) fn configured_sandbox() -> Option<String> {
+        let data = std::fs::read_to_string(Self::default_user_config_path()?).ok()?;
+        parse_user_config(&data, None).ok()?.sandbox
     }
 
     /// 配置层推理强度（`/effort` 覆盖之前的值），缺省 `high`；实际发送见 [`Config::effective_reasoning_effort`]。
@@ -788,6 +805,33 @@ fn parse_user_config(data: &str, log_path: Option<&Path>) -> Result<UserConfig, 
             crate::log_line(
                 log_path,
                 &format!("ignoring config.json memory: expected a boolean, got {v}"),
+            );
+            None
+        }
+    });
+
+    // 档位：只认 `rw` / `ro` / `off`（trim + 小写归一）；其余值与类型一律丢弃并记日志。
+    user.sandbox = raw.sandbox.and_then(|v| match v.as_str() {
+        Some(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "rw" | "ro" | "off" => Some(text.trim().to_ascii_lowercase()),
+            _ => {
+                crate::log_line(
+                    log_path,
+                    &format!(
+                        "ignoring config.json sandbox: \
+                 expected \"rw\", \"ro\" or \"off\", got {v}"
+                    ),
+                );
+                None
+            }
+        },
+        None => {
+            crate::log_line(
+                log_path,
+                &format!(
+                    "ignoring config.json sandbox: \
+                 expected \"rw\", \"ro\" or \"off\", got {v}"
+                ),
             );
             None
         }
@@ -2149,6 +2193,82 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `sandbox`：`rw` / `ro` / `off` 被采纳（trim + 小写归一），缺失为 `None`，其它值与类型丢弃并记日志。
+    #[test]
+    fn test_sandbox_parsed_from_config() {
+        for value in ["rw", "ro", "off", " RW ", "Ro", " OFF "] {
+            let user = parse_user_config(&format!(r#"{{"sandbox": "{value}"}}"#)).unwrap();
+            let normalized = value.trim().to_ascii_lowercase();
+            assert_eq!(
+                user.sandbox.as_deref(),
+                Some(normalized.as_str()),
+                "合法值必须被采纳并归一；raw = {value:?}"
+            );
+        }
+
+        assert_eq!(
+            parse_user_config("{}").unwrap().sandbox,
+            None,
+            "缺失 ⇒ None（由 Exec::detect 回落默认 rw）"
+        );
+
+        for (name, value) in [
+            ("string", "\"bogus\""),
+            ("number", "1"),
+            ("bool", "true"),
+            ("null", "null"),
+            ("object", "{}"),
+        ] {
+            let user = parse_user_config(&format!(r#"{{"sandbox": {value}}}"#)).unwrap();
+            assert_eq!(user.sandbox, None, "case {name} 应被丢弃");
+        }
+
+        // 只丢该条：非法值不影响同一份文件里的其他项。
+        let user = parse_user_config(r#"{"sandbox": "bogus", "memory": true}"#).unwrap();
+        assert_eq!(user.sandbox, None);
+        assert_eq!(user.memory, Some(true));
+    }
+
+    /// 非法 `sandbox` 必须**记一行日志**（不是静默忽略）、且被丢弃。
+    #[test]
+    fn test_sandbox_invalid_value_logs() {
+        let dir = temp_dir("sandbox_invalid_log");
+        let log = dir.join("debug.jsonl");
+
+        let user =
+            super::parse_user_config(r#"{"sandbox": "bogus"}"#, Some(log.as_path())).unwrap();
+        assert_eq!(user.sandbox, None, "非法值必须被丢弃");
+
+        let text = std::fs::read_to_string(&log).expect("非法值必须落一行诊断");
+        assert!(
+            text.contains("sandbox") && text.contains("bogus"),
+            "日志须说明被忽略的键与值；log = {text}"
+        );
+
+        // 非字符串（数字）同样记日志。
+        let log2 = dir.join("debug2.jsonl");
+        let user = super::parse_user_config(r#"{"sandbox": 1}"#, Some(log2.as_path())).unwrap();
+        assert_eq!(user.sandbox, None, "非字符串必须被丢弃");
+        let text2 = std::fs::read_to_string(&log2).expect("非字符串必须落一行诊断");
+        assert!(
+            text2.contains("sandbox"),
+            "日志须点名 sandbox 键；log = {text2}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Config::sandbox_policy()` 读 `config.json` 的 `sandbox`；未给 ⇒ `None`。
+    #[test]
+    fn test_sandbox_policy_reads_config() {
+        let mut config = test_config("deepseek-chat");
+        assert_eq!(config.sandbox_policy(), None, "未配置 ⇒ None");
+        config.user_config = parse_user_config(r#"{"sandbox": "ro"}"#).unwrap();
+        assert_eq!(config.sandbox_policy(), Some("ro"));
+        config.user_config = parse_user_config(r#"{"sandbox": "off"}"#).unwrap();
+        assert_eq!(config.sandbox_policy(), Some("off"));
     }
 
     /// `model_retry` **逐字段独立**覆盖：只给一项时另两项仍是默认；`max_attempts: 0` 合法。

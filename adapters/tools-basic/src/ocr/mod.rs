@@ -171,6 +171,8 @@ impl Tool for OcrTool {
                 crate::search::BYTE_CAP,
                 crate::search::DEADLINE,
                 ctx.boundary,
+                // `ocr` 尚未接 `Exec`（不在 U4 范围内）：固定走直通路径。
+                &crate::launch::Exec::unsandboxed(),
             )
             .await?;
 

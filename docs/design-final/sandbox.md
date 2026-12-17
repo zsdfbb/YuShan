@@ -1,0 +1,184 @@
+# ys-agent 适配 ys-seabox（OS 级沙箱）— As-built
+
+> 性质：**实际建成记录**。设计见 [`docs/arch/seabox-feature-isolation/design.md`](../arch/seabox-feature-isolation/design.md)，
+> 决策见 [`docs/adr/0080-seabox-feature-isolation.md`](../adr/0080-seabox-feature-isolation.md)，
+> 质量分析见 [`docs/arch/seabox-feature-isolation/review.md`](../arch/seabox-feature-isolation/review.md)，
+> 0 号 spike 见 [`docs/arch/seabox-feature-isolation/spike.md`](../arch/seabox-feature-isolation/spike.md)，
+> 执行计划见 [`docs/exec-plans/2026-12-17-seabox-sandbox-feature.md`](../exec-plans/2026-12-17-seabox-sandbox-feature.md)。
+> 日期：2026-12-17
+
+## 一句话
+
+`ys-tools-basic` 的每一条外起进程（`bash` / `bash_bg` / `grep` / `find`，以及 `! command`、子 agent 工具表）
+默认跑在 OS 级沙箱里（Linux Landlock / macOS Seatbelt），越界被内核拒绝时结果末段追加一句
+`sandbox denied: …`；`--no-default-features` 构建下 `ys-seabox` 不在依赖图里，`Exec` 是零字段 ZST。
+
+## 落点
+
+```
+adapters/tools-basic/src/launch.rs   1128 行  Exec / Child / SpawnSpec / StdioTarget / SandboxPolicy
+                                              resolve_policy(:19) · build_config(:554/:572/:599)
+                                              detect(:268) · spawn(:345) · spawn_sync(:336)
+                                              sandbox_stdio(:417) · AsyncPipe(:177) · BlockingStdin(:1087)
+adapters/tools-basic/src/lib.rs        :27-28   pub use launch::{build_config, Child, Exec,
+                                                 SandboxPolicy, SpawnSpec, StdioTarget, resolve_policy}
+adapters/tools-basic/src/bash.rs       with_exec(:124) · drain_tail(:218) · with_denied_notice(:231)
+                                              terminate(:436) · render_result(:278)
+adapters/tools-basic/src/exec.rs       run_bounded(:143) 尾参 exec: &Exec（第四参形状不动）
+adapters/tools-basic/src/find.rs       with_exec(:35) · run_bounded(:87)
+adapters/tools-basic/src/grep.rs       with_exec(:44) · run_bounded(:203)
+adapters/tools-basic/src/background.rs start(:462) · start_with_exec(:473) · spawn_sync(:551)
+                                              BgEntry(:166) · Doomed(:136) · adopt(:712) · adopt_pid(:744)
+adapters/tools-basic/src/bg_tools.rs   with_exec(:44) · start_with_exec(:93)
+adapters/tools-basic/src/ocr/mod.rs    run_bounded(:167)（第四调用点；固定 &Exec::unsandboxed()，:175）
+crates/ys-seabox/src/lib.rs            pub fn classify_output(&self, exit_code, blocked, stderr)（:848）
+apps/ys-agent/src/toolset.rs           build_tools_filtered_with_exec(:131) · build_tools_with_exec(:157)
+                                              assemble_tools(:169) · merge_hints(:209)
+apps/ys-agent/src/assembly.rs          BuiltAgent.exec(:62) · build_role(:146) · append_parent_tools(:275)
+apps/ys-agent/src/app_loop.rs          run(…, mut exec: Exec)（:254）· run_shell_tool(:1386)
+apps/ys-agent/src/subagent.rs          SubagentSetup::with_exec(:974) · ChildTask.exec(:1339) · child_tools(:1343)
+apps/ys-agent/src/config.rs            RawUserConfig.sandbox(:80) · UserConfig.sandbox(:181)
+                                              sandbox_policy(:476) · configured_sandbox(:481) · parse(:813)
+apps/ys-agent/src/main.rs              exec 透传（:2488/:2614/:3158/:3390）
+scripts/par-test.sh                    --no-default-features(:47) + --exclude ys-seabox(:89-93)
+```
+
+`ys-seabox` 除 `classify_output` 外**一行未改**；`ys-core` / `ys-session` / `ys-loop` / `ys-runtime` 零改动。
+新增依赖三条边均 `default-features = false`：`tools-basic → ys-seabox`（`sandbox` feature 内）、
+`ys-agent → tools-basic`、`tools-web → tools-basic`（dev-dep）。
+
+## 形态
+
+**feature 轴**：`adapters/tools-basic/Cargo.toml:8-9` —— `default = ["sandbox"]`，
+`sandbox = ["dep:ys-seabox", "dep:libc", "dep:anyhow", "tokio/net"]`；`apps/ys-agent/Cargo.toml:11-12`
+转发同名 feature。关闭态不编 `launch.rs` 的沙箱臂，`Exec` 是零字段 ZST（`launch.rs:264`）。
+
+**`Child` 封闭枚举**（`launch.rs:59`）：`Plain(tokio::process::Child)` / `PlainSync(std::process::Child)` /
+`#[cfg(feature = "sandbox")] Sandbox(ys_seabox::SandboxChild)`。`try_wait`/`kill`/`wait`/`id`/`take_std*`/`blocked`
+在枚举上统一；`wait` 对非 `Plain` 臂走 20 ms 轮询（`poll_wait`，`launch.rs:158`）。
+
+**策略解析**（`launch.rs:19`）：`resolve_policy(over, env, config)` 优先级
+`over > YUSHAN_SANDBOX > config.json 的 sandbox 键 > 默认 WorkspaceRw`；`off` ⇒ `Ok(None)`（直通且无提示）；
+空串视为未设；非法值 ⇒ `Err(消息)`，`detect` 把 `[yushan] <消息>` 记入 hint 并按 `WorkspaceRw` 继续。
+
+**平台配置翻译唯一处**（`build_config`）：
+- Linux（`:554`）：`with_landlock("/:ro")` + `/tmp:rw` + `/dev/null:rw` + `{ws}:rw|ro`（四锚，单测锁 ≥4 条）。
+- macOS（`:572`）：`with_mac_preset(ReadOnly|WorkspaceWrite)` + `with_mac_workspace(ws)` +
+  `home` 存在时 `with_mac_write(home/.cargo)` + `with_mac_write(home/.rustup)`。
+- 其它平台（`:599`）：`bail!`。
+
+**探测与降级**（`launch.rs:268` / `:505`）：Linux 先查 `ys_seabox::linux::landlock::is_available()`；
+macOS 靠 `Sandbox::from_config` 构造期 `require_sandbox_exec`，并在缺失 `/usr/bin/sandbox-exec` 时
+给出 `/usr/bin/sandbox-exec missing`。失败 ⇒ `Exec.sandbox = None` + 一条 hint
+（`unavailable_hint`，`:525`），不硬失败。`detect` 返回 `(Exec, Option<String>)` —— hint **不进** `Exec` 字段。
+
+**启动期提示**：`toolset.rs:144-154` 把三条彼此独立的降级提示（搜索后端 / web / 沙箱）经 `merge_hints`
+（`:209`）拼成一条；沙箱陷阱 `Some(_)` 时只在表里还留着 `bash`/`bash_bg`/`grep`/`find` 之一才出。
+
+**三条 spawn 路线**：
+- `Exec::spawn`（`launch.rs:345`）：async；沙箱臂走 `spawn_blocking`（吸收 `Sandbox::spawn` ≤2 s 阻塞）。
+- `Exec::spawn_sync`（`launch.rs:336`）：同步，`background.rs::start_with_exec` 用（`BackgroundTasks::start` 是同步签名）。
+- 直通臂：`spawn_plain`（`:436`）`tokio::process::Command` + `kill_on_drop(true)`（`:443`）+ 独立进程组；
+  `spawn_plain_sync`（`:355`）`std::process::Command` + `process_group(0)`。
+
+**拒绝归因**：`bash.rs:231` 的 `with_denied_notice` 在 `exec.sandbox()` 与 `exit_code` 都有值且
+`sb.classify_output(code, child.blocked(), stderr)` 归为 `ExitReason::Denied` 时，向 `result.content`
+追加 `sandbox denied: {message} — the sandbox only permits writes inside the workspace root and temp dirs;
+to allow more, ask the user to switch to read-write (YUSHAN_SANDBOX=rw).`。`Program(code)` / `Ok` 走原路。
+
+**`! command` 与子 agent**：`app_loop::run` 收 `mut exec: Exec`（`:254`），`run_shell_tool`
+（`:1386`）用 `BashTool::new(cwd).with_exec(exec.clone())`；`/resume` 换工作区时 `apply_resumed_workspace`
+（`:1521`）与 `apply_agent_switch`（`:1584`）把 `*exec = built.exec`（沙箱写根绑 workspace）。
+子 agent 侧 `SubagentSetup.exec`（`subagent.rs:900`）经 `with_exec` 注入，`child_tools`（`:1343`）改为
+收 `exec: &Exec` 并调 `toolset::build_tools_with_exec`（`toolset.rs:157`，不重新 `Exec::detect`）。
+
+## 环境变量
+
+| 变量 | 取值 | 语义 |
+|---|---|---|
+| `YUSHAN_SANDBOX` | `rw`（默认）/ `ro` / `off` | 档位；trim + 小写归一；空串视为未设；非法值 ⇒ hint 并回落 `rw` |
+| `~/.yushan/config.json` 的 `sandbox` 键 | 同上 | 优先级低于 `YUSHAN_SANDBOX`；非法值 / 非字符串丢弃并记一行日志（`config.rs:813`） |
+
+`off` 是用户显式要求 ⇒ 直通且**不出**任何提示（`launch.rs:286`、`toolset.rs:888` 的用例夹住）。
+
+## 不变量
+
+- **关闭态逐字节不变**：`--no-default-features` 下 `ys-seabox` 不在依赖图；工具表、系统提示、
+  `fp_tools = 0xf017256b30c9d6f7`（`toolset.rs:777`）与 `fp_parent = 0x7699afda29b6db80`（`:782`）两锚不动。
+- **每 workspace 只构造一次沙箱**（M8）：`Exec::detect` 在装配期一次（`toolset.rs:139`），
+  `Exec` 是参数（`with_exec`），不是 `OnceLock` 全局；`app_loop` 与子表都复用那一份。
+- **`StdioTarget::Piped` 必先 `drop(take_stdin())`**：`spawn_sandbox`（`launch.rs:499`）与
+  `spawn_sandbox_sync`（`:398`）都在 spawn 后立刻关掉 stdin 写端，否则子进程读 stdin 挂起
+  （`launch.rs:1008`/`:1041` 两条用例夹住）。
+- **`Fds` 臂的 stdin 显式接 `/dev/null`**：seabox `Fd { stdin: -1 }` 是「不改该流」= 继承 agent 的 fd 0；
+  `sandbox_stdio`（`launch.rs:417`）开 `/dev/null` 并返回该 `File` 作为守卫，`_devnull` 必须活到 spawn 返回
+  （seabox 在 spawn 时自己 dup 这三个 fd）。
+- **`SpawnSpec::stdio` 只有 `Piped` / `Fds` 两臂**：不调 `CommandSpec::with_timeout`（`spawn` 路径不读 `spec.timeout`）。
+- **环境快照一次**：`snapshot_env`（`launch.rs:533`）在构造期冻结；非 UTF-8 走 `to_string_lossy`
+  不 panic（`snapshot_env_from`，`:538`）。运行期 `set_var` 的变量进不了沙箱子进程。
+- **超时/中止整组杀**：`bash.rs:436` 的 `terminate` 对 `Child::Plain` 先 `kill_process_group`，沙箱臂
+  `kill()` 本身就是整组杀；`Child` 被 drop 时 `Plain` 靠 `kill_on_drop` 兜底。
+- **`ocr` 不在沙箱内**：`ocr/mod.rs:175` 固定传 `&Exec::unsandboxed()`（`run_bounded` 第四调用点，
+  计划的「三处 spawn」之外多出的一处）。
+- **`ys-agent` 不认识 `ys_seabox` 类型**：只经 `ys_tools_basic::Exec` 的 API（`with_exec` / `sandbox()`）。
+- **`capabilities.rs` 不 print**：提示走 `Outcome` / `hint` → `merge_hints` → 启动期输出。
+
+## 与设计的差别
+
+1. **`AsyncFd::new` 而不是 `AsyncFd::register`**：设计原写 `register`；本仓 `Cargo.lock` 锁 **tokio 1.53.1**，
+   它没有 `register` 且 `new` 未弃用（`launch.rs:186` 注释 + `:187` 调用）。升 tokio 1.54 时换
+   `unsafe { register }`。已回写 `design.md` §8 D5。
+2. **U5 走同步 `Exec::spawn_sync`**：`background.rs::start_with_exec`（`:473`）是同步 API，故新增
+   `Exec::spawn_sync`（`launch.rs:336`）与 `spawn_sandbox_sync`（`:385`）；测试用 `Exec::sandboxed(ws, policy)`
+   （`:321`）直接指定档位绕开 env / config（`bg_tools.rs:490`/`:533`、`bash.rs:2437`）。
+3. **`P1-2` / `P1-3` 的修法已落盘**：`app_loop::run_shell_tool`（`app_loop.rs:1386`）与 `subagent::child_tools`
+   （`subagent.rs:1343`）都改成**复用装配期那份 `Exec`**（而非各自 `Exec::detect`）——
+   `app_loop::run` 收 `mut exec: Exec`（`:254`），`/resume` / 切角色时 `*exec = built.exec`（`:1521`/`:1584`）；
+   `SubagentSetup.exec` / `ChildTask.exec` 经 `with_exec` 注入，`child_tools` 改调 `toolset::build_tools_with_exec`
+   （`toolset.rs:157`）。两条回归用例：`run_shell_tool_runs_under_sandbox`（`app_loop.rs:8324`）、
+   `parent_bash_runs_under_sandbox`（`assembly.rs:625`）。
+4. **`sandbox_stdio` 的 `/dev/null` fd 生命周期**：`sandbox_stdio` 返回 `(StdioConfig, Option<File>)`，
+   `_devnull` 在 `spawn_sandbox`（`launch.rs:491`）与 `spawn_sandbox_sync`（`:393`）里必须活到 `spawn` 返回。
+   测 `Fds` 臂 stdin 不继承 agent fd 0 靠 `BlockingStdin`（`:1087`）：它把本进程 fd 0 换成「写端不关的管道读端」
+   并在 `Drop` 还原，模拟 agent stdin 不是 `/dev/null`。
+5. **`with_denied_notice` 文案是档位中立的**：`bash.rs:246-248` 写「the sandbox only permits writes inside the workspace
+   root and temp dirs; …switch to read-write」——`ro` 档下 workspace 内也不可写，该句不成立；文案未按档位分叉
+   （`ro` / `rw` 共用同一句）。已知不准确，未修。
+6. **M5 的判别力在 `TMPDIR` 而非 `PATH`**：清空 env 后 macOS `sh` 内建默认 `PATH` 仍非空 ⇒
+   `bash.rs:2733` 的用例断言 `PATH`/`HOME`/`TMPDIR` 三者值非空 + `touch "$TMPDIR/x"` 成功，
+   真正抓变异的是 `TMPDIR` 空与 `touch` 失败（`design.md` M5 已注明）。
+7. **`ocr` 是计划的「三处 spawn」外的第四处**：`run_bounded` 加尾参后 `ocr/mod.rs:167` 也被迫传 `exec`，
+   但目前固定 `Exec::unsandboxed()`（`ocr` 尚未接 `Exec`）。
+8. **R7 的 debug 日志未落**：设计风险表写「`detect` 成功后记一条 debug 日志（`sandbox=on policy=rw`）」，
+   代码里**没有**这条日志（`grep sandbox=on` 空）；「用了就生效」的可观测性当前只由 M9 单测与 hint 承担。
+9. **测试数（实跑，2026-12-17 macOS arm64）**：`cargo test -p ys-tools-basic` ⇒
+   `338 passed; 0 failed; 0 ignored`（另有 2 条被过滤的文档测试 1+1）；
+   `cargo test -p ys-agent` ⇒ 19 个测试二进制合计 **834 passed / 4 ignored**（含 730 条主 bin 单测）；
+   `cargo test -p ys-seabox --test classify_output_test` ⇒ `6 passed`。
+10. **Linux 侧未实测**：`ys-seabox check`、`/dev/null:rw` 单文件 Landlock 规则是否生效（Landlock 是 path-beneath）
+    仍需在 Linux 机器 / CI 上确认；`build_config_linux_has_baseline_and_workspace_rules`（`launch.rs:893`）
+    只断言规则集含四锚与权限位，不验内核行为。macOS 侧 `spike.md` 已实测（5/6 步 PASS，Linux 步 SKIP）。
+
+## 测试覆盖（S3 层，`#[cfg(feature = "sandbox")]`）
+
+| 层 | 用例 | 断言 |
+|---|---|---|
+| `launch.rs` | `resolve_policy_priority_is_over_env_config_default` / `resolve_policy_off_disables_sandbox` / `resolve_policy_invalid_value_is_err` | 优先级、`off`、非法值 `Err` |
+| `launch.rs` | `detect_off_env_gives_unsandboxed_without_hint` / `detect_invalid_env_value_reports_hint` | `off` 无提示；非法值有提示 |
+| `launch.rs` | `build_config_linux_has_baseline_and_workspace_rules` / `build_config_macos_preset_workspace_and_write_roots` | 四锚规则 + preset/写根 |
+| `launch.rs` | `detect_then_spawn_echo_under_sandbox` / `sandbox_piped_stdin_is_closed_so_reader_exits` / `sandbox_fds_target_stdin_is_devnull_so_reader_exits` | 沙箱内 spawn、stdin 关写端 / `/dev/null` |
+| `bash.rs` | `sandbox_denies_write_outside_workspace` / `sandbox_allows_write_inside_workspace` | `ro` 外写有 `sandbox denied:`；`rw` 内写无 |
+| `bash.rs` | `sandbox_large_output_keeps_only_the_tail` / `sandbox_timeout_kills_and_reaps_the_child` / `sandbox_timeout_hands_off_to_background_when_mounted` / `sandbox_abort_kills_the_process_group` / `sandbox_env_has_path_home_tmpdir_and_tmpdir_is_writable` | M2/M3/M4/M5 |
+| `bg_tools.rs` | `a_sandboxed_bg_command_runs_and_writes_its_output_file` / `a_sandboxed_bg_command_cannot_write_outside_the_workspace_in_ro` | U5 后台沙箱路径 |
+| `ys-agent` | `sandbox_hint_is_merged_into_returned_hint` / `sandbox_config_value_reaches_detect` / `bash_tool_in_table_runs_under_sandbox`（`toolset.rs`）、`parent_bash_runs_under_sandbox`（`assembly.rs:625`）、`run_shell_tool_runs_under_sandbox`（`app_loop.rs:8324`） | 提示并入、config 值到达、父表 / `! command` 都挂上沙箱 |
+| `config.rs` | `test_sandbox_parsed_from_config` / `test_sandbox_invalid_value_logs` / `test_sandbox_policy_reads_config` | 档位解析、非法值记日志、`sandbox_policy()` |
+| `ys-seabox` | `classify_output_test.rs`（6 条） | macOS marker / 0 退出仍 `Denied` / 65 两态 / 1 无 marker |
+
+## 相关文档
+
+- 设计：[`docs/arch/seabox-feature-isolation/design.md`](../arch/seabox-feature-isolation/design.md)
+- 决策：[`docs/adr/0080-seabox-feature-isolation.md`](../adr/0080-seabox-feature-isolation.md)
+- 质量分析：[`docs/arch/seabox-feature-isolation/review.md`](../arch/seabox-feature-isolation/review.md)
+- 0 号 spike：[`docs/arch/seabox-feature-isolation/spike.md`](../arch/seabox-feature-isolation/spike.md)
+- 执行计划：[`docs/exec-plans/2026-12-17-seabox-sandbox-feature.md`](../exec-plans/2026-12-17-seabox-sandbox-feature.md)
+- 同族 as-built：[`docs/design-final/search-tools.md`](./search-tools.md)（`run_bounded` 的上限与 `stop` 口径）

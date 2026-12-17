@@ -20,6 +20,7 @@
 #   ./scripts/par-test.sh --jobs 4         # 指定并行度（越少越保守）
 #   ./scripts/par-test.sh -- --ignored     # 追加参数原样传给每个测试二进制
 #   ./scripts/par-test.sh --no-build       # 跳过构建（二进制已是最新时）
+#   ./scripts/par-test.sh --no-default-features  # 关掉 `sandbox` feature 构建（排除 ys-seabox，保它的 cli）
 #
 # 追加参数用 `--` 分隔，会原样传给**每个**测试二进制（如过滤名、`--nocapture`、
 # `--ignored`）。注意：过滤名只匹配到某个二进制里的用例时，其余二进制会报「0 个用例」，
@@ -30,6 +31,7 @@ set -u
 
 JOBS=8
 DO_BUILD=1
+NO_DEFAULT=0
 PASSTHRU=""
 
 while [ $# -gt 0 ]; do
@@ -42,6 +44,10 @@ while [ $# -gt 0 ]; do
       DO_BUILD=0
       shift
       ;;
+    --no-default-features)
+      NO_DEFAULT=1
+      shift
+      ;;
     --)
       shift
       # 剩余全部原样透传
@@ -49,7 +55,7 @@ while [ $# -gt 0 ]; do
       break
       ;;
     -h|--help)
-      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -64,6 +70,9 @@ cd "$(dirname "$0")/.." || exit 1
 
 WORK="${TMPDIR:-/tmp}"
 EXES="$WORK/yushan-par-test-exes.$$"
+# 缓存名带 feature 形态后缀 —— 两种形态的清单不同，共用会跑错二进制。
+EXES_CACHE="$WORK/yushan-par-test-exes.cache"
+[ "$NO_DEFAULT" -eq 1 ] && EXES_CACHE="$WORK/yushan-par-test-exes.cache.nodefault"
 FAILED="$WORK/yushan-par-test-failed.$$"
 BUILD_OUT="$WORK/yushan-par-test-build.$$.json"
 BUILD_ERR="$WORK/yushan-par-test-build.$$.err"
@@ -77,11 +86,18 @@ trap 'rm -f "$EXES" "$BUILD_OUT" "$BUILD_ERR"; rm -rf "$FAILED"' EXIT
 if [ "$DO_BUILD" -eq 1 ]; then
   # 构建输出先落盘再解析：管道会把退出码交给最后一个命令（python3），
   # cargo 的失败会被静默吞掉（本脚本刻意不开 `set -e`，见文件头）。
-  ./scripts/cargo-build.sh test --workspace --no-run --message-format=json \
-    >"$BUILD_OUT" 2>"$BUILD_ERR"
+  # `--exclude ys-seabox` 必须带：workspace 级 `--no-default-features` 会连带关掉
+  # `ys-seabox` 自己的 `cli`，其 `tests/macos_config_test.rs` 就编译不过。
+  if [ "$NO_DEFAULT" -eq 1 ]; then
+    ./scripts/cargo-build.sh test --workspace --no-run --message-format=json \
+      --no-default-features --exclude ys-seabox >"$BUILD_OUT" 2>"$BUILD_ERR"
+  else
+    ./scripts/cargo-build.sh test --workspace --no-run --message-format=json \
+      >"$BUILD_OUT" 2>"$BUILD_ERR"
+  fi
   build_status=$?
   if [ "$build_status" -ne 0 ]; then
-    echo "par-test: 构建失败（退出码 $build_status）" >&2
+    echo "par-test: 构建失败（退出码 ${build_status}）" >&2
     # stderr 只装 cargo 自己的提示（如 `Blocking waiting for file lock`）；
     # **`--message-format=json` 会把真正的 error 诊断写进 stdout**，故两路都要打。
     # 只打 stderr 时，链接器 / rustc 的报错会完全丢失，日志里只剩一行「构建失败」，
@@ -134,24 +150,24 @@ for line in sys.stdin:
   parse_status=$?
   rm -f "$BUILD_OUT" "$BUILD_ERR"
   if [ "$parse_status" -ne 0 ]; then
-    echo "par-test: 解析构建输出失败（退出码 $parse_status）" >&2
+    echo "par-test: 解析构建输出失败（退出码 ${parse_status}）" >&2
     exit 1
   fi
 else
   # 不构建时直接复用上一次的清单（最快的路径：改完代码忘了构建会跑到旧二进制，
   # 故仅在显式要求时使用）。
-  if [ ! -f "$WORK/yushan-par-test-exes.cache" ]; then
+  if [ ! -f "$EXES_CACHE" ]; then
     echo "par-test: --no-build 但没有缓存清单，先跑一次不带它的" >&2
     exit 1
   fi
-  cp "$WORK/yushan-par-test-exes.cache" "$EXES"
+  cp "$EXES_CACHE" "$EXES"
 fi
 
 if [ ! -s "$EXES" ]; then
   echo "par-test: 没有找到测试二进制" >&2
   exit 1
 fi
-cp "$EXES" "$WORK/yushan-par-test-exes.cache"
+cp "$EXES" "$EXES_CACHE"
 
 n_bins=$(grep -c '' "$EXES")
 echo "par-test: $n_bins 个测试二进制，并行度 $JOBS${PASSTHRU:+，透传参数: $PASSTHRU}"

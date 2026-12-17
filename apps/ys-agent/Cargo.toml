@@ -3,9 +3,13 @@ name = "ys-agent"
 version.workspace = true
 edition.workspace = true
 
-# 无 [features]：TUI 已抽成独立 crate `ys-tui-coding`（设计 §8 路线 B），
-# 本 crate 只剩接线器一条形态，故 ratatui/crossterm/futures 可选依赖与
-# `tui-ratatui` feature 一并移除（`tui-stdout` 更早删除）。
+# 无 TUI feature：TUI 已抽成独立 crate `ys-tui-coding`（设计 §8 路线 B），
+# 本 crate 只剩接线器一条形态（ratatui/crossterm/futures 可选依赖与
+# `tui-ratatui` feature 一并移除）。`sandbox` 是唯一 feature，转发给 `tools-basic`。
+
+[features]
+default = ["sandbox"]
+sandbox = ["ys-tools-basic/sandbox"]
 
 [dependencies]
 ys-core = { path = "../../crates/ys-core" }
@@ -21,7 +25,7 @@ ys-wiring = { path = "../../crates/ys-wiring" }
 # 产品层 TUI：与 ys-protocol 平级；本 crate 依赖它来**构造 CodingView** 并跑 `run()`。
 ys-tui-coding = { path = "../../crates/ys-tui-coding" }
 ys-model-openai-compat = { path = "../../adapters/model-openai-compatible" }
-ys-tools-basic = { path = "../../adapters/tools-basic" }
+ys-tools-basic = { path = "../../adapters/tools-basic", default-features = false }
 # 带网络的工具适配器（`websearch` / `webfetch`）：与 `tools-basic` **刻意分开**，
 # 使「只要本机能力」的装配在类型上拿不到网络（见 tools-web crate 文档）。
 ys-tools-web = { path = "../../adapters/tools-web" }

@@ -33,7 +33,7 @@
 - **为什么 `Exec` 是参数**：macOS 策略绑 cwd（`crates/ys-seabox/src/macos/imp.rs:95`），进程级全局会让 `/resume` 换 workspace 后策略仍是旧 cwd；且多档位测试无法在同一个进程里跑。
 - **为什么默认开**：用户开箱即用；默认关等于需要先读文档才知道有这功能。代价是不可用路径会被绝大多数用户撞到 ⇒ 所以有决策 9 的降级。
 - **为什么不用 `execute()`**：`execute()` 会把输出收进无界 `Vec`（`child.rs:206`）——模型 `cat` 一个大文件就 OOM，而现有 `OUTPUT_CAP_BYTES`（2 MiB/流）与 `bash-full/` 落盘正是为防这个设的（有测试守）。它也拿不到流式进度与外部 abort。
-- **为什么 `AsyncFd` 而不是 `tokio::fs::File`**：`File::from_std` 每次 read 都要 `spawn_blocking`（2 MiB ÷ 8 KiB = 256 次切换），而 `AsyncFd` 需新增 tokio `net` feature（`cfg_net_unix!`，`tokio-1.54.1/src/io/mod.rs:255`），`socket2` 已在 `Cargo.lock:889`/`:1979`。**用 `AsyncFd::register`（unsafe，需 runtime 上下文），不用已弃用的 `new`**（`async_fd.rs:908`）。
+- **为什么 `AsyncFd` 而不是 `tokio::fs::File`**：`File::from_std` 每次 read 都要 `spawn_blocking`（2 MiB ÷ 8 KiB = 256 次切换），而 `AsyncFd` 需新增 tokio `net` feature（`cfg_net_unix!`）——实测**门控在 `sandbox` feature 里**（`sandbox = ["dep:ys-seabox", "dep:libc", "dep:anyhow", "tokio/net"]`），关闭遍 `socket2` 计数 0。用 `AsyncFd::new`：本仓锁 **tokio 1.53.1**，`register` 要 1.54+（已 `grep` 核实）。
 - **为什么 Linux 基线必须含 `/tmp:rw` 与 `/dev/null:rw`**：`/:ro` 下 `> /dev/null` 会被拒（seabox 自己的测试注释：`crates/ys-seabox/tests/landlock_test.rs:1179`），而本仓 `background.rs:23`/`:40-42`、`bg_tools.rs:183` 就有 `2>/dev/null`；`/tmp` 是 `temp_dir()` 与超限落盘的落点（`background.rs:38`/`:424`）。
 - **为什么给 `ys-seabox` 加公开 `classify_output`**：`classify_exit`（`lib.rs:843`）在 macOS 上忽略 stderr（`macos/imp.rs:274-277`）——实测 `touch /etc/x` 得 `Program(1)`、`sh -c 'echo x > /etc/x'` 得 `Ok`。带 stderr 判据的已在内部（`lib.rs:781`），提升公开是纯增量；本仓自判会与 `DENIED_MARKER`（`macos/imp.rs:57`）漂移。
 - **为什么删掉 `with_no_timeout()`**：`spec.timeout` 只在 `child.rs:66`（`execute()`）被读，`spawn` 路径不看它——那条「必须」是伪需求。
@@ -48,4 +48,4 @@
 - 本 ADR 改动了 `ys-seabox` 的公开面一次（加 `classify_output`）—— 它是独立可发布 crate，升版时需记入 CHANGELOG。
 - 已知误报：Linux 上程序自己 `exit 126` 会被归为 `Denied`（与 seabox CLI 同规）。
 - macOS 预设下的写根清单是实测得的（`~/.cargo` + `~/.rustup`），并非设计推导 —— 将来 `cargo` 换目录布局需重测。
-- 0 号 spike（`spike.md`，macOS 5/6 步 PASS）已证实 D4/D5/D6/D10：`spawn(Piped)` + `AsyncFd`（`register`）+ 轮询/并发 `kill` 可行（`kill` 成本 42 µs），`classify_exit` 确实判不出拒绝，`~/.cargo`+`~/.rustup` 两条写根够跑 `cargo build`。仍待 Linux 一侧实测（`ys-seabox check` + `/tmp:rw`/`/dev/null:rw` 规则）。
+- 0 号 spike（`spike.md`，macOS 5/6 步 PASS）已证实 D4/D5/D6/D10：`spawn(Piped)` + `AsyncFd` + 轮询/并发 `kill` 可行（`kill` 成本 42 µs），`classify_exit` 确实判不出拒绝，`~/.cargo`+`~/.rustup` 两条写根够跑 `cargo build`。仍待 Linux 一侧实测（`ys-seabox check` + `/tmp:rw`/`/dev/null:rw` 规则）。

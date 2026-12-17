@@ -25,8 +25,9 @@
 
 ## 基线
 
-- **基线 ref**: `<Phase 3 开始时由 scripts/baseline.sh 填写>`
-- **工作区快照**: `<baseline.sh 同时输出的 git status --porcelain 快照路径>`
+- **基线 ref**: `2bf09130849bf1f888f9d3d2d1c8b5191af0c412`
+- **工作区快照**: `.git/sw-snapshot-2026-12-17-seabox-sandbox-feature.txt`
+- **备份分支**: `sw-backup/2026-12-17-seabox-sandbox-feature`（原 HEAD `1c3df41`）
 - 用途: review 执行 `git diff <基线 ref> -- <files>` 取字节级证据（含 `??` 新文件）；
   Phase 5 用快照 diff 判定「有无计划外改动」
 
@@ -91,7 +92,9 @@
   - `./scripts/cargo-build.sh check --workspace` — 期望无 error
   - `./scripts/cargo-build.sh test --workspace --no-run --no-default-features --exclude ys-seabox` — 期望无 error
   - `./scripts/par-test.sh --no-default-features` — 期望全绿
-  - `cargo tree -p ys-agent -e normal | grep -c seabox` — 关闭遍期望 0
+  - `cargo tree -p ys-agent -e normal | grep -c seabox` — **默认**期望 ≥1
+  - `cargo tree -p ys-agent --no-default-features -e normal | grep -c seabox` — **关闭遍**期望 0
+  - `cargo tree --workspace --exclude ys-seabox --no-default-features -e normal,dev | grep -c seabox` — 期望 0（证明无一条边把默认值拉回）
 - **变异要求**: 把 `tools-web` dev-dep 的 `default-features = false` 去掉 → 关闭遍 `ys-seabox` 被拉回、依赖图断言该红
 - **风险**: workspace 级 `--no-default-features` 会同时关掉 `ys-seabox` 自己的 `cli` feature（`tests/macos_config_test.rs:38` 编译失败）——`--exclude ys-seabox` 已实测可解
 
@@ -101,6 +104,7 @@
   - `adapters/tools-basic/src/exec.rs` (修改: `run_bounded` 加尾参 `exec: &Exec`；`:150` spawn 改 `exec.spawn`；组杀改 `child.kill()` + `spawn_blocking(wait)`)
   - `adapters/tools-basic/src/grep.rs` (修改: `with_exec` + `run_bounded` 调用点 `:193`)
   - `adapters/tools-basic/src/find.rs` (修改: `with_exec` + `run_bounded` 调用点 `:77`)
+  - `adapters/tools-basic/src/ocr/mod.rs` (修改: **计划外连带** —— `:167` 的 `run_bounded` 调用点也要补尾参；它是 `run_bounded` 的第四个调用方，原计划清单漏了它)
 - **测试场景**:
   - 既有 `bash` 全部测试仍绿（`test_bash_echo` / `test_bash_stderr` / `test_bash_timeout` / `test_bash_abort_mid_command_kills_it` / `test_bash_timeout_kills_grandchild_with_boundary` / `test_bash_truncation_*` / `test_bash_timeout_hands_off_to_background_when_mounted`）
   - sandbox 开新增：`ro` 档写 workspace 外 ⇒ 结果末段 `sandbox denied:`；写内 ⇒ 无
@@ -171,3 +175,5 @@ U1 ──(soft)──> U2 ──(soft)──> U3 ──(hard)──> U4 ──(s
 5. `cargo tree -p ys-agent -e normal | grep seabox` — 默认在、关闭遍不在
 6. `cargo clippy --all-targets` — 无新警告
 7. `git diff <baseline> -- strategies` — 无计划外改动（Phase 5 对照 SNAPSHOT）
+8. `cargo tree -p ys-agent --no-default-features -e normal | grep -c seabox` — 期望 0
+9. `cargo tree --workspace --exclude ys-seabox --no-default-features -e normal,dev | grep -c seabox` — 期望 0

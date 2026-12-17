@@ -2,13 +2,14 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use ys_core::ToolResult;
 use ys_protocol::BoundarySource;
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec};
 
 #[cfg(unix)]
 use crate::proc_group;
+
+use crate::launch::{Child, Exec, SpawnSpec, StdioTarget};
 
 /// 挂载了 `boundary` 时的中止轮询间隔 —— 命令中止的感知延迟上界。
 const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -101,6 +102,8 @@ async fn wait_deadline(deadline: Option<(Instant, Duration)>) {
 
 pub struct BashTool {
     workspace: PathBuf,
+    /// 执行器（`unsandboxed` 默认 = 直通路径）；沙箱探测结果由装配处经 [`BashTool::with_exec`] 注入。
+    exec: Exec,
     /// 后台注册表 —— `Some` 时超时不杀进程，改为过继给后台并由完成通知送达（仅交互式 TUI 挂载，`-p`/`--json` 不挂）。
     backgrounds: Option<(
         std::sync::Arc<crate::background::BackgroundTasks>,
@@ -112,8 +115,15 @@ impl BashTool {
     pub fn new(workspace: PathBuf) -> Self {
         Self {
             workspace,
+            exec: Exec::unsandboxed(),
             backgrounds: None,
         }
+    }
+
+    /// 注入执行器 —— 沙箱可用时每条命令走沙箱，否则与默认的直通路径等价。
+    pub fn with_exec(mut self, exec: crate::launch::Exec) -> Self {
+        self.exec = exec;
+        self
     }
 
     /// 挂载后台能力 —— 超时改为过继给注册表；带 `SessionSlot` 是因为注册表按会话隔离且会话 id 只能运行时读。
@@ -215,6 +225,35 @@ async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize) 
         }
     }
     capture.into_vec()
+}
+
+/// 沙箱拒绝归因：denied 时在结果末段追加诊断与下一步提示；关闭 feature 时原样返回。
+fn with_denied_notice(
+    result: ToolResult,
+    #[cfg_attr(not(feature = "sandbox"), allow(unused_variables))] exec: &Exec,
+    #[cfg_attr(not(feature = "sandbox"), allow(unused_variables))] child: &Child,
+    #[cfg_attr(not(feature = "sandbox"), allow(unused_variables))] exit_code: Option<i32>,
+    #[cfg_attr(not(feature = "sandbox"), allow(unused_variables))] stderr: &[u8],
+) -> ToolResult {
+    #[cfg(feature = "sandbox")]
+    {
+        let mut result = result;
+        if let (Some(sb), Some(code)) = (exec.sandbox(), exit_code)
+            && let ys_seabox::ExitReason::Denied { message, .. } =
+                sb.classify_output(code, child.blocked(), stderr)
+        {
+            result.content.push_str(&format!(
+                "\n\nsandbox denied: {message} — the sandbox only permits writes inside the \
+                 workspace root and temp dirs; to allow more, ask the user to switch to \
+                 read-write (YUSHAN_SANDBOX=rw)."
+            ));
+        }
+        result
+    }
+    #[cfg(not(feature = "sandbox"))]
+    {
+        result
+    }
 }
 
 /// 把 stdout 与 stderr 合并成一条文本（stdout 在前）；渲染与落盘必须用同一份字节，否则尾部对不上。
@@ -394,14 +433,13 @@ pub(crate) async fn kill_process_group(pid: u32) {
 }
 
 /// 收场：先杀进程组（含孙进程），再杀直接子进程兜底，最后收尸组长；顺序不可颠倒（收尸后 pid 可被复用）。
-async fn terminate(child: &mut tokio::process::Child, pid: Option<u32>) {
+async fn terminate(child: &mut Child, pid: u32) {
+    // 沙箱臂的 `kill()` 本身就是组杀，只有直通臂需要单独补一次组杀。
     #[cfg(unix)]
-    if let Some(pid) = pid {
+    if matches!(child, Child::Plain(_)) {
         kill_process_group(pid).await;
     }
-    #[cfg(not(unix))]
-    let _ = pid;
-    let _ = child.start_kill();
+    let _ = child.kill();
     let _ = child.wait().await;
 }
 
@@ -455,38 +493,30 @@ impl Tool for BashTool {
         let keep_cd = std::env::var_os("YUSHAN_KEEP_CD").is_some_and(|v| !v.is_empty() && v != "0");
         let (effective_command, note) = plan_cd_strip(command, &self.workspace, keep_cd);
 
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(effective_command)
-            .current_dir(&self.workspace)
-            // stdin 必须显式接 `/dev/null`：`rg`/`grep`/`cat` 无路径参数时从 stdin 读，而 agent 的 stdin 不保证 EOF。
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            // `kill_on_drop` 只是最后一道兜底：主路径是工具自己发现 deadline/中止 ⇒ [`terminate`] 杀整个进程组。
-            .kill_on_drop(true);
-
-        // Unix 上使用进程组
-        #[cfg(unix)]
-        {
-            #[allow(unused_imports)]
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| ToolError::Execution(format!("Failed to spawn command: {e}")))?;
+        let args = ["-c".to_string(), effective_command.to_string()];
+        let mut child = self
+            .exec
+            .spawn(SpawnSpec {
+                program: "sh",
+                args: &args,
+                cwd: &self.workspace,
+                stdio: StdioTarget::Piped,
+            })
+            .await?;
 
         let pid = child.id();
 
         // **组长退出 ≠ 管道排空**（孙进程可能仍持写端）⇒ 排空自己也受生效 deadline 约束。
-        let stdout_pipe = child.stdout.take().expect("stdout 已 piped");
-        let stderr_pipe = child.stderr.take().expect("stderr 已 piped");
-        let mut out_task =
-            tokio::spawn(async move { drain_tail(stdout_pipe, OUTPUT_CAP_BYTES).await });
-        let mut err_task =
-            tokio::spawn(async move { drain_tail(stderr_pipe, OUTPUT_CAP_BYTES).await });
+        let stdout_pipe = child.take_stdout().expect("stdout 已 piped");
+        let stderr_pipe = child.take_stderr().expect("stderr 已 piped");
+        let mut out_task = tokio::spawn(async move {
+            let mut pipe = stdout_pipe;
+            drain_tail(&mut *pipe, OUTPUT_CAP_BYTES).await
+        });
+        let mut err_task = tokio::spawn(async move {
+            let mut pipe = stderr_pipe;
+            drain_tail(&mut *pipe, OUTPUT_CAP_BYTES).await
+        });
 
         // 生效 deadline 的**绝对时刻**与时长 —— 两个阶段共用同一份上界。
         let deadline_at = deadline.map(|d| (Instant::now() + d, d));
@@ -540,13 +570,16 @@ impl Tool for BashTool {
             Ok((stdout, stderr, exit_code, capped)) => {
                 // 落盘文本（与 `render_result` 内的合并顺序逐字节一致）；`capped` 时它只是尾部。
                 let full = combine_output(&stdout, &stderr);
-                Ok(render_result(
+                let result = render_result(
                     &stdout,
                     &stderr,
                     exit_code,
                     note.as_deref(),
                     Some(&full),
                     capped,
+                );
+                Ok(with_denied_notice(
+                    result, &self.exec, &child, exit_code, &stderr,
                 ))
             }
             // 超时转后台：进程不杀，过继给注册表由完成通知送达；仅在已挂后台能力（交互式 TUI）时可用。
@@ -554,11 +587,13 @@ impl Tool for BashTool {
                 let (tasks, slot) = self.backgrounds.as_ref().expect("已断言 Some");
                 let tasks = tasks.clone();
                 let session = slot.get();
-                // 过继：只登记 pid（tokio 的 `Child` 无法转 std，收尸交给 watcher）。
-                let Some(pid) = pid else {
+                // 过继：只登记 pid（无法转交活句柄给 watcher 的注册表，收尸交给 watcher）。
+                let pid = if pid == 0 {
                     return Err(ToolError::Execution(
                         "command timed out but its pid is unknown — cannot hand it off".into(),
                     ));
+                } else {
+                    pid
                 };
                 let handle =
                     tasks.adopt_pid(pid, &session, command.to_string(), self.workspace.clone());
@@ -2375,5 +2410,374 @@ mod tests {
             "正常命令的输出必须完整返回：{}",
             result.content
         );
+    }
+
+    // ==================== 沙箱路径（feature = "sandbox"） ====================
+
+    /// 探测沙箱执行器：并发用例可能瞬时改写 `YUSHAN_SANDBOX`（`off`）⇒ 重试拿到沙箱窗口；平台不支持则 `None`。
+    #[cfg(all(feature = "sandbox", unix))]
+    async fn sandboxed_exec(dir: &Path, policy: &str) -> Option<Exec> {
+        for _ in 0..100 {
+            let (exec, _hint) = Exec::detect(dir, Some(policy));
+            if exec.sandbox().is_some() {
+                return Some(exec);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // macOS 上 `/usr/bin/sandbox-exec` 缺失即降级 ⇒ 那是真失败，不得静默跳过。
+        if cfg!(target_os = "macos") {
+            panic!("macOS 必须能构造沙箱");
+        }
+        None
+    }
+
+    /// 直接造沙箱执行器（不经 `YUSHAN_SANDBOX` env ⇒ 不被并发用例的 env 改写影响）；本机不可用则 `None` 跳过。
+    #[cfg(all(feature = "sandbox", unix))]
+    fn direct_sandboxed_exec(dir: &Path, policy: crate::launch::SandboxPolicy) -> Option<Exec> {
+        Exec::sandboxed(dir, policy).ok()
+    }
+
+    /// 沙箱 `TMPDIR` 在 `ro` 档下仍可写 ⇒ 拒绝用例必须拿 workspace 与 `TMPDIR` 之外的路径（`$HOME`）。
+    #[cfg(all(feature = "sandbox", unix))]
+    fn home_dir() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+    }
+
+    /// 沙箱开下跑 `echo hi`：结果必须含 `hi`（证明 `Exec::spawn` 沙箱臂的管道可读）。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_echo_returns_output() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let Some(exec) = sandboxed_exec(&dir, "rw").await else {
+            return;
+        };
+        let tool = BashTool::new(dir.clone()).with_exec(exec);
+
+        let result = tokio::time::timeout(
+            TOOL_CALL_GUARD,
+            tool.call(json!({ "command": "echo hi" }), make_ctx()),
+        )
+        .await
+        .expect("沙箱内命令不得挂起")
+        .expect("echo 必须正常返回");
+
+        assert!(!result.is_error, "echo 不该报错：{}", result.content);
+        assert!(
+            result.content.contains("hi"),
+            "沙箱臂的 stdout 必须提得出来；实际：{}",
+            result.content
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// `ro` 档写 workspace 外 ⇒ 结果末段带 `sandbox denied:` 与可执行的下一步。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_denies_write_outside_workspace() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let Some(exec) = sandboxed_exec(&dir, "ro").await else {
+            return;
+        };
+        let tool = BashTool::new(dir.clone()).with_exec(exec);
+
+        let target = home_dir()
+            .expect("测试需 HOME（拒绝用例必须在 temp_dir 与 workspace 之外）")
+            .join(format!(
+                "ys-sandbox-denied-outside-{}.txt",
+                std::process::id()
+            ));
+        let command = format!("touch '{}'", target.display());
+        let result = tokio::time::timeout(
+            TOOL_CALL_GUARD,
+            tool.call(json!({ "command": command }), make_ctx()),
+        )
+        .await
+        .expect("沙箱内 touch 不得挂起")
+        .expect("沙箱拒绝走结果，不是 ToolError");
+
+        assert!(
+            result.content.contains("sandbox denied:"),
+            "写 workspace 外必须报 sandbox denied；实际：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("YUSHAN_SANDBOX=rw"),
+            "拒绝文案须给可执行的下一步；实际：{}",
+            result.content
+        );
+        let _ = std::fs::remove_file(&target);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// `rw` 档写 workspace 内 ⇒ 正常成功且不带 `sandbox denied`。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_allows_write_inside_workspace() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let Some(exec) = sandboxed_exec(&dir, "rw").await else {
+            return;
+        };
+        let tool = BashTool::new(dir.clone()).with_exec(exec);
+
+        let result = tokio::time::timeout(
+            TOOL_CALL_GUARD,
+            tool.call(json!({ "command": "echo inside > inner.txt" }), make_ctx()),
+        )
+        .await
+        .expect("写 workspace 内不得挂起")
+        .expect("写 workspace 内必须正常返回");
+
+        assert!(
+            !result.is_error,
+            "写 workspace 内不该报错：{}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("sandbox denied"),
+            "workspace 内写成功不得带拒绝文案；实际：{}",
+            result.content
+        );
+        assert!(
+            dir.join("inner.txt").exists(),
+            "workspace 内的文件必须真被写出来"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// 10 MiB 输出 ⇒ 只保留尾 2 MiB（有界尾部收集器生效，落盘也只是尾部）。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_large_output_keeps_only_the_tail() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let Some(exec) = sandboxed_exec(&dir, "rw").await else {
+            return;
+        };
+        let tool = BashTool::new(dir.clone()).with_exec(exec);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            tool.call(
+                json!({ "command": "dd if=/dev/zero bs=1048576 count=10 2>/dev/null" }),
+                make_ctx(),
+            ),
+        )
+        .await
+        .expect("10 MiB 输出不得挂起")
+        .expect("超限不杀进程 ⇒ 应正常返回");
+
+        assert!(
+            result.content.len() < 100 * 1024,
+            "10 MiB 输出只应保留尾 2 MiB 再经 50 KiB 结果截断；实际 {} 字节",
+            result.content.len()
+        );
+        assert!(
+            result.content.contains("2 MiB capture limit"),
+            "必须说明 2 MiB 上限；实际首行：{}",
+            result.content.lines().next().unwrap_or_default()
+        );
+        let path = result
+            .content
+            .split("Partial output: ")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .expect("被 cap 截断时通知里应有 Partial output 路径")
+            .trim()
+            .to_string();
+        let spilled = std::fs::read(&path).expect("落盘文件必须可读");
+        assert!(
+            spilled.len() <= OUTPUT_CAP_BYTES,
+            "落盘只应是尾 2 MiB；实际 {} 字节",
+            spilled.len()
+        );
+        assert!(
+            spilled.len() > OUTPUT_CAP_BYTES - 8192,
+            "落盘尾部应接近满 2 MiB；实际 {} 字节",
+            spilled.len()
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// 沙箱臂超时：`terminate` 必须真的把子进程杀掉并收尸，而不是阻塞在 `wait()` 上。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_timeout_kills_and_reaps_the_child() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let Some(exec) = sandboxed_exec(&dir, "rw").await else {
+            return;
+        };
+        let tool = BashTool::new(dir.clone()).with_exec(exec);
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(
+            TOOL_CALL_GUARD,
+            tool.call(json!({ "command": "sleep 30", "timeout": 1 }), make_ctx()),
+        )
+        .await
+        .expect("超时必须由工具自己发现（否则会挂到 sleep 自然结束）")
+        .expect_err("超时必须返回 Err");
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, ToolError::Timeout(_)), "got {err:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "沙箱臂超时后必须已杀掉并收尸（否则 `wait()` 会阻塞到 sleep 自然结束）；实际 {elapsed:?}"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// M3：沙箱臂挂 `backgrounds` 时超时过继给注册表 —— 返回「已转后台」的 `Ok` 而非 `Err`。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_timeout_hands_off_to_background_when_mounted() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let Some(exec) = direct_sandboxed_exec(&dir, crate::launch::SandboxPolicy::WorkspaceRw)
+        else {
+            return;
+        };
+        let tasks = std::sync::Arc::new(crate::background::BackgroundTasks::new(
+            dir.clone(),
+            crate::background::BgLimits::default(),
+        ));
+        let session = "sandbox-adopt-test";
+        let slot = crate::background::SessionSlot::new(session);
+        let tool = BashTool::new(dir.clone())
+            .with_exec(exec)
+            .with_backgrounds(tasks.clone(), slot);
+
+        let input = json!({ "command": "sleep 30", "timeout": 1 });
+        let result = tokio::time::timeout(TOOL_CALL_GUARD, tool.call(input, make_ctx()))
+            .await
+            .expect("超时应由工具自己发现")
+            .expect("已挂后台 ⇒ 超时应返回 Ok（转后台），不是 Err");
+
+        assert!(!result.is_error, "转后台不是错误：{}", result.content);
+        assert!(
+            result.content.contains("handle: bg"),
+            "必须告诉模型句柄；实际 = {}",
+            result.content
+        );
+        assert!(
+            !tasks.running_handles(session).is_empty(),
+            "过继的条目应仍在注册表里"
+        );
+
+        tasks.kill_all(session);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// M4：沙箱臂 abort ⇒ 整组被杀，孙进程在 3s 内消失且无僵尸。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_abort_kills_the_process_group() {
+        use std::sync::Arc;
+        use ys_protocol::{Boundary, QueueBoundarySource};
+
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let Some(exec) = direct_sandboxed_exec(&dir, crate::launch::SandboxPolicy::WorkspaceRw)
+        else {
+            return;
+        };
+        let pid_file = dir.join("grandchild.pid");
+        let secs = unique_sleep_secs(&dir);
+        let marker = format!("sleep {secs}");
+        let _guard = LeftoverGuard::new(&pid_file, &marker);
+
+        let boundary = Arc::new(QueueBoundarySource::new());
+        let producer = Arc::clone(&boundary);
+        let pid_wait = pid_file.clone();
+        tokio::spawn(async move {
+            // 等孙进程已起好再投 Abort，否则杀组可能落在 `sleep` 创建之前。
+            read_pid(&pid_wait).await;
+            producer.push(Boundary::Abort);
+        });
+
+        let tool = BashTool::new(dir.clone()).with_exec(exec);
+        let input = json!({ "command": grandchild_command(&pid_file, secs) });
+        let result = tokio::time::timeout(TOOL_CALL_GUARD, tool.call(input, ctx_with(&boundary)))
+            .await
+            .expect("abort 后应很快返回");
+
+        let err = result.expect_err("Abort 必须返回 Err");
+        assert!(
+            matches!(err, ToolError::Execution(ref m) if m.contains("abort")),
+            "expected abort Execution error, got {err:?}"
+        );
+
+        let pid = read_pid(&pid_file).await;
+        let gone = wait_until_gone(pid, &marker, Duration::from_secs(3)).await;
+        let snapshot = ps_snapshot(pid);
+        if !gone {
+            kill_leftover_grandchild(&pid_file, &marker).await;
+        }
+        assert!(
+            gone,
+            "abort 后孙进程仍在运行（{marker}，pid={pid}）—— 进程组没被杀；ps: {snapshot}"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// M5：沙箱子进程的 `PATH` / `HOME` / `TMPDIR` 值非空，且 `touch "$TMPDIR/x"` 成功。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_env_has_path_home_tmpdir_and_tmpdir_is_writable() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let Some(exec) = direct_sandboxed_exec(&dir, crate::launch::SandboxPolicy::WorkspaceRw)
+        else {
+            return;
+        };
+        let tool = BashTool::new(dir.clone()).with_exec(exec);
+
+        let probe = format!(
+            "ys_env_probe_{}_{}",
+            std::process::id(),
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.rsplit('_').next())
+                .unwrap_or("0")
+        );
+        let command = format!(
+            "echo \"PATH=$PATH|HOME=$HOME|TMPDIR=$TMPDIR\"; touch \"$TMPDIR/{probe}\" && echo tmp_ok"
+        );
+        let result = tokio::time::timeout(
+            TOOL_CALL_GUARD,
+            tool.call(json!({ "command": command }), make_ctx()),
+        )
+        .await
+        .expect("沙箱内 env 探测不得挂起")
+        .expect("沙箱内 env 探测必须正常返回");
+
+        assert!(
+            result.content.contains("tmp_ok"),
+            "{probe} 必须能写进 $TMPDIR；实际：{}",
+            result.content
+        );
+        let line = result
+            .content
+            .lines()
+            .find(|l| l.starts_with("PATH="))
+            .expect("脚本必须回显 PATH|HOME|TMPDIR");
+        let fields: Vec<&str> = line.split('|').collect();
+        assert_eq!(fields.len(), 3, "期望三段，实际：{line}");
+        let path = fields[0].trim_start_matches("PATH=");
+        let home = fields[1].trim_start_matches("HOME=");
+        let tmpdir = fields[2].trim_start_matches("TMPDIR=");
+        assert!(!path.is_empty(), "PATH 值必须非空；实际：{line}");
+        assert!(!home.is_empty(), "HOME 值必须非空；实际：{line}");
+        assert!(!tmpdir.is_empty(), "TMPDIR 值必须非空；实际：{line}");
+
+        let _ = std::fs::remove_file(PathBuf::from(tmpdir).join(&probe));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

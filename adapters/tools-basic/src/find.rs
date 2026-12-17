@@ -7,6 +7,7 @@ use ys_core::ToolResult;
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec, append_notices};
 
 use crate::exec::{Bounded, SearchBackends, Stop, run_bounded};
+use crate::launch::Exec;
 use crate::search::{BYTE_CAP, DEADLINE, EXCLUDED_DIRS, relativize};
 use crate::workspace_path::{absolute_notice, attach_notice};
 
@@ -17,6 +18,8 @@ pub struct FindTool {
     workspace: PathBuf,
     /// **注入**的探测结果（不在工具内部调 `detect()`）。
     backends: SearchBackends,
+    /// 执行器（`unsandboxed` 默认 = 直通路径）；沙箱探测结果由装配处经 [`FindTool::with_exec`] 注入。
+    exec: Exec,
 }
 
 impl FindTool {
@@ -24,7 +27,14 @@ impl FindTool {
         Self {
             workspace,
             backends,
+            exec: Exec::unsandboxed(),
         }
+    }
+
+    /// 注入执行器 —— 沙箱可用时每条搜索命令走沙箱，否则与默认的直通路径等价。
+    pub fn with_exec(mut self, exec: Exec) -> Self {
+        self.exec = exec;
+        self
     }
 }
 
@@ -81,6 +91,7 @@ impl Tool for FindTool {
             BYTE_CAP,
             DEADLINE,
             ctx.boundary,
+            &self.exec,
         )
         .await?;
 
@@ -591,7 +602,15 @@ mod tests {
 
         let bounded = guarded(
             "run_bounded",
-            run_bounded(&fd, &[], &dir, BYTE_CAP, DEADLINE, None),
+            run_bounded(
+                &fd,
+                &[],
+                &dir,
+                BYTE_CAP,
+                DEADLINE,
+                None,
+                &Exec::unsandboxed(),
+            ),
         )
         .await
         .expect("自然退出必须是 Ok");

@@ -17,7 +17,11 @@
 
 ## 新增的三条事实（design 需要更新）
 
-### F1 · `AsyncFd::new` 已弃用（unsound）⇒ 用 `AsyncFd::register`
+### F1 · `AsyncFd::new` 已弃用（unsound）⇒ 用 `AsyncFd::register`（**仅 tokio ≥ 1.54**）
+
+> **实施期纠正（U2，2026-12-17）**：本仓 `Cargo.lock` 锁的是 **tokio 1.53.1**（`Cargo.lock:2211`），
+> 它**没有** `register` 且 `new` **未**标 deprecated（已 `grep -c` 核实）。所以实现用 `AsyncFd::new`，
+> 并注释「升 1.54 时换 `unsafe { register }`」。下文说的是 **1.54+ 的事实**，作为升级时的待办。
 
 tokio 1.54.1 把 `AsyncFd::new` / `with_interest` / `try_new` / `try_with_interest` 全标了 `#[deprecated]`：
 

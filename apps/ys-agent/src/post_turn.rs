@@ -101,6 +101,7 @@ mod tests {
 
     #[test]
     fn git_head_non_git_dir_is_none() {
+        let _guard = crate::test_env::env_lock();
         let dir = temp_dir("non-git");
         assert_eq!(git_head(Some(dir.as_path())), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -108,6 +109,7 @@ mod tests {
 
     #[test]
     fn git_head_after_commit_is_some() {
+        let _guard = crate::test_env::env_lock();
         let dir = temp_dir("git");
         // 未装 git ⇒ 本用例无事可验，直接跳过（不装 git 的机器上 `None` 已是契约）。
         let init = std::process::Command::new("git")
@@ -252,6 +254,7 @@ mod tests {
     /// 变异：取点改用「工作树绑定」而非回合真正的工作目录 ⇒ 判据恒 `false`，本用例变红。
     #[test]
     fn follow_up_true_across_real_commit() {
+        let _guard = crate::test_env::env_lock();
         let dir = temp_dir("real-commit");
         let git = |args: &[&str]| {
             std::process::Command::new("git")

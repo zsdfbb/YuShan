@@ -6,6 +6,7 @@ pub mod edit;
 pub mod exec;
 pub mod find;
 pub mod grep;
+pub mod launch;
 pub mod ls;
 pub mod ocr;
 pub mod proc_group;
@@ -22,6 +23,9 @@ pub use bg_tools::BashBgTool;
 pub use edit::EditTool;
 pub use find::FindTool;
 pub use grep::GrepTool;
+#[cfg(feature = "sandbox")]
+pub use launch::build_config;
+pub use launch::{Child, Exec, SandboxPolicy, SpawnSpec, StdioTarget, resolve_policy};
 pub use ls::LsTool;
 pub use ocr::OcrTool;
 pub use read::ReadTool;

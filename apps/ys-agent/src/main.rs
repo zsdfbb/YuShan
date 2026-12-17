@@ -2484,6 +2484,8 @@ fn run_interactive(
     agent: Agent,
     subagent: subagent::SubagentSetup,
     factory: assembly::AgentFactory,
+    // 装配期探测一次的执行器（`! command` 复用，不每命令重建沙箱）。
+    exec: ys_tools_basic::Exec,
     startup_hint: Option<String>,
     sessions_dir: PathBuf,
     resume_path: Option<PathBuf>,
@@ -2609,6 +2611,7 @@ fn run_interactive(
             models_rx,
             Some(subagent),
             factory,
+            exec,
             default_workspace,
             app_session_path,
             app_worktree,
@@ -3152,6 +3155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         subagent,
         limits: agent_limits,
         hint: tool_hint,
+        exec,
         tool_specs,
         ..
     } = factory.build_role(&workspace, start_role_def.as_ref())?;
@@ -3383,6 +3387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 agent,
                 subagent,
                 factory,
+                exec,
                 hint,
                 sessions_dir,
                 resume_path,

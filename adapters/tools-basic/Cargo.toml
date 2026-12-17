@@ -3,6 +3,11 @@ name = "ys-tools-basic"
 version.workspace = true
 edition.workspace = true
 
+# `default` 开 = 开箱即用；关闭形态（`--no-default-features`）由 `par-test.sh` 覆盖。
+[features]
+default = ["sandbox"]
+sandbox = ["dep:ys-seabox", "dep:libc", "dep:anyhow", "tokio/net"]
+
 [dependencies]
 ys-core = { path = "../../crates/ys-core" }
 ys-tool = { path = "../../crates/ys-tool" }
@@ -13,3 +18,9 @@ serde_json = "1"
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "io-util", "fs", "process", "signal", "sync", "macros"] }
 unicode-normalization = "0.1"
+# `launch::AsyncPipe` 需 `fcntl(F_SETFL, O_NONBLOCK)`（`AsyncFd` 前提），仅 sandbox 分支用。
+libc = { version = "0.2", optional = true }
+# `launch::build_config` 的冻结签名返回 `anyhow::Result`（`with_landlock` 的错型），仅 sandbox 分支用。
+anyhow = { version = "1", optional = true }
+# `default-features = false`：ys-seabox 的 `default = ["cli"]` 会拉 clap/dirs，核心 API 不需要。
+ys-seabox = { path = "../../crates/ys-seabox", default-features = false, optional = true }

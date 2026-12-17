@@ -2972,13 +2972,16 @@ dependencies = [
 name = "ys-tools-basic"
 version = "0.0.2"
 dependencies = [
+ "anyhow",
  "async-trait",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
  "unicode-normalization",
  "ys-core",
  "ys-protocol",
+ "ys-seabox",
  "ys-tool",
 ]
 

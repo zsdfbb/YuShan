@@ -843,4 +843,21 @@ impl Sandbox {
     pub fn classify_exit(&self, exit_code: i32, blocked: Option<(u32, u32)>) -> ExitReason {
         self.inner.classify_exit(exit_code, blocked)
     }
+
+    /// 带 stderr 的完整归因（公开入口）—— 与 `classify_exit` 的区别是 macOS 需要扫 stderr。
+    pub fn classify_output(
+        &self,
+        exit_code: i32,
+        blocked: Option<(u32, u32)>,
+        stderr: &[u8],
+    ) -> ExitReason {
+        let output = CommandOutput {
+            exit_code,
+            blocked_syscall: blocked,
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+            timed_out: false,
+        };
+        self.inner.classify_output(&output)
+    }
 }

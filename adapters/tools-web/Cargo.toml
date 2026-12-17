@@ -24,4 +24,5 @@ htmd = "0.5"
 # 且 `offset` 与文件行号 1:1 对齐。这条是 ADR-0016 点名的**隐性依赖** —— 给 `read` 加
 # 「workspace 根包含检查」会让 webfetch 静默失效，只有一条真跑 `ReadTool` 的测试能挡住。
 # 依赖方向仍是单向（`tools-basic` 不认识 `tools-web`），只是**测试**需要两者同时在手。
-ys-tools-basic = { path = "../tools-basic" }
+# `default-features = false`：否则 feature 统一会把 `tools-basic` 的 `sandbox` 默认值从这条边拉回来。
+ys-tools-basic = { path = "../tools-basic", default-features = false }

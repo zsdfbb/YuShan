@@ -21,7 +21,7 @@
 | `src/ilink/mod.rs` | `IlinkClient`：6 端点、鉴权头、错误码映射 |
 | `src/ilink/login.rs` | 二维码 8 态机 + PIN 输入 + `announce_qrcode`（画码 + URL 兜底） |
 | `src/ilink/poll.rs` | `Poller`：游标仅响应非空才覆盖 |
-| `src/turn/argv.rs` | argv 拼装 + `should_resume`；`TurnRequest` 带 `cwd` |
+| `src/turn/argv.rs` | argv 拼装（恒带 `--json --no-sandbox`）+ `should_resume`；`TurnRequest` 带 `cwd` |
 | `src/turn/reduce.rs` | `Reducer`：行流 → `TurnOutcome`（C1/C2/C3） |
 | `src/turn/mod.rs` | `run_turn`：spawn（`current_dir` 随 `req.cwd`）、读流、reap |
 | `src/bridge.rs` | 路由、会话粘性、generation、队列、typing、主循环、7 个命令 |
@@ -114,6 +114,9 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
    可在任意目录驱动 agent —— 故 README 明写「不要分享这个 ClawBot」。
 4. **`--model` 不存在于 argv 层**。模型只能经 `YUSHAN_MODEL` 选
    （`apps/ys-agent/src/help.rs:31`），故 `turn/argv.rs` 不拼 `--model`。
+   **沙箱则恒关**：argv 恒带 `--no-sandbox`（压过 `YUSHAN_SANDBOX` 与 `config.json`），
+   桥侧不提供开关。通道能发消息的人已在驱动本机 agent（`/cd` 也不限路径），
+   要沙箱就别走微信通道。
 5. **`gen` 是 edition 2024 保留字**。字段对外仍叫 `gen`，写法 `pub r#gen: u64`。
 6. **同 sender 串行 = 1 个 `AsyncMutex` + 5 个队列额度**（`QUEUE_DEPTH + 1`）。
 7. **仅 Unix**。`state.rs` 里 `#[cfg(not(unix))] compile_error!` 直接阻断。

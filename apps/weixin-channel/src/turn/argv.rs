@@ -22,7 +22,8 @@ pub fn build(req: &TurnRequest) -> Result<Vec<String>, ArgvError> {
     if req.model.as_deref().is_some_and(|m| m.trim().is_empty()) {
         return Err(ArgvError::NoModel);
     }
-    let mut argv = vec!["--json".to_string()];
+    // 默认关命令沙箱（`--no-sandbox` 压过 YUSHAN_SANDBOX 与 config.json）；桥侧不加开关。
+    let mut argv = vec!["--json".to_string(), "--no-sandbox".to_string()];
     if let Some(session_id) = req.session_id.as_deref() {
         if !valid_session_id(session_id) {
             return Err(ArgvError::BadSessionId(session_id.to_string()));
@@ -89,6 +90,7 @@ mod tests {
             argv,
             vec![
                 "--json".to_string(),
+                "--no-sandbox".to_string(),
                 "--resume".to_string(),
                 "1796033672_107300000".to_string(),
                 "--".to_string(),
@@ -107,8 +109,28 @@ mod tests {
         .expect("新会话");
         assert_eq!(
             fresh,
-            vec!["--json".to_string(), "--".to_string(), "hi".to_string()]
+            vec![
+                "--json".to_string(),
+                "--no-sandbox".to_string(),
+                "--".to_string(),
+                "hi".to_string()
+            ]
         );
+    }
+
+    /// 微信通道默认关沙箱：无 resume 的请求也必须带 `--no-sandbox`，且它落在 `--` 之前。
+    #[test]
+    fn argv_always_disables_sandbox_before_double_dash() {
+        let argv = build(&TurnRequest {
+            prompt: "hi".to_string(),
+            session_id: None,
+            model: None,
+            cwd: None,
+        })
+        .expect("新会话");
+        assert_eq!(argv[1], "--no-sandbox");
+        let dash = argv.iter().position(|a| a == "--").expect("必须有 --");
+        assert!(argv.iter().position(|a| a == "--no-sandbox").unwrap() < dash);
     }
 
     /// 变异：`should_resume` 只看 sid 非空 ⇒ jsonl 不存在时断言变红。

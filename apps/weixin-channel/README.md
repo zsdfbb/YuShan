@@ -102,6 +102,8 @@ $ ys-weixin-channel status                  # 看名单内容
 **安全提醒**：不开启校验时，`/cd` 也不做路径限制 —— 能给它发消息的人可以在任意
 目录下驱动 agent。所以**不要把这个 ClawBot 分享给别人**；要分享就先开 `--allow-list`。
 沙箱与权限按本项目硬约束归上层（[seabox](https://github.com/zsdfbb/seabox)）。
+**桥每次 spawn 都给 agent 带 `--no-sandbox`**（子进程默认关命令沙箱）—— 这是固定行为，
+没有桥侧开关；要让模型侧命令受沙箱约束，别经微信通道。
 
 ## 5. 运行
 
@@ -277,6 +279,7 @@ $ ys-weixin-channel send <路径> [--text 说明]
 | C2 | `ModelStreamDiscarded` 表示本轮增量作废、将重发 | 见到即**清空**已累积正文 |
 | C3 | `Cancelled` 与 `NoOutput` **退出码同为 75** | 按终局事件的 `stop_reason` 分派，不看退出码 |
 | C4 | argv 必须有 `--` 终止符 | prompt 之前恒插 `--` |
+| — | 子进程默认关沙箱（`--no-sandbox`） | 组装 argv 时恒插 `--no-sandbox`（在 `--` 之前），桥侧无开关 |
 
 C4 的实测表现：`--json --stats` 直接退 1、stdout 空；`--json -- --stats` 则把 `--stats`
 当 prompt 正常执行。

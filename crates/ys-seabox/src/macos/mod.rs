@@ -8,6 +8,9 @@
 //!
 //! 三者对 Linux 侧模块**零引用**；`src/linux/` 对 macOS 侧亦然（N13 双向审计）。
 
+// 非 macOS 构建下纯逻辑只被本模块内联测试消费（Linux CI 可单测），不压制会是 13 条 dead_code。
+#![cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+
 pub mod config;
 pub mod sbpl;
 

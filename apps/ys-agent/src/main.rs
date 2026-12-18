@@ -140,33 +140,55 @@ struct Args {
     resume: Resume,
     /// `--agent <name>`：启动期压过 `--resume` meta 的角色（不写回 meta，D14）。
     agent: Option<String>,
+    /// `--no-sandbox`：启动期强制关闭命令沙箱（等价于 `YUSHAN_SANDBOX=off`，优先级最高）。
+    no_sandbox: bool,
     /// `worktree` 子命令；`None` = 未走该子命令。
     worktree: Option<WorktreeCmd>,
 }
 
-#[allow(clippy::type_complexity)]
+/// 模式 flag 区 / 首部 flag 区的解析结果（新增 flag 只改这里，不拖垮元组）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Flags {
+    stats: bool,
+    debug: bool,
+    resume: Resume,
+    agent: Option<String>,
+    no_sandbox: bool,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Self {
+            stats: false,
+            debug: false,
+            resume: Resume::New,
+            agent: None,
+            no_sandbox: false,
+        }
+    }
+}
+
 /// 循环剥离「模式 flag 之后、任务文本之前」的 flag 区：`--` 是终止符（自身不进任务文本，其后逐字归任务），重复 flag last-wins 静默丢弃，任务文本一旦开始便逐字保留。
-fn split_leading_flags(
-    rest: &[String],
-) -> Result<(bool, bool, Resume, Option<String>, &[String]), String> {
-    let mut stats = false;
-    let mut debug = false;
-    let mut resume = Resume::New;
-    let mut agent: Option<String> = None;
+fn split_leading_flags(rest: &[String]) -> Result<(Flags, &[String]), String> {
+    let mut flags = Flags::default();
     let mut idx = 0;
     while idx < rest.len() {
         match rest[idx].as_str() {
             "--stats" => {
-                stats = true;
+                flags.stats = true;
                 idx += 1;
             }
             "--debug" => {
-                debug = true;
+                flags.debug = true;
+                idx += 1;
+            }
+            "--no-sandbox" => {
+                flags.no_sandbox = true;
                 idx += 1;
             }
             "--agent" => match rest.get(idx + 1) {
                 Some(name) if !name.starts_with('-') => {
-                    agent = Some(name.clone());
+                    flags.agent = Some(name.clone());
                     idx += 2;
                 }
                 _ => return Err("--agent 需要一个角色名：`--agent <name>`".into()),
@@ -178,11 +200,11 @@ fn split_leading_flags(
                 // `--resume` 只在后面还留着任务文本时才吃掉下一 token 当 id：`-p` 的任务文本是必需的，绝不能被它吃光。
                 match rest.get(idx + 1).filter(|t| !t.starts_with('-')) {
                     Some(id) if idx + 2 < rest.len() => {
-                        resume = Resume::Id(id.clone());
+                        flags.resume = Resume::Id(id.clone());
                         idx += 2;
                     }
                     _ => {
-                        resume = Resume::Pick;
+                        flags.resume = Resume::Pick;
                         idx += 1;
                     }
                 }
@@ -200,24 +222,26 @@ fn split_leading_flags(
             _ => break,
         }
     }
-    Ok((stats, debug, resume, agent, &rest[idx..]))
+    Ok((flags, &rest[idx..]))
 }
 
 /// 模式 flag 之前的 flag 区（TUI 首部）：与 [`split_leading_flags`] 同一套循环语义（顺序无关，遇非 flag 即停），返回已消费的 token 数与解析结果。
-fn split_head_flags(argv: &[String]) -> Result<(usize, bool, Resume, Option<String>), String> {
-    let mut debug = false;
-    let mut resume = Resume::New;
-    let mut agent: Option<String> = None;
+fn split_head_flags(argv: &[String]) -> Result<(usize, Flags), String> {
+    let mut flags = Flags::default();
     let mut idx = 0;
     while idx < argv.len() {
         match argv[idx].as_str() {
             "--debug" => {
-                debug = true;
+                flags.debug = true;
+                idx += 1;
+            }
+            "--no-sandbox" => {
+                flags.no_sandbox = true;
                 idx += 1;
             }
             "--agent" => match argv.get(idx + 1) {
                 Some(name) if !name.starts_with('-') => {
-                    agent = Some(name.clone());
+                    flags.agent = Some(name.clone());
                     idx += 2;
                 }
                 _ => return Err("--agent 需要一个角色名：`--agent <name>`".into()),
@@ -227,11 +251,11 @@ fn split_head_flags(argv: &[String]) -> Result<(usize, bool, Resume, Option<Stri
             }
             "--resume" => match argv.get(idx + 1).filter(|t| !t.starts_with('-')) {
                 Some(id) => {
-                    resume = Resume::Id(id.clone());
+                    flags.resume = Resume::Id(id.clone());
                     idx += 2;
                 }
                 None => {
-                    resume = Resume::Pick;
+                    flags.resume = Resume::Pick;
                     idx += 1;
                 }
             },
@@ -241,29 +265,23 @@ fn split_head_flags(argv: &[String]) -> Result<(usize, bool, Resume, Option<Stri
             _ => break,
         }
     }
-    Ok((idx, debug, resume, agent))
+    Ok((idx, flags))
 }
 
-/// 合并首部 flag 与模式 flag 之后的 flag 区：后者 last-wins 覆盖 `--resume` / `--agent`，`--stats` / `--debug` 取或。
-fn merge_flags(
-    args: &mut Args,
-    head_debug: bool,
-    head_resume: &Resume,
-    head_agent: Option<&str>,
-    flags: (bool, bool, Resume, Option<String>),
-) {
-    let (flag_stats, flag_debug, flag_resume, flag_agent) = flags;
-    args.stats |= flag_stats;
-    args.debug |= head_debug || flag_debug;
-    if flag_resume != Resume::New {
-        args.resume = flag_resume;
+/// 合并首部 flag 与模式 flag 之后的 flag 区：后者 last-wins 覆盖 `--resume` / `--agent`，布尔 flag 取或。
+fn merge_flags(args: &mut Args, head: &Flags, tail: Flags) {
+    args.stats |= tail.stats;
+    args.debug |= head.debug || tail.debug;
+    args.no_sandbox |= head.no_sandbox || tail.no_sandbox;
+    if tail.resume != Resume::New {
+        args.resume = tail.resume;
     } else if args.resume == Resume::New {
-        args.resume = head_resume.clone();
+        args.resume = head.resume.clone();
     }
-    if flag_agent.is_some() {
-        args.agent = flag_agent;
+    if tail.agent.is_some() {
+        args.agent = tail.agent;
     } else if args.agent.is_none() {
-        args.agent = head_agent.map(str::to_string);
+        args.agent = head.agent.clone();
     }
 }
 
@@ -272,11 +290,9 @@ fn parse_task_args(
     argv: &[String],
     idx: usize,
     json: bool,
-    debug: bool,
-    resume: &Resume,
-    agent: Option<&str>,
+    head: &Flags,
 ) -> Result<Args, String> {
-    let (stats, flag_debug, flag_resume, flag_agent, rest) = split_leading_flags(&argv[idx + 1..])?;
+    let (tail, rest) = split_leading_flags(&argv[idx + 1..])?;
     let task = rest.join(" ");
     if task.is_empty() {
         let label = if json { "--json" } else { "-p" };
@@ -295,29 +311,25 @@ fn parse_task_args(
         debug: false,
         resume: Resume::New,
         agent: None,
+        no_sandbox: false,
         worktree: None,
     };
-    merge_flags(
-        &mut args,
-        debug,
-        resume,
-        agent,
-        (stats, flag_debug, flag_resume, flag_agent),
-    );
+    merge_flags(&mut args, head, tail);
     Ok(args)
 }
 
 /// 解析 argv（不含 argv[0]）：模式 flag 只在首个位置判定（任务文本可本身以 `-` 开头），其后的 flag 区见 [`split_leading_flags`]。
 fn parse_args(argv: &[String]) -> Result<Args, String> {
-    let (idx, debug, resume, agent) = split_head_flags(argv)?;
+    let (idx, head) = split_head_flags(argv)?;
 
     let Some(first) = argv.get(idx).map(String::as_str) else {
         return Ok(Args {
             mode: Mode::Interactive,
             stats: false,
-            debug,
-            resume,
-            agent,
+            debug: head.debug,
+            resume: head.resume,
+            agent: head.agent,
+            no_sandbox: head.no_sandbox,
             worktree: None,
         });
     };
@@ -326,38 +338,42 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         "help" | "--help" | "-h" => Ok(Args {
             mode: Mode::Help,
             stats: false,
-            debug,
-            resume,
+            debug: head.debug,
+            resume: head.resume,
             agent: None,
+            no_sandbox: head.no_sandbox,
             worktree: None,
         }),
         "--version" => Ok(Args {
             mode: Mode::Version,
             stats: false,
-            debug,
-            resume,
+            debug: head.debug,
+            resume: head.resume,
             agent: None,
+            no_sandbox: head.no_sandbox,
             worktree: None,
         }),
-        "-p" => parse_task_args(argv, idx, false, debug, &resume, agent.as_deref()),
-        "--json" => parse_task_args(argv, idx, true, debug, &resume, agent.as_deref()),
+        "-p" => parse_task_args(argv, idx, false, &head),
+        "--json" => parse_task_args(argv, idx, true, &head),
         "worktree" => {
             let mut args = parse_worktree(&argv[idx + 1..])?;
-            args.debug |= debug;
+            args.debug |= head.debug;
+            args.no_sandbox |= head.no_sandbox;
             Ok(args)
         }
         // 未知 flag：只在首个位置才算 flag（其余位置属任务文本）；单独的 `-` 是普通参数。
         f if f.starts_with('-') && f != "-" => Err(format!(
-            "未知参数：{f}（可用：-p [--stats] [--debug] [--resume <id>] <任务> | --json ... | \
-             [--debug] [--resume [<id>]]）"
+            "未知参数：{f}（可用：-p [--stats] [--debug] [--no-sandbox] [--resume <id>] <任务> | --json ... | \
+             [--debug] [--no-sandbox] [--resume [<id>]]）"
         )),
         // 无 flag：交互式（`worktree` 已由上面的臂截获，此处只处理任务无关的裸词）。
         _ => Ok(Args {
             mode: Mode::Interactive,
             stats: false,
-            debug,
-            resume,
-            agent,
+            debug: head.debug,
+            resume: head.resume,
+            agent: head.agent,
+            no_sandbox: head.no_sandbox,
             worktree: None,
         }),
     }
@@ -371,6 +387,7 @@ fn new_interactive() -> Args {
         debug: false,
         resume: Resume::New,
         agent: None,
+        no_sandbox: false,
         worktree: None,
     }
 }
@@ -416,7 +433,7 @@ fn parse_worktree_binding(verb: &str, rest: &[String]) -> Result<Args, String> {
         Some(s) if s.starts_with('-') && s != "-" => (None, rest),
         Some(_) => (Some(rest[0].clone()), &rest[1..]),
     };
-    let (mode, stats, debug, resume, agent) = parse_mode_tail(tail, verb)?;
+    let (mode, head) = parse_mode_tail(tail, verb)?;
     let worktree = if verb == "create" {
         WorktreeCmd::Create(name)
     } else {
@@ -424,39 +441,29 @@ fn parse_worktree_binding(verb: &str, rest: &[String]) -> Result<Args, String> {
     };
     Ok(Args {
         mode,
-        stats,
-        debug,
-        resume,
-        agent,
+        stats: head.stats,
+        debug: head.debug,
+        resume: head.resume,
+        agent: head.agent,
+        no_sandbox: head.no_sandbox,
         worktree: Some(worktree),
     })
 }
 
 /// 解析名参之后的模式 flag 区（照顶层 [`parse_args`] 的形态，`verb` 只用于报错文案）。
-fn parse_mode_tail(
-    tail: &[String],
-    verb: &str,
-) -> Result<(Mode, bool, bool, Resume, Option<String>), String> {
+fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String> {
     let Some(first) = tail.first().map(String::as_str) else {
-        return Ok((Mode::Interactive, false, false, Resume::New, None));
+        return Ok((Mode::Interactive, Flags::default()));
     };
     match first {
-        "-p" => {
-            let (stats, debug, resume, agent, rest) = split_leading_flags(&tail[1..])?;
+        "-p" | "--json" => {
+            let json = first == "--json";
+            let (head, rest) = split_leading_flags(&tail[1..])?;
             let task = rest.join(" ");
             if task.is_empty() {
-                Err("-p 需要一个任务参数".into())
+                Err(format!("{first} 需要一个任务参数"))
             } else {
-                Ok((Mode::Print(task), stats, debug, resume, agent))
-            }
-        }
-        "--json" => {
-            let (stats, debug, resume, agent, rest) = split_leading_flags(&tail[1..])?;
-            let task = rest.join(" ");
-            if task.is_empty() {
-                Err("--json 需要一个任务参数".into())
-            } else {
-                Ok((Mode::Json(task), stats, debug, resume, agent))
+                Ok((if json { Mode::Json(task) } else { Mode::Print(task) }, head))
             }
         }
         // 交互式 flag 区与 `-p` / `--json` 共用同一套循环（顺序无关）。
@@ -465,17 +472,17 @@ fn parse_mode_tail(
             || f == "--agent"
             || f.starts_with("--agent=") =>
         {
-            let (stats, debug, resume, agent, rest) = split_leading_flags(tail)?;
+            let (head, rest) = split_leading_flags(tail)?;
             if !rest.is_empty() {
                 return Err(format!(
                     "worktree {verb} 的交互式 flag 之后不能再跟任务文本：{}",
                     rest.join(" ")
                 ));
             }
-            Ok((Mode::Interactive, stats, debug, resume, agent))
+            Ok((Mode::Interactive, head))
         }
         other => Err(format!(
-            "worktree {verb} 只接受 -p / --json / --resume [<id>] / --agent <name> / --debug 与可选名字；\
+            "worktree {verb} 只接受 -p / --json / --resume [<id>] / --agent <name> / --debug / --no-sandbox 与可选名字；\
              未知参数：{other}"
         )),
     }
@@ -3174,6 +3181,7 @@ fn build_factory(
     interactive: bool,
     workspace: &Path,
     roles: std::sync::Arc<Vec<crate::roles::RoleDef>>,
+    no_sandbox: bool,
 ) -> (
     assembly::AgentFactory,
     Option<std::sync::Arc<ys_tools_memory::MemoryStore>>,
@@ -3199,6 +3207,8 @@ fn build_factory(
     };
     // 信道只由外部通道声明（如 weixin 桥的 `YUSHAN_CHANNEL`）；终端下路为空，提示词一字不变。
     let factory = factory.with_channel(config::channel_from_env());
+    // `--no-sandbox` ⇒ `Some("off")`（压过 `YUSHAN_SANDBOX` 与 `config.json` 的 sandbox 键）。
+    let factory = factory.with_sandbox_override(no_sandbox.then(|| "off".to_string()));
     (factory, memory)
 }
 
@@ -3497,6 +3507,7 @@ fn assemble_startup(
     role_diags: &[String],
     catalog_hint: Option<String>,
     worktree: &WorktreeStartup,
+    no_sandbox: bool,
 ) -> Result<StartupAssembly, Box<dyn std::error::Error>> {
     let workspace = config.cwd.clone();
     // web 配置与模型配置无关：`from_env()` 只读 env 一次并冻结，无副作用到「清理」为止。
@@ -3538,6 +3549,7 @@ fn assemble_startup(
         interactive,
         &workspace,
         roles,
+        no_sandbox,
     );
     // 清单真值的生产路径句柄：`todo` 工具持的就是这份 `Arc`（`Arc` 身份不变，改名不影响已发出的句柄）。
     let todo_store = factory.todo();
@@ -3658,6 +3670,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &scan.role_diags,
         catalog_hint,
         &worktree,
+        args.no_sandbox,
     )?;
 
     let json = matches!(&args.mode, Mode::Json(_));
@@ -3994,6 +4007,7 @@ mod tests {
                 debug: false,
                 resume: Resume::New,
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4010,6 +4024,7 @@ mod tests {
                 debug: false,
                 resume: Resume::New,
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4026,6 +4041,7 @@ mod tests {
                 debug: false,
                 resume: Resume::New,
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4173,6 +4189,7 @@ mod tests {
             "--json <任务>",
             "--resume [<id>]",
             "--debug",
+            "--no-sandbox",
             "--stats",
             "--version",
             "--              终止 flag 解析",
@@ -4252,6 +4269,7 @@ mod tests {
                 debug: false,
                 resume: Resume::New,
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4263,6 +4281,7 @@ mod tests {
                 debug: false,
                 resume: Resume::New,
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4279,6 +4298,7 @@ mod tests {
                 debug: false,
                 resume: Resume::New,
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4291,6 +4311,7 @@ mod tests {
                 debug: false,
                 resume: Resume::New,
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4317,6 +4338,7 @@ mod tests {
                 debug: false,
                 resume: Resume::Pick,
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4328,6 +4350,7 @@ mod tests {
                 debug: false,
                 resume: Resume::Id("abc".into()),
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4346,6 +4369,7 @@ mod tests {
                 debug: false,
                 resume: Resume::Id("x".into()),
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4359,6 +4383,7 @@ mod tests {
                 debug: false,
                 resume: Resume::Id("abc".into()),
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4372,6 +4397,7 @@ mod tests {
                 debug: false,
                 resume: Resume::Pick,
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4383,6 +4409,7 @@ mod tests {
                 debug: false,
                 resume: Resume::Pick,
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4396,6 +4423,7 @@ mod tests {
                 debug: false,
                 resume: Resume::New,
                 agent: None,
+                no_sandbox: false,
                 worktree: None,
             }
         );
@@ -4416,6 +4444,7 @@ mod tests {
                 debug: false,
                 resume: Resume::New,
                 agent: None,
+                no_sandbox: false,
                 worktree: Some(WorktreeCmd::Create(Some("x".into()))),
             }
         );
@@ -4472,6 +4501,7 @@ mod tests {
                 debug: false,
                 resume: Resume::New,
                 agent: None,
+                no_sandbox: false,
                 worktree: Some(WorktreeCmd::Attach(Some("feat".into()))),
             }
         );
@@ -7527,6 +7557,40 @@ mod tests {
         let text_json = parse_args(&s(&["--json", "do", "--debug", "x"])).unwrap();
         assert!(!text_json.debug);
         assert_eq!(text_json.mode, Mode::Json("do --debug x".into()));
+    }
+
+    /// `--no-sandbox` 只在 flag 区有效（与 `--stats` / `--debug` 同规），任务文本里的同名 token 逐字保留。
+    #[test]
+    fn parse_no_sandbox_flag_positions() {
+        let p = parse_args(&s(&["-p", "--no-sandbox", "hi"])).unwrap();
+        assert!(p.no_sandbox);
+        assert_eq!(p.mode, Mode::Print("hi".into()));
+
+        let j = parse_args(&s(&["--json", "--debug", "--no-sandbox", "do"])).unwrap();
+        assert!(j.no_sandbox && j.debug);
+        assert_eq!(j.mode, Mode::Json("do".into()));
+
+        // TUI 首部：顺序无关。
+        let tui = parse_args(&s(&["--no-sandbox", "--debug"])).unwrap();
+        assert!(tui.no_sandbox && tui.debug);
+        assert_eq!(tui.mode, Mode::Interactive);
+
+        // 任务文本一旦开始，`--no-sandbox` 就是文本。
+        let text = parse_args(&s(&["-p", "hi --no-sandbox"])).unwrap();
+        assert!(!text.no_sandbox);
+        assert_eq!(text.mode, Mode::Print("hi --no-sandbox".into()));
+
+        // `--` 之后同样归文本。
+        let after = parse_args(&s(&["-p", "--", "--no-sandbox"])).unwrap();
+        assert!(!after.no_sandbox);
+
+        // worktree：首部 flag 区与 `-p` flag 区都认（与 `--debug` 同规）。
+        let wt_head = parse_args(&s(&["--no-sandbox", "worktree", "create", "-p", "do"])).unwrap();
+        assert!(wt_head.no_sandbox);
+        assert_eq!(wt_head.mode, Mode::Print("do".into()));
+        let wt = parse_args(&s(&["worktree", "create", "-p", "--no-sandbox", "do"])).unwrap();
+        assert!(wt.no_sandbox);
+        assert_eq!(wt.mode, Mode::Print("do".into()));
     }
 
     /// `YUSHAN_DEBUG`：未设置 / 空串默认开启；`0/false/no/off` 一律关且优先于 `--debug`。

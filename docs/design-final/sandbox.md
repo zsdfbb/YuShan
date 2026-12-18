@@ -61,6 +61,10 @@ scripts/par-test.sh                    --no-default-features(:47) + --exclude ys
 `over > YUSHAN_SANDBOX > config.json 的 sandbox 键 > 默认 WorkspaceRw`；`off` ⇒ `Ok(None)`（直通且无提示）；
 空串视为未设；非法值 ⇒ `Err(消息)`，`detect` 把 `[yushan] <消息>` 记入 hint 并按 `WorkspaceRw` 继续。
 
+**CLI 覆盖**：`ys-agent --no-sandbox`（启动期 flag，首/模式/worktree 三处 flag 区都认）传
+`over = Some("off")`（`Exec::detect_with_override` / `build_tools_filtered_with_exec_override` /
+`AgentFactory::with_sandbox_override`）；优先级最高，压过 `YUSHAN_SANDBOX` 与 `config.json`。
+
 **平台配置翻译唯一处**（`build_config`）：
 - Linux（`:554`）：`with_landlock("/:ro")` + `/tmp:rw` + `/dev/null:rw` + `{ws}:rw|ro`（四锚，单测锁 ≥4 条）。
 - macOS（`:572`）：`with_mac_preset(ReadOnly|WorkspaceWrite)` + `with_mac_workspace(ws)` +
@@ -98,6 +102,7 @@ to allow more, ask the user to switch to read-write (YUSHAN_SANDBOX=rw).`。`Pro
 |---|---|---|
 | `YUSHAN_SANDBOX` | `rw`（默认）/ `ro` / `off` | 档位；trim + 小写归一；空串视为未设；非法值 ⇒ hint 并回落 `rw` |
 | `~/.yushan/config.json` 的 `sandbox` 键 | 同上 | 优先级低于 `YUSHAN_SANDBOX`；非法值 / 非字符串丢弃并记一行日志（`config.rs:813`） |
+| CLI `--no-sandbox` | ⇒ `over = Some("off")` | 优先级最高（压过 env 与 config.json）；不进 `--help` 之外任何输出 |
 
 `off` 是用户显式要求 ⇒ 直通且**不出**任何提示（`launch.rs:286`、`toolset.rs:888` 的用例夹住）。
 

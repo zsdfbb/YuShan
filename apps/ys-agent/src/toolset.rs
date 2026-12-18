@@ -134,9 +134,21 @@ pub fn build_tools_filtered_with_exec(
     allow: Option<&[String]>,
     sandbox_config: Option<&str>,
 ) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
+    build_tools_filtered_with_exec_override(workspace, web, allow, sandbox_config, None)
+}
+
+/// 同 [`build_tools_filtered_with_exec`]，多一个 `sandbox_override`（CLI `--no-sandbox` ⇒ `Some("off")`，优先级最高）。
+pub fn build_tools_filtered_with_exec_override(
+    workspace: &Path,
+    web: WebConfig,
+    allow: Option<&[String]>,
+    sandbox_config: Option<&str>,
+    sandbox_override: Option<&str>,
+) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
     // 探测一次：同一份 `backends` 既进 `grep` / `find` 又出降级提示。
     let backends = SearchBackends::detect();
-    let (exec, sandbox_hint) = Exec::detect(workspace, sandbox_config);
+    let (exec, sandbox_hint) =
+        Exec::detect_with_override(workspace, sandbox_config, sandbox_override);
 
     let tools = assemble_tools(workspace, web.clone(), backends.clone(), &exec, allow);
     // 沙箱提示只在表里还有会 spawn 的命令类工具时给出。
@@ -896,6 +908,45 @@ pub(crate) mod tests {
         assert!(hint.is_none(), "off ⇒ 无提示: {hint:?}");
         #[cfg(feature = "sandbox")]
         assert!(exec.sandbox().is_none(), "off ⇒ 直通（即使 config 写 rw）");
+        let _ = &exec;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CLI `--no-sandbox` 走 `over` 槽：压过 `YUSHAN_SANDBOX` 与 config.json 的 `sandbox` 键。
+    #[test]
+    fn detect_cli_override_off_wins_over_env_and_config() {
+        let _guard = env_lock();
+        let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
+        let dir = unique_dir("sandbox_override");
+        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
+        unsafe { std::env::set_var("YUSHAN_SANDBOX", "rw") };
+
+        let (exec, hint) = Exec::detect_with_override(&dir, Some("ro"), Some("off"));
+        assert!(hint.is_none(), "override off ⇒ 无提示: {hint:?}");
+        #[cfg(feature = "sandbox")]
+        assert!(exec.sandbox().is_none(), "override off ⇒ 直通（压过 env/config）");
+        let _ = &exec;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--no-sandbox` 必须在 `build_tools_filtered_with_exec_override` 里生效（不只是 `detect`）。
+    #[test]
+    fn toolset_override_off_disables_sandbox_and_hint() {
+        let _guard = env_lock();
+        let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
+        let dir = unique_dir("sandbox_override_toolset");
+        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
+        unsafe { std::env::set_var("YUSHAN_SANDBOX", "ro") };
+
+        let (_tools, hint, exec) =
+            build_tools_filtered_with_exec_override(&dir, offline_web(), None, Some("ro"), Some("off"));
+        // `offline_web()` 会带 web/搜索后端降级提示；重点是**没有沙箱降级提示**。
+        let hint_text = hint.unwrap_or_default();
+        assert!(!hint_text.contains("sandbox"), "override off ⇒ 不报沙箱降级: {hint_text}");
+        #[cfg(feature = "sandbox")]
+        assert!(exec.sandbox().is_none(), "override off ⇒ 表里的执行器直通");
         let _ = &exec;
 
         let _ = std::fs::remove_dir_all(&dir);

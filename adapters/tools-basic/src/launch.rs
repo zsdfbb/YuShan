@@ -266,16 +266,25 @@ struct ExecInner;
 impl Exec {
     /// 探测一次并构造；`None` = 一切正常，`Some(hint)` 是启动期提示（降级 / 非法配置值）。幂等。
     pub fn detect(workspace: &Path, config_value: Option<&str>) -> (Self, Option<String>) {
+        Self::detect_with_override(workspace, config_value, None)
+    }
+
+    /// 带 CLI 覆盖档位（`over` 优先级最高，`off` 即 `--no-sandbox`）的同形探测；`detect` 是 `over = None` 的委托。
+    pub fn detect_with_override(
+        workspace: &Path,
+        config_value: Option<&str>,
+        over: Option<&str>,
+    ) -> (Self, Option<String>) {
         #[cfg(not(feature = "sandbox"))]
         {
-            let _ = (workspace, config_value);
+            let _ = (workspace, config_value, over);
             (Self::unsandboxed(), None)
         }
         #[cfg(feature = "sandbox")]
         {
             let env_value = std::env::var("YUSHAN_SANDBOX").ok();
             let mut hints: Vec<String> = Vec::new();
-            let policy = match resolve_policy(None, env_value.as_deref(), config_value) {
+            let policy = match resolve_policy(over, env_value.as_deref(), config_value) {
                 Ok(policy) => policy,
                 Err(message) => {
                     hints.push(format!("[yushan] {message}"));

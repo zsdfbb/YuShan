@@ -87,6 +87,8 @@ pub struct AgentFactory {
     session: ys_tool::SessionSlot,
     /// 扫描得到的自定义角色（启动期一次、`Arc` 跨重建共享）：父提示的 `<available_agents>` 与派发期 `plan_for` 同源读它。
     roles: Arc<Vec<crate::roles::RoleDef>>,
+    /// CLI 沙箱覆盖档位（`--no-sandbox` ⇒ `Some("off")`）：优先级高于 env / config.json。
+    sandbox_override: Option<String>,
 }
 
 /// [`AgentFactory::build`] 的产物：`agent` 交运行时；`subagent` 交 `app_loop`；`limits` / `hint` 供启动期提示。
@@ -138,6 +140,7 @@ impl AgentFactory {
             memory,
             session: ys_tool::SessionSlot::new(""),
             roles,
+            sandbox_override: None,
         }
     }
 
@@ -157,6 +160,12 @@ impl AgentFactory {
     /// 会话所属信道（只影响主 agent 提示词；子 agent 不继承）。
     pub fn with_channel(mut self, channel: Option<String>) -> Self {
         self.channel = channel;
+        self
+    }
+
+    /// CLI 沙箱覆盖档位（`--no-sandbox` ⇒ `Some("off")`）：压过 `YUSHAN_SANDBOX` 与 `config.json`。
+    pub fn with_sandbox_override(mut self, value: Option<String>) -> Self {
+        self.sandbox_override = value;
         self
     }
 
@@ -194,11 +203,12 @@ impl AgentFactory {
 
         // 子 agent 的工具表 = 基础 11 元（按角色允许集过滤；`None` 时逐字节同 `build_tools`）—— 永远无追加段。
         let sandbox_config = crate::config::Config::configured_sandbox();
-        let (base_tools, hint, exec) = toolset::build_tools_filtered_with_exec(
+        let (base_tools, hint, exec) = toolset::build_tools_filtered_with_exec_override(
             workspace,
             self.web.clone(),
             role.and_then(|def| def.tools.as_deref()),
             sandbox_config.as_deref(),
+            self.sandbox_override.as_deref(),
         );
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
         let child_prompt = prompt::build_system_prompt(workspace, &child_specs, &self.catalogue);

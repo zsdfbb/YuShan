@@ -194,6 +194,7 @@ ys-agent --version                打印版本后退出（不读凭证、不建�
 | flag | 说明 |
 |---|---|
 | `--debug` | 兼容旧脚本。结构化执行日志**默认已开启**；要关闭请设 `YUSHAN_DEBUG=0` |
+| `--no-sandbox` | 关闭命令沙箱，等价 `YUSHAN_SANDBOX=off`；CLI 优先级最高（压过 env 与 `config.json`） |
 | `--stats` | 把背压统计摘要写到 stderr（有背压时本来也会打；`--stats` 是无条件打） |
 | `--resume <id>` | 恢复指定会话，`<id>` 是会话文件名 stem 或 **文件路径**；`--resume=<id>` 已移除 |
 | `-h` | `--help` 别名 |

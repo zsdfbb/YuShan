@@ -17,6 +17,7 @@ const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
 
 公共 flag：
   --debug         兼容旧脚本；结构化执行日志默认开启，设置 YUSHAN_DEBUG=0 可关闭
+  --no-sandbox    关闭命令沙箱（等价 YUSHAN_SANDBOX=off，优先级最高）
   --resume [<id>] 恢复既有会话；空格形态 <id>，旧的 `--resume=<id>` 已移除
   --stats         把背压统计摘要写到 stderr（仅 `-p` / `--json` 的 flag 区）
   -h              `--help` 的别名

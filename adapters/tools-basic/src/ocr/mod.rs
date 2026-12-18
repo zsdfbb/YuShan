@@ -157,43 +157,21 @@ impl Tool for OcrTool {
         }
 
         // ② 逐候选 spawn，成功即停。失败原因逐个累积：只报最后一个会让「Vision 挂了 + tesseract 没装」退化。
-        let mut failures: Vec<String> = Vec::new();
-        let mut attempt = None;
-        for kind in candidates {
-            let Some(prog) = self.engine.prog(kind) else {
-                continue;
-            };
-            let argv = self.engine.argv(kind, &image, &args.lang);
-            let bounded = run_bounded(
-                &prog,
-                &argv,
-                &self.workspace,
-                crate::search::BYTE_CAP,
-                crate::search::DEADLINE,
-                ctx.boundary,
-                // `ocr` 尚未接 `Exec`（不在 U4 范围内）：固定走直通路径。
-                &crate::launch::Exec::unsandboxed(),
-            )
-            .await?;
-
-            match attempt_error(&bounded, kind, &prog) {
-                Some(reason) => failures.push(reason),
-                None => {
-                    attempt = Some((kind, bounded));
-                    break;
-                }
+        let (kind, bounded) = match self
+            .run_candidates(&candidates, &image, &args, ctx.boundary)
+            .await?
+        {
+            CandidateRun::Found(kind, bounded) => (kind, bounded),
+            CandidateRun::AllFailed(failures) => {
+                return Ok(ToolResult::text(
+                    format!(
+                        "ocr: every OCR backend failed on {}. {}",
+                        image.display(),
+                        failures.join(" | ")
+                    ),
+                    true,
+                ));
             }
-        }
-
-        let Some((kind, bounded)) = attempt else {
-            return Ok(ToolResult::text(
-                format!(
-                    "ocr: every OCR backend failed on {}. {}",
-                    image.display(),
-                    failures.join(" | ")
-                ),
-                true,
-            ));
         };
 
         // ③ 解析 + 过滤（纯函数）；空结果的成因靠 stdout 是否有输出 + `FilterStats` + stderr 区分。
@@ -232,40 +210,104 @@ impl Tool for OcrTool {
         let rendered = tsv::render_at(&header, &lines, granularity);
 
         // ⑤ 用量控制：`word_boxes` 恒落盘；静默失败时整份替换渲染结果，否则头行会被读成「引擎跑通了，只是没字」。
-        let content = if silent_failure {
-            silent_failure_message(&name, stderr.as_bytes(), lang_missing)
-        } else {
-            let mut notices = empty_result_notices(rendered_rows, &stats, lang_missing);
-            let content = if let Some(path) = spill_if_needed(
-                &rendered,
-                word_boxes,
-                &image,
-                &args.lang,
-                kind,
-                &mut notices,
-            ) {
-                let shown = head(&rendered, MAX_LINES, MAX_BYTES);
-                let mut content = if word_boxes {
-                    format!(
-                        "{} word boxes written to {}\n\n{}",
-                        rendered_rows,
-                        path.display(),
-                        shown.content
-                    )
-                } else {
-                    format!("written to {}\n\n{}", path.display(), shown.content)
-                };
-                record_truncation(&mut content, &shown, &mut notices, rendered.len());
-                content
-            } else {
-                rendered.clone()
-            };
-            let mut content = content;
-            ys_tool::append_notices(&mut content, &notices);
-            content
-        };
+        let content = finalize(
+            &rendered,
+            silent_failure,
+            word_boxes,
+            rendered_rows,
+            &stats,
+            lang_missing,
+            &name,
+            stderr.as_bytes(),
+            &image,
+            &args.lang,
+            kind,
+        );
         Ok(ToolResult::text(content, silent_failure))
     }
+}
+
+/// 候选链的结果：成功即停并带上后端与结果，否则交出全部失败原因。
+enum CandidateRun {
+    Found(Kind, Bounded),
+    AllFailed(Vec<String>),
+}
+
+impl OcrTool {
+    /// 逐候选 spawn 并收集失败原因；任一候选成功即停。
+    async fn run_candidates(
+        &self,
+        candidates: &[Kind],
+        image: &Path,
+        args: &Args,
+        boundary: Option<&dyn ys_protocol::BoundarySource>,
+    ) -> Result<CandidateRun, ToolError> {
+        let mut failures: Vec<String> = Vec::new();
+        for &kind in candidates {
+            let Some(prog) = self.engine.prog(kind) else {
+                continue;
+            };
+            let argv = self.engine.argv(kind, image, &args.lang);
+            let bounded = run_bounded(
+                &prog,
+                &argv,
+                &self.workspace,
+                crate::search::BYTE_CAP,
+                crate::search::DEADLINE,
+                boundary,
+                // `ocr` 尚未接 `Exec`（不在 U4 范围内）：固定走直通路径。
+                &crate::launch::Exec::unsandboxed(),
+            )
+            .await?;
+
+            match attempt_error(&bounded, kind, &prog) {
+                Some(reason) => failures.push(reason),
+                None => return Ok(CandidateRun::Found(kind, bounded)),
+            }
+        }
+        Ok(CandidateRun::AllFailed(failures))
+    }
+}
+
+/// 渲染结果 → 正文：静默失败整份替换，否则按需落盘 + 头截断 + notices。
+#[allow(clippy::too_many_arguments)]
+fn finalize(
+    rendered: &str,
+    silent_failure: bool,
+    word_boxes: bool,
+    rendered_rows: usize,
+    stats: &FilterStats,
+    lang_missing: bool,
+    name: &str,
+    stderr: &[u8],
+    image: &Path,
+    lang: &str,
+    kind: Kind,
+) -> String {
+    if silent_failure {
+        return silent_failure_message(name, stderr, lang_missing);
+    }
+    let mut notices = empty_result_notices(rendered_rows, stats, lang_missing);
+    let mut content = match spill_if_needed(rendered, word_boxes, image, lang, kind, &mut notices) {
+        Some(path) => {
+            let shown = head(rendered, MAX_LINES, MAX_BYTES);
+            let mut content = if word_boxes {
+                format!(
+                    "{} word boxes written to {}\n\n{}",
+                    rendered_rows,
+                    path.display(),
+                    shown.content
+                )
+            } else {
+                format!("written to {}\n\n{}", path.display(), shown.content)
+            };
+            record_truncation(&mut content, &shown, &mut notices, rendered.len());
+            content
+        }
+        None => rendered.to_string(),
+    };
+    ys_tool::append_notices(&mut content, &notices);
+    content
 }
 
 /// `degraded=` 的原因之一（design §1 头行）。

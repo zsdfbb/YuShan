@@ -325,16 +325,7 @@ fn event_loop<B: Backend<Error = std::io::Error> + Write + Send>(
         }
 
         // 2) 状态行提示过期 / Working 动画节拍：提示过期是屏幕上**唯一**的时间驱动文字，**不在 turn 中也必须跑**（`已复制` 几乎总在空闲时发生）。
-        let had_status_note = app.status_note.is_some();
-        app.expire_status_note();
-        if had_status_note && app.status_note.is_none() {
-            frames.mark();
-        }
-        if app.is_turning && last_tick.elapsed() >= TICK_INTERVAL {
-            app.tick_working();
-            last_tick = Instant::now();
-            frames.mark();
-        }
+        tick_status_and_animation(app, &mut last_tick, &mut frames);
 
         // 贴边拖选靠「每轮醒来推自动滚动」驱动：先 mark 再结算，保证本轮 `frame_due` 一定为真。
         let edge_dragging = app.selection.is_dragging() && app.selection.edge() != 0;
@@ -352,100 +343,18 @@ fn event_loop<B: Backend<Error = std::io::Error> + Write + Send>(
         // 4) 等输入，最多 poll 周期（拖选贴边时缩短周期 —— 自动滚动靠它驱动）；事件只置脏，下一轮开头立刻画。
         if crossterm::event::poll(poll_interval(edge_dragging))? {
             let event = crossterm::event::read()?;
-            // 两类高频事件各自合批：**滚轮**批内累加净位移（增量语义）；**拖拽**只留最后落点（绝对位置语义）。两者都必须把碰到的首个异类事件**推迟**到本轮尾部消费，否则松手 / 按键会被吞一拍。
-            let next_event = || {
-                if !crossterm::event::poll(Duration::ZERO).ok()? {
-                    return None;
-                }
-                crossterm::event::read().ok()
-            };
-            match event {
-                Event::Mouse(m)
-                    if matches!(
-                        m.kind,
-                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    ) =>
-                {
-                    let (batch, deferred) = coalesce_wheel(m, next_event);
-                    // 批内只施加**一次**净位移 ⇒ 一次 `layout.sync`；与逐事件累加等价。
-                    events::scroll_wheel_batch(
-                        app,
-                        size.width,
-                        size.height,
-                        events::fold_wheel(&batch),
-                    );
-                    if let Some(other) = deferred {
-                        handle_round(
-                            app,
-                            other,
-                            requests,
-                            boundaries,
-                            size.width,
-                            size.height,
-                            &mut write_clipboard,
-                            &mut read_system_clipboard,
-                        );
-                    }
-                }
-                Event::Mouse(m) if m.kind == MouseEventKind::Drag(MouseButton::Left) => {
-                    let (latest, deferred) = coalesce_drag(m, next_event);
-                    handle_round(
-                        app,
-                        Event::Mouse(latest),
-                        requests,
-                        boundaries,
-                        size.width,
-                        size.height,
-                        &mut write_clipboard,
-                        &mut read_system_clipboard,
-                    );
-                    if let Some(other) = deferred {
-                        handle_round(
-                            app,
-                            other,
-                            requests,
-                            boundaries,
-                            size.width,
-                            size.height,
-                            &mut write_clipboard,
-                            &mut read_system_clipboard,
-                        );
-                    }
-                }
-                other => handle_round(
-                    app,
-                    other,
-                    requests,
-                    boundaries,
-                    size.width,
-                    size.height,
-                    &mut write_clipboard,
-                    &mut read_system_clipboard,
-                ),
-            }
-            // 任何 crossterm 事件（含被推迟消费的异类事件）都可能改状态 ⇒ 必须重画。
-            frames.mark();
-            // `Ctrl+Z`：**先画完当前帧再挂起**，否则回前台重画的还是挂起前的旧画面。
-            if std::mem::take(&mut app.pending_suspend) {
-                if frames.frame_due(now_secs()) {
-                    app.compute_max_scroll(size.width, size.height);
-                    terminal.draw(|frame| draw::ui(frame, app))?;
-                }
-                suspend_and_resume(terminal)?;
-                frames.mark();
-            }
-            // `/login`、`/model` 无参、`/resume` 要开模态浮层 —— 画屏需要 Terminal，而 `events.rs` 没有，于是它只留意图。
-            if let Some(kind) = app.pending_prompt.take() {
-                run_prompt(
-                    kind,
-                    terminal,
-                    app,
-                    &mut outbound,
-                    &mut outbound_open,
-                    requests,
-                );
-                frames.mark();
-            }
+            handle_input_event(
+                event,
+                terminal,
+                app,
+                &mut outbound,
+                &mut outbound_open,
+                requests,
+                boundaries,
+                size.width,
+                size.height,
+                &mut frames,
+            )?;
         }
 
         // 5) 退出判据
@@ -456,6 +365,119 @@ fn event_loop<B: Backend<Error = std::io::Error> + Write + Send>(
         if !outbound_open && !app.is_turning {
             break;
         }
+    }
+    Ok(())
+}
+
+/// 状态行提示过期与 Working 动画节拍（两者都是时间驱动的，回合外也要跑）。
+fn tick_status_and_animation(app: &mut App, last_tick: &mut Instant, frames: &mut FrameSchedule) {
+    let had_status_note = app.status_note.is_some();
+    app.expire_status_note();
+    if had_status_note && app.status_note.is_none() {
+        frames.mark();
+    }
+    if app.is_turning && last_tick.elapsed() >= TICK_INTERVAL {
+        app.tick_working();
+        *last_tick = Instant::now();
+        frames.mark();
+    }
+}
+
+/// 消费一个 crossterm 事件（含滚轮 / 拖拽合批与推迟事件）并收口挂起与浮层意图。
+#[allow(clippy::too_many_arguments)]
+fn handle_input_event<B: Backend<Error = std::io::Error> + Write + Send>(
+    event: Event,
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    outbound: &mut Receiver<Outbound<CodingView>>,
+    outbound_open: &mut bool,
+    requests: &Sender<Request>,
+    boundaries: &Sender<Boundary>,
+    width: u16,
+    height: u16,
+    frames: &mut FrameSchedule,
+) -> Result<(), TuiError> {
+    // 两类高频事件各自合批：**滚轮**批内累加净位移（增量语义）；**拖拽**只留最后落点（绝对位置语义）。两者都必须把碰到的首个异类事件**推迟**到本轮尾部消费，否则松手 / 按键会被吞一拍。
+    let next_event = || {
+        if !crossterm::event::poll(Duration::ZERO).ok()? {
+            return None;
+        }
+        crossterm::event::read().ok()
+    };
+    match event {
+        Event::Mouse(m)
+            if matches!(
+                m.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) =>
+        {
+            let (batch, deferred) = coalesce_wheel(m, next_event);
+            // 批内只施加**一次**净位移 ⇒ 一次 `layout.sync`；与逐事件累加等价。
+            events::scroll_wheel_batch(app, width, height, events::fold_wheel(&batch));
+            if let Some(other) = deferred {
+                handle_round(
+                    app,
+                    other,
+                    requests,
+                    boundaries,
+                    width,
+                    height,
+                    &mut write_clipboard,
+                    &mut read_system_clipboard,
+                );
+            }
+        }
+        Event::Mouse(m) if m.kind == MouseEventKind::Drag(MouseButton::Left) => {
+            let (latest, deferred) = coalesce_drag(m, next_event);
+            handle_round(
+                app,
+                Event::Mouse(latest),
+                requests,
+                boundaries,
+                width,
+                height,
+                &mut write_clipboard,
+                &mut read_system_clipboard,
+            );
+            if let Some(other) = deferred {
+                handle_round(
+                    app,
+                    other,
+                    requests,
+                    boundaries,
+                    width,
+                    height,
+                    &mut write_clipboard,
+                    &mut read_system_clipboard,
+                );
+            }
+        }
+        other => handle_round(
+            app,
+            other,
+            requests,
+            boundaries,
+            width,
+            height,
+            &mut write_clipboard,
+            &mut read_system_clipboard,
+        ),
+    }
+    // 任何 crossterm 事件（含被推迟消费的异类事件）都可能改状态 ⇒ 必须重画。
+    frames.mark();
+    // `Ctrl+Z`：**先画完当前帧再挂起**，否则回前台重画的还是挂起前的旧画面。
+    if std::mem::take(&mut app.pending_suspend) {
+        if frames.frame_due(now_secs()) {
+            app.compute_max_scroll(width, height);
+            terminal.draw(|frame| draw::ui(frame, app))?;
+        }
+        suspend_and_resume(terminal)?;
+        frames.mark();
+    }
+    // `/login`、`/model` 无参、`/resume` 要开模态浮层 —— 画屏需要 Terminal，而 `events.rs` 没有，于是它只留意图。
+    if let Some(kind) = app.pending_prompt.take() {
+        run_prompt(kind, terminal, app, outbound, outbound_open, requests);
+        frames.mark();
     }
     Ok(())
 }

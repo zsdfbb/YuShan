@@ -230,35 +230,104 @@ impl LoopState {
     }
 }
 
+/// `run` 的可变状态：抽成结构体只为了把请求分支交给辅助函数（借用拆分），语义不变。
+struct AppState {
+    turns: u32,
+    run_rounds: u32,
+    debug_session_id: String,
+    debug_run: u64,
+    thinking_visible: bool,
+    theme: ThemeKind,
+    loop_state: Option<LoopState>,
+    /// 描述「历史里那份注入对应哪个版本」，跨回合才有意义。
+    last_injected_rev: Option<u64>,
+    goal: Option<crate::goal_state::GoalState>,
+    session_started: Instant,
+    stats: TurnStats,
+    /// 每次发出 `Outbound::View` 时都要同步写。
+    last_view: Option<CodingView>,
+    /// 上次推给 UI 的侧栏投影，必须与 `last_view` 同进。
+    last_panel: Option<PanelView>,
+    /// 上次推送的时刻（节流判据）。
+    last_push: Instant,
+    debug: Option<DebugSink>,
+    agent: Agent,
+    wiring: Wiring,
+    config: Config,
+    state_store: StateStore,
+    subagent: Option<crate::subagent::SubagentSetup>,
+    exec: ys_tools_basic::Exec,
+    todo_store: Arc<ys_tools_todo::TodoStore>,
+    memory_store: Option<Arc<ys_tools_memory::MemoryStore>>,
+    factory: crate::assembly::AgentFactory,
+    default_workspace: PathBuf,
+    session_path: SessionPathHandle,
+    worktree: WorktreeHandle,
+    model_trace: Option<crate::debug_log::ModelTraceRouter>,
+    debug_tools: Vec<(String, usize)>,
+    backgrounds: Option<crate::backgrounds::BackgroundContext>,
+    out_tx: mpsc::Sender<Outbound<CodingView>>,
+    request_rx: mpsc::Receiver<Request>,
+    boundary_rx: mpsc::Receiver<Boundary>,
+    sink_rx: mpsc::Receiver<Envelope>,
+    models_rx: Option<mpsc::Receiver<crate::provider::ModelCache>>,
+}
+
+/// `run` 的启动参数（`run` 自己只管变量初始化，剩下的交给 [`AppState`] 与各分支辅助函数）。
+struct RunInit {
+    agent: Agent,
+    wiring: Wiring,
+    config: Config,
+    state_store: StateStore,
+    stats: TurnStats,
+    session_started: Instant,
+    view0: CodingView,
+    request_rx: mpsc::Receiver<Request>,
+    boundary_rx: mpsc::Receiver<Boundary>,
+    out_tx: mpsc::Sender<Outbound<CodingView>>,
+    sink_rx: mpsc::Receiver<Envelope>,
+    models_rx: Option<mpsc::Receiver<crate::provider::ModelCache>>,
+    subagent: Option<crate::subagent::SubagentSetup>,
+    factory: crate::assembly::AgentFactory,
+    exec: ys_tools_basic::Exec,
+    default_workspace: PathBuf,
+    session_path: SessionPathHandle,
+    worktree: WorktreeHandle,
+    debug: Option<DebugSink>,
+    model_trace: Option<crate::debug_log::ModelTraceRouter>,
+    debug_tools: Vec<(String, usize)>,
+    backgrounds: Option<crate::backgrounds::BackgroundContext>,
+}
+
 /// 跑到 UI 侧把所有发送端 drop 掉（= 正常收摊）为止；`request_rx` / `boundary_rx` 是 UI → app，`out_tx` 是 app → UI，`sink_rx` 由 `ChannelSink` 进来再转成 `Outbound::Event`。
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    mut agent: Agent,
-    mut wiring: Wiring,
-    mut config: Config,
+    agent: Agent,
+    wiring: Wiring,
+    config: Config,
     state_store: StateStore,
-    mut stats: TurnStats,
-    mut session_started: Instant,
+    stats: TurnStats,
+    session_started: Instant,
     // 启动期视图（`main` 起屏时交给 TUI 的那一份）即侧栏推送的起始基线：有了它，进程启动后的第一个回合内就能推侧栏。
     view0: CodingView,
-    mut request_rx: mpsc::Receiver<Request>,
-    mut boundary_rx: mpsc::Receiver<Boundary>,
+    request_rx: mpsc::Receiver<Request>,
+    boundary_rx: mpsc::Receiver<Boundary>,
     out_tx: mpsc::Sender<Outbound<CodingView>>,
-    mut sink_rx: mpsc::Receiver<Envelope>,
+    sink_rx: mpsc::Receiver<Envelope>,
     // 后台模型目录信道：起屏后并发拉 `/v1/models`，结果**一次性**投回；`None` = 无已登录 provider，无需拉取。
-    mut models_rx: Option<mpsc::Receiver<crate::provider::ModelCache>>,
-    mut subagent: Option<crate::subagent::SubagentSetup>,
+    models_rx: Option<mpsc::Receiver<crate::provider::ModelCache>>,
+    subagent: Option<crate::subagent::SubagentSetup>,
     // 装配工厂：会话内 `/resume` 换工作区时按新工作区**重建** agent（工具表 + `working_dir` + system prompt 一起换）。
     factory: crate::assembly::AgentFactory,
     // 装配期探测**一次**的执行器：`! command` 复用它，不每命令重建沙箱（M8）。
-    mut exec: ys_tools_basic::Exec,
+    exec: ys_tools_basic::Exec,
     // 共享工作区（进程启动目录）：`/resume` 到**无工作区记录**的会话时切回它。
     default_workspace: PathBuf,
     session_path: SessionPathHandle,
     // 本会话当前绑定的工作树（`None` = 共享工作区），**运行期可变**（`/resume` 刷新）。
     worktree: WorktreeHandle,
     // 结构化执行日志（`--debug`）。`None` = 关闭（零文件、零线程）。
-    mut debug: Option<DebugSink>,
+    debug: Option<DebugSink>,
     // 适配器尝试读数 → 当前 debug 文件；`/new` / `/resume` 后重新绑定。
     model_trace: Option<crate::debug_log::ModelTraceRouter>,
     // `run_start` 的工具元数据（启动装配期量好；工具表不随 `/new` / `/resume` 变）。
@@ -266,531 +335,1015 @@ pub async fn run(
     // 后台命令上下文（`None` = 无后台能力）：会话 id 由 `wiring` 的槽同步。
     backgrounds: Option<crate::backgrounds::BackgroundContext>,
 ) -> Result<(), AppLoopError> {
-    // 回合号从 1 起（`Envelope.turn` 靠 `begin_turn` 携带）。
-    let mut turns: u32 = 0;
-    // 本 run 累计模型轮数（`run_end.rounds`；失败回合取事件流累计）。
-    let mut run_rounds: u32 = 0;
-    // debug 记录的会话 id（`/new` / `/resume` 后刷新）与 run 序号（启动期 `main` 已写 run=0 的 `run_start`）。
-    let mut debug_session_id = ys_wiring::session_id_for(wiring.session_path());
-    let mut debug_run: u64 = 0;
+    let init = RunInit {
+        agent,
+        wiring,
+        config,
+        state_store,
+        stats,
+        session_started,
+        view0,
+        request_rx,
+        boundary_rx,
+        out_tx,
+        sink_rx,
+        models_rx,
+        subagent,
+        factory,
+        exec,
+        default_workspace,
+        session_path,
+        worktree,
+        debug,
+        model_trace,
+        debug_tools,
+        backgrounds,
+    };
+    let mut st = AppState::new(init);
+    loop {
+        let wake = next_wake(&mut st).await;
+        match handle_wake(&mut st, wake).await? {
+            AfterWake::Continue => {}
+            AfterWake::Proceed => finish_request(&mut st).await?,
+            AfterWake::Exit => return Ok(()),
+        }
+    }
+}
 
-    // **共享 sweeper**：全局 1 个 tokio 任务（100ms tick 调 `sweep()`）；不带后台能力时**不启**。
-    if let Some(context) = &backgrounds {
-        ensure_background_sweeper(context.tasks().clone());
+impl AppState {
+    /// 从 `run` 的启动参数建出运行期状态。
+    fn new(init: RunInit) -> Self {
+        let RunInit {
+            agent,
+            wiring,
+            config,
+            state_store,
+            stats,
+            session_started,
+            view0,
+            request_rx,
+            boundary_rx,
+            out_tx,
+            sink_rx,
+            models_rx,
+            subagent,
+            factory,
+            exec,
+            default_workspace,
+            session_path,
+            worktree,
+            debug,
+            model_trace,
+            debug_tools,
+            backgrounds,
+        } = init;
+        // 回合号从 1 起（`Envelope.turn` 靠 `begin_turn` 携带）。
+        let turns: u32 = 0;
+        // 本 run 累计模型轮数（`run_end.rounds`；失败回合取事件流累计）。
+        let run_rounds: u32 = 0;
+        // debug 记录的会话 id（`/new` / `/resume` 后刷新）与 run 序号（启动期 `main` 已写 run=0 的 `run_start`）。
+        let debug_session_id = ys_wiring::session_id_for(wiring.session_path());
+        let debug_run: u64 = 0;
+        // **共享 sweeper**：全局 1 个 tokio 任务（100ms tick 调 `sweep()`）；不带后台能力时**不启**。
+        if let Some(context) = &backgrounds {
+            ensure_background_sweeper(context.tasks().clone());
+        }
+        // `/thinking` 的进程级持久化镜像：运行期真值在 UI 的 `App.thinking_visible`；**`/new` 不重置它**（展示偏好随进程）。
+        let thinking_visible = wiring.meta().map(|m| m.thinking_visible).unwrap_or(false);
+        // 主题的进程级镜像：`build_view` 从它取值而不读盘（那是每请求一次的 IO）；**不进 session meta** —— 全局偏好，`/new` / `/resume` 都不改它。
+        let theme: ThemeKind = state_store
+            .load()
+            .theme
+            .as_deref()
+            .and_then(|s| ThemeKind::from_str(s).ok())
+            .unwrap_or_default();
+        // `None` = 没有循环在跑；**不落盘、不随 `--resume` 续跑** —— 否则用户以为只是接着读历史，回来却持续烧钱。
+        let loop_state: Option<LoopState> = None;
+        // **必须活过 `Request::Prompt` 臂**：臂每进一次都是新局部作用域，而这个量描述的是「历史里那份注入对应哪个版本」，跨回合才有意义。
+        let last_injected_rev: Option<u64> = None;
+        // **必须活过 `Request::Prompt` 臂**（追问循环在臂内）；`/new` / `/resume` 不重置它，作废走 `/goal clear`。
+        let goal: Option<crate::goal_state::GoalState> = None;
+        // 与 `todo` 工具持的是**同一个 `Arc`**；`/new` / `/resume` 改的是它内部的指向（`retarget`），这里不需要重新取。
+        let todo_store = factory.todo();
+        // 与 `remember` 工具持的是**同一个 `Arc`**；开关关时是 `None` ⇒ 回合边界不注入。
+        let memory_store = factory.memory();
+        // 侧栏复用基线：**每次发出 `Outbound::View` 时都要同步写**，否则回合中复用的是陈旧视图；以 `Some(view0)` 起步 ⇒ 启动后 / `/resume` 后的首个回合内也能推。
+        let last_view: Option<CodingView> = Some(view0);
+        // 上次推给 UI 的侧栏投影（`PanelView: PartialEq` 做变更检测，无变化零流量）；**必须与 `last_view` 同进**，否则首个回合里每条事件都会与 `None` 比不等。
+        let last_panel: Option<PanelView> = last_view.as_ref().map(|v| v.panel.clone());
+        // 上次推送的时刻（节流判据）：首次立即允许推送（否则开局 300ms 内的变化会被无谓吞掉）。
+        let last_push = Instant::now() - PANEL_THROTTLE;
+        Self {
+            turns,
+            run_rounds,
+            debug_session_id,
+            debug_run,
+            thinking_visible,
+            theme,
+            loop_state,
+            last_injected_rev,
+            goal,
+            session_started,
+            stats,
+            last_view,
+            last_panel,
+            last_push,
+            debug,
+            agent,
+            wiring,
+            config,
+            state_store,
+            subagent,
+            exec,
+            todo_store,
+            memory_store,
+            factory,
+            default_workspace,
+            session_path,
+            worktree,
+            model_trace,
+            debug_tools,
+            backgrounds,
+            out_tx,
+            request_rx,
+            boundary_rx,
+            sink_rx,
+            models_rx,
+        }
+    }
+}
+/// 等一条 UI 请求，后台模型目录 / 后台结果 / 定时器同时参与赛跑；源为 `None` 的分支被 tokio **禁用**。
+async fn next_wake(st: &mut AppState) -> Wake {
+    // 这两条分支只在挂了对应能力时存在：源为 `None` 时 `Some(..) = …` 模式不匹配，tokio **禁用**该分支，不会忙转。
+    let pending = st.subagent.as_ref().map(|s| s.pending_results().notified());
+    let background = st
+        .backgrounds
+        .as_ref()
+        .map(|context| context.tasks().notified());
+    // 定时唤醒：`None`（没设循环）时该分支被 tokio **禁用**，不忙转。
+    let timer = st
+        .loop_state
+        .as_ref()
+        .map(|state| tokio::time::sleep_until(state.next_at.into()));
+    tokio::select! {
+        req = st.request_rx.recv() => Wake::Request(req),
+        Some(cache) = optional_wake(st.models_rx.as_mut().map(|rx| rx.recv())) => {
+            Wake::Models(cache)
+        }
+        Some(()) = optional_wake(pending) => Wake::SubagentReturned,
+        Some(()) = optional_wake(background) => Wake::BackgroundReturned,
+        Some(()) = optional_wake(timer) => Wake::TimerFired,
+    }
+}
+
+/// 唤醒后的去向：`Exit` = UI 已收摊（正常退出），`Proceed` = 处理了一个请求（还需收尾）。
+enum AfterWake {
+    Continue,
+    Proceed,
+    Exit,
+}
+
+/// 分派一次唤醒：自动回合类分支自带视图刷新，处理完一律 `Continue`。
+async fn handle_wake(st: &mut AppState, wake: Wake) -> Result<AfterWake, AppLoopError> {
+    match wake {
+        Wake::Request(Some(req)) => {
+            let effects = handle_request(st, req).await?;
+            emit_request_effects(st, effects).await?;
+            Ok(AfterWake::Proceed)
+        }
+        Wake::Request(None) => {
+            // UI 侧 drop 了发送端 → 正常退出前排空 debug 队列并写 `run_end`。
+            flush_debug(&mut st.debug, &st.stats, st.run_rounds, 0);
+            Ok(AfterWake::Exit)
+        }
+        Wake::SubagentReturned => handle_subagent_returned(st).await,
+        Wake::BackgroundReturned => handle_background_returned(st).await,
+        Wake::TimerFired => handle_timer_fired(st).await,
+        Wake::Models(cache) => handle_models_returned(st, cache).await,
+    }
+}
+
+/// 子 agent 结果自动起一个回合。
+async fn handle_subagent_returned(st: &mut AppState) -> Result<AfterWake, AppLoopError> {
+    // 复核必须留：唤醒只说「可能有」；`has_pending` **只读不取** —— 真正取走结果的是本回合开头的补投，双取会重复送达。
+    let has_pending = st
+        .subagent
+        .as_ref()
+        .is_some_and(|s| s.has_pending_results());
+    if !has_pending {
+        return Ok(AfterWake::Continue);
+    }
+    // 占位输入**不是**用户说的话 ⇒ `Role::Harness`；真正的内容是随后经 `Boundary::Deferred` 注入的那几条结果。
+    let message = subagent_placeholder();
+    // 自动回合之后不再追问（追问只在用户发言后发生）；返回值有意丢弃。
+    let _ = st.run_chain(message, None).await?;
+    // 本臂 `continue`，走不到循环尾部那次刷新，故回合收场后在此刷一次视图。
+    let loop_view = st.loop_state.as_ref().map(|s| s.view(false));
+    st.push_view(loop_view).await?;
+    Ok(AfterWake::Continue)
+}
+
+/// 后台命令结果自动起一个回合。
+async fn handle_background_returned(st: &mut AppState) -> Result<AfterWake, AppLoopError> {
+    // 会话 id 在**唤醒时**从共享槽读（`/new` / `/resume` 会换槽）⇒ 只看本会话的完成项；复核必须留：唤醒只说「可能有」，清扫是进程级的。
+    let has_pending = st.backgrounds.as_ref().is_some_and(|context| {
+        should_start_background_turn(context.tasks(), &context.session_id())
+    });
+    if !has_pending {
+        return Ok(AfterWake::Continue);
+    }
+    // 占位输入**不是**用户说的话 ⇒ `Role::Harness`；真正的内容是随后经 `Boundary::Deferred` 注入的那几条结果。
+    let message = background_placeholder();
+    // 返回值（`TurnOutcome`）**有意丢弃**，理由同 `Wake::SubagentReturned`。
+    let _ = st.run_chain(message, None).await?;
+    // 本臂 `continue`，走不到循环尾部那次刷新 —— 否则状态行会停在自动回合**之前**的读数上。
+    let loop_view = st.loop_state.as_ref().map(|s| s.view(false));
+    st.push_view(loop_view).await?;
+    Ok(AfterWake::Continue)
+}
+
+/// 定时器到点：先推远下次唤醒，再起一个回合。
+async fn handle_timer_fired(st: &mut AppState) -> Result<AfterWake, AppLoopError> {
+    // **先推远下次唤醒**：不推远就会立刻再次就绪 ⇒ 忙转。
+    let prompt = match st.loop_state.as_mut() {
+        Some(state) => {
+            state.advance();
+            state.prompt.clone()
+        }
+        // 定时器已在其它分支被清掉（`/loop off` 与本分支的竞争）⇒ 什么都不做。
+        None => return Ok(AfterWake::Continue),
+    };
+    // 标记「正在跑」：状态行要能看到 `正在跑` 而不是一个过期的「几分钟后」。
+    let turning_view = st.loop_state.as_ref().map(|s| s.view(true));
+    st.push_view(turning_view).await?;
+    let _ = st.run_chain(loop_placeholder(&prompt), None).await;
+    // 回合收场后刷新：本臂 `continue`，走不到循环尾部那次刷新。
+    let idle_view = st.loop_state.as_ref().map(|s| s.view(false));
+    st.push_view(idle_view).await?;
+    Ok(AfterWake::Continue)
+}
+
+/// 后台模型目录到达（一次性）：进缓存并刷视图。
+async fn handle_models_returned(
+    st: &mut AppState,
+    cache: Option<crate::provider::ModelCache>,
+) -> Result<AfterWake, AppLoopError> {
+    st.models_rx = None; // 目录只投一次；此后不再参与 `select!`
+    if let Some(cache) = cache {
+        st.config.registry.apply_model_cache(cache);
+        let loop_view = st.loop_state.as_ref().map(|s| s.view(false));
+        st.push_view(loop_view).await?;
+    }
+    Ok(AfterWake::Continue)
+}
+
+/// 一个请求处理完要发出的东西：`lines` 拼成一条 `Output`；`session_event` 排在 `Output` 之前（I2）。
+#[derive(Default)]
+struct RequestEffects {
+    lines: Vec<String>,
+    session_event: Option<Outbound<CodingView>>,
+}
+
+impl RequestEffects {
+    fn lines(lines: Vec<String>) -> Self {
+        Self {
+            lines,
+            session_event: None,
+        }
+    }
+}
+
+/// 分派一个 UI 请求；每个臂只负责改状态与产出要发的行。
+async fn handle_request(st: &mut AppState, req: Request) -> Result<RequestEffects, AppLoopError> {
+    match req {
+        Request::Prompt(message) => st.handle_prompt(message).await,
+        // `! command`：**不经过模型**、不起回合，直接在本机 shell 跑；输出既进 transcript（用户看）也进会话（下一回合模型看）。
+        Request::RunShell { command } => st.handle_run_shell(command).await,
+        // 设在 `Request::Prompt` **之后**只为读起来顺着「发话 → 配置」：`SetGoal` 只改 app 侧的目标状态，不产生任何 `Message`，也不起回合。
+        Request::SetGoal { text } => Ok(st.handle_set_goal(text)),
+        Request::Loop {
+            interval_secs,
+            prompt,
+            run_now,
+        } => Ok(st.handle_loop(interval_secs, prompt, run_now)),
+        Request::LoopOff => Ok(st.handle_loop_off()),
+        Request::SetThinking { visible } => {
+            // 单向更新进程级镜像；UI 侧已本地即时生效。无输出。
+            st.thinking_visible = visible;
+            Ok(RequestEffects::default())
+        }
+        Request::SetTheme { theme } => Ok(st.handle_set_theme(theme)),
+        Request::SetAgent { name } => Ok(st.handle_set_agent(name)),
+        Request::SetEffort { effort } => Ok(st.handle_set_effort(effort)),
+        Request::SetContextWindow { tokens } => Ok(st.handle_set_context_window(tokens)),
+        Request::SetModel { model, provider } => Ok(st.handle_set_model(model, provider)),
+        Request::Login {
+            provider,
+            api_key,
+            api_base,
+        } => Ok(st.handle_login(provider, api_key, api_base).await),
+        Request::Logout => Ok(st.handle_logout()),
+        Request::NewSession => Ok(st.handle_new_session().await),
+        Request::ClearSession => Ok(st.handle_clear_session().await),
+        Request::Compact => st.handle_compact().await,
+        Request::Export { path } => Ok(st.handle_export(path)),
+        Request::ListSessions => Ok(st.handle_list_sessions()),
+        Request::ResumeSession { target } => Ok(st.handle_resume_session(target).await),
+    }
+}
+
+/// 请求收尾：发掉 `session_event` → `Output` → 整份视图快照（顺序是 I2 契约）。
+async fn finish_request(st: &mut AppState) -> Result<(), AppLoopError> {
+    // 每个请求处理完刷新快照（状态行不滞后），且**必须走 `build_view_with_loop`** —— 裸 `build_view` 会把 `loop_state` 填回 `None`，`/loop` 刚设好就被自己下一帧抹掉。
+    let loop_view = st.loop_state.as_ref().map(|s| s.view(false));
+    st.push_view(loop_view).await
+}
+
+/// 发掉一个请求的会话事件与命令行（`session_event` 抢在 `Output` 之前：I2）。
+async fn emit_request_effects(
+    st: &mut AppState,
+    effects: RequestEffects,
+) -> Result<(), AppLoopError> {
+    // 会话出站必须抢在 `Output` 之前（I2）—— `SessionResumed` 的清屏会吃掉其后紧跟的提示。
+    if let Some(msg) = effects.session_event {
+        send_or_flush(&st.out_tx, msg, &mut st.debug, &st.stats, st.run_rounds).await?;
+    }
+    // 命令输出走 transcript（设计 §5：命令期间的诊断 → `Outbound::Output`）。
+    if !effects.lines.is_empty() {
+        send_or_flush(
+            &st.out_tx,
+            Outbound::Output(effects.lines.join("\n")),
+            &mut st.debug,
+            &st.stats,
+            st.run_rounds,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+impl AppState {
+    /// 一次 [`run_turn_chain`] 调用：所有调用点共用同一份参数接线。
+    async fn run_chain(
+        &mut self,
+        message: Message,
+        raw_user_text: Option<String>,
+    ) -> Result<TurnOutcome, AppLoopError> {
+        run_turn_chain(
+            &mut self.agent,
+            &mut self.wiring,
+            &self.config,
+            &mut self.turns,
+            &mut self.stats,
+            self.thinking_visible,
+            &mut self.run_rounds,
+            &self.out_tx,
+            &mut self.sink_rx,
+            &mut self.boundary_rx,
+            self.subagent.as_ref(),
+            self.debug.as_mut(),
+            &self.debug_session_id,
+            &self.worktree,
+            message,
+            raw_user_text,
+            &self.todo_store,
+            &mut self.last_view,
+            &mut self.last_panel,
+            &mut self.last_push,
+            self.backgrounds.as_ref(),
+        )
+        .await
     }
 
-    // `/thinking` 的进程级持久化镜像：运行期真值在 UI 的 `App.thinking_visible`；**`/new` 不重置它**（展示偏好随进程）。
-    let mut thinking_visible = wiring.meta().map(|m| m.thinking_visible).unwrap_or(false);
+    /// 重算整份视图并推给 UI；`last_view` / `last_panel` 必须同进。
+    async fn push_view(
+        &mut self,
+        loop_view: Option<ys_tui_coding::LoopView>,
+    ) -> Result<(), AppLoopError> {
+        let view = build_view_with_loop(
+            &self.config,
+            &self.agent,
+            &self.wiring,
+            &self.config.registry,
+            &self.state_store,
+            &self.stats,
+            self.session_started,
+            self.theme,
+            loop_view,
+            None,
+            panel_view(&self.todo_store, self.subagent.as_ref()),
+            agent_view(&self.config, &self.factory.roles()),
+        );
+        self.last_view = Some(view.clone());
+        self.last_panel = Some(view.panel.clone());
+        send_or_flush(
+            &self.out_tx,
+            Outbound::View(view),
+            &mut self.debug,
+            &self.stats,
+            self.run_rounds,
+        )
+        .await
+    }
+}
 
-    // 主题的进程级镜像：`build_view` 从它取值而不读盘（那是每请求一次的 IO）；**不进 session meta** —— 全局偏好，`/new` / `/resume` 都不改它。
-    let mut theme: ThemeKind = state_store
-        .load()
-        .theme
-        .as_deref()
-        .and_then(|s| ThemeKind::from_str(s).ok())
-        .unwrap_or_default();
+impl AppState {
+    /// `Request::Prompt`：skill 展开 → 回合边界注入 → 主回合 → 追问链（含收卷回合）。
+    async fn handle_prompt(&mut self, message: Message) -> Result<RequestEffects, AppLoopError> {
+        let mut lines: Vec<String> = Vec::new();
+        // **标题素材取 skill 展开之前的用户原文**（C3）—— 展开后的正文是 `<skill …>` 信封，不能当标题。
+        let raw_user_text = ys_wiring::sessions::user_text(&message);
+        // **`/skill-name` 展开**（唯一的 skill 接线点）：复用 `Request::Prompt` 而**不加协议变体**；必须在 `run_turn_once` 之前（展开后的正文才是本回合真正的输入），且**只作用于用户原文**。
+        let message = expand_skill_invocation(message, &self.config.skills, self.config.log_path());
+        self.inject_turn_boundary().await?;
+        // 回合**前**记 HEAD，取点用 `config.cwd`（回合真正的工作目录）而非 `worktree.get()`：后者在共享工作区下是 `None`（绝大多数启动形态）⇒ 用它会让本功能静默永不生效；开关关时**不 spawn 两次 git**。
+        let enabled = self.config.follow_up_on_commit();
+        let workspace = enabled.then(|| self.config.cwd.clone());
+        let head_before = crate::post_turn::git_head(workspace.as_deref());
+        let outcome = self.run_chain(message, raw_user_text).await?;
+        let mut final_plan_lines = drive_follow_ups(
+            self,
+            outcome,
+            enabled,
+            workspace.as_deref(),
+            head_before,
+            &mut lines,
+        )
+        .await?;
+        // 达成时的清单快照必须**在追问循环之后**落到 transcript —— 那时清单已被 `apply` 的硬规则清空，只能在 `advance` 判定时当场取。
+        lines.append(&mut final_plan_lines);
+        Ok(RequestEffects::lines(lines))
+    }
 
-    // `None` = 没有循环在跑；**不落盘、不随 `--resume` 续跑** —— 否则用户以为只是接着读历史，回来却持续烧钱。
-    let mut loop_state: Option<LoopState> = None;
+    /// 回合边界的清单 / 目标块 / 记忆索引注入：`Role::Harness` + 直接 append（不发事件）。
+    async fn inject_turn_boundary(&mut self) -> Result<(), AppLoopError> {
+        // **回合边界 · 清单注入**：在回合之前把当前清单推进上下文，使本回合每一轮都看得见；`Role::Harness` + 直接 append 不发事件（UI 不显示）；判据是纯函数（见 [`crate::todo_inject`]）：状态变了 **或** 历史里找不到标记 ⇒ 注入（压缩后自愈）。
+        if crate::todo_inject::should_inject(
+            &self.todo_store,
+            self.last_injected_rev,
+            self.wiring.session_messages(),
+        ) {
+            let text = crate::todo_inject::injection_text(&self.todo_store);
+            self.wiring
+                .append_message(Message {
+                    role: Role::Harness,
+                    content: vec![ContentBlock::Text { text }],
+                })
+                .await?;
+            self.last_injected_rev = Some(self.todo_store.revision());
+        }
+        // **回合边界 · 目标块注入**：与清单注入同规（`Role::Harness`、直接 append 不发事件、靠标记自愈）；目标块**字节恒定**（`marker_text()` 不含回合序号）⇒ 只要历史里找不到标记就补一份。
+        if let Some(g) = &self.goal {
+            let goal_text = g.marker_text();
+            let already = self.wiring.session_messages().iter().any(|m| {
+                m.content.iter().any(|b| match b {
+                    ContentBlock::Text { text } => text.contains("<goal_brief"),
+                    ContentBlock::ToolResult { content, .. } => content.contains("<goal_brief"),
+                    _ => false,
+                })
+            });
+            if !already {
+                self.wiring
+                    .append_message(Message {
+                        role: Role::Harness,
+                        content: vec![ContentBlock::Text { text: goal_text }],
+                    })
+                    .await?;
+            }
+        }
+        // **回合边界 · 记忆索引注入**：与清单 / 目标块同规；判据是纯函数（见 [`crate::memory_inject`]）：索引非空 且 历史里没有当前哈希的标记 ⇒ 注入。
+        if let Some(store) = &self.memory_store {
+            let block = store.index_block();
+            if crate::memory_inject::should_inject(
+                store.index_hash(),
+                &block,
+                self.wiring.session_messages(),
+            ) {
+                self.wiring
+                    .append_message(Message {
+                        role: Role::Harness,
+                        content: vec![ContentBlock::Text { text: block }],
+                    })
+                    .await?;
+            }
+        }
+        Ok(())
+    }
 
-    // **必须活过 `Request::Prompt` 臂**：臂每进一次都是新局部作用域，而这个量描述的是「历史里那份注入对应哪个版本」，跨回合才有意义。
-    let mut last_injected_rev: Option<u64> = None;
+    /// `! command`：**不经过模型**、不起回合，直接在本机 shell 跑；输出既进 transcript（用户看）也进会话（下一回合模型看）。
+    async fn handle_run_shell(&mut self, command: String) -> Result<RequestEffects, AppLoopError> {
+        let Self {
+            config,
+            wiring,
+            exec,
+            out_tx,
+            boundary_rx,
+            debug,
+            stats,
+            run_rounds,
+            ..
+        } = self;
+        let mut lines: Vec<String> = Vec::new();
+        // 先告诉 UI「本条请求开始执行」：它在回合中排队时在飞位已被本回合自己的出站消息清掉 ⇒ 不重亮它，Esc 就取消不了下面这段可能跑满 300s 的命令。
+        send_or_flush(out_tx, Outbound::RequestStarted, debug, stats, *run_rounds).await?;
+        // 取消**只由工具自己**推动：drop future 只剩 `kill_on_drop`，它只杀直接子进程 ⇒ 孙进程成孤儿。
+        let local = Arc::new(QueueBoundarySource::new());
+        let tool = run_shell_tool(&config.cwd, exec);
+        let ctx = run_shell_tool_context(local.as_ref(), &config.cwd);
+        let call = async {
+            use ys_tool::Tool as _;
+            tool.call(serde_json::json!({ "command": command }), ctx)
+                .await
+        };
 
-    // **必须活过 `Request::Prompt` 臂**（追问循环在臂内）；`/new` / `/resume` 不重置它，作废走 `/goal clear`。
-    let mut goal: Option<crate::goal_state::GoalState> = None;
-
-    // 与 `todo` 工具持的是**同一个 `Arc`**；`/new` / `/resume` 改的是它内部的指向（`retarget`），这里不需要重新取。
-    let todo_store = factory.todo();
-
-    // 与 `remember` 工具持的是**同一个 `Arc`**；开关关时是 `None` ⇒ 回合边界不注入。
-    let memory_store = factory.memory();
-
-    // 侧栏复用基线：**每次发出 `Outbound::View` 时都要同步写**，否则回合中复用的是陈旧视图；以 `Some(view0)` 起步 ⇒ 启动后 / `/resume` 后的首个回合内也能推。
-    let mut last_view: Option<CodingView> = Some(view0);
-    // 上次推给 UI 的侧栏投影（`PanelView: PartialEq` 做变更检测，无变化零流量）；**必须与 `last_view` 同进**，否则首个回合里每条事件都会与 `None` 比不等。
-    let mut last_panel: Option<PanelView> = last_view.as_ref().map(|v| v.panel.clone());
-    // 上次推送的时刻（节流判据）：首次立即允许推送（否则开局 300ms 内的变化会被无谓吞掉）。
-    let mut last_push = Instant::now() - PANEL_THROTTLE;
-
-    loop {
-        // 等一条 UI 请求，后台模型目录未返回时与之赛跑；目录**一次性**到达，收到后把 `models_rx` 置 `None`。
-        let wake = {
-            // 这两条分支只在挂了对应能力时存在：源为 `None` 时 `Some(..) = …` 模式不匹配，tokio **禁用**该分支，不会忙转。
-            let pending = subagent.as_ref().map(|s| s.pending_results().notified());
-            let background = backgrounds
-                .as_ref()
-                .map(|context| context.tasks().notified());
-            // 定时唤醒：`None`（没设循环）时该分支被 tokio **禁用**，不忙转。
-            let timer = loop_state
-                .as_ref()
-                .map(|state| tokio::time::sleep_until(state.next_at.into()));
-            tokio::select! {
-                req = request_rx.recv() => Wake::Request(req),
-                Some(cache) = optional_wake(models_rx.as_mut().map(|rx| rx.recv())) => {
-                    Wake::Models(cache)
+        let body = match run_shell_wait(call, boundary_rx, local.as_ref()).await {
+            Ok(result) => {
+                if result.content.trim().is_empty() {
+                    lines.push("(no output)".to_string());
+                } else {
+                    lines.push(result.content.clone());
                 }
-                Some(()) = optional_wake(pending) => Wake::SubagentReturned,
-                Some(()) = optional_wake(background) => Wake::BackgroundReturned,
-                Some(()) = optional_wake(timer) => Wake::TimerFired,
+                shell_harness_text(&command, &result.content)
+            }
+            Err(e) if is_user_abort(&e) => {
+                lines.push(format!("已取消：! {command}"));
+                format!("! {command}\n\n（命令被取消，无输出）")
+            }
+            Err(e) => {
+                let text = run_shell_error_text(&e);
+                lines.push(text.clone());
+                shell_harness_text(&command, &text)
             }
         };
-        let req = match wake {
-            Wake::Request(Some(req)) => req,
-            Wake::Request(None) => {
-                // UI 侧 drop 了发送端 → 正常退出前排空 debug 队列并写 `run_end`。
-                flush_debug(&mut debug, &stats, run_rounds, 0);
-                return Ok(());
-            }
-            Wake::SubagentReturned => {
-                // 复核必须留：唤醒只说「可能有」；`has_pending` **只读不取** —— 真正取走结果的是本回合开头的补投，双取会重复送达。
-                let has_pending = subagent.as_ref().is_some_and(|s| s.has_pending_results());
-                if !has_pending {
-                    continue;
-                }
-                // 占位输入**不是**用户说的话 ⇒ `Role::Harness`；真正的内容是随后经 `Boundary::Deferred` 注入的那几条结果。
-                let message = subagent_placeholder();
-                // 自动回合之后不再追问（追问只在用户发言后发生）；返回值有意丢弃。
-                let _ = run_turn_chain(
-                    &mut agent,
-                    &mut wiring,
-                    &config,
-                    &mut turns,
-                    &mut stats,
-                    thinking_visible,
-                    &mut run_rounds,
-                    &out_tx,
-                    &mut sink_rx,
-                    &mut boundary_rx,
-                    subagent.as_ref(),
-                    debug.as_mut(),
-                    &debug_session_id,
-                    &worktree,
-                    message,
-                    // 占位消息不是用户说的话 ⇒ 不贡献标题素材。
-                    None,
-                    &todo_store,
-                    &mut last_view,
-                    &mut last_panel,
-                    &mut last_push,
-                    backgrounds.as_ref(),
-                )
-                .await?;
-                // 本臂 `continue`，走不到循环尾部那次刷新，故回合收场后在此刷一次视图。
-                let view = build_view_with_loop(
-                    &config,
-                    &agent,
-                    &wiring,
-                    &config.registry,
-                    &state_store,
-                    &stats,
-                    session_started,
-                    theme,
-                    loop_state.as_ref().map(|s| s.view(false)),
-                    None,
-                    panel_view(&todo_store, subagent.as_ref()),
-                    agent_view(&config, &factory.roles()),
-                );
-                last_view = Some(view.clone());
-                // 只写 `last_view` 不写 `last_panel` 会让回合中推送认为「从没推过」⇒ 回合开头立刻推一份陈旧视图。
-                last_panel = Some(view.panel.clone());
-                send_or_flush(
-                    &out_tx,
-                    Outbound::View(view),
-                    &mut debug,
-                    &stats,
-                    run_rounds,
-                )
-                .await?;
-                continue;
-            }
-            Wake::BackgroundReturned => {
-                // 会话 id 在**唤醒时**从共享槽读（`/new` / `/resume` 会换槽）⇒ 只看本会话的完成项；复核必须留：唤醒只说「可能有」，清扫是进程级的。
-                let has_pending = backgrounds.as_ref().is_some_and(|context| {
-                    should_start_background_turn(context.tasks(), &context.session_id())
-                });
-                if !has_pending {
-                    continue;
-                }
-                // 占位输入**不是**用户说的话 ⇒ `Role::Harness`；真正的内容是随后经 `Boundary::Deferred` 注入的那几条结果。
-                let message = background_placeholder();
-                // 返回值（`TurnOutcome`）**有意丢弃**，理由同 `Wake::SubagentReturned`。
-                let _ = run_turn_chain(
-                    &mut agent,
-                    &mut wiring,
-                    &config,
-                    &mut turns,
-                    &mut stats,
-                    thinking_visible,
-                    &mut run_rounds,
-                    &out_tx,
-                    &mut sink_rx,
-                    &mut boundary_rx,
-                    subagent.as_ref(),
-                    debug.as_mut(),
-                    &debug_session_id,
-                    &worktree,
-                    message,
-                    // 占位消息不是用户说的话 ⇒ 不贡献标题素材。
-                    None,
-                    &todo_store,
-                    &mut last_view,
-                    &mut last_panel,
-                    &mut last_push,
-                    backgrounds.as_ref(),
-                )
-                .await?;
-                // 本臂 `continue`，走不到循环尾部那次刷新 —— 否则状态行会停在自动回合**之前**的读数上。
-                let view = build_view_with_loop(
-                    &config,
-                    &agent,
-                    &wiring,
-                    &config.registry,
-                    &state_store,
-                    &stats,
-                    session_started,
-                    theme,
-                    loop_state.as_ref().map(|s| s.view(false)),
-                    None,
-                    panel_view(&todo_store, subagent.as_ref()),
-                    agent_view(&config, &factory.roles()),
-                );
-                last_view = Some(view.clone());
-                // 侧栏基线同上（`last_view` / `last_panel` 必须同进）。
-                last_panel = Some(view.panel.clone());
-                send_or_flush(
-                    &out_tx,
-                    Outbound::View(view),
-                    &mut debug,
-                    &stats,
-                    run_rounds,
-                )
-                .await?;
-                continue;
-            }
-            Wake::TimerFired => {
-                // **先推远下次唤醒**：不推远就会立刻再次就绪 ⇒ 忙转。
-                let prompt = match loop_state.as_mut() {
-                    Some(state) => {
-                        state.advance();
-                        state.prompt.clone()
-                    }
-                    // 定时器已在其它分支被清掉（`/loop off` 与本分支的竞争）⇒ 什么都不做。
-                    None => continue,
-                };
 
-                // 标记「正在跑」：状态行要能看到 `正在跑` 而不是一个过期的「几分钟后」。
-                let turning_view = loop_state.as_ref().map(|s| s.view(true));
-                let view = build_view_with_loop(
-                    &config,
-                    &agent,
-                    &wiring,
-                    &config.registry,
-                    &state_store,
-                    &stats,
-                    session_started,
-                    theme,
-                    turning_view.clone(),
-                    None,
-                    panel_view(&todo_store, subagent.as_ref()),
-                    agent_view(&config, &factory.roles()),
+        let message = Message {
+            role: Role::Harness,
+            content: vec![ContentBlock::Text { text: body }],
+        };
+        if let Err(e) = wiring.append_message(message).await {
+            // 命令已经跑完，会话写失败不该让整个 app 循环挂掉。
+            lines.push(format!("会话追加失败：{e}"));
+        }
+        Ok(RequestEffects::lines(lines))
+    }
+
+    /// 设 / 作废目标：**不起回合**，只改 app 侧状态。
+    fn handle_set_goal(&mut self, text: Option<String>) -> RequestEffects {
+        let mut lines: Vec<String> = Vec::new();
+        match text {
+            Some(t) => {
+                let note = format!(
+                    "目标已设：{t}（上限 {} 回合；Esc 中断当前回合，/goal clear 作废）",
+                    crate::goal_state::GOAL_TURN_CAP
                 );
-                last_view = Some(view.clone());
-                // 侧栏基线同上（`last_view` / `last_panel` 必须同进）。
-                last_panel = Some(view.panel.clone());
+                self.goal = Some(crate::goal_state::GoalState::new(t));
+                lines.push(note);
+            }
+            None => {
+                self.goal = None;
+                lines.push("目标已作废".to_string());
+            }
+        }
+        // **不起回合**：设目标只是登记一个验收对象（D-A），什么时候开始干活由用户下一条输入决定；也**不动历史** —— 目标块由下个回合边界注入送达模型。
+        RequestEffects::lines(lines)
+    }
+
+    /// 登记定时循环：**只登记，不起回合**；再敲一次即覆盖（不叠加、不排队）。
+    fn handle_loop(&mut self, interval_secs: u64, prompt: String, run_now: bool) -> RequestEffects {
+        // **只登记，不起回合**：跑回合的唯一入口是 `Wake::TimerFired`；`run_now` 把首次唤醒设成**现在** ⇒ 首个回合当场起来，缺省 `false` 则等满一个间隔；**再敲一次即覆盖**（不叠加、不排队）。
+        let interval = std::time::Duration::from_secs(interval_secs);
+        let first = if run_now {
+            Instant::now()
+        } else {
+            Instant::now() + interval
+        };
+        self.loop_state = Some(LoopState {
+            next_at: first,
+            interval,
+            prompt,
+        });
+        // **不在这里刷视图**：本臂末尾落到循环尾部的统一刷新（那里已用 `build_view_with_loop` 带上 `loop_state`）；多刷一次会让每个 `/loop` 产生两个 `View`。
+        RequestEffects::default()
+    }
+
+    /// `/loop off`：停的是下一次唤醒，已在跑的回合不中断。
+    fn handle_loop_off(&mut self) -> RequestEffects {
+        let mut lines: Vec<String> = Vec::new();
+        // **已在跑的回合不中断**：取消只影响「下一次唤醒」；没在跑就不发文案（`/loop off` 幂等），且**不得 `push("")`** —— 全空串的 `Vec` 是 non-empty，会落一条空白 System 行。
+        if self.loop_state.take().is_some() {
+            lines.push("Loop stopped.".to_string());
+        }
+        // 视图交给循环尾部的统一刷新（它按 `loop_state` 现算，此刻已是 `None`）。
+        RequestEffects::lines(lines)
+    }
+
+    /// 切主题：合法名落盘，非法名只警告（不落盘）。
+    fn handle_set_theme(&mut self, name: String) -> RequestEffects {
+        let mut lines: Vec<String> = Vec::new();
+        // 协议层只承载 kebab-case 名、不解析（`ThemeKind` 归 `ys-tui-coding`）：非法名只警告、**不落盘**；主题是全局偏好，不进 session meta。
+        match ThemeKind::from_str(&name) {
+            Ok(kind) => {
+                self.theme = kind;
+                // 读现有 state 再改自己的字段：直接构造字面量会清掉 provider/model。
+                let mut st = self.state_store.load();
+                st.theme = Some(kind.name().to_string());
+                if let Err(e) = self.state_store.save(&st) {
+                    lines.push(format!("Warning: Could not persist theme: {e}"));
+                }
+                // **不回显**：UI 侧已写了一条 `theme: <name>` —— 单向持久化同步不产生用户可见输出，否则每条命令打两遍。
+            }
+            Err(e) => lines.push(format!("Warning: {e}")),
+        }
+        RequestEffects::lines(lines)
+    }
+
+    /// 切主 agent（`None` / `general` ⇒ 回 general；未知名 ⇒ 一行提示且状态一字不改）。
+    fn handle_set_agent(&mut self, name: Option<String>) -> RequestEffects {
+        // 回合边界消费（`request_rx` 只在回合之间被读）；切换不动历史、不写 meta（由下一回合末 `finalize_turn_meta` 落盘）。
+        let before = model_snapshot(&self.config);
+        let lines = apply_agent_switch(
+            &self.factory,
+            &mut self.agent,
+            &mut self.config,
+            &mut self.subagent,
+            &mut self.exec,
+            &self.worktree,
+            &self.default_workspace,
+            name.as_deref(),
+        );
+        record_model_change(
+            &mut self.debug,
+            &self.debug_session_id,
+            &before,
+            &self.config,
+            "agent",
+        );
+        RequestEffects::lines(lines)
+    }
+
+    /// 改思考档位（不支持时由能力函数给出 warning）。
+    fn handle_set_effort(&mut self, effort: Option<ys_core::EffortLevel>) -> RequestEffects {
+        // 设置照常保存 + 重建 model；不支持的 provider 由能力函数给出 warning。
+        let before = model_snapshot(&self.config);
+        let lines = capabilities::set_effort(&mut self.config, &mut self.wiring, effort);
+        record_model_change(
+            &mut self.debug,
+            &self.debug_session_id,
+            &before,
+            &self.config,
+            "effort",
+        );
+        RequestEffects::lines(lines)
+    }
+
+    /// 运行中覆盖当前模型的 context window。
+    fn handle_set_context_window(&mut self, tokens: Option<usize>) -> RequestEffects {
+        let before = model_snapshot(&self.config);
+        let model = self.config.effective_model();
+        let lines = capabilities::set_context_window(&mut self.config, &model, tokens);
+        record_model_change(
+            &mut self.debug,
+            &self.debug_session_id,
+            &before,
+            &self.config,
+            "context_window",
+        );
+        RequestEffects::lines(lines)
+    }
+
+    /// 切模型（provider 为 `None` 时由 app 侧反查）。
+    fn handle_set_model(&mut self, model: String, provider: Option<String>) -> RequestEffects {
+        let before = model_snapshot(&self.config);
+        let lines = capabilities::set_model(
+            &mut self.config,
+            &mut self.wiring,
+            &self.state_store,
+            &model,
+            provider.as_deref(),
+        );
+        record_model_change(
+            &mut self.debug,
+            &self.debug_session_id,
+            &before,
+            &self.config,
+            "model",
+        );
+        RequestEffects::lines(lines)
+    }
+
+    /// 登录一个 provider：目录先拉端点、拉不到回落内置种子。
+    async fn handle_login(
+        &mut self,
+        provider: String,
+        api_key: String,
+        api_base: Option<String>,
+    ) -> RequestEffects {
+        // 目录的**第一手来源是端点本身**（`fetch_models` 自带 5s 超时）；拉不到（超时 / 401 / 空目录 / 该端点无此接口）时**回落到内置种子**（[`ProviderRegistry::seed_catalog`]）；两条路径的收尾一致：目录进 registry 缓存。
+        let base =
+            match capabilities::resolve_login_base(&self.config, &provider, api_base.as_deref()) {
+                Err(msg) => return RequestEffects::lines(msg),
+                Ok(base) => base,
+            };
+        // Esc 可打断这次拉取（命令不过 `BasicLoop`，没人读 `Boundary`）；取消 = **什么也不改**。
+        let fetched = cancel_on_abort(
+            ProviderRegistry::fetch_models(&base, &api_key),
+            &mut self.boundary_rx,
+        )
+        .await;
+        let Some(fetched) = fetched else {
+            crate::log_line(
+                self.config.log_path(),
+                "Login cancelled by user (Esc) — nothing changed",
+            );
+            return RequestEffects::lines(vec![
+                "Login cancelled. Nothing was changed.".to_string(),
+            ]);
+        };
+        let mut catalog = login_catalog(&mut self.config, &base, fetched);
+        // 过滤后可能**一条不剩** —— 那等同于「拉不到目录」⇒ 走种子回落。
+        if catalog.as_ref().is_some_and(|c| c.is_empty()) {
+            catalog = None;
+        }
+        // 目录拉不到时**回落到内置种子**：种子是模型名的兜底来源，不是主来源（构造时已进 `model_cache`，故不需再写一次）。
+        if catalog.is_none() {
+            catalog = seed_catalog(&self.config, &provider);
+        }
+        let lines = capabilities::login(
+            &mut self.config,
+            &mut self.wiring,
+            &self.state_store,
+            &provider,
+            &api_key,
+            api_base.as_deref(),
+            catalog.as_deref(),
+        );
+        if let Some(models) = catalog {
+            let mut cache = ModelCache::new();
+            cache.insert(base.trim_end_matches('/').to_string(), models);
+            self.config.registry.apply_model_cache(cache);
+        }
+        RequestEffects::lines(lines)
+    }
+
+    /// 登出当前 provider。
+    fn handle_logout(&mut self) -> RequestEffects {
+        RequestEffects::lines(capabilities::logout(
+            &mut self.config,
+            &mut self.wiring,
+            &self.state_store,
+        ))
+    }
+
+    /// `/new`：先清理旧会话的后台命令，再换会话与 debug 文件。
+    async fn handle_new_session(&mut self) -> RequestEffects {
+        // **清理点（`/new`）**：必须在换会话**之前**记住**旧**会话 id —— 注册表条目按**启动时**的槽值打标签，拿新 id 去清理会**打空**。
+        let old_session = background_session_id(self.backgrounds.as_ref());
+        // 旧会话整体作废 ⇒ 杀它的后台命令进程组 + 删它的落盘目录；落在换会话**之前**。
+        if let Some(session) = old_session.as_deref() {
+            discard_session_backgrounds(self.backgrounds.as_ref(), session);
+        }
+        let lines = capabilities::new_session(&mut self.wiring).await;
+        // **定时循环随会话作废**：循环归 session，新会话没有定时器、旧的那条便无主语；不静默继承（`/new` 想的是「重新开始」）。
+        self.loop_state = None;
+        // 新会话 = 新的会话起点（状态行的时长据此重置）。
+        self.session_started = Instant::now();
+        // 换会话也换了文件 —— 刷新给 `main` 的退出提示快照。
+        self.session_path.record(self.wiring.session_path());
+        // 清单真值跟随会话文件：只换内部路径，`todo` 工具持有的 `Arc` 不变 ⇒ 不需要重建工具表。
+        self.factory.todo().retarget(self.wiring.session_path());
+        // `/new` **切新 debug 文件**（旧文件自然结束），并开一个新的 run。
+        self.rebind_debug_file(true);
+        RequestEffects::lines(lines)
+    }
+
+    /// `/clear`：与 `/new` 完全一致，但只在成功时清屏。
+    async fn handle_clear_session(&mut self) -> RequestEffects {
+        // **清理点（`/clear`）**：与 `/new` 完全一致 —— 旧会话整体作废（进程组要杀、落盘目录要删），且必须在换会话**之前**取旧 id。
+        let old_session = background_session_id(self.backgrounds.as_ref());
+        if let Some(session) = old_session.as_deref() {
+            discard_session_backgrounds(self.backgrounds.as_ref(), session);
+        }
+        let (out_lines, ok) = capabilities::clear_session(&mut self.wiring).await;
+        // 与 `/new` 同理：循环归 session，清理即作废。
+        self.loop_state = None;
+        // 新会话 = 新的会话起点（状态行的时长据此重置）。
+        self.session_started = Instant::now();
+        // 换会话也换了文件 —— 刷新给 `main` 的退出提示快照。
+        self.session_path.record(self.wiring.session_path());
+        // `/clear` 同理：清理后的会话清单从空开始。
+        self.factory.todo().retarget(self.wiring.session_path());
+        // 与 `/new` 一样切新 debug 文件（旧文件自然结束）并开一个新的 run。
+        self.rebind_debug_file(true);
+        // **只在成功时清屏**：失败时清屏会出现「屏空了、历史其实还在」；`session_event` 排在 `Output` 之前（I2）。
+        RequestEffects {
+            lines: out_lines,
+            session_event: ok.then_some(Outbound::SessionCleared),
+        }
+    }
+
+    /// `/new` / `/clear` / `/resume` 之后重绑 debug 文件：新文件 + 新 run + 会话 id；`switch_file` 决定是否切到当前会话的文件。
+    fn rebind_debug_file(&mut self, switch_file: bool) {
+        if let Some(sink) = self.debug.as_mut() {
+            if switch_file && let Some(path) = sink.path_for_session(self.wiring.session_path()) {
+                sink.switch_file(&path);
+            }
+            self.debug_run += 1;
+            sink.begin_run(self.debug_run, crate::unix_now_ms());
+            self.debug_session_id = ys_wiring::session_id_for(self.wiring.session_path());
+            if let Some(trace) = &self.model_trace {
+                trace.attach(sink.handle(), self.debug_session_id.clone());
+            }
+            crate::emit_run_start(
+                sink,
+                &self.config,
+                self.wiring.session_path(),
+                &self.debug_session_id,
+                &self.debug_tools,
+            );
+        }
+    }
+
+    /// 压缩上下文：先发开始行（压不了则只发受阻文案）。
+    async fn handle_compact(&mut self) -> Result<RequestEffects, AppLoopError> {
+        // 窗口与策略都取自 `config` —— 与 agent 每回合用的那份同源。
+        let policy = self.config.compact_policy();
+        // 固定开销取自 **agent 自己持有的** `limits` ⇒ 与自动压缩**同一口径**。
+        let fixed = self.agent.fixed_prompt_tokens();
+        // 活对话的 system（同理取自 agent）⇒ 摘要请求复用前缀、命中 KV cache。
+        let live_system = self.agent.system_prompt().map(str::to_string);
+        let window = self.config.effective_context_window();
+        // **开始提示必须先于这次 `await` 落地**：摘要是独立模型调用（实测数十秒），攒到 `lines` 里与收场行一起发就等于压缩全程冻住屏幕；压不了的情形**不得**先打「正在压缩」。
+        match capabilities::compact_opening(&self.wiring, &policy, window, fixed) {
+            CompactOpening::Blocked(blocked) => Ok(RequestEffects::lines(blocked)),
+            CompactOpening::Start(opening) => {
                 send_or_flush(
-                    &out_tx,
-                    Outbound::View(view),
-                    &mut debug,
-                    &stats,
-                    run_rounds,
+                    &self.out_tx,
+                    Outbound::Output(opening),
+                    &mut self.debug,
+                    &self.stats,
+                    self.run_rounds,
                 )
                 .await?;
-
-                let _ = run_turn_chain(
-                    &mut agent,
-                    &mut wiring,
-                    &config,
-                    &mut turns,
-                    &mut stats,
-                    thinking_visible,
-                    &mut run_rounds,
-                    &out_tx,
-                    &mut sink_rx,
-                    &mut boundary_rx,
-                    subagent.as_ref(),
-                    debug.as_mut(),
-                    &debug_session_id,
-                    &worktree,
-                    loop_placeholder(&prompt),
-                    // 定时消息不是用户说的话 ⇒ 不贡献标题素材。
-                    None,
-                    &todo_store,
-                    &mut last_view,
-                    &mut last_panel,
-                    &mut last_push,
-                    backgrounds.as_ref(),
+                let lines = capabilities::compact(
+                    &mut self.wiring,
+                    &policy,
+                    window,
+                    fixed,
+                    live_system.as_deref(),
                 )
                 .await;
+                Ok(RequestEffects::lines(lines))
+            }
+        }
+    }
 
-                // 回合收场后刷新：本臂 `continue`，走不到循环尾部那次刷新。
-                let idle_view = loop_state.as_ref().map(|s| s.view(false));
-                let view = build_view_with_loop(
-                    &config,
-                    &agent,
-                    &wiring,
-                    &config.registry,
-                    &state_store,
-                    &stats,
-                    session_started,
-                    theme,
-                    idle_view,
-                    None,
-                    panel_view(&todo_store, subagent.as_ref()),
-                    agent_view(&config, &factory.roles()),
-                );
-                last_view = Some(view.clone());
-                // 侧栏基线同上（`last_view` / `last_panel` 必须同进）。
-                last_panel = Some(view.panel.clone());
-                send_or_flush(
-                    &out_tx,
-                    Outbound::View(view),
-                    &mut debug,
-                    &stats,
-                    run_rounds,
-                )
-                .await?;
-                continue;
-            }
-            Wake::Models(cache) => {
-                models_rx = None; // 目录只投一次；此后不再参与 `select!`
-                if let Some(cache) = cache {
-                    config.registry.apply_model_cache(cache);
-                    let view = build_view_with_loop(
-                        &config,
-                        &agent,
-                        &wiring,
-                        &config.registry,
-                        &state_store,
-                        &stats,
-                        session_started,
-                        theme,
-                        loop_state.as_ref().map(|s| s.view(false)),
-                        None,
-                        panel_view(&todo_store, subagent.as_ref()),
-                        agent_view(&config, &factory.roles()),
-                    );
-                    last_view = Some(view.clone());
-                    // 侧栏基线同上（`last_view` / `last_panel` 必须同进）。
-                    last_panel = Some(view.panel.clone());
-                    send_or_flush(
-                        &out_tx,
-                        Outbound::View(view),
-                        &mut debug,
-                        &stats,
-                        run_rounds,
-                    )
-                    .await?;
-                }
-                continue;
-            }
+    /// 导出会话。
+    fn handle_export(&mut self, path: Option<PathBuf>) -> RequestEffects {
+        RequestEffects::lines(capabilities::export(&self.wiring, path))
+    }
+
+    /// 列出可恢复会话。
+    fn handle_list_sessions(&mut self) -> RequestEffects {
+        match self.wiring.sessions_dir_path() {
+            // I13：内存会话不可恢复 —— **只**提示，不发列表（不弹浮层）。
+            None => RequestEffects::lines(vec![
+                "Cannot list sessions: this session is not persisted.".to_string(),
+            ]),
+            // I4：**空列表也要发** —— UI 据此提示「没有可恢复的会话」。
+            Some(dir) => RequestEffects {
+                lines: Vec::new(),
+                session_event: Some(Outbound::SessionList(capabilities::list_sessions(dir))),
+            },
+        }
+    }
+
+    /// 恢复既有会话（`/resume`）：换会话、换工作区、换 debug 文件。
+    async fn handle_resume_session(&mut self, target: String) -> RequestEffects {
+        // `/resume` 前后的会话路径：相同 ⇒ 追加同一文件；不同 ⇒ 切文件。
+        let path_before = self.wiring.session_path().map(Path::to_path_buf);
+        // **清理点（`/resume`）**：记住**旧**会话 id —— 恢复成功后槽里就是新 id，旧会话的命令要按旧 id 才能命中。
+        let old_session = background_session_id(self.backgrounds.as_ref());
+        let (mut lines, resumed) = capabilities::resume_session(
+            &mut self.config,
+            &mut self.wiring,
+            &self.state_store,
+            &target,
+        )
+        .await;
+        let Some(r) = resumed else {
+            return RequestEffects::lines(lines);
         };
+        // **`--resume` 不自动续跑**（`loop_state` 从不落盘）；但**同路径不是「换会话」**：批到同一文件时只开新 run，工作区未变、循环依旧有效 ⇒ **保留**。
+        let switched = self.wiring.session_path().map(Path::to_path_buf) != path_before;
+        if switched && self.loop_state.take().is_some() {
+            lines.push("Loop stopped (session changed). Use /loop to restart.".to_string());
+        }
+        // 目标会话与当前会话**不同** ⇒ 旧会话的后台命令对新工作区无意义 ⇒ 杀掉；同一会话 ⇒ 不动，否则会杀掉本会话自己的命令。
+        if let Some(old) = old_session.as_deref()
+            && background_session_id(self.backgrounds.as_ref()).as_deref() != Some(old)
+        {
+            kill_background_session(self.backgrounds.as_ref(), old);
+        }
+        // **I9：thinking 三方真值必须一次对齐** —— `thinking_visible` **每回合末无条件写进 meta**，只改 UI 真值而漏了它 ⇒ 切换后第一个回合就把旧会话的值写进新会话 meta。
+        self.thinking_visible = r.thinking_visible;
+        // 决策 5：`TurnStats` 由目标 meta 重新播种；`turns` 是「本**进程**回合序」，**不归零** —— 两者语义不同，刻意分叉。
+        self.stats = crate::seed_stats(&self.wiring);
+        self.session_started = Instant::now();
+        // **I3：会话路径快照必须刷新** —— 否则退出提示仍指向旧会话。
+        self.session_path.record(self.wiring.session_path());
+        // 清单真值跟随目标会话文件（`/resume` 把清单也一起恢复）。
+        self.factory.todo().retarget(self.wiring.session_path());
+        // 按目标 meta 记录重建 agent（工具表 + working_dir + system prompt 一起换）；四情形见 [`apply_resumed_workspace`]。
+        if let Some(msg) = apply_resumed_workspace(
+            &self.factory,
+            &mut self.agent,
+            &mut self.config,
+            &mut self.subagent,
+            &mut self.exec,
+            &self.worktree,
+            &self.default_workspace,
+            r.workspace.as_deref(),
+            r.agent.as_deref(),
+        ) {
+            lines.push(msg);
+        }
+        // 同一 session ⇒ 追加同一文件；跨 session ⇒ 切到目标会话的 debug 文件。
+        let switched_file = self.wiring.session_path().map(Path::to_path_buf) != path_before;
+        self.rebind_debug_file(switched_file);
+        RequestEffects {
+            lines,
+            session_event: Some(Outbound::SessionResumed {
+                summary: r.summary,
+                thinking_visible: r.thinking_visible,
+                history: r.history,
+            }),
+        }
+    }
+}
 
-        let mut lines: Vec<String> = Vec::new();
-        // `SessionList` / `SessionResumed` **排在 `Output` 之前**是固定不变量（I2）—— 反了的话，UI 侧回放的清屏会把通知吃掉。
-        let mut session_event: Option<Outbound<CodingView>> = None;
+/// 追问链：跑完首个回合后每轮问一次「要不要再来一轮」，并在这里当场取达成时的清单快照。
+async fn drive_follow_ups(
+    st: &mut AppState,
+    outcome: TurnOutcome,
+    enabled: bool,
+    workspace: Option<&Path>,
+    head_before: Option<String>,
+    lines: &mut Vec<String>,
+) -> Result<Vec<String>, AppLoopError> {
+    // 目标必须本地持有：追问链里 `st.run_chain` 要 `&mut st`，收卷判据却要读它。
+    let mut goal = st.goal.take();
+    let result = follow_up_chain(
+        st,
+        &mut goal,
+        outcome,
+        enabled,
+        workspace,
+        head_before,
+        lines,
+    )
+    .await;
+    st.goal = goal;
+    result
+}
 
-        match req {
-            Request::Prompt(message) => {
-                // **标题素材取 skill 展开之前的用户原文**（C3）—— 展开后的正文是 `<skill …>` 信封，不能当标题。
-                let raw_user_text = ys_wiring::sessions::user_text(&message);
-                // **`/skill-name` 展开**（唯一的 skill 接线点）：复用 `Request::Prompt` 而**不加协议变体**；必须在 `run_turn_once` 之前（展开后的正文才是本回合真正的输入），且**只作用于用户原文**。
-                let message = expand_skill_invocation(message, &config.skills, config.log_path());
-
-                // **回合边界 · 清单注入**：在回合之前把当前清单推进上下文，使本回合每一轮都看得见；`Role::Harness` + 直接 append 不发事件（UI 不显示）；判据是纯函数（见 [`crate::todo_inject`]）：状态变了 **或** 历史里找不到标记 ⇒ 注入（压缩后自愈）。
-                if crate::todo_inject::should_inject(
-                    &todo_store,
-                    last_injected_rev,
-                    wiring.session_messages(),
-                ) {
-                    let text = crate::todo_inject::injection_text(&todo_store);
-                    wiring
-                        .append_message(Message {
-                            role: Role::Harness,
-                            content: vec![ContentBlock::Text { text }],
-                        })
-                        .await?;
-                    last_injected_rev = Some(todo_store.revision());
+/// 追问循环本体（[`drive_follow_ups`] 的借用拆分）：`goal` 由调用方搬出再搬回。
+async fn follow_up_chain(
+    st: &mut AppState,
+    goal: &mut Option<crate::goal_state::GoalState>,
+    outcome: TurnOutcome,
+    enabled: bool,
+    workspace: Option<&Path>,
+    head_before: Option<String>,
+    lines: &mut Vec<String>,
+) -> Result<Vec<String>, AppLoopError> {
+    // 跨回合推进：跑完首个回合后每轮问一次「要不要再来一轮」（判据见 [`crate::turn_advance::advance`]）；每个追问回合**之前**重新注入清单，使追问回合的模型看得见本回合结束时的清单状态。
+    let mut advance_state = crate::turn_advance::AdvanceState::new();
+    let mut last_outcome = outcome;
+    // 达成时留下的清单快照（R1）：必须在那里当场取（见下方 `lines.extend`）。
+    let mut final_plan_lines: Vec<String> = Vec::new();
+    let need_wrap_up: bool;
+    loop {
+        let head_after = crate::post_turn::git_head(workspace);
+        let step = crate::turn_advance::advance(
+            &st.todo_store,
+            &mut advance_state,
+            &last_outcome,
+            enabled,
+            head_before.as_deref(),
+            head_after,
+            goal.as_ref(),
+        );
+        match step {
+            crate::turn_advance::Advance::Push => {}
+            crate::turn_advance::Advance::Stop(cause) => {
+                // 达成时把最终清单快照留在 transcript（R1）：清单被 `apply` 清空后，用户再也看不到「完成了哪些项」。
+                if cause == ys_protocol::StopCause::GoalReached {
+                    final_plan_lines = final_plan_snapshot(&st.todo_store);
                 }
-
-                // **回合边界 · 目标块注入**：与清单注入同规（`Role::Harness`、直接 append 不发事件、靠标记自愈）；目标块**字节恒定**（`marker_text()` 不含回合序号）⇒ 只要历史里找不到标记就补一份。
-                if let Some(g) = &goal {
-                    let goal_text = g.marker_text();
-                    let already = wiring.session_messages().iter().any(|m| {
-                        m.content.iter().any(|b| match b {
-                            ContentBlock::Text { text } => text.contains("<goal_brief"),
-                            ContentBlock::ToolResult { content, .. } => {
-                                content.contains("<goal_brief")
-                            }
-                            _ => false,
-                        })
-                    });
-                    if !already {
-                        wiring
-                            .append_message(Message {
-                                role: Role::Harness,
-                                content: vec![ContentBlock::Text { text: goal_text }],
-                            })
-                            .await?;
-                    }
-                }
-
-                // **回合边界 · 记忆索引注入**：与清单 / 目标块同规；判据是纯函数（见 [`crate::memory_inject`]）：索引非空 且 历史里没有当前哈希的标记 ⇒ 注入。
-                if let Some(store) = &memory_store {
-                    let block = store.index_block();
-                    if crate::memory_inject::should_inject(
-                        store.index_hash(),
-                        &block,
-                        wiring.session_messages(),
-                    ) {
-                        wiring
-                            .append_message(Message {
-                                role: Role::Harness,
-                                content: vec![ContentBlock::Text { text: block }],
-                            })
-                            .await?;
-                    }
-                }
-
-                // 回合**前**记 HEAD，取点用 `config.cwd`（回合真正的工作目录）而非 `worktree.get()`：后者在共享工作区下是 `None`（绝大多数启动形态）⇒ 用它会让本功能静默永不生效；开关关时**不 spawn 两次 git**。
-                let enabled = config.follow_up_on_commit();
-                let workspace = enabled.then(|| config.cwd.clone());
-                let head_before = crate::post_turn::git_head(workspace.as_deref());
-
-                let outcome = run_turn_chain(
-                    &mut agent,
-                    &mut wiring,
-                    &config,
-                    &mut turns,
-                    &mut stats,
-                    thinking_visible,
-                    &mut run_rounds,
-                    &out_tx,
-                    &mut sink_rx,
-                    &mut boundary_rx,
-                    subagent.as_ref(),
-                    debug.as_mut(),
-                    &debug_session_id,
-                    &worktree,
-                    message,
-                    raw_user_text,
-                    &todo_store,
-                    &mut last_view,
-                    &mut last_panel,
-                    &mut last_push,
-                    backgrounds.as_ref(),
-                )
-                .await?;
-
-                // 跨回合推进：跑完首个回合后每轮问一次「要不要再来一轮」（判据见 [`crate::turn_advance::advance`]）；每个追问回合**之前**重新注入清单，使追问回合的模型看得见本回合结束时的清单状态。
-                let mut advance_state = crate::turn_advance::AdvanceState::new();
-                let mut last_outcome = outcome;
-                // 预算耗尽 ⇒ `advance` 返回 `FinalReport`，循环退出后在**循环外**跑收卷回合。
-                let mut need_wrap_up = false;
-                // 达成时留下的清单快照（R1）：必须在那里当场取（见下方 `lines.extend`）。
-                let mut final_plan_lines: Vec<String> = Vec::new();
-                loop {
-                    let head_after = crate::post_turn::git_head(workspace.as_deref());
-
-                    let step = crate::turn_advance::advance(
-                        &todo_store,
-                        &mut advance_state,
-                        &last_outcome,
-                        enabled,
-                        head_before.as_deref(),
-                        head_after,
-                        goal.as_ref(),
-                    );
-                    match step {
-                        crate::turn_advance::Advance::Push => {}
-                        crate::turn_advance::Advance::Stop(cause) => {
-                            // 达成时把最终清单快照留在 transcript（R1）：清单被 `apply` 清空后，用户再也看不到「完成了哪些项」。
-                            if cause == ys_protocol::StopCause::GoalReached {
-                                final_plan_lines = final_plan_snapshot(&todo_store);
-                            }
-                            break;
-                        }
-                        crate::turn_advance::Advance::FinalReport => {
-                            need_wrap_up = true;
-                            break;
-                        }
-                    }
-
-                    // 回合记账：只有**真正要起的回合**才计入预算（收卷回合不在循环内，故不计）。
-                    if let Some(g) = goal.as_mut() {
-                        g.consume();
-                    }
-
-                    // 无清单提醒（§5.2）：只在「有目标 且 清单从未写过」时取前缀 —— 它**不放行也不叫停**，只改输入文案。
-                    let plan_prefix = if let Some(g) = goal.as_mut() {
-                        if todo_store.snapshot().is_empty() {
-                            g.plan_remind()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    // 追问回合的占位输入，**与 `-p` / `--json` 共用同一份判据**（[`crate::todo_inject::follow_up_text`]）；不「先 append 一块、再另传一份占位输入」—— 那会让模型同时看到清单块与「git 历史变了」两句互相矛盾的话。
-                    let follow_up = Message {
-                        role: Role::Harness,
-                        content: vec![ContentBlock::Text {
-                            text: crate::todo_inject::follow_up_text(
-                                &todo_store,
-                                &mut last_injected_rev,
-                                wiring.session_messages(),
-                                plan_prefix,
-                            ),
-                        }],
-                    };
-
-                    // 每回合一条进展报账（D-B）：只走 transcript 的 `lines`，不直接发 `Outbound` —— 那个信道**有界**，而本处没有并发消费者。
-                    if let Some(g) = goal.as_ref() {
-                        lines.push(format!(
-                            "目标推进中：已用 {}/{} 回合",
-                            g.turns(),
-                            crate::goal_state::GOAL_TURN_CAP
-                        ));
-                    }
-
-                    last_outcome = run_turn_chain(
-                        &mut agent,
-                        &mut wiring,
-                        &config,
-                        &mut turns,
-                        &mut stats,
-                        thinking_visible,
-                        &mut run_rounds,
-                        &out_tx,
-                        &mut sink_rx,
-                        &mut boundary_rx,
-                        subagent.as_ref(),
-                        debug.as_mut(),
-                        &debug_session_id,
-                        &worktree,
-                        follow_up,
-                        // 占位输入没有用户原文 ⇒ 标题素材传 `None`（不能拿它当标题）。
-                        None,
-                        &todo_store,
-                        &mut last_view,
-                        &mut last_panel,
-                        &mut last_push,
-                        backgrounds.as_ref(),
-                    )
-                    .await?;
-                    advance_state.used = advance_state.used.saturating_add(1);
-                }
-
+                break;
+            }
+            crate::turn_advance::Advance::FinalReport => {
+                need_wrap_up = true;
                 // 收卷回合在**循环外**独立调用点：「不计入 200」由**结构**保证（它不经过 `consume()`）；工具表原样（D-N），收卷要能调工具讲清账。
                 if let Some(g) = goal.as_ref().filter(|_| need_wrap_up) {
                     let wrap = Message {
@@ -800,552 +1353,99 @@ pub async fn run(
                         }],
                     };
                     // 结果不参与任何判据（收卷之后不再推进）；`?` 仍守住「UI 已收摊」这一条。
-                    let _settled = run_turn_chain(
-                        &mut agent,
-                        &mut wiring,
-                        &config,
-                        &mut turns,
-                        &mut stats,
-                        thinking_visible,
-                        &mut run_rounds,
-                        &out_tx,
-                        &mut sink_rx,
-                        &mut boundary_rx,
-                        subagent.as_ref(),
-                        debug.as_mut(),
-                        &debug_session_id,
-                        &worktree,
-                        wrap,
-                        // 占位输入没有用户原文 ⇒ 标题素材传 `None`。
-                        None,
-                        &todo_store,
-                        &mut last_view,
-                        &mut last_panel,
-                        &mut last_push,
-                        backgrounds.as_ref(),
-                    )
-                    .await?;
+                    let _settled = st.run_chain(wrap, None).await?;
                     // 这里的回合数就是**收卷之后**的计数：它若被 consume，这里会是 201。
                     lines.push(format!("目标未达成：已用 {} 回合，已请求收尾", g.turns()));
                 }
                 // **收卷后目标保留**：用户可能想 `/goal clear` 或接着干。清不清由用户决定。
-
-                // 达成时的清单快照必须**在追问循环之后**落到 transcript —— 那时清单已被 `apply` 的硬规则清空，只能在 `advance` 判定时当场取。
-                lines.append(&mut final_plan_lines);
-            }
-
-            // `! command`：**不经过模型**、不起回合，直接在本机 shell 跑；输出既进 transcript（用户看）也进会话（下一回合模型看）。
-            Request::RunShell { command } => {
-                // 先告诉 UI「本条请求开始执行」：它在回合中排队时在飞位已被本回合自己的出站消息清掉 ⇒ 不重亮它，Esc 就取消不了下面这段可能跑满 300s 的命令。
-                send_or_flush(
-                    &out_tx,
-                    Outbound::RequestStarted,
-                    &mut debug,
-                    &stats,
-                    run_rounds,
-                )
-                .await?;
-                // 取消**只由工具自己**推动：drop future 只剩 `kill_on_drop`，它只杀直接子进程 ⇒ 孙进程成孤儿。
-                let local = Arc::new(QueueBoundarySource::new());
-                let tool = run_shell_tool(&config.cwd, &exec);
-                let ctx = run_shell_tool_context(local.as_ref(), &config.cwd);
-                let call = async {
-                    use ys_tool::Tool as _;
-                    tool.call(serde_json::json!({ "command": command }), ctx)
-                        .await
-                };
-
-                let body = match run_shell_wait(call, &mut boundary_rx, local.as_ref()).await {
-                    Ok(result) => {
-                        if result.content.trim().is_empty() {
-                            lines.push("(no output)".to_string());
-                        } else {
-                            lines.push(result.content.clone());
-                        }
-                        shell_harness_text(&command, &result.content)
-                    }
-                    Err(e) if is_user_abort(&e) => {
-                        lines.push(format!("已取消：! {command}"));
-                        format!("! {command}\n\n（命令被取消，无输出）")
-                    }
-                    Err(e) => {
-                        let text = run_shell_error_text(&e);
-                        lines.push(text.clone());
-                        shell_harness_text(&command, &text)
-                    }
-                };
-
-                let message = Message {
-                    role: Role::Harness,
-                    content: vec![ContentBlock::Text { text: body }],
-                };
-                if let Err(e) = wiring.append_message(message).await {
-                    // 命令已经跑完，会话写失败不该让整个 app 循环挂掉。
-                    lines.push(format!("会话追加失败：{e}"));
-                }
-            }
-
-            // 设在 `Request::Prompt` **之后**只为读起来顺着「发话 → 配置」：`SetGoal` 只改 app 侧的目标状态，不产生任何 `Message`，也不起回合。
-            Request::SetGoal { text } => {
-                match text {
-                    Some(t) => {
-                        let note = format!(
-                            "目标已设：{t}（上限 {} 回合；Esc 中断当前回合，/goal clear 作废）",
-                            crate::goal_state::GOAL_TURN_CAP
-                        );
-                        goal = Some(crate::goal_state::GoalState::new(t));
-                        lines.push(note);
-                    }
-                    None => {
-                        goal = None;
-                        lines.push("目标已作废".to_string());
-                    }
-                }
-                // **不起回合**：设目标只是登记一个验收对象（D-A），什么时候开始干活由用户下一条输入决定；也**不动历史** —— 目标块由下个回合边界注入送达模型。
-            }
-
-            Request::Loop {
-                interval_secs,
-                prompt,
-                run_now,
-            } => {
-                // **只登记，不起回合**：跑回合的唯一入口是 `Wake::TimerFired`；`run_now` 把首次唤醒设成**现在** ⇒ 首个回合当场起来，缺省 `false` 则等满一个间隔；**再敲一次即覆盖**（不叠加、不排队）。
-                let interval = std::time::Duration::from_secs(interval_secs);
-                let first = if run_now {
-                    Instant::now()
-                } else {
-                    Instant::now() + interval
-                };
-                loop_state = Some(LoopState {
-                    next_at: first,
-                    interval,
-                    prompt,
-                });
-                // **不在这里刷视图**：本臂末尾落到循环尾部的统一刷新（那里已用 `build_view_with_loop` 带上 `loop_state`）；多刷一次会让每个 `/loop` 产生两个 `View`。
-            }
-
-            Request::LoopOff => {
-                // **已在跑的回合不中断**：取消只影响「下一次唤醒」；没在跑就不发文案（`/loop off` 幂等），且**不得 `push("")`** —— 全空串的 `Vec` 是 non-empty，会落一条空白 System 行。
-                if loop_state.take().is_some() {
-                    lines.push("Loop stopped.".to_string());
-                }
-                // 视图交给循环尾部的统一刷新（它按 `loop_state` 现算，此刻已是 `None`）。
-            }
-
-            Request::SetThinking { visible } => {
-                // 单向更新进程级镜像；UI 侧已本地即时生效。无输出。
-                thinking_visible = visible;
-            }
-
-            Request::SetTheme { theme: name } => {
-                // 协议层只承载 kebab-case 名、不解析（`ThemeKind` 归 `ys-tui-coding`）：非法名只警告、**不落盘**；主题是全局偏好，不进 session meta。
-                match ThemeKind::from_str(&name) {
-                    Ok(kind) => {
-                        theme = kind;
-                        // 读现有 state 再改自己的字段：直接构造字面量会清掉 provider/model。
-                        let mut st = state_store.load();
-                        st.theme = Some(kind.name().to_string());
-                        if let Err(e) = state_store.save(&st) {
-                            lines.push(format!("Warning: Could not persist theme: {e}"));
-                        }
-                        // **不回显**：UI 侧已写了一条 `theme: <name>` —— 单向持久化同步不产生用户可见输出，否则每条命令打两遍。
-                    }
-                    Err(e) => lines.push(format!("Warning: {e}")),
-                }
-            }
-
-            Request::SetAgent { name } => {
-                // 回合边界消费（`request_rx` 只在回合之间被读）；切换不动历史、不写 meta（由下一回合末 `finalize_turn_meta` 落盘）。
-                let before = model_snapshot(&config);
-                lines = apply_agent_switch(
-                    &factory,
-                    &mut agent,
-                    &mut config,
-                    &mut subagent,
-                    &mut exec,
-                    &worktree,
-                    &default_workspace,
-                    name.as_deref(),
-                );
-                record_model_change(&mut debug, &debug_session_id, &before, &config, "agent");
-            }
-
-            Request::SetEffort { effort } => {
-                // 设置照常保存 + 重建 model；不支持的 provider 由能力函数给出 warning。
-                let before = model_snapshot(&config);
-                lines = capabilities::set_effort(&mut config, &mut wiring, effort);
-                record_model_change(&mut debug, &debug_session_id, &before, &config, "effort");
-            }
-
-            Request::SetContextWindow { tokens } => {
-                let before = model_snapshot(&config);
-                let model = config.effective_model();
-                lines = capabilities::set_context_window(&mut config, &model, tokens);
-                record_model_change(
-                    &mut debug,
-                    &debug_session_id,
-                    &before,
-                    &config,
-                    "context_window",
-                );
-            }
-
-            Request::SetModel { model, provider } => {
-                let before = model_snapshot(&config);
-                lines = capabilities::set_model(
-                    &mut config,
-                    &mut wiring,
-                    &state_store,
-                    &model,
-                    provider.as_deref(),
-                );
-                record_model_change(&mut debug, &debug_session_id, &before, &config, "model");
-            }
-
-            Request::Login {
-                provider,
-                api_key,
-                api_base,
-            } => {
-                // 目录的**第一手来源是端点本身**（`fetch_models` 自带 5s 超时）；拉不到（超时 / 401 / 空目录 / 该端点无此接口）时**回落到内置种子**（[`ProviderRegistry::seed_catalog`]）；两条路径的收尾一致：目录进 registry 缓存。
-                match capabilities::resolve_login_base(&config, &provider, api_base.as_deref()) {
-                    Err(msg) => lines = msg,
-                    Ok(base) => {
-                        // Esc 可打断这次拉取（命令不过 `BasicLoop`，没人读 `Boundary`）；取消 = **什么也不改**。
-                        match cancel_on_abort(
-                            ProviderRegistry::fetch_models(&base, &api_key),
-                            &mut boundary_rx,
-                        )
-                        .await
-                        {
-                            None => {
-                                crate::log_line(
-                                    config.log_path(),
-                                    "Login cancelled by user (Esc) — nothing changed",
-                                );
-                                lines = vec!["Login cancelled. Nothing was changed.".to_string()];
-                            }
-                            Some(fetched) => {
-                                let mut catalog = match fetched {
-                                    FetchModelsResult::Success(models) if !models.is_empty() => {
-                                        // **先过滤再选起始模型**：目录里可能有本仓用不了的模型（实测 MiMo 把语音模型排在最前，而在 chat 端点上必然 400）。
-                                        Some(config.registry.filter_catalog(&base, models))
-                                    }
-                                    FetchModelsResult::Success(_) => {
-                                        crate::log_line(
-                                            config.log_path(),
-                                            &format!("login {base}: empty model list"),
-                                        );
-                                        None
-                                    }
-                                    FetchModelsResult::AuthError(e) => {
-                                        crate::log_line(
-                                            config.log_path(),
-                                            &format!("login {base}: auth error: {e}"),
-                                        );
-                                        None
-                                    }
-                                    FetchModelsResult::NetworkError(e) => {
-                                        crate::log_line(
-                                            config.log_path(),
-                                            &format!("login {base}: network error: {e}"),
-                                        );
-                                        None
-                                    }
-                                };
-                                // 过滤后可能**一条不剩** —— 那等同于「拉不到目录」⇒ 走种子回落。
-                                if catalog.as_ref().is_some_and(|c| c.is_empty()) {
-                                    catalog = None;
-                                }
-                                // 目录拉不到时**回落到内置种子**：种子是模型名的兜底来源，不是主来源（构造时已进 `model_cache`，故不需再写一次）。
-                                if catalog.is_none() {
-                                    catalog = config.registry.seed_catalog(&provider).map(|seed| {
-                                        seed.iter()
-                                            .map(|(id, window)| ApiModel {
-                                                id: (*id).to_string(),
-                                                owned_by: None,
-                                                name: None,
-                                                context_window: Some(*window),
-                                            })
-                                            .collect()
-                                    });
-                                }
-                                lines = capabilities::login(
-                                    &mut config,
-                                    &mut wiring,
-                                    &state_store,
-                                    &provider,
-                                    &api_key,
-                                    api_base.as_deref(),
-                                    catalog.as_deref(),
-                                );
-                                if let Some(models) = catalog {
-                                    let mut cache = ModelCache::new();
-                                    cache.insert(base.trim_end_matches('/').to_string(), models);
-                                    config.registry.apply_model_cache(cache);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Request::Logout => {
-                lines = capabilities::logout(&mut config, &mut wiring, &state_store);
-            }
-
-            Request::NewSession => {
-                // **清理点（`/new`）**：必须在换会话**之前**记住**旧**会话 id —— 注册表条目按**启动时**的槽值打标签，拿新 id 去清理会**打空**。
-                let old_session = background_session_id(backgrounds.as_ref());
-                // 旧会话整体作废 ⇒ 杀它的后台命令进程组 + 删它的落盘目录；落在换会话**之前**。
-                if let Some(session) = old_session.as_deref() {
-                    discard_session_backgrounds(backgrounds.as_ref(), session);
-                }
-                lines = capabilities::new_session(&mut wiring).await;
-                // **定时循环随会话作废**：循环归 session，新会话没有定时器、旧的那条便无主语；不静默继承（`/new` 想的是「重新开始」）。
-                loop_state = None;
-                // 新会话 = 新的会话起点（状态行的时长据此重置）。
-                session_started = Instant::now();
-                // 换会话也换了文件 —— 刷新给 `main` 的退出提示快照。
-                session_path.record(wiring.session_path());
-                // 清单真值跟随会话文件：只换内部路径，`todo` 工具持有的 `Arc` 不变 ⇒ 不需要重建工具表。
-                factory.todo().retarget(wiring.session_path());
-                // `/new` **切新 debug 文件**（旧文件自然结束），并开一个新的 run。
-                if let Some(sink) = debug.as_mut() {
-                    if let Some(path) = sink.path_for_session(wiring.session_path()) {
-                        sink.switch_file(&path);
-                    }
-                    debug_run += 1;
-                    sink.begin_run(debug_run, crate::unix_now_ms());
-                    debug_session_id = ys_wiring::session_id_for(wiring.session_path());
-                    if let Some(trace) = &model_trace {
-                        trace.attach(sink.handle(), debug_session_id.clone());
-                    }
-                    crate::emit_run_start(
-                        sink,
-                        &config,
-                        wiring.session_path(),
-                        &debug_session_id,
-                        &debug_tools,
-                    );
-                }
-            }
-
-            Request::ClearSession => {
-                // **清理点（`/clear`）**：与 `/new` 完全一致 —— 旧会话整体作废（进程组要杀、落盘目录要删），且必须在换会话**之前**取旧 id。
-                let old_session = background_session_id(backgrounds.as_ref());
-                if let Some(session) = old_session.as_deref() {
-                    discard_session_backgrounds(backgrounds.as_ref(), session);
-                }
-                let (out_lines, ok) = capabilities::clear_session(&mut wiring).await;
-                lines = out_lines;
-                // 与 `/new` 同理：循环归 session，清理即作废。
-                loop_state = None;
-                // 新会话 = 新的会话起点（状态行的时长据此重置）。
-                session_started = Instant::now();
-                // 换会话也换了文件 —— 刷新给 `main` 的退出提示快照。
-                session_path.record(wiring.session_path());
-                // `/clear` 同理：清理后的会话清单从空开始。
-                factory.todo().retarget(wiring.session_path());
-                // 与 `/new` 一样切新 debug 文件（旧文件自然结束）并开一个新的 run。
-                if let Some(sink) = debug.as_mut() {
-                    if let Some(path) = sink.path_for_session(wiring.session_path()) {
-                        sink.switch_file(&path);
-                    }
-                    debug_run += 1;
-                    sink.begin_run(debug_run, crate::unix_now_ms());
-                    debug_session_id = ys_wiring::session_id_for(wiring.session_path());
-                    if let Some(trace) = &model_trace {
-                        trace.attach(sink.handle(), debug_session_id.clone());
-                    }
-                    crate::emit_run_start(
-                        sink,
-                        &config,
-                        wiring.session_path(),
-                        &debug_session_id,
-                        &debug_tools,
-                    );
-                }
-                // **只在成功时清屏**：失败时清屏会出现「屏空了、历史其实还在」；`session_event` 排在 `Output` 之前（I2）。
-                if ok {
-                    session_event = Some(Outbound::SessionCleared);
-                }
-            }
-
-            Request::Compact => {
-                // 窗口与策略都取自 `config` —— 与 agent 每回合用的那份同源。
-                let policy = config.compact_policy();
-                // 固定开销取自 **agent 自己持有的** `limits` ⇒ 与自动压缩**同一口径**。
-                let fixed = agent.fixed_prompt_tokens();
-                // 活对话的 system（同理取自 agent）⇒ 摘要请求复用前缀、命中 KV cache。
-                let live_system = agent.system_prompt().map(str::to_string);
-                let window = config.effective_context_window();
-
-                // **开始提示必须先于这次 `await` 落地**：摘要是独立模型调用（实测数十秒），攒到 `lines` 里与收场行一起发就等于压缩全程冻住屏幕；压不了的情形**不得**先打「正在压缩」。
-                match capabilities::compact_opening(&wiring, &policy, window, fixed) {
-                    CompactOpening::Blocked(blocked) => lines = blocked,
-                    CompactOpening::Start(opening) => {
-                        send_or_flush(
-                            &out_tx,
-                            Outbound::Output(opening),
-                            &mut debug,
-                            &stats,
-                            run_rounds,
-                        )
-                        .await?;
-                        lines = capabilities::compact(
-                            &mut wiring,
-                            &policy,
-                            window,
-                            fixed,
-                            live_system.as_deref(),
-                        )
-                        .await;
-                    }
-                }
-            }
-
-            Request::Export { path } => {
-                lines = capabilities::export(&wiring, path);
-            }
-
-            Request::ListSessions => {
-                match wiring.sessions_dir_path() {
-                    // I13：内存会话不可恢复 —— **只**提示，不发列表（不弹浮层）。
-                    None => {
-                        lines = vec![
-                            "Cannot list sessions: this session is not persisted.".to_string(),
-                        ];
-                    }
-                    // I4：**空列表也要发** —— UI 据此提示「没有可恢复的会话」。
-                    Some(dir) => {
-                        session_event =
-                            Some(Outbound::SessionList(capabilities::list_sessions(dir)));
-                    }
-                }
-            }
-
-            Request::ResumeSession { target } => {
-                // `/resume` 前后的会话路径：相同 ⇒ 追加同一文件；不同 ⇒ 切文件。
-                let path_before = wiring.session_path().map(Path::to_path_buf);
-                // **清理点（`/resume`）**：记住**旧**会话 id —— 恢复成功后槽里就是新 id，旧会话的命令要按旧 id 才能命中。
-                let old_session = background_session_id(backgrounds.as_ref());
-                let (out_lines, resumed) =
-                    capabilities::resume_session(&mut config, &mut wiring, &state_store, &target)
-                        .await;
-                lines = out_lines;
-                if let Some(r) = resumed {
-                    // **`--resume` 不自动续跑**（`loop_state` 从不落盘）；但**同路径不是「换会话」**：批到同一文件时只开新 run，工作区未变、循环依旧有效 ⇒ **保留**。
-                    let switched = wiring.session_path().map(Path::to_path_buf) != path_before;
-                    if switched && loop_state.take().is_some() {
-                        lines.push(
-                            "Loop stopped (session changed). Use /loop to restart.".to_string(),
-                        );
-                    }
-                    // 目标会话与当前会话**不同** ⇒ 旧会话的后台命令对新工作区无意义 ⇒ 杀掉；同一会话 ⇒ 不动，否则会杀掉本会话自己的命令。
-                    if let Some(old) = old_session.as_deref()
-                        && background_session_id(backgrounds.as_ref()).as_deref() != Some(old)
-                    {
-                        kill_background_session(backgrounds.as_ref(), old);
-                    }
-                    // **I9：thinking 三方真值必须一次对齐** —— `thinking_visible` **每回合末无条件写进 meta**，只改 UI 真值而漏了它 ⇒ 切换后第一个回合就把旧会话的值写进新会话 meta。
-                    thinking_visible = r.thinking_visible;
-                    // 决策 5：`TurnStats` 由目标 meta 重新播种；`turns` 是「本**进程**回合序」，**不归零** —— 两者语义不同，刻意分叉。
-                    stats = crate::seed_stats(&wiring);
-                    session_started = Instant::now();
-                    // **I3：会话路径快照必须刷新** —— 否则退出提示仍指向旧会话。
-                    session_path.record(wiring.session_path());
-                    // 清单真值跟随目标会话文件（`/resume` 把清单也一起恢复）。
-                    factory.todo().retarget(wiring.session_path());
-                    // 按目标 meta 记录重建 agent（工具表 + working_dir + system prompt 一起换）；四情形见 [`apply_resumed_workspace`]。
-                    if let Some(msg) = apply_resumed_workspace(
-                        &factory,
-                        &mut agent,
-                        &mut config,
-                        &mut subagent,
-                        &mut exec,
-                        &worktree,
-                        &default_workspace,
-                        r.workspace.as_deref(),
-                        r.agent.as_deref(),
-                    ) {
-                        lines.push(msg);
-                    }
-                    // 同一 session ⇒ 追加同一文件；跨 session ⇒ 切到目标会话的 debug 文件。
-                    if let Some(sink) = debug.as_mut() {
-                        let path_after = wiring.session_path().map(Path::to_path_buf);
-                        if path_after != path_before
-                            && let Some(path) = sink.path_for_session(path_after.as_deref())
-                        {
-                            sink.switch_file(&path);
-                        }
-                        debug_run += 1;
-                        sink.begin_run(debug_run, crate::unix_now_ms());
-                        debug_session_id = ys_wiring::session_id_for(path_after.as_deref());
-                        if let Some(trace) = &model_trace {
-                            trace.attach(sink.handle(), debug_session_id.clone());
-                        }
-                        crate::emit_run_start(
-                            sink,
-                            &config,
-                            path_after.as_deref(),
-                            &debug_session_id,
-                            &debug_tools,
-                        );
-                    }
-                    session_event = Some(Outbound::SessionResumed {
-                        summary: r.summary,
-                        thinking_visible: r.thinking_visible,
-                        history: r.history,
-                    });
-                }
+                break;
             }
         }
-
-        // 会话出站必须抢在 `Output` 之前（I2）—— `SessionResumed` 的清屏会吃掉其后紧跟的提示。
-        if let Some(msg) = session_event {
-            send_or_flush(&out_tx, msg, &mut debug, &stats, run_rounds).await?;
+        // 回合记账：只有**真正要起的回合**才计入预算（收卷回合不在循环内，故不计）。
+        if let Some(g) = goal.as_mut() {
+            g.consume();
         }
-
-        // 命令输出走 transcript（设计 §5：命令期间的诊断 → `Outbound::Output`）。
-        if !lines.is_empty() {
-            send_or_flush(
-                &out_tx,
-                Outbound::Output(lines.join("\n")),
-                &mut debug,
-                &stats,
-                run_rounds,
-            )
-            .await?;
+        // 无清单提醒（§5.2）：只在「有目标 且 清单从未写过」时取前缀 —— 它**不放行也不叫停**，只改输入文案。
+        let plan_prefix = if let Some(g) = goal.as_mut() {
+            if st.todo_store.snapshot().is_empty() {
+                g.plan_remind()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // 追问回合的占位输入，**与 `-p` / `--json` 共用同一份判据**（[`crate::todo_inject::follow_up_text`]）；不「先 append 一块、再另传一份占位输入」—— 那会让模型同时看到清单块与「git 历史变了」两句互相矛盾的话。
+        let follow_up = Message {
+            role: Role::Harness,
+            content: vec![ContentBlock::Text {
+                text: crate::todo_inject::follow_up_text(
+                    &st.todo_store,
+                    &mut st.last_injected_rev,
+                    st.wiring.session_messages(),
+                    plan_prefix,
+                ),
+            }],
+        };
+        // 每回合一条进展报账（D-B）：只走 transcript 的 `lines`，不直接发 `Outbound` —— 那个信道**有界**，而本处没有并发消费者。
+        if let Some(g) = goal.as_ref() {
+            lines.push(format!(
+                "目标推进中：已用 {}/{} 回合",
+                g.turns(),
+                crate::goal_state::GOAL_TURN_CAP
+            ));
         }
-
-        // 每个请求处理完刷新快照（状态行不滞后），且**必须走 `build_view_with_loop`** —— 裸 `build_view` 会把 `loop_state` 填回 `None`，`/loop` 刚设好就被自己下一帧抹掉。
-        let view = build_view_with_loop(
-            &config,
-            &agent,
-            &wiring,
-            &config.registry,
-            &state_store,
-            &stats,
-            session_started,
-            theme,
-            loop_state.as_ref().map(|s| s.view(false)),
-            None,
-            panel_view(&todo_store, subagent.as_ref()),
-            agent_view(&config, &factory.roles()),
-        );
-        last_view = Some(view.clone());
-        // 侧栏基线同上（`last_view` / `last_panel` 必须同进）。
-        last_panel = Some(view.panel.clone());
-        send_or_flush(
-            &out_tx,
-            Outbound::View(view),
-            &mut debug,
-            &stats,
-            run_rounds,
-        )
-        .await?;
+        // 占位输入没有用户原文 ⇒ 标题素材传 `None`（不能拿它当标题）。
+        last_outcome = st.run_chain(follow_up, None).await?;
+        advance_state.used = advance_state.used.saturating_add(1);
     }
+    Ok(final_plan_lines)
+}
+
+/// 登录时从端点拉回的目录：过滤后仍为空 / 拉失败 ⇒ `None`（由调用方回落种子）。
+fn login_catalog(
+    config: &mut Config,
+    base: &str,
+    fetched: FetchModelsResult,
+) -> Option<Vec<ApiModel>> {
+    match fetched {
+        FetchModelsResult::Success(models) if !models.is_empty() => {
+            // **先过滤再选起始模型**：目录里可能有本仓用不了的模型（实测 MiMo 把语音模型排在最前，而在 chat 端点上必然 400）。
+            Some(config.registry.filter_catalog(base, models))
+        }
+        FetchModelsResult::Success(_) => {
+            crate::log_line(
+                config.log_path(),
+                &format!("login {base}: empty model list"),
+            );
+            None
+        }
+        FetchModelsResult::AuthError(e) => {
+            crate::log_line(config.log_path(), &format!("login {base}: auth error: {e}"));
+            None
+        }
+        FetchModelsResult::NetworkError(e) => {
+            crate::log_line(
+                config.log_path(),
+                &format!("login {base}: network error: {e}"),
+            );
+            None
+        }
+    }
+}
+
+/// 内置种子目录（模型名的兜底来源）。
+fn seed_catalog(config: &Config, provider: &str) -> Option<Vec<ApiModel>> {
+    config.registry.seed_catalog(provider).map(|seed| {
+        seed.iter()
+            .map(|(id, window)| ApiModel {
+                id: (*id).to_string(),
+                owned_by: None,
+                name: None,
+                context_window: Some(*window),
+            })
+            .collect()
+    })
 }
 
 /// 把 `Esc` 的 `Boundary::Abort` 接到一条**不属于回合**的 future 上（命令不经 `BasicLoop`，没有轮边界读 `Boundary`）；`Abort` 先到 ⇒ `None` 且 **future 被 drop**（调用方必须遵守「取消不改任何状态」），`Steer` / `Deferred` 丢弃。
@@ -1798,63 +1898,78 @@ async fn run_turn_chain(
     // 外层 `Err` = UI 已收摊（出站失败）⇒ 退出；内层 `TurnOutcome` 的 `Err` 只是本回合模型/工具失败，app 继续；返回值交给调用方（追问判据需要 `StopReason`）。
     match run_turn_once(&mut ctx, AgentInput::new(message)).await {
         Ok(outcome) => {
-            // 用**引用**匹配：`outcome` 整个要交出去，不能在这里被消费。
-            match &outcome {
-                Ok(result) => {
-                    ctx.stats.record_result(result);
-                    // 与上面的 usage 同一位置 ⇒ 两个统计覆盖同一批回合；**失败回合也计入**（模型跑过了就是占用了墙钟）。
-                    ctx.stats.record_elapsed(ctx.request_started.elapsed());
-                    // 回合末写穿 meta（title/model/tokens/thinking，三模式共用）。
-                    let model = ctx.wiring.model_id().map(str::to_string);
-                    // 工作区从**跨生命周期句柄**读（`/resume` 可改），不取启动期局部量。
-                    let ws = worktree.get();
-                    if let Err(e) = crate::finalize_turn_meta(
-                        ctx.wiring,
-                        raw_user_text.as_deref(),
-                        ctx.config.provider.as_deref(),
-                        model.as_deref(),
-                        Some(ctx.thinking_visible),
-                        // TUI 模式：档位随回合末写穿会话 meta。
-                        Some(ctx.config.effort),
-                        // 角色三态：写的是 `meta_agent`（`--agent` 只改 `current_agent` ⇒ 不写回 meta，D14）。
-                        Some(ctx.config.meta_agent.as_deref()),
-                        ws.as_ref().map(|b| b.path.as_path()),
-                        // 启动 cwd 三模式都写（与工作区绑定无关，仅供外部工具筛选会话）。
-                        Some(ctx.config.cwd.as_path()),
-                        ctx.stats,
-                    )
-                    .await
-                    {
-                        crate::log_line(
-                            ctx.config.log_path(),
-                            &format!("failed to persist session meta: {e}"),
-                        );
-                    }
-                }
-                // UI 已经看到 Error 行 ⇒ 这里不再往 transcript 重复刷一条，只落日志；回合失败**不向上传播**，但**时长要计入**。
-                Err(e) => {
-                    ctx.stats.record_elapsed(ctx.request_started.elapsed());
-                    crate::log_line(
-                        ctx.config.log_path(),
-                        &format!("turn {} failed: {e}", ctx.turns),
-                    );
-                }
-            }
+            settle_turn_chain(&mut ctx, &outcome, raw_user_text.as_deref(), worktree).await;
             Ok(outcome)
         }
         Err(e) => {
-            let rounds = *ctx.run_rounds;
-            let usage = ctx.stats.cumulative_usage();
-            if let Some(sink) = ctx.debug.as_deref_mut() {
-                sink.flush_run(crate::debug_log::RunEndMeta {
-                    stop_reason: "RunFailed",
-                    rounds,
-                    exit_code: 1,
-                    usage: Some(&usage),
-                });
-            }
+            flush_turn_chain_failure(&mut ctx);
             Err(e)
         }
+    }
+}
+
+/// 成功拿到 [`TurnOutcome`] 后的记账与写穿 meta；失败回合只落日志（UI 已看到 Error 行）。
+async fn settle_turn_chain(
+    ctx: &mut TurnCtx<'_>,
+    outcome: &TurnOutcome,
+    raw_user_text: Option<&str>,
+    worktree: &WorktreeHandle,
+) {
+    // 用**引用**匹配：`outcome` 整个要交出去，不能在这里被消费。
+    match outcome {
+        Ok(result) => {
+            ctx.stats.record_result(result);
+            // 与上面的 usage 同一位置 ⇒ 两个统计覆盖同一批回合；**失败回合也计入**（模型跑过了就是占用了墙钟）。
+            ctx.stats.record_elapsed(ctx.request_started.elapsed());
+            // 回合末写穿 meta（title/model/tokens/thinking，三模式共用）。
+            let model = ctx.wiring.model_id().map(str::to_string);
+            // 工作区从**跨生命周期句柄**读（`/resume` 可改），不取启动期局部量。
+            let ws = worktree.get();
+            if let Err(e) = crate::finalize_turn_meta(
+                ctx.wiring,
+                raw_user_text,
+                ctx.config.provider.as_deref(),
+                model.as_deref(),
+                Some(ctx.thinking_visible),
+                // TUI 模式：档位随回合末写穿会话 meta。
+                Some(ctx.config.effort),
+                // 角色三态：写的是 `meta_agent`（`--agent` 只改 `current_agent` ⇒ 不写回 meta，D14）。
+                Some(ctx.config.meta_agent.as_deref()),
+                ws.as_ref().map(|b| b.path.as_path()),
+                // 启动 cwd 三模式都写（与工作区绑定无关，仅供外部工具筛选会话）。
+                Some(ctx.config.cwd.as_path()),
+                ctx.stats,
+            )
+            .await
+            {
+                crate::log_line(
+                    ctx.config.log_path(),
+                    &format!("failed to persist session meta: {e}"),
+                );
+            }
+        }
+        // UI 已经看到 Error 行 ⇒ 这里不再往 transcript 重复刷一条，只落日志；回合失败**不向上传播**，但**时长要计入**。
+        Err(e) => {
+            ctx.stats.record_elapsed(ctx.request_started.elapsed());
+            crate::log_line(
+                ctx.config.log_path(),
+                &format!("turn {} failed: {e}", ctx.turns),
+            );
+        }
+    }
+}
+
+/// UI 已收摊（出站失败）时的 debug 收尾：与 [`flush_debug`] 同一组字段。
+fn flush_turn_chain_failure(ctx: &mut TurnCtx<'_>) {
+    let rounds = *ctx.run_rounds;
+    let usage = ctx.stats.cumulative_usage();
+    if let Some(sink) = ctx.debug.as_deref_mut() {
+        sink.flush_run(crate::debug_log::RunEndMeta {
+            stop_reason: "RunFailed",
+            rounds,
+            exit_code: 1,
+            usage: Some(&usage),
+        });
     }
 }
 
@@ -1978,168 +2093,19 @@ async fn run_turn_once(
     let background = ctx
         .backgrounds
         .map(|context| (context.tasks().clone(), context.session_id()));
-    let outcome = {
-        // 模型取**共享所有权**副本（异步派发的后台任务要 `'static`），且在 `ports()` 的可变借用之前取。
-        let model_arc = ctx.wiring.model_arc();
-        let ports = ctx.wiring.ports();
-        ports.events.begin_turn(*ctx.turns);
-        // 本回合专属的边界源：`Abort` 的标志位随回合作废。
-        let boundary = Arc::new(QueueBoundarySource::new());
-        // 把上回合末尾没取走的 `Steer` 交给本回合（用户输入不能丢 —— 见函数头的排空契约）。
-        for b in carry_over.drain(..) {
-            boundary.push(b);
-        }
-        // 绑定本回合的**后台结果投递落点**（RAII：函数体内多处 `?` 提前返回，手动解绑必漏）；守卫在本块末尾 drop，早于回合末事件排空 ⇒ 排空期间不再有新投递。
-        let _bg_binding = background
-            .as_ref()
-            .map(|(tasks, _)| tasks.bind_deferred(boundary.clone()));
-        // 上一回合（或落点未绑的那一瞬）落下的完成项**一次取完**：欠下的结果一次带完比再起几轮便宜，且限流会让「唤醒只在新终态时发」变成死角；取出的条目已被认领（`InFlight`）⇒ 每条都必须落状态。
-        if let Some((tasks, session)) = background.as_ref() {
-            for candidate in tasks.take_completions(session) {
-                boundary.push(Boundary::Deferred {
-                    handle: candidate.handle.label(),
-                    message: render_completion(&candidate),
-                });
-                tasks.finish_delivery(candidate.handle, true);
-            }
-        }
-        // **上一回合遗留的子 agent 结果一次性补投**：子 agent 是分离任务，回合结束后仍会继续跑（实测 2~6 分钟才落盘）⇒ 不补投那结果就永远沉底；与后台命令补投同形但**不限流**（数量由 `DEFAULT_MAX_DISPATCHES_PER_TURN` 封顶）。
-        if let Some(s) = ctx.subagent {
-            for (handle, message) in s.take_pending_results() {
-                boundary.push(Boundary::Deferred { handle, message });
-            }
-        }
-        // subagent：每回合造一份 runner（派发计数器天然 per-turn）；父边界源与 `AgentPorts` 共用同一份 `Arc` ⇒ 子 agent 的中止状态透传；**守卫必须绑在具名变量上活到块末**，写 `_` 会立即 drop ⇒ 后半程的完成项只能白等一个回合。
-        let _subagent_binding = ctx.subagent.map(|s| s.bind_results(boundary.clone()));
-        let runner = ctx.subagent.map(|s| {
-            s.make_runner(
-                Some(ctx.config),
-                model_arc.clone(),
-                ctx.subagent_totals.clone(),
-                Some(boundary.clone()),
-            )
-        });
-        let mut agent_ports = AgentPorts::new(
-            ports.model,
-            ports.session,
-            ports.events,
-            Some(boundary.clone()),
-        );
-        if let Some(r) = &runner {
-            agent_ports = agent_ports.with_subagent(r);
-        }
-        let turn = ctx.agent.run_turn(input, agent_ports);
-        tokio::pin!(turn);
-        // 预算计时器**只允许触发一次**：到点后置位，`select!` 的 `if` 前置条件随即禁用该分支（否则 `sleep_until` 持续 Ready ⇒ 忙等 + 重复发说明行）。
-        let mut budget_exhausted = false;
-        loop {
-            tokio::select! {
-                result = &mut turn => break result,
-                // **必须用 `Some(..) = …` 模式形式**：信道关闭后 `recv()` 立即返回 `None`，裸分支会让 select 每次都立刻选中它 → 忙等；模式不匹配时 tokio **禁用**该分支。
-                Some(env) = ctx.sink_rx.recv() => {
-                    count_round(&env, &mut observed_rounds);
-                    crate::observe_event(
-                        ctx.debug.as_deref_mut(),
-                        &mut clock,
-                        &env,
-                        ctx.debug_session_id,
-                        ctx.log_path.as_deref(),
-                    );
-                    send(ctx.out_tx, Outbound::Event(env)).await?;
-                    push_panel_if_changed(
-                        ctx.todo,
-                        ctx.subagent,
-                        &mut *ctx.last_view,
-                        &mut *ctx.last_panel,
-                        &mut *ctx.last_push,
-                        ctx.out_tx,
-                    )
-                    .await?;
-                }
-                // 轮边界中途插话 / 中止：UI 写信道 ②，这里泵进 `BoundarySource`，由 `BasicLoop` 在轮边界拉取。
-                Some(b) = ctx.boundary_rx.recv() => {
-                    if matches!(&b, Boundary::Abort) {
-                        // **清理点（abort）**：本会话的后台命令进程组一律杀掉（按会话过滤 ⇒ 别的会话不受影响）。
-                        if let Some((tasks, session)) = background.as_ref() {
-                            tasks.kill_all(session);
-                        }
-                        if let Some(sink) = ctx.debug.as_deref_mut() {
-                            crate::record_boundary(
-                                sink,
-                                ctx.debug_session_id,
-                                Some(*ctx.turns),
-                                "enqueued",
-                                "abort",
-                                Some("ui"),
-                            );
-                        }
-                    }
-                    boundary.push(b)
-                }
-                // wall-clock 预算到点：**先**发说明行，**再**向本回合的边界源 push `Abort`；该回合以 `Cancelled` 收场。
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(ctx.deadline)),
-                    if !budget_exhausted => {
-                    budget_exhausted = true;
-                    let secs = ctx.config.max_turn_duration().as_secs();
-                    send(ctx.out_tx, Outbound::Output(format!(
-                        "budget exhausted: wall-clock budget of {secs}s elapsed — aborting this turn"
-                    ))).await?;
-                    boundary.push(Boundary::Abort);
-                    // **清理点（回合预算到点）**：语义与 abort 一致 —— 本会话的后台命令进程组一律杀掉。
-                    if let Some((tasks, session)) = background.as_ref() {
-                        tasks.kill_all(session);
-                    }
-                    if let Some(sink) = ctx.debug.as_deref_mut() {
-                        crate::record_boundary(
-                            sink,
-                            ctx.debug_session_id,
-                            Some(*ctx.turns),
-                            "enqueued",
-                            "abort",
-                            Some("budget"),
-                        );
-                    }
-                }
-            }
-        }
-    };
+    let outcome = drive_turn(
+        ctx,
+        input,
+        carry_over,
+        &mut clock,
+        &mut observed_rounds,
+        background.as_ref(),
+    )
+    .await?;
     // 子 agent 的 usage **上卷**（预算独立、记账上卷）：追加进 `RunResult.usage` ⇒ 下游看到真实总消耗。
-    let outcome = match outcome {
-        Ok(mut r) => {
-            let (subagent, subagent_cache) = ctx.subagent_totals.drain();
-            // 缓存读数也要上卷：`subagent_cache` 是**逐次**累加出来的 `(hit, miss)`，不能从聚合 `Usage` 派生（那里的 `input` 对没上报的子调用也累加过，减法会把它们算成未命中）。
-            if let Some((hit, miss)) = subagent_cache {
-                r.cache_reading = Some(match r.cache_reading {
-                    Some((h, m)) => (h.saturating_add(hit), m.saturating_add(miss)),
-                    None => (hit, miss),
-                });
-            }
-            r.usage = r.usage + subagent;
-            Ok(r)
-        }
-        Err(e) => Err(e),
-    };
+    let outcome = roll_up_subagent_usage(ctx, outcome);
     // **回合结束后必须排空事件信道**：`select!` 的分支选择是随机的，可能先选中 `turn` 分支而把 `RunFinished` 留在信道里（UI 的 `is_turning` 不复位、摘要不显示）；生产者已停，`try_recv` 排到 `Empty` 即止。
-    while let Ok(env) = ctx.sink_rx.try_recv() {
-        count_round(&env, &mut observed_rounds);
-        crate::observe_event(
-            ctx.debug.as_deref_mut(),
-            &mut clock,
-            &env,
-            ctx.debug_session_id,
-            ctx.log_path.as_deref(),
-        );
-        send(ctx.out_tx, Outbound::Event(env)).await?;
-        push_panel_if_changed(
-            ctx.todo,
-            ctx.subagent,
-            &mut *ctx.last_view,
-            &mut *ctx.last_panel,
-            &mut *ctx.last_push,
-            ctx.out_tx,
-        )
-        .await?;
-    }
+    drain_turn_events(ctx, &mut clock, &mut observed_rounds).await?;
     // 兜底：`RoundStarted` 已开轮、终局事件却没跟到时仍落一行 —— 排障时「跑了但没读数」比「读数为 0」更难查；落点取**装配期冻结**的路径（此时进程环境可能已被改写）。
     if let Some(path) = ctx.log_path.as_deref() {
         for line in clock.take_lines() {
@@ -2168,8 +2134,263 @@ async fn run_turn_once(
     // 回合末读数行**不经 `Outbound::Output`**：transcript 只装对话与命令输出。
 
     // debug 侧的回合收尾（只进文件）：以 `Cancelled` 收场 ⇒ 补一条 `observed` —— 与 `enqueued` 一起才能区分「Abort 已投递」与「回合真看到了」。
+    record_turn_end_debug(
+        ctx,
+        &outcome,
+        rounds,
+        remaining,
+        &reading,
+        background.as_ref(),
+    );
+
+    Ok(outcome)
+}
+
+/// 起一个回合的 `run_turn` 并把事件流 / 边界消息 / 预算计时器交错泵完，返回该回合的原始结果。
+async fn drive_turn(
+    ctx: &mut TurnCtx<'_>,
+    input: AgentInput,
+    carry_over: Vec<Boundary>,
+    clock: &mut RoundClock,
+    observed_rounds: &mut u32,
+    background: Option<&(Arc<BackgroundTasks>, String)>,
+) -> Result<TurnOutcome, AppLoopError> {
+    // 模型取**共享所有权**副本（异步派发的后台任务要 `'static`），且在 `ports()` 的可变借用之前取。
+    let model_arc = ctx.wiring.model_arc();
+    let ports = ctx.wiring.ports();
+    ports.events.begin_turn(*ctx.turns);
+    // 本回合专属的边界源：`Abort` 的标志位随回合作废。
+    let boundary = Arc::new(QueueBoundarySource::new());
+    // 把上回合末尾没取走的 `Steer` 交给本回合（用户输入不能丢 —— 见函数头的排空契约）。
+    for b in carry_over {
+        boundary.push(b);
+    }
+    // 绑定本回合的**后台结果投递落点**（RAII：函数体内多处 `?` 提前返回，手动解绑必漏）；守卫在本块末尾 drop，早于回合末事件排空 ⇒ 排空期间不再有新投递。
+    let _bg_binding = background.map(|(tasks, _)| tasks.bind_deferred(boundary.clone()));
+    // 上一回合（或落点未绑的那一瞬）落下的完成项**一次取完**：欠下的结果一次带完比再起几轮便宜，且限流会让「唤醒只在新终态时发」变成死角；取出的条目已被认领（`InFlight`）⇒ 每条都必须落状态。
+    seed_pending_deliveries(&boundary, background, ctx.subagent);
+    // subagent：每回合造一份 runner（派发计数器天然 per-turn）；父边界源与 `AgentPorts` 共用同一份 `Arc` ⇒ 子 agent 的中止状态透传；**守卫必须绑在具名变量上活到块末**，写 `_` 会立即 drop ⇒ 后半程的完成项只能白等一个回合。
+    let _subagent_binding = ctx.subagent.map(|s| s.bind_results(boundary.clone()));
+    let runner = ctx.subagent.map(|s| {
+        s.make_runner(
+            Some(ctx.config),
+            model_arc.clone(),
+            ctx.subagent_totals.clone(),
+            Some(boundary.clone()),
+        )
+    });
+    let mut agent_ports = AgentPorts::new(
+        ports.model,
+        ports.session,
+        ports.events,
+        Some(boundary.clone()),
+    );
+    if let Some(r) = &runner {
+        agent_ports = agent_ports.with_subagent(r);
+    }
+    let turn = ctx.agent.run_turn(input, agent_ports);
+    tokio::pin!(turn);
+    // 预算计时器**只允许触发一次**：到点后置位，`select!` 的 `if` 前置条件随即禁用该分支（否则 `sleep_until` 持续 Ready ⇒ 忙等 + 重复发说明行）。
+    let mut budget_exhausted = false;
+    loop {
+        tokio::select! {
+            result = &mut turn => break Ok(result),
+            // **必须用 `Some(..) = …` 模式形式**：信道关闭后 `recv()` 立即返回 `None`，裸分支会让 select 每次都立刻选中它 → 忙等；模式不匹配时 tokio **禁用**该分支。
+            Some(env) = ctx.sink_rx.recv() => {
+                count_round(&env, observed_rounds);
+                crate::observe_event(
+                    ctx.debug.as_deref_mut(),
+                    clock,
+                    &env,
+                    ctx.debug_session_id,
+                    ctx.log_path.as_deref(),
+                );
+                send(ctx.out_tx, Outbound::Event(env)).await?;
+                push_panel_if_changed(
+                    ctx.todo,
+                    ctx.subagent,
+                    &mut *ctx.last_view,
+                    &mut *ctx.last_panel,
+                    &mut *ctx.last_push,
+                    ctx.out_tx,
+                )
+                .await?;
+            }
+            // 轮边界中途插话 / 中止：UI 写信道 ②，这里泵进 `BoundarySource`，由 `BasicLoop` 在轮边界拉取。
+            Some(b) = ctx.boundary_rx.recv() => {
+                pump_boundary(
+                    background,
+                    boundary.as_ref(),
+                    ctx.debug.as_deref_mut(),
+                    ctx.debug_session_id,
+                    *ctx.turns,
+                    b,
+                );
+            }
+            // wall-clock 预算到点：**先**发说明行，**再**向本回合的边界源 push `Abort`；该回合以 `Cancelled` 收场。
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(ctx.deadline)),
+                if !budget_exhausted => {
+                budget_exhausted = true;
+                exhaust_turn_budget(
+                    ctx.out_tx,
+                    ctx.config.max_turn_duration().as_secs(),
+                    boundary.as_ref(),
+                    background,
+                    ctx.debug.as_deref_mut(),
+                    ctx.debug_session_id,
+                    *ctx.turns,
+                )
+                .await?;
+            }
+        }
+    }
+}
+
+/// 把上一回合遗留的完成项一次性补投进本回合边界源（先后台命令、再子 agent，顺序即事件顺序）。
+fn seed_pending_deliveries(
+    boundary: &QueueBoundarySource,
+    background: Option<&(Arc<BackgroundTasks>, String)>,
+    subagent: Option<&crate::subagent::SubagentSetup>,
+) {
+    if let Some((tasks, session)) = background {
+        for candidate in tasks.take_completions(session) {
+            boundary.push(Boundary::Deferred {
+                handle: candidate.handle.label(),
+                message: render_completion(&candidate),
+            });
+            tasks.finish_delivery(candidate.handle, true);
+        }
+    }
+    // **上一回合遗留的子 agent 结果一次性补投**：子 agent 是分离任务，回合结束后仍会继续跑（实测 2~6 分钟才落盘）⇒ 不补投那结果就永远沉底；与后台命令补投同形但**不限流**（数量由 `DEFAULT_MAX_DISPATCHES_PER_TURN` 封顶）。
+    if let Some(s) = subagent {
+        for (handle, message) in s.take_pending_results() {
+            boundary.push(Boundary::Deferred { handle, message });
+        }
+    }
+}
+
+/// 预算到点：发说明行、向本回合边界源 push `Abort`、杀本会话后台进程组、记一条 debug。
+async fn exhaust_turn_budget(
+    out_tx: &mpsc::Sender<Outbound<CodingView>>,
+    secs: u64,
+    boundary: &QueueBoundarySource,
+    background: Option<&(Arc<BackgroundTasks>, String)>,
+    debug: Option<&mut DebugSink>,
+    session_id: &str,
+    turn: u32,
+) -> Result<(), AppLoopError> {
+    send(
+        out_tx,
+        Outbound::Output(format!(
+            "budget exhausted: wall-clock budget of {secs}s elapsed — aborting this turn"
+        )),
+    )
+    .await?;
+    boundary.push(Boundary::Abort);
+    // **清理点（回合预算到点）**：语义与 abort 一致 —— 本会话的后台命令进程组一律杀掉。
+    if let Some((tasks, session)) = background {
+        tasks.kill_all(session);
+    }
+    if let Some(sink) = debug {
+        crate::record_boundary(
+            sink,
+            session_id,
+            Some(turn),
+            "enqueued",
+            "abort",
+            Some("budget"),
+        );
+    }
+    Ok(())
+}
+
+/// 把子 agent 累计的 usage 与缓存读数上卷进 [`RunResult`]。
+fn roll_up_subagent_usage(ctx: &mut TurnCtx<'_>, outcome: TurnOutcome) -> TurnOutcome {
+    match outcome {
+        Ok(mut r) => {
+            let (subagent, subagent_cache) = ctx.subagent_totals.drain();
+            // 缓存读数也要上卷：`subagent_cache` 是**逐次**累加出来的 `(hit, miss)`，不能从聚合 `Usage` 派生（那里的 `input` 对没上报的子调用也累加过，减法会把它们算成未命中）。
+            if let Some((hit, miss)) = subagent_cache {
+                r.cache_reading = Some(match r.cache_reading {
+                    Some((h, m)) => (h.saturating_add(hit), m.saturating_add(miss)),
+                    None => (hit, miss),
+                });
+            }
+            r.usage = r.usage + subagent;
+            Ok(r)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// 生产者已停：`try_recv` 排到 `Empty` 即止（`select!` 可能先选中 `turn` 分支，把终局事件留在信道里）。
+async fn drain_turn_events(
+    ctx: &mut TurnCtx<'_>,
+    clock: &mut RoundClock,
+    observed_rounds: &mut u32,
+) -> Result<(), AppLoopError> {
+    while let Ok(env) = ctx.sink_rx.try_recv() {
+        count_round(&env, observed_rounds);
+        crate::observe_event(
+            ctx.debug.as_deref_mut(),
+            clock,
+            &env,
+            ctx.debug_session_id,
+            ctx.log_path.as_deref(),
+        );
+        send(ctx.out_tx, Outbound::Event(env)).await?;
+        push_panel_if_changed(
+            ctx.todo,
+            ctx.subagent,
+            &mut *ctx.last_view,
+            &mut *ctx.last_panel,
+            &mut *ctx.last_push,
+            ctx.out_tx,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// 把 UI 侧的边界消息泵进本回合边界源；`Abort` 额外杀本会话后台进程组并记一条 debug。
+fn pump_boundary(
+    background: Option<&(Arc<BackgroundTasks>, String)>,
+    boundary: &QueueBoundarySource,
+    debug: Option<&mut DebugSink>,
+    session_id: &str,
+    turn: u32,
+    b: Boundary,
+) {
+    if matches!(&b, Boundary::Abort) {
+        // **清理点（abort）**：本会话的后台命令进程组一律杀掉（按会话过滤 ⇒ 别的会话不受影响）。
+        if let Some((tasks, session)) = background {
+            tasks.kill_all(session);
+        }
+        if let Some(sink) = debug {
+            crate::record_boundary(
+                sink,
+                session_id,
+                Some(turn),
+                "enqueued",
+                "abort",
+                Some("ui"),
+            );
+        }
+    }
+    boundary.push(b);
+}
+
+/// 回合末 debug 落盘（只进文件，不进 transcript）。
+fn record_turn_end_debug(
+    ctx: &mut TurnCtx<'_>,
+    outcome: &TurnOutcome,
+    rounds: u32,
+    remaining: Duration,
+    reading: &str,
+    background: Option<&(Arc<BackgroundTasks>, String)>,
+) {
     if let Some(sink) = ctx.debug.as_deref_mut() {
-        if matches!(&outcome, Ok(r) if r.stop_reason == StopReason::Cancelled) {
+        if matches!(outcome, Ok(r) if r.stop_reason == StopReason::Cancelled) {
             crate::record_boundary(
                 sink,
                 ctx.debug_session_id,
@@ -2186,13 +2407,12 @@ async fn run_turn_once(
             rounds,
             ctx.request_started.elapsed(),
             remaining,
-            turn_cache(&outcome),
+            turn_cache(outcome),
         );
         // 回合级读数行只落 debug（不进 transcript / stderr）。
-        crate::record_run_reading(sink, ctx.debug_session_id, *ctx.turns, &reading);
+        crate::record_run_reading(sink, ctx.debug_session_id, *ctx.turns, reading);
         // 回合末的后台命令计数**只进 debug 日志**：不进模型上下文、不进 transcript。
         let running = background
-            .as_ref()
             .map(|(tasks, session)| tasks.running_handles(session).len())
             .unwrap_or(0);
         let mut bg_fields = serde_json::Map::new();
@@ -2206,8 +2426,6 @@ async fn run_turn_once(
             bg_fields,
         );
     }
-
-    Ok(outcome)
 }
 
 /// 命中已知 skill 时把消息**重写**为 `<skill name="…" location="…">正文</skill>` 信封，否则原样返回；**只替换首个 `Text` 块**（其余块原位保留 —— 重建消息会静默丢图），首块非 `Text` / 未知命令 / 正文读不出 ⇒ 整条不展开；**不缓存**正文（skill 目录可写，缓存会给出陈旧指令）。
@@ -2522,24 +2740,7 @@ mod tests {
         let agent = build_agent(ys_runtime::AgentBuilder::new())
             .build()
             .unwrap();
-
-        // `Config::from_env` 会 `getenv`，故须与 `env_lock` 下的 `set_var` 串行；锁**只圈住这次 `getenv`**，不跨 `.await`（`MutexGuard` 非 `Send`）；`env_prelocked = true` 表示调用方已持有这把不可重入的锁 ⇒ 直接取用。
-        let mut config = if env_prelocked {
-            Config::from_env().unwrap()
-        } else {
-            let _guard = crate::test_env::env_lock();
-            Config::from_env().unwrap()
-        };
-        config.registry.set_auth_override(tmp.join("auth.json"));
-        config.api_base = None;
-        config.api_key = None;
-        config.provider = None;
-        // 与生产侧同规：绑定到树时启动 cwd 就是树根；否则是共享工作区（`Config::from_env` 取 `current_dir()`，此处以临时目录顶替）。
-        config.cwd = worktree
-            .as_ref()
-            .map(|b| b.path.clone())
-            .unwrap_or_else(|| tmp.0.clone());
-        tweak(&mut config, &tmp.0);
+        let mut config = harness_config(&tmp, worktree.as_ref(), env_prelocked, tweak);
 
         let mut state_store = StateStore::new();
         state_store.set_override(tmp.join("state.json"));
@@ -2554,48 +2755,12 @@ mod tests {
 
         // `attach_backgrounds` 把会话槽同步到**当前**会话 ⇒ 工具、清理点、测试三方看到的会话 id 必然一致。
         let backgrounds = if with_backgrounds {
-            let tasks = Arc::new(BackgroundTasks::new(
-                tmp.join("bg-root"),
-                ys_tools_basic::BgLimits::default(),
-            ));
-            // 完成正文的渲染回调：生产侧由 `main` 装载，未装载则清扫不投递。
-            tasks.set_completion_renderer(ys_tools_basic::render_completion);
-            let slot = ys_tools_basic::SessionSlot::new("pending");
-            let context =
-                crate::backgrounds::BackgroundContext::new(Arc::clone(&tasks), slot.clone());
-            wiring.attach_session_slot(context.session().clone());
-            Some((tasks, slot, context))
+            Some(attach_harness_backgrounds(&mut wiring, &tmp))
         } else {
             None
         };
 
-        // 两条路径都必须持锁（都读环境变量）；**诊断输出的落点不看调用方环境** —— 写时再 `getenv` 会把本用例的读数行落进开发机或别的用例的目录。
-        let log_path = if env_prelocked && debug_flag {
-            crate::logging::log_dir().map(|dir| dir.join("yushan.log"))
-        } else {
-            Some(tmp.0.join("yushan.log"))
-        };
-        config.set_log_path(log_path);
-        let harness_log_dir = crate::logging::LogDir {
-            path: tmp.0.clone(),
-            source: crate::logging::LogDirSource::Override,
-        };
-        let mut debug = if env_prelocked {
-            let log_dir = if debug_flag {
-                // debug 开 = 调用方已用 `YUSHAN_LOG_DIR` 占住目录：沿用（与文本行同处）。
-                crate::logging::resolve_log_dir()
-            } else {
-                Some(harness_log_dir)
-            };
-            crate::debug_log::open_enabled(debug_flag, wiring.session_path(), log_dir.as_ref())
-        } else {
-            debug_assert!(!debug_flag, "debug-on 用例必须自行隔离 YUSHAN_LOG_DIR");
-            let _guard = crate::test_env::env_lock();
-            let _env = crate::test_env::EnvRestore::capture(&[crate::debug_log::DEBUG_ENV]);
-            // SAFETY: 持有 env_lock；默认关闭 debug 的 harness 不继承开发机环境。
-            unsafe { std::env::set_var(crate::debug_log::DEBUG_ENV, "0") };
-            crate::debug_log::open_enabled(false, wiring.session_path(), Some(&harness_log_dir))
-        };
+        let mut debug = open_harness_debug(&mut config, &wiring, &tmp, debug_flag, env_prelocked);
         if let Some(sink) = debug.as_mut() {
             let session_id = ys_wiring::session_id_for(wiring.session_path());
             crate::emit_run_start(sink, &config, wiring.session_path(), &session_id, &[]);
@@ -2619,30 +2784,7 @@ mod tests {
         let todo = ys_tools_todo::TodoStore::open(None);
 
         // 确定性 offline web、空 skill 目录、临时产物目录 —— 绝不碰真实 `~/.yushan`。
-        let factory = crate::assembly::AgentFactory::new(
-            WebConfig::offline(FetchedDir::Temp(tmp.join("fetched"))),
-            crate::skills::catalogue(Vec::new(), crate::skills::Budget::default()),
-            ys_component::RunLimits::default(),
-            Duration::from_secs(30),
-            Arc::new(crate::subagent::SubagentsDir::at(
-                tmp.join("subagents"),
-                false,
-            )),
-            todo.clone(),
-            {
-                // 纯内存 store：真实路径为空 ⇒ 不读盘；条目经 `add` 直接进镜像。
-                memory.as_ref().map(|entries| {
-                    let store = ys_tools_memory::MemoryStore::open(&[]);
-                    for entry in entries.iter() {
-                        store
-                            .add(&entry.id, &entry.text, entry.source.as_deref())
-                            .expect("纯内存 store 的 add 不会失败");
-                    }
-                    store
-                })
-            },
-            Arc::new(roles),
-        );
+        let factory = harness_factory(&tmp, todo.clone(), memory, roles);
         // 共享工作区 = harness 临时目录（生产侧是进程启动目录）。
         let default_workspace = tmp.0.clone();
 
@@ -4742,6 +4884,154 @@ mod tests {
         );
     }
 
+    /// harness 的 `Config`：`Config::from_env` 会 `getenv`，故须与 `env_lock` 下的 `set_var` 串行；锁**只圈住这次 `getenv`**，不跨 `.await`（`MutexGuard` 非 `Send`）；`env_prelocked = true` 表示调用方已持有这把不可重入的锁 ⇒ 直接取用。
+    fn harness_config(
+        tmp: &TempDir,
+        worktree: Option<&WorktreeBinding>,
+        env_prelocked: bool,
+        tweak: impl FnOnce(&mut Config, &PathBuf),
+    ) -> Config {
+        let mut config = if env_prelocked {
+            Config::from_env().unwrap()
+        } else {
+            let _guard = crate::test_env::env_lock();
+            Config::from_env().unwrap()
+        };
+        config.registry.set_auth_override(tmp.join("auth.json"));
+        config.api_base = None;
+        config.api_key = None;
+        config.provider = None;
+        // 与生产侧同规：绑定到树时启动 cwd 就是树根；否则是共享工作区（`Config::from_env` 取 `current_dir()`，此处以临时目录顶替）。
+        config.cwd = worktree
+            .map(|b| b.path.clone())
+            .unwrap_or_else(|| tmp.0.clone());
+        tweak(&mut config, &tmp.0);
+        config
+    }
+
+    /// 后台命令上下文（注册表 + 会话槽），并把会话槽同步进接线器。
+    fn attach_harness_backgrounds(
+        wiring: &mut Wiring,
+        tmp: &TempDir,
+    ) -> (
+        Arc<BackgroundTasks>,
+        ys_tools_basic::SessionSlot,
+        crate::backgrounds::BackgroundContext,
+    ) {
+        let tasks = Arc::new(BackgroundTasks::new(
+            tmp.join("bg-root"),
+            ys_tools_basic::BgLimits::default(),
+        ));
+        // 完成正文的渲染回调：生产侧由 `main` 装载，未装载则清扫不投递。
+        tasks.set_completion_renderer(ys_tools_basic::render_completion);
+        let slot = ys_tools_basic::SessionSlot::new("pending");
+        let context = crate::backgrounds::BackgroundContext::new(Arc::clone(&tasks), slot.clone());
+        wiring.attach_session_slot(context.session().clone());
+        (tasks, slot, context)
+    }
+
+    /// 两条路径都必须持锁（都读环境变量）；**诊断输出的落点不看调用方环境** —— 写时再 `getenv` 会把本用例的读数行落进开发机或别的用例的目录。
+    fn open_harness_debug(
+        config: &mut Config,
+        wiring: &Wiring,
+        tmp: &TempDir,
+        debug_flag: bool,
+        env_prelocked: bool,
+    ) -> Option<DebugSink> {
+        let log_path = if env_prelocked && debug_flag {
+            crate::logging::log_dir().map(|dir| dir.join("yushan.log"))
+        } else {
+            Some(tmp.0.join("yushan.log"))
+        };
+        config.set_log_path(log_path);
+        let harness_log_dir = crate::logging::LogDir {
+            path: tmp.0.clone(),
+            source: crate::logging::LogDirSource::Override,
+        };
+        if env_prelocked {
+            let log_dir = if debug_flag {
+                // debug 开 = 调用方已用 `YUSHAN_LOG_DIR` 占住目录：沿用（与文本行同处）。
+                crate::logging::resolve_log_dir()
+            } else {
+                Some(harness_log_dir)
+            };
+            crate::debug_log::open_enabled(debug_flag, wiring.session_path(), log_dir.as_ref())
+        } else {
+            debug_assert!(!debug_flag, "debug-on 用例必须自行隔离 YUSHAN_LOG_DIR");
+            let _guard = crate::test_env::env_lock();
+            let _env = crate::test_env::EnvRestore::capture(&[crate::debug_log::DEBUG_ENV]);
+            // SAFETY: 持有 env_lock；默认关闭 debug 的 harness 不继承开发机环境。
+            unsafe { std::env::set_var(crate::debug_log::DEBUG_ENV, "0") };
+            crate::debug_log::open_enabled(false, wiring.session_path(), Some(&harness_log_dir))
+        }
+    }
+
+    /// harness 的装配工厂：确定性 offline web、空 skill 目录、临时产物目录 —— 绝不碰真实 `~/.yushan`。
+    fn harness_factory(
+        tmp: &TempDir,
+        todo: Arc<ys_tools_todo::TodoStore>,
+        memory: Option<Vec<ys_tools_memory::MemoryEntry>>,
+        roles: Vec<crate::roles::RoleDef>,
+    ) -> crate::assembly::AgentFactory {
+        crate::assembly::AgentFactory::new(
+            WebConfig::offline(FetchedDir::Temp(tmp.join("fetched"))),
+            crate::skills::catalogue(Vec::new(), crate::skills::Budget::default()),
+            ys_component::RunLimits::default(),
+            Duration::from_secs(30),
+            Arc::new(crate::subagent::SubagentsDir::at(
+                tmp.join("subagents"),
+                false,
+            )),
+            todo,
+            {
+                // 纯内存 store：真实路径为空 ⇒ 不读盘；条目经 `add` 直接进镜像。
+                memory.as_ref().map(|entries| {
+                    let store = ys_tools_memory::MemoryStore::open(&[]);
+                    for entry in entries.iter() {
+                        store
+                            .add(&entry.id, &entry.text, entry.source.as_deref())
+                            .expect("纯内存 store 的 add 不会失败");
+                    }
+                    store
+                })
+            },
+            Arc::new(roles),
+        )
+    }
+
+    /// 派发后台子 agent 的 harness（两处用例共用）；`child_prompt` 是子 agent 的 system prompt，模型用它区分父 / 子调用。
+    async fn spawn_with_async_subagent(model: Box<dyn Model>, child_prompt: &str) -> Harness {
+        spawn_app_loop_full(
+            model,
+            false,
+            Vec::new(),
+            |_, _| {},
+            |b| b.tools(vec![Box::new(crate::subagent::SubagentAsyncTool::new())]),
+            |tmp| {
+                Some(crate::subagent::SubagentSetup::shared(
+                    child_prompt.to_string(),
+                    ys_component::RunLimits::new(3),
+                    Duration::from_secs(30),
+                    tmp.to_path_buf(),
+                    WebConfig::offline(FetchedDir::Temp(tmp.join("fetched"))),
+                    Arc::new(crate::subagent::SubagentsDir::at(
+                        tmp.join("subagents"),
+                        false,
+                    )),
+                    Arc::new(crate::subagent::PendingResults::default()),
+                    Arc::new(crate::subagent::LiveSubagents::default()),
+                ))
+            },
+            None,
+            false,
+            false,
+            false,
+            None,
+            Vec::new(),
+        )
+        .await
+    }
+
     /// 子 agent 在**回合内**完成时，结果必须在**本回合**就送达（不能白等一个回合）：钉的是「落点绑定」这一半 —— 本回合没绑定落点，结果只能留表等下回合补投。
     #[tokio::test]
     async fn async_subagent_result_delivered_within_the_same_turn() {
@@ -4812,35 +5102,9 @@ mod tests {
             parent_calls: AtomicU32::new(0),
             requests: Mutex::new(Vec::new()),
         });
-        let mut h = spawn_app_loop_full(
-            Box::new(SameTurnModel(Arc::clone(&inner))),
-            false,
-            Vec::new(),
-            |_, _| {},
-            |b| b.tools(vec![Box::new(crate::subagent::SubagentAsyncTool::new())]),
-            |tmp| {
-                Some(crate::subagent::SubagentSetup::shared(
-                    CHILD_PROMPT.to_string(),
-                    ys_component::RunLimits::new(3),
-                    Duration::from_secs(30),
-                    tmp.to_path_buf(),
-                    WebConfig::offline(FetchedDir::Temp(tmp.join("fetched"))),
-                    Arc::new(crate::subagent::SubagentsDir::at(
-                        tmp.join("subagents"),
-                        false,
-                    )),
-                    Arc::new(crate::subagent::PendingResults::default()),
-                    Arc::new(crate::subagent::LiveSubagents::default()),
-                ))
-            },
-            None,
-            false,
-            false,
-            false,
-            None,
-            Vec::new(),
-        )
-        .await;
+        let mut h =
+            spawn_with_async_subagent(Box::new(SameTurnModel(Arc::clone(&inner))), CHILD_PROMPT)
+                .await;
 
         // **只跑一个回合** —— 结果必须在这一个回合内进会话。
         h.requests.send(prompt("hi")).await.unwrap();
@@ -4926,35 +5190,9 @@ mod tests {
             child_calls: AtomicU32::new(0),
             requests: Mutex::new(Vec::new()),
         });
-        let mut h = spawn_app_loop_full(
-            Box::new(AsyncLateModel(Arc::clone(&inner))),
-            false,
-            Vec::new(),
-            |_, _| {},
-            |b| b.tools(vec![Box::new(crate::subagent::SubagentAsyncTool::new())]),
-            |tmp| {
-                Some(crate::subagent::SubagentSetup::shared(
-                    CHILD_PROMPT.to_string(),
-                    ys_component::RunLimits::new(3),
-                    Duration::from_secs(30),
-                    tmp.to_path_buf(),
-                    WebConfig::offline(FetchedDir::Temp(tmp.join("fetched"))),
-                    Arc::new(crate::subagent::SubagentsDir::at(
-                        tmp.join("subagents"),
-                        false,
-                    )),
-                    Arc::new(crate::subagent::PendingResults::default()),
-                    Arc::new(crate::subagent::LiveSubagents::default()),
-                ))
-            },
-            None,
-            false,
-            false,
-            false,
-            None,
-            Vec::new(),
-        )
-        .await;
+        let mut h =
+            spawn_with_async_subagent(Box::new(AsyncLateModel(Arc::clone(&inner))), CHILD_PROMPT)
+                .await;
 
         // 回合 1：派发后立刻收尾（子 agent 仍在后台跑）。
         h.requests.send(prompt("hi")).await.unwrap();

@@ -174,81 +174,20 @@ pub async fn run_bounded(
     // ── 排空 stdout：累积到 byte_cap，之后**继续读并丢弃**，只置标志 ──
     let capped = Arc::new(AtomicBool::new(false));
     let capped_out = Arc::clone(&capped);
-    let out_task = tokio::spawn(async move {
-        let mut kept: Vec<u8> = Vec::new();
-        let mut buf = [0u8; STREAM_CHUNK];
-        loop {
-            match stdout.read(&mut buf).await {
-                // EOF / 读错误：管道已无内容，任务收束（错误也当作 EOF，保底不挂起）。
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if kept.len() < byte_cap {
-                        let take = (byte_cap - kept.len()).min(n);
-                        kept.extend_from_slice(&buf[..take]);
-                    }
-                    if kept.len() >= byte_cap {
-                        capped_out.store(true, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-        kept
-    });
+    let out_task =
+        tokio::spawn(async move { collect_stdout(&mut stdout, byte_cap, &capped_out).await });
 
     // ── 排空 stderr：**只保留前 4 KiB，但必须读到 EOF**（读满就停手 = 子进程卡死） ──
-    let err_task = tokio::spawn(async move {
-        let mut kept: Vec<u8> = Vec::new();
-        let mut buf = [0u8; STREAM_CHUNK];
-        loop {
-            match stderr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if kept.len() < STDERR_KEEP {
-                        let take = (STDERR_KEEP - kept.len()).min(n);
-                        kept.extend_from_slice(&buf[..take]);
-                    }
-                }
-            }
-        }
-        kept
-    });
+    let err_task = tokio::spawn(async move { collect_stderr(&mut stderr).await });
 
     // ── 轮询：自然退出 / 达上限 / 被中止 / 超时 ──
     let started = Instant::now();
     let mut code: Option<i32> = None;
 
-    let stop = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // `try_wait` 已收尸，此处拿到的 code 是权威的。
-                code = status.code();
-                break Stop::Eof;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait().await;
-                return Err(ToolError::Execution(format!(
-                    "Failed to wait for {}: {e}",
-                    prog.display()
-                )));
-            }
-        }
-
-        if capped.load(Ordering::Relaxed) {
-            break Stop::Cap;
-        }
-        if boundary.is_some_and(|b| b.is_aborted()) {
-            break Stop::Aborted;
-        }
-        if started.elapsed() >= deadline {
-            break Stop::TimedOut;
-        }
-
-        // 按剩余时间收敛，避免超时被轮询间隔拉长
-        let nap = poll_nap(deadline, started.elapsed());
-        tokio::time::sleep(nap).await;
-    };
+    let stop = poll_child(
+        &mut child, prog, &capped, boundary, deadline, started, &mut code,
+    )
+    .await?;
 
     if stop != Stop::Eof {
         // 是我们杀的：先杀整个进程组（含孙进程），再 `kill()` 兜底、`wait()` 收尸；顺序不可颠倒（收尸后 pid 可被复用）。
@@ -275,6 +214,94 @@ pub async fn run_bounded(
         code,
         stop,
     })
+}
+
+/// 排空 stdout：累积到 `byte_cap`，之后继续读并丢弃，只置 `capped` 标志（不提前返回，写入方不会因管道关闭被杀）。
+async fn collect_stdout(
+    stdout: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+    byte_cap: usize,
+    capped: &AtomicBool,
+) -> Vec<u8> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut buf = [0u8; STREAM_CHUNK];
+    loop {
+        match stdout.read(&mut buf).await {
+            // EOF / 读错误：管道已无内容，任务收束（错误也当作 EOF，保底不挂起）。
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < byte_cap {
+                    let take = (byte_cap - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                }
+                if kept.len() >= byte_cap {
+                    capped.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    kept
+}
+
+/// 排空 stderr：只保留前 [`STDERR_KEEP`] 字节，但必须读到 EOF。
+async fn collect_stderr(stderr: &mut (dyn tokio::io::AsyncRead + Unpin + Send)) -> Vec<u8> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut buf = [0u8; STREAM_CHUNK];
+    loop {
+        match stderr.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < STDERR_KEEP {
+                    let take = (STDERR_KEEP - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    kept
+}
+
+/// 轮询子进程：自然退出 / stdout 达上限 / 被中止 / 超时；`try_wait` 报错时杀进程并上报。
+async fn poll_child(
+    child: &mut crate::launch::Child,
+    prog: &Path,
+    capped: &AtomicBool,
+    boundary: Option<&dyn BoundarySource>,
+    deadline: Duration,
+    started: Instant,
+    code: &mut Option<i32>,
+) -> Result<Stop, ToolError> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // `try_wait` 已收尸，此处拿到的 code 是权威的。
+                *code = status.code();
+                return Ok(Stop::Eof);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait().await;
+                return Err(ToolError::Execution(format!(
+                    "Failed to wait for {}: {e}",
+                    prog.display()
+                )));
+            }
+        }
+
+        if capped.load(Ordering::Relaxed) {
+            return Ok(Stop::Cap);
+        }
+        if boundary.is_some_and(|b| b.is_aborted()) {
+            return Ok(Stop::Aborted);
+        }
+        if started.elapsed() >= deadline {
+            return Ok(Stop::TimedOut);
+        }
+
+        // 按剩余时间收敛，避免超时被轮询间隔拉长
+        let nap = poll_nap(deadline, started.elapsed());
+        tokio::time::sleep(nap).await;
+    }
 }
 
 #[cfg(test)]

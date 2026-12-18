@@ -725,8 +725,23 @@ fn apply_edits_to_normalized_content(
         });
     }
     matched.sort_by_key(|edit| edit.match_index);
+    ensure_no_overlap(&matched, path)?;
 
-    // 命中区间已按起点升序 —— 只要与「前一个」比较即可覆盖全部重叠
+    let new_content = apply_matched(content, &matched, path)?;
+
+    // 无改动判定只在**结果**层面：拼回去与原文一模一样就不算改动。
+    if new_content == content {
+        return Err(no_change_error(path, total));
+    }
+
+    Ok(AppliedEdits {
+        new_content,
+        notices: fuzzy_notices(&matched, content),
+    })
+}
+
+/// 命中区间已按起点升序 —— 只要与「前一个」比较即可覆盖全部重叠。
+fn ensure_no_overlap(matched: &[MatchedEdit], path: &str) -> Result<(), ToolError> {
     for pair in matched.windows(2) {
         let previous = &pair[0];
         let current = &pair[1];
@@ -738,14 +753,11 @@ fn apply_edits_to_normalized_content(
             )));
         }
     }
+    Ok(())
+}
 
-    let new_content = apply_matched(content, &matched, path)?;
-
-    // 无改动判定只在**结果**层面：拼回去与原文一模一样就不算改动。
-    if new_content == content {
-        return Err(no_change_error(path, total));
-    }
-
+/// 模糊命中才发 notice（带命中片段与被删尾部空白），按 `edit_index` 升序。
+fn fuzzy_notices(matched: &[MatchedEdit], content: &str) -> Vec<EditNotice> {
     let mut notices: Vec<EditNotice> = matched
         .iter()
         .filter(|edit| edit.fuzzy)
@@ -756,11 +768,7 @@ fn apply_edits_to_normalized_content(
         })
         .collect();
     notices.sort_by_key(|notice| notice.edit_index);
-
-    Ok(AppliedEdits {
-        new_content,
-        notices,
-    })
+    notices
 }
 
 /// 把过长的命中片段截到 `max_bytes` 以内，端点必须落在字符边界上。

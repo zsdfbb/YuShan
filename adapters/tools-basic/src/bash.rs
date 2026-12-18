@@ -72,6 +72,9 @@ enum WaitOutcome {
     Failed(String),
 }
 
+/// 两阶段等待的结局：`(stdout, stderr, 退出码, 是否撞上输出上限)`。
+type WaitResult = Result<(Vec<u8>, Vec<u8>, Option<i32>, bool), WaitOutcome>;
+
 /// 边界上的打断信号 —— 只有整回合中止。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Interrupt {
@@ -471,23 +474,7 @@ impl Tool for BashTool {
         // 超时一律由工具自己发现（取小后的 deadline）⇒ 走杀进程组分支，而非外层 drop future 时只剩 `kill_on_drop`。
         let deadline = effective_deadline(timeout_secs.map(Duration::from_secs), ctx.tool_budget);
 
-        // 工作目录不成立 ⇒ 硬报错（放行到 spawn 只会得到与「命令本身有问题」无法区分的报错）。
-        match tokio::fs::metadata(&self.workspace).await {
-            Ok(meta) if !meta.is_dir() => {
-                return Err(ToolError::Execution(format!(
-                    "Working directory is not a directory: {}",
-                    self.workspace.display()
-                )));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ToolError::Execution(format!(
-                    "Working directory does not exist: {}",
-                    self.workspace.display()
-                )));
-            }
-            // 存在且是目录，或「读不到但不是 NotFound」⇒ 交给原有 spawn 路径报
-            _ => {}
-        }
+        self.ensure_workspace().await?;
 
         // 冗余 `cd` 前缀（指向 workspace）零位移 ⇒ 剔除后再执行；`YUSHAN_KEEP_CD=1` 保留只注记不剔除的旧行为。
         let keep_cd = std::env::var_os("YUSHAN_KEEP_CD").is_some_and(|v| !v.is_empty() && v != "0");
@@ -522,50 +509,51 @@ impl Tool for BashTool {
         let deadline_at = deadline.map(|d| (Instant::now() + d, d));
         let boundary = ctx.boundary;
 
-        // ── 阶段 A：排空管道 ──完成条件是管道 EOF 而非组长退出；此阶段绝不得 `try_wait`/`wait`。
-        let drained = {
-            let drain = async {
-                let (out, err) = tokio::join!(&mut out_task, &mut err_task);
-                (out.unwrap_or_default(), err.unwrap_or_default())
-            };
-            tokio::select! {
-                biased;
-                result = drain => Ok(result),
-                reason = wait_interrupt(boundary) => Err(match reason {
-                    Interrupt::Abort => WaitOutcome::Aborted,
-                }),
-                _ = wait_deadline(deadline_at) => Err(WaitOutcome::TimedOut(
-                    deadline_at.map(|(_, d)| d).unwrap_or_default(),
-                )),
-            }
-        };
+        let outcome = wait_for_completion(
+            &mut child,
+            &mut out_task,
+            &mut err_task,
+            boundary,
+            deadline_at,
+        )
+        .await;
 
-        // ── 阶段 B：组长退出并收尸 ──收尸放最后，否则 pid 可被复用 ⇒ `kill -9 -{pid}` 会打到无关进程组。
-        let outcome = match drained {
-            Err(outcome) => Err(outcome),
-            Ok(((stdout, out_capped), (stderr, err_capped))) => {
-                let wait = child.wait();
-                tokio::pin!(wait);
-                let exited = tokio::select! {
-                    biased;
-                    result = &mut wait => match result {
-                        Ok(status) => Ok(status.code()),
-                        Err(e) => Err(WaitOutcome::Failed(e.to_string())),
-                    },
-                    reason = wait_interrupt(boundary) => Err(match reason {
-                        Interrupt::Abort => WaitOutcome::Aborted,
-                    }),
-                    _ = wait_deadline(deadline_at) => Err(WaitOutcome::TimedOut(
-                        deadline_at.map(|(_, d)| d).unwrap_or_default(),
-                    )),
-                };
-                match exited {
-                    Ok(exit_code) => Ok((stdout, stderr, exit_code, out_capped || err_capped)),
-                    Err(outcome) => Err(outcome),
-                }
-            }
-        };
+        self.finish(command, pid, child, out_task, err_task, outcome, note)
+            .await
+    }
+}
 
+impl BashTool {
+    /// 工作目录不成立 ⇒ 硬报错（放行到 spawn 只会得到与「命令本身有问题」无法区分的报错）。
+    async fn ensure_workspace(&self) -> Result<(), ToolError> {
+        match tokio::fs::metadata(&self.workspace).await {
+            Ok(meta) if !meta.is_dir() => Err(ToolError::Execution(format!(
+                "Working directory is not a directory: {}",
+                self.workspace.display()
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(ToolError::Execution(format!(
+                    "Working directory does not exist: {}",
+                    self.workspace.display()
+                )))
+            }
+            // 存在且是目录，或「读不到但不是 NotFound」⇒ 交给原有 spawn 路径报
+            _ => Ok(()),
+        }
+    }
+
+    /// 收场：按结局分流（正常渲染 / 超时过继后台 / 中止与等待失败则杀组）。
+    #[allow(clippy::too_many_arguments)]
+    async fn finish(
+        &self,
+        command: &str,
+        pid: u32,
+        mut child: Child,
+        out_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+        err_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+        outcome: WaitResult,
+        note: Option<String>,
+    ) -> Result<ToolResult, ToolError> {
         match outcome {
             Ok((stdout, stderr, exit_code, capped)) => {
                 // 落盘文本（与 `render_result` 内的合并顺序逐字节一致）；`capped` 时它只是尾部。
@@ -642,6 +630,59 @@ impl Tool for BashTool {
                         ToolError::Execution(format!("Failed to wait for command: {msg}"))
                     }
                 })
+            }
+        }
+    }
+}
+
+/// 两阶段等待：先排空管道到 EOF，再等组长退出并收尸；两阶段共用同一份 deadline 与中止边界。
+async fn wait_for_completion(
+    child: &mut Child,
+    out_task: &mut tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    err_task: &mut tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    boundary: Option<&dyn BoundarySource>,
+    deadline_at: Option<(Instant, Duration)>,
+) -> WaitResult {
+    // ── 阶段 A：排空管道 ──完成条件是管道 EOF 而非组长退出；此阶段绝不得 `try_wait`/`wait`。
+    let drained = {
+        let drain = async {
+            let (out, err) = tokio::join!(&mut *out_task, &mut *err_task);
+            (out.unwrap_or_default(), err.unwrap_or_default())
+        };
+        tokio::select! {
+            biased;
+            result = drain => Ok(result),
+            reason = wait_interrupt(boundary) => Err(match reason {
+                Interrupt::Abort => WaitOutcome::Aborted,
+            }),
+            _ = wait_deadline(deadline_at) => Err(WaitOutcome::TimedOut(
+                deadline_at.map(|(_, d)| d).unwrap_or_default(),
+            )),
+        }
+    };
+
+    // ── 阶段 B：组长退出并收尸 ──收尸放最后，否则 pid 可被复用 ⇒ `kill -9 -{pid}` 会打到无关进程组。
+    match drained {
+        Err(outcome) => Err(outcome),
+        Ok(((stdout, out_capped), (stderr, err_capped))) => {
+            let wait = child.wait();
+            tokio::pin!(wait);
+            let exited = tokio::select! {
+                biased;
+                result = &mut wait => match result {
+                    Ok(status) => Ok(status.code()),
+                    Err(e) => Err(WaitOutcome::Failed(e.to_string())),
+                },
+                reason = wait_interrupt(boundary) => Err(match reason {
+                    Interrupt::Abort => WaitOutcome::Aborted,
+                }),
+                _ = wait_deadline(deadline_at) => Err(WaitOutcome::TimedOut(
+                    deadline_at.map(|(_, d)| d).unwrap_or_default(),
+                )),
+            };
+            match exited {
+                Ok(exit_code) => Ok((stdout, stderr, exit_code, out_capped || err_capped)),
+                Err(outcome) => Err(outcome),
             }
         }
     }

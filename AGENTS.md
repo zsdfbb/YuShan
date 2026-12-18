@@ -72,10 +72,15 @@ YuShan/
   - 选项：`CARGO_GUARD_LIMIT` 改阈值（`0` 关闭）、`CARGO_GUARD_KEEP` 保留指定 crate、
     `CARGO_GUARD_QUIET` 不打印清理信息。
 - `cargo clippy --all-targets` / `cargo fmt`
+- **`python3 scripts/lint-fn-length.py` —— 函数长度 lint，阈值 100 代码行**
+  - 口径：`fn` 关键字所在行到函数体右花括号之间的代码行，排除空行与注释行。
+  - `./scripts/par-test.sh` 每次测试前都会跑它；`--max` / `--paths` / `--json` / `--self-test` 见 `--help`。
+  - 违反就拆函数，不得用 `#[allow(clippy::too_many_lines)]` 绕过。
 - **`./scripts/par-test.sh` —— 全量测试的唯一入口，必须用它**
   - `cargo test --workspace` **串行**跑各测试二进制（总耗时 = 各二进制之和），实测 **≈59s**；
     本脚本跨二进制并行（默认 8 路），**≈37s**，用例完全相同。
-  - 选项：`--jobs N` 改并行度、`-- --ignored` 透传给每个二进制、`--no-build` 跳过构建。
+  - 选项：`--jobs N` 改并行度、`-- --ignored` 透传给每个二进制、`--no-build` 跳过构建、`--no-lint` 跳过函数长度 lint。
+  - 测试前先跑 `scripts/lint-fn-length.py`：超过 100 代码行（排除空行与注释行）的函数直接失败。
   - 失败时退出码非 0，完整输出落在 `$TMPDIR/yushan-par-test-keep-*.log`。
   - ⚠️ 直接跑 `cargo test --workspace` **不算跑过测试**；只在需要 cargo 原生输出（如 `--ignored` 的 e2e、基准）时单独用它。
 - `cargo nextest run --workspace` — 已装（`~/.cargo/bin`）。每用例独立进程、隔离更严，但本机 fork 贵 ⇒ **≈14.1s**，比脚本慢；需要重试 / 慢测试报告时用它。
@@ -140,6 +145,8 @@ YuShan/
   - 禁止：连续 `//` 块 > 1 行、无主的 `// TODO`、被注释掉的代码。
   - 长 rationale 的落点是 `docs/`（`design-final` / `adr`），不是注释。
   - 存量已按本规则全仓清理一次；`python3 scripts/audit.py comments` 是唯一的审计口径（只读，`--paths` / `--json` 供派发用）。
+- **函数不超过 100 代码行**：`python3 scripts/lint-fn-length.py`（排除空行与注释行），
+  `./scripts/par-test.sh` 每次测试前跑。超了就拆出具名辅助函数，不得加 `#[allow(clippy::too_many_lines)]`。
 - **注释只写当前设计 —— 不写历史，也不写竞品**：
   - **要写**：这段代码**现在**的行为契约、不变量、约束；以及**属于本设计自身**的取舍理由（依赖方向、性能、安全、数据格式）。用现在时或条件句（「若 X 则 Y」）。
   - **不写**：**变更叙事**（「曾经在这里…」「以前是…」「修过…」「长期未被发现」）；**拿别的产品的做法当本设计的理由**（「X 是这么做的」「X 用 80%，我们取中」）。

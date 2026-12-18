@@ -263,116 +263,141 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
         "skills" => Action::Prompt(PromptKind::PickSkill),
         "copy" => Action::Local(LocalAction::Copy),
         "quit" => Action::Quit,
-        "thinking" => match args.first().copied() {
-            None => Action::Local(LocalAction::Thinking(None)),
-            Some("on") => Action::Local(LocalAction::Thinking(Some(true))),
-            Some("off") => Action::Local(LocalAction::Thinking(Some(false))),
-            Some(other) => Action::Local(LocalAction::Hint(format!(
-                "用法：/thinking [on|off]（`{other}` 不是有效取值）"
-            ))),
-        },
-        "panel" => match args.first().copied() {
-            None => Action::Local(LocalAction::Panel(None)),
-            Some("on") => Action::Local(LocalAction::Panel(Some(true))),
-            Some("off") => Action::Local(LocalAction::Panel(Some(false))),
-            Some(other) => Action::Local(LocalAction::Hint(format!(
-                "用法：/panel [on|off]（`{other}` 不是有效取值）"
-            ))),
-        },
-        // 无参 = 本地显示当前档位；有参 = 直发 `SetEffort`，`default` 是**清除**令牌（发 `None`）。
-        "effort" => {
-            if args.is_empty() {
-                Action::Local(LocalAction::Effort)
-            } else {
-                let value = arg();
-                if value.eq_ignore_ascii_case(EFFORT_DEFAULT_TOKEN) {
-                    Action::Request(Request::SetEffort { effort: None })
-                } else {
-                    match value.parse::<EffortLevel>() {
-                        Ok(level) => Action::Request(Request::SetEffort {
-                            effort: Some(level),
-                        }),
-                        Err(_) => Action::Local(LocalAction::Hint(EFFORT_USAGE.to_string())),
-                    }
-                }
-            }
-        }
-        // 无参 → 本地显示当前窗口；有参 → 直发 `SetContextWindow`，`default` 是**清除**令牌（发 `None`）。
-        "context" => {
-            if args.is_empty() {
-                Action::Local(LocalAction::ContextWindow)
-            } else {
-                let value = arg();
-                if value.eq_ignore_ascii_case(EFFORT_DEFAULT_TOKEN) {
-                    Action::Request(Request::SetContextWindow { tokens: None })
-                } else {
-                    match parse_token_count(&value) {
-                        Some(tokens) => Action::Request(Request::SetContextWindow {
-                            tokens: Some(tokens),
-                        }),
-                        None => Action::Local(LocalAction::Hint(CONTEXT_USAGE.to_string())),
-                    }
-                }
-            }
-        }
-        // 无参 → 浮层（要实时预览）；有参 → 本地立即生效，非法值只提示不改状态。
-        "theme" => {
-            if args.is_empty() {
-                Action::Prompt(PromptKind::PickTheme)
-            } else {
-                match arg().parse::<ThemeKind>() {
-                    Ok(kind) => Action::Local(LocalAction::Theme(kind)),
-                    Err(e) => Action::Local(LocalAction::Hint(e.to_string())),
-                }
-            }
-        }
-        // **无参不直发 SetModel** —— 先开浮层选；有参时**原样透传**（`provider: None`），限定名的拆分归 `capabilities::set_model`。
-        "model" => {
-            if args.is_empty() {
-                Action::Prompt(PromptKind::PickModel)
-            } else {
-                Action::Request(Request::SetModel {
-                    model: arg(),
-                    provider: None,
-                })
-            }
-        }
+        "thinking" => parse_thinking(&args),
+        "panel" => parse_panel(&args),
+        "effort" => parse_effort(&args, &arg),
+        "context" => parse_context(&args, &arg),
+        "theme" => parse_theme(&args, &arg),
+        "model" => parse_model(&args, &arg),
         "login" => Action::Prompt(PromptKind::Login),
-        // 有参直发（`general` 是合法名字：发 `Some("general")` 由 app 侧归一）；无参开浮层。
-        "agent" => {
-            if args.is_empty() {
-                Action::Prompt(PromptKind::PickAgent)
-            } else {
-                Action::Request(Request::SetAgent { name: Some(arg()) })
-            }
-        }
+        "agent" => parse_agent(&args, &arg),
         "logout" => Action::Request(Request::Logout),
         "new" => Action::Request(Request::NewSession),
         // 与 `/new` 兄弟（都换新会话文件、旧文件不动），差别只在 UI 见 `SessionCleared` 即清屏。
         "clear" => Action::Request(Request::ClearSession),
         // 无参 → 先拉列表（`ListSessions` → `SessionList` → 浮层）；有参 → 直接交给 app 侧 `sessions::resolve`。
-        "resume" => {
-            if args.is_empty() {
-                Action::Request(Request::ListSessions)
-            } else {
-                Action::Request(Request::ResumeSession { target: arg() })
-            }
-        }
+        "resume" => parse_resume(&args, &arg),
         "compact" => Action::Request(Request::Compact),
         // `/loop [now] <间隔> <提示词>`；**单条语义**（再敲即覆盖），间隔钳在 `[10s, 24h]`。
         "loop" => parse_loop(&args),
         // `/goal [目标] | clear`：目标原文**从原始输入切出**（`args` 经 `split_whitespace` 重拼会折叠内部空白，而目标是用户原话）。
         "goal" => parse_goal(text[1 + name.len()..].trim()),
         // 无参 → `None`：**默认落点由 app 侧决定**（TUI 不替 app 猜一个相对 cwd 的路径）。
-        "export" => Action::Request(Request::Export {
-            path: if args.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(arg()))
-            },
-        }),
+        "export" => parse_export(&args, &arg),
         _ => skill_fallback(text, name, skills),
     }
+}
+
+/// `/thinking [on|off]`：无参 = 本地显示当前档位。
+fn parse_thinking(args: &[&str]) -> Action {
+    match args.first().copied() {
+        None => Action::Local(LocalAction::Thinking(None)),
+        Some("on") => Action::Local(LocalAction::Thinking(Some(true))),
+        Some("off") => Action::Local(LocalAction::Thinking(Some(false))),
+        Some(other) => Action::Local(LocalAction::Hint(format!(
+            "用法：/thinking [on|off]（`{other}` 不是有效取值）"
+        ))),
+    }
+}
+
+/// `/panel [on|off]`：无参 = 本地显示当前档位。
+fn parse_panel(args: &[&str]) -> Action {
+    match args.first().copied() {
+        None => Action::Local(LocalAction::Panel(None)),
+        Some("on") => Action::Local(LocalAction::Panel(Some(true))),
+        Some("off") => Action::Local(LocalAction::Panel(Some(false))),
+        Some(other) => Action::Local(LocalAction::Hint(format!(
+            "用法：/panel [on|off]（`{other}` 不是有效取值）"
+        ))),
+    }
+}
+
+/// `/effort [<档位>|default]`：无参 = 本地显示；`default` 是**清除**令牌（发 `None`）。
+fn parse_effort(args: &[&str], arg: &dyn Fn() -> String) -> Action {
+    if args.is_empty() {
+        return Action::Local(LocalAction::Effort);
+    }
+    let value = arg();
+    if value.eq_ignore_ascii_case(EFFORT_DEFAULT_TOKEN) {
+        Action::Request(Request::SetEffort { effort: None })
+    } else {
+        match value.parse::<EffortLevel>() {
+            Ok(level) => Action::Request(Request::SetEffort {
+                effort: Some(level),
+            }),
+            Err(_) => Action::Local(LocalAction::Hint(EFFORT_USAGE.to_string())),
+        }
+    }
+}
+
+/// `/context [<tokens>|default]`：无参 = 本地显示；`default` 是**清除**令牌（发 `None`）。
+fn parse_context(args: &[&str], arg: &dyn Fn() -> String) -> Action {
+    if args.is_empty() {
+        return Action::Local(LocalAction::ContextWindow);
+    }
+    let value = arg();
+    if value.eq_ignore_ascii_case(EFFORT_DEFAULT_TOKEN) {
+        Action::Request(Request::SetContextWindow { tokens: None })
+    } else {
+        match parse_token_count(&value) {
+            Some(tokens) => Action::Request(Request::SetContextWindow {
+                tokens: Some(tokens),
+            }),
+            None => Action::Local(LocalAction::Hint(CONTEXT_USAGE.to_string())),
+        }
+    }
+}
+
+/// `/theme [<主题>]`：无参 = 浮层（要实时预览）；有参 = 本地立即生效。
+fn parse_theme(args: &[&str], arg: &dyn Fn() -> String) -> Action {
+    if args.is_empty() {
+        return Action::Prompt(PromptKind::PickTheme);
+    }
+    match arg().parse::<ThemeKind>() {
+        Ok(kind) => Action::Local(LocalAction::Theme(kind)),
+        Err(e) => Action::Local(LocalAction::Hint(e.to_string())),
+    }
+}
+
+/// `/model [<模型>]`：**无参不直发 SetModel**（先开浮层选）；有参时**原样透传**（`provider: None`）。
+fn parse_model(args: &[&str], arg: &dyn Fn() -> String) -> Action {
+    if args.is_empty() {
+        Action::Prompt(PromptKind::PickModel)
+    } else {
+        Action::Request(Request::SetModel {
+            model: arg(),
+            provider: None,
+        })
+    }
+}
+
+/// `/agent [<名字>]`：有参直发（`general` 是合法名字，发 `Some("general")` 由 app 侧归一）；无参开浮层。
+fn parse_agent(args: &[&str], arg: &dyn Fn() -> String) -> Action {
+    if args.is_empty() {
+        Action::Prompt(PromptKind::PickAgent)
+    } else {
+        Action::Request(Request::SetAgent { name: Some(arg()) })
+    }
+}
+
+/// `/resume [<id>]`：无参 → 先拉列表（`ListSessions` → `SessionList` → 浮层）；有参 → 直接交给 app 侧。
+fn parse_resume(args: &[&str], arg: &dyn Fn() -> String) -> Action {
+    if args.is_empty() {
+        Action::Request(Request::ListSessions)
+    } else {
+        Action::Request(Request::ResumeSession { target: arg() })
+    }
+}
+
+/// `/export [<路径>]`：无参 → `None`（默认落点由 app 侧决定）。
+fn parse_export(args: &[&str], arg: &dyn Fn() -> String) -> Action {
+    Action::Request(Request::Export {
+        path: if args.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(arg()))
+        },
+    })
 }
 
 /// `/loop` 的解析：`[now] <间隔> <提示词>` 设一个，`off` 清掉；`now` 是**首个位置参数的关键词**（精确匹配，登记后立刻起一回合）；非法输入一律本地提示、**不发 `Request`**。

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-use ys_core::{ContentBlock, ImageDetail, Message, Role, StopReason, ToolCallId};
+use ys_core::{ContentBlock, ImageDetail, Message, Role, StopReason, ToolCallId, ToolResult};
 use ys_event::AgentEvent;
 use ys_protocol::{Envelope, Outbound, Request, SessionSummary};
 
@@ -222,48 +222,7 @@ impl App {
     /// 把一个 agent 事件应用到 transcript / 状态。
     pub fn apply_event(&mut self, env: Envelope) {
         match env.event {
-            AgentEvent::UserMessage { message } => {
-                // ⓘ harness 自己发起的输入（后台命令 / 子 agent 结果）：画成 System 行，且**不参与**回显抑制（消耗计数会让真正的用户回声被画第二遍）。
-                if message.role == Role::Harness {
-                    self.transcript.push(harness_line(&message));
-                    // 它标志着**一个回合的开始**（后台结果自动起的回合），故点亮 Working。
-                    self.is_turning = true;
-                    self.abort_requested = false;
-                    self.turn_started_at = Some(Instant::now());
-                    self.current_round = None;
-                    self.note_appended_below();
-                    return;
-                }
-                // ① 既有回显抑制：提交时已本地 push 过那条 User 行，这条事件就是它的回声 —— 递减计数并跳过。
-                if self.suppress_user_echo > 0 {
-                    self.suppress_user_echo -= 1;
-                    return;
-                }
-                let text = message_text(&message);
-                // ② 迟到的回声（排队提交）：`suppress_user_echo` 已被上一回合清零，凭**提交文本**认领；该回合此刻才真正开始，故点亮 Working。以 `!is_turning` 为闸（`is_turning == true` 时的 `UserMessage` 归 ③ 的用户行）。
-                if !self.is_turning
-                    && let Some(pos) = self.pending_echo_texts.iter().position(|t| t == &text)
-                {
-                    self.pending_echo_texts.remove(pos);
-                    self.is_turning = true;
-                    self.abort_requested = false;
-                    self.turn_started_at = Some(Instant::now());
-                    self.current_round = None;
-                    return;
-                }
-                // ③④ 仅以 `is_turning` 的**真假**区分，绝不按内容匹配：真 ⇒ 轮边界 steering 插话（用户行）；假 ⇒ 回合**刚落幕**时到达的那条（`RunFinished` 已复位，事件还在信道里排队），渲染成 System 行并点亮 Working。
-                if self.is_turning {
-                    self.transcript.push(TranscriptLine::User(text));
-                } else {
-                    self.transcript.push(TranscriptLine::System(text));
-                    self.is_turning = true;
-                    self.abort_requested = false;
-                    self.turn_started_at = Some(Instant::now());
-                    self.current_round = None;
-                }
-                // 内容追加在**尾部** ⇒ 脱离底部时视窗原地不动（只置提示位）。
-                self.note_appended_below();
-            }
+            AgentEvent::UserMessage { message } => self.apply_user_message(message),
             // 轮开始：回合进行中唯一的「进度刻度」，**不产生任何显示行**。
             AgentEvent::RoundStarted { round } => {
                 // 新一轮 ⇒ 下一条正文属于新的一条消息，不得接进上一轮那一条。
@@ -292,19 +251,7 @@ impl App {
                 // 内容追加在**尾部** ⇒ 脱离底部时视窗原地不动（只置提示位）。
                 self.note_appended_below();
             }
-            AgentEvent::ToolResult { id, result } => {
-                if let Some(&idx) = self.tool_index.get(&id)
-                    && let Some(TranscriptLine::Tool {
-                        result: slot,
-                        success,
-                        ..
-                    }) = self.transcript.get_mut(idx)
-                {
-                    *slot = Some(result.content);
-                    *success = !result.is_error;
-                }
-                // 找不到对应 Tool 行：静默忽略（事件与 transcript 不同源也无所谓）
-            }
+            AgentEvent::ToolResult { id, result } => self.apply_tool_result(&id, &result),
             AgentEvent::RunFinished {
                 stop_reason,
                 rounds,
@@ -360,20 +307,81 @@ impl App {
                 self.note_appended_below();
             }
             AgentEvent::ResponseTruncated { dropped_tool_calls } => {
-                // 非终局事件：有工具调用时循环会**继续**（那批工具被作废、未执行）⇒ 只推一行警告。
-                let msg = if dropped_tool_calls == 0 {
-                    "model response was truncated (output limit reached)".to_string()
-                } else {
-                    format!(
-                        "model response was truncated (output limit reached): \
-                         {dropped_tool_calls} tool call(s) were NOT executed"
-                    )
-                };
-                self.transcript.push(TranscriptLine::System(msg));
-                self.note_appended_below();
+                self.apply_response_truncated(dropped_tool_calls)
             }
             _ => {} // AgentEvent 是 #[non_exhaustive]
         }
+    }
+
+    /// `UserMessage`：harness 行 / 回显抑制 / 迟到回声 / 用户行四条路径。
+    fn apply_user_message(&mut self, message: Message) {
+        // ⓘ harness 自己发起的输入（后台命令 / 子 agent 结果）：画成 System 行，且**不参与**回显抑制（消耗计数会让真正的用户回声被画第二遍）。
+        if message.role == Role::Harness {
+            self.transcript.push(harness_line(&message));
+            // 它标志着**一个回合的开始**（后台结果自动起的回合），故点亮 Working。
+            self.begin_working();
+            self.note_appended_below();
+            return;
+        }
+        // ① 既有回显抑制：提交时已本地 push 过那条 User 行，这条事件就是它的回声 —— 递减计数并跳过。
+        if self.suppress_user_echo > 0 {
+            self.suppress_user_echo -= 1;
+            return;
+        }
+        let text = message_text(&message);
+        // ② 迟到的回声（排队提交）：`suppress_user_echo` 已被上一回合清零，凭**提交文本**认领；该回合此刻才真正开始，故点亮 Working。以 `!is_turning` 为闸（`is_turning == true` 时的 `UserMessage` 归 ③ 的用户行）。
+        if !self.is_turning
+            && let Some(pos) = self.pending_echo_texts.iter().position(|t| t == &text)
+        {
+            self.pending_echo_texts.remove(pos);
+            self.begin_working();
+            return;
+        }
+        // ③④ 仅以 `is_turning` 的**真假**区分，绝不按内容匹配：真 ⇒ 轮边界 steering 插话（用户行）；假 ⇒ 回合**刚落幕**时到达的那条（`RunFinished` 已复位，事件还在信道里排队），渲染成 System 行并点亮 Working。
+        if self.is_turning {
+            self.transcript.push(TranscriptLine::User(text));
+        } else {
+            self.transcript.push(TranscriptLine::System(text));
+            self.begin_working();
+        }
+        // 内容追加在**尾部** ⇒ 脱离底部时视窗原地不动（只置提示位）。
+        self.note_appended_below();
+    }
+
+    /// 点亮 Working：回合开始时的四个状态位复位。
+    fn begin_working(&mut self) {
+        self.is_turning = true;
+        self.abort_requested = false;
+        self.turn_started_at = Some(Instant::now());
+        self.current_round = None;
+    }
+
+    /// `ToolResult`：按 `ToolCallId` 回填对应 Tool 行；找不到则静默忽略（事件与 transcript 不同源也无所谓）。
+    fn apply_tool_result(&mut self, id: &ToolCallId, result: &ToolResult) {
+        if let Some(&idx) = self.tool_index.get(id)
+            && let Some(TranscriptLine::Tool {
+                result: slot,
+                success,
+                ..
+            }) = self.transcript.get_mut(idx)
+        {
+            *slot = Some(result.content.clone());
+            *success = !result.is_error;
+        }
+    }
+
+    /// `ResponseTruncated`：非终局事件，只推一行警告（有工具调用时循环会**继续**）。
+    fn apply_response_truncated(&mut self, dropped_tool_calls: usize) {
+        let msg = if dropped_tool_calls == 0 {
+            "model response was truncated (output limit reached)".to_string()
+        } else {
+            format!(
+                "model response was truncated (output limit reached): \
+                 {dropped_tool_calls} tool call(s) were NOT executed"
+            )
+        };
+        self.transcript.push(TranscriptLine::System(msg));
+        self.note_appended_below();
     }
 
     /// 本地提交一条输入：回显 + 进入 turn 态；返回被提交的文本（调用方负责包成 `Request::Prompt`）。

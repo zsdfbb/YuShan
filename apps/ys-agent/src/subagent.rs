@@ -1380,28 +1380,7 @@ impl ChildTask {
         let system_prompt = match &self.mode {
             SubagentMode::General => self.child_prompt.clone(),
             SubagentMode::Explore => self.explore_prompt.clone(),
-            SubagentMode::Custom(_) => {
-                let def = self
-                    .def
-                    .as_ref()
-                    .expect("Custom 模式已由 plan_for 解析出角色定义");
-                let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
-                let tools_names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
-                build_system_prompt_with_tail(
-                    &self.workspace,
-                    &specs,
-                    &self.catalogue,
-                    Some(&RoleTail {
-                        name: &def.name,
-                        source: &def.path,
-                        tools: &tools_names,
-                        body: &def.prompt,
-                        // 子表无 `subagent_async` ⇒ 永不渲染 `<available_agents>`。
-                        agents: None,
-                    }),
-                    None,
-                )
-            }
+            SubagentMode::Custom(_) => self.custom_child_prompt(&tools),
         };
         let mut child = match AgentBuilder::new()
             .tools(tools)
@@ -1411,30 +1390,7 @@ impl ChildTask {
             .build()
         {
             Ok(child) => child,
-            Err(e) => {
-                // 建不起来：留一份最小转录 + 诊断。同样是**故障**，不是取消。
-                let stop_reason = StopReason::Failed;
-                let cause = None;
-                let details = vec![format!("子 agent 组装失败: {e}")];
-                let diagnostic = run_diagnostic(&stop_reason, cause, 0, &details);
-                let artifact = self
-                    .dir
-                    .write_transcript(
-                        &format!(
-                            "# 子 agent 未启动\n\n{}\n",
-                            diagnostic.as_deref().unwrap_or("(无诊断)")
-                        ),
-                        next_seq(),
-                    )
-                    .ok();
-                return SubagentOutcome {
-                    summary: String::new(),
-                    artifact: artifact.map(|p| p.display().to_string()),
-                    stop_reason,
-                    diagnostic,
-                    usage: Usage::default(),
-                };
-            }
+            Err(e) => return self.build_failed_outcome(&e),
         };
 
         let child_boundary = ChildBoundary::new_with_own(self.parent_boundary.clone(), self.own);
@@ -1474,6 +1430,17 @@ impl ChildTask {
         let journal_path = self.dir.journal_path(seq);
         let journal_has_bytes = sink.has_journal_bytes();
 
+        let finish = ChildFinish {
+            session: &session,
+            raw_tool_results: &raw_tool_results,
+            events: sink.events(),
+            elapsed_ms,
+            seq,
+            journal_path: &journal_path,
+            journal_has_bytes,
+            dir: &self.dir,
+        };
+
         match result {
             Ok(run) => {
                 self.totals.add_run(&run);
@@ -1485,68 +1452,123 @@ impl ChildTask {
                     is_parent_cancelled(parent_cancelled_probe.as_deref()),
                     child_own.is_aborted(),
                 );
-                let mut details = Vec::new();
-                let body = transcript_body(
-                    &session,
-                    &raw_tool_results,
-                    sink.events(),
-                    &stop_reason,
-                    cause,
-                    elapsed_ms,
-                    run_diagnostic(&stop_reason, cause, elapsed_ms, &details).as_deref(),
-                );
-                let artifact = match self.dir.finish_transcript(&body, seq) {
-                    Ok(path) => Some(path),
-                    Err(error) => {
-                        details.push(format!("transcript write failed: {error}"));
-                        push_journal_location(&mut details, &journal_path, journal_has_bytes);
-                        None
-                    }
-                };
-                let diagnostic = run_diagnostic(&stop_reason, cause, elapsed_ms, &details);
-                SubagentOutcome {
-                    summary,
-                    artifact: artifact.map(|p| p.display().to_string()),
-                    stop_reason,
-                    diagnostic,
-                    usage: run.usage,
-                }
+                finish.finish(stop_reason, cause, summary, run.usage, Vec::new())
             }
             Err(e) => {
                 // 这里用 `Failed` 而非 `Cancelled`：provider 错误 / 流中断是**故障**，不是用户取消，归成取消会让诊断行自相矛盾。
                 let stop_reason = StopReason::Failed;
                 // 不是取消 ⇒ 不该有取消归因（`cancel_cause` 已按此语义实现）。
                 let cause = None;
-                let mut details = vec![format!("error={e}")];
-                let body = transcript_body(
-                    &session,
-                    &raw_tool_results,
-                    sink.events(),
-                    &stop_reason,
-                    cause,
-                    elapsed_ms,
-                    run_diagnostic(&stop_reason, cause, elapsed_ms, &details).as_deref(),
-                );
-                let artifact = match self.dir.finish_transcript(&body, seq) {
-                    Ok(path) => Some(path),
-                    Err(error) => {
-                        details.push(format!("transcript write failed: {error}"));
-                        push_journal_location(&mut details, &journal_path, journal_has_bytes);
-                        None
-                    }
-                };
-                let diagnostic = run_diagnostic(&stop_reason, cause, elapsed_ms, &details);
-                SubagentOutcome {
-                    summary: String::new(),
-                    artifact: artifact.map(|p| p.display().to_string()),
+                finish.finish(
                     stop_reason,
-                    diagnostic,
-                    usage: Usage::default(),
-                }
+                    cause,
+                    String::new(),
+                    Usage::default(),
+                    vec![format!("error={e}")],
+                )
             }
         }
     }
+
+    /// Custom 角色子提示：带 `<role>` 尾段，且永不渲染 `<available_agents>`。
+    fn custom_child_prompt(&self, tools: &[Box<dyn Tool>]) -> String {
+        let def = self
+            .def
+            .as_ref()
+            .expect("Custom 模式已由 plan_for 解析出角色定义");
+        let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
+        let tools_names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+        build_system_prompt_with_tail(
+            &self.workspace,
+            &specs,
+            &self.catalogue,
+            Some(&RoleTail {
+                name: &def.name,
+                source: &def.path,
+                tools: &tools_names,
+                body: &def.prompt,
+                // 子表无 `subagent_async` ⇒ 永不渲染 `<available_agents>`。
+                agents: None,
+            }),
+            None,
+        )
+    }
+
+    /// 建不起来：留一份最小转录 + 诊断。同样是**故障**，不是取消。
+    fn build_failed_outcome(&self, error: &ys_runtime::BuildError) -> SubagentOutcome {
+        let stop_reason = StopReason::Failed;
+        let cause = None;
+        let details = vec![format!("子 agent 组装失败: {error}")];
+        let diagnostic = run_diagnostic(&stop_reason, cause, 0, &details);
+        let artifact = self
+            .dir
+            .write_transcript(
+                &format!(
+                    "# 子 agent 未启动\n\n{}\n",
+                    diagnostic.as_deref().unwrap_or("(无诊断)")
+                ),
+                next_seq(),
+            )
+            .ok();
+        SubagentOutcome {
+            summary: String::new(),
+            artifact: artifact.map(|p| p.display().to_string()),
+            stop_reason,
+            diagnostic,
+            usage: Usage::default(),
+        }
+    }
 }
+/// 子 agent 收尾现场：转录正文与诊断都从它派生（两个终局分支共用同一套收尾）。
+struct ChildFinish<'a> {
+    session: &'a MemorySession,
+    raw_tool_results: &'a HashMap<ToolCallId, String>,
+    events: &'a [AgentEvent],
+    elapsed_ms: u64,
+    seq: u64,
+    journal_path: &'a Path,
+    journal_has_bytes: bool,
+    dir: &'a SubagentsDir,
+}
+
+impl ChildFinish<'_> {
+    /// 写转录 + 组装结局；转录写失败时把原因并入诊断，不改变 `stop_reason`。
+    fn finish(
+        self,
+        stop_reason: StopReason,
+        cause: Option<CancelCause>,
+        summary: String,
+        usage: Usage,
+        mut details: Vec<String>,
+    ) -> SubagentOutcome {
+        let body = transcript_body(
+            self.session,
+            self.raw_tool_results,
+            self.events,
+            &stop_reason,
+            cause,
+            self.elapsed_ms,
+            run_diagnostic(&stop_reason, cause, self.elapsed_ms, &details).as_deref(),
+        );
+        let artifact = match self.dir.finish_transcript(&body, self.seq) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                details.push(format!("transcript write failed: {error}"));
+                push_journal_location(&mut details, self.journal_path, self.journal_has_bytes);
+                None
+            }
+        };
+        let diagnostic = run_diagnostic(&stop_reason, cause, self.elapsed_ms, &details);
+        SubagentOutcome {
+            summary,
+            artifact: artifact.map(|p| p.display().to_string()),
+            stop_reason,
+            diagnostic,
+            usage,
+        }
+    }
+}
+
 /// 转录写失败时的一条诊断细节：journal 真有字节才给路径，否则如实说不可用（否则让人去找不存在的现场）。
 fn push_journal_location(details: &mut Vec<String>, journal_path: &Path, has_bytes: bool) {
     if has_bytes {
@@ -2947,27 +2969,7 @@ mod tests {
         let web = || WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
 
         // 第一次派发：无会话覆盖 ⇒ 用配置默认 `high`。
-        let first = {
-            let runner = AppSubagentRunner::new(
-                None,
-                Some(&config),
-                cache.clone(),
-                "child".to_string(),
-                "explore prompt".to_string(),
-                RunLimits::new(2),
-                Duration::from_secs(30),
-                base.clone(),
-                web(),
-                dir(),
-                Arc::new(UsageTotals::default()),
-                None,
-                Arc::new(PendingResults::default()),
-                Arc::new(LiveSubagents::default()),
-            );
-            run_child(&runner, "x", Some("shared-name"), SubagentMode::General)
-                .await
-                .unwrap()
-        };
+        let first = dispatch_named(&config, &cache, &base, &web, &dir).await;
         assert!(
             first.summary.contains("echo:shared-name:high"),
             "第一次派发应使用配置默认档位的实例：{}",
@@ -2976,27 +2978,7 @@ mod tests {
 
         // 用户 `/effort max` 后同名再派发：必须重建，而非命中旧实例。
         config.effort = Some(ys_core::EffortLevel::Max);
-        let second = {
-            let runner = AppSubagentRunner::new(
-                None,
-                Some(&config),
-                cache.clone(),
-                "child".to_string(),
-                "explore prompt".to_string(),
-                RunLimits::new(2),
-                Duration::from_secs(30),
-                base.clone(),
-                web(),
-                dir(),
-                Arc::new(UsageTotals::default()),
-                None,
-                Arc::new(PendingResults::default()),
-                Arc::new(LiveSubagents::default()),
-            );
-            run_child(&runner, "x", Some("shared-name"), SubagentMode::General)
-                .await
-                .unwrap()
-        };
+        let second = dispatch_named(&config, &cache, &base, &web, &dir).await;
         assert!(
             second.summary.contains("echo:shared-name:max"),
             "档位变化后必须用新档位实例：{}",
@@ -3014,6 +2996,39 @@ mod tests {
         assert_eq!(cache.lock().unwrap().len(), 2, "缓存应有两条档位不同的条目");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 同名具名模型派发一次（探索模式 + 子转录），返回子结局。
+    async fn dispatch_named<D, W>(
+        config: &crate::config::Config,
+        cache: &SubagentModelCache,
+        base: &Path,
+        web: &W,
+        dir: &D,
+    ) -> SubagentOutcome
+    where
+        D: Fn() -> Arc<SubagentsDir>,
+        W: Fn() -> WebConfig,
+    {
+        let runner = AppSubagentRunner::new(
+            None,
+            Some(config),
+            cache.clone(),
+            "child".to_string(),
+            "explore prompt".to_string(),
+            RunLimits::new(2),
+            Duration::from_secs(30),
+            base.to_path_buf(),
+            web(),
+            dir(),
+            Arc::new(UsageTotals::default()),
+            None,
+            Arc::new(PendingResults::default()),
+            Arc::new(LiveSubagents::default()),
+        );
+        run_child(&runner, "x", Some("shared-name"), SubagentMode::General)
+            .await
+            .unwrap()
     }
 
     /// 图片块在子转录里**可识别**（不再落到 `[unknown content block]`）：只显示路径，`detail: None` 不写括号。

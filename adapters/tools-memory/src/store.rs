@@ -336,91 +336,21 @@ impl MemoryStore {
             )
         };
         let path = memory_path(&roots);
-        let index_of = |p: &[MemoryEntry], u: &[MemoryEntry]| {
-            render::index_block_with_path(&merged(p, u), &path)
-        };
         let source = op.source().map(str::to_owned);
         // 「已满 n/24」里的 n 是**本次尝试之前**的条数。
         let current = merged(&project, &user).len();
-        let mut archived: Option<MemoryEntry> = None;
 
         // ── 3. 在候选状态上过护栏 2 / 3（`fs` 与 `inner` 都不在手上）───────────
-        let (layer, written) = match op {
-            Op::Add { .. } => {
-                if project.iter().any(|e| e.id == id) || user.iter().any(|e| e.id == id) {
-                    return Err(MemoryReject::DuplicateId(id));
-                }
-                let entry = MemoryEntry {
-                    id: id.clone(),
-                    text,
-                    source,
-                };
-                project.push(entry.clone());
-                if over_capacity(&project, &user, &entry, &path) {
-                    project.pop();
-                    return Err(MemoryReject::Full {
-                        count: current,
-                        limit: MAX_ENTRIES,
-                        index: index_of(&project, &user),
-                    });
-                }
-                (Layer::Project, entry)
-            }
+        let (layer, written, archived) = match op {
+            Op::Add { .. } => add_entry(&mut project, &user, &path, &id, &text, &source, current)?,
             Op::Revise { .. } => {
-                let (layer, slot) = locate(&project, &user, &id)
-                    .map_err(|miss| miss.into_reject(&id, || index_of(&project, &user)))?;
-                let entry = MemoryEntry {
-                    id: id.clone(),
-                    text,
-                    source,
-                };
-                let (mut project_candidate, mut user_candidate) = (project.clone(), user.clone());
-                match layer {
-                    Layer::Project => project_candidate[slot] = entry.clone(),
-                    Layer::User => user_candidate[slot] = entry.clone(),
-                }
-                if over_capacity(&project_candidate, &user_candidate, &entry, &path) {
-                    return Err(MemoryReject::Full {
-                        count: current,
-                        limit: MAX_ENTRIES,
-                        index: index_of(&project, &user),
-                    });
-                }
-                project = project_candidate;
-                user = user_candidate;
-                (layer, entry)
+                revise_entry(&mut project, &mut user, &path, &id, &text, &source, current)?
             }
-            Op::Retire { .. } => {
-                let (layer, slot) = locate(&project, &user, &id)
-                    .map_err(|miss| miss.into_reject(&id, || index_of(&project, &user)))?;
-                let target = match layer {
-                    Layer::Project => &mut project,
-                    Layer::User => &mut user,
-                };
-                let mut entry = target.remove(slot);
-                if source.is_some() {
-                    entry.source = source;
-                }
-                archived = Some(entry.clone());
-                (layer, entry)
-            }
+            Op::Retire { .. } => retire_entry(&mut project, &mut user, &path, &id, &source)?,
         };
 
         // ── 4. 落盘（`inner` 不在手上）；成功之前镜像一字不动 ──────────────────
-        if let Some(root) = roots.get(layer.index()) {
-            if let Some(entry) = &archived {
-                let path = root.join(RETIRED_FILE);
-                append_archive(&path, entry)
-                    .map_err(|err| MemoryReject::Io(format!("{}：{err}", path.display())))?;
-            }
-            let entries = match layer {
-                Layer::Project => &project,
-                Layer::User => &user,
-            };
-            let path = root.join(MEMORY_FILE);
-            write_atomic(&path, &render_file(entries))
-                .map_err(|err| MemoryReject::Io(format!("{}：{err}", path.display())))?;
-        }
+        persist(&roots, layer, &archived, &project, &user)?;
 
         // ── 5. 提交镜像（`rename` 已成功）───────────────────────────────────────
         {
@@ -441,6 +371,125 @@ impl MemoryStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// `add`：`id` 不得已存在；新条入项目层，超容量则回退候选并拒。
+#[allow(clippy::too_many_arguments)]
+fn add_entry(
+    project: &mut Vec<MemoryEntry>,
+    user: &[MemoryEntry],
+    path: &str,
+    id: &str,
+    text: &str,
+    source: &Option<String>,
+    current: usize,
+) -> Result<(Layer, MemoryEntry, Option<MemoryEntry>), MemoryReject> {
+    if project.iter().any(|e| e.id == id) || user.iter().any(|e| e.id == id) {
+        return Err(MemoryReject::DuplicateId(id.to_owned()));
+    }
+    let entry = MemoryEntry {
+        id: id.to_owned(),
+        text: text.to_owned(),
+        source: source.clone(),
+    };
+    project.push(entry.clone());
+    if over_capacity(project, user, &entry, path) {
+        project.pop();
+        return Err(MemoryReject::Full {
+            count: current,
+            limit: MAX_ENTRIES,
+            index: render::index_block_with_path(&merged(project, user), path),
+        });
+    }
+    Ok((Layer::Project, entry, None))
+}
+
+/// `revise`：先定位再在候选副本上过容量护栏，成功才提交。
+#[allow(clippy::too_many_arguments)]
+fn revise_entry(
+    project: &mut Vec<MemoryEntry>,
+    user: &mut Vec<MemoryEntry>,
+    path: &str,
+    id: &str,
+    text: &str,
+    source: &Option<String>,
+    current: usize,
+) -> Result<(Layer, MemoryEntry, Option<MemoryEntry>), MemoryReject> {
+    let (layer, slot) = locate(project, user, id).map_err(|miss| {
+        miss.into_reject(id, || {
+            render::index_block_with_path(&merged(project, user), path)
+        })
+    })?;
+    let entry = MemoryEntry {
+        id: id.to_owned(),
+        text: text.to_owned(),
+        source: source.clone(),
+    };
+    let (mut project_candidate, mut user_candidate) = (project.clone(), user.clone());
+    match layer {
+        Layer::Project => project_candidate[slot] = entry.clone(),
+        Layer::User => user_candidate[slot] = entry.clone(),
+    }
+    if over_capacity(&project_candidate, &user_candidate, &entry, path) {
+        return Err(MemoryReject::Full {
+            count: current,
+            limit: MAX_ENTRIES,
+            index: render::index_block_with_path(&merged(project, user), path),
+        });
+    }
+    *project = project_candidate;
+    *user = user_candidate;
+    Ok((layer, entry, None))
+}
+
+/// `retire`：定位并移除，返回被退役的条（调用方负责归档）。
+#[allow(clippy::too_many_arguments)]
+fn retire_entry(
+    project: &mut Vec<MemoryEntry>,
+    user: &mut Vec<MemoryEntry>,
+    path: &str,
+    id: &str,
+    source: &Option<String>,
+) -> Result<(Layer, MemoryEntry, Option<MemoryEntry>), MemoryReject> {
+    let (layer, slot) = locate(project, user, id).map_err(|miss| {
+        miss.into_reject(id, || {
+            render::index_block_with_path(&merged(project, user), path)
+        })
+    })?;
+    let target = match layer {
+        Layer::Project => project,
+        Layer::User => user,
+    };
+    let mut entry = target.remove(slot);
+    if source.is_some() {
+        entry.source = source.clone();
+    }
+    Ok((layer, entry.clone(), Some(entry)))
+}
+
+/// 落盘：先追加归档（若有），再原子写本层真值文件；任一步失败即上报，镜像未提交。
+fn persist(
+    roots: &[PathBuf],
+    layer: Layer,
+    archived: &Option<MemoryEntry>,
+    project: &[MemoryEntry],
+    user: &[MemoryEntry],
+) -> Result<(), MemoryReject> {
+    if let Some(root) = roots.get(layer.index()) {
+        if let Some(entry) = archived {
+            let path = root.join(RETIRED_FILE);
+            append_archive(&path, entry)
+                .map_err(|err| MemoryReject::Io(format!("{}：{err}", path.display())))?;
+        }
+        let entries = match layer {
+            Layer::Project => project,
+            Layer::User => user,
+        };
+        let path = root.join(MEMORY_FILE);
+        write_atomic(&path, &render_file(entries))
+            .map_err(|err| MemoryReject::Io(format!("{}：{err}", path.display())))?;
+    }
+    Ok(())
 }
 
 /// 两层合并：同 `id` 取先出现的项目级那条（整条替换）；层内重复 `id` 取第一行，但 `revise`/`retire` 判 [`Miss::Ambiguous`]。

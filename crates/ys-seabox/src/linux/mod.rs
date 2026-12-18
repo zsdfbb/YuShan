@@ -103,198 +103,12 @@ impl SandboxImpl for LinuxSandbox {
     /// spawn 是**有界阻塞**（设计 D-A4）：`need_sock` 时 `recv_hello` poll ≤2s
     /// 等子进程 pre-exec 完成，换取 `kill_pid` 确定性（无 kill 竞态）。
     fn spawn(&self, spec: &CommandSpec, stdio: StdioConfig) -> anyhow::Result<SandboxChild> {
-        // ── 步骤 1：构建 Landlock 规则集并取出其 fd ────────────────────
-        let ruleset_fd: Option<OwnedFd> = self.prepare_ruleset_fd()?;
-        let raw_ruleset_fd: i32 = ruleset_fd.as_ref().map(|fd| fd.as_raw_fd()).unwrap_or(-1);
-
-        // ── 步骤 2：构建 seccomp BPF filter ───────────────────────────
-        let bpf_filter = self.build_bpf_filter();
-        let has_deny = bpf_filter.is_some();
-        // ── 预对齐外部 BPF filter（修复 from_raw_parts 对齐 UB）──
-        let aligned_ext_filters: Vec<Vec<seccomp::sock_filter>> = self
-            .config
-            .seccomp_filter_bytes
-            .iter()
-            .map(|bytes| {
-                assert!(
-                    bytes.len() % mem::size_of::<seccomp::sock_filter>() == 0,
-                    "external BPF bytes length {} is not a multiple of sock_filter size {}",
-                    bytes.len(),
-                    mem::size_of::<seccomp::sock_filter>()
-                );
-                bytes
-                    .chunks(mem::size_of::<seccomp::sock_filter>())
-                    .map(|chunk| unsafe {
-                        std::ptr::read_unaligned(chunk.as_ptr() as *const seccomp::sock_filter)
-                    })
-                    .collect()
-            })
-            .collect();
-
-        // ── 预对齐外部 BPF filter 描述（child 可见的指针 + 长度数组）──
-        let ext_filters_desc: Vec<child_setup::ExtFilterDesc> = aligned_ext_filters
-            .iter()
-            .map(|v| child_setup::ExtFilterDesc {
-                data: v.as_ptr(),
-                len: v.len(),
-            })
-            .collect();
-
-        // ── 步骤 3：必要时在 cwd 中展开 ~ ─────────────────────────────
-        let cwd = match spec.cwd.to_str() {
-            Some(s) => PathBuf::from(crate::config::expand_tilde(s)),
-            None => spec.cwd.clone(),
-        };
-
-        // ── 计算 namespace 参数 ────────────────────────────────
-        let ns = &self.config.namespaces;
-
-        // PID ns 在非 root 下需要 user ns 来获取 CAP_SYS_ADMIN。
-        // 这里规范化 so 无论 CLI 还是 crate API 路径都覆盖。
-        let euid = unsafe { libc::geteuid() };
-        // --cap-add 需要在 userns 内保留/获取 caps，自动叠加 user ns（root 也触发，D2）。
-        // 仅 cap-add 触发：cap-drop 无回灌宿主命名空间风险，单独使用不强制 userns。
-        let has_cap_add = has_cap_add(&self.config.capabilities.ops);
-        let effective_user = ns.user || (ns.pid && euid != 0) || has_cap_add;
-
-        // 常规 namespace（不含 PID，PID 通过 double-fork 单独处理）
-        let ns_ops: Vec<child_setup::NsOp> = {
-            let mut v = Vec::new();
-            if effective_user {
-                v.push(child_setup::NsOp {
-                    flag: libc::CLONE_NEWUSER,
-                    try_mode: ns.user_try as i32,
-                });
-            }
-            if ns.mnt {
-                v.push(child_setup::NsOp {
-                    flag: libc::CLONE_NEWNS,
-                    try_mode: 0,
-                });
-            }
-            if ns.ipc {
-                v.push(child_setup::NsOp {
-                    flag: libc::CLONE_NEWIPC,
-                    try_mode: 0,
-                });
-            }
-            if ns.net {
-                v.push(child_setup::NsOp {
-                    flag: libc::CLONE_NEWNET,
-                    try_mode: 0,
-                });
-            }
-            if ns.uts {
-                v.push(child_setup::NsOp {
-                    flag: libc::CLONE_NEWUTS,
-                    try_mode: 0,
-                });
-            }
-            if ns.cgroup {
-                v.push(child_setup::NsOp {
-                    flag: libc::CLONE_NEWCGROUP,
-                    try_mode: ns.cgroup_try as i32,
-                });
-            }
-            v
-        };
-        let need_pid_reaper = ns.pid;
-
-        // ── 预计算 uid_map/gid_map 内容（如果 user ns）─────────────
-        let real_uid: u32 = unsafe { libc::getuid() };
-        let real_gid: u32 = unsafe { libc::getgid() };
-        let sandbox_uid = ns.uid.unwrap_or(real_uid);
-        let sandbox_gid = ns.gid.unwrap_or(real_gid);
-        let uid_map_content: Vec<u8> = format!("{sandbox_uid} {real_uid} 1\n").into_bytes();
-        let gid_map_content: Vec<u8> = format!("{sandbox_gid} {real_gid} 1\n").into_bytes();
-
-        // ── 预计算 hostname bytes ────────────────────────────
-        let hostname_bytes: Option<Vec<u8>> = ns.hostname.as_ref().map(|h| h.as_bytes().to_vec());
-
-        // ── 预计算 envp（"KEY=val\0" NULL-terminated 数组）──
-        let envp_cstrings: Vec<CString> = spec
-            .env
-            .iter()
-            .map(|(k, v)| CString::new(format!("{}={}", k, v)).unwrap_or_default())
-            .collect();
-        let mut envp: Vec<*const libc::c_char> = envp_cstrings.iter().map(|s| s.as_ptr()).collect();
-        envp.push(std::ptr::null());
-
-        // ── 预计算 argv（program + args, NULL-terminated）──
-        let argv_cstrings: Vec<CString> = std::iter::once(spec.program.clone())
-            .chain(spec.args.clone())
-            .map(|a| CString::new(a).unwrap_or_default())
-            .collect();
-        let mut argv: Vec<*const libc::c_char> = argv_cstrings.iter().map(|a| a.as_ptr()).collect();
-        argv.push(std::ptr::null());
-
-        // ── 预计算 cwd 目录 fd（fork 前打开，子进程 fchdir 用）──
-        // O_PATH：只需目录引用。避免 userns 内 uid（如 root 进 userns 后失去
-        // 宿主 DAC_OVERRIDE）无法遍历宿主路径（如 750 家目录）导致 chdir EACCES。
-        let cwd_c = CString::new(cwd.to_str().unwrap_or("/")).unwrap_or_default();
-        // SAFETY: cwd_c 以 NUL 结尾；打开失败返回 Err。
-        let cwd_raw = unsafe {
-            libc::open(
-                cwd_c.as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if cwd_raw < 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("failed to open cwd '{}'", cwd.display()));
-        }
-        // SAFETY: cwd_raw 是刚打开的有效 fd；交给 OwnedFd 由 RAII 在 spawn 结束时关闭（父进程侧）。
-        let cwd_fd = unsafe { OwnedFd::from_raw_fd(cwd_raw) };
-
-        // ── 解析程序路径（execve 不搜 PATH，需提前解析）──
-        let exec_path = resolve_exec_path(&spec.program, &spec.env);
-
-        // ── 预计算 mount 操作 ──────────────────────────────────
-        let mount_config = &self.config.mount;
-        let has_mounts = !mount_config.specs.is_empty() || mount_config.enabled;
-        let (mount_ops, _mount_ops_cstrings) =
-            prepare_mount_ops(mount_config).with_context(|| "failed to prepare mount ops")?;
-        let mount_ops_ptr = mount_ops.as_ptr();
-        let mount_ops_len = mount_ops.len();
-        let do_private = has_mounts;
-
-        // ── 预计算 capability 计划（fork 前、父进程侧解析）──
-        let is_root = unsafe { libc::geteuid() } == 0;
-        // ns_root：userns 内子进程映射后的 uid 是否为 0（= sandbox_uid，
-        // 与下方 uid_map 内容 `{sandbox_uid} {real_uid} 1` 一致，见
-        // child_setup::enter_child 的 map 写入）。必须按 sandbox_uid 判定，
-        // 而不是宿主 euid：host-root 显式 `--uid <非0>` 时子进程在 ns 内
-        // 是非 root（sandbox_uid 非 0），跨 exec 需 ambient 保留 cap；
-        // `is_root` 只表示宿主 euid，不能单独用于判定 ns 内 uid。
-        let ns_root = ns_root_active(effective_user, ns.uid, real_uid);
-        let caps_plan =
-            caps::resolve_caps(&self.config.capabilities, is_root, effective_user, ns_root);
+        let prep = self.prepare_fork(spec)?;
+        let has_deny = prep.bpf_filter.is_some();
 
         // ── 步骤 4：创建 socketpair（need_sock = has_deny || ns.pid）──
-        let need_sock = has_deny || ns.pid;
-        let (parent_stream, child_sock) = if need_sock {
-            let (p, c) = create_socketpair()?;
-            // 父端 SO_PASSCRED：内核在每次 recvmsg 时自动附 SCM_CREDENTIALS，
-            // 其 pid 按接收者 pid-ns 解释 → 父进程拿到 business 的宿主 pid（D-A2）。
-            let val: libc::c_int = 1;
-            // SAFETY: p 是刚创建的有效 socket fd；setsockopt 为纯 syscall。
-            let r = unsafe {
-                libc::setsockopt(
-                    p.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_PASSCRED,
-                    &val as *const libc::c_int as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            if r != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("setsockopt(SO_PASSCRED) failed in spawn");
-            }
-            (Some(p), Some(c))
-        } else {
-            (None, None)
-        };
+        let need_sock = has_deny || prep.ns_plan.need_pid_reaper;
+        let (parent_stream, child_sock) = open_hello_socket(need_sock)?;
         let child_fd_raw = child_sock.as_ref().map(|fd| fd.as_raw_fd()).unwrap_or(-1);
         let parent_fd_raw_for_child = parent_stream
             .as_ref()
@@ -303,48 +117,11 @@ impl SandboxImpl for LinuxSandbox {
 
         // ── 步骤 5：stdio（Piped → pipe2(O_CLOEXEC)×3；Fd → 调用方 fd；Inherit → -1）──
         let report_pid: i32 = if need_sock { 1 } else { 0 };
-        let mut child_stdin_fd: i32 = -1;
-        let mut child_stdout_fd: i32 = -1;
-        let mut child_stderr_fd: i32 = -1;
-        let mut parent_stdin: Option<OwnedFd> = None;
-        let mut parent_stdout: Option<OwnedFd> = None;
-        let mut parent_stderr: Option<OwnedFd> = None;
-        // child 侧 pipe fd（fork 后父进程要关掉自己的副本，否则 stdout 读端永不 EOF）。
-        let mut child_pipe_fds: [RawFd; 3] = [-1, -1, -1];
-
-        match stdio {
-            StdioConfig::Inherit => {}
-            StdioConfig::Piped => {
-                let mut p = [0 as RawFd; 2];
-                pipe2(&mut p, libc::O_CLOEXEC)?; // stdin: child read = p[0], parent write = p[1]
-                child_stdin_fd = p[0];
-                // SAFETY: p[1] 是 pipe2 刚创建的有效写端。
-                parent_stdin = Some(unsafe { OwnedFd::from_raw_fd(p[1]) });
-                pipe2(&mut p, libc::O_CLOEXEC)?; // stdout: parent read = p[0], child write = p[1]
-                                                 // SAFETY: p[0] 是 pipe2 刚创建的有效读端。
-                parent_stdout = Some(unsafe { OwnedFd::from_raw_fd(p[0]) });
-                child_stdout_fd = p[1];
-                pipe2(&mut p, libc::O_CLOEXEC)?; // stderr
-                                                 // SAFETY: p[0] 是 pipe2 刚创建的有效读端。
-                parent_stderr = Some(unsafe { OwnedFd::from_raw_fd(p[0]) });
-                child_stderr_fd = p[1];
-                child_pipe_fds = [child_stdin_fd, child_stdout_fd, child_stderr_fd];
-            }
-            StdioConfig::Fd {
-                stdin,
-                stdout,
-                stderr,
-            } => {
-                child_stdin_fd = stdin;
-                child_stdout_fd = stdout;
-                child_stderr_fd = stderr;
-            }
-        }
-
+        let mut pipes = StdioPipes::new(stdio)?;
         let child_io = child_setup::ChildIo {
-            stdin_fd: child_stdin_fd,
-            stdout_fd: child_stdout_fd,
-            stderr_fd: child_stderr_fd,
+            stdin_fd: pipes.child_stdin_fd,
+            stdout_fd: pipes.child_stdout_fd,
+            stderr_fd: pipes.child_stderr_fd,
             setpgid: 1, // D-A6：business 恒 setpgid(0,0)（在 seccomp 之前）
             report_pid, // need_sock 时经 send_hello 单发 listener/pid
         };
@@ -352,99 +129,35 @@ impl SandboxImpl for LinuxSandbox {
         // ── 步骤 6：raw fork + 手动 setup ──────────────────────
         let pid = unsafe { libc::fork() };
         if pid < 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
-                format!(
-                    "fork() failed for '{}'. \
-                         Note: ys-seabox does NOT interpret shell metacharacters \
-                         (>, >>, |, *, &&, etc.) — it runs the program directly via execve. \
-                         To use shell syntax, invoke 'sh -c' explicitly, e.g. \
-                         `-- sh -c \"your shell command here\"`. \
-                         Or split the command into separate args without shell metacharacters.",
-                    spec.program
-                )
-            });
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| fork_error_message(&spec.program));
         }
-
         if pid == 0 {
-            // ── 子进程：委托给 child_setup（此模块只接受 raw 类型，杜绝无意的堆操作）──
-            // SAFETY: 所有 raw pointer 引用的 backing storage（CString、Vec 等）
-            // 都是本函数中的局部变量，在 child 中不会被 drop（因为只调 execve / _exit）。
+            // SAFETY: backing storage（CString、Vec 等）都是本函数局部变量，child 中只调 execve / _exit，不会被 drop。
             unsafe {
-                let configure_lo = ns.net && self.config.network.loopback;
-                child_setup::enter_child(
-                    exec_path.as_ptr(),
-                    argv.as_ptr(),
-                    envp.as_ptr(),
-                    cwd_fd.as_raw_fd(),
-                    raw_ruleset_fd,
-                    bpf_filter
-                        .as_ref()
-                        .map(|f| f.as_ptr())
-                        .unwrap_or(std::ptr::null()),
-                    bpf_filter.as_ref().map(|f| f.len()).unwrap_or(0),
-                    child_fd_raw,
-                    parent_fd_raw_for_child,
-                    ext_filters_desc.as_ptr(),
-                    ext_filters_desc.len(),
-                    ns_ops.as_ptr(),
-                    ns_ops.len(),
-                    need_pid_reaper,
-                    effective_user,
-                    uid_map_content.as_ptr(),
-                    uid_map_content.len(),
-                    gid_map_content.as_ptr(),
-                    gid_map_content.len(),
-                    hostname_bytes
-                        .as_ref()
-                        .map(|h| h.as_ptr())
-                        .unwrap_or(std::ptr::null()),
-                    hostname_bytes.as_ref().map(|h| h.len()).unwrap_or(0),
-                    configure_lo,
-                    mount_ops_ptr,
-                    mount_ops_len,
-                    do_private,
-                    caps_plan.requested,
-                    caps_plan.flags,
-                    child_io,
-                );
-            }
+                self.enter_child_in_fork(&prep, child_io, child_fd_raw, parent_fd_raw_for_child)
+            };
         }
 
         // ── 父进程：关子进程侧的 socket 端 + pipe 端 ─────────────
         drop(child_sock);
-        for &fd in &child_pipe_fds {
-            if fd >= 0 {
-                // SAFETY: fd 是本进程 fork 前 pipe2 创建、fork 后不再需要的副本。
-                unsafe { libc::close(fd) };
-            }
-        }
+        pipes.close_child_side();
 
         // ── 步骤 7：recv_hello（有界阻塞 ≤2s）→ (listener_fd, business_host_pid) ──
-        let (listener_fd_opt, business_host_pid): (Option<OwnedFd>, i32) = if need_sock {
-            let parent_sock_raw = parent_stream
-                .as_ref()
-                .expect("need_sock implies parent_stream")
-                .as_raw_fd();
-            match recv_hello(parent_sock_raw) {
+        let (listener_fd_opt, business_host_pid) = match parent_stream.as_ref() {
+            Some(stream) => match recv_hello(stream.as_raw_fd()) {
                 Ok(hello) => (hello.listener_fd, hello.business_pid),
                 Err(e) => {
-                    // R1：spawn 错误路径清理——hello 未到即失败，fork 已产生子进程，
-                    // 必须 kill + waitpid 尽力收割，防僵尸/孤儿泄漏（pid-ns 下只杀 P，
-                    // A/B 未 send_hello 即 setup 中 _exit，属罕见边角）。
-                    // SAFETY: kill/waitpid 为 async-signal-safe 纯 syscall。
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                    let mut status: i32 = 0;
-                    unsafe { libc::waitpid(pid, &mut status, 0) };
+                    reap_child(pid);
                     return Err(anyhow::Error::new(e))
                         .with_context(|| format!("child '{}' failed during setup", spec.program));
                 }
-            }
-        } else {
-            (None, pid as i32)
+            },
+            None => (None, pid as i32),
         };
 
         // kill_pid：business 宿主 pid（SCM_CREDENTIALS / 无 pid-ns 时 = fork pid）
-        let kill_pid = if ns.pid {
+        let kill_pid = if prep.ns_plan.need_pid_reaper {
             business_host_pid
         } else {
             pid as i32
@@ -459,11 +172,7 @@ impl SandboxImpl for LinuxSandbox {
             match spawn_user_notif_worker(listener, &blocked) {
                 Ok(h) => Some(h),
                 Err(e) => {
-                    // worker 线程创建失败（罕见资源耗尽）→ 同样尽力收割已 fork 的子进程。
-                    // SAFETY: kill/waitpid 为纯 syscall。
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                    let mut status: i32 = 0;
-                    unsafe { libc::waitpid(pid, &mut status, 0) };
+                    reap_child(pid);
                     return Err(e).context("spawn: failed to start seccomp worker thread");
                 }
             }
@@ -478,9 +187,9 @@ impl SandboxImpl for LinuxSandbox {
         let lc = LinuxChild {
             wait_pid: pid as i32, // pid-ns 下是中间进程 P，阻塞至整树退出
             kill_pid,
-            stdout: parent_stdout,
-            stderr: parent_stderr,
-            stdin: parent_stdin,
+            stdout: pipes.parent_stdout.take(),
+            stderr: pipes.parent_stderr.take(),
+            stdin: pipes.parent_stdin.take(),
             blocked,
             notif_worker, // Some ⟺ has_deny
             reaped: None,
@@ -732,6 +441,422 @@ impl LinuxSandbox {
             Some(seccomp::build_deny_filter(&self.config.seccomp_deny_nrs))
         }
     }
+
+    /// fork 前的全部预计算：规则集、BPF、ns/uid/hostname、argv/envp、cwd fd、mount ops、caps。
+    fn prepare_fork(&self, spec: &CommandSpec) -> anyhow::Result<ForkPrep> {
+        // ── 步骤 1：构建 Landlock 规则集并取出其 fd ────────────────────
+        let ruleset_fd: Option<OwnedFd> = self.prepare_ruleset_fd()?;
+
+        // ── 步骤 2：构建 seccomp BPF filter ───────────────────────────
+        let bpf_filter = self.build_bpf_filter();
+        // ── 预对齐外部 BPF filter（修复 from_raw_parts 对齐 UB）──
+        let aligned_ext_filters = align_ext_filters(&self.config.seccomp_filter_bytes);
+
+        // ── 预对齐外部 BPF filter 描述（child 可见的指针 + 长度数组）──
+        let ext_filters_desc: Vec<child_setup::ExtFilterDesc> = aligned_ext_filters
+            .iter()
+            .map(|v| child_setup::ExtFilterDesc {
+                data: v.as_ptr(),
+                len: v.len(),
+            })
+            .collect();
+
+        // ── 步骤 3：必要时在 cwd 中展开 ~ ─────────────────────────────
+        let cwd = match spec.cwd.to_str() {
+            Some(s) => PathBuf::from(crate::config::expand_tilde(s)),
+            None => spec.cwd.clone(),
+        };
+
+        let ns_plan = self.plan_namespaces();
+
+        // ── 预计算 envp（"KEY=val\0" NULL-terminated 数组）──
+        let envp_cstrings: Vec<CString> = spec
+            .env
+            .iter()
+            .map(|(k, v)| CString::new(format!("{}={}", k, v)).unwrap_or_default())
+            .collect();
+        let mut envp: Vec<*const libc::c_char> = envp_cstrings.iter().map(|s| s.as_ptr()).collect();
+        envp.push(std::ptr::null());
+
+        // ── 预计算 argv（program + args, NULL-terminated）──
+        let argv_cstrings: Vec<CString> = std::iter::once(spec.program.clone())
+            .chain(spec.args.clone())
+            .map(|a| CString::new(a).unwrap_or_default())
+            .collect();
+        let mut argv: Vec<*const libc::c_char> = argv_cstrings.iter().map(|a| a.as_ptr()).collect();
+        argv.push(std::ptr::null());
+
+        // ── 预计算 cwd 目录 fd（fork 前打开，子进程 fchdir 用）──
+        // O_PATH：只需目录引用。避免 userns 内 uid（如 root 进 userns 后失去
+        // 宿主 DAC_OVERRIDE）无法遍历宿主路径（如 750 家目录）导致 chdir EACCES。
+        let cwd_c = CString::new(cwd.to_str().unwrap_or("/")).unwrap_or_default();
+        // SAFETY: cwd_c 以 NUL 结尾；打开失败返回 Err。
+        let cwd_raw = unsafe {
+            libc::open(
+                cwd_c.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if cwd_raw < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to open cwd '{}'", cwd.display()));
+        }
+        // SAFETY: cwd_raw 是刚打开的有效 fd；交给 OwnedFd 由 RAII 在 spawn 结束时关闭（父进程侧）。
+        let cwd_fd = unsafe { OwnedFd::from_raw_fd(cwd_raw) };
+
+        // ── 解析程序路径（execve 不搜 PATH，需提前解析）──
+        let exec_path = resolve_exec_path(&spec.program, &spec.env);
+
+        // ── 预计算 mount 操作 ──────────────────────────────────
+        let mount_config = &self.config.mount;
+        let has_mounts = !mount_config.specs.is_empty() || mount_config.enabled;
+        let (mount_ops, mount_ops_cstrings) =
+            prepare_mount_ops(mount_config).with_context(|| "failed to prepare mount ops")?;
+        let do_private = has_mounts;
+
+        // ── 预计算 capability 计划（fork 前、父进程侧解析）──
+        let is_root = unsafe { libc::geteuid() } == 0;
+        // ns_root：userns 内子进程映射后的 uid 是否为 0（= sandbox_uid，
+        // 与下方 uid_map 内容 `{sandbox_uid} {real_uid} 1` 一致，见
+        // child_setup::enter_child 的 map 写入）。必须按 sandbox_uid 判定，
+        // 而不是宿主 euid：host-root 显式 `--uid <非0>` 时子进程在 ns 内
+        // 是非 root（sandbox_uid 非 0），跨 exec 需 ambient 保留 cap；
+        // `is_root` 只表示宿主 euid，不能单独用于判定 ns 内 uid。
+        let ns_root = ns_root_active(
+            ns_plan.effective_user,
+            self.config.namespaces.uid,
+            ns_plan.real_uid,
+        );
+        let caps_plan = caps::resolve_caps(
+            &self.config.capabilities,
+            is_root,
+            ns_plan.effective_user,
+            ns_root,
+        );
+
+        Ok(ForkPrep {
+            ruleset_fd,
+            bpf_filter,
+            _aligned_ext_filters: aligned_ext_filters,
+            ext_filters_desc,
+            exec_path,
+            _argv_cstrings: argv_cstrings,
+            argv,
+            _envp_cstrings: envp_cstrings,
+            envp,
+            cwd_fd,
+            mount_ops,
+            _mount_ops_cstrings: mount_ops_cstrings,
+            do_private,
+            caps_plan,
+            ns_plan,
+        })
+    }
+
+    /// 子进程侧：委托给 `child_setup::enter_child`（只传 raw 类型，零堆操作）；仅在 `fork()` 后的子进程中调用。
+    unsafe fn enter_child_in_fork(
+        &self,
+        prep: &ForkPrep,
+        child_io: child_setup::ChildIo,
+        child_sock_fd: i32,
+        parent_sock_fd: i32,
+    ) {
+        let raw_ruleset_fd: i32 = prep
+            .ruleset_fd
+            .as_ref()
+            .map(|fd| fd.as_raw_fd())
+            .unwrap_or(-1);
+        let (bpf_ptr, bpf_len) = match prep.bpf_filter.as_ref() {
+            Some(f) => (f.as_ptr(), f.len()),
+            None => (std::ptr::null(), 0),
+        };
+        let (hostname_ptr, hostname_len) = match prep.ns_plan.hostname_bytes.as_ref() {
+            Some(h) => (h.as_ptr(), h.len()),
+            None => (std::ptr::null(), 0),
+        };
+        child_setup::enter_child(
+            prep.exec_path.as_ptr(),
+            prep.argv.as_ptr(),
+            prep.envp.as_ptr(),
+            prep.cwd_fd.as_raw_fd(),
+            raw_ruleset_fd,
+            bpf_ptr,
+            bpf_len,
+            child_sock_fd,
+            parent_sock_fd,
+            prep.ext_filters_desc.as_ptr(),
+            prep.ext_filters_desc.len(),
+            prep.ns_plan.ns_ops.as_ptr(),
+            prep.ns_plan.ns_ops.len(),
+            prep.ns_plan.need_pid_reaper,
+            prep.ns_plan.effective_user,
+            prep.ns_plan.uid_map_content.as_ptr(),
+            prep.ns_plan.uid_map_content.len(),
+            prep.ns_plan.gid_map_content.as_ptr(),
+            prep.ns_plan.gid_map_content.len(),
+            hostname_ptr,
+            hostname_len,
+            prep.ns_plan.configure_lo,
+            prep.mount_ops.as_ptr(),
+            prep.mount_ops.len(),
+            prep.do_private,
+            prep.caps_plan.requested,
+            prep.caps_plan.flags,
+            child_io,
+        );
+    }
+
+    /// 计算 namespace 参数与 uid/gid map、hostname 内容（fork 前，父进程侧）。
+    fn plan_namespaces(&self) -> NsPlan {
+        let ns = &self.config.namespaces;
+
+        // PID ns 在非 root 下需要 user ns 来获取 CAP_SYS_ADMIN。
+        // 这里规范化 so 无论 CLI 还是 crate API 路径都覆盖。
+        let euid = unsafe { libc::geteuid() };
+        // --cap-add 需要在 userns 内保留/获取 caps，自动叠加 user ns（root 也触发，D2）。
+        // 仅 cap-add 触发：cap-drop 无回灌宿主命名空间风险，单独使用不强制 userns。
+        let has_cap_add = has_cap_add(&self.config.capabilities.ops);
+        let effective_user = ns.user || (ns.pid && euid != 0) || has_cap_add;
+
+        // 常规 namespace（不含 PID，PID 通过 double-fork 单独处理）
+        let ns_ops: Vec<child_setup::NsOp> = {
+            let mut v = Vec::new();
+            if effective_user {
+                v.push(child_setup::NsOp {
+                    flag: libc::CLONE_NEWUSER,
+                    try_mode: ns.user_try as i32,
+                });
+            }
+            if ns.mnt {
+                v.push(child_setup::NsOp {
+                    flag: libc::CLONE_NEWNS,
+                    try_mode: 0,
+                });
+            }
+            if ns.ipc {
+                v.push(child_setup::NsOp {
+                    flag: libc::CLONE_NEWIPC,
+                    try_mode: 0,
+                });
+            }
+            if ns.net {
+                v.push(child_setup::NsOp {
+                    flag: libc::CLONE_NEWNET,
+                    try_mode: 0,
+                });
+            }
+            if ns.uts {
+                v.push(child_setup::NsOp {
+                    flag: libc::CLONE_NEWUTS,
+                    try_mode: 0,
+                });
+            }
+            if ns.cgroup {
+                v.push(child_setup::NsOp {
+                    flag: libc::CLONE_NEWCGROUP,
+                    try_mode: ns.cgroup_try as i32,
+                });
+            }
+            v
+        };
+
+        // ── 预计算 uid_map/gid_map 内容（如果 user ns）─────────────
+        let real_uid: u32 = unsafe { libc::getuid() };
+        let real_gid: u32 = unsafe { libc::getgid() };
+        let sandbox_uid = ns.uid.unwrap_or(real_uid);
+        let sandbox_gid = ns.gid.unwrap_or(real_gid);
+        let uid_map_content: Vec<u8> = format!("{sandbox_uid} {real_uid} 1\n").into_bytes();
+        let gid_map_content: Vec<u8> = format!("{sandbox_gid} {real_gid} 1\n").into_bytes();
+
+        // ── 预计算 hostname bytes ────────────────────────────
+        let hostname_bytes: Option<Vec<u8>> = ns.hostname.as_ref().map(|h| h.as_bytes().to_vec());
+
+        NsPlan {
+            effective_user,
+            ns_ops,
+            need_pid_reaper: ns.pid,
+            real_uid,
+            uid_map_content,
+            gid_map_content,
+            hostname_bytes,
+            configure_lo: ns.net && self.config.network.loopback,
+        }
+    }
+}
+
+// fork 前预计算：类型与辅助
+
+/// fork 前算好的 namespace / uid·gid map / hostname 参数（子进程侧只需取指针）。
+struct NsPlan {
+    effective_user: bool,
+    ns_ops: Vec<child_setup::NsOp>,
+    need_pid_reaper: bool,
+    real_uid: u32,
+    uid_map_content: Vec<u8>,
+    gid_map_content: Vec<u8>,
+    hostname_bytes: Option<Vec<u8>>,
+    configure_lo: bool,
+}
+
+/// fork 前的全部预计算产物；其指针的 backing storage 必须在 `enter_child` 期间存活。
+struct ForkPrep {
+    ruleset_fd: Option<OwnedFd>,
+    bpf_filter: Option<Vec<seccomp::sock_filter>>,
+    _aligned_ext_filters: Vec<Vec<seccomp::sock_filter>>,
+    ext_filters_desc: Vec<child_setup::ExtFilterDesc>,
+    exec_path: CString,
+    _argv_cstrings: Vec<CString>,
+    argv: Vec<*const libc::c_char>,
+    _envp_cstrings: Vec<CString>,
+    envp: Vec<*const libc::c_char>,
+    cwd_fd: OwnedFd,
+    mount_ops: Vec<mount::RawMountOp>,
+    _mount_ops_cstrings: Vec<CString>,
+    do_private: bool,
+    caps_plan: caps::ResolvedCaps,
+    ns_plan: NsPlan,
+}
+
+/// stdio 两端的 fd 集合：child 侧（dup2 目标）与 parent 侧（OwnedFd）。
+struct StdioPipes {
+    child_stdin_fd: i32,
+    child_stdout_fd: i32,
+    child_stderr_fd: i32,
+    parent_stdin: Option<OwnedFd>,
+    parent_stdout: Option<OwnedFd>,
+    parent_stderr: Option<OwnedFd>,
+    // child 侧 pipe fd（fork 后父进程要关掉自己的副本，否则 stdout 读端永不 EOF）。
+    child_pipe_fds: [RawFd; 3],
+}
+
+impl StdioPipes {
+    /// 按 `stdio` 配置建立 pipe（Piped → pipe2(O_CLOEXEC)×3；Fd → 调用方 fd；Inherit → -1）。
+    fn new(stdio: StdioConfig) -> std::io::Result<Self> {
+        let mut child_stdin_fd: i32 = -1;
+        let mut child_stdout_fd: i32 = -1;
+        let mut child_stderr_fd: i32 = -1;
+        let mut parent_stdin: Option<OwnedFd> = None;
+        let mut parent_stdout: Option<OwnedFd> = None;
+        let mut parent_stderr: Option<OwnedFd> = None;
+        let mut child_pipe_fds: [RawFd; 3] = [-1, -1, -1];
+
+        match stdio {
+            StdioConfig::Inherit => {}
+            StdioConfig::Piped => {
+                let mut p = [0 as RawFd; 2];
+                pipe2(&mut p, libc::O_CLOEXEC)?; // stdin: child read = p[0], parent write = p[1]
+                child_stdin_fd = p[0];
+                // SAFETY: p[1] 是 pipe2 刚创建的有效写端。
+                parent_stdin = Some(unsafe { OwnedFd::from_raw_fd(p[1]) });
+                pipe2(&mut p, libc::O_CLOEXEC)?; // stdout: parent read = p[0], child write = p[1]
+                                                 // SAFETY: p[0] 是 pipe2 刚创建的有效读端。
+                parent_stdout = Some(unsafe { OwnedFd::from_raw_fd(p[0]) });
+                child_stdout_fd = p[1];
+                pipe2(&mut p, libc::O_CLOEXEC)?; // stderr
+                                                 // SAFETY: p[0] 是 pipe2 刚创建的有效读端。
+                parent_stderr = Some(unsafe { OwnedFd::from_raw_fd(p[0]) });
+                child_stderr_fd = p[1];
+                child_pipe_fds = [child_stdin_fd, child_stdout_fd, child_stderr_fd];
+            }
+            StdioConfig::Fd {
+                stdin,
+                stdout,
+                stderr,
+            } => {
+                child_stdin_fd = stdin;
+                child_stdout_fd = stdout;
+                child_stderr_fd = stderr;
+            }
+        }
+
+        Ok(Self {
+            child_stdin_fd,
+            child_stdout_fd,
+            child_stderr_fd,
+            parent_stdin,
+            parent_stdout,
+            parent_stderr,
+            child_pipe_fds,
+        })
+    }
+
+    /// fork 后父进程关掉自己持有的 child 侧 pipe fd 副本（不关则 stdout 读端永不 EOF）。
+    fn close_child_side(&self) {
+        for &fd in &self.child_pipe_fds {
+            if fd >= 0 {
+                // SAFETY: fd 是本进程 fork 前 pipe2 创建、fork 后不再需要的副本。
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
+}
+
+/// `need_sock` 时建 socketpair 并在父端置 `SO_PASSCRED`（供 `recv_hello` 拿宿主 pid）。
+fn open_hello_socket(need_sock: bool) -> anyhow::Result<(Option<OwnedFd>, Option<OwnedFd>)> {
+    if !need_sock {
+        return Ok((None, None));
+    }
+    let (p, c) = create_socketpair()?;
+    // 父端 SO_PASSCRED：内核在每次 recvmsg 时自动附 SCM_CREDENTIALS，
+    // 其 pid 按接收者 pid-ns 解释 → 父进程拿到 business 的宿主 pid（D-A2）。
+    let val: libc::c_int = 1;
+    // SAFETY: p 是刚创建的有效 socket fd；setsockopt 为纯 syscall。
+    let r = unsafe {
+        libc::setsockopt(
+            p.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            &val as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("setsockopt(SO_PASSCRED) failed in spawn");
+    }
+    Ok((Some(p), Some(c)))
+}
+
+/// 将外部 cBPF 字节按 `sock_filter` 尺寸切块并预对齐（避免 `from_raw_parts` 对齐 UB）。
+fn align_ext_filters(bytes_list: &[Vec<u8>]) -> Vec<Vec<seccomp::sock_filter>> {
+    bytes_list
+        .iter()
+        .map(|bytes| {
+            assert!(
+                bytes.len() % mem::size_of::<seccomp::sock_filter>() == 0,
+                "external BPF bytes length {} is not a multiple of sock_filter size {}",
+                bytes.len(),
+                mem::size_of::<seccomp::sock_filter>()
+            );
+            bytes
+                .chunks(mem::size_of::<seccomp::sock_filter>())
+                .map(|chunk| unsafe {
+                    std::ptr::read_unaligned(chunk.as_ptr() as *const seccomp::sock_filter)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// 尽力收割已 fork 的子进程（防僵尸/孤儿泄漏）：hello 未到即失败时 fork 已产生子进程，必须 kill + waitpid。
+fn reap_child(pid: libc::pid_t) {
+    // SAFETY: kill/waitpid 为 async-signal-safe 纯 syscall。
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let mut status: i32 = 0;
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+}
+
+/// `fork()` 失败的上下文文案（提醒不解释 shell 元字符）。
+fn fork_error_message(program: &str) -> String {
+    format!(
+        "fork() failed for '{}'. \
+             Note: ys-seabox does NOT interpret shell metacharacters \
+             (>, >>, |, *, &&, etc.) — it runs the program directly via execve. \
+             To use shell syntax, invoke 'sh -c' explicitly, e.g. \
+             `-- sh -c \"your shell command here\"`. \
+             Or split the command into separate args without shell metacharacters.",
+        program
+    )
 }
 
 // ── fork-safe 辅助函数 ────────────────────────────────────────────────

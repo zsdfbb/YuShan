@@ -447,6 +447,70 @@ pub fn parse_run(
     cli: Cli,
     run_matches: &clap::ArgMatches,
 ) -> anyhow::Result<(SandboxConfig, RunSpec)> {
+    let run = extract_run_args(cli)?;
+    validate_run_args(&run)?;
+
+    // ── macOS Seatbelt 配置（顺序即语义：预设先填默认，字段逐个覆盖）──
+    #[cfg(target_os = "macos")]
+    let linux_only = LinuxOnlyFlags::from_run(&run);
+    let macos = build_macos_config(&run)?;
+
+    // design §4.6：macOS 与 Linux 配置面双向互斥。
+    // macOS 特有配置在 Linux 上无法生效，反过来也一样——静默忽略是最差的选择，
+    // 用户会以为已经受限。
+    #[cfg(target_os = "linux")]
+    {
+        if macos.is_configured() {
+            anyhow::bail!(
+                "--mac-* options are macOS-only and have no effect on Linux; \
+                 use --landlock / --unshare-* / --seccomp-deny-nr instead"
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        reject_linux_only_flags(linux_only)?;
+    }
+
+    let mut config = build_config_from_run(&run, macos)?;
+
+    // --cap-add / --cap-drop: 按 CLI 顺序应用（含 ALL）。未知 cap 名在此报错。
+    let cap_actions = collect_cap_actions(run_matches, &run.cap_add, &run.cap_drop);
+    config = apply_cap_actions(config, cap_actions)?;
+    // --cap-inherit: 起点继承当前进程 capability 位图（D1 逃生门）。
+    if run.cap_inherit {
+        config = config.with_cap_inherit(true);
+    }
+
+    // --bind / --ro-bind / --tmpfs: 按 CLI 顺序添加 mount 规格。
+    // 覆盖语义依赖顺序：先挂基座（如 --ro-bind），再挂叠加层
+    // （如 --bind 到基座内部的可写目录）。
+    let mount_actions = collect_mount_actions(run_matches, &run.bind, &run.ro_bind, &run.tmpfs);
+    config = apply_mount_actions(config, mount_actions);
+
+    config = apply_seccomp_flags(config, &run.seccomp_deny_nr, &run.seccomp_filter_fd)?;
+
+    // --timeout SECS 覆盖默认值，但不允许超过 timeout_max_secs
+    let timeout_secs = match run.timeout {
+        Some(s) => s.min(config.timeout_max_secs),
+        None => config.timeout_default_secs,
+    };
+
+    let env = build_env(run.clearenv, &run.unsetenv, &run.env_vars);
+
+    Ok((
+        config,
+        RunSpec {
+            command: run.command,
+            chdir: run.chdir,
+            env,
+            timeout: Duration::from_secs(timeout_secs),
+        },
+    ))
+}
+
+/// 解包 `Cli::Run` 为 `RunArgs`；其他子命令报错。
+fn extract_run_args(cli: Cli) -> anyhow::Result<RunArgs> {
     let Cli::Run {
         landlock,
         allow_network,
@@ -496,8 +560,133 @@ pub fn parse_run(
     else {
         anyhow::bail!("expected run subcommand");
     };
+    Ok(RunArgs {
+        landlock,
+        allow_network,
+        share_net,
+        command,
+        unshare_all,
+        unshare_user,
+        unshare_ipc,
+        unshare_mnt,
+        unshare_pid,
+        unshare_net,
+        unshare_uts,
+        unshare_cgroup,
+        unshare_user_try,
+        unshare_cgroup_try,
+        uid,
+        gid,
+        hostname,
+        chdir,
+        env_vars,
+        unsetenv,
+        clearenv,
+        bind,
+        ro_bind,
+        tmpfs,
+        seccomp_deny_nr,
+        seccomp_filter_fd,
+        cap_add,
+        cap_drop,
+        cap_inherit,
+        timeout,
+        timeout_max,
+        mac_preset,
+        mac_write,
+        mac_deny_write,
+        mac_workspace,
+        mac_read,
+        mac_read_all,
+        mac_deny_read,
+        mac_no_credential_deny,
+        mac_no_git_write,
+        mac_no_tmp_writable,
+        mac_net,
+        mac_net_inbound,
+    })
+}
 
-    if command.is_empty() {
+/// 从 `run` 字段集构建 `SandboxConfig`（网络标志解冲突 + namespace/超时映射）。
+fn build_config_from_run(run: &RunArgs, macos: MacOsConfig) -> anyhow::Result<SandboxConfig> {
+    let (effective_net, effective_network) = resolve_network_config(
+        run.unshare_net,
+        run.share_net,
+        run.allow_network,
+        run.unshare_all,
+    );
+    build_config(
+        run.landlock.clone(),
+        effective_network,
+        &run.cap_add,
+        run.unshare_all,
+        run.unshare_user,
+        run.unshare_ipc,
+        run.unshare_mnt,
+        run.unshare_pid,
+        effective_net,
+        run.unshare_uts,
+        run.unshare_cgroup,
+        run.unshare_user_try,
+        run.unshare_cgroup_try,
+        run.uid,
+        run.gid,
+        run.hostname.clone(),
+        run.timeout_max,
+        macos,
+    )
+}
+
+/// `parse_run` 的 `run` 子命令字段（从 `Cli::Run` 原样搬运）。
+struct RunArgs {
+    landlock: Vec<String>,
+    allow_network: bool,
+    share_net: bool,
+    command: Vec<String>,
+    unshare_all: bool,
+    unshare_user: bool,
+    unshare_ipc: bool,
+    unshare_mnt: bool,
+    unshare_pid: bool,
+    unshare_net: bool,
+    unshare_uts: bool,
+    unshare_cgroup: bool,
+    unshare_user_try: bool,
+    unshare_cgroup_try: bool,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    hostname: Option<String>,
+    chdir: Option<PathBuf>,
+    env_vars: Vec<(String, String)>,
+    unsetenv: Vec<String>,
+    clearenv: bool,
+    bind: Vec<String>,
+    ro_bind: Vec<String>,
+    tmpfs: Vec<String>,
+    seccomp_deny_nr: Vec<u32>,
+    seccomp_filter_fd: Vec<std::os::fd::RawFd>,
+    cap_add: Vec<String>,
+    cap_drop: Vec<String>,
+    cap_inherit: bool,
+    timeout: Option<u64>,
+    timeout_max: Option<u64>,
+    mac_preset: Option<String>,
+    mac_write: Vec<String>,
+    mac_deny_write: Vec<String>,
+    mac_workspace: Option<String>,
+    mac_read: Vec<String>,
+    mac_read_all: bool,
+    mac_deny_read: Vec<String>,
+    mac_no_credential_deny: bool,
+    mac_no_git_write: bool,
+    mac_no_tmp_writable: bool,
+    mac_net: Option<String>,
+    mac_net_inbound: bool,
+}
+
+/// flag 之间的依赖检查：缺命令、`--uid/--gid` 需 user ns、`--hostname` 需 UTS ns。
+fn validate_run_args(run: &RunArgs) -> anyhow::Result<()> {
+    if run.command.is_empty() {
         anyhow::bail!(
             "error: no command specified.\n\
              Usage: ys-seabox run [OPTIONS] <COMMAND>...\n\
@@ -506,135 +695,161 @@ pub fn parse_run(
     }
 
     // --uid/--gid 需要 --unshare-user
-    if uid.is_some() && !unshare_user && !unshare_all {
+    if run.uid.is_some() && !run.unshare_user && !run.unshare_all {
         anyhow::bail!("--uid requires --unshare-user or --unshare-all");
     }
-    if gid.is_some() && !unshare_user && !unshare_all {
+    if run.gid.is_some() && !run.unshare_user && !run.unshare_all {
         anyhow::bail!("--gid requires --unshare-user or --unshare-all");
     }
     // --hostname 需要 --unshare-uts
-    if hostname.is_some() && !unshare_uts && !unshare_all {
+    if run.hostname.is_some() && !run.unshare_uts && !run.unshare_all {
         anyhow::bail!("--hostname requires --unshare-uts or --unshare-all");
     }
+    Ok(())
+}
 
-    // ── macOS Seatbelt 配置（顺序即语义：预设先填默认，字段逐个覆盖）──
+/// `parse_run` 消费的 `--mac-*` 字段集（从 `RunArgs` 读取）。
+fn build_macos_config(run: &RunArgs) -> anyhow::Result<MacOsConfig> {
     let mut macos = MacOsConfig::default();
-    if let Some(p) = mac_preset.as_deref() {
+    if let Some(p) = run.mac_preset.as_deref() {
         macos = macos.with_mac_preset(parse_mac_preset(p)?);
     }
-    if let Some(ws) = mac_workspace {
+    if let Some(ws) = run.mac_workspace.clone() {
         macos = macos.with_mac_workspace(ws);
     }
-    for w in &mac_write {
+    for w in &run.mac_write {
         macos = macos.with_mac_write(w);
     }
-    for d in &mac_deny_write {
+    for d in &run.mac_deny_write {
         macos = macos.with_mac_deny_write(d);
     }
     // 读侧：--mac-read 出现即切 Only；--mac-read-all 显式回到 All（后写赢）
-    if mac_read_all {
+    if run.mac_read_all {
         macos = macos.with_mac_read_all();
     }
-    for r in &mac_read {
+    for r in &run.mac_read {
         macos = macos.with_mac_read(r);
     }
-    for d in &mac_deny_read {
+    for d in &run.mac_deny_read {
         macos = macos.with_mac_deny_read(d);
     }
-    if mac_no_credential_deny {
+    if run.mac_no_credential_deny {
         macos = macos.with_mac_no_credential_deny();
     }
-    if mac_no_git_write {
+    if run.mac_no_git_write {
         macos = macos.with_mac_no_git_write();
     }
-    if mac_no_tmp_writable {
+    if run.mac_no_tmp_writable {
         macos = macos.with_mac_no_tmp_writable();
     }
-    if let Some(n) = mac_net.as_deref() {
+    if let Some(n) = run.mac_net.as_deref() {
         macos = macos.with_mac_net(parse_mac_net(n)?);
     }
-    if mac_net_inbound {
+    if run.mac_net_inbound {
         macos = macos.with_mac_net_inbound(true);
     }
+    Ok(macos)
+}
 
-    // design §4.6：macOS 与 Linux 配置面双向互斥。
-    // macOS 特有配置在 Linux 上无法生效，反过来也一样——静默忽略是最差的选择，
-    // 用户会以为已经受限。
-    #[cfg(target_os = "linux")]
-    {
-        if macos.is_configured() {
-            anyhow::bail!(
-                "--mac-* options are macOS-only and have no effect on Linux; \
-                 use --landlock / --unshare-* / --seccomp-deny-nr instead"
-            );
+/// 参与「Linux 专属」判定的 `--unshare-*` 与网络标志。
+#[cfg(target_os = "macos")]
+struct LinuxUnshareFlags {
+    user: bool,
+    user_try: bool,
+    all: bool,
+    ipc: bool,
+    mnt: bool,
+    pid: bool,
+    net: bool,
+    uts: bool,
+    cgroup: bool,
+    cgroup_try: bool,
+}
+
+/// 在 macOS 上必须报错的 Linux 专属 flag（只记「是否出现」，不持引用）。
+#[cfg(target_os = "macos")]
+struct LinuxOnlyFlags {
+    landlock: bool,
+    unshare: LinuxUnshareFlags,
+    allow_network: bool,
+    share_net: bool,
+    seccomp: bool,
+    caps: bool,
+    mounts: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl LinuxOnlyFlags {
+    fn from_run(run: &RunArgs) -> Self {
+        Self {
+            landlock: !run.landlock.is_empty(),
+            unshare: LinuxUnshareFlags {
+                user: run.unshare_user,
+                user_try: run.unshare_user_try,
+                all: run.unshare_all,
+                ipc: run.unshare_ipc,
+                mnt: run.unshare_mnt,
+                pid: run.unshare_pid,
+                net: run.unshare_net,
+                uts: run.unshare_uts,
+                cgroup: run.unshare_cgroup,
+                cgroup_try: run.unshare_cgroup_try,
+            },
+            allow_network: run.allow_network,
+            share_net: run.share_net,
+            seccomp: !run.seccomp_deny_nr.is_empty() || !run.seccomp_filter_fd.is_empty(),
+            caps: !run.cap_add.is_empty() || !run.cap_drop.is_empty() || run.cap_inherit,
+            mounts: !run.bind.is_empty() || !run.ro_bind.is_empty() || !run.tmpfs.is_empty(),
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        if !landlock.is_empty() {
-            anyhow::bail!(
-                "--landlock is Linux-only and has no effect on macOS; \
-                 use --mac-preset / --mac-write / --mac-read instead"
-            );
-        }
-        if unshare_user
-            || unshare_user_try
-            || unshare_all
-            || unshare_ipc
-            || unshare_mnt
-            || unshare_pid
-            || unshare_net
-            || unshare_uts
-            || unshare_cgroup
-            || unshare_cgroup_try
-            || allow_network
-            || share_net
-        {
-            anyhow::bail!(
-                "--unshare-* (namespace isolation) is Linux-only and has no effect on macOS; \
-                 use --mac-preset / --mac-read instead"
-            );
-        }
-        if !seccomp_deny_nr.is_empty() || !seccomp_filter_fd.is_empty() {
-            anyhow::bail!("--seccomp-* is Linux-only and has no effect on macOS");
-        }
-        if !cap_add.is_empty() || !cap_drop.is_empty() || cap_inherit {
-            anyhow::bail!("--cap-* is Linux-only and has no effect on macOS");
-        }
-        if !bind.is_empty() || !ro_bind.is_empty() || !tmpfs.is_empty() {
-            anyhow::bail!(
-                "--bind / --ro-bind / --tmpfs require mount namespaces and are Linux-only"
-            );
-        }
+}
+
+/// 在 macOS 上拒绝 Linux 专属 flag：静默忽略会让用户以为已经受限。
+#[cfg(target_os = "macos")]
+fn reject_linux_only_flags(f: LinuxOnlyFlags) -> anyhow::Result<()> {
+    if f.landlock {
+        anyhow::bail!(
+            "--landlock is Linux-only and has no effect on macOS; \
+             use --mac-preset / --mac-write / --mac-read instead"
+        );
     }
+    let u = &f.unshare;
+    if u.user
+        || u.user_try
+        || u.all
+        || u.ipc
+        || u.mnt
+        || u.pid
+        || u.net
+        || u.uts
+        || u.cgroup
+        || u.cgroup_try
+        || f.allow_network
+        || f.share_net
+    {
+        anyhow::bail!(
+            "--unshare-* (namespace isolation) is Linux-only and has no effect on macOS; \
+             use --mac-preset / --mac-read instead"
+        );
+    }
+    if f.seccomp {
+        anyhow::bail!("--seccomp-* is Linux-only and has no effect on macOS");
+    }
+    if f.caps {
+        anyhow::bail!("--cap-* is Linux-only and has no effect on macOS");
+    }
+    if f.mounts {
+        anyhow::bail!("--bind / --ro-bind / --tmpfs require mount namespaces and are Linux-only");
+    }
+    Ok(())
+}
 
-    let (effective_net, effective_network) =
-        resolve_network_config(unshare_net, share_net, allow_network, unshare_all);
-
-    let mut config = build_config(
-        landlock,
-        effective_network,
-        &cap_add,
-        unshare_all,
-        unshare_user,
-        unshare_ipc,
-        unshare_mnt,
-        unshare_pid,
-        effective_net,
-        unshare_uts,
-        unshare_cgroup,
-        unshare_user_try,
-        unshare_cgroup_try,
-        uid,
-        gid,
-        hostname,
-        timeout_max,
-        macos,
-    )?;
-
-    // --cap-add / --cap-drop: 按 CLI 顺序应用（含 ALL）。未知 cap 名在此报错。
-    let cap_actions = collect_cap_actions(run_matches, &cap_add, &cap_drop);
-    for action in cap_actions {
+/// 按 CLI 出现顺序应用 `--cap-add` / `--cap-drop`（未知 cap 名在此报错）。
+fn apply_cap_actions(
+    mut config: SandboxConfig,
+    actions: Vec<CapAction>,
+) -> anyhow::Result<SandboxConfig> {
+    for action in actions {
         config = match action {
             CapAction::Add(name) => config.with_cap_add(&name)?,
             CapAction::Drop(name) => config.with_cap_drop(&name)?,
@@ -642,30 +857,31 @@ pub fn parse_run(
             CapAction::DropAll => config.with_cap_drop_all(),
         };
     }
-    // --cap-inherit: 起点继承当前进程 capability 位图（D1 逃生门）。
-    if cap_inherit {
-        config = config.with_cap_inherit(true);
-    }
+    Ok(config)
+}
 
-    // --bind / --ro-bind / --tmpfs: 按 CLI 顺序添加 mount 规格。
-    // 覆盖语义依赖顺序：先挂基座（如 --ro-bind），再挂叠加层
-    // （如 --bind 到基座内部的可写目录）。
-    let mount_actions = collect_mount_actions(run_matches, &bind, &ro_bind, &tmpfs);
-    for action in mount_actions {
+/// 按 CLI 出现顺序应用 `--bind` / `--ro-bind` / `--tmpfs`。
+fn apply_mount_actions(mut config: SandboxConfig, actions: Vec<MountAction>) -> SandboxConfig {
+    for action in actions {
         config = match action {
             MountAction::Bind(src, dst) => config.with_bind(&src, &dst),
             MountAction::RoBind(src, dst) => config.with_ro_bind(&src, &dst),
             MountAction::Tmpfs(dst) => config.with_tmpfs(&dst),
         };
     }
+    config
+}
 
-    // --seccomp-deny-nr: 添加 syscall 号到配置
-    for nr in seccomp_deny_nr {
+/// 追加 `--seccomp-deny-nr` 与 `--seccomp-filter-fd` 读到的原始 cBPF 字节。
+fn apply_seccomp_flags(
+    mut config: SandboxConfig,
+    deny_nrs: &[u32],
+    filter_fds: &[std::os::fd::RawFd],
+) -> anyhow::Result<SandboxConfig> {
+    for &nr in deny_nrs {
         config = config.with_seccomp_deny_nr(nr);
     }
-
-    // --seccomp-filter-fd: 从 fd 读取原始 cBPF 字节
-    for fd in seccomp_filter_fd {
+    for &fd in filter_fds {
         use std::os::fd::FromRawFd;
         // SAFETY: fd 来自 CLI 参数，用户负责确保其有效性。
         // 转为 OwnedFd 确保读取后自动 close。
@@ -676,35 +892,27 @@ pub fn parse_run(
             .map_err(|e| anyhow::anyhow!("failed to read seccomp BPF from fd {fd}: {e}"))?;
         config = config.with_seccomp_filter(bytes);
     }
+    Ok(config)
+}
 
-    // --timeout SECS 覆盖默认值，但不允许超过 timeout_max_secs
-    let timeout_secs = match timeout {
-        Some(s) => s.min(config.timeout_max_secs),
-        None => config.timeout_default_secs,
-    };
-
-    // 处理 --clearenv + --unsetenv + --env
+/// 处理 `--clearenv` + `--unsetenv` + `--env`。
+fn build_env(
+    clearenv: bool,
+    unsetenv: &[String],
+    env_vars: &[(String, String)],
+) -> HashMap<String, String> {
     let mut env: HashMap<String, String> = if clearenv {
         HashMap::new()
     } else {
         std::env::vars().collect()
     };
-    for key in &unsetenv {
+    for key in unsetenv {
         env.remove(key);
     }
-    for (key, value) in &env_vars {
+    for (key, value) in env_vars {
         env.insert(key.clone(), value.clone());
     }
-
-    Ok((
-        config,
-        RunSpec {
-            command,
-            chdir,
-            env,
-            timeout: Duration::from_secs(timeout_secs),
-        },
-    ))
+    env
 }
 
 /// 从 CLI flag 文本序列构建 `SandboxConfig`（crate API 镜像）。

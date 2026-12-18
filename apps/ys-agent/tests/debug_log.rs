@@ -1046,7 +1046,13 @@ fn t5_debug_file_is_complete_and_structured() {
     assert_eq!(run_end["debug"]["dropped"], json!(0));
     assert_eq!(run_end["debug"]["serde_failures"], json!(0));
 
-    // 每行合法 JSON、schema 一致、seq 连号（T3 的结构性部分）。
+    assert_records_are_well_formed(&records);
+    assert_segment_records_only(&records);
+    assert_round_usage_and_attempt(&records);
+}
+
+/// 每行合法 JSON、schema 一致、seq 连号，且 `t_ms - dt_ms` 全文件恒定（T3 的结构性部分）。
+fn assert_records_are_well_formed(records: &[Value]) {
     for (index, record) in records.iter().enumerate() {
         assert_eq!(record["schema"], json!("yushan.debug/1"));
         assert_eq!(record["seq"], json!(index as u64), "seq 必须从 0 连号");
@@ -1065,8 +1071,10 @@ fn t5_debug_file_is_complete_and_structured() {
         bases.iter().all(|base| *base == bases[0]),
         "t_ms - dt_ms 必须恒定：{bases:?}"
     );
+}
 
-    // 段记录齐全，且**零增量记录**（T3：只记段，不记增量）。
+/// 段记录齐全，且**零增量记录**（T3：只记段，不记增量）。
+fn assert_segment_records_only(records: &[Value]) {
     let names: Vec<&str> = records
         .iter()
         .filter_map(|record| record["ev"].as_str())
@@ -1099,7 +1107,10 @@ fn t5_debug_file_is_complete_and_structured() {
         names.iter().all(|name| ALLOWED.contains(name)),
         "只允许段记录；增量事件不得产生记录：{names:?}"
     );
+}
 
+/// `round_usage` 的 reasoning 读数与适配器尝试读数（后者必须经 app 路由器落盘）。
+fn assert_round_usage_and_attempt(records: &[Value]) {
     // `round_usage` 携带 reasoning_tokens 的三种形态（此处为 Some(4)）。
     let usage = records
         .iter()

@@ -730,11 +730,41 @@ fn parse_user_config(data: &str, log_path: Option<&Path>) -> Result<UserConfig, 
     let raw: RawUserConfig = serde_json::from_str(data)?;
     let mut user = UserConfig::default();
 
-    for (model, value) in raw.context_window {
+    parse_context_windows(&raw.context_window, log_path, &mut user);
+
+    user.trigger_ratio = sanitize_ratio(
+        "trigger_ratio",
+        raw.compaction.trigger_ratio.clone(),
+        log_path,
+    );
+    user.keep_ratio = sanitize_ratio("keep_ratio", raw.compaction.keep_ratio.clone(), log_path);
+
+    parse_scalar_limits(&raw, log_path, &mut user);
+
+    // 布尔开关：`as_bool` 挡下字符串（`"yes"` 不等于 `true`）、数字与 null。
+    user.follow_up_on_commit =
+        sanitize_bool("follow_up_on_commit", raw.follow_up_on_commit, log_path);
+    user.memory = sanitize_bool("memory", raw.memory, log_path);
+    user.sandbox = sanitize_sandbox(raw.sandbox, log_path);
+
+    // 重试 / 超时**逐字段独立**覆盖：未给的项保持默认；重试三项允许 0，超时两项不允许 0。
+    user.model_retry = parse_model_retry(raw.model_retry, log_path);
+    user.model_timeout = parse_model_timeout(raw.model_timeout, log_path);
+
+    Ok(user)
+}
+
+/// `context_window` 表：每项只认正整数，非法值单条丢弃并落日志。
+fn parse_context_windows(
+    raw: &HashMap<String, serde_json::Value>,
+    log_path: Option<&Path>,
+    user: &mut UserConfig,
+) {
+    for (model, value) in raw {
         // `as_u64` 同时挡下负值、浮点与字符串；0 另有语义（会让压缩退化），一并按非法处理。
         match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
             Some(window) if window > 0 => {
-                user.windows.insert(model, window);
+                user.windows.insert(model.clone(), window);
             }
             _ => crate::log_line(
                 log_path,
@@ -745,15 +775,15 @@ fn parse_user_config(data: &str, log_path: Option<&Path>) -> Result<UserConfig, 
             ),
         }
     }
+}
 
-    user.trigger_ratio = sanitize_ratio("trigger_ratio", raw.compaction.trigger_ratio, log_path);
-    user.keep_ratio = sanitize_ratio("keep_ratio", raw.compaction.keep_ratio, log_path);
-
+/// 轮数 / 时长 / 预算类的标量键：各自下限不同，非法值单条丢弃。
+fn parse_scalar_limits(raw: &RawUserConfig, log_path: Option<&Path>, user: &mut UserConfig) {
     // 标量：正整数（0 会让轮数上限立刻到顶 / 预算立刻到点，一并按非法处理）。
-    user.max_rounds = sanitize_uint("max_rounds", raw.max_rounds, 1u32, log_path);
+    user.max_rounds = sanitize_uint("max_rounds", raw.max_rounds.clone(), 1u32, log_path);
     user.max_turn_duration_secs = sanitize_uint(
         "max_turn_duration_secs",
-        raw.max_turn_duration_secs,
+        raw.max_turn_duration_secs.clone(),
         1u64,
         log_path,
     );
@@ -761,57 +791,53 @@ fn parse_user_config(data: &str, log_path: Option<&Path>) -> Result<UserConfig, 
     // 三项都允许 0（显式语义：不封顶 / 关闭），故下限传 0。
     user.context_cap_tokens = sanitize_uint(
         "context_cap_tokens",
-        raw.context_cap_tokens,
+        raw.context_cap_tokens.clone(),
         0usize,
         log_path,
     );
     user.batch_nudge_at_tool_calls = sanitize_uint(
         "batch_nudge_at_tool_calls",
-        raw.batch_nudge_at_tool_calls,
+        raw.batch_nudge_at_tool_calls.clone(),
         0usize,
         log_path,
     );
     user.soft_round_advice_at = sanitize_uint(
         "soft_round_advice_at",
-        raw.soft_round_advice_at,
+        raw.soft_round_advice_at.clone(),
         0usize,
         log_path,
     );
     user.stream_interrupt_retries = sanitize_uint(
         "stream_interrupt_retries",
-        raw.stream_interrupt_retries,
+        raw.stream_interrupt_retries.clone(),
         0u32,
         log_path,
     );
+}
 
-    // 布尔开关：`as_bool` 挡下字符串（`"yes"` 不等于 `true`）、数字与 null。
-    user.follow_up_on_commit = raw.follow_up_on_commit.and_then(|v| match v.as_bool() {
+/// 布尔键：`as_bool` 挡下字符串、数字与 null，非法值单条丢弃并落日志。
+fn sanitize_bool(
+    key: &str,
+    value: Option<serde_json::Value>,
+    log_path: Option<&Path>,
+) -> Option<bool> {
+    let value = value?;
+    match value.as_bool() {
         Some(flag) => Some(flag),
         None => {
             crate::log_line(
                 log_path,
-                &format!(
-                    "ignoring config.json follow_up_on_commit: \
-                 expected a boolean, got {v}"
-                ),
+                &format!("ignoring config.json {key}: expected a boolean, got {value}"),
             );
             None
         }
-    });
+    }
+}
 
-    user.memory = raw.memory.and_then(|v| match v.as_bool() {
-        Some(flag) => Some(flag),
-        None => {
-            crate::log_line(
-                log_path,
-                &format!("ignoring config.json memory: expected a boolean, got {v}"),
-            );
-            None
-        }
-    });
-
-    // 档位：只认 `rw` / `ro` / `off`（trim + 小写归一）；其余值与类型一律丢弃并记日志。
-    user.sandbox = raw.sandbox.and_then(|v| match v.as_str() {
+/// 沙箱档位：只认 `rw` / `ro` / `off`（trim + 小写归一），其余值与类型一律丢弃并记日志。
+fn sanitize_sandbox(value: Option<serde_json::Value>, log_path: Option<&Path>) -> Option<String> {
+    let value = value?;
+    match value.as_str() {
         Some(text) => match text.trim().to_ascii_lowercase().as_str() {
             "rw" | "ro" | "off" => Some(text.trim().to_ascii_lowercase()),
             _ => {
@@ -819,7 +845,7 @@ fn parse_user_config(data: &str, log_path: Option<&Path>) -> Result<UserConfig, 
                     log_path,
                     &format!(
                         "ignoring config.json sandbox: \
-                 expected \"rw\", \"ro\" or \"off\", got {v}"
+                 expected \"rw\", \"ro\" or \"off\", got {value}"
                     ),
                 );
                 None
@@ -830,61 +856,49 @@ fn parse_user_config(data: &str, log_path: Option<&Path>) -> Result<UserConfig, 
                 log_path,
                 &format!(
                     "ignoring config.json sandbox: \
-                 expected \"rw\", \"ro\" or \"off\", got {v}"
+                 expected \"rw\", \"ro\" or \"off\", got {value}"
                 ),
             );
             None
         }
-    });
+    }
+}
 
-    // 重试 / 超时**逐字段独立**覆盖：未给的项保持默认；重试三项允许 0，超时两项不允许 0。
+/// 重试三字段逐项覆盖（均允许 0）。
+fn parse_model_retry(raw: RawModelRetry, log_path: Option<&Path>) -> ModelRetryConfig {
     let mut retry = ModelRetryConfig::default();
-    if let Some(n) = sanitize_uint(
-        "model_retry.max_attempts",
-        raw.model_retry.max_attempts,
-        0u32,
-        log_path,
-    ) {
+    if let Some(n) = sanitize_uint("model_retry.max_attempts", raw.max_attempts, 0u32, log_path) {
         retry.max_attempts = n;
     }
     if let Some(n) = sanitize_uint(
         "model_retry.base_delay_ms",
-        raw.model_retry.base_delay_ms,
+        raw.base_delay_ms,
         0u64,
         log_path,
     ) {
         retry.base_delay_ms = n;
     }
-    if let Some(n) = sanitize_uint(
-        "model_retry.max_delay_ms",
-        raw.model_retry.max_delay_ms,
-        0u64,
-        log_path,
-    ) {
+    if let Some(n) = sanitize_uint("model_retry.max_delay_ms", raw.max_delay_ms, 0u64, log_path) {
         retry.max_delay_ms = n;
     }
-    user.model_retry = retry;
+    retry
+}
 
+/// 超时两字段逐项覆盖（均不允许 0）。
+fn parse_model_timeout(raw: RawModelTimeout, log_path: Option<&Path>) -> ModelTimeoutConfig {
     let mut timeout = ModelTimeoutConfig::default();
     if let Some(n) = sanitize_uint(
         "model_timeout.connect_secs",
-        raw.model_timeout.connect_secs,
+        raw.connect_secs,
         1u64,
         log_path,
     ) {
         timeout.connect_secs = n;
     }
-    if let Some(n) = sanitize_uint(
-        "model_timeout.idle_secs",
-        raw.model_timeout.idle_secs,
-        1u64,
-        log_path,
-    ) {
+    if let Some(n) = sanitize_uint("model_timeout.idle_secs", raw.idle_secs, 1u64, log_path) {
         timeout.idle_secs = n;
     }
-    user.model_timeout = timeout;
-
-    Ok(user)
+    timeout
 }
 
 /// 「取无符号整数 + 落日志」的通用校验：`min` 是最小合法值（0 只给有显式语义的键），非法值只丢该条。

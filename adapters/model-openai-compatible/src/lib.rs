@@ -16,7 +16,7 @@ use media::{MediaCache, MediaError, resolve_image};
 use request::*;
 use response::*;
 use stream::{StreamEvent, parse_sse_stream};
-use ys_core::{ContentBlock, EventError, Message, Role, ToolCallId, Usage};
+use ys_core::{ContentBlock, EventError, ImageDetail, Message, Role, ToolCallId, Usage};
 use ys_model::{
     FinishReason, Model, ModelError, ModelEvent, ModelEventSink, ModelRequest, ModelResponse,
 };
@@ -442,38 +442,10 @@ impl Model for OpenAICompatibleModel {
         // 边界源：模型调用期间的中止通道（`None` = 不支持中止），借自 `request` 的 `Arc`。
         let boundary = request.boundary.as_deref();
         for attempt in 0..max_attempts {
-            let started = Instant::now();
-            let (outcome, meta) = {
-                let mut watcher = DeltaWatchingSink::new(&mut *sink);
-                let outcome = self
-                    .attempt(
-                        &url,
-                        &mut chat_request,
-                        &mut body_cache,
-                        &mut watcher,
-                        boundary,
-                    )
-                    .await;
-                let mut meta = outcome.meta;
-                meta.duration_ms = started.elapsed().as_millis() as u64;
-                meta.stream_started = watcher.emitted;
-                (outcome.result, meta)
-            };
-            let mut record = ModelAttempt {
-                attempt: attempt + 1,
-                max_attempts,
-                outcome: ModelAttemptOutcome::Success,
-                reason_class: None,
-                http_status: meta.http_status,
-                ttfb_ms: meta.ttfb_ms,
-                response_headers_ms: meta.response_headers_ms,
-                duration_ms: meta.duration_ms,
-                backoff_ms: None,
-                retried: false,
-                retry_suppressed: None,
-                stream_started: meta.stream_started,
-                fallback_retry: meta.fallback_retry,
-            };
+            let (outcome, meta) = self
+                .attempt_once(&url, &mut chat_request, &mut body_cache, sink, boundary)
+                .await;
+            let mut record = self.attempt_record(attempt, max_attempts, &meta);
 
             match outcome {
                 Ok(response) => {
@@ -558,6 +530,45 @@ impl Model for OpenAICompatibleModel {
 }
 
 impl OpenAICompatibleModel {
+    /// 跑一次尝试并补齐计时与「是否已吐 delta」：这两项只能在 `attempt` 返回后才知道。
+    async fn attempt_once(
+        &self,
+        url: &str,
+        chat_request: &mut ChatCompletionRequest,
+        body_cache: &mut Option<Arc<Vec<u8>>>,
+        sink: &mut dyn ModelEventSink,
+        boundary: Option<&dyn BoundarySource>,
+    ) -> (Result<ModelResponse, AttemptError>, AttemptMeta) {
+        let started = Instant::now();
+        let mut watcher = DeltaWatchingSink::new(&mut *sink);
+        let outcome = self
+            .attempt(url, chat_request, body_cache, &mut watcher, boundary)
+            .await;
+        let mut meta = outcome.meta;
+        meta.duration_ms = started.elapsed().as_millis() as u64;
+        meta.stream_started = watcher.emitted;
+        (outcome.result, meta)
+    }
+
+    /// trace 记录的初始形态；`outcome` 与 `retry_suppressed` 由各分支自己改。
+    fn attempt_record(&self, attempt: u32, max_attempts: u32, meta: &AttemptMeta) -> ModelAttempt {
+        ModelAttempt {
+            attempt: attempt + 1,
+            max_attempts,
+            outcome: ModelAttemptOutcome::Success,
+            reason_class: None,
+            http_status: meta.http_status,
+            ttfb_ms: meta.ttfb_ms,
+            response_headers_ms: meta.response_headers_ms,
+            duration_ms: meta.duration_ms,
+            backoff_ms: None,
+            retried: false,
+            retry_suppressed: None,
+            stream_started: meta.stream_started,
+            fallback_retry: meta.fallback_retry,
+        }
+    }
+
     /// 执行一次尝试：发请求 → 处理非成功状态 → 流式解析并收敛；可重试 / 确定性的分类只活在本方法内。
     async fn attempt(
         &self,
@@ -569,28 +580,14 @@ impl OpenAICompatibleModel {
     ) -> AttemptCall {
         let started = Instant::now();
         let mut meta = AttemptMeta::default();
-        // 发送阶段中止 ⇒ 无部分输出；`select!` 结果先落中间枚举再 `match`（嵌进 `match` 的臂里会破坏解析）。
-        enum SendOutcome {
-            Sent(Result<reqwest::Response, SendError>),
-            Cancelled,
-        }
-        let send_outcome = tokio::select! {
-            // `biased` + 中止分支在前 ⇒ 中止确定性地胜出：默认随机挑就绪分支时 abort 与发送同时就绪会时而发请求，取消形同虚设。
-            biased;
-            _ = wait_abort(boundary) => SendOutcome::Cancelled,
-            result = self.send(url, chat_request, body_cache) => SendOutcome::Sent(result),
-        };
-        let response = match send_outcome {
-            SendOutcome::Sent(Ok(response)) => response,
-            SendOutcome::Sent(Err(error)) => {
+        let response = match self
+            .send_with_abort(url, chat_request, body_cache, boundary)
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
                 return AttemptCall {
-                    result: Err(send_error_to_attempt(error)),
-                    meta,
-                };
-            }
-            SendOutcome::Cancelled => {
-                return AttemptCall {
-                    result: Err(AttemptError::Cancelled { partial: None }),
+                    result: Err(error),
                     meta,
                 };
             }
@@ -599,53 +596,24 @@ impl OpenAICompatibleModel {
         meta.http_status = Some(response.status().as_u16());
 
         // 一次性回退：只有响应体明确把 `stream_options` 归为不支持才剥掉重发，普通 400（如 tool call 未配对）必须原样进错误分类；请求本来就没带则不触发。
-        let response = if response.status() == reqwest::StatusCode::BAD_REQUEST
-            && chat_request.stream_options.is_some()
+        let response = match self
+            .fallback_without_stream_options(
+                url,
+                chat_request,
+                body_cache,
+                started,
+                response,
+                &mut meta,
+            )
+            .await
         {
-            let status = response.status();
-            let should_retry = response
-                .headers()
-                .get("x-should-retry")
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.trim().to_ascii_lowercase());
-            let server_delay = parse_retry_after(response.headers());
-            let body = response.text().await.unwrap_or_default();
-            if !is_stream_options_unsupported(&body) {
+            Ok(response) => response,
+            Err(error) => {
                 return AttemptCall {
-                    result: Err(classify_error_parts(
-                        status,
-                        should_retry,
-                        server_delay,
-                        body,
-                    )),
+                    result: Err(error),
                     meta,
                 };
             }
-
-            meta.fallback_retry = true;
-            self.log(&format!(
-                "warning: endpoint rejected `stream_options.include_usage` \
-                 ({status}: {body}); retrying once without it — \
-                 token usage for this run will be reported as 0"
-            ));
-            chat_request.stream_options = None;
-            // 写 `chat_request` 必须紧跟失效缓存：否则重发仍带 `stream_options`，回退形同失效。
-            *body_cache = None;
-            match self.send(url, chat_request, body_cache).await {
-                Ok(response) => {
-                    meta.response_headers_ms = Some(started.elapsed().as_millis() as u64);
-                    meta.http_status = Some(response.status().as_u16());
-                    response
-                }
-                Err(error) => {
-                    return AttemptCall {
-                        result: Err(send_error_to_attempt(error)),
-                        meta,
-                    };
-                }
-            }
-        } else {
-            response
         };
 
         if !response.status().is_success() {
@@ -657,23 +625,71 @@ impl OpenAICompatibleModel {
 
         // 200 但 Content-Type 不是 SSE（网关登录页 / JSON 错误体）⇒ 确定性失败，必须报错而非落成空回答。
         if let Some(content_type) = non_sse_content_type(&response) {
-            let status = response.status();
-            let idle = Duration::from_secs(self.timeouts.idle_secs);
-            let body = read_bounded_body(response, NON_SSE_BODY_LIMIT, idle).await;
-            let summary = summary_for_error(&body);
             return AttemptCall {
-                result: Err(AttemptError::Fatal {
-                    error: ModelError::Provider(format!(
-                        "non-SSE response body (HTTP {}, Content-Type: {content_type}): \
-                         unexpected gateway page instead of an SSE stream; body starts with: {summary}",
-                        status.as_u16()
-                    )),
-                    reason_class: ModelAttemptReason::Fatal,
-                }),
+                result: Err(self.non_sse_failure(response, &content_type).await),
                 meta,
             };
         }
 
+        let (result, ttfb_ms) = self.read_stream(response, sink, boundary, started).await;
+        meta.ttfb_ms = ttfb_ms;
+        AttemptCall { result, meta }
+    }
+
+    /// 发送阶段：中止优先于发送（`biased`），把发送结果映成 [`AttemptError`]。
+    async fn send_with_abort(
+        &self,
+        url: &str,
+        chat_request: &mut ChatCompletionRequest,
+        body_cache: &mut Option<Arc<Vec<u8>>>,
+        boundary: Option<&dyn BoundarySource>,
+    ) -> Result<reqwest::Response, AttemptError> {
+        // 发送阶段中止 ⇒ 无部分输出；`select!` 结果先落中间枚举再 `match`（嵌进 `match` 的臂里会破坏解析）。
+        enum SendOutcome {
+            Sent(Result<reqwest::Response, SendError>),
+            Cancelled,
+        }
+        let send_outcome = tokio::select! {
+            // `biased` + 中止分支在前 ⇒ 中止确定性地胜出：默认随机挑就绪分支时 abort 与发送同时就绪会时而发请求，取消形同虚设。
+            biased;
+            _ = wait_abort(boundary) => SendOutcome::Cancelled,
+            result = self.send(url, chat_request, body_cache) => SendOutcome::Sent(result),
+        };
+        match send_outcome {
+            SendOutcome::Sent(Ok(response)) => Ok(response),
+            SendOutcome::Sent(Err(error)) => Err(send_error_to_attempt(error)),
+            SendOutcome::Cancelled => Err(AttemptError::Cancelled { partial: None }),
+        }
+    }
+
+    /// 非 SSE 响应体 → 确定性失败（网关登录页 / JSON 错误体不能落成空回答）。
+    async fn non_sse_failure(
+        &self,
+        response: reqwest::Response,
+        content_type: &str,
+    ) -> AttemptError {
+        let status = response.status();
+        let idle = Duration::from_secs(self.timeouts.idle_secs);
+        let body = read_bounded_body(response, NON_SSE_BODY_LIMIT, idle).await;
+        let summary = summary_for_error(&body);
+        AttemptError::Fatal {
+            error: ModelError::Provider(format!(
+                "non-SSE response body (HTTP {}, Content-Type: {content_type}): \
+                 unexpected gateway page instead of an SSE stream; body starts with: {summary}",
+                status.as_u16()
+            )),
+            reason_class: ModelAttemptReason::Fatal,
+        }
+    }
+
+    /// 流式解析：逐 delta 推给 sink，中止与 EOF 同时就绪时中止胜出；返回结果与 `ttfb_ms`。
+    async fn read_stream(
+        &self,
+        response: reqwest::Response,
+        sink: &mut dyn ModelEventSink,
+        boundary: Option<&dyn BoundarySource>,
+        started: Instant,
+    ) -> (Result<ModelResponse, AttemptError>, Option<u64>) {
         // 流式解析：每个 delta 立刻推给 sink（不缓冲）；每次 `stream.next()` 都由流空闲超时包住，否则黑洞端点会让 complete 永久挂起。
         let idle = Duration::from_secs(self.timeouts.idle_secs);
         // `accumulator` 声明在 `select!` 之外 ⇒ 中止时仍能取到已收到的部分文本。
@@ -717,8 +733,57 @@ impl OpenAICompatibleModel {
                 })
             }
         };
-        meta.ttfb_ms = first_byte_at.map(|at| at.duration_since(started).as_millis() as u64);
-        AttemptCall { result, meta }
+        let ttfb_ms = first_byte_at.map(|at| at.duration_since(started).as_millis() as u64);
+        (result, ttfb_ms)
+    }
+
+    /// 端点把 `stream_options` 判为不支持时剥掉它重发一次；其余情形原样交回响应（或终局错误）。
+    async fn fallback_without_stream_options(
+        &self,
+        url: &str,
+        chat_request: &mut ChatCompletionRequest,
+        body_cache: &mut Option<Arc<Vec<u8>>>,
+        started: Instant,
+        response: reqwest::Response,
+        meta: &mut AttemptMeta,
+    ) -> Result<reqwest::Response, AttemptError> {
+        if response.status() != reqwest::StatusCode::BAD_REQUEST
+            || chat_request.stream_options.is_none()
+        {
+            return Ok(response);
+        }
+        let status = response.status();
+        let should_retry = response
+            .headers()
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_ascii_lowercase());
+        let server_delay = parse_retry_after(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        if is_stream_options_unsupported(&body) {
+            meta.fallback_retry = true;
+            self.log(&format!(
+                "warning: endpoint rejected `stream_options.include_usage` \
+                 ({status}: {body}); retrying once without it — \
+                 token usage for this run will be reported as 0"
+            ));
+            chat_request.stream_options = None;
+            // 写 `chat_request` 必须紧跟失效缓存：否则重发仍带 `stream_options`，回退形同失效。
+            *body_cache = None;
+            let response = self
+                .send(url, chat_request, body_cache)
+                .await
+                .map_err(send_error_to_attempt)?;
+            meta.response_headers_ms = Some(started.elapsed().as_millis() as u64);
+            meta.http_status = Some(response.status().as_u16());
+            return Ok(response);
+        }
+        Err(classify_error_parts(
+            status,
+            should_retry,
+            server_delay,
+            body,
+        ))
     }
 
     /// 计算下一次退避时长：`Retry-After` 被尊重但以 `max_delay_ms` 为硬上限，超过则返回 `Err` 立即上报，绝不与上界取 max（那等于允许无界等待）。
@@ -1274,10 +1339,6 @@ pub fn translate_request(
 ) -> Result<ChatCompletionRequest, ModelError> {
     let mut messages = Vec::new();
 
-    // 请求级图片限额：两张 32 MiB 已超 48 MiB 预算，故单图上限与累计预算必须同时判；计数只在真的 push 了一幅图时前进，否则降级图会把后面合法的图拖下水。
-    let mut image_bytes: usize = 0;
-    let mut image_count: usize = 0;
-
     // 系统提示词
     if let Some(system) = &request.system {
         messages.push(ChatMessage {
@@ -1290,146 +1351,7 @@ pub fn translate_request(
     }
 
     // Session 消息
-    for msg in request.messages.iter() {
-        let role = match msg.role {
-            // `Harness` 在线上没有对应角色，按 `user` 发送；本地靠 `Role` 区分来源。
-            Role::User | Role::Harness => "user",
-            Role::Assistant => "assistant",
-            Role::System => "system",
-        };
-
-        let mut text_content = String::new();
-        let mut tool_calls = Vec::new();
-        // 本消息的图像部分：为空时主消息走 `Content::Text`（纯文本线上字节不变），非空时与 `text_content` 合并成 `Content::Parts`。
-        let mut image_parts: Vec<ContentPart> = Vec::new();
-        // 「你的模型看不了图」按消息去重而非按请求：请求级去重会让后续只含图的消息整条消失，破坏消息数守恒。
-        let mut unsupported_notice_sent = false;
-
-        for block in &msg.content {
-            match block {
-                ContentBlock::Text { text } => text_content.push_str(text),
-                ContentBlock::ToolUse {
-                    id,
-                    name,
-                    arguments,
-                } => {
-                    // 出口兜底：`arguments` 必须是 JSON 对象，非对象值（尤其 `null`）会让多家端点 400；历史可能来自旧版本落盘的会话或手工编辑，放过去就会每回合重放同一个错误。
-                    let arguments = if arguments.is_object() {
-                        arguments.to_string()
-                    } else {
-                        "{}".to_string()
-                    };
-                    tool_calls.push(ChatToolCall {
-                        id: id.0.clone(),
-                        call_type: "function".into(),
-                        function: ChatFunctionCall {
-                            name: name.clone(),
-                            arguments,
-                        },
-                    });
-                }
-                ContentBlock::ToolResult {
-                    tool_call_id,
-                    content,
-                    is_error,
-                } => {
-                    // OpenAI 格式：role="tool"、tool_call_id、content
-                    messages.push(ChatMessage {
-                        role: "tool".into(),
-                        content: Some(if *is_error {
-                            Content::Text(format!("[ERROR] {content}"))
-                        } else {
-                            Content::Text(content.clone())
-                        }),
-                        tool_calls: None,
-                        tool_call_id: Some(tool_call_id.0.clone()),
-                        name: None,
-                    });
-                }
-                ContentBlock::Image { path, detail } => {
-                    // 判定顺序不得调换：门控 → 单图 → 图数 → 累计 → push；每级不满足都写占位（不静默），且占位只进出站临时副本 `image_parts`，`ContentBlock::Image` 保持原样以便下一回合重试。门控只问 `supports_image` 一处，本分支不得自己按 id 再判。
-                    if !config.compat.supports_image(&config.model) {
-                        // 模型看不了图：不带路径且本消息内只发一次，重复同一句话只烧 token。
-                        if !unsupported_notice_sent {
-                            unsupported_notice_sent = true;
-                            image_parts.push(ContentPart::Text {
-                                text: UNSUPPORTED_IMAGE_PLACEHOLDER.to_string(),
-                            });
-                        }
-                        continue;
-                    }
-
-                    let url = match resolve_image(path, cache) {
-                        Ok(url) => url,
-                        // 读不到 / 不是图 / 格式不支持 / 单图超限：带路径与原因，模型据此换策略（换路径、改用 `ocr`）。
-                        Err(err) => {
-                            image_parts.push(ContentPart::Text {
-                                text: media_error_placeholder(path, &err),
-                            });
-                            continue;
-                        }
-                    };
-
-                    let limits = cache.limits();
-                    if image_count >= limits.max_images_per_request {
-                        image_parts.push(ContentPart::Text {
-                            text: image_count_placeholder(path, limits.max_images_per_request),
-                        });
-                        continue;
-                    }
-                    // 请求体累计预算：单图 32 MiB × 2 已超 48 MiB，故两条限额必须协调判，计数器只在真正 push 时前进。
-                    let projected = image_bytes.saturating_add(url.len());
-                    if projected > limits.request_budget_bytes {
-                        image_parts.push(ContentPart::Text {
-                            text: request_budget_placeholder(path, limits.request_budget_bytes),
-                        });
-                        continue;
-                    }
-                    image_bytes = projected;
-                    image_count += 1;
-                    image_parts.push(ContentPart::ImageUrl {
-                        image_url: ImageUrl {
-                            url: url.to_string(),
-                            detail: config.compat.image_detail_for(&config.model, *detail),
-                        },
-                    });
-                }
-                // 本臂因 `ContentBlock` 的 `#[non_exhaustive]` 必须存在（删掉即 `E0004`），也是唯一会静默吞掉新增变体的位置：守护靠 `tests/translate_image.rs` 的块集合用例。
-                _ => {}
-            }
-        }
-
-        // 追加主消息：`image_parts` 必须参与条件 —— 只含 `Image` 块的消息没有文本也没有工具调用，漏了它就整条不出场。
-        if !text_content.is_empty() || !tool_calls.is_empty() || !image_parts.is_empty() {
-            let content = if image_parts.is_empty() {
-                // 纯文本 / 纯工具消息：线上仍是 `"content":"…"`，逐字节不变。
-                if text_content.is_empty() {
-                    None
-                } else {
-                    Some(Content::Text(text_content))
-                }
-            } else {
-                // 有图像 ⇒ 块数组。文本块排在前面，与既有阅读顺序一致。
-                let mut parts = Vec::with_capacity(image_parts.len() + 1);
-                if !text_content.is_empty() {
-                    parts.push(ContentPart::Text { text: text_content });
-                }
-                parts.extend(image_parts);
-                Some(Content::Parts(parts))
-            };
-            messages.push(ChatMessage {
-                role: role.into(),
-                content,
-                tool_calls: if tool_calls.is_empty() {
-                    None
-                } else {
-                    Some(tool_calls)
-                },
-                tool_call_id: None,
-                name: None,
-            });
-        }
-    }
+    translate_messages(request, config, cache, &mut messages);
 
     // Tools 列表
     let tools = if request.tools.is_empty() {
@@ -1479,6 +1401,197 @@ pub fn translate_request(
             && config.compat.supports_thinking_control)
             .then_some(ThinkingControl::Disabled),
     })
+}
+
+/// 把 `request.messages` 逐条译成线上 `ChatMessage` 追加到 `messages`；图像计数与累计预算是请求级。
+fn translate_messages(
+    request: &ModelRequest,
+    config: &OpenAICompatibleConfig,
+    cache: &MediaCache,
+    messages: &mut Vec<ChatMessage>,
+) {
+    // 请求级图片限额：两张 32 MiB 已超 48 MiB 预算，故单图上限与累计预算必须同时判；计数只在真的 push 了一幅图时前进，否则降级图会把后面合法的图拖下水。
+    let mut image_bytes: usize = 0;
+    let mut image_count: usize = 0;
+
+    for msg in request.messages.iter() {
+        let role = match msg.role {
+            // `Harness` 在线上没有对应角色，按 `user` 发送；本地靠 `Role` 区分来源。
+            Role::User | Role::Harness => "user",
+            Role::Assistant => "assistant",
+            Role::System => "system",
+        };
+
+        let mut text_content = String::new();
+        let mut tool_calls = Vec::new();
+        // 本消息的图像部分：为空时主消息走 `Content::Text`（纯文本线上字节不变），非空时与 `text_content` 合并成 `Content::Parts`。
+        let mut image_parts: Vec<ContentPart> = Vec::new();
+        // 「你的模型看不了图」按消息去重而非按请求：请求级去重会让后续只含图的消息整条消失，破坏消息数守恒。
+        let mut unsupported_notice_sent = false;
+
+        for block in &msg.content {
+            match block {
+                ContentBlock::Text { text } => text_content.push_str(text),
+                ContentBlock::ToolUse {
+                    id,
+                    name,
+                    arguments,
+                } => tool_calls.push(chat_tool_call(id, name, arguments)),
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                } => messages.push(tool_result_message(tool_call_id, content, *is_error)),
+                ContentBlock::Image { path, detail } => {
+                    // 判定顺序不得调换：门控 → 单图 → 图数 → 累计 → push；每级不满足都写占位（不静默），且占位只进出站临时副本 `image_parts`，`ContentBlock::Image` 保持原样以便下一回合重试。门控只问 `supports_image` 一处，本分支不得自己按 id 再判。
+                    if !config.compat.supports_image(&config.model) {
+                        // 模型看不了图：不带路径且本消息内只发一次，重复同一句话只烧 token。
+                        if !unsupported_notice_sent {
+                            unsupported_notice_sent = true;
+                            image_parts.push(ContentPart::Text {
+                                text: UNSUPPORTED_IMAGE_PLACEHOLDER.to_string(),
+                            });
+                        }
+                        continue;
+                    }
+
+                    push_image_part(
+                        &mut image_parts,
+                        path,
+                        *detail,
+                        config,
+                        cache,
+                        &mut image_bytes,
+                        &mut image_count,
+                    );
+                }
+                // 本臂因 `ContentBlock` 的 `#[non_exhaustive]` 必须存在（删掉即 `E0004`），也是唯一会静默吞掉新增变体的位置：守护靠 `tests/translate_image.rs` 的块集合用例。
+                _ => {}
+            }
+        }
+
+        // 追加主消息：`image_parts` 必须参与条件 —— 只含 `Image` 块的消息没有文本也没有工具调用，漏了它就整条不出场。
+        if !text_content.is_empty() || !tool_calls.is_empty() || !image_parts.is_empty() {
+            messages.push(main_message(role, text_content, tool_calls, image_parts));
+        }
+    }
+}
+
+/// `ToolUse` → 线上工具调用；`arguments` 非对象时退为 `{}`。
+fn chat_tool_call(id: &ToolCallId, name: &str, arguments: &serde_json::Value) -> ChatToolCall {
+    // 出口兜底：`arguments` 必须是 JSON 对象，非对象值（尤其 `null`）会让多家端点 400；历史可能来自旧版本落盘的会话或手工编辑，放过去就会每回合重放同一个错误。
+    let arguments = if arguments.is_object() {
+        arguments.to_string()
+    } else {
+        "{}".to_string()
+    };
+    ChatToolCall {
+        id: id.0.clone(),
+        call_type: "function".into(),
+        function: ChatFunctionCall {
+            name: name.to_string(),
+            arguments,
+        },
+    }
+}
+
+/// `ToolResult` → 线上 `role="tool"` 消息。
+fn tool_result_message(tool_call_id: &ToolCallId, content: &str, is_error: bool) -> ChatMessage {
+    // OpenAI 格式：role="tool"、tool_call_id、content
+    ChatMessage {
+        role: "tool".into(),
+        content: Some(if is_error {
+            Content::Text(format!("[ERROR] {content}"))
+        } else {
+            Content::Text(content.to_string())
+        }),
+        tool_calls: None,
+        tool_call_id: Some(tool_call_id.0.clone()),
+        name: None,
+    }
+}
+
+/// 一条消息的主 `ChatMessage`：纯文本走 `Content::Text`（线上字节不变），有图则文本块在前、图块在后。
+fn main_message(
+    role: &str,
+    text_content: String,
+    tool_calls: Vec<ChatToolCall>,
+    image_parts: Vec<ContentPart>,
+) -> ChatMessage {
+    let content = if image_parts.is_empty() {
+        // 纯文本 / 纯工具消息：线上仍是 `"content":"…"`，逐字节不变。
+        if text_content.is_empty() {
+            None
+        } else {
+            Some(Content::Text(text_content))
+        }
+    } else {
+        // 有图像 ⇒ 块数组。文本块排在前面，与既有阅读顺序一致。
+        let mut parts = Vec::with_capacity(image_parts.len() + 1);
+        if !text_content.is_empty() {
+            parts.push(ContentPart::Text { text: text_content });
+        }
+        parts.extend(image_parts);
+        Some(Content::Parts(parts))
+    };
+    ChatMessage {
+        role: role.into(),
+        content,
+        tool_calls: if tool_calls.is_empty() {
+            None
+        } else {
+            Some(tool_calls)
+        },
+        tool_call_id: None,
+        name: None,
+    }
+}
+
+/// 单图五级判定（单图 → 图数 → 累计）后写入占位或 `image_url`，计数器只在真的 push 了一幅图时前进。
+#[allow(clippy::too_many_arguments)]
+fn push_image_part(
+    image_parts: &mut Vec<ContentPart>,
+    path: &str,
+    detail: Option<ImageDetail>,
+    config: &OpenAICompatibleConfig,
+    cache: &MediaCache,
+    image_bytes: &mut usize,
+    image_count: &mut usize,
+) {
+    let url = match resolve_image(path, cache) {
+        Ok(url) => url,
+        // 读不到 / 不是图 / 格式不支持 / 单图超限：带路径与原因，模型据此换策略（换路径、改用 `ocr`）。
+        Err(err) => {
+            image_parts.push(ContentPart::Text {
+                text: media_error_placeholder(path, &err),
+            });
+            return;
+        }
+    };
+
+    let limits = cache.limits();
+    if *image_count >= limits.max_images_per_request {
+        image_parts.push(ContentPart::Text {
+            text: image_count_placeholder(path, limits.max_images_per_request),
+        });
+        return;
+    }
+    // 请求体累计预算：单图 32 MiB × 2 已超 48 MiB，故两条限额必须协调判，计数器只在真正 push 时前进。
+    let projected = (*image_bytes).saturating_add(url.len());
+    if projected > limits.request_budget_bytes {
+        image_parts.push(ContentPart::Text {
+            text: request_budget_placeholder(path, limits.request_budget_bytes),
+        });
+        return;
+    }
+    *image_bytes = projected;
+    *image_count += 1;
+    image_parts.push(ContentPart::ImageUrl {
+        image_url: ImageUrl {
+            url: url.to_string(),
+            detail: config.compat.image_detail_for(&config.model, detail),
+        },
+    });
 }
 
 #[cfg(test)]

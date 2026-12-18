@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
-use ys_core::ToolCallId;
-use ys_event::AgentEvent;
+use ys_core::{ToolCall, ToolCallId, ToolResult, Usage};
+use ys_event::{AgentEvent, RoundPurpose};
 use ys_loop::{LoopError, RunResult};
 use ys_protocol::Envelope;
 
@@ -113,170 +113,198 @@ impl RoundClock {
 
     fn observe_inner(&mut self, env: &Envelope, now: Instant, debug: bool) -> RoundObservation {
         match &env.event {
-            AgentEvent::RoundStarted { round } => {
-                let mut observation = self.close_round(debug);
-                self.round = Some(*round);
-                self.started = Some(now);
-                if debug {
-                    observation.records.push(DebugRecord {
-                        ev: "round_start",
-                        round: Some(*round),
-                        tool_call_id: None,
-                        fields: Map::new(),
-                    });
-                }
-                observation
-            }
+            AgentEvent::RoundStarted { round } => self.on_round_started(*round, now, debug),
             AgentEvent::ModelThinkingDelta { .. } => {
-                self.first_token.get_or_insert(now);
-                self.last_model = Some(now);
-                self.first_thinking.get_or_insert(now);
-                self.last_thinking = Some(now);
-                self.thinking_deltas += 1;
+                self.on_thinking_delta(now);
                 RoundObservation::default()
             }
             AgentEvent::ModelTextDelta { .. } => {
-                self.first_token.get_or_insert(now);
-                self.last_model = Some(now);
-                self.first_text.get_or_insert(now);
-                self.last_text = Some(now);
-                self.text_deltas += 1;
+                self.on_text_delta(now);
                 RoundObservation::default()
             }
-            AgentEvent::ToolCall { call } => {
-                self.first_tool.get_or_insert(now);
-                self.tool_calls += 1;
-                self.in_flight
-                    .insert(call.id.clone(), (call.name.clone(), now));
-                let mut observation = RoundObservation::default();
-                if debug {
-                    let summary = summarize_tool_args(&call.name, &call.arguments, self.args_mode);
-                    let mut fields = Map::new();
-                    fields.insert("gen_ai.tool.name".to_string(), json!(call.name));
-                    fields.insert("gen_ai.tool.call.id".to_string(), json!(call.id.0));
-                    fields.insert("gen_ai.tool.call.arguments".to_string(), summary.arguments);
-                    // 命令串指纹（非命令类工具为 `null`）：「重复命令数」的唯一落点，不落正文。
-                    fields.insert("command_fp".to_string(), json!(summary.command_fp));
-                    fields.insert(
-                        "args_original_bytes".to_string(),
-                        json!(summary.original_bytes),
-                    );
-                    fields.insert("args_truncated".to_string(), json!(summary.truncated));
-                    fields.insert("args_keys".to_string(), json!(summary.keys));
-                    fields.insert(
-                        "args_redacted_keys".to_string(),
-                        json!(summary.redacted_keys),
-                    );
-                    observation.records.push(DebugRecord {
-                        ev: "tool_call",
-                        round: self.round,
-                        tool_call_id: Some(call.id.0.clone()),
-                        fields,
-                    });
-                }
-                observation
-            }
-            AgentEvent::ToolResult { id, result } => {
-                self.last_tool = Some(now);
-                let duration_ms = self.in_flight.remove(id).map(|(name, start)| {
-                    let ms = now.saturating_duration_since(start).as_millis();
-                    self.calls.push((name, ms));
-                    ms
-                });
-                let mut observation = RoundObservation::default();
-                if debug {
-                    // **不记结果内容**：debug 是索引，内容以 session 为准。
-                    let mut fields = Map::new();
-                    fields.insert(
-                        "duration_ms".to_string(),
-                        json!(duration_ms.map(|ms| ms as u64)),
-                    );
-                    fields.insert("is_error".to_string(), json!(result.is_error));
-                    fields.insert("result_bytes".to_string(), json!(result.content.len()));
-                    fields.insert(
-                        "result_lines".to_string(),
-                        json!(result.content.lines().count()),
-                    );
-                    fields.insert("result_lines_exact".to_string(), json!(true));
-                    observation.records.push(DebugRecord {
-                        ev: "tool_result",
-                        round: self.round,
-                        tool_call_id: Some(id.0.clone()),
-                        fields,
-                    });
-                }
-                observation
-            }
+            AgentEvent::ToolCall { call } => self.on_tool_call(call, now, debug),
+            AgentEvent::ToolResult { id, result } => self.on_tool_result(id, result, now, debug),
             AgentEvent::RoundUsage {
                 purpose,
                 round,
                 usage,
-            } => {
-                self.totals.input_tokens.push(usage.input_tokens);
-                // 缓存分母只算上报过读数的轮：`cache_split` 为 `None` 表示 provider 没给明细，不能把整段 input 当成未命中。
-                if let Some((hit, miss)) = usage.cache_split() {
-                    self.totals.cache_hit += hit as u64;
-                    self.totals.cache_miss += miss as u64;
-                    self.totals.cache_reported = true;
-                }
-                let mut observation = RoundObservation::default();
-                if debug {
-                    let mut fields = Map::new();
-                    fields.insert(
-                        "purpose".to_string(),
-                        serde_json::to_value(purpose).unwrap_or(Value::Null),
-                    );
-                    fields.insert(
-                        "gen_ai.usage.input_tokens".to_string(),
-                        json!(usage.input_tokens),
-                    );
-                    fields.insert(
-                        "gen_ai.usage.output_tokens".to_string(),
-                        json!(usage.output_tokens),
-                    );
-                    fields.insert(
-                        "gen_ai.usage.total_tokens".to_string(),
-                        json!(usage.input_tokens.saturating_add(usage.output_tokens)),
-                    );
-                    fields.insert(
-                        "gen_ai.usage.cache_read.input_tokens".to_string(),
-                        match usage.prompt_cache_hit_tokens {
-                            Some(tokens) => json!(tokens),
-                            None => Value::Null,
-                        },
-                    );
-                    // 「没上报」写 `null`，绝不伪装成 0：真 0 与缺失语义不同。
-                    fields.insert(
-                        "gen_ai.usage.reasoning.output_tokens".to_string(),
-                        match usage.reasoning_tokens {
-                            Some(tokens) => json!(tokens),
-                            None => Value::Null,
-                        },
-                    );
-                    // **代理判据**：非 Option 的计数栏只能按「input/output 是否有读数」推断是否上报，故 `false` 不等于「确定没上报」（空响应、只填 `total_tokens` 都会误判）；缓存读数有独立信号。
-                    fields.insert(
-                        "usage_reported".to_string(),
-                        json!(usage.input_tokens > 0 || usage.output_tokens > 0),
-                    );
-                    fields.insert(
-                        "reasoning_tokens_reported".to_string(),
-                        json!(usage.reasoning_tokens.is_some()),
-                    );
-                    observation.records.push(DebugRecord {
-                        ev: "round_usage",
-                        round: Some(*round),
-                        tool_call_id: None,
-                        fields,
-                    });
-                }
-                observation
-            }
+            } => self.on_round_usage(purpose, *round, usage, debug),
             // 终局事件之后不会再有本轮的增量/工具事件 ⇒ 就地收尾这一轮。
             AgentEvent::RunFinished { .. } | AgentEvent::RunFailed { .. } => {
                 self.close_round(debug)
             }
             _ => RoundObservation::default(),
         }
+    }
+
+    fn on_round_started(&mut self, round: u32, now: Instant, debug: bool) -> RoundObservation {
+        let mut observation = self.close_round(debug);
+        self.round = Some(round);
+        self.started = Some(now);
+        if debug {
+            observation.records.push(DebugRecord {
+                ev: "round_start",
+                round: Some(round),
+                tool_call_id: None,
+                fields: Map::new(),
+            });
+        }
+        observation
+    }
+
+    fn on_thinking_delta(&mut self, now: Instant) {
+        self.first_token.get_or_insert(now);
+        self.last_model = Some(now);
+        self.first_thinking.get_or_insert(now);
+        self.last_thinking = Some(now);
+        self.thinking_deltas += 1;
+    }
+
+    fn on_text_delta(&mut self, now: Instant) {
+        self.first_token.get_or_insert(now);
+        self.last_model = Some(now);
+        self.first_text.get_or_insert(now);
+        self.last_text = Some(now);
+        self.text_deltas += 1;
+    }
+
+    fn on_tool_call(&mut self, call: &ToolCall, now: Instant, debug: bool) -> RoundObservation {
+        self.first_tool.get_or_insert(now);
+        self.tool_calls += 1;
+        self.in_flight
+            .insert(call.id.clone(), (call.name.clone(), now));
+        let mut observation = RoundObservation::default();
+        if debug {
+            let summary = summarize_tool_args(&call.name, &call.arguments, self.args_mode);
+            let mut fields = Map::new();
+            fields.insert("gen_ai.tool.name".to_string(), json!(call.name));
+            fields.insert("gen_ai.tool.call.id".to_string(), json!(call.id.0));
+            fields.insert("gen_ai.tool.call.arguments".to_string(), summary.arguments);
+            // 命令串指纹（非命令类工具为 `null`）：「重复命令数」的唯一落点，不落正文。
+            fields.insert("command_fp".to_string(), json!(summary.command_fp));
+            fields.insert(
+                "args_original_bytes".to_string(),
+                json!(summary.original_bytes),
+            );
+            fields.insert("args_truncated".to_string(), json!(summary.truncated));
+            fields.insert("args_keys".to_string(), json!(summary.keys));
+            fields.insert(
+                "args_redacted_keys".to_string(),
+                json!(summary.redacted_keys),
+            );
+            observation.records.push(DebugRecord {
+                ev: "tool_call",
+                round: self.round,
+                tool_call_id: Some(call.id.0.clone()),
+                fields,
+            });
+        }
+        observation
+    }
+
+    fn on_tool_result(
+        &mut self,
+        id: &ToolCallId,
+        result: &ToolResult,
+        now: Instant,
+        debug: bool,
+    ) -> RoundObservation {
+        self.last_tool = Some(now);
+        let duration_ms = self.in_flight.remove(id).map(|(name, start)| {
+            let ms = now.saturating_duration_since(start).as_millis();
+            self.calls.push((name, ms));
+            ms
+        });
+        let mut observation = RoundObservation::default();
+        if debug {
+            // **不记结果内容**：debug 是索引，内容以 session 为准。
+            let mut fields = Map::new();
+            fields.insert(
+                "duration_ms".to_string(),
+                json!(duration_ms.map(|ms| ms as u64)),
+            );
+            fields.insert("is_error".to_string(), json!(result.is_error));
+            fields.insert("result_bytes".to_string(), json!(result.content.len()));
+            fields.insert(
+                "result_lines".to_string(),
+                json!(result.content.lines().count()),
+            );
+            fields.insert("result_lines_exact".to_string(), json!(true));
+            observation.records.push(DebugRecord {
+                ev: "tool_result",
+                round: self.round,
+                tool_call_id: Some(id.0.clone()),
+                fields,
+            });
+        }
+        observation
+    }
+
+    fn on_round_usage(
+        &mut self,
+        purpose: &RoundPurpose,
+        round: u32,
+        usage: &Usage,
+        debug: bool,
+    ) -> RoundObservation {
+        self.totals.input_tokens.push(usage.input_tokens);
+        // 缓存分母只算上报过读数的轮：`cache_split` 为 `None` 表示 provider 没给明细，不能把整段 input 当成未命中。
+        if let Some((hit, miss)) = usage.cache_split() {
+            self.totals.cache_hit += hit as u64;
+            self.totals.cache_miss += miss as u64;
+            self.totals.cache_reported = true;
+        }
+        let mut observation = RoundObservation::default();
+        if debug {
+            let mut fields = Map::new();
+            fields.insert(
+                "purpose".to_string(),
+                serde_json::to_value(purpose).unwrap_or(Value::Null),
+            );
+            fields.insert(
+                "gen_ai.usage.input_tokens".to_string(),
+                json!(usage.input_tokens),
+            );
+            fields.insert(
+                "gen_ai.usage.output_tokens".to_string(),
+                json!(usage.output_tokens),
+            );
+            fields.insert(
+                "gen_ai.usage.total_tokens".to_string(),
+                json!(usage.input_tokens.saturating_add(usage.output_tokens)),
+            );
+            fields.insert(
+                "gen_ai.usage.cache_read.input_tokens".to_string(),
+                match usage.prompt_cache_hit_tokens {
+                    Some(tokens) => json!(tokens),
+                    None => Value::Null,
+                },
+            );
+            // 「没上报」写 `null`，绝不伪装成 0：真 0 与缺失语义不同。
+            fields.insert(
+                "gen_ai.usage.reasoning.output_tokens".to_string(),
+                match usage.reasoning_tokens {
+                    Some(tokens) => json!(tokens),
+                    None => Value::Null,
+                },
+            );
+            // **代理判据**：非 Option 的计数栏只能按「input/output 是否有读数」推断是否上报，故 `false` 不等于「确定没上报」（空响应、只填 `total_tokens` 都会误判）；缓存读数有独立信号。
+            fields.insert(
+                "usage_reported".to_string(),
+                json!(usage.input_tokens > 0 || usage.output_tokens > 0),
+            );
+            fields.insert(
+                "reasoning_tokens_reported".to_string(),
+                json!(usage.reasoning_tokens.is_some()),
+            );
+            observation.records.push(DebugRecord {
+                ev: "round_usage",
+                round: Some(round),
+                tool_call_id: None,
+                fields,
+            });
+        }
+        observation
     }
 
     /// 关闭当前轮并返回它的可观测行；无进行中的轮时为空（也不产记录）。

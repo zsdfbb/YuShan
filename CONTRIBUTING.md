@@ -111,7 +111,8 @@ $ ./scripts/cargo-build.sh build --release
   脚本会在条目数超阈值时自动清理（`CARGO_GUARD_LIMIT` 可调）。
 - **必须用 `./scripts/par-test.sh` 跑全量测试，不要用 `cargo test --workspace`**。后者串行跑各测试
   二进制（≈34 秒），脚本跨二进制并行（≈7 秒），用例完全相同。直接跑 `cargo test --workspace`
-  不算跑过测试。
+  不算跑过测试。它开跑前先跑函数长度 lint（`scripts/lint-fn-length.py`），超长函数直接拦下；
+  只想跑测试可加 `--no-lint`。
 
 本仓库**没有 CI**。合入前的门禁就是下面这几条本地命令，请自己跑完再提 PR
 （见「[提交与 PR](#提交与-pr)」）。
@@ -169,6 +170,9 @@ Loop       按什么规则推进
   **唯一例外：`src/lib.rs` 的 `//!` 模块头不限行数**（crate 级契约的唯一落点）。
   禁止连续 `//` 块 > 1 行、无主 `// TODO`、被注释掉的代码。
   审计口径：`python3 scripts/audit.py comments`（只读，支持 `--paths` / `--json`）。
+- **函数不超过 100 代码行**（排除空行与注释行）：超了就拆出具名辅助函数，不得用
+  `#[allow(clippy::too_many_lines)]` 绕过。`./scripts/par-test.sh` 每次测试前自动跑这条 lint；
+  单独跑用 `python3 scripts/lint-fn-length.py`（`--max` / `--paths` / `--json` / `--self-test`）。
 - **注释只写当前设计**——不写变更叙事（「以前是…」「修过…」），不拿别的产品当理由。
   设计的 why 进 `docs/adr/`，变更过程进 `git log`
 - **测试隔离**（踩过坑）：临时目录名必须含进程内原子序号 + `process::id()`；

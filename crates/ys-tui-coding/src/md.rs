@@ -523,6 +523,18 @@ def f(x):
         let p = base_palette();
 
         // ---- 非空性：逐条确认 23 个样式点确被本输入触发（否则泄漏断言是 vacuous）----
+        n3_assert_headings_and_link(&lines, p);
+        n3_assert_meta_and_html(&lines, p);
+        n3_assert_math_and_footnotes(&lines, p);
+        n3_assert_definitions_and_alerts(&lines, p);
+        n3_assert_tables(&lines, p);
+        n3_assert_list_and_image(&lines, p);
+
+        // 全产物范围的「产出色 ∈ 主题调色板」扫描见 `test_no_default_color_leak_per_theme`。
+    }
+
+    /// N3 断言 1–5：heading / 行内与围栏 code / link / blockquote / heading_meta。
+    fn n3_assert_headings_and_link(lines: &[Line<'static>], p: Palette) {
         for h in ["H1", "H2", "H3", "H4", "H5", "H6"] {
             assert!(
                 lines
@@ -533,7 +545,7 @@ def f(x):
         }
         // 2 code（行内 + 围栏）
         assert!(
-            has_span(&lines, "code", |s| fg(s.style) == Some(p.code)),
+            has_span(lines, "code", |s| fg(s.style) == Some(p.code)),
             "行内 code 未触发"
         );
         assert!(
@@ -544,7 +556,7 @@ def f(x):
         );
         // 3 link：下划线 + `info` 槽位（必须显式上色，否则会被正文 fg 吞掉）
         assert!(
-            has_span(&lines, "link", |s| s
+            has_span(lines, "link", |s| s
                 .style
                 .add_modifier
                 .contains(Modifier::UNDERLINED)
@@ -566,6 +578,10 @@ def f(x):
                 .any(|s| s.content.contains("{#anchor}") && fg(s.style) == Some(p.muted))),
             "heading_meta 未触发"
         );
+    }
+
+    /// N3 断言 6–9：metadata_block、两个置空点、html。
+    fn n3_assert_meta_and_html(lines: &[Line<'static>], p: Palette) {
         // 6 metadata_block
         assert!(
             lines
@@ -574,36 +590,44 @@ def f(x):
             "metadata_block 未触发"
         );
         // 7 heading_marker 置空已由上面「heading 行恰为 H1..H6、无 `#` 前缀」钉住；8 code_block_fence 置空
-        assert!(!flat_all(&lines).contains("```"), "code_block_fence 未置空");
+        assert!(!flat_all(lines).contains("```"), "code_block_fence 未置空");
         // 9 html
         assert!(
-            has_span(&lines, "<br>", |s| fg(s.style) == Some(p.muted)),
+            has_span(lines, "<br>", |s| fg(s.style) == Some(p.muted)),
             "html 未触发"
         );
+    }
+
+    /// N3 断言 10–13：行内/行间 math、footnote_ref、footnote_def。
+    fn n3_assert_math_and_footnotes(lines: &[Line<'static>], p: Palette) {
         // 10 math_inline
         assert!(
-            has_span(&lines, "$y$", |s| fg(s.style) == Some(p.accent)
+            has_span(lines, "$y$", |s| fg(s.style) == Some(p.accent)
                 && s.style.add_modifier.contains(Modifier::ITALIC)),
             "math_inline 未触发"
         );
         // 11 math_display
         assert!(
-            has_span(&lines, "$$x$$", |s| fg(s.style) == Some(p.accent)),
+            has_span(lines, "$$x$$", |s| fg(s.style) == Some(p.accent)),
             "math_display 未触发"
         );
         // 12 footnote_ref
         assert!(
-            has_span(&lines, "[fn]", |s| fg(s.style) == Some(p.muted)),
+            has_span(lines, "[fn]", |s| fg(s.style) == Some(p.muted)),
             "footnote_ref 未触发"
         );
         // 13 footnote_def
         assert!(
-            has_span(&lines, "[fn]: ", |s| fg(s.style) == Some(p.muted)),
+            has_span(lines, "[fn]: ", |s| fg(s.style) == Some(p.muted)),
             "footnote_def 未触发"
         );
+    }
+
+    /// N3 断言 14–18：definition_term / definition_description、五种 alert。
+    fn n3_assert_definitions_and_alerts(lines: &[Line<'static>], p: Palette) {
         // 14 definition_term
         assert!(
-            has_span(&lines, "Term", |s| s
+            has_span(lines, "Term", |s| s
                 .style
                 .add_modifier
                 .contains(Modifier::BOLD)),
@@ -611,7 +635,7 @@ def f(x):
         );
         // 15 definition_description（`: ` 前缀 span 存在）
         assert!(
-            has_span(&lines, ": ", |_| true),
+            has_span(lines, ": ", |_| true),
             "definition_description 未触发"
         );
         // 16/17/18 alert（五种 kind）+ alert_icon（置空 ⇒ 行文本恰为 `> {label}`）+ alert_label
@@ -629,9 +653,13 @@ def f(x):
                 "alert {label} 未触发/未着色，或 alert_icon 未置空"
             );
         }
+    }
+
+    /// N3 断言 19–21：table_header / table_cell / table_border。
+    fn n3_assert_tables(lines: &[Line<'static>], p: Palette) {
         // 19 table_header：与单元格同 `fg`，层次只靠 BOLD。
         assert!(
-            has_span(&lines, "Left", |s| s
+            has_span(lines, "Left", |s| s
                 .style
                 .add_modifier
                 .contains(Modifier::BOLD)
@@ -640,7 +668,7 @@ def f(x):
         );
         // 20 table_cell：`fg`、无 BOLD。
         assert!(
-            has_span(&lines, "a", |s| fg(s.style) == Some(p.fg)
+            has_span(lines, "a", |s| fg(s.style) == Some(p.fg)
                 && !s.style.add_modifier.contains(Modifier::BOLD)),
             "table_cell 未触发"
         );
@@ -652,19 +680,21 @@ def f(x):
                 .any(|s| s.content.starts_with('┌') && fg(s.style) == Some(p.muted))),
             "table_border 未触发"
         );
+    }
+
+    /// N3 断言 22–23：list_marker / image_alt。
+    fn n3_assert_list_and_image(lines: &[Line<'static>], p: Palette) {
         // 22 list_marker
         assert!(
-            has_span(&lines, "1. ", |s| fg(s.style) == Some(p.muted)),
+            has_span(lines, "1. ", |s| fg(s.style) == Some(p.muted)),
             "list_marker 未触发"
         );
         // 23 image_alt
         assert!(
-            has_span(&lines, "[img] ", |s| fg(s.style) == Some(p.muted)
+            has_span(lines, "[img] ", |s| fg(s.style) == Some(p.muted)
                 && s.style.add_modifier.contains(Modifier::ITALIC)),
             "image_alt 未触发"
         );
-
-        // 全产物范围的「产出色 ∈ 主题调色板」扫描见 `test_no_default_color_leak_per_theme`。
     }
 
     /// C5（R3）：**逐主题扫全部产物**，断言没有 `Span` / 行携带主题色板之外的颜色（前景与背景都查）。

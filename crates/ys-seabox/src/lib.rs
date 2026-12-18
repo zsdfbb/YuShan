@@ -213,62 +213,7 @@ fn create_sandbox_impl(config: config::SandboxConfig) -> anyhow::Result<Box<dyn 
 pub fn check_capabilities() -> String {
     #[cfg(target_os = "linux")]
     {
-        let landlock = if linux::landlock::is_available() {
-            format!(
-                "available (ABI v{})",
-                linux::landlock::get_abi_version().unwrap_or(0)
-            )
-        } else {
-            "not available".to_string()
-        };
-        let seccomp = if linux::seccomp::is_available() {
-            "available"
-        } else {
-            "not available"
-        };
-        let user_ns = if linux::namespaces::is_user_namespace_available() {
-            "available"
-        } else {
-            "not available"
-        };
-        let ipc_ns = if linux::namespaces::is_ipc_namespace_available() {
-            "available"
-        } else {
-            "not available"
-        };
-        let pid_ns = if linux::namespaces::is_pid_namespace_available() {
-            "available"
-        } else {
-            "not available"
-        };
-        let net_ns = if linux::namespaces::is_net_namespace_available() {
-            "available"
-        } else {
-            "not available"
-        };
-        let uts_ns = if linux::namespaces::is_uts_namespace_available() {
-            "available"
-        } else {
-            "not available"
-        };
-        let cgroup_ns = if linux::namespaces::is_cgroup_namespace_available() {
-            "available"
-        } else {
-            "not available"
-        };
-
-        format!(
-            "Capability                    Status\n\
-             ----------------------------- --------------------\n\
-             Landlock                      {landlock}\n\
-             Seccomp                       {seccomp}\n\
-             User namespace                {user_ns}\n\
-             IPC namespace                 {ipc_ns}\n\
-             PID namespace                 {pid_ns}\n\
-             Network namespace             {net_ns}\n\
-             UTS namespace                 {uts_ns}\n\
-             Cgroup namespace              {cgroup_ns}\n"
-        )
+        linux_capabilities_report()
     }
 
     // macOS：Seatbelt 后端的完整能力矩阵（design §12.1）。
@@ -277,205 +222,7 @@ pub fn check_capabilities() -> String {
     // 其中所有「能力」项都在这里现场探测，绝不写死。
     #[cfg(target_os = "macos")]
     {
-        // 与 Linux 表格同宽：名称列 29 + 一个空格。
-        let row = |name: &str, value: &str| format!("{name:<29} {value}\n");
-        let sep = "----------------------------- ------------------------------\n";
-
-        // 读一条命令的 stdout（失败/空输出一律 None，交给调用方降级显示）。
-        let probe_stdout = |cmd: &str, args: &[&str]| -> Option<String> {
-            let out = std::process::Command::new(cmd)
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if text.is_empty() {
-                None
-            } else {
-                Some(text)
-            }
-        };
-
-        // ── 1. Seatbelt 本体：在场 + 可执行都必须在运行时成立 ──
-        // 缺失或不可执行都意味着 ys-seabox 无法施加沙箱（fail-closed，见
-        // `macos::imp::require_sandbox_exec`），因此状态里必须显式说明。
-        let sandbox_exec = std::path::Path::new("/usr/bin/sandbox-exec");
-        let (seatbelt, seatbelt_ok) = match std::fs::metadata(sandbox_exec) {
-            Ok(meta) => {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = meta.permissions().mode() & 0o777;
-                if mode & 0o111 != 0 {
-                    (format!("available ({})", sandbox_exec.display()), true)
-                } else {
-                    (
-                        format!(
-                            "MISSING ({}, mode {mode:04o}: not executable) \
-                             — ys-seabox cannot sandbox",
-                            sandbox_exec.display()
-                        ),
-                        false,
-                    )
-                }
-            }
-            Err(_) => (
-                format!(
-                    "MISSING ({}) — ys-seabox cannot sandbox (fail-closed)",
-                    sandbox_exec.display()
-                ),
-                false,
-            ),
-        };
-
-        // ── 2. 系统版本（SW 版本 + Darwin 内核版本）──
-        let macos_version = format!(
-            "{} (Darwin {})",
-            probe_stdout("/usr/bin/sw_vers", &["-productVersion"])
-                .unwrap_or_else(|| "unknown".to_string()),
-            probe_stdout("/usr/bin/uname", &["-r"]).unwrap_or_else(|| "unknown".to_string()),
-        );
-
-        // ── 3. mDNSResponder socket：沙箱内域名解析依赖它 ──
-        let mdns_socket = std::path::Path::new("/private/var/run/mDNSResponder");
-        let mdns = if mdns_socket.exists() {
-            format!("available ({})", mdns_socket.display())
-        } else {
-            format!(
-                "missing ({}) — name resolution may fail inside the sandbox",
-                mdns_socket.display()
-            )
-        };
-
-        // ── 4. setuid 硬限制：必须**在沙箱内**探测 ──
-        // setuid 工具被拒是 `sandbox-exec` 自身的限制，与本进程权限无关：直接在本
-        // 进程里跑 `atq` 会成功，只有套上 Seatbelt 才会失败。因此用
-        // `(version 1)(allow default)`（最宽松策略）+ 无参数的 `atq`（无副作用）
-        // 去实测，并用 `/usr/bin/true` 作对照，避免把「sandbox-exec 本身不可用」
-        // 误报成 BLOCKED。未来 macOS 若放开该限制，输出会自动跟上。
-        let setuid = if !seatbelt_ok {
-            "unknown (sandbox-exec unusable)".to_string()
-        } else {
-            let under_seatbelt = |prog: &str| -> Option<bool> {
-                std::process::Command::new(sandbox_exec)
-                    .arg("-p")
-                    .arg("(version 1)(allow default)")
-                    .arg("--")
-                    .arg(prog)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .ok()
-                    .map(|s| s.success())
-            };
-            match (
-                under_seatbelt("/usr/bin/true"),
-                under_seatbelt("/usr/bin/atq"),
-            ) {
-                (Some(true), Some(false)) => {
-                    "BLOCKED (ps, top, su, atq, crontab, newgrp)".to_string()
-                }
-                (Some(true), Some(true)) => {
-                    "permitted (this macOS allows setuid programs under Seatbelt)".to_string()
-                }
-                _ => "unknown (Seatbelt probe failed)".to_string(),
-            }
-        };
-
-        let mut out = String::new();
-
-        // 段 1：能力矩阵
-        out.push_str(&row("Capability", "Status"));
-        out.push_str(sep);
-        out.push_str(&row("Seatbelt (sandbox-exec)", &seatbelt));
-        out.push_str(&row("macOS version", &macos_version));
-        out.push_str(&row("mDNSResponder socket", &mdns));
-        // `sandbox_init` 存在但已废弃、且失败时 fail-open，ys-seabox 刻意不用它。
-        out.push_str(&row(
-            "sandbox_init",
-            "available (deprecated, fail-open: not used)",
-        ));
-        out.push('\n');
-
-        // 段 2：Linux 专属机制在 macOS 上没有等价物（误用应报错，不是静默忽略）
-        out.push_str("Not supported on macOS\n");
-        out.push_str(sep);
-        out.push_str(&row(
-            "syscall filtering",
-            "no equivalent (--seccomp-* will error)",
-        ));
-        out.push_str(&row(
-            "namespace isolation",
-            "no equivalent (--unshare-* will error)",
-        ));
-        out.push_str(&row(
-            "mount operations",
-            "no equivalent (--bind/--tmpfs will error)",
-        ));
-        out.push_str(&row("capabilities", "no equivalent (--cap-* will error)"));
-        out.push_str(&row(
-            "Landlock ACL",
-            "use --mac-preset / --mac-read instead",
-        ));
-        out.push_str(&row(
-            "file read isolation",
-            "MacReadMode::All (default) | Only(paths) — see below",
-        ));
-        out.push_str(&row(
-            "network domain allowlist",
-            "syntax-level rejection; ports/unix-sockets only",
-        ));
-        out.push('\n');
-
-        // 段 3：硬限制——任何 profile 都放不通，必须让用户看见
-        out.push_str("Seatbelt hard limits (not bypassable by any profile)\n");
-        out.push_str(sep);
-        out.push_str(&row("setuid binaries", &setuid));
-        out.push_str(&row("write to SIP paths", "BLOCKED (/etc, /System, ...)"));
-        out.push('\n');
-
-        // 段 4：三个预设
-        out.push_str("Presets\n");
-        out.push_str(sep);
-        out.push_str(&row(
-            "(no --mac-preset)",
-            "no sandbox applied (unless --mac-* fields given)",
-        ));
-        out.push_str(&row("read-only", "read all; write TMPDIR only"));
-        out.push_str(&row(
-            "workspace-write",
-            "read all; write workspace + TMPDIR",
-        ));
-        out.push_str(&row(
-            "full-access",
-            "unrestricted (except the hard limits above)",
-        ));
-        out.push('\n');
-
-        // 段 5：读隔离——预设默认零读隔离，最易产生安全错觉
-        out.push_str("Read isolation\n");
-        out.push_str(sep);
-        out.push_str(&row(
-            "(all forms above)",
-            "MacReadMode::All — reads global, credential denylist only",
-        ));
-        out.push_str(&row(
-            "--mac-read <path>",
-            "MacReadMode::Only — real isolation; system floor auto-added",
-        ));
-        out.push_str(&row(
-            "tunables",
-            "--mac-write / --mac-deny-write / --mac-deny-read",
-        ));
-        out.push_str(&row(
-            "",
-            "--mac-no-git-write / --mac-no-tmp-writable / --mac-no-credential-deny",
-        ));
-
-        out
+        macos_capabilities_report()
     }
 
     // 其余平台（既非 Linux 也非 macOS）：ys-seabox 根本不支持，如实说明。
@@ -490,6 +237,275 @@ pub fn check_capabilities() -> String {
          This platform is not supported: ys-seabox supports Linux (Landlock + seccomp) and \
          macOS (Seatbelt) only.\n"
             .to_string()
+    }
+}
+
+/// Linux 能力矩阵：Landlock ABI、Seccomp、7 种 namespace 的运行时探测结果。
+#[cfg(target_os = "linux")]
+fn linux_capabilities_report() -> String {
+    let landlock = if linux::landlock::is_available() {
+        format!(
+            "available (ABI v{})",
+            linux::landlock::get_abi_version().unwrap_or(0)
+        )
+    } else {
+        "not available".to_string()
+    };
+    let seccomp = if linux::seccomp::is_available() {
+        "available"
+    } else {
+        "not available"
+    };
+    let user_ns = if linux::namespaces::is_user_namespace_available() {
+        "available"
+    } else {
+        "not available"
+    };
+    let ipc_ns = if linux::namespaces::is_ipc_namespace_available() {
+        "available"
+    } else {
+        "not available"
+    };
+    let pid_ns = if linux::namespaces::is_pid_namespace_available() {
+        "available"
+    } else {
+        "not available"
+    };
+    let net_ns = if linux::namespaces::is_net_namespace_available() {
+        "available"
+    } else {
+        "not available"
+    };
+    let uts_ns = if linux::namespaces::is_uts_namespace_available() {
+        "available"
+    } else {
+        "not available"
+    };
+    let cgroup_ns = if linux::namespaces::is_cgroup_namespace_available() {
+        "available"
+    } else {
+        "not available"
+    };
+
+    format!(
+        "Capability                    Status\n\
+         ----------------------------- --------------------\n\
+         Landlock                      {landlock}\n\
+         Seccomp                       {seccomp}\n\
+         User namespace                {user_ns}\n\
+         IPC namespace                 {ipc_ns}\n\
+         PID namespace                 {pid_ns}\n\
+         Network namespace             {net_ns}\n\
+         UTS namespace                 {uts_ns}\n\
+         Cgroup namespace              {cgroup_ns}\n"
+    )
+}
+
+/// macOS 能力矩阵（design §12.1）：能力矩阵 / Not supported / 硬限制 / 预设 / 读隔离。
+#[cfg(target_os = "macos")]
+fn macos_capabilities_report() -> String {
+    // 与 Linux 表格同宽：名称列 29 + 一个空格。
+    let row = |name: &str, value: &str| format!("{name:<29} {value}\n");
+    let sep = "----------------------------- ------------------------------\n";
+
+    let (seatbelt, seatbelt_ok) = seatbelt_status();
+    let macos_version = format!(
+        "{} (Darwin {})",
+        probe_stdout("/usr/bin/sw_vers", &["-productVersion"])
+            .unwrap_or_else(|| "unknown".to_string()),
+        probe_stdout("/usr/bin/uname", &["-r"]).unwrap_or_else(|| "unknown".to_string()),
+    );
+    let mdns = mdns_socket_status();
+    let setuid = setuid_status(seatbelt_ok);
+
+    let mut out = String::new();
+
+    // 段 1：能力矩阵
+    out.push_str(&row("Capability", "Status"));
+    out.push_str(sep);
+    out.push_str(&row("Seatbelt (sandbox-exec)", &seatbelt));
+    out.push_str(&row("macOS version", &macos_version));
+    out.push_str(&row("mDNSResponder socket", &mdns));
+    // `sandbox_init` 存在但已废弃、且失败时 fail-open，ys-seabox 刻意不用它。
+    out.push_str(&row(
+        "sandbox_init",
+        "available (deprecated, fail-open: not used)",
+    ));
+    out.push('\n');
+
+    // 段 2：Linux 专属机制在 macOS 上没有等价物（误用应报错，不是静默忽略）
+    out.push_str("Not supported on macOS\n");
+    out.push_str(sep);
+    out.push_str(&row(
+        "syscall filtering",
+        "no equivalent (--seccomp-* will error)",
+    ));
+    out.push_str(&row(
+        "namespace isolation",
+        "no equivalent (--unshare-* will error)",
+    ));
+    out.push_str(&row(
+        "mount operations",
+        "no equivalent (--bind/--tmpfs will error)",
+    ));
+    out.push_str(&row("capabilities", "no equivalent (--cap-* will error)"));
+    out.push_str(&row(
+        "Landlock ACL",
+        "use --mac-preset / --mac-read instead",
+    ));
+    out.push_str(&row(
+        "file read isolation",
+        "MacReadMode::All (default) | Only(paths) — see below",
+    ));
+    out.push_str(&row(
+        "network domain allowlist",
+        "syntax-level rejection; ports/unix-sockets only",
+    ));
+    out.push('\n');
+
+    // 段 3：硬限制——任何 profile 都放不通，必须让用户看见
+    out.push_str("Seatbelt hard limits (not bypassable by any profile)\n");
+    out.push_str(sep);
+    out.push_str(&row("setuid binaries", &setuid));
+    out.push_str(&row("write to SIP paths", "BLOCKED (/etc, /System, ...)"));
+    out.push('\n');
+
+    // 段 4：三个预设
+    out.push_str("Presets\n");
+    out.push_str(sep);
+    out.push_str(&row(
+        "(no --mac-preset)",
+        "no sandbox applied (unless --mac-* fields given)",
+    ));
+    out.push_str(&row("read-only", "read all; write TMPDIR only"));
+    out.push_str(&row(
+        "workspace-write",
+        "read all; write workspace + TMPDIR",
+    ));
+    out.push_str(&row(
+        "full-access",
+        "unrestricted (except the hard limits above)",
+    ));
+    out.push('\n');
+
+    // 段 5：读隔离——预设默认零读隔离，最易产生安全错觉
+    out.push_str("Read isolation\n");
+    out.push_str(sep);
+    out.push_str(&row(
+        "(all forms above)",
+        "MacReadMode::All — reads global, credential denylist only",
+    ));
+    out.push_str(&row(
+        "--mac-read <path>",
+        "MacReadMode::Only — real isolation; system floor auto-added",
+    ));
+    out.push_str(&row(
+        "tunables",
+        "--mac-write / --mac-deny-write / --mac-deny-read",
+    ));
+    out.push_str(&row(
+        "",
+        "--mac-no-git-write / --mac-no-tmp-writable / --mac-no-credential-deny",
+    ));
+
+    out
+}
+
+/// 读一条命令的 stdout（失败/空输出一律 None，交给调用方降级显示）。
+#[cfg(target_os = "macos")]
+fn probe_stdout(cmd: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(cmd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Seatbelt 本体：在场 + 可执行都必须在运行时成立（fail-closed）。
+#[cfg(target_os = "macos")]
+fn seatbelt_status() -> (String, bool) {
+    // 缺失或不可执行都意味着无法施加沙箱（见 macos::imp::require_sandbox_exec）。
+    let sandbox_exec = std::path::Path::new("/usr/bin/sandbox-exec");
+    match std::fs::metadata(sandbox_exec) {
+        Ok(meta) => {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o111 != 0 {
+                (format!("available ({})", sandbox_exec.display()), true)
+            } else {
+                (
+                    format!(
+                        "MISSING ({}, mode {mode:04o}: not executable) \
+                         — ys-seabox cannot sandbox",
+                        sandbox_exec.display()
+                    ),
+                    false,
+                )
+            }
+        }
+        Err(_) => (
+            format!(
+                "MISSING ({}) — ys-seabox cannot sandbox (fail-closed)",
+                sandbox_exec.display()
+            ),
+            false,
+        ),
+    }
+}
+
+/// mDNSResponder socket：沙箱内域名解析依赖它。
+#[cfg(target_os = "macos")]
+fn mdns_socket_status() -> String {
+    let mdns_socket = std::path::Path::new("/private/var/run/mDNSResponder");
+    if mdns_socket.exists() {
+        format!("available ({})", mdns_socket.display())
+    } else {
+        format!(
+            "missing ({}) — name resolution may fail inside the sandbox",
+            mdns_socket.display()
+        )
+    }
+}
+
+/// setuid 硬限制：必须**在沙箱内**探测（`sandbox-exec` 自身限制，与宿主权限无关）。
+#[cfg(target_os = "macos")]
+fn setuid_status(seatbelt_ok: bool) -> String {
+    if !seatbelt_ok {
+        return "unknown (sandbox-exec unusable)".to_string();
+    }
+    // 直接在宿主跑 atq 会成功，只有套上 Seatbelt 才失败；用 /usr/bin/true 作对照防空误报。
+    let under_seatbelt = |prog: &str| -> Option<bool> {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg("(version 1)(allow default)")
+            .arg("--")
+            .arg(prog)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .map(|s| s.success())
+    };
+    match (
+        under_seatbelt("/usr/bin/true"),
+        under_seatbelt("/usr/bin/atq"),
+    ) {
+        (Some(true), Some(false)) => "BLOCKED (ps, top, su, atq, crontab, newgrp)".to_string(),
+        (Some(true), Some(true)) => {
+            "permitted (this macOS allows setuid programs under Seatbelt)".to_string()
+        }
+        _ => "unknown (Seatbelt probe failed)".to_string(),
     }
 }
 

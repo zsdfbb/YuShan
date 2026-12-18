@@ -323,57 +323,8 @@ pub fn handle_key(
         return;
     }
 
-    if ctrl {
-        match key.code {
-            KeyCode::Char('c') => {
-                if app.input.selection().is_some() {
-                    // 有选区时 Ctrl-C 是**复制**（GUI 口径）：把选区当命令撤太容易误伤，而退出/取消另有键。
-                    app.pending_clipboard = app.input.selection_text().map(str::to_owned);
-                    app.input.begin_move(false);
-                    app.input.settle();
-                    return;
-                }
-                if app.is_turning {
-                    // 两段式：第一次请求取消，第二次退出（`Abort` 是消息，**模型调用期间无人读** ⇒ 挂住时第一次按下去毫无反应，第二段是唯一可靠的退路）。
-                    if app.abort_requested {
-                        app.should_quit = true;
-                    } else {
-                        app.abort_requested = true;
-                        request_abort(boundaries);
-                        app.transcript
-                            .push(crate::transcript::TranscriptLine::System(
-                                "已请求取消当前回合；若长时间无响应，再按一次 Ctrl-C 退出".into(),
-                            ));
-                        app.follow = true;
-                    }
-                } else {
-                    app.should_quit = true;
-                }
-                return;
-            }
-            KeyCode::Char('d') => {
-                app.should_quit = true;
-                return;
-            }
-            // `Ctrl+Z` = **退回后台**（raw 模式下 `0x1a` 到得了应用，不管它就毫无反应）：只置位，恢复终端与发 `SIGTSTP` 是 IO（见 `App::pending_suspend`）；回合中也可挂起。
-            KeyCode::Char('z') => {
-                app.pending_suspend = true;
-                return;
-            }
-            // `Ctrl+A` = **全选输入框**（行首 / 行尾交给 `Home` / `End`，故让出 `Ctrl+A` 不丢位置动作）：多数终端把 `Ctrl+Shift+字母` 压成同一个控制字符，裸 `Ctrl+A` 才**压不压得成都按得出**。
-            KeyCode::Char('a') => app.input.select_all(),
-            KeyCode::Char('e') => {
-                app.input.begin_move(false);
-                app.input.cursor_end();
-                return;
-            }
-            // `Ctrl+V` = **粘贴系统剪贴板**（终端自己的粘贴是 bracketed paste；raw 模式下 `0x16` 没人接）；只置位，读剪贴板要起子进程（见 `App::pending_paste`）。
-            KeyCode::Char('v') => {
-                app.pending_paste = true;
-                return;
-            }
-            _ => {}
-        }
+    if ctrl && handle_ctrl_key(app, key.code, boundaries) {
+        return;
     }
 
     match key.code {
@@ -412,57 +363,7 @@ pub fn handle_key(
         | KeyCode::Home
         | KeyCode::End
         | KeyCode::Up
-        | KeyCode::Down => {
-            let extend = shift;
-            app.input.begin_move(extend);
-            match key.code {
-                KeyCode::Left if ctrl || alt => app.input.cursor_word_left(),
-                KeyCode::Right if ctrl || alt => app.input.cursor_word_right(),
-                KeyCode::Left => app.input.cursor_left(),
-                KeyCode::Right => app.input.cursor_right(),
-                KeyCode::Home => app.input.cursor_home(),
-                KeyCode::End => app.input.cursor_end(),
-                KeyCode::Up if shift => {
-                    // Shift+↑：没得扩就**不建空选区**（已到首行，什么都不该发生）。
-                    if !app.input.up() {
-                        app.input.anchor = None;
-                    }
-                }
-                KeyCode::Down if shift => {
-                    if !app.input.down() {
-                        app.input.anchor = None;
-                    }
-                }
-                // 裸 `↑`：先给输入框（多行 / 软换行时按视觉行上移），到顶才回落历史。
-                KeyCode::Up => {
-                    app.input.anchor = None;
-                    if !app.input.up() {
-                        if let Some(text) = app.history.prev(&app.input.text) {
-                            set_input(app, &text);
-                        } else {
-                            scroll(app, width, height, 1);
-                        }
-                    }
-                }
-                // 裸 `↓`：只在**浏览态**里归历史；否则先给输入框，到底才聊天滚动。
-                KeyCode::Down => {
-                    app.input.anchor = None;
-                    let browsing = app.history.is_browsing();
-                    if !browsing {
-                        if !app.input.down() {
-                            scroll(app, width, height, -1);
-                        }
-                        app.input.settle();
-                        return;
-                    }
-                    if let Some(text) = app.history.next_entry() {
-                        set_input(app, &text);
-                    }
-                }
-                _ => {}
-            }
-            app.input.settle();
-        }
+        | KeyCode::Down => handle_nav_key(app, key.code, ctrl, shift, alt, width, height),
         KeyCode::PageUp => {
             app.selection.clear();
             scroll(app, width, height, page_rows(app, width, height))
@@ -498,6 +399,124 @@ pub fn handle_key(
         KeyCode::Char(c) if !ctrl => app.input.insert_char(c),
         _ => {}
     }
+}
+
+/// `Ctrl` 组合键：`true` = 已消费（调用方应 return）。`Ctrl+A` 不消费（落到普通键处理）。
+fn handle_ctrl_key(app: &mut App, code: KeyCode, boundaries: &Sender<Boundary>) -> bool {
+    match code {
+        KeyCode::Char('c') => {
+            if app.input.selection().is_some() {
+                // 有选区时 Ctrl-C 是**复制**（GUI 口径）：把选区当命令撤太容易误伤，而退出/取消另有键。
+                app.pending_clipboard = app.input.selection_text().map(str::to_owned);
+                app.input.begin_move(false);
+                app.input.settle();
+                return true;
+            }
+            if app.is_turning {
+                // 两段式：第一次请求取消，第二次退出（`Abort` 是消息，**模型调用期间无人读** ⇒ 挂住时第一次按下去毫无反应，第二段是唯一可靠的退路）。
+                if app.abort_requested {
+                    app.should_quit = true;
+                } else {
+                    app.abort_requested = true;
+                    request_abort(boundaries);
+                    app.transcript
+                        .push(crate::transcript::TranscriptLine::System(
+                            "已请求取消当前回合；若长时间无响应，再按一次 Ctrl-C 退出".into(),
+                        ));
+                    app.follow = true;
+                }
+            } else {
+                app.should_quit = true;
+            }
+            true
+        }
+        KeyCode::Char('d') => {
+            app.should_quit = true;
+            true
+        }
+        // `Ctrl+Z` = **退回后台**（raw 模式下 `0x1a` 到得了应用，不管它就毫无反应）：只置位，恢复终端与发 `SIGTSTP` 是 IO（见 `App::pending_suspend`）；回合中也可挂起。
+        KeyCode::Char('z') => {
+            app.pending_suspend = true;
+            true
+        }
+        // `Ctrl+A` = **全选输入框**（行首 / 行尾交给 `Home` / `End`，故让出 `Ctrl+A` 不丢位置动作）：多数终端把 `Ctrl+Shift+字母` 压成同一个控制字符，裸 `Ctrl+A` 才**压不压得成都按得出**。
+        KeyCode::Char('a') => {
+            app.input.select_all();
+            false
+        }
+        KeyCode::Char('e') => {
+            app.input.begin_move(false);
+            app.input.cursor_end();
+            true
+        }
+        // `Ctrl+V` = **粘贴系统剪贴板**（终端自己的粘贴是 bracketed paste；raw 模式下 `0x16` 没人接）；只置位，读剪贴板要起子进程（见 `App::pending_paste`）。
+        KeyCode::Char('v') => {
+            app.pending_paste = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 方向 / 翻页类导航键（`Ctrl` 已在上面单独处理）。
+fn handle_nav_key(
+    app: &mut App,
+    code: KeyCode,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    width: u16,
+    height: u16,
+) {
+    let extend = shift;
+    app.input.begin_move(extend);
+    match code {
+        KeyCode::Left if ctrl || alt => app.input.cursor_word_left(),
+        KeyCode::Right if ctrl || alt => app.input.cursor_word_right(),
+        KeyCode::Left => app.input.cursor_left(),
+        KeyCode::Right => app.input.cursor_right(),
+        KeyCode::Home => app.input.cursor_home(),
+        KeyCode::End => app.input.cursor_end(),
+        KeyCode::Up if shift => {
+            // Shift+↑：没得扩就**不建空选区**（已到首行，什么都不该发生）。
+            if !app.input.up() {
+                app.input.anchor = None;
+            }
+        }
+        KeyCode::Down if shift => {
+            if !app.input.down() {
+                app.input.anchor = None;
+            }
+        }
+        // 裸 `↑`：先给输入框（多行 / 软换行时按视觉行上移），到顶才回落历史。
+        KeyCode::Up => {
+            app.input.anchor = None;
+            if !app.input.up() {
+                if let Some(text) = app.history.prev(&app.input.text) {
+                    set_input(app, &text);
+                } else {
+                    scroll(app, width, height, 1);
+                }
+            }
+        }
+        // 裸 `↓`：只在**浏览态**里归历史；否则先给输入框，到底才聊天滚动。
+        KeyCode::Down => {
+            app.input.anchor = None;
+            let browsing = app.history.is_browsing();
+            if !browsing {
+                if !app.input.down() {
+                    scroll(app, width, height, -1);
+                }
+                app.input.settle();
+                return;
+            }
+            if let Some(text) = app.history.next_entry() {
+                set_input(app, &text);
+            }
+        }
+        _ => {}
+    }
+    app.input.settle();
 }
 
 /// 补全浮层打开时的键位；`true` = 已被浮层消费，`false` = 调用方应**继续按正常键处理**。

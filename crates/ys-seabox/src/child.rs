@@ -7,6 +7,7 @@
 //! 全部为单线程 drain loop（D-A12，0 额外线程）：非阻塞 pipe + poll +
 //! `waitpid(WNOHANG)`，边读边 wait，防 64KB pipe 缓冲写满死锁。
 
+use std::os::fd::OwnedFd;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
@@ -37,13 +38,7 @@ pub(crate) fn run_to_output(
     let mut child = child;
 
     // ── 取三个 stdio 端并全部置非阻塞（spawn 已按 Piped 创建）────────
-    let stdout = child
-        .take_stdout()
-        .ok_or_else(|| anyhow::anyhow!("execute: stdout pipe missing (spawn must be Piped)"))?;
-    let stderr = child
-        .take_stderr()
-        .ok_or_else(|| anyhow::anyhow!("execute: stderr pipe missing (spawn must be Piped)"))?;
-    let mut stdin_w = child.take_stdin();
+    let (stdout, stderr, mut stdin_w) = take_stdio(&mut child)?;
 
     // ── stdin 输入视图：None → 不写（立即关写端）；Some → 与 drain 交错写入 ──
     let stdin_data: &[u8] = spec.stdin.as_deref().unwrap_or(&[]);
@@ -56,12 +51,6 @@ pub(crate) fn run_to_output(
     } else {
         false
     };
-
-    set_nonblocking(stdout.as_raw_fd())?;
-    set_nonblocking(stderr.as_raw_fd())?;
-    if let Some(w) = stdin_w.as_ref() {
-        set_nonblocking(w.as_raw_fd())?;
-    }
 
     let deadline = spec.timeout.map(|d| Instant::now() + d);
 
@@ -80,39 +69,7 @@ pub(crate) fn run_to_output(
         // stdin 非阻塞写：一次 loop 写一部分，与 drain 交错；
         // EAGAIN（pipe 满）→ 等 POLLOUT，下轮 drain 后再写；EPIPE/EOF → 停止（非错误）。
         if !stdin_done {
-            let fd = stdin_w
-                .as_ref()
-                .map(|w| w.as_raw_fd())
-                .expect("execute: stdin write end must be present while stdin not fully written");
-            // SAFETY: write(2) 纯 syscall；fd 有效且已置非阻塞。
-            let n = unsafe {
-                libc::write(
-                    fd,
-                    stdin_data[stdin_pos..].as_ptr() as *const _,
-                    stdin_data.len() - stdin_pos,
-                )
-            };
-            if n > 0 {
-                stdin_pos += n as usize;
-                if stdin_pos == stdin_data.len() {
-                    drop(stdin_w.take()); // 写完 → 关写端 → 子进程见 EOF
-                    stdin_done = true;
-                }
-            } else if n < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    // 写满（pipe 缓冲满）→ 下轮 drain 后再写。
-                } else if e.raw_os_error() == Some(libc::EPIPE) {
-                    drop(stdin_w.take()); // 子进程已退出/关闭读端 → 停止写入（非错误）
-                    stdin_done = true;
-                } else {
-                    return Err(e).context("write stdin in execute");
-                }
-            } else {
-                // n == 0：对端关闭读端。
-                drop(stdin_w.take());
-                stdin_done = true;
-            }
+            write_stdin_chunk(&mut stdin_w, stdin_data, &mut stdin_pos, &mut stdin_done)?;
         }
 
         if let Some(es) = child.try_wait()? {
@@ -131,29 +88,12 @@ pub(crate) fn run_to_output(
             }
         }
 
-        // 每 tick ≈ 1×poll + 1×waitpid = 2 syscall；stdin 未写完时追加 POLLOUT。
-        let mut pollfds = Vec::with_capacity(3);
-        pollfds.push(libc::pollfd {
-            fd: stdout.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        pollfds.push(libc::pollfd {
-            fd: stderr.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        if !stdin_done {
-            if let Some(fd) = stdin_w.as_ref().map(|w| w.as_raw_fd()) {
-                pollfds.push(libc::pollfd {
-                    fd,
-                    events: libc::POLLOUT,
-                    revents: 0,
-                });
-            }
-        }
-        // SAFETY: poll(2) 纯 syscall；fds 均为有效 fd。
-        unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 10) };
+        let stdin_fd = if stdin_done {
+            None
+        } else {
+            stdin_w.as_ref().map(|w| w.as_raw_fd())
+        };
+        poll_stdio(stdout.as_raw_fd(), stderr.as_raw_fd(), stdin_fd);
     }
 
     // ── 子进程已死 → 读端 EOF；读净残留缓冲 ────────────────────────────
@@ -177,6 +117,90 @@ pub(crate) fn run_to_output(
 // ---------------------------------------------------------------------------
 // 私有辅助
 // ---------------------------------------------------------------------------
+
+/// 取出三个 stdio 端并全部置非阻塞（`spawn(StdioConfig::Piped)` 已建好 pipe）。
+fn take_stdio(child: &mut SandboxChild) -> anyhow::Result<(OwnedFd, OwnedFd, Option<OwnedFd>)> {
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| anyhow::anyhow!("execute: stdout pipe missing (spawn must be Piped)"))?;
+    let stderr = child
+        .take_stderr()
+        .ok_or_else(|| anyhow::anyhow!("execute: stderr pipe missing (spawn must be Piped)"))?;
+    let stdin_w = child.take_stdin();
+    set_nonblocking(stdout.as_raw_fd())?;
+    set_nonblocking(stderr.as_raw_fd())?;
+    if let Some(w) = stdin_w.as_ref() {
+        set_nonblocking(w.as_raw_fd())?;
+    }
+    Ok((stdout, stderr, stdin_w))
+}
+
+/// 非阻塞写一段 stdin：pipe 满留给下一轮 drain 后重试，EPIPE/EOF 收尾（非错误）。
+fn write_stdin_chunk(
+    stdin_w: &mut Option<OwnedFd>,
+    stdin_data: &[u8],
+    stdin_pos: &mut usize,
+    stdin_done: &mut bool,
+) -> anyhow::Result<()> {
+    let fd = stdin_w
+        .as_ref()
+        .map(|w| w.as_raw_fd())
+        .expect("execute: stdin write end must be present while stdin not fully written");
+    // SAFETY: write(2) 纯 syscall；fd 有效且已置非阻塞。
+    let n = unsafe {
+        libc::write(
+            fd,
+            stdin_data[*stdin_pos..].as_ptr() as *const _,
+            stdin_data.len() - *stdin_pos,
+        )
+    };
+    if n > 0 {
+        *stdin_pos += n as usize;
+        if *stdin_pos == stdin_data.len() {
+            drop(stdin_w.take()); // 写完 → 关写端 → 子进程见 EOF
+            *stdin_done = true;
+        }
+    } else if n < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            // 写满（pipe 缓冲满）→ 下轮 drain 后再写。
+        } else if e.raw_os_error() == Some(libc::EPIPE) {
+            drop(stdin_w.take()); // 子进程已退出/关闭读端 → 停止写入（非错误）
+            *stdin_done = true;
+        } else {
+            return Err(e).context("write stdin in execute");
+        }
+    } else {
+        // n == 0：对端关闭读端。
+        drop(stdin_w.take());
+        *stdin_done = true;
+    }
+    Ok(())
+}
+
+/// 一轮 poll：每 tick ≈ 1×poll + 1×waitpid；stdin 未写完时追加 POLLOUT。
+fn poll_stdio(stdout_fd: i32, stderr_fd: i32, stdin_fd: Option<i32>) {
+    let mut pollfds = Vec::with_capacity(3);
+    pollfds.push(libc::pollfd {
+        fd: stdout_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    pollfds.push(libc::pollfd {
+        fd: stderr_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    if let Some(fd) = stdin_fd {
+        pollfds.push(libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        });
+    }
+    // SAFETY: poll(2) 纯 syscall；fds 均为有效 fd。
+    unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 10) };
+}
 
 /// `exit_code` 换算：正常退出直接取 `code()`；被信号杀死 → `128 + signal`。
 fn exit_code_from_status(es: ExitStatus) -> i32 {

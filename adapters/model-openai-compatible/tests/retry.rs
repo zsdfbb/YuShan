@@ -118,13 +118,23 @@ fn handle_connection(
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
 
+    let Some(request) = read_request(&mut stream)? else {
+        return Ok(());
+    };
+    requests.lock().unwrap().push(request);
+
+    write_reply(&mut stream, reply, stop)
+}
+
+/// 读完整请求（头部到 `\r\n\r\n`，再按 `Content-Length` 读体）；对端直接关闭时返回 `None`。
+fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
     // 读头部直到 \r\n\r\n，再按 Content-Length 读完请求体。
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end = loop {
         let n = stream.read(&mut tmp)?;
         if n == 0 {
-            return Ok(());
+            return Ok(None);
         }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = find(&buf, b"\r\n\r\n") {
@@ -148,11 +158,15 @@ fn handle_connection(
         }
         buf.extend_from_slice(&tmp[..n]);
     }
-    requests
-        .lock()
-        .unwrap()
-        .push(String::from_utf8_lossy(&buf).to_string());
+    Ok(Some(String::from_utf8_lossy(&buf).to_string()))
+}
 
+/// 按 `Reply` 形态写响应：先写头部行，再写体；保持沉默 / 截断两种形态按剧本收尾。
+fn write_reply(
+    stream: &mut TcpStream,
+    reply: &Reply,
+    stop: &Arc<AtomicBool>,
+) -> std::io::Result<()> {
     match reply {
         Reply::Http {
             status,

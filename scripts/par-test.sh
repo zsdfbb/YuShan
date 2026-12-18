@@ -21,17 +21,22 @@
 #   ./scripts/par-test.sh -- --ignored     # 追加参数原样传给每个测试二进制
 #   ./scripts/par-test.sh --no-build       # 跳过构建（二进制已是最新时）
 #   ./scripts/par-test.sh --no-default-features  # 关掉 `sandbox` feature 构建（排除 ys-seabox，保它的 cli）
+#   ./scripts/par-test.sh --no-lint        # 跳过函数长度 lint（只跑测试）
+#
+# 测试前先跑函数长度 lint（`scripts/lint-fn-length.py`）：超过 100 代码行
+# （排除空行与注释行）的函数一律失败，免得超大函数在测试全绿时照样长起来。
 #
 # 追加参数用 `--` 分隔，会原样传给**每个**测试二进制（如过滤名、`--nocapture`、
 # `--ignored`）。注意：过滤名只匹配到某个二进制里的用例时，其余二进制会报「0 个用例」，
 # 那是正常现象（libtest 以 0 退出）。
 #
-# 退出码：0 = 全部通过；1 = 有二进制失败或有构建错误。
+# 退出码：0 = 全部通过；1 = lint 未通过、有二进制失败或有构建错误。
 set -u
 
 JOBS=8
 DO_BUILD=1
 NO_DEFAULT=0
+DO_LINT=1
 PASSTHRU=""
 
 while [ $# -gt 0 ]; do
@@ -48,6 +53,10 @@ while [ $# -gt 0 ]; do
       NO_DEFAULT=1
       shift
       ;;
+    --no-lint)
+      DO_LINT=0
+      shift
+      ;;
     --)
       shift
       # 剩余全部原样透传
@@ -55,7 +64,7 @@ while [ $# -gt 0 ]; do
       break
       ;;
     -h|--help)
-      sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -67,6 +76,23 @@ while [ $# -gt 0 ]; do
 done
 
 cd "$(dirname "$0")/.." || exit 1
+
+# ── 0) 函数长度 lint ──
+#
+# 在构建之前跑：它只读源码、秒级完成，不必等 cargo；失败就立刻停，
+# 免得白花一分钟编译再把「超大函数」和测试结果混在一起看。
+if [ "$DO_LINT" -eq 1 ]; then
+  # 先跑扫描器自测：lint 自己坏了（漏报 / 误报）比没有它更危险。
+  if ! python3 scripts/lint-fn-length.py --self-test >/dev/null; then
+    echo "par-test: ✗ 函数长度 lint 自测失败（scripts/lint-fn-length.py 自身坏了）" >&2
+    exit 1
+  fi
+  if ! python3 scripts/lint-fn-length.py; then
+    echo "par-test: ✗ 函数长度 lint 未通过（超过 100 代码行的函数，见上）" >&2
+    echo "par-test:   拆函数后重跑；只跑测试可加 --no-lint" >&2
+    exit 1
+  fi
+fi
 
 WORK="${TMPDIR:-/tmp}"
 EXES="$WORK/yushan-par-test-exes.$$"

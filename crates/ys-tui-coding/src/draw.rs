@@ -1180,15 +1180,7 @@ pub(crate) fn push_non_assistant(
     palette: Palette,
 ) {
     match item {
-        TranscriptLine::User(s) => {
-            for (i, part) in s.split('\n').enumerate() {
-                let prefix = if i == 0 { "> " } else { "  " };
-                out.push(Line::from(vec![
-                    Span::styled(prefix, Style::default().fg(palette.user)),
-                    Span::styled(part.to_string(), Style::default().fg(palette.fg)),
-                ]));
-            }
-        }
+        TranscriptLine::User(s) => push_user_lines(out, s, palette),
         // Assistant 正常不会到此处；但本函数在绘制路径上 —— **不得 panic**（会把终端留在 raw mode），故命中时降级为 raw + `debug_assert!`。
         TranscriptLine::Assistant(s) => {
             debug_assert!(
@@ -1199,91 +1191,14 @@ pub(crate) fn push_non_assistant(
                 out.push(Line::from(part.to_string()));
             }
         }
-        TranscriptLine::Thinking(s) => {
-            if !thinking_visible {
-                return;
-            }
-            let style = Style::default()
-                .fg(palette.muted)
-                .add_modifier(Modifier::ITALIC);
-            // 缩进由 `LineClass` 决定（唯一真相源）—— 工具在行动块内**多缩进**一级。
-            let indent = " ".repeat(LineClass::of(item).indent(item));
-            for (i, part) in s.split('\n').enumerate() {
-                let prefix = if i == 0 {
-                    format!("{indent}⌁ ")
-                } else {
-                    format!("{indent}  ")
-                };
-                out.push(Line::from(vec![
-                    Span::styled(prefix, style),
-                    Span::styled(part.to_string(), style),
-                ]));
-            }
-        }
+        TranscriptLine::Thinking(s) => push_thinking_lines(out, item, s, thinking_visible, palette),
         TranscriptLine::Tool {
             name,
             summary,
             result,
             success,
             ..
-        } => {
-            let (mark, mark_style) = if *success {
-                ("✓", Style::default().fg(palette.ok))
-            } else {
-                ("✗", Style::default().fg(palette.fail))
-            };
-            // 行动块整体降色（`muted`），但 `✓` / `✗` 保留 `ok` / `fail` —— 那是语义信号，不属类别色。
-            let action_style = Style::default().fg(palette.muted);
-            let indent = " ".repeat(LineClass::of(item).indent(item));
-            // 失败时要另起一行给结果首行 ⇒ 正文只准占 1 行（合计仍 ≤ [`TOOL_MAX_ROWS`]）。
-            let show_result = !*success && result.is_some();
-            let max_rows = if show_result { 1 } else { TOOL_MAX_ROWS };
-            // 行首与续行对齐位按**实际显示宽度**算：`⏺` 的宽度随 unicode-width 版本变化，硬编码列数会错位。
-            let head_cols = display_width("⏺ ");
-            let budget = width
-                .saturating_sub(
-                    display_width(&indent) + head_cols + TOOL_MARK_GAP + display_width(mark),
-                )
-                .max(1);
-            // 工具名恒在首行，摘要跟随 —— 二者之间一个空格即可（末尾不留）。
-            let text = if summary.is_empty() {
-                name.clone()
-            } else {
-                format!("{name} {summary}")
-            };
-            // 工具行**自己折行**⇒ 断点必须在折行**之前**插入；其余变体交给 `Paragraph`，断点在出口处统一补。
-            let text = crate::breakpoints::with_cjk_breakpoints(&text);
-            let rows = wrap_limited(&text, budget, max_rows);
-            let last = rows.len().saturating_sub(1);
-            for (i, row) in rows.into_iter().enumerate() {
-                // 首行 `⏺ `，续行用等宽空白对齐 —— 缩进与续行对齐都不依赖制表符。
-                let prefix = if i == 0 {
-                    format!("{indent}⏺ ")
-                } else {
-                    format!("{indent}{}", " ".repeat(head_cols))
-                };
-                let mut spans = vec![
-                    Span::styled(prefix, action_style),
-                    Span::styled(row, action_style),
-                ];
-                // 标记落在**末行**行尾：两行时它也跟着走，不会停在半截内容后。
-                if i == last {
-                    spans.push(Span::raw(" ".repeat(TOOL_MARK_GAP)));
-                    spans.push(Span::styled(mark, mark_style));
-                }
-                out.push(Line::from(spans));
-            }
-            // 成功只给 ✓（结果默认不展开）；**失败**才显示结果首行 —— 「看不到任何结果」是真损失
-            if show_result && let Some(body) = result {
-                let first = body.lines().next().unwrap_or("");
-                let prefix = format!("{indent}  └ ");
-                let budget = width.saturating_sub(display_width(&prefix)).max(1);
-                out.push(Line::from(Span::styled(
-                    format!("{prefix}{}", truncate_to_width(first, budget)),
-                    Style::default().fg(palette.fail),
-                )));
-            }
-        }
+        } => push_tool_lines(out, item, name, summary, result, *success, width, palette),
         TranscriptLine::Summary {
             rounds,
             stop,
@@ -1295,15 +1210,7 @@ pub(crate) fn push_non_assistant(
                 stop_label(stop)
             )));
         }
-        TranscriptLine::Error(s) => {
-            for (i, part) in s.split('\n').enumerate() {
-                let prefix = if i == 0 { "Error: " } else { "  " };
-                out.push(Line::from(vec![
-                    Span::styled(prefix, Style::default().fg(palette.fail)),
-                    Span::styled(part.to_string(), Style::default().fg(palette.fg)),
-                ]));
-            }
-        }
+        TranscriptLine::Error(s) => push_error_lines(out, s, palette),
         TranscriptLine::System(s) => {
             for part in s.split('\n') {
                 out.push(Line::from(Span::styled(
@@ -1312,6 +1219,125 @@ pub(crate) fn push_non_assistant(
                 )));
             }
         }
+    }
+}
+
+/// `User` 变体：`> ` 行首 + `fg` 正文，续行对齐。
+fn push_user_lines(out: &mut Vec<Line<'static>>, s: &str, palette: Palette) {
+    for (i, part) in s.split('\n').enumerate() {
+        let prefix = if i == 0 { "> " } else { "  " };
+        out.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(palette.user)),
+            Span::styled(part.to_string(), Style::default().fg(palette.fg)),
+        ]));
+    }
+}
+
+/// `Thinking` 变体：`/thinking off` 时不占行；缩进由 [`LineClass`] 决定。
+fn push_thinking_lines(
+    out: &mut Vec<Line<'static>>,
+    item: &TranscriptLine,
+    s: &str,
+    thinking_visible: bool,
+    palette: Palette,
+) {
+    if !thinking_visible {
+        return;
+    }
+    let style = Style::default()
+        .fg(palette.muted)
+        .add_modifier(Modifier::ITALIC);
+    // 缩进由 `LineClass` 决定（唯一真相源）—— 工具在行动块内**多缩进**一级。
+    let indent = " ".repeat(LineClass::of(item).indent(item));
+    for (i, part) in s.split('\n').enumerate() {
+        let prefix = if i == 0 {
+            format!("{indent}⌁ ")
+        } else {
+            format!("{indent}  ")
+        };
+        out.push(Line::from(vec![
+            Span::styled(prefix, style),
+            Span::styled(part.to_string(), style),
+        ]));
+    }
+}
+
+/// `Tool` 变体：行动块行（含 `✓` / `✗` 末行标记）+ 失败时的结果首行。
+#[allow(clippy::too_many_arguments)]
+fn push_tool_lines(
+    out: &mut Vec<Line<'static>>,
+    item: &TranscriptLine,
+    name: &str,
+    summary: &str,
+    result: &Option<String>,
+    success: bool,
+    width: usize,
+    palette: Palette,
+) {
+    let (mark, mark_style) = if success {
+        ("✓", Style::default().fg(palette.ok))
+    } else {
+        ("✗", Style::default().fg(palette.fail))
+    };
+    // 行动块整体降色（`muted`），但 `✓` / `✗` 保留 `ok` / `fail` —— 那是语义信号，不属类别色。
+    let action_style = Style::default().fg(palette.muted);
+    let indent = " ".repeat(LineClass::of(item).indent(item));
+    // 失败时要另起一行给结果首行 ⇒ 正文只准占 1 行（合计仍 ≤ [`TOOL_MAX_ROWS`]）。
+    let show_result = !success && result.is_some();
+    let max_rows = if show_result { 1 } else { TOOL_MAX_ROWS };
+    // 行首与续行对齐位按**实际显示宽度**算：`⏺` 的宽度随 unicode-width 版本变化，硬编码列数会错位。
+    let head_cols = display_width("⏺ ");
+    let budget = width
+        .saturating_sub(display_width(&indent) + head_cols + TOOL_MARK_GAP + display_width(mark))
+        .max(1);
+    // 工具名恒在首行，摘要跟随 —— 二者之间一个空格即可（末尾不留）。
+    let text = if summary.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} {summary}")
+    };
+    // 工具行**自己折行**⇒ 断点必须在折行**之前**插入；其余变体交给 `Paragraph`，断点在出口处统一补。
+    let text = crate::breakpoints::with_cjk_breakpoints(&text);
+    let rows = wrap_limited(&text, budget, max_rows);
+    let last = rows.len().saturating_sub(1);
+    for (i, row) in rows.into_iter().enumerate() {
+        // 首行 `⏺ `，续行用等宽空白对齐 —— 缩进与续行对齐都不依赖制表符。
+        let prefix = if i == 0 {
+            format!("{indent}⏺ ")
+        } else {
+            format!("{indent}{}", " ".repeat(head_cols))
+        };
+        let mut spans = vec![
+            Span::styled(prefix, action_style),
+            Span::styled(row, action_style),
+        ];
+        // 标记落在**末行**行尾：两行时它也跟着走，不会停在半截内容后。
+        if i == last {
+            spans.push(Span::raw(" ".repeat(TOOL_MARK_GAP)));
+            spans.push(Span::styled(mark, mark_style));
+        }
+        out.push(Line::from(spans));
+    }
+    // 成功只给 ✓（结果默认不展开）；**失败**才显示结果首行 —— 「看不到任何结果」是真损失
+    if show_result && let Some(body) = result {
+        let first = body.lines().next().unwrap_or("");
+        let prefix = format!("{indent}  └ ");
+        let budget = width.saturating_sub(display_width(&prefix)).max(1);
+        out.push(Line::from(Span::styled(
+            format!("{prefix}{}", truncate_to_width(first, budget)),
+            Style::default().fg(palette.fail),
+        )));
+    }
+}
+
+/// `Error` 变体：`Error: ` 行首 + `fg` 正文，续行对齐。
+fn push_error_lines(out: &mut Vec<Line<'static>>, s: &str, palette: Palette) {
+    for (i, part) in s.split('\n').enumerate() {
+        let prefix = if i == 0 { "Error: " } else { "  " };
+        out.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(palette.fail)),
+            Span::styled(part.to_string(), Style::default().fg(palette.fg)),
+        ]));
     }
 }
 

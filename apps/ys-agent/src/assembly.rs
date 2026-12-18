@@ -18,6 +18,45 @@ use crate::subagent::{
 };
 use crate::{fixed_prompt_tokens, toolset};
 
+/// `run_start` 的工具元数据：名字 + spec 的 JSON 字节数（不记内容）。
+fn tool_spec_bytes(specs: &[ys_tool::ToolSpec]) -> Vec<(String, usize)> {
+    specs
+        .iter()
+        .map(|spec| {
+            (
+                spec.name.clone(),
+                serde_json::to_string(spec)
+                    .map(|json| json.len())
+                    .unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+/// `general` 且无自定义角色 ⇒ `None`（逐字节同今天）；有自定义角色 ⇒ 只渲染 `<available_agents>`。
+fn role_tail<'a>(
+    role: Option<&'a crate::roles::RoleDef>,
+    tool_names: &'a [String],
+    roster: Option<&'a [(String, String)]>,
+) -> Option<prompt::RoleTail<'a>> {
+    match role {
+        Some(def) => Some(prompt::RoleTail {
+            name: &def.name,
+            source: &def.path,
+            tools: tool_names,
+            body: &def.prompt,
+            agents: roster,
+        }),
+        None => roster.map(|agents| prompt::RoleTail {
+            name: "",
+            source: Path::new(""),
+            tools: &[],
+            body: "",
+            agents: Some(agents),
+        }),
+    }
+}
+
 /// 装配工厂：持有工作区**无关**的不变量，按给定工作区产出 agent + 子派发配置。
 pub struct AgentFactory {
     /// web 配置（工具表与子表共用；`Clone` 值，连接池共享）。
@@ -164,81 +203,18 @@ impl AgentFactory {
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
         let child_prompt = prompt::build_system_prompt(workspace, &child_specs, &self.catalogue);
 
-        // 探索表 = 子表去掉写工具（**排除集之外全进** ⇒ 新增工具默认进 explore，`ocr` 是有意保留的只读例外）。
-        let explore_specs: Vec<_> = child_specs
-            .iter()
-            .filter(|spec| !matches!(spec.name.as_str(), "write" | "edit"))
-            .cloned()
-            .collect();
-        let explore_prompt =
-            prompt::build_explore_prompt(workspace, &explore_specs, &self.catalogue);
-
-        // 子预算同源，但 `fixed_prompt_tokens` 必须填**探索子表**的值（取更紧的只读表作基线）。
-        let mut child_limits = self.limits.clone();
-        child_limits.fixed_prompt_tokens = fixed_prompt_tokens(&explore_prompt, &explore_specs);
-        let subagent = SubagentSetup::shared(
-            child_prompt,
-            child_limits,
-            self.child_budget,
-            workspace.to_path_buf(),
-            self.web.clone(),
-            self.subagents_dir.clone(),
-            self.subagent_results.clone(),
-            self.subagent_live.clone(),
-        )
-        .with_explore_prompt(explore_prompt)
-        .with_roles(self.roles.clone(), self.catalogue.clone())
-        .with_handles(self.subagent_handles.clone())
-        // 与后台工具 / `remember` 共用同一份会话槽：`/new` / `/resume` 写槽即同时刷新子 agent 结果的会话归属。
-        .with_session(self.session.clone())
-        .with_exec(exec.clone());
+        let subagent =
+            self.build_subagent_setup(workspace, &child_specs, child_prompt, exec.clone());
 
         // 父表 = 子表 + 追加段末位（追加段恒在，过滤只作用于基础 11 元）。
         let tools = self.append_parent_tools(workspace, base_tools, &exec);
         let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
         // `run_start` 的工具元数据：名字 + spec 的 JSON 字节数（不记内容）。
-        let tool_specs: Vec<(String, usize)> = specs
-            .iter()
-            .map(|spec| {
-                (
-                    spec.name.clone(),
-                    serde_json::to_string(spec)
-                        .map(|json| json.len())
-                        .unwrap_or(0),
-                )
-            })
-            .collect();
+        let tool_specs = tool_spec_bytes(&specs);
 
-        // `<available_agents>` 列全部自定义角色（按名升序；`def` 自己也在列）；空角色集 ⇒ `None`（不渲染）。
-        let roster: Option<Vec<(String, String)>> = if self.roles.is_empty() {
-            None
-        } else {
-            let mut roster: Vec<(String, String)> = self
-                .roles
-                .iter()
-                .map(|def| (def.name.clone(), def.description.clone()))
-                .collect();
-            roster.sort();
-            Some(roster)
-        };
-        // `general` 且无自定义角色 ⇒ `tail = None`（逐字节同今天）；有自定义角色 ⇒ 只渲染 `<available_agents>`。
+        let roster = self.role_roster();
         let role_tool_names: Vec<String> = child_specs.iter().map(|s| s.name.clone()).collect();
-        let tail = match role {
-            Some(def) => Some(prompt::RoleTail {
-                name: &def.name,
-                source: &def.path,
-                tools: &role_tool_names,
-                body: &def.prompt,
-                agents: roster.as_deref(),
-            }),
-            None => roster.as_ref().map(|agents| prompt::RoleTail {
-                name: "",
-                source: Path::new(""),
-                tools: &[],
-                body: "",
-                agents: Some(agents.as_slice()),
-            }),
-        };
+        let tail = role_tail(role, &role_tool_names, roster.as_deref());
         let system_prompt = prompt::build_system_prompt_with_tail(
             workspace,
             &specs,
@@ -269,6 +245,58 @@ impl AgentFactory {
             #[cfg(test)]
             child_specs,
         })
+    }
+
+    /// 子 agent 装配：探索提示 + 子预算（`fixed_prompt_tokens` 取**探索子表**的值）。
+    fn build_subagent_setup(
+        &self,
+        workspace: &Path,
+        child_specs: &[ys_tool::ToolSpec],
+        child_prompt: String,
+        exec: ys_tools_basic::Exec,
+    ) -> SubagentSetup {
+        // 探索表 = 子表去掉写工具（**排除集之外全进** ⇒ 新增工具默认进 explore，`ocr` 是有意保留的只读例外）。
+        let explore_specs: Vec<_> = child_specs
+            .iter()
+            .filter(|spec| !matches!(spec.name.as_str(), "write" | "edit"))
+            .cloned()
+            .collect();
+        let explore_prompt =
+            prompt::build_explore_prompt(workspace, &explore_specs, &self.catalogue);
+
+        // 子预算同源，但 `fixed_prompt_tokens` 必须填**探索子表**的值（取更紧的只读表作基线）。
+        let mut child_limits = self.limits.clone();
+        child_limits.fixed_prompt_tokens = fixed_prompt_tokens(&explore_prompt, &explore_specs);
+        SubagentSetup::shared(
+            child_prompt,
+            child_limits,
+            self.child_budget,
+            workspace.to_path_buf(),
+            self.web.clone(),
+            self.subagents_dir.clone(),
+            self.subagent_results.clone(),
+            self.subagent_live.clone(),
+        )
+        .with_explore_prompt(explore_prompt)
+        .with_roles(self.roles.clone(), self.catalogue.clone())
+        .with_handles(self.subagent_handles.clone())
+        // 与后台工具 / `remember` 共用同一份会话槽：`/new` / `/resume` 写槽即同时刷新子 agent 结果的会话归属。
+        .with_session(self.session.clone())
+        .with_exec(exec)
+    }
+
+    /// `<available_agents>` 的角色清单（按名升序；空角色集 ⇒ `None`）。
+    fn role_roster(&self) -> Option<Vec<(String, String)>> {
+        if self.roles.is_empty() {
+            return None;
+        }
+        let mut roster: Vec<(String, String)> = self
+            .roles
+            .iter()
+            .map(|def| (def.name.clone(), def.description.clone()))
+            .collect();
+        roster.sort();
+        Some(roster)
     }
 
     /// 在子表后追加父表专属工具（顺序是契约：只会往后长）。

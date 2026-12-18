@@ -146,22 +146,7 @@ impl TranscriptLayout {
         if intro.is_empty() {
             self.entries[INTRO_SLOT] = None;
         } else {
-            let intro_sig = intro_signature(intro);
-            let intro_fresh = self.entries[INTRO_SLOT]
-                .as_ref()
-                .is_some_and(|memo| memo.sig == intro_sig);
-            if !intro_fresh {
-                let previous = self.entries[INTRO_SLOT].take();
-                let (memo, recomputed) = remember(
-                    previous,
-                    intro_sig,
-                    intro.to_vec(),
-                    width,
-                    &mut self.rev_alloc,
-                );
-                recomputed_entries += usize::from(recomputed);
-                self.entries[INTRO_SLOT] = Some(memo);
-            }
+            recomputed_entries += usize::from(self.remember_intro(intro, width));
         }
 
         for (idx, item) in transcript.iter().enumerate() {
@@ -189,6 +174,44 @@ impl TranscriptLayout {
         }
 
         // 全局行号：逐块累计（前置留白 + 自身内容）。第 0 块是引言、无留白。
+        let (starts, gaps, total) = self.accumulate_rows(transcript, thinking_visible);
+        self.starts = starts;
+        self.gaps = gaps;
+        self.total_rows = total;
+        SyncResult {
+            total_rows: total,
+            width_changed,
+            recomputed_entries,
+        }
+    }
+
+    /// 引言块的重算（返回是否真的重算了）—— 引言无缓存无滞后，只比签名。
+    fn remember_intro(&mut self, intro: &[Line<'static>], width: u16) -> bool {
+        let intro_sig = intro_signature(intro);
+        let intro_fresh = self.entries[INTRO_SLOT]
+            .as_ref()
+            .is_some_and(|memo| memo.sig == intro_sig);
+        if intro_fresh {
+            return false;
+        }
+        let previous = self.entries[INTRO_SLOT].take();
+        let (memo, recomputed) = remember(
+            previous,
+            intro_sig,
+            intro.to_vec(),
+            width,
+            &mut self.rev_alloc,
+        );
+        self.entries[INTRO_SLOT] = Some(memo);
+        recomputed
+    }
+
+    /// 逐块累计全局行号，产出 `(每块起始行, 每块前置留白, 总行数)`。
+    fn accumulate_rows(
+        &self,
+        transcript: &[TranscriptLine],
+        thinking_visible: bool,
+    ) -> (Vec<usize>, Vec<usize>, usize) {
         let mut starts = Vec::with_capacity(self.entries.len() + 1);
         let mut gaps = Vec::with_capacity(self.entries.len());
         let mut acc = 0usize;
@@ -217,16 +240,7 @@ impl TranscriptLayout {
             has_visible = true;
         }
         starts.push(acc);
-        self.starts = starts;
-        self.gaps = gaps;
-
-        let total = acc;
-        self.total_rows = total;
-        SyncResult {
-            total_rows: total,
-            width_changed,
-            recomputed_entries,
-        }
+        (starts, gaps, acc)
     }
 
     /// 取视窗：从 `top_row` 起、覆盖 `height` 个视觉行；`skip_rows` 是**窗口首行内部**要跳过的视觉行数（交给 `Paragraph::scroll` 的纵向分量）。

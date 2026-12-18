@@ -854,84 +854,25 @@ fn bench_report() {
         println!("=== {name} ===");
         // 质量判据：没有则该提示的质量位记「未设判据」。
         let spec = quality_spec(name);
-        let mut readings = Vec::new();
-        for i in 0..repeats {
-            let run_dir = root.join(format!("{}-{}", sanitize(name), i));
-            std::fs::create_dir_all(&run_dir).expect("建运行目录");
-            match run_once(&bin, &workspace, &run_dir, task, timeout) {
-                Some(mut r) => {
-                    // 质量位：机械核对（证据齐不齐、引用指不指得到真位置）。
-                    r.quality = quality_of(&answer_text(&run_dir), &workspace, spec);
-                    append_json_record(&summary_path, bench_record(name, i + 1, protocol, &r));
-                    let (t, g, s) = r.split();
-                    println!(
-                        "  run {}  协议 {}  质量 {}  墙钟 {}s  轮 {:<3} ttft {}%  gen {}%  tools {}%   \
-                         ({}/{}/{} ms)  attempts {}  retries {}  retry_wait {}ms  cache {}",
-                        i + 1,
-                        protocol.label(),
-                        r.quality.label(),
-                        secs(r.wall_ms),
-                        r.rounds,
-                        t,
-                        g,
-                        s,
-                        r.ttft_ms,
-                        r.gen_ms,
-                        r.tools_ms,
-                        r.attempts,
-                        r.retried_attempts,
-                        r.retry_wait_ms,
-                        cache_pct(r.cache_hit, r.cache_miss),
-                    );
-                    readings.push(r);
-                }
-                None => println!("  run {}  无读数（见上方错误）", i + 1),
-            }
-        }
+        let readings = run_prompt(
+            name,
+            task,
+            spec,
+            &RunCtx {
+                bin: &bin,
+                workspace: &workspace,
+                root: &root,
+                summary_path: &summary_path,
+                protocol,
+                repeats,
+                timeout,
+            },
+        );
         if readings.is_empty() {
             println!("  （本条无任何读数）\n");
             continue;
         }
-        let walls: Vec<u128> = readings.iter().map(|r| r.wall_ms).collect();
-        let rounds: Vec<u128> = readings.iter().map(|r| r.rounds as u128).collect();
-        let ttfts: Vec<u128> = readings.iter().map(|r| r.ttft_ms).collect();
-        let gens: Vec<u128> = readings.iter().map(|r| r.gen_ms).collect();
-        let tools: Vec<u128> = readings.iter().map(|r| r.tools_ms).collect();
-        let attempts: Vec<u128> = readings.iter().map(|r| r.attempts).collect();
-        let retries: Vec<u128> = readings.iter().map(|r| r.retried_attempts).collect();
-        let retry_waits: Vec<u128> = readings.iter().map(|r| r.retry_wait_ms).collect();
-        println!(
-            "  **中位**  墙钟 {}s  轮 {}  ({}/{}/{} ms)  attempts {}  retries {}  \
-             retry_wait {}ms\n",
-            secs(median(&walls)),
-            median(&rounds),
-            median(&ttfts),
-            median(&gens),
-            median(&tools),
-            median(&attempts),
-            median(&retries),
-            median(&retry_waits),
-        );
-        // 质量位取各次运行里的**最差**值（`Fail` 最重）。
-        let quality = readings
-            .iter()
-            .map(|r| r.quality)
-            .max()
-            .unwrap_or(Quality::Unjudged);
-        summary.push((
-            (*name).to_string(),
-            median(&walls),
-            median(&rounds),
-            median(&ttfts),
-            median(&gens),
-            median(&tools),
-            median(&attempts),
-            median(&retries),
-            median(&retry_waits),
-            readings.iter().map(|r| r.cache_hit).sum(),
-            readings.iter().map(|r| r.cache_miss).sum(),
-            quality,
-        ));
+        summary.push(print_median_row(name, &readings));
     }
 
     println!("=== 汇总（中位）===");
@@ -958,6 +899,113 @@ fn bench_report() {
         );
         println!("  想删掉：设 YUSHAN_BENCH_CLEAN=1 重跑，或直接 rm -rf\n");
     }
+}
+
+/// `bench_report` 里每条提示的运行现场（跨多条提示不变）。
+struct RunCtx<'a> {
+    bin: &'a Path,
+    workspace: &'a Path,
+    root: &'a Path,
+    summary_path: &'a Path,
+    protocol: Protocol,
+    repeats: usize,
+    timeout: Duration,
+}
+
+/// 跑一条提示的 `repeats` 次：逐次打印 + 追写汇总 JSON，返回有读数的那些次。
+fn run_prompt(
+    name: &str,
+    task: &str,
+    spec: Option<&QualitySpec>,
+    ctx: &RunCtx<'_>,
+) -> Vec<Reading> {
+    let mut readings = Vec::new();
+    for i in 0..ctx.repeats {
+        let run_dir = ctx.root.join(format!("{}-{}", sanitize(name), i));
+        std::fs::create_dir_all(&run_dir).expect("建运行目录");
+        match run_once(ctx.bin, ctx.workspace, &run_dir, task, ctx.timeout) {
+            Some(mut r) => {
+                // 质量位：机械核对（证据齐不齐、引用指不指得到真位置）。
+                r.quality = quality_of(&answer_text(&run_dir), ctx.workspace, spec);
+                append_json_record(
+                    ctx.summary_path,
+                    bench_record(name, i + 1, ctx.protocol, &r),
+                );
+                print_run_line(i + 1, ctx.protocol, &r);
+                readings.push(r);
+            }
+            None => println!("  run {}  无读数（见上方错误）", i + 1),
+        }
+    }
+    readings
+}
+
+/// 单次运行的读数行（字段顺序即人读表头）。
+fn print_run_line(index: usize, protocol: Protocol, r: &Reading) {
+    let (t, g, s) = r.split();
+    println!(
+        "  run {}  协议 {}  质量 {}  墙钟 {}s  轮 {:<3} ttft {}%  gen {}%  tools {}%   \
+         ({}/{}/{} ms)  attempts {}  retries {}  retry_wait {}ms  cache {}",
+        index,
+        protocol.label(),
+        r.quality.label(),
+        secs(r.wall_ms),
+        r.rounds,
+        t,
+        g,
+        s,
+        r.ttft_ms,
+        r.gen_ms,
+        r.tools_ms,
+        r.attempts,
+        r.retried_attempts,
+        r.retry_wait_ms,
+        cache_pct(r.cache_hit, r.cache_miss),
+    );
+}
+
+/// 打印本条的中位行，并返回汇总表的一行。
+fn print_median_row(name: &str, readings: &[Reading]) -> Summary {
+    let walls: Vec<u128> = readings.iter().map(|r| r.wall_ms).collect();
+    let rounds: Vec<u128> = readings.iter().map(|r| r.rounds as u128).collect();
+    let ttfts: Vec<u128> = readings.iter().map(|r| r.ttft_ms).collect();
+    let gens: Vec<u128> = readings.iter().map(|r| r.gen_ms).collect();
+    let tools: Vec<u128> = readings.iter().map(|r| r.tools_ms).collect();
+    let attempts: Vec<u128> = readings.iter().map(|r| r.attempts).collect();
+    let retries: Vec<u128> = readings.iter().map(|r| r.retried_attempts).collect();
+    let retry_waits: Vec<u128> = readings.iter().map(|r| r.retry_wait_ms).collect();
+    println!(
+        "  **中位**  墙钟 {}s  轮 {}  ({}/{}/{} ms)  attempts {}  retries {}  \
+         retry_wait {}ms\n",
+        secs(median(&walls)),
+        median(&rounds),
+        median(&ttfts),
+        median(&gens),
+        median(&tools),
+        median(&attempts),
+        median(&retries),
+        median(&retry_waits),
+    );
+    // 质量位取各次运行里的**最差**值（`Fail` 最重）。
+    let quality = readings
+        .iter()
+        .map(|r| r.quality)
+        .max()
+        .unwrap_or(Quality::Unjudged);
+    (
+        name.to_string(),
+        median(&walls),
+        median(&rounds),
+        median(&ttfts),
+        median(&gens),
+        median(&tools),
+        median(&attempts),
+        median(&retries),
+        median(&retry_waits),
+        readings.iter().map(|r| r.cache_hit).sum(),
+        readings.iter().map(|r| r.cache_miss).sum(),
+        quality,
+    )
 }
 
 /// `parse_log_text` 必须在本运行的终局行处截断（模型自起的子进程共享 `YUSHAN_LOG_DIR`，不截断则轮数虚高）。

@@ -102,6 +102,20 @@ pub(crate) fn prompt_for(name: &str) -> Option<&'static ToolPrompt> {
 }
 
 fn build() -> Vec<ToolPrompt> {
+    let mut prompts = Vec::new();
+    prompts.extend(read_prompts());
+    prompts.extend(write_edit_prompts());
+    prompts.extend(search_prompts());
+    prompts.extend(media_and_web_prompts());
+    prompts.extend(background_prompts());
+    prompts.extend(subagent_async_prompts());
+    prompts.extend(subagent_steer_prompts());
+    prompts.extend(memory_prompts());
+    prompts
+}
+
+/// `read` 的声明（四条 guideline，末条 narrate 仅主 agent）。
+fn read_prompts() -> Vec<ToolPrompt> {
     vec![
         ToolPrompt::new("read", "Read file contents").with_guidelines(vec![
             block(
@@ -156,42 +170,57 @@ fn build() -> Vec<ToolPrompt> {
                 ],
             ),
         ]),
+    ]
+}
+
+/// `write` 与 `edit` 的声明（结构化写入三条 + 禁脚本一条）。
+fn write_edit_prompts() -> Vec<ToolPrompt> {
+    vec![
         ToolPrompt::new("write", "Create or overwrite files").with_guidelines(vec![this_tool(
             slot::WRITE_ONLY_NEW,
             &["Use write only for new files or complete rewrites"],
         )]),
-        ToolPrompt::new("edit", "Make precise file edits with exact text replacement")
-            .with_guidelines(vec![
-                this_tool(
-                    slot::EDIT_PRECISE,
-                    &["Use edit for precise changes (edits[].oldText must match exactly)"],
-                ),
-                this_tool(
-                    slot::EDIT_MULTI_LOCATION,
-                    &[
-                        "When changing multiple separate locations in one file, use one edit call \
+        ToolPrompt::new(
+            "edit",
+            "Make precise file edits with exact text replacement",
+        )
+        .with_guidelines(vec![
+            this_tool(
+                slot::EDIT_PRECISE,
+                &["Use edit for precise changes (edits[].oldText must match exactly)"],
+            ),
+            this_tool(
+                slot::EDIT_MULTI_LOCATION,
+                &[
+                    "When changing multiple separate locations in one file, use one edit call \
                          with multiple entries",
-                    ],
-                ),
-                this_tool(
-                    slot::EDIT_SMALL_OLDTEXT,
-                    &[
-                        "Keep edits[].oldText as small as possible while still being unique in the \
+                ],
+            ),
+            this_tool(
+                slot::EDIT_SMALL_OLDTEXT,
+                &[
+                    "Keep edits[].oldText as small as possible while still being unique in the \
                          file",
-                    ],
-                ),
-                block(
-                    slot::WRITE_NOT_SCRIPTS,
-                    Gate::AnyOf(&["edit", "write"]),
-                    Scope::Always,
-                    &[
-                        "Write with edit and write, never with scripts: one edit call per file \
+                ],
+            ),
+            block(
+                slot::WRITE_NOT_SCRIPTS,
+                Gate::AnyOf(&["edit", "write"]),
+                Scope::Always,
+                &[
+                    "Write with edit and write, never with scripts: one edit call per file \
                          (multiple entries for multiple locations in that same file), one write \
                          call per new file. Splitting writes across several calls is fine — a \
                          scripted mutation skips the exact-match check.",
-                    ],
-                ),
-            ]),
+                ],
+            ),
+        ]),
+    ]
+}
+
+/// `bash` / `grep` / `find` / `ls` 的声明（`grep` 带 16 KiB 上限一条）。
+fn search_prompts() -> Vec<ToolPrompt> {
+    vec![
         ToolPrompt::new("bash", "Execute bash commands"),
         ToolPrompt::new(
             "grep",
@@ -207,6 +236,12 @@ fn build() -> Vec<ToolPrompt> {
         )]),
         ToolPrompt::new("find", "Search for files by glob pattern"),
         ToolPrompt::new("ls", "List directory contents"),
+    ]
+}
+
+/// 图像与联网四条声明。
+fn media_and_web_prompts() -> Vec<ToolPrompt> {
+    vec![
         ToolPrompt::new(
             "ocr",
             "Extract the text in an image together with its pixel positions; set word_boxes for \
@@ -241,7 +276,12 @@ fn build() -> Vec<ToolPrompt> {
                  the auth header built?\"): it costs one extra model call and is slower",
             ],
         )]),
-        // 父表追加段：`bash_bg`（后台命令）。三条文案都只引用它，故单工具门控。
+    ]
+}
+
+/// 父表追加段：`bash_bg`（后台命令）。三条文案都只引用它，故单工具门控。
+fn background_prompts() -> Vec<ToolPrompt> {
+    vec![
         ToolPrompt::new(
             "bash_bg",
             "Start a shell command in the background and get a handle back immediately; the \
@@ -265,6 +305,12 @@ fn build() -> Vec<ToolPrompt> {
                 ],
             ),
         ]),
+    ]
+}
+
+/// `subagent_async` 的声明（九条 guideline，首条并发槽位数是运行期插值）。
+fn subagent_async_prompts() -> Vec<ToolPrompt> {
+    vec![
         ToolPrompt::new(
             "subagent_async",
             "Start a sub-agent in the background and get a handle immediately; its result arrives \
@@ -349,6 +395,12 @@ fn build() -> Vec<ToolPrompt> {
                 ],
             ),
         ]),
+    ]
+}
+
+/// `subagent_list` / `subagent_send` 的声明（派发前查看 + 运行中插话）。
+fn subagent_steer_prompts() -> Vec<ToolPrompt> {
+    vec![
         ToolPrompt::new("subagent_list", SUBAGENT_LIST_DESCRIPTION).with_guidelines(vec![
             this_tool(
                 slot::SUBAGENT_LIST,
@@ -373,6 +425,12 @@ fn build() -> Vec<ToolPrompt> {
                 ],
             ),
         ]),
+    ]
+}
+
+/// 父表追加段末尾两条：`todo` 与 `remember`。
+fn memory_prompts() -> Vec<ToolPrompt> {
+    vec![
         // 父表追加段倒数第二位：`todo`；子表不含它 ⇒ `Gate::ThisTool` 在子提示里自然不命中。
         ToolPrompt::new(
             "todo",

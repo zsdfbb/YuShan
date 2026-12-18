@@ -155,6 +155,72 @@ pub unsafe fn enter_child(
 ) {
     // ── 第 1 步：创建常规 namespace（不含 PID）────────────────────
     let mut user_ns_active = user_ns_active;
+    unshare_namespaces(ns_ops, ns_ops_len, &mut user_ns_active);
+
+    // ── 第 2 步：mount namespace 初始化 ─────────────────────
+    setup_mount_namespace(mount_ops, mount_ops_len, do_private);
+
+    // ── 第 2 步：PID namespace（double-fork + reaper）─────────────
+    if need_pid_reaper {
+        setup_pid_namespace();
+    }
+
+    // ── 第 4 步：setpgid + dup2 stdio（child_io 指定时才做）────
+    setup_stdio(child_io);
+
+    // ── 第 5 步：fchdir ────────────────────────────────────────
+    enter_cwd(cwd_fd);
+
+    // ── 第 6 步：prctl(PR_SET_NO_NEW_PRIVS) ────────────────────
+    if libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+        libc::_exit(1);
+    }
+
+    // ── 第 7 步：uid/gid map ──────────────────────────────────
+    write_uid_gid_maps(user_ns_active, uid_map, uid_map_len, gid_map, gid_map_len);
+
+    // ── 第 8 步：loopback 配置（netns 中 lo UP + 127.0.0.1/8）───
+    if configure_lo {
+        super::net::configure_loopback();
+    }
+
+    // ── 第 9 步：sethostname ──────────────────────────────────
+    if hostname_len > 0 {
+        set_child_hostname(hostname, hostname_len);
+    }
+
+    // ── 第 10 步：landlock_restrict_self ──────────────────────
+    restrict_landlock(ruleset_fd);
+
+    // ── 第 11 步：capability 收窄（capset / bounding / ambient）──
+    if caps_flags != 0 {
+        // SAFETY: 调用方保证 caps_requested / caps_flags 是 resolve_caps 的
+        // 合法输出；apply_caps 零堆、async-signal-safe，失败以 _exit(1) 收场。
+        super::caps::apply_caps(caps_requested, caps_flags);
+    }
+
+    // ── 第 12、13 步：seccomp USER_NOTIF filter + send_hello ──
+    install_seccomp_and_report(
+        bpf_filter_ptr,
+        bpf_filter_len,
+        child_sock_fd,
+        parent_sock_fd,
+        child_io,
+    );
+
+    // ── 第 14 步：外部 plain BPF filter ─────────────────────
+    install_ext_filters(ext_filters, ext_filters_len);
+
+    // ── 第 15 步：execve ─────────────────────────────────────
+    // SAFETY: exec_path、argv、envp 由调用方保证有效且格式正确。
+    // man:execve(2)
+    libc::execve(exec_path, argv, envp);
+    // execve 仅失败时返回
+    libc::_exit(127);
+}
+
+/// 逐个 `unshare(2)` 常规 namespace；`CLONE_NEWUSER` 成功则置 `user_ns_active`。
+unsafe fn unshare_namespaces(ns_ops: *const NsOp, ns_ops_len: usize, user_ns_active: &mut bool) {
     if ns_ops_len > 0 {
         // SAFETY: 调用方保证 ns_ops 有效且长度为 ns_ops_len。
         let ops = std::slice::from_raw_parts(ns_ops, ns_ops_len);
@@ -167,12 +233,18 @@ pub unsafe fn enter_child(
                 libc::_exit(1);
             }
             if (op.flag & libc::CLONE_NEWUSER) != 0 {
-                user_ns_active = true;
+                *user_ns_active = true;
             }
         }
     }
+}
 
-    // ── 第 2 步：mount namespace 初始化 ─────────────────────
+/// mount namespace 私有化 + 执行 fork 前预计算的 mount 操作。
+unsafe fn setup_mount_namespace(
+    mount_ops: *const RawMountOp,
+    mount_ops_len: usize,
+    do_private: bool,
+) {
     if do_private {
         super::mount::make_private();
     }
@@ -182,44 +254,46 @@ pub unsafe fn enter_child(
             libc::_exit(1);
         }
     }
+}
 
-    // ── 第 2 步：PID namespace（double-fork + reaper）─────────────
-    if need_pid_reaper {
-        let ret = libc::syscall(libc::SYS_unshare, libc::CLONE_NEWPID as libc::c_long);
-        if ret != 0 {
-            libc::_exit(1);
-        }
-        // 第一次 fork：当前进程 wait → _exit，子进程（PID 1）继续
-        let pid2 = libc::fork();
-        if pid2 < 0 {
-            libc::_exit(1);
-        }
-        if pid2 > 0 {
-            let mut status: i32 = 0;
-            libc::waitpid(pid2, &mut status, 0);
-            let exit_code = if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status)
-            } else if libc::WIFSIGNALED(status) {
-                128 + libc::WTERMSIG(status)
-            } else {
-                1
-            };
-            libc::_exit(exit_code);
-        }
-        // ── PID 1（init）：第二次 fork ──
-        let pid3 = libc::fork();
-        if pid3 < 0 {
-            libc::_exit(1);
-        }
-        if pid3 > 0 {
-            // PID 1（reaper）：等所有子进程退出后转发退出码
-            let exit_code = do_reaper(pid3);
-            libc::_exit(exit_code);
-        }
-        // ── PID 2（业务进程）：继续后续 setup ──
+/// PID namespace：`unshare(CLONE_NEWPID)` + double-fork，业务进程留在 PID 2。
+unsafe fn setup_pid_namespace() {
+    let ret = libc::syscall(libc::SYS_unshare, libc::CLONE_NEWPID as libc::c_long);
+    if ret != 0 {
+        libc::_exit(1);
     }
+    // 第一次 fork：当前进程 wait → _exit，子进程（PID 1）继续
+    let pid2 = libc::fork();
+    if pid2 < 0 {
+        libc::_exit(1);
+    }
+    if pid2 > 0 {
+        let mut status: i32 = 0;
+        libc::waitpid(pid2, &mut status, 0);
+        let exit_code = if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else if libc::WIFSIGNALED(status) {
+            128 + libc::WTERMSIG(status)
+        } else {
+            1
+        };
+        libc::_exit(exit_code);
+    }
+    // ── PID 1（init）：第二次 fork ──
+    let pid3 = libc::fork();
+    if pid3 < 0 {
+        libc::_exit(1);
+    }
+    if pid3 > 0 {
+        // PID 1（reaper）：等所有子进程退出后转发退出码
+        let exit_code = do_reaper(pid3);
+        libc::_exit(exit_code);
+    }
+    // ── PID 2（业务进程）：继续后续 setup ──
+}
 
-    // ── 第 4 步：setpgid + dup2 stdio（child_io 指定时才做）────
+/// setpgid + dup2 stdio（放在 seccomp 之前，避免用户清单误伤）。
+unsafe fn setup_stdio(child_io: ChildIo) {
     // 放在 seccomp 之前：避免用户 `--seccomp-deny-nr` 清单误伤 setpgid/dup2。
     // 全部为纯 syscall，栈上 i32，零堆。
     if child_io.setpgid != 0 {
@@ -238,21 +312,26 @@ pub unsafe fn enter_child(
     if child_io.stderr_fd >= 0 && libc::dup2(child_io.stderr_fd, 2) < 0 {
         libc::_exit(1);
     }
+}
 
-    // ── 第 5 步：fchdir ────────────────────────────────────────
+/// 用 fork 前父进程打开的 O_PATH 目录 fd 切换工作目录，随后关闭它。
+unsafe fn enter_cwd(cwd_fd: i32) {
     // 用 fork 前父进程打开的 O_PATH 目录 fd，避免 userns 内 uid 无法遍历
     // 宿主路径（如 750 家目录）导致的 chdir EACCES（root + userns 场景）。
     if libc::fchdir(cwd_fd) != 0 {
         libc::_exit(1);
     }
     libc::close(cwd_fd);
+}
 
-    // ── 第 6 步：prctl(PR_SET_NO_NEW_PRIVS) ────────────────────
-    if libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-        libc::_exit(1);
-    }
-
-    // ── 第 7 步：uid/gid map ──────────────────────────────────
+/// user ns 生效时写入 uid_map / setgroups / gid_map（失败不致命）。
+unsafe fn write_uid_gid_maps(
+    user_ns_active: bool,
+    uid_map: *const u8,
+    uid_map_len: usize,
+    gid_map: *const u8,
+    gid_map_len: usize,
+) {
     if user_ns_active && uid_map_len > 0 && gid_map_len > 0 {
         // SAFETY: 调用方保证 uid_map / gid_map 有效且长度正确。
         let uid_slice = std::slice::from_raw_parts(uid_map, uid_map_len);
@@ -262,20 +341,17 @@ pub unsafe fn enter_child(
         let _ = namespaces::write_ns_file(b"/proc/self/setgroups\0", b"deny");
         namespaces::write_ns_file(b"/proc/self/gid_map\0", gid_slice).ok();
     }
+}
 
-    // ── 第 8 步：loopback 配置（netns 中 lo UP + 127.0.0.1/8）───
-    if configure_lo {
-        super::net::configure_loopback();
-    }
+/// UTS namespace 内设置 hostname（失败不致命）。
+unsafe fn set_child_hostname(hostname: *const u8, hostname_len: usize) {
+    // SAFETY: 调用方保证 hostname 有效且长度正确。
+    let host_slice = std::slice::from_raw_parts(hostname, hostname_len);
+    namespaces::set_hostname(host_slice).ok();
+}
 
-    // ── 第 9 步：sethostname ──────────────────────────────────
-    if hostname_len > 0 {
-        // SAFETY: 调用方保证 hostname 有效且长度正确。
-        let host_slice = std::slice::from_raw_parts(hostname, hostname_len);
-        namespaces::set_hostname(host_slice).ok();
-    }
-
-    // ── 第 10 步：landlock_restrict_self ──────────────────────
+/// 施加 Landlock 规则集并关闭其 fd（`ruleset_fd < 0` 表示无规则）。
+unsafe fn restrict_landlock(ruleset_fd: i32) {
     if ruleset_fd >= 0 {
         // SAFETY: man:landlock_restrict_self(2)；ruleset_fd 是调用方传来的
         // 有效 fd，flags=0 是唯一合法值。
@@ -285,15 +361,16 @@ pub unsafe fn enter_child(
         }
         libc::close(ruleset_fd);
     }
+}
 
-    // ── 第 11 步：capability 收窄（capset / bounding / ambient）──
-    if caps_flags != 0 {
-        // SAFETY: 调用方保证 caps_requested / caps_flags 是 resolve_caps 的
-        // 合法输出；apply_caps 零堆、async-signal-safe，失败以 _exit(1) 收场。
-        super::caps::apply_caps(caps_requested, caps_flags);
-    }
-
-    // ── 第 12 步：seccomp USER_NOTIF filter ─────────────────
+/// 安装 seccomp USER_NOTIF filter 并向父进程交付 listener fd（单发 hello）。
+unsafe fn install_seccomp_and_report(
+    bpf_filter_ptr: *const seccomp::sock_filter,
+    bpf_filter_len: usize,
+    child_sock_fd: i32,
+    parent_sock_fd: i32,
+    child_io: ChildIo,
+) {
     // listener_fd：已安装 USER_NOTIF filter 时有效（>=0）；否则 -1。
     // 不再立即 close child/parent_sock_fd——统一由 send_hello（或 report_pid=0
     // 时的等价关闭路径）在下方处理。
@@ -320,12 +397,7 @@ pub unsafe fn enter_child(
         // report_pid != 0 时（D-A3 合并单消息）：listener 只经下方 send_hello
         // 单发（连同 SCM_CREDENTIALS 一次 sendmsg），**此处跳过**避免双发。
         if child_io.report_pid == 0 && send_fd(child_sock_fd, listener_fd).is_err() {
-            libc::close(listener_fd);
-            libc::close(child_sock_fd);
-            if parent_sock_fd >= 0 {
-                libc::close(parent_sock_fd);
-            }
-            libc::_exit(1);
+            close_socks_and_exit(listener_fd, child_sock_fd, parent_sock_fd);
         }
         // 成功时不在此 close——见上方注释
     }
@@ -337,26 +409,35 @@ pub unsafe fn enter_child(
     if child_io.report_pid != 0 && child_sock_fd >= 0 {
         let hello_fd = if bpf_filter_len > 0 { listener_fd } else { -1 };
         if send_hello(child_sock_fd, hello_fd).is_err() {
-            libc::close(child_sock_fd);
-            if parent_sock_fd >= 0 {
-                libc::close(parent_sock_fd);
-            }
-            libc::_exit(1);
+            close_socks_and_exit(-1, child_sock_fd, parent_sock_fd);
         }
-        libc::close(child_sock_fd);
-        if parent_sock_fd >= 0 {
-            libc::close(parent_sock_fd);
-        }
+        close_socks(child_sock_fd, parent_sock_fd);
     } else if bpf_filter_len > 0 {
         // report_pid=0（本任务默认，行为不变）：seccomp 成功分支原本在此 close
         // 两个 sock fd，保持现状语义。
-        libc::close(child_sock_fd);
-        if parent_sock_fd >= 0 {
-            libc::close(parent_sock_fd);
-        }
+        close_socks(child_sock_fd, parent_sock_fd);
     }
+}
 
-    // ── 第 14 步：外部 plain BPF filter ─────────────────────
+/// 关闭两个 sock fd（`parent_sock_fd < 0` 时跳过）。
+unsafe fn close_socks(child_sock_fd: i32, parent_sock_fd: i32) {
+    libc::close(child_sock_fd);
+    if parent_sock_fd >= 0 {
+        libc::close(parent_sock_fd);
+    }
+}
+
+/// 关闭 fd 后 `_exit(1)`（`extra_fd < 0` 时跳过）。
+unsafe fn close_socks_and_exit(extra_fd: i32, child_sock_fd: i32, parent_sock_fd: i32) {
+    if extra_fd >= 0 {
+        libc::close(extra_fd);
+    }
+    close_socks(child_sock_fd, parent_sock_fd);
+    libc::_exit(1);
+}
+
+/// 逐个安装调用方提供的外部 plain BPF filter（空 desc 跳过）。
+unsafe fn install_ext_filters(ext_filters: *const ExtFilterDesc, ext_filters_len: usize) {
     if ext_filters_len > 0 {
         // SAFETY: 调用方保证 ext_filters 有效且长度为 ext_filters_len，
         // 且每个 desc.data 指向一个长度 >= desc.len 的 sock_filter 数组。
@@ -372,13 +453,6 @@ pub unsafe fn enter_child(
             }
         }
     }
-
-    // ── 第 15 步：execve ─────────────────────────────────────
-    // SAFETY: exec_path、argv、envp 由调用方保证有效且格式正确。
-    // man:execve(2)
-    libc::execve(exec_path, argv, envp);
-    // execve 仅失败时返回
-    libc::_exit(127);
 }
 
 // ---------------------------------------------------------------------------

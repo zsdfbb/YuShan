@@ -203,9 +203,8 @@ fn split_leading_flags(
     Ok((stats, debug, resume, agent, &rest[idx..]))
 }
 
-/// 解析 argv（不含 argv[0]）：模式 flag 只在首个位置判定（任务文本可本身以 `-` 开头），其后的 flag 区见 [`split_leading_flags`]。
-fn parse_args(argv: &[String]) -> Result<Args, String> {
-    // TUI 首部的 flag 区：与 `split_leading_flags` 同一套循环语义（顺序无关，遇非 flag 即停）。
+/// 模式 flag 之前的 flag 区（TUI 首部）：与 [`split_leading_flags`] 同一套循环语义（顺序无关，遇非 flag 即停），返回已消费的 token 数与解析结果。
+fn split_head_flags(argv: &[String]) -> Result<(usize, bool, Resume, Option<String>), String> {
     let mut debug = false;
     let mut resume = Resume::New;
     let mut agent: Option<String> = None;
@@ -242,26 +241,75 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             _ => break,
         }
     }
+    Ok((idx, debug, resume, agent))
+}
 
-    // 模式 flag 之后的 flag 区在此解析；其中的 `--resume` 按 last-wins 覆盖首部。
-    let merge = |args: &mut Args,
-                 flag_stats: bool,
-                 flag_debug: bool,
-                 flag_resume: Resume,
-                 flag_agent: Option<String>| {
-        args.stats |= flag_stats;
-        args.debug |= debug || flag_debug;
-        if flag_resume != Resume::New {
-            args.resume = flag_resume;
-        } else if args.resume == Resume::New {
-            args.resume = resume.clone();
-        }
-        if flag_agent.is_some() {
-            args.agent = flag_agent;
-        } else if args.agent.is_none() {
-            args.agent = agent.clone();
-        }
+/// 合并首部 flag 与模式 flag 之后的 flag 区：后者 last-wins 覆盖 `--resume` / `--agent`，`--stats` / `--debug` 取或。
+fn merge_flags(
+    args: &mut Args,
+    head_debug: bool,
+    head_resume: &Resume,
+    head_agent: Option<&str>,
+    flags: (bool, bool, Resume, Option<String>),
+) {
+    let (flag_stats, flag_debug, flag_resume, flag_agent) = flags;
+    args.stats |= flag_stats;
+    args.debug |= head_debug || flag_debug;
+    if flag_resume != Resume::New {
+        args.resume = flag_resume;
+    } else if args.resume == Resume::New {
+        args.resume = head_resume.clone();
+    }
+    if flag_agent.is_some() {
+        args.agent = flag_agent;
+    } else if args.agent.is_none() {
+        args.agent = head_agent.map(str::to_string);
+    }
+}
+
+/// `-p` / `--json`：任务文本与其后的 flag 区（空任务即报错，`json` 只影响模式与报错文案）。
+fn parse_task_args(
+    argv: &[String],
+    idx: usize,
+    json: bool,
+    debug: bool,
+    resume: &Resume,
+    agent: Option<&str>,
+) -> Result<Args, String> {
+    let (stats, flag_debug, flag_resume, flag_agent, rest) = split_leading_flags(&argv[idx + 1..])?;
+    let task = rest.join(" ");
+    if task.is_empty() {
+        let label = if json { "--json" } else { "-p" };
+        return Err(format!(
+            "{label} 需要一个任务参数，例如：ys-agent {label} \"修复这个 bug\""
+        ));
+    }
+    let mode = if json {
+        Mode::Json(task)
+    } else {
+        Mode::Print(task)
     };
+    let mut args = Args {
+        mode,
+        stats: false,
+        debug: false,
+        resume: Resume::New,
+        agent: None,
+        worktree: None,
+    };
+    merge_flags(
+        &mut args,
+        debug,
+        resume,
+        agent,
+        (stats, flag_debug, flag_resume, flag_agent),
+    );
+    Ok(args)
+}
+
+/// 解析 argv（不含 argv[0]）：模式 flag 只在首个位置判定（任务文本可本身以 `-` 开头），其后的 flag 区见 [`split_leading_flags`]。
+fn parse_args(argv: &[String]) -> Result<Args, String> {
+    let (idx, debug, resume, agent) = split_head_flags(argv)?;
 
     let Some(first) = argv.get(idx).map(String::as_str) else {
         return Ok(Args {
@@ -291,44 +339,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             agent: None,
             worktree: None,
         }),
-        "-p" => {
-            let (stats, flag_debug, flag_resume, flag_agent, rest) =
-                split_leading_flags(&argv[idx + 1..])?;
-            let task = rest.join(" ");
-            if task.is_empty() {
-                Err("-p 需要一个任务参数，例如：ys-agent -p \"修复这个 bug\"".into())
-            } else {
-                let mut args = Args {
-                    mode: Mode::Print(task),
-                    stats: false,
-                    debug: false,
-                    resume: Resume::New,
-                    agent: None,
-                    worktree: None,
-                };
-                merge(&mut args, stats, flag_debug, flag_resume, flag_agent);
-                Ok(args)
-            }
-        }
-        "--json" => {
-            let (stats, flag_debug, flag_resume, flag_agent, rest) =
-                split_leading_flags(&argv[idx + 1..])?;
-            let task = rest.join(" ");
-            if task.is_empty() {
-                Err("--json 需要一个任务参数，例如：ys-agent --json \"修复这个 bug\"".into())
-            } else {
-                let mut args = Args {
-                    mode: Mode::Json(task),
-                    stats: false,
-                    debug: false,
-                    resume: Resume::New,
-                    agent: None,
-                    worktree: None,
-                };
-                merge(&mut args, stats, flag_debug, flag_resume, flag_agent);
-                Ok(args)
-            }
-        }
+        "-p" => parse_task_args(argv, idx, false, debug, &resume, agent.as_deref()),
+        "--json" => parse_task_args(argv, idx, true, debug, &resume, agent.as_deref()),
         "worktree" => {
             let mut args = parse_worktree(&argv[idx + 1..])?;
             args.debug |= debug;
@@ -1792,6 +1804,44 @@ async fn recv_sigterm(signal: &mut Option<&mut tokio::signal::unix::Signal>) {
     }
 }
 
+/// 本回合的 subagent runner（父边界源与 `AgentPorts` 共用同一份 `Arc` ⇒ 子 agent 的 `ChildBoundary` 透传到父的中止状态）。
+fn make_subagent_runner<'a>(
+    config: Option<&'a config::Config>,
+    subagent: Option<&'a subagent::SubagentSetup>,
+    model_arc: Option<Arc<dyn ys_model::Model>>,
+    totals: &Arc<subagent::UsageTotals>,
+    boundary: &Arc<QueueBoundarySource>,
+) -> Option<subagent::AppSubagentRunner<'a>> {
+    subagent.map(|s| s.make_runner(config, model_arc, totals.clone(), Some(boundary.clone())))
+}
+
+/// 回合收场：把子 agent 的 usage / 缓存读数上卷到本回合结果，并对空产出补一行 stderr 说明。
+fn fold_subagent_usage(
+    outcome: Result<RunResult, LoopError>,
+    totals: &Arc<subagent::UsageTotals>,
+) -> Result<RunResult, LoopError> {
+    match outcome {
+        Ok(mut r) => {
+            let (subagent, subagent_cache) = totals.drain();
+            if let Some((hit, miss)) = subagent_cache {
+                r.cache_reading = Some(match r.cache_reading {
+                    Some((h, m)) => (h.saturating_add(hit), m.saturating_add(miss)),
+                    None => (hit, miss),
+                });
+            }
+            r.usage = r.usage + subagent;
+            // 空产出在一次性模式下必须留一行可见说明（否则 stderr 与 stdout 都为空 = 静默）。
+            if r.stop_reason == StopReason::NoOutput {
+                eprintln!(
+                    "model returned no visible output this turn (nothing to print) — retry or rephrase"
+                );
+            }
+            Ok(r)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// `-p` / `--json` 的驱动：跑一个 turn（`begin_turn(1)` ⇒ `Envelope.turn` 从 1 起）；wall-clock 预算到点先写 stderr 说明行、再 `push(Boundary::Abort)`。
 async fn run_single_turn(
     agent: &mut Agent,
@@ -1818,19 +1868,11 @@ async fn run_single_turn(
     let model_arc = wiring.model_arc();
     let ports = wiring.ports_with_boundary(Some(boundary.clone()));
     ports.events.begin_turn(turn);
-
     // subagent 每回合造一份 runner；父边界源与 `AgentPorts` 共用同一份 `Arc` ⇒ 子 agent 的 `ChildBoundary` 透传到父的中止状态。
     let _subagent_binding = subagent.map(|s| s.bind_results(boundary.clone()));
     // 单回合模式没有下一回合 ⇒ 不自动起回合（那只在 TUI 的 app 循环里发生）。
     let totals = std::sync::Arc::new(subagent::UsageTotals::default());
-    let runner = subagent.map(|s| {
-        s.make_runner(
-            config,
-            model_arc.clone(),
-            totals.clone(),
-            Some(boundary.clone()),
-        )
-    });
+    let runner = make_subagent_runner(config, subagent, model_arc, &totals, &boundary);
     let mut agent_ports = AgentPorts::new(
         ports.model,
         ports.session,
@@ -1887,26 +1929,7 @@ async fn run_single_turn(
         }
     };
     // 子 agent 的 usage **上卷**：预算独立、记账上卷（ADR-0029 决策）。
-    let outcome = match outcome {
-        Ok(mut r) => {
-            let (subagent, subagent_cache) = totals.drain();
-            if let Some((hit, miss)) = subagent_cache {
-                r.cache_reading = Some(match r.cache_reading {
-                    Some((h, m)) => (h.saturating_add(hit), m.saturating_add(miss)),
-                    None => (hit, miss),
-                });
-            }
-            r.usage = r.usage + subagent;
-            // 空产出在一次性模式下必须留一行可见说明（否则 stderr 与 stdout 都为空 = 静默）。
-            if r.stop_reason == StopReason::NoOutput {
-                eprintln!(
-                    "model returned no visible output this turn (nothing to print) — retry or rephrase"
-                );
-            }
-            Ok(r)
-        }
-        Err(e) => Err(e),
-    };
+    let outcome = fold_subagent_usage(outcome, &totals);
     // 回合边界读数只在成功路径落：失败回合写 `rounds=0` 会把「没跑到」与「跑了 N 轮才失败」混同。
     if let Ok(r) = &outcome {
         let line = round_clock::turn_line(
@@ -2058,6 +2081,143 @@ fn input_bytes(input: &AgentInput) -> usize {
         .sum()
 }
 
+/// 读数行与其数字字段（debug `run_reading` 的两个来源）。
+type Reading = (String, Vec<(&'static str, u128)>);
+
+/// 从消费结果取读数行与数字字段。
+fn reading_of(consumed: &ConsumeOutcome) -> Reading {
+    (consumed.reading.clone(), consumed.reading_fields.clone())
+}
+
+/// 失败回合没有 `RunResult` ⇒ 轮数取事件流累计（成功时仍以 `RunResult` 为准），并回传读数行。
+fn note_consumed(observed_rounds: &mut u32, consumed: Option<&ConsumeOutcome>) -> Option<Reading> {
+    let consumed = consumed?;
+    *observed_rounds = consumed.rounds;
+    Some(reading_of(consumed))
+}
+
+/// 回合开始：取计时原点、写 `turn_start` 并返回可克隆 debug 句柄（sink 归消费者，执行侧只拿句柄）。
+fn begin_turn_debug(
+    debug: &mut Option<&mut DebugSink>,
+    session_id: &str,
+    turn: u32,
+    input: &AgentInput,
+    budget: Duration,
+) -> (Instant, Instant, Option<debug_log::DebugHandle>) {
+    let turn_started = Instant::now();
+    let deadline = turn_started + budget;
+    let bytes = input_bytes(input);
+    if let Some(sink) = reborrow_sink(debug) {
+        record_turn_start(sink, session_id, turn, bytes, budget);
+    }
+    (
+        turn_started,
+        deadline,
+        debug.as_ref().map(|sink| sink.handle()),
+    )
+}
+
+/// 追问回合的准备：诊断计数（不含首个回合，不参与任何闸门）、回合号 +1，并给出注入清单后的下一输入。
+fn next_follow_up_input(
+    state: &mut crate::turn_advance::AdvanceState,
+    turn: &mut u32,
+    todo_store: &ys_tools_todo::TodoStore,
+    last_injected_rev: &mut Option<u64>,
+    session: &[ys_core::Message],
+) -> AgentInput {
+    state.used = state.used.saturating_add(1);
+    *turn = turn.saturating_add(1);
+    follow_up_input(todo_store, last_injected_rev, session)
+}
+
+/// 跨回合推进到停：`-p` / `--json` 都不接收卷回合，故 `Stop` 与 `FinalReport` 同处理。
+fn stop_result(
+    outcome: Result<RunResult, LoopError>,
+) -> Result<RunResult, Box<dyn std::error::Error>> {
+    match outcome {
+        Ok(result) => Ok(result),
+        Err(e) => Err(Box::new(e) as Box<dyn std::error::Error>),
+    }
+}
+
+/// 跨回合追问的启动期取值：`head_before` 只取一次（首个回合之前），每轮重取会把追问回合自己的提交当成新变化 ⇒ 无限追问。
+struct FollowUpCtx {
+    enabled: bool,
+    workspace: Option<PathBuf>,
+    head_before: Option<String>,
+}
+
+impl FollowUpCtx {
+    fn new(config: &config::Config) -> Self {
+        let enabled = config.follow_up_on_commit();
+        let workspace = enabled.then(|| config.cwd.clone());
+        let head_before = crate::post_turn::git_head(workspace.as_deref());
+        Self {
+            enabled,
+            workspace,
+            head_before,
+        }
+    }
+}
+
+/// 回合末 debug 记录：`observed` 边界（仅 `Cancelled`）、`turn_end` 与读数行；`-p` / `--json` 同形。
+#[allow(clippy::too_many_arguments)]
+fn record_turn_debug(
+    debug: &mut Option<&mut DebugSink>,
+    session_id: &str,
+    turn: u32,
+    run_result: &Result<RunResult, LoopError>,
+    observed_rounds: u32,
+    turn_started: Instant,
+    deadline: Instant,
+    reading: Option<&Reading>,
+) {
+    if let Some(sink) = reborrow_sink(debug) {
+        // `Cancelled` ⇒ 补 `observed`：`enqueued` 说明 Abort 已投递，`observed` 说明回合确实看到了它。
+        if matches!(run_result, Ok(r) if r.stop_reason == StopReason::Cancelled) {
+            record_boundary(sink, session_id, Some(turn), "observed", "abort", None);
+        }
+        record_turn_end(
+            sink,
+            session_id,
+            turn,
+            run_result
+                .as_ref()
+                .map(|r| r.rounds)
+                .unwrap_or(observed_rounds),
+            turn_started.elapsed(),
+            deadline.saturating_duration_since(Instant::now()),
+            round_clock::turn_cache(run_result),
+        );
+        if let Some((line, fields)) = reading {
+            record_run_reading_fields(sink, session_id, turn, line, fields);
+        }
+    }
+}
+
+/// 跨回合推进的判定（`-p` / `--json` 同形）：`head_after` 在回合结束后重取。
+async fn advance_after_turn_step(
+    wiring: &mut Wiring,
+    todo_store: &ys_tools_todo::TodoStore,
+    state: &mut crate::turn_advance::AdvanceState,
+    follow: &FollowUpCtx,
+    turn_started: Instant,
+    outcome: &Result<RunResult, LoopError>,
+) -> crate::turn_advance::Advance {
+    let head_after = crate::post_turn::git_head(follow.workspace.as_deref());
+    advance_after_turn(
+        wiring,
+        todo_store,
+        state,
+        outcome,
+        follow.enabled,
+        follow.head_before.as_deref(),
+        head_after,
+        Some(turn_started.elapsed()),
+    )
+    .await
+}
+
 /// `-p` 模式：`join!` 并发消费事件流（有界信道若无并发消费者即死锁），返回**最后一个**回合的 `RunResult`（退出码要反映最终收场形态）。
 #[allow(clippy::too_many_arguments)]
 async fn run_print_mode(
@@ -2078,10 +2238,7 @@ async fn run_print_mode(
 ) -> Result<RunResult, Box<dyn std::error::Error>> {
     ensure_configured(wiring, debug.as_deref_mut())?;
 
-    // `head_before` 只取一次（首个回合之前）：每轮重取会把追问回合自己的提交当成新变化 ⇒ 无限追问。
-    let enabled = config.follow_up_on_commit();
-    let workspace = enabled.then(|| config.cwd.clone());
-    let head_before = crate::post_turn::git_head(workspace.as_deref());
+    let follow = FollowUpCtx::new(config);
     let mut advance_state = crate::turn_advance::AdvanceState::new();
     let mut last_injected_rev = None;
     // 回合号从 1 起逐轮递增：`Envelope.turn` 与 debug 的 `turn=` 都取它，多回合链里两个回合的事件必须可区分。
@@ -2095,13 +2252,8 @@ async fn run_print_mode(
         // 回合边界 · 记忆索引注入（与 TUI 同形、同一判据）。
         inject_memory_if_needed(wiring, memory_store).await?;
         // 回合边界记录写在 `join!` 之前 / 之后：`consume_events` 与跑回合必须并发，二者不可能同时持有同一个 `&mut DebugSink` ⇒ sink 归消费者，执行侧只拿可克隆句柄。
-        let turn_started = Instant::now();
-        let deadline = turn_started + budget;
-        let input_bytes = input_bytes(&input);
-        if let Some(sink) = reborrow_sink(&mut debug) {
-            record_turn_start(sink, session_id, turn, input_bytes, budget);
-        }
-        let debug_handle = debug.as_ref().map(|sink| sink.handle());
+        let (turn_started, deadline, debug_handle) =
+            begin_turn_debug(&mut debug, session_id, turn, &input, budget);
 
         // 消费与跑回合必须**并发**：有界信道若无并发消费者，agent 撞满即等待 → 死锁。
         let (run_result, consume_result) = tokio::join!(
@@ -2131,35 +2283,20 @@ async fn run_print_mode(
         );
 
         // 失败回合没有 `RunResult` ⇒ 轮数取事件流累计（成功时仍以 `RunResult` 为准）。
-        if let Ok((_, consumed)) = &consume_result {
-            *observed_rounds = consumed.rounds;
-        }
-        // 读数行在消费侧汇总；debug 记录与 stderr 出口共用同一份文本。
-        let reading = consume_result
-            .as_ref()
-            .ok()
-            .map(|(_, consumed)| (consumed.reading.clone(), consumed.reading_fields.clone()));
-        if let Some(sink) = reborrow_sink(&mut debug) {
-            // `Cancelled` ⇒ 补 `observed`：`enqueued` 说明 Abort 已投递，`observed` 说明回合确实看到了它。
-            if matches!(&run_result, Ok(r) if r.stop_reason == StopReason::Cancelled) {
-                record_boundary(sink, session_id, Some(turn), "observed", "abort", None);
-            }
-            record_turn_end(
-                sink,
-                session_id,
-                turn,
-                run_result
-                    .as_ref()
-                    .map(|r| r.rounds)
-                    .unwrap_or(*observed_rounds),
-                turn_started.elapsed(),
-                deadline.saturating_duration_since(Instant::now()),
-                round_clock::turn_cache(&run_result),
-            );
-            if let Some((line, fields)) = &reading {
-                record_run_reading_fields(sink, session_id, turn, line, fields);
-            }
-        }
+        let reading = note_consumed(
+            observed_rounds,
+            consume_result.as_ref().ok().map(|(_, c)| c),
+        );
+        record_turn_debug(
+            &mut debug,
+            session_id,
+            turn,
+            &run_result,
+            *observed_rounds,
+            turn_started,
+            deadline,
+            reading.as_ref(),
+        );
 
         // 消费已排空（join 返回）→ 此刻读读数为终态。先报告，再传播错误。
         report_channel_stats(stats, force_stats);
@@ -2174,34 +2311,26 @@ async fn run_print_mode(
 
         // 跨回合推进：判据要的是本回合的收场形态，失败也要能判（不可续），故先包成 `Result`。
         let outcome: Result<RunResult, LoopError> = Ok(result);
-        let head_after = crate::post_turn::git_head(workspace.as_deref());
-        let step = advance_after_turn(
+        let step = advance_after_turn_step(
             wiring,
             todo_store,
             &mut advance_state,
+            &follow,
+            turn_started,
             &outcome,
-            enabled,
-            head_before.as_deref(),
-            head_after,
-            Some(turn_started.elapsed()),
         )
         .await;
         match step {
             crate::turn_advance::Advance::Push => {}
             // `-p` 不接收卷回合（与 TUI 有意不等价）：多跑一个回合只拉长墙钟，故 `Stop` 与 `FinalReport` 同处理。
             crate::turn_advance::Advance::Stop(_) | crate::turn_advance::Advance::FinalReport => {
-                return match outcome {
-                    Ok(result) => Ok(result),
-                    Err(e) => Err(Box::new(e) as Box<dyn std::error::Error>),
-                };
+                return stop_result(outcome);
             }
         }
-        // 诊断计数（不含首个回合），不参与任何闸门：上限判据只存在于 `goal.exhausted()`。
-        advance_state.used = advance_state.used.saturating_add(1);
-        turn = turn.saturating_add(1);
-
         // 追问回合之前注入清单（与 TUI 同一判据）：模型必须看得见本回合结束时的清单状态。
-        input = follow_up_input(
+        input = next_follow_up_input(
+            &mut advance_state,
+            &mut turn,
             todo_store,
             &mut last_injected_rev,
             wiring.session_messages(),
@@ -2230,10 +2359,7 @@ async fn run_json_mode(
     ensure_configured(wiring, debug.as_deref_mut())?;
     emit_session_line(wiring.session_path());
 
-    // `head_before` 只取一次，理由同 `run_print_mode`（一期判据是「相对首次取值」。）
-    let enabled = config.follow_up_on_commit();
-    let workspace = enabled.then(|| config.cwd.clone());
-    let head_before = crate::post_turn::git_head(workspace.as_deref());
+    let follow = FollowUpCtx::new(config);
     let mut advance_state = crate::turn_advance::AdvanceState::new();
     let mut last_injected_rev = None;
     let mut turn: u32 = 1;
@@ -2245,13 +2371,8 @@ async fn run_json_mode(
     loop {
         inject_memory_if_needed(wiring, memory_store).await?;
         // 同 `run_print_mode`：sink 在 join 期间归消费者，回合执行侧只拿可克隆句柄。
-        let turn_started = Instant::now();
-        let deadline = turn_started + budget;
-        let bytes = input_bytes(&input);
-        if let Some(sink) = reborrow_sink(&mut debug) {
-            record_turn_start(sink, session_id, turn, bytes, budget);
-        }
-        let debug_handle = debug.as_ref().map(|sink| sink.handle());
+        let (turn_started, deadline, debug_handle) =
+            begin_turn_debug(&mut debug, session_id, turn, &input, budget);
 
         let (run_result, consume_result) = tokio::join!(
             run_single_turn(
@@ -2282,33 +2403,17 @@ async fn run_json_mode(
         );
 
         // 失败回合没有 `RunResult` ⇒ 轮数取事件流累计。
-        if let Ok(consumed) = &consume_result {
-            *observed_rounds = consumed.rounds;
-        }
-        let reading = consume_result
-            .as_ref()
-            .ok()
-            .map(|consumed| (consumed.reading.clone(), consumed.reading_fields.clone()));
-        if let Some(sink) = reborrow_sink(&mut debug) {
-            if matches!(&run_result, Ok(r) if r.stop_reason == StopReason::Cancelled) {
-                record_boundary(sink, session_id, Some(turn), "observed", "abort", None);
-            }
-            record_turn_end(
-                sink,
-                session_id,
-                turn,
-                run_result
-                    .as_ref()
-                    .map(|r| r.rounds)
-                    .unwrap_or(*observed_rounds),
-                turn_started.elapsed(),
-                deadline.saturating_duration_since(Instant::now()),
-                round_clock::turn_cache(&run_result),
-            );
-            if let Some((line, fields)) = &reading {
-                record_run_reading_fields(sink, session_id, turn, line, fields);
-            }
-        }
+        let reading = note_consumed(observed_rounds, consume_result.as_ref().ok());
+        record_turn_debug(
+            &mut debug,
+            session_id,
+            turn,
+            &run_result,
+            *observed_rounds,
+            turn_started,
+            deadline,
+            reading.as_ref(),
+        );
 
         report_channel_stats(stats, force_stats);
         // 读数行**只进 debug**（上面已写）；stdout 是逐行 `Envelope` 流、stderr 只在异常时说话。
@@ -2318,33 +2423,26 @@ async fn run_json_mode(
 
         // ── 跨回合推进 ──
         let outcome: Result<RunResult, LoopError> = Ok(result);
-        let head_after = crate::post_turn::git_head(workspace.as_deref());
-        let step = advance_after_turn(
+        let step = advance_after_turn_step(
             wiring,
             todo_store,
             &mut advance_state,
+            &follow,
+            turn_started,
             &outcome,
-            enabled,
-            head_before.as_deref(),
-            head_after,
-            Some(turn_started.elapsed()),
         )
         .await;
         match step {
             crate::turn_advance::Advance::Push => {}
             // `--json` 不接收卷回合，理由与 `-p` 同：`Stop` 与 `FinalReport` 同处理。
             crate::turn_advance::Advance::Stop(_) | crate::turn_advance::Advance::FinalReport => {
-                return match outcome {
-                    Ok(result) => Ok(result),
-                    Err(e) => Err(Box::new(e) as Box<dyn std::error::Error>),
-                };
+                return stop_result(outcome);
             }
         }
         // 诊断计数（不含首个回合），不参与任何闸门（同 `run_print_mode`）。
-        advance_state.used = advance_state.used.saturating_add(1);
-        turn = turn.saturating_add(1);
-
-        input = follow_up_input(
+        input = next_follow_up_input(
+            &mut advance_state,
+            &mut turn,
             todo_store,
             &mut last_injected_rev,
             wiring.session_messages(),
@@ -2473,6 +2571,103 @@ fn resume_replay(wiring: &Wiring, resuming: bool) -> Option<Outbound<CodingView>
     })
 }
 
+/// 建接线器（事件出口 + model + 会话）：`resume_path` 有则恢复，否则默认新会话惰性落盘；读数句柄在装箱前取，装箱后仍能读到终态背压计数。
+fn open_wiring(
+    rt: &tokio::runtime::Runtime,
+    config: &config::Config,
+    resume_path: Option<&Path>,
+    sessions_dir: &Path,
+) -> Result<(Wiring, mpsc::Receiver<Envelope>, ChannelStatsHandle), Box<dyn std::error::Error>> {
+    let (sink, rx) = ChannelSink::new(channel_capacity(), LifecyclePolicy::StopWhenConsumerGone);
+    let stats_handle = sink.stats_handle();
+    let model = config.build_model();
+    let wiring = rt.block_on(async {
+        match resume_path {
+            Some(path) => {
+                Wiring::resume(
+                    model,
+                    Box::new(sink),
+                    sessions_dir.to_path_buf(),
+                    path.to_path_buf(),
+                )
+                .await
+            }
+            None => Wiring::persistent_new(model, Box::new(sink), sessions_dir.to_path_buf()).await,
+        }
+    })?;
+    Ok((wiring, rx, stats_handle))
+}
+
+/// UI 退出提示：`session: <id>` 与 `worktree: <name>` 落主屏（alt-screen 已恢复），与 `-p` / `--json` 同一行、同一去处。
+fn print_exit_notes(
+    session_path: &app_loop::SessionPathHandle,
+    worktree: &app_loop::WorktreeHandle,
+) {
+    if let Some(line) = session_exit_line(session_path.get().as_deref()) {
+        eprintln!("{line}");
+    }
+    // `worktree:` 行取自**运行期可变**的工作区绑定快照（`/resume` 可能已切树）。
+    if let Some(b) = worktree.get().filter(|_| stderr_is_human_facing()) {
+        eprintln!("{}", worktree_exit_line(&b.name));
+    }
+}
+
+/// 打开 debug sink 并把 `run_start` 写成文件里的第一条（需在 `Wiring` 建好、会话路径已知之后调）。
+fn open_run_debug(
+    debug_flag: bool,
+    wiring: &Wiring,
+    log_dir: Option<&logging::LogDir>,
+    model_trace: Option<&debug_log::ModelTraceRouter>,
+    config: &config::Config,
+    tool_specs: &[(String, usize)],
+) -> Option<DebugSink> {
+    let mut debug = debug_log::open_enabled(debug_flag, wiring.session_path(), log_dir);
+    if let Some(sink) = debug.as_mut() {
+        let session_id = ys_wiring::session_id_for(wiring.session_path());
+        if let Some(trace) = model_trace {
+            trace.attach(sink.handle(), session_id.clone());
+        }
+        emit_run_start(sink, config, wiring.session_path(), &session_id, tool_specs);
+    }
+    debug
+}
+
+/// 后台拉每个已登录 provider 的 `/v1/models` 供 `/model` 浮层：不阻塞起屏，目录到手后经信道送回 app 循环写 registry（渲染路径一次 HTTP 都不发）。
+fn spawn_model_fetch(
+    rt: &tokio::runtime::Runtime,
+    config: &config::Config,
+) -> Option<mpsc::Receiver<provider::ModelCache>> {
+    let env_direct = if config.provider.is_none() {
+        config.api_base.clone().zip(config.api_key.clone())
+    } else {
+        None
+    };
+    let fetch_targets = config.registry.fetch_targets(env_direct);
+    if fetch_targets.is_empty() {
+        return None;
+    }
+    let (models_tx, models_rx) = mpsc::channel::<provider::ModelCache>(1);
+    rt.spawn(async move {
+        let cache = provider::ProviderRegistry::fetch_all(fetch_targets).await;
+        // app 循环已收摊（UI 退出）时无人接收 —— 静默丢弃即可。
+        let _ = models_tx.send(cache).await;
+    });
+    Some(models_rx)
+}
+
+/// 启动期入队序列（顺序不变量 I10）：先回放（`--resume` 触发 UI 清屏）、后降级提示，否则提示被清屏吃掉；单条失败只落日志。
+fn enqueue_startup_outbound(
+    out_tx: &mpsc::Sender<Outbound<CodingView>>,
+    replay: Option<Outbound<CodingView>>,
+    hint: Option<String>,
+) {
+    for msg in startup_outbound_sequence(replay, hint) {
+        if let Err(e) = out_tx.try_send(msg) {
+            logging::log(&format!("failed to enqueue startup outbound: {e}"));
+        }
+    }
+}
+
 /// TUI 模式的全部组装：必须在非 async 线程上跑末尾的 UI 循环（它用 `blocking_send`），`rt` 由调用方持有。
 #[allow(clippy::too_many_arguments)]
 fn run_interactive(
@@ -2498,21 +2693,12 @@ fn run_interactive(
     backgrounds: Option<crate::backgrounds::BackgroundContext>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 1. 事件出口：有界信道 + 既定 policy（R7 的阻塞早退不影响它 —— 没 turn 就没有事件）。
-    let (sink, sink_rx) =
-        ChannelSink::new(channel_capacity(), LifecyclePolicy::StopWhenConsumerGone);
 
     // agent 已由装配工厂按启动工作区建好（工具表 + working_dir + system prompt 三者同源），session/model/events 经端口传入。
 
     // 2.【阻塞】会话 + model 构造（失败即早退；有 resume 路径则恢复它，否则默认新会话惰性落盘）。
-    let model = config.build_model();
-    let mut wiring = rt.block_on(async {
-        match resume_path.as_deref() {
-            Some(path) => {
-                Wiring::resume(model, Box::new(sink), sessions_dir, path.to_path_buf()).await
-            }
-            None => Wiring::persistent_new(model, Box::new(sink), sessions_dir).await,
-        }
-    })?;
+    let (mut wiring, sink_rx, _) =
+        open_wiring(&rt, &config, resume_path.as_deref(), &sessions_dir)?;
     attach_background_context(&mut wiring);
     persist_channel(&rt, &mut wiring);
     // 清单真值跟随本会话的落盘文件（新会话路径只有 `Wiring` 建好才知道）。
@@ -2524,39 +2710,17 @@ fn run_interactive(
         app_loop::SessionPathHandle::new(wiring.session_path().map(Path::to_path_buf));
 
     // debug sink 必须在 `Wiring` 建好、会话路径已知之后打开（文件名取自它）；`run_start` 是文件里的第一条。
-    let mut debug = debug_log::open_enabled(debug_flag, wiring.session_path(), log_dir);
-    if let Some(sink) = debug.as_mut() {
-        let session_id = ys_wiring::session_id_for(wiring.session_path());
-        if let Some(trace) = &model_trace {
-            trace.attach(sink.handle(), session_id.clone());
-        }
-        emit_run_start(
-            sink,
-            &config,
-            wiring.session_path(),
-            &session_id,
-            &tool_specs,
-        );
-    }
+    let debug = open_run_debug(
+        debug_flag,
+        &wiring,
+        log_dir,
+        model_trace.as_ref(),
+        &config,
+        &tool_specs,
+    );
 
-    // 2b.【后台】拉每个已登录 provider 的 `/v1/models` 供 `/model` 浮层：不阻塞起屏，目录到手后经信道送回 app 循环写 registry（渲染路径一次 HTTP 都不发）。
-    let env_direct = if config.provider.is_none() {
-        config.api_base.clone().zip(config.api_key.clone())
-    } else {
-        None
-    };
-    let fetch_targets = config.registry.fetch_targets(env_direct);
-    let models_rx = if fetch_targets.is_empty() {
-        None
-    } else {
-        let (models_tx, models_rx) = mpsc::channel::<provider::ModelCache>(1);
-        rt.spawn(async move {
-            let cache = provider::ProviderRegistry::fetch_all(fetch_targets).await;
-            // app 循环已收摊（UI 退出）时无人接收 —— 静默丢弃即可。
-            let _ = models_tx.send(cache).await;
-        });
-        Some(models_rx)
-    };
+    // 2b.【后台】拉每个已登录 provider 的 `/v1/models` 供 `/model` 浮层。
+    let models_rx = spawn_model_fetch(&rt, &config);
 
     // 由 meta 播种累计统计（resume 后状态行的 tokens / turns 不归零）。
     let stats = seed_stats(&wiring);
@@ -2580,13 +2744,9 @@ fn run_interactive(
     let (boundary_tx, boundary_rx) = mpsc::channel::<Boundary>(BOUNDARY_CAPACITY);
     let (out_tx, out_rx) = mpsc::channel::<Outbound<CodingView>>(OUTBOUND_CAPACITY);
 
-    // 4b. 启动期入队顺序不变量 I10：先回放（`--resume` 触发 UI 清屏）、后降级提示，否则提示被清屏吃掉。
+    // 4b. 启动期入队顺序不变量 I10。
     let replay = resume_replay(&wiring, resume_path.is_some());
-    for msg in startup_outbound_sequence(replay, startup_hint) {
-        if let Err(e) = out_tx.try_send(msg) {
-            logging::log(&format!("failed to enqueue startup outbound: {e}"));
-        }
-    }
+    enqueue_startup_outbound(&out_tx, replay, startup_hint);
 
     // 5. app 线程跑循环；当前线程跑阻塞的 UI 循环（app 循环唯一的失败是 UI 收摊，落日志即可）。
     let app_session_path = session_path.clone();
@@ -2632,14 +2792,8 @@ fn run_interactive(
     // UI 退出已 drop `request_tx` / `boundary_tx` ⇒ app 线程 `recv()` 得 `None`；宽限先于读快照，让收尾中的 `/new` 有机会写入新值。
     rt.shutdown_timeout(APP_THREAD_GRACE);
 
-    // 退出提示 `session: <id>` 落主屏（alt-screen 已恢复），与 `-p` / `--json` 同一行、同一去处。
-    if let Some(line) = session_exit_line(session_path.get().as_deref()) {
-        eprintln!("{line}");
-    }
-    // `worktree:` 行取自**运行期可变**的工作区绑定快照（`/resume` 可能已切树）。
-    if let Some(b) = worktree.get().filter(|_| stderr_is_human_facing()) {
-        eprintln!("{}", worktree_exit_line(&b.name));
-    }
+    // 退出提示 `session: <id>` 落主屏（alt-screen 已恢复）。
+    print_exit_notes(&session_path, &worktree);
 
     tui_result?;
     Ok(())
@@ -2773,65 +2927,342 @@ fn build_configured_model(
     Some(Box::new(model))
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 模式与 `--resume` 必须在一切之前确定（决定事件消费者 / sink / 会话形态）。
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    let args = parse_args(&argv)?;
+/// `-p` / `--json` 的启动与收尾：提示走 stderr（绝不能混进 stdout）、展开任务、建接线器、开 debug sink、跑回合、写穿 meta 后退出。
+#[allow(clippy::too_many_arguments)]
+fn run_one_shot(
+    json: bool,
+    task: String,
+    rt: &tokio::runtime::Runtime,
+    config: &config::Config,
+    resume_path: Option<&Path>,
+    sessions_dir: &Path,
+    debug_flag: bool,
+    stats_flag: bool,
+    log_dir: Option<&logging::LogDir>,
+    model_trace: Option<&debug_log::ModelTraceRouter>,
+    tool_specs: &[(String, usize)],
+    agent: &mut Agent,
+    subagent: &subagent::SubagentSetup,
+    factory: &assembly::AgentFactory,
+    todo_store: &ys_tools_todo::TodoStore,
+    memory: Option<&ys_tools_memory::MemoryStore>,
+    hint: Option<&str>,
+    worktree_handle: &app_loop::WorktreeHandle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // 无 TUI → 启动期降级提示照旧走 stderr（设计 §5 输出三分）。
+    if let Some(hint) = hint {
+        eprintln!("{hint}");
+    }
+    // 与 TUI 的 `Request::Prompt` 同一套展开；标题素材在展开之前留底（C3）。
+    let (raw_task, task) = raw_and_expanded_task(task, &config.skills);
+    let (mut wiring, mut rx, stats_handle) = open_wiring(rt, config, resume_path, sessions_dir)?;
+    attach_background_context(&mut wiring);
+    persist_channel(rt, &mut wiring);
+    // `remember` 的 `source` 取当前会话 id：不挂后台上下文的入口由这里同步。
+    factory.sync_session(ys_wiring::session_id_for(wiring.session_path()));
+    if let Some(recovery) = wiring.take_recovery() {
+        eprintln!("{}", capabilities::session_recovery_notice(recovery));
+    }
+    let debug_session_id = ys_wiring::session_id_for(wiring.session_path());
+    let mut debug = open_run_debug(
+        debug_flag,
+        &wiring,
+        log_dir,
+        model_trace,
+        config,
+        tool_specs,
+    );
+    let mut observed_rounds = 0u32;
+    let outcome = if json {
+        rt.block_on(run_json_mode(
+            agent,
+            &mut wiring,
+            &mut rx,
+            task,
+            config.max_turn_duration(),
+            &stats_handle,
+            stats_flag,
+            config,
+            Some(subagent),
+            todo_store,
+            memory,
+            debug.as_mut(),
+            &debug_session_id,
+            &mut observed_rounds,
+        ))
+    } else {
+        rt.block_on(run_print_mode(
+            agent,
+            &mut wiring,
+            &mut rx,
+            task,
+            config.max_turn_duration(),
+            &stats_handle,
+            stats_flag,
+            config,
+            Some(subagent),
+            todo_store,
+            memory,
+            debug.as_mut(),
+            &debug_session_id,
+            &mut observed_rounds,
+        ))
+    };
+    let result = match outcome {
+        Ok(result) => result,
+        // 失败路径的退出也必须经过收尾：否则队列尾部与 `run_end` 会丢。
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            exit_with_run_end(&mut debug, "RunFailed", observed_rounds, 1, None);
+        }
+    };
+    finish_single_turn(
+        rt,
+        &mut wiring,
+        &mut debug,
+        worktree_handle,
+        &raw_task,
+        config,
+        &result,
+    )
+}
 
-    // help 是纯打印：在 `parse_args` 之后早退 ⇒ 不建 runtime、不读凭证、不进 TUI，且无凭证也能跑。
-    if let Mode::Help = args.mode {
+/// 单回合模式的收尾：写穿 meta 后按预算 / 收场形态退出（`-p` / `--json` 同形，退出行 / meta 都从同一句柄读）。
+#[allow(clippy::too_many_arguments)]
+fn finish_single_turn(
+    rt: &tokio::runtime::Runtime,
+    wiring: &mut Wiring,
+    debug: &mut Option<DebugSink>,
+    worktree_handle: &app_loop::WorktreeHandle,
+    raw_task: &str,
+    config: &config::Config,
+    result: &RunResult,
+) -> ! {
+    // 单回合模式不换工作区，但退出行 / meta 仍从同一句柄读（与 TUI 路径同源）。
+    let binding = worktree_handle.get();
+    if let Err(e) = rt.block_on(persist_single_turn(
+        wiring,
+        raw_task,
+        config.provider.as_deref(),
+        binding.as_ref(),
+        Some(config.cwd.as_path()),
+        result,
+    )) {
+        eprintln!("Error: {e:?}");
+        exit_with_run_end(debug, "RunFailed", result.rounds, 1, Some(&result.usage));
+    }
+    // 预算到点 ⇒ 非零退出（正常完成路径退出码不变）。
+    let code = single_turn_exit_code(result);
+    exit_with_run_end(
+        debug,
+        "RunFinished",
+        result.rounds,
+        code,
+        Some(&result.usage),
+    );
+}
+
+/// 按模型名构造（subagent 的 `model` 参数）：未配置凭证 / 名字为空 ⇒ `None`，调用方必须 fail-closed，绝不回退到父模型。
+fn build_named_model(
+    cfg: &config::Config,
+    name: &str,
+    effort: Option<&str>,
+) -> Option<Box<dyn ys_model::Model>> {
+    if name.is_empty() {
+        return None;
+    }
+    let base = cfg.api_base.as_ref()?;
+    let key = cfg.api_key.as_ref()?;
+    let compat = cfg.current_compat();
+    // 角色 `effort` 优先于本 config 的有效强度（`/effort` > 角色 > 配置默认），与 `effective_reasoning_effort` 同源。
+    let effective_effort = effort
+        .map(str::to_owned)
+        .or_else(|| cfg.effective_reasoning_effort());
+    // 门控与折叠都按**本次构造的**模型名判：同一 provider 上的不同代际取值集合不同。
+    let reasoning_effort = reasoning_effort_for(&compat, name, effective_effort.as_deref());
+    let disable_thinking = cfg.disable_thinking();
+    let retry = cfg.model_retry();
+    let timeout = cfg.model_timeout();
+    let mut model = OpenAICompatibleModel::new(OpenAICompatibleConfig {
+        api_base: base.clone(),
+        api_key: key.clone(),
+        model: name.to_string(),
+        // 同主工厂：不设输出上限，交由 provider 自身的模型上限。
+        max_tokens: None,
+        temperature: Some(0.7),
+        reasoning_effort,
+        disable_thinking,
+        compat,
+    })
+    .with_retry(RetryConfig {
+        max_attempts: retry.max_attempts,
+        base_delay_ms: retry.base_delay_ms,
+        max_delay_ms: retry.max_delay_ms,
+    })
+    .with_timeouts(TimeoutConfig {
+        connect_secs: timeout.connect_secs,
+        idle_secs: timeout.idle_secs,
+    })
+    .with_logger(std::sync::Arc::new(|msg: &str| crate::logging::log(msg)));
+    for (header, value) in cfg.request_headers() {
+        model = model.with_extra_header(&header, &value);
+    }
+    Some(Box::new(model))
+}
+
+/// 启动角色真值：`--agent` 压过 `--resume` meta（D14）；`meta_agent` 是会话 meta 的应写值，`--agent` 不动它。
+fn resolve_start_role(
+    config: &mut config::Config,
+    roles: &[crate::roles::RoleDef],
+    resume_meta: Option<&ys_session::SessionMeta>,
+    flag_agent: Option<&str>,
+) -> Option<crate::roles::RoleDef> {
+    // `--agent <name>`：fail-closed（未知名 ⇒ 报错退出，**不进入回合**）；`general` / 空串 ⇒ 显式回 general。
+    let flag_agent: Option<Option<String>> = match flag_agent.map(str::trim) {
+        None => None,
+        Some("") | Some("general") => Some(None),
+        Some(name) => match crate::roles::find(roles, name) {
+            Ok(def) => Some(Some(def.name.clone())),
+            Err(e) => {
+                eprintln!("{e}");
+                exit_with_debug(&mut None, 1);
+            }
+        },
+    };
+    let (start_role, start_meta_agent) = match flag_agent {
+        Some(Some(name)) => (Some(name), resume_meta.and_then(|m| m.agent.clone())),
+        Some(None) => (None, resume_meta.and_then(|m| m.agent.clone())),
+        None => {
+            let recorded = resume_meta.and_then(|m| m.agent.clone());
+            let resolved = match recorded.as_deref() {
+                None => None,
+                Some(name) => match crate::roles::find(roles, name) {
+                    Ok(def) => Some(def.name.clone()),
+                    Err(_) => {
+                        eprintln!("记录的角色 `{name}` 已不存在，以 general 恢复");
+                        None
+                    }
+                },
+            };
+            (resolved, recorded)
+        }
+    };
+    config.current_agent = start_role.clone();
+    config.meta_agent = start_meta_agent;
+    let start_role_def = config
+        .current_agent
+        .as_deref()
+        .and_then(|name| crate::roles::find(roles, name).ok().cloned());
+    config.role_model = start_role_def.as_ref().and_then(|d| d.model.clone());
+    config.role_effort = start_role_def
+        .as_ref()
+        .and_then(|d| d.effort.as_deref())
+        .and_then(|s| s.parse().ok());
+    start_role_def
+}
+
+/// 装配工厂 + 跨会话记忆：工具表 / `working_dir` / system prompt 三者同源于 `workspace`（先探测装工具，再由工具表派生提示词清单）。
+#[allow(clippy::too_many_arguments)]
+fn build_factory(
+    config: &config::Config,
+    web: WebConfig,
+    catalogue: skills::Catalogue,
+    limits: ys_component::RunLimits,
+    subagents_dir: std::sync::Arc<subagent::SubagentsDir>,
+    backgrounds: Option<&BackgroundContext>,
+    resume_path: Option<&Path>,
+    interactive: bool,
+    workspace: &Path,
+    roles: std::sync::Arc<Vec<crate::roles::RoleDef>>,
+) -> (
+    assembly::AgentFactory,
+    Option<std::sync::Arc<ys_tools_memory::MemoryStore>>,
+) {
+    // 跨会话记忆三个模式都读真实路径（记忆的意义就是跨会话）；开关关 ⇒ `None`，不读不写盘。
+    let memory = config
+        .memory_enabled()
+        .then(|| ys_tools_memory::MemoryStore::open(&config::Config::memory_roots(workspace)));
+    let factory = assembly::AgentFactory::new(
+        web,
+        catalogue,
+        limits,
+        config.max_turn_duration(),
+        subagents_dir,
+        // 清单只有 TUI 落盘（`-p` / `--json` 是纯内存会话）；新会话文件名要等 `Wiring` 建好，故这里只给恢复路径。
+        ys_tools_todo::TodoStore::open(if interactive { resume_path } else { None }),
+        memory.clone(),
+        roles,
+    );
+    let factory = match backgrounds {
+        Some(context) => factory.with_backgrounds(context.clone()),
+        None => factory,
+    };
+    // 信道只由外部通道声明（如 weixin 桥的 `YUSHAN_CHANNEL`）；终端下路为空，提示词一字不变。
+    let factory = factory.with_channel(config::channel_from_env());
+    (factory, memory)
+}
+
+/// help / version 两个纯打印模式：在 `parse_args` 之后早退 ⇒ 不建 runtime、不读凭证、不进 TUI，且无凭证也能跑。
+fn print_early_mode(mode: &Mode) {
+    if let Mode::Help = mode {
         println!("{}", help::help_text());
         // 走进程退出的唯一落点：此时 debug sink 尚未建立，`None` 分支零副作用。
         exit_with_debug(&mut None, 0);
     }
-
     // version 同样是纯打印、同一落点：恰好一行 `<bin> <version>` 走 stdout，无凭证也能跑、不留下日志文件。
-    if let Mode::Version = args.mode {
+    if let Mode::Version = mode {
         println!(
             "{}",
             concat!(env!("CARGO_BIN_NAME"), " ", env!("CARGO_PKG_VERSION"))
         );
         exit_with_debug(&mut None, 0);
     }
+}
 
+/// 启动配置：env → 已保存凭证 → `~/.yushan/config.json` 的用户覆盖。
+fn load_startup_config() -> Result<config::Config, String> {
     let mut config = config::Config::from_env()?;
-
     // 从 auth.json 加载已保存的凭证
     config.registry.load_auth();
-
     // 读 `~/.yushan/config.json` 的用户覆盖（路径由调用方解析后传入，取不到就跳过：文件不存在是常态，不是故障）。
     if let Some(path) = config::Config::default_user_config_path() {
         config.load_user_config(&path);
     }
+    Ok(config)
+}
 
-    // 共享工作区（进程启动目录）：必须在 `attach` 改写 `config.cwd` 之前捕获 —— 会话内切回「无工作区记录」的会话时只能用它。
-    let shared_workspace = config.cwd.clone();
+/// `worktree` 子命令的分流结果（`None` 字段 = 共享工作区）。
+struct WorktreeStartup {
+    name: Option<String>,
+    path: Option<PathBuf>,
+    note: Option<String>,
+}
 
-    // `worktree` 子命令分流，必须早于 skill 扫描：`create` / `attach` 改写 `config.cwd`，而 skill 根 / 提示词 / 工具三者都从它派生。
-    let mut worktree_name: Option<String> = None;
-    // 本会话当前绑定的工作树路径（`None` = 共享工作区）：回合末据此写 `SessionMeta.workspace`。
-    let mut worktree_path: Option<PathBuf> = None;
-    // 建树成功的告知行不进 stderr（起屏前写 stderr 会在退出 alt-screen 后变成残渣），改为并入启动期提示；管道下整行不提。
-    let mut worktree_note: Option<String> = None;
-    // 用户是否显式指定了工作树（`create` / `attach`）：显式者优先于 meta 记录，哪怕结果是回退到共享工作区。
-    let explicit_binding = matches!(
-        &args.worktree,
-        Some(WorktreeCmd::Create(_) | WorktreeCmd::Attach(_))
-    );
-    match &args.worktree {
+/// `worktree` 子命令分流，必须早于 skill 扫描：`create` / `attach` 改写 `config.cwd`，而 skill 根 / 提示词 / 工具三者都从它派生。
+fn apply_worktree_cmd(
+    cmd: Option<&WorktreeCmd>,
+    mode: &Mode,
+    config: &mut config::Config,
+) -> WorktreeStartup {
+    let mut startup = WorktreeStartup {
+        name: None,
+        path: None,
+        note: None,
+    };
+    match cmd {
         Some(WorktreeCmd::Create(name)) => {
             let created = worktree::main_repo(&config.cwd)
                 .and_then(|repo| worktree::create(&repo.root, name.as_deref()));
             match created {
                 Ok(entry) => {
                     // 建树成功 ⇒ 与 `attach` 同点注入：工具 / 提示词 / skill 根都从新树派生。
-                    worktree_path = Some(entry.path.clone());
-                    worktree_name = Some(entry.name.clone());
+                    startup.path = Some(entry.path.clone());
+                    startup.name = Some(entry.name.clone());
                     config.cwd = entry.path.clone();
-                    worktree_note = stderr_is_human_facing().then(|| worktree_created_note(&entry));
+                    startup.note = stderr_is_human_facing().then(|| worktree_created_note(&entry));
 
                     // 起不了 TUI 就不起（管道 stdio 下 `enable_raw_mode` 必失败）：保持纯建树语义，打印结果后 exit 0。
-                    if matches!(args.mode, Mode::Interactive) && !tui_available() {
+                    if matches!(mode, Mode::Interactive) && !tui_available() {
                         eprintln!("{}", worktree_exit_line(&entry.name));
                         eprintln!("路径：{}", entry.path.display());
                         if let Some(branch) = &entry.branch {
@@ -2860,9 +3291,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok((path, resolved)) => {
                     // 主仓根须在改写 `config.cwd` **之前**取（改后 cwd 已是树根）。
                     let main_root = worktree::main_repo(&config.cwd).ok().map(|r| r.root);
-                    worktree_path = Some(path.clone());
+                    startup.path = Some(path.clone());
                     config.cwd = path;
-                    worktree_name = Some(resolved);
+                    startup.name = Some(resolved);
                     // 项目级 `.yushan/`（skills / SYSTEM.md）是未跟踪文件，不随 `git worktree` 迁入 ⇒ 树内不可见。
                     if let Some(root) = main_root
                         && worktree::has_project_config(&root)
@@ -2883,20 +3314,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(cmd) => run_worktree_early(cmd, &config.cwd),
         None => {}
     }
+    startup
+}
 
-    // 进程级 help / worktree 子命令已早退；此处做一次启动期保留清理（不依赖 debug 开关，且在任何 sink 创建之前）。
-    let resolved_log_dir = logging::resolve_log_dir();
-    debug_log::sweep_default_logs(resolved_log_dir.as_ref());
-
-    // 会话目录 + `--resume` 解析必须在模型解析与 skill 扫描之前：meta 参与模型选择，且其工作区要在此注入 `config.cwd`。
-    let sessions_dir = sessions_dir();
-    let (resume_path, resume_meta) = resolve_resume(&args.resume, &sessions_dir);
-
-    // `--resume` 的工作区恢复：必须优先采用 meta 记录的工作区，绝不静默采用调用方 cwd（那会扩大可写根）；显式 create/attach 优先于记录。
+/// `--resume` 的工作区恢复：必须优先采用 meta 记录的工作区，绝不静默采用调用方 cwd（那会扩大可写根）；显式 create/attach 优先于记录。
+fn restore_resume_workspace(
+    explicit_binding: bool,
+    startup: &mut WorktreeStartup,
+    resume_meta: Option<&ys_session::SessionMeta>,
+    config: &mut config::Config,
+) {
     if explicit_binding {
         if let (Some(explicit), Some(recorded)) = (
-            worktree_path.as_deref(),
-            resume_meta.as_ref().and_then(|m| m.workspace.as_deref()),
+            startup.path.as_deref(),
+            resume_meta.and_then(|m| m.workspace.as_deref()),
         ) && !same_dir(explicit, recorded)
         {
             eprintln!(
@@ -2905,7 +3336,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 explicit.display()
             );
         }
-    } else if let Some(recorded) = resume_meta.as_ref().and_then(|m| m.workspace.clone()) {
+    } else if let Some(recorded) = resume_meta.and_then(|m| m.workspace.clone()) {
         if recorded.is_dir() {
             let name = recorded
                 .file_name()
@@ -2913,8 +3344,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| recorded.display().to_string());
             eprintln!("已恢复到工作树：{name}（{}）", recorded.display());
             config.cwd = recorded.clone();
-            worktree_name = Some(name);
-            worktree_path = Some(recorded);
+            startup.name = Some(name);
+            startup.path = Some(recorded);
         } else {
             eprintln!(
                 "记录的工作树已不存在（{}），本会话以共享工作区启动",
@@ -2922,8 +3353,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
+}
 
-    // 启动期扫描 skill：根顺序即优先级（project 在前）；诊断不由本模块打印，与 `toolset` 提示合并后走启动期提示通道。
+/// 启动期扫描的产物：skill 目录、角色与启动角色、state.json 与主题。
+struct StartupScan {
+    skill_diags: Vec<String>,
+    catalogue: skills::Catalogue,
+    role_diags: Vec<String>,
+    roles: std::sync::Arc<Vec<crate::roles::RoleDef>>,
+    start_role_def: Option<crate::roles::RoleDef>,
+    state_store: state::StateStore,
+    saved_state: state::AppState,
+    theme: ThemeKind,
+}
+
+/// 启动期扫描 skill / 角色并读 `state.json`；诊断不在这里打印，走启动期提示通道。
+fn scan_startup(
+    config: &mut config::Config,
+    agent_flag: Option<&str>,
+    resume_meta: Option<&ys_session::SessionMeta>,
+) -> StartupScan {
+    // 启动期扫描 skill：根顺序即优先级（project 在前）。
     let skill_roots = config::Config::default_skill_roots(&config.cwd);
     let skill_diags = config.load_skills(&skill_roots);
 
@@ -2935,51 +3385,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent_roots = config::Config::default_agent_roots(&config.cwd);
     let (role_defs, role_diags) = crate::roles::scan(&agent_roots);
     let roles: std::sync::Arc<Vec<crate::roles::RoleDef>> = std::sync::Arc::new(role_defs);
-    // `--agent <name>`：fail-closed（未知名 ⇒ 报错退出，**不进入回合**）；`general` / 空串 ⇒ 显式回 general。
-    let flag_agent: Option<Option<String>> = match args.agent.as_deref().map(str::trim) {
-        None => None,
-        Some("") | Some("general") => Some(None),
-        Some(name) => match crate::roles::find(&roles, name) {
-            Ok(def) => Some(Some(def.name.clone())),
-            Err(e) => {
-                eprintln!("{e}");
-                exit_with_debug(&mut None, 1);
-            }
-        },
-    };
-    // 启动角色真值：`--agent` 压过 `--resume` meta（D14）；`meta_agent` 是会话 meta 的应写值，`--agent` 不动它。
-    let (start_role, start_meta_agent) = match flag_agent {
-        Some(Some(name)) => (
-            Some(name),
-            resume_meta.as_ref().and_then(|m| m.agent.clone()),
-        ),
-        Some(None) => (None, resume_meta.as_ref().and_then(|m| m.agent.clone())),
-        None => {
-            let recorded = resume_meta.as_ref().and_then(|m| m.agent.clone());
-            let resolved = match recorded.as_deref() {
-                None => None,
-                Some(name) => match crate::roles::find(&roles, name) {
-                    Ok(def) => Some(def.name.clone()),
-                    Err(_) => {
-                        eprintln!("记录的角色 `{name}` 已不存在，以 general 恢复");
-                        None
-                    }
-                },
-            };
-            (resolved, recorded)
-        }
-    };
-    config.current_agent = start_role.clone();
-    config.meta_agent = start_meta_agent.clone();
-    let start_role_def = config
-        .current_agent
-        .as_deref()
-        .and_then(|name| crate::roles::find(&roles, name).ok().cloned());
-    config.role_model = start_role_def.as_ref().and_then(|d| d.model.clone());
-    config.role_effort = start_role_def
-        .as_ref()
-        .and_then(|d| d.effort.as_deref())
-        .and_then(|s| s.parse().ok());
+    let start_role_def = resolve_start_role(config, &roles, resume_meta, agent_flag);
 
     // 从 state.json 加载已保存的会话状态
     let state_store = state::StateStore::new();
@@ -2990,19 +3396,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_deref()
         .and_then(|s| ThemeKind::from_str(s).ok())
         .unwrap_or_default();
+    StartupScan {
+        skill_diags,
+        catalogue,
+        role_diags,
+        roles,
+        start_role_def,
+        state_store,
+        saved_state,
+        theme,
+    }
+}
 
-    // 模型解析（env 完整凭证 > resume meta > state.json > 首个有凭证），整条链是纯函数供启动期与运行期 `/resume` 共用。
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(worker_threads())
-        .enable_all()
-        .build()?;
+/// 注册两个 model factory（主模型 / 按模型名），并在 debug 开启时建适配器尝试读数路由器。
+fn configure_model_factories(
+    config: &mut config::Config,
+    debug: bool,
+) -> Option<debug_log::ModelTraceRouter> {
+    // 适配器尝试读数只在 debug 实际开启时注入：关闭路径保持零文件、零线程、零额外分配。
+    let model_trace = debug_log::debug_enabled(debug).then(debug_log::ModelTraceRouter::new);
+    // 注册 model factory（适配器特有的构建逻辑）
+    let trace_for_main = model_trace.clone();
+    config.set_model_factory(move |cfg| build_configured_model(cfg, trace_for_main.as_ref()));
+    // 按模型名构造（subagent 的 `model` 参数）。
+    config.set_model_factory_for(build_named_model);
+    model_trace
+}
 
-    if let Some(choice) = resolve_model_from_meta(&config, resume_meta.as_ref(), Some(&saved_state))
-    {
-        crate::apply_model_choice(&mut config, choice);
+/// 启动期模型解析：按优先级链写回 `config`（env 凭证 > resume meta > state.json > 首个有凭证）、恢复思考档位，并在缺模型名时拉一次目录；返回目录不可用时的降级提示。
+fn resolve_startup_models(
+    rt: &tokio::runtime::Runtime,
+    config: &mut config::Config,
+    resume_meta: Option<&ys_session::SessionMeta>,
+    saved_state: &state::AppState,
+    interactive: bool,
+) -> Result<Option<String>, String> {
+    if let Some(choice) = resolve_model_from_meta(config, resume_meta, Some(saved_state)) {
+        crate::apply_model_choice(config, choice);
     }
     // 思考档位随会话恢复，必须在 model factory 注册与首次 `build_model()` 之前。
-    restore_effort_from_meta(&mut config, resume_meta.as_ref());
+    restore_effort_from_meta(config, resume_meta);
 
     // 仍无模型名而端点凭证齐全 ⇒ 同步拉一次 `/v1/models` 取第一条：这是启动期唯一可能等网络的路径；拉不到则交互式降级、一次性硬失败。
     let mut catalog_hint: Option<String> = None;
@@ -3010,22 +3443,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let base = config.api_base.clone().unwrap_or_default();
         let key = config.api_key.clone().unwrap_or_default();
         let result = rt.block_on(provider::ProviderRegistry::fetch_models(&base, &key));
-        catalog_hint = apply_startup_catalog(
-            &mut config,
-            &base,
-            result,
-            matches!(args.mode, Mode::Interactive),
-        )?;
+        catalog_hint = apply_startup_catalog(config, &base, result, interactive)?;
     }
 
     // `-p` / `--json` 同步拉一次目录：单回合跑完即退，后台拉来不及送达，否则窗口会停在兜底值；失败不致命（静默降级，只落日志）。
-    if matches!(args.mode, Mode::Print(_) | Mode::Json(_))
+    if !interactive
         && let (Some(base), Some(key)) = (config.api_base.clone(), config.api_key.clone())
         && !base.is_empty()
     {
         match rt.block_on(provider::ProviderRegistry::fetch_models(&base, &key)) {
             provider::FetchModelsResult::Success(models) if !models.is_empty() => {
-                seed_catalog_only(&mut config, &base, models);
+                seed_catalog_only(config, &base, models);
             }
             provider::FetchModelsResult::Success(_) => {
                 // 空目录视同拉不到（与 `fetch_all` 的处理一致）。
@@ -3038,61 +3466,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    Ok(catalog_hint)
+}
 
-    // 窗口配置接线必须在 provider 恢复之后（`context_window()` 按 `config.model` 查表，恢复逻辑会改写它）。
-    let limits = resolve_limits(&config);
-    // 适配器尝试读数只在 debug 实际开启时注入：关闭路径保持零文件、零线程、零额外分配。
-    let model_trace = debug_log::debug_enabled(args.debug).then(debug_log::ModelTraceRouter::new);
+/// 装配期的全部产物：工厂、工具表 / agent、启动期提示与工作区绑定句柄。
+struct StartupAssembly {
+    factory: assembly::AgentFactory,
+    memory: Option<std::sync::Arc<ys_tools_memory::MemoryStore>>,
+    todo_store: std::sync::Arc<ys_tools_todo::TodoStore>,
+    agent: Agent,
+    subagent: subagent::SubagentSetup,
+    exec: ys_tools_basic::Exec,
+    tool_specs: Vec<(String, usize)>,
+    hint: Option<String>,
+    worktree_handle: app_loop::WorktreeHandle,
+    backgrounds: Option<BackgroundContext>,
+}
 
-    // 注册 model factory（适配器特有的构建逻辑）
-    let trace_for_main = model_trace.clone();
-    config.set_model_factory(move |cfg| build_configured_model(cfg, trace_for_main.as_ref()));
-
-    // 按模型名构造（subagent 的 `model` 参数）：未配置凭证 / 名字为空 ⇒ `None`，调用方必须 fail-closed，绝不回退到父模型。
-    config.set_model_factory_for(move |cfg, name, effort| {
-        if name.is_empty() {
-            return None;
-        }
-        let base = cfg.api_base.as_ref()?;
-        let key = cfg.api_key.as_ref()?;
-        let compat = cfg.current_compat();
-        // 角色 `effort` 优先于本 config 的有效强度（`/effort` > 角色 > 配置默认），与 `effective_reasoning_effort` 同源。
-        let effective_effort = effort
-            .map(str::to_owned)
-            .or_else(|| cfg.effective_reasoning_effort());
-        // 门控与折叠都按**本次构造的**模型名判：同一 provider 上的不同代际取值集合不同。
-        let reasoning_effort = reasoning_effort_for(&compat, name, effective_effort.as_deref());
-        let disable_thinking = cfg.disable_thinking();
-        let retry = cfg.model_retry();
-        let timeout = cfg.model_timeout();
-        let mut model = OpenAICompatibleModel::new(OpenAICompatibleConfig {
-            api_base: base.clone(),
-            api_key: key.clone(),
-            model: name.to_string(),
-            // 同主工厂：不设输出上限，交由 provider 自身的模型上限。
-            max_tokens: None,
-            temperature: Some(0.7),
-            reasoning_effort,
-            disable_thinking,
-            compat,
-        })
-        .with_retry(RetryConfig {
-            max_attempts: retry.max_attempts,
-            base_delay_ms: retry.base_delay_ms,
-            max_delay_ms: retry.max_delay_ms,
-        })
-        .with_timeouts(TimeoutConfig {
-            connect_secs: timeout.connect_secs,
-            idle_secs: timeout.idle_secs,
-        })
-        .with_logger(std::sync::Arc::new(|msg: &str| crate::logging::log(msg)));
-        for (header, value) in cfg.request_headers() {
-            model = model.with_extra_header(&header, &value);
-        }
-        Some(Box::new(model))
-    });
-
-    // 装配工厂：工具表 / `working_dir` / system prompt 三者同源于 `workspace`，启动路径与会话内 `/resume` 共用这一份序列（先探测装工具，再由工具表派生提示词清单）。
+/// 装配工厂与 agent（工具表 / `working_dir` / system prompt 三者同源于 `workspace`），并汇总启动期提示。
+#[allow(clippy::too_many_arguments)]
+fn assemble_startup(
+    config: &config::Config,
+    interactive: bool,
+    catalogue: skills::Catalogue,
+    limits: ys_component::RunLimits,
+    resume_path: Option<&Path>,
+    roles: std::sync::Arc<Vec<crate::roles::RoleDef>>,
+    start_role_def: Option<&crate::roles::RoleDef>,
+    skill_diags: &[String],
+    role_diags: &[String],
+    catalog_hint: Option<String>,
+    worktree: &WorktreeStartup,
+) -> Result<StartupAssembly, Box<dyn std::error::Error>> {
     let workspace = config.cwd.clone();
     // web 配置与模型配置无关：`from_env()` 只读 env 一次并冻结，无副作用到「清理」为止。
     let web = WebConfig::from_env();
@@ -3104,7 +3509,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 后台命令上下文：注册表建一次随工厂冻结、随接线器共享，会话 id 住共享槽（工具表是建表期产物，id 只能运行时读）。
     let bg_root = BackgroundTasks::default_root();
-    let backgrounds = if matches!(args.mode, Mode::Interactive) {
+    let backgrounds = if interactive {
         let tasks = std::sync::Arc::new(BackgroundTasks::new(bg_root.clone(), BgLimits::default()));
         // 完成正文的渲染回调（进程级装一次）：未装载时清扫不投递（回 `Pending`）。
         tasks.set_completion_renderer(ys_tools_basic::render_completion);
@@ -3122,282 +3527,182 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 落盘目录清理：只删超龄文件（默认档可能被同机并行的另一实例共用），与是否挂载无关。
     sweep_bg_root(&bg_root, BG_MAX_AGE);
 
-    // 跨会话记忆三个模式都读真实路径（记忆的意义就是跨会话）；开关关 ⇒ `None`，不读不写盘。
-    let memory = config
-        .memory_enabled()
-        .then(|| ys_tools_memory::MemoryStore::open(&config::Config::memory_roots(&workspace)));
-    let factory = assembly::AgentFactory::new(
+    let (factory, memory) = build_factory(
+        config,
         web,
         catalogue,
         limits,
-        config.max_turn_duration(),
         subagents_dir,
-        // 清单只有 TUI 落盘（`-p` / `--json` 是纯内存会话）；新会话文件名要等 `Wiring` 建好，故这里只给恢复路径。
-        ys_tools_todo::TodoStore::open(if matches!(args.mode, Mode::Interactive) {
-            resume_path.as_deref()
-        } else {
-            None
-        }),
-        memory.clone(),
-        roles.clone(),
+        backgrounds.as_ref(),
+        resume_path,
+        interactive,
+        &workspace,
+        roles,
     );
-    let factory = match &backgrounds {
-        Some(context) => factory.with_backgrounds(context.clone()),
-        None => factory,
-    };
-    // 信道只由外部通道声明（如 weixin 桥的 `YUSHAN_CHANNEL`）；终端下路为空，提示词一字不变。
-    let factory = factory.with_channel(config::channel_from_env());
     // 清单真值的生产路径句柄：`todo` 工具持的就是这份 `Arc`（`Arc` 身份不变，改名不影响已发出的句柄）。
     let todo_store = factory.todo();
     // 一次装配：工具表 / working_dir / system prompt 三者同源于 `workspace`。
     let assembly::BuiltAgent {
-        mut agent,
+        agent,
         subagent,
         limits: agent_limits,
         hint: tool_hint,
         exec,
         tool_specs,
         ..
-    } = factory.build_role(&workspace, start_role_def.as_ref())?;
+    } = factory.build_role(&workspace, start_role_def)?;
 
     // 启动期提示合并成一条（多行、绝不互相覆盖）：TUI → `Outbound::Output`，`-p` / `--json` → stderr。
     let memory_hint = memory.as_ref().and_then(|store| store.take_degraded_hint());
     let hint = startup_hints(
         tool_hint,
-        &skill_diags,
-        &role_diags,
+        skill_diags,
+        role_diags,
         custom_prompt_note(&workspace, config.skills.len()),
         fixed_cost_note(&agent_limits),
         memory_hint,
     );
 
     // 建树告知并入同一条启动期提示：不进 stderr，因为 TUI 起屏前写 stderr 会在退出 alt-screen 后变成残渣。
-    let hint = with_worktree_note(hint, worktree_note);
+    let hint = with_worktree_note(hint, worktree.note.clone());
 
     // 目录拉不到的降级告知（仅 TUI；一次性模式已在模型解析处硬失败）放在最前。
     let hint = with_catalog_hint(hint, catalog_hint);
 
     // 工作区绑定快照：运行期可变（会话内 `/resume` 切树），故退出行与回合末 meta 都经此句柄读。
-    let worktree_binding = worktree_name
+    let worktree_binding = worktree
+        .name
         .clone()
-        .zip(worktree_path.clone())
+        .zip(worktree.path.clone())
         .map(|(name, path)| app_loop::WorktreeBinding { name, path });
     let worktree_handle = app_loop::WorktreeHandle::new(worktree_binding);
 
+    Ok(StartupAssembly {
+        factory,
+        memory,
+        todo_store,
+        agent,
+        subagent,
+        exec,
+        tool_specs,
+        hint,
+        worktree_handle,
+        backgrounds,
+    })
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 模式与 `--resume` 必须在一切之前确定（决定事件消费者 / sink / 会话形态）。
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let args = parse_args(&argv)?;
+
+    print_early_mode(&args.mode);
+
+    let mut config = load_startup_config()?;
+
+    // 共享工作区（进程启动目录）：必须在 `attach` 改写 `config.cwd` 之前捕获 —— 会话内切回「无工作区记录」的会话时只能用它。
+    let shared_workspace = config.cwd.clone();
+
+    // 用户是否显式指定了工作树（`create` / `attach`）：显式者优先于 meta 记录，哪怕结果是回退到共享工作区。
+    let explicit_binding = matches!(
+        &args.worktree,
+        Some(WorktreeCmd::Create(_) | WorktreeCmd::Attach(_))
+    );
+    let mut worktree = apply_worktree_cmd(args.worktree.as_ref(), &args.mode, &mut config);
+
+    // 进程级 help / worktree 子命令已早退；此处做一次启动期保留清理（不依赖 debug 开关，且在任何 sink 创建之前）。
+    let resolved_log_dir = logging::resolve_log_dir();
+    debug_log::sweep_default_logs(resolved_log_dir.as_ref());
+
+    // 会话目录 + `--resume` 解析必须在模型解析与 skill 扫描之前：meta 参与模型选择，且其工作区要在此注入 `config.cwd`。
+    let sessions_dir = sessions_dir();
+    let (resume_path, resume_meta) = resolve_resume(&args.resume, &sessions_dir);
+
+    restore_resume_workspace(
+        explicit_binding,
+        &mut worktree,
+        resume_meta.as_ref(),
+        &mut config,
+    );
+
+    let scan = scan_startup(&mut config, args.agent.as_deref(), resume_meta.as_ref());
+
+    // 模型解析（env 完整凭证 > resume meta > state.json > 首个有凭证），整条链是纯函数供启动期与运行期 `/resume` 共用。
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads())
+        .enable_all()
+        .build()?;
+
+    let catalog_hint = resolve_startup_models(
+        &rt,
+        &mut config,
+        resume_meta.as_ref(),
+        &scan.saved_state,
+        matches!(args.mode, Mode::Interactive),
+    )?;
+
+    // 窗口配置接线必须在 provider 恢复之后（`context_window()` 按 `config.model` 查表，恢复逻辑会改写它）。
+    let limits = resolve_limits(&config);
+    let model_trace = configure_model_factories(&mut config, args.debug);
+
+    // 装配工厂与 agent（工具表 / `working_dir` / system prompt 三者同源于 `workspace`）。
+    let mut asm = assemble_startup(
+        &config,
+        matches!(args.mode, Mode::Interactive),
+        scan.catalogue,
+        limits,
+        resume_path.as_deref(),
+        scan.roles,
+        scan.start_role_def.as_ref(),
+        &scan.skill_diags,
+        &scan.role_diags,
+        catalog_hint,
+        &worktree,
+    )?;
+
+    let json = matches!(&args.mode, Mode::Json(_));
     match args.mode {
-        Mode::Print(task) => {
-            // 无 TUI → 启动期降级提示照旧走 stderr（设计 §5 输出三分）。
-            if let Some(hint) = &hint {
-                eprintln!("{hint}");
-            }
-            // 与 TUI 的 `Request::Prompt` 同一套展开；标题素材在展开之前留底（C3）。
-            let (raw_task, task) = raw_and_expanded_task(task, &config.skills);
-            let (sink, mut rx) =
-                ChannelSink::new(channel_capacity(), LifecyclePolicy::StopWhenConsumerGone);
-            // 装箱前取读数句柄：装箱后仍能读到终态背压计数。
-            let stats_handle = sink.stats_handle();
-            let model = config.build_model();
-            let mut wiring = rt.block_on(async {
-                match resume_path.clone() {
-                    Some(p) => Wiring::resume(model, Box::new(sink), sessions_dir.clone(), p).await,
-                    None => {
-                        Wiring::persistent_new(model, Box::new(sink), sessions_dir.clone()).await
-                    }
-                }
-            })?;
-            attach_background_context(&mut wiring);
-            persist_channel(&rt, &mut wiring);
-            // `remember` 的 `source` 取当前会话 id：不挂后台上下文的入口由这里同步。
-            factory.sync_session(ys_wiring::session_id_for(wiring.session_path()));
-            if let Some(recovery) = wiring.take_recovery() {
-                eprintln!("{}", capabilities::session_recovery_notice(recovery));
-            }
-            let debug_session_id = ys_wiring::session_id_for(wiring.session_path());
-            let mut debug = debug_log::open_enabled(
-                args.debug,
-                wiring.session_path(),
-                resolved_log_dir.as_ref(),
-            );
-            if let Some(sink) = debug.as_mut() {
-                if let Some(trace) = &model_trace {
-                    trace.attach(sink.handle(), debug_session_id.clone());
-                }
-                emit_run_start(
-                    sink,
-                    &config,
-                    wiring.session_path(),
-                    &debug_session_id,
-                    &tool_specs,
-                );
-            }
-            let mut observed_rounds = 0u32;
-            let result = match rt.block_on(run_print_mode(
-                &mut agent,
-                &mut wiring,
-                &mut rx,
-                task,
-                config.max_turn_duration(),
-                &stats_handle,
-                args.stats,
-                &config,
-                Some(&subagent),
-                &todo_store,
-                memory.as_deref(),
-                debug.as_mut(),
-                &debug_session_id,
-                &mut observed_rounds,
-            )) {
-                Ok(result) => result,
-                // 失败路径的退出也必须经过收尾：否则队列尾部与 `run_end` 会丢。
-                Err(e) => {
-                    eprintln!("Error: {e:?}");
-                    exit_with_run_end(&mut debug, "RunFailed", observed_rounds, 1, None);
-                }
-            };
-            // 单回合模式不换工作区，但退出行 / meta 仍从同一句柄读（与 TUI 路径同源）。
-            let binding = worktree_handle.get();
-            if let Err(e) = rt.block_on(persist_single_turn(
-                &mut wiring,
-                &raw_task,
-                config.provider.as_deref(),
-                binding.as_ref(),
-                Some(config.cwd.as_path()),
-                &result,
-            )) {
-                eprintln!("Error: {e:?}");
-                exit_with_run_end(
-                    &mut debug,
-                    "RunFailed",
-                    result.rounds,
-                    1,
-                    Some(&result.usage),
-                );
-            }
-            // 预算到点 ⇒ 非零退出（正常完成路径退出码不变）。
-            let code = single_turn_exit_code(&result);
-            exit_with_run_end(
-                &mut debug,
-                "RunFinished",
-                result.rounds,
-                code,
-                Some(&result.usage),
-            );
-        }
-        Mode::Json(task) => {
-            // 同 `-p`：无 TUI → stderr（**绝不能**混进 stdout 的逐行 Envelope）。
-            if let Some(hint) = &hint {
-                eprintln!("{hint}");
-            }
-            let (raw_task, task) = raw_and_expanded_task(task, &config.skills);
-            let (sink, mut rx) =
-                ChannelSink::new(channel_capacity(), LifecyclePolicy::StopWhenConsumerGone);
-            let stats_handle = sink.stats_handle();
-            let model = config.build_model();
-            let mut wiring = rt.block_on(async {
-                match resume_path.clone() {
-                    Some(p) => Wiring::resume(model, Box::new(sink), sessions_dir.clone(), p).await,
-                    None => {
-                        Wiring::persistent_new(model, Box::new(sink), sessions_dir.clone()).await
-                    }
-                }
-            })?;
-            attach_background_context(&mut wiring);
-            persist_channel(&rt, &mut wiring);
-            // `remember` 的 `source` 取当前会话 id：不挂后台上下文的入口由这里同步。
-            factory.sync_session(ys_wiring::session_id_for(wiring.session_path()));
-            if let Some(recovery) = wiring.take_recovery() {
-                eprintln!("{}", capabilities::session_recovery_notice(recovery));
-            }
-            let debug_session_id = ys_wiring::session_id_for(wiring.session_path());
-            let mut debug = debug_log::open_enabled(
-                args.debug,
-                wiring.session_path(),
-                resolved_log_dir.as_ref(),
-            );
-            if let Some(sink) = debug.as_mut() {
-                if let Some(trace) = &model_trace {
-                    trace.attach(sink.handle(), debug_session_id.clone());
-                }
-                emit_run_start(
-                    sink,
-                    &config,
-                    wiring.session_path(),
-                    &debug_session_id,
-                    &tool_specs,
-                );
-            }
-            let mut observed_rounds = 0u32;
-            let result = match rt.block_on(run_json_mode(
-                &mut agent,
-                &mut wiring,
-                &mut rx,
-                task,
-                config.max_turn_duration(),
-                &stats_handle,
-                args.stats,
-                &config,
-                Some(&subagent),
-                &todo_store,
-                memory.as_deref(),
-                debug.as_mut(),
-                &debug_session_id,
-                &mut observed_rounds,
-            )) {
-                Ok(result) => result,
-                Err(e) => {
-                    eprintln!("Error: {e:?}");
-                    exit_with_run_end(&mut debug, "RunFailed", observed_rounds, 1, None);
-                }
-            };
-            let binding = worktree_handle.get();
-            if let Err(e) = rt.block_on(persist_single_turn(
-                &mut wiring,
-                &raw_task,
-                config.provider.as_deref(),
-                binding.as_ref(),
-                Some(config.cwd.as_path()),
-                &result,
-            )) {
-                eprintln!("Error: {e:?}");
-                exit_with_run_end(
-                    &mut debug,
-                    "RunFailed",
-                    result.rounds,
-                    1,
-                    Some(&result.usage),
-                );
-            }
-            // 预算到点 ⇒ 非零退出（正常完成路径退出码不变）。
-            let code = single_turn_exit_code(&result);
-            exit_with_run_end(
-                &mut debug,
-                "RunFinished",
-                result.rounds,
-                code,
-                Some(&result.usage),
-            );
-        }
+        Mode::Print(task) | Mode::Json(task) => run_one_shot(
+            json,
+            task,
+            &rt,
+            &config,
+            resume_path.as_deref(),
+            &sessions_dir,
+            args.debug,
+            args.stats,
+            resolved_log_dir.as_ref(),
+            model_trace.as_ref(),
+            &asm.tool_specs,
+            &mut asm.agent,
+            &asm.subagent,
+            &asm.factory,
+            &asm.todo_store,
+            asm.memory.as_deref(),
+            asm.hint.as_deref(),
+            &asm.worktree_handle,
+        )?,
         Mode::Interactive => {
             // TUI 模式下提示走 transcript 而非 stderr：起屏前写 stderr 的行会在退出 alt-screen 后成为残渣。
             run_interactive(
                 rt,
                 config,
-                state_store,
-                theme,
-                agent,
-                subagent,
-                factory,
-                exec,
-                hint,
+                scan.state_store,
+                scan.theme,
+                asm.agent,
+                asm.subagent,
+                asm.factory,
+                asm.exec,
+                asm.hint,
                 sessions_dir,
                 resume_path,
-                worktree_handle,
+                asm.worktree_handle,
                 shared_workspace,
                 args.debug,
                 resolved_log_dir.as_ref(),
                 model_trace,
-                tool_specs,
-                backgrounds,
+                asm.tool_specs,
+                asm.backgrounds,
             )?;
         }
         // `main` 在 `parse_args` 之后立即打印并退出，不应到达此处。

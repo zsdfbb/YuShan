@@ -245,7 +245,7 @@ enum Segment {
 /// 把待执行工具切成「连续只读段 + 串行屏障」；边界定在 `pending` 上，registry 未命中归非安全（需自成段以回喂 not found）。
 fn split_segments(
     pending: &[usize],
-    tool_calls: &[(ys_core::ToolCallId, String, serde_json::Value)],
+    tool_calls: &[PendingCall],
     registry: &ToolRegistry,
 ) -> Vec<Segment> {
     let mut segments: Vec<Segment> = Vec::new();
@@ -259,7 +259,7 @@ fn split_segments(
 
     for &i in pending {
         let safe = registry
-            .get(&tool_calls[i].1)
+            .get(&tool_calls[i].name)
             .is_some_and(|t| t.is_concurrency_safe());
         if safe {
             run.push(i);
@@ -301,6 +301,1083 @@ async fn call_one(
     }
 }
 
+/// 回合级累计账务：终局 `RunResult` 由它与 `stop_reason` / `final_message` 拼出。
+#[derive(Clone, Default)]
+struct TurnState {
+    rounds: u32,
+    total_usage: Usage,
+    cache_reading: Option<(u32, u32)>,
+    compaction_usage: Usage,
+}
+
+impl TurnState {
+    /// 发终局 `RunFinished` 并交出 `RunResult`；`stop_reason` 同时进事件与结果，须先克隆再 move。
+    async fn finish(
+        &self,
+        events: &mut dyn ys_event::EventSink,
+        stop_reason: StopReason,
+        final_message: Option<Message>,
+    ) -> Result<RunResult, LoopError> {
+        emit(
+            events,
+            AgentEvent::RunFinished {
+                stop_reason: stop_reason.clone(),
+                usage: self.total_usage.clone(),
+                rounds: self.rounds,
+            },
+        )
+        .await
+        .map_err(LoopError::Event)?;
+        Ok(RunResult {
+            stop_reason,
+            usage: self.total_usage.clone(),
+            cache_reading: self.cache_reading,
+            compaction_usage: self.compaction_usage.clone(),
+            rounds: self.rounds,
+            final_message,
+        })
+    }
+}
+
+/// 一轮的推进结论。
+enum RoundFlow {
+    /// 回主循环继续下一轮。
+    Continue,
+    /// 回合已收场。
+    Return(RunResult),
+}
+
+/// 一次模型调用的结果：`Err` 已发 `RunFailed`，调用方直接上抛。
+enum ModelOutcome {
+    Response(ys_model::ModelResponse),
+    /// 中止：`RunFinished` 已发，直接交出该结果。
+    Finished(RunResult),
+    Failed(LoopError),
+}
+
+/// 待执行的一次工具调用。
+struct PendingCall {
+    id: ys_core::ToolCallId,
+    name: String,
+    args: serde_json::Value,
+}
+
+/// 「闷头干活」提醒的回合内状态。
+struct NarrationState {
+    threshold: usize,
+    silent_tool_calls: usize,
+    nudge: bool,
+}
+
+/// A4 批处理提醒的回合内状态。
+struct BatchNudgeState {
+    next_at: usize,
+    cumulative_tool_calls: usize,
+    nudge: bool,
+    /// 置 `nudge` 时的阈值：触发当下就被翻倍，须当场存旧值供 `AdviceInjected.threshold` 上报。
+    threshold: Option<usize>,
+}
+
+/// A6 轮数软提醒的回合内状态。
+struct SoftRoundState {
+    next_at: usize,
+    advice: bool,
+    /// 置 `advice` 时用的阈值（翻倍前的值），供 `AdviceInjected.threshold` 用。
+    threshold: Option<usize>,
+}
+
+/// 一次性的重试闸：空响应催促、纯文本截断续写各只能放行一次。
+struct RetryGates {
+    empty_retried: bool,
+    truncated_continued: bool,
+}
+
+/// 回合内不进 `RunResult` 的全部状态：提醒账务、一次性闸、收卷轮标记与连续错误计数。
+struct TurnScratch {
+    /// 收卷轮状态：只进一次 —— 收卷轮保留原工具表，模型仍可能发工具调用，无此闸则上限形同虚设。
+    final_report: Option<FinalReportCause>,
+    /// 墙钟起点：回合开始处取一次，之后只读。`wall_clock: None` 时永不使用。
+    turn_started: Instant,
+    /// 「闷头干活」计数：本回合连续多少次工具调用而无正文；只有 harness 数得出。阀值 0 = 关闭。
+    narration: NarrationState,
+    /// A4 批处理提醒：累计调用数到阈值且 `tpr < 1.5` 才触发并翻倍阈值；阈值 0 = 关闭。
+    batch: BatchNudgeState,
+    /// A6 轮数软提醒：到阈值后在下一轮请求末尾补一条，触发后阈值 ×2（每回合重置）；不落 session、不中断回合，0 = 关闭。
+    soft: SoftRoundState,
+    gates: RetryGates,
+    /// 回合级工具输出闸门的下界锚：必须在 Step 2 append 用户消息之前取，否则用户消息会被当可降级对象。
+    turn_start: usize,
+    consecutive_errors: HashMap<String, u32>,
+}
+
+impl TurnScratch {
+    fn new(ctx: &RuntimeContext<'_>) -> Self {
+        Self {
+            final_report: None,
+            turn_started: Instant::now(),
+            narration: NarrationState {
+                threshold: ctx.limits.narration_silence_tool_calls,
+                silent_tool_calls: 0,
+                nudge: false,
+            },
+            batch: BatchNudgeState {
+                next_at: ctx.limits.batch_nudge_at_tool_calls,
+                cumulative_tool_calls: 0,
+                nudge: false,
+                threshold: None,
+            },
+            soft: SoftRoundState {
+                next_at: ctx.limits.soft_round_advice_at,
+                advice: false,
+                threshold: None,
+            },
+            gates: RetryGates {
+                empty_retried: false,
+                truncated_continued: false,
+            },
+            turn_start: ctx.session.messages().len(),
+            consecutive_errors: HashMap::new(),
+        }
+    }
+}
+
+mod steps {
+    use super::*;
+
+    impl BasicLoop {
+        /// Step 4：到点检查 —— 已在收卷轮则无条件收场；未到点则继续；首次到点且配了 `final_report_prompt` 则转为收卷轮，否则原样切断。
+        pub(super) async fn enter_round_or_finish(
+            ctx: &mut RuntimeContext<'_>,
+            state: &TurnState,
+            final_report: &mut Option<FinalReportCause>,
+            turn_started: Instant,
+        ) -> Result<Option<RunResult>, LoopError> {
+            let reached = final_report
+                .or_else(|| deadline_reached(&ctx.limits, state.rounds, turn_started.elapsed()));
+            if let Some(cause) = reached {
+                // 1 或 3-未配：直接收场。只有「首次到点 **且** 配了提示词」才放行。
+                let enter_final_report =
+                    final_report.is_none() && ctx.limits.final_report_prompt.is_some();
+                if !enter_final_report {
+                    let stop_reason = match cause {
+                        FinalReportCause::MaxRounds => StopReason::MaxRounds,
+                        // 墙钟到点不是故障也不是用户取消，但本仓无专门的预算变体，故取 `Cancelled`（与子 agent watchdog 同口径）。
+                        FinalReportCause::WallClock => StopReason::Cancelled,
+                    };
+                    return Ok(Some(state.finish(ctx.events, stop_reason, None).await?));
+                }
+                // 首次到点 ⇒ 本轮转为收卷轮，往下走正常的请求组装。
+                *final_report = Some(cause);
+            }
+            Ok(None)
+        }
+
+        /// Step 4b：自动压缩触发判定；`plan()` 是纯同步函数、不碰 model，且必须留在 Step 6 的 `complete` 之前（否则会消费测试里的 MockModel 队列）。
+        pub(super) async fn auto_compact_if_needed(
+            ctx: &mut RuntimeContext<'_>,
+            rounds: u32,
+            compaction: &mut Usage,
+        ) -> Result<(), LoopError> {
+            let policy = &ctx.limits.compaction;
+            let window = ctx.limits.context_window;
+            // 每回合固定开销每次请求都要重发、会话里数不到，但真实占着窗口 ⇒ 判定必须算进去，否则压缩系统性晚触发。
+            let fixed = ctx.limits.fixed_prompt_tokens;
+            let estimated = crate::token::estimate_session_tokens(ctx.session.messages());
+            let trigger = policy.trigger_at(window);
+
+            // `fixed >= trigger` ⇒ 直接跳过压缩：固定开销永远压不掉，硬压只会每轮空转并白烧一次摘要调用；此早退只属于自动路径。
+            if fixed < trigger && estimated + fixed > trigger {
+                run_compaction(ctx, rounds, compaction).await?;
+            }
+            Ok(())
+        }
+
+        /// 补一条仅本轮可见的提醒消息并上报 `AdviceInjected`。
+        pub(super) async fn inject_advice(
+            events: &mut dyn ys_event::EventSink,
+            messages: &mut Arc<Vec<Message>>,
+            rounds: u32,
+            kind: AdviceKind,
+            text: String,
+            threshold: Option<usize>,
+        ) -> Result<(), LoopError> {
+            Arc::make_mut(messages).push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text }],
+            });
+            emit(
+                events,
+                AgentEvent::AdviceInjected {
+                    kind,
+                    round: rounds,
+                    threshold,
+                },
+            )
+            .await
+            .map_err(LoopError::Event)?;
+            Ok(())
+        }
+
+        /// Step 5：组装本轮 `ModelRequest`，按 `narration > A4 > A6` 至多注入一条提醒；收卷轮指令优先且作废三条提醒。
+        pub(super) async fn build_round_request(
+            ctx: &mut RuntimeContext<'_>,
+            rounds: u32,
+            final_report: Option<FinalReportCause>,
+            narration: &mut NarrationState,
+            batch: &mut BatchNudgeState,
+            soft: &mut SoftRoundState,
+        ) -> Result<ModelRequest, LoopError> {
+            let tools = ctx.registry.shared_specs();
+            // 提醒只影响本轮请求、不落 session；优先级 `narration > A4 > A6`，每轮至多一条，未选中的保留到下一轮。
+            let mut request_messages = ctx.session.shared_messages();
+            // 收卷轮指令优先级最高且作废三条提醒：同形保留 tools 以保前缀缓存，多带它们只会稀释「现在交卷」。
+            if let Some(cause) = final_report {
+                let hint = match cause {
+                    FinalReportCause::MaxRounds => "the round budget for this task is exhausted",
+                    FinalReportCause::WallClock => "the time budget for this task is exhausted",
+                };
+                let text = format!(
+                    "{}\n\nHarness hint: {hint}. Stop investigating now — do not call any \
+                     more tools. Report what you already found: answer the question first, \
+                     then list the concrete findings you have (file:line and the fact), and \
+                     name anything you could not confirm. This is your final answer.",
+                    ctx.limits
+                        .final_report_prompt
+                        .as_deref()
+                        .unwrap_or_default()
+                );
+                // 收卷轮是无条件注入（预算已到点），归因看终局的 `stop_reason`。
+                Self::inject_advice(
+                    ctx.events,
+                    &mut request_messages,
+                    rounds,
+                    AdviceKind::FinalReport,
+                    text,
+                    None,
+                )
+                .await?;
+                narration.nudge = false;
+                batch.nudge = false;
+                soft.advice = false;
+            } else if narration.nudge {
+                // narration 到阀后把计数清零（不翻倍），故 `silence_threshold` 全程不变，直接读即本次触发值。
+                let threshold = Some(narration.threshold);
+                Self::inject_advice(
+                    ctx.events,
+                    &mut request_messages,
+                    rounds,
+                    AdviceKind::Narration,
+                    NARRATION_NUDGE_PROMPT.to_string(),
+                    threshold,
+                )
+                .await?;
+                narration.nudge = false;
+            } else if batch.nudge {
+                let threshold = batch.threshold;
+                Self::inject_advice(
+                    ctx.events,
+                    &mut request_messages,
+                    rounds,
+                    AdviceKind::Batch,
+                    BATCH_NUDGE_PROMPT.to_string(),
+                    threshold,
+                )
+                .await?;
+                batch.nudge = false;
+            } else if soft.advice {
+                let threshold = soft.threshold;
+                Self::inject_advice(
+                    ctx.events,
+                    &mut request_messages,
+                    rounds,
+                    AdviceKind::SoftRound,
+                    SOFT_ROUND_ADVICE.to_string(),
+                    threshold,
+                )
+                .await?;
+                soft.advice = false;
+            }
+            Ok(ModelRequest {
+                messages: request_messages,
+                tools,
+                system: ctx.system_prompt.clone(),
+                boundary: ctx.boundary.clone(),
+                // 主轮思考开关：`None` = 不干预；只改开关不改强度（强度冻在 model 实例里）。
+                thinking: ctx
+                    .limits
+                    .main_disable_thinking
+                    .filter(|want_off| *want_off)
+                    .map(|_| ThinkingOverride::off()),
+                ..Default::default()
+            })
+        }
+
+        /// Step 6：调用 model；`stream_interrupt_retries` 的流中断重试必须先发 `ModelStreamDiscarded` 让消费端丢掉已收增量，会话未 append 故幂等。
+        pub(super) async fn call_model_with_retries(
+            ctx: &mut RuntimeContext<'_>,
+            state: &TurnState,
+            request: &ModelRequest,
+        ) -> Result<ModelOutcome, LoopError> {
+            let mut stream_retries_left = ctx.limits.stream_interrupt_retries;
+            let response = loop {
+                let mut forwarder = Forwarder { sink: ctx.events };
+                match ctx.model.complete(request.clone(), &mut forwarder).await {
+                    // 只对 `StreamInterrupted` 重试：`Provider` 已含适配器退避耗尽，整梯重来会把预算乘一遍。
+                    Err(ys_model::ModelError::StreamInterrupted(reason))
+                        if stream_retries_left > 0 =>
+                    {
+                        stream_retries_left -= 1;
+                        // 告知消费端本轮已发出的流式增量作废，重发从头开始；`reason` 原样带错误文本供归因。
+                        emit(ctx.events, AgentEvent::ModelStreamDiscarded { reason })
+                            .await
+                            .map_err(LoopError::Event)?;
+                        continue;
+                    }
+                    other => break other,
+                }
+            };
+            Self::settle_model_response(ctx, state, response).await
+        }
+
+        /// 把模型调用结果分流：正常响应、中止（先 append partial 再收场）、失败（先发 `RunFailed`）。
+        pub(super) async fn settle_model_response(
+            ctx: &mut RuntimeContext<'_>,
+            state: &TurnState,
+            response: Result<ys_model::ModelResponse, ys_model::ModelError>,
+        ) -> Result<ModelOutcome, LoopError> {
+            match response {
+                Ok(response) => Ok(ModelOutcome::Response(response)),
+                // 中止**不是故障** ⇒ 不发 `RunFailed`，以 `Cancelled` 收场。
+                Err(ys_model::ModelError::Cancelled { partial }) => {
+                    let total_usage = state.total_usage.clone();
+                    let rounds = state.rounds;
+                    // 顺序不可颠倒：先追加部分输出再收场，否则消费端已认为回合结束 ⇒ 部分输出丢失。
+                    let final_message = partial.clone();
+                    if let Some(partial) = partial {
+                        ctx.session
+                            .append(partial)
+                            .await
+                            .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
+                    }
+                    emit(
+                        ctx.events,
+                        AgentEvent::RunFinished {
+                            stop_reason: StopReason::Cancelled,
+                            usage: total_usage.clone(),
+                            rounds,
+                        },
+                    )
+                    .await
+                    .map_err(LoopError::Event)?;
+                    Ok(ModelOutcome::Finished(RunResult {
+                        stop_reason: StopReason::Cancelled,
+                        usage: total_usage,
+                        cache_reading: state.cache_reading,
+                        compaction_usage: state.compaction_usage.clone(),
+                        rounds,
+                        final_message,
+                    }))
+                }
+                Err(e) => {
+                    // 返回错误前先发 RunFailed（终止事件不变量）；同步闭包内无法 await，故 emit 提到闭包外。
+                    let _ = emit(
+                        ctx.events,
+                        AgentEvent::RunFailed {
+                            error: e.to_string(),
+                        },
+                    )
+                    .await;
+                    Ok(ModelOutcome::Failed(LoopError::Model(e)))
+                }
+            }
+        }
+
+        /// Step 7：累计本轮 usage 与缓存读数并上报 `RoundUsage`。
+        pub(super) async fn record_round_usage(
+            ctx: &mut RuntimeContext<'_>,
+            state: &mut TurnState,
+            usage: &Usage,
+        ) -> Result<(), LoopError> {
+            // 先复制本轮 usage 再累加：`RoundUsage` 上报单轮消耗，`total_usage` 是回合累计。
+            let round_usage = usage.clone();
+            if let Some((hit, miss)) = round_usage.cache_split() {
+                state.cache_reading = Some(match state.cache_reading {
+                    Some((h, m)) => (h.saturating_add(hit), m.saturating_add(miss)),
+                    None => (hit, miss),
+                });
+            }
+            state.total_usage = state.total_usage.clone() + usage.clone();
+            // 逐轮 usage 上报固定在 `RoundStarted` 之后、`ToolCall` / `RunFinished` 之前；走 `emit()` 异步慢路径。
+            emit(
+                ctx.events,
+                AgentEvent::RoundUsage {
+                    purpose: RoundPurpose::Turn,
+                    round: state.rounds,
+                    usage: round_usage,
+                },
+            )
+            .await
+            .map_err(LoopError::Event)?;
+            Ok(())
+        }
+
+        /// 拼接 assistant 消息里的全部文本块（作为 `final_message` 与「是否说过话」的判据）。
+        pub(super) fn collect_text(message: &Message) -> String {
+            let mut text_content = String::new();
+            for block in &message.content {
+                if let ContentBlock::Text { text } = block {
+                    text_content.push_str(text);
+                }
+            }
+            text_content
+        }
+
+        /// Step 8：按原始顺序取出全部 tool call。
+        pub(super) fn extract_tool_calls(message: &Message) -> Vec<PendingCall> {
+            message
+                .content
+                .iter()
+                .filter_map(|block| {
+                    if let ContentBlock::ToolUse {
+                        id,
+                        name,
+                        arguments,
+                    } = block
+                    {
+                        Some(PendingCall {
+                            id: id.clone(),
+                            name: name.clone(),
+                            args: arguments.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+
+        /// Step 8b：被截断的那批工具一个都不执行 —— 参数很可能是残缺的，执行等于拿半个 payload 去写文件。
+        pub(super) async fn handle_truncated_response(
+            ctx: &mut RuntimeContext<'_>,
+            state: &mut TurnState,
+            gates: &mut RetryGates,
+            tool_calls: &[PendingCall],
+            assistant_message: Message,
+            text_content: &str,
+        ) -> Result<RoundFlow, LoopError> {
+            emit(
+                ctx.events,
+                AgentEvent::ResponseTruncated {
+                    dropped_tool_calls: tool_calls.len(),
+                },
+            )
+            .await
+            .map_err(LoopError::Event)?;
+
+            if tool_calls.is_empty() {
+                // 纯文本被截断 = 这一轮没说完 ⇒ 回喂续写提示并 continue；只续一次，否则触顶的模型会无限空烧 token（`max_rounds` 默认 u32::MAX）。
+                if !gates.truncated_continued {
+                    gates.truncated_continued = true;
+                    ctx.session
+                        .append(Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text {
+                                text: TRUNCATED_CONTINUE_PROMPT.to_string(),
+                            }],
+                        })
+                        .await
+                        .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
+                    return Ok(RoundFlow::Continue);
+                }
+
+                // 续写一次仍被截断：如实收场、不得伪装成 Completed；收场前也要拉一次轮边界。
+                match drain_boundary(ctx, state.rounds, &mut state.compaction_usage).await? {
+                    BoundaryDrain::Empty => {}
+                    // 取到插话 ⇒ 先把它交给模型看（模型还没说完，这正是它该看到的东西）。
+                    BoundaryDrain::Consumed => return Ok(RoundFlow::Continue),
+                    BoundaryDrain::Aborted => {
+                        let result = state
+                            .finish(ctx.events, StopReason::Cancelled, None)
+                            .await?;
+                        return Ok(RoundFlow::Return(result));
+                    }
+                }
+                let final_msg = if text_content.is_empty() {
+                    None
+                } else {
+                    Some(assistant_message)
+                };
+                let result = state
+                    .finish(ctx.events, StopReason::Truncated, final_msg)
+                    .await?;
+                return Ok(RoundFlow::Return(result));
+            }
+
+            Self::drop_truncated_tool_calls(ctx, tool_calls).await?;
+            Ok(RoundFlow::Continue)
+        }
+
+        /// 截断轮里作废的整批工具：每个 tool_use 都回一条错误结果（配对完整性），不执行、不做审批检查。
+        pub(super) async fn drop_truncated_tool_calls(
+            ctx: &mut RuntimeContext<'_>,
+            tool_calls: &[PendingCall],
+        ) -> Result<(), LoopError> {
+            let mut dropped: Vec<ContentBlock> = Vec::with_capacity(tool_calls.len());
+            for call in tool_calls {
+                emit(
+                    ctx.events,
+                    AgentEvent::ToolCall {
+                        call: ys_core::ToolCall {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.args.clone(),
+                        },
+                    },
+                )
+                .await
+                .map_err(LoopError::Event)?;
+
+                let content = TRUNCATED_TOOL_NOTICE.to_string();
+                emit(
+                    ctx.events,
+                    AgentEvent::ToolResult {
+                        id: call.id.clone(),
+                        result: CoreToolResult::text(content.clone(), true),
+                    },
+                )
+                .await
+                .map_err(LoopError::Event)?;
+
+                dropped.push(ContentBlock::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    content,
+                    is_error: true,
+                });
+            }
+            ctx.session
+                .append(Message {
+                    role: Role::User,
+                    content: dropped,
+                })
+                .await
+                .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
+            Ok(())
+        }
+
+        /// 无 tool call ⇒ 收场；空/纯思考响应（含纯空白）判 `NoOutput` 而非 `Completed`：UI 据此给可见说明。
+        pub(super) async fn handle_no_tool_calls(
+            ctx: &mut RuntimeContext<'_>,
+            state: &mut TurnState,
+            gates: &mut RetryGates,
+            finish_reason: &FinishReason,
+            assistant_message: Message,
+            text_content: &str,
+        ) -> Result<RoundFlow, LoopError> {
+            let empty_output = text_content.trim().is_empty();
+
+            // 空产出先催一次：仅当未重试过、`retry_empty_response` 开启、且 `finish_reason == Stop`（截断/filter 不误催）；仍空则收 `NoOutput`。
+            if empty_output
+                && !gates.empty_retried
+                && ctx.limits.retry_empty_response
+                && *finish_reason == FinishReason::Stop
+            {
+                gates.empty_retried = true;
+                ctx.session
+                    .append(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: EMPTY_RETRY_PROMPT.to_string(),
+                        }],
+                    })
+                    .await
+                    .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
+                return Ok(RoundFlow::Continue);
+            }
+
+            // 收场前再拉一次轮边界：否则最终答复窗口内到达的 `Steer` / `Deferred` 会随边界源销毁而静默消失；取到就继续本轮循环。
+            match drain_boundary(ctx, state.rounds, &mut state.compaction_usage).await? {
+                BoundaryDrain::Empty => {}
+                // 有插话/后台结果 ⇒ 继续本轮，让模型接着看得到它。
+                BoundaryDrain::Consumed => return Ok(RoundFlow::Continue),
+                BoundaryDrain::Aborted => {
+                    let result = state
+                        .finish(ctx.events, StopReason::Cancelled, None)
+                        .await?;
+                    return Ok(RoundFlow::Return(result));
+                }
+            }
+
+            let stop_reason = if empty_output {
+                StopReason::NoOutput
+            } else {
+                StopReason::Completed
+            };
+            let final_msg = if empty_output {
+                None
+            } else {
+                Some(assistant_message)
+            };
+            let result = state.finish(ctx.events, stop_reason, final_msg).await?;
+            Ok(RoundFlow::Return(result))
+        }
+
+        /// 9a：审批（串行）；被拒的工具不进 `pending` ⇒ 不发 ToolCall/RunResult 事件，只在回喂消息里留 is_error。
+        pub(super) async fn approve_tool_calls(
+            approval: Option<&dyn ys_tool::ApprovalHandler>,
+            tool_calls: &[PendingCall],
+            outcomes: &mut [Option<CoreToolResult>],
+        ) -> Vec<usize> {
+            let mut pending: Vec<usize> = Vec::new();
+            for (idx, call) in tool_calls.iter().enumerate() {
+                if let Some(approval) = approval
+                    && approval.needs_approval(&call.name, &call.args)
+                {
+                    match approval.request_approval(&call.name, &call.args).await {
+                        ys_tool::ApprovalDecision::Approved => {}
+                        ys_tool::ApprovalDecision::Denied { reason } => {
+                            outcomes[idx] = Some(CoreToolResult::text(
+                                format!("operation denied: {reason}"),
+                                true,
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                pending.push(idx);
+            }
+            pending
+        }
+
+        /// 执行一次工具调用：registry 未命中回 `tool not found`，命中则按工具预算走 `call_one`。
+        pub(super) async fn invoke_tool(
+            ctx: &mut RuntimeContext<'_>,
+            tool_name: &str,
+            tool_args: &serde_json::Value,
+        ) -> CoreToolResult {
+            let summarizer = ModelSummarizer { model: ctx.model };
+            let boundary_arc = ctx.boundary.clone();
+            let boundary_ref: Option<&dyn ys_protocol::BoundarySource> = boundary_arc.as_deref();
+            match ctx.registry.get(tool_name) {
+                Some(tool) => {
+                    let budget = tool_budget(tool, &ctx.limits);
+                    // 与并行路径同款：工具内始终有 deadline 可依。
+                    let mut tool_ctx =
+                        ToolContext::new(boundary_ref, ctx.cwd.clone(), ctx.workspace_root.clone())
+                            .with_summarizer(&summarizer)
+                            .with_tool_budget(budget);
+                    if let Some(runner) = ctx.subagent {
+                        tool_ctx = tool_ctx.with_subagent(runner);
+                    }
+                    call_one(
+                        tool,
+                        tool_name.to_string(),
+                        tool_args.clone(),
+                        tool_ctx,
+                        budget,
+                    )
+                    .await
+                }
+                None => CoreToolResult::text(format!("tool not found: {tool_name}"), true),
+            }
+        }
+
+        /// 9b `Parallel` 段：先保序 emit 全部 `ToolCall`，再并发执行并按完成顺序 emit `ToolResult`。
+        pub(super) async fn run_parallel_segment(
+            ctx: &mut RuntimeContext<'_>,
+            tool_calls: &[PendingCall],
+            indices: &[usize],
+            outcomes: &mut [Option<CoreToolResult>],
+        ) -> Result<(), LoopError> {
+            // 并行段：先保序 emit 全部 `ToolCall`（执行期就借不到 `ctx.events` 了）。
+            for &i in indices {
+                let call = &tool_calls[i];
+                emit(
+                    ctx.events,
+                    AgentEvent::ToolCall {
+                        call: ys_core::ToolCall {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.args.clone(),
+                        },
+                    },
+                )
+                .await
+                .map_err(LoopError::Event)?;
+            }
+            let summarizer = ModelSummarizer { model: ctx.model };
+            // 用 `buffer_unordered` 而非 `spawn`（`Tool::call` 的 future 非 `'static`）；`boundary_arc` 必须先于 `futs` 声明，否则 `futs` 借到已析构的值。
+            let boundary_arc = ctx.boundary.clone();
+            let boundary_ref: Option<&dyn ys_protocol::BoundarySource> = boundary_arc.as_deref();
+            let mut futs = Vec::with_capacity(indices.len());
+            for &i in indices {
+                let call = &tool_calls[i];
+                let tool = ctx.registry.get(&call.name).expect("已确认命中");
+                let budget = tool_budget(tool, &ctx.limits);
+                // 外层预算挂进 `ToolContext`；预算按工具算（声明值 → `bash_timeout` → 300s），并行批里各自独立。
+                let mut tool_ctx =
+                    ToolContext::new(boundary_ref, ctx.cwd.clone(), ctx.workspace_root.clone())
+                        .with_summarizer(&summarizer)
+                        .with_tool_budget(budget);
+                if let Some(runner) = ctx.subagent {
+                    tool_ctx = tool_ctx.with_subagent(runner);
+                }
+                let name = call.name.clone();
+                let args = call.args.clone();
+                futs.push(async move { (i, call_one(tool, name, args, tool_ctx, budget).await) });
+            }
+            // 全批算一次上限；段的有效并发 = `min(n, 段长)`。
+            let n = ctx.limits.max_parallel_tools.max(1);
+            let mut executed = futures_util::stream::iter(futs).buffer_unordered(n);
+            // future 只借 registry / boundary / subagent，不借 events ⇒ 每有结果完成即可 reborrow 并 await emit。
+            let events = &mut *ctx.events;
+            while let Some((i, result)) = executed.next().await {
+                let id = tool_calls[i].id.clone();
+                emit(
+                    events,
+                    AgentEvent::ToolResult {
+                        id,
+                        result: result.clone(),
+                    },
+                )
+                .await
+                .map_err(LoopError::Event)?;
+                outcomes[i] = Some(result);
+            }
+            Ok(())
+        }
+
+        /// 9b：逐段执行（连续只读段并发 + 非安全工具作串行屏障）。
+        pub(super) async fn execute_tool_calls(
+            ctx: &mut RuntimeContext<'_>,
+            tool_calls: &[PendingCall],
+            pending: &[usize],
+            outcomes: &mut [Option<CoreToolResult>],
+        ) -> Result<(), LoopError> {
+            let segments = split_segments(pending, tool_calls, ctx.registry);
+            for segment in segments {
+                match segment {
+                    Segment::Parallel(indices) => {
+                        Self::run_parallel_segment(ctx, tool_calls, &indices, outcomes).await?;
+                    }
+                    Segment::Serial(i) => {
+                        // 串行屏障：逐个 emit ToolCall → 执行 → emit ToolResult（保持 `C1,R1` 交错形状）。
+                        let call = &tool_calls[i];
+                        // abort 探针必须放在 emit `ToolCall` 之前：被中止的调用连事件都不发，消费端不会看到「叫了但没执行」。
+                        if ctx.boundary.as_ref().is_some_and(|b| b.is_aborted()) {
+                            outcomes[i] = Some(CoreToolResult::text(
+                                "tool not executed: turn cancelled",
+                                true,
+                            ));
+                            continue;
+                        }
+                        emit(
+                            ctx.events,
+                            AgentEvent::ToolCall {
+                                call: ys_core::ToolCall {
+                                    id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    arguments: call.args.clone(),
+                                },
+                            },
+                        )
+                        .await
+                        .map_err(LoopError::Event)?;
+
+                        let result = Self::invoke_tool(ctx, &call.name, &call.args).await;
+
+                        emit(
+                            ctx.events,
+                            AgentEvent::ToolResult {
+                                id: call.id.clone(),
+                                result: result.clone(),
+                            },
+                        )
+                        .await
+                        .map_err(LoopError::Event)?;
+                        outcomes[i] = Some(result);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// 9c：按**原始顺序**记账 + 组装单条消息（ADR-0001 配对完整性）。
+        pub(super) async fn collapse_tool_results(
+            ctx: &mut RuntimeContext<'_>,
+            tool_calls: &[PendingCall],
+            outcomes: &mut [Option<CoreToolResult>],
+            consecutive_errors: &mut HashMap<String, u32>,
+        ) -> Result<(), LoopError> {
+            let mut tool_results_for_message: Vec<ContentBlock> =
+                Vec::with_capacity(tool_calls.len());
+            for (idx, call) in tool_calls.iter().enumerate() {
+                let result = outcomes[idx].take().unwrap_or_else(|| {
+                    CoreToolResult::text(format!("tool not executed: {}", call.name), true)
+                });
+
+                // T11c：连续错误跟踪（按原始顺序更新）。
+                if result.is_error {
+                    let count = consecutive_errors.entry(call.name.clone()).or_insert(0);
+                    *count += 1;
+                    if *count >= MAX_CONSECUTIVE_ERRORS {
+                        // 继续循环，错误结果会回喂给模型。
+                    }
+                } else {
+                    consecutive_errors.remove(&call.name);
+                }
+
+                // 图片块追加到同一条消息：拆分会让消息数与工具调用数不再一一对应，多数 provider 对此敏感；先解构再 push（`content` 先被 move）。
+                let CoreToolResult {
+                    content,
+                    is_error,
+                    media,
+                } = result;
+                tool_results_for_message.push(ContentBlock::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    content,
+                    is_error,
+                });
+                // 图片与 `ToolResult` 同属这一次调用 ⇒ 追加到**同一条**消息的尾部。
+                for attachment in media {
+                    let MediaAttachment::Image { path, detail } = attachment;
+                    tool_results_for_message.push(ContentBlock::Image { path, detail });
+                }
+            }
+
+            // 将工具结果作为单条消息追加并继续循环
+            let tool_result_message = Message {
+                role: Role::User,
+                content: tool_results_for_message,
+            };
+            ctx.session
+                .append(tool_result_message)
+                .await
+                .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
+            Ok(())
+        }
+
+        /// 两条工具调用提醒的回合内账务：说话则清零、到阀置下一轮提醒并翻倍阈值（不落 session）。
+        pub(super) fn update_nudges(
+            narration: &mut NarrationState,
+            batch: &mut BatchNudgeState,
+            spoke: bool,
+            tool_call_count: usize,
+            rounds: u32,
+        ) {
+            // 「闷头干活」计数只凭本轮 `tool_calls.len()`，不能用 session 长度差（会话已被压缩/降级重写）；说了话则归零，到阀置下一轮提醒。
+            if narration.threshold > 0 {
+                if spoke {
+                    narration.silent_tool_calls = 0;
+                } else {
+                    narration.silent_tool_calls =
+                        narration.silent_tool_calls.saturating_add(tool_call_count);
+                    if narration.silent_tool_calls >= narration.threshold {
+                        narration.nudge = true;
+                        // 阀值翻倍：否则模型再沉默同样多次又会挨一条，恰好变成想消除的唠叨。
+                        narration.silent_tool_calls = 0;
+                    }
+                }
+            }
+
+            // A4 计数与 narration 同一处账务：累计本回合调用数，到阈值且 `tpr < 1.5` 才置标志并翻倍阈值（不落 session）。
+            if batch.next_at > 0 {
+                let triggering_at = batch.next_at;
+                let fired = advance_batch_nudge(
+                    tool_call_count,
+                    rounds,
+                    &mut batch.cumulative_tool_calls,
+                    &mut batch.next_at,
+                );
+                if fired {
+                    // `batch_nudge_at` 已在上面被翻倍 ⇒ 这里存的是触发时用的旧值。
+                    batch.threshold = Some(triggering_at);
+                }
+                batch.nudge |= fired;
+            }
+        }
+
+        /// Step 11：回合级工具输出闸门（算法在 `crate::turn_budget`）；下界取 `turn_start.min(len)` 保守，`budget == 0` 时整段跳过，且不新增事件。
+        pub(super) async fn apply_turn_tool_budget(
+            ctx: &mut RuntimeContext<'_>,
+            turn_start: usize,
+        ) -> Result<(), LoopError> {
+            let budget = ctx.limits.max_turn_tool_result_tokens;
+            if budget > 0 {
+                let len = ctx.session.messages().len();
+                let start = turn_start.min(len);
+                let plan = turn_budget::plan_elisions(ctx.session.messages(), start, budget);
+                if !plan.is_empty() {
+                    let mut messages = ctx.session.messages().to_vec();
+                    for &idx in &plan {
+                        if let Some(elided) = turn_budget::elide_message(&messages[idx]) {
+                            messages[idx] = elided;
+                        }
+                    }
+                    ctx.session
+                        .replace_all(messages)
+                        .await
+                        .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
+                }
+            }
+            Ok(())
+        }
+
+        /// 9b–9c 与两条提醒账务：执行待执行工具 → 按原始顺序收拢结果并回喂 → 更新提醒计数 → 回合级输出闸门。
+        pub(super) async fn dispatch_tool_calls(
+            ctx: &mut RuntimeContext<'_>,
+            turn: &mut TurnScratch,
+            tool_calls: &[PendingCall],
+            pending: &[usize],
+            outcomes: &mut [Option<CoreToolResult>],
+            spoke: bool,
+            rounds: u32,
+        ) -> Result<(), LoopError> {
+            // 9b：逐段执行（连续只读段并发 + 非安全工具作串行屏障）。
+            Self::execute_tool_calls(ctx, tool_calls, pending, outcomes).await?;
+
+            // 9c：按**原始顺序**记账 + 组装单条消息（ADR-0001 配对完整性）。
+            Self::collapse_tool_results(ctx, tool_calls, outcomes, &mut turn.consecutive_errors)
+                .await?;
+
+            // 「闷头干活」计数只凭本轮 `tool_calls.len()`，不能用 session 长度差（会话已被压缩/降级重写）；说了话则归零，到阀置下一轮提醒。
+            Self::update_nudges(
+                &mut turn.narration,
+                &mut turn.batch,
+                spoke,
+                tool_calls.len(),
+                rounds,
+            );
+
+            // Step 11：回合级工具输出闸门（算法在 `crate::turn_budget`）；下界取 `turn_start.min(len)` 保守，`budget == 0` 时整段跳过，且不新增事件。
+            Self::apply_turn_tool_budget(ctx, turn.turn_start).await?;
+            Ok(())
+        }
+
+        /// 主循环的一轮：到点判定 → 压缩 → 轮边界 → 组装请求 → 调 model → 收场或调度工具。
+        pub(super) async fn run_round(
+            ctx: &mut RuntimeContext<'_>,
+            state: &mut TurnState,
+            turn: &mut TurnScratch,
+        ) -> Result<RoundFlow, LoopError> {
+            // Step 4：到点检查 —— 已在收卷轮则无条件收场；未到点则继续；首次到点且配了 `final_report_prompt` 则转为收卷轮，否则原样切断。
+            if let Some(result) =
+                Self::enter_round_or_finish(ctx, state, &mut turn.final_report, turn.turn_started)
+                    .await?
+            {
+                return Ok(RoundFlow::Return(result));
+            }
+
+            // Step 4b：自动压缩触发判定；`plan()` 是纯同步函数、不碰 model，且必须留在 Step 6 的 `complete` 之前（否则会消费测试里的 MockModel 队列）。
+            Self::auto_compact_if_needed(ctx, state.rounds, &mut state.compaction_usage).await?;
+
+            // 轮边界：保持入队顺序拉取插话与中止（不增 rounds）；这里的 `Abort` 分支只护压缩 `await` 窗口 —— 正常时序下 Step 3 探针已先行命中。
+            match drain_boundary(ctx, state.rounds, &mut state.compaction_usage).await? {
+                BoundaryDrain::Empty | BoundaryDrain::Consumed => {}
+                BoundaryDrain::Aborted => {
+                    let result = state
+                        .finish(ctx.events, StopReason::Cancelled, None)
+                        .await?;
+                    return Ok(RoundFlow::Return(result));
+                }
+            }
+
+            // Step 5：组装 ModelRequest（ToolSpec 已在构建时缓存）
+            state.rounds += 1;
+            // 轮开始事件必须在模型调用之前发；走 `emit()` 异步慢路径（循环内事件不得走 `try_emit`，满时会滞留 overflow）。
+            emit(
+                ctx.events,
+                AgentEvent::RoundStarted {
+                    round: state.rounds,
+                },
+            )
+            .await
+            .map_err(LoopError::Event)?;
+            // A6 判定：轮数先存后翻 —— `AdviceInjected.threshold` 要报本次触发时的值。
+            if turn.soft.next_at > 0 && state.rounds as usize >= turn.soft.next_at {
+                turn.soft.advice = true;
+                turn.soft.threshold = Some(turn.soft.next_at);
+                turn.soft.next_at = turn.soft.next_at.saturating_mul(2);
+            }
+            let request = Self::build_round_request(
+                ctx,
+                state.rounds,
+                turn.final_report,
+                &mut turn.narration,
+                &mut turn.batch,
+                &mut turn.soft,
+            )
+            .await?;
+
+            // Step 6：调用 model；`stream_interrupt_retries` 的流中断重试必须先发 `ModelStreamDiscarded` 让消费端丢掉已收增量，会话未 append 故幂等。
+            let response = match Self::call_model_with_retries(ctx, state, &request).await? {
+                ModelOutcome::Response(response) => response,
+                ModelOutcome::Finished(result) => return Ok(RoundFlow::Return(result)),
+                ModelOutcome::Failed(err) => return Err(err),
+            };
+
+            // Step 7：追加 assistant 消息（调用中取消 -> 仍要追加）
+            let assistant_message = response.message.clone();
+            Self::record_round_usage(ctx, state, &response.usage).await?;
+            ctx.session
+                .append(assistant_message.clone())
+                .await
+                .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
+
+            // 提取文本内容作为 final_message
+            let text_content = Self::collect_text(&assistant_message);
+            // 「闷头干活」计数：只有空白也算没说话（用户屏幕上没任何东西）；本轮 `tool_calls` 数要到 Step 9 才累加。
+            let spoke = !text_content.trim().is_empty();
+
+            // Step 8：检查 tool call
+            let tool_calls = Self::extract_tool_calls(&assistant_message);
+
+            // Step 8b：被截断的那批工具一个都不执行 —— 参数很可能是残缺的，执行等于拿半个 payload 去写文件。
+            if response.finish_reason.is_truncated() {
+                return Self::handle_truncated_response(
+                    ctx,
+                    state,
+                    &mut turn.gates,
+                    &tool_calls,
+                    assistant_message,
+                    &text_content,
+                )
+                .await;
+            }
+
+            if tool_calls.is_empty() {
+                return Self::handle_no_tool_calls(
+                    ctx,
+                    state,
+                    &mut turn.gates,
+                    &response.finish_reason,
+                    assistant_message,
+                    &text_content,
+                )
+                .await;
+            }
+
+            // Step 9：按「连续只读段」调度工具 —— `Parallel` 段内并发保序，`Serial` 是单工具屏障；全安全/全不安全/单元素三条退化路径逐字节不变。
+            let mut outcomes: Vec<Option<CoreToolResult>> = vec![None; tool_calls.len()];
+
+            // 9a：审批（串行）；被拒的工具不进 `pending` ⇒ 不发 ToolCall/RunResult 事件，只在回喂消息里留 is_error。
+            let pending = Self::approve_tool_calls(ctx.approval, &tool_calls, &mut outcomes).await;
+
+            // 9b：逐段执行（连续只读段并发 + 非安全工具作串行屏障）。
+            Self::dispatch_tool_calls(
+                ctx,
+                turn,
+                &tool_calls,
+                &pending,
+                &mut outcomes,
+                spoke,
+                state.rounds,
+            )
+            .await?;
+            Ok(RoundFlow::Continue)
+        }
+    }
+}
+
 pub struct BasicLoop;
 
 /// Forwarder 桥接 ModelEvent → AgentEvent，转发到 EventSink。
@@ -332,65 +1409,12 @@ impl AgentLoop for BasicLoop {
         input: AgentInput,
         ctx: &mut RuntimeContext<'_>,
     ) -> Result<RunResult, LoopError> {
-        let mut rounds: u32 = 0;
-        let mut total_usage = Usage::default();
-        // 缓存读数必须逐轮累加：`miss = input − hit` 只在单轮成立，聚合后的 `total_usage` 两项不对称，派生会错。
-        let mut cache_reading: Option<(u32, u32)> = None;
-        // 压缩消耗与主对话分开记：`RunFinished.usage` 不含它，故另立累计对象随 `RunResult` 出去。
-        let mut compaction_usage = Usage::default();
-        let mut consecutive_errors: HashMap<String, u32> = HashMap::new();
-        // 空响应**只重试一次**；本回合内一旦重试过，再空就如实收场。
-        let mut empty_retried = false;
-        // 纯文本截断只续写一次：无自愈回喂，无限续写只会空烧 token，故以一次性标志封顶。
-        let mut truncated_continued = false;
-
-        // 收卷轮状态：只进一次 —— 收卷轮保留原工具表，模型仍可能发工具调用，无此闸则上限形同虚设。
-        let mut final_report: Option<FinalReportCause> = None;
-        // 墙钟起点：回合开始处取一次，之后只读。`wall_clock: None` 时永不使用。
-        let turn_started = Instant::now();
-
-        // 「闷头干活」计数：本回合连续多少次工具调用而无正文；只有 harness 数得出。阀值 0 = 关闭。
-        let silence_threshold = ctx.limits.narration_silence_tool_calls;
-        let mut silent_tool_calls: usize = 0;
-        // 本轮是否为提醒轮：只影响本轮请求、不落 session，否则会被之后每一轮重读，反而加成本。
-        let mut narration_nudge = false;
-
-        // A4 批处理提醒：累计调用数到阈值且 `tpr < 1.5` 才触发并翻倍阈值；阈值 0 = 关闭。
-        let mut batch_nudge_at = ctx.limits.batch_nudge_at_tool_calls;
-        let mut cumulative_tool_calls: usize = 0;
-        let mut batch_nudge = false;
-        // 置 `batch_nudge` 时的阈值：触发当下就被翻倍，须当场存旧值供 `AdviceInjected.threshold` 上报。
-        let mut batch_nudge_threshold: Option<usize> = None;
-
-        // A6 轮数软提醒：到阈值后在下一轮请求末尾补一条，触发后阈值 ×2（每回合重置）；不落 session、不中断回合，0 = 关闭。
-        let mut soft_round_advice_at = ctx.limits.soft_round_advice_at;
-        let mut soft_round_advice = false;
-        // 置 `soft_round_advice` 时用的阈值（翻倍前的值），供 `AdviceInjected.threshold` 用。
-        let mut soft_round_advice_threshold: Option<usize> = None;
-
-        // 回合级工具输出闸门的下界锚：必须在 Step 2 append 用户消息之前取，否则用户消息会被当可降级对象。
-        let turn_start = ctx.session.messages().len();
+        let mut state = TurnState::default();
+        let mut turn = TurnScratch::new(ctx);
 
         // Step 1：入口边界 —— 检查 abort（非破坏性探针）
         if ctx.boundary.as_ref().is_some_and(|b| b.is_aborted()) {
-            emit(
-                ctx.events,
-                AgentEvent::RunFinished {
-                    stop_reason: StopReason::Cancelled,
-                    usage: Usage::default(),
-                    rounds: 0,
-                },
-            )
-            .await
-            .map_err(LoopError::Event)?;
-            return Ok(RunResult {
-                stop_reason: StopReason::Cancelled,
-                usage: Usage::default(),
-                cache_reading: None,
-                compaction_usage: Usage::default(),
-                rounds: 0,
-                final_message: None,
-            });
+            return state.finish(ctx.events, StopReason::Cancelled, None).await;
         }
 
         // Step 2：追加用户消息，发出 UserMessage
@@ -412,795 +1436,11 @@ impl AgentLoop for BasicLoop {
         loop {
             // Step 3：调用 model 前检查 abort
             if ctx.boundary.as_ref().is_some_and(|b| b.is_aborted()) {
-                emit(
-                    ctx.events,
-                    AgentEvent::RunFinished {
-                        stop_reason: StopReason::Cancelled,
-                        usage: total_usage.clone(),
-                        rounds,
-                    },
-                )
-                .await
-                .map_err(LoopError::Event)?;
-                return Ok(RunResult {
-                    stop_reason: StopReason::Cancelled,
-                    usage: total_usage,
-                    cache_reading,
-                    compaction_usage: compaction_usage.clone(),
-                    rounds,
-                    final_message: None,
-                });
+                return state.finish(ctx.events, StopReason::Cancelled, None).await;
             }
-
-            // Step 4：到点检查 —— 已在收卷轮则无条件收场；未到点则继续；首次到点且配了 `final_report_prompt` 则转为收卷轮，否则原样切断。
-            let reached = final_report
-                .or_else(|| deadline_reached(&ctx.limits, rounds, turn_started.elapsed()));
-            if let Some(cause) = reached {
-                // 1 或 3-未配：直接收场。只有「首次到点 **且** 配了提示词」才放行。
-                let enter_final_report =
-                    final_report.is_none() && ctx.limits.final_report_prompt.is_some();
-                if !enter_final_report {
-                    let stop_reason = match cause {
-                        FinalReportCause::MaxRounds => StopReason::MaxRounds,
-                        // 墙钟到点不是故障也不是用户取消，但本仓无专门的预算变体，故取 `Cancelled`（与子 agent watchdog 同口径）。
-                        FinalReportCause::WallClock => StopReason::Cancelled,
-                    };
-                    emit(
-                        ctx.events,
-                        AgentEvent::RunFinished {
-                            stop_reason: stop_reason.clone(),
-                            usage: total_usage.clone(),
-                            rounds,
-                        },
-                    )
-                    .await
-                    .map_err(LoopError::Event)?;
-                    return Ok(RunResult {
-                        stop_reason,
-                        usage: total_usage,
-                        cache_reading,
-                        compaction_usage: compaction_usage.clone(),
-                        rounds,
-                        final_message: None,
-                    });
-                }
-                // 首次到点 ⇒ 本轮转为收卷轮，往下走正常的请求组装。
-                final_report = Some(cause);
-            }
-
-            // Step 4b：自动压缩触发判定；`plan()` 是纯同步函数、不碰 model，且必须留在 Step 6 的 `complete` 之前（否则会消费测试里的 MockModel 队列）。
-            {
-                let policy = &ctx.limits.compaction;
-                let window = ctx.limits.context_window;
-                // 每回合固定开销每次请求都要重发、会话里数不到，但真实占着窗口 ⇒ 判定必须算进去，否则压缩系统性晚触发。
-                let fixed = ctx.limits.fixed_prompt_tokens;
-                let estimated = crate::token::estimate_session_tokens(ctx.session.messages());
-                let trigger = policy.trigger_at(window);
-
-                // `fixed >= trigger` ⇒ 直接跳过压缩：固定开销永远压不掉，硬压只会每轮空转并白烧一次摘要调用；此早退只属于自动路径。
-                if fixed < trigger && estimated + fixed > trigger {
-                    run_compaction(ctx, rounds, &mut compaction_usage).await?;
-                }
-            }
-
-            // 轮边界：保持入队顺序拉取插话与中止（不增 rounds）；这里的 `Abort` 分支只护压缩 `await` 窗口 —— 正常时序下 Step 3 探针已先行命中。
-            match drain_boundary(ctx, rounds, &mut compaction_usage).await? {
-                BoundaryDrain::Empty | BoundaryDrain::Consumed => {}
-                BoundaryDrain::Aborted => {
-                    emit(
-                        ctx.events,
-                        AgentEvent::RunFinished {
-                            stop_reason: StopReason::Cancelled,
-                            usage: total_usage.clone(),
-                            rounds,
-                        },
-                    )
-                    .await
-                    .map_err(LoopError::Event)?;
-                    return Ok(RunResult {
-                        stop_reason: StopReason::Cancelled,
-                        usage: total_usage,
-                        cache_reading,
-                        compaction_usage: compaction_usage.clone(),
-                        rounds,
-                        final_message: None,
-                    });
-                }
-            }
-
-            // Step 5：组装 ModelRequest（ToolSpec 已在构建时缓存）
-            rounds += 1;
-            // 轮开始事件必须在模型调用之前发；走 `emit()` 异步慢路径（循环内事件不得走 `try_emit`，满时会滞留 overflow）。
-            emit(ctx.events, AgentEvent::RoundStarted { round: rounds })
-                .await
-                .map_err(LoopError::Event)?;
-            // A6 判定：轮数先存后翻 —— `AdviceInjected.threshold` 要报本次触发时的值。
-            if soft_round_advice_at > 0 && rounds as usize >= soft_round_advice_at {
-                soft_round_advice = true;
-                soft_round_advice_threshold = Some(soft_round_advice_at);
-                soft_round_advice_at = soft_round_advice_at.saturating_mul(2);
-            }
-            let tools = ctx.registry.shared_specs();
-            // 提醒只影响本轮请求、不落 session；优先级 `narration > A4 > A6`，每轮至多一条，未选中的保留到下一轮。
-            let mut request_messages = ctx.session.shared_messages();
-            // 收卷轮指令优先级最高且作废三条提醒：同形保留 tools 以保前缀缓存，多带它们只会稀释「现在交卷」。
-            if let Some(cause) = final_report {
-                let hint = match cause {
-                    FinalReportCause::MaxRounds => "the round budget for this task is exhausted",
-                    FinalReportCause::WallClock => "the time budget for this task is exhausted",
-                };
-                Arc::make_mut(&mut request_messages).push(Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: format!(
-                            "{}\n\nHarness hint: {hint}. Stop investigating now — do not call any \
-                             more tools. Report what you already found: answer the question first, \
-                             then list the concrete findings you have (file:line and the fact), and \
-                             name anything you could not confirm. This is your final answer.",
-                            ctx.limits
-                                .final_report_prompt
-                                .as_deref()
-                                .unwrap_or_default()
-                        ),
-                    }],
-                });
-                emit(
-                    ctx.events,
-                    AgentEvent::AdviceInjected {
-                        kind: AdviceKind::FinalReport,
-                        round: rounds,
-                        // 收卷轮是无条件注入（预算已到点），归因看终局的 `stop_reason`。
-                        threshold: None,
-                    },
-                )
-                .await
-                .map_err(LoopError::Event)?;
-                narration_nudge = false;
-                batch_nudge = false;
-                soft_round_advice = false;
-            } else if narration_nudge {
-                Arc::make_mut(&mut request_messages).push(Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: NARRATION_NUDGE_PROMPT.to_string(),
-                    }],
-                });
-                emit(
-                    ctx.events,
-                    AgentEvent::AdviceInjected {
-                        kind: AdviceKind::Narration,
-                        round: rounds,
-                        // narration 到阀后把计数清零（不翻倍），故 `silence_threshold` 全程不变，直接读即本次触发值。
-                        threshold: Some(silence_threshold),
-                    },
-                )
-                .await
-                .map_err(LoopError::Event)?;
-                narration_nudge = false;
-            } else if batch_nudge {
-                Arc::make_mut(&mut request_messages).push(Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: BATCH_NUDGE_PROMPT.to_string(),
-                    }],
-                });
-                emit(
-                    ctx.events,
-                    AgentEvent::AdviceInjected {
-                        kind: AdviceKind::Batch,
-                        round: rounds,
-                        threshold: batch_nudge_threshold,
-                    },
-                )
-                .await
-                .map_err(LoopError::Event)?;
-                batch_nudge = false;
-            } else if soft_round_advice {
-                Arc::make_mut(&mut request_messages).push(Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: SOFT_ROUND_ADVICE.to_string(),
-                    }],
-                });
-                emit(
-                    ctx.events,
-                    AgentEvent::AdviceInjected {
-                        kind: AdviceKind::SoftRound,
-                        round: rounds,
-                        threshold: soft_round_advice_threshold,
-                    },
-                )
-                .await
-                .map_err(LoopError::Event)?;
-                soft_round_advice = false;
-            }
-            let request = ModelRequest {
-                messages: request_messages,
-                tools,
-                system: ctx.system_prompt.clone(),
-                boundary: ctx.boundary.clone(),
-                // 主轮思考开关：`None` = 不干预；只改开关不改强度（强度冻在 model 实例里）。
-                thinking: ctx
-                    .limits
-                    .main_disable_thinking
-                    .filter(|want_off| *want_off)
-                    .map(|_| ThinkingOverride::off()),
-                ..Default::default()
-            };
-
-            // Step 6：调用 model；`stream_interrupt_retries` 的流中断重试必须先发 `ModelStreamDiscarded` 让消费端丢掉已收增量，会话未 append 故幂等。
-            let mut stream_retries_left = ctx.limits.stream_interrupt_retries;
-            let response = loop {
-                let mut forwarder = Forwarder { sink: ctx.events };
-                match ctx.model.complete(request.clone(), &mut forwarder).await {
-                    // 只对 `StreamInterrupted` 重试：`Provider` 已含适配器退避耗尽，整梯重来会把预算乘一遍。
-                    Err(ys_model::ModelError::StreamInterrupted(reason))
-                        if stream_retries_left > 0 =>
-                    {
-                        stream_retries_left -= 1;
-                        // 告知消费端本轮已发出的流式增量作废，重发从头开始；`reason` 原样带错误文本供归因。
-                        emit(ctx.events, AgentEvent::ModelStreamDiscarded { reason })
-                            .await
-                            .map_err(LoopError::Event)?;
-                        continue;
-                    }
-                    other => break other,
-                }
-            };
-            let response = match response {
-                Ok(response) => response,
-                // 中止**不是故障** ⇒ 不发 `RunFailed`，以 `Cancelled` 收场。
-                Err(ys_model::ModelError::Cancelled { partial }) => {
-                    // 顺序不可颠倒：先追加部分输出再收场，否则消费端已认为回合结束 ⇒ 部分输出丢失。
-                    let final_message = partial.clone();
-                    if let Some(partial) = partial {
-                        ctx.session
-                            .append(partial)
-                            .await
-                            .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
-                    }
-                    emit(
-                        ctx.events,
-                        AgentEvent::RunFinished {
-                            stop_reason: StopReason::Cancelled,
-                            usage: total_usage.clone(),
-                            rounds,
-                        },
-                    )
-                    .await
-                    .map_err(LoopError::Event)?;
-                    return Ok(RunResult {
-                        stop_reason: StopReason::Cancelled,
-                        usage: total_usage,
-                        cache_reading,
-                        compaction_usage: compaction_usage.clone(),
-                        rounds,
-                        final_message,
-                    });
-                }
-                Err(e) => {
-                    // 返回错误前先发 RunFailed（终止事件不变量）；同步闭包内无法 await，故 emit 提到闭包外。
-                    let _ = emit(
-                        ctx.events,
-                        AgentEvent::RunFailed {
-                            error: e.to_string(),
-                        },
-                    )
-                    .await;
-                    return Err(LoopError::Model(e));
-                }
-            };
-
-            // Step 7：追加 assistant 消息（调用中取消 -> 仍要追加）
-            let assistant_message = response.message.clone();
-            // 先复制本轮 usage 再累加：`RoundUsage` 上报单轮消耗，`total_usage` 是回合累计。
-            let round_usage = response.usage.clone();
-            if let Some((hit, miss)) = round_usage.cache_split() {
-                cache_reading = Some(match cache_reading {
-                    Some((h, m)) => (h.saturating_add(hit), m.saturating_add(miss)),
-                    None => (hit, miss),
-                });
-            }
-            total_usage = total_usage + response.usage;
-            // 逐轮 usage 上报固定在 `RoundStarted` 之后、`ToolCall` / `RunFinished` 之前；走 `emit()` 异步慢路径。
-            emit(
-                ctx.events,
-                AgentEvent::RoundUsage {
-                    purpose: RoundPurpose::Turn,
-                    round: rounds,
-                    usage: round_usage,
-                },
-            )
-            .await
-            .map_err(LoopError::Event)?;
-            ctx.session
-                .append(assistant_message.clone())
-                .await
-                .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
-
-            // 提取文本内容作为 final_message
-            let mut text_content = String::new();
-            for block in &assistant_message.content {
-                if let ContentBlock::Text { text } = block {
-                    text_content.push_str(text);
-                }
-            }
-            // 「闷头干活」计数：只有空白也算没说话（用户屏幕上没任何东西）；本轮 `tool_calls` 数要到 Step 9 才累加。
-            let spoke = !text_content.trim().is_empty();
-
-            // Step 8：检查 tool call
-            let tool_calls: Vec<_> = assistant_message
-                .content
-                .iter()
-                .filter_map(|block| {
-                    if let ContentBlock::ToolUse {
-                        id,
-                        name,
-                        arguments,
-                    } = block
-                    {
-                        Some((id.clone(), name.clone(), arguments.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            // Step 8b：被截断的那批工具一个都不执行 —— 参数很可能是残缺的，执行等于拿半个 payload 去写文件。
-            if response.finish_reason.is_truncated() {
-                emit(
-                    ctx.events,
-                    AgentEvent::ResponseTruncated {
-                        dropped_tool_calls: tool_calls.len(),
-                    },
-                )
-                .await
-                .map_err(LoopError::Event)?;
-
-                if tool_calls.is_empty() {
-                    // 纯文本被截断 = 这一轮没说完 ⇒ 回喂续写提示并 continue；只续一次，否则触顶的模型会无限空烧 token（`max_rounds` 默认 u32::MAX）。
-                    if !truncated_continued {
-                        truncated_continued = true;
-                        ctx.session
-                            .append(Message {
-                                role: Role::User,
-                                content: vec![ContentBlock::Text {
-                                    text: TRUNCATED_CONTINUE_PROMPT.to_string(),
-                                }],
-                            })
-                            .await
-                            .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
-                        continue;
-                    }
-
-                    // 续写一次仍被截断：如实收场、不得伪装成 Completed；收场前也要拉一次轮边界。
-                    match drain_boundary(ctx, rounds, &mut compaction_usage).await? {
-                        BoundaryDrain::Empty => {}
-                        // 取到插话 ⇒ 先把它交给模型看（模型还没说完，这正是它该看到的东西）。
-                        BoundaryDrain::Consumed => continue,
-                        BoundaryDrain::Aborted => {
-                            emit(
-                                ctx.events,
-                                AgentEvent::RunFinished {
-                                    stop_reason: StopReason::Cancelled,
-                                    usage: total_usage.clone(),
-                                    rounds,
-                                },
-                            )
-                            .await
-                            .map_err(LoopError::Event)?;
-                            return Ok(RunResult {
-                                stop_reason: StopReason::Cancelled,
-                                usage: total_usage,
-                                cache_reading,
-                                compaction_usage: compaction_usage.clone(),
-                                rounds,
-                                final_message: None,
-                            });
-                        }
-                    }
-                    let final_msg = if text_content.is_empty() {
-                        None
-                    } else {
-                        Some(assistant_message)
-                    };
-                    emit(
-                        ctx.events,
-                        AgentEvent::RunFinished {
-                            stop_reason: StopReason::Truncated,
-                            usage: total_usage.clone(),
-                            rounds,
-                        },
-                    )
-                    .await
-                    .map_err(LoopError::Event)?;
-                    return Ok(RunResult {
-                        stop_reason: StopReason::Truncated,
-                        usage: total_usage,
-                        cache_reading,
-                        compaction_usage: compaction_usage.clone(),
-                        rounds,
-                        final_message: final_msg,
-                    });
-                }
-
-                // 有工具调用但整批作废：每个 tool_use 都必须拿到一条结果（配对完整性，否则真实 provider 拒收）；不执行就不做审批检查。
-                let mut dropped: Vec<ContentBlock> = Vec::with_capacity(tool_calls.len());
-                for (tool_call_id, tool_name, tool_args) in &tool_calls {
-                    emit(
-                        ctx.events,
-                        AgentEvent::ToolCall {
-                            call: ys_core::ToolCall {
-                                id: tool_call_id.clone(),
-                                name: tool_name.clone(),
-                                arguments: tool_args.clone(),
-                            },
-                        },
-                    )
-                    .await
-                    .map_err(LoopError::Event)?;
-
-                    let content = TRUNCATED_TOOL_NOTICE.to_string();
-                    emit(
-                        ctx.events,
-                        AgentEvent::ToolResult {
-                            id: tool_call_id.clone(),
-                            result: CoreToolResult::text(content.clone(), true),
-                        },
-                    )
-                    .await
-                    .map_err(LoopError::Event)?;
-
-                    dropped.push(ContentBlock::ToolResult {
-                        tool_call_id: tool_call_id.clone(),
-                        content,
-                        is_error: true,
-                    });
-                }
-                ctx.session
-                    .append(Message {
-                        role: Role::User,
-                        content: dropped,
-                    })
-                    .await
-                    .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
-                continue;
-            }
-
-            if tool_calls.is_empty() {
-                // 无 tool call ⇒ 收场；空/纯思考响应（含纯空白）判 `NoOutput` 而非 `Completed`：UI 据此给可见说明。
-                let empty_output = text_content.trim().is_empty();
-
-                // 空产出先催一次：仅当未重试过、`retry_empty_response` 开启、且 `finish_reason == Stop`（截断/filter 不误催）；仍空则收 `NoOutput`。
-                if empty_output
-                    && !empty_retried
-                    && ctx.limits.retry_empty_response
-                    && response.finish_reason == FinishReason::Stop
-                {
-                    empty_retried = true;
-                    ctx.session
-                        .append(Message {
-                            role: Role::User,
-                            content: vec![ContentBlock::Text {
-                                text: EMPTY_RETRY_PROMPT.to_string(),
-                            }],
-                        })
-                        .await
-                        .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
-                    continue;
-                }
-
-                // 收场前再拉一次轮边界：否则最终答复窗口内到达的 `Steer` / `Deferred` 会随边界源销毁而静默消失；取到就继续本轮循环。
-                match drain_boundary(ctx, rounds, &mut compaction_usage).await? {
-                    BoundaryDrain::Empty => {}
-                    // 有插话/后台结果 ⇒ 继续本轮，让模型接着看得到它。
-                    BoundaryDrain::Consumed => continue,
-                    BoundaryDrain::Aborted => {
-                        emit(
-                            ctx.events,
-                            AgentEvent::RunFinished {
-                                stop_reason: StopReason::Cancelled,
-                                usage: total_usage.clone(),
-                                rounds,
-                            },
-                        )
-                        .await
-                        .map_err(LoopError::Event)?;
-                        return Ok(RunResult {
-                            stop_reason: StopReason::Cancelled,
-                            usage: total_usage,
-                            cache_reading,
-                            compaction_usage: compaction_usage.clone(),
-                            rounds,
-                            final_message: None,
-                        });
-                    }
-                }
-
-                let stop_reason = if empty_output {
-                    StopReason::NoOutput
-                } else {
-                    StopReason::Completed
-                };
-                let final_msg = if empty_output {
-                    None
-                } else {
-                    Some(assistant_message)
-                };
-                emit(
-                    ctx.events,
-                    AgentEvent::RunFinished {
-                        stop_reason: stop_reason.clone(),
-                        usage: total_usage.clone(),
-                        rounds,
-                    },
-                )
-                .await
-                .map_err(LoopError::Event)?;
-                return Ok(RunResult {
-                    stop_reason,
-                    usage: total_usage,
-                    cache_reading,
-                    compaction_usage: compaction_usage.clone(),
-                    rounds,
-                    final_message: final_msg,
-                });
-            }
-
-            // Step 9：按「连续只读段」调度工具 —— `Parallel` 段内并发保序，`Serial` 是单工具屏障；全安全/全不安全/单元素三条退化路径逐字节不变。
-            let mut outcomes: Vec<Option<CoreToolResult>> = vec![None; tool_calls.len()];
-            let summarizer = ModelSummarizer { model: ctx.model };
-
-            // 9a：审批（串行）；被拒的工具不进 `pending` ⇒ 不发 ToolCall/RunResult 事件，只在回喂消息里留 is_error。
-            let mut pending: Vec<usize> = Vec::new();
-            for (idx, (_, tool_name, tool_args)) in tool_calls.iter().enumerate() {
-                if let Some(approval) = &ctx.approval
-                    && approval.needs_approval(tool_name, tool_args)
-                {
-                    match approval.request_approval(tool_name, tool_args).await {
-                        ys_tool::ApprovalDecision::Approved => {}
-                        ys_tool::ApprovalDecision::Denied { reason } => {
-                            outcomes[idx] = Some(CoreToolResult::text(
-                                format!("operation denied: {reason}"),
-                                true,
-                            ));
-                            continue;
-                        }
-                    }
-                }
-                pending.push(idx);
-            }
-
-            // 9b：逐段执行（连续只读段并发 + 非安全工具作串行屏障）。
-            let segments = split_segments(&pending, &tool_calls, ctx.registry);
-            for segment in segments {
-                match segment {
-                    Segment::Parallel(indices) => {
-                        // 并行段：先保序 emit 全部 `ToolCall`（执行期就借不到 `ctx.events` 了）。
-                        for &i in &indices {
-                            let (tool_call_id, tool_name, tool_args) = &tool_calls[i];
-                            emit(
-                                ctx.events,
-                                AgentEvent::ToolCall {
-                                    call: ys_core::ToolCall {
-                                        id: tool_call_id.clone(),
-                                        name: tool_name.clone(),
-                                        arguments: tool_args.clone(),
-                                    },
-                                },
-                            )
-                            .await
-                            .map_err(LoopError::Event)?;
-                        }
-                        // 用 `buffer_unordered` 而非 `spawn`（`Tool::call` 的 future 非 `'static`）；`boundary_arc` 必须先于 `futs` 声明，否则 `futs` 借到已析构的值。
-                        let boundary_arc = ctx.boundary.clone();
-                        let boundary_ref: Option<&dyn ys_protocol::BoundarySource> =
-                            boundary_arc.as_deref();
-                        let mut futs = Vec::with_capacity(indices.len());
-                        for &i in &indices {
-                            let (_, tool_name, tool_args) = &tool_calls[i];
-                            let tool = ctx.registry.get(tool_name).expect("已确认命中");
-                            let budget = tool_budget(tool, &ctx.limits);
-                            // 外层预算挂进 `ToolContext`；预算按工具算（声明值 → `bash_timeout` → 300s），并行批里各自独立。
-                            let mut tool_ctx = ToolContext::new(
-                                boundary_ref,
-                                ctx.cwd.clone(),
-                                ctx.workspace_root.clone(),
-                            )
-                            .with_summarizer(&summarizer)
-                            .with_tool_budget(budget);
-                            if let Some(runner) = ctx.subagent {
-                                tool_ctx = tool_ctx.with_subagent(runner);
-                            }
-                            let name = tool_name.clone();
-                            let args = tool_args.clone();
-                            futs.push(async move {
-                                (i, call_one(tool, name, args, tool_ctx, budget).await)
-                            });
-                        }
-                        // 全批算一次上限；段的有效并发 = `min(n, 段长)`。
-                        let n = ctx.limits.max_parallel_tools.max(1);
-                        let mut executed = futures_util::stream::iter(futs).buffer_unordered(n);
-                        // future 只借 registry / boundary / subagent，不借 events ⇒ 每有结果完成即可 reborrow 并 await emit。
-                        let events = &mut *ctx.events;
-                        while let Some((i, result)) = executed.next().await {
-                            let id = tool_calls[i].0.clone();
-                            emit(
-                                events,
-                                AgentEvent::ToolResult {
-                                    id,
-                                    result: result.clone(),
-                                },
-                            )
-                            .await
-                            .map_err(LoopError::Event)?;
-                            outcomes[i] = Some(result);
-                        }
-                    }
-                    Segment::Serial(i) => {
-                        // 串行屏障：逐个 emit ToolCall → 执行 → emit ToolResult（保持 `C1,R1` 交错形状）。
-                        let boundary_arc = ctx.boundary.clone();
-                        let boundary_ref: Option<&dyn ys_protocol::BoundarySource> =
-                            boundary_arc.as_deref();
-                        let (tool_call_id, tool_name, tool_args) = &tool_calls[i];
-                        // abort 探针必须放在 emit `ToolCall` 之前：被中止的调用连事件都不发，消费端不会看到「叫了但没执行」。
-                        if ctx.boundary.as_ref().is_some_and(|b| b.is_aborted()) {
-                            outcomes[i] = Some(CoreToolResult::text(
-                                "tool not executed: turn cancelled",
-                                true,
-                            ));
-                            continue;
-                        }
-                        emit(
-                            ctx.events,
-                            AgentEvent::ToolCall {
-                                call: ys_core::ToolCall {
-                                    id: tool_call_id.clone(),
-                                    name: tool_name.clone(),
-                                    arguments: tool_args.clone(),
-                                },
-                            },
-                        )
-                        .await
-                        .map_err(LoopError::Event)?;
-
-                        let result = match ctx.registry.get(tool_name) {
-                            Some(tool) => {
-                                let budget = tool_budget(tool, &ctx.limits);
-                                // 与并行路径同款：工具内始终有 deadline 可依。
-                                let mut tool_ctx = ToolContext::new(
-                                    boundary_ref,
-                                    ctx.cwd.clone(),
-                                    ctx.workspace_root.clone(),
-                                )
-                                .with_summarizer(&summarizer)
-                                .with_tool_budget(budget);
-                                if let Some(runner) = ctx.subagent {
-                                    tool_ctx = tool_ctx.with_subagent(runner);
-                                }
-                                call_one(
-                                    tool,
-                                    tool_name.clone(),
-                                    tool_args.clone(),
-                                    tool_ctx,
-                                    budget,
-                                )
-                                .await
-                            }
-                            None => {
-                                CoreToolResult::text(format!("tool not found: {tool_name}"), true)
-                            }
-                        };
-
-                        emit(
-                            ctx.events,
-                            AgentEvent::ToolResult {
-                                id: tool_call_id.clone(),
-                                result: result.clone(),
-                            },
-                        )
-                        .await
-                        .map_err(LoopError::Event)?;
-                        outcomes[i] = Some(result);
-                    }
-                }
-            }
-
-            // 9c：按**原始顺序**记账 + 组装单条消息（ADR-0001 配对完整性）。
-            let mut tool_results_for_message: Vec<ContentBlock> =
-                Vec::with_capacity(tool_calls.len());
-            for (idx, (tool_call_id, tool_name, _)) in tool_calls.iter().enumerate() {
-                let result = outcomes[idx].take().unwrap_or_else(|| {
-                    CoreToolResult::text(format!("tool not executed: {tool_name}"), true)
-                });
-
-                // T11c：连续错误跟踪（按原始顺序更新）。
-                if result.is_error {
-                    let count = consecutive_errors.entry(tool_name.clone()).or_insert(0);
-                    *count += 1;
-                    if *count >= MAX_CONSECUTIVE_ERRORS {
-                        // 继续循环，错误结果会回喂给模型。
-                    }
-                } else {
-                    consecutive_errors.remove(tool_name);
-                }
-
-                // 图片块追加到同一条消息：拆分会让消息数与工具调用数不再一一对应，多数 provider 对此敏感；先解构再 push（`content` 先被 move）。
-                let CoreToolResult {
-                    content,
-                    is_error,
-                    media,
-                } = result;
-                tool_results_for_message.push(ContentBlock::ToolResult {
-                    tool_call_id: tool_call_id.clone(),
-                    content,
-                    is_error,
-                });
-                // 图片与 `ToolResult` 同属这一次调用 ⇒ 追加到**同一条**消息的尾部。
-                for attachment in media {
-                    let MediaAttachment::Image { path, detail } = attachment;
-                    tool_results_for_message.push(ContentBlock::Image { path, detail });
-                }
-            }
-
-            // 将工具结果作为单条消息追加并继续循环
-            let tool_result_message = Message {
-                role: Role::User,
-                content: tool_results_for_message,
-            };
-            ctx.session
-                .append(tool_result_message)
-                .await
-                .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
-
-            // 「闷头干活」计数只凭本轮 `tool_calls.len()`，不能用 session 长度差（会话已被压缩/降级重写）；说了话则归零，到阀置下一轮提醒。
-            if silence_threshold > 0 {
-                if spoke {
-                    silent_tool_calls = 0;
-                } else {
-                    silent_tool_calls = silent_tool_calls.saturating_add(tool_calls.len());
-                    if silent_tool_calls >= silence_threshold {
-                        narration_nudge = true;
-                        // 阀值翻倍：否则模型再沉默同样多次又会挨一条，恰好变成想消除的唠叨。
-                        silent_tool_calls = 0;
-                    }
-                }
-            }
-
-            // A4 计数与 narration 同一处账务：累计本回合调用数，到阈值且 `tpr < 1.5` 才置标志并翻倍阈值（不落 session）。
-            if batch_nudge_at > 0 {
-                let triggering_at = batch_nudge_at;
-                let fired = advance_batch_nudge(
-                    tool_calls.len(),
-                    rounds,
-                    &mut cumulative_tool_calls,
-                    &mut batch_nudge_at,
-                );
-                if fired {
-                    // `batch_nudge_at` 已在上面被翻倍 ⇒ 这里存的是触发时用的旧值。
-                    batch_nudge_threshold = Some(triggering_at);
-                }
-                batch_nudge |= fired;
-            }
-
-            // Step 11：回合级工具输出闸门（算法在 `crate::turn_budget`）；下界取 `turn_start.min(len)` 保守，`budget == 0` 时整段跳过，且不新增事件。
-            let budget = ctx.limits.max_turn_tool_result_tokens;
-            if budget > 0 {
-                let len = ctx.session.messages().len();
-                let start = turn_start.min(len);
-                let plan = turn_budget::plan_elisions(ctx.session.messages(), start, budget);
-                if !plan.is_empty() {
-                    let mut messages = ctx.session.messages().to_vec();
-                    for &idx in &plan {
-                        if let Some(elided) = turn_budget::elide_message(&messages[idx]) {
-                            messages[idx] = elided;
-                        }
-                    }
-                    ctx.session
-                        .replace_all(messages)
-                        .await
-                        .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
-                }
+            match BasicLoop::run_round(ctx, &mut state, &mut turn).await? {
+                RoundFlow::Continue => {}
+                RoundFlow::Return(result) => return Ok(result),
             }
         }
     }

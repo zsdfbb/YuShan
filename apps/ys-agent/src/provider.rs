@@ -97,7 +97,46 @@ pub struct ProviderRegistry {
 impl ProviderRegistry {
     /// 创建带内置 provider 的 registry：内置项登记**端点、方言、目录来源与展示上限**。**契约**：[`CatalogSource::Seed`] 的种子在构造时即写入 [`Self::model_cache`]（键同 `cache_key(api_base)`），故种子 provider 在**未登录、未发任何请求**时就有完整目录 —— 各查询方法无需为种子另开分支；种子条目没有 `owned_by` / 展示名，只有 `context_window`。
     pub fn new() -> Self {
-        let providers = vec![
+        let providers = Self::builtin_providers();
+        let mut reg = Self {
+            providers,
+            auth_store: HashMap::new(),
+            model_cache: HashMap::new(),
+            auth_override: None,
+        };
+        // 种子预热：构造期就把种子写进缓存，使拿不到目录的端点在登录/流式之前即有可用目录。
+        reg.warm_seed_catalog();
+        reg
+    }
+
+    /// 把内置 `CatalogSource::Seed` 目录写入缓存（键同 [`cache_key`]）。
+    fn warm_seed_catalog(&mut self) {
+        let seeds: Vec<(String, &'static [(&'static str, usize)])> = self
+            .providers
+            .iter()
+            .filter_map(|p| match p.catalog {
+                CatalogSource::Seed(seed) => Some((p.api_base.clone(), seed)),
+                CatalogSource::Endpoint => None,
+            })
+            .collect();
+        for (base, seed) in seeds {
+            let models: Vec<ApiModel> = seed
+                .iter()
+                .map(|(id, window)| ApiModel {
+                    id: (*id).to_string(),
+                    owned_by: None,
+                    name: None,
+                    context_window: Some(*window),
+                })
+                .collect();
+            self.model_cache
+                .insert(cache_key(&base).to_string(), models);
+        }
+    }
+
+    /// 内置 provider 表：登记**端点、方言、目录来源与展示上限**，顺序即展示序。
+    fn builtin_providers() -> Vec<ProviderInfo> {
+        vec![
             ProviderInfo {
                 name: "deepseek".into(),
                 api_base: "https://api.deepseek.com".into(),
@@ -183,35 +222,7 @@ impl ProviderRegistry {
                 catalog_limit: None,
                 catalog_exclude: None,
             },
-        ];
-        let mut reg = Self {
-            providers,
-            auth_store: HashMap::new(),
-            model_cache: HashMap::new(),
-            auth_override: None,
-        };
-        // 种子预热：构造期就把种子写进缓存，使拿不到目录的端点在登录/流式之前即有可用目录。
-        let seeds: Vec<(String, &'static [(&'static str, usize)])> = reg
-            .providers
-            .iter()
-            .filter_map(|p| match p.catalog {
-                CatalogSource::Seed(seed) => Some((p.api_base.clone(), seed)),
-                CatalogSource::Endpoint => None,
-            })
-            .collect();
-        for (base, seed) in seeds {
-            let models: Vec<ApiModel> = seed
-                .iter()
-                .map(|(id, window)| ApiModel {
-                    id: (*id).to_string(),
-                    owned_by: None,
-                    name: None,
-                    context_window: Some(*window),
-                })
-                .collect();
-            reg.model_cache.insert(cache_key(&base).to_string(), models);
-        }
-        reg
+        ]
     }
 
     /// 该 provider 的内置种子目录（`None` = 只有端点目录可用）；`/login` 有种子就不发 `/v1/models` 请求，直接把种子当目录交给 `capabilities::login` —— 种子的角色是**兜底**（拿不到目录的端点只能靠它定起始模型）。

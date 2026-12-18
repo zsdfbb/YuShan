@@ -40,8 +40,17 @@ pub async fn run_shell(command: &str, cwd: &str, limit: Duration) -> String {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
+    // `setsid`：新会话 + 新进程组（组杀仍覆盖孙进程），且不再挂控制终端。
+    // SAFETY: 闭包在 fork 后、exec 前执行，只调 setsid(2) 一个 async-signal-safe 的纯 syscall。
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let cwd = resolve_cwd(cwd);
     if !cwd.is_empty() {
         cmd.current_dir(&cwd);
@@ -67,7 +76,7 @@ pub async fn run_shell(command: &str, cwd: &str, limit: Duration) -> String {
     compose(&stdout, &stderr, status.as_ref(), timed_out, limit)
 }
 
-/// 子进程自成一个进程组（`process_group(0)`），负号即整组。
+/// 子进程自成一个会话 + 进程组（`setsid`），负号即整组。
 fn kill_group(group: i32) {
     if group <= 0 {
         return;

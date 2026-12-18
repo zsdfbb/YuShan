@@ -454,6 +454,11 @@ fn handle_ctrl_key(app: &mut App, code: KeyCode, boundaries: &Sender<Boundary>) 
             app.pending_paste = true;
             true
         }
+        // `Ctrl+L` = **整屏重画**：外部输出（如子进程写 /dev/tty）把画面冲乱时清屏并全量重发。
+        KeyCode::Char('l') => {
+            app.pending_redraw = true;
+            true
+        }
         _ => false,
     }
 }
@@ -1606,6 +1611,27 @@ mod tests {
         );
         assert!(std::mem::take(&mut a.pending_suspend));
         assert!(!a.pending_suspend, "take 之后必须为假");
+    }
+
+    /// `Ctrl+L` = **整屏重画**：只置位意图（清屏与作废差分缓冲是 IO，归 `run.rs`），不动输入框、不退出。
+    #[test]
+    fn test_ctrl_l_requests_full_redraw() {
+        let ch = channels();
+        let mut a = app();
+        a.input.insert_str("草稿");
+        handle_key(
+            with_mod(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &mut a,
+            &ch.req_tx,
+            &ch.bnd_tx,
+            120,
+            40,
+        );
+        assert!(a.pending_redraw, "必须置位重画意图");
+        assert!(!a.should_quit, "重画不是退出");
+        assert_eq!(a.input.text, "草稿", "不得动输入框");
+        assert!(std::mem::take(&mut a.pending_redraw));
+        assert!(!a.pending_redraw, "take 之后必须为假（只能消费一次）");
     }
 
     /// **滚轮滚的是聊天，不是输入历史**；用例要求 `history` **非空**（否则 `ScrollUp` 与「`↑` 回落滚动」看起来一样）。

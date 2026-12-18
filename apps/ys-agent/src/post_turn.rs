@@ -5,15 +5,15 @@ use std::process::Command;
 /// `git rev-parse HEAD`；非 git 仓库 / 无 git / 失败 / 无工作区均返回 `None`（护栏③：静默跳过），调用方需自行 `spawn_blocking`。
 pub fn git_head(workspace: Option<&Path>) -> Option<String> {
     let dir = workspace?;
-    let out = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"])
         // 父进程导出的 `GIT_DIR` / `GIT_WORK_TREE` 会覆盖 `-C <dir>` 的定位 —— 显式移除，保证只认 `-C`。
         .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .output()
-        .ok()?;
+        .env_remove("GIT_WORK_TREE");
+    crate::detach::detach_from_terminal(&mut cmd);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }

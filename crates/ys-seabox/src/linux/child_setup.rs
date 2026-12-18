@@ -54,7 +54,7 @@ pub struct ExtFilterDesc {
 /// 子进程 IO / 进程组行为描述（阶段 0 spawn API）。
 ///
 /// 全部字段为 POD 标量，`Copy` / `repr(C)`，可安全跨 fork 按值传给子进程。
-/// `Default` = 「全关」：不 setpgid、不 dup2、不 send_hello——行为与现状等价。
+/// `Default` = 「全关」：不 setsid、不 dup2、不 send_hello——行为与现状等价。
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct ChildIo {
@@ -64,8 +64,8 @@ pub struct ChildIo {
     pub stdout_fd: i32,
     /// stderr 重定向目标 fd（-1 = 不修改）。
     pub stderr_fd: i32,
-    /// 0 = 否；1 = `setpgid(0,0)`（business 进程自建进程组）。
-    pub setpgid: i32,
+    /// 0 = 否；1 = `setsid()`（business 进程自建会话 + 进程组，不再挂控制终端）。
+    pub setsid: i32,
     /// 0 = 否；1 = send_hello（seccomp 装好后发 listener / bare ping，`has_deny || ns.pid` 时）。
     pub report_pid: i32,
 }
@@ -75,7 +75,7 @@ impl Default for ChildIo {
             stdin_fd: -1,
             stdout_fd: -1,
             stderr_fd: -1,
-            setpgid: 0,
+            setsid: 0,
             report_pid: 0,
         }
     }
@@ -91,8 +91,8 @@ impl Default for ChildIo {
 /// 1. `unshare()` 创建常规 namespace（user/mnt/ipc/net/uts/cgroup）
 /// 2. mount namespace 初始化（make_private + do_mounts）
 /// 3. double-fork + reaper（PID namespace 需要）
-/// 4. `setpgid(0,0)` + `dup2()` stdio（`child_io` 指定时才做；seccomp 之前，
-///    避免用户 deny 清单误伤 setpgid/dup2）
+/// 4. `setsid()` + `dup2()` stdio（`child_io` 指定时才做；seccomp 之前，
+///    避免用户 deny 清单误伤 setsid/dup2）
 /// 5. `fchdir()`（工作目录，用 fork 前打开的 O_PATH fd）
 /// 6. `prctl(PR_SET_NO_NEW_PRIVS)`
 /// 7. uid/gid map 写入 `/proc/self/uid_map` 等（user ns 需要）
@@ -165,7 +165,7 @@ pub unsafe fn enter_child(
         setup_pid_namespace();
     }
 
-    // ── 第 4 步：setpgid + dup2 stdio（child_io 指定时才做）────
+    // ── 第 4 步：setsid + dup2 stdio（child_io 指定时才做）────
     setup_stdio(child_io);
 
     // ── 第 5 步：fchdir ────────────────────────────────────────
@@ -292,13 +292,14 @@ unsafe fn setup_pid_namespace() {
     // ── PID 2（业务进程）：继续后续 setup ──
 }
 
-/// setpgid + dup2 stdio（放在 seccomp 之前，避免用户清单误伤）。
+/// setsid + dup2 stdio（放在 seccomp 之前，避免用户清单误伤）。
 unsafe fn setup_stdio(child_io: ChildIo) {
-    // 放在 seccomp 之前：避免用户 `--seccomp-deny-nr` 清单误伤 setpgid/dup2。
+    // 放在 seccomp 之前：避免用户 `--seccomp-deny-nr` 清单误伤 setsid/dup2。
     // 全部为纯 syscall，栈上 i32，零堆。
-    if child_io.setpgid != 0 {
-        // man:setpgid(2)：business 进程自建进程组，供父侧 kill(-pgid) 组杀。
-        if libc::setpgid(0, 0) != 0 {
+    if child_io.setsid != 0 {
+        // man:setsid(2)：新会话 + 新进程组（pgid == pid，供父侧 kill(-pgid) 组杀），
+        // 且不再挂控制终端——否则子进程能 open("/dev/tty") 绕过管道写 TUI 画面。
+        if libc::setsid() == -1 {
             libc::_exit(1);
         }
     }

@@ -7,7 +7,7 @@ use ys_seabox::cli::{self, Cli, RunSpec};
 use ys_seabox::config::SandboxConfig;
 use ys_seabox::{CommandSpec, ExitReason, Sandbox, StdioConfig};
 
-/// 当前正在执行子进程的 kill_pid（= 其进程组 id，因子进程恒 setpgid(0,0)）。
+/// 当前正在执行子进程的 kill_pid（= 其进程组 id，因子进程恒 setsid()）。
 /// 仅 CLI 层使用；信号 handler 经 `AtomicI32::load` 读取（async-signal-safe）。
 static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
 

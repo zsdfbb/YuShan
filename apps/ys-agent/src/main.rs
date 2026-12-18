@@ -6,6 +6,7 @@ mod backgrounds;
 mod capabilities;
 mod config;
 mod debug_log;
+mod detach;
 mod goal;
 mod goal_state;
 mod help;
@@ -286,12 +287,7 @@ fn merge_flags(args: &mut Args, head: &Flags, tail: Flags) {
 }
 
 /// `-p` / `--json`：任务文本与其后的 flag 区（空任务即报错，`json` 只影响模式与报错文案）。
-fn parse_task_args(
-    argv: &[String],
-    idx: usize,
-    json: bool,
-    head: &Flags,
-) -> Result<Args, String> {
+fn parse_task_args(argv: &[String], idx: usize, json: bool, head: &Flags) -> Result<Args, String> {
     let (tail, rest) = split_leading_flags(&argv[idx + 1..])?;
     let task = rest.join(" ");
     if task.is_empty() {
@@ -463,7 +459,14 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
             if task.is_empty() {
                 Err(format!("{first} 需要一个任务参数"))
             } else {
-                Ok((if json { Mode::Json(task) } else { Mode::Print(task) }, head))
+                Ok((
+                    if json {
+                        Mode::Json(task)
+                    } else {
+                        Mode::Print(task)
+                    },
+                    head,
+                ))
             }
         }
         // 交互式 flag 区与 `-p` / `--json` 共用同一套循环（顺序无关）。

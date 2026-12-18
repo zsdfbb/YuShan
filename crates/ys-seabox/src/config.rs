@@ -37,7 +37,7 @@ pub struct SandboxConfig {
     pub capabilities: CapabilityConfig,
     /// 是否以进程组粒度 kill（`kill(-pgid)` vs `kill(pid)`）。默认 `true`。
     ///
-    /// D-A7：`setpgid(0,0)` 在子进程**恒**执行（D-A6），本字段只控制
+    /// D-A7：`setsid()` 在子进程**恒**执行（D-A6，新会话 + 新进程组），本字段只控制
     /// `SandboxChild::kill` 的目标粒度——`true` 时组杀（连带子孙进程），
     /// `false` 时只杀 business 进程本身。
     pub process_group: bool,
@@ -396,7 +396,7 @@ impl SandboxConfig {
 
     /// 设置 kill 粒度：`true` = 进程组杀（`kill(-pgid)`，默认）；`false` = 单杀（`kill(pid)`）。
     ///
-    /// 无论取值，子进程**恒** `setpgid(0,0)`（D-A6）；本方法只控制
+    /// 无论取值，子进程**恒** `setsid()`（D-A6）；本方法只控制
     /// `SandboxChild::kill` 是否连同子孙进程一起回收。
     pub fn with_process_group(mut self, on: bool) -> Self {
         self.process_group = on;

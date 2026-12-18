@@ -361,14 +361,14 @@ struct GitOutput {
 
 /// spawn `git`：先剥掉 `GIT_DIR` / `GIT_WORK_TREE` —— 父进程导出它们会盖过 `-C <dir>` 的定位；spawn 失败 ⇒ [`WorktreeError::GitUnavailable`]。
 fn git(dir: &Path, args: &[&str]) -> Result<GitOutput, WorktreeError> {
-    let out = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
         .args(args)
         .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .output()
-        .map_err(|_| WorktreeError::GitUnavailable)?;
+        .env_remove("GIT_WORK_TREE");
+    crate::detach::detach_from_terminal(&mut cmd);
+    let out = cmd.output().map_err(|_| WorktreeError::GitUnavailable)?;
     Ok(GitOutput {
         ok: out.status.success(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),

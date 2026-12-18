@@ -46,6 +46,8 @@ pub struct App {
     pub pending_paste: bool,
     /// 请求**挂起本进程**（`Ctrl+Z`）—— **由 `run.rs` 消费**：置位后事件循环在**画完当前帧**之后挂起，回前台时重进 alt-screen 并重画。
     pub pending_suspend: bool,
+    /// 请求**整屏重画**（`Ctrl+L`）—— **由 `run.rs` 消费**：清屏并作废差分缓冲，下帧全量重发。
+    pub pending_redraw: bool,
     /// `/resume` 的候选会话（`Outbound::SessionList` 送来）；与 `pending_prompt` **同 take 同清**，浮层结束后即空。
     pub pending_sessions: Option<Vec<SessionSummary>>,
     /// 命令类请求**在飞**（只有非 [`Request::Prompt`] 的请求会置位）：它们不经过 `BasicLoop`，故 Esc 要投 `Abort` 让 `app_loop` 中断；清位口径 = **任意一条出站消息**。
@@ -109,6 +111,7 @@ impl App {
             status_note: None,
             pending_paste: false,
             pending_suspend: false,
+            pending_redraw: false,
             pending_sessions: None,
             command_in_flight: false,
             is_turning: false,

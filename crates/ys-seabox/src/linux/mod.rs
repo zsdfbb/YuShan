@@ -14,7 +14,7 @@
 //! 4. **子进程** 依次执行（`child_setup::enter_child`）：
 //!    - `unshare(namespace_flags)`（创建 user/ipc/net/uts/cgroup 命名空间）
 //!    - mount namespace 初始化 + `unshare(CLONE_NEWPID)` + double-fork（PID ns）
-//!    - `setpgid(0,0)` + `dup2()` stdio（seccomp 之前）
+//!    - `setsid()` + `dup2()` stdio（seccomp 之前）
 //!    - `fchdir()` / `prctl(PR_SET_NO_NEW_PRIVS)` / uid·gid map / loopback / hostname
 //!    - `landlock_restrict_self(ruleset_fd, 0)`
 //!    - `seccomp(SECCOMP_SET_MODE_FILTER, NEW_LISTENER, &fprog)` → listener fd
@@ -125,7 +125,7 @@ impl SandboxImpl for LinuxSandbox {
             stdin_fd: pipes.child_stdin_fd,
             stdout_fd: pipes.child_stdout_fd,
             stderr_fd: pipes.child_stderr_fd,
-            setpgid: 1, // D-A6：business 恒 setpgid(0,0)（在 seccomp 之前）
+            setsid: 1,  // D-A6：business 恒 setsid()（在 seccomp 之前）
             report_pid, // need_sock 时经 send_hello 单发 listener/pid
         };
 
@@ -427,7 +427,7 @@ impl SandboxChildImpl for LinuxChild {
 
     fn kill(&mut self) -> io::Result<()> {
         let target = if self.process_group {
-            -self.kill_pid // 组杀：B + 子孙（B setpgid 过，组 = B 及其后代）
+            -self.kill_pid // 组杀：B + 子孙（B setsid 过，组 = B 及其后代）
         } else {
             self.kill_pid
         };

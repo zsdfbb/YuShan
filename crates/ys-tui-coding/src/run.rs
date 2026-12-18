@@ -465,6 +465,11 @@ fn handle_input_event<B: Backend<Error = std::io::Error> + Write + Send>(
     }
     // 任何 crossterm 事件（含被推迟消费的异类事件）都可能改状态 ⇒ 必须重画。
     frames.mark();
+    // `Ctrl+L`：清屏并作废差分缓冲 ⇒ 下一帧全量重发（外部写入把画面冲乱时的兜底）。
+    if std::mem::take(&mut app.pending_redraw) {
+        force_full_redraw(terminal)?;
+        frames.mark();
+    }
     // `Ctrl+Z`：**先画完当前帧再挂起**，否则回前台重画的还是挂起前的旧画面。
     if std::mem::take(&mut app.pending_suspend) {
         if frames.frame_due(now_secs()) {
@@ -894,7 +899,13 @@ fn suspend_and_resume<B: Backend<Error = std::io::Error> + Write>(
     }
     // 回到这里 = 已收到 `SIGCONT`；必须重进 alt-screen（挂起时鼠标 / 括号粘贴 / 键盘增强全被关掉了）。
     let _ = enter_terminal()?;
-    // 重进后**必须整片清屏**（`?1049h` 会把终端存的那份原样吐回来）；用 `resize` 而不是 `Terminal::clear()` —— 后者靠向终端查光标位置（读 stdin）会抢字节并在无应答时阻塞。
+    force_full_redraw(terminal)
+}
+
+/// 清掉终端画面并作废 ratatui 的差分缓冲 ⇒ 下一帧整屏重发；用 `resize` 而非 `Terminal::clear()`（后者靠向终端查光标位置，读 stdin 会与 crossterm 抢字节并在无应答时阻塞）。
+fn force_full_redraw<B: Backend<Error = std::io::Error> + Write>(
+    terminal: &mut Terminal<B>,
+) -> Result<(), TuiError> {
     let size = terminal.size()?;
     terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))?;
     Ok(())

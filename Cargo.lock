@@ -2792,6 +2792,7 @@ name = "ys-agent"
 version = "0.0.2"
 dependencies = [
  "async-trait",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

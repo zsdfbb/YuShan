@@ -25,7 +25,7 @@
 //! # fork 后零堆操作（ADR 0003）
 //!
 //! `pre_exec` 闭包运行在 `fork()` 之后、`execve()` 之前，**只做纯 syscall**：
-//! `setpgid(0, 0)` + 对**预分配** `Vec<i32>` 的 `close()` 循环。闭包经 `move` 捕获
+//! `setsid()` + 对**预分配** `Vec<i32>` 的 `close()` 循环。闭包经 `move` 捕获
 //! fd 列表，循环内不得出现 `format!` / `String` / `Vec::push` / `to_string`。
 
 use std::io;
@@ -206,16 +206,17 @@ impl SandboxImpl for MacSandbox {
             }
         }
 
-        // ── pre_exec：setpgid + fd 清扫（零堆操作，ADR 0003）───────
+        // ── pre_exec：setsid + fd 清扫（零堆操作，ADR 0003）───────
         let leaky_fds = self.leaky_fds_for(&keep);
-        // SAFETY: 闭包在 fork 后的子进程中执行，只调 setpgid(2) / close(2) 两个
+        // SAFETY: 闭包在 fork 后的子进程中执行，只调 setsid(2) / close(2) 两个
         // async-signal-safe 的纯 syscall；不分配内存（无 format!/String/Vec::push）、
         // 不加锁、不访问堆上可变状态。`leaky_fds` 在 fork **前**建好，经 `move`
         // 捕获进闭包，闭包体内只做只读遍历。
         unsafe {
             cmd.pre_exec(move || {
-                // man:setpgid(2) —— 自成进程组，使 kill(-pgid) 能一次杀掉整棵进程树
-                if libc::setpgid(0, 0) == -1 {
+                // man:setsid(2)：新会话 + 新进程组（pgid == pid），使 kill(-pgid) 能整组杀，
+                // 且子进程不再挂控制终端 ⇒ `/dev/tty` 打不开（防它绕过管道写 TUI 画面）。
+                if libc::setsid() == -1 {
                     // 错误路径只取 errno（io::Error::last_os_error 不做堆分配）
                     return Err(io::Error::last_os_error());
                 }
@@ -364,7 +365,7 @@ fn classify_with_stderr(exit_code: i32, stderr: Option<&[u8]>) -> ExitReason {
 /// 进程，所以 business 进程 pid 天然等于子进程 pid，**无 pid 映射表**。
 ///
 /// `kill` 走 `kill(-pgid, SIGKILL)` 杀整个进程组（子进程在 `pre_exec` 里
-/// `setpgid(0, 0)` 自成一组），避免 Agent 命令的子孙进程逃逸。
+/// `setsid()` 自成一组），避免 Agent 命令的子孙进程逃逸。
 pub(crate) struct MacChild {
     child: Child,
     /// 子进程自成的进程组 id（= 子进程 pid）。
@@ -414,7 +415,7 @@ impl SandboxChildImpl for MacChild {
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
-            // 组尚未建立（`pre_exec` 的 setpgid 还没跑到）或组已空 ⇒ 退化为单杀，
+            // 组尚未建立（`pre_exec` 的 setsid 还没跑到）或组已空 ⇒ 退化为单杀，
             // 保证「返回 Ok 就真的没人还在跑」
             Some(libc::ESRCH) => {
                 let _ = self.child.kill();

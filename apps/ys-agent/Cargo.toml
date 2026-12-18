@@ -41,4 +41,8 @@ serde = { version = "1", features = ["derive"] }
 reqwest = { version = "0.12", features = ["json"] }
 async-trait = "0.1"
 
+[target.'cfg(unix)'.dependencies]
+# `detach_from_terminal` 的 `setsid(2)`。
+libc = "0.2"
+
 [dev-dependencies]

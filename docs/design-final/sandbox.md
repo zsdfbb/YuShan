@@ -83,8 +83,11 @@ macOS 靠 `Sandbox::from_config` 构造期 `require_sandbox_exec`，并在缺失
 **三条 spawn 路线**：
 - `Exec::spawn`（`launch.rs:345`）：async；沙箱臂走 `spawn_blocking`（吸收 `Sandbox::spawn` ≤2 s 阻塞）。
 - `Exec::spawn_sync`（`launch.rs:336`）：同步，`background.rs::start_with_exec` 用（`BackgroundTasks::start` 是同步签名）。
-- 直通臂：`spawn_plain`（`:436`）`tokio::process::Command` + `kill_on_drop(true)`（`:443`）+ 独立进程组；
-  `spawn_plain_sync`（`:355`）`std::process::Command` + `process_group(0)`。
+- 直通臂：`spawn_plain`（`:436`）`tokio::process::Command` + `kill_on_drop(true)`（`:443`）；
+  `spawn_plain_sync`（`:355`）`std::process::Command`。**两条都走 `detach_from_terminal`**：
+  `pre_exec` 里 `setsid()` —— 新会话 + 新进程组（组杀（`kill(-pgid)`）仍覆盖孙进程），
+  且不再挂控制终端 ⇒ 子进程打不开 `/dev/tty`（否则 ssh 主机密钥提示那类直写会绕过管道、把 TUI 的 alt-screen 画面冲乱）。
+  沙箱臂同样：macOS `pre_exec` 与 Linux `child_setup::setup_stdio` 都是 `setsid()`。
 
 **拒绝归因**：`bash.rs:231` 的 `with_denied_notice` 在 `exec.sandbox()` 与 `exit_code` 都有值且
 `sb.classify_output(code, child.blocked(), stderr)` 归为 `ExitReason::Denied` 时，向 `result.content`

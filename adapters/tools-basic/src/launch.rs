@@ -376,13 +376,9 @@ fn spawn_plain_sync(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
                 .stderr(dup_to_stdio(stderr, "stderr")?);
         }
     }
-    // 独立进程组（pgid == 子进程 pid）：只有进自己的组，整组杀才覆盖得到孙进程。
+    // 脱离控制终端：新会话自成进程组（组杀仍覆盖孙进程），且不能开 /dev/tty 直接写屏。
     #[cfg(unix)]
-    {
-        #[allow(unused_imports)]
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    detach_from_terminal(&mut cmd);
     let child = cmd
         .spawn()
         .map_err(|e| ToolError::Execution(format!("Failed to spawn {}: {e}", spec.program)))?;
@@ -460,17 +456,31 @@ fn spawn_plain(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
                 .stderr(dup_to_stdio(stderr, "stderr")?);
         }
     }
-    // 独立进程组（pgid == 子进程 pid）：只有进自己的组，整组杀才覆盖得到孙进程。
+    // 脱离控制终端：新会话自成进程组（组杀仍覆盖孙进程），且不能开 /dev/tty 直接写屏。
     #[cfg(unix)]
-    {
-        #[allow(unused_imports)]
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    detach_from_terminal(cmd.as_std_mut());
     let child = cmd
         .spawn()
         .map_err(|e| ToolError::Execution(format!("Failed to spawn {}: {e}", spec.program)))?;
     Ok(Child::Plain(child))
+}
+
+/// 让子进程脱离控制终端：`setsid` 同时建新会话与新进程组（pgid == pid），此后 `/dev/tty` 打不开。
+///
+/// `setpgid(0,0)` 只换进程组、**不改会话** ⇒ 子进程仍能 `open("/dev/tty")` 绕过管道写屏，
+/// 把 TUI（alt-screen + ratatui 差分渲染）的画面冲乱。`ctrl-c` 本来就不该到子进程。
+#[cfg(unix)]
+fn detach_from_terminal(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: 闭包在 fork 后、exec 前执行，只调 setsid(2) 一个 async-signal-safe 的纯 syscall。
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// 调用方 fd → `Stdio`：**必须 dup**，直接交出调用方的 fd 会被 `Command` 的 drop 关掉。
@@ -749,6 +759,32 @@ mod tests {
         let status = child.wait().await.unwrap();
         assert!(status.success(), "{status:?}");
         assert_eq!(out.trim(), "hi");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 子进程必须在**新会话**里（`setsid`）：`getsid(pid) == pid` ⇒ 不再挂控制终端，打不开 `/dev/tty`（否则它能绕过管道把 TUI 画面冲乱）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawned_child_is_a_new_session_leader() {
+        let dir = crate::test_support::test_dir("launch_setsid");
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = echo_args("sleep 30");
+        let mut child = Exec::unsandboxed()
+            .spawn(SpawnSpec {
+                program: "sh",
+                args: &args,
+                cwd: &dir,
+                stdio: StdioTarget::Piped,
+            })
+            .await
+            .expect("spawn sh");
+        let pid = child.id() as i32;
+        assert_ne!(pid, 0, "spawn 后 id 必须可用");
+        // SAFETY: getsid(2) 纯 syscall；pid 是刚 spawn 的活子进程。
+        let sid = unsafe { libc::getsid(pid) };
+        assert_eq!(sid, pid, "子进程必须是新会话的首进程（sid == pid）");
+        child.kill().expect("kill");
+        let _ = child.wait().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

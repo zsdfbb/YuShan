@@ -555,7 +555,7 @@ impl KeyGroup {
 }
 
 /// 键位表 —— **`/keybind` 与 `/help` 的唯一真源**（条目顺序即显示顺序）；不列 `⌘` 组合（终端自己消费）与 `⌥+↓`（发 `ESC[B`，与普通 `↓` 同形）。
-static KEYBINDINGS: [KeyBinding; 23] = [
+static KEYBINDINGS: [KeyBinding; 24] = [
     KeyBinding {
         keys: "← / →",
         action: "移动输入光标（Ctrl 或 ⌥ + ←/→ 按词移动；⌥b / ⌥f 同义）",
@@ -645,6 +645,12 @@ static KEYBINDINGS: [KeyBinding; 23] = [
         action: "退回后台（`fg` 回前台）",
         group: KeyGroup::Submit,
         note: Some("回合中也可挂起：回合由 app 线程推进，回前台后接上"),
+    },
+    KeyBinding {
+        keys: "Ctrl+L",
+        action: "整屏重画（画面被外部输出冲乱时用）",
+        group: KeyGroup::Submit,
+        note: None,
     },
     KeyBinding {
         keys: "PageUp / PageDown",
@@ -761,6 +767,7 @@ const KEY_HELP_BRIEF: &str = "键位（完整表：/keybind）：
   Ctrl+C             有选区时复制；否则取消回合，再按一次退出
   Ctrl+D             退出；Esc 取消回合 / 清空输入
   Ctrl+Z             退回后台（fg 回前台）
+  Ctrl+L             整屏重画（画面被外部输出冲乱时用）
   Tab                补全浮层";
 
 /// `/help` 的正文（**含 skill 段**）：**只列 `/<command>`，不列 description**（真实语料的长句会把命令索引变成正文倾倒）。

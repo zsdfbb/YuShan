@@ -925,7 +925,10 @@ pub(crate) mod tests {
         let (exec, hint) = Exec::detect_with_override(&dir, Some("ro"), Some("off"));
         assert!(hint.is_none(), "override off ⇒ 无提示: {hint:?}");
         #[cfg(feature = "sandbox")]
-        assert!(exec.sandbox().is_none(), "override off ⇒ 直通（压过 env/config）");
+        assert!(
+            exec.sandbox().is_none(),
+            "override off ⇒ 直通（压过 env/config）"
+        );
         let _ = &exec;
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -940,11 +943,19 @@ pub(crate) mod tests {
         // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
         unsafe { std::env::set_var("YUSHAN_SANDBOX", "ro") };
 
-        let (_tools, hint, exec) =
-            build_tools_filtered_with_exec_override(&dir, offline_web(), None, Some("ro"), Some("off"));
+        let (_tools, hint, exec) = build_tools_filtered_with_exec_override(
+            &dir,
+            offline_web(),
+            None,
+            Some("ro"),
+            Some("off"),
+        );
         // `offline_web()` 会带 web/搜索后端降级提示；重点是**没有沙箱降级提示**。
         let hint_text = hint.unwrap_or_default();
-        assert!(!hint_text.contains("sandbox"), "override off ⇒ 不报沙箱降级: {hint_text}");
+        assert!(
+            !hint_text.contains("sandbox"),
+            "override off ⇒ 不报沙箱降级: {hint_text}"
+        );
         #[cfg(feature = "sandbox")]
         assert!(exec.sandbox().is_none(), "override off ⇒ 表里的执行器直通");
         let _ = &exec;

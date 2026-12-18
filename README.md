@@ -22,12 +22,12 @@
 
 说人话：**它只负责让一个 AI 会干活的那部分**——叫模型、记对话、让模型调工具、把过程用事件流吐出来。
 
-它不自带一个完整产品该有的全部东西。沙箱、权限、审批、多租户安全由上层负责
-（本项目配套的是 [seabox](https://github.com/zsdfbb/seabox)）。
+它不自带一个完整产品该有的全部东西。审批、权限、多租户安全由上层负责；
+OS 级命令沙箱内置了一份（[seabox](https://github.com/zsdfbb/seabox) 的 crate 形式，`crates/ys-seabox`）。
 
 同类工具都在往「大而全」走：语音、代码模式、插件市场、IDE 集成。**本项目反着走**：
 只做骨架，把重量留给别人。但仓库里有一个**能直接用的命令行 agent**，叫 `ys-agent`——
-有 TUI，能读写文件、跑 shell、联网搜索，能开子 agent，能装 skill。
+有 TUI，能读写文件、跑 shell（默认受限沙箱）、联网搜索，能开子 agent、接自定义角色，能装 skill。
 不是 Demo，是日常真能拿来干活的工具。本项目已经使用 ys-agent 开发.
 
 ```console
@@ -80,13 +80,15 @@ $ python3 scripts/audit.py ram --rounds 3 -v
 
 - **小。** 单文件 10 MB，跑起来 23 MiB。不需要装 Node、JVM、Python 任何运行时——
   所以能塞进手机、平板这类设备。
-- **干净。** 十来个 crate，每个只做一件事，依赖只能从上往下走。
+- **干净。** 12 个 `ys-*` crate（外加 5 个可选适配器），每个只做一件事，依赖只能从上往下走。
   渲染层（`ys-tui-coding`）**根本不认识 `Agent`**——这条靠 `Cargo.toml` 卡住，写错了编译不过，不靠自觉。
 - **能换。** 模型后端、工具集、界面都是可插拔的 crate。接自己的模型？写个 `Model` 实现。
   不想要 TUI？用 `--json` 直接吃事件流，自己画。
-- **不做安全。** 不是疏忽，是分工。沙箱那层交给我的另一个项目 [seabox](https://github.com/zsdfbb/seabox)——
-  Landlock + seccomp + namespace 的 OS 级限制，同样不需要 Docker。
-  YuShan 负责「能干活」，seabox 负责「越界就拦住」。
+- **默认就带沙箱，但只做沙箱。** 仓库里内置 [seabox](https://github.com/zsdfbb/seabox)（`crates/ys-seabox`）：
+  `bash` / `bash_bg` / `grep` / `find` 起的子进程默认跑在 OS 级沙箱里
+  （Linux Landlock + seccomp + namespace / macOS Seatbelt），越界由内核拒绝，不需要 Docker。
+  它是独立可发布的 crate，用 Cargo feature 隔离——纯 runtime 的构建可以完全不带它。
+  权限、审批、多租户仍归上层项目。
 
 <details>
 <summary><b>分层图</b></summary>
@@ -101,19 +103,23 @@ flowchart TB
     L1 --> L2
     subgraph L2["运行时"]
         COMP[ys-component] --> LOOP[ys-loop] --> RT[ys-runtime]
+        WIRING["ys-wiring<br/>接线器"]
     end
     L2 --> L3
     subgraph L3["可选适配器"]
         OAI[model-openai-compatible] --- TB[tools-basic] --- TW[tools-web]
+        TT[tools-todo] --- TM[tools-memory]
+        SB["ys-seabox<br/>feature 隔离"]
     end
     L3 --> L4
     subgraph L4["产品层"]
         TUI["ys-tui-coding<br/>不认识 Agent"] --- CA[ys-agent]
-        WIRING["ys-wiring<br/>接线器"] --- CA
+        WX[ys-weixin-channel] --- CA
     end
 ```
 
 依赖只能向下，不能向上。唯一的跨层通话是 `ys-protocol` 的纯数据类型和三条有界信道。
+`tools-basic` 对 `ys-seabox` 的依赖挂在默认 feature `sandbox` 上，关掉即不在依赖图里。
 
 </details>
 
@@ -197,18 +203,22 @@ $ export YUSHAN_MODEL=deepseek-chat
 ```console
 $ ./scripts/install.sh weixin-channel   # 构建 release，装到 ~/.local/bin
 $ ys-weixin-channel login               # 终端画二维码（同时打印 URL 兜底），手机扫码，扫完就地开始收发
-$ ys-weixin-channel allow wxid_xxxxxx   # 加白名单
+$ ys-weixin-channel allow o9cq...@im.wechat  # 可选：加白名单（只在 --allow-list 下生效）
 $ ys-weixin-channel run                 # 以后再启动时用这个（不必重新扫码）
 ```
 
 微信里能用的：发任务、`/new` 换会话、`/cd` 换目录、`/status` / `/pwd` / `/ping` / `/help`。
 **同一个用户连发几句默认续上次的会话**，不用显式 `--resume`。
 
-需要微信 8.0.70+ 并启用 ClawBot 插件，且**仅 Unix**。两个默认值值得先知道：
+需要微信 8.0.70+ 并启用 ClawBot 插件，且**仅 Unix**。几个默认值值得先知道：
 
-- **白名单默认全拒** —— `allowed_users` 为空就拒绝所有人，先 `allow` 再加。
+- **白名单默认不校验** —— 一个 ClawBot 只绑一个微信用户，隔离靠这层绑定；要额外一道门就加
+  `--allow-list`（名单用 `allow <from_user_id>` 维护）。不开启时 `/cd` 也不做路径限制。
 - **发图、发文件会存到本机再交给 agent** —— 入站媒体落盘到状态目录的 `media/inbound/`，
   路径拼进 prompt；反向用 `ys-weixin-channel send <路径>` 发回微信。
+- **桥每次 spawn 都给 agent 带 `--no-sandbox`** —— 经微信通道跑的命令不受命令沙箱约束；
+  要让模型侧命令受沙箱约束，别经微信通道。
+- `/shell <命令>` 是默认关闭的直执行通道，`--allow-shell` 才开。
 
 它不改动任何 `crates/` —— 与 agent 只经进程边界（argv + env + stdout）耦合，
 所以 `ys-agent` 怎么变它都不用跟着编。完整说明见
@@ -222,40 +232,46 @@ $ ys-weixin-channel run                 # 以后再启动时用这个（不必�
 - 拉不到模型列表时也能降级启动，不会卡住
 
 **干活**
-- 15 个工具：11 个基础（`read` `write` `edit` `bash` `grep` `find` `ls` `ocr` `view_image` `websearch` `webfetch`）
-  + `bash_bg` + `subagent_async` / `subagent_send` / `subagent_list`（后四个追加在末位，顺序即契约）
+- 16 个工具：11 个基础（`read` `write` `edit` `bash` `grep` `find` `ls` `ocr` `view_image` `websearch` `webfetch`）
+  + `bash_bg` + `subagent_async` / `subagent_list` / `subagent_send` + `todo`；开跨会话记忆再 +`remember`
+  （追加段顺序即契约；子 agent 只拿那 11 个基础工具）
 - 搜索后端可配多个（SearXNG / DeepSeek / Tavily / Bocha / Firecrawl），配了哪个用哪个
-- **子 agent**：派一个出去干子任务，父回合不等它、继续干自己的，结果回来时自动起一轮接着处理
+- **子 agent**：派一个出去干子任务，父回合不等它、继续干自己的，结果回来时自动起一轮接着处理；
+  `mode=explore` 是只读、有硬预算、按 `path:line` 回报的探索专用形态
+- **自定义 agent**：`.yushan/agents/<name>/AGENT.md` 放一份定义，既能 `/agent <name>` 切成主 agent，
+  也能 `subagent_async{agent:"<name>"}` 派发；工具 / 模型 / 思考档位可在定义里收窄
+- **目标与定时**：`/goal <目标>` 自动跨回合推进到达成；`/loop [now] <间隔> <提示词>` 定时唤醒
+- **todo 清单**：`todo` 工具写、落盘在会话文件旁，跨回合注入上下文
+- **跨会话记忆**（opt-in）：`YUSHAN_MEMORY=1` 或 `config.json` 的 `memory: true` 开，条目落 `MEMORY.md`
 - **Skill**：把 `SKILL.md` 丢进 `.yushan/skills`，模型需要时才读正文——不占上下文
 - **git worktree**：一个需求一棵树，`worktree create / attach / list / remove`
+- **命令沙箱**：默认 `rw`（只在工作区与临时目录里可写），`YUSHAN_SANDBOX=ro|off` 或 `--no-sandbox` 可改
 
 **用起来**
 - 三种模式：TUI / `-p` 整回合跑完再输出 / `--json` 事件流
 - 会话：默认开新的，`--resume` 恢复旧的，`/new` 再开一个，`/compact` 压上下文，`/export` 导出
-- TUI：滚轮、拖选、输入历史、命令和 skill 补全
+- TUI：滚轮、拖选、输入历史、命令和 skill 补全、`/theme` 五套配色、`/panel` 右侧栏（todo + subagent 状态）
 - 结构化日志默认开着，`--stats` 能看背压
 
 ## 后面要做的
 
-已经写好设计、只差实现的：
+已定设计、尚未实现：
 
-- **追问** —— 让系统能在回合结束后自己接着说话。协议槽已留好
-- **长程 todo** —— agent 自己维护跨回合的任务清单，配合上面那个追问才跑得起来
-- **子 agent 分角色** —— 现在子 agent 的工具和父 agent 一模一样，应该按角色给不同的表
 - **跨会话输入历史** —— 现在 `↑` 只能翻当前这次会话，退出就没了
+- **Plan 模式**（ADR-0063，proposed）—— 会话级只读规划态，模型先给计划、用户批准再动手
 
 有意不做的：
 
 - **PTC（让模型写代码调工具）** —— 唯一能大幅减少对话轮数的办法，但需要执行边界。等上层给出边界再说
-- **动态插件热插拔** —— 第一版不做，静态组装够用
-- **沙箱、权限、审批** —— 不归这里管，见 [seabox](https://github.com/zsdfbb/seabox)
+- **动态插件热插拔** —— 第一版不做，静态组装够用（只留 `ToolPlugin` 装配缝）
+- **审批 / 权限 / 多租户** —— 沙箱已在仓内（`ys-seabox`），这几项不归这里管
 
 ## 目录
 
 ```
-crates/      运行时核心，10 个 ys-* crate
-adapters/    可选的模型和工具实现
-apps/        可执行程序（ys-agent / weixin-channel）
+crates/      运行时核心，12 个 ys-* crate（含可独立发布的 ys-seabox）
+adapters/    可选的模型和工具实现（openai-compatible / basic / web / todo / memory）
+apps/        可执行程序（ys-agent / ys-weixin-channel）
 docs/        设计、决策记录、现状文档
 ```
 
@@ -280,7 +296,7 @@ $ cargo clippy --all-targets && cargo fmt
 | 现在实际是什么样（含与设计的分歧） | [`docs/design-final/`](docs/design-final/) |
 | 各家 provider 的实测契约（方言 / 目录 / 思考字段） | [`docs/design-final/`](docs/design-final/) 下的 `glm.md` / `mimo.md` / `opencode-go.md` / `strata.md` |
 | 每个决策为什么这么定 | [`docs/adr/`](docs/adr/) |
-| 还没做什么 | [`docs/TODO.md`](docs/TODO.md) |
+| 还没做什么 | [`docs/TODO.md`](docs/TODO.md) / [`docs/goals.md`](docs/goals.md) |
 | 怎么贡献 | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 
 skill 不入本仓 —— 单一来源是 `JackCC/claude/skills`，装好后在 agent 里通过 `/` 调用；
@@ -289,8 +305,9 @@ skill 不入本仓 —— 单一来源是 `JackCC/claude/skills`，装好后在 
 
 ## 状态
 
-`v0.0.2`，接口还会动。核心循环和 CLI 已经能日常使用，其余按 [`docs/TODO.md`](docs/TODO.md) 推进。
-配套的沙箱 [seabox](https://github.com/zsdfbb/seabox) 同为 `v0.0.1`。
+`v0.0.2`，接口还会动。核心循环和 CLI 已经能日常使用，其余按 [`docs/TODO.md`](docs/TODO.md) /
+[`docs/goals.md`](docs/goals.md) 推进。沙箱 [seabox](https://github.com/zsdfbb/seabox) 以
+`crates/ys-seabox` 入仓（版本独立于本仓），通过 feature 隔离，可单独发布。
 
 ## License
 

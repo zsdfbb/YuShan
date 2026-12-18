@@ -537,10 +537,23 @@ fn unavailable_hint(reason: &str) -> String {
     )
 }
 
-/// 环境快照（构造期一次）：非 UTF-8 用 `to_string_lossy` 兜底，不 panic。
+/// 环境快照（构造期一次）：非 UTF-8 用 `to_string_lossy` 兜底，不 panic；`TMPDIR` 缺失时补 `std::env::temp_dir()`（Linux 默认不设该变量，而子进程看不到继承环境）。
 #[cfg(feature = "sandbox")]
 fn snapshot_env() -> HashMap<String, String> {
-    snapshot_env_from(std::env::vars_os())
+    let mut env = snapshot_env_from(std::env::vars_os());
+    fill_default_tmpdir(&mut env);
+    env
+}
+
+/// `TMPDIR` 缺失或空串时补进程临时目录（子进程不继承父环境，像 Linux 那样默认不设就拿到空串）。
+#[cfg(feature = "sandbox")]
+fn fill_default_tmpdir(env: &mut HashMap<String, String>) {
+    if env.get("TMPDIR").is_none_or(|v| v.is_empty()) {
+        env.insert(
+            "TMPDIR".to_string(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+        );
+    }
 }
 
 #[cfg(feature = "sandbox")]
@@ -576,14 +589,14 @@ pub fn build_config(
         .with_landlock(&format!("{}:{perms}", workspace.display()))
 }
 
-/// 策略 → 平台配置的唯一翻译点；写根固定补 `~/.cargo` 与 `~/.rustup`（`cargo build` 要写它们）。
+/// 策略 → 平台配置的唯一翻译点；写根固定补 `~/.cargo` 与 `~/.rustup`（`cargo build` 要写它们），网络显式全放（Seatbelt 预设默认禁网，与 Linux 侧的放通对齐）。
 #[cfg(all(feature = "sandbox", target_os = "macos"))]
 pub fn build_config(
     policy: SandboxPolicy,
     workspace: &Path,
     home: Option<&Path>,
 ) -> anyhow::Result<ys_seabox::SandboxConfig> {
-    use ys_seabox::macos::config::MacPreset;
+    use ys_seabox::macos::config::{MacPreset, NetAccess};
 
     let preset = match policy {
         SandboxPolicy::WorkspaceRw => MacPreset::WorkspaceWrite,
@@ -591,7 +604,8 @@ pub fn build_config(
     };
     let mut config = ys_seabox::SandboxConfig::default()
         .with_mac_preset(preset)
-        .with_mac_workspace(workspace.to_path_buf());
+        .with_mac_workspace(workspace.to_path_buf())
+        .with_mac_net(NetAccess::All);
     if let Some(home) = home {
         config = config
             .with_mac_write(home.join(".cargo"))
@@ -876,6 +890,26 @@ mod tests {
 
     #[cfg(all(feature = "sandbox", unix))]
     #[test]
+    fn tmpdir_is_filled_when_missing_or_empty() {
+        let mut missing = HashMap::new();
+        fill_default_tmpdir(&mut missing);
+        assert!(
+            missing.get("TMPDIR").is_some_and(|v| !v.is_empty()),
+            "缺失时必须补非空值：{:?}",
+            missing.get("TMPDIR")
+        );
+
+        let mut empty = HashMap::from([("TMPDIR".to_string(), String::new())]);
+        fill_default_tmpdir(&mut empty);
+        assert!(empty.get("TMPDIR").is_some_and(|v| !v.is_empty()));
+
+        let mut preset = HashMap::from([("TMPDIR".to_string(), "/keep".to_string())]);
+        fill_default_tmpdir(&mut preset);
+        assert_eq!(preset.get("TMPDIR").map(String::as_str), Some("/keep"));
+    }
+
+    #[cfg(all(feature = "sandbox", unix))]
+    #[test]
     fn env_snapshot_handles_non_utf8_without_panicking() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt as _;
@@ -955,7 +989,7 @@ mod tests {
     #[cfg(all(feature = "sandbox", target_os = "macos"))]
     #[test]
     fn build_config_macos_preset_workspace_and_write_roots() {
-        use ys_seabox::macos::config::MacPreset;
+        use ys_seabox::macos::config::{MacPreset, NetAccess};
 
         let ws = Path::new("/work/ws");
         let home = Path::new("/home/u");
@@ -968,9 +1002,17 @@ mod tests {
             config.macos.write
         );
         assert!(config.macos.write.contains(&home.join(".rustup")));
+        assert_eq!(
+            config.macos.net.as_ref().map(|n| &n.outbound),
+            Some(&NetAccess::All)
+        );
 
         let ro = build_config(SandboxPolicy::WorkspaceRo, ws, Some(home)).unwrap();
         assert_eq!(ro.macos.preset, Some(MacPreset::ReadOnly));
+        assert_eq!(
+            ro.macos.net.as_ref().map(|n| &n.outbound),
+            Some(&NetAccess::All)
+        );
 
         // home 为 None ⇒ 不补那两条写根。
         let no_home = build_config(SandboxPolicy::WorkspaceRw, ws, None).unwrap();

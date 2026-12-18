@@ -3,6 +3,17 @@
 本文件的格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- **Linux 的 `classify_output` 补 stderr 判据**：真实 `sh`/`touch` 被 Landlock 拒时退 1/2（不是 126），
+  只靠退出码认不出。现在 `LinuxSandbox::classify_output` 降级为 `Ok`/`Program` 时再扫 stderr：
+  英文 `Permission denied` / `Operation not permitted` 两条固定匹配，加生效 locale
+  （`LC_ALL > LC_MESSAGES > LANG`）经 `newlocale` + `strerror_l` 得到的译文（中文是「权限不够」）。
+- 同上：`LinuxSandbox` 仍然对 `exit_code == 126` / `blocked_syscall` / SIGSYS（31、159）保持原判据，
+  两者合并：先 `classify_exit`，未命中且 stderr 有拒绝文案时改判 `Denied{Landlock}`。
+
 ## [0.1.0] - 2026-11-07
 
 **首个支持 macOS 的版本。** Linux 行为零变化（`git diff` 对 `src/linux/` 为空）。

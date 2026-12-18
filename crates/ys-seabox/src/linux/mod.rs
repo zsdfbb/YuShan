@@ -59,7 +59,10 @@ use std::time::Duration;
 use anyhow::Context;
 
 use crate::config::{MountConfig, SandboxConfig};
-use crate::{CommandSpec, ExitReason, SandboxChild, SandboxChildImpl, SandboxImpl, StdioConfig};
+use crate::{
+    CommandOutput, CommandSpec, ExitReason, SandboxChild, SandboxChildImpl, SandboxImpl,
+    StdioConfig,
+};
 
 // ---------------------------------------------------------------------------
 // 常量（不依赖 libc 版本）
@@ -201,6 +204,23 @@ impl SandboxImpl for LinuxSandbox {
         })
     }
 
+    /// 带 stderr 的归因：`classify_exit` 只看退出码，而真实 `sh`/`touch` 被 Landlock 拒时退 1/2（非 126），
+    /// 只能靠 stderr 的 EACCES/EPERM 文案（随 locale 本地化）补判。
+    fn classify_output(&self, output: &CommandOutput) -> ExitReason {
+        match self.classify_exit(output.exit_code, output.blocked_syscall) {
+            ExitReason::Ok | ExitReason::Program(_) if stderr_has_denied_marker(&output.stderr) => {
+                ExitReason::Denied {
+                    mechanism: crate::DenyMechanism::Landlock,
+                    message: format!(
+                        "Sandbox denial (Landlock): {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ),
+                }
+            }
+            other => other,
+        }
+    }
+
     /// 将已完成命令的退出码与可选的 `(nr, arch)` 归类为一个 [`ExitReason`]，
     /// 区分沙箱拒绝（Landlock、seccomp 等）与正常程序退出。
     ///
@@ -285,6 +305,71 @@ pub struct LinuxChild {
     reaped: Option<ExitStatus>,
     timed_out: bool,
     process_group: bool,
+}
+
+// ---------------------------------------------------------------------------
+// 拒绝判据（stderr）
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" {
+    fn strerror_l(errnum: libc::c_int, locale: libc::locale_t) -> *mut libc::c_char;
+}
+
+/// 生效的消息 locale：`LC_ALL > LC_MESSAGES > LANG`，空串视为未设；未设返回 `None`（= C locale）。
+fn effective_message_locale() -> Option<String> {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// 全类别掩码：glibc 要带 `LC_CTYPE` 才能把译文按 UTF-8 解码（只给 `LC_MESSAGES` 得 `????`）；`LC_ALL_MASK` 在 musl 未定义，故逐项拼。
+fn all_locale_mask() -> libc::c_int {
+    libc::LC_CTYPE_MASK
+        | libc::LC_NUMERIC_MASK
+        | libc::LC_TIME_MASK
+        | libc::LC_COLLATE_MASK
+        | libc::LC_MONETARY_MASK
+        | libc::LC_MESSAGES_MASK
+}
+
+/// 指定 locale 下 `errnum` 的 strerror 文案；locale 不可装载或调用失败返回 `None`。
+fn localized_strerror(locale: &str, errnum: libc::c_int) -> Option<String> {
+    let name = std::ffi::CString::new(locale).ok()?;
+    // SAFETY: `newlocale` 的 `name` 为 NUL 结尾串，失败返回 NULL；成功后配对 `freelocale`。
+    unsafe {
+        let loc = libc::newlocale(all_locale_mask(), name.as_ptr(), std::ptr::null_mut());
+        if loc.is_null() {
+            return None;
+        }
+        let msg = strerror_l(errnum, loc);
+        let text = if msg.is_null() {
+            None
+        } else {
+            Some(std::ffi::CStr::from_ptr(msg).to_string_lossy().into_owned())
+        };
+        libc::freelocale(loc);
+        text
+    }
+}
+
+/// stderr 里出现 EACCES/EPERM 的文案即视作 Landlock 拒绝。
+/// C locale 两条固定匹配；生效 locale 能装载时再补它的译文（中文环境是「权限不够」）。
+fn stderr_has_denied_marker(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    if text.contains("Permission denied") || text.contains("Operation not permitted") {
+        return true;
+    }
+    let Some(locale) = effective_message_locale() else {
+        return false;
+    };
+    [libc::EACCES, libc::EPERM].into_iter().any(|err| {
+        localized_strerror(&locale, err).is_some_and(|msg| !msg.is_empty() && text.contains(&msg))
+    })
 }
 
 impl SandboxChildImpl for LinuxChild {
@@ -1350,7 +1435,41 @@ mod tests {
     use super::has_cap_add;
     use super::ns_root_active;
     use super::parse_mount_opts_flags;
+    use super::stderr_has_denied_marker;
     use crate::linux::mount;
+
+    /// stderr 判据：英文两条恒定命中；当前生效 locale 的 EACCES/EPERM 译文也命中；无关文案不误报。
+    #[test]
+    fn stderr_marker_matches_c_and_localized_wording() {
+        for text in [
+            "touch: cannot touch '/x': Permission denied\n",
+            "sh: /x: Operation not permitted\n",
+        ] {
+            assert!(
+                stderr_has_denied_marker(text.as_bytes()),
+                "应命中: {text:?}"
+            );
+        }
+        assert!(!stderr_has_denied_marker(b"sh: something went wrong\n"));
+        assert!(!stderr_has_denied_marker(b""));
+
+        // 本地化译文：用与实现同源的方式取得当前 locale 的 EACCES 文案再断言（不硬编码中文）。
+        let locale = std::env::var("LC_ALL")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("LC_MESSAGES").ok().filter(|v| !v.is_empty()))
+            .or_else(|| std::env::var("LANG").ok().filter(|v| !v.is_empty()));
+        if let Some(locale) = locale {
+            if let Some(msg) = super::localized_strerror(&locale, libc::EACCES) {
+                if msg != "Permission denied" {
+                    assert!(
+                        stderr_has_denied_marker(format!("touch: {msg}\n").as_bytes()),
+                        "本地化译文也必须命中: {msg:?}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Bug 1 回归：has_cap_add 只认 cap-add，`--cap-drop`/`--cap-drop ALL` 单独使用
     /// 不应触发自动叠加 userns（D2：cap-drop 无回灌宿主命名空间风险）。

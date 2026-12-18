@@ -67,8 +67,9 @@ scripts/par-test.sh                    --no-default-features(:47) + --exclude ys
 
 **平台配置翻译唯一处**（`build_config`）：
 - Linux（`:554`）：`with_landlock("/:ro")` + `/tmp:rw` + `/dev/null:rw` + `{ws}:rw|ro`（四锚，单测锁 ≥4 条）。
-- macOS（`:572`）：`with_mac_preset(ReadOnly|WorkspaceWrite)` + `with_mac_workspace(ws)` +
-  `home` 存在时 `with_mac_write(home/.cargo)` + `with_mac_write(home/.rustup)`。
+- macOS（`:581`）：`with_mac_preset(ReadOnly|WorkspaceWrite)` + `with_mac_workspace(ws)` +
+  `home` 存在时 `with_mac_write(home/.cargo)` + `with_mac_write(home/.rustup)` + `with_mac_net(All)`
+  （Seatbelt 预设默认 `NetAccess::Deny`，故显式放通网络；Linux 侧只用 Landlock 文件规则、不 `unshare-net`，网络本就是开的）。
 - 其它平台（`:599`）：`bail!`。
 
 **探测与降级**（`launch.rs:268` / `:505`）：Linux 先查 `ys_seabox::linux::landlock::is_available()`；
@@ -90,6 +91,15 @@ macOS 靠 `Sandbox::from_config` 构造期 `require_sandbox_exec`，并在缺失
 追加 `sandbox denied: {message} — the sandbox only permits writes inside the workspace root and temp dirs;
 to allow more, ask the user to switch to read-write (YUSHAN_SANDBOX=rw).`。`Program(code)` / `Ok` 走原路。
 
+**Linux 判据含 stderr**：`sh`/`touch` 被 Landlock 拒时退 1/2（不是 126），只靠退出码认不出，
+所以 `LinuxSandbox::classify_output` 在 `classify_exit` 之外再匹配 stderr 的 EACCES/EPERM 文案：
+英文 `Permission denied` / `Operation not permitted` 两条固定，加上生效 locale（`LC_ALL > LC_MESSAGES > LANG`）
+经 `newlocale` + `strerror_l` 得到的译文（中文环境是「权限不够」），所以不依赖 `LC_MESSAGES=C`。
+
+**`TMPDIR` 默认填充**：Linux 默认不设 `TMPDIR`，而 seabox 子进程不继承父环境 ⇒
+`snapshot_env` 在 `TMPDIR` 缺失/空串时补 `std::env::temp_dir()`（`fill_default_tmpdir`），
+否则 `touch "$TMPDIR/x"` 退化成 `/x` 被拒。
+
 **`! command` 与子 agent**：`app_loop::run` 收 `mut exec: Exec`（`:254`），`run_shell_tool`
 （`:1386`）用 `BashTool::new(cwd).with_exec(exec.clone())`；`/resume` 换工作区时 `apply_resumed_workspace`
 （`:1521`）与 `apply_agent_switch`（`:1584`）把 `*exec = built.exec`（沙箱写根绑 workspace）。
@@ -110,6 +120,7 @@ to allow more, ask the user to switch to read-write (YUSHAN_SANDBOX=rw).`。`Pro
 
 - **关闭态逐字节不变**：`--no-default-features` 下 `ys-seabox` 不在依赖图；工具表、系统提示、
   `fp_tools = 0xf017256b30c9d6f7`（`toolset.rs:777`）与 `fp_parent = 0x7699afda29b6db80`（`:782`）两锚不动。
+- **默认档位 = workspace 读写 + 网络放通**（两平台一致）：Linux 不 `unshare-net`、`seccomp_deny_nrs` 空；macOS 在 `build_config` 显式 `with_mac_net(NetAccess::All)`。
 - **每 workspace 只构造一次沙箱**（M8）：`Exec::detect` 在装配期一次（`toolset.rs:139`），
   `Exec` 是参数（`with_exec`），不是 `OnceLock` 全局；`app_loop` 与子表都复用那一份。
 - **`StdioTarget::Piped` 必先 `drop(take_stdin())`**：`spawn_sandbox`（`launch.rs:499`）与

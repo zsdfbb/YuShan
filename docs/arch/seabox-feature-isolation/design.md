@@ -59,7 +59,7 @@ pub fn classify_output(&self, exit_code: i32, blocked: Option<(u32, u32)>, stder
 实测 `touch /etc/x` 得 `Program(1)`、`sh -c 'echo x > /etc/x'` 得 `Ok`，拒绝永远认不出来。带 stderr 判据的 `classify_output`
 已在内部存在（`lib.rs:781`，私有 trait `SandboxImpl` 上），提升公开只是把签名收窄成三个值。
 
-- Linux：`blocked_syscall` / `exit_code ∈ {126, 159}`（忽略 stderr）。
+- Linux：`blocked_syscall` / `exit_code ∈ {126, 159}` / stderr 含 EACCES/EPERM 文案（`Permission denied` / `Operation not permitted`，加生效 locale 的 `strerror_l` 译文）——真实 `sh`/`touch` 被拒退 1/2，stderr 是唯一可靠判据。
 - macOS：stderr 含 `Operation not permitted`（`macos/imp.rs:57` 的 `DENIED_MARKER`）。
 
 `Denied` 时追加末段；`Program` / `Ok` 时与今天逐字节相同。**已知误报**：Linux 上程序自己以 126 退出（如 `sh` 跑一个不可执行文件）会被归为 `Denied` —— 与 seabox CLI 同规，接受。
@@ -327,7 +327,7 @@ D4/D5/D6 全押在「`spawn(Piped)` → `AsyncFd` → 有界轮询 wait」这条
 - 不做沙箱抽象层 / 可替换 trait —— plan-mode 决策 5 已禁，本仓定位「不做安全」。
 - 不做 plan 模式状态机（`/plan` `/yolo`、`EnterPlanMode`/`ExitPlanMode`、`PlanPrompt`）—— 那是切片 ②。
 - 不做细粒度策略配置（per-tool / per-path / 用户可写策略文件）—— 只有两档 + `off`。
-- 不做网络/seccomp/namespace 的产品化配置 —— 只用 seabox 默认。
+- 不做网络/seccomp/namespace 的产品化配置 —— 不进用户可配项；默认态固定（macOS 显式 `with_mac_net(All)`，Linux 不 `unshare-net`）。
 - 不把 `write`/`edit` 等进程内文件工具塞进沙箱 —— 它们不走子进程（plan-mode 决策 6）。
 - `proc_group::kill_group`（`proc_group.rs:19`）与 `probe_ulimit_block`（`background.rs:44`）留在沙箱外 —— 杀的是宿主命名空间 pgid，探测仅读 `ulimit`。
 - 不改 `ys-seabox` 内部实现 —— 唯一例外是 D10 的公开 `classify_output`（纯增量）；不加结构化可用性 API，两个平台已有足够判定手段。

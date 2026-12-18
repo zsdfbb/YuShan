@@ -57,8 +57,33 @@ fn exit_159_seccomp_shell() {
 }
 
 // ---------------------------------------------------------------------------
-// stderr 中的 Landlock 拒绝模式（exit_code = 1）
+// stderr 中的 Landlock 拒绝模式（exit_code = 1/2）
 // ---------------------------------------------------------------------------
+
+/// 真实 `sh`/`touch` 被 Landlock 拒时退出码是 1/2（非 126），只能靠 stderr 的 EACCES 文案认。
+#[test]
+fn classify_output_landlock_stderr_marker_is_denied() {
+    let sandbox = make_sandbox();
+    let stderr = b"touch: cannot touch '/home/u/x.txt': Permission denied\n";
+    match sandbox.classify_output(1, None, stderr) {
+        ExitReason::Denied { mechanism, message } => {
+            assert_eq!(mechanism, DenyMechanism::Landlock);
+            assert!(message.contains("Permission denied"), "{message:?}");
+        }
+        other => panic!("expected Denied(Landlock), got {other:?}"),
+    }
+}
+
+/// EPERM 文案（`Operation not permitted`）同样命中，退出码 0 也能认（拒绝被 shell 吞掉时）。
+#[test]
+fn classify_output_landlock_eperm_marker_with_zero_exit() {
+    let sandbox = make_sandbox();
+    let stderr = b"sh: /x: Operation not permitted\n";
+    match sandbox.classify_output(0, None, stderr) {
+        ExitReason::Denied { mechanism, .. } => assert_eq!(mechanism, DenyMechanism::Landlock),
+        other => panic!("expected Denied(Landlock), got {other:?}"),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // stderr 中的 seccomp 拒绝模式（exit_code = 1）

@@ -21,7 +21,7 @@
 6. **阻塞归位**：`try_wait`/`kill` 内联同步调（WNOHANG / `kill(2)` 不阻塞）；`Sandbox::spawn`（≤2s 有界阻塞，`linux/mod.rs:103`）与 `wait` 走 `spawn_blocking`。
 7. **策略一维两档 + off**：`SandboxPolicy::{WorkspaceRw, WorkspaceRo}` + `off`；来源 `over > YUSHAN_SANDBOX > ~/.yushan/config.json 的 sandbox 键 > 默认 rw`；
    **修订（2026-12-18）**：v1 当时不加 CLI flag；现新增 `--no-sandbox`（启动期 flag，走预留的 `over = Some("off")`，优先级最高）。
-8. **策略 → `SandboxConfig` 只有一处**（`build_config`，按 `cfg(target_os)` 分支）：Linux `with_landlock("/:ro")` + `/tmp:rw` + `/dev/null:rw` + `{ws}:rw|ro`；macOS `with_mac_preset(...)` + `with_mac_workspace(ws)` + `with_mac_write(home/.cargo)` + `with_mac_write(home/.rustup)`。
+8. **策略 → `SandboxConfig` 只有一处**（`build_config`，按 `cfg(target_os)` 分支）：Linux `with_landlock("/:ro")` + `/tmp:rw` + `/dev/null:rw` + `{ws}:rw|ro`；macOS `with_mac_preset(...)` + `with_mac_workspace(ws)` + `with_mac_write(home/.cargo)` + `with_mac_write(home/.rustup)` + `with_mac_net(NetAccess::All)`（Seatbelt 预设默认禁网，故显式放通；Linux 只用 Landlock 文件规则、不 `unshare-net`，网络本就开）。
 9. **不可用即降级 + 一条 hint**（`Exec.sandbox = None`，提示并入 `toolset.rs:143` 的 `merge_hints`），不硬失败。
 10. **`drop(take_stdin())` 必须**（否则 `rg`/`grep` 挂起）。**不**调 `CommandSpec::with_timeout`：`spec.timeout` 只在 `child.rs:66`（`execute()` 路径）读，`spawn` 路径不看它，故无需 `with_no_timeout()`。
 11. **关闭形态必须被真测试覆盖**：`scripts/par-test.sh` 加 `--no-default-features --exclude ys-seabox`（不带 `--exclude` 时它的 `cli` feature 也被关掉，`tests/macos_config_test.rs:38` 编译不过）；跑两遍；`fp_tools`/`fp_parent` 两锚不动。

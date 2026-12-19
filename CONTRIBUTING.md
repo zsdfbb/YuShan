@@ -76,8 +76,7 @@ $ ./target/release/ys-agent           # 重启后生效：skill 目录只在启�
 | 完整功能（多文件 / 跨 crate） | `arch-*` → `sequential-workflow` 的 `full` 方案 | plan 归档到 `completed/` + 回写 `design-final/` |
 | 纯文档订正 | 直接改 | 无（但别与代码打架） |
 
-`sequential-workflow` 的硬要求值得先知道：**所有代码修改都通过 subagent 派发**，
-orchestrator 只负责协调、审阅、决策；实现前先建字节级基线（`scripts/baseline.sh`），
+`sequential-workflow` 的硬要求值得先知道：**orchestrator 负责协调/审阅/决策，能并行（≥2 互不相交单元）或有独立视角需求时才派 subagent，其余（元文档、脚本、单单元实现）自己做**；实现前先建字节级基线（`scripts/baseline.sh`），
 review 靠 `git diff <baseline>` 拿证据，而不是看返回消息。
 
 ### ⚠️ skill 正文里的 Claude Code 术语

@@ -2903,6 +2903,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ys-plugin"
+version = "0.0.2"
+dependencies = [
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "ys-protocol"
 version = "0.0.2"
 dependencies = [

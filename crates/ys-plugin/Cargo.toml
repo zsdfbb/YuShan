@@ -1,0 +1,14 @@
+[package]
+name = "ys-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "sync"] }
+thiserror = "2"
+
+[dev-dependencies]
+# 保持与 `[dependencies]` 的 feature 并集一致（或为其子集），避免编译单元切换。
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }

@@ -269,7 +269,7 @@ $ ys-weixin-channel run                 # 以后再启动时用这个（不必�
 ## 目录
 
 ```
-crates/      运行时核心，12 个 ys-* crate（含可独立发布的 ys-seabox）
+crates/      运行时核心，13 个 ys-* crate（含可独立发布的 ys-seabox）
 adapters/    可选的模型和工具实现（openai-compatible / basic / web / todo / memory）
 apps/        可执行程序（ys-agent / ys-weixin-channel）
 docs/        设计、决策记录、现状文档

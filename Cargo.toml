@@ -9,6 +9,7 @@ members = [
     "crates/ys-component",
     "crates/ys-loop",
     "crates/ys-runtime",
+    "crates/ys-plugin",
     "crates/ys-protocol",
     "crates/ys-wiring",
     "crates/ys-seabox",

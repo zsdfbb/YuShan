@@ -3,7 +3,7 @@
 
 为什么要有它：一批不变量「看代码一眼觉得对」，而全绿的测试套件对它们可能零覆盖
 （顺序颠倒、探针缺失、边界副本化、静默丢内容 —— 这些 bug 都不让任何既有用例失败）。
-AGENTS.md 约定「关键逻辑要做变异测试」，这个脚本就是那把尺子。六组变异点合在一个
+AGENTS.md 约定「关键逻辑要做变异测试」，这个脚本就是那把尺子。七组变异点合在一个
 数据表里：形态统一、编号稳定、锚点自检一次跑完全部。
 
 设计要点：
@@ -15,7 +15,7 @@ AGENTS.md 约定「关键逻辑要做变异测试」，这个脚本就是那把�
     还原结果；一条没还原干净的源码会让后面每个结果都是假的。
   - `finally` 兜底，异常也不留脏工作区。
 
-组（`group`）与编号：每组内从 1 起编号；不给组名时编号是跨组的全局序号（1..68）。
+组（`group`）与编号：每组内从 1 起编号；不给组名时编号是跨组的全局序号（1..78）。
 
 用法：
     python3 scripts/mutation.py                  # 跑全部
@@ -38,7 +38,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-GROUPS = ("cancellation", "goal", "selection", "theme", "vision", "wheel")
+GROUPS = ("cancellation", "goal", "selection", "theme", "vision", "wheel", "plugin")
 
 # 测试命令模板：`{pkg}` 由 `Mutant.package` 填，其余原样。
 CMD_PKG = ("cargo", "test", "-p", "{pkg}", "--", "--test-threads=1")
@@ -47,6 +47,10 @@ CMD_PKG_NFF = ("cargo", "test", "-p", "{pkg}", "--no-fail-fast", "--", "--test-t
 CMD_TUI_SEL = ("cargo", "test", "-p", "{pkg}", "--lib", "selection::")
 CMD_TUI_EV = ("cargo", "test", "-p", "{pkg}", "--lib", "events::")
 CMD_TUI_LIB = ("cargo", "test", "-p", "{pkg}", "--lib")
+CMD_PLUGIN_CONC = (
+    "cargo", "test", "-p", "{pkg}", "--test", "kernel",
+    "concurrent_provide_and_plugin_do_not_deadlock",
+)
 
 
 @dataclass
@@ -105,6 +109,10 @@ GOAL_STATE = "apps/ys-agent/src/goal_state.rs"
 ADVANCE = "apps/ys-agent/src/turn_advance.rs"
 INJECT = "apps/ys-agent/src/todo_inject.rs"
 CAPS = "apps/ys-agent/src/capabilities.rs"
+PLUGIN_FIBER = "crates/ys-plugin/src/fiber.rs"
+PLUGIN_CONTEXT = "crates/ys-plugin/src/context.rs"
+PLUGIN_EFFECT = "crates/ys-plugin/src/effect.rs"
+PLUGIN_EVENTS = "crates/ys-plugin/src/events.rs"
 
 
 # ─────────────────────── cancellation：取消链路（ADR-0046） ───────────────────────
@@ -1414,6 +1422,137 @@ WHEEL: list[Mutant] = [
 ]
 
 
+
+# ─────────────────────── plugin：插件内核 M1 不变量（M1–M9） ───────────────────────
+
+PLUGIN: list[Mutant] = [
+    Mutant(
+        group="plugin",
+        package="ys-plugin",
+        name="M1 副作用清理不逆序（正序 drain）",
+        desc="design.md §4 M1：卸载时清理序必须严格逆注册序",
+        expect_red="effects_run_in_reverse_order",
+        edits=[
+            (PLUGIN_FIBER,
+             "        for (_label, slot) in drained.into_iter().rev() {",
+             "        for (_label, slot) in drained.into_iter() {")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-plugin",
+        name="M1 清理去掉 catch_unwind（一个清理 panic 吞掉其余）",
+        desc="design.md §4 M1：单个清理 panic 不阻断其余",
+        expect_red="effects_run_in_reverse_order",
+        edits=[
+            (PLUGIN_EFFECT,
+             "    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup));",
+             "    cleanup();")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-plugin",
+        name="M2 provide 不唤醒下游（先挂消费者后挂提供者不激活）",
+        desc="design.md §4 M2：依赖唤醒连锁到不动点",
+        expect_red=("chain_a_b_c_wakes_to_fixpoint", "disposing_provider_unloads_consumer"),
+        edits=[
+            (PLUGIN_CONTEXT,
+             "        app.wake_all();\n        Ok(disposer)",
+             "        Ok(disposer)")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-plugin",
+        name="M3 一次性槽改成只读不消费（清理可执行两次）",
+        desc="design.md §4 M3：Disposer 双次 dispose 是 no-op",
+        expect_red="disposer_and_fiber_dispose_are_idempotent",
+        edits=[
+            (PLUGIN_EFFECT,
+             "        lock!(self.slot).take()",
+             "        lock!(self.slot).clone()")
+        ],
+        note="槽类型是 Option<Box<dyn FnOnce>>，clone 编译不过 ⇒ 由类型层抓住",
+        compile_is_catch=True,
+        compile_must_mention="Clone",
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-plugin",
+        name="M4 dispose 清理后不唤醒下游（依赖失效不触发下游卸载）",
+        desc="design.md §4 M4：卸载即依赖失效",
+        expect_red="disposing_provider_unloads_consumer",
+        edits=[
+            (PLUGIN_CONTEXT,
+             "            app_for_cleanup.wake_all();",
+             "            let _ = &app_for_cleanup;")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-plugin",
+        name="M5 waterfall 短路语义破坏（不调 next 时框架仍跑下游）",
+        desc="design.md §4 M5：不调 next 即短路",
+        expect_red="waterfall_short_circuit",
+        edits=[
+            (PLUGIN_EVENTS,
+             "        let next = Self {\n            ctx: self.ctx.clone(),\n            cursor: self.cursor.next(),\n        };\n        listener(self.ctx, value, next).await",
+             "        let next = Self {\n            ctx: self.ctx.clone(),\n            cursor: self.cursor.next(),\n        };\n        let out = listener(self.ctx.clone(), value, next).await?;\n        Box::pin(Self { ctx: self.ctx.clone(), cursor: self.cursor.next() }.call(out)).await")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-plugin",
+        name="M6 apply 失败路径跳过 drain（服务残留）",
+        desc="design.md §4 M6：apply 失败不残留",
+        expect_red="failed_apply_leaves_no_service",
+        edits=[
+            (PLUGIN_FIBER,
+             "                            self.set_state(FiberState::Unloading);\n                            self.teardown_effects();\n                            self.set_state(FiberState::Failed);",
+             "                            self.set_state(FiberState::Failed);")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-plugin",
+        name="M7 事件注册不校验契约（同名换类型/模式被放行）",
+        desc="design.md §4 M7：事件契约绑定",
+        expect_red="event_contract_binds_mode_and_payload_by_name",
+        edits=[
+            (PLUGIN_EVENTS,
+             "                if record.contract != contract {\n                    return Err(contract_mismatch(name, record.contract, contract));\n                }\n                record.hooks.push((id, listener));",
+             "                let _ = contract;\n                record.hooks.push((id, listener));")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-plugin",
+        name="M8 shutdown 跳过根 fiber（根上注册物残留）",
+        desc="design.md §4 M8：shutdown 撤销完整性（含根 fiber）",
+        expect_red="shutdown_revokes_everything",
+        edits=[
+            (PLUGIN_CONTEXT,
+             "        self.root_fiber.begin_dispose();",
+             "        let _ = &self.root_fiber;")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-plugin",
+        name="M9 provide 在持 services 锁时唤醒（锁序反转）",
+        desc="design.md §4 M9：provide 释放 services 锁后才唤醒",
+        cmd=CMD_PLUGIN_CONC,
+        expect_red="concurrent_provide_and_plugin_do_not_deadlock",
+        edits=[
+            (PLUGIN_CONTEXT,
+             "        app.wake_all();\n        Ok(disposer)",
+             "        {\n            let _held = lock!(app.services);\n            let _ = &_held;\n            app.wake_all();\n        }\n        Ok(disposer)")
+        ],
+    ),
+]
+
+
 BY_GROUP: dict[str, list[Mutant]] = {
     "cancellation": CANCEL,
     "goal": GOAL_GROUP,
@@ -1421,6 +1560,7 @@ BY_GROUP: dict[str, list[Mutant]] = {
     "theme": THEME,
     "vision": VISION,
     "wheel": WHEEL,
+    "plugin": PLUGIN,
 }
 
 MUTANTS: list[Mutant] = [m for g in GROUPS for m in BY_GROUP[g]]

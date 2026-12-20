@@ -149,7 +149,7 @@ $ ./scripts/install.sh all
 不想装到 `~/.local/bin`，或者只想跑一下不安装：
 
 ```console
-$ ./scripts/install.sh --dest ~/bin     # 换安装目录（或 YUSHAN_INSTALL_DIR）
+$ ./scripts/install.sh --dest ~/bin     # 换安装目录
 $ ./scripts/cargo-build.sh build --release && ./target/release/ys-agent
 ```
 
@@ -183,16 +183,17 @@ $ ys-agent -p "这个项目是做什么的"
 `ProviderCompat` 描述，实现见 `adapters/model-openai-compatible/src/compat.rs`。
 思考档位按 provider 能力位 + 模型 id **两层门控**，不支持的 provider 不会收到该字段。
 
-也可以用环境变量直连，不经过 `/login`：
+也可以直接写 `~/.yushan/config.toml`，不经过 `/login`：
 
-```console
-$ export YUSHAN_API_BASE=https://api.deepseek.com
-$ export YUSHAN_API_KEY=sk-...
-$ export YUSHAN_MODEL=deepseek-chat
+```toml
+[providers.deepseek]
+api_base = "https://api.deepseek.com"
+api_key = "sk-..."
+model = "deepseek-chat"
 ```
 
-注意 env 直连没有 provider 名 ⇒ 不走该家方言，思考档位不随请求发送、思考内容也不解析。
-需要这些时用 `/login`。
+环境变量直连（`YUSHAN_API_BASE` 等）已**全部删除**；`--config <path>` 可换配置文件，
+其余落点（state / logs / sessions / …）随它的父目录派生。
 
 ## 从手机微信驱动
 
@@ -242,10 +243,10 @@ $ ys-weixin-channel run                 # 以后再启动时用这个（不必�
   也能 `subagent_async{agent:"<name>"}` 派发；工具 / 模型 / 思考档位可在定义里收窄
 - **目标与定时**：`/goal <目标>` 自动跨回合推进到达成；`/loop [now] <间隔> <提示词>` 定时唤醒
 - **todo 清单**：`todo` 工具写、落盘在会话文件旁，跨回合注入上下文
-- **跨会话记忆**（opt-in）：`YUSHAN_MEMORY=1` 或 `config.json` 的 `memory: true` 开，条目落 `MEMORY.md`
+- **跨会话记忆**（opt-in）：`config.toml` 顶层 `memory = true` 开，条目落 `MEMORY.md`
 - **Skill**：把 `SKILL.md` 丢进 `.yushan/skills`，模型需要时才读正文——不占上下文
 - **git worktree**：一个需求一棵树，`worktree create / attach / list / remove`
-- **命令沙箱**：默认 `rw`（只在工作区与临时目录里可写），`YUSHAN_SANDBOX=ro|off` 或 `--no-sandbox` 可改
+- **命令沙箱**：默认 `rw`（只在工作区与临时目录里可写），`config.toml` 顶层 `sandbox = "ro"|"off"` 或 `--no-sandbox` 可改
 
 **用起来**
 - 三种模式：TUI / `-p` 整回合跑完再输出 / `--json` 事件流

@@ -175,7 +175,7 @@ apps/ys-agent/tests/e2e_bench.rs   Reading 新字段、bench-summary.json、YUSH
   `soft_round_advice_at`（`:169`），**核心默认均为 0（关闭）** ⇒ 老调用方逐字节不变；
   应用默认常量 `DEFAULT_BATCH_NUDGE_AT_TOOL_CALLS = 12`（`:29`）/
   `DEFAULT_SOFT_ROUND_ADVICE_AT = 60`（`:34`）。
-- `apps/ys-agent/src/config.rs`：两者是 `config.json` **顶层标量**，缺省走应用默认常量
+- `apps/ys-agent/src/config.rs`：两者是 `config.toml` **顶层标量**，缺省走应用默认常量
   （访问器 `batch_nudge_at_tool_calls` `:382` / `soft_round_advice_at` `:391`）；
   `resolve_limits`（`main.rs:1149-1150`）写入 `RunLimits`。
 

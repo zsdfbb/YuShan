@@ -15,7 +15,7 @@
 - [TUI 键位](#tui-键位)
 - [CLI 参数](#cli-参数)
 - [worktree 子命令](#worktree-子命令)
-- [环境变量](#环境变量)
+- [配置文件](#配置文件)
 - [文件与目录](#文件与目录)
 - [退出码与输出约定](#退出码与输出约定)
 - [常见问题](#常见问题)
@@ -76,30 +76,34 @@ $ ys-agent --json --stats "..." 2>stats.log  # 背压统计单独进 stderr
 `/login` 时 **直接回车（留空）即可**，不必填占位值。换了端口就在 `/login` 时手填完整 base。
 详见 `docs/design-final/strata.md`。
 
-凭证写入 `~/.yushan/auth.json`（Unix 上权限收紧），**之后启动自动加载**。
-`/logout` 清除。
+凭证写入 `~/.yushan/config.toml` 的 `[providers.<name>]` 段（文件权限 `0600`），
+**之后启动自动加载**。`/logout` 清除。
 
-不想开界面时用环境变量（优先级见[环境变量](#环境变量)）：
+`/login` 的选择器里除 provider 外还列了搜索后端（`search: deepseek` / `search: tavily`，
+已配置的带「(已配置)」标记）；选中后问值，写进 `[websearch]` 且**立即生效**（不重启）。
 
-```console
-$ export YUSHAN_API_BASE=https://api.deepseek.com
-$ export YUSHAN_API_KEY=sk-...
-$ export YUSHAN_MODEL=deepseek-chat
-$ ./target/release/ys-agent -p "你好"
+不想开界面时直接写 `~/.yushan/config.toml`（顶层键见[配置文件](#配置文件)）：
+
+```toml
+[providers.deepseek]
+api_base = "https://api.deepseek.com"
+api_key = "sk-..."
+model = "deepseek-chat"
 ```
 
-同样形态换成 GLM 标准 API（编码套餐把 base 换成
+换成 GLM 标准 API（编码套餐把 `api_base` 换成
 `https://open.bigmodel.cn/api/coding/paas/v4`）：
 
-```console
-$ export YUSHAN_API_BASE=https://open.bigmodel.cn/api/paas/v4
-$ export YUSHAN_API_KEY=sk-...
-$ export YUSHAN_MODEL=glm-5.3
-$ ./target/release/ys-agent -p "你好"
+```toml
+[providers.glm]
+api_base = "https://open.bigmodel.cn/api/paas/v4"
+api_key = "sk-..."
+model = "glm-5.3"
 ```
 
-注意：env 直连没有 provider 名（`provider` 恒为 `None`）⇒ 不走该家的方言，思考档位
-`YUSHAN_REASONING_EFFORT` **不会**随请求发送、思考内容也不解析。需要这些时用 `/login`。
+思考档位是顶层键 `reasoning_effort`（`minimal`…`max`，默认 `high`）；它经 provider 级 +
+模型级两层门控后才随请求发送，思考内容解析也按 provider 判定 —— 故配置带 provider 名
+（`[providers.<name>]`）才完整生效。
 
 拉不到模型列表（目录接口失败）不会卡住：agent 降级启动，用已保存的 provider / model，
 必要时提示你用 `/model <provider>/<name>` 点名。
@@ -122,7 +126,7 @@ $ ./target/release/ys-agent -p "你好"
 | `/context [tokens\|default]` | 设置当前模型的上下文窗口（接受 `131072` / `128k` / `0.5m`）；无参显示当前值与封顶后的有效值，`default` 清除覆盖 |
 | `/theme [name]` | 切换配色；无参开浮层（带实时预览）。可选：`ayu-mirage`(默认) / `gruvbox-dark` / `nord` / `everforest-dark` / `solarized-dark` |
 | `/model [model_name]` | 切换模型；无参开浮层 |
-| `/login` | 选 provider → 填 key →（无内置 base 时）填 API base，保存凭证 |
+| `/login` | 选 provider → 填 key →（无内置 base 时）填 API base，保存凭证；也列搜索后端（`search: <name>`）填 key / URL，写 `[websearch]` 并立即生效 |
 | `/logout` | 登出并清除凭证 |
 | `/new` | 开新会话（旧的已落盘，可从 `/resume` 找回） |
 | `/clear` | 清空对话上下文并清屏；旧会话文件保留，可从 `/resume` 找回 |
@@ -194,8 +198,11 @@ ys-agent --version                打印版本后退出（不读凭证、不建�
 
 | flag | 说明 |
 |---|---|
-| `--debug` | 兼容旧脚本。结构化执行日志**默认已开启**；要关闭请设 `YUSHAN_DEBUG=0` |
-| `--no-sandbox` | 关闭命令沙箱，等价 `YUSHAN_SANDBOX=off`；CLI 优先级最高（压过 env 与 `config.json`） |
+| `--debug` | 结构化执行日志**默认已开启**；`[logging].debug = false` 可关（旗标优先） |
+| `--no-sandbox` | 关闭命令沙箱，等价 `sandbox = "off"`；CLI 优先于 `config.toml` |
+| `--config <path>` | 指定配置文件（默认 `~/.yushan/config.toml`）；**其余落点（state / logs / sessions / fetched / bg / subagents / worktrees）随它的父目录派生**。`--config=<path>` 写法明确报错 |
+| `--channel <name>` | 会话所属信道名（默认空） |
+| `--model <name>` | 启动期模型名；压过恢复链（resume meta / `state.toml` / `[providers.*]` 的 `model`） |
 | `--stats` | 把背压统计摘要写到 stderr（有背压时本来也会打；`--stats` 是无条件打） |
 | `--resume <id>` | 恢复指定会话，`<id>` 是会话文件名 stem 或 **文件路径**；`--resume=<id>` 已移除 |
 | `-h` | `--help` 别名 |
@@ -216,7 +223,8 @@ ys-agent --version                打印版本后退出（不读凭证、不建�
 
 ## worktree 子命令
 
-一个需求一棵树，树放在 `~/.yushan/worktrees/<仓库路径>/<name>/`（`YUSHAN_WORKTREES_DIR` 可改），
+一个需求一棵树，树放在 `~/.yushan/worktrees/<仓库路径>/<name>/`（`[paths].worktrees` 可改，
+或随 `--config <path>` 的父目录派生），
 分支名 `worktree-<name>`。
 
 ```console
@@ -232,31 +240,51 @@ $ ys-agent worktree remove feat-a          # 删树（分支保留）
 - `--resume` 会读会话 meta 里记录的工作区：没有显式 `create`/`attach` 且树还在 ⇒ 自动回到那棵树。
 - 名字参数可选；首 token 以 `-` 开头即视为无名（`worktree create -p "任务"` 不会建出名为 `-p` 的树）。
 
-## 环境变量
+## 配置文件
 
-| 变量 | 作用 |
+全部用户配置与凭证都在 **`~/.yushan/config.toml`（TOML，权限 `0600`）**。
+**`YUSHAN_*` 环境变量已全部删除**（设了无效）；`--config <path>` 可另指一份，
+其余落点随它的父目录派生。
+
+| 段 / 顶层键 | 作用 |
 |---|---|
-| `YUSHAN_API_BASE` / `YUSHAN_API_KEY` / `YUSHAN_MODEL` | 模型端点 / 凭证 / 模型名 |
-| `YUSHAN_REASONING_EFFORT` | 思考档位 `minimal`…`max`，默认 `high`；经 provider 级 + 模型级两层门控后才随请求发送（GLM 还会折叠到该代际接受的档位） |
-| `YUSHAN_CHANNEL_CAPACITY` | 事件信道容量，默认 1024，下限 16（低于下限会 clamp 并在 stderr 警告） |
-| `YUSHAN_SESSIONS_DIR` | 会话目录覆盖（默认 `~/.yushan/sessions`） |
-| `YUSHAN_LOG_DIR` | 结构化日志目录覆盖（默认 `~/.yushan/logs`） |
-| `YUSHAN_DEBUG` | 日志开关：**未设置/空串 = 开启**；`1/true/yes/on` 开启，其余非空值关闭。优先于 `--debug` |
-| `YUSHAN_DEBUG_ARGS` | 工具参数摘要档位 `none` / `head` / `full`，默认 `head`；脱敏在所有档位生效 |
-| `YUSHAN_FETCHED_DIR` | `webfetch` 落盘目录覆盖（须为绝对路径） |
-| `YUSHAN_SUBAGENTS_DIR` | 子 agent 产物目录覆盖（只写不删） |
-| `YUSHAN_WORKTREES_DIR` | 受管工作树父目录覆盖 |
+| `sandbox` | 命令沙箱档位 `rw` / `ro` / `off`，默认 `rw`（`--no-sandbox` 等价 `off`） |
+| `reasoning_effort` | 思考档位 `minimal`…`max`，默认 `high`；经 provider 级 + 模型级两层门控后才随请求发送（GLM 还会折叠到该代际接受的档位） |
+| `memory` | 记忆开关，布尔，默认 `false` |
+| `follow_up_on_commit` / `max_rounds` / `max_turn_duration_secs` / `context_cap_tokens` | 回合与预算类标量（默认 `true` / `40` / `900` / `500000`） |
+| `batch_nudge_at_tool_calls` / `soft_round_advice_at` / `stream_interrupt_retries` | 提醒阈值与流中断重试（默认 `0` / `0` / `1`） |
+| `[providers.<name>]` | 凭证：`api_base` / `api_key` / `model`（`/login` 写这里） |
+| `[paths]` | 落点覆盖（只收绝对路径）：`logs` / `sessions` / `fetched` / `bg` / `subagents` / `worktrees`，缺省同下面「文件与目录」 |
+| `[logging]` | `debug`（默认 `true`，`--debug` 旗标优先）、`debug_args`（`none` / `head` / `full`，默认 `head`；脱敏在所有档位生效） |
+| `[runtime]` | `channel_capacity`（默认 1024，下限 16）、`worker_threads`、`result_budget_bytes`（默认 200000） |
+| `[context_window]` | 键是模型名，值是该模型的上下文窗口（`/context` 也写这里） |
+| `[compaction]` | `trigger_ratio` / `keep_ratio` 压缩比例 |
+| `[model_retry]` | `max_attempts` / `base_delay_ms` / `max_delay_ms` |
+| `[model_timeout]` | `connect_secs` / `idle_secs` |
+| `[websearch]` | 搜索后端：`deepseek_key` / `tavily_key` |
 
-搜索后端**全部走 `~/.yushan/config.json` 的 `websearch` 段，不读环境变量**：
+- **未知段 / 键原样保留**（如 `[mcpServers.*]`），注释也保留（`toml_edit` 单键编辑）。
+- 一条非法值只丢弃该条并记一行日志，不会让整份配置失效。
+- 旧 `config.json` / `auth.json` 首次启动自动迁成 `config.toml`（凭证进 `[providers.<name>]`），
+  旧文件改名为 `*.json.bak`（已有备份则加时间戳）；`.toml` 已存在就跳过。
 
-```json
-{ "websearch": { "deepseek_key": "sk-…", "tavily_key": "tvly-…" } }
+搜索后端**全部走 `~/.yushan/config.toml` 的 `[websearch]` 段**（`/login` 也能配）：
+
+```toml
+[websearch]
+deepseek_key = "sk-…"
+tavily_key = "tvly-…"
 ```
 
 各自配置才进链，彼此独立、不互斥；一个都没配时 `websearch` 仍留在工具表里，
 调用期返回明确的「未配置后端」错误（工具面恒定，不会时有时无）。
 
-skill **没有任何环境变量**：扫描根固定为 `<cwd>/.yushan/skills` + `~/.yushan/skills`。
+**没有环境变量面**：配置只读 `config.toml` 与 CLI 旗标（`--config` / `--model` /
+`--channel` / `--debug` / `--no-sandbox`）。只有基准 / 测试工具用 `YUSHAN_BENCH_*`（`YUSHAN_BENCH_REPEATS` /
+`ONLY` / `TIMEOUT_SECS` / `CLEAN` / `HEAVY` / `PROTOCOL` / `BASE` / `OUT` / `API_BASE` / `API_KEY` / `MODEL`）与
+`YUSHAN_BASELINE_BIN`，它们不是产品配置。
+
+skill 走固定扫描根：`<cwd>/.yushan/skills` + `~/.yushan/skills`。
 
 ## 上下文窗口从哪来
 
@@ -264,7 +292,7 @@ skill **没有任何环境变量**：扫描根固定为 `<cwd>/.yushan/skills` +
 
 | 级 | 来源 | 怎么用 |
 |---|---|---|
-| ① | 用户覆盖 | `/context <tokens>` 运行中设；或手写 `~/.yushan/config.json` 的 `context_window` |
+| ① | 用户覆盖 | `/context <tokens>` 运行中设；或手写 `~/.yushan/config.toml` 的 `[context_window]` |
 | ② | provider 目录 | `/v1/models` 里厂商自己报的 `context_window` / `context_length` |
 | ③ | 内置模型表 | 少数目录报不出窗口的模型（如部分 MiniMax） |
 | ④ | provider 兜底 | 本地服务按 128K（`strata`），而非全局默认 1M |
@@ -279,8 +307,8 @@ skill **没有任何环境变量**：扫描根固定为 `<cwd>/.yushan/skills` +
 
 ```
 ~/.yushan/
-├── auth.json         provider 凭证（/login 写，/logout 清；Unix 权限收紧）
-├── config.json       用户覆盖：context_window、压缩比例等（`/context` 也会写这里）
+├── config.toml       全部用户配置与凭证（0600）：[providers.*] / [paths] / [websearch] 等
+├── state.toml        跨启动状态（0600，独立于 config.toml）：last_active_provider / last_active_model / theme
 ├── sessions/         会话 *.jsonl（会话 id = 文件名 stem，--resume 用它）
 ├── logs/             debug-<pid>-<ts>.jsonl（默认保留 7 天，启动期清理超龄）
 ├── skills/           用户级 skill
@@ -288,6 +316,9 @@ skill **没有任何环境变量**：扫描根固定为 `<cwd>/.yushan/skills` +
 ├── subagents/        子 agent 产物
 └── fetched/          webfetch 抓取落盘
 ```
+
+旧的 `config.json` / `auth.json` / `state.json` 在首次启动时自动迁移（配置与凭证进 `config.toml`、
+状态进 `state.toml`），原名改存 `*.json.bak`；`--config <path>` 时上述落点随父目录派生。
 
 会话文件是 JSONL，`/export` 就是复制它。退出时 stderr 打两行，可直接用于恢复：
 
@@ -332,7 +363,8 @@ worktree: feat-a
 
 **「没有可用模型」/ 一发请求就报未配置**
 没登录或没选模型。TUI 里 `/login`（可带 `(no model)` 启动去修），
-或用环境变量 `YUSHAN_API_BASE` / `YUSHAN_API_KEY` / `YUSHAN_MODEL`。
+或用 `--config <path>` 指一份已写好的配置，或直接写 `[providers.<name>]`
+（`api_base` / `api_key` / `model`，见[配置文件](#配置文件)）。
 一次性模式（`-p` / `--json`）没有后续输入窗口，**缺模型直接非零退出**并把原因写到 stderr。
 空模型名不会被当成「随便挑一个」。
 
@@ -341,7 +373,7 @@ skill 目录只在启动期扫一次，重启 agent；再用 `/skills` 或 `/hel
 `description` 是否为空（空则整条不加载）。
 
 **`websearch` 报未配置后端**
-配上任意一个搜索后端（见[环境变量](#环境变量)）。提示是**调用期**返回的错误结果，
+配上任意一个搜索后端（见[配置文件](#配置文件)，或 TUI 里 `/login` 选 `search: <name>`）。提示是**调用期**返回的错误结果，
 工具本身一直在表里（工具面恒定）；重启后提示也会在启动期出现。
 
 **TUI 里粘贴不生效**

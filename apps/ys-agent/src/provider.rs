@@ -26,7 +26,7 @@ pub struct ProviderInfo {
     pub compat: ProviderCompat,
     /// 需要随**每个模型请求**发送的会话 id 头名（`None` = 无此要求）；值是 [`session_id`] 给的**进程级稳定** id —— 网关只要求「一段对话用同一个 id」，不要求跨进程延续。
     pub session_header: Option<String>,
-    /// 该端点的 key **可选**（本地服务默认不校验）：`/login` 允许留空，空串原样存进 `auth.json`。
+    /// 该端点的 key **可选**（本地服务默认不校验）：`/login` 允许留空，空串原样存进 `config.toml`。
     pub optional_api_key: bool,
     /// 该端点能给出模型名的方式（见 [`CatalogSource`]）。
     pub catalog: CatalogSource,
@@ -42,7 +42,7 @@ const GLM_SEED_MODELS: &[(&str, usize)] = &[("glm-5.3", 1_000_000), ("glm-5.3-fl
 /// 小米 MiMo 的**目录排除词**：命中的条目不进目录。实测 `/v1/models` 把语音模型（`asr` / `tts` 系）排在**最前**，它们在 `/chat/completions` 上必然 400；`ultraspeed` 是用户明确禁用的模型。按能力类型排除而非白名单（白名单会误杀未来新增的 chat 模型），且词表**直接取适配器的常量** [`ys_model_openai_compat::compat::MIMO_EXCLUDED_TOKENS`] —— 目录过滤与模型级门控必须用**同一批**模型，两处各写一遍必然漂移。
 const MIMO_EXCLUDED_TOKENS: &[&str] = ys_model_openai_compat::compat::MIMO_EXCLUDED_TOKENS;
 
-/// auth.json 中按 provider 存储的凭证。
+/// `config.toml` 的 `[providers.<name>]` 里按 provider 存储的凭证。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuthEntry {
     pub api_base: String,
@@ -273,9 +273,14 @@ impl ProviderRegistry {
         }
     }
 
-    /// 设置 auth 存储的覆盖路径（便于测试）。
+    /// 设置凭证所在**配置文件**路径（`config.toml`；便于测试）。
     #[cfg(test)]
     pub(crate) fn set_auth_override(&mut self, path: PathBuf) {
+        self.auth_override = Some(path);
+    }
+
+    /// 设置凭证所在配置文件路径（生产：`ConfigPaths::config`）。
+    pub fn set_config_path(&mut self, path: PathBuf) {
         self.auth_override = Some(path);
     }
 
@@ -302,7 +307,7 @@ impl ProviderRegistry {
             .insert(cache_key(base).to_string(), models.to_vec());
     }
 
-    /// 返回 auth.json 文件的路径。
+    /// 返回凭证所在配置文件路径（`config.toml`）。
     pub fn auth_path(&self) -> PathBuf {
         if let Some(ref p) = self.auth_override {
             return p.clone();
@@ -310,34 +315,40 @@ impl ProviderRegistry {
         let home = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
             .unwrap_or_else(|_| ".".into());
-        PathBuf::from(home).join(".yushan").join("auth.json")
+        PathBuf::from(home).join(".yushan").join("config.toml")
     }
 
-    /// 从磁盘读取 auth.json。文件不存在时什么都不做。
+    /// 从配置文件读取 `[providers.*]`。文件不存在时什么都不做。
     pub fn load_auth(&mut self) {
         let path = self.auth_path();
-        let data = match std::fs::read_to_string(&path) {
+        let raw = match std::fs::read_to_string(&path) {
             Ok(d) => d,
             Err(_) => return,
         };
-        match serde_json::from_str::<AuthStore>(&data) {
+        let Ok(doc) = ys_config::ConfigDocument::parse(&raw) else {
+            crate::logging::log(&format!("failed to parse {}", path.display()));
+            return;
+        };
+        let Some(providers) = doc.to_json().get("providers").cloned() else {
+            return;
+        };
+        match serde_json::from_value::<AuthStore>(providers) {
             Ok(store) => self.auth_store = store,
-            // 库内部诊断 → 日志文件：启动期 TUI 可能已起屏，stderr 会冲掉整屏。
-            Err(e) => crate::logging::log(&format!("failed to parse auth.json: {e}")),
+            Err(e) => crate::logging::log(&format!("failed to parse [providers]: {e}")),
         }
     }
 
-    /// 插入 provider 的凭证并持久化到磁盘。
+    /// 插入 provider 的凭证并持久化到配置文件。
     pub fn save_auth(&mut self, provider_name: &str, entry: &AuthEntry) -> Result<(), String> {
         self.auth_store
             .insert(provider_name.to_string(), entry.clone());
-        self.write_auth()
+        self.write_auth(provider_name, Some(entry))
     }
 
-    /// 移除 provider 的凭证并持久化到磁盘。
+    /// 移除 provider 的凭证并持久化到配置文件。
     pub fn remove_auth(&mut self, provider_name: &str) -> Result<(), String> {
         self.auth_store.remove(provider_name);
-        self.write_auth()
+        self.write_auth(provider_name, None)
     }
 
     /// 查找 provider 的凭证。
@@ -354,24 +365,19 @@ impl ProviderRegistry {
             .collect()
     }
 
-    fn write_auth(&self) -> Result<(), String> {
+    /// 单键写 / 删 `[providers.<name>]`；注释与其它段原样保留，落盘 0600。
+    fn write_auth(&self, provider_name: &str, entry: Option<&AuthEntry>) -> Result<(), String> {
         let path = self.auth_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
+        let mut doc = ys_config::ConfigDocument::load(&path);
+        match entry {
+            Some(entry) => {
+                doc.set_nested_str("providers", provider_name, "api_base", &entry.api_base);
+                doc.set_nested_str("providers", provider_name, "api_key", &entry.api_key);
+                doc.set_nested_str("providers", provider_name, "model", &entry.model);
+            }
+            None => doc.remove_nested_table("providers", provider_name),
         }
-        let json = serde_json::to_string_pretty(&self.auth_store)
-            .map_err(|e| format!("serialize: {e}"))?;
-        std::fs::write(&path, &json).map_err(|e| format!("write auth.json: {e}"))?;
-
-        // 在 Unix 上设置受限权限。
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&path, perms).map_err(|e| format!("set permissions: {e}"))?;
-        }
-
-        Ok(())
+        doc.save(&path)
     }
 
     /// 从 provider 的 /v1/models endpoint 拉取 models：**只在后台拉取任务里调用**（由 `main` 在 TUI 起屏**之后** `rt.spawn`），结果经 [`ProviderRegistry::apply_model_cache`] 写入缓存 —— 拉取本身绝不在 `build_view` 的调用栈上。
@@ -614,7 +620,7 @@ mod tests {
     #[test]
     fn test_auth_roundtrip() {
         let dir = temp_dir("auth_roundtrip");
-        let auth_path = dir.join("auth.json");
+        let auth_path = dir.join("config.toml");
 
         let mut reg = ProviderRegistry::new();
         reg.set_auth_override(auth_path.clone());
@@ -639,7 +645,7 @@ mod tests {
     #[test]
     fn test_auth_remove() {
         let dir = temp_dir("auth_remove");
-        let auth_path = dir.join("auth.json");
+        let auth_path = dir.join("config.toml");
 
         let mut reg = ProviderRegistry::new();
         reg.set_auth_override(auth_path.clone());
@@ -768,7 +774,7 @@ mod tests {
         assert!(reg.request_headers(None, None).is_empty());
     }
 
-    /// env 直连（`YUSHAN_API_BASE` 指向网关）时 `provider` 恒为 `None`：会话头必须能**只凭 api_base** 得出，否则那条路径每次请求都 400。
+    /// 无 provider 归属（直填 `api_base`）时 `provider` 恒为 `None`：会话头必须能**只凭 api_base** 得出，否则那条路径每次请求都 400。
     #[test]
     fn test_request_headers_by_api_base_for_env_path() {
         let reg = ProviderRegistry::new();
@@ -838,7 +844,7 @@ mod tests {
     #[test]
     fn test_auth_load_nonexistent() {
         let dir = temp_dir("auth_nonexistent");
-        let auth_path = dir.join("nonexistent_auth.json");
+        let auth_path = dir.join("nonexistent_config.toml");
 
         let mut reg = ProviderRegistry::new();
         reg.set_auth_override(auth_path);
@@ -855,7 +861,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_dir("auth_permissions");
-        let auth_path = dir.join("auth.json");
+        let auth_path = dir.join("config.toml");
 
         let mut reg = ProviderRegistry::new();
         reg.set_auth_override(auth_path.clone());
@@ -872,7 +878,7 @@ mod tests {
         assert_eq!(
             mode & 0o777,
             0o600,
-            "auth.json should have 0600 permissions, got {:#o}",
+            "config.toml should have 0600 permissions, got {:#o}",
             mode & 0o777
         );
 
@@ -883,7 +889,7 @@ mod tests {
     #[test]
     fn test_models_for_provider_is_catalog_only() {
         let mut reg = ProviderRegistry::new();
-        reg.set_auth_override(PathBuf::from("/nonexistent-auth.json"));
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
 
         // 未拉取 → 空。写死的名字不再充数（它们端点可能早就不认了）。
         assert!(reg.models_for_provider("deepseek").is_empty());
@@ -909,7 +915,7 @@ mod tests {
     #[test]
     fn test_provider_for_model_resolves_from_catalog() {
         let mut reg = ProviderRegistry::new();
-        reg.set_auth_override(PathBuf::from("/nonexistent-auth.json"));
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
 
         assert_eq!(
             reg.provider_for_model("deepseek-chat"),
@@ -992,7 +998,7 @@ mod tests {
     #[test]
     fn test_catalog_limit_truncates_display_only() {
         let mut reg = ProviderRegistry::new();
-        reg.set_auth_override(PathBuf::from("/nonexistent-auth.json"));
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
 
         let catalog: Vec<(&str, usize)> = vec![
             ("glm-5.3-flash", 1_048_576),
@@ -1044,7 +1050,7 @@ mod tests {
     #[test]
     fn test_no_catalog_limit_returns_full_catalog() {
         let mut reg = ProviderRegistry::new();
-        reg.set_auth_override(PathBuf::from("/nonexistent-auth.json"));
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
         assert_eq!(
             reg.find_provider("deepseek").expect("已注册").catalog_limit,
             None
@@ -1072,7 +1078,7 @@ mod tests {
     #[test]
     fn test_fetch_targets_includes_env_direct_without_duplicating() {
         let mut reg = ProviderRegistry::new();
-        reg.set_auth_override(PathBuf::from("/nonexistent-auth.json"));
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
         assert!(reg.fetch_targets(None).is_empty());
 
         // env 直连：registry 里没有它的名字，也要拉 —— 否则那条路径的 `/model` 无候选。
@@ -1288,7 +1294,7 @@ mod tests {
     #[test]
     fn test_glm_seed_preheats_catalog_without_login() {
         let mut reg = ProviderRegistry::new();
-        reg.set_auth_override(PathBuf::from("/nonexistent-auth.json"));
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
 
         assert!(
             reg.logged_in_providers().is_empty(),
@@ -1311,7 +1317,7 @@ mod tests {
     #[test]
     fn test_real_catalog_overrides_glm_seed() {
         let mut reg = ProviderRegistry::new();
-        reg.set_auth_override(PathBuf::from("/nonexistent-auth.json"));
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
 
         let fresh = vec![ApiModel {
             id: "glm-6".into(),
@@ -1347,7 +1353,7 @@ mod tests {
     #[test]
     fn test_fetch_targets_includes_seed_providers() {
         let mut reg = ProviderRegistry::new();
-        reg.set_auth_override(PathBuf::from("/nonexistent-auth.json"));
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
 
         for (name, base) in [
             ("glm", "https://open.bigmodel.cn/api/paas/v4"),
@@ -1389,11 +1395,11 @@ mod tests {
         );
     }
 
-    /// env 直连（`YUSHAN_API_BASE`）无论指向哪个 base 都要拉 —— 包括种子 provider 的 base：那条路径 `provider` 恒为 `None`，目录是它与窗口的**唯一**来源，跳过就只能吃种子的兜底窗口（`glm-5.2` 真实 202,752 会被当成 1M）。
+    /// 无 provider 归属（直填 `api_base`）无论指向哪个 base 都要拉 —— 包括种子 provider 的 base：那条路径 `provider` 恒为 `None`，目录是它与窗口的**唯一**来源，跳过就只能吃种子的兜底窗口（`glm-5.2` 真实 202,752 会被当成 1M）。
     #[test]
     fn test_fetch_targets_includes_env_direct_on_seed_base() {
         let mut reg = ProviderRegistry::new();
-        reg.set_auth_override(PathBuf::from("/nonexistent-auth.json"));
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
 
         let glm_base = "https://open.bigmodel.cn/api/paas/v4";
         assert_eq!(

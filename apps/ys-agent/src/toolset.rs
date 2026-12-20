@@ -29,20 +29,27 @@ pub fn builtin_plugins(workspace: &Path, web: WebConfig) -> Vec<ToolPlugin> {
         web,
         SearchBackends::detect(),
         &Exec::unsandboxed(),
+        ys_tool::READ_RESULT_BUDGET_BYTES,
     )
 }
 
-/// [`builtin_plugins`] 的本体：后端认知与执行器由调用方传入，使「探测一次」可被机械保证。
+/// [`builtin_plugins`] 的本体：后端认知、执行器与 `read` 结果预算由调用方传入，使「探测一次」可被机械保证。
 fn builtin_plugins_from(
     workspace: &Path,
     web: WebConfig,
     backends: SearchBackends,
     exec: &Exec,
+    result_budget: usize,
 ) -> Vec<ToolPlugin> {
     let ws = workspace.to_path_buf();
 
     vec![
-        ToolPlugin::new(0, vec![Box::new(ReadTool::new(ws.clone()))]),
+        ToolPlugin::new(
+            0,
+            vec![Box::new(
+                ReadTool::new(ws.clone()).with_result_budget(result_budget),
+            )],
+        ),
         ToolPlugin::new(1, vec![Box::new(WriteTool::new(ws.clone()))]),
         ToolPlugin::new(2, vec![Box::new(EditTool::new(ws.clone()))]),
         ToolPlugin::new(
@@ -127,7 +134,7 @@ pub fn build_tools_filtered(
     build_tools_filtered_with_sandbox(workspace, web, allow, None)
 }
 
-/// [`build_tools_filtered`] 的本体：`sandbox_config` 是 `~/.yushan/config.json` 的 `sandbox` 键（`YUSHAN_SANDBOX` 仍优先）；执行器只探测一次并随表返回，供父表追加段复用。
+/// [`build_tools_filtered`] 的本体：`sandbox_config` 是配置里的 `sandbox` 键；执行器只探测一次并随表返回，供父表追加段复用。
 pub fn build_tools_filtered_with_exec(
     workspace: &Path,
     web: WebConfig,
@@ -137,7 +144,7 @@ pub fn build_tools_filtered_with_exec(
     build_tools_filtered_with_exec_override(workspace, web, allow, sandbox_config, None)
 }
 
-/// 同 [`build_tools_filtered_with_exec`]，多一个 `sandbox_override`（CLI `--no-sandbox` ⇒ `Some("off")`，优先级最高）。
+/// 同 [`build_tools_filtered_with_exec`]，多一个 `sandbox_override`（CLI `--no-sandbox` ⇒ `Some("off")`，优先级最高）；`read` 结果预算用默认值。
 pub fn build_tools_filtered_with_exec_override(
     workspace: &Path,
     web: WebConfig,
@@ -145,12 +152,38 @@ pub fn build_tools_filtered_with_exec_override(
     sandbox_config: Option<&str>,
     sandbox_override: Option<&str>,
 ) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
+    build_tools_filtered_with_budget(
+        workspace,
+        web,
+        allow,
+        sandbox_config,
+        sandbox_override,
+        ys_tool::READ_RESULT_BUDGET_BYTES,
+    )
+}
+
+/// 同 [`build_tools_filtered_with_exec_override`]，但注入 `read` 结果字节预算（来源：`[runtime].result_budget_bytes`）；工具本身不读任何环境变量。
+pub fn build_tools_filtered_with_budget(
+    workspace: &Path,
+    web: WebConfig,
+    allow: Option<&[String]>,
+    sandbox_config: Option<&str>,
+    sandbox_override: Option<&str>,
+    result_budget: usize,
+) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
     // 探测一次：同一份 `backends` 既进 `grep` / `find` 又出降级提示。
     let backends = SearchBackends::detect();
     let (exec, sandbox_hint) =
         Exec::detect_with_override(workspace, sandbox_config, sandbox_override);
 
-    let tools = assemble_tools(workspace, web.clone(), backends.clone(), &exec, allow);
+    let tools = assemble_tools(
+        workspace,
+        web.clone(),
+        backends.clone(),
+        &exec,
+        allow,
+        result_budget,
+    );
     // 沙箱提示只在表里还有会 spawn 的命令类工具时给出。
     let exec_hint = sandbox_hint.filter(|_| has_any(&tools, &["bash", "bash_bg", "grep", "find"]));
     let hint = merge_hints(
@@ -165,16 +198,17 @@ pub fn build_tools_filtered_with_exec_override(
     (tools, hint, exec)
 }
 
-/// 用**给定**执行器建表（不重新 `Exec::detect`）：子表与父表共用装配期那一份（M8：每工作区只构造一次沙箱）。
-pub fn build_tools_with_exec(
+/// 用**给定**执行器建表（不重新 `Exec::detect`）：子表与父表共用装配期那一份（M8：每工作区只构造一次沙箱）；预算必须由调用方显式注入（父子同值）。：子表与父表必须用同一份预算，否则同一 `read` 两处行为不一致。
+pub fn build_tools_with_exec_budget(
     workspace: &Path,
     web: WebConfig,
     allow: Option<&[String]>,
     exec: &Exec,
+    result_budget: usize,
 ) -> Vec<Box<dyn Tool>> {
     // `backends` 仍现扫 `PATH`（只读路径扫描、不 spawn、不碰沙箱）。
     let backends = SearchBackends::detect();
-    assemble_tools(workspace, web, backends, exec, allow)
+    assemble_tools(workspace, web, backends, exec, allow, result_budget)
 }
 
 /// 表本体的唯一构造：按声明排序 → 折平 → 按 `allow` 保序 retain（`None` = 全给）。
@@ -184,9 +218,16 @@ fn assemble_tools(
     backends: SearchBackends,
     exec: &Exec,
     allow: Option<&[String]>,
+    result_budget: usize,
 ) -> Vec<Box<dyn Tool>> {
-    let plugins = sort_plugins(builtin_plugins_from(workspace, web, backends, exec))
-        .expect("内置 11 条声明必须通过 sort_plugins 的三条声明期校验");
+    let plugins = sort_plugins(builtin_plugins_from(
+        workspace,
+        web,
+        backends,
+        exec,
+        result_budget,
+    ))
+    .expect("内置 11 条声明必须通过 sort_plugins 的三条声明期校验");
     let mut tools: Vec<Box<dyn Tool>> = plugins
         .into_iter()
         .flat_map(|plugin| plugin.tools)
@@ -611,6 +652,54 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&fetched);
     }
 
+    /// 注入的 `read` 预算真落到表里的 `read`：同文件下窄预算的结果远小于默认预算，且仍带续读通知。
+    #[tokio::test]
+    async fn result_budget_reaches_read_tool_in_table() {
+        let _guard = env_lock();
+        let dir = unique_dir("budget_read");
+        let file = dir.join("wide.txt");
+        std::fs::write(&file, format!("{}\n", "y".repeat(300)).repeat(100)).unwrap();
+
+        let read_output = |budget: usize| {
+            let dir = dir.clone();
+            async move {
+                let (mut tools, _hint, _exec) = build_tools_filtered_with_budget(
+                    &dir,
+                    offline_web(),
+                    Some(&["read".to_string()]),
+                    None,
+                    None,
+                    budget,
+                );
+                let read = tools
+                    .iter_mut()
+                    .find(|t| t.spec().name == "read")
+                    .expect("表里应有 read");
+                let ctx = ys_tool::ToolContext::new(None, dir.clone(), dir.clone());
+                read.call(serde_json::json!({ "path": "wide.txt" }), ctx)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let wide = read_output(ys_tool::READ_RESULT_BUDGET_BYTES).await;
+        let narrow = read_output(1024).await;
+        assert!(!narrow.is_error);
+        assert!(
+            narrow.content.len() < wide.content.len(),
+            "注入更窄预算必须真收窄：narrow={} wide={}",
+            narrow.content.len(),
+            wide.content.len()
+        );
+        assert!(
+            narrow.content.contains("Use offset="),
+            "收窄后必须给续读通知：{}",
+            narrow.content
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 锁住并发准入表：只有只读工具声明 `is_concurrency_safe`（断言精确集合，漏标会静默退回串行、错标会并发写）。
     #[test]
     fn only_read_only_tools_are_concurrency_safe() {
@@ -632,7 +721,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 真实 `bash_bg` 的 `spec()`；用真工具而非手写 `ToolSpec`，锚点要钉模型真看到的 schema，且不碰真实的 `YUSHAN_BG_DIR`。
+    /// 真实 `bash_bg` 的 `spec()`；用真工具而非手写 `ToolSpec`，锚点要钉模型真看到的 schema，且不碰真实的 `bg` 目录。
     fn bash_bg_spec(workspace: &Path) -> ys_tool::ToolSpec {
         let tasks = Arc::new(BackgroundTasks::new(
             workspace.join("bg"),
@@ -895,16 +984,12 @@ pub(crate) mod tests {
 
     // ==================== 沙箱装配（U6） ====================
 
-    /// `YUSHAN_SANDBOX=off` ⇒ `Exec::detect` 得直通且无提示（`off` 是显式要求）。
+    /// `over = Some("off")` ⇒ `Exec::detect_with_override` 得直通且无提示（`off` 是显式要求）。
     #[test]
-    fn detect_off_env_gives_unsandboxed_without_hint() {
-        let _guard = env_lock();
-        let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
+    fn detect_off_override_gives_unsandboxed_without_hint() {
         let dir = unique_dir("sandbox_off");
-        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-        unsafe { std::env::set_var("YUSHAN_SANDBOX", "off") };
 
-        let (exec, hint) = Exec::detect(&dir, Some("rw"));
+        let (exec, hint) = Exec::detect_with_override(&dir, Some("rw"), Some("off"));
         assert!(hint.is_none(), "off ⇒ 无提示: {hint:?}");
         #[cfg(feature = "sandbox")]
         assert!(exec.sandbox().is_none(), "off ⇒ 直通（即使 config 写 rw）");
@@ -913,21 +998,17 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// CLI `--no-sandbox` 走 `over` 槽：压过 `YUSHAN_SANDBOX` 与 config.json 的 `sandbox` 键。
+    /// CLI `--no-sandbox` 走 `over` 槽：压过 config 的 `sandbox` 键。
     #[test]
-    fn detect_cli_override_off_wins_over_env_and_config() {
-        let _guard = env_lock();
-        let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
+    fn detect_cli_override_off_wins_over_config() {
         let dir = unique_dir("sandbox_override");
-        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-        unsafe { std::env::set_var("YUSHAN_SANDBOX", "rw") };
 
         let (exec, hint) = Exec::detect_with_override(&dir, Some("ro"), Some("off"));
         assert!(hint.is_none(), "override off ⇒ 无提示: {hint:?}");
         #[cfg(feature = "sandbox")]
         assert!(
             exec.sandbox().is_none(),
-            "override off ⇒ 直通（压过 env/config）"
+            "override off ⇒ 直通（压过 config）"
         );
         let _ = &exec;
 
@@ -937,11 +1018,7 @@ pub(crate) mod tests {
     /// `--no-sandbox` 必须在 `build_tools_filtered_with_exec_override` 里生效（不只是 `detect`）。
     #[test]
     fn toolset_override_off_disables_sandbox_and_hint() {
-        let _guard = env_lock();
-        let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
         let dir = unique_dir("sandbox_override_toolset");
-        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-        unsafe { std::env::set_var("YUSHAN_SANDBOX", "ro") };
 
         let (_tools, hint, exec) = build_tools_filtered_with_exec_override(
             &dir,
@@ -963,19 +1040,17 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 非法 `YUSHAN_SANDBOX` 的提示必须**并入** `hint`，且不覆盖搜索后端 / web 两侧的提示。
+    /// 非法沙箱档位的提示必须**并入** `hint`，且不覆盖搜索后端 / web 两侧的提示。
     #[cfg(feature = "sandbox")]
     #[test]
     fn sandbox_hint_is_merged_into_returned_hint() {
         let _guard = env_lock();
-        let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
         let dir = unique_dir("sandbox_hint");
         let empty_path = unique_dir("sandbox_hint_path");
         let _path = set_path(&empty_path);
-        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-        unsafe { std::env::set_var("YUSHAN_SANDBOX", "bogus") };
 
-        let (_tools, hint) = build_tools(&dir, offline_web());
+        let (_tools, hint, _exec) =
+            build_tools_filtered_with_exec(&dir, offline_web(), None, Some("bogus"));
         let hint = hint.expect("非法沙箱档位必须给提示");
         assert!(
             hint.contains("invalid sandbox policy"),
@@ -993,14 +1068,11 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&empty_path);
     }
 
-    /// 表里就那两根：沙箱档位由 `config.json` 值传进来时同样生效（env 未设）。
+    /// 表里就那两根：沙箱档位由 config 值传进来时同样生效。
     #[cfg(feature = "sandbox")]
     #[test]
     fn sandbox_config_value_reaches_detect() {
         let _guard = env_lock();
-        let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
-        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-        unsafe { std::env::remove_var("YUSHAN_SANDBOX") };
         let dir = unique_dir("sandbox_config_value");
         let empty_path = unique_dir("sandbox_config_value_path");
         let _path = set_path(&empty_path);
@@ -1031,9 +1103,6 @@ pub(crate) mod tests {
         // 锁只圈住 env 改写与构建（不跨 await，`MutexGuard` 非 `Send`）。
         let (dir, mut tools, target) = {
             let _guard = env_lock();
-            let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
-            // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-            unsafe { std::env::remove_var("YUSHAN_SANDBOX") };
             let dir = unique_dir("sandbox_in_table");
             let (probe, _) = Exec::detect(&dir, Some("ro"));
             if probe.sandbox().is_none() {

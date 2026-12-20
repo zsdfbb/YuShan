@@ -642,6 +642,7 @@ async fn handle_request(st: &mut AppState, req: Request) -> Result<RequestEffect
             api_key,
             api_base,
         } => Ok(st.handle_login(provider, api_key, api_base).await),
+        Request::SetWebSearch { field, value } => Ok(st.handle_set_websearch(field, value)),
         Request::Logout => Ok(st.handle_logout()),
         Request::NewSession => Ok(st.handle_new_session().await),
         Request::ClearSession => Ok(st.handle_clear_session().await),
@@ -1012,6 +1013,13 @@ impl AppState {
     }
 
     /// 切模型（provider 为 `None` 时由 app 侧反查）。
+    /// `/login` 选搜索后端：写盘 + 更新内存 + 热生效（实现在 [`crate::capabilities::set_websearch`]）。
+    fn handle_set_websearch(&mut self, field: String, value: String) -> RequestEffects {
+        let lines =
+            capabilities::set_websearch(&mut self.config, self.factory.web(), &field, &value);
+        RequestEffects::lines(lines)
+    }
+
     fn handle_set_model(&mut self, model: String, provider: Option<String>) -> RequestEffects {
         let before = model_snapshot(&self.config);
         let lines = capabilities::set_model(
@@ -1726,7 +1734,7 @@ struct TurnCtx<'a> {
     debug: Option<&'a mut DebugSink>,
     /// 当前会话 id（debug 记录的 `session_id`；`/new` / `/resume` 后由外层刷新）。
     debug_session_id: &'a str,
-    /// **装配期冻结**：回合末要落两行读数，而回合的寿命可能跨越测试里别的 harness 改写 `YUSHAN_LOG_DIR` 的时间窗 ⇒ 路径取自 `Config` 而不是现读环境变量。
+    /// **装配期冻结**：回合末要落两行读数，而回合的寿命可能跨越测试里别的 harness 改写日志槽的时间窗 ⇒ 路径取自 `Config` 而不是现读日志槽。
     log_path: Option<PathBuf>,
     /// 侧栏投影的输入（todo store 活在 `run()` 里，按引用传下来）。
     todo: &'a ys_tools_todo::TodoStore,
@@ -2596,7 +2604,7 @@ mod tests {
         .await
     }
 
-    /// 允许起循环前改写 `Config`（第二个参数是临时目录，可往里写 `config.json`）—— 供「窗口每回合刷新」用。
+    /// 允许起循环前改写 `Config`（第二个参数是临时目录，可往里写 `config.toml`）—— 供「窗口每回合刷新」用。
     async fn spawn_app_loop_with(
         model: Box<dyn Model>,
         persistent: bool,
@@ -2620,7 +2628,7 @@ mod tests {
         .await
     }
 
-    /// 打开 debug sink：调用方**整段持有** `env_lock`，并把 `YUSHAN_LOG_DIR` 指向临时目录。
+    /// 打开 debug sink：调用方**整段持有** `env_lock`，并把日志槽指向临时目录。
     async fn spawn_app_loop_debug(
         model: Box<dyn Model>,
         persistent: bool,
@@ -2743,7 +2751,7 @@ mod tests {
         let mut config = harness_config(&tmp, worktree.as_ref(), env_prelocked, tweak);
 
         let mut state_store = StateStore::new();
-        state_store.set_override(tmp.join("state.json"));
+        state_store.set_override(tmp.join("state.toml"));
 
         let mut wiring = if persistent {
             Wiring::persistent_new(Some(model), Box::new(sink), tmp.join("sessions"))
@@ -3433,7 +3441,7 @@ mod tests {
         }
     }
 
-    /// ⚠️ **必须把 `YUSHAN_LOG_DIR` 指到临时目录**：默认档下并行测试的 `debug-<pid>-<ts>.jsonl` 会**撞名互相覆盖**（实测 2/3 次失败）。
+    /// ⚠️ **必须把日志槽指到临时目录**：默认档下并行测试的 `debug-<pid>-<ts>.jsonl` 会**撞名互相覆盖**（实测 2/3 次失败）。
     #[tokio::test]
     async fn model_switch_is_observable_in_debug_log() {
         let logs = TempDir::new("model_changed_logs");
@@ -3882,6 +3890,49 @@ mod tests {
         );
     }
 
+    /// U5：`Request::SetWebSearch` 走生产分派路径 ⇒ 写盘 + 回显 + 视图里的 `search_backends.configured` 跟着变。
+    #[tokio::test]
+    async fn set_web_search_request_writes_config_and_updates_view() {
+        let model = MockModel::new("mock");
+        let mut h = spawn_app_loop_prelocked(Box::new(model), |config, tmp| {
+            config.set_user_config_path(tmp.join("config.toml"));
+        })
+        .await;
+
+        h.requests
+            .send(Request::SetWebSearch {
+                field: "tavily_key".into(),
+                value: "tvly-abc".into(),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let view = take_view(&mut msgs);
+        assert!(
+            view.search_backend_configured("tavily_key"),
+            "配置后视图应标已配置：{:?}",
+            view.search_backends
+        );
+        let raw = std::fs::read_to_string(h.temp_path("config.toml")).expect("应写出 config.toml");
+        assert!(raw.contains("tavily_key"), "config.toml 应含该键：{raw}");
+
+        // 清空 ⇒ 删键，视图回落未配置。
+        h.requests
+            .send(Request::SetWebSearch {
+                field: "tavily_key".into(),
+                value: String::new(),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let view = take_view(&mut msgs);
+        assert!(
+            !view.search_backend_configured("tavily_key"),
+            "删键后视图应标未配置：{:?}",
+            view.search_backends
+        );
+    }
+
     /// 读会话文件首行 meta 的 `thinking_visible`（测试专用）。
     fn read_meta_thinking(path: &Path) -> bool {
         let content = std::fs::read_to_string(path).expect("会话文件应存在");
@@ -3898,7 +3949,7 @@ mod tests {
         meta.effort
     }
 
-    /// 走**生产路径**（app 循环的 `SetTheme` 臂）而不是由测试自己写 state.json —— 缺了它，把整个臂删成空操作也无人发现。
+    /// 走**生产路径**（app 循环的 `SetTheme` 臂）而不是由测试自己写 state.toml —— 缺了它，把整个臂删成空操作也无人发现。
     #[tokio::test]
     async fn theme_request_persists_and_updates_mirror() {
         let model = MockModel::new("mock");
@@ -3915,10 +3966,10 @@ mod tests {
         let view = take_view(&mut msgs);
         assert_eq!(view.theme, ThemeKind::Nord, "镜像应更新，并经快照传出");
 
-        let state_path = h.temp_path("state.json");
-        let raw = std::fs::read_to_string(&state_path).expect("应已写出 state.json");
-        assert!(raw.contains("\"theme\""), "state.json 应含 theme 键：{raw}");
-        let saved: crate::state::AppState = serde_json::from_str(&raw).unwrap();
+        let state_path = h.temp_path("state.toml");
+        let raw = std::fs::read_to_string(&state_path).expect("应已写出 state.toml");
+        assert!(raw.contains("theme"), "state.toml 应含 theme 键：{raw}");
+        let saved = crate::state::StateStore::with_path(state_path.clone()).load();
         assert_eq!(saved.theme.as_deref(), Some("nord"));
 
         // ② 大小写 / 下划线归一化：落盘的是规范名。
@@ -3947,7 +3998,7 @@ mod tests {
         let raw = std::fs::read_to_string(&state_path).unwrap();
         assert!(
             raw.contains("\"gruvbox-dark\""),
-            "非法名不得覆写 state.json：{raw}"
+            "非法名不得覆写 state.toml：{raw}"
         );
 
         shutdown(h).await;
@@ -4132,7 +4183,7 @@ mod tests {
             Request::Login {
                 provider: "custom".into(),
                 api_key: "sk-test".into(),
-                // `custom` 没有内置 base、harness 也未设 `YUSHAN_API_BASE` ⇒ 在参数校验处直接收束，不触发网络（登录细节由 capabilities 的专门用例覆盖）。
+                // `custom` 没有内置 base、harness 也未配 `api_base` ⇒ 在参数校验处直接收束，不触发网络（登录细节由 capabilities 的专门用例覆盖）。
                 api_base: None,
             },
             Request::Logout,
@@ -4364,8 +4415,8 @@ mod tests {
         model.push_text("done"); // 回合 2：正式回复
 
         let mut h = spawn_app_loop_with(Box::new(model), false, Vec::new(), |config, tmp| {
-            let path = tmp.join("config.json");
-            std::fs::write(&path, r#"{"context_window": {"harness-model": 8000}}"#).unwrap();
+            let path = tmp.join("config.toml");
+            std::fs::write(&path, "[context_window]\nharness-model = 8000\n").unwrap();
             config.model = "harness-model".into();
             config.load_user_config(&path);
         })
@@ -4440,10 +4491,10 @@ mod tests {
         model.push_text("a".repeat(28_000)); // 回合 1 的回复：≈7000 token 的历史
 
         let mut h = spawn_app_loop_with(Box::new(model), false, Vec::new(), |config, tmp| {
-            let path = tmp.join("config.json");
+            let path = tmp.join("config.toml");
             std::fs::write(
                 &path,
-                r#"{"context_window": {"harness-wide": 128000, "harness-narrow": 8000}}"#,
+                "[context_window]\nharness-wide = 128000\nharness-narrow = 8000\n",
             )
             .unwrap();
             config.model = "harness-wide".into();
@@ -4820,18 +4871,18 @@ mod tests {
 
     // ────────── wall-clock 预算 + §4.9 可观测性（ADR-0027 决策 6） ──────────
 
-    /// **预算时长来自 config、到点即中止**：临时 `config.json` 写 `max_turn_duration_secs: 1`；探针 + gate 让回合主动停留 > 1s，计时器得以在回合**进行中**到点（先发 `budget exhausted` 的 `Output`，再 push `Abort`）。
+    /// **预算时长来自 config、到点即中止**：临时 `config.toml` 写 `max_turn_duration_secs = 1`；探针 + gate 让回合主动停留 > 1s，计时器得以在回合**进行中**到点（先发 `budget exhausted` 的 `Output`，再 push `Abort`）。
     #[tokio::test]
     async fn wall_clock_budget_exhaustion_aborts_turn_with_output() {
         let (model, mut probe) = probe_model(ProbePlan::AlwaysToolCall);
         let mut h = spawn_app_loop_with(Box::new(model), false, Vec::new(), |config, tmp| {
-            let path = tmp.join("config.json");
-            std::fs::write(&path, r#"{"max_turn_duration_secs": 1}"#).unwrap();
+            let path = tmp.join("config.toml");
+            std::fs::write(&path, "max_turn_duration_secs = 1\n").unwrap();
             config.load_user_config(&path);
             assert_eq!(
                 config.max_turn_duration(),
                 Duration::from_secs(1),
-                "测试前提：预算时长来自 config.json"
+                "测试前提：预算时长来自 config.toml"
             );
         })
         .await;
@@ -4884,7 +4935,7 @@ mod tests {
         );
     }
 
-    /// harness 的 `Config`：`Config::from_env` 会 `getenv`，故须与 `env_lock` 下的 `set_var` 串行；锁**只圈住这次 `getenv`**，不跨 `.await`（`MutexGuard` 非 `Send`）；`env_prelocked = true` 表示调用方已持有这把不可重入的锁 ⇒ 直接取用。
+    /// harness 的 `Config`（`Config::blank()` 不读盘也不读 env）；`env_prelocked = true` 表示调用方已持有这把不可重入的锁 ⇒ 直接取用。
     fn harness_config(
         tmp: &TempDir,
         worktree: Option<&WorktreeBinding>,
@@ -4892,16 +4943,16 @@ mod tests {
         tweak: impl FnOnce(&mut Config, &PathBuf),
     ) -> Config {
         let mut config = if env_prelocked {
-            Config::from_env().unwrap()
+            Config::blank()
         } else {
             let _guard = crate::test_env::env_lock();
-            Config::from_env().unwrap()
+            Config::blank()
         };
-        config.registry.set_auth_override(tmp.join("auth.json"));
+        config.registry.set_auth_override(tmp.join("config.toml"));
         config.api_base = None;
         config.api_key = None;
         config.provider = None;
-        // 与生产侧同规：绑定到树时启动 cwd 就是树根；否则是共享工作区（`Config::from_env` 取 `current_dir()`，此处以临时目录顶替）。
+        // 与生产侧同规：绑定到树时启动 cwd 就是树根；否则是共享工作区（`Config::blank()` 取 `current_dir()`，此处以临时目录顶替）。
         config.cwd = worktree
             .map(|b| b.path.clone())
             .unwrap_or_else(|| tmp.0.clone());
@@ -4950,18 +5001,17 @@ mod tests {
         };
         if env_prelocked {
             let log_dir = if debug_flag {
-                // debug 开 = 调用方已用 `YUSHAN_LOG_DIR` 占住目录：沿用（与文本行同处）。
+                // debug 开 = 调用方已用日志槽占住目录：沿用（与文本行同处）。
                 crate::logging::resolve_log_dir()
             } else {
                 Some(harness_log_dir)
             };
             crate::debug_log::open_enabled(debug_flag, wiring.session_path(), log_dir.as_ref())
         } else {
-            debug_assert!(!debug_flag, "debug-on 用例必须自行隔离 YUSHAN_LOG_DIR");
+            debug_assert!(!debug_flag, "debug-on 用例必须自行隔离日志槽");
             let _guard = crate::test_env::env_lock();
-            let _env = crate::test_env::EnvRestore::capture(&[crate::debug_log::DEBUG_ENV]);
-            // SAFETY: 持有 env_lock；默认关闭 debug 的 harness 不继承开发机环境。
-            unsafe { std::env::set_var(crate::debug_log::DEBUG_ENV, "0") };
+            let _cfg =
+                crate::debug_log::DebugConfigGuard::set(false, crate::debug_log::ArgsMode::Head);
             crate::debug_log::open_enabled(false, wiring.session_path(), Some(&harness_log_dir))
         }
     }
@@ -5840,43 +5890,40 @@ mod tests {
 
     // ───────────────────────── debug 接线（Task 16）─────────────────────────
 
-    /// 测试期 env 覆盖，**整段持有 `env_lock`** ⇒ harness 的 `env_prelocked` 必须传 `true`（`Mutex` 不可重入，同线程二次加锁死锁）；字段顺序即 drop 顺序：先恢复环境再释放锁。
+    /// 测试期槽覆盖，**整段持有 `env_lock`** ⇒ harness 的 `env_prelocked` 必须传 `true`（`Mutex` 不可重入，同线程二次加锁死锁）。
     struct DebugEnv {
-        _restore: crate::test_env::EnvRestore,
+        _dir: crate::logging::LogDirGuard,
+        _cfg: crate::debug_log::DebugConfigGuard,
         _guard: std::sync::MutexGuard<'static, ()>,
     }
 
     impl DebugEnv {
         fn set(log_dir: &Path) -> Self {
             let guard = crate::test_env::env_lock();
-            let restore = crate::test_env::EnvRestore::capture(&[
-                crate::logging::LOG_DIR_ENV,
-                crate::debug_log::DEBUG_ENV,
-            ]);
-            // SAFETY: 持有 env_lock。
-            unsafe {
-                std::env::set_var(crate::logging::LOG_DIR_ENV, log_dir);
-                std::env::remove_var(crate::debug_log::DEBUG_ENV);
-            }
+            let dir = crate::logging::LogDirGuard::set(
+                log_dir.to_path_buf(),
+                crate::logging::LogDirSource::Override,
+            );
+            let cfg =
+                crate::debug_log::DebugConfigGuard::set(true, crate::debug_log::ArgsMode::Head);
             Self {
-                _restore: restore,
+                _dir: dir,
+                _cfg: cfg,
                 _guard: guard,
             }
         }
 
         fn set_disabled(log_dir: &Path) -> Self {
             let guard = crate::test_env::env_lock();
-            let restore = crate::test_env::EnvRestore::capture(&[
-                crate::logging::LOG_DIR_ENV,
-                crate::debug_log::DEBUG_ENV,
-            ]);
-            // SAFETY: 持有 env_lock。
-            unsafe {
-                std::env::set_var(crate::logging::LOG_DIR_ENV, log_dir);
-                std::env::set_var(crate::debug_log::DEBUG_ENV, "0");
-            }
+            let dir = crate::logging::LogDirGuard::set(
+                log_dir.to_path_buf(),
+                crate::logging::LogDirSource::Override,
+            );
+            let cfg =
+                crate::debug_log::DebugConfigGuard::set(false, crate::debug_log::ArgsMode::Head);
             Self {
-                _restore: restore,
+                _dir: dir,
+                _cfg: cfg,
                 _guard: guard,
             }
         }
@@ -6175,24 +6222,23 @@ mod tests {
 
     /// 后台用例的**环境隔离**（整段持有 `env_lock`）：启动（`sh -c …`）与杀进程组都**按 `PATH` 解析 `sh`**，别的用例把 `PATH` 指向空目录时会双双静默失败；字段顺序即 drop 顺序：先恢复环境再释放锁。
     struct BgEnv {
-        _restore: crate::test_env::EnvRestore,
+        _dir: crate::logging::LogDirGuard,
+        _cfg: crate::debug_log::DebugConfigGuard,
         _guard: std::sync::MutexGuard<'static, ()>,
     }
 
     impl BgEnv {
         fn set(log_dir: &Path) -> Self {
             let guard = crate::test_env::env_lock();
-            let restore = crate::test_env::EnvRestore::capture(&[
-                crate::logging::LOG_DIR_ENV,
-                crate::debug_log::DEBUG_ENV,
-            ]);
-            // SAFETY: 持有 env_lock。
-            unsafe {
-                std::env::set_var(crate::logging::LOG_DIR_ENV, log_dir);
-                std::env::set_var(crate::debug_log::DEBUG_ENV, "0");
-            }
+            let dir = crate::logging::LogDirGuard::set(
+                log_dir.to_path_buf(),
+                crate::logging::LogDirSource::Override,
+            );
+            let cfg =
+                crate::debug_log::DebugConfigGuard::set(false, crate::debug_log::ArgsMode::Head);
             Self {
-                _restore: restore,
+                _dir: dir,
+                _cfg: cfg,
                 _guard: guard,
             }
         }
@@ -6312,8 +6358,8 @@ mod tests {
         let _env = BgEnv::set(&logs.0);
         let (model, mut probe) = probe_model(ProbePlan::AlwaysToolCall);
         let mut h = spawn_app_loop_backgrounds_with(Box::new(model), true, |config, tmp| {
-            let path = tmp.join("config.json");
-            std::fs::write(&path, r#"{"max_turn_duration_secs": 1}"#).unwrap();
+            let path = tmp.join("config.toml");
+            std::fs::write(&path, "max_turn_duration_secs = 1\n").unwrap();
             config.load_user_config(&path);
         })
         .await;
@@ -6769,22 +6815,15 @@ mod tests {
 
     // ───────────── 提交后追问的 app_loop 层接线（一期「跨回合推进」）─────────────
 
-    /// `Config::follow_up_on_commit()` 里 env **优先于** `config.json` ⇒ 不持锁并清空，开发机上的设置会让用例写什么都白写；持锁 ⇒ 起 harness 必须传 `env_prelocked = true`，且字段顺序即 drop 顺序（先恢复环境再释放锁）。
+    /// 只持锁（`follow_up_on_commit` 已不读 env）；持锁 ⇒ 起 harness 必须传 `env_prelocked = true`。
     struct FollowUpEnv {
-        _restore: crate::test_env::EnvRestore,
         _guard: std::sync::MutexGuard<'static, ()>,
     }
 
     impl FollowUpEnv {
         fn unset() -> Self {
-            let guard = crate::test_env::env_lock();
-            let restore =
-                crate::test_env::EnvRestore::capture(&[crate::config::FOLLOW_UP_ON_COMMIT_ENV]);
-            // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-            unsafe { std::env::remove_var(crate::config::FOLLOW_UP_ON_COMMIT_ENV) };
             Self {
-                _restore: restore,
-                _guard: guard,
+                _guard: crate::test_env::env_lock(),
             }
         }
     }
@@ -6844,10 +6883,11 @@ mod tests {
 
     // ---- 定时循环的端到端接线（`Wake::TimerFired`）----
 
-    /// 必须与 [`FollowUpEnv`] 同规独占 `env_lock`：`spawn_app_loop_prelocked` 据此**不再隔离** `YUSHAN_LOG_DIR`，不持锁的用例每跑一次就往开发机写一批 `debug-*.jsonl`，同时把 `getenv` 暴露在并行 `set_var` 下。
+    /// 必须与 [`FollowUpEnv`] 同规独占 `env_lock`：`spawn_app_loop_prelocked` 据此**不再隔离**日志槽，不持锁的用例每跑一次就往开发机写一批 `debug-*.jsonl`。
     struct LoopEnv {
         _dir: TempDir,
-        _restore: crate::test_env::EnvRestore,
+        _restore: crate::logging::LogDirGuard,
+        _cfg: crate::debug_log::DebugConfigGuard,
         _guard: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -6855,24 +6895,22 @@ mod tests {
         fn new(tag: &str) -> Self {
             let guard = crate::test_env::env_lock();
             let dir = TempDir::new(tag);
-            let restore = crate::test_env::EnvRestore::capture(&[
-                crate::debug_log::DEBUG_ENV,
-                crate::logging::LOG_DIR_ENV,
-            ]);
-            // SAFETY: 持有 env_lock，独占这两个变量的修改与恢复。
-            unsafe {
-                std::env::set_var(crate::debug_log::DEBUG_ENV, "0");
-                std::env::set_var(crate::logging::LOG_DIR_ENV, dir.join("logs"));
-            }
+            let restore = crate::logging::LogDirGuard::set(
+                dir.join("logs"),
+                crate::logging::LogDirSource::Override,
+            );
+            let cfg =
+                crate::debug_log::DebugConfigGuard::set(false, crate::debug_log::ArgsMode::Head);
             Self {
                 _dir: dir,
                 _restore: restore,
+                _cfg: cfg,
                 _guard: guard,
             }
         }
     }
 
-    /// **锁只圈住 spawn**（`Config::from_env` / `resolve_log_dir` / `debug_enabled` 都在 spawn 期间读环境变量，此后不再 `getenv`）—— 留到用例结束会让 8 条用例整段串行（实测 2.6s → 9s）。
+    /// **锁只圈住 spawn**（槽写入都在 spawn 期间完成，此后不再读 env）—— 留到用例结束会让 8 条用例整段串行（实测 2.6s → 9s）。
     async fn loop_harness(model: Box<dyn Model>, repo: &Path) -> Harness {
         let env = LoopEnv::new("loop-env");
         let repo = repo.to_path_buf();
@@ -7497,10 +7535,10 @@ mod tests {
         Some((repo, Arc::new(CallLog::default())))
     }
 
-    /// `config.json` 里打开追问开关，并把回合工作目录指向真实仓库；`cwd` 是判据的取点 —— `worktree.get()` 在共享工作区下是 `None`，会让判据恒为假。
+    /// `config.toml` 里打开追问开关，并把回合工作目录指向真实仓库；`cwd` 是判据的取点 —— `worktree.get()` 在共享工作区下是 `None`，会让判据恒为假。
     fn enable_follow_up(config: &mut Config, tmp: &Path, repo: &Path) {
-        let path = tmp.join("config.json");
-        std::fs::write(&path, r#"{"follow_up_on_commit": true}"#).unwrap();
+        let path = tmp.join("config.toml");
+        std::fs::write(&path, "follow_up_on_commit = true\n").unwrap();
         config.load_user_config(&path);
         config.cwd = repo.to_path_buf();
         assert!(config.follow_up_on_commit(), "开关必须真的读到 true");
@@ -7589,7 +7627,7 @@ mod tests {
             repo: repo_path.clone(),
             log: Arc::clone(&log),
         };
-        // **不写 config.json**：开关保持默认关，`cwd` 仍指向真实仓库 —— 证明「有提交」本身不触发追加回合。
+        // **不写 config.toml**：开关保持默认关，`cwd` 仍指向真实仓库 —— 证明「有提交」本身不触发追加回合。
         let mut h = spawn_app_loop_prelocked(Box::new(model), move |config, _tmp| {
             config.cwd = repo_path;
             assert!(!config.follow_up_on_commit(), "默认必须关");
@@ -8560,7 +8598,7 @@ mod tests {
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
     async fn run_shell_tool_runs_under_sandbox() {
-        use crate::test_env::{EnvRestore, env_lock};
+        use crate::test_env::env_lock;
 
         let tmp = TempDir::new("run_shell_sandbox");
         let ws = tmp.0.join("ws");
@@ -8568,9 +8606,6 @@ mod tests {
         // 锁只圈住 env 改写与构建（不跨 await，`MutexGuard` 非 `Send`）。
         let (tool, outside) = {
             let _guard = env_lock();
-            let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
-            // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-            unsafe { std::env::remove_var("YUSHAN_SANDBOX") };
             let (probe, _) = ys_tools_basic::Exec::detect(&ws, Some("ro"));
             if probe.sandbox().is_none() {
                 // macOS 上 `sandbox-exec` 缺失即真失败，不得静默跳过。

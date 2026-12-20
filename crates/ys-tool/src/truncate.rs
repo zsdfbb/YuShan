@@ -11,18 +11,6 @@ pub const GREP_MAX_LINE_CHARS: usize = 500;
 /// `read` 的默认单次结果字节预算；**必须大于 `SOFT_RESULT_BYTES`**，否则软提示分支对 `read` 成死代码。
 pub const READ_RESULT_BUDGET_BYTES: usize = 16 * 1024;
 
-/// 覆盖 [`READ_RESULT_BUDGET_BYTES`] 的环境变量名（A/B 用）；值被**钳制**在 `[512, MAX_BYTES]`。
-pub const RESULT_BUDGET_ENV: &str = "YUSHAN_RESULT_BUDGET_BYTES";
-
-/// 取当前的 `read` 结果字节预算：环境变量覆盖（钳制后）→ 否则默认值。
-pub fn read_result_budget() -> usize {
-    std::env::var(RESULT_BUDGET_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|v| v.clamp(512, MAX_BYTES))
-        .unwrap_or(READ_RESULT_BUDGET_BYTES)
-}
-
 /// **软阈值**：单条结果达到此字节数即提醒模型收窄；**不改变内容**，只影响是否附提示。
 pub const SOFT_RESULT_BYTES: usize = 8 * 1024;
 
@@ -290,41 +278,6 @@ mod tests {
                 READ_RESULT_BUDGET_BYTES <= MAX_BYTES,
                 "read 预算不得宽于硬闸门"
             );
-        }
-    }
-
-    /// `YUSHAN_RESULT_BUDGET_BYTES` 覆盖**必被钳制**在 `[512, MAX_BYTES]`；本用例改进程级 env，故持本地锁串行化。
-    #[test]
-    fn read_result_budget_env_is_clamped() {
-        // 本 crate 无 `test_env` 模块 ⇒ 用一把本地静音锁把同一进程内的读环境用例串起来。
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        let prev = std::env::var_os(RESULT_BUDGET_ENV);
-        // SAFETY: 持有上面那把锁，且本 crate 内只有本用例读写该变量。
-        unsafe {
-            std::env::set_var(RESULT_BUDGET_ENV, "0");
-        }
-        assert_eq!(read_result_budget(), 512, "0 必须钳到下限 512");
-
-        // SAFETY: 同上。
-        unsafe {
-            std::env::set_var(RESULT_BUDGET_ENV, "999999999");
-        }
-        assert_eq!(read_result_budget(), MAX_BYTES, "超大值必须钳到硬闸门");
-
-        // SAFETY: 同上。
-        unsafe {
-            std::env::set_var(RESULT_BUDGET_ENV, "abc");
-        }
-        assert_eq!(read_result_budget(), READ_RESULT_BUDGET_BYTES);
-
-        // SAFETY: 同上。
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var(RESULT_BUDGET_ENV, v),
-                None => std::env::remove_var(RESULT_BUDGET_ENV),
-            }
         }
     }
 

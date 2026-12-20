@@ -41,20 +41,16 @@ fn run_guarded(path_dir: &Path, home: &Path) -> Output {
     }
 }
 
-/// 所有用例共用的隔离：`HOME` 指向空目录（无 `config.json` ⇒ `websearch` 段为空），并逐键清掉模型侧 `YUSHAN_*`（否则走不到「无模型配置」早退）。
+/// 所有用例共用的隔离：`HOME` 指向空目录（无 `config.toml` ⇒ `websearch` 段为空）。
 fn isolate(cmd: &mut Command, home: &Path) {
-    cmd.env("HOME", home)
-        .env_remove("USERPROFILE")
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_DEBUG", "0")
-        // 模型侧：不清则不走「无模型配置」早退。
-        .env_remove("YUSHAN_API_BASE")
-        .env_remove("YUSHAN_API_KEY")
-        .env_remove("YUSHAN_MODEL")
-        .env_remove("YUSHAN_SESSIONS_DIR")
-        .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        // 落盘目录仍读 env（搜索后端已不读）。
-        .env_remove("YUSHAN_FETCHED_DIR");
+    cmd.env("HOME", home).env_remove("USERPROFILE");
+}
+
+/// 往 `$HOME/.yushan/config.toml` 写一段 `[websearch]`。
+fn write_websearch(home: &Path, body: &str) {
+    let dir = home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), format!("[websearch]\n{body}")).unwrap();
 }
 
 /// 在 `dir` 里放一个「能被探测认出」的假后端：探测是纯路径扫描（不 spawn），故内容不必可执行。
@@ -98,15 +94,15 @@ fn cli_degraded_path_hints_to_stderr_not_stdout() {
         "stderr 应说明后果（POSIX 回退不读 .gitignore）；stderr:\n{stderr}"
     );
 
-    // web 侧那句：HOME 里无 `config.json` ⇒ `websearch` 段为空 ⇒ 这是 web 侧唯一会出现的 issue。
+    // web 侧那句：HOME 里无 `config.toml` ⇒ `websearch` 段为空 ⇒ 这是 web 侧唯一会出现的 issue。
     assert!(
         stderr.contains("未配置任何搜索后端"),
         "stderr 应含 web 侧的「未配置任何搜索后端」（两条 hint 必须合并且都到 stderr）；\
          stderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("config.json"),
-        "web 侧提示要能回答「下一步配什么」（指向 config.json）；stderr:\n{stderr}"
+        stderr.contains("~/.yushan/config."),
+        "web 侧提示要能回答「下一步配什么」（指向配置文件）；stderr:\n{stderr}"
     );
 
     // 前端（无模型配置）应已正常走到早退：证明提示确实来自**启动期**而非别处。
@@ -158,23 +154,16 @@ fn cli_no_search_hint_when_backends_present_but_web_hint_stays() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// **搜索后端只认 `config.json` 的 `websearch` 段**：同一份隔离下只往 `$HOME/.yushan/config.json` 写入一段，
-/// 降级提示就该消失；环境变量（即使全设上）不得代替它。
+/// **搜索后端只认 `config.toml` 的 `websearch` 段**：写进去提示就消失，环境变量不得代替它。
 #[cfg(unix)]
 #[test]
-fn cli_config_json_websearch_section_suppresses_hint_and_env_does_not() {
+fn cli_config_toml_websearch_section_suppresses_hint_and_env_does_not() {
     let bin_dir = unique_dir("cfg_backends");
     let home = unique_dir("home_cfg");
     write_fake_backend(&bin_dir, "rg");
     write_fake_backend(&bin_dir, "fd");
 
-    let dir = home.join(".yushan");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("config.json"),
-        r#"{"websearch":{"deepseek_key":"dk-test"}}"#,
-    )
-    .unwrap();
+    write_websearch(&home, "deepseek_key = \"dk-test\"\n");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     cmd.args(["--json", "x"]);
@@ -186,7 +175,7 @@ fn cli_config_json_websearch_section_suppresses_hint_and_env_does_not() {
 
     assert!(
         !stderr.contains("未配置任何搜索后端"),
-        "config.json 已配 deepseek_key ⇒ 链非空 ⇒ 不得再报未配置：stderr:\n{stderr}"
+        "config.toml 已配 deepseek_key ⇒ 链非空 ⇒ 不得再报未配置：stderr:\n{stderr}"
     );
     assert!(
         stderr.contains("No model configured"),
@@ -197,8 +186,7 @@ fn cli_config_json_websearch_section_suppresses_hint_and_env_does_not() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// 反例：**只**设了旧的 `YUSHAN_SEARCH_*` 环境变量、`config.json` 无 `websearch` 段 ⇒
-/// 链仍为空、提示照旧（环境变量不再是配置源）。
+/// 反例：**只**设旧的 `YUSHAN_SEARCH_*`、隔离 HOME 里无含 `[websearch]` 的 `config.toml` ⇒ 链仍为空。
 #[cfg(unix)]
 #[test]
 fn cli_search_env_vars_no_longer_count() {
@@ -220,7 +208,11 @@ fn cli_search_env_vars_no_longer_count() {
 
     assert!(
         stderr.contains("未配置任何搜索后端"),
-        "只设旧 env、config.json 无段 ⇒ 链仍为空（env 不是配置源）；stderr:\n{stderr}"
+        "只设旧 env、config.toml 无 [websearch] 段 ⇒ 链仍为空（env 不是配置源）；stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("~/.yushan/config."),
+        "未配置提示应指向配置文件；stderr:\n{stderr}"
     );
 
     let _ = std::fs::remove_dir_all(&bin_dir);

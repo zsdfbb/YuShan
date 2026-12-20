@@ -2799,6 +2799,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "ys-component",
+ "ys-config",
  "ys-core",
  "ys-event",
  "ys-loop",
@@ -2827,6 +2828,14 @@ dependencies = [
  "ys-protocol",
  "ys-session",
  "ys-tool",
+]
+
+[[package]]
+name = "ys-config"
+version = "0.0.2"
+dependencies = [
+ "serde_json",
+ "toml_edit",
 ]
 
 [[package]]
@@ -3027,6 +3036,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "tokio",
+ "ys-config",
  "ys-core",
  "ys-protocol",
  "ys-tool",
@@ -3065,6 +3075,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "unicode-segmentation",
+ "ys-config",
 ]
 
 [[package]]

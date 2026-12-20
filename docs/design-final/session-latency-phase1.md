@@ -117,7 +117,7 @@ crates/ys-runtime/src/agent.rs        Agent::fixed_prompt_tokens() getter（ADR-
 | **C3** | 冗余 `cd <ws>` **真剥离** | `adapters/tools-basic/src/bash.rs` | 554/560（99%）带前缀 |
 | **C4** | 长命令指引**点名**构建/测试 | `apps/ys-agent/src/prompt.rs` | 44 次 `cargo test` 走 bash，`bash_bg` 仅 7 次 |
 | **C5** | 连续只读段调度 | `crates/ys-loop/src/basic.rs` + **ADR-0040** | 97% 的多调用轮拿不到并行 |
-| **C6** | 结果预算是**可配**的（`YUSHAN_RESULT_BUDGET_BYTES`） | `crates/ys-tool/src/truncate.rs` | 为 A/B 留口子 |
+| **C6** | 结果预算是**可配**的（`[runtime].result_budget_bytes`） | `crates/ys-tool/src/truncate.rs` | 为 A/B 留口子 |
 | **C7** | `read` 预算收窄到 **16 KiB** | `crates/ys-tool/src/truncate.rs` + `read.rs` | read 占字节 40.8%；50 KiB 从未撞到 |
 
 ### C6/C7 被实测否掉的两个方向（重要）
@@ -173,7 +173,7 @@ crates/ys-runtime/src/agent.rs        Agent::fixed_prompt_tokens() getter（ADR-
 ⚠️ **第三个教训（已踩，且表现为 flaky）**：该用例最初用**默认日志目录**
 （`~/.yushan/logs`）⇒ 同进程内**并行测试**的 debug 文件名都是
 `debug-<pid>-<ts>.jsonl` ⇒ **撞名互相覆盖** ⇒ 用例 **2/3 次失败**。
-修法：照既有 debug 用例的模式，把 `YUSHAN_LOG_DIR` 指到**临时目录**
+修法：照既有 debug 用例的模式，把日志槽指到**临时目录**
 （`TempDir::new` + `DebugEnv::set`）⇒ 连跑 5 次全绿。
 
 ## 第二期及以后：不在本文件范围

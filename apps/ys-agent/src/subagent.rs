@@ -524,30 +524,18 @@ async fn pending_results_wakeup_survives_no_waiter() {
         .expect("唤醒必须在无 waiter 时存下 permit，否则迟到的结果永远不会被看见");
 }
 
-/// 产物目录：`YUSHAN_SUBAGENTS_DIR` 显式指定时是 **Override 档（只写不删）**，否则 `~/.yushan/subagents/`（启动期可 sweep）。
+/// 产物目录：`[paths].subagents` 显式设置时是 **Override 档（只写不删）**，否则 `--config` 派生的默认目录（启动期可 sweep）。
 pub struct SubagentsDir {
     path: PathBuf,
     sweep: bool,
 }
 
 impl SubagentsDir {
-    /// 解析落点。`Override` 档**只写不删**（用户点名的目录不得被清理）。
-    pub fn resolve() -> Self {
-        if let Ok(dir) = std::env::var("YUSHAN_SUBAGENTS_DIR")
-            && !dir.is_empty()
-        {
-            return Self {
-                path: PathBuf::from(dir),
-                sweep: false,
-            };
-        }
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+    /// 由路径派生结果构造：`explicit` 为真（`[paths].subagents` 显式给了）⇒ **只写不删**。
+    pub fn from_paths(path: PathBuf, explicit: bool) -> Self {
         Self {
-            path: home.join(".yushan").join("subagents"),
-            sweep: true,
+            path,
+            sweep: !explicit,
         }
     }
 
@@ -788,6 +776,8 @@ pub struct AppSubagentRunner<'a> {
     catalogue: Catalogue,
     /// 装配期探测**一次**的执行器（子表复用同一份，不每次派发重建沙箱）。
     exec: ys_tools_basic::Exec,
+    /// `read` 结果字节预算（父子两表同值）。
+    result_budget: usize,
 }
 
 impl<'a> AppSubagentRunner<'a> {
@@ -835,7 +825,14 @@ impl<'a> AppSubagentRunner<'a> {
             roles: Arc::new(Vec::new()),
             catalogue: empty_catalogue(),
             exec: ys_tools_basic::Exec::unsandboxed(),
+            result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
         }
+    }
+
+    /// 注入 `read` 结果字节预算（父子两表同值，否则同一 `read` 两处行为不一致）。
+    pub fn with_result_budget(mut self, result_budget: usize) -> Self {
+        self.result_budget = result_budget;
+        self
     }
 
     /// 绑定角色定义与 skill 目录（从 [`SubagentSetup`] 转递）；未注入时只能派发 `general` / `explore`。
@@ -898,6 +895,8 @@ pub struct SubagentSetup {
     catalogue: Catalogue,
     /// 装配期探测**一次**的执行器（子表复用同一份 ⇒ 不每次派发重建沙箱；策略来源与父表同源）。
     exec: ys_tools_basic::Exec,
+    /// `read` 结果字节预算（`[runtime].result_budget_bytes`）；父子两表必须同值。
+    result_budget: usize,
 }
 
 impl SubagentSetup {
@@ -930,7 +929,14 @@ impl SubagentSetup {
             roles: Arc::new(Vec::new()),
             catalogue: empty_catalogue(),
             exec: ys_tools_basic::Exec::unsandboxed(),
+            result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
         }
+    }
+
+    /// 注入 `read` 结果字节预算（父子两表同值，否则同一 `read` 两处行为不一致）。
+    pub fn with_result_budget(mut self, result_budget: usize) -> Self {
+        self.result_budget = result_budget;
+        self
     }
 
     /// 绑定角色定义与 skill 目录：`build_role` 注入（自定义角色子面提示 / 派发期 `plan_for` 都读它）。
@@ -1019,6 +1025,7 @@ impl SubagentSetup {
         .with_handles(self.handles.clone())
         .with_session(self.session.clone())
         .with_roles(self.roles.clone(), self.catalogue.clone())
+        .with_result_budget(self.result_budget)
         .with_exec(self.exec.clone())
     }
 
@@ -1309,6 +1316,7 @@ impl AppSubagentRunner<'_> {
             own,
             _live: guard,
             exec: self.exec.clone(),
+            result_budget: self.result_budget,
         }
     }
 }
@@ -1337,6 +1345,8 @@ struct ChildTask {
     _live: LiveGuard,
     /// 装配期探测一次的执行器：子表用它建表，不重新 `Exec::detect`（M8）。
     exec: ys_tools_basic::Exec,
+    /// `read` 结果字节预算（父子两表同值）。
+    result_budget: usize,
 }
 
 /// 子 agent 的工具表：允许集只作用于基础 11 元，追加段永不参与；`Explain`/`General` 逐字同今天。
@@ -1346,22 +1356,32 @@ fn child_tools(
     workspace: &Path,
     web: WebConfig,
     exec: &ys_tools_basic::Exec,
+    result_budget: usize,
 ) -> Vec<Box<dyn Tool>> {
     match mode {
         SubagentMode::Explore => {
-            let tools = crate::toolset::build_tools_with_exec(workspace, web, None, exec);
+            let tools = crate::toolset::build_tools_with_exec_budget(
+                workspace,
+                web,
+                None,
+                exec,
+                result_budget,
+            );
             tools
                 .into_iter()
                 .filter(|tool| !matches!(tool.spec().name.as_str(), "write" | "edit"))
                 .collect()
         }
-        SubagentMode::Custom(_) => crate::toolset::build_tools_with_exec(
+        SubagentMode::Custom(_) => crate::toolset::build_tools_with_exec_budget(
             workspace,
             web,
             def.and_then(|d| d.tools.as_deref()),
             exec,
+            result_budget,
         ),
-        SubagentMode::General => crate::toolset::build_tools_with_exec(workspace, web, None, exec),
+        SubagentMode::General => {
+            crate::toolset::build_tools_with_exec_budget(workspace, web, None, exec, result_budget)
+        }
     }
 }
 
@@ -1376,6 +1396,7 @@ impl ChildTask {
             &self.workspace,
             self.web.clone(),
             &self.exec,
+            self.result_budget,
         );
         let system_prompt = match &self.mode {
             SubagentMode::General => self.child_prompt.clone(),
@@ -2594,6 +2615,7 @@ mod tests {
             &base,
             web(),
             &ys_tools_basic::Exec::unsandboxed(),
+            ys_tool::READ_RESULT_BUDGET_BYTES,
         );
         let general_names: Vec<String> = general.iter().map(|t| t.spec().name).collect();
         assert_eq!(general_names.len(), 11, "通用子表仍是 11 元");
@@ -2606,6 +2628,7 @@ mod tests {
             &base,
             web(),
             &ys_tools_basic::Exec::unsandboxed(),
+            ys_tool::READ_RESULT_BUDGET_BYTES,
         );
         let explore_names: Vec<String> = explore.iter().map(|t| t.spec().name).collect();
         assert_eq!(explore_names.len(), 9, "探索子表应为 9 元");
@@ -2638,12 +2661,7 @@ mod tests {
     async fn child_tools_bash_runs_under_the_passed_exec_sandbox() {
         use ys_tools_web::FetchedDir;
 
-        // 锁只圈住 env 改写与建表（不跨 await，`MutexGuard` 非 `Send`）。
         let prepared = {
-            let _guard = crate::test_env::env_lock();
-            let _env = crate::test_env::EnvRestore::capture(&["YUSHAN_SANDBOX"]);
-            // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-            unsafe { std::env::remove_var("YUSHAN_SANDBOX") };
             let base = unique_subagent_test_dir("child_exec_sandbox");
             let ws = base.join("ws");
             std::fs::create_dir_all(&ws).unwrap();
@@ -2667,7 +2685,14 @@ mod tests {
             ));
             let _ = std::fs::remove_file(&target);
             let web = WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
-            let tools = child_tools(&SubagentMode::General, None, &ws, web, &probe);
+            let tools = child_tools(
+                &SubagentMode::General,
+                None,
+                &ws,
+                web,
+                &probe,
+                ys_tool::READ_RESULT_BUDGET_BYTES,
+            );
             (base, ws, target, tools)
         };
         let (base, ws, target, mut tools) = prepared;
@@ -2946,7 +2971,7 @@ mod tests {
 
         let mut config = {
             let _guard = crate::test_env::env_lock();
-            crate::config::Config::from_env().unwrap()
+            crate::config::Config::blank()
         };
         config.api_base = Some("https://example.test".into());
         config.api_key = Some("sk-test".into());
@@ -4056,19 +4081,16 @@ mod tests {
     #[test]
     fn child_limits_for_uses_effective_window_not_declared() {
         let base = unique_subagent_test_dir("child_limits_effective");
-        let path = base.join("config.json");
+        let path = base.join("config.toml");
         std::fs::write(
             &path,
-            r#"{
-                "context_window": { "small-sub": 128000 },
-                "context_cap_tokens": 200000
-            }"#,
+            "context_cap_tokens = 200000\n\n[context_window]\nsmall-sub = 128000\n",
         )
         .unwrap();
 
         let mut config = {
             let _guard = crate::test_env::env_lock();
-            crate::config::Config::from_env().unwrap()
+            crate::config::Config::blank()
         };
         config.model = "parent-model".into();
         config.load_user_config(&path);
@@ -5008,6 +5030,7 @@ mod tests {
             &base,
             web(),
             &ys_tools_basic::Exec::unsandboxed(),
+            ys_tool::READ_RESULT_BUDGET_BYTES,
         );
         let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
         assert_eq!(

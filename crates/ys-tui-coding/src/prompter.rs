@@ -77,8 +77,28 @@ pub fn resolve_prompt(
 ) -> Result<PromptOutcome, PromptError> {
     match kind {
         PromptKind::Login => {
-            let provider =
-                prompter.select("Select provider", view.provider_names(), PROMPT_PAGE_SIZE)?;
+            // 选项 = provider 名（第一段）+ 搜索后端（第二段，前缀 `search: `）；选中搜索后端 ⇒ 问 value。
+            const SEARCH_PREFIX: &str = "search: ";
+            let mut options = view.provider_names();
+            options.extend(
+                view.search_backend_names()
+                    .into_iter()
+                    .map(|name| format!("{SEARCH_PREFIX}{name}")),
+            );
+            let picked = prompter.select("Select login target", options, PROMPT_PAGE_SIZE)?;
+            if let Some(name) = picked.strip_prefix(SEARCH_PREFIX) {
+                let is_url = view.search_backend_is_url(name);
+                let value = prompter.text(
+                    if is_url { "URL" } else { "API key" },
+                    Some(&picked),
+                )?;
+                // 搜索 key 允许留空 = 删除该键（回退到不进链）；URL 形态留空同样 = 删。
+                return Ok(PromptOutcome::Request(Request::SetWebSearch {
+                    field: name.to_string(),
+                    value: value.trim().to_string(),
+                }));
+            }
+            let provider = picked;
             let api_key = prompter.text("API key", Some(&provider))?;
             if api_key.trim().is_empty() && !view.provider_accepts_empty_api_key(&provider) {
                 // 空 key 等同取消：绝不用空凭证去覆盖已有的 auth.json（key 可选的本地端点例外）
@@ -392,14 +412,14 @@ mod tests {
         assert_eq!(
             p.calls(),
             vec![
-                "select:Select provider[deepseek,openai]".to_string(),
+                "select:Select login target[deepseek,openai,search: tavily_key,search: deepseek_key]".to_string(),
                 "text:API key(openai)".to_string(),
             ],
             "先选 provider，再问 api_key（且带上 provider 作为提示）"
         );
     }
 
-    /// **回归**：`custom`（没有内置 base）必须追问 URL —— 否则用户只能退出重开去设 `YUSHAN_API_BASE`。
+    /// **回归**：`custom`（没有内置 base）必须追问 URL —— 否则用户只能退出重开去配 `[providers.custom]`。
     #[test]
     fn test_login_custom_provider_asks_for_api_base_url() {
         let view = view_with_custom();
@@ -421,11 +441,55 @@ mod tests {
         assert_eq!(
             p.calls(),
             vec![
-                "select:Select provider[custom,deepseek]".to_string(),
+                "select:Select login target[custom,deepseek,search: tavily_key,search: deepseek_key]".to_string(),
                 "text:API key(custom)".to_string(),
                 "text:API base URL(custom)".to_string(),
             ],
             "custom 必须走到第三问：API base URL"
+        );
+    }
+
+    /// 选中搜索后端 ⇒ 只问一个值（URL 形态问 URL、key 形态问 API key），产出 `SetWebSearch`。
+    #[test]
+    fn test_login_search_backend_produces_set_websearch() {
+        let view = view_with(&["deepseek"], &[]);
+
+        // key 形态：tavily_key。
+        let p = FakePrompter::with_answers(vec![Ok("search: tavily_key".into()), Ok("tvly-abc".into())]);
+        let outcome = resolve_prompt(PromptKind::Login, &p, &view).expect("应产出 Request");
+        assert_eq!(
+            outcome,
+            PromptOutcome::Request(Request::SetWebSearch {
+                field: "tavily_key".into(),
+                value: "tvly-abc".into(),
+            })
+        );
+        assert_eq!(
+            p.calls(),
+            vec![
+                "select:Select login target[deepseek,search: tavily_key,search: deepseek_key]".to_string(),
+                "text:API key(search: tavily_key)".to_string(),
+            ],
+            "搜索后端只问一个值"
+        );
+
+        // 空答案 ⇒ 删除该键（value 空串）。
+        let p = FakePrompter::with_answers(vec![Ok("search: deepseek_key".into()), Ok("  ".into())]);
+        let outcome = resolve_prompt(PromptKind::Login, &p, &view).expect("空答案仍产请求");
+        assert_eq!(
+            outcome,
+            PromptOutcome::Request(Request::SetWebSearch {
+                field: "deepseek_key".into(),
+                value: String::new(),
+            }),
+            "留空 = 删除该键"
+        );
+
+        // 取消 ⇒ `Cancelled` 且无 `Request`。
+        let p = FakePrompter::with_answers(vec![Err(PromptError::Cancelled)]);
+        assert_eq!(
+            resolve_prompt(PromptKind::Login, &p, &view),
+            Err(PromptError::Cancelled)
         );
     }
 

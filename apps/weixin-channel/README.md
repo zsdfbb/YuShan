@@ -11,7 +11,7 @@
 ```
 
 它本身不含任何模型调用能力，也不改动 `crates/` —— 与 agent 只经进程边界
-（argv + env + stdout）耦合，所以 agent 升级它不用跟着编。
+（argv + stdout）耦合，所以 agent 升级它不用跟着编。
 
 ---
 
@@ -138,13 +138,21 @@ $ ys-weixin-channel run
 
 **单实例**：靠 `state.json.lock` 的 `flock` 独占。第二个实例会直接退出并打印已有 pid。
 
-### 环境变量
+### 旗标与配置
 
-| 变量 | 作用 |
+| 项 | 作用 |
 |---|---|
-| `YUSHAN_MODEL` | **选模型的唯一通道** —— argv 层没有 `--model` |
-| `YUSHAN_SESSIONS_DIR` | 会话目录覆盖（默认 `~/.yushan/sessions`），用于判断 `--resume` 目标是否存在 |
-| `YS_WEIXIN_CHANNEL_STATE_DIR` | 状态目录覆盖（默认 `~/.ys-weixin-channel`）；`login` 成功后起的轮询会把它注入回合子进程，`send` 靠它找到同一个人 |
+| `--config <path>` | 透传给 `ys-agent --config`；**同时派生本桥的状态目录与 `[paths].sessions`**（`login` / `run` / `status` / `allow` / `send` 都收） |
+| `--model <name>` | 透传给 `ys-agent --model`（`login` / `run`） |
+| `send --send-to <wxid>` | 指定收件人（白名单内的 wxid；缺省取最近活跃） |
+| `send --text <说明>` | 附带的说明文字 |
+
+信道名没有旗标：桥固定传 `--channel weixin` 给 agent。
+
+状态目录优先读 `config.toml` 的 `[weixin].state_dir`（**只收绝对路径**，默认 `~/.ys-weixin-channel`）；
+会话目录读 `[paths].sessions`（默认 `<config 根>/sessions`，用来判断 `--resume` 目标是否存在）。
+**桥不再向子进程注入任何 `YUSHAN_*` 环境变量**：模型、会话目录、信道名全部走 argv。
+`--config` 默认指 `~/.yushan/config.toml`（与 agent 共用同一份）。
 
 ## 6. 在微信里怎么用
 
@@ -193,7 +201,7 @@ $ ys-weixin-channel run
 沙箱与审批归上层项目。只在完全信任的环境下开，且不要把这个 ClawBot 分享给别人。
 
 **没有 `/model`** —— `--json` 的事件信封不带模型名，桥报不出真值就不报，换模型请用
-`YUSHAN_MODEL`。**没有 `/resume`** —— 续会话是默认行为。**没有 `/stop`** —— 不支持
+`--model`。**没有 `/resume`** —— 续会话是默认行为。**没有 `/stop`** —— 不支持
 中途打断单个回合，只能整回合杀。
 
 若 `--resume` 的目标会话文件不存在（被手工删掉、或上一回合没落盘），会**静默开新会话**，
@@ -215,8 +223,8 @@ $ ys-weixin-channel run
 $ ys-weixin-channel send <路径> [--text 说明]
 ```
 
-上传到微信 CDN 并推给**最近的活跃用户**。收件人由桥在 spawn 回合时注入的环境变量
-`YUSHAN_WEIXIN_SEND_TO` 决定；手工在终端跑而没有这个变量时，退化为「最近更新过的用户」，
+上传到微信 CDN 并推给**最近的活跃用户**。收件人由桥在 spawn 回合时注入的 `--send-to <wxid>`
+决定（`send --send-to` 显式指定）；手工在终端跑而没有 `--send-to` 时，退化为「最近更新过的用户」，
 多用户并发可能发错人。路径限定在**会话 cwd 及子目录**内（拦住 `../` 逃逸、
 前缀陷阱与符号链接逃逸）。
 
@@ -244,7 +252,7 @@ $ ys-weixin-channel send <路径> [--text 说明]
 
 ## 10. 状态文件与日志
 
-状态目录默认 `~/.ys-weixin-channel`：
+状态目录默认 `~/.ys-weixin-channel`（`[weixin].state_dir` 可改）：
 
 | 文件 | 内容 |
 |---|---|

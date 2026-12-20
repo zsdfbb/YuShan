@@ -15,7 +15,7 @@
     `Authorization: Bearer `，该端点实测 200）；
 
 ② **端口可配**：`--port` 安装状况而定（新装默认 8080），故内置 base 是**默认值**而非硬承诺，
-    换端口时 `/login` 后手填 base，落盘在 `auth.json` 里；
+    换端口时 `/login` 后手填 base，落盘在 `config.toml` 的 `[providers.<name>]` 里；
 
 ③ **七档 effort 全接受**：服务端自己折叠（`medium`→`high`、`max`→`xhigh`、`minimal`→关思考），
     与 GLM / MiMo 的「本地先折叠」方言相反，`Strata` 方言只做白名单校验。
@@ -45,7 +45,7 @@
 | `adapters/model-openai-compatible/src/compat.rs` | `EffortDialect::Strata`；`ProviderCompat::strata()`；`supports_effort` / `effort_for` 的 `Strata` 分支 |
 | `apps/ys-agent/src/provider.rs` | `strata` 内置项（base `http://127.0.0.1:8080/v1`，`CatalogSource::Endpoint`，无会话头，`optional_api_key: true`）；`ProviderInfo.optional_api_key` |
 | `apps/ys-agent/src/view.rs` | 内置 provider 计数 7 → 8；`strata` 有内置 base（`/login` 不多问 URL）；`ProviderEntry.optional_api_key` 透传 |
-| `apps/ys-agent/src/config.rs` | 窗口解析四→五级：新增 `ContextWindowSource::ProviderFallback`；`set_context_window_override`（唯一写 `config.json` 的路径） |
+| `apps/ys-agent/src/config.rs` | 窗口解析四→五级：新增 `ContextWindowSource::ProviderFallback`；`set_context_window_override`（唯一写 `config.toml` 的路径） |
 | `apps/ys-agent/src/capabilities.rs` | `set_context_window`；登录时窗口落到全局默认才告警 |
 | `crates/ys-protocol/src/request.rs` | `Request::SetContextWindow { tokens: Option<usize> }` |
 | `crates/ys-tui-coding/src/commands.rs` | `/context` 命令、`parse_token_count`（`131072` / `128k` / `0.5m`） |
@@ -70,10 +70,10 @@
 
 **为什么内置 base 带 `/v1`**：适配器是 `format!("{base}/chat/completions")`，不做补全。
 内置值取带 `/v1` 的形态，令 `/login` 直接可用；端口改了就在 `/login` 时手填完整 base
-（`resolve_login_base` 的 `requested_api_base` 优先于目录值），落盘进 `auth.json` 后下次启动自动加载。
+（`resolve_login_base` 的 `requested_api_base` 优先于目录值），落盘进 `config.toml` 后下次启动自动加载。
 
 **为什么要占位 key（曾）与为何现在不需要**：`/login` 的空 key 校验原本是统一契约
-（「绝不用空凭证覆盖已有 auth.json」）。它对**远程** provider 仍然是正确的 —— 空 key 一定是
+（「绝不用空凭证覆盖已有 provider 条目」）。它对**远程** provider 仍然是正确的 —— 空 key 一定是
 配置错误。但对本地服务，空 key 是**合法且最常见**的形态，强制用户编一个假值只是噪音。
 故该校验改为「按 provider 声明」：`ProviderRegistry` 的 `optional_api_key` → 视图
 `ProviderEntry.optional_api_key` → `/login` 的 `provider_accepts_empty_api_key`。
@@ -91,7 +91,7 @@
 （`PROVIDER_FALLBACK_WINDOWS`），排在全局默认**之前**；它只对 `strata` 生效，不动全局 1M 语义
 （云端 1M 模型靠那一级才是对的）。
 
-**运行时改窗口**：`/context <tokens>` 写入用户级 `windows`（① 级）并落盘 `config.json`，
+**运行时改窗口**：`/context <tokens>` 写入用户级 `windows`（① 级）并落盘 `config.toml`，
 `/context default` 清除。写盘用 `serde_json::Value` 读-改-写，只动 `context_window` 一个键
 —— 反序列化整份 `UserConfig` 会把用户的未知键与非法条目一并丢掉。窗口**不重建 model**：
 它是每回合开头从 `config` 读的（`app_loop` 的 `set_context_window` 是唯一消费点），

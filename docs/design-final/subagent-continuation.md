@@ -152,7 +152,7 @@ let wait = ctx.config.subagent_wait()
 | **不报告「在等谁」** | 计数器只答「几个在跑」，说不出 `sa3.1`。要它需要状态板（ADR-0054，未实现） |
 | **`-p` / `--json` 无空闲告知** | 那两种模式「跑完即退出」，没有空闲态。超时后的结果只能留在表里，进程退出即丢 |
 | **`BoundaryDrain` 不区分 `Steer` / `Deferred`** | 等待期间用户插话会让模型多跑一轮（一次等待里最多一次）。要精确区分需给枚举加变体、影响 4 个匹配点 |
-| **无 `YUSHAN_*` 环境变量** | `subagent_wait` 只在 `config.json` 的 `subagent_wait_secs`（与 `max_turn_duration_secs` 一致） |
+| **`subagent_wait` 不由环境变量控制** | 只在 `config.toml` 的 `subagent_wait_secs`（与 `max_turn_duration_secs` 一致） |
 
 ## 与设计的偏差
 

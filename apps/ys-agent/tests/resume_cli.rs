@@ -50,22 +50,25 @@ impl Roots {
     }
 }
 
+/// 写隔离 `~/.yushan/config.toml`：`[paths].sessions` 钉到隔离会话目录、`[logging].debug = false`，并可追加 `extra`（如 `[providers.<name>]`）。
+fn write_config(roots: &Roots, extra: &str) {
+    let dir = roots.home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = format!(
+        "[paths]\nsessions = \"{}\"\n\n[logging]\ndebug = false\n\n{extra}",
+        roots.sessions_dir.display()
+    );
+    std::fs::write(dir.join("config.toml"), body).unwrap();
+}
+
 /// 所有用例共用的隔离（**全部 per-child**，不碰父进程 env）。
 fn isolate(cmd: &mut Command, roots: &Roots) {
     cmd.current_dir(&roots.workspace)
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_DEBUG", "0")
         .env("HOME", &roots.home)
         .env("PATH", &roots.path_dir)
         .env_remove("USERPROFILE")
-        .env("YUSHAN_SESSIONS_DIR", &roots.sessions_dir)
-        .env_remove("YUSHAN_API_BASE")
-        .env_remove("YUSHAN_API_KEY")
-        .env_remove("YUSHAN_MODEL")
         .env_remove("OPENAI_API_BASE")
         .env_remove("OPENAI_API_KEY")
-        .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        .env_remove("YUSHAN_FETCHED_DIR")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
         .env_remove("HTTP_PROXY")
@@ -76,14 +79,12 @@ fn isolate(cmd: &mut Command, roots: &Roots) {
         .env_remove("all_proxy");
 }
 
-/// 跑一次被测二进制（**套 timeout**；挂起 → panic，而非测试挂死）。
-fn run_guarded_with_env(argv: &[&str], roots: &Roots, envs: &[(&str, &str)]) -> Output {
+/// 跑一次被测二进制（**套 timeout**；挂起 → panic，而非测试挂死）。`extra` 追加进 `config.toml`。
+fn run_guarded_with_config(argv: &[&str], roots: &Roots, extra: &str) -> Output {
+    write_config(roots, extra);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     isolate(&mut cmd, roots);
     cmd.args(argv);
-    for (key, value) in envs {
-        cmd.env(key, value);
-    }
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -295,15 +296,10 @@ fn resume_continues_target_session_and_replays_history() {
     write_resumable_session(&roots.sessions_dir, id, "历史会话", hist);
 
     let api_base = server.api_base();
-    let out = run_guarded_with_env(
-        &["-p", "--resume", id, new_task],
-        &roots,
-        &[
-            ("YUSHAN_API_BASE", api_base.as_str()),
-            ("YUSHAN_API_KEY", "sk-test"),
-            ("YUSHAN_MODEL", "mock-model"),
-        ],
+    let provider = format!(
+        "[providers.custom]\napi_base = \"{api_base}\"\napi_key = \"sk-test\"\nmodel = \"mock-model\"\n"
     );
+    let out = run_guarded_with_config(&["-p", "--resume", id, new_task], &roots, &provider);
     let (stdout, stderr) = streams(&out);
 
     assert_eq!(
@@ -348,6 +344,50 @@ fn resume_continues_target_session_and_replays_history() {
         jsonl_count(&roots.sessions_dir),
         1,
         "`--resume` 不得新建第二个会话文件"
+    );
+
+    roots.cleanup();
+}
+
+// 旗标 `--model <name>` 压过恢复链
+
+/// `--model <name>` 是显式旗标：即便 `--resume` 的 meta 里带着别的 `model`，本次请求体也必须用 `--model` 的值。
+#[test]
+fn model_flag_overrides_resumed_meta_model() {
+    let server = SseMockServer::start();
+    let roots = Roots::new("model_flag");
+
+    let id = "sess-model-flag";
+    let hist = "HISTORICAL-MODEL-FLAG";
+    write_resumable_session(&roots.sessions_dir, id, "带模型的会话", hist);
+    // 把 meta 的 model 改成 `meta-model`（`write_resumable_session` 原样写 `null`）。
+    let path = roots.sessions_dir.join(format!("{id}.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let patched = text.replacen("\"model\":null", "\"model\":\"meta-model\"", 1);
+    assert_ne!(patched, text, "前置：meta 的 model 必须已被改成 meta-model");
+    std::fs::write(&path, patched).unwrap();
+
+    let api_base = server.api_base();
+    let provider = format!(
+        "[providers.custom]\napi_base = \"{api_base}\"\napi_key = \"sk-test\"\nmodel = \"mock-model\"\n"
+    );
+    let out = run_guarded_with_config(
+        &["-p", "--resume", id, "--model", "flag-model", "TASK-MODEL-FLAG"],
+        &roots,
+        &provider,
+    );
+    let (stdout, stderr) = streams(&out);
+    assert_eq!(out.status.code(), Some(0), "exit 0；stderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "ok", "stdout: {stdout:?}");
+
+    let requests = server.requests();
+    assert!(
+        body_contains(&requests, "flag-model"),
+        "--model 应压过 meta.model：请求体里必须出现 flag-model；\n{requests:#?}"
+    );
+    assert!(
+        !body_contains(&requests, "\"model\":\"meta-model\""),
+        "meta 的 model 不得胜出：\n{requests:#?}"
     );
 
     roots.cleanup();

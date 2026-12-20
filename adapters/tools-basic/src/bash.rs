@@ -107,6 +107,8 @@ pub struct BashTool {
     workspace: PathBuf,
     /// 执行器（`unsandboxed` 默认 = 直通路径）；沙箱探测结果由装配处经 [`BashTool::with_exec`] 注入。
     exec: Exec,
+    /// 全文落盘根目录（`<root>/bash-full/`）；由装配处注入，默认取 `<temp_dir>/yushan-bg`。
+    spill_root: PathBuf,
     /// 后台注册表 —— `Some` 时超时不杀进程，改为过继给后台并由完成通知送达（仅交互式 TUI 挂载，`-p`/`--json` 不挂）。
     backgrounds: Option<(
         std::sync::Arc<crate::background::BackgroundTasks>,
@@ -119,8 +121,15 @@ impl BashTool {
         Self {
             workspace,
             exec: Exec::unsandboxed(),
+            spill_root: crate::background::BackgroundTasks::default_root(),
             backgrounds: None,
         }
+    }
+
+    /// 注入全文落盘根目录（与后台命令落盘同根，使 `sweep_bg_root` 能清到 `bash-full/`）。
+    pub fn with_spill_root(mut self, root: PathBuf) -> Self {
+        self.spill_root = root;
+        self
     }
 
     /// 注入执行器 —— 沙箱可用时每条命令走沙箱，否则与默认的直通路径等价。
@@ -248,7 +257,7 @@ fn with_denied_notice(
             result.content.push_str(&format!(
                 "\n\nsandbox denied: {message} — the sandbox only permits writes inside the \
                  workspace root and temp dirs; to allow more, ask the user to switch to \
-                 read-write (YUSHAN_SANDBOX=rw)."
+                 read-write (sandbox = \"rw\" in config.toml)."
             ));
         }
         result
@@ -284,6 +293,7 @@ fn render_result(
     exit_code: Option<i32>,
     note: Option<&str>,
     spill_text: Option<&str>,
+    spill_root: &Path,
     capped: bool,
 ) -> ToolResult {
     let combined = combine_output(stdout, stderr);
@@ -294,7 +304,7 @@ fn render_result(
     if dropped > 0 || capped {
         // 落盘失败不影响主结果 —— 只是少了「去哪看落盘文本」这条路。
         let pointer = spill_text
-            .and_then(spill_full_output)
+            .and_then(|text| spill_into(spill_root, text))
             .map(|p| {
                 let label = if capped {
                     "Partial output"
@@ -338,11 +348,6 @@ fn render_result(
 }
 
 /// 把给定文本落盘并返回路径（stdout+stderr 合并；被 cap 截断时只是尾部）：`<bg_root>/bash-full/<pid>-<seq>.log`；失败一律 `None`。
-fn spill_full_output(text: &str) -> Option<String> {
-    spill_into(&crate::background::BackgroundTasks::default_root(), text)
-}
-
-/// [`spill_full_output`] 的注入式内核（根目录由调用方给出）—— 可测目录层次而不改进程级 env。
 fn spill_into(bg_root: &std::path::Path, text: &str) -> Option<String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -355,24 +360,13 @@ fn spill_into(bg_root: &std::path::Path, text: &str) -> Option<String> {
     Some(path.to_string_lossy().into_owned())
 }
 
-/// 决策冗余 `cd`：本工具每次都在 `self.workspace` 起 shell，故指向它的 `cd` 零位移；`keep_cd` 时只注记不剔除。
-fn plan_cd_strip<'a>(
-    command: &'a str,
-    workspace: &Path,
-    keep_cd: bool,
-) -> (&'a str, Option<String>) {
+/// 决策冗余 `cd`：本工具每次都在 `self.workspace` 起 shell，故指向它的 `cd` 零位移。
+fn plan_cd_strip<'a>(command: &'a str, workspace: &Path) -> (&'a str, Option<String>) {
     match redundant_root_cd(command, workspace) {
-        Some(tail) if !keep_cd => (
+        Some(tail) => (
             tail,
             Some(format!(
                 "[bash: this shell already started in {}; the leading cd was removed]",
-                workspace.display()
-            )),
-        ),
-        Some(_) => (
-            command,
-            Some(format!(
-                "[bash: this shell already started in {}; the leading cd changed nothing]",
                 workspace.display()
             )),
         ),
@@ -476,9 +470,8 @@ impl Tool for BashTool {
 
         self.ensure_workspace().await?;
 
-        // 冗余 `cd` 前缀（指向 workspace）零位移 ⇒ 剔除后再执行；`YUSHAN_KEEP_CD=1` 保留只注记不剔除的旧行为。
-        let keep_cd = std::env::var_os("YUSHAN_KEEP_CD").is_some_and(|v| !v.is_empty() && v != "0");
-        let (effective_command, note) = plan_cd_strip(command, &self.workspace, keep_cd);
+        // 冗余 `cd` 前缀（指向 workspace）零位移 ⇒ 剔除后再执行。
+        let (effective_command, note) = plan_cd_strip(command, &self.workspace);
 
         let args = ["-c".to_string(), effective_command.to_string()];
         let mut child = self
@@ -564,6 +557,7 @@ impl BashTool {
                     exit_code,
                     note.as_deref(),
                     Some(&full),
+                    &self.spill_root,
                     capped,
                 );
                 Ok(with_denied_notice(
@@ -1678,6 +1672,34 @@ mod tests {
         );
     }
 
+    /// 注入的落盘根目录生效：全文落在该根目录的 `bash-full/` 下（而不是进程默认临时目录）。
+    #[tokio::test]
+    async fn test_bash_spill_root_is_injected() {
+        let root = test_dir();
+        std::fs::create_dir_all(&root).unwrap();
+        let tool = BashTool::new(PathBuf::from(".")).with_spill_root(root.clone());
+        let input = json!({
+            "command":
+                "awk 'BEGIN { s=\"\"; for (i=0;i<40;i++) s=s \"x\"; for (i=0;i<3000;i++) print s }'"
+        });
+
+        let result = tool.call(input, make_ctx()).await.unwrap();
+        let path = result
+            .content
+            .split("Full output: ")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .expect("截断必须给出落盘路径")
+            .trim()
+            .to_string();
+        assert!(
+            Path::new(&path).starts_with(&root),
+            "落盘必须在注入的根目录下：{path}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 截断时必须给出完整输出的落盘路径，且该路径真能读到被丢掉的头部（否则头部对模型永久不可达）。
     #[tokio::test]
     async fn test_bash_truncation_spills_full_output() {
@@ -2041,28 +2063,22 @@ mod tests {
         let ws = dir.canonicalize().unwrap();
         let abs = ws.display().to_string();
 
-        // ① 冗余 + 逃生口关闭 ⇒ 执行**剥离后**的命令，注记说 removed。
+        // ① 冗余 ⇒ 执行**剥离后**的命令，注记说 removed。
         let cmd = format!("cd {abs} && echo hi");
-        let (effective, note) = plan_cd_strip(&cmd, &ws, false);
+        let (effective, note) = plan_cd_strip(&cmd, &ws);
         assert_eq!(effective, "echo hi", "必须真的剥离");
         let note = note.expect("冗余时应回一行事实");
         assert!(note.contains("was removed"), "注记应说明已剥离：{note}");
 
-        // ② 冗余 + 逃生口打开 ⇒ 原样执行，注记说 changed nothing（旧行为）。
-        let (effective, note) = plan_cd_strip(&cmd, &ws, true);
-        assert_eq!(effective, cmd, "逃生口打开时必须原样执行");
-        let note = note.expect("仍应回一行事实");
-        assert!(note.contains("changed nothing"), "{note}");
-
-        // ③ 非冗余（`cd` 去**别处**）⇒ 完全不动、不注记。
+        // ② 非冗余（`cd` 去**别处**）⇒ 完全不动、不注记。
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let other = format!("cd {abs}/sub && ls");
-        let (effective, note) = plan_cd_strip(&other, &ws, false);
+        let (effective, note) = plan_cd_strip(&other, &ws);
         assert_eq!(effective, other, "有位移的 cd 绝不剥离");
         assert!(note.is_none(), "非冗余不该注记");
 
-        // ④ 无 `cd` 前缀 ⇒ 不动、不注记。
-        let (effective, note) = plan_cd_strip("echo hi", &ws, false);
+        // ③ 无 `cd` 前缀 ⇒ 不动、不注记。
+        let (effective, note) = plan_cd_strip("echo hi", &ws);
         assert_eq!(effective, "echo hi");
         assert!(note.is_none());
 
@@ -2455,7 +2471,7 @@ mod tests {
 
     // ==================== 沙箱路径（feature = "sandbox"） ====================
 
-    /// 探测沙箱执行器：并发用例可能瞬时改写 `YUSHAN_SANDBOX`（`off`）⇒ 重试拿到沙箱窗口；平台不支持则 `None`。
+    /// 探测沙箱执行器：平台不支持则 `None`。
     #[cfg(all(feature = "sandbox", unix))]
     async fn sandboxed_exec(dir: &Path, policy: &str) -> Option<Exec> {
         for _ in 0..100 {
@@ -2472,7 +2488,7 @@ mod tests {
         None
     }
 
-    /// 直接造沙箱执行器（不经 `YUSHAN_SANDBOX` env ⇒ 不被并发用例的 env 改写影响）；本机不可用则 `None` 跳过。
+    /// 直接造沙箱执行器（不经 env ⇒ 不被并发用例影响）；本机不可用则 `None` 跳过。
     #[cfg(all(feature = "sandbox", unix))]
     fn direct_sandboxed_exec(dir: &Path, policy: crate::launch::SandboxPolicy) -> Option<Exec> {
         Exec::sandboxed(dir, policy).ok()
@@ -2546,7 +2562,7 @@ mod tests {
             result.content
         );
         assert!(
-            result.content.contains("YUSHAN_SANDBOX=rw"),
+            result.content.contains("sandbox = \"rw\""),
             "拒绝文案须给可执行的下一步；实际：{}",
             result.content
         );

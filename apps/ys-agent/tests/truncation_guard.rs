@@ -288,16 +288,25 @@ fn event_payloads(stdout: &str, name: &str) -> Vec<Value> {
         .collect()
 }
 
-/// 以 env-var 配置（→ custom provider）启动二进制跑 `--json <task>`；env 全部经 `Command::env()` 注入子进程。
+/// 写隔离 HOME 下的 `~/.yushan/config.toml`：`[providers.custom]` 指 mock、`[logging].debug = false`。
+fn write_config(home: &Path, api_base: &str) {
+    let dir = home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "[providers.custom]\napi_base = \"{api_base}\"\napi_key = \"test-key\"\nmodel = \"test-model\"\n\n[logging]\ndebug = false\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// 以 config.toml（`custom` provider）启动二进制跑 `--json <task>`。
 fn run_json(api_base: &str, task: &str, home: &Path) -> Output {
+    write_config(home, api_base);
     Command::new(env!("CARGO_BIN_EXE_ys-agent"))
         .args(["--json", task])
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_DEBUG", "0")
-        .env("YUSHAN_API_BASE", api_base)
-        .env("YUSHAN_API_KEY", "test-key")
-        .env("YUSHAN_MODEL", "test-model")
-        // 隔离 HOME：绝不读写真实 `~/.yushan`（auth / state / 会话）。
+        // 隔离 HOME：绝不读写真实 `~/.yushan`（config / state / 会话）。
         .env("HOME", home)
         // 回环地址需绕过代理；同时清掉可能存在的代理变量。
         .env("NO_PROXY", "127.0.0.1,localhost")

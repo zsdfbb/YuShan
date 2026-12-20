@@ -8,7 +8,7 @@ use std::time::Duration;
 /// 子进程退出上限：help 是秒级纯打印，但 T6 / T7 走正常启动路径（扫工具 / 提示词 / 校验 worktree 名），故取 60s。
 const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 子进程的 debug 环境。所有命令都先移除 `YUSHAN_LOG_DIR`，再由用例显式选择。
+/// 子进程的 debug 档：`Off` 写 `[logging].debug = false`，`Unset` 不写该键（默认开启）。
 #[derive(Clone, Copy)]
 enum DebugEnv {
     Off,
@@ -22,7 +22,7 @@ const TRIGGERS: [(&str, &[&str]); 3] = [
     ("help", &["help"]),
 ];
 
-/// 「确实打印了帮助」的特征串，每一条都只出现在 help 文案里（`YUSHAN_API_BASE` 在无凭证报错里也会出现，不能作标记）。
+/// 「确实打印了帮助」的特征串，每一条都只出现在 help 文案里。
 const HELP_MARKERS: [&str; 4] = [
     "斜杠命令",
     "轻量、组件化的 Agent 运行时",
@@ -59,10 +59,10 @@ impl Roots {
             sessions_dir: unique_dir(&format!("{tag}_sessions")),
             logs_dir: unique_dir(&format!("{tag}_logs")),
         };
-        // 隔离 HOME 必须真的是空的，否则漏进来的 auth.json 会让「无凭证也能跑」失去意义。
+        // 隔离 HOME 必须真的是空的，否则漏进来的 config.toml 会让「无凭证也能跑」失去意义。
         assert!(
-            !roots.home.join("auth.json").exists(),
-            "隔离 HOME 下不应有 auth.json（会破坏「无凭证」前提）：{}",
+            !roots.home.join(".yushan").join("config.toml").exists(),
+            "隔离 HOME 下不应有 config.toml（会破坏「无凭证」前提）：{}",
             roots.home.display()
         );
         roots
@@ -78,35 +78,35 @@ impl Drop for Roots {
     }
 }
 
-/// 已套好隔离的被测二进制命令（per-child env，不碰父进程）；凭证必须清干净，否则 T6 / T7 会走真实网络。
+/// 写隔离 `~/.yushan/config.toml`：`[paths]` 钉死日志 / 会话目录，`Off` 额外写 `[logging].debug = false`。
+fn write_config(roots: &Roots, debug_env: DebugEnv) {
+    let dir = roots.home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let logging = match debug_env {
+        DebugEnv::Off => "[logging]\ndebug = false\n",
+        DebugEnv::Unset => "",
+    };
+    let body = format!(
+        "[paths]\nlogs = \"{}\"\nsessions = \"{}\"\n\n{logging}",
+        roots.logs_dir.display(),
+        roots.sessions_dir.display(),
+    );
+    std::fs::write(dir.join("config.toml"), body).unwrap();
+}
+
+/// 已套好隔离的被测二进制命令（per-child env，不碰父进程）；隔离 HOME 无凭证，否则 T6 / T7 会走真实网络。
 fn isolated_command(roots: &Roots) -> Command {
     isolated_command_with_debug(roots, DebugEnv::Off)
 }
 
 fn isolated_command_with_debug(roots: &Roots, debug_env: DebugEnv) -> Command {
+    write_config(roots, debug_env);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     cmd.current_dir(&roots.workspace)
         .env("HOME", &roots.home)
         .env_remove("USERPROFILE")
-        .env("YUSHAN_SESSIONS_DIR", &roots.sessions_dir)
-        .env_remove("YUSHAN_LOG_DIR")
-        // 模型侧
-        .env_remove("YUSHAN_API_BASE")
-        .env_remove("YUSHAN_API_KEY")
-        .env_remove("YUSHAN_MODEL")
         .env_remove("OPENAI_API_BASE")
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        // 落盘目录仍读 env（搜索后端只认 config.json）。
-        .env_remove("YUSHAN_FETCHED_DIR");
-    match debug_env {
-        DebugEnv::Off => {
-            cmd.env("YUSHAN_DEBUG", "0");
-        }
-        DebugEnv::Unset => {
-            cmd.env_remove("YUSHAN_DEBUG");
-        }
-    }
+        .env_remove("OPENAI_API_KEY");
     cmd
 }
 
@@ -132,9 +132,6 @@ fn run_guarded_output(argv: &[&str], roots: &Roots) -> Output {
 fn run_guarded_output_with_debug(argv: &[&str], roots: &Roots, debug_env: DebugEnv) -> Output {
     let mut cmd = isolated_command_with_debug(roots, debug_env);
     cmd.args(argv);
-    if matches!(debug_env, DebugEnv::Unset) {
-        cmd.env("YUSHAN_LOG_DIR", &roots.logs_dir);
-    }
     run_guarded_cmd(cmd, argv)
 }
 
@@ -276,7 +273,7 @@ fn help_early_exit_creates_no_debug_files_with_default_debug_on() {
     );
 }
 
-/// T5：无凭证环境下仍 exit 0 —— 早退点在 `Config::from_env()` 之前，凭证全清也必须打出完整帮助。
+/// T5：无凭证环境下仍 exit 0 —— 早退点在读取 `config.toml` 之前，无凭证也必须打出完整帮助。
 #[test]
 fn runs_without_any_credentials() {
     let roots = Roots::new("t5");
@@ -300,13 +297,18 @@ fn runs_without_any_credentials() {
          实际只命中 {:?}",
         hits_help_markers(&stdout)
     );
-    // 前提自查：`env_remove` 不传值，判别方式是有值即为携带。
+    // 前提自查：注入的命令不带任何有值环境变量，隔离 `config.toml` 也不带凭证。
     let probe = isolated_command(&roots);
     assert!(
-        !probe
-            .get_envs()
-            .any(|(k, v)| { v.is_some() && (k == "YUSHAN_API_BASE" || k == "YUSHAN_API_KEY") }),
-        "前提自查：注入的命令不得**带值**携带 YUSHAN_API_BASE / YUSHAN_API_KEY"
+        !probe.get_envs().any(|(k, v)| {
+            v.is_some() && k.to_str().is_some_and(|k| k.starts_with("YUSHAN_"))
+        }),
+        "前提自查：注入的命令不得带值携带 YUSHAN_* 环境变量"
+    );
+    let config = std::fs::read_to_string(roots.home.join(".yushan").join("config.toml")).unwrap();
+    assert!(
+        !config.contains("[providers"),
+        "前提自查：隔离 config.toml 不得带凭证：\n{config}"
     );
 }
 
@@ -365,7 +367,7 @@ fn worktree_subcommand_help_is_not_help() {
     );
 }
 
-/// T8：输出内容的关键锚点（用法 / flag / worktree 动词 / 环境变量 / 斜杠命令）—— 文案是手写常量，删改任何一段都会变红。
+/// T8：输出内容的关键锚点（用法 / flag / worktree 动词 / 配置段 / 斜杠命令）—— 文案是手写常量，删改任何一段都会变红。
 #[test]
 fn help_output_contains_the_documented_anchors() {
     let roots = Roots::new("t8");
@@ -378,7 +380,7 @@ fn help_output_contains_the_documented_anchors() {
         "help",
         "用法：",
         "公共 flag：",
-        "环境变量：",
+        "配置：",
         "TUI 斜杠命令：",
     ] {
         assert!(
@@ -394,7 +396,16 @@ fn help_output_contains_the_documented_anchors() {
         );
     }
     // 公共 flag
-    for flag in ["--debug", "--stats", "--resume", "--version"] {
+    for flag in [
+        "--config <path>",
+        "--channel <name>",
+        "--model <name>",
+        "--debug",
+        "--no-sandbox",
+        "--stats",
+        "--resume",
+        "--version",
+    ] {
         assert!(
             stdout.contains(flag),
             "帮助应记录公共 flag {flag:?}\n--- stdout ---\n{stdout}"
@@ -405,13 +416,24 @@ fn help_output_contains_the_documented_anchors() {
         stdout.contains("终止 flag 解析"),
         "帮助应说明 `--` 的作用\n--- stdout ---\n{stdout}"
     );
-    // 环境变量
-    for var in ["YUSHAN_API_BASE", "YUSHAN_API_KEY", "YUSHAN_MODEL"] {
+    // 配置段与配置文件路径
+    for needle in [
+        "config.toml",
+        "[providers.<name>]",
+        "[websearch]",
+        "[paths]",
+        "[logging]",
+        "[runtime]",
+    ] {
         assert!(
-            stdout.contains(var),
-            "帮助应记录环境变量 {var:?}\n--- stdout ---\n{stdout}"
+            stdout.contains(needle),
+            "帮助应记录配置锚点 {needle:?}\n--- stdout ---\n{stdout}"
         );
     }
+    assert!(
+        !stdout.contains("YUSHAN_"),
+        "帮助不得再提已删的 YUSHAN_* 环境变量\n--- stdout ---\n{stdout}"
+    );
     // 斜杠命令（取 `src/help.rs` 里实有的那几条）
     for cmd in ["/help", "/status", "/model", "/login"] {
         assert!(

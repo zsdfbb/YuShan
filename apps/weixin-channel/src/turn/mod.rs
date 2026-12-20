@@ -109,15 +109,7 @@ where
     if let Some(dir) = &req.cwd {
         cmd.current_dir(dir);
     }
-    if let Some(model) = req
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .filter(|_| !envs.iter().any(|(key, _)| key == "YUSHAN_MODEL"))
-    {
-        cmd.env("YUSHAN_MODEL", model);
-    }
+    // `--model` 已进 argv（[`argv::build`]）；模型不再经环境变量注入子进程。
     let mut child = cmd.spawn()?;
     // 登记 pid 供 `/stop` 寻址；`None` = 不带登记钩子（测试路径）。
     if let Some(on_spawn) = on_spawn {
@@ -367,6 +359,8 @@ mod tests {
             session_id: None,
             model: None,
             cwd: None,
+            config: None,
+            channel: None,
         };
         let result = run_turn(&req, &script, &[]).await.expect("回合跑通");
         assert_eq!(result.session_id.as_deref(), Some("1796033672_107300000"));
@@ -390,18 +384,20 @@ mod tests {
         let dir = tmp_dir("startup");
         let script = write_script(
             &dir,
-            "#!/bin/sh\necho '配置错误：缺少 YUSHAN_API_KEY' >&2\nexit 1\n",
+            "#!/bin/sh\necho '启动失败：未配置模型' >&2\nexit 1\n",
         );
         let req = TurnRequest {
             prompt: "hi".to_string(),
             session_id: None,
             model: None,
             cwd: None,
+            config: None,
+            channel: None,
         };
         let result = run_turn(&req, &script, &[]).await.expect("回合跑通");
         assert_eq!(
             result.outcome.stop,
-            TurnStop::StartupFailed("配置错误：缺少 YUSHAN_API_KEY".to_string())
+            TurnStop::StartupFailed("启动失败：未配置模型".to_string())
         );
 
         std::fs::remove_dir_all(&dir).ok();
@@ -419,6 +415,8 @@ mod tests {
             session_id: None,
             model: None,
             cwd: Some(elsewhere.clone()),
+            config: None,
+            channel: None,
         };
         let result = run_turn(&req, &script, &[]).await.expect("回合跑通");
         let expected = std::fs::canonicalize(&elsewhere).expect("canonicalize");
@@ -443,6 +441,8 @@ mod tests {
             session_id: None,
             model: None,
             cwd: None,
+            config: None,
+            channel: None,
         };
         let user = format!("wxid-hook-{}", std::process::id());
         let seen = std::sync::Arc::new(Mutex::new(None));

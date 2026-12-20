@@ -28,7 +28,7 @@ apps/ys-agent/tests/worktree_cli.rs 子进程 e2e（真起 git 仓）
 （`~/Develop/YuShan` + `feat` ⇒ `~/.yushan/worktrees/Develop/YuShan/feat/`，`worktree.rs:155-186`）。
 逐分量**嵌套**（而非拼成单个目录名）使 `~/a/b` 与 `~/a-b` 落点不同、`list` 不互相串台；
 `list` 用 `path.parent() == <base>` 精确比对筛出本仓子树下的条目（`worktree.rs:358-361`）。
-`worktrees_dir` 由 `YUSHAN_WORKTREES_DIR` 覆盖，否则 `$HOME/.yushan/worktrees`，无 HOME 时回退到
+`worktrees_dir` 由 `[paths].worktrees`（或 `--config` 父目录派生）决定，默认 `$HOME/.yushan/worktrees`，无 HOME 时回退到
 **绝对**临时目录（相对路径会解析到 CWD = 用户仓库，把树建进仓内，`worktree.rs:107-125`）。
 主仓根取 `git rev-parse --git-common-dir` 的**父目录**，**不是** `--show-toplevel`（后者在
 linked worktree 内返回**树根**，派生落点会多一层错名，`worktree.rs:216-244`）。

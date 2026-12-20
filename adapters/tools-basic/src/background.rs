@@ -18,9 +18,6 @@ use std::os::fd::AsRawFd as _;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
-/// 落盘根目录的环境变量名 —— 覆盖默认的 `<temp_dir>/yushan-bg`。
-pub const BG_DIR_ENV: &str = "YUSHAN_BG_DIR";
-
 /// 启动包装脚本：先设写盘上限再 `exec` 用户命令（用户命令接管同一 pid ⇒ 「杀进程组」语义不变）；命令经位置参数传入，不拼进脚本体。
 const FILE_LIMIT_SCRIPT: &str = "ulimit -f \"$1\" 2>/dev/null || true; shift; exec sh \"$@\"";
 
@@ -419,12 +416,9 @@ impl BackgroundTasks {
             .clone()
     }
 
-    /// 落盘根目录：`$YUSHAN_BG_DIR`（须绝对路径）或 `<temp_dir>/yushan-bg` —— 不用相对路径，否则产物落进用户的 git 工作区。
+    /// 落盘根目录的兜底值（`<temp_dir>/yushan-bg`）：生产路径由装配处从配置传入 [`Self::new`]，此处只给无配置时的默认。
     pub fn default_root() -> PathBuf {
-        match std::env::var(BG_DIR_ENV) {
-            Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
-            _ => std::env::temp_dir().join("yushan-bg"),
-        }
+        std::env::temp_dir().join("yushan-bg")
     }
 
     /// 落盘根目录。

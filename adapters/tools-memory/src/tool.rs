@@ -192,7 +192,7 @@ mod tests {
             json!({
                 "action": "add",
                 "id": "bg-dir",
-                "text": "后台命令落盘根目录由 YUSHAN_BG_DIR 覆盖，须绝对路径"
+                "text": "后台命令落盘根目录由 [paths].bg 覆盖，须绝对路径"
             }),
         )
         .await;
@@ -202,7 +202,7 @@ mod tests {
         assert!(
             result
                 .content
-                .contains("- 后台命令落盘根目录由 YUSHAN_BG_DIR 覆盖，须绝对路径 (bg-dir)"),
+                .contains("- 后台命令落盘根目录由 [paths].bg 覆盖，须绝对路径 (bg-dir)"),
             "回显即磁盘那一行：{}",
             result.content
         );

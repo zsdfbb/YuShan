@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 /// 子进程退出上限。正常路径 2s 级返回；超时 = 挂起 = kill + panic。
 const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 测试用 wall-clock 预算（写进子进程的 `config.json`）。下限 = 1s。
+/// 测试用 wall-clock 预算（写进子进程的 `config.toml`）。下限 = 1s。
 const BUDGET_SECS: u64 = 1;
 
 /// 正常完成路径（用例 3、4）用的充裕预算，须 ≫ 回合耗时（~20ms）以证明预算没有到点。
@@ -35,12 +35,13 @@ fn unique_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// 每个用例一套隔离根：临时 workspace / HOME / PATH / 会话目录。
+/// 每个用例一套隔离根：临时 workspace / HOME / PATH。
 struct Roots {
     workspace: PathBuf,
     home: PathBuf,
     path_dir: PathBuf,
-    sessions_dir: PathBuf,
+    /// 落进 `config.toml` 的额外片段（如 `max_turn_duration_secs = 1`）。
+    extra_config: String,
 }
 
 impl Roots {
@@ -49,48 +50,41 @@ impl Roots {
             workspace: unique_dir(&format!("{tag}_ws")),
             home: unique_dir(&format!("{tag}_home")),
             path_dir: unique_dir(&format!("{tag}_path")),
-            sessions_dir: unique_dir(&format!("{tag}_sessions")),
+            extra_config: String::new(),
         }
     }
 
-    /// 落预算配置：`$HOME/.yushan/config.json` 写 `max_turn_duration_secs`。
-    fn write_budget_config(&self, secs: u64) {
-        let dir = self.home.join(".yushan");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("config.json"),
-            format!(r#"{{"max_turn_duration_secs": {secs}}}"#),
-        )
-        .unwrap();
+    /// 落预算配置：`$HOME/.yushan/config.toml` 写 `max_turn_duration_secs`。
+    fn write_budget_config(&mut self, secs: u64) {
+        self.extra_config = format!("max_turn_duration_secs = {secs}\n");
     }
 
     fn cleanup(&self) {
         let _ = std::fs::remove_dir_all(&self.workspace);
         let _ = std::fs::remove_dir_all(&self.home);
         let _ = std::fs::remove_dir_all(&self.path_dir);
-        let _ = std::fs::remove_dir_all(&self.sessions_dir);
     }
 }
 
-/// 给子进程套一层隔离（全部 per-child，不碰父进程 env），并指向 mock 的 api_base。
+/// TOML 基本字符串字面量（转义反斜杠与引号）。
+fn toml_str(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// 给子进程套一层隔离（全部 per-child，不碰父进程 env）：写隔离的 `config.toml`。
 fn isolate(cmd: &mut Command, roots: &Roots, api_base: &str) {
+    let dir = roots.home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = format!(
+        "{extra}\n[providers.custom]\napi_base = {base}\napi_key = \"test-key\"\nmodel = \"test-model\"\n",
+        extra = roots.extra_config,
+        base = toml_str(api_base),
+    );
+    std::fs::write(dir.join("config.toml"), body).unwrap();
     cmd.current_dir(&roots.workspace)
         .env("HOME", &roots.home)
         .env("PATH", &roots.path_dir)
         .env_remove("USERPROFILE")
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_DEBUG", "0")
-        .env("YUSHAN_SESSIONS_DIR", &roots.sessions_dir)
-        // 模型侧凭证：指向回环 mock。
-        .env("YUSHAN_API_BASE", api_base)
-        .env("YUSHAN_API_KEY", "test-key")
-        .env("YUSHAN_MODEL", "test-model")
-        // `Config::from_env` 的生态通用回退名（避免开发机 shell 里的凭证短路）。
-        .env_remove("OPENAI_API_BASE")
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        // 落盘目录仍读 env（搜索后端只认 config.json）。
-        .env_remove("YUSHAN_FETCHED_DIR")
         // 回环 mock：绕过可能存在的代理。
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
@@ -330,7 +324,7 @@ fn event_payload(values: &[serde_json::Value], name: &str) -> Option<serde_json:
 #[test]
 fn print_budget_exhaustion_exits_nonzero_with_stderr_note() {
     let server = MockServer::start(Script::SlowToolCall);
-    let roots = Roots::new("print_budget");
+    let mut roots = Roots::new("print_budget");
     roots.write_budget_config(BUDGET_SECS);
 
     let out = run_child(&["-p", "hi"], &roots, &server.api_base());
@@ -352,7 +346,7 @@ fn print_budget_exhaustion_exits_nonzero_with_stderr_note() {
 #[test]
 fn json_budget_exhaustion_keeps_stdout_json_clean_and_exits_nonzero() {
     let server = MockServer::start(Script::SlowToolCall);
-    let roots = Roots::new("json_budget");
+    let mut roots = Roots::new("json_budget");
     roots.write_budget_config(BUDGET_SECS);
 
     let out = run_child(&["--json", "hi"], &roots, &server.api_base());
@@ -389,7 +383,7 @@ fn json_budget_exhaustion_keeps_stdout_json_clean_and_exits_nonzero() {
 #[test]
 fn print_normal_completion_exit_code_is_zero() {
     let server = MockServer::start(Script::FastText);
-    let roots = Roots::new("print_normal");
+    let mut roots = Roots::new("print_normal");
     roots.write_budget_config(NORMAL_BUDGET_SECS);
 
     let out = run_child(&["-p", "hi"], &roots, &server.api_base());
@@ -415,7 +409,7 @@ fn print_normal_completion_exit_code_is_zero() {
 #[test]
 fn json_normal_completion_exit_code_is_zero() {
     let server = MockServer::start(Script::FastText);
-    let roots = Roots::new("json_normal");
+    let mut roots = Roots::new("json_normal");
     roots.write_budget_config(NORMAL_BUDGET_SECS);
 
     let out = run_child(&["--json", "hi"], &roots, &server.api_base());

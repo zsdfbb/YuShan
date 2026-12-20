@@ -101,9 +101,7 @@
 #    /model 候选只剩 chat 模型两条（`mimo-v2.6-flash` / `mimo-v2.6-pro`）。
 
 # ② 一次性 env（显式给模型名）
-YUSHAN_API_BASE=https://api.xiaomimimo.com/v1 \
-YUSHAN_API_KEY=sk-... \
-YUSHAN_MODEL=mimo-v2.6-pro \
+（在 ~/.yushan/config.toml 的 [providers.mimo] 写 api_base = "https://api.xiaomimimo.com/v1" / api_key / model = "mimo-v2.6-pro"）\
   cargo run -p ys-agent -- -p "任务"
 ```
 

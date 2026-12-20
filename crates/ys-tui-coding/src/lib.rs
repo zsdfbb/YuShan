@@ -65,5 +65,5 @@ pub use theme::{Palette, ThemeKind};
 pub use transcript::{TranscriptLine, replay_lines, summarize_tool_args};
 pub use view::{
     AgentView, CodingView, GoalView, LoopView, ModelEntry, PANEL_RUNNING_MAX, PANEL_TODO_MAX,
-    PanelView, ProviderEntry, RowMark, RunningLine, SkillEntry, TodoLine,
+    PanelView, ProviderEntry, RowMark, RunningLine, SearchBackendEntry, SkillEntry, TodoLine,
 };

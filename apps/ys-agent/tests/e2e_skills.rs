@@ -1,4 +1,4 @@
-//! T15 / R8 对账：skill 目录段的真实 input token 成本 —— 只校准不判定，`#[ignore]`，运行需 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`；无 usage 时打印「未校准」，绝不用估算值顶上。
+//! T15 / R8 对账：skill 目录段的真实 input token 成本 —— 只校准不判定，`#[ignore]`，运行需 `YUSHAN_BENCH_API_BASE` + `YUSHAN_BENCH_API_KEY`（基准专用前缀白名单）；无 usage 时打印「未校准」，绝不用估算值顶上。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -173,13 +173,11 @@ async fn measure(model: &OpenAICompatibleModel, workspace: &Path, prompt: &str) 
 #[tokio::test]
 #[ignore] // 需要真实 API 凭证。运行：cargo test -p ys-agent --test e2e_skills -- --ignored --nocapture
 async fn e2e_skills_section_input_token_delta() {
-    let api_base = std::env::var("YUSHAN_API_BASE")
-        .or_else(|_| std::env::var("OPENAI_API_BASE"))
-        .expect("Set YUSHAN_API_BASE or OPENAI_API_BASE env var");
-    let api_key = std::env::var("YUSHAN_API_KEY")
-        .or_else(|_| std::env::var("OPENAI_API_KEY"))
-        .expect("Set YUSHAN_API_KEY or OPENAI_API_KEY env var");
-    let model_name = std::env::var("YUSHAN_MODEL").unwrap_or_else(|_| "deepseek-chat".to_string());
+    let api_base = std::env::var("YUSHAN_BENCH_API_BASE")
+        .expect("Set YUSHAN_BENCH_API_BASE env var");
+    let api_key = std::env::var("YUSHAN_BENCH_API_KEY")
+        .expect("Set YUSHAN_BENCH_API_KEY env var");
+    let model_name = std::env::var("YUSHAN_BENCH_MODEL").unwrap_or_else(|_| "deepseek-chat".to_string());
 
     let workspace = unique_dir("delta");
 

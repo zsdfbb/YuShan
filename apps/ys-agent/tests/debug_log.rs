@@ -331,6 +331,8 @@ struct Sandbox {
     sessions: PathBuf,
     logs: PathBuf,
     workdir: PathBuf,
+    /// 用例自定义的额外配置片段（`[context_window]` / `max_turn_duration_secs` 等）。
+    extra_config: String,
 }
 
 impl Sandbox {
@@ -354,18 +356,33 @@ impl Sandbox {
             sessions,
             logs,
             workdir,
+            extra_config: String::new(),
         }
     }
 
-    /// 写 `$HOME/.yushan/config.json`。
-    fn write_config(&self, value: &Value) {
+    /// 追加额外配置片段（放文件顶部，使顶层标量与 `[table]` 两种写法都成立）。
+    fn set_extra_config(&mut self, extra: &str) {
+        self.extra_config = extra.to_string();
+    }
+
+    /// 写 `$HOME/.yushan/config.toml`：`[providers.custom]` 指向 mock、`[paths]` 钉住隔离目录。
+    fn write_config(&self, api_base: &str, debug_off: bool) {
         let dir = self.home.join(".yushan");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("config.json"),
-            serde_json::to_string_pretty(value).unwrap(),
-        )
-        .unwrap();
+        let logging = if debug_off {
+            "[logging]\ndebug = false\n"
+        } else {
+            ""
+        };
+        let body = format!(
+            "{extra}[providers.custom]\napi_base = {base}\napi_key = \"test-key\"\nmodel = \"test-model\"\n\n\
+             [paths]\nlogs = {logs}\nsessions = {sessions}\n\n{logging}",
+            base = toml_str(api_base),
+            logs = toml_str(&self.logs.display().to_string()),
+            sessions = toml_str(&self.sessions.display().to_string()),
+            extra = self.extra_config,
+        );
+        std::fs::write(dir.join("config.toml"), body).unwrap();
     }
 
     fn log_path(&self) -> PathBuf {
@@ -395,43 +412,36 @@ impl Drop for Sandbox {
 /// 子进程硬超时：debug sink/writer 的回归最可能表现为挂死而不是变红。
 const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 子进程的 debug 开关来源：每个用例显式选「未设置（默认开启）」或「显式关闭」，不继承开发机环境。
+/// 子进程的 debug 开关来源：`[logging].debug` 未写（默认开启）或显式关闭。
 #[derive(Clone, Copy)]
-enum DebugEnv {
-    Unset,
+enum DebugConfig {
+    Default,
     Off,
 }
 
-fn run_bin(bin: &Path, api_base: &str, sandbox: &Sandbox, args: &[&str]) -> Output {
-    run_bin_with_debug_env(bin, api_base, sandbox, args, DebugEnv::Unset)
+/// TOML 基本字符串字面量（转义反斜杠与引号）。
+fn toml_str(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn run_bin_with_debug_env(
+fn run_bin(bin: &Path, api_base: &str, sandbox: &Sandbox, args: &[&str]) -> Output {
+    run_bin_with_debug(bin, api_base, sandbox, args, DebugConfig::Default)
+}
+
+fn run_bin_with_debug(
     bin: &Path,
     api_base: &str,
     sandbox: &Sandbox,
     args: &[&str],
-    debug_env: DebugEnv,
+    debug: DebugConfig,
 ) -> Output {
+    sandbox.write_config(api_base, matches!(debug, DebugConfig::Off));
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .current_dir(&sandbox.workdir)
-        .env("YUSHAN_API_BASE", api_base)
-        .env("YUSHAN_API_KEY", "test-key")
-        .env("YUSHAN_MODEL", "test-model")
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_LOG_DIR", &sandbox.logs)
-        .env("YUSHAN_SESSIONS_DIR", &sandbox.sessions)
         .env("HOME", &sandbox.home)
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
-        // 清掉父进程可能带的配置面变量，避免并行/本机环境影响信道与工具。
-        .env_remove("YUSHAN_DEBUG")
-        .env_remove("YUSHAN_DEBUG_ARGS")
-        .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        .env_remove("YUSHAN_SUBAGENTS_DIR")
-        .env_remove("YUSHAN_WORKTREES_DIR")
-        .env_remove("YUSHAN_FETCHED_DIR")
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
         .env_remove("ALL_PROXY")
@@ -440,14 +450,6 @@ fn run_bin_with_debug_env(
         .env_remove("all_proxy")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    match debug_env {
-        DebugEnv::Unset => {
-            cmd.env_remove("YUSHAN_DEBUG");
-        }
-        DebugEnv::Off => {
-            cmd.env("YUSHAN_DEBUG", "0");
-        }
-    }
 
     let mut child = cmd.spawn().expect("spawn ys-agent");
     // 必须边跑边读管道：输出（压缩用例的 80 KB 用户消息）超过管道缓冲时子进程会阻塞在 write 上。
@@ -628,12 +630,12 @@ fn t1_debug_off_creates_no_debug_file_and_keeps_existing_diagnostics() {
         let out = if debug {
             run_bin(&current_bin(), &server.api_base(), &sandbox, &args)
         } else {
-            run_bin_with_debug_env(
+            run_bin_with_debug(
                 &current_bin(),
                 &server.api_base(),
                 &sandbox,
                 &args,
-                DebugEnv::Off,
+                DebugConfig::Off,
             )
         };
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -707,7 +709,7 @@ fn normalize_log_ignores_timing_digit_width() {
     );
 }
 
-/// 未设置 `YUSHAN_DEBUG` 且不带 flag 时，两种单回合模式都应默认生成一个独立 debug 文件并以完整 `run_end` 收尾。
+/// `[logging].debug` 未写且不带 `--debug` 旗标时，两种单回合模式都应默认生成一个独立 debug 文件并以完整 `run_end` 收尾。
 #[test]
 fn default_debug_env_writes_complete_run_end_for_print_and_json() {
     for (tag, args) in [
@@ -762,7 +764,7 @@ fn default_debug_env_writes_complete_run_end_for_print_and_json() {
         );
         assert!(
             !sandbox.home.join(".yushan").join("logs").exists(),
-            "{tag}: 显式 YUSHAN_LOG_DIR 不得把日志写回 HOME"
+            "{tag}: 显式 [paths].logs 不得把日志写回 HOME"
         );
     }
 }
@@ -863,8 +865,8 @@ fn write_baseline_golden() {
 #[test]
 fn t7_compaction_and_turn_usage_appear_together() {
     // 小窗口 + 超长用户消息：第一轮工具调用后必然越过触发点。
-    let sandbox = Sandbox::new("t7");
-    sandbox.write_config(&json!({"context_window": {"test-model": 20_000}}));
+    let mut sandbox = Sandbox::new("t7");
+    sandbox.set_extra_config("[context_window]\ntest-model = 20000\n");
 
     let summary_usage = UsageSpec {
         prompt: 111,
@@ -1134,9 +1136,9 @@ fn assert_round_usage_and_attempt(records: &[Value]) {
 /// 模型错误走 `?` 退出时也必须 flush：`run_end` 与队列尾部不能丢。
 #[test]
 fn failed_run_still_writes_run_end() {
-    let sandbox = Sandbox::new("failed_run");
+    let mut sandbox = Sandbox::new("failed_run");
     // 不重试，避免连接拒绝时 5 次退避拖慢用例。
-    sandbox.write_config(&json!({"model_retry": {"max_attempts": 0}}));
+    sandbox.set_extra_config("[model_retry]\nmax_attempts = 0\n");
 
     let out = run_bin(
         &current_bin(),
@@ -1174,8 +1176,8 @@ fn failed_run_still_writes_run_end() {
 /// 预算 Abort：`enqueued` 必须与 `push` 同刻写（而非回合收尾后补），回合以 `Cancelled` 收束时补 `observed`。
 #[test]
 fn budget_abort_records_enqueued_and_observed() {
-    let sandbox = Sandbox::new("budget");
-    sandbox.write_config(&json!({"max_turn_duration_secs": 1}));
+    let mut sandbox = Sandbox::new("budget");
+    sandbox.set_extra_config("max_turn_duration_secs = 1\n");
 
     // 第一轮模型调用延迟 2.5 s，预算在 await 模型期间到点；响应是工具调用 ⇒ 工具执行后下一轮边界看到 Abort。
     let server = MockServer::start_with_delays(vec![

@@ -16,18 +16,19 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// 「空结果」用例的查询串：长随机串而非空串（空串在部分后端是 400，会把空结果采成错误）。
 const EMPTY_QUERY: &str = "yushan-zzq9-no-such-page-7f3a4c1e";
 
-/// 读 `~/.yushan/config.json` 的 `websearch` 段（与产品同源：harvest 不认环境变量）。
+/// 读 `~/.yushan/config.toml` 的 `[websearch]` 段（与产品同源：harvest 不认环境变量）。
 fn websearch_config() -> WebSearchConfig {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let dir = home.expect("未设 HOME/USERPROFILE，找不到 ~/.yushan/config.json");
-    let path = PathBuf::from(dir).join(".yushan").join("config.json");
+    let dir = home.expect("未设 HOME/USERPROFILE，找不到 ~/.yushan/config.toml");
+    let path = PathBuf::from(dir).join(".yushan").join("config.toml");
     let raw = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("读不了 {}：{e}（harvest 是人工采集工具）", path.display()));
-    let root: Value = serde_json::from_str(&raw)
-        .unwrap_or_else(|e| panic!("{} 不是合法 JSON：{e}", path.display()));
+    let doc = ys_config::ConfigDocument::parse(&raw)
+        .unwrap_or_else(|e| panic!("{} 不是合法 TOML：{e}", path.display()));
+    let root: Value = doc.to_json();
     let Some(section) = root.get("websearch") else {
         panic!(
-            "{} 里没有 `websearch` 段。harvest 是人工采集工具，先配好那一段再跑；见 tests/fixtures/README.md 第四节",
+            "{} 里没有 `[websearch]` 段。harvest 是人工采集工具，先配好那一段再跑；见 tests/fixtures/README.md 第四节",
             path.display()
         );
     };
@@ -52,7 +53,7 @@ fn require_key(field: &str) -> String {
         .map(str::to_owned)
         .unwrap_or_else(|| {
             panic!(
-                "config.json 的 websearch.{field} 未配置或为空。harvest 是人工采集工具，先配好再跑；\
+                "config.toml 的 [websearch].{field} 未配置或为空。harvest 是人工采集工具，先配好再跑；\
                  见 tests/fixtures/README.md 第四节"
             )
         })
@@ -65,7 +66,7 @@ fn backend_of(kind: Kind, key: Option<String>) -> Backend {
         .find(|b| b.kind == kind)
         .unwrap_or_else(|| {
             panic!(
-                "`resolve_backends` 里没有 {} —— config.json 的 websearch 段里该配的键（key / 实例地址）没配吗？",
+                "`resolve_backends` 里没有 {} —— config.toml 的 [websearch] 段里该配的键（key / 实例地址）没配吗？",
                 kind_slug(kind)
             )
         });

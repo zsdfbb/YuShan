@@ -85,10 +85,11 @@ impl Tool for WebSearchTool {
             ));
         };
         // ② 链为空：把「下一步配什么」直接写进结果（零配置用户的第一份反馈）。
-        if self.cfg.backends().is_empty() {
+        let backends = self.cfg.backends();
+        if backends.is_empty() {
             return Ok(error_result(
                 "Web search is unavailable: no search backend is configured. Add a \
-                 `websearch` section to ~/.yushan/config.json — set one of `deepseek_key` / \
+                 `[websearch]` section to ~/.yushan/config.toml — set one of `deepseek_key` / \
                  `tavily_key` to an API key."
                     .to_string(),
             ));
@@ -96,7 +97,7 @@ impl Tool for WebSearchTool {
 
         let outcome = run_chain(
             client,
-            self.cfg.backends(),
+            &backends,
             query,
             limit,
             CHAIN_BUDGET,

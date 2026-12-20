@@ -43,10 +43,9 @@
 
 **没有 `/model`**：`--json` 的事件信封只有 `source` / `turn` / `event`
 （`crates/ys-protocol/src/envelope.rs:39-43`），没有任何模型名字段。
-桥侧的 `cfg.model` 只是「要不要给子进程注入 `YUSHAN_MODEL`」，而 agent 的
-`resolve_model_from_meta`（`apps/ys-agent/src/main.rs:1471`）还有
-env → resume meta → state.json → `/v1/models` 首条四条来源，
-**桥侧配置与 agent 实际使用的模型不是一回事**。报不出真值就不报。
+桥侧的 `cfg.model` 经 `--model` 旗标透传，而 agent 的
+`resolve_model_from_meta` 还有 `config.toml` 的 `[providers]` → resume meta → `state.toml`
+→ `/v1/models` 首条四条来源，**桥侧配置与 agent 实际使用的模型不是一回事**。报不出真值就不报。
 
 ## 3. 子命令行为
 
@@ -112,9 +111,8 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
 3. **`/cd` 做了且不限制路径**（设计原写「不做 `/cd`」）。用户明确要求；路径白名单按
    `AGENTS.md` 归上层项目。**代价**：不开启 `--allow-list` 时没有任何门，能发消息的人
    可在任意目录驱动 agent —— 故 README 明写「不要分享这个 ClawBot」。
-4. **`--model` 不存在于 argv 层**。模型只能经 `YUSHAN_MODEL` 选
-   （`apps/ys-agent/src/help.rs:31`），故 `turn/argv.rs` 不拼 `--model`。
-   **沙箱则恒关**：argv 恒带 `--no-sandbox`（压过 `YUSHAN_SANDBOX` 与 `config.json`），
+4. **`--model` / `--config` / `--channel` 已进 argv**（`turn/argv.rs`）：桥把这三者拼在
+   `--json` 之前。**沙箱则恒关**：argv 恒带 `--no-sandbox`（压过 `config.toml` 的 `sandbox`），
    桥侧不提供开关。通道能发消息的人已在驱动本机 agent（`/cd` 也不限路径），
    要沙箱就别走微信通道。
 5. **`gen` 是 edition 2024 保留字**。字段对外仍叫 `gen`，写法 `pub r#gen: u64`。
@@ -212,9 +210,8 @@ env → resume meta → state.json → `/v1/models` 首条四条来源，
   7 种 `PixelLayout` 全部显式处理，`Bgr8`/`Bgra8` 做 R/B 通道交换（直接当 RGB 会静默错色），
   16bit 取高字节降位。`crates/` 零改动 —— 转码发生在入站，`view_image` 拿到时已是标准 JPEG。
   仍存缺口：**出站 HEIC 不转码**（`send` 原样上传），且真机未验。
-- **`send` 拿不到 agent 真实身份**：`send` 是独立进程，靠 env `YUSHAN_WEIXIN_SEND_TO`
-  （桥在 `bridge.rs` 的 `run_and_reply` 注入）确定收件人；缺 env 时退化为「`updated_at`
-  最大的用户」，同一时刻多用户并发可能发错人。
+- **`send` 的收件人**：靠 `send --send-to <wxid>` 旗标（桥在 `bridge.rs` 的 `run_and_reply`
+  透传）；缺旗标时退化为「`updated_at` 最大的用户」，同一时刻多用户并发可能发错人。
 - **允许根 = 会话 cwd 及子目录**：canonicalize 后按 `Path::starts_with` 分量比较
   （`cmd_send.rs` 的 `ensure_within_root`），拦住 `../` 逃逸、前缀陷阱与符号链接逃逸。
 - **`send` 的真实上传未验**：`getuploadurl` → AES 加密 → CDN 上传 → `sendmessage`

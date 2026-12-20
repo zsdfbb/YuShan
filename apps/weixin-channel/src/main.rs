@@ -10,8 +10,6 @@ mod qr;
 mod render;
 mod shell;
 mod state;
-#[cfg(test)]
-mod test_env;
 mod turn;
 
 use std::fmt::Write as _;
@@ -27,15 +25,20 @@ const USAGE: &str = "\
 用法: ys-weixin-channel <子命令>
 
 子命令:
-  login [--allow-list] [--allow-shell]
+  login [--allow-list] [--allow-shell] [--config <path>] [--model <name>]
                        扫码配对一个 ClawBot，凭证写入状态目录（顺带把自己加入白名单），
                        成功后直接进入长轮询，参数含义同 run
-  run [--allow-list] [--allow-shell]
+  run [--allow-list] [--allow-shell] [--config <path>] [--model <name>]
                        不扫码，用已保存的凭证长轮询微信消息并驱动 ys-agent
                        --allow-list 开启白名单校验；--allow-shell 允许 /shell 执行命令
-  status               打印当前登录与白名单状态
-  allow <wxid>         把微信用户加入白名单
-  send <路径> [--text 说明]  发送文件或图片给最近活跃的微信用户
+                       --config 透传给 ys-agent（同时派生本桥的状态目录）；
+                       --model 透传给 ys-agent --model
+  status [--config <path>]
+                       打印当前登录与白名单状态
+  allow <wxid> [--config <path>]
+                       把微信用户加入白名单
+  send <路径> [--text 说明] [--send-to <wxid>] [--config <path>]
+                       发送文件或图片；--send-to 指定白名单内的目标（缺省取最近活跃）
 ";
 
 /// 驱动回合的外部可执行文件名，必须在 PATH 里。
@@ -54,8 +57,11 @@ fn dispatch(args: &[String]) -> ExitCode {
     match cmd {
         "login" => cmd_login(&args[1..]),
         "run" => cmd_run(&args[1..]),
-        "status" => cmd_status(),
-        "allow" => cmd_allow(args.get(1).map(String::as_str)),
+        "status" => cmd_status(&args[1..]),
+        "allow" => cmd_allow(
+            args.get(1).map(String::as_str),
+            args.get(2..).unwrap_or(&[]),
+        ),
         "send" => cmd_send::run(&args[1..]),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
@@ -78,6 +84,7 @@ fn cmd_login(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    apply_paths(flags.config.as_deref());
     let Some(runtime) = runtime() else {
         return ExitCode::from(1);
     };
@@ -149,29 +156,68 @@ fn cmd_run(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    apply_paths(flags.config.as_deref());
     start_run(find_in_path(AGENT_BINARY), &config::state_dir(), flags)
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RunFlags {
     allow_list: bool,
     allow_shell: bool,
+    /// `--config <path>`：透传给 `ys-agent`（同时派生本桥的状态目录与 sessions 目录）。
+    config: Option<PathBuf>,
+    /// `--model <name>`：透传给 `ys-agent --model`。
+    model: Option<String>,
 }
 
 fn parse_flags(args: &[String]) -> Result<RunFlags, String> {
     let mut flags = RunFlags::default();
-    for arg in args {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--allow-list" => flags.allow_list = true,
             "--allow-shell" => flags.allow_shell = true,
+            "--config" => {
+                let value = iter.next().ok_or_else(|| "--config 缺少取值".to_string())?;
+                flags.config = Some(PathBuf::from(value));
+            }
+            "--model" => {
+                let value = iter.next().ok_or_else(|| "--model 缺少取值".to_string())?;
+                flags.model = Some(value.clone());
+            }
             other => return Err(format!("不认识这个参数：{other}")),
         }
     }
     Ok(flags)
 }
 
+/// 解析 `--config <path>`（status / allow 用）：`None` = 用默认 `~/.yushan/config.toml`。
+fn parse_config_flag(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut config: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--config" => {
+                let value = iter.next().ok_or_else(|| "--config 缺少取值".to_string())?;
+                config = Some(PathBuf::from(value));
+            }
+            other => return Err(format!("不认识这个参数：{other}")),
+        }
+    }
+    Ok(config)
+}
+
+/// 按 `--config` 解析落点并把状态目录写进槽（进程内只做一次）。
+fn apply_paths(cli_config: Option<&Path>) -> config::ResolvedPaths {
+    let resolved = config::resolve_paths(cli_config);
+    config::set_state_dir(resolved.state_dir.clone());
+    resolved
+}
+
 /// 缺 agent 一律在这里短路；不得走进轮询。
 fn start_run(agent_binary: Option<PathBuf>, state_dir: &Path, flags: RunFlags) -> ExitCode {
+    // 调用方已按 `--config` 调过 `apply_paths` 把槽写死；这里只读它。
+    let _ = state_dir;
     let Some(agent_binary) = agent_binary else {
         eprintln!("错误: 找不到 ys-agent（把它放进 PATH 再来）");
         return ExitCode::from(1);
@@ -213,12 +259,15 @@ fn run_bridge(
     state: StateFile,
     flags: RunFlags,
 ) -> ExitCode {
+    let resolved = config::resolve_paths(flags.config.as_deref());
     let cfg = BridgeConfig {
         agent_binary,
-        model: None,
+        model: flags.model.clone(),
         state,
         allow_list: flags.allow_list,
         allow_shell: flags.allow_shell,
+        config_path: flags.config.clone(),
+        sessions_dir: resolved.sessions_dir,
     };
     match runtime.block_on(bridge::run(cfg)) {
         Ok(()) => ExitCode::SUCCESS,
@@ -229,7 +278,15 @@ fn run_bridge(
     }
 }
 
-fn cmd_status() -> ExitCode {
+fn cmd_status(args: &[String]) -> ExitCode {
+    let config = match parse_config_flag(args) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    apply_paths(config.as_deref());
     let state = match open_state_shared().and_then(|file| file.read()) {
         Ok(state) => state,
         Err(err) => {
@@ -241,11 +298,19 @@ fn cmd_status() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_allow(wxid: Option<&str>) -> ExitCode {
+fn cmd_allow(wxid: Option<&str>, rest: &[String]) -> ExitCode {
     let Some(wxid) = wxid.map(str::trim).filter(|w| !w.is_empty()) else {
         eprintln!("用法: ys-weixin-channel allow <wxid>");
         return ExitCode::from(2);
     };
+    let config = match parse_config_flag(rest) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    apply_paths(config.as_deref());
     let result = open_state_shared().and_then(|file| {
         file.update(|state| {
             allow_user(state, wxid);
@@ -400,18 +465,19 @@ mod tests {
         seed.allowed_users = vec!["wxid_a".to_string()];
         running.write(&seed).expect("写入初始状态");
 
-        // 走真实子命令入口，而不是在测试里手调 open_shared。
-        let _env = crate::test_env::env_lock();
-        let _restore =
-            crate::test_env::EnvRestore::set("YS_WEIXIN_CHANNEL_STATE_DIR", dir.path().as_os_str());
+        // 走真实子命令入口，而不是在测试里手调 open_shared；状态目录经 `[weixin].state_dir` 指向临时目录。
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, format!("[weixin]\nstate_dir = \"{}\"\n", dir.path().display()))
+            .expect("写 config.toml");
+        let cfg_args = vec!["--config".to_string(), cfg.display().to_string()];
 
         assert_eq!(
-            cmd_allow(Some("wxid_b")),
+            cmd_allow(Some("wxid_b"), &cfg_args),
             ExitCode::SUCCESS,
             "run 跑着时 allow 必须能加人"
         );
         assert_eq!(
-            cmd_status(),
+            cmd_status(&cfg_args),
             ExitCode::SUCCESS,
             "run 跑着时 status 必须能读"
         );
@@ -475,7 +541,8 @@ mod tests {
             parse_flags(&["--allow-list".to_string()]).expect("开关合法"),
             RunFlags {
                 allow_list: true,
-                allow_shell: false
+                allow_shell: false,
+                ..RunFlags::default()
             },
             "--allow-list 应只开校验"
         );
@@ -483,7 +550,8 @@ mod tests {
             parse_flags(&["--allow-shell".to_string()]).expect("开关合法"),
             RunFlags {
                 allow_list: false,
-                allow_shell: true
+                allow_shell: true,
+                ..RunFlags::default()
             },
             "--allow-shell 应只开命令执行"
         );

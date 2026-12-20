@@ -1,4 +1,4 @@
-//! 端到端测试：agent 用全部 4 个工具（Write、Bash、Edit、Read）完成任务；`#[ignore]`，运行需 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`（`cargo test -p ys-agent e2e_tools -- --ignored --nocapture`）。
+//! 端到端测试：agent 用全部 4 个工具（Write、Bash、Edit、Read）完成任务；`#[ignore]`，运行需 `YUSHAN_BENCH_API_BASE` + `YUSHAN_BENCH_API_KEY`（基准专用前缀白名单，见 design D4）（`cargo test -p ys-agent e2e_tools -- --ignored --nocapture`）。
 
 use std::path::PathBuf;
 use ys_event::NoopEventSink;
@@ -21,12 +21,10 @@ fn workdir() -> PathBuf {
 #[tokio::test]
 #[ignore] // 需要真实 API 凭证。运行：cargo test -- --ignored
 async fn e2e_four_tools_calculator() {
-    let api_base = std::env::var("YUSHAN_API_BASE")
-        .or_else(|_| std::env::var("OPENAI_API_BASE"))
-        .expect("Set YUSHAN_API_BASE or OPENAI_API_BASE env var");
-    let api_key = std::env::var("YUSHAN_API_KEY")
-        .or_else(|_| std::env::var("OPENAI_API_KEY"))
-        .expect("Set YUSHAN_API_KEY or OPENAI_API_KEY env var");
+    let api_base = std::env::var("YUSHAN_BENCH_API_BASE")
+        .expect("Set YUSHAN_BENCH_API_BASE env var");
+    let api_key = std::env::var("YUSHAN_BENCH_API_KEY")
+        .expect("Set YUSHAN_BENCH_API_KEY env var");
 
     let wd = workdir();
 

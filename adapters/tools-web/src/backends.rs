@@ -4,7 +4,7 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Client, RequestBuilder, Url};
 use serde_json::{Value, json};
 
-use crate::{Backend, Kind, WebSearchConfig};
+use crate::{Backend, KeySpec, Kind, WebSearchConfig};
 
 // ---------- 常量：端点与上限 ----------
 
@@ -25,7 +25,7 @@ struct Row {
     kind: Kind,
     /// 服务根地址常量，`plan` 追加各自路径（见 [`request_url`]）。
     endpoint: &'static str,
-    /// 这家在 `config.json` 的 `websearch` 段里读哪个键取密钥。
+    /// 这家在 `config.toml` 的 `[websearch]` 段里读哪个键取密钥。
     key_field: &'static str,
 }
 
@@ -43,12 +43,33 @@ const TABLE: &[Row] = &[
     },
 ];
 
+/// `[websearch]` 段键表：由 [`TABLE`] 派生（顺序即链序），供 UI / app 列搜索后端字段。
+const DERIVED_KEY_SPECS: [KeySpec; TABLE.len()] = derive_key_specs();
+pub const KEY_SPECS: &[KeySpec] = &DERIVED_KEY_SPECS;
+
+/// 由 [`TABLE`] 逐行推出键表：字段名取 `key_field`，`is_url` 恒 false（两家都是 key 形态）。
+const fn derive_key_specs() -> [KeySpec; TABLE.len()] {
+    let mut out = [KeySpec {
+        field: "",
+        is_url: false,
+    }; TABLE.len()];
+    let mut i = 0;
+    while i < TABLE.len() {
+        out[i] = KeySpec {
+            field: TABLE[i].key_field,
+            is_url: false,
+        };
+        i += 1;
+    }
+    out
+}
+
 /// 把配置取值规整成「配了 / 没配」：空串与纯空白算没配，值去首尾空白。
 fn non_empty(raw: Option<&str>) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// 由 [`TABLE`] + `config.json` 的 `websearch` 段解析出一条冻结的链：未配 key 的行在这一步剔除，故零配置时链为空、`degraded_hint` 可达。
+/// 由 [`TABLE`] + `config.toml` 的 `[websearch]` 段解析出一条冻结的链：未配 key 的行在这一步剔除，故零配置时链为空、`degraded_hint` 可达。
 pub fn resolve_backends(cfg: &WebSearchConfig) -> Vec<Backend> {
     let mut chain: Vec<Backend> = Vec::with_capacity(TABLE.len());
 
@@ -110,7 +131,7 @@ fn request_url(b: &Backend) -> String {
 fn require_key(b: &Backend) -> Result<&str, String> {
     b.key.as_deref().ok_or_else(|| {
         format!(
-            "{} 需要 API key（config.json 的 websearch.{} 未配置或为空）",
+            "{} 需要 API key（config.toml 的 websearch.{} 未配置或为空）",
             kind_slug(b.kind),
             key_field_of(b.kind)
         )
@@ -339,7 +360,7 @@ mod tests {
         assert_eq!(join("tavily.local/", "/search"), "tavily.local/search");
     }
 
-    /// 手工构造的无 key `Backend` 拿到的是点名 `config.json` 键的可执行文案。
+    /// 手工构造的无 key `Backend` 拿到的是点名 `config.toml` 键的可执行文案。
     #[test]
     fn test_plan_without_key_names_the_config_field() {
         let client = Client::new();

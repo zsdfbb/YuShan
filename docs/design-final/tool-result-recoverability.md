@@ -72,7 +72,7 @@ rg --hidden --glob=!.git/ …
 **只在截断时落盘**：未截断时模型已拿到全部内容，写盘是纯浪费。
 
 **落点**：`<bg_root>/bash-full/<pid>-<seq>.log`，其中 `bg_root` 与后台命令输出
-共用（`YUSHAN_BG_DIR` 或 `<temp_dir>/yushan-bg`）。理由相同：**不落进用户仓库**。
+共用（`[paths].bg` 或默认 `<root>/bg`）。理由相同：**不落进用户仓库**。
 序号是进程内原子计数器 + `process::id()`，并行调用不撞名。
 
 **目录层次不得深于 `root/<dir>/<file>`**：启动期的 `sweep_bg_root` 只扫两层，多一层

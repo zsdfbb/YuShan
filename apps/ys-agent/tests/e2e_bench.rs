@@ -158,7 +158,7 @@ fn field(line: &str, key: &str) -> Option<u128> {
     rest[..end].parse().ok()
 }
 
-/// 解析一次运行的日志文本 → (轮数, ttft, gen, tools)；读到第一行 `turn=` 就停 —— 之后的行属于模型自起的子进程（`YUSHAN_LOG_DIR` 隔离目录不隔进程）。
+/// 解析一次运行的日志文本 → (轮数, ttft, gen, tools)；读到第一行 `turn=` 就停 —— 之后的行属于模型自起的子进程（`--config` 隔离目录不隔进程）。
 fn parse_log_text(text: &str) -> (u32, u128, u128, u128) {
     let (mut rounds, mut ttft, mut gen_ms, mut tools) = (0u32, 0u128, 0u128, 0u128);
     for line in text.lines() {
@@ -258,7 +258,7 @@ fn parse_debug_text(text: &str) -> Option<Reading> {
     saw_round.then_some(reading)
 }
 
-/// 按父进程 PID 选 debug 文件：模型自起的子进程共享 `YUSHAN_LOG_DIR`，只取目录里第一个会把两棵运行树混在一起。
+/// 按父进程 PID 选 debug 文件：模型自起的子进程共享同一日志目录，只取目录里第一个会把两棵运行树混在一起。
 fn debug_file_for_pid(log_dir: &Path, pid: u32) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     for entry in std::fs::read_dir(log_dir).ok()?.filter_map(Result::ok) {
@@ -308,18 +308,17 @@ fn run_once(
     let sessions = run_dir.join("sessions");
     std::fs::create_dir_all(&log_dir).ok()?;
     std::fs::create_dir_all(&sessions).ok()?;
+    // `--config` 把日志与会话各自隔离到本次运行目录；用户配置原样复制过来（保留凭证），只改 `[paths]`。
+    let run_cfg = write_run_config(run_dir, &log_dir, &sessions)?;
 
     let started = Instant::now();
     let mut child = Command::new(bin)
+        .arg("--config")
+        .arg(&run_cfg)
         .arg("-p")
         .arg("--debug")
         .arg(task)
         .current_dir(workspace)
-        // 日志与会话各自隔离到临时目录；凭证仍走真实 HOME（持久化 auth），这正是 `YUSHAN_LOG_DIR` 存在的理由。
-        .env("YUSHAN_LOG_DIR", &log_dir)
-        .env("YUSHAN_SESSIONS_DIR", &sessions)
-        // base 覆盖（协议面 A/B）：`YUSHAN_BENCH_BASE` 未设置 ⇒ 不动继承的 base。
-        .envs(base_override())
         .stdin(Stdio::null())
         .stdout(Stdio::from(
             std::fs::File::create(run_dir.join("stdout.txt")).ok()?,
@@ -519,7 +518,7 @@ impl Protocol {
 /// 协议面开关的环境变量名。
 const PROTOCOL_ENV: &str = "YUSHAN_BENCH_PROTOCOL";
 
-/// base 覆盖的环境变量名（覆盖子进程的 `YUSHAN_API_BASE`）。
+/// base 覆盖的环境变量名（覆盖 `config.toml` 里每个 provider 的 `api_base`）。
 const BASE_ENV: &str = "YUSHAN_BENCH_BASE";
 
 /// 解析协议面取值：未设置或非法值 ⇒ `chat`（不让一个拼错的开关把整个基准弄挂）。
@@ -536,17 +535,63 @@ fn protocol_from_env() -> Protocol {
     parse_protocol(std::env::var(PROTOCOL_ENV).ok().as_deref())
 }
 
-/// 协议面 A/B 用的 base 覆盖；未设置 ⇒ 子进程沿用继承的 `YUSHAN_API_BASE`。
-fn base_override() -> Option<(&'static str, String)> {
+/// 协议面 A/B 用的 base 覆盖；未设置 ⇒ 沿用用户 `config.toml` 里原来的 `api_base`。
+fn base_override() -> Option<String> {
     let base = std::env::var(BASE_ENV).ok()?;
     let base = base.trim().to_string();
-    (!base.is_empty()).then_some(("YUSHAN_API_BASE", base))
+    (!base.is_empty()).then_some(base)
 }
 
-/// base 覆盖是否真会生效：应用侧「env 完整凭证优先」，只有 base 没有 key 时会退回 `/login` 存下的 provider base。
+/// 用户真实配置：`$HOME/.yushan/config.toml`（基准要沿用其中的凭证）。
+fn user_config_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".yushan").join("config.toml"))
+}
+
+/// 用户配置里是否有带 `api_key` 的 provider（base 覆盖只改 `api_base`，没有 key 就无从认证）。
+fn user_config_has_provider_key() -> bool {
+    let Some(path) = user_config_path() else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(doc) = ys_config::ConfigDocument::parse(&raw) else {
+        return false;
+    };
+    doc.to_json()["providers"].as_object().is_some_and(|m| {
+        m.values()
+            .any(|v| v["api_key"].as_str().is_some_and(|k| !k.trim().is_empty()))
+    })
+}
+
+/// base 覆盖是否真会生效：用户配置里要有带 `api_key` 的 provider（覆盖只改 `api_base`）。
 fn base_override_effective() -> bool {
-    base_override().is_some()
-        && (std::env::var("YUSHAN_API_KEY").is_ok() || std::env::var("OPENAI_API_KEY").is_ok())
+    base_override().is_some() && user_config_has_provider_key()
+}
+
+/// 生成本次运行的 `config.toml`：复制用户配置（保留凭证），只改 `[paths]` 的 `logs` / `sessions`，
+/// 有 `YUSHAN_BENCH_BASE` 时再改每个 provider 的 `api_base`。
+fn write_run_config(run_dir: &Path, log_dir: &Path, sessions: &Path) -> Option<PathBuf> {
+    let mut doc = match user_config_path() {
+        Some(path) => ys_config::ConfigDocument::load(&path),
+        None => ys_config::ConfigDocument::parse("").ok()?,
+    };
+    doc.set_str("paths", "logs", &log_dir.to_string_lossy());
+    doc.set_str("paths", "sessions", &sessions.to_string_lossy());
+    if let Some(base) = base_override() {
+        let names: Vec<String> = doc.to_json()["providers"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        for name in names {
+            doc.set_nested_str("providers", &name, "api_base", &base);
+        }
+    }
+    let path = run_dir.join("config.toml");
+    doc.save(&path).ok()?;
+    Some(path)
 }
 
 // ─────────────────────────────── 质量位 ───────────────────────────────
@@ -828,9 +873,7 @@ fn bench_report() {
     println!(
         "协议面：{}   base：{}",
         protocol.label(),
-        base_override()
-            .map(|(_, base)| base)
-            .unwrap_or_else(|| "（沿用 YUSHAN_API_BASE）".to_string())
+        base_override().unwrap_or_else(|| "（沿用用户 config.toml 的 api_base）".to_string())
     );
     if base_override().is_some() && !base_override_effective() {
         println!(
@@ -1008,7 +1051,7 @@ fn print_median_row(name: &str, readings: &[Reading]) -> Summary {
     )
 }
 
-/// `parse_log_text` 必须在本运行的终局行处截断（模型自起的子进程共享 `YUSHAN_LOG_DIR`，不截断则轮数虚高）。
+/// `parse_log_text` 必须在本运行的终局行处截断（模型自起的子进程共享同一日志目录，不截断则轮数虚高）。
 #[test]
 fn parse_log_stops_at_the_first_turn_line() {
     let text = "\
@@ -1054,7 +1097,7 @@ fn parse_debug_text_collects_attempts_and_cache() {
     assert_eq!((reading.cache_hit, reading.cache_miss), (105, 15));
 }
 
-/// 同一 `YUSHAN_LOG_DIR` 里有父/子两个 debug 文件时，必须按 `run_start.pid` 选父进程。
+/// 同一日志目录里有父/子两个 debug 文件时，必须按 `run_start.pid` 选父进程。
 #[test]
 fn debug_file_for_pid_uses_run_start_owner() {
     let dir = temp_dir("debug-select");
@@ -1269,16 +1312,19 @@ fn quality_specs_cover_the_judgeable_prompts() {
     assert!(quality_spec("daily/1").is_none(), "没有机械判据 ⇒ 不挂");
 }
 
-/// base 覆盖的生效条件：env 里要有**完整**凭证（base + key）。
+/// base 覆盖的生效条件：用户配置里要有带 `api_key` 的 provider（覆盖只改 `api_base`）。
 #[test]
-fn base_override_needs_complete_env_credentials() {
+fn base_override_needs_configured_provider() {
     let _guard = env_lock();
-    let _restore = EnvRestore::capture(&[BASE_ENV, "YUSHAN_API_KEY", "OPENAI_API_KEY"]);
+    let _restore = EnvRestore::capture(&[BASE_ENV, "HOME"]);
+    // 隔离 HOME：没有 config.toml ⇒ 无 provider ⇒ 覆盖不生效。
+    let dir = std::env::temp_dir().join(format!("yushan_bench_home_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时 HOME");
     // SAFETY: 持有 env_lock，独占进程环境变量的修改。
     unsafe {
         std::env::remove_var(BASE_ENV);
-        std::env::remove_var("YUSHAN_API_KEY");
-        std::env::remove_var("OPENAI_API_KEY");
+        std::env::set_var("HOME", &dir);
     }
     assert!(base_override().is_none(), "没设 base ⇒ 无覆盖");
     assert!(!base_override_effective(), "没设 base ⇒ 不生效");
@@ -1287,11 +1333,18 @@ fn base_override_needs_complete_env_credentials() {
     assert!(base_override().is_some(), "设了 base ⇒ 有覆盖");
     assert!(
         !base_override_effective(),
-        "只有 base 没有 key ⇒ 不生效（应用会用 /login 的 provider base）"
+        "用户配置里没有带 api_key 的 provider ⇒ 不生效"
     );
-    // SAFETY: 同上。
-    unsafe { std::env::set_var("YUSHAN_API_KEY", "sk-test") };
-    assert!(base_override_effective(), "base + key ⇒ 生效");
+    // 写一份带 provider 的 config.toml ⇒ 生效。
+    let cfg_dir = dir.join(".yushan");
+    std::fs::create_dir_all(&cfg_dir).expect("建 .yushan");
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "[providers.mock]\napi_base = \"http://127.0.0.1:1/v1\"\napi_key = \"sk-test\"\n",
+    )
+    .expect("写 config.toml");
+    assert!(base_override_effective(), "带 api_key 的 provider ⇒ 生效");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ─────────────────────────────── 汇总落盘单测 ───────────────────────────────

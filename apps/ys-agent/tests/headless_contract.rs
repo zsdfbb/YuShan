@@ -57,24 +57,29 @@ impl Roots {
     }
 }
 
-/// 给子进程套隔离（**全部 per-child**），并指向 mock 的 api_base。
-fn isolate(cmd: &mut Command, roots: &Roots, api_base: &str) {
+/// 写隔离 HOME 的 `~/.yushan/config.toml`：`[providers.custom]` 指 mock + `[paths]` 落点 + `[logging].debug`。
+fn write_config(roots: &Roots, api_base: &str, debug: bool) {
+    let dir = roots.home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml = format!(
+        "[providers.custom]\napi_base = \"{api_base}\"\napi_key = \"test-key\"\nmodel = \"test-model\"\n\n\
+         [paths]\nlogs = \"{}\"\nsessions = \"{}\"\n\n\
+         [logging]\ndebug = {debug}\n",
+        roots.logs_dir.display(),
+        roots.sessions_dir.display(),
+    );
+    std::fs::write(dir.join("config.toml"), toml).unwrap();
+}
+
+/// 只套环境隔离（不写 `config.toml`）；`HOME` 下的配置由调用方决定。
+fn isolate_env(cmd: &mut Command, roots: &Roots) {
     cmd.current_dir(&roots.workspace)
         .env("HOME", &roots.home)
         .env("PATH", &roots.path_dir)
         .env_remove("USERPROFILE")
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_DEBUG", "0")
-        .env("YUSHAN_SESSIONS_DIR", &roots.sessions_dir)
-        .env("YUSHAN_API_BASE", api_base)
-        .env("YUSHAN_API_KEY", "test-key")
-        .env("YUSHAN_MODEL", "test-model")
-        // `Config::from_env` 的生态通用回退名（避免开发机 shell 里的凭证短路）。
+        // 生态通用凭证名（避免开发机 shell 里的凭证短路）。
         .env_remove("OPENAI_API_BASE")
         .env_remove("OPENAI_API_KEY")
-        .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        // 落盘目录仍读 env（搜索后端只认 config.json）。
-        .env_remove("YUSHAN_FETCHED_DIR")
         // 回环 mock：绕过可能存在的代理。
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
@@ -84,6 +89,11 @@ fn isolate(cmd: &mut Command, roots: &Roots, api_base: &str) {
         .env_remove("http_proxy")
         .env_remove("https_proxy")
         .env_remove("all_proxy");
+    assert!(
+        !cmd.get_envs()
+            .any(|(k, v)| v.is_some() && k.to_str().is_some_and(|k| k.starts_with("YUSHAN_"))),
+        "前提自查：注入的命令不得带任何 `YUSHAN_*` 值（配置只认 config.toml 与旗标）"
+    );
 }
 
 /// 已套好隔离、管道已接好的子进程。
@@ -95,16 +105,14 @@ struct Spawned {
 
 impl Spawned {
     fn new(argv: &[&str], roots: &Roots, api_base: &str) -> Self {
-        Self::new_with_env(argv, roots, api_base, &[])
+        Self::new_with_debug(argv, roots, api_base, false)
     }
 
-    /// [`Self::new`] 的额外 env 版本（`isolate` 之后再覆盖，用于 --debug 这类开关）。
-    fn new_with_env(argv: &[&str], roots: &Roots, api_base: &str, extra: &[(&str, &str)]) -> Self {
+    /// [`Self::new`] 的 debug 开关版本（写 `[logging].debug`）。
+    fn new_with_debug(argv: &[&str], roots: &Roots, api_base: &str, debug: bool) -> Self {
+        write_config(roots, api_base, debug);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
-        isolate(&mut cmd, roots, api_base);
-        for (key, value) in extra {
-            cmd.env(key, value);
-        }
+        isolate_env(&mut cmd, roots);
         cmd.args(argv)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -566,14 +574,13 @@ fn sigterm_aborts_turn_and_exits_75() {
 /// 5. 无配置早退 ⇒ 不输出会话行：首行必须写在 `ensure_configured` 之后，否则会报出一个连自己都没落盘的 id。
 #[test]
 fn no_config_early_exit_prints_no_session_record() {
-    let server = MockServer::start(Script::FastText);
+    let _server = MockServer::start(Script::FastText);
     let roots = Roots::new("no_config");
-    // `YUSHAN_API_KEY` 被清掉 ⇒ 无任何可用凭证 ⇒ `ensure_configured` 早退。
+    // 隔离 HOME 下没有 `config.toml` ⇒ 无任何可用凭证 ⇒ `ensure_configured` 早退。
     let argv = ["--json", "hi"];
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
-    isolate(&mut cmd, &roots, &server.api_base());
-    cmd.env_remove("YUSHAN_API_KEY")
-        .args(argv)
+    isolate_env(&mut cmd, &roots);
+    cmd.args(argv)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -604,14 +611,7 @@ fn sigterm_still_writes_debug_run_end() {
     let server = MockServer::start(Script::SlowToolCall);
     let roots = Roots::new("sigterm_debug");
     let argv = ["--json", "hi"];
-    let logs = roots.logs_dir.to_str().unwrap().to_string();
-
-    let spawned = Spawned::new_with_env(
-        &argv,
-        &roots,
-        &server.api_base(),
-        &[("YUSHAN_DEBUG", "1"), ("YUSHAN_LOG_DIR", &logs)],
-    );
+    let spawned = Spawned::new_with_debug(&argv, &roots, &server.api_base(), true);
     server.wait_for_first_request();
 
     let pid = spawned.child.id().to_string();

@@ -15,27 +15,14 @@ use crate::provider::ProviderRegistry;
 /// 默认推理强度。`high` 是该模型可接受的最低默认档，`low` 只留给显式实验。
 pub(crate) const DEFAULT_REASONING_EFFORT: &str = "high";
 
-/// 提交后追问开关的环境变量名（优先于 `config.json` 的 `follow_up_on_commit`）。
-pub(crate) const FOLLOW_UP_ON_COMMIT_ENV: &str = "YUSHAN_FOLLOW_UP_ON_COMMIT";
-
-/// 跨会话长期记忆开关的环境变量名（优先于 `config.json` 的 `memory`）。
-pub(crate) const MEMORY_ENV: &str = "YUSHAN_MEMORY";
-
-/// 会话所属信道（由外部通道声明，如 weixin 桥）；终端不设 ⇒ `None`。
-pub(crate) const CHANNEL_ENV: &str = "YUSHAN_CHANNEL";
-
 /// 读信道声明：空串/未设 ⇒ `None`；其余归一为小写。
-pub(crate) fn channel_from_env() -> Option<String> {
-    let raw = std::env::var(CHANNEL_ENV).ok()?;
-    let channel = raw.trim().to_ascii_lowercase();
+pub(crate) fn normalize_channel(raw: Option<&str>) -> Option<String> {
+    let channel = raw?.trim().to_ascii_lowercase();
     (!channel.is_empty()).then_some(channel)
 }
 
 /// 有效上下文窗口的默认上限（token）。`context_cap_tokens = 0` 表示不封顶。
 pub const DEFAULT_CONTEXT_CAP_TOKENS: usize = 500_000;
-
-/// 主轮思考开关的 **A/B 开关**：只有 `off` 生效，未设或其余值 ⇒ `None`（不干预）。
-pub(crate) const MAIN_THINKING_ENV: &str = "YUSHAN_MAIN_THINKING";
 
 /// Model factory：config 不完整（缺 api_base/api_key）时返回 `None`。
 type ModelFactory = Box<dyn Fn(&Config) -> Option<Box<dyn Model>> + Send + Sync>;
@@ -44,7 +31,7 @@ type ModelFactory = Box<dyn Fn(&Config) -> Option<Box<dyn Model>> + Send + Sync>
 type ModelFactoryFor =
     Box<dyn Fn(&Config, &str, Option<&str>) -> Option<Box<dyn Model>> + Send + Sync>;
 
-/// `~/.yushan/config.json` 的**原始**反序列化形态：值先落 `Value`，再由 [`parse_user_config`] 逐项校验 ⇒ 一条非法只丢自己。
+/// `~/.yushan/config.toml` 的**原始**反序列化形态：值先落 `Value`，再由 [`parse_user_config`] 逐项校验 ⇒ 一条非法只丢自己。
 #[derive(Debug, Default, Deserialize)]
 struct RawUserConfig {
     /// model → context window（token）覆盖。**键是 model，不是 provider**。
@@ -86,9 +73,38 @@ struct RawUserConfig {
     /// `websearch` 段：搜索后端的唯一配置源（两家 key）。
     #[serde(default)]
     websearch: RawWebSearch,
+    /// 思考档位默认值（`config.toml` 顶层 `reasoning_effort`）。
+    #[serde(default)]
+    reasoning_effort: Option<serde_json::Value>,
+    /// `[runtime]`：信道容量 / worker 线程数 / read 字节预算。
+    #[serde(default)]
+    runtime: RawRuntime,
+    /// `[logging]`：结构化日志开关与参数档位。
+    #[serde(default)]
+    logging: RawLogging,
 }
 
-/// `config.json` 的 `websearch` 段。全可选，未给 = 那家不进链。
+/// `config.toml` 的 `[runtime]` 段。
+#[derive(Debug, Default, Deserialize)]
+struct RawRuntime {
+    #[serde(default)]
+    channel_capacity: Option<serde_json::Value>,
+    #[serde(default)]
+    worker_threads: Option<serde_json::Value>,
+    #[serde(default)]
+    result_budget_bytes: Option<serde_json::Value>,
+}
+
+/// `config.toml` 的 `[logging]` 段。
+#[derive(Debug, Default, Deserialize)]
+struct RawLogging {
+    #[serde(default)]
+    debug: Option<serde_json::Value>,
+    #[serde(default)]
+    debug_args: Option<serde_json::Value>,
+}
+
+/// `config.toml` 的 `websearch` 段。全可选，未给 = 那家不进链。
 #[derive(Debug, Default, Deserialize)]
 struct RawWebSearch {
     #[serde(default)]
@@ -97,7 +113,7 @@ struct RawWebSearch {
     tavily_key: Option<serde_json::Value>,
 }
 
-/// `config.json` 的 `compaction` 段。字段全可选，未给的用 `CompactPolicy::default()`。
+/// `config.toml` 的 `compaction` 段。字段全可选，未给的用 `CompactPolicy::default()`。
 #[derive(Debug, Default, Deserialize)]
 struct RawCompaction {
     #[serde(default)]
@@ -106,7 +122,7 @@ struct RawCompaction {
     keep_ratio: Option<serde_json::Value>,
 }
 
-/// `config.json` 的 `model_retry` 段。字段全可选，未给的用 [`ModelRetryConfig::default`]。
+/// `config.toml` 的 `model_retry` 段。字段全可选，未给的用 [`ModelRetryConfig::default`]。
 #[derive(Debug, Default, Deserialize)]
 struct RawModelRetry {
     #[serde(default)]
@@ -117,7 +133,7 @@ struct RawModelRetry {
     max_delay_ms: Option<serde_json::Value>,
 }
 
-/// `config.json` 的 `model_timeout` 段。字段全可选，未给的用 [`ModelTimeoutConfig::default`]。
+/// `config.toml` 的 `model_timeout` 段。字段全可选，未给的用 [`ModelTimeoutConfig::default`]。
 #[derive(Debug, Default, Deserialize)]
 struct RawModelTimeout {
     #[serde(default)]
@@ -196,14 +212,27 @@ struct UserConfig {
     model_retry: ModelRetryConfig,
     /// 超时旋钮（逐字段独立，缺省已由 [`ModelTimeoutConfig::default`] 填好）。
     model_timeout: ModelTimeoutConfig,
+    /// `config.toml` 的 `reasoning_effort` 顶层键（原 env）；未给 ⇒ `high`。
+    reasoning_effort: Option<String>,
+
     /// 搜索后端配置（`websearch` 段）。
     websearch: WebSearchConfig,
+    /// 事件信道容量（`[runtime].channel_capacity`）；未给 ⇒ 默认。
+    channel_capacity: Option<usize>,
+    /// runtime worker 线程数（`[runtime].worker_threads`）；未给 ⇒ 默认。
+    worker_threads: Option<usize>,
+    /// `read` 结果字节预算（`[runtime].result_budget_bytes`）；未给 ⇒ 默认。
+    result_budget_bytes: Option<usize>,
+    /// `[logging].debug`；未给 ⇒ 默认开启。
+    logging_debug: Option<bool>,
+    /// `[logging].debug_args`（`none` / `head` / `full`）；未给 ⇒ `head`。
+    logging_debug_args: Option<String>,
 }
 
 /// context window 的**来源**（四级）；值与来源**成对**产出，拆开两次判定会漂移。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextWindowSource {
-    /// ① 用户级 `config.json` 的 `context_window` 覆盖（最具体，用户说了算）。
+    /// ① 用户级 `config.toml` 的 `context_window` 覆盖（最具体，用户说了算）。
     UserOverride,
     /// ② **provider 目录**（`/v1/models`）里厂商自己报的窗口。
     ProviderCatalog,
@@ -240,7 +269,7 @@ pub struct Config {
     pub model: String,
     pub cwd: PathBuf,
     pub provider: Option<String>,
-    /// 会话级思考档位覆盖（`/effort`）；`None` ⇒ [`Config::reasoning_effort`] 的配置默认。随会话 meta 持久化，但**不**进 `config.json`。
+    /// 会话级思考档位覆盖（`/effort`）；`None` ⇒ [`Config::reasoning_effort`] 的配置默认。随会话 meta 持久化，但**不**进 `config.toml`。
     pub effort: Option<EffortLevel>,
     /// 用户显式选的模型（`/model` / `/login` 写、`/logout` 清、`/resume` 恢复）；**恒压过** [`Config::role_model`] 与 [`Config::model`]。
     pub user_model: Option<String>,
@@ -253,47 +282,30 @@ pub struct Config {
     /// 会话 meta 里应记录的角色（`--agent` 只改 `current_agent` 不改它 ⇒ 不写回 meta，D14）。
     pub meta_agent: Option<String>,
     pub registry: ProviderRegistry,
-    /// 启动期扫描到的 skill（**已去重、已按 `command` 升序**）；⚠️ **绝不写进 `state.json`**（那是 `StateStore::save()` 会覆盖的文件）。
+    /// 启动期扫描到的 skill（**已去重、已按 `command` 升序**）；⚠️ **绝不写进 `state.toml`**（那是 `StateStore::save()` 会覆盖的文件）。
     pub skills: Vec<crate::skills::SkillEntry>,
     /// 因整表字节预算被收起的 skill 条数（`Catalogue.omitted`，R3 的可见性出口）。
     pub skills_omitted: usize,
-    /// 可选推理强度（`YUSHAN_REASONING_EFFORT`）。`None` = 不发送 provider 字段。
+    /// 可选推理强度（`config.toml` 顶层 `reasoning_effort`）。`None` = 不发送 provider 字段。
     reasoning_effort: Option<String>,
-    /// 从 `~/.yushan/config.json` 读到的覆盖项（用户写、app 只读），由 [`Config::load_user_config`] 写入。
+    /// 从 `~/.yushan/config.toml` 读到的覆盖项（用户写、app 只读），由 [`Config::load_user_config`] 写入。
     user_config: UserConfig,
-    /// 诊断日志文件路径，**装配期解析一次**即冻结 —— `YUSHAN_LOG_DIR` 是进程级可变状态，写入点再读 env 会落进别的回合的目录。`None` ⇒ 静默不落盘。
+    /// 诊断日志文件路径，**装配期解析一次**即冻结 —— 日志槽是进程级可变状态，写入点再读槽会落进别的回合的目录。`None` ⇒ 静默不落盘。
     log_path: Option<PathBuf>,
-    /// `config.json` 的**写入路径**覆盖（测试用）：未设时用 [`Config::default_user_config_path`]。
+    /// `config.toml` 的**写入路径**覆盖（测试用）：未设时用 [`Config::default_user_config_path`]。
     user_config_path: Option<PathBuf>,
     model_factory: Option<ModelFactory>,
     model_factory_for: Option<ModelFactoryFor>,
 }
 
 impl Config {
-    /// 从环境变量加载；除 `cwd` 外全可选，无凭证也能启动（`/login` 后配）。
-    pub fn from_env() -> Result<Self, String> {
-        let api_base = std::env::var("YUSHAN_API_BASE")
-            .or_else(|_| std::env::var("OPENAI_API_BASE"))
-            .ok();
-        let api_key = std::env::var("YUSHAN_API_KEY")
-            .or_else(|_| std::env::var("OPENAI_API_KEY"))
-            .ok();
-        // **不写死模型名**：没给就留空，由 `main` 从该端点的 `/v1/models` 目录取。
-        let model = std::env::var("YUSHAN_MODEL").unwrap_or_default();
-        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        // 日志落点先定：下面的 `reasoning_effort` 校验可能要落一行诊断（理由见 `log_path` 字段）。
-        let log_path = crate::logging::default_log_path();
-        let reasoning_effort = parse_reasoning_effort(
-            std::env::var("YUSHAN_REASONING_EFFORT").ok().as_deref(),
-            log_path.as_deref(),
-        )
-        .or_else(|| Some(DEFAULT_REASONING_EFFORT.to_string()));
-
-        Ok(Self {
-            api_base,
-            api_key,
-            model,
-            cwd,
+    /// 不读盘、不读 env 的默认构造（无配置文件 / 测试用）。
+    pub fn blank() -> Self {
+        Self {
+            api_base: None,
+            api_key: None,
+            model: String::new(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             provider: None,
             effort: None,
             user_model: None,
@@ -304,13 +316,24 @@ impl Config {
             registry: ProviderRegistry::new(),
             skills: Vec::new(),
             skills_omitted: 0,
-            reasoning_effort,
+            reasoning_effort: Some(DEFAULT_REASONING_EFFORT.to_string()),
             user_config: UserConfig::default(),
-            log_path,
+            log_path: None,
             user_config_path: None,
             model_factory: None,
             model_factory_for: None,
-        })
+        }
+    }
+
+    /// 从 `--config` 派生的路径加载：配置文件、日志目录、状态目录全部来自 `paths`，不读任何环境变量。
+    pub fn from_paths(paths: &ys_config::ConfigPaths) -> Result<Self, String> {
+        let mut config = Self::blank();
+        config.log_path = Some(paths.logs.join("yushan.log"));
+        config.user_config_path = Some(paths.config.clone());
+        config.load_user_config(&paths.config);
+        config.registry.set_config_path(paths.config.clone());
+        config.registry.load_auth();
+        Ok(config)
     }
 
     /// 请求实际使用的模型名：用户显式选择 > 当前角色 > 配置默认。
@@ -326,7 +349,7 @@ impl Config {
         self.log_path.as_deref()
     }
 
-    /// 只改 `config.json` 的写入落点 —— 仅测试需要（生产固定用 `~/.yushan/config.json`）。
+    /// 只改 `config.toml` 的写入落点 —— 仅测试需要（生产固定用 `~/.yushan/config.toml`）。
     #[cfg(test)]
     pub(crate) fn set_user_config_path(&mut self, path: PathBuf) {
         self.user_config_path = Some(path);
@@ -342,7 +365,7 @@ impl Config {
         self.api_base.is_some() && self.api_key.is_some()
     }
 
-    /// 解析当前 model 的 context window（四级：config.json → 目录 → 内置表 → 默认）；**每回合都要重算**，`/login`、`/model` 会在运行中换 model。
+    /// 解析当前 model 的 context window（四级：`config.toml` 的 `[context_window]` → 目录 → 内置表 → 默认）；**每回合都要重算**，`/login`、`/model` 会在运行中换 model。
     pub fn context_window(&self) -> usize {
         self.context_window_for(&self.effective_model())
     }
@@ -424,7 +447,7 @@ impl Config {
             .unwrap_or(DEFAULT_STREAM_INTERRUPT_RETRIES)
     }
 
-    /// 压缩策略：`config.json` 的比例覆盖叠在 [`ys_component::CompactPolicy::default`] 上，**逐字段独立**。
+    /// 压缩策略：`config.toml` 的比例覆盖叠在 [`ys_component::CompactPolicy::default`] 上，**逐字段独立**。
     pub fn compact_policy(&self) -> ys_component::CompactPolicy {
         let mut policy = ys_component::CompactPolicy::default();
         if let Some(ratio) = self.user_config.trigger_ratio {
@@ -446,56 +469,28 @@ impl Config {
         std::time::Duration::from_secs(self.user_config.max_turn_duration_secs.unwrap_or(172_800))
     }
 
-    /// 提交后追问开关，**默认关**；`YUSHAN_FOLLOW_UP_ON_COMMIT` 优先于 `config.json`，非法取值记日志后回落。
+    /// 提交后追问开关，**默认关**（只认 `config.toml` 的 `follow_up_on_commit`，不读 env）。
     pub fn follow_up_on_commit(&self) -> bool {
-        if let Ok(raw) = std::env::var(FOLLOW_UP_ON_COMMIT_ENV) {
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => return true,
-                "0" | "false" | "no" | "off" => return false,
-                other => {
-                    crate::log_line(
-                        self.log_path.as_deref(),
-                        &format!(
-                            "ignoring {FOLLOW_UP_ON_COMMIT_ENV}={other}: \
-                         expected 1/true/yes/on or 0/false/no/off"
-                        ),
-                    );
-                }
-            }
-        }
         self.user_config.follow_up_on_commit.unwrap_or(false)
     }
 
-    /// 跨会话长期记忆开关，**默认关**（opt-in）；`YUSHAN_MEMORY` 优先于 `config.json` —— 写歪的记忆跨会话静默放大，不由默认值替用户承担。
+    /// 跨会话长期记忆开关，**默认关**（opt-in；只认 `config.toml` 的 `memory`）。
     pub fn memory_enabled(&self) -> bool {
-        if let Ok(raw) = std::env::var(MEMORY_ENV) {
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => return true,
-                "0" | "false" | "no" | "off" => return false,
-                other => {
-                    crate::log_line(
-                        self.log_path.as_deref(),
-                        &format!(
-                            "ignoring {MEMORY_ENV}={other}: \
-                         expected 1/true/yes/on or 0/false/no/off"
-                        ),
-                    );
-                }
-            }
-        }
         self.user_config.memory.unwrap_or(false)
     }
 
-    /// 沙箱档位覆盖（`config.json` 的 `sandbox`）；未给 ⇒ `None`，由 [`ys_tools_basic::Exec::detect`] 回落默认 `rw`。
+    /// 沙箱档位覆盖（`config.toml` 的 `sandbox`）；未给 ⇒ `None`，由 [`ys_tools_basic::Exec::detect`] 回落默认 `rw`。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn sandbox_policy(&self) -> Option<&str> {
         self.user_config.sandbox.as_deref()
     }
 
-    /// 直读 `~/.yushan/config.json` 的 `sandbox` 键（装配工厂没有 `Config`、且只需这一个值）；读不到 / 畸形 ⇒ `None`。
+    /// 直读 `~/.yushan/config.toml` 的 `sandbox` 键（装配工厂没有 `Config`、且只需这一个值）；读不到 / 畸形 ⇒ `None`。
     pub(crate) fn configured_sandbox() -> Option<String> {
-        let data = std::fs::read_to_string(Self::default_user_config_path()?).ok()?;
-        parse_user_config(&data, None).ok()?.sandbox
+        let raw = std::fs::read_to_string(Self::default_user_config_path()?).ok()?;
+        let doc = ys_config::ConfigDocument::parse(&raw).ok()?;
+        let user = parse_user_config_value(doc.to_json(), None);
+        user.sandbox
     }
 
     /// 配置层推理强度（`/effort` 覆盖之前的值），缺省 `high`；实际发送见 [`Config::effective_reasoning_effort`]。
@@ -524,46 +519,108 @@ impl Config {
         self.effective_effort_level() == Some(EffortLevel::Off)
     }
 
-    /// 模型调用重试策略（`config.json` 的 `model_retry`，ADR-0028 决策 4）。
+    /// 模型调用重试策略（`config.toml` 的 `model_retry`，ADR-0028 决策 4）。
     pub fn model_retry(&self) -> ModelRetryConfig {
         self.user_config.model_retry
     }
 
-    /// 模型调用超时（`config.json` 的 `model_timeout`，ADR-0028 决策 5）。
+    /// 模型调用超时（`config.toml` 的 `model_timeout`，ADR-0028 决策 5）。
     pub fn model_timeout(&self) -> ModelTimeoutConfig {
         self.user_config.model_timeout
     }
 
-    /// 搜索后端配置（`config.json` 的 `websearch` 段）；**环境变量不再参与**。
+    /// 搜索后端配置（`config.toml` 的 `websearch` 段）；**环境变量不再参与**。
     pub fn websearch(&self) -> &WebSearchConfig {
         &self.user_config.websearch
     }
 
-    /// 读 `~/.yushan/config.json`（**用户写、app 只读**）；**绝不阻断启动、绝不 panic**：不存在就全默认且不落日志，整份畸形就整份忽略，单条非法只丢该条。
+    /// `[runtime].channel_capacity`；未给 ⇒ `None`（由调用方回落默认）。
+    pub fn channel_capacity(&self) -> Option<usize> {
+        self.user_config.channel_capacity
+    }
+
+    /// `[runtime].worker_threads`；未给 ⇒ `None`。
+    pub fn worker_threads(&self) -> Option<usize> {
+        self.user_config.worker_threads
+    }
+
+    /// `[runtime].result_budget_bytes`；未给 ⇒ `None`。
+    pub fn result_budget_bytes(&self) -> Option<usize> {
+        self.user_config.result_budget_bytes
+    }
+
+    /// `[logging].debug`；未给 ⇒ `None`（默认开启）。
+    pub fn logging_debug(&self) -> Option<bool> {
+        self.user_config.logging_debug
+    }
+
+    /// `[logging].debug_args`；未给 ⇒ `None`（默认 `head`）。
+    pub fn logging_debug_args(&self) -> Option<&str> {
+        self.user_config.logging_debug_args.as_deref()
+    }
+
+    /// 写一个搜索后端键到 `config.toml` 的 `[websearch]`（`value = ""` = 删除该键）；**写盘失败不改内存**，返回 `Err` 让调用方报 Warning。
+    pub fn set_websearch_key(&mut self, field: &str, value: &str) -> Result<(), String> {
+        let Some(path) = self
+            .user_config_path
+            .clone()
+            .or_else(Self::default_user_config_path)
+        else {
+            return Err("no config.toml path".to_string());
+        };
+        let mut doc = ys_config::ConfigDocument::load(&path);
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            doc.remove("websearch", field);
+        } else {
+            doc.set_str("websearch", field, trimmed);
+        }
+        doc.save(&path)?;
+        // 内存跟随盘上结果（`value = ""` 删除；否则写入 trim 后的值）。
+        let slot = match field {
+            "deepseek_key" => Some(&mut self.user_config.websearch.deepseek_key),
+            "tavily_key" => Some(&mut self.user_config.websearch.tavily_key),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            *slot = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        Ok(())
+    }
+
+    /// 读 `~/.yushan/config.toml`（**用户写、app 只读**）；**绝不阻断启动、绝不 panic**：不存在就全默认且不落日志，整份畸形就整份忽略，单条非法只丢该条。
+    /// 读 `config.toml`（TOML）；不存在 ⇒ 不动（全默认）；畸形 ⇒ 全默认 + 一行日志；单条非法只丢该条。
     pub fn load_user_config(&mut self, path: &std::path::Path) {
-        let data = match std::fs::read_to_string(path) {
-            Ok(data) => data,
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
             Err(_) => return,
         };
-        match parse_user_config(&data, self.log_path.as_deref()) {
-            Ok(user) => self.user_config = user,
+        match ys_config::ConfigDocument::parse(&raw) {
+            Ok(doc) => {
+                self.user_config = parse_user_config_value(doc.to_json(), self.log_path.as_deref());
+                self.reasoning_effort = self
+                    .user_config
+                    .reasoning_effort
+                    .clone()
+                    .or_else(|| Some(DEFAULT_REASONING_EFFORT.to_string()));
+            }
             // 库内部诊断 → 日志文件：启动期 TUI 可能已起屏，stderr 会冲掉整屏。
             Err(e) => crate::log_line(
                 self.log_path.as_deref(),
-                &format!("failed to parse config.json: {e}"),
+                &format!("failed to parse config.toml: {e}"),
             ),
         }
     }
 
-    /// 默认用户配置路径：`~/.yushan/config.json`（无 HOME 时为 `None`）。
+    /// 默认用户配置路径：`~/.yushan/config.toml`（无 HOME 时为 `None`）。
     pub fn default_user_config_path() -> Option<PathBuf> {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-        Some(PathBuf::from(home).join(".yushan").join("config.json"))
+        Some(PathBuf::from(home).join(".yushan").join("config.toml"))
     }
 
     /// 运行中写单个模型的窗口覆盖并落盘；`None` 删掉覆盖。返回 `true` 表示曾有一份覆盖被删。
     ///
-    /// `config.json` 的铁律是「用户写、app 只读」，这里是**唯一写路径**，故只动 `context_window` 一个键，
+    /// `config.toml` 的铁律是「用户写、app 只读」，这里是**唯一写路径**，故只动 `context_window` 一个键，
     /// 其余键由既存的原始 JSON 保原样（用 `serde_json::Value` 读-改-写，不反序列化整份 `UserConfig`，
     /// 否则未知键与非法条目都会被丢掉）。
     pub fn set_context_window_override(&mut self, model: &str, tokens: Option<usize>) -> bool {
@@ -582,44 +639,13 @@ impl Config {
         else {
             return existed;
         };
-        // 先把盘上的原文件读成 `Value`：读不到就当空对象（首次写）。
-        let mut root: serde_json::Value = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        if !root.is_object() {
-            root = serde_json::json!({});
-        }
-        let map = root
-            .as_object_mut()
-            .map(|top| {
-                top.entry("context_window".to_string())
-                    .or_insert_with(|| serde_json::json!({}))
-            })
-            .and_then(serde_json::Value::as_object_mut);
-        let Some(map) = map else {
-            return existed;
-        };
+        // 单键编辑（`toml_edit`）：保留注释、键序与未知键。
+        let mut doc = ys_config::ConfigDocument::load(&path);
         match tokens {
-            Some(tokens) => {
-                map.insert(model.to_string(), serde_json::json!(tokens));
-            }
-            None => {
-                map.remove(model);
-            }
+            Some(tokens) => doc.set_int("context_window", model, tokens as i64),
+            None => doc.remove("context_window", model),
         }
-        if map.is_empty()
-            && let Some(top) = root.as_object_mut()
-        {
-            top.remove("context_window");
-        }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Err(e) = std::fs::write(
-            &path,
-            serde_json::to_string_pretty(&root).unwrap_or_default(),
-        ) {
+        if let Err(e) = doc.save(&path) {
             crate::log_line(
                 self.log_path.as_deref(),
                 &format!("failed to persist context_window override: {e}"),
@@ -723,7 +749,7 @@ impl Config {
     }
 }
 
-/// 白名单校验 `YUSHAN_REASONING_EFFORT`；`off` 必须在内 —— 它不经 `reasoning_effort` 下发，而是落到 `thinking` 开关。
+/// 白名单校验 `reasoning_effort`；`off` 必须在内 —— 它不经 `reasoning_effort` 下发，而是落到 `thinking` 开关。
 fn parse_reasoning_effort(value: Option<&str>, log_path: Option<&Path>) -> Option<String> {
     let value = value?.trim().to_ascii_lowercase();
     if value.is_empty() {
@@ -738,17 +764,19 @@ fn parse_reasoning_effort(value: Option<&str>, log_path: Option<&Path>) -> Optio
         crate::log_line(
             log_path,
             &format!(
-                "ignoring YUSHAN_REASONING_EFFORT: expected off|minimal|low|medium|high|xhigh|max, got {value}"
+                "ignoring reasoning_effort: expected off|minimal|low|medium|high|xhigh|max, got {value}"
             ),
         );
         None
     }
 }
 
-/// 解析 + 校验 `config.json`：`Err` 仅表示**整份**畸形，单条非法就地丢弃 + 落日志、绝不进 `Err`。
-fn parse_user_config(data: &str, log_path: Option<&Path>) -> Result<UserConfig, serde_json::Error> {
-    let raw: RawUserConfig = serde_json::from_str(data)?;
+/// 解析 + 校验配置值：单条非法就地丢弃 + 落日志，绝不整份报错。
+fn parse_user_config_value(raw_value: serde_json::Value, log_path: Option<&Path>) -> UserConfig {
     let mut user = UserConfig::default();
+    let Ok(raw) = serde_json::from_value::<RawUserConfig>(raw_value) else {
+        return user;
+    };
 
     parse_context_windows(&raw.context_window, log_path, &mut user);
 
@@ -771,8 +799,35 @@ fn parse_user_config(data: &str, log_path: Option<&Path>) -> Result<UserConfig, 
     user.model_retry = parse_model_retry(raw.model_retry, log_path);
     user.model_timeout = parse_model_timeout(raw.model_timeout, log_path);
     user.websearch = parse_websearch(raw.websearch, log_path);
+    user.reasoning_effort = parse_reasoning_effort(
+        raw.reasoning_effort.as_ref().and_then(|v| v.as_str()),
+        log_path,
+    );
+    user.channel_capacity = sanitize_uint(
+        "runtime.channel_capacity",
+        raw.runtime.channel_capacity,
+        1usize,
+        log_path,
+    );
+    user.worker_threads = sanitize_uint(
+        "runtime.worker_threads",
+        raw.runtime.worker_threads,
+        1usize,
+        log_path,
+    );
+    user.result_budget_bytes = sanitize_uint(
+        "runtime.result_budget_bytes",
+        raw.runtime.result_budget_bytes,
+        1usize,
+        log_path,
+    );
+    user.logging_debug = sanitize_bool("logging.debug", raw.logging.debug, log_path);
+    user.logging_debug_args = raw
+        .logging
+        .debug_args
+        .and_then(|v| v.as_str().map(str::to_string));
 
-    Ok(user)
+    user
 }
 
 /// `context_window` 表：每项只认正整数，非法值单条丢弃并落日志。
@@ -790,7 +845,7 @@ fn parse_context_windows(
             _ => crate::log_line(
                 log_path,
                 &format!(
-                    "ignoring config.json context_window[\"{model}\"]: \
+                    "ignoring config.toml context_window[\"{model}\"]: \
                  expected a positive integer, got {value}"
                 ),
             ),
@@ -848,14 +903,14 @@ fn sanitize_bool(
         None => {
             crate::log_line(
                 log_path,
-                &format!("ignoring config.json {key}: expected a boolean, got {value}"),
+                &format!("ignoring config.toml {key}: expected a boolean, got {value}"),
             );
             None
         }
     }
 }
 
-/// 解析 `config.json` 的 `websearch` 段：每个键只认字符串（trim 后非空），非法值该键当未配并落日志 —— **绝不因一个键写错而整条链不工作**。
+/// 解析 `config.toml` 的 `websearch` 段：每个键只认字符串（trim 后非空），非法值该键当未配并落日志 —— **绝不因一个键写错而整条链不工作**。
 fn parse_websearch(raw: RawWebSearch, log_path: Option<&Path>) -> WebSearchConfig {
     let field = |key: &str, value: Option<serde_json::Value>| {
         sanitize_websearch_string(key, value, log_path)
@@ -878,7 +933,7 @@ fn sanitize_websearch_string(
         None => {
             crate::log_line(
                 log_path,
-                &format!("ignoring config.json {key}: expected a string, got {value}"),
+                &format!("ignoring config.toml {key}: expected a string, got {value}"),
             );
             None
         }
@@ -895,7 +950,7 @@ fn sanitize_sandbox(value: Option<serde_json::Value>, log_path: Option<&Path>) -
                 crate::log_line(
                     log_path,
                     &format!(
-                        "ignoring config.json sandbox: \
+                        "ignoring config.toml sandbox: \
                  expected \"rw\", \"ro\" or \"off\", got {value}"
                     ),
                 );
@@ -906,7 +961,7 @@ fn sanitize_sandbox(value: Option<serde_json::Value>, log_path: Option<&Path>) -
             crate::log_line(
                 log_path,
                 &format!(
-                    "ignoring config.json sandbox: \
+                    "ignoring config.toml sandbox: \
                  expected \"rw\", \"ro\" or \"off\", got {value}"
                 ),
             );
@@ -969,7 +1024,7 @@ where
             crate::log_line(
                 log_path,
                 &format!(
-                    "ignoring config.json {path}: \
+                    "ignoring config.toml {path}: \
                  expected an integer >= {min}, got {value}"
                 ),
             );
@@ -991,7 +1046,7 @@ fn sanitize_ratio(
             crate::log_line(
                 log_path,
                 &format!(
-                    "ignoring config.json compaction.{key}: \
+                    "ignoring config.toml compaction.{key}: \
                  expected a ratio in (0, 1], got {value}"
                 ),
             );
@@ -1013,9 +1068,10 @@ mod tests {
         std::env::temp_dir().join(format!("yushan_config_{tag}_{}_{}", std::process::id(), n))
     }
 
-    /// 测试侧入口：本模块只验解析结果，诊断行不该落盘（`None` = 不落）。
+    /// 测试侧入口：把 JSON 文本喂给值解析器（诊断行不落盘）。
     fn parse_user_config(data: &str) -> Result<UserConfig, serde_json::Error> {
-        super::parse_user_config(data, None)
+        let value: serde_json::Value = serde_json::from_str(data)?;
+        Ok(super::parse_user_config_value(value, None))
     }
 
     /// 直接构造 `Config`（不经 `from_env`）：本模块不读环境变量，因而无需 `env_lock`。
@@ -1035,7 +1091,7 @@ mod tests {
             registry: ProviderRegistry::new(),
             skills: Vec::new(),
             skills_omitted: 0,
-            reasoning_effort: None,
+            reasoning_effort: Some(DEFAULT_REASONING_EFFORT.to_string()),
             user_config: UserConfig::default(),
             log_path: None,
             user_config_path: None,
@@ -1055,46 +1111,24 @@ mod tests {
         dir
     }
 
-    /// 把一段 JSON 写进临时 config.json，返回 (目录, 文件路径)。调用方负责删目录。
+    /// 把一段 JSON 文本转成 TOML 写进临时 `config.toml`，返回 (目录, 文件路径)。调用方负责删目录。
     fn write_config(name: &str, content: &str) -> (PathBuf, PathBuf) {
         let dir = temp_dir(name);
-        let path = dir.join("config.json");
-        std::fs::write(&path, content).unwrap();
+        let path = dir.join("config.toml");
+        let value: serde_json::Value =
+            serde_json::from_str(content).expect("测试输入须是合法 JSON");
+        std::fs::write(&path, ys_config::json_to_toml_string(&value)).unwrap();
         (dir, path)
     }
 
-    /// `Config::from_env` 读取的 API 凭证相关环境变量。
-    const API_ENV_KEYS: &[&str] = &[
-        "YUSHAN_API_BASE",
-        "YUSHAN_API_KEY",
-        "YUSHAN_REASONING_EFFORT",
-        "OPENAI_API_BASE",
-        "OPENAI_API_KEY",
-    ];
-
-    /// 清空 [`API_ENV_KEYS`]，返回 Drop 时自动恢复的 guard（调用方须先持 [`env_lock`]）。
-    fn clear_api_env() -> EnvRestore {
-        let env = EnvRestore::capture(API_ENV_KEYS);
-        // SAFETY: 调用方持有 env_lock，独占这些变量的修改与恢复。
-        unsafe {
-            for key in API_ENV_KEYS {
-                std::env::remove_var(key);
-            }
-        }
-        env
-    }
-
-    /// 把 `YUSHAN_LOG_DIR` 钉在专属临时目录（须在 env_lock 下），否则非法值用例的诊断会污染 `~/.yushan/logs`。
-    fn pin_log_dir() -> EnvRestore {
+    /// 把日志槽钉在专属临时目录（须在 env_lock 下），否则非法值用例的诊断会污染 `~/.yushan/logs`。
+    fn pin_log_dir() -> crate::logging::LogDirGuard {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("yushan_cfg_logs_{}_{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let env = EnvRestore::capture(&[crate::logging::LOG_DIR_ENV]);
-        // SAFETY: 调用方持有 env_lock。
-        unsafe { std::env::set_var(crate::logging::LOG_DIR_ENV, &dir) };
-        env
+        crate::logging::LogDirGuard::set(dir, crate::logging::LogDirSource::Override)
     }
 
     // 测试用的 dummy model
@@ -1118,8 +1152,7 @@ mod tests {
     #[test]
     fn test_config_model_factory_for() {
         let _guard = env_lock();
-        let _env = clear_api_env();
-        let mut config = Config::from_env().unwrap();
+        let mut config = Config::blank();
         assert!(
             config.build_model_for("anything", None).is_none(),
             "未注册 factory 时必须返回 None（fail-closed）"
@@ -1131,12 +1164,10 @@ mod tests {
         assert!(config.build_model_for("nope", None).is_none());
     }
 
+    /// 无配置文件 ⇒ 全默认（不读 env）。
     #[test]
-    fn test_config_from_env_no_vars() {
-        let _guard = env_lock();
-        let _env = clear_api_env();
-
-        let config = Config::from_env().unwrap();
+    fn test_blank_config_is_all_default() {
+        let config = Config::blank();
         assert!(!config.is_configured());
         assert!(config.build_model().is_none());
         assert!(config.registry.find_provider("deepseek").is_some());
@@ -1147,27 +1178,29 @@ mod tests {
     #[test]
     fn reasoning_effort_is_optional_and_validated() {
         let _guard = env_lock();
-        let _env = clear_api_env();
         let _log = pin_log_dir();
 
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var("YUSHAN_REASONING_EFFORT", " LoW ") };
-        assert_eq!(Config::from_env().unwrap().reasoning_effort(), Some("low"));
+        let (dir, path) = write_config("effort_low", r#"{"reasoning_effort": " LoW "}"#);
+        let mut config = test_config("deepseek-chat");
+        config.load_user_config(&path);
+        assert_eq!(config.reasoning_effort(), Some("low"));
+        let _ = std::fs::remove_dir_all(&dir);
 
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var("YUSHAN_REASONING_EFFORT", "please-think-harder") };
-        assert_eq!(
-            Config::from_env().unwrap().reasoning_effort(),
-            Some(DEFAULT_REASONING_EFFORT)
+        let (dir, path) = write_config(
+            "effort_bogus",
+            r#"{"reasoning_effort": "please-think-harder"}"#,
         );
+        let mut config = test_config("deepseek-chat");
+        config.load_user_config(&path);
+        assert_eq!(config.reasoning_effort(), Some(DEFAULT_REASONING_EFFORT));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `disable_thinking` 只看**生效档位是否为 `off`**，与 `reasoning_effort` 的派生独立。
     #[test]
     fn disable_thinking_tracks_off_level_only() {
         let _guard = env_lock();
-        let _env = clear_api_env();
-        let mut config = Config::from_env().unwrap();
+        let mut config = test_config("deepseek-chat");
 
         assert!(!config.disable_thinking(), "默认 high 不得关闭思考");
         for level in [EffortLevel::High, EffortLevel::Low, EffortLevel::Max] {
@@ -1177,23 +1210,23 @@ mod tests {
         config.effort = Some(EffortLevel::Off);
         assert!(config.disable_thinking(), "会话覆盖 off ⇒ 关闭思考");
 
-        // 配置层（env）默认也能表达 off，不依赖会话覆盖。
+        // 配置层默认也能表达 off，不依赖会话覆盖。
         config.effort = None;
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var("YUSHAN_REASONING_EFFORT", "off") };
-        let config = Config::from_env().unwrap();
+        let (dir, path) = write_config("effort_off", r#"{"reasoning_effort": "off"}"#);
+        let mut config = test_config("deepseek-chat");
+        config.load_user_config(&path);
         assert!(
             config.disable_thinking(),
-            "env 默认 off 也应关闭思考（与 /effort off 同义）"
+            "配置默认 off 也应关闭思考（与 /effort off 同义）"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 有效强度：会话覆盖优先，清除覆盖后回落到配置默认（env 或 `high`）。
     #[test]
     fn effective_effort_prefers_override_then_default() {
         let _guard = env_lock();
-        let _env = clear_api_env();
-        let mut config = Config::from_env().unwrap();
+        let mut config = test_config("deepseek-chat");
 
         assert_eq!(config.effective_reasoning_effort().as_deref(), Some("high"));
         assert_eq!(config.effective_effort_level(), Some(EffortLevel::High));
@@ -1205,24 +1238,24 @@ mod tests {
         config.effort = None;
         assert_eq!(config.effective_reasoning_effort().as_deref(), Some("high"));
 
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var("YUSHAN_REASONING_EFFORT", "low") };
-        let mut config = Config::from_env().unwrap();
+        let (dir, path) = write_config("effort_low", r#"{"reasoning_effort": "low"}"#);
+        let mut config = test_config("deepseek-chat");
+        config.load_user_config(&path);
         assert_eq!(config.effective_reasoning_effort().as_deref(), Some("low"));
         config.effort = Some(EffortLevel::XHigh);
         assert_eq!(
             config.effective_reasoning_effort().as_deref(),
             Some("xhigh"),
-            "覆盖优先于 env 默认"
+            "覆盖优先于配置默认"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// **M13**：`effective_model` 优先级 `user_model > role_model > model`；请求路径读者随之变。
     #[test]
     fn effective_model_prefers_user_then_role_then_config() {
         let _guard = env_lock();
-        let _env = clear_api_env();
-        let mut config = Config::from_env().unwrap();
+        let mut config = Config::blank();
         config.model = "cfg-model".into();
 
         assert_eq!(config.effective_model(), "cfg-model", "无覆盖时回配置默认");
@@ -1250,8 +1283,7 @@ mod tests {
     #[test]
     fn effort_readers_all_share_the_role_level() {
         let _guard = env_lock();
-        let _env = clear_api_env();
-        let mut config = Config::from_env().unwrap();
+        let mut config = Config::blank();
 
         config.role_effort = Some(EffortLevel::Off);
         assert_eq!(
@@ -1282,8 +1314,7 @@ mod tests {
     #[test]
     fn test_context_window_for_matches_current_and_falls_back() {
         let _guard = env_lock();
-        let _env = clear_api_env();
-        let config = Config::from_env().unwrap();
+        let config = Config::blank();
         assert_eq!(
             config.context_window_for(&config.model),
             config.context_window(),
@@ -1299,9 +1330,8 @@ mod tests {
     #[test]
     fn test_config_model_factory() {
         let _guard = env_lock();
-        let _env = clear_api_env();
 
-        let mut config = Config::from_env().unwrap();
+        let mut config = Config::blank();
         assert!(config.build_model().is_none());
 
         // 用凭证设置 config
@@ -1327,7 +1357,7 @@ mod tests {
     fn test_config_current_compat() {
         // from_env 会读 API_ENV_KEYS，与改写这些 key 的测试共享同一把锁。
         let _guard = env_lock();
-        let mut config = Config::from_env().unwrap();
+        let mut config = Config::blank();
         config.provider = Some("deepseek".into());
         let compat = config.current_compat();
         assert!(compat.has_reasoning_content);
@@ -1336,7 +1366,7 @@ mod tests {
     #[test]
     fn test_config_current_compat_unknown() {
         let _guard = env_lock();
-        let config = Config::from_env().unwrap();
+        let config = Config::blank();
         // 未设置 provider -> "custom" -> standard
         let compat = config.current_compat();
         assert!(!compat.has_reasoning_content);
@@ -1408,29 +1438,25 @@ mod tests {
     fn test_startup_recovery_from_auth() {
         let _guard = env_lock();
 
-        // 准备一个含 deepseek 凭证的临时 auth.json
+        // 准备一个含 deepseek 凭证的临时 config.toml
         let dir = std::env::temp_dir().join("yushan_test_startup_recovery");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let auth_path = dir.join("auth.json");
+        let auth_path = dir.join("config.toml");
 
-        let auth_data = serde_json::json!({
-            "deepseek": {
-                "api_base": "https://api.deepseek.com",
-                "api_key": "sk-test-recovery",
-                "model": "deepseek-chat"
-            }
-        });
         std::fs::write(
             &auth_path,
-            serde_json::to_string_pretty(&auth_data).unwrap(),
+            r#"[providers.deepseek]
+api_base = "https://api.deepseek.com"
+api_key = "sk-test-recovery"
+model = "deepseek-chat"
+"#,
         )
         .unwrap();
 
         // 用无环境变量（未配置）的方式创建 Config
-        let _env = clear_api_env();
 
-        let mut config = Config::from_env().unwrap();
+        let mut config = Config::blank();
         config.registry.set_auth_override(auth_path);
         config.registry.load_auth();
 
@@ -1456,7 +1482,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ---- context_window 三级解析 + config.json ----
+    // ---- context_window 三级解析 + config.toml ----
 
     /// **三级优先级逐级命中**，且三个探针都能区分相邻两级。
     #[test]
@@ -1473,7 +1499,7 @@ mod tests {
         assert_eq!(
             config.context_window(),
             555_000,
-            "① config.json 覆盖应压过 ② 内置表"
+            "① config.toml 覆盖应压过 ② 内置表"
         );
 
         config.model = "MiniMax-M2.7".into();
@@ -1496,7 +1522,7 @@ mod tests {
     /// 窗口值与来源**成对**正确：四级各一条断言。
     #[test]
     fn test_context_window_source_matches_each_level() {
-        // ① 用户级 `config.json` 覆盖（最具体）。
+        // ① 用户级 `config.toml` 覆盖（最具体）。
         let (dir, path) = write_config(
             "window_source",
             r#"{
@@ -1587,11 +1613,16 @@ mod tests {
     #[test]
     fn test_set_context_window_override_persists_and_preserves_other_keys() {
         let dir = temp_dir("ctx_override_persist");
-        let path = dir.join("config.json");
+        let path = dir.join("config.toml");
         // 预置一个未知键 + 一条其它已知配置：写窗口时它们都不得消失。
         std::fs::write(
             &path,
-            r#"{"max_rounds": 7, "some_future_key": {"keep": true}, "context_window": {"other-model": 1024}}"#,
+            r#"# 用户注释
+max_rounds = 7
+some_future_key = "keep"
+[context_window]
+other-model = 1024
+"#,
         )
         .unwrap();
 
@@ -1612,14 +1643,10 @@ mod tests {
         assert_eq!(reloaded.context_window_for("other-model"), 1_024);
         assert_eq!(reloaded.max_rounds(), 7, "其它用户配置不得被写丢");
 
-        // 未知键必须原样保留（用 Value 读-改-写而非整份反序列化）。
-        let raw: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            raw.get("some_future_key").and_then(|v| v.get("keep")),
-            Some(&serde_json::Value::Bool(true)),
-            "未知键不得被丢掉"
-        );
+        // 未知键与注释必须原样保留（`toml_edit` 单键编辑，不整份重写）。
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("some_future_key"), "未知键不得被丢掉：{raw}");
+        assert!(raw.contains("# 用户注释"), "注释不得被丢掉：{raw}");
 
         // 清除覆盖：条目消失，其它键仍在。
         let existed = config.set_context_window_override("harness-model", None);
@@ -1636,7 +1663,7 @@ mod tests {
 
         // 不存在的覆盖 ⇒ 返回 `false`（供 `/context default` 报「本来就没设」）。
         let mut scorer = test_config("harness-model");
-        scorer.set_user_config_path(dir.join("scratch.json"));
+        scorer.set_user_config_path(dir.join("scratch.toml"));
         assert!(!scorer.set_context_window_override("never-set", None));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1646,7 +1673,7 @@ mod tests {
     #[test]
     fn test_context_window_missing_file_is_all_default() {
         let dir = temp_dir("missing_file");
-        let path = dir.join("no_such_config.json");
+        let path = dir.join("no_such_config.toml");
         assert!(!path.exists());
 
         let mut config = test_config("deepseek-chat");
@@ -1661,10 +1688,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **畸形 JSON 不 panic**：整份忽略，调用前状态原样保留。
+    /// **畸形 TOML 不 panic**：整份忽略，调用前状态原样保留。
     #[test]
     fn test_malformed_json_is_ignored_without_panic() {
-        let (dir, path) = write_config("malformed", "{ this is not json,,, }");
+        let dir = temp_dir("malformed");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "this is = not = toml [[[").unwrap();
 
         let mut config = test_config("MiniMax-M3");
         config.load_user_config(&path);
@@ -1676,18 +1705,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 空文件 / 顶层是数组（形状不对）同样只落日志、不 panic。
+    /// 空文件 / 段形状不对同样只落日志、不 panic。
     #[test]
     fn test_wrong_shaped_json_is_ignored() {
         for (name, content) in [
             ("empty", ""),
-            ("array", "[1, 2, 3]"),
             ("scalar", "42"),
-            ("null", "null"),
-            // context_window 是字符串而非对象
-            ("bad_section", r#"{"context_window": "128000"}"#),
+            // context_window 是字符串而非表
+            ("bad_section", "context_window = \"128000\""),
         ] {
-            let (dir, path) = write_config(name, content);
+            let dir = temp_dir(name);
+            let path = dir.join("config.toml");
+            std::fs::write(&path, content).unwrap();
             let mut config = test_config("MiniMax-M3");
             config.load_user_config(&path);
             assert_eq!(config.context_window(), 1_000_000, "case {name} 应整份回退");
@@ -1843,17 +1872,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_b);
     }
 
-    /// 默认路径是 `~/.yushan/config.json`（**不是** app 会覆盖的 `state.json`）；持锁是因为别处测试会改写 `HOME`。
+    /// 默认路径是 `~/.yushan/config.toml`（**不是** app 会覆盖的 `state.toml`）；持锁是因为别处测试会改写 `HOME`。
     #[test]
     fn test_default_user_config_path_shape() {
         let _guard = env_lock();
         let path = Config::default_user_config_path().expect("测试环境应有 HOME");
-        assert!(path.ends_with(".yushan/config.json"), "{path:?}");
-        assert!(!path.ends_with("state.json"));
-        assert!(!path.ends_with("auth.json"));
+        assert!(path.ends_with(".yushan/config.toml"), "{path:?}");
+        assert!(!path.ends_with("state.toml"));
     }
 
-    /// 解析层与 `state.json` 的隔离：`load_user_config` 绝不写盘。
+    /// 解析层与 `state.toml` 的隔离：`load_user_config` 绝不写盘。
     #[test]
     fn test_load_user_config_does_not_write() {
         let (dir, path) = write_config(
@@ -1874,7 +1902,7 @@ mod tests {
         assert_eq!(
             std::fs::read_dir(&dir).unwrap().count(),
             entries_before,
-            "不得在目录里多出 state.json 之类的文件"
+            "不得在目录里多出 state.toml 之类的文件"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1891,9 +1919,8 @@ mod tests {
     #[test]
     fn skills_start_empty_and_empty_roots_are_silent() {
         let _guard = env_lock();
-        let _env = clear_api_env();
 
-        let mut config = Config::from_env().unwrap();
+        let mut config = Config::blank();
         assert!(config.skills.is_empty(), "构造时不该有 skill");
         assert_eq!(config.skills_omitted, 0);
 
@@ -1915,7 +1942,6 @@ mod tests {
     #[test]
     fn load_skills_respects_root_order_project_wins() {
         let _guard = env_lock();
-        let _env = clear_api_env();
 
         let project = temp_dir("skills_proj");
         let user = temp_dir("skills_user");
@@ -1930,7 +1956,7 @@ mod tests {
             "---\nname: 用户版\ndescription: 用户级描述\n---\n用户正文\n",
         );
 
-        let mut config = Config::from_env().unwrap();
+        let mut config = Config::blank();
         // **project 在前** —— 与 `default_skill_roots` 同序。
         let diags = config.load_skills(&[project.clone(), user.clone()]);
 
@@ -2125,48 +2151,18 @@ mod tests {
         assert_eq!(user.windows.get("deepseek-chat"), Some(&64_000));
     }
 
-    /// `Config::follow_up_on_commit()` 的来源优先级：env > config.json，且未配置时**默认关**。
+    /// `Config::follow_up_on_commit()` 只认 `config.toml`，未配置时**默认关**。
     #[test]
-    fn test_follow_up_on_commit_env_overrides_config_and_defaults_off() {
-        let _guard = env_lock();
-        let _env = EnvRestore::capture(&[FOLLOW_UP_ON_COMMIT_ENV]);
-        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-        unsafe { std::env::remove_var(FOLLOW_UP_ON_COMMIT_ENV) };
-
-        // env 未设 + config 未给 ⇒ 默认关。
+    fn test_follow_up_on_commit_reads_config_only() {
         let config = test_config("deepseek-chat");
         assert!(!config.follow_up_on_commit(), "默认必须关");
 
-        // env 未设 + config `true` ⇒ 开。
         let mut config = test_config("deepseek-chat");
         config.user_config = parse_user_config(r#"{"follow_up_on_commit": true}"#).unwrap();
         assert!(config.follow_up_on_commit());
 
-        // env 未设 + config `false` ⇒ 关。
         config.user_config = parse_user_config(r#"{"follow_up_on_commit": false}"#).unwrap();
         assert!(!config.follow_up_on_commit());
-
-        // env 优先于 config：config `true` + env `off` ⇒ 关。
-        config.user_config = parse_user_config(r#"{"follow_up_on_commit": true}"#).unwrap();
-        for value in ["0", "false", "no", "off", " OFF "] {
-            // SAFETY: 持有 env_lock。
-            unsafe { std::env::set_var(FOLLOW_UP_ON_COMMIT_ENV, value) };
-            assert!(!config.follow_up_on_commit(), "env={value:?} 应为关");
-        }
-
-        // env 优先于 config：config 未给 + env `on` ⇒ 开（大小写与空白归一化）。
-        config.user_config = UserConfig::default();
-        for value in ["1", "true", "yes", "on", " On "] {
-            // SAFETY: 持有 env_lock。
-            unsafe { std::env::set_var(FOLLOW_UP_ON_COMMIT_ENV, value) };
-            assert!(config.follow_up_on_commit(), "env={value:?} 应为开");
-        }
-
-        // 无法识别的值 ⇒ 回落 config.json（此处 config `true`）。
-        config.user_config = parse_user_config(r#"{"follow_up_on_commit": true}"#).unwrap();
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var(FOLLOW_UP_ON_COMMIT_ENV, "maybe") };
-        assert!(config.follow_up_on_commit(), "非法 env 应回落 config.json");
     }
 
     /// `memory`：`true` / `false` 被采纳，缺失为 `None`，非法值丢弃但不 panic。
@@ -2198,66 +2194,17 @@ mod tests {
         assert_eq!(user.follow_up_on_commit, Some(true));
     }
 
-    /// `Config::memory_enabled()` 的来源优先级：env > config.json，且未配置时**默认关**（opt-in）。
+    /// `Config::memory_enabled()` 只认 `config.toml`，未配置时**默认关**（opt-in）。
     #[test]
-    fn test_memory_env_overrides_config_and_defaults_off() {
-        let _guard = env_lock();
-        let _env = EnvRestore::capture(&[MEMORY_ENV]);
-        // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-        unsafe { std::env::remove_var(MEMORY_ENV) };
-
-        // env 未设 + config 未给 ⇒ 默认关（D7：opt-in，不替用户改磁盘）。
+    fn test_memory_enabled_reads_config_only() {
         let config = test_config("deepseek-chat");
         assert!(!config.memory_enabled(), "默认必须关");
 
-        // env 未设 ⇒ 听 config.json。
         let mut config = test_config("deepseek-chat");
         config.user_config = parse_user_config(r#"{"memory": true}"#).unwrap();
         assert!(config.memory_enabled());
         config.user_config = parse_user_config(r#"{"memory": false}"#).unwrap();
         assert!(!config.memory_enabled());
-
-        // env 优先于 config：config `false` + env 开 ⇒ 开。
-        for value in ["1", "true", "yes", "on", " On "] {
-            // SAFETY: 持有 env_lock。
-            unsafe { std::env::set_var(MEMORY_ENV, value) };
-            assert!(config.memory_enabled(), "env={value:?} 应为开");
-        }
-
-        // env 优先于 config：config `true` + env 关 ⇒ 关。
-        config.user_config = parse_user_config(r#"{"memory": true}"#).unwrap();
-        for value in ["0", "false", "no", "off", " OFF "] {
-            // SAFETY: 持有 env_lock。
-            unsafe { std::env::set_var(MEMORY_ENV, value) };
-            assert!(!config.memory_enabled(), "env={value:?} 应为关");
-        }
-
-        // 无法识别的值 ⇒ 回落 config.json（此处 config `true`）。
-        unsafe { std::env::set_var(MEMORY_ENV, "maybe") };
-        assert!(config.memory_enabled(), "非法 env 应回落 config.json");
-    }
-
-    /// 非法 env 必须**记一行日志**（不是静默忽略），且不影响回落结果。
-    #[test]
-    fn test_memory_invalid_env_logs() {
-        let _guard = env_lock();
-        let _env = EnvRestore::capture(&[MEMORY_ENV]);
-        let dir = temp_dir("memory_env_log");
-        let log = dir.join("debug.jsonl");
-
-        let mut config = test_config("deepseek-chat");
-        config.log_path = Some(log.clone());
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var(MEMORY_ENV, "maybe") };
-        assert!(!config.memory_enabled(), "非法 env + config 未给 ⇒ 默认关");
-
-        let text = std::fs::read_to_string(&log).expect("非法 env 必须落一行诊断");
-        assert!(
-            text.contains(MEMORY_ENV) && text.contains("maybe"),
-            "日志须说明被忽略的是哪个值；log = {text}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `sandbox`：`rw` / `ro` / `off` 被采纳（trim + 小写归一），缺失为 `None`，其它值与类型丢弃并记日志。
@@ -2302,8 +2249,10 @@ mod tests {
         let dir = temp_dir("sandbox_invalid_log");
         let log = dir.join("debug.jsonl");
 
-        let user =
-            super::parse_user_config(r#"{"sandbox": "bogus"}"#, Some(log.as_path())).unwrap();
+        let user = super::parse_user_config_value(
+            serde_json::json!({"sandbox": "bogus"}),
+            Some(log.as_path()),
+        );
         assert_eq!(user.sandbox, None, "非法值必须被丢弃");
 
         let text = std::fs::read_to_string(&log).expect("非法值必须落一行诊断");
@@ -2314,7 +2263,8 @@ mod tests {
 
         // 非字符串（数字）同样记日志。
         let log2 = dir.join("debug2.jsonl");
-        let user = super::parse_user_config(r#"{"sandbox": 1}"#, Some(log2.as_path())).unwrap();
+        let user =
+            super::parse_user_config_value(serde_json::json!({"sandbox": 1}), Some(log2.as_path()));
         assert_eq!(user.sandbox, None, "非字符串必须被丢弃");
         let text2 = std::fs::read_to_string(&log2).expect("非字符串必须落一行诊断");
         assert!(
@@ -2325,7 +2275,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `Config::sandbox_policy()` 读 `config.json` 的 `sandbox`；未给 ⇒ `None`。
+    /// `Config::sandbox_policy()` 读 `config.toml` 的 `sandbox`；未给 ⇒ `None`。
     #[test]
     fn test_sandbox_policy_reads_config() {
         let mut config = test_config("deepseek-chat");
@@ -2675,7 +2625,7 @@ mod tests {
         );
     }
 
-    /// 单条非法**不会**让整份 `config.json` 作废（同文件其余键照常生效）。
+    /// 单条非法**不会**让整份 `config.toml` 作废（同文件其余键照常生效）。
     #[test]
     fn bad_websearch_value_does_not_invalidate_the_rest_of_config() {
         let user = parse_user_config(
@@ -2692,6 +2642,37 @@ mod tests {
     }
 
     /// `Config::websearch()` 返回解析后的段，与 `load_user_config` 同源。
+    /// U2 / M3：`max_rounds = "x"` 与合法 `[websearch]` 同文件 ⇒ 非法那条只丢自己 + 恰一条日志，另一条照常生效。
+    #[test]
+    fn test_single_invalid_value_does_not_poison_websearch() {
+        let dir = temp_dir("m3_single_invalid");
+        let path = dir.join("config.toml");
+        let log = dir.join("yushan.log");
+        std::fs::write(
+            &path,
+            "max_rounds = \"x\"\n\n[websearch]\ndeepseek_key = \"dk-ok\"\n",
+        )
+        .unwrap();
+
+        let mut config = test_config("m");
+        config.log_path = Some(log.clone());
+        config.load_user_config(&path);
+
+        assert_eq!(
+            config.websearch().deepseek_key.as_deref(),
+            Some("dk-ok"),
+            "单条非法不得连坐合法条"
+        );
+        assert_eq!(config.max_rounds(), u32::MAX, "非法 max_rounds 回落默认");
+        let text = std::fs::read_to_string(&log).expect("非法条必须落一行诊断");
+        assert_eq!(
+            text.lines().filter(|l| l.contains("max_rounds")).count(),
+            1,
+            "恰一条且点名 max_rounds：{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn config_websearch_comes_from_config_json() {
         let (dir, path) = write_config(

@@ -184,7 +184,7 @@
 
 父表 **16 元** = 基础 11 元（`read` `write` `edit` `bash` `grep` `find` `ls` `ocr` `view_image` `websearch` `webfetch`）
 + 追加段 `bash_bg` → `subagent_async` → `subagent_send` → `todo` → `remember`；子表 **11 元**（general）/ **9 元**（explore，去掉 `write` / `edit`）。
-`remember` 仅在 `YUSHAN_MEMORY` 开时进表（关时父表仍是 15 元）。
+`remember` 仅在 `memory` 开时进表（关时父表仍是 15 元）。
 `todo` / `remember` 排在追加段**末位**：父 JSON 仍以子 JSON 去掉末尾 `]` 开头 ⇒ 子表命中父的前缀缓存。
 锚点与位次断言在 `apps/ys-agent/src/toolset.rs:811-880`（`parent_specs.len() == 16` 在 `:854`，追加段顺序在 `:877-879`）。
 

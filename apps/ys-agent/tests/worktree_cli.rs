@@ -12,7 +12,7 @@ use std::time::Duration;
 /// 子进程退出上限。worktree 动作秒级返回；`-p` 回合走回环 mock 也是秒级。
 const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 子进程的 debug 环境。所有命令都先移除 `YUSHAN_LOG_DIR`，再由用例显式选择。
+/// 子进程的 debug 档位。所有命令都写 `[logging].debug`，由用例显式选择。
 #[derive(Clone, Copy)]
 enum DebugEnv {
     Off,
@@ -77,26 +77,45 @@ impl Drop for Sandbox {
     }
 }
 
+/// 写隔离 HOME 的 `~/.yushan/config.toml`：`[paths]` 落点 + `[logging].debug`；`凭证` 可选。
+fn write_config(sb: &Sandbox, debug: DebugEnv, creds: Option<&str>) {
+    let dir = sb.home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let debug_line = match debug {
+        // `[logging].debug` 缺省即开 ⇒ 不写键。
+        DebugEnv::Unset => String::new(),
+        DebugEnv::Off => "[logging]\ndebug = false\n".to_string(),
+    };
+    let provider = creds
+        .map(|base| {
+            format!(
+                "[providers.custom]\napi_base = \"{base}\"\napi_key = \"sk-test\"\nmodel = \"mock-model\"\n\n"
+            )
+        })
+        .unwrap_or_default();
+    let toml = format!(
+        "{provider}[paths]\nworktrees = \"{}\"\nsessions = \"{}\"\nlogs = \"{}\"\n\n{debug_line}",
+        sb.trees.display(),
+        sb.sessions.display(),
+        sb.logs.display(),
+    );
+    std::fs::write(dir.join("config.toml"), toml).unwrap();
+}
+
 /// 已套好隔离的被测二进制命令（per-child env，刻意不设 `PATH` —— 被测二进制要 spawn `git`）。
 fn command(sb: &Sandbox, cwd: &Path) -> Command {
     command_with_debug(sb, cwd, DebugEnv::Off)
 }
 
-fn command_with_debug(sb: &Sandbox, cwd: &Path, debug_env: DebugEnv) -> Command {
+fn command_with_debug(sb: &Sandbox, cwd: &Path, debug: DebugEnv) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
+    write_config(sb, debug, None);
     cmd.current_dir(cwd)
         .env("HOME", &sb.home)
         .env_remove("USERPROFILE")
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_WORKTREES_DIR", &sb.trees)
-        .env("YUSHAN_SESSIONS_DIR", &sb.sessions)
         // 模型侧：清干净，使 N8 的「无凭证早退」与 N9 的 mock 凭证都确定。
-        .env_remove("YUSHAN_API_BASE")
-        .env_remove("YUSHAN_API_KEY")
-        .env_remove("YUSHAN_MODEL")
         .env_remove("OPENAI_API_BASE")
         .env_remove("OPENAI_API_KEY")
-        .env_remove("YUSHAN_CHANNEL_CAPACITY")
         // 子进程的 `git` 只认 `current_dir`：继承来的 `GIT_DIR` / `GIT_WORK_TREE` 会让它在别处的仓上动手。
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -110,14 +129,11 @@ fn command_with_debug(sb: &Sandbox, cwd: &Path, debug_env: DebugEnv) -> Command 
         .env_remove("http_proxy")
         .env_remove("https_proxy")
         .env_remove("all_proxy");
-    match debug_env {
-        DebugEnv::Off => {
-            cmd.env("YUSHAN_DEBUG", "0");
-        }
-        DebugEnv::Unset => {
-            cmd.env_remove("YUSHAN_DEBUG");
-        }
-    }
+    assert!(
+        !cmd.get_envs()
+            .any(|(k, v)| v.is_some() && k.to_str().is_some_and(|k| k.starts_with("YUSHAN_"))),
+        "前提自查：注入的命令不得带任何 `YUSHAN_*` 值（配置只认 config.toml 与旗标）"
+    );
     cmd
 }
 
@@ -289,7 +305,7 @@ fn n1_create_makes_worktree_and_branch() {
     assert!(tree.is_dir(), "打印的树路径应是目录：{tree:?}");
     assert!(
         tree.starts_with(&sb.trees),
-        "树应落在 YUSHAN_WORKTREES_DIR 下：{tree:?}"
+        "树应落在 `[paths].worktrees` 下：{tree:?}"
     );
 
     // `git worktree list` 含新路径（按 canonical 比对，避免 temp 路径的符号链接差异）。
@@ -438,14 +454,13 @@ fn n5_list_shows_names_and_paths_and_empty_repo_is_ok() {
     }
 }
 
-/// 未设 `YUSHAN_DEBUG`（默认开启）时 `worktree list` 仍在 sink 建立前早退，不得创建 debug 文件。
+/// `[logging].debug` 缺省即开时，`worktree list` 仍在 sink 建立前早退，不得创建 debug 文件。
 #[test]
 fn worktree_list_early_exit_creates_no_debug_files_with_default_debug_on() {
     let sb = Sandbox::new("list_default_debug");
     init_repo(&sb.repo);
     let mut cmd = command_with_debug(&sb, &sb.repo, DebugEnv::Unset);
-    cmd.args(["worktree", "list"])
-        .env("YUSHAN_LOG_DIR", &sb.logs);
+    cmd.args(["worktree", "list"]);
     let out = run_cmd(cmd, &["worktree", "list"]);
     let (_, stderr) = streams(&out);
     assert_eq!(
@@ -764,10 +779,8 @@ fn n9_exit_lines_report_worktree_only_when_attached() {
 
     // worktree 会话：attach 到树后跑 `-p`。
     let mut cmd = command(&sb, &sb.repo);
-    cmd.args(["worktree", "attach", "feat", "-p", "hi"])
-        .env("YUSHAN_API_BASE", &api_base)
-        .env("YUSHAN_API_KEY", "sk-test")
-        .env("YUSHAN_MODEL", "mock-model");
+    cmd.args(["worktree", "attach", "feat", "-p", "hi"]);
+    with_mock(&sb, &api_base);
     let out = run_cmd(cmd, &["worktree", "attach", "feat", "-p", "hi"]);
     let (stdout, stderr) = streams(&out);
     assert_eq!(
@@ -796,10 +809,8 @@ fn n9_exit_lines_report_worktree_only_when_attached() {
 
     // 非 worktree 会话：`-p` 直跑 ⇒ meta 不带 workspace。
     let mut cmd = command(&sb, &sb.repo);
-    cmd.args(["-p", "hi"])
-        .env("YUSHAN_API_BASE", &api_base)
-        .env("YUSHAN_API_KEY", "sk-test")
-        .env("YUSHAN_MODEL", "mock-model");
+    cmd.args(["-p", "hi"]);
+    with_mock(&sb, &api_base);
     let out = run_cmd(cmd, &["-p", "hi"]);
     let (_, plain_err) = streams(&out);
     assert_eq!(
@@ -874,10 +885,8 @@ fn attach_warns_when_main_repo_has_project_config_only() {
 // U3 —— --resume 恢复到会话记录的工作树
 
 /// 给 mock 回合注入回环凭证（成功回合才会走 `persist_single_turn`）。
-fn with_mock(cmd: &mut Command, api_base: &str) {
-    cmd.env("YUSHAN_API_BASE", api_base)
-        .env("YUSHAN_API_KEY", "sk-test")
-        .env("YUSHAN_MODEL", "mock-model");
+fn with_mock(sb: &Sandbox, api_base: &str) {
+    write_config(sb, DebugEnv::Off, Some(api_base));
 }
 
 /// 建树 → `worktree attach <name> -p hi` 跑一个成功回合 ⇒（会话 id，树路径）；成功回合是前提，meta 只在 `persist_single_turn` 里写。
@@ -885,7 +894,7 @@ fn attach_and_run(sb: &Sandbox, name: &str, api_base: &str) -> (String, PathBuf)
     let (tree, _) = create(sb, name);
     let mut cmd = command(sb, &sb.repo);
     cmd.args(["worktree", "attach", name, "-p", "hi"]);
-    with_mock(&mut cmd, api_base);
+    with_mock(sb, api_base);
     let out = run_cmd(cmd, &["worktree", "attach", name, "-p", "hi"]);
     let (_, stderr) = streams(&out);
     assert_eq!(
@@ -931,7 +940,7 @@ fn u3_resume_restores_recorded_worktree() {
     // ② 不带 attach 的 `--resume <id>` ⇒ 恢复回该树（cwd 从共享仓出发，证明是恢复而非沿用 cwd）。
     let mut cmd = command(&sb, &sb.repo);
     cmd.args(["-p", "--resume", &id, "hi"]);
-    with_mock(&mut cmd, &api_base);
+    with_mock(&sb, &api_base);
     let out = run_cmd(cmd, &["-p", "--resume", &id, "hi"]);
     let (_, stderr) = streams(&out);
     assert_eq!(
@@ -965,7 +974,7 @@ fn u3_resume_reports_missing_recorded_worktree() {
 
     let mut cmd = command(&sb, &sb.repo);
     cmd.args(["-p", "--resume", &id, "hi"]);
-    with_mock(&mut cmd, &api_base);
+    with_mock(&sb, &api_base);
     let out = run_cmd(cmd, &["-p", "--resume", &id, "hi"]);
     let (_, stderr) = streams(&out);
     assert!(!stderr.contains("panicked"), "缺失树不得 panic：\n{stderr}");
@@ -1000,7 +1009,7 @@ fn u3_explicit_attach_wins_over_recorded_worktree() {
     let _ = create(&sb, "bug");
     let mut cmd = command(&sb, &sb.repo);
     cmd.args(["worktree", "attach", "bug", "-p", "--resume", &id, "hi"]);
-    with_mock(&mut cmd, &api_base);
+    with_mock(&sb, &api_base);
     let out = run_cmd(
         cmd,
         &["worktree", "attach", "bug", "-p", "--resume", &id, "hi"],
@@ -1194,7 +1203,7 @@ fn create_launches_session_in_the_new_tree() {
 
     let mut cmd = command(&sb, &sb.repo);
     cmd.args(["worktree", "create", "feat", "-p", "hi"]);
-    with_mock(&mut cmd, &api_base);
+    with_mock(&sb, &api_base);
     let out = run_cmd(cmd, &["worktree", "create", "feat", "-p", "hi"]);
     let (stdout, stderr) = streams(&out);
 

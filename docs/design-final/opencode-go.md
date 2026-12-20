@@ -35,7 +35,7 @@ apps/ys-agent/src/main.rs                    两个 model factory 逐头 with_ex
 
 **会话头的两条判定路径**（`ProviderRegistry::request_headers`）：① 按 **provider 名**；
 ② 按 **api_base 与内置 provider 的 base 相等**（尾斜杠不计）。② 是为 env 直连准备的 ——
-那条路径（`YUSHAN_API_BASE`）`provider` **恒为 `None`**，只做 ① 会让 env 用户每次请求
+那条路径（无 provider 归属的 `api_base`）`provider` **恒为 `None`**，只做 ① 会让这类用户每次请求
 都吃 400。变异自检：删掉 ② 后 `test_request_headers_by_api_base_for_env_path` 变红。
 
 **头值是进程级稳定 id**（`session_id()`：`ys-<pid>-<秒>_<纳秒>`，`OnceLock` 生成一次），
@@ -60,14 +60,14 @@ model 先于 wiring）。网关只要求对话内稳定，故同一进程内 `/n
 `KNOWN_MODEL_WINDOWS` 也不收录 go 的模型（那是「端点报不出窗口」时的兜底表，且它与
 网关在售的模型名对不上）—— 宁可回退**兜底默认值**（`RunLimits::default()` = 1_000_000），
 也不编造一个可能让上下文溢出的值。需要更大窗口的模型（如 `deepseek-v4-pro`）请写
-`~/.yushan/config.json` 覆盖。
+`~/.yushan/config.toml` 覆盖。
 
 ## 两条配置路径（都已实测跑通）
 
 ```bash
-# ① 持久（推荐）：写 ~/.yushan/auth.json（0o600）与 state.json，之后直接起 TUI
+# ① 持久（推荐）：写 ~/.yushan/config.toml（0o600）与 state.toml，之后直接起 TUI
 # ② 一次性 env
-YUSHAN_API_BASE=https://opencode.ai/zen/go/v1 YUSHAN_API_KEY=oc_sk_... YUSHAN_MODEL=deepseek-flash \
+（在 ~/.yushan/config.toml 的 [providers."opencode-go"] 写 api_base / api_key / model）\
   cargo run -p ys-agent -- -p "任务"
 ```
 

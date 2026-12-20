@@ -41,7 +41,7 @@ pub fn resolve_login_base(
         .ok_or_else(|| {
             vec![
                 format!("Provider `{provider_name}` has no API base."),
-                "Please provide the API base URL when logging in, or set YUSHAN_API_BASE and retry (deepseek / minimax have built-in bases).".to_string(),
+                "Please provide the API base URL when logging in (deepseek / minimax have built-in bases).".to_string(),
             ]
         })
 }
@@ -234,11 +234,10 @@ pub fn set_model(
     out
 }
 
-/// `/context <tokens>`：运行中覆盖当前模型的窗口；`None` = 删掉覆盖、回到目录/兜底解析。写进用户级 `windows`（四级里的①级）并落盘 `config.json`，重启后仍生效。
+/// `/context <tokens>`：运行中覆盖当前模型的窗口；`None` = 删掉覆盖、回到目录/兜底解析。写进用户级 `windows`（四级里的①级）并落盘 `config.toml`，重启后仍生效。
 ///
 /// **不重建 model**：窗口是每回合开头从 `config` 读的（`app_loop` 的 `set_context_window` 是唯一消费点），
 /// 与 `reasoning_effort` 不同 —— 后者落在 `OpenAICompatibleConfig` 上，不重建就不发。
-/// 注：`config.json` 本仓约定「用户写、app 只读」，这里是唯一的写路径，故只改 `windows` 一个键并整份重写。
 pub fn set_context_window(config: &mut Config, model: &str, tokens: Option<usize>) -> Vec<String> {
     if model.is_empty() {
         return vec!["No model selected; set one with /login or /model first.".to_string()];
@@ -273,6 +272,47 @@ pub fn set_context_window(config: &mut Config, model: &str, tokens: Option<usize
     }
 
     out
+}
+
+/// `/login` 选搜索后端：单键写盘（`[websearch].<field>`，空值 = 删键）+ 更新内存 + `set_search_config` 热生效。
+/// **写盘失败 ⇒ 只报 Warning，内存与后端链都不变**（半截生效比什么都不做更糟）。
+pub fn set_websearch(
+    config: &mut Config,
+    web: &ys_tools_web::WebConfig,
+    field: &str,
+    value: &str,
+) -> Vec<String> {
+    if let Err(e) = config.set_websearch_key(field, value) {
+        return vec![format!(
+            "warning: failed to write {field} to config.toml: {e} — active chain unchanged"
+        )];
+    }
+    web.set_search_config(config.websearch());
+    let chain = chain_text(web);
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        vec![format!(
+            "Removed {field} from config.toml — active chain: {chain}"
+        )]
+    } else {
+        vec![format!(
+            "Saved {field} to config.toml — active now (chain: {chain})"
+        )]
+    }
+}
+
+/// 当前搜索后端链的可读串（`tavily → deepseek`；空链 ⇒ `(none)`）。
+fn chain_text(web: &ys_tools_web::WebConfig) -> String {
+    let names: Vec<&str> = web
+        .backends()
+        .iter()
+        .map(|b| ys_tools_web::kind_slug(b.kind))
+        .collect();
+    if names.is_empty() {
+        "(none)".to_string()
+    } else {
+        names.join(" → ")
+    }
 }
 
 /// `/effort <level>`：设置会话档位并**重建 model**（有效强度落在 `OpenAICompatibleConfig` 上，只有重建才能进请求）；`None` = 清除覆盖、回落配置默认，同样重建。设置**照常保存**（不因当前 provider/模型不支持而拒绝），只在输出里多一条 warning。
@@ -789,14 +829,14 @@ mod tests {
         }
     }
 
-    /// 指向临时 auth.json 的 Config（默认 provider 目录保持不变）。
+    /// 指向临时 config.toml 的 Config（默认 provider 目录保持不变）。
     fn test_config() -> (Config, PathBuf) {
         // `from_env` 的 `getenv` 必须与改写这些 env 的用例串行（getenv/setenv 并发即数据竞争）；本函数同步，guard 恰好覆盖这一次读。
         let _guard = crate::test_env::env_lock();
 
         let dir = temp_dir("auth");
-        let mut config = Config::from_env().unwrap();
-        config.registry.set_auth_override(dir.join("auth.json"));
+        let mut config = Config::blank();
+        config.registry.set_auth_override(dir.join("config.toml"));
         config.set_model_factory(|cfg| {
             if cfg.api_base.is_some() && cfg.api_key.is_some() {
                 Some(Box::new(DummyModel))
@@ -810,7 +850,7 @@ mod tests {
     fn test_state() -> (StateStore, PathBuf) {
         let dir = temp_dir("state");
         let mut store = StateStore::new();
-        store.set_override(dir.join("state.json"));
+        store.set_override(dir.join("state.toml"));
         (store, dir)
     }
 
@@ -864,7 +904,7 @@ mod tests {
 
         // 凭证真的落盘了（新 registry 重读）
         let mut reloaded = crate::provider::ProviderRegistry::new();
-        reloaded.set_auth_override(dir.join("auth.json"));
+        reloaded.set_auth_override(dir.join("config.toml"));
         reloaded.load_auth();
         let entry = reloaded.auth_for("deepseek").expect("应已落盘");
         assert_eq!(entry.api_key, "sk-test");
@@ -912,7 +952,7 @@ mod tests {
         );
         // 凭证照样落盘（key 是好的，只是这次读不到目录）
         let mut reloaded = crate::provider::ProviderRegistry::new();
-        reloaded.set_auth_override(dir.join("auth.json"));
+        reloaded.set_auth_override(dir.join("config.toml"));
         reloaded.load_auth();
         assert_eq!(
             reloaded.auth_for("deepseek").map(|e| e.api_key.as_str()),
@@ -950,9 +990,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 
-    /// `custom` provider 且 `config.api_base` 为空 → 提示设 `YUSHAN_API_BASE`，**不静默失败**、也不落盘空 base 的 auth。
+    /// `custom` provider 且 `config.api_base` 为空 → 提示提供 API base URL，**不静默失败**、也不落盘空 base 的 auth。
     #[test]
-    fn test_login_custom_without_api_base_hints_env_var() {
+    fn test_login_custom_without_api_base_hints_api_base_url() {
         let (mut config, dir) = test_config();
         config.api_base = None;
         let (state, state_dir) = test_state();
@@ -969,17 +1009,17 @@ mod tests {
         );
 
         assert!(
-            out.iter().any(|l| l.contains("YUSHAN_API_BASE")),
-            "应提示环境变量：{out:?}"
+            out.iter().any(|l| l.contains("API base URL")),
+            "应提示填 API base URL：{out:?}"
         );
         assert!(config.api_key.is_none(), "不得半途写入凭证");
-        assert!(!dir.join("auth.json").exists(), "不得落盘半截凭证");
+        assert!(!dir.join("config.toml").exists(), "不得落盘半截凭证");
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 
-    /// `custom` provider 回退到 `config.api_base`（来自 `YUSHAN_API_BASE`）。
+    /// `custom` provider 回退到 `config.api_base`。
     #[test]
     fn test_login_custom_falls_back_to_config_api_base() {
         let (mut config, dir) = test_config();
@@ -1008,7 +1048,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 
-    /// `requested_api_base`（UI 追问到的 URL）**必须优先于** `config.api_base`，否则 TUI 里填的 URL 会被旧的 `YUSHAN_API_BASE` 悄悄盖掉。
+    /// `requested_api_base`（UI 追问到的 URL）**必须优先于** `config.api_base`，否则 TUI 里填的 URL 会被旧值悄悄盖掉。
     #[test]
     fn test_login_custom_uses_requested_api_base_over_config() {
         let (mut config, dir) = test_config();
@@ -1036,7 +1076,7 @@ mod tests {
 
         // 落盘的也是用户填的那个 URL
         let mut reloaded = crate::provider::ProviderRegistry::new();
-        reloaded.set_auth_override(dir.join("auth.json"));
+        reloaded.set_auth_override(dir.join("config.toml"));
         reloaded.load_auth();
         assert_eq!(
             reloaded.auth_for("custom").map(|e| e.api_base.as_str()),
@@ -1127,6 +1167,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 
+    /// U5：`set_websearch` 写盘 + 更新内存 + 热生效三处一致；空值删键；写盘失败 ⇒ 内存与链不变。
+    #[test]
+    fn test_set_websearch_persists_updates_memory_and_chain() {
+        use ys_tools_web::{FetchedDir, WebConfig};
+        let dir = temp_dir("set_websearch");
+        let path = dir.join("config.toml");
+        // 用户注释与未知键必须保留（单键编辑）。
+        std::fs::write(&path, "# keep me\n[other]\nk = 1\n").unwrap();
+
+        let mut config = Config::blank();
+        config.set_user_config_path(path.clone());
+        let web = WebConfig::from_config(
+            config.websearch().clone(),
+            FetchedDir::Temp(dir.join("fetched")),
+            None,
+        );
+        assert!(web.backends().is_empty(), "前提：初始链空");
+
+        // ① 写入 tavily_key：盘上 / 内存 / 链三处一致。
+        let out = set_websearch(&mut config, &web, "tavily_key", " tvly-1 ");
+        assert!(out[0].contains("Saved tavily_key"), "{out:?}");
+        assert!(out[0].contains("tavily"), "回显应带当前链：{out:?}");
+        assert_eq!(config.websearch().tavily_key.as_deref(), Some("tvly-1"));
+        assert_eq!(web.backends().len(), 1, "热生效：链里应有 tavily");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("tavily_key = \"tvly-1\""), "{raw}");
+        assert!(
+            raw.contains("# keep me") && raw.contains("[other]"),
+            "注释与未知键必须保留：{raw}"
+        );
+
+        // ② 空值 = 删键：盘上 / 内存 / 链都回退。
+        let out = set_websearch(&mut config, &web, "tavily_key", "   ");
+        assert!(out[0].contains("Removed tavily_key"), "{out:?}");
+        assert_eq!(config.websearch().tavily_key, None);
+        assert!(web.backends().is_empty(), "删键后链应变空");
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("tavily_key")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 写盘失败（父路径是文件）⇒ 只报 Warning，内存与后端链都不变。
+    #[test]
+    fn test_set_websearch_write_failure_keeps_memory_and_chain() {
+        use ys_tools_web::{FetchedDir, WebConfig};
+        let dir = temp_dir("set_websearch_fail");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        // `blocker/config.toml` 之父是文件 ⇒ 不可能创建目录。
+        let path = blocker.join("config.toml");
+
+        let mut config = Config::blank();
+        config.set_user_config_path(path);
+        let web = WebConfig::from_config(
+            config.websearch().clone(),
+            FetchedDir::Temp(dir.join("fetched")),
+            None,
+        );
+
+        let out = set_websearch(&mut config, &web, "tavily_key", "tvly-1");
+        assert!(out[0].contains("warning:"), "{out:?}");
+        assert_eq!(config.websearch().tavily_key, None, "写盘失败不得改内存");
+        assert!(web.backends().is_empty(), "写盘失败不得改后端链");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `/model` 的输出带**窗口值与来源**：声明值超上限时并列 effective 与声明值并标 `(capped)`，否则保持单值。
     #[test]
     fn test_set_model_reports_context_window_and_source() {
@@ -1139,12 +1248,12 @@ mod tests {
         config.api_key = Some("sk-x".into());
         config.provider = Some("deepseek".into());
 
-        // 用户级窗口覆盖：走**已有**的 `config.json` 覆盖机制（用户动作，不改代码路径）。
+        // 用户级窗口覆盖：走 `config.toml` 的覆盖机制（用户动作，不改代码路径）。
         let cfg_dir = temp_dir("user_config");
-        let cfg_path = cfg_dir.join("config.json");
+        let cfg_path = cfg_dir.join("config.toml");
         std::fs::write(
             &cfg_path,
-            format!(r#"{{ "context_window": {{ "deepseek-reasoner": {over_cap} }} }}"#),
+            format!("[context_window]\ndeepseek-reasoner = {over_cap}\n"),
         )
         .unwrap();
         config.load_user_config(&cfg_path);
@@ -1191,14 +1300,8 @@ mod tests {
 
         // 128k 声明值 < 默认上限 ⇒ effective == declared。
         let cfg_dir = temp_dir("user_config_uncapped");
-        let cfg_path = cfg_dir.join("config.json");
-        std::fs::write(
-            &cfg_path,
-            r#"{
-                "context_window": { "small-model": 128000 }
-            }"#,
-        )
-        .unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        std::fs::write(&cfg_path, "[context_window]\nsmall-model = 128000\n").unwrap();
         config.load_user_config(&cfg_path);
 
         let (state, state_dir) = test_state();
@@ -1220,12 +1323,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cfg_dir);
     }
 
-    /// `/logout`：auth 落盘被移除、config 清空、接线器 model 置空、state 复位；且**不得清掉 `theme`**（它们写 `state.json` 时若整份构造就会连主题一起抹掉）。
+    /// `/logout`：auth 落盘被移除、config 清空、接线器 model 置空、state 复位；且**不得清掉 `theme`**（它们写 `state.toml` 时若整份构造就会连主题一起抹掉）。
     #[test]
     fn test_login_and_logout_preserve_theme() {
         let (mut config, _dir) = test_config();
         let (state, state_dir) = test_state();
-        // 前置：state.json 里已有主题偏好。
+        // 前置：state.toml 里已有主题偏好。
         let mut st = state.load();
         st.theme = Some("nord".into());
         state.save(&st).unwrap();
@@ -1297,7 +1400,7 @@ mod tests {
         assert!(out.iter().any(|l| l.contains("Logged out")), "{out:?}");
 
         let mut reloaded = crate::provider::ProviderRegistry::new();
-        reloaded.set_auth_override(dir.join("auth.json"));
+        reloaded.set_auth_override(dir.join("config.toml"));
         reloaded.load_auth();
         assert!(reloaded.auth_for("deepseek").is_none(), "凭证应从磁盘移除");
         assert_eq!(state.load(), AppState::default(), "state 应复位");
@@ -2202,7 +2305,7 @@ mod tests {
 
         let mut cfg = {
             let _guard = crate::test_env::env_lock();
-            Config::from_env().unwrap()
+            Config::blank()
         };
         cfg.provider = Some("deepseek".into());
         cfg.api_base = Some("https://api.deepseek.com".into());
@@ -2273,7 +2376,7 @@ mod tests {
             .unwrap();
         let mut cfg = {
             let _guard = crate::test_env::env_lock();
-            Config::from_env().unwrap()
+            Config::blank()
         };
         cfg.provider = Some("deepseek".into());
         cfg.api_base = Some("https://api.deepseek.com".into());
@@ -2362,12 +2465,12 @@ mod tests {
         // 未配置的 cfg（无 env 凭证）+ 空 auth ⇒ `resolve_model_from_meta` 返回 None；env 锁**只圈住这一次 getenv**（`MutexGuard` 非 `Send`，跨 await 会让 future 失去 `Send`）。
         let mut cfg = {
             let _guard = crate::test_env::env_lock();
-            Config::from_env().unwrap()
+            Config::blank()
         };
         cfg.api_base = None;
         cfg.api_key = None;
         cfg.provider = None;
-        cfg.registry.set_auth_override(dir.join("auth.json"));
+        cfg.registry.set_auth_override(dir.join("config.toml"));
         let (state, state_dir) = test_state();
 
         let (lines, resumed) = resume_session(&mut cfg, &mut wiring, &state, "target").await;
@@ -2409,7 +2512,7 @@ mod tests {
             .unwrap();
         let mut cfg = {
             let _guard = crate::test_env::env_lock();
-            Config::from_env().unwrap()
+            Config::blank()
         };
         cfg.provider = Some("deepseek".into());
         cfg.api_base = Some("https://api.deepseek.com".into());

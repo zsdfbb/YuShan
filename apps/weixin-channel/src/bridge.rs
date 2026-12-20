@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::{
-    DOWNLOAD_HARD_CAP, MAX_GRAPHEMES, MAX_INBOUND_BYTES, QUEUE_DEPTH, QUEUE_WAIT_SECS, sessions_dir,
+    DOWNLOAD_HARD_CAP, MAX_GRAPHEMES, MAX_INBOUND_BYTES, QUEUE_DEPTH, QUEUE_WAIT_SECS,
 };
 use crate::ilink::poll::Poller;
 use crate::ilink::{
@@ -57,6 +57,10 @@ pub struct BridgeConfig {
     pub allow_list: bool,
     /// 开启后才允许 `/shell` 执行任意命令。
     pub allow_shell: bool,
+    /// 透传给 agent 的 `--config <path>`；`None` = 用 agent 自己的默认值。
+    pub config_path: Option<PathBuf>,
+    /// 会话落盘目录（会话粘性判定 `should_resume` 用它；来自 `ys-config` 的 `[paths].sessions` 派生）。
+    pub sessions_dir: PathBuf,
 }
 
 /// 一条入站消息的处理结果（便于单测，不依赖网络）。
@@ -141,22 +145,30 @@ fn is_allowed(msg: &WeixinMessage, state: &State) -> bool {
 }
 
 /// 粘性判定 + argv 组装：纯函数。
-pub fn plan_turn(user: &UserState, prompt: &str, model: Option<String>) -> TurnRequest {
-    plan_turn_in(&sessions_dir(), &user.session_id, prompt, model, &user.cwd)
+pub fn plan_turn(cfg: &BridgeConfig, user: &UserState, prompt: &str, model: Option<String>) -> TurnRequest {
+    plan_turn_in(
+        &cfg.sessions_dir,
+        user,
+        prompt,
+        model,
+        cfg.config_path.as_deref(),
+    )
 }
 
 fn plan_turn_in(
     dir: &std::path::Path,
-    session_id: &str,
+    user: &UserState,
     prompt: &str,
     model: Option<String>,
-    cwd: &str,
+    config: Option<&std::path::Path>,
 ) -> TurnRequest {
     TurnRequest {
         prompt: prompt.to_string(),
-        session_id: should_resume(Some(session_id), dir).then(|| session_id.to_string()),
+        session_id: should_resume(Some(&user.session_id), dir).then(|| user.session_id.clone()),
         model,
-        cwd: optional_cwd(cwd),
+        cwd: optional_cwd(&user.cwd),
+        config: config.map(std::path::Path::to_path_buf),
+        channel: Some("weixin".to_string()),
     }
 }
 
@@ -232,7 +244,7 @@ pub async fn handle_message(
                     persist_user(cfg, &user, |entry| apply_command(entry, kind, now))?;
                     REPLY_NEW.to_string()
                 }
-                Command::Status => render_status(state, &user),
+                Command::Status => render_status(state, &user, &cfg.sessions_dir),
                 Command::Ping => ping_with_timeout(&cfg.agent_binary, PING_TIMEOUT).await,
                 Command::Help => render_help(),
                 Command::Pwd => render_pwd(&cwd),
@@ -278,7 +290,7 @@ pub async fn handle_message(
             persist_user(cfg, &user, |entry| save_context(entry, &context, now))?;
             let entry = state.users.get(&user).cloned().unwrap_or_default();
             let prompt = with_media(client, msg, &prompt).await;
-            let request = plan_turn(&entry, &prompt, cfg.model.clone());
+            let request = plan_turn(cfg, &entry, &prompt, cfg.model.clone());
             let ticket = ensure_ticket(cfg, client, state, &user, &context).await;
             run_and_reply(
                 cfg,
@@ -370,15 +382,8 @@ async fn run_and_reply(
     let (mut elapsed, mut last_sent) = (0u64, 0u64);
     let mut ticker = tokio::time::interval(Duration::from_secs(TYPING_TICK_SECS));
     ticker.tick().await;
-    let envs = [
-        ("YUSHAN_WEIXIN_SEND_TO".to_string(), user.to_string()),
-        (
-            "YUSHAN_WEIXIN_STATE_DIR".to_string(),
-            crate::config::state_dir().display().to_string(),
-        ),
-        // 让 agent 知道自己在微信里回话：提示词追加字数/排版约束。
-        ("YUSHAN_CHANNEL".to_string(), "weixin".to_string()),
-    ];
+    // 信道名走 `--channel weixin`（argv），发送目标走 `--send-to`（agent 侧 `ys-weixin-channel send` 读）；不再注入 env。
+    let envs: [(String, String); 0] = [];
     let on_spawn = |pid: Option<u32>| crate::turn::register_turn_pid(user, pid);
     let turn =
         crate::turn::run_turn_with_hook(request, &cfg.agent_binary, &envs, None, Some(&on_spawn));
@@ -697,10 +702,10 @@ async fn shell_reply(cfg: &BridgeConfig, cwd: &str, command: &str) -> String {
     crate::shell::run_shell(command, cwd, crate::shell::SHELL_TIMEOUT).await
 }
 
-fn render_status(state: &State, user: &str) -> String {
+fn render_status(state: &State, user: &str, sessions_dir: &std::path::Path) -> String {
     let entry = state.users.get(user);
     let session = entry.map(|e| e.session_id.clone()).unwrap_or_default();
-    let session = if should_resume(Some(&session), &sessions_dir()) {
+    let session = if should_resume(Some(&session), sessions_dir) {
         session
     } else {
         "（新会话）".to_string()
@@ -1070,6 +1075,8 @@ mod tests {
             state: StateFile::open(&dir.join("state")).expect("open"),
             allow_list,
             allow_shell,
+            config_path: None,
+            sessions_dir: dir.join("sessions"),
         }
     }
 
@@ -1147,12 +1154,12 @@ mod tests {
     #[test]
     fn status_lists_allow_list_and_flags_opt_in() {
         let state = state_allowing(&["wxid_a", "wxid_b"]);
-        let out = render_status(&state, "wxid_a");
+        let out = render_status(&state, "wxid_a", Path::new("/sessions"));
         assert!(out.contains("白名单：2 人"), "应报人数：{out}");
         assert!(out.contains("  - wxid_a"), "应逐个列出：{out}");
         assert!(out.contains("  - wxid_b"), "应逐个列出：{out}");
 
-        let empty = render_status(&State::default(), "wxid_a");
+        let empty = render_status(&State::default(), "wxid_a", Path::new("/sessions"));
         assert!(
             empty.contains("默认不校验"),
             "空白名单必须说清默认不拦：{empty}"
@@ -1334,6 +1341,8 @@ mod tests {
             state: file,
             allow_list: true,
             allow_shell: false,
+            config_path: None,
+            sessions_dir: root.join("sessions"),
         };
         let got = stop_bypass_gated(&cfg, "wxid_evil", &inbound("wxid_evil", Some("/stop"))).await;
         assert_eq!(
@@ -1462,6 +1471,8 @@ mod tests {
             state: file,
             allow_list: false,
             allow_shell: true,
+            config_path: None,
+            sessions_dir: root.join("sessions"),
         };
         let command = parse_command("/shell echo a b").expect("命令");
         let Command::Shell(command) = command else {
@@ -1483,6 +1494,8 @@ mod tests {
             state: file,
             allow_list: false,
             allow_shell: false,
+            config_path: None,
+            sessions_dir: root.join("sessions"),
         };
         let command = format!("touch {}", marker.display());
         let reply = shell_reply(&cfg, "/tmp", &command).await;
@@ -1503,6 +1516,8 @@ mod tests {
             state: file,
             allow_list: true,
             allow_shell: false,
+            config_path: None,
+            sessions_dir: root.join("sessions"),
         };
 
         let entry = target.to_string_lossy().to_string();
@@ -1530,6 +1545,8 @@ mod tests {
             state: file,
             allow_list: true,
             allow_shell: false,
+            config_path: None,
+            sessions_dir: root.join("sessions"),
         };
         cfg.state
             .update(|state| {
@@ -1568,12 +1585,21 @@ mod tests {
             cwd: "/tmp".to_string(),
             ..UserState::default()
         };
+        let cfg = BridgeConfig {
+            agent_binary: PathBuf::from("/nonexistent/agent"),
+            model: None,
+            state: StateFile::open(&std::env::temp_dir()).expect("open"),
+            allow_list: false,
+            allow_shell: false,
+            config_path: None,
+            sessions_dir: PathBuf::from("/sessions"),
+        };
         assert_eq!(
-            plan_turn(&user, "hi", None).cwd,
+            plan_turn(&cfg, &user, "hi", None).cwd,
             Some(PathBuf::from("/tmp"))
         );
         let fresh = UserState::default();
-        assert_eq!(plan_turn(&fresh, "hi", None).cwd, None, "空串即未设置");
+        assert_eq!(plan_turn(&cfg, &fresh, "hi", None).cwd, None, "空串即未设置");
     }
 
     #[test]
@@ -1666,16 +1692,23 @@ mod tests {
         let missing = "1796033672_107300001";
         std::fs::write(dir.join(format!("{present}.jsonl")), b"{}\n").expect("落盘");
 
+        let with_session = |sid: &str| UserState {
+            session_id: sid.to_string(),
+            ..UserState::default()
+        };
         assert_eq!(
-            plan_turn_in(&dir, present, "hi", None, "")
+            plan_turn_in(&dir, &with_session(present), "hi", None, None)
                 .session_id
                 .as_deref(),
             Some(present),
             "第二句必须续上"
         );
-        assert_eq!(plan_turn_in(&dir, missing, "hi", None, "").session_id, None);
         assert_eq!(
-            plan_turn_in(&dir, "", "hi", None, "").session_id,
+            plan_turn_in(&dir, &with_session(missing), "hi", None, None).session_id,
+            None
+        );
+        assert_eq!(
+            plan_turn_in(&dir, &with_session(""), "hi", None, None).session_id,
             None,
             "/new 之后不续"
         );

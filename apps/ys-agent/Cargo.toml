@@ -13,6 +13,7 @@ sandbox = ["ys-tools-basic/sandbox"]
 
 [dependencies]
 ys-core = { path = "../../crates/ys-core" }
+ys-config = { path = "../../crates/ys-config" }
 ys-model = { path = "../../crates/ys-model" }
 ys-tool = { path = "../../crates/ys-tool" }
 ys-session = { path = "../../crates/ys-session" }

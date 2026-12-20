@@ -11,6 +11,10 @@ pub struct TurnRequest {
     pub model: Option<String>,
     /// None = 子进程继承本进程 cwd。
     pub cwd: Option<PathBuf>,
+    /// 透传给 `ys-agent --config <path>`（`None` = 用 agent 默认 `~/.yushan/config.toml`）。
+    pub config: Option<PathBuf>,
+    /// 信道名（`--channel`，微信桥固定 `weixin`）。
+    pub channel: Option<String>,
 }
 
 /// 拼 argv。四条前置校验不过就 Err。
@@ -22,8 +26,20 @@ pub fn build(req: &TurnRequest) -> Result<Vec<String>, ArgvError> {
     if req.model.as_deref().is_some_and(|m| m.trim().is_empty()) {
         return Err(ArgvError::NoModel);
     }
-    // 默认关命令沙箱（`--no-sandbox` 压过 YUSHAN_SANDBOX 与 config.json）；桥侧不加开关。
+    // 默认关命令沙箱（`--no-sandbox` 压过 `config.toml` 的 sandbox 键）；桥侧不加开关。
     let mut argv = vec!["--json".to_string(), "--no-sandbox".to_string()];
+    if let Some(config) = req.config.as_ref() {
+        argv.push("--config".to_string());
+        argv.push(config.display().to_string());
+    }
+    if let Some(channel) = req.channel.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        argv.push("--channel".to_string());
+        argv.push(channel.to_string());
+    }
+    if let Some(model) = req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        argv.push("--model".to_string());
+        argv.push(model.to_string());
+    }
     if let Some(session_id) = req.session_id.as_deref() {
         if !valid_session_id(session_id) {
             return Err(ArgvError::BadSessionId(session_id.to_string()));
@@ -84,6 +100,8 @@ mod tests {
             session_id: Some("1796033672_107300000".to_string()),
             model: None,
             cwd: None,
+            config: None,
+            channel: None,
         };
         let argv = build(&req).expect("合法请求");
         assert_eq!(
@@ -105,6 +123,8 @@ mod tests {
             session_id: None,
             model: None,
             cwd: None,
+            config: None,
+            channel: None,
         })
         .expect("新会话");
         assert_eq!(
@@ -126,6 +146,8 @@ mod tests {
             session_id: None,
             model: None,
             cwd: None,
+            config: None,
+            channel: None,
         })
         .expect("新会话");
         assert_eq!(argv[1], "--no-sandbox");
@@ -148,6 +170,38 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// U6：`--config` / `--channel` / `--model` 透传进 argv，且 `--` 仍紧贴正文。
+    #[test]
+    fn argv_passes_config_channel_model_before_double_dash() {
+        let argv = build(&TurnRequest {
+            prompt: "hi".to_string(),
+            session_id: None,
+            model: Some("m1".to_string()),
+            cwd: None,
+            config: Some(PathBuf::from("/tmp/x/config.toml")),
+            channel: Some("weixin".to_string()),
+        })
+        .expect("合法请求");
+        assert_eq!(
+            argv,
+            vec![
+                "--json",
+                "--no-sandbox",
+                "--config",
+                "/tmp/x/config.toml",
+                "--channel",
+                "weixin",
+                "--model",
+                "m1",
+                "--",
+                "hi"
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn build_rejects_bad_requests() {
         let bad = |prompt: &str, session_id: Option<&str>, model: Option<&str>| {
@@ -156,6 +210,8 @@ mod tests {
                 session_id: session_id.map(str::to_string),
                 model: model.map(str::to_string),
                 cwd: None,
+                config: None,
+                channel: None,
             })
         };
         assert_eq!(bad("   ", None, None), Err(ArgvError::EmptyPrompt));

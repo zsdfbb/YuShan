@@ -7,7 +7,7 @@ use ys_runtime::Agent;
 use ys_tools_todo::TodoStatus;
 use ys_tui_coding::{
     CodingView, ModelEntry, PANEL_RUNNING_MAX, PANEL_TODO_MAX, PanelView, ProviderEntry, RowMark,
-    RunningLine, ThemeKind, TodoLine,
+    RunningLine, SearchBackendEntry, ThemeKind, TodoLine,
 };
 
 use crate::config::Config;
@@ -16,7 +16,7 @@ use crate::state::StateStore;
 use crate::status::TurnStats;
 use ys_wiring::Wiring;
 
-/// 从实时数据源构造显示快照（view₀ + 每个 `Request` 处理完之后调）：`theme` 由调用方传入、**本函数不读盘**（否则变成每轮读一次 `state.json`）；形参多也不收进结构体，因为这一整类值都由 `app_loop` 的局部状态现算。
+/// 从实时数据源构造显示快照（view₀ + 每个 `Request` 处理完之后调）：`theme` 由调用方传入、**本函数不读盘**（否则变成每轮读一次 `state.toml`）；形参多也不收进结构体，因为这一整类值都由 `app_loop` 的局部状态现算。
 #[allow(clippy::too_many_arguments)]
 pub fn build_view(
     cfg: &Config,
@@ -72,6 +72,18 @@ pub fn build_view(
                 optional_api_key: p.optional_api_key,
             })
             .collect(),
+        // 搜索后端：来自 `KEY_SPECS`（名字/是否 URL 形态），已配与否取自 `config.toml` 的 `[websearch]`。
+        search_backends: ys_tools_web::KEY_SPECS
+            .iter()
+            .map(|spec| SearchBackendEntry {
+                name: spec.field.to_string(),
+                configured: cfg
+                    .websearch()
+                    .key_for(spec.field)
+                    .is_some_and(|v| !v.trim().is_empty()),
+                is_url: spec.is_url,
+            })
+            .collect(),
         available_models,
         total_input_tokens: stats.total_input_tokens,
         total_output_tokens: stats.total_output_tokens,
@@ -108,11 +120,11 @@ pub fn build_view(
         // 声明窗口（未封顶）与 effective 并列：两者不等时 `/status` 显示 `effective / declared (capped)`。
         context_window_declared: Some(cfg.context_window()),
         session_path: wiring.session_path().map(ToOwned::to_owned),
-        // 首次运行 = 没有任何 auth 且没有 state.json（欢迎语用）。
+        // 首次运行 = 没有任何 auth 且没有 state.toml（欢迎语用）。
         is_first_run: registry.logged_in_providers().is_empty() && !state.exists(),
         // `/thinking` 显示开关的**启动初值**（resume 时取自 meta；`App::new` 消费一次）。
         thinking_visible: wiring.meta().map(|m| m.thinking_visible).unwrap_or(false),
-        // 主题的**启动初值**（来自 `state.json`；`App::new` 消费一次）。
+        // 主题的**启动初值**（来自 `state.toml`；`App::new` 消费一次）。
         theme,
         // 开场引言显示的版本号：取**可执行文件**的版本（本 crate 自己的版本是库的）。
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -266,18 +278,73 @@ mod tests {
         ys_runtime::AgentBuilder::new().build().unwrap()
     }
 
+    /// U5：`CodingView.search_backends` 的条目名来自 `KEY_SPECS`，`configured` 与 `is_url` 逐项对得上。
+    #[test]
+    fn test_build_view_fills_search_backends_from_key_specs() {
+        let dir = temp_dir("search_backends");
+        let mut cfg = Config::blank();
+        cfg.cwd = PathBuf::from("/tmp/proj");
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[websearch]\ntavily_key = \"tvly-x\"\n",
+        )
+        .unwrap();
+        cfg.load_user_config(&cfg_path);
+        let mut state = StateStore::new();
+        state.set_override(dir.join("state.toml"));
+        let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
+        let agent = test_agent();
+
+        let view = build_view(
+            &cfg,
+            &agent,
+            &wiring,
+            &cfg.registry,
+            &state,
+            &TurnStats::default(),
+            Instant::now(),
+            ThemeKind::default(),
+            Default::default(),
+        );
+
+        let names: Vec<String> = view
+            .search_backends
+            .iter()
+            .map(|b| b.name.clone())
+            .collect();
+        let want: Vec<String> = ys_tools_web::KEY_SPECS
+            .iter()
+            .map(|s| s.field.to_string())
+            .collect();
+        assert_eq!(names, want, "条目必须与 KEY_SPECS 同序同名");
+        assert!(
+            view.search_backend_configured("tavily_key"),
+            "已配的应标 configured"
+        );
+        assert!(
+            !view.search_backend_is_url("tavily_key"),
+            "tavily 是 key 形态"
+        );
+        assert!(
+            !view.search_backend_configured("deepseek_key"),
+            "未配的为 false"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 无凭证、无 state：字段取默认值，`is_first_run` 为真。
     #[test]
     fn test_build_view_defaults_without_credentials() {
         let dir = temp_dir("defaults");
-        let mut cfg = Config::from_env().unwrap();
+        let mut cfg = Config::blank();
         cfg.api_base = None;
         cfg.api_key = None;
         cfg.model = "deepseek-chat".into();
         cfg.cwd = PathBuf::from("/tmp/proj");
         cfg.provider = None;
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
         let agent = test_agent();
 
@@ -354,11 +421,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 锁住主题的持久化闭环：`state.json` 的 `theme` → `CodingView.theme`（UI 侧由 `App::new` 消费一次作初值）。
+    /// 锁住主题的持久化闭环：`state.toml` 的 `theme` → `CodingView.theme`（UI 侧由 `App::new` 消费一次作初值）。
     #[test]
     fn test_state_theme_reaches_view_and_app() {
         let dir = temp_dir("theme_e2e");
-        let path = dir.join("state.json");
+        let path = dir.join("state.toml");
         let mut state = StateStore::new();
         state.set_override(path.clone());
         let mut st = state.load();
@@ -375,10 +442,10 @@ mod tests {
         assert_eq!(
             theme,
             ThemeKind::Nord,
-            "前置：state.json 的名字应解析成 Nord"
+            "前置：state.toml 的名字应解析成 Nord"
         );
 
-        let cfg = Config::from_env().unwrap();
+        let cfg = Config::blank();
         let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
         let agent = test_agent();
         let view = build_view(
@@ -415,10 +482,10 @@ mod tests {
     #[test]
     fn test_build_view_passes_effort() {
         let dir = temp_dir("effort");
-        let mut cfg = Config::from_env().unwrap();
+        let mut cfg = Config::blank();
         cfg.effort = Some(ys_core::EffortLevel::High);
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
         let agent = test_agent();
 
@@ -457,9 +524,9 @@ mod tests {
         // 执行时长也要透传（**两个口径各自独立**）。
         stats.record_elapsed(std::time::Duration::from_secs(95));
 
-        let cfg = Config::from_env().unwrap();
+        let cfg = Config::blank();
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
         let agent = ys_runtime::AgentBuilder::new()
             .tool(ys_tools_basic::ReadTool::new(PathBuf::from(".")))
@@ -497,9 +564,9 @@ mod tests {
     #[test]
     fn test_build_view_projects_cache_three_states() {
         let dir = temp_dir("cache_proj");
-        let cfg = Config::from_env().unwrap();
+        let cfg = Config::blank();
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
         let agent = test_agent();
         let project = |stats: &TurnStats| {
@@ -560,9 +627,9 @@ mod tests {
     #[test]
     fn test_build_view_projects_compaction_tokens() {
         let dir = temp_dir("compaction_proj");
-        let cfg = Config::from_env().unwrap();
+        let cfg = Config::blank();
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
         let agent = test_agent();
         let project = |stats: &TurnStats| {
@@ -620,10 +687,10 @@ mod tests {
         use crate::provider::AuthEntry;
 
         let dir = temp_dir("models");
-        let mut cfg = Config::from_env().unwrap();
+        let mut cfg = Config::blank();
         cfg.provider = Some("deepseek".into());
         cfg.model = "some-other-model".into();
-        cfg.registry.set_auth_override(dir.join("auth.json"));
+        cfg.registry.set_auth_override(dir.join("config.toml"));
         cfg.registry
             .save_auth(
                 "deepseek",
@@ -636,7 +703,7 @@ mod tests {
             .unwrap();
 
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         // 持久会话：session_path 应被填进快照。
         let wiring = Wiring::persistent_new(
             Some(Box::new(MockModel::new("deepseek-reasoner"))),
@@ -681,10 +748,10 @@ mod tests {
         use crate::provider::AuthEntry;
 
         let dir = temp_dir("running_model");
-        let mut cfg = Config::from_env().unwrap();
+        let mut cfg = Config::blank();
         cfg.provider = Some("minimax".into());
         cfg.model = "MiniMax-M3".into(); // 用户刚 /model 切到的
-        cfg.registry.set_auth_override(dir.join("auth.json"));
+        cfg.registry.set_auth_override(dir.join("config.toml"));
         cfg.registry
             .save_auth(
                 "minimax",
@@ -697,7 +764,7 @@ mod tests {
             .unwrap();
 
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::persistent_new(
             Some(Box::new(MockModel::new("MiniMax-M3"))),
             Box::new(CollectingSink::new()),
@@ -733,10 +800,10 @@ mod tests {
         use crate::provider::AuthEntry;
 
         let dir = temp_dir("union");
-        let mut cfg = Config::from_env().unwrap();
+        let mut cfg = Config::blank();
         cfg.provider = Some("deepseek".into());
         cfg.model = "deepseek-v4".into();
-        cfg.registry.set_auth_override(dir.join("auth.json"));
+        cfg.registry.set_auth_override(dir.join("config.toml"));
         for (name, base, model) in [
             ("deepseek", "https://api.deepseek.com", "deepseek-v4"),
             ("minimax", "https://api.minimax.chat/v1", "MiniMax-M3"),
@@ -761,7 +828,7 @@ mod tests {
         );
 
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::persistent_new(
             Some(Box::new(MockModel::new("deepseek-v4"))),
             Box::new(CollectingSink::new()),
@@ -805,12 +872,12 @@ mod tests {
         use crate::provider::AuthEntry;
 
         let dir = temp_dir("glm_seed");
-        let mut cfg = Config::from_env().unwrap();
+        let mut cfg = Config::blank();
         cfg.api_base = None;
         cfg.api_key = None;
         cfg.provider = Some("glm".into());
         cfg.model = "glm-5.3".into();
-        cfg.registry.set_auth_override(dir.join("auth.json"));
+        cfg.registry.set_auth_override(dir.join("config.toml"));
         // base 逐字取内置值（种子就是按这个 base 预热的）。
         for name in ["glm", "glm-coding"] {
             let base = cfg
@@ -832,7 +899,7 @@ mod tests {
         }
 
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
 
         let view = build_view(
@@ -882,10 +949,10 @@ mod tests {
         use crate::provider::AuthEntry;
 
         let dir = temp_dir("same_id");
-        let mut cfg = Config::from_env().unwrap();
+        let mut cfg = Config::blank();
         cfg.provider = Some("deepseek".into());
         cfg.model = "shared-flash".into();
-        cfg.registry.set_auth_override(dir.join("auth.json"));
+        cfg.registry.set_auth_override(dir.join("config.toml"));
         for (name, base) in [
             ("deepseek", "https://api.deepseek.com"),
             ("opencode-go", "https://opencode.ai/zen/go/v1"),
@@ -908,7 +975,7 @@ mod tests {
             .seed_cached_models("https://opencode.ai/zen/go/v1", &["shared-flash"]);
 
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::persistent_new(
             Some(Box::new(MockModel::new("shared-flash"))),
             Box::new(CollectingSink::new()),
@@ -965,13 +1032,13 @@ mod tests {
     #[tokio::test]
     async fn test_build_view_env_direct_running_model_has_no_provider() {
         let dir = temp_dir("no_provider");
-        let mut cfg = Config::from_env().unwrap();
+        let mut cfg = Config::blank();
         cfg.provider = None;
         cfg.model = "my-local-model".into();
-        cfg.registry.set_auth_override(dir.join("auth.json"));
+        cfg.registry.set_auth_override(dir.join("config.toml"));
 
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::persistent_new(
             Some(Box::new(MockModel::new("my-local-model"))),
             Box::new(CollectingSink::new()),
@@ -1018,7 +1085,7 @@ mod tests {
         use crate::skills::{Scope, SkillEntry};
 
         let dir = temp_dir("skills");
-        let mut cfg = Config::from_env().unwrap();
+        let mut cfg = Config::blank();
         cfg.cwd = PathBuf::from("/tmp/proj");
         // 刻意**逆序**喂入：透传必须保序（顺序归 `catalogue` 管，`build_view` 不重排）。
         cfg.skills = vec![
@@ -1044,7 +1111,7 @@ mod tests {
         cfg.skills_omitted = 3;
 
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
 
         let view = build_view(
@@ -1102,7 +1169,7 @@ mod tests {
         use crate::skills::{Scope, SkillEntry};
 
         let dir = temp_dir("skills_invocable");
-        let mut cfg = Config::from_env().unwrap();
+        let mut cfg = Config::blank();
         cfg.cwd = PathBuf::from("/tmp/proj");
         cfg.skills = vec![
             SkillEntry {
@@ -1126,7 +1193,7 @@ mod tests {
         ];
 
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
         let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
 
         let view = build_view(
@@ -1162,11 +1229,11 @@ mod tests {
     #[test]
     fn build_view_with_loop_keeps_both_options() {
         let dir = temp_dir("both_options");
-        let cfg = Config::from_env().unwrap();
+        let cfg = Config::blank();
         let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
         let agent = test_agent();
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
 
         let loop_view = ys_tui_coding::LoopView {
             interval: "5m".into(),
@@ -1203,11 +1270,11 @@ mod tests {
     #[test]
     fn build_view_with_loop_accepts_none_goal() {
         let dir = temp_dir("none_goal");
-        let cfg = Config::from_env().unwrap();
+        let cfg = Config::blank();
         let wiring = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
         let agent = test_agent();
         let mut state = StateStore::new();
-        state.set_override(dir.join("state.json"));
+        state.set_override(dir.join("state.toml"));
 
         let view = build_view_with_loop(
             &cfg,

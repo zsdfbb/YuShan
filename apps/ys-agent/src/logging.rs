@@ -1,11 +1,9 @@
-//! 极简日志文件：库内部诊断（auth.json / state.json 解析失败）在 TUI 起来后 stderr 被冲掉，故落 `~/.yushan/logs/yushan.log`。任何 IO 错误静默忽略。
+//! 极简日志文件：库内部诊断（配置 / 凭证 / 状态解析失败）在 TUI 起来后 stderr 被冲掉，故落 `<logs>/yushan.log`。任何 IO 错误静默忽略。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// 日志**目录**覆盖的环境变量名；必须独立于 `HOME`，否则隔离日志会把模型凭证一起改没。
-pub const LOG_DIR_ENV: &str = "YUSHAN_LOG_DIR";
 
 /// 日志目录来源；清理只作用于 [`LogDirSource::Default`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,15 +19,50 @@ pub(crate) struct LogDir {
     pub(crate) source: LogDirSource,
 }
 
-/// 解析日志目录：`$YUSHAN_LOG_DIR` 非空为覆盖目录，否则 `~/.yushan/logs`；**空值视为未设置**（否则会静默落到 CWD）。
+/// 进程级日志目录槽：装配期由 `main` 写一次（来自 `ConfigPaths`），此后只读 —— `log()` 无参，
+/// 拿不到 `Config` 的调用点（`provider.rs` / `state.rs` / `subagent.rs`）也能拿到正确落点。
+static LOG_DIR_SLOT: RwLock<Option<LogDir>> = RwLock::new(None);
+
+/// 装配期定死日志目录（`Override` = 不参与默认目录的清理）。
+pub fn set_log_dir(path: PathBuf, source: LogDirSource) {
+    if let Ok(mut slot) = LOG_DIR_SLOT.write() {
+        *slot = Some(LogDir { path, source });
+    }
+}
+
+/// 清空槽（仅测试：用例之间不得互传日志目录）。
+#[cfg(test)]
+pub(crate) fn clear_log_dir() {
+    if let Ok(mut slot) = LOG_DIR_SLOT.write() {
+        *slot = None;
+    }
+}
+
+/// 测试用 RAII：设置日志槽并在作用域结束时清空（调用方仍需持 `env_lock` 串行化）。
+#[cfg(test)]
+pub(crate) struct LogDirGuard;
+
+#[cfg(test)]
+impl LogDirGuard {
+    pub(crate) fn set(path: PathBuf, source: LogDirSource) -> Self {
+        set_log_dir(path, source);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for LogDirGuard {
+    fn drop(&mut self) {
+        clear_log_dir();
+    }
+}
+
+/// 解析日志目录：先看装配期写进槽的值，否则 `$HOME/.yushan/logs`（两者都不可得时为 `None`）。
 pub(crate) fn resolve_log_dir() -> Option<LogDir> {
-    if let Some(dir) = std::env::var_os(LOG_DIR_ENV)
-        && !dir.is_empty()
+    if let Ok(slot) = LOG_DIR_SLOT.read()
+        && let Some(dir) = slot.clone()
     {
-        return Some(LogDir {
-            path: PathBuf::from(dir),
-            source: LogDirSource::Override,
-        });
+        return Some(dir);
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(LogDir {
@@ -38,7 +71,7 @@ pub(crate) fn resolve_log_dir() -> Option<LogDir> {
     })
 }
 
-/// 日志**目录**：`$YUSHAN_LOG_DIR`，否则 `~/.yushan/logs`（两者都不可得时为 `None`）。
+/// 日志**目录**：槽里的值，否则 `~/.yushan/logs`。
 pub fn log_dir() -> Option<PathBuf> {
     resolve_log_dir().map(|dir| dir.path)
 }
@@ -48,7 +81,7 @@ pub fn default_log_path() -> Option<PathBuf> {
     Some(log_dir()?.join("yushan.log"))
 }
 
-/// 穿通默认路径追加一条日志；每次调用都重读环境变量，故回合内写入点应改用 [`log_to`]。
+/// 穿通默认路径追加一条日志；落点由装配期 [`set_log_dir`] 冻结。
 pub fn log(msg: &str) {
     if let Some(path) = default_log_path() {
         log_to(&path, msg);
@@ -70,7 +103,7 @@ pub fn log_to(path: &Path, msg: &str) {
     else {
         return;
     };
-    // 写失败同样静默：调用方在读 auth.json / state.json 的中途，不该被日志打断。
+    // 写失败同样静默：调用方在读 config.toml / state.toml 的中途，不该被日志打断。
     let _ = writeln!(file, "{} {msg}", timestamp());
 }
 
@@ -159,15 +192,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 变异：去掉 `!dir.is_empty()` 守卫 ⇒ 空值会静默落到 `./yushan.log`。
+    /// 槽值优先于 `HOME`；槽为空时回落 `$HOME/.yushan/logs` 并标为 `Default`。
     #[test]
-    fn test_log_dir_env_overrides_default_path() {
+    fn test_log_dir_slot_overrides_default_path() {
         let _guard = crate::test_env::env_lock();
-        let _env = crate::test_env::EnvRestore::capture(&[LOG_DIR_ENV, "HOME", "USERPROFILE"]);
-        let dir = temp_dir("log_dir_env");
+        let _env = crate::test_env::EnvRestore::capture(&["HOME", "USERPROFILE"]);
+        let dir = temp_dir("log_dir_slot");
 
-        // SAFETY: 持有 env_lock，独占这几个变量的修改与恢复。
-        unsafe { std::env::set_var(LOG_DIR_ENV, &dir) };
+        set_log_dir(dir.clone(), LogDirSource::Override);
         assert_eq!(default_log_path(), Some(dir.join("yushan.log")));
         assert_eq!(
             resolve_log_dir(),
@@ -177,25 +209,26 @@ mod tests {
             })
         );
 
-        // 覆盖优先于 HOME：即便 HOME 不可得也照样给出路径。
+        // 槽优先于 HOME：即便 HOME 不可得也照样给出路径。
+        // SAFETY: 持有 env_lock，独占这两个变量的修改与恢复。
         unsafe { std::env::remove_var("HOME") };
         assert_eq!(default_log_path(), Some(dir.join("yushan.log")));
 
-        // 空值 = 未设置：有 HOME 时回落默认目录并标为 Default。
-        unsafe {
-            std::env::set_var(LOG_DIR_ENV, "");
-            std::env::set_var("HOME", &dir);
-        }
+        // 清槽：有 HOME 时回落默认目录并标为 Default。
+        clear_log_dir();
+        // SAFETY: 同上。
+        unsafe { std::env::set_var("HOME", &dir) };
         assert_eq!(
             resolve_log_dir(),
             Some(LogDir {
                 path: dir.join(".yushan").join("logs"),
                 source: LogDirSource::Default,
             }),
-            "空值不得落到当前工作目录"
+            "无槽值时应回落 HOME 下的默认目录"
         );
 
-        // 无 HOME 时回到 None，而不是 `./yushan.log`。
+        // 无 HOME 且无槽 ⇒ None，而不是 `./yushan.log`。
+        // SAFETY: 同上。
         unsafe { std::env::remove_var("HOME") };
         assert_eq!(default_log_path(), None);
 
@@ -207,6 +240,7 @@ mod tests {
     fn test_default_log_path_without_home() {
         let _guard = crate::test_env::env_lock();
         let _env = crate::test_env::EnvRestore::capture(&["HOME", "USERPROFILE"]);
+        clear_log_dir();
         // SAFETY: 持有 env_lock，独占这两个变量的修改与恢复。
         unsafe {
             std::env::remove_var("HOME");

@@ -79,8 +79,8 @@ fn attach_background_context(wiring: &mut Wiring) {
 }
 
 /// 把信道声明写进会话 meta（只在缺省时写一次）：存量会话首次跑到这里补齐，之后读回同一值。
-fn persist_channel(rt: &tokio::runtime::Runtime, wiring: &mut Wiring) {
-    let Some(channel) = crate::config::channel_from_env() else {
+fn persist_channel(rt: &tokio::runtime::Runtime, wiring: &mut Wiring, channel: Option<&str>) {
+    let Some(channel) = config::normalize_channel(channel) else {
         return;
     };
     let _ = rt.block_on(wiring.update_meta(|meta| {
@@ -135,14 +135,20 @@ struct Args {
     mode: Mode,
     /// `--stats`：显式要求把背压读数摘要写到 stderr（无论有无背压）。
     stats: bool,
-    /// `--debug`：兼容旧脚本；结构化执行日志默认开启，`YUSHAN_DEBUG` 可关闭。
+    /// `--debug`：兼容旧脚本；结构化执行日志默认开启，`[logging].debug = false` 可关闭。
     debug: bool,
     /// 启动期会话形态。
     resume: Resume,
     /// `--agent <name>`：启动期压过 `--resume` meta 的角色（不写回 meta，D14）。
     agent: Option<String>,
-    /// `--no-sandbox`：启动期强制关闭命令沙箱（等价于 `YUSHAN_SANDBOX=off`，优先级最高）。
+    /// `--no-sandbox`：启动期强制关闭命令沙箱（`--no-sandbox` 优先级最高）。
     no_sandbox: bool,
+    /// `--config <path>`：指定配置文件（其余落点随它的父目录派生）。
+    config: Option<PathBuf>,
+    /// `--channel <name>`：会话所属信道。
+    channel: Option<String>,
+    /// `--model <name>`：启动期模型名。
+    model: Option<String>,
     /// `worktree` 子命令；`None` = 未走该子命令。
     worktree: Option<WorktreeCmd>,
 }
@@ -155,6 +161,9 @@ struct Flags {
     resume: Resume,
     agent: Option<String>,
     no_sandbox: bool,
+    config: Option<PathBuf>,
+    channel: Option<String>,
+    model: Option<String>,
 }
 
 impl Default for Flags {
@@ -165,6 +174,9 @@ impl Default for Flags {
             resume: Resume::New,
             agent: None,
             no_sandbox: false,
+            config: None,
+            channel: None,
+            model: None,
         }
     }
 }
@@ -187,6 +199,30 @@ fn split_leading_flags(rest: &[String]) -> Result<(Flags, &[String]), String> {
                 flags.no_sandbox = true;
                 idx += 1;
             }
+            "--config" => match rest.get(idx + 1) {
+                Some(p) if !p.starts_with('-') => {
+                    flags.config = Some(PathBuf::from(p));
+                    idx += 2;
+                }
+                _ => return Err("--config 需要一个路径：`--config <path>`".into()),
+            },
+            s if s.starts_with("--config=") => {
+                return Err("--config 改为空格形态：`--config <path>`（不再支持 `=`）".into());
+            }
+            "--channel" => match rest.get(idx + 1) {
+                Some(v) if !v.starts_with('-') => {
+                    flags.channel = Some(v.clone());
+                    idx += 2;
+                }
+                _ => return Err("--channel 需要一个名字：`--channel <name>`".into()),
+            },
+            "--model" => match rest.get(idx + 1) {
+                Some(v) if !v.starts_with('-') => {
+                    flags.model = Some(v.clone());
+                    idx += 2;
+                }
+                _ => return Err("--model 需要一个模型名：`--model <name>`".into()),
+            },
             "--agent" => match rest.get(idx + 1) {
                 Some(name) if !name.starts_with('-') => {
                     flags.agent = Some(name.clone());
@@ -240,6 +276,30 @@ fn split_head_flags(argv: &[String]) -> Result<(usize, Flags), String> {
                 flags.no_sandbox = true;
                 idx += 1;
             }
+            "--config" => match argv.get(idx + 1) {
+                Some(p) if !p.starts_with('-') => {
+                    flags.config = Some(PathBuf::from(p));
+                    idx += 2;
+                }
+                _ => return Err("--config 需要一个路径：`--config <path>`".into()),
+            },
+            f if f.starts_with("--config=") => {
+                return Err("--config 改为空格形态：`--config <path>`（不再支持 `=`）".into());
+            }
+            "--channel" => match argv.get(idx + 1) {
+                Some(v) if !v.starts_with('-') => {
+                    flags.channel = Some(v.clone());
+                    idx += 2;
+                }
+                _ => return Err("--channel 需要一个名字：`--channel <name>`".into()),
+            },
+            "--model" => match argv.get(idx + 1) {
+                Some(v) if !v.starts_with('-') => {
+                    flags.model = Some(v.clone());
+                    idx += 2;
+                }
+                _ => return Err("--model 需要一个模型名：`--model <name>`".into()),
+            },
             "--agent" => match argv.get(idx + 1) {
                 Some(name) if !name.starts_with('-') => {
                     flags.agent = Some(name.clone());
@@ -274,6 +334,21 @@ fn merge_flags(args: &mut Args, head: &Flags, tail: Flags) {
     args.stats |= tail.stats;
     args.debug |= head.debug || tail.debug;
     args.no_sandbox |= head.no_sandbox || tail.no_sandbox;
+    if tail.config.is_some() {
+        args.config = tail.config;
+    } else if args.config.is_none() {
+        args.config = head.config.clone();
+    }
+    if tail.channel.is_some() {
+        args.channel = tail.channel;
+    } else if args.channel.is_none() {
+        args.channel = head.channel.clone();
+    }
+    if tail.model.is_some() {
+        args.model = tail.model;
+    } else if args.model.is_none() {
+        args.model = head.model.clone();
+    }
     if tail.resume != Resume::New {
         args.resume = tail.resume;
     } else if args.resume == Resume::New {
@@ -308,6 +383,9 @@ fn parse_task_args(argv: &[String], idx: usize, json: bool, head: &Flags) -> Res
         resume: Resume::New,
         agent: None,
         no_sandbox: false,
+        config: None,
+        channel: None,
+        model: None,
         worktree: None,
     };
     merge_flags(&mut args, head, tail);
@@ -326,6 +404,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             resume: head.resume,
             agent: head.agent,
             no_sandbox: head.no_sandbox,
+            config: head.config.clone(),
+            channel: head.channel.clone(),
+            model: head.model.clone(),
             worktree: None,
         });
     };
@@ -338,6 +419,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             resume: head.resume,
             agent: None,
             no_sandbox: head.no_sandbox,
+            config: head.config.clone(),
+            channel: head.channel.clone(),
+            model: head.model.clone(),
             worktree: None,
         }),
         "--version" => Ok(Args {
@@ -347,6 +431,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             resume: head.resume,
             agent: None,
             no_sandbox: head.no_sandbox,
+            config: head.config.clone(),
+            channel: head.channel.clone(),
+            model: head.model.clone(),
             worktree: None,
         }),
         "-p" => parse_task_args(argv, idx, false, &head),
@@ -355,6 +442,15 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             let mut args = parse_worktree(&argv[idx + 1..])?;
             args.debug |= head.debug;
             args.no_sandbox |= head.no_sandbox;
+            if head.config.is_some() {
+                args.config = head.config.clone();
+            }
+            if head.channel.is_some() {
+                args.channel = head.channel.clone();
+            }
+            if head.model.is_some() {
+                args.model = head.model.clone();
+            }
             Ok(args)
         }
         // 未知 flag：只在首个位置才算 flag（其余位置属任务文本）；单独的 `-` 是普通参数。
@@ -370,6 +466,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             resume: head.resume,
             agent: head.agent,
             no_sandbox: head.no_sandbox,
+            config: head.config.clone(),
+            channel: head.channel.clone(),
+            model: head.model.clone(),
             worktree: None,
         }),
     }
@@ -384,6 +483,9 @@ fn new_interactive() -> Args {
         resume: Resume::New,
         agent: None,
         no_sandbox: false,
+        config: None,
+        channel: None,
+        model: None,
         worktree: None,
     }
 }
@@ -442,6 +544,9 @@ fn parse_worktree_binding(verb: &str, rest: &[String]) -> Result<Args, String> {
         resume: head.resume,
         agent: head.agent,
         no_sandbox: head.no_sandbox,
+        config: head.config,
+        channel: head.channel,
+        model: head.model,
         worktree: Some(worktree),
     })
 }
@@ -491,7 +596,7 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
     }
 }
 
-/// 交互模式信道容量（`YUSHAN_CHANNEL_CAPACITY` 可覆盖）。
+/// 交互模式信道容量（`[runtime].channel_capacity` 可覆盖）。
 const DEFAULT_CHANNEL_CAPACITY: usize = 1024;
 
 /// 信道容量下限：再低则每个事件几乎必然撞满、全走异步慢路径，故 clamp 并在 stderr 警告一次。
@@ -513,16 +618,12 @@ fn clamp_capacity(requested: usize) -> usize {
     requested.max(MIN_CHANNEL_CAPACITY)
 }
 
-fn channel_capacity() -> usize {
-    let requested = std::env::var("YUSHAN_CHANNEL_CAPACITY")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_CHANNEL_CAPACITY);
+fn channel_capacity(requested: Option<usize>) -> usize {
+    let requested = requested.unwrap_or(DEFAULT_CHANNEL_CAPACITY);
     let clamped = clamp_capacity(requested);
     if clamped != requested {
         eprintln!(
-            "warning: YUSHAN_CHANNEL_CAPACITY={requested} 低于下限 {MIN_CHANNEL_CAPACITY}，已 clamp 到 {clamped}"
+            "warning: runtime.channel_capacity={requested} 低于下限 {MIN_CHANNEL_CAPACITY}，已 clamp 到 {clamped}"
         );
     }
     clamped
@@ -531,23 +632,16 @@ fn channel_capacity() -> usize {
 /// runtime worker 线程数上限：worker 几乎全程等 IO（模型流 / 子进程 / 文件 IO 全 async）故不随核数放大；且不得低于并行工具上限（[`ys_component::DEFAULT_MAX_PARALLEL_TOOLS`] 为 4），否则零星同步 IO 会互相排队。
 const MAX_WORKER_THREADS: usize = 8;
 
-/// `YUSHAN_WORKER_THREADS` 的变量名 —— 单一定义处（用例与 [`worker_threads`] 共用）。
-const WORKER_THREADS_ENV: &str = "YUSHAN_WORKER_THREADS";
-
-/// runtime 实际 worker 数：`min(可用核数, MAX_WORKER_THREADS)`，`YUSHAN_WORKER_THREADS` 可往下调但不能放大（上限是内存账，要改就改常量并复核预算）。
-fn worker_threads() -> usize {
+/// runtime 实际 worker 数：`min(可用核数, MAX_WORKER_THREADS)`；`[runtime].worker_threads` 可往下调但不能放大。
+fn worker_threads(requested: Option<usize>) -> usize {
     let available = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let requested = std::env::var(WORKER_THREADS_ENV)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| available.min(MAX_WORKER_THREADS));
+    let requested = requested.unwrap_or_else(|| available.min(MAX_WORKER_THREADS));
     let clamped = requested.clamp(1, MAX_WORKER_THREADS);
     if clamped != requested {
         eprintln!(
-            "warning: {WORKER_THREADS_ENV}={requested} 超出 [1, {MAX_WORKER_THREADS}]，已 clamp 到 {clamped}"
+            "warning: runtime.worker_threads={requested} 超出 [1, {MAX_WORKER_THREADS}]，已 clamp 到 {clamped}"
         );
     }
     clamped
@@ -884,12 +978,8 @@ pub(crate) fn run_start_fields(
         .iter()
         .map(|(name, spec_bytes)| json!({"name": name, "spec_bytes": spec_bytes}))
         .collect();
-    // 只列 `YUSHAN_*` 的**名字**：这些是配置面，名字本身不泄露凭证。
-    let mut env_names: Vec<String> = std::env::vars_os()
-        .filter_map(|(name, _)| name.to_str().map(str::to_string))
-        .filter(|name| name.starts_with("YUSHAN_"))
-        .collect();
-    env_names.sort();
+    // 配置面已迁 `config.toml`（无 `YUSHAN_*` 配置项）；字段恒空但保留以维持 schema 兼容。
+    let env_names: Vec<String> = Vec::new();
 
     let mut fields = Map::new();
     fields.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
@@ -1186,11 +1276,6 @@ fn resolve_limits(config: &config::Config) -> ys_component::RunLimits {
     limits.soft_round_advice_at = config.soft_round_advice_at();
     // 流中断重试：适配器因已吐 delta 拒绝重试，但循环层能发 `ModelStreamDiscarded` 让消费端丢弃本轮增量再重发同一请求（失败分支不 append ⇒ 会话幂等）。
     limits.stream_interrupt_retries = config.stream_interrupt_retries();
-    // 主轮关思考：默认 `None`（不干预）⇒ 未设 env 时行为逐字节不变；`on` 不是新能力，provider 默认即开。
-    limits.main_disable_thinking = match std::env::var(config::MAIN_THINKING_ENV).as_deref() {
-        Ok("off") => Some(true),
-        _ => None,
-    };
     limits
 }
 
@@ -1483,29 +1568,6 @@ fn sweep_bg_root(root: &Path, max_age: Duration) {
     }
 }
 
-/// 会话落盘目录，四档：`YUSHAN_SESSIONS_DIR` > `$HOME` > `$USERPROFILE` > `temp_dir()`；降级绝不用相对路径 —— 那会解析到用户仓库里。
-fn sessions_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("YUSHAN_SESSIONS_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir);
-    }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home = PathBuf::from(home);
-        if home.is_absolute() {
-            return home.join(".yushan").join("sessions");
-        }
-    }
-    // `TMPDIR` 被设成相对路径时 `temp_dir()` 会原样返回它，故需要一个恒为绝对的兜底。
-    let base = std::env::temp_dir();
-    let base = if base.is_absolute() {
-        base
-    } else {
-        PathBuf::from("/tmp")
-    };
-    base.join(format!("yushan-sessions-{}", std::process::id()))
-}
-
 /// 起屏前解析 `--resume`：`None` = 默认新会话；空列表按新会话处理（stderr 提示，不报错）。
 fn resolve_resume(
     resume: &Resume,
@@ -1556,13 +1618,13 @@ pub(crate) struct ModelChoice {
     pub preserve: bool,
 }
 
-/// 按优先级链纯解析模型四字段（不写 `cfg`）：env 完整凭证 > `meta`（provider 须有凭证）> `state` last-active > 第一个有凭证的 provider；某档无凭证即降级而非失败。
+/// 按优先级链纯解析模型四字段（不写 `cfg`）：`cfg` 已带完整凭证 > `meta`（provider 须有凭证）> `state` last-active > 第一个有凭证的 provider；某档无凭证即降级而非失败。
 pub(crate) fn resolve_model_from_meta(
     cfg: &config::Config,
     meta: Option<&ys_session::SessionMeta>,
     state: Option<&state::AppState>,
 ) -> Option<ModelChoice> {
-    // 档 1：env 完整凭证 —— 原样保留（等价于启动期的 `if !is_configured()` 短路）；模型名取**生效格**，`Config.model` 只是启动期默认。
+    // 档 1：`cfg` 已带完整凭证（`api_base` + `api_key`）—— 原样保留；模型名取**生效格**，`Config.model` 只是启动期默认。
     if cfg.is_configured() {
         return Some(ModelChoice {
             provider: cfg.provider.clone(),
@@ -1589,7 +1651,7 @@ pub(crate) fn resolve_model_from_meta(
         });
     }
 
-    // 档 3：state.json 的 last-active（provider 须为已知 provider 且有凭证）。
+    // 档 3：state.toml 的 last-active（provider 须为已知 provider 且有凭证）。
     if let Some(state) = state
         && let Some(recovered) = state
             .last_active_provider
@@ -1654,7 +1716,7 @@ pub(crate) fn restore_effort_from_meta(
 fn catalog_unavailable(base: &str, reason: &str) -> String {
     format!(
         "无法从 {base} 读取模型目录（{reason}）；模型名不再有内置默认值 —— \
-         请显式设置 YUSHAN_MODEL，或在 TUI 里用 `/model <provider>/<name>` 指定"
+         请用 `--model <name>` 指定，或在 TUI 里用 `/model <provider>/<name>` 指定"
     )
 }
 
@@ -1762,10 +1824,11 @@ fn ensure_configured(
         return Ok(());
     }
     eprintln!("Error: No model configured.");
-    eprintln!("Set environment variables:");
-    eprintln!("  YUSHAN_API_BASE  — API endpoint URL");
-    eprintln!("  YUSHAN_API_KEY   — API authentication key");
-    eprintln!("  YUSHAN_MODEL     — Model name (unset: 取该端点 /v1/models 的第一条)");
+    eprintln!("Add a provider to ~/.yushan/config.toml:");
+    eprintln!("  [providers.deepseek]");
+    eprintln!("  api_base = \"https://api.deepseek.com\"");
+    eprintln!("  api_key = \"sk-…\"");
+    eprintln!("  model = \"deepseek-chat\"");
     eprintln!("Or run in interactive mode and use /login to configure.");
     // 已打开的 debug 文件也必须收尾（`run_end`），再走统一退出路径。
     if let Some(sink) = debug.as_mut() {
@@ -2588,7 +2651,10 @@ fn open_wiring(
     resume_path: Option<&Path>,
     sessions_dir: &Path,
 ) -> Result<(Wiring, mpsc::Receiver<Envelope>, ChannelStatsHandle), Box<dyn std::error::Error>> {
-    let (sink, rx) = ChannelSink::new(channel_capacity(), LifecyclePolicy::StopWhenConsumerGone);
+    let (sink, rx) = ChannelSink::new(
+        channel_capacity(config.channel_capacity()),
+        LifecyclePolicy::StopWhenConsumerGone,
+    );
     let stats_handle = sink.stats_handle();
     let model = config.build_model();
     let wiring = rt.block_on(async {
@@ -2684,7 +2750,7 @@ fn run_interactive(
     rt: tokio::runtime::Runtime,
     config: config::Config,
     state_store: state::StateStore,
-    // 启动期从 `state.json` 解析出的主题，只是 view₀ 的初值：运行期真值在 UI 侧。
+    // 启动期从 `state.toml` 解析出的主题，只是 view₀ 的初值：运行期真值在 UI 侧。
     theme: ThemeKind,
     agent: Agent,
     subagent: subagent::SubagentSetup,
@@ -2701,6 +2767,7 @@ fn run_interactive(
     model_trace: Option<debug_log::ModelTraceRouter>,
     tool_specs: Vec<(String, usize)>,
     backgrounds: Option<crate::backgrounds::BackgroundContext>,
+    channel: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 1. 事件出口：有界信道 + 既定 policy（R7 的阻塞早退不影响它 —— 没 turn 就没有事件）。
 
@@ -2710,7 +2777,7 @@ fn run_interactive(
     let (mut wiring, sink_rx, _) =
         open_wiring(&rt, &config, resume_path.as_deref(), &sessions_dir)?;
     attach_background_context(&mut wiring);
-    persist_channel(&rt, &mut wiring);
+    persist_channel(&rt, &mut wiring, channel.as_deref());
     // 清单真值跟随本会话的落盘文件（新会话路径只有 `Wiring` 建好才知道）。
     factory.todo().retarget(wiring.session_path());
     let startup_hint = with_session_recovery_hint(startup_hint, wiring.take_recovery());
@@ -2958,6 +3025,7 @@ fn run_one_shot(
     memory: Option<&ys_tools_memory::MemoryStore>,
     hint: Option<&str>,
     worktree_handle: &app_loop::WorktreeHandle,
+    channel: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 无 TUI → 启动期降级提示照旧走 stderr（设计 §5 输出三分）。
     if let Some(hint) = hint {
@@ -2967,7 +3035,7 @@ fn run_one_shot(
     let (raw_task, task) = raw_and_expanded_task(task, &config.skills);
     let (mut wiring, mut rx, stats_handle) = open_wiring(rt, config, resume_path, sessions_dir)?;
     attach_background_context(&mut wiring);
-    persist_channel(rt, &mut wiring);
+    persist_channel(rt, &mut wiring, channel);
     // `remember` 的 `source` 取当前会话 id：不挂后台上下文的入口由这里同步。
     factory.sync_session(ys_wiring::session_id_for(wiring.session_path()));
     if let Some(recovery) = wiring.take_recovery() {
@@ -3185,6 +3253,7 @@ fn build_factory(
     workspace: &Path,
     roles: std::sync::Arc<Vec<crate::roles::RoleDef>>,
     no_sandbox: bool,
+    channel: Option<&str>,
 ) -> (
     assembly::AgentFactory,
     Option<std::sync::Arc<ys_tools_memory::MemoryStore>>,
@@ -3208,10 +3277,15 @@ fn build_factory(
         Some(context) => factory.with_backgrounds(context.clone()),
         None => factory,
     };
-    // 信道只由外部通道声明（如 weixin 桥的 `YUSHAN_CHANNEL`）；终端下路为空，提示词一字不变。
-    let factory = factory.with_channel(config::channel_from_env());
-    // `--no-sandbox` ⇒ `Some("off")`（压过 `YUSHAN_SANDBOX` 与 `config.json` 的 sandbox 键）。
+    // 信道只由外部通道声明（如 weixin 桥的 `--channel weixin`）；终端下路为空，提示词一字不变。
+    let factory = factory.with_channel(config::normalize_channel(channel));
+    // `--no-sandbox` ⇒ `Some("off")`（压过 `config.toml` 的 sandbox 键）。
     let factory = factory.with_sandbox_override(no_sandbox.then(|| "off".to_string()));
+    let factory = factory.with_result_budget(
+        config
+            .result_budget_bytes()
+            .unwrap_or(ys_tool::READ_RESULT_BUDGET_BYTES),
+    );
     (factory, memory)
 }
 
@@ -3230,18 +3304,6 @@ fn print_early_mode(mode: &Mode) {
         );
         exit_with_debug(&mut None, 0);
     }
-}
-
-/// 启动配置：env → 已保存凭证 → `~/.yushan/config.json` 的用户覆盖。
-fn load_startup_config() -> Result<config::Config, String> {
-    let mut config = config::Config::from_env()?;
-    // 从 auth.json 加载已保存的凭证
-    config.registry.load_auth();
-    // 读 `~/.yushan/config.json` 的用户覆盖（路径由调用方解析后传入，取不到就跳过：文件不存在是常态，不是故障）。
-    if let Some(path) = config::Config::default_user_config_path() {
-        config.load_user_config(&path);
-    }
-    Ok(config)
 }
 
 /// `worktree` 子命令的分流结果（`None` 字段 = 共享工作区）。
@@ -3368,7 +3430,7 @@ fn restore_resume_workspace(
     }
 }
 
-/// 启动期扫描的产物：skill 目录、角色与启动角色、state.json 与主题。
+/// 启动期扫描的产物：skill 目录、角色与启动角色、state.toml 与主题。
 struct StartupScan {
     skill_diags: Vec<String>,
     catalogue: skills::Catalogue,
@@ -3380,11 +3442,12 @@ struct StartupScan {
     theme: ThemeKind,
 }
 
-/// 启动期扫描 skill / 角色并读 `state.json`；诊断不在这里打印，走启动期提示通道。
+/// 启动期扫描 skill / 角色并读 `state.toml`；诊断不在这里打印，走启动期提示通道。
 fn scan_startup(
     config: &mut config::Config,
     agent_flag: Option<&str>,
     resume_meta: Option<&ys_session::SessionMeta>,
+    state_path: PathBuf,
 ) -> StartupScan {
     // 启动期扫描 skill：根顺序即优先级（project 在前）。
     let skill_roots = config::Config::default_skill_roots(&config.cwd);
@@ -3400,10 +3463,10 @@ fn scan_startup(
     let roles: std::sync::Arc<Vec<crate::roles::RoleDef>> = std::sync::Arc::new(role_defs);
     let start_role_def = resolve_start_role(config, &roles, resume_meta, agent_flag);
 
-    // 从 state.json 加载已保存的会话状态
-    let state_store = state::StateStore::new();
+    // 从 state.toml 加载已保存的会话状态（路径来自 `--config` 派生）
+    let state_store = state::StateStore::with_path(state_path);
     let saved_state = state_store.load();
-    // 主题是全局偏好（`/new` 不重置、`/resume` 不跟会话变）⇒ 只从 `state.json` 取，不看 resume meta。
+    // 主题是全局偏好（`/new` 不重置、`/resume` 不跟会话变）⇒ 只从 `state.toml` 取，不看 resume meta。
     let theme: ThemeKind = saved_state
         .theme
         .as_deref()
@@ -3436,16 +3499,22 @@ fn configure_model_factories(
     model_trace
 }
 
-/// 启动期模型解析：按优先级链写回 `config`（env 凭证 > resume meta > state.json > 首个有凭证）、恢复思考档位，并在缺模型名时拉一次目录；返回目录不可用时的降级提示。
+/// 启动期模型解析：按优先级链写回 `config`（`config.toml` 的 `[providers]` / resume meta / `state.toml` / 首个有凭证）、恢复思考档位，并在缺模型名时拉一次目录；返回目录不可用时的降级提示。
 fn resolve_startup_models(
     rt: &tokio::runtime::Runtime,
     config: &mut config::Config,
     resume_meta: Option<&ys_session::SessionMeta>,
     saved_state: &state::AppState,
     interactive: bool,
+    cli_model: Option<&str>,
 ) -> Result<Option<String>, String> {
     if let Some(choice) = resolve_model_from_meta(config, resume_meta, Some(saved_state)) {
         crate::apply_model_choice(config, choice);
+    }
+    // `--model <name>` 是显式旗标，**压过**上面恢复出的所有档（resume meta / state.toml / 首个有凭证）。
+    if let Some(model) = cli_model {
+        config.user_model = Some(model.to_string());
+        config.model = model.to_string();
     }
     // 思考档位随会话恢复，必须在 model factory 注册与首次 `build_model()` 之前。
     restore_effort_from_meta(config, resume_meta);
@@ -3511,19 +3580,24 @@ fn assemble_startup(
     catalog_hint: Option<String>,
     worktree: &WorktreeStartup,
     no_sandbox: bool,
+    channel: Option<&str>,
+    paths: &ys_config::ConfigPaths,
 ) -> Result<StartupAssembly, Box<dyn std::error::Error>> {
     let workspace = config.cwd.clone();
-    // web 配置与模型配置无关：搜索后端取自 `config.json` 的 `websearch` 段，落盘目录解析一次冻结。
-    let (fetched, fetched_note) = ys_tools_web::resolve_fetched_dir();
+    // web 配置与模型配置无关：搜索后端取自 `config.toml` 的 `websearch` 段，落盘目录来自 `ConfigPaths`。
+    let (fetched, fetched_note) = ys_tools_web::resolve_fetched_dir(Some(&paths.fetched));
     let web = WebConfig::from_config(config.websearch().clone(), fetched, fetched_note);
     // 清理只在启动期显式发生一次，不进工厂：工厂每次 `build`（含 `/resume` 重建）都会跑，清理塞进去会重复删用户数据。
     sweep_fetched(&web, FETCHED_MAX_AGE);
-    let subagents_dir = std::sync::Arc::new(subagent::SubagentsDir::resolve());
-    // 产物目录清理：只清 Primary 档的超龄文件（`YUSHAN_SUBAGENTS_DIR` 只写不删）。
+    let subagents_dir = std::sync::Arc::new(subagent::SubagentsDir::from_paths(
+        paths.subagents.clone(),
+        paths.explicit.contains(&"subagents"),
+    ));
+    // 产物目录清理：只清 Primary 档的超龄文件（`[paths].subagents` 显式指定则只写不删）。
     subagents_dir.sweep_old();
 
     // 后台命令上下文：注册表建一次随工厂冻结、随接线器共享，会话 id 住共享槽（工具表是建表期产物，id 只能运行时读）。
-    let bg_root = BackgroundTasks::default_root();
+    let bg_root = paths.bg.clone();
     let backgrounds = if interactive {
         let tasks = std::sync::Arc::new(BackgroundTasks::new(bg_root.clone(), BgLimits::default()));
         // 完成正文的渲染回调（进程级装一次）：未装载时清扫不投递（回 `Pending`）。
@@ -3554,6 +3628,7 @@ fn assemble_startup(
         &workspace,
         roles,
         no_sandbox,
+        channel,
     );
     // 清单真值的生产路径句柄：`todo` 工具持的就是这份 `Arc`（`Arc` 身份不变，改名不影响已发出的句柄）。
     let todo_store = factory.todo();
@@ -3607,6 +3682,43 @@ fn assemble_startup(
     })
 }
 
+/// 启动期路径与配置：派生落点 → 旧 json 迁移 → `[paths]` 覆盖 → 日志槽 / 工作树根 → 读 `config.toml`。
+fn init_startup_paths_and_config(
+    args: &Args,
+) -> Result<(ys_config::ConfigPaths, Option<String>, config::Config), Box<dyn std::error::Error>> {
+    // 路径派生 + 旧 json 迁移 + 读 `config.toml`（不读任何环境变量）。
+    let mut paths = ys_config::ConfigPaths::resolve(args.config.as_deref());
+    for note in ys_config::ensure_migrated(&paths) {
+        logging::log(&note);
+    }
+    // `[paths]` 覆盖项（绝对路径才收）在迁移之后读：日志目录也要跟着它。
+    if let Ok(doc) = ys_config::ConfigDocument::parse(
+        &std::fs::read_to_string(&paths.config).unwrap_or_default(),
+    ) {
+        paths.apply_overrides(&doc);
+    }
+    logging::set_log_dir(
+        paths.logs.clone(),
+        if args.config.is_some() || paths.explicit.contains(&"logs") {
+            logging::LogDirSource::Override
+        } else {
+            logging::LogDirSource::Default
+        },
+    );
+    worktree::set_worktrees_root(paths.worktrees.clone());
+    let channel = config::normalize_channel(args.channel.as_deref());
+    let mut config = config::Config::from_paths(&paths)?;
+    if let Some(model) = args.model.as_deref() {
+        config.model = model.to_string();
+    }
+    // `[logging]` 段写进 debug 进程级槽：`debug_enabled` / `ArgsMode` 此后不再读 env。
+    debug_log::set_debug_config(
+        config.logging_debug().unwrap_or(true),
+        debug_log::ArgsMode::parse(config.logging_debug_args()),
+    );
+    Ok((paths, channel, config))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 模式与 `--resume` 必须在一切之前确定（决定事件消费者 / sink / 会话形态）。
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -3614,7 +3726,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     print_early_mode(&args.mode);
 
-    let mut config = load_startup_config()?;
+    let (paths, channel, mut config) = init_startup_paths_and_config(&args)?;
 
     // 共享工作区（进程启动目录）：必须在 `attach` 改写 `config.cwd` 之前捕获 —— 会话内切回「无工作区记录」的会话时只能用它。
     let shared_workspace = config.cwd.clone();
@@ -3631,7 +3743,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     debug_log::sweep_default_logs(resolved_log_dir.as_ref());
 
     // 会话目录 + `--resume` 解析必须在模型解析与 skill 扫描之前：meta 参与模型选择，且其工作区要在此注入 `config.cwd`。
-    let sessions_dir = sessions_dir();
+    let sessions_dir = paths.sessions.clone();
     let (resume_path, resume_meta) = resolve_resume(&args.resume, &sessions_dir);
 
     restore_resume_workspace(
@@ -3641,11 +3753,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut config,
     );
 
-    let scan = scan_startup(&mut config, args.agent.as_deref(), resume_meta.as_ref());
+    let scan = scan_startup(
+        &mut config,
+        args.agent.as_deref(),
+        resume_meta.as_ref(),
+        paths.state.clone(),
+    );
 
-    // 模型解析（env 完整凭证 > resume meta > state.json > 首个有凭证），整条链是纯函数供启动期与运行期 `/resume` 共用。
+    // 模型解析（完整凭证 > resume meta > state.toml > 首个有凭证），整条链是纯函数供启动期与运行期 `/resume` 共用。
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(worker_threads())
+        .worker_threads(worker_threads(config.worker_threads()))
         .enable_all()
         .build()?;
 
@@ -3655,14 +3772,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         resume_meta.as_ref(),
         &scan.saved_state,
         matches!(args.mode, Mode::Interactive),
+        args.model.as_deref(),
     )?;
 
     // 窗口配置接线必须在 provider 恢复之后（`context_window()` 按 `config.model` 查表，恢复逻辑会改写它）。
     let limits = resolve_limits(&config);
     let model_trace = configure_model_factories(&mut config, args.debug);
 
-    // 装配工厂与 agent（工具表 / `working_dir` / system prompt 三者同源于 `workspace`）。
-    let mut asm = assemble_startup(
+    let asm = assemble_startup(
         &config,
         matches!(args.mode, Mode::Interactive),
         scan.catalogue,
@@ -3675,8 +3792,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         catalog_hint,
         &worktree,
         args.no_sandbox,
+        channel.as_deref(),
+        &paths,
     )?;
 
+    dispatch_mode(
+        args,
+        rt,
+        config,
+        scan.state_store,
+        scan.theme,
+        asm,
+        resume_path,
+        sessions_dir,
+        shared_workspace,
+        resolved_log_dir,
+        model_trace,
+        channel,
+    )
+}
+
+/// 按模式分派：`-p` / `--json` 走一次性，其余走 TUI（`Help` / `Version` 已在 `main` 早退）。
+#[allow(clippy::too_many_arguments)]
+fn dispatch_mode(
+    args: Args,
+    rt: tokio::runtime::Runtime,
+    config: config::Config,
+    state_store: state::StateStore,
+    theme: ThemeKind,
+    mut asm: StartupAssembly,
+    resume_path: Option<PathBuf>,
+    sessions_dir: PathBuf,
+    shared_workspace: PathBuf,
+    resolved_log_dir: Option<logging::LogDir>,
+    model_trace: Option<debug_log::ModelTraceRouter>,
+    channel: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let json = matches!(&args.mode, Mode::Json(_));
     match args.mode {
         Mode::Print(task) | Mode::Json(task) => run_one_shot(
@@ -3698,14 +3849,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             asm.memory.as_deref(),
             asm.hint.as_deref(),
             &asm.worktree_handle,
+            channel.as_deref(),
         )?,
         Mode::Interactive => {
             // TUI 模式下提示走 transcript 而非 stderr：起屏前写 stderr 的行会在退出 alt-screen 后成为残渣。
             run_interactive(
                 rt,
                 config,
-                scan.state_store,
-                scan.theme,
+                state_store,
+                theme,
                 asm.agent,
                 asm.subagent,
                 asm.factory,
@@ -3720,13 +3872,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 model_trace,
                 asm.tool_specs,
                 asm.backgrounds,
+                channel,
             )?;
         }
         // `main` 在 `parse_args` 之后立即打印并退出，不应到达此处。
         Mode::Help => unreachable!("Help 已由 main 提前处理，不应到达此处"),
         Mode::Version => unreachable!("Version 已由 main 提前处理，不应到达此处"),
     }
-
     Ok(())
 }
 
@@ -3756,15 +3908,14 @@ mod tests {
         dir
     }
 
-    /// `log_line` 只写传入的冻结路径，绝不回头读 `YUSHAN_LOG_DIR`（写入点多在装配之后，环境可能已被别的线程改掉）。
+    /// `log_line` 只写传入的冻结路径，绝不回头读日志槽（写入点多在装配之后，槽可能已被改掉）。
     #[test]
     fn log_line_writes_only_the_frozen_path() {
         let _guard = env_lock();
         let frozen = unique_tmp_dir("log_frozen");
         let bait = unique_tmp_dir("log_bait");
-        let _env = EnvRestore::capture(&[crate::logging::LOG_DIR_ENV]);
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var(crate::logging::LOG_DIR_ENV, &bait) };
+        let _slot =
+            crate::logging::LogDirGuard::set(bait.clone(), crate::logging::LogDirSource::Override);
 
         let target = frozen.join("yushan.log");
         log_line(Some(&target), "frozen-line");
@@ -3784,14 +3935,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bait);
     }
 
-    /// `log_line(None, ..)` 静默跳过，不从环境变量兜底（否则「不落诊断」这个契约无法表达）。
+    /// `log_line(None, ..)` 静默跳过，不从日志槽兜底（否则「不落诊断」这个契约无法表达）。
     #[test]
     fn log_line_none_writes_nothing() {
         let _guard = env_lock();
         let bait = unique_tmp_dir("log_none");
-        let _env = EnvRestore::capture(&[crate::logging::LOG_DIR_ENV]);
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var(crate::logging::LOG_DIR_ENV, &bait) };
+        let _slot =
+            crate::logging::LogDirGuard::set(bait.clone(), crate::logging::LogDirSource::Override);
 
         log_line(None, "should-not-appear");
 
@@ -4013,6 +4163,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
     }
@@ -4030,6 +4183,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
     }
@@ -4047,6 +4203,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
     }
@@ -4206,26 +4365,27 @@ mod tests {
         }
     }
 
-    /// 帮助文案：15 个 `YUSHAN_*` 环境变量名 + 另外两个目录覆盖。
+    /// 帮助文案：配置文件段名与三个新旗标都在，且不再提任何已删的 `YUSHAN_*` 环境变量。
     #[test]
-    fn help_text_lists_env_vars() {
+    fn help_text_lists_config_sections() {
         let text = help::help_text();
-        for var in [
-            "YUSHAN_API_BASE",
-            "YUSHAN_API_KEY",
-            "YUSHAN_MODEL",
-            "YUSHAN_REASONING_EFFORT",
-            "YUSHAN_CHANNEL_CAPACITY",
-            "YUSHAN_SESSIONS_DIR",
-            "YUSHAN_LOG_DIR",
-            "YUSHAN_DEBUG",
-            "YUSHAN_DEBUG_ARGS",
-            "YUSHAN_FETCHED_DIR",
-            "YUSHAN_SUBAGENTS_DIR",
-            "YUSHAN_WORKTREES_DIR",
+        for needle in [
+            "--config <path>",
+            "--channel <name>",
+            "--model <name>",
+            "[providers.<name>]",
+            "[websearch]",
+            "[paths]",
+            "[logging]",
+            "[runtime]",
+            "config.toml",
         ] {
-            assert!(text.contains(var), "缺环境变量 {var}：\n{text}");
+            assert!(text.contains(needle), "缺 {needle}：\n{text}");
         }
+        assert!(
+            !text.contains("YUSHAN_"),
+            "帮助文案不得再提已删的 YUSHAN_* 环境变量：\n{text}"
+        );
     }
 
     /// 帮助文案：斜杠命令名与总行数区间（防空壳 / 失控膨胀）。
@@ -4270,6 +4430,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
         assert_eq!(
@@ -4282,6 +4445,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
     }
@@ -4299,6 +4465,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
         // 既有语义不破：`--help` 从来不是 flag（仅首位置判定，且此处非 `--stats`）。
@@ -4312,6 +4481,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
     }
@@ -4323,6 +4495,31 @@ mod tests {
         assert!(err.contains("-p"), "err = {err}");
         let err = parse_args(&s(&["--json", "--stats"])).unwrap_err();
         assert!(err.contains("--json"), "err = {err}");
+    }
+
+    /// 任务文本一旦开始便逐字保留：其后的 flag 字面量不再被解析；拼错的 flag 仍报错。
+    #[test]
+    fn parse_task_text_keeps_flag_literals() {
+        // flag 区之后：任务文本逐字保留（`--resume` 落进文本就不再是 flag）。
+        assert_eq!(
+            parse_args(&s(&["-p", "hi", "--resume=x"])).unwrap(),
+            Args {
+                mode: Mode::Print("hi --resume=x".into()),
+                stats: false,
+                debug: false,
+                resume: Resume::New,
+                agent: None,
+                no_sandbox: false,
+                worktree: None,
+                config: None,
+                channel: None,
+                model: None,
+            }
+        );
+
+        // 拼错的 flag 仍报错。
+        assert!(parse_args(&s(&["--nope"])).is_err());
+        assert!(parse_args(&s(&["--resum=x"])).is_err());
     }
 
     /// 解析矩阵：三模式 × `--resume [<id>]` / `--stats`（含两种 flag 顺序）；任务文本逐字保留，未知 flag 与旧 `=` 形态都报错。
@@ -4339,6 +4536,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
         assert_eq!(
@@ -4351,6 +4551,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
         // `=` 形态已移除 ⇒ 报错（不再静默降级）。
@@ -4370,6 +4573,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
 
@@ -4384,6 +4590,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
 
@@ -4398,6 +4607,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
         assert_eq!(
@@ -4410,26 +4622,137 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: None,
+                config: None,
+                channel: None,
+                model: None,
             }
         );
+    }
 
-        // flag 区之后：任务文本逐字保留（`--resume` 落进文本就不再是 flag）。
+    /// `--config` 派生全部落点（含 `[paths]` 覆盖）：`~/.yushan` 一个都不碰。
+    #[test]
+    fn config_paths_cover_all_dirs_and_apply_overrides() {
+        let _guard = env_lock();
+        let dir = unique_tmp_dir("cfg_paths");
+        let cfg = dir.join("my.toml");
+        std::fs::write(
+            &cfg,
+            "[paths]\nlogs = \"/tmp/override-logs\"\nrelative = \"ignored\"\n",
+        )
+        .unwrap();
+        let mut paths = ys_config::ConfigPaths::resolve(Some(&cfg));
+        assert_eq!(paths.sessions, dir.join("sessions"));
+        assert_eq!(paths.worktrees, dir.join("worktrees"));
+        assert_eq!(paths.subagents, dir.join("subagents"));
+        assert_eq!(paths.state, dir.join("state.toml"));
+
+        let doc =
+            ys_config::ConfigDocument::parse(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        paths.apply_overrides(&doc);
+        assert_eq!(paths.logs, PathBuf::from("/tmp/override-logs"));
+        assert!(paths.explicit.contains(&"logs"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 反证：设了 `YUSHAN_*` 环境变量也不生效（配置只认 `config.toml` 与旗标）。
+    #[test]
+    fn env_vars_are_ignored() {
+        let _guard = env_lock();
+        let _env = EnvRestore::capture(&[
+            "YUSHAN_MODEL",
+            "YUSHAN_API_KEY",
+            "YUSHAN_API_BASE",
+            "YUSHAN_CHANNEL",
+            "YUSHAN_SESSIONS_DIR",
+        ]);
+        // SAFETY: 持有 env_lock。
+        unsafe {
+            std::env::set_var("YUSHAN_MODEL", "env-model");
+            std::env::set_var("YUSHAN_API_KEY", "sk-env");
+            std::env::set_var("YUSHAN_API_BASE", "https://env.example");
+            std::env::set_var("YUSHAN_CHANNEL", "env-channel");
+            std::env::set_var("YUSHAN_SESSIONS_DIR", "/tmp/env-sessions");
+        }
+
+        let dir = unique_tmp_dir("env_ignored");
+        let paths = ys_config::ConfigPaths::resolve(Some(&dir.join("config.toml")));
+        let config = config::Config::from_paths(&paths).unwrap();
+        assert_eq!(config.model, "", "YUSHAN_MODEL 不得生效");
+        assert!(config.api_key.is_none(), "YUSHAN_API_KEY 不得生效");
+        assert!(config.api_base.is_none(), "YUSHAN_API_BASE 不得生效");
         assert_eq!(
-            parse_args(&s(&["-p", "hi", "--resume=x"])).unwrap(),
-            Args {
-                mode: Mode::Print("hi --resume=x".into()),
-                stats: false,
-                debug: false,
-                resume: Resume::New,
-                agent: None,
-                no_sandbox: false,
-                worktree: None,
-            }
+            paths.sessions,
+            dir.join("sessions"),
+            "YUSHAN_SESSIONS_DIR 不得生效"
         );
+        assert!(config::normalize_channel(None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // 拼错的 flag 仍报错。
-        assert!(parse_args(&s(&["--nope"])).is_err());
-        assert!(parse_args(&s(&["--resum=x"])).is_err());
+    /// `--config` / `--channel` / `--model` 在顶层、`-p`、`--json`、`worktree` 四形态都生效；`=` 形态报错。
+    #[test]
+    fn parse_config_channel_model_flags_in_all_modes() {
+        // 顶层（TUI）。
+        let a = parse_args(&s(&[
+            "--config",
+            "/tmp/x/config.toml",
+            "--channel",
+            "weixin",
+            "--model",
+            "m1",
+        ]))
+        .unwrap();
+        assert_eq!(a.config.as_deref(), Some(Path::new("/tmp/x/config.toml")));
+        assert_eq!(a.channel.as_deref(), Some("weixin"));
+        assert_eq!(a.model.as_deref(), Some("m1"));
+        assert_eq!(a.mode, Mode::Interactive);
+
+        // `-p` 的 flag 区。
+        let a = parse_args(&s(&[
+            "-p",
+            "--config",
+            "/tmp/x/config.toml",
+            "--channel",
+            "weixin",
+            "--model",
+            "m1",
+            "do",
+        ]))
+        .unwrap();
+        assert_eq!(a.config.as_deref(), Some(Path::new("/tmp/x/config.toml")));
+        assert_eq!(a.channel.as_deref(), Some("weixin"));
+        assert_eq!(a.model.as_deref(), Some("m1"));
+        assert_eq!(a.mode, Mode::Print("do".into()));
+
+        // `--json` 的 flag 区。
+        let a = parse_args(&s(&["--json", "--config", "/tmp/x/config.toml", "do"])).unwrap();
+        assert_eq!(a.config.as_deref(), Some(Path::new("/tmp/x/config.toml")));
+        assert_eq!(a.mode, Mode::Json("do".into()));
+
+        // `worktree` 子命令继承新旗标（在动词前）。
+        let a = parse_args(&s(&[
+            "--config",
+            "/tmp/x/config.toml",
+            "--channel",
+            "weixin",
+            "--model",
+            "m1",
+            "worktree",
+            "create",
+            "x",
+        ]))
+        .unwrap();
+        assert_eq!(a.config.as_deref(), Some(Path::new("/tmp/x/config.toml")));
+        assert_eq!(a.channel.as_deref(), Some("weixin"));
+        assert_eq!(a.model.as_deref(), Some("m1"));
+        assert_eq!(a.worktree, Some(WorktreeCmd::Create(Some("x".into()))));
+
+        // `=` 形态报错并提示空格形态。
+        let err = parse_args(&s(&["--config=/tmp/x/config.toml"])).unwrap_err();
+        assert!(err.contains("空格形态"), "err = {err}");
+        // 缺值报错。
+        assert!(parse_args(&s(&["--channel"])).is_err());
+        assert!(parse_args(&s(&["--model"])).is_err());
     }
 
     /// `worktree` 子命令解析：四动词 + 名参可省 + 未知动词 / 缺名 ⇒ Err。
@@ -4445,6 +4768,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: Some(WorktreeCmd::Create(Some("x".into()))),
+                config: None,
+                channel: None,
+                model: None,
             }
         );
         assert_eq!(
@@ -4502,6 +4828,9 @@ mod tests {
                 agent: None,
                 no_sandbox: false,
                 worktree: Some(WorktreeCmd::Attach(Some("feat".into()))),
+                config: None,
+                channel: None,
+                model: None,
             }
         );
         assert_eq!(
@@ -4687,7 +5016,7 @@ mod tests {
         // `from_env` 会 `getenv` 凭证 key，须与并发改写 env 的测试串行；追问开关默认关 ⇒ 第二回合只可能来自清单判据。
         let config = {
             let _guard = crate::test_env::env_lock();
-            let mut c = config::Config::from_env().unwrap();
+            let mut c = config::Config::blank();
             c.set_log_path(Some(log_dir.join("yushan.log")));
             c
         };
@@ -4824,32 +5153,24 @@ mod tests {
         );
     }
 
-    /// worker 线程数：默认 `min(核数, 上限)`，env 可覆盖但被 clamp 到 `[1, 上限]`；写错不会报错，只是默默多花内存（每线程一份栈 + 一份 arena）。
+    /// worker 线程数：默认 `min(核数, 上限)`，`[runtime].worker_threads` 可覆盖但被 clamp 到 `[1, 上限]`。
     #[test]
     fn worker_threads_defaults_to_available_and_clamps_override() {
-        let _guard = crate::test_env::env_lock();
-        let _env = crate::test_env::EnvRestore::capture(&[WORKER_THREADS_ENV]);
         let available = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
 
-        // 未设 env ⇒ `min(核数, 上限)`。
-        unsafe { std::env::remove_var(WORKER_THREADS_ENV) };
-        assert_eq!(worker_threads(), available.min(MAX_WORKER_THREADS));
+        // 未配置 ⇒ `min(核数, 上限)`。
+        assert_eq!(worker_threads(None), available.min(MAX_WORKER_THREADS));
 
         // 未超上限的显式值原样采用（本机核数很多时也要能压到 4）。
-        unsafe { std::env::set_var(WORKER_THREADS_ENV, "4") };
-        assert_eq!(worker_threads(), 4);
+        assert_eq!(worker_threads(Some(4)), 4);
 
         // 超过上限 ⇒ clamp（**不得**放大）。
-        unsafe { std::env::set_var(WORKER_THREADS_ENV, "64") };
-        assert_eq!(worker_threads(), MAX_WORKER_THREADS);
+        assert_eq!(worker_threads(Some(64)), MAX_WORKER_THREADS);
 
-        // 0 / 非数字 ⇒ 回落默认，而不是 panic 或起 0 个线程（`Builder` 会 assert）。
-        unsafe { std::env::set_var(WORKER_THREADS_ENV, "0") };
-        assert_eq!(worker_threads(), available.min(MAX_WORKER_THREADS));
-        unsafe { std::env::set_var(WORKER_THREADS_ENV, "not-a-number") };
-        assert_eq!(worker_threads(), available.min(MAX_WORKER_THREADS));
+        // 0 ⇒ clamp 到下限 1，而不是起 0 个线程（`Builder` 会 assert）。
+        assert_eq!(worker_threads(Some(0)), 1);
     }
 
     /// 12. `-p` 按序拼接：多个 delta 按序拼成 `"Hello world"`，正文只在 `RunFinished` 时写出一次（`write_calls == 1`），终局即返回不等 sender drop。
@@ -5121,24 +5442,28 @@ mod tests {
         }
     }
 
-    /// 13b. 一次性模式的 wall-clock 预算：预算时长取自 `config.json` 的 `max_turn_duration_secs`（不得写死），到点则以 `Cancelled` 收场；说明行走 stderr 不在本用例范围。
+    /// 13b. 一次性模式的 wall-clock 预算：预算时长取自 `config.toml` 的 `max_turn_duration_secs`（不得写死），到点则以 `Cancelled` 收场；说明行走 stderr 不在本用例范围。
     #[tokio::test]
     async fn budget_exhaustion_cancels_single_turn() {
         // `Config::from_env` 会 `getenv` 凭证 key，须与并发改写 env 的测试串行。
         let mut config = {
             let _guard = crate::test_env::env_lock();
-            config::Config::from_env().unwrap()
+            config::Config::blank()
         };
 
         let dir = unique_tmp_dir("budget_cancel");
-        let path = dir.join("config.json");
-        std::fs::write(&path, r#"{"max_turn_duration_secs": 1}"#).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            ys_config::json_to_toml_string(&serde_json::json!({"max_turn_duration_secs": 1})),
+        )
+        .unwrap();
         config.load_user_config(&path);
         // 不写死时长：断言取到的正是配置里写的 1s（与写入值绑定）。
         assert_eq!(
             config.max_turn_duration(),
             Duration::from_secs(1),
-            "预算时长必须来自 config.json（max_turn_duration_secs）"
+            "预算时长必须来自 config.toml（max_turn_duration_secs）"
         );
 
         let (sink, mut rx) = ChannelSink::new(
@@ -5271,48 +5596,6 @@ mod tests {
         );
     }
 
-    /// 14. `sessions_dir` 回归（S11b）：无 `HOME` / `USERPROFILE` 且 `YUSHAN_SESSIONS_DIR` 未设时，降级路径必须是**绝对**路径（相对路径会解析到用户仓库）。
-    #[test]
-    fn sessions_dir_fallback_is_absolute_when_home_missing() {
-        let _guard = env_lock();
-        let _env = EnvRestore::capture(&["HOME", "USERPROFILE", "YUSHAN_SESSIONS_DIR"]);
-        // SAFETY: 调用方持有 env_lock，独占这几个 key 的修改。
-        unsafe {
-            std::env::remove_var("HOME");
-            std::env::remove_var("USERPROFILE");
-            std::env::remove_var("YUSHAN_SESSIONS_DIR");
-        }
-
-        let dir = sessions_dir();
-        assert!(
-            dir.is_absolute(),
-            "无主目录时的降级必须是绝对路径（相对路径会落进用户仓库）；got = {}",
-            dir.display()
-        );
-        assert!(
-            !dir.to_string_lossy().contains(".yushan/sessions"),
-            "降级不得退化成相对形态 .yushan/sessions；got = {}",
-            dir.display()
-        );
-        assert!(
-            dir.to_string_lossy().contains("yushan-sessions-"),
-            "降级应是 <temp_dir>/yushan-sessions-<pid>；got = {}",
-            dir.display()
-        );
-
-        // 主目录存在时仍走主目录档（绝对路径）——确认改动没有把正常路径也换掉（SAFETY: 同上，仍持锁）。
-        let home = unique_tmp_dir("home_probe");
-        unsafe {
-            std::env::set_var("HOME", &home);
-        }
-        let with_home = sessions_dir();
-        assert_eq!(
-            with_home,
-            home.join(".yushan").join("sessions"),
-            "有 HOME 时应走主目录档"
-        );
-    }
-
     /// 15. `sweep_fetched` 的档位 guard：只清 `Primary`，`Override` 档只写不删；「Primary 确实被删」是对照，否则前者可能只是什么都没删。
     #[test]
     fn sweep_fetched_only_cleans_primary_tier() {
@@ -5326,7 +5609,7 @@ mod tests {
         sweep_fetched(&override_web, FETCHED_MAX_AGE);
         assert!(
             override_file.exists(),
-            "Override 档（$YUSHAN_FETCHED_DIR）只写不删 —— 用户点名的目录不得被清理；got = {}",
+            "Override 档（[paths].fetched）只写不删 —— 用户点名的目录不得被清理；got = {}",
             override_file.display()
         );
 
@@ -5398,19 +5681,15 @@ mod tests {
         let _guard = crate::test_env::env_lock();
 
         let dir = unique_tmp_dir("resolve_limits");
-        let path = dir.join("config.json");
+        let path = dir.join("config.toml");
         std::fs::write(
             &path,
-            r#"{
-                "context_window": { "resolve-limits-model": 262144 },
-                "compaction": { "trigger_ratio": 0.5, "keep_ratio": 0.25 },
-                "max_rounds": 42
-            }"#,
+            "max_rounds = 42\n\n[context_window]\nresolve-limits-model = 262144\n\n[compaction]\ntrigger_ratio = 0.5\nkeep_ratio = 0.25\n",
         )
         .unwrap();
 
-        // `model` 随即被覆盖，环境里的 `YUSHAN_MODEL` 影响不到断言；但 `getenv` 仍须与改写该 key 的测试串行。
-        let mut config = config::Config::from_env().unwrap();
+        // `model` 随即被覆盖；`getenv` 仍须与改写同一 key 的测试串行。
+        let mut config = config::Config::blank();
         config.model = "resolve-limits-model".into();
         config.load_user_config(&path);
 
@@ -5445,7 +5724,7 @@ mod tests {
         );
         assert_eq!(
             limits.max_rounds, 42,
-            "max_rounds 必须来自 config（config.json 的显式值）"
+            "max_rounds 必须来自 config（config.toml 的显式值）"
         );
         assert_eq!(
             limits.max_rounds,
@@ -5455,13 +5734,13 @@ mod tests {
 
         // 缺省回落 `u32::MAX`（= 不设）；断言取值与库默认（10）不同，避免恒真。
         let dir_default = unique_tmp_dir("resolve_limits_default");
-        let path_default = dir_default.join("config.json");
+        let path_default = dir_default.join("config.toml");
         std::fs::write(
             &path_default,
-            r#"{ "context_window": { "resolve-limits-model": 262144 } }"#,
+            "[context_window]\nresolve-limits-model = 262144\n",
         )
         .unwrap();
-        let mut config_default = config::Config::from_env().unwrap();
+        let mut config_default = config::Config::blank();
         config_default.model = "resolve-limits-model".into();
         config_default.load_user_config(&path_default);
         let limits_default = resolve_limits(&config_default);
@@ -5493,64 +5772,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_default);
     }
 
-    /// `stream_interrupt_retries` 可被 `config.json` 覆盖（`0` = 关闭）。
+    /// `stream_interrupt_retries` 可被 `config.toml` 覆盖（`0` = 关闭）。
     #[test]
     fn resolve_limits_reads_stream_interrupt_retries_from_config() {
         let _guard = crate::test_env::env_lock();
 
         for (raw, expect) in [("1", 1u32), ("0", 0), ("3", 3)] {
             let dir = unique_tmp_dir("resolve_limits_stream_retry");
-            let path = dir.join("config.json");
-            std::fs::write(&path, format!(r#"{{ "stream_interrupt_retries": {raw} }}"#)).unwrap();
+            let path = dir.join("config.toml");
+            std::fs::write(&path, format!("stream_interrupt_retries = {raw}\n")).unwrap();
 
-            let mut config = config::Config::from_env().unwrap();
+            let mut config = config::Config::blank();
             config.model = "resolve-limits-model".into();
             config.load_user_config(&path);
 
             assert_eq!(
                 resolve_limits(&config).stream_interrupt_retries,
                 expect,
-                "config.json 的显式值必须生效（raw = {raw}）"
+                "config.toml 的显式值必须生效（raw = {raw}）"
             );
 
             let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-
-    /// 主轮思考开关只认 `YUSHAN_MAIN_THINKING=off`，其余（含 `on`）一律 `None`；默认不干预是承重默认，未设 env 时行为逐字节不变。
-    #[test]
-    fn resolve_limits_reads_main_thinking_env() {
-        let _guard = crate::test_env::env_lock();
-        let _env = EnvRestore::capture(&[config::MAIN_THINKING_ENV]);
-
-        let mut config = config::Config::from_env().unwrap();
-        config.model = "any-model".into();
-
-        // 未设 ⇒ 不干预（SAFETY: 持有 env_lock，独占该 key）。
-        unsafe { std::env::remove_var(config::MAIN_THINKING_ENV) };
-        assert_eq!(
-            resolve_limits(&config).main_disable_thinking,
-            None,
-            "未设 env 时必须是 None（既有行为逐字节不变）"
-        );
-
-        // `off` ⇒ 要求关闭（SAFETY: 同上）。
-        unsafe { std::env::set_var(config::MAIN_THINKING_ENV, "off") };
-        assert_eq!(
-            resolve_limits(&config).main_disable_thinking,
-            Some(true),
-            "off 必须落成要求关闭"
-        );
-
-        // 其他值（含 `on`）⇒ 仍是不干预。
-        for other in ["on", "high", "OFF ", ""] {
-            // SAFETY: 同上。
-            unsafe { std::env::set_var(config::MAIN_THINKING_ENV, other) };
-            assert_eq!(
-                resolve_limits(&config).main_disable_thinking,
-                None,
-                "{other:?} 不是有效值，必须保持不干预"
-            );
         }
     }
 
@@ -5560,9 +5802,15 @@ mod tests {
         let _guard = crate::test_env::env_lock();
 
         let dir = unique_tmp_dir("resolve_limits_budget");
-        let path = dir.join("config.json");
-        std::fs::write(&path, r#"{ "context_window": { "budget-model": 262144 } }"#).unwrap();
-        let mut config = config::Config::from_env().unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            ys_config::json_to_toml_string(
+                &serde_json::json!({ "context_window": { "budget-model": 262144 } }),
+            ),
+        )
+        .unwrap();
+        let mut config = config::Config::blank();
         config.model = "budget-model".into();
         config.load_user_config(&path);
 
@@ -5585,7 +5833,7 @@ mod tests {
     fn resolve_limits_sets_reminder_thresholds_from_config() {
         let _guard = crate::test_env::env_lock();
 
-        let mut config = config::Config::from_env().unwrap();
+        let mut config = config::Config::blank();
         config.model = "reminder-model".into();
         let limits = resolve_limits(&config);
         assert_eq!(limits.batch_nudge_at_tool_calls, 12, "app 默认 A4 阈值");
@@ -5603,13 +5851,13 @@ mod tests {
 
         // 显式 0 ⇒ 关闭；不得被 app 默认 12 / 60 覆盖。
         let dir = unique_tmp_dir("resolve_limits_reminders_zero");
-        let path = dir.join("config.json");
+        let path = dir.join("config.toml");
         std::fs::write(
             &path,
-            r#"{ "batch_nudge_at_tool_calls": 0, "soft_round_advice_at": 0 }"#,
+            "batch_nudge_at_tool_calls = 0\nsoft_round_advice_at = 0\n",
         )
         .unwrap();
-        let mut config = config::Config::from_env().unwrap();
+        let mut config = config::Config::blank();
         config.model = "reminder-model".into();
         config.load_user_config(&path);
         let limits = resolve_limits(&config);
@@ -5623,7 +5871,7 @@ mod tests {
     #[test]
     fn run_start_records_declared_and_effective_context_window() {
         let _guard = crate::test_env::env_lock();
-        let mut config = config::Config::from_env().unwrap();
+        let mut config = config::Config::blank();
         config.model = "MiniMax-M3".into(); // 内置表声明 1M
 
         let fields = run_start_fields(&config, None, &[]);
@@ -5787,12 +6035,9 @@ mod tests {
     fn run_reading_debug_record_is_written_when_debug_enabled() {
         let dir = unique_tmp_dir("run_reading");
         let _guard = env_lock();
-        let _env = EnvRestore::capture(&[crate::logging::LOG_DIR_ENV, debug_log::DEBUG_ENV]);
-        // SAFETY: 持有 env_lock。
-        unsafe {
-            std::env::set_var(crate::logging::LOG_DIR_ENV, &dir);
-            std::env::set_var(debug_log::DEBUG_ENV, "1");
-        }
+        let _slot =
+            crate::logging::LogDirGuard::set(dir.clone(), crate::logging::LogDirSource::Override);
+        let _cfg = debug_log::DebugConfigGuard::set(true, debug_log::ArgsMode::Head);
 
         let session = dir.join("2026-10-29-reading.jsonl");
         let log_dir = crate::logging::resolve_log_dir().expect("测试日志目录应可解析");
@@ -5824,12 +6069,9 @@ mod tests {
     fn run_reading_debug_record_carries_structured_fields() {
         let dir = unique_tmp_dir("run_reading_fields");
         let _guard = env_lock();
-        let _env = EnvRestore::capture(&[crate::logging::LOG_DIR_ENV, debug_log::DEBUG_ENV]);
-        // SAFETY: 持有 env_lock。
-        unsafe {
-            std::env::set_var(crate::logging::LOG_DIR_ENV, &dir);
-            std::env::set_var(debug_log::DEBUG_ENV, "1");
-        }
+        let _slot =
+            crate::logging::LogDirGuard::set(dir.clone(), crate::logging::LogDirSource::Override);
+        let _cfg = debug_log::DebugConfigGuard::set(true, debug_log::ArgsMode::Head);
 
         let session = dir.join("2026-10-29-reading-fields.jsonl");
         let log_dir = crate::logging::resolve_log_dir().expect("测试日志目录应可解析");
@@ -5958,12 +6200,11 @@ mod tests {
     /// `run_start` 的 `gen_ai.request.reasoning_effort` 记录的是 wire 值（模型级门控与方言折叠之后），不是原始配置值。
     #[test]
     fn run_start_records_wire_reasoning_effort() {
-        let _guard = env_lock();
-        let _env = EnvRestore::capture(&["YUSHAN_REASONING_EFFORT"]);
-        // SAFETY: 持有 env_lock，独占该 key 的修改与恢复。
-        unsafe { std::env::set_var("YUSHAN_REASONING_EFFORT", "xhigh") };
-
-        let mut config = config::Config::from_env().unwrap();
+        let dir = unique_tmp_dir("wire_effort");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "reasoning_effort = \"xhigh\"\n").unwrap();
+        let mut config = config::Config::blank();
+        config.load_user_config(&path);
         assert_eq!(
             config.reasoning_effort(),
             Some("xhigh"),
@@ -6424,7 +6665,7 @@ mod tests {
         assert_eq!(wiring.meta().unwrap().provider.as_deref(), Some("deepseek"));
         assert_eq!(wiring.meta().unwrap().model.as_deref(), Some("m1"));
 
-        // 第二次：provider / model 为 `None`（env 凭证路径下 `config.provider` 恒为 `None`）—— 不得清空；tokens / turns 仍刷新。
+        // 第二次：provider / model 为 `None`（未解析出 provider 时恒为 `None`）—— 不得清空；tokens / turns 仍刷新。
         stats.record(&Usage {
             input_tokens: 4,
             output_tokens: 1,
@@ -6640,7 +6881,7 @@ mod tests {
     fn restore_effort_from_meta_three_states() {
         let mut cfg = {
             let _guard = env_lock();
-            config::Config::from_env().unwrap()
+            config::Config::blank()
         };
         cfg.effort = Some(EffortLevel::Low); // 旧值，必须被覆盖
 
@@ -6766,15 +7007,15 @@ mod tests {
 
     // 运行期 `/resume`：模型解析纯函数 + 启动期顺序（T10 / N4）
 
-    /// 造一份**未配置**（无 env 凭证）的 `Config`，auth 落临时目录。
+    /// 造一份**未配置**（无凭证）的 `Config`，auth 落临时目录。
     fn unconfigured_config(tag: &str) -> (config::Config, PathBuf) {
         let dir = unique_tmp_dir(tag);
-        let mut cfg = config::Config::from_env().unwrap();
+        let mut cfg = config::Config::blank();
         cfg.api_base = None;
         cfg.api_key = None;
         cfg.provider = None;
         cfg.model = "cfg-default-model".into();
-        cfg.registry.set_auth_override(dir.join("auth.json"));
+        cfg.registry.set_auth_override(dir.join("config.toml"));
         (cfg, dir)
     }
 
@@ -6793,12 +7034,12 @@ mod tests {
         m
     }
 
-    /// T10 —— 四档优先级链：env 完整凭证 > meta（provider 须 `auth_for` 命中）> state.json > 首个有凭证者；某档无凭证即降级而非失败。
+    /// T10 —— 四档优先级链：`cfg` 已带完整凭证 > meta（provider 须 `auth_for` 命中）> `state.toml` > 首个有凭证者；某档无凭证即降级而非失败。
     #[test]
     fn resolve_model_from_meta_follows_priority_chain() {
         let _guard = crate::test_env::env_lock();
 
-        // ---- 档 1：env 完整凭证 ⇒ 原样取 cfg（即便 meta 指向别的 provider）。----
+        // ---- 档 1：cfg 已带完整凭证 ⇒ 原样取 cfg（即便 meta 指向别的 provider）。----
         let (mut cfg, dir) = unconfigured_config("rmfm_env");
         cfg.api_base = Some("http://env-base/v1".into());
         cfg.api_key = Some("sk-env".into());
@@ -6814,7 +7055,7 @@ mod tests {
         .expect("env 档应有结果");
         assert_eq!(choice.api_base, "http://env-base/v1");
         assert_eq!(choice.api_key, "sk-env");
-        assert_eq!(choice.model, "env-model", "env 凭证必须压过 meta");
+        assert_eq!(choice.model, "env-model", "cfg 完整凭证必须压过 meta");
         let _ = std::fs::remove_dir_all(&dir);
 
         // ---- 档 2：meta 的 provider + model（provider 须 auth_for 命中）。----
@@ -6860,7 +7101,7 @@ mod tests {
         assert_ne!(choice.model, "ghost-model");
         let _ = std::fs::remove_dir_all(&dir);
 
-        // ---- 档 3：state.json 的 last-active。----
+        // ---- 档 3：state.toml 的 last-active。----
         let (mut cfg, dir) = unconfigured_config("rmfm_state");
         cfg.registry
             .save_auth("deepseek", &auth("http://ds/v1", "sk-ds", "ds-default"))
@@ -7012,7 +7253,7 @@ mod tests {
     fn apply_model_choice_preserves_and_ignores_empty() {
         let _guard = crate::test_env::env_lock();
 
-        // 档 1：env 凭证完整且三格皆空 ⇒ 不写 `user_model`（后续目录采用器还能把 `config.model` 立起来）。
+        // 档 1：cfg 凭证完整且三格皆空 ⇒ 不写 `user_model`（后续目录采用器还能把 `config.model` 立起来）。
         let (mut cfg, dir) = unconfigured_config("amc_preserve");
         cfg.api_base = Some("http://env-base/v1".into());
         cfg.api_key = Some("sk-env".into());
@@ -7052,7 +7293,7 @@ mod tests {
     #[test]
     fn run_start_records_effective_model() {
         let _guard = crate::test_env::env_lock();
-        let mut config = config::Config::from_env().unwrap();
+        let mut config = config::Config::blank();
         config.model = "cfg-default".into();
         config.user_model = Some("user-picked".into());
         let fields = run_start_fields(&config, None, &[]);
@@ -7067,7 +7308,7 @@ mod tests {
     #[test]
     fn adopt_first_catalog_model_takes_first_and_seeds_catalog() {
         let _guard = crate::test_env::env_lock();
-        let mut cfg = config::Config::from_env().unwrap();
+        let mut cfg = config::Config::blank();
         cfg.model = String::new();
 
         let models = vec![
@@ -7103,7 +7344,7 @@ mod tests {
     #[test]
     fn adopt_first_catalog_model_refuses_empty_catalog() {
         let _guard = crate::test_env::env_lock();
-        let mut cfg = config::Config::from_env().unwrap();
+        let mut cfg = config::Config::blank();
         cfg.model = String::new();
 
         assert!(adopt_first_catalog_model(&mut cfg, "https://x/v1", Vec::new()).is_err());
@@ -7115,7 +7356,7 @@ mod tests {
     #[test]
     fn startup_catalog_failure_degrades_only_in_interactive_mode() {
         let _guard = crate::test_env::env_lock();
-        let mut cfg = config::Config::from_env().unwrap();
+        let mut cfg = config::Config::blank();
         cfg.model.clear();
 
         let note = apply_startup_catalog(
@@ -7139,7 +7380,7 @@ mod tests {
         )
         .expect_err("一次性模式缺模型必须早失败");
         assert!(
-            err.contains("YUSHAN_MODEL"),
+            err.contains("--model"),
             "一次性模式的提示要可操作：{err}"
         );
         assert!(cfg.model.is_empty(), "失败路径同样不得写模型名");
@@ -7149,7 +7390,7 @@ mod tests {
     #[test]
     fn startup_catalog_success_adopts_first_and_empty_catalog_degrades() {
         let _guard = crate::test_env::env_lock();
-        let mut cfg = config::Config::from_env().unwrap();
+        let mut cfg = config::Config::blank();
         cfg.model.clear();
 
         let models = vec![provider::ApiModel {
@@ -7185,7 +7426,7 @@ mod tests {
     #[test]
     fn configured_model_requires_non_empty_model_name() {
         let _guard = crate::test_env::env_lock();
-        let mut cfg = config::Config::from_env().unwrap();
+        let mut cfg = config::Config::blank();
         cfg.api_base = Some("https://api.example.com".into());
         cfg.api_key = Some("sk-test".into());
         cfg.model.clear();
@@ -7215,12 +7456,9 @@ mod tests {
         std::fs::write(&log, original).unwrap();
 
         let _guard = env_lock();
-        let _env = EnvRestore::capture(&[crate::logging::LOG_DIR_ENV, debug_log::DEBUG_ENV]);
-        // SAFETY: 持有 env_lock，独占这两个变量。
-        unsafe {
-            std::env::set_var(crate::logging::LOG_DIR_ENV, &dir);
-            std::env::set_var(debug_log::DEBUG_ENV, "0");
-        }
+        let _slot =
+            crate::logging::LogDirGuard::set(dir.clone(), crate::logging::LogDirSource::Override);
+        let _cfg = debug_log::DebugConfigGuard::set(false, debug_log::ArgsMode::Head);
 
         // 关闭 ⇒ `None`（不解析路径、不建文件、不起线程）。
         let log_dir = crate::logging::resolve_log_dir().expect("测试日志目录应可解析");
@@ -7262,12 +7500,9 @@ mod tests {
     async fn json_round_usage_is_additive_and_filtered_output_is_byte_identical() {
         let dir = unique_tmp_dir("debug_json_round_usage");
         let _guard = env_lock();
-        let _env = EnvRestore::capture(&[crate::logging::LOG_DIR_ENV, debug_log::DEBUG_ENV]);
-        // SAFETY: 持有 env_lock。
-        unsafe {
-            std::env::set_var(crate::logging::LOG_DIR_ENV, &dir);
-            std::env::set_var(debug_log::DEBUG_ENV, "0");
-        }
+        let _slot =
+            crate::logging::LogDirGuard::set(dir.clone(), crate::logging::LogDirSource::Override);
+        let _cfg = debug_log::DebugConfigGuard::set(false, debug_log::ArgsMode::Head);
 
         let usage = ys_core::Usage {
             input_tokens: 10,
@@ -7473,12 +7708,9 @@ mod tests {
     fn flush_leaves_complete_json_lines() {
         let dir = unique_tmp_dir("debug_flush");
         let _guard = env_lock();
-        let _env = EnvRestore::capture(&[crate::logging::LOG_DIR_ENV, debug_log::DEBUG_ENV]);
-        // SAFETY: 持有 env_lock。
-        unsafe {
-            std::env::set_var(crate::logging::LOG_DIR_ENV, &dir);
-            std::env::set_var(debug_log::DEBUG_ENV, "1");
-        }
+        let _slot =
+            crate::logging::LogDirGuard::set(dir.clone(), crate::logging::LogDirSource::Override);
+        let _cfg = debug_log::DebugConfigGuard::set(true, debug_log::ArgsMode::Head);
 
         let session = dir.join("2026-10-17-abc.jsonl");
         let log_dir = crate::logging::resolve_log_dir().expect("测试日志目录应可解析");
@@ -7592,35 +7824,19 @@ mod tests {
         assert_eq!(wt.mode, Mode::Print("do".into()));
     }
 
-    /// `YUSHAN_DEBUG`：未设置 / 空串默认开启；`0/false/no/off` 一律关且优先于 `--debug`。
+    /// `debug_enabled`：槽空 ⇒ 默认开启；槽里 `false` ⇒ 关，但 `--debug` 旗标优先。
     #[test]
-    fn debug_enabled_env_overrides_cli_flag() {
+    fn debug_enabled_config_overrides_cli_flag() {
         let _guard = env_lock();
-        let _env = EnvRestore::capture(&[debug_log::DEBUG_ENV]);
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::remove_var(debug_log::DEBUG_ENV) };
-        assert!(debug_log::debug_enabled(false), "未设置时默认开启");
+        debug_log::clear_debug_config();
+        assert!(debug_log::debug_enabled(false), "槽空时默认开启");
         assert!(debug_log::debug_enabled(true));
 
-        for on in ["1", "true", "yes", "on", "TRUE", " On "] {
-            // SAFETY: 持有 env_lock。
-            unsafe { std::env::set_var(debug_log::DEBUG_ENV, on) };
-            assert!(
-                debug_log::debug_enabled(false),
-                "{on:?} 应视为开（env 优先）"
-            );
-        }
-        for off in ["0", "false", "no", "off"] {
-            // SAFETY: 持有 env_lock。
-            unsafe { std::env::set_var(debug_log::DEBUG_ENV, off) };
-            assert!(
-                !debug_log::debug_enabled(true),
-                "{off:?} 应视为关（env 优先）"
-            );
-        }
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var(debug_log::DEBUG_ENV, "") };
-        assert!(debug_log::debug_enabled(false), "空串应默认开启");
-        assert!(debug_log::debug_enabled(true), "空串应默认开启");
+        let _off = debug_log::DebugConfigGuard::set(false, debug_log::ArgsMode::Head);
+        assert!(!debug_log::debug_enabled(false), "配置为关时应关");
+        assert!(debug_log::debug_enabled(true), "`--debug` 旗标优先于配置");
+
+        let _on = debug_log::DebugConfigGuard::set(true, debug_log::ArgsMode::Head);
+        assert!(debug_log::debug_enabled(false), "配置为开时应开");
     }
 }

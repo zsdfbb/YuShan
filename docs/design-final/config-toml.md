@@ -1,0 +1,97 @@
+# 配置统一（`config.toml` + 删环境变量 + `/login` 配搜索 key）— As-built
+
+> 性质：**实际建成记录**。设计见 `docs/arch/config-toml-migration/design.md`（含 context / review），
+> 执行过程见 `docs/exec-plans/2026-12-20-config-toml-migration.md`。日期：2026-12-20。
+
+## 一句话
+
+`ys-agent` 与 `ys-weixin-channel` 的配置统一到 **`~/.yushan/config.toml`**（TOML，0600），
+运行态独立成 **`state.toml`**；**全部 `YUSHAN_*` 环境变量删除**（`--config <path>` 取代目录类 env）；
+首次启动把旧 `config.json` / `auth.json` / `state.json` 自动迁成 TOML 并保留 `*.json.bak`；
+`/login` 选择器里新增各搜索后端（键表由 `KEY_SPECS` 派生），填完 key **立即生效**（不重启）。
+
+## 产物
+
+| 文件 | 内容 | 权限 |
+|---|---|---|
+| `~/.yushan/config.toml` | 配置 + 凭证（`[providers.<name>]`）+ 目录（`[paths]`）+ 日志档（`[logging]`）+ 运行态（`[runtime]`）+ 搜索（`[websearch]`）+ `[weixin]` + 用户原有段 | 0600 |
+| `~/.yushan/state.toml` | `last_active_provider` / `last_active_model` / `theme` | 0600 |
+| `~/.yushan/*.json.bak` | 迁移后的旧文件（`config.json` / `auth.json` / `state.json`） | 原名保留 |
+
+段与键（除新增的 `[providers]` / `[paths]` / `[logging]` / `[runtime]` / `[weixin]`）与旧 `config.json` 逐字一致；
+未知段/键与注释由 `toml_edit` 单键编辑原样保留；一条非法值只丢该条 + 落日志（不整份报错）。
+
+## 落点
+
+```
+crates/ys-config/             新叶子 crate（零 tokio、不依赖任何 ys-*）
+├── src/paths.rs              ConfigPaths::resolve / from_root / with_config_file / apply_overrides
+├── src/document.rs           ConfigDocument（load/parse/to_json/get_*/set_*/remove/save 原子写 0600）
+└── src/migrate.rs            ensure_migrated：config.json + auth.json → config.toml；state.json → state.toml
+
+apps/ys-agent/src/
+├── config.rs                 Config::blank / from_paths；load_user_config 走 ConfigDocument；
+│                             新增 [runtime] / [logging] 字段与取值器；set_websearch_key（写盘失败不改内存）
+├── state.rs                  StateStore → state.toml（with_path）
+├── provider.rs               save_auth/load_auth/remove_auth 读写 [providers.<name>]
+├── logging.rs                进程级 LOG_DIR_SLOT（set_log_dir / resolve_log_dir）
+├── debug_log.rs              进程级 DEBUG_SLOT（set_debug_config / ArgsMode）
+├── help.rs                   帮助文案：配置文件段名 + 新旗标（不再列环境变量）
+└── main.rs                   --config / --channel / --model；init_startup_paths_and_config 启动序列
+
+adapters/tools-web/src/lib.rs WebConfig.backends 改 Arc<RwLock<..>>（热生效）；degraded_hint 指 config.toml
+adapters/tools-basic/src/*    with_result_budget / with_spill_root 注入（不再读 env）
+
+crates/ys-protocol/src/request.rs   Request::SetWebSearch { field, value }
+crates/ys-tui-coding/src/{prompter,view,lib}.rs  Login 选择器含 `search: <name>`；SearchBackendEntry
+
+apps/weixin-channel/src/{config,main,bridge,cmd_send}.rs + turn/{argv,mod}.rs
+                              --config / --model 旗标 + send --send-to；argv 固定传 --channel weixin；
+                              读 [weixin].state_dir / [paths].sessions
+```
+
+## 启动序列（`main.rs`）
+
+`parse_args → ConfigPaths::resolve(--config) → ensure_migrated → apply_overrides([paths]) →
+set_log_dir / set_worktrees_root → Config::from_paths → set_debug_config([logging])`
+
+- `--config <path>`：该文件即 `config.toml`；**state / logs / sessions / fetched / bg / subagents / worktrees
+  全随它的父目录派生**。`--config=<path>` 这种 `=` 形态被明确报错（提示空格形态）。
+- `--config` **不改** skill / agent / memory 扫描根（恒 `<cwd>/.yushan/*` + `<HOME>/.yushan/*`），
+  也不改 weixin 状态目录默认值 `~/.ys-weixin-channel`（只由 `[weixin].state_dir` 覆盖）。
+- `[paths]` 只收**绝对路径**；未给 / 相对路径 ⇒ 该键忽略并记一行日志。
+
+## `/login` 兼配搜索 key
+
+`PromptKind::Login` 的选项 = provider 名 + 各家 `search: <name>`（由 `KEY_SPECS` 派生）；选中 `search: …` 即问值，
+产出 `Request::SetWebSearch { field, value }`，由
+`capabilities::set_websearch(config, web, field, value)` 写 `config.toml` 的 `[websearch]` +
+更新内存 + 调 `WebConfig::set_search_config`（装配期克隆出去的工具同样可见）。
+写盘失败只报 `Warning`，**内存与后端链不变**。
+
+## 迁移（`ensure_migrated`）
+
+首次启动（目标 `.toml` 不存在且旧 `.json` 存在）：
+`config.json` + `auth.json` → `config.toml`（凭证进 `[providers.<name>]`）；
+`state.json` → `state.toml`；旧文件改名 `*.json.bak`（已有备份加时间戳，不覆盖）。
+幂等：`.toml` 存在就跳过，不再碰 `.json`；任一步失败只落日志、保留旧文件、按「无配置」继续启动。
+
+## 测试与守卫
+
+- `crates/ys-config`：20 个单测（路径派生 / 单键编辑保注释与未知键 / 迁移幂等与 `.bak` / 0600）。
+- `apps/ys-agent`：745 个 bin 单测 + 19 个集成测试文件全绿（`./scripts/par-test.sh` 71 个测试二进制全过）；新增 `tests/config_cli.rs`：
+  M5（`--config` 下 `~/.yushan` 零写入，派生落点在 `--config` 父目录）、
+  M7 反证（设 `YUSHAN_*` 不生效）、M7 静态断言（源码不再有 `env::var("YUSHAN_…")`，白名单 `YUSHAN_BENCH_*`）。
+- 变异验证（已恢复）：日志槽回退、单条非法连坐、0600 删除、`worktree` 漏并 `--config`、
+  prompt 选中搜索后端不出 `SetWebSearch`、写盘失败仍改内存、weixin argv 漏 `--config`。
+
+## 与设计的偏差
+
+- 设计写「`logging::init(paths.log_file)` 写进程级 `OnceLock`」；实现为 `LOG_DIR_SLOT: RwLock<Option<LogDir>>`
+  （需在测试里可反复改写 / 恢复，`OnceLock` 做不到；`LogDirSource` 判 Override/Default 供清理策略）。
+- 设计写 `[providers]` 的凭证「`Config::from_paths` 填回 `api_base`/`api_key`」；
+  实现**只** `registry.load_auth()`，`config.api_base`/`api_key` 由 `resolve_model_from_meta`
+  的档 4（首个有凭证的 provider）经 `apply_model_choice` 填回。
+- `ys-agent/src/config.rs` 的 `RawUserConfig` **没有**顶层 `model` 字段（设计里也没有）——
+  模型名来自 `[providers.<name>].model`、`state.toml` 或 `--model`。
+- `ys-weixin-channel` 自己的状态文件仍是 `state.json`（本次只迁 `~/.yushan` 下三份），未改。

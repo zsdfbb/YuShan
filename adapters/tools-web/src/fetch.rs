@@ -12,7 +12,7 @@ use crate::convert::html_to_markdown;
 use crate::guard::vet_url_with;
 use crate::net::{FetchError, Fetched, fetch_capped};
 use crate::store::write_fetched;
-use crate::{ENV_FETCHED_DIR, WebConfig};
+use crate::WebConfig;
 
 /// 单次抓取的字节上限（设计 §1.7）。**越界即停、不排空**（见 `net::fetch_capped`）。
 pub const FETCH_MAX_BYTES: usize = 5 * 1024 * 1024;
@@ -313,9 +313,9 @@ async fn save_fetched(
         Some(dir) => write_fetched(dir, &fetched.final_url, file_content)
             .await
             .map_err(|e| format!("写入 `{}` 失败（{e}）", dir.display())),
-        None => Err(format!(
-            "无可用落盘目录（设 {ENV_FETCHED_DIR} 可指定一个绝对路径目录）"
-        )),
+        None => Err(
+            "无可用落盘目录（在 config.toml 的 [paths] 指定 fetched 绝对路径目录）".to_string(),
+        ),
     }
 }
 

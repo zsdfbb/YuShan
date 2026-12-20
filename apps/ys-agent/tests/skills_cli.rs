@@ -59,22 +59,22 @@ impl Roots {
     }
 }
 
-/// 所有用例共用的隔离（全部 per-child，不碰父进程 env）：清模型侧 `YUSHAN_*` 以保住早退断言，清 web 侧与 PATH 只为让 stderr 内容完全由被测变量决定。
+/// 写隔离 `~/.yushan/config.toml`：关掉 debug，不带凭证（保住早退断言）。
+fn write_isolated_config(roots: &Roots) {
+    let dir = roots.home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "[logging]\ndebug = false\n").unwrap();
+}
+
+/// 所有用例共用的隔离（全部 per-child，不碰父进程 env）：隔离 HOME 下无凭证、无日志，PATH 清空以钉住 toolset 降级提示。
 fn isolate(cmd: &mut Command, roots: &Roots) {
+    write_isolated_config(roots);
     cmd.current_dir(&roots.workspace)
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_DEBUG", "0")
         .env("HOME", &roots.home)
         .env("PATH", &roots.path_dir)
         .env_remove("USERPROFILE")
-        // ③ 模型侧
-        .env_remove("YUSHAN_API_BASE")
-        .env_remove("YUSHAN_API_KEY")
-        .env_remove("YUSHAN_MODEL")
-        .env_remove("YUSHAN_SESSIONS_DIR")
-        .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        // ④ 落盘目录仍读 env（搜索后端只认 config.json）。
-        .env_remove("YUSHAN_FETCHED_DIR");
+        .env_remove("OPENAI_API_BASE")
+        .env_remove("OPENAI_API_KEY");
 }
 
 /// 跑一次被测二进制（**套 timeout**）。挂起 → panic（带已捕获输出），而非测试挂死。

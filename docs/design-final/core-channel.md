@@ -59,7 +59,7 @@
 | `write_json_envelope` 落点 | `apps/ys-agent/src/{main,format}.rs` | 落 `main.rs` | 与消费循环同处，避免为一个 3 行函数新增模块 |
 | `json_output.rs` / `stream_output.rs` | 计划新建两个集成测试文件 | **未创建**；`--json`/`-p` 行为并入 `main.rs` 内联 `mod tests` | 可注入 writer（`Vec<u8>` / `CountingWriter`）内联即可覆盖，且能直接调私有 `consume_events`；`apps/ys-agent/tests/` 仍只有 `integration.rs` + `e2e_tools.rs` |
 | `run_turn` 降级 | 「降级为内部 `run_one_turn`」 | `run_turn` **仍为 pub 兼容入口**，内部委托 `run_one_turn(input, None)` | 既有测试与 TUI 仍直调 `run_turn`；保留公开面避免大面积改测试 |
-| capacity 下限 | 未提 | CLI 层 `clamp_capacity` 到 16，`YUSHAN_CHANNEL_CAPACITY` 可覆盖并告警 | 性能护栏（非正确性补丁）；真极小容量由 `ChannelSink::new(1/2, …)` 单测直接覆盖 |
+| capacity 下限 | 未提 | CLI 层 `clamp_capacity` 到 16，`[runtime].channel_capacity` 可覆盖并告警 | 性能护栏（非正确性补丁）；真极小容量由 `ChannelSink::new(1/2, …)` 单测直接覆盖 |
 | `ys-channel` dev-dep | 计划写 `tokio = full` | 实际只加 `serde_json` | 契约层测试全纯同步，不需要 tokio——这本身就是 ADR-0012 约束的验证 |
 | 生产路径接线到 `run` | 步 4 计划「`-p`/`--json` 改调 `run`」 | 初版遗漏（仍是 `run_turn`），review 发现后**补做** | 否则 `begin_turn` 在生产路径从不触发 → `--json` 的 `turn` 恒 0（见 §2.8） |
 
@@ -309,7 +309,7 @@ impl Agent {
 
 ### 5.2 端到端手工验证（本地 mock，实测）
 
-起一个返回固定响应的本地 OpenAI 兼容 mock（`POST /v1/chat/completions` → `"Hello world"`），设 `YUSHAN_API_BASE/KEY/MODEL`：
+起一个返回固定响应的本地 OpenAI 兼容 mock（`POST /v1/chat/completions` → `"Hello world"`），在 `config.toml` 写 `[providers.custom]`：
 
 `./target/debug/ys-agent --json "hi"`（exit 0）：
 ```json
@@ -321,13 +321,13 @@ impl Agent {
 
 `./target/debug/ys-agent -p "hi"`（exit 0）：输出 `Hello world` + 换行；无 JSON 混入。
 
-`YUSHAN_CHANNEL_CAPACITY=1 ./target/debug/ys-agent --json "hi"`（exit 0）：stderr 警告 clamp 到 16，stdout 三行事件完整、含 `RunFinished`——**不复现旧死锁**。
+`[runtime].channel_capacity = 1` 后 `./target/debug/ys-agent --json "hi"`（exit 0）：stderr 警告 clamp 到 16，stdout 三行事件完整、含 `RunFinished`——**不复现旧死锁**。
 
 无凭证路径（隔离 `HOME`）：`--json` / `-p` 均打印可操作提示（`No model configured…`）并 exit 1；`--nope` → `未知参数`；`-p` 无任务 → 参数错误提示。均 exit 1。
 
 ### 5.3 MANUAL_ACK（不在自动验收内）
 
-1. 真实 API 端到端：`cargo test -p ys-agent e2e -- --ignored`（需 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`）。
+1. 真实 API 端到端：`cargo test -p ys-agent e2e -- --ignored`（需 `YUSHAN_BENCH_API_BASE` + `YUSHAN_BENCH_API_KEY`）。
 2. TUI 终端观感：`cargo run -p ys-agent` 跑一轮，人工确认渲染/滚动/Ctrl-C。本轮 TUI 未改（仍 `NoopEventSink` + `run_turn`）。
 
 ## 6. 明确未做（留待后续）

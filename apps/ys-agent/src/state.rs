@@ -1,4 +1,4 @@
-//! 会话状态持久化（state.json）；与 auth.json 同权限 0o600 纯粹为与 `ProviderRegistry::write_auth` 一致。
+//! 会话状态持久化（`state.toml`，0600）；独立于 `config.toml` —— 它高频机器写，不该反复重写含密钥的文件。
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -19,21 +19,34 @@ pub struct StateStore {
 impl StateStore {
     pub fn new() -> Self {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-        let path_override = home.map(|h| PathBuf::from(h).join(".yushan").join("state.json"));
+        let path_override = home.map(|h| PathBuf::from(h).join(".yushan").join("state.toml"));
         Self { path_override }
+    }
+
+    /// 用 `--config` 派生的 `state.toml` 路径构造（生产路径）。
+    pub fn with_path(path: PathBuf) -> Self {
+        Self {
+            path_override: Some(path),
+        }
     }
 
     pub fn load(&self) -> AppState {
         let Some(path) = self.path() else {
             return AppState::default();
         };
-        match std::fs::read_to_string(path) {
-            Ok(data) => serde_json::from_str(&data).unwrap_or_else(|e| {
-                // 库内部诊断 → 日志文件（设计 §5），与 auth.json 同理。
-                crate::logging::log(&format!("failed to parse state.json: {e}"));
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(_) => return AppState::default(),
+        };
+        match ys_config::ConfigDocument::parse(&raw) {
+            Ok(doc) => serde_json::from_value(doc.to_json()).unwrap_or_else(|e| {
+                crate::logging::log(&format!("failed to parse state.toml: {e}"));
                 AppState::default()
             }),
-            Err(_) => AppState::default(),
+            Err(e) => {
+                crate::logging::log(&format!("failed to parse state.toml: {e}"));
+                AppState::default()
+            }
         }
     }
 
@@ -41,18 +54,18 @@ impl StateStore {
         let Some(path) = self.path() else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
+        let mut doc = ys_config::ConfigDocument::load(path);
+        for (key, value) in [
+            ("last_active_provider", &state.last_active_provider),
+            ("last_active_model", &state.last_active_model),
+            ("theme", &state.theme),
+        ] {
+            match value {
+                Some(v) => doc.set_top_str(key, v),
+                None => doc.remove_top(key),
+            }
         }
-        let json = serde_json::to_string_pretty(state).map_err(|e| format!("serialize: {e}"))?;
-        std::fs::write(path, &json).map_err(|e| format!("write state.json: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("set permissions: {e}"))?;
-        }
-        Ok(())
+        doc.save(path)
     }
 
     pub fn exists(&self) -> bool {
@@ -84,7 +97,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("yushan_test_state_{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("state.json")
+        dir.join("state.toml")
     }
 
     /// 并行安全的临时路径：名字含进程内原子序号 + `process::id()`，否则并行测试会撞名互删。
@@ -97,7 +110,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("state.json")
+        dir.join("state.toml")
     }
 
     #[test]
@@ -153,16 +166,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// 变异：旧 `state.json` 缺 `theme` 键仍须解析成功 —— 哨兵字段断言防「回落 default」冒充成功。
+    /// 变异：`state.toml` 缺 `theme` 键仍须解析成功 —— 哨兵字段断言防「回落 default」冒充成功。
     #[test]
     fn test_old_state_without_theme_keeps_last_model() {
         let mut store = StateStore::new();
         let path = unique_temp_path("legacy_no_theme");
         store.set_override(path.clone());
-        // 逐字旧格式：只有两个老字段，**无** `theme` 键。
+        // 只有两个老字段，**无** `theme` 键。
         std::fs::write(
             &path,
-            r#"{"last_active_provider":"p","last_active_model":"m"}"#,
+            "last_active_provider = \"p\"\nlast_active_model = \"m\"\n",
         )
         .unwrap();
 
@@ -184,7 +197,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// `theme` 与其他偏好在同一份 JSON 里共存，互不干扰。
+    /// `theme` 与其他偏好在同一份 `state.toml` 里共存，互不干扰。
     #[test]
     fn test_theme_roundtrip_alongside_model() {
         let mut store = StateStore::new();
@@ -198,7 +211,7 @@ mod tests {
         store.save(&state).unwrap();
 
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("\"theme\""), "落盘 JSON 应含 theme 键：{raw}");
+        assert!(raw.contains("theme"), "落盘 TOML 应含 theme 键：{raw}");
         assert_eq!(store.load(), state);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

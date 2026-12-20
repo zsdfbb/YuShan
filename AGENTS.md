@@ -94,14 +94,24 @@ YuShan/
 - `cargo run -p ys-agent -- -p "任务"` — 单次 Print 模式（整回合跑完才输出正文；失败回合零输出）
 - `cargo run -p ys-agent -- --json "任务"` — JSON 事件模式（逐行 `Envelope`）
 - `cargo run -p ys-agent -- --json --stats "任务"` — 额外输出背压统计到 stderr
-- `cargo test -p ys-agent e2e -- --ignored --nocapture` — 端到端（需 `YUSHAN_API_BASE` + `YUSHAN_API_KEY`）
+- `cargo test -p ys-agent e2e -- --ignored --nocapture` — 端到端（需 `YUSHAN_BENCH_API_BASE` + `YUSHAN_BENCH_API_KEY`）
 - `cargo test -p ys-agent --test e2e_skills -- --ignored --nocapture` — **R8 对账**（skill 目录段的真实 input token 成本；`#[ignore]`，**已校准：真实/估算 = 0.704**（2026-09-21 实测，见 `docs/design-final/skills.md`）；provider 不回报 usage 时只打印「未校准」、不做断言。需同上凭证）
-- `cargo test -p ys-agent --test e2e_bench -- --ignored --nocapture` — **基准**（同一任务的轮数 / 墙钟 / `ttft`·`gen`·`tools` 切分；`#[ignore]`，**只测量、不做任何内容判定**，需同上凭证；调参见 `YUSHAN_BENCH_REPEATS` / `YUSHAN_BENCH_ONLY` / `YUSHAN_BENCH_TIMEOUT_SECS` / `YUSHAN_BENCH_CLEAN` / `YUSHAN_BENCH_HEAVY`；**默认保留**逐轮日志等证据供回溯；长跑项默认跳过（机制保留，当前无条目用它）。默认集 7 条 ≈ **2 分钟**；其中 `fact/1` 是**可判定**任务 —— 时间与质量同时可测，是唯一能做外部对照的提示）
+- `cargo test -p ys-agent --test e2e_bench -- --ignored --nocapture` — **基准**（同一任务的轮数 / 墙钟 / `ttft`·`gen`·`tools` 切分；`#[ignore]`，**只测量、不做任何内容判定**，需同上凭证；调参见 `YUSHAN_BENCH_REPEATS` / `YUSHAN_BENCH_ONLY` / `YUSHAN_BENCH_TIMEOUT_SECS` / `YUSHAN_BENCH_CLEAN` / `YUSHAN_BENCH_HEAVY` / `YUSHAN_BENCH_PROTOCOL` / `YUSHAN_BENCH_BASE` / `YUSHAN_BENCH_OUT`；**默认保留**逐轮日志等证据供回溯；长跑项默认跳过（机制保留，当前无条目用它）。默认集 7 条 ≈ **2 分钟**；其中 `fact/1` 是**可判定**任务 —— 时间与质量同时可测，是唯一能做外部对照的提示）
 
-环境变量：`YUSHAN_API_BASE` / `YUSHAN_API_KEY` / `YUSHAN_MODEL`；`YUSHAN_REASONING_EFFORT`（`minimal` / `low` / `medium` / `high` / `xhigh` / `max`，默认 **`high`**；发送与否经**两层**门控：provider 级能力位 + 模型级 id 可识别性（GLM 要求 id 能解析出代际，再折叠到该代际接受的档位（`off`→`low`、`xhigh`→`max`）；MiMo 要求 id 是 chat 模型，再折叠到 `none|low|medium|high|max`（`off`→`low`、`minimal`→`low`、`xhigh`→`max`）—— 见 `docs/design-final/effort.md`）；`YUSHAN_MAIN_THINKING`（**仅 A/B 用**：`off` ⇒ 主轮关思考（`thinking.disabled`），其余值/未设 ⇒ 不干预。**默认不干预** —— `fact/1` 实测 4 次里 1 次 `Q~`（编造引用）⇒ 质量余量不为零，故不改默认；实测收益按任务形态分化：`daily/2` 墙钟 −37%、推理密集任务成本 −32%、短检索任务 +1%。只在 `deepseek` / `opencode-go` 两家方言生效。见 `docs/adr/0060-thinking-policy-per-call-kind.md`）；`YUSHAN_CHANNEL_CAPACITY`（信道容量，下限 16）；`YUSHAN_SESSIONS_DIR`（会话目录覆盖，测试用）；`YUSHAN_LOG_DIR`（日志目录覆盖，测试/基准用 —— 凭证仍在 `$HOME`，故隔离日志不能靠改 `HOME`；非空为 Override，只写不清理；未设置或空串为 Default，正常启动清理超过 7 天的 `debug-*.jsonl`）；`YUSHAN_DEBUG`（结构化执行日志：**未设置或空串默认开启**；`1/true/yes/on` 开启，其余非空值关闭；**优先于命令行 `--debug`**，`--debug` 仍兼容）；`YUSHAN_DEBUG_ARGS`（工具参数摘要档位 `none` / `head` / `full`，默认 `head`；脱敏在所有档位都生效）；`YUSHAN_FETCHED_DIR`（webfetch 落盘目录覆盖，须为**绝对路径**，测试用）；`YUSHAN_BG_DIR`（后台命令落盘根目录，须为**绝对路径**，未设置时默认 `<temp_dir>/yushan-bg`；细节见 `docs/arch/execution-efficiency/design.md` §4.5）；`YUSHAN_SANDBOX`（沙箱档位 `rw` / `ro` / `off`；来源 env > `~/.yushan/config.json` 的 `sandbox` 键 > 默认 `rw`；非法值忽略并记一条日志；`off` ⇒ 不沙箱、无提示；细节见 `docs/design-final/sandbox.md`）。
+**配置全在 `~/.yushan/config.toml`（TOML，0600）**；`state.toml` 独立存运行态（`last_active_*` / `theme`）；旧 `config.json` / `auth.json` / `state.json` 首次启动自动迁移并留 `.json.bak`。**`--config <path>`** 换配置文件（其余落点随它的父目录派生）；`--channel` / `--model` 是会话级旗标。
+- 顶层：`sandbox`（`rw`/`ro`/`off`，默认 `rw`；`--no-sandbox` 亦可）、`reasoning_effort`（`minimal`/`low`/`medium`/`high`/`xhigh`/`max`，默认 `high`；发送与否经两层门控，见 `docs/design-final/effort.md`）、`memory`、`max_rounds`、`max_turn_duration_secs`、`context_cap_tokens`…
+- `[providers.<name>]`：`api_base` / `api_key` / `model`（原 `auth.json`；`/login` 写、`/logout` 清）
+- `[paths]`：`logs` / `sessions` / `fetched` / `bg` / `subagents` / `worktrees`（**只收绝对路径**；缺省 `~/.yushan/*`）
+- `[logging]`：`debug`（默认 `true`；`--debug` 旗标优先）、`debug_args`（`none`/`head`/`full`，默认 `head`；脱敏在所有档位生效）
+- `[runtime]`：`channel_capacity`（默认 1024、下限 16）、`worker_threads`、`result_budget_bytes`
+- `[websearch]`：`deepseek_key` / `tavily_key`（各自配置才进链）；`/login` 选择器里的 `search: <name>` 也能写它且**立即生效**（写盘失败只 Warning、内存与链不变）
+- `[weixin]`：`state_dir`（默认 `~/.ys-weixin-channel`）
+- 未知段/键与注释原样保留（`toml_edit` 单键编辑）；一条非法值只丢该条 + 落日志。
 
-搜索后端**没有任何环境变量** —— 只认 `~/.yushan/config.json` 的 `websearch` 段（`deepseek_key` / `tavily_key`，各自配置才进链）。
+**全部 `YUSHAN_*` 环境变量已删除**（设了无效；反证与静态断言在 `apps/ys-agent/tests/config_cli.rs`）。
+仅**基准/测试**用：`YUSHAN_BENCH_*`（repeats / only / timeout_secs / clean / heavy / protocol / base / out / api_base / api_key / model）、`YUSHAN_BASELINE_BIN`。
 
+搜索后端**没有任何环境变量** —— 只认 `~/.yushan/config.toml` 的 `[websearch]` 段（`deepseek_key` / `tavily_key`，各自配置才进链）。
 **skills 没有任何环境变量**（D2′：不开路径配置项）—— 扫描根恒为 `[<cwd>/.yushan/skills, <home>/.yushan/skills]`，由 `Config::default_skill_roots` 唯一给出，**顺序即优先级**（`roots[0]` = 项目级）。
 
 ## 硬性约束

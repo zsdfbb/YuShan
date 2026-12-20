@@ -7,11 +7,22 @@ use crate::workspace_path::{absolute_notice, attach_notice};
 
 pub struct ReadTool {
     workspace: PathBuf,
+    /// 单次结果字节预算（构造时钳制在 `[512, MAX_BYTES]`）；由装配处注入，工具自身不读任何环境。
+    budget: usize,
 }
 
 impl ReadTool {
     pub fn new(workspace: PathBuf) -> Self {
-        Self { workspace }
+        Self {
+            workspace,
+            budget: ys_tool::READ_RESULT_BUDGET_BYTES,
+        }
+    }
+
+    /// 注入结果字节预算（越界值钳到 `[512, MAX_BYTES]`）。
+    pub fn with_result_budget(mut self, budget: usize) -> Self {
+        self.budget = budget.clamp(512, ys_tool::MAX_BYTES);
+        self
     }
 }
 
@@ -113,8 +124,7 @@ impl Tool for ReadTool {
             .map(|(i, line)| format!("{:>6}\t{line}", start + i + 1))
             .collect();
 
-        // `read` 用更窄的结果预算（默认 8 KiB，可经 `YUSHAN_RESULT_BUDGET_BYTES` 覆盖）。
-        let budget = ys_tool::read_result_budget();
+        let budget = self.budget;
         let truncated = ys_tool::head_lines(&formatted, ys_tool::MAX_LINES, budget);
 
         // 软阈值只在未硬截断时出现，与下方「Showing lines …」互斥。
@@ -151,7 +161,7 @@ impl ReadTool {
         limit: Option<usize>,
     ) -> Result<ToolResult, ToolError> {
         let mut out = String::new();
-        let mut budget = ys_tool::read_result_budget();
+        let mut budget = self.budget;
         let mut any_ok = false;
 
         for t in targets {
@@ -177,7 +187,7 @@ impl ReadTool {
                         out.push_str(&format!(
                             "\n[truncated at {} bytes across the batch — read this file \
                              separately with offset/limit for more]\n",
-                            ys_tool::read_result_budget()
+                            self.budget
                         ));
                     }
                     out.push('\n');
@@ -778,5 +788,66 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// 注入的预算生效：同文件下 `with_result_budget(1024)` 的结果远小于默认预算的，且仍带续读通知。
+    #[tokio::test]
+    async fn with_result_budget_narrows_the_rendered_output() {
+        let dir = test_dir();
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let file = dir.join("wide.txt");
+        tokio::fs::write(&file, format!("{}\n", "y".repeat(300)).repeat(100))
+            .await
+            .unwrap();
+
+        let input = json!({ "path": "wide.txt" });
+        let default = ReadTool::new(dir.clone())
+            .call(input.clone(), make_ctx())
+            .await
+            .unwrap();
+        let narrow = ReadTool::new(dir.clone())
+            .with_result_budget(1024)
+            .call(input, make_ctx())
+            .await
+            .unwrap();
+
+        assert!(!narrow.is_error);
+        assert!(
+            narrow.content.len() < default.content.len(),
+            "注入更窄预算必须真收窄：narrow={} default={}",
+            narrow.content.len(),
+            default.content.len()
+        );
+        assert!(
+            narrow.content.len() < 2048,
+            "1024 B 预算的结果必须远小于默认预算，实际 {} B",
+            narrow.content.len()
+        );
+        assert!(
+            narrow.content.contains("Use offset="),
+            "收窄后必须给续读通知：{}",
+            narrow.content
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// 预算构造期钳制在 `[512, MAX_BYTES]`；越界值不得把结果剪成空或宽过硬闸门。
+    #[test]
+    fn with_result_budget_clamps_to_sane_range() {
+        let ws = PathBuf::from(".");
+        assert_eq!(ReadTool::new(ws.clone()).budget, ys_tool::READ_RESULT_BUDGET_BYTES);
+        assert_eq!(ReadTool::new(ws.clone()).with_result_budget(0).budget, 512);
+        assert_eq!(
+            ReadTool::new(ws.clone())
+                .with_result_budget(usize::MAX)
+                .budget,
+            ys_tool::MAX_BYTES
+        );
+        assert_eq!(
+            ReadTool::new(ws).with_result_budget(4096).budget,
+            4096,
+            "区间内的注入值必须原样保留"
+        );
     }
 }

@@ -35,6 +35,8 @@ pub enum Request {
     },
     /// 登出当前 provider。
     Logout,
+    /// 写一个搜索后端键（`[websearch].<field>`）；`value = ""` = 删除该键（该家退出链）。
+    SetWebSearch { field: String, value: String },
     /// 开新会话（换 `Session` + 空队列）。
     NewSession,
     /// 清空当前对话上下文（`/clear`）：语义是**换一个新会话文件**，不是原地 `clear()`。

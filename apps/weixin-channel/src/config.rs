@@ -40,31 +40,65 @@ pub fn client_version(v: &str) -> u32 {
     (major << 16) | (minor << 8) | patch
 }
 
-fn env_non_empty(key: &str) -> Option<PathBuf> {
-    match std::env::var_os(key) {
-        Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
-        _ => None,
+/// 配置解析结果：全部落点来自 `ys_config::ConfigPaths`（`--config` 的父目录派生），
+/// 状态目录优先取 `config.toml` 的 `[weixin].state_dir`（绝对路径才收）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPaths {
+    pub config: PathBuf,
+    pub state_dir: PathBuf,
+    pub sessions_dir: PathBuf,
+}
+
+/// 解析路径：`--config` 给定时以它的父目录为根，否则 `$HOME/.yushan`。
+pub fn resolve_paths(cli_config: Option<&std::path::Path>) -> ResolvedPaths {
+    let paths = ys_config::ConfigPaths::resolve(cli_config);
+    let mut state_dir = home_dir()
+        .map(|h| h.join(".ys-weixin-channel"))
+        .unwrap_or_else(|| PathBuf::from(".ys-weixin-channel"));
+    let mut sessions_dir = paths.sessions.clone();
+    if let Ok(raw) = std::fs::read_to_string(&paths.config)
+        && let Ok(doc) = ys_config::ConfigDocument::parse(&raw)
+    {
+        if let Some(dir) = doc.get_str("weixin", "state_dir") {
+            let p = PathBuf::from(dir);
+            if p.is_absolute() {
+                state_dir = p;
+            }
+        }
+        if let Some(dir) = doc.get_str("paths", "sessions") {
+            let p = PathBuf::from(dir);
+            if p.is_absolute() {
+                sessions_dir = p;
+            }
+        }
+    }
+    ResolvedPaths {
+        config: paths.config,
+        state_dir,
+        sessions_dir,
     }
 }
 
-/// 状态目录：$YS_WEIXIN_CHANNEL_STATE_DIR 或 ~/.ys-weixin-channel
+/// 状态目录的进程级槽：装配期由 `main` 写一次（来自 [`resolve_paths`]），此后只读。
+static STATE_DIR_SLOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// 装配期定死状态目录（`--config` 与会话目录同源）。
+pub fn set_state_dir(dir: PathBuf) {
+    if let Ok(mut slot) = STATE_DIR_SLOT.write() {
+        *slot = Some(dir);
+    }
+}
+
+/// 状态目录：槽里的值，否则 `~/.ys-weixin-channel`。
 pub fn state_dir() -> PathBuf {
-    if let Some(dir) = env_non_empty("YS_WEIXIN_CHANNEL_STATE_DIR") {
+    if let Ok(slot) = STATE_DIR_SLOT.read()
+        && let Some(dir) = slot.clone()
+    {
         return dir;
     }
     home_dir()
         .map(|h| h.join(".ys-weixin-channel"))
         .unwrap_or_else(|| PathBuf::from(".ys-weixin-channel"))
-}
-
-/// 会话目录：$YUSHAN_SESSIONS_DIR 或 ~/.yushan/sessions
-pub fn sessions_dir() -> PathBuf {
-    if let Some(dir) = env_non_empty("YUSHAN_SESSIONS_DIR") {
-        return dir;
-    }
-    home_dir()
-        .map(|h| h.join(".yushan").join("sessions"))
-        .unwrap_or_else(|| PathBuf::from(".yushan/sessions"))
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -76,6 +110,43 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U6：`--config` 派生状态/会话目录；`[weixin].state_dir` 绝对路径才收，相对路径被忽略。
+    #[test]
+    fn resolve_paths_reads_weixin_state_dir_and_derives_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "wx-cfg-paths-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let cfg = dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[weixin]\nstate_dir = \"/tmp/wx-state-override\"\n\n[paths]\nsessions = \"/tmp/wx-sessions\"\n",
+        )
+        .expect("写配置");
+
+        let resolved = resolve_paths(Some(&cfg));
+        assert_eq!(resolved.state_dir, PathBuf::from("/tmp/wx-state-override"));
+        assert_eq!(resolved.sessions_dir, PathBuf::from("/tmp/wx-sessions"));
+        assert_eq!(resolved.config, cfg);
+
+        // 相对路径一律忽略（`[weixin].state_dir` 只收绝对）。
+        std::fs::write(&cfg, "[weixin]\nstate_dir = \"relative/state\"\n").expect("改写");
+        let resolved = resolve_paths(Some(&cfg));
+        assert_ne!(resolved.state_dir, PathBuf::from("relative/state"));
+        assert!(
+            resolved.state_dir.ends_with(".ys-weixin-channel"),
+            "相对路径必须被忽略，回落默认：{:?}",
+            resolved.state_dir
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn client_version_packs_nibbles() {

@@ -1,4 +1,4 @@
-//! `--version` 子进程端到端：exit 0 / stdout 恰一行 `<bin> <version>` / stderr 逐字节为空，且早退在 debug sink 与 runtime 之前（早退后移只体现为日志文件里多出 `YUSHAN_REASONING_EFFORT` 的诊断行）。
+//! `--version` 子进程端到端：exit 0 / stdout 恰一行 `<bin> <version>` / stderr 逐字节为空，且早退在 debug sink 与 runtime 之前（早退后移只体现为日志文件里多出配置诊断行）。
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -8,7 +8,7 @@ use std::time::Duration;
 /// 子进程退出上限。`--version` 是**毫秒级纯打印**，60s 只是防挂起的兜底。
 const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 子进程的 debug 环境。所有命令都先移除 `YUSHAN_LOG_DIR`，再由用例显式选择。
+/// 子进程的 debug 档：`Off` 写 `[logging].debug = false`，`Unset` 不写该键（默认开启）。
 #[derive(Clone, Copy)]
 enum DebugEnv {
     Off,
@@ -47,10 +47,10 @@ impl Roots {
             sessions_dir: unique_dir(&format!("{tag}_sessions")),
             logs_dir: unique_dir(&format!("{tag}_logs")),
         };
-        // 隔离 HOME 必须真的是空的，否则漏进来的 auth.json 会让「无凭证也能跑」失去意义。
+        // 隔离 HOME 必须真的是空的，否则漏进来的 config.toml 会让「无凭证也能跑」失去意义。
         assert!(
-            !roots.home.join("auth.json").exists(),
-            "隔离 HOME 下不应有 auth.json（会破坏「无凭证」前提）：{}",
+            !roots.home.join(".yushan").join("config.toml").exists(),
+            "隔离 HOME 下不应有 config.toml（会破坏「无凭证」前提）：{}",
             roots.home.display()
         );
         roots
@@ -66,31 +66,31 @@ impl Drop for Roots {
     }
 }
 
+/// 写隔离 `~/.yushan/config.toml`：`[paths]` 钉死日志 / 会话目录，`Off` 额外写 `[logging].debug = false`。
+fn write_config(roots: &Roots, debug_env: DebugEnv) {
+    let dir = roots.home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let logging = match debug_env {
+        DebugEnv::Off => "[logging]\ndebug = false\n",
+        DebugEnv::Unset => "",
+    };
+    let body = format!(
+        "[paths]\nlogs = \"{}\"\nsessions = \"{}\"\n\n{logging}",
+        roots.logs_dir.display(),
+        roots.sessions_dir.display(),
+    );
+    std::fs::write(dir.join("config.toml"), body).unwrap();
+}
+
 /// 已套好隔离的被测二进制命令（per-child env，不碰父进程）。
 fn isolated_command_with_debug(roots: &Roots, debug_env: DebugEnv) -> Command {
+    write_config(roots, debug_env);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     cmd.current_dir(&roots.workspace)
         .env("HOME", &roots.home)
         .env_remove("USERPROFILE")
-        .env("YUSHAN_SESSIONS_DIR", &roots.sessions_dir)
-        .env_remove("YUSHAN_LOG_DIR")
-        // 模型侧
-        .env_remove("YUSHAN_API_BASE")
-        .env_remove("YUSHAN_API_KEY")
-        .env_remove("YUSHAN_MODEL")
         .env_remove("OPENAI_API_BASE")
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        // 落盘目录仍读 env（搜索后端只认 config.json）。
-        .env_remove("YUSHAN_FETCHED_DIR");
-    match debug_env {
-        DebugEnv::Off => {
-            cmd.env("YUSHAN_DEBUG", "0");
-        }
-        DebugEnv::Unset => {
-            cmd.env_remove("YUSHAN_DEBUG");
-        }
-    }
+        .env_remove("OPENAI_API_KEY");
     cmd
 }
 
@@ -98,9 +98,6 @@ fn isolated_command_with_debug(roots: &Roots, debug_env: DebugEnv) -> Command {
 fn run_guarded_output(argv: &[&str], roots: &Roots, debug_env: DebugEnv) -> Output {
     let mut cmd = isolated_command_with_debug(roots, debug_env);
     cmd.args(argv);
-    if matches!(debug_env, DebugEnv::Unset) {
-        cmd.env("YUSHAN_LOG_DIR", &roots.logs_dir);
-    }
     run_guarded_cmd(cmd, argv)
 }
 
@@ -172,14 +169,24 @@ fn version_exits_zero_with_exact_stdout_and_empty_stderr() {
     );
 }
 
-/// T2：默认 debug 开启时 `--version` 早退不得在日志目录留任何条目 —— 早退后移的唯一可观测信号是 `parse_reasoning_effort` 落的 `yushan.log`。
+/// T2：默认 debug 开启时 `--version` 早退不得在日志目录留任何条目 —— 早退后移的唯一可观测信号是配置诊断落的 `yushan.log`。
 #[test]
 fn version_early_exit_creates_no_debug_files_with_default_debug_on() {
     let roots = Roots::new("t2");
     let mut cmd = isolated_command_with_debug(&roots, DebugEnv::Unset);
-    cmd.env("YUSHAN_LOG_DIR", &roots.logs_dir)
-        .env("YUSHAN_REASONING_EFFORT", "bogus")
-        .arg("--version");
+    // 写一份含非法 `reasoning_effort` 的 config.toml：若早退后移，它会落一条诊断。
+    let dir = roots.home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "reasoning_effort = \"bogus\"\n\n[paths]\nlogs = \"{}\"\nsessions = \"{}\"\n",
+            roots.logs_dir.display(),
+            roots.sessions_dir.display(),
+        ),
+    )
+    .unwrap();
+    cmd.arg("--version");
     let out = run_guarded_cmd(cmd, &["--version"]);
     let (stdout, stderr) = streams(&out);
     assert!(
@@ -194,7 +201,7 @@ fn version_early_exit_creates_no_debug_files_with_default_debug_on() {
     let entries = all_entries(&roots.logs_dir);
     assert!(
         entries.is_empty(),
-        "`--version` 早退不得在 YUSHAN_LOG_DIR 下留下任何条目（含 yushan.log）：{entries:?}"
+        "`--version` 早退不得在日志目录下留下任何条目（含 yushan.log）：{entries:?}"
     );
     let home_entries = all_entries(&roots.home.join(".yushan").join("logs"));
     assert!(
@@ -207,13 +214,18 @@ fn version_early_exit_creates_no_debug_files_with_default_debug_on() {
 #[test]
 fn version_runs_without_any_credentials() {
     let roots = Roots::new("t1b");
-    // 前提自查：注入的命令不得**带值**携带模型凭证（`env_remove` 不传值）。
+    // 前提自查：注入的命令不带任何有值 `YUSHAN_*`，隔离 config.toml 也不带凭证。
     let probe = isolated_command_with_debug(&roots, DebugEnv::Off);
     assert!(
-        !probe
-            .get_envs()
-            .any(|(k, v)| { v.is_some() && (k == "YUSHAN_API_BASE" || k == "YUSHAN_API_KEY") }),
-        "前提自查：注入的命令不得**带值**携带 YUSHAN_API_BASE / YUSHAN_API_KEY"
+        !probe.get_envs().any(|(k, v)| {
+            v.is_some() && k.to_str().is_some_and(|k| k.starts_with("YUSHAN_"))
+        }),
+        "前提自查：注入的命令不得带值携带 YUSHAN_* 环境变量"
+    );
+    let config = std::fs::read_to_string(roots.home.join(".yushan").join("config.toml")).unwrap();
+    assert!(
+        !config.contains("[providers"),
+        "前提自查：隔离 config.toml 不得带凭证：\n{config}"
     );
 
     let out = run_guarded_output(&["--version"], &roots, DebugEnv::Off);

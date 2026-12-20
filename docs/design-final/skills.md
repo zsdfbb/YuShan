@@ -41,12 +41,12 @@ coding agent 支持 **skills**：启动期扫描 `SKILL.md`（自写 frontmatter
 ```
 Config::from_env()
   → registry.load_auth()
-  → load_user_config(~/.yushan/config.json)
+  → load_user_config(~/.yushan/config.toml)
   → roots = Config::default_skill_roots(&cwd)        // [<cwd>/.yushan/skills, <home>/.yushan/skills]
   → let skill_diags = config.load_skills(&roots)     // scan + catalogue（entries 落 config.skills）
   → let catalogue = skills::catalogue(config.skills.clone(), Budget::default())
         config.skills_omitted = catalogue.omitted    // lines 供 prompt，omitted 供 view
-  → state.json 恢复 provider/model
+  → state.toml 恢复 provider/model
   → let mut limits = resolve_limits(&config)
   → sweep_fetched → toolset::build_tools → (tools, tool_hint)
   → let specs = tools.iter().map(spec)
@@ -235,7 +235,7 @@ pub fn expand_invocation(text: &str, skills: &[SkillEntry]) -> Option<String>;
 
 ## R8 对账结果（2026-09-21 实测，已校准）
 
-用真实凭证（`~/.yushan/auth.json` 的 minimax + `state.json` 的 `MiniMax-M3`）跑
+用真实凭证（`~/.yushan/config.toml` 的 `[providers.minimax]` + `state.toml` 的 `MiniMax-M3`）跑
 `cargo test -p ys-agent --test e2e_skills -- --ignored --nocapture`：
 
 | 指标 | 值 |

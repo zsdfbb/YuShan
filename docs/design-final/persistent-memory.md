@@ -75,8 +75,7 @@
 
 ### 2.1 开关
 
-`Config::memory_enabled()`：`YUSHAN_MEMORY` env（`1/true/yes/on` 开、`0/false/no/off` 关、
-非法值记日志后回落）> `config.json` 的 `memory` > **默认 `false`**。
+`Config::memory_enabled()`：`config.toml` 顶层的 `memory` > **默认 `false`**。
 
 默认关的理由（决策 6）：记忆是**跨会话写出的产物** —— 打开后改变用户磁盘、每会话付固定
 token 成本，且**写歪的记忆跨会话静默放大**。这类不可逆风险由用户显式承担。

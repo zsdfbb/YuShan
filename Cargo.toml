@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ys-core",
+    "crates/ys-config",
     "crates/ys-event",
     "crates/ys-model",
     "crates/ys-tool",

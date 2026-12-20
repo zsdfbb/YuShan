@@ -7,7 +7,7 @@
 
 provider 在 200 + 正常 ttfb 之后掐断响应体（实测 2772 次 attempt 中 13 次，0.47%）不再让整回合失败：
 **适配器把「流已开始后中断」与其它 provider 失败分开上报**，循环层只对前者丢弃本轮增量并重发
-（默认 2 次，`config.json` 可覆盖），错误文本带上 `source()` 链的根因，且两处重试机制**相加而非相乘**。
+（默认 2 次，`config.toml` 的 `[model_retry]` 可覆盖），错误文本带上 `source()` 链的根因，且两处重试机制**相加而非相乘**。
 
 ## 根因可见
 
@@ -90,7 +90,7 @@ after:  model provider error: SSE stream error: error decoding response body ←
 |---|---|---|
 | `RunLimits::default()` / `RunLimits::new()` | `0` | 老调用方行为逐字节不变 |
 | app 侧 `resolve_limits`（TUI / `-p` / `--json`） | `2` | 主轮自动恢复 |
-| `config.json` | 可覆盖（`0` = 关闭） | 用户可关 |
+| `config.toml` | 可覆盖（`0` = 关闭） | 用户可关 |
 | 子 agent（`subagent.rs`） | `1` | 既有值，未改 |
 
 ## 测试

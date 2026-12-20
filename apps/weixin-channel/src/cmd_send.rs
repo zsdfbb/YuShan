@@ -15,9 +15,7 @@ use crate::media::mime::{self, MediaKind};
 use crate::media::store;
 use crate::state::{State, StateFile};
 
-const USAGE: &str = "用法: ys-weixin-channel send <路径> [--text 说明]";
-/// 目标用户由 `bridge` 注入，供 agent 在回合里调 `send`。
-const SEND_TO_ENV: &str = "YUSHAN_WEIXIN_SEND_TO";
+const USAGE: &str = "用法: ys-weixin-channel send <路径> [--text 说明] [--send-to <wxid>] [--config <path>]";
 /// message_type：2 = BOT。
 const MSG_TYPE_BOT: i32 = 2;
 /// message_state：2 = FINISH。
@@ -25,9 +23,14 @@ const MSG_STATE_FINISH: i32 = 2;
 /// encrypt_type：1 = 打包缩略图/中图等信息。
 const ENCRYPT_TYPE_PACKED: i32 = 1;
 
+#[derive(Debug)]
 struct Parsed {
     path: PathBuf,
     text: Option<String>,
+    /// 指定目标用户（须在白名单内）；缺省取最近活跃的用户。
+    send_to: Option<String>,
+    /// `--config <path>`：与 agent 同一个配置文件（派生状态目录）。
+    config: Option<PathBuf>,
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -39,6 +42,10 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(cfg) = parsed.config.as_deref() {
+        let resolved = config::resolve_paths(Some(cfg));
+        config::set_state_dir(resolved.state_dir);
+    }
     let state = match load_state(&config::state_dir()) {
         Ok(state) => state,
         Err(err) => {
@@ -53,7 +60,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let Some(runtime) = crate::runtime() else {
         return ExitCode::from(1);
     };
-    let target = match pick_target(&state, env_send_to().as_deref()) {
+    let target = match pick_target(&state, parsed.send_to.as_deref()) {
         Ok(target) => target,
         Err(err) => {
             eprintln!("错误: {err}");
@@ -87,6 +94,8 @@ fn load_state(dir: &Path) -> Result<State, crate::state::StateError> {
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut path: Option<PathBuf> = None;
     let mut text: Option<String> = None;
+    let mut send_to: Option<String> = None;
+    let mut config: Option<PathBuf> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -96,6 +105,16 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             other if other.starts_with("--text=") => {
                 text = Some(other["--text=".len()..].to_string());
+            }
+            "--send-to" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--send-to 缺少取值".to_string())?;
+                send_to = Some(value.clone());
+            }
+            "--config" => {
+                let value = iter.next().ok_or_else(|| "--config 缺少取值".to_string())?;
+                config = Some(PathBuf::from(value));
             }
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!("未知选项：{other}"));
@@ -109,7 +128,12 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         }
     }
     let path = path.ok_or_else(|| "缺少 <路径>".to_string())?;
-    Ok(Parsed { path, text })
+    Ok(Parsed {
+        path,
+        text,
+        send_to,
+        config,
+    })
 }
 
 async fn send_path(
@@ -172,14 +196,7 @@ fn check_target(root: &Path, path: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-fn env_send_to() -> Option<String> {
-    std::env::var(SEND_TO_ENV)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-/// env 指定的人必须在白名单里；否则取最近活跃的用户。
+/// 显式指定的目标必须在白名单里；否则取最近活跃的用户。
 fn pick_target(state: &State, requested: Option<&str>) -> Result<String, String> {
     if let Some(name) = requested.map(str::trim).filter(|name| !name.is_empty()) {
         if !state.allowed_users.iter().any(|allowed| allowed == name) {
@@ -289,7 +306,6 @@ mod tests {
 
     use super::*;
     use crate::state::UserState;
-    use crate::test_env::{EnvRestore, env_lock};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -332,6 +348,28 @@ mod tests {
     #[test]
     fn ensure_within_root_accepts_child() {
         assert!(ensure_within_root(Path::new("/a/b"), Path::new("/a/b/c")).is_ok());
+    }
+
+    /// U6：`--send-to` / `--config` 由旗标解析（不再读 env）。
+    #[test]
+    fn parse_args_accepts_send_to_and_config_flags() {
+        let parsed = parse_args(
+            &["/tmp/a.txt", "--text", "说明", "--send-to", "wxid_a", "--config", "/tmp/c.toml"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .expect("合法");
+        assert_eq!(parsed.path, PathBuf::from("/tmp/a.txt"));
+        assert_eq!(parsed.text.as_deref(), Some("说明"));
+        assert_eq!(parsed.send_to.as_deref(), Some("wxid_a"));
+        assert_eq!(parsed.config, Some(PathBuf::from("/tmp/c.toml")));
+
+        // 缺值报错；未知选项报错。
+        let err = parse_args(&["/tmp/a.txt".to_string(), "--send-to".to_string()]).unwrap_err();
+        assert!(err.contains("--send-to"), "{err}");
+        let err = parse_args(&["/tmp/a.txt".to_string(), "--nope".to_string()]).unwrap_err();
+        assert!(err.contains("--nope"), "{err}");
     }
 
     #[test]
@@ -412,14 +450,10 @@ mod tests {
             },
         );
 
-        let _env = env_lock();
-        let _restore = EnvRestore::set(SEND_TO_ENV, "wxid_a");
-        let requested = env_send_to();
-        assert_eq!(requested.as_deref(), Some("wxid_a"));
         assert_eq!(
-            pick_target(&state, requested.as_deref()).expect("env 指定的人在白名单里"),
+            pick_target(&state, Some("wxid_a")).expect("显式指定的人在白名单里"),
             "wxid_a",
-            "env 必须压过 updated_at"
+            "--send-to 必须压过 updated_at"
         );
     }
 
@@ -720,12 +754,7 @@ mod tests {
         let state = state_for(&mock.base, dir.path());
         let client = IlinkClient::new(mock.base.clone()).with_token("tok");
 
-        // 先取目标再进 await：env 锁不得跨 await 点持有。
-        let target = {
-            let _env = env_lock();
-            let _restore = EnvRestore::set(SEND_TO_ENV, "wxid_a");
-            pick_target(&state, env_send_to().as_deref()).expect("env 指定的人在白名单里")
-        };
+        let target = pick_target(&state, Some("wxid_a")).expect("显式指定的人在白名单里");
         send_path(&client, &state, &target, &path, None)
             .await
             .expect("上传并发送成功");
@@ -770,11 +799,7 @@ mod tests {
         let state = state_for(&mock.base, root.path());
         let client = IlinkClient::new(mock.base.clone()).with_token("tok");
 
-        let target = {
-            let _env = env_lock();
-            let _restore = EnvRestore::set(SEND_TO_ENV, "wxid_a");
-            pick_target(&state, env_send_to().as_deref()).expect("白名单内")
-        };
+        let target = pick_target(&state, Some("wxid_a")).expect("白名单内");
         let err = send_path(&client, &state, &target, &path, None)
             .await
             .expect_err("越界路径必须拒");

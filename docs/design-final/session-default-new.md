@@ -90,8 +90,8 @@ ys-agent --help | -h | help | --version                                  # 纯�
 ## 启动期顺序（`main()`）
 
 ```text
-parse_args（含 --resume）→ Config::from_env → load_auth → 用户配置 config.json
-  → skill 扫描 → state.json
+parse_args（含 --resume）→ ConfigPaths::resolve → ensure_migrated → load_auth → 用户配置 config.toml
+  → skill 扫描 → state.toml
   → sessions_dir + resolve_resume（resolve/pick + 读回 meta）   ★ 必须在模型解析与建 runtime 之前
   → 模型解析（四档，见下）→ resolve_limits / set_model_factory
   → web 配置 + 启动期清理 → 工具表 + system prompt + 启动期提示
@@ -119,7 +119,7 @@ parse_args（含 --resume）→ Config::from_env → load_auth → 用户配置 
 ```text
 1. 环境变量完整凭证（config.is_configured()）—— 最高，用户显式覆盖
 2. meta 的 provider + model —— 仅当 registry.auth_for(provider) 有凭证
-3. state.json 的 last_active_provider / model
+3. state.toml 的 last_active_provider / model
 4. 第一个存有凭证的 provider —— 兜底
 ```
 
@@ -169,7 +169,7 @@ provider 无凭证时**降级而非失败**（不挡起屏）。四档以及「m
    （`meta.provider` + `registry.auth_for`）永久失效。已改为 `provider`/`model`/`thinking_visible`
    **仅 `Some` 时写**（回归用例 `finalize_turn_meta_keeps_provider_model_when_none`）。
 2. **`tests/session_cli.rs` 首轮 6 例未真正钉住优先级链**（真缺陷）：最上档用例缺 `--resume`、
-   次档用例缺 state.json，「env > state.json」的对照不成立。已补齐 + 独立变异复核（改坏优先级即红）。
+   次档用例缺 state.toml，「meta > state」的对照不成立。已补齐 + 独立变异复核（改坏优先级即红）。
 
 ## 测试资产
 
@@ -179,7 +179,7 @@ provider 无凭证时**降级而非失败**（不挡起屏）。四档以及「m
 | `apps/ys-agent/src/sessions.rs` 内联（12 例） | `list` mtime DESC / 只读首行与 4 KiB 封顶 / 不可读与 `.tmp` 跳过 / `resolve` 命中与未命中 / `pick` 非 TTY 注入式写者断言 / `derive_title` 与 `derive_stored_title` |
 | `apps/ys-agent/src/main.rs` 内联 | `parse_args` 解析矩阵（三模式 × `--resume [<id>]`/`--stats`，含两种 flag 顺序）；`finalize_turn_meta_*`（title 幂等 + provider/model 不被清空）；`persist_single_turn_*`；`raw_and_expanded_task_*` |
 | `apps/ys-agent/src/app_loop.rs` 内联 | `title_uses_pre_expansion_user_text`（C3）；`thinking_cache_survives_new_session`（T7）；`every_request_variant_is_handled` 的 `SetThinking` 臂 |
-| `apps/ys-agent/tests/session_cli.rs`（新增 9 例，子进程 + 无凭证 + 回环 mock） | 非 TTY picker 不污染 stdout（退出码 ≠ 0 / stdout 空 / stderr 含表头+标题+id+非交互提示）；空列表回落（`没有可恢复的会话` 先于 `No model configured`）；模型恢复优先级端到端（读真实 HTTP 请求体的 `model` 字段）：env 胜出 → resume meta 胜出 → meta.model 为 `null` 回落 entry.model → meta.provider 无凭证降级 state.json → state.json 胜出，五例均断言路径含 `/chat/completions`；成功回合（回真实 SSE 的回环 mock，2 例）：`-p` / `--json` 的 stdout 保持纯数据流、`session: <id>` 走 stderr 且与落盘 stem 一致、落盘首行 meta 有 title / model / turns |
+| `apps/ys-agent/tests/session_cli.rs`（新增 9 例，子进程 + 无凭证 + 回环 mock） | 非 TTY picker 不污染 stdout（退出码 ≠ 0 / stdout 空 / stderr 含表头+标题+id+非交互提示）；空列表回落（`没有可恢复的会话` 先于 `No model configured`）；模型恢复优先级端到端（读真实 HTTP 请求体的 `model` 字段）：resume meta 胜出 → meta.model 为 `null` 回落 entry.model → meta.provider 无凭证降级 state.toml → state.toml 胜出，各例均断言路径含 `/chat/completions`；成功回合（回真实 SSE 的回环 mock，2 例）：`-p` / `--json` 的 stdout 保持纯数据流、`session: <id>` 走 stderr 且与落盘 stem 一致、落盘首行 meta 有 title / model / turns |
 | `crates/ys-tui-coding` | `App::new` 消费 `CodingView.thinking_visible` 初值；`Outbound::View` 快照不覆盖 thinking；`/thinking` 变化触发 `Request::SetThinking` |
 | `crates/ys-protocol` | `Request::SetThinking` roundtrip |
 

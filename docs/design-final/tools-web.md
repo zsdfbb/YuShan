@@ -69,7 +69,7 @@ DeepSeek 的三份 fixture：`deepseek_ok.json`（正常 `results`）、`deepsee
 | `FETCHED_MAX_AGE` | 7 天 | **`apps/ys-agent/src/main.rs`**（非 tools-web，见「偏离 2」） |
 | `RESPONSE_CAP` | 2 MiB | `search.rs`（搜索响应体上限；截断的 JSON 必然解析失败 → 单列理由） |
 
-**链是确定的**：`config.json` 的 `websearch` 段在启动期读出并**冻结** `backends`；顺序只由 `backends.rs::TABLE` 决定，
+**链是确定的**：`config.toml` 的 `[websearch]` 段在启动期读出（`/login` 改它则**热更新**，见下）；顺序只由 `backends.rs::TABLE` 决定，
 代码里**无任何动态选择**（不按延迟、不按成功率、不随机、不并行竞速）。顺序：
 
 ```
@@ -79,15 +79,19 @@ Tavily → Deepseek
 **DeepSeek / Tavily 需 key**：官方 API 要求 `Authorization: Bearer`，无 key 回 401「The API key was not provided」。
 未配 key 的行在**构造期**剔除 ⇒ **零配置用户的链为空** ⇒ `degraded_hint` 那句「未配置任何搜索后端」**可达**。
 
-**配置源只有一处**：`~/.yushan/config.json` 的 `websearch` 段（**不读任何环境变量**）：
+**配置源只有一处**：`~/.yushan/config.toml` 的 `[websearch]` 段（**不读任何环境变量**）：
 
-```json
-{ "websearch": { "deepseek_key": "sk-…", "tavily_key": "tvly-…" } }
+```toml
+[websearch]
+deepseek_key = "sk-…"
+tavily_key = "tvly-…"
 ```
 
-- 两个键全可选；空串 / 纯空白算未配，非字符串只丢该键并记一行日志（**不会**让整份 config.json 作废）。
+- 两个键全可选；空串 / 纯空白算未配，非字符串只丢该键并记一行日志（**不会**让整份 config.toml 作废）。
+- **热更新**：`WebConfig.backends` 是 `Arc<RwLock<Vec<Backend>>>`；`/login` 选 `search: <name>` 写盘后经
+  `WebConfig::set_search_config` 原地换链 ⇒ 装配期克隆出去的工具**立刻**看到新后端（不重启）。
+  写盘失败只报 `Warning`，且**内存与链不变**（不留半截）。
 - 两家**不读**通用的 `DEEPSEEK_API_KEY` / `TAVILY_API_KEY` 环境变量，也不读 `YUSHAN_API_KEY`：那是模型网关的凭证，发给搜索厂商会越权。
-
 **降级只认错误/限额，空结果停链**（设计 §1.2 的核心区分）：一次尝试 `Ok(hits)` —— **有结果与空结果都停**，
 「空结果 = 真没结果」，在剩下几家上各跑一遍是白等；`Err`（网络 / 超时 / 非 2xx / 解析失败 / 超限）→ 记理由、继续下一家；
 `FetchError::Aborted` → **整条链立刻停**且**不是失败**。预算不足给某一家最少 8s 时，该家及之后**每一家都留痕**
@@ -101,12 +105,12 @@ Tavily → Deepseek
 （`text/html`/`xhtml` → `htmd`；`text/*`/JSON/XML → 原样解码；**其它 → 明确错误结果、不落盘**）→ 组文件
 → `head`（2000 行 / 50KB）→ notice。
 
-- 落盘目录**四档** `enum FetchedDir`：`Override($YUSHAN_FETCHED_DIR)` / `Primary(<HOME>/.yushan/fetched)` /
+- 落盘目录**四档** `enum FetchedDir`：`Override([paths].fetched / --config 派生)` / `Primary(<root>/fetched)` /
   `Temp(<temp_dir>/yushan-fetched-<pid>)` / `None`（都不行 → **不落盘**，只回头部 + 明确 notice）。
 - **任何一档都保证绝对路径**：相对路径解析到 **CWD**，而 coding agent 的 CWD **就是用户仓库**（`.gitignore` 有 `tmp/`
-  时连 `git status` 都看不见）。相对取值的 `YUSHAN_FETCHED_DIR` **拒收 + 降级 + 明说**（不静默丢配置）。
+  时连 `git status` 都看不见）。相对取值的 `[paths].fetched` **拒收 + 降级 + 明说**（不静默丢配置）。
 - **清理只对 `Primary`**，由**类型**保证（`FetchedDir::is_cleanable()`：仅 `Primary` 为真）—— 用户显式指定的
-  `Override` **只写不删**。清理**不在** `from_env` / `build_tools` 里，由 `main` 在装配序列中**显式**调
+  `Override` **只写不删**。清理**不在** `from_config` / `build_tools` 里，由 `main` 在装配序列中**显式**调
   `sweep_fetched(&web, FETCHED_MAX_AGE)`，且调前过 `is_cleanable()` 闸。`sweep` 只**非递归**删本工具命名模式
   （`is_fetched_name`）且 `mtime < now - max_age` 的普通文件；`now - max_age` 下溢时**一个都不删**。
 - 文件名 `<slug>-<16hex>.md`（手写 **FNV-1a 64 位**，对象是**重定向后的最终 URL** —— 不引 `sha2`、不用跨版本不稳的
@@ -166,12 +170,11 @@ Tavily → Deepseek
    `[fell back after: <逐条理由>]`。**实现比设计 §1.8① 的措辞更强**（原措辞只说「用了非第一顺位就明说 `[via x]`」）。
    后者的价值：`[via x]` 只说明「换了家」，`fell back after` 才说明「**为什么**换」，是「这家是不是常年不可用」的唯一线索。
    已在 `docs/arch/tools-web/design.md` §1.8① 同步订正。
-4. **`sessions_dir()` 第 1 档（`YUSHAN_SESSIONS_DIR`）逐字返回**（可能是相对路径），与 fetched 侧对相对
-   `YUSHAN_FETCHED_DIR` 的**拒收 + 降级**处理**不对称**。这是**有意放行**：那是显式配置、责任在配置方；
-   该函数只保证**自己的降级**不产生相对路径。**记为已知 follow-up**，本次不改代码。
+4. **`[paths]` 覆盖只收绝对路径**（两处一致）：相对路径既拒收也不生效该键（并记一行日志）；
+   降级路径同样保证**绝对**。
 5. **变异测试堵住的覆盖缺口**（现已**有测试守**）：SSRF 的**工具层**闸（不止纯函数层）、未声明 charset 时的
    lossy 解码 + notice、`merge_hints` 的单侧分支、`sweep_fetched` 的 `is_cleanable()` 闸、`build_tools` 无副作用。
-   此外新增 **`contracts.rs` 契约套**：env 变量名快照、工具名/数量、描述里的链与落盘语义、offset 对齐、绝对路径、
+   此外新增 **`contracts.rs` 契约套**：`[websearch]` 键名快照、工具名/数量、描述里的链与落盘语义、offset 对齐、绝对路径、
    「清理不碰 Override」、不 print 扫描。
 
 **摘要切片（2026-09-19）的实现期决定 —— 逐条**：
@@ -236,8 +239,7 @@ Tavily → Deepseek
 `Tavily → Deepseek`。该行与其他托管后端同组：未配置 key 时在
 `resolve_backends` **构造期**剔除，因此既有用户的链序不变，零配置用户的链仍为空。Bocha / Firecrawl / SearXNG 已移除（见 ADR-0016 修订记录）。
 
-**凭证**：`config.json` 的 `websearch.deepseek_key`（与其余一家同一配置源，**不读环境变量**）；两者的空串 /
-纯空白视作未配置。**不读 `YUSHAN_API_KEY`**：那是模型网关的凭证，发给 DeepSeek 搜索端点等于把它交给第三方。
+**凭证**：`config.toml` 的 `[websearch].deepseek_key`（与另一家同一配置源，**不读环境变量**）；两者的空串 /纯空白视作未配置。**不读 `YUSHAN_API_KEY`**：那是模型网关的凭证，发给 DeepSeek 搜索端点等于把它交给第三方。
 
 **请求**：`POST https://api.deepseek.com/v1/tools/search`，`Authorization: Bearer <key>`，body 为
 `{query, count, need_content:false}`。`count` 走统一 `limit` 的 `1..=20` clamp（未给 `limit` 时为默认 10）。

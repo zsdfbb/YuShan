@@ -110,16 +110,19 @@
 #    目录进 registry 缓存，/model 候选与 1M 窗口立刻可用。**全程零网络请求**。
 #    编码套餐同理走 /login glm-coding（另一个端点、另一把 key）。
 
-# ② 一次性 env（显式给模型名）
-YUSHAN_API_BASE=https://open.bigmodel.cn/api/paas/v4 \
-YUSHAN_API_KEY=sk-... \
-YUSHAN_MODEL=glm-5.3 \
-  cargo run -p ys-agent -- -p "任务"
+# ② 一次性：写 config.toml 的 [providers.glm]（或手写一份 --config /tmp/x.toml）
+cat >/tmp/x.toml <<'EOF'
+[providers.glm]
+api_base = "https://open.bigmodel.cn/api/paas/v4"
+api_key = "sk-..."
+model = "glm-5.3"
+EOF
+cargo run -p ys-agent -- --config /tmp/x.toml -p "任务"
 ```
 
-env 直连的已知限制（见「未做」）：`provider` 恒为 `None` ⇒ `current_compat()` 回落到
-`standard()`，因此该路径**不发 `reasoning_effort`**、也不解析 `reasoning_content`。
-需要思考档位与思考显示时用 `/login`。
+无 provider 归属的直填 `api_base` 回落到 `standard()`，因此**不发 `reasoning_effort`**、
+也不解析 `reasoning_content`。要思考档位与思考显示请用 `glm` 这个 provider（`/login` 或
+`[providers.glm]`）。
 
 ## 测试
 
@@ -170,12 +173,12 @@ env 直连的已知限制（见「未做」）：`provider` 恒为 `None` ⇒ `c
   `/v1/models`），不需要试错；拿不到（如编码套餐端点 404）就回落到种子。
 - **种子只含当代两条**：种子（`glm-5.3` / `glm-5.3-flash`）仅用于拿不到目录的端点。
   有目录时模型名来自真实目录，其**前 3 项**进 `/model` 候选（`catalog_limit = Some(3)`）。
-  用户仍可在 `config.json` / `/model` 里手敲任何名字：能解析出 GLM 代际的按该代际的折叠表
+  用户仍可在 `config.toml` / `/model` 里手敲任何名字：能解析出 GLM 代际的按该代际的折叠表
   发 `reasoning_effort`；无法解析的则**不发**（门控 fail-closed），且 `/effort` 会给一条 warning。
-- **env 直连不认 provider 方言**：`YUSHAN_API_BASE` 指向 GLM 时 `provider` 恒为 `None`，
+- **无 provider 归属的直填 `api_base` 不认 provider 方言**：`provider` 恒为 `None`，
   `current_compat()` 回落到 `standard()` ⇒ 不发 `reasoning_effort`、不解析
   `reasoning_content`（思考内容不显示）。
-- **启动期「模型名缺失」路径**：env 直连且未给 `YUSHAN_MODEL` 时，会向端点发一次 `/v1/models`
+- **启动期「模型名缺失」路径**：`[providers.<name>]` 里没写 `model` 且未给 `--model` 时，会向端点发一次 `/v1/models`
   请求并取第一条作起始模型（失败则交互式降级、一次性模式硬失败）。种子**不**参与该路径 ——
   它只在 `/login` 与后台刷取的回落里生效。
 - **不设输出上限**：`max_tokens` 一律不序列化，128K 最大输出由厂商侧执行。

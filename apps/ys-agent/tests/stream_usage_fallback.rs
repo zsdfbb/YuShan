@@ -1,4 +1,4 @@
-//! 流式 `usage` 门控与 400 一次性回退的端到端验收：env-var 配置默认开启 `stream_options.include_usage`；端点因此返回 400 时剥掉该字段只重试一次，本次 usage 为 0（原本就没带该字段则直接失败不重试）。
+//! 流式 `usage` 门控与 400 一次性回退的端到端验收：config.toml 配置默认开启 `stream_options.include_usage`；端点因此返回 400 时剥掉该字段只重试一次，本次 usage 为 0（原本就没带该字段则直接失败不重试）。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -223,15 +223,24 @@ fn isolate_home(tag: &str) -> std::path::PathBuf {
     home
 }
 
-/// 以 env-var 配置（→ custom → standard）启动二进制，跑 `--json <task>`。
+/// 写隔离 HOME 下的 `~/.yushan/config.toml`：`[providers.custom]`（standard 兼容层）指 mock、`[logging].debug = false`。
+fn write_config(home: &std::path::Path, api_base: &str) {
+    let dir = home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "[providers.custom]\napi_base = \"{api_base}\"\napi_key = \"test-key\"\nmodel = \"test-model\"\n\n[logging]\ndebug = false\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// 以 config.toml（`custom` → standard）启动二进制，跑 `--json <task>`。
 fn run_json(api_base: &str, task: &str, home: &std::path::Path) -> Output {
+    write_config(home, api_base);
     Command::new(env!("CARGO_BIN_EXE_ys-agent"))
         .args(["--json", task])
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_DEBUG", "0")
-        .env("YUSHAN_API_BASE", api_base)
-        .env("YUSHAN_API_KEY", "test-key")
-        .env("YUSHAN_MODEL", "test-model")
         .env("HOME", home)
         // 回环地址需绕过代理；同时清掉可能存在的代理变量。
         .env("NO_PROXY", "127.0.0.1,localhost")
@@ -248,9 +257,9 @@ fn run_json(api_base: &str, task: &str, home: &std::path::Path) -> Output {
 
 // 测试
 
-/// env-var 配置（custom → standard）＋容忍 `stream_options` 的 mock：token 统计必须正确，且请求带了 `stream_options`。
+/// config.toml 配置（custom → standard）＋容忍 `stream_options` 的 mock：token 统计必须正确，且请求带了 `stream_options`。
 #[test]
-fn env_var_config_captures_stream_usage() {
+fn config_captures_stream_usage() {
     let server = MockServer::start(MockConfig::default());
     let home = isolate_home("tolerant");
 
@@ -272,7 +281,7 @@ fn env_var_config_captures_stream_usage() {
     let usage = &finished["usage"];
     assert_eq!(
         usage["input_tokens"], 11,
-        "env-var 用户 usage 不应为 0。RunFinished = {finished}"
+        "config.toml 用户 usage 不应为 0。RunFinished = {finished}"
     );
     assert_eq!(usage["output_tokens"], 7);
 

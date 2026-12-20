@@ -34,7 +34,7 @@ crates/ys-session/src/lib.rs         Session::replace_all（默认 = clear + N a
 crates/ys-session/src/jsonl.rs       JsonlSession 覆写 replace_all（赋值一次 + 单次 flush_to_file）
 apps/ys-agent/src/provider.rs    KNOWN_MODEL_WINDOWS 内置表 + builtin_context_window()
 apps/ys-agent/src/config.rs      三级窗口解析 context_window() + compact_policy() + load_user_config()
-apps/ys-agent/src/main.rs        读 config.json → 算启动初值 limits → build_agent(..).limits(limits)
+apps/ys-agent/src/main.rs        读 config.toml → 算启动初值 limits → build_agent(..).limits(limits)
 apps/ys-agent/src/app_loop.rs    Prompt 臂开头 set_context_window；Compact 臂 → compact_opening 先发开始行，再 capabilities::compact
 apps/ys-agent/src/capabilities.rs /compact 真压缩（无 model / 无事可压 / 成功 / 失败，四路径）+ compact_opening（开场判定）
 apps/ys-agent/src/wiring.rs      clear_session 已删（见「偏离」）
@@ -45,7 +45,7 @@ crates/ys-runtime/src/agent.rs       Agent::context_window() / set_context_windo
 ## 关键行为（实现期定死，勿凭直觉改）
 
 **四级窗口解析链（优先级从高到低，按 `model` 不按 `provider`）**：
-① `~/.yushan/config.json` 的 `context_window[model]`（校验为正整数）→
+① `~/.yushan/config.toml` 的 `[context_window]`（校验为正整数）→
 ② **provider 目录**（`/v1/models`）自报的 `context_window` →
 ③ 内置表 `provider::builtin_context_window(model)` →
 ④ `RunLimits::default().context_window` = **1_000_000**。
@@ -209,9 +209,9 @@ Compacted: ~N → ~M tokens (S summarized, K kept).
    除非把装配再上提一层做出可测的调用点，否则只能靠人工 review。
 5. **[已关闭]「每回合刷新」现已覆盖运行中换模型** —— 新增
    `app_loop::context_window_is_recomputed_after_model_switch`：造出「切到更大窗口模型 ⇒ 下一回合按新窗口
-   压缩」的用例（`prompt_refreshes_context_window_each_turn` 原先只用固定 `config.json`，覆盖不到换模型）。
+   压缩」的用例（`prompt_refreshes_context_window_each_turn` 原先只用固定 `config.toml`，覆盖不到换模型）。
 6. **minimax 默认模型 `MiniMax-Text-01` 未收录** ⇒ 该 provider 下「1M 被按 128k 压缩」的症状残留，
-   需用户写 `config.json` 覆盖。
+   需用户写 `config.toml` 覆盖。
 7. **`/status` 的 context 值滞后一个回合** —— 窗口只在 `Request::Prompt` 臂刷新，`/login` / `/model`
    之后、下一次 `Prompt` 之前，view 里显示的仍是旧窗口。
 8. **[已关闭]** `docs/design-final/coding-agent-tui.md` 里「`/compact` 仍是 `clear_session` 占位」

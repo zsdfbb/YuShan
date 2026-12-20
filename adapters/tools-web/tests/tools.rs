@@ -792,7 +792,7 @@ async fn test_chain_uses_deepseek_backend_and_renders_summary() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// 链为空 ⇒ 错误结果要点名 `config.json` 的 `websearch` 段与全部可配置键（零配置用户的第一份反馈）；用 `with_client` 造空链。
+/// 链为空 ⇒ 错误结果要点名 `config.toml` 的 `[websearch]` 段与全部可配置键（零配置用户的第一份反馈）；用 `with_client` 造空链。
 #[tokio::test]
 async fn test_call_without_backends_names_the_config_keys() {
     let tool = WebSearchTool::new(WebConfig::with_client(no_proxy_client(), FetchedDir::None));
@@ -808,7 +808,7 @@ async fn test_call_without_backends_names_the_config_keys() {
         "链为空必须是模型可见的错误结果：{}",
         result.content
     );
-    for key in ["~/.yushan/config.json", "deepseek_key", "tavily_key"] {
+    for key in ["~/.yushan/config.toml", "deepseek_key", "tavily_key"] {
         assert!(
             result.content.contains(key),
             "降级文案必须点名 {key}（否则用户不知道下一步配什么）：{}",

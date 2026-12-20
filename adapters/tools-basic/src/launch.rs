@@ -15,13 +15,12 @@ pub enum SandboxPolicy {
     WorkspaceRo,
 }
 
-/// 解析档位（`over > env > config > 默认 WorkspaceRw`，`"off"` 得 `Ok(None)`）；非法值返回 `Err` 且策略按默认 `WorkspaceRw`。
+/// 解析档位（`over > config > 默认 WorkspaceRw`，`"off"` 得 `Ok(None)`）；非法值返回 `Err` 且策略按默认 `WorkspaceRw`。
 pub fn resolve_policy(
     over: Option<&str>,
-    env: Option<&str>,
     config: Option<&str>,
 ) -> Result<Option<SandboxPolicy>, String> {
-    let candidates = [("over", over), ("YUSHAN_SANDBOX", env), ("config", config)];
+    let candidates = [("over", over), ("config", config)];
     let Some((source, raw)) = candidates
         .into_iter()
         .find_map(|(source, value)| value.filter(|v| !v.trim().is_empty()).map(|v| (source, v)))
@@ -282,9 +281,8 @@ impl Exec {
         }
         #[cfg(feature = "sandbox")]
         {
-            let env_value = std::env::var("YUSHAN_SANDBOX").ok();
             let mut hints: Vec<String> = Vec::new();
-            let policy = match resolve_policy(over, env_value.as_deref(), config_value) {
+            let policy = match resolve_policy(over, config_value) {
                 Ok(policy) => policy,
                 Err(message) => {
                     hints.push(format!("[yushan] {message}"));
@@ -644,38 +642,12 @@ mod tests {
 
     use super::*;
 
-    /// 进程级 env 改写护栏：本 crate 暂无 `test_env` / `env_lock` 模块（现状），故在本模块内用一把互斥锁串行化 + RAII 恢复。
+    /// 进程级护栏：`BlockingStdin` 改写进程 fd 0，故本模块内需串行化。
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// 设 `YUSHAN_SANDBOX` 并在 drop 时恢复原值（持锁期间独占该变量）。
-    struct SandboxEnvGuard {
-        prev: Option<std::ffi::OsString>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl SandboxEnvGuard {
-        fn set(value: Option<&str>) -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = std::env::var_os("YUSHAN_SANDBOX");
-            match value {
-                // SAFETY: 持 `ENV_LOCK` 独占，测试内不并发读该变量。
-                Some(v) => unsafe { std::env::set_var("YUSHAN_SANDBOX", v) },
-                // SAFETY: 同上。
-                None => unsafe { std::env::remove_var("YUSHAN_SANDBOX") },
-            }
-            Self { prev, _lock: lock }
-        }
-    }
-
-    impl Drop for SandboxEnvGuard {
-        fn drop(&mut self) {
-            match self.prev.take() {
-                // SAFETY: 与 `set` 同锁；`Drop` 先于字段 `_lock` 释放运行。
-                Some(v) => unsafe { std::env::set_var("YUSHAN_SANDBOX", v) },
-                // SAFETY: 同上。
-                None => unsafe { std::env::remove_var("YUSHAN_SANDBOX") },
-            }
-        }
+    /// 只取一把互斥锁（不再改写任何环境变量）。
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn echo_args(script: &str) -> Vec<String> {
@@ -683,49 +655,42 @@ mod tests {
     }
 
     #[test]
-    fn resolve_policy_priority_is_over_env_config_default() {
+    fn resolve_policy_priority_is_over_config_default() {
         assert_eq!(
-            resolve_policy(Some("ro"), Some("rw"), Some("rw")),
+            resolve_policy(Some("ro"), Some("rw")),
             Ok(Some(SandboxPolicy::WorkspaceRo))
         );
         assert_eq!(
-            resolve_policy(None, Some("ro"), Some("rw")),
+            resolve_policy(None, Some("ro")),
             Ok(Some(SandboxPolicy::WorkspaceRo))
         );
         assert_eq!(
-            resolve_policy(None, None, Some("ro")),
-            Ok(Some(SandboxPolicy::WorkspaceRo))
-        );
-        assert_eq!(
-            resolve_policy(None, None, None),
+            resolve_policy(None, None),
             Ok(Some(SandboxPolicy::WorkspaceRw))
         );
-        // `over` 压过 `env` 的 off；空串视为未设。
+        // `over` 压过 config 的 off；空串视为未设。
         assert_eq!(
-            resolve_policy(Some("rw"), Some("off"), None),
+            resolve_policy(Some("rw"), Some("off")),
             Ok(Some(SandboxPolicy::WorkspaceRw))
         );
         assert_eq!(
-            resolve_policy(None, Some("  "), Some("ro")),
-            Ok(Some(SandboxPolicy::WorkspaceRo))
+            resolve_policy(None, Some("  ")),
+            Ok(Some(SandboxPolicy::WorkspaceRw))
         );
     }
 
     #[test]
     fn resolve_policy_off_disables_sandbox() {
-        assert_eq!(resolve_policy(None, Some("off"), Some("ro")), Ok(None));
-        assert_eq!(resolve_policy(Some("OFF"), None, None), Ok(None));
+        assert_eq!(resolve_policy(None, Some("off")), Ok(None));
+        assert_eq!(resolve_policy(Some("OFF"), None), Ok(None));
     }
 
     #[test]
     fn resolve_policy_invalid_value_is_err() {
-        let err = resolve_policy(None, Some("bogus"), Some("ro")).expect_err("非法值必须报错");
+        let err = resolve_policy(None, Some("bogus")).expect_err("非法值必须报错");
         assert!(err.contains("bogus"), "{err}");
-        assert!(err.contains("YUSHAN_SANDBOX"), "{err}");
-        let err = resolve_policy(None, None, Some("yes")).expect_err("config 非法值必须报错");
         assert!(err.contains("config"), "{err}");
-        assert!(err.contains("yes"), "{err}");
-        let err = resolve_policy(Some("nope"), None, None).expect_err("over 非法值必须报错");
+        let err = resolve_policy(Some("nope"), None).expect_err("over 非法值必须报错");
         assert!(err.contains("over"), "{err}");
         assert!(err.contains("nope"), "{err}");
     }
@@ -733,7 +698,7 @@ mod tests {
     #[test]
     fn resolve_policy_error_means_default_rw() {
         // `detect` 对 `Err` 取 `WorkspaceRw`：这里锁住「Err 时不返回 Ok(None)」这一约定。
-        assert!(!matches!(resolve_policy(None, Some("x"), None), Ok(None)));
+        assert!(!matches!(resolve_policy(None, Some("x")), Ok(None)));
     }
 
     #[tokio::test]
@@ -878,9 +843,9 @@ mod tests {
 
     #[cfg(feature = "sandbox")]
     #[test]
-    fn detect_off_env_gives_unsandboxed_without_hint() {
-        let _guard = SandboxEnvGuard::set(Some("off"));
-        let (exec, hint) = Exec::detect(Path::new("/tmp"), None);
+    fn detect_off_override_gives_unsandboxed_without_hint() {
+        let _guard = env_lock();
+        let (exec, hint) = Exec::detect_with_override(Path::new("/tmp"), None, Some("off"));
         assert!(exec.0.sandbox.is_none(), "off ⇒ 直通");
         assert!(exec.sandbox().is_none());
         assert!(hint.is_none(), "off 是显式要求 ⇒ 不出提示: {hint:?}");
@@ -888,9 +853,9 @@ mod tests {
 
     #[cfg(feature = "sandbox")]
     #[test]
-    fn detect_invalid_env_value_reports_hint() {
-        let _guard = SandboxEnvGuard::set(Some("bogus"));
-        let (_, hint) = Exec::detect(Path::new("/tmp"), None);
+    fn detect_invalid_config_value_reports_hint() {
+        let _guard = env_lock();
+        let (_, hint) = Exec::detect(Path::new("/tmp"), Some("bogus"));
         let hint = hint.expect("非法值必须给提示");
         assert!(hint.contains("bogus"), "{hint}");
     }
@@ -898,8 +863,8 @@ mod tests {
     #[cfg(not(feature = "sandbox"))]
     #[tokio::test]
     async fn detect_without_feature_is_plain_and_hintless() {
-        let _guard = SandboxEnvGuard::set(Some("bogus"));
-        let (exec, hint) = Exec::detect(Path::new("/tmp"), None);
+        let _guard = env_lock();
+        let (exec, hint) = Exec::detect(Path::new("/tmp"), Some("bogus"));
         assert!(hint.is_none(), "关闭 feature ⇒ 无沙箱也无提示: {hint:?}");
         // 关闭 feature 时 `sandbox()` 不存在（无 `ys-seabox` 类型）⇒ 用一次直通 spawn 钉住行为。
         let dir = crate::test_support::test_dir("launch_no_feature_echo");
@@ -1061,8 +1026,8 @@ mod tests {
         let dir = crate::test_support::test_dir("launch_sandbox_echo");
         std::fs::create_dir_all(&dir).unwrap();
         let (exec, hint) = {
-            let _guard = SandboxEnvGuard::set(Some("rw"));
-            Exec::detect(&dir, None)
+            let _guard = env_lock();
+            Exec::detect(&dir, Some("rw"))
         };
         #[cfg(target_os = "macos")]
         assert!(exec.sandbox().is_some(), "macOS 应能构造沙箱: {hint:?}");
@@ -1096,8 +1061,8 @@ mod tests {
         let dir = crate::test_support::test_dir("launch_sandbox_stdin");
         std::fs::create_dir_all(&dir).unwrap();
         let (exec, hint) = {
-            let _guard = SandboxEnvGuard::set(Some("rw"));
-            Exec::detect(&dir, None)
+            let _guard = env_lock();
+            Exec::detect(&dir, Some("rw"))
         };
         // 沙箱不可用（如无 landlock / sandbox-exec）⇒ 走不到 spawn_sandbox，跳过。
         if exec.sandbox().is_none() {
@@ -1131,8 +1096,8 @@ mod tests {
         let dir = crate::test_support::test_dir("launch_sandbox_fds_stdin");
         std::fs::create_dir_all(&dir).unwrap();
         let (exec, hint) = {
-            let _guard = SandboxEnvGuard::set(Some("rw"));
-            Exec::detect(&dir, None)
+            let _guard = env_lock();
+            Exec::detect(&dir, Some("rw"))
         };
         // 沙箱不可用 ⇒ 走不到 spawn_sandbox_sync 的 Fds 臂，跳过。
         if exec.sandbox().is_none() {
@@ -1181,7 +1146,7 @@ mod tests {
     #[cfg(all(feature = "sandbox", unix))]
     impl BlockingStdin {
         fn install() -> Self {
-            // 与 `SandboxEnvGuard` 共用 `ENV_LOCK`：避免并发测试的子进程被换成阻塞 stdin。
+            // 与其它用例共用 `ENV_LOCK`：避免并发测试的子进程被换成阻塞 stdin。
             let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut fds = [0 as libc::c_int; 2];
             // SAFETY: 仅 syscall；`fds` 是两个 i32 的栈数组。

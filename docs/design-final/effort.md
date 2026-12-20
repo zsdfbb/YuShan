@@ -16,7 +16,7 @@
 
 - 合法档位：`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`。
   解析前 `trim`、大小写不敏感；**`default` 不是档位**，而是 `Option<EffortLevel>` 的
-  `None`（清除会话覆盖，回落到配置默认 `YUSHAN_REASONING_EFFORT`，默认 `high`）。
+  `None`（清除会话覆盖，回落到配置默认 `reasoning_effort`，默认 `high`）。
 - `xhigh` 是规范拼写（无连字符）。`EffortLevel::as_wire` 与 serde 的
   `rename_all = "lowercase"` 是同一契约的两种呈现。
 - 无参显示**只读视图**：TUI 不持有第二份档位真值，不先于 app 改写本地状态。
@@ -36,7 +36,7 @@ TUI 输入
                       └─ 下一回合：model factory 读
                          cfg.effective_reasoning_effort()
                            ├─ 会话覆盖（config.effort）优先；
-                           └─ 否则回落配置默认（YUSHAN_REASONING_EFFORT / high）
+                           └─ 否则回落配置默认（reasoning_effort / high）
                          → reasoning_effort_for(compat, model, effective)
                               └─ ProviderCompat::effort_for(model, configured)
                                    ├─ supports_reasoning_effort = false ⇒ 不发送（命令层给 warning）
@@ -157,12 +157,12 @@ TUI 输入
 - **`/resume` 还原**：无参列表选择与有参直切都读目标 meta 的 `effort`，`None`
   即清除当前覆盖，并在提交前用候选覆盖构建模型。
 - **启动期 `--resume`**：`config.effort = resume_meta.effort`；无 resume meta 时保持
-  `None` ⇒ 使用配置默认（`YUSHAN_REASONING_EFFORT` / `high`）。
+  `None` ⇒ 使用配置默认（`reasoning_effort` / `high`）。
 - **`-p` / `--json` 不写**：两者没有 `/effort` 命令，收尾时向 `finalize_turn_meta`
   传外层 `None`，不覆盖既有会话 meta。若启动时 `--resume` 读到覆盖，则本次请求按
   该覆盖发送。
-- **不进 `config.json`**：`Config.effort` 不是用户配置项，只由运行期命令 / 会话
-  meta 赋值；配置默认仍由 `YUSHAN_REASONING_EFFORT` 给出。
+- **会话覆盖不进 `config.toml`**：`Config.effort` 不是用户配置项，只由运行期命令 / 会话
+  meta 赋值；配置默认由 `config.toml` 顶层的 `reasoning_effort` 给出。
 
 ## 5. 关键不变量
 
@@ -205,14 +205,14 @@ TUI 输入
   发出去，部分模型 / 网关会忽略或强制思考；`Glm` 方言下 `off` 在 5.3 上折叠为 `low`
   （该代际不支持关闭思考）。本仓不做其它兜底。
 - **模型级门控只认能从 id 解析出的代际**：`Glm` 方言的判据是 `glm-<major>.<minor>` 前缀。
-  用户在 `config.json` / `/model` 里手敲一个无法解析的别名（如给 `glm` provider 配一个
+  用户在 `config.toml` / `/model` 里手敲一个无法解析的别名（如给 `glm` provider 配一个
   中转层的自定义 id）会 fail-closed —— **不发** `reasoning_effort`。这是有意的：宁可少发，
   也不吃 400。
 - **折叠表是静态的**：厂家新增档位或改接受集合时必须在 `ProviderCompat::effort_for` 与
   用例里同步更新；没有能力发现机制。
 - **只影响后续回合**：设置不打断进行中的回合，也不在回合内热切换模型。
 - **设置单独不落盘**：TUI 中只执行 `/effort` 而不跑回合，会话 meta 不变。
-- **不做**：`-p` / `--json` 的 `--effort` flag、`YUSHAN_EFFORT` 环境变量（配置默认
-  仍用 `YUSHAN_REASONING_EFFORT`）、按问题难度自动路由、能力发现、请求被拒后的
+- **不做**：`-p` / `--json` 的 `--effort` flag、任何 `*_EFFORT` 环境变量（配置默认
+  由 `config.toml` 的 `reasoning_effort` 给出）、按问题难度自动路由、能力发现、请求被拒后的
   自动降档重试。
 - 未做本地映射的 provider（`Verbatim` 方言）对档位的折叠 / 忽略不在本仓控制范围内。

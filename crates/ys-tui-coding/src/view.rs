@@ -18,6 +18,16 @@ pub struct ProviderEntry {
     pub optional_api_key: bool,
 }
 
+/// 搜索后端（`/login` 选择器末尾追加段）：名字是 `config.toml` 的 `[websearch]` 键名。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchBackendEntry {
+    pub name: String,
+    /// 是否已配（`[websearch]` 里有非空值）。
+    pub configured: bool,
+    /// 是否 URL 形态（`[websearch]` 里该键的值是 URL 而非密钥）。
+    pub is_url: bool,
+}
+
 /// 一个已知 skill（`/` 补全浮层的候选 + `/status` 可列举项）；`command` 是**目录名**（`/` 后要敲的词），`label` 是 frontmatter 的 `name`（**仅用于显示**）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillEntry {
@@ -93,6 +103,8 @@ pub struct CodingView {
     pub logged_in_providers: Vec<String>,
     /// 已知 provider（供后续 `/login` 浮层选择器；同时供「要不要问 URL」判定）。
     pub providers: Vec<ProviderEntry>,
+    /// 搜索后端（`/login` 末尾追加；来自 tools-web 的 `KEY_SPECS`）。
+    pub search_backends: Vec<SearchBackendEntry>,
     /// `/model` 浮层的候选（带 provider 归属，见 [`ModelEntry`]）。
     pub available_models: Vec<ModelEntry>,
     pub total_input_tokens: u32,
@@ -228,6 +240,7 @@ impl Default for CodingView {
             model: None,
             logged_in_providers: Vec::new(),
             providers: Vec::new(),
+            search_backends: Vec::new(),
             available_models: Vec::new(),
             total_input_tokens: 0,
             total_output_tokens: 0,
@@ -261,6 +274,25 @@ impl CodingView {
     /// 已知 provider 名列表（`/status` 的 `known` 与 `/login` 选择器的选项）。
     pub fn provider_names(&self) -> Vec<String> {
         self.providers.iter().map(|p| p.name.clone()).collect()
+    }
+
+    /// 搜索后端名（`/login` 选择器末尾追加段）。
+    pub fn search_backend_names(&self) -> Vec<String> {
+        self.search_backends.iter().map(|b| b.name.clone()).collect()
+    }
+
+    /// 该搜索后端是否已配；未知 ⇒ `false`。
+    pub fn search_backend_configured(&self, name: &str) -> bool {
+        self.search_backends
+            .iter()
+            .any(|b| b.name == name && b.configured)
+    }
+
+    /// 该搜索后端是否是 URL 形态；未知 ⇒ `false`。
+    pub fn search_backend_is_url(&self, name: &str) -> bool {
+        self.search_backends
+            .iter()
+            .any(|b| b.name == name && b.is_url)
     }
 
     /// 该 provider 是否**没有内置 base**（即 `/login` 时该不该追问 URL）；未知 provider 一律 `false`。
@@ -302,6 +334,19 @@ impl CodingView {
             provider: Some("deepseek".into()),
             model: Some("deepseek-chat".into()),
             logged_in_providers: vec!["deepseek".into()],
+            // 两个搜索后端：一个已配、一个未配。
+            search_backends: vec![
+                SearchBackendEntry {
+                    name: "tavily_key".into(),
+                    configured: true,
+                    is_url: false,
+                },
+                SearchBackendEntry {
+                    name: "deepseek_key".into(),
+                    configured: false,
+                    is_url: false,
+                },
+            ],
             // 一个「有内置 base」+ 一个「需要用户填 URL」的 provider，两条追问路径都能走到。
             providers: vec![
                 ProviderEntry {

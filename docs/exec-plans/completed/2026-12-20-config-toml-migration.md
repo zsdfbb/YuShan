@@ -18,7 +18,7 @@
 - CLI 新旗标：`ys-agent` 的 `--config <path>` / `--channel <name>` / `--model <name>`；`ys-weixin-channel` 的 `--config <path>`（透传）、`send --send-to <wxid>`。
 
 ## 基线
-- **基线 ref**: `待 baseline.sh 填写` · **工作区快照**: `待填写`
+- **基线 ref**: `00872616e171f81b8dae889ecfef3a59f804f33f`（备份分支 `sw-backup/config-toml-migration`，原 HEAD `c1a101b`）· **工作区快照**: `.git/sw-snapshot-config-toml-migration.txt`
 
 ## 执行单元一览
 

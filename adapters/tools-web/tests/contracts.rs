@@ -1,9 +1,8 @@
-//! 发布契约测试套：钉的是对外承诺（config.json 键名、工具名、`description` 关键语义、本 crate 不 print），破坏任一条即破坏兼容。
+//! 发布契约测试套：钉的是对外承诺（`[websearch]` 键名、工具名、`description` 关键语义、本 crate 不 print），破坏任一条即破坏兼容。
 
 use ys_tool::Tool;
 use ys_tools_web::{
-    ENV_FETCHED_DIR, FetchedDir, Kind, WebConfig, WebFetchTool, WebSearchConfig, WebSearchTool,
-    resolve_backends,
+    FetchedDir, Kind, WebConfig, WebFetchTool, WebSearchConfig, WebSearchTool, resolve_backends,
 };
 
 /// 确定性配置：无 HTTP 栈、无后端、不落盘，且不读本机 env（否则断言会随机器漂移）。
@@ -11,16 +10,7 @@ fn offline_cfg() -> WebConfig {
     WebConfig::offline(FetchedDir::None)
 }
 
-/// 契约：`YUSHAN_FETCHED_DIR` 这个 env 名仍是发布契约（搜索后端已不读 env，但落盘覆盖还读它）。
-#[test]
-fn fetched_dir_env_name_is_a_frozen_release_contract() {
-    assert_eq!(
-        ENV_FETCHED_DIR, "YUSHAN_FETCHED_DIR",
-        "落盘目录覆盖的 env 名是发布契约，改名 = 破坏兼容（且测试隔离会静默失效）"
-    );
-}
-
-/// 契约：`config.json` 的 `websearch` 段键名发布即契约 —— 改名会让用户既有配置静默失效，只有这条快照能当场发红。
+/// 契约：`config.toml` 的 `[websearch]` 段键名发布即契约 —— 改名会让用户既有配置静默失效，只有这条快照能当场发红。
 #[test]
 fn websearch_config_keys_are_a_frozen_release_contract() {
     let cfg = WebSearchConfig {

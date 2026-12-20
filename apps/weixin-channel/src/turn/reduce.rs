@@ -291,10 +291,10 @@ mod tests {
             }
         );
 
-        let out = Reducer::new().finish(Some(1), "配置错误：缺少 YUSHAN_API_KEY\n第二行");
+        let out = Reducer::new().finish(Some(1), "启动失败：未配置模型\n第二行");
         assert_eq!(
             out.stop,
-            TurnStop::StartupFailed("配置错误：缺少 YUSHAN_API_KEY".to_string())
+            TurnStop::StartupFailed("启动失败：未配置模型".to_string())
         );
     }
 

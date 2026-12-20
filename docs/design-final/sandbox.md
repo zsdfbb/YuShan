@@ -58,12 +58,12 @@ scripts/par-test.sh                    --no-default-features(:47) + --exclude ys
 在枚举上统一；`wait` 对非 `Plain` 臂走 20 ms 轮询（`poll_wait`，`launch.rs:158`）。
 
 **策略解析**（`launch.rs:19`）：`resolve_policy(over, env, config)` 优先级
-`over > YUSHAN_SANDBOX > config.json 的 sandbox 键 > 默认 WorkspaceRw`；`off` ⇒ `Ok(None)`（直通且无提示）；
+`over > config.toml 的 sandbox 键 > 默认 WorkspaceRw`；`off` ⇒ `Ok(None)`（直通且无提示）；
 空串视为未设；非法值 ⇒ `Err(消息)`，`detect` 把 `[yushan] <消息>` 记入 hint 并按 `WorkspaceRw` 继续。
 
 **CLI 覆盖**：`ys-agent --no-sandbox`（启动期 flag，首/模式/worktree 三处 flag 区都认）传
 `over = Some("off")`（`Exec::detect_with_override` / `build_tools_filtered_with_exec_override` /
-`AgentFactory::with_sandbox_override`）；优先级最高，压过 `YUSHAN_SANDBOX` 与 `config.json`。
+`AgentFactory::with_sandbox_override`）；优先级最高，压过 `config.toml` 的 `sandbox`。
 
 **平台配置翻译唯一处**（`build_config`）：
 - Linux（`:554`）：`with_landlock("/:ro")` + `/tmp:rw` + `/dev/null:rw` + `{ws}:rw|ro`（四锚，单测锁 ≥4 条）。
@@ -92,7 +92,7 @@ macOS 靠 `Sandbox::from_config` 构造期 `require_sandbox_exec`，并在缺失
 **拒绝归因**：`bash.rs:231` 的 `with_denied_notice` 在 `exec.sandbox()` 与 `exit_code` 都有值且
 `sb.classify_output(code, child.blocked(), stderr)` 归为 `ExitReason::Denied` 时，向 `result.content`
 追加 `sandbox denied: {message} — the sandbox only permits writes inside the workspace root and temp dirs;
-to allow more, ask the user to switch to read-write (YUSHAN_SANDBOX=rw).`。`Program(code)` / `Ok` 走原路。
+to allow more, ask the user to switch to read-write (sandbox = "rw" in config.toml).`。`Program(code)` / `Ok` 走原路。
 
 **Linux 判据含 stderr**：`sh`/`touch` 被 Landlock 拒时退 1/2（不是 126），只靠退出码认不出，
 所以 `LinuxSandbox::classify_output` 在 `classify_exit` 之外再匹配 stderr 的 EACCES/EPERM 文案：
@@ -113,9 +113,8 @@ to allow more, ask the user to switch to read-write (YUSHAN_SANDBOX=rw).`。`Pro
 
 | 变量 | 取值 | 语义 |
 |---|---|---|
-| `YUSHAN_SANDBOX` | `rw`（默认）/ `ro` / `off` | 档位；trim + 小写归一；空串视为未设；非法值 ⇒ hint 并回落 `rw` |
-| `~/.yushan/config.json` 的 `sandbox` 键 | 同上 | 优先级低于 `YUSHAN_SANDBOX`；非法值 / 非字符串丢弃并记一行日志（`config.rs:813`） |
-| CLI `--no-sandbox` | ⇒ `over = Some("off")` | 优先级最高（压过 env 与 config.json）；不进 `--help` 之外任何输出 |
+| `~/.yushan/config.toml` 的 `sandbox` 键 | `rw`（默认）/ `ro` / `off` | 档位；trim + 小写归一；空串视为未设；非法值 / 非字符串丢弃并记一行日志并回落 `rw` |
+| CLI `--no-sandbox` | ⇒ `over = Some("off")` | 优先级最高（压过 `config.toml` 的 `sandbox`）；不进 `--help` 之外任何输出 |
 
 `off` 是用户显式要求 ⇒ 直通且**不出**任何提示（`launch.rs:286`、`toolset.rs:888` 的用例夹住）。
 

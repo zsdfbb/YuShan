@@ -1,4 +1,4 @@
-//! `main()` 会话装配的子进程端到端：picker 输出去向（只走 stderr）、空列表回落默认新会话、模型恢复优先级（env > resume meta > state.json > 首个有凭证）、成功回合落盘与收尾。
+//! `main()` 会话装配的子进程端到端：picker 输出去向（只走 stderr）、空列表回落默认新会话、模型恢复优先级（resume meta > state.toml > 首个有凭证）、成功回合落盘与收尾。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -29,7 +29,7 @@ struct Roots {
     workspace: PathBuf,
     home: PathBuf,
     path_dir: PathBuf,
-    /// `YUSHAN_SESSIONS_DIR` 的落点（测试自行决定放文件还是留空）。
+    /// `[paths].sessions` 的落点（写进隔离 `config.toml`）。
     sessions_dir: PathBuf,
 }
 
@@ -51,25 +51,40 @@ impl Roots {
     }
 }
 
-/// 所有用例共用的隔离（全部 per-child，不碰父进程 env）：模型侧凭证必须清干净，否则组 1/2 走不到早退、组 3 的恢复优先级被 shell 凭证短路。
+/// 写隔离 `~/.yushan/config.toml`：`[paths].sessions` 钉到隔离目录、`[logging].debug = false`，并追加 `extra` 片段。
+fn write_config(roots: &Roots, extra: &str) {
+    let dir = roots.home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = format!(
+        "[paths]\nsessions = \"{}\"\n\n[logging]\ndebug = false\n\n{extra}",
+        roots.sessions_dir.display()
+    );
+    std::fs::write(dir.join("config.toml"), body).unwrap();
+}
+
+/// 一段 `[providers.<name>]`（凭证 + 默认 model），运行时拼进隔离 `config.toml`。
+fn provider_section(name: &str, api_base: &str, model: &str) -> String {
+    format!(
+        "[providers.{name}]\napi_base = {}\napi_key = \"sk-test\"\nmodel = {}\n",
+        toml_str(api_base),
+        toml_str(model)
+    )
+}
+
+/// TOML 基本字符串字面量（转义反斜杠与引号）。
+fn toml_str(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// 所有用例共用的隔离（全部 per-child，不碰父进程 env）：模型侧凭证由隔离 `config.toml` 决定，无凭证即无凭证。
 fn isolate(cmd: &mut Command, roots: &Roots) {
     cmd.current_dir(&roots.workspace)
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_DEBUG", "0")
         .env("HOME", &roots.home)
         .env("PATH", &roots.path_dir)
         .env_remove("USERPROFILE")
-        .env("YUSHAN_SESSIONS_DIR", &roots.sessions_dir)
-        // 模型侧
-        .env_remove("YUSHAN_API_BASE")
-        .env_remove("YUSHAN_API_KEY")
-        .env_remove("YUSHAN_MODEL")
-        // `Config::from_env` 的生态通用回退名
+        // 生态通用凭证名不应泄漏进子进程
         .env_remove("OPENAI_API_BASE")
         .env_remove("OPENAI_API_KEY")
-        .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        // 落盘目录仍读 env（搜索后端只认 config.json）。
-        .env_remove("YUSHAN_FETCHED_DIR")
         // 回环 mock：绕过可能存在的代理
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
@@ -81,27 +96,23 @@ fn isolate(cmd: &mut Command, roots: &Roots) {
         .env_remove("all_proxy");
 }
 
-/// 已套好隔离的 Command（供需要额外 env 的组 3 追加）。
+/// 已套好隔离的 Command（调用方负责 `write_config`）。
 fn isolated_command(roots: &Roots) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
     isolate(&mut cmd, roots);
     cmd
 }
 
-/// 跑一次被测二进制（**套 timeout**）。挂起 → panic（带已捕获输出），而非测试挂死。
+/// 跑一次被测二进制（**套 timeout**），写一份无凭证的隔离 `config.toml`。
 fn run_guarded(argv: &[&str], roots: &Roots) -> Output {
-    let mut cmd = isolated_command(roots);
-    cmd.args(argv);
-    run_guarded_cmd(cmd, argv)
+    run_guarded_with_config(argv, roots, "")
 }
 
-/// 同上，但允许 per-child 追加 env（组 3 用；**不碰父进程 env**）。
-fn run_guarded_with_env(argv: &[&str], roots: &Roots, envs: &[(&str, &str)]) -> Output {
+/// 同上，但把 `extra` 追加进隔离 `config.toml`（如 `[providers.<name>]`；**不碰父进程 env**）。
+fn run_guarded_with_config(argv: &[&str], roots: &Roots, extra: &str) -> Output {
+    write_config(roots, extra);
     let mut cmd = isolated_command(roots);
     cmd.args(argv);
-    for (key, value) in envs {
-        cmd.env(key, value);
-    }
     run_guarded_cmd(cmd, argv)
 }
 
@@ -158,31 +169,16 @@ fn write_session_file(
     path
 }
 
-/// 落 `$HOME/.yushan/auth.json` 的**单条** entry（形状见 `provider.rs::AuthEntry`）。
-fn write_auth_entry(roots: &Roots, provider: &str, api_base: &str, api_key: &str, model: &str) {
-    let mut map = serde_json::Map::new();
-    map.insert(
-        provider.to_string(),
-        serde_json::json!({
-            "api_base": api_base,
-            "api_key": api_key,
-            "model": model,
-        }),
+/// 落 `state.toml` 顶层键（形状见 `state.rs::AppState`）。
+fn write_state_toml(roots: &Roots, provider: &str, model: &str) {
+    let path = roots.home.join(".yushan").join("state.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let state = format!(
+        "last_active_provider = {}\nlast_active_model = {}\n",
+        toml_str(provider),
+        toml_str(model)
     );
-    let path = roots.home.join(".yushan").join("auth.json");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, serde_json::to_string_pretty(&map).unwrap()).unwrap();
-}
-
-/// 落 `$HOME/.yushan/state.json`（形状见 `state.rs::AppState`）。
-fn write_state_json(roots: &Roots, provider: &str, model: &str) {
-    let path = roots.home.join(".yushan").join("state.json");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let state = serde_json::json!({
-        "last_active_provider": provider,
-        "last_active_model": model,
-    });
-    std::fs::write(path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+    std::fs::write(path, state).unwrap();
 }
 
 // 组 3：回环 mock listener（只记录请求，回最简 400）
@@ -463,7 +459,7 @@ fn write_skill(roots: &Roots, name: &str) {
     .unwrap();
 }
 
-/// `YUSHAN_SESSIONS_DIR` 下**唯一**的 `.jsonl` 文件（成功回合应恰生成一个）。
+/// `[paths].sessions` 下**唯一**的 `.jsonl` 文件（成功回合应恰生成一个）。
 fn sole_jsonl(dir: &Path) -> PathBuf {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("sessions 目录应存在（会话已落盘）")
@@ -508,15 +504,8 @@ fn print_success_persists_meta_and_reports_session_to_stderr() {
 
     let task = "/git-status 现在改了什么";
     let api_base = server.api_base();
-    let out = run_guarded_with_env(
-        &["-p", task],
-        &roots,
-        &[
-            ("YUSHAN_API_BASE", api_base.as_str()),
-            ("YUSHAN_API_KEY", "sk-test"),
-            ("YUSHAN_MODEL", "mock-model"),
-        ],
-    );
+    let extra = provider_section("custom", &api_base, "mock-model");
+    let out = run_guarded_with_config(&["-p", task], &roots, &extra);
     let (stdout, stderr) = streams(&out);
 
     assert_eq!(
@@ -559,7 +548,7 @@ fn print_success_persists_meta_and_reports_session_to_stderr() {
     );
     assert_eq!(
         meta["model"], "mock-model",
-        "model 应为 env 的 mock-model：{meta}"
+        "model 应为 `[providers.custom]` 的 mock-model：{meta}"
     );
     assert!(
         meta["turns"].as_u64().unwrap_or(0) >= 1,
@@ -577,15 +566,8 @@ fn json_success_keeps_stdout_pure_json_and_persists_meta() {
     let task = "现在改了什么";
 
     let api_base = server.api_base();
-    let out = run_guarded_with_env(
-        &["--json", task],
-        &roots,
-        &[
-            ("YUSHAN_API_BASE", api_base.as_str()),
-            ("YUSHAN_API_KEY", "sk-test"),
-            ("YUSHAN_MODEL", "mock-model"),
-        ],
-    );
+    let extra = provider_section("custom", &api_base, "mock-model");
+    let out = run_guarded_with_config(&["--json", task], &roots, &extra);
     let (stdout, stderr) = streams(&out);
 
     assert_eq!(
@@ -625,7 +607,7 @@ fn json_success_keeps_stdout_pure_json_and_persists_meta() {
     );
     assert_eq!(
         meta["model"], "mock-model",
-        "model 应为 env 的 mock-model：{meta}"
+        "model 应为 `[providers.custom]` 的 mock-model：{meta}"
     );
     assert!(
         meta["turns"].as_u64().unwrap_or(0) >= 1,
@@ -715,70 +697,57 @@ fn resume_picker_empty_dir_falls_back_to_new_session() {
     roots.cleanup();
 }
 
-// 组 3 —— 模型恢复优先级（env > resume meta > state.json > 首个有凭证）
+// 组 3 —— 模型恢复优先级（resume meta > state.toml > 首个有凭证）
 
-/// 组 3·C1：env 完整凭证胜出（env 高于 resume meta 与 auth）—— auth.json 指向另一个不可达端口，env 若没胜出 listener 收不到任何请求。
+/// 组 3·C1：`config.toml` 的 `[providers.<meta provider>]` + resume meta 的 model 胜出 —— 同时写注册序更靠前、指向不可达端口的另一家凭证与 state.toml；meta 指向的那家胜出并把请求打到 mock。
 #[test]
-fn model_recovery_env_wins_over_resume_meta_and_auth() {
+fn model_recovery_meta_provider_wins_over_state_and_earlier_provider_entry() {
     let server = MockListener::start();
-    let roots = Roots::new("c1_env");
-    write_auth_entry(
-        &roots,
-        "deepseek",
-        "http://127.0.0.1:1/v1",
-        "sk-unreachable",
-        "auth-model",
+    let roots = Roots::new("c1_meta_provider");
+    let api_base = server.api_base();
+    let extra = format!(
+        "{}{}",
+        provider_section("deepseek", "http://127.0.0.1:1/v1", "earlier-model"),
+        provider_section("custom", &api_base, "entry-model"),
     );
     write_session_file(
         &roots.sessions_dir,
         "s1",
         "会话一",
-        "deepseek",
+        "custom",
         Some("meta-model"),
     );
+    write_state_toml(&roots, "deepseek", "state-model");
 
-    let api_base = server.api_base();
-    let out = run_guarded_with_env(
-        &["-p", "--resume", "s1", "hi"],
-        &roots,
-        &[
-            ("YUSHAN_API_BASE", api_base.as_str()),
-            ("YUSHAN_API_KEY", "sk-test"),
-            ("YUSHAN_MODEL", "env-model"),
-        ],
-    );
+    let out = run_guarded_with_config(&["-p", "--resume", "s1", "hi"], &roots, &extra);
     let (_stdout, stderr) = streams(&out);
     let requests = server.requests();
 
     assert!(
-        model_sent(&requests, "env-model"),
-        "env 凭证应胜出：请求体 model 须为 env-model；stderr:\n{stderr}\n捕获到的请求:\n{requests:#?}"
+        model_sent(&requests, "meta-model"),
+        "meta 指向的 provider 与 meta.model 应胜出：请求体 model 须为 meta-model；stderr:\n{stderr}\n捕获到的请求:\n{requests:#?}"
     );
     assert!(
         hits_chat_completions(&requests),
         "请求路径应含 /chat/completions；捕获到的请求:\n{requests:#?}"
     );
     assert!(
-        !model_sent(&requests, "meta-model") && !model_sent(&requests, "auth-model"),
-        "env 胜出时不得使用 meta / auth 的 model；捕获到的请求:\n{requests:#?}"
+        !model_sent(&requests, "state-model")
+            && !model_sent(&requests, "earlier-model")
+            && !model_sent(&requests, "entry-model"),
+        "meta 胜出时不得使用 state / 另一家 provider / entry 的 model；捕获到的请求:\n{requests:#?}"
     );
 
     roots.cleanup();
 }
 
-/// 组 3·C2：resume meta 胜出 —— 同时写非空 `state.json`（`--resume <id>` 的实际最常见形态）；若 state 分支抢先，`state-model` 会盖过 `meta-model`。
+/// 组 3·C2：resume meta 胜出 —— 同时写非空 `state.toml`（`--resume <id>` 的实际最常见形态）；若 state 分支抢先，`state-model` 会盖过 `meta-model`。
 #[test]
 fn model_recovery_resume_meta_wins_over_state_and_entry() {
     let server = MockListener::start();
     let roots = Roots::new("c2_meta");
     let api_base = server.api_base();
-    write_auth_entry(
-        &roots,
-        "deepseek",
-        api_base.as_str(),
-        "sk-test",
-        "entry-fallback",
-    );
+    let extra = provider_section("deepseek", &api_base, "entry-fallback");
     write_session_file(
         &roots.sessions_dir,
         "s2",
@@ -786,9 +755,9 @@ fn model_recovery_resume_meta_wins_over_state_and_entry() {
         "deepseek",
         Some("meta-model"),
     );
-    write_state_json(&roots, "deepseek", "state-model");
+    write_state_toml(&roots, "deepseek", "state-model");
 
-    let out = run_guarded(&["-p", "--resume", "s2", "hi"], &roots);
+    let out = run_guarded_with_config(&["-p", "--resume", "s2", "hi"], &roots, &extra);
     let (_stdout, stderr) = streams(&out);
     let requests = server.requests();
 
@@ -802,7 +771,7 @@ fn model_recovery_resume_meta_wins_over_state_and_entry() {
     );
     assert!(
         !model_sent(&requests, "state-model"),
-        "state.json 非空时 resume meta 仍须胜出，不得出现 state-model；捕获到的请求:\n{requests:#?}"
+        "state.toml 非空时 resume meta 仍须胜出，不得出现 state-model；捕获到的请求:\n{requests:#?}"
     );
     assert!(
         !model_sent(&requests, "entry-fallback"),
@@ -818,16 +787,10 @@ fn model_recovery_resume_meta_null_model_falls_back_to_entry() {
     let server = MockListener::start();
     let roots = Roots::new("c2b_meta_null");
     let api_base = server.api_base();
-    write_auth_entry(
-        &roots,
-        "deepseek",
-        api_base.as_str(),
-        "sk-test",
-        "entry-fallback",
-    );
+    let extra = provider_section("deepseek", &api_base, "entry-fallback");
     write_session_file(&roots.sessions_dir, "s3", "会话三", "deepseek", None);
 
-    let out = run_guarded(&["-p", "--resume", "s3", "hi"], &roots);
+    let out = run_guarded_with_config(&["-p", "--resume", "s3", "hi"], &roots, &extra);
     let (_stdout, stderr) = streams(&out);
     let requests = server.requests();
 
@@ -847,19 +810,13 @@ fn model_recovery_resume_meta_null_model_falls_back_to_entry() {
     roots.cleanup();
 }
 
-/// 组 3·C2c：resume meta 的 provider 无 auth entry ⇒ 降级而非失败，落回 `state.json` 的 `state-model`。
+/// 组 3·C2c：resume meta 的 provider 无 auth entry ⇒ 降级而非失败，落回 `state.toml` 的 `state-model`。
 #[test]
 fn model_recovery_falls_back_to_state_when_meta_provider_unconfigured() {
     let server = MockListener::start();
     let roots = Roots::new("c2c_meta_ghost");
     let api_base = server.api_base();
-    write_auth_entry(
-        &roots,
-        "deepseek",
-        api_base.as_str(),
-        "sk-test",
-        "entry-fallback",
-    );
+    let extra = provider_section("deepseek", &api_base, "entry-fallback");
     write_session_file(
         &roots.sessions_dir,
         "s4",
@@ -867,9 +824,9 @@ fn model_recovery_falls_back_to_state_when_meta_provider_unconfigured() {
         "ghost",
         Some("ghost-model"),
     );
-    write_state_json(&roots, "deepseek", "state-model");
+    write_state_toml(&roots, "deepseek", "state-model");
 
-    let out = run_guarded(&["-p", "--resume", "s4", "hi"], &roots);
+    let out = run_guarded_with_config(&["-p", "--resume", "s4", "hi"], &roots, &extra);
     let (_stdout, stderr) = streams(&out);
     let requests = server.requests();
 
@@ -883,7 +840,7 @@ fn model_recovery_falls_back_to_state_when_meta_provider_unconfigured() {
     );
     assert!(
         model_sent(&requests, "state-model"),
-        "无 auth entry 的 meta provider 应降级到 state.json 的 model；stderr:\n{stderr}\n捕获到的请求:\n{requests:#?}"
+        "无 auth entry 的 meta provider 应降级到 state.toml 的 model；stderr:\n{stderr}\n捕获到的请求:\n{requests:#?}"
     );
     assert!(
         !model_sent(&requests, "ghost-model"),
@@ -893,28 +850,22 @@ fn model_recovery_falls_back_to_state_when_meta_provider_unconfigured() {
     roots.cleanup();
 }
 
-/// 组 3·C3：`state.json` 的 model 优先于 auth entry 的 `model`。
+/// 组 3·C3：`state.toml` 的 model 优先于 `[providers]` entry 的 `model`。
 #[test]
-fn model_recovery_state_json_wins_over_auth_entry_model() {
+fn model_recovery_state_toml_wins_over_auth_entry_model() {
     let server = MockListener::start();
     let roots = Roots::new("c3_state");
     let api_base = server.api_base();
-    write_auth_entry(
-        &roots,
-        "deepseek",
-        api_base.as_str(),
-        "sk-test",
-        "entry-fallback",
-    );
-    write_state_json(&roots, "deepseek", "state-model");
+    let extra = provider_section("deepseek", &api_base, "entry-fallback");
+    write_state_toml(&roots, "deepseek", "state-model");
 
-    let out = run_guarded(&["-p", "hi"], &roots);
+    let out = run_guarded_with_config(&["-p", "hi"], &roots, &extra);
     let (_stdout, stderr) = streams(&out);
     let requests = server.requests();
 
     assert!(
         model_sent(&requests, "state-model"),
-        "state.json 应胜出：请求体 model 须为 state-model；stderr:\n{stderr}\n捕获到的请求:\n{requests:#?}"
+        "state.toml 应胜出：请求体 model 须为 state-model；stderr:\n{stderr}\n捕获到的请求:\n{requests:#?}"
     );
     assert!(
         hits_chat_completions(&requests),
@@ -922,7 +873,7 @@ fn model_recovery_state_json_wins_over_auth_entry_model() {
     );
     assert!(
         !model_sent(&requests, "entry-fallback"),
-        "state.json 的 model 优先于 entry.model；捕获到的请求:\n{requests:#?}"
+        "state.toml 的 model 优先于 entry.model；捕获到的请求:\n{requests:#?}"
     );
 
     roots.cleanup();

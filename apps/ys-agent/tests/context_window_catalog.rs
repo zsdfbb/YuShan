@@ -172,61 +172,46 @@ fn isolate_home(tag: &str) -> std::path::PathBuf {
     home
 }
 
-/// 跑一次 `--json`，返回输出与 debug 日志目录。
-fn run_json(api_base: &str, home: &Path) -> (Output, std::path::PathBuf) {
-    let log_dir = home.join("logs");
-    std::fs::create_dir_all(&log_dir).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ys-agent"))
-        .args(["--json", "hi"])
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_DEBUG", "1")
-        .env("YUSHAN_LOG_DIR", &log_dir)
-        .env("YUSHAN_API_BASE", api_base)
-        .env("YUSHAN_API_KEY", "test-key")
-        .env("YUSHAN_MODEL", "test-model")
-        .env("HOME", home)
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("no_proxy", "127.0.0.1,localhost")
-        .env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .output()
-        .expect("跑 --json 子进程");
-    (out, log_dir)
+/// TOML 基本字符串字面量（转义反斜杠与引号）。
+fn toml_str(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// 跑一次 `--json`，但**不经 env 直连**：`auth.json` 里存 `strata` 凭证，以此走 provider 解析路径
-/// （env 直连的 `provider` 恒为 `None`，测不到 provider 级兜底窗口）。
-fn run_json_as_strata(api_base: &str, home: &Path) -> (Output, std::path::PathBuf) {
+/// 写 `$HOME/.yushan/config.toml`：`[providers.<provider>]` 指向 mock、`[paths].logs` 钉在临时目录。
+fn write_config(home: &Path, provider: &str, api_base: &str, extra: &str) -> std::path::PathBuf {
     let log_dir = home.join("logs");
     std::fs::create_dir_all(&log_dir).unwrap();
     let yushan_dir = home.join(".yushan");
     std::fs::create_dir_all(&yushan_dir).unwrap();
-    // base 换成 mock 端点的地址：provider 名才是 `strata`，端点仍是本地 mock。
-    let auth = serde_json::json!({
-        "strata": {
-            "api_base": api_base,
-            "api_key": "test-key",
-            "model": "test-model"
-        }
-    });
-    std::fs::write(
-        yushan_dir.join("auth.json"),
-        serde_json::to_string_pretty(&auth).unwrap(),
-    )
-    .unwrap();
+    let body = format!(
+        "{extra}[providers.{provider}]\napi_base = {base}\napi_key = \"test-key\"\nmodel = \"test-model\"\n\n\
+         [paths]\nlogs = {logs}\n",
+        base = toml_str(api_base),
+        logs = toml_str(&log_dir.display().to_string()),
+    );
+    std::fs::write(yushan_dir.join("config.toml"), body).unwrap();
+    log_dir
+}
 
+/// 跑一次 `--json`，返回输出与 debug 日志目录。
+fn run_json(api_base: &str, home: &Path) -> (Output, std::path::PathBuf) {
+    run_json_with(api_base, home, "custom", "")
+}
+
+/// 跑一次 `--json`，经 `[providers.strata]` 凭证（不经直连）—— 直连的 `provider` 恒为 `None`，测不到 provider 级兜底窗口。
+fn run_json_as_strata(api_base: &str, home: &Path) -> (Output, std::path::PathBuf) {
+    run_json_with(api_base, home, "strata", "")
+}
+
+fn run_json_with(
+    api_base: &str,
+    home: &Path,
+    provider: &str,
+    extra: &str,
+) -> (Output, std::path::PathBuf) {
+    let log_dir = write_config(home, provider, api_base, extra);
     let out = Command::new(env!("CARGO_BIN_EXE_ys-agent"))
         .args(["--json", "hi"])
-        .env_remove("YUSHAN_LOG_DIR")
-        .env("YUSHAN_DEBUG", "1")
-        .env("YUSHAN_LOG_DIR", &log_dir)
-        .env_remove("YUSHAN_API_BASE")
-        .env_remove("YUSHAN_API_KEY")
-        .env_remove("YUSHAN_MODEL")
         .env("HOME", home)
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
@@ -287,8 +272,8 @@ fn one_shot_mode_uses_catalog_context_window() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let window =
-        logged_context_window(&log_dir).expect("debug 日志里应有 run_start 事件（YUSHAN_DEBUG=1）");
+    let window = logged_context_window(&log_dir)
+        .expect("debug 日志里应有 run_start 事件（[logging].debug 默认开）");
     assert_eq!(
         window, 1_048_576,
         "一次性模式必须采用目录自报的窗口（1048576），而非兜底值（1000000）"
@@ -314,8 +299,8 @@ fn unreachable_catalog_degrades_to_default_window() {
         "回合应正常结束\nstdout:\n{stdout}"
     );
 
-    let window =
-        logged_context_window(&log_dir).expect("debug 日志里应有 run_start 事件（YUSHAN_DEBUG=1）");
+    let window = logged_context_window(&log_dir)
+        .expect("debug 日志里应有 run_start 事件（[logging].debug 默认开）");
     assert_eq!(
         window, 1_000_000,
         "拉不到目录时落到兜底窗口（RunLimits::default() = 1000000）"
@@ -338,8 +323,8 @@ fn strata_provider_falls_back_to_128k_when_catalog_is_unreachable() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let window =
-        logged_context_window(&log_dir).expect("debug 日志里应有 run_start 事件（YUSHAN_DEBUG=1）");
+    let window = logged_context_window(&log_dir)
+        .expect("debug 日志里应有 run_start 事件（[logging].debug 默认开）");
     assert_eq!(
         window, 131_072,
         "strata 的 provider 级兜底是 128K —— 按 1M 算会让压缩永不触发"
@@ -360,25 +345,23 @@ fn strata_catalog_window_beats_provider_fallback() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let window =
-        logged_context_window(&log_dir).expect("debug 日志里应有 run_start 事件（YUSHAN_DEBUG=1）");
+    let window = logged_context_window(&log_dir)
+        .expect("debug 日志里应有 run_start 事件（[logging].debug 默认开）");
     assert_eq!(window, 1_048_576, "目录是 ② 级，应压过 provider 级兜底");
 }
 
-/// 用户级 `config.json` 覆盖 **压过** provider 兜底：用户写了 32768，`strata` 的 128K 不得盖掉它。
+/// 用户级 `config.toml` 的 `[context_window]` 覆盖 **压过** provider 兜底：用户写了 32768，`strata` 的 128K 不得盖掉它。
 #[test]
 fn user_override_beats_strata_provider_fallback() {
     let server = MockServer::start(CatalogBehavior::Unreachable);
     let home = isolate_home("strata_user_override");
-    let yushan_dir = home.join(".yushan");
-    std::fs::create_dir_all(&yushan_dir).unwrap();
-    std::fs::write(
-        yushan_dir.join("config.json"),
-        r#"{"context_window": {"test-model": 32768}}"#,
-    )
-    .unwrap();
 
-    let (out, log_dir) = run_json_as_strata(&server.api_base(), &home);
+    let (out, log_dir) = run_json_with(
+        &server.api_base(),
+        &home,
+        "strata",
+        "[context_window]\ntest-model = 32768\n",
+    );
     assert!(
         out.status.success(),
         "exit={:?}\nstderr:\n{}",
@@ -386,7 +369,7 @@ fn user_override_beats_strata_provider_fallback() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let window =
-        logged_context_window(&log_dir).expect("debug 日志里应有 run_start 事件（YUSHAN_DEBUG=1）");
+    let window = logged_context_window(&log_dir)
+        .expect("debug 日志里应有 run_start 事件（[logging].debug 默认开）");
     assert_eq!(window, 32_768, "用户覆盖是 ① 级，压过一切兜底");
 }

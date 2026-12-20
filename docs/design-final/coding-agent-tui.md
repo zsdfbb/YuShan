@@ -443,10 +443,10 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 | **启动期**（TUI 未起） | 容量 clamp 警告、`No model configured` | **stderr**（照旧） |
 | **启动期 · 降级提示** | `toolset` 的降级提示（搜索后端 / web 侧） | **TUI 模式 → `Outbound::Output`（transcript）**；`-p`/`--json` → **stderr**（见下） |
 | **命令期间**（有 TUI） | `/login` 的 "✓ Logged in…"、"Warning: Could not persist credentials" 等 | **`Outbound::Output`** → transcript |
-| **库内部 / 随时** | `auth.json` / `state.json` 解析失败 | **日志文件** `~/.yushan/logs/yushan.log` |
+| **库内部 / 随时** | `config.toml` / `state.toml` 解析失败 | **日志文件** `~/.yushan/logs/yushan.log` |
 
-> **日志落点在装配期冻结**：`Config::from_env` 调一次 `logging::default_log_path()`
-> （读 `YUSHAN_LOG_DIR`），结果存进 `Config::log_path`；此后所有写入点收的是这条
+> **日志落点在装配期冻结**：`--config` 派生（或默认 `~/.yushan/logs`）的日志目录装配期写进
+> 进程级日志槽（`logging::set_log_dir`），结果同时存进 `Config::log_path`；此后所有写入点收的是这条
 > **已定下的路径**（`crate::log_line(..)` / `logging::log_to(..)`），没有任何写入点在
 > 追加时才去 `getenv`。
 >
@@ -468,17 +468,16 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 > 到后台，目录到手经信道送进 `app_loop` 写回 registry 再刷一次视图（见 §8.2 M4）。故启动期
 > 不再有 `Fetching models…` 这类 stderr 提示：没有停顿要解释。
 >
-> **启动期同步拉目录的条件**：凭证齐全但模型名为空。两种来源：
-> · `YUSHAN_API_BASE` + `YUSHAN_API_KEY` 直连且**没给** `YUSHAN_MODEL`；
-> · auth.json 里有凭证但 `model` 为空（上次 `/login` 时没能读到目录）。
+> **启动期同步拉目录的条件**：凭证齐全但模型名为空。来源：
+> · `config.toml` 的 `[providers.<name>]` 有凭证但 `model` 为空（上次 `/login` 时没能读到目录）。
 > 成功 ⇒ 取目录第一条当起始模型并并入缓存。
 > **失败按模式分流**（ADR-[0056](../adr/0056-startup-catalog-failure-tui-degrades.md)）：
 > TUI ⇒ 以「无模型」状态照常起屏，失败原因作为**启动期提示**（`Outbound::Output`）进
 > transcript，用户可用 `/login` / `/model` 修复；`-p` / `--json` ⇒ 早失败（stderr）并提示
-> 显式给 `YUSHAN_MODEL` —— 没有交互窗口，缺模型跑不了。
+> 显式给 `--model <name>` —— 没有交互窗口，缺模型跑不了。
 > **空模型名绝不构造模型实例**：接线器进入真正的「未配置模型」状态（状态行 `(no model)`，
 > 发消息由运行时的 `No model configured` 拦下），不会拿空名去撞端点。
-> 给了 `YUSHAN_MODEL`、或凭证来自 auth.json 且带着模型名，就完全不走这条路。
+> 给了 `--model <name>`、或凭证来自 `[providers.<name>]` 且带着模型名，就完全不走这条路。
 
 **日志文件**（`apps/ys-agent/src/logging.rs`）：手写极简 logger —— 追加写、行首 `[unix秒]` 前缀、
 **best-effort**（目录创建 / 打开 / 写入任何 IO 错误一律静默忽略，返回值 `()`，不 panic、不传播）。
@@ -518,7 +517,7 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 |---|---|---|
 | M1 | **`resolve_prompt` 纯函数**：模态命令的决策逻辑（问什么、按什么顺序、取消怎么办）与渲染分离 | `ys-tui-coding/src/prompter.rs` |
 | M2 | **`TuiPrompter` 用嵌套事件循环**把问答画成模态浮层（不切屏、不 suspend/resume） | `ys-tui-coding/src/run.rs` |
-| M3 | **`/login` 的 api_base 解析**：TUI 在所选 provider **没有内置 base** 时（`custom` 这类）**追加一问 URL**，随 `Request::Login { api_base: Option<String> }` 交给 app；app 侧按 ① 用户显式 URL → ② provider 内置 base → ③ 回退 `config.api_base`（`YUSHAN_API_BASE`）→ ④ 都没有则**明确提示**要设环境变量（不静默失败、不写空 base 的 auth）。**协议因此比 design §6 多一个 `api_base` 字段**（初版实现漏了它，导致 `custom` 的交互式 URL 失效——已修） | `ys-tui-coding::prompter::resolve_prompt` + `capabilities::login` |
+| M3 | **`/login` 的 api_base 解析**：TUI 在所选 provider **没有内置 base** 时（`custom` 这类）**追加一问 URL**，随 `Request::Login { api_base: Option<String> }` 交给 app；app 侧按 ① 用户显式 URL → ② provider 内置 base → ③ 回退 `config.api_base` → ④ 都没有则**明确提示**要给 API base URL（不静默失败、不写空 base 的 auth）。**协议因此比 design §6 多一个 `api_base` 字段**（初版实现漏了它，导致 `custom` 的交互式 URL 失效——已修） | `ys-tui-coding::prompter::resolve_prompt` + `capabilities::login` |
 | M4 | **`/model` 无参的模型列表来自 `CodingView.available_models`** —— 由**后台拉取**的目录填充：`main` 在起屏**前**只从 registry 摘出要拉的 `(api_base, api_key)`（`fetch_targets`：每个已登录 provider + env 直连端点），起屏**后** `rt.spawn` 一个后台任务 `ProviderRegistry::fetch_all`（`JoinSet` 并发，5s 超时），结果经 `mpsc` 送回 `app_loop`，由它 `apply_model_cache` 写回 registry 并**自发刷一次视图**（无 `Request`）。**模型名只有「该端点 `/v1/models` 的目录」这一个来源**（`/login` 也拉一次该 provider 的目录取第一条当起始模型）—— 代码里没有任何写死的模型名，拉不到就没有那一家，**不做静态回退**。候选 = **所有已登录 provider 已拉到的目录** + env 直连端点按 base 取的目录，**按 `(provider, model)` 去重**（同名 id 跨 provider **各占一行** —— 按 id 去重会把其中一条吃掉，用户既看不到也选不到）+ 当前正在跑的模型。每条是 `ModelEntry { provider, model, current }`：浮层显示 `provider/model`，归属未知（无 `cfg.provider`，如 env 直连）时退化为裸模型名，当前那条缀 `[current]`。**正在跑那条的归属取 `cfg.provider`（权威）**，不靠反查 —— 接线器的 model 就是用它那套凭证建出来的。**起屏不再等网络**（开屏即用；例外是「有凭证、无模型名」的启动期同步拉取，其失败在 TUI 下降级为无模型启动，见上）；**渲染路径一次 HTTP 都不发**（重绘不得触发 HTTP）—— registry 的写与 `build_view` 的读同在 app 循环那一线程，是唯一写者 | `apps/ys-agent/src/{provider,view,main,app_loop}.rs` |
 | M9 | **跨 provider 选模型**：候选是多个 provider 的并集，故归属**显式带过来** —— `Request::SetModel` 带 `provider: Option<String>`（浮层选中时由 UI 带上；`/model provider/model` 限定名由 `capabilities::set_model` 拆出，**仅当 `/` 前逐字命中已知 provider 名**才拆，否则网关那种 `vendor/model` 形态的 id 会被误切）。**只有裸模型名**才回退 `ProviderRegistry::provider_for_model` 反查 —— 它遍历 `model_cache`（`HashMap`，迭代顺序不确定）返回第一个含该 id 的 provider，**同名 id 的归属是任意的**，会静默把端点切到错的一家。归属与当前 provider 不同则**连端点一起切**（api_base / api_key / provider，取自该 provider 的 auth 条目）。目录里都没有的手敲名字**保持当前 provider 不变** —— 只改 `config.model` 会把 A 家的模型名发到 B 家的 base | `apps/ys-agent/src/capabilities.rs`；`crates/ys-protocol/src/request.rs` |
 | M5 | **`Action::Abort` 目前是保留变体**：`parse()` 不产出它；Ctrl+C / Esc 在 `handle_key` 里直接投 `Boundary::Abort`。留作将来 `/abort`。turn 中 Ctrl+C 是**两段式**（第一次取消、第二次退出），见 M17 | `ys-tui-coding/src/commands.rs` |
@@ -702,7 +701,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 
 ### 11.1 配置层：四个取数口（`apps/ys-agent/src/config.rs`）
 
-| 取数口 | `config.json` 键 | 缺省 | 校验 |
+| 取数口 | `config.toml` 键 | 缺省 | 校验 |
 |---|---|---|---|
 | `Config::max_rounds() -> u32` | 顶层标量 `max_rounds` | `u32::MAX`（= 不设） | 正整数（`min = 1`） |
 | `Config::max_turn_duration() -> Duration` | 顶层标量 `max_turn_duration_secs` | `172_800`s（48h） | 正整数（`min = 1`） |
@@ -783,7 +782,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 
 ### 12.A 未校准初值
 
-用户裁定「跳过 prototype、按设计初值实现、记账」；本环境**无** `YUSHAN_API_BASE` / `YUSHAN_API_KEY` / `YUSHAN_MODEL`。以下三个初值**待真实环境校准**：
+用户裁定「跳过 prototype、按设计初值实现、记账」；本环境**无** `config.toml` 凭证与 `--model`。以下三个初值**待真实环境校准**：
 
 - `REVIEW_MIN_ROUNDS = 5`；
 - `model_timeout = { connect_secs: 15, idle_secs: 120 }`；
@@ -824,7 +823,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 
 ### 13.3 结果与产物
 
-- **回传**：摘要文本主体按 `MAX_SUMMARY_BYTES = 8 KiB` 做 UTF-8 安全截断；截断标记与随后由 runner 保证的 `## Files` 节不在这 8 KiB 预算内，因此最终 `summary` 可略超 8 KiB。完整转录落 `~/.yushan/subagents/`（`YUSHAN_SUBAGENTS_DIR` 覆盖口；Primary 档启动期 sweep 7 天）。
+- **回传**：摘要文本主体按 `MAX_SUMMARY_BYTES = 8 KiB` 做 UTF-8 安全截断；截断标记与随后由 runner 保证的 `## Files` 节不在这 8 KiB 预算内，因此最终 `summary` 可略超 8 KiB。完整转录落 `~/.yushan/subagents/`（`[paths].subagents` 覆盖口；Primary 档启动期 sweep 7 天）。
 - **完整转录**：按子会话内容块保留 `Text`、`ToolUse` 的 id/name/参数 JSON、`ToolResult` 的 id/is_error/正文。工具结果正文优先取 `CollectingSink` 中的原始 `ToolResult` 事件，只有事件缺失时才回退会话正文（turn budget 可能已把较早结果改写为降级文本）。末尾记录 `stop_reason`、取消来源、`elapsed_ms` 与诊断。
 - **失败**：子撞 `max_rounds` / 被取消 ⇒ `SubagentOutcome` 带非 `Completed` 的 `stop_reason` + `diagnostic`，渲染成一条 `Role::Harness` 消息交给投递表，**父回合不失败**。`render_outcome_text`（`apps/ys-agent/src/subagent.rs`）的正文顺序为诊断 → 摘要 → 转录路径（无诊断时摘要在前）。诊断固定以 `[diagnostic: ` 开头，控制字符替换为空格，整条最多 1024 字节并在 UTF-8 边界截断；`Cancelled` 带 `cause=parent-turn-cancelled|child-budget|unknown`，父取消优先于子预算。转录写失败不 panic，错误并入诊断；摘要保留。
 - **错误分界**：发生在子回合**之前**的错误走 `SubagentRunner::spawn` 的 `Err` —— 模型名解析失败、派发次数超限（`take_dispatch_slot`）。`SubagentAsyncTool::call` 把它映射成 `ToolError::Execution`（本回合未挂载 subagent 能力同样落这一档），**没有** diagnostic 前缀。子回合一旦启动，`ChildTask::execute` 恒返回 `SubagentOutcome`（**不返回 `Err`**）：`child.run_turn` 返回 `Err` 落成 `stop_reason=Failed` 的诊断（故障不是取消 ⇒ 不带 `cause`），`AgentBuilder` 组装失败同为 `Failed` + 诊断。
@@ -967,7 +966,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 | 符号 | 形态 | 位置 |
 |---|---|---|
 | `ThemeKind` | 5 变体枚举，`Copy + Default`（默认 `AyuMirage`）；`ALL` 的**顺序即浮层展示顺序**，且与变体声明顺序一致（`next` / `prev` 以判别值取下标） | `crates/ys-tui-coding/src/theme.rs` |
-| `ThemeKind::name()` / `label()` | kebab-case 机器名（`/theme` 的取值、`state.json` 的存储值）/ 人读名（浮层逐行显示） | 同上 |
+| `ThemeKind::name()` / `label()` | kebab-case 机器名（`/theme` 的取值、`state.toml` 的存储值）/ 人读名（浮层逐行显示） | 同上 |
 | `Palette` | 10 个 `Color::Rgb`，`Copy + PartialEq`，40 字节。**不实现 `Default`**：构造必须显式给出 `ThemeKind`，否则「漏传主题」会被一份静默色板掩盖 | 同上 |
 | `ThemeKind::palette() -> Palette` | **按值**返回，不是 `&'static Palette` —— 调用方可自由持有 / 比较一份色板值 | 同上 |
 | `is_purple(Color)` | 紫色守卫，仅 `pub(crate)`，只在单测调用 | 同上 |
@@ -1100,7 +1099,7 @@ App::set_theme(kind)                       // 唯一入口
 
 #### 持久化与进程级镜像
 
-- **载体 `~/.yushan/state.json`**（`AppState.theme: Option<String>`，kebab-case 名），**不进 session meta**：
+- **载体 `~/.yushan/state.toml`**（`AppState.theme: Option<String>`，kebab-case 名），**不进 session meta**：
   主题是**全局偏好** —— 跨会话保留，`/new` 不重置，`/resume` 换会话时主题不变。
 - **app 侧进程级镜像**：`app_loop::run` 持 `let mut theme: ThemeKind`，启动期由 `state_store.load()`
   初始化（未知 / 缺失 ⇒ `ThemeKind::default()`），`Request::SetTheme` 单向更新并落盘。
@@ -1147,7 +1146,7 @@ App::set_theme(kind)                       // 唯一入口
 | `commands.rs` / `events.rs` | `/theme` 三态；本地立即生效 + **恰好一条** `SetTheme`、无参不发请求；归一化名同步 | 无参改直发 / 删同步块 / 载荷传原始串 |
 | `run.rs` | `theme_modal_step` 穷举 `(ThemeModalState, ThemeKey)`；`Esc` 还原 `opened_with`；环形；每帧预览都调 `set_theme`；确认发请求；其余键 `Ignore` | `Esc` 改成 `Confirm` |
 | `prompter.rs` | `PickTheme` **结构上**拒绝走通用 `Prompter` 路径（返回 `Err`，且不向 `Prompter` 发问） | 放行 `PickTheme` ⇒ 用例 |
-| `state.rs` / `view.rs` / `app_loop.rs` / `capabilities.rs` | 旧 `state.json`（无 `theme` 键）仍解析且不丢老字段；`state.json` → 视图 → `App`；未知主题名回落默认；`SetTheme` 真落盘 + 真更新镜像 + 非法名不改镜像；`login` / `logout` 不清 `theme` | `login` 整份重建 `AppState` |
+| `state.rs` / `view.rs` / `app_loop.rs` / `capabilities.rs` | `state.toml`（无 `theme` 键）仍解析且不丢老字段；`state.toml` → 视图 → `App`；未知主题名回落默认；`SetTheme` 真落盘 + 真更新镜像 + 非法名不改镜像；`login` / `logout` 不清 `theme` | `login` 整份重建 `AppState` |
 | `ys-protocol/src/request.rs` | 往返逐字节保真，且钉住线格式（变体名 `SetTheme` + 字段名 `theme`） | 改变体名 / 字段名 |
 
 **变异脚本 `scripts/mutation.py` 的 theme 组**三条注入，全部实测「红（抓到）」：
@@ -1182,7 +1181,7 @@ App::set_theme(kind)                       // 唯一入口
    `ThemeKey::Other` 吞掉（不生效、不报错）。换来的是浮层框架（`Clear` + 背景补铺、页脚键位、滚动）
    只有一份实现。
 5. **`AppState.theme` 的 `#[serde(default)]` 对 `Option<T>` 是冗余的**：缺键本就解成 `None`。它是
-   风格一致性 + 意图声明，**不是正确性开关**。真正会让旧 `state.json` 读不出来的是把字段写成
+   风格一致性 + 意图声明，**不是正确性开关**。真正会让旧 `state.toml` 读不出来的是把字段写成
    **非 `Option` 且无默认值**（那时缺键 ⇒ `from_str` 失败 ⇒ `load()` 回落 `AppState::default()`
    ⇒ `last_active_model` 一起丢）。故这一条的变异点**不是**「删 `#[serde(default)]`」（删了用例仍绿）。
 6. **紫色守卫的端点口径**：色相 `[255, 330]`、亮度 `[0.15, 0.90]` 均**含端点**，饱和度 `>= 0.20`。
@@ -1270,12 +1269,11 @@ span 级 `fg` 覆写成 `palette.fg`，那样判据对代码行与正文同样�
 - `--debug` 在 TUI 首部 flag 区与 `-p` / `--json` 模式 flag 之后都可出现，与
   `--stats` / `--resume` **顺序无关**（`split_leading_flags` 循环剥离，重复 last-wins）。
   任务文本一旦开始就不再剥离（`-p "任务 --debug"` 的文本逐字保留）。
-- `YUSHAN_DEBUG` 未设置或为空串时**默认开启**；非空值去除首尾空白并忽略大小写后，
-  `1/true/yes/on` 开启，其余非空值关闭，且**优先于命令行 `--debug`**。`--debug` 仍被解析器接受以兼容脚本，但不是创建 sink 的必要条件。
-  `YUSHAN_DEBUG_ARGS` 控制工具参数摘要档位（`none` / `head` / `full`，默认 `head`）。
+- `[logging].debug` 缺省 **`true`**（默认开启）；`--debug` 旗标仍被解析器接受且**优先**（旗标开 ⇒ 开）。
+  `[logging].debug_args` 控制工具参数摘要档位（`none` / `head` / `full`，默认 `head`）。
 - 文件：`logging::resolve_log_dir()` 一次解析出 `path + source`，随后 sweep、初始 sink 与
   `/new` / `/resume` 的后续路径都消费同一结果；路径为 `path/debug-<session stem>.jsonl`
-  （`YUSHAN_LOG_DIR` 一次覆盖日志与 debug 两个产物）；会话尚未落盘时为
+  （日志槽一次覆盖日志与 debug 两个产物）；会话尚未落盘时为
   `debug-<pid>-<unix_ms>.jsonl`。追加写。
   同一次启动里 `yushan.log` 的落点走**同一套冻结规则**（`Config::log_path`，见 §7）：
   debug 产物与文本行必然同目录，不会因两次 `getenv` 之间环境变化而分家。
@@ -1285,8 +1283,8 @@ span 级 `fg` 覆写成 `palette.fg`，那样判据对代码行与正文同样�
   不产生 debug 文件。
 - 正常启动在 help / 进程级 worktree 早退之后、sink 创建之前清理一次 `Default` 目录：
   只删除修改时间超过 7 天、文件名匹配 `debug-*.jsonl` 的普通文件，不跟随符号链接；
-  同名目录、符号链接、近期文件、非匹配文件与 `yushan.log` 保留。`YUSHAN_LOG_DIR` 非空为
-  `Override`，照常写入但不清理。清理独立于开关，`YUSHAN_DEBUG=0` 时仍执行，失败静默跳过。
+  同名目录、符号链接、近期文件、非匹配文件与 `yushan.log` 保留。`--config` 或 `[paths].logs` 显式给出
+  `Override`，照常写入但不清理。清理独立于开关，`[logging].debug = false` 时仍执行，失败静默跳过。
 
 ### 15.2 记录形状
 
@@ -1358,7 +1356,7 @@ debug JSONL**（按 `run_start.pid` 选中，避免模型自起子进程的文�
 
 决策与 A/B 依据见 `docs/adr/0042-default-reasoning-effort-high.md`。
 
-- `YUSHAN_REASONING_EFFORT` 取 `minimal|low|medium|high|xhigh|max`，大小写/空白归一化；
+- `reasoning_effort`（`config.toml` 顶层）取 `minimal|low|medium|high|xhigh|max`，大小写/空白归一化；
   未设置或非法值回落默认 **`high`**。非法值落一行诊断。
 - `Config::reasoning_effort()` 给出配置值；模型 factory 再经**两层**门控决定是否真正发送、
   以及发什么值：
@@ -1385,7 +1383,7 @@ debug JSONL**（按 `run_start.pid` 选中，避免模型自起子进程的文�
 `HELP_TEXT` 是纯文本常量，**自身不带尾换行**；`main` 用 `println!("{}", help::help_text())`
 输出，因此 stdout 恰以一个 `\n` 结尾，且不以 `\n\n` 或 `\r\n` 结尾。`--help`、`-h` 与
 `help` 三种触发形态逐字节一致。help 在 `Config::from_env`、运行时、凭证读取与 debug sink
-创建之前早退；即使 `YUSHAN_DEBUG` 未设置（默认开启），help 也不产生 debug 文件。
+创建之前早退；即使 `[logging].debug` 缺省（默认开启），help 也不产生 debug 文件。
 
 ## 18. 滚动：视窗化渲染 + 视窗原地不动 — as-built（ADR-0045）
 
@@ -1771,7 +1769,7 @@ Mission Control」里取消勾选）；MacBook 内置键盘**没有独立 PageUp
 
   | 级 | 来源 | 标签 |
   |---|---|---|
-  | ① | `~/.yushan/config.json` 的 `context_window` 覆盖 | `user override` |
+  | ① | `~/.yushan/config.toml` 的 `[context_window]` 覆盖 | `user override` |
   | ② | provider 目录（`/v1/models`）自报的窗口 | `provider catalog` |
   | ③ | 内建兜底表 `KNOWN_MODEL_WINDOWS`（`apps/ys-agent/src/provider.rs:488`） | `builtin table` |
   | ④ | `RunLimits::default().context_window` = 1000000 | `default` |
@@ -1808,8 +1806,8 @@ Mission Control」里取消勾选）；MacBook 内置键盘**没有独立 PageUp
 形态要点：
 
 - `bash_bg` 启动后台命令并**立即**返回句柄，结果由完成通知送达（不靠模型轮询）。
-- 落盘 `<bg_root>/<session_id>/bg<N>.log`；`bg_root` = `$YUSHAN_BG_DIR`
-  （**须绝对路径**，与 `YUSHAN_FETCHED_DIR` 同规矩）或 `<temp_dir>/yushan-bg`。
+- 落盘 `<bg_root>/<session_id>/bg<N>.log`；`bg_root` = `[paths].bg`
+  （**须绝对路径**）或默认 `<root>/bg`。
 - 句柄 `BgHandle(u32)` 进程内**单调递增、永不复用**；条目带 `session` 字段，poll 时核对
   ⇒ 跨会话的旧句柄命中不到本会话的条目。
 - `bash_bg` **非** `is_concurrency_safe`（它启动会 spawn 进程，有副作用）。

@@ -87,8 +87,10 @@ pub struct AgentFactory {
     session: ys_tool::SessionSlot,
     /// 扫描得到的自定义角色（启动期一次、`Arc` 跨重建共享）：父提示的 `<available_agents>` 与派发期 `plan_for` 同源读它。
     roles: Arc<Vec<crate::roles::RoleDef>>,
-    /// CLI 沙箱覆盖档位（`--no-sandbox` ⇒ `Some("off")`）：优先级高于 env / config.json。
+    /// CLI 沙箱覆盖档位（`--no-sandbox` ⇒ `Some("off")`）：优先级最高。
     sandbox_override: Option<String>,
+    /// `read` 结果字节预算（`[runtime].result_budget_bytes`）；父子两表同值。
+    result_budget: usize,
 }
 
 /// [`AgentFactory::build`] 的产物：`agent` 交运行时；`subagent` 交 `app_loop`；`limits` / `hint` 供启动期提示。
@@ -141,7 +143,13 @@ impl AgentFactory {
             session: ys_tool::SessionSlot::new(""),
             roles,
             sandbox_override: None,
+            result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
         }
+    }
+
+    /// 搜索后端共享槽的句柄（`/login` 写盘后调 `set_search_config` 热生效）。
+    pub fn web(&self) -> &WebConfig {
+        &self.web
     }
 
     /// 记忆真值（`app_loop` 的回合边界注入读它；开关关时 `None` ⇒ 注入判据自然为假）。
@@ -163,9 +171,15 @@ impl AgentFactory {
         self
     }
 
-    /// CLI 沙箱覆盖档位（`--no-sandbox` ⇒ `Some("off")`）：压过 `YUSHAN_SANDBOX` 与 `config.json`。
+    /// CLI 沙箱覆盖档位（`--no-sandbox` ⇒ `Some("off")`）：压过 `config.toml` 的 sandbox 键。
     pub fn with_sandbox_override(mut self, value: Option<String>) -> Self {
         self.sandbox_override = value;
+        self
+    }
+
+    /// 注入 `read` 结果字节预算（父子两表同值）。
+    pub fn with_result_budget(mut self, result_budget: usize) -> Self {
+        self.result_budget = result_budget;
         self
     }
 
@@ -203,12 +217,13 @@ impl AgentFactory {
 
         // 子 agent 的工具表 = 基础 11 元（按角色允许集过滤；`None` 时逐字节同 `build_tools`）—— 永远无追加段。
         let sandbox_config = crate::config::Config::configured_sandbox();
-        let (base_tools, hint, exec) = toolset::build_tools_filtered_with_exec_override(
+        let (base_tools, hint, exec) = toolset::build_tools_filtered_with_budget(
             workspace,
             self.web.clone(),
             role.and_then(|def| def.tools.as_deref()),
             sandbox_config.as_deref(),
             self.sandbox_override.as_deref(),
+            self.result_budget,
         );
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
         let child_prompt = prompt::build_system_prompt(workspace, &child_specs, &self.catalogue);
@@ -292,6 +307,7 @@ impl AgentFactory {
         .with_handles(self.subagent_handles.clone())
         // 与后台工具 / `remember` 共用同一份会话槽：`/new` / `/resume` 写槽即同时刷新子 agent 结果的会话归属。
         .with_session(self.session.clone())
+        .with_result_budget(self.result_budget)
         .with_exec(exec)
     }
 
@@ -322,7 +338,8 @@ impl AgentFactory {
                 *bash = Box::new(
                     BashTool::new(workspace.to_path_buf())
                         .with_exec(exec.clone())
-                        .with_backgrounds(context.tasks().clone(), context.session().clone()),
+                        .with_backgrounds(context.tasks().clone(), context.session().clone())
+                        .with_spill_root(context.tasks().root().to_path_buf()),
                 );
             }
             tools.push(Box::new(
@@ -375,7 +392,7 @@ mod tests {
         dir
     }
 
-    /// 生产同形的工厂（**带**后台上下文）：注册表落临时目录，**绝不**碰真实 `YUSHAN_BG_DIR`。
+    /// 生产同形的工厂（**带**后台上下文）：注册表落临时目录，**绝不**碰真实 `bg` 目录。
     fn factory(base: &Path) -> AgentFactory {
         // 确定性 web 配置：绝不 `from_env()`（结果随机器 env 漂移）。
         let web = WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
@@ -661,14 +678,7 @@ mod tests {
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
     async fn parent_bash_runs_under_sandbox() {
-        use crate::test_env::{EnvRestore, env_lock};
-
-        // 锁只圈住 env 改写与装配（不跨 await，`MutexGuard` 非 `Send`）。
         let prepared = {
-            let _guard = env_lock();
-            let _env = EnvRestore::capture(&["YUSHAN_SANDBOX"]);
-            // SAFETY: 持有 env_lock，独占该变量的修改与恢复。
-            unsafe { std::env::remove_var("YUSHAN_SANDBOX") };
             let base = unique_dir("parent_sandbox");
             let ws = unique_dir("parent_sandbox_ws");
             let (exec, _hint) = ys_tools_basic::Exec::detect(&ws, Some("ro"));
@@ -823,7 +833,6 @@ mod tests {
     #[test]
     fn build_rescopes_memory_to_the_new_workspace() {
         use crate::test_env::{EnvRestore, env_lock};
-
         let _guard = env_lock();
         let home = unique_dir("memory_home");
         let _env = EnvRestore::capture(&["HOME", "USERPROFILE"]);

@@ -17,10 +17,49 @@ use ys_model_openai_compat::{ModelAttempt, ModelTrace};
 
 use crate::logging;
 
-/// 开关环境变量：设置后覆盖默认开启值。
-pub(crate) const DEBUG_ENV: &str = "YUSHAN_DEBUG";
-/// 工具参数摘要档位环境变量（`none` / `head` / `full`，默认 `head`）。
-pub(crate) const ARGS_ENV: &str = "YUSHAN_DEBUG_ARGS";
+/// 进程级 debug 配置槽：装配期由 `main` 写入 `[logging]`，此后只读。
+#[derive(Clone, Copy, Debug)]
+struct DebugSlot {
+    enabled: bool,
+    args_mode: ArgsMode,
+}
+
+static DEBUG_SLOT: RwLock<Option<DebugSlot>> = RwLock::new(None);
+
+/// 装配期定死 debug 开关与参数档位（来自 `config.toml` 的 `[logging]`）。
+pub(crate) fn set_debug_config(enabled: bool, args_mode: ArgsMode) {
+    if let Ok(mut slot) = DEBUG_SLOT.write() {
+        *slot = Some(DebugSlot { enabled, args_mode });
+    }
+}
+
+/// 清空槽（仅测试）。
+#[cfg(test)]
+pub(crate) fn clear_debug_config() {
+    if let Ok(mut slot) = DEBUG_SLOT.write() {
+        *slot = None;
+    }
+}
+
+/// 测试用 RAII：设置 debug 槽，作用域结束时清空。
+#[cfg(test)]
+pub(crate) struct DebugConfigGuard;
+
+#[cfg(test)]
+impl DebugConfigGuard {
+    pub(crate) fn set(enabled: bool, args_mode: ArgsMode) -> Self {
+        set_debug_config(enabled, args_mode);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for DebugConfigGuard {
+    fn drop(&mut self) {
+        clear_debug_config();
+    }
+}
+
 /// 记录 schema 版本。同一 major 内只许加字段。
 pub(crate) const SCHEMA_VERSION: &str = "yushan.debug/1";
 /// 有界队列默认容量。
@@ -39,14 +78,14 @@ const HEAD_BUDGET_BYTES: usize = 512;
 /// `full` 档工具参数总预算。
 const FULL_BUDGET_BYTES: usize = 8 * 1024;
 
-/// 解析开关：未设置或空串默认开启；非空值 `1/true/yes/on` 开启、其余关闭（`--debug` 仅为命令行兼容保留，不再影响结果）。
-pub(crate) fn debug_enabled(_cli_flag: bool) -> bool {
-    match std::env::var_os(DEBUG_ENV) {
-        Some(value) if !value.is_empty() => {
-            let value = value.to_string_lossy().trim().to_ascii_lowercase();
-            matches!(value.as_str(), "1" | "true" | "yes" | "on")
-        }
-        _ => true,
+/// 解析开关：`--debug` 旗标为真 ⇒ 开；否则读槽（`[logging].debug`），槽空 ⇒ 默认开。
+pub(crate) fn debug_enabled(cli_flag: bool) -> bool {
+    if cli_flag {
+        return true;
+    }
+    match DEBUG_SLOT.read() {
+        Ok(slot) => slot.map(|s| s.enabled).unwrap_or(true),
+        Err(_) => true,
     }
 }
 
@@ -64,7 +103,7 @@ pub(crate) fn debug_path_for(session_path: Option<&Path>, log_dir: &logging::Log
 /// debug 文件默认保留期。
 const DEBUG_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// 正常启动时清理默认日志目录中的过期 debug 文件：**独立于** [`open_enabled`]（`YUSHAN_DEBUG=0` 也照清），而 Override 目录属于调用方、只写不删。
+/// 正常启动时清理默认日志目录中的过期 debug 文件：**独立于** [`open_enabled`]（`debug = false` 也照清），而 Override 目录属于调用方、只写不删。
 pub(crate) fn sweep_default_logs(log_dir: Option<&logging::LogDir>) {
     sweep_default_logs_at(log_dir, SystemTime::now());
 }
@@ -155,17 +194,19 @@ pub(crate) enum ArgsMode {
 }
 
 impl ArgsMode {
-    /// 从 `YUSHAN_DEBUG_ARGS` 解析；未设置 / 空 / 无法识别均为 `Head`。
-    pub(crate) fn from_env() -> Self {
-        match std::env::var_os(ARGS_ENV) {
-            Some(value) if !value.is_empty() => {
-                let value = value.to_string_lossy().trim().to_ascii_lowercase();
-                match value.as_str() {
-                    "none" => Self::None,
-                    "full" => Self::Full,
-                    _ => Self::Head,
-                }
-            }
+    /// 从槽里的 `[logging].debug_args` 解析；槽空 / 无法识别均为 `Head`。
+    pub(crate) fn current() -> Self {
+        match DEBUG_SLOT.read() {
+            Ok(slot) => slot.map(|s| s.args_mode).unwrap_or(Self::Head),
+            Err(_) => Self::Head,
+        }
+    }
+
+    /// 从字符串解析（`none` / `head` / `full`）。
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("none") => Self::None,
+            Some("full") => Self::Full,
             _ => Self::Head,
         }
     }
@@ -286,7 +327,7 @@ impl DebugSink {
             path,
             capacity,
             DEFAULT_FILE_LIMIT_BYTES,
-            ArgsMode::from_env(),
+            ArgsMode::current(),
         )
     }
 
@@ -1557,21 +1598,18 @@ mod tests {
     #[test]
     fn test_disabled_debug_writes_nothing() {
         let _guard = crate::test_env::env_lock();
-        let _env = crate::test_env::EnvRestore::capture(&[DEBUG_ENV, crate::logging::LOG_DIR_ENV]);
         let dir = temp_dir("disabled");
-        // SAFETY: 持有 env_lock，独占这两个变量的修改与恢复。
-        unsafe {
-            std::env::set_var(DEBUG_ENV, "0");
-            std::env::set_var(crate::logging::LOG_DIR_ENV, &dir);
-        }
+        let _dir =
+            crate::logging::LogDirGuard::set(dir.clone(), crate::logging::LogDirSource::Override);
+        let _cfg = DebugConfigGuard::set(false, ArgsMode::Head);
         let session = dir.join("session-1.jsonl");
         let log_dir = crate::logging::resolve_log_dir().expect("测试日志目录应可解析");
 
-        // CLI 为真但 env 明确为关：必须返回 None，且本模块不得创建任何文件。
-        let sink = open_enabled(true, Some(&session), Some(&log_dir));
+        // CLI 为假且配置关闭：必须返回 None，且本模块不得创建任何文件。
+        let sink = open_enabled(false, Some(&session), Some(&log_dir));
         assert!(
             sink.is_none(),
-            "YUSHAN_DEBUG=0 时 open_enabled 必须返回 None"
+            "[logging].debug=false 时 open_enabled 必须返回 None"
         );
 
         // 只检查本模块能产出的 `debug-*`：其他用例经 `logging::log` 也会写 `yushan.log`。
@@ -1593,28 +1631,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 锁住打开路径：`YUSHAN_DEBUG=1` + `YUSHAN_LOG_DIR` 时确实创建 `debug-<session stem>.jsonl`，且记录能落盘成合法 JSON 行。
+    /// 锁住打开路径：`debug = true` + 日志槽指向临时目录时确实创建 `debug-<session stem>.jsonl`，且记录能落盘成合法 JSON 行。
     #[test]
     fn test_open_enabled_creates_debug_file_for_session() {
         let _guard = crate::test_env::env_lock();
-        let _env = crate::test_env::EnvRestore::capture(&[
-            DEBUG_ENV,
-            crate::logging::LOG_DIR_ENV,
-            ARGS_ENV,
-        ]);
         let dir = temp_dir("enabled");
-        // SAFETY: 持有 env_lock，独占这些变量的修改与恢复。
-        unsafe {
-            std::env::set_var(DEBUG_ENV, "1");
-            std::env::set_var(crate::logging::LOG_DIR_ENV, &dir);
-            std::env::remove_var(ARGS_ENV);
-        }
+        let _dir =
+            crate::logging::LogDirGuard::set(dir.clone(), crate::logging::LogDirSource::Override);
+        let _cfg = DebugConfigGuard::set(true, ArgsMode::Head);
         let session = dir.join("session-1.jsonl");
         let expected = dir.join("debug-session-1.jsonl");
         let log_dir = crate::logging::resolve_log_dir().expect("测试日志目录应可解析");
 
         let mut sink = open_enabled(false, Some(&session), Some(&log_dir))
-            .expect("YUSHAN_DEBUG=1 时必须打开 debug");
+            .expect("[logging].debug=true 时必须打开 debug");
         assert!(
             expected.exists(),
             "open_enabled 必须创建 {expected:?}，实际目录：{:?}",
@@ -1707,32 +1737,22 @@ mod tests {
         }
     }
 
-    /// 锁住开关矩阵：未设置 / 空串默认开；`1/true/yes/on` 开、其余非空关。
+    /// 锁住开关矩阵：槽空 ⇒ 默认开；槽里 `false` ⇒ 关，但 `--debug` 旗标可压过它。
     #[test]
     fn test_debug_enabled_matrix() {
         let _guard = crate::test_env::env_lock();
-        let _env = crate::test_env::EnvRestore::capture(&[DEBUG_ENV]);
 
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::remove_var(DEBUG_ENV) };
-        assert!(debug_enabled(false), "未设置时默认开启，与 cli flag 无关");
-        assert!(debug_enabled(true), "未设置时默认开启");
+        clear_debug_config();
+        assert!(debug_enabled(false), "槽空时默认开启，与 cli flag 无关");
+        assert!(debug_enabled(true), "槽空时默认开启");
 
-        for on in ["1", "true", "TRUE", "yes", "on", " On "] {
-            // SAFETY: 持有 env_lock。
-            unsafe { std::env::set_var(DEBUG_ENV, on) };
-            assert!(debug_enabled(false), "{on:?} 应视为开");
-        }
-        for off in ["0", "false", "no", "off", "anything"] {
-            // SAFETY: 持有 env_lock。
-            unsafe { std::env::set_var(DEBUG_ENV, off) };
-            assert!(!debug_enabled(true), "{off:?} 应视为关（env 优先）");
-        }
+        let _off = DebugConfigGuard::set(false, ArgsMode::Head);
+        assert!(!debug_enabled(false), "[logging].debug=false 应关");
+        assert!(debug_enabled(true), "`--debug` 旗标优先于配置");
 
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var(DEBUG_ENV, "") };
-        assert!(debug_enabled(false), "空串视为未设置 ⇒ 默认开启");
-        assert!(debug_enabled(true), "空串视为未设置 ⇒ 默认开启");
+        let _on = DebugConfigGuard::set(true, ArgsMode::Head);
+        assert!(debug_enabled(false), "[logging].debug=true 应开");
+        assert!(debug_enabled(true), "配置为开时也开");
     }
 
     fn write_aged_debug_file(path: &Path) {
@@ -1804,52 +1824,33 @@ mod tests {
     #[test]
     fn test_sweep_skips_override_directory() {
         let _guard = crate::test_env::env_lock();
-        let _env = crate::test_env::EnvRestore::capture(&[
-            DEBUG_ENV,
-            crate::logging::LOG_DIR_ENV,
-            "HOME",
-            "USERPROFILE",
-        ]);
         let dir = temp_dir("sweep_override");
         let old = dir.join("debug-old.jsonl");
         write_aged_debug_file(&old);
 
-        // SAFETY: 持有 env_lock。
-        unsafe {
-            std::env::set_var(crate::logging::LOG_DIR_ENV, &dir);
-            std::env::set_var(DEBUG_ENV, "0");
-        }
+        let _dir =
+            crate::logging::LogDirGuard::set(dir.clone(), crate::logging::LogDirSource::Override);
         let log_dir = crate::logging::resolve_log_dir().expect("测试日志目录应可解析");
         sweep_default_logs_at(Some(&log_dir), SystemTime::now());
 
-        assert!(old.exists(), "YUSHAN_LOG_DIR 覆盖目录不得清理");
+        assert!(old.exists(), "[paths].logs 覆盖目录不得清理");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// sweep 独立于 debug 开关：`YUSHAN_DEBUG=0` 的正常启动仍清理 Default 目录。
+    /// sweep 独立于 debug 开关：`debug = false` 的正常启动仍清理 Default 目录。
     #[test]
     fn test_sweep_runs_when_debug_disabled() {
         let _guard = crate::test_env::env_lock();
-        let _env = crate::test_env::EnvRestore::capture(&[
-            DEBUG_ENV,
-            crate::logging::LOG_DIR_ENV,
-            "HOME",
-            "USERPROFILE",
-        ]);
         let home = temp_dir("sweep_disabled_home");
         let logs = home.join(".yushan").join("logs");
         std::fs::create_dir_all(&logs).unwrap();
         let old = logs.join("debug-old.jsonl");
         write_aged_debug_file(&old);
 
-        // SAFETY: 持有 env_lock。空 YUSHAN_LOG_DIR 等同于未设置，回落 HOME 默认目录。
-        unsafe {
-            std::env::set_var(DEBUG_ENV, "0");
-            std::env::set_var(crate::logging::LOG_DIR_ENV, "");
-            std::env::set_var("HOME", &home);
-            std::env::remove_var("USERPROFILE");
-        }
-        assert!(!debug_enabled(true), "前提：显式关闭 debug 写入");
+        let _dir =
+            crate::logging::LogDirGuard::set(logs.clone(), crate::logging::LogDirSource::Default);
+        let _cfg = DebugConfigGuard::set(false, ArgsMode::Head);
+        assert!(!debug_enabled(false), "前提：显式关闭 debug 写入");
         let log_dir = crate::logging::resolve_log_dir().expect("默认日志目录应可解析");
         sweep_default_logs_at(Some(&log_dir), SystemTime::now());
 
@@ -1861,12 +1862,6 @@ mod tests {
     #[test]
     fn test_sweep_and_sink_share_one_resolved_log_dir() {
         let _guard = crate::test_env::env_lock();
-        let _env = crate::test_env::EnvRestore::capture(&[
-            DEBUG_ENV,
-            crate::logging::LOG_DIR_ENV,
-            "HOME",
-            "USERPROFILE",
-        ]);
         let home_a = temp_dir("shared_dir_home_a");
         let home_b = temp_dir("shared_dir_home_b");
         let logs_a = home_a.join(".yushan").join("logs");
@@ -1878,20 +1873,13 @@ mod tests {
         write_aged_debug_file(&old_a);
         write_aged_debug_file(&old_b);
 
-        // SAFETY: 持有 env_lock。先解析 Default 结果，再故意把 env 指向另一个 Override 目录。
-        unsafe {
-            std::env::set_var(DEBUG_ENV, "1");
-            std::env::set_var(crate::logging::LOG_DIR_ENV, "");
-            std::env::set_var("HOME", &home_a);
-            std::env::remove_var("USERPROFILE");
-        }
+        let _dir =
+            crate::logging::LogDirGuard::set(logs_a.clone(), crate::logging::LogDirSource::Default);
+        let _cfg = DebugConfigGuard::set(true, ArgsMode::Head);
         let resolved = crate::logging::resolve_log_dir().expect("Default 日志目录应可解析");
 
-        // SAFETY: 持有 env_lock。
-        unsafe {
-            std::env::set_var(crate::logging::LOG_DIR_ENV, &logs_b);
-            std::env::set_var("HOME", &home_b);
-        }
+        // 解析之后再改槽：sweep 与 sink 都只能看传入的那份结果。
+        crate::logging::set_log_dir(logs_b.clone(), crate::logging::LogDirSource::Override);
 
         sweep_default_logs_at(Some(&resolved), SystemTime::now());
         let session = home_a.join("sessions").join("session-1.jsonl");
@@ -1919,38 +1907,20 @@ mod tests {
     }
 
     #[test]
-    fn test_args_mode_from_env() {
-        let _guard = crate::test_env::env_lock();
-        let _env = crate::test_env::EnvRestore::capture(&[ARGS_ENV]);
-
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::remove_var(ARGS_ENV) };
-        assert_eq!(ArgsMode::from_env(), ArgsMode::Head);
-
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var(ARGS_ENV, "") };
-        assert_eq!(ArgsMode::from_env(), ArgsMode::Head);
-
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var(ARGS_ENV, "none") };
-        assert_eq!(ArgsMode::from_env(), ArgsMode::None);
-
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var(ARGS_ENV, "FULL") };
-        assert_eq!(ArgsMode::from_env(), ArgsMode::Full);
-
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var(ARGS_ENV, "bogus") };
-        assert_eq!(ArgsMode::from_env(), ArgsMode::Head);
+    fn test_args_mode_parse() {
+        assert_eq!(ArgsMode::parse(None), ArgsMode::Head);
+        assert_eq!(ArgsMode::parse(Some("")), ArgsMode::Head);
+        assert_eq!(ArgsMode::parse(Some("none")), ArgsMode::None);
+        assert_eq!(ArgsMode::parse(Some("FULL")), ArgsMode::Full);
+        assert_eq!(ArgsMode::parse(Some("bogus")), ArgsMode::Head);
     }
 
     #[test]
     fn test_debug_path_for_session_and_fallback() {
         let _guard = crate::test_env::env_lock();
-        let _env = crate::test_env::EnvRestore::capture(&[crate::logging::LOG_DIR_ENV]);
         let dir = temp_dir("path");
-        // SAFETY: 持有 env_lock。
-        unsafe { std::env::set_var(crate::logging::LOG_DIR_ENV, &dir) };
+        let _dir =
+            crate::logging::LogDirGuard::set(dir.clone(), crate::logging::LogDirSource::Override);
 
         let log_dir = crate::logging::resolve_log_dir().expect("测试日志目录应可解析");
         let path = debug_path_for(Some(Path::new("/sessions/session-42.json")), &log_dir);
@@ -2234,9 +2204,8 @@ mod tests {
 
     #[test]
     fn test_switch_file_and_begin_run_reset_origin() {
-        // `DebugSink::open` 会读 `YUSHAN_DEBUG_ARGS`：读取方也必须持锁。
         let _guard = crate::test_env::env_lock();
-        let _env = crate::test_env::EnvRestore::capture(&[ARGS_ENV]);
+        let _cfg = DebugConfigGuard::set(true, ArgsMode::Head);
         let dir = temp_dir("switch");
         let first = dir.join("debug-first.jsonl");
         let second = dir.join("debug-second.jsonl");

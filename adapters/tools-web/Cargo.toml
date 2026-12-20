@@ -26,3 +26,4 @@ htmd = "0.5"
 # 依赖方向仍是单向（`tools-basic` 不认识 `tools-web`），只是**测试**需要两者同时在手。
 # `default-features = false`：否则 feature 统一会把 `tools-basic` 的 `sandbox` 默认值从这条边拉回来。
 ys-tools-basic = { path = "../tools-basic", default-features = false }
+ys-config = { path = "../../crates/ys-config" }

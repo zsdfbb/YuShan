@@ -699,7 +699,7 @@ flowchart TB
 | 项 | 值 |
 |---|---|
 | 路径 | `~/.yushan/sessions/{unix秒}_{纳秒}.jsonl` |
-| 覆盖 | 环境变量 `YUSHAN_SESSIONS_DIR`（逐字返回）；缺省 `$HOME/.yushan/sessions`（非绝对 `HOME` ⇒ 降级到绝对临时目录） |
+| 覆盖 | `[paths].sessions` 或 `--config` 派生（只收绝对路径）；缺省 `$HOME/.yushan/sessions`（非绝对 `HOME` ⇒ 降级到绝对临时目录） |
 | 写策略 | 原子：写 `{file}.jsonl.tmp` → `rename`；**全量重写**（每次 `append` 重写整文件） |
 | meta 行 | JSONL **首行**（可缺省），其余行是裸 `Message`；`type:"meta"` 判别键；title 写前 `chars().take(500)` |
 | 损坏处理 | 跳过坏行并告警，不终止；无 meta 的老会话照常可达（标题显示「新会话」） |
@@ -716,8 +716,8 @@ TUI 起屏后 stderr/stdout 会冲掉整屏，故按**时机**三分（解 revie
 | **启动期**（TUI 未起） | 容量 clamp 警告、`No model configured` | **stderr**（照旧） |
 | **命令期间**（有 TUI） | `/login` 的 "✓ Logged in…"、"Warning: Could not persist credentials" 等 | **`Outbound::Output`** → transcript |
 | **退出时** | `session: <id>`（TUI 退出**摘要写回主屏之后**写 stderr；`-p` / `--json` 收尾） | **stderr**，但**仅当 stdout 是终端** |
-| **库内部 / 随时** | `auth.json` / `state.json` 解析失败 | **日志文件** `~/.yushan/logs/yushan.log`（落点在**装配期**冻结进 `Config::log_path`，写入点不再读环境变量） |
-| **debug 运行期间（默认开启）** | 结构化执行记录（`run_start` / `turn_*` / `round_*` / 工具元数据 / 逐轮 usage / 回合读数） | **独立 JSONL 文件** `~/.yushan/logs/debug-<session>.jsonl`（或 `YUSHAN_LOG_DIR`）；**不占 stdout / stderr** |
+| **库内部 / 随时** | `config.toml` / `state.toml` 解析失败 | **日志文件** `~/.yushan/logs/yushan.log`（落点在**装配期**冻结进 `Config::log_path`，写入点不再读环境变量） |
+| **debug 运行期间（默认开启）** | 结构化执行记录（`run_start` / `turn_*` / `round_*` / 工具元数据 / 逐轮 usage / 回合读数） | **独立 JSONL 文件** `~/.yushan/logs/debug-<session>.jsonl`（或 `[paths].logs` / `--config` 派生）；**不占 stdout / stderr** |
 
 **异常是唯一的例外**：一次性模式（`-p` / `--json`）的 stderr 正常路径**完全为空**；
 只在消费侧出错时写一行错误（回合错误优先传播，且不覆盖消费侧那一行）。
@@ -764,11 +764,10 @@ TUI 展示的是**现在几点**（状态行尾段 `HH:MM`，本地时区）与*
 > `Output`」就够。日志文件的价值是**通用兜底**：TUI 应用没有「历史输出」可看。
 
 **debug 结构化记录**（`apps/ys-agent/src/debug_log.rs`）：与 `yushan.log` 同目录、独立文件，
-一行一条 JSON（`schema: yushan.debug/1`）。`YUSHAN_DEBUG` 未设置或为空串时默认开启；
-非空值中 `1/true/yes/on` 开启、其余关闭，且优先于命令行 `--debug`（`--debug` 仅为兼容保留）。
-契约：
+一行一条 JSON（`schema: yushan.debug/1`）。`[logging].debug` 缺省 `true`（默认开启）；
+`--debug` 旗标仍被接受且**优先**（旗标开 ⇒ 开）。契约：
 
-- **显式关闭只关闭 sink**：`YUSHAN_DEBUG=0` 等关闭值时 `open_enabled` 返回 `None`，
+- **显式关闭只关闭 sink**：`[logging].debug = false` 时 `open_enabled` 返回 `None`，
   不创建 debug 文件、writer 线程或 sink；正常启动仍会在早退之后解析一次 `LogDir`，
   并对 `Default` 目录执行启动期 sweep。
 - **异步单写者**：调用线程只做「取时间/序号 → 序列化 → `try_send`」；有界队列满时**丢当前记录并计数**
@@ -783,8 +782,8 @@ TUI 展示的是**现在几点**（状态行尾段 `HH:MM`，本地时区）与*
 - **退出收敛**：`main.rs` 的裸退出原语只允许出现在 `exit_with_debug`（先 `flush` 再 `exit`）。
 - **默认目录保留**：正常启动时只清理 `Default` 日志目录中超过 7 天、文件名匹配
   `debug-*.jsonl` 的普通文件；不跟随符号链接，保留同名目录、符号链接、近期文件与 `yushan.log`。
-  `YUSHAN_LOG_DIR` 非空为 `Override`，照常写入但不清理。清理独立于开关，
-  `YUSHAN_DEBUG=0` 的正常启动仍执行。日志目录在启动期一次解析为 `path + source`，
+  `--config` 或 `[paths].logs` 显式给出为 `Override`，照常写入但不清理。清理独立于开关，
+  `[logging].debug = false` 的正常启动仍执行。日志目录在启动期一次解析为 `path + source`，
   sweep、初始 sink 与 `/new` / `/resume` 的后续路径都使用同一结果。
 
 **subagent 失败现场**：子 agent 的本地 `CollectingSink` 捕获本次回合事件，不进入父事件流；

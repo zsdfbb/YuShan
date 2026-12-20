@@ -17,11 +17,11 @@
 //! → 降级路径可以**确定性测试**（构造一个 `offline()` 或空后端的配置即可断言提示文案），
 //! 不必改进程级 env、也不必赌初始化顺序。同理：
 //!
-//! - [`WebConfig::from_config`] —— 生产路径：接收 `config.json` 的 `websearch` 段 + 落盘目录，启动期冻结一层
+//! - [`WebConfig::from_config`] —— 生产路径：接收 `config.toml` 的 `[websearch]` 段 + 落盘目录，启动期冻结一层
 //! - [`WebConfig::with_client`] —— 测试注入（先例 `OpenAICompatibleModel::with_client`）
 //! - [`WebConfig::offline`] —— HTTP 栈不可用；工具**仍注册**，降级发生在**调用期**
 //!
-//! **搜索后端不再读环境变量**：只认 `~/.yushan/config.json` 的 `websearch` 段
+//! **搜索后端不再读环境变量**：只认 `~/.yushan/config.toml` 的 `[websearch]` 段
 //! （段内键全部可选：`deepseek_key` / `tavily_key`）。
 //!
 //! # 两条硬约束
@@ -54,11 +54,12 @@ mod search;
 mod store;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use reqwest::Client;
 
 pub use crate::backends::{
-    MAX_LIMIT, MIN_LIMIT, SearchHit, kind_slug, parse, plan, resolve_backends,
+    KEY_SPECS, MAX_LIMIT, MIN_LIMIT, SearchHit, kind_slug, parse, plan, resolve_backends,
 };
 pub use crate::convert::{SKIP_TAGS, html_to_markdown};
 pub use crate::fetch::{
@@ -77,9 +78,6 @@ pub use crate::search::{
 pub use crate::store::{SweepStats, fetched_file_name, sweep, write_fetched};
 pub use reqwest::Url;
 
-/// 抓取结果落盘目录的**显式覆盖**（测试靠它隔离）。
-pub const ENV_FETCHED_DIR: &str = "YUSHAN_FETCHED_DIR";
-
 /// 搜索后端的身份。`plan` / `parse` 按它**穷尽分派**（漏改编译报错，不静默漂移）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -87,7 +85,7 @@ pub enum Kind {
     Tavily,
 }
 
-/// `config.json` 的 `websearch` 段（**搜索后端的唯一配置源**）。字段全可选，未给 = 那家不进链。
+/// `config.toml` 的 `[websearch]` 段（**搜索后端的唯一配置源**）。字段全可选，未给 = 那家不进链。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WebSearchConfig {
     /// DeepSeek Search API key。
@@ -96,15 +94,29 @@ pub struct WebSearchConfig {
     pub tavily_key: Option<String>,
 }
 
+/// `config.toml` 的 `[websearch]` 段的一个键：`field` 即段内键名，`is_url` 标记值是否为 URL。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySpec {
+    pub field: &'static str,
+    pub is_url: bool,
+}
+
 impl WebSearchConfig {
-    /// 按 `websearch` 段内的**键名**取值（`backends.rs::TABLE` 的 `key_field`）；空串与纯空白算没配。
+    /// 按 `websearch` 段内的**键名**取值（键表见 [`KEY_SPECS`]）；空串与纯空白算没配。
     pub fn key_for(&self, field: &str) -> Option<&str> {
+        // 键名先过表：表是唯一真值，未知键直接 `None`（`match` 只负责把名字映射到结构体字段）。
+        KEY_SPECS.iter().find(|spec| spec.field == field)?;
         let raw = match field {
             "deepseek_key" => self.deepseek_key.as_deref(),
             "tavily_key" => self.tavily_key.as_deref(),
             _ => None,
         };
         raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// 本段可配的键表（由 `backends.rs::TABLE` 派生，顺序即链序）。
+    pub fn key_specs() -> &'static [KeySpec] {
+        KEY_SPECS
     }
 }
 
@@ -119,7 +131,7 @@ pub struct Backend {
 /// 落盘目录的档位；带档位而非裸 `PathBuf`，是为让「清理只对 `Primary` 生效」成为类型上的保证。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchedDir {
-    /// 档 1：`$YUSHAN_FETCHED_DIR` —— 用户显式指定。**只写不删**。
+    /// 档 1：调用方显式指定（`config.toml` 的 `[paths].fetched`）。**只写不删**。
     Override(PathBuf),
     /// 档 2：`<HOME>/.yushan/fetched` —— 主目录，清理只对这一档生效。
     Primary(PathBuf),
@@ -144,21 +156,21 @@ impl FetchedDir {
     }
 }
 
-/// web 工具的全部配置 —— 一个可注入的值（不是 `static`）；`Clone` 给装配用，`Client` 内部是 `Arc`。
+/// web 工具的全部配置 —— 一个可注入的值（不是 `static`）；`Clone` 共享同一后端槽（热替换对已克隆的句柄可见）。
 #[derive(Debug, Clone)]
 pub struct WebConfig {
     /// `None` = HTTP 栈不可用。工具**照常注册**，调用期明确报错。
     client: Option<Client>,
-    /// 启动期解析、冻结；调用期不变（未配 key 的行已被剔除）。
-    backends: Vec<Backend>,
+    /// 后端链共享槽：`/login` 改搜索配置后 `set_search_config` 写入，已克隆的工具下一次调用即可见。
+    backends: Arc<RwLock<Vec<Backend>>>,
     /// 解析结果带**档位**，不是裸 `PathBuf`（见 [`FetchedDir`]）。
     fetched: FetchedDir,
-    /// 落盘目录解析时的降级说明；存构造期的真相，不能随调用时的 env 变化。
+    /// 落盘目录解析时的降级说明；存构造期的真相，不能随调用时的环境变化。
     fetched_note: Option<String>,
 }
 
 impl WebConfig {
-    /// 生产路径：接收启动期的 `websearch` 段配置 + 落盘目录，一次解析、之后冻结；只创建目录，绝不删除任何东西。
+    /// 生产路径：接收启动期的 `websearch` 段配置 + 落盘目录；只创建目录，绝不删除任何东西。
     pub fn from_config(
         search: WebSearchConfig,
         fetched: FetchedDir,
@@ -167,26 +179,25 @@ impl WebConfig {
         Self {
             // `Err`（TLS 初始化失败等）→ `offline()` 同款的降级，不在启动期 panic。
             client: build_client().ok(),
-            // 由 `const TABLE` + `websearch` 段解析一次，此后**冻结**（未配 key 的行已被剔除）。
-            backends: resolve_backends(&search),
+            backends: Arc::new(RwLock::new(resolve_backends(&search))),
             fetched,
             fetched_note,
         }
     }
 
-    /// 测试注入：用调用方提供的 `Client`（如 `.no_proxy()` 直连回环），不必改进程级 env。
+    /// 测试注入：用调用方提供的 `Client`（如 `.no_proxy()` 直连回环），不必改进程级环境。
     pub fn with_client(client: Client, fetched: FetchedDir) -> Self {
         Self {
             client: Some(client),
-            backends: Vec::new(),
+            backends: Arc::new(RwLock::new(Vec::new())),
             fetched,
             fetched_note: None,
         }
     }
 
-    /// 链注入：`with_client` / `offline` 的链刻意为空，驱动链的测试需要受控的链；同样不该改进程 env。
-    pub fn with_backends(mut self, backends: Vec<Backend>) -> Self {
-        self.backends = backends;
+    /// 链注入：`with_client` / `offline` 的链刻意为空，驱动链的测试需要受控的链。
+    pub fn with_backends(self, backends: Vec<Backend>) -> Self {
+        *self.backends.write().unwrap_or_else(|e| e.into_inner()) = backends;
         self
     }
 
@@ -194,7 +205,7 @@ impl WebConfig {
     pub fn offline(fetched: FetchedDir) -> Self {
         Self {
             client: None,
-            backends: Vec::new(),
+            backends: Arc::new(RwLock::new(Vec::new())),
             fetched,
             fetched_note: None,
         }
@@ -205,9 +216,18 @@ impl WebConfig {
         self.client.as_ref()
     }
 
-    /// 已冻结的后端链（顺序即尝试顺序）。
-    pub fn backends(&self) -> &[Backend] {
-        &self.backends
+    /// 后端链快照（顺序即尝试顺序）；读锁内 clone，锁不在返回后持有。
+    pub fn backends(&self) -> Vec<Backend> {
+        self.backends
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 热替换后端链：按新 `websearch` 段重新解析并写入共享槽，已克隆出去的句柄立即看到。
+    pub fn set_search_config(&self, search: &WebSearchConfig) {
+        let resolved = resolve_backends(search);
+        *self.backends.write().unwrap_or_else(|e| e.into_inner()) = resolved;
     }
 
     /// 落盘目录档位。
@@ -225,10 +245,10 @@ impl WebConfig {
                     .to_string(),
             );
         }
-        if self.backends.is_empty() {
+        if self.backends().is_empty() {
             issues.push(
-                "未配置任何搜索后端：websearch 不可用。请在 ~/.yushan/config.json 的 \
-                 websearch 段配置 deepseek_key / tavily_key 之一"
+                "未配置任何搜索后端：websearch 不可用。请在 ~/.yushan/config.toml 的 \
+                 [websearch] 段配置 deepseek_key / tavily_key 之一"
                     .to_string(),
             );
         }
@@ -244,26 +264,25 @@ impl WebConfig {
     }
 }
 
-/// 解析落盘目录：依次尝试 `$YUSHAN_FETCHED_DIR` → `<HOME>/.yushan/fetched` → `temp_dir()/yushan-fetched-<pid>` → 不落盘，**尝试创建、失败则降级**；返回的路径恒为绝对路径（相对路径会污染用户仓库）。
-pub fn resolve_fetched_dir() -> (FetchedDir, Option<String>) {
+/// 解析落盘目录：依次尝试调用方显式指定 → `<HOME>/.yushan/fetched` → `temp_dir()/yushan-fetched-<pid>` → 不落盘，**尝试创建、失败则降级**；返回的路径恒为绝对路径（相对路径会污染用户仓库）。
+pub fn resolve_fetched_dir(override_dir: Option<&Path>) -> (FetchedDir, Option<String>) {
     let mut note: Option<String> = None;
 
-    if let Some(raw) = std::env::var_os(ENV_FETCHED_DIR) {
-        let path = PathBuf::from(&raw);
-        if !path.is_absolute() {
+    if let Some(dir) = override_dir {
+        if !dir.is_absolute() {
             // 显式配置是相对路径 → **拒收**（绝不把它按 CWD 展开）。
             note = Some(format!(
-                "{ENV_FETCHED_DIR}={} 是相对路径，已忽略（相对路径会落到当前工作目录，\
+                "落盘目录 {} 是相对路径，已忽略（相对路径会落到当前工作目录，\
                  即用户仓库）—— 改用主目录",
-                path.display()
+                dir.display()
             ));
-        } else if create_dir_all(&path) {
-            return (FetchedDir::Override(path), None);
+        } else if create_dir_all(dir) {
+            return (FetchedDir::Override(dir.to_path_buf()), None);
         } else {
-            // `HOME` 存在但只读是真实的（容器、只读挂载）；用户显式设了却建不出来必须说出来。
+            // `HOME` 存在但只读是真实的（容器、只读挂载）；用户显式配了却建不出来必须说出来。
             note = Some(format!(
-                "{ENV_FETCHED_DIR}={} 不可用（无法创建目录）—— 已降级到主目录",
-                path.display()
+                "落盘目录 {} 不可用（无法创建目录）—— 已降级到主目录",
+                dir.display()
             ));
         }
     }
@@ -355,7 +374,7 @@ mod tests {
     }
 
     /// 本模块会读写的全部 env 键（恢复集合；`USERPROFILE` 是 `HOME` 的后备）。
-    const TEST_KEYS: &[&str] = &[ENV_FETCHED_DIR, "HOME", "TMPDIR", "USERPROFILE"];
+    const TEST_KEYS: &[&str] = &["HOME", "TMPDIR", "USERPROFILE"];
 
     /// 测试目录名含进程内原子序号 + `process::id()`，并行测试不得撞名。
     fn test_dir(name: &str) -> PathBuf {
@@ -370,14 +389,10 @@ mod tests {
         dir
     }
 
-    /// 一次性设好解析所依赖的三个键；`home: None` = 无 HOME（`USERPROFILE` 一并删）。
-    fn set_env(dir: Option<&Path>, home: Option<&str>, tmpdir: Option<&str>) {
+    /// 一次性设好解析所依赖的两个键；`home: None` = 无 HOME（`USERPROFILE` 一并删）。
+    fn set_env(home: Option<&str>, tmpdir: Option<&str>) {
         // SAFETY: 调用方持有 `ENV_LOCK`。
         unsafe {
-            match dir {
-                Some(p) => std::env::set_var(ENV_FETCHED_DIR, p),
-                None => std::env::remove_var(ENV_FETCHED_DIR),
-            }
             match home {
                 Some(h) => {
                     std::env::set_var("HOME", h);
@@ -410,15 +425,15 @@ mod tests {
         let _env = EnvRestore::capture(TEST_KEYS);
         // 落盘目录指向临时目录：既隔离，也**避免测试创建真实的 `~/.yushan/fetched`**。
         let dir = test_dir("from_env");
-        set_env(Some(&dir), None, None);
-        let (fetched, note) = resolve_fetched_dir();
+        set_env(None, None);
+        let (fetched, note) = resolve_fetched_dir(Some(&dir));
 
         let web = WebConfig::from_config(WebSearchConfig::default(), fetched, note);
 
         assert_eq!(
             web.fetched(),
             &FetchedDir::Override(dir.clone()),
-            "落盘目录来自 `$YUSHAN_FETCHED_DIR`"
+            "落盘目录由调用方传入"
         );
         assert!(web.client().is_some(), "正常环境下 HTTP 栈应可初始化");
 
@@ -435,8 +450,8 @@ mod tests {
             .expect("零配置 ⇒ 链为空 ⇒ 必须有提示（否则用户一句提示都看不到）");
         assert!(hint.contains("未配置任何搜索后端"), "{hint}");
         assert!(
-            hint.contains("config.json") && hint.contains("tavily_key"),
-            "提示要能回答「下一步配什么」（指向 config.json 的 websearch 段）：{hint}"
+            hint.contains("config.toml") && hint.contains("tavily_key"),
+            "提示要能回答「下一步配什么」（指向 config.toml 的 [websearch] 段）：{hint}"
         );
         assert!(
             !hint.contains("HTTP 客户端未初始化"),
@@ -479,15 +494,15 @@ mod tests {
 
     // ---------- S5：四档解析 ----------
 
-    /// 档 1：`$YUSHAN_FETCHED_DIR` 为绝对路径 → `Override`，**无**降级说明。
+    /// 档 1：调用方传入绝对路径 → `Override`，**无**降级说明。
     #[test]
     fn test_resolve_override_tier_without_note() {
         let _lock = env_lock();
         let _env = EnvRestore::capture(TEST_KEYS);
         let dir = test_dir("override");
 
-        set_env(Some(&dir), None, None);
-        let (tier, note) = resolve_fetched_dir();
+        set_env(None, None);
+        let (tier, note) = resolve_fetched_dir(Some(&dir));
 
         assert_eq!(tier, FetchedDir::Override(dir.clone()));
         assert_eq!(note, None, "用户配置被采纳 → 不该有降级说明");
@@ -497,15 +512,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 档 2：无 `$YUSHAN_FETCHED_DIR`、HOME 为绝对 → `Primary`（可清理的那档）。
+    /// 档 2：无显式目录、HOME 为绝对 → `Primary`（可清理的那档）。
     #[test]
     fn test_resolve_primary_tier_under_absolute_home() {
         let _lock = env_lock();
         let _env = EnvRestore::capture(TEST_KEYS);
         let home = test_dir("primary_home");
 
-        set_env(None, Some(home.to_str().unwrap()), None);
-        let (tier, note) = resolve_fetched_dir();
+        set_env(Some(home.to_str().unwrap()), None);
+        let (tier, note) = resolve_fetched_dir(None);
 
         assert_eq!(
             tier,
@@ -525,8 +540,8 @@ mod tests {
         let _env = EnvRestore::capture(TEST_KEYS);
         let base = test_dir("temp_base");
 
-        set_env(None, Some(""), Some(base.to_str().unwrap()));
-        let (tier, note) = resolve_fetched_dir();
+        set_env(Some(""), Some(base.to_str().unwrap()));
+        let (tier, note) = resolve_fetched_dir(None);
 
         match &tier {
             FetchedDir::Temp(p) => {
@@ -559,8 +574,8 @@ mod tests {
             "CWD 里不该预先存在 {rel_tmp}"
         );
 
-        set_env(None, Some(""), Some(&rel_tmp));
-        let (tier, note) = resolve_fetched_dir();
+        set_env(Some(""), Some(&rel_tmp));
+        let (tier, note) = resolve_fetched_dir(None);
 
         assert_eq!(tier, FetchedDir::None, "两档都不可用 → 宁可不落盘");
         assert!(tier.path().is_none());
@@ -574,7 +589,7 @@ mod tests {
         );
     }
 
-    /// 四档全败（`$YUSHAN_FETCHED_DIR` 相对 + `HOME=""` + `TMPDIR` 相对）：两条提示都必须保留。
+    /// 四档全败（显式目录为相对路径 + `HOME=""` + `TMPDIR` 相对）：两条提示都必须保留。
     #[test]
     fn test_all_tiers_fail_keeps_both_override_note_and_no_dir_notice() {
         let _lock = env_lock();
@@ -582,14 +597,14 @@ mod tests {
         let rel_dir = format!("yushan_rel_fetched_{}", std::process::id());
         let rel_tmp = format!("yushan_rel_tmp_{}", std::process::id());
 
-        set_env(Some(Path::new(&rel_dir)), Some(""), Some(&rel_tmp));
-        let (tier, note) = resolve_fetched_dir();
+        set_env(Some(""), Some(&rel_tmp));
+        let (tier, note) = resolve_fetched_dir(Some(Path::new(&rel_dir)));
 
         assert_eq!(tier, FetchedDir::None);
         let note = note.expect("四档全败必须给说明");
 
         // ① 用户显式配置被丢弃这件事没被吞掉。
-        assert!(note.contains(ENV_FETCHED_DIR), "须点名被忽略的 env：{note}");
+        assert!(note.contains(&rel_dir), "须点名被忽略的目录：{note}");
         assert!(note.contains("已忽略"), "须明说被忽略：{note}");
         // ② 「无路可走」这件事也没被吞掉。
         assert!(
@@ -613,12 +628,9 @@ mod tests {
         let blocker = home.join("blocker");
         std::fs::write(&blocker, b"not a dir").unwrap();
 
-        set_env(
-            Some(&blocker.join("fetched")),
-            Some(home.to_str().unwrap()),
-            None,
-        );
-        let (tier, note) = resolve_fetched_dir();
+        let blocked = blocker.join("fetched");
+        set_env(Some(home.to_str().unwrap()), None);
+        let (tier, note) = resolve_fetched_dir(Some(&blocked));
 
         assert_eq!(
             tier,
@@ -626,7 +638,7 @@ mod tests {
             "应降级到主档"
         );
         let note = note.expect("用户显式配置被放弃 → 必须明说");
-        assert!(note.contains(ENV_FETCHED_DIR), "{note}");
+        assert!(note.contains(&blocked.display().to_string()), "{note}");
         assert!(note.contains("不可用"), "{note}");
         assert!(tier.path().unwrap().is_absolute());
 
@@ -642,12 +654,9 @@ mod tests {
         let blocker = home.join("blocker");
         std::fs::write(&blocker, b"not a dir").unwrap();
 
-        set_env(
-            Some(&blocker.join("fetched")),
-            Some(home.to_str().unwrap()),
-            None,
-        );
-        let (fetched, note) = resolve_fetched_dir();
+        let blocked = blocker.join("fetched");
+        set_env(Some(home.to_str().unwrap()), None);
+        let (fetched, note) = resolve_fetched_dir(Some(&blocked));
         // `websearch` 段空 ⇒ 链必为空 —— 这里要的是「不依赖本机配了什么」的确定性。
         let web = WebConfig::from_config(WebSearchConfig::default(), fetched, note);
 
@@ -658,7 +667,7 @@ mod tests {
             .degraded_hint()
             .expect("有降级说明 → 必须有提示（不能因为链非空就把用户配置被丢弃这件事吞掉）");
         // ① 用户显式配置被放弃这件事**没被吞掉**。
-        assert!(hint.contains(ENV_FETCHED_DIR), "{hint}");
+        assert!(hint.contains(&blocked.display().to_string()), "{hint}");
         assert!(hint.contains("不可用"), "{hint}");
         // ② 后端链为空这件事**也在**（两条必须并存、不得互相覆盖）。
         assert!(hint.contains("未配置任何搜索后端"), "{hint}");
@@ -678,7 +687,7 @@ mod tests {
         std::fs::create_dir_all(&abs_tmp).unwrap();
         let abs_tmp = abs_tmp.to_str().unwrap();
 
-        /// 场景：(名字, `$YUSHAN_FETCHED_DIR`, `HOME`, `TMPDIR`)。
+        /// 场景：(名字, 显式目录, `HOME`, `TMPDIR`)。
         type Case<'a> = (&'a str, Option<&'a Path>, Option<&'a str>, Option<&'a str>);
         let cases: [Case; 5] = [
             ("Override 绝对路径", Some(abs.as_path()), None, None),
@@ -693,8 +702,8 @@ mod tests {
             ("无 HOME → Temp", None, None, Some(abs_tmp)),
         ];
         for (name, dir, home, tmpdir) in cases {
-            set_env(dir, home, tmpdir);
-            let (tier, _) = resolve_fetched_dir();
+            set_env(home, tmpdir);
+            let (tier, _) = resolve_fetched_dir(dir);
             let path = tier
                 .path()
                 .unwrap_or_else(|| panic!("{name}：该档应有路径"));
@@ -706,8 +715,8 @@ mod tests {
         }
 
         // 两个真实坑同时出现 → 无档可用（也不许退化成相对路径）。
-        set_env(None, Some(""), Some("rel_tmp"));
-        assert_eq!(resolve_fetched_dir().0, FetchedDir::None);
+        set_env(Some(""), Some("rel_tmp"));
+        assert_eq!(resolve_fetched_dir(None).0, FetchedDir::None);
 
         let _ = std::fs::remove_dir_all(&abs);
     }
@@ -736,8 +745,8 @@ mod tests {
         let dir = test_dir("readonly_override");
         set_mode(&dir, 0o555);
 
-        set_env(Some(&dir), None, None);
-        let (tier, note) = resolve_fetched_dir();
+        set_env(None, None);
+        let (tier, note) = resolve_fetched_dir(Some(&dir));
 
         assert_eq!(
             tier,
@@ -749,5 +758,107 @@ mod tests {
         // 复原权限，否则目录删不掉。
         set_mode(&dir, 0o755);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- M4：共享槽热替换与 KEY_SPECS ----------
+
+    /// 热替换：`set_search_config` 后 `backends()` 立刻变化（无需重建配置）。
+    #[test]
+    fn test_set_search_config_hot_swaps_backends() {
+        let web = WebConfig::from_config(
+            WebSearchConfig::default(),
+            FetchedDir::None,
+            None,
+        );
+        assert!(web.backends().is_empty(), "初始零配置 ⇒ 链为空");
+
+        web.set_search_config(&WebSearchConfig {
+            tavily_key: Some("tk".into()),
+            ..Default::default()
+        });
+        let kinds: Vec<Kind> = web.backends().into_iter().map(|b| b.kind).collect();
+        assert_eq!(kinds, vec![Kind::Tavily], "写入后链立刻含该后端");
+
+        // 再改成另一家：旧链不得残留。
+        web.set_search_config(&WebSearchConfig {
+            deepseek_key: Some("dk".into()),
+            ..Default::default()
+        });
+        let kinds: Vec<Kind> = web.backends().into_iter().map(|b| b.kind).collect();
+        assert_eq!(kinds, vec![Kind::Deepseek], "替换而不是追加");
+    }
+
+    /// 共享槽：clone 出去的句柄与原句柄看同一个槽（装配期克隆的工具下一次调用即见新链）。
+    #[test]
+    fn test_clone_shares_backend_slot() {
+        let original = WebConfig::from_config(
+            WebSearchConfig::default(),
+            FetchedDir::None,
+            None,
+        );
+        let clone = original.clone();
+        assert!(clone.backends().is_empty());
+
+        original.set_search_config(&WebSearchConfig {
+            deepseek_key: Some("dk".into()),
+            ..Default::default()
+        });
+
+        let kinds: Vec<Kind> = clone.backends().into_iter().map(|b| b.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![Kind::Deepseek],
+            "clone 出去的句柄必须看到热替换（值拷贝就会落空）"
+        );
+    }
+
+    /// 降级提示按当前链判空（热替换后随之消失）。
+    #[test]
+    fn test_degraded_hint_tracks_current_chain() {
+        let web = WebConfig::with_client(Client::new(), FetchedDir::None);
+        assert!(web.degraded_hint().is_some(), "空链 ⇒ 有提示");
+
+        web.set_search_config(&WebSearchConfig {
+            tavily_key: Some("tk".into()),
+            ..Default::default()
+        });
+        assert_eq!(web.degraded_hint(), None, "链非空且 client 可用 ⇒ 无提示");
+    }
+
+    /// `KEY_SPECS` 由 `TABLE` 派生：两项、顺序即链序（Tavily → DeepSeek）。
+    #[test]
+    fn test_key_specs_derived_from_table() {
+        let fields: Vec<&str> = KEY_SPECS.iter().map(|s| s.field).collect();
+        assert_eq!(
+            fields,
+            vec!["tavily_key", "deepseek_key"],
+            "键表必须由 TABLE 派生（顺序即链序）"
+        );
+        assert!(
+            KEY_SPECS.iter().all(|s| !s.is_url),
+            "两家都是 key 形态，没有 URL 形态的键"
+        );
+        assert_eq!(
+            WebSearchConfig::key_specs(),
+            KEY_SPECS,
+            "`key_specs()` 与常量必须同源"
+        );
+    }
+
+    /// 键表与 `key_for` 必须同源：表里每个键都要能取出值，表外的键一律 `None`。
+    #[test]
+    fn test_every_key_spec_resolves_through_key_for() {
+        let cfg = WebSearchConfig {
+            deepseek_key: Some("d".into()),
+            tavily_key: Some("t".into()),
+        };
+        for spec in KEY_SPECS {
+            assert!(
+                cfg.key_for(spec.field).is_some(),
+                "键表里的 {} 必须能从结构体取出值",
+                spec.field
+            );
+        }
+        assert_eq!(cfg.key_for("unknown"), None, "表外的键必须取不到");
     }
 }

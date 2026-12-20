@@ -65,10 +65,30 @@ pub struct Entry {
     pub dirty: bool,
 }
 
-/// 受管工作树的父目录：`YUSHAN_WORKTREES_DIR` 覆盖，否则 `$HOME/.yushan/worktrees`；HOME 缺失时回退到**绝对**临时目录 —— 相对路径会解析到 CWD 并把树建进用户仓库。
+/// 进程级工作树根：装配期由 `main` 从 `ConfigPaths` 写入，此后只读。
+static WORKTREES_ROOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// 装配期定死工作树父目录（来自 `[paths].worktrees` 或 `--config` 派生）。
+pub fn set_worktrees_root(path: PathBuf) {
+    if let Ok(mut slot) = WORKTREES_ROOT.write() {
+        *slot = Some(path);
+    }
+}
+
+/// 清空根（仅测试）。
+#[cfg(test)]
+pub(crate) fn clear_worktrees_root() {
+    if let Ok(mut slot) = WORKTREES_ROOT.write() {
+        *slot = None;
+    }
+}
+
+/// 受管工作树的父目录：装配期写入的根优先，否则 `$HOME/.yushan/worktrees`；HOME 缺失时回退到**绝对**临时目录 —— 相对路径会解析到 CWD 并把树建进用户仓库。
 pub fn worktrees_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("YUSHAN_WORKTREES_DIR") {
-        return PathBuf::from(dir);
+    if let Ok(slot) = WORKTREES_ROOT.read()
+        && let Some(dir) = slot.clone()
+    {
+        return dir;
     }
     if let Some(home) = home_dir()
         && home.is_absolute()
@@ -461,14 +481,15 @@ mod tests {
     #[test]
     fn path_for_nests_home_relative_components() {
         let _guard = env_lock();
-        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE", "YUSHAN_WORKTREES_DIR"]);
+        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE"]);
 
         let home = unique_tmp_dir("home");
         let trees = unique_tmp_dir("trees");
+        let _root = RootGuard::set(trees.clone());
+        // SAFETY: 持有 env_lock。
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::remove_var("USERPROFILE");
-            std::env::set_var("YUSHAN_WORKTREES_DIR", &trees);
         }
 
         // 仓库在 HOME 下 ⇒ 各分量逐级作目录。
@@ -511,15 +532,31 @@ mod tests {
         ));
     }
 
+    /// 测试用 RAII：设置工作树根，作用域结束时清空（调用方仍持 `env_lock`）。
+    struct RootGuard;
+
+    impl RootGuard {
+        fn set(path: PathBuf) -> Self {
+            set_worktrees_root(path);
+            Self
+        }
+    }
+
+    impl Drop for RootGuard {
+        fn drop(&mut self) {
+            clear_worktrees_root();
+        }
+    }
+
     /// `worktrees_dir`：无 `HOME` / `USERPROFILE` ⇒ 回退到**绝对**路径（相对路径会把树建进仓库内）。
     #[test]
     fn worktrees_dir_falls_back_to_absolute_without_home() {
         let _guard = env_lock();
-        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE", "YUSHAN_WORKTREES_DIR"]);
+        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE"]);
+        clear_worktrees_root();
         unsafe {
             std::env::remove_var("HOME");
             std::env::remove_var("USERPROFILE");
-            std::env::remove_var("YUSHAN_WORKTREES_DIR");
         }
         let dir = worktrees_dir();
         assert!(
@@ -606,14 +643,15 @@ mod tests {
     #[test]
     fn attach_target_resolves_existing_tree_and_reports_missing() {
         let _guard = env_lock();
-        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE", "YUSHAN_WORKTREES_DIR"]);
+        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE"]);
 
         let home = unique_tmp_dir("attach_home");
         let trees = unique_tmp_dir("attach_trees");
+        let _root = RootGuard::set(trees.clone());
+        // SAFETY: 持有 env_lock。
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::remove_var("USERPROFILE");
-            std::env::set_var("YUSHAN_WORKTREES_DIR", &trees);
         }
 
         // 真建一个 git 仓：`attach_target` 先走 `main_repo`（`rev-parse --git-common-dir`）。
@@ -652,15 +690,16 @@ mod tests {
     #[test]
     fn is_stale_registration_tracks_registered_but_missing_dir() {
         let _guard = env_lock();
-        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE", "YUSHAN_WORKTREES_DIR"]);
+        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE"]);
 
         // 目录取 **canonical**：`temp_dir()` 派生 `/var/…` 而 git 报 `/private/var/…`；且对**已删除**的路径 `canonicalize` 不再解析符号链接。
         let home = canonical(&unique_tmp_dir("stale_home"));
         let trees = canonical(&unique_tmp_dir("stale_trees"));
+        let _root = RootGuard::set(trees.clone());
+        // SAFETY: 持有 env_lock。
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::remove_var("USERPROFILE");
-            std::env::set_var("YUSHAN_WORKTREES_DIR", &trees);
         }
 
         // 真建一个带一次提交的仓（`worktree add … HEAD` 需要 HEAD 存在）。
@@ -730,14 +769,15 @@ mod tests {
     #[test]
     fn create_error_hint_judges_by_state_not_git_message() {
         let _guard = env_lock();
-        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE", "YUSHAN_WORKTREES_DIR"]);
+        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE"]);
 
         let home = canonical(&unique_tmp_dir("hint_home"));
         let trees = canonical(&unique_tmp_dir("hint_trees"));
+        let _root = RootGuard::set(trees.clone());
+        // SAFETY: 持有 env_lock。
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::remove_var("USERPROFILE");
-            std::env::set_var("YUSHAN_WORKTREES_DIR", &trees);
         }
 
         let repo = home.join("Develop").join("YuShan");

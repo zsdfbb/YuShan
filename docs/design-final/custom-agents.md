@@ -61,7 +61,8 @@ crates/ys-tui-coding/src/{view,commands,prompter,events,draw,lib}.rs
   提示 + 回退 general + meta 保留原值。
 - **N8 派发**：`agent:"reviewer"` 子表 == 基础表过滤、无追加段；未知角色 ⇒ `Err`；
   工具 `model` 与 `def.model` 冲突 ⇒ `Err`。
-- **N9 TUI**：`/agent` 命令、`PickAgent` 浮层、Tab 轮转、状态行角色段（`general` 时无）。
+- **N9 TUI**：`/agent` 命令、`PickAgent` 浮层、Tab 轮转、状态行与 `/status` 的 `agent` 段**恒显示**
+  （`current: None` 时填 `general`；ADR-0085 改）。
 - **N10 `SYSTEM.md` 短路不吃尾段（D12）**：短路时 `<role>` / `<available_agents>` 仍在。
 - **N11/M14/M15**：`--agent` 不写回 meta；`/new` 保留当前角色。
 - **N12 降级 hint 收敛（R10）**：hint 按过滤后工具名派生。

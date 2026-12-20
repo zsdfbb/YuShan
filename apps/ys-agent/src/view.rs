@@ -227,7 +227,7 @@ pub fn build_view_with_loop(
 pub fn agent_view(cfg: &Config, roles: &[crate::roles::RoleDef]) -> ys_tui_coding::AgentView {
     ys_tui_coding::AgentView {
         current: cfg.current_agent.clone(),
-        order: crate::roles::available(roles),
+        order: crate::roles::agent_order(roles),
     }
 }
 
@@ -285,11 +285,7 @@ mod tests {
         let mut cfg = Config::blank();
         cfg.cwd = PathBuf::from("/tmp/proj");
         let cfg_path = dir.join("config.toml");
-        std::fs::write(
-            &cfg_path,
-            "[websearch]\ntavily_key = \"tvly-x\"\n",
-        )
-        .unwrap();
+        std::fs::write(&cfg_path, "[websearch]\ntavily_key = \"tvly-x\"\n").unwrap();
         cfg.load_user_config(&cfg_path);
         let mut state = StateStore::new();
         state.set_override(dir.join("state.toml"));

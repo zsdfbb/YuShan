@@ -217,12 +217,29 @@ impl AgentFactory {
 
         // 子 agent 的工具表 = 基础 11 元（按角色允许集过滤；`None` 时逐字节同 `build_tools`）—— 永远无追加段。
         let sandbox_config = crate::config::Config::configured_sandbox();
+        let readonly_builtin = role
+            .map(|def| crate::roles::is_readonly_builtin(&def.name))
+            .unwrap_or(false);
+        // 只读内置角色钉 `ro`；但用户显式关沙箱（`--no-sandbox` 或 `config.toml` 的 `off`）不被覆写
+        // —— 交给装配后的 fail-closed 报「无沙箱」。
+        let sandbox_override: Option<&str> = match (
+            readonly_builtin,
+            self.sandbox_override.as_deref(),
+            sandbox_config.as_deref(),
+        ) {
+            (true, override_value, config_value)
+                if !is_off(override_value) && !is_off(config_value) =>
+            {
+                Some("ro")
+            }
+            (_, override_value, _) => override_value,
+        };
         let (base_tools, hint, exec) = toolset::build_tools_filtered_with_budget(
             workspace,
             self.web.clone(),
             role.and_then(|def| def.tools.as_deref()),
             sandbox_config.as_deref(),
-            self.sandbox_override.as_deref(),
+            sandbox_override,
             self.result_budget,
         );
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
@@ -232,7 +249,7 @@ impl AgentFactory {
             self.build_subagent_setup(workspace, &child_specs, child_prompt, exec.clone());
 
         // 父表 = 子表 + 追加段末位（追加段恒在，过滤只作用于基础 11 元）。
-        let tools = self.append_parent_tools(workspace, base_tools, &exec);
+        let tools = self.append_parent_tools(workspace, base_tools, &exec, readonly_builtin);
         let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
         // `run_start` 的工具元数据：名字 + spec 的 JSON 字节数（不记内容）。
         let tool_specs = tool_spec_bytes(&specs);
@@ -325,12 +342,13 @@ impl AgentFactory {
         Some(roster)
     }
 
-    /// 在子表后追加父表专属工具（顺序是契约：只会往后长）。
+    /// 在子表后追加父表专属工具（顺序是契约：只会往后长）；只读内置角色减 `remember` 与三个 `subagent_*`。
     fn append_parent_tools(
         &self,
         workspace: &Path,
         mut tools: Vec<Box<dyn Tool>>,
         exec: &ys_tools_basic::Exec,
+        readonly_builtin: bool,
     ) -> Vec<Box<dyn Tool>> {
         if let Some(context) = &self.backgrounds {
             // 父表的 `bash` 换成挂后台能力的版本（超时不杀进程组，过继给注册表）：**位置不能动**（仍在原位，否则前缀契约失败）。
@@ -352,13 +370,17 @@ impl AgentFactory {
             ));
         }
         // **追加顺序是契约**：`subagent_async` 必须排在 `bash_bg` **之后**，追加段只能往后长 —— 子表仍是父表 JSON 的字节前缀。
-        tools.push(Box::new(crate::subagent::SubagentAsyncTool::new()));
-        tools.push(Box::new(SubagentListTool::new()));
-        tools.push(Box::new(SubagentSendTool::new()));
+        // 只读内置角色不挂派发面（子 agent 的 `write`/`edit` 不经沙箱）。
+        if !readonly_builtin {
+            tools.push(Box::new(crate::subagent::SubagentAsyncTool::new()));
+            tools.push(Box::new(SubagentListTool::new()));
+            tools.push(Box::new(SubagentSendTool::new()));
+        }
         // **`todo` 在追加段末位**：进基础表会同时打破前缀契约与「子 agent 不写同一份清单」。
         tools.push(ys_tools_todo::todo_tool(self.todo.clone()));
         // **`remember` 在 `todo` 之后**：同样不能进基础表，否则子表不再是父表 JSON 的字节前缀。
-        if let Some(memory) = &self.memory {
+        // 只读内置角色不挂它：它写的 `MEMORY.md` 就在 `<workspace>/.yushan/memory/`。
+        if !readonly_builtin && let Some(memory) = &self.memory {
             tools.push(ys_tools_memory::remember_tool(
                 memory.clone(),
                 self.session.clone(),
@@ -366,6 +388,11 @@ impl AgentFactory {
         }
         tools
     }
+}
+
+/// 档位文案是不是「显式关沙箱」的两种写法之一。
+fn is_off(value: Option<&str>) -> bool {
+    matches!(value, Some(v) if v.trim().eq_ignore_ascii_case("off"))
 }
 
 #[cfg(test)]
@@ -674,6 +701,63 @@ mod tests {
         }
     }
 
+    /// `plan` 的只读承诺：`bash` 写**工作区内**文件被沙箱拒绝（工作区需在 `/tmp` 外：`WorkspaceRo` 恒放 `/tmp:rw`）。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn plan_bash_cannot_write_inside_workspace() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let _guard = crate::test_env::env_lock();
+        let base = unique_dir("plan_ro");
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let ws = std::path::PathBuf::from(home).join(format!(
+            "yushan_plan_ro_ws_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let def = crate::roles::builtin("plan").expect("内置 plan 应存在");
+        let f = factory(&base);
+        let built = f.build_role(&ws, Some(&def)).unwrap();
+        if !built.exec.has_sandbox() {
+            // 本机无沙箱（无 feature 或 seabox 不可用）⇒ 这条用例不适用（fail-closed 另行覆盖）。
+            let _ = std::fs::remove_dir_all(&base);
+            let _ = std::fs::remove_dir_all(&ws);
+            return;
+        }
+        let (base_tools, _hint, _exec) = crate::toolset::build_tools_filtered_with_exec(
+            &ws,
+            WebConfig::offline(FetchedDir::Temp(base.join("fetched"))),
+            def.tools.as_deref(),
+            Some("ro"),
+        );
+        let mut tools = f.append_parent_tools(&ws, base_tools, &built.exec, true);
+        let bash = tools
+            .iter_mut()
+            .find(|t| t.spec().name == "bash")
+            .expect("plan 父表应有 bash");
+        let target = ws.join("plan_probe.txt");
+        let ctx = ys_tool::ToolContext::new(None, ws.clone(), ws.clone());
+        let result = ys_tool::Tool::call(
+            bash.as_ref(),
+            serde_json::json!({ "command": format!("echo x > '{}'", target.display()) }),
+            ctx,
+        )
+        .await
+        .expect("沙箱拒绝走结果，不是 ToolError");
+        assert!(
+            result.content.contains("sandbox denied:"),
+            "plan 下 bash 写工作区必须被拒：{}",
+            result.content
+        );
+        assert!(!target.exists(), "目标文件不得被写出");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     /// 父表追加段的 `bash` 必须真拿到执行器：`ro` 档写 workspace 外必须报 `sandbox denied:`。
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
@@ -709,7 +793,7 @@ mod tests {
                 Some("ro"),
             );
             let f = factory(&base);
-            let tools = f.append_parent_tools(&ws, base_tools, &exec);
+            let tools = f.append_parent_tools(&ws, base_tools, &exec, false);
             (base, ws, outside, tools)
         };
         let (base, ws, outside, mut tools) = prepared;
@@ -804,6 +888,66 @@ mod tests {
                 def.name
             );
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 内置 `plan`：父表 = 基础 9 元 + `todo`（interactive 下 + `bash_bg`），
+    /// 无 `write`/`edit`/`remember`/`subagent_*`；`Exec` 为 `ro` 且 `has_sandbox()` 真（有 feature 时）。
+    #[test]
+    fn builtin_plan_parent_table_is_readonly_and_has_no_dispatch() {
+        let _guard = crate::test_env::env_lock();
+        let base = unique_dir("plan_table");
+        let def = crate::roles::builtin("plan").expect("内置 plan 应存在");
+        let f = factory(&base);
+        let built = f.build_role(&base, Some(&def)).unwrap();
+
+        let names: Vec<&str> = built.parent_specs.iter().map(|s| s.name.as_str()).collect();
+        for gone in [
+            "write",
+            "edit",
+            "remember",
+            "subagent_async",
+            "subagent_list",
+            "subagent_send",
+        ] {
+            assert!(
+                !names.contains(&gone),
+                "plan 父表不得含 `{gone}`：{names:?}"
+            );
+        }
+        assert!(names.contains(&"todo"), "plan 仍需 todo：{names:?}");
+        assert!(
+            names.contains(&"bash_bg"),
+            "interactive 下 plan 仍需 bash_bg：{names:?}"
+        );
+        assert!(names.contains(&"read") && names.contains(&"bash"));
+
+        let parent_json = serde_json::to_string(&built.parent_specs).unwrap();
+        let child_json = serde_json::to_string(&built.child_specs).unwrap();
+        assert!(
+            parent_json.starts_with(&child_json[..child_json.len() - 1]),
+            "plan 父表仍须以自己的子表为前缀"
+        );
+
+        // 有 sandbox feature 的构建：必须拿到 ro 沙箱（无则（如谜题机/无 feature）至少不得不覆写 off）。
+        #[cfg(feature = "sandbox")]
+        assert!(
+            built.exec.has_sandbox(),
+            "plan 必须拿到沙箱（否则由 fail-closed 拦）"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 用户显式关沙箱（`--no-sandbox` 或 `config.toml` 的 `off`）不被 `plan` 的 `ro` 覆写。
+    #[test]
+    fn plan_does_not_override_explicit_sandbox_off() {
+        let _guard = crate::test_env::env_lock();
+        let base = unique_dir("plan_off");
+        let def = crate::roles::builtin("plan").expect("内置 plan 应存在");
+        let f = factory(&base).with_sandbox_override(Some("off".to_string()));
+        let built = f.build_role(&base, Some(&def)).unwrap();
+        assert!(!built.exec.has_sandbox(), "off 不得被 ro 覆写 ⇒ 应无沙箱");
         let _ = std::fs::remove_dir_all(&base);
     }
 

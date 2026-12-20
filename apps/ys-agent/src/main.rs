@@ -3230,7 +3230,7 @@ fn resolve_start_role(
     let flag_agent: Option<Option<String>> = match flag_agent.map(str::trim) {
         None => None,
         Some("") | Some("general") => Some(None),
-        Some(name) => match crate::roles::find(roles, name) {
+        Some(name) => match crate::roles::find_main(roles, name) {
             Ok(def) => Some(Some(def.name.clone())),
             Err(e) => {
                 eprintln!("{e}");
@@ -3245,7 +3245,7 @@ fn resolve_start_role(
             let recorded = resume_meta.and_then(|m| m.agent.clone());
             let resolved = match recorded.as_deref() {
                 None => None,
-                Some(name) => match crate::roles::find(roles, name) {
+                Some(name) => match crate::roles::find_main(roles, name) {
                     Ok(def) => Some(def.name.clone()),
                     Err(_) => {
                         eprintln!("记录的角色 `{name}` 已不存在，以 general 恢复");
@@ -3261,7 +3261,7 @@ fn resolve_start_role(
     let start_role_def = config
         .current_agent
         .as_deref()
-        .and_then(|name| crate::roles::find(roles, name).ok().cloned());
+        .and_then(|name| crate::roles::find_main(roles, name).ok());
     config.role_model = start_role_def.as_ref().and_then(|d| d.model.clone());
     config.role_effort = start_role_def
         .as_ref()
@@ -3637,6 +3637,24 @@ struct StartupAssembly {
     backgrounds: Option<BackgroundContext>,
 }
 
+/// 启动期只读角色检查：拿不到沙箱就 fail-closed（不进回合）。
+fn ensure_readonly_role_has_sandbox(
+    role: Option<&crate::roles::RoleDef>,
+    exec: &ys_tools_basic::Exec,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(def) = role else {
+        return Ok(());
+    };
+    if crate::roles::is_readonly_builtin(&def.name) && !exec.has_sandbox() {
+        return Err(format!(
+            "沙箱不可用 —— 不能以 {} 启动（只读角色依赖沙箱保证不写工作区）",
+            def.name
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// 装配工厂与 agent（工具表 / `working_dir` / system prompt 三者同源于 `workspace`），并汇总启动期提示。
 #[allow(clippy::too_many_arguments)]
 fn assemble_startup(
@@ -3714,6 +3732,9 @@ fn assemble_startup(
         tool_specs,
         ..
     } = factory.build_role(&workspace, start_role_def)?;
+
+    // 只读内置角色拿不到沙箱 ⇒ 启动即失败（不进回合）。
+    ensure_readonly_role_has_sandbox(start_role_def, &exec)?;
 
     // 启动期提示合并成一条（多行、绝不互相覆盖）：TUI → `Outbound::Output`，`-p` / `--json` → stderr。
     let memory_hint = memory.as_ref().and_then(|store| store.take_degraded_hint());
@@ -7478,10 +7499,7 @@ mod tests {
             false,
         )
         .expect_err("一次性模式缺模型必须早失败");
-        assert!(
-            err.contains("--model"),
-            "一次性模式的提示要可操作：{err}"
-        );
+        assert!(err.contains("--model"), "一次性模式的提示要可操作：{err}");
         assert!(cfg.model.is_empty(), "失败路径同样不得写模型名");
     }
 

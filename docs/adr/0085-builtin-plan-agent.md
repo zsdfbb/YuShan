@@ -70,6 +70,8 @@ proposed（2026-12-20；决策已由用户确认，待实现后转 accepted；�
 - 负面：`plan` 不能派发子 agent（并行调研能力没了）也不能用 `remember`（它写工作区内文件）——
   这是只读承诺的代价；`todo`（会话目录）与 `bash_bg`（同一份 `ro` `Exec`）保留；`webfetch` 仍可
   落盘到 `[paths].fetched`（工作区外，不在承诺内）。
+- 负面（实测边界）：工作区本身在 `/tmp` 下时 `WorkspaceRo` 的 `/tmp:rw` 会放开写 —— 承诺限
+  「非 `/tmp` 下的工作区」；改沙箱规则不属本轮。
 - 负面：状态行恒多一段 `agent general`，窄终端更早剥掉 `model` 段；两个既有测试锚需反向重写，
   TUI 契约文档 N9 同改。
 - 需实测：`WorkspaceRo` 在本机 Linux 的可用性（`bash -c 'echo x > f'` 被拒）；不可用时 fail-closed

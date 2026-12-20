@@ -1612,8 +1612,8 @@ fn apply_resumed_workspace(
     let mut lines: Vec<String> = Vec::new();
     let role = match recorded_agent {
         None | Some("general") => None,
-        Some(name) => match crate::roles::find(&factory.roles(), name) {
-            Ok(def) => Some(def.clone()),
+        Some(name) => match crate::roles::find_main(&factory.roles(), name) {
+            Ok(def) => Some(def),
             Err(_) => {
                 lines.push(format!("记录的角色 `{name}` 已不存在，以 general 恢复"));
                 None
@@ -1623,6 +1623,20 @@ fn apply_resumed_workspace(
 
     match factory.build_role(&target_path, role.as_ref()) {
         Ok(built) => {
+            // 只读内置角色但没沙箱 ⇒ 回 general（与「已删角色」同形）。
+            let role = match role {
+                Some(def)
+                    if crate::roles::is_readonly_builtin(&def.name)
+                        && !built.exec.has_sandbox() =>
+                {
+                    lines.push(format!(
+                        "沙箱不可用 —— 不能以 {} 恢复（只读角色靠沙箱保证）；以 general 恢复",
+                        def.name
+                    ));
+                    None
+                }
+                other => other,
+            };
             *agent = built.agent;
             *subagent = Some(built.subagent);
             // 沙箱写根绑 workspace ⇒ 换工作区后必须换成新装配期那份（否则 `! command` 沿用旧写根）。
@@ -1669,8 +1683,8 @@ fn apply_agent_switch(
     // ET0 归一：`Some("general")` / `Some("")` / `None` 都是回 general（`roles::find` 对它们是 `Err`）。
     let target = match name.map(str::trim) {
         None | Some("") | Some("general") => None,
-        Some(other) => match crate::roles::find(&factory.roles(), other) {
-            Ok(def) => Some(def.clone()),
+        Some(other) => match crate::roles::find_main(&factory.roles(), other) {
+            Ok(def) => Some(def),
             Err(msg) => return vec![msg],
         },
     };
@@ -1687,6 +1701,16 @@ fn apply_agent_switch(
         .unwrap_or_else(|| default_workspace.to_path_buf());
     match factory.build_role(&workspace, target.as_ref()) {
         Ok(built) => {
+            if let Some(def) = target.as_ref()
+                && crate::roles::is_readonly_builtin(&def.name)
+                && !built.exec.has_sandbox()
+            {
+                let shown = config.current_agent.as_deref().unwrap_or("general");
+                return vec![format!(
+                    "沙箱不可用 —— 不能切到 {}（只读角色依赖沙箱保证不写工作区）；当前仍是 {shown}",
+                    def.name
+                )];
+            }
             *agent = built.agent;
             *subagent = Some(built.subagent);
             *exec = built.exec;
@@ -8967,8 +8991,8 @@ mod tests {
         assert_eq!(view.agent.current, None, "未知名不得改当前角色");
         assert_eq!(
             view.agent.order,
-            vec!["general", "reviewer"],
-            "可用角色清单（general + 自定义按名升序）"
+            vec!["general", "plan", "reviewer"],
+            "UI 角色清单：general + 内置 plan + 自定义按名升序"
         );
 
         // ET0：`Some("general")` 归一为回 general（不该报「未知角色 general」）。
@@ -8992,6 +9016,38 @@ mod tests {
         );
         let view = take_view(&mut msgs);
         assert_eq!(view.agent.current, None);
+    }
+
+    /// 切到内置 `plan`：要么切成功（`current = plan`），要么 fail-closed 并说「沙箱不可用」；两种都不得报「未知角色」。
+    #[tokio::test]
+    async fn set_agent_builtin_plan_switches() {
+        let model = MockModel::new("mock");
+        let mut h = spawn_app_loop_with_roles(Box::new(model), Vec::new()).await;
+
+        h.requests
+            .send(Request::SetAgent {
+                name: Some("plan".into()),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let out = msgs
+            .iter()
+            .find_map(|m| match m {
+                Outbound::Output(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let view = take_view(&mut msgs);
+        assert!(
+            !out.contains("未知角色"),
+            "plan 是内置角色，不得报未知：{out}"
+        );
+        assert!(
+            view.agent.current.as_deref() == Some("plan") || out.contains("沙箱不可用"),
+            "要么切成功，要么 fail-closed 说沙箱：out={out} current={:?}",
+            view.agent.current
+        );
     }
 
     /// **M9 / M6**：`SetAgent` 成功 ⇒ 角色投影切换到新角色，历史一字不动（不得 `append_message`）。

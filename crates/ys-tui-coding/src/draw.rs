@@ -948,10 +948,9 @@ fn status_text(app: &App, width: usize) -> String {
             truncate_to_width(&goal.text, GOAL_TEXT_MAX_WIDTH),
         ));
     }
-    // 角色段：在 `[goal]` 后、model 前；general（`current: None`）时**完全不出现**。
-    if let Some(agent) = &app.view.agent.current {
-        segs.push(format!("agent {agent}"));
-    }
+    // 角色段：在 `[goal]` 后、model 前；**恒出现**（`current: None` 填 `general`）。
+    let agent = app.view.agent.current.as_deref().unwrap_or("general");
+    segs.push(format!("agent {agent}"));
     segs.push(app.view.model_label());
     // 「下方有新内容」提示：脱离底部时才有 —— 排在 model 之后，窄终端下先被剥的是常驻读数。
     if app.new_content_below {
@@ -2774,7 +2773,7 @@ mod tests {
         assert!(full.ends_with("12:00"), "钟点在未端：{full}");
 
         // 宽度恰好不含钟点 ⇒ 只剩到会话时长。
-        let without_clock = "⏸ Ready · deepseek-chat · ↑1.2k ↓345 · 2 轮 · 0s";
+        let without_clock = "⏸ Ready · agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮 · 0s";
         assert_eq!(
             status_text(&app, display_width(without_clock)),
             without_clock,
@@ -2783,15 +2782,21 @@ mod tests {
 
         let mid = status_text(
             &app,
-            display_width("⏸ Ready · deepseek-chat · ↑1.2k ↓345 · 2 轮"),
+            display_width("⏸ Ready · agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮"),
         );
         assert_eq!(
-            mid, "⏸ Ready · deepseek-chat · ↑1.2k ↓345 · 2 轮",
+            mid, "⏸ Ready · agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮",
             "中屏再去会话时长"
         );
 
-        let narrow = status_text(&app, display_width("⏸ Ready · deepseek-chat · ↑1.2k ↓345"));
-        assert_eq!(narrow, "⏸ Ready · deepseek-chat · ↑1.2k ↓345");
+        let narrow = status_text(
+            &app,
+            display_width("⏸ Ready · agent general · deepseek-chat · ↑1.2k ↓345"),
+        );
+        assert_eq!(
+            narrow,
+            "⏸ Ready · agent general · deepseek-chat · ↑1.2k ↓345"
+        );
 
         let tiny = status_text(&app, 1);
         assert_eq!(tiny, IDLE_MARKER, "极窄只剩状态段");
@@ -2806,7 +2811,10 @@ mod tests {
         assert_eq!(segs.last().copied(), Some("12:00"), "末段是钟点：{full}");
         assert_eq!(segs[segs.len() - 2], "0s", "钟点紧跟会话时长：{full}");
 
-        let narrow = status_text(&app, display_width("⏸ Ready · deepseek-chat · 0s"));
+        let narrow = status_text(
+            &app,
+            display_width("⏸ Ready · agent general · deepseek-chat · 0s"),
+        );
         assert!(
             !narrow.contains("12:00") && narrow.ends_with("0s"),
             "窄屏先剥钟点，时长留下：{narrow}"
@@ -2917,13 +2925,16 @@ mod tests {
 
     // ── `agent` 段 ────────────────────────────────────────────────────────
 
-    /// `general`（`current: None`）时状态行**完全不出现**角色段（也按字首断言，防只改文案不改判据）。
+    /// `general`（`current: None`）时状态行**仍显示** `agent general`（本次变更）。
     #[test]
-    fn agent_segment_absent_for_general() {
+    fn agent_segment_shows_general_by_default() {
         let app = app_with(CodingView::for_test());
         assert_eq!(app.view.agent.current, None, "for_test 默认 general");
         let text = status_text(&app, 200);
-        assert!(!text.contains("agent "), "general 不得有 agent 段：{text}");
+        assert!(
+            text.contains("agent general"),
+            "general 也必须有 agent 段：{text}"
+        );
         assert!(!text.contains(" ·  · "), "不得留下空段：{text}");
     }
 
@@ -2975,7 +2986,10 @@ mod tests {
         );
 
         // 剥除顺序：秒数先于轮号被剥掉 ⇒ 宽度只够前三段时，「跑到第几轮」这条信息保得住。
-        let prefix = format!("⏳ {} · deepseek-chat · 第 3 轮", app.working_text());
+        let prefix = format!(
+            "⏳ {} · agent general · deepseek-chat · 第 3 轮",
+            app.working_text()
+        );
         assert_eq!(
             status_text(&app, display_width(&prefix)),
             prefix,

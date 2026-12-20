@@ -339,6 +339,18 @@ impl Exec {
         self.0.sandbox.as_deref()
     }
 
+    /// 是否真有沙箱（feature 关闭恒 `false`）—— fail-closed 判据不读 `Sandbox` 类型。
+    pub fn has_sandbox(&self) -> bool {
+        #[cfg(feature = "sandbox")]
+        {
+            self.0.sandbox.is_some()
+        }
+        #[cfg(not(feature = "sandbox"))]
+        {
+            false
+        }
+    }
+
     /// 同步 spawn：与 [`spawn`](Self::spawn) 同语义，但在当前线程直接 fork（`background.rs::start` 是同步 API）。
     pub fn spawn_sync(&self, spec: SpawnSpec<'_>) -> Result<Child, ToolError> {
         #[cfg(feature = "sandbox")]

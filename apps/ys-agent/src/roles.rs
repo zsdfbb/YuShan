@@ -11,6 +11,78 @@ use crate::skills::{self, Key, Scope};
 /// `general` / `explore` 由代码保证语义（子表过滤、explore 提示逐字契约、16 轮/300 s 预算），定义目录不得覆盖。
 const RESERVED_NAMES: &[&str] = &["general", "explore"];
 
+/// 内置主 agent 的一条定义（代码写定，不来自磁盘）。
+struct BuiltinRole {
+    name: &'static str,
+    description: &'static str,
+    /// 允许集（基础 11 元里挑）。
+    tools: &'static [&'static str],
+    /// 装配期钉住的沙箱档位（`"ro"` = 只读）。
+    sandbox: &'static str,
+    prompt: &'static str,
+}
+
+/// 内置主 agent 的唯一来源：不进磁盘扫描结果，磁盘同名目录不得覆盖它。
+const BUILTIN_ROLES: &[BuiltinRole] = &[BuiltinRole {
+    name: "plan",
+    description: "Read-only planner: investigate and produce a plan without changing files",
+    tools: &[
+        "read",
+        "bash",
+        "grep",
+        "find",
+        "ls",
+        "ocr",
+        "view_image",
+        "websearch",
+        "webfetch",
+    ],
+    sandbox: "ro",
+    prompt: PLAN_PROMPT,
+}];
+
+/// `plan` 的角色正文：只写代码读不出来的约束（工作区只读的边界、怎么交付计划）。
+const PLAN_PROMPT: &str = "You are the `plan` agent: you investigate and produce a plan, you do not execute it.\n\n\
+Constraints of this role:\n\
+- You cannot modify files in the workspace: `write` and `edit` are not available, and every\n\
+  shell command runs inside a read-only sandbox over the workspace (`/tmp` is writable).\n\
+- A denied write means the sandbox is working, not that a tool is broken.\n\
+- You cannot dispatch subagents (`subagent_async` is not available), and `remember` is not\n\
+  available either — its target file lives inside the workspace.\n\n\
+How to work:\n\
+1. Read the relevant code, `git diff`, `git log` to understand the current state.\n\
+2. State the plan as text: ordered steps, each naming the file or symbol it touches.\n\
+3. End by telling the user to run `/agent general` (or press Tab) when they are ready\n\
+   for the plan to be executed.\n";
+
+/// 内置主 agent 的名字表（磁盘同名目录一律拒收）。
+fn builtin_names() -> Vec<&'static str> {
+    BUILTIN_ROLES.iter().map(|role| role.name).collect()
+}
+
+/// 按名取内置角色定义；`path` 是非磁盘 locator `builtin:<name>`（只用于 `<role source="…">` 与诊断）。
+pub fn builtin(name: &str) -> Option<RoleDef> {
+    let role = BUILTIN_ROLES.iter().find(|role| role.name == name)?;
+    Some(RoleDef {
+        name: role.name.to_string(),
+        label: role.name.to_string(),
+        description: role.description.to_string(),
+        tools: Some(role.tools.iter().map(|t| (*t).to_string()).collect()),
+        model: None,
+        effort: None,
+        prompt: role.prompt.to_string(),
+        path: PathBuf::from(format!("builtin:{}", role.name)),
+        scope: Scope::Project,
+    })
+}
+
+/// 是否是需要只读沙箱的内置角色（`sandbox = "ro"`）。
+pub fn is_readonly_builtin(name: &str) -> bool {
+    BUILTIN_ROLES
+        .iter()
+        .any(|role| role.name == name && role.sandbox == "ro")
+}
+
 /// 一个角色定义的全部已知信息（扫描期的有界读恰好能给出这些）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleDef {
@@ -82,6 +154,26 @@ pub fn find<'a>(defs: &'a [RoleDef], name: &str) -> Result<&'a RoleDef, String> 
         .ok_or_else(|| format!("未知角色 `{name}`；可用：{}", available(defs).join(", ")))
 }
 
+/// 主面（`/agent` 切换 / `--agent` / `--resume` 恢复）的取名字口：内置表优先，再看磁盘。
+pub fn find_main(defs: &[RoleDef], name: &str) -> Result<RoleDef, String> {
+    let name = name.trim();
+    if let Some(role) = builtin(name) {
+        return Ok(role);
+    }
+    find(defs, name).cloned()
+}
+
+/// UI 角色清单（`/agent` 浮层 / Tab 轮转 / 状态行候选）：`["general", <内置 + 磁盘按名升序>]`。
+pub fn agent_order(defs: &[RoleDef]) -> Vec<String> {
+    let mut names: Vec<String> = defs.iter().map(|role| role.name.clone()).collect();
+    names.extend(builtin_names().into_iter().map(str::to_string));
+    names.sort();
+    names.dedup();
+    let mut out = vec!["general".to_string()];
+    out.extend(names);
+    out
+}
+
 /// 可选角色清单：`["general", <自定义名按名升序>]`。
 pub fn available(defs: &[RoleDef]) -> Vec<String> {
     let mut names: Vec<String> = defs.iter().map(|role| role.name.clone()).collect();
@@ -139,9 +231,15 @@ fn scan_root(root: &Path, scope: Scope, diags: &mut Vec<String>) -> Vec<RoleDef>
 
 /// 读并校验一份 `AGENT.md`：任何一条规则不过 ⇒ `None` + 一行诊断（`description` 缺失除外，与 skill 同规）。
 fn load_role(name: &str, path: &Path, scope: Scope, diags: &mut Vec<String>) -> Option<RoleDef> {
-    if RESERVED_NAMES.contains(&name) {
+    if RESERVED_NAMES.contains(&name) || builtin_names().contains(&name) {
         diags.push(format!(
-            "agent {name}: `general` / `explore` 是保留名，不能被覆盖 —— 已跳过 {}",
+            "agent {name}: 内置/保留名（{}）不可被磁盘目录覆盖 —— 已跳过 {}",
+            RESERVED_NAMES
+                .iter()
+                .chain(builtin_names().iter())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" / "),
             path.display()
         ));
         return None;
@@ -627,6 +725,70 @@ mod tests {
         assert!(roles.is_empty(), "只有 `AGENT.md` 目录才是角色：{roles:?}");
         assert!(diags.is_empty(), "这些形态不产诊断：{diags:?}");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 内置 `plan`：`builtin("plan")` 命中且 `path = builtin:plan`、tools 无 `write`/`edit`；
+    /// `find_main` 命中内置、`find`（派发面）对 `plan` 仍是 Err 且错误文案不列 `plan`。
+    #[test]
+    fn builtin_plan_is_main_only_and_never_dispatchable() {
+        let defs: Vec<RoleDef> = vec![synthetic("reviewer", Scope::User)];
+        let def = builtin("plan").expect("内置 plan 应存在");
+        assert_eq!(def.path, PathBuf::from("builtin:plan"));
+        let tools = def.tools.clone().expect("内置角色必须给允许集");
+        assert!(
+            !tools.iter().any(|t| t == "write" || t == "edit"),
+            "plan 不得含写工具：{tools:?}"
+        );
+        assert!(
+            tools.iter().any(|t| t == "read"),
+            "plan 必须能 read：{tools:?}"
+        );
+        assert!(is_readonly_builtin("plan"));
+        assert!(!is_readonly_builtin("reviewer"));
+
+        assert_eq!(
+            find_main(&defs, "plan").unwrap().path,
+            PathBuf::from("builtin:plan")
+        );
+        assert_eq!(find_main(&defs, "reviewer").unwrap().name, "reviewer");
+
+        let err = find(&defs, "plan").unwrap_err();
+        assert!(err.contains("未知角色"), "{err}");
+        let listed = err.split("可用：").nth(1).unwrap_or("");
+        assert!(
+            !listed.contains("plan"),
+            "可用清单不得列 plan（否则诱导派发）：{err}"
+        );
+
+        // UI 清单含 plan 一次；可用（错误文案）清单不含。
+        let order = agent_order(&defs);
+        assert_eq!(
+            order.iter().filter(|n| *n == "plan").count(),
+            1,
+            "{order:?}"
+        );
+        assert_eq!(order, vec!["general", "plan", "reviewer"]);
+        assert_eq!(available(&defs), vec!["general", "reviewer"]);
+    }
+
+    /// 磁盘同名 `plan` 目录被拒 + 诊断，不覆盖内置定义。
+    #[test]
+    fn disk_plan_directory_is_rejected_with_diagnostic() {
+        let root = temp_dir("builtin_shadow");
+        write_role(&root, "plan", GOOD);
+        let (roles, diags) = scan(std::slice::from_ref(&root));
+        assert!(roles.is_empty(), "内置名不得被磁盘目录覆盖：{roles:?}");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.contains("plan") && d.contains("内置")),
+            "须产点名诊断：{diags:?}"
+        );
+        assert_eq!(
+            find_main(&roles, "plan").unwrap().path,
+            PathBuf::from("builtin:plan")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -936,12 +936,11 @@ pub fn status_text(view: &CodingView) -> String {
         .effort
         .map(|level| level.to_string())
         .unwrap_or_else(|| EFFORT_DEFAULT_TOKEN.to_string());
-    // 角色行**仅在有角色时出现**：general（`current: None`）不出现。
-    let agent_line = view
-        .agent
-        .current
-        .clone()
-        .map(|name| format!("agent      {name}"));
+    // 角色行**恒出现**（`current: None` 填 `general`）。
+    let agent_line = format!(
+        "agent      {}",
+        view.agent.current.as_deref().unwrap_or("general")
+    );
 
     [
         format!("provider   {}", view.provider.clone().unwrap_or_else(dash)),
@@ -980,7 +979,7 @@ pub fn status_text(view: &CodingView) -> String {
         format!("skills     {skills}"),
         format!("cwd        {}", view.cwd.display()),
     ])
-    .chain(agent_line)
+    .chain([agent_line])
     .collect::<Vec<_>>()
     .join("\n")
 }
@@ -2677,15 +2676,15 @@ mod tests {
         assert!(help_text().contains("/agent [name]"), "{}", help_text());
     }
 
-    /// `/status`：有角色时多一行 `agent <name>`；general（`current: None`）时**完全不出现**该行。
+    /// `/status`：角色行**恒出现**（general 也列）。
     #[test]
-    fn status_text_shows_agent_only_when_not_general() {
+    fn status_text_shows_agent_even_for_general() {
         let general = CodingView::for_test();
         assert_eq!(general.agent.current, None, "for_test 默认 general");
         let text = status_text(&general);
         assert!(
-            !text.lines().any(|l| l.starts_with("agent")),
-            "general 不得出现角色行：{text}"
+            text.lines().any(|l| l == "agent      general"),
+            "general 也必须列：{text}"
         );
 
         let view = CodingView {

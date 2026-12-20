@@ -84,7 +84,7 @@ Tools available to this role: read, bash, grep, find, ls, ocr, view_image, webse
 ```
 
 执行器：`plan` 的 `Exec` 用 `SandboxPolicy::WorkspaceRo`（`--no-sandbox` / `sandbox="off"` 下不构造，见 §3 失败分支）：
-- `bash` / `bash_bg` 在 Linux 上是 Landlock `/:ro` + `/tmp:rw` + `<workspace>:ro`；写工作区一律 `sandbox denied:`。
+- `bash` / `bash_bg` 在 Linux 上是 Landlock `/:ro` + `/tmp:rw` + `<workspace>:ro`；写工作区一律 `sandbox denied:`（**例外**：工作区本身落在 `/tmp` 下时，`/tmp:rw` 会放开写 —— 实测见 §6）。
 - 派发能力被摘除 ⇒ 不存在可写子 agent 通道；`webfetch` 仍可落盘到 `[paths].fetched`（工作区外）。
 
 ### 1.3 产物三：接口的请求与回显
@@ -259,6 +259,7 @@ Config.current_agent (None = general)
 | `plan` 仍能 `webfetch` 落盘到 `[paths].fetched` | 用户误读「只读 = 一切不写」 | 模型用 `webfetch` | 工作区外（`[paths]` 可被用户配到工作区内 ⇒ 文档写清该例外）；`plan` 正文与文档明写范围 = 工作区文件 |
 | `plan` 正文说「Tools available to this role … Calls outside this set are rejected」而实际还有 `bash_bg` / `todo` | 文案与工具面小不一致 | 模型用 `todo` | 与既有磁盘角色同形态（既存问题，非本轮引入）；`todo` 写会话目录（工作区外） |
 | 窄终端状态行恒多 `agent general` 一段 | 更早剥掉 `model` 段 | 宽度 < 全部段之和 | 段序在 `[goal]` 后、`model` 前，剥尾仍先掉 model；更新宽度单测 |
+| 工作区本身落在 `/tmp` 下 | `ro` 档挡不住写工作区 | 用户把项目放在 `/tmp` 下 | **实测已知边界**：`WorkspaceRo` 的 Landlock 规则恒放 `/tmp:rw`（`launch.rs:593`），`/tmp` 下的工作区写会成功；`plan` 正文与文档明写该例外（改规则属既有沙箱行为，不在本轮改） |
 | 用户已有磁盘 `plan` 角色目录 | 升级后该角色被内置遮蔽（一行诊断） | 磁盘同名 | 诊断文案点名；`agent_order` 只列一次 |
 
 动手前必须先验证：**`plan` 的 `Exec` `ro` 档真能挡住 `bash` 写工作区**（Linux Landlock 可用性在本机未实测过 `ro` 档；若不可用则由 fail-closed 拦在切换前，不会静默变可写）。建议先跑一条最小验证：`build_role(plan)` 后 `bash -c 'echo x > f'` 必须失败。

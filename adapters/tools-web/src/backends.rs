@@ -4,10 +4,7 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Client, RequestBuilder, Url};
 use serde_json::{Value, json};
 
-use crate::{
-    Backend, ENV_BOCHA_KEY, ENV_DEEPSEEK_KEY, ENV_DEEPSEEK_KEY_ALIAS, ENV_FIRECRAWL_KEY,
-    ENV_SEARXNG_URL, ENV_TAVILY_KEY, ENV_TAVILY_KEY_ALIAS, Kind,
-};
+use crate::{Backend, Kind, WebSearchConfig};
 
 // ---------- 常量：端点与上限 ----------
 
@@ -20,12 +17,6 @@ const BOCHA_ROOT: &str = "https://api.bochaai.com";
 /// Firecrawl 服务根（`plan` 追加 `/v2/search`）。
 const FIRECRAWL_ROOT: &str = "https://api.firecrawl.dev";
 
-/// Tavily 密钥的接受名，顺序即优先级（项目命名空间在前，生态通用名兜底）。
-const TAVILY_KEY_ENVS: &[&str] = &[ENV_TAVILY_KEY, ENV_TAVILY_KEY_ALIAS];
-
-/// DeepSeek 密钥的接受名，规则同 [`TAVILY_KEY_ENVS`]（`DEEPSEEK_API_KEY` 兜底）。
-const DEEPSEEK_KEY_ENVS: &[&str] = &[ENV_DEEPSEEK_KEY, ENV_DEEPSEEK_KEY_ALIAS];
-
 /// `limit` 的契约上限；`plan` 再做一次 clamp，因为越界会被对端判成 400。
 pub const MAX_LIMIT: usize = 20;
 /// `limit` 的下限。`0` 会让部分后端直接报错，而「要 0 条结果」也不是有意义的请求。
@@ -36,12 +27,10 @@ pub const MIN_LIMIT: usize = 1;
 /// 后端链的一行 —— 一家的全部静态差异；只放真实存在差异的旋钮。
 struct Row {
     kind: Kind,
-    /// 服务根地址常量，`plan` 追加各自路径（见 [`request_url`]）；SearXNG 为空串，它必须由 [`Row::endpoint_env`] 提供。
+    /// 服务根地址常量，`plan` 追加各自路径（见 [`request_url`]）；SearXNG 为空串，它的端点整份来自配置。
     endpoint: &'static str,
-    /// 端点由哪个 env 提供 —— 只有 SearXNG 有；该 env 缺席 ⇒ 这一行从链上剔除。
-    endpoint_env: Option<&'static str>,
-    /// 密钥的 env 名，按优先级排列（前一个未设或为空时读下一个）；空切片 = 这家永不读密钥。
-    key_envs: &'static [&'static str],
+    /// 这家在 `config.json` 的 `websearch` 段里读哪个键取密钥（`None` = 不读密钥，仅 SearXNG）。
+    key_field: Option<&'static str>,
     /// 没有密钥时是否仍留在链上：`true` 只给「本来就不需要密钥」的后端（仅 searxng），绝不用于「猜它可能免 key」。
     keyless: bool,
 }
@@ -51,64 +40,66 @@ const TABLE: &[Row] = &[
     Row {
         kind: Kind::Deepseek,
         endpoint: DEEPSEEK_ROOT,
-        endpoint_env: None,
-        key_envs: DEEPSEEK_KEY_ENVS,
+        key_field: Some("deepseek_key"),
         keyless: false,
     },
     Row {
         kind: Kind::Tavily,
         endpoint: TAVILY_ROOT,
-        endpoint_env: None,
-        key_envs: TAVILY_KEY_ENVS,
+        key_field: Some("tavily_key"),
         keyless: false,
     },
     Row {
         kind: Kind::Bocha,
         endpoint: BOCHA_ROOT,
-        endpoint_env: None,
-        key_envs: &[ENV_BOCHA_KEY],
+        key_field: Some("bocha_key"),
         keyless: false,
     },
     Row {
         kind: Kind::Firecrawl,
         endpoint: FIRECRAWL_ROOT,
-        endpoint_env: None,
-        key_envs: &[ENV_FIRECRAWL_KEY],
+        key_field: Some("firecrawl_key"),
         // 官方 API 要求 `Authorization: Bearer`（无 key 回 401 "The API key was not provided"），没配就构造期剔除。
         keyless: false,
     },
     Row {
         kind: Kind::Searxng,
         endpoint: "",
-        endpoint_env: Some(ENV_SEARXNG_URL),
-        key_envs: &[],
-        // searxng 不需要密钥；它的「凭证」是实例地址，缺席时上面那条 endpoint 分支就剔了它。
+        key_field: None,
+        // searxng 不需要密钥；它的「凭证」是实例地址，缺席时下面那条端点分支就剔了它。
         keyless: true,
     },
 ];
 
-/// 把 env 取值规整成「配了 / 没配」：空串与纯空白算没配，值去首尾空白。
-fn non_empty(raw: Option<String>) -> Option<String> {
+/// 把配置取值规整成「配了 / 没配」：空串与纯空白算没配，值去首尾空白。
+fn non_empty(raw: Option<&str>) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// 由 [`TABLE`] + env 解析出一条冻结的链：未配的行在这一步剔除，故零配置时链为空、`degraded_hint` 可达；收取值函数而非直读 env，因为进程 env 与并行测试是数据竞争。
-pub fn resolve_backends(env: impl Fn(&str) -> Option<String>) -> Vec<Backend> {
+/// 由 [`TABLE`] + `config.json` 的 `websearch` 段解析出一条冻结的链：未配的行在这一步剔除，故零配置时链为空、`degraded_hint` 可达。
+pub fn resolve_backends(cfg: &WebSearchConfig) -> Vec<Backend> {
     let mut chain: Vec<Backend> = Vec::with_capacity(TABLE.len());
 
     for row in TABLE {
-        // ① 端点：有的行端点必须来自 env，缺席即整行剔除。
-        let endpoint = match row.endpoint_env {
-            Some(key) => match non_empty(env(key)) {
+        // ① 端点：SearXNG 的端点必须来自配置，缺席即整行剔除。
+        let endpoint = if row.kind == Kind::Searxng {
+            match non_empty(cfg.searxng_url.as_deref()) {
                 Some(value) => value,
                 None => continue,
-            },
-            None => row.endpoint.to_string(),
+            }
+        } else {
+            row.endpoint.to_string()
         };
 
-        // ② 密钥：空切片 = 这家不读密钥；否则取**第一个非空**的名字。
-        let key = row.key_envs.iter().find_map(|k| non_empty(env(k)));
-        if !row.key_envs.is_empty() && key.is_none() && !row.keyless {
+        // ② 密钥：没 key 字段 = 这家不读密钥；配了字段但值为空 ⇒ 这一行剔除。
+        let key = match row.key_field {
+            Some(field) => match non_empty(cfg.key_for(field)) {
+                Some(value) => Some(value),
+                None => continue,
+            },
+            None => None,
+        };
+        if key.is_none() && !row.keyless {
             continue;
         }
 
@@ -172,23 +163,23 @@ fn request_url(b: &Backend) -> String {
 /// 需要密钥那几家的统一检查：`None` 只可能来自手工构造的 `Backend`，故给可执行文案而不 panic。
 fn require_key(b: &Backend) -> Result<&str, String> {
     b.key.as_deref().ok_or_else(|| {
-        let names = key_envs_of(b.kind);
-        let names = if names.is_empty() {
-            "<无>".to_string()
-        } else {
-            names.join(" / ")
-        };
-        format!("{} 需要 API key（{names} 未配置或为空）", kind_slug(b.kind))
+        let field = key_field_of(b.kind);
+        match field {
+            Some(field) => format!(
+                "{} 需要 API key（config.json 的 websearch.{field} 未配置或为空）",
+                kind_slug(b.kind)
+            ),
+            None => format!("{} 需要 API key（未配置）", kind_slug(b.kind)),
+        }
     })
 }
 
-/// 这家读哪些 env 取密钥（有序接受名）；空切片 = 不读（只有 SearXNG）。
-fn key_envs_of(kind: Kind) -> &'static [&'static str] {
+/// 这家在 `websearch` 段里读哪个键取密钥（`None` = 不读，只有 SearXNG）。
+fn key_field_of(kind: Kind) -> Option<&'static str> {
     TABLE
         .iter()
         .find(|row| row.kind == kind)
-        .map(|row| row.key_envs)
-        .unwrap_or(&[])
+        .and_then(|row| row.key_field)
 }
 
 /// `limit` 的 clamp（见 [`MIN_LIMIT`] / [`MAX_LIMIT`]）。
@@ -216,7 +207,7 @@ pub fn plan(
     match b.kind {
         Kind::Searxng => {
             let mut url = Url::parse(&url).map_err(|e| {
-                format!("searxng 实例地址非法：`{url}`（{e}）—— 检查 {ENV_SEARXNG_URL}")
+                format!("searxng 实例地址非法：`{url}`（{e}）—— 检查 config.json 的 websearch.searxng_url")
             })?;
             url.query_pairs_mut()
                 .append_pair("q", query)
@@ -252,7 +243,7 @@ pub fn plan(
                 "query": query,
                 "limit": limit,
             })),
-            // 官方 API 要求 `Authorization`，不带只换回 401；这里能给出「改哪个 env」的可执行文案，不猜它可能免 key。
+            // 官方 API 要求 `Authorization`，不带只换回 401；这里能给出「改哪个配置键」的可执行文案，不猜它可能免 key。
             require_key(b)?,
         ),
     }
@@ -528,9 +519,9 @@ mod tests {
         assert_eq!(url.matches("q=").count(), 1, "`q` 只能出现一次：{url}");
     }
 
-    /// 手工构造的无 key `Backend` 拿到的是点名 env 的可执行文案。
+    /// 手工构造的无 key `Backend` 拿到的是点名 `config.json` 键的可执行文案。
     #[test]
-    fn test_plan_firecrawl_without_key_names_the_env() {
+    fn test_plan_firecrawl_without_key_names_the_config_field() {
         let client = Client::new();
         let backend = Backend {
             kind: Kind::Firecrawl,
@@ -539,6 +530,6 @@ mod tests {
         };
 
         let err = plan(&client, &backend, "rust", 3).expect_err("无 key 必须构造期报错");
-        assert!(err.contains(ENV_FIRECRAWL_KEY), "{err}");
+        assert!(err.contains("websearch.firecrawl_key"), "{err}");
     }
 }

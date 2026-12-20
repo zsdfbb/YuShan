@@ -69,7 +69,7 @@ DeepSeek 的三份 fixture：`deepseek_ok.json`（正常 `results`）、`deepsee
 | `FETCHED_MAX_AGE` | 7 天 | **`apps/ys-agent/src/main.rs`**（非 tools-web，见「偏离 2」） |
 | `RESPONSE_CAP` | 2 MiB | `search.rs`（搜索响应体上限；截断的 JSON 必然解析失败 → 单列理由） |
 
-**链是确定的**：`WebConfig::from_env()` 启动期读 env 一次、**冻结** `backends`；顺序只由 `backends.rs::TABLE` 决定，
+**链是确定的**：`config.json` 的 `websearch` 段在启动期读出并**冻结** `backends`；顺序只由 `backends.rs::TABLE` 决定，
 代码里**无任何动态选择**（不按延迟、不按成功率、不随机、不并行竞速）。顺序：
 
 ```
@@ -79,12 +79,18 @@ Deepseek → Tavily → Bocha → Firecrawl → Searxng
 **DeepSeek / Tavily / Bocha / Firecrawl 需 key**（Firecrawl 已从初稿的「keyless」**订正为需 key**，见 ADR-0016 修订记录）：
 官方 API 要求 `Authorization: Bearer`，无 key 回 401「The API key was not provided」。未配 key 的行在**构造期**剔除
 ⇒ **零配置用户的链为空** ⇒ `degraded_hint` 那句「未配置任何搜索后端」**可达**（初稿的 keyless 会让它不可达，
-Firecrawl 一家撑起一条用户从没选过的链）。DeepSeek 与 Tavily 额外接受生态通用名作**回退**：
-`YUSHAN_SEARCH_DEEPSEEK_KEY` 优先于 `DEEPSEEK_API_KEY`，`YUSHAN_SEARCH_TAVILY_KEY` 优先于 `TAVILY_API_KEY`
-—— 故「零配置」指这些键**全部**未设（shell 里为别的工具配过的通用 key 会让对应后端进链，这正是别名想要的效果）。
-两者都**不读** `YUSHAN_API_KEY`：那是模型网关的凭证，发给搜索厂商会越权。SearXNG 的「凭证」是实例地址
-（`YUSHAN_SEARCH_SEARXNG_URL`），
-它排末位的理由是**元搜索**：自己再转发给上游引擎，多一跳、质量取决于实例配置与上游限流，**我们无法评估**。
+Firecrawl 一家撑起一条用户从没选过的链）。
+
+**配置源只有一处**：`~/.yushan/config.json` 的 `websearch` 段（**不读任何环境变量**）：
+
+```json
+{ "websearch": { "searxng_url": "http://127.0.0.1:8888", "deepseek_key": "sk-…",
+                 "tavily_key": "tvly-…", "bocha_key": "sk-…", "firecrawl_key": "fc-…" } }
+```
+
+- 五个键全可选；空串 / 纯空白算未配，非字符串只丢该键并记一行日志（**不会**让整份 config.json 作废）。
+- 五家**不读**通用的 `DEEPSEEK_API_KEY` / `TAVILY_API_KEY` 环境变量，也不读 `YUSHAN_API_KEY`：那是模型网关的凭证，发给搜索厂商会越权。
+- SearXNG 的「凭证」是实例地址（`websearch.searxng_url`），它排末位的理由是**元搜索**：自己再转发给上游引擎，多一跳、质量取决于实例配置与上游限流，**我们无法评估**。
 
 **降级只认错误/限额，空结果停链**（设计 §1.2 的核心区分）：一次尝试 `Ok(hits)` —— **有结果与空结果都停**，
 「空结果 = 真没结果」，在剩下几家上各跑一遍是白等；`Err`（网络 / 超时 / 非 2xx / 解析失败 / 超限）→ 记理由、继续下一家；
@@ -234,7 +240,7 @@ Firecrawl 一家撑起一条用户从没选过的链）。DeepSeek 与 Tavily �
 `Deepseek → Tavily → Bocha → Firecrawl → Searxng`。该行与其他托管后端同组：未配置 key 时在
 `resolve_backends` **构造期**剔除，因此既有用户的链序不变，零配置用户的链仍为空。
 
-**凭证**：`YUSHAN_SEARCH_DEEPSEEK_KEY` 优先，未设时回退生态通用名 `DEEPSEEK_API_KEY`；两者都是空串 /
+**凭证**：`config.json` 的 `websearch.deepseek_key`（与其余四家同一配置源，**不读环境变量**）；两者的空串 /
 纯空白视作未配置。**不读 `YUSHAN_API_KEY`**：那是模型网关的凭证，发给 DeepSeek 搜索端点等于把它交给第三方。
 
 **请求**：`POST https://api.deepseek.com/v1/tools/search`，`Authorization: Bearer <key>`，body 为
@@ -252,7 +258,7 @@ Firecrawl 一家撑起一条用户从没选过的链）。DeepSeek 与 Tavily �
 `Abort` 立即停整条链且不计为失败。预算切片、`[via x]` 与 `[fell back after: ...]` 的渲染规则与其他后端一致。
 
 **明确不做**：不接入 DeepSeek Fetch API，`webfetch` 仍是本地抓取 → 转换 → 落盘；不为 DeepSeek 增加
-端点覆盖 env（端点冻结在 `TABLE`，与其他托管后端一致）。
+端点覆盖项（端点冻结在 `TABLE`，与其他托管后端一致）。
 
 ## 测试资产
 

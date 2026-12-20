@@ -1,10 +1,9 @@
-//! 发布契约测试套：钉的是对外承诺（env 变量名、工具名、`description` 关键语义、本 crate 不 print），破坏任一条即破坏兼容。
+//! 发布契约测试套：钉的是对外承诺（config.json 键名、工具名、`description` 关键语义、本 crate 不 print），破坏任一条即破坏兼容。
 
 use ys_tool::Tool;
 use ys_tools_web::{
-    ENV_BOCHA_KEY, ENV_DEEPSEEK_KEY, ENV_DEEPSEEK_KEY_ALIAS, ENV_FETCHED_DIR, ENV_FIRECRAWL_KEY,
-    ENV_SEARXNG_URL, ENV_TAVILY_KEY, ENV_TAVILY_KEY_ALIAS, FetchedDir, Kind, WebConfig,
-    WebFetchTool, WebSearchTool, resolve_backends,
+    ENV_FETCHED_DIR, FetchedDir, Kind, WebConfig, WebFetchTool, WebSearchConfig, WebSearchTool,
+    resolve_backends,
 };
 
 /// 确定性配置：无 HTTP 栈、无后端、不落盘，且不读本机 env（否则断言会随机器漂移）。
@@ -12,119 +11,95 @@ fn offline_cfg() -> WebConfig {
     WebConfig::offline(FetchedDir::None)
 }
 
-/// 契约：env 变量名发布即契约 —— 改名会让用户既有配置静默失效，只有这条快照能当场发红。
+/// 契约：`YUSHAN_FETCHED_DIR` 这个 env 名仍是发布契约（搜索后端已不读 env，但落盘覆盖还读它）。
 #[test]
-fn env_var_names_are_a_frozen_release_contract() {
-    assert_eq!(
-        ENV_SEARXNG_URL, "YUSHAN_SEARCH_SEARXNG_URL",
-        "SearXNG 实例地址的 env 名是发布契约，改名 = 破坏兼容"
-    );
-    assert_eq!(
-        ENV_TAVILY_KEY, "YUSHAN_SEARCH_TAVILY_KEY",
-        "Tavily key 的 env 名是发布契约，改名 = 破坏兼容"
-    );
-    assert_eq!(
-        ENV_TAVILY_KEY_ALIAS, "TAVILY_API_KEY",
-        "Tavily 通用别名同样是发布契约：改名 = 已按通用名配好的用户静默失效"
-    );
-    assert_eq!(
-        ENV_BOCHA_KEY, "YUSHAN_SEARCH_BOCHA_KEY",
-        "Bocha key 的 env 名是发布契约，改名 = 破坏兼容"
-    );
-    assert_eq!(
-        ENV_FIRECRAWL_KEY, "YUSHAN_SEARCH_FIRECRAWL_KEY",
-        "Firecrawl key 的 env 名是发布契约，改名 = 破坏兼容"
-    );
-    assert_eq!(
-        ENV_DEEPSEEK_KEY, "YUSHAN_SEARCH_DEEPSEEK_KEY",
-        "DeepSeek key 的 env 名是发布契约，改名 = 破坏兼容"
-    );
-    assert_eq!(
-        ENV_DEEPSEEK_KEY_ALIAS, "DEEPSEEK_API_KEY",
-        "DeepSeek 通用别名同样是发布契约：改名 = 已按通用名配好的用户静默失效"
-    );
+fn fetched_dir_env_name_is_a_frozen_release_contract() {
     assert_eq!(
         ENV_FETCHED_DIR, "YUSHAN_FETCHED_DIR",
         "落盘目录覆盖的 env 名是发布契约，改名 = 破坏兼容（且测试隔离会静默失效）"
     );
 }
 
-/// 契约：Tavily 的通用名是回退不是替代 —— 只配 `TAVILY_API_KEY` 也能进链，两个都配时项目命名空间优先，都不配仍被剔除。
+/// 契约：`config.json` 的 `websearch` 段键名发布即契约 —— 改名会让用户既有配置静默失效，只有这条快照能当场发红。
 #[test]
-fn tavily_generic_env_is_a_fallback_and_project_name_wins() {
-    let chain = |env: &[(&str, &str)]| {
-        let map: std::collections::HashMap<&str, &str> = env.iter().copied().collect();
-        resolve_backends(|k| map.get(k).map(|v| v.to_string()))
+fn websearch_config_keys_are_a_frozen_release_contract() {
+    let cfg = WebSearchConfig {
+        searxng_url: Some("u".into()),
+        deepseek_key: Some("d".into()),
+        tavily_key: Some("t".into()),
+        bocha_key: Some("b".into()),
+        firecrawl_key: Some("f".into()),
     };
 
-    let only_generic = chain(&[(ENV_TAVILY_KEY_ALIAS, "tvly-generic")]);
-    assert_eq!(only_generic.len(), 1, "{only_generic:?}");
-    assert_eq!(only_generic[0].kind, Kind::Tavily);
-    assert_eq!(only_generic[0].key.as_deref(), Some("tvly-generic"));
-
-    let both = chain(&[
-        (ENV_TAVILY_KEY, "tvly-project"),
-        (ENV_TAVILY_KEY_ALIAS, "tvly-generic"),
-    ]);
-    assert_eq!(both.len(), 1, "{both:?}");
     assert_eq!(
-        both[0].key.as_deref(),
-        Some("tvly-project"),
-        "项目命名空间必须压过通用名"
+        cfg.key_for("searxng_url"),
+        Some("u"),
+        "SearXNG 实例地址的键名是发布契约"
     );
-
-    assert!(
-        chain(&[]).is_empty(),
-        "两个名字都没配 ⇒ Tavily 按无 key 剔除（别名不得变成「无 key 也进链」）"
+    assert_eq!(
+        cfg.key_for("deepseek_key"),
+        Some("d"),
+        "DeepSeek key 的键名是发布契约"
     );
+    assert_eq!(
+        cfg.key_for("tavily_key"),
+        Some("t"),
+        "Tavily key 的键名是发布契约"
+    );
+    assert_eq!(
+        cfg.key_for("bocha_key"),
+        Some("b"),
+        "Bocha key 的键名是发布契约"
+    );
+    assert_eq!(
+        cfg.key_for("firecrawl_key"),
+        Some("f"),
+        "Firecrawl key 的键名是发布契约"
+    );
+    assert_eq!(cfg.key_for("unknown"), None, "未知键名不得取值");
 }
 
-/// 契约：DeepSeek 的通用名是回退不是替代 —— 规则与 Tavily 同款。
+/// 契约：空串 / 纯空白算未配 —— 否则空字符串会「撑起」一个无 key 的后端进链。
 #[test]
-fn deepseek_generic_env_is_a_fallback_and_project_name_wins() {
-    let chain = |env: &[(&str, &str)]| {
-        let map: std::collections::HashMap<&str, &str> = env.iter().copied().collect();
-        resolve_backends(|k| map.get(k).map(|v| v.to_string()))
+fn blank_config_values_count_as_unset() {
+    let cfg = WebSearchConfig {
+        searxng_url: Some("   ".into()),
+        deepseek_key: Some("".into()),
+        tavily_key: Some(" tvly-ok ".into()),
+        bocha_key: None,
+        firecrawl_key: Some("\t".into()),
     };
 
-    let only_generic = chain(&[(ENV_DEEPSEEK_KEY_ALIAS, "dk-generic")]);
-    assert_eq!(only_generic.len(), 1, "{only_generic:?}");
-    assert_eq!(only_generic[0].kind, Kind::Deepseek);
-    assert_eq!(only_generic[0].key.as_deref(), Some("dk-generic"));
+    assert_eq!(cfg.key_for("searxng_url"), None);
+    assert_eq!(cfg.key_for("deepseek_key"), None);
+    assert_eq!(cfg.key_for("tavily_key"), Some("tvly-ok"), "值要 trim");
+    assert_eq!(cfg.key_for("firecrawl_key"), None);
 
-    let both = chain(&[
-        (ENV_DEEPSEEK_KEY, "dk-project"),
-        (ENV_DEEPSEEK_KEY_ALIAS, "dk-generic"),
-    ]);
-    assert_eq!(both.len(), 1, "{both:?}");
-    assert_eq!(
-        both[0].key.as_deref(),
-        Some("dk-project"),
-        "项目命名空间必须压过通用名"
-    );
+    let kinds: Vec<Kind> = resolve_backends(&cfg).into_iter().map(|b| b.kind).collect();
+    assert_eq!(kinds, [Kind::Tavily], "只有非空的那一家进链：{kinds:?}");
+}
 
+/// 契约：零配置（`websearch` 段全空）⇒ 链为空，不猜任何后端。
+#[test]
+fn empty_config_yields_empty_chain() {
     assert!(
-        chain(&[]).is_empty(),
-        "两个名字都没配 ⇒ DeepSeek 按无 key 剔除（别名不得变成「无 key 也进链」）"
+        resolve_backends(&WebSearchConfig::default()).is_empty(),
+        "零配置 ⇒ 链为空（别名不得变成「无 key 也进链」）"
     );
 }
 
 /// 契约：链序逐字 DeepSeek → Tavily → Bocha → Firecrawl → SearXNG，完全由 `TABLE` 决定。
 #[test]
 fn chain_order_puts_deepseek_first() {
-    let env = [
-        (ENV_SEARXNG_URL, "https://searx.example/"),
-        (ENV_DEEPSEEK_KEY, "dk-test"),
-        (ENV_TAVILY_KEY, "tvly-test"),
-        (ENV_BOCHA_KEY, "sk-test"),
-        (ENV_FIRECRAWL_KEY, "fc-test"),
-    ];
-    let map: std::collections::HashMap<&str, &str> = env.iter().copied().collect();
+    let cfg = WebSearchConfig {
+        searxng_url: Some("https://searx.example/".into()),
+        deepseek_key: Some("dk-test".into()),
+        tavily_key: Some("tvly-test".into()),
+        bocha_key: Some("sk-test".into()),
+        firecrawl_key: Some("fc-test".into()),
+    };
 
-    let kinds: Vec<Kind> = resolve_backends(|k| map.get(k).map(|v| v.to_string()))
-        .into_iter()
-        .map(|b| b.kind)
-        .collect();
+    let kinds: Vec<Kind> = resolve_backends(&cfg).into_iter().map(|b| b.kind).collect();
 
     assert_eq!(
         kinds,

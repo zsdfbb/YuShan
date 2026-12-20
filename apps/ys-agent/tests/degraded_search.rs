@@ -41,27 +41,19 @@ fn run_guarded(path_dir: &Path, home: &Path) -> Output {
     }
 }
 
-/// 所有用例共用的隔离：`HOME` 指向空目录，并逐键清掉模型侧 `YUSHAN_*`（否则走不到「无模型配置」早退）与 web 侧（决定 web 降级提示出不出现，不清则随开发机 shell 漂移）。
+/// 所有用例共用的隔离：`HOME` 指向空目录（无 `config.json` ⇒ `websearch` 段为空），并逐键清掉模型侧 `YUSHAN_*`（否则走不到「无模型配置」早退）。
 fn isolate(cmd: &mut Command, home: &Path) {
     cmd.env("HOME", home)
         .env_remove("USERPROFILE")
         .env_remove("YUSHAN_LOG_DIR")
         .env("YUSHAN_DEBUG", "0")
-        // ① 模型侧：不清则不走「无模型配置」早退。
+        // 模型侧：不清则不走「无模型配置」早退。
         .env_remove("YUSHAN_API_BASE")
         .env_remove("YUSHAN_API_KEY")
         .env_remove("YUSHAN_MODEL")
         .env_remove("YUSHAN_SESSIONS_DIR")
         .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        // ② web 侧：不清则「未配置任何搜索后端」那句随开发机 env 有无而漂移。
-        .env_remove("YUSHAN_SEARCH_SEARXNG_URL")
-        .env_remove("YUSHAN_SEARCH_TAVILY_KEY")
-        // Tavily 的生态通用名：产品会作为回退读取，不清则开发机 shell 里配过它就漂移。
-        .env_remove("TAVILY_API_KEY")
-        .env_remove("YUSHAN_SEARCH_DEEPSEEK_KEY")
-        .env_remove("DEEPSEEK_API_KEY")
-        .env_remove("YUSHAN_SEARCH_BOCHA_KEY")
-        .env_remove("YUSHAN_SEARCH_FIRECRAWL_KEY")
+        // 落盘目录仍读 env（搜索后端已不读）。
         .env_remove("YUSHAN_FETCHED_DIR");
 }
 
@@ -106,15 +98,15 @@ fn cli_degraded_path_hints_to_stderr_not_stdout() {
         "stderr 应说明后果（POSIX 回退不读 .gitignore）；stderr:\n{stderr}"
     );
 
-    // web 侧那句：后端 env 已清且 client 正常 ⇒ 这是 web 侧唯一会出现的 issue。
+    // web 侧那句：HOME 里无 `config.json` ⇒ `websearch` 段为空 ⇒ 这是 web 侧唯一会出现的 issue。
     assert!(
         stderr.contains("未配置任何搜索后端"),
         "stderr 应含 web 侧的「未配置任何搜索后端」（两条 hint 必须合并且都到 stderr）；\
          stderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("YUSHAN_SEARCH_SEARXNG_URL"),
-        "web 侧提示要能回答「下一步配什么」（点名 env）；stderr:\n{stderr}"
+        stderr.contains("config.json"),
+        "web 侧提示要能回答「下一步配什么」（指向 config.json）；stderr:\n{stderr}"
     );
 
     // 前端（无模型配置）应已正常走到早退：证明提示确实来自**启动期**而非别处。
@@ -160,6 +152,79 @@ fn cli_no_search_hint_when_backends_present_but_web_hint_stays() {
     assert!(
         stderr.contains("No model configured"),
         "对照用例同样应走到早退；stderr:\n{stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&bin_dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// **搜索后端只认 `config.json` 的 `websearch` 段**：同一份隔离下只往 `$HOME/.yushan/config.json` 写入一段，
+/// 降级提示就该消失；环境变量（即使全设上）不得代替它。
+#[cfg(unix)]
+#[test]
+fn cli_config_json_websearch_section_suppresses_hint_and_env_does_not() {
+    let bin_dir = unique_dir("cfg_backends");
+    let home = unique_dir("home_cfg");
+    write_fake_backend(&bin_dir, "rg");
+    write_fake_backend(&bin_dir, "fd");
+
+    let dir = home.join(".yushan");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"websearch":{"deepseek_key":"dk-test"}}"#,
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
+    cmd.args(["--json", "x"]);
+    isolate(&mut cmd, &home);
+    cmd.env("PATH", &bin_dir);
+    // 环境变量全部设上：它们已经**不参与**后端链，配了也不得把提示惹出来。
+    cmd.env("YUSHAN_SEARCH_SEARXNG_URL", "http://127.0.0.1:1");
+    let out = cmd.output().expect("spawn ys-agent");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert!(
+        !stderr.contains("未配置任何搜索后端"),
+        "config.json 已配 deepseek_key ⇒ 链非空 ⇒ 不得再报未配置：stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("No model configured"),
+        "仍应走到无模型配置早退；stderr:\n{stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&bin_dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 反例：**只**设了旧的 `YUSHAN_SEARCH_*` 环境变量、`config.json` 无 `websearch` 段 ⇒
+/// 链仍为空、提示照旧（环境变量不再是配置源）。
+#[cfg(unix)]
+#[test]
+fn cli_search_env_vars_no_longer_count() {
+    let bin_dir = unique_dir("env_only");
+    let home = unique_dir("home_env");
+    write_fake_backend(&bin_dir, "rg");
+    write_fake_backend(&bin_dir, "fd");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ys-agent"));
+    cmd.args(["--json", "x"]);
+    isolate(&mut cmd, &home);
+    cmd.env("PATH", &bin_dir);
+    cmd.env("YUSHAN_SEARCH_SEARXNG_URL", "http://127.0.0.1:1");
+    cmd.env("YUSHAN_SEARCH_TAVILY_KEY", "tvly-test");
+    cmd.env("TAVILY_API_KEY", "tvly-generic");
+    cmd.env("YUSHAN_SEARCH_DEEPSEEK_KEY", "dk-test");
+    cmd.env("DEEPSEEK_API_KEY", "dk-generic");
+    cmd.env("YUSHAN_SEARCH_BOCHA_KEY", "sk-test");
+    cmd.env("YUSHAN_SEARCH_FIRECRAWL_KEY", "fc-test");
+    let out = cmd.output().expect("spawn ys-agent");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert!(
+        stderr.contains("未配置任何搜索后端"),
+        "只设旧 env、config.json 无段 ⇒ 链仍为空（env 不是配置源）；stderr:\n{stderr}"
     );
 
     let _ = std::fs::remove_dir_all(&bin_dir);

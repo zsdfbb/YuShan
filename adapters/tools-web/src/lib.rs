@@ -17,9 +17,12 @@
 //! → 降级路径可以**确定性测试**（构造一个 `offline()` 或空后端的配置即可断言提示文案），
 //! 不必改进程级 env、也不必赌初始化顺序。同理：
 //!
-//! - [`WebConfig::from_env`] —— 生产路径，读 env 一次并**冻结**（`backends` 启动期定死）
+//! - [`WebConfig::from_config`] —— 生产路径：接收 `config.json` 的 `websearch` 段 + 落盘目录，启动期冻结一层
 //! - [`WebConfig::with_client`] —— 测试注入（先例 `OpenAICompatibleModel::with_client`）
 //! - [`WebConfig::offline`] —— HTTP 栈不可用；工具**仍注册**，降级发生在**调用期**
+//!
+//! **搜索后端不再读环境变量**：只认 `~/.yushan/config.json` 的 `websearch` 段
+//! （段内键全部可选：`searxng_url` / `deepseek_key` / `tavily_key` / `bocha_key` / `firecrawl_key`）。
 //!
 //! # 两条硬约束
 //!
@@ -74,20 +77,6 @@ pub use crate::search::{
 pub use crate::store::{SweepStats, fetched_file_name, sweep, write_fetched};
 pub use reqwest::Url;
 
-/// SearXNG 实例地址（须开 `json` 格式）；SSRF 校验只作用于模型给的 URL，绝不作用于这里。
-pub const ENV_SEARXNG_URL: &str = "YUSHAN_SEARCH_SEARXNG_URL";
-/// Tavily API key。
-pub const ENV_TAVILY_KEY: &str = "YUSHAN_SEARCH_TAVILY_KEY";
-/// Tavily 的生态通用 key 名，作为 [`ENV_TAVILY_KEY`] 的回退（两者都设时后者优先）。
-pub const ENV_TAVILY_KEY_ALIAS: &str = "TAVILY_API_KEY";
-/// Bocha（博查）API key。
-pub const ENV_BOCHA_KEY: &str = "YUSHAN_SEARCH_BOCHA_KEY";
-/// Firecrawl API key —— 必需（官方文档要求 `Authorization: Bearer`，无 key 回 401）。
-pub const ENV_FIRECRAWL_KEY: &str = "YUSHAN_SEARCH_FIRECRAWL_KEY";
-/// DeepSeek Search API key。
-pub const ENV_DEEPSEEK_KEY: &str = "YUSHAN_SEARCH_DEEPSEEK_KEY";
-/// DeepSeek 的生态通用 key 名，作为 [`ENV_DEEPSEEK_KEY`] 的回退（两者都设时后者优先）。
-pub const ENV_DEEPSEEK_KEY_ALIAS: &str = "DEEPSEEK_API_KEY";
 /// 抓取结果落盘目录的**显式覆盖**（测试靠它隔离）。
 pub const ENV_FETCHED_DIR: &str = "YUSHAN_FETCHED_DIR";
 
@@ -101,7 +90,37 @@ pub enum Kind {
     Firecrawl,
 }
 
-/// 启动期由常量表解析、冻结的后端：未配 key 的行在构造期即剔除。
+/// `config.json` 的 `websearch` 段（**搜索后端的唯一配置源**）。字段全可选，未给 = 那家不进链。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebSearchConfig {
+    /// SearXNG 实例地址（须开 `json` 格式）。
+    pub searxng_url: Option<String>,
+    /// DeepSeek Search API key。
+    pub deepseek_key: Option<String>,
+    /// Tavily API key。
+    pub tavily_key: Option<String>,
+    /// Bocha（博查）API key。
+    pub bocha_key: Option<String>,
+    /// Firecrawl API key —— 必需（官方文档要求 `Authorization: Bearer`，无 key 回 401）。
+    pub firecrawl_key: Option<String>,
+}
+
+impl WebSearchConfig {
+    /// 按 `websearch` 段内的**键名**取值（`backends.rs::TABLE` 的 `key_field`）；空串与纯空白算没配。
+    pub fn key_for(&self, field: &str) -> Option<&str> {
+        let raw = match field {
+            "searxng_url" => self.searxng_url.as_deref(),
+            "deepseek_key" => self.deepseek_key.as_deref(),
+            "tavily_key" => self.tavily_key.as_deref(),
+            "bocha_key" => self.bocha_key.as_deref(),
+            "firecrawl_key" => self.firecrawl_key.as_deref(),
+            _ => None,
+        };
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+}
+
+/// 启动期由常量表 + [`WebSearchConfig`] 解析、冻结的后端：未配 key 的行在构造期即剔除。
 #[derive(Debug, Clone)]
 pub struct Backend {
     pub kind: Kind,
@@ -151,14 +170,17 @@ pub struct WebConfig {
 }
 
 impl WebConfig {
-    /// 生产路径：读 env 表 + 解析落盘目录一次，之后冻结；启动期只创建目录，绝不删除任何东西。
-    pub fn from_env() -> Self {
-        let (fetched, fetched_note) = resolve_fetched_dir();
+    /// 生产路径：接收启动期的 `websearch` 段配置 + 落盘目录，一次解析、之后冻结；只创建目录，绝不删除任何东西。
+    pub fn from_config(
+        search: WebSearchConfig,
+        fetched: FetchedDir,
+        fetched_note: Option<String>,
+    ) -> Self {
         Self {
             // `Err`（TLS 初始化失败等）→ `offline()` 同款的降级，不在启动期 panic。
             client: build_client().ok(),
-            // 由 `const TABLE` + env key 解析一次，此后**冻结**（未配 key 的行已被剔除）。
-            backends: resolve_backends(|key| std::env::var(key).ok()),
+            // 由 `const TABLE` + `websearch` 段解析一次，此后**冻结**（未配 key 的行已被剔除）。
+            backends: resolve_backends(&search),
             fetched,
             fetched_note,
         }
@@ -216,12 +238,12 @@ impl WebConfig {
             );
         }
         if self.backends.is_empty() {
-            issues.push(format!(
-                "未配置任何搜索后端：websearch 不可用。请设置 {ENV_SEARXNG_URL}，\
-                 或 {ENV_DEEPSEEK_KEY}（或通用名 {ENV_DEEPSEEK_KEY_ALIAS}）/ \
-                 {ENV_TAVILY_KEY}（或通用名 {ENV_TAVILY_KEY_ALIAS}）/ {ENV_BOCHA_KEY} / \
-                 {ENV_FIRECRAWL_KEY} 之一"
-            ));
+            issues.push(
+                "未配置任何搜索后端：websearch 不可用。请在 ~/.yushan/config.json 的 \
+                 websearch 段配置 searxng_url，或 deepseek_key / tavily_key / bocha_key / \
+                 firecrawl_key 之一"
+                    .to_string(),
+            );
         }
         if let Some(note) = &self.fetched_note {
             issues.push(note.clone());
@@ -348,27 +370,6 @@ mod tests {
     /// 本模块会读写的全部 env 键（恢复集合；`USERPROFILE` 是 `HOME` 的后备）。
     const TEST_KEYS: &[&str] = &[ENV_FETCHED_DIR, "HOME", "TMPDIR", "USERPROFILE"];
 
-    /// 搜索后端的全部 env 键：要断言链形状的测试必须先用 `EnvRestore` 清掉并复原。
-    const BACKEND_KEYS: &[&str] = &[
-        ENV_SEARXNG_URL,
-        ENV_DEEPSEEK_KEY,
-        ENV_DEEPSEEK_KEY_ALIAS,
-        ENV_TAVILY_KEY,
-        ENV_TAVILY_KEY_ALIAS,
-        ENV_BOCHA_KEY,
-        ENV_FIRECRAWL_KEY,
-    ];
-
-    /// 清空全部后端 env 键（调用方须持有 `ENV_LOCK` 且已 `capture(BACKEND_KEYS)`）。
-    fn clear_backend_keys() {
-        // SAFETY: 调用方持有 `ENV_LOCK`。
-        unsafe {
-            for key in BACKEND_KEYS {
-                std::env::remove_var(key);
-            }
-        }
-    }
-
     /// 测试目录名含进程内原子序号 + `process::id()`，并行测试不得撞名。
     fn test_dir(name: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -415,30 +416,29 @@ mod tests {
 
     // ---------- S9：WebConfig 的构造器与降级提示 ----------
 
-    /// 五个后端 env 全空 ⇒ 链为空且有一句可执行的提示。
+    /// `websearch` 段全空 ⇒ 链为空且有一句可执行的提示。
     #[test]
-    fn test_from_env_without_backend_env_yields_empty_chain_and_hint() {
+    fn test_from_config_without_backends_yields_empty_chain_and_hint() {
         let _lock = env_lock();
         let _env = EnvRestore::capture(TEST_KEYS);
-        let _backends = EnvRestore::capture(BACKEND_KEYS);
         // 落盘目录指向临时目录：既隔离，也**避免测试创建真实的 `~/.yushan/fetched`**。
         let dir = test_dir("from_env");
-        clear_backend_keys();
         set_env(Some(&dir), None, None);
+        let (fetched, note) = resolve_fetched_dir();
 
-        let web = WebConfig::from_env();
+        let web = WebConfig::from_config(WebSearchConfig::default(), fetched, note);
 
         assert_eq!(
             web.fetched(),
             &FetchedDir::Override(dir.clone()),
-            "`from_env` 必须读取 {ENV_FETCHED_DIR}"
+            "落盘目录来自 `$YUSHAN_FETCHED_DIR`"
         );
         assert!(web.client().is_some(), "正常环境下 HTTP 栈应可初始化");
 
         // 五行都被剔除：四家托管要 key、searxng 要实例地址 —— **一个都没配 ⇒ 什么都不猜**。
         assert!(
             web.backends().is_empty(),
-            "零配置（五个 `YUSHAN_SEARCH_*` 全空）⇒ 链为空：{:?}",
+            "零配置（`websearch` 段全空）⇒ 链为空：{:?}",
             web.backends()
         );
 
@@ -448,11 +448,10 @@ mod tests {
             .expect("零配置 ⇒ 链为空 ⇒ 必须有提示（否则用户一句提示都看不到）");
         assert!(hint.contains("未配置任何搜索后端"), "{hint}");
         assert!(
-            hint.contains(ENV_SEARXNG_URL)
-                && hint.contains(ENV_DEEPSEEK_KEY)
-                && hint.contains(ENV_DEEPSEEK_KEY_ALIAS)
-                && hint.contains(ENV_TAVILY_KEY),
-            "提示要能回答「下一步配什么」（含 DeepSeek 及其通用名）：{hint}"
+            hint.contains("config.json")
+                && hint.contains("searxng_url")
+                && hint.contains("tavily_key"),
+            "提示要能回答「下一步配什么」（指向 config.json 的 websearch 段）：{hint}"
         );
         assert!(
             !hint.contains("HTTP 客户端未初始化"),
@@ -654,22 +653,21 @@ mod tests {
     fn test_degraded_hint_carries_fetched_note() {
         let _lock = env_lock();
         let _env = EnvRestore::capture(TEST_KEYS);
-        let _backends = EnvRestore::capture(BACKEND_KEYS);
         let home = test_dir("hint_note");
         let blocker = home.join("blocker");
         std::fs::write(&blocker, b"not a dir").unwrap();
-        // 清掉后端 env 后链必为空 —— 这里要的是「不依赖本机配了什么 key」的确定性。
-        clear_backend_keys();
 
         set_env(
             Some(&blocker.join("fetched")),
             Some(home.to_str().unwrap()),
             None,
         );
-        let web = WebConfig::from_env();
+        let (fetched, note) = resolve_fetched_dir();
+        // `websearch` 段空 ⇒ 链必为空 —— 这里要的是「不依赖本机配了什么」的确定性。
+        let web = WebConfig::from_config(WebSearchConfig::default(), fetched, note);
 
         assert!(matches!(web.fetched(), FetchedDir::Primary(_)));
-        assert!(web.backends().is_empty(), "五个后端 env 已清空 ⇒ 链为空");
+        assert!(web.backends().is_empty(), "`websearch` 段空 ⇒ 链为空");
 
         let hint = web
             .degraded_hint()

@@ -243,16 +243,18 @@ $ ys-agent worktree remove feat-a          # 删树（分支保留）
 | `YUSHAN_LOG_DIR` | 结构化日志目录覆盖（默认 `~/.yushan/logs`） |
 | `YUSHAN_DEBUG` | 日志开关：**未设置/空串 = 开启**；`1/true/yes/on` 开启，其余非空值关闭。优先于 `--debug` |
 | `YUSHAN_DEBUG_ARGS` | 工具参数摘要档位 `none` / `head` / `full`，默认 `head`；脱敏在所有档位生效 |
-| `YUSHAN_SEARCH_SEARXNG_URL` | 搜索后端：SearXNG 实例地址 |
-| `YUSHAN_SEARCH_DEEPSEEK_KEY` | 搜索后端：DeepSeek（亦认 `DEEPSEEK_API_KEY`，命名空间名优先） |
-| `YUSHAN_SEARCH_TAVILY_KEY` | 搜索后端：Tavily（亦认 `TAVILY_API_KEY`，命名空间名优先） |
-| `YUSHAN_SEARCH_BOCHA_KEY` | 搜索后端：Bocha |
-| `YUSHAN_SEARCH_FIRECRAWL_KEY` | 搜索后端：Firecrawl |
 | `YUSHAN_FETCHED_DIR` | `webfetch` 落盘目录覆盖（须为绝对路径） |
 | `YUSHAN_SUBAGENTS_DIR` | 子 agent 产物目录覆盖（只写不删） |
 | `YUSHAN_WORKTREES_DIR` | 受管工作树父目录覆盖 |
 
-搜索后端**各自配置才进链**，彼此独立、不互斥；一个都没配时 `websearch` 仍留在工具表里，
+搜索后端**全部走 `~/.yushan/config.json` 的 `websearch` 段，不读环境变量**：
+
+```json
+{ "websearch": { "searxng_url": "http://127.0.0.1:8888", "deepseek_key": "sk-…",
+                 "tavily_key": "tvly-…", "bocha_key": "sk-…", "firecrawl_key": "fc-…" } }
+```
+
+各自配置才进链，彼此独立、不互斥；一个都没配时 `websearch` 仍留在工具表里，
 调用期返回明确的「未配置后端」错误（工具面恒定，不会时有时无）。
 
 skill **没有任何环境变量**：扫描根固定为 `<cwd>/.yushan/skills` + `~/.yushan/skills`。

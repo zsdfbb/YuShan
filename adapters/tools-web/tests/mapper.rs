@@ -3,10 +3,7 @@
 use reqwest::Method;
 use reqwest::header::AUTHORIZATION;
 use serde_json::{Map, Value, json};
-use ys_tools_web::{
-    Backend, ENV_BOCHA_KEY, ENV_DEEPSEEK_KEY, ENV_FIRECRAWL_KEY, ENV_SEARXNG_URL, ENV_TAVILY_KEY,
-    Kind, MAX_LIMIT, MIN_LIMIT, SearchHit, kind_slug, parse, plan,
-};
+use ys_tools_web::{Backend, Kind, MAX_LIMIT, MIN_LIMIT, SearchHit, kind_slug, parse, plan};
 
 /// 五家 —— 「每家都要过」的用例直接遍历它（漏掉一家是这类测试最常见的疏忽）。
 const ALL_KINDS: [Kind; 5] = [
@@ -707,9 +704,9 @@ fn test_plan_searxng_from_pasted_browser_url_has_exactly_one_q() {
     assert!(url.contains("format=json"), "{url}");
 }
 
-/// 实例地址解析不了（空串 / 相对地址）⇒ 构造期 `Err` 并点名改哪个 env（`join` 那层不知 `kind`，故意不报错）。
+/// 实例地址解析不了（空串 / 相对地址）⇒ 构造期 `Err` 并点名改哪个配置键（`join` 那层不知 `kind`，故意不报错）。
 #[test]
-fn test_plan_searxng_rejects_illegal_instance_url_naming_the_env() {
+fn test_plan_searxng_rejects_illegal_instance_url_naming_the_config_field() {
     for endpoint in ["", "searx.local"] {
         let err = plan(
             &reqwest::Client::new(),
@@ -719,7 +716,10 @@ fn test_plan_searxng_rejects_illegal_instance_url_naming_the_env() {
         )
         .expect_err("非法实例地址必须构造期报错");
         assert!(err.contains("searxng"), "要点名是哪一家：{err}");
-        assert!(err.contains(ENV_SEARXNG_URL), "要点名改哪个 env：{err}");
+        assert!(
+            err.contains("websearch.searxng_url"),
+            "要点名改哪个配置键：{err}"
+        );
     }
 }
 
@@ -898,17 +898,17 @@ fn test_plan_searxng_ignores_limit_without_error() {
     }
 }
 
-/// 需要 key 的四家：手工构造的无 key 后端须在构造期报错并点名 env（静默请求只会换回 401）。
+/// 需要 key 的四家：手工构造的无 key 后端须在构造期报错并点名配置键（静默请求只会换回 401）。
 #[test]
-fn test_plan_without_key_is_err_naming_the_env() {
-    for (kind, endpoint, env) in [
-        (Kind::Deepseek, "https://api.deepseek.com", ENV_DEEPSEEK_KEY),
-        (Kind::Tavily, "https://api.tavily.com", ENV_TAVILY_KEY),
-        (Kind::Bocha, "https://api.bochaai.com", ENV_BOCHA_KEY),
+fn test_plan_without_key_is_err_naming_the_config_field() {
+    for (kind, endpoint, field) in [
+        (Kind::Deepseek, "https://api.deepseek.com", "deepseek_key"),
+        (Kind::Tavily, "https://api.tavily.com", "tavily_key"),
+        (Kind::Bocha, "https://api.bochaai.com", "bocha_key"),
         (
             Kind::Firecrawl,
             "https://api.firecrawl.dev",
-            ENV_FIRECRAWL_KEY,
+            "firecrawl_key",
         ),
     ] {
         let err = plan(
@@ -925,8 +925,8 @@ fn test_plan_without_key_is_err_naming_the_env() {
             kind_slug(kind)
         );
         assert!(
-            err.contains(env),
-            "[{}] 要点名改哪个 env：{err}",
+            err.contains(field),
+            "[{}] 要点名改哪个配置键：{err}",
             kind_slug(kind)
         );
     }

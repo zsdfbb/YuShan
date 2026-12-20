@@ -8,6 +8,7 @@ use ys_component::{
 };
 use ys_core::EffortLevel;
 use ys_model::Model;
+use ys_tools_web::WebSearchConfig;
 
 use crate::provider::ProviderRegistry;
 
@@ -82,6 +83,24 @@ struct RawUserConfig {
     model_retry: RawModelRetry,
     #[serde(default)]
     model_timeout: RawModelTimeout,
+    /// `websearch` 段：搜索后端的唯一配置源（`searxng_url` / 五家 key）。
+    #[serde(default)]
+    websearch: RawWebSearch,
+}
+
+/// `config.json` 的 `websearch` 段。全可选，未给 = 那家不进链。
+#[derive(Debug, Default, Deserialize)]
+struct RawWebSearch {
+    #[serde(default)]
+    searxng_url: Option<serde_json::Value>,
+    #[serde(default)]
+    deepseek_key: Option<serde_json::Value>,
+    #[serde(default)]
+    tavily_key: Option<serde_json::Value>,
+    #[serde(default)]
+    bocha_key: Option<serde_json::Value>,
+    #[serde(default)]
+    firecrawl_key: Option<serde_json::Value>,
 }
 
 /// `config.json` 的 `compaction` 段。字段全可选，未给的用 `CompactPolicy::default()`。
@@ -183,6 +202,8 @@ struct UserConfig {
     model_retry: ModelRetryConfig,
     /// 超时旋钮（逐字段独立，缺省已由 [`ModelTimeoutConfig::default`] 填好）。
     model_timeout: ModelTimeoutConfig,
+    /// 搜索后端配置（`websearch` 段）。
+    websearch: WebSearchConfig,
 }
 
 /// context window 的**来源**（四级）；值与来源**成对**产出，拆开两次判定会漂移。
@@ -519,6 +540,11 @@ impl Config {
         self.user_config.model_timeout
     }
 
+    /// 搜索后端配置（`config.json` 的 `websearch` 段）；**环境变量不再参与**。
+    pub fn websearch(&self) -> &WebSearchConfig {
+        &self.user_config.websearch
+    }
+
     /// 读 `~/.yushan/config.json`（**用户写、app 只读**）；**绝不阻断启动、绝不 panic**：不存在就全默认且不落日志，整份畸形就整份忽略，单条非法只丢该条。
     pub fn load_user_config(&mut self, path: &std::path::Path) {
         let data = match std::fs::read_to_string(path) {
@@ -750,6 +776,7 @@ fn parse_user_config(data: &str, log_path: Option<&Path>) -> Result<UserConfig, 
     // 重试 / 超时**逐字段独立**覆盖：未给的项保持默认；重试三项允许 0，超时两项不允许 0。
     user.model_retry = parse_model_retry(raw.model_retry, log_path);
     user.model_timeout = parse_model_timeout(raw.model_timeout, log_path);
+    user.websearch = parse_websearch(raw.websearch, log_path);
 
     Ok(user)
 }
@@ -828,6 +855,39 @@ fn sanitize_bool(
             crate::log_line(
                 log_path,
                 &format!("ignoring config.json {key}: expected a boolean, got {value}"),
+            );
+            None
+        }
+    }
+}
+
+/// 解析 `config.json` 的 `websearch` 段：每个键只认字符串（trim 后非空），非法值该键当未配并落日志 —— **绝不因一个键写错而整条链不工作**。
+fn parse_websearch(raw: RawWebSearch, log_path: Option<&Path>) -> WebSearchConfig {
+    let field = |key: &str, value: Option<serde_json::Value>| {
+        sanitize_websearch_string(key, value, log_path)
+    };
+    WebSearchConfig {
+        searxng_url: field("websearch.searxng_url", raw.searxng_url),
+        deepseek_key: field("websearch.deepseek_key", raw.deepseek_key),
+        tavily_key: field("websearch.tavily_key", raw.tavily_key),
+        bocha_key: field("websearch.bocha_key", raw.bocha_key),
+        firecrawl_key: field("websearch.firecrawl_key", raw.firecrawl_key),
+    }
+}
+
+/// 单个 `websearch` 键：只认非空字符串；空串 / 纯空白规整成 `None`，其它类型丢弃并落日志。
+fn sanitize_websearch_string(
+    key: &str,
+    value: Option<serde_json::Value>,
+    log_path: Option<&Path>,
+) -> Option<String> {
+    let value = value?;
+    match value.as_str() {
+        Some(text) => Some(text.trim().to_string()).filter(|s| !s.is_empty()),
+        None => {
+            crate::log_line(
+                log_path,
+                &format!("ignoring config.json {key}: expected a string, got {value}"),
             );
             None
         }
@@ -2567,5 +2627,107 @@ mod tests {
             config.effective_context_window(),
             DEFAULT_CONTEXT_CAP_TOKENS
         );
+    }
+
+    // ---- websearch 段（搜索后端的唯一配置源） ----
+
+    /// 五个键逐个映射到 `WebSearchConfig`。
+    #[test]
+    fn websearch_section_parses_all_five_keys() {
+        let user = parse_user_config(
+            r#"{
+                "websearch": {
+                    "searxng_url": "http://127.0.0.1:8888",
+                    "deepseek_key": "dk-1",
+                    "tavily_key": "tvly-1",
+                    "bocha_key": "sk-1",
+                    "firecrawl_key": "fc-1"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            user.websearch,
+            WebSearchConfig {
+                searxng_url: Some("http://127.0.0.1:8888".into()),
+                deepseek_key: Some("dk-1".into()),
+                tavily_key: Some("tvly-1".into()),
+                bocha_key: Some("sk-1".into()),
+                firecrawl_key: Some("fc-1".into()),
+            }
+        );
+    }
+
+    /// 缺段 / 空对象 ⇒ 全 `None`（链为空，不猜任何后端）。
+    #[test]
+    fn missing_websearch_section_yields_empty_config() {
+        let user = parse_user_config("{}").unwrap();
+        assert_eq!(user.websearch, WebSearchConfig::default());
+
+        let user = parse_user_config(r#"{"websearch": {}}"#).unwrap();
+        assert_eq!(user.websearch, WebSearchConfig::default());
+    }
+
+    /// 空串 / 纯空白算未配；非字符串（数字 / 布尔 / 对象）丢弃该键但不影响其它键。
+    #[test]
+    fn blank_and_non_string_websearch_values_are_discarded_per_key() {
+        let user = parse_user_config(
+            r#"{
+                "websearch": {
+                    "searxng_url": "   ",
+                    "deepseek_key": 123,
+                    "tavily_key": "  tvly-ok  ",
+                    "bocha_key": null,
+                    "firecrawl_key": ["fc"]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(user.websearch.searxng_url, None, "纯空白算未配");
+        assert_eq!(user.websearch.deepseek_key, None, "非字符串丢弃");
+        assert_eq!(
+            user.websearch.tavily_key.as_deref(),
+            Some("tvly-ok"),
+            "合法键照常生效且 trim"
+        );
+        assert_eq!(user.websearch.bocha_key, None, "null 算未配");
+        assert_eq!(user.websearch.firecrawl_key, None, "数组丢弃");
+    }
+
+    /// 单条非法**不会**让整份 `config.json` 作废（同文件其余键照常生效）。
+    #[test]
+    fn bad_websearch_value_does_not_invalidate_the_rest_of_config() {
+        let user = parse_user_config(
+            r#"{
+                "max_rounds": 7,
+                "websearch": {"searxng_url": 42, "tavily_key": "tvly-ok"}
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(user.max_rounds, Some(7));
+        assert_eq!(user.websearch.searxng_url, None);
+        assert_eq!(user.websearch.tavily_key.as_deref(), Some("tvly-ok"));
+    }
+
+    /// `Config::websearch()` 返回解析后的段，与 `load_user_config` 同源。
+    #[test]
+    fn config_websearch_comes_from_config_json() {
+        let (dir, path) = write_config(
+            "websearch_accessor",
+            r#"{"websearch": {"deepseek_key": "dk-from-file"}}"#,
+        );
+        let mut config = test_config("m");
+        config.load_user_config(&path);
+
+        assert_eq!(
+            config.websearch().deepseek_key.as_deref(),
+            Some("dk-from-file")
+        );
+        assert_eq!(config.websearch().tavily_key, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

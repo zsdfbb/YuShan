@@ -11,10 +11,7 @@ use ys_tool::{Tool, ToolContext, ToolError, ToolSpec, append_notices};
 
 use crate::backends::{kind_slug, parse, plan};
 use crate::net::{FetchError, fetch_capped};
-use crate::{
-    Backend, ENV_BOCHA_KEY, ENV_DEEPSEEK_KEY, ENV_DEEPSEEK_KEY_ALIAS, ENV_FIRECRAWL_KEY,
-    ENV_SEARXNG_URL, ENV_TAVILY_KEY, ENV_TAVILY_KEY_ALIAS, Kind, SearchHit, WebConfig,
-};
+use crate::{Backend, Kind, SearchHit, WebConfig};
 
 /// 整条链的总预算；`-p` / `--json` 下 `boundary` 恒为 `None`，超时是唯一刹车。
 pub const CHAIN_BUDGET: Duration = Duration::from_secs(30);
@@ -89,12 +86,13 @@ impl Tool for WebSearchTool {
         };
         // ② 链为空：把「下一步配什么」直接写进结果（零配置用户的第一份反馈）。
         if self.cfg.backends().is_empty() {
-            return Ok(error_result(format!(
-                "Web search is unavailable: no search backend is configured. Set {ENV_SEARXNG_URL} \
-                 to a SearXNG instance address, or one of {ENV_DEEPSEEK_KEY} (or the generic \
-                 {ENV_DEEPSEEK_KEY_ALIAS}) / {ENV_TAVILY_KEY} (or the generic \
-                 {ENV_TAVILY_KEY_ALIAS}) / {ENV_BOCHA_KEY} / {ENV_FIRECRAWL_KEY} to an API key."
-            )));
+            return Ok(error_result(
+                "Web search is unavailable: no search backend is configured. Add a \
+                 `websearch` section to ~/.yushan/config.json — set `searxng_url` \
+                 to a SearXNG instance address, or one of `deepseek_key` / `tavily_key` / \
+                 `bocha_key` / `firecrawl_key` to an API key."
+                    .to_string(),
+            ));
         }
 
         let outcome = run_chain(

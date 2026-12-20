@@ -713,6 +713,10 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 - `max_rounds` **刻意与库默认分离**：`RunLimits::default().max_rounds` 保持 `10`（库的保守默认），app 的产品默认是 `u32::MAX`（不设）。
 - `model_retry` / `model_timeout` 是**回合 / 进程属性**，落顶层对象段，**不做「按 model 的 map」**（同 `max_rounds` 的理由：重试 / 超时不属于某个 model 的方言）。
 
+  **搜索后端（ADR-0083）**：`Config::websearch() -> &WebSearchConfig` 读顶层对象段 `websearch`
+  （`searxng_url` / `deepseek_key` / `tavily_key` / `bocha_key` / `firecrawl_key`，全可选，缺省 = 该家不进链），
+  由 `main.rs::assemble_startup` 经 `WebConfig::from_config` 注入；**不读环境变量**。
+
 ### 11.2 limits 注入（`apps/ys-agent/src/main.rs`）
 
 - `resolve_limits` 只注入三行：`context_window` / `compaction` / `max_rounds`（本轮新增最后一行）。**`model_retry` / `model_timeout` 不经 `resolve_limits`** —— 它们是适配器构造参数，经模型工厂 `Config::set_model_factory`（定义于 `config.rs`，由 `main.rs` 调用；`with_retry(cfg.model_retry())` / `with_timeouts(cfg.model_timeout())` 的调用在 `main.rs` 的工厂闭包内）显式传入（生产路径**总是**显式调用，故生效的是 app 侧常量）。

@@ -89,14 +89,7 @@ fn isolate(cmd: &mut Command, roots: &Roots, api_base: &str) {
         .env_remove("OPENAI_API_BASE")
         .env_remove("OPENAI_API_KEY")
         .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        // web 侧（净化 toolset 的提示词，避免无关噪音）。
-        .env_remove("YUSHAN_SEARCH_SEARXNG_URL")
-        .env_remove("YUSHAN_SEARCH_TAVILY_KEY")
-        .env_remove("TAVILY_API_KEY")
-        .env_remove("YUSHAN_SEARCH_DEEPSEEK_KEY")
-        .env_remove("DEEPSEEK_API_KEY")
-        .env_remove("YUSHAN_SEARCH_BOCHA_KEY")
-        .env_remove("YUSHAN_SEARCH_FIRECRAWL_KEY")
+        // 落盘目录仍读 env（搜索后端只认 config.json）。
         .env_remove("YUSHAN_FETCHED_DIR")
         // 回环 mock：绕过可能存在的代理。
         .env("NO_PROXY", "127.0.0.1,localhost")

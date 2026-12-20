@@ -81,14 +81,7 @@ fn isolated_command_with_debug(roots: &Roots, debug_env: DebugEnv) -> Command {
         .env_remove("OPENAI_API_BASE")
         .env_remove("OPENAI_API_KEY")
         .env_remove("YUSHAN_CHANNEL_CAPACITY")
-        // web 侧
-        .env_remove("YUSHAN_SEARCH_SEARXNG_URL")
-        .env_remove("YUSHAN_SEARCH_TAVILY_KEY")
-        .env_remove("TAVILY_API_KEY")
-        .env_remove("YUSHAN_SEARCH_DEEPSEEK_KEY")
-        .env_remove("DEEPSEEK_API_KEY")
-        .env_remove("YUSHAN_SEARCH_BOCHA_KEY")
-        .env_remove("YUSHAN_SEARCH_FIRECRAWL_KEY")
+        // 落盘目录仍读 env（搜索后端只认 config.json）。
         .env_remove("YUSHAN_FETCHED_DIR");
     match debug_env {
         DebugEnv::Off => {

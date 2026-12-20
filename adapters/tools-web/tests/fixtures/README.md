@@ -73,15 +73,15 @@
 ## 四、怎么换成真的（`tests/harvest.rs`）
 
 ```bash
-# 一条命令跑全部（缺哪个 env 就红哪一条，红的文案告诉你要 export 什么）
-export YUSHAN_SEARCH_DEEPSEEK_KEY=sk-…   # 亦可 export DEEPSEEK_API_KEY（通用名，作为回退）
-export YUSHAN_SEARCH_TAVILY_KEY=tvly-…    # 亦可 export TAVILY_API_KEY（通用名，作为回退）
-export YUSHAN_SEARCH_BOCHA_KEY=sk-…
-export YUSHAN_SEARCH_FIRECRAWL_KEY=fc-…                 # 必需（ADR-0016 修订：它不免 key）
-export YUSHAN_SEARCH_SEARXNG_URL=http://127.0.0.1:8888   # 自建实例；公共实例也行
+# 一条命令跑全部（缺哪个键就红哪一条，红的文案告诉你要配什么）
+~/.yushan/config.json 里加一段：
+# "websearch": { "deepseek_key": "sk-…", "tavily_key": "tvly-…", "bocha_key": "sk-…",
+#                "firecrawl_key": "fc-…", "searxng_url": "http://127.0.0.1:8888" }
+# 其中 firecrawl_key 必需（ADR-0016 修订：它不免 key）；searxng_url 自建实例，公共实例也行。
 cargo test -p ys-tools-web --test harvest -- --ignored --nocapture
 ```
 
+- **harvest 不认环境变量**：与产品同源，只读 `~/.yushan/config.json` 的 `websearch` 段。
 - **脚本不硬编码端点**：每家的地址（含 SearXNG 的实例地址）都从**产品那份 `TABLE`**
   经 `resolve_backends` 取 —— 「改了表、忘了改脚本」不会再静默地继续打旧地址。
 - **不进 CI**：每个采集测试都带 `#[ignore]`（要真实 key / 真实实例 / 真实网络）。

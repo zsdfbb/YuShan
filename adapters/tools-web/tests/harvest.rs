@@ -7,9 +7,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Map, Value};
 use ys_tools_web::{
-    Backend, ENV_BOCHA_KEY, ENV_DEEPSEEK_KEY, ENV_DEEPSEEK_KEY_ALIAS, ENV_FIRECRAWL_KEY,
-    ENV_SEARXNG_URL, ENV_TAVILY_KEY, ENV_TAVILY_KEY_ALIAS, Kind, build_client, kind_slug, parse,
-    plan, resolve_backends,
+    Backend, Kind, WebSearchConfig, build_client, kind_slug, parse, plan, resolve_backends,
 };
 
 /// 单次请求的超时。比产品里的预算宽（这是人跑的，宁可等也不愿意少采一份）。
@@ -18,35 +16,59 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// 「空结果」用例的查询串：长随机串而非空串（空串在部分后端是 400，会把空结果采成错误）。
 const EMPTY_QUERY: &str = "yushan-zzq9-no-such-page-7f3a4c1e";
 
-/// 取一个必需 env；缺失或为空即**红**（harvest 不做「静默跳过」）。
-fn require_env(name: &str) -> String {
-    require_env_any(&[name])
+/// 读 `~/.yushan/config.json` 的 `websearch` 段（与产品同源：harvest 不认环境变量）。
+fn websearch_config() -> WebSearchConfig {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let dir = home.expect("未设 HOME/USERPROFILE，找不到 ~/.yushan/config.json");
+    let path = PathBuf::from(dir).join(".yushan").join("config.json");
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("读不了 {}：{e}（harvest 是人工采集工具）", path.display()));
+    let root: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("{} 不是合法 JSON：{e}", path.display()));
+    let Some(section) = root.get("websearch") else {
+        panic!(
+            "{} 里没有 `websearch` 段。harvest 是人工采集工具，先配好那一段再跑；见 tests/fixtures/README.md 第四节",
+            path.display()
+        );
+    };
+    let field = |name: &str| -> Option<String> {
+        section
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    WebSearchConfig {
+        searxng_url: field("searxng_url"),
+        deepseek_key: field("deepseek_key"),
+        tavily_key: field("tavily_key"),
+        bocha_key: field("bocha_key"),
+        firecrawl_key: field("firecrawl_key"),
+    }
 }
 
-/// 同 [`require_env`] 但接受多个候选名（项目命名空间名与生态通用名都认）。
-fn require_env_any(names: &[&str]) -> String {
-    for name in names {
-        if let Ok(v) = std::env::var(name)
-            && !v.trim().is_empty()
-        {
-            return v.trim().to_string();
-        }
-    }
-    panic!(
-        "未设置 {}（或为空）。harvest 是人工采集工具，先 export 再跑；\
-         见 tests/fixtures/README.md 第四节",
-        names.join(" / ")
-    )
+/// 取一个必需配置键；缺失或为空即**红**（harvest 不做「静默跳过」）。
+fn require_key(field: &str) -> String {
+    websearch_config()
+        .key_for(field)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            panic!(
+                "config.json 的 websearch.{field} 未配置或为空。harvest 是人工采集工具，先配好再跑；\
+                 见 tests/fixtures/README.md 第四节"
+            )
+        })
 }
 
 /// 从产品那份 `TABLE` 取端点（刻意不硬编码，否则改了表脚本会静默打旧地址且一路绿灯）；`key` 由调用方给以支持坏 key 用例。
 fn backend_of(kind: Kind, key: Option<String>) -> Backend {
-    let mut backend = resolve_backends(|k| std::env::var(k).ok())
+    let mut backend = resolve_backends(&websearch_config())
         .into_iter()
         .find(|b| b.kind == kind)
         .unwrap_or_else(|| {
             panic!(
-                "`resolve_backends` 里没有 {} —— 该 export 的 env（key / 实例地址）没 export 吗？",
+                "`resolve_backends` 里没有 {} —— config.json 的 websearch 段里该配的键（key / 实例地址）没配吗？",
                 kind_slug(kind)
             )
         });
@@ -202,7 +224,7 @@ async fn harvest_empty(client: &Client, backend: &Backend, secrets: &[&str]) {
 #[tokio::test]
 #[ignore = "人工采集：需真实 key + 真实网络，不进 CI"]
 async fn harvest_deepseek() {
-    let key = require_env_any(&[ENV_DEEPSEEK_KEY, ENV_DEEPSEEK_KEY_ALIAS]);
+    let key = require_key("deepseek_key");
     let backend = backend_of(Kind::Deepseek, Some(key.clone()));
     let client = client();
 
@@ -228,7 +250,7 @@ async fn harvest_deepseek() {
 #[tokio::test]
 #[ignore = "人工采集：需真实 key + 真实网络，不进 CI"]
 async fn harvest_tavily() {
-    let key = require_env_any(&[ENV_TAVILY_KEY, ENV_TAVILY_KEY_ALIAS]);
+    let key = require_key("tavily_key");
     let backend = backend_of(Kind::Tavily, Some(key.clone()));
     let client = client();
 
@@ -252,7 +274,7 @@ async fn harvest_tavily() {
 #[tokio::test]
 #[ignore = "人工采集：需真实 key + 真实网络，不进 CI"]
 async fn harvest_bocha() {
-    let key = require_env(ENV_BOCHA_KEY);
+    let key = require_key("bocha_key");
     let backend = backend_of(Kind::Bocha, Some(key.clone()));
     let client = client();
 
@@ -277,7 +299,7 @@ async fn harvest_bocha() {
 #[tokio::test]
 #[ignore = "人工采集：需真实 key + 真实网络，不进 CI"]
 async fn harvest_firecrawl() {
-    let key = require_env(ENV_FIRECRAWL_KEY);
+    let key = require_key("firecrawl_key");
     let backend = backend_of(Kind::Firecrawl, Some(key.clone()));
     let client = client();
     let secrets = [key.as_str()];
@@ -298,11 +320,11 @@ async fn harvest_firecrawl() {
     freeze(Kind::Firecrawl, "error", status, &headers, &body, &secrets);
 }
 
-/// SearXNG：`GET /search?q=&format=json`，免 key，地址来自 `YUSHAN_SEARCH_SEARXNG_URL`（`settings.yml` 的 `search.formats` 须含 `json`）。
+/// SearXNG：`GET /search?q=&format=json`，免 key，地址来自 `config.json` 的 `websearch.searxng_url`（`settings.yml` 的 `search.formats` 须含 `json`）。
 #[tokio::test]
 #[ignore = "人工采集：需真实实例（自建 docker 或公共实例）+ 真实网络，不进 CI"]
 async fn harvest_searxng() {
-    require_env(ENV_SEARXNG_URL);
+    require_key("searxng_url");
     let backend = backend_of(Kind::Searxng, None);
     let client = client();
 

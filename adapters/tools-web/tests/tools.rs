@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,10 +14,9 @@ use ys_protocol::{Boundary, BoundarySource, QueueBoundarySource};
 use ys_tool::{Summarizer, Tool, ToolContext, ToolError, ToolResult};
 use ys_tools_basic::ReadTool;
 use ys_tools_web::{
-    Backend, ChainOutcome, ENV_BOCHA_KEY, ENV_DEEPSEEK_KEY, ENV_DEEPSEEK_KEY_ALIAS,
-    ENV_FIRECRAWL_KEY, ENV_SEARXNG_URL, ENV_TAVILY_KEY, ENV_TAVILY_KEY_ALIAS, FETCH_MAX_BYTES,
-    FetchedDir, Kind, MIN_SLICE, Url, WebConfig, WebFetchTool, WebSearchTool, fetched_file_name,
-    resolve_backends, run_chain, slice_for, vet_url,
+    Backend, ChainOutcome, FETCH_MAX_BYTES, FetchedDir, Kind, MIN_SLICE, Url, WebConfig,
+    WebFetchTool, WebSearchConfig, WebSearchTool, fetched_file_name, resolve_backends, run_chain,
+    slice_for, vet_url,
 };
 
 /// 落盘文件第 1 行，字面量抄写（不 import crate 常量）：改了它就该有一条测试变红。
@@ -142,50 +140,6 @@ fn saved_path_in(content: &str) -> String {
         .trim_end_matches('.')
         .to_string()
 }
-
-// ─────────────── 进程 env 的串行化设施：set_var/remove_var 与并行测试的 getenv 是数据竞争 ───────────────
-
-/// 全局串行锁：碰 env 的用例先拿它，env 的读写才不交叉。
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-/// 别的测试 panic 过 → 锁中毒；env 没有「半改」不变量，取回即可。
-fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// RAII：析构时恢复捕获的变量（含本来不存在的）；须声明在 `ENV_LOCK` guard 之后才能先于它析构。
-struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
-
-impl EnvRestore {
-    fn capture(keys: &[&'static str]) -> Self {
-        Self(keys.iter().map(|k| (*k, std::env::var_os(k))).collect())
-    }
-}
-
-impl Drop for EnvRestore {
-    fn drop(&mut self) {
-        for (key, value) in &self.0 {
-            // SAFETY: 调用方持有 `ENV_LOCK`，独占这些变量的改动与恢复。
-            unsafe {
-                match value {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-}
-
-/// 搜索链消费的全部 env 键（含 Tavily 的通用别名，否则开发机配了它链形状就漂移）。
-const SEARCH_ENV_KEYS: &[&str] = &[
-    ENV_SEARXNG_URL,
-    ENV_DEEPSEEK_KEY,
-    ENV_DEEPSEEK_KEY_ALIAS,
-    ENV_TAVILY_KEY,
-    ENV_TAVILY_KEY_ALIAS,
-    ENV_BOCHA_KEY,
-    ENV_FIRECRAWL_KEY,
-];
 
 // ═══════════════════════════ S7：链 + 预算 ═══════════════════════════
 
@@ -736,29 +690,18 @@ async fn test_limit_and_snippet_truncation_are_announced() {
 
 /// 守卫不作用于配置里的后端地址：同一个回环地址 `webfetch` 拒、`websearch` 必须通，而 `vet_url` 确实会拒它。
 #[tokio::test]
-async fn test_websearch_accepts_a_loopback_backend_address_from_env() {
+async fn test_websearch_accepts_a_loopback_backend_address_from_config() {
     let server = MockServer::start(vec![MockReply::json(searxng_body(&[(
         "Rust Book",
         "https://doc.rust-lang.org/book/",
     )]))]);
     let endpoint = server.url("");
 
-    // env 读写全收在这个块里：块一结束即复原、锁即释放，后面的 `.await` 不持锁；清掉其余各家（含通用别名）只留自建实例地址。
-    let backends = {
-        let _lock = env_lock();
-        let _env = EnvRestore::capture(SEARCH_ENV_KEYS);
-        // SAFETY: 持有 `ENV_LOCK` 独占这些变量的读写；`_env` 先于 `_lock` 析构，恢复时仍持锁。
-        unsafe {
-            std::env::remove_var(ENV_DEEPSEEK_KEY);
-            std::env::remove_var(ENV_DEEPSEEK_KEY_ALIAS);
-            std::env::remove_var(ENV_TAVILY_KEY);
-            std::env::remove_var(ENV_TAVILY_KEY_ALIAS);
-            std::env::remove_var(ENV_BOCHA_KEY);
-            std::env::remove_var(ENV_FIRECRAWL_KEY);
-            std::env::set_var(ENV_SEARXNG_URL, &endpoint);
-        }
-        resolve_backends(|key| std::env::var(key).ok())
-    };
+    // 链由 `websearch` 段配置解析：只配 searxng 一家，其余四家留空。
+    let backends = resolve_backends(&WebSearchConfig {
+        searxng_url: Some(endpoint.clone()),
+        ..WebSearchConfig::default()
+    });
 
     assert_eq!(backends.len(), 1, "只配了 searxng：{backends:?}");
     assert_eq!(backends[0].kind, Kind::Searxng);
@@ -853,9 +796,9 @@ async fn test_chain_uses_deepseek_backend_and_renders_summary() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// 链为空 ⇒ 错误结果要点名所有可配置的 env（零配置用户的第一份反馈）；用 `with_client` 造空链，不碰进程 env。
+/// 链为空 ⇒ 错误结果要点名 `config.json` 的 `websearch` 段与全部可配置键（零配置用户的第一份反馈）；用 `with_client` 造空链。
 #[tokio::test]
-async fn test_call_without_backends_names_the_envs() {
+async fn test_call_without_backends_names_the_config_keys() {
     let tool = WebSearchTool::new(WebConfig::with_client(no_proxy_client(), FetchedDir::None));
     let ws = test_dir("search_no_backends");
 
@@ -870,10 +813,12 @@ async fn test_call_without_backends_names_the_envs() {
         result.content
     );
     for key in [
-        ENV_DEEPSEEK_KEY,
-        ENV_DEEPSEEK_KEY_ALIAS,
-        ENV_TAVILY_KEY,
-        ENV_SEARXNG_URL,
+        "~/.yushan/config.json",
+        "searxng_url",
+        "deepseek_key",
+        "tavily_key",
+        "bocha_key",
+        "firecrawl_key",
     ] {
         assert!(
             result.content.contains(key),

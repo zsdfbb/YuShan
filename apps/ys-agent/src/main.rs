@@ -3513,8 +3513,9 @@ fn assemble_startup(
     no_sandbox: bool,
 ) -> Result<StartupAssembly, Box<dyn std::error::Error>> {
     let workspace = config.cwd.clone();
-    // web 配置与模型配置无关：`from_env()` 只读 env 一次并冻结，无副作用到「清理」为止。
-    let web = WebConfig::from_env();
+    // web 配置与模型配置无关：搜索后端取自 `config.json` 的 `websearch` 段，落盘目录解析一次冻结。
+    let (fetched, fetched_note) = ys_tools_web::resolve_fetched_dir();
+    let web = WebConfig::from_config(config.websearch().clone(), fetched, fetched_note);
     // 清理只在启动期显式发生一次，不进工厂：工厂每次 `build`（含 `/resume` 重建）都会跑，清理塞进去会重复删用户数据。
     sweep_fetched(&web, FETCHED_MAX_AGE);
     let subagents_dir = std::sync::Arc::new(subagent::SubagentsDir::resolve());
@@ -4219,11 +4220,6 @@ mod tests {
             "YUSHAN_LOG_DIR",
             "YUSHAN_DEBUG",
             "YUSHAN_DEBUG_ARGS",
-            "YUSHAN_SEARCH_SEARXNG_URL",
-            "YUSHAN_SEARCH_DEEPSEEK_KEY",
-            "YUSHAN_SEARCH_TAVILY_KEY",
-            "YUSHAN_SEARCH_BOCHA_KEY",
-            "YUSHAN_SEARCH_FIRECRAWL_KEY",
             "YUSHAN_FETCHED_DIR",
             "YUSHAN_SUBAGENTS_DIR",
             "YUSHAN_WORKTREES_DIR",

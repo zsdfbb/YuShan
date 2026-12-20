@@ -22,7 +22,7 @@
 //! - [`WebConfig::offline`] —— HTTP 栈不可用；工具**仍注册**，降级发生在**调用期**
 //!
 //! **搜索后端不再读环境变量**：只认 `~/.yushan/config.json` 的 `websearch` 段
-//! （段内键全部可选：`searxng_url` / `deepseek_key` / `tavily_key` / `bocha_key` / `firecrawl_key`）。
+//! （段内键全部可选：`deepseek_key` / `tavily_key`）。
 //!
 //! # 两条硬约束
 //!
@@ -84,36 +84,24 @@ pub const ENV_FETCHED_DIR: &str = "YUSHAN_FETCHED_DIR";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Deepseek,
-    Searxng,
     Tavily,
-    Bocha,
-    Firecrawl,
 }
 
 /// `config.json` 的 `websearch` 段（**搜索后端的唯一配置源**）。字段全可选，未给 = 那家不进链。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WebSearchConfig {
-    /// SearXNG 实例地址（须开 `json` 格式）。
-    pub searxng_url: Option<String>,
     /// DeepSeek Search API key。
     pub deepseek_key: Option<String>,
     /// Tavily API key。
     pub tavily_key: Option<String>,
-    /// Bocha（博查）API key。
-    pub bocha_key: Option<String>,
-    /// Firecrawl API key —— 必需（官方文档要求 `Authorization: Bearer`，无 key 回 401）。
-    pub firecrawl_key: Option<String>,
 }
 
 impl WebSearchConfig {
     /// 按 `websearch` 段内的**键名**取值（`backends.rs::TABLE` 的 `key_field`）；空串与纯空白算没配。
     pub fn key_for(&self, field: &str) -> Option<&str> {
         let raw = match field {
-            "searxng_url" => self.searxng_url.as_deref(),
             "deepseek_key" => self.deepseek_key.as_deref(),
             "tavily_key" => self.tavily_key.as_deref(),
-            "bocha_key" => self.bocha_key.as_deref(),
-            "firecrawl_key" => self.firecrawl_key.as_deref(),
             _ => None,
         };
         raw.map(str::trim).filter(|s| !s.is_empty())
@@ -240,8 +228,7 @@ impl WebConfig {
         if self.backends.is_empty() {
             issues.push(
                 "未配置任何搜索后端：websearch 不可用。请在 ~/.yushan/config.json 的 \
-                 websearch 段配置 searxng_url，或 deepseek_key / tavily_key / bocha_key / \
-                 firecrawl_key 之一"
+                 websearch 段配置 deepseek_key / tavily_key 之一"
                     .to_string(),
             );
         }
@@ -435,7 +422,7 @@ mod tests {
         );
         assert!(web.client().is_some(), "正常环境下 HTTP 栈应可初始化");
 
-        // 五行都被剔除：四家托管要 key、searxng 要实例地址 —— **一个都没配 ⇒ 什么都不猜**。
+        // 两家都需 key，一个都没配 ⇒ 什么都不猜。
         assert!(
             web.backends().is_empty(),
             "零配置（`websearch` 段全空）⇒ 链为空：{:?}",
@@ -448,9 +435,7 @@ mod tests {
             .expect("零配置 ⇒ 链为空 ⇒ 必须有提示（否则用户一句提示都看不到）");
         assert!(hint.contains("未配置任何搜索后端"), "{hint}");
         assert!(
-            hint.contains("config.json")
-                && hint.contains("searxng_url")
-                && hint.contains("tavily_key"),
+            hint.contains("config.json") && hint.contains("tavily_key"),
             "提示要能回答「下一步配什么」（指向 config.json 的 websearch 段）：{hint}"
         );
         assert!(

@@ -83,7 +83,7 @@ struct RawUserConfig {
     model_retry: RawModelRetry,
     #[serde(default)]
     model_timeout: RawModelTimeout,
-    /// `websearch` 段：搜索后端的唯一配置源（`searxng_url` / 五家 key）。
+    /// `websearch` 段：搜索后端的唯一配置源（两家 key）。
     #[serde(default)]
     websearch: RawWebSearch,
 }
@@ -92,15 +92,9 @@ struct RawUserConfig {
 #[derive(Debug, Default, Deserialize)]
 struct RawWebSearch {
     #[serde(default)]
-    searxng_url: Option<serde_json::Value>,
-    #[serde(default)]
     deepseek_key: Option<serde_json::Value>,
     #[serde(default)]
     tavily_key: Option<serde_json::Value>,
-    #[serde(default)]
-    bocha_key: Option<serde_json::Value>,
-    #[serde(default)]
-    firecrawl_key: Option<serde_json::Value>,
 }
 
 /// `config.json` 的 `compaction` 段。字段全可选，未给的用 `CompactPolicy::default()`。
@@ -867,11 +861,8 @@ fn parse_websearch(raw: RawWebSearch, log_path: Option<&Path>) -> WebSearchConfi
         sanitize_websearch_string(key, value, log_path)
     };
     WebSearchConfig {
-        searxng_url: field("websearch.searxng_url", raw.searxng_url),
         deepseek_key: field("websearch.deepseek_key", raw.deepseek_key),
         tavily_key: field("websearch.tavily_key", raw.tavily_key),
-        bocha_key: field("websearch.bocha_key", raw.bocha_key),
-        firecrawl_key: field("websearch.firecrawl_key", raw.firecrawl_key),
     }
 }
 
@@ -2631,17 +2622,14 @@ mod tests {
 
     // ---- websearch 段（搜索后端的唯一配置源） ----
 
-    /// 五个键逐个映射到 `WebSearchConfig`。
+    /// 两个键逐个映射到 `WebSearchConfig`。
     #[test]
-    fn websearch_section_parses_all_five_keys() {
+    fn websearch_section_parses_all_keys() {
         let user = parse_user_config(
             r#"{
                 "websearch": {
-                    "searxng_url": "http://127.0.0.1:8888",
                     "deepseek_key": "dk-1",
-                    "tavily_key": "tvly-1",
-                    "bocha_key": "sk-1",
-                    "firecrawl_key": "fc-1"
+                    "tavily_key": "tvly-1"
                 }
             }"#,
         )
@@ -2650,11 +2638,8 @@ mod tests {
         assert_eq!(
             user.websearch,
             WebSearchConfig {
-                searxng_url: Some("http://127.0.0.1:8888".into()),
                 deepseek_key: Some("dk-1".into()),
                 tavily_key: Some("tvly-1".into()),
-                bocha_key: Some("sk-1".into()),
-                firecrawl_key: Some("fc-1".into()),
             }
         );
     }
@@ -2675,25 +2660,19 @@ mod tests {
         let user = parse_user_config(
             r#"{
                 "websearch": {
-                    "searxng_url": "   ",
-                    "deepseek_key": 123,
-                    "tavily_key": "  tvly-ok  ",
-                    "bocha_key": null,
-                    "firecrawl_key": ["fc"]
+                    "deepseek_key": "   ",
+                    "tavily_key": "  tvly-ok  "
                 }
             }"#,
         )
         .unwrap();
 
-        assert_eq!(user.websearch.searxng_url, None, "纯空白算未配");
-        assert_eq!(user.websearch.deepseek_key, None, "非字符串丢弃");
+        assert_eq!(user.websearch.deepseek_key, None, "纯空白算未配");
         assert_eq!(
             user.websearch.tavily_key.as_deref(),
             Some("tvly-ok"),
             "合法键照常生效且 trim"
         );
-        assert_eq!(user.websearch.bocha_key, None, "null 算未配");
-        assert_eq!(user.websearch.firecrawl_key, None, "数组丢弃");
     }
 
     /// 单条非法**不会**让整份 `config.json` 作废（同文件其余键照常生效）。
@@ -2702,13 +2681,13 @@ mod tests {
         let user = parse_user_config(
             r#"{
                 "max_rounds": 7,
-                "websearch": {"searxng_url": 42, "tavily_key": "tvly-ok"}
+                "websearch": {"deepseek_key": 42, "tavily_key": "tvly-ok"}
             }"#,
         )
         .unwrap();
 
         assert_eq!(user.max_rounds, Some(7));
-        assert_eq!(user.websearch.searxng_url, None);
+        assert_eq!(user.websearch.deepseek_key, None);
         assert_eq!(user.websearch.tavily_key.as_deref(), Some("tvly-ok"));
     }
 

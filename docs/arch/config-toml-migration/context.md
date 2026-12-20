@@ -136,7 +136,7 @@
   - 仅测试/基准使用、不属产品配置：`YUSHAN_BENCH_*`、`YUSHAN_BASELINE_BIN`、`YUSHAN_WEIXIN_*`（另一二进制，另议）。
 - **`--config <path>`**：指向一份临时配置文件（不落默认位置），用于 CI / 多环境；配置文件优先级高于任何残留 env。
 - **迁移**：旧 `config.json` / `auth.json` 首次启动可读并转写为 TOML（是否留 `.bak` 待设计定）。
-- **搜索 key**：仍在 `[websearch]` 段（`searxng_url` / `deepseek_key` / `tavily_key` / `bocha_key` / `firecrawl_key`），由 `/login` 写入并热生效（复用既有 `Prompter` 交互，不新增命令）。
+- **搜索 key**：仍在 `[websearch]` 段（`deepseek_key` / `tavily_key`），由 `/login` 写入并热生效（复用既有 `Prompter` 交互，不新增命令）。
 
 ## 未澄清问题（已全部拍板，2026-12-20）
 

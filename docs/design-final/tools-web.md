@@ -41,7 +41,7 @@ apps/ys-agent/src/main.rs        WebConfig::from_env() + sweep_fetched(&web, FET
 Cargo.toml（workspace）/ apps/ys-agent/Cargo.toml
 ```
 
-`tests/` 布局：`common/mod.rs`（假服务器：脚本化应答 + delay + 超时护栏）、`fixtures/*.json`（**17 个**五家后端冻结响应，
+`tests/` 布局：`common/mod.rs`（假服务器：脚本化应答 + delay + 超时护栏）、`fixtures/*.json`（**7 个**两家后端冻结响应，
 `include_str!`）、`golden/*.html`（**5 类**真实页面）、`contracts.rs`（★契约）、`convert_store.rs`、`mapper.rs`、
 `network.rs`、`tools.rs`、`harvest.rs`（**人工采集工具，不进 CI**）。
 DeepSeek 的三份 fixture：`deepseek_ok.json`（正常 `results`）、`deepseek_empty.json`（`results: []` ⇒ 空结果停链）、
@@ -73,24 +73,20 @@ DeepSeek 的三份 fixture：`deepseek_ok.json`（正常 `results`）、`deepsee
 代码里**无任何动态选择**（不按延迟、不按成功率、不随机、不并行竞速）。顺序：
 
 ```
-Deepseek → Tavily → Bocha → Firecrawl → Searxng
+Tavily → Deepseek
 ```
 
-**DeepSeek / Tavily / Bocha / Firecrawl 需 key**（Firecrawl 已从初稿的「keyless」**订正为需 key**，见 ADR-0016 修订记录）：
-官方 API 要求 `Authorization: Bearer`，无 key 回 401「The API key was not provided」。未配 key 的行在**构造期**剔除
-⇒ **零配置用户的链为空** ⇒ `degraded_hint` 那句「未配置任何搜索后端」**可达**（初稿的 keyless 会让它不可达，
-Firecrawl 一家撑起一条用户从没选过的链）。
+**DeepSeek / Tavily 需 key**：官方 API 要求 `Authorization: Bearer`，无 key 回 401「The API key was not provided」。
+未配 key 的行在**构造期**剔除 ⇒ **零配置用户的链为空** ⇒ `degraded_hint` 那句「未配置任何搜索后端」**可达**。
 
 **配置源只有一处**：`~/.yushan/config.json` 的 `websearch` 段（**不读任何环境变量**）：
 
 ```json
-{ "websearch": { "searxng_url": "http://127.0.0.1:8888", "deepseek_key": "sk-…",
-                 "tavily_key": "tvly-…", "bocha_key": "sk-…", "firecrawl_key": "fc-…" } }
+{ "websearch": { "deepseek_key": "sk-…", "tavily_key": "tvly-…" } }
 ```
 
-- 五个键全可选；空串 / 纯空白算未配，非字符串只丢该键并记一行日志（**不会**让整份 config.json 作废）。
-- 五家**不读**通用的 `DEEPSEEK_API_KEY` / `TAVILY_API_KEY` 环境变量，也不读 `YUSHAN_API_KEY`：那是模型网关的凭证，发给搜索厂商会越权。
-- SearXNG 的「凭证」是实例地址（`websearch.searxng_url`），它排末位的理由是**元搜索**：自己再转发给上游引擎，多一跳、质量取决于实例配置与上游限流，**我们无法评估**。
+- 两个键全可选；空串 / 纯空白算未配，非字符串只丢该键并记一行日志（**不会**让整份 config.json 作废）。
+- 两家**不读**通用的 `DEEPSEEK_API_KEY` / `TAVILY_API_KEY` 环境变量，也不读 `YUSHAN_API_KEY`：那是模型网关的凭证，发给搜索厂商会越权。
 
 **降级只认错误/限额，空结果停链**（设计 §1.2 的核心区分）：一次尝试 `Ok(hits)` —— **有结果与空结果都停**，
 「空结果 = 真没结果」，在剩下几家上各跑一遍是白等；`Err`（网络 / 超时 / 非 2xx / 解析失败 / 超限）→ 记理由、继续下一家；
@@ -146,7 +142,7 @@ Firecrawl 一家撑起一条用户从没选过的链）。
 
 **SSRF（`vet_url` / `vet_url_with`）**：纯函数、零 IO；拒 `file://` 等非 http(s)、`user:pass@`、`localhost`/`*.local`/
 无点单标签、回环、私网、链路本地（含 `169.254.169.254`）、CGNAT、`::1`/`::ffff:127.0.0.1` 等。
-**只作用于模型给的 URL，绝不作用于配置里的后端地址** —— 自建 SearXNG 常在 `http://127.0.0.1:8888`；
+**只作用于模型给的 URL，绝不作用于配置里的后端地址**；
 `allow_loopback` 是**构造参数**、生产路径恒 `false`、**没有任何 env 能打开**。
 
 **HTTP 栈**：单一 `build_client`（**不设 client 级总超时**；`USER_AGENT` 是本仓库第一个 UA 策略）；
@@ -167,7 +163,7 @@ Firecrawl 一家撑起一条用户从没选过的链）。
 2. **`FETCHED_MAX_AGE` 未进 tools-web**：定义在 `apps/ys-agent/src/main.rs`（设计稿只把它列在散文常量表里）。
    这是**调用方策略**、与库的保留时长解耦。⚠️ **若将来上提为 pub 常量，`main.rs` 应改为引用**（否则两处真值会漂移）。
 3. **`ChainOutcome::Answered` 带 `reasons: Vec<String>`**：胜出前有失败者时，输出**不止** `[via x]`，还附
-   `[fell back after: <逐条理由>]`。**实现比设计 §1.8① 的措辞更强**（原措辞只说「用了非第一顺位就明说 `[via searxng]`」）。
+   `[fell back after: <逐条理由>]`。**实现比设计 §1.8① 的措辞更强**（原措辞只说「用了非第一顺位就明说 `[via x]`」）。
    后者的价值：`[via x]` 只说明「换了家」，`fell back after` 才说明「**为什么**换」，是「这家是不是常年不可用」的唯一线索。
    已在 `docs/arch/tools-web/design.md` §1.8① 同步订正。
 4. **`sessions_dir()` 第 1 档（`YUSHAN_SESSIONS_DIR`）逐字返回**（可能是相对路径），与 fetched 侧对相对
@@ -236,11 +232,11 @@ Firecrawl 一家撑起一条用户从没选过的链）。
 
 ## 2026-10-17 增补：DeepSeek 搜索后端
 
-**位置与顺序**：`TABLE` 的第一行是 `Kind::Deepseek`，链序为
-`Deepseek → Tavily → Bocha → Firecrawl → Searxng`。该行与其他托管后端同组：未配置 key 时在
-`resolve_backends` **构造期**剔除，因此既有用户的链序不变，零配置用户的链仍为空。
+**位置与顺序**：`TABLE` 的第一行是 `Kind::Tavily`，链序为
+`Tavily → Deepseek`。该行与其他托管后端同组：未配置 key 时在
+`resolve_backends` **构造期**剔除，因此既有用户的链序不变，零配置用户的链仍为空。Bocha / Firecrawl / SearXNG 已移除（见 ADR-0016 修订记录）。
 
-**凭证**：`config.json` 的 `websearch.deepseek_key`（与其余四家同一配置源，**不读环境变量**）；两者的空串 /
+**凭证**：`config.json` 的 `websearch.deepseek_key`（与其余一家同一配置源，**不读环境变量**）；两者的空串 /
 纯空白视作未配置。**不读 `YUSHAN_API_KEY`**：那是模型网关的凭证，发给 DeepSeek 搜索端点等于把它交给第三方。
 
 **请求**：`POST https://api.deepseek.com/v1/tools/search`，`Authorization: Bearer <key>`，body 为
@@ -268,7 +264,7 @@ Firecrawl 一家撑起一条用户从没选过的链）。
   **新增 12 条**（全在摘要）：W4 不变量（无 `prompt` ⇒ 模型调用计数 **0**）、空 / 全空白 `prompt`、`Ok` 腿、
   `Failed` 腿、`Skipped` 腿、`Aborted` 腿**两条路径**、**判别用例**、无 summarizer 腿、字节覆盖率、行数覆盖率、
   `prompt` 类型错误。**本轮 +2**：DeepSeek 链胜出与 `summary` 渲染；链为空时降级文案点名 DeepSeek 的项目名与通用名。
-- `tests/mapper.rs`：**39 条**（五家 fixtures 三态 → 纯函数断言；未知/缺/`null`/非对象字段不 panic；SearXNG `200+text/html` → `Err`；DeepSeek 的 `summary` 优先 / `snippet` 回退、缺 `results` 为 `Err`、`results: []` 为 `Ok(0)`、请求体 `count` clamp）。
+- `tests/mapper.rs`：两家 fixtures 三态 → 纯函数断言；未知/缺/`null`/非对象字段不 panic；DeepSeek 的 `summary` 优先 / `snippet` 回退、缺 `results` 为 `Err`、`results: []` 为 `Ok(0)`、请求体 `count` clamp。
 - `tests/convert_store.rs`：**17 条**（`skip_tags` 移除子树；5 类 golden 页面；命名形状/原子写/sweep 闸）。
 - `tests/network.rs`：**12 条**（超时、每跳重跑 vet、`Content-Length: 4GiB` 不预分配、越界即停不排空）。
 - `tests/contracts.rs`：**8 条**（env 名冻结、工具名、描述语义、不 print 扫描；本轮新增 DeepSeek 通用名回退与链序逐字断言）。描述短语**逐字**钉死：

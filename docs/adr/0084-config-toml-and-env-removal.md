@@ -2,7 +2,7 @@
 
 配置收敛为一处：**`~/.yushan/config.toml`（0600）承载全部用户配置与凭证**，`state.toml` 独立；旧的
 `config.json` / `auth.json` / `state.json` 首次启动自动迁走并留 `.bak`。进程**不再读任何 `YUSHAN_*` 环境变量**，
-`--config <path>` 是指定临时配置（CI / 多环境）的唯一手段。`/login` 的选择器追加五家搜索后端，
+`--config <path>` 是指定临时配置（CI / 多环境）的唯一手段。`/login` 的选择器追加三家搜索后端，
 填完 key 当回合生效，不新增命令。
 
 ## Status
@@ -47,8 +47,8 @@ accepted（2026-12-20）
    `read_result_budget()`（`ys-tool` 无参读 env）→ `ReadTool::with_result_budget(usize)`，由 `toolset.rs` 注入。
 6. **迁移**：启动读到配置前 `ensure_migrated`：目标 `.toml` 存在 ⇒ 跳过（幂等）；目标缺且源 `.json` 存在 ⇒
    转写 → 原子 rename → 源改名 `*.json.bak`（已有则加时间戳，不覆盖）。任一步失败 ⇒ 落日志、保留源、按无配置启动（不阻断）。
-7. **`/login` 兼配搜索 key**：`PromptKind::Login` 的选项 = provider 名 + 五家搜索后端（名字由
-   `adapters/tools-web` 的 `TABLE` 导出，UI 不硬编码）；选中搜索后端 ⇒ 文本问 key（searxng 问 URL）⇒
+7. **`/login` 兼配搜索 key**：`PromptKind::Login` 的选项 = provider 名 + 三家搜索后端（名字由
+   `adapters/tools-web` 的 `TABLE` 导出，UI 不硬编码）；选中搜索后端 ⇒ 文本问 key ⇒
    新 `Request::SetWebSearch { field, value }`（`value = ""` 删键）⇒ 写盘 + 更新 `user_config.websearch` +
    `WebConfig::set_search_config`。`WebConfig.backends` 改 `Arc<RwLock<Vec<Backend>>>` 共享槽 ⇒ **同进程立刻生效**。
    写盘失败 ⇒ 告警且内存/后端链不变（不留半截）。

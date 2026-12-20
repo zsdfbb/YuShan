@@ -1,9 +1,9 @@
-//! 人工采集工具（全部 `#[ignore]`、不进 CI、会写仓库文件）：用 `plan` 发**产品同款请求**，把响应按 `{status, headers, body}` 信封冻进 `tests/fixtures/` —— 信封而非裸 body，因为 SearXNG 的静默失败是 `200 + text/html` 这一个 header 事实。
+//! 人工采集工具（全部 `#[ignore]`、不进 CI、会写仓库文件）：用 `plan` 发**产品同款请求**，把响应按 `{status, headers, body}` 信封冻进 `tests/fixtures/`。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, HeaderMap};
+use reqwest::header::HeaderMap;
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Map, Value};
 use ys_tools_web::{
@@ -40,11 +40,8 @@ fn websearch_config() -> WebSearchConfig {
             .map(str::to_owned)
     };
     WebSearchConfig {
-        searxng_url: field("searxng_url"),
         deepseek_key: field("deepseek_key"),
         tavily_key: field("tavily_key"),
-        bocha_key: field("bocha_key"),
-        firecrawl_key: field("firecrawl_key"),
     }
 }
 
@@ -96,14 +93,6 @@ async fn fire(req: RequestBuilder, label: &str) -> (u16, HeaderMap, Vec<u8>) {
         .unwrap_or_else(|e| panic!("[{label}] 读响应体失败：{e}"))
         .to_vec();
     (status, headers, body)
-}
-
-/// `Content-Type` 原样（缺头即 `None`）。
-fn ctype_of(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
 }
 
 fn fixture_path(kind: Kind, case: &str) -> PathBuf {
@@ -194,7 +183,7 @@ async fn harvest_ok_like(client: &Client, backend: &Backend, secrets: &[&str]) {
     let text = String::from_utf8_lossy(&body).into_owned();
 
     assert_eq!(status, 200, "[{label}] 期望 200，实得 {status}：{text}");
-    let hits = parse(backend.kind, ctype_of(&headers).as_deref(), &text).unwrap_or_else(|e| {
+    let hits = parse(backend.kind, &text).unwrap_or_else(|e| {
         panic!("[{label}] **自家 parse 认不出真实响应**（字段名很可能已变，这正是 harvest 要发现的）：{e}\n{text}")
     });
     assert!(
@@ -218,7 +207,7 @@ async fn harvest_empty(client: &Client, backend: &Backend, secrets: &[&str]) {
     freeze(backend.kind, "empty", status, &headers, &body, secrets);
 }
 
-// ---------- 五家各一个采集测试 ----------
+// ---------- 两家各一个采集测试 ----------
 
 /// DeepSeek：`POST /v1/tools/search`，`Authorization: Bearer`（端点由 [`backend_of`] 从产品的 `TABLE` 取）。
 #[tokio::test]
@@ -268,98 +257,4 @@ async fn harvest_tavily() {
         println!("[harvest] ⚠ tavily/error：坏 key 竟然 200 —— 值得看一眼正文");
     }
     freeze(Kind::Tavily, "error", status, &headers, &body, &[&key]);
-}
-
-/// 博查：`POST /v1/web-search`，`Authorization: Bearer`。
-#[tokio::test]
-#[ignore = "人工采集：需真实 key + 真实网络，不进 CI"]
-async fn harvest_bocha() {
-    let key = require_key("bocha_key");
-    let backend = backend_of(Kind::Bocha, Some(key.clone()));
-    let client = client();
-
-    harvest_ok_like(&client, &backend, &[&key]).await;
-    harvest_empty(&client, &backend, &[&key]).await;
-
-    let bad = Backend {
-        key: Some(format!("{key}-invalid")),
-        ..backend.clone()
-    };
-    let req = plan(&client, &bad, "rust", 3).expect("plan");
-    let (status, headers, body) = fire(req, "bocha/error").await;
-    if status == 200 {
-        println!(
-            "[harvest] ⚠ bocha/error：坏 key 竟然 200 —— 正文里的 `code` 才是判据（parse 会读它）"
-        );
-    }
-    freeze(Kind::Bocha, "error", status, &headers, &body, &[&key]);
-}
-
-/// Firecrawl：`POST /v2/search`，`Authorization: Bearer` 必需（官方文档要求，不带只回 401）。
-#[tokio::test]
-#[ignore = "人工采集：需真实 key + 真实网络，不进 CI"]
-async fn harvest_firecrawl() {
-    let key = require_key("firecrawl_key");
-    let backend = backend_of(Kind::Firecrawl, Some(key.clone()));
-    let client = client();
-    let secrets = [key.as_str()];
-
-    harvest_ok_like(&client, &backend, &secrets).await;
-    harvest_empty(&client, &backend, &secrets).await;
-
-    // error 用例：坏 key（真 key 加后缀）。采的是「这家怎么报鉴权失败」。
-    let bad = Backend {
-        key: Some(format!("{key}-invalid")),
-        ..backend.clone()
-    };
-    let req = plan(&client, &bad, "rust", 3).expect("plan");
-    let (status, headers, body) = fire(req, "firecrawl/error").await;
-    if status == 200 {
-        println!("[harvest] ⚠ firecrawl/error：坏凭证竟然 200 —— 正文里的 success/error 才是判据");
-    }
-    freeze(Kind::Firecrawl, "error", status, &headers, &body, &secrets);
-}
-
-/// SearXNG：`GET /search?q=&format=json`，免 key，地址来自 `config.json` 的 `websearch.searxng_url`（`settings.yml` 的 `search.formats` 须含 `json`）。
-#[tokio::test]
-#[ignore = "人工采集：需真实实例（自建 docker 或公共实例）+ 真实网络，不进 CI"]
-async fn harvest_searxng() {
-    require_key("searxng_url");
-    let backend = backend_of(Kind::Searxng, None);
-    let client = client();
-
-    harvest_ok_like(&client, &backend, &[]).await;
-    harvest_empty(&client, &backend, &[]).await;
-
-    // error 用例：故意不带 `format=json`，采静默失败（`200 + text/html`）—— 非 2xx 在 fetch_capped 就被拦，只有 parse 的 ctype 检查能拦这一形态。
-    let req = client
-        .get(format!("{}/search", backend.endpoint.trim_end_matches('/')))
-        .query(&[("q", "rust error handling")]);
-    let (status, headers, body) = fire(req, "searxng/error").await;
-    let ctype = ctype_of(&headers);
-
-    let essence = ctype.as_deref().map(|c| {
-        c.split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-    });
-    assert_ne!(
-        essence.as_deref(),
-        Some("application/json"),
-        "searxng/error 要采的是「JSON 未开」的形态，但这个实例对不带 format 的请求也回了 JSON\
-         （content-type={ctype:?}）—— 换一个没开 json 的实例，或先确认 settings.yml"
-    );
-
-    // 自检：这份响应**必须**被自家 parse 拦下（这条就是设计里那个变异靶子）。
-    let text = String::from_utf8_lossy(&body).into_owned();
-    let err = parse(Kind::Searxng, ctype.as_deref(), &text)
-        .expect_err("静默失败（200 + 非 JSON）必须被 parse 拦下");
-    assert!(
-        err.contains("settings.yml"),
-        "拦下的理由必须给出可执行的修复指引：{err}"
-    );
-
-    freeze(Kind::Searxng, "error", status, &headers, &body, &[]);
 }

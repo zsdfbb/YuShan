@@ -11,9 +11,13 @@ accepted（2026-09-17）· **修订（2026-09-18）**：Firecrawl 由「keyless�
 重排装配顺序）被证伪，**由 [ADR-0018](0018-webfetch-summarize.md) 落地**（可选 `prompt` + 摘要 + 指针）。
 · **修订（2026-10-03）**：Tavily 的密钥 env 追加接受**生态通用名** `TAVILY_API_KEY` 作**回退**
 （`YUSHAN_SEARCH_TAVILY_KEY` 优先）—— 「零配置 ⇒ 链为空」相应变成「这些键**全部**未设」。
-· **修订（2026-10-17）**：搜索链新增 **DeepSeek**（托管组首位；仅配置 key 时进链，凭证走
+· **修订（2026-10-17）**：搜索链新增 **DeepSeek**（托管组第二位，Tavily 之后；仅配置 key 时进链，凭证走
 `YUSHAN_SEARCH_DEEPSEEK_KEY` → `DEEPSEEK_API_KEY` 回退，不读 `YUSHAN_API_KEY`；见「决策 2」与「Consequences」）。
 本 ADR 其余决定**全部不变**。
+· **修订（2026-12-20）**：移除 **Bocha** 与 **Firecrawl** 两个搜索后端（`Kind`、`TABLE` 行、`plan`/`parse` 臂、配置键
+`bocha_key`/`firecrawl_key`、fixture 与测试）；链序变为 `tavily → deepseek → searxng`。
+· **修订（2026-12-20 第二次）**：再移除 **SearXNG** 后端（`searxng_url`、`/search?q=&format=json` 与 `Content-Type`
+检查、`ensure_json_ctype`、fixture 与测试）；`Kind` 只剩 `Tavily` / `Deepseek`，`TABLE` 不再有免 key 行，链序为 `tavily → deepseek`。
 
 ## 背景
 
@@ -44,10 +48,10 @@ accepted（2026-09-17）· **修订（2026-09-18）**：Firecrawl 由「keyless�
 **2. 搜索后端链：一张 `const TABLE` + `plan()`/`parse()` 两个 `match`，不建 trait**
 
 ```
-已配 key 的 provider（deepseek → tavily → bocha → firecrawl） → searxng
+已配 key 的 provider（tavily → deepseek）
 ```
 
-> **修订（2026-10-17）**：托管组首位新增 **DeepSeek**。该行**仅在配置 key 时进链**，未配置时在构造期剔除，
+> **修订（2026-10-17）**：托管组第二位新增 **DeepSeek**（Tavily 之后）。该行**仅在配置 key 时进链**，未配置时在构造期剔除，
 > 故不改变既有用户的链序、也不改变「零配置 ⇒ 链为空」。凭证走项目命名空间
 > `YUSHAN_SEARCH_DEEPSEEK_KEY`，未设时回退生态通用名 `DEEPSEEK_API_KEY`（项目名优先）。
 > **不读 `YUSHAN_API_KEY`** —— 那是模型网关的凭证，把它发给 DeepSeek 搜索端点等于把第三方网关的

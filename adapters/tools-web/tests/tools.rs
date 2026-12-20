@@ -15,8 +15,7 @@ use ys_tool::{Summarizer, Tool, ToolContext, ToolError, ToolResult};
 use ys_tools_basic::ReadTool;
 use ys_tools_web::{
     Backend, ChainOutcome, FETCH_MAX_BYTES, FetchedDir, Kind, MIN_SLICE, Url, WebConfig,
-    WebFetchTool, WebSearchConfig, WebSearchTool, fetched_file_name, resolve_backends, run_chain,
-    slice_for, vet_url,
+    WebFetchTool, WebSearchTool, fetched_file_name, run_chain, slice_for, vet_url,
 };
 
 /// 落盘文件第 1 行，字面量抄写（不 import crate 常量）：改了它就该有一条测试变红。
@@ -55,8 +54,8 @@ fn backend(kind: Kind, server: &MockServer, key: Option<&str>) -> Backend {
     }
 }
 
-/// SearXNG 形态的响应体：`{"results":[{title,url,content}]}`。
-fn searxng_body(hits: &[(&str, &str)]) -> String {
+/// Tavily 形态的响应体：`{"results":[{title,url,content}]}`。
+fn tavily_body(hits: &[(&str, &str)]) -> String {
     let results: Vec<serde_json::Value> = hits
         .iter()
         .map(|(title, url)| json!({ "title": title, "url": url, "content": "snippet" }))
@@ -112,8 +111,8 @@ fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// SearXNG 形态、**逐条给 snippet** 的响应体（截断那条用例要造超长 snippet）。
-fn searxng_body_with_snippets(hits: &[(&str, &str, &str)]) -> String {
+/// Tavily 形态、**逐条给 snippet** 的响应体（截断那条用例要造超长 snippet）。
+fn tavily_body_with_snippets(hits: &[(&str, &str, &str)]) -> String {
     let results: Vec<serde_json::Value> = hits
         .iter()
         .map(|(title, url, snippet)| json!({ "title": title, "url": url, "content": snippet }))
@@ -151,7 +150,7 @@ async fn test_chain_falls_back_to_the_next_backend_and_reports_why() {
         "application/json",
         r#"{"detail":"rate limited"}"#,
     )]);
-    let live = MockServer::start(vec![MockReply::json(searxng_body(&[(
+    let live = MockServer::start(vec![MockReply::json(tavily_body(&[(
         "Rust Book",
         "https://doc.rust-lang.org/book/",
     )]))]);
@@ -160,7 +159,7 @@ async fn test_chain_falls_back_to_the_next_backend_and_reports_why() {
         no_proxy_client(),
         vec![
             backend(Kind::Tavily, &dead, Some("k")),
-            backend(Kind::Searxng, &live, None),
+            backend(Kind::Tavily, &live, Some("k")),
         ],
     );
     let ws = test_dir("search_fallback");
@@ -181,7 +180,7 @@ async fn test_chain_falls_back_to_the_next_backend_and_reports_why() {
     assert_eq!(dead.request_count(), 1, "第一顺位必须真的被试过");
     assert_eq!(live.request_count(), 1, "第二顺位被试了一次");
     assert!(
-        result.content.contains("via searxng"),
+        result.content.contains("via tavily"),
         "非第一顺位胜出必须明示（设计 §1.8①）：{}",
         result.content
     );
@@ -204,7 +203,7 @@ async fn test_chain_falls_back_to_the_next_backend_and_reports_why() {
 #[tokio::test]
 async fn test_empty_result_stops_the_chain() {
     let empty = MockServer::start(vec![MockReply::json(r#"{"results":[]}"#)]);
-    let never = MockServer::start(vec![MockReply::json(searxng_body(&[(
+    let never = MockServer::start(vec![MockReply::json(tavily_body(&[(
         "SHOULD NOT APPEAR",
         "https://never.example/",
     )]))]);
@@ -212,8 +211,8 @@ async fn test_empty_result_stops_the_chain() {
     let tool = search_tool(
         no_proxy_client(),
         vec![
-            backend(Kind::Searxng, &empty, None),
-            backend(Kind::Tavily, &never, Some("k")),
+            backend(Kind::Tavily, &empty, Some("k")),
+            backend(Kind::Deepseek, &never, Some("k")),
         ],
     );
     let ws = test_dir("search_empty");
@@ -270,8 +269,8 @@ async fn test_all_backends_failing_lists_each_reason_in_chain_order() {
         no_proxy_client(),
         vec![
             backend(Kind::Tavily, &a, Some("k")),
-            backend(Kind::Searxng, &b, None),
-            backend(Kind::Bocha, &c, Some("k")),
+            backend(Kind::Deepseek, &b, Some("k")),
+            backend(Kind::Tavily, &c, Some("k")),
         ],
     );
     let ws = test_dir("search_allfail");
@@ -295,13 +294,13 @@ async fn test_all_backends_failing_lists_each_reason_in_chain_order() {
     );
 
     let (ia, ib, ic) = (
-        result.content.find("tavily").expect("tavily 的理由"),
-        result.content.find("searxng").expect("searxng 的理由"),
-        result.content.find("bocha").expect("bocha 的理由"),
+        result.content.find("429").expect("429 的理由"),
+        result.content.find("500").expect("500 的理由"),
+        result.content.find("JSON").expect("解析失败的理由"),
     );
     assert!(
         ia < ib && ib < ic,
-        "逐条理由必须与链同序（tavily → searxng → bocha）：{}",
+        "逐条理由必须与链同序（429 → 500 → JSON）：{}",
         result.content
     );
     assert!(
@@ -329,7 +328,7 @@ async fn test_abort_stops_the_chain_immediately() {
     let hanging = MockServer::start(vec![
         MockReply::json(r#"{"results":[]}"#).with_delay(Duration::from_secs(30)),
     ]);
-    let never = MockServer::start(vec![MockReply::json(searxng_body(&[(
+    let never = MockServer::start(vec![MockReply::json(tavily_body(&[(
         "SHOULD NOT APPEAR",
         "https://never.example/",
     )]))]);
@@ -339,8 +338,8 @@ async fn test_abort_stops_the_chain_immediately() {
     let tool = search_tool(
         no_proxy_client(),
         vec![
-            backend(Kind::Searxng, &hanging, None),
-            backend(Kind::Tavily, &never, Some("k")),
+            backend(Kind::Tavily, &hanging, Some("k")),
+            backend(Kind::Deepseek, &never, Some("k")),
         ],
     );
     let ws = test_dir("search_abort");
@@ -443,9 +442,9 @@ async fn test_run_chain_with_exhausted_budget_skips_every_backend() {
 
     let client = no_proxy_client();
     let backends = vec![
-        backend(Kind::Searxng, &a, None),
-        backend(Kind::Searxng, &b, None),
-        backend(Kind::Searxng, &c, None),
+        backend(Kind::Tavily, &a, Some("k")),
+        backend(Kind::Tavily, &b, Some("k")),
+        backend(Kind::Tavily, &c, Some("k")),
     ];
 
     let started = Instant::now();
@@ -496,7 +495,7 @@ async fn test_run_chain_attempts_backend_when_the_budget_suffices() {
     let a = MockServer::start(vec![MockReply::new(500, "application/json", "{}")]);
 
     let client = no_proxy_client();
-    let backends = vec![backend(Kind::Searxng, &a, None)];
+    let backends = vec![backend(Kind::Tavily, &a, Some("k"))];
 
     let outcome = guarded(
         "run_chain",
@@ -531,11 +530,11 @@ async fn test_fallback_notice_lists_every_failed_backend_in_order() {
     let a = MockServer::start(vec![MockReply::new(429, "application/json", "{}")]);
     let b = MockServer::start(vec![MockReply::new(500, "application/json", "{}")]);
     let c = MockServer::start(vec![MockReply::json(
-        // Bocha 形态（`data.webPages.value[]`，字段名是 `name` / `snippet`）。
+        // DeepSeek 形态（`results[]{title,url,summary}`）。
         json!({
-            "data": { "webPages": { "value": [
-                { "name": "Winner", "url": "https://winner.example/", "snippet": "s" }
-            ]}}
+            "results": [
+                { "title": "Winner", "url": "https://winner.example/", "summary": "s" }
+            ]
         })
         .to_string(),
     )]);
@@ -544,8 +543,8 @@ async fn test_fallback_notice_lists_every_failed_backend_in_order() {
         no_proxy_client(),
         vec![
             backend(Kind::Tavily, &a, Some("k")),
-            backend(Kind::Searxng, &b, None),
-            backend(Kind::Bocha, &c, Some("k")),
+            backend(Kind::Tavily, &b, Some("k")),
+            backend(Kind::Deepseek, &c, Some("k")),
         ],
     );
     let ws = test_dir("search_two_fallbacks");
@@ -558,7 +557,11 @@ async fn test_fallback_notice_lists_every_failed_backend_in_order() {
     .expect("工具调用不应返回 Err");
 
     assert!(!result.is_error, "{}", result.content);
-    assert!(result.content.contains("via bocha"), "{}", result.content);
+    assert!(
+        result.content.contains("via deepseek"),
+        "{}",
+        result.content
+    );
 
     let fell_back = result
         .content
@@ -570,15 +573,15 @@ async fn test_fallback_notice_lists_every_failed_backend_in_order() {
         "第一家（tavily）的理由必须在：{fell_back}"
     );
     assert!(
-        fell_back.contains("searxng") && fell_back.contains("500"),
-        "第二家（searxng）的理由也必须在（不是只留最后一条）：{fell_back}"
+        fell_back.contains("500"),
+        "第二家的理由也必须在（不是只留最后一条）：{fell_back}"
     );
     assert!(
-        fell_back.find("tavily").unwrap() < fell_back.find("searxng").unwrap(),
-        "理由必须与链同序（tavily → searxng）：{fell_back}"
+        fell_back.find("429").unwrap() < fell_back.find("500").unwrap(),
+        "理由必须与链同序（429 → 500）：{fell_back}"
     );
     assert!(
-        !fell_back.contains("bocha"),
+        !fell_back.contains("deepseek"),
         "胜出者自己不该出现在 fallback 理由里：{fell_back}"
     );
     assert_eq!(
@@ -592,7 +595,7 @@ async fn test_fallback_notice_lists_every_failed_backend_in_order() {
 /// 同 URL 去重（保序）：只留首次那条，被丢的那条一个词都不出现。
 #[tokio::test]
 async fn test_duplicate_urls_are_deduped_keeping_the_first() {
-    let server = MockServer::start(vec![MockReply::json(searxng_body_with_snippets(&[
+    let server = MockServer::start(vec![MockReply::json(tavily_body_with_snippets(&[
         ("First", "https://dup.example/", "s1"),
         ("Second", "https://dup.example/", "s2"),
         ("Third", "https://other.example/", "s3"),
@@ -600,7 +603,7 @@ async fn test_duplicate_urls_are_deduped_keeping_the_first() {
 
     let tool = search_tool(
         no_proxy_client(),
-        vec![backend(Kind::Searxng, &server, None)],
+        vec![backend(Kind::Tavily, &server, Some("k"))],
     );
     let ws = test_dir("search_dedupe");
 
@@ -639,7 +642,7 @@ async fn test_duplicate_urls_are_deduped_keeping_the_first() {
 #[tokio::test]
 async fn test_limit_and_snippet_truncation_are_announced() {
     let long = "x".repeat(400);
-    let server = MockServer::start(vec![MockReply::json(searxng_body_with_snippets(&[
+    let server = MockServer::start(vec![MockReply::json(tavily_body_with_snippets(&[
         ("T1", "https://one.example/", &long),
         ("T2", "https://two.example/", "short"),
         ("T3", "https://three.example/", "short"),
@@ -647,7 +650,7 @@ async fn test_limit_and_snippet_truncation_are_announced() {
 
     let tool = search_tool(
         no_proxy_client(),
-        vec![backend(Kind::Searxng, &server, None)],
+        vec![backend(Kind::Tavily, &server, Some("k"))],
     );
     let ws = test_dir("search_limit");
 
@@ -691,20 +694,13 @@ async fn test_limit_and_snippet_truncation_are_announced() {
 /// 守卫不作用于配置里的后端地址：同一个回环地址 `webfetch` 拒、`websearch` 必须通，而 `vet_url` 确实会拒它。
 #[tokio::test]
 async fn test_websearch_accepts_a_loopback_backend_address_from_config() {
-    let server = MockServer::start(vec![MockReply::json(searxng_body(&[(
+    let server = MockServer::start(vec![MockReply::json(tavily_body(&[(
         "Rust Book",
         "https://doc.rust-lang.org/book/",
     )]))]);
     let endpoint = server.url("");
+    let backends = vec![backend(Kind::Tavily, &server, Some("k"))];
 
-    // 链由 `websearch` 段配置解析：只配 searxng 一家，其余四家留空。
-    let backends = resolve_backends(&WebSearchConfig {
-        searxng_url: Some(endpoint.clone()),
-        ..WebSearchConfig::default()
-    });
-
-    assert_eq!(backends.len(), 1, "只配了 searxng：{backends:?}");
-    assert_eq!(backends[0].kind, Kind::Searxng);
     // 前置条件：这个地址正是**生产守卫会拒**的那一类（回环）。
     let parsed = Url::parse(&backends[0].endpoint).expect("假服务器地址应可解析");
     assert!(
@@ -812,14 +808,7 @@ async fn test_call_without_backends_names_the_config_keys() {
         "链为空必须是模型可见的错误结果：{}",
         result.content
     );
-    for key in [
-        "~/.yushan/config.json",
-        "searxng_url",
-        "deepseek_key",
-        "tavily_key",
-        "bocha_key",
-        "firecrawl_key",
-    ] {
+    for key in ["~/.yushan/config.json", "deepseek_key", "tavily_key"] {
         assert!(
             result.content.contains(key),
             "降级文案必须点名 {key}（否则用户不知道下一步配什么）：{}",

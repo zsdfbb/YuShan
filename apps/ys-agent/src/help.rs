@@ -43,8 +43,7 @@ const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
   YUSHAN_SUBAGENTS_DIR         子 Agent 产物目录覆盖（只写不删）
   YUSHAN_WORKTREES_DIR         受管工作树父目录覆盖（默认 $HOME/.yushan/worktrees）
   搜索后端全部走 ~/.yushan/config.json 的 websearch 段（不读环境变量）：
-    { "websearch": { "searxng_url": "…", "deepseek_key": "…", "tavily_key": "…",
-                     "bocha_key": "…", "firecrawl_key": "…" } }
+    { "websearch": { "deepseek_key": "…", "tavily_key": "…" } }
   各自配置才进链，彼此独立、不互斥。
 
 TUI 斜杠命令：

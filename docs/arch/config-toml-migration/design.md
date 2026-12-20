@@ -3,7 +3,7 @@
 ## 1. 做成什么样子
 
 **做完之后**：磁盘上只剩 TOML（`~/.yushan/config.toml` + `state.toml`，旧的三个 `.json` 首次启动自动迁走留 `.bak`）；
-进程不再读任何 `YUSHAN_*` 环境变量（`--config <path>` 取代它们）；`/login` 的选择器里除 provider 外多了五家搜索后端，
+进程不再读任何 `YUSHAN_*` 环境变量（`--config <path>` 取代它们）；`/login` 的选择器里除 provider 外多了三家搜索后端，
 填完 key 当场生效（不停进程）。
 
 ### 1.1 产物一：`~/.yushan/config.toml`（0600）
@@ -39,8 +39,7 @@ max_delay_ms = 8000
 connect_secs = 30
 idle_secs = 120
 
-[websearch]                     # /login 写这里；五键等价、各自独立进链
-searxng_url = "http://127.0.0.1:8888"
+[websearch]                     # /login 写这里；各自独立进链
 tavily_key = "tvly-…"
 
 [providers.deepseek]            # 原 auth.json：{deepseek: {api_base, api_key, model}}
@@ -103,12 +102,9 @@ Select login target
     …
     search: deepseek
     search: tavily      (已配置)
-    search: bocha
-    search: firecrawl
-    search: searxng
 ```
 
-**问 key**（searxng 问 URL）：
+**问 key**：
 
 ```
 API key  [search: tavily]
@@ -118,7 +114,7 @@ API key  [search: tavily]
 **成功回显**（`Outbound::Output`）：
 
 ```
-✓ Saved tavily_key to config.toml — active now (websearch chain: tavily → searxng)
+✓ Saved tavily_key to config.toml — active now (websearch chain: tavily → deepseek)
 ```
 
 失败回显：

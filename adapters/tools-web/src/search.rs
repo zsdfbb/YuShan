@@ -50,7 +50,7 @@ impl Tool for WebSearchTool {
              Returns at most `limit` results (default 10, max 20), each rendered as title / URL / \
              snippet, with snippets cut to 300 chars and the whole output capped at 2000 lines / \
              50KB. When the answer comes from a backend other than the first one configured, the \
-             output says which one (e.g. `[via searxng]`) and why the earlier backends were \
+             output says which one (e.g. `[via tavily]`) and why the earlier backends were \
              skipped. If every backend fails, the result is an error listing each backend and why \
              it failed. The whole chain shares a 30s \
              budget, so a slow backend is abandoned after about 8s.",
@@ -88,9 +88,8 @@ impl Tool for WebSearchTool {
         if self.cfg.backends().is_empty() {
             return Ok(error_result(
                 "Web search is unavailable: no search backend is configured. Add a \
-                 `websearch` section to ~/.yushan/config.json — set `searxng_url` \
-                 to a SearXNG instance address, or one of `deepseek_key` / `tavily_key` / \
-                 `bocha_key` / `firecrawl_key` to an API key."
+                 `websearch` section to ~/.yushan/config.json — set one of `deepseek_key` / \
+                 `tavily_key` to an API key."
                     .to_string(),
             ));
         }
@@ -233,7 +232,7 @@ async fn attempt(
 
     // JSON 按规范是 UTF-8（RFC 8259）；坏字节不 panic（宽松解码），解析失败会变成理由。
     let body = String::from_utf8_lossy(&fetched.body);
-    parse(backend.kind, fetched.content_type.as_deref(), &body).map_err(AttemptError::Parse)
+    parse(backend.kind, &body).map_err(AttemptError::Parse)
 }
 
 /// 链终局 → `ToolResult`：有结果/空结果/中止是 `is_error: false`（没搜到是答案、取消是正常收场），只有全败是 `true`；胜出路径非第一顺位标 `[via x]`，胜出前有失败者再列 `[fell back after: …]`。

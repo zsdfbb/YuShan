@@ -24,18 +24,10 @@ fn fetched_dir_env_name_is_a_frozen_release_contract() {
 #[test]
 fn websearch_config_keys_are_a_frozen_release_contract() {
     let cfg = WebSearchConfig {
-        searxng_url: Some("u".into()),
         deepseek_key: Some("d".into()),
         tavily_key: Some("t".into()),
-        bocha_key: Some("b".into()),
-        firecrawl_key: Some("f".into()),
     };
 
-    assert_eq!(
-        cfg.key_for("searxng_url"),
-        Some("u"),
-        "SearXNG 实例地址的键名是发布契约"
-    );
     assert_eq!(
         cfg.key_for("deepseek_key"),
         Some("d"),
@@ -46,16 +38,9 @@ fn websearch_config_keys_are_a_frozen_release_contract() {
         Some("t"),
         "Tavily key 的键名是发布契约"
     );
-    assert_eq!(
-        cfg.key_for("bocha_key"),
-        Some("b"),
-        "Bocha key 的键名是发布契约"
-    );
-    assert_eq!(
-        cfg.key_for("firecrawl_key"),
-        Some("f"),
-        "Firecrawl key 的键名是发布契约"
-    );
+    assert_eq!(cfg.key_for("searxng_url"), None, "已移除的后端不得取值");
+    assert_eq!(cfg.key_for("bocha_key"), None, "已移除的后端不得取值");
+    assert_eq!(cfg.key_for("firecrawl_key"), None, "已移除的后端不得取值");
     assert_eq!(cfg.key_for("unknown"), None, "未知键名不得取值");
 }
 
@@ -63,17 +48,12 @@ fn websearch_config_keys_are_a_frozen_release_contract() {
 #[test]
 fn blank_config_values_count_as_unset() {
     let cfg = WebSearchConfig {
-        searxng_url: Some("   ".into()),
-        deepseek_key: Some("".into()),
+        deepseek_key: Some("   ".into()),
         tavily_key: Some(" tvly-ok ".into()),
-        bocha_key: None,
-        firecrawl_key: Some("\t".into()),
     };
 
-    assert_eq!(cfg.key_for("searxng_url"), None);
     assert_eq!(cfg.key_for("deepseek_key"), None);
     assert_eq!(cfg.key_for("tavily_key"), Some("tvly-ok"), "值要 trim");
-    assert_eq!(cfg.key_for("firecrawl_key"), None);
 
     let kinds: Vec<Kind> = resolve_backends(&cfg).into_iter().map(|b| b.kind).collect();
     assert_eq!(kinds, [Kind::Tavily], "只有非空的那一家进链：{kinds:?}");
@@ -88,29 +68,17 @@ fn empty_config_yields_empty_chain() {
     );
 }
 
-/// 契约：链序逐字 DeepSeek → Tavily → Bocha → Firecrawl → SearXNG，完全由 `TABLE` 决定。
+/// 契约：链序逐字 Tavily → DeepSeek，完全由 `TABLE` 决定。
 #[test]
-fn chain_order_puts_deepseek_first() {
+fn chain_order_puts_tavily_first() {
     let cfg = WebSearchConfig {
-        searxng_url: Some("https://searx.example/".into()),
         deepseek_key: Some("dk-test".into()),
         tavily_key: Some("tvly-test".into()),
-        bocha_key: Some("sk-test".into()),
-        firecrawl_key: Some("fc-test".into()),
     };
 
     let kinds: Vec<Kind> = resolve_backends(&cfg).into_iter().map(|b| b.kind).collect();
 
-    assert_eq!(
-        kinds,
-        [
-            Kind::Deepseek,
-            Kind::Tavily,
-            Kind::Bocha,
-            Kind::Firecrawl,
-            Kind::Searxng,
-        ]
-    );
+    assert_eq!(kinds, [Kind::Tavily, Kind::Deepseek]);
 }
 
 /// 契约：两个工具名逐字 `websearch` / `webfetch`；改名会让 app 侧 `prompt_for` 返回 `None` 而编译与既有测试全绿。

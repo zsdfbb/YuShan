@@ -18,7 +18,7 @@
 
    ```json
    { "websearch": { "searxng_url": "http://127.0.0.1:8888", "deepseek_key": "sk-…",
-                    "tavily_key": "tvly-…", "bocha_key": "sk-…", "firecrawl_key": "fc-…" } }
+                    "tavily_key": "tvly-…" } }
    ```
 
    段内键名即契约。空串 / 纯空白算未配；非字符串**只丢该键**并记一行日志，不得让整份

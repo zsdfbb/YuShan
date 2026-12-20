@@ -235,7 +235,7 @@ $ ys-weixin-channel run                 # 以后再启动时用这个（不必�
 - 16 个工具：11 个基础（`read` `write` `edit` `bash` `grep` `find` `ls` `ocr` `view_image` `websearch` `webfetch`）
   + `bash_bg` + `subagent_async` / `subagent_list` / `subagent_send` + `todo`；开跨会话记忆再 +`remember`
   （追加段顺序即契约；子 agent 只拿那 11 个基础工具）
-- 搜索后端可配多个（SearXNG / DeepSeek / Tavily / Bocha / Firecrawl），配了哪个用哪个
+- 搜索后端可配多个（Tavily / DeepSeek），配了哪个用哪个
 - **子 agent**：派一个出去干子任务，父回合不等它、继续干自己的，结果回来时自动起一轮接着处理；
   `mode=explore` 是只读、有硬预算、按 `path:line` 回报的探索专用形态
 - **自定义 agent**：`.yushan/agents/<name>/AGENT.md` 放一份定义，既能 `/agent <name>` 切成主 agent，

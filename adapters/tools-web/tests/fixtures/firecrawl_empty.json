@@ -1,7 +1,0 @@
-{
-  "status": 200,
-  "headers": {
-    "content-type": "application/json"
-  },
-  "body": "{\"success\":true,\"data\":{\"web\":[]},\"creditsUsed\":0}"
-}

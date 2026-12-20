@@ -286,9 +286,9 @@ pub(crate) mod tests {
             FetchedDir::Temp(unique_dir("web_client")),
         )
         .with_backends(vec![Backend {
-            kind: Kind::Searxng,
-            endpoint: "http://127.0.0.1:9/".to_string(),
-            key: None,
+            kind: Kind::Tavily,
+            endpoint: "https://api.tavily.com".to_string(),
+            key: Some("k".into()),
         }])
     }
 
@@ -786,12 +786,12 @@ pub(crate) mod tests {
         assert_ne!(fp_prompt, 0);
         // 工具表指纹锚：任何工具名 / 描述 / schema 改动都会变化（它会平移模型看到的前缀），故须显式更新让 diff 暴露漂移；`fp_prompt` 含临时目录不入锚。
         assert_eq!(
-            fp_tools, 0xf017256b30c9d6f7u64,
+            fp_tools, 0xfcd519950bd8fa90u64,
             "工具表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
         // 父表指纹锚：覆盖基础 11 元 + 追加段，补上 `fp_tools` 对追加段 schema 漂移的静默盲区（新值随 `subagent_async` 的 `agent` 字段契约）。
         assert_eq!(
-            fp_parent, 0x7699afda29b6db80_u64,
+            fp_parent, 0x3df9a5cad459c9cd_u64,
             "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
 

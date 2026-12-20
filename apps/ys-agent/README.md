@@ -250,8 +250,7 @@ $ ys-agent worktree remove feat-a          # 删树（分支保留）
 搜索后端**全部走 `~/.yushan/config.json` 的 `websearch` 段，不读环境变量**：
 
 ```json
-{ "websearch": { "searxng_url": "http://127.0.0.1:8888", "deepseek_key": "sk-…",
-                 "tavily_key": "tvly-…", "bocha_key": "sk-…", "firecrawl_key": "fc-…" } }
+{ "websearch": { "deepseek_key": "sk-…", "tavily_key": "tvly-…" } }
 ```
 
 各自配置才进链，彼此独立、不互斥；一个都没配时 `websearch` 仍留在工具表里，

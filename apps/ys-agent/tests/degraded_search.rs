@@ -181,7 +181,6 @@ fn cli_config_json_websearch_section_suppresses_hint_and_env_does_not() {
     isolate(&mut cmd, &home);
     cmd.env("PATH", &bin_dir);
     // 环境变量全部设上：它们已经**不参与**后端链，配了也不得把提示惹出来。
-    cmd.env("YUSHAN_SEARCH_SEARXNG_URL", "http://127.0.0.1:1");
     let out = cmd.output().expect("spawn ys-agent");
     let stderr = String::from_utf8_lossy(&out.stderr);
 
@@ -212,13 +211,10 @@ fn cli_search_env_vars_no_longer_count() {
     cmd.args(["--json", "x"]);
     isolate(&mut cmd, &home);
     cmd.env("PATH", &bin_dir);
-    cmd.env("YUSHAN_SEARCH_SEARXNG_URL", "http://127.0.0.1:1");
     cmd.env("YUSHAN_SEARCH_TAVILY_KEY", "tvly-test");
     cmd.env("TAVILY_API_KEY", "tvly-generic");
     cmd.env("YUSHAN_SEARCH_DEEPSEEK_KEY", "dk-test");
     cmd.env("DEEPSEEK_API_KEY", "dk-generic");
-    cmd.env("YUSHAN_SEARCH_BOCHA_KEY", "sk-test");
-    cmd.env("YUSHAN_SEARCH_FIRECRAWL_KEY", "fc-test");
     let out = cmd.output().expect("spawn ys-agent");
     let stderr = String::from_utf8_lossy(&out.stderr);
 

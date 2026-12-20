@@ -12,10 +12,6 @@ use crate::{Backend, Kind, WebSearchConfig};
 const DEEPSEEK_ROOT: &str = "https://api.deepseek.com";
 /// Tavily 服务根（`plan` 追加 `/search`）。
 const TAVILY_ROOT: &str = "https://api.tavily.com";
-/// 博查服务根（`plan` 追加 `/v1/web-search`）。
-const BOCHA_ROOT: &str = "https://api.bochaai.com";
-/// Firecrawl 服务根（`plan` 追加 `/v2/search`）。
-const FIRECRAWL_ROOT: &str = "https://api.firecrawl.dev";
 
 /// `limit` 的契约上限；`plan` 再做一次 clamp，因为越界会被对端判成 400。
 pub const MAX_LIMIT: usize = 20;
@@ -27,47 +23,23 @@ pub const MIN_LIMIT: usize = 1;
 /// 后端链的一行 —— 一家的全部静态差异；只放真实存在差异的旋钮。
 struct Row {
     kind: Kind,
-    /// 服务根地址常量，`plan` 追加各自路径（见 [`request_url`]）；SearXNG 为空串，它的端点整份来自配置。
+    /// 服务根地址常量，`plan` 追加各自路径（见 [`request_url`]）。
     endpoint: &'static str,
-    /// 这家在 `config.json` 的 `websearch` 段里读哪个键取密钥（`None` = 不读密钥，仅 SearXNG）。
-    key_field: Option<&'static str>,
-    /// 没有密钥时是否仍留在链上：`true` 只给「本来就不需要密钥」的后端（仅 searxng），绝不用于「猜它可能免 key」。
-    keyless: bool,
+    /// 这家在 `config.json` 的 `websearch` 段里读哪个键取密钥。
+    key_field: &'static str,
 }
 
-/// 后端链的唯一真值，顺序即链序：已配 key 的 provider（deepseek → tavily → bocha → firecrawl）→ searxng。
+/// 后端链的唯一真值，顺序即链序：tavily → deepseek。
 const TABLE: &[Row] = &[
-    Row {
-        kind: Kind::Deepseek,
-        endpoint: DEEPSEEK_ROOT,
-        key_field: Some("deepseek_key"),
-        keyless: false,
-    },
     Row {
         kind: Kind::Tavily,
         endpoint: TAVILY_ROOT,
-        key_field: Some("tavily_key"),
-        keyless: false,
+        key_field: "tavily_key",
     },
     Row {
-        kind: Kind::Bocha,
-        endpoint: BOCHA_ROOT,
-        key_field: Some("bocha_key"),
-        keyless: false,
-    },
-    Row {
-        kind: Kind::Firecrawl,
-        endpoint: FIRECRAWL_ROOT,
-        key_field: Some("firecrawl_key"),
-        // 官方 API 要求 `Authorization: Bearer`（无 key 回 401 "The API key was not provided"），没配就构造期剔除。
-        keyless: false,
-    },
-    Row {
-        kind: Kind::Searxng,
-        endpoint: "",
-        key_field: None,
-        // searxng 不需要密钥；它的「凭证」是实例地址，缺席时下面那条端点分支就剔了它。
-        keyless: true,
+        kind: Kind::Deepseek,
+        endpoint: DEEPSEEK_ROOT,
+        key_field: "deepseek_key",
     },
 ];
 
@@ -76,37 +48,18 @@ fn non_empty(raw: Option<&str>) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// 由 [`TABLE`] + `config.json` 的 `websearch` 段解析出一条冻结的链：未配的行在这一步剔除，故零配置时链为空、`degraded_hint` 可达。
+/// 由 [`TABLE`] + `config.json` 的 `websearch` 段解析出一条冻结的链：未配 key 的行在这一步剔除，故零配置时链为空、`degraded_hint` 可达。
 pub fn resolve_backends(cfg: &WebSearchConfig) -> Vec<Backend> {
     let mut chain: Vec<Backend> = Vec::with_capacity(TABLE.len());
 
     for row in TABLE {
-        // ① 端点：SearXNG 的端点必须来自配置，缺席即整行剔除。
-        let endpoint = if row.kind == Kind::Searxng {
-            match non_empty(cfg.searxng_url.as_deref()) {
-                Some(value) => value,
-                None => continue,
-            }
-        } else {
-            row.endpoint.to_string()
-        };
-
-        // ② 密钥：没 key 字段 = 这家不读密钥；配了字段但值为空 ⇒ 这一行剔除。
-        let key = match row.key_field {
-            Some(field) => match non_empty(cfg.key_for(field)) {
-                Some(value) => Some(value),
-                None => continue,
-            },
-            None => None,
-        };
-        if key.is_none() && !row.keyless {
+        let Some(key) = non_empty(cfg.key_for(row.key_field)) else {
             continue;
-        }
-
+        };
         chain.push(Backend {
             kind: row.kind,
-            endpoint,
-            key,
+            endpoint: row.endpoint.to_string(),
+            key: Some(key),
         });
     }
 
@@ -119,14 +72,11 @@ pub fn resolve_backends(cfg: &WebSearchConfig) -> Vec<Backend> {
 pub fn kind_slug(kind: Kind) -> &'static str {
     match kind {
         Kind::Deepseek => "deepseek",
-        Kind::Searxng => "searxng",
         Kind::Tavily => "tavily",
-        Kind::Bocha => "bocha",
-        Kind::Firecrawl => "firecrawl",
     }
 }
 
-/// 拼 `根 + 路径`：已带该后缀就不重复追加（去尾斜杠后比），查询串与片段一律清掉 —— 否则用户贴进来的 `?q=旧词` 会让 Flask 取到第一个 `q`，搜索静默跑在旧词上。
+/// 拼 `根 + 路径`：已带该后缀就不重复追加（去尾斜杠后比），查询字符串与片段一律清掉。
 fn join(root: &str, path: &str) -> String {
     let Ok(mut url) = Url::parse(root.trim()) else {
         return format!("{}{path}", root.trim_end_matches('/'));
@@ -152,34 +102,28 @@ fn join(root: &str, path: &str) -> String {
 fn request_url(b: &Backend) -> String {
     match b.kind {
         Kind::Deepseek => join(&b.endpoint, "/v1/tools/search"),
-        // SearXNG 的 API 路径固定是 `/search`（自建实例常在 http://127.0.0.1:8888）。
-        Kind::Searxng => join(&b.endpoint, "/search"),
         Kind::Tavily => join(&b.endpoint, "/search"),
-        Kind::Bocha => join(&b.endpoint, "/v1/web-search"),
-        Kind::Firecrawl => join(&b.endpoint, "/v2/search"),
     }
 }
 
-/// 需要密钥那几家的统一检查：`None` 只可能来自手工构造的 `Backend`，故给可执行文案而不 panic。
+/// 密钥检查：`None` 只可能来自手工构造的 `Backend`，故给可执行文案而不 panic。
 fn require_key(b: &Backend) -> Result<&str, String> {
     b.key.as_deref().ok_or_else(|| {
-        let field = key_field_of(b.kind);
-        match field {
-            Some(field) => format!(
-                "{} 需要 API key（config.json 的 websearch.{field} 未配置或为空）",
-                kind_slug(b.kind)
-            ),
-            None => format!("{} 需要 API key（未配置）", kind_slug(b.kind)),
-        }
+        format!(
+            "{} 需要 API key（config.json 的 websearch.{} 未配置或为空）",
+            kind_slug(b.kind),
+            key_field_of(b.kind)
+        )
     })
 }
 
-/// 这家在 `websearch` 段里读哪个键取密钥（`None` = 不读，只有 SearXNG）。
-fn key_field_of(kind: Kind) -> Option<&'static str> {
+/// 这家在 `websearch` 段里读哪个键取密钥。
+fn key_field_of(kind: Kind) -> &'static str {
     TABLE
         .iter()
         .find(|row| row.kind == kind)
-        .and_then(|row| row.key_field)
+        .map(|row| row.key_field)
+        .unwrap_or("")
 }
 
 /// `limit` 的 clamp（见 [`MIN_LIMIT`] / [`MAX_LIMIT`]）。
@@ -194,7 +138,7 @@ fn bearer(req: RequestBuilder, key: &str) -> Result<RequestBuilder, String> {
     Ok(req.header(AUTHORIZATION, value))
 }
 
-/// 按 `kind` 穷尽分派构造请求（纯函数，不 send）：SearXNG `GET /search?q=&format=json`（无鉴权、无 `limit`）、DeepSeek `POST /v1/tools/search`、Tavily `POST /search`、Bocha `POST /v1/web-search`、Firecrawl `POST /v2/search`，后四家均需 `Authorization: Bearer`。
+/// 按 `kind` 穷尽分派构造请求（纯函数，不 send）：DeepSeek `POST /v1/tools/search`、Tavily `POST /search`，均需 `Authorization: Bearer`。
 pub fn plan(
     client: &Client,
     b: &Backend,
@@ -205,15 +149,6 @@ pub fn plan(
     let url = request_url(b);
 
     match b.kind {
-        Kind::Searxng => {
-            let mut url = Url::parse(&url).map_err(|e| {
-                format!("searxng 实例地址非法：`{url}`（{e}）—— 检查 config.json 的 websearch.searxng_url")
-            })?;
-            url.query_pairs_mut()
-                .append_pair("q", query)
-                .append_pair("format", "json");
-            Ok(client.get(url))
-        }
         Kind::Deepseek => bearer(
             client.post(url).json(&json!({
                 "query": query,
@@ -230,28 +165,12 @@ pub fn plan(
             })),
             require_key(b)?,
         ),
-        Kind::Bocha => bearer(
-            client.post(url).json(&json!({
-                "query": query,
-                "count": limit,
-                "summary": false,
-            })),
-            require_key(b)?,
-        ),
-        Kind::Firecrawl => bearer(
-            client.post(url).json(&json!({
-                "query": query,
-                "limit": limit,
-            })),
-            // 官方 API 要求 `Authorization`，不带只换回 401；这里能给出「改哪个配置键」的可执行文案，不猜它可能免 key。
-            require_key(b)?,
-        ),
     }
 }
 
 // ---------- 响应映射 ----------
 
-/// 一条搜索命中 —— 五家的响应最终都收敛到 `title` / `url` / `snippet` 三个字段（跨家不可比的 `score` 之类不收）。
+/// 一条搜索命中 —— 各家的响应最终都收敛到 `title` / `url` / `snippet` 三个字段（跨家不可比的 `score` 之类不收）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHit {
     pub title: String,
@@ -273,20 +192,12 @@ fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
-/// `code` 字段：接受数字，也接受数字**字符串**（部分网关会把 `200` 序列化成 `"200"`）。
-fn code_of(v: &Value) -> Option<i64> {
-    let raw = v.get("code")?;
-    raw.as_i64()
-        .or_else(|| raw.as_str().and_then(|s| s.trim().parse().ok()))
-}
-
 /// 在若干候选路径里找第一个数组（容纳同一家的多个 API 版本）；数组缺失/`null`/非数组 ⇒ `None`（链继续），**不是**空结果（链停）。
 fn take_array<'a>(v: &'a Value, paths: &[&[&str]]) -> Option<&'a [Value]> {
     paths
         .iter()
         .find_map(|path| dig(v, path).and_then(Value::as_array).map(Vec::as_slice))
 }
-
 /// 一组结果对象 → `Vec<SearchHit>`：非对象元素与 `url` 为空的条目跳过，`title`/`snippet` 缺失给空串，未知字段忽略。
 fn map_hits(
     items: &[Value],
@@ -303,7 +214,7 @@ fn map_hits(
             continue;
         };
         let title = str_field(item, title_key).unwrap_or_default();
-        // `snippet_keys` 多选一：Bocha 的 `summary` 只在请求 `summary:true` 时才有，留作兜底。
+        // `snippet_keys` 多选一：`summary` 与 `snippet` 两者取先出现的。
         let snippet = snippet_keys
             .iter()
             .find_map(|key| str_field(item, key))
@@ -331,43 +242,14 @@ fn brief(v: &Value) -> String {
     v.to_string()
 }
 
-/// SearXNG 的 JSON 前提检查：`search.formats` 没开 `json` 时它回 **`200 + text/html`**，故先查 `Content-Type`，非 JSON 直接给出「去开 json」的修复指引。
-fn ensure_json_ctype(ctype: Option<&str>) -> Result<(), String> {
-    let essence = ctype
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if essence == "application/json" || essence.ends_with("+json") {
-        return Ok(());
-    }
-    let seen = match ctype {
-        Some(c) if !c.trim().is_empty() => c.trim().to_string(),
-        _ => "<no Content-Type>".to_string(),
-    };
-    Err(format!(
-        "searxng returned {seen} — enable `json` in search.formats (settings.yml)"
-    ))
-}
-
-/// 响应映射（纯函数）：只看 `Content-Type` 与正文（非 2xx 已在 [`crate::fetch_capped`] 变成 [`crate::FetchError::Status`]），但 2xx 正文里各家自己的错误字段仍要认领。
-pub fn parse(kind: Kind, ctype: Option<&str>, body: &str) -> Result<Vec<SearchHit>, String> {
-    // SearXNG 必须先查 ctype：HTML 一定能证明 json 没开，顺序写反就变成误导性的「不是合法 JSON」。
-    if kind == Kind::Searxng {
-        ensure_json_ctype(ctype)?;
-    }
-
+/// 响应映射（纯函数）：只看正文（非 2xx 已在 [`crate::fetch_capped`] 变成 [`crate::FetchError::Status`]），但 2xx 正文里各家自己的错误字段仍要认领。
+pub fn parse(kind: Kind, body: &str) -> Result<Vec<SearchHit>, String> {
     let value: Value = serde_json::from_str(body)
         .map_err(|e| format!("{} 返回的不是合法 JSON：{e}", kind_slug(kind)))?;
 
     match kind {
         Kind::Deepseek => deepseek_hits(&value),
-        Kind::Searxng => searxng_hits(&value),
         Kind::Tavily => tavily_hits(&value),
-        Kind::Bocha => bocha_hits(&value),
-        Kind::Firecrawl => firecrawl_hits(&value),
     }
 }
 
@@ -382,13 +264,6 @@ fn deepseek_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
     Err("deepseek 响应缺少 results 数组".to_string())
 }
 
-/// SearXNG：`results[]{title, url, content}`（正文键是 `content` 不是 `snippet`）；`unresponsive_engines` 等一律忽略。
-fn searxng_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
-    let items = take_array(v, &[&["results"]])
-        .ok_or_else(|| "searxng 响应缺少 results 数组".to_string())?;
-    Ok(map_hits(items, "title", "url", &["content"]))
-}
-
 /// Tavily：`results[]{title, url, content}`；错误形态 `{"detail":{"error":…}}`（未核，故判据宽松：多认一个错误只是多试一家）。
 fn tavily_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
     if let Some(items) = take_array(v, &[&["results"]]) {
@@ -398,34 +273,6 @@ fn tavily_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
         return Err(format!("tavily detail: {}", brief(detail)));
     }
     Err("tavily 响应缺少 results 数组".to_string())
-}
-
-/// Bocha：`data.webPages.value[]{name, url, snippet, summary}`（也兼容不带 `data` 信封的形态，故候选路径两条）；`code` 存在且非 200 即报错，不存在则不假设。
-fn bocha_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
-    if let Some(code) = code_of(v)
-        && code != 200
-    {
-        let msg = str_field(v, "msg").unwrap_or_else(|| "(响应里没有 msg)".to_string());
-        return Err(format!("bocha code={code}: {msg}"));
-    }
-    let items = take_array(v, &[&["data", "webPages", "value"], &["webPages", "value"]])
-        .ok_or_else(|| "bocha 响应缺少 data.webPages.value 数组".to_string())?;
-    // `snippet` 优先，`summary` 兜底（我们请求的是 `summary:false`，正常只有前者）。
-    Ok(map_hits(items, "name", "url", &["snippet", "summary"]))
-}
-
-/// Firecrawl：`data.web[]{title, url, description}`（v2），同时收 v1 的 `data[]`；错误形态 `{"success": false, "error": …}`（未核，故宽松认领）。
-fn firecrawl_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
-    if v.get("success").and_then(Value::as_bool) == Some(false) {
-        let why = v
-            .get("error")
-            .map(brief)
-            .unwrap_or_else(|| "(响应里没有 error)".to_string());
-        return Err(format!("firecrawl success=false: {why}"));
-    }
-    let items = take_array(v, &[&["data", "web"], &["data"]])
-        .ok_or_else(|| "firecrawl 响应缺少 data.web 数组".to_string())?;
-    Ok(map_hits(items, "title", "url", &["description"]))
 }
 
 #[cfg(test)]
@@ -440,8 +287,8 @@ mod tests {
             "https://api.tavily.com/search"
         );
         assert_eq!(
-            join("https://api.bochaai.com/", "/v1/web-search"),
-            "https://api.bochaai.com/v1/web-search"
+            join("https://api.deepseek.com", "/v1/tools/search"),
+            "https://api.deepseek.com/v1/tools/search"
         );
     }
 
@@ -449,42 +296,39 @@ mod tests {
     #[test]
     fn test_join_does_not_double_the_suffix() {
         assert_eq!(
-            join("https://searx.be/search", "/search"),
-            "https://searx.be/search"
+            join("https://api.tavily.com/search", "/search"),
+            "https://api.tavily.com/search"
         );
         assert_eq!(
-            join("https://searx.be/search/", "/search"),
-            "https://searx.be/search"
+            join("https://api.tavily.com/search/", "/search"),
+            "https://api.tavily.com/search"
         );
     }
 
-    /// 子路径原样保留 —— 实例常挂在 `https://example.com/searxng` 下。
+    /// 子路径原样保留。
     #[test]
     fn test_join_keeps_subpath_prefix() {
         assert_eq!(
-            join("https://example.com/searxng", "/search"),
-            "https://example.com/searxng/search"
+            join("https://example.com/proxy", "/search"),
+            "https://example.com/proxy/search"
         );
     }
 
-    /// 用户把浏览器里那条地址整条贴进来：残留的 `q` 必须丢掉，否则 Flask 取第一个 `q`。
+    /// 用户把带查询串 / 片段的地址整条贴进来：一律清掉。
     #[test]
     fn test_join_drops_pasted_query_and_fragment() {
         assert_eq!(
-            join(
-                "https://searx.be/search?q=old+browsing+query&format=html",
-                "/search"
-            ),
-            "https://searx.be/search"
+            join("https://api.tavily.com/search?q=old&format=html", "/search"),
+            "https://api.tavily.com/search"
         );
         assert_eq!(
-            join("https://searx.be/search#results", "/search"),
-            "https://searx.be/search"
+            join("https://api.tavily.com/search#results", "/search"),
+            "https://api.tavily.com/search"
         );
         // 查询串存在时**仍然**要能认出「后缀已在」（不能拼成 `…?q=x/search`）。
         assert_eq!(
-            join("https://searx.be/api/search?q=x", "/search"),
-            "https://searx.be/api/search"
+            join("https://api.tavily.com/api/search?q=x", "/search"),
+            "https://api.tavily.com/api/search"
         );
     }
 
@@ -492,44 +336,20 @@ mod tests {
     #[test]
     fn test_join_falls_back_for_non_url_root() {
         assert_eq!(join("", "/search"), "/search");
-        assert_eq!(join("searx.local/", "/search"), "searx.local/search");
-    }
-
-    /// 粘贴事故的端到端形态：`plan` 产出的 URL 里 `q` 只出现一次且是我们传的那个。
-    #[test]
-    fn test_plan_searxng_from_pasted_browser_url_has_exactly_one_query() {
-        let client = Client::new();
-        let backend = Backend {
-            kind: Kind::Searxng,
-            endpoint: "https://searx.be/search?q=old+browsing+query&format=html".to_string(),
-            key: None,
-        };
-
-        let url = plan(&client, &backend, "rust error handling", 3)
-            .expect("plan")
-            .build()
-            .expect("build")
-            .url()
-            .to_string();
-
-        assert_eq!(
-            url, "https://searx.be/search?q=rust+error+handling&format=json",
-            "陈旧的 `q` 必须被清掉（否则搜索跑在旧查询词上）"
-        );
-        assert_eq!(url.matches("q=").count(), 1, "`q` 只能出现一次：{url}");
+        assert_eq!(join("tavily.local/", "/search"), "tavily.local/search");
     }
 
     /// 手工构造的无 key `Backend` 拿到的是点名 `config.json` 键的可执行文案。
     #[test]
-    fn test_plan_firecrawl_without_key_names_the_config_field() {
+    fn test_plan_without_key_names_the_config_field() {
         let client = Client::new();
         let backend = Backend {
-            kind: Kind::Firecrawl,
-            endpoint: FIRECRAWL_ROOT.to_string(),
+            kind: Kind::Deepseek,
+            endpoint: DEEPSEEK_ROOT.to_string(),
             key: None,
         };
 
         let err = plan(&client, &backend, "rust", 3).expect_err("无 key 必须构造期报错");
-        assert!(err.contains("websearch.firecrawl_key"), "{err}");
+        assert!(err.contains("websearch.deepseek_key"), "{err}");
     }
 }

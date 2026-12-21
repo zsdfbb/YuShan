@@ -301,7 +301,7 @@ pub fn set_websearch(
     }
 }
 
-/// 当前搜索后端链的可读串（`tavily → deepseek`；空链 ⇒ `(none)`）。
+/// 当前搜索后端链的可读串（`tavily → deepseek → yuanbao`；空链 ⇒ `(none)`）。
 fn chain_text(web: &ys_tools_web::WebConfig) -> String {
     let names: Vec<&str> = web
         .backends()
@@ -1199,6 +1199,26 @@ mod tests {
                 .unwrap()
                 .contains("tavily_key")
         );
+        // ③ 元宝键同样走完写盘 + 内存 + 热生效。
+        let out = set_websearch(&mut config, &web, "yuanbao_key", " sk-yb ");
+        assert!(out[0].contains("Saved yuanbao_key"), "{out:?}");
+        assert!(out[0].contains("yuanbao"), "回显链应含 yuanbao：{out:?}");
+        assert_eq!(config.websearch().yuanbao_key.as_deref(), Some("sk-yb"));
+        assert_eq!(
+            web.backends()
+                .into_iter()
+                .map(|b| b.kind)
+                .collect::<Vec<_>>(),
+            vec![ys_tools_web::Kind::Yuanbao],
+            "热生效：链里应有 yuanbao"
+        );
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("yuanbao_key = \"sk-yb\""),
+            "应写进 config.toml"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

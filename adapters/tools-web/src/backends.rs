@@ -12,6 +12,8 @@ use crate::{Backend, KeySpec, Kind, WebSearchConfig};
 const DEEPSEEK_ROOT: &str = "https://api.deepseek.com";
 /// Tavily 服务根（`plan` 追加 `/search`）。
 const TAVILY_ROOT: &str = "https://api.tavily.com";
+/// 元宝搜索（腾讯云 SearchPro，服务 API KEY 方式）服务根（`plan` 追加 `/SearchPro`）。
+const YUANBAO_ROOT: &str = "https://api.wsa.cloud.tencent.com";
 
 /// `limit` 的契约上限；`plan` 再做一次 clamp，因为越界会被对端判成 400。
 pub const MAX_LIMIT: usize = 20;
@@ -29,7 +31,7 @@ struct Row {
     key_field: &'static str,
 }
 
-/// 后端链的唯一真值，顺序即链序：tavily → deepseek。
+/// 后端链的唯一真值，顺序即链序：tavily → deepseek → yuanbao。
 const TABLE: &[Row] = &[
     Row {
         kind: Kind::Tavily,
@@ -41,13 +43,18 @@ const TABLE: &[Row] = &[
         endpoint: DEEPSEEK_ROOT,
         key_field: "deepseek_key",
     },
+    Row {
+        kind: Kind::Yuanbao,
+        endpoint: YUANBAO_ROOT,
+        key_field: "yuanbao_key",
+    },
 ];
 
 /// `[websearch]` 段键表：由 [`TABLE`] 派生（顺序即链序），供 UI / app 列搜索后端字段。
 const DERIVED_KEY_SPECS: [KeySpec; TABLE.len()] = derive_key_specs();
 pub const KEY_SPECS: &[KeySpec] = &DERIVED_KEY_SPECS;
 
-/// 由 [`TABLE`] 逐行推出键表：字段名取 `key_field`，`is_url` 恒 false（两家都是 key 形态）。
+/// 由 [`TABLE`] 逐行推出键表：字段名取 `key_field`，`is_url` 恒 false（三家都是 key 形态）。
 const fn derive_key_specs() -> [KeySpec; TABLE.len()] {
     let mut out = [KeySpec {
         field: "",
@@ -94,6 +101,7 @@ pub fn kind_slug(kind: Kind) -> &'static str {
     match kind {
         Kind::Deepseek => "deepseek",
         Kind::Tavily => "tavily",
+        Kind::Yuanbao => "yuanbao",
     }
 }
 
@@ -124,6 +132,7 @@ fn request_url(b: &Backend) -> String {
     match b.kind {
         Kind::Deepseek => join(&b.endpoint, "/v1/tools/search"),
         Kind::Tavily => join(&b.endpoint, "/search"),
+        Kind::Yuanbao => join(&b.endpoint, "/SearchPro"),
     }
 }
 
@@ -186,7 +195,23 @@ pub fn plan(
             })),
             require_key(b)?,
         ),
+        Kind::Yuanbao => bearer(
+            client.post(url).json(&json!({
+                "Query": query,
+                "Cnt": yuanbao_cnt(limit),
+                "NeedContent": false,
+            })),
+            require_key(b)?,
+        ),
     }
+}
+
+/// 元宝 `Cnt` 只接受 10/20/30/40/50：取最小的合法档 ≥ limit（8→10、11→20、超过 50 归 50）。
+fn yuanbao_cnt(limit: usize) -> usize {
+    [10usize, 20, 30, 40, 50]
+        .into_iter()
+        .find(|&c| c >= limit)
+        .unwrap_or(50)
 }
 
 // ---------- 响应映射 ----------
@@ -271,6 +296,7 @@ pub fn parse(kind: Kind, body: &str) -> Result<Vec<SearchHit>, String> {
     match kind {
         Kind::Deepseek => deepseek_hits(&value),
         Kind::Tavily => tavily_hits(&value),
+        Kind::Yuanbao => yuanbao_hits(&value),
     }
 }
 
@@ -294,6 +320,51 @@ fn tavily_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
         return Err(format!("tavily detail: {}", brief(detail)));
     }
     Err("tavily 响应缺少 results 数组".to_string())
+}
+
+/// 元宝搜索：`Response.Pages` 是 JSON 文本数组（每条需二次解析）；错误信封在 `Response.Error` 或顶层 `Error`，`Msg` 带业务提示。
+fn yuanbao_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
+    let response = v.get("Response").unwrap_or(v);
+    if let Some(err) = response.get("Error").or_else(|| v.get("Error")) {
+        return Err(format!("yuanbao error: {}", brief(err)));
+    }
+    let Some(raw_pages) = response.get("Pages") else {
+        if let Some(msg) = response
+            .get("Msg")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(format!("yuanbao msg: {msg}"));
+        }
+        return Err("yuanbao 响应缺少 Response.Pages 数组".to_string());
+    };
+    let Some(pages) = raw_pages.as_array() else {
+        return Err("yuanbao 响应缺少 Response.Pages 数组".to_string());
+    };
+    let mut hits = Vec::with_capacity(pages.len());
+    for page in pages {
+        let Some(text) = page.as_str() else { continue };
+        let Ok(item) = serde_json::from_str::<Value>(text) else {
+            continue;
+        };
+        if !item.is_object() {
+            continue;
+        }
+        let Some(url) = str_field(&item, "url").filter(|u| !u.trim().is_empty()) else {
+            continue;
+        };
+        let title = str_field(&item, "title").unwrap_or_default();
+        let passage = str_field(&item, "passage").unwrap_or_default();
+        let content = str_field(&item, "content").unwrap_or_default();
+        let snippet = if passage.is_empty() { content } else { passage };
+        hits.push(SearchHit {
+            title,
+            url,
+            snippet,
+        });
+    }
+    Ok(hits)
 }
 
 #[cfg(test)]
@@ -358,6 +429,26 @@ mod tests {
     fn test_join_falls_back_for_non_url_root() {
         assert_eq!(join("", "/search"), "/search");
         assert_eq!(join("tavily.local/", "/search"), "tavily.local/search");
+    }
+
+    /// 元宝 `Cnt`：只接受 10/20/30/40/50，取最小合法档 ≥ limit；超过上限归 50。
+    #[test]
+    fn test_yuanbao_cnt_picks_the_smallest_valid_tier() {
+        for (asked, want) in [
+            (1usize, 10),
+            (10, 10),
+            (11, 20),
+            (20, 20),
+            (21, 30),
+            (30, 30),
+            (31, 40),
+            (40, 40),
+            (41, 50),
+            (50, 50),
+            (51, 50),
+        ] {
+            assert_eq!(yuanbao_cnt(asked), want, "limit={asked}");
+        }
     }
 
     /// 手工构造的无 key `Backend` 拿到的是点名 `config.toml` 键的可执行文案。

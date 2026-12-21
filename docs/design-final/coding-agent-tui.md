@@ -713,7 +713,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 - `model_retry` / `model_timeout` 是**回合 / 进程属性**，落顶层对象段，**不做「按 model 的 map」**（同 `max_rounds` 的理由：重试 / 超时不属于某个 model 的方言）。
 
   **搜索后端（ADR-0083）**：`Config::websearch() -> &WebSearchConfig` 读顶层对象段 `websearch`
-  （`deepseek_key` / `tavily_key`，全可选，缺省 = 该家不进链），
+  （`deepseek_key` / `tavily_key` / `yuanbao_key`，全可选，缺省 = 该家不进链），
   由 `main.rs::assemble_startup` 经 `WebConfig::from_config` 注入；**不读环境变量**。
 
 ### 11.2 limits 注入（`apps/ys-agent/src/main.rs`）

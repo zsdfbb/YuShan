@@ -22,7 +22,7 @@
 //! - [`WebConfig::offline`] —— HTTP 栈不可用；工具**仍注册**，降级发生在**调用期**
 //!
 //! **搜索后端不再读环境变量**：只认 `~/.yushan/config.toml` 的 `[websearch]` 段
-//! （段内键全部可选：`deepseek_key` / `tavily_key`）。
+//! （段内键全部可选：`deepseek_key` / `tavily_key` / `yuanbao_key`）。
 //!
 //! # 两条硬约束
 //!
@@ -83,6 +83,7 @@ pub use reqwest::Url;
 pub enum Kind {
     Deepseek,
     Tavily,
+    Yuanbao,
 }
 
 /// `config.toml` 的 `[websearch]` 段（**搜索后端的唯一配置源**）。字段全可选，未给 = 那家不进链。
@@ -92,6 +93,8 @@ pub struct WebSearchConfig {
     pub deepseek_key: Option<String>,
     /// Tavily API key。
     pub tavily_key: Option<String>,
+    /// 腾讯云元宝搜索（SearchPro）服务 API KEY。
+    pub yuanbao_key: Option<String>,
 }
 
 /// `config.toml` 的 `[websearch]` 段的一个键：`field` 即段内键名，`is_url` 标记值是否为 URL。
@@ -109,6 +112,7 @@ impl WebSearchConfig {
         let raw = match field {
             "deepseek_key" => self.deepseek_key.as_deref(),
             "tavily_key" => self.tavily_key.as_deref(),
+            "yuanbao_key" => self.yuanbao_key.as_deref(),
             _ => None,
         };
         raw.map(str::trim).filter(|s| !s.is_empty())
@@ -248,7 +252,7 @@ impl WebConfig {
         if self.backends().is_empty() {
             issues.push(
                 "未配置任何搜索后端：websearch 不可用。请在 ~/.yushan/config.toml 的 \
-                 [websearch] 段配置 deepseek_key / tavily_key 之一"
+                 [websearch] 段配置 deepseek_key / tavily_key / yuanbao_key 之一"
                     .to_string(),
             );
         }
@@ -437,7 +441,7 @@ mod tests {
         );
         assert!(web.client().is_some(), "正常环境下 HTTP 栈应可初始化");
 
-        // 两家都需 key，一个都没配 ⇒ 什么都不猜。
+        // 三家都需 key，一个都没配 ⇒ 什么都不猜。
         assert!(
             web.backends().is_empty(),
             "零配置（`websearch` 段全空）⇒ 链为空：{:?}",
@@ -450,7 +454,9 @@ mod tests {
             .expect("零配置 ⇒ 链为空 ⇒ 必须有提示（否则用户一句提示都看不到）");
         assert!(hint.contains("未配置任何搜索后端"), "{hint}");
         assert!(
-            hint.contains("config.toml") && hint.contains("tavily_key"),
+            hint.contains("config.toml")
+                && hint.contains("tavily_key")
+                && hint.contains("yuanbao_key"),
             "提示要能回答「下一步配什么」（指向 config.toml 的 [websearch] 段）：{hint}"
         );
         assert!(
@@ -825,18 +831,18 @@ mod tests {
         assert_eq!(web.degraded_hint(), None, "链非空且 client 可用 ⇒ 无提示");
     }
 
-    /// `KEY_SPECS` 由 `TABLE` 派生：两项、顺序即链序（Tavily → DeepSeek）。
+    /// `KEY_SPECS` 由 `TABLE` 派生：三项、顺序即链序（Tavily → DeepSeek → Yuanbao）。
     #[test]
     fn test_key_specs_derived_from_table() {
         let fields: Vec<&str> = KEY_SPECS.iter().map(|s| s.field).collect();
         assert_eq!(
             fields,
-            vec!["tavily_key", "deepseek_key"],
+            vec!["tavily_key", "deepseek_key", "yuanbao_key"],
             "键表必须由 TABLE 派生（顺序即链序）"
         );
         assert!(
             KEY_SPECS.iter().all(|s| !s.is_url),
-            "两家都是 key 形态，没有 URL 形态的键"
+            "三家都是 key 形态，没有 URL 形态的键"
         );
         assert_eq!(
             WebSearchConfig::key_specs(),
@@ -851,6 +857,7 @@ mod tests {
         let cfg = WebSearchConfig {
             deepseek_key: Some("d".into()),
             tavily_key: Some("t".into()),
+            yuanbao_key: Some("y".into()),
         };
         for spec in KEY_SPECS {
             assert!(

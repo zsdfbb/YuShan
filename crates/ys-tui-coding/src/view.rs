@@ -366,7 +366,7 @@ impl CodingView {
             provider: Some("deepseek".into()),
             model: Some("deepseek-chat".into()),
             logged_in_providers: vec!["deepseek".into()],
-            // 两个搜索后端：一个已配、一个未配。
+            // 三个搜索后端：一个已配、两个未配。
             search_backends: vec![
                 SearchBackendEntry {
                     name: "tavily_key".into(),
@@ -375,6 +375,11 @@ impl CodingView {
                 },
                 SearchBackendEntry {
                     name: "deepseek_key".into(),
+                    configured: false,
+                    is_url: false,
+                },
+                SearchBackendEntry {
+                    name: "yuanbao_key".into(),
                     configured: false,
                     is_url: false,
                 },

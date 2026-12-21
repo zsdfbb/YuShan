@@ -1,4 +1,4 @@
-# `tests/fixtures/` —— 两家搜索后端的冻结响应
+# `tests/fixtures/` —— 三家搜索后端的冻结响应
 
 > **状态：按官方文档手写，未经真实响应校验。**
 > 采集脚本 `tests/harvest.rs` 存在的唯一目的，就是把它们**替换成真的**
@@ -24,7 +24,7 @@
 `headers` 只保留解析用得上的那些（手写件里只有 `content-type`）。
 `harvest` 会写入**对端真实返回的响应头**，但**排除 `set-cookie`**（唯一会带会话信息的一项）。
 
-## 二、7 份 fixture 与各自覆盖的解析分支
+## 二、10 份 fixture 与各自覆盖的解析分支
 
 | 文件 | 模拟的响应 | 覆盖的解析分支 | `parse()` 期望 |
 |---|---|---|---|
@@ -35,6 +35,9 @@
 | `tavily_empty.json` | `200`，`results: []` | 空结果 | `Ok(0 条)` |
 | `tavily_missing_results.json` | `200`，**没有 `results`**（只有一个网关式的 `error` 字段） | ★ **「形状不对」≠「空结果」**：`take_array` 取不到数组 → `Err`（链**继续**试下一家，而不是提前停） | `Err`，且文案含 `results` |
 | `tavily_error.json` | **`401`** + `{"detail":{...}}` | 错误信封识别（`detail`）；**状态码这一层 `parse` 看不到**（`fetch_capped` 已拦 4xx） | `Err`，文案含 `Unauthorized` |
+| `yuanbao_ok.json` | `200 + application/json` | `Response.Pages[]` 是 JSON 文本数组，需二次解析；`passage` 优先、`content` 回退；空 url 条目跳过；`site`/`score`/`date` 忽略 | `Ok(2 条)` |
+| `yuanbao_empty.json` | `200`，`Response.Pages: []` | 空结果 | `Ok(0 条)` |
+| `yuanbao_error.json` | **`401`** + `Response.Error.{Code,Message}` | 错误信封识别（`Code` + `Message`）；**状态码这一层 `parse` 看不到** | `Err`，文案含 `UnauthorizedOperation` |
 
 ### 刻意**没有**覆盖的形态（以及理由）
 
@@ -46,23 +49,27 @@
 > （见 `tavily_missing_results.json`）—— 它**不是**空结果：`Err` 让链**继续**试下一家，
 > 「空结果」会让链**停**（设计 §1.2）。
 
-## 三、两家响应形状的置信度（诚实标注）
+## 三、三家响应形状的置信度（诚实标注）
 
 | backend | 字段路径 | 结论 | 依据 |
 |---|---|---|---|
 | DeepSeek | `results[]{title, url, snippet, summary}` | **响应字段已核、错误信封未核** | 响应字段来自官方 Search API 文档给出的完整响应样例（含 `rerank_score`/`content`/`site_name`/`date`/`authority` 等）；错误信封按官方 OpenAI 兼容格式 `{"error":{"message",...}}` 书写，**未经真实响应校验** |
 | Tavily | `results[]{title, url, content}` | **已核** | 官方文档与 SDK 示例一致（`response["results"]` 的 `title`/`url`/`content`）。**错误体 `{"detail": {...}}` 未核**：文档没给错误 schema，依据是 SDK 与社区报错样例 |
+| 元宝搜索 | `Response.Pages[]`（JSON 文本）里 `title, url, passage, content` | **按官方文档手写，未经真实响应校验** | 官方 SearchPro 文档与 API KEY 接入页的输出示例（`Response.Pages` 字符串数组、`passage`/`content`/`score`/`date`/`site`）；`Response.Error.{Code,Message}` 来自错误码表 |
 
 ## 四、怎么换成真的（`tests/harvest.rs`）
 
 ```bash
 # 一条命令跑全部（缺哪个键就红哪一条，红的文案告诉你要配什么）
-~/.yushan/config.json 里加一段：
-# "websearch": { "deepseek_key": "sk-…", "tavily_key": "tvly-…" }
+~/.yushan/config.toml 里加一段：
+[websearch]
+deepseek_key = "sk-…"
+tavily_key = "tvly-…"
+yuanbao_key = "sk-…"
 cargo test -p ys-tools-web --test harvest -- --ignored --nocapture
 ```
 
-- **harvest 不认环境变量**：与产品同源，只读 `~/.yushan/config.json` 的 `websearch` 段。
+- **harvest 不认环境变量**：与产品同源，只读 `~/.yushan/config.toml` 的 `websearch` 段。
 - **脚本不硬编码端点**：每家的地址都从**产品那份 `TABLE`**
   经 `resolve_backends` 取 —— 「改了表、忘了改脚本」不会再静默地继续打旧地址。
 - **不进 CI**：每个采集测试都带 `#[ignore]`（要真实 key / 真实实例 / 真实网络）。

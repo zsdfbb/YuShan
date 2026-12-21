@@ -82,7 +82,7 @@ struct RawUserConfig {
     model_retry: RawModelRetry,
     #[serde(default)]
     model_timeout: RawModelTimeout,
-    /// `websearch` 段：搜索后端的唯一配置源（两家 key）。
+    /// `websearch` 段：搜索后端的唯一配置源（三家 key）。
     #[serde(default)]
     websearch: RawWebSearch,
     /// 思考档位默认值（`config.toml` 顶层 `reasoning_effort`）。
@@ -123,6 +123,8 @@ struct RawWebSearch {
     deepseek_key: Option<serde_json::Value>,
     #[serde(default)]
     tavily_key: Option<serde_json::Value>,
+    #[serde(default)]
+    yuanbao_key: Option<serde_json::Value>,
 }
 
 /// `config.toml` 的 `compaction` 段。字段全可选，未给的用 `CompactPolicy::default()`。
@@ -627,6 +629,7 @@ impl Config {
         let slot = match field {
             "deepseek_key" => Some(&mut self.user_config.websearch.deepseek_key),
             "tavily_key" => Some(&mut self.user_config.websearch.tavily_key),
+            "yuanbao_key" => Some(&mut self.user_config.websearch.yuanbao_key),
             _ => None,
         };
         if let Some(slot) = slot {
@@ -1044,6 +1047,7 @@ fn parse_websearch(raw: RawWebSearch, log_path: Option<&Path>) -> WebSearchConfi
     WebSearchConfig {
         deepseek_key: field("websearch.deepseek_key", raw.deepseek_key),
         tavily_key: field("websearch.tavily_key", raw.tavily_key),
+        yuanbao_key: field("websearch.yuanbao_key", raw.yuanbao_key),
     }
 }
 
@@ -2861,14 +2865,15 @@ other-model = 1024
 
     // ---- websearch 段（搜索后端的唯一配置源） ----
 
-    /// 两个键逐个映射到 `WebSearchConfig`。
+    /// 三个键逐个映射到 `WebSearchConfig`。
     #[test]
     fn websearch_section_parses_all_keys() {
         let user = parse_user_config(
             r#"{
                 "websearch": {
                     "deepseek_key": "dk-1",
-                    "tavily_key": "tvly-1"
+                    "tavily_key": "tvly-1",
+                    "yuanbao_key": "yb-1"
                 }
             }"#,
         )
@@ -2879,6 +2884,7 @@ other-model = 1024
             WebSearchConfig {
                 deepseek_key: Some("dk-1".into()),
                 tavily_key: Some("tvly-1".into()),
+                yuanbao_key: Some("yb-1".into()),
             }
         );
     }

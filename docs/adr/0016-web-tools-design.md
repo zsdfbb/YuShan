@@ -18,6 +18,10 @@ accepted（2026-09-17）· **修订（2026-09-18）**：Firecrawl 由「keyless�
 `bocha_key`/`firecrawl_key`、fixture 与测试）；链序变为 `tavily → deepseek → searxng`。
 · **修订（2026-12-20 第二次）**：再移除 **SearXNG** 后端（`searxng_url`、`/search?q=&format=json` 与 `Content-Type`
 检查、`ensure_json_ctype`、fixture 与测试）；`Kind` 只剩 `Tavily` / `Deepseek`，`TABLE` 不再有免 key 行，链序为 `tavily → deepseek`。
+· **修订（2026-12-21）**：搜索链新增 **元宝搜索（腾讯云 SearchPro）**（`Kind::Yuanbao`，`TABLE` 末行，链序
+`tavily → deepseek → yuanbao`；配置键 `yuanbao_key`，仅配置时进链）。接入用**服务 API KEY 方式**（`api.wsa.cloud.tencent.com`
++ `Bearer`），**不接**标准 TC3 签名方式（需新增 `hmac`/`sha2` 依赖）；映射 `Response.Pages` 字符串数组（二次 JSON 解析），
+`passage` 优先回退 `content`，`Cnt` 按合法档 `10/20/30/40/50` 向上取。见「决策 2」与 `docs/design-final/tools-web.md`。
 
 ## 背景
 
@@ -48,7 +52,7 @@ accepted（2026-09-17）· **修订（2026-09-18）**：Firecrawl 由「keyless�
 **2. 搜索后端链：一张 `const TABLE` + `plan()`/`parse()` 两个 `match`，不建 trait**
 
 ```
-已配 key 的 provider（tavily → deepseek）
+已配 key 的 provider（tavily → deepseek → yuanbao）
 ```
 
 > **修订（2026-10-17）**：托管组第二位新增 **DeepSeek**（Tavily 之后）。该行**仅在配置 key 时进链**，未配置时在构造期剔除，

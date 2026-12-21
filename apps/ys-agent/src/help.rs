@@ -32,7 +32,7 @@ const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
 
 配置：~/.yushan/config.toml（TOML；`--config` 可换路径；旧 config.json 首次启动自动迁移）
   [providers.<name>]   api_base / api_key / model（凭证；`/login` 写入）
-  [websearch]          deepseek_key / tavily_key
+  [websearch]          deepseek_key / tavily_key / yuanbao_key
                        （各自配置才进链；`/login` 选搜索后端即可配置并热生效）
   [paths]              logs / sessions / fetched / bg / subagents / worktrees（绝对路径才收）
   [logging]            debug（默认 true）/ debug_args（none|head|full，默认 head）

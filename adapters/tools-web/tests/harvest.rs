@@ -43,6 +43,7 @@ fn websearch_config() -> WebSearchConfig {
     WebSearchConfig {
         deepseek_key: field("deepseek_key"),
         tavily_key: field("tavily_key"),
+        yuanbao_key: field("yuanbao_key"),
     }
 }
 
@@ -208,7 +209,7 @@ async fn harvest_empty(client: &Client, backend: &Backend, secrets: &[&str]) {
     freeze(backend.kind, "empty", status, &headers, &body, secrets);
 }
 
-// ---------- 两家各一个采集测试 ----------
+// ---------- 三家各一个采集测试 ----------
 
 /// DeepSeek：`POST /v1/tools/search`，`Authorization: Bearer`（端点由 [`backend_of`] 从产品的 `TABLE` 取）。
 #[tokio::test]
@@ -234,6 +235,30 @@ async fn harvest_deepseek() {
         );
     }
     freeze(Kind::Deepseek, "error", status, &headers, &body, &[&key]);
+}
+
+/// 元宝搜索：`POST /SearchPro`，`Authorization: Bearer`（服务 API KEY 方式）。
+#[tokio::test]
+#[ignore = "人工采集：需真实 key + 真实网络，不进 CI"]
+async fn harvest_yuanbao() {
+    let key = require_key("yuanbao_key");
+    let backend = backend_of(Kind::Yuanbao, Some(key.clone()));
+    let client = client();
+
+    harvest_ok_like(&client, &backend, &[&key]).await;
+    harvest_empty(&client, &backend, &[&key]).await;
+
+    // error 用例：坏 key（真 key 加后缀）采鉴权失败的形态；卫生断言仍传真 key（回显可能带出前缀）。
+    let bad = Backend {
+        key: Some(format!("{key}-invalid")),
+        ..backend.clone()
+    };
+    let req = plan(&client, &bad, "rust", 3).expect("plan");
+    let (status, headers, body) = fire(req, "yuanbao/error").await;
+    if status == 200 {
+        println!("[harvest] ⚠ yuanbao/error：坏 key 竟然 200 —— 值得看一眼正文");
+    }
+    freeze(Kind::Yuanbao, "error", status, &headers, &body, &[&key]);
 }
 
 /// Tavily：`POST /search`，`Authorization: Bearer`。

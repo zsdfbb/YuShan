@@ -10,6 +10,7 @@ mod detach;
 mod goal;
 mod goal_state;
 mod help;
+mod init;
 mod logging;
 mod memory_inject;
 mod post_turn;
@@ -103,6 +104,8 @@ enum Mode {
     Help,
     /// 打印版本后退出（`--version`，无 `-V` 别名）：一行 `<bin> <version>` 走 stdout，不读凭证、不建 debug sink 与 runtime。
     Version,
+    /// `init`：生成 / 补齐 `config.toml`（只补缺失键，不覆盖已有值）；默认启动流程**不**执行。
+    Init,
 }
 
 /// 启动期会话形态。
@@ -436,6 +439,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             model: head.model.clone(),
             worktree: None,
         }),
+        "init" => parse_init_args(&argv[idx + 1..], &head),
         "-p" => parse_task_args(argv, idx, false, &head),
         "--json" => parse_task_args(argv, idx, true, &head),
         "worktree" => {
@@ -472,6 +476,33 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             worktree: None,
         }),
     }
+}
+
+/// `init` 子命令：只接受公共 flag（`--config <path>` 等），不接受任务文本。
+fn parse_init_args(rest: &[String], head: &Flags) -> Result<Args, String> {
+    let (tail, leftover) = split_leading_flags(rest)?;
+    if let Some(extra) = leftover.first() {
+        return Err(format!(
+            "init 不接受参数：{extra}（可用：init [--config <path>]）"
+        ));
+    }
+    if tail.stats {
+        return Err("init 不接受 --stats（它只对 -p / --json 有意义）".into());
+    }
+    let mut args = Args {
+        mode: Mode::Init,
+        stats: false,
+        debug: false,
+        resume: Resume::New,
+        agent: None,
+        no_sandbox: head.no_sandbox,
+        config: head.config.clone(),
+        channel: None,
+        model: None,
+        worktree: None,
+    };
+    merge_flags(&mut args, head, tail);
+    Ok(args)
 }
 
 /// 默认的交互式 [`Args`]（无 worktree 子命令）。
@@ -3289,8 +3320,8 @@ fn build_factory(
     (factory, memory)
 }
 
-/// help / version 两个纯打印模式：在 `parse_args` 之后早退 ⇒ 不建 runtime、不读凭证、不进 TUI，且无凭证也能跑。
-fn print_early_mode(mode: &Mode) {
+/// help / version / init 三个纯打印或本地写盘模式：在 `parse_args` 之后早退 ⇒ 不建 runtime、不读凭证、不进 TUI，且无凭证也能跑。
+fn print_early_mode(mode: &Mode, config: Option<&Path>) {
     if let Mode::Help = mode {
         println!("{}", help::help_text());
         // 走进程退出的唯一落点：此时 debug sink 尚未建立，`None` 分支零副作用。
@@ -3303,6 +3334,47 @@ fn print_early_mode(mode: &Mode) {
             concat!(env!("CARGO_BIN_NAME"), " ", env!("CARGO_PKG_VERSION"))
         );
         exit_with_debug(&mut None, 0);
+    }
+    if let Mode::Init = mode {
+        let path = ys_config::ConfigPaths::resolve(config).config;
+        match init::run(&path) {
+            Ok(report) => {
+                print_init_report(&report);
+                exit_with_debug(&mut None, 0);
+            }
+            Err(e) => {
+                eprintln!("init failed: {e}");
+                exit_with_debug(&mut None, 1);
+            }
+        }
+    }
+}
+
+/// `init` 的结果人话：路径 + 做了什么（写盘之外都走 stdout，失败走 stderr）。
+fn print_init_report(report: &init::Report) {
+    match report {
+        init::Report::Created { path, options } => {
+            println!("wrote {}", path.display());
+            println!("  [websearch] 填入 tavily_key / deepseek_key 之一即可用 websearch");
+            println!("  {options} 条其余可选项以注释列出，取消行首 `#` 即生效");
+        }
+        init::Report::Updated {
+            path,
+            added_keys,
+            options,
+        } => {
+            println!("updated {}", path.display());
+            if added_keys.is_empty() {
+                println!("  [websearch] 键已齐全，未改动");
+            } else {
+                println!("  added [websearch] keys: {}", added_keys.join(", "));
+            }
+            println!("  {options} 条可选项仍为注释，取消行首 `#` 即生效");
+        }
+        init::Report::UpToDate { path } => {
+            println!("{}", path.display());
+            println!("  已包含全部可配置项，未做任何改动");
+        }
     }
 }
 
@@ -3724,7 +3796,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = parse_args(&argv)?;
 
-    print_early_mode(&args.mode);
+    print_early_mode(&args.mode, args.config.as_deref());
 
     let (paths, channel, mut config) = init_startup_paths_and_config(&args)?;
 
@@ -3878,6 +3950,7 @@ fn dispatch_mode(
         // `main` 在 `parse_args` 之后立即打印并退出，不应到达此处。
         Mode::Help => unreachable!("Help 已由 main 提前处理，不应到达此处"),
         Mode::Version => unreachable!("Version 已由 main 提前处理，不应到达此处"),
+        Mode::Init => unreachable!("Init 已由 main 提前处理，不应到达此处"),
     }
     Ok(())
 }
@@ -4289,6 +4362,31 @@ mod tests {
         );
     }
 
+    /// `init` 只在首位置成立，且只接受公共 flag（不接受任务文本）；`--config` 前后置等价。
+    #[test]
+    fn parse_init_mode_and_config_forms() {
+        let a = parse_args(&s(&["init"])).unwrap();
+        assert_eq!(a.mode, Mode::Init);
+        assert_eq!(a.config, None);
+
+        // `--config` 放在前 / 后等价：都钉到同一个配置文件。
+        let after = parse_args(&s(&["init", "--config", "/tmp/x/config.toml"])).unwrap();
+        let before = parse_args(&s(&["--config", "/tmp/x/config.toml", "init"])).unwrap();
+        assert_eq!(after.mode, Mode::Init);
+        assert_eq!(before.mode, Mode::Init);
+        assert_eq!(after.config, Some(PathBuf::from("/tmp/x/config.toml")));
+        assert_eq!(before.config, Some(PathBuf::from("/tmp/x/config.toml")));
+
+        // 非首位置 / 任务文本里的 `init` 不得当成子命令。
+        assert_eq!(
+            parse_args(&s(&["-p", "init"])).unwrap().mode,
+            Mode::Print("init".into())
+        );
+        // 只接受公共 flag：多余的位置参数报错。
+        assert!(parse_args(&s(&["init", "extra"])).is_err());
+        assert!(parse_args(&s(&["init", "--stats"])).is_err());
+    }
+
     /// T4：`--` 终止 flag 剥离且自身不进任务文本（其后的 `--stats` 逐字归任务）。
     #[test]
     fn double_dash_terminates_flag_stripping() {
@@ -4379,6 +4477,7 @@ mod tests {
             "[logging]",
             "[runtime]",
             "config.toml",
+            "ys-agent init",
         ] {
             assert!(text.contains(needle), "缺 {needle}：\n{text}");
         }

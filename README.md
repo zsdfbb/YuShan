@@ -195,6 +195,9 @@ model = "deepseek-chat"
 环境变量直连（`YUSHAN_API_BASE` 等）已**全部删除**；`--config <path>` 可换配置文件，
 其余落点（state / logs / sessions / …）随它的父目录派生。
 
+不想手写配置就 `ys-agent init`：写出带注释的完整模板（`[websearch]` 两个空 key，补上任意一个即可用搜索）；
+已存在则只补缺失键、不覆盖已有值。默认启动不会自动生成配置文件。
+
 ## 从手机微信驱动
 
 仓库里还有一个 `ys-weixin-channel`：把手机微信（ClawBot 插件）接到本机 agent 上。

@@ -130,6 +130,35 @@ impl ConfigDocument {
         self.doc.remove(key);
     }
 
+    /// 仅当文件不存在时写入（`create_new` 防止覆盖已有配置）；已存在返回 `Ok(false)`，新建返回 `Ok(true)`，落盘 0600。
+    pub fn save_if_missing(&self, path: &Path) -> Result<bool, String> {
+        use std::io::Write;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = match opts.open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(format!("create: {e}")),
+        };
+        if let Err(e) = file.write_all(self.doc.to_string().as_bytes()) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(format!("write: {e}"));
+        }
+        restrict(path)?;
+        Ok(true)
+    }
+
     /// 原子写：临时文件（同目录，`<name>.tmp-<pid>`）→ `rename` → 0600。
     ///
     /// 临时文件与目标同目录是为了 `rename` 在同一文件系统内（跨设备会 `EXDEV`）。

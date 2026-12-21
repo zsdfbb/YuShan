@@ -190,6 +190,7 @@ ys-agent -p [flags] <任务>         单次 print
 ys-agent --json [flags] <任务>     JSON 事件
 ys-agent --resume [<id>]          恢复会话（裸 --resume = 列表选择）
 ys-agent worktree <动词> …        见下一节
+ys-agent init                      生成 / 补齐配置文件（只补缺失键，不覆盖已有值）
 ys-agent --help | -h | help       打印帮助后退出（不读凭证、不建运行时）
 ys-agent --version                打印版本后退出（不读凭证、不建运行时）
 ```
@@ -251,12 +252,12 @@ $ ys-agent worktree remove feat-a          # 删树（分支保留）
 | `sandbox` | 命令沙箱档位 `rw` / `ro` / `off`，默认 `rw`（`--no-sandbox` 等价 `off`） |
 | `reasoning_effort` | 思考档位 `minimal`…`max`，默认 `high`；经 provider 级 + 模型级两层门控后才随请求发送（GLM 还会折叠到该代际接受的档位） |
 | `memory` | 记忆开关，布尔，默认 `false` |
-| `follow_up_on_commit` / `max_rounds` / `max_turn_duration_secs` / `context_cap_tokens` | 回合与预算类标量（默认 `true` / `40` / `900` / `500000`） |
-| `batch_nudge_at_tool_calls` / `soft_round_advice_at` / `stream_interrupt_retries` | 提醒阈值与流中断重试（默认 `0` / `0` / `1`） |
+| `follow_up_on_commit` / `max_rounds` / `max_turn_duration_secs` / `context_cap_tokens` | 回合与预算类标量（默认 `false` / 不设上限 / `172800` / `500000`） |
+| `batch_nudge_at_tool_calls` / `soft_round_advice_at` / `stream_interrupt_retries` | 提醒阈值与流中断重试（默认 `12` / `60` / `2`） |
 | `[providers.<name>]` | 凭证：`api_base` / `api_key` / `model`（`/login` 写这里） |
 | `[paths]` | 落点覆盖（只收绝对路径）：`logs` / `sessions` / `fetched` / `bg` / `subagents` / `worktrees`，缺省同下面「文件与目录」 |
 | `[logging]` | `debug`（默认 `true`，`--debug` 旗标优先）、`debug_args`（`none` / `head` / `full`，默认 `head`；脱敏在所有档位生效） |
-| `[runtime]` | `channel_capacity`（默认 1024，下限 16）、`worker_threads`、`result_budget_bytes`（默认 200000） |
+| `[runtime]` | `channel_capacity`（默认 1024，下限 16）、`worker_threads`（缺省 = `min(核数, 8)`）、`result_budget_bytes`（默认 16384） |
 | `[context_window]` | 键是模型名，值是该模型的上下文窗口（`/context` 也写这里） |
 | `[compaction]` | `trigger_ratio` / `keep_ratio` 压缩比例 |
 | `[model_retry]` | `max_attempts` / `base_delay_ms` / `max_delay_ms` |
@@ -267,6 +268,25 @@ $ ys-agent worktree remove feat-a          # 删树（分支保留）
 - 一条非法值只丢弃该条并记一行日志，不会让整份配置失效。
 - 旧 `config.json` / `auth.json` 首次启动自动迁成 `config.toml`（凭证进 `[providers.<name>]`），
   旧文件改名为 `*.json.bak`（已有备份则加时间戳）；`.toml` 已存在就跳过。
+
+### 生成与补齐：`ys-agent init`
+
+首次使用（或想补齐可配置项）时跑 `ys-agent init`；**默认启动流程不会自己生成配置文件**。
+
+```console
+$ ys-agent init                    # 写 ~/.yushan/config.toml（0600）
+$ ys-agent init --config /tmp/x/config.toml
+```
+
+它做两件事：
+
+- **文件不存在**：写出模板——`[websearch]` 两个空 key（`tavily_key` / `deepseek_key`，空串 = 未配置、
+  行为与缺键等价，补上任意一个即可用 websearch），其余每一项可配置项都以注释行列出（`# key = 默认值`，
+  取消行首 `#` 即生效）。模板的默认值取自代码常量，不是手抄。
+- **文件已存在**：只补缺失的 `[websearch]` 键 + 缺失的可选项注释行，**绝不覆盖已有值**；
+  已有注释、键序、未知段（如 `[mcpServers.*]`）一律保留。这是 `toml_edit` 单键编辑，
+  并重新生成 `# >>> yushan init … # <<< yushan init` 注释块（因此反复跑逐字节稳定，没有任何改动时不写盘）。
+- 现有文件不是合法 TOML ⇒ 报错退出，**一字不改**；无凭证环境也能跑（不读凭证、不建 runtime）。
 
 搜索后端**全部走 `~/.yushan/config.toml` 的 `[websearch]` 段**（`/login` 也能配）：
 

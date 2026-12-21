@@ -405,6 +405,7 @@ fn help_output_contains_the_documented_anchors() {
         "--stats",
         "--resume",
         "--version",
+        "init",
     ] {
         assert!(
             stdout.contains(flag),

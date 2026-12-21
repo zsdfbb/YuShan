@@ -12,6 +12,7 @@ const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
   ys-agent worktree <动词> …      create [name] | attach [name] | list | remove <name>
                                         create / attach 可带 -p / --json / --resume；
                                         create 建完树即以新树为工作区启动
+  ys-agent init                  生成 / 补齐 config.toml（只补缺失键，不覆盖已有值）
   ys-agent --help | -h | help     打印本帮助后退出（不读凭证、不建运行时）
   ys-agent --version              打印版本后退出
 
@@ -41,6 +42,7 @@ const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
           stream_interrupt_retries / follow_up_on_commit / memory
   [context_window] / [compaction] / [model_retry] / [model_timeout]
   未知段与注释原样保留；状态与主题另存 ~/.yushan/state.toml（`--config` 时同目录）。
+  运行 `ys-agent init` 可按注释逐项写出可配置项（已配置的值不会被覆盖）。
 TUI 斜杠命令：
 
 示例：

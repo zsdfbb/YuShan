@@ -55,7 +55,7 @@ TUI 输入
   是后者 —— 故只有重建 model 才会进入请求。日志与调试事件（`run_start` 的
   `gen_ai.request.reasoning_effort`、`app_loop` 的 `model_changed.reasoning_effort`）也
   一律记 wire 值：记原始配置值会让排障得出与真实请求相反的结论。
-- 模型工厂（主模型与 `build_model_for`）都读 `effective_reasoning_effort()`，因此
+- 模型工厂（主模型与按名构造的 `build_model_for_resolved`）都读 `effective_reasoning_effort()`，因此
   subagent、压缩 / 摘要等经工厂构造的调用**自动继承**当前有效档位。
 - 重建失败（缺凭证）⇒ `wiring.set_model(None)`，与 `/model` 同一契约：绝不留下
   与 `Config` 不一致的旧模型实例。
@@ -67,13 +67,12 @@ TUI 输入
 
 ### 子 Agent 与辅助调用
 
-- 主模型的 `Config::build_model` 与按名构造子 Agent 的 `Config::build_model_for`
+- 主模型的 `Config::build_model` 与按名构造子 Agent 的 `Config::build_model_for_resolved`
   都读有效强度；未指定模型名的子 Agent 直接复用父模型实例，因此同样继承。
-- 具名子 Agent 的模型实例缓存键是 `(模型名, 有效推理强度)`：`/effort` 或配置默认
-  变化后，同名派发会以新档位重建实例，不会命中旧档位的实例。缓存跨派发复用连接池
-  与 TLS。
-- 已知边界：缓存键不含 provider / api_base，二者变化不会使同名子 Agent 的缓存
-  实例失效（既有局限，不在 `/effort` 的范围内）。
+- 具名子 Agent 的模型实例缓存键是 `(归属 provider, 模型名, 有效推理强度)`：`/effort` 或配置默认
+  变化后，同名派发会以新档位重建实例，不会命中旧档位的实例；同名 id 跨 provider 也各自一份。
+  缓存跨派发复用连接池与 TLS。
+- 跨 provider 归属（`provider/model` 限定名或已登录目录反查）见 `docs/design-final/subagent-async.md` §2.5。
 
 ## 3. 能力门控：provider 级 + 模型级（ADR-0042）
 
@@ -87,7 +86,7 @@ TUI 输入
    只要求 id 能解析出代际，无法从 id 解析出代际时 **fail-closed**（不发）。
 
 实际下发值由 `ProviderCompat::effort_for(model, configured)` 唯一给出，两个 model factory
-（主模型与 `build_model_for`）都经 `main::reasoning_effort_for(compat, model, configured)`
+（主模型与按名构造的 `build_model_for_resolved`）都经 `main::reasoning_effort_for(compat, model, configured)`
 调它。`Config::accepts_reasoning_effort()` 是面向用户的同一判定（`supports_effort`），
 `/effort` 的 warning 与它同源。
 

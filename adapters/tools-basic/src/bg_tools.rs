@@ -52,11 +52,10 @@ impl Tool for BashBgTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "bash_bg",
-            "Start a shell command in the background and get a handle back immediately; the \
-             command keeps running while you do other work. Its result is delivered to you \
-             automatically when it finishes — do NOT poll for it, just keep working on your own \
-             part. Use this for commands that take more than a few seconds (test suites, \
-             builds); use bash for quick commands.",
+            "Start a shell command in the background and get a handle back immediately; it keeps \
+             running while you do other work. The result is delivered to you automatically when it \
+             finishes — do NOT poll for it. Use it for commands that take more than a few seconds \
+             (test suites, builds); use bash for quick commands.",
             json!({
                 "type": "object",
                 "properties": {
@@ -206,11 +205,10 @@ mod tests {
         assert_eq!(spec.name, "bash_bg");
         assert_eq!(
             spec.description,
-            "Start a shell command in the background and get a handle back immediately; the \
-             command keeps running while you do other work. Its result is delivered to you \
-             automatically when it finishes — do NOT poll for it, just keep working on your own \
-             part. Use this for commands that take more than a few seconds (test suites, \
-             builds); use bash for quick commands."
+            "Start a shell command in the background and get a handle back immediately; it keeps \
+             running while you do other work. The result is delivered to you automatically when it \
+             finishes — do NOT poll for it. Use it for commands that take more than a few seconds \
+             (test suites, builds); use bash for quick commands."
         );
         assert!(
             !spec.description.contains("bash_poll"),

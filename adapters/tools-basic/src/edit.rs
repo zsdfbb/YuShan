@@ -877,7 +877,7 @@ impl Tool for EditTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "edit",
-            "Edit files with precise text matching. Supports batch edits.",
+            "Edit a file by replacing exact text. One call can make several replacements.",
             json!({
                 "type": "object",
                 "properties": {

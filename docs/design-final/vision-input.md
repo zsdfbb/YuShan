@@ -230,7 +230,7 @@ provider 侧提示缓存全部失效，冷启动一次（只影响首回合的 `
 
 ### 7.1 `scripts/mutation.py` 的 vision 组：18 个 mutant，**18/18 全部被抓住**
 
-数据在 `scripts/mutation.py` 的 `VISION` 表（18 条），`--list` 全量给 68 条、vision 占 18 条。实现要点：
+数据在 `scripts/mutation.py` 的 `VISION` 表（18 条），`--list` 全量给 83 条、vision 占 18 条。实现要点：
 逐 mutant 前**快照**、跑完**还原**（`finally` 兜底，不用 `git` 命令）；`old` 文本必须**恰好命中
 一次**（`apply_edits`）—— 命中 0 次即 `InjectionError`，**不算**“被抓住”。
 
@@ -266,7 +266,7 @@ provider 侧提示缓存全部失效，冷启动一次（只影响首回合的 `
 
 ### 7.2 已接入 `scripts/verify.sh`
 
-`scripts/verify.sh` 的变异阶段调用 `python3 scripts/mutation.py`（全量 68 条，vision 18 条在其中）⇒
+`scripts/verify.sh` 的变异阶段调用 `python3 scripts/mutation.py`（全量 83 条，vision 18 条在其中）⇒
 `./scripts/verify.sh` 会跑到这 18 条。找不到 `scripts/mutation.py` 时它会大声失败，不静默跳过。
 
 ### 7.3 手工运行方式

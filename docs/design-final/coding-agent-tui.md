@@ -827,7 +827,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 - **完整转录**：按子会话内容块保留 `Text`、`ToolUse` 的 id/name/参数 JSON、`ToolResult` 的 id/is_error/正文。工具结果正文优先取 `CollectingSink` 中的原始 `ToolResult` 事件，只有事件缺失时才回退会话正文（turn budget 可能已把较早结果改写为降级文本）。末尾记录 `stop_reason`、取消来源、`elapsed_ms` 与诊断。
 - **失败**：子撞 `max_rounds` / 被取消 ⇒ `SubagentOutcome` 带非 `Completed` 的 `stop_reason` + `diagnostic`，渲染成一条 `Role::Harness` 消息交给投递表，**父回合不失败**。`render_outcome_text`（`apps/ys-agent/src/subagent.rs`）的正文顺序为诊断 → 摘要 → 转录路径（无诊断时摘要在前）。诊断固定以 `[diagnostic: ` 开头，控制字符替换为空格，整条最多 1024 字节并在 UTF-8 边界截断；`Cancelled` 带 `cause=parent-turn-cancelled|child-budget|unknown`，父取消优先于子预算。转录写失败不 panic，错误并入诊断；摘要保留。
 - **错误分界**：发生在子回合**之前**的错误走 `SubagentRunner::spawn` 的 `Err` —— 模型名解析失败、派发次数超限（`take_dispatch_slot`）。`SubagentAsyncTool::call` 把它映射成 `ToolError::Execution`（本回合未挂载 subagent 能力同样落这一档），**没有** diagnostic 前缀。子回合一旦启动，`ChildTask::execute` 恒返回 `SubagentOutcome`（**不返回 `Err`**）：`child.run_turn` 返回 `Err` 落成 `stop_reason=Failed` 的诊断（故障不是取消 ⇒ 不带 `cause`），`AgentBuilder` 组装失败同为 `Failed` + 诊断。
-- **`model` 参数**：按名构造（`Config::build_model_for`）+ `Arc<dyn Model>` 缓存（复用连接池/TLS）；构造失败 **fail-closed**，绝不静默回退父模型。
+- **`model` 参数**：按名构造（`Config::build_model_for_resolved`，可跨 provider —— 见 `subagent-async.md` §2.5）+ `Arc<dyn Model>` 缓存（键含归属 provider，复用连接池/TLS）；构造失败 **fail-closed**，绝不静默回退父模型。
 - **usage 上卷**：子 usage 累加进 `Arc<UsageTotals>`，回合末 drain 并追加进 `RunResult.usage` ⇒ `TurnStats` / meta / 退出码看到真实总消耗。
 
 ### 13.3b 异步派发（`subagent_async`）的投递

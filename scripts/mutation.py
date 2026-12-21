@@ -3,7 +3,7 @@
 
 为什么要有它：一批不变量「看代码一眼觉得对」，而全绿的测试套件对它们可能零覆盖
 （顺序颠倒、探针缺失、边界副本化、静默丢内容 —— 这些 bug 都不让任何既有用例失败）。
-AGENTS.md 约定「关键逻辑要做变异测试」，这个脚本就是那把尺子。七组变异点合在一个
+AGENTS.md 约定「关键逻辑要做变异测试」，这个脚本就是那把尺子。八组变异点合在一个
 数据表里：形态统一、编号稳定、锚点自检一次跑完全部。
 
 设计要点：
@@ -38,7 +38,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-GROUPS = ("cancellation", "goal", "selection", "theme", "vision", "wheel", "plugin")
+GROUPS = (
+    "cancellation",
+    "goal",
+    "selection",
+    "theme",
+    "vision",
+    "wheel",
+    "plugin",
+    "cross-provider",
+)
 
 # 测试命令模板：`{pkg}` 由 `Mutant.package` 填，其余原样。
 CMD_PKG = ("cargo", "test", "-p", "{pkg}", "--", "--test-threads=1")
@@ -109,6 +118,9 @@ GOAL_STATE = "apps/ys-agent/src/goal_state.rs"
 ADVANCE = "apps/ys-agent/src/turn_advance.rs"
 INJECT = "apps/ys-agent/src/todo_inject.rs"
 CAPS = "apps/ys-agent/src/capabilities.rs"
+PROVIDER = "apps/ys-agent/src/provider.rs"
+CONFIG = "apps/ys-agent/src/config.rs"
+SUBAGENT = "apps/ys-agent/src/subagent.rs"
 PLUGIN_FIBER = "crates/ys-plugin/src/fiber.rs"
 PLUGIN_CONTEXT = "crates/ys-plugin/src/context.rs"
 PLUGIN_EFFECT = "crates/ys-plugin/src/effect.rs"
@@ -1423,6 +1435,109 @@ WHEEL: list[Mutant] = [
 
 
 
+# ─────────────────────── cross-provider：具名模型的跨 provider 归属解析 ───────────────────────
+
+CROSS_PROVIDER: list[Mutant] = [
+    Mutant(
+        group="cross-provider",
+        package="ys-agent",
+        name="未登录 provider 限定名静默回退 None（不报错）",
+        desc="`minimax/MiniMax-M3` 未登录时静默当成裸名/当前 provider ⇒ 派发到错端点而非 fail-closed",
+        cmd=("cargo", "test", "-p", "{pkg}", "resolve_model_owner", "--", "--test-threads=1"),
+        expect_red="test_resolve_model_owner_qualified_requires_login",
+        edits=[
+            (
+                PROVIDER,
+                """            return Err(format!(
+                "provider `{provider}` 未登录（没有凭证）—— 先用 /login 登录，或换一家已登录的 provider"
+            ));""",
+                """            return Ok(None);""",
+            )
+        ],
+    ),
+    Mutant(
+        group="cross-provider",
+        package="ys-agent",
+        name="同名跨 provider 歧义时随手取第一家（不报错）",
+        desc="裸名在两家已登录 provider 目录里重名 ⇒ 静默挑一家会把请求发到错端点",
+        cmd=("cargo", "test", "-p", "{pkg}", "resolve_model_owner", "--", "--test-threads=1"),
+        expect_red="test_resolve_model_owner_qualified_and_catalog",
+        edits=[
+            (
+                PROVIDER,
+                """        match hits.len() {
+            0 => Ok(None),
+            1 => Ok(Some((hits.remove(0), spec.to_string()))),
+            _ => Err(format!(
+                "模型名 `{spec}` 同时出现在已登录 provider 的目录里：{} —— 用 `provider/model` 限定名指明归属",
+                hits.join(" / ")
+            )),
+        }""",
+                """        match hits.len() {
+            0 => Ok(None),
+            _ => Ok(Some((hits.remove(0), spec.to_string()))),
+        }""",
+            )
+        ],
+    ),
+    Mutant(
+        group="cross-provider",
+        package="ys-agent",
+        name="归属 provider 的窗口不去隔离（读全部目录的第一个同名 id）",
+        desc="同名 id 跨 provider 时窗口借用另一家的值 ⇒ 按错窗口决定压缩点",
+        cmd=("cargo", "test", "-p", "{pkg}", "catalog_context_window_in", "--", "--test-threads=1"),
+        expect_red="test_catalog_context_window_in_is_scoped_to_owner",
+        edits=[
+            (
+                PROVIDER,
+                """        self.model_cache
+            .get(cache_key(&base))
+            .and_then(|models| models.iter().find(|m| m.id == model))
+            .and_then(|m| m.context_window)""",
+                """        let _ = base;
+        self.catalog_context_window(model)""",
+            )
+        ],
+    ),
+    Mutant(
+        group="cross-provider",
+        package="ys-agent",
+        name="具名模型缓存的键丢掉归属 provider",
+        desc="同名 id 跨 provider 共用缓存实例 ⇒ 第二次派发静默用错的端点",
+        cmd=("cargo", "test", "-p", "{pkg}", "cross_provider_dispatch", "--", "--test-threads=1"),
+        expect_red="cross_provider_dispatch_resolves_owner_and_caches_per_provider",
+        edits=[
+            (
+                SUBAGENT,
+                """                let key = (
+                    owner.clone(),
+                    bare.clone(),""",
+                """                let key = (
+                    None,
+                    bare.clone(),""",
+            )
+        ],
+    ),
+    Mutant(
+        group="cross-provider",
+        package="ys-agent",
+        name="跨 provider 派发用当前 provider 的端点构造模型",
+        desc="限定名派发的子 agent 仍发到当前 provider 的 base/key（跨 provider 归属失效）",
+        cmd=("cargo", "test", "-p", "{pkg}", "cross_provider_dispatch", "--", "--test-threads=1"),
+        expect_red="cross_provider_dispatch_resolves_owner_and_caches_per_provider",
+        edits=[
+            (
+                CONFIG,
+                """        let endpoint = self.endpoint_for(owner)?;
+        let factory = self.model_factory_for.as_ref().ok_or_else(|| {""",
+                """        let _ = owner;
+        let endpoint = self.endpoint_for(None)?;
+        let factory = self.model_factory_for.as_ref().ok_or_else(|| {""",
+            )
+        ],
+    ),
+]
+
 # ─────────────────────── plugin：插件内核 M1 不变量（M1–M9） ───────────────────────
 
 PLUGIN: list[Mutant] = [
@@ -1561,6 +1676,7 @@ BY_GROUP: dict[str, list[Mutant]] = {
     "vision": VISION,
     "wheel": WHEEL,
     "plugin": PLUGIN,
+    "cross-provider": CROSS_PROVIDER,
 }
 
 MUTANTS: list[Mutant] = [m for g in GROUPS for m in BY_GROUP[g]]

@@ -45,7 +45,7 @@ impl Tool for FindTool {
             "find",
             "Search for files by glob pattern. Returns matching paths relative to the search \
              directory. Respects .gitignore when fd is available; the POSIX fallback (find) does \
-             NOT and instead prunes .git/target/node_modules/dist/build/.venv. Returns at most \
+             NOT and instead skips .git/target/node_modules/dist/build/.venv. Returns at most \
              `limit` results (default 1000), capped at 2000 lines / 50KB.",
             json!({
                 "type": "object",

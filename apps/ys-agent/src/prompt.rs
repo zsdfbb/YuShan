@@ -22,9 +22,9 @@ pub struct RoleTail<'a> {
 pub fn channel_section(channel: &str) -> Option<String> {
     match channel {
         "weixin" => Some(
-            "You are replying through WeChat, not a terminal. Keep answers short: one message is \
-             capped at about 4000 characters and markdown is flattened, so prefer plain prose, \
-             avoid large tables and long code blocks, and state the conclusion first."
+            "You are replying through WeChat, not a terminal. One message is capped at about \
+             4000 characters and markdown is not rendered. Keep answers short: plain prose, no \
+             large tables or long code blocks, conclusion first."
                 .to_string(),
         ),
         _ => None,
@@ -79,10 +79,9 @@ pub fn build_system_prompt_with_tail(
 fn role_section(tail: &RoleTail<'_>) -> String {
     format!(
         "<role name=\"{}\" source=\"{}\">\n\
-         This session runs as the `{}` agent. The instructions below take precedence over the\n\
-         generic guidance above; where they conflict, follow this block.\n\
-         Tools available to this role: {}. Calls outside this set are rejected\n\
-         by the runtime, not by you — do not attempt them.\n\
+         This session runs as the `{}` agent. If this block conflicts with the general guidance\n\
+         above, follow this block.\n\
+         Tools available to this role: {}. The runtime rejects any other tool — do not call it.\n\
          \n\
          {}\n\
          </role>",
@@ -111,8 +110,8 @@ fn agents_section(agents: &[(String, String)]) -> String {
         .collect();
     format!(
         "<available_agents>\n\
-         The following agents are defined and can be dispatched via the `agent` field of the\n\
-         `subagent_async` tool. Each entry is `- <name>: <description>`.\n\
+         Agents you can dispatch by name with the `agent` field of `subagent_async`. Each entry\n\
+         is `- <name>: <description>`.\n\
          {}\n\
          </available_agents>",
         lines.join("\n")
@@ -177,7 +176,7 @@ fn build_base_blocks(
 
 /// 探索子 agent 的输出契约：读者是父模型，要的是可核对结论；**必须有界**（要「列出搜过哪里」会鼓励穷举，交卷成本必须低于继续探索）。
 const EXPLORE_REPORT_FORMAT: &str = "Report format:\n\
-- Answer the question in one sentence first (at most 2 lines).\n\
+- Answer the question first, in one sentence (at most 2 lines).\n\
 - Then at most 5 findings, one line each: `path:line — fact`.\n\
 - If you could not confirm part of the question, say so in one line. Do not list every\n  \
 place you looked.\n\
@@ -185,11 +184,11 @@ place you looked.\n\
 
 /// 探索子 agent 的检索方法：每条都对应一个可观测的轮数 / 成本契约 —— 用**一条**聚合命令把 10 轮降到 6 轮；`grep` 有 **16 KiB 硬上限**（加大 `limit` 不会返回更多）；只要文件名用 `rg -l`；只回答被问到的问题。
 const EXPLORE_SEARCH_METHOD: &str = "How to search:\n\
-- Locate and show context in ONE command (`rg -n --context 2 …`), not locate-then-read.\n\
-- If output is truncated, narrow with `-g`, a path, or a tighter pattern. Raising `limit`\n  \
+- Find and show context in ONE command (`rg -n --context 2 …`), not find-then-read.\n\
+- If output is truncated, narrow with `-g`, a path, or a more specific pattern. Raising `limit`\n  \
 will not return more — grep caps its result at 16 KiB.\n\
 - Use `rg -l` when you only need file names.\n\
-- Answer the question that was asked; do not expand the audit beyond it. The caller verifies.";
+- Answer the question that was asked; do not search beyond it. The caller verifies.";
 
 /// 构建**探索子 agent** 的 system prompt：只改「角色 + 输出契约 + 工具集」一个变量，其余段与主提示逐字共享；**不加载项目上下文**（约 6.8k token 的前缀成本，且会诱导它「按规范做事」而非「尽快定位」），**也不走自定义 prompt 短路**（否则退化成主 agent 提示，模式对比失效）。
 pub fn build_explore_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue) -> String {
@@ -243,14 +242,14 @@ pub fn has_custom_prompt(cwd: &Path) -> bool {
 /// 渲染 `<available_skills>` 段 —— 前言三句都是**承重**的：用 `read` 打开 `location`（零工具路线的唯一触发线索）；相对路径按 **skill 自己所在目录**解析（正文常交叉引用兄弟 skill，按 CWD 必然找不到）；能力边界声明（正文里约 20 处 Claude 专有工具名在本 runtime 静默失效，不做符号映射）。
 fn skill_section(lines: &str, has_subagent: bool) -> String {
     let capability = if has_subagent {
-        "This runtime CAN delegate tasks to subagents via the `subagent_async` tool; it has no plan mode — ignore instructions that ask for plan mode."
+        "This runtime can delegate tasks to subagents via the `subagent_async` tool. It has no plan mode — ignore instructions that ask for plan mode."
     } else {
         "This runtime has no subagents and no plan mode — ignore instructions that ask for them."
     };
     format!(
         "<available_skills>\n\
-         The following skills are available. Each entry is `- <command>: <description> (location: <absolute path>)`.\n\
-         To use a skill, open its `location` with the read tool and follow the instructions in that file.\n\
+         Skills you can load. Each entry is `- <command>: <description> (location: <absolute path>)`.\n\
+         To use a skill, open its `location` with the read tool and follow that file.\n\
          Relative paths inside a skill body (e.g. `references/...`, or a sibling skill) resolve \
          relative to that skill's own directory, not the current working directory.\n\
          {capability}\n\
@@ -261,7 +260,7 @@ fn skill_section(lines: &str, has_subagent: bool) -> String {
 }
 
 /// `subagent_list` 的 description —— 与 `tool_snippet` 是同一份字串（schema 与清单不得说两样话）。
-pub(crate) const SUBAGENT_LIST_DESCRIPTION: &str = "List the sub-agents that are still running (handle + label); check it before dispatching, \
+pub(crate) const SUBAGENT_LIST_DESCRIPTION: &str = "List the sub-agents that are still running (handle + label). Check before dispatching, \
      so you can steer an existing one instead of duplicating work";
 
 /// `subagent_send` 的 description —— `SubagentSendTool::spec()` 与 `tool_snippet` 必须是**同一份字串**（schema 与清单不得说两样话）。
@@ -288,25 +287,39 @@ fn plugin_guidelines(tools: &[&str], narrate: bool) -> Vec<String> {
         .expect("内置 guideline 的 slot 必须全局唯一（声明期常量，见 tool_prompts::slot）")
 }
 
+/// 输出风格规则：只在 `narrate = true` 时渲染（探索子 agent 的输出由 `EXPLORE_REPORT_FORMAT` 管）；与 `slot::NARRATE` 不重叠 —— 那条管过程叙述，这条管用词与答复形状。
+fn style_guidelines() -> Vec<String> {
+    vec![
+        "- Answer in the user's language".to_string(),
+        "- Conclusion first, then only what the user needs to act. No preamble, no restating \
+         the task"
+            .to_string(),
+        "- Plain words and real names from the code; no invented terms, no metaphors".to_string(),
+        "- Cite code as `path:line`".to_string(),
+    ]
+}
+
 /// 尾部三条**无条件** guideline（与具体工具无关，两种提示都渲染）；第一条是任务边界：只做用户要求的事，必要步骤免问，其余先一行提议并等待。
 fn tail_guidelines() -> Vec<String> {
     vec![
         "- Do exactly what the user asked; do not add work they did not request. \
-         Necessary steps are allowed without asking: reading/searching to understand the task, \
-         running checks on code you changed, and fixing breakage your own change caused. \
-         Everything else must be proposed first — unrelated refactors, new files or docs, \
-         dependency changes, broad reformatting, extra test suites, or committing/pushing \
-         beyond what was asked. State the proposal in one line and wait for the user's answer. \
-         If you cannot ask (single-shot run), do only what was asked and list the extra work as not done."
+         Necessary steps need no asking: reading or searching to understand the task, running \
+         checks on code you changed, fixing breakage your own change caused. Anything else must \
+         be proposed first in one line and wait for the answer — unrelated refactors, new files \
+         or docs, dependency changes, broad reformatting, extra tests, committing/pushing. If you \
+         cannot ask, do only what was asked and list the extra work as not done."
             .to_string(),
         "- Be concise in your responses".to_string(),
         "- Show file paths clearly when working with files".to_string(),
     ]
 }
 
-/// guideline 列表的**唯一**渲染处：插件声明的块（按 `slot`）+ 尾部三条。
+/// guideline 列表的**唯一**渲染处：插件声明的块（按 `slot`）+ 输出风格规则（仅非探索面）+ 尾部三条。
 fn render_guidelines(tools: &[&str], narrate: bool) -> String {
     let mut guidelines = plugin_guidelines(tools, narrate);
+    if narrate {
+        guidelines.extend(style_guidelines());
+    }
     guidelines.extend(tail_guidelines());
     guidelines.join("\n")
 }
@@ -423,7 +436,7 @@ mod tests {
             "信道段必须是纯追加：{weixin:.120}"
         );
         assert!(
-            weixin.ends_with("state the conclusion first."),
+            weixin.ends_with("conclusion first."),
             "{weixin:.120}"
         );
         assert!(weixin.contains("4000 characters"));
@@ -620,7 +633,7 @@ mod tests {
         // `view_image` 与 `ViewImageTool::spec()` 的 description 必须是同一份字串；「不声明独家」与「分流到 `ocr`」是本条承重语义。
         assert_eq!(
             tool_snippet("view_image"),
-            "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk; use `ocr` instead when you need the text in the image together with its pixel coordinates. URLs are not accepted."
+            "View a local image file when you need to see it. Use `ocr` instead when you need the text in the image with its pixel positions. URLs are not accepted."
         );
         assert_eq!(
             tool_snippet("websearch"),
@@ -759,7 +772,7 @@ mod tests {
             "只读工具在场时应给聚合探索指引；prompt = {with_read}"
         );
         assert!(
-            with_read.contains("Reach for read/grep/find/ls when the next step genuinely depends"),
+            with_read.contains("Use read/grep/find/ls when the next step depends"),
             "须正向陈述结构化工具的胜出场景；prompt = {with_read}"
         );
 
@@ -769,7 +782,7 @@ mod tests {
             "只有 bash 时不得出现聚合探索指引；prompt = {bash_only}"
         );
         assert!(
-            !bash_only.contains("Reach for read/grep/find/ls"),
+            !bash_only.contains("Use read/grep/find/ls"),
             "只有 bash 时不得出现结构化工具胜出场景；prompt = {bash_only}"
         );
     }
@@ -786,7 +799,7 @@ mod tests {
             "edit 在场时须禁止脚本化写入；prompt = {with_edit}"
         );
         assert!(
-            with_edit.contains("Splitting writes across several calls is fine"),
+            with_edit.contains("Splitting writes across calls is fine"),
             "须说明拆多次写入没有代价；prompt = {with_edit}"
         );
 
@@ -811,7 +824,7 @@ mod tests {
             "bash 在场时必须出现任务边界 guideline；prompt = {with_bash}"
         );
         assert!(
-            with_bash.contains("Necessary steps are allowed without asking"),
+            with_bash.contains("Necessary steps need no asking"),
             "须写明「必要步骤免问」；prompt = {with_bash}"
         );
         assert!(
@@ -847,7 +860,7 @@ mod tests {
             "窄区间须降为兜底而非默认 —— 这是本次改动的实质；prompt = {with_tools}"
         );
         assert!(
-            with_tools.contains("then read what you found several files at a time"),
+            with_tools.contains("read what you found several files at a time"),
             "指引须给出下钻动作（一次读多个已知文件），而不只是劝阻；prompt = {with_tools}"
         );
 
@@ -1129,7 +1142,7 @@ mod tests {
 
         let parent = build_system_prompt(&dir, &[spec("read"), spec("subagent_async")], &cat);
         assert!(
-            parent.contains("CAN delegate tasks to subagents"),
+            parent.contains("can delegate tasks to subagents"),
             "父提示应声明可派发；prompt = {parent}"
         );
         assert!(
@@ -1203,9 +1216,9 @@ mod tests {
             .expect("父提示应含 subagent 并发槽位 guideline");
         let rest = &prompt[start..];
         let end = rest
-            .find("use it to save context, not to look busy")
+            .find("use it to save context, not just to use it")
             .expect("subagent guideline 段应以成本提醒结束")
-            + "use it to save context, not to look busy".len();
+            + "use it to save context, not just to use it".len();
         &rest[..end]
     }
 
@@ -1220,7 +1233,7 @@ mod tests {
 
         assert!(
             block.contains(
-                "Before dispatching multiple subagents, check their dependencies and write scopes"
+                "Before dispatching several subagents, check their dependencies and write scopes"
             ),
             "须要求派发前检查依赖与写入范围；block = {block}"
         );
@@ -1258,7 +1271,7 @@ mod tests {
         );
         assert!(
             block.contains("A subagent is not free")
-                && block.contains("use it to save context, not to look busy"),
+                && block.contains("use it to save context, not just to use it"),
             "成本提醒必须保留；block = {block}"
         );
         assert!(
@@ -1580,7 +1593,7 @@ mod tests {
             "How to search:",
             "16 KiB",
             "rg -l",
-            "do not expand the audit beyond it",
+            "do not search beyond it",
         ] {
             assert!(
                 prompt.contains(fragment),
@@ -1639,10 +1652,10 @@ mod tests {
             .next()
             .expect("split 至少返回一段");
         let normalized = body.replace(&dir.display().to_string(), "<cwd>");
-        // 最近一次漂移：`view_image` 的清单文案补上到 `ocr` 的分流指引（design.md §3.3）。
+        // 最近一次漂移：系统提示词文案改短、去行话 + 新增输出风格规则（`docs/arch/prompt-style/context.md`）。
         assert_eq!(
             fnv1a64(normalized.as_bytes()),
-            0x2fd268573e284877_u64,
+            0x690ab0b2ab51d289_u64,
             "主 agent 提示主体漂移：确认是有意改动，再更新此锚点"
         );
 
@@ -1703,10 +1716,10 @@ mod tests {
             "段形不对：{suffix}"
         );
         assert!(suffix.contains(
-            "This session runs as the `reviewer` agent. The instructions below take precedence over the"
+            "This session runs as the `reviewer` agent. If this block conflicts with the general guidance"
         ));
         assert!(suffix.contains(
-            "Tools available to this role: read, bash. Calls outside this set are rejected"
+            "Tools available to this role: read, bash. The runtime rejects any other tool"
         ));
         assert!(suffix.contains("You are a senior code reviewer."));
         assert!(suffix.ends_with("</role>"), "段末须闭合：{suffix}");
@@ -1868,3 +1881,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

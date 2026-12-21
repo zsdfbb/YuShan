@@ -652,10 +652,13 @@ pub fn build_config(
         SandboxPolicy::WorkspaceRw => MacPreset::WorkspaceWrite,
         SandboxPolicy::WorkspaceRo => MacPreset::ReadOnly,
     };
+    // `with_mac_workspace` 在非 `WorkspaceWrite` 预设下会被当作**可写目录追加** ⇒ `ro` 档禁设它。
     let mut config = ys_seabox::SandboxConfig::default()
         .with_mac_preset(preset)
-        .with_mac_workspace(workspace.to_path_buf())
         .with_mac_net(NetAccess::All);
+    if matches!(policy, SandboxPolicy::WorkspaceRw) {
+        config = config.with_mac_workspace(workspace.to_path_buf());
+    }
     if let Some(home) = home {
         config = config
             .with_mac_write(home.join(".cargo"))
@@ -1056,6 +1059,12 @@ mod tests {
 
         let ro = build_config(SandboxPolicy::WorkspaceRo, ws, Some(home), None).unwrap();
         assert_eq!(ro.macos.preset, Some(MacPreset::ReadOnly));
+        // `ro` 档不得把 workspace 设成写根：非 `WorkspaceWrite` 预设下 `with_mac_workspace` 会被当作可写目录追加。
+        assert!(
+            ro.macos.workspace.is_none(),
+            "ro 档不得设 workspace 写根：{:?}",
+            ro.macos.workspace
+        );
         assert_eq!(
             ro.macos.net.as_ref().map(|n| &n.outbound),
             Some(&NetAccess::All)

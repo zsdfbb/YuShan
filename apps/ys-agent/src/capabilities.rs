@@ -9,7 +9,7 @@ use ys_protocol::SessionSummary;
 use ys_session::SessionMeta;
 
 use crate::config::Config;
-use crate::provider::{ApiModel, AuthEntry, ProviderRegistry};
+use crate::provider::{ApiModel, AuthEntry};
 use crate::state::StateStore;
 use ys_wiring::Wiring;
 
@@ -176,7 +176,7 @@ pub fn set_model(
 
     let (model, owner) = match provider {
         Some(p) => (model.to_string(), Some(p.to_string())),
-        None => match split_qualified_model(model, &config.registry) {
+        None => match config.registry.split_qualified_model(model) {
             Some((p, bare)) => (bare, Some(p)),
             None => (model.to_string(), config.registry.provider_for_model(model)),
         },
@@ -340,15 +340,6 @@ pub fn set_effort(
         None => wiring.set_model(None),
     }
     lines
-}
-
-/// 拆 `/model` 的限定名 `provider/model`：**仅当** `/` 前那段逐字命中已知 provider 名才拆，否则整串当模型 id（网关 id 本身可带 `/`）。
-fn split_qualified_model(model: &str, registry: &ProviderRegistry) -> Option<(String, String)> {
-    let (prefix, rest) = model.split_once('/')?;
-    if rest.is_empty() || registry.find_provider(prefix).is_none() {
-        return None;
-    }
-    Some((prefix.to_string(), rest.to_string()))
 }
 
 /// `/new`：换会话（`Wiring::new_session`）。一次性会话返回 `None`。

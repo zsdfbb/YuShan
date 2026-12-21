@@ -47,13 +47,13 @@ impl Tool for WebSearchTool {
             "Search the web. Tries the configured backends in a fixed order and stops at the \
              first one that answers: an empty result set stops the chain (the query really has no \
              results), while errors, timeouts and rate limits fall through to the next backend. \
-             Returns at most `limit` results (default 10, max 20), each rendered as title / URL / \
-             snippet, with snippets cut to 300 chars and the whole output capped at 2000 lines / \
-             50KB. When the answer comes from a backend other than the first one configured, the \
+             Returns at most `limit` results (default 10, max 20), each as title / URL / snippet, \
+             with snippets cut to 300 chars and the whole output capped at 2000 lines / 50KB. \
+             When the answer comes from a backend other than the first one configured, the \
              output says which one (e.g. `[via tavily]`) and why the earlier backends were \
              skipped. If every backend fails, the result is an error listing each backend and why \
-             it failed. The whole chain shares a 30s \
-             budget, so a slow backend is abandoned after about 8s.",
+             it failed. The whole chain shares a 30s budget, so a slow backend is abandoned after \
+             about 8s.",
             json!({
                 "type": "object",
                 "properties": {

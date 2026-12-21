@@ -29,9 +29,8 @@ impl Tool for LsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "ls",
-            "List directory contents. Returns entries sorted case-insensitively, with a '/' suffix \
-             for directories. Includes dotfiles. Returns at most `limit` entries (default 500), \
-             capped at 2000 lines / 50KB.",
+            "List directory contents. Sorted case-insensitively; directories end with '/'; dotfiles \
+             included. Returns at most `limit` entries (default 500), capped at 2000 lines / 50KB.",
             json!({
                 "type": "object",
                 "properties": {

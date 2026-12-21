@@ -51,10 +51,8 @@ impl Tool for ViewImageTool {
         ToolSpec::new(
             "view_image",
             // 陈述自己的场景即可；分流句在两处工具描述都写一遍，模型才能判「要字还是要形」。
-            "View a local image file from the filesystem when visual inspection is needed. \
-             Use this for images already available on disk; use `ocr` instead when you need the \
-             text in the image together with its pixel coordinates. \
-             URLs are not accepted.",
+            "View a local image file when you need to see it. Use `ocr` instead when you need \
+             the text in the image with its pixel positions. URLs are not accepted.",
             json!({
                 "type": "object",
                 "properties": {
@@ -332,10 +330,8 @@ mod tests {
         assert_eq!(spec.name, "view_image");
         assert_eq!(
             spec.description,
-            "View a local image file from the filesystem when visual inspection is needed. \
-             Use this for images already available on disk; use `ocr` instead when you need the \
-             text in the image together with its pixel coordinates. \
-             URLs are not accepted.",
+            "View a local image file when you need to see it. Use `ocr` instead when you need the \
+             text in the image with its pixel positions. URLs are not accepted.",
             "描述逐字（陈述自己的场景，不声明独家；含到 `ocr` 的分流指引）"
         );
 

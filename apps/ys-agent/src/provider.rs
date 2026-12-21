@@ -530,6 +530,62 @@ impl ProviderRegistry {
             .and_then(|m| m.context_window)
     }
 
+    /// 归属已知时**只读那一家**的目录取窗口；那家的条目没报窗口 ⇒ `None`（不回退到别家的同名 id）。
+    pub fn catalog_context_window_in(&self, model: &str, provider: &str) -> Option<usize> {
+        let base = self
+            .auth_store
+            .get(provider)
+            .map(|e| e.api_base.clone())
+            .or_else(|| self.find_provider(provider).map(|p| p.api_base.clone()))?;
+        self.model_cache
+            .get(cache_key(&base))
+            .and_then(|models| models.iter().find(|m| m.id == model))
+            .and_then(|m| m.context_window)
+    }
+
+    /// 拆限定名 `provider/model`：**仅当** `/` 前逐字命中已知 provider 名才拆，否则整串当模型 id（网关 id 本身可带 `/`）。
+    pub fn split_qualified_model(&self, model: &str) -> Option<(String, String)> {
+        let (prefix, rest) = model.split_once('/')?;
+        if rest.is_empty() || self.find_provider(prefix).is_none() {
+            return None;
+        }
+        Some((prefix.to_string(), rest.to_string()))
+    }
+
+    /// 把模型名解析到**已登录 provider**：限定名 ⇒ 前缀那家（未登录 ⇒ `Err`）；裸名 ⇒ 在已登录 provider 目录里查，
+    /// 唯一命中 ⇒ 那家，多处命中 ⇒ `Err`，都查不到 ⇒ `Ok(None)`（调用方沿用当前 provider）。
+    pub fn resolve_model_owner(&self, spec: &str) -> Result<Option<(String, String)>, String> {
+        if let Some((provider, bare)) = self.split_qualified_model(spec) {
+            if self.auth_store.contains_key(&provider) {
+                return Ok(Some((provider, bare)));
+            }
+            return Err(format!(
+                "provider `{provider}` 未登录（没有凭证）—— 先用 /login 登录，或换一家已登录的 provider"
+            ));
+        }
+        let mut hits: Vec<String> = Vec::new();
+        for p in &self.providers {
+            let Some(entry) = self.auth_store.get(&p.name) else {
+                continue;
+            };
+            let found = self
+                .model_cache
+                .get(cache_key(&entry.api_base))
+                .is_some_and(|models| models.iter().any(|m| m.id == spec));
+            if found {
+                hits.push(p.name.clone());
+            }
+        }
+        match hits.len() {
+            0 => Ok(None),
+            1 => Ok(Some((hits.remove(0), spec.to_string()))),
+            _ => Err(format!(
+                "模型名 `{spec}` 同时出现在已登录 provider 的目录里：{} —— 用 `provider/model` 限定名指明归属",
+                hits.join(" / ")
+            )),
+        }
+    }
+
     /// 哪个 provider 提供该 model —— 跨 provider 选模型时据此切端点（`capabilities::set_model`）。查不到返回 `None`（调用方**保持当前 provider 不变** —— 手敲的自定义模型名不该把端点带跑）。
     pub fn provider_for_model(&self, model: &str) -> Option<String> {
         for (base, models) in &self.model_cache {
@@ -908,6 +964,136 @@ mod tests {
         assert_eq!(
             reg.models_for_base("https://api.deepseek.com/"),
             vec!["deepseek-flash".to_string()]
+        );
+    }
+
+    /// `resolve_model_owner`：限定名 ⇒ 前缀那家（须已登录）；裸名 ⇒ 只在**已登录 provider** 的目录里查（唯一 ⇒ 那家，歧义 ⇒ Err，未查 ⇒ None）。
+    #[test]
+    fn test_resolve_model_owner_qualified_and_catalog() {
+        let mut reg = ProviderRegistry::new();
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
+        reg.auth_store.insert(
+            "deepseek".into(),
+            AuthEntry {
+                api_base: "https://api.deepseek.com".into(),
+                api_key: "sk-ds".into(),
+                model: "deepseek-flash".into(),
+            },
+        );
+        reg.auth_store.insert(
+            "minimax".into(),
+            AuthEntry {
+                api_base: "https://api.minimax.chat/v1".into(),
+                api_key: "sk-mm".into(),
+                model: "MiniMax-M3".into(),
+            },
+        );
+        reg.seed_cached_models("https://api.deepseek.com", &["shared-id", "deepseek-flash"]);
+        reg.seed_cached_models("https://api.minimax.chat/v1", &["shared-id", "MiniMax-M3"]);
+
+        // 限定名：即使目录里没这个名字也按前缀那家（已登录）解析。
+        assert_eq!(
+            reg.resolve_model_owner("minimax/deepseek-flash").unwrap(),
+            Some(("minimax".to_string(), "deepseek-flash".to_string())),
+            "限定名必须以前缀为准，不参考目录"
+        );
+
+        // 裸名在已登录 provider 目录里唯一命中 ⇒ 那家。
+        assert_eq!(
+            reg.resolve_model_owner("MiniMax-M3").unwrap(),
+            Some(("minimax".to_string(), "MiniMax-M3".to_string()))
+        );
+
+        // 同名 id 在两个已登录 provider 目录里 ⇒ 歧义 Err（不静默挑一家）。
+        let err = reg
+            .resolve_model_owner("shared-id")
+            .expect_err("同名跨 provider 必须 Err");
+        assert!(err.contains("shared-id"), "{err}");
+        assert!(err.contains("deepseek") && err.contains("minimax"), "{err}");
+
+        // 目录里都没有的裸名 ⇒ None（调用方沿用当前 provider）。
+        assert_eq!(reg.resolve_model_owner("my-local-model").unwrap(), None);
+    }
+
+    /// 限定名的 provider 前缀已登录 / 未知两路：未登记录 Err（不静默回退到当前 provider）；未知前缀则当夸模型 id 不拆。
+    #[test]
+    fn test_resolve_model_owner_qualified_requires_login() {
+        let mut reg = ProviderRegistry::new();
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
+        reg.auth_store.insert(
+            "deepseek".into(),
+            AuthEntry {
+                api_base: "https://api.deepseek.com".into(),
+                api_key: "sk-ds".into(),
+                model: "deepseek-flash".into(),
+            },
+        );
+
+        let err = reg
+            .resolve_model_owner("minimax/MiniMax-M3")
+            .expect_err("未登录的 provider 前缀必须 Err");
+        assert!(err.contains("未登录"), "{err}");
+        assert!(err.contains("minimax"), "{err}");
+
+        // 网关那种 `vendor/model` 形态的 id：前缀不是已知 provider ⇒ 整串当名。
+        assert_eq!(reg.resolve_model_owner("vendor/model").unwrap(), None);
+        assert_eq!(
+            reg.resolve_model_owner("deepseek/vendor/model").unwrap(),
+            Some(("deepseek".to_string(), "vendor/model".to_string())),
+            "只拆第一个 `/`（前缀命中已知 provider）"
+        );
+    }
+
+    /// `catalog_context_window_in`：归属已知时只读那家目录，不借同名 id 在另一家的窗口。
+    #[test]
+    fn test_catalog_context_window_in_is_scoped_to_owner() {
+        let mut reg = ProviderRegistry::new();
+        reg.set_auth_override(PathBuf::from("/nonexistent-config.toml"));
+        for (name, base) in [
+            ("deepseek", "https://api.deepseek.com"),
+            ("minimax", "https://api.minimax.chat/v1"),
+        ] {
+            reg.auth_store.insert(
+                name.into(),
+                AuthEntry {
+                    api_base: base.into(),
+                    api_key: "sk".into(),
+                    model: "m".into(),
+                },
+            );
+        }
+        reg.seed_cached_catalog(
+            "https://api.deepseek.com",
+            &[ApiModel {
+                id: "shared-id".into(),
+                owned_by: None,
+                name: None,
+                context_window: Some(128_000),
+            }],
+        );
+        reg.seed_cached_catalog(
+            "https://api.minimax.chat/v1",
+            &[ApiModel {
+                id: "shared-id".into(),
+                owned_by: None,
+                name: None,
+                context_window: Some(1_000_000),
+            }],
+        );
+
+        assert_eq!(
+            reg.catalog_context_window_in("shared-id", "deepseek"),
+            Some(128_000)
+        );
+        assert_eq!(
+            reg.catalog_context_window_in("shared-id", "minimax"),
+            Some(1_000_000),
+            "同名 id 在归属那家取自己的窗口，不交叉借值"
+        );
+        assert_eq!(
+            reg.catalog_context_window_in("other", "deepseek"),
+            None,
+            "归属那家没有该 id ⇒ None（不回退到别家同名）"
         );
     }
 

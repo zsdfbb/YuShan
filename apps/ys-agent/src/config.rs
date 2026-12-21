@@ -27,9 +27,18 @@ pub const DEFAULT_CONTEXT_CAP_TOKENS: usize = 500_000;
 /// Model factory：config 不完整（缺 api_base/api_key）时返回 `None`。
 type ModelFactory = Box<dyn Fn(&Config) -> Option<Box<dyn Model>> + Send + Sync>;
 
-/// 按**模型名 + 档位**构造的 factory（subagent 的 `model` 参数 / 角色的 `effort`）。
-type ModelFactoryFor =
-    Box<dyn Fn(&Config, &str, Option<&str>) -> Option<Box<dyn Model>> + Send + Sync>;
+/// 按**模型名 + 档位**构造的 factory（subagent 的 `model` 参数 / 角色的 `effort`）：端点口径由 [`ModelEndpoint`] 给出（可跨 provider）。
+type ModelFactoryFor = Box<
+    dyn Fn(&Config, &ModelEndpoint, &str, Option<&str>) -> Option<Box<dyn Model>> + Send + Sync,
+>;
+
+/// 构造一个具名模型所需的端点口径：归属 provider（`None` = 当前 provider / env 直连）+ 端点与凭证。
+#[derive(Debug, Clone)]
+pub struct ModelEndpoint {
+    pub provider: Option<String>,
+    pub api_base: String,
+    pub api_key: String,
+}
 
 /// `~/.yushan/config.toml` 的**原始**反序列化形态：值先落 `Value`，再由 [`parse_user_config`] 逐项校验 ⇒ 一条非法只丢自己。
 #[derive(Debug, Default, Deserialize)]
@@ -380,29 +389,54 @@ impl Config {
         self.context_window_with_source_for(model).0
     }
 
-    /// 按**给定模型名**解析 context window **及其来源**；窗口值与来源**成对**产出，分开两次判定会漂移。
-    pub fn context_window_with_source_for(&self, model: &str) -> (usize, ContextWindowSource) {
+    /// 按给定模型名 + 归属 provider 取有效窗口（含 `context_cap_tokens` 封顶）；`owner = None` 即当前 provider 口径。
+    pub fn effective_context_window_in_for(&self, model: &str, owner: Option<&str>) -> usize {
+        let declared = self.context_window_with_source_in_for(model, owner).0;
+        match self.context_cap_tokens() {
+            0 => declared,
+            cap => declared.min(cap),
+        }
+    }
+
+    /// 按给定模型名 + 归属 provider 解析窗口及来源；归属已知时只读那家目录与兜底，不交叉借同名 id。
+    pub fn context_window_with_source_in_for(
+        &self,
+        model: &str,
+        owner: Option<&str>,
+    ) -> (usize, ContextWindowSource) {
         if let Some(&window) = self.user_config.windows.get(model) {
             return (window, ContextWindowSource::UserOverride);
         }
-        if let Some(window) = self.registry.catalog_context_window(model) {
+        let catalog = match owner {
+            Some(provider) => self.registry.catalog_context_window_in(model, provider),
+            None => self.registry.catalog_context_window(model),
+        };
+        if let Some(window) = catalog {
             return (window, ContextWindowSource::ProviderCatalog);
         }
         if let Some(window) = crate::provider::builtin_context_window(model) {
             return (window, ContextWindowSource::BuiltinTable);
         }
         // provider 级兜底必须排在全局默认之前：本地服务的真实窗口远小于 1M，按 1M 算就不会压缩。
-        if let Some(window) = self
-            .provider
-            .as_deref()
-            .and_then(crate::provider::provider_fallback_window)
-        {
+        let fallback = match owner {
+            Some(provider) => crate::provider::provider_fallback_window(provider),
+            None => self
+                .provider
+                .as_deref()
+                .and_then(crate::provider::provider_fallback_window),
+        };
+        if let Some(window) = fallback {
             return (window, ContextWindowSource::ProviderFallback);
         }
         (
             ys_component::RunLimits::default().context_window,
             ContextWindowSource::Default,
         )
+    }
+
+    /// 按**给定模型名**解析 context window **及其来源**；窗口值与来源**成对**产出，分开两次判定会漂移。
+    pub fn context_window_with_source_for(&self, model: &str) -> (usize, ContextWindowSource) {
+        self.context_window_with_source_in_for(model, None)
     }
 
     /// 当前 model 的 context window **及其来源**（同 [`Self::context_window_with_source_for`]）。
@@ -728,19 +762,78 @@ impl Config {
         self.model_factory.as_ref().and_then(|f| f(self))
     }
 
-    /// 注册「按**模型名 + 档位**构造」的 factory（subagent 的 `model` 参数 / 角色的 `effort`）；未注册时 [`Config::build_model_for`] 恒 `None` ⇒ fail-closed，**绝不静默回退**当前模型。
+    /// 注册「按**模型名 + 档位**构造」的 factory（subagent 的 `model` 参数 / 角色的 `effort`）；未注册时 [`Config::build_model_for_resolved`] 恒 `Err` ⇒ fail-closed，**绝不静默回退**当前模型。
     pub fn set_model_factory_for(
         &mut self,
-        factory: impl Fn(&Config, &str, Option<&str>) -> Option<Box<dyn Model>> + Send + Sync + 'static,
+        factory: impl Fn(&Config, &ModelEndpoint, &str, Option<&str>) -> Option<Box<dyn Model>>
+        + Send
+        + Sync
+        + 'static,
     ) {
         self.model_factory_for = Some(Box::new(factory));
     }
 
-    /// 按**给定模型名 + 档位**构造 model（`effort` = 该角色的档位，`None` = 走本 config 的有效强度）。未注册 factory 或无法构造 ⇒ `None`。
-    pub fn build_model_for(&self, name: &str, effort: Option<&str>) -> Option<Box<dyn Model>> {
-        self.model_factory_for
-            .as_ref()
-            .and_then(|f| f(self, name, effort))
+    /// 把模型说明式解析成 `(归属 provider, 裸模型名)`：限定名 `provider/model` ⇒ 前缀那家（须已登录）；
+    /// 裸名 ⇒ 在已登录 provider 目录里反查（唯一命中 ⇒ 那家，歧义 ⇒ `Err`，查不到 ⇒ `(None, 原名)` 沿用当前 provider）。
+    pub fn resolve_model_ref(&self, spec: &str) -> Result<(Option<String>, String), String> {
+        match self.registry.resolve_model_owner(spec)? {
+            Some((owner, bare)) => Ok((Some(owner), bare)),
+            None => Ok((None, spec.to_string())),
+        }
+    }
+
+    /// 归属 provider 的端点口径：`None` ⇒ 当前 provider（`api_base` / `api_key`）；`Some(p)` ⇒ 该 provider 的 auth 条目。
+    pub fn endpoint_for(&self, provider: Option<&str>) -> Result<ModelEndpoint, String> {
+        match provider {
+            Some(p) => {
+                let entry = self.registry.auth_for(p).ok_or_else(|| {
+                    format!("provider `{p}` 未登录（没有凭证）—— 先用 /login 登录，或换一家已登录的 provider")
+                })?;
+                if entry.api_base.is_empty() {
+                    return Err(format!("provider `{p}` 没有 api_base"));
+                }
+                Ok(ModelEndpoint {
+                    provider: Some(p.to_string()),
+                    api_base: entry.api_base.clone(),
+                    api_key: entry.api_key.clone(),
+                })
+            }
+            None => {
+                let base = self
+                    .api_base
+                    .clone()
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(|| "当前 provider 没有 api_base（未登录 / 未配置）".to_string())?;
+                let key = self
+                    .api_key
+                    .clone()
+                    .ok_or_else(|| "当前 provider 没有 api_key（未登录 / 未配置）".to_string())?;
+                Ok(ModelEndpoint {
+                    provider: self.provider.clone(),
+                    api_base: base,
+                    api_key: key,
+                })
+            }
+        }
+    }
+
+    /// 已解析好归属的构造入口（缓存键含 provider，避免同名跨 provider 复用错实例）。
+    pub fn build_model_for_resolved(
+        &self,
+        owner: Option<&str>,
+        bare: &str,
+        effort: Option<&str>,
+    ) -> Result<Box<dyn Model>, String> {
+        if bare.is_empty() {
+            return Err("模型名为空".to_string());
+        }
+        let endpoint = self.endpoint_for(owner)?;
+        let factory = self.model_factory_for.as_ref().ok_or_else(|| {
+            "未注册按名构造模型的能力（fail-closed，不静默回退到当前模型）".to_string()
+        })?;
+        factory(self, &endpoint, bare, effort).ok_or_else(|| {
+            format!("按名指定模型 `{bare}` 无法构造（未配置凭证 / 名字非法）—— fail-closed，不静默回退到父模型")
+        })
     }
 
     /// 返回当前 provider 的 ProviderCompat（未设置时为 "custom"）。
@@ -754,6 +847,24 @@ impl Config {
         self.current_compat()
             .supports_effort(&self.effective_model())
     }
+
+    /// 某端点口径的 provider 方言（compat）：按归属 provider 取，`None` ⇒ 当前 provider。
+    pub fn compat_for_endpoint(
+        &self,
+        ep: &ModelEndpoint,
+    ) -> ys_model_openai_compat::compat::ProviderCompat {
+        match ep.provider.as_deref() {
+            Some(name) => self.registry.compat_for(name),
+            None => self.current_compat(),
+        }
+    }
+
+    /// 某端点口径需要的额外请求头（与 [`Self::request_headers`] 同源，但按归属 provider / 其 api_base 取）。
+    pub fn request_headers_for_endpoint(&self, ep: &ModelEndpoint) -> Vec<(String, String)> {
+        self.registry
+            .request_headers(ep.provider.as_deref(), Some(ep.api_base.as_str()))
+    }
+
 
     /// 当前 provider / api_base 要求的额外请求头；每次 `build_model` 都重取，故换 provider 后头也跟着换。
     pub fn request_headers(&self) -> Vec<(String, String)> {
@@ -1198,20 +1309,22 @@ mod tests {
         }
     }
 
-    /// `build_model_for` 未注册 factory ⇒ `None`（fail-closed 的基础）；注册后按名字构造，名字不认识仍 `None`。
+    /// `build_model_for_resolved` 未注册 factory ⇒ `Err`（fail-closed 的基础）；注册后按名字构造，名字不认识仍 `Err`。
     #[test]
     fn test_config_model_factory_for() {
         let _guard = env_lock();
         let mut config = Config::blank();
+        config.api_base = Some("https://api.example.com".into());
+        config.api_key = Some("sk-test".into());
         assert!(
-            config.build_model_for("anything", None).is_none(),
-            "未注册 factory 时必须返回 None（fail-closed）"
+            config.build_model_for_resolved(None, "anything", None).is_err(),
+            "未注册 factory 时必须报错（fail-closed）"
         );
-        config.set_model_factory_for(|_, name, _effort| {
+        config.set_model_factory_for(|_, _endpoint, name, _effort| {
             (name == "ok").then(|| Box::new(DummyModel) as Box<dyn ys_model::Model>)
         });
-        assert!(config.build_model_for("ok", None).is_some());
-        assert!(config.build_model_for("nope", None).is_none());
+        assert!(config.build_model_for_resolved(None, "ok", None).is_ok());
+        assert!(config.build_model_for_resolved(None, "nope", None).is_err());
     }
 
     /// 无配置文件 ⇒ 全默认（不读 env）。
@@ -2650,6 +2763,100 @@ other-model = 1024
             config.effective_context_window(),
             DEFAULT_CONTEXT_CAP_TOKENS
         );
+    }
+
+    /// `effective_context_window_in_for`：归属已知时窗口只读那家的目录，不借另一家同名 id 的值；
+    /// `owner = None` 回到当前 provider 口径（与 `effective_context_window_for` 一致）。
+    #[test]
+    fn effective_context_window_in_for_scopes_to_owner() {
+        let dir = temp_dir("window_owner");
+        let mut config = test_config("deepseek-flash");
+        config.registry.set_auth_override(dir.join("config.toml"));
+        config.api_base = Some("https://api.deepseek.com".into());
+        config.api_key = Some("sk-ds".into());
+        config.provider = Some("deepseek".into());
+        config.user_config = parse_user_config(r#"{ "context_cap_tokens": 500000 }"#).unwrap();
+        for (name, base) in [
+            ("deepseek", "https://api.deepseek.com"),
+            ("minimax", "https://api.minimax.chat/v1"),
+        ] {
+            config
+                .registry
+                .save_auth(
+                    name,
+                    &crate::provider::AuthEntry {
+                        api_base: base.into(),
+                        api_key: "sk".into(),
+                        model: "shared-id".into(),
+                    },
+                )
+                .unwrap();
+        }
+        config.registry.seed_cached_catalog(
+            "https://api.deepseek.com",
+            &[ApiModel {
+                id: "shared-id".into(),
+                owned_by: None,
+                name: None,
+                context_window: Some(128_000),
+            }],
+        );
+        config.registry.seed_cached_catalog(
+            "https://api.minimax.chat/v1",
+            &[ApiModel {
+                id: "shared-id".into(),
+                owned_by: None,
+                name: None,
+                context_window: Some(1_000_000),
+            }],
+        );
+
+        assert_eq!(
+            config.effective_context_window_in_for("shared-id", Some("deepseek")),
+            128_000,
+            "归属 deepseek ⇒ 只读它的目录"
+        );
+        assert_eq!(
+            config.effective_context_window_in_for("shared-id", Some("minimax")),
+            500_000,
+            "归属 minimax ⇒ 1M 仍需被 cap 封到 500k"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `endpoint_for`：归属 provider 取自己那套 base / key；未登录 / 缺凭证 ⇒ Err；`None` 走当前 provider。
+    #[test]
+    fn endpoint_for_uses_owner_auth_or_errs() {
+        let dir = temp_dir("endpoint_owner");
+        let mut config = test_config("m");
+        config.registry.set_auth_override(dir.join("config.toml"));
+        config.api_base = Some("https://api.deepseek.com".into());
+        config.api_key = Some("sk-cur".into());
+        config.provider = Some("deepseek".into());
+        config
+            .registry
+            .save_auth(
+                "minimax",
+                &crate::provider::AuthEntry {
+                    api_base: "https://api.minimax.chat/v1".into(),
+                    api_key: "sk-mm".into(),
+                    model: "MiniMax-M3".into(),
+                },
+            )
+            .unwrap();
+
+        let own = config.endpoint_for(Some("minimax")).unwrap();
+        assert_eq!(own.provider.as_deref(), Some("minimax"));
+        assert_eq!(own.api_base, "https://api.minimax.chat/v1");
+        assert_eq!(own.api_key, "sk-mm");
+
+        let cur = config.endpoint_for(None).unwrap();
+        assert_eq!(cur.api_base, "https://api.deepseek.com");
+        assert_eq!(cur.api_key, "sk-cur");
+
+        let err = config.endpoint_for(Some("never")).unwrap_err();
+        assert!(err.contains("未登录"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- websearch 段（搜索后端的唯一配置源） ----

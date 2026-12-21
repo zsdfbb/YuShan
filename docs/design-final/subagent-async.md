@@ -63,6 +63,28 @@ SubagentAsyncTool::call            apps/ys-agent/src/subagent.rs:2026
   守卫写 `_subagent_binding`（`apps/ys-agent/src/app_loop.rs:1872`、`apps/ys-agent/src/main.rs:1752`）
   —— 写成 `_` 会立即 drop，落点当回合就没了。
 
+## 2.5 子 agent 模型的跨 provider 归属
+
+`subagent_async` 的 `model` 参数与角色 `AGENT.md` 的 `model:` 接受**两种写法**，都由
+[`ProviderRegistry::resolve_model_owner`](apps/ys-agent/src/provider.rs:557) 解析成 `(归属 provider, 裸模型名)`：
+
+| 写法 | 归属 | 失败 |
+|---|---|---|
+| `provider/model`（`/` 前缀逐字命中已知 provider 名） | 前缀那家（须在 `auth_store` 里） | 未登录 ⇒ `Err`（不静默回退当前 provider） |
+| 裸名 | 在**已登录** provider 的目录里查：唯一命中 ⇒ 那家 | 多处命中 ⇒ `Err`（报出候选，要求用限定名）；都没命中 ⇒ 沿用当前 provider |
+
+- **归属决定端点**：`Config::endpoint_for`（`apps/ys-agent/src/config.rs:786`）按归属 provider 取 `api_base` / `api_key`，
+  `build_named_model`（`apps/ys-agent/src/main.rs:3175`）用 `compat_for_endpoint` / `request_headers_for_endpoint` 取方言与额外头 ——
+  即构造的模型全部按归属那家，不沿用当前 provider。
+- **窗口也按归属取**：`Config::effective_context_window_in_for`（`:393`）走 `ProviderRegistry::catalog_context_window_in`（`provider.rs:534`）
+  只读归属那家的目录，同名 id 跨 provider 不交叉借值（否则按错窗口决定压缩点）；仍受 `context_cap_tokens` 封顶。
+- **缓存键含归属 provider**：`SubagentModelCache` 的键是 `(Option<provider>, 裸名, effort)`
+  （`apps/ys-agent/src/subagent.rs:1217` 的 `resolve_model`）—— 同名 id 跨 provider 各自一份实例。
+- **工具 schema** 的 `model` 字段描述写明两种写法（`apps/ys-agent/src/subagent.rs:1983`）⇒ `fp_parent` 锚随之重算。
+- **固定口径**：目录里没有的名字（手敲自定义）保持当前 provider；限定名不查目录（前缀即权威）。
+  `split_qualified_model` 从 `capabilities.rs` 移到 `provider.rs`（`:547`），`/model` 与派发共用同一份拆分。
+- **缺口**：子 agent 运行中不可换模型（`ChildTask` 持派发时解析好的 `Arc<dyn Model>`）；`subagent_send` 只能送文本。
+
 ## 3. 结果的两种到达路径
 
 `PendingResults::deliver`（`apps/ys-agent/src/subagent.rs:246`）按「此刻是否已绑定**且属同一会话**的落点」二分：
@@ -183,3 +205,7 @@ SubagentSendTool::call                          apps/ys-agent/src/subagent.rs:20
 | `send` fail-closed | `apps/ys-agent/src/subagent.rs:2216` `subagent_send_fails_closed_when_handle_is_unknown_or_finished` |
 | 句柄形如 `sa{turn}.{n}` | `apps/ys-agent/src/subagent.rs:2121` `subagent_handle_carries_turn_and_sequence` |
 | 父表 12 元 / 无 `subagent` / 前缀 | `apps/ys-agent/src/toolset.rs:624` `prefix_fingerprint_is_anchored_and_stable` |
+| 跨 provider 归属（限定名 / 目录反查 / 歧义 / 未登录） | `apps/ys-agent/src/provider.rs:972` `test_resolve_model_owner_qualified_and_catalog`、`:1020` `test_resolve_model_owner_qualified_requires_login` |
+| 归属 provider 的窗口隔离 | `apps/ys-agent/src/provider.rs:1049` `test_catalog_context_window_in_is_scoped_to_owner`、`apps/ys-agent/src/config.rs:2778` `effective_context_window_in_for_scopes_to_owner` |
+| 端点按归属 provider | `apps/ys-agent/src/config.rs:2836` `endpoint_for_uses_owner_auth_or_errs` |
+| 跨 provider 派发 + 缓存键含 provider | `apps/ys-agent/src/subagent.rs:3068` `cross_provider_dispatch_resolves_owner_and_caches_per_provider` |

@@ -60,7 +60,8 @@ crates/ys-tui-coding/src/{view,commands,prompter,events,draw,lib}.rs
 - **N7 恢复判据（M12）**：同工作区、不同角色的 `/resume` 也重建；已删角色 ⇒
   提示 + 回退 general + meta 保留原值。
 - **N8 派发**：`agent:"reviewer"` 子表 == 基础表过滤、无追加段；未知角色 ⇒ `Err`；
-  工具 `model` 与 `def.model` 冲突 ⇒ `Err`。
+  工具 `model` 与 `def.model` 冲突 ⇒ `Err`；`model`（工具参数或角色 `model:`）可写 `provider/model` 限定名，
+  或在已登录 provider 目录里唯一反查（歧义 ⇒ `Err`，未登录 ⇒ `Err`）—— 端点/方言/窗口都按归属 provider。
 - **N9 TUI**：`/agent` 命令（无参打印 `name + description + [current]` 清单，切角色靠 `/agent <name>`）、
   空输入 `Shift+Tab` 轮转（Tab 只管补全）、状态行与 `/status` 的 `agent` 段**恒显示**
   （`current: None` 时填 `general`；ADR-0085 改）。

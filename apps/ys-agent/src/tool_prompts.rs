@@ -123,13 +123,11 @@ fn read_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(READ_GROUP),
                 Scope::Always,
                 &[
-                    "Explore with one command, not one round per look. When the question is a \
-                     lookup or an aggregation across many files — \"find every X\", \"count Y per \
-                     crate\", \"show all Z with line numbers\" — plan the whole retrieval and write \
-                     ONE command that emits the complete answer: a `for` loop over paths, \
-                     `rg -n --context 2`, an `awk`. Every message is a full model round-trip, so \
-                     ten small queries cost ten round-trips for what one command produces at once. \
-                     `rg` respects .gitignore; bound the output with `-m`, `-l`, or `| head -n`.",
+                    "Explore with one command, not one call per lookup. For a lookup or count \
+                     across files, write ONE command that prints the whole answer — a `for` loop, \
+                     `rg -n --context 2`, an `awk`. Each message is a full model round-trip: ten \
+                     small queries cost ten round-trips. `rg` respects .gitignore; bound output \
+                     with `-m`, `-l`, or `| head -n`.",
                 ],
             ),
             block(
@@ -137,10 +135,9 @@ fn read_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(READ_GROUP),
                 Scope::Always,
                 &[
-                    "Reach for read/grep/find/ls when the next step genuinely depends on what you \
-                     just saw, when you need offset/limit continuation on a single file, or when \
-                     one targeted lookup is already the whole answer — `read paths=[...]` covers a \
-                     handful of known files in one call.",
+                    "Use read/grep/find/ls when the next step depends on what you just saw, when \
+                     you need offset/limit on one file, or when one targeted lookup is the whole \
+                     answer — `read paths=[...]` reads several known files at once",
                 ],
             ),
             block(
@@ -148,10 +145,9 @@ fn read_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(&["read", "grep"]),
                 Scope::Always,
                 &[
-                    "Start wide when you don't know where the answer is: one sweeping call (a \
-                     recursive file listing, or a single grep for what you're after) beats several \
-                     probing ones — then read what you found several files at a time. Keep line \
-                     ranges narrow to hold a result's size down, not as the default",
+                    "Start wide when you don't know where the answer is: one broad search beats \
+                     several small probes, then read what you found several files at a time. \
+                     Keep line ranges narrow to hold a result's size down, not as the default",
                 ],
             ),
             block(
@@ -159,14 +155,12 @@ fn read_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(NARRATE_TOOLS),
                 Scope::MainOnly,
                 &[
-                    "Before the first tool call of a new request, state in **one short sentence** \
-                     what you are about to do — the user must see the intent before any tool fires. \
-                     After that, narrate only at milestones (target changed, conclusion reached, or \
-                     blocked) — not before every tool batch. Each update is **one short sentence** \
-                     (hard limit 120 characters) saying what you did or will do, nothing else. \
-                     Never state hypotheses or reasoning (\"maybe\", \"I suspect\", \"let me check \
-                     whether A or B\") — those are internal and cost the user a large re-read on \
-                     every later round",
+                    "Before the first tool call of a new request, say in one short sentence what \
+                     you are about to do — the user must see the intent before any tool fires. \
+                     After that, narrate only at milestones (target changed, conclusion reached, \
+                     blocked). Each update is one short sentence, at most 120 characters, saying \
+                     what you did or will do. Never state hypotheses or reasoning — those are \
+                     internal and cost the user a large re-read.",
                 ],
             ),
         ]),
@@ -192,15 +186,13 @@ fn write_edit_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::EDIT_MULTI_LOCATION,
                 &[
-                    "When changing multiple separate locations in one file, use one edit call \
-                         with multiple entries",
+                    "To change several places in one file, use one edit call with several entries",
                 ],
             ),
             this_tool(
                 slot::EDIT_SMALL_OLDTEXT,
                 &[
-                    "Keep edits[].oldText as small as possible while still being unique in the \
-                         file",
+                    "Keep edits[].oldText as small as possible while still unique in the file",
                 ],
             ),
             block(
@@ -209,9 +201,8 @@ fn write_edit_prompts() -> Vec<ToolPrompt> {
                 Scope::Always,
                 &[
                     "Write with edit and write, never with scripts: one edit call per file \
-                         (multiple entries for multiple locations in that same file), one write \
-                         call per new file. Splitting writes across several calls is fine — a \
-                         scripted mutation skips the exact-match check.",
+                     (several entries for several places), one write call per new file. Splitting \
+                     writes across calls is fine — a script skips the exact-match check",
                 ],
             ),
         ]),
@@ -230,10 +221,9 @@ fn search_prompts() -> Vec<ToolPrompt> {
             slot::GREP_CAP,
             &[
                 "The `grep` tool caps its result at 16 KiB regardless of `limit`: when it \
-                 truncates, narrow with `glob`, `path`, or a tighter pattern instead of raising \
-                 `limit`.",
-            ],
-        )]),
+                 truncates, narrow with `glob`, `path`, or a more specific pattern instead of \
+                 raising `limit`",
+            ],        )]),
         ToolPrompt::new("find", "Search for files by glob pattern"),
         ToolPrompt::new("ls", "List directory contents"),
     ]
@@ -249,9 +239,8 @@ fn media_and_web_prompts() -> Vec<ToolPrompt> {
         ),
         ToolPrompt::new(
             "view_image",
-            "View a local image file from the filesystem when visual inspection is needed. Use this \
-             for images already available on disk; use `ocr` instead when you need the text in the \
-             image together with its pixel coordinates. URLs are not accepted.",
+            "View a local image file when you need to see it. Use `ocr` instead when you need the \
+             text in the image with its pixel positions. URLs are not accepted.",
         ),
         ToolPrompt::new(
             "websearch",
@@ -271,12 +260,10 @@ fn media_and_web_prompts() -> Vec<ToolPrompt> {
             slot::WEBFETCH,
             &[
                 "Use webfetch to save a URL's content to a local file and get back only its head — \
-                 read that path (read offset=) or grep it for more, and do not refetch the same \
-                 URL. Pass prompt only when you need an answer rather than the page (e.g. \"how is \
-                 the auth header built?\"): it costs one extra model call and is slower",
+                 read that path or grep it for more, and do not refetch the same URL. Pass prompt \
+                 only when you need an answer rather than the page: it costs one extra model call",
             ],
-        )]),
-    ]
+        )]),    ]
 }
 
 /// 父表追加段：`bash_bg`（后台命令）。三条文案都只引用它，故单工具门控。
@@ -303,8 +290,7 @@ fn background_prompts() -> Vec<ToolPrompt> {
                     "Never use sleep to wait for something: start it with bash_bg; you will be \
                      notified when it finishes",
                 ],
-            ),
-        ]),
+            ),        ]),
     ]
 }
 
@@ -328,12 +314,12 @@ fn subagent_async_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::SUBAGENT_NO_POLL,
                 &[
-                    "Use subagent_async to keep big, self-contained investigations out of this \
-                     context: it returns a handle immediately, the sub-agent does NOT see this \
-                     conversation, so `prompt` must be fully self-contained, and its result is \
-                     delivered to you automatically when it finishes — do NOT poll for it. Finish \
-                     your own part and let the turn end; the result arrives as a new turn. Never \
-                     claim a sub-agent is still running and never re-dispatch the same work",
+                    "Use subagent_async to keep a big self-contained investigation out of this \
+                     context: it returns a handle at once, the sub-agent does NOT see this \
+                     conversation, so `prompt` must stand alone, and its result is delivered to you \
+                     automatically when it finishes — do NOT poll for it. Finish your own part and \
+                     let the turn end; the result arrives as a new turn. Never claim a sub-agent is \
+                     still running and never re-dispatch the same work",
                 ],
             ),
             this_tool(
@@ -346,9 +332,9 @@ fn subagent_async_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::SUBAGENT_BATCH,
                 &[
-                    "Scale the dispatch: one subagent is enough for a simple lookup. For genuinely \
-                     independent sub-tasks, send ALL the `subagent_async` calls in ONE message — a \
-                     single batch runs concurrently, whereas one call per round runs them one after \
+                    "Scale the dispatch: one subagent is enough for a simple lookup. For truly \
+                     independent sub-tasks, send ALL the `subagent_async` calls in ONE message — \
+                     one batch runs concurrently, while one call per round runs them one after \
                      another (N times slower)",
                 ],
             ),
@@ -363,10 +349,10 @@ fn subagent_async_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::SUBAGENT_DEPENDENCIES,
                 &[
-                    "Before dispatching multiple subagents, check their dependencies and write \
-                     scopes. If a task consumes another task's output or verifies its changes, \
-                     dispatch it only after the prerequisite's result arrives. Run tasks in parallel \
-                     only when their outputs are independent and their write scopes do not overlap; \
+                    "Before dispatching several subagents, check their dependencies and write \
+                     scopes. If a task uses another task's output or checks its changes, dispatch \
+                     it only after the prerequisite's result arrives. Run tasks in parallel only \
+                     when their outputs are independent and their write scopes do not overlap; \
                      serialize them when the scope is unclear",
                 ],
             ),
@@ -381,7 +367,7 @@ fn subagent_async_prompts() -> Vec<ToolPrompt> {
                 slot::SUBAGENT_COST,
                 &[
                     "A subagent is not free: it is another inference call plus another system \
-                     prompt — use it to save context, not to look busy",
+                     prompt — use it to save context, not just to use it",
                 ],
             ),
             this_tool(
@@ -440,11 +426,12 @@ fn memory_prompts() -> Vec<ToolPrompt> {
         .with_guidelines(vec![this_tool(
             slot::TODO_MAINTAIN,
             &[
-                "Use `todo` for work spanning several steps: write the checklist before starting, \
-                 keep exactly one item `in_progress`, and mark each item `completed` as you finish \
-                 it. Items are never deleted — an item you will not do is marked `cancelled`, \
-                 because dropping an open item would silently close the loop that keeps you \
-                 advancing",
+                "Use `todo` for multi-step work: 3 or more tool calls, several files, or ordered \
+                 steps. Write the checklist before starting — one item per step, concrete enough \
+                 that you can point at it and say it is done. Keep exactly one item `in_progress`. \
+                 Update the list at milestones (an item finished, the plan changed), not after every \
+                 action. Items are never deleted — an item you will not do is marked `cancelled`, \
+                 because dropping an open item silently ends the loop that keeps you advancing",
             ],
         )]),
         // 父表追加段末位：`remember`（与工具表顺序一致）；子表不含它 ⇒ 门控自然不命中。

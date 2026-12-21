@@ -157,11 +157,11 @@ impl Tool for WebFetchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "webfetch",
-            "Fetch a URL and return its content. HTML/XHTML is converted to Markdown; text/*, \
-             JSON and XML are returned as-is; anything else (PDF, images, binaries) is refused \
-             with an explicit error and is not saved. Downloads are capped at 5 MiB and 30s. The \
-             full converted content is saved to a file outside your workspace (path given in the \
-             response) while the response shows only the first 2000 lines / 50KB — continue with \
+            "Fetch a URL and return its content. HTML/XHTML becomes Markdown; text/*, JSON and \
+             XML are returned as-is; anything else (PDF, images, binaries) is refused with an \
+             error and not saved. Downloads are capped at 5 MiB and 30s. The full converted \
+             content is saved to a file outside your workspace (path given in the response) while \
+             the response shows only the first 2000 lines / 50KB — continue with \
              read(path=<saved path>, offset=N+1), whose line numbers match the saved file exactly, \
              or search it with grep. The saved file starts with a two-line header marking the \
              content as untrusted data and recording the final URL (after redirects). \

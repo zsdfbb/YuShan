@@ -201,7 +201,7 @@ $ cargo test -p ys-agent --test e2e_skills -- --ignored --nocapture  # skill 目
 仓库里现成的变异入口（跑完给汇总表，并保证还原）：
 
 ```console
-$ python3 scripts/mutation.py              # 全部 68 条，6 组
+$ python3 scripts/mutation.py              # 全部 83 条，8 组
 $ python3 scripts/mutation.py --list       # 只列清单
 $ python3 scripts/mutation.py wheel        # 只跑一组（cancellation / goal / selection / theme / vision / wheel）
 $ python3 scripts/mutation.py cancellation 3 7   # 只跑该组指定编号

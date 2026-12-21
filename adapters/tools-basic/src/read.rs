@@ -31,8 +31,8 @@ impl Tool for ReadTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "read",
-            "Read file contents (text). Use `offset` (1-indexed) and `limit` to read a line \
-             range of a long file instead of shelling out to cat/sed.",
+            "Read a text file. Use `offset` (1-indexed) and `limit` to read a line range of a long \
+             file instead of running cat or sed.",
             json!({
                 "type": "object",
                 "properties": {

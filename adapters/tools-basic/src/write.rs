@@ -20,7 +20,7 @@ impl Tool for WriteTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "write",
-            "Create or overwrite files. Automatically creates parent directories.",
+            "Create or overwrite a file. Creates parent directories if needed.",
             json!({
                 "type": "object",
                 "properties": {

@@ -737,8 +737,9 @@ fn empty_catalogue() -> Catalogue {
     }
 }
 
-/// 按名构造的模型实例缓存，键 = **模型名 + 构建时的有效推理强度**；结果含旧档位实例的风险由键承担（`/effort` 只重建主模型）。
-pub(crate) type SubagentModelCache = Arc<Mutex<HashMap<(String, Option<String>), Arc<dyn Model>>>>;
+/// 按名构造的模型实例缓存，键 = **归属 provider + 模型名 + 构建时的有效推理强度**；结果含旧档位 / 同名跨 provider 串用实例的风险由键承担。
+pub(crate) type SubagentModelCache =
+    Arc<Mutex<HashMap<(Option<String>, String, Option<String>), Arc<dyn Model>>>>;
 
 /// app 侧的派发实现：每回合构造一份（计数器天然 per-turn）。
 pub struct AppSubagentRunner<'a> {
@@ -1220,26 +1221,27 @@ impl AppSubagentRunner<'_> {
     ) -> Result<Arc<dyn Model>, String> {
         let owned: Option<Arc<dyn Model>> = match model {
             None => None,
-            Some(name) => {
-                // 键含构建时档位（角色 `effort` 优先，其次本 config 有效强度）：`/effort` 只重建主模型，只按名缓存会让同名派发命中旧档位实例。
+            Some(spec) => {
+                let cfg = self.config.ok_or_else(|| {
+                    format!(
+                        "按名指定模型 `{spec}` 无法构造（未接入配置）—— fail-closed，不静默回退到父模型"
+                    )
+                })?;
+                // 跨 provider：`provider/model` 限定名或已登录 provider 目录反查（歧义 / 未登录 ⇒ Err）。
+                let (owner, bare) = cfg.resolve_model_ref(spec)?;
+                // 键含归属 provider 与构建时档位：`/effort` 只重建主模型，只按名缓存会让同名派发命中旧档位实例；
+                // 同名 id 跨 provider 是不同端点，也必须分开缓存。
                 let key = (
-                    name.to_string(),
+                    owner.clone(),
+                    bare.clone(),
                     effort
                         .map(str::to_owned)
-                        .or_else(|| self.config.and_then(|c| c.effective_reasoning_effort())),
+                        .or_else(|| cfg.effective_reasoning_effort()),
                 );
                 if let Some(hit) = self.model_cache.lock().unwrap().get(&key).cloned() {
                     Some(hit)
                 } else {
-                    let built = self
-                        .config
-                        .and_then(|c| c.build_model_for(name, effort))
-                        .ok_or_else(|| {
-                            format!(
-                                "按名指定模型 `{name}` 无法构造（未配置凭证 / 名字非法）—— \
-                                 fail-closed，不静默回退到父模型"
-                            )
-                        })?;
+                    let built = cfg.build_model_for_resolved(owner.as_deref(), &bare, effort)?;
                     let arc: Arc<dyn Model> = Arc::from(built);
                     self.model_cache.lock().unwrap().insert(key, arc.clone());
                     Some(arc)
@@ -1267,11 +1269,15 @@ impl AppSubagentRunner<'_> {
         Ok(())
     }
 
-    /// 子换 model ⇒ 窗口按**子模型**取（继承父窗口是静默错），且必须走 `effective_context_window_for` 以继承父级封顶；`explore` 另把轮数压到 [`EXPLORE_MAX_ROUNDS`]。
+    /// 子换 model ⇒ 窗口按**子模型 + 归属 provider** 取（继承父窗口是静默错），且必须走 `effective_context_window_in_for` 以继承父级封顶；`explore` 另把轮数压到 [`EXPLORE_MAX_ROUNDS`]。
     fn child_limits_for(&self, model: Option<&str>, mode: SubagentMode) -> RunLimits {
         let mut limits = self.child_limits.clone();
-        if let (Some(cfg), Some(name)) = (self.config, model) {
-            limits.context_window = cfg.effective_context_window_for(name);
+        if let (Some(cfg), Some(spec)) = (self.config, model) {
+            // 解析失败时 `resolve_model` 已先报错（调用顺序）；此处千沿用当前 provider 口径。
+            let (owner, bare) = cfg
+                .resolve_model_ref(spec)
+                .unwrap_or((None, spec.to_string()));
+            limits.context_window = cfg.effective_context_window_in_for(&bare, owner.as_deref());
         }
         if mode == SubagentMode::Explore {
             limits.max_rounds = limits.max_rounds.min(EXPLORE_MAX_ROUNDS);
@@ -1966,15 +1972,15 @@ impl Tool for SubagentAsyncTool {
         ToolSpec::new(
             "subagent_async",
             "Start a sub-agent in the background and get a handle back immediately; it keeps \
-             working while you do other things, and its result is delivered to you \
-             automatically when it finishes — you do NOT need to poll. Use it to run several \
-             sub-tasks at once, or to keep answering the user while the sub-agent works",
+             working while you do other work, and its result is delivered to you automatically \
+             when it finishes — do NOT poll for it. Use it to run several sub-tasks at once, or \
+             to keep answering the user while the sub-agent works",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "3-5 word label for the user (shown in the tool line)"},
                     "prompt": {"type": "string", "description": "Complete self-contained task; the sub-agent does NOT see this conversation"},
-                    "model": {"type": "string", "description": "Optional model override"},
+                    "model": {"type": "string", "description": "Optional model override; bare name resolves across logged-in providers, or qualify as `provider/model`"},
                     "agent": {"type": "string",
                              "description": "Optional agent name: omit for a general sub-agent; use `explore` for a read-only investigation agent that returns findings with exact `path:line` citations and cannot write. Explore has a hard budget of about 16 rounds and 300s; when either runs out it is told to stop and report what it has. Use it when you have SEVERAL INDEPENDENT exploration questions that would each take many rounds — send them in ONE message so they run in parallel. For one or two small lookups, search directly: spawning an agent costs more than the lookup. Ask each agent ONE cohesive question and state what a complete answer looks like — open-ended audits make it explore without end, and a task with many sub-questions will spend its whole budget without finishing any of them. Other names refer to custom agents defined in the workspace."}
                 },
@@ -2978,7 +2984,7 @@ mod tests {
         type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let recorder = seen.clone();
-        config.set_model_factory_for(move |cfg, name, effort| {
+        config.set_model_factory_for(move |cfg, _endpoint, name, effort| {
             let _ = (cfg, effort);
             let effort = cfg.effective_reasoning_effort();
             recorder
@@ -3054,6 +3060,220 @@ mod tests {
         run_child(&runner, "x", Some("shared-name"), SubagentMode::General)
             .await
             .unwrap()
+    }
+
+    /// 把构建时的端点（api_base / key / provider）写进 model_id，便于从摘要观察实际用的是哪家。
+    struct EndpointEchoModel(String);
+    #[async_trait]
+    impl Model for EndpointEchoModel {
+        fn model_id(&self) -> &str {
+            &self.0
+        }
+        async fn complete(
+            &self,
+            _request: ys_model::ModelRequest,
+            _sink: &mut dyn ys_model::ModelEventSink,
+        ) -> Result<ys_model::ModelResponse, ys_model::ModelError> {
+            Ok(ys_model::ModelResponse {
+                message: ys_core::Message {
+                    role: ys_core::Role::Assistant,
+                    content: vec![ys_core::ContentBlock::Text {
+                        text: format!("echo:{}", self.0),
+                    }],
+                },
+                usage: Usage::default(),
+                finish_reason: ys_model::FinishReason::Stop,
+            })
+        }
+    }
+
+    /// 夹具的记录口：每次构造收到的 `(模型名, api_base, provider)`。
+    type BuiltEndpoints = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
+
+    /// 跨 provider 测试夹具：两家已登录 provider（目录都含 `shared-id`，另有各自独有名），
+    /// factory 记录每次构造收到的端点并把 `名字@provider` 写进回复。
+    fn cross_provider_config(base: &Path) -> (crate::config::Config, BuiltEndpoints) {
+        let mut config = {
+            let _guard = crate::test_env::env_lock();
+            crate::config::Config::blank()
+        };
+        config.registry.set_auth_override(base.join("config.toml"));
+        config.api_base = Some("https://api.deepseek.com".into());
+        config.api_key = Some("sk-ds".into());
+        config.provider = Some("deepseek".into());
+        for (name, url, key) in [
+            ("deepseek", "https://api.deepseek.com", "sk-ds"),
+            ("minimax", "https://api.minimax.chat/v1", "sk-mm"),
+        ] {
+            config
+                .registry
+                .save_auth(
+                    name,
+                    &crate::provider::AuthEntry {
+                        api_base: url.into(),
+                        api_key: key.into(),
+                        model: "shared-id".into(),
+                    },
+                )
+                .unwrap();
+        }
+        config
+            .registry
+            .seed_cached_models("https://api.deepseek.com", &["shared-id", "deepseek-only"]);
+        config
+            .registry
+            .seed_cached_models("https://api.minimax.chat/v1", &["shared-id", "MiniMax-M3"]);
+
+        let built: BuiltEndpoints = Arc::new(Mutex::new(Vec::new()));
+        let recorder = built.clone();
+        config.set_model_factory_for(move |_cfg, endpoint, name, _effort| {
+            recorder.lock().unwrap().push((
+                name.to_string(),
+                endpoint.api_base.clone(),
+                endpoint.provider.clone(),
+            ));
+            let tag = format!(
+                "{name}@{}",
+                endpoint.provider.as_deref().unwrap_or("(current)")
+            );
+            Some(Box::new(EndpointEchoModel(tag)) as Box<dyn Model>)
+        });
+        (config, built)
+    }
+
+    /// 跨 provider 派发：`provider/model` 限定名与裸名的已登录目录反查都把请求发到归属那家的端点（base/key/compat），
+    /// 缓存键含 provider（同名 id 跨 provider 不复用实例）。
+    #[tokio::test]
+    async fn cross_provider_dispatch_resolves_owner_and_caches_per_provider() {
+        use ys_tools_web::FetchedDir;
+
+        let base = unique_subagent_test_dir("cross_provider");
+        let (config, built) = cross_provider_config(&base);
+        let cache: SubagentModelCache = SubagentModelCache::default();
+        let dir = || Arc::new(SubagentsDir::at(base.join("subagents"), false));
+        let web = || WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
+
+        // 限定名：前缀那家（已登录） ⇒ 端点用 minimax 的 base/key。
+        let out = dispatch_named_to(&config, &cache, &base, &web, &dir, "minimax/MiniMax-M3").await;
+        assert!(
+            out.summary.contains("echo:MiniMax-M3@minimax"),
+            "限定名应发到归属 provider：{}",
+            out.summary
+        );
+        assert_eq!(
+            built.lock().unwrap()[0].1,
+            "https://api.minimax.chat/v1",
+            "构造端点的 base 必须是归属那家"
+        );
+
+        // 裸名唯一命中已登录 provider 目录 ⇒ 自动归属那家。
+        let out = dispatch_named_to(&config, &cache, &base, &web, &dir, "deepseek-only").await;
+        assert!(
+            out.summary.contains("echo:deepseek-only@deepseek"),
+            "裸名应由目录反查到归属 provider：{}",
+            out.summary
+        );
+
+        // 同名 id 跨 provider：限定名各自归属且缓存分家（键含 provider）。
+        let out_x = dispatch_named_to(&config, &cache, &base, &web, &dir, "minimax/shared-id").await;
+        let out_y = dispatch_named_to(&config, &cache, &base, &web, &dir, "deepseek/shared-id").await;
+        assert!(
+            out_x.summary.contains("echo:shared-id@minimax"),
+            "{}",
+            out_x.summary
+        );
+        assert!(
+            out_y.summary.contains("echo:shared-id@deepseek"),
+            "{}",
+            out_y.summary
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 歧义裸名与未登录限定名都 fail-closed（不静默挑一家 / 不回退当前 provider）。
+    #[tokio::test]
+    async fn cross_provider_dispatch_rejects_ambiguous_and_unlogged() {
+        use ys_tools_web::FetchedDir;
+
+        let base = unique_subagent_test_dir("cross_provider_err");
+        let (config, _built) = cross_provider_config(&base);
+        let cache: SubagentModelCache = SubagentModelCache::default();
+        let dir = || Arc::new(SubagentsDir::at(base.join("subagents"), false));
+        let web = || WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
+
+        // 同名裸名 ⇒ 歧义 Err（不静默挑一家）。
+        let err = run_child(
+            &make_runner(&config, &cache, &base, &web, &dir),
+            "x",
+            Some("shared-id"),
+            SubagentMode::General,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("shared-id") && err.contains("限定名"), "{err}");
+
+        // 未登录 provider 限定名 ⇒ Err（不回退当前 provider）。
+        let err = run_child(
+            &make_runner(&config, &cache, &base, &web, &dir),
+            "x",
+            Some("glm/glm-5.3"),
+            SubagentMode::General,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("未登录"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 同 [`dispatch_named`]，但指定模型说明式（`&str` 由调用方给）。
+    async fn dispatch_named_to<D, W>(
+        config: &crate::config::Config,
+        cache: &SubagentModelCache,
+        base: &Path,
+        web: &W,
+        dir: &D,
+        spec: &str,
+    ) -> SubagentOutcome
+    where
+        D: Fn() -> Arc<SubagentsDir>,
+        W: Fn() -> WebConfig,
+    {
+        let runner = make_runner(config, cache, base, web, dir);
+        run_child(&runner, "x", Some(spec), SubagentMode::General)
+            .await
+            .unwrap()
+    }
+
+    /// 构造一个服务具名模型派发的 runner（与 [`dispatch_named`] 同形，供多个用例复用）。
+    fn make_runner<'a, D, W>(
+        config: &'a crate::config::Config,
+        cache: &SubagentModelCache,
+        base: &Path,
+        web: &W,
+        dir: &D,
+    ) -> AppSubagentRunner<'a>
+    where
+        D: Fn() -> Arc<SubagentsDir>,
+        W: Fn() -> WebConfig,
+    {
+        AppSubagentRunner::new(
+            None,
+            Some(config),
+            cache.clone(),
+            "child".to_string(),
+            "explore prompt".to_string(),
+            RunLimits::new(2),
+            Duration::from_secs(30),
+            base.to_path_buf(),
+            web(),
+            dir(),
+            Arc::new(UsageTotals::default()),
+            None,
+            Arc::new(PendingResults::default()),
+            Arc::new(LiveSubagents::default()),
+        )
     }
 
     /// 图片块在子转录里**可识别**（不再落到 `[unknown content block]`）：只显示路径，`detail: None` 不写括号。

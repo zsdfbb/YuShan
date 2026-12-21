@@ -70,10 +70,10 @@ impl Tool for GrepTool {
             "Search file contents for a pattern. Returns matching lines with file paths and line \
              numbers. Respects .gitignore when ripgrep (rg) is available; the POSIX fallback \
              (grep -r) does NOT and instead skips .git/target/node_modules/dist/build/.venv. \
-             A `glob` containing '/' (e.g. 'src/*.rs') matches at any depth under the search \
-             target when rg is available; the POSIX fallback rejects such globs (use a basename \
-             glob like '*.rs' there). Returns at most `limit` matches (default 100); long lines \
-             are cut to 500 chars and output is capped to {} lines / {} KiB.",
+             A `glob` containing '/' (e.g. 'src/*.rs') matches at any depth when rg is available; \
+             the POSIX fallback rejects such globs (use a basename glob like '*.rs' there). \
+             Returns at most `limit` matches (default 100); long lines are cut to 500 chars and \
+             output is capped at {} lines / {} KiB.",
             ys_tool::MAX_LINES,
             GREP_MAX_RESULT_BYTES / 1024,
         );

@@ -3171,18 +3171,20 @@ fn finish_single_turn(
     );
 }
 
-/// 按模型名构造（subagent 的 `model` 参数）：未配置凭证 / 名字为空 ⇒ `None`，调用方必须 fail-closed，绝不回退到父模型。
+/// 按模型名构造（subagent 的 `model` 参数 / 角色 `model:`）：端点口径由 `endpoint` 给出（可跨 provider）；未配置凭证 / 名字为空 ⇒ `None`，调用方必须 fail-closed，绝不回退到父模型。
 fn build_named_model(
     cfg: &config::Config,
+    endpoint: &config::ModelEndpoint,
     name: &str,
     effort: Option<&str>,
 ) -> Option<Box<dyn ys_model::Model>> {
     if name.is_empty() {
         return None;
     }
-    let base = cfg.api_base.as_ref()?;
-    let key = cfg.api_key.as_ref()?;
-    let compat = cfg.current_compat();
+    // 方言与请求头按**归属 provider** 取：跨 provider 派发时不能沿用当前 provider 的。
+    let compat = cfg.compat_for_endpoint(endpoint);
+    let base = endpoint.api_base.clone();
+    let key = endpoint.api_key.clone();
     // 角色 `effort` 优先于本 config 的有效强度（`/effort` > 角色 > 配置默认），与 `effective_reasoning_effort` 同源。
     let effective_effort = effort
         .map(str::to_owned)
@@ -3193,8 +3195,8 @@ fn build_named_model(
     let retry = cfg.model_retry();
     let timeout = cfg.model_timeout();
     let mut model = OpenAICompatibleModel::new(OpenAICompatibleConfig {
-        api_base: base.clone(),
-        api_key: key.clone(),
+        api_base: base,
+        api_key: key,
         model: name.to_string(),
         // 同主工厂：不设输出上限，交由 provider 自身的模型上限。
         max_tokens: None,
@@ -3213,7 +3215,7 @@ fn build_named_model(
         idle_secs: timeout.idle_secs,
     })
     .with_logger(std::sync::Arc::new(|msg: &str| crate::logging::log(msg)));
-    for (header, value) in cfg.request_headers() {
+    for (header, value) in cfg.request_headers_for_endpoint(endpoint) {
         model = model.with_extra_header(&header, &value);
     }
     Some(Box::new(model))

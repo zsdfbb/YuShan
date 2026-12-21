@@ -86,7 +86,7 @@ YuShan/
   - ⚠️ 直接跑 `cargo test --workspace` **不算跑过测试**；只在需要 cargo 原生输出（如 `--ignored` 的 e2e、基准）时单独用它。
 - `cargo nextest run --workspace` — 已装（`~/.cargo/bin`）。每用例独立进程、隔离更严，但本机 fork 贵 ⇒ **≈14.1s**，比脚本慢；需要重试 / 慢测试报告时用它。
 - `./scripts/build-baseline.sh <label>` — 构建耗时基线（冷 / 改底层 crate / 改叶文件 / 无改动），对比构建配置收益用
-- `python3 scripts/mutation.py` — **变异测试的唯一入口**：68 个注入点分 6 组（cancellation 12 / goal 11 / selection 13 / theme 3 / vision 18 / wheel 11），注入 bug ⇒ 期望用例变红。`--list` 只列清单、`--check-anchors` 只做锚点自检（不编译）、`<组名>` 只跑该组、`<组名> 3 7` 只跑该组指定编号。⚠️ 单个全量跑要几分钟（每条都重编译），收尾验证时跑 |
+- `python3 scripts/mutation.py` — **变异测试的唯一入口**：83 个注入点分 8 组（cancellation 12 / goal 11 / selection 13 / theme 3 / vision 18 / wheel 11 / plugin 10 / cross-provider 5），注入 bug ⇒ 期望用例变红。`--list` 只列清单、`--check-anchors` 只做锚点自检（不编译）、`<组名>` 只跑该组、`<组名> 3 7` 只跑该组指定编号。⚠️ 单个全量跑要几分钟（每条都重编译），收尾验证时跑 |
 - `./scripts/install.sh [ys-agent|weixin-channel|hooks|all]` — 从本仓源码构建并安装（默认 `ys-agent`），可给多个目标；`all` = 两个二进制。`--dry-run` 看计划、`--uninstall` 卸载、`--dest DIR` 换目录；`hooks` 目标不构建
 - `python3 scripts/audit.py <comments|cost|cd-rate|ram>` — 只读审计工具集：注释规则 / 会话成本拆解 / `cd` 前缀率 / 启动内存对比。参数见 `audit.py <子命令> --help`
 - `cargo run -p ys-agent` — 交互式 TUI

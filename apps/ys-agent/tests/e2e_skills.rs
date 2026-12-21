@@ -25,8 +25,8 @@ const TASK: &str = "Reply with exactly the two characters: ok";
 fn skill_section(lines: &str) -> String {
     format!(
         "<available_skills>\n\
-         The following skills are available. Each entry is `- <command>: <description> (location: <absolute path>)`.\n\
-         To use a skill, open its `location` with the read tool and follow the instructions in that file.\n\
+         Skills you can load. Each entry is `- <command>: <description> (location: <absolute path>)`.\n\
+         To use a skill, open its `location` with the read tool and follow that file.\n\
          Relative paths inside a skill body (e.g. `references/...`, or a sibling skill) resolve \
          relative to that skill's own directory, not the current working directory.\n\
          This runtime has no subagents and no plan mode — ignore instructions that ask for them.\n\

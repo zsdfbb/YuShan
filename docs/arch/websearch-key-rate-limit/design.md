@@ -120,10 +120,10 @@ graph TD
 
 | 模块 | 职责 | 新/改 | 落点 |
 |---|---|---|---|
-| `quota.rs` | `Quota`（Mutex 内的 `HashMap<Kind, Entry>`）、`verdict` / `reserve` / `settle` / `reset` / `snapshot` / `persist`、`month_of(unix_secs) -> u32`、`parse_retry_after`；**时钟一律作为 `now: u64` 参数传入**（`run_chain` 入口取一次），无内部 `SystemTime::now` | 新 | `adapters/tools-web/src/quota.rs` |
+| `quota.rs` | `Quota`（Mutex 内的 `[Entry; 3]` 定长数组，按 `Kind` 下标取；**不**用 `HashMap<Kind, _>`，`Kind` 现无 `Hash`）、`verdict` / `reserve` / `settle` / `reset` / `snapshot` / `persist`、`month_of(unix_secs) -> u32`、`parse_retry_after`；**时钟一律作为 `now: u64` 参数传入**（`run_chain` 入口取一次），无内部 `SystemTime::now`；`persist` 失败返回 `Err`（调用方定处置） | 新 | `adapters/tools-web/src/quota.rs` |
 | `lib.rs` | `WebSearchConfig` 加三 `Option<u32>` + `DEFAULT_*_MONTHLY_LIMIT` 常量；`Backend` 加 `cap: Option<u32>`；`WebConfig` 加 `quota: Arc<Quota>`；新增 `with_quota_path(self, path)`（换新 `Quota` 并 `load` 一次）× `quota()`；`set_search_config` 里「旧链/新链同 kind 的 `key` 不同（任一为 `Some`）⇒ `reset(kind)`」（**同 key 重写不归零**） | 改 | `adapters/tools-web/src/lib.rs:91,129,165,178,232` |
 | `backends.rs` | `Row` 加 `limit_field: &'static str` + `default_limit: u32`；派生 `LIMIT_SPECS`（**仅注释块**用，见下）；`resolve_backends` 填 `cap` | 改 | `adapters/tools-web/src/backends.rs:35,54,80` |
-| `search.rs` | schema 加 `backend`；`call` 解析 `backend` → `focus_chain`；`run_chain` 加 `quota: Option<&Quota>`；**入口取一次 `now`** 传下去；闸门、`Blocked`、`render_chain_outcome` 新文案 | 改 | `adapters/tools-web/src/search.rs:44,68,140,240` |
+| `search.rs` | schema 加 `backend`；`call` 解析 `backend` → `focus_chain`；`run_chain` 加 `quota: Option<&Quota>` 与 `now: u64`（8 参 ⇒ `#[allow(clippy::too_many_arguments)]`，仓内先例 `view.rs:20`）；闸门、`Blocked`、`render_chain_outcome` 新文案 | 改 | `adapters/tools-web/src/search.rs:44,68,140,240` |
 | `net.rs` | `FetchError::Status { status, url, retry_after: Option<u64> }`：**仅 429** 读 `Retry-After` 头（其余 2xx / 非 2xx 零变化） | 改 | `adapters/tools-web/src/net.rs:54,126` |
 | `ys-config` | `ConfigPaths` 加 `quota: PathBuf`（`root.join("websearch-quota.json")`） | 改 | `crates/ys-config/src/paths.rs:13,53` |
 | `apps/ys-agent/src/config.rs` | `RawWebSearch` 加三键；`parse_websearch` 用 `sanitize_uint(min=0)` 逐键解析、非法只丢该条 | 改 | `apps/ys-agent/src/config.rs:119,1043` |
@@ -134,7 +134,7 @@ graph TD
 
 `WebConfig::from_config` 签名**不变**：`Quota` 由它建为空账（内存，路径 `None`）；新增 `with_quota_path(self, path) -> Self` 在装配期（克隆前）换成带路径的 `Quota` 并立即 `load` 一次；新增 `quota() -> Arc<Quota>`。这样只有生产装配一处改，测试 / 离线构造零改动。
 
-**依赖方向**：`tools-web` 仍**不**依赖 `ys-config`（JSON + 自有原子写）；`ys-tui-coding` 不依赖 `ys-runtime`（只收中性结构体）。`tools-web` 绝不 print：`persist` 失败返回 `Err`，处理定案为**静默 + `crate::log_line`**（自身记账失败，不占本次结果的 notice）。
+**依赖方向**：`tools-web` 仍**不**依赖 `ys-config`（JSON + 自有原子写）；`ys-tui-coding` 不依赖 `ys-runtime`（只收中性结构体）。`tools-web` 绝不 print：`persist` 失败返回 `Err`，默认**静默**；可选经新增 `WebConfig::with_logger(Arc<dyn Fn(&str) + Send + Sync>)`（先例 `ModelLogger`，`adapters/model-openai-compatible/src/lib.rs:93`）注入去向 —— app 装配时接 `crate::logging::log`，未注入即静默（与 `model-openai-compatible` 的 `log: Option<ModelLogger>` 同形）。**`log_line` 是 `apps/ys-agent/src/main.rs:894` 的 `pub(crate)`，`tools-web` 调不到**。
 
 **`LIMIT_SPECS` 的边界（易错）**：`init.rs:444` 的 `KEY_SPECS` 循环给模板写的是**生效行**（`doc.set_str`）；额度键**绝不能**进去，否则用户 `init` 后三个 `*_monthly_limit` 变成生效的 `= 0`（有效行为变「不限」或「全禁」）。`LIMIT_SPECS` 只存在注释行里（`render_new` 与 `render_block` 的 `sec(…)`），默认值取 `Row.default_limit`。
 
@@ -149,7 +149,7 @@ WebSearchTool::call
       └ Some(k) 在链上 ⇒ 只留 [k]
   now = unix_secs()                         // 只取一次，全程传入（测试可注入）
   outcome = run_chain(client, &chain, query, limit, CHAIN_BUDGET, boundary, Some(cfg.quota()), now)
-  spawn_blocking(cfg.quota().persist())    // 一次原子写；失败静默 + log_line，不进结果 notice
+  spawn_blocking(cfg.quota().persist())    // 一次原子写；失败只走注入的 logger（未注入即静默），不进结果 notice
   render_chain_outcome(outcome, query, limit)
 
 run_chain 循环（每个 backend）：
@@ -173,7 +173,7 @@ run_chain 循环（每个 backend）：
 
 **为什么 `reserve` 不能在 `attempt` 内**：`attempt` 里有 `fetch_capped().await`；`reserve` 必须在 `.await` **之前**完成并释放 guard —— 否则持锁等待网络会把整条链串行化（且触发 `clippy::await_holding_lock`）。
 
-**为什么 `persist` 不能同步写在 `call` 末尾**：`WebSearchTool::call` 跑在 tokio worker 上，`std::fs` 写 + `rename` + `chmod` 是阻塞 IO；走 `spawn_blocking`（或 `tokio::fs`），失败只 `log_line`。
+**为什么 `persist` 不能同步写在 `call` 末尾**：`WebSearchTool::call` 跑在 tokio worker 上，`std::fs` 写 + `rename` + `chmod` 是阻塞 IO；走 `spawn_blocking`（或 `tokio::fs`），失败只走 `WebConfig` 注入的 logger（未注入即静默）。
 
 冷却时间：`until = now + min(retry_after.unwrap_or(60), 3600)`；`Retry-After` 只认非负整数秒（HTTP-date 形态忽略，按缺省 60s）—— 与 `adapters/model-openai-compatible/src/lib.rs:1018` 的 `parse_retry_after` 同口径（那个是私有函数，本 crate 自写一份 10 行）。
 
@@ -192,7 +192,7 @@ run_chain 循环（每个 backend）：
 - **M7 · `backend` 参数**：合法值只打该家（另一个 mock server 0 请求）；非法值 `ToolError::InvalidInput` 且零请求；合法但未配 key ⇒ `is_error` 文案点名未配键；指定家超额 ⇒ 仍被闸挡（**不绕过**）。变异靶：过滤写成「优先排序但保留其它家」⇒ 用例红。
 - **M8 · 换 key 归零**：`set_search_config` 改 `tavily_key` ⇒ `tavily` 的 `used` 归零；改其它家 key 不动它。变异靶：不比较 key ⇒ 用例红。
 - **M9 · `/status` 用量行**：有已配后端时出现 `websearch` 行且 `used/limit`（`∞` 表示不限）；`search_quota` 为空 ⇒ 整行省略。变异靶：改判断恒出现 ⇒ 用例红。
-- **M10 · 契约不破**：`[websearch]` 键快照加三键、链序仍 `[Tavily, Deepseek, Yuanbao]`、`description` 仍含 `fixed order`、`tools-web` 源码仍无 print 宏。变异靶：删掉任一 ⇒ `tests/contracts.rs` 红。
+- **M10 · 契约不破**：`[websearch]` 键快照加三键、链序仍 `[Tavily, Deepseek, Yuanbao]`、`description` 仍含 `fixed order`、`tools-web` 源码仍无 print 宏（`contracts.rs:167` 的 8 文件清单要加 `quota.rs`，否则新文件逃过守卫）。变异靶：删掉任一 ⇒ `tests/contracts.rs` 红。
 - **M11 · 锁不跨 `.await`**：`reserve`/`settle` 在 `attempt` 的 `fetch_capped().await` 之前/之后各自独立同步块；变异靶：把 `reserve` 挪进 `attempt` 并持 guard ⇒ `clippy::await_holding_lock` 或编译报错。
 - **M12 · `LIMIT_SPECS` 不进生效模板**：`init` 模板的生效行**只有** `[websearch]` 与三个空 key（现有断言 `init.rs:594` 不变），三个 `*_monthly_limit` 只以 `# ` 注释行出现；变异靶：把 `LIMIT_SPECS` 接进 `doc.set_str` 循环 ⇒ 生效行断言红。
 - **M13 · 同 key 重写不归零**：`set_search_config` 同 `key` 重传（或只改 `*_monthly_limit`）⇒ `used` 不变；改 key ⇒ 归零。变异靶：reset 写成无条件 ⇒ 用例红。
@@ -212,7 +212,7 @@ run_chain 循环（每个 backend）：
 | **UTC 月界** | 东八区用户在月初/月末各有 8 小时按前一月/当月计算 | 用户本地时间跨月而 UTC 未跨 | 接受（写明）；`/status` 行标 `(UTC month)` |
 | **多进程并发** | 两进程各记各的，后写者覆盖，可能少记 | 同时开两个 `ys-agent` | 接受（用量级很低）；删 `websearch-quota.json` 只在无 `ys-agent` 运行时有效（内存旧账会被写回），实现可选 `persist` 前重读取 `max` |
 | **`FetchError::Status` 加字段** | 波及 `net.rs` match、`tests/network.rs:295`、`fetch.rs` 的兜底分支 | 编译期强查 | 全仓 `grep FetchError::Status` 一次改齐（4 处） |
-| **`WebSearchConfig` / `Backend` 加字段** | 既有字面量构造点编译报错 | 结构体字面量不含 `..Default::default()` | 6 处 `WebSearchConfig`、8 处 `Backend` 一并补字段 |
+| **`WebSearchConfig` / `Backend` 加字段** | 既有字面量构造点编译报错 | 结构体字面量不含 `..Default::default()` | 穷尽字面量 6 处 `WebSearchConfig`（`config.rs:1047,2884`、`contracts.rs:16,46,72`、`harvest.rs:43`、`lib.rs:857` 里已用 `..Default` 的除外）、5 处 `Backend`（`toolset.rs:342`、`tools.rs:50`、`mapper.rs:505`、`backends.rs:87,458`）；`harvest.rs:226/252/276` 有 `..clone()` 不受影响 —— 编译报错逐处补 |
 | **计数偏保守（多发即计）** | 网络超时/连接失败也消耗本地额度 | 网络抖动 | 与上游多数计费口径一致（发出即算）；宁多算不少算，方向安全 |
 | **`LIMIT_SPECS` 被误接进 `KEY_SPECS` 的循环** | 用户 `init` 后模板变成生效的 `= 0` 行（默认全变不限） | 照抄 `KEY_SPECS` 的 `doc.set_str` 写法 | M12 断言；注释写死「仅注释块」 |
 | **时钟回拨** | `cooldown_until > now` 判定变长；跨月判定往回时 `used` 归零一次 | 系统时间回拨 | 接受（可忽略）；不 panic |

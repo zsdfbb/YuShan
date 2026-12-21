@@ -66,7 +66,7 @@ set_log_dir / set_worktrees_root → Config::from_paths → set_debug_config([lo
 默认启动**不会**生成 `config.toml`；只有显式 `ys-agent init` 才写。位置：`main.rs` 的 `Mode::Init`，
 与 `--help` / `--version` 同一早退点（不建 runtime、不读凭证、不写日志，无凭证也能跑）。
 
-- **文件不存在**：写出模板（0600）：`[websearch]` 两个 **空** key（空串 = 未配置，行为与缺键等价）+ 两块注释：
+- **文件不存在**：写出模板（0600）：`[websearch]` 三个 **空** key（`tavily_key` / `deepseek_key` / `yuanbao_key`，空串 = 未配置，行为与缺键等价）+ 两块注释：
   顶层键排在文件最前（`# >>> yushan init: 顶层键 … # <<<`）、分组可选项排在末尾（`…: 分组`）——
   这个位置是**必须的**：顶层键的 `# key = v` 若落在文件末尾，取消注释后会变成最后一个 `[section]` 的键。
    模板默认值全部取自代码常量（`CompactPolicy::default()` / `ModelRetryConfig::default()` / `DEFAULT_*`），不手抄。
@@ -101,7 +101,7 @@ set_log_dir / set_worktrees_root → Config::from_paths → set_debug_config([lo
   M7 反证（设 `YUSHAN_*` 不生效）、M7 静态断言（源码不再有 `env::var("YUSHAN_…")`，白名单 `YUSHAN_BENCH_*`）。
 - `ys-agent init`（新增 `tests/init_cli.rs` 8 条 + `init.rs` 2 条单测）：模板含全部可配置项锚点 / 0600 / 幂等 / 
   只补缺失键不覆盖（注释·值·未知段保留）/ 非法 TOML 拒改 / 无凭证可跑 / **默认启动不得生成**（`--json` 后 config 仍不存在）/ 多余参数拒绕；
-  单测：模板里**唯一生效行**是 `[websearch]` 两空 key；可选行取消注释后逐行都是合法 TOML。
+  单测：模板里**唯一生效行**是 `[websearch]` 三空 key；可选行取消注释后逐行都是合法 TOML。
 - 变异验证（已恢复）：日志槽回退、单条非法连坐、0600 删除、`worktree` 漏并 `--config`、
   prompt 选中搜索后端不出 `SetWebSearch`、写盘失败仍改内存、weixin argv 漏 `--config`。
 

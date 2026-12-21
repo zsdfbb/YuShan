@@ -41,7 +41,7 @@ apps/ys-agent/src/main.rs        WebConfig::from_env() + sweep_fetched(&web, FET
 Cargo.toml（workspace）/ apps/ys-agent/Cargo.toml
 ```
 
-`tests/` 布局：`common/mod.rs`（假服务器：脚本化应答 + delay + 超时护栏）、`fixtures/*.json`（**7 个**两家后端冻结响应，
+`tests/` 布局：`common/mod.rs`（假服务器：脚本化应答 + delay + 超时护栏）、`fixtures/*.json`（**10 个**三家后端冻结响应，
 `include_str!`）、`golden/*.html`（**5 类**真实页面）、`contracts.rs`（★契约）、`convert_store.rs`、`mapper.rs`、
 `network.rs`、`tools.rs`、`harvest.rs`（**人工采集工具，不进 CI**）。
 DeepSeek 的三份 fixture：`deepseek_ok.json`（正常 `results`）、`deepseek_empty.json`（`results: []` ⇒ 空结果停链）、
@@ -73,11 +73,10 @@ DeepSeek 的三份 fixture：`deepseek_ok.json`（正常 `results`）、`deepsee
 代码里**无任何动态选择**（不按延迟、不按成功率、不随机、不并行竞速）。顺序：
 
 ```
-Tavily → Deepseek
+Tavily → DeepSeek → 元宝（Yuanbao）
 ```
 
-**DeepSeek / Tavily 需 key**：官方 API 要求 `Authorization: Bearer`，无 key 回 401「The API key was not provided」。
-未配 key 的行在**构造期**剔除 ⇒ **零配置用户的链为空** ⇒ `degraded_hint` 那句「未配置任何搜索后端」**可达**。
+**三家都需 key**：官方 API 要求 `Authorization: Bearer`（元宝走服务 API KEY 方式）；未配 key 的行在**构造期**剔除 ⇒ **零配置用户的链为空** ⇒ `degraded_hint` 那句「未配置任何搜索后端」**可达**。
 
 **配置源只有一处**：`~/.yushan/config.toml` 的 `[websearch]` 段（**不读任何环境变量**）：
 
@@ -85,13 +84,14 @@ Tavily → Deepseek
 [websearch]
 deepseek_key = "sk-…"
 tavily_key = "tvly-…"
+yuanbao_key = "sk-…"
 ```
 
-- 两个键全可选；空串 / 纯空白算未配，非字符串只丢该键并记一行日志（**不会**让整份 config.toml 作废）。
+- 三个键全可选；空串 / 纯空白算未配，非字符串只丢该键并记一行日志（**不会**让整份 config.toml 作废）。
 - **热更新**：`WebConfig.backends` 是 `Arc<RwLock<Vec<Backend>>>`；`/login` 选 `search: <name>` 写盘后经
   `WebConfig::set_search_config` 原地换链 ⇒ 装配期克隆出去的工具**立刻**看到新后端（不重启）。
   写盘失败只报 `Warning`，且**内存与链不变**（不留半截）。
-- 两家**不读**通用的 `DEEPSEEK_API_KEY` / `TAVILY_API_KEY` 环境变量，也不读 `YUSHAN_API_KEY`：那是模型网关的凭证，发给搜索厂商会越权。
+- 三家**不读**通用的 `DEEPSEEK_API_KEY` / `TAVILY_API_KEY` / `TENCENTCLOUD_WSA_APIKEY` 环境变量，也不读 `YUSHAN_API_KEY`：那是模型网关的凭证，发给搜索厂商会越权。
 **降级只认错误/限额，空结果停链**（设计 §1.2 的核心区分）：一次尝试 `Ok(hits)` —— **有结果与空结果都停**，
 「空结果 = 真没结果」，在剩下几家上各跑一遍是白等；`Err`（网络 / 超时 / 非 2xx / 解析失败 / 超限）→ 记理由、继续下一家；
 `FetchError::Aborted` → **整条链立刻停**且**不是失败**。预算不足给某一家最少 8s 时，该家及之后**每一家都留痕**
@@ -207,7 +207,7 @@ tavily_key = "tvly-…"
 
 1. `sessions_dir()` 第 1 档相对路径不对称（见「偏离 4」）。
 2. `FETCHED_MAX_AGE` 未上提为 pub 常量（见「偏离 2」）。
-3. `harvest.rs` 是**人工采集工具**（5 条 `#[ignore]`，需要真实 key 与网络、会写仓库文件），**不进 CI**；
+3. `harvest.rs` 是**人工采集工具**（3 条 `#[ignore]`，需要真实 key 与网络、会写仓库文件），**不进 CI**；
    fixtures 的时效性靠人工重跑保证。
 
 **摘要切片的已知缺口（2026-09-19）**：
@@ -258,18 +258,39 @@ tavily_key = "tvly-…"
 **明确不做**：不接入 DeepSeek Fetch API，`webfetch` 仍是本地抓取 → 转换 → 落盘；不为 DeepSeek 增加
 端点覆盖项（端点冻结在 `TABLE`，与其他托管后端一致）。
 
+## 2026-12-21 增补：元宝搜索（腾讯云 SearchPro）后端
+
+**接入方式**：服务 API KEY 方式（服务根 `https://api.wsa.cloud.tencent.com`，`POST /SearchPro`，
+`Authorization: Bearer <key>`），复用 `backends.rs::bearer()`；标准方式（`wsa.tencentcloudapi.com` + TC3-HMAC-SHA256）
+**未接入**：仓库 `Cargo.lock` 无 `hmac`/`sha2`，引入签名需新依赖且与现有 Bearer 形态不同。
+
+**位置与顺序**：`TABLE` 末行 `{Kind::Yuanbao, endpoint: YUANBAO_ROOT, key_field: "yuanbao_key"}`，
+链序 `Tavily → DeepSeek → 元宝`。该行仅在配置 key 时进链，未配时构造期剔除，故「零配置 ⇒ 链为空」不变。
+
+**请求**：`POST /SearchPro`，`Authorization: Bearer <key>`，body `{Query, Cnt, NeedContent: false}`。
+`limit` 先统一 clamp 到 `MIN_LIMIT..=MAX_LIMIT`（`1..=20`），再经 `yuanbao_cnt` 向上取最小合法档
+`10/20/30/40/50`（`1→10`、`11→20`、`超过 50→50`）。不传 `Mode`/`Site`/`Industry`/`Switch`/`Freshness`/`Deeplinks`。
+
+**响应**：`Response.Pages` 是 **JSON 文本数组**（每个元素需二次 `serde_json::from_str`）：
+`title→title`、`url→url`、摘要 `passage` 优先、缺失则回退 `content`；其余字段忽略。
+- `Pages` 缺失 / `null` / 非数组 ⇒ `Err`（换下一家）；`Pages: []` ⇒ `Ok(0)`（真没结果，停链）。
+- 元素不是字符串 / 坏 JSON / 非对象 / 无有效 `url` ⇒ 跳过该条不 panic。
+- `Response.Error`（或顶层 `Error`）⇒ `Err`（带 `Code` + `Message`）；无 `Pages` 但 `Response.Msg` 非空 ⇒ `Err`（带 `Msg`）。
+
+**标识**：`kind_slug(Kind::Yuanbao) == "yuanbao"`；链空文案与 `degraded_hint` 列出三键。
+
 ## 测试资产
 
-- `tests/tools.rs`：**37 条**（链降级 + 逐条理由、空结果停链、全败逐条、Aborted 停链、预算切片表、去重、limit/snippet、
+- `tests/tools.rs`：**38 条**（链降级 + 逐条理由、空结果停链、全败逐条、Aborted 停链、预算切片表、去重、limit/snippet、
   回环后端地址可用、抓取落盘 + 2 行头 + 绝对路径、重定向回显、超 cap、二进制拒收、charset、无 Content-Type、
   落盘目录降级、工具层拒回环、不写 workspace、`head` 行号与 `read` 续读对齐）。
   **新增 12 条**（全在摘要）：W4 不变量（无 `prompt` ⇒ 模型调用计数 **0**）、空 / 全空白 `prompt`、`Ok` 腿、
   `Failed` 腿、`Skipped` 腿、`Aborted` 腿**两条路径**、**判别用例**、无 summarizer 腿、字节覆盖率、行数覆盖率、
-  `prompt` 类型错误。**本轮 +2**：DeepSeek 链胜出与 `summary` 渲染；链为空时降级文案点名 DeepSeek 的项目名与通用名。
-- `tests/mapper.rs`：两家 fixtures 三态 → 纯函数断言；未知/缺/`null`/非对象字段不 panic；DeepSeek 的 `summary` 优先 / `snippet` 回退、缺 `results` 为 `Err`、`results: []` 为 `Ok(0)`、请求体 `count` clamp。
+  `prompt` 类型错误。**本轮 +1**：`test_chain_uses_yuanbao_backend_and_renders_pages`（元宝链胜出，验证 POST /SearchPro、`NeedContent:false`、`Cnt:10`、`passage` 优先 / `content` 回退）。
+- `tests/mapper.rs`：**27 条**（三家 fixtures 三态 → 纯函数断言；未知/缺/`null`/非对象字段不 panic；DeepSeek 的 `summary` 优先 / `snippet` 回退、缺 `results` 为 `Err`、`results: []` 为 `Ok(0)`、请求体 `count` clamp；本轮 +9：元宝 ok/empty/error、`Error.Message` 与顶层 `Error`、坏元素跳过、`Pages` 缺失/非数组/缺 `Response`/空白 `Msg`、空串 `passage` 回退 `content`、`kind_slug("yuanbao")` 逐字、`plan` 的 `/SearchPro`+`Cnt` 档位+`NeedContent:false`）。
 - `tests/convert_store.rs`：**17 条**（`skip_tags` 移除子树；5 类 golden 页面；命名形状/原子写/sweep 闸）。
 - `tests/network.rs`：**12 条**（超时、每跳重跑 vet、`Content-Length: 4GiB` 不预分配、越界即停不排空）。
-- `tests/contracts.rs`：**8 条**（env 名冻结、工具名、描述语义、不 print 扫描；本轮新增 DeepSeek 通用名回退与链序逐字断言）。描述短语**逐字**钉死：
+- `tests/contracts.rs`：**8 条**（env 名冻结、工具名、描述语义、不 print 扫描；本轮 8 条不变，但 `key_for`/链序断言扩展到三键 + `Kind::Yuanbao`）。描述短语**逐字**钉死：
   `saved`/`path` **保留**、`prompt`/`summary` **新增**；schema 里 `prompt` **可选**且
   `required == ["url"]`。
 - `src/` 单元：**20 条**（`WebConfig`/`FetchedDir`/`resolve_fetched_dir` 各档 + 绝对性 + `degraded_hint`）。
@@ -282,7 +303,7 @@ tavily_key = "tvly-…"
   这是**唯一**能抓住「**删掉生产接线**」的用例。
 - `apps/ys-agent/src/toolset.rs` / `prompt.rs` / `main.rs`：9 工具顺序、两条 hint 合并、`sessions_dir` 回归、
   `sweep_fetched` 只清 `Primary` 且保留新文件、prompt snippet 逐字断言。
-- `tests/harvest.rs`：**5 条 `#[ignore]`**（真实端点人工采集，写盘前断言 key 不出现在响应里；含 DeepSeek）。
-- **全局**：`cargo test --workspace` **659 passed / 0 failed**（上切片基线 636 → 摘要切片 **+23**，
-  其中 tools-web 自身 **122 条**，即 +13）；
-  `cargo clippy --all-targets` 0 warning；`cargo fmt --check` 通过。
+- `tests/harvest.rs`：**3 条 `#[ignore]`**（真实端点人工采集，写盘前断言 key 不出现在响应里；含 DeepSeek / Tavily / 元宝）。
+- **全局**：`cargo test --workspace` **3385 passed / 0 failed / 12 ignored**（2026-12-21 实测，含上节增补后的全部用例）；
+  `cargo clippy --all-targets` 仅 4 条基线既有告警（`layout.rs`/`assembly.rs`/`toolset.rs`，本次未引入）；
+  `cargo fmt --check` 仅基线既有差异（本次改动逐文件已对齐）。

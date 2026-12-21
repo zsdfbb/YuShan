@@ -1,12 +1,12 @@
-//! `backends.rs` 的 mapper 三态 + 容错（两家 × ok/empty/error）与 `plan` 的请求构造：fixture 编译期嵌入、`_ok` 用例一律整表相等断言（字段名写错会静默变成 `Ok(0)`，在链上等于「真没结果，停」）。
+//! `backends.rs` 的 mapper 三态 + 容错（三家 × ok/empty/error）与 `plan` 的请求构造：fixture 编译期嵌入、`_ok` 用例一律整表相等断言（字段名写错会静默变成 `Ok(0)`，在链上等于「真没结果，停」）。
 
 use reqwest::Method;
 use reqwest::header::AUTHORIZATION;
 use serde_json::{Map, Value, json};
 use ys_tools_web::{Backend, Kind, MAX_LIMIT, MIN_LIMIT, SearchHit, kind_slug, parse, plan};
 
-/// 两家 —— 「每家都要过」的用例直接遍历它（漏掉一家是这类测试最常见的疏忽）。
-const ALL_KINDS: [Kind; 2] = [Kind::Deepseek, Kind::Tavily];
+/// 三家 —— 「每家都要过」的用例直接遍历它（漏掉一家是这类测试最常见的疏忽）。
+const ALL_KINDS: [Kind; 3] = [Kind::Deepseek, Kind::Tavily, Kind::Yuanbao];
 
 // ════════════════════ fixture 读取 ════════════════════
 
@@ -93,6 +93,7 @@ fn keys(kind: Kind) -> (&'static str, &'static str, &'static str) {
     match kind {
         Kind::Deepseek => ("title", "url", "summary"),
         Kind::Tavily => ("title", "url", "content"),
+        Kind::Yuanbao => ("title", "url", "passage"),
     }
 }
 
@@ -113,14 +114,28 @@ fn item(kind: Kind, title: Option<&str>, url: Option<Value>, snippet: Option<&st
     Value::Object(m)
 }
 
-/// 按 `kind` 把条目列表塞进这一家的**信封**里（对应 `take_array` 的候选路径）。
+/// 按 `kind` 把条目列表塞进这一家的**信封**里（对应 `take_array` 的候选路径）；元宝的 `Pages` 是 JSON 文本数组。
 fn envelope(kind: Kind, items: Value) -> String {
     match kind {
         Kind::Deepseek | Kind::Tavily => json!({ "results": items }).to_string(),
+        Kind::Yuanbao => {
+            let pages: Vec<String> = items
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({ "Response": { "Pages": pages } }).to_string()
+        }
     }
 }
 
-// ════════════════════ S6.1 两家 × 三态 ════════════════════
+// ════════════════════ S6.1 三家 × 三态 ════════════════════
 
 // ---------- DeepSeek ----------
 
@@ -257,7 +272,7 @@ fn test_tavily_missing_results_is_err_not_empty() {
     assert!(err.contains("results"), "文案要说清缺的是什么：{err}");
 }
 
-/// 「缺失 / 是 `null` / 不是数组」三兄弟同一条路径 ⇒ 两家一律 `Err`（链语义是全局的）。
+/// 「缺失 / 是 `null` / 不是数组」三兄弟同一条路径 ⇒ 三家一律 `Err`（链语义是全局的）。
 #[test]
 fn test_missing_or_non_array_results_is_err_not_empty_for_every_backend() {
     let cases = [
@@ -276,6 +291,135 @@ fn test_missing_or_non_array_results_is_err_not_empty_for_every_backend() {
             );
         }
     }
+}
+
+// ---------- 元宝搜索（SearchPro） ----------
+
+/// `yuanbao_ok`：`Response.Pages` 是 JSON 文本数组；`passage` 优先、`content` 兜底；空 url 跳过。
+#[test]
+fn test_yuanbao_ok_maps_each_hit_verbatim() {
+    let raw = include_str!("fixtures/yuanbao_ok.json");
+    assert_eq!(
+        parsed(Kind::Yuanbao, raw),
+        hits_of(&[
+            (
+                "Rust 错误处理 - 官方文档",
+                "https://doc.rust-lang.org/book/ch09-00-error-handling.html",
+                "标准摘要优先：错误分为可恢复与不可恢复两类。",
+            ),
+            (
+                "anyhow - Rust",
+                "https://docs.rs/anyhow/latest/anyhow/",
+                "passage 缺失时回退到 content。",
+            ),
+        ]),
+        "passage 优先、content 兜底、空 url 跳过、Pages 需二次解析"
+    );
+    assert!(
+        parsed(Kind::Yuanbao, raw)
+            .iter()
+            .all(|h| !h.snippet.contains("动态摘要")),
+        "两者都在时不得用 content（反例必须可辨识）"
+    );
+}
+
+/// 元宝：`passage` 是空串（非 `null`）时同样回退 `content`。
+#[test]
+fn test_yuanbao_empty_passage_string_falls_back_to_content() {
+    let body = json!({
+        "Response": {"Pages": [
+            "{\"title\":\"T\",\"url\":\"https://ok.example/a\",\"passage\":\"\",\"content\":\"来自 content\"}"
+        ]}
+    })
+    .to_string();
+
+    assert_eq!(
+        parsed_json_body(Kind::Yuanbao, &body),
+        hits_of(&[("T", "https://ok.example/a", "来自 content")])
+    );
+}
+
+/// 元宝 `kind_slug` 逐字为 `yuanbao`（`[via x]` / fixture 文件名 / 错误理由共用）。
+#[test]
+fn test_yuanbao_kind_slug_is_verbatim() {
+    assert_eq!(kind_slug(Kind::Yuanbao), "yuanbao");
+}
+
+/// `yuanbao_empty`：`Response.Pages: []` ⇒ `Ok(0)`（链停）。
+#[test]
+fn test_yuanbao_empty_is_ok_zero() {
+    assert_eq!(
+        parsed(Kind::Yuanbao, include_str!("fixtures/yuanbao_empty.json")),
+        Vec::<SearchHit>::new()
+    );
+}
+
+/// `yuanbao_error`：`Response.Error.{Code,Message}` 信封必须报错（链继续），并带出 Code 与 Message。
+#[test]
+fn test_yuanbao_error_envelope_is_err_not_empty_result() {
+    let f = load(include_str!("fixtures/yuanbao_error.json"));
+    assert_eq!(f.status, 401, "该 fixture 是错误态（parse 看不到状态码）");
+
+    let err = parse(Kind::Yuanbao, &f.body).expect_err("Error 信封必须报错");
+    assert!(err.contains("yuanbao"), "要点名是哪一家：{err}");
+    assert!(
+        err.contains("UnauthorizedOperation"),
+        "要把 Code 带出来：{err}"
+    );
+    assert!(err.contains("请检查服务密钥"), "要把 Message 带出来：{err}");
+}
+
+/// 元宝：错误信封在顶层 `Error`（无 `Response`）时同样报错，且不 panic。
+#[test]
+fn test_yuanbao_top_level_error_envelope_is_err() {
+    let body = r#"{"Error":{"Code":"RequestLimitExceeded","Message":"too many requests"}}"#;
+    let err = parse_json_body_err(Kind::Yuanbao, body);
+    assert!(err.contains("yuanbao"), "要点名是哪一家：{err}");
+    assert!(err.contains("RequestLimitExceeded"), "Code 要带出：{err}");
+    assert!(err.contains("too many requests"), "Message 要带出：{err}");
+}
+
+/// 元宝：`Pages` 元素是 JSON 文本；坏元素（非字符串 / 坏 JSON / 非对象 / 无 url）跳过不 panic。
+#[test]
+fn test_yuanbao_malformed_pages_entries_are_skipped_never_panic() {
+    let body = json!({
+        "Response": {"Pages": [
+            42,
+            "not json at all",
+            "[]",
+            {"title": "对象而非字符串"},
+            "{\"title\":\"无 url\"}",
+            "{\"title\":\"合法\",\"url\":\"https://ok.example/a\",\"passage\":\"摘要\"}"
+        ]}
+    })
+    .to_string();
+
+    assert_eq!(
+        parsed_json_body(Kind::Yuanbao, &body),
+        hits_of(&[("合法", "https://ok.example/a", "摘要")])
+    );
+}
+
+/// 元宝：缺 `Pages` / `Pages` 是 `null` / 不是数组 / 缺 `Response` ⇒ `Err`（链继续），绝不能是 `Ok(0)`；`Msg` 带提示，空白 `Msg` 落回缺 `Pages` 文案。
+#[test]
+fn test_yuanbao_missing_or_non_array_pages_is_err() {
+    for (label, body) in [
+        ("整个缺失", r#"{"Response":{}}"#),
+        ("是 null", r#"{"Response":{"Pages":null}}"#),
+        ("不是数组", r#"{"Response":{"Pages":{}}}"#),
+        ("缺 Response", r#"{}"#),
+        ("Msg 全空白", r#"{"Response":{"Msg":"   "}}"#),
+    ] {
+        let err = parse_json_body_err(Kind::Yuanbao, body);
+        assert!(err.contains("yuanbao"), "{label} ⇒ 要点名是哪一家：{err}");
+        assert!(
+            err.contains("Pages"),
+            "{label} ⇒ 文案要说清缺的是 Pages：{err}"
+        );
+    }
+
+    let err = parse_json_body_err(Kind::Yuanbao, r#"{"Response":{"Msg":"hit black query"}}"#);
+    assert!(err.contains("hit black query"), "Msg 要带出来：{err}");
 }
 
 // ════════════════════ S6.1b 容错：不 panic、跳过而非炸 ════════════════════
@@ -445,20 +589,63 @@ fn test_plan_tavily_method_path_auth_and_body() {
     );
 }
 
-/// `limit` 的字段名（两家的键名不同，取值规则必须**同一套**）。
+/// 元宝搜索：POST `/SearchPro`、Bearer、体 `{Query, Cnt, NeedContent:false}`；`Cnt` 取最小合法档（10/20/30/40/50）。
+#[test]
+fn test_plan_yuanbao_method_path_auth_and_body() {
+    let b = backend(
+        Kind::Yuanbao,
+        "https://api.wsa.cloud.tencent.com",
+        Some("sk-test"),
+    );
+    let req = built(&b, "rust error handling", 3);
+
+    assert_eq!(req.method(), Method::POST);
+    assert_eq!(
+        req.url().as_str(),
+        "https://api.wsa.cloud.tencent.com/SearchPro"
+    );
+    assert_eq!(
+        req.headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer sk-test")
+    );
+    assert_eq!(
+        query_body(&req),
+        json!({
+            "Query": "rust error handling",
+            "Cnt": 10,
+            "NeedContent": false,
+        }),
+        "正文交给 webfetch，搜索不请求全文；limit=3 取最小合法档 10"
+    );
+
+    // Cnt 只接受 10/20/30/40/50：limit 先 clamp 到 MIN..=MAX（1..=20），再向上取合法档。
+    for (asked, want) in [(1usize, 10), (10, 10), (11, 20), (20, 20), (99, 20)] {
+        assert_eq!(
+            query_body(&built(&b, "q", asked))["Cnt"],
+            json!(want),
+            "[yuanbao] 要 {asked} 条 → Cnt 应为 {want}"
+        );
+    }
+}
+
+/// `limit` 的字段名（三家的键名不同，取值规则必须**同一套**）。
 fn limit_field(kind: Kind) -> &'static str {
     match kind {
         Kind::Deepseek => "count",
         Kind::Tavily => "max_results",
+        Kind::Yuanbao => "Cnt",
     }
 }
 
-/// `limit` 一律 clamp 到 `MIN_LIMIT..=MAX_LIMIT`：`0` 或越界会被对端判成 400。
+/// `limit` 一律 clamp 到 `MIN_LIMIT..=MAX_LIMIT`：`0` 或越界会被对端判成 400；元宝另外把 clamp 后的值向上取合法档。
 #[test]
 fn test_plan_clamps_limit_into_contract_bounds() {
     for (kind, endpoint) in [
         (Kind::Deepseek, "https://api.deepseek.com"),
         (Kind::Tavily, "https://api.tavily.com"),
+        (Kind::Yuanbao, "https://api.wsa.cloud.tencent.com"),
     ] {
         let b = backend(kind, endpoint, Some("k"));
         let field = limit_field(kind);
@@ -471,22 +658,35 @@ fn test_plan_clamps_limit_into_contract_bounds() {
             (MAX_LIMIT + 80, MAX_LIMIT),
         ] {
             let body = query_body(&built(&b, "q", asked));
+            // 元宝的 Cnt 不是 limit 原文，而是最小合法档（对方枚举限制）。
+            let expected = match kind {
+                Kind::Yuanbao => [10usize, 20, 30, 40, 50]
+                    .into_iter()
+                    .find(|&c| c >= want)
+                    .unwrap(),
+                _ => want,
+            };
             assert_eq!(
                 body[field],
-                json!(want),
-                "[{}] 要 {asked} 条 → 应 clamp 成 {want}",
+                json!(expected),
+                "[{}] 要 {asked} 条 → 应 clamp 成 {expected}",
                 kind_slug(kind)
             );
         }
     }
 }
 
-/// 需要 key 的两家：手工构造的无 key 后端须在构造期报错并点名配置键（静默请求只会换回 401）。
+/// 需要 key 的三家：手工构造的无 key 后端须在构造期报错并点名配置键（静默请求只会换回 401）。
 #[test]
 fn test_plan_without_key_is_err_naming_the_config_field() {
     for (kind, endpoint, field) in [
         (Kind::Deepseek, "https://api.deepseek.com", "deepseek_key"),
         (Kind::Tavily, "https://api.tavily.com", "tavily_key"),
+        (
+            Kind::Yuanbao,
+            "https://api.wsa.cloud.tencent.com",
+            "yuanbao_key",
+        ),
     ] {
         let err = plan(
             &reqwest::Client::new(),
@@ -522,6 +722,11 @@ fn test_plan_keeps_endpoint_path_shape() {
             Kind::Tavily,
             "https://api.tavily.com/",
             "https://api.tavily.com/search",
+        ),
+        (
+            Kind::Yuanbao,
+            "https://api.wsa.cloud.tencent.com",
+            "https://api.wsa.cloud.tencent.com/SearchPro",
         ),
     ];
 

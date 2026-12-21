@@ -111,6 +111,10 @@ fn init_creates_template_with_all_options() {
     );
     assert!(stderr.is_empty(), "init 成功时 stderr 应为空：\n{stderr}");
     assert!(stdout.contains("wrote"), "应报写出路径：\n{stdout}");
+    assert!(
+        stdout.contains("yuanbao_key"),
+        "创建报告应列出三键（含 yuanbao_key）：\n{stdout}"
+    );
 
     let text = std::fs::read_to_string(roots.config_file()).unwrap();
     // [websearch] 的生效空 key：用户只补 value。
@@ -122,6 +126,10 @@ fn init_creates_template_with_all_options() {
     assert!(
         text.contains("deepseek_key = \"\""),
         "缺 deepseek_key 占位：\n{text}"
+    );
+    assert!(
+        text.contains("yuanbao_key = \"\""),
+        "缺 yuanbao_key 占位：\n{text}"
     );
     // 各段与顶层键都以注释列出（可配置项全覆盖）。
     for anchor in [
@@ -206,7 +214,7 @@ fn init_is_idempotent() {
     );
 }
 
-/// 已有配置：只补缺失键（[websearch] 两键），**不覆盖**用户已写的值与未知段，也不动注释。
+/// 已有配置：只补缺失键（[websearch] 三键），**不覆盖**用户已写的值与未知段，也不动注释。
 #[test]
 fn init_adds_missing_keys_without_overwriting() {
     let roots = Roots::new("merge");
@@ -224,6 +232,10 @@ fn init_adds_missing_keys_without_overwriting() {
         stdout.contains("deepseek_key"),
         "应报告补了缺失键：\n{stdout}"
     );
+    assert!(
+        stdout.contains("yuanbao_key"),
+        "应报告补了 yuanbao_key：\n{stdout}"
+    );
 
     let text = std::fs::read_to_string(&cfg).unwrap();
     assert!(text.contains("# 我的配置"), "注释必须保留：\n{text}");
@@ -238,6 +250,10 @@ fn init_adds_missing_keys_without_overwriting() {
     );
     assert!(
         text.contains("deepseek_key = \"\""),
+        "缺失键应被补上：\n{text}"
+    );
+    assert!(
+        text.contains("yuanbao_key = \"\""),
         "缺失键应被补上：\n{text}"
     );
     assert!(
@@ -261,7 +277,7 @@ fn init_leaves_complete_config_untouched() {
     assert!(first.status.success());
     let before = std::fs::read_to_string(&cfg).unwrap();
 
-    // 用户把注释块删了但键都在：`[websearch]` 两键已存在，其余是注释 ⇒ 仍会重写注释块。
+    // 用户把注释块删了但键都在：`[websearch]` 三键已存在，其余是注释 ⇒ 仍会重写注释块。
     let again = run(&roots, &["init", "--config", cfg.to_str().unwrap()]);
     assert!(again.status.success());
     assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);

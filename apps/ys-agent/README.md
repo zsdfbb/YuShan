@@ -79,7 +79,7 @@ $ ys-agent --json --stats "..." 2>stats.log  # 背压统计单独进 stderr
 凭证写入 `~/.yushan/config.toml` 的 `[providers.<name>]` 段（文件权限 `0600`），
 **之后启动自动加载**。`/logout` 清除。
 
-`/login` 的选择器里除 provider 外还列了搜索后端（`search: deepseek` / `search: tavily`，
+`/login` 的选择器里除 provider 外还列了搜索后端（`search: deepseek` / `search: tavily` / `search: yuanbao`，
 已配置的带「(已配置)」标记）；选中后问值，写进 `[websearch]` 且**立即生效**（不重启）。
 
 不想开界面时直接写 `~/.yushan/config.toml`（顶层键见[配置文件](#配置文件)）：
@@ -262,7 +262,7 @@ $ ys-agent worktree remove feat-a          # 删树（分支保留）
 | `[compaction]` | `trigger_ratio` / `keep_ratio` 压缩比例 |
 | `[model_retry]` | `max_attempts` / `base_delay_ms` / `max_delay_ms` |
 | `[model_timeout]` | `connect_secs` / `idle_secs` |
-| `[websearch]` | 搜索后端：`deepseek_key` / `tavily_key` |
+| `[websearch]` | 搜索后端：`deepseek_key` / `tavily_key` / `yuanbao_key` |
 
 - **未知段 / 键原样保留**（如 `[mcpServers.*]`），注释也保留（`toml_edit` 单键编辑）。
 - 一条非法值只丢弃该条并记一行日志，不会让整份配置失效。
@@ -280,7 +280,7 @@ $ ys-agent init --config /tmp/x/config.toml
 
 它做两件事：
 
-- **文件不存在**：写出模板——`[websearch]` 两个空 key（`tavily_key` / `deepseek_key`，空串 = 未配置、
+- **文件不存在**：写出模板——`[websearch]` 三个空 key（`tavily_key` / `deepseek_key` / `yuanbao_key`，空串 = 未配置、
   行为与缺键等价，补上任意一个即可用 websearch），其余每一项可配置项都以注释行列出（`# key = 默认值`，
   取消行首 `#` 即生效）。模板的默认值取自代码常量，不是手抄。
 - **文件已存在**：只补缺失的 `[websearch]` 键 + 缺失的可选项注释行，**绝不覆盖已有值**；
@@ -294,6 +294,7 @@ $ ys-agent init --config /tmp/x/config.toml
 [websearch]
 deepseek_key = "sk-…"
 tavily_key = "tvly-…"
+yuanbao_key = "…"
 ```
 
 各自配置才进链，彼此独立、不互斥；一个都没配时 `websearch` 仍留在工具表里，

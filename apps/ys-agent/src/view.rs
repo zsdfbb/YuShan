@@ -329,6 +329,10 @@ mod tests {
             !view.search_backend_configured("deepseek_key"),
             "未配的为 false"
         );
+        assert!(
+            !view.search_backend_configured("yuanbao_key"),
+            "元宝搜索未配也为 false"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

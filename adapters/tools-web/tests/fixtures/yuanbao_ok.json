@@ -1,0 +1,7 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json"
+  },
+  "body": "{\"Response\": {\"Pages\": [\"{\\\"title\\\": \\\"Rust 错误处理 - 官方文档\\\", \\\"url\\\": \\\"https://doc.rust-lang.org/book/ch09-00-error-handling.html\\\", \\\"date\\\": \\\"2026-09-20 10:00:00\\\", \\\"passage\\\": \\\"标准摘要优先：错误分为可恢复与不可恢复两类。\\\", \\\"content\\\": \\\"动态摘要不应优先。\\\", \\\"site\\\": \\\"doc.rust-lang.org\\\", \\\"score\\\": 0.91}\", \"{\\\"title\\\": \\\"anyhow - Rust\\\", \\\"url\\\": \\\"https://docs.rs/anyhow/latest/anyhow/\\\", \\\"passage\\\": null, \\\"content\\\": \\\"passage 缺失时回退到 content。\\\", \\\"site\\\": \\\"docs.rs\\\"}\", \"{\\\"title\\\": \\\"空 url 条目\\\", \\\"url\\\": \\\"\\\", \\\"passage\\\": \\\"这条必须被跳过\\\"}\"], \"Query\": \"rust error handling\", \"Version\": \"general\", \"RequestId\": \"00000000-0000-4000-8000-000000000000\"}}"
+}

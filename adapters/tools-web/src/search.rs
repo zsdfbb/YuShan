@@ -90,7 +90,7 @@ impl Tool for WebSearchTool {
             return Ok(error_result(
                 "Web search is unavailable: no search backend is configured. Add a \
                  `[websearch]` section to ~/.yushan/config.toml — set one of `deepseek_key` / \
-                 `tavily_key` to an API key."
+                 `tavily_key` / `yuanbao_key` to an API key."
                     .to_string(),
             ));
         }

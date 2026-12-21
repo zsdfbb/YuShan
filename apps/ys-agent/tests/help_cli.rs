@@ -425,6 +425,7 @@ fn help_output_contains_the_documented_anchors() {
         "[paths]",
         "[logging]",
         "[runtime]",
+        "yuanbao_key",
     ] {
         assert!(
             stdout.contains(needle),

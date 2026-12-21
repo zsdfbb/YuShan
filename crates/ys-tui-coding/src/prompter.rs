@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(
             p.calls(),
             vec![
-                "select:Select login target[deepseek,openai,search: tavily_key,search: deepseek_key]".to_string(),
+                "select:Select login target[deepseek,openai,search: tavily_key,search: deepseek_key,search: yuanbao_key]".to_string(),
                 "text:API key(openai)".to_string(),
             ],
             "先选 provider，再问 api_key（且带上 provider 作为提示）"
@@ -420,7 +420,7 @@ mod tests {
         assert_eq!(
             p.calls(),
             vec![
-                "select:Select login target[custom,deepseek,search: tavily_key,search: deepseek_key]".to_string(),
+                "select:Select login target[custom,deepseek,search: tavily_key,search: deepseek_key,search: yuanbao_key]".to_string(),
                 "text:API key(custom)".to_string(),
                 "text:API base URL(custom)".to_string(),
             ],
@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(
             p.calls(),
             vec![
-                "select:Select login target[deepseek,search: tavily_key,search: deepseek_key]"
+                "select:Select login target[deepseek,search: tavily_key,search: deepseek_key,search: yuanbao_key]"
                     .to_string(),
                 "text:API key(search: tavily_key)".to_string(),
             ],
@@ -467,6 +467,27 @@ mod tests {
                 value: String::new(),
             }),
             "留空 = 删除该键"
+        );
+
+        // 第三个搜索后端（yuanbao_key）同样可选，且仍只问一个值。
+        let p =
+            FakePrompter::with_answers(vec![Ok("search: yuanbao_key".into()), Ok("sk-abc".into())]);
+        let outcome = resolve_prompt(PromptKind::Login, &p, &view).expect("应产出 Request");
+        assert_eq!(
+            outcome,
+            PromptOutcome::Request(Request::SetWebSearch {
+                field: "yuanbao_key".into(),
+                value: "sk-abc".into(),
+            })
+        );
+        assert_eq!(
+            p.calls(),
+            vec![
+                "select:Select login target[deepseek,search: tavily_key,search: deepseek_key,search: yuanbao_key]"
+                    .to_string(),
+                "text:API key(search: yuanbao_key)".to_string(),
+            ],
+            "yuanbao_key 只问一个值"
         );
 
         // 取消 ⇒ `Cancelled` 且无 `Request`。

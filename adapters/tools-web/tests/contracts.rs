@@ -16,6 +16,7 @@ fn websearch_config_keys_are_a_frozen_release_contract() {
     let cfg = WebSearchConfig {
         deepseek_key: Some("d".into()),
         tavily_key: Some("t".into()),
+        yuanbao_key: Some("y".into()),
     };
 
     assert_eq!(
@@ -27,6 +28,11 @@ fn websearch_config_keys_are_a_frozen_release_contract() {
         cfg.key_for("tavily_key"),
         Some("t"),
         "Tavily key 的键名是发布契约"
+    );
+    assert_eq!(
+        cfg.key_for("yuanbao_key"),
+        Some("y"),
+        "元宝搜索 key 的键名是发布契约"
     );
     assert_eq!(cfg.key_for("searxng_url"), None, "已移除的后端不得取值");
     assert_eq!(cfg.key_for("bocha_key"), None, "已移除的后端不得取值");
@@ -40,10 +46,12 @@ fn blank_config_values_count_as_unset() {
     let cfg = WebSearchConfig {
         deepseek_key: Some("   ".into()),
         tavily_key: Some(" tvly-ok ".into()),
+        yuanbao_key: Some("  ".into()),
     };
 
     assert_eq!(cfg.key_for("deepseek_key"), None);
     assert_eq!(cfg.key_for("tavily_key"), Some("tvly-ok"), "值要 trim");
+    assert_eq!(cfg.key_for("yuanbao_key"), None);
 
     let kinds: Vec<Kind> = resolve_backends(&cfg).into_iter().map(|b| b.kind).collect();
     assert_eq!(kinds, [Kind::Tavily], "只有非空的那一家进链：{kinds:?}");
@@ -58,17 +66,18 @@ fn empty_config_yields_empty_chain() {
     );
 }
 
-/// 契约：链序逐字 Tavily → DeepSeek，完全由 `TABLE` 决定。
+/// 契约：链序逐字 Tavily → DeepSeek → Yuanbao，完全由 `TABLE` 决定。
 #[test]
 fn chain_order_puts_tavily_first() {
     let cfg = WebSearchConfig {
         deepseek_key: Some("dk-test".into()),
         tavily_key: Some("tvly-test".into()),
+        yuanbao_key: Some("sk-test".into()),
     };
 
     let kinds: Vec<Kind> = resolve_backends(&cfg).into_iter().map(|b| b.kind).collect();
 
-    assert_eq!(kinds, [Kind::Tavily, Kind::Deepseek]);
+    assert_eq!(kinds, [Kind::Tavily, Kind::Deepseek, Kind::Yuanbao]);
 }
 
 /// 契约：两个工具名逐字 `websearch` / `webfetch`；改名会让 app 侧 `prompt_for` 返回 `None` 而编译与既有测试全绿。

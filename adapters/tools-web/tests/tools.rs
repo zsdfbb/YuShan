@@ -792,6 +792,77 @@ async fn test_chain_uses_deepseek_backend_and_renders_summary() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// 元宝搜索（工具层）：`Response.Pages` 二次解析后渲染，且请求体确实是 `POST /SearchPro` + `{Query, Cnt, NeedContent:false}`。
+#[tokio::test]
+async fn test_chain_uses_yuanbao_backend_and_renders_pages() {
+    let page = serde_json::to_string(&json!({
+        "title": "元宝结果",
+        "url": "https://example.test/yb",
+        "passage": "YUANBAO-PASSAGE",
+        "content": "DYNAMIC-CONTENT"
+    }))
+    .unwrap();
+    let page2 = serde_json::to_string(&json!({
+        "title": "回退结果",
+        "url": "https://example.test/yb2",
+        "passage": null,
+        "content": "CONTENT-FALLBACK"
+    }))
+    .unwrap();
+    let body = json!({"Response": {"Pages": [page, page2]}}).to_string();
+    let server = MockServer::start(vec![MockReply::json(body)]);
+
+    let tool = search_tool(
+        no_proxy_client(),
+        vec![backend(Kind::Yuanbao, &server, Some("sk-test"))],
+    );
+    let ws = test_dir("search_yuanbao");
+
+    let result = guarded(
+        "websearch::call(yuanbao)",
+        tool.call(json!({ "query": "rust" }), ctx(None, &ws)),
+    )
+    .await
+    .expect("工具调用不应返回 Err");
+
+    assert!(!result.is_error, "{}", result.content);
+    for needle in [
+        "元宝结果",
+        "https://example.test/yb",
+        "YUANBAO-PASSAGE",
+        "CONTENT-FALLBACK",
+    ] {
+        assert!(
+            result.content.contains(needle),
+            "缺 {needle}：{}",
+            result.content
+        );
+    }
+    assert!(
+        !result.content.contains("DYNAMIC-CONTENT"),
+        "passage 优先于 content：{}",
+        result.content
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "链上只有一家 ⇒ 恰好一次请求");
+    let req = &requests[0];
+    assert_eq!(req.method, "POST", "元宝用 POST");
+    assert_eq!(req.path, "/SearchPro", "路径必须是 /SearchPro");
+    assert!(
+        req.body.contains("\"NeedContent\":false"),
+        "请求体必须显式带 NeedContent:false（正文交给 webfetch）：{}",
+        req.body
+    );
+    assert!(
+        req.body.contains("\"Cnt\":10"),
+        "默认 limit 10 必须以 Cnt 10 发出：{}",
+        req.body
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
 /// 链为空 ⇒ 错误结果要点名 `config.toml` 的 `[websearch]` 段与全部可配置键（零配置用户的第一份反馈）；用 `with_client` 造空链。
 #[tokio::test]
 async fn test_call_without_backends_names_the_config_keys() {
@@ -808,7 +879,12 @@ async fn test_call_without_backends_names_the_config_keys() {
         "链为空必须是模型可见的错误结果：{}",
         result.content
     );
-    for key in ["~/.yushan/config.toml", "deepseek_key", "tavily_key"] {
+    for key in [
+        "~/.yushan/config.toml",
+        "deepseek_key",
+        "tavily_key",
+        "yuanbao_key",
+    ] {
         assert!(
             result.content.contains(key),
             "降级文案必须点名 {key}（否则用户不知道下一步配什么）：{}",

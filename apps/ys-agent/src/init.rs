@@ -438,7 +438,9 @@ fn render_block(
 /// 新文件的模板：`[websearch]` 生效空 key + 两块注释（`compose` 会把顶层块前置、分组块后置）。
 fn render_new() -> (String, usize) {
     let mut text = String::new();
-    text.push_str("[websearch]\n# 搜索后端：填了 key 的那家才进链（顺序恒为 tavily → deepseek）\n");
+    text.push_str(
+        "[websearch]\n# 搜索后端：填了 key 的那家才进链（顺序恒为 tavily → deepseek → yuanbao）\n",
+    );
     for spec in ys_tools_web::KEY_SPECS {
         text.push_str(&format!("{} = \"\"\n", spec.field));
     }
@@ -587,7 +589,7 @@ mod tests {
         dir
     }
 
-    /// 新模板的唯一生效行是 `[websearch]` 的两个空 key（空串 = 未配置 ⇒ 行为与缺键等价）。
+    /// 新模板的唯一生效行是 `[websearch]` 的三个空 key（空串 = 未配置 ⇒ 行为与缺键等价）。
     #[test]
     fn template_only_writes_blank_websearch_keys() {
         let dir = temp_dir("tpl");
@@ -605,7 +607,12 @@ mod tests {
             .collect();
         assert_eq!(
             effective,
-            vec!["[websearch]", "tavily_key = \"\"", "deepseek_key = \"\""],
+            vec![
+                "[websearch]",
+                "tavily_key = \"\"",
+                "deepseek_key = \"\"",
+                "yuanbao_key = \"\""
+            ],
             "模板里只有 [websearch] 生效（空值）：{effective:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);

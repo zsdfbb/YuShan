@@ -66,6 +66,9 @@ struct RawUserConfig {
     /// `sandbox` 档位（`"rw"` / `"ro"` / `"off"`），缺省不写。
     #[serde(default)]
     sandbox: Option<serde_json::Value>,
+    /// 沙箱凭据拒绝清单（字符串数组；缺省不写 ⇒ 用默认清单，已放行 `~/.ssh`）。
+    #[serde(default)]
+    sandbox_credential_paths: Option<serde_json::Value>,
     #[serde(default)]
     model_retry: RawModelRetry,
     #[serde(default)]
@@ -208,6 +211,8 @@ struct UserConfig {
     memory: Option<bool>,
     /// 沙箱档位覆盖（`rw` / `ro` / `off`）。`None` = 未给 ⇒ 默认 `rw`。
     sandbox: Option<String>,
+    /// 沙箱凭据拒绝清单覆盖。`None` = 未给 ⇒ 用 [`ys_tools_basic::default_credential_paths`]。
+    sandbox_credential_paths: Option<Vec<String>>,
     /// 重试策略（逐字段独立，缺省已由 [`ModelRetryConfig::default`] 填好）。
     model_retry: ModelRetryConfig,
     /// 超时旋钮（逐字段独立，缺省已由 [`ModelTimeoutConfig::default`] 填好）。
@@ -491,6 +496,14 @@ impl Config {
         let doc = ys_config::ConfigDocument::parse(&raw).ok()?;
         let user = parse_user_config_value(doc.to_json(), None);
         user.sandbox
+    }
+
+    /// 直读 `~/.yushan/config.toml` 的 `sandbox_credential_paths` 键；未给 / 读不到 / 畸形 ⇒ `None`（用默认清单）。
+    pub(crate) fn configured_credential_paths() -> Option<Vec<String>> {
+        let raw = std::fs::read_to_string(Self::default_user_config_path()?).ok()?;
+        let doc = ys_config::ConfigDocument::parse(&raw).ok()?;
+        let user = parse_user_config_value(doc.to_json(), None);
+        user.sandbox_credential_paths
     }
 
     /// 配置层推理强度（`/effort` 覆盖之前的值），缺省 `high`；实际发送见 [`Config::effective_reasoning_effort`]。
@@ -794,6 +807,8 @@ fn parse_user_config_value(raw_value: serde_json::Value, log_path: Option<&Path>
         sanitize_bool("follow_up_on_commit", raw.follow_up_on_commit, log_path);
     user.memory = sanitize_bool("memory", raw.memory, log_path);
     user.sandbox = sanitize_sandbox(raw.sandbox, log_path);
+    user.sandbox_credential_paths =
+        sanitize_sandbox_credential_paths(raw.sandbox_credential_paths, log_path);
 
     // 重试 / 超时**逐字段独立**覆盖：未给的项保持默认；重试三项允许 0，超时两项不允许 0。
     user.model_retry = parse_model_retry(raw.model_retry, log_path);
@@ -968,6 +983,41 @@ fn sanitize_sandbox(value: Option<serde_json::Value>, log_path: Option<&Path>) -
             None
         }
     }
+}
+
+/// 沙箱凭据拒绝清单：只认字符串数组，逐项 trim 后非空才收；非数组或含非字符串项则整个键丢弃并记日志。
+fn sanitize_sandbox_credential_paths(
+    value: Option<serde_json::Value>,
+    log_path: Option<&Path>,
+) -> Option<Vec<String>> {
+    let value = value?;
+    let Some(items) = value.as_array() else {
+        crate::log_line(
+            log_path,
+            &format!(
+                "ignoring config.toml sandbox_credential_paths: \
+                 expected an array of strings, got {value}"
+            ),
+        );
+        return None;
+    };
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        match item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(path) => paths.push(path.to_string()),
+            None => {
+                crate::log_line(
+                    log_path,
+                    &format!(
+                        "ignoring config.toml sandbox_credential_paths: \
+                         expected non-empty strings, got {item}"
+                    ),
+                );
+                return None;
+            }
+        }
+    }
+    Some(paths)
 }
 
 /// 重试三字段逐项覆盖（均允许 0）。
@@ -2284,6 +2334,38 @@ other-model = 1024
         assert_eq!(config.sandbox_policy(), Some("ro"));
         config.user_config = parse_user_config(r#"{"sandbox": "off"}"#).unwrap();
         assert_eq!(config.sandbox_policy(), Some("off"));
+    }
+
+    /// `sandbox_credential_paths`：只收字符串数组，逐项保留；非数组 / 项非字符串 ⇒ 整键丢弃。
+    #[test]
+    fn test_sandbox_credential_paths_parsing() {
+        // 未给 ⇒ None（由调用方用默认清单）。
+        assert_eq!(
+            parse_user_config("{}").unwrap().sandbox_credential_paths,
+            None
+        );
+        // 正常数组：逐项保留。
+        let user = parse_user_config(r#"{"sandbox_credential_paths": ["~/.ssh", "~/secret"]}"#)
+            .unwrap();
+        assert_eq!(
+            user.sandbox_credential_paths,
+            Some(vec!["~/.ssh".to_string(), "~/secret".to_string()])
+        );
+        // 空数组合法（= 一条不拒）。
+        let empty = parse_user_config(r#"{"sandbox_credential_paths": []}"#).unwrap();
+        assert_eq!(empty.sandbox_credential_paths, Some(Vec::new()));
+        // 非数组 / 含非法项 ⇒ 整键丢弃（宁可回默认清单，不静默放开）。
+        for bad in [
+            r#"{"sandbox_credential_paths": "~/.ssh"}"#,
+            r#"{"sandbox_credential_paths": ["~/.ssh", 1]}"#,
+            r#"{"sandbox_credential_paths": [""]}"#,
+        ] {
+            assert_eq!(
+                parse_user_config(bad).unwrap().sandbox_credential_paths,
+                None,
+                "bad = {bad}"
+            );
+        }
     }
 
     /// `model_retry` **逐字段独立**覆盖：只给一项时另两项仍是默认；`max_attempts: 0` 合法。

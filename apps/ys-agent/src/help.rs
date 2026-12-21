@@ -37,7 +37,7 @@ const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
   [paths]              logs / sessions / fetched / bg / subagents / worktrees（绝对路径才收）
   [logging]            debug（默认 true）/ debug_args（none|head|full，默认 head）
   [runtime]            channel_capacity / worker_threads / result_budget_bytes
-  顶层键：model / reasoning_effort / sandbox / max_rounds / max_turn_duration_secs /
+  顶层键：model / reasoning_effort / sandbox / sandbox_credential_paths / max_rounds / max_turn_duration_secs /
           context_cap_tokens / batch_nudge_at_tool_calls / soft_round_advice_at /
           stream_interrupt_retries / follow_up_on_commit / memory
   [context_window] / [compaction] / [model_retry] / [model_timeout]

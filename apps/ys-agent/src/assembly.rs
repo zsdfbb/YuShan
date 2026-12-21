@@ -218,6 +218,7 @@ impl AgentFactory {
 
         // 子 agent 的工具表 = 基础 11 元（按角色允许集过滤；`None` 时逐字节同 `build_tools`）—— 永远无追加段。
         let sandbox_config = crate::config::Config::configured_sandbox();
+        let credential_paths = crate::config::Config::configured_credential_paths();
         let readonly_builtin = role
             .map(|def| crate::roles::is_readonly_builtin(&def.name))
             .unwrap_or(false);
@@ -234,6 +235,7 @@ impl AgentFactory {
             sandbox_config.as_deref(),
             sandbox_override,
             self.result_budget,
+            credential_paths.as_deref(),
         );
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
         let child_prompt = prompt::build_system_prompt(workspace, &child_specs, &self.catalogue);

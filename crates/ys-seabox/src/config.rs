@@ -210,6 +210,22 @@ impl SandboxConfig {
         self
     }
 
+    /// 追加一条 macOS 凭据拒绝路径（`--mac-credential-path`；首次调用即替换默认清单）。仅在 macOS 生效。
+    pub fn with_mac_credential_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.macos = self.macos.with_mac_credential_path(path);
+        self
+    }
+
+    /// 整份设置 macOS 凭据拒绝清单（`--mac-credential-path` 整组的形态）。仅在 macOS 生效。
+    pub fn with_mac_credential_paths<I, P>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<std::path::PathBuf>,
+    {
+        self.macos = self.macos.with_mac_credential_paths(paths);
+        self
+    }
+
     /// 设置 macOS 网络访问（`--mac-net`）。仅在 macOS 生效。
     pub fn with_mac_net(mut self, access: crate::macos::config::NetAccess) -> Self {
         self.macos = self.macos.with_mac_net(access);

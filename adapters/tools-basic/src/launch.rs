@@ -1,6 +1,6 @@
 //! 命令启动的统一入口：`Exec` 探测一次并按环境走沙箱或直通，`Child` 封闭枚举收拢三种真实句柄，策略解析与平台配置翻译各只有一处。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ys_tool::ToolError;
@@ -264,6 +264,7 @@ struct ExecInner;
 
 impl Exec {
     /// 探测一次并构造；`None` = 一切正常，`Some(hint)` 是启动期提示（降级 / 非法配置值）。幂等。
+    /// 凭据清单用 [`default_credential_paths`]。
     pub fn detect(workspace: &Path, config_value: Option<&str>) -> (Self, Option<String>) {
         Self::detect_with_override(workspace, config_value, None)
     }
@@ -274,9 +275,19 @@ impl Exec {
         config_value: Option<&str>,
         over: Option<&str>,
     ) -> (Self, Option<String>) {
+        Self::detect_with_credentials(workspace, config_value, over, None)
+    }
+
+    /// 同 [`Self::detect_with_override`]，多一个凭据拒绝清单（`None` = [`default_credential_paths`]）。
+    pub fn detect_with_credentials(
+        workspace: &Path,
+        config_value: Option<&str>,
+        over: Option<&str>,
+        credential_paths: Option<&[PathBuf]>,
+    ) -> (Self, Option<String>) {
         #[cfg(not(feature = "sandbox"))]
         {
-            let _ = (workspace, config_value, over);
+            let _ = (workspace, config_value, over, credential_paths);
             (Self::unsandboxed(), None)
         }
         #[cfg(feature = "sandbox")]
@@ -294,7 +305,7 @@ impl Exec {
                 return (Self::unsandboxed(), None);
             };
             let env = snapshot_env();
-            match build_sandbox(policy, workspace) {
+            match build_sandbox(policy, workspace, credential_paths) {
                 Ok(sandbox) => {
                     let hint = (!hints.is_empty()).then(|| hints.join("\n"));
                     let inner = ExecInner {
@@ -326,7 +337,7 @@ impl Exec {
     /// 指定档位造一个执行器（不经 env/config）；`Err` 是沙箱不可用的原因。
     #[cfg(feature = "sandbox")]
     pub fn sandboxed(workspace: &Path, policy: SandboxPolicy) -> Result<Self, String> {
-        let sandbox = build_sandbox(policy, workspace)?;
+        let sandbox = build_sandbox(policy, workspace, None)?;
         Ok(Exec(Arc::new(ExecInner {
             sandbox: Some(Arc::new(sandbox)),
             env: snapshot_env(),
@@ -531,14 +542,19 @@ async fn spawn_sandbox(
 
 /// 探测 + 构造 `Sandbox`；`Err` 是降级原因（会被拼进启动提示）。
 #[cfg(feature = "sandbox")]
-fn build_sandbox(policy: SandboxPolicy, workspace: &Path) -> Result<ys_seabox::Sandbox, String> {
+fn build_sandbox(
+    policy: SandboxPolicy,
+    workspace: &Path,
+    credential_paths: Option<&[PathBuf]>,
+) -> Result<ys_seabox::Sandbox, String> {
     // Linux 空规则集 = 不施加任何限制 ⇒ 必须先查 landlock 可用性。
     #[cfg(target_os = "linux")]
     if !ys_seabox::linux::landlock::is_available() {
         return Err("landlock not available".to_string());
     }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let config = build_config(policy, workspace, home.as_deref()).map_err(|e| e.to_string())?;
+    let config = build_config(policy, workspace, home.as_deref(), credential_paths)
+        .map_err(|e| e.to_string())?;
     ys_seabox::Sandbox::from_config(config).map_err(|e| {
         // macOS 没有公开探测入口，构造期的 `require_sandbox_exec` 就是判据；缺文件时给一句短原因。
         #[cfg(target_os = "macos")]
@@ -591,12 +607,24 @@ where
         .collect()
 }
 
+/// agent 默认凭据拒绝清单：内置清单去掉 `~/.ssh`（git 的 SSH 握手要读 known_hosts 与私钥；写仍受写白名单限制）。
+#[cfg(feature = "sandbox")]
+pub fn default_credential_paths() -> Vec<PathBuf> {
+    ys_seabox::macos::config::CREDENTIAL_PATHS
+        .iter()
+        .filter(|p| **p != "~/.ssh")
+        .map(PathBuf::from)
+        .collect()
+}
+
 /// 策略 → 平台配置的唯一翻译点（两平台配置面互斥）；Linux 基线强制 `/:ro` + `/tmp:rw` + `/dev/null:rw`。
+/// `credential_paths` 整份替换凭据拒绝清单（`None` = [`default_credential_paths`]；Linux 无内置凭据清单，忽略）。
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
 pub fn build_config(
     policy: SandboxPolicy,
     workspace: &Path,
     _home: Option<&Path>,
+    _credential_paths: Option<&[PathBuf]>,
 ) -> anyhow::Result<ys_seabox::SandboxConfig> {
     let perms = match policy {
         SandboxPolicy::WorkspaceRw => "rw",
@@ -610,11 +638,13 @@ pub fn build_config(
 }
 
 /// 策略 → 平台配置的唯一翻译点；写根固定补 `~/.cargo` 与 `~/.rustup`（`cargo build` 要写它们），网络显式全放（Seatbelt 预设默认禁网，与 Linux 侧的放通对齐）。
+/// `credential_paths` 整份替换凭据拒绝清单（`None` = [`default_credential_paths`]；传入的条目同时封读与写）。
 #[cfg(all(feature = "sandbox", target_os = "macos"))]
 pub fn build_config(
     policy: SandboxPolicy,
     workspace: &Path,
     home: Option<&Path>,
+    credential_paths: Option<&[PathBuf]>,
 ) -> anyhow::Result<ys_seabox::SandboxConfig> {
     use ys_seabox::macos::config::{MacPreset, NetAccess};
 
@@ -631,6 +661,9 @@ pub fn build_config(
             .with_mac_write(home.join(".cargo"))
             .with_mac_write(home.join(".rustup"));
     }
+    let defaults = default_credential_paths();
+    let effective = credential_paths.unwrap_or(&defaults);
+    config = config.with_mac_credential_paths(effective.iter().cloned());
     Ok(config)
 }
 
@@ -643,8 +676,9 @@ pub fn build_config(
     policy: SandboxPolicy,
     workspace: &Path,
     home: Option<&Path>,
+    credential_paths: Option<&[PathBuf]>,
 ) -> anyhow::Result<ys_seabox::SandboxConfig> {
-    let _ = (policy, workspace, home);
+    let _ = (policy, workspace, home, credential_paths);
     anyhow::bail!("unsupported platform: sandbox config is defined for Linux and macOS only")
 }
 
@@ -950,7 +984,7 @@ mod tests {
         use ys_seabox::LandlockPerm;
 
         let ws = Path::new("/work/ws");
-        let config = build_config(SandboxPolicy::WorkspaceRw, ws, None).unwrap();
+        let config = build_config(SandboxPolicy::WorkspaceRw, ws, None, None).unwrap();
         assert!(
             config.landlock.len() >= 4,
             "规则集必须 ≥4 条：{:?}",
@@ -986,7 +1020,7 @@ mod tests {
             "rw 档 workspace 必须可写"
         );
 
-        let ro = build_config(SandboxPolicy::WorkspaceRo, ws, None).unwrap();
+        let ro = build_config(SandboxPolicy::WorkspaceRo, ws, None, None).unwrap();
         let ro_ws = ro
             .landlock
             .iter()
@@ -1006,7 +1040,7 @@ mod tests {
 
         let ws = Path::new("/work/ws");
         let home = Path::new("/home/u");
-        let config = build_config(SandboxPolicy::WorkspaceRw, ws, Some(home)).unwrap();
+        let config = build_config(SandboxPolicy::WorkspaceRw, ws, Some(home), None).unwrap();
         assert_eq!(config.macos.preset, Some(MacPreset::WorkspaceWrite));
         assert_eq!(config.macos.workspace.as_deref(), Some(ws));
         assert!(
@@ -1020,7 +1054,7 @@ mod tests {
             Some(&NetAccess::All)
         );
 
-        let ro = build_config(SandboxPolicy::WorkspaceRo, ws, Some(home)).unwrap();
+        let ro = build_config(SandboxPolicy::WorkspaceRo, ws, Some(home), None).unwrap();
         assert_eq!(ro.macos.preset, Some(MacPreset::ReadOnly));
         assert_eq!(
             ro.macos.net.as_ref().map(|n| &n.outbound),
@@ -1028,8 +1062,29 @@ mod tests {
         );
 
         // home 为 None ⇒ 不补那两条写根。
-        let no_home = build_config(SandboxPolicy::WorkspaceRw, ws, None).unwrap();
+        let no_home = build_config(SandboxPolicy::WorkspaceRw, ws, None, None).unwrap();
         assert!(no_home.macos.write.is_empty(), "{:?}", no_home.macos.write);
+
+        // 默认凭据清单去掉 `~/.ssh`（git SSH 托管要读 known_hosts 与私钥），其余条目仍在。
+        assert_eq!(
+            config.macos.credential_paths,
+            Some(default_credential_paths()),
+            "默认凭据清单应是 agent 默认（不含 ~/.ssh）"
+        );
+        let paths = config.macos.credential_paths.expect("应有凭据清单");
+        assert!(
+            !paths.iter().any(|p| p == Path::new("~/.ssh")),
+            "~/.ssh 必须从默认清单里拿掉: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == Path::new("~/.aws")),
+            "其余凭据条目必须保留: {paths:?}"
+        );
+        // 显式传入则整份替换（用户说了算）。
+        let custom = [PathBuf::from("~/only")];
+        let replaced =
+            build_config(SandboxPolicy::WorkspaceRw, ws, Some(home), Some(&custom)).unwrap();
+        assert_eq!(replaced.macos.credential_paths, Some(custom.to_vec()));
     }
 
     #[cfg(all(feature = "sandbox", unix))]

@@ -337,6 +337,10 @@ pub enum Cli {
         #[arg(long, value_name = "PATH")]
         mac_deny_read: Vec<String>,
 
+        /// 凭据拒绝清单（可重复；首次出现即**替换**默认清单，同时封读写）
+        #[arg(long, value_name = "PATH")]
+        mac_credential_path: Vec<String>,
+
         /// 关闭 macOS 内置凭据拒绝清单（逃生门；默认开启）
         #[arg(long)]
         mac_no_credential_deny: bool,
@@ -551,6 +555,7 @@ fn extract_run_args(cli: Cli) -> anyhow::Result<RunArgs> {
         mac_read,
         mac_read_all,
         mac_deny_read,
+        mac_credential_path,
         mac_no_credential_deny,
         mac_no_git_write,
         mac_no_tmp_writable,
@@ -599,6 +604,7 @@ fn extract_run_args(cli: Cli) -> anyhow::Result<RunArgs> {
         mac_read,
         mac_read_all,
         mac_deny_read,
+        mac_credential_path,
         mac_no_credential_deny,
         mac_no_git_write,
         mac_no_tmp_writable,
@@ -677,6 +683,7 @@ struct RunArgs {
     mac_read: Vec<String>,
     mac_read_all: bool,
     mac_deny_read: Vec<String>,
+    mac_credential_path: Vec<String>,
     mac_no_credential_deny: bool,
     mac_no_git_write: bool,
     mac_no_tmp_writable: bool,
@@ -732,6 +739,9 @@ fn build_macos_config(run: &RunArgs) -> anyhow::Result<MacOsConfig> {
     }
     for d in &run.mac_deny_read {
         macos = macos.with_mac_deny_read(d);
+    }
+    for p in &run.mac_credential_path {
+        macos = macos.with_mac_credential_path(p);
     }
     if run.mac_no_credential_deny {
         macos = macos.with_mac_no_credential_deny();

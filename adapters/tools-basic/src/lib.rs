@@ -24,7 +24,7 @@ pub use edit::EditTool;
 pub use find::FindTool;
 pub use grep::GrepTool;
 #[cfg(feature = "sandbox")]
-pub use launch::build_config;
+pub use launch::{build_config, default_credential_paths};
 pub use launch::{Child, Exec, SandboxPolicy, SpawnSpec, StdioTarget, resolve_policy};
 pub use ls::LsTool;
 pub use ocr::OcrTool;

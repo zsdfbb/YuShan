@@ -242,6 +242,7 @@ ys-seabox run --mac-preset workspace-write -- cargo build
 | `--mac-net <SPEC>` | `deny` / `loopback` / `all` / 端口列表如 `443,80` |
 | `--mac-net-inbound` | 放通 loopback 入站连接 |
 | `--mac-no-credential-deny` | 关闭内置凭据拒绝清单（`~/.ssh`、`~/.aws` 等；默认开启） |
+| `--mac-credential-path <PATH>` | 整份**替换**凭据拒绝清单（可重复；首次出现即换掉默认 8 项，同时封读写） |
 | `--mac-no-git-write` | 不在 workspace 内放行 `.git` 写（默认放行；关闭后 `git add` 会卡在 `index.lock`） |
 | `--mac-no-tmp-writable` | TMPDIR 不可写（默认在预设下可写） |
 

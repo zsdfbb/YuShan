@@ -53,8 +53,8 @@ pub fn credential_paths() -> Vec<PathBuf> {
     CREDENTIAL_PATHS.iter().map(PathBuf::from).collect()
 }
 
-/// 判断一个路径是否属于内置凭据清单（精确字面比较，不做 `~` 展开）。
-fn is_credential_path(p: &Path) -> bool {
+/// 判断路径是否属于**默认**凭据清单（精确字面比较，不做 `~` 展开）。
+fn is_default_credential(p: &Path) -> bool {
     CREDENTIAL_PATHS.iter().any(|c| Path::new(c) == p)
 }
 
@@ -92,6 +92,8 @@ pub struct MacOsConfig {
     pub read: Option<MacReadMode>,
     /// 读拒绝（叠加在内置凭据清单之上）。
     pub deny_read: Vec<PathBuf>,
+    /// 凭据拒绝清单的替换值（`None` = 用默认 [`CREDENTIAL_PATHS`]；空列表 = 一条都不拒）。
+    pub credential_paths: Option<Vec<PathBuf>>,
     /// 关闭内置凭据清单。`None` = 跟随默认（开）；`Some(true)` = 关闭。
     pub no_credential_deny: Option<bool>,
 
@@ -296,16 +298,18 @@ impl MacOsConfig {
             base.write.push(ws.clone());
         }
 
-        // 凭据保护：`no_credential_deny = Some(true)` ⇒ 关闭；否则跟随预设/基线。
+        // 凭据拒绝清单可替换：先摘掉默认注入那份，再按生效清单注入（关闭则一条不注）。
         let credential_deny = self
             .no_credential_deny
             .map(|no_deny| !no_deny)
             .unwrap_or(base.credential_deny);
+        let credentials = self
+            .credential_paths
+            .clone()
+            .unwrap_or_else(credential_paths);
+        base.deny_read.retain(|p| !is_default_credential(p));
+        base.deny_write.retain(|p| !is_default_credential(p));
         if credential_deny {
-            // 显式要求开启（含 `FullAccess` 下强制开启）时，若预设没带清单，
-            // 补回内置凭据清单——否则 `credential_deny == true` 但列表为空，
-            // 保护形同虚设（静默 no-op）。
-            let credentials = credential_paths();
             for c in &credentials {
                 if !base.deny_read.iter().any(|p| p == c) {
                     base.deny_read.push(c.clone());
@@ -314,9 +318,6 @@ impl MacOsConfig {
                     base.deny_write.push(c.clone());
                 }
             }
-        } else {
-            base.deny_read.retain(|p| !is_credential_path(p));
-            base.deny_write.retain(|p| !is_credential_path(p));
         }
 
         ResolvedPolicy {
@@ -339,8 +340,8 @@ impl MacOsConfig {
     /// 用户显式要的禁网会被当成未配置 ⇒ 沙箱不施加、网络全开——静默失败开放，
     /// 恰好是本设计最想避免的失效模式（design §4.2）。因此 `net` 只判 `is_some()`，不比值。
     ///
-    /// 覆盖的 9 个字段：`preset` / `write` / `deny_write` / `tmp_writable` / `read` /
-    /// `deny_read` / `no_credential_deny` / `allow_git_write` / `net`。
+    /// 覆盖的 10 个字段：`preset` / `write` / `deny_write` / `tmp_writable` / `read` /
+    /// `deny_read` / `credential_paths` / `no_credential_deny` / `allow_git_write` / `net`。
     pub fn is_configured(&self) -> bool {
         self.preset.is_some()
             || !self.write.is_empty()
@@ -349,6 +350,7 @@ impl MacOsConfig {
             || self.tmp_writable.is_some()
             || self.read.is_some()
             || !self.deny_read.is_empty()
+            || self.credential_paths.is_some()
             || self.no_credential_deny.is_some()
             || self.allow_git_write.is_some()
             || self.net.is_some()
@@ -369,6 +371,7 @@ impl MacOsConfig {
             .chain(self.workspace.iter())
             .chain(self.deny_write.iter())
             .chain(self.deny_read.iter())
+            .chain(self.credential_paths.iter().flatten())
         {
             check_path(p)?;
         }
@@ -482,6 +485,24 @@ impl MacOsConfig {
     /// 追加一条读拒绝（等价于 `--mac-deny-read PATH`）。
     pub fn with_mac_deny_read(mut self, path: impl Into<PathBuf>) -> Self {
         self.deny_read.push(path.into());
+        self
+    }
+
+    /// 追加一条凭据拒绝路径（等价于 `--mac-credential-path PATH`；首次调用即替换默认清单）。
+    pub fn with_mac_credential_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.credential_paths
+            .get_or_insert_with(Vec::new)
+            .push(path.into());
+        self
+    }
+
+    /// 直接换整份凭据拒绝清单（底层完整签名；`None` = 回默认清单）。
+    pub fn with_mac_credential_paths<I, P>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.credential_paths = Some(paths.into_iter().map(Into::into).collect());
         self
     }
 
@@ -649,6 +670,7 @@ mod tests {
         assert_eq!(c.preset, None, "preset 默认应为 None");
         assert_eq!(c.tmp_writable, None, "tmp_writable 默认应为 None");
         assert_eq!(c.read, None, "read 默认应为 None");
+        assert_eq!(c.credential_paths, None, "credential_paths 默认应为 None");
         assert_eq!(c.no_credential_deny, None);
         assert_eq!(c.allow_git_write, None);
         assert_eq!(c.net, None, "net 默认应为 None 而非 Some(Deny)");
@@ -668,7 +690,7 @@ mod tests {
         assert!(!net.inbound_loopback);
     }
 
-    /// A1：9 个字段各自**单独**设置 ⇒ `is_configured()==true`。
+    /// A1：10 个字段各自**单独**设置 ⇒ `is_configured()==true`。
     ///
     /// 逐个字段独立构造（而非一次全设），否则任一字段被漏检也看不出来。
     #[test]
@@ -676,7 +698,7 @@ mod tests {
         // 先确认起点：默认配置不算「已配置」（A3 的同义断言，此处作为对照）。
         assert!(!MacOsConfig::default().is_configured());
 
-        let cases: [(&str, MacOsConfig); 9] = [
+        let cases: [(&str, MacOsConfig); 10] = [
             (
                 "preset",
                 MacOsConfig::default().with_mac_preset(MacPreset::ReadOnly),
@@ -694,6 +716,10 @@ mod tests {
             (
                 "deny_read",
                 MacOsConfig::default().with_mac_deny_read("/dr"),
+            ),
+            (
+                "credential_paths",
+                MacOsConfig::default().with_mac_credential_path("~/.ssh"),
             ),
             (
                 "no_credential_deny",
@@ -756,6 +782,7 @@ mod tests {
             tmp_writable: None,
             read: None,
             deny_read: Vec::new(),
+            credential_paths: None,
             no_credential_deny: None,
             allow_git_write: None,
             net: None,
@@ -1004,5 +1031,43 @@ mod tests {
         // 换 cwd 只影响 WorkspaceWrite 的写根，不影响幂等性本身。
         let ww = MacOsConfig::default().with_mac_preset(MacPreset::WorkspaceWrite);
         assert_eq!(ww.resolve(Path::new("/a")), ww.resolve(Path::new("/a")));
+    }
+
+    /// 凭据拒绝清单可整份替换：替换后默认条目不再注入，且只新清单生效（读写两侧一致）。
+    #[test]
+    fn credential_paths_replaces_default_list() {
+        let cwd = Path::new("/work");
+        let p = MacOsConfig::default()
+            .with_mac_preset(MacPreset::WorkspaceWrite)
+            .with_mac_credential_paths(["~/.ssh", "~/secret"])
+            .resolve(cwd);
+        assert_eq!(
+            p.deny_read,
+            vec![PathBuf::from("~/.ssh"), PathBuf::from("~/secret")]
+        );
+        assert_eq!(p.deny_write, p.deny_read);
+        // 默认清单里没被替换保留的条目（如 ~/.aws）已不在拒绝列表。
+        assert!(!p.deny_read.iter().any(|x| x == Path::new("~/.aws")));
+
+        // 空清单 ⇒ 一条都不拒（与 --mac-no-credential-deny 等效但保留列表形态）。
+        let empty = MacOsConfig::default()
+            .with_mac_preset(MacPreset::ReadOnly)
+            .with_mac_credential_paths(Vec::<PathBuf>::new())
+            .resolve(cwd);
+        assert!(empty.deny_read.is_empty());
+        assert!(empty.deny_write.is_empty());
+    }
+
+    /// `--mac-no-credential-deny` 优先于自定义清单：关闭时一条都不注入。
+    #[test]
+    fn no_credential_deny_beats_custom_credential_paths() {
+        let p = MacOsConfig::default()
+            .with_mac_preset(MacPreset::ReadOnly)
+            .with_mac_credential_paths(["~/.ssh"])
+            .with_mac_no_credential_deny()
+            .resolve(Path::new("/work"));
+        assert!(!p.credential_deny);
+        assert!(p.deny_read.is_empty());
+        assert!(p.deny_write.is_empty());
     }
 }

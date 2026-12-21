@@ -108,6 +108,11 @@ fn top_group() -> Group {
                 "rw | ro | off；默认 rw（--no-sandbox 等价 off）",
             ),
             top(
+                "sandbox_credential_paths",
+                "[\"~/.aws\", \"~/.gnupg\", \"~/.kube\", \"~/.netrc\", \"~/.npmrc\", \"~/.config/gh\", \"~/.docker/config.json\"]",
+                "沙箱凭据拒绝清单（数组；不写 = 上面这份默认，已放行 ~/.ssh 供 git）",
+            ),
+            top(
                 "reasoning_effort",
                 &format!("\"{DEFAULT_REASONING_EFFORT}\""),
                 "off | minimal | low | medium | high | xhigh | max；默认 high",

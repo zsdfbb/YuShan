@@ -2,28 +2,28 @@
 //!
 //! # 数字来源
 //!
-//! 设计稿与执行计划里写「13 个 `--mac-*` flag」，实际落地是 **12 个**
+//! 设计稿与执行计划里写「13 个 `--mac-*` flag」，实际落地是 **13 个**
 //! （`--mac-workspace` 是后期补的字段，早期文档的计数没同步）。
-//! 本文件的 12 个 flag 清单直接取自 `src/cli.rs::Cli::Run` 的实际字段，
-//! 并用 [`mac_flag_count_is_twelve`] 反向核对数量：将来若新增/删除 flag，
+//! 本文件的 13 个 flag 清单直接取自 `src/cli.rs::Cli::Run` 的实际字段，
+//! 并用 [`mac_flag_count_is_thirteen`] 反向核对数量：将来若新增/删除 flag，
 //! 计数断言会立刻失败，提醒同步 [`MAC_FLAG_ARGS`]。
 //!
 //! # 三层验证（与平台的对应关系）
 //!
-//! - **组 1（全平台）**：clap 层 12 个 flag 未被 `#[cfg]` 门控、且真的进了
+//! - **组 1（全平台）**：clap 层 13 个 flag 未被 `#[cfg]` 门控、且真的进了
 //!   `ArgMatches`（`ValueSource::CommandLine` = 值来自命令行，而非默认值）；
-//!   取值解析的硬错误路径；以及 `MacOsConfig` 上 12 个同名 `with_mac_*`
+//!   取值解析的硬错误路径；以及 `MacOsConfig` 上 13 个同名 `with_mac_*`
 //!   的存在性——后者是编译期验证，方法被删就编不过。
 //! - **组 2（`#[cfg(target_os = "macos")]`）**：走 [`ys_seabox::cli::config_from_flag_args`]
 //!   ——与二进制完全同一条 `preprocess → clap → parse_run` 管线——逐 flag
 //!   断言落到 `MacOsConfig` 的具体字段（N9 主体）；外加 H1 与 N10 扩展。
-//! - **组 3（`#[cfg(target_os = "linux")]`）**：H2 / H3，12 个 flag 逐一必须 bail。
+//! - **组 3（`#[cfg(target_os = "linux")]`）**：H2 / H3，13 个 flag 逐一必须 bail。
 //!
 //! # 为什么 Linux 上不做「flag → `MacOsConfig` 字段」的断言
 //!
 //! `parse_run` 的平台互斥检查在 Linux 上会直接 bail（这正是 H2），
 //! 所以字段级断言在 Linux 上物理不可达。Linux 侧的映射保证改由
-//! 「12 个 flag 全部触发 `--mac-* options are macOS-only`」间接覆盖：
+//! 「13 个 flag 全部触发 `--mac-* options are macOS-only`」间接覆盖：
 //! 该 bail 的前置条件是 `macos.is_configured() == true`——某个 flag 若没被
 //! 映射进 `MacOsConfig`，它在 Linux 上就不会 bail，测试随即失败。
 //!
@@ -39,12 +39,12 @@ use ys_seabox::cli::Cli;
 use ys_seabox::config::SandboxConfig;
 use ys_seabox::macos::config::{MacNetConfig, MacOsConfig, MacPreset, MacReadMode, NetAccess};
 
-/// 12 个 `--mac-*` flag 各自的最小参数组合（N9 清单）。
+/// 13 个 `--mac-*` flag 各自的最小参数组合（N9 清单）。
 ///
 /// 顺序即 `src/cli.rs::Cli::Run` 中字段的声明顺序，便于人工比对。
 /// 路径一律落在 `/tmp` 下且**不需要存在**：本轮所有测试都不到达
 /// `resolve()` 的 `canonicalize`（见 `src/macos/sbpl.rs` 的 `norm()` 文档）。
-const MAC_FLAG_ARGS: [(&str, &[&str]); 12] = [
+const MAC_FLAG_ARGS: [(&str, &[&str]); 13] = [
     ("--mac-preset", &["--mac-preset", "read-only"]),
     ("--mac-write", &["--mac-write", "/tmp/seabox-mac-write"]),
     (
@@ -60,6 +60,10 @@ const MAC_FLAG_ARGS: [(&str, &[&str]); 12] = [
     (
         "--mac-deny-read",
         &["--mac-deny-read", "/tmp/seabox-mac-deny-read"],
+    ),
+    (
+        "--mac-credential-path",
+        &["--mac-credential-path", "/tmp/seabox-mac-credential"],
     ),
     ("--mac-no-credential-deny", &["--mac-no-credential-deny"]),
     ("--mac-no-git-write", &["--mac-no-git-write"]),
@@ -106,13 +110,13 @@ fn run_expect_err(args: &[&str]) -> (bool, String) {
 // 组 1：全平台（不依赖平台）
 // ---------------------------------------------------------------------------
 
-/// N9 前半段：12 个 `--mac-*` flag 都**未被 `#[cfg]` 门控**，且真的进了
+/// N9 前半段：13 个 `--mac-*` flag 都**未被 `#[cfg]` 门控**，且真的进了
 /// `ArgMatches`（`ValueSource::CommandLine` = 值来自命令行，而非默认值）。
 ///
 /// 若某字段被 cfg 掉，clap 会报 `unexpected argument '--mac-read'`，
 /// 用户拿不到「请改用 `--landlock`」的建议文案——H1/H2/H3 全线失效。
 #[test]
-fn all_twelve_mac_flags_are_parsed_by_clap() {
+fn all_thirteen_mac_flags_are_parsed_by_clap() {
     for (flag, args) in MAC_FLAG_ARGS {
         // clap derive 把 `--mac-read-all` 映射为长名 `mac-read-all`、id `mac_read_all`。
         let id = flag.trim_start_matches("--").replace('-', "_");
@@ -125,12 +129,12 @@ fn all_twelve_mac_flags_are_parsed_by_clap() {
     }
 }
 
-/// N9 清单自校验：`run` 子命令上恰好有 12 个 `mac_*` 参数。
+/// N9 清单自校验：`run` 子命令上恰好有 13 个 `mac_*` 参数。
 ///
-/// 设计稿写「13 个」，实际 12 个。本断言是计数回归守卫：
+/// 设计稿写「13 个」，实际 13 个。本断言是计数回归守卫：
 /// 新增 flag 时必须同步 [`MAC_FLAG_ARGS`] 与 `src/macos/config.rs` 的 `with_*`。
 #[test]
-fn mac_flag_count_is_twelve() {
+fn mac_flag_count_is_thirteen() {
     let run = Cli::command()
         .find_subcommand("run")
         .expect("应有 run 子命令")
@@ -143,8 +147,8 @@ fn mac_flag_count_is_twelve() {
     names.sort();
     assert_eq!(
         names.len(),
-        12,
-        "run 子命令的 --mac-* 参数应为 12 个，实际: {names:?}"
+        13,
+        "run 子命令的 --mac-* 参数应为 13 个，实际: {names:?}"
     );
 }
 
@@ -183,12 +187,12 @@ fn mac_net_rejects_empty_port_list() {
     );
 }
 
-/// N9 后半段（AGENTS.md「CLI + Crate API 对应」）：12 个 flag 都有同名
+/// N9 后半段（AGENTS.md「CLI + Crate API 对应」）：13 个 flag 都有同名
 /// `with_mac_*` 语义化方法，且字段语义正确。
 ///
 /// 方法不存在则本测试**编译失败**——这是最强的存在性验证。
 #[test]
-fn builder_methods_cover_all_twelve_flags() {
+fn builder_methods_cover_all_thirteen_flags() {
     let cfg = MacOsConfig::default()
         .with_mac_preset(MacPreset::WorkspaceWrite)
         .with_mac_write("/w")
@@ -198,6 +202,7 @@ fn builder_methods_cover_all_twelve_flags() {
         // 后设 read_all ⇒ 覆盖前一行（「显式覆盖更早的 --mac-read」语义）
         .with_mac_read_all()
         .with_mac_deny_read("/dr")
+        .with_mac_credential_path("~/.ssh")
         .with_mac_no_credential_deny()
         .with_mac_no_git_write()
         .with_mac_no_tmp_writable()
@@ -214,6 +219,7 @@ fn builder_methods_cover_all_twelve_flags() {
         "read_all 应覆盖先前的 Only"
     );
     assert_eq!(cfg.deny_read, vec![PathBuf::from("/dr")]);
+    assert_eq!(cfg.credential_paths, Some(vec![PathBuf::from("~/.ssh")]));
     // 三个 `--mac-no-*` 是「反向」语义：内部存的是正向开关。
     assert_eq!(cfg.no_credential_deny, Some(true));
     assert_eq!(cfg.allow_git_write, Some(false));
@@ -271,6 +277,7 @@ fn sandbox_config_delegates_with_mac_methods() {
         .with_mac_deny_write("/dw")
         .with_mac_read("/r")
         .with_mac_deny_read("/dr")
+        .with_mac_credential_paths(["/a", "/b"])
         .with_mac_net(NetAccess::Loopback)
         .with_mac_git_write(Some(false))
         .with_mac_tmp_writable(Some(false))
@@ -284,6 +291,10 @@ fn sandbox_config_delegates_with_mac_methods() {
         Some(MacReadMode::Only(vec![PathBuf::from("/r")]))
     );
     assert_eq!(cfg.macos.deny_read, vec![PathBuf::from("/dr")]);
+    assert_eq!(
+        cfg.macos.credential_paths,
+        Some(vec![PathBuf::from("/a"), PathBuf::from("/b")])
+    );
     assert_eq!(
         cfg.macos.net,
         Some(MacNetConfig {
@@ -319,7 +330,7 @@ mod macos_only {
         config.macos
     }
 
-    // ── N9 主体：12 个 flag 逐一映射 ──
+    // ── N9 主体：13 个 flag 逐一映射 ──
 
     /// N9：每个 `--mac-*` flag 落到 `MacOsConfig` 的**对应**字段。
     ///
@@ -370,6 +381,14 @@ mod macos_only {
                 Box::new(|c| c.deny_read == vec![PathBuf::from("/tmp/seabox-mac-deny-read")]),
             ),
             (
+                "--mac-credential-path",
+                &["--mac-credential-path", "/tmp/seabox-mac-credential"],
+                Box::new(|c| {
+                    c.credential_paths
+                        == Some(vec![PathBuf::from("/tmp/seabox-mac-credential")])
+                }),
+            ),
+            (
                 "--mac-no-credential-deny",
                 &["--mac-no-credential-deny"],
                 Box::new(|c| c.no_credential_deny == Some(true)),
@@ -411,7 +430,7 @@ mod macos_only {
         // 清单自校验：必须与全平台清单逐项对齐（防漏测/多测）
         let covered: Vec<&str> = cases.iter().map(|(flag, _, _)| *flag).collect();
         let expected: Vec<&str> = MAC_FLAG_ARGS.iter().map(|(flag, _)| *flag).collect();
-        assert_eq!(covered, expected, "N9 清单必须逐 flag 覆盖实际 12 个 flag");
+        assert_eq!(covered, expected, "N9 清单必须逐 flag 覆盖实际 13 个 flag");
 
         for (flag, args, check) in cases {
             let macos = mac_cfg(args);
@@ -560,7 +579,7 @@ mod linux_only {
     use super::MAC_FLAG_ARGS;
     use ys_seabox::cli::config_from_flag_args;
 
-    /// H2 + H3：12 个 `--mac-*` flag **逐一**在 Linux 上硬错误。
+    /// H2 + H3：13 个 `--mac-*` flag **逐一**在 Linux 上硬错误。
     ///
     /// 逐 flag 而非只测一个，是有意为之：bail 的前置条件是
     /// `macos.is_configured() == true`，因此本循环同时充当 Linux 侧的

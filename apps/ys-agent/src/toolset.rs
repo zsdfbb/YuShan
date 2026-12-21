@@ -159,10 +159,12 @@ pub fn build_tools_filtered_with_exec_override(
         sandbox_config,
         sandbox_override,
         ys_tool::READ_RESULT_BUDGET_BYTES,
+        None,
     )
 }
 
 /// 同 [`build_tools_filtered_with_exec_override`]，但注入 `read` 结果字节预算（来源：`[runtime].result_budget_bytes`）；工具本身不读任何环境变量。
+/// `credential_paths` 整份替换沙箱凭据拒绝清单（`None` = [`ys_tools_basic::default_credential_paths`]）。
 pub fn build_tools_filtered_with_budget(
     workspace: &Path,
     web: WebConfig,
@@ -170,11 +172,22 @@ pub fn build_tools_filtered_with_budget(
     sandbox_config: Option<&str>,
     sandbox_override: Option<&str>,
     result_budget: usize,
+    credential_paths: Option<&[String]>,
 ) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
     // 探测一次：同一份 `backends` 既进 `grep` / `find` 又出降级提示。
     let backends = SearchBackends::detect();
-    let (exec, sandbox_hint) =
-        Exec::detect_with_override(workspace, sandbox_config, sandbox_override);
+    let credential_paths: Option<Vec<std::path::PathBuf>> = credential_paths.map(|paths| {
+        paths
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect()
+    });
+    let (exec, sandbox_hint) = Exec::detect_with_credentials(
+        workspace,
+        sandbox_config,
+        sandbox_override,
+        credential_paths.as_deref(),
+    );
 
     let tools = assemble_tools(
         workspace,
@@ -670,6 +683,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     budget,
+                    None,
                 );
                 let read = tools
                     .iter_mut()

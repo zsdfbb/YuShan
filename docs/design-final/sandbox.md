@@ -70,6 +70,7 @@ scripts/par-test.sh                    --no-default-features(:47) + --exclude ys
 - macOS（`:581`）：`with_mac_preset(ReadOnly|WorkspaceWrite)` + `with_mac_workspace(ws)` +
   `home` 存在时 `with_mac_write(home/.cargo)` + `with_mac_write(home/.rustup)` + `with_mac_net(All)`
   （Seatbelt 预设默认 `NetAccess::Deny`，故显式放通网络；Linux 侧只用 Landlock 文件规则、不 `unshare-net`，网络本就是开的）。
+  **凭据拒绝清单可整份替换**：`ys_tools_basic::default_credential_paths()` 是 agent 侧默认（内置 8 项去掉 `~/.ssh` 供 git 的 SSH 握手）；`config.toml` 的 `sandbox_credential_paths`（字符串数组，非法 / 含非字符串项则整键丢弃）整份覆盖它，传入 `[]` = 一条不拒。`ys-seabox` 侧 `MacOsConfig.credential_paths: Option<Vec<PathBuf>>`（`--mac-credential-path` 首次出现即替换默认 8 项，`--mac-no-credential-deny` 仍优先）；清单条目同时封读与写。
 - 其它平台（`:599`）：`bail!`。
 
 **探测与降级**（`launch.rs:268` / `:505`）：Linux 先查 `ys_seabox::linux::landlock::is_available()`；
@@ -114,6 +115,7 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 | 变量 | 取值 | 语义 |
 |---|---|---|
 | `~/.yushan/config.toml` 的 `sandbox` 键 | `rw`（默认）/ `ro` / `off` | 档位；trim + 小写归一；空串视为未设；非法值 / 非字符串丢弃并记一行日志并回落 `rw` |
+| `~/.yushan/config.toml` 的 `sandbox_credential_paths` 键 | 字符串数组 | 沙箱凭据拒绝清单（macOS 生效）；逐项 trim 后非空才收；非数组 / 含非法项 ⇒ 整键丢弃并记日志、回落默认清单（非空集，安全侧）；未给 ⇒ 默认清单（不含 `~/.ssh`） |
 | CLI `--no-sandbox` | ⇒ `over = Some("off")` | 优先级最高（压过 `config.toml` 的 `sandbox`），但**只读内置角色 `plan` 除外** —— 它恒 `ro`；不进 `--help` 之外任何输出 |
 
 `off` 是用户显式要求 ⇒ 直通且**不出**任何提示（`launch.rs:286`、`toolset.rs:888` 的用例夹住）。
@@ -123,6 +125,7 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 - **关闭态逐字节不变**：`--no-default-features` 下 `ys-seabox` 不在依赖图；工具表、系统提示、
   `fp_tools = 0xf017256b30c9d6f7`（`toolset.rs:777`）与 `fp_parent = 0x7699afda29b6db80`（`:782`）两锚不动。
 - **默认档位 = workspace 读写 + 网络放通**（两平台一致）：Linux 不 `unshare-net`、`seccomp_deny_nrs` 空；macOS 在 `build_config` 显式 `with_mac_net(NetAccess::All)`。
+- **凭据拒绝清单默认放行 `~/.ssh`**（其余 7 项仍拒）：`ys_tools_basic::default_credential_paths` 去掉它，否则 git 的 SSH 握手读 `known_hosts` / 私钥被拒（`hostkeys_foreach failed … Operation not permitted`）。清单可经 `config.toml` 的 `sandbox_credential_paths` 整份替换。
 - **每 workspace 只构造一次沙箱**（M8）：`Exec::detect` 在装配期一次（`toolset.rs:139`），
   `Exec` 是参数（`with_exec`），不是 `OnceLock` 全局；`app_loop` 与子表都复用那一份。
 - **`StdioTarget::Piped` 必先 `drop(take_stdin())`**：`spawn_sandbox`（`launch.rs:499`）与

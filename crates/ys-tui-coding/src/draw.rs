@@ -2949,7 +2949,16 @@ mod tests {
             }),
             agent: crate::view::AgentView {
                 current: Some("reviewer".into()),
-                order: vec!["general".into(), "reviewer".into()],
+                agents: vec![
+                    crate::view::AgentEntry {
+                        name: "general".into(),
+                        description: "General".into(),
+                    },
+                    crate::view::AgentEntry {
+                        name: "reviewer".into(),
+                        description: "Review".into(),
+                    },
+                ],
             },
             ..CodingView::for_test()
         };

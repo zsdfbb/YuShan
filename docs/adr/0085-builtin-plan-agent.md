@@ -65,8 +65,7 @@ proposed（2026-12-20；决策已由用户确认，待实现后转 accepted；�
 
 - 正面：`general` 路径的提示 / 工具表 / 两个指纹锚**逐字节不变**；`plan` 的只读有真实执行面
   （Landlock `workspace:ro`）而不是靠提示；`subagent_async` 派发子 agent 的只读逃逸被沙箱继承关闭。
-- 负面：`--no-sandbox` / 无 seabox 环境 / 关 `sandbox` feature 时 `plan` 不可用（`/agent plan` 被拒、
-  `--agent plan` 退出）—— 设计意图但会让这些环境完全用不了 `plan`；其余角色仍可用。
+- 负面（**2026-12-21 修订后已作废**）：曾规定 `--no-sandbox` / 无 seabox / 关 feature 时 `plan` 不可用。
 - 负面：`plan` 不能派发子 agent（并行调研能力没了）也不能用 `remember`（它写工作区内文件）——
   这是只读承诺的代价；`todo`（会话目录）与 `bash_bg`（同一份 `ro` `Exec`）保留；`webfetch` 仍可
   落盘到 `[paths].fetched`（工作区外，不在承诺内）。
@@ -83,3 +82,22 @@ proposed（2026-12-20；决策已由用户确认，待实现后转 accepted；�
 - 上下文：[`docs/arch/main-agent-presets/context.md`](../arch/main-agent-presets/context.md)
 - 前序：[`0079-custom-agents-role-views-and-prefix-tail.md`](0079-custom-agents-role-views-and-prefix-tail.md)（角色机制建成的形状）
 - 被否的另一条线：[`0063-plan-mode.md`](0063-plan-mode.md)（`Plan | Yolo` 模式，仍 proposed）
+
+
+## 修订（2026-12-21）：`plan` 的 `ro` 压过 `--no-sandbox`，取消 fail-closed
+
+用户裁定：`plan` 的只读优先级高于 `--no-sandbox`（`config.toml` 的 `sandbox = "off"` 同），
+否则 `plan` 在无沙箱环境里没有意义。据此推翻上面的决策 3 与 D4/D5：
+
+- **`build_role` 对只读内置角色恒取 `Some("ro")`**（`assembly.rs`），`--no-sandbox` 与
+  `config.sandbox="off"` 都不再覆写它；其余角色照旧遵守 off（`--no-sandbox` 对它们仍生效）。
+- **三处 fail-closed 删除**：启动期 `ensure_readonly_role_has_sandbox`（`main.rs`）、
+  `/agent` 切换的 `!has_sandbox()` 拒绝（`app_loop.rs::apply_agent_switch`）、
+  `/resume` 的降级为 general（`app_loop.rs::apply_resumed_workspace`）。
+- **`plan` 的提示按真实沙箱状态写**：`PLAN_PROMPT` 不再断言「shell 跑在只读沙箱里」；
+  `roles::prompt_body(def, has_sandbox)` 在装配期按 `exec.has_sandbox()` 追加一句
+  （有沙箱 ⇒ `ro` 语义；无沙箱 ⇒ 明说 `bash` 能改工作区、不要写）。
+- 仍成立：`write` / `edit` 不在表内、`remember` 与三个 `subagent_*` 被摘、`Exec` 有沙箱时为 `ro`。
+
+副作用：若本机没有 seabox / 关 `sandbox` feature，`plan` 仍可切，只读保证退化为「工具表 + 提示」，
+`bash` 不再被拦（提示里已明说）。

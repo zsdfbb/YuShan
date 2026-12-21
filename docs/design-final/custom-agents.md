@@ -32,7 +32,7 @@ crates/ys-tool/src/subagent.rs           SubagentMode::Custom(String)（Clone，
 crates/ys-protocol/src/request.rs        Request::SetAgent { name: Option<String> }
 crates/ys-session/src/meta.rs            SessionMeta.agent: Option<String>
 crates/ys-tui-coding/src/{view,commands,prompter,events,draw,lib}.rs
-                                         AgentView、/agent 命令、PickAgent 浮层、空输入 Tab 轮转、状态行角色段
+                                         AgentView、/agent 命令（无参打印清单）、空输入 Shift+Tab 轮转、状态行角色段
 ```
 
 ## 与设计的偏差（as-built 记录）
@@ -61,7 +61,8 @@ crates/ys-tui-coding/src/{view,commands,prompter,events,draw,lib}.rs
   提示 + 回退 general + meta 保留原值。
 - **N8 派发**：`agent:"reviewer"` 子表 == 基础表过滤、无追加段；未知角色 ⇒ `Err`；
   工具 `model` 与 `def.model` 冲突 ⇒ `Err`。
-- **N9 TUI**：`/agent` 命令、`PickAgent` 浮层、Tab 轮转、状态行与 `/status` 的 `agent` 段**恒显示**
+- **N9 TUI**：`/agent` 命令（无参打印 `name + description + [current]` 清单，切角色靠 `/agent <name>`）、
+  空输入 `Shift+Tab` 轮转（Tab 只管补全）、状态行与 `/status` 的 `agent` 段**恒显示**
   （`current: None` 时填 `general`；ADR-0085 改）。
 - **N10 `SYSTEM.md` 短路不吃尾段（D12）**：短路时 `<role>` / `<available_agents>` 仍在。
 - **N11/M14/M15**：`--agent` 不写回 meta；`/new` 保留当前角色。

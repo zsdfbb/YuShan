@@ -41,19 +41,35 @@ const BUILTIN_ROLES: &[BuiltinRole] = &[BuiltinRole {
     prompt: PLAN_PROMPT,
 }];
 
-/// `plan` 的角色正文：只写代码读不出来的约束（工作区只读的边界、怎么交付计划）。
+/// `plan` 的角色正文：只写代码读不出来的约束（怎么交付计划）；沙箱那一句由 [`prompt_body`] 按真实档位追加。
 const PLAN_PROMPT: &str = "You are the `plan` agent: you investigate and produce a plan, you do not execute it.\n\n\
 Constraints of this role:\n\
-- You cannot modify files in the workspace: `write` and `edit` are not available, and every\n\
-  shell command runs inside a read-only sandbox over the workspace (`/tmp` is writable).\n\
-- A denied write means the sandbox is working, not that a tool is broken.\n\
+- You cannot modify files in the workspace: `write` and `edit` are not available.\n\
 - You cannot dispatch subagents (`subagent_async` is not available), and `remember` is not\n\
   available either — its target file lives inside the workspace.\n\n\
 How to work:\n\
 1. Read the relevant code, `git diff`, `git log` to understand the current state.\n\
 2. State the plan as text: ordered steps, each naming the file or symbol it touches.\n\
-3. End by telling the user to run `/agent general` (or press Tab) when they are ready\n\
+3. End by telling the user to run `/agent general` (or press Shift+Tab) when they are ready\n\
    for the plan to be executed.\n";
+
+/// 有沙箱时的补充约束：`bash` 被 `ro` 挡住，这正常。
+const SANDBOX_ON_NOTE: &str = "Shell commands run in a read-only sandbox over the workspace (`/tmp` is writable). A denied write means the sandbox is working, not that a tool is broken.";
+/// 无沙箱时的补充约束：`bash` 不再被拦，得靠模型自己不去写。
+const SANDBOX_OFF_NOTE: &str = "No sandbox is active in this session, so `bash` can modify the workspace — do not use it to write, edit or delete files.";
+
+/// 角色的**实际**提示正文：沙箱状态是装配期事实，按它会话地说（`plan` 的 `ro` 压过 off，但真拿不到沙箱时仍要讲实话）。
+pub fn prompt_body(def: &RoleDef, has_sandbox: bool) -> String {
+    if !is_readonly_builtin(&def.name) {
+        return def.prompt.clone();
+    }
+    let note = if has_sandbox {
+        SANDBOX_ON_NOTE
+    } else {
+        SANDBOX_OFF_NOTE
+    };
+    format!("{}\n{note}\n", def.prompt.trim_end())
+}
 
 /// 内置主 agent 的名字表（磁盘同名目录一律拒收）。
 fn builtin_names() -> Vec<&'static str> {
@@ -86,7 +102,7 @@ pub fn is_readonly_builtin(name: &str) -> bool {
 /// 一个角色定义的全部已知信息（扫描期的有界读恰好能给出这些）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleDef {
-    /// 目录名 = 角色名（`/agent <name>`、`agent:"<name>"`、Tab 轮转都用它）。
+    /// 目录名 = 角色名（`/agent <name>`、`agent:"<name>"`、Shift-Tab 轮转都用它）。
     pub name: String,
     /// frontmatter 的 `name`，**仅显示用**（缺失或为空时 = [`RoleDef::name`]）。
     pub label: String,
@@ -163,16 +179,26 @@ pub fn find_main(defs: &[RoleDef], name: &str) -> Result<RoleDef, String> {
     find(defs, name).cloned()
 }
 
-/// UI 角色清单（`/agent` 浮层 / Tab 轮转 / 状态行候选）：`["general", <内置 + 磁盘按名升序>]`。
-pub fn agent_order(defs: &[RoleDef]) -> Vec<String> {
-    let mut names: Vec<String> = defs.iter().map(|role| role.name.clone()).collect();
-    names.extend(builtin_names().into_iter().map(str::to_string));
-    names.sort();
-    names.dedup();
-    let mut out = vec!["general".to_string()];
-    out.extend(names);
+/// UI 角色清单（`/agent` 清单 / Shift-Tab 轮转 / 状态行候选）：`general` 恒首位，然后是内置 + 磁盘按名升序。
+pub fn agent_list(defs: &[RoleDef]) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = defs
+        .iter()
+        .map(|role| (role.name.clone(), role.description.clone()))
+        .collect();
+    entries.extend(
+        BUILTIN_ROLES
+            .iter()
+            .map(|role| (role.name.to_string(), role.description.to_string())),
+    );
+    entries.sort();
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let mut out = vec![("general".to_string(), GENERAL_DESCRIPTION.to_string())];
+    out.extend(entries);
     out
 }
+
+/// `general` 的描述（内置，无磁盘定义可读）。
+const GENERAL_DESCRIPTION: &str = "General-purpose coding agent (read and modify the workspace)";
 
 /// 可选角色清单：`["general", <自定义名按名升序>]`。
 pub fn available(defs: &[RoleDef]) -> Vec<String> {
@@ -762,7 +788,7 @@ mod tests {
         );
 
         // UI 清单含 plan 一次；可用（错误文案）清单不含。
-        let order = agent_order(&defs);
+        let order: Vec<String> = agent_list(&defs).into_iter().map(|(n, _)| n).collect();
         assert_eq!(
             order.iter().filter(|n| *n == "plan").count(),
             1,

@@ -36,6 +36,7 @@ fn tool_spec_bytes(specs: &[ys_tool::ToolSpec]) -> Vec<(String, usize)> {
 /// `general` 且无自定义角色 ⇒ `None`（逐字节同今天）；有自定义角色 ⇒ 只渲染 `<available_agents>`。
 fn role_tail<'a>(
     role: Option<&'a crate::roles::RoleDef>,
+    body: Option<&'a str>,
     tool_names: &'a [String],
     roster: Option<&'a [(String, String)]>,
 ) -> Option<prompt::RoleTail<'a>> {
@@ -44,7 +45,7 @@ fn role_tail<'a>(
             name: &def.name,
             source: &def.path,
             tools: tool_names,
-            body: &def.prompt,
+            body: body.unwrap_or(&def.prompt),
             agents: roster,
         }),
         None => roster.map(|agents| prompt::RoleTail {
@@ -220,19 +221,11 @@ impl AgentFactory {
         let readonly_builtin = role
             .map(|def| crate::roles::is_readonly_builtin(&def.name))
             .unwrap_or(false);
-        // 只读内置角色钉 `ro`；但用户显式关沙箱（`--no-sandbox` 或 `config.toml` 的 `off`）不被覆写
-        // —— 交给装配后的 fail-closed 报「无沙箱」。
-        let sandbox_override: Option<&str> = match (
-            readonly_builtin,
-            self.sandbox_override.as_deref(),
-            sandbox_config.as_deref(),
-        ) {
-            (true, override_value, config_value)
-                if !is_off(override_value) && !is_off(config_value) =>
-            {
-                Some("ro")
-            }
-            (_, override_value, _) => override_value,
+        // `plan` 的只读靠 `ro` 沙箱；它是角色自己的约束，压过 `--no-sandbox` 与 `config.toml` 的 `off`。
+        let sandbox_override: Option<&str> = if readonly_builtin {
+            Some("ro")
+        } else {
+            self.sandbox_override.as_deref()
         };
         let (base_tools, hint, exec) = toolset::build_tools_filtered_with_budget(
             workspace,
@@ -256,7 +249,8 @@ impl AgentFactory {
 
         let roster = self.role_roster();
         let role_tool_names: Vec<String> = child_specs.iter().map(|s| s.name.clone()).collect();
-        let tail = role_tail(role, &role_tool_names, roster.as_deref());
+        let body = role.map(|def| crate::roles::prompt_body(def, exec.has_sandbox()));
+        let tail = role_tail(role, body.as_deref(), &role_tool_names, roster.as_deref());
         let system_prompt = prompt::build_system_prompt_with_tail(
             workspace,
             &specs,
@@ -388,11 +382,6 @@ impl AgentFactory {
         }
         tools
     }
-}
-
-/// 档位文案是不是「显式关沙箱」的两种写法之一。
-fn is_off(value: Option<&str>) -> bool {
-    matches!(value, Some(v) if v.trim().eq_ignore_ascii_case("off"))
 }
 
 #[cfg(test)]
@@ -723,7 +712,7 @@ mod tests {
         let f = factory(&base);
         let built = f.build_role(&ws, Some(&def)).unwrap();
         if !built.exec.has_sandbox() {
-            // 本机无沙箱（无 feature 或 seabox 不可用）⇒ 这条用例不适用（fail-closed 另行覆盖）。
+            // 本机无沙箱（无 feature 或 seabox 不可用）⇒ 这条用例不适用（此时由提示文案兜底）。
             let _ = std::fs::remove_dir_all(&base);
             let _ = std::fs::remove_dir_all(&ws);
             return;
@@ -929,26 +918,77 @@ mod tests {
             "plan 父表仍须以自己的子表为前缀"
         );
 
-        // 有 sandbox feature 的构建：必须拿到 ro 沙箱（无则（如谜题机/无 feature）至少不得不覆写 off）。
+        // 有 sandbox feature 的构建：必须拿到 ro 沙箱。
         #[cfg(feature = "sandbox")]
-        assert!(
-            built.exec.has_sandbox(),
-            "plan 必须拿到沙箱（否则由 fail-closed 拦）"
-        );
+        assert!(built.exec.has_sandbox(), "plan 必须拿到 ro 沙箱");
 
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 用户显式关沙箱（`--no-sandbox` 或 `config.toml` 的 `off`）不被 `plan` 的 `ro` 覆写。
+    /// `plan` 的 `ro` 压过 `--no-sandbox`（`sandbox_override = Some("off")`）：用户显式关沙箱也不让 plan 失去只读。
     #[test]
-    fn plan_does_not_override_explicit_sandbox_off() {
+    fn plan_override_beats_no_sandbox() {
         let _guard = crate::test_env::env_lock();
         let base = unique_dir("plan_off");
         let def = crate::roles::builtin("plan").expect("内置 plan 应存在");
         let f = factory(&base).with_sandbox_override(Some("off".to_string()));
         let built = f.build_role(&base, Some(&def)).unwrap();
-        assert!(!built.exec.has_sandbox(), "off 不得被 ro 覆写 ⇒ 应无沙箱");
+        #[cfg(feature = "sandbox")]
+        assert!(
+            built.exec.has_sandbox(),
+            "plan 的 ro 必须压过 --no-sandbox ⇒ 仍应有沙箱"
+        );
+        // 其余角色遵守 `--no-sandbox`（off 照旧生效）。
+        let general = f.build_role(&base, None).unwrap();
+        assert!(
+            !general.exec.has_sandbox(),
+            "general 必须遵守 off（其他 agent 符合 --no-sandbox）"
+        );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `plan` 拿到沙箱时，`<role>` 正文必须声称「只读沙箱」—— 钉住 `readonly_builtin ⇒ ro` 这条耦合
+    /// （`has_sandbox()` 只判「有沙箱」，`rw` 也会让它为真；若哪天 `ro` 被覆写，这条断言会红）。
+    #[test]
+    fn plan_prompt_claims_only_readonly_sandbox() {
+        let _guard = crate::test_env::env_lock();
+        let base = unique_dir("plan_prompt_ro");
+        let def = crate::roles::builtin("plan").expect("内置 plan 应存在");
+        let built = factory(&base).build_role(&base, Some(&def)).unwrap();
+        if !built.exec.has_sandbox() {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let prompt = built.agent.system_prompt().unwrap_or("");
+        assert!(
+            prompt.contains("read-only sandbox"),
+            "plan 拿到沙箱时正文必须声称只读：{prompt}"
+        );
+        assert!(
+            !prompt.contains("No sandbox is active"),
+            "plan 拿到沙箱时不得走无沙箱文案：{prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `plan` 的提示正文按真实沙箱状态写：有沙箱说 ro，无沙箱说「bash 可写、不要写」。
+    #[test]
+    fn plan_prompt_body_tracks_sandbox_state() {
+        let def = crate::roles::builtin("plan").expect("内置 plan 应存在");
+        let on = crate::roles::prompt_body(&def, true);
+        let off = crate::roles::prompt_body(&def, false);
+        assert!(on.contains("read-only sandbox"), "{on}");
+        assert!(!on.contains("No sandbox"), "{on}");
+        assert!(off.contains("No sandbox is active"), "{off}");
+        assert!(!off.contains("read-only sandbox"), "{off}");
+        assert!(
+            !on.contains("write and edit`) are not available") && !off.contains("denied write"),
+            "无沙箱文案不得提 denied write"
+        );
+        // 非只读角色：正文原样（不加沙箱句）。
+        let reviewer = role_def("reviewer", Some(vec!["read"]));
+        assert_eq!(crate::roles::prompt_body(&reviewer, true), reviewer.prompt);
+        assert_eq!(crate::roles::prompt_body(&reviewer, false), reviewer.prompt);
     }
 
     /// **§5**：角色的 `fixed_prompt_tokens` 与 general 不同值（提示多了 `<role>` + 工具表不同）。

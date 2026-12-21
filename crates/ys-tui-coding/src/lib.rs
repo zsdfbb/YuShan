@@ -64,6 +64,7 @@ pub use run::{TuiError, run};
 pub use theme::{Palette, ThemeKind};
 pub use transcript::{TranscriptLine, replay_lines, summarize_tool_args};
 pub use view::{
-    AgentView, CodingView, GoalView, LoopView, ModelEntry, PANEL_RUNNING_MAX, PANEL_TODO_MAX,
-    PanelView, ProviderEntry, RowMark, RunningLine, SearchBackendEntry, SkillEntry, TodoLine,
+    AgentEntry, AgentView, CodingView, GoalView, LoopView, ModelEntry, PANEL_RUNNING_MAX,
+    PANEL_TODO_MAX, PanelView, ProviderEntry, RowMark, RunningLine, SearchBackendEntry, SkillEntry,
+    TodoLine,
 };

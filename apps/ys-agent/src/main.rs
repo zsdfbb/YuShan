@@ -3637,24 +3637,6 @@ struct StartupAssembly {
     backgrounds: Option<BackgroundContext>,
 }
 
-/// 启动期只读角色检查：拿不到沙箱就 fail-closed（不进回合）。
-fn ensure_readonly_role_has_sandbox(
-    role: Option<&crate::roles::RoleDef>,
-    exec: &ys_tools_basic::Exec,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(def) = role else {
-        return Ok(());
-    };
-    if crate::roles::is_readonly_builtin(&def.name) && !exec.has_sandbox() {
-        return Err(format!(
-            "沙箱不可用 —— 不能以 {} 启动（只读角色依赖沙箱保证不写工作区）",
-            def.name
-        )
-        .into());
-    }
-    Ok(())
-}
-
 /// 装配工厂与 agent（工具表 / `working_dir` / system prompt 三者同源于 `workspace`），并汇总启动期提示。
 #[allow(clippy::too_many_arguments)]
 fn assemble_startup(
@@ -3732,9 +3714,6 @@ fn assemble_startup(
         tool_specs,
         ..
     } = factory.build_role(&workspace, start_role_def)?;
-
-    // 只读内置角色拿不到沙箱 ⇒ 启动即失败（不进回合）。
-    ensure_readonly_role_has_sandbox(start_role_def, &exec)?;
 
     // 启动期提示合并成一条（多行、绝不互相覆盖）：TUI → `Outbound::Output`，`-p` / `--json` → stderr。
     let memory_hint = memory.as_ref().and_then(|store| store.take_degraded_hint());

@@ -146,8 +146,8 @@ agent      general
 | **D1** | 内置角色放 `roles.rs` 的 `const` 表，**不注入**磁盘扫描结果 | 扫描结果继续只代表磁盘；派发面（只看 `roles::find`）因此天然不含 `plan`，不用额外闸门 |
 | **D2** | 主面解析 `find_main`（内置 → 磁盘），派发面继续 `roles::find`（磁盘） | 两个面各有唯一入口，不是两个都可以混用的 `find` |
 | **D3** | 只读 = 不改**工作区**：工具表去 `write`/`edit` + `Exec` 固定 `ro` 档 + **角色专属地减 4 个追加段**（`remember` + 三个 `subagent_*`） | `remember` 写 `<workspace>/.yushan/memory/MEMORY.md`（工作区内）；子 agent 的 `write`/`edit` 不经沙箱 ⇒ 留着就是假只读 |
-| **D4** | `sandbox = "off"`（`config.toml` 或 `--no-sandbox`）**不被 `plan` 覆盖**，交给 fail-closed 报错 | 两个入口都是用户显式关沙箱（`sandbox_config` / `sandbox_override`），不能静默造一个沙箱 |
-| **D5** | fail-closed 三处：启动、`/agent` 切换、`/resume`（换工作区/恢复角色） | 判据唯一：`plan` 生效且 `built.exec.sandbox().is_none()` |
+| **D4** | ~~`sandbox = "off"` 不被 `plan` 覆盖~~ → **2026-12-21 修订：`plan` 的 `ro` 压过 `off`**（`config.toml` 与 `--no-sandbox` 同） | 用户裁定：无沙箱环境里 `plan` 没有意义；其余角色仍遵守 off |
+| **D5** | ~~fail-closed 三处~~ → **2026-12-21 修订：三处 fail-closed 删除** | `plan` 恒 `ro`；真拿不到沙箱时由提示文案说明「`bash` 可写、别写」 |
 | **D6** | `plan` 不进 `<available_agents>`；进 `AgentView.order` | 只读子 agent 已有 `explore`；列出 `plan` 会诱导派发一个残缺角色（子表无追加段） |
 | **D7** | TUI 状态行与 `/status` **恒显示**主 agent（`general` 也显示） | 用户明确要求「也需要展示当前的主agent是谁」；同改两个测试锚与 N9 |
 | **D8** | `RoleDef.path` 复用为非磁盘 locator `builtin:plan`，**不加新字段** | `<role source="…">` 零改动；不为一个角色动 `RoleDef` 的所有构造点 |
@@ -255,7 +255,7 @@ Config.current_agent (None = general)
 
 | 风险 | 影响 | 触发条件 | 处置 |
 |---|---|---|---|
-| `--no-sandbox` / `sandbox="off"` / 无沙箱环境下 `plan` 不可用 | 用户切不过去、`--agent plan` 退出 | 用户显式关沙箱 / 无 seabox 平台 / feature 关闭 | 设计意图（Q8 fail-closed）；回显说清原因；`general` 照常 |
+| ~~`--no-sandbox` / `sandbox="off"` / 无沙箱环境下 `plan` 不可用~~ → **已作废**（2026-12-21）：`plan` 的 `ro` 压过 off，三处 fail-closed 删除 | — | — | 无沙箱时 `bash` 不再被拦，提示正文改说「不要写」 |
 | `plan` 仍能 `webfetch` 落盘到 `[paths].fetched` | 用户误读「只读 = 一切不写」 | 模型用 `webfetch` | 工作区外（`[paths]` 可被用户配到工作区内 ⇒ 文档写清该例外）；`plan` 正文与文档明写范围 = 工作区文件 |
 | `plan` 正文说「Tools available to this role … Calls outside this set are rejected」而实际还有 `bash_bg` / `todo` | 文案与工具面小不一致 | 模型用 `todo` | 与既有磁盘角色同形态（既存问题，非本轮引入）；`todo` 写会话目录（工作区外） |
 | 窄终端状态行恒多 `agent general` 一段 | 更早剥掉 `model` 段 | 宽度 < 全部段之和 | 段序在 `[goal]` 后、`model` 前，剥尾仍先掉 model；更新宽度单测 |
@@ -305,7 +305,7 @@ Config.current_agent (None = general)
 
 **契约影响**：`fp_parent` 与「每个角色父表含追加段」（`assembly.rs:798`）测的是磁盘/合成角色，**不动**；`plan` 另行断言自己的父表形状。保留 `todo`（写会话目录，工作区外）与 `bash_bg`（同一份 `ro` `Exec`）。**否决「只靠提示约束」**：工具面无强制力。**否决「不动追加段」**（初稿）：如上也。
 
-### D4 `off` 不被 `plan` 覆盖（两个入口都要看）
+### D4 ~~`off` 不被 `plan` 覆盖~~ → **`plan` 的 `ro` 压过 `off`**（2026-12-21 修订）
 
 用户显式关沙箱时 `plan` 必须 fail-closed 而不是偷偷替他开一个。**两个入口**：`sandbox_override`（`--no-sandbox`，`assembly.rs:225`）与 `sandbox_config`（`config.toml` 的 `sandbox`，`config.rs:489`）—— 后者走 `resolve_policy(over, config)` 的 `config` 位，而 `over` 优先（`launch.rs:19-39`），所以**只看 override 会被 `config=off` 绕过**。任一为 `off` ⇒ 不钉 `ro`。
 

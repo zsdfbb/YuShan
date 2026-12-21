@@ -372,26 +372,14 @@ pub fn handle_key(
             app.selection.clear();
             scroll(app, width, height, -page_rows(app, width, height))
         }
-        // Tab：空输入且不在回合中 ⇒ 轮转角色；否则输入以 `/` 开头时开补全浮层（无命中或非 `/` 开头 = no-op）。
+        // Tab：输入以 `/` 开头时开补全浮层（无命中或非 `/` 开头 = no-op）。
         KeyCode::Tab => {
-            if app.input.text.is_empty() {
-                if app.is_turning {
-                    app.transcript
-                        .push(crate::transcript::TranscriptLine::System(
-                            "已请求切换，将在本回合结束后生效…".into(),
-                        ));
-                    app.follow = true;
-                    return;
-                }
-                if let Some(next) = app.view.agent.next_in_rotation().map(str::to_owned) {
-                    send_request(app, requests, Request::SetAgent { name: Some(next) });
-                }
-                return;
-            }
             if let Some(state) = completion::open_with_skills(&app.input.text, &app.view.skills) {
                 app.completion = Some(state);
             }
         }
+        // Shift+Tab：空输入时按清单顺序轮转主 agent（回合中只排队，不发请求）。
+        KeyCode::BackTab => handle_rotate_agent(app, requests),
         // ⌥b / ⌥f：readline 的词移动别名（Terminal.app 把 ⌥← 发成 `ESC b`，与 `Left + ALT` 同源不同形）。
         KeyCode::Char('b') if alt => app.input.cursor_word_left(),
         KeyCode::Char('f') if alt => app.input.cursor_word_right(),
@@ -725,6 +713,26 @@ fn send_request(app: &mut App, requests: &Sender<Request>, req: Request) {
         // app 线程已消失 —— 没有对话对象了，收摊（恢复仍由 run 无条件执行）
         app.should_quit = true;
     }
+}
+
+/// Shift+Tab 的轮转：空输入时按清单顺序切主 agent；回合中只排队，不清空输入。
+fn handle_rotate_agent(app: &mut App, requests: &Sender<Request>) {
+    if !app.input.text.is_empty() {
+        return;
+    }
+    if app.is_turning {
+        app.transcript
+            .push(crate::transcript::TranscriptLine::System(
+                "已请求切换，将在本回合结束后生效…".into(),
+            ));
+        app.follow = true;
+        return;
+    }
+    let Some(next) = app.view.agent.next_in_rotation() else {
+        return;
+    };
+    let name = next.map(str::to_owned);
+    send_request(app, requests, Request::SetAgent { name });
 }
 
 /// 回合中插话：投 `Boundary::Steer` 给 `BasicLoop` 的**轮边界**（`try_send` 满则 `blocking_send`，绝不静默丢掉用户输入）。
@@ -3200,23 +3208,29 @@ mod tests {
         assert!(ch.next_request().is_none(), "开浮层不发请求");
     }
 
-    // ---- 空输入 Tab 轮转角色 ----
+    // ---- 空输入 Shift+Tab 轮转主 agent ----
 
     fn app_with_agents(current: Option<&str>, order: &[&str]) -> App {
         let mut a = app();
         a.view.agent = crate::view::AgentView {
             current: current.map(str::to_string),
-            order: order.iter().map(|s| s.to_string()).collect(),
+            agents: order
+                .iter()
+                .map(|s| crate::view::AgentEntry {
+                    name: (*s).to_string(),
+                    description: format!("{s} role"),
+                })
+                .collect(),
         };
         a
     }
 
-    /// 空输入 + 非回合中按 Tab ⇒ 轮转到下一个自定义角色（发 `SetAgent`）。
+    /// 空输入 + 非回合中按 Shift+Tab ⇒ 按清单顺序轮转（发 `SetAgent`），末项之后回 general（`None`）。
     #[test]
-    fn test_tab_empty_input_rotates_agent() {
+    fn test_back_tab_empty_input_rotates_agent() {
         let ch = channels();
         let mut a = app_with_agents(None, &["general", "a", "b"]);
-        key(&mut a, &ch, KeyCode::Tab);
+        key(&mut a, &ch, KeyCode::BackTab);
         assert_eq!(
             ch.next_request(),
             Some(Request::SetAgent {
@@ -3224,11 +3238,11 @@ mod tests {
             }),
             "general → a"
         );
-        assert!(a.completion.is_none(), "空输入不升补全浮层");
+        assert!(a.completion.is_none(), "轮转不升补全浮层");
 
         let ch = channels();
         let mut a = app_with_agents(Some("a"), &["general", "a", "b"]);
-        key(&mut a, &ch, KeyCode::Tab);
+        key(&mut a, &ch, KeyCode::BackTab);
         assert_eq!(
             ch.next_request(),
             Some(Request::SetAgent {
@@ -3236,16 +3250,36 @@ mod tests {
             }),
             "a → b"
         );
+
+        let ch = channels();
+        let mut a = app_with_agents(Some("b"), &["general", "a", "b"]);
+        key(&mut a, &ch, KeyCode::BackTab);
+        assert_eq!(
+            ch.next_request(),
+            Some(Request::SetAgent { name: None }),
+            "b 之后回到 general"
+        );
     }
 
-    /// 只有一个角色（无自定义）⇒ 空输入 Tab **不发请求**、不写 transcript。
+    /// 空输入按 Tab **不切 agent**（轮转已搬到 Shift+Tab），也不升浮层。
     #[test]
-    fn test_tab_empty_input_without_custom_role_sends_nothing() {
+    fn test_tab_empty_input_does_not_rotate_agent() {
+        let ch = channels();
+        let mut a = app_with_agents(Some("a"), &["general", "a", "b"]);
+        key(&mut a, &ch, KeyCode::Tab);
+        assert!(ch.next_request().is_none(), "Tab 不得再切 agent");
+        assert!(a.completion.is_none(), "空输入不升补全浮层");
+        assert!(a.transcript.is_empty(), "{:?}", a.transcript);
+    }
+
+    /// 只有一个角色（无自定义）⇒ 空输入 Shift+Tab **不发请求**、不写 transcript。
+    #[test]
+    fn test_back_tab_empty_input_without_custom_role_sends_nothing() {
         for order in [vec![], vec!["general"]] {
             let ch = channels();
             let mut a = app_with_agents(None, &order);
-            key(&mut a, &ch, KeyCode::Tab);
-            assert!(ch.next_request().is_none(), "无自定义角色不轮转");
+            key(&mut a, &ch, KeyCode::BackTab);
+            assert!(ch.next_request().is_none(), "无可轮转项不发请求");
             assert!(
                 a.transcript.is_empty(),
                 "不得多出提示行：{:?}",
@@ -3254,13 +3288,13 @@ mod tests {
         }
     }
 
-    /// 回合中按空输入 Tab ⇒ **不轮转、不发请求**，只写一行「已请求切换…」系统行。
+    /// 回合中按空输入 Shift+Tab ⇒ **不轮转、不发请求**，只写一行「已请求切换…」系统行。
     #[test]
-    fn test_tab_empty_input_while_turning_queues_without_rotating() {
+    fn test_back_tab_empty_input_while_turning_queues_without_rotating() {
         let ch = channels();
         let mut a = app_with_agents(Some("a"), &["general", "a", "b"]);
         a.is_turning = true;
-        key(&mut a, &ch, KeyCode::Tab);
+        key(&mut a, &ch, KeyCode::BackTab);
         assert!(ch.next_request().is_none(), "回合中不轮转、不发请求");
         assert_eq!(
             a.view.agent.current.as_deref(),
@@ -3272,6 +3306,17 @@ mod tests {
             "{:?}",
             a.transcript
         );
+    }
+
+    /// 输入非空时 Shift+Tab 不切 agent（避免与输入编辑抢键）。
+    #[test]
+    fn test_back_tab_with_input_does_nothing() {
+        let ch = channels();
+        let mut a = app_with_agents(Some("a"), &["general", "a", "b"]);
+        a.input.insert_str("草稿");
+        key(&mut a, &ch, KeyCode::BackTab);
+        assert!(ch.next_request().is_none(), "输入非空不得切 agent");
+        assert_eq!(a.input.text, "草稿", "输入框不得被动");
     }
 
     // ---- 输入框选区与按视觉行移动（Ctrl+A 全选 → 退格清空；Shift+方向 扩选） ----

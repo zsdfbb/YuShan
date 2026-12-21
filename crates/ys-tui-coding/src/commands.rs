@@ -148,7 +148,7 @@ static COMMANDS: [CommandSpec; 22] = [
     },
     CommandSpec {
         name: "agent",
-        description: "切换主 agent（无参时浮层选择）",
+        description: "切换主 agent（无参列出清单）",
         arg_hint: Some("[name]"),
     },
 ];
@@ -198,6 +198,8 @@ pub enum LocalAction {
     GoalStatus,
     /// `/theme <name>`：**已解析**的主题；携带 [`ThemeKind`] 而不是 `String`，非法输入已在解析时落成 [`Self::Hint`]（无参走浮层）。
     Theme(ThemeKind),
+    /// 无参 `/agent`：打印当前主 agent 与全部可选清单（不发请求；切角色靠 `/agent <name>`）。
+    AgentList,
     /// 本地提示（未知命令 / 参数错误）—— 文本原样进 transcript。
     Hint(String),
 }
@@ -215,8 +217,6 @@ pub enum PromptKind {
     PickSession,
     /// 选主题 → `Request::SetTheme { theme }`；**不走 [`crate::prompter::resolve_prompt`]**（主题浮层要实时预览，而 `Prompter::select` 结构上拿不到逐键）。
     PickTheme,
-    /// 选 agent → `Request::SetAgent { name }`（选中即切，**不是**回填）。
-    PickAgent,
 }
 
 /// 解析一次提交的输入：非 `/` 开头 ⇒ 普通消息，`!` 开头 ⇒ 本机 shell 直执行，未知 `/xxx` ⇒ 本地提示；**不认识 skill**（等价于 [`parse_with_skills`]`(input, &[])`）。
@@ -371,10 +371,10 @@ fn parse_model(args: &[&str], arg: &dyn Fn() -> String) -> Action {
     }
 }
 
-/// `/agent [<名字>]`：有参直发（`general` 是合法名字，发 `Some("general")` 由 app 侧归一）；无参开浮层。
+/// `/agent [<名字>]`：有参直发（`general` 是合法名字，发 `Some("general")` 由 app 侧归一）；无参列清单。
 fn parse_agent(args: &[&str], arg: &dyn Fn() -> String) -> Action {
     if args.is_empty() {
-        Action::Prompt(PromptKind::PickAgent)
+        Action::Local(LocalAction::AgentList)
     } else {
         Action::Request(Request::SetAgent { name: Some(arg()) })
     }
@@ -555,7 +555,7 @@ impl KeyGroup {
 }
 
 /// 键位表 —— **`/keybind` 与 `/help` 的唯一真源**（条目顺序即显示顺序）；不列 `⌘` 组合（终端自己消费）与 `⌥+↓`（发 `ESC[B`，与普通 `↓` 同形）。
-static KEYBINDINGS: [KeyBinding; 24] = [
+static KEYBINDINGS: [KeyBinding; 25] = [
     KeyBinding {
         keys: "← / →",
         action: "移动输入光标（Ctrl 或 ⌥ + ←/→ 按词移动；⌥b / ⌥f 同义）",
@@ -619,6 +619,12 @@ static KEYBINDINGS: [KeyBinding; 24] = [
     KeyBinding {
         keys: "Tab",
         action: "补全浮层（输入以 `/` 开头时）；浮层内 Tab/Enter 填入、↑↓ 选择",
+        group: KeyGroup::Submit,
+        note: None,
+    },
+    KeyBinding {
+        keys: "Shift+Tab",
+        action: "空输入时按清单顺序切到下一个主 agent（回合中只排队）",
         group: KeyGroup::Submit,
         note: None,
     },
@@ -768,7 +774,8 @@ const KEY_HELP_BRIEF: &str = "键位（完整表：/keybind）：
   Ctrl+D             退出；Esc 取消回合 / 清空输入
   Ctrl+Z             退回后台（fg 回前台）
   Ctrl+L             整屏重画（画面被外部输出冲乱时用）
-  Tab                补全浮层";
+  Tab                补全浮层
+  Shift+Tab          空输入时按清单顺序切下一个主 agent";
 
 /// `/help` 的正文（**含 skill 段**）：**只列 `/<command>`，不列 description**（真实语料的长句会把命令索引变成正文倾倒）。
 pub fn help_text_with_skills(skills: &[SkillEntry]) -> String {
@@ -1076,6 +1083,7 @@ pub fn apply_local(app: &mut App, action: LocalAction) {
             app.set_theme(kind);
             format!("theme: {}", kind.name())
         }
+        LocalAction::AgentList => app.view.agent.list_text(),
         LocalAction::Hint(text) => text,
     };
     app.transcript.push(TranscriptLine::System(text));
@@ -1174,7 +1182,7 @@ mod tests {
                     path: Some(PathBuf::from("a.jsonl")),
                 }),
             ),
-            ("/agent", Action::Prompt(PromptKind::PickAgent)),
+            ("/agent", Action::Local(LocalAction::AgentList)),
             (
                 "/agent reviewer",
                 Action::Request(Request::SetAgent {
@@ -2644,11 +2652,11 @@ mod tests {
         assert!(!a.panel_visible, "快照不得覆盖运行期开关（关态）");
     }
 
-    /// `/agent <name>` 直发 `SetAgent { name: Some(原话) }`；无参（含纯空白）走浮层。
+    /// `/agent <name>` 直发 `SetAgent { name: Some(原话) }`；无参（含纯空白）打印清单。
     #[test]
     fn parse_agent_command() {
-        assert_eq!(parse("/agent"), Action::Prompt(PromptKind::PickAgent));
-        assert_eq!(parse("/agent   "), Action::Prompt(PromptKind::PickAgent));
+        assert_eq!(parse("/agent"), Action::Local(LocalAction::AgentList));
+        assert_eq!(parse("/agent   "), Action::Local(LocalAction::AgentList));
         assert_eq!(
             parse("/agent reviewer"),
             Action::Request(Request::SetAgent {
@@ -2662,6 +2670,36 @@ mod tests {
             }),
             "general 是合法名字（归一由 app 侧做）"
         );
+    }
+
+    /// `/agent` 无参不得发请求；本地动作写进 transcript 的就是清单正文（含当前与用法行）。
+    #[test]
+    fn agent_list_is_local_and_prints_the_roster() {
+        let mut a = app();
+        a.view.agent = crate::view::AgentView {
+            current: Some("plan".into()),
+            agents: vec![
+                crate::view::AgentEntry {
+                    name: "general".into(),
+                    description: "General-purpose coding agent".into(),
+                },
+                crate::view::AgentEntry {
+                    name: "plan".into(),
+                    description: "Read-only planner".into(),
+                },
+            ],
+        };
+        let before = a.transcript.len();
+        apply_local(&mut a, LocalAction::AgentList);
+        assert_eq!(a.transcript.len(), before + 1, "应写一条 System 行");
+        let Some(TranscriptLine::System(line)) = a.transcript.last() else {
+            panic!("应写 System 行");
+        };
+        assert!(line.starts_with("agent: plan"), "{line}");
+        assert!(line.contains("General-purpose coding agent"), "{line}");
+        assert!(line.contains("Read-only planner"), "{line}");
+        assert!(line.contains("[current]"), "{line}");
+        assert!(line.contains("用法：/agent <name>"), "{line}");
     }
 
     /// `/agent` 在命令表里、带 `[name]` 提示；`/help` 与补全浮层同源自动包含它。
@@ -2690,7 +2728,16 @@ mod tests {
         let view = CodingView {
             agent: crate::view::AgentView {
                 current: Some("reviewer".into()),
-                order: vec!["general".into(), "reviewer".into()],
+                agents: vec![
+                    crate::view::AgentEntry {
+                        name: "general".into(),
+                        description: "General".into(),
+                    },
+                    crate::view::AgentEntry {
+                        name: "reviewer".into(),
+                        description: "Review".into(),
+                    },
+                ],
             },
             ..CodingView::for_test()
         };

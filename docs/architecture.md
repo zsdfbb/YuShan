@@ -846,6 +846,7 @@ app 先发 `Outbound::RequestStarted`，TUI 据此点亮在飞位（`command_in_
 | `/resume [id]` | 无参时**浮层选择**（会话列表，Esc 取消）；有参**直切** | `ListSessions` / `ResumeSession` |
 | `/compact` | 空闲 ⇒ 立即压；**回合中 ⇒ 改投 `Boundary::Compact`**，下一个轮边界执行（ADR-0052） | `Compact` |
 | `/export [path]` | — | `Export` |
+| `/agent [name]` | 无参打印当前与全部可选（`name` + `description` + `[current]`）；有参直发（`general` 归一回 general） | `SetAgent` |
 
 **`Prompter` trait 保留**：`select` / `text` 是「选择器可测」的答案。**决策逻辑**抽在纯函数
 `resolve_prompt(PromptKind, &dyn Prompter, &CodingView)` 里，单测注入 `FakePrompter`；TUI 实现

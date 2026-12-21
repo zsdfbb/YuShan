@@ -223,11 +223,14 @@ pub fn build_view_with_loop(
     view
 }
 
-/// 当前角色的视图投影：`current: None` = `general`；`order` = `roles::available`（`general` + 自定义按名升序）。
+/// 当前角色的视图投影：`current: None` = `general`；`agents` = `roles::agent_list`（`general` 首位 + 内置 + 自定义按名升序）。
 pub fn agent_view(cfg: &Config, roles: &[crate::roles::RoleDef]) -> ys_tui_coding::AgentView {
     ys_tui_coding::AgentView {
         current: cfg.current_agent.clone(),
-        order: crate::roles::agent_order(roles),
+        agents: crate::roles::agent_list(roles)
+            .into_iter()
+            .map(|(name, description)| ys_tui_coding::AgentEntry { name, description })
+            .collect(),
     }
 }
 

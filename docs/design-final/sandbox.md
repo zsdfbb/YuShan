@@ -114,7 +114,7 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 | 变量 | 取值 | 语义 |
 |---|---|---|
 | `~/.yushan/config.toml` 的 `sandbox` 键 | `rw`（默认）/ `ro` / `off` | 档位；trim + 小写归一；空串视为未设；非法值 / 非字符串丢弃并记一行日志并回落 `rw` |
-| CLI `--no-sandbox` | ⇒ `over = Some("off")` | 优先级最高（压过 `config.toml` 的 `sandbox`）；不进 `--help` 之外任何输出 |
+| CLI `--no-sandbox` | ⇒ `over = Some("off")` | 优先级最高（压过 `config.toml` 的 `sandbox`），但**只读内置角色 `plan` 除外** —— 它恒 `ro`；不进 `--help` 之外任何输出 |
 
 `off` 是用户显式要求 ⇒ 直通且**不出**任何提示（`launch.rs:286`、`toolset.rs:888` 的用例夹住）。
 

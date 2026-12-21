@@ -59,7 +59,9 @@
 
 ## 3. 有意不做
 
-- 普通模式的「无清单提醒」（只有 `/goal` 模式有）—— 已记入 `docs/TODO.md`。
+- 普通模式的「无清单提醒」（只有 `/goal` 模式有）—— 不做：系统提示词里的 `slot::TODO_MAINTAIN`
+  （`tool_prompts.rs:427`）已在开工处要求写清单；每回合尾插提醒走 `Role::Harness` 不命中缓存，
+  成本不值得。
 - 禁用词表的源码扫描测试 —— `docs/arch/prompt-delivery/notes.md` §6 立场：为文风偏好建测试是
   个立场问题，未做。
 

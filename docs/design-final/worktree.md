@@ -87,7 +87,8 @@ linked worktree 内返回**树根**，派生落点会多一层错名，`worktree
    `worktree.rs:50-54`）。
 7. **`create` 建完即启动（U6）**。设计稿让 `create` 成功后提示「下一步：`worktree attach <name>`」
    再早退；实际改为**建树后直接以新树为工作区启动**。落点：`parse_worktree` 的 `create` / `attach`
-   合并为 `parse_worktree_binding`（按动词名分派，共用 `parse_mode_tail` 与 `-` 开头守卫）；
+   合并为 `parse_worktree_binding`（按动词名分派，共用 `parse_mode_tail`）；`parse_mode_tail` 与顶层共用
+  表驱动的 `scan_flags`（`FLAG_TABLE` 为唯一真值，白名单不再硬编码）；
    `main` 里 `Create` 臂与 `Attach` 臂同样注入 `config.cwd` / 名字 / 路径；`run_worktree_early`
    只剩 `List` / `Remove`。两个必要的配套：
    - **告知行并入启动期提示**（`worktree_created_note` → `with_worktree_note`）而不是直写 stderr

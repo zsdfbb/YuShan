@@ -7,6 +7,11 @@
 
 ### 修复
 
+- **Linux：`rw` 预设补上 `Refer`**（`expand_perm`）。缺它时跨目录树的 `rename`/`link` 被内核拒并回
+  EXDEV（“无效的跨设备链接”，实际并未跨设备），直接后果是 `cargo build` 这类「写临时目录 → rename
+  到位」的工具在沙箱里跑不起来。`ro` 不跟着变宽（它仍无写权限也无 `Refer`）。
+- **`Refer` 按 ABI 裁剪**：`build_ruleset` 把未授予权限位与「本内核支持的位集」做交集，
+  旧内核（ABI v1，无 `Refer`）上不再因为规则里多了一个新位而 `add_rule` 报 EINVAL。
 - **Linux 的 `classify_output` 补 stderr 判据**：真实 `sh`/`touch` 被 Landlock 拒时退 1/2（不是 126），
   只靠退出码认不出。现在 `LinuxSandbox::classify_output` 降级为 `Ok`/`Program` 时再扫 stderr：
   英文 `Permission denied` / `Operation not permitted` 两条固定匹配，加生效 locale

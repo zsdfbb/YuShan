@@ -179,6 +179,10 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 10. **Linux 侧未实测**：`ys-seabox check`、`/dev/null:rw` 单文件 Landlock 规则是否生效（Landlock 是 path-beneath）
     仍需在 Linux 机器 / CI 上确认；`build_config_linux_has_baseline_and_workspace_rules`（`launch.rs:893`）
     只断言规则集含四锚与权限位，不验内核行为。macOS 侧 `spike.md` 已实测（5/6 步 PASS，Linux 步 SKIP）。
+    **2026-12-22 补（Linux ABI v7 实测）**：跨目录树 `rename`/`link` 在 `rw` 档需要 `Refer` ——
+    缺它时内核回 EXDEV（“无效的跨设备链接”），直接后果是 `cargo build` 这类「写临时目录 → rename 到位」
+    的工具跑不起来。已把 `Refer` 收进 `rw` 预设（`ro` 不变宽），且 `build_ruleset` 按 ABI 裁剪未授予权限位
+    （ABI v1 无 `Refer`，不裁会 `add_rule` 报 EINVAL）。
 
 ## 测试覆盖（S3 层，`#[cfg(feature = "sandbox")]`）
 
@@ -189,9 +193,10 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 | `launch.rs` | `build_config_linux_has_baseline_and_workspace_rules` / `build_config_macos_preset_workspace_and_write_roots` | 四锚规则 + preset/写根 |
 | `launch.rs` | `detect_then_spawn_echo_under_sandbox` / `sandbox_piped_stdin_is_closed_so_reader_exits` / `sandbox_fds_target_stdin_is_devnull_so_reader_exits` | 沙箱内 spawn、stdin 关写端 / `/dev/null` |
 | `bash.rs` | `sandbox_denies_write_outside_workspace` / `sandbox_allows_write_inside_workspace` | `ro` 外写有 `sandbox denied:`；`rw` 内写无 |
+| `bash.rs` | `sandbox_allows_cross_directory_link` | `rw` 能跨目录树 `link`（需 `Refer`）。用 `ln` 而不用 `mv`：`mv` 遇 EXDEV 会回退成复制+删原件而报成功（假绿） |
 | `bash.rs` | `sandbox_large_output_keeps_only_the_tail` / `sandbox_timeout_kills_and_reaps_the_child` / `sandbox_timeout_hands_off_to_background_when_mounted` / `sandbox_abort_kills_the_process_group` / `sandbox_env_has_path_home_tmpdir_and_tmpdir_is_writable` | M2/M3/M4/M5 |
 | `bg_tools.rs` | `a_sandboxed_bg_command_runs_and_writes_its_output_file` / `a_sandboxed_bg_command_cannot_write_outside_the_workspace_in_ro` | U5 后台沙箱路径 |
-| `ys-agent` | `sandbox_hint_is_merged_into_returned_hint` / `sandbox_config_value_reaches_detect` / `bash_tool_in_table_runs_under_sandbox`（`toolset.rs`）、`parent_bash_runs_under_sandbox`（`assembly.rs:625`）、`run_shell_tool_runs_under_sandbox`（`app_loop.rs:8324`） | 提示并入、config 值到达、父表 / `! command` 都挂上沙箱 |
+| `ys-agent` | `sandbox_hint_is_merged_into_returned_hint` / `sandbox_config_value_reaches_detect` / `bash_tool_in_table_runs_under_sandbox`（`toolset.rs`）、`parent_bash_runs_under_sandbox`（`assembly.rs:625`）、`parent_bash_can_link_across_dirs_under_sandbox`、`run_shell_tool_runs_under_sandbox`（`app_loop.rs:8324`） | 提示并入、config 值到达、父表 / `! command` 都挂上沙箱、`rw` 档能跨目录 link |
 | `config.rs` | `test_sandbox_parsed_from_config` / `test_sandbox_invalid_value_logs` / `test_sandbox_policy_reads_config` | 档位解析、非法值记日志、`sandbox_policy()` |
 | `ys-seabox` | `classify_output_test.rs`（6 条） | macOS marker / 0 退出仍 `Denied` / 65 两态 / 1 无 marker |
 

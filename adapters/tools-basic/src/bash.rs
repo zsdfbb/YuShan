@@ -2606,6 +2606,51 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// **回归**：`rw` 档必须能跨目录树 `rename`/`link`（需 `Refer`）。
+    ///
+    /// 缺 `Refer` 时内核回 EXDEV（“无效的跨设备链接”，实际并未跨设备），
+    /// 症状是 `cargo build` 这类「写临时目录 → rename 到位」的工具当场挂。
+    ///
+    /// 用 `ln` 而**不用 `mv`**：`mv` 遇 EXDEV 会回退成「复制 + 删原件」而报成功，
+    /// 那条命令永远绿（假绿 — 它根本没走 `rename(2)`）。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_allows_cross_directory_link() {
+        let dir = test_dir();
+        let from = dir.join("from");
+        let to = dir.join("to");
+        tokio::fs::create_dir_all(&from).await.unwrap();
+        tokio::fs::create_dir_all(&to).await.unwrap();
+        let Some(exec) = sandboxed_exec(&dir, "rw").await else {
+            return;
+        };
+        let tool = BashTool::new(dir.clone()).with_exec(exec);
+
+        let command = format!(
+            "echo x > '{from}/f' && ln '{from}/f' '{to}/f' && echo LINKED",
+            from = from.display(),
+            to = to.display()
+        );
+        let result = tokio::time::timeout(
+            TOOL_CALL_GUARD,
+            tool.call(json!({ "command": command }), make_ctx()),
+        )
+        .await
+        .expect("跨目录硬链接不得挂起")
+        .expect("跨目录硬链接走结果，不是 ToolError");
+
+        assert!(
+            result.content.contains("LINKED"),
+            "rw 档必须放行跨目录 link（缺 Refer ⇒ EXDEV）；实际：{}",
+            result.content
+        );
+        assert!(
+            to.join("f").exists(),
+            "link 必须真的生效（目标目录里要有文件）"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     /// 10 MiB 输出 ⇒ 只保留尾 2 MiB（有界尾部收集器生效，落盘也只是尾部）。
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]

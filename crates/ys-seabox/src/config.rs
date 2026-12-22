@@ -713,6 +713,8 @@ pub fn expand_perm(s: &str) -> Vec<LandlockPerm> {
             LandlockPerm::MakeReg,
             LandlockPerm::MakeSym,
             LandlockPerm::Truncate,
+            // 缺它会拒绝跨目录树的 rename/link（内核报 EXDEV）：`cargo` 写归档、git 换 index 都靠它。
+            LandlockPerm::Refer,
         ],
         "rwx" => vec![
             LandlockPerm::Execute,
@@ -802,6 +804,27 @@ mod tests {
         assert!(perms.contains(&LandlockPerm::IoctlDev));
         assert!(perms.contains(&LandlockPerm::MakeSock));
         assert!(perms.contains(&LandlockPerm::WriteFile));
+    }
+
+    /// `rw` 必须含 `Refer`：缺它则跨目录 `rename`/`link` 被内核拒（EXDEV），`cargo` 写归档就失败。
+    /// 钉住两点：`Refer` 在集内，且它**不是** `all` 独有的（只有 `all` 有 = 这个 bug）。
+    #[test]
+    fn test_expand_perm_rw_includes_refer() {
+        let perms = expand_perm("rw");
+        assert!(
+            perms.contains(&LandlockPerm::Refer),
+            "rw 缺 Refer ⇒ 跨目录 rename/link 会被拒（EXDEV）"
+        );
+        for p in [
+            LandlockPerm::WriteFile,
+            LandlockPerm::RemoveDir,
+            LandlockPerm::MakeDir,
+            LandlockPerm::Truncate,
+        ] {
+            assert!(perms.contains(&p), "rw 原有的写权限不得丢：缺 {p:?}");
+        }
+        // `ro` 不得因此变宽：它没有写权限，也没有 Refer。
+        assert!(!expand_perm("ro").contains(&LandlockPerm::Refer));
     }
 
     #[test]

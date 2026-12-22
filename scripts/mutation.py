@@ -48,6 +48,7 @@ GROUPS = (
     "plugin",
     "cross-provider",
     "plan",
+    "sandbox",
 )
 
 # 测试命令模板：`{pkg}` 由 `Mutant.package` 填，其余原样。
@@ -123,6 +124,7 @@ PROVIDER = "apps/ys-agent/src/provider.rs"
 CONFIG = "apps/ys-agent/src/config.rs"
 SUBAGENT = "apps/ys-agent/src/subagent.rs"
 PLUGIN_FIBER = "crates/ys-plugin/src/fiber.rs"
+SEABOX_CONFIG = "crates/ys-seabox/src/config.rs"
 PLUGIN_CONTEXT = "crates/ys-plugin/src/context.rs"
 PLUGIN_EFFECT = "crates/ys-plugin/src/effect.rs"
 PLUGIN_EVENTS = "crates/ys-plugin/src/events.rs"
@@ -1805,6 +1807,38 @@ PLAN_GROUP: list[Mutant] = [
 ]
 
 
+# ─────────────────── sandbox：`rw` 预设的 `Refer` 一族 ───────────────────
+SANDBOX_GROUP: list[Mutant] = [
+    Mutant(
+        group="sandbox",
+        package="ys-tools-basic",
+        name="① `rw` 丢失 `Refer`：跨目录 rename/link 返回 EXDEV",
+        desc="`Refer` 只在 `all` 里 ⇒ `rw` 档下跨目录树的 rename/link 被内核拒（EXDEV，实际并未跨设备）；"
+        "`cargo build` 这类「写临时目录 → rename 到位」的工具当场挂。",
+        cmd=("cargo", "test", "-p", "{pkg}", "--features", "sandbox", "--lib", "sandbox_allows_cross_directory_link"),
+        expect_red="sandbox_allows_cross_directory_link",
+        edits=[(
+            SEABOX_CONFIG,
+            "            LandlockPerm::Truncate,\n            // 缺它会拒绝跨目录树的 rename/link（内核报 EXDEV）：`cargo` 写归档、git 换 index 都靠它。\n            LandlockPerm::Refer,\n",
+            "            LandlockPerm::Truncate,\n            // MUTATION: Refer 掉回 all 独有\n",
+        )],
+    ),
+    Mutant(
+        group="sandbox",
+        package="ys-agent",
+        name="② `rw` 丢失 `Refer`：app 父表 bash 也不能跨目录 link",
+        desc="同一个缺陷的 app 侧观察面：父表 `bash` 是生产执行路径，缺 `Refer` 就写不了归档。",
+        cmd=("cargo", "test", "-p", "{pkg}", "--bin", "ys-agent", "--features", "sandbox", "parent_bash_can_link_across_dirs_under_sandbox"),
+        expect_red="parent_bash_can_link_across_dirs_under_sandbox",
+        edits=[(
+            SEABOX_CONFIG,
+            "            LandlockPerm::Truncate,\n            // 缺它会拒绝跨目录树的 rename/link（内核报 EXDEV）：`cargo` 写归档、git 换 index 都靠它。\n            LandlockPerm::Refer,\n",
+            "            LandlockPerm::Truncate,\n            // MUTATION: Refer 掉回 all 独有\n",
+        )],
+    ),
+]
+
+
 BY_GROUP: dict[str, list[Mutant]] = {
     "cancellation": CANCEL,
     "goal": GOAL_GROUP,
@@ -1815,6 +1849,7 @@ BY_GROUP: dict[str, list[Mutant]] = {
     "plugin": PLUGIN,
     "cross-provider": CROSS_PROVIDER,
     "plan": PLAN_GROUP,
+    "sandbox": SANDBOX_GROUP,
 }
 
 MUTANTS: list[Mutant] = [m for g in GROUPS for m in BY_GROUP[g]]

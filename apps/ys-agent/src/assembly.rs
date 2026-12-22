@@ -861,6 +861,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    /// **回归**：父表 `bash` 在 `rw` 档下必须能沿目录树 `link`/`rename`（需 `Refer`）。
+    ///
+    /// 缺 `Refer` 时内核回 EXDEV（“无效的跨设备链接”），直接后果是 `cargo build`
+    /// （写临时目录 → rename 到位）在 agent 的 bash 里跑不起来。
+    /// 用 `ln` 而不用 `mv`：`mv` 遇 EXDEV 会回退成复制+删原件而报成功（假绿）。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn parent_bash_can_link_across_dirs_under_sandbox() {
+        let base = unique_dir("rw_refer");
+        let ws = unique_dir("rw_refer_ws");
+        let from = ws.join("from");
+        let to = ws.join("to");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let (exec, _hint) = ys_tools_basic::Exec::detect(&ws, Some("rw"));
+        if exec.sandbox().is_none() {
+            if cfg!(target_os = "macos") {
+                panic!("macOS 必须能构造沙箱（/usr/bin/sandbox-exec 缺失？）");
+            }
+            let _ = std::fs::remove_dir_all(&base);
+            let _ = std::fs::remove_dir_all(&ws);
+            return;
+        }
+        let (base_tools, _hint, _exec2) = crate::toolset::build_tools_filtered_with_exec(
+            &ws,
+            WebConfig::offline(FetchedDir::Temp(base.join("fetched"))),
+            None,
+            Some("rw"),
+        );
+        let f = factory(&base);
+        let mut tools = f.append_parent_tools(&ws, base_tools, &exec, false, None);
+        let bash = tools
+            .iter_mut()
+            .find(|t| t.spec().name == "bash")
+            .expect("父表里应有 bash");
+        let command = format!(
+            "echo x > '{from}/f' && ln '{from}/f' '{to}/f' && echo LINKED",
+            from = from.display(),
+            to = to.display()
+        );
+        let ctx = ys_tool::ToolContext::new(None, ws.clone(), ws.clone());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            ys_tool::Tool::call(bash.as_ref(), serde_json::json!({ "command": command }), ctx),
+        )
+        .await
+        .expect("沙箱内命令不得挂起")
+        .expect("跳目录硬链接走结果，不是 ToolError");
+        assert!(
+            result.content.contains("LINKED"),
+            "rw 档的父表 bash 必须放行跨目录 link（缺 Refer ⇒ EXDEV）；实际：{}",
+            result.content
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     /// **M2**：插件折表路径（`build_role_with_plugins`）与同步路径（`build_role`）的两表 JSON 逐字节相同。
     /// 这是「装配表改读插件但不改前缀字节」的直接锚点。
     #[tokio::test]

@@ -149,12 +149,13 @@ pub fn build_ruleset(
     let abi = get_effective_abi();
     let read_access = AccessFs::from_read(abi);
     let write_access = AccessFs::from_write(abi);
-    // 只要有规则，就同时处理 read + write（write 被处理但不授予 = 拒绝写）
-    let handled = read_access | write_access;
+    // 只要有规则，就同时处理 read + write（write 被处理但不授予 = 拒绝写）；
+    // 同一份位集也是「内核支持的权限位」—— 比 ABI 新的位（如 ABI v1 无 `Refer`）必须裁掉，否则 `add_rule` 报 EINVAL。
+    let supported = read_access | write_access;
 
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
-        .handle_access(handled)?
+        .handle_access(supported)?
         .create()?;
 
     for rule in rules {
@@ -187,7 +188,7 @@ pub fn build_ruleset(
                 LandlockPerm::IoctlDev => access = access | AccessFs::IoctlDev,
             }
         }
-        ruleset = ruleset.add_rules(path_beneath_rules([&path], access))?;
+        ruleset = ruleset.add_rules(path_beneath_rules([&path], access & supported))?;
     }
 
     Ok(Some(ruleset))

@@ -16,4 +16,4 @@
 | ExitReason | `Sandbox` trait 对命令退出方式的分类：`Ok` / `Denied { mechanism: DenyMechanism, message }` / `Program(i32)` / `InternalError(String)`。`classify_exit(exit_code, blocked)` 决定。优先级：blocked 结构化数据 > exit_code=126(Landlock) > exit_code=0(OK) > exit_code=31/159(Seccomp SIGSYS) > 其他 |
 | DenyMechanism | 拒绝机制枚举：`Landlock`（文件系统 ACL 拒绝）、`Seccomp`（syscall 过滤拒绝）、`Unknown` |
 | CLI 子命令 | `ys-seabox run [--landlock path:perm...] [--allow-network] [--seccomp-deny-nr NR...] [--seccomp-filter-fd FD...] -- <COMMAND>`、`ys-seabox check`、`ys-seabox serve`（stub） |
-| Landlock 权限展开 | `expand_perm()` 支持预设组合：`ro`/`rx`(execute+read-file+read-dir), `rw`(ro+write), `rwx`(rw+make-sock/fifo/block/char), `all`(rwx+refer+ioctl-dev)。个体权限名直通 `LandlockPerm` 枚举 |
+| Landlock 权限展开 | `expand_perm()` 支持预设组合：`ro`/`rx`(execute+read-file+read-dir), `rw`(ro+write+refer), `rwx`(rw+make-sock/fifo/block/char), `all`(rwx+ioctl-dev)。个体权限名直通 `LandlockPerm` 枚举。`Refer` 在 `rw` 里（不是 `all` 独有）：缺它则跨目录树的 `rename`/`link` 被内核拒（EXDEV），`cargo` 写归档这类「写临时目录 → rename 到位」的工具当场挂 |

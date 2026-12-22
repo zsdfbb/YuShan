@@ -31,7 +31,7 @@ accepted（2026-10-08；评审修订 2026-10-09）
   Pi（agent runtime @ `47236c8`）**无轮数上限**、**无自动完工复核**（其 `follow-up` / `steering` 都是**人**排队的队列），
   且用一次性布尔量表达「某类恢复至多一次」（对照 [`../arch/long-horizon-completion/research.md`](../arch/long-horizon-completion/research.md) §1）——
   ⇒ ① 与既有实践一致，② 是本仓增量，「只问一次由结构保证」的形状则被独立佐证。
-- **本仓既有落点**：[`../design-plans/2026-09-15-follow-up.md`](../design-plans/2026-09-15-follow-up.md) §3.1 **已给出**缝的形状
+- **本仓既有落点**：[`../design-plans/completed/2026-09-15-follow-up.md`](../design-plans/completed/2026-09-15-follow-up.md) §3.1 **已给出**缝的形状
   （`while let Some(msg) = pending.take()`，设计完成、未实现）；ADR-0024 决策 3 认定该循环是 todo 推进的落点、
   「将来 commit-doc 追问只是**同一循环里的第二个判据**」。ADR-0024 决策 2 要求注入内容**纯函数、同内容恒同字节**。
 - **`MAX_CONSECUTIVE_ERRORS` 是空守卫**（`basic.rs:514-520` 只有注释、无行为）⇒ 放开轮数后，

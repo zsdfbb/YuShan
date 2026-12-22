@@ -3,7 +3,7 @@
 > 性质：**实际建成记录**（as-built）。只写当前代码的样子。
 > 决策依据见 [ADR-0065](../adr/0065-subagent-send-and-auto-turn.md)（取代 ADR-0055；
 > 落实 ADR-0054 决策 ⑤，其余仍待做，见 `docs/TODO.md`）。
-> 设计输入 `docs/design-plans/2026-11-01-subagent-async-convergence.md`。
+> 设计输入 `docs/design-plans/completed/2026-11-01-subagent-async-convergence.md`。
 > 前身（**已取代**）`docs/design-final/subagent-continuation.md` —— 「父回合等待子 agent」已拆除。
 > 日期：2026-11-01
 

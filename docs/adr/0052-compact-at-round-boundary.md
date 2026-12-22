@@ -6,6 +6,8 @@
 
 accepted（2026-10-24）
 
+> 局部修订：决策 3 已被 [ADR-0064](0064-steer-does-not-interrupt.md:66) 标注取代。
+
 ## 背景
 
 ### as-built（改动前）

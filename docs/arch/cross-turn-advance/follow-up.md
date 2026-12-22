@@ -21,7 +21,7 @@
 
 | 消费者 | 设计文档 | 当前状态 |
 |---|---|---|
-| **Follow-up** | `design.md` §3（架构）+ `docs/design-plans/2026-09-15-follow-up.md`（实现细节） | 一期设计已完；**代码零命中** |
+| **Follow-up** | `design.md` §3（架构）+ `docs/design-plans/completed/2026-09-15-follow-up.md`（实现细节） | 一期设计已完；**代码零命中** |
 | **Loop** | `design.md` §4（形状已定，T1–T4 待定） | 二期；T1–T4 **未决策** |
 | **G4** | 不在本仓 | 见 `context.md` §调查结论 4；用户已明确暂不考虑 webhook |
 

@@ -18,7 +18,7 @@
 3. **装配接缝只有一处，但它被三条路径共享，且带两个硬锚点**：工具表唯一装配接缝是 `toolset::build_tools(workspace, web)`（`apps/ys-agent/src/toolset.rs:78`），签名零策略参数；生产构建点只有 `assembly::AgentFactory::build`（`apps/ys-agent/src/assembly.rs:120`，装配父表 + 子表 + explore 表）与派发期 `child_tools`（`apps/ys-agent/src/subagent.rs:1189`，每次派发**重建**一次）。两个硬锚点：
    - **前缀指纹**：`prefix_fingerprint_is_anchored_and_stable`（`apps/ys-agent/src/toolset.rs:559`，锚值 `:648` / `:653`）；基础表恒 11 元（`:563`）。
    - **子表 JSON 必须是父表 JSON 的字节前缀**（`apps/ys-agent/src/toolset.rs:648-661` 的断言，`assembly.rs:156-184` 的追加顺序契约）。
-   ⇒ 任何「按角色换工具表」都必须做成**装配期预建的多张表**，绝不能改成「每次派发动态裁表」（`docs/TODO.md:84-86` 已经把这条写成落地约束）。
+   ⇒ 任何「按角色换工具表」都必须做成**装配期预建的多张表**，绝不能改成「每次派发动态裁表」（`docs/TODO.md`（该台账已退役） 已经把这条写成落地约束）。
 
 4. **最贵的一处不是工具表，是「身份 / 归属」四处分散且互不相干**：模型侧拿到的身份只有系统提示串（`build_system_prompt` / `build_explore_prompt`，`apps/ys-agent/src/prompt.rs:8`、`:82`），事件侧的身份只有 `Source`（`crates/ys-protocol/src/envelope.rs:13`，且 `Source::agent()` 是唯一构造，`:13-16`），会话侧的身份只有 `SessionMeta.model / provider / effort`（`crates/ys-session/src/meta.rs:33-40`，**无角色字段**），UI 侧只有 `CodingView` 的显示串。⇒ **「当前是哪个 agent」今天没有任何单一真值**，这是本需求最需要在设计阶段定形的一块。
 
@@ -173,7 +173,7 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 { "description": …, "prompt": …, "model": …, "mode": "general" | "explore" }
 ```
 
-**硬约束（已写在 `docs/TODO.md:84-86`）**：给 `subagent` 的 `ToolSpec` 加字段/改 enum 会**动前缀指纹锚**（`toolset.rs:648`）并改变 `subagent_async` 的 schema 字节。**但注意**：`subagent_async` 属**追加段**（`assembly.rs:173-175`，排在基础 11 元之后），它的 schema 变化**只动 `fp_parent`**（`toolset.rs:653`），不影响「子表是父表字节前缀」这条（前缀只覆盖基础表）。⇒ 改派发工具的 schema 是**允许的**，代价是一次显式的锚点更新 + 全部用户首轮缓存失效一轮。
+**硬约束（已写在 `docs/TODO.md`（该台账已退役））**：给 `subagent` 的 `ToolSpec` 加字段/改 enum 会**动前缀指纹锚**（`toolset.rs:648`）并改变 `subagent_async` 的 schema 字节。**但注意**：`subagent_async` 属**追加段**（`assembly.rs:173-175`，排在基础 11 元之后），它的 schema 变化**只动 `fp_parent`**（`toolset.rs:653`），不影响「子表是父表字节前缀」这条（前缀只覆盖基础表）。⇒ 改派发工具的 schema 是**允许的**，代价是一次显式的锚点更新 + 全部用户首轮缓存失效一轮。
 
 未定项：
 
@@ -224,7 +224,7 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 - **演进**
   - `SessionMeta` / `Request` / `Config` 都是**加法式**（`#[serde(default)]`、穷尽 `match` 会在编译期提醒）。
   - 旧会话（无角色键）必须可恢复 ⇒ 默认角色 = 今天的行为，逐字节不变。
-  - `docs/TODO.md:72-88` 的 A3 条目正是本需求的前身，其落地约束（`build_tools` 要策略参数、不可做成动态裁表）必须继承。
+  - `docs/TODO.md`（该台账已退役） 的 A3 条目正是本需求的前身，其落地约束（`build_tools` 要策略参数、不可做成动态裁表）必须继承。
 - **组织**
   - 单仓、单人主导，测试入口固定（`./scripts/par-test.sh`）；每次动 prompt / toolset 都要同步：锚点、`EXPECTED_ORDER_FOR_TESTS`（`toolset.rs:119`）、`e2e_skills.rs:32` 的逐字断言、`prompt.rs:986` 的能力边界测试。
 
@@ -332,7 +332,7 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 两个「视图」由**运行位置**给出，定义里不写：
 
 - **主 agent 视图** = 基础 11 元按定义过滤 + **追加段恒在**（`bash_bg` / `subagent_*` / `todo` / `remember`，`assembly.rs:157-184`）。
-- **子 agent 视图** = 基础 11 元按定义过滤 + **永无追加段** ⇒ 结构性不可递归（`docs/TODO.md:84-86` 的约束照旧）。
+- **子 agent 视图** = 基础 11 元按定义过滤 + **永无追加段** ⇒ 结构性不可递归（`docs/TODO.md`（该台账已退役） 的约束照旧）。
 - **`<project_context>`**：主 agent 加载、子 agent 不加载（今天的 explore 已如此，`prompt.rs:82`）。由位置决定，不进定义。
 - 定义里出现 `subagent_async` / `todo` 等追加段名 ⇒ 启动期诊断并丢弃（守住结构性不可递归）。
 
@@ -354,7 +354,7 @@ main.rs:2986  AgentFactory::new(web, catalogue, limits, child_budget, subagents_
 先说硬事实（三条，都已在代码里）：
 
 1. **Tab 已被补全占用**：`KeyCode::Tab` 的唯一处理是「输入以 `/` 开头时开补全浮层」（`events.rs:474-478`），且**浮层内 Tab 是接受键**（`events.rs:504`）。键位表里的 Tab 也写着补全（`commands.rs:551-556`），`/help` 与 `/keybind` 都从这张表生成（`commands.rs:441-490`）。
-2. **Tab 无法区分正／反**：crossterm 的普通终端只发出 `KeyCode::Tab`，`Shift+Tab` 要键盘增强协议才会成为 `BackTab`（本仓**未处理** `BackTab`：全仓零命中）。⇒ 单向轮转，两级以上就得连按。
+2. **Tab 无法区分正／反**：crossterm 的普通终端只发出 `KeyCode::Tab`，`Shift+Tab` 要键盘增强协议才会成为 `BackTab`（本仓**已处理** `BackTab`：`crates/ys-tui-coding/src/events.rs:382`）。⇒ 单向轮转，两级以上就得连按。
 3. **测试面不小**：Tab 现有行为有 9 条测试直接钉住（`events.rs:2662-2799`、`:3130`），改它等于改一批既有契约。
 
 因此**已裁定方案 A**（下表保留以便追溯为何不选 B/C）：

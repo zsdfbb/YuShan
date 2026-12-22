@@ -1,12 +1,12 @@
 # todo 清单 + 目标验收层 — As-built
 
 > 性质：**实际建成记录**（as-built）。只写当前代码的样子。
-> 决策依据：[ADR-0024](../../adr/0024-long-horizon-todo.md)（清单层）、
-> [ADR-0072](../../adr/0072-goal-todo-verification.md)（验收层）、
-> [ADR-0021](../../adr/0021-tool-plugin-assembly-seam.md)（装配缝）。
+> 决策依据：[ADR-0024](../adr/0024-long-horizon-todo.md)（清单层）、
+> [ADR-0072](../adr/0072-goal-todo-verification.md)（验收层）、
+> [ADR-0021](../adr/0021-plugin-seam-without-hook-system.md)（装配缝）。
 > 设计输入：[`docs/arch/long-horizon-todo/design.md`](../arch/long-horizon-todo/design.md)、
 > [`docs/arch/cross-turn-advance/design.md`](../arch/cross-turn-advance/design.md) §5。
-> 执行计划：`docs/exec-plans/2026-11-06-toolplugin-todo-verification.md`（W0–W9）。
+> 执行计划：`docs/exec-plans/completed/2026-11-06-toolplugin-todo-verification.md`（W0–W9）。
 > 日期：2026-11-06
 
 ## 一句话
@@ -227,7 +227,7 @@
 推进结论的唯一载体是 `ys_protocol::FollowUp`（`goal.rs:20`）；停机分类的唯一载体是
 `StopCause` 的五个变体（`crates/ys-protocol/src/goal.rs:28`）。
 
-理由与取舍见 [ADR-0074](../../adr/0074-goal-drop-judge-and-stall.md)：判官的比例从未测过，
+理由与取舍见 [ADR-0074](../adr/0074-goal-drop-judge-and-stall.md)：判官的比例从未测过，
 `Verdict` 除 `Unparseable` 外无人消费；stall 的 `model_claims_done` 恒真、空清单指纹恒等
 ⇒ 第 3 轮必然误杀。
 

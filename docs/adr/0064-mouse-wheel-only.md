@@ -1,5 +1,7 @@
 # 0064 — 鼠标只接管滚轮：拖选归终端，滚轮归应用
 
+> 编号共用：与 `0064-steer-does-not-interrupt.md` 同号（见 [ADR-0066](0066-restore-in-app-text-selection.md) 决策记的沿革；不改文件名以免指针失效）。
+
 > ⚠️ **本 ADR 已被废弃（superseded）**。本文保留仅作**决策沿革记录**，
 > **不得**再据本文删改鼠标行为。现状见 [ADR-0066](0066-restore-in-app-text-selection.md)。
 >

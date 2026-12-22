@@ -1,8 +1,8 @@
 # 会话写入的 append-only 路径 — As-built
 
 > 性质：**实际建成记录**。决策见 `docs/adr/0070-session-append-only-write-path.md`，
-> 设计计划 `docs/design-plans/2026-11-04-session-append-only.md`，
-> 执行计划 `docs/exec-plans/2026-11-04-session-append-only.md`，
+> 设计计划 `docs/design-plans/completed/2026-11-04-session-append-only.md`，
+> 执行计划 `docs/exec-plans/completed/2026-11-04-session-append-only.md`，
 > 报告 `docs/reports/2026-11-04-session-append-only-report.md`。
 > 日期：2026-11-04 ｜ 提交 `6e2e259`。
 

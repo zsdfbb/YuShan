@@ -6,7 +6,7 @@ Agent 从"被调用的库"变为"自己转的循环"。其直接后果是：**�
 
 ## Status
 
-proposed（2026-09-12）——待审
+accepted（2026-09-14，已实现：见 `docs/design-final/core-channel.md` §2.10 与 `apps/ys-agent/src/app_loop.rs`）
 
 ## 背景
 

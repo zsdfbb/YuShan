@@ -66,7 +66,7 @@ stderr=["sh: /etc/nope2: Operation not permitted"]
 **修法（三选一，需决策）**：
 - **(a)** 本仓自己判：`stdout`/`stderr` 已在手（`drain_tail` 的产物），做与 `macos/imp.rs:307` 同款的 `contains("Operation not permitted")` + Linux 的 `exit_code ∈ {126,159}` / `blocked_syscall`。代价：复制一份判据，与 seabox 的 `classify_*` 有漂移风险。
 - **(b)** 给 `ys-seabox` 加 `pub fn classify_with_stderr(...)` 或让 `classify_output` 公开（独立可发布 crate，但这是纯增量 API）。
-- **(c)** 降级：**不做**拒绝文案（§1.3 整节删除），只报命令自身的 stderr —— 最省，但模型会反复重试同一条命令（plan-mode 决策 6 已论证过要避免这点）。
+- **(c)** 降级：**不做**拒绝文案（§1.3 整节删除），只报命令自身的 stderr —— 最省，但模型会反复重试同一条命令。
 
 **我建议 (b)**：判据只有一份（在 seabox 内），本仓不复制；改动是纯增量、不破坏现有 API。
 

@@ -7,7 +7,6 @@
 > 上游文档：
 > - 设计 `docs/arch/coding-agent-tui/design.md`（路线 B：拆 crate + 分线程 + 信道 + `ys-protocol`）
 > - 质量分析 `docs/arch/coding-agent-tui/review.md`（R1–R7，全部落实）
-> - 前身（**已作废**）`docs/arch/coding-agent-tui/tui-repl-context.md`（行式 REPL 方案，结论已并入本文与 design.md）
 > - 前一把刀 `docs/design-final/core-channel.md`（本文件取代它的信道/actor 部分，见该文 §8）
 >
 > 一句话结论：**路线 B 全量落地，且编译器边界真的生效** —— `ys-tui-coding` 不认识 `Agent`、
@@ -322,7 +321,7 @@ turn 进行中照常显示输入缓冲与光标（键入立即可见，`Enter` �
 **滚轮 / 触控板上下**（由应用接管，逐视觉行）；
 水平方向归输入（`Left/Right/Delete/Home`）；
 `Ctrl`·`⌥` + 左右（或 `⌥b` / `⌥f`）让输入光标**按词**移动，`Home` / `End` 到**输入当前行的行首 / 行尾**
-（`Ctrl-E` 与 `End` 同义；`Ctrl-A` 已让给**全选**，[ADR-0059](../../adr/0059-ctrl-a-select-all-and-ctrl-v-paste.md)）。
+（`Ctrl-E` 与 `End` 同义；`Ctrl-A` 已让给**全选**，[ADR-0059](../adr/0059-ctrl-a-select-all-and-ctrl-v-paste.md)）。
 补全浮层打开时上下归浮层。
 
 > 本段是 §18.4 之前的**历史叙述**（`↑↓` 归历史、`End` 归聊天底部的时期），已被 ADR-0045 /

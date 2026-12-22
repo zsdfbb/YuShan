@@ -152,7 +152,7 @@ BasicLoop Step 9 → tool_budget(tool, limits) → tool.timeout() ?? limits.bash
   是**一次性**成本；但**运行期**改工具面 = **每轮**重付（`hooks-and-plugins/design.md` §4.3）。
 - **加工具仍是「6 处手工连锁点」**：`EXPECTED_ORDER` / `build_tools` 的 `vec!` / 三处
   `assert_eq!(len, 9)`（`toolset.rs:226`、`:316`、`:493`）/ `prompt.rs` 的 snippet + guideline
-  / 指纹锚。`ToolPlugin` 装配缝**尚未落地**（`docs/TODO.md` §B），所以**没有**「一行登记」的捷径。
+  / 指纹锚。`ToolPlugin` 装配缝**已落地**（`crates/ys-tool/src/plugin.rs`），可按「一行登记」接工具。
 - **subagent 的工具表是显式决策**：子表 = 父表去掉派发工具（`apps/ys-agent/src/assembly.rs`、
   `apps/ys-agent/src/subagent.rs`）。LSP 工具**要不要给子 agent** 是一个必须回答的问题 ——
   给，则多个子 agent 争用同一台 server 的文档状态；不给，子 agent 就查不了定义。

@@ -1,11 +1,15 @@
 # 0064 — 插话不打断工具与子 agent
 
+> 编号共用：与 `0064-mouse-wheel-only.md` 同号（见 [ADR-0066](0066-restore-in-app-text-selection.md) 决策记的沿革；不改文件名以免指针失效）。
+
 用户插话（`Boundary::Steer`）与 `/compact`（`Boundary::Compact`）**不缩短任何正在执行的
 工作**：工具跑到自然结束，子 agent 跑到自然结束。唯一的打断信号是 `Abort`（整回合中止）。
 
 ## Status
 
 accepted（2026-10-31）
+
+> 局部修订：[ADR-0066](0066-restore-in-app-text-selection.md:12) 取代的是另一份 0064（`0064-mouse-wheel-only.md`）决策 4。
 
 ## 背景
 

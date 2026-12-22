@@ -6,7 +6,7 @@
 
 ## Status
 
-proposed（2026-10-28；设计见 `docs/arch/effort-per-call-type/design.md`）
+accepted（2026-10-28，已实现：`ThinkingOverride` + `main_disable_thinking`）
 
 ## 背景
 
@@ -20,7 +20,7 @@ proposed（2026-10-28；设计见 `docs/arch/effort-per-call-type/design.md`）
 
 两处诱因：
 
-1. `docs/TODO.md:155` 的待办要求「按调用类型分发档位/开关」，并点名结构障碍与两条出路。
+1. `docs/TODO.md`（该台账已退役） 的待办要求「按调用类型分发档位/开关」，并点名结构障碍与两条出路。
 2. 用户观察到「模型一两次工具调用后就输出工作介绍」，量级达每次长探索 37 段 / ≈4,229 token。
 
 ## 决策
@@ -54,7 +54,7 @@ proposed（2026-10-28；设计见 `docs/arch/effort-per-call-type/design.md`）
 5. **不做「按轮序号衰减」**（方案 A）：阈值是行为学近似，`Steer` 插话后模型已回到需推理
    状态而计数继续 ⇒ 会误关；且无法表达「子 agent 起手就关」。若 A/B 证明需要分段，
    它应是一行调用点判断，不是 `RunLimits` 的新维度。
-6. **压缩保持开思考**（`docs/TODO.md:160` 既定）。**强度的门控与方言折叠一行不改**
+6. **压缩保持开思考**（`docs/TODO.md`（该台账已退役） 既定）。**强度的门控与方言折叠一行不改**
    （仍是 `ProviderCompat::effort_for`）。
 
 ## 理由：收益口径必须按金额算

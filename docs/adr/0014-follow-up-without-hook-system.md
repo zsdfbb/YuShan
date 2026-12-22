@@ -24,7 +24,7 @@ accepted（2026-09-15）
 
 ## 决策
 
-1. **只做 follow-up**（见 `docs/design-plans/2026-09-15-follow-up.md`）：检测 HEAD 前后变化 →
+1. **只做 follow-up**（见 `docs/design-plans/completed/2026-09-15-follow-up.md`）：检测 HEAD 前后变化 →
    `app_loop` 在回合结束后起一轮「同步文档」；带防套娃 / 开关 / 上限三样护栏。
 2. **不建 hook 系统**。`design.md` §6 保持有效，但**有意推迟**。
 

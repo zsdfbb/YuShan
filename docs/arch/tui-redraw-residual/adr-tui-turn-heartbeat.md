@@ -1,5 +1,9 @@
 # TUI turn 活渲染 — 阻塞 dispatch + 内层三路 select（事件/节拍/turn_future）+ 退出打印完整对话
 
+## 状态
+
+accepted（2026-10-02；2026-12-22 补状态行）· 已实现（`run_turn_with_ticks` 三路 select，见 `docs/arch/tui-redraw-residual/design.md`）
+
 修复 coding-agent ratatui TUI 两个显示 bug（turn 期间零刷新、退出残影）时，采用**阻塞式 dispatch_input + 内层自渲染三路 select** 形态：turn 仍由 `dispatch_input` 同步 await 执行，但 turn 期间的渲染与取消搬进 `run_turn_with_ticks` 的一个 `select!(turn_fut | events | Working 动画节拍)` 循环；取消统一走 crossterm 事件路径（删掉内层 `tokio::signal::ctrl_c`）；退出 alt-screen 时逐行清主屏并打印完整对话文档；`should_quit` 检查移到 dispatch 之后。
 
 ## 语境

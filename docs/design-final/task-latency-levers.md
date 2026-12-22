@@ -3,8 +3,8 @@
 > 性质：**实际建成记录**。设计见 [`docs/arch/task-latency-optimization/design.md`](../arch/task-latency-optimization/design.md)，
 > 评审见 [`review.md`](../arch/task-latency-optimization/review.md)，
 > 决策见 [`ADR-0062`](../adr/0062-task-latency-levers.md)，
-> 计划见 [`design-plans/2026-10-29-task-latency-optimization.md`](../design-plans/2026-10-29-task-latency-optimization.md)
-> 与 [`exec-plans/2026-10-29-task-latency-optimization.md`](../exec-plans/2026-10-29-task-latency-optimization.md)。
+> 计划见 [`design-plans/2026-10-29-task-latency-optimization.md`](../design-plans/completed/2026-10-29-task-latency-optimization.md)
+> 与 [`exec-plans/2026-10-29-task-latency-optimization.md`](../exec-plans/completed/2026-10-29-task-latency-optimization.md)。
 > 日期：2026-10-29 ｜ 基线 `1f3e72b`（本轮改动在其上，尚未 commit）。
 
 ## 一句话

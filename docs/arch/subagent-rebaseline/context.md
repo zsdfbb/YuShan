@@ -19,7 +19,7 @@
 2. **设计的「前置阻塞项」仍未解**：ADR-0022 决策 6 要求给 `Tool` 加 `fn timeout()` 默认方法，把 `BasicLoop` 的超时闸从「固定 `bash_timeout` → 否则 300s」改为「工具声明 → 否则 `bash_timeout` → 否则 300s」。**当前一字未改**：`crates/ys-loop/src/basic.rs:470` 仍是 `ctx.limits.bash_timeout.unwrap_or(300)`，且该 `timeout` 会 **drop future** ⇒ 超过 5 分钟的派发/长任务被静默杀掉。这是本需求**最大的单点风险**，且不因「先做身份」而消解。
 
 3. **设计引用的「未实现」到今天一半已实现、一半仍缺**：
-   - ✅ **follow-up 缝**（ADR-0022 决策 2 引用的 `docs/design-plans/2026-09-15-follow-up.md`）**已由 [ADR-0027](../../adr/0027-completion-check-and-round-budget.md) 落地** —— `apps/ys-agent/src/follow_up.rs` 存在，`app_loop` 已重构为 `while let Some((input, kind)) = pending.take()` + `run_turn_once`（`apps/ys-agent/src/app_loop.rs:300`）。⇒ subagent 的「回合计入哪条预算」**有了新的对齐对象**。
+   - ✅ **follow-up 缝**（ADR-0022 决策 2 引用的 `docs/design-plans/completed/2026-09-15-follow-up.md`）**已由 [ADR-0027](../../adr/0027-completion-check-and-round-budget.md) 落地** —— `apps/ys-agent/src/follow_up.rs` 存在，`app_loop` 已重构为 `while let Some((input, kind)) = pending.take()` + `run_turn_once`（`apps/ys-agent/src/app_loop.rs:300`）。⇒ subagent 的「回合计入哪条预算」**有了新的对齐对象**。
    - ✅ **skills 已上线**（ADR-0019）⇒ 常驻 skill 目录 ~9.6k token 已进 `RunLimits::fixed_prompt_tokens`（`crates/ys-component/src/limits.rs:15-24`）。ADR-0022 自己标注的「成本数字待重算」（子 system ~18,100 / 每轮 ~24,630 是**旧基线**）**到本轮仍是待办**。
    - ❌ **并行批**（决策 11）：`basic.rs:423` 的注释仍是「**串行执行工具调用（v0）**」；`Tool::is_concurrency_safe()` 与 `max_parallel_tools` **均不存在**。
    - ❌ **`Usage` 缓存读数**（决策 18）：`crates/ys-core/src/usage.rs` 仍只有 `input_tokens` / `output_tokens`，**没有** `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`。⇒ 「成本从论证变读数」这条**没做**。

@@ -1,6 +1,6 @@
 # ADR — 微信通道采用「本仓新 app + spawn `--json`」并保持核心零改动
 
-- **Status**：Proposed（设计已定；评审结论见 `review.md`）
+- **Status**：accepted（2026-11-30，已实现：见 `docs/design-final/ys-weixin-channel.md`；评审结论见 `review.md`）
 - **Date**：2026-11-30
 - **Deciders**：项目所有者
 - **相关**：`docs/arch/weixin-channel/context.md`（§5 形态裁决）、`docs/arch/weixin-channel/design.md`
@@ -136,7 +136,7 @@ iLink 只有 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全
 
 ### D11. `YUSHAN_SESSIONS_DIR` 独占
 
-设为 `<state>/sessions`。理由：`JsonlSession` **无文件锁**（全仓 `flock` 零命中）。
+设为 `<state>/sessions`。理由：`JsonlSession` **无文件锁**（`ys-session` 内无 `flock`；桥自身的 `state.rs` 有）。
 独占目录 + 同 sender 串行 + session id 不复用 ⇒ 结构上不可能并发写同一文件。
 
 **session id 由子进程分配，桥只读回**（从首行 `{"type":"session","id":…}`），不自行构造形状。

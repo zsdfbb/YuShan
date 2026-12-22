@@ -2,7 +2,7 @@
 
 ## 状态
 
-提议（2026-10-12）
+accepted（2026-10-12，已实现：见 `docs/design-final/turn-output-and-feedback.md`）
 
 ## 上下文
 

@@ -5,10 +5,12 @@
 
 ## Status
 
-proposed（2026-10-29）；A3 / A4 于 2026-10-30 按实测返工（见「实测后的修订」）。
+accepted (partial)（2026-10-29；第一刀 A1–A7 已实现，见 `docs/design-final/task-latency-levers.md`；第二刀 `batch` 未做）；A3 / A4 于 2026-10-30 按实测返工（见「实测后的修订」）。
 设计见 `docs/arch/task-latency-optimization/design.md`。
 **出口已收窄**（2026-11-02，ADR-0067）：读数行只落 debug / bench，`-p` / `--json`
 与 TUI transcript 都不打印，TUI 状态行改为 locale 钟点 + 会话时长。
+
+> 局部修订：决策 1 的出口部分已被 [ADR-0067](0067-quiet-run-reading.md) 取代。
 
 ## 背景
 
@@ -225,7 +227,6 @@ proposed（2026-10-29）；A3 / A4 于 2026-10-30 按实测返工（见「实测
 - [design.md](../arch/task-latency-optimization/design.md) — 详细设计与落点
 - [context.md](../arch/task-latency-optimization/context.md) — 杠杆清单 L1–L19
 - [review.md](../arch/task-latency-optimization/review.md) — 质量评审与 14 条发现
-- [adr-latency-levers.md](../arch/task-latency-optimization/adr-latency-levers.md) — 上游决策草稿
 - [ADR-0027](0027-completion-check-and-round-budget.md) — 轮数上限与完工复核；A6 反转其
   「软警告本轮不做」一条
 - [ADR-0039](0039-bash-redundant-cd-fact-echo.md) — 结果注记的负面先例

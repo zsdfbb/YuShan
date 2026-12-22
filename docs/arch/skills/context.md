@@ -159,7 +159,7 @@ Request::Prompt(message) =>
 
 ### 演进
 
-11. **`docs/arch/coding-agent-tui/tui-repl-context.md` 把 `ys-skill` crate 列为「明确不做」**（该文档是**已作废的行式 REPL 前身**，其否决不自动延续到当前 ratatui 路线）—— **需显式裁决或限定**（见 Q3）。
+11. **`ys-skill` crate 曾被列为「明确不做」**（那是一份已作废的行式 REPL 前身，其否决不自动延续到当前 ratatui 路线）—— **需显式裁决或限定**（见 Q3）。
 12. 新模块/接口改动须对应 `docs/design.md` §12 测试矩阵条目。
 
 ### 组织
@@ -229,7 +229,7 @@ Request::Prompt(message) =>
 - [ ] **Q13 模型自主调用 skill 时，正文进上下文的形态**：作为 `ToolResult` 内容？还是后续追加一条独立消息？前者最省事但正文会带 `ToolResult` 语义。
 - [ ] **Q14 skill 正文是否每次调用重新读盘**（目录可写，JackCC 的 `learned/`），还是启动期缓存？（E5 也与此相关。）
 - [ ] **Q17（新）`/skill-name` 是否与内置 11 条命令在同一命名空间？** 冲突时谁优先（如某 skill 名为 `status`）？skill 名如何派生 `/` 命令名（`name` vs 目录名，见 B6）。
-- [ ] **Q18（新）「展开成消息」的路线选择**：`tui-repl-context.md:266-296` 曾把「展开型命令」（`/skill` / prompt template）归为「产物是文本，走与纯文本输入完全相同的路，agent 不知道它来自命令」。**这条是否沿用**？（若沿用，`/skill-name` 不需要新 `Request` 变体；若走工具路线则相反。两条路线的**统一或分叉**需定。）
+- [ ] **Q18（新）「展开成消息」的路线选择**：曾有一种「展开型命令」（`/skill` / prompt template）被归为「产物是文本，走与纯文本输入完全相同的路，agent 不知道它来自命令」的旧主张。**这条是否沿用**？（若沿用，`/skill-name` 不需要新 `Request` 变体；若走工具路线则相反。两条路线的**统一或分叉**需定。）
 
 ---
 
@@ -256,5 +256,5 @@ Request::Prompt(message) =>
 
 | 冲突 | 出处 | 处置 |
 |---|---|---|
-| `ys-skill` crate「明确不做」 | `tui-repl-context.md`（已作废前身） | 显式推翻或限定（→ Q3 一并裁决） |
-| 「展开型命令」路线（产物=文本，agent 不知来自命令） | `tui-repl-context.md:266-296`（已作废前身） | 显式裁决是否沿用到 ratatui 路线（→ Q18） |
+| `ys-skill` crate「明确不做」 | 已作废前身 | 显式推翻或限定（→ Q3 一并裁决） |
+| 「展开型命令」路线（产物=文本，agent 不知来自命令） | 已作废前身 | 显式裁决是否沿用到 ratatui 路线（→ Q18） |

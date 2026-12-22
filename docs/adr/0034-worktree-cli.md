@@ -2,7 +2,7 @@
 
 ## 状态
 
-提议（aligned with 用户三轮裁定；设计见 [`docs/arch/worktree/design.md`](../arch/worktree/design.md)）
+accepted（2026-10-12，已实现：见 `docs/design-final/worktree.md`）
 
 ## 上下文
 

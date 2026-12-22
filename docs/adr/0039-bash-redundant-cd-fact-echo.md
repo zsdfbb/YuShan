@@ -13,6 +13,8 @@
 
 accepted（2026-10-14）
 
+> 局部修订：注记实验已被「执行前剥离」取代（见 [ADR-0062](0062-task-latency-levers.md:85)）。
+
 ## 背景
 
 **措辞这条通道已被证明不可靠。** `docs/arch/bash-cwd-contract/context.md` 记的变体实验里，

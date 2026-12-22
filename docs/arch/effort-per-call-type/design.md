@@ -35,7 +35,7 @@
 
 | 不做 | 理由（已有决策） |
 |---|---|
-| 压缩降档 / 关思考 | `docs/TODO.md:160` 明确不做；pi 与 Claude Code 都让压缩用主模型同档 |
+| 压缩降档 / 关思考 | `docs/TODO.md`（该台账已退役） 明确不做；pi 与 Claude Code 都让压缩用主模型同档 |
 | per-turn 换模型 | `docs/arch/per-turn-model-switch/` Q1 未决，代价远大于换开关 |
 | 动 `reasoning_effort` 的**强度**门控 | 那是 `ProviderCompat::effort_for` 的职责，本次不改（除把强度通道打通，见 §3.3） |
 | 删 skill 目录段 | ADR-0019「代码不替用户裁」；且缓存命中后金钱成本 ≈0.1×（`cost-model.md` §10.3） |
@@ -408,5 +408,5 @@ YUSHAN_BENCH_ONLY=fact/1 YUSHAN_BENCH_REPEATS=2 \
 | `9b573e4`（`disable_thinking: Option<bool>` + `None`≠`false`） | **泛化**，不推翻。语义原样保留，只是从 `bool` 变成结构的一个字段 |
 | `e269f82`（`/effort off` → `thinking.disabled`） | 不变，仍是全局一刀切，且优先级最高 |
 | ADR-0042（默认 `high`） | 不变。本设计只动开关，不动强度默认值 |
-| `docs/TODO.md:160`（压缩不降档） | 遵守，压缩保持 `None` |
-| `docs/TODO.md:155`（按调用类型分发的待办） | **本设计是其最小落地**：补上了 `ModelRequest` 边信道，但**没有**建策略表。待办应改写为「策略表按需再加」 |
+| `docs/TODO.md`（该台账已退役）（压缩不降档） | 遵守，压缩保持 `None` |
+| `docs/TODO.md`（该台账已退役）（按调用类型分发的待办） | **本设计是其最小落地**：补上了 `ModelRequest` 边信道，但**没有**建策略表。待办应改写为「策略表按需再加」 |

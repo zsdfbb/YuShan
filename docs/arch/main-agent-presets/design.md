@@ -2,7 +2,7 @@
 
 > 输入：[`context.md`](./context.md)（现状、约束、Q1–Q8 已澄清答复）。
 > 三路候选：A 最小复杂度、B 可扩展（`RoleCatalog` + 角色能力数据化）、C 前缀缓存优先。采纳与否决见 §8。
-> 前提：已裁定走 **agent（预定义角色）** 方案，不做 `docs/arch/plan-mode/` 那套 `Plan | Yolo` 模式（`ADR-0063` 仍为 proposed）。
+> 前提：已裁定走 **agent（预定义角色）** 方案，不做 `Plan | Yolo` 模式（`ADR-0063`，已被 ADR-0085 取代）。
 
 ---
 
@@ -349,4 +349,4 @@ Config.current_agent (None = general)
 - [`context.md`](./context.md) — 上下文、约束与 Q1–Q8 已澄清答复
 - [`../../adr/0085-builtin-plan-agent.md`](../../adr/0085-builtin-plan-agent.md) — 决策记录
 - [`../../design-final/custom-agents.md`](../../design-final/custom-agents.md) — 角色机制 as-built（N9 随本设计改）
-- [`../../../docs/adr/0063-plan-mode.md`](../../adr/0063-plan-mode.md) — 被否的另一条线（模式方案）
+- [`../../../docs/adr/0063-plan-mode.md`](../../adr/0063-plan-mode.md) — 被否的另一条线（模式方案，已被 ADR-0085 取代）

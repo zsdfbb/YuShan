@@ -292,7 +292,7 @@ apps/ys-agent/src/main.rs  ← 驱动逻辑（登录态、会话映射、出站�
 | `TodoStore::retarget` 会 **删掉旧路径** | `adapters/tools-todo/src/store.rs:277`（`remove_file(&old_path)`） | 共享一个 store 会让会话互删清单 |
 | 每 factory 重扫 skills + 重建工具表 | `assembly.rs:186` `build(workspace)` | N 倍的启动开销与内存 |
 | `state.json` 无锁（裸 `fs::write`） | `apps/ys-agent/src/state.rs:64` | 多进程也是 last-writer-wins（**A′ 同样存在**，见 §5.6） |
-| `JsonlSession` 无文件锁 | `grep 'flock\|file_lock'` 全仓零命中 | ⇒ **桥必须独占会话 id 分配**，否则 append 互撕 |
+| `JsonlSession` 无文件锁 | `ys-session` 内无 `flock`（`apps/weixin-channel/src/state.rs` 的锁是桥自己的） | ⇒ **桥必须独占会话 id 分配**，否则 append 互撕 |
 
 A′ 下前三条由内核（进程隔离）天然解决；后两条**两个形态都有**，需要显式处理。
 

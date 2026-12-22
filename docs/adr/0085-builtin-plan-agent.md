@@ -8,7 +8,7 @@
 
 ## Status
 
-proposed（2026-12-20；决策已由用户确认，待实现后转 accepted；设计见 [`docs/arch/main-agent-presets/design.md`](../arch/main-agent-presets/design.md)，
+accepted（2026-12-20，已实现：`roles::builtin("plan")`）· 原 proposed（设计见 [`docs/arch/main-agent-presets/design.md`](../arch/main-agent-presets/design.md)，
 需求见 [`context.md`](../arch/main-agent-presets/context.md)）
 
 ## 背景
@@ -30,7 +30,7 @@ proposed（2026-12-20；决策已由用户确认，待实现后转 accepted；�
   子表是其字节前缀（`assembly.rs:798`、`fp_parent` 锚）⇒ 不能为某个角色删追加段。
 - 三处字节锚：`fp_tools = 0xfcd519950bd8fa90`、`fp_parent = 0x3df9a5cad459c9cd`、
   提示主体哈希 `0x2fd268573e284877`（`prompt.rs:1643`）。
-- `docs/arch/plan-mode/` + `ADR-0063`（proposed，未落地）是另一条线：会话级 `Plan | Yolo`
+- `ADR-0063`（已被本 ADR 取代，未见落地）是另一条线：会话级 `Plan | Yolo`
   只读**模式**（工具表恒定 + 调用期门禁 + 新应答信道给 `ExitPlanMode`）。
 
 ## 方案对比
@@ -81,7 +81,7 @@ proposed（2026-12-20；决策已由用户确认，待实现后转 accepted；�
 - 设计：[`docs/arch/main-agent-presets/design.md`](../arch/main-agent-presets/design.md)
 - 上下文：[`docs/arch/main-agent-presets/context.md`](../arch/main-agent-presets/context.md)
 - 前序：[`0079-custom-agents-role-views-and-prefix-tail.md`](0079-custom-agents-role-views-and-prefix-tail.md)（角色机制建成的形状）
-- 被否的另一条线：[`0063-plan-mode.md`](0063-plan-mode.md)（`Plan | Yolo` 模式，仍 proposed）
+- 被否的另一条线：[`0063-plan-mode.md`](0063-plan-mode.md)（`Plan | Yolo` 模式，已被本 ADR 取代）
 
 
 ## 修订（2026-12-21）：`plan` 的 `ro` 压过 `--no-sandbox`，取消 fail-closed

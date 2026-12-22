@@ -1,7 +1,7 @@
 # plugin-kernel — `ys-plugin` M1 + M1.5 + M2 As-built
 
 > 性质：**实际建成记录**（as-built）。只写当前代码的样子。
-> 决策依据：[ADR-0082](../../adr/0082-plugin-kernel-minimal-cordis.md)。
+> 决策依据：[ADR-0082](../adr/0082-plugin-kernel-minimal-cordis.md)。
 > 设计输入：[`docs/arch/plugin-kernel/design.md`](../arch/plugin-kernel/design.md)（含 [context](../arch/plugin-kernel/context.md) / [review](../arch/plugin-kernel/review.md)）。
 > 日期：2026-12-19（M1）/ 2026-12-21（M1.5、M2）
 
@@ -143,8 +143,8 @@
 - **验收证据**：`cargo test -p ys-agent --bin ys-agent` 773 passed；`./scripts/par-test.sh` 72 个测试二进制全通过；
   `prefix_fingerprint_is_anchored_and_stable` 绿；`plugin_folded_build_role_is_byte_equal_to_sync_path` 绿；
   `mutation.py plugin 13 14 15 16` → 4/4 被抓住；`cargo tree` 三者零 tokio、`ys-plugin` 零 `ys-*`。
-- **ADR**：[`0087`](../../adr/0087-plugin-m2-assembly-surface.md)（M2 设计决策）、
-  [`0088`](../../adr/0088-toolplugin-and-ys-plugin-coexist.md)（`ToolPlugin` 与 `ys-plugin` 并存，supersede ADR-0021 决策 3）。
+- **ADR**：[`0087`](../adr/0087-plugin-m2-assembly-surface.md)（M2 设计决策）、
+  [`0088`](../adr/0088-toolplugin-and-ys-plugin-coexist.md)（`ToolPlugin` 与 `ys-plugin` 并存，supersede ADR-0021 决策 3）。
 - 报告：[`docs/reports/2026-12-21-plugin-m2-report.md`](../reports/2026-12-21-plugin-m2-report.md)。
 
 ## 7. 不做与后续

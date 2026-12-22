@@ -6,7 +6,7 @@
 
 ## Status
 
-proposed（2026-10-28）。设计见 `docs/arch/usage-observability/design.md`。
+accepted（2026-10-28，已实现：见 `docs/design-final/usage-observability.md`）。设计见 `docs/arch/usage-observability/design.md`。
 **本 ADR 记录了三个并行方案的分歧与最终裁决**，其中 P0-1（口径 A vs B）是最主要的一处。
 
 ## 背景

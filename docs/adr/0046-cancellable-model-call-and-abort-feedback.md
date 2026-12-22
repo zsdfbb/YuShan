@@ -19,7 +19,7 @@
 
 ## Status
 
-proposed（2026-10-21；依据 `docs/arch/explore-speed/cost-model.md` 实测与 `docs/adr/0028` 决策 4 末条）
+accepted（2026-10-21，已实现：`ModelError::Cancelled` + 计划已归档）· 原 proposed（依据 `docs/arch/explore-speed/cost-model.md` 实测与 `docs/adr/0028` 决策 4 末条）
 
 ## 背景
 

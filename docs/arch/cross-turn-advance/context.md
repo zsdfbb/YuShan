@@ -111,12 +111,12 @@ Wake::SubagentReturned => {
 
 ## 调查结论
 
-### 1. `follow_up` 代码零命中（设计已于 2026-11-06 修订）
+### 1. `follow_up` 已实现（设计已于 2026-11-06 修订）
 
 `grep -rn "follow_up\|followup\|FollowUp" --include=*.rs apps/ crates/` = **0**。
 `DeliveryTarget` / `Delivery`（ADR-0047 的协议格）同样 **0**。
 
-设计存在且已修订：`docs/design-plans/2026-09-15-follow-up.md`（详情见同目录 `follow-up.md`）。
+设计存在且已修订：`docs/design-plans/completed/2026-09-15-follow-up.md`（详情见同目录 `follow-up.md`）。
 ADR-0014（accepted 2026-09-15）。
 
 ⚠️ 该设计曾被**实现过又删掉**：`apps/ys-agent/src/follow_up.rs`（ADR-0027 决策 2）→
@@ -242,7 +242,7 @@ Claude Code 的 `/loop`（从 `bin/claude.exe` 的字符串提取，**仅作形�
 
 - 若要推进 **Loop**：用 `arch-design` 做方案设计，重点是 session 归属取哪个、以及
   「可见性」怎么表达（用户得能看见还有几条、下一条几点）。
-- **Follow-up**：设计已修订（`docs/design-plans/2026-09-15-follow-up.md`），
+- **Follow-up**：设计已修订（`docs/design-plans/completed/2026-09-15-follow-up.md`），
   状态与过期断言清单见同目录 **`follow-up.md`**。它走的是 A′（低），**不是** ADR-0047 那条重路径。
 - 若要推进 **G4**：不在本仓，改 `lark-agent-bridge`；先决条件是
   `--append-system-prompt-file` 的语义决策（与 `prompt.rs:35` 短路冲突）。

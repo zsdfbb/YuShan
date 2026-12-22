@@ -4,7 +4,7 @@
 
 把 `crates/ys-seabox` 的 OS 级沙箱作为**编译期可选能力**接入 `ys-agent` 的命令执行（`bash` / `bash_bg` / 搜索二进制），未启用的构建逐字节不变。
 
-> 本文承接 `docs/arch/plan-mode/context.md` 切片 ①（决策 5：seabox 先落地，plan 模式只是它的第一个消费者），只覆盖「feature 隔离与外层适配」，不覆盖 plan 模式的模式状态机。
+> 本文只覆盖「feature 隔离与外层适配」，不覆盖 plan 模式的状态机。
 
 ## 现有架构
 
@@ -28,7 +28,7 @@
 
 - **`ys-seabox` 侧**：`SandboxConfig`（+ builder `with_landlock` / `with_mac_preset` / `with_mac_write` / `with_unshare_*` / `with_timeout` / `with_process_group`（默认 `true`））→ `Sandbox` → `CommandSpec` → `SandboxChild`；结果归因 `ExitReason::{Ok, Denied { mechanism, message }, Program(i32), InternalError(String)}`（`lib.rs:140`），另有 `CommandOutput { exit_code, blocked_syscall, stdout, stderr, timed_out }`。
 - **`ys-tool` 侧**：`ToolError::{Execution, Timeout, PermissionDenied}`（错误文案面）；`ToolContext::boundary`（`BoundarySource`，中止）。
-- **禁用**：plan-mode 决策 5 已定「**不定义沙箱抽象层、不包可替换 trait**」——本仓只消费 seabox，且硬约束禁止跨动态库边界传 trait object ⇒ 隔离只能靠 `#[cfg(feature = …)]` 分支，不是 trait 注入。
+- **禁用**：本仓**不定义沙箱抽象层、不包可替换 trait** —— 只消费 seabox，且硬约束禁止跨动态库边界传 trait object ⇒ 隔离只能靠 `#[cfg(feature = …)]` 分支，不是 trait 注入。
 
 ### 关键数据流
 
@@ -62,7 +62,7 @@ seabox 接入后这条链变成：`CommandSpec` 构造（**必须显式带 env**
 - **性能**：`Sandbox::spawn` 在需要 seccomp USER_NOTIF 时是**有界阻塞**（`recv_hello` poll ≤2s，`linux/mod.rs:103`）；`execute()` 全程占一个阻塞线程；macOS 构造期跑 `validate → resolve → SBPL → canary` 且每次 `from_config` 都要重跑 ⇒ `Sandbox` 应构造一次共享（`Arc<Sandbox>`），不能每命令重建。
 - **演进**：
   - 缓存前缀契约：`apps/ys-agent/src/toolset.rs:697` / `:702` 的 `fp_tools` / `fp_parent` 两个指纹锚 + 「父表是子表字节前缀」断言。**feature 关闭时工具表必须逐字节不变**（沙箱不新增工具、不改 tool spec 文案）⇒ 两条锚点不动。
-  - `docs/arch/plan-mode/context.md` 的 Q5 结论是「seabox 用最新版、**不用路径依赖**」；此后 `crates/ys-seabox` 已 vendored 进本仓（`1c3df41`）⇒ 该结论需重述（走 path 依赖还是 crates.io 版本号）。
+  - `crates/ys-seabox` 已 vendored 进本仓（`1c3df41`）⇒ 依赖形态待定（走 path 依赖还是 crates.io 版本号）。
   - 本仓定位是「不做安全」（`AGENTS.md`「不做安全」条）⇒ 只做**消费方**，不新增安全策略设计，不引入策略 DSL。
 - **组织**：`./scripts/par-test.sh` 与 `./scripts/cargo-build.sh` 目前都**不传 feature**（`cargo-build.sh test --workspace --no-run`）⇒ 开一个 feature 轴会多一份构建/测试矩阵；`./scripts/install.sh` 走 `cargo build --release --locked -p <BIN>`，同样不带 feature ⇒ 发布形态默认值是必答题。
 
@@ -72,18 +72,18 @@ seabox 接入后这条链变成：`CommandSpec` 构造（**必须显式带 env**
 
 - 一个**编译期可选 feature**（候选名 `sandbox`），关闭时 `tools-basic` / `ys-agent` 行为与产物逐字节不变（指纹锚不动）。
 - 三条真实执行路径的接入：`bash`、`bash_bg`、搜索二进制（`run_bounded`）。
-- 两档策略（沿用 plan-mode 决策 5 的 `workspace:rw` / `workspace:ro`）在两平台的构造：Linux = `with_landlock`；macOS = `with_mac_preset(WorkspaceWrite | ReadOnly)`。
-- `ExitReason::Denied` → 模型可执行文案的翻译（先例文案已在 plan-mode 决策 6 给出）。
+- 两档策略（`workspace:rw` / `workspace:ro`）在两平台的构造：Linux = `with_landlock`；macOS = `with_mac_preset(WorkspaceWrite | ReadOnly)`。
+- `ExitReason::Denied` → 模型可执行文案的翻译。
 - 「feature 开了但本机没有沙箱能力」的降级路径与**面向用户**的启动期提示（先例：`toolset.rs` 的 `merge_hints` / `degraded_hint`）。
 - 环境变量透传等价化（否则接入即全盘坏命令）。
 
 ### 范围外（明确不做的）
 
-- 通用的沙箱抽象层 / 可替换 trait（plan-mode 决策 5 已禁）。
+- 通用的沙箱抽象层 / 可替换 trait（本仓只消费 seabox，不定义抽象层）。
 - plan 模式本体的状态机（`/plan` / `/yolo`、`EnterPlanMode` / `ExitPlanMode`、`PlanPrompt` 第四通道）。
 - 细粒度策略配置（per-tool / per-path / 用户可写策略文件）。
 - 网络策略、seccomp 黑名单、namespace 组合的**产品化**配置（只用 seabox 默认 + 最少必要项）。
-- 把 `write` / `edit` 等本仓文件工具塞进沙箱（它们走进程内路径，见 plan-mode 决策 6：门禁不依赖 seabox）。
+- 把 `write` / `edit` 等本仓文件工具塞进沙箱（它们走进程内路径，门禁不依赖 seabox）。
 - 改 `ys-seabox` 内部实现（除上列「缺结构化探测」等必要公开面变更，且是独立可发布 crate，需单独评估）。
 
 ### 关键场景
@@ -114,7 +114,7 @@ seabox 接入后这条链变成：`CommandSpec` 构造（**必须显式带 env**
 - **D3 依赖边一律 `default-features = false`**：所有指向 `ys-tools-basic` 的依赖边（含 `tools-web` 的 dev-dep）与指向 `ys-seabox` 的边都必须写 `default-features = false`。否则 cargo 的 feature 统一会把默认值从别的边拉回来，`--no-default-features` 静默失效。**已在 `/tmp` 最小 workspace 实测验证**。
 - **D4 走 `spawn(Piped)` + 复用现有 drain，不用 `execute()`**：`execute()` 无输出上限（`child.rs:206` 只在 EOF 停 ⇒ OOM 风险）且一次跑到底（失去 `bash.rs:558` 的超时过继后台与中止组杀）。代价：`take_stdout()` 给的是 `OwnedFd`，需包一层 `tokio::fs::File::from_std` 才能复用 `drain_tail`；`try_wait`/`kill` 是同步的，须 `spawn_blocking`。
 - **D5 关闭形态的测试**：`./scripts/par-test.sh`（默认=开）+ 新增一遍 `--no-default-features` 透传（给脚本加 4 行开关，不另建脚本）。两条指纹锚 `fp_tools`/`fp_parent`（`toolset.rs:697`/`:702`）**不动** —— 关闭形态逐字节不变由既有断言自动兜底。
-- **D6 能力不可用 ⇒ 降级 + 面向用户提示**，不硬失败（沿用 plan-mode 决策 6 的形状，落点 `toolset.rs:88` 的 `merge_hints`）。默认开会把这条路径带到绝大多数用户面前。
+- **D6 能力不可用 ⇒ 降级 + 面向用户提示**，不硬失败（落点 `toolset.rs:88` 的 `merge_hints`）。默认开会把这条路径带到绝大多数用户面前。
 - **D7 环境变量必须显式透传**：seabox 不继承父 env（Linux `envp` 全由 `spec.env` 构造，macOS `env_clear`）——这是接入的硬前提，不是可选优化。
 - **D8 macOS 默认策略要用 `WorkspaceWrite` + 额外 `with_mac_write`**：该预设只放 cwd + TMPDIR，`cargo build` 需写 `~/.cargo`。
 
@@ -124,7 +124,7 @@ seabox 接入后这条链变成：`CommandSpec` 构造（**必须显式带 env**
 - [ ] **Q2 策略由谁决定、怎么传进去？** 环境变量（如 `YUSHAN_SANDBOX`）、`config.json` 字段、还是 CLI flag？只有 `workspace:rw` / `workspace:ro` 两档，还是要暴露更多 seabox 项（`--unshare-net` 之类）？**待用户确认**
 - [ ] **Q3 开启但本机不可用时的行为**（已定降级+提示，D6）**；另：是否要给 `ys-seabox` 加一个结构化可用性 API**（现只有 `check_capabilities() -> String`；`linux::landlock::is_available()` 等是 `cfg(target_os="linux")` 的 pub，macOS 侧无公开探测入口）？**待用户确认**
 - [x] ~~**Q4 输出上限与超时过继后台要保住吗？**~~ **已结：保住 ⇒ 走 `spawn(Piped)` + 自管 drain**（D4）。
-- [ ] **Q5 依赖形态**：`path = "../../crates/ys-seabox"`（vendored，与 plan-mode Q5「不用路径依赖」结论冲突）还是 crates.io `0.1`？**待用户确认**
+- [ ] **Q5 依赖形态**：`path = "../../crates/ys-seabox"`（vendored）还是 crates.io `0.1`？**待用户确认**
 - [ ] **Q6 一个 `sandbox` feature 覆盖三处 spawn，还是拆成 `shell-sandbox` / `search-sandbox`？** 拆开可分批验证，但 feature 组合爆炸（且 D5 的关闭形态矩阵随 feature 数平方增长）。**待用户确认**
 - [ ] **Q7 覆盖面**：`bash_bg` 是否本轮就接入（持有 `tokio::process::Child`，改动最大）？`app_loop.rs` 的 `!command` 与 `/resume` 重建路径要一起接吗？**待用户确认**
 - [ ] **Q8 `kill_group` / `probe_ulimit_block` 确认留在沙箱外**（杀的是宿主命名空间 pgid、探测仅读 `ulimit`）。**待用户确认**

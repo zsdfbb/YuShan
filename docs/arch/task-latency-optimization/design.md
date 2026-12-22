@@ -4,7 +4,7 @@
 - **状态**：proposed
 - **上游**：`docs/arch/task-latency-optimization/context.md`（杠杆 L1–L19）、
   `docs/reports/2026-10-29-task-latency-analysis.md`（测量与归因）
-- **决策记录**：[`adr-latency-levers.md`](adr-latency-levers.md)
+- **决策记录**：[`../../adr/0062-task-latency-levers.md`](../../adr/0062-task-latency-levers.md)
 - **已确认取舍**：墙钟优先；允许结构性改动；允许改默认值，但须有对照读数。
 
 ---

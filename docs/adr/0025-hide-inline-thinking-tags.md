@@ -24,8 +24,7 @@ accepted（2026-10-03）
 - **同仓库参考实现**：CodeWhale（`tmp/Codewhale/`）用 provider 级 `reasoning_stream_style`
   （`separate_field`/`inline_tags`/`none`）+ `trailing_tag_prefix_len` 扣留内核；
   但其**流式**只硬编码 `<think>`，与其**非流式**三标签 `strip_thinking_tags` 分叉（教训）。
-- `docs/arch/tui-stack-revisit/design.md` §3.5 早已把它记为「问题 #3 真因」并在 P4 列过，
-  **从未落地**（全库无任何标签剥离代码）。
+- 内联标签未被剥离（问题 #3 真因），全库无任何标签剥离代码。
 
 ## 决策
 

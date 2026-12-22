@@ -298,7 +298,7 @@ Loop：按什么规则推进
 静态插件直接注册 Rust Hook，动态插件通过 ABI 注册 Hook Adapter。第一版只支持启动时注册，不支持 Agent 运行期间热插拔或热卸载。
 
 > **状态（2026-10-22 更新）**：Hook 系统**有意推迟** —— 见 [ADR-0014](adr/0014-follow-up-without-hook-system.md)。
-> `app_loop` 层的 **follow-up（追问）**（设计见 `docs/design-plans/2026-09-15-follow-up.md`）
+> `app_loop` 层的 **follow-up（追问）**（设计见 `docs/design-plans/completed/2026-09-15-follow-up.md`）
 > **已落地**：一期判据在 `apps/ys-agent/src/post_turn.rs:66`（`should_follow_up`），
 > 三期清单 + 证据验收在 `apps/ys-agent/src/turn_advance.rs:59`（`advance`），两条入口共用。
 > 本节规范（Hook 系统）仍保持有效，待第二个真实消费者出现再落地。

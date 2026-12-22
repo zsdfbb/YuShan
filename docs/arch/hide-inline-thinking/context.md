@@ -18,9 +18,7 @@
    `AgentEvent::ModelTextDelta` → `TranscriptLine::Assistant`，**与正式答复不可区分，一律显示**。
 
 本需求针对的是**第 2 条**：内联标签未被剥离，导致「思考过程」当作 assistant 正文进入对话。
-`docs/arch/tui-stack-revisit/design.md` §3.5 已把它记为「用户报告的问题 #3 的真因」，
-并在 P4 计划「think 标签剥离 + `/thinking` 开关」；**但该 P4 从未落地**
-（全库仅 `ModelThinkingDelta` 路径有 thinking 处理，无任何标签剥离代码）。
+（全库仅 `ModelThinkingDelta` 路径有 thinking 处理，无任何标签剥离代码。）
 
 ## Provider 实证（DeepSeek / MiMo / MiniMax）
 

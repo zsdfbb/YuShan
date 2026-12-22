@@ -1,7 +1,7 @@
 # 配置统一（`config.toml` + 删环境变量 + `/login` 配搜索 key）— As-built
 
 > 性质：**实际建成记录**。设计见 `docs/arch/config-toml-migration/design.md`（含 context / review），
-> 执行过程见 `docs/exec-plans/2026-12-20-config-toml-migration.md`。日期：2026-12-20。
+> 执行过程见 `docs/exec-plans/completed/2026-12-20-config-toml-migration.md`。日期：2026-12-20。
 
 ## 一句话
 

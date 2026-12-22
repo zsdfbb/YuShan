@@ -95,12 +95,9 @@ apps/ys-agent           接线器（app_loop / capabilities / wiring / sessions 
 
 | 出处 | 原文 | 冲突点 |
 |---|---|---|
-| `docs/arch/tui-stack-revisit/design.md:92` | 「**历史**（↑↓，持久化 `~/.yushan/history`）｜ rustyline 内建 —— **↑↓ 从「滚动」还给历史**」 | 该方案要把 ↑↓ 从聊天滚动改归历史 |
-| `docs/arch/tui-pi-codewhale-borrow/design.md:262` | 「历史文件持久化 ｜ rustyline 自带 `~/.yushan/history`，**不做**」 | 明确列入**不做** |
 | `docs/design-final/coding-agent-tui.md:253` | 「竖直方向归聊天（`Up/Down/PageUp/PageDown`）」 | **已改为**：`↑↓` 归历史，滚动让给 `PageUp/PageDown` 与 `Ctrl+↑↓` |
 | `crates/ys-tui-coding/src/events.rs:24`（模块文档表） | `Up`/`Down`/`PageUp`/`PageDown` = **聊天滚动** | **已改为**：`↑` 取历史（历史为空才回落滚动），`Down` 仅浏览态内归历史 |
 | `docs/arch/tui-resident-status/improvements-p1-p2-p3.md:197,273` | 「13. 输入历史（↑/↓）… **rustyline**」 | 旧提案绑死 rustyline（已随 `645e339` 删除） |
-| `docs/arch/coding-agent-tui/tui-repl-context.md:94` | 「`rustyline` ｜ 行编辑 ｜ **已删除，需重新引入**」 | 引入 rustyline 才能白拿 history —— 但那是一次大替换 |
 | `docs/arch/gap-closure/context.md:524`（Q7） | 「rustyline 是否替换 ratatui …… 本轮已决定**先不动**」 | 待决方向，未被采纳 |
 
 **结论**：本需求不是「补一块空缺」，而是**要推翻两条已记录的「不做」并重划键位归属**。这必须由

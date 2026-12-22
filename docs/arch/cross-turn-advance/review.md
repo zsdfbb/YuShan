@@ -1,6 +1,6 @@
 # Follow-up 设计计划 — 质量分析
 
-> 分析对象：`docs/design-plans/2026-09-15-follow-up.md`（分析时 144 行，2026-09-15；
+> 分析对象：`docs/design-plans/completed/2026-09-15-follow-up.md`（分析时 144 行，2026-09-15；
 > **修订后 257 行，2026-11-06**）
 > 决策记录：ADR-0014（accepted 2026-09-15）
 > 对照 as-built：`apps/ys-agent/src/app_loop.rs`（2026-11-06 核实）
@@ -8,7 +8,7 @@
 >
 > ⚠️ **本文记录的是修订前的状态**。§6.1 的 F1–F6 已全部落地，F1–F2 / F4–F6 的状态见
 > 各条后的「已做」标记。保留原文是为了留下「为什么改」的依据。
-> 现行设计请看 `docs/design-plans/2026-09-15-follow-up.md`；消费者索引见同目录 `follow-up.md`。
+> 现行设计请看 `docs/design-plans/completed/2026-09-15-follow-up.md`；消费者索引见同目录 `follow-up.md`。
 
 ## 0. 结论摘要
 
@@ -27,7 +27,7 @@
 
 | 项 | 值 |
 |---|---|
-| 分析对象 | `docs/design-plans/2026-09-15-follow-up.md` 的设计方案 |
+| 分析对象 | `docs/design-plans/completed/2026-09-15-follow-up.md` 的设计方案 |
 | 参照 | `context.md`（同目录上一轮的调查）、ADR-0014、as-built 源码 |
 | 维度 | 全量（可行性 / 可维护性 / 可理解性 / 性能与可靠性） |
 | 不在范围 | 代码实现（尚不存在）；ADR-0047 的方案本身（只在冲突处引用） |
@@ -42,7 +42,7 @@
 
 | 时间 | 事件 | 证据 |
 |---|---|---|
-| 2026-09-15 | design plan 写定，骨架 = `Request::Prompt` 臂内包 `while let Some(msg) = pending.take()` | `design-plans/2026-09-15-follow-up.md:55` |
+| 2026-09-15 | design plan 写定，骨架 = `Request::Prompt` 臂内包 `while let Some(msg) = pending.take()` | `design-plans/completed/2026-09-15-follow-up.md:55` |
 | 2026-09-15 → 10-17 之间 | **同一个骨架真的实现过**：`apps/ys-agent/src/follow_up.rs`（`should_review` / `TurnKind` / `REVIEW_PROMPT` / `REVIEW_MIN_ROUNDS`） | `git show 466ab11~1:apps/ys-agent/src/follow_up.rs` |
 | **2026-10-17** | **ADR-0041 删除该文件与整个 `pending.take()` 循环**，并把「每次用户输入恰好跑一个回合」升为不变量 | `docs/adr/0041-remove-completion-review-turn.md`；`app_loop.rs:54`（不变量 ④） |
 | 2026-10-22 | ADR-0047 说「follow-up 缺协议格」 | `adr/0047:184` |
@@ -254,7 +254,7 @@ match req { ... }      // 各臂
 
 | # | 建议 | 落点 | 状态 |
 |---|---|---|---|
-| F1 | 在 design plan 头部加「**骨架已过时**」警示，指明现行结构是 `run_turn_chain` 三调用点 | `design-plans/2026-09-15-follow-up.md:1-8` | ✅ 已做 |
+| F1 | 在 design plan 头部加「**骨架已过时**」警示，指明现行结构是 `run_turn_chain` 三调用点 | `design-plans/completed/2026-09-15-follow-up.md:1-8` | ✅ 已做 |
 | F2 | 重写 §3.1 与 §3.4：改成「新增第四个调用点」而非「在 `Prompt` 臂包 `while`」 | 同上 `§3.1` / `§3.4` | ✅ 已做 |
 | F3 | 补测试：`StopReason::{Cancelled,Truncated,MaxRounds}` 时**不**追问 | 同上 `§5` | ✅ 已做（并加为护栏 ④） |
 | F4 | 在 `TODO.md` §B 补指针：「已有 design plan，骨架早于 `Wake` 改造与 ADR-0041」 | `docs/TODO.md` §B | ⬜ **待做**（已提交文档，待批准） |

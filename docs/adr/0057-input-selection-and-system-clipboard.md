@@ -7,6 +7,8 @@
 
 accepted（2026-10-26）—— 已实施。
 
+> 局部修订：决策 3 已被 [ADR-0059](0059-ctrl-a-select-all-and-ctrl-v-paste.md:130) 推翻。
+
 落点：`crates/ys-tui-coding/src/run.rs`（`write_clipboard` / `write_system_clipboard` /
 `clipboard_writers` / `spawn_writer`）、`input.rs`（选区原语 + 视觉行移动）、
 `events.rs`（键位分派）、`draw.rs`（`input_selection_cells` + `wrap_width` 写回）、

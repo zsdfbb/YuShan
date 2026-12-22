@@ -78,7 +78,7 @@
 |---|---|---|
 | `docs/arch/tool-call-efficiency/context.md`（2026-10-10） | 工具调用形态（`cd` 前缀、多目标、并行只读）；约束「**不放宽任何输出上限**」 | A 的正向：只在**形状 / 提示**上收窄，不放大上限 |
 | `docs/arch/llm-api-unavailable/context.md` | **传输层**空响应（200 + 非 SSE 体）、超时、半截流；**场景 4 明确「合法空回复（无内容、无工具、`finish_reason=stop`）是正常收尾，不得误伤」**（该文件 152-153 行） | B 的**边界必须与它对齐** —— 本需求管的是「合法但仍无可见产出」那一档，**有意收窄其「正常」判定** |
-| `docs/arch/long-horizon-completion/design.md` | 长程「完成」判据；445 行记「静默把半截 / 空响应当 `Completed` = 静默丢工作」 | B 的同源账；`StopReason` 至今仍 4 态（`crates/ys-core/src/stop.rs`），说明**未落地** |
+| `docs/arch/long-horizon-completion/design.md` | 长程「完成」判据；445 行记「静默把半截 / 空响应当 `Completed` = 静默丢工作」 | B 的同源账；`StopReason` 已扩为 6 态（`crates/ys-core/src/stop.rs`：+`Truncated`/`Failed`/`NoOutput`）⇒ **已落地** |
 | `docs/arch/tui-resident-status/`、`tui-status-display/` | 常驻 footer / 状态行形态 | 过程叙述若要落到状态行，须与它们的形态约定一致 |
 
 ## 现有架构

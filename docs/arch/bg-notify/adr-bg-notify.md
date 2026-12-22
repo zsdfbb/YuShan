@@ -131,7 +131,7 @@ accepted（2026-10-23）。已实现，见 [`review-impl.md`](./review-impl.md) 
 
 - [`docs/arch/bg-notify/design.md`](../arch/bg-notify/design.md) — 完整设计
 - [`docs/arch/bg-notify/context.md`](../arch/bg-notify/context.md) — 现状与实测数据
-- [ADR-0017](./0017-compaction-hardening.md) — 决策 12：系统注入走 `User` 角色
-- [ADR-0049](./0049-final-answer-boundary-drain.md) — `Boundary` 消费语义
+- [ADR-0017](../../adr/0017-compaction-hardening.md) — 决策 12：系统注入走 `User` 角色
+- [ADR-0049](../../adr/0049-final-answer-boundary-drain.md) — `Boundary` 消费语义
 - `crates/ys-protocol/src/boundary.rs:23` — `Boundary::Deferred` 既有定义
 - `apps/ys-agent/src/subagent.rs` — 异步 subagent「不需要 poll」的先例

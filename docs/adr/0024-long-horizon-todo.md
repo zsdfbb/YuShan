@@ -6,6 +6,8 @@
 
 accepted（2026-09-23）
 
+> 局部修订：决策 5（todo 状态 = 最后一次调用）已被本 ADR 推翻（见正文）；后续见 [ADR-0072](0072-goal-todo-verification.md)。
+
 ## 背景
 
 - **需求**（原话）：「重新考虑 todo 的设计，我们需要提供**长程任务的成功率**和**闭环能力**。它可以和 subagent 结合起来，比如主 agent 按照 todo 派发 subagent 等等、agent 按照 todo 逐个完成等等」。澄清见 [`../arch/long-horizon-todo/context.md`](../arch/long-horizon-todo/context.md) §7（7 条，含「回合之间」「持久化」「写计划=Tool 推动=Follow-up」「主 agent 执行、只有主 agent 有 todo」「侧栏展示」）。
@@ -33,7 +35,7 @@ accepted（2026-09-23）
 
 ### 3. 推进：follow-up 判据换成「有未完成项」，五道护栏
 
-- **判据**：`store.has_open_items()`。它**取代** [`design-plans/2026-09-15-follow-up.md`](../design-plans/2026-09-15-follow-up.md) §3.2 的 git HEAD 对比作为**todo 的推进判据** —— 后者是为「commit 后同步文档」设的，与 todo 无关。
+- **判据**：`store.has_open_items()`。它**取代** [`design-plans/completed/2026-09-15-follow-up.md`](../design-plans/completed/2026-09-15-follow-up.md) §3.2 的 git HEAD 对比作为**todo 的推进判据** —— 后者是为「commit 后同步文档」设的，与 todo 无关。
 
   ⚠️ **与已上线的一期是并存，不是替换**：一期的 HEAD 判据已实现并生效（`apps/ys-agent/src/post_turn.rs:66` 的 `should_follow_up`，`app_loop.rs:801` 调用，受 `follow_up_on_commit` 开关控制）。本 ADR 的 `has_open_items()` 是**同一循环里的第二个判据**，两者各管一种触发源：
 

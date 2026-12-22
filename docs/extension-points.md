@@ -72,4 +72,4 @@ Loop       按什么规则推进
 - `docs/CONTEXT.md` —— 术语定义（回合 / 轮 / 追问 / 压缩 / Event / Hook…）
 - `docs/design.md` §6 —— Hook / Event 边界规范（**有意推迟**，见其状态注）
 - [ADR-0014](./adr/0014-follow-up-without-hook-system.md) —— 为什么只做 follow-up
-- `docs/design-plans/2026-09-15-follow-up.md` —— follow-up 的具体设计
+- `docs/design-plans/completed/2026-09-15-follow-up.md` —— follow-up 的具体设计

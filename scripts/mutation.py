@@ -125,6 +125,7 @@ PLUGIN_FIBER = "crates/ys-plugin/src/fiber.rs"
 PLUGIN_CONTEXT = "crates/ys-plugin/src/context.rs"
 PLUGIN_EFFECT = "crates/ys-plugin/src/effect.rs"
 PLUGIN_EVENTS = "crates/ys-plugin/src/events.rs"
+PLUGIN_APPROVAL = "crates/ys-tool/src/approval.rs"
 
 
 # ─────────────────────── cancellation：取消链路（ADR-0046） ───────────────────────
@@ -1663,6 +1664,32 @@ PLUGIN: list[Mutant] = [
             (PLUGIN_CONTEXT,
              "        app.wake_all();\n        Ok(disposer)",
              "        {\n            let _held = lock!(app.services);\n            let _ = &_held;\n            app.wake_all();\n        }\n        Ok(disposer)")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-loop",
+        name="并行段忽略注入的 summarizer（回落模型摘要器）",
+        desc="M1.5 可达性：并行调用点只钉一处的话，单点改坏不会变红",
+        cmd=CMD_PKG,
+        expect_red="injected_summarizer_wins_on_parallel_path",
+        edits=[
+            (LOOP_BASIC,
+             "            let fallback = ModelSummarizer { model: ctx.model };\n            let summarizer: &dyn ys_tool::Summarizer = ctx.summarizer.unwrap_or(&fallback);\n            // 用 `buffer_unordered` 而非 `spawn`",
+             "            let fallback = ModelSummarizer { model: ctx.model };\n            let summarizer: &dyn ys_tool::Summarizer = &fallback;\n            // 用 `buffer_unordered` 而非 `spawn`")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-tool",
+        name="ApprovalChain 首个 Denied 后不短路（继续问后续 handler）",
+        desc="M1.5 组合器：一票否决即停问，不得继续弹审批框",
+        cmd=CMD_PKG,
+        expect_red="approval_chain_first_denied_vetoes",
+        edits=[
+            (PLUGIN_APPROVAL,
+             "            if let ApprovalDecision::Denied { reason } =\n                handler.request_approval(tool_name, input).await\n            {\n                return ApprovalDecision::Denied { reason };\n            }",
+             "            if let ApprovalDecision::Denied { reason } =\n                handler.request_approval(tool_name, input).await\n            {\n                let _ = reason;\n            }")
         ],
     ),
 ]

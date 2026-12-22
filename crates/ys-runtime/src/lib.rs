@@ -113,6 +113,136 @@ mod tests {
         assert_eq!(result.rounds, 2);
     }
 
+    /// `agent_loop` 替换执行策略：自定义 Loop 被 `run_turn` 真的调到（而非 `BasicLoop`）。
+    #[tokio::test]
+    async fn agent_loop_setter_replaces_execution_strategy() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MarkLoop(Arc<AtomicBool>);
+
+        #[async_trait::async_trait]
+        impl AgentLoop for MarkLoop {
+            async fn run_turn(
+                &self,
+                _input: AgentInput,
+                _ctx: &mut RuntimeContext<'_>,
+            ) -> Result<RunResult, LoopError> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(RunResult {
+                    stop_reason: StopReason::Completed,
+                    usage: ys_core::Usage::default(),
+                    cache_reading: None,
+                    compaction_usage: ys_core::Usage::default(),
+                    rounds: 7,
+                    final_message: None,
+                })
+            }
+        }
+
+        let called = Arc::new(AtomicBool::new(false));
+        let model = MockModel::new("m");
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+        let mut agent = AgentBuilder::new()
+            .agent_loop(MarkLoop(called.clone()))
+            .build()
+            .unwrap();
+
+        let result = agent
+            .run_turn(
+                AgentInput::text("go"),
+                AgentPorts::new(Some(&model), &mut session, &mut events, None),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            called.load(Ordering::SeqCst),
+            "agent_loop 设置的 Loop 必须被调用"
+        );
+        assert_eq!(result.rounds, 7, "结果应来自自定义 Loop，而非 BasicLoop");
+    }
+
+    /// `summarizer` 设置后必须进 `RuntimeContext`（否则第三方摘要器不可达）。
+    #[tokio::test]
+    async fn summarizer_setter_reaches_runtime_context() {
+        use std::sync::{Arc, Mutex};
+
+        struct Probe;
+
+        #[async_trait::async_trait]
+        impl ys_tool::Summarizer for Probe {
+            async fn summarize(&self, _c: &str, _p: &str) -> Result<String, String> {
+                Ok("s".into())
+            }
+        }
+
+        /// 记录 `ctx.summarizer` 是否在、以及调一下拿到的回值（行为断言，兼验原样转发）。
+        struct InspectLoop(Arc<Mutex<Option<Option<String>>>>);
+
+        #[async_trait::async_trait]
+        impl AgentLoop for InspectLoop {
+            async fn run_turn(
+                &self,
+                _input: AgentInput,
+                ctx: &mut RuntimeContext<'_>,
+            ) -> Result<RunResult, LoopError> {
+                let observed = match ctx.summarizer {
+                    Some(s) => Some(s.summarize("c", "p").await.unwrap_or_default()),
+                    None => None,
+                };
+                *self.0.lock().unwrap() = Some(observed);
+                Ok(RunResult {
+                    stop_reason: StopReason::Completed,
+                    usage: ys_core::Usage::default(),
+                    cache_reading: None,
+                    compaction_usage: ys_core::Usage::default(),
+                    rounds: 0,
+                    final_message: None,
+                })
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(None));
+        let model = MockModel::new("m");
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+
+        let mut agent = AgentBuilder::new()
+            .agent_loop(InspectLoop(seen.clone()))
+            .summarizer(Probe)
+            .build()
+            .unwrap();
+        agent
+            .run_turn(
+                AgentInput::text("go"),
+                AgentPorts::new(Some(&model), &mut session, &mut events, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(Some("s".to_string())),
+            "builder 设的 summarizer 必须出现在 RuntimeContext 上并可被真的调到"
+        );
+
+        // 不设时保持 None（循环回落到模型摘要器）。
+        let seen2 = Arc::new(Mutex::new(None));
+        let mut agent2 = AgentBuilder::new()
+            .agent_loop(InspectLoop(seen2.clone()))
+            .build()
+            .unwrap();
+        agent2
+            .run_turn(
+                AgentInput::text("go"),
+                AgentPorts::new(Some(&model), &mut session, &mut events, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*seen2.lock().unwrap(), Some(None));
+    }
+
     /// 入口即中止：预置 `Abort` → `run_turn` 返回 `Cancelled`。
     #[tokio::test]
     async fn test_abort_boundary_cancels_turn() {

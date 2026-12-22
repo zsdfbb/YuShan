@@ -954,7 +954,8 @@ mod steps {
             tool_name: &str,
             tool_args: &serde_json::Value,
         ) -> CoreToolResult {
-            let summarizer = ModelSummarizer { model: ctx.model };
+            let fallback = ModelSummarizer { model: ctx.model };
+            let summarizer: &dyn ys_tool::Summarizer = ctx.summarizer.unwrap_or(&fallback);
             let boundary_arc = ctx.boundary.clone();
             let boundary_ref: Option<&dyn ys_protocol::BoundarySource> = boundary_arc.as_deref();
             match ctx.registry.get(tool_name) {
@@ -963,7 +964,7 @@ mod steps {
                     // 与并行路径同款：工具内始终有 deadline 可依。
                     let mut tool_ctx =
                         ToolContext::new(boundary_ref, ctx.cwd.clone(), ctx.workspace_root.clone())
-                            .with_summarizer(&summarizer)
+                            .with_summarizer(summarizer)
                             .with_tool_budget(budget);
                     if let Some(runner) = ctx.subagent {
                         tool_ctx = tool_ctx.with_subagent(runner);
@@ -1004,7 +1005,8 @@ mod steps {
                 .await
                 .map_err(LoopError::Event)?;
             }
-            let summarizer = ModelSummarizer { model: ctx.model };
+            let fallback = ModelSummarizer { model: ctx.model };
+            let summarizer: &dyn ys_tool::Summarizer = ctx.summarizer.unwrap_or(&fallback);
             // 用 `buffer_unordered` 而非 `spawn`（`Tool::call` 的 future 非 `'static`）；`boundary_arc` 必须先于 `futs` 声明，否则 `futs` 借到已析构的值。
             let boundary_arc = ctx.boundary.clone();
             let boundary_ref: Option<&dyn ys_protocol::BoundarySource> = boundary_arc.as_deref();
@@ -1016,7 +1018,7 @@ mod steps {
                 // 外层预算挂进 `ToolContext`；预算按工具算（声明值 → `bash_timeout` → 300s），并行批里各自独立。
                 let mut tool_ctx =
                     ToolContext::new(boundary_ref, ctx.cwd.clone(), ctx.workspace_root.clone())
-                        .with_summarizer(&summarizer)
+                        .with_summarizer(summarizer)
                         .with_tool_budget(budget);
                 if let Some(runner) = ctx.subagent {
                     tool_ctx = tool_ctx.with_subagent(runner);

@@ -252,6 +252,88 @@ mod tests {
         );
     }
 
+    // 注入的摘要器优先于模型摘要器：探针工具拿到的必须是注入那个（而不是循环自建）。
+    // 串行与并行两条调用点各一条：只钉一处时另一处改坏不会变红。
+    struct Marker;
+    #[async_trait::async_trait]
+    impl ys_tool::Summarizer for Marker {
+        async fn summarize(&self, _c: &str, _p: &str) -> Result<String, String> {
+            Ok("injected".into())
+        }
+    }
+
+    struct SummaryProbe {
+        saw: Arc<AtomicBool>,
+        safe: bool,
+    }
+    #[async_trait::async_trait]
+    impl Tool for SummaryProbe {
+        fn spec(&self) -> ys_tool::ToolSpec {
+            ys_tool::ToolSpec::new("probe", "probes summarizer", serde_json::json!({}))
+        }
+        fn is_concurrency_safe(&self) -> bool {
+            self.safe
+        }
+        async fn call(
+            &self,
+            _input: serde_json::Value,
+            ctx: ToolContext<'_>,
+        ) -> Result<ys_tool::ToolResult, ys_tool::ToolError> {
+            let got = match ctx.summarizer {
+                Some(s) => s.summarize("c", "p").await.unwrap_or_default(),
+                None => String::new(),
+            };
+            self.saw.store(got == "injected", Ordering::SeqCst);
+            Ok(ys_tool::ToolResult::text("probed", false))
+        }
+    }
+
+    /// 跑一轮探针工具，回「注入摘要器被真的用到」；`safe` 决定走并行还是串行调用点。
+    async fn probe_sees_injected_summarizer(safe: bool) -> bool {
+        let model = MockModel::new("m");
+        model.push_tool_call("probe", serde_json::json!({}));
+        model.push_text("done");
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+        let saw_injected = Arc::new(AtomicBool::new(false));
+        let registry = ToolRegistry::build(vec![Box::new(SummaryProbe {
+            saw: saw_injected.clone(),
+            safe,
+        })])
+        .unwrap();
+
+        let marker = Marker;
+        let mut ctx = make_ctx(
+            &model,
+            &registry,
+            &mut session,
+            &mut events,
+            RunLimits::new(5),
+        )
+        .with_summarizer(&marker);
+        BasicLoop
+            .run_turn(AgentInput::text("go"), &mut ctx)
+            .await
+            .unwrap();
+        saw_injected.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn injected_summarizer_wins_on_serial_path() {
+        assert!(
+            probe_sees_injected_summarizer(false).await,
+            "RuntimeContext.summarizer 注入时必须优先于 ModelSummarizer（串行调用点）"
+        );
+    }
+
+    #[tokio::test]
+    async fn injected_summarizer_wins_on_parallel_path() {
+        assert!(
+            probe_sees_injected_summarizer(true).await,
+            "RuntimeContext.summarizer 注入时必须优先于 ModelSummarizer（并行调用点）"
+        );
+    }
+
     // TC6：入口即中止（Abort 取代 CancelToken）
     #[tokio::test]
     async fn test_abort_at_entry() {

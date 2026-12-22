@@ -12,7 +12,7 @@ mod subagent;
 mod summarizer;
 mod truncate;
 
-pub use approval::{ApprovalDecision, ApprovalHandler, AutoApprove};
+pub use approval::{ApprovalChain, ApprovalDecision, ApprovalHandler, AutoApprove};
 pub use context::*;
 pub use error::*;
 pub use notice::*;

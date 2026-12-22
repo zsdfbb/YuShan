@@ -1,9 +1,9 @@
-# plugin-kernel — `ys-plugin` M1 As-built
+# plugin-kernel — `ys-plugin` M1 + M1.5 As-built
 
 > 性质：**实际建成记录**（as-built）。只写当前代码的样子。
 > 决策依据：[ADR-0082](../../adr/0082-plugin-kernel-minimal-cordis.md)。
 > 设计输入：[`docs/arch/plugin-kernel/design.md`](../arch/plugin-kernel/design.md)（含 [context](../arch/plugin-kernel/context.md) / [review](../arch/plugin-kernel/review.md)）。
-> 日期：2026-12-19
+> 日期：2026-12-19（M1）/ 2026-12-21（M1.5）
 
 ## 一句话
 
@@ -106,7 +106,24 @@
 | M8 | `shutdown` 跳过根 fiber | `shutdown_revokes_everything_registered_on_root_and_children`（+2） |
 | M9 | `provide` 持 `services` 锁时唤醒 | `concurrent_provide_and_plugin_do_not_deadlock` |
 
-## 5. 不做与后续
+## 5. M1.5：内核可达性（2026-12-21）
+
+三条可替换缝从「字段/内部构造」变成「外部可达」，零行为变化。
+
+| 缝 | 当前形态 | 落点 |
+|---|---|---|
+| 执行循环 | `AgentBuilder::agent_loop(impl AgentLoop + 'static)`；不设则 `BasicLoop` | `crates/ys-runtime/src/builder.rs` |
+| 摘要器 | `RuntimeContext.summarizer: Option<&'a dyn Summarizer>` + `with_summarizer(...)`；`AgentBuilder::summarizer(...)`；`BasicLoop` 两处调用点（串行 `invoke_tool` / 并行 `run_parallel_segment`）改为**注入优先，未注入回落 `ModelSummarizer`** | `crates/ys-component/src/context.rs`、`crates/ys-runtime/src/{builder,agent}.rs`、`crates/ys-loop/src/basic.rs` |
+| 审批组合 | `ys_tool::ApprovalChain::new(Vec<Box<dyn ApprovalHandler>>)`：`needs_approval` 取任一，`request_approval` 首个 `Denied` 一票否决**并短路**（不再问后续 handler）；trait 签名不变 | `crates/ys-tool/src/approval.rs` |
+
+- **facade**：`ys_runtime::prelude` 导出 `Summarizer` / `ApprovalChain`（`crates/ys-runtime/src/prelude.rs`）。
+- **`RuntimeContext::new` 的 8 个参数位置未改**（新字段走 struct 字面量 `summarizer: None`），故既有构造点零改动。
+- **验收证据**：`cargo test -p ys-{tool,component,runtime,loop}` 全绿；`./scripts/par-test.sh` 72 个测试二进制全通过；
+  `prefix_fingerprint_is_anchored_and_stable` 绿；`cargo tree` 三者零 tokio；`lint-fn-length.py` 全绿；
+  `mutation.py plugin 11 12` → 2/2 被抓住（并行段忽略注入摘要器 / `ApprovalChain` 不短路）。
+- 报告：[`docs/reports/2026-12-21-plugin-m15-report.md`](../reports/2026-12-21-plugin-m15-report.md)。
+
+## 6. 不做与后续
 
 M1 边界之外（见 design §9）：`isolate`、`parallel`/`serial` 分发、`waterfall_sync`、`RegistryService`/`logger`、
 `provide_with_check`、`EffectGuard`、`internal/*` 事件、`apply` panic 捕获。M2 起才有 `ys-*` crate 依赖本 crate。

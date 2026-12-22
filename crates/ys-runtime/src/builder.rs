@@ -2,7 +2,7 @@ use super::{Agent, BuildError};
 use std::path::PathBuf;
 use ys_component::RunLimits;
 use ys_loop::{AgentLoop, BasicLoop};
-use ys_tool::{ApprovalHandler, Tool, ToolRegistry};
+use ys_tool::{ApprovalHandler, Summarizer, Tool, ToolRegistry};
 
 /// Agent 的静态组合器；会话、事件出口、模型与边界控制源均由调用方经端口传入。
 pub struct AgentBuilder {
@@ -12,6 +12,7 @@ pub struct AgentBuilder {
     cwd: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
     approval: Option<Box<dyn ApprovalHandler>>,
+    summarizer: Option<Box<dyn Summarizer>>,
     system_prompt: Option<String>,
 }
 
@@ -24,6 +25,7 @@ impl AgentBuilder {
             cwd: None,
             workspace_root: None,
             approval: None,
+            summarizer: None,
             system_prompt: None,
         }
     }
@@ -55,6 +57,18 @@ impl AgentBuilder {
         self
     }
 
+    /// 替换执行策略；不设则用 [`BasicLoop`]。
+    pub fn agent_loop(mut self, loop_impl: impl AgentLoop + 'static) -> Self {
+        self.loop_impl = Some(Box::new(loop_impl));
+        self
+    }
+
+    /// 提供工具摘要器；不设则循环用模型摘要器。
+    pub fn summarizer(mut self, summarizer: impl Summarizer + 'static) -> Self {
+        self.summarizer = Some(Box::new(summarizer));
+        self
+    }
+
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
         self
@@ -78,6 +92,7 @@ impl AgentBuilder {
             cwd,
             workspace_root,
             self.approval,
+            self.summarizer,
             self.system_prompt,
         ))
     }

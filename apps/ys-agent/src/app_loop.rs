@@ -6632,6 +6632,7 @@ mod tests {
         const MARKER: &str = "BG-ONE-SHOT-MARKER";
 
         let logs = TempDir::new("bg_wake_logs");
+        let go = logs.0.join("go.flag");
         let _env = BgEnv::set(&logs.0);
         let calls = Arc::new(CallLog::default());
         let mut h =
@@ -6642,26 +6643,34 @@ mod tests {
         };
         let session = slot.get();
         let mut cleanup = BgCleanup::new(&tasks);
+        // 闸门绝住命令：否则它可能在回合 1 前就退出，结果落进回合 1 的补投，回合 2 永远不会起。
+        let gate = format!(
+            "i=0; while [ ! -f '{}' ]; do i=$((i+1)); [ $i -gt 3000 ] && exit 99; sleep 0.01; done",
+            go.display()
+        );
         // marker 只进**工具输出**（渲染成 `Deferred` 正文）；占位消息里没有它。
-        let (_handle, _pid) = cleanup.start_with(&session, &format!("echo {MARKER} >&2"));
+        let (_handle, _pid) = cleanup.start_with(&session, &format!("{gate}; echo {MARKER} >&2"));
 
         // 回合 1：本用例唯一的一条用户请求。
         h.requests.send(prompt("起个后台命令")).await.unwrap();
         let first = collect_until_view(&mut h).await;
         assert_eq!(calls.count(), 1, "前提：第 1 个回合恰好一次模型调用");
 
-        // **不再发任何请求** —— 空闲态必须自己起一轮。
-        // 阻塞等子进程退出**必须放独立线程**：测试是单线程 runtime，在这里同步阻塞会让
-        // app 循环停摆（它才是挂 sink、投递结果的那一方）。
+        // **不再发任何请求**；放行命令：此刻回合 1 已收场 ⇒ 结果只能走空闲唤醒那条路。
+        std::fs::write(&go, b"").expect("放行触发文件");
+        // 靠进程内的全局 sweeper 推进（它每 100ms 一次），这里只等事件。
         let (background_turn, text) =
-            // 靠进程内的全局 sweeper 推进（它每 100ms 一次），这里只等事件。
-            // 不断言「必须落在回合 ≥2」：命令与回合的相对快慢取决于机器，
-            // 它可能在第 1 回合的补投里就到位；真正要钉的是「没人再发请求时结果自己到了」。
             wait_for_one_turn_after(&mut h, first, &[MARKER], Duration::from_secs(60), 0).await;
         assert!(
             text.contains(MARKER),
             "后台结果必须在无人发请求时自行送到（回合 {background_turn}）"
         );
+
+        // `DeferredResult` 在下一轮模型调用**之前**发出 ⇒ 等那条请求真落地（有界），不得按事件到达即断言。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !calls.requests().iter().any(|r| has_text(r, MARKER)) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         assert!(
             calls.count() >= 2,

@@ -76,7 +76,7 @@ SubagentAsyncTool::call            apps/ys-agent/src/subagent.rs:2026
 - **归属决定端点**：`Config::endpoint_for`（`apps/ys-agent/src/config.rs:786`）按归属 provider 取 `api_base` / `api_key`，
   `build_named_model`（`apps/ys-agent/src/main.rs:3175`）用 `compat_for_endpoint` / `request_headers_for_endpoint` 取方言与额外头 ——
   即构造的模型全部按归属那家，不沿用当前 provider。
-- **窗口也按归属取**：`Config::effective_context_window_in_for`（`:393`）走 `ProviderRegistry::catalog_context_window_in`（`provider.rs:534`）
+- **窗口也按归属取**：`Config::effective_context_window_in_for`（`:406`）走 `ProviderRegistry::catalog_context_window_in`（`provider.rs:534`）
   只读归属那家的目录，同名 id 跨 provider 不交叉借值（否则按错窗口决定压缩点）；仍受 `context_cap_tokens` 封顶。
 - **缓存键含归属 provider**：`SubagentModelCache` 的键是 `(Option<provider>, 裸名, effort)`
   （`apps/ys-agent/src/subagent.rs:1217` 的 `resolve_model`）—— 同名 id 跨 provider 各自一份实例。
@@ -206,6 +206,6 @@ SubagentSendTool::call                          apps/ys-agent/src/subagent.rs:20
 | 句柄形如 `sa{turn}.{n}` | `apps/ys-agent/src/subagent.rs:2121` `subagent_handle_carries_turn_and_sequence` |
 | 父表 12 元 / 无 `subagent` / 前缀 | `apps/ys-agent/src/toolset.rs:624` `prefix_fingerprint_is_anchored_and_stable` |
 | 跨 provider 归属（限定名 / 目录反查 / 歧义 / 未登录） | `apps/ys-agent/src/provider.rs:972` `test_resolve_model_owner_qualified_and_catalog`、`:1020` `test_resolve_model_owner_qualified_requires_login` |
-| 归属 provider 的窗口隔离 | `apps/ys-agent/src/provider.rs:1049` `test_catalog_context_window_in_is_scoped_to_owner`、`apps/ys-agent/src/config.rs:2778` `effective_context_window_in_for_scopes_to_owner` |
+| 归属 provider 的窗口隔离 | `apps/ys-agent/src/provider.rs:1049` `test_catalog_context_window_in_is_scoped_to_owner`、`apps/ys-agent/src/config.rs:2824` `effective_context_window_in_for_scopes_to_owner` |
 | 端点按归属 provider | `apps/ys-agent/src/config.rs:2836` `endpoint_for_uses_owner_auth_or_errs` |
 | 跨 provider 派发 + 缓存键含 provider | `apps/ys-agent/src/subagent.rs:3068` `cross_provider_dispatch_resolves_owner_and_caches_per_provider` |

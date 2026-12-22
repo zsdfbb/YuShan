@@ -137,103 +137,68 @@ fn web_stub() -> WebConfig {
 /// 探测一次搜索后端，把插件声明折平成有序工具表；该顺序即注册顺序，决定 `ToolRegistry::specs()` 与系统提示词工具清单。
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn build_tools(workspace: &Path, web: WebConfig) -> (Vec<Box<dyn Tool>>, Option<String>) {
-    build_tools_filtered(workspace, web, None)
+    let (tools, hint, _exec) = build_tools_with(workspace, web, ToolOpts::default());
+    (tools, hint)
 }
 
-/// [`build_tools`] 的允许集版本：`allow` 每项按名 retain（**保序子序列**，不排序），`None` = 全给；降级 `hint` 只按过滤后剩下的工具名派生。
+/// 允许集版本：`allow` 每项按名 retain（**保序子序列**，不排序），`None` = 全给；降级 `hint` 只按过滤后剩下的工具名派生。
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn build_tools_filtered(
     workspace: &Path,
     web: WebConfig,
     allow: Option<&[String]>,
 ) -> (Vec<Box<dyn Tool>>, Option<String>) {
-    build_tools_filtered_with_sandbox(workspace, web, allow, None)
-}
-
-/// [`build_tools_filtered`] 的本体：`sandbox_config` 是配置里的 `sandbox` 键；执行器只探测一次并随表返回，供父表追加段复用。
-pub fn build_tools_filtered_with_exec(
-    workspace: &Path,
-    web: WebConfig,
-    allow: Option<&[String]>,
-    sandbox_config: Option<&str>,
-) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
-    build_tools_filtered_with_exec_override(workspace, web, allow, sandbox_config, None)
-}
-
-/// 同 [`build_tools_filtered_with_exec`]，多一个 `sandbox_override`（CLI `--no-sandbox` ⇒ `Some("off")`，优先级最高）；`read` 结果预算用默认值。
-pub fn build_tools_filtered_with_exec_override(
-    workspace: &Path,
-    web: WebConfig,
-    allow: Option<&[String]>,
-    sandbox_config: Option<&str>,
-    sandbox_override: Option<&str>,
-) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
-    build_tools_filtered_with_budget(
-        workspace,
-        web,
+    let opts = ToolOpts {
         allow,
-        sandbox_config,
-        sandbox_override,
-        ys_tool::READ_RESULT_BUDGET_BYTES,
-        None,
-    )
+        ..ToolOpts::default()
+    };
+    let (tools, hint, _exec) = build_tools_with(workspace, web, opts);
+    (tools, hint)
 }
 
-/// 同 [`build_tools_filtered_with_exec_override`]，但注入 `read` 结果字节预算（来源：`[runtime].result_budget_bytes`）；工具本身不读任何环境变量。
-/// `credential_paths` 整份替换沙箱凭据拒绝清单（`None` = [`ys_tools_basic::default_credential_paths`]）。
-pub fn build_tools_filtered_with_budget(
-    workspace: &Path,
-    web: WebConfig,
-    allow: Option<&[String]>,
-    sandbox_config: Option<&str>,
-    sandbox_override: Option<&str>,
-    result_budget: usize,
-    credential_paths: Option<&[String]>,
-) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
-    build_tools_filtered_with_budget_and_plugins(
-        workspace,
-        web,
-        allow,
-        sandbox_config,
-        sandbox_override,
-        result_budget,
-        credential_paths,
-        None,
-    )
+/// 折表时的全部可选输入：未给项各自走默认（允许集全给 / 沙箱读配置 / 默认预算 / 内置凭据清单 / 同步同源生产者）。
+#[derive(Default)]
+pub struct ToolOpts<'a> {
+    /// 允许集：按名 retain 的保序子序列，`None` = 全给。
+    pub allow: Option<&'a [String]>,
+    /// 配置里的 `sandbox` 键。
+    pub sandbox: Option<&'a str>,
+    /// CLI `--no-sandbox` ⇒ `Some("off")`，优先级最高。
+    pub sandbox_override: Option<&'a str>,
+    /// `read` 结果字节预算（来源 `[runtime].result_budget_bytes`）；`None` = [`ys_tool::READ_RESULT_BUDGET_BYTES`]。
+    pub budget: Option<usize>,
+    /// 沙箱凭据拒绝清单（整份替换）；`None` = [`ys_tools_basic::default_credential_paths`]。
+    pub credentials: Option<&'a [String]>,
+    /// 装配期插件折出的网侧工具声明（`None` = 走同步同源生产者）。
+    pub plugins: Option<Vec<ToolPlugin>>,
 }
 
-/// 同 [`build_tools_filtered_with_budget`]，但接受装配期插件折出的工具声明（`None` = 走同步同源生产者）。
-/// 这个参数是 "装配表改读插件" 的落点：`Some(plugins)` 时网侧两条声明来自插件 `apply` 的贡献。
-#[allow(clippy::too_many_arguments)]
-pub fn build_tools_filtered_with_budget_and_plugins(
+/// 探测一次执行器并折出工具表：返回表、降级提示与执行器（后者供父表追加段复用，故只探测一次）。
+pub fn build_tools_with(
     workspace: &Path,
     web: WebConfig,
-    allow: Option<&[String]>,
-    sandbox_config: Option<&str>,
-    sandbox_override: Option<&str>,
-    result_budget: usize,
-    credential_paths: Option<&[String]>,
-    plugins: Option<Vec<ToolPlugin>>,
+    opts: ToolOpts<'_>,
 ) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
     // 探测一次：同一份 `backends` 既进 `grep` / `find` 又出降级提示。
     let backends = SearchBackends::detect();
-    let credential_paths: Option<Vec<std::path::PathBuf>> =
-        credential_paths.map(|paths| paths.iter().map(std::path::PathBuf::from).collect());
+    let credential_paths: Option<Vec<PathBuf>> = opts
+        .credentials
+        .map(|paths| paths.iter().map(PathBuf::from).collect());
     let (exec, sandbox_hint) = Exec::detect_with_credentials(
         workspace,
-        sandbox_config,
-        sandbox_override,
+        opts.sandbox,
+        opts.sandbox_override,
         credential_paths.as_deref(),
     );
 
-    let tools = assemble_tools_with_plugins(
+    let tools = flatten_tools(
         workspace,
         web.clone(),
         backends.clone(),
         &exec,
-        allow,
-        result_budget,
-        plugins,
+        opts.allow,
+        opts.budget.unwrap_or(ys_tool::READ_RESULT_BUDGET_BYTES),
+        opts.plugins,
     );
     // 沙箱提示只在表里还有会 spawn 的命令类工具时给出。
     let exec_hint = sandbox_hint.filter(|_| has_any(&tools, &["bash", "bash_bg", "grep", "find"]));
@@ -249,33 +214,21 @@ pub fn build_tools_filtered_with_budget_and_plugins(
     (tools, hint, exec)
 }
 
-/// 用**给定**执行器建表（不重新 `Exec::detect`）：子表与父表共用装配期那一份（M8：每工作区只构造一次沙箱）；预算必须由调用方显式注入（父子同值）。：子表与父表必须用同一份预算，否则同一 `read` 两处行为不一致。
-pub fn build_tools_with_exec_budget(
+/// 用**给定**执行器建表（不重新探测）：子表与父表共用装配期那一份（M8：每工作区只构造一次沙箱）；预算必须由调用方显式注入（父子同值，否则同一 `read` 两处行为不一致）。
+pub fn build_tools_using_exec(
     workspace: &Path,
     web: WebConfig,
-    allow: Option<&[String]>,
     exec: &Exec,
+    allow: Option<&[String]>,
     result_budget: usize,
 ) -> Vec<Box<dyn Tool>> {
     // `backends` 仍现扫 `PATH`（只读路径扫描、不 spawn、不碰沙箱）。
     let backends = SearchBackends::detect();
-    assemble_tools(workspace, web, backends, exec, allow, result_budget)
+    flatten_tools(workspace, web, backends, exec, allow, result_budget, None)
 }
 
-/// 表本体的唯一构造：按声明排序 → 折平 → 按 `allow` 保序 retain（`None` = 全给）。
-fn assemble_tools(
-    workspace: &Path,
-    web: WebConfig,
-    backends: SearchBackends,
-    exec: &Exec,
-    allow: Option<&[String]>,
-    result_budget: usize,
-) -> Vec<Box<dyn Tool>> {
-    assemble_tools_with_plugins(workspace, web, backends, exec, allow, result_budget, None)
-}
-
-/// 同 [`assemble_tools`]，但网侧声明可由插件折表提供（`None` = 同步生产者）。
-fn assemble_tools_with_plugins(
+/// 表本体的唯一构造：按声明排序 → 折平 → 按 `allow` 保序 retain；`plugins` 非空时网侧声明来自装配期插件（`None` = 同步生产者）。
+fn flatten_tools(
     workspace: &Path,
     web: WebConfig,
     backends: SearchBackends,
@@ -304,19 +257,6 @@ fn assemble_tools_with_plugins(
         tools.retain(|tool| allow.iter().any(|name| *name == tool.spec().name));
     }
     tools
-}
-
-/// [`build_tools_filtered`] 的 `sandbox_config` 版：只要表和提示。
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn build_tools_filtered_with_sandbox(
-    workspace: &Path,
-    web: WebConfig,
-    allow: Option<&[String]>,
-    sandbox_config: Option<&str>,
-) -> (Vec<Box<dyn Tool>>, Option<String>) {
-    let (tools, hint, _exec) =
-        build_tools_filtered_with_exec(workspace, web, allow, sandbox_config);
-    (tools, hint)
 }
 
 /// 过滤后的表里是否还存在 `names` 中的任一工具。
@@ -732,15 +672,13 @@ pub(crate) mod tests {
         let read_output = |budget: usize| {
             let dir = dir.clone();
             async move {
-                let (mut tools, _hint, _exec) = build_tools_filtered_with_budget(
-                    &dir,
-                    offline_web(),
-                    Some(&["read".to_string()]),
-                    None,
-                    None,
-                    budget,
-                    None,
-                );
+                let allow = ["read".to_string()];
+                let opts = ToolOpts {
+                    allow: Some(&allow),
+                    budget: Some(budget),
+                    ..ToolOpts::default()
+                };
+                let (mut tools, _hint, _exec) = build_tools_with(&dir, offline_web(), opts);
                 let read = tools
                     .iter_mut()
                     .find(|t| t.spec().name == "read")
@@ -1085,17 +1023,19 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `--no-sandbox` 必须在 `build_tools_filtered_with_exec_override` 里生效（不只是 `detect`）。
+    /// `--no-sandbox` 必须在 `build_tools_with` 的 `sandbox_override` 里生效（不只是 `detect`）。
     #[test]
     fn toolset_override_off_disables_sandbox_and_hint() {
         let dir = unique_dir("sandbox_override_toolset");
 
-        let (_tools, hint, exec) = build_tools_filtered_with_exec_override(
+        let (_tools, hint, exec) = build_tools_with(
             &dir,
             offline_web(),
-            None,
-            Some("ro"),
-            Some("off"),
+            ToolOpts {
+                sandbox: Some("ro"),
+                sandbox_override: Some("off"),
+                ..ToolOpts::default()
+            },
         );
         // `offline_web()` 会带 web/搜索后端降级提示；重点是**没有沙箱降级提示**。
         let hint_text = hint.unwrap_or_default();
@@ -1119,8 +1059,14 @@ pub(crate) mod tests {
         let empty_path = unique_dir("sandbox_hint_path");
         let _path = set_path(&empty_path);
 
-        let (_tools, hint, _exec) =
-            build_tools_filtered_with_exec(&dir, offline_web(), None, Some("bogus"));
+        let (_tools, hint, _exec) = build_tools_with(
+            &dir,
+            offline_web(),
+            ToolOpts {
+                sandbox: Some("bogus"),
+                ..ToolOpts::default()
+            },
+        );
         let hint = hint.expect("非法沙箱档位必须给提示");
         assert!(
             hint.contains("invalid sandbox policy"),
@@ -1147,8 +1093,14 @@ pub(crate) mod tests {
         let empty_path = unique_dir("sandbox_config_value_path");
         let _path = set_path(&empty_path);
 
-        let (_tools, hint, exec) =
-            build_tools_filtered_with_exec(&dir, offline_web(), None, Some("bogus"));
+        let (_tools, hint, exec) = build_tools_with(
+            &dir,
+            offline_web(),
+            ToolOpts {
+                sandbox: Some("bogus"),
+                ..ToolOpts::default()
+            },
+        );
         let hint = hint.expect("非法 config 值必须给提示");
         assert!(
             hint.contains("invalid sandbox policy") && hint.contains("config"),
@@ -1164,7 +1116,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&empty_path);
     }
 
-    /// `with_exec` 真落到表里的 `bash`：`ro` 档写 workspace 与临时目录之外必须报 `sandbox denied:`。
+    /// 沙箱档位经 `build_tools_with` 的 `sandbox` 进表：`ro` 档写 workspace 与临时目录之外必须报 `sandbox denied:`。
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
     async fn bash_tool_in_table_runs_under_sandbox() {
@@ -1193,8 +1145,14 @@ pub(crate) mod tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_file(&target);
-            let (tools, _hint, _exec) =
-                build_tools_filtered_with_exec(&dir, offline_web(), None, Some("ro"));
+            let (tools, _hint, _exec) = build_tools_with(
+                &dir,
+                offline_web(),
+                ToolOpts {
+                    sandbox: Some("ro"),
+                    ..ToolOpts::default()
+                },
+            );
             (dir, tools, target)
         };
 

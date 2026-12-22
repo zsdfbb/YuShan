@@ -61,7 +61,7 @@ apps/ys-agent/src/toolset.rs            并发准入表（edit 必须在「不�
 
 ## 匹配管线
 
-顺序由 `apply_edits_to_normalized_content`（`edit.rs:782`）钉死：**校验全部 `oldText` 非空 →
+顺序由 `apply_edits_to_normalized`（`edit.rs:644`）钉死：**校验全部 `oldText` 非空 →
 逐条在自己的空间里定位并按同一空间计数 → 排序查重叠 → 统一在原文空间替换**。任何一步失败都
 不写文件。
 

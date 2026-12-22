@@ -251,16 +251,15 @@ impl AgentFactory {
                 Some(tools) => (Some(tools.base), Some(tools.appended), tools.loop_factory),
                 None => (None, None, None),
             };
-        let (base_tools, hint, exec) = toolset::build_tools_filtered_with_budget_and_plugins(
-            workspace,
-            self.web.clone(),
-            role.and_then(|def| def.tools.as_deref()),
-            sandbox_config.as_deref(),
+        let opts = toolset::ToolOpts {
+            allow: role.and_then(|def| def.tools.as_deref()),
+            sandbox: sandbox_config.as_deref(),
             sandbox_override,
-            self.result_budget,
-            credential_paths.as_deref(),
-            base_plugins,
-        );
+            budget: Some(self.result_budget),
+            credentials: credential_paths.as_deref(),
+            plugins: base_plugins,
+        };
+        let (base_tools, hint, exec) = toolset::build_tools_with(workspace, self.web.clone(), opts);
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
         let child_prompt = prompt::build_system_prompt(workspace, &child_specs, &self.catalogue);
 
@@ -764,11 +763,14 @@ mod tests {
             let _ = std::fs::remove_dir_all(&ws);
             return;
         }
-        let (base_tools, _hint, _exec) = crate::toolset::build_tools_filtered_with_exec(
+        let (base_tools, _hint, _exec) = crate::toolset::build_tools_with(
             &ws,
             WebConfig::offline(FetchedDir::Temp(base.join("fetched"))),
-            def.tools.as_deref(),
-            Some("ro"),
+            crate::toolset::ToolOpts {
+                allow: def.tools.as_deref(),
+                sandbox: Some("ro"),
+                ..crate::toolset::ToolOpts::default()
+            },
         );
         let mut tools = f.append_parent_tools(&ws, base_tools, &built.exec, true, None);
         let bash = tools
@@ -798,7 +800,9 @@ mod tests {
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
     async fn parent_bash_runs_under_sandbox() {
+        // `HOME` 是目标落点而 `ro` 恒放通 `/tmp:rw`：不持锁时并发用例把 `HOME` 改到 `/tmp` 下就会假绿。
         let prepared = {
+            let _guard = crate::test_env::env_lock();
             let base = unique_dir("parent_sandbox");
             let ws = unique_dir("parent_sandbox_ws");
             let (exec, _hint) = ys_tools_basic::Exec::detect(&ws, Some("ro"));
@@ -822,11 +826,13 @@ mod tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_file(&outside);
-            let (base_tools, _hint, _exec2) = crate::toolset::build_tools_filtered_with_exec(
+            let (base_tools, _hint, _exec2) = crate::toolset::build_tools_with(
                 &ws,
                 WebConfig::offline(FetchedDir::Temp(base.join("fetched"))),
-                None,
-                Some("ro"),
+                crate::toolset::ToolOpts {
+                    sandbox: Some("ro"),
+                    ..crate::toolset::ToolOpts::default()
+                },
             );
             let f = factory(&base);
             let tools = f.append_parent_tools(&ws, base_tools, &exec, false, None);

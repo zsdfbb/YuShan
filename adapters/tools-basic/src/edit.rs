@@ -641,7 +641,7 @@ fn apply_matched(original: &str, matched: &[MatchedEdit], path: &str) -> Result<
 }
 
 /// 在 LF 归一化后的内容上应用全部 `edits`：逐条定位并按同一空间计唯一性 → 排序查重叠 → 统一在原文空间替换；任一步失败即不写文件。
-fn apply_edits_to_normalized_content(
+fn apply_edits_to_normalized(
     content: &str,
     edits: &[(String, String)],
     path: &str,
@@ -927,7 +927,7 @@ impl Tool for EditTool {
         let (had_bom, content) = split_bom(&raw_content);
         let ending = detect_line_ending(content);
         let normalized = normalize_to_lf(content);
-        let applied = apply_edits_to_normalized_content(&normalized, &edits, &path)?;
+        let applied = apply_edits_to_normalized(&normalized, &edits, &path)?;
 
         let restored = restore_line_endings(&applied.new_content, ending);
         let final_content = if had_bom {

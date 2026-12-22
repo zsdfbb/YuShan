@@ -1,19 +1,30 @@
 //! U2 / M4 成本断言：`plan_elisions` 只维护残量、不复制整条历史（独立测试二进制，分配器不污染 lib 单测）。
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use ys_core::{ContentBlock, Message, Role};
 use ys_loop::{plan_elisions, tool_result_tokens};
 
-/// 计数分配器：累积 `alloc` / `realloc` 请求的字节数。
+/// 计数分配器：累积**当前线程** `alloc` / `realloc` 请求的字节数。
 struct Counting;
 
-static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+// 线程级计数：并行时对方在锁外构造夹具的分配不得计进本线程的度量窗口。
+thread_local! {
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+}
 
-// SAFETY: 全部转发给 `System`，只在前后加一次原子加。
+fn add_allocated(bytes: usize) {
+    let _ = ALLOCATED.try_with(|cell| cell.set(cell.get() + bytes));
+}
+
+fn allocated() -> usize {
+    ALLOCATED.try_with(|cell| cell.get()).unwrap_or(0)
+}
+
+// SAFETY: 全部转发给 `System`，只在前后加一次线程局部计数。
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+        add_allocated(layout.size());
         unsafe { System.alloc(layout) }
     }
 
@@ -22,7 +33,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATED.fetch_add(new_size, Ordering::Relaxed);
+        add_allocated(new_size);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -49,15 +60,11 @@ fn tool_result(id: usize, content: String) -> Message {
     }
 }
 
-/// 本文件两条度量用例串行化：计数器是进程级的。
-static MEASURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// 调用期间的分配字节数。
+/// 调用期间的分配字节数（只算当前线程）。
 fn bytes_during(f: impl FnOnce()) -> usize {
-    let _guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let before = ALLOCATED.load(Ordering::SeqCst);
+    let before = allocated();
     f();
-    ALLOCATED.load(Ordering::SeqCst) - before
+    allocated() - before
 }
 
 /// 16 条 4 KiB 工具结果：`to_vec` 版运行期至少要复制 64 KiB，残量版只分配计划表。

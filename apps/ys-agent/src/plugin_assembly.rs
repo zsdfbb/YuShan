@@ -29,7 +29,7 @@ pub struct PluginInputs<'a> {
 
 /// 插件折出的两张表 + 装配期取到的执行循环工厂。
 pub struct PluginTools {
-    /// 网侧两条（order 9/10）；`assemble_tools` 把它接在基础 9 条之后。
+    /// 网侧两条（order 9/10）；`flatten_tools` 把它接在基础 9 条之后。
     pub base: Vec<ToolPlugin>,
     /// `todo`（100）与 `remember`（101）；父表追加段末两位。
     pub appended: Vec<ToolPlugin>,

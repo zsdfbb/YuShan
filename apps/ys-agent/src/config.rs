@@ -404,7 +404,7 @@ impl Config {
 
     /// 按给定模型名 + 归属 provider 取有效窗口（含 `context_cap_tokens` 封顶）；`owner = None` 即当前 provider 口径。
     pub fn effective_context_window_in_for(&self, model: &str, owner: Option<&str>) -> usize {
-        let declared = self.context_window_with_source_in_for(model, owner).0;
+        let declared = self.context_window_source_in_for(model, owner).0;
         match self.context_cap_tokens() {
             0 => declared,
             cap => declared.min(cap),
@@ -412,7 +412,7 @@ impl Config {
     }
 
     /// 按给定模型名 + 归属 provider 解析窗口及来源；归属已知时只读那家目录与兜底，不交叉借同名 id。
-    pub fn context_window_with_source_in_for(
+    pub fn context_window_source_in_for(
         &self,
         model: &str,
         owner: Option<&str>,
@@ -449,7 +449,7 @@ impl Config {
 
     /// 按**给定模型名**解析 context window **及其来源**；窗口值与来源**成对**产出，分开两次判定会漂移。
     pub fn context_window_with_source_for(&self, model: &str) -> (usize, ContextWindowSource) {
-        self.context_window_with_source_in_for(model, None)
+        self.context_window_source_in_for(model, None)
     }
 
     /// 当前 model 的 context window **及其来源**（同 [`Self::context_window_with_source_for`]）。
@@ -940,7 +940,7 @@ fn parse_user_config_value(raw_value: serde_json::Value, log_path: Option<&Path>
     user.memory = sanitize_bool("memory", raw.memory, log_path);
     user.sandbox = sanitize_sandbox(raw.sandbox, log_path);
     user.sandbox_credential_paths =
-        sanitize_sandbox_credential_paths(raw.sandbox_credential_paths, log_path);
+        sanitize_credential_paths(raw.sandbox_credential_paths, log_path);
 
     // 重试 / 超时**逐字段独立**覆盖：未给的项保持默认；重试三项允许 0，超时两项不允许 0。
     user.model_retry = parse_model_retry(raw.model_retry, log_path);
@@ -1138,7 +1138,7 @@ fn sanitize_sandbox(value: Option<serde_json::Value>, log_path: Option<&Path>) -
 }
 
 /// 沙箱凭据拒绝清单：只认字符串数组，逐项 trim 后非空才收；非数组或含非字符串项则整个键丢弃并记日志。
-fn sanitize_sandbox_credential_paths(
+fn sanitize_credential_paths(
     value: Option<serde_json::Value>,
     log_path: Option<&Path>,
 ) -> Option<Vec<String>> {

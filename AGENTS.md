@@ -66,9 +66,11 @@ YuShan/
   首参不是子命令时补 `build`（`--tests` / `check -p ys-loop` 原样透传）；缓存清理阈值与选项见脚本头注释。
 - `cargo clippy --all-targets` / `cargo fmt`
 - **`./scripts/par-test.sh` —— 全量测试的唯一入口，必须用它**（直接跑 `cargo test --workspace` 不算跑过）：
-  跨二进制并行，选项见 `--help`；跑测试前先跑函数长度 lint（>100 代码行的 `fn` 直接失败）；失败日志在 `$TMPDIR/yushan-par-test-keep-*.log`。
+  跨二进制并行，选项见 `--help`；跑测试前先跑函数长度 lint（>100 代码行的 `fn` 直接失败）与函数名 lint（非测试 `fn` 名 >32 字符直接失败）；失败日志在 `$TMPDIR/yushan-par-test-keep-*.log`。
 - `python3 scripts/lint-fn-length.py` —— 函数长度 lint，阈值 100 代码行（排除空行与注释行）；
   违者拆出具名辅助函数，不得用 `#[allow(clippy::too_many_lines)]` 绕过。
+- `python3 scripts/lint-fn-name.py` —— 函数名 lint，非测试 fn 名 ≤ 32 字符（**测试函数豁免**）；
+  违者改名或把参数表折成结构体（见 ADR-0090）。
 - `python3 scripts/mutation.py` —— 变异测试的唯一入口（`--list` 看注入点，全量要几分钟）：注入 bug ⇒ 期望用例变红。
 - `./scripts/install.sh [ys-agent|weixin-channel|hooks|all]` —— 从源码构建安装（默认 `ys-agent`）；`--dry-run` / `--uninstall` / `--dest DIR`，`hooks` 不构建。
 - `python3 scripts/audit.py <comments|cost|cd-rate|ram>` —— 只读审计：注释规则 / 会话成本 / `cd` 前缀率 / 启动内存。
@@ -100,6 +102,7 @@ YuShan/
   - **消费循环以终局事件（`RunFinished` / `RunFailed`）为终止条件**，不是等信道关闭 —— sender 在 agent 侧，等关闭必死锁
 - **事件只观察，Hook 才控制流程**：`AgentEvent` 不可用于改变执行路径
 - **`capabilities.rs` 绝不 print**：输出走 `Outbound::Output` → transcript（见 `docs/architecture.md` §13）
+- **测试例必须成功**：测试用例必须通过,不得用 `#[ignore]` 标记忽略或跳过失败用例
 
 ## 工作约定
 

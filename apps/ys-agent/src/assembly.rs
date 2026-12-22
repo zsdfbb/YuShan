@@ -158,6 +158,11 @@ impl AgentFactory {
         self.memory.clone()
     }
 
+    /// 会话槽（`remember` 的 `source` 与后台工具共读同一份）。
+    pub fn session_slot(&self) -> &ys_tool::SessionSlot {
+        &self.session
+    }
+
     /// 注入后台命令上下文（**进程级**，随工厂冻结）：`/resume` 重建走同一工厂 ⇒ 注册表同一份；未注入则父表少两元。
     pub fn with_backgrounds(mut self, backgrounds: BackgroundContext) -> Self {
         // 会话槽**借用后台上下文那一份**：各持一份会让 `remember` 的 `source` 在换会话后永久停在初值。
@@ -211,6 +216,17 @@ impl AgentFactory {
         workspace: &Path,
         role: Option<&crate::roles::RoleDef>,
     ) -> Result<BuiltAgent, BuildError> {
+        self.build_role_with_plugins(workspace, role, None)
+    }
+
+    /// 同 [`build_role`](Self::build_role)，但接受装配期插件折出的工具声明（`None` = 走同步同源路径）。
+    /// `plugins` 由 [`crate::plugin_assembly::fold_plugin_tools`] 在 tokio runtime 内产出。
+    pub fn build_role_with_plugins(
+        &self,
+        workspace: &Path,
+        role: Option<&crate::roles::RoleDef>,
+        plugins: Option<crate::plugin_assembly::PluginTools>,
+    ) -> Result<BuiltAgent, BuildError> {
         // 作用域随工作区重算：会话内 `/resume` 换工作区后记忆必须换读那一份 `MEMORY.md`。
         if let Some(memory) = &self.memory {
             memory.reopen(&crate::config::Config::memory_roots(workspace));
@@ -228,7 +244,14 @@ impl AgentFactory {
         } else {
             self.sandbox_override.as_deref()
         };
-        let (base_tools, hint, exec) = toolset::build_tools_filtered_with_budget(
+        type PluginSlot = Option<Vec<ys_tool::ToolPlugin>>;
+        type LoopSlot = Option<std::sync::Arc<dyn crate::agent_loop_service::AgentLoopFactory>>;
+        let (base_plugins, appended, loop_factory): (PluginSlot, PluginSlot, LoopSlot) =
+            match plugins {
+                Some(tools) => (Some(tools.base), Some(tools.appended), tools.loop_factory),
+                None => (None, None, None),
+            };
+        let (base_tools, hint, exec) = toolset::build_tools_filtered_with_budget_and_plugins(
             workspace,
             self.web.clone(),
             role.and_then(|def| def.tools.as_deref()),
@@ -236,6 +259,7 @@ impl AgentFactory {
             sandbox_override,
             self.result_budget,
             credential_paths.as_deref(),
+            base_plugins,
         );
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
         let child_prompt = prompt::build_system_prompt(workspace, &child_specs, &self.catalogue);
@@ -244,7 +268,8 @@ impl AgentFactory {
             self.build_subagent_setup(workspace, &child_specs, child_prompt, exec.clone());
 
         // 父表 = 子表 + 追加段末位（追加段恒在，过滤只作用于基础 11 元）。
-        let tools = self.append_parent_tools(workspace, base_tools, &exec, readonly_builtin);
+        let tools =
+            self.append_parent_tools(workspace, base_tools, &exec, readonly_builtin, appended);
         let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
         // `run_start` 的工具元数据：名字 + spec 的 JSON 字节数（不记内容）。
         let tool_specs = tool_spec_bytes(&specs);
@@ -265,11 +290,12 @@ impl AgentFactory {
         let mut limits = self.limits.clone();
         limits.fixed_prompt_tokens = fixed_prompt_tokens(&system_prompt, &specs);
 
-        let agent = crate::build_agent(
+        let agent = crate::build_agent_with_loop(
             system_prompt,
             workspace.to_path_buf(),
             tools,
             limits.clone(),
+            loop_factory,
         )?;
         Ok(BuiltAgent {
             agent,
@@ -345,6 +371,7 @@ impl AgentFactory {
         mut tools: Vec<Box<dyn Tool>>,
         exec: &ys_tools_basic::Exec,
         readonly_builtin: bool,
+        appended: Option<Vec<ys_tool::ToolPlugin>>,
     ) -> Vec<Box<dyn Tool>> {
         if let Some(context) = &self.backgrounds {
             // 父表的 `bash` 换成挂后台能力的版本（超时不杀进程组，过继给注册表）：**位置不能动**（仍在原位，否则前缀契约失败）。
@@ -372,18 +399,36 @@ impl AgentFactory {
             tools.push(Box::new(SubagentListTool::new()));
             tools.push(Box::new(SubagentSendTool::new()));
         }
-        // **`todo` 在追加段末位**：进基础表会同时打破前缀契约与「子 agent 不写同一份清单」。
-        tools.push(ys_tools_todo::todo_tool(self.todo.clone()));
-        // **`remember` 在 `todo` 之后**：同样不能进基础表，否则子表不再是父表 JSON 的字节前缀。
-        // 只读内置角色不挂它：它写的 `MEMORY.md` 就在 `<workspace>/.yushan/memory/`。
-        if !readonly_builtin && let Some(memory) = &self.memory {
-            tools.push(ys_tools_memory::remember_tool(
-                memory.clone(),
-                self.session.clone(),
-            ));
+        // 追加段末两位：插件折表给的 `todo`（100）与 `remember`（101）；`None` ⇒ 同步同源构造。
+        match appended {
+            Some(plugins) => {
+                for plugin in plugins {
+                    if readonly_builtin && is_memory_plugin(&plugin) {
+                        continue;
+                    }
+                    tools.extend(plugin.tools);
+                }
+            }
+            None => {
+                // **`todo` 在追加段末位**：进基础表会同时打破前缀契约与「子 agent 不写同一份清单」。
+                tools.push(ys_tools_todo::todo_tool(self.todo.clone()));
+                // **`remember` 在 `todo` 之后**：同样不能进基础表，否则子表不再是父表 JSON 的字节前缀。
+                // 只读内置角色不挂它：它写的 `MEMORY.md` 就在 `<workspace>/.yushan/memory/`。
+                if !readonly_builtin && let Some(memory) = &self.memory {
+                    tools.push(ys_tools_memory::remember_tool(
+                        memory.clone(),
+                        self.session.clone(),
+                    ));
+                }
+            }
         }
         tools
     }
+}
+
+/// 该声明是否属于 `remember`（只读内置角色不挂它）—— 按 order 判，不靠工具名字符串。
+fn is_memory_plugin(plugin: &ys_tool::ToolPlugin) -> bool {
+    plugin.order == ys_tools_memory::ORDER
 }
 
 #[cfg(test)]
@@ -725,7 +770,7 @@ mod tests {
             def.tools.as_deref(),
             Some("ro"),
         );
-        let mut tools = f.append_parent_tools(&ws, base_tools, &built.exec, true);
+        let mut tools = f.append_parent_tools(&ws, base_tools, &built.exec, true, None);
         let bash = tools
             .iter_mut()
             .find(|t| t.spec().name == "bash")
@@ -784,7 +829,7 @@ mod tests {
                 Some("ro"),
             );
             let f = factory(&base);
-            let tools = f.append_parent_tools(&ws, base_tools, &exec, false);
+            let tools = f.append_parent_tools(&ws, base_tools, &exec, false, None);
             (base, ws, outside, tools)
         };
         let (base, ws, outside, mut tools) = prepared;
@@ -814,6 +859,46 @@ mod tests {
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// **M2**：插件折表路径（`build_role_with_plugins`）与同步路径（`build_role`）的两表 JSON 逐字节相同。
+    /// 这是「装配表改读插件但不改前缀字节」的直接锚点。
+    #[tokio::test]
+    async fn plugin_folded_build_role_is_byte_equal_to_sync_path() {
+        let _guard = crate::test_env::env_lock();
+        let base = unique_dir("plugin_fold_eq");
+        let f = factory(&base);
+        let todo = f.todo();
+        let memory = f.memory();
+        let plugins =
+            crate::plugin_assembly::fold_plugin_tools(crate::plugin_assembly::PluginInputs {
+                web: f.web(),
+                todo: &todo,
+                memory: memory.as_ref().map(|m| (m, f.session_slot())),
+            })
+            .await
+            .unwrap();
+
+        let sync_built = f.build_role(&base, None).unwrap();
+        let folded_built = f
+            .build_role_with_plugins(&base, None, Some(plugins))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_string(&sync_built.parent_specs).unwrap(),
+            serde_json::to_string(&folded_built.parent_specs).unwrap(),
+            "父表 JSON 逐字节相同（插件折表不得改前缀字节）"
+        );
+        assert_eq!(
+            serde_json::to_string(&sync_built.child_specs).unwrap(),
+            serde_json::to_string(&folded_built.child_specs).unwrap(),
+            "子表 JSON 逐字节相同"
+        );
+        assert_eq!(
+            sync_built.limits.fixed_prompt_tokens, folded_built.limits.fixed_prompt_tokens,
+            "fixed_prompt_tokens 必须相同"
+        );
+        assert_eq!(sync_built.hint, folded_built.hint, "降级 hint 必须相同");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// **M1**：`build_role(ws, None)` == `build(ws)`（逐字节：两表 JSON、`fixed_prompt_tokens`、`tool_specs`、`hint`）。

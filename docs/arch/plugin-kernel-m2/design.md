@@ -119,7 +119,7 @@ impl ys_plugin::Service for DefaultAgentLoopFactory {
 1. 用户启动 `ys-agent`（无任何新命令、无新配置键）。
 2. 装配期挂三条 adapter 插件 → 折表 → 系统提示词与工具表**与今天逐字节相同**（`fp_tools` / `fp_parent` 锚不动）。
 3. 会话内一切行为不变：`/new` 走 `TodoStore::retarget`（工具持同一 `Arc`），`--resume` / `/resume` 走 `MemoryStore::reopen`。
-4. 第三方 crate 加工具：`impl Plugin` + 在 `PLUGIN_SOURCES` 一行登记（见 §2 的静态名单）⇒ 工具与 prompt 段自动进表。
+4. 第三方 crate 加工具：`impl Plugin` + 在装配期把它挂上（`plugin_assembly.rs` 的 `fold_plugin_tools` 里多一个 `root.plugin(...)`）⇒ 工具与 prompt 段自动进表。
 5. 纠错路径：登记名字拼错 / 服务未提供 ⇒ 装配期 `BuildError`（点名缺失名单），不静默少工具。
 6. **绕过新能力的兜底路径**：不用插件也能干活 —— `toolset.rs` 的 `builtin_plugins_from` 仍是 8 条基础工具的真值；`root.provide("tool-sink", sink)` 直接提供等价。
 
@@ -186,7 +186,7 @@ AgentFactory::build_role(workspace, role)
 
 **失败分支**：缺依赖 ⇒ `fiber.ready()` 返 `Err(Missing)` ⇒ `BuildError` 并点名；
 服务未提供（`tool-sink` 忘了 provide）⇒ 插件 `apply` 返 `Err(Missing)` ⇒ 同上；
-`PLUGIN_SOURCES` 名字拼错 ⇒ 装配期 `expect` 失败 ⇒ `BuildError`（不静默少工具）。
+拼错服务名 / 插件未挂 ⇒ `ready()` 返 `Err(Missing)` ⇒ `BuildError`（不静默少工具）。
 
 ## 4. 有界性与可测不变量
 
@@ -247,7 +247,7 @@ AgentFactory::build_role(workspace, role)
 | 集成 | `agent_loop_service_can_be_replaced_by_third_party`：替换 `agent-loop` 服务后 `run_turn` 走它 | M5 |
 | 集成 | `missing_plugin_dependency_fails_assembly`：`Inject::require("nope")` ⇒ `BuildError` 点名 | M6 |
 | 集成 | `new_and_resume_do_not_regress`：`/new` → `retarget`、`--resume` → `reopen` | M7 |
-| 集成 | `adding_a_tool_is_one_line`：在 `PLUGIN_SOURCES` 加一行 ⇒ 工具与 prompt 段进表 | M2 |
+| 集成 | `adding_a_tool_is_one_line`：往折表加一条声明 ⇒ 工具进表、prompt 段随之渲染 | M2 |
 
 ## 8. 决策与否决理由
 

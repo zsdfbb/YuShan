@@ -2,6 +2,7 @@
 
 mod approval;
 mod context;
+mod contribution;
 mod error;
 mod notice;
 mod plugin;
@@ -14,6 +15,7 @@ mod truncate;
 
 pub use approval::{ApprovalChain, ApprovalDecision, ApprovalHandler, AutoApprove};
 pub use context::*;
+pub use contribution::*;
 pub use error::*;
 pub use notice::*;
 pub use plugin::*;

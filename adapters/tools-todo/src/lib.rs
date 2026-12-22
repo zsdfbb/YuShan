@@ -31,11 +31,13 @@
 //! 降级提示由 [`TodoStore::take_degraded_hint`] **产出**，去处由接线器决定。
 
 pub mod item;
+pub mod plugin;
 pub mod render;
 pub mod store;
 pub mod tool;
 
 pub use item::{TodoItem, TodoStatus, normalize_content};
+pub use plugin::{ORDER, TodoPlugin, todo_tool_plugin};
 pub use render::{MAX_BLOCK_BYTES, MAX_BLOCK_TOKENS, MAX_CONTENT_CHARS, render_block};
 pub use store::{ApplyOutcome, TODO_FILE_SUFFIX, TodoError, TodoStore};
 pub use tool::TodoTool;

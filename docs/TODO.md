@@ -14,4 +14,4 @@
 
 ## 待办
 
-- **M2：第一批真实迁移（触发消费者）** —— M1.5 完成后，把 `tools-web` / `tools-todo` / `tools-memory` 表达成 `Plugin`、`toolset.rs` 装配表改读插件、`agent-loop` 作服务插件（可被第三方替换），让 `ys-plugin` 从「无人用的内核」变成真实装配面。验收：`prefix_fingerprint` 字节不变、卸载插件后其工具与 prompt 段完全消失、`/new` 与 `--resume` 不回归；期间 `ToolPlugin` 并存，做完再写 ADR supersede ADR-0021 决策 3（设计见 `docs/arch/plugin-kernel/context.md` §9）。
+（空）

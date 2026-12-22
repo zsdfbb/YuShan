@@ -50,6 +50,7 @@ mod convert;
 mod fetch;
 mod guard;
 mod net;
+mod plugin;
 mod quota;
 mod search;
 mod store;
@@ -73,6 +74,7 @@ pub use crate::net::{
     CONNECT_TIMEOUT, FetchError, Fetched, MAX_REDIRECTS, build_client, build_client_with,
     fetch_capped, redirect_policy,
 };
+pub use crate::plugin::{ORDER_FETCH, ORDER_SEARCH, WebToolsPlugin, web_tool_plugins};
 pub use crate::quota::{
     AttemptOutcome, DEFAULT_COOLDOWN_SECS, Entry, MAX_COOLDOWN_SECS, Quota, QuotaRow, Verdict,
     month_label, month_of, now_secs, parse_retry_after,
@@ -885,11 +887,7 @@ mod tests {
     /// 热替换：`set_search_config` 后 `backends()` 立刻变化（无需重建配置）。
     #[test]
     fn test_set_search_config_hot_swaps_backends() {
-        let web = WebConfig::from_config(
-            WebSearchConfig::default(),
-            FetchedDir::None,
-            None,
-        );
+        let web = WebConfig::from_config(WebSearchConfig::default(), FetchedDir::None, None);
         assert!(web.backends().is_empty(), "初始零配置 ⇒ 链为空");
 
         web.set_search_config(&WebSearchConfig {
@@ -911,11 +909,7 @@ mod tests {
     /// 共享槽：clone 出去的句柄与原句柄看同一个槽（装配期克隆的工具下一次调用即见新链）。
     #[test]
     fn test_clone_shares_backend_slot() {
-        let original = WebConfig::from_config(
-            WebSearchConfig::default(),
-            FetchedDir::None,
-            None,
-        );
+        let original = WebConfig::from_config(WebSearchConfig::default(), FetchedDir::None, None);
         let clone = original.clone();
         assert!(clone.backends().is_empty());
 

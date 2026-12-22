@@ -1692,6 +1692,58 @@ PLUGIN: list[Mutant] = [
              "            if let ApprovalDecision::Denied { reason } =\n                handler.request_approval(tool_name, input).await\n            {\n                let _ = reason;\n            }")
         ],
     ),
+    Mutant(
+        group="plugin",
+        package="ys-tool",
+        name="ToolSink 撤销失效（dispose 变 no-op）",
+        desc="M2 贡献槽：卸载插件后它的工具必须从表里消失",
+        cmd=CMD_PKG,
+        expect_red="dispose_is_targeted_and_idempotent",
+        edits=[(
+            "crates/ys-tool/src/contribution.rs",
+            "        entries.retain(|(entry, _)| *entry != id);",
+            "        let _ = id;",
+        )],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-tool",
+        name="ToolSink 折表不按 order 排序",
+        desc="M2 贡献槽：顺序必须是编译期 order 常量，不由贡献插入序决定",
+        cmd=CMD_PKG,
+        expect_red="drain_sorted_orders_by_order",
+        edits=[(
+            "crates/ys-tool/src/contribution.rs",
+            "        plugins.sort_by_key(|p| p.order);",
+            "        // mutated: no sort",
+        )],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-agent",
+        name="web 插件不贡献工具（apply 空转）",
+        desc="M2 adapter：插件未 contribute ⇒ 折出的表少两条、卸载用例也红",
+        cmd=CMD_PKG,
+        expect_red="plugin_fold_matches_sync_producers",
+        edits=[(
+            "adapters/tools-web/src/plugin.rs",
+            "            for plugin in web_tool_plugins(&config) {",
+            "            for plugin in Vec::<ToolPlugin>::new() {",
+        )],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-agent",
+        name="build_agent_with_loop 忽略 agent-loop 工厂",
+        desc="M2 agent-loop 服务：工厂被丢掉 ⇒ builder 仍回落 BasicLoop，行为静默退步",
+        cmd=CMD_PKG,
+        expect_red="build_agent_with_loop_uses_the_factory",
+        edits=[(
+            "apps/ys-agent/src/main.rs",
+            "    if let Some(factory) = loop_factory {\n        builder = builder.agent_loop(BoxedLoop(factory.build()));\n    }",
+            "    let _ = loop_factory;",
+        )],
+    ),
 ]
 
 

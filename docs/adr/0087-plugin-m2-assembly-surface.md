@@ -1,4 +1,4 @@
-# ADR-0086: 装配面改读插件（M2）—— `ToolSink` 贡献槽 + adapter `impl Plugin` + `agent-loop` 服务
+# ADR-0087: 装配面改读插件（M2）—— `ToolSink` 贡献槽 + adapter `impl Plugin` + `agent-loop` 服务
 
 ## 状态
 

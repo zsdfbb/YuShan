@@ -633,7 +633,7 @@ async fn handle_request(st: &mut AppState, req: Request) -> Result<RequestEffect
             Ok(RequestEffects::default())
         }
         Request::SetTheme { theme } => Ok(st.handle_set_theme(theme)),
-        Request::SetAgent { name } => Ok(st.handle_set_agent(name)),
+        Request::SetAgent { name } => Ok(st.handle_set_agent(name).await),
         Request::SetEffort { effort } => Ok(st.handle_set_effort(effort)),
         Request::SetContextWindow { tokens } => Ok(st.handle_set_context_window(tokens)),
         Request::SetModel { model, provider } => Ok(st.handle_set_model(model, provider)),
@@ -960,11 +960,22 @@ impl AppState {
     }
 
     /// 切主 agent（`None` / `general` ⇒ 回 general；未知名 ⇒ 一行提示且状态一字不改）。
-    fn handle_set_agent(&mut self, name: Option<String>) -> RequestEffects {
+    async fn handle_set_agent(&mut self, name: Option<String>) -> RequestEffects {
         // 回合边界消费（`request_rx` 只在回合之间被读）；切换不动历史、不写 meta（由下一回合末 `finalize_turn_meta` 落盘）。
         let before = model_snapshot(&self.config);
+        let plugins = match fold_plugins(
+            &self.factory,
+            &self.todo_store,
+            self.memory_store.as_ref(),
+        )
+        .await
+        {
+            Ok(plugins) => plugins,
+            Err(e) => return RequestEffects::lines(vec![format!("警告：插件折表失败（{e}）")]),
+        };
         let lines = apply_agent_switch(
             &self.factory,
+            plugins,
             &mut self.agent,
             &mut self.config,
             &mut self.subagent,
@@ -1263,8 +1274,21 @@ impl AppState {
         // 清单真值跟随目标会话文件（`/resume` 把清单也一起恢复）。
         self.factory.todo().retarget(self.wiring.session_path());
         // 按目标 meta 记录重建 agent（工具表 + working_dir + system prompt 一起换）；四情形见 [`apply_resumed_workspace`]。
+        let resumed_plugins = match fold_plugins(
+            &self.factory,
+            &self.todo_store,
+            self.memory_store.as_ref(),
+        )
+        .await
+        {
+            Ok(plugins) => plugins,
+            Err(e) => {
+                return RequestEffects::lines(vec![format!("警告：插件折表失败（{e}）")]);
+            }
+        };
         if let Some(msg) = apply_resumed_workspace(
             &self.factory,
+            resumed_plugins,
             &mut self.agent,
             &mut self.config,
             &mut self.subagent,
@@ -1568,8 +1592,23 @@ fn final_plan_snapshot(store: &ys_tools_todo::TodoStore) -> Vec<String> {
 
 /// 按目标 meta 的 `workspace` 决定是否**重建 agent** 切工作区，返回要附加到输出里的一行（`None` = 维持现状）；四情形：记录在且树在（不同才重建）/ 树已不在（告知 + 保持）/ 无记录且在工作树（切回共享）/ 无记录且已在共享（不动）—— **铁律：目标工作区只来自 meta 记录或共享工作区，绝不回退成调用方 cwd**（那会静默扩大可写根）。
 #[allow(clippy::too_many_arguments)]
+/// 装配期插件折表（`/resume` 与 `/agent` 切换重建 Agent 用；与启动路径同一份）。
+async fn fold_plugins(
+    factory: &crate::assembly::AgentFactory,
+    todo: &Arc<ys_tools_todo::TodoStore>,
+    memory: Option<&Arc<ys_tools_memory::MemoryStore>>,
+) -> Result<crate::plugin_assembly::PluginTools, ys_runtime::BuildError> {
+    crate::plugin_assembly::fold_plugin_tools(crate::plugin_assembly::PluginInputs {
+        web: factory.web(),
+        todo,
+        memory: memory.map(|m| (m, factory.session_slot())),
+    })
+    .await
+}
+
 fn apply_resumed_workspace(
     factory: &crate::assembly::AgentFactory,
+    plugins: crate::plugin_assembly::PluginTools,
     agent: &mut Agent,
     config: &mut Config,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
@@ -1622,7 +1661,7 @@ fn apply_resumed_workspace(
         },
     };
 
-    match factory.build_role(&target_path, role.as_ref()) {
+    match factory.build_role_with_plugins(&target_path, role.as_ref(), Some(plugins)) {
         Ok(built) => {
             *agent = built.agent;
             *subagent = Some(built.subagent);
@@ -1659,6 +1698,7 @@ fn apply_resumed_workspace(
 #[allow(clippy::too_many_arguments)]
 fn apply_agent_switch(
     factory: &crate::assembly::AgentFactory,
+    plugins: crate::plugin_assembly::PluginTools,
     agent: &mut Agent,
     config: &mut Config,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
@@ -1686,7 +1726,7 @@ fn apply_agent_switch(
         .get()
         .map(|b| b.path)
         .unwrap_or_else(|| default_workspace.to_path_buf());
-    match factory.build_role(&workspace, target.as_ref()) {
+    match factory.build_role_with_plugins(&workspace, target.as_ref(), Some(plugins)) {
         Ok(built) => {
             *agent = built.agent;
             *subagent = Some(built.subagent);

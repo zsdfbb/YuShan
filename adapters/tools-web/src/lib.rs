@@ -50,6 +50,7 @@ mod convert;
 mod fetch;
 mod guard;
 mod net;
+mod quota;
 mod search;
 mod store;
 
@@ -59,7 +60,8 @@ use std::sync::{Arc, RwLock};
 use reqwest::Client;
 
 pub use crate::backends::{
-    KEY_SPECS, MAX_LIMIT, MIN_LIMIT, SearchHit, kind_slug, parse, plan, resolve_backends,
+    BACKEND_NAMES, KEY_SPECS, LIMIT_SPECS, LimitSpec, MAX_LIMIT, MIN_LIMIT, SearchHit, kind_slug,
+    key_field, parse, plan, resolve_backends,
 };
 pub use crate::convert::{SKIP_TAGS, html_to_markdown};
 pub use crate::fetch::{
@@ -70,6 +72,10 @@ pub use crate::guard::{vet_url, vet_url_with};
 pub use crate::net::{
     CONNECT_TIMEOUT, FetchError, Fetched, MAX_REDIRECTS, build_client, build_client_with,
     fetch_capped, redirect_policy,
+};
+pub use crate::quota::{
+    AttemptOutcome, DEFAULT_COOLDOWN_SECS, Entry, MAX_COOLDOWN_SECS, Quota, QuotaRow, Verdict,
+    month_label, month_of, now_secs, parse_retry_after,
 };
 pub use crate::search::{
     CHAIN_BUDGET, ChainOutcome, MIN_SLICE, SNIPPET_MAX_CHARS, WebSearchTool, render_chain_outcome,
@@ -86,6 +92,32 @@ pub enum Kind {
     Yuanbao,
 }
 
+impl Kind {
+    /// 稳定小写标识（`const`：供 [`BACKEND_NAMES`] 的编译期派生）。
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Deepseek => "deepseek",
+            Self::Tavily => "tavily",
+            Self::Yuanbao => "yuanbao",
+        }
+    }
+
+    /// 按名字（大小写无关）解析后端；未知值返回 `None`。
+    pub fn from_name(name: &str) -> Option<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        [Self::Tavily, Self::Deepseek, Self::Yuanbao]
+            .into_iter()
+            .find(|k| k.slug() == lower)
+    }
+}
+
+/// Tavily 月度配额缺省值（免费额度 1000 次/月）。
+pub const DEFAULT_TAVILY_MONTHLY_LIMIT: u32 = 1000;
+/// DeepSeek 月度配额缺省值（`0` = 不限；付费后端默认不封顶）。
+pub const DEFAULT_DEEPSEEK_MONTHLY_LIMIT: u32 = 0;
+/// 元宝月度配额缺省值（免费额度 2000 次/月）。
+pub const DEFAULT_YUANBAO_MONTHLY_LIMIT: u32 = 2000;
+
 /// `config.toml` 的 `[websearch]` 段（**搜索后端的唯一配置源**）。字段全可选，未给 = 那家不进链。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WebSearchConfig {
@@ -95,6 +127,12 @@ pub struct WebSearchConfig {
     pub tavily_key: Option<String>,
     /// 腾讯云元宝搜索（SearchPro）服务 API KEY。
     pub yuanbao_key: Option<String>,
+    /// Tavily 月度请求上限（缺省 1000；`Some(0)` = 不限）。
+    pub tavily_monthly_limit: Option<u32>,
+    /// DeepSeek 月度请求上限（缺省 0 = 不限）。
+    pub deepseek_monthly_limit: Option<u32>,
+    /// 元宝月度请求上限（缺省 2000；`Some(0)` = 不限）。
+    pub yuanbao_monthly_limit: Option<u32>,
 }
 
 /// `config.toml` 的 `[websearch]` 段的一个键：`field` 即段内键名，`is_url` 标记值是否为 URL。
@@ -122,6 +160,22 @@ impl WebSearchConfig {
     pub fn key_specs() -> &'static [KeySpec] {
         KEY_SPECS
     }
+
+    /// 按**额度键名**取值（键表见 [`LIMIT_SPECS`]）；表外键一律 `None`。
+    pub fn limit_for(&self, field: &str) -> Option<u32> {
+        LIMIT_SPECS.iter().find(|spec| spec.field == field)?;
+        match field {
+            "tavily_monthly_limit" => self.tavily_monthly_limit,
+            "deepseek_monthly_limit" => self.deepseek_monthly_limit,
+            "yuanbao_monthly_limit" => self.yuanbao_monthly_limit,
+            _ => None,
+        }
+    }
+
+    /// 月度额度键表（由 `backends.rs::TABLE` 派生，**只用于注释块**，绝不可写进生效行）。
+    pub fn limit_specs() -> &'static [LimitSpec] {
+        LIMIT_SPECS
+    }
 }
 
 /// 启动期由常量表 + [`WebSearchConfig`] 解析、冻结的后端：未配 key 的行在构造期即剔除。
@@ -130,6 +184,18 @@ pub struct Backend {
     pub kind: Kind,
     pub endpoint: String,
     pub key: Option<String>,
+    /// 月度请求上限；`None` = 不限（配置 `0` 或缺省即 `None`）。
+    pub cap: Option<u32>,
+}
+
+/// 记账失败时的去向（`ModelLogger` 同形）：默认 `None` = 静默，绝不 print。
+#[derive(Clone)]
+struct Logger(Arc<dyn Fn(&str) + Send + Sync>);
+
+impl std::fmt::Debug for Logger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<logger>")
+    }
 }
 
 /// 落盘目录的档位；带档位而非裸 `PathBuf`，是为让「清理只对 `Primary` 生效」成为类型上的保证。
@@ -171,6 +237,10 @@ pub struct WebConfig {
     fetched: FetchedDir,
     /// 落盘目录解析时的降级说明；存构造期的真相，不能随调用时的环境变化。
     fetched_note: Option<String>,
+    /// 月度配额与冷却账本（随 clone 共享；`with_quota_path` 才落盘，否则只记内存）。
+    quota: Arc<Quota>,
+    /// 记账失败的去向（`with_logger` 注入；未注入即静默）。
+    logger: Option<Logger>,
 }
 
 impl WebConfig {
@@ -186,6 +256,8 @@ impl WebConfig {
             backends: Arc::new(RwLock::new(resolve_backends(&search))),
             fetched,
             fetched_note,
+            quota: Arc::new(Quota::new()),
+            logger: None,
         }
     }
 
@@ -196,6 +268,8 @@ impl WebConfig {
             backends: Arc::new(RwLock::new(Vec::new())),
             fetched,
             fetched_note: None,
+            quota: Arc::new(Quota::new()),
+            logger: None,
         }
     }
 
@@ -212,6 +286,32 @@ impl WebConfig {
             backends: Arc::new(RwLock::new(Vec::new())),
             fetched,
             fetched_note: None,
+            quota: Arc::new(Quota::new()),
+            logger: None,
+        }
+    }
+
+    /// 换一份**带盘上路径**的配额账本并立即 `load` 一次（装配期调用，克隆前）。
+    pub fn with_quota_path(mut self, path: PathBuf) -> Self {
+        self.quota = Arc::new(Quota::load(path));
+        self
+    }
+
+    /// 注入记账失败的去向（`ModelLogger` 同形；未注入 = 静默）。
+    pub fn with_logger(mut self, logger: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        self.logger = Some(Logger(logger));
+        self
+    }
+
+    /// 月度配额账本句柄（随 clone 共享）。
+    pub fn quota(&self) -> Arc<Quota> {
+        Arc::clone(&self.quota)
+    }
+
+    /// 记一行诊断（只走注入的 logger；未注入即静默，绝不 print）。
+    pub(crate) fn log_line(&self, line: &str) {
+        if let Some(logger) = &self.logger {
+            (logger.0)(line);
         }
     }
 
@@ -228,10 +328,24 @@ impl WebConfig {
             .clone()
     }
 
-    /// 热替换后端链：按新 `websearch` 段重新解析并写入共享槽，已克隆出去的句柄立即看到。
+    /// 热替换后端链：按新 `websearch` 段重新解析并写入共享槽，已克隆出去的句柄立即看到；同 kind 的 key 变了（任一为 `Some`）⇒ 该家计数归零，同 key 重写不归零。
     pub fn set_search_config(&self, search: &WebSearchConfig) {
         let resolved = resolve_backends(search);
-        *self.backends.write().unwrap_or_else(|e| e.into_inner()) = resolved;
+        let mut slot = self.backends.write().unwrap_or_else(|e| e.into_inner());
+        for kind in [Kind::Tavily, Kind::Deepseek, Kind::Yuanbao] {
+            let old_key = slot
+                .iter()
+                .find(|b| b.kind == kind)
+                .and_then(|b| b.key.as_deref());
+            let new_key = resolved
+                .iter()
+                .find(|b| b.kind == kind)
+                .and_then(|b| b.key.as_deref());
+            if old_key != new_key {
+                self.quota.reset(kind);
+            }
+        }
+        *slot = resolved;
     }
 
     /// 落盘目录档位。
@@ -858,6 +972,7 @@ mod tests {
             deepseek_key: Some("d".into()),
             tavily_key: Some("t".into()),
             yuanbao_key: Some("y".into()),
+            ..Default::default()
         };
         for spec in KEY_SPECS {
             assert!(
@@ -867,5 +982,120 @@ mod tests {
             );
         }
         assert_eq!(cfg.key_for("unknown"), None, "表外的键必须取不到");
+    }
+
+    /// M8/M13：`set_search_config` 换 key ⇒ 该家计数与冷却归零；同 key 重写或只改额度键 ⇒ 不归零。
+    #[test]
+    fn test_set_search_config_resets_only_when_key_changes() {
+        let web = WebConfig::with_client(Client::new(), FetchedDir::None);
+        let now = 1_767_225_600;
+        let base = WebSearchConfig {
+            tavily_key: Some("tk-1".into()),
+            deepseek_key: Some("dk-1".into()),
+            ..Default::default()
+        };
+        web.set_search_config(&base);
+        assert!(web.quota().reserve(Kind::Tavily, Some(10), now));
+        assert!(web.quota().reserve(Kind::Deepseek, Some(10), now));
+        web.quota().settle(
+            Kind::Tavily,
+            crate::AttemptOutcome::RateLimited { retry_after: Some(30) },
+            now,
+        );
+        let used = |k: Kind| {
+            web.quota()
+                .snapshot(now)
+                .into_iter()
+                .find(|r| r.kind == k)
+                .unwrap()
+                .used
+        };
+
+        // 同 key 重写（含只改额度键）⇒ 两家都不归零、冷却也保留。
+        web.set_search_config(&WebSearchConfig {
+            tavily_monthly_limit: Some(5),
+            ..base.clone()
+        });
+        assert_eq!(used(Kind::Tavily), 1, "同 key 重写不归零");
+        assert_eq!(used(Kind::Deepseek), 1);
+        assert!(matches!(
+            web.quota().verdict(Kind::Tavily, None, now),
+            crate::Verdict::Cooling { .. }
+        ));
+
+        // 改 deepseek_key ⇒ 只归零 DeepSeek，Tavily 不动。
+        web.set_search_config(&WebSearchConfig {
+            deepseek_key: Some("dk-2".into()),
+            ..base.clone()
+        });
+        assert_eq!(used(Kind::Deepseek), 0, "换 key 归零");
+        assert_eq!(used(Kind::Tavily), 1, "别家不动");
+
+        // 改 tavily_key ⇒ Tavily 归零（冷却也清）。
+        web.set_search_config(&WebSearchConfig {
+            tavily_key: Some("tk-2".into()),
+            ..base
+        });
+        assert_eq!(used(Kind::Tavily), 0);
+        assert_eq!(web.quota().verdict(Kind::Tavily, None, now), crate::Verdict::Allow);
+    }
+
+    /// 删掉 key（`Some → None`）也算换 key ⇒ 归零（旧额度不留给下一把 key）。
+    #[test]
+    fn test_set_search_config_clearing_key_resets() {
+        let web = WebConfig::with_client(Client::new(), FetchedDir::None);
+        let now = 1_767_225_600;
+        web.set_search_config(&WebSearchConfig {
+            tavily_key: Some("tk-1".into()),
+            ..Default::default()
+        });
+        assert!(web.quota().reserve(Kind::Tavily, Some(10), now));
+        web.set_search_config(&WebSearchConfig::default());
+        let row = web
+            .quota()
+            .snapshot(now)
+            .into_iter()
+            .find(|r| r.kind == Kind::Tavily)
+            .unwrap();
+        assert_eq!(row.used, 0, "清掉 key 后该家计数应归零");
+    }
+
+    /// `with_quota_path`：装配期接上路径并 `load` 一次；`quota()` 与原句柄共享同一本账。
+    #[test]
+    fn test_with_quota_path_loads_and_shares() {
+        let path = std::env::temp_dir().join(format!(
+            "yushan_tools_web_quota_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let now = 1_767_225_600;
+        // 先写一份盘上账。
+        let seed = crate::Quota::load(path.clone());
+        assert!(seed.reserve(Kind::Tavily, Some(10), now));
+        seed.persist().expect("seed persist");
+
+        let web = WebConfig::with_client(Client::new(), FetchedDir::None).with_quota_path(path.clone());
+        let clone = web.clone();
+        let row = web
+            .quota()
+            .snapshot(now)
+            .into_iter()
+            .find(|r| r.kind == Kind::Tavily)
+            .unwrap();
+        assert_eq!(row.used, 1, "装配即 load 盘上旧账");
+        assert!(clone.quota().reserve(Kind::Tavily, Some(10), now));
+        let row = web
+            .quota()
+            .snapshot(now)
+            .into_iter()
+            .find(|r| r.kind == Kind::Tavily)
+            .unwrap();
+        assert_eq!(row.used, 2, "clone 共享同一本账");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("json.tmp"));
     }
 }

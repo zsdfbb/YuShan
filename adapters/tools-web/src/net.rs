@@ -50,8 +50,12 @@ pub enum FetchError {
     Aborted,
     /// 重定向失败：跳数超 [`MAX_REDIRECTS`] 或某一跳没过 [`guard::vet_url`]；理由靠 `err_text` 拼 `source()` 链。
     Redirect(String),
-    /// **非 2xx**。带着状态码与最终 URL —— 搜索链的「逐条列理由」要靠它。
-    Status { status: u16, url: String },
+    /// **非 2xx**。带着状态码与最终 URL —— 搜索链的「逐条列理由」要靠它；`retry_after` 仅 429 读（缺省/非法为 `None`）。
+    Status {
+        status: u16,
+        url: String,
+        retry_after: Option<u64>,
+    },
 }
 
 impl std::fmt::Display for FetchError {
@@ -62,7 +66,7 @@ impl std::fmt::Display for FetchError {
             Self::TimedOut => write!(f, "timed out"),
             Self::Aborted => write!(f, "aborted by user"),
             Self::Redirect(why) => write!(f, "redirect refused: {why}"),
-            Self::Status { status, url } => {
+            Self::Status { status, url, .. } => {
                 write!(f, "HTTP {status} from {url}")
             }
         }
@@ -122,10 +126,20 @@ async fn read_response(req: RequestBuilder, cap: usize) -> Result<Fetched, Fetch
     let final_url = resp.url().to_string();
     let status = resp.status();
     if !status.is_success() {
-        // 非 2xx **不读体**：搜索链要的是「谁、为什么」，错误页正文没有价值。
+        // 非 2xx **不读体**（错误页正文没有价值）；仅 429 在此先取 `Retry-After` 头再返回。
+        let retry_after = if status.as_u16() == 429 {
+            let raw = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok());
+            crate::parse_retry_after(raw)
+        } else {
+            None
+        };
         return Err(FetchError::Status {
             status: status.as_u16(),
             url: final_url,
+            retry_after,
         });
     }
 

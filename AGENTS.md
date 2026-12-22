@@ -104,14 +104,14 @@ YuShan/
 - `[paths]`：`logs` / `sessions` / `fetched` / `bg` / `subagents` / `worktrees`（**只收绝对路径**；缺省 `~/.yushan/*`）
 - `[logging]`：`debug`（默认 `true`；`--debug` 旗标优先）、`debug_args`（`none`/`head`/`full`，默认 `head`；脱敏在所有档位生效）
 - `[runtime]`：`channel_capacity`（默认 1024、下限 16）、`worker_threads`、`result_budget_bytes`
-- `[websearch]`：`deepseek_key` / `tavily_key` / `yuanbao_key`（各自配置才进链）；`/login` 选择器里的 `search: <name>` 也能写它且**立即生效**（写盘失败只 Warning、内存与链不变）
+- `[websearch]`：`deepseek_key` / `tavily_key` / `yuanbao_key`（各自配置才进链）；`/login` 选择器里的 `search: <name>` 也能写它且**立即生效**（写盘失败只 Warning、内存与链不变）。月度上限键 `tavily_monthly_limit`（缺省 1000）/ `deepseek_monthly_limit`（缺省 0 = 不限）/ `yuanbao_monthly_limit`（缺省 2000），`0` = 不限；用量账在 `~/.yushan/websearch-quota.json`（同目录，UTC 自然月）；429 冷却 60s/`Retry-After`（封顶 3600s）
 - `[weixin]`：`state_dir`（默认 `~/.ys-weixin-channel`）
 - 未知段/键与注释原样保留（`toml_edit` 单键编辑）；一条非法值只丢该条 + 落日志。
 
 **全部 `YUSHAN_*` 环境变量已删除**（设了无效；反证与静态断言在 `apps/ys-agent/tests/config_cli.rs`）。
 仅**基准/测试**用：`YUSHAN_BENCH_*`（repeats / only / timeout_secs / clean / heavy / protocol / base / out / api_base / api_key / model）、`YUSHAN_BASELINE_BIN`。
 
-搜索后端**没有任何环境变量** —— 只认 `~/.yushan/config.toml` 的 `[websearch]` 段（`deepseek_key` / `tavily_key` / `yuanbao_key`，各自配置才进链）。
+搜索后端**没有任何环境变量** —— 只认 `~/.yushan/config.toml` 的 `[websearch]` 段（`deepseek_key` / `tavily_key` / `yuanbao_key` 与三个 `*_monthly_limit`，各自配置才进链）。
 **skills 没有任何环境变量**（D2′：不开路径配置项）—— 扫描根恒为 `[<cwd>/.yushan/skills, <home>/.yushan/skills]`，由 `Config::default_skill_roots` 唯一给出，**顺序即优先级**（`roots[0]` = 项目级）。
 
 ## 硬性约束

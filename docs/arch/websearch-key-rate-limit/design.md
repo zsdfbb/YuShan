@@ -158,8 +158,9 @@ run_chain 循环（每个 backend）：
        ├ Exhausted{used,limit,month} ⇒ reasons.push("… monthly quota exhausted (used/limit for YYYY-MM)"); continue
        └ Cooling{until}             ⇒ reasons.push("… cooling down after HTTP 429 (Ns left)"); continue
   ③ slice = slice_for(remaining, backends_left)  // 被挡的家不占切片
+  ③b plan(client, backend, query, limit)  // 纯函数；失败 ⇒ 记理由继续、**不计次**（排在 reserve 之前）
   ④ attempt 之前 reserve：quota.reserve(kind, cap, now)   // 原子重检 + used += 1（TOCTOU 防护）
-       ├ 拒绝（并发被别处抢到最后一名额）⇒ reasons.push(...); continue
+       ├ 拒绝（并发被别处抢到最后一名额 / 别处刚把它推入冷却）⇒ 重判 `verdict` 后再记理由（不把冷却说成配额耗尽）；continue
        └ 放行 ⇒ fetch_capped(...).await（**锁已释放**；计数已 +1 = 发出即计）
              Ok(hits) ⇒ Answered（现状）
              Err(Net(Status{status:429, retry_after})) ⇒ quota.settle(kind, RateLimited{retry_after}, now) 并记理由继续

@@ -2835,7 +2835,7 @@ fn run_interactive(
     let session_started = Instant::now();
 
     // 3. view₀ —— 在把 config 移交给 app 线程之前构造。
-    let view0 = view::build_view(
+    let mut view0 = view::build_view(
         &config,
         &agent,
         &wiring,
@@ -2846,6 +2846,8 @@ fn run_interactive(
         theme,
         view::agent_view(&config, &factory.roles()),
     );
+    // `build_view` 的签名不含 `WebConfig`（17 处既有测试零改动），首屏的用量行由这里补。
+    view0.search_quota = view::search_quota_rows(factory.web(), &config);
 
     // 4. 三条信道：① Request（回合边界）/ ② Boundary（轮边界）/ ③ Outbound（app → UI）。
     let (request_tx, request_rx) = mpsc::channel::<Request>(REQUEST_CAPACITY);
@@ -3662,7 +3664,10 @@ fn assemble_startup(
     let workspace = config.cwd.clone();
     // web 配置与模型配置无关：搜索后端取自 `config.toml` 的 `websearch` 段，落盘目录来自 `ConfigPaths`。
     let (fetched, fetched_note) = ys_tools_web::resolve_fetched_dir(Some(&paths.fetched));
-    let web = WebConfig::from_config(config.websearch().clone(), fetched, fetched_note);
+    // 配额账本落 `<root>/websearch-quota.json`（`--config` 时随它派生）；记账失败只走日志。
+    let web = WebConfig::from_config(config.websearch().clone(), fetched, fetched_note)
+        .with_quota_path(paths.quota.clone())
+        .with_logger(std::sync::Arc::new(|msg: &str| crate::logging::log(msg)));
     // 清理只在启动期显式发生一次，不进工厂：工厂每次 `build`（含 `/resume` 重建）都会跑，清理塞进去会重复删用户数据。
     sweep_fetched(&web, FETCHED_MAX_AGE);
     let subagents_dir = std::sync::Arc::new(subagent::SubagentsDir::from_paths(

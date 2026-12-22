@@ -889,6 +889,23 @@ fn format_context_window(n: usize) -> String {
     }
 }
 
+/// websearch 用量行（有已配后端才出现，空则省略整行）。
+fn search_quota_line(view: &CodingView) -> Option<String> {
+    if view.search_quota.is_empty() {
+        return None;
+    }
+    let items = view
+        .search_quota
+        .iter()
+        .map(|e| match e.limit {
+            Some(limit) => format!("{} {}/{limit}", e.name, e.used),
+            None => format!("{} {}/∞", e.name, e.used),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Some(format!("websearch  {items} (UTC month)"))
+}
+
 /// `/status` 的正文（数据全部来自 [`CodingView`]）。
 pub fn status_text(view: &CodingView) -> String {
     let dash = || "-".to_string();
@@ -948,6 +965,8 @@ pub fn status_text(view: &CodingView) -> String {
         "agent      {}",
         view.agent.current.as_deref().unwrap_or("general")
     );
+    // websearch 月度用量行：**有已配后端（`search_quota` 非空）才出现**，空则整行省略。
+    let quota_line = search_quota_line(view);
 
     [
         format!("provider   {}", view.provider.clone().unwrap_or_else(dash)),
@@ -986,6 +1005,7 @@ pub fn status_text(view: &CodingView) -> String {
         format!("skills     {skills}"),
         format!("cwd        {}", view.cwd.display()),
     ])
+    .chain(quota_line)
     .chain([agent_line])
     .collect::<Vec<_>>()
     .join("\n")
@@ -2745,6 +2765,44 @@ mod tests {
         assert!(
             text.lines().any(|l| l == "agent      reviewer"),
             "有角色时必须列出：{text}"
+        );
+    }
+
+    /// M9：websearch 用量行 —— 有已配后端才出现（`∞` = 不限）；`search_quota` 空则整行省略。
+    #[test]
+    fn status_text_renders_websearch_quota_only_when_non_empty() {
+        let none = status_text(&CodingView::for_test());
+        assert!(
+            !none.lines().any(|l| l.starts_with("websearch")),
+            "search_quota 为空时不得出现 websearch 行：{none}"
+        );
+
+        let view = CodingView {
+            search_quota: vec![
+                crate::view::SearchQuotaEntry {
+                    name: "tavily".into(),
+                    used: 137,
+                    limit: Some(1000),
+                },
+                crate::view::SearchQuotaEntry {
+                    name: "deepseek".into(),
+                    used: 4,
+                    limit: None,
+                },
+                crate::view::SearchQuotaEntry {
+                    name: "yuanbao".into(),
+                    used: 12,
+                    limit: Some(2000),
+                },
+            ],
+            ..CodingView::for_test()
+        };
+        let text = status_text(&view);
+        assert!(
+            text.lines()
+                .any(|l| l
+                    == "websearch  tavily 137/1000 · deepseek 4/∞ · yuanbao 12/2000 (UTC month)"),
+            "用量行文案与顺序：{text}"
         );
     }
 }

@@ -29,6 +29,10 @@ struct Row {
     endpoint: &'static str,
     /// 这家在 `config.toml` 的 `[websearch]` 段里读哪个键取密钥。
     key_field: &'static str,
+    /// 这家在 `[websearch]` 段的月度额度键名。
+    limit_field: &'static str,
+    /// 月度额度缺省值（`0` = 不限）。
+    default_limit: u32,
 }
 
 /// 后端链的唯一真值，顺序即链序：tavily → deepseek → yuanbao。
@@ -37,22 +41,78 @@ const TABLE: &[Row] = &[
         kind: Kind::Tavily,
         endpoint: TAVILY_ROOT,
         key_field: "tavily_key",
+        limit_field: "tavily_monthly_limit",
+        default_limit: crate::DEFAULT_TAVILY_MONTHLY_LIMIT,
     },
     Row {
         kind: Kind::Deepseek,
         endpoint: DEEPSEEK_ROOT,
         key_field: "deepseek_key",
+        limit_field: "deepseek_monthly_limit",
+        default_limit: crate::DEFAULT_DEEPSEEK_MONTHLY_LIMIT,
     },
     Row {
         kind: Kind::Yuanbao,
         endpoint: YUANBAO_ROOT,
         key_field: "yuanbao_key",
+        limit_field: "yuanbao_monthly_limit",
+        default_limit: crate::DEFAULT_YUANBAO_MONTHLY_LIMIT,
     },
 ];
 
 /// `[websearch]` 段键表：由 [`TABLE`] 派生（顺序即链序），供 UI / app 列搜索后端字段。
 const DERIVED_KEY_SPECS: [KeySpec; TABLE.len()] = derive_key_specs();
 pub const KEY_SPECS: &[KeySpec] = &DERIVED_KEY_SPECS;
+
+/// 后端键的名称表（顺序即链序）：`backend` 参数的合法取值。
+pub const BACKEND_NAMES: [&str; TABLE.len()] = derive_slugs();
+
+const fn derive_slugs() -> [&'static str; TABLE.len()] {
+    let mut out = [""; TABLE.len()];
+    let mut i = 0;
+    while i < TABLE.len() {
+        out[i] = TABLE[i].kind.slug();
+        i += 1;
+    }
+    out
+}
+
+/// 月份额度键表（由 [`TABLE`] 派生）：只供 `init` 模板的**注释行**用，不得写进生效行。
+const DERIVED_LIMIT_SPECS: [LimitSpec; TABLE.len()] = derive_limit_specs();
+pub const LIMIT_SPECS: &[LimitSpec] = &DERIVED_LIMIT_SPECS;
+
+/// `[websearch]` 段的一个月度额度键：字段名与缺省值（`0` = 不限）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitSpec {
+    pub field: &'static str,
+    pub default_limit: u32,
+}
+
+/// 由 [`TABLE`] 逐行推出月度额度键表。
+const fn derive_limit_specs() -> [LimitSpec; TABLE.len()] {
+    let mut out = [LimitSpec {
+        field: "",
+        default_limit: 0,
+    }; TABLE.len()];
+    let mut i = 0;
+    while i < TABLE.len() {
+        out[i] = LimitSpec {
+            field: TABLE[i].limit_field,
+            default_limit: TABLE[i].default_limit,
+        };
+        i += 1;
+    }
+    out
+}
+
+/// 某家对应的 `[websearch]` 密钥键名（`plan` 报错文案与 `backend` 未配 key 提示共用）。
+pub fn key_field(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Deepseek => "deepseek_key",
+        Kind::Tavily => "tavily_key",
+        Kind::Yuanbao => "yuanbao_key",
+    }
+}
 
 /// 由 [`TABLE`] 逐行推出键表：字段名取 `key_field`，`is_url` 恒 false（三家都是 key 形态）。
 const fn derive_key_specs() -> [KeySpec; TABLE.len()] {
@@ -84,10 +144,13 @@ pub fn resolve_backends(cfg: &WebSearchConfig) -> Vec<Backend> {
         let Some(key) = non_empty(cfg.key_for(row.key_field)) else {
             continue;
         };
+        let limit = cfg.limit_for(row.limit_field).unwrap_or(row.default_limit);
         chain.push(Backend {
             kind: row.kind,
             endpoint: row.endpoint.to_string(),
             key: Some(key),
+            // `0` = 不限；`Option<u32>` 把「未配置」与「配置成 0」归一为同语义。
+            cap: (limit > 0).then_some(limit),
         });
     }
 
@@ -98,11 +161,7 @@ pub fn resolve_backends(cfg: &WebSearchConfig) -> Vec<Backend> {
 
 /// 后端的稳定小写标识：`[via x]` 标签、fixture 文件名、错误理由三处共用（不用 `Debug`，它随重构而变）。
 pub fn kind_slug(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Deepseek => "deepseek",
-        Kind::Tavily => "tavily",
-        Kind::Yuanbao => "yuanbao",
-    }
+    kind.slug()
 }
 
 /// 拼 `根 + 路径`：已带该后缀就不重复追加（去尾斜杠后比），查询字符串与片段一律清掉。
@@ -459,9 +518,86 @@ mod tests {
             kind: Kind::Deepseek,
             endpoint: DEEPSEEK_ROOT.to_string(),
             key: None,
+            cap: None,
         };
 
         let err = plan(&client, &backend, "rust", 3).expect_err("无 key 必须构造期报错");
         assert!(err.contains("websearch.deepseek_key"), "{err}");
+    }
+
+    /// 月度额度：`resolve_backends` 按 `[websearch]` 三键填 `cap`（缺省 1000 / 不限 / 2000，`0` = 不限）。
+    #[test]
+    fn test_resolve_backends_fills_monthly_caps() {
+        let cfg = WebSearchConfig {
+            deepseek_key: Some("d".into()),
+            tavily_key: Some("t".into()),
+            yuanbao_key: Some("y".into()),
+            ..Default::default()
+        };
+        let caps: Vec<Option<u32>> = resolve_backends(&cfg).into_iter().map(|b| b.cap).collect();
+        assert_eq!(
+            caps,
+            vec![Some(1000), None, Some(2000)],
+            "缺省：tavily 1000、deepseek 不限、yuanbao 2000"
+        );
+
+        let cfg = WebSearchConfig {
+            tavily_monthly_limit: Some(0),
+            deepseek_monthly_limit: Some(50),
+            yuanbao_monthly_limit: Some(0),
+            tavily_key: Some("t".into()),
+            deepseek_key: Some("d".into()),
+            yuanbao_key: Some("y".into()),
+        };
+        let caps: Vec<Option<u32>> = resolve_backends(&cfg).into_iter().map(|b| b.cap).collect();
+        assert_eq!(
+            caps,
+            vec![None, Some(50), None],
+            "`0` 显式 = 不限 ⇒ None；正数 ⇒ Some(n)"
+        );
+    }
+
+    /// `LIMIT_SPECS` 由 `TABLE` 派生：三项顺序即链序、默认值 1000 / 0 / 2000；不混进 `KEY_SPECS`。
+    #[test]
+    fn test_limit_specs_derived_from_table_and_never_in_key_specs() {
+        let fields: Vec<&str> = LIMIT_SPECS.iter().map(|s| s.field).collect();
+        assert_eq!(
+            fields,
+            vec![
+                "tavily_monthly_limit",
+                "deepseek_monthly_limit",
+                "yuanbao_monthly_limit"
+            ]
+        );
+        let defaults: Vec<u32> = LIMIT_SPECS.iter().map(|s| s.default_limit).collect();
+        assert_eq!(defaults, vec![1000, 0, 2000]);
+        let key_fields: Vec<&str> = KEY_SPECS.iter().map(|s| s.field).collect();
+        assert_eq!(
+            key_fields,
+            vec!["tavily_key", "deepseek_key", "yuanbao_key"],
+            "额度键绝不得混进 KEY_SPECS（init 的生效行靠它）"
+        );
+    }
+
+    /// `BACKEND_NAMES` 与 `Kind::from_name` 同源：`backend` 参数只认这三家（大小写无关）。
+    #[test]
+    fn test_backend_names_round_trip_through_from_name() {
+        assert_eq!(BACKEND_NAMES, ["tavily", "deepseek", "yuanbao"]);
+        for (name, kind) in [
+            ("tavily", Kind::Tavily),
+            ("DEEPSEEK", Kind::Deepseek),
+            (" Yuanbao ", Kind::Yuanbao),
+        ] {
+            assert_eq!(Kind::from_name(name), Some(kind), "{name}");
+        }
+        assert_eq!(Kind::from_name("bogus"), None);
+    }
+
+    /// `key_field` 与 `TABLE` 的 `key_field` 同源（`plan` 报错文案与 `backend` 提示共用）。
+    #[test]
+    fn test_key_field_matches_table() {
+        for row in TABLE {
+            assert_eq!(key_field(row.kind), row.key_field);
+        }
     }
 }

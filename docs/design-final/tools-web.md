@@ -100,6 +100,35 @@ yuanbao_key = "sk-…"
 **链终局的渲染**：胜出 → `is_error=false`；非第一顺位时输出 `[via <kind>]`，且**凡胜出前有失败者**就**逐条**附
 `[fell back after: <理由1>; <理由2>]`（与链同序）。全败 → `is_error=true`，逐条列出每家与理由（模型可据此换词 / 换思路 / 直接 fetch）。
 空结果 → `is_error=false`（「没搜到」是**答案**，不是故障；ADR-0001）。
+**全被闸挡**（配额耗尽 / 429 冷却）→ 新增的 `ChainOutcome::Blocked`：`is_error=true` 且文案明说
+`no request was sent`，一家请求都没发（与「真试过但失败」区分；模型不会盲目换词重搜）。
+
+**月度配额 + 429 冷却 + `backend` 参数（ADR-0086，2026-12-22）**：按后端（key）记账的本地月度配额，
+超限跳过该家继续链（免费额度耗尽自然落 DeepSeek）；429 后本地冷却该家。
+
+- **账本** `~/.yushan/websearch-quota.json`（`ConfigPaths.quota` = `<root>/websearch-quota.json`；0600；tmp + rename 原子写；
+  属 `tools-web` 自有 JSON，**不改**依赖 `ys-config`）：`{ version: 1, backends: { tavily: { month, used, cooldown_until }, deepseek: …, yuanbao: … } }`。
+  坏 JSON / 缺键 ⇒ 当空账（不阻断）。`month` = `年*100+月`（**UTC 自然月**，纯整数 `quota::month_of`）；
+  `month != 当月` 即视 `used = 0`（惰性归零，无定时任务）。
+- **状态**（`quota.rs`）：`Quota`（`Mutex<[Entry; 3]>`，按 `Kind` 下标；不 `HashMap`）挂 `WebConfig.quota: Arc<Quota>`，
+  随 clone 共享（子 agent 共享同一本账）；**时钟一律是 `now: u64` 参数**（`run_chain` 入口取一次），本模块不读 `SystemTime`。
+- **限额配置**：`[websearch]` 三键 `tavily_monthly_limit`（缺省 1000）/ `deepseek_monthly_limit`（缺省 0 = 不限）/
+  `yuanbao_monthly_limit`（缺省 2000）；`0` = 不限。解析进 `WebSearchConfig` → `Backend.cap: Option<u32>`（`0` ⇒ `None`）；
+  上限随 `set_search_config` 热替换。
+- **闸门**（`run_chain`）：每家用 `verdict`（读，规划切片）→ `reserve`（原子重检 + `used += 1`，**在 `.await` 之前**且不持锁）；
+  发出即计，失败 / 超时 / 429 不退；`plan` 是纯函数且在 `reserve` 之前（失败不计次）。
+- **429 冷却**：`FetchError::Status { status, url, retry_after }`，仅 429 读 `Retry-After`（只认非负整数秒；缺省 60s；
+  封顶 3600s）→ `settle` 写 `cooldown_until = now + min(wait, 3600)`；冷却期内该家零请求。
+  非 429 不冷却。
+- **`backend` 参数**：schema 多一个可选 `backend`（enum 由 `TABLE` 派生）：`tavily` / `deepseek` / `yuanbao`（大小写无关）。
+  合法值 ⇒ `focus_chain` 只留该家（**过滤而非排序**：指定家失败也不回落其它家）；非法值 ⇒ `ToolError::InvalidInput`；
+  合法但未配 key ⇒ `is_error` 文本点名 `websearch.<key>` 与已配清单；指定家仍受配额 / 冷却闸约束（不绕闸）。
+- **换 key 归零**：`set_search_config` 比较旧 / 新链同一 `kind` 的 `key`（不等且任一 `Some`）⇒ `quota.reset(kind)`；
+  **同 key 重写不归零**（含只改额度键）。
+- **`/status` 用量行**：`CodingView.search_quota: Vec<SearchQuotaEntry { name, used, limit: Option<u32> }>`；
+  **有已配后端才出现**，渲染 `websearch  tavily 137/1000 · deepseek 4/∞ · yuanbao 12/2000 (UTC month)`。
+- **失败去向**：`persist` 在 `spawn_blocking` 里写（不阻塞 worker）；失败走 `WebConfig::with_logger` 注入的 logger
+  （未注入即静默；`tools-web` 绝不 print）。装配点：`main.rs` 的 `assemble_startup` 接 `.with_quota_path(paths.quota.clone())`。
 
 **`webfetch` 落盘 + 指针**：抓（`fetch_capped`，**越界即停、不排空**）→ 每跳 SSRF 检查 → 按 `Content-Type` 分派
 （`text/html`/`xhtml` → `htmd`；`text/*`/JSON/XML → 原样解码；**其它 → 明确错误结果、不落盘**）→ 组文件
@@ -281,9 +310,11 @@ yuanbao_key = "sk-…"
 
 ## 测试资产
 
-- `tests/tools.rs`：**38 条**（链降级 + 逐条理由、空结果停链、全败逐条、Aborted 停链、预算切片表、去重、limit/snippet、
+- `tests/tools.rs`：**48 条**（链降级 + 逐条理由、空结果停链、全败逐条、Aborted 停链、预算切片表、去重、limit/snippet、
   回环后端地址可用、抓取落盘 + 2 行头 + 绝对路径、重定向回显、超 cap、二进制拒收、charset、无 Content-Type、
-  落盘目录降级、工具层拒回环、不写 workspace、`head` 行号与 `read` 续读对齐）。
+  落盘目录降级、工具层拒回环、不写 workspace、`head` 行号与 `read` 续读对齐；本轮 +10：超限跳链、全挡零请求、
+  429 冷却、`backend` 指定/非法/未配 key、指定家不绕配额、指定家失败不回落其它家、跨月恢复、
+  发出即计（成功/失败各一条）、`plan` 失败不计次）。
   **新增 12 条**（全在摘要）：W4 不变量（无 `prompt` ⇒ 模型调用计数 **0**）、空 / 全空白 `prompt`、`Ok` 腿、
   `Failed` 腿、`Skipped` 腿、`Aborted` 腿**两条路径**、**判别用例**、无 summarizer 腿、字节覆盖率、行数覆盖率、
   `prompt` 类型错误。**本轮 +1**：`test_chain_uses_yuanbao_backend_and_renders_pages`（元宝链胜出，验证 POST /SearchPro、`NeedContent:false`、`Cnt:10`、`passage` 优先 / `content` 回退）。
@@ -293,7 +324,7 @@ yuanbao_key = "sk-…"
 - `tests/contracts.rs`：**8 条**（env 名冻结、工具名、描述语义、不 print 扫描；本轮 8 条不变，但 `key_for`/链序断言扩展到三键 + `Kind::Yuanbao`）。描述短语**逐字**钉死：
   `saved`/`path` **保留**、`prompt`/`summary` **新增**；schema 里 `prompt` **可选**且
   `required == ["url"]`。
-- `src/` 单元：**20 条**（`WebConfig`/`FetchedDir`/`resolve_fetched_dir` 各档 + 绝对性 + `degraded_hint`）。
+- `src/` 单元：**42 条**（`WebConfig`/`FetchedDir`/`resolve_fetched_dir` 各档 + 绝对性 + `degraded_hint` + `quota.rs` 的月窗/闸/冷却/持久化 + `backends.rs` 的 `cap`/`LIMIT_SPECS`/`BACKEND_NAMES` + `set_search_config` 换 key 归零）。
 - `crates/ys-tool`（**38 条**全量）：新增的摘要用例挂在 `summarizer.rs` / `context.rs` —— `with_summarizer`
   挂载后**其余字段不变**。
 - `crates/ys-loop/src/summarize.rs`：自建 **`RecordingModel`**（记录**最后一次** `ModelRequest`）断言

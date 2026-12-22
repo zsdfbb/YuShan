@@ -44,6 +44,7 @@ fn websearch_config() -> WebSearchConfig {
         deepseek_key: field("deepseek_key"),
         tavily_key: field("tavily_key"),
         yuanbao_key: field("yuanbao_key"),
+        ..Default::default()
     }
 }
 

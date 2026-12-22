@@ -51,6 +51,7 @@ fn backend(kind: Kind, server: &MockServer, key: Option<&str>) -> Backend {
         kind,
         endpoint: server.url(""),
         key: key.map(str::to_owned),
+        cap: None,
     }
 }
 
@@ -150,16 +151,15 @@ async fn test_chain_falls_back_to_the_next_backend_and_reports_why() {
         "application/json",
         r#"{"detail":"rate limited"}"#,
     )]);
-    let live = MockServer::start(vec![MockReply::json(tavily_body(&[(
-        "Rust Book",
-        "https://doc.rust-lang.org/book/",
-    )]))]);
+    let live = MockServer::start(vec![MockReply::json(
+        r#"{"results":[{"title":"Rust Book","url":"https://doc.rust-lang.org/book/","snippet":"s"}]}"#,
+    )]);
 
     let tool = search_tool(
         no_proxy_client(),
         vec![
             backend(Kind::Tavily, &dead, Some("k")),
-            backend(Kind::Tavily, &live, Some("k")),
+            backend(Kind::Deepseek, &live, Some("k")),
         ],
     );
     let ws = test_dir("search_fallback");
@@ -180,7 +180,7 @@ async fn test_chain_falls_back_to_the_next_backend_and_reports_why() {
     assert_eq!(dead.request_count(), 1, "第一顺位必须真的被试过");
     assert_eq!(live.request_count(), 1, "第二顺位被试了一次");
     assert!(
-        result.content.contains("via tavily"),
+        result.content.contains("via deepseek"),
         "非第一顺位胜出必须明示（设计 §1.8①）：{}",
         result.content
     );
@@ -270,7 +270,7 @@ async fn test_all_backends_failing_lists_each_reason_in_chain_order() {
         vec![
             backend(Kind::Tavily, &a, Some("k")),
             backend(Kind::Deepseek, &b, Some("k")),
-            backend(Kind::Tavily, &c, Some("k")),
+            backend(Kind::Yuanbao, &c, Some("k")),
         ],
     );
     let ws = test_dir("search_allfail");
@@ -457,6 +457,8 @@ async fn test_run_chain_with_exhausted_budget_skips_every_backend() {
             10,
             Duration::from_millis(400),
             None,
+            None,
+            1_767_225_600,
         ),
     )
     .await;
@@ -506,6 +508,8 @@ async fn test_run_chain_attempts_backend_when_the_budget_suffices() {
             10,
             MIN_SLICE + Duration::from_secs(1),
             None,
+            None,
+            1_767_225_600,
         ),
     )
     .await;
@@ -543,7 +547,7 @@ async fn test_fallback_notice_lists_every_failed_backend_in_order() {
         no_proxy_client(),
         vec![
             backend(Kind::Tavily, &a, Some("k")),
-            backend(Kind::Tavily, &b, Some("k")),
+            backend(Kind::Yuanbao, &b, Some("k")),
             backend(Kind::Deepseek, &c, Some("k")),
         ],
     );
@@ -2335,4 +2339,447 @@ async fn test_abort_beats_the_no_line_break_skip() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+// ═══════════════════════════ 月度配额 / 冷却 / backend 参数 ═══════════════════════════
+
+/// 某家超限 ⇒ 零请求跳过该家、落到下一家，notice 含 `[via …]` 与 `fell back after: … monthly quota exhausted`。
+#[tokio::test]
+async fn test_quota_exhausted_skips_backend_and_falls_through() {
+    let dead = MockServer::start(vec![MockReply::json(tavily_body(&[(
+        "SHOULD NOT APPEAR",
+        "https://never.example/",
+    )]))]);
+    let live = MockServer::start(vec![MockReply::json(
+        r#"{"results":[{"title":"Next","url":"https://next.example/","summary":"s"}]}"#,
+    )]);
+
+    let mut first = backend(Kind::Tavily, &dead, Some("k"));
+    first.cap = Some(1);
+    let web = WebConfig::with_client(no_proxy_client(), FetchedDir::None).with_backends(vec![
+        first,
+        backend(Kind::Deepseek, &live, Some("k")),
+    ]);
+    // 先记一次 tavily（把名额吃满）。
+    assert!(
+        web.quota().reserve(Kind::Tavily, Some(1), ys_tools_web::now_secs()),
+        "首次 reserve 应放行"
+    );
+    let tool = WebSearchTool::new(web);
+    let ws = test_dir("quota_skip");
+
+    let result = guarded(
+        "websearch::call(quota skip)",
+        tool.call(json!({ "query": "rust" }), ctx(None, &ws)),
+    )
+    .await
+    .expect("配额跳过不是 ToolError");
+
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(dead.request_count(), 0, "超限的家一次请求都不许发");
+    assert_eq!(live.request_count(), 1, "应落到下一家并成功");
+    assert!(
+        result.content.contains("Next") && result.content.contains("via deepseek"),
+        "{}",
+        result.content
+    );
+    assert!(
+        result.content.contains("fell back after:")
+            && result.content.contains("monthly quota exhausted"),
+        "降级理由必须写明月度配额耗尽：{}",
+        result.content
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 全链都被配额挡住 ⇒ `Blocked`：`is_error`、文案含 `no request was sent`、所有 mock 零请求。
+#[tokio::test]
+async fn test_all_backends_blocked_sends_zero_requests() {
+    let a = MockServer::start(vec![MockReply::json("{}")]);
+    let b = MockServer::start(vec![MockReply::json("{}")]);
+
+    let mut first = backend(Kind::Tavily, &a, Some("k"));
+    first.cap = Some(1);
+    let mut second = backend(Kind::Deepseek, &b, Some("k"));
+    second.cap = Some(1);
+    let web = WebConfig::with_client(no_proxy_client(), FetchedDir::None)
+        .with_backends(vec![first, second]);
+    let now = ys_tools_web::now_secs();
+    assert!(web.quota().reserve(Kind::Tavily, Some(1), now));
+    assert!(web.quota().reserve(Kind::Deepseek, Some(1), now));
+    let tool = WebSearchTool::new(web);
+    let ws = test_dir("quota_blocked");
+
+    let result = guarded(
+        "websearch::call(blocked)",
+        tool.call(json!({ "query": "rust" }), ctx(None, &ws)),
+    )
+    .await
+    .expect("全挡不是 ToolError");
+
+    assert!(result.is_error, "全挡必须是 is_error：{}", result.content);
+    assert!(
+        result.content.contains("no request was sent"),
+        "文案须明说一个请求都没发：{}",
+        result.content
+    );
+    assert!(
+        result.content.contains("monthly quota exhausted"),
+        "{}",
+        result.content
+    );
+    assert_eq!((a.request_count(), b.request_count()), (0, 0), "零请求");
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 429 ⇒ 冷却该家（下次调用零请求落在下一家），且文案含 `cooling down`。
+#[tokio::test]
+async fn test_429_cools_down_backend_for_next_call() {
+    let limited = MockServer::start(vec![MockReply::new(429, "application/json", "{}")
+        .with_header("Retry-After", "120")]);
+    let live = MockServer::start(vec![
+        MockReply::json(r#"{"results":[{"title":"R1","url":"https://r1.example/","summary":"s"}]}"#),
+        MockReply::json(r#"{"results":[{"title":"R2","url":"https://r2.example/","summary":"s"}]}"#),
+    ]);
+
+    let tool = search_tool(
+        no_proxy_client(),
+        vec![
+            backend(Kind::Tavily, &limited, Some("k")),
+            backend(Kind::Deepseek, &live, Some("k")),
+        ],
+    );
+    let ws = test_dir("cool_down");
+
+    let first = guarded(
+        "websearch::call(first)",
+        tool.call(json!({ "query": "rust" }), ctx(None, &ws)),
+    )
+    .await
+    .expect("第一次调用");
+    assert!(!first.is_error, "{}", first.content);
+    assert_eq!(limited.request_count(), 1, "第一次真的试了 tavily");
+
+    let second = guarded(
+        "websearch::call(second)",
+        tool.call(json!({ "query": "rust" }), ctx(None, &ws)),
+    )
+    .await
+    .expect("第二次调用");
+    assert!(!second.is_error, "{}", second.content);
+    assert_eq!(limited.request_count(), 1, "冷却期内不许再打该家");
+    assert!(
+        second.content.contains("cooling down"),
+        "理由须写明冷却中：{}",
+        second.content
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// `backend` 参数只打指定的那家；非法值 `InvalidInput`；合法未配 key 是 `is_error` 文本。
+#[tokio::test]
+async fn test_backend_param_pins_one_backend_and_rejects_unknown() {
+    let a = MockServer::start(vec![MockReply::json(tavily_body(&[(
+        "A-HIT",
+        "https://a.example/",
+    )]))]);
+    let b = MockServer::start(vec![MockReply::json(
+        r#"{"results":[{"title":"B-HIT","url":"https://b.example/","summary":"s"}]}"#,
+    )]);
+    let tool = search_tool(
+        no_proxy_client(),
+        vec![
+            backend(Kind::Tavily, &a, Some("k")),
+            backend(Kind::Deepseek, &b, Some("k")),
+        ],
+    );
+    let ws = test_dir("backend_param");
+
+    let pinned = guarded(
+        "websearch::call(backend=deepseek)",
+        tool.call(
+            json!({ "query": "rust", "backend": "deepseek" }),
+            ctx(None, &ws),
+        ),
+    )
+    .await
+    .expect("合法 backend");
+    assert!(!pinned.is_error, "{}", pinned.content);
+    assert!(pinned.content.contains("B-HIT"), "{}", pinned.content);
+    assert_eq!(a.request_count(), 0, "指定后端时其它家零请求");
+    assert_eq!(b.request_count(), 1, "指定家挨打一次");
+
+    let bad = tool
+        .call(json!({ "query": "rust", "backend": "bogus" }), ctx(None, &ws))
+        .await
+        .expect_err("非法 backend 必须是 ToolError");
+    assert!(
+        matches!(bad, ToolError::InvalidInput(ref m) if m.contains("bogus")),
+        "非法值应是 InvalidInput 且点名：{bad:?}"
+    );
+
+    let missing = guarded(
+        "websearch::call(backend=yuanbao)",
+        tool.call(
+            json!({ "query": "rust", "backend": "yuanbao" }),
+            ctx(None, &ws),
+        ),
+    )
+    .await
+    .expect("未配 key 是结果不是 ToolError");
+    assert!(missing.is_error, "{}", missing.content);
+    assert!(
+        missing.content.contains("websearch.yuanbao_key")
+            && missing.content.contains("configured: tavily, deepseek"),
+        "{}",
+        missing.content
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 指定后端仍受配额闸约束（`backend` 不绕过额度）。
+#[tokio::test]
+async fn test_backend_param_does_not_bypass_quota() {
+    let b = MockServer::start(vec![MockReply::json("{}")]);
+    let mut second = backend(Kind::Deepseek, &b, Some("k"));
+    second.cap = Some(1);
+    let web = WebConfig::with_client(no_proxy_client(), FetchedDir::None)
+        .with_backends(vec![second]);
+    assert!(web
+        .quota()
+        .reserve(Kind::Deepseek, Some(1), ys_tools_web::now_secs()));
+    let tool = WebSearchTool::new(web);
+    let ws = test_dir("backend_quota");
+
+    let result = guarded(
+        "websearch::call(backend quota)",
+        tool.call(
+            json!({ "query": "rust", "backend": "deepseek" }),
+            ctx(None, &ws),
+        ),
+    )
+    .await
+    .expect("配额挡是结果不是 ToolError");
+    assert!(result.is_error, "{}", result.content);
+    assert!(result.content.contains("no request was sent"), "{}", result.content);
+    assert!(
+        result.content.contains("deepseek") && result.content.contains("monthly quota exhausted"),
+        "理由必须点名被挡的家与配额耗尽：{}",
+        result.content
+    );
+    assert_eq!(b.request_count(), 0, "指定家超限也必须零请求");
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// `backend` 是**过滤**不是「优先排序」：指定家失败时不得落到链上其它家。
+#[tokio::test]
+async fn test_backend_param_failure_does_not_fall_back_to_other_backends() {
+    let tavily = MockServer::start(vec![MockReply::json(tavily_body(&[(
+        "SHOULD NOT APPEAR",
+        "https://never.example/",
+    )]))]);
+    let broken = MockServer::start(vec![MockReply::new(500, "application/json", "{}")]);
+
+    let tool = search_tool(
+        no_proxy_client(),
+        vec![
+            backend(Kind::Tavily, &tavily, Some("k")),
+            backend(Kind::Deepseek, &broken, Some("k")),
+        ],
+    );
+    let ws = test_dir("backend_no_fallback");
+
+    let result = guarded(
+        "websearch::call(backend=deepseek failing)",
+        tool.call(
+            json!({ "query": "rust", "backend": "deepseek" }),
+            ctx(None, &ws),
+        ),
+    )
+    .await
+    .expect("失败是 is_error 结果不是 ToolError");
+
+    assert!(result.is_error, "{}", result.content);
+    assert_eq!(
+        tavily.request_count(),
+        0,
+        "指定了 deepseek ⇒ 即使它失败，也不得回头打 tavily（过滤 ≠ 排序）"
+    );
+    assert_eq!(broken.request_count(), 1, "指定家被真的试过一次");
+    assert!(
+        !result.content.contains("SHOULD NOT APPEAR") && !result.content.contains("tavily"),
+        "{}",
+        result.content
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 跨月：上月把额度用满，下月同一家自动恢复（`used` 惰性归零）——集成层走 `run_chain` 的 `now` 参数。
+#[tokio::test]
+async fn test_month_rollover_restores_exhausted_backend() {
+    let server = MockServer::start(vec![MockReply::json(tavily_body(&[(
+        "Rust Book",
+        "https://doc.rust-lang.org/book/",
+    )]))]);
+    let mut one = backend(Kind::Tavily, &server, Some("k"));
+    one.cap = Some(1);
+    let quota = ys_tools_web::Quota::new();
+    let last_month = 1_767_225_599u64; // 2025-12
+    let this_month = 1_767_225_600u64; // 2026-01
+    assert!(quota.reserve(Kind::Tavily, Some(1), last_month));
+
+    // 上月已满 ⇒ 被挡（零请求）。
+    let blocked = guarded(
+        "run_chain(rollover, old month)",
+        run_chain(
+            &no_proxy_client(),
+            std::slice::from_ref(&one),
+            "rust",
+            10,
+            MIN_SLICE + Duration::from_secs(1),
+            None,
+            Some(&quota),
+            last_month,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(blocked, ChainOutcome::Blocked { .. }),
+        "上月额度已满应被闸挡：{blocked:?}"
+    );
+    assert_eq!(server.request_count(), 0, "被挡时零请求");
+
+    // 跨月 ⇒ 额度自动恢复，同一条链放行。
+    let ok = guarded(
+        "run_chain(rollover, new month)",
+        run_chain(
+            &no_proxy_client(),
+            std::slice::from_ref(&one),
+            "rust",
+            10,
+            MIN_SLICE + Duration::from_secs(1),
+            None,
+            Some(&quota),
+            this_month,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(ok, ChainOutcome::Answered { .. }),
+        "跨月应放行：{ok:?}"
+    );
+    assert_eq!(server.request_count(), 1, "跨月后应真的打一次");
+}
+
+/// M4 边界：`plan` 失败（缺 key）**不计次** —— 一个请求都没发，额度不该被扣。
+#[tokio::test]
+async fn test_plan_failure_does_not_consume_quota() {
+    let server = MockServer::start(vec![MockReply::json("{}")]);
+    let mut keyless = backend(Kind::Tavily, &server, None);
+    keyless.cap = Some(1);
+    let quota = ys_tools_web::Quota::new();
+    let now = 1_767_225_600;
+
+    let outcome = guarded(
+        "run_chain(plan fails)",
+        run_chain(
+            &no_proxy_client(),
+            std::slice::from_ref(&keyless),
+            "rust",
+            10,
+            MIN_SLICE + Duration::from_secs(1),
+            None,
+            Some(&quota),
+            now,
+        ),
+    )
+    .await;
+
+    match &outcome {
+        ChainOutcome::Failed { reasons } => assert!(
+            reasons.iter().any(|r| r.contains("request could not be built")),
+            "plan 失败要留痕：{reasons:?}"
+        ),
+        other => panic!("应记作 Failed（不是 Blocked）：{other:?}"),
+    }
+    assert_eq!(server.request_count(), 0, "没发出任何请求");
+    let row = quota
+        .snapshot(now)
+        .into_iter()
+        .find(|r| r.kind == Kind::Tavily)
+        .unwrap();
+    assert_eq!(row.used, 0, "plan 失败不得扣额度");
+}
+
+/// M4：发出即计 —— 成功的尝试让 `used += 1`（计数落账，不只靠测试手工 reserve）。
+#[tokio::test]
+async fn test_attempt_increments_used_on_success() {
+    let server = MockServer::start(vec![MockReply::json(tavily_body(&[(
+        "Rust Book",
+        "https://doc.rust-lang.org/book/",
+    )]))]);
+    let quota = ys_tools_web::Quota::new();
+    let now = 1_767_225_600;
+    let b = backend(Kind::Tavily, &server, Some("k"));
+
+    let outcome = guarded(
+        "run_chain(count success)",
+        run_chain(
+            &no_proxy_client(),
+            std::slice::from_ref(&b),
+            "rust",
+            10,
+            MIN_SLICE + Duration::from_secs(1),
+            None,
+            Some(&quota),
+            now,
+        ),
+    )
+    .await;
+    assert!(matches!(outcome, ChainOutcome::Answered { .. }), "{outcome:?}");
+    let used = quota
+        .snapshot(now)
+        .into_iter()
+        .find(|r| r.kind == Kind::Tavily)
+        .unwrap()
+        .used;
+    assert_eq!(used, 1, "成功发出一次请求 ⇒ used 必须 +1");
+}
+
+/// M4：失败也计 —— 发出去的请求即使 500 也不退额度（发出即计，不退）。
+#[tokio::test]
+async fn test_attempt_increments_used_on_failure_and_never_refunds() {
+    let server = MockServer::start(vec![MockReply::new(500, "application/json", "{}")]);
+    let quota = ys_tools_web::Quota::new();
+    let now = 1_767_225_600;
+    let b = backend(Kind::Tavily, &server, Some("k"));
+
+    let outcome = guarded(
+        "run_chain(count failure)",
+        run_chain(
+            &no_proxy_client(),
+            std::slice::from_ref(&b),
+            "rust",
+            10,
+            MIN_SLICE + Duration::from_secs(1),
+            None,
+            Some(&quota),
+            now,
+        ),
+    )
+    .await;
+    assert!(matches!(outcome, ChainOutcome::Failed { .. }), "{outcome:?}");
+    let used = quota
+        .snapshot(now)
+        .into_iter()
+        .find(|r| r.kind == Kind::Tavily)
+        .unwrap()
+        .used;
+    assert_eq!(used, 1, "发出即计：失败不退额度");
 }

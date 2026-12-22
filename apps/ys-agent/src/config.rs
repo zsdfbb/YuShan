@@ -125,6 +125,12 @@ struct RawWebSearch {
     tavily_key: Option<serde_json::Value>,
     #[serde(default)]
     yuanbao_key: Option<serde_json::Value>,
+    #[serde(default)]
+    deepseek_monthly_limit: Option<serde_json::Value>,
+    #[serde(default)]
+    tavily_monthly_limit: Option<serde_json::Value>,
+    #[serde(default)]
+    yuanbao_monthly_limit: Option<serde_json::Value>,
 }
 
 /// `config.toml` 的 `compaction` 段。字段全可选，未给的用 `CompactPolicy::default()`。
@@ -1044,10 +1050,23 @@ fn parse_websearch(raw: RawWebSearch, log_path: Option<&Path>) -> WebSearchConfi
     let field = |key: &str, value: Option<serde_json::Value>| {
         sanitize_websearch_string(key, value, log_path)
     };
+    let limit = |key: &str, value: Option<serde_json::Value>| {
+        // `0` 合法 = 不限；负数 / 非整数 / 类型不对 只丢该条。
+        sanitize_uint(key, value, 0u32, log_path)
+    };
     WebSearchConfig {
         deepseek_key: field("websearch.deepseek_key", raw.deepseek_key),
         tavily_key: field("websearch.tavily_key", raw.tavily_key),
         yuanbao_key: field("websearch.yuanbao_key", raw.yuanbao_key),
+        deepseek_monthly_limit: limit(
+            "websearch.deepseek_monthly_limit",
+            raw.deepseek_monthly_limit,
+        ),
+        tavily_monthly_limit: limit("websearch.tavily_monthly_limit", raw.tavily_monthly_limit),
+        yuanbao_monthly_limit: limit(
+            "websearch.yuanbao_monthly_limit",
+            raw.yuanbao_monthly_limit,
+        ),
     }
 }
 
@@ -2885,8 +2904,71 @@ other-model = 1024
                 deepseek_key: Some("dk-1".into()),
                 tavily_key: Some("tvly-1".into()),
                 yuanbao_key: Some("yb-1".into()),
+                ..Default::default()
             }
         );
+    }
+
+    /// 三个额度键：`0` 合法（不限），负数 / 非整数 / 字符串类型只丢该条并记日志。
+    #[test]
+    fn websearch_monthly_limits_parse_and_drop_bad_entries() {
+        let user = parse_user_config(
+            r#"{
+                "websearch": {
+                    "tavily_key": "tvly-1",
+                    "tavily_monthly_limit": 0,
+                    "deepseek_monthly_limit": 500,
+                    "yuanbao_monthly_limit": -3
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(user.websearch.tavily_key.as_deref(), Some("tvly-1"));
+        assert_eq!(user.websearch.tavily_monthly_limit, Some(0), "0 合法 = 不限");
+        assert_eq!(user.websearch.deepseek_monthly_limit, Some(500));
+        assert_eq!(
+            user.websearch.yuanbao_monthly_limit, None,
+            "负数只丢该条（不整段作废）"
+        );
+
+        let user = parse_user_config(
+            r#"{
+                "websearch": {
+                    "tavily_monthly_limit": "100",
+                    "deepseek_monthly_limit": 1.5,
+                    "yuanbao_monthly_limit": true,
+                    "tavily_key": "tvly-1"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(user.websearch.tavily_monthly_limit, None, "字符串不认");
+        assert_eq!(user.websearch.deepseek_monthly_limit, None, "小数不认");
+        assert_eq!(user.websearch.yuanbao_monthly_limit, None, "布尔不认");
+        assert_eq!(
+            user.websearch.tavily_key.as_deref(),
+            Some("tvly-1"),
+            "非法额度不能连累 key"
+        );
+
+        // `null` 与超 `u32` 范围同样只丢该条（不 panic、不连坐）。
+        let user = parse_user_config(
+            r#"{
+                "websearch": {
+                    "tavily_monthly_limit": null,
+                    "deepseek_monthly_limit": 4294967296,
+                    "yuanbao_key": "yb-1"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(user.websearch.tavily_monthly_limit, None, "null 视同未给");
+        assert_eq!(
+            user.websearch.deepseek_monthly_limit, None,
+            "超 u32 范围只丢该条"
+        );
+        assert_eq!(user.websearch.yuanbao_key.as_deref(), Some("yb-1"));
     }
 
     /// 缺段 / 空对象 ⇒ 全 `None`（链为空，不猜任何后端）。

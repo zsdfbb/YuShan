@@ -292,7 +292,7 @@ async fn test_non_2xx_is_status_error_with_final_url() {
     .await;
 
     match r {
-        Err(FetchError::Status { status, url }) => {
+        Err(FetchError::Status { status, url, .. }) => {
             assert_eq!(status, 404);
             assert_eq!(url, server.url("missing"), "须带最终 URL");
         }

@@ -16,10 +16,18 @@
 |---|---|---|
 | `~/.yushan/config.toml` | 配置 + 凭证（`[providers.<name>]`）+ 目录（`[paths]`）+ 日志档（`[logging]`）+ 运行态（`[runtime]`）+ 搜索（`[websearch]`）+ `[weixin]` + 用户原有段 | 0600 |
 | `~/.yushan/state.toml` | `last_active_provider` / `last_active_model` / `theme` | 0600 |
+| `~/.yushan/websearch-quota.json` | websearch 月度配额与 429 冷却的记账（ADR-0086；`ConfigPaths.quota`） | 0600 |
 | `~/.yushan/*.json.bak` | 迁移后的旧文件（`config.json` / `auth.json` / `state.json`） | 原名保留 |
 
 段与键（除新增的 `[providers]` / `[paths]` / `[logging]` / `[runtime]` / `[weixin]`）与旧 `config.json` 逐字一致；
 未知段/键与注释由 `toml_edit` 单键编辑原样保留；一条非法值只丢该条 + 落日志（不整份报错）。
+
+**`[websearch]` 三个月度额度键（ADR-0086，2026-12-22）**：`tavily_monthly_limit`（缺省 1000）/
+`deepseek_monthly_limit`（缺省 0 = 不限）/ `yuanbao_monthly_limit`（缺省 2000）；`0` = 不限。
+解析走 `sanitize_uint(min = 0)`（负数 / 小数 / 字符串只丢该条），进 `WebSearchConfig` → `Backend.cap`。
+三键只在 `init` 模板的**注释块**里列出（`LIMIT_SPECS`，形如 `# tavily_monthly_limit = 1000`，并提示贴进
+已有的 `[websearch]` 段）——**绝不进生效行**（否则 `init` 后默认变 `= 0` 即全不限）。`ConfigPaths.quota` =
+`<root>/websearch-quota.json`（`--config` 时同目录派生，不受 `[paths]` 覆盖）。
 
 ## 落点
 

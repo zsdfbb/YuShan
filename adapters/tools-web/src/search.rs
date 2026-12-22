@@ -3,14 +3,15 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 use ys_core::ToolResult;
 use ys_protocol::BoundarySource;
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec, append_notices};
 
-use crate::backends::{kind_slug, parse, plan};
+use crate::backends::{BACKEND_NAMES, key_field, kind_slug, parse, plan};
 use crate::net::{FetchError, fetch_capped};
+use crate::quota::{AttemptOutcome, Quota, Verdict};
 use crate::{Backend, Kind, SearchHit, WebConfig};
 
 /// 整条链的总预算；`-p` / `--json` 下 `boundary` 恒为 `None`，超时是唯一刹车。
@@ -53,12 +54,18 @@ impl Tool for WebSearchTool {
              output says which one (e.g. `[via tavily]`) and why the earlier backends were \
              skipped. If every backend fails, the result is an error listing each backend and why \
              it failed. The whole chain shares a 30s budget, so a slow backend is abandoned after \
-             about 8s.",
+             about 8s. Optional `backend` pins the search to one backend (tavily / deepseek / \
+             yuanbao) instead of walking the chain; its monthly quota and cooldown still apply.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search query" },
-                    "limit": { "type": "number", "description": "Maximum number of results to return (default: 10, max: 20)" }
+                    "limit": { "type": "number", "description": "Maximum number of results to return (default: 10, max: 20)" },
+                    "backend": {
+                        "type": "string",
+                        "enum": BACKEND_NAMES,
+                        "description": "Pin the search to one backend instead of walking the chain"
+                    }
                 },
                 "required": ["query"]
             }),
@@ -75,6 +82,22 @@ impl Tool for WebSearchTool {
         // `limit` 至少为 1（0 会让「还有更多」的 notice 恒真且毫无意义）。
         let limit = (input["limit"].as_u64().unwrap_or(DEFAULT_LIMIT as u64) as usize)
             .clamp(crate::MIN_LIMIT, crate::MAX_LIMIT);
+        // `backend` 可选：给了就是模型参数错误（`InvalidInput`），不给 = 走整条链。
+        let focused = match input.get("backend") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let name = v.as_str().map(str::trim).ok_or_else(|| {
+                    ToolError::InvalidInput("`backend` must be a string".into())
+                })?;
+                let kind = crate::Kind::from_name(name).ok_or_else(|| {
+                    ToolError::InvalidInput(format!(
+                        "unknown backend `{name}`; expected {}",
+                        BACKEND_NAMES.join("|")
+                    ))
+                })?;
+                Some(kind)
+            }
+        };
 
         // ① HTTP 栈不可用：**调用期**的明确错误（工具恒注册，见 `WebConfig::offline`）。
         let Some(client) = self.cfg.client() else {
@@ -94,16 +117,55 @@ impl Tool for WebSearchTool {
                     .to_string(),
             ));
         }
+        // ③ `backend` 只过滤链：指定家不在已配清单 ⇒ 直接告诉用户差哪条 key。
+        let chain = match focused {
+            None => backends,
+            Some(kind) => match backends.iter().find(|b| b.kind == kind).cloned() {
+                Some(one) => vec![one],
+                None => {
+                    let configured: Vec<&str> = backends.iter().map(|b| kind_slug(b.kind)).collect();
+                    return Ok(error_result(format!(
+                        "backend `{}` requested but `websearch.{}` is not set (configured: {})",
+                        kind_slug(kind),
+                        key_field(kind),
+                        if configured.is_empty() {
+                            "none".to_string()
+                        } else {
+                            configured.join(", ")
+                        }
+                    )));
+                }
+            },
+        };
 
+        // 时钟只取一次：整条链共用同一个月界判定。
+        let now = crate::now_secs();
+        let quota = self.cfg.quota();
         let outcome = run_chain(
             client,
-            &backends,
+            &chain,
             query,
             limit,
             CHAIN_BUDGET,
             ctx.boundary,
+            Some(&quota),
+            now,
         )
         .await;
+        // 落盘是阻塞 IO：放 `spawn_blocking`；无路径（未装配）不空转，失败只走注入的 logger。
+        if quota.path().is_some() {
+            let cfg = self.cfg.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                if let Err(e) = cfg.quota().persist() {
+                    cfg.log_line(&format!("websearch quota persist failed: {e}"));
+                }
+            })
+            .await
+            {
+                self.cfg
+                    .log_line(&format!("websearch quota persist task failed: {e}"));
+            }
+        }
         Ok(render_chain_outcome(outcome, query, limit))
     }
 }
@@ -130,13 +192,16 @@ pub enum ChainOutcome {
         /// 胜出前那些失败后端的理由（与链同序，空 = 第一顺位就答了）；非空时必须进 notice，否则看不出降级发生过。
         reasons: Vec<String>,
     },
+    /// 全被配额/冷却挡下、**一个请求都没发**（与「真试过但失败」可区分）。
+    Blocked { reasons: Vec<String> },
     /// 全败 / 预算耗尽：**逐条理由，与链同序**。
     Failed { reasons: Vec<String> },
     /// 用户中止（`Boundary::Abort`）—— 不是失败，且**立刻停链**。
     Aborted,
 }
 
-/// 驱动整条链；`budget` 是参数（测试可传 400ms 断言「一个都不试」），只分类不渲染。
+/// 驱动整条链；`budget` 是参数（测试可传 400ms 断言「一个都不试」），只分类不渲染。`now` 从入口传一次（测试可注入），`quota` 闸不跨 await 持锁。
+#[allow(clippy::too_many_arguments)]
 pub async fn run_chain(
     client: &Client,
     backends: &[Backend],
@@ -144,11 +209,23 @@ pub async fn run_chain(
     limit: usize,
     budget: Duration,
     boundary: Option<&dyn BoundarySource>,
+    quota: Option<&Quota>,
+    now: u64,
 ) -> ChainOutcome {
     let deadline = Instant::now() + budget;
     let mut reasons: Vec<String> = Vec::new();
+    let mut gated = 0usize;
 
     for (index, backend) in backends.iter().enumerate() {
+        // 锁只在同步块内持有（不跟 `attempt(...).await` 交叉）。
+        if let Some(q) = quota {
+            let verdict = q.verdict(backend.kind, backend.cap, now);
+            if verdict != Verdict::Allow {
+                gated += 1;
+                reasons.push(gate_reason(backend.kind, verdict, now));
+                continue;
+            }
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Some(slice) = slice_for(remaining, backends.len() - index) else {
             // 预算不足 → 不试，但剩下的每一家都要留痕，否则「逐条列理由」缺项。
@@ -162,8 +239,29 @@ pub async fn run_chain(
             }
             break;
         };
+        // `plan` 是纯函数（构造请求，不触网）：失败（地址非法 / 缺 key）**不计次**，故排在 `reserve` 之前。
+        let req = match plan(client, backend, query, limit) {
+            Ok(r) => r,
+            Err(why) => {
+                reasons.push(format!(
+                    "{}: request could not be built: {why}",
+                    kind_slug(backend.kind)
+                ));
+                continue;
+            }
+        };
+        // 发出即计：`reserve` 在 `.await` **之前**完成并释放锁；并发抢到最后一名额也拒绝。
+        if let Some(q) = quota
+            && !q.reserve(backend.kind, backend.cap, now)
+        {
+            gated += 1;
+            // 竞态下可能是别处刚把它推入冷却 / 抢走最后一名额 —— 重判 `verdict`，别把冷却说成配额耗尽。
+            let verdict = q.verdict(backend.kind, backend.cap, now);
+            reasons.push(gate_reason(backend.kind, verdict, now));
+            continue;
+        }
 
-        match attempt(client, backend, query, limit, slice, boundary).await {
+        match attempt(req, backend, slice, boundary).await {
             // 有结果与空结果都停：空结果 = 真没结果，在剩下几家上各跑一遍是白等。
             Ok(hits) => {
                 return ChainOutcome::Answered {
@@ -176,19 +274,59 @@ pub async fn run_chain(
             }
             // 取消 → **立刻停链**，且不是失败。
             Err(AttemptError::Net(FetchError::Aborted)) => return ChainOutcome::Aborted,
-            // 其余（网络 / 超时 / 非 2xx / 解析失败 / 超限）→ 记理由，**继续**下一家。
+            // 429 ⇒ 本地冷却该家，再记理由继续下一家。
+            Err(AttemptError::Net(FetchError::Status {
+                status: 429,
+                retry_after,
+                ..
+            })) => {
+                if let Some(q) = quota {
+                    q.settle(backend.kind, AttemptOutcome::RateLimited { retry_after }, now);
+                }
+                reasons.push(format!(
+                    "{}: HTTP 429{}",
+                    kind_slug(backend.kind),
+                    match retry_after {
+                        Some(s) => format!(" (Retry-After: {s}s)"),
+                        None => String::new(),
+                    }
+                ));
+            }
+            // 其余（网络 / 超时 / 非 2xx / 解析失败 / 超限）→ 记理由，**继续**下一家；计数不退。
             Err(why) => reasons.push(format!("{}: {why}", kind_slug(backend.kind))),
         }
     }
 
+    // 全部被闸挡（零请求）与「真试过」分开：前者可改配置/等冷却，后者可换词重试。
+    if !backends.is_empty() && gated == backends.len() {
+        return ChainOutcome::Blocked { reasons };
+    }
     ChainOutcome::Failed { reasons }
 }
 
-/// 一次后端尝试的失败分类；与 `net::FetchError` 分开是为了归属清楚（`Plan` / `Parse` / `TooLarge` 是搜索层的事实）。
+/// 闸门拒绝的模型可见理由（`Allow` 时兜底为并发抢名额的配额耗尽）。
+fn gate_reason(kind: Kind, verdict: Verdict, now: u64) -> String {
+    match verdict {
+        Verdict::Exhausted { used, limit, month } => format!(
+            "{}: monthly quota exhausted ({used}/{limit} for {})",
+            kind_slug(kind),
+            crate::month_label(month)
+        ),
+        Verdict::Cooling { until } => format!(
+            "{}: cooling down after HTTP 429 ({}s left)",
+            kind_slug(kind),
+            until.saturating_sub(now)
+        ),
+        Verdict::Allow => format!(
+            "{}: monthly quota exhausted (concurrent cap hit)",
+            kind_slug(kind)
+        ),
+    }
+}
+
+/// 一次后端尝试的失败分类；与 `net::FetchError` 分开是为了归属清楚（`Parse` / `TooLarge` 是搜索层的事实）。
 #[derive(Debug)]
 enum AttemptError {
-    /// `plan` 拒绝构造请求（地址非法 / 缺 key）。
-    Plan(String),
     /// 网络族失败，原样透传 `FetchError` 的分类与文案。
     Net(FetchError),
     /// 响应不是合法 JSON / 缺结果数组 / 业务错误码（`parse` 的 `Err`）。
@@ -200,7 +338,6 @@ enum AttemptError {
 impl std::fmt::Display for AttemptError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Plan(why) => write!(f, "request could not be built: {why}"),
             Self::Net(e) => write!(f, "{e}"),
             Self::Parse(why) => write!(f, "{why}"),
             Self::TooLarge { cap } => write!(
@@ -212,16 +349,13 @@ impl std::fmt::Display for AttemptError {
     }
 }
 
-/// 一次尝试：`plan → fetch(.timeout(slice)) → parse`；`ctx.boundary` 透传给 `fetch_capped` 使 Ctrl+C 能中止挂起的请求。
+/// 一次尝试：`fetch(.timeout(slice)) → parse`（`plan` 已由调用方在 `reserve` 之前完成）；`ctx.boundary` 透传给 `fetch_capped` 使 Ctrl+C 能中止挂起的请求。
 async fn attempt(
-    client: &Client,
+    req: RequestBuilder,
     backend: &Backend,
-    query: &str,
-    limit: usize,
     slice: Duration,
     boundary: Option<&dyn BoundarySource>,
 ) -> Result<Vec<SearchHit>, AttemptError> {
-    let req = plan(client, backend, query, limit).map_err(AttemptError::Plan)?;
     // `.timeout(slice)` 兜住建连后卡住的 await，`fetch_capped` 的 `budget` 兜住整个 future（含 `send`）。
     let fetched = fetch_capped(req.timeout(slice), RESPONSE_CAP, slice, boundary)
         .await
@@ -240,6 +374,16 @@ async fn attempt(
 pub fn render_chain_outcome(outcome: ChainOutcome, query: &str, limit: usize) -> ToolResult {
     match outcome {
         ChainOutcome::Aborted => ToolResult::text("Search aborted by user.", false),
+        ChainOutcome::Blocked { reasons } => {
+            let listed: Vec<String> = reasons.iter().map(|r| format!("- {r}")).collect();
+            ToolResult::text(
+                format!(
+                    "All search backends are unavailable right now (no request was sent) for query `{query}`:\n{}",
+                    listed.join("\n")
+                ),
+                true,
+            )
+        }
         ChainOutcome::Failed { reasons } => {
             let listed: Vec<String> = reasons.iter().map(|r| format!("- {r}")).collect();
             ToolResult::text(
@@ -350,4 +494,38 @@ fn one_line(raw: &str) -> String {
 /// 模型可见的错误结果（与 `tools-basic` 同款的小助手）。
 fn error_result(content: String) -> ToolResult {
     ToolResult::text(content, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 闸门理由三种形态：`Exhausted` / `Cooling` / `Allow` 兜底（并发抢名额）文案不可混。
+    #[test]
+    fn gate_reason_never_mislabels_cooling_as_quota_exhausted() {
+        let now = 1_767_225_600;
+        let exhausted = gate_reason(
+            Kind::Tavily,
+            Verdict::Exhausted {
+                used: 1000,
+                limit: 1000,
+                month: 202601,
+            },
+            now,
+        );
+        assert!(
+            exhausted.contains("monthly quota exhausted")
+                && exhausted.contains("1000/1000")
+                && exhausted.contains("2026-01"),
+            "{exhausted}"
+        );
+        let cooling = gate_reason(Kind::Tavily, Verdict::Cooling { until: now + 42 }, now);
+        assert!(
+            cooling.contains("cooling down after HTTP 429") && cooling.contains("42s left"),
+            "冷却不得被说成配额耗尽：{cooling}"
+        );
+        assert!(!cooling.contains("quota exhausted"), "{cooling}");
+        let concurrent = gate_reason(Kind::Tavily, Verdict::Allow, now);
+        assert!(concurrent.contains("concurrent cap hit"), "{concurrent}");
+    }
 }

@@ -4,6 +4,7 @@ mod basic;
 mod compact;
 mod error;
 mod input;
+pub mod repeat;
 mod result;
 mod summarize;
 pub mod token;

@@ -210,9 +210,10 @@ rounds as usize >= soft_round_advice_at` ⇒ 置标志并 `saturating_mul(2)`（
 
 ### 优先级
 
-`narration > A4 > A6`，`if / else if / else if`（`basic.rs:711-736`），**每轮至多注入一条**；
-未选中的标志**保留到下一轮**（不清零）。三条都只 push 进 `request_messages`（会话消息的 clone），
-**不落 session**、不碰 system/tools。
+`final_report > repeat > narration > A4 > A6`，`if / else if / else if`（`basic.rs:711-736`），**每轮至多注入一条**；
+未选中的标志**保留到下一轮**（不清零）。全部只 push 进 `request_messages`（会话消息的 clone），
+**不落 session**、不碰 system/tools。`repeat`（重复工具调用批，见 `docs/design-final/repeat-nudge.md`）
+由 `build_round_request` 的 `repeat.take_nudge()` 取走（`final_report` 分支先行时不取）。
 
 ## A5 · 有效窗口
 

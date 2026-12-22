@@ -1334,8 +1334,10 @@ fn resolve_limits(config: &config::Config) -> ys_component::RunLimits {
     // 回合级工具结果预算取有效窗口的 1/4；`0` 会关闭闸门，故必须显式设非零。
     limits.max_turn_tool_result_tokens = config.effective_context_window() / 4;
     // A4 / A6 的应用默认值：库面默认 0（关闭）⇒ 老调用方逐字节不变；app 侧走配置的 12 / 60。
+    // A4 / A6 / 重复批的应用默认值：库面默认 0（关闭）⇒ 老调用方逐字节不变；app 侧走配置的 12 / 60 / 3。
     limits.batch_nudge_at_tool_calls = config.batch_nudge_at_tool_calls();
     limits.soft_round_advice_at = config.soft_round_advice_at();
+    limits.repeat_nudge_at = config.repeat_nudge_at();
     // 流中断重试：适配器因已吐 delta 拒绝重试，但循环层能发 `ModelStreamDiscarded` 让消费端丢弃本轮增量再重发同一请求（失败分支不 append ⇒ 会话幂等）。
     limits.stream_interrupt_retries = config.stream_interrupt_retries();
     limits
@@ -6049,7 +6051,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A4 / A6 的应用默认值必须从 config 接进 `RunLimits`：缺省 12 / 60，配置显式 `0` 时保持 0（关闭）。
+    /// A4 / A6 / 重复批的应用默认值必须从 config 接进 `RunLimits`：缺省 12 / 60 / 3，配置显式 `0` 时保持 0（关闭）。
     #[test]
     fn resolve_limits_sets_reminder_thresholds_from_config() {
         let _guard = crate::test_env::env_lock();
@@ -6059,6 +6061,11 @@ mod tests {
         let limits = resolve_limits(&config);
         assert_eq!(limits.batch_nudge_at_tool_calls, 12, "app 默认 A4 阈值");
         assert_eq!(limits.soft_round_advice_at, 60, "app 默认 A6 阈值");
+        assert_eq!(
+            limits.repeat_nudge_at,
+            ys_component::DEFAULT_REPEAT_NUDGE_AT,
+            "app 默认重复批阈值"
+        );
         assert_ne!(
             limits.batch_nudge_at_tool_calls,
             ys_component::RunLimits::default().batch_nudge_at_tool_calls,
@@ -6069,13 +6076,18 @@ mod tests {
             ys_component::RunLimits::default().soft_round_advice_at,
             "必须与库面默认 0 分离（防恒真）"
         );
+        assert_ne!(
+            limits.repeat_nudge_at,
+            ys_component::RunLimits::default().repeat_nudge_at,
+            "必须与库面默认 0 分离（防恒真）"
+        );
 
-        // 显式 0 ⇒ 关闭；不得被 app 默认 12 / 60 覆盖。
+        // 显式 0 ⇒ 关闭；不得被 app 默认 12 / 60 / 3 覆盖。
         let dir = unique_tmp_dir("resolve_limits_reminders_zero");
         let path = dir.join("config.toml");
         std::fs::write(
             &path,
-            "batch_nudge_at_tool_calls = 0\nsoft_round_advice_at = 0\n",
+            "batch_nudge_at_tool_calls = 0\nsoft_round_advice_at = 0\nrepeat_nudge_at = 0\n",
         )
         .unwrap();
         let mut config = config::Config::blank();
@@ -6084,6 +6096,7 @@ mod tests {
         let limits = resolve_limits(&config);
         assert_eq!(limits.batch_nudge_at_tool_calls, 0, "0 = 关闭");
         assert_eq!(limits.soft_round_advice_at, 0, "0 = 关闭");
+        assert_eq!(limits.repeat_nudge_at, 0, "0 = 关闭");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

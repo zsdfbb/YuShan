@@ -16,6 +16,9 @@ pub const DEFAULT_SOFT_ROUND_ADVICE_AT: usize = 60;
 /// 流中断重试次数的应用默认值（库面默认 `0` = 关闭，老调用方逐字节不变）；取 2 因单次重发仍可能撞上瞬时故障。
 pub const DEFAULT_STREAM_INTERRUPT_RETRIES: u32 = 2;
 
+/// 重复工具调用提醒阈值的应用默认值（回合内连续同形批数）；库面默认 `0`（关闭）⇒ 老调用方逐字节不变。
+pub const DEFAULT_REPEAT_NUDGE_AT: usize = 3;
+
 /// 一次 run 的执行限制
 #[non_exhaustive]
 #[derive(Debug, Clone)]
@@ -46,6 +49,8 @@ pub struct RunLimits {
     pub batch_nudge_at_tool_calls: usize,
     /// 回合内轮数软提醒阈值（A6）：到阈值各提醒一次、阈值 ×2；每回合重置，不产生事件、不落 session。默认 `0` = 关闭。
     pub soft_round_advice_at: usize,
+    /// 回合内**连续同形**工具调用批的阈值：达到后该批跳过不执行 + 下一轮补一条提醒；每回合重置、不落 session。默认 `0` = 关闭。
+    pub repeat_nudge_at: usize,
     /// **收卷轮提示词**：到点（轮数或墙钟）时用**同一条工具表**再跑一次模型；保留 `tools` 是为不掉主调用的前缀缓存（多一次模型往返，只给一次机会）。
     pub final_report_prompt: Option<String>,
     /// **墙钟预算**（收卷轮之前），从回合开始计；与 [`max_rounds`](Self::max_rounds) 是**或**关系，默认 `None` = 不约束。
@@ -87,6 +92,8 @@ impl Default for RunLimits {
             batch_nudge_at_tool_calls: 0,
             // 0 = 关闭（核心默认）⇒ 老调用方逐字节不变；app 侧显式设 60。
             soft_round_advice_at: 0,
+            // 0 = 关闭（核心默认）⇒ 老调用方逐字节不变；app 侧显式设 3。
+            repeat_nudge_at: 0,
             // None = 到点直接收场（既有行为逐字节不变）；app 侧给子 agent 设 Some。
             final_report_prompt: None,
             // None = 不约束墙钟；既有行为逐字节不变。
@@ -150,15 +157,18 @@ mod tests {
         assert!(!assigned.retry_empty_response);
     }
 
-    /// A4 / A6 的库面默认必须是 `0`（关闭）—— 这是「老调用方逐字节不变」的承重默认，app 侧才引用非零的应用默认常量。
+    /// A4 / A6 / 重复批的库面默认必须是 `0`（关闭）—— 这是「老调用方逐字节不变」的承重默认，app 侧才引用非零的应用默认常量。
     #[test]
     fn reminder_thresholds_default_to_zero() {
         assert_eq!(RunLimits::default().batch_nudge_at_tool_calls, 0);
         assert_eq!(RunLimits::default().soft_round_advice_at, 0);
+        assert_eq!(RunLimits::default().repeat_nudge_at, 0);
         assert_eq!(RunLimits::new(5).batch_nudge_at_tool_calls, 0);
         assert_eq!(RunLimits::new(5).soft_round_advice_at, 0);
+        assert_eq!(RunLimits::new(5).repeat_nudge_at, 0);
         // 应用默认常量供 app 侧引用，不得被核心默认吞掉。
         assert_eq!(DEFAULT_BATCH_NUDGE_AT_TOOL_CALLS, 12);
         assert_eq!(DEFAULT_SOFT_ROUND_ADVICE_AT, 60);
+        assert_eq!(DEFAULT_REPEAT_NUDGE_AT, 3);
     }
 }

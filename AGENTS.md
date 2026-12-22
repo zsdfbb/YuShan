@@ -100,6 +100,7 @@ YuShan/
   - **消费循环以终局事件（`RunFinished` / `RunFailed`）为终止条件**，不是等信道关闭 —— sender 在 agent 侧，等关闭必死锁
 - **事件只观察，Hook 才控制流程**：`AgentEvent` 不可用于改变执行路径
 - **`capabilities.rs` 绝不 print**：输出走 `Outbound::Output` → transcript（见 `docs/architecture.md` §13）
+- **测试例必须成功**：测试用例必须通过,不得用 `#[ignore]` 标记忽略或跳过失败用例
 
 ## 工作约定
 

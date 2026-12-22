@@ -41,7 +41,7 @@ TUI 运行期新增 **`/resume [id]`** —— 无参弹浮层列出现有会话�
 crates/ys-protocol/
   src/session.rs（新）       SessionSummary { id, path: PathBuf, mtime: SystemTime, title }（纯数据、零 tokio）
   src/request.rs（改）       Request::{ListSessions, ResumeSession { target: String }}
-                             Outbound::{SessionList(Vec<SessionSummary>), SessionResumed { summary, thinking_visible, history: Vec<Message> }}
+                             Outbound::{SessionList(Vec<SessionSummary>), SessionResumed { summary, thinking_visible, history: SharedHistory }}
                              （查询 / 变更分开；三样同一条消息，避免中间态）
   src/lib.rs（改）           mod session; pub use session::*
 
@@ -207,8 +207,10 @@ JSON stdout 也不会混入非 `Envelope` 行。
   实际可能不符，无校验。
 - **`pending_sessions` 生命周期**：与 `pending_prompt` 同 take 同清；连发两条 `ListSessions` 时**后到覆盖、
   只开一次浮层**。
-- **回放峰值内存约 3×**（`session.messages` + `history` clone + `TranscriptLine` 产物），带大工具结果的会话
-  可达数十 MB —— 设计未估，记此。
+- **回放峰值内存约 3×**（`session.messages` + `history` clone + `TranscriptLine` 产物）—— **`history` 那一份已消（ADR-0089）**：
+  `history` 改为 `SharedHistory(Arc<Vec<Message>>)`，与 `wiring.shared_messages()` 同一个 `Arc`（`Arc::ptr_eq` 用例钉住，两条路径：启动期 `resume_replay` 与运行期 `capabilities::resume_session`）。
+  手写 serde（照 `envelope.rs` 的 `Source(Arc<str>)` 先例）保持裸 JSON 数组形状、不翻 `Cargo.toml` 的 `rc` 特性。
+  剩余 2×（`session.messages` + `TranscriptLine` 产物）不变。
 - **`SessionCatalog` trait**：出现第二实现（远程后端、归档目录）时再按候选 B 的形态收窄引入；本轮不收。
 
 ## 全量回归现状

@@ -618,7 +618,11 @@ impl OpenAICompatibleModel {
 
         if !response.status().is_success() {
             return AttemptCall {
-                result: Err(classify_error_response(response).await),
+                result: Err(classify_error_response(
+                    response,
+                    Duration::from_secs(self.timeouts.idle_secs),
+                )
+                .await),
                 meta,
             };
         }
@@ -759,7 +763,8 @@ impl OpenAICompatibleModel {
             .and_then(|v| v.to_str().ok())
             .map(|v| v.trim().to_ascii_lowercase());
         let server_delay = parse_retry_after(response.headers());
-        let body = response.text().await.unwrap_or_default();
+        let idle = Duration::from_secs(self.timeouts.idle_secs);
+        let body = read_bounded_body(response, NON_SSE_BODY_LIMIT, idle).await;
         if is_stream_options_unsupported(&body) {
             meta.fallback_retry = true;
             self.log(&format!(
@@ -922,7 +927,7 @@ fn classify_stream_error(error: ModelError) -> AttemptError {
 }
 
 /// 非成功响应的可重试性判定，三级从左到右短路：`x-should-retry` 头定论（不看状态码）→ 额度名单否决 → 状态码。
-async fn classify_error_response(response: reqwest::Response) -> AttemptError {
+async fn classify_error_response(response: reqwest::Response, idle: Duration) -> AttemptError {
     let status = response.status();
     let should_retry = response
         .headers()
@@ -930,7 +935,7 @@ async fn classify_error_response(response: reqwest::Response) -> AttemptError {
         .and_then(|v| v.to_str().ok())
         .map(|v| v.trim().to_ascii_lowercase());
     let server_delay = parse_retry_after(response.headers());
-    let body = response.text().await.unwrap_or_default();
+    let body = read_bounded_body(response, NON_SSE_BODY_LIMIT, idle).await;
     classify_error_parts(status, should_retry, server_delay, body)
 }
 

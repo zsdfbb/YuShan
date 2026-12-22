@@ -893,11 +893,12 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 
 - `App.md_cache: RefCell<RenderCache>`；键 `(槽下标, src.len(), width)`；**只覆盖 `Assistant` 槽位**
   （其余变体每帧现算，O(1) 格式化、不解析）。
+- **槽位与 `EntryMemo` 共享同一块 `Arc<Vec<Line<'static>>>`**（ADR-0089）：`lines_for` 未命中时 `Arc::new(md::render(..))`（**不得用 `Arc::from(vec)`** —— 那要重新分配 + memcpy），两处持同一分配的句柄。`draw.rs` 的每帧 `extend(...cloned())` 已删。
 - `RENDER_THROTTLE = 100ms`；`now: Instant` **由调用方注入**（缓存内不调 `Instant::now()`，否则无法确定性单测）。
   正在增长的那条：距上次渲染 < 100ms 时沿用上次产物，到点或该条结束时重算。
 - 节流状态**存在 `RenderCache` 内** ⇒ 滚动数学（事件路径）与画面（帧路径）读到**同一份**上次产物；
   两路径一致性**不靠共用时钟**。
-- 单条 > 256 KiB（`MAX_CACHED_SRC`）：渲染进 `scratch` 暂存并返回，**不写 slot**（真的不入缓存，退化每帧现算）。
+- 单条 > 256 KiB（`MAX_CACHED_SRC`）：渲染进 `scratch`（也是 `Arc`）暂存并返回，**不写 slot**（真的不入缓存，退化每帧现算）。
 - `finish(idx)` 由 `App::finish_turn` 调用，而 `finish_turn` **只在 `RunFinished` / `RunFailed` 两个分支**被调
   —— **不是每帧**（每帧调会让每条消息每帧整条重解析，缓存完全失效）。
 - **借用纪律**：`lines_for` 返回切片绑在 `RefMut` 守卫上，须在守卫内 clone 进目标，不得带出、不得重入 `borrow_mut`。
@@ -1415,6 +1416,7 @@ debug JSONL**（按 `run_start.pid` 选中，避免模型自起子进程的文�
 ### 18.2 视窗化布局（`crates/ys-tui-coding/src/layout.rs`）
 
 - `TranscriptLayout` 逐条目记住折行结果：`EntryMemo { sig, render_sig, lines, row_starts }`。
+  - `lines` 是 `Arc<Vec<Line<'static>>>`，**与 `RenderCache` 槽位同一块分配**（ADR-0089，`Arc::ptr_eq` 用例钉住）。
   - `sig` = 条目内容签名（**廉价**：变体 + 各字符串长度）⇒ 变了才重渲染。
   - `render_sig` = 已渲染内容哈希 ⇒ 流式节流窗口内「源变、产物没变」时**连折行结果一起复用**。
   - `row_starts` = 该条目每个渲染行折成几个视觉行（ratatui `Paragraph::line_count` 逐行算，
@@ -1871,6 +1873,9 @@ beta
   `assemble(text, handle_label, output_path, pending_note)` 是**唯一真源** ——
   行的顺序是「头 → 省略标记 → 尾 → 未送达报出 → 待交付提示 → 完整输出路径」；
   `bg_tools` 只提供「待交付」提示的**措辞**（读域知识），**插入位置**由 `assemble` 决定。
+- **读文件不整份进内存（ADR-0089）**：`render_completion` 走 `ys_tool::read_head_tail(path, MAX_LINES, MAX_BYTES, HEAD_BYTES)`
+  （产出与「整份读 + `head_tail`」**逐字段相同**），拼装部分抽为 `assemble_from_head_tail(trimmed, …)`，
+  `assemble` 变成 `head_tail` + 它的一层薄包装 ⇒ 拼装仍然只有一处。
 
 ## 20. 后台命令完成通知（bg-notify）— as-built
 

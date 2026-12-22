@@ -2702,7 +2702,7 @@ fn resume_replay(wiring: &Wiring, resuming: bool) -> Option<Outbound<CodingView>
     Some(Outbound::SessionResumed {
         summary: capabilities::session_summary(path, meta),
         thinking_visible: meta.map(|m| m.thinking_visible).unwrap_or(false),
-        history: wiring.session_messages().to_vec(),
+        history: ys_protocol::SharedHistory::new(wiring.shared_messages()),
     })
 }
 
@@ -7379,10 +7379,10 @@ mod tests {
                 title: "标题".into(),
             },
             thinking_visible: true,
-            history: vec![Message {
+            history: ys_protocol::SharedHistory::new(Arc::new(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
-            }],
+            }])),
         };
 
         let seq = startup_outbound_sequence(Some(replay), Some("降级提示".into()));
@@ -7456,6 +7456,10 @@ mod tests {
                 assert_eq!(summary.title, "回放目标");
                 assert!(thinking_visible, "thinking 取自目标 meta");
                 assert_eq!(history.len(), 2, "history 应含会话全部消息：{history:?}");
+                assert!(
+                    Arc::ptr_eq(history.arc(), &wiring.shared_messages()),
+                    "M5：回放的 history 必须是会话的同一份 Arc（未复制历史）"
+                );
             }
             other => panic!("带 --resume 必须构造 SessionResumed：{other:?}"),
         }

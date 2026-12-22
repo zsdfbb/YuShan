@@ -1,5 +1,6 @@
 //! assistant 渲染产物的记忆 + 流式节流：键为 `(槽下标, src.len(), width)`，仅 Assistant 槽位被填充；回放与 `/clear` 替换 transcript 后**必须显式 [`RenderCache::reset`]** —— 等长替换会绕开 `sync_len` 的缩短分支而假命中。
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::text::Line;
@@ -20,27 +21,28 @@ struct Slot {
     len: usize,
     /// 渲染时使用的宽度（键的一部分）。
     width: usize,
-    /// 渲染产物。
-    lines: Vec<Line<'static>>,
+    /// 渲染产物（与 `EntryMemo` 共享同一块分配）。
+    lines: Arc<Vec<Line<'static>>>,
     /// 上次渲染时刻（节流用；由调用方注入）。
     rendered_at: Instant,
     /// 已标记「该条结束」：下次取用时忽略节流、必算（设计 §2.5 边界 ②）。
     forced: bool,
 }
 
-/// [`RenderCache::lines_for`] 的返回：行 + **这份行是否滞后于源**；`stale` 只出现在节流窗口内，调用方若把它当成「源已渲染完」记下，那一条会**永久**停在半句话上。
-pub(crate) struct Rendered<'a> {
-    /// 渲染产物（借用缓存槽位）。
-    pub lines: &'a [Line<'static>],
-    /// `true` = 源比这份产物长，下一帧（越过节流窗口后）会给出更长的产物。
+/// [`RenderCache::lines_for`] 的返回：行 + **这份行是否滞后于源**；`stale` 只出现在节流窗口内，若调用方把它当成「源已渲染完」记下，那一条会**永久**停在半句话上。
+pub(crate) struct Rendered {
+    /// 渲染产物（与缓存槽位共享同一块分配）。
+    pub lines: Arc<Vec<Line<'static>>>,
+    /// `true` = 源比这份产物长，下一帧（越过节流窗口后）会给出更长的产物；现有调用方只比较产物本身，故当前无读者。
+    #[allow(dead_code)]
     pub stale: bool,
 }
 
-/// 让只关心「拿到行」的调用方继续按切片用；**`stale` 必须显式读**，不存在隐式丢弃。
-impl<'a> std::ops::Deref for Rendered<'a> {
+/// 让只关心「拿到行」的调用方继续按切片用；`stale` 语义保留在字段上，不隐式丢弃。
+impl std::ops::Deref for Rendered {
     type Target = [Line<'static>];
     fn deref(&self) -> &Self::Target {
-        self.lines
+        &self.lines[..]
     }
 }
 
@@ -50,7 +52,7 @@ pub(crate) struct RenderCache {
     /// 最近一次被 `lines_for` 请求的槽位 —— `sync_len` 增长时据此把「上一条」标记为结束。
     streaming: Option<usize>,
     /// 超长单条（`> MAX_CACHED_SRC`）的**暂存产物**：只服务退化路径，**不写 slot**，每次退化渲染覆写它。
-    scratch: Vec<Line<'static>>,
+    scratch: Arc<Vec<Line<'static>>>,
     /// 当前色板。**只由 [`RenderCache::set_theme`] 改**，不参与命中判定（键仍是 `(len, width)`）；非测试构建下只被本模块用例读。
     #[allow(dead_code)]
     theme: Palette,
@@ -62,7 +64,7 @@ impl Default for RenderCache {
         Self {
             slots: Vec::new(),
             streaming: None,
-            scratch: Vec::new(),
+            scratch: Arc::new(Vec::new()),
             theme: ThemeKind::default().palette(),
         }
     }
@@ -126,7 +128,7 @@ impl RenderCache {
         width: usize,
         styles: AssistantStyles,
         now: Instant,
-    ) -> Rendered<'_> {
+    ) -> Rendered {
         if self.slots.len() <= idx {
             self.slots.resize_with(idx + 1, || None);
         }
@@ -143,10 +145,10 @@ impl RenderCache {
         });
         if oversized {
             // 超长单条**不入缓存**：渲染进 scratch 并返回，不写 slot ⇒ 每次取用都重算（非重入 `borrow_mut`）。
-            self.scratch = md::render(src, width, styles);
+            self.scratch = Arc::new(md::render(src, width, styles));
             self.streaming = Some(idx);
             return Rendered {
-                lines: &self.scratch,
+                lines: Arc::clone(&self.scratch),
                 stale: false,
             };
         }
@@ -160,7 +162,7 @@ impl RenderCache {
                     .is_none_or(|slot| slot.width != width || src.len() >= slot.len),
                 "assistant 源文本在尾部增长的前提下不应缩短（改历史须升级为内容哈希）",
             );
-            let lines = md::render(src, width, styles);
+            let lines = Arc::new(md::render(src, width, styles));
             self.slots[idx] = Some(Slot {
                 len: src.len(),
                 width,
@@ -170,12 +172,18 @@ impl RenderCache {
             });
         }
         self.streaming = Some(idx);
-        let lines = self.slots[idx]
-            .as_ref()
-            .expect("slot 已在上方填充")
-            .lines
-            .as_slice();
+        // 交回槽位那块分配 —— 与槽位之外唯一的 owner 共享，不做深拷。
+        let lines = Arc::clone(&self.slots[idx].as_ref().expect("slot 已在上方填充").lines);
         Rendered { lines, stale }
+    }
+
+    /// 该槽位当前持有的产物 `Arc`（供用例钉「与 `EntryMemo` 同一块分配」）；未缓存 ⇒ `None`。
+    #[cfg(test)]
+    pub(crate) fn slot_lines(&self, idx: usize) -> Option<Arc<Vec<Line<'static>>>> {
+        self.slots
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|slot| Arc::clone(&slot.lines))
     }
 
     /// 该槽位当前是否**空**（未缓存）—— 供用例钉住「超长单条没进缓存」。
@@ -525,6 +533,52 @@ mod tests {
             flat_len(&lines),
             1000,
             "结束时必须完整渲染到最后一段增量（否则尾部增量永久不显示）"
+        );
+    }
+
+    /// **M6 共享不拷贝**：`lines_for` 返回的 `Arc` 与槽位同一块分配，且渲染前后底层缓冲地址不变。
+    #[test]
+    fn m6_lines_for_shares_slot_allocation() {
+        let mut cache = RenderCache::default();
+        cache.sync_len(1);
+        let base = Instant::now();
+        let styles = AssistantStyles::new(ThemeKind::default().palette());
+        let first = cache.lines_for(0, "共享一份行", 60, styles, base);
+        // 类型钉：`Arc<[Line]>` 会让 `Arc::from(Vec)` 重新分配 + memcpy（实测 40 MB ≈ 2.1 ms）；`ptr_eq` 分辨不出，靠这一行钉。
+        let _: &std::sync::Arc<Vec<ratatui::text::Line<'static>>> = &first.lines;
+        let slot = cache.slot_lines(0).expect("命中路径必须写槽位");
+        assert!(
+            std::sync::Arc::ptr_eq(&first.lines, &slot),
+            "lines_for 必须交回槽位那块分配，不得是拷贝"
+        );
+        let before = first.lines.as_ptr();
+        let second = cache.lines_for(0, "共享一份行", 60, styles, base);
+        let after = second.lines.as_ptr();
+        assert_eq!(before, after, "同键命中必须复用同一块缓冲（不得重新分配）");
+        assert!(
+            std::sync::Arc::ptr_eq(&cache.slot_lines(0).expect("槽位仍在"), &second.lines),
+            "命中返回的 Arc 也必须与槽位同分配"
+        );
+    }
+
+    /// 超长条退化路径：`scratch` 也是 `Arc`，返回的那块与 `scratch` 同分配，槽位仍为空。
+    #[test]
+    fn oversized_src_returns_scratch_arc() {
+        let mut cache = RenderCache::default();
+        cache.sync_len(1);
+        let base = Instant::now();
+        let big = "a".repeat(MAX_CACHED_SRC + 1);
+        let out = cache.lines_for(
+            0,
+            &big,
+            60,
+            AssistantStyles::new(ThemeKind::default().palette()),
+            base,
+        );
+        assert!(cache.slot_is_none(0), "超长单条不得写入缓存槽");
+        assert!(
+            std::sync::Arc::ptr_eq(&out.lines, &cache.scratch),
+            "退化路径应共享 scratch 的 Arc"
         );
     }
 

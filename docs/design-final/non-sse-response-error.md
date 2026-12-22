@@ -27,8 +27,14 @@
 :793   read_bounded_body(response, limit, idle) —— 达上限即停 + 流空闲超时兜底
 :814   summary_for_error(body) -> String —— 空摘要时的 `(empty body)` 占位
 :824   body_summary(text, max_chars) -> String —— 去空白压一行 + 按字符截 200 + `…`
-:1485  mod tests（新增用例自 :2789 起）
 ```
+
+**后续收口（ADR-0089，2026-12-22）**：同文件另两条错误路径也曾用 `response.text()`（整份读）：
+`fallback_without_stream_options`（400 体判 `is_stream_options_unsupported`）与 `classify_error_response`
+（错误分类），现均改走 `read_bounded_body(response, NON_SSE_BODY_LIMIT, idle)`（后者多了一个 `idle: Duration` 参数）。
+口径与本节一致：只读 8 KiB 采样。
+
+```text
 
 ## 关键行为（实现期定死，勿凭直觉改）
 

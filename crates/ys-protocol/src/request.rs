@@ -1,9 +1,46 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use ys_core::{EffortLevel, Message};
 
 use crate::{Envelope, SessionSummary};
+
+/// 会话历史的共享句柄：`/resume` 跨信道送整份历史，`Arc` 让构造方零拷贝；线格式仍是裸 JSON 数组。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedHistory(Arc<Vec<Message>>);
+
+impl SharedHistory {
+    /// 包住一份共享快照（`Arc::clone` 即可，不复制消息）。
+    pub fn new(messages: Arc<Vec<Message>>) -> Self {
+        Self(messages)
+    }
+
+    /// 底层的共享句柄（断言零拷贝用）。
+    pub fn arc(&self) -> &Arc<Vec<Message>> {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for SharedHistory {
+    type Target = [Message];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for SharedHistory {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedHistory {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Vec::<Message>::deserialize(d).map(|v| Self(Arc::new(v)))
+    }
+}
 
 /// UI → app 的能力请求：在回合边界消费；漏实现是编译错误（`match` 必须穷尽）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -82,8 +119,8 @@ pub enum Outbound<V> {
         summary: SessionSummary,
         /// 目标会话 meta 的 thinking 开关（照启动期 `--resume` 的初值语义）。
         thinking_visible: bool,
-        /// 目标会话的完整历史 —— UI 侧负责转成 transcript 行。
-        history: Vec<Message>,
+        /// 目标会话的完整历史 —— UI 侧负责转成 transcript 行；共享句柄，构造方不得复制。
+        history: SharedHistory,
     },
     /// 上下文已清空（[`Request::ClearSession`] 的响应）：UI 见它即清屏，且**只在清空真的成功后发**。
     SessionCleared,
@@ -400,8 +437,23 @@ mod tests {
         assert_roundtrip(&Outbound::<TestView>::SessionResumed {
             summary: sample_summary(),
             thinking_visible: true,
-            history,
+            history: SharedHistory::new(Arc::new(history)),
         });
+    }
+
+    /// 线格式：`SharedHistory` 仍序列化为**裸 JSON 数组**（与 `Vec<Message>` 一字不差）。
+    #[test]
+    fn test_shared_history_wire_format_is_plain_array() {
+        let messages = vec![text_message(Role::User, "hi")];
+        let wrapped = SharedHistory::new(Arc::new(messages.clone()));
+        assert_eq!(
+            serde_json::to_value(&wrapped).unwrap(),
+            serde_json::to_value(&messages).unwrap(),
+            "SharedHistory 线格式必须与 Vec<Message> 相同"
+        );
+        let back: SharedHistory =
+            serde_json::from_str(&serde_json::to_string(&messages).unwrap()).unwrap();
+        assert_eq!(&*back, &messages[..], "旧形态 JSON 必须仍能反序列化");
     }
 
     /// **向后兼容**：新变体纯追加 —— 旧形态 JSON 必须仍能反序列化。
@@ -467,7 +519,7 @@ mod tests {
         let v = serde_json::to_value(Outbound::<TestView>::SessionResumed {
             summary: sample_summary(),
             thinking_visible: true,
-            history: vec![text_message(Role::User, "hi")],
+            history: SharedHistory::new(Arc::new(vec![text_message(Role::User, "hi")])),
         })
         .unwrap();
         let outer = v.as_object().unwrap();

@@ -1031,7 +1031,8 @@ fn build_text_with(app: &App, width: usize, thinking_visible: bool, now: Instant
         let gap = gap_rows(item, prev_class, has_visible, thinking_visible);
         // 先算再借：`gap_rows` 要读 `lines` 的当前长度，而紧接着要可变借它。
         lines.extend((0..gap).map(|_| Line::from("")));
-        push_transcript_line(
+        // 对照路径把 assistant 的共享 `Arc` 拷进整段 `Vec`（只此一处保留拷，布局路径已零拷贝）。
+        let shared = push_transcript_line(
             &mut lines,
             item,
             width,
@@ -1041,6 +1042,9 @@ fn build_text_with(app: &App, width: usize, thinking_visible: bool, now: Instant
             idx,
             now,
         );
+        if let Some(shared) = shared {
+            lines.extend(shared.iter().cloned());
+        }
         // 不可见的条目（隐藏的思考、空 assistant）不推进状态 —— 它们在屏上不存在，不该切块边界。
         if is_visible(item, thinking_visible) {
             has_visible = true;
@@ -1131,7 +1135,7 @@ fn block_gap_rows(
     }
 }
 
-/// 一个 transcript 条目 → 它的渲染行（**不含**前置留白）；`palette` 按值传入（颜色已烘进 `Line`，不得在此重取默认色板）。
+/// 一个 transcript 条目 → 渲染行（不含前置留白）；`palette` 按值传入（颜色已烘进 `Line`，不得在此重取默认色板）；`Some` = assistant 走缓存路径，行在那块 `Arc` 里（与槽位同分配、`out` 未被写），`None` = 行已推进 `out`。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_transcript_line(
     out: &mut Vec<Line<'static>>,
@@ -1142,20 +1146,18 @@ pub(crate) fn push_transcript_line(
     cache: &mut crate::cache::RenderCache,
     idx: usize,
     now: Instant,
-) -> bool {
+) -> Option<std::sync::Arc<Vec<Line<'static>>>> {
     if let TranscriptLine::Assistant(s) = item {
         // 样式表从**入参色板**构造（换成默认主题会让「切了主题 markdown 还是旧配色」）。
         let styles = crate::styles::AssistantStyles::new(palette);
-        let rendered = cache.lines_for(idx, s, width, styles, now);
-        out.extend(rendered.lines.iter().cloned());
-        return rendered.stale;
+        // 不写 `out`：调用方拿 `Arc` 自己去用，写进 `out` 就多一份全量拷贝。
+        return Some(cache.lines_for(idx, s, width, styles, now).lines);
     }
     let from = out.len();
     push_non_assistant(out, item, width, thinking_visible, palette);
     // CJK 断点**只在这一条出口**加：`push_non_assistant` 同时被对照路径复用（那里再 `wrap_plain` 硬折，不该看到零宽字符），集中在出口则新增变体自动被覆盖。
     add_cjk_breakpoints(&mut out[from..]);
-    // 非 assistant 条目每帧现算，不存在「滞后于源」这回事。
-    false
+    None
 }
 
 /// 给行的每个 span 加 CJK 断点（原地改写）；只接**本条目刚产出的行**（避免重复复制早先条目）。

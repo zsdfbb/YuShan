@@ -2095,7 +2095,7 @@ mod tests {
         a.apply_outbound(Outbound::SessionResumed {
             summary: summary("target", "目标会话"),
             thinking_visible: true,
-            history: history.clone(),
+            history: ys_protocol::SharedHistory::new(std::sync::Arc::new(history.clone())),
         });
 
         assert_eq!(
@@ -2454,7 +2454,9 @@ mod tests {
         a.apply_outbound(Outbound::SessionResumed {
             summary: summary("target", "目标会话"),
             thinking_visible: false,
-            history: vec![user_message("旧的 Q")],
+            history: ys_protocol::SharedHistory::new(std::sync::Arc::new(vec![user_message(
+                "旧的 Q",
+            )])),
         });
         assert_eq!(
             a.theme,

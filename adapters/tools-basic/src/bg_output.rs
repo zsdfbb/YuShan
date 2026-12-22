@@ -1,9 +1,9 @@
-//! 后台命令输出的组装口径（唯一真源）：截断交给 [`ys_tool::head_tail`]，本处只组装并显式报出跳过量与完整输出文件路径。
+//! 后台命令输出的组装口径（唯一真源）：截断交给 [`ys_tool::read_head_tail`]，本处只组装并显式报出跳过量与完整输出文件路径。
 
 use std::path::{Path, PathBuf};
 
 use ys_core::{ContentBlock, Message, Role};
-use ys_tool::{MAX_BYTES, MAX_LINES, head_tail};
+use ys_tool::{HeadTail, MAX_BYTES, MAX_LINES, head_tail, read_head_tail};
 
 use crate::background::{BgCompletion, BgState};
 
@@ -44,8 +44,21 @@ pub fn assemble(
     output_path: &Path,
     pending_note: Option<&str>,
 ) -> BgOutput {
-    let trimmed = head_tail(text, MAX_LINES, MAX_BYTES, HEAD_BYTES);
+    assemble_from_head_tail(
+        head_tail(text, MAX_LINES, MAX_BYTES, HEAD_BYTES),
+        handle_label,
+        output_path,
+        pending_note,
+    )
+}
 
+/// 已截断结果的组装：整份文本与文件有界读两条路径共用这一段拼装代码。
+pub fn assemble_from_head_tail(
+    trimmed: HeadTail,
+    handle_label: &str,
+    output_path: &Path,
+    pending_note: Option<&str>,
+) -> BgOutput {
     let mut lines: Vec<String> = Vec::new();
     if !trimmed.head.is_empty() {
         lines.push(trimmed.head.clone());
@@ -126,13 +139,20 @@ pub fn render_completion(c: &BgCompletion) -> Message {
     };
     lines.push(format!("[{handle}] {command} — {verdict}"));
 
-    // 正文：输出读不出来时给明确的「不可读」形态。
-    match std::fs::read_to_string(&c.output_path) {
-        Ok(text) if !text.trim().is_empty() => {
-            let assembled = assemble(&text, &handle, &c.output_path, None);
+    // 正文：输出读不出来时给明确的「不可读」形态；有界读不把整份输出读进内存。
+    match read_head_tail(&c.output_path, MAX_LINES, MAX_BYTES, HEAD_BYTES) {
+        // 全放得下 ⇒ `head` 即全文，「全空」判定与整份读等价。
+        Ok(ht)
+            if ht.shown_lines == ht.total_lines
+                && ht.omitted_bytes == 0
+                && ht.head.trim().is_empty() =>
+        {
+            lines.push(format!("[{handle}] (no output)"));
+        }
+        Ok(ht) => {
+            let assembled = assemble_from_head_tail(ht, &handle, &c.output_path, None);
             lines.push(assembled.content);
         }
-        Ok(_) => lines.push(format!("[{handle}] (no output)")),
         Err(_) => lines.push(format!(
             "[{handle}] output no longer readable (removed by /new or eviction) — \
              the command did run; only its captured output is gone"
@@ -498,5 +518,52 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// N6：文件有界读（`read_head_tail`）与整份读（`assemble`）的拼装结果必须逐字节相同。
+    #[test]
+    fn bounded_file_read_matches_whole_file_assembly_byte_for_byte() {
+        // 2 MiB 级输出（远超 [`MAX_BYTES`]）—— 主线是裁剪路径。
+        let big = lines_of(20_000, 100).join("\n");
+        assert!(big.len() > MAX_BYTES, "夹具必须超过字节预算");
+        let (completion, path) =
+            completion_with_output(BgState::Exited(Some(0)), Some(big.as_bytes()));
+
+        let whole = assemble(&big, "bg7", &path, None);
+        let bounded = assemble_from_head_tail(
+            read_head_tail(&path, MAX_LINES, MAX_BYTES, HEAD_BYTES).expect("输出文件必须可读"),
+            "bg7",
+            &path,
+            None,
+        );
+        assert_eq!(bounded, whole, "有界读与整份读的拼装结果必须逐字段相同");
+
+        // `render_completion` 走的就是有界读：正文必须含与整份读完全相同的那段拼装。
+        let body = body_of(&render_completion(&completion));
+        assert!(
+            body.contains(&whole.content),
+            "完成正文必须含逐字节相同的拼装内容"
+        );
+
+        // 未裁剪的小文件同样等价。
+        let small = lines_of(10, 8).join("\n");
+        let (completion, path_small) =
+            completion_with_output(BgState::Exited(Some(0)), Some(small.as_bytes()));
+        assert_eq!(
+            assemble_from_head_tail(
+                read_head_tail(&path_small, MAX_LINES, MAX_BYTES, HEAD_BYTES).unwrap(),
+                "bg7",
+                &path_small,
+                None,
+            ),
+            assemble(&small, "bg7", &path_small, None),
+            "未裁剪时的有界读路径也必须与整份读逐字节相同"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path_small);
+        let _ = completion;
+
+        // 变异：把 `read_head_tail` 的任一预算换掉（如 `MAX_BYTES * 2`）⇒ 第一条断言变红。
     }
 }

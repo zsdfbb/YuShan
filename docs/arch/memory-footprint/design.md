@@ -191,7 +191,7 @@ stat 文件大小 len
 - **M1 · 产物只有一份**：`layout` 里每条 assistant 的行与 `RenderCache` 对应槽位是**同一块内存**（`Arc::ptr_eq`）。变异靶：把 `EntryMemo` 换回独立 `Vec`（即 `cloned()`）⇒ 指针相等用例红。
 - **M2 · 清缓存不留孤儿**：`RenderCache::reset()` 后 `layout` 的 `EntryMemo` 同时为空 ⇒ 不会持有已脱离的 `Arc`。变异靶：`reset` 只清 slots 不清 `entries` ⇒ 用例红。
 - **M3 · 有界读等价**：对任意文件，`read_head_tail(path, …)` 的 `HeadTail` 与 `head_tail(&read_to_string(path)?, …)` **逐字段相同**（`head` / `tail` / `omitted_lines` / `omitted_bytes` / `total_lines` / `shown_lines`）。变异靶：尾读少一个字节 / 行界切错 ⇒ 用例红。
-- **M4 · 预算计划不复制历史**：`plan_elisions` 返回的下标集与今天实现**相同**（同一输入同一输出），且调用前后 `Arc::strong_count` 不增。变异靶：把下标算错一条（多降级/少降级）⇒ 用例红。
+- **M4 · 预算计划不复制历史**：`plan_elisions` 返回的下标集与今天实现**相同**（同一输入同一输出）；**且不构造 `Vec<Message>` 副本** —— 用可观测的分配量上限钉（`#[global_allocator]` 计数 或 `Message` 的 `String` 堆缓冲位址不变），**不许写成 `Arc::strong_count`**（`plan_elisions` 入参是 `&[Message]`，拿不到 `Arc`，该断言观测不了）。变异靶：① 下标算错一条 ⇒ 等价用例红；② 整段换回 `messages.to_vec()` 版 ⇒ 分配量用例红。
 - **M5 · resume 零拷贝**：`SessionResumed.history` 与 `wiring.shared_messages()` 同一 `Arc`（`Arc::ptr_eq(&sr.history.0, &wiring.shared_messages())`）。变异靶：改回 `to_vec()` ⇒ 指针相等用例红。
 - **M6 · 共享不拷贝**：`lines_for` 未命中之后槽位与返回值是同一个 `Arc` 分配（`Arc::ptr_eq`），且**没有**因转换而重新分配。变异靶：改成 `Arc::from(vec)`（`Arc<[Line]>`）⇒ 缓冲位址变化 ⇒ 用例红。
 
@@ -228,6 +228,7 @@ stat 文件大小 len
 | 误用 `Arc<[Line]>` ⇒ 每帧多一次全量 memcpy | 帧率 | 把 `Arc::new(v)` 写成 `Arc::from(v)` | M6（缓冲位址变化）钉住；实测 40 MB ≈ 2.1 ms |
 | `read_head_tail` 与 `head_tail` 有细微差异 | 模型看到的后台输出变了 | 行界切点、`\r\n`、无尾换行 | M3 用例对多组夹具做逐字段比对（含无尾换行、超长单行、CJK） |
 | 文件在两次读之间被改写 | `omitted_bytes` 偏大或偏小 | 用户在外部编辑后台输出文件 | 接受：仅影响超长文件，真值在磁盘上（§1.5 第 6 条） |
+| 纯空白大文件不再报 `(no output)`（U4 review P2-1） | 模型看到一份空白正文而不是 `(no output)` | 后台输出**全是空白字符**且超过 50 KiB / 2000 行（正常命令不会这么干） | 接受：旧行为本身也是退化输出；已实测分歧并记此 |
 | `Outbound` 的 serde 往返形状变了 | 测试或 `--json` 输出变 | `SessionResumed` 的 `history` 换新类型 | 已核实：`request.rs:400` 有 roundtrip 用例、`request.rs:467` 直接比 JSON 值 ⇒ 手写 serde 保持数组形状（照 `envelope.rs:8` 的 `Source`） |
 
 ## 7. 测试矩阵

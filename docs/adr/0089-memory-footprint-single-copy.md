@@ -2,10 +2,11 @@
 
 ## 状态
 
-提议（2026-12-22）→ **v2 修订（同日，审核后）** → 待实现
+提议（2026-12-22）→ **v2 修订（同日，审核后）** → **已实现（2026-12-22）**
 
 > 修订内容：撤销初版决策 2（`MAX_CACHED_BYTES` 总量上限 + 逐出）；`Arc<[Line]>` 改 `Arc<Vec<Line>>`。
 > 依据：`docs/arch/memory-footprint/review.md` 的发现 1（逐出与共享 `Arc` 互相拆台）与发现 2（`Arc::from(Vec)` 多一次全量拷贝，实测 40 MB ≈ 2.1 ms）。
+> 实现报告：`docs/reports/2026-12-22-memory-footprint-report.md`。
 
 ## 上下文
 

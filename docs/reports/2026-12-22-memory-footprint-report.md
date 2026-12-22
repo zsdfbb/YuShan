@@ -12,6 +12,9 @@
 `plan_elisions` 不再整表深拷，`/resume` 的历史跨信道零拷贝，后台输出与错误响应体改有界读。
 界面一个字不变，变的是 `ps` 里的数字与每帧的分配次数。
 
+**静态启动内存不变**（这五项治的是「随会话长度增长」的那部分）：`--help` −96 KiB、空会话 TUI −64 KiB（噪声内）、
+**`--resume` 1.4 MB 会话 −2.73 MiB（−14.3%）**。实测见下。
+
 ## 五个单元
 
 | 单元 | 不变量 / 契约 | 改动 | review |
@@ -21,6 +24,42 @@
 | **U3** | `read_head_tail` 与 `head_tail(整份读)` 逐字段相同，内存 O(1) | `crates/ys-tool/src/truncate.rs` | 首轮 **FAIL**（P0）→ 修后 **PASS** |
 | **U4** | 后台输出与错误响应体改有界读，可见文案逐字不变 | `adapters/tools-basic/src/bg_output.rs`、`adapters/model-openai-compatible/src/lib.rs` | deep **PASS**（2 条 P2 已记） |
 | **U5** | `/resume` 的历史是同一 `Arc`（`SharedHistory`），wire 形状不变 | `crates/ys-protocol/src/request.rs`、`crates/ys-wiring/src/wiring.rs`、`apps/ys-agent/src/{capabilities,main}.rs`、`crates/ys-tui-coding/src/app.rs` | deep **PASS**（P1 断言缺口已补） |
+
+## 实测（release，同一台机器同一时刻 A/B）
+
+方法：`/usr/bin/time -l` 取 `maximum resident set size`，每场景跑 3 次取中位。
+基线是在 `e3d1fd0` 的 git worktree 里重新 `cargo build --release` 出来的二进制。
+TUI 场景用 `(sleep 3; printf '\003') | <bin> [--resume <id>]` 起会话后 Ctrl-C。
+
+| 场景 | 改前 | 改后 | 差异 |
+|---|---|---|---|
+| `--help`（不建运行时） | 7 077 888 B（6.75 MiB） | 6 979 584 B（6.66 MiB） | −96 KiB（≈ −1.4%） |
+| TUI 空会话启动 | 14 336 000 B（13.7 MiB） | 14 270 464 B（13.6 MiB） | −64 KiB（≈ −0.5%，噪声内） |
+| `--resume` 1.4 MB 会话启动 | 20 054 016 B（19.1 MiB） | 17 186 816 B（16.4 MiB） | **−2 867 200 B（−2.73 MiB，−14.3%）** |
+
+样本会话：`1793181762_239659000.jsonl`，1471 KiB —— assistant 正文 61 KiB（393 条）/ tool 结果 603 KiB（626 条，
+其中 >8 KiB 的只有 8 条）/ user + tooluse 604 KiB。
+
+**为何静态启动不变**：`--help` 的 6.7 MiB 是二进制映像 + 动态库 + Rust 运行时，不在这五项改动的作用面上；
+TUI 空会话多出的 ≈ 7 MiB 是运行时 + ratatui 初始化 + 空的 `RenderCache` / `TranscriptLayout`（都是空 `Vec`）。
+改动只在**有内容时**才省。`--resume` 那 −2.73 MiB 主要来自 U5（`SessionResumed.history` 不再深拷一份 `Vec<Message>`，
+回放瞬间即可见）+ U1（该会话 assistant 正文只有 61 KiB，贡献小）。
+
+### 单项量级
+
+- **U1 渲染产物的真实尺寸**（`#[global_allocator]` 计数实测）：裸 `Line` = src 的 **4.22×**
+  （`size_of::<Line>() = 48`、`size_of::<Span>() = 40`；5056 B 正文 → 21312 B）。
+  ⇒ 上面那个会话省 61 KiB × 4.22 ≈ **0.25 MiB**；assistant 正文累计到 1 MB 时省 **≈ 4.2 MB**。
+  （`design.md` §1.1 的「1 MB 正文 ≈ 5 MB → 3 MB」估算偏低，实测应是 *1 + 4.2 = 5.2 倍 → 4.2 倍*。）
+- **U2** 16 条 × 4 KiB 夹具：`to_vec()` 版一次空计划分配 **65 302 B**，改后 < 16 KiB（增量残量）。
+- **U3** 后台输出（上限 2 MiB）从整份 2 MiB 常驻降到 **≈ 50 KiB**（头 12.5 + 尾 37.5）；
+  IO 仍是 O(文件大小)（要数总行数），省的是内存不是 IO。
+- **U4** 错误响应体从整份降到 **8 KiB** 采样（网关大 HTML 页时可省 MB 级）。
+- **U5** 1.4 MB 会话省整份 `Vec<Message>` 深拷（该会话估算 ≈ 0.6–1.4 MiB）。
+
+**这是防长会话爆内存，不是「立刻能感觉到快」**。按真实会话（1.5 MB 上限）总量级是 1–2 MiB；
+真正的收益在长会话（渲染产物不再翻倍）与后台输出 / 错误体的峰值。
+每帧成本未变：`layout.sync` 的逐条遍历 + 逐字节 `lines_hash` 是更大的开销，本次明确不做（§9 / §10）。
 
 ## 两次 review FAIL 的教训（值得记）
 
@@ -76,6 +115,8 @@
 
 渲染产物总量上限（逐出在共享 `Arc` 下不放内存）、`channel.rs` 的 overflow 上限、`transcript` 水位折叠、
 `read.rs` 整文件读、`layout.sync` 的每帧全量遍历 / `lines_hash`、新分配器、`config.toml` 新键、启动期优化。
+
+**静态（空会话）启动内存本次不变** —— 要动它得看线程栈 / ratatui 初始化 / `debug_log` 常驻，是另一个题目。
 
 ## 若将来要动
 

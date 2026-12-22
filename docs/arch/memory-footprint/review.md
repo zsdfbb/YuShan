@@ -1,5 +1,19 @@
 # memory-footprint — 架构质量分析报告
 
+> **状态（2026-12-22，v2 修订后）**：本报告针对 **design v1**。四个非绿项已全部在
+> `design.md` v2 + ADR-0089 v2 处理完毕：
+>
+> | 本报告项 | 处置 | 位置 |
+> |---|---|------|
+> | 2.5 资源管理 🔴（D1/D2 互相拆台） | **撤销 D2** | `design.md` §1.2 / §8 D2、ADR 决策 2 |
+> | 5.1 性能模型 🔴（漏算每帧成本） | 补「每帧仍有、本次不动」表 + 每帧 memcpy 风险行 | `design.md` §5 末表 / §6 |
+> | 2.2 接口稳定性 🟡 | 保留（已在测试合同第 6 条杆住） | `design.md` §6 末行 |
+> | 5.3 可观测性 🟡（`render_calls` 生产读不到） | 撤回该承诺 | `design.md` §6、ADR 后果 |
+> | 4. 简洁性 🟡 | 删除 `MAX_CACHED_BYTES`、删「预算配 0」承诺 | `design.md` §9 |
+>
+> 仍未纳入（已写进 `design.md` §9 明确不做）：`sync` 的早期短路、transcript 水位折叠。
+> **本报告正文保留为 v1 取证记录，不再修改。**
+
 ## 分析范围
 
 - 对象：`docs/arch/memory-footprint/design.md`（D1–D6）+ `docs/adr/0089-memory-footprint-single-copy.md`

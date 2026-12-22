@@ -890,11 +890,13 @@ mod tests {
             let _ = std::fs::remove_dir_all(&ws);
             return;
         }
-        let (base_tools, _hint, _exec2) = crate::toolset::build_tools_filtered_with_exec(
+        let (base_tools, _hint, _exec2) = crate::toolset::build_tools_with(
             &ws,
             WebConfig::offline(FetchedDir::Temp(base.join("fetched"))),
-            None,
-            Some("rw"),
+            crate::toolset::ToolOpts {
+                sandbox: Some("rw"),
+                ..crate::toolset::ToolOpts::default()
+            },
         );
         let f = factory(&base);
         let mut tools = f.append_parent_tools(&ws, base_tools, &exec, false, None);

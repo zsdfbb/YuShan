@@ -16,7 +16,7 @@
 ```text
 apps/ys-agent/src/roles.rs           RoleDef / scan / find / available（新建）
 apps/ys-agent/src/skills.rs          frontmatter 加 tools/model/effort；解析助手 pub(crate)
-apps/ys-agent/src/toolset.rs         APPENDED_TOOL_NAMES、build_tools_filtered、builtin_tool_names
+apps/ys-agent/src/toolset.rs         APPENDED_TOOL_NAMES、build_tools_with、builtin_tool_names
 apps/ys-agent/src/prompt.rs          RoleTail、build_system_prompt_with_tail
 apps/ys-agent/src/config.rs          user_model / role_model / role_effort / current_agent / meta_agent、
                                          effective_model()、default_agent_roots()

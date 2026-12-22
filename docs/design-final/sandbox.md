@@ -32,8 +32,8 @@ adapters/tools-basic/src/background.rs start(:462) · start_with_exec(:473) · s
 adapters/tools-basic/src/bg_tools.rs   with_exec(:44) · start_with_exec(:93)
 adapters/tools-basic/src/ocr/mod.rs    run_bounded(:167)（第四调用点；固定 &Exec::unsandboxed()，:175）
 crates/ys-seabox/src/lib.rs            pub fn classify_output(&self, exit_code, blocked, stderr)（:848）
-apps/ys-agent/src/toolset.rs           build_tools_filtered_with_exec(:131) · build_tools_with_exec(:157)
-                                              assemble_tools(:169) · merge_hints(:209)
+apps/ys-agent/src/toolset.rs           build_tools_with(:177) · build_tools_using_exec(:218)
+                                              build_tools_filtered(:146) · flatten_tools(:231) · merge_hints(:270)
 apps/ys-agent/src/assembly.rs          BuiltAgent.exec(:62) · build_role(:146) · append_parent_tools(:275)
 apps/ys-agent/src/app_loop.rs          run(…, mut exec: Exec)（:254）· run_shell_tool(:1386)
 apps/ys-agent/src/subagent.rs          SubagentSetup::with_exec(:974) · ChildTask.exec(:1339) · child_tools(:1343)
@@ -62,7 +62,7 @@ scripts/par-test.sh                    --no-default-features(:47) + --exclude ys
 空串视为未设；非法值 ⇒ `Err(消息)`，`detect` 把 `[yushan] <消息>` 记入 hint 并按 `WorkspaceRw` 继续。
 
 **CLI 覆盖**：`ys-agent --no-sandbox`（启动期 flag，首/模式/worktree 三处 flag 区都认）传
-`over = Some("off")`（`Exec::detect_with_override` / `build_tools_filtered_with_exec_override` /
+`over = Some("off")`（`Exec::detect_with_override` / `ToolOpts::sandbox_override` /
 `AgentFactory::with_sandbox_override`）；优先级最高，压过 `config.toml` 的 `sandbox`。
 
 **平台配置翻译唯一处**（`build_config`）：
@@ -78,8 +78,8 @@ macOS 靠 `Sandbox::from_config` 构造期 `require_sandbox_exec`，并在缺失
 给出 `/usr/bin/sandbox-exec missing`。失败 ⇒ `Exec.sandbox = None` + 一条 hint
 （`unavailable_hint`，`:525`），不硬失败。`detect` 返回 `(Exec, Option<String>)` —— hint **不进** `Exec` 字段。
 
-**启动期提示**：`toolset.rs:144-154` 把三条彼此独立的降级提示（搜索后端 / web / 沙箱）经 `merge_hints`
-（`:209`）拼成一条；沙箱陷阱 `Some(_)` 时只在表里还留着 `bash`/`bash_bg`/`grep`/`find` 之一才出。
+**启动期提示**：`toolset.rs:177-215` 把三条彼此独立的降级提示（搜索后端 / web / 沙箱）经 `merge_hints`
+（`:270`）拼成一条；沙箱陷阱 `Some(_)` 时只在表里还留着 `bash`/`bash_bg`/`grep`/`find` 之一才出。
 
 **三条 spawn 路线**：
 - `Exec::spawn`（`launch.rs:345`）：async；沙箱臂走 `spawn_blocking`（吸收 `Sandbox::spawn` ≤2 s 阻塞）。
@@ -108,7 +108,7 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 （`:1386`）用 `BashTool::new(cwd).with_exec(exec.clone())`；`/resume` 换工作区时 `apply_resumed_workspace`
 （`:1521`）与 `apply_agent_switch`（`:1584`）把 `*exec = built.exec`（沙箱写根绑 workspace）。
 子 agent 侧 `SubagentSetup.exec`（`subagent.rs:900`）经 `with_exec` 注入，`child_tools`（`:1343`）改为
-收 `exec: &Exec` 并调 `toolset::build_tools_with_exec`（`toolset.rs:157`，不重新 `Exec::detect`）。
+收 `exec: &Exec` 并调 `toolset::build_tools_using_exec`（`toolset.rs:218`，不重新 `Exec::detect`）。
 
 ## 环境变量
 
@@ -118,15 +118,15 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 | `~/.yushan/config.toml` 的 `sandbox_credential_paths` 键 | 字符串数组 | 沙箱凭据拒绝清单（macOS 生效）；逐项 trim 后非空才收；非数组 / 含非法项 ⇒ 整键丢弃并记日志、回落默认清单（非空集，安全侧）；未给 ⇒ 默认清单（不含 `~/.ssh`） |
 | CLI `--no-sandbox` | ⇒ `over = Some("off")` | 优先级最高（压过 `config.toml` 的 `sandbox`），但**只读内置角色 `plan` 除外** —— 它恒 `ro`；不进 `--help` 之外任何输出 |
 
-`off` 是用户显式要求 ⇒ 直通且**不出**任何提示（`launch.rs:286`、`toolset.rs:888` 的用例夹住）。
+`off` 是用户显式要求 ⇒ 直通且**不出**任何提示（`launch.rs:286`、`toolset.rs:1028` 的用例夹住）。
 
 ## 不变量
 
 - **关闭态逐字节不变**：`--no-default-features` 下 `ys-seabox` 不在依赖图；工具表、系统提示、
-  `fp_tools = 0xf017256b30c9d6f7`（`toolset.rs:777`）与 `fp_parent = 0x7699afda29b6db80`（`:782`）两锚不动。
+  `fp_tools = 0xf017256b30c9d6f7`（`toolset.rs:812`）与 `fp_parent = 0x7699afda29b6db80`（`:853`）两锚不动。
 - **默认档位 = workspace 读写 + 网络放通**（两平台一致）：Linux 不 `unshare-net`、`seccomp_deny_nrs` 空；macOS 在 `build_config` 显式 `with_mac_net(NetAccess::All)`。
 - **凭据拒绝清单默认放行 `~/.ssh`**（其余 7 项仍拒）：`ys_tools_basic::default_credential_paths` 去掉它，否则 git 的 SSH 握手读 `known_hosts` / 私钥被拒（`hostkeys_foreach failed … Operation not permitted`）。清单可经 `config.toml` 的 `sandbox_credential_paths` 整份替换。
-- **每 workspace 只构造一次沙箱**（M8）：`Exec::detect` 在装配期一次（`toolset.rs:139`），
+- **每 workspace 只构造一次沙箱**（M8）：`Exec::detect_with_credentials` 在装配期一次（`toolset.rs:187`），
   `Exec` 是参数（`with_exec`），不是 `OnceLock` 全局；`app_loop` 与子表都复用那一份。
 - **`StdioTarget::Piped` 必先 `drop(take_stdin())`**：`spawn_sandbox`（`launch.rs:499`）与
   `spawn_sandbox_sync`（`:398`）都在 spawn 后立刻关掉 stdin 写端，否则子进程读 stdin 挂起
@@ -155,8 +155,8 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 3. **`P1-2` / `P1-3` 的修法已落盘**：`app_loop::run_shell_tool`（`app_loop.rs:1386`）与 `subagent::child_tools`
    （`subagent.rs:1343`）都改成**复用装配期那份 `Exec`**（而非各自 `Exec::detect`）——
    `app_loop::run` 收 `mut exec: Exec`（`:254`），`/resume` / 切角色时 `*exec = built.exec`（`:1521`/`:1584`）；
-   `SubagentSetup.exec` / `ChildTask.exec` 经 `with_exec` 注入，`child_tools` 改调 `toolset::build_tools_with_exec`
-   （`toolset.rs:157`）。两条回归用例：`run_shell_tool_runs_under_sandbox`（`app_loop.rs:8324`）、
+   `SubagentSetup.exec` / `ChildTask.exec` 经 `with_exec` 注入，`child_tools` 改调 `toolset::build_tools_using_exec`
+   （`toolset.rs:218`）。两条回归用例：`run_shell_tool_runs_under_sandbox`（`app_loop.rs:8324`）、
    `parent_bash_runs_under_sandbox`（`assembly.rs:625`）。
 4. **`sandbox_stdio` 的 `/dev/null` fd 生命周期**：`sandbox_stdio` 返回 `(StdioConfig, Option<File>)`，
    `_devnull` 在 `spawn_sandbox`（`launch.rs:491`）与 `spawn_sandbox_sync`（`:393`）里必须活到 `spawn` 返回。

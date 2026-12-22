@@ -1366,27 +1366,22 @@ fn child_tools(
 ) -> Vec<Box<dyn Tool>> {
     match mode {
         SubagentMode::Explore => {
-            let tools = crate::toolset::build_tools_with_exec_budget(
-                workspace,
-                web,
-                None,
-                exec,
-                result_budget,
-            );
+            let tools =
+                crate::toolset::build_tools_using_exec(workspace, web, exec, None, result_budget);
             tools
                 .into_iter()
                 .filter(|tool| !matches!(tool.spec().name.as_str(), "write" | "edit"))
                 .collect()
         }
-        SubagentMode::Custom(_) => crate::toolset::build_tools_with_exec_budget(
+        SubagentMode::Custom(_) => crate::toolset::build_tools_using_exec(
             workspace,
             web,
-            def.and_then(|d| d.tools.as_deref()),
             exec,
+            def.and_then(|d| d.tools.as_deref()),
             result_budget,
         ),
         SubagentMode::General => {
-            crate::toolset::build_tools_with_exec_budget(workspace, web, None, exec, result_budget)
+            crate::toolset::build_tools_using_exec(workspace, web, exec, None, result_budget)
         }
     }
 }
@@ -2669,6 +2664,8 @@ mod tests {
         use ys_tools_web::FetchedDir;
 
         let prepared = {
+            // `HOME` 是目标落点而 `ro` 恒放通 `/tmp:rw`：不持锁时并发用例把 `HOME` 改到 `/tmp` 下就会假绿。
+            let _guard = crate::test_env::env_lock();
             let base = unique_subagent_test_dir("child_exec_sandbox");
             let ws = base.join("ws");
             std::fs::create_dir_all(&ws).unwrap();

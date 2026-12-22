@@ -47,6 +47,7 @@ GROUPS = (
     "wheel",
     "plugin",
     "cross-provider",
+    "plan",
 )
 
 # 测试命令模板：`{pkg}` 由 `Mutant.package` 填，其余原样。
@@ -1747,6 +1748,63 @@ PLUGIN: list[Mutant] = [
 ]
 
 
+# ─────────────────────── plan：`/plan [<任务>]` 一族 ───────────────────────
+PLAN_GROUP: list[Mutant] = [
+    Mutant(
+        group="plan",
+        package="ys-agent",
+        name="① 切失败也派活：`plan_task_to_dispatch` 不看 `switched_ok`",
+        desc="切到 `plan` 失败（未知名 / 装配失败）仍把任务发出去 —— 任务会以当前（通常是 `general` 可写）角色跑，正好与敲 `/plan` 的意图相反。",
+        cmd=CMD_PKG,
+        expect_red="plan_task_is_dropped_when_switch_failed",
+        edits=[(
+            APP_LOOP,
+            "fn plan_task_to_dispatch(task: Option<Message>, switched_ok: bool) -> Option<Message> {\n    task.filter(|_| switched_ok)\n}",
+            "fn plan_task_to_dispatch(task: Option<Message>, switched_ok: bool) -> Option<Message> {\n    // MUTATION: 切失败也照样派\n    let _ = switched_ok;\n    task\n}",
+        )],
+    ),
+    Mutant(
+        group="plan",
+        package="ys-tui-coding",
+        name="② `/plan` 被折成两条请求（SetAgent + Prompt）",
+        desc="TUI 把切换与派活拆成两条 `Request` ⇒ app 侧按「先 SetAgent 后 Prompt」跑，切失败就无从拦下任务（这正是单条 `Plan` 变体要防的）。",
+        cmd=CMD_TUI_LIB,
+        expect_red="plan_with_task_sends_one_request_and_does_not_light_working",
+        edits=[(
+            "crates/ys-tui-coding/src/commands.rs",
+            "fn parse_plan(task: &str) -> Action {\n    Action::Request(Request::Plan {\n        task: if task.is_empty() {\n            None\n        } else {\n            Some(prompt_message(task))\n        },\n    })\n}",
+            "fn parse_plan(task: &str) -> Action {\n    // MUTATION: 有任务时改发普通 Prompt（丢掉切换那条）\n    Action::Request(if task.is_empty() {\n        Request::SetAgent {\n            name: Some(\"plan\".into()),\n        }\n    } else {\n        Request::Prompt(prompt_message(task))\n    })\n}",
+        )],
+    ),
+    Mutant(
+        group="plan",
+        package="ys-tui-coding",
+        name="③ `/plan` 当场点亮 Working（切失败就卡死）",
+        desc="本地把 `is_turning` 置真 ⇒ 切换失败时永远等不到终局事件，界面卡在 Working，Esc 也回不来。",
+        cmd=CMD_TUI_LIB,
+        expect_red="plan_with_task_sends_one_request_and_does_not_light_working",
+        edits=[(
+            "crates/ys-tui-coding/src/events.rs",
+            "    if let Some(msg) = task {\n        app.note_queued_task(message_text(msg));\n    }",
+            "    if let Some(msg) = task {\n        // MUTATION: 当成普通提交，当场进 turn 态\n        app.begin_local_turn(message_text(msg));\n    }",
+        )],
+    ),
+    Mutant(
+        group="plan",
+        package="ys-tui-coding",
+        name="④ `/plan <任务>` 的任务原文被折叠空白",
+        desc="从 `split_whitespace` 重拼任务文本 ⇒ 用户敲的缩进 / 换行被折成单空格（同 `/goal` 的坑）。",
+        cmd=CMD_TUI_LIB,
+        expect_red="parse_plan_switches_and_optional_task",
+        edits=[(
+            "crates/ys-tui-coding/src/commands.rs",
+            "        \"plan\" => parse_plan(text[1 + name.len()..].trim()),",
+            "        \"plan\" => parse_plan(&arg()),",
+        )],
+    ),
+]
+
+
 BY_GROUP: dict[str, list[Mutant]] = {
     "cancellation": CANCEL,
     "goal": GOAL_GROUP,
@@ -1756,6 +1814,7 @@ BY_GROUP: dict[str, list[Mutant]] = {
     "wheel": WHEEL,
     "plugin": PLUGIN,
     "cross-provider": CROSS_PROVIDER,
+    "plan": PLAN_GROUP,
 }
 
 MUTANTS: list[Mutant] = [m for g in GROUPS for m in BY_GROUP[g]]

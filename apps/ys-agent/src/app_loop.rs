@@ -634,6 +634,7 @@ async fn handle_request(st: &mut AppState, req: Request) -> Result<RequestEffect
         }
         Request::SetTheme { theme } => Ok(st.handle_set_theme(theme)),
         Request::SetAgent { name } => Ok(st.handle_set_agent(name).await),
+        Request::Plan { task } => st.handle_plan(task).await,
         Request::SetEffort { effort } => Ok(st.handle_set_effort(effort)),
         Request::SetContextWindow { tokens } => Ok(st.handle_set_context_window(tokens)),
         Request::SetModel { model, provider } => Ok(st.handle_set_model(model, provider)),
@@ -961,6 +962,31 @@ impl AppState {
 
     /// 切主 agent（`None` / `general` ⇒ 回 general；未知名 ⇒ 一行提示且状态一字不改）。
     async fn handle_set_agent(&mut self, name: Option<String>) -> RequestEffects {
+        let sw = self.switch_agent(name.as_deref()).await;
+        RequestEffects::lines(sw.lines)
+    }
+
+    /// `/plan [<任务>]`：切只读主 agent；有任务就在新角色下起一个回合。**切换失败则不派活** —— 任务不能退回 `general`（可写）跑。
+    async fn handle_plan(&mut self, task: Option<Message>) -> Result<RequestEffects, AppLoopError> {
+        let sw = self.switch_agent(Some("plan")).await;
+        // 提示行必须先于回合落地：`lines` 要等整个回合跑完才随 `emit_request_effects` 发出。
+        if !sw.lines.is_empty() {
+            send_or_flush(
+                &self.out_tx,
+                Outbound::Output(sw.lines.join("\n")),
+                &mut self.debug,
+                &self.stats,
+                self.run_rounds,
+            )
+            .await?;
+        }
+        match plan_task_to_dispatch(task, sw.ok) {
+            Some(task) => self.handle_prompt(task).await,
+            None => Ok(RequestEffects::default()),
+        }    }
+
+    /// 切主 agent 的唯一实现（`/agent <name>` 与 `/plan` 共用）；`ok` 为假 ⇒ 新角色**没生效**。
+    async fn switch_agent(&mut self, name: Option<&str>) -> AgentSwitch {
         // 回合边界消费（`request_rx` 只在回合之间被读）；切换不动历史、不写 meta（由下一回合末 `finalize_turn_meta` 落盘）。
         let before = model_snapshot(&self.config);
         let plugins = match fold_plugins(
@@ -971,9 +997,9 @@ impl AppState {
         .await
         {
             Ok(plugins) => plugins,
-            Err(e) => return RequestEffects::lines(vec![format!("警告：插件折表失败（{e}）")]),
+            Err(e) => return AgentSwitch::failed(vec![format!("警告：插件折表失败（{e}）")]),
         };
-        let lines = apply_agent_switch(
+        let sw = apply_agent_switch(
             &self.factory,
             plugins,
             &mut self.agent,
@@ -982,7 +1008,7 @@ impl AppState {
             &mut self.exec,
             &self.worktree,
             &self.default_workspace,
-            name.as_deref(),
+            name,
         );
         record_model_change(
             &mut self.debug,
@@ -991,7 +1017,7 @@ impl AppState {
             &self.config,
             "agent",
         );
-        RequestEffects::lines(lines)
+        sw
     }
 
     /// 改思考档位（不支持时由能力函数给出 warning）。
@@ -1696,6 +1722,24 @@ fn apply_resumed_workspace(
 
 /// 主 agent 切换（`Request::SetAgent` 臂）：`None` / `general` / 空串 ⇒ 回 `general`；未知名 ⇒ 一行提示且**状态一字不改**。
 #[allow(clippy::too_many_arguments)]
+/// `/plan <任务>` 的派活判据：**切换失败就不派** —— 否则任务会以 `general`（可写）跑，正好与用户敲 `/plan` 的意图相反。
+fn plan_task_to_dispatch(task: Option<Message>, switched_ok: bool) -> Option<Message> {
+    task.filter(|_| switched_ok)
+}
+
+/// 一次主 agent 切换的结果：`ok` = 新角色**真的生效了**（`/plan` 据此决定要不要派发任务）。
+struct AgentSwitch {
+    lines: Vec<String>,
+    ok: bool,
+}
+
+impl AgentSwitch {
+    fn failed(lines: Vec<String>) -> Self {
+        Self { lines, ok: false }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_agent_switch(
     factory: &crate::assembly::AgentFactory,
     plugins: crate::plugin_assembly::PluginTools,
@@ -1706,13 +1750,13 @@ fn apply_agent_switch(
     handle: &WorktreeHandle,
     default_workspace: &Path,
     name: Option<&str>,
-) -> Vec<String> {
+) -> AgentSwitch {
     // ET0 归一：`Some("general")` / `Some("")` / `None` 都是回 general（`roles::find` 对它们是 `Err`）。
     let target = match name.map(str::trim) {
         None | Some("") | Some("general") => None,
         Some(other) => match crate::roles::find_main(&factory.roles(), other) {
             Ok(def) => Some(def),
-            Err(msg) => return vec![msg],
+            Err(msg) => return AgentSwitch::failed(vec![msg]),
         },
     };
     if target.as_ref().map(|d| d.name.clone()) == config.current_agent {
@@ -1720,7 +1764,11 @@ fn apply_agent_switch(
             .as_ref()
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "general".to_string());
-        return vec![format!("agent: {shown}（未变）")];
+        // 已在目标角色：对新角色而言算「已就位」 ⇒ `ok` 为真（幂等，重复 `/plan <任务>` 仍能派活）。
+        return AgentSwitch {
+            lines: vec![format!("agent: {shown}（未变）")],
+            ok: true,
+        };
     }
     let workspace = handle
         .get()
@@ -1742,9 +1790,14 @@ fn apply_agent_switch(
                 .as_ref()
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| "general".to_string());
-            vec![format!("agent: {shown}")]
+            AgentSwitch {
+                lines: vec![format!("agent: {shown}")],
+                ok: true,
+            }
         }
-        Err(e) => vec![format!("警告：无法切换到角色（{e}），保持当前角色不变")],
+        Err(e) => AgentSwitch::failed(vec![format!(
+            "警告：无法切换到角色（{e}），保持当前角色不变"
+        )]),
     }
 }
 
@@ -9068,6 +9121,100 @@ mod tests {
             view.agent.current.as_deref(),
             Some("plan"),
             "plan 必须切得过去（out={out}）"
+        );
+    }
+
+    /// `/plan` 无参：只切角色，**不起回合**（无任何事件，也没有用户消息进历史）。
+    #[tokio::test]
+    async fn plan_without_task_switches_and_runs_no_turn() {
+        let model = MockModel::new("mock");
+        model.push_text("不应该被用掉");
+        let mut h = spawn_app_loop_with_roles(Box::new(model), Vec::new()).await;
+
+        h.requests
+            .send(Request::Plan { task: None })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let view = take_view(&mut msgs);
+        assert_eq!(view.agent.current.as_deref(), Some("plan"));
+        assert_eq!(view.turn_count, 0, "无参不得起回合");
+        assert!(
+            events_of(&msgs).is_empty(),
+            "无参不得发任何事件：{:?}",
+            events_of(&msgs)
+        );
+        assert_eq!(view.message_count, 0, "历史不得变");
+    }
+
+    /// `/plan <任务>`：**先把 `agent: plan` 发出**，再在新角色下起一个回合（历史只多这一轮）。
+    #[tokio::test]
+    async fn plan_with_task_switches_then_runs_the_task() {
+        let model = MockModel::new("mock");
+        model.push_text("计划如下…");
+        let mut h = spawn_app_loop_with_roles(Box::new(model), Vec::new()).await;
+
+        h.requests
+            .send(Request::Plan {
+                task: Some(user_message("调研 X 的实现")),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let view = take_view(&mut msgs);
+        assert_eq!(
+            view.agent.current.as_deref(),
+            Some("plan"),
+            "派活前必须已在 plan 角色下"
+        );
+        assert_eq!(view.turn_count, 1, "带任务要起一个回合");
+        assert_eq!(view.message_count, 2, "user + assistant");
+        // 切换提示行必须先于回合的事件（否则它要等整回合跑完才出现）。
+        let out_pos = msgs
+            .iter()
+            .position(|m| matches!(m, Outbound::Output(t) if t.contains("agent: plan")))
+            .expect("必须发出 `agent: plan` 提示行");
+        let first_event = msgs
+            .iter()
+            .position(|m| matches!(m, Outbound::Event(_)))
+            .expect("应发事件");
+        assert!(
+            out_pos < first_event,
+            "提示行要抢在回合事件之前：{msgs:?}"
+        );
+        assert_eq!(
+            event_kinds(&msgs),
+            vec![
+                "UserMessage",
+                "RoundStarted",
+                "ModelTextDelta",
+                "RoundUsage",
+                "RunFinished"
+            ],
+            "带任务走的就是普通回合：{msgs:?}"
+        );
+    }
+
+    /// **承重不变量**：切换没生效就不派任务 —— 否则任务会以 `general`（可写）跑，正好与敲 `/plan` 的意图相反。
+    #[test]
+    fn plan_task_is_dropped_when_switch_failed() {
+        let task = user_message("调研 X");
+        assert!(
+            plan_task_to_dispatch(Some(task.clone()), false).is_none(),
+            "切失败必须不派活"
+        );
+        assert!(
+            plan_task_to_dispatch(None, false).is_none(),
+            "无任务当然不派"
+        );
+        assert!(
+            plan_task_to_dispatch(None, true).is_none(),
+            "无参 `/plan` 不起回合"
+        );
+        assert_eq!(
+            plan_task_to_dispatch(Some(task.clone()), true),
+            Some(task),
+            "切成功且有任务才派"
         );
     }
 

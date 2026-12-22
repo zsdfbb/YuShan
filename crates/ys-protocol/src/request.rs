@@ -101,6 +101,8 @@ pub enum Request {
     SetGoal { text: Option<String> },
     /// 切主 agent；`None` = 回到 general。
     SetAgent { name: Option<String> },
+    /// `/plan [<任务>]`：切只读主 agent `plan`，有任务就在新角色下起一个回合。**切换与派发同一条请求** —— 成功与否只有 app 侧知道，TUI 无从据此拦下任务。
+    Plan { task: Option<Message> },
 }
 
 /// app → UI 的出站消息；`V` 是产品视图类型，故用标准 derive 自动为 `V` 加 serde 约束。
@@ -349,6 +351,33 @@ mod tests {
         .unwrap();
         assert!(json.contains("\"SetAgent\""), "变体名变化：{json}");
         assert!(json.contains("\"name\":\"reviewer\""), "字段名变化：{json}");
+    }
+
+    /// `task` 的 `Some`（带任务）与 `None`（只切角色）往返保真，且线格式钉住变体名 `Plan` 与字段名 `task`。
+    #[test]
+    fn plan_roundtrips_through_json() {
+        assert_roundtrip(&Request::Plan {
+            task: Some(text_message(Role::User, "调研 X")),
+        });
+        assert_roundtrip(&Request::Plan { task: None });
+
+        let json = serde_json::to_string(&Request::Plan {
+            task: Some(text_message(Role::User, "调研 X")),
+        })
+        .unwrap();
+        assert!(json.contains("\"Plan\""), "变体名变化：{json}");
+        assert!(json.contains("\"task\""), "字段名变化：{json}");
+    }
+
+    /// 只切角色（`None`）与切角色并派活（`Some`）是两个不同的请求。
+    #[test]
+    fn plan_variants_differ() {
+        assert_ne!(
+            Request::Plan {
+                task: Some(text_message(Role::User, "调研 X"))
+            },
+            Request::Plan { task: None },
+        );
     }
 
     /// `Option` 必须真参与比较：切某角色与回 general 是两个不同的请求。

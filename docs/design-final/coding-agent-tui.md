@@ -346,7 +346,7 @@ turn 进行中照常显示输入缓冲与光标（键入立即可见，`Enter` �
 
 ## 6. 命令划分：TUI 侧表 vs app 侧能力
 
-**表在 TUI 侧**（`ys-tui-coding/src/commands.rs`，17 条 `CommandSpec`）：命令的**用户可见行为**
+**表在 TUI 侧**（`ys-tui-coding/src/commands.rs`，23 条 `CommandSpec`）：命令的**用户可见行为**
 （提示什么、问什么）归 UI；**能力实现**归 app。二者唯一契约是 `Request` —— 漏实现是**编译错误**
 （app 循环对 `Request` 的 `match` 必须穷尽），不会静默漂移。
 
@@ -400,6 +400,7 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 | `/resume [id]` | 无参时**浮层列出现有会话**供选择（Esc 取消、空列表只提示）；有参直切 | `ListSessions` / `ResumeSession` |
 | `/compact` | 空闲 ⇒ 直发；**回合中 ⇒ 改投 `Boundary::Compact`**（轮边界执行，见 ADR-0052） | `Compact` |
 | `/export [path]` | — | `Export` |
+| `/plan [任务]` | 无参只切只读主 agent；有任务时回显用户行但**不置 turn 态**（切失败则 app 不派活） | `Plan` |
 
 **`Prompter` trait 保留**（design §3 注；死的只是 `InquirePrompter`）：
 `select` / `text` 是「选择器可测」的答案。**决策逻辑**抽在纯函数 `resolve_prompt(PromptKind, &dyn Prompter, &CodingView)`
@@ -501,7 +502,7 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 | D3 | app 循环伪代码把 `boundary_rx` 直接交给 `BasicLoop`（§7） | app 侧在 `select!` 里把 `boundary_rx` 收到的 `Boundary` **push 进每回合新建的 `QueueBoundarySource`** | ① app 循环在回合中已经 `select!` 着 `boundary_rx`，顺手泵进源即可；② 一次性源避免 `Abort` 标记跨回合污染（§4）。另加空闲期排空残留 |
 | D4 | app 循环伪代码在回合末**不排空**事件信道（§7） | 回合结束后 `while let Ok(env) = sink_rx.try_recv()` 排空 | `select!` 分支选择是随机的，可能先选中 `turn` 分支 —— 此刻 `RunFinished` 等收尾事件还躺在信道里；不排空会晚一整回合转发（`is_turning` 不复位、turn 摘要不显示） |
 | D5 | `CodingView` 字段清单「含 `ToolCallId → ToolCall` 映射，供工具结果回填」（§9 未决） | **视图不含映射**；结果回填靠 **UI 侧** `App` 自己的 `tool_index`（transcript 下标） | 视图只承载「状态行 / `/status`」要显示的东西；回填是渲染关注点，归 UI |
-| D6 | 命令表只有 §6 的 9 条 | 表里有 **17 条**，多出 `/thinking`、`/copy`（后者 §6 表里写「本地」但表头只有 9 行）、**`/skills`**（skills 特性落地后补，**已同时写回 design §6 表**，故不是偏离）、**`/resume`**（运行期切换会话落地后补，见 §8.2 M19）、**`/effort`**（思考档位落地后补，见 §8.2 M21）、**`/theme`**（配色主题落地后补，见 §14.9）与 **`/clear`**（清屏 + 换会话文件落地后补，见本节新增 M22） | `/thinking` 在 §2.1 UI 规格里出现（`/thinking on`），实现把它做成**本地命令**（`Thinking(Option<bool>)`，无参 toggle）；`/copy` 是 §6 表里的「本地」项；`/skills` 见 §8.2 M4；`/resume` 见 `docs/design-final/runtime-resume.md`；`/effort` 见 `docs/design-final/effort.md`；`/theme` 见 §14.9 与 ADR-0053；`/clear` 见 §8.2 M22 |
+| D6 | 命令表只有 §6 的 9 条 | 表里有 **23 条**，多出 `/thinking`、`/copy`（后者 §6 表里写「本地」但表头只有 9 行）、**`/skills`**（skills 特性落地后补，**已同时写回 design §6 表**，故不是偏离）、**`/resume`**（运行期切换会话落地后补，见 §8.2 M19）、**`/effort`**（思考档位落地后补，见 §8.2 M21）、**`/theme`**（配色主题落地后补，见 §14.9）与 **`/clear`**（清屏 + 换会话文件落地后补，见本节新增 M22） | `/thinking` 在 §2.1 UI 规格里出现（`/thinking on`），实现把它做成**本地命令**（`Thinking(Option<bool>)`，无参 toggle）；`/copy` 是 §6 表里的「本地」项；`/skills` 见 §8.2 M4；`/resume` 见 `docs/design-final/runtime-resume.md`；`/effort` 见 `docs/design-final/effort.md`；`/theme` 见 §14.9 与 ADR-0053；`/clear` 见 §8.2 M22 |
 | D7 | 初始化顺序编号为 1.信道 2.sink 3.阻塞 Wiring 4.Agent 5.view₀ 6.spawn（§7） | 实际 1+2.channel/sink → **4.Agent** → **3.阻塞 Wiring** → 5.view₀ → 6.spawn | Agent 构建不阻塞、不依赖 Wiring；先建 Agent 后建 Wiring 不破坏 R7 的承重结论（**阻塞早退发生在 spawn 之前**，`begin_turn` 只在 agent 真跑时发生） |
 | D8 | `ys-protocol` 里的 `Envelope` / `LifecyclePolicy`「迁往 ys-protocol」（review R1 建议） | 已迁；`ys-channel` 整 crate 删除 | 见 `core-channel.md` §8 |
 | D9 | 设计 §4 说 app 的 `format.rs`「只剩 `format_tokens`」 | app 的 `format.rs` **删除**；`format_tokens` / `format_duration` 落在 `ys-tui-coding/src/format.rs` | 唯一消费者（渲染）已在 TUI crate |
@@ -614,13 +615,13 @@ workspace 975 → 1005 passed，ignored 7 → 8（新增的 1 个 `ignore` 是 `
 | `apps/ys-agent/src/capabilities.rs` | `set_effort` 保存 + 重建（factory 收到有效档位）+ 输出 `effort: high`；`None` 清除覆盖并输出配置默认 `high`；无凭证 ⇒ `wiring.model == None`；不发该字段时（provider 级或模型代际级）仍保存并给 warning，文案含 provider 与 model；`/resume` 从目标 meta 还原并重建 | 只写 `config.effort` 不重建 ⇒ factory 断言；无凭证仍保留旧 model ⇒ 置空断言；漏 `cfg.effort = effort` ⇒ resume 用例；把 `accepts_reasoning_effort()` 换回 `supports_reasoning_effort()` ⇒ 无法解析模型的 warning 用例 |
 | `apps/ys-agent/src/app_loop.rs` | `SetEffort` 臂产出 `Output` + 刷新 `View.effort`；`None` 清除覆盖后视图回到默认 `high`；`every_request_variant_is_handled` 覆盖该变体；回合末写入 / `/new` 保留 | 漏 `SetEffort` 臂 ⇒ `match` 不穷尽编译失败；只改 config 不刷视图 ⇒ `set_effort_updates_view`；回合末不写 ⇒ meta 用例 |
 | `apps/ys-agent/src/{main,view}.rs` | `finalize_turn_meta` 三态（写入 / 清除 / 不写）；启动期 `restore_effort_from_meta`；`CodingView.effort` 透传**有效**档位（覆盖或配置默认） | 无条件写 ⇒ 三态用例；视图写死 `None` ⇒ `test_build_view_passes_effort` |
-| `crates/ys-tui-coding/src/{commands,events,app,cache}.rs` | 命令表 17 条；`/effort` 四形态（无参本地、合法档位、`default`、非法值）；无参恰好一条 System 行且不发请求；有参只发一条 `SetEffort`、不改 transcript；`/status` 用规范拼写；`/clear` 映射到 `Request::ClearSession`、空闲时不写本地提示行、回合中照常投请求**不投 `Boundary`**、当场只多一条提示行；`Outbound::SessionCleared` 清屏且使 md 缓存失效；`/clear` 前后的旧会话文件逐字节不变 | 删 `default` 分支 ⇒ 四形态用例；把 `/effort` 接进 `/thinking` 的镜像路径 ⇒ 事件用例；删 `dispatch` 里 `/clear` 的 `is_turning` 提示行 ⇒ 回合中用例；把 `/clear` 改成 `Session::clear()` ⇒ 旧文件保留用例 |
+| `crates/ys-tui-coding/src/{commands,events,app,cache}.rs` | 命令表 23 条；`/effort` 四形态（无参本地、合法档位、`default`、非法值）；无参恰好一条 System 行且不发请求；有参只发一条 `SetEffort`、不改 transcript；`/status` 用规范拼写；`/clear` 映射到 `Request::ClearSession`、空闲时不写本地提示行、回合中照常投请求**不投 `Boundary`**、当场只多一条提示行；`Outbound::SessionCleared` 清屏且使 md 缓存失效；`/clear` 前后的旧会话文件逐字节不变 | 删 `default` 分支 ⇒ 四形态用例；把 `/effort` 接进 `/thinking` 的镜像路径 ⇒ 事件用例；删 `dispatch` 里 `/clear` 的 `is_turning` 提示行 ⇒ 回合中用例；把 `/clear` 改成 `Session::clear()` ⇒ 旧文件保留用例 |
 | `crates/ys-protocol/src/boundary.rs` | `Compact` 不置 `aborted`、参与 FIFO、`Debug` 不泄露正文 | 把 `push` 的 `Abort` 判定放宽到 `Compact` ⇒ abort 用例 |
 | `crates/ys-loop/src/basic.rs` | 轮边界收到 `Compact` ⇒ 就地压（**不判阈值**）+ `purpose=Compaction` 上报 + 本轮只跑一轮；**收场前**收到 `Compact` ⇒ 压了但 `rounds` 不增 | 删 `Boundary::Compact` 臂 ⇒ 不压缩；把它设成 `consumed = true` ⇒ `rounds` 1→2 |
 | `crates/ys-tui-coding/src/events.rs` | 回合中 `/compact` ⇒ 投 `Boundary::Compact`、**不**投 `Request`、当场出一行反馈；空闲 `/compact` ⇒ 仍投 `Request::Compact` | 删 `is_turning` 分流分支 ⇒ 回合中用例；去掉守卫 ⇒ 空闲用例 |
 | `apps/ys-agent/src/app_loop.rs` | 回合中投 `Boundary::Compact` ⇒ 本回合出站序列里出现 `ContextCompacted`（不等回合结束） | 删 `Compact` 臂 ⇒ 不压缩 ⇒ 红 |
 | `apps/ys-agent/src/{capabilities,app_loop}.rs` | `clear_session` 换新会话文件且**旧文件逐字节不变**；成功返回 `(lines, true)`、失败返回 `(一行错误, false)`；`ClearSession` 臂的 `SessionCleared` 排在 `Output` **之前**、失败时**不发** `SessionCleared`（`clear_session_failure_sends_no_session_cleared`）；与 `/new` 一样切新 debug 文件并重置 `session_started` | 把 `true` 改成 `false` ⇒ 顺序 / 清屏断言变红；失败臂也发 `SessionCleared` ⇒ 失败路径用例（`clear_session_reports_failure_without_clearing` + `clear_session_failure_sends_no_session_cleared`）；退回 `Session::clear()` ⇒ 旧文件保留用例 |
-| `scripts/doc-consistency.sh` | architecture.md 命令表含 `/effort` 与 `/clear` 且计数为 17 条 | 计数回退 / 命令表漏行 ⇒ 脚本非零退出 |
+| `scripts/doc-consistency.sh` | architecture.md 命令表含 `/effort` 与 `/clear` 且计数为 23 条 | 计数回退 / 命令表漏行 ⇒ 脚本非零退出 |
 
 ---
 
@@ -1120,7 +1121,7 @@ App::set_theme(kind)                       // 唯一入口
 
 #### 命令表
 
-`COMMANDS` 为 **17 条**（新增 `theme`，`arg_hint = Some("[name]")`）。`/theme` 在**三个面**上同源：
+`COMMANDS` 为 **23 条**（新增 `theme`，`arg_hint = Some("[name]")`）。`/theme` 在**三个面**上同源：
 命令表、补全浮层（`/them` → 唯一命中）、`/help` 正文。
 
 #### 紫色守卫

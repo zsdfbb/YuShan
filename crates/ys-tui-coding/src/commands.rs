@@ -37,7 +37,7 @@ const CONTEXT_USAGE: &str = "用法：/context <tokens> | 128k | default";
 pub const SHELL_USAGE: &str = "用法：!<shell 命令>（例如 !git status）；直接在本机执行，不经过模型";
 
 /// 内置命令表（顺序即显示顺序）；补全浮层、`/help` 与 [`parse`] **同源**，故「看得到却不认识」结构上不可能。
-static COMMANDS: [CommandSpec; 22] = [
+static COMMANDS: [CommandSpec; 23] = [
     CommandSpec {
         name: "help",
         description: "显示可用命令",
@@ -150,6 +150,12 @@ static COMMANDS: [CommandSpec; 22] = [
         name: "agent",
         description: "切换主 agent（无参列出清单）",
         arg_hint: Some("[name]"),
+    },
+    CommandSpec {
+        // `/agent plan` 的快捷方式：能跟在后面的就是一条任务，所以 `arg_hint` 不是 `[name]`。
+        name: "plan",
+        description: "切只读主 agent plan，可同时派一个任务",
+        arg_hint: Some("[任务]"),
     },
 ];
 
@@ -271,6 +277,8 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
         "model" => parse_model(&args, &arg),
         "login" => Action::Prompt(PromptKind::Login),
         "agent" => parse_agent(&args, &arg),
+        // `/plan [<任务>]`：任务原文**从原始输入切出**（同 `/goal`，不经 `split_whitespace` 重拼）。
+        "plan" => parse_plan(text[1 + name.len()..].trim()),
         "logout" => Action::Request(Request::Logout),
         "new" => Action::Request(Request::NewSession),
         // 与 `/new` 兄弟（都换新会话文件、旧文件不动），差别只在 UI 见 `SessionCleared` 即清屏。
@@ -378,6 +386,17 @@ fn parse_agent(args: &[&str], arg: &dyn Fn() -> String) -> Action {
     } else {
         Action::Request(Request::SetAgent { name: Some(arg()) })
     }
+}
+
+/// `/plan [<任务>]`：无参 = 只切只读主 agent；有参 = 切过去并以这段文字起一个回合。
+fn parse_plan(task: &str) -> Action {
+    Action::Request(Request::Plan {
+        task: if task.is_empty() {
+            None
+        } else {
+            Some(prompt_message(task))
+        },
+    })
 }
 
 /// `/resume [<id>]`：无参 → 先拉列表（`ListSessions` → `SessionList` → 浮层）；有参 → 直接交给 app 侧。
@@ -1232,6 +1251,8 @@ mod tests {
             "/loop off",
             "/export p",
             "/agent reviewer",
+            "/plan",
+            "/plan 调研",
         ]
         .iter()
         .filter_map(|i| match parse(i) {
@@ -1297,15 +1318,58 @@ mod tests {
             has(|r| matches!(r, Request::SetAgent { name: Some(_) })),
             "缺 SetAgent"
         );
+        assert!(
+            has(|r| matches!(r, Request::Plan { task: Some(_) })),
+            "缺 Plan（带任务）"
+        );
     }
 
-    /// `all_commands()` 恰好 22 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
+    /// `all_commands()` 恰好 23 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
     #[test]
-    fn all_commands_len_is_22() {
+    fn all_commands_len_is_23() {
         assert_eq!(
             all_commands().len(),
-            22,
+            23,
             "命令表增删必须同步本断言与 `&[CommandSpec; N]` 的 N"
+        );
+    }
+
+    /// `/plan` 无参只切角色；有参把**原文**当任务带过去（内部连续空白不折，同 `/goal`）。
+    #[test]
+    fn parse_plan_switches_and_optional_task() {
+        assert_eq!(
+            parse("/plan"),
+            Action::Request(Request::Plan { task: None })
+        );
+        assert_eq!(
+            parse("/plan   "),
+            Action::Request(Request::Plan { task: None }),
+            "纯空白参数等于无参"
+        );
+        assert_eq!(
+            parse("/plan 调研下 X 的实现"),
+            Action::Request(Request::Plan {
+                task: Some(prompt_message("调研下 X 的实现")),
+            })
+        );
+        assert_eq!(
+            parse("/plan 甲   乙"),
+            Action::Request(Request::Plan {
+                task: Some(prompt_message("甲   乙")),
+            }),
+            "内部连续空白必须原样保留"
+        );
+    }
+
+    /// `/plan` 不是 `/agent plan` 的别名：它是**一条**请求（切换与派发同一条，否则 TUI 无从拦下切失败时的任务）。
+    #[test]
+    fn plan_is_not_a_pair_of_requests() {
+        let Action::Request(req) = parse("/plan 调研") else {
+            panic!("应产出 Request");
+        };
+        assert!(
+            matches!(req, Request::Plan { task: Some(_) }),
+            "必须是一条 Plan 请求，得到 {req:?}"
         );
     }
 
@@ -1826,7 +1890,7 @@ mod tests {
             vec![
                 "help", "keybind", "status", "skills", "copy", "quit", "thinking", "panel",
                 "effort", "context", "theme", "model", "login", "logout", "new", "clear", "resume",
-                "compact", "loop", "goal", "export", "agent",
+                "compact", "loop", "goal", "export", "agent", "plan",
             ],
             "命令表与设计 §6 逐条对应（顺序即显示顺序）"
         );

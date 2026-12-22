@@ -405,6 +405,13 @@ impl App {
         self.scroll_offset = 0;
     }
 
+    /// 回显一条「稍后才会起回合」的用户输入（`/plan <任务>`）：只回显用户行 + 登记待回声，**不动回合态** —— 回合真开跑时由 `UserMessage` 回声认领（同排队提交的 ② 路径）；切换失败时也就不会把界面卡在 Working。
+    pub fn note_queued_task(&mut self, text: String) {
+        self.transcript.push(TranscriptLine::User(text.clone()));
+        self.pending_echo_texts.push_back(text);
+        self.follow = true;
+    }
+
     /// 本地回显一条**回合中插话**（steering）：只回显，**不动回合态**（插话是本回合内的额外输入，重置时钟 / 轮号 / Ctrl-C 会让用户以为回合重开了），并靠 `suppress_user_echo` 抑制其回声。
     pub fn note_steered(&mut self, text: String) {
         self.transcript.push(TranscriptLine::User(text));

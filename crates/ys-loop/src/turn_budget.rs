@@ -91,19 +91,20 @@ pub fn plan_elisions(messages: &[Message], turn_start: usize, budget: usize) -> 
         return Vec::new();
     }
     let last = messages.len() - 1;
-    if tool_result_tokens(&messages[turn_start..]) <= budget {
+    let mut total = tool_result_tokens(&messages[turn_start..]);
+    if total <= budget {
         return Vec::new();
     }
 
     // 按降级后的残量逐步判定，保证能压到预算内就压到预算内。
-    let mut sim: Vec<Message> = messages.to_vec();
     let mut plan: Vec<usize> = Vec::new();
-    for idx in turn_start..messages.len() {
-        if idx == last || tool_result_tokens(&sim[turn_start..]) <= budget {
+    for (idx, msg) in messages.iter().enumerate().skip(turn_start) {
+        if idx == last || total <= budget {
             break;
         }
-        if let Some(elided) = elide_message(&sim[idx]) {
-            sim[idx] = elided;
+        // 只维护残量，不深拷整条历史：`total` 恒等于降级后前缀与未降级后缀的总和。
+        if let Some(elided) = elide_message(msg) {
+            total = total - message_tool_result_tokens(msg) + message_tool_result_tokens(&elided);
             plan.push(idx);
         }
     }
@@ -360,6 +361,230 @@ mod tests {
             plan_elisions(&msgs, 1, budget),
             Vec::<usize>::new(),
             "图片降不掉 ⇒ 不得计划降级（否则每回合空转）"
+        );
+    }
+
+    /// U2：旧实现（深拷整条历史的参考版），仅用于等价对拍。
+    fn plan_elisions_reference(
+        messages: &[Message],
+        turn_start: usize,
+        budget: usize,
+    ) -> Vec<usize> {
+        if budget == 0 || turn_start >= messages.len() {
+            return Vec::new();
+        }
+        let last = messages.len() - 1;
+        if tool_result_tokens(&messages[turn_start..]) <= budget {
+            return Vec::new();
+        }
+
+        let mut sim: Vec<Message> = messages.to_vec();
+        let mut plan: Vec<usize> = Vec::new();
+        for idx in turn_start..messages.len() {
+            if idx == last || tool_result_tokens(&sim[turn_start..]) <= budget {
+                break;
+            }
+            if let Some(elided) = elide_message(&sim[idx]) {
+                sim[idx] = elided;
+                plan.push(idx);
+            }
+        }
+        plan
+    }
+
+    /// 一条消息里多个 `ToolResult` 块（大 + 小 + 已降级）。
+    fn multi_result_msg(id: &str, big: usize) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::ToolResult {
+                    tool_call_id: ys_core::ToolCallId(format!("{id}-a")),
+                    content: big_lines(big),
+                    is_error: false,
+                },
+                ContentBlock::ToolResult {
+                    tool_call_id: ys_core::ToolCallId(format!("{id}-b")),
+                    content: "tiny".to_string(),
+                    is_error: false,
+                },
+                ContentBlock::ToolResult {
+                    tool_call_id: ys_core::ToolCallId(format!("{id}-c")),
+                    content: format!("{ELIDED_MARKER} ~1 KiB dropped]"),
+                    is_error: false,
+                },
+            ],
+        }
+    }
+
+    fn big() -> String {
+        big_lines(200)
+    }
+
+    /// `S` + n 条大工具结果的标准夹具。
+    fn plain_then_big(n: usize) -> Vec<Message> {
+        let mut msgs = vec![plain_msg("s")];
+        for i in 1..=n {
+            msgs.push(tool_result_msg(&format!("c{i}"), big()));
+        }
+        msgs
+    }
+
+    /// U2 / M4 夹具（一）：早退、单条消息、turn_start 不在 0、多条连降。
+    fn m4_fixtures_head(pair: &dyn Fn(usize) -> usize) -> Vec<(Vec<Message>, usize, usize)> {
+        vec![
+            // 1：空 turn（区间内无非工具结果）
+            (vec![plain_msg("hi"), plain_msg("bye")], 1, 10),
+            // 2：只有一条消息（最新恒受保护）
+            (vec![tool_result_msg("c1", big())], 0, 1),
+            // 3：两轮大批量，预算为总量一半
+            (plain_then_big(2), 1, pair(2) / 2),
+            // 4：turn_start 不在 0，且区间内只有一条
+            (
+                vec![
+                    tool_result_msg("c0", big()),
+                    plain_msg("x"),
+                    tool_result_msg("c1", big()),
+                ],
+                2,
+                1,
+            ),
+            // 5：四条大批量 + 预算只容一条 ⇒ 需连降三条
+            (plain_then_big(4), 1, pair(1)),
+            // 6：budget 恰等于总量（早退）
+            (plain_then_big(2), 1, pair(2)),
+        ]
+    }
+
+    /// U2 / M4 夹具（二）：幂等、多块、图片、残量边界（变异杀手）。
+    fn m4_fixtures_tail(
+        pair: &dyn Fn(usize) -> usize,
+        elided: usize,
+        tiny: usize,
+    ) -> Vec<(Vec<Message>, usize, usize)> {
+        vec![
+            // 7：budget 略小于总量
+            (plain_then_big(2), 1, pair(2) - 1),
+            // 8：已含标记（幂等）+ 未降级混排
+            (
+                vec![
+                    plain_msg("s"),
+                    tool_result_msg("c1", format!("{ELIDED_MARKER} ~2 KiB dropped]")),
+                    tool_result_msg("c2", big()),
+                    tool_result_msg("c3", big()),
+                ],
+                1,
+                1,
+            ),
+            // 9：单条消息内多个 ToolResult 块（大 + 小 + 已降级）
+            (
+                vec![
+                    plain_msg("s"),
+                    multi_result_msg("m1", 200),
+                    multi_result_msg("m2", 200),
+                ],
+                1,
+                1,
+            ),
+            // 10：区间内含非工具结果与图片块（图片不计入预算）
+            (
+                vec![
+                    plain_msg("s"),
+                    tool_result_msg_with_images("c1", big(), 5),
+                    plain_msg("mid"),
+                    tool_result_msg_with_images("c2", big(), 5),
+                ],
+                1,
+                1,
+            ),
+            // 11：残量必须真的变小（否则会多/少降一条）；最新一条是小结果
+            (
+                {
+                    let mut msgs = plain_then_big(3);
+                    msgs.push(tool_result_msg("c4", "tiny".to_string()));
+                    msgs
+                },
+                1,
+                pair(3) - pair(1),
+            ),
+            // 12：降一条后残量恰等于 budget（`<=` 必须立即停）
+            (
+                {
+                    let mut msgs = plain_then_big(2);
+                    msgs.push(tool_result_msg("c3", "tiny".to_string()));
+                    msgs
+                },
+                1,
+                pair(1) + elided + tiny,
+            ),
+            // 13：turn_start 之前已有大结果；初值若多算区间外历史 ⇒ 会多降一条。
+            (
+                {
+                    let mut msgs = vec![tool_result_msg("c0", big())];
+                    msgs.extend(plain_then_big(3).into_iter().skip(1));
+                    msgs.push(tool_result_msg("c4", "tiny".to_string()));
+                    msgs
+                },
+                1,
+                2 * pair(1) + 2 * elided + tiny,
+            ),
+        ]
+    }
+
+    /// U2 / M4：增量残量与参考实现在 12 组夹具上逐位相同。
+    #[test]
+    fn plan_elisions_matches_reference() {
+        let pair = |n: usize| tool_result_tokens(&vec![tool_result_msg("p", big()); n]);
+        let elided = message_tool_result_tokens(
+            &elide_message(&tool_result_msg("e", big())).expect("大结果应可降级"),
+        );
+        let tiny = message_tool_result_tokens(&tool_result_msg("t", "tiny".to_string()));
+        let mut fixtures = m4_fixtures_head(&pair);
+        fixtures.extend(m4_fixtures_tail(&pair, elided, tiny));
+
+        for (i, (msgs, start, budget)) in fixtures.iter().enumerate() {
+            assert_eq!(
+                plan_elisions(msgs, *start, *budget),
+                plan_elisions_reference(msgs, *start, *budget),
+                "夹具 {} 与参考实现不一致（start={start}, budget={budget}）",
+                i + 1
+            );
+        }
+    }
+
+    /// U2 / M4b：三条早退一律返回空计划。
+    #[test]
+    fn plan_elisions_early_returns_are_empty() {
+        let msgs = vec![
+            plain_msg("s"),
+            tool_result_msg("c1", big()),
+            tool_result_msg("c2", big()),
+        ];
+        assert!(plan_elisions(&msgs, 1, 0).is_empty(), "budget == 0");
+        assert!(plan_elisions(&msgs, 3, 1).is_empty(), "turn_start == len");
+        assert!(
+            plan_elisions(&msgs, 99, 1).is_empty(),
+            "turn_start 远超 len"
+        );
+        let total = tool_result_tokens(&msgs[1..]);
+        assert!(plan_elisions(&msgs, 1, total).is_empty(), "恰好等于预算");
+        assert!(plan_elisions(&msgs, 1, total + 1).is_empty(), "预算内");
+    }
+
+    /// U2：`plan_elisions` 不得改动输入（不就地降级、不写入标记）。
+    #[test]
+    fn plan_elisions_does_not_mutate_input() {
+        let msgs = vec![
+            plain_msg("s"),
+            tool_result_msg("c1", big()),
+            tool_result_msg("c2", big()),
+        ];
+        let before = msgs.clone();
+        let plan = plan_elisions(&msgs, 1, 1);
+        assert!(!plan.is_empty(), "前置：确有降级计划");
+        assert_eq!(msgs, before, "输入消息必须逐字节不变");
+        assert!(
+            !result_content(&msgs[1]).contains(ELIDED_MARKER),
+            "计划阶段不得就地写入降级标记"
         );
     }
 }

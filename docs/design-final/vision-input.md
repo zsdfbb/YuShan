@@ -80,7 +80,7 @@
 
 ## 4. 关键实现点与设计计划的对照
 
-> 左列来自 `docs/arch/vision-input/design.md` 与 `docs/design-plans/2026-11-05-vision-input.md`
+> 左列来自 `docs/arch/vision-input/design.md` 与 `docs/design-plans/completed/2026-11-05-vision-input.md`
 > 的**当前文本**，右列是代码现状。
 
 | # | 计划怎么说 | 实现实际怎么做 | 指针 |

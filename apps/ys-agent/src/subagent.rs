@@ -1884,6 +1884,7 @@ fn advice_kind_label(kind: &AdviceKind) -> &'static str {
         AdviceKind::Batch => "batch",
         AdviceKind::SoftRound => "soft_round",
         AdviceKind::FinalReport => "final_report",
+        AdviceKind::Repeat => "repeat",
     }
 }
 
@@ -3356,6 +3357,30 @@ mod tests {
             "{body}"
         );
         let _ = Role::User;
+    }
+
+    /// `## Advice` 节：重复提醒的类别标签为 `repeat`，带触发阈值。
+    #[test]
+    fn transcript_renders_repeat_advice_kind() {
+        let s = MemorySession::new();
+        let events = vec![AgentEvent::AdviceInjected {
+            kind: AdviceKind::Repeat,
+            round: 7,
+            threshold: Some(3),
+        }];
+        let body = transcript_body(
+            &s,
+            &HashMap::new(),
+            &events,
+            &StopReason::Completed,
+            None,
+            0,
+            None,
+        );
+        assert!(
+            body.contains("round=7 kind=repeat threshold=3\n"),
+            "重复提醒必须以 repeat 标签、带阈值写出：{body}"
+        );
     }
 
     /// `## Advice` 节：有提醒时才出现，无提醒时整节缺席（既有转录逐字节不变）。

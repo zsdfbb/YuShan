@@ -158,7 +158,7 @@ BasicLoop::run_turn(ctx)                        basic.rs:44
 ### 演进
 
 12. **`/model` 的持久化语义已有约定**：`state.json` 的 `last_active_model` 供**重启恢复**（`main.rs:565-598`）—— 若「每回合切模型」与它共用，需定义「临时切换」是否覆盖 `last_active_*`。
-13. **压缩配置工作（`skills-and-compaction` D5/D6）尚未落地**：`context_window` 可配 + 阈值比例化正在设计。本需求若涉及「按模型设窗口」，应与那条线**对齐顺序**，避免两套 config 入口。
+13. **压缩配置工作（`skills-and-compaction` D5/D6）已落地**：`context_window` 可配 + 阈值比例化已实现。本需求若涉及「按模型设窗口」，应与那条线**对齐顺序**，避免两套 config 入口。
 14. **`docs/extension-points.md` 的归类**：本需求主体是 **改配置（改 `Wiring.model`）**，不产生消息；若要做「workflow 顺序跑多回合」，那属 **Follow-up（回合之间、系统发起）** 邻域 —— 需在 `extension-points.md` 找到归属。
 
 ### 组织
@@ -227,9 +227,9 @@ BasicLoop::run_turn(ctx)                        basic.rs:44
 - [ ] **Q3 本轮最小垂直切片是什么？** 现状 ①（同 provider 手动切换）已可用 —— 是「先补 ③ 跨 provider」还是「先补 ④ 归因」还是「先做 ⑤ 声明式」？
 - [ ] **Q4 跨 provider 切换的协议形态**：给 `Request::SetModel` 加 `provider: Option<String>`？还是新增变体（如 `Request::SwitchRoute { provider, model }`）？—— 影响 serde 兼容（约束 1）。
 - [ ] **Q5 「临时切换 vs 持久默认」语义**：现有 `/model` **每回合写 `state.json`**（`capabilities.rs:158-163`）。跨 provider 轻量切换若也写盘，是否要区分「本次对比（不写）」与「改默认（写）」？（CodeWhale 用 `/model save-default` 显式区分，`core.rs:416`）
-- [ ] **Q6 与压缩配置工作（`skills-and-compaction` D5/D6）的顺序**：`context_window` 可配尚未落地；按模型设窗口是「本需求的 ⑦」还是「归压缩那条线」？（约束 5/13）
+- [x] **Q6 与压缩配置工作（`skills-and-compaction` D5/D6）的顺序**：`context_window` 可配**已落地**；按模型设窗口是「本需求的 ⑦」还是「归压缩那条线」？（约束 5/13）
 - [ ] **Q7 是否需要按模型的 token/成本统计**（约束 11）？「多 provider 对比」若含成本对比，`TurnStats` 需按模型分桶。
-- [ ] **Q8 workflow 路线（B2）是否本轮做？** 它属 `extension-points.md` 的 **Follow-up（回合之间、系统发起）** 邻域，可能需要先有 follow-up 的承载（`docs/design-plans/2026-09-15-follow-up.md`）。
+- [ ] **Q8 workflow 路线（B2）是否本轮做？** 它属 `extension-points.md` 的 **Follow-up（回合之间、系统发起）** 邻域，可能需要先有 follow-up 的承载（`docs/design-plans/completed/2026-09-15-follow-up.md`）。
 
 ---
 
@@ -256,7 +256,7 @@ BasicLoop::run_turn(ctx)                        basic.rs:44
 | 冲突 | 出处 | 处置 |
 |---|---|---|
 | `state.json` 被 app `save()` 覆盖，用户配置不能放进去 | `skills-and-compaction/context.md:32` | 若 B3（session 级持久化）要落盘，**不能借 `state.json`** —— 需与 `~/.yushan/config.json`（D5 新文件）对齐 |
-| 「改配置类命令」无消息、agent 回合开始自取 | `docs/arch/coding-agent-tui/tui-repl-context.md:266-296`（已作废前身，但结论仍适用） | 回合粒度切换**正是这一类** —— 归类结论**不**被推翻，可复用 |
+| 「改配置类命令」无消息、agent 回合开始自取 | 旧的行式 REPL 前身的命令四分类（已作废，但归类结论仍适用） | 回合粒度切换**正是这一类** —— 归类结论**不**被推翻，可复用 |
 | 「context 占比」字段曾被否决（理由：需扩 `RunLimits` API） | `docs/arch/tui-status-display/context.md:111-117` | 若归因要在状态行显示模型/窗口，需先解此否决；且 `skills-and-compaction` 已认定该否决**部分被现实推翻** |
 
 ### 建议用 `prototype` 验证的假设

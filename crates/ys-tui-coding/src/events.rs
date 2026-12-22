@@ -668,6 +668,10 @@ fn dispatch(
                     ));
                 app.follow = true;
             }
+            // **`/plan <任务>`**：切换与派活同在一条请求里（切失败则不派），故本地只能先回显用户行，不置 turn 态（回合真开跑时靠 `UserMessage` 回声认领）。
+            if let Request::Plan { task } = &req {
+                note_plan_submission(app, task);
+            }
             send_request(app, requests, req);
         }
         Action::Quit => app.should_quit = true,
@@ -703,6 +707,20 @@ fn dispatch(
         }
         // 需要终端的模态浮层：交给 run.rs 的事件循环（它握着 Terminal）
         Action::Prompt(kind) => app.pending_prompt = Some(kind),
+    }
+}
+
+/// `/plan [<任务>]` 的本地部分：有任务就回显用户行（**不**置 turn 态 —— 切换未必成功，回合真开跑时靠 `UserMessage` 回声认领）；回合中另加一行说明何时生效。
+fn note_plan_submission(app: &mut App, task: &Option<Message>) {
+    if let Some(msg) = task {
+        app.note_queued_task(message_text(msg));
+    }
+    if app.is_turning {
+        app.transcript
+            .push(TranscriptLine::System(
+                "已请求切换，将在本回合结束后生效…".into(),
+            ));
+        app.follow = true;
     }
 }
 
@@ -758,6 +776,7 @@ fn request_abort(boundaries: &Sender<Boundary>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::user_message;
     use crate::draw::input_height;
     use crate::transcript::TranscriptLine;
     use crate::view::{CodingView, SkillEntry};
@@ -1526,6 +1545,76 @@ mod tests {
             "文案要说清是「作废」而不是「取消」：{text}"
         );
         assert!(a.follow, "提示行落下后贴底");
+    }
+
+    /// `/plan <任务>` 空闲时：只投**一条** `Plan` 请求（切换与派活同在一条），本地先回显用户行但**不置 turn 态** —— 切失败时界面不能卡在 Working。
+    #[test]
+    fn plan_with_task_sends_one_request_and_does_not_light_working() {
+        let ch = channels();
+        let mut a = app();
+        a.input.insert_str("/plan 调研 X");
+
+        key(&mut a, &ch, KeyCode::Enter);
+
+        assert_eq!(
+            ch.next_request().expect("应发请求"),
+            Request::Plan {
+                task: Some(user_message("调研 X")),
+            }
+        );
+        assert!(ch.next_request().is_none(), "只发一条（不得另发 SetAgent + Prompt）");
+        assert!(matches!(&a.transcript[0], TranscriptLine::User(s) if s == "调研 X"));
+        assert!(
+            !a.is_turning,
+            "切换未必成功 ⇒ 回合真开跑前不得点亮 Working"
+        );
+    }
+
+    /// `/plan` 无参：不本地写用户行（等 app 那行 `agent: plan`），也不发 `Prompt`。
+    #[test]
+    fn plan_without_task_sends_only_switch_request() {
+        let ch = channels();
+        let mut a = app();
+        a.input.insert_str("/plan");
+
+        key(&mut a, &ch, KeyCode::Enter);
+
+        assert_eq!(
+            ch.next_request().expect("应发请求"),
+            Request::Plan { task: None }
+        );
+        assert!(a.transcript.is_empty(), "本地不得先写一行：{:?}", a.transcript);
+    }
+
+    /// 回合中敲 `/plan <任务>`：**不当场派活**（`Request` 排到回合之间），但回显用户行 + 一行「本回合结束后生效」提示。
+    #[test]
+    fn plan_while_turning_queues_instead_of_steering() {
+        let ch = channels();
+        let mut a = app();
+        a.begin_local_turn("先问一句".into());
+        a.input.insert_str("/plan 调研 X");
+
+        key(&mut a, &ch, KeyCode::Enter);
+
+        assert!(ch.next_boundary().is_none(), "不得走 steering 插话");
+        assert_eq!(
+            ch.next_request().expect("应发请求"),
+            Request::Plan {
+                task: Some(user_message("调研 X")),
+            }
+        );
+        assert!(
+            a.transcript
+                .iter()
+                .any(|l| matches!(l, TranscriptLine::User(s) if s == "调研 X")),
+            "用户行要当场回显：{:?}",
+            a.transcript
+        );
+        assert!(
+            a.transcript.iter().any(|l| matches!(l, TranscriptLine::System(s) if s.contains("本回合结束后"))),
+            "要说清何时生效：{:?}",
+            a.transcript
+        );
     }
 
     /// 空闲时提交**仍是** `Request::Prompt`。

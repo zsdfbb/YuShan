@@ -1,8 +1,7 @@
 # Coding Agent TUI — 设计
 
 > **ratatui 定死**（不再讨论）；本文描述它**长什么样**与**作为独立 crate 的形态**。
-> 前置：`../tui-repl/context.md`（**已反转**：那份文档描述的是行式 REPL。其中与 UI 库无关的架构结论 —— 协议、信道拓扑、命令分类、快照推送、`CancelToken` 移除 —— **已全部并入本文**，该文件其余部分作废待归档）
-> `../gap-closure/context.md`（产品定位）、`../tui-pi-codewhale-borrow/design.md`（借鉴对照）
+> `../gap-closure/context.md`（产品定位）。
 
 ## 0. 定位
 
@@ -443,7 +442,6 @@ ys-protocol ──► ys-tui-coding ──► apps/ys-agent
 | 退出 | **保留** `restore_terminal` 那套（alt-screen 仍在） |
 | `Envelope.source` | **保留**（多 agent 占位，不占成本） |
 | crate 位置 | **`crates/ys-tui-coding/`**（与 `ys-protocol` 平级；`apps/` 留给接线器） |
-| 文档收尾 | `tui-repl/context.md` 的架构结论**已并入本文**，该文件作废待归档 |
 
 ### 未决（只剩三条）
 

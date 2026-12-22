@@ -440,7 +440,7 @@ result
 
 | 原条目 | 本轮定稿 |
 |---|---|
-| 决策反转落地 | ADR-0030 + 回改 `gap-closure/context.md:10,390`、`tui-stack-revisit/design.md:152`、`tui-pi-codewhale-borrow/design.md:23,34,77,151` |
+| 决策反转落地 | ADR-0030 + 回改 `gap-closure/context.md:10,390` |
 | 解析库选型 | **`tui-markdown` 0.3.10**（`default-features = false`）→ 内部用 `pulldown-cmark 0.13` |
 | 元素子集 | **改口**：由库写死，比原计划更宽（表格/GFM/删除线/任务列表/math/footnote…始终开）|
 | 链接展示 | 下划线 + URL 尾注；**不做 OSC 8** |

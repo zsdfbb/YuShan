@@ -9,8 +9,7 @@ append）；⑦ 可选只读工具 `subagent_status`，**无 wait 语义**。
 
 ## Status
 
-**proposed（部分落地：决策 ⑤ 已由
-[ADR-0065](0065-subagent-send-and-auto-turn.md) 落地，其余未做）**（2026-10-25；设计见
+accepted (partial)（2026-10-25；决策 ⑤ 已由 [ADR-0065](0065-subagent-send-and-auto-turn.md) 落地，其余不做 —— 需求已由 [ADR-0075](0075-tui-right-panel.md) 右侧栏以更小形态满足）（设计见
 [`subagent-progress/design.md`](../arch/subagent-progress/design.md)，
 现状基线见 [`context.md`](../arch/subagent-progress/context.md)）
 

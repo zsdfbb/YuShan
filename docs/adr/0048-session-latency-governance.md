@@ -2,7 +2,7 @@
 
 ## 状态
 
-提议（2026-10-22）
+accepted (partial)（2026-10-22；第一期已实现：见 `docs/design-final/session-latency-phase1.md`；第二/三期未做）
 
 > 依据：`docs/arch/session-latency/context.md`（实测账单）、`design.md`（候选对比与分期）、
 > [`review.md`](../arch/session-latency/review.md)（`arch-validate` 核实结果）。

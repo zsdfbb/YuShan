@@ -31,7 +31,7 @@ apps/ys-agent/src/prompt.rs     guideline「多轮工具任务每批前一句话
 
 **① 两个新字段都是承重默认。** `max_turn_tool_result_tokens` 默认 `0` = **关闭** ⇒ 既有消费者 / 测试逐字节不变（沿用 `fixed_prompt_tokens` 惯例）；`retry_empty_response` 默认 `true` = 启用重试。app 侧 `resolve_limits` 显式设 `context_window / 4`（128k → 32k）——`0` 会关闭闸门，故必须显式设非零。
 
-**② 闸门只降级更早结果；最新一条永不降级；不改块类型与 `tool_call_id`。** 降级 = `ys_tool::head_lines`（`ELIDE_HEAD_LINES = 40` 行 / `ELIDE_HEAD_BYTES = 2 KiB`）+ 固定指针 notice（含 `[earlier tool result elided` 哨兵 ⇒ 幂等）。`plan_elisions` 按**降级后残量**判定，能压进预算就压进；压不进则只剩最新未降级。只缩 `content`、**不增删消息** ⇒ 与 `compact.rs` 的窗口触发不冲突（下界取 `turn_start.min(len)` 保守钳制：宁少降级，不误删更早历史）。
+**② 闸门只降级更早结果；最新一条永不降级；不改块类型与 `tool_call_id`。** 降级 = `ys_tool::head_lines`（`ELIDE_HEAD_LINES = 40` 行 / `ELIDE_HEAD_BYTES = 2 KiB`）+ 固定指针 notice（含 `[earlier tool result elided` 哨兵 ⇒ 幂等）。`plan_elisions` 按**降级后残量**判定，能压进预算就压进；压不进则只剩最新未降级。只缩 `content`、**不增删消息** ⇒ 与 `compact.rs` 的窗口触发不冲突（下界取 `turn_start.min(len)` 保守钳制：宁少降级，不误删更早历史）。**残量用增量维护的 `usize`**（ADR-0089）：不构造 `Vec<Message>` 副本 —— `crates/ys-loop/tests/plan_elisions_cost.rs` 用全局分配器计数钉住「换回 `to_vec()` 版必红」。
 
 **③ 空响应重试只对合法空回复生效。** 触发条件**全部**满足：`text.trim().is_empty()` + `finish_reason == Stop` + `RunLimits::retry_empty_response` + 本回合尚未重试。动作：append 一条固定催促消息 + `continue`（消耗一个轮 ⇒ 自动受 `max_rounds` 与轮边界 abort 约束）。仍空才判 `NoOutput`。`retry_empty_response = false` ⇒ 与第一批**逐字节一致**。注意：**`NoOutput` 的判定本身仍只看 `trim()`、不看 `finish_reason`** —— 第二批只给「是否重试」加闸，不改变第一批判定。
 

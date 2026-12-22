@@ -1,7 +1,7 @@
 # task-latency-optimization — 设计评审
 
 - **日期**：2026-10-29
-- **评审对象**：`docs/arch/task-latency-optimization/design.md`、`adr-latency-levers.md`
+- **评审对象**：`docs/arch/task-latency-optimization/design.md`
 - **对照**：`context.md`、`docs/reports/2026-10-29-task-latency-analysis.md`、相关代码
 - **结论**：**有条件通过**。A1/A2/A5 可以直接做；A4/A6/B1/B2 各有一处设计缺口，
   必须先补。整体收益中位数（13 min）的置信度偏低，建议把「门禁」写成硬前置。

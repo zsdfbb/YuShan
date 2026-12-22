@@ -1,6 +1,9 @@
 //! 本模块只算「取哪些行」，文案一律由调用方拼；head 的单行成本不含换行且至少留 1 行，tail 含换行且可为 0 行 —— 两者刻意不同，勿统一。
 
 use std::borrow::Cow;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
 
 /// 输出保留的最大行数（与 read / bash 一致）。
 pub const MAX_LINES: usize = 2000;
@@ -220,6 +223,233 @@ pub fn head_tail(text: &str, max_lines: usize, max_bytes: usize, head_bytes: usi
         total_lines,
         shown_lines: head_lines_shown + tail_trunc.shown_lines,
     }
+}
+
+/// 流式读文件头尾有限字节：结果与「整份读进来再调 [`head_tail`]」逐字段相同，内存只驻留头尾预算。
+pub fn read_head_tail(
+    path: &Path,
+    max_lines: usize,
+    max_bytes: usize,
+    head_bytes: usize,
+) -> io::Result<HeadTail> {
+    let (total_lines, total_bytes) = scan_lines_and_bytes(path)?;
+    head_tail_of(
+        path,
+        total_lines,
+        total_bytes,
+        max_lines,
+        max_bytes,
+        head_bytes,
+    )
+}
+
+/// 已数完行与字节后的主体：预算算式与 [`head_tail`] 逐行一致，只是两段从文件读。
+fn head_tail_of(
+    path: &Path,
+    total_lines: usize,
+    total_bytes: usize,
+    max_lines: usize,
+    max_bytes: usize,
+    head_bytes: usize,
+) -> io::Result<HeadTail> {
+    // 全放得下 ⇒ 与 `head_tail` 的快路径同形：头部即全文，跳过量恒为 0。
+    if total_lines <= max_lines && total_bytes <= max_bytes {
+        return Ok(HeadTail {
+            head: std::fs::read_to_string(path)?,
+            tail: String::new(),
+            omitted_lines: 0,
+            omitted_bytes: 0,
+            total_lines,
+            shown_lines: total_lines,
+        });
+    }
+
+    let head_budget = head_bytes.min(max_bytes);
+    let tail_budget = max_bytes - head_budget;
+    let head_line_budget = max_lines
+        .saturating_mul(head_budget)
+        .checked_div(max_bytes)
+        .unwrap_or(0);
+    let tail_line_budget = max_lines - head_line_budget;
+
+    let mut file = File::open(path)?;
+    // 尾部先定：尾部的起点即头部可用的行数上界 ⇒ 头尾绝不重叠。
+    let tail_lines = read_tail_lines(&mut file, total_bytes as u64, tail_budget)?;
+    let tail_trunc = tail_of_lines(&tail_lines, total_lines, tail_line_budget);
+    let tail_start = total_lines - tail_trunc.shown_lines;
+
+    let head_line_cap = head_line_budget.min(tail_start);
+    let head_snippet = read_head_lines(&mut file, head_line_cap, head_budget)?;
+    let head_refs: Vec<&str> = head_snippet.iter().map(String::as_str).collect();
+    let head_trunc = head_lines(&head_refs, head_line_cap, head_budget);
+    let head_shown = trim_head_to_budget(
+        &head_refs,
+        head_trunc.shown_lines.min(head_line_cap),
+        head_budget,
+    );
+
+    let head_is_prefix = head_shown == 0 && head_line_cap >= 1;
+    let head = if head_is_prefix {
+        prefix_within_budget(head_refs[0], head_budget).to_string()
+    } else {
+        head_refs[..head_shown].join("\n")
+    };
+    let head_lines_shown = if head_is_prefix { 1 } else { head_shown };
+    let omitted_bytes = total_bytes.saturating_sub(head.len() + tail_trunc.content.len());
+
+    Ok(HeadTail {
+        head,
+        tail: tail_trunc.content,
+        omitted_lines: tail_start - head_lines_shown,
+        omitted_bytes,
+        total_lines,
+        shown_lines: head_lines_shown + tail_trunc.shown_lines,
+    })
+}
+
+/// 流式数行与总字节（内存 O(1)）：行数口径同 `str::lines()`，同时校验 UTF-8（错同 `read_to_string`）。
+fn scan_lines_and_bytes(path: &Path) -> io::Result<(usize, usize)> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut buf = [0u8; 64 * 1024];
+    let (mut newlines, mut total) = (0usize, 0usize);
+    let mut last = 0u8;
+    // 块边界可能切碎多字节序列 ⇒ 至多留 3 字节到下一块一起校验。
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        newlines += buf[..n].iter().filter(|&&b| b == b'\n').count();
+        last = buf[n - 1];
+        carry.extend_from_slice(&buf[..n]);
+        let incomplete = match std::str::from_utf8(&carry) {
+            Ok(_) => None,
+            Err(e) if e.error_len().is_none() => Some(e.valid_up_to()),
+            Err(_) => return Err(invalid_utf8()),
+        };
+        match incomplete {
+            None => carry.clear(),
+            Some(at) => {
+                carry.drain(..at);
+            }
+        };
+    }
+    if !carry.is_empty() {
+        return Err(invalid_utf8());
+    }
+    // 末尾无 `\n` 的片段也算一行；空文件 0 行。
+    let total_lines = if total > 0 && last != b'\n' {
+        newlines + 1
+    } else {
+        newlines
+    };
+    Ok((total_lines, total))
+}
+
+/// 读头部至多 `want` 行（先回到文件头），累计内容字节越过头预算即停（多读的那一行是余量）。
+fn read_head_lines(file: &mut File, want: usize, budget: usize) -> io::Result<Vec<String>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(file);
+    let mut lines: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
+    let mut buf = String::new();
+    while lines.len() < want {
+        buf.clear();
+        if reader.read_line(&mut buf)? == 0 {
+            break;
+        }
+        // 去掉行尾换行与 `\r\n` 的 `\r`；无 `\n` 收尾的片段不动 `\r`（同 `str::lines()`）。
+        let line = match buf.strip_suffix('\n') {
+            Some(rest) => rest.strip_suffix('\r').unwrap_or(rest),
+            None => &buf,
+        };
+        bytes += line.len();
+        lines.push(line.to_string());
+        if bytes > budget {
+            break;
+        }
+    }
+    Ok(lines)
+}
+
+/// 从文件尾读完整行：返回能放进 `budget` 的最后若干行；不足则扩块重读（内存 O(预算) + 余量）。
+fn read_tail_lines(file: &mut File, file_len: u64, budget: usize) -> io::Result<Vec<String>> {
+    let mut chunk = (budget + 8 * 1024).min(file_len.max(1) as usize);
+    loop {
+        let from = file_len.saturating_sub(chunk as u64);
+        let mut buf = vec![0u8; (file_len - from) as usize];
+        file.seek(SeekFrom::Start(from))?;
+        file.read_exact(&mut buf)?;
+        // 起点落在行中间 ⇒ 丢掉那半个行，只在完整行上判定。
+        let start = if from == 0 {
+            0
+        } else {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(at) => at + 1,
+                None => {
+                    chunk = chunk.saturating_mul(2);
+                    continue;
+                }
+            }
+        };
+        let text = std::str::from_utf8(&buf[start..]).map_err(|_| invalid_utf8())?;
+        let (fits, bounded) = tail_fit_lines(text, budget);
+        // 未撞上限且还没读到文件头 ⇒ 更前面的行可能放得下，扩块重读。
+        if bounded || from == 0 {
+            return Ok(fits);
+        }
+        chunk = chunk.saturating_mul(2);
+    }
+}
+
+/// 从尾往前收行，成本口径同 [`tail`]（单行含换行）；`bounded` 表示已撞到上限（含已到文件头）。
+fn tail_fit_lines(text: &str, budget: usize) -> (Vec<String>, bool) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut used = 0usize;
+    let mut take = 0usize;
+    let mut bounded = false;
+    for line in lines.iter().rev() {
+        let cost = line.len() + 1;
+        if used + cost > budget {
+            bounded = true;
+            break;
+        }
+        used += cost;
+        take += 1;
+    }
+    let from = lines.len() - take;
+    (
+        lines[from..].iter().map(|s| s.to_string()).collect(),
+        bounded,
+    )
+}
+
+/// 尾段判定直接作用在行列表上：行数闸与 [`tail`] 同口径，字节闸已由 [`tail_fit_lines`] 施加；`join` 只产出 `content`。
+fn tail_of_lines(lines: &[String], total_lines: usize, max_lines: usize) -> Truncation {
+    let byte_start = total_lines.saturating_sub(lines.len());
+    let line_start = total_lines.saturating_sub(max_lines);
+    let start = byte_start.max(line_start);
+    let hit = if byte_start >= line_start {
+        Limit::Bytes
+    } else {
+        Limit::Lines
+    };
+    Truncation {
+        content: lines[start - byte_start..].join("\n"),
+        hit: Some(hit),
+        total_lines,
+        shown_lines: total_lines - start,
+    }
+}
+
+/// 与 `read_to_string` 的非法 UTF-8 同种的错误。
+fn invalid_utf8() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "stream did not contain valid UTF-8",
+    )
 }
 
 /// 取文本的**前缀**：长度不超过 `budget` 字节，切点回退到字符边界以免切碎多字节字符。
@@ -750,5 +980,376 @@ mod tests {
         assert_eq!(out.len(), GREP_MAX_LINE_CHARS * 3);
 
         // 变异：把字符闸改成字节闸（`text.len() > max_chars`）→ 只剩 166 个字 → 红。
+    }
+
+    // ---------- read_head_tail：与「整份读进来再 head_tail」逐字段相同 ----------
+
+    /// 建一个并行安全的临时文件（进程 id + 原子序号），返回路径；调用方负责写入内容。
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ys-tool-truncate-{tag}-{}-{n}.txt",
+            std::process::id()
+        ))
+    }
+
+    /// 写入夹具并返回路径（调用方负责删除）。
+    fn write_temp(tag: &str, text: &str) -> std::path::PathBuf {
+        let path = temp_path(tag);
+        std::fs::write(&path, text).expect("写临时文件");
+        path
+    }
+
+    /// 写入夹具并断言 `read_head_tail` 与「整份读 + head_tail」逐字段相同。
+    fn assert_equivalent(
+        tag: &str,
+        text: &str,
+        max_lines: usize,
+        max_bytes: usize,
+        head_bytes: usize,
+    ) {
+        let path = write_temp(tag, text);
+        let got = read_head_tail(&path, max_lines, max_bytes, head_bytes);
+        let want = head_tail(text, max_lines, max_bytes, head_bytes);
+        let _ = std::fs::remove_file(&path);
+        let got = got.expect("read_head_tail 不应报错");
+        assert_eq!(got, want, "夹具 {tag} 与 head_tail 不一致");
+    }
+
+    /// 多组参数在同一个夹具上都要等价 —— 预算组合不得改变语义。
+    fn assert_equivalent_all_budgets(tag: &str, text: &str) {
+        let budgets = [
+            (MAX_LINES, MAX_BYTES, MAX_BYTES / 4),
+            (MAX_LINES, MAX_BYTES, MAX_BYTES / 2),
+            (10, 200, 50),
+            (3, 60, 20),
+            (1, 40, 40),
+            (0, MAX_BYTES, MAX_BYTES / 4),
+            (5, 30, 30),
+        ];
+        for (ml, mb, hb) in budgets {
+            assert_equivalent(tag, text, ml, mb, hb);
+        }
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_on_long_file() {
+        let lines: Vec<String> = (0..500)
+            .map(|i| format!("{i:03}{}", "y".repeat(197)))
+            .collect();
+        let text = lines.join("\n");
+        assert_equivalent_all_budgets("long", &text);
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_without_trailing_newline() {
+        let lines: Vec<String> = (0..300)
+            .map(|i| format!("row-{i}-{}", "z".repeat(40)))
+            .collect();
+        let text = lines.join("\n");
+        assert!(!text.ends_with('\n'));
+        assert_equivalent_all_budgets("no-trailing-nl", &text);
+
+        // 有尾随换行时行数口径不变（`lines()` 不多算一行），跳过量差 1 字节。
+        let mut with_nl = text.clone();
+        with_nl.push('\n');
+        assert_equivalent_all_budgets("trailing-nl", &with_nl);
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_on_oversized_single_line() {
+        // 100 KiB 单行、无换行 ⇒ 首行放不进头部预算 ⇒ 走 prefix_within_budget 分支。
+        let text = "x".repeat(100 * 1024);
+        assert_equivalent_all_budgets("one-big-line", &text);
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_on_cjk_content() {
+        let lines: Vec<String> = (0..400)
+            .map(|i| format!("第{i}行：{}", "中文内容测试".repeat(3)))
+            .collect();
+        assert_equivalent_all_budgets("cjk", &lines.join("\n"));
+
+        // 单行 CJK 超预算 ⇒ 前缀必须落在字符边界上。
+        assert_equivalent_all_budgets("cjk-one-line", &"中".repeat(20_000));
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_on_empty_file() {
+        assert_equivalent_all_budgets("empty", "");
+        let path = temp_path("empty-explicit");
+        std::fs::write(&path, "").expect("写空文件");
+        let got = read_head_tail(&path, MAX_LINES, MAX_BYTES, MAX_BYTES / 4).expect("读空文件");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            got,
+            HeadTail {
+                head: String::new(),
+                tail: String::new(),
+                omitted_lines: 0,
+                omitted_bytes: 0,
+                total_lines: 0,
+                shown_lines: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_on_small_file_fast_path() {
+        assert_equivalent(
+            "small",
+            "just one line",
+            MAX_LINES,
+            MAX_BYTES,
+            MAX_BYTES / 4,
+        );
+        assert_equivalent(
+            "small-multi",
+            "a\nb\nc",
+            MAX_LINES,
+            MAX_BYTES,
+            MAX_BYTES / 4,
+        );
+        // 恰好放得下（等号边界）也必须走快路径。
+        assert_equivalent("small-exact", "ab\ncd", 2, 5, 1);
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_on_crlf() {
+        let lines: Vec<String> = (0..300)
+            .map(|i| format!("crlf-{i}-{}", "q".repeat(30)))
+            .collect();
+        let text = lines.join("\r\n");
+        assert_equivalent_all_budgets("crlf", &text);
+
+        // 单独的 `\r` 不算换行（与 `str::lines()` 一致），且必须原样保留在行内。
+        assert_equivalent_all_budgets("cr-only", &"a\rb\rc\n".repeat(50));
+
+        // 尾部没有 `\n` 时行尾的 `\r` 不得被去掉。
+        assert_equivalent_all_budgets("cr-tail", &format!("{}\r", "line\n".repeat(40)));
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_on_exact_budgets() {
+        // 行数恰好 = max_lines；字节恰好 = max_bytes。
+        let lines = lines_of(4, 5);
+        let text = lines.join("\n");
+        assert_equivalent("exact-lines", &text, 4, MAX_BYTES, MAX_BYTES / 4);
+        assert_equivalent("exact-lines-neg", &text, 4, 23, 10);
+        assert_equivalent("exact-bytes", &text, MAX_LINES, text.len(), 10);
+
+        // 行数恰好等于分摊后的头行数预算（头尾各拿整行）。
+        assert_equivalent("exact-head-lines", &text, 8, 24, 12);
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_on_byte_counts_from_stream() {
+        // 流式累加的字节数与 `metadata().len()` 同值：filesystem 层拿到的是真实写入长度。
+        let path = temp_path("stream-bytes");
+        let text = "abc\ndef\n".repeat(100);
+        std::fs::write(&path, &text).expect("写文件");
+        let (lines, bytes) = scan_lines_and_bytes(&path).expect("扫描");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(bytes, text.len(), "流式字节数必须等于文件真实长度");
+        assert_eq!(
+            lines,
+            text.lines().count(),
+            "流式行数必须等于 `str::lines()` 的口径"
+        );
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_when_the_last_line_is_blank() {
+        // 末行是空行：`str::lines()` 会切出一个 `""` ⇒ 尾段行列表的末元素为空串。
+        assert_equivalent("blank-tail-min", "a\nb\n\n", 1, 1, 0);
+
+        let lines: Vec<String> = (0..3000)
+            .map(|i| format!("row-{i}-{}", "p".repeat(30)))
+            .collect();
+        let base = lines.join("\n");
+        assert_equivalent_all_budgets("blank-tail-one", &format!("{base}\n\n"));
+        assert_equivalent_all_budgets("blank-tail-two", &format!("{base}\n\n\n"));
+        assert_equivalent_all_budgets("blank-mid", &format!("{base}\n\n{base}"));
+        assert_equivalent_all_budgets("blank-leading", &format!("\n\n{base}"));
+        assert_equivalent_all_budgets("blank-only", &"\n".repeat(500));
+
+        // 交付预算下也得对齐（行数闸与字节闸同时生效）。
+        assert_equivalent(
+            "blank-tail-budget",
+            &format!("{base}\n\n"),
+            MAX_LINES,
+            MAX_BYTES,
+            MAX_BYTES / 4,
+        );
+    }
+
+    #[test]
+    fn read_head_tail_tail_cost_includes_the_newline() {
+        // 短行各 4 字节、预算 10 ⇒ 含换行的单行成本 5 ⇒ 只容得下 2 行；不计换行会错收 3 行。
+        let lines = lines_of(4, 4);
+        let text = lines.join("\n");
+        assert_equivalent("tail-cost-newline", &text, 3, 25, 15);
+        let got = read_head_tail(&write_temp("tail-cost-newline-explicit", &text), 3, 25, 15)
+            .expect("读取");
+        assert_eq!(head_tail(&text, 3, 25, 15), got);
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_when_max_bytes_is_zero() {
+        // `max_bytes = 0` ⇒ 行预算的除法不得 panic，且必须与 `head_tail` 逐字段一致。
+        let lines = lines_of(20, 6);
+        let text = lines.join("\n");
+        for (ml, hb) in [(10, 0usize), (10, 5), (0, 0), (3, 100)] {
+            assert_equivalent("zero-bytes", &text, ml, 0, hb);
+        }
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_on_an_evenly_sized_file() {
+        // 8 字节对齐的夹具让尾部最后一个完整行恰好在块边界，扩块逻辑不得漏读。
+        let lines: Vec<String> = (0..12)
+            .map(|i| format!("r{i}-L{}{}", "w".repeat(i % 7), "0123456789"))
+            .collect();
+        let text = lines.join("\n");
+        assert_equivalent_all_budgets("even-sizes", &text);
+        assert_equivalent("even-sizes-exact", &text, 12, text.len() + 1, 8);
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_on_a_zeroed_file() {
+        // 全 NUL 开头：流式字节计数不得把 NUL 当截断。
+        let text = format!("{}\n{}\n", "\0".repeat(40), "z".repeat(40));
+        let path = write_temp("nul-head", &text);
+        let got = read_head_tail(&path, 1, 40, 20).expect("读取");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(got, head_tail(&text, 1, 40, 20));
+    }
+
+    #[test]
+    fn read_head_tail_matches_head_tail_on_extreme_budgets() {
+        let lines: Vec<String> = (0..40)
+            .map(|i| format!("L{i}-{}", "v".repeat(i % 11)))
+            .collect();
+        let text = format!("{}\n\n", lines.join("\n"));
+        // 行数 0 / 头预算 0 / 头预算超过总预算，三种边界一并在同一夹具上比。
+        for (ml, mb, hb) in [
+            (0, 500, 100),
+            (5, 500, 0),
+            (5, 100, 10_000),
+            (1, 1, 0),
+            (40, 1, 1),
+        ] {
+            assert_equivalent("extreme", &text, ml, mb, hb);
+        }
+    }
+
+    /// **差分 fuzz**：随机文本 × 随机预算，`read_head_tail` 必须与 `head_tail(整份读)` 逐字段相同。
+    #[test]
+    fn read_head_tail_differential_fuzz_matches_head_tail() {
+        let mut rng = Lcg::new(0x5EED_1234);
+        let alphabets = [
+            "ab",
+            "abcdefgh",
+            "a\nb\n\n",
+            "中文一行\n",
+            "x\r\n",
+            "\n",
+            "z",
+        ];
+        let mut cases = 0usize;
+        for round in 0..400 {
+            let alphabet = alphabets[(rng.next() as usize) % alphabets.len()];
+            let chars: Vec<char> = alphabet.chars().collect();
+            // 第 0 轮用空文本（空文件的差分覆盖）。
+            let len = if round == 0 {
+                0
+            } else {
+                1 + (rng.next() as usize) % 160
+            };
+            let mut text: String = (0..len)
+                .map(|_| chars[(rng.next() as usize) % chars.len()])
+                .collect();
+            // 每 10 轮插一行超长单行（局部预算舷讨不过来）。
+            if round % 10 == 9 {
+                text.push_str(&"长".repeat(64));
+            }
+            let budgets = [
+                (MAX_LINES, MAX_BYTES, MAX_BYTES / 4),
+                (
+                    rng.next() as usize % 8,
+                    rng.next() as usize % 300,
+                    rng.next() as usize % 300,
+                ),
+                (rng.next() as usize % 4, 0, rng.next() as usize % 40),
+                (
+                    1 + rng.next() as usize % 6,
+                    1 + rng.next() as usize % 60,
+                    rng.next() as usize % 80,
+                ),
+                // 头预算超过总预算（必须被 min 夹住）。
+                (rng.next() as usize % 12, 1 + rng.next() as usize % 40, 200),
+            ];
+            let path = temp_path(&format!("fuzz-{round}"));
+            std::fs::write(&path, &text).expect("写临时文件");
+            for (ml, mb, hb) in budgets {
+                let got = read_head_tail(&path, ml, mb, hb).expect("read_head_tail 不应报错");
+                let want = head_tail(&text, ml, mb, hb);
+                assert_eq!(got, want, "fuzz 文本 {text:?} 预算 ({ml},{mb},{hb}) 不一致");
+                cases += 1;
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        assert!(cases >= 2000, "fuzz 至少要跑开 2000 组，实际 {cases}");
+    }
+
+    /// 线性同余发生器：固定种子 ⇒ 失败可复现，且零依赖。
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            self.0 >> 33
+        }
+    }
+
+    #[test]
+    fn read_head_tail_reports_an_error_for_missing_file() {
+        let path = temp_path("missing");
+        let err = read_head_tail(&path, MAX_LINES, MAX_BYTES, MAX_BYTES / 4).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn read_head_tail_rejects_invalid_utf8_like_read_to_string() {
+        let path = temp_path("bad-utf8");
+        std::fs::write(&path, [b'a', 0xff, b'b']).expect("写文件");
+        let err = read_head_tail(&path, MAX_LINES, MAX_BYTES, MAX_BYTES / 4).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// M3b：实现不读 `metadata().len()`（字节账全取自流式那一遍）⇒ 无法构造「元数据不准」夹具。
+    #[test]
+    fn read_head_tail_never_relies_on_metadata_len() {
+        let path = temp_path("no-metadata");
+        let text = "ab\ncd\nef\n".repeat(30);
+        std::fs::write(&path, &text).expect("写文件");
+        let meta_len = std::fs::metadata(&path).expect("元数据").len() as usize;
+        let (lines, bytes) = scan_lines_and_bytes(&path).expect("扫描");
+        let got = read_head_tail(&path, 4, 20, 10).expect("读取");
+        let _ = std::fs::remove_file(&path);
+        let want = head_tail(&text, 4, 20, 10);
+        assert_eq!(meta_len, bytes, "流式字节数必须等于文件真实长度");
+        assert_eq!(lines, text.lines().count(), "流式行数口径同 `str::lines()`");
+        assert_eq!(got, want, "即使文件名元数据不参与，结果也必须一致");
     }
 }

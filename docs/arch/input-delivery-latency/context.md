@@ -239,7 +239,7 @@ YuShan 把「投递」塞进了回合语义内部（`Request::Prompt` = 一个�
 - **先解 Q1**（S2 vs S3）：它决定改动面是「接上已有的 `Steer` 生产者」（小）
   还是「给 `Boundary` 加第三格 + 新增 `nextTurn` 投递路径」（中）。
 - **优先复用既有桶**：`docs/arch/hooks-and-plugins/notes.md:81` 的准入规则要求
-  「落既有桶则复用」⇒ 评估 ADR-0014（`docs/design-plans/2026-09-15-follow-up.md`）的落地，
+  「落既有桶则复用」⇒ 评估 ADR-0014（`docs/design-plans/completed/2026-09-15-follow-up.md`）的落地，
   而不是新造通路。
 - **同步修 `docs/TODO.md` §B**：Follow-up 条目当前只记「代码零落地」，
   应补上「回合中输入无中途投递通路」这一根因指针。

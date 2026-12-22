@@ -5,7 +5,7 @@ use std::time::UNIX_EPOCH;
 
 use ys_core::{EffortLevel, Message};
 use ys_model::Model;
-use ys_protocol::SessionSummary;
+use ys_protocol::{SessionSummary, SharedHistory};
 use ys_session::SessionMeta;
 
 use crate::config::Config;
@@ -565,8 +565,8 @@ pub struct ResumedSession {
     pub thinking_visible: bool,
     /// 目标会话 meta 的工作树路径；`None` = 未绑定工作树（回共享工作区），**绝不**回退成调用方 cwd（那会静默扩大可写根）。
     pub workspace: Option<PathBuf>,
-    /// 目标会话的完整历史（`app_loop` 随 `SessionResumed` 交给 UI 回放）。
-    pub history: Vec<Message>,
+    /// 目标会话的完整历史（`app_loop` 随 `SessionResumed` 交给 UI 回放）；共享句柄，不复制。
+    pub history: SharedHistory,
     /// 目标会话 meta 记录的角色名（`None` = general）；`app_loop` 据此判恢复判据。
     pub agent: Option<String>,
 }
@@ -629,7 +629,7 @@ pub async fn resume_session(
     let summary = session_summary(&path, meta.as_ref());
     let thinking_visible = meta.as_ref().map(|m| m.thinking_visible).unwrap_or(false);
     let workspace = meta.as_ref().and_then(|m| m.workspace.clone());
-    let history = wiring.session_messages().to_vec();
+    let history = SharedHistory::new(wiring.shared_messages());
     let mut lines = vec![format!("Resumed session: {}", summary.id)];
     if let Some(recovery) = recovery {
         lines.push(session_recovery_notice(recovery));
@@ -2350,6 +2350,65 @@ mod tests {
             *factory_saw.lock().unwrap(),
             vec![Some(EffortLevel::Max)],
             "候选模型必须在目标档位下构建（变异：build_candidate_model 传 None ⇒ 变红）"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// **零拷贝**：运行期 `/resume` 交给 `SessionResumed` 的 history 必须是会话历史的**同一份 Arc**（复制整份历史会使本用例变红）。
+    #[tokio::test]
+    async fn resume_session_history_shares_session_arc() {
+        let dir = temp_dir("resume_history_arc");
+
+        let target_path = dir.join("target.jsonl");
+        let mut meta = SessionMeta::new(0);
+        meta.provider = Some("deepseek".into());
+        meta.model = Some("deepseek-chat".into());
+        let msg = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "目标会话的一条".into(),
+            }],
+        };
+        std::fs::write(
+            &target_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&meta).unwrap(),
+                serde_json::to_string(&msg).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let mut wiring = Wiring::persistent_new(None, Box::new(CollectingSink::new()), dir.clone())
+            .await
+            .unwrap();
+
+        let mut cfg = {
+            let _guard = crate::test_env::env_lock();
+            Config::blank()
+        };
+        cfg.provider = Some("deepseek".into());
+        cfg.api_base = Some("https://api.deepseek.com".into());
+        cfg.api_key = Some("sk-test".into());
+        cfg.model = "deepseek-chat".into();
+        cfg.set_model_factory(|cfg| {
+            if cfg.api_base.is_some() && cfg.api_key.is_some() {
+                Some(Box::new(DummyModel) as Box<dyn Model>)
+            } else {
+                None
+            }
+        });
+        let (state, state_dir) = test_state();
+
+        let (lines, resumed) = resume_session(&mut cfg, &mut wiring, &state, "target").await;
+
+        let resumed = resumed.unwrap_or_else(|| panic!("应成功恢复：{lines:?}"));
+        assert_eq!(resumed.history.len(), 1, "history 应含目标会话的消息");
+        assert!(
+            std::sync::Arc::ptr_eq(resumed.history.arc(), &wiring.shared_messages()),
+            "运行期 /resume 的 history 必须是会话的同一份 Arc（变异：复制整份历史 ⇒ 变红）"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

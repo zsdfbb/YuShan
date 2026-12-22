@@ -7,7 +7,7 @@
 > 前置产物（都在本仓，**已定案**）：
 > - [`../hooks-and-plugins/`](../hooks-and-plugins/) —— todo 作为 **plugin 装配缝的试金石**（ADR-0021）
 > - [`../subagent/`](../subagent/) —— subagent 派发（ADR-0022）
-> - [`../../design-plans/2026-09-15-follow-up.md`](../../design-plans/2026-09-15-follow-up.md) —— 追问（**设计完，未实现**）
+> - [`../../design-plans/completed/2026-09-15-follow-up.md`](../../design-plans/completed/2026-09-15-follow-up.md) —— 追问（**设计完，未实现**）
 >
 > **结论先行：这不是 v1 的增量，是换了问题类别。** v1 问「缝在哪」（**能力装配**）；本文问「谁推进、状态活多久」
 > （**控制流 + 状态**）。而 v1 给 todo 定的状态位置 —— **对话上下文**（ADR-0021 决策 5）—— **恰好是长程任务里最先消失的地方**。
@@ -91,7 +91,7 @@
 （`basic.rs:114-133`）⇒ **回合结束，控制权回到 `app_loop`**。
 
 > ⇒ 「长寿」只能靠**多回合**实现，**不能**靠单回合堆轮数。而「多回合」今天的唯一机制是
-> **follow-up** —— 它**设计完了但没实现**，且默认**关**、上限默认 **1**（`design-plans/2026-09-15-follow-up.md:89`）。
+> **follow-up** —— 它**设计完了但没实现**，且默认**关**、上限默认 **1**（`design-plans/completed/2026-09-15-follow-up.md:89`）。
 
 ---
 
@@ -104,7 +104,7 @@
 | **轮**（Round） | 回合内一次「模型调用 +（可能的）工具执行」 | `basic.rs` `loop`（`:89`） | 否 | ✅ |
 | **回合**（Turn） | 一次输入 → 一个最终回答 | `run_turn`（`basic.rs:44`） | 否 | ✅ |
 | **压缩**（Compaction） | 轮边界的上下文家务 | Step 4b（`basic.rs:134`） | 否 | ✅ |
-| **追问**（Follow-up） | **回合之间**、**系统**发起 | `app_loop`（`design-plans/2026-09-15-follow-up.md:49-63`） | **是** | ❌ **未实现** |
+| **追问**（Follow-up） | **回合之间**、**系统**发起 | `app_loop`（`drive_follow_ups`，`design-plans/completed/2026-09-15-follow-up.md`） | **是** | ✅ **已实现** |
 
 `app_loop.rs` 的 `Request::Prompt` 臂今天**就是一个回合**（`app_loop.rs:101-159`）；follow-up 的设计是
 把它包进 `while let Some(msg) = pending.take()` 循环 —— **这是闭环唯一已设计好的落点**。
@@ -180,7 +180,7 @@
 
 ### 异常 / 边界
 
-- **无限套娃**：follow-up 触发 follow-up（`design-plans/2026-09-15-follow-up.md:88-93` 的护栏 ①，上限默认 1 ⇒
+- **无限套娃**：follow-up 触发 follow-up（`design-plans/completed/2026-09-15-follow-up.md:88-93` 的护栏 ①，上限默认 1 ⇒
   长程闭环需要**更高的上限**，护栏要重新设计）。
 - **状态分叉**：模型改写 todo 列表时**丢掉**某项（「每次传完整列表」语义下，漏传 = 删除）。
 - **并行写冲突**：D17 并行派发时，N 个子 agent 各自的 todo 互不可见。
@@ -304,7 +304,7 @@ Q5′ 再摘一个 `todo` ⇒ **被摘的两项必须都是后缀**，否则前�
 
 ### 8.4 follow-up 的护栏必须重设计
 
-`design-plans/2026-09-15-follow-up.md:88-93` 的三样护栏是为「commit 后同步文档」设的：
+`design-plans/completed/2026-09-15-follow-up.md:88-93` 的三样护栏是为「commit 后同步文档」设的：
 
 | 护栏 | 原设计 | 长程闭环需要 |
 |---|---|---|
@@ -360,7 +360,7 @@ Q5′ 再摘一个 `todo` ⇒ **被摘的两项必须都是后缀**，否则前�
 
 - [`../hooks-and-plugins/`](../hooks-and-plugins/) —— v1：todo 作为 plugin 试金石（ADR-0021 + `design.md` + `review.md`）
 - [`../subagent/`](../subagent/) —— subagent 派发（ADR-0022 + `design.md` + `research.md`）
-- [`../../design-plans/2026-09-15-follow-up.md`](../../design-plans/2026-09-15-follow-up.md) —— 追问（**闭环唯一已设计的落点**）
+- [`../../design-plans/completed/2026-09-15-follow-up.md`](../../design-plans/completed/2026-09-15-follow-up.md) —— 追问（**闭环唯一已设计的落点**）
 - [`../../extension-points.md`](../../extension-points.md) —— 判断链（§4.3 的依据）
 - [`../../CONTEXT.md`](../../CONTEXT.md) —— 术语：轮 / 回合 / 追问 / 压缩
 - Plan-and-Act（[arXiv 2503.09572](https://www.alphaxiv.org/abs/2503.09572)）｜[Long-Horizon Agent Planning 综述](https://www.emergentmind.com/topics/long-horizon-agent-planning)

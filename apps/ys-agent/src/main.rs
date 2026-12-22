@@ -1,5 +1,6 @@
 //! 入口：模式分发（TUI / `-p` / `--json`）+ 接线器组装；TUI 的 UI 循环必须跑在**无 runtime 上下文**的线程上（它用 `blocking_send`）。
 
+mod agent_loop_service;
 mod app_loop;
 mod assembly;
 mod backgrounds;
@@ -13,6 +14,7 @@ mod help;
 mod init;
 mod logging;
 mod memory_inject;
+mod plugin_assembly;
 mod post_turn;
 mod prompt;
 mod provider;
@@ -1283,19 +1285,48 @@ where
 }
 
 /// 组装无状态 agent：会话 / 事件出口 / 模型经端口传入，工具表与 `limits` 必须由调用方装配后传入否则无法被测住。
+#[cfg(test)]
 pub(crate) fn build_agent(
     system_prompt: String,
     workspace: PathBuf,
     tools: Vec<Box<dyn Tool>>,
     limits: ys_component::RunLimits,
 ) -> Result<Agent, BuildError> {
-    AgentBuilder::new()
+    build_agent_with_loop(system_prompt, workspace, tools, limits, None)
+}
+
+/// 同 [`build_agent`]，但接受 `agent-loop` 服务产出的工厂；`None` ⇒ 不调 setter，`AgentBuilder` 回落 `BasicLoop`。
+pub(crate) fn build_agent_with_loop(
+    system_prompt: String,
+    workspace: PathBuf,
+    tools: Vec<Box<dyn Tool>>,
+    limits: ys_component::RunLimits,
+    loop_factory: Option<std::sync::Arc<dyn crate::agent_loop_service::AgentLoopFactory>>,
+) -> Result<Agent, BuildError> {
+    let mut builder = AgentBuilder::new()
         .tools(tools)
         .system_prompt(system_prompt)
         .working_dir(workspace.clone(), workspace)
         .approval(ys_tool::AutoApprove)
-        .limits(limits)
-        .build()
+        .limits(limits);
+    if let Some(factory) = loop_factory {
+        builder = builder.agent_loop(BoxedLoop(factory.build()));
+    }
+    builder.build()
+}
+
+/// `Box<dyn AgentLoop>` 的薄包装（`AgentBuilder::agent_loop` 收 `impl AgentLoop + 'static`）。
+struct BoxedLoop(Box<dyn ys_loop::AgentLoop>);
+
+#[async_trait::async_trait]
+impl ys_loop::AgentLoop for BoxedLoop {
+    async fn run_turn(
+        &self,
+        input: ys_loop::AgentInput,
+        ctx: &mut ys_component::RuntimeContext<'_>,
+    ) -> Result<ys_loop::RunResult, ys_loop::LoopError> {
+        self.0.run_turn(input, ctx).await
+    }
 }
 
 /// 从 [`Config`] 解析执行限制：必须在 provider/model 恢复**之后**调（`context_window()` 按 `config.model` 查表，`RunLimits` 是 `#[non_exhaustive]`，只能 `default()` + 字段赋值）。
@@ -1308,8 +1339,10 @@ fn resolve_limits(config: &config::Config) -> ys_component::RunLimits {
     // 回合级工具结果预算取有效窗口的 1/4；`0` 会关闭闸门，故必须显式设非零。
     limits.max_turn_tool_result_tokens = config.effective_context_window() / 4;
     // A4 / A6 的应用默认值：库面默认 0（关闭）⇒ 老调用方逐字节不变；app 侧走配置的 12 / 60。
+    // A4 / A6 / 重复批的应用默认值：库面默认 0（关闭）⇒ 老调用方逐字节不变；app 侧走配置的 12 / 60 / 3。
     limits.batch_nudge_at_tool_calls = config.batch_nudge_at_tool_calls();
     limits.soft_round_advice_at = config.soft_round_advice_at();
+    limits.repeat_nudge_at = config.repeat_nudge_at();
     // 流中断重试：适配器因已吐 delta 拒绝重试，但循环层能发 `ModelStreamDiscarded` 让消费端丢弃本轮增量再重发同一请求（失败分支不 append ⇒ 会话幂等）。
     limits.stream_interrupt_retries = config.stream_interrupt_retries();
     limits
@@ -2676,7 +2709,7 @@ fn resume_replay(wiring: &Wiring, resuming: bool) -> Option<Outbound<CodingView>
     Some(Outbound::SessionResumed {
         summary: capabilities::session_summary(path, meta),
         thinking_visible: meta.map(|m| m.thinking_visible).unwrap_or(false),
-        history: wiring.session_messages().to_vec(),
+        history: ys_protocol::SharedHistory::new(wiring.shared_messages()),
     })
 }
 
@@ -3648,6 +3681,22 @@ struct StartupAssembly {
     backgrounds: Option<BackgroundContext>,
 }
 
+/// 装配期插件折表（需 tokio runtime）：三家 adapter 插件贡献网侧两条 + `todo` + `remember`，`App` 用完即弃。
+fn fold_plugins(
+    factory: &assembly::AgentFactory,
+    todo: &std::sync::Arc<ys_tools_todo::TodoStore>,
+    memory: Option<&std::sync::Arc<ys_tools_memory::MemoryStore>>,
+    rt: &tokio::runtime::Handle,
+) -> Result<crate::plugin_assembly::PluginTools, Box<dyn std::error::Error>> {
+    Ok(rt.block_on(crate::plugin_assembly::fold_plugin_tools(
+        crate::plugin_assembly::PluginInputs {
+            web: factory.web(),
+            todo,
+            memory: memory.map(|store| (store, factory.session_slot())),
+        },
+    ))?)
+}
+
 /// 装配工厂与 agent（工具表 / `working_dir` / system prompt 三者同源于 `workspace`），并汇总启动期提示。
 #[allow(clippy::too_many_arguments)]
 fn assemble_startup(
@@ -3665,6 +3714,7 @@ fn assemble_startup(
     no_sandbox: bool,
     channel: Option<&str>,
     paths: &ys_config::ConfigPaths,
+    rt: &tokio::runtime::Handle,
 ) -> Result<StartupAssembly, Box<dyn std::error::Error>> {
     let workspace = config.cwd.clone();
     // web 配置与模型配置无关：搜索后端取自 `config.toml` 的 `websearch` 段，落盘目录来自 `ConfigPaths`。
@@ -3718,6 +3768,7 @@ fn assemble_startup(
     );
     // 清单真值的生产路径句柄：`todo` 工具持的就是这份 `Arc`（`Arc` 身份不变，改名不影响已发出的句柄）。
     let todo_store = factory.todo();
+    let plugin_tools = fold_plugins(&factory, &todo_store, memory.as_ref(), rt)?;
     // 一次装配：工具表 / working_dir / system prompt 三者同源于 `workspace`。
     let assembly::BuiltAgent {
         agent,
@@ -3727,7 +3778,7 @@ fn assemble_startup(
         exec,
         tool_specs,
         ..
-    } = factory.build_role(&workspace, start_role_def)?;
+    } = factory.build_role_with_plugins(&workspace, start_role_def, Some(plugin_tools))?;
 
     // 启动期提示合并成一条（多行、绝不互相覆盖）：TUI → `Outbound::Output`，`-p` / `--json` → stderr。
     let memory_hint = memory.as_ref().and_then(|store| store.take_degraded_hint());
@@ -3880,6 +3931,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.no_sandbox,
         channel.as_deref(),
         &paths,
+        rt.handle(),
     )?;
 
     dispatch_mode(
@@ -5869,6 +5921,69 @@ mod tests {
         );
     }
 
+    /// M2：`build_agent_with_loop` 必须把 `agent-loop` 服务产出的工厂真的装进 Agent。
+    /// 只测服务读取不够 —— 工厂被忽略时 builder 仍回落 `BasicLoop`，行为会静默退步。
+    #[tokio::test]
+    async fn build_agent_with_loop_uses_the_factory() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MarkLoop(Arc<AtomicBool>);
+
+        #[async_trait::async_trait]
+        impl ys_loop::AgentLoop for MarkLoop {
+            async fn run_turn(
+                &self,
+                _input: ys_loop::AgentInput,
+                _ctx: &mut ys_component::RuntimeContext<'_>,
+            ) -> Result<ys_loop::RunResult, ys_loop::LoopError> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(ys_loop::RunResult {
+                    stop_reason: ys_core::StopReason::Completed,
+                    usage: ys_core::Usage::default(),
+                    cache_reading: None,
+                    compaction_usage: ys_core::Usage::default(),
+                    rounds: 7,
+                    final_message: None,
+                })
+            }
+        }
+
+        struct Factory(Arc<AtomicBool>);
+
+        impl crate::agent_loop_service::AgentLoopFactory for Factory {
+            fn build(&self) -> Box<dyn ys_loop::AgentLoop> {
+                Box::new(MarkLoop(self.0.clone()))
+            }
+        }
+
+        let called = Arc::new(AtomicBool::new(false));
+        let mut agent = build_agent_with_loop(
+            String::new(),
+            PathBuf::from("."),
+            Vec::new(),
+            ys_component::RunLimits::default(),
+            Some(Arc::new(Factory(called.clone()))),
+        )
+        .expect("带 loop factory 也应能构建");
+
+        let model = ys_model::MockModel::new("m");
+        let mut session = ys_session::MemorySession::new();
+        let mut events = ys_event::CollectingSink::new();
+        let result = agent
+            .run_turn(
+                ys_loop::AgentInput::text("go"),
+                AgentPorts::new(Some(&model), &mut session, &mut events, None),
+            )
+            .await
+            .unwrap();
+        assert!(
+            called.load(Ordering::SeqCst),
+            "agent-loop 服务产出的工厂必须真被调用（否则 builder 回落 BasicLoop）"
+        );
+        assert_eq!(result.rounds, 7, "结果应来自自定义 Loop");
+    }
+
     /// `resolve_limits` 必须真的从 `Config` 取值（装配这一步若写成 `RunLimits::default()`，`build_agent` 侧用例照样全绿），断言的数刻意与默认值不同以免恒真。
     #[test]
     fn resolve_limits_reads_window_and_policy_from_config() {
@@ -6023,7 +6138,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A4 / A6 的应用默认值必须从 config 接进 `RunLimits`：缺省 12 / 60，配置显式 `0` 时保持 0（关闭）。
+    /// A4 / A6 / 重复批的应用默认值必须从 config 接进 `RunLimits`：缺省 12 / 60 / 3，配置显式 `0` 时保持 0（关闭）。
     #[test]
     fn resolve_limits_sets_reminder_thresholds_from_config() {
         let _guard = crate::test_env::env_lock();
@@ -6033,6 +6148,11 @@ mod tests {
         let limits = resolve_limits(&config);
         assert_eq!(limits.batch_nudge_at_tool_calls, 12, "app 默认 A4 阈值");
         assert_eq!(limits.soft_round_advice_at, 60, "app 默认 A6 阈值");
+        assert_eq!(
+            limits.repeat_nudge_at,
+            ys_component::DEFAULT_REPEAT_NUDGE_AT,
+            "app 默认重复批阈值"
+        );
         assert_ne!(
             limits.batch_nudge_at_tool_calls,
             ys_component::RunLimits::default().batch_nudge_at_tool_calls,
@@ -6043,13 +6163,18 @@ mod tests {
             ys_component::RunLimits::default().soft_round_advice_at,
             "必须与库面默认 0 分离（防恒真）"
         );
+        assert_ne!(
+            limits.repeat_nudge_at,
+            ys_component::RunLimits::default().repeat_nudge_at,
+            "必须与库面默认 0 分离（防恒真）"
+        );
 
-        // 显式 0 ⇒ 关闭；不得被 app 默认 12 / 60 覆盖。
+        // 显式 0 ⇒ 关闭；不得被 app 默认 12 / 60 / 3 覆盖。
         let dir = unique_tmp_dir("resolve_limits_reminders_zero");
         let path = dir.join("config.toml");
         std::fs::write(
             &path,
-            "batch_nudge_at_tool_calls = 0\nsoft_round_advice_at = 0\n",
+            "batch_nudge_at_tool_calls = 0\nsoft_round_advice_at = 0\nrepeat_nudge_at = 0\n",
         )
         .unwrap();
         let mut config = config::Config::blank();
@@ -6058,6 +6183,7 @@ mod tests {
         let limits = resolve_limits(&config);
         assert_eq!(limits.batch_nudge_at_tool_calls, 0, "0 = 关闭");
         assert_eq!(limits.soft_round_advice_at, 0, "0 = 关闭");
+        assert_eq!(limits.repeat_nudge_at, 0, "0 = 关闭");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7353,10 +7479,10 @@ mod tests {
                 title: "标题".into(),
             },
             thinking_visible: true,
-            history: vec![Message {
+            history: ys_protocol::SharedHistory::new(Arc::new(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
-            }],
+            }])),
         };
 
         let seq = startup_outbound_sequence(Some(replay), Some("降级提示".into()));
@@ -7430,6 +7556,10 @@ mod tests {
                 assert_eq!(summary.title, "回放目标");
                 assert!(thinking_visible, "thinking 取自目标 meta");
                 assert_eq!(history.len(), 2, "history 应含会话全部消息：{history:?}");
+                assert!(
+                    Arc::ptr_eq(history.arc(), &wiring.shared_messages()),
+                    "M5：回放的 history 必须是会话的同一份 Arc（未复制历史）"
+                );
             }
             other => panic!("带 --resume 必须构造 SessionResumed：{other:?}"),
         }

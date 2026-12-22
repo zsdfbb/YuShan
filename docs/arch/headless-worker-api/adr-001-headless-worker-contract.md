@@ -1,6 +1,8 @@
-# ADR-001（headless-worker-api）：程序化入口的三处契约补齐
+# ADR（headless-worker-api）：程序化入口的三处契约补齐
 
-- **状态**：proposed
+> 本地 ADR（`docs/arch/*/adr-*.md` 体例，不占全局编号；原标题的 `001` 曾与 [ADR-0001](../../adr/0001-tool-failure-dual-channel.md) 撞号）。
+
+- **状态**：accepted（2026-11-10，已实现：见 `docs/design-final/headless-worker-contract.md`）
 - **日期**：2026-11-10
 - **相关**：ADR-0010（Agent 无状态）、ADR-0013（取消即消息）、ADR-0049（终局答案边界拉取）
 - **上下文**：[`context.md`](./context.md)

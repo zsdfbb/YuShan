@@ -403,7 +403,7 @@ Manus 明知扰动 KV cache 仍每次重写，因为它 (i) 没有压缩做上�
 
 > ⚠️ **2026-11-06：阶段编号已重编。** 本文原用 P0–P3，但 `hooks-and-plugins/design.md` 也用 P0–P3
 > 而**指的是不同东西**（那里 P2 = todo，这里 P2 = subagent）。为避免误读，
-> **实现波次统一以 [`exec-plans/2026-11-06-toolplugin-todo-verification.md`](../../exec-plans/2026-11-06-toolplugin-todo-verification.md)
+> **实现波次统一以 [`exec-plans/completed/2026-11-06-toolplugin-todo-verification.md`](../../exec-plans/completed/2026-11-06-toolplugin-todo-verification.md)
 > 的 W0–W9 为准**。下表保留 P 编号仅作历史对照。
 
 **代码实际状态（2026-11-06 核实）**：P0 **已完成**（`toolset.rs:635` `prefix_fingerprint_is_anchored_and_stable`，
@@ -463,7 +463,7 @@ Manus 明知扰动 KV cache 仍每次重写，因为它 (i) 没有压缩做上�
 | **ADR-0021 决策 3 / 4**（`ToolPlugin`；显示走 `CodingView`） | **遵守** | 侧栏 = `CodingView.todos`；工具放 adapter crate ⇒ **今天就是**插件缝要的形态 |
 | **ADR-0022 D3**（子表 = 父表 − 派发工具） | **扩展为** − {`subagent`, `todo`} | 增加「被摘的必须都在**后缀**」+ 字节前缀测试 |
 | **ADR-0022 D17**（并行派发） | **不冲突** | 子表无 `todo` ⇒ 无并发写。**写下**：将来若给子表加回 `todo`，会**同时**打破字节前缀与单写者两个不变量 |
-| **`design-plans/2026-09-15-follow-up.md`** | **新增判据、seam 复用** | 一期 HEAD 判据已上线并保留（`post_turn.rs:66`，`follow_up_on_commit` 开关）；本设计只是**同一 `while let Some(msg) = pending.take()` 循环里的第二个判据**（加法） |
+| **`design-plans/completed/2026-09-15-follow-up.md`** | **新增判据、seam 复用** | 一期 HEAD 判据已上线并保留（`post_turn.rs:66`，`follow_up_on_commit` 开关）；本设计只是**同一 `while let Some(msg) = pending.take()` 循环里的第二个判据**（加法） |
 | **`design-plans` §3.3 护栏上限默认 1** | 改为 **8** + 停滞护栏 + 抢占 | 上限 1 对长程显然太小 |
 | **动 `BasicLoop`** | **零** | 开新路记账：本设计全部新机制在 `apps/ys-agent` + 一个新 adapter crate |
 
@@ -477,5 +477,5 @@ Manus 明知扰动 KV cache 仍每次重写，因为它 (i) 没有压缩做上�
 - [ADR-0022](../../adr/0022-subagent-dispatch.md) —— D3（子表前缀）、D17（并行派发）
 - [`../prompt-delivery/notes.md`](../prompt-delivery/notes.md) —— 注入通道与成本（决策 b 的判据来源）
 - [`../../extension-points.md`](../../extension-points.md) —— 判断链（写计划 = Tool / 推动 = Follow-up）
-- [`../../design-plans/2026-09-15-follow-up.md`](../../design-plans/2026-09-15-follow-up.md) —— follow-up seam 的既有设计
+- [`../../design-plans/completed/2026-09-15-follow-up.md`](../../design-plans/completed/2026-09-15-follow-up.md) —— follow-up seam 的既有设计
 - 调研：[Manus 上下文工程](https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus) ｜ [Cline Focus Chain](https://cline.bot/blog/focus-attention-isnt-enough) ｜ [Claude Code Tasks](https://venturebeat.com/orchestration/claude-codes-tasks-update-lets-agents-work-longer-and-coordinate-across)

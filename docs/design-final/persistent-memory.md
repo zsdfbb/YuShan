@@ -1,7 +1,7 @@
 # 跨会话长期记忆 — As-built
 
 > 性质：**实际建成记录**（as-built）。只写当前代码的样子。
-> 决策依据：[ADR-0076](../../adr/0076-persistent-memory-opt-in-file-store.md)。
+> 决策依据：[ADR-0076](../adr/0076-persistent-memory-opt-in-file-store.md)。
 > 设计输入：[`docs/arch/persistent-memory/design.md`](../arch/persistent-memory/design.md)。
 > 设计计划：`docs/design-plans/completed/2026-11-28-persistent-memory.md`（含 §0.1–§0.6 六处裁定）。
 > 执行计划：`docs/exec-plans/completed/2026-11-28-persistent-memory.md`（U1–U7）。

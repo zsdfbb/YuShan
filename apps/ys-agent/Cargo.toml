@@ -16,6 +16,7 @@ ys-core = { path = "../../crates/ys-core" }
 ys-config = { path = "../../crates/ys-config" }
 ys-model = { path = "../../crates/ys-model" }
 ys-tool = { path = "../../crates/ys-tool" }
+ys-plugin = { path = "../../crates/ys-plugin" }
 ys-session = { path = "../../crates/ys-session" }
 ys-event = { path = "../../crates/ys-event" }
 ys-component = { path = "../../crates/ys-component" }

@@ -17,6 +17,8 @@ accepted（2026-10-07）· **修订（2026-10-07，review 后）**：见
 空列表走**默认新会话**、`split_leading_flags` 顺序无关、`persistent_new` 保留 `create_dir_all`。
 **方案与取舍不变**，只补实现落点与不变量。
 
+> 局部修订：决策 6 后半句（不做运行期 `/resume`）已被 [ADR-0033](0033-runtime-resume-command.md) 取代。
+
 ## 背景
 
 - **需求**（原话）：「考虑 coding-agent 的 session 管理，默认不 resume 而是使用新的 session。

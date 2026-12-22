@@ -65,6 +65,9 @@ crates/ys-tui-coding/src/{view,commands,prompter,events,draw,lib}.rs
 - **N9 TUI**：`/agent` 命令（无参打印 `name + description + [current]` 清单，切角色靠 `/agent <name>`）、
   空输入 `Shift+Tab` 轮转（Tab 只管补全）、状态行与 `/status` 的 `agent` 段**恒显示**
   （`current: None` 时填 `general`；ADR-0085 改）。
+  `/plan [<任务>]` 一个词切到内置只读主 agent，带任务就当场派活（ADR-0090）——
+  切换与派活是**同一条** `Request::Plan { task }`，切失败则不派活；TUI 有任务时只回显用户行、
+  **不置 `is_turning`**（切失败不得把界面卡在 Working）。
 - **N10 `SYSTEM.md` 短路不吃尾段（D12）**：短路时 `<role>` / `<available_agents>` 仍在。
 - **N11/M14/M15**：`--agent` 不写回 meta；`/new` 保留当前角色。
 - **N12 降级 hint 收敛（R10）**：hint 按过滤后工具名派生。

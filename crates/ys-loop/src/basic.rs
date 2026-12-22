@@ -52,6 +52,17 @@ const SOFT_ROUND_ADVICE: &str = "Harness hint: this turn has run for many rounds
      converging. If you are still exploring, stop and report: what is done, what is blocked, and \
      what you need from the user. Do not keep probing without telling the user where things stand.";
 
+/// 重复工具调用提醒（补进下一轮请求、不落 session）：点名同一调用已被跳过，要求换做法或汇报。
+const REPEAT_NUDGE_PROMPT: &str = "Harness hint: you have repeated the same tool call(s) with \
+     the same arguments in consecutive rounds, so this batch was NOT executed. Do not issue the \
+     identical call again — change the arguments, use another tool, or report what you found and \
+     what is blocking you. Repeating it will not produce a different result.";
+
+/// 被跳过的重复工具调用回喂的错误结果：必须点明没执行且已跳过，给出下一步。
+const REPEAT_TOOL_NOTICE: &str = "tool call skipped: identical to the previous batches. It was \
+     NOT executed and will not be — change the arguments, use another tool, or stop and report \
+     your findings.";
+
 /// A4 批处理提醒计数推进：累计调用数到阈值且 `tpr < 1.5` 则返回 `true` 并把阈值翻倍。
 fn advance_batch_nudge(
     calls: usize,
@@ -104,6 +115,15 @@ fn deadline_reached(
         }
         _ => None,
     }
+}
+
+/// 把一批待执行工具调用折成重复检测的签名（`crate::repeat` 的纯函数）。
+fn repeat_signature(tool_calls: &[PendingCall]) -> Option<String> {
+    let refs: Vec<(&str, &serde_json::Value)> = tool_calls
+        .iter()
+        .map(|call| (call.name.as_str(), &call.args))
+        .collect();
+    crate::repeat::batch_signature(&refs)
 }
 
 /// 轮边界拉取的**结果**。
@@ -404,6 +424,8 @@ struct TurnScratch {
     batch: BatchNudgeState,
     /// A6 轮数软提醒：到阈值后在下一轮请求末尾补一条，触发后阈值 ×2（每回合重置）；不落 session、不中断回合，0 = 关闭。
     soft: SoftRoundState,
+    /// 重复工具调用批：到阈值后该批跳过不执行并补一条提醒（每回合重置、不落 session），0 = 关闭。
+    repeat: crate::repeat::RepeatTracker,
     gates: RetryGates,
     /// 回合级工具输出闸门的下界锚：必须在 Step 2 append 用户消息之前取，否则用户消息会被当可降级对象。
     turn_start: usize,
@@ -431,6 +453,7 @@ impl TurnScratch {
                 advice: false,
                 threshold: None,
             },
+            repeat: crate::repeat::RepeatTracker::new(ctx.limits.repeat_nudge_at),
             gates: RetryGates {
                 empty_retried: false,
                 truncated_continued: false,
@@ -518,11 +541,12 @@ mod steps {
             Ok(())
         }
 
-        /// Step 5：组装本轮 `ModelRequest`，按 `narration > A4 > A6` 至多注入一条提醒；收卷轮指令优先且作废三条提醒。
+        /// Step 5：组装本轮 `ModelRequest`，按 `final_report > repeat > narration > A4 > A6` 至多注入一条提醒；收卷轮指令优先且作废其余提醒。
         pub(super) async fn build_round_request(
             ctx: &mut RuntimeContext<'_>,
             rounds: u32,
             final_report: Option<FinalReportCause>,
+            repeat: &mut crate::repeat::RepeatTracker,
             narration: &mut NarrationState,
             batch: &mut BatchNudgeState,
             soft: &mut SoftRoundState,
@@ -559,6 +583,16 @@ mod steps {
                 narration.nudge = false;
                 batch.nudge = false;
                 soft.advice = false;
+            } else if let Some(threshold) = repeat.take_nudge() {
+                Self::inject_advice(
+                    ctx.events,
+                    &mut request_messages,
+                    rounds,
+                    AdviceKind::Repeat,
+                    REPEAT_NUDGE_PROMPT.to_string(),
+                    Some(threshold),
+                )
+                .await?;
             } else if narration.nudge {
                 // narration 到阀后把计数清零（不翻倍），故 `silence_threshold` 全程不变，直接读即本次触发值。
                 let threshold = Some(narration.threshold);
@@ -921,6 +955,22 @@ mod steps {
             Ok(RoundFlow::Return(result))
         }
 
+        /// Step 9a：重复批跳过（不进 `pending`、不发 `ToolCall` 事件，同审批被拒先例）否则走审批；返回待执行下标。
+        pub(super) async fn approve_or_skip_repeated(
+            ctx: &mut RuntimeContext<'_>,
+            turn: &mut TurnScratch,
+            tool_calls: &[PendingCall],
+            outcomes: &mut [Option<CoreToolResult>],
+        ) -> Vec<usize> {
+            if turn.repeat.observe(repeat_signature(tool_calls)) {
+                for slot in outcomes.iter_mut() {
+                    *slot = Some(CoreToolResult::text(REPEAT_TOOL_NOTICE, true));
+                }
+                return Vec::new();
+            }
+            Self::approve_tool_calls(ctx.approval, tool_calls, outcomes).await
+        }
+
         /// 9a：审批（串行）；被拒的工具不进 `pending` ⇒ 不发 ToolCall/RunResult 事件，只在回喂消息里留 is_error。
         pub(super) async fn approve_tool_calls(
             approval: Option<&dyn ys_tool::ApprovalHandler>,
@@ -954,7 +1004,8 @@ mod steps {
             tool_name: &str,
             tool_args: &serde_json::Value,
         ) -> CoreToolResult {
-            let summarizer = ModelSummarizer { model: ctx.model };
+            let fallback = ModelSummarizer { model: ctx.model };
+            let summarizer: &dyn ys_tool::Summarizer = ctx.summarizer.unwrap_or(&fallback);
             let boundary_arc = ctx.boundary.clone();
             let boundary_ref: Option<&dyn ys_protocol::BoundarySource> = boundary_arc.as_deref();
             match ctx.registry.get(tool_name) {
@@ -963,7 +1014,7 @@ mod steps {
                     // 与并行路径同款：工具内始终有 deadline 可依。
                     let mut tool_ctx =
                         ToolContext::new(boundary_ref, ctx.cwd.clone(), ctx.workspace_root.clone())
-                            .with_summarizer(&summarizer)
+                            .with_summarizer(summarizer)
                             .with_tool_budget(budget);
                     if let Some(runner) = ctx.subagent {
                         tool_ctx = tool_ctx.with_subagent(runner);
@@ -1004,7 +1055,8 @@ mod steps {
                 .await
                 .map_err(LoopError::Event)?;
             }
-            let summarizer = ModelSummarizer { model: ctx.model };
+            let fallback = ModelSummarizer { model: ctx.model };
+            let summarizer: &dyn ys_tool::Summarizer = ctx.summarizer.unwrap_or(&fallback);
             // 用 `buffer_unordered` 而非 `spawn`（`Tool::call` 的 future 非 `'static`）；`boundary_arc` 必须先于 `futs` 声明，否则 `futs` 借到已析构的值。
             let boundary_arc = ctx.boundary.clone();
             let boundary_ref: Option<&dyn ys_protocol::BoundarySource> = boundary_arc.as_deref();
@@ -1016,7 +1068,7 @@ mod steps {
                 // 外层预算挂进 `ToolContext`；预算按工具算（声明值 → `bash_timeout` → 300s），并行批里各自独立。
                 let mut tool_ctx =
                     ToolContext::new(boundary_ref, ctx.cwd.clone(), ctx.workspace_root.clone())
-                        .with_summarizer(&summarizer)
+                        .with_summarizer(summarizer)
                         .with_tool_budget(budget);
                 if let Some(runner) = ctx.subagent {
                     tool_ctx = tool_ctx.with_subagent(runner);
@@ -1239,12 +1291,17 @@ mod steps {
             Self::collapse_tool_results(ctx, tool_calls, outcomes, &mut turn.consecutive_errors)
                 .await?;
 
-            // 「闷头干活」计数只凭本轮 `tool_calls.len()`，不能用 session 长度差（会话已被压缩/降级重写）；说了话则归零，到阀置下一轮提醒。
+            // 「闷头干活」计数只凭本轮 `tool_calls.len()`，不能用 session 长度差（会话已被压缩/降级重写）；说了话则归零，到阀置下一轮提醒。整批未执行（重复跳过或全被审批拒）不计入（没执行、不该推进提醒阈值）。
+            let counted_calls = if pending.is_empty() && !tool_calls.is_empty() {
+                0
+            } else {
+                tool_calls.len()
+            };
             Self::update_nudges(
                 &mut turn.narration,
                 &mut turn.batch,
                 spoke,
-                tool_calls.len(),
+                counted_calls,
                 rounds,
             );
 
@@ -1302,6 +1359,7 @@ mod steps {
                 ctx,
                 state.rounds,
                 turn.final_report,
+                &mut turn.repeat,
                 &mut turn.narration,
                 &mut turn.batch,
                 &mut turn.soft,
@@ -1333,6 +1391,7 @@ mod steps {
 
             // Step 8b：被截断的那批工具一个都不执行 —— 参数很可能是残缺的，执行等于拿半个 payload 去写文件。
             if response.finish_reason.is_truncated() {
+                turn.repeat.reset();
                 return Self::handle_truncated_response(
                     ctx,
                     state,
@@ -1345,6 +1404,8 @@ mod steps {
             }
 
             if tool_calls.is_empty() {
+                // 空批重建连串：不把隔轮的同形批拼成连串。
+                turn.repeat.reset();
                 return Self::handle_no_tool_calls(
                     ctx,
                     state,
@@ -1358,9 +1419,8 @@ mod steps {
 
             // Step 9：按「连续只读段」调度工具 —— `Parallel` 段内并发保序，`Serial` 是单工具屏障；全安全/全不安全/单元素三条退化路径逐字节不变。
             let mut outcomes: Vec<Option<CoreToolResult>> = vec![None; tool_calls.len()];
-
-            // 9a：审批（串行）；被拒的工具不进 `pending` ⇒ 不发 ToolCall/RunResult 事件，只在回喂消息里留 is_error。
-            let pending = Self::approve_tool_calls(ctx.approval, &tool_calls, &mut outcomes).await;
+            let pending =
+                Self::approve_or_skip_repeated(ctx, turn, &tool_calls, &mut outcomes).await;
 
             // 9b：逐段执行（连续只读段并发 + 非安全工具作串行屏障）。
             Self::dispatch_tool_calls(
@@ -5225,6 +5285,373 @@ mod tests {
             .content
             .iter()
             .any(|b| matches!(b, ContentBlock::Text { text } if text == prompt))
+    }
+
+    /// 可脚本化的重复探针：每轮发一个给定工具调用，到 `final_at`（0 起）改发终稿；统计模型调用次数。
+    struct RepeatScriptModel {
+        script: Vec<Vec<(String, serde_json::Value)>>,
+        final_at: usize,
+        calls: AtomicUsize,
+    }
+
+    impl RepeatScriptModel {
+        fn new(script: Vec<Vec<(&str, serde_json::Value)>>, final_at: usize) -> Self {
+            let script: Vec<Vec<(String, serde_json::Value)>> = script
+                .into_iter()
+                .map(|batch| {
+                    batch
+                        .into_iter()
+                        .map(|(name, args)| (name.to_string(), args))
+                        .collect()
+                })
+                .collect();
+            Self {
+                script,
+                final_at,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Model for RepeatScriptModel {
+        fn model_id(&self) -> &str {
+            "repeat-script"
+        }
+
+        async fn complete(
+            &self,
+            _request: ModelRequest,
+            _sink: &mut dyn ModelEventSink,
+        ) -> Result<ys_model::ModelResponse, ys_model::ModelError> {
+            let round = self.calls.fetch_add(1, Ordering::SeqCst);
+            if round >= self.final_at {
+                return Ok(ys_model::ModelResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: "done".into(),
+                        }],
+                    },
+                    usage: Usage::default(),
+                    finish_reason: FinishReason::Stop,
+                });
+            }
+            let batch = self
+                .script
+                .get(round)
+                .or_else(|| self.script.last())
+                .cloned()
+                .unwrap_or_else(|| vec![("noop".to_string(), serde_json::json!({}))]);
+            let content = batch
+                .iter()
+                .enumerate()
+                .map(|(i, (name, args))| ContentBlock::ToolUse {
+                    id: ys_core::ToolCallId(format!("r{round}-{i}")),
+                    name: name.clone(),
+                    arguments: args.clone(),
+                })
+                .collect();
+            Ok(ys_model::ModelResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content,
+                },
+                usage: Usage::default(),
+                finish_reason: FinishReason::ToolCalls,
+            })
+        }
+    }
+
+    /// 记数工具：`calls` 是**实际执行**次数（跳过的调用不会增加）。
+    struct CountingNoopTool {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for CountingNoopTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::new(
+                "noop",
+                "does nothing",
+                serde_json::json!({"type": "object"}),
+            )
+        }
+        async fn call(
+            &self,
+            _input: serde_json::Value,
+            _ctx: ToolContext<'_>,
+        ) -> Result<ys_core::ToolResult, ys_tool::ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ys_core::ToolResult::text("ok", false))
+        }
+    }
+
+    /// 跑一个回合，返回（结果, 事件, 工具实际执行次数）。
+    async fn run_repeat_turn(
+        model: &RepeatScriptModel,
+        limits: RunLimits,
+    ) -> (RunResult, Vec<AgentEvent>, usize, MemorySession) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = ToolRegistry::build(vec![Box::new(CountingNoopTool {
+            calls: Arc::clone(&calls),
+        }) as Box<dyn Tool>])
+        .unwrap();
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+        let result = {
+            let mut ctx = make_ctx(model, &registry, &mut session, &mut events, limits);
+            BasicLoop
+                .run_turn(AgentInput::text("go"), &mut ctx)
+                .await
+                .unwrap()
+        };
+        let count = calls.load(Ordering::SeqCst);
+        (result, events.events().to_vec(), count, session)
+    }
+
+    /// N1：库面默认 `repeat_nudge_at = 0` ⇒ 同形工具调用照常每次都执行，不发任何重复提醒。
+    #[tokio::test]
+    async fn repeat_nudge_off_at_zero_keeps_executing() {
+        let model = RepeatScriptModel::new(vec![], 3);
+        let limits = RunLimits::new(10);
+        let (result, events, calls, _session) = run_repeat_turn(&model, limits).await;
+
+        assert_eq!(result.rounds, 4, "4 轮后终稿");
+        assert_eq!(calls, 3, "关闭时每次同形调用都必须执行");
+        assert!(
+            advice_events(&events)
+                .iter()
+                .all(|(kind, _, _)| *kind != AdviceKind::Repeat),
+            "关闭时不得发 Repeat 提醒；实际 {:?}",
+            advice_events(&events)
+        );
+    }
+
+    /// N2：同形批到阈值 3 ⇒ 恰一条 `AdviceInjected{kind: Repeat, round: 4, threshold: 3}`，且提醒文本不落 session。
+    #[tokio::test]
+    async fn repeat_nudge_fires_at_threshold_without_persisting() {
+        let model = RepeatScriptModel::new(vec![], 4);
+        let mut limits = RunLimits::new(10);
+        limits.repeat_nudge_at = 3;
+        let (result, events, _calls, session) = run_repeat_turn(&model, limits).await;
+
+        assert_eq!(result.rounds, 5, "4 批工具调用 + 终稿轮");
+        let repeats: Vec<_> = advice_events(&events)
+            .into_iter()
+            .filter(|(kind, _, _)| *kind == AdviceKind::Repeat)
+            .collect();
+        assert_eq!(
+            repeats,
+            vec![(AdviceKind::Repeat, 4, Some(3))],
+            "第 3 批命中 ⇒ 下一轮（第 4 轮）上报一条提醒且只上报一次：{repeats:?}"
+        );
+        assert!(
+            !session
+                .messages()
+                .iter()
+                .any(|m| contains_prompt(m, REPEAT_NUDGE_PROMPT)),
+            "重复提醒不得写进 session"
+        );
+    }
+
+    /// N3：命中起该批工具不执行（工具计数不增），但回喂 `is_error` 且每个 ToolUse 仍有配对 ToolResult。
+    #[tokio::test]
+    async fn repeat_batch_is_skipped_but_results_stay_paired() {
+        let model = RepeatScriptModel::new(vec![], 3);
+        let mut limits = RunLimits::new(10);
+        limits.repeat_nudge_at = 2;
+        let (_result, _events, calls, session) = run_repeat_turn(&model, limits).await;
+
+        assert_eq!(calls, 1, "第 1 批放行、第 2/3 批跳过 ⇒ 实际执行 1 次");
+        let uses: usize = session
+            .messages()
+            .iter()
+            .map(|m| {
+                m.content
+                    .iter()
+                    .filter(|b| matches!(b, ContentBlock::ToolUse { .. }))
+                    .count()
+            })
+            .sum();
+        let results: Vec<(bool, String)> = session
+            .messages()
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => Some((*is_error, content.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uses, 3, "3 轮各一个 ToolUse");
+        assert_eq!(results.len(), 3, "每个 ToolUse 都必须有配对 ToolResult");
+        assert_eq!(results[0], (false, "ok".to_string()), "第 1 批正常执行");
+        for (is_error, content) in &results[1..] {
+            assert!(*is_error, "跳过的批必须回 is_error");
+            assert_eq!(content, REPEAT_TOOL_NOTICE, "跳过文案必须指向换做法");
+        }
+    }
+
+    /// N4：不同参数的同名调用不算重复 —— 阈值 2 下交替参数永远不命中。
+    #[tokio::test]
+    async fn repeat_nudge_ignores_different_arguments() {
+        let model = RepeatScriptModel::new(
+            vec![
+                vec![("noop", serde_json::json!({"n": 1}))],
+                vec![("noop", serde_json::json!({"n": 2}))],
+                vec![("noop", serde_json::json!({"n": 1}))],
+            ],
+            3,
+        );
+        let mut limits = RunLimits::new(10);
+        limits.repeat_nudge_at = 2;
+        let (_result, events, calls, _session) = run_repeat_turn(&model, limits).await;
+
+        assert_eq!(calls, 3, "参数不同 ⇒ 三次都照常执行");
+        assert!(
+            advice_events(&events)
+                .iter()
+                .all(|(kind, _, _)| *kind != AdviceKind::Repeat),
+            "参数不同不得触发重复提醒"
+        );
+    }
+
+    /// N5：收卷轮优先于重复提醒 —— 重复批已命中（待发提醒）的那一轮同时到点，只注入收卷指令。
+    #[tokio::test]
+    async fn repeat_nudge_yields_to_final_report() {
+        let model = RepeatScriptModel::new(vec![], 3);
+        let mut limits = RunLimits::new(2);
+        limits.repeat_nudge_at = 2;
+        limits.soft_round_advice_at = 0;
+        limits.batch_nudge_at_tool_calls = 0;
+        limits.narration_silence_tool_calls = 0;
+        limits.final_report_prompt = Some("WRAP_UP_SENTINEL".to_string());
+        let (_result, events, _calls, _session) = run_repeat_turn(&model, limits).await;
+
+        let advice = advice_events(&events);
+        let final_count = advice
+            .iter()
+            .filter(|(kind, _, _)| *kind == AdviceKind::FinalReport)
+            .count();
+        assert_eq!(final_count, 1, "收卷轮指令必须注入一次：{advice:?}");
+        assert!(
+            advice
+                .iter()
+                .all(|(kind, _, _)| *kind != AdviceKind::Repeat),
+            "收卷轮优先 ⇒ 重复提醒本轮不注入：{advice:?}"
+        );
+        assert_eq!(
+            advice.len(),
+            1,
+            "每轮至多一条提醒且只有收卷指令：{advice:?}"
+        );
+
+        // 对照：同一份 limits 去掉收卷提示词 ⇒ 第 3 轮（命中后）必须冒出 Repeat 提醒，证明上面的「无 Repeat」不是没触发。
+        let mut plain_limits = RunLimits::new(3);
+        plain_limits.repeat_nudge_at = 2;
+        plain_limits.soft_round_advice_at = 0;
+        plain_limits.batch_nudge_at_tool_calls = 0;
+        plain_limits.narration_silence_tool_calls = 0;
+        let plain_model = RepeatScriptModel::new(vec![], 4);
+        let (_r, plain_events, _c, _s) = run_repeat_turn(&plain_model, plain_limits).await;
+        assert!(
+            advice_events(&plain_events)
+                .iter()
+                .any(|(kind, _, _)| *kind == AdviceKind::Repeat),
+            "对照：没有收卷提示词时 Repeat 必须在第 3 轮注入"
+        );
+    }
+
+    /// P1：无工具调用轮（空响应催一次）之后，同形批不得与前一个连串拼接 —— 阈值 3 下只到 2 就不命中。
+    #[tokio::test]
+    async fn repeat_streak_resets_across_no_tool_round() {
+        // 第 0/1 轮同形工具调用；第 2 轮空响应（被空响应重试催回）；第 3 轮同形 —— 若不清零会凑成 3 命中。
+        let model = EmptyThenRepeatModel::new();
+        let mut limits = RunLimits::new(6);
+        limits.repeat_nudge_at = 3;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = ToolRegistry::build(vec![Box::new(CountingNoopTool {
+            calls: Arc::clone(&calls),
+        }) as Box<dyn Tool>])
+        .unwrap();
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+        let (result, events) = {
+            let mut ctx = make_ctx(&model, &registry, &mut session, &mut events, limits);
+            let result = BasicLoop
+                .run_turn(AgentInput::text("go"), &mut ctx)
+                .await
+                .unwrap();
+            (result, events.events().to_vec())
+        };
+        assert_eq!(result.stop_reason, StopReason::Completed, "以终稿收场");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "第 2 轮空响应对应空工具批清零；第 3 轮同形只到 2 ⇒ 三次工具都执行"
+        );
+        assert!(
+            advice_events(&events)
+                .iter()
+                .all(|(kind, _, _)| *kind != AdviceKind::Repeat),
+            "清零后不得凑成连串命中：{:?}",
+            advice_events(&events)
+        );
+    }
+
+    /// 第 0/1 轮同形工具调用、第 2 轮回空文本（被催一次）、第 3 轮同形、第 4 轮终稿。
+    struct EmptyThenRepeatModel {
+        calls: AtomicUsize,
+    }
+
+    impl EmptyThenRepeatModel {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Model for EmptyThenRepeatModel {
+        fn model_id(&self) -> &str {
+            "empty-then-repeat"
+        }
+
+        async fn complete(
+            &self,
+            _request: ModelRequest,
+            _sink: &mut dyn ModelEventSink,
+        ) -> Result<ys_model::ModelResponse, ys_model::ModelError> {
+            let round = self.calls.fetch_add(1, Ordering::SeqCst);
+            let content = if round == 4 {
+                vec![ContentBlock::Text {
+                    text: "done".into(),
+                }]
+            } else if round == 2 {
+                Vec::new()
+            } else {
+                vec![ContentBlock::ToolUse {
+                    id: ys_core::ToolCallId(format!("e{round}")),
+                    name: "noop".into(),
+                    arguments: serde_json::json!({}),
+                }]
+            };
+            Ok(ys_model::ModelResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content,
+                },
+                usage: Usage::default(),
+                finish_reason: if round == 4 || round == 2 {
+                    FinishReason::Stop
+                } else {
+                    FinishReason::ToolCalls
+                },
+            })
+        }
     }
 
     /// 记录每次请求带了哪条提醒的 model；前 `silent_rounds` 轮各发 `calls_per_round` 个工具调用，之后回终稿。

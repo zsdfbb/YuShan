@@ -1,5 +1,9 @@
 # 0002 — 取消是 agent-core 的协作式概念，取消不是错误
 
+## Status
+
+accepted（2026-09-xx；2026-12-22 补状态行）· 已实现：`StopReason::Cancelled` + `Boundary::Abort`
+
 > **部分修订（2026-09-14）**：本 ADR 的**语义结论仍然成立**——取消是协作式的、是正常终止路径
 > （`StopReason::Cancelled`）而非错误，检查点仍在步骤边界与工具轮询处。
 > 但**载体变了**：`CancelToken`（`Arc<AtomicBool>`）已移除，改由零 tokio 的

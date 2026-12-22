@@ -7,7 +7,7 @@ use ys_loop::{AgentInput, AgentLoop, LoopError, RunResult};
 use ys_model::Model;
 use ys_protocol::BoundarySource;
 use ys_session::Session;
-use ys_tool::{ApprovalHandler, SubagentRunner, ToolRegistry};
+use ys_tool::{ApprovalHandler, SubagentRunner, Summarizer, ToolRegistry};
 
 /// 一次 `run_turn` 所需的外部端口；会话与配置归接线器，Agent 只借用不持有。
 pub struct AgentPorts<'a> {
@@ -55,6 +55,7 @@ pub struct Agent {
     cwd: PathBuf,
     workspace_root: PathBuf,
     approval: Option<Box<dyn ApprovalHandler>>,
+    summarizer: Option<Box<dyn Summarizer>>,
     system_prompt: Option<String>,
 }
 
@@ -67,6 +68,7 @@ impl Agent {
         cwd: PathBuf,
         workspace_root: PathBuf,
         approval: Option<Box<dyn ApprovalHandler>>,
+        summarizer: Option<Box<dyn Summarizer>>,
         system_prompt: Option<String>,
     ) -> Self {
         Self {
@@ -76,6 +78,7 @@ impl Agent {
             cwd,
             workspace_root,
             approval,
+            summarizer,
             system_prompt,
         }
     }
@@ -111,6 +114,7 @@ impl Agent {
         );
         ctx.boundary = ports.boundary;
         ctx.subagent = ports.subagent;
+        ctx.summarizer = self.summarizer.as_deref();
         self.loop_impl.run_turn(input, &mut ctx).await
     }
 

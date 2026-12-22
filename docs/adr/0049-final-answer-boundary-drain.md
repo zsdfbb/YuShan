@@ -155,7 +155,8 @@ ADR-0047 决策 1 的论证是：
 
 - **ADR-0047**（投递去向 + app 侧队列）—— 本 ADR 修掉它的**决策 1 的假前提**
   （「轮边界总是存在」现为真不变量），并修订其「不做什么」里「不改轮边界拉取点」那条。
-  ADR-0047 的其余部分（`Delivery` 协议 + app 侧队列 + follow-up 协议格）**尚未实现**。
+  ADR-0047 的其余部分（`Delivery` 协议 + app 侧队列 + follow-up 协议格）**尚未实现**
+  （follow-up 一格已由 [ADR-0027](0027-completion-check-and-round-budget.md) 落地）。
 - **ADR-0013**（取消即消息）—— `Boundary` 三格不变，`Abort` 永久置位的语义不变。
 - **ADR-0022**（子 agent）—— `Deferred` 与 `Steer` 同路径处理，不引入新语义。
 - `docs/arch/input-delivery-latency/review.md` —— 本 ADR 是其 **G2** 的落地

@@ -298,7 +298,7 @@ Loop：按什么规则推进
 静态插件直接注册 Rust Hook，动态插件通过 ABI 注册 Hook Adapter。第一版只支持启动时注册，不支持 Agent 运行期间热插拔或热卸载。
 
 > **状态（2026-10-22 更新）**：Hook 系统**有意推迟** —— 见 [ADR-0014](adr/0014-follow-up-without-hook-system.md)。
-> `app_loop` 层的 **follow-up（追问）**（设计见 `docs/design-plans/2026-09-15-follow-up.md`）
+> `app_loop` 层的 **follow-up（追问）**（设计见 `docs/design-plans/completed/2026-09-15-follow-up.md`）
 > **已落地**：一期判据在 `apps/ys-agent/src/post_turn.rs:66`（`should_follow_up`），
 > 三期清单 + 证据验收在 `apps/ys-agent/src/turn_advance.rs:59`（`advance`），两条入口共用。
 > 本节规范（Hook 系统）仍保持有效，待第二个真实消费者出现再落地。
@@ -555,7 +555,7 @@ let agent = AgentBuilder::new()
 | `ys-tool` | `head_tail` 头尾混合裁剪**纯函数**（无 IO、无全局状态）：`omitted_bytes` 报出**源文本**中被跳过的字节数（含行尾与行间换行符）；**预算不放宽**：头 ≤ `head_bytes`、尾 ≤ `max_bytes − head_bytes`、头尾合计 ≤ `max_bytes`、头尾行数之和 ≤ `max_lines`；头尾不重叠；单行超预算 ⇒ **须**取该行的**前缀**而非整段让位；取不到时必须报出 `omitted_bytes`（不得静默丢失）；**恒等式**：源文本字节被「头 + 跳过段 + 尾」完整瓜分；crate 根可达（`ys_tool::head_tail`） |
 | `/effort`（思考档位） | `EffortLevel` 七档 `FromStr` / `Display` / serde 往返（`default` 与未知值被拒）；`SetEffort` 协议双形态往返；`SessionMeta.effort` 可缺省与往返；有效强度 = 会话覆盖 > 配置默认（`high`）；provider 能力门控（`supports_reasoning_effort`）；`set_effort` 重建模型 / 无凭证清空 / 不支持提示；`/resume` 还原、回合末三态写穿；TUI 四形态解析与本地显示 |
 | provider 方言与目录过滤 | **方言折叠**（`EffortDialect`）：`Verbatim` 逐字透传；`Glm` 按代际折叠（5.3 / 5.2 / 更早三代际逐档）；`Mimo` 折叠到该端点实测合法集（`off`/`minimal`→`low`、`xhigh`→`max`）；白名单外取值不发；**模型级门控 fail-closed**（识别不出模型身份 ⇒ 不发）；**跨方言不外溢**（折叠不得改变别的 provider 的 wire 值）。**目录过滤**（`catalog_exclude`）：按 id 的 `-` 分段精确匹配（非子串）；过滤发生在「取起始模型」**之前**；过滤规则只挂指定的 provider；目录排除词表 ≡ 「音频词表 ∪ 禁用词表」 |
-| `BasicLoop` | 文本回复、工具调用、模型错误、工具错误、取消、最大轮数、增量拼接与终态消息一致、截断保护；**工具超时闸（工具声明 → `bash_timeout` → 300s）**；**并行批闸门与保序**（默认串行 `C1,R1,C2,R2` 不变；全 safe 才并行 `C1,C2,R1,R2`；混合退回串行；`max_parallel_tools` 限流）；**空 / 纯思考响应 ⇒ `NoOutput`**（不再静默当 `Completed`，空白字符同样算空）；**空响应重试一次**（首轮空 + 次轮正常 ⇒ `Completed`、`rounds == 2`；两轮空 ⇒ `NoOutput`、`rounds == 2`；`retry_empty_response = false` ⇒ 首轮即 `NoOutput`、`rounds == 1`）；**截断续写一次**（纯文本截断 ⇒ 回喂续写催促 + 继续，续写后完成 ⇒ `Completed`、`rounds == 2`；续写仍截断 ⇒ `Truncated`、`rounds == 2`；带工具调用的截断仍整批作废 + 继续，不设上限）；**回合级工具输出闸门**（超预算降最旧、保留最新、配对完整；`budget = 0` / 未超预算 ⇒ 会话逐字节不变）|
+| `BasicLoop` | 文本回复、工具调用、模型错误、工具错误、取消、最大轮数、增量拼接与终态消息一致、截断保护；**工具超时闸（工具声明 → `bash_timeout` → 300s）**；**并行批闸门与保序**（默认串行 `C1,R1,C2,R2` 不变；全 safe 才并行 `C1,C2,R1,R2`；混合退回串行；`max_parallel_tools` 限流）；**空 / 纯思考响应 ⇒ `NoOutput`**（不再静默当 `Completed`，空白字符同样算空）；**空响应重试一次**（首轮空 + 次轮正常 ⇒ `Completed`、`rounds == 2`；两轮空 ⇒ `NoOutput`、`rounds == 2`；`retry_empty_response = false` ⇒ 首轮即 `NoOutput`、`rounds == 1`）；**截断续写一次**（纯文本截断 ⇒ 回喂续写催促 + 继续，续写后完成 ⇒ `Completed`、`rounds == 2`；续写仍截断 ⇒ `Truncated`、`rounds == 2`；带工具调用的截断仍整批作废 + 继续，不设上限）；**回合级工具输出闸门**（超预算降最旧、保留最新、配对完整；`budget = 0` / 未超预算 ⇒ 会话逐字节不变）；**重复工具调用批闸**（连续同形批到 `repeat_nudge_at`：命中批跳过不执行、不发 `ToolCall`、回 `is_error` 且 ToolUse/ToolResult 配对完整；下一轮 `AdviceInjected{kind: Repeat, threshold}` 不落 session；同一连串只提醒一次、换签名/空批重新起算；收卷轮优先作废其余提醒；库面默认 `0` 关闭、app 默认 `3`）|
 | `TUI 滚动`（视窗化） | **视窗渲染 ≡ 整段渲染**（逐行相同）；N4（逐条目折行之和 == 整段折行）；**视窗有界**（送进渲染的行数 ≤ 视窗高 + 1，与 transcript 长度无关）；内容未变 ⇒ 不重新解析；**视窗原地不动**（新内容到达不把视窗拽回底部）+ 状态行「↓ 有新内容」提示位；跳到最新/最早（`End` / `Ctrl+End` / `Ctrl+↓` / `Ctrl+Home` / `Ctrl+↑`）；`PageUp/PageDown` 步长 = 视窗高 − 1（ADR-0045） |
 | `Registry` | 注册、查找、重复名称和缺失组件 |
 | `Session` | 追加消息、保存恢复、空会话和损坏数据；损坏行跳过计数，悬空 `ToolUse` 合成错误结果并先原子落盘，修复摘要一次性取出 |

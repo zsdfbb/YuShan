@@ -94,21 +94,10 @@ apps/ys-agent/src/
 7. **系统提示是回合级字段**，回合内不可更换。
 8. **`capabilities.rs` / `roles.rs` 绝不 print**，诊断作为返回值 / `Outbound::Output`。
 
-### 与既有 `plan-mode` 设计的关系（重要分叉）
+### 与曾被否的模式方案的关系
 
-`docs/arch/plan-mode/` + `ADR-0063`（status: **proposed，未落地**）设计的是**另一条线**：会话级 `Plan | Yolo` 只读模式 —— 工具表不变 + `write`/`edit` 在 `call()` 开头门禁拒绝 + 新开 UI→app 应答信道给 `ExitPlanMode`。代码里当前 **没有** `SetPlanMode` / `EnterPlanMode` / `ExitPlanMode`，且 `prompt.rs:246` 仍对模型声明「this runtime … has no plan mode」。
+`Plan | Yolo` 模式方案（ADR-0063，会话级只读模式）已被本需求的 agent 方案取代（ADR-0085）；本需求采纳「预定义主 agent」路线，不再走模式方案。
 
-本需求（`plan` 作为**预定义主 agent**，靠角色机制切换、走 `build_role` 重建）与 ADR-0063（**模式**，工具表恒定 + 调用期门禁、不重建）是两种不同的实现路径，**设计前必须裁定：替代 / 并存 / 先做哪个**。已知张力：
-
-| | ADR-0063 模式方案 | 本需求角色方案 |
-|---|---|---|
-| 工具表 | 不变（门禁在 `call()` 开头） | 按 `tools` 过滤基础 11 元（工具面会变） |
-| 切换动作 | 原地生效，无重建 | 整体重建 agent（有冷启，但无害） |
-| 触发 | `/plan` `/yolo` + 模型可 `EnterPlanMode` | `/agent plan` / `--agent plan`（纯用户选择） |
-| 是否只要「只读」 | 只读由门禁+只读沙箱两层保证 | 只读只能靠不给 `write`/`edit`（**`bash` 仍可写**，除非配 sandbox `ro`） |
-| 缓存 | 命中（提示末尾追加段） | 换角色 ⇒ 全新提示 ⇒ 前缀缓存冷启 |
-
-> 事实性指针：`docs/arch/plan-mode/context.md:132` 明确把「agent 切换 / 多主 agent」列为当时**范围外**，理由是同一条 ADR-0024 D6（只有主 agent 有 todo，靠子表是父表字节前缀保证）—— 而那个理由后来被自定义角色机制（`custom-agents` + ADR-0079）解决了：`general`/`explore` 保留名 + `build_role(ws, Option<&RoleDef>)` 已经落地。**因此「多主 agent」不再是范围外的技术障碍。**
 
 ### 性能约束
 
@@ -150,7 +139,7 @@ apps/ys-agent/src/
 - 场景 2：`--agent plan` 启动 → 会话 meta 记 `plan` → `/resume` 恢复回 `plan`（策略 `resolve_start_role` 已实现，需验证内置角色走同一路）。
 - 场景 3：默认 `general` 启动 → 提示 / 工具表逐字节与今天相同（指纹锚绿）。
 - 场景 4：`plan` 作为 subagent 被派发？—— 待定。
-- 场景 5：模型想自己进入规划 —— 不在本需求（那是 ADR-0063 的 `EnterPlanMode`）。
+- 场景 5：模型想自己进入规划 —— 不在本需求，也不是模式方案的领域（ADR-0063 已被取代）。
 
 ---
 
@@ -163,9 +152,9 @@ apps/ys-agent/src/
 
 ### Q3 建议与理由
 
-| 维度 | agent（预定义角色） | 模式（ADR-0063） |
+| 维度 | agent（预定义角色） | 模式（ADR-0063，已被取代） |
 |---|---|---|
-| 机制现状 | **已有**（ADR-0079 accepted）：`build_role(ws, Option<&RoleDef>)` 一次装配工具表 + 沙箱 + 提示 | **未落地**（proposed）：`SetPlanMode` / `EnterPlanMode` / `ExitPlanMode` 全无 |
+| 机制现状 | **已有**（ADR-0079 accepted）：`build_role(ws, Option<&RoleDef>)` 一次装配工具表 + 沙箱 + 提示 | 未落地，已被本需求取代 |
 | sandbox 档位 | 装配期决定：切角色即重建 `Exec`（`toolset.rs:176`）+ 工具表 | ADR-0063 立了「工具表恒定」⇒ 改档位要新开内部可变挂载点；`Exec` 已 `Arc` 冻结进工具（`subagent.rs:1341` M8） |
 | 只读实现 | 两件同时可表达：`tools` 过滤去掉 `write`/`edit` + `sandbox = ro` | 要靠门禁拒绝 `write`/`edit` 调用 + 只读沙箱，两套新面 |
 | 入口 / 状态 | `/agent plan`、`--agent plan`、Tab、状态行、`meta.agent`、`/resume` 恢复**全部现成** | 新命令 `/plan` `/yolo`、新请求变体、新应答信道（第四通道） |
@@ -197,7 +186,7 @@ apps/ys-agent/src/
 |---|---|---|
 | **Q4 集合** | 本轮只加 `plan`；`general` 仍是默认；`explore` 维持只作 subagent | 用户只点名了 `plan`；每多一个角色都让 `<available_agents>` / `order` / Tab 轮转多一项，而其余角色用磁盘 `AGENT.md` 已经能写 |
 | **Q5 可派发** | `plan` 进 UI 清单（`AgentView.order`，可 `/agent plan` / Tab / 浮层），**不进** `<available_agents>`、不参与 `subagent_async` | 派发出去的子 agent 没有追加段（无 `todo` / `subagent_*`），只读子 agent 已经有 `explore`；把 `plan` 写进提示清单只会诱导模型派发一个残缺角色。现状两处共用同一份清单（`assembly.rs:315` `role_roster` 与 `view.rs:228` `available`），**需拆成两个面** |
-| **Q6 入口** | 只用既有 `/agent plan` 与 `--agent plan`，**不新增 `/plan`** | `/plan` 已被 ADR-0063（proposed）占名（`/plan` 进模式 / `/yolo` 退出）；它也容易让用户误以为有回合内切换。若将来再上模式，名字不撞 |
+| **Q6 入口** | 只用既有 `/agent plan` 与 `--agent plan`，**不新增 `/plan`** | `/plan` 属于已被取代的模式方案（ADR-0063）；它也容易让用户误以为有回合内切换 |
 | **Q7 model / effort** | 不钉住：`plan` 不设 `model` / `effort`，沿用 `user > role > config`（`config.rs:340`/`504`），默认 effort 就是 `high` | 钉模型会出新用户无凭证就失败 / 账单意外；想调就用既有 `/model` / `/effort` |
 | **Q8 沙箱降级** | **fail-closed：偷不到沙箱就拒绝切到 `plan`**，一行提示说明原因（feature 关闭 / seabox 不可用 / `--no-sandbox`），当前角色不变；`--agent plan` 启动期同样退出 | 用户明确要求「`bash` 也不能写」——没有沙箱就做不到，静默降级 = 假承诺。搬运已有 fail-closed 纪律：未知名 `--agent` 退出（`main.rs:3209`）、按名指模型拿不到凭证报错（`subagent.rs:1225`）。**判据现成**：`BuiltAgent.exec.sandbox().is_none()`（`launch.rs:338`，已在测试里用，`assembly.rs:685`）⇒ `apply_agent_switch` 在 `build_role` 后检查就够，不新增探测 |
 

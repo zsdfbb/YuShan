@@ -1,13 +1,15 @@
 # 0063 — Plan 模式：工具恒定 + 调用期门禁 + 一条单向应答信道
 
+> ⚠️ **已被 [ADR-0085](0085-builtin-plan-agent.md) 取代（2026-12-22）**：只读规划改走内置只读主 agent
+> `plan`（工具表去掉 `write`/`edit` + `WorkspaceRo` 沙箱）。本文仅作决策沿革留档，不是现行依据。
+
 给主 agent 一个会话级只读模式 `Plan | Yolo`（默认 `Yolo`）。工具表**不变**，
 `write` / `edit` / `bash_bg` 在 `call()` 开头读状态并拒绝；`ExitPlanMode` 在回合内
 挂住等用户回答，为此新开**一条** UI → app 的应答信道 —— 这是全部新增通信路径。
 
 ## Status
 
-proposed（2026-10-31；设计见 [`docs/arch/plan-mode/design.md`](../arch/plan-mode/design.md)，
-需求见 [`context.md`](../arch/plan-mode/context.md)）
+superseded by [ADR-0085](0085-builtin-plan-agent.md)（2026-12-22；原 proposed 2026-10-31）
 
 ## 背景
 
@@ -175,8 +177,6 @@ E 命令与状态栏 / F 模式存续 / G 变异脚本）。
 
 ## 关联
 
-- `docs/arch/plan-mode/context.md` — 需求与已定决策（权威来源）
-- `docs/arch/plan-mode/design.md` — 落地设计（本文的实现细节全在那里）
 - ADR-0013 — 取消即消息（`Boundary::Abort` 只置标记、不 drop future ⇒ 本设计必须轮询）
 - ADR-0010 — Agent 无状态（会话状态归接线器 ⇒ 模式归 `app_loop` 的进程级镜像）
 - ADR-0021 — `ToolPlugin` 装配缝（本设计**不**建通用审批 UI，理由同 ADR-0014）

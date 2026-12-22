@@ -11,6 +11,8 @@
 
 accepted（2026-09-23）
 
+> 局部修订：成本数字已作废（见 [ADR-0029](0029-subagent-landing-decisions.md:66)）；同步派发已被 [ADR-0065](0065-subagent-send-and-auto-turn.md) 取代（只留 `subagent_async`）。
+
 ## 背景
 
 - **需求原话**：「我需要 subagent 的能力，至少能够区分主 agent 和 subagent，主 agent 可以派发 subagent 完成一些任务。」经澄清四点：① 子 agent **不能自嵌套**（工具表裁剪）；② TUI **只显示「在工作」即可、内容不展示**，但父 agent 需处理**返回和产物**；③ 模型**可指定**（工具参数）；④ **先补 P0 prefix 指纹测试再加工具**。

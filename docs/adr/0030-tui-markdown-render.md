@@ -11,9 +11,8 @@ accepted（2026-10-09）
 表格**原样作为字符显示**。用户要求把 assistant 文本升级为**结构化 Markdown 渲染**，并明确
 **标题 / 加粗 / 斜体 / 表格必须支持**；深度为**结构化、不做语法高亮**。
 
-**这是一次产品红线的反转。** Markdown 渲染此前被本仓**正式列为「已砍」**，至少三处文档在案：
-`gap-closure/context.md:10,390`、`tui-stack-revisit/design.md:152`、
-`tui-pi-codewhale-borrow/design.md:23,34,77,151`。原砍掉的理由是成本（pi ~1k 行 / CodeWhale ~4k 行 renderer）
+**这是一次产品红线的反转。** Markdown 渲染此前被本仓**正式列为「已砍」**（`gap-closure/context.md:10,390`）。
+原砍掉的理由是成本（pi ~1k 行 / CodeWhale ~4k 行 renderer）
 与「后台 agent + 简洁 TUI」的定位。**本轮反转的理由**：coding agent 的主要产出就是 Markdown 文本，
 把它当纯字符显示是对话区可读性的主要短板 —— 这不是「花活」，是核心内容通道的渲染质量。
 红线其余部分（**语法高亮 / Theme / Diff Viewer / 可配快捷键**）**维持砍掉**。
@@ -158,8 +157,6 @@ accepted（2026-10-09）
   [`context.md`](../arch/tui-markdown-render/context.md)、[`research.md`](../arch/tui-markdown-render/research.md)
 - 复核报告：[`docs/arch/tui-markdown-render/review.md`](../arch/tui-markdown-render/review.md)
   （本次修订的依据；四维判断 + 风险排序 + A1–A5/B1–B2）
-- 被反转的红线：[`docs/arch/gap-closure/context.md`](../arch/gap-closure/context.md)、
-  [`docs/arch/tui-stack-revisit/design.md`](../arch/tui-stack-revisit/design.md)、
-  [`docs/arch/tui-pi-codewhale-borrow/design.md`](../arch/tui-pi-codewhale-borrow/design.md)
+- 被反转的红线：[`docs/arch/gap-closure/context.md`](../arch/gap-closure/context.md)
 - 库：[joshka/tui-markdown](https://github.com/joshka/tui-markdown)（README 自述 PoC）、
   [ratatui BREAKING-CHANGES (v0.30)](https://raw.githubusercontent.com/ratatui/ratatui/main/BREAKING-CHANGES.md)

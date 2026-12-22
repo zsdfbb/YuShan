@@ -34,7 +34,7 @@ crates/ys-tool/src/notice.rs         append_notices 的唯一实现（第 3 个�
 crates/ys-tool/src/summarizer.rs     总结能力的**窄 trait**：Summarizer（唯一方法 summarize）
 crates/ys-tool/src/context.rs        ToolContext.summarizer: Option<&dyn Summarizer> + with_summarizer builder
 crates/ys-loop/src/summarize.rs      SUMMARIZE_SYSTEM 固定提示词 + ModelSummarizer + NoopModelEventSink
-crates/ys-loop/src/basic.rs          ★**唯一生产接线点**：就地构造 ModelSummarizer + .with_summarizer(...)
+crates/ys-loop/src/basic.rs          ★**两处调用点**（串行 `invoke_tool` / 并行 `run_parallel_segment`）：注入优先，未注入回落 `ModelSummarizer`
 adapters/tools-basic/src/{lib,grep,find,ls}.rs   三处改一行：委托 `ys_tool::append_notices`（输出逐字节不变）
 apps/ys-agent/src/toolset.rs     build_tools(workspace, web)；EXPECTED_ORDER 追加 websearch/webfetch
 apps/ys-agent/src/main.rs        WebConfig::from_env() + sweep_fetched(&web, FETCHED_MAX_AGE) 显式调；修 sessions_dir
@@ -330,7 +330,7 @@ yuanbao_key = "sk-…"
 - `crates/ys-loop/src/summarize.rs`：自建 **`RecordingModel`**（记录**最后一次** `ModelRequest`）断言
   `tools.is_empty()`、system **含 untrusted 框架**、`max_tokens == 1024`（app 不再覆盖 config 级
   `max_tokens` ⇒ 即为线上生效值）、空响应 ⇒ `Err`。
-- `crates/ys-loop/src/lib.rs`：**接线探针**（`ProbeTool` 读 `ctx.summarizer.is_some()`）——
+- `crates/ys-loop/src/lib.rs`：**接线探针**（`ProbeTool` 读 `ctx.summarizer.is_some()`；另有 `injected_summarizer_wins_on_{serial,parallel}_path` 锁住「注入优先」）——
   这是**唯一**能抓住「**删掉生产接线**」的用例。
 - `apps/ys-agent/src/toolset.rs` / `prompt.rs` / `main.rs`：9 工具顺序、两条 hint 合并、`sessions_dir` 回归、
   `sweep_fetched` 只清 `Primary` 且保留新文件、prompt snippet 逐字断言。

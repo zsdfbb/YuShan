@@ -47,6 +47,7 @@ GROUPS = (
     "wheel",
     "plugin",
     "cross-provider",
+    "plan",
 )
 
 # 测试命令模板：`{pkg}` 由 `Mutant.package` 填，其余原样。
@@ -125,6 +126,7 @@ PLUGIN_FIBER = "crates/ys-plugin/src/fiber.rs"
 PLUGIN_CONTEXT = "crates/ys-plugin/src/context.rs"
 PLUGIN_EFFECT = "crates/ys-plugin/src/effect.rs"
 PLUGIN_EVENTS = "crates/ys-plugin/src/events.rs"
+PLUGIN_APPROVAL = "crates/ys-tool/src/approval.rs"
 
 
 # ─────────────────────── cancellation：取消链路（ADR-0046） ───────────────────────
@@ -1665,6 +1667,141 @@ PLUGIN: list[Mutant] = [
              "        {\n            let _held = lock!(app.services);\n            let _ = &_held;\n            app.wake_all();\n        }\n        Ok(disposer)")
         ],
     ),
+    Mutant(
+        group="plugin",
+        package="ys-loop",
+        name="并行段忽略注入的 summarizer（回落模型摘要器）",
+        desc="M1.5 可达性：并行调用点只钉一处的话，单点改坏不会变红",
+        cmd=CMD_PKG,
+        expect_red="injected_summarizer_wins_on_parallel_path",
+        edits=[
+            (LOOP_BASIC,
+             "            let fallback = ModelSummarizer { model: ctx.model };\n            let summarizer: &dyn ys_tool::Summarizer = ctx.summarizer.unwrap_or(&fallback);\n            // 用 `buffer_unordered` 而非 `spawn`",
+             "            let fallback = ModelSummarizer { model: ctx.model };\n            let summarizer: &dyn ys_tool::Summarizer = &fallback;\n            // 用 `buffer_unordered` 而非 `spawn`")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-tool",
+        name="ApprovalChain 首个 Denied 后不短路（继续问后续 handler）",
+        desc="M1.5 组合器：一票否决即停问，不得继续弹审批框",
+        cmd=CMD_PKG,
+        expect_red="approval_chain_first_denied_vetoes",
+        edits=[
+            (PLUGIN_APPROVAL,
+             "            if let ApprovalDecision::Denied { reason } =\n                handler.request_approval(tool_name, input).await\n            {\n                return ApprovalDecision::Denied { reason };\n            }",
+             "            if let ApprovalDecision::Denied { reason } =\n                handler.request_approval(tool_name, input).await\n            {\n                let _ = reason;\n            }")
+        ],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-tool",
+        name="ToolSink 撤销失效（dispose 变 no-op）",
+        desc="M2 贡献槽：卸载插件后它的工具必须从表里消失",
+        cmd=CMD_PKG,
+        expect_red="dispose_is_targeted_and_idempotent",
+        edits=[(
+            "crates/ys-tool/src/contribution.rs",
+            "        entries.retain(|(entry, _)| *entry != id);",
+            "        let _ = id;",
+        )],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-tool",
+        name="ToolSink 折表不按 order 排序",
+        desc="M2 贡献槽：顺序必须是编译期 order 常量，不由贡献插入序决定",
+        cmd=CMD_PKG,
+        expect_red="drain_sorted_orders_by_order",
+        edits=[(
+            "crates/ys-tool/src/contribution.rs",
+            "        plugins.sort_by_key(|p| p.order);",
+            "        // mutated: no sort",
+        )],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-agent",
+        name="web 插件不贡献工具（apply 空转）",
+        desc="M2 adapter：插件未 contribute ⇒ 折出的表少两条、卸载用例也红",
+        cmd=CMD_PKG,
+        expect_red="plugin_fold_matches_sync_producers",
+        edits=[(
+            "adapters/tools-web/src/plugin.rs",
+            "            for plugin in web_tool_plugins(&config) {",
+            "            for plugin in Vec::<ToolPlugin>::new() {",
+        )],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-agent",
+        name="build_agent_with_loop 忽略 agent-loop 工厂",
+        desc="M2 agent-loop 服务：工厂被丢掉 ⇒ builder 仍回落 BasicLoop，行为静默退步",
+        cmd=CMD_PKG,
+        expect_red="build_agent_with_loop_uses_the_factory",
+        edits=[(
+            "apps/ys-agent/src/main.rs",
+            "    if let Some(factory) = loop_factory {\n        builder = builder.agent_loop(BoxedLoop(factory.build()));\n    }",
+            "    let _ = loop_factory;",
+        )],
+    ),
+]
+
+
+# ─────────────────────── plan：`/plan [<任务>]` 一族 ───────────────────────
+PLAN_GROUP: list[Mutant] = [
+    Mutant(
+        group="plan",
+        package="ys-agent",
+        name="① 切失败也派活：`plan_task_to_dispatch` 不看 `switched_ok`",
+        desc="切到 `plan` 失败（未知名 / 装配失败）仍把任务发出去 —— 任务会以当前（通常是 `general` 可写）角色跑，正好与敲 `/plan` 的意图相反。",
+        cmd=CMD_PKG,
+        expect_red="plan_task_is_dropped_when_switch_failed",
+        edits=[(
+            APP_LOOP,
+            "fn plan_task_to_dispatch(task: Option<Message>, switched_ok: bool) -> Option<Message> {\n    task.filter(|_| switched_ok)\n}",
+            "fn plan_task_to_dispatch(task: Option<Message>, switched_ok: bool) -> Option<Message> {\n    // MUTATION: 切失败也照样派\n    let _ = switched_ok;\n    task\n}",
+        )],
+    ),
+    Mutant(
+        group="plan",
+        package="ys-tui-coding",
+        name="② `/plan` 被折成两条请求（SetAgent + Prompt）",
+        desc="TUI 把切换与派活拆成两条 `Request` ⇒ app 侧按「先 SetAgent 后 Prompt」跑，切失败就无从拦下任务（这正是单条 `Plan` 变体要防的）。",
+        cmd=CMD_TUI_LIB,
+        expect_red="plan_with_task_sends_one_request_and_does_not_light_working",
+        edits=[(
+            "crates/ys-tui-coding/src/commands.rs",
+            "fn parse_plan(task: &str) -> Action {\n    Action::Request(Request::Plan {\n        task: if task.is_empty() {\n            None\n        } else {\n            Some(prompt_message(task))\n        },\n    })\n}",
+            "fn parse_plan(task: &str) -> Action {\n    // MUTATION: 有任务时改发普通 Prompt（丢掉切换那条）\n    Action::Request(if task.is_empty() {\n        Request::SetAgent {\n            name: Some(\"plan\".into()),\n        }\n    } else {\n        Request::Prompt(prompt_message(task))\n    })\n}",
+        )],
+    ),
+    Mutant(
+        group="plan",
+        package="ys-tui-coding",
+        name="③ `/plan` 当场点亮 Working（切失败就卡死）",
+        desc="本地把 `is_turning` 置真 ⇒ 切换失败时永远等不到终局事件，界面卡在 Working，Esc 也回不来。",
+        cmd=CMD_TUI_LIB,
+        expect_red="plan_with_task_sends_one_request_and_does_not_light_working",
+        edits=[(
+            "crates/ys-tui-coding/src/events.rs",
+            "    if let Some(msg) = task {\n        app.note_queued_task(message_text(msg));\n    }",
+            "    if let Some(msg) = task {\n        // MUTATION: 当成普通提交，当场进 turn 态\n        app.begin_local_turn(message_text(msg));\n    }",
+        )],
+    ),
+    Mutant(
+        group="plan",
+        package="ys-tui-coding",
+        name="④ `/plan <任务>` 的任务原文被折叠空白",
+        desc="从 `split_whitespace` 重拼任务文本 ⇒ 用户敲的缩进 / 换行被折成单空格（同 `/goal` 的坑）。",
+        cmd=CMD_TUI_LIB,
+        expect_red="parse_plan_switches_and_optional_task",
+        edits=[(
+            "crates/ys-tui-coding/src/commands.rs",
+            "        \"plan\" => parse_plan(text[1 + name.len()..].trim()),",
+            "        \"plan\" => parse_plan(&arg()),",
+        )],
+    ),
 ]
 
 
@@ -1677,6 +1814,7 @@ BY_GROUP: dict[str, list[Mutant]] = {
     "wheel": WHEEL,
     "plugin": PLUGIN,
     "cross-provider": CROSS_PROVIDER,
+    "plan": PLAN_GROUP,
 }
 
 MUTANTS: list[Mutant] = [m for g in GROUPS for m in BY_GROUP[g]]

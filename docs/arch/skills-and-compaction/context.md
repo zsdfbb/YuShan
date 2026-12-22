@@ -166,7 +166,7 @@ TUI(ys-tui-coding)  ──Request──►  app_loop  ──run_turn──►  A
 
 ### 命令的四分类（既有架构结论，skills 的直接先例）
 
-`docs/arch/coding-agent-tui/tui-repl-context.md:266-296`：
+（已作废的行式 REPL 前身曾给出的命令四分类，归类结论仍有效）：
 
 | 结果去哪 | 命令 | 对 agent 的影响 |
 |---|---|---|
@@ -276,7 +276,7 @@ TUI(ys-tui-coding)  ──Request──►  app_loop  ──run_turn──►  A
 
 ### 演进
 
-11. **`docs/arch/coding-agent-tui/tui-repl-context.md:158,216` 把 `ys-skill` crate 列为「明确不做」**，且指出它与 `gap-closure` 的 `ys-` 命名方案冲突（**方案里没有 `ys-skill`**）。该文档是已作废前身，但**这条否决需显式推翻**。
+11. **`ys-skill` crate 曾被列为「明确不做」**（旧的行式 REPL 前身），且与 `gap-closure` 的 `ys-` 命名方案冲突（**方案里没有 `ys-skill`**）。该文档已作废，但**这条否决需显式推翻**。
 12. **`docs/arch/tui-status-display/context.md:117` 否决「context 占比」字段**（理由：需 `RunLimits` API 扩展）；同处还写「**Auto-compact 状态指示**（compact 是手动命令）」❌ —— **这条已被现状推翻**：自动压缩早已实现（`basic.rs:130-137`），否决理由（"手动命令"）与事实不符。
 13. `docs/extension-points.md:51` 已把「自动压缩上下文」归入 **Compaction（回合内，已有）**并标注「**已实现**」—— 与本次调研一致。
 
@@ -403,6 +403,6 @@ TUI(ys-tui-coding)  ──Request──►  app_loop  ──run_turn──►  A
 
 | 冲突 | 出处 | 处置 |
 |---|---|---|
-| `ys-skill` crate「明确不做」 | `tui-repl-context.md:158,216`（已作废前身） | 显式推翻或限定（→ Q3 一并裁决） |
+| `ys-skill` crate「明确不做」 | 已作废的行式 REPL 前身 | 显式推翻或限定（→ Q3 一并裁决） |
 | 「Auto-compact 状态指示」被否决 | `tui-status-display/context.md:117`（理由「compact 是手动命令」） | **理由已被现实推翻**（自动压缩早已存在），需更新该记录 |
 | 「context 占比」字段被否决 | `tui-status-display/context.md:111-117` | 若压缩要做可见性，需先解此否决 |

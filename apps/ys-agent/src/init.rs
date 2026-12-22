@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use ys_component::{
-    CompactPolicy, DEFAULT_BATCH_NUDGE_AT_TOOL_CALLS, DEFAULT_SOFT_ROUND_ADVICE_AT,
-    DEFAULT_STREAM_INTERRUPT_RETRIES,
+    CompactPolicy, DEFAULT_BATCH_NUDGE_AT_TOOL_CALLS, DEFAULT_REPEAT_NUDGE_AT,
+    DEFAULT_SOFT_ROUND_ADVICE_AT, DEFAULT_STREAM_INTERRUPT_RETRIES,
 };
 use ys_config::ConfigDocument;
 
@@ -143,6 +143,11 @@ fn top_group() -> Group {
                 "soft_round_advice_at",
                 &DEFAULT_SOFT_ROUND_ADVICE_AT.to_string(),
                 "轮数软提醒阈值（0 = 关闭）",
+            ),
+            top(
+                "repeat_nudge_at",
+                &DEFAULT_REPEAT_NUDGE_AT.to_string(),
+                "重复工具调用批阈值（0 = 关闭）",
             ),
             top(
                 "stream_interrupt_retries",

@@ -190,7 +190,7 @@ CodeWhale / Claude Code / pi **三家一致：子会话与父会话隔离**（�
 
 今天加一个工具要手改 **6 处**：`EXPECTED_ORDER`（`toolset.rs:40-50`）、`vec!` 字面量（`:94-106`）、三处 `assert_eq!(tools.len(), 9)`（`:226, :316, :493`）、`prompt.rs:117` 的 `tool_snippet` 分支、`prompt.rs:140` 的 `tool_guidelines` 分支。
 
-⚠️ **且加工具会改变 prompt 前缀字节**，而**今天没有任何测试锁住它** —— 这正是 `docs/adr/0021` 决策 6 定的 P0 前置项（prefix 指纹测试），**尚未落地**。`docs/arch/hooks-and-plugins/notes.md` 的待办 ①/②（P0 指纹 + `ToolPlugin` 装配缝）与本需求**直接交汇**：subagent 工具会是那 6 处连锁点的下一个真实消费者。
+⚠️ **且加工具会改变 prompt 前缀字节**，而**今天没有任何测试锁住它** —— 这正是 `docs/adr/0021` 决策 6 定的 P0 前置项（prefix 指纹测试），**已落地**（`prefix_fingerprint_is_anchored_and_stable`）。`docs/arch/hooks-and-plugins/notes.md` 的待办 ①/②（P0 指纹 + `ToolPlugin` 装配缝）与本需求**直接交汇**：subagent 工具会是那 6 处连锁点的下一个真实消费者。
 
 ### D10 系统提示必须改口
 
@@ -272,7 +272,7 @@ CodeWhale / Claude Code / pi **三家一致：子会话与父会话隔离**（�
   - `BashTool` 的取消靠 100ms 轮询（`is_aborted()`）；子 agent 若并发跑多个，取消延迟与资源占用需评估。
 - **演进**
   - **本仓没有 branch / fork** ⇒ CodeWhale/pi 的「从历史重放重建子 agent 状态」在本仓**语义不成立**，不应照抄。
-  - **follow-up 已设计未实现**（`docs/design-plans/2026-09-15-follow-up.md`，`apps/ys-agent/src/` 下无 `follow_up.rs`）—— subagent 与 follow-up 都会「增回合 / 跨回合驱动」，**边界需对齐**（前者是「模型派发」，后者是「系统追问」）。
+  - **follow-up 已设计未实现**（`docs/design-plans/completed/2026-09-15-follow-up.md`，`apps/ys-agent/src/` 下无 `follow_up.rs`）—— subagent 与 follow-up 都会「增回合 / 跨回合驱动」，**边界需对齐**（前者是「模型派发」，后者是「系统追问」）。
   - **`docs/arch/hooks-and-plugins/notes.md` 的 12 项待办**里，①（P0 prefix 指纹）与 ②（`ToolPlugin`）**是本需求的前置或强相关项**。
   - **已知缺口**：todo 状态会被压缩摘要掉（同型问题会在子 agent 上重现 —— 子会话也会被压缩）。
 - **组织**
@@ -367,7 +367,7 @@ CodeWhale / Claude Code / pi **三家一致：子会话与父会话隔离**（�
 - 决策：[ADR-0010](../../adr/0010-actor-model-agent-api-revision.md)（Agent 无状态 / actor 上移）、[ADR-0013](../../adr/0013-cancel-token-removal-boundary-source.md)（取消即消息）、[ADR-0014](../../adr/0014-follow-up-without-hook-system.md)（不建 hook）、[ADR-0021](../../adr/0021-plugin-seam-without-hook-system.md)（装配缝 / 不引入 details）
 - **直接交汇**：[`docs/arch/hooks-and-plugins/notes.md`](../hooks-and-plugins/notes.md)（待办 ①P0 指纹 / ②`ToolPlugin`；④ 五条缝的装配方式）
 - 术语：[`docs/CONTEXT.md`](../../CONTEXT.md)（Turn / Round / StopReason / Follow-up / Compaction）
-- 相邻已设计未实现：[`docs/design-plans/2026-09-15-follow-up.md`](../../design-plans/2026-09-15-follow-up.md)
+- 相邻已设计未实现：[`docs/design-plans/completed/2026-09-15-follow-up.md`](../../design-plans/completed/2026-09-15-follow-up.md)
 - 上下文压缩（子会话同样受其约束）：[`docs/design-final/compaction.md`](../../design-final/compaction.md)
 - 加工具的连锁点先例：[`docs/arch/skills/context.md`](../skills/context.md)（D1 推论 1）
 - subagent 缺口的历史记录：[`docs/arch/skills-and-compaction/context.md`](../skills-and-compaction/context.md)（`:237-238, 265, 317`）、[`docs/arch/per-turn-model-switch/context.md`](../per-turn-model-switch/context.md)（`:193`）、[`docs/arch/webfetch-summarize/context.md`](../webfetch-summarize/context.md)（`:153`）

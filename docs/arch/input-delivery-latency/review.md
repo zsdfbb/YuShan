@@ -81,7 +81,7 @@ ADR-0047 决策 5 与 design §3 方案 C 的「致命缺陷 1」互相矛盾，
 
 **修复要求**（必须选一种，并写进 ADR）
 
-1. **回合后自起回合**：`run_turn_once` 返回后，若投递队列非空 ⇒ **不再回到 `request_rx.recv()`**，而是在外层循环内直接起下一回合（形状与 ADR-0014 follow-up 的「回合结束后起一轮」一致，`docs/design-plans/2026-09-15-follow-up.md:61`）。同时必须处理「自动回合结束后队列仍非空」的**连锁**，并设上限（防套娃，ADR-0014 已有 `follow_ups` 上限先例）。
+1. **回合后自起回合**：`run_turn_once` 返回后，若投递队列非空 ⇒ **不再回到 `request_rx.recv()`**，而是在外层循环内直接起下一回合（形状与 ADR-0014 follow-up 的「回合结束后起一轮」一致，`docs/design-plans/completed/2026-09-15-follow-up.md:61`）。同时必须处理「自动回合结束后队列仍非空」的**连锁**，并设上限（防套娃，ADR-0014 已有 `follow_ups` 上限先例）。
 2. **显式唤醒**：`DeliveryQueue` 带一个 `Notify`（或 `watch`），外层 `select!`（`app_loop.rs:336-340`，注意 `models_rx` 那支也要一起 race）同时等 `request_rx` 与该唤醒源。
 
 > 附带实现点：`request_rx` 目前**不在 `TurnCtx` 里**（`app_loop.rs:835-863` 只有 `sink_rx` / `boundary_rx`）⇒ 回合内 `select!` 要消费它，得先把 `&mut mpsc::Receiver<Request>` 穿进 `TurnCtx`。§6 实现要点未提这一步。

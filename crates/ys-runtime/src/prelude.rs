@@ -9,6 +9,6 @@ pub use ys_model::{Model, ModelError, ModelRequest, ModelResponse};
 pub use ys_protocol::{Boundary, BoundarySource, QueueBoundarySource};
 pub use ys_session::{MemorySession, Session, SessionError};
 pub use ys_tool::{
-    ApprovalDecision, ApprovalHandler, AutoApprove, Tool, ToolContext, ToolError, ToolRegistry,
-    ToolSpec,
+    ApprovalChain, ApprovalDecision, ApprovalHandler, AutoApprove, Summarizer, Tool, ToolContext,
+    ToolError, ToolRegistry, ToolSpec,
 };

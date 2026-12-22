@@ -25,6 +25,7 @@
 //! 降级提示由 store **产出**（`take_degraded_hint` 形态），去处由接线器决定。
 
 pub mod entry;
+pub mod plugin;
 pub mod render;
 pub mod store;
 pub mod tool;
@@ -32,6 +33,7 @@ pub mod tool;
 pub use entry::{
     MemoryEntry, is_valid_id, normalize_text, parse_line, render_disk_line, render_line,
 };
+pub use plugin::{MemoryPlugin, ORDER, memory_tool_plugin};
 pub use render::{
     MAX_BLOCK_BYTES, MEMORY_PATH, index_block, index_block_with_path, index_hash, marker,
 };

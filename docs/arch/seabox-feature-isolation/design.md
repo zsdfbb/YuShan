@@ -31,7 +31,7 @@ macOS 上 `sandbox-exec` 缺失（`crates/ys-seabox/src/macos/imp.rs:802` 的同
 unrestricted; `cargo test` etc. can write anywhere the user can.
 ```
 
-**不面向模型**：系统提示不提沙箱、不列「可以绕过」——列举等于教它绕过（plan-mode 决策 6 同规）。
+**不面向模型**：系统提示不提沙箱、不列「可以绕过」——列举等于教它绕过。
 
 ### 1.3 产物三：模型看到的拒绝结果（`bash` 工具结果原文）
 
@@ -78,7 +78,7 @@ pub fn classify_output(&self, exit_code: i32, blocked: Option<(u32, u32)>, stder
 | # | 决策 | 一句话 |
 |---|---|---|
 | **D1** | feature 声明在 `ys-tools-basic`（`sandbox`，默认开），`ys-agent` 转发 | 三处 spawn 都在那儿；两条依赖边写 `default-features = false`，否则 `--no-default-features` 静默失效 |
-| **D2** | 不引入 trait 抽象层；用 `Child` 封闭枚举 + `Exec` 集中构造点 | plan-mode 决策 5 已禁抽象层；枚举没有 trait object 的跨动态库问题，关闭态 `Exec` 是 ZST |
+| **D2** | 不引入 trait 抽象层；用 `Child` 封闭枚举 + `Exec` 集中构造点 | 本仓只消费 seabox、不定义沙箱抽象层，且硬约束禁止跨动态库边界传 trait object；枚举没有 trait object 的跨动态库问题，关闭态 `Exec` 是 ZST |
 | **D3** | `Exec` 是**参数**（`BashTool::with_exec`），不是 `OnceLock` 全局 | 全局无法在多策略/多 workspace 测试里隔离；macOS 策略绑 cwd（`macos/imp.rs:95`）必须按 workspace 构造 |
 | **D4** | 走 `Sandbox::spawn(Piped)` + 复用 `drain_tail`，**不用** `execute()` | `execute()` 无输出上限（`child.rs:206`）且跑到底（丢 `bash.rs:553` 的超时过继后台） |
 | **D5** | `OwnedFd` → `AsyncFd`（不用 `tokio::fs::File`） | `File::from_std` 每次 read 走 `spawn_blocking`（2 MiB = 256 次切换）；`AsyncFd` 需新增 tokio `net` feature（拉 `socket2`，已在 lock）。用 `AsyncFd::new`（本仓锁 tokio **1.53.1**，见下） |
@@ -251,9 +251,9 @@ seabox 开专属用例挂在 `#[cfg(feature = "sandbox")] mod`；关闭遍自动
 
 ### D2 不引入 trait 抽象层；`Child` 封闭枚举 + `Exec` 集中构造
 
-`plan-mode` 决策 5 已定「本仓只消费 seabox，不定义沙箱抽象层」，且硬约束禁止跨动态库边界传 trait object。封闭枚举让关闭态编译成单态（`Child::Plain` 唯一），不需要 `dyn`。
+本仓只消费 seabox、不定义沙箱抽象层（硬约束禁止跨动态库边界传 trait object）。封闭枚举让关闭态编译成单态（`Child::Plain` 唯一），不需要 `dyn`。
 
-**否决「`trait Spawner`」**：若选它，关闭态仍会编出 trait 对象与 vtable，且违反决策 5；将来加第三个后端时 `Child` 加 variant 的代价 ≤ trait 加实现的代价。
+**否决「`trait Spawner`」**：若选它，关闭态仍会编出 trait 对象与 vtable；将来加第三个后端时 `Child` 加 variant 的代价 ≤ trait 加实现的代价。
 
 ### D3 `Exec` 是参数（`with_exec`），不是 `OnceLock` 全局
 
@@ -314,7 +314,7 @@ SAFETY（升级后）：`register` 是 `unsafe fn` 且**需在 runtime 上下文
 
 **否决「本仓自己扫 stderr 判拒绝」**：若选它，会观察到两份判据（`Operation not permitted` 字面量、退出码表）各自漂移——seabox 改了 `DENIED_MARKER`（`macos/imp.rs:57`）这边不会跟随。
 
-**否决「不做拒绝文案」**：若选它，模型会把 `Permission denied` 当成自己的错，反复重试同一条命令（plan-mode 决策 6 已论证过）。
+**否决「不做拒绝文案」**：若选它，模型会把 `Permission denied` 当成自己的错，反复重试同一条命令。
 
 ### D11 先跑 0 号 spike 再写 `launch.rs`
 
@@ -324,11 +324,11 @@ D4/D5/D6 全押在「`spawn(Piped)` → `AsyncFd` → 有界轮询 wait」这条
 
 ## 9. 明确不做
 
-- 不做沙箱抽象层 / 可替换 trait —— plan-mode 决策 5 已禁，本仓定位「不做安全」。
+- 不做沙箱抽象层 / 可替换 trait —— 本仓只消费 seabox，定位「不做安全」。
 - 不做 plan 模式状态机（`/plan` `/yolo`、`EnterPlanMode`/`ExitPlanMode`、`PlanPrompt`）—— 那是切片 ②。
 - 不做细粒度策略配置（per-tool / per-path / 用户可写策略文件）—— 只有两档 + `off`。
 - 不做网络/seccomp/namespace 的产品化配置 —— 不进用户可配项；默认态固定（macOS 显式 `with_mac_net(All)`，Linux 不 `unshare-net`）。
-- 不把 `write`/`edit` 等进程内文件工具塞进沙箱 —— 它们不走子进程（plan-mode 决策 6）。
+- 不把 `write`/`edit` 等进程内文件工具塞进沙箱 —— 它们不走子进程，门禁不依赖 seabox。
 - `proc_group::kill_group`（`proc_group.rs:19`）与 `probe_ulimit_block`（`background.rs:44`）留在沙箱外 —— 杀的是宿主命名空间 pgid，探测仅读 `ulimit`。
 - 不改 `ys-seabox` 内部实现 —— 唯一例外是 D10 的公开 `classify_output`（纯增量）；不加结构化可用性 API，两个平台已有足够判定手段。
 
@@ -347,5 +347,4 @@ D4/D5/D6 全押在「`spawn(Piped)` → `AsyncFd` → 有界轮询 wait」这条
 - `review.md` — 质量分析（R1–R8 已全部处置，见该文末「处置」）
 - `spike.md` — 0 号 spike 实测结果（D4/D5/D6/D10 已被证实；`AsyncFd` 的版本差异）
 - `../adr/0080-seabox-feature-isolation.md` — 决策记录
-- `../plan-mode/context.md` — 切片 ① 的由来（决策 5/6）
-- `../../docs/arch/plan-mode/context.md:82` — 前缀缓存契约（指纹锚）
+- 前缀缓存契约（指纹锚）见 `docs/design-final/subagent-async.md:33`（`prefix_fingerprint_is_anchored_and_stable`）

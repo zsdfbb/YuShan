@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use ys_component::{
-    DEFAULT_BATCH_NUDGE_AT_TOOL_CALLS, DEFAULT_SOFT_ROUND_ADVICE_AT,
+    DEFAULT_BATCH_NUDGE_AT_TOOL_CALLS, DEFAULT_REPEAT_NUDGE_AT, DEFAULT_SOFT_ROUND_ADVICE_AT,
     DEFAULT_STREAM_INTERRUPT_RETRIES,
 };
 use ys_core::EffortLevel;
@@ -63,6 +63,9 @@ struct RawUserConfig {
     /// A6 轮数软提醒阈值（回合内轮数）。`0` = 关闭。
     #[serde(default)]
     soft_round_advice_at: Option<serde_json::Value>,
+    /// 重复工具调用批阈值（回合内连续同形批数）。`0` = 关闭。
+    #[serde(default)]
+    repeat_nudge_at: Option<serde_json::Value>,
     /// 流中断重试次数（已吐过 delta 后 provider 掐断流 ⇒ 整次尝试作废并重发）；`0` = 关闭。
     #[serde(default)]
     stream_interrupt_retries: Option<serde_json::Value>,
@@ -220,6 +223,8 @@ struct UserConfig {
     batch_nudge_at_tool_calls: Option<usize>,
     /// A6 轮数软提醒阈值覆盖（`0` = 关闭）。`None` = 未给 ⇒ [`DEFAULT_SOFT_ROUND_ADVICE_AT`]。
     soft_round_advice_at: Option<usize>,
+    /// 重复工具调用批阈值覆盖（`0` = 关闭）。`None` = 未给 ⇒ [`DEFAULT_REPEAT_NUDGE_AT`]。
+    repeat_nudge_at: Option<usize>,
     /// 流中断重试次数覆盖（`0` = 关闭）。`None` = 未给 ⇒ [`DEFAULT_STREAM_INTERRUPT_RETRIES`]。
     stream_interrupt_retries: Option<u32>,
     /// 提交后追问开关。`None` = 未给 ⇒ 默认**关**。
@@ -485,6 +490,13 @@ impl Config {
         self.user_config
             .soft_round_advice_at
             .unwrap_or(DEFAULT_SOFT_ROUND_ADVICE_AT)
+    }
+
+    /// 重复工具调用批阈值（缺省 [`DEFAULT_REPEAT_NUDGE_AT`]，`0` = 关闭）。
+    pub fn repeat_nudge_at(&self) -> usize {
+        self.user_config
+            .repeat_nudge_at
+            .unwrap_or(DEFAULT_REPEAT_NUDGE_AT)
     }
 
     /// 流中断重试次数（缺省 [`DEFAULT_STREAM_INTERRUPT_RETRIES`]，`0` = 关闭）。
@@ -1015,6 +1027,12 @@ fn parse_scalar_limits(raw: &RawUserConfig, log_path: Option<&Path>, user: &mut 
     user.soft_round_advice_at = sanitize_uint(
         "soft_round_advice_at",
         raw.soft_round_advice_at.clone(),
+        0usize,
+        log_path,
+    );
+    user.repeat_nudge_at = sanitize_uint(
+        "repeat_nudge_at",
+        raw.repeat_nudge_at.clone(),
         0usize,
         log_path,
     );
@@ -2620,7 +2638,7 @@ other-model = 1024
         }
     }
 
-    /// 三个顶层标量的合法解析：非零值被采纳，`0` 是**显式语义**（不封顶 / 关闭），不得被当成非法值丢弃。
+    /// A4 / A6 / 重复批的合法解析：非零值被采纳，`0` 是**显式语义**（不封顶 / 关闭），不得被当成非法值丢弃。
     #[test]
     fn test_latency_scalars_parse_legal_values_including_zero() {
         let mut config = test_config("deepseek-chat");
@@ -2628,35 +2646,40 @@ other-model = 1024
             r#"{
                 "context_cap_tokens": 300000,
                 "batch_nudge_at_tool_calls": 8,
-                "soft_round_advice_at": 120
+                "soft_round_advice_at": 120,
+                "repeat_nudge_at": 5
             }"#,
         )
         .unwrap();
         assert_eq!(config.context_cap_tokens(), 300_000);
         assert_eq!(config.batch_nudge_at_tool_calls(), 8);
         assert_eq!(config.soft_round_advice_at(), 120);
+        assert_eq!(config.repeat_nudge_at(), 5);
 
         let mut config = test_config("deepseek-chat");
         config.user_config = parse_user_config(
             r#"{
                 "context_cap_tokens": 0,
                 "batch_nudge_at_tool_calls": 0,
-                "soft_round_advice_at": 0
+                "soft_round_advice_at": 0,
+                "repeat_nudge_at": 0
             }"#,
         )
         .unwrap();
         assert_eq!(config.context_cap_tokens(), 0, "0 = 不封顶");
         assert_eq!(config.batch_nudge_at_tool_calls(), 0, "0 = 关闭");
         assert_eq!(config.soft_round_advice_at(), 0, "0 = 关闭");
+        assert_eq!(config.repeat_nudge_at(), 0, "0 = 关闭");
     }
 
-    /// 三个标量缺省时回落到产品默认值（上限 / 12 / 60）。
+    /// 四个标量缺省时回落到产品默认值（上限 / 12 / 60 / 3）。
     #[test]
     fn test_latency_scalars_default_when_unconfigured() {
         let config = test_config("deepseek-chat");
         assert_eq!(config.context_cap_tokens(), DEFAULT_CONTEXT_CAP_TOKENS);
         assert_eq!(config.batch_nudge_at_tool_calls(), 12);
         assert_eq!(config.soft_round_advice_at(), 60);
+        assert_eq!(config.repeat_nudge_at(), DEFAULT_REPEAT_NUDGE_AT);
     }
 
     /// 非法值逐条丢弃、回落到默认，且**不影响同一份文件里的其他键**；全程不 panic。
@@ -2666,6 +2689,7 @@ other-model = 1024
             "context_cap_tokens",
             "batch_nudge_at_tool_calls",
             "soft_round_advice_at",
+            "repeat_nudge_at",
         ] {
             for (case, value) in [
                 ("negative", "-1"),
@@ -2679,7 +2703,8 @@ other-model = 1024
                 assert!(
                     user.context_cap_tokens.is_none()
                         && user.batch_nudge_at_tool_calls.is_none()
-                        && user.soft_round_advice_at.is_none(),
+                        && user.soft_round_advice_at.is_none()
+                        && user.repeat_nudge_at.is_none(),
                     "case {key}/{case} 应被丢弃"
                 );
 
@@ -2698,6 +2723,11 @@ other-model = 1024
                 assert_eq!(
                     config.soft_round_advice_at(),
                     DEFAULT_SOFT_ROUND_ADVICE_AT,
+                    "case {key}/{case} 应回落默认"
+                );
+                assert_eq!(
+                    config.repeat_nudge_at(),
+                    DEFAULT_REPEAT_NUDGE_AT,
                     "case {key}/{case} 应回落默认"
                 );
             }

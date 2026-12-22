@@ -7,7 +7,7 @@
 > ADR-0041（撤回完工复核）、ADR-0010 附注（多回合驱动归 `app_loop`）。
 > 竞品对照见同目录 `research.md`（**不进本文件作为理由**）。
 > 质量分析见 `review.md`；follow-up 的完整实现细节见
-> `docs/design-plans/2026-09-15-follow-up.md`。
+> `docs/design-plans/completed/2026-09-15-follow-up.md`。
 
 > 📌 **状态更新（ADR-0073）**：二期定时器的「零 token 判据」**已撤销** —— `/loop`
 > 改为纯时间驱动，到点即起回合（`should_tick` / `LoopState.last_head` /
@@ -599,7 +599,7 @@ TODO 清单允许追加，但**不允许静默删除**（§5.4.2）。
 
 #### 5.4.1 清单层：复用 ADR-0024，不重新设计
 
-ADR-0024（accepted，**未实现**：全仓 `TodoStore` / `todo.json` / `should_inject` grep = 0）
+ADR-0024（accepted，**已实现**：`adapters/tools-todo` 的 `TodoStore` / `todo.json` / `should_inject`）
 已定完整形状：`adapters/tools-todo` 新 crate、`TodoStore` 唯一真值、
 `apply` 全量重写、`render_block` 字节稳定、`has_open_items` 推进判据、
 `MAX_FOLLOW_UPS = 8`。本期**直接实现它**，不另起炉灶。

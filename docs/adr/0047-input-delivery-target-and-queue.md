@@ -7,6 +7,8 @@
 **accepted (partial)**（2026-10-22；依据 `docs/arch/input-delivery-latency/context.md` 的现状调查
 与 `docs/arch/input-delivery-latency/design.md` 的三方案对比）
 
+> 局部修订：[ADR-0049](0049-final-answer-boundary-drain.md:129) 沿用本文被否理由（选项 A）。
+
 > **「partial」的含义**：**协议与队列的设计已定并 accepted，但代码尚未落地**。
 > 评审（`docs/arch/input-delivery-latency/review.md`）判 **「Request changes —— 暂不可实现」**，
 > 列出六项实施闸门 G1–G6；其中 **G2 已由 [ADR-0049](0049-final-answer-boundary-drain.md) 落地**、

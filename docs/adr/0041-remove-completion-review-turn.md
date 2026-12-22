@@ -8,6 +8,8 @@ ADR-0027 的其余部分（`max_rounds` 可配、wall-clock 预算）**不受影
 
 accepted（2026-10-17）
 
+> 局部修订：本 ADR 撤回了 [ADR-0027](0027-completion-check-and-round-budget.md) 决策 2，该处已被 [ADR-0072](0072-goal-todo-verification.md:7) 引用。
+
 ## 背景
 
 ADR-0027 决策 2 是为「长程任务撞预算后烂尾」加的兜底：模型自称完工后，系统追问一次，

@@ -94,7 +94,7 @@ pi.registerTool({
 `before_compaction` / `before_navigation`。
 
 > **注意**：`before_run_end` 的 result 是 `{ followUp?: string }` —— 这正是本仓
-> [follow-up 设计](../../design-plans/2026-09-15-follow-up.md)（**尚未实现**）想做的事。
+> [follow-up 设计](../../design-plans/completed/2026-09-15-follow-up.md)（**尚未实现**）想做的事。
 > pi 是把它做进了 harness hook，本仓设计成 `app_loop` 里的一个函数。
 
 ### 4. 装配：目录扫描 + 运行期 import
@@ -264,7 +264,7 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
 - **演进**
   - 本仓**没有** branch / fork（pi 有）⇒ 缝 ④ 的「分支正确性」论据在本仓**不成立**，
     不应照抄 `details` + 重放的复杂度。
-  - follow-up（`docs/design-plans/2026-09-15-follow-up.md`）**已设计、未实现**（`apps/ys-agent/src/` 下
+  - follow-up（`docs/design-plans/completed/2026-09-15-follow-up.md`）**已设计、未实现**（`apps/ys-agent/src/` 下
     **无** `follow_up.rs`）。ADR-0014 称它是「**可长成 hook 的 seam**」——本轮若动 hook，须先与之对齐。
   - ADR-0014 的触发条件原文：**「等第二个真实消费者出现再抽」**。todo 是第 7 个用例
     （extension-points.md 已列 6 个），且**第 7 个仍然落 Tool 桶**。
@@ -319,7 +319,7 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
 - [ ] **Q4**：是否引入 `ToolResult.details`（破坏性改 `ys-core` + JSONL 契约）？
 - [ ] **Q5**：缝 ⑤（每回合注入）要不要做？做了就要定义「谁在什么时候注入什么」，
       这是 hook 系统的**唯一入口**，也是最容易滑向「建一套通用框架」的地方。
-- [ ] **Q6**：本轮与**已完成设计但未实现**的 follow-up（`docs/design-plans/2026-09-15-follow-up.md`）
+- [ ] **Q6**：本轮与**已完成设计但未实现**的 follow-up（`docs/design-plans/completed/2026-09-15-follow-up.md`）
       是何关系？先实现 follow-up 再谈 hook，还是并行？
 
 ---
@@ -345,7 +345,7 @@ toolset::build_tools()  ── vec![read, write, edit, bash, grep, find, ls, web
 - 决策：[`docs/adr/0014-follow-up-without-hook-system.md`](../../adr/0014-follow-up-without-hook-system.md)（为何推迟 hook；两条已探明约束）
 - 规范：[`docs/design.md`](../../design.md) §6（9 个 hook 点，**有意未实现**）、§8（动态插件）、§10（Coding Hooks）
 - 术语：[`docs/CONTEXT.md`](../../CONTEXT.md)（Hook / Hookpoint / Handler / Hook Plugin 定义）
-- 未实现的相邻设计：[`docs/design-plans/2026-09-15-follow-up.md`](../../design-plans/2026-09-15-follow-up.md)
+- 未实现的相邻设计：[`docs/design-plans/completed/2026-09-15-follow-up.md`](../../design-plans/completed/2026-09-15-follow-up.md)
 - 加工具的连锁点先例：[`docs/arch/skills/context.md`](../skills/context.md)（D1 推论 1）
 - as-built：[`docs/design-final/skills.md`](../../design-final/skills.md)、[`docs/design-final/coding-agent-tui.md`](../../design-final/coding-agent-tui.md)
 - 参照实现（**未入版本库**）：`tmp/pi` 的

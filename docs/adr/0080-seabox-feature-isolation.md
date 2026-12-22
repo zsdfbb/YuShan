@@ -9,7 +9,7 @@
 
 `crates/ys-seabox` 已在 workspace 里（commit `1c3df41`），但**没有任何 crate 依赖它** —— 也就是 vendored、零消费者。而 `ys-agent` 的 `bash` / `bash_bg` / 搜索二进制三条执行路径目前**完全没有边界**（`adapters/tools-basic/src/{bash.rs:458, background.rs:520, exec.rs:150}` 各自直连 `Command`）。
 
-`docs/arch/plan-mode/context.md` 决策 5 已定：seabox 是独立切片，先于 plan 模式落地，「未启用 feature 时 `tools-basic` 行为逐字节不变」。本 ADR 是那条切片的决策记录。
+seabox 是独立切片，「未启用 feature 时 `tools-basic` 行为逐字节不变」。本 ADR 是那条切片的决策记录。
 
 ## 决策
 
@@ -30,7 +30,7 @@
 
 ## 理由
 
-- **为什么不是 trait 抽象层**：plan-mode 决策 5 已禁（「本仓只消费 seabox，不定义沙箱抽象层」），且硬约束禁止跨动态库边界传 trait object。封闭枚举的代价是加后端要改 `Child` 与 `Exec::spawn` 两处，比 trait 加实现还少。
+- **为什么不是 trait 抽象层**：本仓只消费 seabox、不定义沙箱抽象层，且硬约束禁止跨动态库边界传 trait object。封闭枚举的代价是加后端要改 `Child` 与 `Exec::spawn` 两处，比 trait 加实现还少。
 - **为什么 `Exec` 是参数**：macOS 策略绑 cwd（`crates/ys-seabox/src/macos/imp.rs:95`），进程级全局会让 `/resume` 换 workspace 后策略仍是旧 cwd；且多档位测试无法在同一个进程里跑。
 - **为什么默认开**：用户开箱即用；默认关等于需要先读文档才知道有这功能。代价是不可用路径会被绝大多数用户撞到 ⇒ 所以有决策 9 的降级。
 - **为什么不用 `execute()`**：`execute()` 会把输出收进无界 `Vec`（`child.rs:206`）——模型 `cat` 一个大文件就 OOM，而现有 `OUTPUT_CAP_BYTES`（2 MiB/流）与 `bash-full/` 落盘正是为防这个设的（有测试守）。它也拿不到流式进度与外部 abort。

@@ -183,6 +183,11 @@ impl Wiring {
         self.session.messages()
     }
 
+    /// 当前会话历史的共享快照（`/resume` 跨信道送整份历史用）：同一次会话内恒同一 `Arc`。
+    pub fn shared_messages(&self) -> Arc<Vec<Message>> {
+        self.session.shared_messages()
+    }
+
     /// 往当前会话尾部追加一条消息（**不发任何事件**）：走 `Boundary::Steer` 会 emit `UserMessage`，把注入块显示成用户自己敲的话。
     pub async fn append_message(&mut self, message: Message) -> Result<(), SessionError> {
         self.session.append(message).await
@@ -289,6 +294,21 @@ mod tests {
 
         assert!(path.is_none(), "一次性会话无文件");
         assert!(w.session_messages().is_empty(), "历史应清空");
+    }
+
+    /// **M5**：`shared_messages()` 两次调用必须给同一份 `Arc` —— `/resume` 送历史不得复制整份会话。
+    #[tokio::test]
+    async fn shared_messages_is_stable_across_calls() {
+        let mut w = Wiring::ephemeral(None, Box::new(CollectingSink::new()));
+        w.ports().session.append(text_message("hi")).await.unwrap();
+
+        let a = w.shared_messages();
+        let b = w.shared_messages();
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "两次 shared_messages 必须返回同一份 Arc：否则 /resume 每回都要复制整份历史"
+        );
+        assert_eq!(a.as_slice(), w.session_messages(), "快照内容与历史一致");
     }
 
     /// **会话切换 ⇒ 会话槽同步**：`/new` 与 `/resume` 两条路径都经 `Wiring` 的替换方法 ⇒ 工具读到的必须是**当前**会话 id。

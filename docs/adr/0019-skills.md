@@ -70,7 +70,7 @@ TUI 只「认名」（`parse` 未命中内置表但命中 `view.skills` ⇒ 发 
 - **冲突优先级取 `project > user`**（**已确认 2026-09-20**），与 CC 的 `personal > project` **相反**，理由是 Agent Skills 客户端指南如此、且符合「项目本地覆盖」直觉（我们无 enterprise 级）。**精确语义**：命令名相同 ⇒ **整条替换**（`path`/`description`/`label`/invocation 标志全取高优先级者），被遮蔽者丢弃 + 一条启动诊断，**不做字段级合并**。
 - **不扫 `.claude/skills`**（守 D2）、**不扫父目录**（守 D2′）—— 与 CC 不同，显式记档。
 
-> 机制**不同**但格式**兼容**：CC 用 `Skill` 工具触发，我们用 `read`。实测 56 条正文**无一条**提及 `Skill` 工具（`grep "Skill tool"` 零命中）⇒ 该差异不破坏任何既有 skill。完整兼容性对照见 [`design.md`](../../arch/skills/design.md) §Claude Code 格式兼容性。
+> 机制**不同**但格式**兼容**：CC 用 `Skill` 工具触发，我们用 `read`。实测 56 条正文**无一条**提及 `Skill` 工具（`grep "Skill tool"` 零命中）⇒ 该差异不破坏任何既有 skill。完整兼容性对照见 [`design.md`](../arch/skills/design.md) §Claude Code 格式兼容性。
 
 **7. 其余裁决**
 
@@ -100,8 +100,8 @@ TUI 只「认名」（`parse` 未命中内置表但命中 `view.skills` ⇒ 发 
 
 ## 关联
 
-- [design.md](../../arch/skills/design.md) — 设计方案与三候选对比
-- [context.md](../../arch/skills/context.md) — 上下文、约束、D1/D2/D2′
+- [design.md](../arch/skills/design.md) — 设计方案与三候选对比
+- [context.md](../arch/skills/context.md) — 上下文、约束、D1/D2/D2′
 - [0017-compaction-hardening.md](./0017-compaction-hardening.md) — 压缩加固（决策 5 与之耦合：改的是触发比较的输入端，不动 `CompactPolicy`）
 - [0007-agent-public-api.md](./0007-agent-public-api.md) — 本 ADR 不新增 `Agent` 公开 API，故未触发其要求
 - [0015-search-tools-via-external-binaries.md](./0015-search-tools-via-external-binaries.md) / [0016-web-tools-design.md](./0016-web-tools-design.md) — 依赖基线与「工具面恒定」

@@ -8,7 +8,7 @@ use ys_tools_basic::{
     BashTool, EditTool, Exec, FindTool, GrepTool, LsTool, OcrTool, ReadTool, ViewImageTool,
     WriteTool,
 };
-use ys_tools_web::{FetchedDir, WebConfig, WebFetchTool, WebSearchTool};
+use ys_tools_web::{FetchedDir, WebConfig};
 
 /// 装配顺序的派生量；测试必须用独立的 `EXPECTED_ORDER_FOR_TESTS` 而非本函数，两份真值才能交叉校验。
 #[cfg_attr(not(test), allow(dead_code))]
@@ -34,12 +34,30 @@ pub fn builtin_plugins(workspace: &Path, web: WebConfig) -> Vec<ToolPlugin> {
 }
 
 /// [`builtin_plugins`] 的本体：后端认知、执行器与 `read` 结果预算由调用方传入，使「探测一次」可被机械保证。
+/// 网侧两条（order 9/10）由 [`ys_tools_web::web_tool_plugins`] 产出 —— 与 `WebToolsPlugin::apply` 同源。
 fn builtin_plugins_from(
     workspace: &Path,
     web: WebConfig,
     backends: SearchBackends,
     exec: &Exec,
     result_budget: usize,
+) -> Vec<ToolPlugin> {
+    builtin_plugins_with_web(
+        workspace,
+        backends,
+        exec,
+        result_budget,
+        ys_tools_web::web_tool_plugins(&web),
+    )
+}
+
+/// 同上，但网侧声明由调用方提供（装配期插件折表用；同步路径用上面的生产者）。
+fn builtin_plugins_with_web(
+    workspace: &Path,
+    backends: SearchBackends,
+    exec: &Exec,
+    result_budget: usize,
+    web_plugins: Vec<ToolPlugin>,
 ) -> Vec<ToolPlugin> {
     let ws = workspace.to_path_buf();
 
@@ -79,11 +97,9 @@ fn builtin_plugins_from(
                 ViewImageTool::default().with_workspace(ws.clone()),
             )],
         ),
-        // 两个网侧工具各持一份 `WebConfig` 克隆，连接池与 UA 策略仍是同一套。
-        ToolPlugin::new(9, vec![Box::new(WebSearchTool::new(web.clone()))]),
-        ToolPlugin::new(10, vec![Box::new(WebFetchTool::new(web))]),
     ]
     .into_iter()
+    .chain(web_plugins)
     .map(with_prompt_declaration)
     .collect()
 }
@@ -174,14 +190,35 @@ pub fn build_tools_filtered_with_budget(
     result_budget: usize,
     credential_paths: Option<&[String]>,
 ) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
+    build_tools_filtered_with_budget_and_plugins(
+        workspace,
+        web,
+        allow,
+        sandbox_config,
+        sandbox_override,
+        result_budget,
+        credential_paths,
+        None,
+    )
+}
+
+/// 同 [`build_tools_filtered_with_budget`]，但接受装配期插件折出的工具声明（`None` = 走同步同源生产者）。
+/// 这个参数是 "装配表改读插件" 的落点：`Some(plugins)` 时网侧两条声明来自插件 `apply` 的贡献。
+#[allow(clippy::too_many_arguments)]
+pub fn build_tools_filtered_with_budget_and_plugins(
+    workspace: &Path,
+    web: WebConfig,
+    allow: Option<&[String]>,
+    sandbox_config: Option<&str>,
+    sandbox_override: Option<&str>,
+    result_budget: usize,
+    credential_paths: Option<&[String]>,
+    plugins: Option<Vec<ToolPlugin>>,
+) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
     // 探测一次：同一份 `backends` 既进 `grep` / `find` 又出降级提示。
     let backends = SearchBackends::detect();
-    let credential_paths: Option<Vec<std::path::PathBuf>> = credential_paths.map(|paths| {
-        paths
-            .iter()
-            .map(std::path::PathBuf::from)
-            .collect()
-    });
+    let credential_paths: Option<Vec<std::path::PathBuf>> =
+        credential_paths.map(|paths| paths.iter().map(std::path::PathBuf::from).collect());
     let (exec, sandbox_hint) = Exec::detect_with_credentials(
         workspace,
         sandbox_config,
@@ -189,13 +226,14 @@ pub fn build_tools_filtered_with_budget(
         credential_paths.as_deref(),
     );
 
-    let tools = assemble_tools(
+    let tools = assemble_tools_with_plugins(
         workspace,
         web.clone(),
         backends.clone(),
         &exec,
         allow,
         result_budget,
+        plugins,
     );
     // 沙箱提示只在表里还有会 spawn 的命令类工具时给出。
     let exec_hint = sandbox_hint.filter(|_| has_any(&tools, &["bash", "bash_bg", "grep", "find"]));
@@ -233,12 +271,29 @@ fn assemble_tools(
     allow: Option<&[String]>,
     result_budget: usize,
 ) -> Vec<Box<dyn Tool>> {
-    let plugins = sort_plugins(builtin_plugins_from(
+    assemble_tools_with_plugins(workspace, web, backends, exec, allow, result_budget, None)
+}
+
+/// 同 [`assemble_tools`]，但网侧声明可由插件折表提供（`None` = 同步生产者）。
+fn assemble_tools_with_plugins(
+    workspace: &Path,
+    web: WebConfig,
+    backends: SearchBackends,
+    exec: &Exec,
+    allow: Option<&[String]>,
+    result_budget: usize,
+    plugins: Option<Vec<ToolPlugin>>,
+) -> Vec<Box<dyn Tool>> {
+    let web_plugins = match plugins {
+        Some(plugins) => plugins,
+        None => ys_tools_web::web_tool_plugins(&web),
+    };
+    let plugins = sort_plugins(builtin_plugins_with_web(
         workspace,
-        web,
         backends,
         exec,
         result_budget,
+        web_plugins,
     ))
     .expect("内置 11 条声明必须通过 sort_plugins 的三条声明期校验");
     let mut tools: Vec<Box<dyn Tool>> = plugins

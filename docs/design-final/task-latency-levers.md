@@ -3,8 +3,8 @@
 > 性质：**实际建成记录**。设计见 [`docs/arch/task-latency-optimization/design.md`](../arch/task-latency-optimization/design.md)，
 > 评审见 [`review.md`](../arch/task-latency-optimization/review.md)，
 > 决策见 [`ADR-0062`](../adr/0062-task-latency-levers.md)，
-> 计划见 [`design-plans/2026-10-29-task-latency-optimization.md`](../design-plans/2026-10-29-task-latency-optimization.md)
-> 与 [`exec-plans/2026-10-29-task-latency-optimization.md`](../exec-plans/2026-10-29-task-latency-optimization.md)。
+> 计划见 [`design-plans/2026-10-29-task-latency-optimization.md`](../design-plans/completed/2026-10-29-task-latency-optimization.md)
+> 与 [`exec-plans/2026-10-29-task-latency-optimization.md`](../exec-plans/completed/2026-10-29-task-latency-optimization.md)。
 > 日期：2026-10-29 ｜ 基线 `1f3e72b`（本轮改动在其上，尚未 commit）。
 
 ## 一句话
@@ -210,9 +210,10 @@ rounds as usize >= soft_round_advice_at` ⇒ 置标志并 `saturating_mul(2)`（
 
 ### 优先级
 
-`narration > A4 > A6`，`if / else if / else if`（`basic.rs:711-736`），**每轮至多注入一条**；
-未选中的标志**保留到下一轮**（不清零）。三条都只 push 进 `request_messages`（会话消息的 clone），
-**不落 session**、不碰 system/tools。
+`final_report > repeat > narration > A4 > A6`，`if / else if / else if`（`basic.rs:711-736`），**每轮至多注入一条**；
+未选中的标志**保留到下一轮**（不清零）。全部只 push 进 `request_messages`（会话消息的 clone），
+**不落 session**、不碰 system/tools。`repeat`（重复工具调用批，见 `docs/design-final/repeat-nudge.md`）
+由 `build_round_request` 的 `repeat.take_nudge()` 取走（`final_report` 分支先行时不取）。
 
 ## A5 · 有效窗口
 

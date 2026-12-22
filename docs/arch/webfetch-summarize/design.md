@@ -409,7 +409,7 @@ Fetch aborted by user during summarization.
 | 「截断的唯一实现」 | ✅ 复用 `ys_tool::head`，不新写截断 |
 | 「工具不 print」 | ✅ 新代码零 print；失败原因只进 notice |
 | **W4 不变量** | ✅ 测试必须**直接断言 summarizer 未被调用**（计数假实现），不能只断言输出没变 —— 后者抓不到「无条件总结」的变异 |
-| 与 **ADR-0017**（compaction 加固，已 accepted 未落地） | ✅ 零字段重叠（它动 `compact`/`RunLimits`/`Session`/`AgentEvent`；本设计动 `ToolContext`/`tools-web`）。**两处需协同**：① 都要改 `apps/ys-agent/src/prompt.rs`（同文件不同行，并行开发需 rebase）；② 「取 ModelResponse 的文本 + 空 ⇒ 失败」的逻辑会短暂重复 —— ADR-0017 落地后升格为 `ys-loop` 内的 `pub(crate) fn text_of()`（同 crate 局部去重） |
+| 与 **ADR-0017**（compaction 加固，已 accepted **已落地**，见 `docs/design-final/compaction.md`） | ✅ 零字段重叠（它动 `compact`/`RunLimits`/`Session`/`AgentEvent`；本设计动 `ToolContext`/`tools-web`）。**两处需协同**：① 都要改 `apps/ys-agent/src/prompt.rs`（同文件不同行，并行开发需 rebase）；② 「取 ModelResponse 的文本 + 空 ⇒ 失败」的逻辑会短暂重复 —— ADR-0017 落地后升格为 `ys-loop` 内的 `pub(crate) fn text_of()`（同 crate 局部去重） |
 
 **测试清单**（对应 `docs/design.md` §12）
 

@@ -7,7 +7,7 @@
 >
 > **前置产物**：[`../long-horizon-todo/`](../long-horizon-todo/)（2026-09-23，已定案 = ADR-0024：todo 落盘 +
 > 回合边界注入 + follow-up 按「有未完成项」推进）、[`../subagent/`](../subagent/)（ADR-0022）、
-> [`../../design-plans/2026-09-15-follow-up.md`](../../design-plans/2026-09-15-follow-up.md)。
+> [`../../design-plans/completed/2026-09-15-follow-up.md`](../../design-plans/completed/2026-09-15-follow-up.md)。
 >
 > **本文不是 `long-horizon-todo` 的续写，是换了个问题**。那篇问「**环**合在哪一层、**状态**住哪」（控制流 + 状态）；
 > 本文问「**长程任务的『完成』是什么**，以及为什么今天它到不了那个点」。§1.5 会说明：已有设计**盖不住**本例。
@@ -88,7 +88,7 @@
 | **轮**（Round） | 回合内一次「模型调用 +（可能的）工具执行」 | `basic.rs` `loop`（`:93`） | 否 | ✅ |
 | **回合**（Turn） | 一次输入 → 一个最终回答 | `run_turn`（`basic.rs:48`） | 否 | ✅ |
 | **压缩**（Compaction） | 轮边界的上下文家务 | Step 4b（`basic.rs:134`） | 否 | ✅ |
-| **追问**（Follow-up） | **回合之间**、**系统**发起 | `app_loop`（设计稿 `2026-09-15-follow-up.md:49-63`） | **是** | ❌ **未实现** |
+| **追问**（Follow-up） | **回合之间**、**系统**发起 | `app_loop`（`drive_follow_ups`，`2026-09-15-follow-up.md`） | **是** | ✅ **已实现** |
 
 `app_loop` 的 `Request::Prompt` 臂今天**就是一个回合**；follow-up 的设计是把它包进
 `while let Some(msg) = pending.take()` 循环——**这是闭环唯一已设计好的落点**（`follow-up.md:55-63`）。
@@ -286,7 +286,7 @@
 - [`../long-horizon-todo/`](../long-horizon-todo/) —— todo × subagent 闭环（context + design，**已定案** ADR-0024）
 - [`../subagent/`](../subagent/) —— subagent 派发（ADR-0022）
 - [`../hooks-and-plugins/`](../hooks-and-plugins/) —— plugin 缝（ADR-0021）
-- [`../../design-plans/2026-09-15-follow-up.md`](../../design-plans/2026-09-15-follow-up.md) —— 追问（**设计完，未实现**）
+- [`../../design-plans/completed/2026-09-15-follow-up.md`](../../design-plans/completed/2026-09-15-follow-up.md) —— 追问（**设计完，未实现**）
 - [`../../extension-points.md`](../../extension-points.md) —— 判断链（Event / Tool / Follow-up）
 - [`../../CONTEXT.md`](../../CONTEXT.md) —— 术语：轮 / 回合 / 追问 / 压缩 / 终止原因
 

@@ -564,7 +564,7 @@ argv   = ["--json"] + (resume ? ["--resume", sid] : []) + ["--", prompt]
 
 ### D11 `YUSHAN_SESSIONS_DIR` 独占
 
-设为 `<state>/sessions`。理由：`JsonlSession` **无文件锁**（全仓 `flock` 零命中），
+设为 `<state>/sessions`。理由：`JsonlSession` **无文件锁**（`ys-session` 内无 `flock`），
 两进程拿同一 id 会互撕 append。独占目录 + 同 sender 串行 + id 不复用 ⇒ 结构上不可能并发写同一文件。
 
 ### D12 ClawBot 插件对所有用户开放，不构成阻塞

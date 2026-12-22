@@ -299,8 +299,8 @@ ADR-0041 的硬要求。本期实现的落点：
 **中性 / 待办**
 
 - 判官用主模型还是更便宜的模型，未定（仓库当前无独立小模型配置）。
-- ADR-0024 设计的 `ToolPlugin` 装配缝尚未实现（`grep ToolPlugin` = 0）；
-  `todo` 先按 `tools-basic` / `tools-web` 同形落到 adapter crate，装配缝落地后再对齐。
+- ADR-0024 设计的 `ToolPlugin` 装配缝**已实现**（M2 落地，`crates/ys-tool/src/plugin.rs`），
+  `todo` 已按 adapter crate 形态接入。
 
 **明确不做**
 

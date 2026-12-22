@@ -1,5 +1,6 @@
 //! transcript 的**视窗化布局** —— 逐条目记住折行结果，只渲染视窗覆盖的行；承重不变量是「整段折行 == 逐行折行之和」（`draw.rs` 的等价性用例守卫它）。
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use ratatui::text::{Line, Text};
@@ -17,8 +18,8 @@ struct EntryMemo {
     render_sig: u64,
     /// 条目级版本号：折行真的重算时从 [`TranscriptLayout::rev_alloc`] 分配；**产物没变就不换号**。
     rev: u64,
-    /// 该条目的渲染行（**不含**前置留白）。
-    lines: Vec<Line<'static>>,
+    /// 该条目的渲染行（**不含**前置留白）；assistant 与 `RenderCache` 槽位共享同一块分配。
+    lines: Arc<Vec<Line<'static>>>,
     /// `row_starts[k]` = 第 `k` 行首行在**条目内**的视觉行号；末位 = 该条目总行数。
     row_starts: Vec<usize>,
 }
@@ -198,7 +199,7 @@ impl TranscriptLayout {
         let (memo, recomputed) = remember(
             previous,
             intro_sig,
-            intro.to_vec(),
+            intro.to_vec().into(),
             width,
             &mut self.rev_alloc,
         );
@@ -429,7 +430,7 @@ fn intro_signature(intro: &[Line<'static>]) -> u64 {
 fn remember(
     previous: Option<EntryMemo>,
     sig: u64,
-    lines: Vec<Line<'static>>,
+    lines: Arc<Vec<Line<'static>>>,
     width: u16,
     rev_alloc: &mut u64,
 ) -> (EntryMemo, bool) {
@@ -477,7 +478,7 @@ impl EntryMemo {
     }
 }
 
-/// 渲染一个 transcript 条目的行（**不含**前置留白）；assistant 走 md 缓存（[`RenderCache`]）。
+/// 渲染一个 transcript 条目的行（不含前置留白）；assistant 直接交回槽位那块 `Arc`（零拷贝），其余变体现算后封装成 `Arc`。
 fn render_entry(
     transcript: &[TranscriptLine],
     cache: &mut RenderCache,
@@ -486,9 +487,9 @@ fn render_entry(
     thinking_visible: bool,
     theme: Palette,
     now: Instant,
-) -> Vec<Line<'static>> {
+) -> Arc<Vec<Line<'static>>> {
     let mut out = Vec::new();
-    let _ = crate::draw::push_transcript_line(
+    match crate::draw::push_transcript_line(
         &mut out,
         &transcript[idx],
         width,
@@ -497,8 +498,11 @@ fn render_entry(
         cache,
         idx,
         now,
-    );
-    out
+    ) {
+        // assistant 走缓存：行已经在那块 `Arc` 里、不进 `out` —— `out` 里的副本直接丢弃。
+        Some(lines) => lines,
+        None => Arc::new(out),
+    }
 }
 
 /// 条目内视觉行号 → [`RowRef::off`]：**不得截断**（视觉行号没有窄上界），发布构建取饱和值而非回绕。
@@ -920,7 +924,69 @@ mod tests {
             .collect()
     }
 
-    /// **V1**：`RowRef` 与视窗遍历的一致性，且**与真实折行逐行对上**；`top` 扫遍**每一个**行号（采样会恰落在行首、掩盖变异）。
+    /// **M1 同分配**：assistant 条目的 `EntryMemo.lines` 与 `RenderCache` 对应槽位是同一个 `Arc`（零拷贝）。
+    #[test]
+    fn m1_entry_memo_shares_cache_arc() {
+        let app = app_with(vec![TranscriptLine::Assistant(
+            "# 标题\n\n正文 **粗体** 与 `code` 的一段话。".into(),
+        )]);
+        let width = 40u16;
+        let theme = ThemeKind::default().palette();
+        let intro = intro_of(&app, width, theme);
+        let mut cache = app.md_cache.borrow_mut();
+        let mut layout = TranscriptLayout::default();
+        layout.sync(
+            &app.transcript,
+            &intro,
+            &mut cache,
+            true,
+            theme,
+            width,
+            Instant::now(),
+        );
+        let memo_lines = layout.entries[slot_of(0)]
+            .as_ref()
+            .expect("assistant 条目必有记忆")
+            .lines
+            .clone();
+        let slot_lines = cache.slot_lines(0).expect("assistant 的槽位必已填充");
+        assert!(
+            std::sync::Arc::ptr_eq(&memo_lines, &slot_lines),
+            "EntryMemo.lines 必须与 RenderCache 槽位共享同一块分配"
+        );
+    }
+
+    /// **M2 无孤儿**：`reset()` 后布局里不得留任何 `EntryMemo`（否则旧渲染产物成为没人管的孤儿）。
+    #[test]
+    fn m2_reset_leaves_no_entry_memo() {
+        let app = sample();
+        let width = 40u16;
+        let theme = ThemeKind::default().palette();
+        let intro = intro_of(&app, width, theme);
+        let mut cache = app.md_cache.borrow_mut();
+        let mut layout = TranscriptLayout::default();
+        layout.sync(
+            &app.transcript,
+            &intro,
+            &mut cache,
+            true,
+            theme,
+            width,
+            Instant::now(),
+        );
+        assert!(
+            layout.entries.iter().any(Option::is_some),
+            "前置：同步后应有条目记忆"
+        );
+        cache.reset();
+        layout.reset();
+        assert!(
+            layout.entries.iter().all(Option::is_none),
+            "reset 后不得有任何遗留的 EntryMemo"
+        );
+    }
+
+    /// V1**：`RowRef` 与视窗遍历的一致性，且**与真实折行逐行对上**；`top` 扫遍**每一个**行号（采样会恰落在行首、掩盖变异）。
     #[test]
     fn test_window_rows_invariants() {
         // `whole_render_rows` 从 `app` 读思考可见性 ⇒ 必须先调成与 `synced` 传入的一致。

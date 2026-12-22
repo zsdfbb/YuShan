@@ -34,8 +34,6 @@
   ⚠️ 今天的 `_ =>` 兜底会**静默忽略**非 flag 首 token（`ys-agent worktree` 现在会直接进交互模式）。
 - **命令系统**（以代码为准，不是旧 ADR）：`ys-tui-coding/src/commands.rs` 静态表 `COMMANDS` + `parse()`
   → `Action::{Local, Request, Prompt, …}`，**纯用户输入驱动**；有副作用的命令走 `Request` → app 线程。
-  ⚠️ `docs/arch/commands/adr-command-architecture.md` 写「选 Command trait + Registry」是**过期稿**
-  （`capabilities.rs:3` 明说「没有 `Command` trait、没有 registry」）。
 - **skill 不是可执行物**：`parse_with_skills` 命中 skill 名 ⇒「原文零展开」塞进上下文给模型
   （`skills::expand_invocation`）。
 - **没有任何 `git` 调用**（全仓 grep 无 `Command::new("git")`）。

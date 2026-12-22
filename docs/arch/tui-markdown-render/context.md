@@ -4,8 +4,7 @@
 > **结构化 Markdown 渲染（无语法高亮）**，解析用成熟库（方向已定：pulldown-cmark 一类）。
 >
 > **⚠ 这是一次决策反转**：Markdown 渲染在本仓被**明确列为已砍的产品红线**
-> （`docs/arch/gap-closure/context.md:10,390`、`docs/arch/tui-stack-revisit/design.md:152`、
-> `docs/arch/tui-pi-codewhale-borrow/design.md:23,34,77,151`）。本轮若落地，须显式记录反转
+> （`docs/arch/gap-closure/context.md:10,390`）。本轮若落地，须显式记录反转
 > 并回改相关文档 —— 见「未澄清问题」。
 
 ---
@@ -85,7 +84,7 @@ ModelTextDelta{text}  (ys-event/src/event.rs:11-13)
 | `ys-protocol` / `ys-core` / `ys-event` / `serde_json` | 内部 | path | |
 | **Markdown 解析库** | **本轮拟新增** | 待定（方向：pulldown-cmark 一类） | `Cargo.lock` 现无任何 markdown/高亮/tree-sitter 依赖 |
 
-**样式现状**：**无 `Style`/`Theme`/`Palette` 抽象**（全仓零命中）。所有颜色/修饰
+**样式现状**：现已引入 `Style`/`Theme`/`Palette` 抽象（`crates/ys-tui-coding/src/styles.rs`、`theme.rs`）。所有颜色/修饰
 **硬编码内联在 `draw.rs`**（`Color::Green` 用户前缀、`Color::Red` 错误、`Color::DarkGray`
 状态/系统/思考、`Modifier::ITALIC`/`REVERSED`），数据层（`transcript.rs`/`view.rs`）零样式
 —— 符合「数据/显示分离」。
@@ -196,8 +195,7 @@ ModelTextDelta{text}  (ys-event/src/event.rs:11-13)
 ## 未澄清问题
 
 - [ ] **决策反转的落地**：是否写 ADR 正式记录「Markdown 渲染红线解除」？（本仓惯例倾向：是）
-      并回改 `docs/arch/gap-closure/context.md:10,390`、`docs/arch/tui-stack-revisit/design.md:152`、
-      `docs/arch/tui-pi-codewhale-borrow/design.md:23,34,77,151` 的「已砍」表述。**待用户确认**
+      并回改 `docs/arch/gap-closure/context.md:10,390` 的「已砍」表述。**待用户确认**
 - [ ] **解析库选型**：pulldown-cmark（CommonMark + GFM 扩展，事件流式 API，无依赖）vs comrak（更全但更重）？
       版本与 feature（是否启用 GFM 表格/删除线/任务列表）。**待用户确认**
 - [ ] **元素子集**：表格、任务列表、删除线、脚注是否纳入？（用户定了「结构化、无高亮」但未列元素清单）**待用户确认**

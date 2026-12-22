@@ -4,7 +4,7 @@
 > 决策见 [`docs/adr/0080-seabox-feature-isolation.md`](../adr/0080-seabox-feature-isolation.md)，
 > 质量分析见 [`docs/arch/seabox-feature-isolation/review.md`](../arch/seabox-feature-isolation/review.md)，
 > 0 号 spike 见 [`docs/arch/seabox-feature-isolation/spike.md`](../arch/seabox-feature-isolation/spike.md)，
-> 执行计划见 [`docs/exec-plans/2026-12-17-seabox-sandbox-feature.md`](../exec-plans/2026-12-17-seabox-sandbox-feature.md)。
+> 执行计划见 [`docs/exec-plans/completed/2026-12-17-seabox-sandbox-feature.md`](../exec-plans/completed/2026-12-17-seabox-sandbox-feature.md)。
 > 日期：2026-12-17
 
 ## 一句话
@@ -201,5 +201,5 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 - 决策：[`docs/adr/0080-seabox-feature-isolation.md`](../adr/0080-seabox-feature-isolation.md)
 - 质量分析：[`docs/arch/seabox-feature-isolation/review.md`](../arch/seabox-feature-isolation/review.md)
 - 0 号 spike：[`docs/arch/seabox-feature-isolation/spike.md`](../arch/seabox-feature-isolation/spike.md)
-- 执行计划：[`docs/exec-plans/2026-12-17-seabox-sandbox-feature.md`](../exec-plans/2026-12-17-seabox-sandbox-feature.md)
+- 执行计划：[`docs/exec-plans/completed/2026-12-17-seabox-sandbox-feature.md`](../exec-plans/completed/2026-12-17-seabox-sandbox-feature.md)
 - 同族 as-built：[`docs/design-final/search-tools.md`](./search-tools.md)（`run_bounded` 的上限与 `stop` 口径）

@@ -24,6 +24,8 @@ pub enum AdviceKind {
     SoftRound,
     /// 收卷轮指令：轮数或墙钟预算到点，要求模型停止取数、交最终答复。
     FinalReport,
+    /// 重复工具调用提醒：回合内连续同形批达到阈值，该批已跳过、要求换做法或汇报。
+    Repeat,
 }
 
 /// agent run 期间发出的 runtime 级事件。
@@ -224,5 +226,23 @@ mod tests {
             serde_json::to_string(&event).unwrap(),
             r#"{"ToolResult":{"id":"c1","result":{"content":"x","is_error":false}}}"#
         );
+    }
+
+    // `AdviceKind::Repeat` 经 `--json` 输出 ⇒ 字面量是**对外契约**，必须钉死为 `"repeat"`。
+    #[test]
+    fn advice_kind_repeat_serializes_as_snake_case() {
+        let event = AgentEvent::AdviceInjected {
+            kind: AdviceKind::Repeat,
+            round: 4,
+            threshold: Some(3),
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            json.pointer("/AdviceInjected/kind"),
+            Some(&serde_json::json!("repeat")),
+            "kind 必须序列化为 snake_case 的 repeat：{json}"
+        );
+        let back: AgentEvent = serde_json::from_value(json).unwrap();
+        assert_eq!(back, event, "roundtrip 必须稳定");
     }
 }

@@ -15,7 +15,7 @@
 > [`cross-turn-advance/design.md`](../cross-turn-advance/design.md) §5（ADR-0072）。**
 > 原先本文 §5.1 / §6 里的「`plugins/todo` 无状态 `TodoTool`」与「明确不做落盘持久化 todo」
 > **均已作废** —— 落盘已由 ADR-0024 翻案，todo 真值在 `<stem>.todo.json`。
-> 阶段编号见 [`exec-plans/2026-11-06-toolplugin-todo-verification.md`](../../exec-plans/2026-11-06-toolplugin-todo-verification.md)（W0–W9）。
+> 阶段编号见 [`exec-plans/completed/2026-11-06-toolplugin-todo-verification.md`](../../exec-plans/completed/2026-11-06-toolplugin-todo-verification.md)（W0–W9）。
 
 ---
 
@@ -444,7 +444,7 @@ todo 的完整设计见：
 |---|---|
 | 状态 / 注入 / 推进判据 / 五道护栏 | [`long-horizon-todo/design.md`](../long-horizon-todo/design.md)、ADR-0024 |
 | 清单 + 证据验收（三期） | [`cross-turn-advance/design.md`](../cross-turn-advance/design.md) §5、ADR-0072 |
-| 实现波次 | [`exec-plans/2026-11-06-toolplugin-todo-verification.md`](../../exec-plans/2026-11-06-toolplugin-todo-verification.md) |
+| 实现波次 | [`exec-plans/completed/2026-11-06-toolplugin-todo-verification.md`](../../exec-plans/completed/2026-11-06-toolplugin-todo-verification.md) |
 
 **仍然有效的那一条**（与 todo 无关，属装配缝本身）：
 
@@ -511,6 +511,6 @@ todo 的完整设计见：
 - **延伸讨论（设计定稿后）**：[`notes.md`](./notes.md) —— todo 完成度保障 / pi 为何有 hook / 控制流是否该统一 / 第三方如何插既有缝，末尾附 12 项待办
 - 决策：[`../../adr/0021-plugin-seam-without-hook-system.md`](../../adr/0021-plugin-seam-without-hook-system.md)
 - 判据：[`../../extension-points.md`](../../extension-points.md)、[ADR-0014](../../adr/0014-follow-up-without-hook-system.md)
-- 相邻（已设计未实现）：[`../../design-plans/2026-09-15-follow-up.md`](../../design-plans/2026-09-15-follow-up.md)
+- 相邻（已设计未实现）：[`../../design-plans/completed/2026-09-15-follow-up.md`](../../design-plans/completed/2026-09-15-follow-up.md)
 - as-built 先例：[`../../design-final/skills.md`](../../design-final/skills.md)（另一条「零新工具 / 顺带修压缩盲区」的路线）
 - 参照实现（未入版本库）：`tmp/pi` 的 `packages/coding-agent/src/core/extensions/types.ts`、`examples/extensions/todo.ts`

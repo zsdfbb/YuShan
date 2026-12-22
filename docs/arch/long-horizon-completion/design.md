@@ -77,7 +77,7 @@ Claude Code 的 **Stop hook** 在「主 agent 结束一次回应、即将把控�
 
 ### 2.3 本仓已有的落点：follow-up 设计稿 + ADR-0024
 
-- **`docs/design-plans/2026-09-15-follow-up.md` §3.1 已给出缝的形状**（设计完成、**未实现**）：
+- **`docs/design-plans/completed/2026-09-15-follow-up.md` §3.1 已给出缝的形状**（设计完成、**未实现**）：
   ```rust
   let mut pending = Some(message);
   while let Some(msg) = pending.take() { /* 跑一个回合 */ }

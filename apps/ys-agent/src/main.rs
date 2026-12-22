@@ -184,8 +184,8 @@ impl Default for Flags {
     }
 }
 
-/// 循环剥离「模式 flag 之后、任务文本之前」的 flag 区：`--` 是终止符（自身不进任务文本，其后逐字归任务），重复 flag last-wins 静默丢弃，任务文本一旦开始便逐字保留。
-fn split_leading_flags(rest: &[String]) -> Result<(Flags, &[String]), String> {
+/// 剥离一段 flag 区（顺序无关，遇非 flag 即停）：`on_unknown` 决定首遇未识别的 `-x` 是立刻报错（顶层首部）还是当作下一个位置参数（`-p` 的任务文本可能以 `-` 开头）。
+fn scan_flags(rest: &[String], on_unknown: bool) -> Result<(Flags, &[String]), String> {
     let mut flags = Flags::default();
     let mut idx = 0;
     while idx < rest.len() {
@@ -366,7 +366,7 @@ fn merge_flags(args: &mut Args, head: &Flags, tail: Flags) {
 
 /// `-p` / `--json`：任务文本与其后的 flag 区（空任务即报错，`json` 只影响模式与报错文案）。
 fn parse_task_args(argv: &[String], idx: usize, json: bool, head: &Flags) -> Result<Args, String> {
-    let (tail, rest) = split_leading_flags(&argv[idx + 1..])?;
+    let (tail, rest) = scan_flags(&argv[idx + 1..], false)?;
     let task = rest.join(" ");
     if task.is_empty() {
         let label = if json { "--json" } else { "-p" };
@@ -480,7 +480,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
 
 /// `init` 子命令：只接受公共 flag（`--config <path>` 等），不接受任务文本。
 fn parse_init_args(rest: &[String], head: &Flags) -> Result<Args, String> {
-    let (tail, leftover) = split_leading_flags(rest)?;
+    let (tail, leftover) = scan_flags(rest, false)?;
     if let Some(extra) = leftover.first() {
         return Err(format!(
             "init 不接受参数：{extra}（可用：init [--config <path>]）"
@@ -590,7 +590,7 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
     match first {
         "-p" | "--json" => {
             let json = first == "--json";
-            let (head, rest) = split_leading_flags(&tail[1..])?;
+            let (head, rest) = scan_flags(&tail[1..], false)?;
             let task = rest.join(" ");
             if task.is_empty() {
                 Err(format!("{first} 需要一个任务参数"))
@@ -605,18 +605,23 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
                 ))
             }
         }
-        // 交互式 flag 区与 `-p` / `--json` 共用同一套循环（顺序无关）。
-        f if f == "--resume"
-            || f.starts_with("--resume=")
-            || f == "--agent"
-            || f.starts_with("--agent=") =>
-        {
-            let (head, rest) = split_leading_flags(tail)?;
+        // 交互式 flag 区与 `-p` / `--json` 共用同一套循环（顺序无关）；剥离后仍有残留或零消费 ⇒ 未知参数。
+        f if f.starts_with('-') && f != "-" => {
+            let (head, rest) = scan_flags(tail, false)?;
+            if rest.len() == tail.len() {
+                return Err(format!(
+                    "worktree {verb} 只接受 -p / --json / --resume [<id>] / --agent <name> / --debug / --no-sandbox 与可选名字；\
+                     未知参数：{f}"
+                ));
+            }
             if !rest.is_empty() {
                 return Err(format!(
                     "worktree {verb} 的交互式 flag 之后不能再跟任务文本：{}",
                     rest.join(" ")
                 ));
+            }
+            if head.stats {
+                return Err("worktree 交互式模式不接受 --stats（它只对 -p / --json 有意义）".into());
             }
             Ok((Mode::Interactive, head))
         }
@@ -4973,6 +4978,36 @@ mod tests {
     fn worktree_name_position_rejects_double_dash() {
         assert!(parse_args(&s(&["worktree", "create", "--", "x"])).is_err());
         assert!(parse_args(&s(&["worktree", "attach", "--", "x"])).is_err());
+    }
+
+    /// 交互式 flag 区（`--debug` / `--no-sandbox` / `--resume` / `--agent`）：名字前后皆可，且不止 `--resume` / `--agent` 开头。
+    #[test]
+    fn parse_worktree_attach_accepts_interactive_flags() {
+        let a = parse_args(&s(&[
+            "worktree",
+            "attach",
+            "1797857392_433932413",
+            "--no-sandbox",
+        ]))
+        .unwrap();
+        assert!(a.no_sandbox, "--no-sandbox 必须被吃下");
+        assert_eq!(
+            a.worktree,
+            Some(WorktreeCmd::Attach(Some("1797857392_433932413".into())))
+        );
+        assert_eq!(a.mode, Mode::Interactive);
+
+        let d = parse_args(&s(&["worktree", "attach", "--debug"])).unwrap();
+        assert!(d.debug, "--debug 必须被吃下");
+        assert_eq!(d.worktree, Some(WorktreeCmd::Attach(None)));
+
+        let c = parse_args(&s(&["worktree", "create", "feat", "--no-sandbox", "--debug"])).unwrap();
+        assert!(c.no_sandbox && c.debug);
+        assert_eq!(c.mode, Mode::Interactive);
+
+        // 未知 flag 仍报错，且不再自相矛盾地列出不认的 flag。
+        let err = parse_args(&s(&["worktree", "attach", "x", "--nope"])).unwrap_err();
+        assert!(err.contains("--nope"), "err = {err}");
     }
 
     /// N11 回归：**非 flag 首 token 的既有静默 Interactive 行为不变**。

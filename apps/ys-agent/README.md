@@ -185,7 +185,7 @@ skill 是 `SKILL.md` 目录，启动期扫描两条根（顺序即优先级）�
 ## CLI 参数
 
 ```
-ys-agent                          交互式 TUI（默认；无参数时忽略多余裸词）
+ys-agent                          交互式 TUI（默认）
 ys-agent -p [flags] <任务>         单次 print
 ys-agent --json [flags] <任务>     JSON 事件
 ys-agent --resume [<id>]          恢复会话（裸 --resume = 列表选择）
@@ -213,7 +213,7 @@ ys-agent --version                打印版本后退出（不读凭证、不建�
 **flag 的位置规则**：
 
 - **交互式**：`--debug` / `--resume [<id>]` 只看**开头**的 flag 区，两者顺序无关、可重复（last-wins）；
-  碰到第一个非 flag 裸词就停止剥离，后面的内容不参与解析。
+  碰到第一个非 flag 裸词就停止剥离；该裸词不是已知子命令（`worktree` / `init` / `help`）则报未知参数。
 - **`-p` / `--json`**：flag 必须紧跟在模式 flag 之后、任务文本之前。任务文本一旦开始，
   后面的 `--stats` / `--debug` 就是文本的一部分（`-p "任务 --debug"` 原样发给模型）。
 - `--` 结束 flag 剥离且自身不进任务文本：`-p --stats -- x` 是「开 stats + 任务 `x`」，

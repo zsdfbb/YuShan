@@ -1267,7 +1267,7 @@ span 级 `fg` 覆写成 `palette.fg`，那样判据对代码行与正文同样�
 ### 15.1 开关与文件
 
 - `--debug` 在 TUI 首部 flag 区与 `-p` / `--json` 模式 flag 之后都可出现，与
-  `--stats` / `--resume` **顺序无关**（`split_leading_flags` 循环剥离，重复 last-wins）。
+  `--stats` / `--resume` **顺序无关**（`scan_flags` 表驱动单一循环，重复 last-wins）。
   任务文本一旦开始就不再剥离（`-p "任务 --debug"` 的文本逐字保留）。
 - `[logging].debug` 缺省 **`true`**（默认开启）；`--debug` 旗标仍被解析器接受且**优先**（旗标开 ⇒ 开）。
   `[logging].debug_args` 控制工具参数摘要档位（`none` / `head` / `full`，默认 `head`）。

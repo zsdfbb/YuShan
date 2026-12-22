@@ -184,157 +184,151 @@ impl Default for Flags {
     }
 }
 
-/// 剥离一段 flag 区（顺序无关，遇非 flag 即停）：`on_unknown` 决定首遇未识别的 `-x` 是立刻报错（顶层首部）还是当作下一个位置参数（`-p` 的任务文本可能以 `-` 开头）。
-fn scan_flags(rest: &[String], on_unknown: bool) -> Result<(Flags, &[String]), String> {
+/// flag 表：每个 `--name` 只在这里登记一次，解析与报错文案都由此派生。
+struct FlagSpec {
+    name: &'static str,
+    /// 值占位符（`<path>` / `<name>`…）；布尔 flag 为空串。兼作缺值报错的文案。
+    value: &'static str,
+    /// 带 `<v>` 的 flag 由它取下一个 token；布尔 flag 传 `None`。
+    apply: fn(&mut Flags, Option<&str>),
+    /// 值是必需的（缺值报错）还是可选的（缺值退化成布尔语义）。
+    takes_value: bool,
+}
+
+/// 全表：新增一个 flag 只加一行，首部 / `-p` / `init` / `worktree` 四处自动同权。
+const FLAG_TABLE: &[FlagSpec] = &[
+    FlagSpec {
+        name: "--stats",
+        value: "",
+        apply: |f, _| f.stats = true,
+        takes_value: false,
+    },
+    FlagSpec {
+        name: "--debug",
+        value: "",
+        apply: |f, _| f.debug = true,
+        takes_value: false,
+    },
+    FlagSpec {
+        name: "--no-sandbox",
+        value: "",
+        apply: |f, _| f.no_sandbox = true,
+        takes_value: false,
+    },
+    FlagSpec {
+        name: "--config",
+        value: "<path>",
+        apply: |f, v| f.config = v.map(PathBuf::from),
+        takes_value: true,
+    },
+    FlagSpec {
+        name: "--channel",
+        value: "<name>",
+        apply: |f, v| f.channel = v.map(str::to_owned),
+        takes_value: true,
+    },
+    FlagSpec {
+        name: "--model",
+        value: "<name>",
+        apply: |f, v| f.model = v.map(str::to_owned),
+        takes_value: true,
+    },
+    FlagSpec {
+        name: "--agent",
+        value: "<name>",
+        apply: |f, v| f.agent = v.map(str::to_owned),
+        takes_value: true,
+    },
+];
+
+/// 表里的 flag 名清单（供「未知参数」文案拼出来，永远与表一致）。
+fn flag_names() -> String {
+    FLAG_TABLE
+        .iter()
+        .map(|s| s.name)
+        .chain(std::iter::once("--resume"))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// 剥离一段 flag 区（顺序无关，遇非 flag 即停）：遇到表外的 `-x` 一律停下来交给调用方——
+/// 是模式 flag（`-p` / `--json` / `--help`…）就要当成首位置 token，是未知 flag 就由调用方报错。
+/// `resume_takes_trailing` 决定裸 `--resume` 是否吃掉下一个 token（首部无论后面有无文本都吃，
+/// `-p` 尾部必须给它留出任务文本）。
+fn scan_flags(
+    rest: &[String],
+    resume_takes_trailing: bool,
+) -> Result<(Flags, &[String]), String> {
     let mut flags = Flags::default();
     let mut idx = 0;
     while idx < rest.len() {
-        match rest[idx].as_str() {
-            "--stats" => {
-                flags.stats = true;
+        let token = rest[idx].as_str();
+        // 终止符：跳过自身后停止剥离，剩余 token（可能为空）全部归任务文本。
+        if token == "--" {
+            idx += 1;
+            break;
+        }
+        // `--resume` 是唯一的特例（值可选且取不取看后面还有没有 token），故留在表外。
+        if token == "--resume" {
+            let next = rest.get(idx + 1).filter(|t| !t.starts_with('-'));
+            let eat = next.is_some() && (!resume_takes_trailing || idx + 2 < rest.len());
+            if eat {
+                flags.resume = Resume::Id(rest[idx + 1].clone());
+                idx += 2;
+            } else {
+                flags.resume = Resume::Pick;
                 idx += 1;
             }
-            "--debug" => {
-                flags.debug = true;
-                idx += 1;
+            continue;
+        }
+        if token.starts_with("--resume=") {
+            return Err("--resume 改为空格形态：`--resume <id>`（不再支持 `=`）。\
+                 例如：-p --resume 2026-10-07-abc \"任务\""
+                .into());
+        }
+        let Some(spec) = FLAG_TABLE.iter().find(|s| s.name == token) else {
+            // `--name=value` 形态统一拒绝（改用空格形态）。
+            if let Some((name, _)) = token.split_once('=')
+                && FLAG_TABLE.iter().any(|s| s.name == name)
+            {
+                return Err(format!(
+                    "{name} 改为空格形态：`{name} {value}`（不再支持 `=`）",
+                    value = FLAG_TABLE
+                        .iter()
+                        .find(|s| s.name == name)
+                        .map(|s| s.value)
+                        .unwrap_or("<值>")
+                ));
             }
-            "--no-sandbox" => {
-                flags.no_sandbox = true;
-                idx += 1;
+            break;
+        };
+        if !spec.takes_value {
+            (spec.apply)(&mut flags, None);
+            idx += 1;
+            continue;
+        }
+        match rest.get(idx + 1).filter(|t| !t.starts_with('-')) {
+            Some(v) => {
+                (spec.apply)(&mut flags, Some(v));
+                idx += 2;
             }
-            "--config" => match rest.get(idx + 1) {
-                Some(p) if !p.starts_with('-') => {
-                    flags.config = Some(PathBuf::from(p));
-                    idx += 2;
-                }
-                _ => return Err("--config 需要一个路径：`--config <path>`".into()),
-            },
-            s if s.starts_with("--config=") => {
-                return Err("--config 改为空格形态：`--config <path>`（不再支持 `=`）".into());
+            None => {
+                return Err(format!(
+                    "{} 需要一个值：`{} {}`",
+                    spec.name, spec.name, spec.value
+                ));
             }
-            "--channel" => match rest.get(idx + 1) {
-                Some(v) if !v.starts_with('-') => {
-                    flags.channel = Some(v.clone());
-                    idx += 2;
-                }
-                _ => return Err("--channel 需要一个名字：`--channel <name>`".into()),
-            },
-            "--model" => match rest.get(idx + 1) {
-                Some(v) if !v.starts_with('-') => {
-                    flags.model = Some(v.clone());
-                    idx += 2;
-                }
-                _ => return Err("--model 需要一个模型名：`--model <name>`".into()),
-            },
-            "--agent" => match rest.get(idx + 1) {
-                Some(name) if !name.starts_with('-') => {
-                    flags.agent = Some(name.clone());
-                    idx += 2;
-                }
-                _ => return Err("--agent 需要一个角色名：`--agent <name>`".into()),
-            },
-            s if s.starts_with("--agent=") => {
-                return Err("--agent 改为空格形态：`--agent <name>`（不再支持 `=`）".into());
-            }
-            "--resume" => {
-                // `--resume` 只在后面还留着任务文本时才吃掉下一 token 当 id：`-p` 的任务文本是必需的，绝不能被它吃光。
-                match rest.get(idx + 1).filter(|t| !t.starts_with('-')) {
-                    Some(id) if idx + 2 < rest.len() => {
-                        flags.resume = Resume::Id(id.clone());
-                        idx += 2;
-                    }
-                    _ => {
-                        flags.resume = Resume::Pick;
-                        idx += 1;
-                    }
-                }
-            }
-            s if s.starts_with("--resume=") => {
-                return Err("--resume 改为空格形态：`--resume <id>`（不再支持 `=`）。\
-                     例如：-p --resume 2026-10-07-abc \"任务\""
-                    .into());
-            }
-            // 终止符：跳过自身后停止剥离，剩余 token（可能为空）全部归任务文本。
-            "--" => {
-                idx += 1;
-                break;
-            }
-            _ => break,
         }
     }
     Ok((flags, &rest[idx..]))
 }
 
-/// 模式 flag 之前的 flag 区（TUI 首部）：与 [`split_leading_flags`] 同一套循环语义（顺序无关，遇非 flag 即停），返回已消费的 token 数与解析结果。
-fn split_head_flags(argv: &[String]) -> Result<(usize, Flags), String> {
-    let mut flags = Flags::default();
-    let mut idx = 0;
-    while idx < argv.len() {
-        match argv[idx].as_str() {
-            "--debug" => {
-                flags.debug = true;
-                idx += 1;
-            }
-            "--no-sandbox" => {
-                flags.no_sandbox = true;
-                idx += 1;
-            }
-            "--config" => match argv.get(idx + 1) {
-                Some(p) if !p.starts_with('-') => {
-                    flags.config = Some(PathBuf::from(p));
-                    idx += 2;
-                }
-                _ => return Err("--config 需要一个路径：`--config <path>`".into()),
-            },
-            f if f.starts_with("--config=") => {
-                return Err("--config 改为空格形态：`--config <path>`（不再支持 `=`）".into());
-            }
-            "--channel" => match argv.get(idx + 1) {
-                Some(v) if !v.starts_with('-') => {
-                    flags.channel = Some(v.clone());
-                    idx += 2;
-                }
-                _ => return Err("--channel 需要一个名字：`--channel <name>`".into()),
-            },
-            "--model" => match argv.get(idx + 1) {
-                Some(v) if !v.starts_with('-') => {
-                    flags.model = Some(v.clone());
-                    idx += 2;
-                }
-                _ => return Err("--model 需要一个模型名：`--model <name>`".into()),
-            },
-            "--agent" => match argv.get(idx + 1) {
-                Some(name) if !name.starts_with('-') => {
-                    flags.agent = Some(name.clone());
-                    idx += 2;
-                }
-                _ => return Err("--agent 需要一个角色名：`--agent <name>`".into()),
-            },
-            f if f.starts_with("--agent=") => {
-                return Err("--agent 改为空格形态：`--agent <name>`（不再支持 `=`）".into());
-            }
-            "--resume" => match argv.get(idx + 1).filter(|t| !t.starts_with('-')) {
-                Some(id) => {
-                    flags.resume = Resume::Id(id.clone());
-                    idx += 2;
-                }
-                None => {
-                    flags.resume = Resume::Pick;
-                    idx += 1;
-                }
-            },
-            f if f.starts_with("--resume=") => {
-                return Err("--resume 改为空格形态：`--resume <id>`（不再支持 `=`）".into());
-            }
-            _ => break,
-        }
-    }
-    Ok((idx, flags))
-}
+/// `--stats` 用在不支持它的模式下时的统一报错文案。
+const STATS_ONLY_PRINT: &str = "--stats 只对 -p / --json 有意义";
 
 /// 合并首部 flag 与模式 flag 之后的 flag 区：后者 last-wins 覆盖 `--resume` / `--agent`，布尔 flag 取或。
 fn merge_flags(args: &mut Args, head: &Flags, tail: Flags) {
-    args.stats |= tail.stats;
+    args.stats |= head.stats || tail.stats;
     args.debug |= head.debug || tail.debug;
     args.no_sandbox |= head.no_sandbox || tail.no_sandbox;
     if tail.config.is_some() {
@@ -365,8 +359,8 @@ fn merge_flags(args: &mut Args, head: &Flags, tail: Flags) {
 }
 
 /// `-p` / `--json`：任务文本与其后的 flag 区（空任务即报错，`json` 只影响模式与报错文案）。
-fn parse_task_args(argv: &[String], idx: usize, json: bool, head: &Flags) -> Result<Args, String> {
-    let (tail, rest) = scan_flags(&argv[idx + 1..], false)?;
+fn parse_task_args(tail: &[String], json: bool, head: &Flags) -> Result<Args, String> {
+    let (tail, rest) = scan_flags(tail, true)?;
     let task = rest.join(" ");
     if task.is_empty() {
         let label = if json { "--json" } else { "-p" };
@@ -395,11 +389,16 @@ fn parse_task_args(argv: &[String], idx: usize, json: bool, head: &Flags) -> Res
     Ok(args)
 }
 
-/// 解析 argv（不含 argv[0]）：模式 flag 只在首个位置判定（任务文本可本身以 `-` 开头），其后的 flag 区见 [`split_leading_flags`]。
+/// 解析 argv（不含 argv[0]）：模式 flag 只在首个位置判定（任务文本可本身以 `-` 开头），其后的 flag 区见 [`scan_flags`]。
 fn parse_args(argv: &[String]) -> Result<Args, String> {
-    let (idx, head) = split_head_flags(argv)?;
+    let (head, rest) = scan_flags(argv, false)?;
+    let first = rest.first().map(String::as_str);
+    // `--stats` 只对 `-p` / `--json` 有意义；其余模式（含裸交互式）一律拒。
+    if head.stats && !matches!(first, Some("-p" | "--json")) {
+        return Err(STATS_ONLY_PRINT.into());
+    }
 
-    let Some(first) = argv.get(idx).map(String::as_str) else {
+    let Some(first) = first else {
         return Ok(Args {
             mode: Mode::Interactive,
             stats: false,
@@ -439,11 +438,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             model: head.model.clone(),
             worktree: None,
         }),
-        "init" => parse_init_args(&argv[idx + 1..], &head),
-        "-p" => parse_task_args(argv, idx, false, &head),
-        "--json" => parse_task_args(argv, idx, true, &head),
+        "init" => parse_init_args(&rest[1..], &head),
+        "-p" => parse_task_args(&rest[1..], false, &head),
+        "--json" => parse_task_args(&rest[1..], true, &head),
         "worktree" => {
-            let mut args = parse_worktree(&argv[idx + 1..])?;
+            let mut args = parse_worktree(&rest[1..])?;
             args.debug |= head.debug;
             args.no_sandbox |= head.no_sandbox;
             if head.config.is_some() {
@@ -457,13 +456,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             }
             Ok(args)
         }
-        // 未知 flag：只在首个位置才算 flag（其余位置属任务文本）；单独的 `-` 是普通参数。
-        f if f.starts_with('-') && f != "-" => Err(format!(
-            "未知参数：{f}（可用：-p [--stats] [--debug] [--no-sandbox] [--resume <id>] <任务> | --json ... | \
-             [--debug] [--no-sandbox] [--resume [<id>]]）"
-        )),
-        // 无 flag：交互式（`worktree` 已由上面的臂截获，此处只处理任务无关的裸词）。
-        _ => Ok(Args {
+        // 单独的 `-` 是普通位置参数（不当 flag 也不报错），照旧退成交互式。
+        "-" => Ok(Args {
             mode: Mode::Interactive,
             stats: false,
             debug: head.debug,
@@ -475,19 +469,25 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             model: head.model.clone(),
             worktree: None,
         }),
+        // 未知参数（含未知 flag 与裸词）：无子命令时不静默降级成交互式。
+        other => Err(format!(
+            "未知参数：{other}（可用：-p [--stats] [--debug] [--no-sandbox] [--resume <id>] <任务> | --json ... | \
+             [worktree …] | init | help；公共 flag：{names}）",
+            names = flag_names()
+        )),
     }
 }
 
 /// `init` 子命令：只接受公共 flag（`--config <path>` 等），不接受任务文本。
 fn parse_init_args(rest: &[String], head: &Flags) -> Result<Args, String> {
-    let (tail, leftover) = scan_flags(rest, false)?;
+    let (tail, leftover) = scan_flags(rest, true)?;
     if let Some(extra) = leftover.first() {
         return Err(format!(
             "init 不接受参数：{extra}（可用：init [--config <path>]）"
         ));
     }
     if tail.stats {
-        return Err("init 不接受 --stats（它只对 -p / --json 有意义）".into());
+        return Err(STATS_ONLY_PRINT.into());
     }
     let mut args = Args {
         mode: Mode::Init,
@@ -590,7 +590,7 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
     match first {
         "-p" | "--json" => {
             let json = first == "--json";
-            let (head, rest) = scan_flags(&tail[1..], false)?;
+            let (head, rest) = scan_flags(&tail[1..], true)?;
             let task = rest.join(" ");
             if task.is_empty() {
                 Err(format!("{first} 需要一个任务参数"))
@@ -607,11 +607,11 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
         }
         // 交互式 flag 区与 `-p` / `--json` 共用同一套循环（顺序无关）；剥离后仍有残留或零消费 ⇒ 未知参数。
         f if f.starts_with('-') && f != "-" => {
-            let (head, rest) = scan_flags(tail, false)?;
+            let (head, rest) = scan_flags(tail, true)?;
             if rest.len() == tail.len() {
                 return Err(format!(
-                    "worktree {verb} 只接受 -p / --json / --resume [<id>] / --agent <name> / --debug / --no-sandbox 与可选名字；\
-                     未知参数：{f}"
+                    "worktree {verb} 只接受 -p / --json / {names} 与可选名字；未知参数：{f}",
+                    names = flag_names()
                 ));
             }
             if !rest.is_empty() {
@@ -621,13 +621,13 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
                 ));
             }
             if head.stats {
-                return Err("worktree 交互式模式不接受 --stats（它只对 -p / --json 有意义）".into());
+                return Err(STATS_ONLY_PRINT.into());
             }
             Ok((Mode::Interactive, head))
         }
         other => Err(format!(
-            "worktree {verb} 只接受 -p / --json / --resume [<id>] / --agent <name> / --debug / --no-sandbox 与可选名字；\
-             未知参数：{other}"
+            "worktree {verb} 只接受 -p / --json / {names} 与可选名字；未知参数：{other}",
+            names = flag_names()
         )),
     }
 }
@@ -4980,6 +4980,55 @@ mod tests {
         assert!(parse_args(&s(&["worktree", "attach", "--", "x"])).is_err());
     }
 
+    /// N1：表里的每个 flag 在四个入口（首部 / `-p` / `init` / `worktree attach`）都不会被当成未知参数——
+    /// 新增一行表就自动受本测保护，不会再出现「文案列了但某入口不认」。
+    /// 个别入口会因模式规则拒绝它（如 `--stats`），但那不是「未知」。
+    #[test]
+    fn parse_flag_table_covers_every_entry_point() {
+        for spec in FLAG_TABLE {
+            let mut argv = vec![spec.name.to_string()];
+            if spec.takes_value {
+                argv.push("v".to_string());
+            }
+            let mut cases: Vec<(&str, Vec<String>)> = vec![("首部", argv.clone())];
+            let mut print = vec!["-p".to_string()];
+            print.extend(argv.clone());
+            print.push("task".to_string());
+            cases.push(("-p", print));
+            let mut init = vec!["init".to_string()];
+            init.extend(argv.clone());
+            cases.push(("init", init));
+            let mut wt = vec!["worktree".to_string(), "attach".to_string()];
+            wt.extend(argv.clone());
+            cases.push(("worktree attach", wt));
+
+            for (entry, case) in cases {
+                if let Err(err) = parse_args(&case) {
+                    assert!(
+                        !err.contains("未知参数"),
+                        "{entry} 把表里的 {} 当成未知了：{err}",
+                        spec.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// N2：报错文案里的 flag 清单由表生成（改表即改文案，不会自相矛盾）。
+    #[test]
+    fn parse_error_lists_flags_from_the_table() {
+        let listed = flag_names();
+        for spec in FLAG_TABLE {
+            assert!(listed.contains(spec.name), "{} 不在清单里", spec.name);
+        }
+        assert!(listed.contains("--resume"), "--resume 必须在清单里");
+        let err = parse_args(&s(&["--nope"])).unwrap_err();
+        assert!(
+            err.contains(&listed),
+            "未知参数文案未用表生成：{err} / {listed}"
+        );
+    }
+
     /// 交互式 flag 区（`--debug` / `--no-sandbox` / `--resume` / `--agent`）：名字前后皆可，且不止 `--resume` / `--agent` 开头。
     #[test]
     fn parse_worktree_attach_accepts_interactive_flags() {
@@ -5010,10 +5059,13 @@ mod tests {
         assert!(err.contains("--nope"), "err = {err}");
     }
 
-    /// N11 回归：**非 flag 首 token 的既有静默 Interactive 行为不变**。
+    /// N11 修订：首位置的非 flag 裸词不再静默降级成交互式，而是报未知参数（含退路提示）。
     #[test]
-    fn parse_non_flag_token_still_interactive() {
-        assert_eq!(parse_args(&s(&["whatever"])).unwrap(), new_interactive());
+    fn parse_non_flag_token_errors_instead_of_silent_interactive() {
+        let err = parse_args(&s(&["whatever"])).unwrap_err();
+        assert!(err.contains("whatever"), "err = {err}");
+        // 裸 `-` 仍是个普通位置参数（不当 flag 也不报错）。
+        assert_eq!(parse_args(&s(&["-"])).unwrap(), new_interactive());
     }
 
     /// 6. `write_json_envelope`：合法 JSON、含 `event` 字段、以 `\n` 结尾（连续两条 → 两行）。

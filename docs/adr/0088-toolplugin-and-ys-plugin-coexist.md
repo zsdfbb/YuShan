@@ -39,7 +39,7 @@ M1（`crates/ys-plugin`，ADR-0082）落地后有了真正的插件内核：`Plu
    **ADR-0021 决策 3 的「缝在装配层」结论不变**，只是装配层的「声明来源」从 `vec![]` 字面量
    变成**插件 `apply` 的贡献**。
 2. **新增 `ys_tool::ToolSink`**（`crates/ys-tool/src/contribution.rs`）：装配期贡献槽。
-   `contribute(ToolPlugin) -> Result<ContributionId>` / `take_sorted()`（按 `order` 升序、take 语义）/
+   `contribute(ToolPlugin) -> Result<ContributionId>` / `drain_sorted()`（按 `order` 升序、take 语义）/
    `len()`；`ContributionId::dispose` 幂等且只摘自己。**只在装配期存在**，不进 `RuntimeContext`。
 3. **三家 adapter `impl Plugin`**：`WebToolsPlugin`（order 9/10）、`TodoPlugin`（100）、`MemoryPlugin`（101）；
    配置在构造期捕获，`apply` 不读 env。各加 `ys-plugin` 依赖（`ys-plugin` 仍零 `ys-*`，方向合规）。
@@ -47,7 +47,7 @@ M1（`crates/ys-plugin`，ADR-0082）落地后有了真正的插件内核：`Plu
    `build_agent_with_loop` 读 `get::<LoopService>("agent-loop")`，`None` ⇒ 不调 setter ⇒ 回落 `BasicLoop`。
    **`ys-runtime` 不依赖 `ys-plugin`，`App` 不进 `AgentBuilder`。**
 5. **卸载 = 装配期契约**：`App` 用完即弃（`shutdown`）；运行期不提供卸载入口。
-   验收「卸载后工具与 prompt 段消失」在装配期 `App` 上实测（`fiber.dispose()` → `take_sorted()` 不含它）。
+   验收「卸载后工具与 prompt 段消失」在装配期 `App` 上实测（`fiber.dispose()` → `drain_sorted()` 不含它）。
 
 **ADR-0021 其余决策保持不变**：决策 1（不建 hook 系统）、决策 2（不引入 `ToolResult.details`）、
 决策 4（显示走 `CodingView` 产品字段）、决策 5（已被 ADR-0024 取代）、决策 6（prefix 指纹测试）。

@@ -16,14 +16,14 @@
 
 | 文件 | 职责 | 行数 |
 |---|---|---|
-| `src/lib.rs` | crate 契约（`//!`）+ `Error`/`Result` + re-export | 87 |
-| `src/plugin.rs` | `Plugin` trait、`FnPlugin`/`fn_plugin`、`Inject`、`Service`/`service_plugin`、`BoxFuture` | 188 |
-| `src/fiber.rs` | `Fiber`/`FiberState`/`FiberInner`、六态状态机、`Inertia{busy,handle}` 互斥、`done_tx` 广播、`ready`/`dispose` | 466 |
-| `src/context.rs` | `App`/`AppInner`、`Context`/`ContextInner`、服务表 `(ScopeKey, 名字)`、`provide`/`get`/`expect`/`plugin`/`on`/`emit`/`waterfall` | 425 |
-| `src/events.rs` | `EventBus`（名字→契约）、`DispatchMode`、`Next<T>`、`Cursor`/`NextErased` | 384 |
-| `src/effect.rs` | `Cleanup`、`Disposer`、一次性槽 `CleanupSlot`、`catch_unwind` 隔离的 drain、`Context::effect` | 105 |
-| `tests/kernel.rs` | M1 语义验收 21 个用例 | 732 |
-| `examples/quickstart.rs` | cordis-rust quickstart 剧本重写（可跑） | 192 |
+| `src/lib.rs` | crate 契约（`//!`）+ `Error`/`Result` + re-export | 68 |
+| `src/plugin.rs` | `Plugin` trait、`FnPlugin`/`fn_plugin`、`Inject`、`Service`/`service_plugin`、`BoxFuture` | 172 |
+| `src/fiber.rs` | `Fiber`/`FiberState`/`FiberInner`、六态状态机、`Inertia{busy,handle}` 互斥、`done_tx` 广播、`ready`/`dispose` | 468 |
+| `src/context.rs` | `App`/`AppInner`、`Context`/`ContextInner`、服务表 `(ScopeKey, 名字)`、`provide`/`get`/`expect`/`plugin`/`on`/`emit`/`waterfall` | 388 |
+| `src/events.rs` | `EventBus`（名字→契约）、`DispatchMode`、`Next<T>`、`Cursor`/`NextErased` | 374 |
+| `src/effect.rs` | `Cleanup`、`Disposer`、一次性槽 `CleanupSlot`、`catch_unwind` 隔离的 drain、`Context::effect` | 94 |
+| `tests/kernel.rs` | M1 语义验收 22 个用例 | 783 |
+| `examples/quickstart.rs` | cordis-rust quickstart 剧本重写（可跑） | 202 |
 
 ### 1.1 公开类型与函数（全部在 crate 根 re-export）
 
@@ -129,10 +129,10 @@
 
 | 部件 | 当前形态 | 落点 |
 |---|---|---|
-| 贡献槽 | `ys_tool::ToolSink`：`contribute(ToolPlugin) -> Result<ContributionId>` / `take_sorted()`（按 `order` 升序、take 语义）/ `len()`；`ContributionId::dispose` 幂等且只摘自己 | `crates/ys-tool/src/contribution.rs` |
+| 贡献槽 | `ys_tool::ToolSink`：`contribute(ToolPlugin) -> Result<ContributionId>` / `drain_sorted()`（按 `order` 升序、take 语义）/ `len()`；`ContributionId::dispose` 幂等且只摘自己 | `crates/ys-tool/src/contribution.rs` |
 | 三家 adapter | `WebToolsPlugin`（order 9/10）/ `TodoPlugin`（100）/ `MemoryPlugin`（101），配置构造期捕获，`apply` 里 `contribute` + `effect(dispose)` | `adapters/tools-{web,todo,memory}/src/plugin.rs` |
 | 同源生产者 | `web_tool_plugins` / `todo_tool_plugin` / `memory_tool_plugin` —— 插件 `apply` 与同步回落路径共用同一份构造 | 同上 |
-| 装配期折表 | `fold_plugin_tools(PluginInputs) -> PluginTools { base, appended, loop_factory }`；建 `App` → `provide_arc::<ToolSink>("tool-sink")` → 挂三插件 → `ready().await` → `take_sorted` → `shutdown` | `apps/ys-agent/src/plugin_assembly.rs` |
+| 装配期折表 | `fold_plugin_tools(PluginInputs) -> PluginTools { base, appended, loop_factory }`；建 `App` → `provide_arc::<ToolSink>("tool-sink")` → 挂三插件 → `ready().await` → `drain_sorted` → `shutdown` | `apps/ys-agent/src/plugin_assembly.rs` |
 | `agent-loop` 服务 | `AgentLoopFactory` trait + `LoopService`（`name() == "agent-loop"`）+ `take_loop_factory`；`build_agent_with_loop` 有值就 `.agent_loop(BoxedLoop(factory.build()))`，无值不调 setter ⇒ `BasicLoop` 回落 | `apps/ys-agent/src/agent_loop_service.rs` |
 | 装配入口 | `build_role` 同步签名不变（走 `None`）；`build_role_with_plugins(ws, role, Option<PluginTools>)` 接折表结果 | `apps/ys-agent/src/assembly.rs` |
 | 表拆两层 | `base`（`order < 100`，网侧两条）接在基础 9 条之后；`appended`（`order >= 100`，`todo`/`remember`）进父表追加段 | `apps/ys-agent/src/toolset.rs`、`assembly.rs` |

@@ -262,7 +262,7 @@ $ ys-agent worktree remove feat-a          # 删树（分支保留）
 | `[compaction]` | `trigger_ratio` / `keep_ratio` 压缩比例 |
 | `[model_retry]` | `max_attempts` / `base_delay_ms` / `max_delay_ms` |
 | `[model_timeout]` | `connect_secs` / `idle_secs` |
-| `[websearch]` | 搜索后端：`deepseek_key` / `tavily_key` / `yuanbao_key` |
+| `[websearch]` | 搜索后端：`deepseek_key` / `tavily_key` / `yuanbao_key`；月度上限：`tavily_monthly_limit`（缺省 1000）/ `deepseek_monthly_limit`（缺省 0 = 不限）/ `yuanbao_monthly_limit`（缺省 2000），`0` = 不限 |
 
 - **未知段 / 键原样保留**（如 `[mcpServers.*]`），注释也保留（`toml_edit` 单键编辑）。
 - 一条非法值只丢弃该条并记一行日志，不会让整份配置失效。
@@ -295,7 +295,15 @@ $ ys-agent init --config /tmp/x/config.toml
 deepseek_key = "sk-…"
 tavily_key = "tvly-…"
 yuanbao_key = "…"
+# 月度上限（UTC 自然月；0 = 不限；缺省 1000 / 0 / 2000）
+# tavily_monthly_limit = 1000
+# deepseek_monthly_limit = 0
+# yuanbao_monthly_limit = 2000
 ```
+
+月度用量与 429 冷却记在同目录的 **`websearch-quota.json`**（0600）；超限跳过那家、继续链上的下一家
+（tavily 用尽自然落 DeepSeek）。`websearch` 工具可选 `backend` 参数（`tavily` / `deepseek` / `yuanbao`）
+指定只打一家；`/status` 的 `websearch` 行显示本月用量。
 
 各自配置才进链，彼此独立、不互斥；一个都没配时 `websearch` 仍留在工具表里，
 调用期返回明确的「未配置后端」错误（工具面恒定，不会时有时无）。

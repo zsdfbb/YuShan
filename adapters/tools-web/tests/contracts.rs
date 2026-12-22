@@ -17,6 +17,7 @@ fn websearch_config_keys_are_a_frozen_release_contract() {
         deepseek_key: Some("d".into()),
         tavily_key: Some("t".into()),
         yuanbao_key: Some("y".into()),
+        ..Default::default()
     };
 
     assert_eq!(
@@ -38,6 +39,33 @@ fn websearch_config_keys_are_a_frozen_release_contract() {
     assert_eq!(cfg.key_for("bocha_key"), None, "已移除的后端不得取值");
     assert_eq!(cfg.key_for("firecrawl_key"), None, "已移除的后端不得取值");
     assert_eq!(cfg.key_for("unknown"), None, "未知键名不得取值");
+
+    // 月度额度三键也是发布契约：改名会让用户已在 config.toml 里配的上限静默失效。
+    let limits = WebSearchConfig {
+        tavily_monthly_limit: Some(1000),
+        deepseek_monthly_limit: Some(0),
+        yuanbao_monthly_limit: Some(2000),
+        ..Default::default()
+    };
+    assert_eq!(limits.limit_for("tavily_monthly_limit"), Some(1000));
+    assert_eq!(limits.limit_for("deepseek_monthly_limit"), Some(0));
+    assert_eq!(limits.limit_for("yuanbao_monthly_limit"), Some(2000));
+    assert_eq!(limits.limit_for("tavily_key"), None, "额度键表外的键不得取值");
+    assert_eq!(limits.limit_for("unknown"), None);
+
+    let fields: Vec<&str> = WebSearchConfig::limit_specs()
+        .iter()
+        .map(|s| s.field)
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            "tavily_monthly_limit",
+            "deepseek_monthly_limit",
+            "yuanbao_monthly_limit"
+        ],
+        "额度键表顺序即链序（发布契约）"
+    );
 }
 
 /// 契约：空串 / 纯空白算未配 —— 否则空字符串会「撑起」一个无 key 的后端进链。
@@ -47,6 +75,7 @@ fn blank_config_values_count_as_unset() {
         deepseek_key: Some("   ".into()),
         tavily_key: Some(" tvly-ok ".into()),
         yuanbao_key: Some("  ".into()),
+        ..Default::default()
     };
 
     assert_eq!(cfg.key_for("deepseek_key"), None);
@@ -73,6 +102,7 @@ fn chain_order_puts_tavily_first() {
         deepseek_key: Some("dk-test".into()),
         tavily_key: Some("tvly-test".into()),
         yuanbao_key: Some("sk-test".into()),
+        ..Default::default()
     };
 
     let kinds: Vec<Kind> = resolve_backends(&cfg).into_iter().map(|b| b.kind).collect();
@@ -164,7 +194,7 @@ fn webfetch_schema_exposes_an_optional_prompt() {
 /// 契约：本 crate 的 8 个源文件都不得出现打印宏（输出三分的前提）；`include_str!` 扫的是随包编译的真源码。
 #[test]
 fn source_files_contain_no_print_macros() {
-    let sources: [(&str, &str); 8] = [
+    let sources: [(&str, &str); 9] = [
         ("lib.rs", include_str!("../src/lib.rs")),
         ("net.rs", include_str!("../src/net.rs")),
         ("guard.rs", include_str!("../src/guard.rs")),
@@ -173,6 +203,7 @@ fn source_files_contain_no_print_macros() {
         ("backends.rs", include_str!("../src/backends.rs")),
         ("search.rs", include_str!("../src/search.rs")),
         ("fetch.rs", include_str!("../src/fetch.rs")),
+        ("quota.rs", include_str!("../src/quota.rs")),
     ];
     let needles = [
         concat!("print", "ln!"),

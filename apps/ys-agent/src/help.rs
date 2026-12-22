@@ -34,6 +34,8 @@ const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
   [providers.<name>]   api_base / api_key / model（凭证；`/login` 写入）
   [websearch]          deepseek_key / tavily_key / yuanbao_key
                        （各自配置才进链；`/login` 选搜索后端即可配置并热生效）
+                       tavily_monthly_limit / deepseek_monthly_limit / yuanbao_monthly_limit
+                       （缺省 1000 / 0 / 2000；0 = 不限；UTC 自然月；月度用量存同目录 websearch-quota.json）
   [paths]              logs / sessions / fetched / bg / subagents / worktrees（绝对路径才收）
   [logging]            debug（默认 true）/ debug_args（none|head|full，默认 head）
   [runtime]            channel_capacity / worker_threads / result_budget_bytes

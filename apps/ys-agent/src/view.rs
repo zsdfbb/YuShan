@@ -7,7 +7,7 @@ use ys_runtime::Agent;
 use ys_tools_todo::TodoStatus;
 use ys_tui_coding::{
     CodingView, ModelEntry, PANEL_RUNNING_MAX, PANEL_TODO_MAX, PanelView, ProviderEntry, RowMark,
-    RunningLine, SearchBackendEntry, ThemeKind, TodoLine,
+    RunningLine, SearchBackendEntry, SearchQuotaEntry, ThemeKind, TodoLine,
 };
 
 use crate::config::Config;
@@ -137,6 +137,8 @@ pub fn build_view(
         // 侧栏同样是中性初值（本函数不接触 todo / subagent），真值由 [`panel_view`] 经 [`build_view_with_loop`] 覆盖。
         panel: PanelView::default(),
         agent: role_view,
+        // 中性初值；真值由 `build_view_with_loop`（每帧）与 `view0` 之后的赋值补上。
+        search_quota: Vec::new(),
     }
 }
 
@@ -205,6 +207,7 @@ pub fn build_view_with_loop(
     goal: Option<ys_tui_coding::GoalView>,
     panel: PanelView,
     role_view: ys_tui_coding::AgentView,
+    web: &ys_tools_web::WebConfig,
 ) -> CodingView {
     let mut view = build_view(
         cfg,
@@ -220,7 +223,24 @@ pub fn build_view_with_loop(
     view.loop_state = loop_state;
     view.goal = goal;
     view.panel = panel;
+    view.search_quota = search_quota_rows(web, cfg);
     view
+}
+
+/// `/status` 的 websearch 用量行投影：只列**已配后端**（按 `resolve_backends` 的链序，即 `KEY_SPECS` 顺序），`limit` 直接取解析后的 `Backend.cap`（`None` = 不限）。
+pub fn search_quota_rows(web: &ys_tools_web::WebConfig, cfg: &Config) -> Vec<SearchQuotaEntry> {
+    let snapshot = web.quota().snapshot(ys_tools_web::now_secs());
+    ys_tools_web::resolve_backends(cfg.websearch())
+        .into_iter()
+        .filter_map(|backend| {
+            let row = snapshot.iter().find(|r| r.kind == backend.kind)?;
+            Some(SearchQuotaEntry {
+                name: ys_tools_web::kind_slug(backend.kind).to_string(),
+                used: row.used,
+                limit: backend.cap,
+            })
+        })
+        .collect()
 }
 
 /// 当前角色的视图投影：`current: None` = `general`；`agents` = `roles::agent_list`（`general` 首位 + 内置 + 自定义按名升序）。
@@ -1261,6 +1281,7 @@ mod tests {
             Some(goal_view.clone()),
             PanelView::default(),
             Default::default(),
+            &ys_tools_web::WebConfig::offline(ys_tools_web::FetchedDir::None),
         );
 
         assert_eq!(view.loop_state, Some(loop_view), "loop_state 必须原样透传");
@@ -1292,6 +1313,7 @@ mod tests {
             None,
             PanelView::default(),
             Default::default(),
+            &ys_tools_web::WebConfig::offline(ys_tools_web::FetchedDir::None),
         );
 
         assert_eq!(view.loop_state, None, "没循环时 loop_state 必须是 None");
@@ -1451,5 +1473,43 @@ mod tests {
         assert_eq!(panel.todos_hidden, 0, "恰好取满不得报溢出");
         assert_eq!(panel.running.len(), PANEL_RUNNING_MAX);
         assert_eq!(panel.running_hidden, 0, "恰好取满不得报溢出");
+    }
+
+    /// M9 投影：`search_quota_rows` 只列已配后端，`limit` 取 `[websearch]` 的额度键（`0` ⇒ `None` 即不限）。
+    #[test]
+    fn search_quota_rows_lists_only_configured_backends_in_chain_order() {
+        let dir = temp_dir("quota_rows");
+        let mut cfg = Config::blank();
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[websearch]\ntavily_key = \"t\"\ndeepseek_key = \"d\"\ntavily_monthly_limit = 0\n",
+        )
+        .unwrap();
+        cfg.load_user_config(&cfg_path);
+
+        let web = ys_tools_web::WebConfig::with_client(
+            reqwest::Client::new(),
+            ys_tools_web::FetchedDir::None,
+        );
+        let rows = search_quota_rows(&web, &cfg);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["tavily", "deepseek"], "只列已配后端且按链序");
+        assert_eq!(rows[0].limit, None, "tavily 的额度键 0 ⇒ 不限");
+        assert_eq!(rows[1].limit, None, "deepseek 缺省 = 不限");
+        assert!(rows.iter().all(|r| r.used == 0), "新账本全 0");
+
+        // 记一次 tavily 消费，快照随之反映。
+        assert!(web
+            .quota()
+            .reserve(ys_tools_web::Kind::Tavily, None, ys_tools_web::now_secs()));
+        let rows = search_quota_rows(&web, &cfg);
+        assert_eq!(rows[0].used, 1, "已用数取自账本");
+
+        // 零配置 ⇒ 空（`/status` 整行省略）。
+        let empty = Config::blank();
+        assert!(search_quota_rows(&web, &empty).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

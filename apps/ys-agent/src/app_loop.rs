@@ -734,6 +734,7 @@ impl AppState {
             None,
             panel_view(&self.todo_store, self.subagent.as_ref()),
             agent_view(&self.config, &self.factory.roles()),
+            self.factory.web(),
         );
         self.last_view = Some(view.clone());
         self.last_panel = Some(view.panel.clone());

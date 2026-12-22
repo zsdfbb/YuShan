@@ -11,6 +11,8 @@ pub struct ConfigPaths {
     pub config: PathBuf,
     /// `state.toml`：机器写的运行态（0600）。
     pub state: PathBuf,
+    /// `websearch-quota.json`：websearch 月度配额与 429 冷却的记账（0600）。
+    pub quota: PathBuf,
     /// 结构化日志与 debug 日志目录。
     pub logs: PathBuf,
     /// 会话落盘目录。
@@ -51,6 +53,7 @@ impl ConfigPaths {
         Self {
             config: root.join("config.toml"),
             state: root.join("state.toml"),
+            quota: root.join("websearch-quota.json"),
             logs: root.join("logs"),
             sessions: root.join("sessions"),
             fetched: root.join("fetched"),
@@ -110,6 +113,7 @@ mod tests {
         assert_eq!(p.root, PathBuf::from("/tmp/x"));
         assert_eq!(p.config, PathBuf::from("/tmp/x/config.toml"));
         assert_eq!(p.state, PathBuf::from("/tmp/x/state.toml"));
+        assert_eq!(p.quota, PathBuf::from("/tmp/x/websearch-quota.json"));
         assert_eq!(p.logs, PathBuf::from("/tmp/x/logs"));
         assert_eq!(p.sessions, PathBuf::from("/tmp/x/sessions"));
         assert_eq!(p.fetched, PathBuf::from("/tmp/x/fetched"));
@@ -125,6 +129,7 @@ mod tests {
         assert_eq!(p.root, PathBuf::from("."));
         assert_eq!(p.config, PathBuf::from("ci.toml"));
         assert_eq!(p.state, PathBuf::from("./state.toml"));
+        assert_eq!(p.quota, PathBuf::from("./websearch-quota.json"));
     }
 
     /// 不给 `--config` ⇒ 根是 `$HOME/.yushan`（用真实 env 取一次，期望与手工拼接一致）。
@@ -133,7 +138,10 @@ mod tests {
         let p = ConfigPaths::resolve(None);
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             assert_eq!(p.root, PathBuf::from(home).join(".yushan"));
-            assert_eq!(p.config, PathBuf::from(std::env::var_os("HOME").unwrap()).join(".yushan/config.toml"));
+            assert_eq!(
+                p.config,
+                PathBuf::from(std::env::var_os("HOME").unwrap()).join(".yushan/config.toml")
+            );
         }
     }
 

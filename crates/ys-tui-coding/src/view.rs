@@ -28,6 +28,17 @@ pub struct SearchBackendEntry {
     pub is_url: bool,
 }
 
+/// `/status` 的一行用量：某后端的本月已用 / 月度上限（`limit: None` 表示不限）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchQuotaEntry {
+    /// 后端名（`tavily` / `deepseek` / `yuanbao`）。
+    pub name: String,
+    /// 本月已发出的请求数。
+    pub used: u32,
+    /// 月度上限；`None` = 不限（渲染成 `∞`）。
+    pub limit: Option<u32>,
+}
+
 /// 一个已知 skill（`/` 补全浮层的候选 + `/status` 可列举项）；`command` 是**目录名**（`/` 后要敲的词），`label` 是 frontmatter 的 `name`（**仅用于显示**）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillEntry {
@@ -134,6 +145,8 @@ pub struct CodingView {
     pub providers: Vec<ProviderEntry>,
     /// 搜索后端（`/login` 末尾追加；来自 tools-web 的 `KEY_SPECS`）。
     pub search_backends: Vec<SearchBackendEntry>,
+    /// `/status` 的 websearch 月度用量行；空 = 整行省略（没有已配后端）。
+    pub search_quota: Vec<SearchQuotaEntry>,
     /// `/model` 浮层的候选（带 provider 归属，见 [`ModelEntry`]）。
     pub available_models: Vec<ModelEntry>,
     pub total_input_tokens: u32,
@@ -270,6 +283,7 @@ impl Default for CodingView {
             logged_in_providers: Vec::new(),
             providers: Vec::new(),
             search_backends: Vec::new(),
+            search_quota: Vec::new(),
             available_models: Vec::new(),
             total_input_tokens: 0,
             total_output_tokens: 0,
@@ -384,6 +398,7 @@ impl CodingView {
                     is_url: false,
                 },
             ],
+            search_quota: Vec::new(),
             // 一个「有内置 base」+ 一个「需要用户填 URL」的 provider，两条追问路径都能走到。
             providers: vec![
                 ProviderEntry {

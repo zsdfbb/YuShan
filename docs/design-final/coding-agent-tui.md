@@ -2299,3 +2299,15 @@ send(out_tx, Outbound::View(base.clone())).await
 **一条仍存在的取舍**：回合中推送的视图里，`turn_count` / token 数是**上一回合末**的值
 （回合中的增量只在回合末由 `build_view` 带入）。这是设计接受的——UI 的 `view` 唯一写者是
 `Outbound::View`，所以推出去的只会是「上一回合末的一致快照」，不会出现新旧字段混合。
+
+## 22. `/status` 的 websearch 月度用量行 — as-built（ADR-0086）
+
+- `CodingView.search_quota: Vec<SearchQuotaEntry>`（`crates/ys-tui-coding/src/view.rs`）：
+  `SearchQuotaEntry { name: String, used: u32, limit: Option<u32> }`（`limit: None` 渲染成 `∞`）。
+  与 `search_backends` 同款「中性结构体放 TUI 侧、app 侧映射」——`ys-tui-coding` 仍不依赖 `tools-web`/`ys-runtime`。
+- `commands::search_quota_line(view) -> Option<String>`：**空则整行省略**（没配后端不时出空行）；
+  有则 `websearch  tavily 137/1000 · deepseek 4/∞ · yuanbao 12/2000 (UTC month)`，插在 `cwd` 行与 `agent` 行之间。
+- 数据来源（`apps/ys-agent/src/view.rs::search_quota_rows(web, cfg)`）：`Quota::snapshot(now)` 给 `used`，
+  `resolve_backends(cfg.websearch())` 给已配后端与 `cap`（即 `/status` 只列已配后端、顺序即链序）。
+- `build_view` 的签名**不变**（17 处既有测试零改动，`search_quota` 落中性的 `Vec::new()`）；
+  真值由 `build_view_with_loop(…, web)`（每帧 `push_view`）与 `main.rs` 的 `view0` 之后那一行赋值补上。

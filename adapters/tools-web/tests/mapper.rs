@@ -506,6 +506,7 @@ fn backend(kind: Kind, endpoint: &str, key: Option<&str>) -> Backend {
         kind,
         endpoint: endpoint.to_string(),
         key: key.map(str::to_owned),
+        cap: None,
     }
 }
 

@@ -77,7 +77,7 @@ YuShan/
 
 **配置全在 `~/.yushan/config.toml`（TOML，0600）**；`state.toml` 存运行态；旧 `*.json` 首次启动自动迁移并留 `.json.bak`。`--config <path>` 换配置文件（其余落点随父目录派生）；`--channel` / `--model` 是会话级旗标。段与键全表见 `docs/design-final/config-toml.md`。
 
-**全部 `YUSHAN_*` 环境变量已删除**（设了无效；反证在 `apps/ys-agent/tests/config_cli.rs`），仅基准/测试用 `YUSHAN_BENCH_*` / `YUSHAN_BASELINE_BIN`。搜索与 skills 均无环境变量：搜索只认 `[websearch]` 段；skills 扫描根恒为 `[<cwd>/.yushan/skills, <home>/.yushan/skills]`（`roots[0]` = 项目级，顺序即优先级）。
+**全部 `YUSHAN_*` 环境变量已删除**（设了无效；反证在 `apps/ys-agent/tests/config_cli.rs`），仅基准/测试用 `YUSHAN_BENCH_*` / `YUSHAN_BASELINE_BIN`。搜索与 skills 均无环境变量：搜索只认 `[websearch]` 段（含 `*_monthly_limit` 三键）；skills 扫描根恒为 `[<cwd>/.yushan/skills, <home>/.yushan/skills]`（`roots[0]` = 项目级，顺序即优先级）。
 
 ## 硬性约束
 

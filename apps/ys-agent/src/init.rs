@@ -9,7 +9,7 @@ use ys_component::{
 use ys_config::ConfigDocument;
 
 use crate::config::{
-    ModelRetryConfig, ModelTimeoutConfig, DEFAULT_CONTEXT_CAP_TOKENS, DEFAULT_REASONING_EFFORT,
+    DEFAULT_CONTEXT_CAP_TOKENS, DEFAULT_REASONING_EFFORT, ModelRetryConfig, ModelTimeoutConfig,
 };
 
 /// 顶层键注释块的起止标记（放文件最前）。
@@ -160,9 +160,36 @@ fn section_groups() -> Vec<Group> {
         logging_group(),
         runtime_group(),
         context_window_group(),
+        websearch_limits_group(),
     ];
     all.extend(tuning_groups());
     all
+}
+
+/// `[websearch]` 的月度额度链：**只进注释块**（生效行由 `render_new` 写三空 key，不能把额度键写成生效的 `= 0`），且不给 `# [websearch]` 表头（该段已在生效）。
+fn websearch_limits_group() -> Group {
+    Group {
+        title: "websearch 段月度请求上限（UTC 自然月，0 为不限）".to_string(),
+        section: None,
+        top_level: false,
+        opts: std::iter::once(example(
+            "把下面几行**移动**进上面的 [websearch] 段（留在本块内重跑 init 会被剥掉）",
+        ))
+        .chain(ys_tools_web::LIMIT_SPECS.iter().map(|spec| {
+            let note = if spec.default_limit == 0 {
+                "缺省 0（不限）".to_string()
+            } else {
+                format!("缺省 {}；0 = 不限", spec.default_limit)
+            };
+            sec(
+                "websearch",
+                spec.field,
+                &spec.default_limit.to_string(),
+                &note,
+            )
+        }))
+        .collect(),
+    }
 }
 
 /// 其余分段组（数值旋钮与两张示例表）。
@@ -615,6 +642,35 @@ mod tests {
             ],
             "模板里只有 [websearch] 生效（空值）：{effective:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 三个额度键只以 `# ` 注释行出现（缺省值来自 `LIMIT_SPECS`），生效行仍只有三空 key。
+    #[test]
+    fn template_lists_monthly_limits_only_as_comments() {
+        let dir = temp_dir("limits");
+        let path = dir.join("config.toml");
+        let report = run(&path).unwrap();
+        assert!(matches!(report, Report::Created { .. }), "{report:?}");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (field, default) in [
+            ("tavily_monthly_limit", 1000),
+            ("deepseek_monthly_limit", 0),
+            ("yuanbao_monthly_limit", 2000),
+        ] {
+            let want = format!("# {field} = {default}");
+            assert!(
+                text.lines().any(|l| l.starts_with(&want)),
+                "模板缺注释行 `{want}`：\n{text}"
+            );
+            assert!(
+                !text
+                    .lines()
+                    .any(|l| !l.starts_with('#') && l.starts_with(&format!("{field} ="))),
+                "{field} 绝不得成为生效行：\n{text}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

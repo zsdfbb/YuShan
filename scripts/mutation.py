@@ -50,6 +50,7 @@ GROUPS = (
     "plan",
     "sandbox",
     "empty-retry",
+    "steer",
 )
 
 # 测试命令模板：`{pkg}` 由 `Mutant.package` 填，其余原样。
@@ -130,6 +131,9 @@ PLUGIN_CONTEXT = "crates/ys-plugin/src/context.rs"
 PLUGIN_EFFECT = "crates/ys-plugin/src/effect.rs"
 PLUGIN_EVENTS = "crates/ys-plugin/src/events.rs"
 PLUGIN_APPROVAL = "crates/ys-tool/src/approval.rs"
+TOOLS_BASIC_BASH = "adapters/tools-basic/src/bash.rs"
+TOOLS_BASIC_EXEC = "adapters/tools-basic/src/exec.rs"
+YS_PROTOCOL_BOUNDARY = "crates/ys-protocol/src/boundary.rs"
 
 
 # ─────────────────────── cancellation：取消链路（ADR-0046） ───────────────────────
@@ -360,11 +364,8 @@ CANCEL: list[Mutant] = [
         edits=[
             (
                 LOOP_BASIC,
-                """                        if ctx.boundary.as_ref().is_some_and(|b| b.is_aborted()) {
-                            outcomes[i] = Some(CoreToolResult::text(
-                                "tool not executed: turn cancelled",
-                                true,
-                            ));
+                """                        if let Some(skip) = skip_reason(ctx.boundary.as_deref()) {
+                            outcomes[i] = Some(skip);
                             continue;
                         }""",
             """                        // MUTATION: abort 探针被去掉""",
@@ -1839,6 +1840,75 @@ SANDBOX_GROUP: list[Mutant] = [
     ),
 ]
 
+# ─────────────────────── steer：插话打断工具（ADR-0091） ───────────────────────
+STEER_GROUP: list[Mutant] = [
+    Mutant(
+        group="steer",
+        package="ys-protocol",
+        name="探针扫队列时也认 Deferred/Compact",
+        desc="后台结果到达也不该杀掉正在跑的工具；探针只认 Steer",
+        cmd=CMD_PKG,
+        expect_red="test_has_pending_steer_ignores_other_variants",
+        edits=[(
+            YS_PROTOCOL_BOUNDARY,
+            "fn is_steer(b: &Boundary) -> bool {\n    matches!(b, Boundary::Steer(_))\n}",
+            "fn is_steer(b: &Boundary) -> bool {\n    !matches!(b, Boundary::Abort)\n}",
+        )],
+    ),
+    Mutant(
+        group="steer",
+        package="ys-protocol",
+        name="探针顺带消费队首",
+        desc="探针绝不能取走队列内容（插话的唯一消费点是轮边界）",
+        cmd=CMD_PKG,
+        expect_red="test_has_pending_steer_is_non_destructive",
+        edits=[(
+            YS_PROTOCOL_BOUNDARY,
+            "    pub fn has_pending_steer(&self) -> bool {\n        self.lock().queue.iter().any(is_steer)\n    }",
+            "    pub fn has_pending_steer(&self) -> bool {\n        let mut inner = self.lock();\n        let hit = inner.queue.iter().any(is_steer);\n        if hit {\n            inner.queue.pop_front();\n        }\n        hit\n    }",
+        )],
+    ),
+    Mutant(
+        group="steer",
+        package="ys-tools-basic",
+        name="exec 主循环命中探针后仍返回 Eof",
+        desc="探针必须杀子进程；返回 Eof 就是「插话不打断工具」的旧行为",
+        cmd=CMD_PKG,
+        expect_red="test_run_bounded_steer_mid_run_stops_it",
+        edits=[(
+            TOOLS_BASIC_EXEC,
+            "        if boundary.is_some_and(|b| b.has_pending_steer()) {\n            return Ok(Stop::Steered);\n        }",
+            "        if boundary.is_some_and(|b| b.has_pending_steer()) {\n            return Ok(Stop::Eof);\n        }",
+        )],
+    ),
+    Mutant(
+        group="steer",
+        package="ys-tools-basic",
+        name="Steered 结果置 is_error: true",
+        desc="插话打断不是失败，模型不该把它当错误重试",
+        cmd=CMD_PKG,
+        expect_red="test_bash_steer_mid_command_stops_it",
+        edits=[(
+            TOOLS_BASIC_BASH,
+            "    render_result(\n        stdout,\n        stderr,\n        None,\n        Some(&combined),\n        Some(&full),\n        spill_root,\n        capped,\n    )\n}",
+            "    let mut r = render_result(\n        stdout,\n        stderr,\n        None,\n        Some(&combined),\n        Some(&full),\n        spill_root,\n        capped,\n    );\n    r.is_error = true;\n    r\n}",
+        )],
+    ),
+    Mutant(
+        group="steer",
+        package="ys-loop",
+        name="skip_reason 漏掉 steer 分支（只认 abort）",
+        desc="同批剩余调用会照常执行，插话仍等整批跑完",
+        cmd=CMD_PKG,
+        expect_red="steer_skips_remaining_serial_calls_in_batch",
+        edits=[(
+            LOOP_BASIC,
+            "    if boundary.has_pending_steer() {\n        return Some(CoreToolResult::text(\n            \"工具未执行：已被用户插话打断\",\n            false,\n        ));\n    }",
+            "    // MUTATION: steer 跳过判据被去掉",
+        )],
+    ),
+]
+
 
 # ─────────────────────── empty-retry：空响应重试判据 ───────────────────────
 EMPTY_RETRY: list[Mutant] = [
@@ -1887,6 +1957,7 @@ BY_GROUP: dict[str, list[Mutant]] = {
     "plan": PLAN_GROUP,
     "sandbox": SANDBOX_GROUP,
     "empty-retry": EMPTY_RETRY,
+    "steer": STEER_GROUP,
 }
 
 MUTANTS: list[Mutant] = [m for g in GROUPS for m in BY_GROUP[g]]

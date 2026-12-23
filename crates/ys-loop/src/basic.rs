@@ -254,6 +254,23 @@ enum Segment {
     Serial(usize),
 }
 
+/// 串行调用该不该跳过：中止（永久）或插话（待消费）—— 两者都不执行、不发 `ToolCall` 事件。
+fn skip_reason(
+    boundary: Option<&dyn ys_protocol::BoundarySource>,
+) -> Option<CoreToolResult> {
+    let boundary = boundary?;
+    if boundary.is_aborted() {
+        return Some(CoreToolResult::text("工具未执行：本回合已取消", true));
+    }
+    if boundary.has_pending_steer() {
+        return Some(CoreToolResult::text(
+            "工具未执行：已被用户插话打断",
+            false,
+        ));
+    }
+    None
+}
+
 /// 把待执行工具切成「连续只读段 + 串行屏障」；边界定在 `pending` 上，registry 未命中归非安全（需自成段以回喂 not found）。
 fn split_segments(
     pending: &[usize],
@@ -1030,8 +1047,14 @@ mod steps {
             indices: &[usize],
             outcomes: &mut [Option<CoreToolResult>],
         ) -> Result<(), LoopError> {
-            // 并行段：先保序 emit 全部 `ToolCall`（执行期就借不到 `ctx.events` 了）。
+            // 并行段：先保序 emit 全部 `ToolCall`；跳过探针在 emit 之前（与串行段同口径）。
+            let mut live: Vec<usize> = Vec::with_capacity(indices.len());
             for &i in indices {
+                if let Some(skip) = skip_reason(ctx.boundary.as_deref()) {
+                    outcomes[i] = Some(skip);
+                    continue;
+                }
+                live.push(i);
                 let call = &tool_calls[i];
                 emit(
                     ctx.events,
@@ -1046,13 +1069,16 @@ mod steps {
                 .await
                 .map_err(LoopError::Event)?;
             }
+            if live.is_empty() {
+                return Ok(());
+            }
             let fallback = ModelSummarizer { model: ctx.model };
             let summarizer: &dyn ys_tool::Summarizer = ctx.summarizer.unwrap_or(&fallback);
             // 用 `buffer_unordered` 而非 `spawn`（`Tool::call` 的 future 非 `'static`）；`boundary_arc` 必须先于 `futs` 声明，否则 `futs` 借到已析构的值。
             let boundary_arc = ctx.boundary.clone();
             let boundary_ref: Option<&dyn ys_protocol::BoundarySource> = boundary_arc.as_deref();
-            let mut futs = Vec::with_capacity(indices.len());
-            for &i in indices {
+            let mut futs = Vec::with_capacity(live.len());
+            for &i in &live {
                 let call = &tool_calls[i];
                 let tool = ctx.registry.get(&call.name).expect("已确认命中");
                 let budget = tool_budget(tool, &ctx.limits);
@@ -1105,12 +1131,9 @@ mod steps {
                     Segment::Serial(i) => {
                         // 串行屏障：逐个 emit ToolCall → 执行 → emit ToolResult（保持 `C1,R1` 交错形状）。
                         let call = &tool_calls[i];
-                        // abort 探针必须放在 emit `ToolCall` 之前：被中止的调用连事件都不发，消费端不会看到「叫了但没执行」。
-                        if ctx.boundary.as_ref().is_some_and(|b| b.is_aborted()) {
-                            outcomes[i] = Some(CoreToolResult::text(
-                                "工具未执行：本回合已取消",
-                                true,
-                            ));
+                        // 跳过探针必须放在 emit `ToolCall` 之前：未执行的调用连事件都不发，消费端不会看到「叫了但没执行」。
+                        if let Some(skip) = skip_reason(ctx.boundary.as_deref()) {
+                            outcomes[i] = Some(skip);
                             continue;
                         }
                         emit(
@@ -2631,6 +2654,85 @@ mod tests {
         (call_result_order(&events), started.elapsed())
     }
 
+    /// 并行段也吃插话：紧跟串行屏障的并发只读段也被跳过（插话在屏障工具执行时到达）。
+    #[tokio::test]
+    async fn steer_skips_parallel_segment_too() {
+        struct SteerPushingTool {
+            boundary: Arc<ys_protocol::QueueBoundarySource>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for SteerPushingTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec::new("barrier", "pushes a steer", serde_json::json!({}))
+            }
+            async fn call(
+                &self,
+                _input: serde_json::Value,
+                _ctx: ToolContext<'_>,
+            ) -> Result<CoreToolResult, ys_tool::ToolError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.boundary.push(Boundary::Steer(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "先别搜".into(),
+                    }],
+                }));
+                Ok(CoreToolResult::text("barrier done", false))
+            }
+        }
+
+        let boundary = Arc::new(ys_protocol::QueueBoundarySource::new());
+        let barrier_calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(SteerPushingTool {
+            boundary: boundary.clone(),
+            calls: barrier_calls.clone(),
+        })];
+        for (name, sleep) in [("a", 60u64), ("b", 60u64)] {
+            tools.push(Box::new(ConcTool {
+                name: name.to_string(),
+                safe: true,
+                sleep: Duration::from_millis(sleep),
+                active: active.clone(),
+                peak: peak.clone(),
+            }));
+        }
+        let registry = ToolRegistry::build(tools).unwrap();
+
+        // 一批：串行屏障 `barrier` → 两个并发只读 `a` / `b`。
+        let model = MultiToolModel::new(&[("1", "barrier"), ("2", "a"), ("3", "b")]);
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+        let mut limits = RunLimits::new(5);
+        limits.max_parallel_tools = 4;
+        {
+            let mut ctx = make_ctx(&model, &registry, &mut session, &mut events, limits)
+                .with_boundary(boundary.clone());
+            BasicLoop
+                .run_turn(AgentInput::text("go"), &mut ctx)
+                .await
+                .unwrap();
+        }
+        assert_eq!(barrier_calls.load(Ordering::SeqCst), 1, "屏障工具自己跑了");
+        let tool_calls = events
+            .events()
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolCall { .. }))
+            .count();
+        assert_eq!(
+            tool_calls, 1,
+            "只有屏障工具发了 ToolCall；并发段被插话跳过"
+        );
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            0,
+            "并发只读工具一次都没被调用"
+        );
+    }
+
     /// §4.4-1：**默认串行**（两个 `false`）⇒ 事件序列 `C1,R1,C2,R2`，且无重叠。
     #[tokio::test]
     async fn batch_is_serial_by_default_and_keeps_order() {
@@ -4080,6 +4182,138 @@ mod tests {
                 "终局事件的 stop_reason 必须同值（payload={payload:?}）"
             );
         }
+    }
+
+    // ==================== 同批剩余调用被插话跳过 ====================
+
+    /// 模型第 1 轮发两个串行工具调用，并在第 1 次 `complete` 时推一条 `Steer`。
+    struct SteerBeforeBatchModel {
+        boundary: Arc<ys_protocol::QueueBoundarySource>,
+        steer_text: String,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Model for SteerBeforeBatchModel {
+        fn model_id(&self) -> &str {
+            "steer-before-batch"
+        }
+
+        async fn complete(
+            &self,
+            _request: ModelRequest,
+            _sink: &mut dyn ModelEventSink,
+        ) -> Result<ModelResponse, ModelError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // 插话在工具批开始前就到了（最坏情形：整批都该被跳过）。
+                self.boundary.push(Boundary::Steer(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: self.steer_text.clone(),
+                    }],
+                }));
+                Ok(ModelResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![
+                            ContentBlock::ToolUse {
+                                id: ys_core::ToolCallId("tc-1".into()),
+                                name: "spy".into(),
+                                arguments: serde_json::json!({}),
+                            },
+                            ContentBlock::ToolUse {
+                                id: ys_core::ToolCallId("tc-2".into()),
+                                name: "spy".into(),
+                                arguments: serde_json::json!({}),
+                            },
+                        ],
+                    },
+                    usage: Usage::default(),
+                    finish_reason: FinishReason::Stop,
+                })
+            } else {
+                Ok(ModelResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: "done".into(),
+                        }],
+                    },
+                    usage: Usage::default(),
+                    finish_reason: FinishReason::Stop,
+                })
+            }
+        }
+    }
+
+    /// 插话到达后，同批剩余的串行调用**不执行**、不发 `ToolCall` 事件，但结果仍回喂（配对完整）。
+    #[tokio::test]
+    async fn steer_skips_remaining_serial_calls_in_batch() {
+        const MARKER: &str = "STEER-BEFORE-BATCH";
+        let (spy, calls) = SpyTool::new();
+        let registry = ToolRegistry::build(vec![Box::new(spy)]).unwrap();
+        let boundary = Arc::new(ys_protocol::QueueBoundarySource::new());
+        let model = SteerBeforeBatchModel {
+            boundary: boundary.clone(),
+            steer_text: MARKER.to_string(),
+            calls: AtomicUsize::new(0),
+        };
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+
+        let result = {
+            let mut ctx = make_ctx(
+                &model,
+                &registry,
+                &mut session,
+                &mut events,
+                RunLimits::new(5),
+            )
+            .with_boundary(boundary.clone());
+            BasicLoop
+                .run_turn(AgentInput::text("go"), &mut ctx)
+                .await
+                .unwrap()
+        };
+
+        let tool_calls = events
+            .events()
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolCall { .. }))
+            .count();
+        assert_eq!(tool_calls, 0, "插话已到 ⇒ 两个串行调用都不执行、不发 ToolCall");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "工具一次都没被调用");
+        assert_eq!(result.rounds, 2, "插话进上下文后模型再跑一轮");
+        assert!(
+            session.messages().iter().any(|m| content_has_text(m, MARKER)),
+            "插话必须进会话：{:?}",
+            session.messages()
+        );
+        // I7：轮边界是**唯一**消费点 ⇒ 插话只进会话一次（不得被多次 drain 重复 append）。
+        let steer_count = session
+            .messages()
+            .iter()
+            .filter(|m| content_has_text(m, MARKER))
+            .count();
+        assert_eq!(steer_count, 1, "插话只能进会话一次，实际 {steer_count} 次");
+        let steer_events = events
+            .events()
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::UserMessage { message } if content_has_text(message, MARKER)))
+            .count();
+        assert_eq!(
+            steer_events, 1,
+            "轮边界只 emit 一次 UserMessage，实际 {steer_events} 次"
+        );
+        // 两个 tool_use 都必须有配对的 tool_result（否则 provider 会报错）
+        let tool_results = session
+            .messages()
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            .count();
+        assert_eq!(tool_results, 2, "配对完整性：两个 tool_use 各有一个 tool_result");
     }
 
     // ==================== 收场前的轮边界拉取 ====================

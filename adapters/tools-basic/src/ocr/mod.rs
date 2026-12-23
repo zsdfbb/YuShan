@@ -177,8 +177,9 @@ impl Tool for OcrTool {
         let stderr = String::from_utf8_lossy(&bounded.stderr);
         // 「语言包缺失」是**惰性发现**、不进进程状态（§7）：每次调用都重新扫 stderr。
         let lang_missing = stderr.contains("Failed loading language");
-        // 静默失败：`exit 0` 但 stdout 没有非空白字节 ⇒ 引擎没跑通（exit code 不是判据，只对 Tesseract 成立）。
-        let silent_failure = is_silent_failure(kind, &bounded.stdout);
+        // 插话打断时 stdout 可能还没写 ⇒ 不得判静默失败（否则会谎报「引擎故障」）。
+        let silent_failure =
+            bounded.stop != Stop::Steered && is_silent_failure(kind, &bounded.stdout);
 
         // ④ 渲染。头行的 `lang=` 走 `header_lang`：Vision 下回显入参会因果倒置。
         let (width, height) = image_dims(&image);
@@ -220,6 +221,13 @@ impl Tool for OcrTool {
             &args.lang,
             kind,
         );
+        let mut content = content;
+        if bounded.stop == Stop::Steered {
+            ys_tool::append_notices(
+                &mut content,
+                &["被插话打断（未试其它 OCR 后端）".to_owned()],
+            );
+        }
         Ok(ToolResult::text(content, silent_failure))
     }
 }
@@ -256,6 +264,11 @@ impl OcrTool {
                 &crate::launch::Exec::unsandboxed(),
             )
             .await?;
+
+            // 插话打断：**立即终止候选链**（不再试下一个后端）——否则插话后还要再等 60s。
+            if bounded.stop == Stop::Steered {
+                return Ok(CandidateRun::Found(kind, bounded));
+            }
 
             match attempt_error(&bounded, kind, &prog) {
                 Some(reason) => failures.push(reason),
@@ -319,6 +332,7 @@ fn attempt_error(bounded: &Bounded, kind: Kind, prog: &Path) -> Option<String> {
             crate::search::DEADLINE.as_secs()
         )),
         Stop::Aborted => Some(format!("{label} 被中止")),
+        Stop::Steered => Some(format!("{label} 被插话打断")),
         Stop::Cap => Some(format!(
             "{label} 产出的 TSV 超过 {} KiB",
             crate::search::BYTE_CAP.div_ceil(1024)

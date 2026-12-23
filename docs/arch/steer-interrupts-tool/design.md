@@ -18,17 +18,15 @@
 ```
 [output above]
 
-[bash: command stopped early because the user sent a message while it was running.
-That message is queued and will enter your context as soon as this batch of tool calls
-finishes — read it before deciding what to do next. Output captured before the stop is
-above; anything after that point did not run.]
+[bash: 命令被用户插话打断。插话会在本批工具调用结束后进上下文 —— 先读它再决定下一步。
+上面是打断前已产出的输出；那之后的部分没有执行。]
 ```
 
 正文是 `ys_tool::tail` 截过的已有输出（与既有渲染同一形态），notice 追加在正文之后、
 退码行之前（`render_result` 的既有位置）。**没有退码行** —— 退出码传 `None`（是我们杀的）。
 
-> 这段 notice 文案是 `4f2f3fd` 的原文（`bash.rs` 的 `STEER_NOTE`），**逐字沿用**：
-> 它已经准确说了三件必须说的事 —— 为什么停、插话在哪、已产出部分有效。
+> 这段 notice 的**意思**沿自 `4f2f3fd` 的 `STEER_NOTE`（当时是英文），但仓库在
+> `35f80c0` 把发给模型的文案全中文化了 ⇒ 本设计取**中文版**（意思逐句对应）。
 
 ### 1.2 产物二：被插话时未执行的工具结果（模型看到的原文）
 
@@ -123,9 +121,10 @@ above; anything after that point did not run.]
 | `drain` 已经 `take()` 走 | 探针立刻变假（扫的是当前队列），工具继续跑 |
 | `Abort` 与 `Steer` 同时在队列 | `is_aborted()` 先判 ⇒ `Stop::Aborted` / `Cancelled`；`Steer` 随队列废弃（不变） |
 | 队列是 `[Compact, Steer]` | 扫队列 ⇒ 仍为真（`take()` 清位写法会在这里出错） |
-| 孙进程仍持管道写端 | `PIPE_SETTLE`(2s) 到期 ⇒ `abort` 两个排空任务、输出退化为空 |
-| 批内多个并发只读工具 | 各自探针、各自收场；`collapse_tool_results` 按原序组装，配对不变 |
-| 已撞 deadline 转后台（`bash.rs:566`） | 转后台已发生，随后 background 经 `Deferred` 回投 —— 竞态可接受，不特殊处理 |
+| 孙进程仍持管道写端 | `PIPE_SETTLE`(2s) 到期 ⇒ `abort` 两个排空任务、输出为空 + `STEER_LOST_NOTE`（不谎报「已产出输出有效」） |
+| 阶段 B（排空已 EOF）命中插话 | 输出已在阶段 A 取走 ⇒ `Steered { taken: Some(..) }` 随结局带去；**不得**再 poll 已消费的 `JoinHandle`（会 panic） |
+| 批内多个并发只读工具 | **在 emit `ToolCall` 之前就按 `skip_reason` 跳过**（与串行段同口径）；`collapse_tool_results` 按原序组装，配对不变 |
+| 已撞 deadline 转后台（`bash.rs:668`） | 转后台已发生，随后 background 经 `Deferred` 回投 —— 竞态可接受，不特殊处理 |
 
 ## 4. 有界性与可测不变量
 
@@ -138,7 +137,7 @@ above; anything after that point did not run.]
 | I5 | 打断结果是 `is_error = false`、含已产出输出、**无退码行** | `bash.rs` 单测断言正文与 `is_error` |
 | I6 | `ChildBoundary` 只看 `own`：父有 `Steer` 时子的探针为假 | `subagent.rs` 单测 |
 | I7 | 轮边界仍是**唯一**消费点：一轮里 `Steer` 只进会话一次 | 循环级用例：下一轮请求里插话出现恰好一次 |
-| I8 | 同批剩余 `Serial` 调用不执行 | `ys-loop` 用例：`ToolCall` 事件数 = 1 |
+| I8 | 同批剩余 `Serial` 调用不执行 | `ys-loop` 用例：`ToolCall` 事件数 = 0、工具调用计数 = 0 |
 
 ## 5. 成本基线
 
@@ -172,14 +171,15 @@ above; anything after that point did not run.]
 |---|---|
 | `ys-protocol` | I1 探针非破坏性；I2 `Compact`/`Deferred` 不置位；`Minimal` 仍编译（默认实现） |
 | `tools-basic/exec` | `push(Steer)` ⇒ `Stop::Steered` + 进程已死；`Steer`+`Abort` ⇒ `Aborted`；只推 `Compact` ⇒ `Eof` |
-| `tools-basic/bash` | I4 延迟上界；I5 `is_error=false` + 含已产出 stdout；`Steered` 两阶段（阶段 A / B）都命中；`PIPE_SETTLE` 到期退化 |
-| `tools-basic/grep`·`find`·`ocr` | 新臂穷举；ocr 候选链**短路**（不试下一后端） |
-| `ys-loop` | 复用 `SteerMidRunModel` 形状：长工具期间推 `Steer` ⇒ 被打断 + 下一轮请求带上插话（I7）；I8 同批剩余调用跳过；`steer_arriving_during_final_answer_is_not_lost`（`basic.rs:4130`）仍绿 |
+| `tools-basic/bash` | I4 延迟上界；I5 `is_error=false` + 含已产出 stdout；`Steered` 两阶段（阶段 A / B）都命中（阶段 B 不得二次 poll 已消费的 `JoinHandle`）；`PIPE_SETTLE` 到期退化 + 「输出未能取回」 |
+| `tools-basic/grep`·`find`·`ocr` | 新臂穷举；ocr 候选链**短路**（不试下一后端）；Steered 不判 `silent_failure` |
+| `ys-loop` | 复用 `SteerMidRunModel` 形状：长工具期间推 `Steer` ⇒ 被打断 + 下一轮请求带上插话（I7 插话只进会话一次）；I8 同批剩余调用跳过（串行段 + 并行段）；`steer_arriving_during_final_answer_is_not_lost`（`basic.rs:4130`）仍绿 |
 | `ys-agent` | I6 `ChildBoundary` 只看 `own` |
 | `ys-tui-coding` | 两句文案 + 「已进入上下文」只在 `UserMessage` 到达后出现 |
 
-变异靶子（`scripts/mutation.py`）：① 探针不置位；② 探针命中后仍返回 `Eof`；
-③ `Steered` 结果置 `is_error: true`；④ 探针顺手消费队首；⑤ `Serial` 跳过判据漏掉 steer。
+变异靶子（`scripts/mutation.py steer`，5/5 被抓住）：① 探针扫队列时也认 `Deferred`/`Compact`；
+② 探针顺带消费队首；③ exec 命中探针仍返回 `Eof`；④ `Steered` 结果置 `is_error: true`；
+⑤ `skip_reason` 漏掉 steer 分支。
 
 > `4f2f3fd` 时的变异靶子是「把 `has_pending_steer()` 从主循环删掉 ⇒ 第一条变红」
 > （ADR-0064 验证节记录了它当时抓到的 `left: Aborted, right: Eof`）。本设计把靶子反向写。

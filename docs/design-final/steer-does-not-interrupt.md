@@ -1,5 +1,9 @@
 # 插话不打断工具与子 agent — As-built
 
+> ⚠️ **已被 [steer-interrupts-tool.md](./steer-interrupts-tool.md)（ADR-0091）取代**。
+> 本文件描述的是 2026-10-31 — 2026-12-22 之间的行为：插话不打断任何工作。
+> 仍生效的部分：「工具不消费队列」「`Compact` 仍等工具跑完」「只有 `Abort` 能取消整回合」。
+
 ## 一句话
 
 用户插话（`Boundary::Steer`）与 `/compact`（`Boundary::Compact`）**不缩短任何正在执行的工作**：

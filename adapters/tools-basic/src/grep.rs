@@ -318,6 +318,7 @@ impl GrepTool {
         }
         match bounded.stop {
             Stop::Aborted => notices.push("搜索被中止".into()),
+            Stop::Steered => notices.push("搜索被插话打断".into()),
             Stop::TimedOut => notices.push(format!(
                 "搜索在 {}s 后超时，结果可能不完整",
                 DEADLINE.as_secs()

@@ -14,6 +14,9 @@ use crate::launch::{Child, Exec, SpawnSpec, StdioTarget};
 /// 挂载了 `boundary` 时的中止轮询间隔 —— 命令中止的感知延迟上界。
 const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// 杀进程组之后等管道排空收束的上限（插话路径要取回已捕获的输出）。
+const PIPE_SETTLE: Duration = Duration::from_secs(2);
+
 /// 内层 deadline 与外层预算之间的余量：内层必须严格早于外层，否则外层 drop future 时只剩 `kill_on_drop`（只杀直接子进程），进程组不会被清理。
 const DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 
@@ -62,10 +65,14 @@ fn deadline_secs(deadline: Duration) -> u64 {
     u64::try_from(nanos.div_ceil(1_000_000_000)).unwrap_or(u64::MAX)
 }
 
-/// 等待阶段的结局：被中止 / 撞上生效 deadline（携带生效时长供文案写生效值） / 等待本身失败。
+/// 等待阶段的结局：被中止 / 被插话打断（**带着已取回的输出**） / 撞上生效 deadline / 等待本身失败。
 enum WaitOutcome {
     /// 边界发出了中止信号。
     Aborted,
+    /// 边界探到了未消费的插话（工具被杀，但输出要回收）；`taken` 为 `Some` 表示输出已在阶段 A 取走（不得再 poll）。
+    Steered {
+        taken: Option<(Vec<u8>, Vec<u8>, bool)>,
+    },
     /// 撞上生效 deadline（携带生效时长）。
     TimedOut(Duration),
     /// 等待本身失败（`wait` 报错）。
@@ -75,11 +82,13 @@ enum WaitOutcome {
 /// 两阶段等待的结局：`(stdout, stderr, 退出码, 是否撞上输出上限)`。
 type WaitResult = Result<(Vec<u8>, Vec<u8>, Option<i32>, bool), WaitOutcome>;
 
-/// 边界上的打断信号 —— 只有整回合中止。
+/// 边界上的打断信号 —— 整回合中止，或用户插话。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Interrupt {
     /// 整回合中止：以 `Cancelled` 收场。
     Abort,
+    /// 插话：停手，让轮边界尽快把插话交给模型。
+    Steer,
 }
 
 /// 等到边界发出打断信号；`None` = 无边界控制 ⇒ 永不完成（`select!` 只等另外两支）。
@@ -88,6 +97,9 @@ async fn wait_interrupt(boundary: Option<&dyn BoundarySource>) -> Interrupt {
         Some(boundary) => loop {
             if boundary.is_aborted() {
                 return Interrupt::Abort;
+            }
+            if boundary.has_pending_steer() {
+                return Interrupt::Steer;
             }
             tokio::time::sleep(ABORT_POLL_INTERVAL).await;
         },
@@ -239,7 +251,7 @@ async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize) 
     capture.into_vec()
 }
 
-/// 沙箱拒绝归因：denied 时在结果末段追加诊断与下一步提示；关闭 feature 时原样返回。
+/// 沙箱拒绝归因：denied 时在结果末段追加诊断；`exit_code` 为 `None` 时仍查 `blocked()`（插话打断场景）。
 fn with_denied_notice(
     result: ToolResult,
     #[cfg_attr(not(feature = "sandbox"), allow(unused_variables))] exec: &Exec,
@@ -250,9 +262,14 @@ fn with_denied_notice(
     #[cfg(feature = "sandbox")]
     {
         let mut result = result;
-        if let (Some(sb), Some(code)) = (exec.sandbox(), exit_code)
+        let blocked = child.blocked();
+        // 无退码且无 blocked ⇒ 无从归因（被我们杀的，不是沙箱拒绝）。
+        let code = exit_code.unwrap_or(0);
+        let attributable = blocked.is_some() || exit_code.is_some();
+        if attributable
+            && let Some(sb) = exec.sandbox()
             && let ys_seabox::ExitReason::Denied { message, .. } =
-                sb.classify_output(code, child.blocked(), stderr)
+                sb.classify_output(code, blocked, stderr)
         {
             result.content.push_str(&format!(
                 "\n\n沙箱拒绝：{message} —— 沙箱只允许写 workspace 根和临时目录；\n                 要放开更多，请用户切到读写模式（config.toml 里 sandbox = \"rw\"）。"
@@ -343,6 +360,57 @@ fn render_result(
     }
 
     ToolResult::text(content, false)
+}
+
+/// 收场（杀进程组）之后取回已捕获的管道内容 —— 有界等待（孙进程未随组死时到期就放弃）。
+async fn drain_after_kill(
+    out_task: &mut tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    err_task: &mut tokio::task::JoinHandle<(Vec<u8>, bool)>,
+) -> (Vec<u8>, Vec<u8>, bool) {
+    let settle = async {
+        let (out, err) = tokio::join!(&mut *out_task, &mut *err_task);
+        let (out, out_capped) = out.unwrap_or_default();
+        let (err, err_capped) = err.unwrap_or_default();
+        (out, err, out_capped || err_capped)
+    };
+    match tokio::time::timeout(PIPE_SETTLE, settle).await {
+        Ok(triple) => triple,
+        Err(_) => {
+            out_task.abort();
+            err_task.abort();
+            (Vec::new(), Vec::new(), false)
+        }
+    }
+}
+
+/// 插话打断但输出未能取回（杀组后管道未收束）时的附言。
+const STEER_LOST_NOTE: &str = "[输出未能取回：杀组后管道未收束]";
+
+/// 因**用户插话**提前收口的结果：`is_error = false`（不是失败），已捕获的输出照旧交还。
+fn steered_result(
+    stdout: &[u8],
+    stderr: &[u8],
+    note: Option<&str>,
+    spill_root: &Path,
+    capped: bool,
+) -> ToolResult {
+    const STEER_NOTE: &str = "[bash: 命令被用户插话打断。插话会在本批工具调用结束后进上下文 —— \
+         先读它再决定下一步。上面是打断前已产出的输出；那之后的部分没有执行。]";
+    let combined = match note {
+        Some(note) => format!("{note}\n{STEER_NOTE}"),
+        None => STEER_NOTE.to_string(),
+    };
+    // 退出码传 `None`：是我们杀掉的，`code` 不承载语义（见 `render_result` 的既有约定）。
+    let full = combine_output(stdout, stderr);
+    render_result(
+        stdout,
+        stderr,
+        None,
+        Some(&combined),
+        Some(&full),
+        spill_root,
+        capped,
+    )
 }
 
 /// 把给定文本落盘并返回路径（stdout+stderr 合并；被 cap 截断时只是尾部）：`<bg_root>/bash-full/<pid>-<seq>.log`；失败一律 `None`。
@@ -533,6 +601,41 @@ impl BashTool {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_steered(
+        &self,
+        taken: Option<(Vec<u8>, Vec<u8>, bool)>,
+        out_task: &mut tokio::task::JoinHandle<(Vec<u8>, bool)>,
+        err_task: &mut tokio::task::JoinHandle<(Vec<u8>, bool)>,
+        exit_code: Option<i32>,
+        note: Option<&str>,
+    ) -> Result<(ToolResult, Vec<u8>), ToolError> {
+        let _ = exit_code;
+        let (stdout, stderr, capped, lost) = match taken {
+            Some((o, e, c)) => (o, e, c, false),
+            None => {
+                let (o, e, c) = drain_after_kill(out_task, err_task).await;
+                let lost = o.is_empty() && e.is_empty();
+                (o, e, c, lost)
+            }
+        };
+        let combined = match (note, lost) {
+            (Some(n), true) => format!("{n}\n{STEER_LOST_NOTE}"),
+            (Some(n), false) => n.to_string(),
+            (None, true) => STEER_LOST_NOTE.to_string(),
+            (None, false) => String::new(),
+        };
+        let note = (!combined.is_empty()).then_some(combined.as_str());
+        let result = steered_result(
+            &stdout,
+            &stderr,
+            note,
+            &self.spill_root,
+            capped,
+        );
+        Ok((result, stderr))
+    }
+
     /// 收场：按结局分流（正常渲染 / 超时过继后台 / 中止与等待失败则杀组）。
     #[allow(clippy::too_many_arguments)]
     async fn finish(
@@ -540,8 +643,8 @@ impl BashTool {
         command: &str,
         pid: u32,
         mut child: Child,
-        out_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
-        err_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+        mut out_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+        mut err_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
         outcome: WaitResult,
         note: Option<String>,
     ) -> Result<ToolResult, ToolError> {
@@ -605,6 +708,16 @@ impl BashTool {
                     false,
                 ))
             }
+            // 插话：先杀组（与中止同一段），**再取回已捕获的输出**（中止那条路直接丢弃）。
+            Err(WaitOutcome::Steered { taken }) => {
+                terminate(&mut child, pid).await;
+                let (result, stderr) = self
+                    .finish_steered(taken, &mut out_task, &mut err_task, None, note.as_deref())
+                    .await?;
+                Ok(with_denied_notice(
+                    result, &self.exec, &child, None, &stderr,
+                ))
+            }
             Err(outcome) => {
                 // 中止 / 超时（未挂后台能力）/ 等待失败：先杀进程组（含孙进程），再杀子进程兜底，最后收尸
                 terminate(&mut child, pid).await;
@@ -613,6 +726,7 @@ impl BashTool {
                 err_task.abort();
                 Err(match outcome {
                     WaitOutcome::Aborted => ToolError::Execution("被用户中止".into()),
+                    WaitOutcome::Steered { .. } => unreachable!("Steered 已在上方单独分流"),
                     WaitOutcome::TimedOut(deadline) => ToolError::Timeout(format!(
                         "命令在 {} 秒后超时",
                         deadline_secs(deadline)
@@ -645,6 +759,8 @@ async fn wait_for_completion(
             result = drain => Ok(result),
             reason = wait_interrupt(boundary) => Err(match reason {
                 Interrupt::Abort => WaitOutcome::Aborted,
+                // 阶段 A 未取回输出 ⇒ 交给 `drain_after_kill` 去等排空任务收束。
+                Interrupt::Steer => WaitOutcome::Steered { taken: None },
             }),
             _ = wait_deadline(deadline_at) => Err(WaitOutcome::TimedOut(
                 deadline_at.map(|(_, d)| d).unwrap_or_default(),
@@ -664,9 +780,15 @@ async fn wait_for_completion(
                     Ok(status) => Ok(status.code()),
                     Err(e) => Err(WaitOutcome::Failed(e.to_string())),
                 },
-                reason = wait_interrupt(boundary) => Err(match reason {
-                    Interrupt::Abort => WaitOutcome::Aborted,
-                }),
+                reason = wait_interrupt(boundary) => {
+                    // 输出已在阶段 A 取走（`JoinHandle` 已消费，再 poll 会 panic）⇒ 随结局带去。
+                    let taken = Some((stdout, stderr, out_capped || err_capped));
+                    let outcome = match reason {
+                        Interrupt::Abort => WaitOutcome::Aborted,
+                        Interrupt::Steer => WaitOutcome::Steered { taken },
+                    };
+                    return Err(outcome);
+                }
                 _ = wait_deadline(deadline_at) => Err(WaitOutcome::TimedOut(
                     deadline_at.map(|(_, d)| d).unwrap_or_default(),
                 )),
@@ -1512,6 +1634,49 @@ mod tests {
         );
     }
 
+    /// 阶段 B（排空已 EOF、还在等组长退出）命中插话：不得二次 poll 已消费的 `JoinHandle`（会 panic）。
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn test_bash_steer_stage_b_keeps_drained_output() {
+        use ys_protocol::Boundary;
+
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let boundary = std::sync::Arc::new(ys_protocol::QueueBoundarySource::new());
+        let producer = std::sync::Arc::clone(&boundary);
+        // 阶段 A 立刻结束（无孙进程持写端）→ 进入阶段 B；组长还活着（sleep）
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            producer.push(Boundary::Steer(ys_core::Message {
+                role: ys_core::Role::User,
+                content: vec![ys_core::ContentBlock::Text {
+                    text: "先看这个".into(),
+                }],
+            }));
+        });
+
+        let tool = BashTool::new(dir.clone());
+        // 先吐输出，**再关掉两个写端** ⇒ 阶段 A 立刻 EOF 收束；组长仍活着 ⇒ 插话只能在阶段 B 命中。
+        let input = json!({ "command": "echo stage-b-output; exec 1>&- 2>&-; sleep 30" });
+        let result = tokio::time::timeout(TOOL_CALL_GUARD, tool.call(input, ctx_with(&boundary)))
+            .await
+            .expect("阶段 B 命中插话也必须能收口");
+        let result = result.expect("被插话打断不是错误");
+        assert!(!result.is_error, "插话打断不是错误：{}", result.content);
+        assert!(
+            result.content.contains("stage-b-output"),
+            "阶段 A 已取回的输出不得丢（否则就是对已消费的 JoinHandle 二次 poll）：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("被用户插话打断"),
+            "仍须说清为何停在这里：{}",
+            result.content
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     /// 挂载 `boundary` 时，既有的 `timeout` 语义仍生效（未投 Abort 也必须在到期时中止）。
     #[tokio::test]
     async fn test_bash_timeout_still_applies_with_boundary() {
@@ -1540,17 +1705,17 @@ mod tests {
         );
     }
 
-    /// 命令运行期间用户插话 ⇒ 命令不被杀、跑满自身时长、结果完整，且插话仍在队列里（工具不得偷吃）。
+    /// 命令运行期间用户插话 ⇒ 进程组被杀、提前收场、已产出输出回喂，且插话仍在队列里（工具不得偷吃）。
     #[tokio::test]
     #[cfg(unix)]
-    async fn test_bash_steer_mid_command_does_not_stop_it() {
+    async fn test_bash_steer_mid_command_stops_it() {
         use ys_protocol::Boundary;
 
         let dir = test_dir();
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let pid_file = dir.join("grandchild.pid");
-        // 短命令：要验的是「不被打断」而非提前收口，等到自然结束即可。
-        let secs = 2;
+        // 长命令：插话必须把它提前收口（若旧行为它要跑满 30s）。
+        let secs = 30;
         let marker = format!("sleep {secs}");
         let _guard = LeftoverGuard::new(&pid_file, &marker);
 
@@ -1582,22 +1747,32 @@ mod tests {
         let started = Instant::now();
         let result = tokio::time::timeout(TOOL_CALL_GUARD, tool.call(input, ctx_with(&boundary)))
             .await
-            .expect("插话不得影响等待（只有超时/中止能收口）");
+            .expect("插话应在 100ms 轮询后收口");
         let elapsed = started.elapsed();
 
-        let result = result.expect("跑完自然结束不是错误");
+        let result = result.expect("被插话打断不是错误（是我们杀的）");
         assert!(
-            elapsed >= Duration::from_secs(secs),
-            "插话不得缩短正在跑的命令，实际耗时 {elapsed:?}"
+            elapsed < Duration::from_secs(5),
+            "插话必须提前收口（不得跑满 {secs}s），实际耗时 {elapsed:?}"
         );
-        assert!(!result.is_error, "自然结束不是错误：{}", result.content);
+        assert!(!result.is_error, "插话打断不是错误：{}", result.content);
         assert!(
             result.content.contains("started"),
-            "stdout 必须完整：{}",
+            "打断前已产出的 stdout 必须回喂：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("被用户插话打断"),
+            "结果必须告诉模型为何停在这里：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("插话会在本批工具调用结束后进上下文"),
+            "必须告诉模型插话还在队列里、先读它：{}",
             result.content
         );
 
-        // ③ 孙进程自然退出（不是被我们杀的）
+        // ③ 孙进程被组杀（不是自然退出）
         let pid = read_pid(&pid_file).await;
         let gone = wait_until_gone(pid, &marker, Duration::from_secs(3)).await;
         let snapshot = ps_snapshot(pid);
@@ -1606,7 +1781,7 @@ mod tests {
         }
         assert!(
             gone,
-            "孙进程应在命令结束后退出（{marker}，pid={pid}）；ps: {snapshot}"
+            "孙进程应随组被杀（{marker}，pid={pid}）；ps: {snapshot}"
         );
 
         // ④ 插话**未被消费**：仍排着，等轮边界

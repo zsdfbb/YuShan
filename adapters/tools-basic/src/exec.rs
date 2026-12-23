@@ -122,6 +122,8 @@ pub enum Stop {
     Cap,
     /// `boundary.is_aborted()` → 我们杀掉了它。
     Aborted,
+    /// `boundary.has_pending_steer()` → 我们杀掉了它（让轮边界尽快把插话交给模型）。
+    Steered,
     /// 超过 `deadline` → 我们杀掉了它。
     TimedOut,
 }
@@ -293,6 +295,9 @@ async fn poll_child(
         }
         if boundary.is_some_and(|b| b.is_aborted()) {
             return Ok(Stop::Aborted);
+        }
+        if boundary.is_some_and(|b| b.has_pending_steer()) {
+            return Ok(Stop::Steered);
         }
         if started.elapsed() >= deadline {
             return Ok(Stop::TimedOut);
@@ -588,9 +593,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 运行期间用户插话 ⇒ 子进程不被杀（`stop == Eof`），且插话未被消费（仍排着等 `BasicLoop` 在轮边界 `take`）。
+    /// 运行期间用户插话 ⇒ 子进程被杀（`Stop::Steered`），且插话未被消费（仍排着等 `BasicLoop` 在轮边界 `take`）。
     #[tokio::test]
-    async fn test_run_bounded_steer_mid_run_does_not_stop_it() {
+    async fn test_run_bounded_steer_mid_run_stops_it() {
         let dir = test_dir("steer");
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -611,7 +616,7 @@ mod tests {
 
         let (result, elapsed) = run_guarded(
             "sh",
-            &["-c", "printf started; sleep 1"],
+            &["-c", "printf started; sleep 30"],
             &dir,
             1024 * 1024,
             Duration::from_secs(10),
@@ -620,20 +625,84 @@ mod tests {
         )
         .await;
 
-        let b = result.expect("插话不影响等待，不该出错");
-        assert_eq!(
-            b.stop,
-            Stop::Eof,
-            "插话不得杀子进程（只有中止能），实际 elapsed {elapsed:?}"
-        );
-        assert_eq!(b.code, Some(0), "跑到自然结束 ⇒ 退出码承载语义");
-        assert_eq!(b.stdout, b"started", "已捕获的输出照旧");
+        let b = result.expect("被插话打断不是错误（是我们杀的）");
+        assert_eq!(b.stop, Stop::Steered, "插话 ⇒ 杀子进程");
+        assert_eq!(b.stdout, b"started", "已捕获的输出照旧交还");
         assert!(
-            elapsed >= Duration::from_secs(1),
-            "必须跑满命令自身时长，实际 {elapsed:?}"
+            elapsed < Duration::from_secs(5),
+            "插话应在 200ms 后的下一次轮询内收场，实际 {elapsed:?}"
         );
         assert_eq!(boundary.len(), 1, "工具不得消费用户的插话");
         assert_eq!(boundary.take(), Some(steer), "插话原样留在队列里");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Abort` 优先于 `Steer`：同时入队时走 `Stop::Aborted`。
+    #[tokio::test]
+    async fn test_run_bounded_abort_wins_over_steer() {
+        let dir = test_dir("abort-steer");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let boundary = Arc::new(QueueBoundarySource::new());
+        let producer = Arc::clone(&boundary);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            producer.push(Boundary::Steer(ys_core::Message {
+                role: ys_core::Role::User,
+                content: vec![ys_core::ContentBlock::Text {
+                    text: "插一句".into(),
+                }],
+            }));
+            producer.push(Boundary::Abort);
+        });
+        let src: &dyn BoundarySource = &*boundary;
+
+        let (result, _elapsed) = run_guarded(
+            "sleep",
+            &["30"],
+            &dir,
+            1024 * 1024,
+            Duration::from_secs(10),
+            Some(src),
+            Duration::from_secs(15),
+        )
+        .await;
+
+        let b = result.expect("中止不是错误（是我们杀的）");
+        assert_eq!(b.stop, Stop::Aborted, "Abort 优先于 Steer");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只推 `Compact` ⇒ 不打断：`Compact` 仍等工具跑完（ADR-0064 的边界保持）。
+    #[tokio::test]
+    async fn test_run_bounded_compact_does_not_stop_it() {
+        let dir = test_dir("compact");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let boundary = Arc::new(QueueBoundarySource::new());
+        let producer = Arc::clone(&boundary);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            producer.push(Boundary::Compact);
+        });
+        let src: &dyn BoundarySource = &*boundary;
+
+        let (result, _elapsed) = run_guarded(
+            "sh",
+            &["-c", "printf done"],
+            &dir,
+            1024 * 1024,
+            Duration::from_secs(10),
+            Some(src),
+            Duration::from_secs(15),
+        )
+        .await;
+
+        let b = result.expect("拷缩不得杀子进程");
+        assert_eq!(b.stop, Stop::Eof, "Compact 不打断工具");
+        assert_eq!(b.stdout, b"done", "命令跑到自然结束");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

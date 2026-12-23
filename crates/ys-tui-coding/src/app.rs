@@ -86,6 +86,8 @@ pub struct App {
     pub(crate) tool_index: HashMap<ToolCallId, usize>,
     /// 本地回显抑制计数：提交时已本地 push 的那条 `UserMessage` 不应被随后的 `AgentEvent::UserMessage` 重复推入。
     pub(crate) suppress_user_echo: usize,
+    /// 插话是本地回显的（不是排队提交）⇒ 被抑制的回声要补一行「已进入上下文」。
+    pending_steer_echo: bool,
     /// 「本地已渲染、但 `UserMessage` 回声尚未出现」的提交文本（FIFO）；凭**提交文本**认领而非回合号（完工复核回合会占号，推定的号会撞上它）。
     pending_echo_texts: VecDeque<String>,
 }
@@ -131,6 +133,7 @@ impl App {
             input_drag: None,
             tool_index: HashMap::new(),
             suppress_user_echo: 0,
+            pending_steer_echo: false,
             pending_echo_texts: VecDeque::new(),
             // 生产路径恒为真；用例按需关掉（`show_intro` 的文档说明了理由）。
             #[cfg(test)]
@@ -208,6 +211,7 @@ impl App {
         self.tool_index.clear();
         self.live_text_slot = None;
         self.suppress_user_echo = 0;
+        self.pending_steer_echo = false;
         self.pending_echo_texts.clear();
         // 回放整体替换 transcript ⇒ 全局视觉行号空间作废，旧选区的行号已无意义。
         self.selection.clear();
@@ -329,6 +333,14 @@ impl App {
         // ① 既有回显抑制：提交时已本地 push 过那条 User 行，这条事件就是它的回声 —— 递减计数并跳过。
         if self.suppress_user_echo > 0 {
             self.suppress_user_echo -= 1;
+            // 插话的回声到达 = 它真的进上下文了：当场补一行「已进入上下文」。
+            if self.pending_steer_echo {
+                self.pending_steer_echo = false;
+                self.transcript.push(TranscriptLine::System(
+                    "已插话：已进入上下文".to_string(),
+                ));
+                self.note_appended_below();
+            }
             return;
         }
         let text = message_text(&message);
@@ -416,9 +428,11 @@ impl App {
     pub fn note_steered(&mut self, text: String) {
         self.transcript.push(TranscriptLine::User(text));
         self.transcript.push(TranscriptLine::System(
-            "已插话：将在当前工具调用结束后生效".to_string(),
+            "已插话：正在打断当前工具…".to_string(),
         ));
         self.suppress_user_echo += 1;
+        // 插话真进上下文时（事件到达）补一行「已进入上下文」—— 那条被 suppress 的回声就是它。
+        self.pending_steer_echo = true;
         // **提交即回到底部跟随**（与 `begin_local_turn` 同口径）：否则上翻过再插话的用户会被永久留在旧位置。
         self.follow = true;
         self.scroll_offset = 0;
@@ -562,6 +576,7 @@ impl App {
         self.current_round = None;
         self.live_text_slot = None;
         self.suppress_user_echo = 0;
+        self.pending_steer_echo = false;
         self.tool_index.clear();
         // **不**强制贴底：结算行已按「尾部追加」记过提示位，`follow` 自己管跟随。
     }
@@ -2509,5 +2524,42 @@ mod tests {
             command: "ls".into(),
         });
         assert!(a.command_in_flight, "shell 命令必须能被 Esc 取消");
+    }
+
+    /// 插话的两句文案：提交时「正在打断…」，回声到达（真进上下文）时补「已进入上下文」。
+    #[test]
+    fn test_note_steered_says_interrupting_then_entered_context() {
+        let mut a = app();
+        a.is_turning = true;
+        a.note_steered("先别跑测试".into());
+        assert!(
+            a.transcript
+                .iter()
+                .any(|l| matches!(l, TranscriptLine::System(s) if s.contains("正在打断当前工具"))),
+            "提交时必须说「正在打断」而不是「将在…结束后生效」：{:?}",
+            a.transcript
+        );
+        assert!(
+            !a.transcript
+                .iter()
+                .any(|l| matches!(l, TranscriptLine::System(s) if s.contains("已进入上下文"))),
+            "回声未到之前不得先说已生效"
+        );
+
+        // 回声（`UserMessage` 事件）到达 ⇒ 补一行「已进入上下文」
+        a.apply_user_message(ys_core::Message {
+            role: ys_core::Role::User,
+            content: vec![ys_core::ContentBlock::Text {
+                text: "先别跑测试".into(),
+            }],
+        });
+        assert!(
+            a.transcript
+                .iter()
+                .any(|l| matches!(l, TranscriptLine::System(s) if s.contains("已进入上下文"))),
+            "插话真进上下文时补一行：{:?}",
+            a.transcript
+        );
+        assert_eq!(a.suppress_user_echo, 0, "回声已消耗");
     }
 }

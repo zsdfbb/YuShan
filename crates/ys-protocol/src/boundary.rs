@@ -23,12 +23,21 @@ pub trait BoundarySource: Send + Sync + std::fmt::Debug {
 
     /// 是否已收到 `Abort`；标记一旦置位即永久，`take` 不清除。
     fn is_aborted(&self) -> bool;
+
+    /// 队列中是否有未消费的 `Steer`（非消费探针，只缩短等工具的时间）；`Deferred` / `Compact` 不算。
+    fn has_pending_steer(&self) -> bool {
+        false
+    }
 }
 
 /// 刻意不派生 `Debug`：派生会把插话正文带进日志。
 struct Inner {
     queue: VecDeque<Boundary>,
     aborted: bool,
+}
+
+fn is_steer(b: &Boundary) -> bool {
+    matches!(b, Boundary::Steer(_))
 }
 
 /// [`BoundarySource`] 的唯一具体实现：纯内存队列（`std::sync::Mutex`，本 crate 零 tokio）。
@@ -63,6 +72,11 @@ impl QueueBoundarySource {
     /// 非破坏性探针（同 trait 方法；具体类型上也有一份，免去 dyn 转换）。
     pub fn is_aborted(&self) -> bool {
         self.lock().aborted
+    }
+
+    /// 队列里是否有未消费的 `Steer`；扫描不拷贝正文，也不消费队列。
+    pub fn has_pending_steer(&self) -> bool {
+        self.lock().queue.iter().any(is_steer)
     }
 
     /// 队列是否为空。
@@ -100,6 +114,10 @@ impl BoundarySource for QueueBoundarySource {
 
     fn is_aborted(&self) -> bool {
         self.lock().aborted
+    }
+
+    fn has_pending_steer(&self) -> bool {
+        self.lock().queue.iter().any(is_steer)
     }
 }
 
@@ -314,5 +332,46 @@ mod tests {
         }
         assert!(Minimal.take().is_none());
         assert!(!Minimal.is_aborted());
+        assert!(!Minimal.has_pending_steer(), "默认实现返回 false");
+    }
+
+    // ── `has_pending_steer` 探针 ──────────────────────────────
+
+    /// 探针不消费队列：探针为真后 `take()` 仍取回那条 Steer，且取完探针变假。
+    #[test]
+    fn test_has_pending_steer_is_non_destructive() {
+        let src = QueueBoundarySource::new();
+        src.push(steer_msg("a"));
+        assert!(src.has_pending_steer());
+        assert_eq!(src.len(), 1, "探针不得取走队列内容");
+        assert_eq!(src.take(), Some(steer_msg("a")));
+        assert!(!src.has_pending_steer(), "取走后探针变假");
+    }
+
+    /// 只认 `Steer`：`Compact` / `Deferred` / `Abort` 不置位。
+    #[test]
+    fn test_has_pending_steer_ignores_other_variants() {
+        let src = QueueBoundarySource::new();
+        assert!(!src.has_pending_steer(), "空队列为假");
+        src.push(Boundary::Compact);
+        assert!(!src.has_pending_steer(), "Compact 不算插话");
+        src.push(Boundary::Deferred {
+            handle: "sa1".into(),
+            message: msg("bg"),
+        });
+        assert!(!src.has_pending_steer(), "Deferred 不算插话");
+        src.push(Boundary::Abort);
+        assert!(!src.has_pending_steer(), "Abort 不算插话");
+    }
+
+    /// 队列是 `[Compact, Steer]` 时探针仍为真（「取空后清位」写法会在这里错）。
+    #[test]
+    fn test_has_pending_steer_survives_non_steer_take() {
+        let src = QueueBoundarySource::new();
+        src.push(Boundary::Compact);
+        src.push(steer_msg("a"));
+        assert_eq!(src.take(), Some(Boundary::Compact));
+        assert!(src.has_pending_steer(), "取走 Compact 不得清掉仍有效的插话");
+        assert_eq!(src.take(), Some(steer_msg("a")));
     }
 }

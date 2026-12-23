@@ -2,7 +2,10 @@
 
 ## Status
 
-proposed（2026-12-22）—— **推翻 [ADR-0064](0064-steer-does-not-interrupt.md) 决策 1**。
+accepted（2026-12-22）—— 用户已确认选择「恢复」【2026-12-22】。
+推翻 [ADR-0064](0064-steer-does-not-interrupt.md) 决策 1；后者的「已接受的代价」不再成立。
+
+实现已落地，asm-built 见 [design-final/steer-interrupts-tool.md](../design-final/steer-interrupts-tool.md)。
 
 ## 背景
 

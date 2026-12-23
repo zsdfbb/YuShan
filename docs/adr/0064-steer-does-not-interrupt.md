@@ -7,7 +7,8 @@
 
 ## Status
 
-accepted（2026-10-31）
+accepted（2026-10-31）—— **决策 1 已被 [ADR-0091](0091-steer-interrupts-tool.md) 推翻**（`Steer` 恢复为打断信号）。
+「工具不消费队列」「`Compact` 仍等工具跑完」「只有 `Abort` 能取消整回合」仍生效。
 
 > 局部修订：[ADR-0066](0066-restore-in-app-text-selection.md:12) 取代的是另一份 0064（`0064-mouse-wheel-only.md`）决策 4。
 

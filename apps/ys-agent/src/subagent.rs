@@ -129,6 +129,10 @@ impl BoundarySource for ChildBoundary {
     fn is_aborted(&self) -> bool {
         self.own.is_aborted() || self.parent.as_ref().is_some_and(|p| p.is_aborted())
     }
+    /// **只看 `own`**：父的插话不得打断子的工作（否则表现为「孩子命令莫名提前中止」）。
+    fn has_pending_steer(&self) -> bool {
+        self.own.has_pending_steer()
+    }
 }
 
 /// 子 agent usage 的累加器（跨并发派发无锁）。父回合末 drain 进 `TurnStats`。
@@ -2177,6 +2181,33 @@ mod tests {
         assert_eq!(cb.take(), Some(Boundary::Abort));
         // 父队列不被子消费（父仍能自己 take）。
         assert_eq!(parent.take(), Some(Boundary::Abort));
+    }
+
+    /// 插话探针**只看 `own`**：父的插话不得打断子的工作（否则表现为「孩子命令莫名提前中止」）。
+    #[test]
+    fn child_boundary_steer_probe_reads_only_own() {
+        let parent = Arc::new(QueueBoundarySource::new());
+        let cb = ChildBoundary::new(Some(parent.clone()));
+
+        parent.push(Boundary::Steer(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "父的插话".into(),
+            }],
+        }));
+        assert!(
+            !cb.has_pending_steer(),
+            "父的插话不得让子的工具提前中止"
+        );
+        assert!(cb.is_aborted() == false, "插话不是中止");
+
+        cb.own().push(Boundary::Steer(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "子的插话".into(),
+            }],
+        }));
+        assert!(cb.has_pending_steer(), "子自己的插话必须可见");
     }
 
     /// `subagent_send` 的通路：子在**自己那份**队列里以 `Steer` 取到它；投给父的边界源就会串台。

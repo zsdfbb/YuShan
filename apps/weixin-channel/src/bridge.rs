@@ -1783,13 +1783,24 @@ mod tests {
         assert!(!reply.contains("超时"), "{reply}");
     }
 
+    /// 由子进程写并 chmod：本进程持着可写 fd 时，别的线程 fork 会把 fd 继承下去，exec 撞 ETXTBSY。
     fn slow_agent() -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write as _;
         let dir = tmp_dir("ping-slow");
         let script = dir.join("slow-agent");
-        std::fs::write(&script, b"#!/bin/sh\nsleep 30\n").expect("写脚本");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("加执行位");
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&script)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("起写文件进程");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"#!/bin/sh\nsleep 30\n")
+            .expect("写脚本");
+        assert!(child.wait().expect("等写文件进程").success(), "写脚本失败");
         script
     }
 

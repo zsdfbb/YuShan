@@ -33,7 +33,7 @@ apps/ys-agent/src/prompt.rs     guideline「多轮工具任务每批前一句话
 
 **② 闸门只降级更早结果；最新一条永不降级；不改块类型与 `tool_call_id`。** 降级 = `ys_tool::head_lines`（`ELIDE_HEAD_LINES = 40` 行 / `ELIDE_HEAD_BYTES = 2 KiB`）+ 固定指针 notice（含 `[earlier tool result elided` 哨兵 ⇒ 幂等）。`plan_elisions` 按**降级后残量**判定，能压进预算就压进；压不进则只剩最新未降级。只缩 `content`、**不增删消息** ⇒ 与 `compact.rs` 的窗口触发不冲突（下界取 `turn_start.min(len)` 保守钳制：宁少降级，不误删更早历史）。**残量用增量维护的 `usize`**（ADR-0089）：不构造 `Vec<Message>` 副本 —— `crates/ys-loop/tests/plan_elisions_cost.rs` 用全局分配器计数钉住「换回 `to_vec()` 版必红」。
 
-**③ 空响应重试只对合法空回复生效。** 触发条件**全部**满足：`text.trim().is_empty()` + `finish_reason == Stop` + `RunLimits::retry_empty_response` + 本回合尚未重试。动作：append 一条固定催促消息 + `continue`（消耗一个轮 ⇒ 自动受 `max_rounds` 与轮边界 abort 约束）。仍空才判 `NoOutput`。`retry_empty_response = false` ⇒ 与第一批**逐字节一致**。注意：**`NoOutput` 的判定本身仍只看 `trim()`、不看 `finish_reason`** —— 第二批只给「是否重试」加闸，不改变第一批判定。
+**③ 空响应重试只对未被内容过滤的空回复生效。** 触发条件**全部**满足：`text.trim().is_empty()` + `finish_reason != ContentFilter` + `RunLimits::retry_empty_response` + 本回合尚未重试。动作：append 一条固定催促消息 + `continue`（消耗一个轮 ⇒ 自动受 `max_rounds` 与轮边界 abort 约束）。仍空才判 `NoOutput`。`retry_empty_response = false` ⇒ 与第一批**逐字节一致**。注意：**`NoOutput` 的判定本身仍只看 `trim()`、不看 `finish_reason`** —— 第二批只给「是否重试」加闸，不改变第一批判定。闸的原始写法是 `finish_reason == Stop`，但 "provider 省略该字段" 归一化为 `Other("")`（`adapters/model-openai-compatible/src/lib.rs:1275`）⇒ 真实会话里合法空回复不催、回合直接停摆（被 2026-12-23 两份 debug 日志证实）；现只排除 `ContentFilter`（截断已在 8b 分流），守它的用例是 `empty_response_with_unknown_finish_reason_still_retries` 与 `content_filtered_empty_response_does_not_retry`。
 
 **④ 过程叙述 guideline 仅工作型工具在场时出现。** `read`/`grep`/`find`/`ls`/`bash`/`edit`/`write`
 任一 ⇒ 要求两件事：**新请求的首个工具调用之前**先说一句要做什么（意图先于工具 —— 否则用户看到

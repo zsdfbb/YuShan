@@ -49,6 +49,7 @@ GROUPS = (
     "cross-provider",
     "plan",
     "sandbox",
+    "empty-retry",
 )
 
 # 测试命令模板：`{pkg}` 由 `Mutant.package` 填，其余原样。
@@ -1839,6 +1840,41 @@ SANDBOX_GROUP: list[Mutant] = [
 ]
 
 
+# ─────────────────────── empty-retry：空响应重试判据 ───────────────────────
+EMPTY_RETRY: list[Mutant] = [
+    Mutant(
+        group="empty-retry",
+        package="ys-loop",
+        name="空响应重试的 finish_reason 闸改回 `== Stop`",
+        desc="provider 省略或给了未识别的 finish_reason（归一化为 Other）⇒ 催一次被跳过，回合直接收 NoOutput，TUI 停在那里等用户。",
+        cmd=CMD_PKG,
+        expect_red="empty_response_with_unknown_finish_reason_still_retries",
+        edits=[
+            (
+                LOOP_BASIC,
+                """                && *finish_reason != FinishReason::ContentFilter\n""",
+                """                && *finish_reason == FinishReason::Stop\n""",
+            )
+        ],
+    ),
+    Mutant(
+        group="empty-retry",
+        package="ys-loop",
+        name="把 `ContentFilter` 也当成该催的空回复",
+        desc="内容策略过滤了回复，重发仍会被过滤 ⇒ 白烧一次模型调用。",
+        cmd=CMD_PKG,
+        expect_red="content_filtered_empty_response_does_not_retry",
+        edits=[
+            (
+                LOOP_BASIC,
+                """                && *finish_reason != FinishReason::ContentFilter\n""",
+                """                && true\n""",
+            )
+        ],
+    ),
+]
+
+
 BY_GROUP: dict[str, list[Mutant]] = {
     "cancellation": CANCEL,
     "goal": GOAL_GROUP,
@@ -1850,6 +1886,7 @@ BY_GROUP: dict[str, list[Mutant]] = {
     "cross-provider": CROSS_PROVIDER,
     "plan": PLAN_GROUP,
     "sandbox": SANDBOX_GROUP,
+    "empty-retry": EMPTY_RETRY,
 }
 
 MUTANTS: list[Mutant] = [m for g in GROUPS for m in BY_GROUP[g]]

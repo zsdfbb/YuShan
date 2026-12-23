@@ -22,7 +22,7 @@ const MAX_CONSECUTIVE_ERRORS: u32 = 3;
 const TRUNCATED_TOOL_NOTICE: &str = "工具调用未被执行：模型响应被输出 token 限制截断。\
      减小负载重新发出这个调用，或把它拆成多次调用。";
 
-/// 空响应的一次性催促话术；只在「无正文、无工具调用、且 `finish_reason == Stop`」时发一次，仍空才收 NoOutput。
+/// 空响应的一次性催促话术；只在「无正文、无工具调用、未被内容过滤」时发一次，仍空才收 NoOutput。
 const EMPTY_RETRY_PROMPT: &str = "你没有产出任何可见内容（既无正文也无工具调用）。\
      现在请回复：要么给出答案，要么发起一次工具调用 —— 不要只输出推理。";
 
@@ -900,11 +900,11 @@ mod steps {
         ) -> Result<RoundFlow, LoopError> {
             let empty_output = text_content.trim().is_empty();
 
-            // 空产出先催一次：仅当未重试过、`retry_empty_response` 开启、且 `finish_reason == Stop`（截断/filter 不误催）；仍空则收 `NoOutput`。
+            // 空产出先催一次：截断已在 8b 分流，只剩 `ContentFilter` 不该催（重发同样会被过滤）；仍空才收 `NoOutput`。
             if empty_output
                 && !gates.empty_retried
                 && ctx.limits.retry_empty_response
-                && *finish_reason == FinishReason::Stop
+                && *finish_reason != FinishReason::ContentFilter
             {
                 gates.empty_retried = true;
                 ctx.session
@@ -4307,6 +4307,128 @@ mod tests {
 
         assert_eq!(result.stop_reason, StopReason::NoOutput);
         assert_eq!(result.rounds, 1, "关闭重试 ⇒ 一轮即收场");
+    }
+
+    /// 未识别的 `finish_reason` 仍是合法空回复 ⇒ 同样催一次；变异点：换回 `== Stop` ⇒ `rounds == 1` 而红。
+    #[tokio::test]
+    async fn empty_response_with_unknown_finish_reason_still_retries() {
+        struct UnknownFinishModel {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl Model for UnknownFinishModel {
+            fn model_id(&self) -> &str {
+                "unknown-finish"
+            }
+
+            async fn complete(
+                &self,
+                _request: ModelRequest,
+                _sink: &mut dyn ModelEventSink,
+            ) -> Result<ModelResponse, ModelError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let finish_reason = if n == 0 {
+                    FinishReason::Other(String::new())
+                } else {
+                    FinishReason::Stop
+                };
+                Ok(ModelResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: if n == 0 {
+                            vec![]
+                        } else {
+                            vec![ContentBlock::Text {
+                                text: "done".into(),
+                            }]
+                        },
+                    },
+                    usage: Usage::default(),
+                    finish_reason,
+                })
+            }
+        }
+
+        let registry = ToolRegistry::build(vec![]).unwrap();
+        let model = UnknownFinishModel {
+            calls: AtomicUsize::new(0),
+        };
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+        let result = {
+            let mut ctx = make_ctx(
+                &model,
+                &registry,
+                &mut session,
+                &mut events,
+                RunLimits::new(5),
+            );
+            BasicLoop
+                .run_turn(AgentInput::text("go"), &mut ctx)
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(
+            result.rounds, 2,
+            "未识别的 finish_reason 不是「不该催」的理由（provider 省略时它是 Other(\"\")）"
+        );
+        assert_eq!(result.stop_reason, StopReason::Completed);
+    }
+
+    /// 被内容策略过滤的空回复不催（重发同样会被过滤）⇒ 一轮即收 `NoOutput`；变异点：移出名单 ⇒ `rounds == 2` 而红。
+    #[tokio::test]
+    async fn content_filtered_empty_response_does_not_retry() {
+        struct FilteredModel {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl Model for FilteredModel {
+            fn model_id(&self) -> &str {
+                "filtered"
+            }
+
+            async fn complete(
+                &self,
+                _request: ModelRequest,
+                _sink: &mut dyn ModelEventSink,
+            ) -> Result<ModelResponse, ModelError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ModelResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![],
+                    },
+                    usage: Usage::default(),
+                    finish_reason: FinishReason::ContentFilter,
+                })
+            }
+        }
+
+        let registry = ToolRegistry::build(vec![]).unwrap();
+        let model = FilteredModel {
+            calls: AtomicUsize::new(0),
+        };
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+        let result = {
+            let mut ctx = make_ctx(
+                &model,
+                &registry,
+                &mut session,
+                &mut events,
+                RunLimits::new(5),
+            );
+            BasicLoop
+                .run_turn(AgentInput::text("go"), &mut ctx)
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(result.rounds, 1, "内容策略过滤 ⇒ 不白花一次催促");
+        assert_eq!(result.stop_reason, StopReason::NoOutput);
     }
 
     /// 流中断重试：`StreamInterrupted` + `stream_interrupt_retries > 0` ⇒ 丢增量重发，`ModelStreamDiscarded` 恰好一条并带原始错误文本。

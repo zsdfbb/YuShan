@@ -61,13 +61,13 @@ pub enum FetchError {
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Request(why) => write!(f, "bad request: {why}"),
-            Self::Transport(why) => write!(f, "network error: {why}"),
-            Self::TimedOut => write!(f, "timed out"),
-            Self::Aborted => write!(f, "aborted by user"),
-            Self::Redirect(why) => write!(f, "redirect refused: {why}"),
+            Self::Request(why) => write!(f, "请求非法：{why}"),
+            Self::Transport(why) => write!(f, "网络错误：{why}"),
+            Self::TimedOut => write!(f, "超时"),
+            Self::Aborted => write!(f, "被用户中止"),
+            Self::Redirect(why) => write!(f, "重定向被拒：{why}"),
             Self::Status { status, url, .. } => {
-                write!(f, "HTTP {status} from {url}")
+                write!(f, "HTTP {status}（来自 {url}）")
             }
         }
     }
@@ -93,11 +93,11 @@ pub fn build_client_with(allow_loopback: bool) -> Result<Client, reqwest::Error>
 pub fn redirect_policy(allow_loopback: bool) -> Policy {
     Policy::custom(move |attempt| {
         if attempt.previous().len() > MAX_REDIRECTS {
-            return attempt.error(format!("too many redirects (max {MAX_REDIRECTS})"));
+            return attempt.error(format!("重定向次数过多（最多 {MAX_REDIRECTS} 次）"));
         }
         match guard::vet_url_with(attempt.url(), allow_loopback) {
             Ok(()) => attempt.follow(),
-            Err(why) => attempt.error(format!("redirect target refused by SSRF guard: {why}")),
+            Err(why) => attempt.error(format!("重定向目标被 SSRF 守卫拒绝：{why}")),
         }
     })
 }

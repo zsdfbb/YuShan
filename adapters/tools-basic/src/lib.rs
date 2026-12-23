@@ -77,7 +77,7 @@ pub(crate) mod workspace_path {
         };
 
         Some(format!(
-            "{tool}: this path is inside the workspace root; `{relative}` resolves to the same location"
+            "{tool}：这个路径就在 workspace 根内；`{relative}` 解析到同一个位置"
         ))
     }
 
@@ -110,7 +110,7 @@ pub(crate) mod workspace_path {
             std::fs::write(&file, "x").unwrap();
 
             let notice = absolute_notice("read", &file.to_string_lossy(), &dir).unwrap();
-            assert!(notice.contains("read: this path is inside the workspace root"));
+            assert!(notice.contains("read：这个路径就在 workspace 根内"));
             assert!(notice.contains("`docs/TODO.md`"));
 
             let _ = std::fs::remove_dir_all(&dir);
@@ -127,7 +127,7 @@ pub(crate) mod workspace_path {
         fn workspace_root_is_reported_as_dot() {
             let dir = test_dir("workspace_path_root");
             let notice = absolute_notice("ls", &dir.to_string_lossy(), &dir).unwrap();
-            assert!(notice.contains("`.` resolves to the same location"));
+            assert!(notice.contains("`.` 解析到同一个位置"));
         }
 
         #[test]

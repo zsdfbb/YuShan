@@ -32,8 +32,8 @@ struct Args {
 }
 
 /// 落盘路径的临时性自述：不说这句，`--resume` 后 `read` 得 `not found` 时模型分不清「被清理」与「OCR 失败」。
-const TEMP_FILE_WARNING: &str = "that path is a temp file — the system may clean it up at any \
-     time; `read` or `cp` it now if you need it later";
+const TEMP_FILE_WARNING: &str = "那个路径是临时文件 —— 系统随时可能清理它；\
+     之后要用就现在 `read` 或 `cp` 走";
 
 /// 失败原因摘要的字符上限（stderr 可能是一整页栈）。
 const FAILURE_DETAIL_CHARS: usize = 240;
@@ -96,27 +96,24 @@ impl Tool for OcrTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "ocr",
-            "Extract the text in an image together with its pixel positions; set word_boxes for \
-             per-word coordinates",
+            "提取图片里的文字及其像素位置；设 word_boxes 可拿到逐词坐标",
             json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Path to the image (png/jpg/jpeg/webp/gif/bmp/tiff). \
-                                        Relative paths resolve against the workspace root."
+                        "description": "图片路径（png/jpg/jpeg/webp/gif/bmp/tiff）。\
+                                        相对路径相对 workspace 根解析。"
                     },
                     "lang": {
                         "type": "string",
-                        "description": "Tesseract language pack, e.g. `eng` or `chi_sim+eng` \
-                                        (default). Ignored by the macOS Vision backend, which \
-                                        detects the language itself."
+                        "description": "Tesseract 语言包，如 `eng` 或 `chi_sim+eng`（默认）。\
+                                        macOS Vision 后端会忽略它，由后端自行探测语种。"
                     },
                     "word_boxes": {
                         "type": "boolean",
-                        "description": "Return per-word coordinates instead of per-line ones \
-                                        (default false). The result is then always written to a \
-                                        temp file; Vision degrades to line boxes split on spaces."
+                        "description": "返回逐词坐标而不是逐行坐标（默认 false）。\
+                                        此时结果一定写到临时文件；Vision 会退化成分词的行级坐标。"
                     }
                 },
                 // 只有 `path` 必填：另外两个有缺省值，列进 `required` 会逼模型每次重复默认值。
@@ -134,7 +131,7 @@ impl Tool for OcrTool {
 
     async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let args: Args = serde_json::from_value(input)
-            .map_err(|e| ToolError::InvalidInput(format!("invalid arguments: {e}")))?;
+            .map_err(|e| ToolError::InvalidInput(format!("参数不合法：{e}")))?;
 
         let image = match validate(&self.workspace, &args.path) {
             Ok(image) => image,
@@ -148,7 +145,7 @@ impl Tool for OcrTool {
         if candidates.is_empty() {
             return Ok(ToolResult::text(
                 format!(
-                    "ocr: no OCR backend found on PATH — cannot read {}. {}",
+                    "ocr: PATH 上没找到任何 OCR 后端 —— 无法读取 {}。{}",
                     image.display(),
                     OcrEngine::install_hint()
                 ),
@@ -165,7 +162,7 @@ impl Tool for OcrTool {
             CandidateRun::AllFailed(failures) => {
                 return Ok(ToolResult::text(
                     format!(
-                        "ocr: every OCR backend failed on {}. {}",
+                        "ocr: 所有 OCR 后端在 {} 上都失败了。{}",
                         image.display(),
                         failures.join(" | ")
                     ),
@@ -293,13 +290,13 @@ fn finalize(
             let shown = head(rendered, MAX_LINES, MAX_BYTES);
             let mut content = if word_boxes {
                 format!(
-                    "{} word boxes written to {}\n\n{}",
+                    "{} 个词的词级坐标已写入 {}\n\n{}",
                     rendered_rows,
                     path.display(),
                     shown.content
                 )
             } else {
-                format!("written to {}\n\n{}", path.display(), shown.content)
+                format!("已写入 {}\n\n{}", path.display(), shown.content)
             };
             record_truncation(&mut content, &shown, &mut notices, rendered.len());
             content
@@ -318,25 +315,25 @@ fn attempt_error(bounded: &Bounded, kind: Kind, prog: &Path) -> Option<String> {
     let label = kind.as_str();
     match bounded.stop {
         Stop::TimedOut => Some(format!(
-            "{label} timed out after {}s",
+            "{label} 在 {}s 后超时",
             crate::search::DEADLINE.as_secs()
         )),
-        Stop::Aborted => Some(format!("{label} was aborted")),
+        Stop::Aborted => Some(format!("{label} 被中止")),
         Stop::Cap => Some(format!(
-            "{label} produced more than {} KiB of TSV",
+            "{label} 产出的 TSV 超过 {} KiB",
             crate::search::BYTE_CAP.div_ceil(1024)
         )),
         Stop::Eof if bounded.code == Some(0) => None,
         Stop::Eof => {
             let code = match bounded.code {
-                Some(code) => format!("exit {code}"),
-                None => "killed by a signal".to_owned(),
+                Some(code) => format!("退出码 {code}"),
+                None => "被信号杀死".to_owned(),
             };
             let detail = summarize_stderr(&bounded.stderr);
             Some(if detail.is_empty() {
-                format!("{label} ({}) failed: {code}", prog.display())
+                format!("{label} ({}) 失败：{code}", prog.display())
             } else {
-                format!("{label} ({}) failed: {code}: {detail}", prog.display())
+                format!("{label} ({}) 失败：{code}：{detail}", prog.display())
             })
         }
     }
@@ -375,9 +372,8 @@ fn is_silent_failure(kind: Kind, stdout: &[u8]) -> bool {
 fn silent_failure_message(name: &str, stderr: &[u8], lang_missing: bool) -> String {
     let detail = summarize_stderr(stderr);
     let mut message = format!(
-        "ocr: the OCR engine produced no output at all for {name} — it exited successfully but \
-         wrote nothing to stdout, so the text was not read (this is an engine failure, not an \
-         image without text)"
+        "ocr: OCR 引擎对 {name} 没有任何输出 —— 它成功退出了但 stdout 一个字节都没写，\
+         所以文字没读出来（这是引擎故障，不是图片里没有文字）"
     );
     if !detail.is_empty() {
         message.push_str(&format!(": {detail}"));
@@ -398,22 +394,20 @@ fn empty_result_notices(
     if rendered_rows == 0 {
         if stats.filtered == 0 {
             notices.push(
-                "no text detected in the image (nothing was filtered out either — the image \
-                 really has no readable text)"
-                    .to_owned(),
+                "图中未检出文字（也没有任何行被过滤 —— 图片里确实没有可读的文字）".to_owned(),
             );
         } else {
             notices.push(format!(
-                "no text detected: all {} candidate rows were dropped as too narrow (width < 6 \
-                 px, i.e. strokes and quotes) — retry with word_boxes=true to see them",
+                "未检出文字：{} 条候选行都因太窄（宽 < 6 px，即笔画与引号）被丢弃 —— \
+                 用 word_boxes=true 重试可以看到它们",
                 stats.filtered
             ));
         }
     }
     if lang_missing {
         notices.push(format!(
-            "the engine reported 'Failed loading language' — the language pack is probably \
-             missing, so text was recognised with whatever packs are installed. {}",
+            "引擎报了 'Failed loading language' —— 语言包大概没装，所以文字是用已装的语言包 \
+             识别的。{}",
             OcrEngine::install_hint()
         ));
     }
@@ -446,7 +440,7 @@ fn spill_if_needed(
         Err(e) => {
             // 落盘失败不能吞成成功：此时回显就是**唯一**的一份产物，必须让截断可见。
             notices.push(format!(
-                "could not write the full result to {}: {e}",
+                "无法把完整结果写入 {}：{e}",
                 ocr_dir.display()
             ));
             None
@@ -465,7 +459,7 @@ fn record_truncation(
         return;
     }
     content.push_str(&format!(
-        "\n[truncated: showing lines 1-{} of {}. The file above is complete.]",
+        "\n[已截断：只显示第 1-{} 行，共 {} 行。上面的文件是完整内容。]",
         shown.shown_lines, shown.total_lines
     ));
     notices.push(ys_tool::size_notice(total_bytes, None));
@@ -639,7 +633,7 @@ fn jpeg_dims(head: &[u8]) -> Option<(u32, u32)> {
 fn validate(workspace: &Path, raw: &Path) -> Result<PathBuf, String> {
     if raw.as_os_str().is_empty() {
         return Err(
-            "ocr: 'path' is empty — pass the path of an image file, e.g. ocr(path=\"shot.png\")"
+            "ocr: 'path' 是空的 —— 请传入图片文件的路径，例如 ocr(path=\"shot.png\")"
                 .to_owned(),
         );
     }
@@ -649,16 +643,16 @@ fn validate(workspace: &Path, raw: &Path) -> Result<PathBuf, String> {
     let meta = match std::fs::metadata(&image) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("ocr: image not found: {}", image.display()));
+            return Err(format!("ocr: 找不到图片：{}", image.display()));
         }
         Err(e) => {
-            return Err(format!("ocr: cannot stat {}: {e}", image.display()));
+            return Err(format!("ocr: 无法访问 {}：{e}", image.display()));
         }
     };
     if !meta.is_file() {
         return Err(format!(
-            "ocr: not a regular file: {} (directories, FIFOs and devices cannot be read as \
-             images — pass the image file inside it)",
+            "ocr: 不是常规文件：{}（目录、FIFO 和设备都不能当图片读 —— \
+             请传入目录里的图片文件）",
             image.display()
         ));
     }
@@ -739,7 +733,7 @@ mod tests {
         let result = run(&tool(&dir), json!({ "path": "" })).await;
         assert!(result.is_error, "空 path 应是 error 结果：{result:?}");
         assert!(
-            result.content.contains("'path' is empty"),
+            result.content.contains("'path' 是空的"),
             "文案要说出「为空」：{}",
             result.content
         );
@@ -762,7 +756,7 @@ mod tests {
             result.content
         );
         assert!(
-            result.content.contains("not found"),
+            result.content.contains("找不到图片"),
             "文案要说出「不存在」：{}",
             result.content
         );
@@ -778,7 +772,7 @@ mod tests {
 
         assert!(result.is_error, "目录应是 error 结果");
         assert!(
-            result.content.contains("not a regular file"),
+            result.content.contains("不是常规文件"),
             "文案要说出「不是常规文件」：{}",
             result.content
         );
@@ -878,7 +872,7 @@ mod tests {
             "第二行记录不对：{content}"
         );
         // 内联分支：8 KiB 内不落盘，结果里不该出现临时路径。
-        assert!(!content.contains("written to"), "小结果应内联：{content}");
+        assert!(!content.contains("已写入"), "小结果应内联：{content}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -893,7 +887,7 @@ mod tests {
         let result = run(&tool, json!({ "path": "shot.png", "word_boxes": true })).await;
         assert!(!result.is_error, "word_boxes 的成功路径：{result:?}");
         assert!(
-            result.content.contains("word boxes written to"),
+            result.content.contains("词级坐标已写入"),
             "word_boxes 必须落盘并说明：{}",
             result.content
         );
@@ -929,7 +923,7 @@ mod tests {
             result.content
         );
         assert!(
-            result.content.contains("temp file"),
+            result.content.contains("临时文件"),
             "落盘路径必须自述临时性（design §3.4）：{}",
             result.content
         );
@@ -954,7 +948,7 @@ mod tests {
         let result = run(&tool, json!({ "path": "shot.png" })).await;
         assert!(result.is_error, "无可用后端应是 error 结果：{result:?}");
         for needle in [
-            "no OCR backend",
+            "没找到任何 OCR 后端",
             "xcode-select --install",
             "apt install tesseract-ocr",
             "brew install tesseract",
@@ -982,7 +976,7 @@ mod tests {
         let result = run(&tool, json!({ "path": "shot.png" })).await;
         assert!(result.is_error, "全失败应是 error 结果：{result:?}");
         assert!(
-            result.content.contains("tesseract") && result.content.contains("exit 3"),
+            result.content.contains("tesseract") && result.content.contains("退出码 3"),
             "要带后端名与退出码：{}",
             result.content
         );
@@ -1019,7 +1013,7 @@ mod tests {
             result.content
         );
         assert!(
-            result.content.contains("no text detected in the image"),
+            result.content.contains("图中未检出文字"),
             "要明说图中未检出文字：{}",
             result.content
         );
@@ -1043,19 +1037,19 @@ mod tests {
             "引擎一字节不吐是失败，不是空结果：{result:?}"
         );
         assert!(
-            result.content.contains("produced no output at all"),
+            result.content.contains("没有任何输出"),
             "要说出「引擎没有任何输出」：{}",
             result.content
         );
         assert!(
             result
                 .content
-                .contains("engine failure, not an image without text"),
+                .contains("这是引擎故障，不是图片里没有文字"),
             "要把成因钉在引擎上：{}",
             result.content
         );
         assert!(
-            !result.content.contains("no text detected"),
+            !result.content.contains("图中未检出文字"),
             "不得把它说成「图中没字」：{}",
             result.content
         );
@@ -1078,8 +1072,8 @@ mod tests {
         let result = run(&tool, json!({ "path": "shot.png" })).await;
         assert!(result.is_error, "只剩空行也是引擎失败：{result:?}");
         assert!(
-            result.content.contains("produced no output at all")
-                && !result.content.contains("no text detected"),
+            result.content.contains("没有任何输出")
+                && !result.content.contains("图中未检出文字"),
             "措辞必须把成因钉在引擎上：{}",
             result.content
         );
@@ -1136,7 +1130,7 @@ mod tests {
             result.content
         );
         assert!(
-            result.content.contains("no text detected in the image"),
+            result.content.contains("图中未检出文字"),
             "要明说图中未检出文字：{}",
             result.content
         );
@@ -1244,7 +1238,7 @@ mod tests {
             "内联行数不得超硬闸门 {MAX_LINES}"
         );
         assert!(
-            result.content.contains("The file above is complete"),
+            result.content.contains("上面的文件是完整内容"),
             "要说明落盘文件是全量：{}",
             result.content
         );
@@ -1295,23 +1289,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 从结果正文里取出落盘路径（`written to <path>` 那一行的行尾）。
+    /// 从结果正文里取出落盘路径（`已写入 <path>` 那一行的行尾）。
     fn spill_path_from(content: &str) -> PathBuf {
         let line = content
             .lines()
-            .find(|line| line.contains("written to "))
+            .find(|line| line.contains("已写入 "))
             .unwrap_or_else(|| panic!("结果里应有落盘路径：{content}"));
-        let start = line.find("written to ").expect("已确认含该子串") + "written to ".len();
+        let start = line.find("已写入 ").expect("已确认含该子串") + "已写入 ".len();
         PathBuf::from(line[start..].trim())
     }
 
-    /// 内联正文 = 落盘路径行之后的全部内容（截止 notice 段）：行尾 `[truncated: …]` 与 `[notice. …]` 属元信息，不算正文。
+    /// 内联正文 = 落盘路径行之后的全部内容（截止 notice 段）：行尾 `[已截断：...]` 与 `[...]` 属元信息，不算正文。
     fn inline_body(content: &str) -> String {
         let mut seen_path = false;
         let mut body: Vec<&str> = Vec::new();
         for line in content.lines() {
             if !seen_path {
-                seen_path = line.contains("written to ");
+                seen_path = line.contains("已写入 ");
                 continue;
             }
             let meta = (line.starts_with('[') && line.ends_with(']'))

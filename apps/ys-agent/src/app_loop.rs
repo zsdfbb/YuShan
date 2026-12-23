@@ -1539,7 +1539,7 @@ async fn cancel_on_abort<F: std::future::Future>(
 const RUN_SHELL_TOOL_BUDGET: Duration = Duration::from_secs(300);
 
 /// 工具因**用户中止**收场时返回的消息（措辞由 `BashTool` 给出）。
-const ABORTED_BY_USER: &str = "aborted by user";
+const ABORTED_BY_USER: &str = "被用户中止";
 
 /// `! command` 的执行器：复用装配期那份 `Exec`（每工作区只构造一次沙箱，M8）；提示已在启动期报过，这里不再重复。
 fn run_shell_tool(cwd: &Path, exec: &ys_tools_basic::Exec) -> ys_tools_basic::BashTool {
@@ -8743,7 +8743,7 @@ mod tests {
         .expect("沙箱内命令不得挂起")
         .expect("沙箱拒绝走结果，不是 ToolError");
         assert!(
-            result.content.contains("sandbox denied:"),
+            result.content.contains("沙箱拒绝："),
             "`! command` 的执行器必须挂上沙箱（否则直通、静默写出 workspace）；实际：{}",
             result.content
         );
@@ -8827,12 +8827,12 @@ mod tests {
 
         let out = output_text(&msgs);
         assert!(
-            out.contains("Command exited with code 3"),
+            out.contains("命令以退出码 3 结束"),
             "非零退出应给出退码行：{out:?}"
         );
         let text = last_session_text(&h);
         assert!(
-            text.contains("Command exited with code 3"),
+            text.contains("命令以退出码 3 结束"),
             "会话消息也应含退码行（模型才能知道命令失败）：{text:?}"
         );
     }

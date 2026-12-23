@@ -32,7 +32,7 @@ pub fn resolve_policy(
         "ro" => Ok(Some(SandboxPolicy::WorkspaceRo)),
         "off" => Ok(None),
         other => Err(format!(
-            "invalid sandbox policy '{other}' in {source} (expected rw|ro|off) — using rw"
+            "沙箱策略不合法 '{other}'（来自 {source}，应为 rw|ro|off）—— 按 rw 处理"
         )),
     }
 }
@@ -402,7 +402,7 @@ fn spawn_plain_sync(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
     detach_from_terminal(&mut cmd);
     let child = cmd
         .spawn()
-        .map_err(|e| ToolError::Execution(format!("Failed to spawn {}: {e}", spec.program)))?;
+        .map_err(|e| ToolError::Execution(format!("启动 {} 失败：{e}", spec.program)))?;
     Ok(Child::PlainSync(child))
 }
 
@@ -417,10 +417,10 @@ fn spawn_sandbox_sync(
     let program = spec.program.to_string();
     // `_devnull` 必须活到 spawn 返回：seabox 自己 dup 这三个 fd。
     let (stdio, _devnull) = sandbox_stdio(spec.stdio)
-        .map_err(|e| ToolError::Execution(format!("Failed to spawn {program}: {e}")))?;
+        .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?;
     let mut child = sandbox
         .spawn(&command, stdio)
-        .map_err(|e| ToolError::Execution(format!("Failed to spawn {program}: {e}")))?;
+        .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?;
     drop(child.take_stdin());
     Ok(Child::Sandbox(child))
 }
@@ -482,7 +482,7 @@ fn spawn_plain(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
     detach_from_terminal(cmd.as_std_mut());
     let child = cmd
         .spawn()
-        .map_err(|e| ToolError::Execution(format!("Failed to spawn {}: {e}", spec.program)))?;
+        .map_err(|e| ToolError::Execution(format!("启动 {} 失败：{e}", spec.program)))?;
     Ok(Child::Plain(child))
 }
 
@@ -512,7 +512,7 @@ fn dup_to_stdio(fd: i32, what: &str) -> Result<std::process::Stdio, ToolError> {
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
     let owned = borrowed
         .try_clone_to_owned()
-        .map_err(|e| ToolError::Execution(format!("Failed to dup {what} fd {fd}: {e}")))?;
+        .map_err(|e| ToolError::Execution(format!("复制 fd {fd}（{what}）失败：{e}")))?;
     Ok(std::process::Stdio::from(std::fs::File::from(owned)))
 }
 
@@ -532,8 +532,8 @@ async fn spawn_sandbox(
         sandbox.spawn(&command, stdio).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| ToolError::Execution(format!("Failed to spawn {program}: {e}")))?
-    .map_err(|e| ToolError::Execution(format!("Failed to spawn {program}: {e}")))?;
+    .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?
+    .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?;
     let mut child = child;
     // 必须先 drop 关闭 stdin 写端：`Piped` 恒建三条管道，不关写端子进程读 stdin 就挂起（等价 /dev/null）。
     drop(child.take_stdin());
@@ -569,7 +569,7 @@ fn build_sandbox(
 #[cfg(feature = "sandbox")]
 fn unavailable_hint(reason: &str) -> String {
     format!(
-        "[yushan] sandbox unavailable ({reason}) — bash and bash_bg run unrestricted; `cargo test` etc. can write anywhere the user can."
+        "[yushan] 沙箱不可用（{reason}）—— bash 和 bash_bg 不受限运行；`cargo test` 之类可以写到用户能写的任何地方。"
     )
 }
 

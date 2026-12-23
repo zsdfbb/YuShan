@@ -31,29 +31,26 @@ impl Tool for RememberTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "remember",
-            "Write one fact to cross-session memory (stored in MEMORY.md and added to the index \
-             from the next session on). Three actions: add a new entry (an existing id is \
-             rejected — use revise), revise the one matching entry, or retire an entry (removed \
-             from the index, archived and restorable).\n\nRecord only stable facts that still hold \
-             in later sessions and that reading the code would not tell you (build commands, \
-             environment constraints, traps you already hit, user preferences); do not record \
-             one-off process details or what the code already says. One sentence per entry, \
-             at most 160 bytes.",
+            "往跟会话长期记忆写一条事实（存进 MEMORY.md，从下个会话起进入索引）。三个动作：\
+             add 新增一条（id 已存在会被拒 —— 改用 revise）、revise 改写命中的那条、\
+             retire 移除一条（从索引里拿掉，归档且可恢复）。\n\n只记那些以后的会话仍然成立、\
+             而且读代码看不出来的稳定事实（构建命令、环境约束、已经踩过的坑、用户偏好）；\
+             不要记一次性的过程细节，也不要记代码里已经写明的。每项一句话，最多 160 字节。",
             json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["add", "revise", "retire"],
-                        "description": "add=a new entry; revise=rewrite the existing entry; retire=remove from the index (archived, restorable)"
+                        "description": "add=新增一条；revise=改写已有那条；retire=从索引里拿掉（归档，可恢复）"
                     },
                     "id": {
                         "type": "string",
-                        "description": "Stable short id: letters, digits and `.` `_` `-` only (e.g. bg-dir); unique across the table"
+                        "description": "稳定的短 id：只能是字母、数字与 `.` `_` `-`（如 bg-dir）；全表唯一"
                     },
                     "text": {
                         "type": "string",
-                        "description": "One-sentence fact, at most 160 bytes, single line (newlines become spaces). Not needed for retire"
+                        "description": "一句话事实，最多 160 字节，单行（换行会变空格）。retire 不需要"
                     }
                 },
                 "required": ["action", "id"]

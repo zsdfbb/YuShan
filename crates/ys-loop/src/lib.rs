@@ -639,14 +639,14 @@ mod tests {
             .any(|b| matches!(b, ContentBlock::Text { text: t } if t == text))
     }
 
-    /// 含压缩摘要标记（`[Context Summary]`）的消息（子串匹配 —— 摘要是拼接出来的长文本）。
+    /// 含压缩摘要标记（`[上下文摘要]`）的消息（子串匹配 —— 摘要是拼接出来的长文本）。
     fn summary_messages(session: &MemorySession) -> Vec<&Message> {
         session
             .messages()
             .iter()
             .filter(|m| {
                 m.content.iter().any(|b| {
-                    matches!(b, ContentBlock::Text { text } if text.contains("[Context Summary]"))
+                    matches!(b, ContentBlock::Text { text } if text.contains("[上下文摘要]"))
                 })
             })
             .collect()

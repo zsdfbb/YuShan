@@ -260,7 +260,7 @@ pub fn catalogue(raw: Vec<SkillEntry>, budget: Budget) -> Catalogue {
         rendered.push(line);
     }
     if omitted > 0 {
-        rendered.push(format!("- ({omitted} more skills omitted)"));
+        rendered.push(format!("- （另有 {omitted} 个 skill 未列出）"));
     }
     let lines = rendered.join("\n");
     Catalogue {
@@ -341,7 +341,7 @@ fn truncate_body(body: &str, cap_bytes: usize) -> String {
     }
     let cut = floor_char_boundary(body, cap_bytes);
     format!(
-        "{}\n\n[Truncated: SKILL.md body exceeds {cap_bytes} bytes.]",
+        "{}\n\n[已截断：SKILL.md 正文超过 {cap_bytes} 字节。]",
         &body[..cut]
     )
 }
@@ -1035,7 +1035,7 @@ mod tests {
         );
         // 上限内的内容照常返回（且有截断提示），说明「有界」不是「读不到东西」
         assert!(
-            body.contains("[Truncated: SKILL.md body exceeds"),
+            body.contains("[已截断：SKILL.md 正文超过"),
             "{body:?}"
         );
 
@@ -1168,7 +1168,7 @@ mod tests {
         // 全收起：1 字节装不下任何一行（连第一行都不给 —— 安全阀就是「宁缺勿爆」）
         let all = catalogue(raw.clone(), Budget { total_bytes: 1 });
         assert_eq!(all.omitted, 5);
-        assert_eq!(all.lines, "- (5 more skills omitted)");
+        assert_eq!(all.lines, "- （另有 5 个 skill 未列出）");
         assert_eq!(all.bytes, all.lines.len());
         assert_eq!(all.entries.len(), 5, "entries 不受预算影响");
 
@@ -1182,7 +1182,7 @@ mod tests {
         );
         assert_eq!(partial.omitted, 3, "{}", partial.lines);
         assert!(
-            partial.lines.ends_with("- (3 more skills omitted)"),
+            partial.lines.ends_with("- （另有 3 个 skill 未列出）"),
             "{}",
             partial.lines
         );
@@ -1542,10 +1542,7 @@ mod tests {
 
         // 超限：截断落在 char 边界上 + 附提示行（'改'(0..3) '过'(3..6) '了'(6..9) '\n'(9)）。
         let capped = load_body(&md, 6).unwrap();
-        assert_eq!(
-            capped,
-            "改过\n\n[Truncated: SKILL.md body exceeds 6 bytes.]"
-        );
+        assert_eq!(capped, "改过\n\n[已截断：SKILL.md 正文超过 6 字节。]");
         assert!(
             !capped.contains('\u{fffd}'),
             "不得切坏多字节字符：{capped:?}"
@@ -1553,7 +1550,7 @@ mod tests {
         // 上限切在字符**中间**（7 ∈ '了' 的 6..9）⇒ 退到前一个边界，不切坏字符
         assert_eq!(
             load_body(&md, 7).unwrap(),
-            "改过\n\n[Truncated: SKILL.md body exceeds 7 bytes.]"
+            "改过\n\n[已截断：SKILL.md 正文超过 7 字节。]"
         );
 
         // 读失败 ⇒ Err（不 panic）

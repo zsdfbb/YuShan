@@ -43,16 +43,16 @@ impl Tool for FindTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "find",
-            "Search for files by glob pattern. Returns matching paths relative to the search \
-             directory. Respects .gitignore when fd is available; the POSIX fallback (find) does \
-             NOT and instead skips .git/target/node_modules/dist/build/.venv. Returns at most \
-             `limit` results (default 1000), capped at 2000 lines / 50KB.",
+            "按 glob 模式搜文件。返回相对搜索目录的匹配路径。\
+             有 fd 时遵从 .gitignore；POSIX 回退（find）不遵从，而是跳过 \
+             .git/target/node_modules/dist/build/.venv。最多返回 `limit` 条（默认 1000），\
+             上限 2000 行 / 50KB。",
             json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "Glob pattern to match files, e.g. '*.ts', '**/*.json', or 'src/**/*.spec.ts'" },
-                    "path": { "type": "string", "description": "Directory to search in (default: the workspace root). Relative paths resolve against the workspace root." },
-                    "limit": { "type": "number", "description": "Maximum number of results (default: 1000)" }
+                    "pattern": { "type": "string", "description": "匹配文件的 glob 模式，如 '*.ts'、'**/*.json' 或 'src/**/*.spec.ts'" },
+                    "path": { "type": "string", "description": "要搜索的目录（默认是 workspace 根）。相对路径相对 workspace 根解析。" },
+                    "limit": { "type": "number", "description": "最多返回多少条（默认 1000）" }
                 },
                 "required": ["pattern"]
             }),
@@ -67,7 +67,7 @@ impl Tool for FindTool {
     async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let pattern = input["pattern"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidInput("missing 'pattern'".into()))?;
+            .ok_or_else(|| ToolError::InvalidInput("缺少 'pattern'".into()))?;
         let path = input["path"].as_str().unwrap_or(".");
         let path_notice = absolute_notice("find", path, &self.workspace);
         // `limit` 至少为 1：0 会让「已截断」判定恒真、并产出 `Use limit=0 for more` 这类废话。
@@ -179,28 +179,28 @@ fn build_result(bounded: &Bounded, search_root: &Path, limit: usize, label: &str
     let mut notices: Vec<String> = Vec::new();
     if limit_reached {
         notices.push(format!(
-            "{limit} results limit reached. Use limit={} for more, or refine pattern",
+            "已达 {limit} 条结果上限。用 limit={} 看更多，或收窄 pattern",
             limit.saturating_mul(2)
         ));
     }
     // ★ F1：用 stdout 长度判定，不看 `stop == Cap`。
     if bounded.stdout.len() >= BYTE_CAP {
         notices.push(format!(
-            "{}MB output limit reached, results may be incomplete",
+            "{}MB 输出上限已达，结果可能不完整",
             BYTE_CAP / (1024 * 1024)
         ));
     }
     if truncated.hit.is_some() {
         notices.push(format!(
-            "Truncated {} lines, showing first {}",
+            "已截断 {} 行，只显示前 {}",
             truncated.total_lines - truncated.shown_lines,
             truncated.shown_lines
         ));
     }
     match bounded.stop {
-        Stop::Aborted => notices.push("Search aborted".into()),
+        Stop::Aborted => notices.push("搜索被中止".into()),
         Stop::TimedOut => notices.push(format!(
-            "Search timed out after {}s, results may be incomplete",
+            "搜索在 {}s 后超时，结果可能不完整",
             DEADLINE.as_secs()
         )),
         Stop::Eof | Stop::Cap => {}
@@ -210,13 +210,13 @@ fn build_result(bounded: &Bounded, search_root: &Path, limit: usize, label: &str
         && code != 0
     {
         notices.push(format!(
-            "{label} exited with code {code}, results may be incomplete"
+            "{label} 以退出码 {code} 结束，结果可能不完整"
         ));
     }
 
     let mut content = truncated.content;
     if content.is_empty() && !killed_by_us {
-        content = "No files found matching pattern".into();
+        content = "没有文件匹配该模式".into();
     }
     append_notices(&mut content, &notices);
 
@@ -229,8 +229,8 @@ fn exit_error(label: &str, bounded: &Bounded) -> ToolResult {
     let stderr = stderr.trim();
     let content = if stderr.is_empty() {
         match bounded.code {
-            Some(code) => format!("{label} exited with code {code}"),
-            None => format!("{label} was terminated by a signal"),
+            Some(code) => format!("{label} 以退出码 {code} 结束"),
+            None => format!("{label} 被信号终止"),
         }
     } else {
         stderr.to_string()
@@ -333,7 +333,7 @@ mod tests {
         assert!(
             absolute
                 .content
-                .contains("find: this path is inside the workspace root"),
+                .contains("find：这个路径就在 workspace 根内"),
             "content = {}",
             brief(&absolute.content)
         );
@@ -341,7 +341,7 @@ mod tests {
 
         let relative = call(&tool, json!({ "pattern": "*.rs", "path": "src" })).await;
         assert!(
-            !relative.content.contains("workspace root"),
+            !relative.content.contains("就在 workspace 根内"),
             "相对路径不应触发注记；content = {}",
             brief(&relative.content)
         );
@@ -363,7 +363,7 @@ mod tests {
             "无命中不是错误；实际：{}",
             brief(&result.content)
         );
-        assert_eq!(result.content.trim(), "No files found matching pattern");
+        assert_eq!(result.content.trim(), "没有文件匹配该模式");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -480,7 +480,7 @@ mod tests {
         assert!(
             result
                 .content
-                .contains("3 results limit reached. Use limit=6 for more"),
+                .contains("已达 3 条结果上限。用 limit=6 看更多"),
             "截断必须显式报出；实际：{}",
             brief(&result.content)
         );
@@ -558,7 +558,7 @@ mod tests {
         assert!(
             result
                 .content
-                .contains("fd exited with code 2, results may be incomplete"),
+                .contains("fd 以退出码 2 结束，结果可能不完整"),
             "退码异常必须显式报出（结果可能不全）；实际：{}",
             brief(&result.content)
         );
@@ -625,7 +625,7 @@ mod tests {
 
         assert!(!result.is_error, "{}", brief(&result.content));
         assert!(
-            result.content.contains("1MB output limit reached"),
+            result.content.contains("1MB 输出上限已达"),
             "上限必须显式报出（判定依据是 stdout.len()）；实际：{}",
             brief(&result.content)
         );
@@ -661,12 +661,12 @@ mod tests {
 
         assert!(!result.is_error, "被我们自己杀掉不是错误");
         assert!(
-            !result.content.contains("No files found"),
+            !result.content.contains("没有文件匹配"),
             "被中止时不得声称「没找到文件」；实际：{}",
             brief(&result.content)
         );
         assert!(
-            result.content.contains("Search aborted"),
+            result.content.contains("搜索被中止"),
             "实际：{}",
             brief(&result.content)
         );

@@ -700,7 +700,7 @@ pub(crate) mod tests {
             wide.content.len()
         );
         assert!(
-            narrow.content.contains("Use offset="),
+            narrow.content.contains("用 offset="),
             "收窄后必须给续读通知：{}",
             narrow.content
         );
@@ -783,7 +783,7 @@ pub(crate) mod tests {
                 continue;
             };
             assert!(
-                path_description.contains("workspace root"),
+                path_description.contains("workspace 根"),
                 "{} 的 path 描述须说明相对 workspace 根解析；description = {path_description}",
                 spec.name
             );
@@ -883,12 +883,12 @@ pub(crate) mod tests {
         assert_ne!(fp_prompt, 0);
         // 工具表指纹锚：任何工具名 / 描述 / schema 改动都会变化（它会平移模型看到的前缀），故须显式更新让 diff 暴露漂移；`fp_prompt` 含临时目录不入锚。
         assert_eq!(
-            fp_tools, 0x6ee2c5c40dd109e3u64,
+            fp_tools, 0x842b10a8818041a3u64,
             "工具表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
         // 父表指纹锚：覆盖基础 11 元 + 追加段，补上 `fp_tools` 对追加段 schema 漂移的静默盲区（新值随 `subagent_async` 的 `agent` 字段契约）。
         assert_eq!(
-            fp_parent, 0xbea5e5fe1f997122_u64,
+            fp_parent, 0xfb2da64b152c6b66_u64,
             "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
 
@@ -1069,7 +1069,7 @@ pub(crate) mod tests {
         );
         let hint = hint.expect("非法沙箱档位必须给提示");
         assert!(
-            hint.contains("invalid sandbox policy"),
+            hint.contains("沙箱策略不合法"),
             "提示须含非法档位文案；hint = {hint}"
         );
         assert!(hint.contains("bogus"), "提示须点名非法值；hint = {hint}");
@@ -1103,12 +1103,12 @@ pub(crate) mod tests {
         );
         let hint = hint.expect("非法 config 值必须给提示");
         assert!(
-            hint.contains("invalid sandbox policy") && hint.contains("config"),
+            hint.contains("沙箱策略不合法") && hint.contains("config"),
             "提示须说明非法值来自 config 源；hint = {hint}"
         );
         // 非法值回落默认 `rw` ⇒ 沙箱仍建起来（不可用平台上此处为降级，仍不应 panic）。
         assert!(
-            exec.sandbox().is_some() || hint.contains("unavailable"),
+            exec.sandbox().is_some() || hint.contains("沙箱不可用"),
             "hint = {hint}"
         );
 
@@ -1172,7 +1172,7 @@ pub(crate) mod tests {
         .expect("沙箱内命令不得挂起")
         .expect("沙箱拒绝走结果，不是 ToolError");
         assert!(
-            result.content.contains("sandbox denied:"),
+            result.content.contains("沙箱拒绝："),
             "ro 档写 workspace 外必须被拒——否则说明表里的 bash 没拿到执行器；实际：{}",
             result.content
         );

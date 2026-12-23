@@ -136,17 +136,17 @@ fn descriptions_pin_chain_and_save_semantics() {
 
     // websearch：链是确定的（固定顺序）—— 模型若读到「随机/竞速」就可能反复重试碰运气。
     assert!(
-        search_desc.contains("fixed order"),
+        search_desc.contains("固定顺序"),
         "websearch 的 description 须说明后端按**固定顺序**尝试（链确定即契约）：{search_desc}"
     );
 
     // webfetch：落盘 + 返回指针 —— 这两条短语是「正文不随响应返回」的唯一线索，缺了模型会漏读被截断部分。
     assert!(
-        fetch_desc.contains("saved"),
+        fetch_desc.contains("保存"),
         "webfetch 的 description 须说明内容被**保存**到文件：{fetch_desc}"
     );
     assert!(
-        fetch_desc.contains("path"),
+        fetch_desc.contains("路径"),
         "webfetch 的 description 须给出**路径**（指针）以便续读：{fetch_desc}"
     );
 
@@ -156,8 +156,8 @@ fn descriptions_pin_chain_and_save_semantics() {
         "webfetch 的 description 须说明**可选 prompt**（否则模型不知道有摘要能力）：{fetch_desc}"
     );
     assert!(
-        fetch_desc.contains("summary"),
-        "webfetch 的 description 须说明 prompt 会给出 **summary**（而不是别的效果）：{fetch_desc}"
+        fetch_desc.contains("摘要"),
+        "webfetch 的 description 须说明 prompt 会给出 **摘要**（而不是别的效果）：{fetch_desc}"
     );
 }
 

@@ -324,7 +324,7 @@ async fn test_redirect_target_is_vetted_every_hop() {
 
     match r {
         Err(FetchError::Redirect(why)) => assert!(
-            why.contains("SSRF guard"),
+            why.contains("SSRF 守卫"),
             "理由须说明是守卫拦的（`Redirect` 的 Display 不印 source，得靠 err_text 拼）：{why}"
         ),
         other => panic!("302 → 回环必须被守卫拒，实得 {other:?}"),
@@ -425,7 +425,7 @@ async fn test_redirect_hops_are_bounded() {
     match r {
         Err(FetchError::Redirect(why)) => {
             assert!(
-                why.contains("too many redirects"),
+                why.contains("重定向次数过多"),
                 "理由须说明是跳数：{why}"
             );
         }

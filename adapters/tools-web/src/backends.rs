@@ -365,7 +365,7 @@ fn deepseek_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
         return Ok(map_hits(items, "title", "url", &["summary", "snippet"]));
     }
     if let Some(error) = v.get("error") {
-        return Err(format!("deepseek error: {}", brief(error)));
+        return Err(format!("deepseek 错误：{}", brief(error)));
     }
     Err("deepseek 响应缺少 results 数组".to_string())
 }
@@ -376,7 +376,7 @@ fn tavily_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
         return Ok(map_hits(items, "title", "url", &["content"]));
     }
     if let Some(detail) = v.get("detail") {
-        return Err(format!("tavily detail: {}", brief(detail)));
+        return Err(format!("tavily 错误：{}", brief(detail)));
     }
     Err("tavily 响应缺少 results 数组".to_string())
 }
@@ -385,7 +385,7 @@ fn tavily_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
 fn yuanbao_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
     let response = v.get("Response").unwrap_or(v);
     if let Some(err) = response.get("Error").or_else(|| v.get("Error")) {
-        return Err(format!("yuanbao error: {}", brief(err)));
+        return Err(format!("yuanbao 错误：{}", brief(err)));
     }
     let Some(raw_pages) = response.get("Pages") else {
         if let Some(msg) = response
@@ -394,7 +394,7 @@ fn yuanbao_hits(v: &Value) -> Result<Vec<SearchHit>, String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return Err(format!("yuanbao msg: {msg}"));
+            return Err(format!("yuanbao 提示：{msg}"));
         }
         return Err("yuanbao 响应缺少 Response.Pages 数组".to_string());
     };

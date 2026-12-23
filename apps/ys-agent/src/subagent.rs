@@ -1153,15 +1153,15 @@ impl Tool for SubagentListTool {
 fn roster_body(runner: &dyn SubagentRunner) -> String {
     let live = runner.live();
     if live.is_empty() {
-        return "No sub-agents are running.".to_string();
+        return "当前没有在跑的子 agent。".to_string();
     }
     let rows: String = live
         .iter()
         .map(|(handle, label)| format!("\n- {handle}: {label}"))
         .collect();
     format!(
-        "{} sub-agent(s) still running. If one of them already covers your task, use \
-         `subagent_send` to steer it instead of dispatching a duplicate:{rows}",
+        "{} 个子 agent 仍在运行。若其中一个已经覆盖了你的任务，用 `subagent_send` \
+         改派它，而不是再派一个重复的：{rows}",
         live.len()
     )
 }
@@ -1197,7 +1197,7 @@ fn render_outcome_text(out: &SubagentOutcome) -> String {
         if !content.is_empty() {
             content.push('\n');
         }
-        content.push_str(&format!("[full transcript: {a}]"));
+        content.push_str(&format!("[完整转录：{a}]"));
     }
     content
 }
@@ -1575,7 +1575,7 @@ impl ChildFinish<'_> {
         let artifact = match self.dir.finish_transcript(&body, self.seq) {
             Ok(path) => Some(path),
             Err(error) => {
-                details.push(format!("transcript write failed: {error}"));
+                details.push(format!("转录写入失败：{error}"));
                 push_journal_location(&mut details, self.journal_path, self.journal_has_bytes);
                 None
             }
@@ -1594,9 +1594,9 @@ impl ChildFinish<'_> {
 /// 转录写失败时的一条诊断细节：journal 真有字节才给路径，否则如实说不可用（否则让人去找不存在的现场）。
 fn push_journal_location(details: &mut Vec<String>, journal_path: &Path, has_bytes: bool) {
     if has_bytes {
-        details.push(format!("journal kept at {}", journal_path.display()));
+        details.push(format!("journal 位于 {}", journal_path.display()));
     } else {
-        details.push("journal unavailable".to_string());
+        details.push("journal 不可用".to_string());
     }
 }
 
@@ -1693,18 +1693,18 @@ fn collect_raw_tool_results(events: &[AgentEvent]) -> HashMap<ToolCallId, String
 }
 
 /// 追加在子 agent 任务正文之后的一行要求：**放 messages 不放 system** —— 放 system 就是每轮前缀变动（破缓存）。
-const CHILD_TASK_SUFFIX: &str = "\n\nWhen you are done, end your reply with a `## Files` section \
-     listing the files you created or changed (write `(none)` if you changed nothing).";
+const CHILD_TASK_SUFFIX: &str = "\n\n完成时请在回复末尾加一节 `## 文件`，\
+     列出你新建或修改的文件（没改任何文件就写 `(none)`）。";
 
 /// `explore` 到点时的收卷提示：**必须自包含**（模型此刻已被探索带偏，不能假设它还记得系统提示的格式），且不要求再做任何检索。
-const EXPLORE_FINAL_REPORT_PROMPT: &str = "The exploration budget is spent.";
+const EXPLORE_FINAL_REPORT_PROMPT: &str = "探索预算已用完。";
 
 /// 保证摘要尾部有一段**固定形状**的产物节（ADR-0022 决策 16）：把「这一段在不在」从子的自觉变成 runner 的保证，只保证格式不保证内容。
 fn ensure_files_section(summary: &str) -> String {
-    if summary.contains("## Files") {
+    if summary.contains("## 文件") {
         return summary.to_string();
     }
-    format!("{summary}\n\n## Files\n(none)")
+    format!("{summary}\n\n## 文件\n(none)")
 }
 
 /// 从子会话取一段给父看的摘要（**硬截断**），回退顺序：`final_message` → 最后一条带正文的 assistant → 工具结果；第 2 条**必须按角色过滤**（工具结果与 `Steer` 都是 `Role::User`）。
@@ -1830,13 +1830,13 @@ fn transcript_body(
                 ContentBlock::Image { path, detail } => {
                     out.push_str(&format!("{}\n", image_ref(path, *detail)));
                 }
-                _ => out.push_str("[unknown content block]\n"),
+                _ => out.push_str("[未知内容块]\n"),
             }
         }
         out.push('\n');
     }
     write_advice_section(&mut out, events);
-    out.push_str("## Run\n");
+    out.push_str("## 运行\n");
     out.push_str(&format!("stop_reason={}\n", stop_reason_label(stop_reason)));
     if let Some(cause) = cause {
         out.push_str(&format!("cause={}\n", cause.as_str()));
@@ -1848,7 +1848,7 @@ fn transcript_body(
     out
 }
 
-/// 在 `## Run` 之前写 harness 提醒节：提醒只进局部 `request_messages`、不落 session，故转录里只能从事件流看到；无提醒时整节不输出。
+/// 在 `## 运行` 之前写 harness 提醒节：提醒只进局部 `request_messages`、不落 session，故转录里只能从事件流看到；无提醒时整节不输出。
 fn write_advice_section(out: &mut String, events: &[AgentEvent]) {
     let mut header_written = false;
     for event in events {
@@ -1861,7 +1861,7 @@ fn write_advice_section(out: &mut String, events: &[AgentEvent]) {
             continue;
         };
         if !header_written {
-            out.push_str("## Advice\n");
+            out.push_str("## 提醒\n");
             header_written = true;
         }
         out.push_str(&format!("round={round} kind={}", advice_kind_label(kind)));
@@ -1967,18 +1967,17 @@ impl Tool for SubagentAsyncTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "subagent_async",
-            "Start a sub-agent in the background and get a handle back immediately; it keeps \
-             working while you do other work, and its result is delivered to you automatically \
-             when it finishes — do NOT poll for it. Use it to run several sub-tasks at once, or \
-             to keep answering the user while the sub-agent works",
+            "在后台启动一个子 agent 并立即拿回 handle；你干其它活时它继续跑，\
+             跑完后结果会自动送达 —— 不要 poll 它。用它同时跑多个子任务，\
+             或在子 agent 干活时继续回复用户",
             serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "description": {"type": "string", "description": "3-5 word label for the user (shown in the tool line)"},
-                    "prompt": {"type": "string", "description": "Complete self-contained task; the sub-agent does NOT see this conversation"},
-                    "model": {"type": "string", "description": "Optional model override; bare name resolves across logged-in providers, or qualify as `provider/model`"},
+                    "description": {"type": "string", "description": "给用户看的 3-5 词标签（显示在工具行里）"},
+                    "prompt": {"type": "string", "description": "完整且自包含的任务；子 agent 看不到这个对话"},
+                    "model": {"type": "string", "description": "可选的模型覆盖；裸名在已登录的 provider 里解析，或用 `provider/model` 形式"},
                     "agent": {"type": "string",
-                             "description": "Optional agent name: omit for a general sub-agent; use `explore` for a read-only investigation agent that returns findings with exact `path:line` citations and cannot write. Explore has a hard budget of about 16 rounds and 300s; when either runs out it is told to stop and report what it has. Use it when you have SEVERAL INDEPENDENT exploration questions that would each take many rounds — send them in ONE message so they run in parallel. For one or two small lookups, search directly: spawning an agent costs more than the lookup. Ask each agent ONE cohesive question and state what a complete answer looks like — open-ended audits make it explore without end, and a task with many sub-questions will spend its whole budget without finishing any of them. Other names refer to custom agents defined in the workspace."}
+                             "description": "可选的 agent 名字：省略则是一个普通子 agent；用 `explore` 则是一个只读调查 agent，它用精确的 `path:line` 引用汇报发现且不能写文件。explore 有约 16 轮 / 300 秒的硬预算，到任一项就让它停并汇报已找到的内容。只有当你手上有好几个各自需要多轮的独立探索问题时才用它 —— 在一条消息里发出，让它们并行。一两个小查找自己搜更快：开一个 agent 的成本比查找本身还高。只问每个 agent 一个完整的问题，并说清完整的答案长什么样 —— 开放式的审计会让它无止境地探索，而带很多子问题的任务会花光预算却一个都没查完。其它名字指工作区里定义的自定义 agent。"}
                 },
                 "required": ["description", "prompt"]
             }),
@@ -2045,8 +2044,8 @@ impl Tool for SubagentSendTool {
             serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "handle": {"type": "string", "description": "Handle printed by subagent_async (e.g. sa3.2)"},
-                    "message": {"type": "string", "description": "What to tell it"}
+                    "handle": {"type": "string", "description": "subagent_async 返回的 handle（如 sa3.2）"},
+                    "message": {"type": "string", "description": "要对它说的话"}
                 },
                 "required": ["handle", "message"]
             }),
@@ -2072,7 +2071,7 @@ impl Tool for SubagentSendTool {
             .ok_or_else(|| ToolError::Execution("本回合未挂载 subagent 能力".into()))?;
         runner.send(handle, message).map_err(ToolError::Execution)?;
         Ok(ToolResult::text(
-            format!("Message queued for {handle}."),
+            format!("已为 {handle} 排队消息。"),
             false,
         ))
     }
@@ -2504,9 +2503,9 @@ mod tests {
     #[test]
     fn files_section_is_guaranteed_and_not_duplicated() {
         let bare = ensure_files_section("结论");
-        assert!(bare.ends_with("## Files\n(none)"), "{bare}");
+        assert!(bare.ends_with("## 文件\n(none)"), "{bare}");
 
-        let reported = "结论\n\n## Files\n- src/a.rs";
+        let reported = "结论\n\n## 文件\n- src/a.rs";
         assert_eq!(
             ensure_files_section(reported),
             reported,
@@ -2590,12 +2589,12 @@ mod tests {
             "schema 只留 `agent`（旧 `mode` 仅解析层兼容）"
         );
         assert!(
-            description.contains("SEVERAL INDEPENDENT exploration questions"),
+            description.contains("独立探索问题"),
             "{} 的 agent 描述须交代触发条件；description = {description}",
             spec.name
         );
         assert!(
-            description.contains("search directly"),
+            description.contains("自己搜"),
             "{} 的 agent 描述须交代小查找自己搜；description = {description}",
             spec.name
         );
@@ -2717,7 +2716,7 @@ mod tests {
         .expect("沙箱内命令不得挂起")
         .expect("沙箱拒绝走结果，不是 ToolError");
         assert!(
-            result.content.contains("sandbox denied:"),
+            result.content.contains("沙箱拒绝："),
             "子表 `bash` 必须复用传入的那份 `Exec`（否则直通、静默写出 workspace）；实际：{}",
             result.content
         );
@@ -2859,7 +2858,7 @@ mod tests {
             out.summary
         );
         assert!(
-            out.summary.contains("## Files"),
+            out.summary.contains("## 文件"),
             "runner 必须保证产物节存在（子没报 ⇒ 写 (none)）：{}",
             out.summary
         );
@@ -3308,7 +3307,7 @@ mod tests {
         assert!(body.contains("[image: /tmp/a.png (high)]\n"), "{body}");
         assert!(body.contains("[image: /tmp/b.png]\n"), "{body}");
         assert!(
-            !body.contains("[unknown content block]"),
+            !body.contains("[未知内容块]"),
             "图片块必须有明确渲染，不能落进通配臂：{body}"
         );
     }
@@ -3350,7 +3349,7 @@ mod tests {
             None,
         );
         assert!(
-            body.starts_with("## Run\nstop_reason=completed\nelapsed_ms=0\n"),
+            body.starts_with("## 运行\nstop_reason=completed\nelapsed_ms=0\n"),
             "{body}"
         );
         let _ = Role::User;
@@ -3406,7 +3405,7 @@ mod tests {
             0,
             None,
         );
-        assert!(body.contains("## Advice\n"), "有提醒必须有这一节：{body}");
+        assert!(body.contains("## 提醒\n"), "有提醒必须有这一节：{body}");
         assert!(
             body.contains("round=50 kind=soft_round threshold=50\n"),
             "{body}"
@@ -3416,11 +3415,11 @@ mod tests {
             "无阈值的提醒不得写出 threshold：{body}"
         );
         // 节在 `## Run` **之前**。
-        let advice_at = body.find("## Advice").unwrap();
-        let run_at = body.find("## Run").unwrap();
+        let advice_at = body.find("## 提醒").unwrap();
+        let run_at = body.find("## 运行").unwrap();
         assert!(
             advice_at < run_at,
-            "`## Advice` 必须在 `## Run` 之前：{body}"
+            "`## 提醒` 必须在 `## 运行` 之前：{body}"
         );
 
         // 无提醒 ⇒ 整节不出现，且正文与既有一致。
@@ -3435,10 +3434,10 @@ mod tests {
             None,
         );
         assert!(
-            !without.contains("## Advice"),
+            !without.contains("## 提醒"),
             "无提醒时整节不得出现：{without}"
         );
-        assert!(without.starts_with("## Run\n"), "{without}");
+        assert!(without.starts_with("## 运行\n"), "{without}");
     }
 
     /// journal 只在**异步** `emit` 落盘；`try_emit` 是流式快路径，绝不写盘。
@@ -3649,7 +3648,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// journal 没开成 ⇒ 诊断必须说 `journal unavailable` 不得给假线索；journal 有字节且 `.md` 写不成 ⇒ journal 留存。
+    /// journal 没开成 ⇒ 诊断必须说 `journal 不可用` 不得给假线索；journal 有字节且 `.md` 写不成 ⇒ journal 留存。
     #[tokio::test]
     async fn journal_kept_when_transcript_write_fails() {
         // ① 派发路径：`.md` 写不进去（目录位置被普通文件占住）⇒ journal 也开不成。
@@ -3666,11 +3665,11 @@ mod tests {
         assert_eq!(out.artifact, None, "转录必须写失败");
         let diagnostic = out.diagnostic.expect("写失败必须有诊断");
         assert!(
-            diagnostic.contains("transcript write failed"),
+            diagnostic.contains("转录写入失败"),
             "{diagnostic}"
         );
         assert!(
-            diagnostic.contains("journal unavailable"),
+            diagnostic.contains("journal 不可用"),
             "journal 没开成时必须如实说不可用：{diagnostic}"
         );
         // 这个场景里 journal 根本没开成 ⇒ 诊断必须如实说不可用，不能给出一个空路径。
@@ -3724,7 +3723,7 @@ mod tests {
         push_journal_location(&mut kept, path, true);
         assert_eq!(kept.len(), 1, "一次调用只追加一条细节：{kept:?}");
         assert!(
-            kept[0].contains("journal kept at"),
+            kept[0].contains("journal 位于"),
             "journal 有字节时必须给出路径：{kept:?}"
         );
         assert!(
@@ -3737,7 +3736,7 @@ mod tests {
         push_journal_location(&mut gone, path, false);
         assert_eq!(gone.len(), 1, "一次调用只追加一条细节：{gone:?}");
         assert!(
-            gone[0].contains("journal unavailable"),
+            gone[0].contains("journal 不可用"),
             "journal 没字节时必须如实说不可用：{gone:?}"
         );
         assert!(
@@ -3745,7 +3744,7 @@ mod tests {
             "不得给出一个不存在的现场路径 {shown}：{gone:?}"
         );
         assert!(
-            !gone[0].contains("journal kept at"),
+            !gone[0].contains("journal 位于"),
             "没现场时不得说已留存：{gone:?}"
         );
     }
@@ -4683,7 +4682,7 @@ mod tests {
             body.contains("FULL_TRACE_FINAL_TEXT_MARKER"),
             "Text 块原文必须保留：{body}"
         );
-        assert!(body.contains("## Run\nstop_reason=completed\n"));
+        assert!(body.contains("## 运行\nstop_reason=completed\n"));
         assert!(body.contains("elapsed_ms="));
         assert!(body.contains("diagnostic=(none)"));
 
@@ -4850,11 +4849,11 @@ mod tests {
             "写失败不得吞掉已有摘要：{}",
             out.summary
         );
-        assert!(out.summary.contains("## Files"));
+        assert!(out.summary.contains("## 文件"));
         let diagnostic = out.diagnostic.expect("写失败必须产生诊断");
         assert!(diagnostic.starts_with(DIAGNOSTIC_PREFIX));
         assert!(diagnostic.contains("stop_reason=completed"));
-        assert!(diagnostic.contains("transcript write failed"));
+        assert!(diagnostic.contains("转录写入失败"));
         assert!(!diagnostic.contains("cause="));
 
         let _ = std::fs::remove_dir_all(&base);
@@ -5126,7 +5125,7 @@ mod tests {
 
         let empty = roster_body(&Roster(Vec::new()));
         assert!(
-            empty.contains("No sub-agents are running"),
+            empty.contains("当前没有在跑的子 agent"),
             "空清单必须明确说「没在跑」，不能返回空串让模型猜；实际 {empty:?}"
         );
 
@@ -5139,7 +5138,7 @@ mod tests {
             "清单必须同时给出 handle 与 label；实际 {two:?}"
         );
         assert!(
-            two.contains("2 sub-agent(s)"),
+            two.contains("2 个子 agent"),
             "条数要明写，模型看数字就能判断是不是自己派的那批；实际 {two:?}"
         );
         assert!(
@@ -5186,7 +5185,7 @@ mod tests {
             .expect("空参调用必须成功")
             .content;
         assert!(
-            body.contains("sa1.1: U1 骨架") && body.contains("1 sub-agent(s)"),
+            body.contains("sa1.1: U1 骨架") && body.contains("1 个子 agent"),
             "工具输出必须来自真实注册表（不是另拼一份）；实际 {body:?}"
         );
 
@@ -5199,7 +5198,7 @@ mod tests {
             .expect("空参调用必须成功")
             .content;
         assert!(
-            body.contains("No sub-agents are running"),
+            body.contains("当前没有在跑的子 agent"),
             "子 agent 收尾后清单必须随注册表一起清空；实际 {body:?}"
         );
     }

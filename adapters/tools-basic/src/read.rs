@@ -31,19 +31,19 @@ impl Tool for ReadTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "read",
-            "Read a text file. Use `offset` (1-indexed) and `limit` to read a line range of a long \
-             file instead of running cat or sed.",
+            "读取文本文件。用 `offset`（从 1 开始）和 `limit` 读长文件的行区间，\
+             而不是跑 cat 或 sed。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path to the file to read. Relative paths resolve against the workspace root; use an absolute path only for files outside it." },
-                    "offset": { "type": "number", "description": "Line number to start reading from (1-indexed)" },
+                    "path": { "type": "string", "description": "要读的文件路径。相对路径相对 workspace 根解析；只有文件在 workspace 外时才用绝对路径。" },
+                    "offset": { "type": "number", "description": "起始行号（从 1 开始）" },
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Several files to read in ONE call (e.g. [\"Cargo.toml\", \"README.md\"]). Relative paths resolve against the workspace root. Supersedes `path`. Prefer this over chaining `cat a && cat b` through bash."
+                        "description": "一次调用读多个文件（如 [\"Cargo.toml\", \"README.md\"]）。相对路径相对 workspace 根解析。优先于 `path`。比你通过 bash 一个个拼 `cat a && cat b` 更好。"
                     },
-                    "limit": { "type": "number", "description": "Maximum number of lines to read" }
+                    "limit": { "type": "number", "description": "最多读多少行" }
                 }
                 // 不设 `required`：`path` 与 `paths` 二选一（整键省略即「无必填属性」），二者都缺时由 `call` 报错。
             }),
@@ -78,14 +78,14 @@ impl Tool for ReadTool {
         let path = input["path"]
             .as_str()
             .or_else(|| targets.first().map(String::as_str))
-            .ok_or_else(|| ToolError::InvalidInput("missing 'path'".into()))?;
+            .ok_or_else(|| ToolError::InvalidInput("缺少 'path'".into()))?;
         let path_notice = absolute_notice("read", path, &self.workspace);
 
         let abs_path = self.workspace.join(path);
 
         let content = tokio::fs::read_to_string(&abs_path)
             .await
-            .map_err(|e| ToolError::Execution(format!("Failed to read {path}: {e}")))?;
+            .map_err(|e| ToolError::Execution(format!("读取 {path} 失败：{e}")))?;
 
         let lines: Vec<&str> = content.lines().collect();
         let total_lines = lines.len();
@@ -103,7 +103,7 @@ impl Tool for ReadTool {
             o if o > total_lines => {
                 return Ok(attach_notice(
                     ToolResult::text(
-                        format!("Offset {o} is beyond end of file ({total_lines} lines total)"),
+                        format!("偏移 {o} 超出文件末尾（共 {total_lines} 行）"),
                         true,
                     ),
                     path_notice.as_deref(),
@@ -135,7 +135,7 @@ impl Tool for ReadTool {
         if shown_end < total_lines {
             let next_offset = shown_end + 1;
             output.push_str(&format!(
-                "\n\n[Showing lines {}-{} of {}. Use offset={} to continue.]",
+                "\n\n[已显示第 {}-{} 行，共 {} 行。用 offset={} 继续。]",
                 start + 1,
                 shown_end,
                 total_lines,
@@ -172,7 +172,7 @@ impl ReadTool {
             let abs = self.workspace.join(t);
             match tokio::fs::read_to_string(&abs).await {
                 Err(e) => {
-                    out.push_str(&format!("[read failed: {e}]\n\n"));
+                    out.push_str(&format!("[read 失败：{e}]\n\n"));
                     budget = budget.saturating_sub(header.len() + 2);
                     continue;
                 }
@@ -213,7 +213,7 @@ fn render_one(content: &str, offset: Option<usize>, limit: Option<usize>) -> Str
     let start = match offset.unwrap_or(1) {
         0 => 0,
         o if o > total => {
-            return format!("Offset {o} is beyond end of file ({total} lines total)");
+            return format!("偏移 {o} 超出文件末尾（共 {total} 行）");
         }
         o => o - 1,
     };
@@ -240,7 +240,7 @@ mod tests {
         let tool = ReadTool::new(PathBuf::from("."));
         let d = tool.spec().description;
         assert!(
-            d.contains("`offset`") && d.contains("`limit`") && d.contains("line range"),
+            d.contains("`offset`") && d.contains("`limit`") && d.contains("行区间"),
             "描述须提示用 offset/limit 读区间（替代 sed/cat）；description = {d}"
         );
     }
@@ -261,7 +261,7 @@ mod tests {
         assert!(
             absolute
                 .content
-                .contains("read: this path is inside the workspace root"),
+                .contains("read：这个路径就在 workspace 根内"),
             "content = {}",
             absolute.content
         );
@@ -276,7 +276,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !relative.content.contains("workspace root"),
+            !relative.content.contains("这个路径就在 workspace 根内"),
             "相对路径不应触发注记；content = {}",
             relative.content
         );
@@ -436,7 +436,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// `path` 与 `paths` 都不给 ⇒ `InvalidInput("missing 'path'")`：schema 不兜底，运行时必须兜底。
+    /// `path` 与 `paths` 都不给 ⇒ `InvalidInput("缺少 'path'")`：schema 不兜底，运行时必须兜底。
     #[tokio::test]
     async fn missing_path_and_paths_is_invalid_input() {
         let err = ReadTool::new(PathBuf::from("."))
@@ -445,8 +445,8 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            matches!(&err, ToolError::InvalidInput(msg) if msg.contains("missing 'path'")),
-            "空参数必须是 InvalidInput 且点名 missing 'path'；err = {err:?}"
+            matches!(&err, ToolError::InvalidInput(msg) if msg.contains("缺少 'path'")),
+            "空参数必须是 InvalidInput 且点名 缺少 'path'；err = {err:?}"
         );
     }
 
@@ -558,12 +558,12 @@ mod tests {
 
         assert!(result.is_error, "越界 offset 必须是错误结果");
         assert!(
-            result.content.contains("beyond end of file"),
+            result.content.contains("超出文件末尾"),
             "错误文案须说清原因；content = {}",
             result.content
         );
         assert!(
-            result.content.contains("3 lines total"),
+            result.content.contains("共 3 行"),
             "错误文案须给出真实行数供模型纠正；content = {}",
             result.content
         );
@@ -605,12 +605,12 @@ mod tests {
             .unwrap();
 
         assert!(
-            result.content.contains("beyond end of file"),
+            result.content.contains("超出文件末尾"),
             "越界必须逐文件可见；content = {}",
             result.content
         );
         // 两个文件都越界 ⇒ 整批仍有输出（不是空），且带分隔头。
-        assert_eq!(result.content.matches("beyond end of file").count(), 2);
+        assert_eq!(result.content.matches("超出文件末尾").count(), 2);
         assert!(result.content.contains("=== one.txt ==="));
         assert!(result.content.contains("=== two.txt ==="));
 
@@ -667,7 +667,7 @@ mod tests {
         assert!(
             result
                 .content
-                .ends_with("\n\n[Showing lines 1-3 of 10. Use offset=4 to continue.]"),
+                .ends_with("\n\n[已显示第 1-3 行，共 10 行。用 offset=4 继续。]"),
             "通知形态与数字必须逐字精确；实际结尾：{:?}",
             result
                 .content
@@ -707,7 +707,7 @@ mod tests {
         assert!(
             result
                 .content
-                .ends_with("\n\n[Showing lines 5-6 of 10. Use offset=7 to continue.]"),
+                .ends_with("\n\n[已显示第 5-6 行，共 10 行。用 offset=7 继续。]"),
             "子区间未触顶但文件有剩余行时仍须通知；实际结尾：{:?}",
             result
                 .content
@@ -747,12 +747,12 @@ mod tests {
             result.content.len()
         );
         assert!(
-            result.content.contains("Showing lines"),
+            result.content.contains("已显示第"),
             "截断后必须给续读通知（否则模型无从继续）：{}",
             result.content.chars().rev().take(160).collect::<String>()
         );
         assert!(
-            result.content.contains("Use offset="),
+            result.content.contains("用 offset="),
             "续读通知必须带 offset：{}",
             result.content.chars().rev().take(160).collect::<String>()
         );
@@ -777,12 +777,12 @@ mod tests {
 
         assert!(!result.is_error);
         assert!(
-            result.content.contains("result is large"),
+            result.content.contains("结果很大"),
             "大结果应带软阈值提示：{}",
             result.content.chars().take(120).collect::<String>()
         );
         assert!(
-            !result.content.contains("Showing lines"),
+            !result.content.contains("已显示第"),
             "未截断时不应出现续读通知：{}",
             result.content.chars().rev().take(120).collect::<String>()
         );
@@ -824,7 +824,7 @@ mod tests {
             narrow.content.len()
         );
         assert!(
-            narrow.content.contains("Use offset="),
+            narrow.content.contains("用 offset="),
             "收窄后必须给续读通知：{}",
             narrow.content
         );

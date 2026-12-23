@@ -637,7 +637,7 @@ fn n8_attach_degrades_without_panicking() {
 
 // N9 —— 退出行（session: + worktree:）
 
-/// 回环地址上的极简成功 mock（200 + SSE），并记录请求体以断言回合跑在哪棵树里（系统提示首段是 `Current working directory: <path>`）。
+/// 回环地址上的极简成功 mock（200 + SSE），并记录请求体以断言回合跑在哪棵树里（系统提示首段是 `当前工作目录：<path>`）。
 struct SseServer {
     port: u16,
     requests: Arc<std::sync::Mutex<Vec<String>>>,
@@ -1193,7 +1193,7 @@ fn no_arg_attach_reports_zero_and_two_candidates() {
 
 // U6 —— create 即启动（建树后直接以新树为工作区跑，无需 attach）
 
-/// U6：`worktree create feat -p hi` 建树并直接在新树里跑成功回合 —— 请求体的 `Current working directory` 必须是新树。
+/// U6：`worktree create feat -p hi` 建树并直接在新树里跑成功回合 —— 请求体的 `当前工作目录` 必须是新树。
 #[test]
 fn create_launches_session_in_the_new_tree() {
     let server = SseServer::start();
@@ -1231,7 +1231,7 @@ fn create_launches_session_in_the_new_tree() {
     // 系统提示首段的 cwd 就是新树 ⇒ 回合确实跑在树里。
     let bodies = server.bodies();
     assert!(!bodies.is_empty(), "mock 应至少收到一个请求");
-    let cwd_line = format!("Current working directory: {}", tree.display());
+    let cwd_line = format!("当前工作目录：{}", tree.display());
     assert!(
         bodies.iter().any(|b| b.contains(&cwd_line)),
         "请求体的系统提示应声明工作区为 {}；实际请求体：\n{}",

@@ -1281,7 +1281,7 @@ mod tests {
         assert!(block.len() <= MAX_BLOCK_BYTES, "len = {}", block.len());
         assert!(
             block.contains(&format!(
-                "more; grep {}",
+                "条未展示；用 grep 搜 {}",
                 project.join(MEMORY_FILE).display()
             )),
             "block = {block}"

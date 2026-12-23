@@ -26,35 +26,33 @@ impl Tool for TodoTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "todo",
-            "Maintain the plan for this task: the checklist is the single source of truth and \
-             survives restarts.\n\n**Every call sends the COMPLETE list** (full rewrite, not a \
-             diff) — repeat unchanged items as they are and change only their status.\n\nRules \
-             enforced by the code (violations are rejected):\n- Items still pending or \
-             in_progress cannot be deleted; mark work you will not do as cancelled.\n- When every \
-             item is completed or cancelled, the list is cleared and deleted — the result says \
-             so explicitly.\n\nWrite the checklist before starting multi-step work and update it as \
-             each item finishes; it is what keeps you from drifting off the goal.",
+            "维护本任务的计划：这份清单是唯一真值，且能跨重启存活。\n\n**每次调用都发送完整的清单**\
+             （整体重写，不是增量 diff）—— 未改动的项原样重列，只改它们的 status。\n\n\
+             代码强制执行的规则（违反会被拒）：\n- 仍为 pending 或 in_progress 的项不能删除；\
+             不打算做的事请标成 cancelled。\n- 全部项都是 completed 或 cancelled 时，清单会被清空并删掉文件\
+             —— 结果会明说这一点。\n\n开始多步骤工作前先写好清单，每完成一项就更新；\
+             它让你不偏离目标。",
             json!({
                 "type": "object",
                 "properties": {
                     "todos": {
                         "type": "array",
-                        "description": "The complete list (replaces the current list). An empty array is only valid when nothing is left open.",
+                        "description": "完整清单（替换当前清单）。只有不剩未完成项时，空数组才合法。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "content": {
                                     "type": "string",
-                                    "description": "One task, one sentence, something you can check off"
+                                    "description": "一项任务，一句话，得是能勾掉的事项"
                                 },
                                 "status": {
                                     "type": "string",
                                     "enum": ["pending", "in_progress", "completed", "cancelled"],
-                                    "description": "pending=todo; in_progress=being worked on (one at a time); completed=done; cancelled=decided not to do (use this to stop honestly, never mark as completed)"
+                                    "description": "pending=待办；in_progress=正在做（同时只能一项）；completed=已完成；cancelled=决定不做（想诚实地停下就用它，别标成 completed）"
                                 },
                                 "id": {
                                     "type": "string",
-                                    "description": "Optional. Only lets you tell items apart; not stored and not rendered"
+                                    "description": "可选。只用于区分条目；不落盘也不渲染"
                                 }
                             },
                             "required": ["content", "status"]
@@ -163,7 +161,7 @@ mod tests {
             "必须提供 cancelled 终止态；实际：{statuses}"
         );
         assert!(
-            spec.description.contains("COMPLETE list"),
+            spec.description.contains("完整的清单"),
             "描述必须说清「每次提交完整清单」"
         );
     }

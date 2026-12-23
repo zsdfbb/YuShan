@@ -51,21 +51,18 @@ impl Tool for ViewImageTool {
         ToolSpec::new(
             "view_image",
             // 陈述自己的场景即可；分流句在两处工具描述都写一遍，模型才能判「要字还是要形」。
-            "View a local image file when you need to see it. Use `ocr` instead when you need \
-             the text in the image with its pixel positions. URLs are not accepted.",
+            "需要看图时查看本地图片文件。需要图片里的文字及其像素位置时改用 `ocr`。不接受 URL。",
             json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Path to a local image file. Relative paths resolve \
-                                        against the workspace root (URLs are not accepted)."
+                        "description": "本地图片文件路径。相对路径相对 workspace 根解析（不接受 URL）。"
                     },
                     "detail": {
                         "type": "string",
                         "enum": DETAIL_VALUES,
-                        "description": "How much visual detail the model should receive \
-                                        (default `high`)."
+                        "description": "模型应接收多少视觉细节（默认 `high`）。"
                     }
                 },
                 // 只有 `path` 必填：`detail` 有缺省值，列进 `required` 会逼模型每次重复默认值。
@@ -86,7 +83,7 @@ impl Tool for ViewImageTool {
             .filter(|path| !path.is_empty())
             .ok_or_else(|| {
                 ToolError::InvalidInput(
-                    "view_image: missing 'path' — pass a local image path, e.g. \
+                    "view_image: 缺少 'path' —— 请传入本地图片路径，如 \
                      view_image(path=\"shot.png\")"
                         .to_owned(),
                 )
@@ -100,13 +97,13 @@ impl Tool for ViewImageTool {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(failure(format!(
-                    "view_image: image not found: {}",
+                    "view_image: 找不到图片：{}",
                     path.display()
                 )));
             }
             Err(e) => {
                 return Ok(failure(format!(
-                    "view_image: cannot stat {}: {e}",
+                    "view_image: 无法访问 {}：{e}",
                     path.display()
                 )));
             }
@@ -114,8 +111,7 @@ impl Tool for ViewImageTool {
         // `metadata` 跟随符号链接 ⇒ 指向目录的链接也归入「不是常规文件」，与用户直觉一致。
         if !meta.is_file() {
             return Ok(failure(format!(
-                "view_image: not a regular file: {} (directories, FIFOs and devices cannot be \
-                 viewed as images — pass the image file inside it)",
+                "view_image: 不是常规文件：{}（目录、FIFO 和设备都不能当图片看 —— 请传它里面的图片文件）",
                 path.display()
             )));
         }
@@ -126,15 +122,14 @@ impl Tool for ViewImageTool {
             Ok(head) => head,
             Err(e) => {
                 return Ok(failure(format!(
-                    "view_image: cannot read {}: {e}",
+                    "view_image: 读取 {} 失败：{e}",
                     path.display()
                 )));
             }
         };
         let Some((format, width, height)) = sniff_image(&head) else {
             return Ok(failure(format!(
-                "view_image: not a supported image: {} (supported: png, jpeg, gif, webp, bmp, \
-                 tiff)",
+                "view_image: 不支持的图片格式：{}（支持 png、jpeg、gif、webp、bmp、tiff）",
                 path.display()
             )));
         };
@@ -144,8 +139,7 @@ impl Tool for ViewImageTool {
         if wire > MAX_BYTES {
             // 一并给出精确字节数：边界附近两种体量会舍入成同一个 `mib` 读数。
             return Ok(failure(format!(
-                "view_image: image too large: {} ({} once base64-encoded ({} B) > {} ({} B); the \
-                 file on disk is {})",
+                "view_image: 图片太大：{}（base64 编码后 {}（{} B）超过 {}（{} B），磁盘上的文件是 {}）",
                 path.display(),
                 mib(wire),
                 wire,
@@ -157,7 +151,7 @@ impl Tool for ViewImageTool {
 
         // 文案报原图体积（与 `ls -l` 一致）；`is_vision_supported` 为假的格式仍照常交出附件，由适配器判决。
         let content = format!(
-            "image: {} ({}, {}×{}, {}) — attached as pixels, not text",
+            "image: {}（{}，{}×{}，{}）—— 以下以像素附件给出，不是文本",
             path.display(),
             format.mime(),
             width,
@@ -191,7 +185,7 @@ fn parse_detail(value: Option<&Value>) -> Result<ImageDetail, ToolError> {
         Some(Value::String(s)) if s == "high" => Ok(ImageDetail::High),
         Some(Value::String(s)) if s == "original" => Ok(ImageDetail::Original),
         Some(other) => Err(ToolError::InvalidInput(format!(
-            "view_image: 'detail' must be one of {DETAIL_VALUES:?} (default \"high\"), got {other}"
+            "view_image: 'detail' 必须是 {DETAIL_VALUES:?} 之一（默认 \"high\"），实际是 {other}"
         ))),
     }
 }
@@ -330,8 +324,7 @@ mod tests {
         assert_eq!(spec.name, "view_image");
         assert_eq!(
             spec.description,
-            "View a local image file when you need to see it. Use `ocr` instead when you need the \
-             text in the image with its pixel positions. URLs are not accepted.",
+            "需要看图时查看本地图片文件。需要图片里的文字及其像素位置时改用 `ocr`。不接受 URL。",
             "描述逐字（陈述自己的场景，不声明独家；含到 `ocr` 的分流指引）"
         );
 
@@ -350,7 +343,7 @@ mod tests {
             spec.parameters["properties"]["path"]["description"]
                 .as_str()
                 .unwrap()
-                .contains("workspace root"),
+                .contains("workspace 根"),
             "path 描述须说明相对 workspace 根解析"
         );
     }
@@ -444,10 +437,10 @@ mod tests {
         let _ = write_png(&dir, "huge.png", 100, 100, 24 * 1024 * 1024);
 
         let cases = [
-            ("missing.png", "not found"),
-            ("adir", "not a regular file"),
-            ("notes.txt", "not a supported image"),
-            ("huge.png", "image too large"),
+            ("missing.png", "找不到图片"),
+            ("adir", "不是常规文件"),
+            ("notes.txt", "不支持的图片格式"),
+            ("huge.png", "图片太大"),
         ];
         for (path, expected) in cases {
             let result = run(tool(&dir), json!({ "path": path }));
@@ -509,7 +502,7 @@ mod tests {
         assert!(
             result
                 .content
-                .contains(&format!("{} once base64-encoded", mib(wire))),
+                .contains(&format!("base64 编码后 {}", mib(wire))),
             "体积必须按编码后报：{}",
             result.content
         );

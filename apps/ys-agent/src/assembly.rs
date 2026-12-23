@@ -497,7 +497,7 @@ mod tests {
         .with_backgrounds(backgrounds)
     }
 
-    /// 同一工厂两个工作区：工具表恒 13 元，而 system prompt 的 `Current working directory` 跟着工作区变；观测手段是 `limits.fixed_prompt_tokens`（目录名长度不同 ⇒ 估算值不同）。
+    /// 同一工厂两个工作区：工具表恒 13 元，而 system prompt 的 `当前工作目录` 跟着工作区变；观测手段是 `limits.fixed_prompt_tokens`（目录名长度不同 ⇒ 估算值不同）。
     #[test]
     fn build_tracks_workspace_in_prompt_fixed_cost() {
         let _guard = crate::test_env::env_lock();
@@ -787,7 +787,7 @@ mod tests {
         .await
         .expect("沙箱拒绝走结果，不是 ToolError");
         assert!(
-            result.content.contains("sandbox denied:"),
+            result.content.contains("沙箱拒绝："),
             "plan 下 bash 写工作区必须被拒：{}",
             result.content
         );
@@ -857,7 +857,7 @@ mod tests {
         .expect("沙箱内命令不得挂起")
         .expect("沙箱拒绝走结果，不是 ToolError");
         assert!(
-            result.content.contains("sandbox denied:"),
+            result.content.contains("沙箱拒绝："),
             "父表的 bash 必须挂上执行器（否则直通、静默写出 workspace）；实际：{}",
             result.content
         );
@@ -1113,11 +1113,11 @@ mod tests {
         }
         let prompt = built.agent.system_prompt().unwrap_or("");
         assert!(
-            prompt.contains("read-only sandbox"),
+            prompt.contains("只读沙箱"),
             "plan 拿到沙箱时正文必须声称只读：{prompt}"
         );
         assert!(
-            !prompt.contains("No sandbox is active"),
+            !prompt.contains("没有开启沙箱"),
             "plan 拿到沙箱时不得走无沙箱文案：{prompt}"
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -1129,14 +1129,11 @@ mod tests {
         let def = crate::roles::builtin("plan").expect("内置 plan 应存在");
         let on = crate::roles::prompt_body(&def, true);
         let off = crate::roles::prompt_body(&def, false);
-        assert!(on.contains("read-only sandbox"), "{on}");
-        assert!(!on.contains("No sandbox"), "{on}");
-        assert!(off.contains("No sandbox is active"), "{off}");
-        assert!(!off.contains("read-only sandbox"), "{off}");
-        assert!(
-            !on.contains("write and edit`) are not available") && !off.contains("denied write"),
-            "无沙箱文案不得提 denied write"
-        );
+        assert!(on.contains("只读沙箱"), "{on}");
+        assert!(!on.contains("没有开启沙箱"), "{on}");
+        assert!(off.contains("本会话没有开启沙箱"), "{off}");
+        assert!(!off.contains("只读沙箱"), "{off}");
+        assert!(!off.contains("写操作被拒"), "无沙箱文案不得提 denied write");
         // 非只读角色：正文原样（不加沙箱句）。
         let reviewer = role_def("reviewer", Some(vec!["read"]));
         assert_eq!(crate::roles::prompt_body(&reviewer, true), reviewer.prompt);

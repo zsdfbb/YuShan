@@ -9,7 +9,7 @@ use ys_core::{ContentBlock, Role, ToolCallId};
 
 use crate::{Message, Session, SessionError, SessionMeta, SessionRecovery};
 
-const INTERRUPTED_TOOL_RESULT: &str = "Tool execution was interrupted; result unavailable.";
+const INTERRUPTED_TOOL_RESULT: &str = "工具执行被中断，结果不可用。";
 
 pub struct JsonlSession {
     path: PathBuf,

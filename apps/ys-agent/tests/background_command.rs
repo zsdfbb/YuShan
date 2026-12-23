@@ -236,7 +236,7 @@ async fn starting_a_background_command_returns_a_handle_before_it_finishes() {
         "结果里应有输出文件路径：{content}"
     );
     assert!(
-        content.contains("do NOT poll for it"),
+        content.contains("不要 poll 它"),
         "模型面无轮询工具 ⇒ 文案必须禁止轮询：{content}"
     );
 }
@@ -259,7 +259,7 @@ async fn the_completion_carries_the_real_output_and_the_exit_code() {
         body.lines()
             .next()
             .unwrap_or_default()
-            .contains("finished (exit 0)"),
+            .contains("已结束（退出码 0）"),
         "首行必须报出退码：{body}"
     );
     assert!(
@@ -268,7 +268,7 @@ async fn the_completion_carries_the_real_output_and_the_exit_code() {
     );
     assert!(
         body.contains(&format!(
-            "full output: {}",
+            "完整输出：{}",
             completion.output_path.display()
         )),
         "正文必须给出完整输出路径：{body}"
@@ -289,7 +289,7 @@ async fn a_non_zero_exit_code_is_reported_in_the_completion_body() {
         body.lines()
             .next()
             .unwrap_or_default()
-            .contains("finished (exit 3)"),
+            .contains("已结束（退出码 3）"),
         "退码必须写进首行：{body}"
     );
     assert!(body.contains("boom"), "正文必须含命令的真输出：{body}");
@@ -361,7 +361,7 @@ async fn oversized_output_reports_the_skipped_bytes_and_the_full_output_path() {
         body.len()
     );
     assert!(
-        body.contains(&format!("full output: {}", output_path.display())),
+        body.contains(&format!("完整输出：{}", output_path.display())),
         "正文里应给出完整输出路径：{body}"
     );
     assert!(
@@ -500,7 +500,7 @@ async fn the_output_cap_kills_a_runaway_command_while_it_is_still_writing() {
         body.lines()
             .next()
             .unwrap_or_default()
-            .contains("output exceeded"),
+            .contains("输出超过"),
         "首行必须说清是输出超限被杀：{body}"
     );
 

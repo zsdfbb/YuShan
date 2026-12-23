@@ -255,9 +255,7 @@ fn with_denied_notice(
                 sb.classify_output(code, child.blocked(), stderr)
         {
             result.content.push_str(&format!(
-                "\n\nsandbox denied: {message} — the sandbox only permits writes inside the \
-                 workspace root and temp dirs; to allow more, ask the user to switch to \
-                 read-write (sandbox = \"rw\" in config.toml)."
+                "\n\n沙箱拒绝：{message} —— 沙箱只允许写 workspace 根和临时目录；\n                 要放开更多，请用户切到读写模式（config.toml 里 sandbox = \"rw\"）。"
             ));
         }
         result
@@ -307,21 +305,21 @@ fn render_result(
             .and_then(|text| spill_into(spill_root, text))
             .map(|p| {
                 let label = if capped {
-                    "Partial output"
+                    "部分输出"
                 } else {
-                    "Full output"
+                    "完整输出"
                 };
                 format!(" {label}: {p}")
             })
             .unwrap_or_default();
         let notice = match (capped, dropped) {
             (true, 0) => format!(
-                "[Output exceeded the {OUTPUT_CAP_MIB} MiB capture limit; earlier output was dropped.{pointer}]"
+                "[输出超过 {OUTPUT_CAP_MIB} MiB 捕获上限；较早的输出已被丢弃。{pointer}]"
             ),
             (true, n) => format!(
-                "[Output exceeded the {OUTPUT_CAP_MIB} MiB capture limit; earlier output was dropped. Truncated {n} lines.{pointer}]"
+                "[输出超过 {OUTPUT_CAP_MIB} MiB 捕获上限；较早的输出已被丢弃。已截断 {n} 行。{pointer}]"
             ),
-            (false, n) => format!("[Truncated {n} lines.{pointer}]"),
+            (false, n) => format!("[已截断 {n} 行。{pointer}]"),
         };
         content.insert_str(0, &format!("{notice}\n\n"));
     }
@@ -339,7 +337,7 @@ fn render_result(
         && code != 0
     {
         return ToolResult::text(
-            format!("{content}\n\nCommand exited with code {code}"),
+            format!("{content}\n\n命令以退出码 {code} 结束"),
             true,
         );
     }
@@ -366,7 +364,7 @@ fn plan_cd_strip<'a>(command: &'a str, workspace: &Path) -> (&'a str, Option<Str
         Some(tail) => (
             tail,
             Some(format!(
-                "[bash: this shell already started in {}; the leading cd was removed]",
+                "[bash: 这个 shell 已在 {} 启动；开头的 cd 被去掉了]",
                 workspace.display()
             )),
         ),
@@ -445,14 +443,14 @@ impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "bash",
-            "Execute shell commands via `sh -c` (POSIX sh, not the user's interactive shell). \
-             Supports timeout. Every call starts a fresh shell in the workspace root; relative \
-             paths resolve against it, and `cd` does NOT carry over between calls.",
+            "通过 `sh -c` 执行 shell 命令（POSIX sh，不是用户的交互式 shell）。\
+             支持 timeout。每次调用都在 workspace 根以一个新的 shell 启动；\
+             相对路径相对它解析，`cd` 不会在调用之间保留。",
             json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command to execute" },
-                    "timeout": { "type": "number", "description": "Timeout in seconds" }
+                    "command": { "type": "string", "description": "要执行的 shell 命令" },
+                    "timeout": { "type": "number", "description": "超时秒数" }
                 },
                 "required": ["command"]
             }),
@@ -462,7 +460,7 @@ impl Tool for BashTool {
     async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let command = input["command"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidInput("missing 'command'".into()))?;
+            .ok_or_else(|| ToolError::InvalidInput("缺少 'command'".into()))?;
         let timeout_secs = input["timeout"].as_u64();
 
         // 超时一律由工具自己发现（取小后的 deadline）⇒ 走杀进程组分支，而非外层 drop future 时只剩 `kill_on_drop`。
@@ -521,12 +519,12 @@ impl BashTool {
     async fn ensure_workspace(&self) -> Result<(), ToolError> {
         match tokio::fs::metadata(&self.workspace).await {
             Ok(meta) if !meta.is_dir() => Err(ToolError::Execution(format!(
-                "Working directory is not a directory: {}",
+                "工作目录不是目录：{}",
                 self.workspace.display()
             ))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(ToolError::Execution(format!(
-                    "Working directory does not exist: {}",
+                    "工作目录不存在：{}",
                     self.workspace.display()
                 )))
             }
@@ -572,7 +570,7 @@ impl BashTool {
                 // 过继：只登记 pid（无法转交活句柄给 watcher 的注册表，收尸交给 watcher）。
                 let pid = if pid == 0 {
                     return Err(ToolError::Execution(
-                        "command timed out but its pid is unknown — cannot hand it off".into(),
+                        "命令已超时但拿不到它的 pid —— 无法转交后台".into(),
                     ));
                 } else {
                     pid
@@ -598,10 +596,9 @@ impl BashTool {
 
                 Ok(ToolResult::text(
                     format!(
-                        "Command exceeded its {}s timeout and is now running in the background.\n\
+                        "命令超过了 {}s 超时，现在已在后台运行。\n\
                          handle: {}\n\
-                         Its result will be delivered to you automatically when it finishes — \
-                         do NOT poll for it. Keep working on your own part now.",
+                         它跑完后结果会自动送达 —— 不要 poll 它。现在继续做你自己的部分。",
                         deadline_secs(deadline),
                         handle.label()
                     ),
@@ -615,13 +612,13 @@ impl BashTool {
                 out_task.abort();
                 err_task.abort();
                 Err(match outcome {
-                    WaitOutcome::Aborted => ToolError::Execution("aborted by user".into()),
+                    WaitOutcome::Aborted => ToolError::Execution("被用户中止".into()),
                     WaitOutcome::TimedOut(deadline) => ToolError::Timeout(format!(
-                        "Command timed out after {} seconds",
+                        "命令在 {} 秒后超时",
                         deadline_secs(deadline)
                     )),
                     WaitOutcome::Failed(msg) => {
-                        ToolError::Execution(format!("Failed to wait for command: {msg}"))
+                        ToolError::Execution(format!("等待命令失败：{msg}"))
                     }
                 })
             }
@@ -696,11 +693,11 @@ mod tests {
         let tool = BashTool::new(PathBuf::from("."));
         let d = tool.spec().description;
         assert!(
-            d.contains("workspace root"),
+            d.contains("workspace 根"),
             "描述须说明每次调用的工作目录；description = {d}"
         );
         assert!(
-            d.contains("`cd` does NOT") && d.contains("carry over"),
+            d.contains("`cd`") && d.contains("不会在调用之间保留"),
             "描述须说明 `cd` 不跨调用保留（否则模型仍会防御性加前缀）；description = {d}"
         );
         assert!(
@@ -819,7 +816,7 @@ mod tests {
         let result = tool.call(input, ctx).await.unwrap();
 
         assert!(result.is_error);
-        assert!(result.content.contains("exited with code 42"));
+        assert!(result.content.contains("以退出码 42 结束"));
     }
 
     /// 已挂后台能力时超时不杀进程，而是过继给注册表并返回 `bgN` 句柄（进程继续跑，由 watcher 收尾）。
@@ -851,7 +848,7 @@ mod tests {
             result.content
         );
         assert!(
-            result.content.contains("do NOT poll"),
+            result.content.contains("不要 poll 它"),
             "必须明确禁止轮询；实际 = {}",
             result.content
         );
@@ -1475,7 +1472,7 @@ mod tests {
 
         let err = result.expect_err("Abort 后不应成功返回");
         assert!(
-            matches!(err, ToolError::Execution(ref m) if m.contains("abort")),
+            matches!(err, ToolError::Execution(ref m) if m.contains("中止")),
             "expected abort Execution error, got {err:?}"
         );
         assert!(
@@ -1506,7 +1503,7 @@ mod tests {
 
         let err = result.expect_err("运行中 Abort 应终止命令");
         assert!(
-            matches!(err, ToolError::Execution(ref m) if m.contains("abort")),
+            matches!(err, ToolError::Execution(ref m) if m.contains("中止")),
             "expected abort Execution error, got {err:?}"
         );
         assert!(
@@ -1655,7 +1652,7 @@ mod tests {
         assert!(
             result
                 .content
-                .starts_with("[Truncated 1752 lines. Full output: "),
+                .starts_with("[已截断 1752 行。 完整输出: "),
             "通知文案（含丢弃行数）必须精确，并带全文路径；实际开头：{:?}",
             result.content.chars().take(80).collect::<String>()
         );
@@ -1686,7 +1683,7 @@ mod tests {
         let result = tool.call(input, make_ctx()).await.unwrap();
         let path = result
             .content
-            .split("Full output: ")
+            .split("完整输出: ")
             .nth(1)
             .and_then(|s| s.split(']').next())
             .expect("截断必须给出落盘路径")
@@ -1715,7 +1712,7 @@ mod tests {
 
         assert!(!result.is_error);
         assert!(
-            result.content.contains("Full output:"),
+            result.content.contains("完整输出: "),
             "截断必须给出全文路径；实际开头：{:?}",
             result.content.chars().take(200).collect::<String>()
         );
@@ -1725,10 +1722,10 @@ mod tests {
         // 从通知里抽出路径，验证完整输出真的落了盘、且含被丢掉的首行。
         let path = result
             .content
-            .split("Full output: ")
+            .split("完整输出: ")
             .nth(1)
             .and_then(|s| s.split(']').next())
-            .expect("Full output: 后应跟路径")
+            .expect("完整输出: 后应跟路径")
             .trim()
             .to_string();
         let spilled = std::fs::read_to_string(&path).expect("落盘文件必须可读");
@@ -1772,7 +1769,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error);
-        assert!(!result.content.contains("Full output:"));
+        assert!(!result.content.contains("完整输出: "));
         assert!(!result.content.contains("[Truncated"));
     }
 
@@ -1894,14 +1891,14 @@ mod tests {
         );
         assert!(
             notice.contains(&format!("{OUTPUT_CAP_MIB} MiB"))
-                && notice.contains("earlier output was dropped"),
+                && notice.contains("较早的输出已被丢弃"),
             "通知须显式说明 {OUTPUT_CAP_MIB} MiB 上限与早期输出被丢弃；实际 = {notice:?}"
         );
         assert!(
-            notice.contains("Partial output: "),
+            notice.contains("部分输出: "),
             "被 cap 截断时落盘指针不得叫 Full output；实际 = {notice:?}"
         );
-        assert!(!notice.contains("Full output"), "实际 = {notice:?}");
+        assert!(!notice.contains("完整输出"), "实际 = {notice:?}");
         // 正文是尾截断后的内容：最早的行不见、最后一行的哨兵仍在。
         assert!(
             !result.content.contains("FIRST_LINE_SENTINEL"),
@@ -1917,7 +1914,7 @@ mod tests {
         );
 
         if let Some(path) = notice
-            .split("Partial output: ")
+            .split("部分输出: ")
             .nth(1)
             .and_then(|s| s.split(']').next())
         {
@@ -1947,10 +1944,10 @@ mod tests {
         assert!(!result.is_error);
         let path = result
             .content
-            .split("Partial output: ")
+            .split("部分输出: ")
             .nth(1)
             .and_then(|s| s.split(']').next())
-            .expect("被 cap 截断时通知里应有 Partial output 路径")
+            .expect("被 cap 截断时通知里应有 部分输出 路径")
             .trim()
             .to_string();
         let spilled = std::fs::read(&path).expect("落盘文件必须可读");
@@ -2068,7 +2065,7 @@ mod tests {
         let (effective, note) = plan_cd_strip(&cmd, &ws);
         assert_eq!(effective, "echo hi", "必须真的剥离");
         let note = note.expect("冗余时应回一行事实");
-        assert!(note.contains("was removed"), "注记应说明已剥离：{note}");
+        assert!(note.contains("开头的 cd 被去掉了"), "注记应说明已剥离：{note}");
 
         // ② 非冗余（`cd` 去**别处**）⇒ 完全不动、不注记。
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -2093,7 +2090,7 @@ mod tests {
         let ws = dir.canonicalize().unwrap();
         let abs = ws.display().to_string();
         let note =
-            format!("[bash: this shell already started in {abs}; the leading cd was removed]");
+            format!("[bash: 这个 shell 已在 {abs} 启动；开头的 cd 被去掉了]");
         let tool = BashTool::new(ws.clone());
 
         // ① 无前缀 ⇒ 无注记，输出就是命令输出
@@ -2127,7 +2124,7 @@ mod tests {
         assert!(failed.content.contains(&note));
         assert_eq!(
             failed.content.lines().last().unwrap(),
-            "Command exited with code 7"
+            "命令以退出码 7 结束"
         );
 
         // ④ 空输出：注记独占一行，前面不空行
@@ -2163,13 +2160,13 @@ mod tests {
         assert!(
             result
                 .content
-                .starts_with("[Truncated 1752 lines. Full output: "),
+                .starts_with("[已截断 1752 行。 完整输出: "),
             "截断通知仍须在最前（带全文路径）；实际开头：{:?}",
             result.content.chars().take(60).collect::<String>()
         );
         assert!(
             result.content.ends_with(&format!(
-                "[bash: this shell already started in {abs}; the leading cd was removed]"
+                "[bash: 这个 shell 已在 {abs} 启动；开头的 cd 被去掉了]"
             )),
             "注记应在最末"
         );
@@ -2190,7 +2187,7 @@ mod tests {
             .unwrap_err();
 
         let msg = err.to_string();
-        assert!(msg.contains("Working directory does not exist"), "{msg}");
+        assert!(msg.contains("工作目录不存在"), "{msg}");
         assert!(msg.contains(&dir.display().to_string()), "{msg}");
     }
 
@@ -2209,7 +2206,7 @@ mod tests {
             .unwrap_err();
 
         let msg = err.to_string();
-        assert!(msg.contains("is not a directory"), "{msg}");
+        assert!(msg.contains("不是目录"), "{msg}");
         assert!(msg.contains(&file.display().to_string()), "{msg}");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -2341,7 +2338,7 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(
-            msg.contains("Command timed out after 1 seconds"),
+            msg.contains("命令在 1 秒后超时"),
             "文案须写生效值（1s），实际：{msg}"
         );
         assert!(!msg.contains("900"), "文案不得写模型传的值（900）：{msg}");
@@ -2371,7 +2368,7 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(
-            msg.contains("Command timed out after 1 seconds"),
+            msg.contains("命令在 1 秒后超时"),
             "文案须写生效值（外层 6s 减余量 5s = 1s），实际：{msg}"
         );
         assert!(
@@ -2402,7 +2399,7 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(
-            msg.contains("Command timed out after 1 seconds"),
+            msg.contains("命令在 1 秒后超时"),
             "两条路径须用同一份生效值，实际：{msg}"
         );
         assert!(
@@ -2431,7 +2428,7 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(
-            msg.contains("Command timed out after 0 seconds"),
+            msg.contains("命令在 0 秒后超时"),
             "文案须逐字写生效值（0s），实际：{msg}"
         );
         assert!(
@@ -2557,7 +2554,7 @@ mod tests {
         .expect("沙箱拒绝走结果，不是 ToolError");
 
         assert!(
-            result.content.contains("sandbox denied:"),
+            result.content.contains("沙箱拒绝："),
             "写 workspace 外必须报 sandbox denied；实际：{}",
             result.content
         );
@@ -2595,7 +2592,7 @@ mod tests {
             result.content
         );
         assert!(
-            !result.content.contains("sandbox denied"),
+            !result.content.contains("沙箱拒绝："),
             "workspace 内写成功不得带拒绝文案；实际：{}",
             result.content
         );
@@ -2679,16 +2676,16 @@ mod tests {
             result.content.len()
         );
         assert!(
-            result.content.contains("2 MiB capture limit"),
+            result.content.contains("2 MiB 捕获上限"),
             "必须说明 2 MiB 上限；实际首行：{}",
             result.content.lines().next().unwrap_or_default()
         );
         let path = result
             .content
-            .split("Partial output: ")
+            .split("部分输出: ")
             .nth(1)
             .and_then(|s| s.split(']').next())
-            .expect("被 cap 截断时通知里应有 Partial output 路径")
+            .expect("被 cap 截断时通知里应有 部分输出 路径")
             .trim()
             .to_string();
         let spilled = std::fs::read(&path).expect("落盘文件必须可读");
@@ -2811,7 +2808,7 @@ mod tests {
 
         let err = result.expect_err("Abort 必须返回 Err");
         assert!(
-            matches!(err, ToolError::Execution(ref m) if m.contains("abort")),
+            matches!(err, ToolError::Execution(ref m) if m.contains("中止")),
             "expected abort Execution error, got {err:?}"
         );
 

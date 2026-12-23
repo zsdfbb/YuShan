@@ -45,26 +45,23 @@ impl Tool for WebSearchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "websearch",
-            "Search the web. Tries the configured backends in a fixed order and stops at the \
-             first one that answers: an empty result set stops the chain (the query really has no \
-             results), while errors, timeouts and rate limits fall through to the next backend. \
-             Returns at most `limit` results (default 10, max 20), each as title / URL / snippet, \
-             with snippets cut to 300 chars and the whole output capped at 2000 lines / 50KB. \
-             When the answer comes from a backend other than the first one configured, the \
-             output says which one (e.g. `[via tavily]`) and why the earlier backends were \
-             skipped. If every backend fails, the result is an error listing each backend and why \
-             it failed. The whole chain shares a 30s budget, so a slow backend is abandoned after \
-             about 8s. Optional `backend` pins the search to one backend (tavily / deepseek / \
-             yuanbao) instead of walking the chain; its monthly quota and cooldown still apply.",
+            "搜索互联网。按固定顺序尝试已配置的后端，遇到第一个能回答的就停：空结果集也会停链\
+             （说明这条查询真的没有结果），而错误、超时与限额会落到下一家后端。最多返回 \
+             `limit` 条结果（默认 10、最多 20），每条是 标题 / URL / 摘要，摘要截到 300 字符，\
+             整体输出封顶 2000 行 / 50KB。答案来自已配的第一家之外的后端时，输出会说明是哪一家\
+             （如 `[via tavily]`）以及前面几家为什么被跳过。若所有后端都失败，结果是错误，\
+             逐条列出每家后端及其失败原因。整条链共用 30 秒预算，所以慢后端约 8 秒即被放弃。\
+             可选 `backend` 把搜索钉到某一家（tavily / deepseek / yuanbao）而不走整条链；\
+             该家的月度配额与冷却仍然生效。",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search query" },
-                    "limit": { "type": "number", "description": "Maximum number of results to return (default: 10, max: 20)" },
+                    "query": { "type": "string", "description": "搜索查询词" },
+                    "limit": { "type": "number", "description": "最多返回多少条结果（默认 10、最多 20）" },
                     "backend": {
                         "type": "string",
                         "enum": BACKEND_NAMES,
-                        "description": "Pin the search to one backend instead of walking the chain"
+                        "description": "把搜索钉到某一家后端，不走整条链"
                     }
                 },
                 "required": ["query"]
@@ -78,7 +75,7 @@ impl Tool for WebSearchTool {
             .as_str()
             .map(str::trim)
             .filter(|q| !q.is_empty())
-            .ok_or_else(|| ToolError::InvalidInput("missing 'query'".into()))?;
+            .ok_or_else(|| ToolError::InvalidInput("缺少 `query`".into()))?;
         // `limit` 至少为 1（0 会让「还有更多」的 notice 恒真且毫无意义）。
         let limit = (input["limit"].as_u64().unwrap_or(DEFAULT_LIMIT as u64) as usize)
             .clamp(crate::MIN_LIMIT, crate::MAX_LIMIT);
@@ -87,11 +84,11 @@ impl Tool for WebSearchTool {
             None | Some(Value::Null) => None,
             Some(v) => {
                 let name = v.as_str().map(str::trim).ok_or_else(|| {
-                    ToolError::InvalidInput("`backend` must be a string".into())
+                    ToolError::InvalidInput("`backend` 必须是字符串".into())
                 })?;
                 let kind = crate::Kind::from_name(name).ok_or_else(|| {
                     ToolError::InvalidInput(format!(
-                        "unknown backend `{name}`; expected {}",
+                        "未知 backend `{name}`；可选值 {}",
                         BACKEND_NAMES.join("|")
                     ))
                 })?;
@@ -102,8 +99,8 @@ impl Tool for WebSearchTool {
         // ① HTTP 栈不可用：**调用期**的明确错误（工具恒注册，见 `WebConfig::offline`）。
         let Some(client) = self.cfg.client() else {
             return Ok(error_result(
-                "Web search is unavailable: the HTTP client could not be initialised \
-                 (no usable TLS backend or networking disabled). Tell the user instead of retrying."
+                "web 搜索不可用：HTTP 客户端未能初始化（没有可用的 TLS 后端，或网络被禁用）。\
+                 请告知用户，不要重试。"
                     .to_string(),
             ));
         };
@@ -111,9 +108,9 @@ impl Tool for WebSearchTool {
         let backends = self.cfg.backends();
         if backends.is_empty() {
             return Ok(error_result(
-                "Web search is unavailable: no search backend is configured. Add a \
-                 `[websearch]` section to ~/.yushan/config.toml — set one of `deepseek_key` / \
-                 `tavily_key` / `yuanbao_key` to an API key."
+                "web 搜索不可用：没有配置任何搜索后端。请在 ~/.yushan/config.toml 里加 \
+                 `[websearch]` 段 —— 把 `deepseek_key` / `tavily_key` / `yuanbao_key` \
+                 之一设成 API 密钥。"
                     .to_string(),
             ));
         }
@@ -125,11 +122,11 @@ impl Tool for WebSearchTool {
                 None => {
                     let configured: Vec<&str> = backends.iter().map(|b| kind_slug(b.kind)).collect();
                     return Ok(error_result(format!(
-                        "backend `{}` requested but `websearch.{}` is not set (configured: {})",
+                        "请求了后端 `{}`，但 `websearch.{}` 未配置（已配置：{}）",
                         kind_slug(kind),
                         key_field(kind),
                         if configured.is_empty() {
-                            "none".to_string()
+                            "无".to_string()
                         } else {
                             configured.join(", ")
                         }
@@ -231,7 +228,7 @@ pub async fn run_chain(
             // 预算不足 → 不试，但剩下的每一家都要留痕，否则「逐条列理由」缺项。
             for skipped in &backends[index..] {
                 reasons.push(format!(
-                    "{}: not tried — budget exhausted ({}s left, minimum slice {}s)",
+                    "{}：未尝试 —— 预算已耗尽（剩余 {}s，最小切片 {}s）",
                     kind_slug(skipped.kind),
                     remaining.as_secs(),
                     MIN_SLICE.as_secs()
@@ -244,7 +241,7 @@ pub async fn run_chain(
             Ok(r) => r,
             Err(why) => {
                 reasons.push(format!(
-                    "{}: request could not be built: {why}",
+                    "{}：请求构造失败：{why}",
                     kind_slug(backend.kind)
                 ));
                 continue;
@@ -284,10 +281,10 @@ pub async fn run_chain(
                     q.settle(backend.kind, AttemptOutcome::RateLimited { retry_after }, now);
                 }
                 reasons.push(format!(
-                    "{}: HTTP 429{}",
+                    "{}：HTTP 429{}",
                     kind_slug(backend.kind),
                     match retry_after {
-                        Some(s) => format!(" (Retry-After: {s}s)"),
+                        Some(s) => format!("（Retry-After: {s}s）"),
                         None => String::new(),
                     }
                 ));
@@ -308,17 +305,17 @@ pub async fn run_chain(
 fn gate_reason(kind: Kind, verdict: Verdict, now: u64) -> String {
     match verdict {
         Verdict::Exhausted { used, limit, month } => format!(
-            "{}: monthly quota exhausted ({used}/{limit} for {})",
+            "{}：本月配额已耗尽（{used}/{limit}，{}）",
             kind_slug(kind),
             crate::month_label(month)
         ),
         Verdict::Cooling { until } => format!(
-            "{}: cooling down after HTTP 429 ({}s left)",
+            "{}：HTTP 429 后正在冷却（剩余 {}s）",
             kind_slug(kind),
             until.saturating_sub(now)
         ),
         Verdict::Allow => format!(
-            "{}: monthly quota exhausted (concurrent cap hit)",
+            "{}：本月配额已耗尽（并发抢名额）",
             kind_slug(kind)
         ),
     }
@@ -342,7 +339,7 @@ impl std::fmt::Display for AttemptError {
             Self::Parse(why) => write!(f, "{why}"),
             Self::TooLarge { cap } => write!(
                 f,
-                "response exceeded the {}MiB cap (truncated JSON cannot be parsed)",
+                "响应超过 {}MiB 上限（被截断的 JSON 无法解析）",
                 cap / (1024 * 1024)
             ),
         }
@@ -373,12 +370,12 @@ async fn attempt(
 /// 链终局 → `ToolResult`：有结果/空结果/中止是 `is_error: false`（没搜到是答案、取消是正常收场），只有全败是 `true`；胜出路径非第一顺位标 `[via x]`，胜出前有失败者再列 `[fell back after: …]`。
 pub fn render_chain_outcome(outcome: ChainOutcome, query: &str, limit: usize) -> ToolResult {
     match outcome {
-        ChainOutcome::Aborted => ToolResult::text("Search aborted by user.", false),
+        ChainOutcome::Aborted => ToolResult::text("搜索被用户中止。", false),
         ChainOutcome::Blocked { reasons } => {
             let listed: Vec<String> = reasons.iter().map(|r| format!("- {r}")).collect();
             ToolResult::text(
                 format!(
-                    "All search backends are unavailable right now (no request was sent) for query `{query}`:\n{}",
+                    "所有搜索后端当前都不可用（未发出任何请求），查询 `{query}`：\n{}",
                     listed.join("\n")
                 ),
                 true,
@@ -388,7 +385,7 @@ pub fn render_chain_outcome(outcome: ChainOutcome, query: &str, limit: usize) ->
             let listed: Vec<String> = reasons.iter().map(|r| format!("- {r}")).collect();
             ToolResult::text(
                 format!(
-                    "All search backends failed for query `{query}`:\n{}",
+                    "所有搜索后端都失败，查询 `{query}`：\n{}",
                     listed.join("\n")
                 ),
                 true,
@@ -407,11 +404,11 @@ pub fn render_chain_outcome(outcome: ChainOutcome, query: &str, limit: usize) ->
             }
             // 降级理由逐条进 notice；空守卫是冗余保险，防止将来「跳过而不记理由」时产出空 notice。
             if !reasons.is_empty() {
-                notices.push(format!("fell back after: {}", reasons.join("; ")));
+                notices.push(format!("此前失败：{}", reasons.join("；")));
             }
 
             if hits.is_empty() {
-                let mut content = format!("No results found for query `{query}`.");
+                let mut content = format!("查询 `{query}` 没有找到结果。");
                 append_notices(&mut content, &notices);
                 return ToolResult::text(content, false);
             }
@@ -421,14 +418,14 @@ pub fn render_chain_outcome(outcome: ChainOutcome, query: &str, limit: usize) ->
             let total = deduped.len();
             if total > limit {
                 notices.push(format!(
-                    "{limit} of {total} results shown (limit reached; raise `limit` for more)"
+                    "已显示 {limit} / {total} 条结果（已达 `limit`；调大 `limit` 可得更多）"
                 ));
             }
 
             let (text, snippets_cut) = render_hits(&deduped[..total.min(limit)]);
             if snippets_cut {
                 notices.push(format!(
-                    "Some snippets truncated to {SNIPPET_MAX_CHARS} chars"
+                    "部分摘要已截断到 {SNIPPET_MAX_CHARS} 字符"
                 ));
             }
 
@@ -436,7 +433,7 @@ pub fn render_chain_outcome(outcome: ChainOutcome, query: &str, limit: usize) ->
             let head = ys_tool::head(&text, ys_tool::MAX_LINES, ys_tool::MAX_BYTES);
             if head.hit.is_some() {
                 notices.push(format!(
-                    "Truncated {} lines, showing first {}",
+                    "已截断 {} 行，只显示前 {} 行",
                     head.total_lines - head.shown_lines,
                     head.shown_lines
                 ));
@@ -514,18 +511,18 @@ mod tests {
             now,
         );
         assert!(
-            exhausted.contains("monthly quota exhausted")
+            exhausted.contains("本月配额已耗尽")
                 && exhausted.contains("1000/1000")
                 && exhausted.contains("2026-01"),
             "{exhausted}"
         );
         let cooling = gate_reason(Kind::Tavily, Verdict::Cooling { until: now + 42 }, now);
         assert!(
-            cooling.contains("cooling down after HTTP 429") && cooling.contains("42s left"),
+            cooling.contains("正在冷却") && cooling.contains("42s"),
             "冷却不得被说成配额耗尽：{cooling}"
         );
-        assert!(!cooling.contains("quota exhausted"), "{cooling}");
+        assert!(!cooling.contains("配额已耗尽"), "{cooling}");
         let concurrent = gate_reason(Kind::Tavily, Verdict::Allow, now);
-        assert!(concurrent.contains("concurrent cap hit"), "{concurrent}");
+        assert!(concurrent.contains("并发抢名额"), "{concurrent}");
     }
 }

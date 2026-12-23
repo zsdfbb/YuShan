@@ -250,28 +250,28 @@ impl fmt::Display for BgError {
         match self {
             BgError::RelativeRoot(path) => write!(
                 f,
-                "background output root must be an absolute path, got {}",
+                "后台输出根目录必须是绝对路径，实际是 {}",
                 path.display()
             ),
             BgError::InvalidSession(session) => {
-                write!(f, "invalid session id for background command: {session}")
+                write!(f, "后台命令的会话 id 不合法：{session}")
             }
             BgError::Io { path, source } => {
-                write!(f, "background io error at {}: {source}", path.display())
+                write!(f, "后台 IO 错误，路径 {}：{source}", path.display())
             }
             // 措辞只指向调用方真能做的动作（模型面没有 kill 入口，`bash_bg` 只能 start）。
             BgError::TooManyRunning { limit } => write!(
                 f,
-                "too many background commands are running ({limit}) — \
-                 wait for one to finish, then start another"
+                "在跑的后台命令已达上限（{limit}）—— \
+                 等一条跑完再启另一条"
             ),
             BgError::TableFull { limit } => write!(
                 f,
-                "{limit} finished background results are still waiting to be delivered — \
-                 wait for them to be delivered, then start another command"
+                "{limit} 条已完成的后台结果还在等投递 —— \
+                 等它们投递完再启另一条命令"
             ),
             BgError::Spawn { command, source } => {
-                write!(f, "failed to start command {command}: {source}")
+                write!(f, "启动命令失败：{command}：{source}")
             }
         }
     }

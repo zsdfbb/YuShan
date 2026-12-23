@@ -117,17 +117,16 @@ fn build() -> Vec<ToolPrompt> {
 /// `read` 的声明（四条 guideline，末条 narrate 仅主 agent）。
 fn read_prompts() -> Vec<ToolPrompt> {
     vec![
-        ToolPrompt::new("read", "Read file contents").with_guidelines(vec![
+        ToolPrompt::new("read", "读取文件内容").with_guidelines(vec![
             block(
                 slot::EXPLORE_ONE_COMMAND,
                 Gate::AnyOf(READ_GROUP),
                 Scope::Always,
                 &[
-                    "Explore with one command, not one call per lookup. For a lookup or count \
-                     across files, write ONE command that prints the whole answer — a `for` loop, \
-                     `rg -n --context 2`, an `awk`. Each message is a full model round-trip: ten \
-                     small queries cost ten round-trips. `rg` respects .gitignore; bound output \
-                     with `-m`, `-l`, or `| head -n`.",
+                    "查东西用一条命令，不要每个查一次就发一轮。跨文件的查找或计数，\
+                     写一条命令把答案整个打出来 —— `for` 循环、`rg -n --context 2`、`awk`。\
+                     每条消息都是一整趟模型往返：十个小查询就是十趟往返。`rg` 遵从 .gitignore；\
+                     用 `-m`、`-l` 或 `| head -n` 限制输出量。",
                 ],
             ),
             block(
@@ -135,9 +134,9 @@ fn read_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(READ_GROUP),
                 Scope::Always,
                 &[
-                    "Use read/grep/find/ls when the next step depends on what you just saw, when \
-                     you need offset/limit on one file, or when one targeted lookup is the whole \
-                     answer — `read paths=[...]` reads several known files at once",
+                    "下一步取决于刚看到的内容时、需要对单个文件取 offset/limit 时、\
+                     或一次定向查找就是全部答案时，用 read/grep/find/ls —— \
+                     `read paths=[...]` 一次读多个已知文件",
                 ],
             ),
             block(
@@ -145,9 +144,8 @@ fn read_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(&["read", "grep"]),
                 Scope::Always,
                 &[
-                    "Start wide when you don't know where the answer is: one broad search beats \
-                     several small probes, then read what you found several files at a time. \
-                     Keep line ranges narrow to hold a result's size down, not as the default",
+                    "不知道答案在哪时先撒网：一次宽搜索胜过几次小试探，然后一次读多个已找到的文件。\
+                     行区间窄只是为了避免结果体积刷屏，不要当作默认",
                 ],
             ),
             block(
@@ -155,12 +153,10 @@ fn read_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(NARRATE_TOOLS),
                 Scope::MainOnly,
                 &[
-                    "Before the first tool call of a new request, say in one short sentence what \
-                     you are about to do — the user must see the intent before any tool fires. \
-                     After that, narrate only at milestones (target changed, conclusion reached, \
-                     blocked). Each update is one short sentence, at most 120 characters, saying \
-                     what you did or will do. Never state hypotheses or reasoning — those are \
-                     internal and cost the user a large re-read.",
+                    "新请求的第一个工具调用之前，用一句话说明你要做什么 —— 用户必须先看到意图，\
+                     工具才会跑。此后只在关键节点叙述（目标变了、得出结论了、卡住了）。\
+                     每次更新就一句话，不超过 120 个字符，说的是你做了什么或将要做什么。\
+                     不要陈述假设或推理 —— 那些是内部的东西，会让用户重新读一大段。",
                 ],
             ),
         ]),
@@ -170,39 +166,30 @@ fn read_prompts() -> Vec<ToolPrompt> {
 /// `write` 与 `edit` 的声明（结构化写入三条 + 禁脚本一条）。
 fn write_edit_prompts() -> Vec<ToolPrompt> {
     vec![
-        ToolPrompt::new("write", "Create or overwrite files").with_guidelines(vec![this_tool(
+        ToolPrompt::new("write", "新建或覆盖文件").with_guidelines(vec![this_tool(
             slot::WRITE_ONLY_NEW,
-            &["Use write only for new files or complete rewrites"],
+            &["只在新文件或整体重写时用 write"],
         )]),
-        ToolPrompt::new(
-            "edit",
-            "Make precise file edits with exact text replacement",
-        )
-        .with_guidelines(vec![
+        ToolPrompt::new("edit", "通过精确文本替换做准确的文件修改").with_guidelines(vec![
             this_tool(
                 slot::EDIT_PRECISE,
-                &["Use edit for precise changes (edits[].oldText must match exactly)"],
+                &["精确修改用 edit（edits[].oldText 必须完全匹配）"],
             ),
             this_tool(
                 slot::EDIT_MULTI_LOCATION,
-                &[
-                    "To change several places in one file, use one edit call with several entries",
-                ],
+                &["要改一个文件里的多处，用一次 edit 调用带多个条目"],
             ),
             this_tool(
                 slot::EDIT_SMALL_OLDTEXT,
-                &[
-                    "Keep edits[].oldText as small as possible while still unique in the file",
-                ],
+                &["edits[].oldText 尽量短，只要在文件里唯一即可"],
             ),
             block(
                 slot::WRITE_NOT_SCRIPTS,
                 Gate::AnyOf(&["edit", "write"]),
                 Scope::Always,
                 &[
-                    "Write with edit and write, never with scripts: one edit call per file \
-                     (several entries for several places), one write call per new file. Splitting \
-                     writes across calls is fine — a script skips the exact-match check",
+                    "写入用 edit 和 write，不要用脚本：一个文件一次 edit 调用（改多处就多个条目），\
+                     新文件一次 write 调用。分成多次写入没关系 —— 脚本跳过精确匹配检查",
                 ],
             ),
         ]),
@@ -212,20 +199,20 @@ fn write_edit_prompts() -> Vec<ToolPrompt> {
 /// `bash` / `grep` / `find` / `ls` 的声明（`grep` 带 16 KiB 上限一条）。
 fn search_prompts() -> Vec<ToolPrompt> {
     vec![
-        ToolPrompt::new("bash", "Execute bash commands"),
+        ToolPrompt::new("bash", "执行 bash 命令"),
         ToolPrompt::new(
             "grep",
-            "Search file contents for a pattern (respects .gitignore when ripgrep is available)",
+            "在文件内容里搜索模式（有 ripgrep 时遵从 .gitignore）",
         )
         .with_guidelines(vec![this_tool(
             slot::GREP_CAP,
             &[
-                "The `grep` tool caps its result at 16 KiB regardless of `limit`: when it \
-                 truncates, narrow with `glob`, `path`, or a more specific pattern instead of \
-                 raising `limit`",
-            ],        )]),
-        ToolPrompt::new("find", "Search for files by glob pattern"),
-        ToolPrompt::new("ls", "List directory contents"),
+                "`grep` 工具不管 `limit` 多大，结果上限就是 16 KiB：被截断时改用 `glob`、\
+                 `path` 或更具体的模式收窄，而不是调大 `limit`",
+            ],
+        )]),
+        ToolPrompt::new("find", "按 glob 模式搜文件"),
+        ToolPrompt::new("ls", "列出目录内容"),
     ]
 }
 
@@ -234,36 +221,34 @@ fn media_and_web_prompts() -> Vec<ToolPrompt> {
     vec![
         ToolPrompt::new(
             "ocr",
-            "Extract the text in an image together with its pixel positions; set word_boxes for \
-             per-word coordinates",
+            "提取图片里的文字及其像素位置；设 word_boxes 可拿到逐词坐标",
         ),
         ToolPrompt::new(
             "view_image",
-            "View a local image file when you need to see it. Use `ocr` instead when you need the \
-             text in the image with its pixel positions. URLs are not accepted.",
+            "需要看图时查看本地图片文件。需要图片里的文字及其像素位置时改用 `ocr`。\
+             不接受 URL。",
         ),
         ToolPrompt::new(
             "websearch",
-            "Search the web (tries the configured backends in a fixed order, stops at the first one \
-             that answers)",
+            "联网搜索（按固定顺序尝试已配置的后端，第一个有结果的就停）",
         )
         .with_guidelines(vec![this_tool(
             slot::WEBSEARCH,
-            &["Use websearch for information outside the repository (API docs, error meanings)"],
+            &["查仓库以外的信息（API 文档、错误含义）用 websearch"],
         )]),
         ToolPrompt::new(
             "webfetch",
-            "Fetch a URL as Markdown saved to a file, returning the head plus the full path \
-             (continue with read offset= or grep, or pass prompt for a summary)",
+            "抓取 URL 并存成 Markdown 文件，只返回头部加完整路径\
+             （后续用 read offset= 或 grep 看，或传 prompt 要摘要）",
         )
         .with_guidelines(vec![this_tool(
             slot::WEBFETCH,
             &[
-                "Use webfetch to save a URL's content to a local file and get back only its head — \
-                 read that path or grep it for more, and do not refetch the same URL. Pass prompt \
-                 only when you need an answer rather than the page: it costs one extra model call",
+                "用 webfetch 把 URL 内容存成本地文件，只拿回头部 —— 读那个路径或 grep 它拿更多，\
+                 不要重复抓同一个 URL。只有需要答案而不需要页面时才传 prompt：那会多花一次模型调用",
             ],
-        )]),    ]
+        )]),
+    ]
 }
 
 /// 父表追加段：`bash_bg`（后台命令）。三条文案都只引用它，故单工具门控。
@@ -271,26 +256,21 @@ fn background_prompts() -> Vec<ToolPrompt> {
     vec![
         ToolPrompt::new(
             "bash_bg",
-            "Start a shell command in the background and get a handle back immediately; the \
-             command keeps running while you do other work",
+            "在后台启动 shell 命令并立即拿回 handle；命令继续跑，你可以做别的工作",
         )
         .with_guidelines(vec![
             this_tool(
                 slot::BASH_BG_RUN,
                 &[
-                    "Run a command that takes more than a few seconds with bash_bg, then keep \
-                     working on your own part — its result is delivered to you automatically when \
-                     it finishes. Do NOT poll for it. If the turn ends first, the result arrives at \
-                     the start of your next turn",
+                    "要跑几秒以上的命令用 bash_bg，然后继续干你自己那部分 —— 它跑完后结果会\
+                     自动送达。不要 poll 它。如果回合先结束了，结果会在你下一个回合开头到达",
                 ],
             ),
             this_tool(
                 slot::BASH_BG_NO_SLEEP,
-                &[
-                    "Never use sleep to wait for something: start it with bash_bg; you will be \
-                     notified when it finishes",
-                ],
-            ),        ]),
+                &["不要用 sleep 等东西：用 bash_bg 启动它，跑完会通知你"],
+            ),
+        ]),
     ]
 }
 
@@ -299,85 +279,74 @@ fn subagent_async_prompts() -> Vec<ToolPrompt> {
     vec![
         ToolPrompt::new(
             "subagent_async",
-            "Start a sub-agent in the background and get a handle immediately; its result arrives \
-             automatically when it finishes",
+            "在后台启动一个子 agent 并立即拿回 handle；它跑完后结果自动送达",
         )
         .with_guidelines(vec![
             this_tool_owned(
                 slot::SUBAGENT_PARALLELISM,
                 vec![format!(
-                    "At most {} subagents run in parallel in one turn; extra calls queue. Dispatch \
-                     only as many independent sub-tasks as you actually have.",
+                    "一个回合内最多并行 {} 个子 agent，多出的调用排队。只派发你确实有的\
+                     那么多独立子任务。",
                     ys_component::DEFAULT_MAX_PARALLEL_TOOLS
                 )],
             ),
             this_tool(
                 slot::SUBAGENT_NO_POLL,
                 &[
-                    "Use subagent_async to keep a big self-contained investigation out of this \
-                     context: it returns a handle at once, the sub-agent does NOT see this \
-                     conversation, so `prompt` must stand alone, and its result is delivered to you \
-                     automatically when it finishes — do NOT poll for it. Finish your own part and \
-                     let the turn end; the result arrives as a new turn. Never claim a sub-agent is \
-                     still running and never re-dispatch the same work",
+                    "用 subagent_async 把一个大而自包含的调查挡在这个上下文之外：它立即返回\
+                     handle，子 agent 看不到这个对话，所以 `prompt` 必须自包含，它跑完后结果会\
+                     自动送达 —— 不要 poll 它。做完你自己那部分就收尾，让回合结束；结果到达时\
+                     会自动开一个新回合。永远不要声称某个子 agent 还在跑，也不要重派同一件活",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_REPORT,
-                &[
-                    "When a sub-agent's result arrives, say in one line what it found and what you \
-                     are doing next, then continue",
-                ],
+                &["子 agent 的结果到达时，用一句话说它发现了什么、你下一步做什么，然后继续"],
             ),
             this_tool(
                 slot::SUBAGENT_BATCH,
                 &[
-                    "Scale the dispatch: one subagent is enough for a simple lookup. For truly \
-                     independent sub-tasks, send ALL the `subagent_async` calls in ONE message — \
-                     one batch runs concurrently, while one call per round runs them one after \
-                     another (N times slower)",
+                    "派发的规模要配得上任务：一个小查找派一个子 agent 就够。对真正独立的子任务，\
+                     把所有 `subagent_async` 调用放在一条消息里 —— 同一个批次并发跑，\
+                     而一轮一个则是串行（慢 N 倍）",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_PROMPT_PARTS,
                 &[
-                    "Write each `prompt` with four parts: goal, expected output format, \
-                     sources/tools to use, and explicit boundaries — vague prompts make the \
-                     sub-agents repeat each other's work",
+                    "每个 `prompt` 都要写清四部分：目标、期望的输出格式、用哪些来源/工具、\
+                     明确的边界 —— 含糊的 prompt 会让子 agent 互相重复干活",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_DEPENDENCIES,
                 &[
-                    "Before dispatching several subagents, check their dependencies and write \
-                     scopes. If a task uses another task's output or checks its changes, dispatch \
-                     it only after the prerequisite's result arrives. Run tasks in parallel only \
-                     when their outputs are independent and their write scopes do not overlap; \
-                     serialize them when the scope is unclear",
+                    "派发多个子 agent 之前，先看它们的依赖并写好各自的写入范围。若一个任务要用\
+                     另一个任务的输出或检查它的改动，必须等前置任务的结果到达后再派。\
+                     只有输出独立且写入范围不相交时才并行；范围不明就串行",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_DIAGNOSTIC,
                 &[
-                    "If a subagent returns an error or is cancelled, read its diagnostic first, \
-                     then either narrow the task and retry or report the failure to the user",
+                    "若子 agent 返回错误或被取消，先读它的诊断信息，再要么缩窄任务重试、\
+                     要么向用户报告失败",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_COST,
                 &[
-                    "A subagent is not free: it is another inference call plus another system \
-                     prompt — use it to save context, not just to use it",
+                    "子 agent 不便宜：它是一次额外的模型调用加一份额外的系统提示 —— \
+                     用它是为了省上下文，不是为了用而用",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_EXPLORE,
                 &[
-                    "Delegate exploration only when you have several independent questions that \
-                     each need many rounds: send them in ONE message as `subagent_async` with \
-                     `mode=\"explore\"` so they run in parallel, then trust their `path:line` \
-                     findings. For one or two small lookups, search directly — an agent's cold \
-                     start costs more than the lookup itself.",
+                    "只有当你手上有好几个各自需要多轮才能查清的独立问题时，才把探索派出去：\
+                     在一条消息里用 `subagent_async` 加 `mode=\"explore\"` 发出，让它们并行，\
+                     然后直接信它们给的 `path:line`。一两个小查找自己搜就行 —— \
+                     子 agent 的冷启动成本比查找本身还高。",
                 ],
             ),
         ]),
@@ -391,11 +360,10 @@ fn subagent_steer_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::SUBAGENT_LIST,
                 &[
-                    "Call `subagent_list` BEFORE dispatching when work may already be in flight: \
-                     it returns every running sub-agent with its handle and label. If one already \
-                     covers the task, steer it with `subagent_send` instead of starting a second \
-                     agent on the same files \u{2014} two writers on one file overwrite each other, and \
-                     the damage usually surfaces late (a compile error, not a failing test)",
+                    "在派发之前先调 `subagent_list`，尤其是工作可能已经有人在做时：\
+                     它返回每个在跑的子 agent 及其 handle 和 label。若已有一个覆盖了这件活，\
+                     用 `subagent_send` 改派它，而不是再开一个 agent 写同一批文件 —— \
+                     两个写者在同一个文件上会互相覆盖，损害往往很晚才发作（编译错，而不是测试失败）",
                 ],
             ),
         ]),
@@ -403,11 +371,10 @@ fn subagent_steer_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::SUBAGENT_SEND,
                 &[
-                    "Use subagent_send to steer a sub-agent that is still running: tell it to \
-                     converge, add a constraint, or change direction, addressing it with the handle \
-                     subagent_async returned (e.g. `sa3.2`). Your message reaches it at its next \
-                     round boundary, not immediately, and does not interrupt the tool it is \
-                     running. Any wording is fine, but it never replaces dispatching new work",
+                    "用 subagent_send 改派一个还在跑的子 agent：让它收敛、加一条约束或换方向，\
+                     用 subagent_async 返回的 handle 指定它（如 `sa3.2`）。你的消息在它下一个轮次\
+                     边界才到达，不是立刻，也不会打断它正在跑的工具。措辞不限，但它永远\
+                     不能代替派发新工作",
                 ],
             ),
         ]),
@@ -420,33 +387,30 @@ fn memory_prompts() -> Vec<ToolPrompt> {
         // 父表追加段倒数第二位：`todo`；子表不含它 ⇒ `Gate::ThisTool` 在子提示里自然不命中。
         ToolPrompt::new(
             "todo",
-            "Maintain the task checklist: pass the COMPLETE list every call; mark abandoned \
-             items `cancelled` instead of deleting them",
+            "维护任务清单：每次都传完整列表；不再做的项标 `cancelled`，不要删除",
         )
         .with_guidelines(vec![this_tool(
             slot::TODO_MAINTAIN,
             &[
-                "Use `todo` for multi-step work: 3 or more tool calls, several files, or ordered \
-                 steps. Write the checklist before starting — one item per step, concrete enough \
-                 that you can point at it and say it is done. Keep exactly one item `in_progress`. \
-                 Update the list at milestones (an item finished, the plan changed), not after every \
-                 action. Items are never deleted — an item you will not do is marked `cancelled`, \
-                 because dropping an open item silently ends the loop that keeps you advancing",
+                "多步骤工作用 `todo`：3 次以上工具调用、多个文件，或有先后顺序的步骤。\
+                 开始前先写好清单 —— 一步一项，具体到你能指着它说做完了。始终只有一项\
+                 `in_progress`。在里程碑时更新清单（某项完成了、计划变了），不要每做一步就更新。\
+                 列项永不删除 —— 不会做的项标为 `cancelled`，因为默默丢掉一个未完成的项\
+                 会让那个推着你往前走的循环无声地结束",
             ],
         )]),
         // 父表追加段末位：`remember`（与工具表顺序一致）；子表不含它 ⇒ 门控自然不命中。
-        ToolPrompt::new("remember", "Write one durable fact to cross-session memory")
-            .with_guidelines(vec![this_tool(
+        ToolPrompt::new("remember", "向跨会话记忆写入一条持久事实").with_guidelines(vec![
+            this_tool(
                 slot::REMEMBER_WHEN,
                 &[
-                    "Record a fact with `remember` only when it stays true in later sessions and \
-                     reading the code would not tell you: build commands, environment constraints, \
-                     traps you already fell into, user preferences. Do not record one-off process \
-                     details, anything the code or docs already say, or a decision that holds only \
-                     for this task. One sentence per entry, at most 160 bytes — longer text is \
-                     rejected",
+                    "只在一条事实对以后的会话仍然成立、而且读代码看不出来时，才用 `remember` 记它：\
+                     构建命令、环境约束、你已经踩过的坑、用户偏好。不要记一次性的过程细节、\
+                     代码或文档里已经写了的东西，或只对这个任务成立的决策。每条一句话，\
+                     最多 160 字节 —— 更长会被拒",
                 ],
-            )]),
+            ),
+        ]),
     ]
 }
 
@@ -496,7 +460,7 @@ mod tests {
         assert_eq!(block.lines.len(), 1, "一块一块，正文不分行");
 
         let text = &block.lines[0];
-        for keyword in ["stays true", "code", "160 bytes"] {
+        for keyword in ["以后", "代码", "160 字节"] {
             assert!(
                 text.contains(keyword),
                 "guideline 须含判据 {keyword:?}；text = {text}"

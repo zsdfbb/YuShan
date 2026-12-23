@@ -67,13 +67,13 @@ impl Tool for GrepTool {
     fn spec(&self) -> ToolSpec {
         // 描述里的上限必须由实现常量插值，否则模型会按错误预算规划取数。
         let description = format!(
-            "Search file contents for a pattern. Returns matching lines with file paths and line \
-             numbers. Respects .gitignore when ripgrep (rg) is available; the POSIX fallback \
-             (grep -r) does NOT and instead skips .git/target/node_modules/dist/build/.venv. \
-             A `glob` containing '/' (e.g. 'src/*.rs') matches at any depth when rg is available; \
-             the POSIX fallback rejects such globs (use a basename glob like '*.rs' there). \
-             Returns at most `limit` matches (default 100); long lines are cut to 500 chars and \
-             output is capped at {} lines / {} KiB.",
+            "在文件内容里搜索模式。返回匹配行及其文件路径与行号。\
+             有 ripgrep（rg）时遵从 .gitignore；POSIX 回退（grep -r）不遵从，\
+             而是跳过 .git/target/node_modules/dist/build/.venv。\
+             含 '/' 的 `glob`（如 'src/*.rs'）在有 rg 时能在任意深度匹配；\
+             POSIX 回退不接受这种 glob（在那里用 '*.rs' 这种 basename 形式）。\
+             最多返回 `limit` 处匹配（默认 100）；长行截到 500 字符，\
+             输出上限 {} 行 / {} KiB。",
             ys_tool::MAX_LINES,
             GREP_MAX_RESULT_BYTES / 1024,
         );
@@ -83,18 +83,18 @@ impl Tool for GrepTool {
             json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "Search pattern (regex or literal string)" },
-                    "path": { "type": "string", "description": "Single directory or file to search (default: the workspace root). Relative paths resolve against the workspace root. For several targets use `paths` instead - do NOT chain greps through bash." },
+                    "pattern": { "type": "string", "description": "搜索模式（正则或字面串）" },
+                    "path": { "type": "string", "description": "单个目录或文件作为搜索目标（默认是 workspace 根）。相对路径相对 workspace 根解析。有多个目标时用 `paths`，不要用 bash 串接 grep。" },
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Several directories/files to search in ONE call (e.g. [\"crates/a\", \"docs\"]). Relative paths resolve against the workspace root. Supersedes `path`. Prefer this over chaining `grep a && grep b` through bash."
+                        "description": "一次调用搜多个目录/文件（如 [\"crates/a\", \"docs\"]）。相对路径相对 workspace 根解析。优先于 `path`。比你通过 bash 拼 `grep a && grep b` 更好。"
                     },
-                    "glob": { "type": "string", "description": "Filter files by glob pattern, e.g. '*.ts' or '**/*.spec.ts'" },
-                    "ignoreCase": { "type": "boolean", "description": "Case-insensitive search (default: false)" },
-                    "literal": { "type": "boolean", "description": "Treat pattern as literal string instead of regex (default: false)" },
-                    "context": { "type": "number", "description": "Number of lines to show before and after each match (default: 0)" },
-                    "limit": { "type": "number", "description": "Maximum number of matches to return (default: 100)" }
+                    "glob": { "type": "string", "description": "按 glob 模式过滤文件，如 '*.ts' 或 '**/*.spec.ts'" },
+                    "ignoreCase": { "type": "boolean", "description": "忽略大小写（默认 false）" },
+                    "literal": { "type": "boolean", "description": "把 pattern 当字面串而不是正则（默认 false）" },
+                    "context": { "type": "number", "description": "每处匹配前后显示多少行（默认 0）" },
+                    "limit": { "type": "number", "description": "最多返回多少处匹配（默认 100）" }
                 },
                 "required": ["pattern"]
             }),
@@ -109,7 +109,7 @@ impl Tool for GrepTool {
     async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let pattern = input["pattern"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidInput("missing 'pattern'".into()))?;
+            .ok_or_else(|| ToolError::InvalidInput("缺少 'pattern'".into()))?;
         // 多目标：`paths` 非空时优先（`path` 被它覆盖），否则模型只能串 bash 并丢掉 `.gitignore` 语义。
         let targets: Vec<String> = input
             .get("paths")
@@ -150,7 +150,7 @@ impl Tool for GrepTool {
             input["context"].as_u64().unwrap_or(DEFAULT_CONTEXT as u64) as usize;
         let context = requested_context.min(MAX_CONTEXT);
         let context_clamped = requested_context > MAX_CONTEXT;
-        // `limit` 至少为 1：0 会让「已截断」判定恒真、并产出 `Use limit=0 for more` 这类废话。
+        // `limit` 至少为 1：0 会让「已截断」判定恒真、并产出 `用 limit=0 看更多` 这类废话。
         let limit = (input["limit"].as_u64().unwrap_or(DEFAULT_LIMIT as u64) as usize).max(1);
 
         let (label, argv, native) = match &self.backends.rg {
@@ -238,7 +238,7 @@ impl GrepTool {
                 Some(0) => {}
                 // 1 = 无命中。**不是错误** —— 否则模型每次搜空都以为工具坏了。
                 Some(1) => {
-                    return ToolResult::text("No matches found", false);
+                    return ToolResult::text("没有匹配", false);
                 }
                 // ≥2 = 真出错（路径不存在、正则非法…）：stderr 前 4 KiB 是给模型看的线索。
                 _ => return exit_error(label, bounded),
@@ -251,8 +251,8 @@ impl GrepTool {
         if matches == 0 && !killed_by_us {
             return ToolResult::text(
                 format!(
-                    "{label} exited 0 but produced no parseable match events — its output format \
-                     may have changed. Refusing to report a false 'no matches'.",
+                    "{label} 退出码 0 但没产出任何可解析的匹配事件 —— 它的输出格式可能变了。\
+                     拒绝谎报「无匹配」。",
                 ),
                 true,
             );
@@ -269,8 +269,7 @@ impl GrepTool {
         let mut notices: Vec<String> = Vec::new();
         if context_clamped {
             notices.push(format!(
-                "context capped to {MAX_CONTEXT} (you asked for more). Use a tighter pattern to see \
-                 more surrounding lines"
+                "context 已被限到 {MAX_CONTEXT}（你要的比这多）。用更窄的 pattern 才能看到更多上下文行"
             ));
         }
         if byte_truncated {
@@ -281,36 +280,35 @@ impl GrepTool {
                 format!("{} MiB", BYTE_CAP / (1024 * 1024))
             };
             notices.push(format!(
-                "{total_matches} matches found; showing the first {} lines (output capped at {cap}). \
-                 Raising `limit` will not return more — narrow with `glob`, `path`, or a tighter \
-                 `pattern`.",
+                "找到 {total_matches} 处匹配；只显示前 {} 行（输出封顶 {cap}）。\
+                 调大 `limit` 不会返回更多 —— 用 `glob`、`path` 或更精确的 `pattern` 收窄。",
                 truncated.shown_lines
             ));
         } else if limit_reached {
             // 仅 limit 触发时加大 limit 是**正确**建议；顺带报出总数，让模型知道还差多少。
             notices.push(format!(
-                "{total_matches} matches found; showing {limit}. Use limit={} for more",
+                "找到 {total_matches} 处匹配；只显示 {limit} 处。用 limit={} 看更多",
                 limit.saturating_mul(2)
             ));
         }
         // ★ F1：用 stdout 长度判定，不能依赖 `stop == Cap`（越限与自然退出可能撞在同一轮询窗口）。
         if bounded.stdout.len() >= BYTE_CAP {
             notices.push(format!(
-                "{}MB output limit reached, results may be incomplete",
+                "{}MB 输出上限已达，结果可能不完整",
                 BYTE_CAP / (1024 * 1024)
             ));
         }
         if truncated.hit.is_some() {
             notices.push(format!(
-                "Truncated {} lines, showing first {}. Narrow the search (smaller context, \
-                 tighter pattern/path, or add a `glob`) to see the rest",
+                "已截断 {} 行，只显示前 {}。收窄搜索（更小的 context、更精确的 pattern/path，\
+                 或加一个 `glob`）才能看到剩下的",
                 truncated.total_lines - truncated.shown_lines,
                 truncated.shown_lines
             ));
         }
         if lines_truncated {
             notices.push(format!(
-                "Some lines truncated to {} chars. Use the read tool to see full lines",
+                "有些行被截到 {} 字符。用 read 工具看完整行",
                 ys_tool::GREP_MAX_LINE_CHARS
             ));
         }
@@ -319,9 +317,9 @@ impl GrepTool {
             notices.push(ys_tool::size_notice(rendered_bytes, Some(matches)));
         }
         match bounded.stop {
-            Stop::Aborted => notices.push("Search aborted".into()),
+            Stop::Aborted => notices.push("搜索被中止".into()),
             Stop::TimedOut => notices.push(format!(
-                "Search timed out after {}s, results may be incomplete",
+                "搜索在 {}s 后超时，结果可能不完整",
                 DEADLINE.as_secs()
             )),
             Stop::Eof | Stop::Cap => {}
@@ -330,7 +328,7 @@ impl GrepTool {
         // 零命中时只在未被我们杀的情况下说「无命中」（被中止/超时收场时那句话是误导）。
         let mut content = truncated.content;
         if content.is_empty() && matches == 0 && !killed_by_us {
-            content = "No matches found".into();
+            content = "没有匹配".into();
         }
         append_notices(&mut content, &notices);
 
@@ -581,8 +579,8 @@ fn exit_error(label: &str, bounded: &Bounded) -> ToolResult {
     let stderr = stderr.trim();
     let content = if stderr.is_empty() {
         match bounded.code {
-            Some(code) => format!("{label} exited with code {code}"),
-            None => format!("{label} was terminated by a signal"),
+            Some(code) => format!("{label} 以退出码 {code} 结束"),
+            None => format!("{label} 被信号终止"),
         }
     } else {
         stderr.to_string()
@@ -789,7 +787,7 @@ mod tests {
             "退出码 1 = 无命中，绝不是错误；实际：{}",
             brief(&result.content)
         );
-        assert_eq!(result.content.trim(), "No matches found");
+        assert_eq!(result.content.trim(), "没有匹配");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -814,7 +812,7 @@ mod tests {
         assert!(
             absolute
                 .content
-                .contains("grep: this path is inside the workspace root"),
+                .contains("grep：这个路径就在 workspace 根内"),
             "content = {}",
             brief(&absolute.content)
         );
@@ -822,7 +820,7 @@ mod tests {
 
         let relative = call(&tool, json!({ "pattern": "needle", "path": "a.txt" })).await;
         assert!(
-            !relative.content.contains("workspace root"),
+            !relative.content.contains("这个路径就在 workspace 根内"),
             "相对路径不应触发注记；content = {}",
             brief(&relative.content)
         );
@@ -876,7 +874,7 @@ mod tests {
             brief(&result.content)
         );
         assert!(
-            result.content.contains("no parseable match events"),
+            result.content.contains("没产出任何可解析的匹配事件"),
             "实际：{}",
             brief(&result.content)
         );
@@ -938,7 +936,7 @@ mod tests {
             brief(&result.content)
         );
         assert!(
-            result.content.contains("Search aborted"),
+            result.content.contains("搜索被中止"),
             "收场原因必须显式报出；实际：{}",
             brief(&result.content)
         );
@@ -946,7 +944,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `stop != Eof` 且零命中 ⇒ 不拼 `No matches found`（搜索根本没跑完，那是误导）。
+    /// `stop != Eof` 且零命中 ⇒ 不拼 `没有匹配`（搜索根本没跑完，那是误导）。
     #[cfg(unix)]
     #[tokio::test]
     async fn test_grep_aborted_run_does_not_claim_no_matches() {
@@ -972,12 +970,12 @@ mod tests {
 
         assert!(!result.is_error, "被我们自己杀掉不是错误");
         assert!(
-            !result.content.contains("No matches found"),
+            !result.content.contains("没有匹配"),
             "被中止时不得声称「无命中」；实际：{}",
             brief(&result.content)
         );
         assert!(
-            result.content.contains("Search aborted"),
+            result.content.contains("搜索被中止"),
             "实际：{}",
             brief(&result.content)
         );
@@ -1031,7 +1029,7 @@ mod tests {
 
         assert!(!result.is_error, "{}", brief(&result.content));
         assert!(
-            result.content.contains("1MB output limit reached"),
+            result.content.contains("1MB 输出上限已达"),
             "上限必须显式报出（判定依据是 stdout.len()，不是 stop == Cap）；实际：{}",
             brief(&result.content)
         );
@@ -1128,14 +1126,14 @@ mod tests {
         assert!(
             result
                 .content
-                .contains("3 matches found; showing 2. Use limit=4 for more"),
+                .contains("找到 3 处匹配；只显示 2 处。用 limit=4 看更多"),
             "截断必须显式报出；实际：{}",
             brief(&result.content)
         );
         assert!(
             !result
                 .content
-                .contains("Raising `limit` will not return more"),
+                .contains("调大 `limit` 不会返回更多"),
             "仅 limit 触发时加大 limit 有效，不得说它无用；实际：{}",
             brief(&result.content)
         );
@@ -1169,8 +1167,8 @@ mod tests {
         assert_eq!(
             tail,
             format!(
-                "2 matches found; showing 1. Use limit=2 for more. \
-                 Some lines truncated to {} chars. Use the read tool to see full lines]",
+                "找到 2 处匹配；只显示 1 处。用 limit=2 看更多. \
+                 有些行被截到 {} 字符。用 read 工具看完整行]",
                 ys_tool::GREP_MAX_LINE_CHARS
             ),
             "两条 notice 必须用 `. ` 连接；实际：{}",
@@ -1330,7 +1328,7 @@ mod tests {
             "无命中不是错误；实际：{}",
             brief(&result.content)
         );
-        assert_eq!(result.content.trim(), "No matches found");
+        assert_eq!(result.content.trim(), "没有匹配");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1397,17 +1395,17 @@ mod tests {
             body_text.lines().count()
         );
         assert!(
-            notices.contains("Truncated") && notices.contains("Narrow the search"),
+            notices.contains("已截断") && notices.contains("收窄搜索"),
             "截断 notice 必须带收窄指引；实际：{notices}"
         );
         // 字节截断下加大 limit 拿不到更多：不得给出这条错误建议。
         assert!(
-            !notices.contains("Use limit="),
+            !notices.contains("用 limit="),
             "字节截断时不得再建议加大 limit；实际：{notices}"
         );
         assert!(
-            notices.contains("100 matches found")
-                && notices.contains("Raising `limit` will not return more"),
+            notices.contains("找到 100 处匹配")
+                && notices.contains("调大 `limit` 不会返回更多"),
             "合并 notice 必须报出总数并说明加大 limit 无收益；实际：{notices}"
         );
         assert!(
@@ -1444,12 +1442,12 @@ mod tests {
         .await;
         assert!(!big.is_error, "{}", brief(&big.content));
         assert!(
-            big.content.contains("result is large"),
+            big.content.contains("结果很大"),
             "大结果应带软阈值提示：{}",
             brief(&big.content)
         );
         assert!(
-            !big.content.contains("Truncated"),
+            !big.content.contains("已截断"),
             "软提示不应与硬截断共存：{}",
             brief(&big.content)
         );
@@ -1469,7 +1467,7 @@ mod tests {
         let rg_small = fake_bin(&small_dir, "rg", &small_body);
         let small = call(&rg_tool(&rg_small, &small_dir), json!({ "pattern": "hit" })).await;
         assert!(
-            !small.content.contains("result is large"),
+            !small.content.contains("结果很大"),
             "小结果不得带软阈值提示：{}",
             brief(&small.content)
         );
@@ -1507,11 +1505,11 @@ mod tests {
             brief(&result.content)
         );
         for forbidden in [
-            "Use limit=",
-            "matches found",
-            "Raising `limit`",
-            "Truncated",
-            "result is large",
+            "用 limit=",
+            "处匹配",
+            "调大 `limit`",
+            "已截断",
+            "结果很大",
         ] {
             assert!(
                 !result.content.contains(forbidden),
@@ -1546,7 +1544,7 @@ mod tests {
         .await;
         assert!(!result.is_error, "{}", brief(&result.content));
         assert!(
-            result.content.contains("context capped to 5"),
+            result.content.contains("context 已被限到 5"),
             "应报出 context 被钳制：{}",
             brief(&result.content)
         );

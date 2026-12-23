@@ -8,8 +8,8 @@ use ys_core::{ContentBlock, Message, Role, Usage};
 use ys_model::{Model, ModelRequest};
 
 /// 摘要文本的包裹标记（一条 `Role::User` 角色的摘要 checkpoint）。
-const SUMMARY_OPEN: &str = "[Context Summary]";
-const SUMMARY_CLOSE: &str = "[/Context Summary]";
+const SUMMARY_OPEN: &str = "[上下文摘要]";
+const SUMMARY_CLOSE: &str = "[/上下文摘要]";
 
 /// 切分计划：纯数据，可逐字段构造（测试与调用方靠它对齐索引）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,7 +244,7 @@ async fn generate_summary(
     let text = if text.trim().is_empty() {
         let fallback = sink.take_thinking();
         if fallback.trim().is_empty() {
-            return Err(CompactError::Summarize("the model returned no text".into()));
+            return Err(CompactError::Summarize("模型没有返回任何文本".into()));
         }
         fallback
     } else {
@@ -673,7 +673,7 @@ mod tests {
             .await
             .expect_err("既无正文又无思考时必须失败");
         assert!(
-            err.to_string().contains("no text"),
+            err.to_string().contains("没有返回任何文本"),
             "错误信息应说明「没有文本」，实际：{err}"
         );
     }
@@ -964,7 +964,7 @@ mod tests {
             }],
         };
         let merged =
-            merge_summary_into(&tool_result, "[Context Summary]\n摘要\n[/Context Summary]");
+            merge_summary_into(&tool_result, "[上下文摘要]\n摘要\n[/上下文摘要]");
 
         assert_eq!(merged.role, Role::User);
         assert_eq!(merged.content.len(), 2, "原块保留 + 摘要块前置");
@@ -1036,7 +1036,7 @@ mod tests {
         let last = req.messages.last().expect("应有消息");
         assert_eq!(last.role, Role::User, "摘要指令必须是 user 消息");
         assert!(
-            text_of(last).contains("## Goal"),
+            text_of(last).contains("## 目标"),
             "末尾 user 消息应含摘要指令（七节骨架）：{:?}",
             text_of(last)
         );

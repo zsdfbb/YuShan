@@ -29,13 +29,13 @@ impl Tool for LsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "ls",
-            "List directory contents. Sorted case-insensitively; directories end with '/'; dotfiles \
-             included. Returns at most `limit` entries (default 500), capped at 2000 lines / 50KB.",
+            "列出目录内容。不区分大小写排序；目录以 '/' 结尾；含隐藏文件。\
+             最多返回 `limit` 条（默认 500），上限 2000 行 / 50KB。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Directory to list (default: the workspace root). Relative paths resolve against the workspace root." },
-                    "limit": { "type": "number", "description": "Maximum number of entries to return (default: 500)" }
+                    "path": { "type": "string", "description": "要列出的目录（默认是 workspace 根）。相对路径相对 workspace 根解析。" },
+                    "limit": { "type": "number", "description": "最多返回多少条（默认 500）" }
                 }
             }),
         )
@@ -58,14 +58,14 @@ impl Tool for LsTool {
             Ok(meta) => meta,
             Err(e) => {
                 return Ok(attach_notice(
-                    error_result(format!("Path not found: {} ({e})", dir.display())),
+                    error_result(format!("路径不存在：{}（{e}）", dir.display())),
                     path_notice.as_deref(),
                 ));
             }
         };
         if !meta.is_dir() {
             return Ok(attach_notice(
-                error_result(format!("Not a directory: {}", dir.display())),
+                error_result(format!("不是目录：{}", dir.display())),
                 path_notice.as_deref(),
             ));
         }
@@ -74,7 +74,7 @@ impl Tool for LsTool {
             Ok(entries) => entries,
             Err(e) => {
                 return Ok(attach_notice(
-                    error_result(format!("Cannot read directory {}: {e}", dir.display())),
+                    error_result(format!("无法读取目录 {}：{e}", dir.display())),
                     path_notice.as_deref(),
                 ));
             }
@@ -106,18 +106,18 @@ impl Tool for LsTool {
         let mut notices: Vec<String> = Vec::new();
         if limit_reached {
             notices.push(format!(
-                "{limit} entries limit reached. Use limit={} for more",
+                "已达 {limit} 条上限。用 limit={} 看更多",
                 limit.saturating_mul(2)
             ));
         }
         if scan_capped {
             notices.push(format!(
-                "Directory scan stopped after {SCAN_CAP} entries; results may be incomplete"
+                "目录扫描在 {SCAN_CAP} 条后停止；结果可能不完整"
             ));
         }
         if truncated.hit.is_some() {
             notices.push(format!(
-                "Truncated {} lines, showing first {}",
+                "已截断 {} 行，只显示前 {}",
                 truncated.total_lines - truncated.shown_lines,
                 truncated.shown_lines
             ));
@@ -230,7 +230,7 @@ mod tests {
         assert!(
             absolute
                 .content
-                .contains("ls: this path is inside the workspace root"),
+                .contains("ls：这个路径就在 workspace 根内"),
             "content = {}",
             brief(&absolute.content)
         );
@@ -238,7 +238,7 @@ mod tests {
 
         let relative = call(&tool, json!({ "path": "sub" })).await;
         assert!(
-            !relative.content.contains("workspace root"),
+            !relative.content.contains("就在 workspace 根内"),
             "相对路径不应触发注记；content = {}",
             brief(&relative.content)
         );
@@ -285,7 +285,7 @@ mod tests {
         assert!(
             result
                 .content
-                .contains("2 entries limit reached. Use limit=4 for more"),
+                .contains("已达 2 条上限。用 limit=4 看更多"),
             "实际：{}",
             brief(&result.content)
         );
@@ -304,7 +304,7 @@ mod tests {
         let missing = call(&tool, json!({ "path": "nope" })).await;
         assert!(missing.is_error);
         assert!(
-            missing.content.contains("Path not found"),
+            missing.content.contains("路径不存在"),
             "实际：{}",
             brief(&missing.content)
         );
@@ -312,7 +312,7 @@ mod tests {
         let file = call(&tool, json!({ "path": "a.txt" })).await;
         assert!(file.is_error);
         assert!(
-            file.content.contains("Not a directory"),
+            file.content.contains("不是目录"),
             "实际：{}",
             brief(&file.content)
         );
@@ -333,7 +333,7 @@ mod tests {
         let at_cap = call(&tool, json!({ "limit": 100_000 })).await;
         assert!(!at_cap.is_error, "{}", brief(&at_cap.content));
         assert!(
-            !at_cap.content.contains("Directory scan stopped"),
+            !at_cap.content.contains("目录扫描在"),
             "恰好 20000 条不该报扫描上限；实际：{}",
             brief(&at_cap.content)
         );
@@ -345,7 +345,7 @@ mod tests {
         assert!(
             over_cap
                 .content
-                .contains("Directory scan stopped after 20000 entries"),
+                .contains("目录扫描在 20000 条后停止"),
             "超过扫描上限必须显式报出；实际：{}",
             brief(&over_cap.content)
         );

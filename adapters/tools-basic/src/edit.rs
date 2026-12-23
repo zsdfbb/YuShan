@@ -520,11 +520,11 @@ struct EditNotice {
 }
 
 fn not_found_error(path: &str, index: usize, total: usize, old_text: &str) -> ToolError {
-    let guidance = "oldText must match exactly including all whitespace and newlines";
+    let guidance = "oldText 必须完全匹配，包括所有空白和换行";
     ToolError::Execution(if total == 1 {
-        format!("oldText not found in {path}: {old_text:?} ({guidance})")
+        format!("在 {path} 里没找到 oldText：{old_text:?}（{guidance}）")
     } else {
-        format!("edits[{index}] not found in {path}: {old_text:?} ({guidance})")
+        format!("edits[{index}] 在 {path} 里没找到：{old_text:?}（{guidance}）")
     })
 }
 
@@ -537,46 +537,45 @@ fn duplicate_error(
 ) -> ToolError {
     ToolError::Execution(if total == 1 {
         format!(
-            "oldText matches {occurrences} times in {path}, must match exactly once: {old:?}. \
-             Add more surrounding context to make it unique."
+            "oldText 在 {path} 里匹配了 {occurrences} 次，必须恰好匹配一次：{old:?}。\
+             多带一点上下文让它唯一。"
         )
     } else {
         format!(
-            "edits[{index}] matches {occurrences} times in {path}, must match exactly once: {old:?}. \
-             Add more surrounding context to make it unique."
+            "edits[{index}] 在 {path} 里匹配了 {occurrences} 次，必须恰好匹配一次：{old:?}。\
+             多带一点上下文让它唯一。"
         )
     })
 }
 
 fn empty_old_text_error(path: &str, index: usize, total: usize) -> ToolError {
     ToolError::Execution(if total == 1 {
-        format!("oldText must not be empty in {path}")
+        format!("{path} 里的 oldText 不能为空")
     } else {
-        format!("edits[{index}].oldText must not be empty in {path}")
+        format!("{path} 里的 edits[{index}].oldText 不能为空")
     })
 }
 
 /// 归一化后为空的 needle 只由空白构成，无法定位：拒绝并给出可自修的提示，而不是挑第一处改。
 fn blank_old_text_error(path: &str, index: usize, total: usize, old: &str) -> ToolError {
     let guidance = format!(
-        "contains only whitespace ({old:?}), so it cannot identify a unique location. Include \
-         the surrounding non-blank text and retry"
+        "只含空白（{old:?}），无法定位到唯一位置。把周围的非空文本一起带上再试"
     );
     ToolError::Execution(if total == 1 {
-        format!("oldText in {path} {guidance}")
+        format!("{path} 里的 oldText {guidance}")
     } else {
-        format!("edits[{index}].oldText in {path} {guidance}")
+        format!("{path} 里的 edits[{index}].oldText {guidance}")
     })
 }
 
 fn no_change_error(path: &str, total: usize) -> ToolError {
     ToolError::Execution(if total == 1 {
         format!(
-            "No changes made to {path}: newText leaves the matched text identical. \
-             Check for special characters or a newText that repeats oldText."
+            "{path} 未做任何改动：newText 与匹配到的文本相同。\
+             检查特殊字符，或 newText 是否只是重复了 oldText。"
         )
     } else {
-        format!("No changes made to {path}: the replacements produced identical content.")
+        format!("{path} 未做任何改动：替换前后的内容完全相同。")
     })
 }
 
@@ -594,20 +593,19 @@ fn partial_cluster_error(
         .collect::<Vec<_>>()
         .join(" ");
     let subject = if total == 1 {
-        format!("oldText {old:?} in {path}")
+        format!("{path} 里的 oldText {old:?}")
     } else {
-        format!("edits[{index}].oldText {old:?} in {path}")
+        format!("{path} 里的 edits[{index}].oldText {old:?}")
     };
     ToolError::Execution(format!(
-        "{subject} matched only part of compatibility character {cluster:?} ({codepoints}) \
-         after NFKC expansion; include the whole character in oldText"
+        "{subject} 在 NFKC 展开后只匹配到兼容字符 {cluster:?}（{codepoints}）的一部分；\
+         请在 oldText 里写整个字符"
     ))
 }
 
 fn invalid_range_error(path: &str, edit_index: usize, start: usize, len: usize) -> ToolError {
     ToolError::Execution(format!(
-        "failed to apply edits in {path}: edits[{edit_index}] replacement range {start}..+{len} \
-         is invalid"
+        "在 {path} 应用编辑失败：edits[{edit_index}] 的替换区间 {start}..+{len} 无效"
     ))
 }
 
@@ -788,14 +786,14 @@ fn snippet(text: &str, max_bytes: usize) -> String {
 fn resolve_path(input: &Value, path_field: &str) -> Result<String, ToolError> {
     input[path_field]
         .as_str()
-        .ok_or_else(|| ToolError::InvalidInput(format!("missing '{path_field}'")))
+        .ok_or_else(|| ToolError::InvalidInput(format!("缺少 '{path_field}'")))
         .map(String::from)
 }
 
 /// 缺 `newText` 的错误：删除必须显式写成 `""`，否则模型漏字段会静默删掉内容。
 fn missing_new_text_error(subject: &str) -> ToolError {
     ToolError::InvalidInput(format!(
-        "{subject}: missing 'newText' (send \"\" to delete the matched text)"
+        "{subject}：缺少 'newText'（要删除匹配到的文本就发 \"\"）"
     ))
 }
 
@@ -804,7 +802,7 @@ fn parse_edit_object(value: &Value, index: usize) -> Result<(String, String), To
     let old = value
         .get("oldText")
         .and_then(Value::as_str)
-        .ok_or_else(|| ToolError::InvalidInput(format!("edits[{index}]: missing 'oldText'")))?;
+        .ok_or_else(|| ToolError::InvalidInput(format!("edits[{index}]：缺少 'oldText'")))?;
     let new = value
         .get("newText")
         .and_then(Value::as_str)
@@ -826,8 +824,7 @@ fn parse_edits(input: &Value) -> Result<Vec<(String, String)>, ToolError> {
         Some(Value::String(text)) => {
             let parsed: Value = serde_json::from_str(text).map_err(|e| {
                 ToolError::InvalidInput(format!(
-                    "'edits' is a string but not valid JSON: {e}. Send an array of \
-                     {{oldText, newText}} objects."
+                    "'edits' 是字符串但不是合法 JSON：{e}。请发一个 {{oldText, newText}} 对象数组。"
                 ))
             })?;
             match parsed {
@@ -839,7 +836,7 @@ fn parse_edits(input: &Value) -> Result<Vec<(String, String)>, ToolError> {
                 Value::Object(_) => edits.push(parse_edit_object(&parsed, 0)?),
                 other => {
                     return Err(ToolError::InvalidInput(format!(
-                        "'edits' JSON must be an array of {{oldText, newText}} objects, got {other}"
+                        "'edits' 的 JSON 必须是 {{oldText, newText}} 对象数组，收到 {other}"
                     )));
                 }
             }
@@ -847,7 +844,7 @@ fn parse_edits(input: &Value) -> Result<Vec<(String, String)>, ToolError> {
         Some(Value::Null) | None => {}
         Some(other) => {
             return Err(ToolError::InvalidInput(format!(
-                "'edits' must be an array of {{oldText, newText}} objects, got {other}"
+                "'edits' 必须是 {{oldText, newText}} 对象数组，收到 {other}"
             )));
         }
     }
@@ -863,7 +860,7 @@ fn parse_edits(input: &Value) -> Result<Vec<(String, String)>, ToolError> {
 
     if edits.is_empty() {
         return Err(ToolError::InvalidInput(
-            "'edits' must contain at least one {oldText, newText} replacement".into(),
+            "'edits' 至少要有一处 {oldText, newText} 替换".into(),
         ));
     }
 
@@ -877,21 +874,21 @@ impl Tool for EditTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "edit",
-            "Edit a file by replacing exact text. One call can make several replacements.",
+            "通过精确文本替换来编辑文件。一次调用可以做多处替换。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path to the file to edit. Relative paths resolve against the workspace root; use an absolute path only for files outside it." },
+                    "path": { "type": "string", "description": "要编辑的文件路径。相对路径相对 workspace 根解析；只有文件在 workspace 外时才用绝对路径。" },
                     "edits": {
-                        "description": "One or more targeted replacements. Every edits[].oldText is matched against the original file (not incrementally) and must match a unique, non-overlapping region. Merge nearby changes into one edit instead of emitting overlapping or nested ones.",
+                        "description": "一处或多处定向替换。每个 edits[].oldText 都在原文件上匹配（不是增量），且必须匹配唯一、不重叠的区域。把临近的改动合并成一次 edit，而不是发出重叠或嵌套的条目。",
                         "oneOf": [
                             {
                                 "type": "array",
                                 "items": {
                                     "type": "object",
                                     "properties": {
-                                        "oldText": { "type": "string", "description": "Exact text of exactly one targeted replacement; must be unique in the original file." },
-                                        "newText": { "type": "string", "description": "Replacement text for this targeted edit (\"\" deletes the matched text)." }
+                                        "oldText": { "type": "string", "description": "恰好一处定向替换的原文；必须在原文件中唯一。" },
+                                        "newText": { "type": "string", "description": "这处定向替换的替换文本（\"\" 表示删除匹配到的文本）。" }
                                     },
                                     "required": ["oldText", "newText"]
                                 }
@@ -906,8 +903,8 @@ impl Tool for EditTool {
                             }
                         ]
                     },
-                    "oldText": { "type": "string", "description": "Legacy: text to find" },
-                    "newText": { "type": "string", "description": "Legacy: replacement text" }
+                    "oldText": { "type": "string", "description": "旧版：要查找的文本" },
+                    "newText": { "type": "string", "description": "旧版：替换文本" }
                 },
                 "required": ["path"]
             }),
@@ -922,7 +919,7 @@ impl Tool for EditTool {
         let abs_path = self.workspace.join(&path);
         let raw_content = tokio::fs::read_to_string(&abs_path)
             .await
-            .map_err(|e| ToolError::Execution(format!("Failed to read {path}: {e}")))?;
+            .map_err(|e| ToolError::Execution(format!("读取 {path} 失败：{e}")))?;
 
         let (had_bom, content) = split_bom(&raw_content);
         let ending = detect_line_ending(content);
@@ -943,7 +940,7 @@ impl Tool for EditTool {
 
         tokio::fs::write(&abs_path, final_content.as_bytes())
             .await
-            .map_err(|e| ToolError::Execution(format!("Failed to write {path}: {e}")))?;
+            .map_err(|e| ToolError::Execution(format!("写入 {path} 失败：{e}")))?;
 
         // 归一化命中与被吞的行尾空白必须在结果里说明，否则模型会基于「精确命中」的错误假设继续改文件。
         let total = edits.len();
@@ -955,20 +952,19 @@ impl Tool for EditTool {
                 format!("edit: edits[{}]", notice.edit_index)
             };
             notices.push(format!(
-                "{label}: matched {:?} by normalizing whitespace and quotes (not an exact match)",
+                "{label}: 经归一化空白与引号后匹配到 {:?}（不是精确命中）",
                 notice.matched
             ));
             // 每个被吞的行尾空白各报一条：合并成一条会把两行的空白拼成一串，误报成同一个位置
             for removed in &notice.removed_whitespace {
                 notices.push(format!(
-                    "{label}: also removed trailing whitespace {removed:?} at the end of a \
-                     matched line"
+                    "{label}: 同时移除了命中行末尾的空白 {removed:?}"
                 ));
             }
         }
 
         let mut tool_result = ToolResult::text(
-            format!("Successfully replaced {} block(s) in {path}.", edits.len()),
+            format!("已在 {path} 替换 {} 处。", edits.len()),
             false,
         );
         ys_tool::append_notices(&mut tool_result.content, &notices);
@@ -1048,7 +1044,11 @@ mod tests {
         let result = tool.call(input, make_ctx()).await.unwrap();
 
         assert!(!result.is_error);
-        assert!(result.content.contains("1 block"));
+        assert!(
+            result.content.contains("替换 1 处"),
+            "content = {}",
+            result.content
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello rust");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1074,7 +1074,7 @@ mod tests {
         assert!(
             result
                 .content
-                .contains("edit: this path is inside the workspace root"),
+                .contains("edit：这个路径就在 workspace 根内"),
             "content = {}",
             result.content
         );
@@ -1187,7 +1187,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "bye");
         // 归一化命中必须在结果里说明，模型才知道自己没精确命中
         assert!(
-            result.content.contains("normaliz"),
+            result.content.contains("归一化"),
             "content = {}",
             result.content
         );
@@ -1275,10 +1275,10 @@ mod tests {
                 "path": "rejected.txt",
                 "edits": [{ "oldText": "a b", "newText": "Z" }]
             }),
-            "2 times",
+            "匹配了 2 次",
         )
         .await;
-        assert!(message.contains("must match exactly once"), "{message}");
+        assert!(message.contains("必须恰好匹配一次"), "{message}");
     }
 
     /// CRLF 文件编辑后不得出现 `\r\r`（先归一化到 LF 再按风格展开）。
@@ -1366,7 +1366,7 @@ mod tests {
                 "path": "rejected.txt",
                 "edits": [{ "oldText": "", "newText": "X" }]
             }),
-            "oldText must not be empty",
+            "oldText 不能为空",
         )
         .await;
     }
@@ -1390,7 +1390,7 @@ mod tests {
         assert!(message.contains("edits[1]"), "err = {message}");
     }
 
-    /// T5：替换后内容与原文相同 ⇒ 报 `No changes made`，不得谎报成功。
+    /// T5：替换后内容与原文相同 ⇒ 报「未做任何改动」，不得谎报成功。
     #[tokio::test]
     async fn identical_replacement_is_rejected() {
         expect_rejected(
@@ -1399,7 +1399,7 @@ mod tests {
                 "path": "rejected.txt",
                 "edits": [{ "oldText": "hello", "newText": "hello" }]
             }),
-            "No changes made",
+            "未做任何改动",
         )
         .await;
     }
@@ -1413,7 +1413,7 @@ mod tests {
                 "path": "rejected.txt",
                 "edits": [{ "oldText": "foo bar", "newText": "foo bar" }]
             }),
-            "No changes made",
+            "未做任何改动",
         )
         .await;
     }
@@ -1487,11 +1487,11 @@ mod tests {
                 "path": "rejected.txt",
                 "edits": [{ "oldText": "   ", "newText": "_" }]
             }),
-            "3 times",
+            "匹配了 3 次",
         )
         .await;
-        assert!(message.contains("must match exactly once"), "{message}");
-        assert!(!message.contains("contains only whitespace"), "{message}");
+        assert!(message.contains("必须恰好匹配一次"), "{message}");
+        assert!(!message.contains("只含空白"), "{message}");
     }
 
     /// 精确 miss 且归一化后为空 ⇒ 无法定位，报「只有空白」并给出可自修提示。
@@ -1503,7 +1503,7 @@ mod tests {
                 "path": "rejected.txt",
                 "edits": [{ "oldText": "\t", "newText": "    " }]
             }),
-            "contains only whitespace",
+            "只含空白",
         )
         .await;
     }
@@ -1517,7 +1517,7 @@ mod tests {
                 "path": "rejected.txt",
                 "edits": [{ "oldText": "\u{200B}", "newText": "-" }]
             }),
-            "3 times",
+            "匹配了 3 次",
         )
         .await;
     }
@@ -1546,7 +1546,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "P\np\nZ\n");
         // 精确命中的那条不应被报成归一化命中
         assert_eq!(
-            result.content.matches("normaliz").count(),
+            result.content.matches("经归一化空白与引号后匹配到").count(),
             1,
             "{}",
             result.content
@@ -1577,7 +1577,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            result.content.matches("normaliz").count(),
+            result.content.matches("经归一化空白与引号后匹配到").count(),
             2,
             "{}",
             result.content
@@ -1609,7 +1609,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            result.content.matches("normaliz").count(),
+            result.content.matches("经归一化空白与引号后匹配到").count(),
             1,
             "{}",
             result.content
@@ -1747,7 +1747,7 @@ mod tests {
                 "path": "rejected.txt",
                 "edits": [{ "oldText": "    value", "newText": "other" }]
             }),
-            "not found",
+            "没找到 oldText",
         )
         .await;
     }
@@ -1823,7 +1823,7 @@ mod tests {
         expect_rejected(
             "keep me\n",
             json!({ "path": "rejected.txt", "edits": "not json at all" }),
-            "not valid JSON",
+            "不是合法 JSON",
         )
         .await;
     }
@@ -1834,7 +1834,7 @@ mod tests {
         expect_rejected(
             "keep me\n",
             json!({ "path": "rejected.txt", "edits": [] }),
-            "at least one",
+            "至少要有一处",
         )
         .await;
     }
@@ -1845,7 +1845,7 @@ mod tests {
         expect_rejected(
             "keep me\n",
             json!({ "path": "rejected.txt", "edits": null }),
-            "at least one",
+            "至少要有一处",
         )
         .await;
     }
@@ -1856,7 +1856,7 @@ mod tests {
         expect_rejected(
             "keep me\n",
             json!({ "path": "rejected.txt", "edits": 42 }),
-            "must be an array",
+            "必须是 {oldText, newText} 对象数组",
         )
         .await;
     }
@@ -1867,7 +1867,7 @@ mod tests {
         expect_rejected(
             "keep me\n",
             json!({ "path": "rejected.txt", "edits": ["b"] }),
-            "missing 'oldText'",
+            "缺少 'oldText'",
         )
         .await;
     }
@@ -1881,7 +1881,7 @@ mod tests {
                 "path": "rejected.txt",
                 "edits": [{ "oldText": "keep" }]
             }),
-            "missing 'newText'",
+            "缺少 'newText'",
         )
         .await;
     }
@@ -1895,7 +1895,7 @@ mod tests {
                 "path": "rejected.txt",
                 "oldText": "keep"
             }),
-            "missing 'newText'",
+            "缺少 'newText'",
         )
         .await;
     }
@@ -1994,12 +1994,12 @@ mod tests {
                     "path": "rejected.txt",
                     "edits": [{ "oldText": old, "newText": new }]
                 }),
-                "matched only part of compatibility character",
+                "在 NFKC 展开后只匹配到兼容字符",
             )
             .await;
             assert!(message.contains(code), "{message}");
             assert!(
-                message.contains("include the whole character in oldText"),
+                message.contains("请在 oldText 里写整个字符"),
                 "{message}"
             );
         }
@@ -2051,7 +2051,7 @@ mod tests {
         assert!(
             result
                 .content
-                .contains("also removed trailing whitespace \"  \""),
+                .contains("同时移除了命中行末尾的空白 \"  \""),
             "content = {}",
             result.content
         );
@@ -2077,9 +2077,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "X  \nbaz\n");
-        assert!(result.content.contains("normaliz"), "{}", result.content);
+        assert!(result.content.contains("经归一化空白与引号后匹配到"), "{}", result.content);
         assert!(
-            !result.content.contains("also removed trailing whitespace"),
+            !result.content.contains("同时移除了命中行末尾的空白"),
             "content = {}",
             result.content
         );
@@ -2109,7 +2109,7 @@ mod tests {
             "intro  \nBODY\nbody\n"
         );
         assert!(
-            !result.content.contains("also removed trailing whitespace"),
+            !result.content.contains("同时移除了命中行末尾的空白"),
             "content = {}",
             result.content
         );
@@ -2250,7 +2250,7 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "ab\n");
         // 精确命中 ⇒ 不该带归一化 notice
-        assert!(!result.content.contains("normaliz"), "{}", result.content);
+        assert!(!result.content.contains("经归一化空白与引号后匹配到"), "{}", result.content);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2306,7 +2306,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 空文件：任何 oldText 都找不到，报 not found 而不是 panic。
+    /// 空文件：任何 oldText 都找不到，报「没找到」而不是 panic。
     #[tokio::test]
     async fn empty_file_reports_not_found() {
         expect_rejected(
@@ -2315,7 +2315,7 @@ mod tests {
                 "path": "rejected.txt",
                 "edits": [{ "oldText": "x", "newText": "y" }]
             }),
-            "not found",
+            "没找到 oldText",
         )
         .await;
     }
@@ -2355,7 +2355,7 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "\u{201C}a\u{201D}  \nKEY\n\u{3000}b\u{3000}\n"
         );
-        assert!(!result.content.contains("normaliz"), "{}", result.content);
+        assert!(!result.content.contains("经归一化空白与引号后匹配到"), "{}", result.content);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -429,7 +429,7 @@ fn truncated_tool_batch_is_never_executed() {
     assert!(
         error_results.iter().all(|p| {
             let content = p["result"]["content"].as_str().unwrap_or_default();
-            content.to_lowercase().contains("truncated")
+            content.contains("截断")
         }),
         "被作废的工具结果应说明是截断所致，实得：{error_results:?}"
     );
@@ -501,7 +501,7 @@ fn truncated_text_turn_continues_to_completion() {
     // ── 断言 4：第 2 次请求确实带上了续写催促（回喂生效，不是靠别的路径巧合续跑）──
     let second_body = server.request_body(1);
     assert!(
-        second_body.contains("cut off by the output token limit"),
+        second_body.contains("被输出 token"),
         "第 2 次请求应含续写催促文案（证明 TRUNCATED_CONTINUE_PROMPT 回喂给了模型）\n\
          第二次请求 body:\n{second_body}"
     );

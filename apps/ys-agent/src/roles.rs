@@ -25,7 +25,7 @@ struct BuiltinRole {
 /// 内置主 agent 的唯一来源：不进磁盘扫描结果，磁盘同名目录不得覆盖它。
 const BUILTIN_ROLES: &[BuiltinRole] = &[BuiltinRole {
     name: "plan",
-    description: "Read-only planner: investigate and produce a plan without changing files",
+    description: "只读规划者：调查并产出计划，不改文件",
     tools: &[
         "read",
         "bash",
@@ -42,21 +42,21 @@ const BUILTIN_ROLES: &[BuiltinRole] = &[BuiltinRole {
 }];
 
 /// `plan` 的角色正文：只写代码读不出来的约束（怎么交付计划）；沙箱那一句由 [`prompt_body`] 按真实档位追加。
-const PLAN_PROMPT: &str = "You are the `plan` agent: you investigate and produce a plan, you do not execute it.\n\n\
-Constraints of this role:\n\
-- You cannot modify files in the workspace: `write` and `edit` are not available.\n\
-- You cannot dispatch subagents (`subagent_async` is not available), and `remember` is not\n\
-  available either — its target file lives inside the workspace.\n\n\
-How to work:\n\
-1. Read the relevant code, `git diff`, `git log` to understand the current state.\n\
-2. State the plan as text: ordered steps, each naming the file or symbol it touches.\n\
-3. End by telling the user to run `/agent general` (or press Shift+Tab) when they are ready\n\
-   for the plan to be executed.\n";
+const PLAN_PROMPT: &str = "你是 `plan` agent：你调查并产出一份计划，不执行它。\n\n\
+本角色的约束：\n\
+- 你不能修改工作区里的文件：`write` 和 `edit` 不可用。\n\
+- 你不能派发子 agent（`subagent_async` 不可用），`remember` 也不可用 ——\n  它的目标文件在工作区内。\n\n\
+怎么工作：\n\
+1. 读相关代码、`git diff`、`git log` 弄清当前状态。\n\
+2. 用文本陈述计划：有序步骤，每一步点名它要改的文件或符号。\n\
+3. 结尾告诉用户可以跑 `/agent general`（或按 Shift+Tab）来执行这份计划。\n";
 
 /// 有沙箱时的补充约束：`bash` 被 `ro` 挡住，这正常。
-const SANDBOX_ON_NOTE: &str = "Shell commands run in a read-only sandbox over the workspace (`/tmp` is writable). A denied write means the sandbox is working, not that a tool is broken.";
+const SANDBOX_ON_NOTE: &str =
+    "Shell 命令在工作区的只读沙箱里跑（`/tmp` 可写）。写操作被拒说明沙箱在工作，不是工具坏了。";
 /// 无沙箱时的补充约束：`bash` 不再被拦，得靠模型自己不去写。
-const SANDBOX_OFF_NOTE: &str = "No sandbox is active in this session, so `bash` can modify the workspace — do not use it to write, edit or delete files.";
+const SANDBOX_OFF_NOTE: &str =
+    "本会话没有开启沙箱，所以 `bash` 能修改工作区 —— 不要用它写、改或删文件。";
 
 /// 角色的**实际**提示正文：沙箱状态是装配期事实，按它会话地说（`plan` 的 `ro` 压过 off，但真拿不到沙箱时仍要讲实话）。
 pub fn prompt_body(def: &RoleDef, has_sandbox: bool) -> String {
@@ -198,7 +198,7 @@ pub fn agent_list(defs: &[RoleDef]) -> Vec<(String, String)> {
 }
 
 /// `general` 的描述（内置，无磁盘定义可读）。
-const GENERAL_DESCRIPTION: &str = "General-purpose coding agent (read and modify the workspace)";
+const GENERAL_DESCRIPTION: &str = "通用编程 agent（可读写工作区）";
 
 /// 可选角色清单：`["general", <自定义名按名升序>]`。
 pub fn available(defs: &[RoleDef]) -> Vec<String> {

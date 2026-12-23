@@ -64,7 +64,7 @@ pub fn assemble_from_head_tail(
         lines.push(trimmed.head.clone());
     }
     if trimmed.omitted_lines > 0 {
-        lines.push(format!("[... {} lines omitted ...]", trimmed.omitted_lines));
+        lines.push(format!("[... 省略 {} 行 ...]", trimmed.omitted_lines));
     }
     if !trimmed.tail.is_empty() {
         lines.push(trimmed.tail.clone());
@@ -80,7 +80,7 @@ pub fn assemble_from_head_tail(
         lines.push(note.to_string());
     }
     lines.push(format!(
-        "[{BG_PREFIX}] full output: {}",
+        "[{BG_PREFIX}] 完整输出：{}",
         output_path.display()
     ));
 
@@ -108,12 +108,12 @@ pub fn render_completion(c: &BgCompletion) -> Message {
     };
     let verdict = match c.state {
         BgState::Exited(Some(code)) => {
-            format!("finished (exit {code}) in {:.1}s", c.elapsed.as_secs_f64())
+            format!("已结束（退出码 {code}），耗时 {:.1}s", c.elapsed.as_secs_f64())
         }
         // `None` = 被信号杀死（不是 harness 杀的）；信号号不在本类型里，只陈述死于信号这件事。
         BgState::Exited(None) => {
             format!(
-                "terminated by a signal after {:.1}s (not by the harness)",
+                "被信号终止，存活 {:.1}s（不是 harness 杀的）",
                 c.elapsed.as_secs_f64()
             )
         }
@@ -124,18 +124,18 @@ pub fn render_completion(c: &BgCompletion) -> Message {
                 .unwrap_or(0);
             if size >= crate::background::BgLimits::default().max_output_bytes {
                 format!(
-                    "killed: output exceeded {} (harness limit)",
+                    "被杀死：输出超过 {}（harness 上限）",
                     format_bytes(size)
                 )
             } else {
                 format!(
-                    "killed after {:.0}s (harness limit)",
+                    "存活 {:.0}s 后被杀（harness 上限）",
                     c.elapsed.as_secs_f64()
                 )
             }
         }
         // 已终态才会被投递；这里只是防守（不与 `BgState` 的其它分支矛盾）。
-        BgState::Running => format!("still running after {:.1}s", c.elapsed.as_secs_f64()),
+        BgState::Running => format!("仍在运行，已持续 {:.1}s", c.elapsed.as_secs_f64()),
     };
     lines.push(format!("[{handle}] {command} — {verdict}"));
 
@@ -147,15 +147,15 @@ pub fn render_completion(c: &BgCompletion) -> Message {
                 && ht.omitted_bytes == 0
                 && ht.head.trim().is_empty() =>
         {
-            lines.push(format!("[{handle}] (no output)"));
+            lines.push(format!("[{handle}]（无输出）"));
         }
         Ok(ht) => {
             let assembled = assemble_from_head_tail(ht, &handle, &c.output_path, None);
             lines.push(assembled.content);
         }
         Err(_) => lines.push(format!(
-            "[{handle}] output no longer readable (removed by /new or eviction) — \
-             the command did run; only its captured output is gone"
+            "[{handle}] 输出文件已不可读（被 /new 或淘汰清掉了）—— \
+             命令确实跑过，丢的只是捕获的输出"
         )),
     }
 
@@ -277,7 +277,7 @@ mod tests {
             .expect("待交付提示行必须在结果里");
         let path = lines
             .iter()
-            .position(|line| line.contains("full output:"))
+            .position(|line| line.contains("完整输出："))
             .expect("必须有完整输出路径");
 
         assert!(
@@ -369,16 +369,16 @@ mod tests {
         let body = body_of(&render_completion(&completion));
         let first = body.lines().next().expect("正文至少有一行");
         assert!(
-            first.contains("finished (exit 0)"),
+            first.contains("已结束（退出码 0）"),
             "首行必须报出退码：{first}"
         );
-        assert!(first.contains("in 27.4s"), "首行必须报出耗时：{first}");
+        assert!(first.contains("耗时 27.4s"), "首行必须报出耗时：{first}");
         assert!(
             body.contains("build ok") && body.contains("2 warnings"),
             "正文必须含命令的全部输出：{body}"
         );
         assert!(
-            body.contains(&format!("full output: {}", path.display())),
+            body.contains(&format!("完整输出：{}", path.display())),
             "正文必须给出完整输出路径：{body}"
         );
 
@@ -410,7 +410,7 @@ mod tests {
         let body = body_of(&render_completion(&completion));
         let first = body.lines().next().expect("正文至少有一行");
         assert!(
-            first.contains("finished (exit 2)"),
+            first.contains("已结束（退出码 2）"),
             "首行必须报出真实退码：{first}"
         );
         assert!(
@@ -429,11 +429,11 @@ mod tests {
         let body = body_of(&render_completion(&completion));
         let first = body.lines().next().expect("正文至少有一行");
         assert!(
-            first.contains("terminated by a signal"),
+            first.contains("被信号终止"),
             "首行必须说清是被信号打死：{first}"
         );
         assert!(
-            !first.contains("finished (exit"),
+            !first.contains("已结束（退出码"),
             "信号致死不得被写成退码结论：{first}"
         );
 
@@ -448,11 +448,11 @@ mod tests {
         let body = body_of(&render_completion(&completion));
         let first = body.lines().next().expect("正文至少有一行");
         assert!(
-            first.contains("killed after 27s"),
+            first.contains("存活 27s 后被杀"),
             "首行必须说清是被 harness 杀掉并报出耗时：{first}"
         );
         assert!(
-            !body.contains("finished (exit"),
+            !body.contains("已结束（退出码"),
             "被杀不得被误报成退码结论：{body}"
         );
 
@@ -469,11 +469,11 @@ mod tests {
         let body = body_of(&render_completion(&completion));
         let first = body.lines().next().expect("正文至少有一行");
         assert!(
-            first.contains("output exceeded"),
+            first.contains("输出超过"),
             "首行必须归因为输出超限：{first}"
         );
         assert!(
-            !first.contains("killed after"),
+            !first.contains("后被杀"),
             "输出超限不得被写成存活上限：{first}"
         );
 
@@ -487,7 +487,7 @@ mod tests {
 
         let body = body_of(&render_completion(&completion));
         assert!(
-            body.contains("output no longer readable"),
+            body.contains("输出文件已不可读"),
             "文件不可读必须明说（不得给空正文）：{body}"
         );
         assert!(!body.trim().is_empty(), "不可读形态也必须有正文");
@@ -495,7 +495,7 @@ mod tests {
             body.lines()
                 .next()
                 .unwrap_or_default()
-                .contains("finished (exit 0)"),
+                .contains("已结束（退出码 0）"),
             "首行仍须报出结局（结果是真的，只是内容没了）：{body}"
         );
 
@@ -509,11 +509,11 @@ mod tests {
 
         let body = body_of(&render_completion(&completion));
         assert!(
-            body.contains("(no output)"),
+            body.contains("（无输出）"),
             "空输出必须说 `(no output)`：{body}"
         );
         assert!(
-            !body.contains("no longer readable"),
+            !body.contains("不可读"),
             "空输出不得被说成「不可读」：{body}"
         );
 

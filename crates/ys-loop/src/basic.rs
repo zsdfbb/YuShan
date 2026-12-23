@@ -19,49 +19,41 @@ use ys_tool::{Tool, ToolContext, ToolError, ToolRegistry};
 const MAX_CONSECUTIVE_ERRORS: u32 = 3;
 
 /// 被截断的那批工具调用的回喂话术：必须点明「没执行、别以为成功了」并给出下一步。
-const TRUNCATED_TOOL_NOTICE: &str = "tool call was NOT executed: the model response was truncated \
-     (output token limit reached). Re-issue this call with a smaller payload, or split it into \
-     several calls.";
+const TRUNCATED_TOOL_NOTICE: &str = "工具调用未被执行：模型响应被输出 token 限制截断。\
+     减小负载重新发出这个调用，或把它拆成多次调用。";
 
 /// 空响应的一次性催促话术；只在「无正文、无工具调用、且 `finish_reason == Stop`」时发一次，仍空才收 NoOutput。
-const EMPTY_RETRY_PROMPT: &str = "You produced no visible output (no text and no tool call). \
-     Respond now: either give your answer, or make a tool call — do not reply with only reasoning.";
+const EMPTY_RETRY_PROMPT: &str = "你没有产出任何可见内容（既无正文也无工具调用）。\
+     现在请回复：要么给出答案，要么发起一次工具调用 —— 不要只输出推理。";
 
 /// 纯文本被截断后续写一次的催促话术（回喂为一条 `User` 消息）：截断只代表这一轮没说完，不是回合结束。
-const TRUNCATED_CONTINUE_PROMPT: &str = "Your previous response was cut off by the output token \
-     limit before it finished — this was not the end of your turn. Continue from exactly where \
-     you left off; do not repeat what you already said. If you were about to make a tool call, \
-     make it now (use a smaller payload if it is large).";
+const TRUNCATED_CONTINUE_PROMPT: &str = "你的上一个回复被输出 token \
+     上限截断，还没说完 —— 这不是回合结束。从你停下的地方接着写；\
+     不要重复已经说过的内容。若是本来要发一个工具调用，现在就发（太大就减小负载）。";/// 「闷头干活」提醒（补进下一轮请求、不落 session）：点名连续调用次数与往返代价，只要一句话且禁止扩写。
+const NARRATION_NUDGE_PROMPT: &str = "你已经连着发了好几次工具调用，中间没对用户说一句话。\
+     每次调用都要花一整趟模型往返，所以沉默并不会让这件事变快 —— \
+     只是让用户看着什么都没发生。在你下一次工具调用之前，写一句话（最多 120 个字符）\
+     告诉用户你现在在做什么。就一句话 —— 不要解释理由，也不要复述已经找到的东西。";
 
-/// 「闷头干活」提醒（补进下一轮请求、不落 session）：点名连续调用次数与往返代价，只要一句话且禁止扩写。
-const NARRATION_NUDGE_PROMPT: &str = "You have run several tool calls in a row without saying \
-     anything to the user. Each call costs a full model round-trip, so silence does not make this \
-     faster — it only leaves the user watching nothing happen. Before your next tool call, write \
-     one short sentence (at most 120 characters) telling the user what you are doing right now. \
-     One sentence only — do not explain your reasoning and do not restate what you already found.";
-
-/// A4 批处理提醒（补进下一轮请求、不落 session）；纯常量不插值，末尾 `Keep dependent steps separate.` 是必需句。
-const BATCH_NUDGE_PROMPT: &str = "Harness hint: this turn has made many tool calls, and most \
-     messages carried only one. Every message is a full model round-trip. If the next lookups \
-     are independent of each other, cover them in one message or one call — `read` accepts \
-     `paths=[...]` and `grep` accepts `paths=[...]`, and independent read-only calls sent \
-     together run in parallel. Keep dependent steps separate.";
+/// A4 批处理提醒（补进下一轮请求、不落 session）；纯常量不插值，末尾 `把有依赖的步骤分开。` 是必需句。
+const BATCH_NUDGE_PROMPT: &str = "Harness 提示：本回合已经发了很多次工具调用，而大多数消息里只带了一个。\
+     每条消息都是一整趟模型往返。如果接下来几次查找彼此独立，\
+     就把它们放进一条消息或一次调用 —— `read` 接受 `paths=[...]`，`grep` 接受 `paths=[...]`，\
+     相互独立的只读调用一起发出时会并行执行。把有依赖的步骤分开。";
 
 /// A6 轮数软提醒：补进下一轮请求（不落 session、不中断回合），只要求汇报进展或收敛。
-const SOFT_ROUND_ADVICE: &str = "Harness hint: this turn has run for many rounds without \
-     converging. If you are still exploring, stop and report: what is done, what is blocked, and \
-     what you need from the user. Do not keep probing without telling the user where things stand.";
+const SOFT_ROUND_ADVICE: &str = "Harness 提示：本回合已经跑了很多轮还没收敛。\
+     若你还在探索，停下来汇报：做完了什么、卡在哪里、需要用户给什么。\
+     不要不告诉用户现状就一直试探。";
 
 /// 重复工具调用提醒（补进下一轮请求、不落 session）：点名同一调用已被跳过，要求换做法或汇报。
-const REPEAT_NUDGE_PROMPT: &str = "Harness hint: you have repeated the same tool call(s) with \
-     the same arguments in consecutive rounds, so this batch was NOT executed. Do not issue the \
-     identical call again — change the arguments, use another tool, or report what you found and \
-     what is blocking you. Repeating it will not produce a different result.";
+const REPEAT_NUDGE_PROMPT: &str = "Harness 提示：你在连续几轮里重复了相同的工具调用（参数也一样），\
+     所以这一批没有执行。不要再发同一个调用 —— 改参数、换一个工具，\
+     或汇报你找到了什么、卡在了什么上。重复一次不会得到不同的结果。";
 
 /// 被跳过的重复工具调用回喂的错误结果：必须点明没执行且已跳过，给出下一步。
-const REPEAT_TOOL_NOTICE: &str = "tool call skipped: identical to the previous batches. It was \
-     NOT executed and will not be — change the arguments, use another tool, or stop and report \
-     your findings.";
+const REPEAT_TOOL_NOTICE: &str = "工具调用已跳过：与之前那几批完全相同。它没有被执行，\
+     也不会被执行 —— 改参数、换一个工具，或停下来汇报你发现了什么。";
 
 /// A4 批处理提醒计数推进：累计调用数到阈值且 `tpr < 1.5` 则返回 `true` 并把阈值翻倍。
 fn advance_batch_nudge(
@@ -304,18 +296,18 @@ async fn call_one(
         Ok(Ok(r)) => r,
         Ok(Err(ToolError::Execution(msg))) => CoreToolResult::text(msg, true),
         Ok(Err(ToolError::InvalidInput(msg))) => {
-            CoreToolResult::text(format!("Invalid input: {msg}"), true)
+            CoreToolResult::text(format!("输入无效：{msg}"), true)
         }
         Ok(Err(ToolError::PermissionDenied(msg))) => {
-            CoreToolResult::text(format!("Permission denied: {msg}"), true)
+            CoreToolResult::text(format!("权限被拒：{msg}"), true)
         }
         Ok(Err(ToolError::Timeout(msg))) => {
-            CoreToolResult::text(format!("Tool timed out: {msg}"), true)
+            CoreToolResult::text(format!("工具超时：{msg}"), true)
         }
         Ok(Err(e)) => CoreToolResult::text(e.to_string(), true),
         Err(_elapsed) => CoreToolResult::text(
-            // 保留 `timed out` 子串（既有文案惯性），并补上工具名与生效预算。
-            format!("Tool '{tool_name}' timed out after {budget:?}"),
+            // 保留「超时」语义（模型靠它判断工具是不是挂了）。
+            format!("工具 '{tool_name}' 超时（预算 {budget:?}）"),
             true,
         ),
     }
@@ -557,14 +549,13 @@ mod steps {
             // 收卷轮指令优先级最高且作废三条提醒：同形保留 tools 以保前缀缓存，多带它们只会稀释「现在交卷」。
             if let Some(cause) = final_report {
                 let hint = match cause {
-                    FinalReportCause::MaxRounds => "the round budget for this task is exhausted",
-                    FinalReportCause::WallClock => "the time budget for this task is exhausted",
+                    FinalReportCause::MaxRounds => "本任务的回合预算已耗尽",
+                    FinalReportCause::WallClock => "本任务的时间预算已耗尽",
                 };
                 let text = format!(
-                    "{}\n\nHarness hint: {hint}. Stop investigating now — do not call any \
-                     more tools. Report what you already found: answer the question first, \
-                     then list the concrete findings you have (file:line and the fact), and \
-                     name anything you could not confirm. This is your final answer.",
+                    "{}\n\nHarness 提示：{hint}。现在停止调查 —— 不要再调用任何工具。\
+                     汇报你已找到的内容：先回答问题，然后列出你手上的具体发现\
+                     （file:line 与事实），并点名任何你没能确认的部分。这是你的最终回答。",
                     ctx.limits
                         .final_report_prompt
                         .as_deref()
@@ -986,7 +977,7 @@ mod steps {
                         ys_tool::ApprovalDecision::Approved => {}
                         ys_tool::ApprovalDecision::Denied { reason } => {
                             outcomes[idx] = Some(CoreToolResult::text(
-                                format!("operation denied: {reason}"),
+                                format!("操作被拒：{reason}"),
                                 true,
                             ));
                             continue;
@@ -1028,7 +1019,7 @@ mod steps {
                     )
                     .await
                 }
-                None => CoreToolResult::text(format!("tool not found: {tool_name}"), true),
+                None => CoreToolResult::text(format!("没找到工具：{tool_name}"), true),
             }
         }
 
@@ -1117,7 +1108,7 @@ mod steps {
                         // abort 探针必须放在 emit `ToolCall` 之前：被中止的调用连事件都不发，消费端不会看到「叫了但没执行」。
                         if ctx.boundary.as_ref().is_some_and(|b| b.is_aborted()) {
                             outcomes[i] = Some(CoreToolResult::text(
-                                "tool not executed: turn cancelled",
+                                "工具未执行：本回合已取消",
                                 true,
                             ));
                             continue;
@@ -1164,7 +1155,7 @@ mod steps {
                 Vec::with_capacity(tool_calls.len());
             for (idx, call) in tool_calls.iter().enumerate() {
                 let result = outcomes[idx].take().unwrap_or_else(|| {
-                    CoreToolResult::text(format!("tool not executed: {}", call.name), true)
+                    CoreToolResult::text(format!("工具未执行：{}", call.name), true)
                 });
 
                 // T11c：连续错误跟踪（按原始顺序更新）。
@@ -1658,11 +1649,11 @@ mod tests {
             .any(|e| matches!(e, AgentEvent::ContextCompacted { .. }))
     }
 
-    /// 会话里是否留下压缩摘要（`[Context Summary]` 标记）。
+    /// 会话里是否留下压缩摘要（`[上下文摘要]` 标记）。
     fn has_summary(session: &MemorySession) -> bool {
         session.messages().iter().any(|m| {
             m.content.iter().any(
-                |b| matches!(b, ContentBlock::Text { text } if text.contains("[Context Summary]")),
+                |b| matches!(b, ContentBlock::Text { text } if text.contains("[上下文摘要]")),
             )
         })
     }
@@ -2345,8 +2336,8 @@ mod tests {
             } => {
                 assert!(is_error, "声明超时应产生 is_error：{content}");
                 assert!(
-                    content.contains("timed out"),
-                    "文案应含 timed out：{content}"
+                    content.contains("超时"),
+                    "文案应含「超时」：{content}"
                 );
                 assert!(content.contains("slow"), "文案应含工具名：{content}");
             }
@@ -3647,7 +3638,7 @@ mod tests {
             } => {
                 assert!(*is_error, "作废的结果必须是 is_error（别让模型以为成功了）");
                 assert!(
-                    content.contains("truncated"),
+                    content.contains("截断"),
                     "回喂话术必须点明「被截断」，实际 = {content:?}"
                 );
             }
@@ -3683,7 +3674,7 @@ mod tests {
                 &registry,
                 &mut session,
                 &mut events,
-                limits_with_window(1000, 0),
+                limits_with_window(4000, 0),
             );
             BasicLoop
                 .run_turn(AgentInput::text("go"), &mut ctx)
@@ -3778,7 +3769,7 @@ mod tests {
                 &registry,
                 &mut session,
                 &mut events,
-                limits_with_window(1000, 0),
+                limits_with_window(4000, 0),
             );
             BasicLoop
                 .run_turn(AgentInput::text("go"), &mut ctx)
@@ -4281,13 +4272,13 @@ mod tests {
         assert_eq!(result.stop_reason, StopReason::Completed);
         assert_eq!(result.rounds, 2, "重试消耗一个 round");
         assert!(result.final_message.is_some(), "次轮有正文 ⇒ final_message");
-        // 会话里出现催促消息（Role::User + 文案含 "no visible output"）。
+        // 会话里出现催促消息（Role::User + 文案含「没有产出任何可见内容」）。
         assert!(
             session.messages().iter().any(|m| {
                 m.role == Role::User
                     && m.content
                         .iter()
-                        .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("no visible output")))
+                        .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("没有产出任何可见内容")))
             }),
             "应留下催促消息；session = {:?}",
             session.messages()
@@ -5937,16 +5928,16 @@ mod tests {
         }
     }
 
-    /// A4 文案契约：只陈述代价、不规定形状，末尾必须保留 `Keep dependent steps separate.`。
+    /// A4 文案契约：只陈述代价、不规定形状，末尾必须保留 `把有依赖的步骤分开。`。
     #[test]
     fn batch_nudge_prompt_contract() {
         assert!(
-            BATCH_NUDGE_PROMPT.ends_with("Keep dependent steps separate."),
+            BATCH_NUDGE_PROMPT.ends_with("把有依赖的步骤分开。"),
             "A4 提醒必须以 dependent-steps 约束收尾"
         );
         assert!(BATCH_NUDGE_PROMPT.contains("paths=[...]"));
-        assert!(BATCH_NUDGE_PROMPT.starts_with("Harness hint:"));
-        assert!(SOFT_ROUND_ADVICE.starts_with("Harness hint:"));
+        assert!(BATCH_NUDGE_PROMPT.starts_with("Harness 提示："));
+        assert!(SOFT_ROUND_ADVICE.starts_with("Harness 提示："));
     }
 
     /// A4 计数规则（纯函数）：未到阈值不触发；到阈值且 `tpr < 1.5` 才触发并翻倍；累计单调（多调用轮不清零）。

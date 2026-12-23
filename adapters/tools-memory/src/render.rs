@@ -106,9 +106,9 @@ fn header_line(hash: u64) -> String {
     )
 }
 
-/// 省略统计行：`- (+N more; grep <path>)`。
+/// 省略统计行：`- （+N 条未展示；用 grep 搜 <path>）`。
 fn omission_line(omitted: usize, path: &str) -> String {
-    format!("- (+{omitted} more; grep {})", omission_path(path))
+    format!("- （+{omitted} 条未展示；用 grep 搜 {}）", omission_path(path))
 }
 
 /// 省略行里的路径：控制字符折成空格、超长取尾部加 `…` —— 尾部才是模型要 `grep` 的文件名。
@@ -174,7 +174,7 @@ mod tests {
     fn entry_lines(block: &str) -> Vec<&str> {
         block
             .lines()
-            .filter(|line| line.starts_with("- ") && !line.starts_with("- (+"))
+            .filter(|line| line.starts_with("- ") && !line.starts_with("- （+"))
             .collect()
     }
 
@@ -299,7 +299,7 @@ mod tests {
     fn omission_line_keeps_a_normal_path_verbatim() {
         let block = index_block(&long_set());
         assert!(
-            block.contains(&format!("more; grep {MEMORY_PATH}")),
+            block.contains(&format!("条未展示；用 grep 搜 {MEMORY_PATH}")),
             "block = {block}"
         );
         assert!(!block.contains('…'));
@@ -311,7 +311,7 @@ mod tests {
         let entries = ten_thousand();
         let block = index_block(&entries);
         assert!(block.len() <= MAX_BLOCK_BYTES, "len = {}", block.len());
-        assert!(block.contains("more; grep"), "应写出省略统计行");
+        assert!(block.contains("条未展示；用 grep 搜"), "应写出省略统计行");
         assert!(!entry_lines(&block).is_empty());
     }
 
@@ -320,7 +320,7 @@ mod tests {
     fn m3_bounded_with_twenty_four_long_entries() {
         let block = index_block(&long_set());
         assert!(block.len() <= MAX_BLOCK_BYTES, "len = {}", block.len());
-        assert!(block.contains("more; grep"), "4 KB 先到 ⇒ 必须截断");
+        assert!(block.contains("条未展示；用 grep 搜"), "4 KB 先到 ⇒ 必须截断");
     }
 
     /// M3：省略行里的路径受独立上限约束 ⇒ 任意 `path` 都不突破 4 KB、不 panic。
@@ -351,9 +351,9 @@ mod tests {
         let path = format!("{}/MEMORY.md", "d".repeat(4990));
         let block = index_block_with_path(&long_set(), &path);
         assert!(block.len() <= MAX_BLOCK_BYTES, "len = {}", block.len());
-        assert!(block.contains("more; grep "), "block = {block}");
+        assert!(block.contains("条未展示；用 grep 搜 "), "block = {block}");
         assert!(
-            block.contains("MEMORY.md)"),
+            block.contains("MEMORY.md）"),
             "尾部的文件名必须留着：{block}"
         );
     }
@@ -365,7 +365,7 @@ mod tests {
         let block = index_block_with_path(&ten_thousand(), &path);
         assert!(block.len() <= MAX_BLOCK_BYTES, "len = {}", block.len());
         assert!(!entry_lines(&block).is_empty(), "block = {block}");
-        assert!(block.contains("more; grep "), "block = {block}");
+        assert!(block.contains("条未展示；用 grep 搜 "), "block = {block}");
     }
 
     /// M3 + M5：省略行里的路径不含控制字符 ⇒ 伪造不出第二条行。
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(entry_lines(&block).len(), 1, "block = {block}");
         assert_eq!(entry_lines(&block)[0], "- 甲 (ok)");
         assert!(
-            block.contains("(+1 more"),
+            block.contains("（+1 条未展示"),
             "省略行须如实报未渲条数：{block}"
         );
     }
@@ -410,7 +410,7 @@ mod tests {
             entry("bad(x", "丁"),
         ]);
         assert_eq!(entry_lines(&block).len(), 1, "block = {block}");
-        assert!(block.contains("(+3 more"), "block = {block}");
+        assert!(block.contains("（+3 条未展示"), "block = {block}");
     }
 
     /// O3：全部 `id` 非法 ⇒ 空串（与 M1 一致）。

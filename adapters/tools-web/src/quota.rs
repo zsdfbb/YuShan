@@ -281,7 +281,7 @@ fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("建目录失败：{e}"))?;
     }
     let name = path
         .file_name()
@@ -291,12 +291,12 @@ fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_file_name(format!("{name}.tmp-{}-{seq}", std::process::id()));
-    std::fs::write(&tmp, body).map_err(|e| format!("write tmp: {e}"))?;
+    std::fs::write(&tmp, body).map_err(|e| format!("写临时文件失败：{e}"))?;
     // 权限在 rename **之前**设好：rename 保留 inode 权限，之后无需再 chmod（少一次失败面）。
     restrict(&tmp)?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("rename: {e}")
+        format!("重命名失败：{e}")
     })
 }
 
@@ -304,7 +304,7 @@ fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
 fn restrict(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod: {e}"))
+        .map_err(|e| format!("设权限失败：{e}"))
 }
 
 #[cfg(not(unix))]

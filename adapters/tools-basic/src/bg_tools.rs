@@ -52,15 +52,14 @@ impl Tool for BashBgTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "bash_bg",
-            "Start a shell command in the background and get a handle back immediately; it keeps \
-             running while you do other work. The result is delivered to you automatically when it \
-             finishes — do NOT poll for it. Use it for commands that take more than a few seconds \
-             (test suites, builds); use bash for quick commands.",
+            "在后台启动一条 shell 命令，立刻拿到句柄；你继续做别的事时它照常跑。\
+             它跑完后结果会自动送到你面前 —— 不要 poll 它。适合耗时超过几秒的命令（测试、构建）；\
+             快命令用 bash。",
             json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command to execute" },
-                    "timeout": { "type": "number", "description": "Max lifetime in seconds (default 900, max 3600)" }
+                    "command": { "type": "string", "description": "要执行的 shell 命令" },
+                    "timeout": { "type": "number", "description": "最长存活秒数（默认 900，最大 3600）" }
                 },
                 "required": ["command"]
             }),
@@ -79,9 +78,9 @@ impl Tool for BashBgTool {
     async fn call(&self, input: Value, _ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let command = input["command"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidInput("missing 'command'".into()))?;
+            .ok_or_else(|| ToolError::InvalidInput("缺少 'command'".into()))?;
         if command.trim().is_empty() {
-            return Err(ToolError::InvalidInput("'command' is empty".into()));
+            return Err(ToolError::InvalidInput("'command' 不能为空".into()));
         }
         let timeout = input["timeout"].as_u64().map(Duration::from_secs);
         let session = self.session.get();
@@ -93,25 +92,25 @@ impl Tool for BashBgTool {
             .map_err(|error| match error {
                 // 文案只指向模型真能做的动作：模型面没有 kill 入口。
                 BgError::TooManyRunning { limit } => ToolError::Execution(format!(
-                    "[bash_bg] too many background commands are running ({limit}) — \
-                     wait for one to finish, then start another"
+                    "[bash_bg] 在跑的后台命令已达上限（{limit}）—— \
+                     等一条跑完再启另一条"
                 )),
                 // 表满 ⇒ 全部条目都在跑 ⇒ 同样只能等（腾出的条目由下次 start 淘汰）。
                 BgError::TableFull { limit } => ToolError::Execution(format!(
-                    "[bash_bg] background command table is full ({limit}) — \
-                     wait for one to finish, then start another"
+                    "[bash_bg] 后台命令表已满（{limit}）—— \
+                     等一条跑完再启另一条"
                 )),
                 BgError::Spawn { source, .. } => {
-                    ToolError::Execution(format!("[bash_bg] failed to start command: {source}"))
+                    ToolError::Execution(format!("[bash_bg] 启动命令失败：{source}"))
                 }
                 other => {
-                    ToolError::Execution(format!("[bash_bg] failed to start command: {other}"))
+                    ToolError::Execution(format!("[bash_bg] 启动命令失败：{other}"))
                 }
             })?;
 
         let snapshot = self.backgrounds.snapshot(handle, &session).ok_or_else(|| {
             ToolError::Execution(format!(
-                "[bash_bg] handle {} vanished right after start",
+                "[bash_bg] 句柄 {} 刚启动就消失了",
                 handle.label()
             ))
         })?;
@@ -120,15 +119,13 @@ impl Tool for BashBgTool {
         let label = snapshot.handle.label();
         Ok(ToolResult::text(
             format!(
-                "Started in background.\n\
+                "已在后台启动。\n\
                  handle: {label}\n\
                  pid: {}\n\
                  cwd: {}\n\
                  output: {}\n\
-                 Its result will be delivered to you automatically when it finishes — do NOT \
-                 poll for it.\n\
-                 Keep working on your own part now. If this turn ends first, the result is \
-                 delivered at the start of your next turn.",
+                 它跑完后结果会自动送到你面前 —— 不要 poll 它。\n\
+                 现在继续做你自己那部分。若本回合先结束，结果会在下一个回合开头送达。",
                 snapshot.pid,
                 snapshot.cwd.display(),
                 snapshot.output_path.display(),
@@ -205,10 +202,9 @@ mod tests {
         assert_eq!(spec.name, "bash_bg");
         assert_eq!(
             spec.description,
-            "Start a shell command in the background and get a handle back immediately; it keeps \
-             running while you do other work. The result is delivered to you automatically when it \
-             finishes — do NOT poll for it. Use it for commands that take more than a few seconds \
-             (test suites, builds); use bash for quick commands."
+            "在后台启动一条 shell 命令，立刻拿到句柄；你继续做别的事时它照常跑。\
+             它跑完后结果会自动送到你面前 —— 不要 poll 它。适合耗时超过几秒的命令（测试、构建）；\
+             快命令用 bash。"
         );
         assert!(
             !spec.description.contains("bash_poll"),
@@ -220,8 +216,8 @@ mod tests {
             json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command to execute" },
-                    "timeout": { "type": "number", "description": "Max lifetime in seconds (default 900, max 3600)" }
+                    "command": { "type": "string", "description": "要执行的 shell 命令" },
+                    "timeout": { "type": "number", "description": "最长存活秒数（默认 900，最大 3600）" }
                 },
                 "required": ["command"]
             })
@@ -242,7 +238,7 @@ mod tests {
         let content = &result.content;
         assert!(!result.is_error, "启动不是错误结果：{content}");
         assert!(
-            content.starts_with("Started in background.\n"),
+            content.starts_with("已在后台启动。\n"),
             "首行固定：{content}"
         );
         assert!(content.contains("handle: bg1"), "必须给出句柄：{content}");
@@ -257,19 +253,19 @@ mod tests {
             "必须给出输出文件路径：{content}"
         );
         assert!(
-            content.contains("Its result will be delivered to you automatically when it finishes"),
+            content.contains("它跑完后结果会自动送到你面前"),
             "必须说明结果会自动送到：{content}"
         );
         assert!(
-            content.contains("do NOT poll for it"),
+            content.contains("不要 poll 它"),
             "必须明确禁止轮询：{content}"
         );
         assert!(
-            content.contains("Keep working on your own part now"),
+            content.contains("现在继续做你自己那部分"),
             "必须让模型继续自己那部分工作：{content}"
         );
         assert!(
-            content.contains("the result is delivered at the start of your next turn"),
+            content.contains("结果会在下一个回合开头送达"),
             "跨回合送达必须说清：{content}"
         );
         assert!(
@@ -306,7 +302,7 @@ mod tests {
         let result = bg.call(json!({ "command": "true" }), ctx()).await;
         let error = result.expect_err("工作目录不存在 ⇒ 启动必须同步报错");
         assert!(
-            error.to_string().contains("failed to start command"),
+            error.to_string().contains("启动命令失败"),
             "got {error}"
         );
         assert_eq!(tasks.entry_count(), 0, "启动失败不得留下条目");
@@ -335,11 +331,11 @@ mod tests {
             .expect_err("超过 max_running 必须同步报错");
         let message = error.to_string();
         assert!(
-            message.contains("too many background commands are running (1)"),
+            message.contains("在跑的后台命令已达上限（1）"),
             "got {message}"
         );
         assert!(
-            message.contains("wait for one to finish, then start another"),
+            message.contains("等一条跑完再启另一条"),
             "文案必须指向模型真能做的动作（等一条跑完）：got {message}"
         );
         assert!(
@@ -395,7 +391,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("too many background commands are running (1)"),
+                .contains("在跑的后台命令已达上限（1）"),
             "got {error}"
         );
 
@@ -575,7 +571,7 @@ mod tests {
             .split_once("#[cfg(test)]")
             .expect("本模块必须有测试段")
             .0;
-        for marker in ["lines omitted", "未送达（头尾裁剪）", "full output:"] {
+        for marker in ["省略 {} 行", "未送达（头尾裁剪）", "完整输出："] {
             assert!(
                 !body.contains(marker),
                 "输出拼装只能有一处真源（`bg_output::assemble`）—— 本模块出现了 {marker:?}"

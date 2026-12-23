@@ -151,7 +151,7 @@ pub async fn run_bounded(
 ) -> Result<Bounded, ToolError> {
     let program = prog.to_str().ok_or_else(|| {
         ToolError::Execution(format!(
-            "Program path is not valid UTF-8: {}",
+            "程序路径不是合法 UTF-8：{}",
             prog.display()
         ))
     })?;
@@ -165,10 +165,10 @@ pub async fn run_bounded(
         .await?;
 
     let mut stdout = child.take_stdout().ok_or_else(|| {
-        ToolError::Execution(format!("Failed to capture stdout of {}", prog.display()))
+        ToolError::Execution(format!("捕获 {} 的 stdout 失败", prog.display()))
     })?;
     let mut stderr = child.take_stderr().ok_or_else(|| {
-        ToolError::Execution(format!("Failed to capture stderr of {}", prog.display()))
+        ToolError::Execution(format!("捕获 {} 的 stderr 失败", prog.display()))
     })?;
 
     // ── 排空 stdout：累积到 byte_cap，之后**继续读并丢弃**，只置标志 ──
@@ -282,7 +282,7 @@ async fn poll_child(
                 let _ = child.kill();
                 let _ = child.wait().await;
                 return Err(ToolError::Execution(format!(
-                    "Failed to wait for {}: {e}",
+                    "等 {} 结束失败：{e}",
                     prog.display()
                 )));
             }

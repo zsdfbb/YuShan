@@ -56,38 +56,38 @@ impl Default for CompactPolicy {
     }
 }
 
-/// 默认摘要 system prompt（逐字固定，勿改写）；`## Files` 一节承重 —— 它是避免接手模型凭印象重读/重写已改文件的唯一入口。
-const DEFAULT_SUMMARY_SYSTEM_PROMPT: &str = "You are performing a context checkpoint compaction. Create a handoff summary for another LLM that will resume the task. Produce only the summary — do not continue the conversation.
+/// 默认摘要 system prompt（逐字固定，勿改写）；`## 文件` 一节承重 —— 它是避免接手模型凭印象重读/重写已改文件的唯一入口。
+const DEFAULT_SUMMARY_SYSTEM_PROMPT: &str = "你正在做一次上下文检查点压缩。为另一个将接手该任务的 LLM 写一份交接摘要。只输出摘要 —— 不要继续对话。
 
-Use exactly these sections:
+严格使用这些小节：
 
-## Goal
-The user's objective and what is currently being worked on.
+## 目标
+用户的目标，以及当前正在做的部分。
 
-## Constraints & Preferences
-Constraints, project conventions, and user preferences that must be respected.
+## 约束与偏好
+必须遵从的约束、项目约定和用户偏好。
 
-## Progress
-- Done: completed work
-- In Progress: current work
-- Blocked: anything blocked, and why
+## 进展
+- 已完成：已经做完的工作
+- 进行中：当前在做的工作
+- 阻塞：卡住的地方及原因
 
-## Key Decisions
-Decisions taken and the reason, so they are not re-litigated.
+## 关键决策
+已做的决定及其理由，以免被反复推翻。
 
-## Files
-Exact paths that were read or modified, one line each on why they matter.
+## 文件
+读过或改过的确切路径，每行一句说明它们为何重要。
 
-## Next Steps
-What remains to be done, in order.
+## 下一步
+按顺序列出还剩什么要做。
 
-## Critical Context
-Exact commands, error text, identifiers, and any other data needed to continue.
+## 关键上下文
+确切的命令、错误文本、标识符，以及继续工作所需的任何其他数据。
 
-Rules:
-- Be concise and specific. No preamble, no meta-commentary.
-- Quote paths, commands, and error text verbatim — the resuming model must not need to re-derive them.
-- Summarize the task, not the checkpoint machinery: never mention compaction, checkpoints, or context management.";
+规则：
+- 简洁而具体。不要开场白，不要元评论。
+- 逐字引用路径、命令和错误文本 —— 接手的模型不应需要重新推导它们。
+- 概括任务，不要写压缩机制本身：绝不提及压缩、检查点或上下文管理。";
 
 #[cfg(test)]
 mod tests {
@@ -105,37 +105,37 @@ mod tests {
         assert_eq!(p.keep_max_ratio, 0.10);
         assert_eq!(p.output_reserve, 4096);
         assert!(p.summary_system_prompt.starts_with(
-            "You are performing a context checkpoint compaction. Create a handoff summary"
+            "你正在做一次上下文检查点压缩。为另一个将接手该任务的 LLM 写一份交接摘要"
         ));
         assert!(
             p.summary_system_prompt
-                .ends_with("never mention compaction, checkpoints, or context management.")
+                .ends_with("绝不提及压缩、检查点或上下文管理。")
         );
     }
 
-    /// 摘要 prompt 的**承重语义**：固定节骨架、`verbatim` 引用要求、排除 checkpoint 元叙述的禁令，三者均不得删。
+    /// 摘要 prompt 的**承重语义**：固定节骨架、`逐字` 引用要求、排除 checkpoint 元叙述的禁令，三者均不得删。
     #[test]
     fn test_summary_prompt_pins_structure_and_rules() {
         let p = CompactPolicy::default();
         let s = p.summary_system_prompt.as_str();
 
-        // 节骨架：Goal / Files / Critical Context 等，逐节必须在场
+        // 节骨架：目标 / 文件 / 关键上下文 等，逐节必须在场
         for section in [
-            "## Goal",
-            "## Constraints & Preferences",
-            "## Progress",
-            "## Key Decisions",
-            "## Files",
-            "## Next Steps",
-            "## Critical Context",
+            "## 目标",
+            "## 约束与偏好",
+            "## 进展",
+            "## 关键决策",
+            "## 文件",
+            "## 下一步",
+            "## 关键上下文",
         ] {
             assert!(s.contains(section), "摘要 prompt 缺少节标题：{section}");
         }
 
         // 规则：逐字引用 + 排除 checkpoint 元叙述
-        assert!(s.contains("verbatim"), "摘要 prompt 缺少逐字引用要求");
+        assert!(s.contains("逐字"), "摘要 prompt 缺少逐字引用要求");
         assert!(
-            s.contains("never mention compaction, checkpoints, or context management"),
+            s.contains("绝不提及压缩、检查点或上下文管理"),
             "摘要 prompt 缺少排除 checkpoint 元叙述的禁令"
         );
     }

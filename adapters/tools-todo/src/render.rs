@@ -57,7 +57,7 @@ pub fn render_block(items: &[TodoItem], revision: u64) -> String {
 
 /// 省略统计行。**只由三个计数决定** —— 不含被省略项的内容，故块有界。
 fn omission_line(omitted: usize, open: usize, terminal: usize) -> String {
-    format!("… {omitted} more omitted ({open} open, {terminal} terminal)\n")
+    format!("… 另有 {omitted} 项未展示（{open} 项未完成，{terminal} 项已终结）\n")
 }
 
 /// 按**字符**截断（不是字节）—— 字节切片会切在多字节字符中间，产出非法 UTF-8。
@@ -184,7 +184,7 @@ mod tests {
             block.len()
         );
         assert!(
-            block.contains("more omitted ("),
+            block.contains("项未展示（"),
             "必须显式报出省略：{block}"
         );
         assert!(block.starts_with("<todo_list revision=\"9\">\n"));

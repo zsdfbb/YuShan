@@ -95,9 +95,9 @@ impl OcrEngine {
 
     /// 两平台安装命令提示（候选链为空时用）：两平台都给，模型与人无需再问「我这是哪个平台」。
     pub fn install_hint() -> &'static str {
-        "install one OCR backend: macOS `xcode-select --install` (enables Vision); \
-         Debian/Ubuntu `sudo apt install tesseract-ocr tesseract-ocr-chi-sim`; \
-         macOS `brew install tesseract tesseract-lang`"
+        "请安装一个 OCR 后端：macOS 用 `xcode-select --install`（启用 Vision）； \
+         Debian/Ubuntu 用 `sudo apt install tesseract-ocr tesseract-ocr-chi-sim`； \
+         macOS 用 `brew install tesseract tesseract-lang`"
     }
 
     /// 构造该后端的 argv（不含 prog 本体）：Tesseract = `[image, stdout, -l, lang, --psm, 6, tsv]`，Vision = `[image]`。

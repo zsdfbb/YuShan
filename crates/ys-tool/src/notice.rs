@@ -18,11 +18,11 @@ pub fn size_notice(bytes: usize, matches: Option<usize>) -> String {
     let kib = bytes.div_ceil(1024);
     match matches {
         Some(n) => format!(
-            "result is large (~{kib} KiB, {n} matches). Narrow it: use a smaller context, \
-             a tighter pattern/path, or read a specific line range"
+            "结果很大（约 {kib} KiB，{n} 处匹配）。请收窄：减小 context、用更精确的 \
+             pattern/path，或只读指定的行区间"
         ),
         None => {
-            format!("result is large (~{kib} KiB). Read a narrower range with `offset` / `limit`")
+            format!("结果很大（约 {kib} KiB）。请用 `offset` / `limit` 读更窄的区间")
         }
     }
 }
@@ -36,13 +36,13 @@ mod tests {
     fn size_notice_reports_kib_and_narrowing() {
         let with = size_notice(16 * 1024, Some(100));
         assert!(
-            with.contains("16 KiB") && with.contains("100 matches"),
+            with.contains("16 KiB") && with.contains("100 处匹配"),
             "{with}"
         );
 
         let without = size_notice(9 * 1024, None);
         assert!(
-            without.contains("9 KiB") && !without.contains("matches"),
+            without.contains("9 KiB") && !without.contains("匹配"),
             "{without}"
         );
 

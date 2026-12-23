@@ -20,12 +20,12 @@ impl Tool for WriteTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "write",
-            "Create or overwrite a file. Creates parent directories if needed.",
+            "新建或覆盖文件。需要时创建父目录。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path to the file to write. Relative paths resolve against the workspace root; use an absolute path only for files outside it." },
-                    "content": { "type": "string", "description": "Content to write to the file" }
+                    "path": { "type": "string", "description": "要写的文件路径。相对路径相对 workspace 根解析；只有文件在 workspace 外时才用绝对路径。" },
+                    "content": { "type": "string", "description": "要写入文件的内容" }
                 },
                 "required": ["path", "content"]
             }),
@@ -35,10 +35,10 @@ impl Tool for WriteTool {
     async fn call(&self, input: Value, _ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let path = input["path"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidInput("missing 'path'".into()))?;
+            .ok_or_else(|| ToolError::InvalidInput("缺少 'path'".into()))?;
         let content = input["content"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidInput("missing 'content'".into()))?;
+            .ok_or_else(|| ToolError::InvalidInput("缺少 'content'".into()))?;
         let path_notice = absolute_notice("write", path, &self.workspace);
 
         let abs_path = self.workspace.join(path);
@@ -47,15 +47,15 @@ impl Tool for WriteTool {
         if let Some(parent) = abs_path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
-                .map_err(|e| ToolError::Execution(format!("Failed to create directories: {e}")))?;
+                .map_err(|e| ToolError::Execution(format!("创建目录失败：{e}")))?;
         }
 
         tokio::fs::write(&abs_path, content)
             .await
-            .map_err(|e| ToolError::Execution(format!("Failed to write {path}: {e}")))?;
+            .map_err(|e| ToolError::Execution(format!("写入 {path} 失败：{e}")))?;
 
         Ok(attach_notice(
-            ToolResult::text(format!("Successfully wrote to {path}"), false),
+            ToolResult::text(format!("已成功写入 {path}"), false),
             path_notice.as_deref(),
         ))
     }
@@ -95,7 +95,7 @@ mod tests {
         let result = tool.call(input, ctx).await.unwrap();
 
         assert!(!result.is_error);
-        assert!(result.content.contains("Successfully wrote to new.txt"));
+        assert!(result.content.contains("已成功写入 new.txt"));
 
         let written = tokio::fs::read_to_string(&file).await.unwrap();
         assert_eq!(written, "hello world");
@@ -121,7 +121,7 @@ mod tests {
         assert!(
             result
                 .content
-                .contains("write: this path is inside the workspace root"),
+                .contains("write：这个路径就在 workspace 根内"),
             "content = {}",
             result.content
         );
@@ -138,7 +138,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!relative.content.contains("workspace root"));
+        assert!(!relative.content.contains("这个路径就在 workspace 根内"));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

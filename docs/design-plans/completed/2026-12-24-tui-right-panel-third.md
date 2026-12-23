@@ -23,7 +23,7 @@
   `self.goal.as_ref().map(|g| g.view())`。
 - **不改**：`frame_areas`、`ys-protocol`、`push_panel_if_changed`、`panel_view` 签名。
 
-关键取舍与否决理由见 `docs/arch/tui-right-panel-third/design.md` §8 与 `docs/adr/0091-tui-right-panel-third-section.md`。
+关键取舍与否决理由见 `docs/arch/tui-right-panel-third/design.md` §8 与 `docs/adr/0092-tui-right-panel-third-section.md`。
 
 ## 涉及文件
 
@@ -37,7 +37,7 @@
 ### 测试合同（Phase 3 审查依据）
 
 #### N1: 三格高度分布正确
-- **验收方法**: `./scripts/par-test.sh -p ys-tui-coding sidebar_third_section_shares_height_exactly` —
+- **验收方法**: `./scripts/par-test.sh 8 -- sidebar_third_section_shares_height_exactly` —
   期望 1 passed；断言：任意侧栏区高 H，三格高度和 == H、第三格恒 == 4、前两格差 ≤ 1。
 - **优先级**: 必测
 - **验收人**: review subagent
@@ -79,7 +79,7 @@
 - **验收人**: review subagent
 
 #### 护栏 G: 既有几何合同不变
-- **验收方法**: `./scripts/par-test.sh -p ys-tui-coding` — 期望全绿；重点是 6 条既有用例不改就绿：
+- **验收方法**: `./scripts/par-test.sh 8 -- ys-tui-coding` — 期望全绿；重点是 6 条既有用例不改就绿：
   `frame_areas_is_idempotent_within_a_frame` / `frame_areas_degrades_cleanly_on_narrow_screens` /
   `side_width_clamps_and_respects_minimum` / `chat_inner_width_stays_even_when_sidebar_is_open` /
   `input_geometry_is_independent_of_panel_visibility` / `completion_overlay_stays_within_chat_area_when_panel_open`。

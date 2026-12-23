@@ -29,6 +29,15 @@ impl GoalState {
         self.turns
     }
 
+    /// 显示投影：纯显示数据，真值（是否达成、何时收卷）仍在本结构体。
+    pub(crate) fn view(&self) -> ys_tui_coding::GoalView {
+        ys_tui_coding::GoalView {
+            text: self.text.clone(),
+            turns: self.turns,
+            cap: GOAL_TURN_CAP,
+        }
+    }
+
     /// 记一个已消耗的回合。饱和加 —— 计数只是诊断量，溢出没有意义。
     pub(crate) fn consume(&mut self) {
         self.turns = self.turns.saturating_add(1);
@@ -161,6 +170,24 @@ mod tests {
             goal.plan_reminders, NO_PLAN_REMIND_LIMIT,
             "返回 None 时计数不得再涨"
         );
+    }
+
+    /// 投影必须逐字给原文、`turns` 跟着 `consume()` 走、`cap` 是唯一上限。
+    #[test]
+    fn view_projects_text_turns_cap() {
+        let text = "把测试跑绿，并且讲清剩下的未完成项（不要截断这段中文）";
+        let mut goal = GoalState::new(text.into());
+
+        let first = goal.view();
+        assert_eq!(first.text, text, "投影必须逐字给原文，不截断");
+        assert_eq!(first.turns, 0, "初值 0 回合");
+        assert_eq!(first.cap, GOAL_TURN_CAP, "上限是唯一真值常量");
+
+        goal.consume();
+        goal.consume();
+        let after = goal.view();
+        assert_eq!(after.turns, 2, "turns 必须随 consume() 增长");
+        assert_eq!(after.text, text, "文本不随回合变");
     }
 
     /// 收卷块必须带着目标原文 —— 收卷回合看不到原话就只能凭记忆汇报。

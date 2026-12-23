@@ -1,4 +1,4 @@
-# ADR-0091：TUI 右侧栏加第三格（Loop / Goal）
+# ADR-0092：TUI 右侧栏加第三格（Loop / Goal）
 
 **状态**：proposed（待实现：`/panel` 三格 + `GoalState::view()`）
 **日期**：2026-11-10

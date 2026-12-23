@@ -1,6 +1,6 @@
 # 右侧栏第三格 — 架构质量评审
 
-**评审对象**：[`design.md`](design.md)（方案 A）与 [`docs/adr/0091-tui-right-panel-third-section.md`](../../adr/0091-tui-right-panel-third-section.md)
+**评审对象**：[`design.md`](design.md)（方案 A）与 [`docs/adr/0092-tui-right-panel-third-section.md`](../../adr/0092-tui-right-panel-third-section.md)
 **产出**：`/arch-validate`。评审日期 2026-11-10。所有 `path:line` 已 `sed -n` 核对；所有几何数字为实测（ratatui 0.30，`Rect::new(0,0,30,h)`）。
 
 ## 结论
@@ -167,7 +167,7 @@ H=4 给 `[0, 0, 4]`。⇒ 该断言在 H=5 就红。
 
 **结论**：按上表修正后可直接实现。
 
-## 回写状态（2026-11-10 已改入 `design.md` / ADR-0091）
+## 回写状态（2026-11-10 已改入 `design.md` / ADR-0092）
 
 | 项 | 状态 |
 |---|---|

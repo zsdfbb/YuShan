@@ -732,7 +732,7 @@ impl AppState {
             self.session_started,
             self.theme,
             loop_view,
-            None,
+            self.goal.as_ref().map(|g| g.view()),
             panel_view(&self.todo_store, self.subagent.as_ref()),
             agent_view(&self.config, &self.factory.roles()),
             self.factory.web(),
@@ -7882,6 +7882,41 @@ mod tests {
             g.consume();
         }
         g
+    }
+
+    /// 变异：`push_view` 给 `goal` 传回 `None` ⇒ 设目标后那份 `View.goal` 不是 `Some`。
+    #[tokio::test]
+    async fn push_view_fills_goal_from_state() {
+        let log = Arc::new(CallLog::default());
+        let model = MockModel::new("m");
+        model.push_text("不该被用到");
+        let mut h = spawn_app_loop(Box::new(model), false, Vec::new()).await;
+
+        h.requests
+            .send(Request::SetGoal {
+                text: Some("把测试跑绿".into()),
+            })
+            .await
+            .unwrap();
+        let msgs = collect_until_view(&mut h).await;
+        let view = msgs
+            .iter()
+            .find_map(|m| match m {
+                Outbound::View(view) => Some(view),
+                _ => None,
+            })
+            .expect("设目标至少应推一份视图");
+
+        let goal = view
+            .goal
+            .as_ref()
+            .expect("生产路径上的 CodingView.goal 必须被填上");
+        assert_eq!(goal.text, "把测试跑绿", "goal.text 是目标原文");
+        assert_eq!(goal.turns, 0, "新设的目标还没消耗回合");
+        assert_eq!(goal.cap, 200, "cap 是唯一上限常量的值");
+        let _ = &log;
+
+        shutdown(h).await;
     }
 
     /// `SetGoal` **不起回合**：它只登记一个验收对象（D-A）。

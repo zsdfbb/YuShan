@@ -17,7 +17,7 @@ use crate::input::InputBuffer;
 use crate::selection::Highlight;
 use crate::theme::Palette;
 use crate::transcript::TranscriptLine;
-use crate::view::{PanelView, RowMark};
+use crate::view::{CodingView, GoalView, LoopView, PanelView, RowMark};
 
 /// 输入区最多显示的内容行数（不含边框）。
 const INPUT_MAX_LINES: usize = 5;
@@ -41,6 +41,9 @@ const MIN_HEIGHT: u16 = 5;
 
 /// 侧栏宽度。30 列的**内区**约 28 列 ≈ 14 个汉字 —— 够放下 `☐ 重构 panel_view` 这类条目。
 const SIDE_WIDTH: u16 = 30;
+
+/// 侧栏第三格（Loop / Goal）的固定高度：2 行边框 + 2 行内容，恒定 4。
+const LOOP_GOAL_SECTION_HEIGHT: u16 = 4;
 
 /// 侧栏的**最小可用宽度**：低于它就干脆不画（12 列 = 内区 10 列 ≈ 5 个汉字；再窄内区归 0，只剩一根边框与 `…`）。
 const SIDE_MIN_WIDTH: u16 = 12;
@@ -117,7 +120,7 @@ fn ui_with(frame: &mut Frame, app: &mut App, palette: Palette) {
 
     // 侧栏**最后画**（与补全浮层同规：不参与上面的布局计算）。
     if let Some(side) = a.side {
-        draw_sidebar(frame, side, &app.view.panel, palette);
+        draw_sidebar(frame, side, &app.view, palette);
     }
 }
 
@@ -536,12 +539,17 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
 
 // ---- 右侧栏（todo 清单 / subagent 运行状态） ----
 
-/// 右侧栏：上下两个等高的框；`Percentage(50) × 2` 的两格之和恒等于总高（奇数高时上栏多 1 行）⇒ **不需奇偶补偿**。
-fn draw_sidebar(frame: &mut Frame, area: Rect, panel: &PanelView, palette: Palette) {
-    let rows =
-        Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area);
-    draw_todo_section(frame, rows[0], panel, palette);
-    draw_running_section(frame, rows[1], panel, palette);
+/// 右侧栏：上两格 `Percentage(50) × 2` 等分，第三格恒 [`LOOP_GOAL_SECTION_HEIGHT`] 行；三格高度和恒等于侧栏区高（奇数区高时上格多 1 行）⇒ **不需奇偶补偿**。
+fn draw_sidebar(frame: &mut Frame, area: Rect, view: &CodingView, palette: Palette) {
+    let rows = Layout::vertical([
+        Constraint::Percentage(50),
+        Constraint::Percentage(50),
+        Constraint::Length(LOOP_GOAL_SECTION_HEIGHT),
+    ])
+    .split(area);
+    draw_todo_section(frame, rows[0], &view.panel, palette);
+    draw_running_section(frame, rows[1], &view.panel, palette);
+    draw_loop_goal_section(frame, rows[2], view.loop_state.as_ref(), view.goal.as_ref(), palette);
 }
 
 /// 侧栏一栏的**可视封顶**：算出「正文画几条 / 还有几条没显示」；**内容级裁断不滚动**，`+N` 行**必留**（`shown + (hidden > 0) <= budget`）。
@@ -648,6 +656,57 @@ fn draw_running_section(frame: &mut Frame, area: Rect, panel: &PanelView, palett
             lines.push(Line::from(Span::styled(
                 format!("+{hidden} 个未显示"),
                 Style::default().fg(palette.muted),
+            )));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .style(Style::default().bg(palette.bg)),
+        area,
+    );
+}
+
+/// 第三格（Loop / Goal）：固定两行内容，第 1 行 loop、第 2 行 goal；直接 `take(2)`，不接 `sidebar_visible`（结构上不溢出）。
+fn draw_loop_goal_section(
+    frame: &mut Frame,
+    area: Rect,
+    loop_state: Option<&LoopView>,
+    goal: Option<&GoalView>,
+    palette: Palette,
+) {
+    let block = Block::bordered()
+        .border_style(Style::default().fg(palette.muted))
+        .title(" Loop / Goal ");
+    let inner = block.inner(area);
+    let width = inner.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(2);
+
+    if loop_state.is_none() && goal.is_none() {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width("（无 loop / 目标）", width),
+            Style::default().fg(palette.muted),
+        )));
+    } else {
+        let loop_text = match loop_state {
+            Some(state) => match &state.next_label {
+                Some(at) => format!("loop {} · 下次 {at}", state.interval),
+                None => format!("loop {} · 正在跑", state.interval),
+            },
+            None => String::new(),
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(&loop_text, width),
+            Style::default().fg(palette.fg),
+        )));
+        if let Some(goal) = goal {
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(
+                    &format!("goal {}/{} {}", goal.turns, goal.cap, goal.text),
+                    width,
+                ),
+                Style::default().fg(palette.fg),
             )));
         }
     }
@@ -4572,22 +4631,31 @@ mod tests {
         assert_eq!(side_width(0), 0);
     }
 
-    /// 侧栏 `50/50` 切分：高度和恒等于总高、上栏不少于下栏、差不超过 1 —— 这就是「不需奇偶补偿」的证据；两层断言（`Layout` 性质 + 走生产路径真渲染回读边框行）。
+    /// 侧栏三格 `50/50/Length(4)`：高度和恒等于侧栏区高、第三格恒 4 行、前两格差 ≤ 1 —— 「不需奇偶补偿」的证据；两层断言（`Layout` 性质 + 生产路径回读边框行）。
     #[test]
     fn sidebar_halves_share_height_exactly() {
         let app = app_with_panel(true);
         let palette = chrome(&app);
-        let panel = crate::view::PanelView::default();
-        for h in [5u16, 7, 8, 25, 40] {
+        let view = sidebar_view(crate::view::PanelView::default());
+        for h in [7u16, 10, 12, 20, 25, 36, 41] {
             // ① `Layout` 自身的性质。
-            let v = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(Rect::new(0, 0, 30, h));
+            let v = Layout::vertical([
+                Constraint::Percentage(50),
+                Constraint::Percentage(50),
+                Constraint::Length(LOOP_GOAL_SECTION_HEIGHT),
+            ])
+            .split(Rect::new(0, 0, 30, h));
             assert_eq!(
-                v[0].height + v[1].height,
+                v[0].height + v[1].height + v[2].height,
                 h,
-                "两栏高度和必须等于总高（h={h}）：{} + {}",
+                "三格高度和必须等于侧栏区高（h={h}）：{} + {} + {}",
                 v[0].height,
-                v[1].height
+                v[1].height,
+                v[2].height
+            );
+            assert_eq!(
+                v[2].height, LOOP_GOAL_SECTION_HEIGHT,
+                "第三格恒 4 行（h={h}）"
             );
             assert!(
                 v[0].height >= v[1].height,
@@ -4597,16 +4665,18 @@ mod tests {
             );
             assert!(
                 v[0].height - v[1].height <= 1,
-                "两栏高度差不得超过 1 行（h={h}）：{} vs {}",
+                "前两格高度差不得超过 1 行（h={h}）：{} vs {}",
                 v[0].height,
                 v[1].height
             );
+        }
 
-            // ② 生产路径：两个框的顶边框行号即两栏的 `top`。
+        // ② 生产路径：三个框的顶边框行号即三格的 `top`（只取每格都 ≥ 3 行的尺寸）。
+        for h in [10u16, 12, 20, 25, 36, 41] {
             let backend = TestBackend::new(30, h);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal
-                .draw(|f| draw_sidebar(f, f.area(), &panel, palette))
+                .draw(|f| draw_sidebar(f, f.area(), &view, palette))
                 .unwrap();
             let buf = terminal.backend().buffer().clone();
             let tops: Vec<usize> = buf
@@ -4616,30 +4686,269 @@ mod tests {
                 .filter(|(_, row)| row[0].symbol() == "┌")
                 .map(|(y, _)| y)
                 .collect();
-            assert_eq!(tops.len(), 2, "应恰好两个框（h={h}）：{tops:?}");
-            // 两栏的 `top` 就是两个框的顶边框行；末框的底边框必须落在最后一行。
-            let (upper, lower) = (tops[1] - tops[0], h as usize - tops[1]);
+            assert_eq!(tops.len(), 3, "应恰好三个框（h={h}）：{tops:?}");
             let first = |y: usize| buf.content()[y * 30].symbol().to_string();
             assert_eq!(
                 first(tops[1] - 1),
                 "└",
-                "上框必须在下框之前闭合（h={h}）：第 {} 行是 {:?}",
+                "上框必须在次框之前闭合（h={h}）：第 {} 行是 {:?}",
                 tops[1] - 1,
                 first(tops[1] - 1)
             );
             assert_eq!(
+                first(tops[2] - 1),
+                "└",
+                "次框必须在末框之前闭合（h={h}）：第 {} 行是 {:?}",
+                tops[2] - 1,
+                first(tops[2] - 1)
+            );
+            assert_eq!(
                 first(h as usize - 1),
                 "└",
-                "下框底边框必须落在最后一行（h={h}）—— 两栏合起来正好铺满总高"
+                "末框底边框必须落在最后一行（h={h}）—— 三格合起来正好铺满"
             );
+            assert_eq!(
+                h as usize - tops[2],
+                LOOP_GOAL_SECTION_HEIGHT as usize,
+                "末框高必须恒为 4 行（h={h}）"
+            );
+            let (upper, lower) = (tops[1] - tops[0], tops[2] - tops[1]);
             assert!(
                 upper >= lower,
                 "上栏不得少于下栏（h={h}）：{upper} vs {lower}"
             );
             assert!(
                 upper - lower <= 1,
-                "两栏高度差不得超过 1 行（h={h}）：{upper} vs {lower}"
+                "前两格高度差不得超过 1 行（h={h}）：{upper} vs {lower}"
             );
+        }
+    }
+
+    /// M1：三格高度和 == 侧栏区高、第三格恒 4、前两格差 ≤ 1；侧栏区 36（终端 40）⇒ `[16,16,4]`。不断言「前两格各 ≥ 1」（侧栏区 5 实测给 `[1,0,4]`）。
+    #[test]
+    fn sidebar_third_section_shares_height_exactly() {
+        let app = app_with_panel(true);
+        let palette = chrome(&app);
+        let view = sidebar_view(PanelView::default());
+        for h in [10u16, 12, 20, 25, 36, 41] {
+            // ① 生产路径：从缓冲区回读三个框的顶 / 底边框行，得到三格实高。
+            let buf = sidebar_buffer(30, h, Rect::new(0, 0, 30, h), &view, palette);
+            let rows = buffer_rows(&buf);
+            let tops: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.starts_with('┌'))
+                .map(|(y, _)| y)
+                .collect();
+            let bottoms: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.starts_with('└'))
+                .map(|(y, _)| y)
+                .collect();
+            assert_eq!(tops.len(), 3, "应恰好三个框（H={h}）：{tops:?}");
+            assert_eq!(bottoms.len(), 3, "应恰好三个底边框（H={h}）：{bottoms:?}");
+            let heights: Vec<usize> = tops
+                .iter()
+                .zip(bottoms.iter())
+                .map(|(t, b)| b + 1 - t)
+                .collect();
+            assert_eq!(
+                heights.iter().sum::<usize>(),
+                h as usize,
+                "三格高度和必须等于侧栏区高（H={h}）：{heights:?}"
+            );
+            assert_eq!(
+                heights[2], LOOP_GOAL_SECTION_HEIGHT as usize,
+                "第三格恒为 4 行（H={h}）：{heights:?}"
+            );
+            assert!(
+                heights[0].abs_diff(heights[1]) <= 1,
+                "前两格高度差不得超过 1 行（H={h}）：{heights:?}"
+            );
+            assert_eq!(
+                heights[0] + heights[1],
+                h as usize - LOOP_GOAL_SECTION_HEIGHT as usize,
+                "前两格只能是侧栏区高减去第三格 4 行（H={h}）：{heights:?}"
+            );
+            if h == 36 {
+                assert_eq!(
+                    heights,
+                    vec![16, 16, 4],
+                    "侧栏区 36（终端 40）⇒ 三格 16/16/4"
+                );
+            }
+            // ② `Layout` 自身口径同源（第三格高度约束 + 前两格等分）。
+            let rects = sidebar_rows(Rect::new(0, 0, 30, h));
+            let got: Vec<usize> = rects.iter().map(|r| r.height as usize).collect();
+            assert_eq!(got, heights, "Layout 口径与屏上实高必须一致（H={h}）");
+        }
+    }
+
+    /// M3/N2：第三格两行各归其位 —— 第 1 行 loop、第 2 行 goal。
+    #[test]
+    fn sidebar_loop_goal_section_renders_two_lines() {
+        const W: u16 = 40;
+        const H: u16 = 20;
+        let app = app_with_panel(true);
+        let palette = chrome(&app);
+        let mut view = sidebar_view(PanelView::default());
+        view.loop_state = Some(LoopView {
+            interval: "5m".to_string(),
+            next_label: Some("14 分后".to_string()),
+        });
+        view.goal = Some(GoalView {
+            text: "修好 flaky 测试".to_string(),
+            turns: 3,
+            cap: 200,
+        });
+
+        let buf = sidebar_buffer(W, H, Rect::new(0, 0, W, H), &view, palette);
+        let rows = buffer_rows(&buf);
+        let text = rows.join("\n");
+
+        let top = rows
+            .iter()
+            .position(|r| r.contains(" Loop / Goal "))
+            .expect("第三格标题必须画出来");
+        assert!(
+            rows[top + 1].contains("loop 5m · 下次 14 分后"),
+            "第 1 行应为 loop：{:?}",
+            rows[top + 1]
+        );
+        assert!(
+            rows[top + 2].contains("goal 3/200 修好 flaky 测试"),
+            "第 2 行应为 goal：{:?}",
+            rows[top + 2]
+        );
+        assert!(
+            !text.contains("（无 loop / 目标）"),
+            "有数据时不得出占位行：\n{text}"
+        );
+    }
+
+    /// M3/N3：皆 `None` ⇒ 第三格框仍在（标题 + 完整四角）、第 1 行占位、第 2 行空白。
+    #[test]
+    fn sidebar_loop_goal_section_empty_state() {
+        const W: u16 = 40;
+        const H: u16 = 20;
+        let app = app_with_panel(true);
+        let palette = chrome(&app);
+        let view = sidebar_view(PanelView::default());
+        assert!(
+            view.loop_state.is_none() && view.goal.is_none(),
+            "本例专测两者皆空的空态"
+        );
+
+        let buf = sidebar_buffer(W, H, Rect::new(0, 0, W, H), &view, palette);
+        let rows = buffer_rows(&buf);
+        let text = rows.join("\n");
+
+        assert!(
+            text.contains(" Loop / Goal "),
+            "第三格标题不得丢：\n{text}"
+        );
+        let corners = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.contains("┌") && r.contains("┐"))
+            .count();
+        assert_eq!(corners, 3, "三个框的顶边框（含第三格）应在：\n{text}");
+        let top = rows
+            .iter()
+            .position(|r| r.contains(" Loop / Goal "))
+            .expect("第三格标题必须画出来");
+        assert!(
+            rows[top + 1].contains("（无 loop / 目标）"),
+            "第 1 行应为占位文字：{:?}",
+            rows[top + 1]
+        );
+        assert!(
+            rows[top + 2].trim().trim_matches('│').trim().is_empty(),
+            "第 2 行应空白：{:?}",
+            rows[top + 2]
+        );
+        let bottom = &rows[top + 3];
+        assert!(
+            bottom.starts_with('└') && bottom.ends_with('┘'),
+            "第三格底边框应在第 4 行（固定 4 行）：{bottom:?}"
+        );
+    }
+
+    /// M5/N4：超宽 CJK（200 字 goal、100 字 interval）在两档宽下每行显示宽 ≤ 侧栏宽、无替换字符、不 panic。
+    #[test]
+    fn sidebar_loop_goal_section_truncates_cjk() {
+        const H: u16 = 20;
+        let app = app_with_panel(true);
+        let palette = chrome(&app);
+        let mut view = sidebar_view(PanelView::default());
+        view.loop_state = Some(LoopView {
+            interval: "字".repeat(100),
+            next_label: Some("字".repeat(100)),
+        });
+        view.goal = Some(GoalView {
+            text: "字".repeat(200),
+            turns: 0,
+            cap: 200,
+        });
+
+        for w in [SIDE_MIN_WIDTH, 41] {
+            let buf = sidebar_buffer(w, H, Rect::new(0, 0, w, H), &view, palette);
+            let rows = buffer_rows(&buf);
+            let text = rows.join("\n");
+            assert!(
+                text.contains("loop 字") && text.contains("goal 0/"),
+                "w={w}：第三格两行都得画出来：\n{text}"
+            );
+            assert!(
+                !text.contains('\u{FFFD}'),
+                "w={w}：不得出现替换字符（UTF-8 被切坏）：\n{text}"
+            );
+            for (y, line) in rows.iter().enumerate() {
+                assert!(
+                    display_width(line) <= w as usize,
+                    "w={w} 第 {y} 行占用 {} 列，超过侧栏宽：{line:?}",
+                    display_width(line)
+                );
+            }
+            // 第三格两行必须真的被截断（带省略号），不是原文溢出；最窄宽下标题本身也会被裁，故以内容行定位。
+            let line1 = rows
+                .iter()
+                .position(|r| r.contains("loop 字"))
+                .expect("loop 行必须画出来");
+            let line2 = rows
+                .iter()
+                .position(|r| r.contains("goal 0/"))
+                .expect("goal 行必须画出来");
+            assert_eq!(line2, line1 + 1, "w={w}：goal 行紧跟在 loop 行下");
+            for (label, y) in [("loop", line1), ("goal", line2)] {
+                assert!(
+                    rows[y].contains('…'),
+                    "w={w} {label} 行必须带省略号：{:?}",
+                    rows[y]
+                );
+            }
+        }
+    }
+
+    /// M5/R4：侧栏区高 4 与 5（实测 `[0,0,4]` / `[1,0,4]`，中间格内区 0）不得 panic、不得越界写。
+    #[test]
+    fn sidebar_loop_goal_section_survives_zero_inner_height() {
+        const W: u16 = 30;
+        let app = app_with_panel(true);
+        let palette = chrome(&app);
+        let panel = panel_full_of_todos(24);
+        for h in [4u16, 5] {
+            let rows = sidebar_rows(Rect::new(0, 0, W, h));
+            assert_eq!(
+                rows.iter().map(|r| r.height).collect::<Vec<_>>(),
+                vec![if h == 4 { 0 } else { 1 }, 0, 4],
+                "h={h}：实测三格高应是 [0|1, 0, 4]"
+            );
+            // 不 panic 即第一个断言；缓冲宽仍恒为 W。
+            let buf = sidebar_buffer(W, h, Rect::new(0, 0, W, h), &sidebar_view(panel.clone()), palette);
+            assert_eq!(buf.area().width, W, "h={h}：缓冲宽不得被写变形");
+            assert_eq!(buf.area().height, h, "h={h}：缓冲高不得被写变形");
         }
     }
 
@@ -4735,15 +5044,33 @@ mod tests {
         backend_w: u16,
         backend_h: u16,
         area: Rect,
-        panel: &PanelView,
+        view: &CodingView,
         palette: Palette,
     ) -> Buffer {
         let backend = TestBackend::new(backend_w, backend_h);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|f| draw_sidebar(f, area, panel, palette))
+            .draw(|f| draw_sidebar(f, area, view, palette))
             .unwrap();
         terminal.backend().buffer().clone()
+    }
+
+    /// 测试辅助：侧栏三格的行矩形（与 [`draw_sidebar`] 同一份 `Layout` 口径）。
+    fn sidebar_rows(area: Rect) -> Vec<Rect> {
+        Layout::vertical([
+            Constraint::Percentage(50),
+            Constraint::Percentage(50),
+            Constraint::Length(LOOP_GOAL_SECTION_HEIGHT),
+        ])
+        .split(area)
+        .to_vec()
+    }
+
+    /// 测试辅助：把一份 [`PanelView`] 包进默认 `CodingView`（`loop_state` / `goal` 皆 `None`）。
+    fn sidebar_view(panel: PanelView) -> CodingView {
+        let mut v = CodingView::for_test();
+        v.panel = panel;
+        v
     }
 
     /// 测试辅助：把缓冲区逐行拼成**屏上看到的字符序列**；得跳过宽字符续格（逐格直拼会得到 `（ 无  todo）` 这种插了空位的假文本）。
@@ -4778,21 +5105,25 @@ mod tests {
             "本例专测空态"
         );
 
-        let buf = sidebar_buffer(W, H, Rect::new(0, 0, W, H), &panel, palette);
+        let buf = sidebar_buffer(W, H, Rect::new(0, 0, W, H), &sidebar_view(panel), palette);
         let rows = buffer_rows(&buf);
         let text = rows.join("\n");
 
-        // ① 两个标题都在（框还在，不是整块消失）。
+        // ① 三个标题都在（框还在，不是整块消失）。
         assert!(text.contains(" Todo "), "todo 栏标题不得丢：\n{text}");
         assert!(text.contains(" Running "), "running 栏标题不得丢：\n{text}");
+        assert!(
+            text.contains(" Loop / Goal "),
+            "第三格标题不得丢：\n{text}"
+        );
 
-        // ② 两个框各有一整圈边框：顶 `┌ ┐`、底 `└ ┘` 各两次。
+        // ② 三个框各有一整圈边框：顶 `┌ ┐`、底 `└ ┘` 各三次。
         let count = |s: &str| rows.iter().filter(|r| r.contains(s)).count();
         for corner in ["┌", "┐", "└", "┘"] {
             assert_eq!(
                 count(corner),
-                2,
-                "应恰好两个带边框的框（缺 {corner}）：\n{text}"
+                3,
+                "应恰好三个带边框的框（缺 {corner}）：\n{text}"
             );
         }
 
@@ -4803,7 +5134,7 @@ mod tests {
             .filter(|(_, r)| r.starts_with('┌'))
             .map(|(y, _)| y)
             .collect();
-        assert_eq!(tops.len(), 2, "两个框的顶边框行：{tops:?}");
+        assert_eq!(tops.len(), 3, "三个框的顶边框行：{tops:?}");
         assert!(
             rows[tops[0] + 1].contains("（无 todo）"),
             "todo 空态占位文字：{:?}",
@@ -4814,6 +5145,16 @@ mod tests {
             "running 空态占位文字：{:?}",
             rows[tops[1] + 1]
         );
+        assert!(
+            rows[tops[2] + 1].contains("（无 loop / 目标）"),
+            "第三格空态占位文字：{:?}",
+            rows[tops[2] + 1]
+        );
+        assert!(
+            rows[tops[2] + 2].trim().trim_matches('│').trim().is_empty(),
+            "第三格第 2 行应空白：{:?}",
+            rows[tops[2] + 2]
+        );
 
         // ④ 占位行之外的内区保持空白（不是画了别的东西撑起来的）。
         let bottoms: Vec<usize> = rows
@@ -4822,7 +5163,7 @@ mod tests {
             .filter(|(_, r)| r.starts_with('└'))
             .map(|(y, _)| y)
             .collect();
-        assert_eq!(bottoms.len(), 2, "两个框的底边框行：{bottoms:?}");
+        assert_eq!(bottoms.len(), 3, "三个框的底边框行：{bottoms:?}");
         for (top, bottom) in tops.iter().zip(bottoms.iter()) {
             // 内区必须全空 —— 空态下除占位行外不得有任何内容（含错位的 `+N`）。
             for (y, row) in rows
@@ -4868,7 +5209,13 @@ mod tests {
 
         // 两档宽度：40（预算 36，3 字节汉字的整倍数）与 41（预算 37，落在多字节序列中间）—— 后者才能把「按字节截断」逼成 panic。
         for w in [40u16, 41] {
-            let buf = sidebar_buffer(w, H, Rect::new(0, 0, w, H), &panel, palette);
+            let buf = sidebar_buffer(
+                w,
+                H,
+                Rect::new(0, 0, w, H),
+                &sidebar_view(panel.clone()),
+                palette,
+            );
             let rows = buffer_rows(&buf);
             let text = rows.join("\n");
 
@@ -4903,7 +5250,13 @@ mod tests {
 
         // 最窄可用侧栏：内区仅 `SIDE_MIN_WIDTH - 2` 列，截断预算最紧张。
         let w = SIDE_MIN_WIDTH;
-        let buf = sidebar_buffer(w, H, Rect::new(0, 0, w, H), &panel, palette);
+        let buf = sidebar_buffer(
+            w,
+            H,
+            Rect::new(0, 0, w, H),
+            &sidebar_view(panel.clone()),
+            palette,
+        );
         let rows = buffer_rows(&buf);
 
         // ① 每行的显示宽度不得超过侧栏宽 —— 正是「预算算错就挤出右边框」的护栏。
@@ -4945,25 +5298,31 @@ mod tests {
     #[test]
     fn sidebar_truncates_todos_to_visible_height_and_keeps_hint() {
         const W: u16 = 30;
-        // 上栏 10 行（50%）- 2 行边框 ⇒ 内区 8 行 ⇒ 7 条正文 + 1 行 `+N`。
-        const H: u16 = 20;
-        const BUDGET: usize = 8;
+        // 侧栏区高 36（= 终端 40）⇒ 三格 16/16/4；上格 16 - 2 行边框 ⇒ 内区 14 行。
+        const H: u16 = 36;
+        const BUDGET: usize = 14;
         let app = app_with_panel(true);
         let palette = chrome(&app);
         let panel = panel_full_of_todos(24);
 
-        let buf = sidebar_buffer(W, H, Rect::new(0, 0, W, H), &panel, palette);
+        let buf = sidebar_buffer(
+            W,
+            H,
+            Rect::new(0, 0, W, H),
+            &sidebar_view(panel.clone()),
+            palette,
+        );
         let rows = buffer_rows(&buf);
         let text = rows.join("\n");
 
         // ① 几何前提：内区真的只有 `BUDGET` 行（算错了下面就测不出真行为）。
-        let upper = Rect::new(0, 0, W, H / 2);
+        let upper = sidebar_rows(Rect::new(0, 0, W, H))[0];
         let inner = Block::bordered().title(" Todo ").inner(upper);
         assert_eq!(inner.height as usize, BUDGET, "上栏内区行数：{inner:?}");
 
-        // ② `+N` 的 N = 总条数 - 可显示条数 = 24 - 7。
+        // ② `+N` 的 N = 总条数 - 可显示条数 = 24 - 13。
         assert!(
-            text.contains("+17 项未显示"),
+            text.contains("+11 项未显示"),
             "截断提示的数字与正文条数必须对得上：\n{text}"
         );
         // ③ `+N` 那行确实在屏上（不是被正文挤掉、只存于 `lines` 里）。
@@ -4984,14 +5343,20 @@ mod tests {
         let palette = chrome(&app);
         let panel = panel_full_of_todos(24);
 
-        // 上栏 3 行（H=6 ⇒ 50% = 3）- 2 行边框 ⇒ 内区 1 行。
-        const TINY_H: u16 = 6;
-        let upper = Rect::new(0, 0, W, TINY_H / 2);
+        // 三格 3/3/4（H=10）- 2 行边框 ⇒ 上格内区 1 行。
+        const TINY_H: u16 = 10;
+        let upper = sidebar_rows(Rect::new(0, 0, W, TINY_H))[0];
         let inner = Block::bordered().title(" Todo ").inner(upper);
         assert_eq!(inner.height, 1, "本例要求内区只剩 1 行：{inner:?}");
 
         // 不 panic 就是第一个断言（`saturating_sub` / `take(0)` 都不能越界）。
-        let buf = sidebar_buffer(W, TINY_H, Rect::new(0, 0, W, TINY_H), &panel, palette);
+        let buf = sidebar_buffer(
+            W,
+            TINY_H,
+            Rect::new(0, 0, W, TINY_H),
+            &sidebar_view(panel.clone()),
+            palette,
+        );
         let rows = buffer_rows(&buf);
         let text = rows.join("\n");
 
@@ -5009,14 +5374,17 @@ mod tests {
     #[test]
     fn sidebar_truncates_running_to_visible_height() {
         const W: u16 = 30;
-        const H: u16 = 20;
-        const BUDGET: usize = 8;
+        // 侧栏区高 36 ⇒ 三格 16/16/4；中格 16 - 2 行边框 ⇒ 内区 14 行。
+        const H: u16 = 36;
+        const BUDGET: usize = 14;
+        // 20 条、内区 14 行 ⇒ 13 条正文 + `+7 个未显示`。
+        const TOTAL: usize = 20;
         let app = app_with_panel(true);
         let palette = chrome(&app);
         let panel = crate::view::PanelView {
             todos: Vec::new(),
             todos_hidden: 0,
-            running: (0..8)
+            running: (0..TOTAL)
                 .map(|i| crate::view::RunningLine {
                     handle: format!("h{i}"),
                     label: format!("任务{i}"),
@@ -5025,18 +5393,23 @@ mod tests {
             running_hidden: 0,
         };
 
-        let buf = sidebar_buffer(W, H, Rect::new(0, 0, W, H), &panel, palette);
+        let buf = sidebar_buffer(
+            W,
+            H,
+            Rect::new(0, 0, W, H),
+            &sidebar_view(panel.clone()),
+            palette,
+        );
         let rows = buffer_rows(&buf);
         let text = rows.join("\n");
 
-        // 下栏与上栏同高同内区：`Percentage(50) × 2` ⇒ 上下各 `H/2`。
-        let lower = Rect::new(0, H / 2, W, H / 2);
+        // 下栏在第二格（rows[1]），与上栏同高同内区。
+        let lower = sidebar_rows(Rect::new(0, 0, W, H))[1];
         let inner = Block::bordered().title(" Running ").inner(lower);
         assert_eq!(inner.height as usize, BUDGET, "下栏内区行数：{inner:?}");
 
-        // 8 条、内区 8 行 ⇒ 7 条正文 + `+1 个未显示`。
         assert!(
-            text.contains("+1 个未显示"),
+            text.contains("+7 个未显示"),
             "running 侧的截断提示必须算对：\n{text}"
         );
         assert!(
@@ -5089,7 +5462,13 @@ mod tests {
         };
 
         let w = SIDE_MIN_WIDTH;
-        let buf = sidebar_buffer(w, H, Rect::new(0, 0, w, H), &panel, palette);
+        let buf = sidebar_buffer(
+            w,
+            H,
+            Rect::new(0, 0, w, H),
+            &sidebar_view(panel.clone()),
+            palette,
+        );
         let rows = buffer_rows(&buf);
 
         // ① 每行的显示宽度不得超过侧栏宽 —— 「预算算错就挤出内区」的护栏。

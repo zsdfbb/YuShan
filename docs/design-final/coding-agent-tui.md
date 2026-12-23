@@ -2072,26 +2072,29 @@ beta
 `raw_user_text` 传 `None`），但它会落盘、会在回放里画成一行 —— 那是「回合开始」的标记，
 不是用户输入。
 
-## 21. 右侧窄边栏：todo 清单 + subagent 运行状态 — as-built
+## 21. 右侧窄边栏：todo 清单 + subagent 运行状态 + Loop/Goal — as-built
 
-**ADR**：[`0075`](../adr/0075-tui-right-panel.md)（状态 accepted）。
-**设计**：[`docs/arch/tui-right-panel/design.md`](../arch/tui-right-panel/design.md)。
+**ADR**：[`0075`](../adr/0075-tui-right-panel.md)（状态 accepted）、
+[`0092`](../adr/0092-tui-right-panel-third-section.md)（第三格）。
+**设计**：[`docs/arch/tui-right-panel/design.md`](../arch/tui-right-panel/design.md)、
+[`docs/arch/tui-right-panel-third/design.md`](../arch/tui-right-panel-third/design.md)。
 **本节补充 §5 的 UI 形态** —— §5 描述的三 pane 固定分区在侧栏打开时收窄，而非新增一个 pane。
 
 ### 21.1 形态
 
-侧栏只切 **Chat 带**，垂直方向仍是三段（Chat / Input / Status）。栏高 = Chat 高，
-栏内上下两栏等分（todo 清单 / subagent 在跑状态）。
+侧栏只切 **Chat 带**，垂直方向仍是三段（Chat / Input / Status）。栏高 = Chat 高；
+栏内**三格**：上两格等分（todo 清单 / subagent 在跑状态），第三格固定 4 行（Loop / Goal，见 §21.12）。
 
 | 项 | 值 | 位置 |
 |---|---|---|
-| 栏宽 | `SIDE_WIDTH = 30`（内区 28 列 ≈ 14 汉字） | `draw.rs:96` |
-| 栏宽下限 | `SIDE_MIN_WIDTH = 12`；低于此 **不画栏** | `draw.rs:103` |
-| 上栏条数上限 | `PANEL_TODO_MAX = 24` | `crates/ys-tui-coding/src/view.rs:202` |
-| 下栏条数上限 | `PANEL_RUNNING_MAX = 8` | `crates/ys-tui-coding/src/view.rs:212` |
-| 单项字符上限 | `MAX_TODO_CONTENT_CHARS = 96` | `apps/ys-agent/src/view.rs:202` |
-| 在跑 label 上限 | `MAX_DESCRIPTION_CHARS = 120` | `apps/ys-agent/src/view.rs:208` |
-| 回合中推送节流 | `PANEL_THROTTLE = 300 ms` | `app_loop.rs:94` |
+| 栏宽 | `SIDE_WIDTH = 30`（内区 28 列 ≈ 14 汉字） | `draw.rs:43` |
+| 栏宽下限 | `SIDE_MIN_WIDTH = 12`；低于此 **不画栏** | `draw.rs:49` |
+| 第三格高 | `LOOP_GOAL_SECTION_HEIGHT = 4`（2 边框 + 2 内容） | `draw.rs:46` |
+| 上栏条数上限 | `PANEL_TODO_MAX = 24` | `crates/ys-tui-coding/src/view.rs:218` |
+| 下栏条数上限 | `PANEL_RUNNING_MAX = 8` | `crates/ys-tui-coding/src/view.rs:221` |
+| 单项字符上限 | `MAX_TODO_CONTENT_CHARS = 96` | `apps/ys-agent/src/view.rs:146` |
+| 在跑 label 上限 | `MAX_DESCRIPTION_CHARS = 120` | `apps/ys-agent/src/view.rs:149` |
+| 回合中推送节流 | `PANEL_THROTTLE = 300 ms` | `app_loop.rs:31` |
 
 **开关默认关**（`App.panel_visible = false`），纯 UI 本地状态：不落盘、不进 `Outbound::View`、
 不改 `ys-protocol`。命令是 `/panel [on|off]`（无参 = 翻转）。
@@ -2139,11 +2142,18 @@ if budget < SIDE_MIN_WIDTH { 0 } else { budget }
 `SIDE_MIN_WIDTH` 的存在理由是实测：栏宽 1–2 列时 `Block::inner` 的内区宽为 **0**，
 侧栏只剩一根边框、`truncate_to_width` 只吐出 `…` —— 既占位置又什么都不说。
 
-### 21.4 栏内上下等分
+### 21.4 栏内三格切分
 
-`Layout::vertical([Percentage(50), Percentage(50)])`。实测 `Percentage(50)` / `Fill(1)` /
-`Ratio(1,2)` 三种写法逐格相同，且两格之和恒等于总高；奇数高时上栏多 1 行。
+`Layout::vertical([Percentage(50), Percentage(50), Length(4)])`。实测 `Percentage(50)` / `Fill(1)` /
+`Ratio(1,2)` 三种写法逐格相同，两格之和恒等于总高；奇数高时上栏多 1 行。
 **不写奇偶补偿、不写 `H/2` 各算一次** —— 后者才会漏行。
+
+三格后：**侧栏区高**（= Chat 带高）减 4 行给第三格，上两格再 50/50。
+实测（ratatui 0.30，`Rect::new(0,0,30,H)`）：H=36（= 终端 40）⇒ `16/16/4`；
+H=41 ⇒ `19/18/4`；H=5 ⇒ `[1,0,4]`（中间格归 0）；H=4 ⇒ `[0,0,4]`。
+两个 section（todo / running）各只剩 **2 行内区**（原 4 行），`PANEL_RUNNING_MAX = 8` 仍成立
+（8 + 1 ≤ 14 内区），但其注释口径已改为「三格下 40 行终端内区 14 行」。
+`Length(4)` → `Min(4)` 是等价写法（实测 H=1..80 逐值相同），变异靶须用 `Length(6)`。
 
 ### 21.5 纵向裁断：`+N` 提示必留（设计 §3.3）
 
@@ -2304,6 +2314,35 @@ send(out_tx, Outbound::View(base.clone())).await
 **一条仍存在的取舍**：回合中推送的视图里，`turn_count` / token 数是**上一回合末**的值
 （回合中的增量只在回合末由 `build_view` 带入）。这是设计接受的——UI 的 `view` 唯一写者是
 `Outbound::View`，所以推出去的只会是「上一回合末的一致快照」，不会出现新旧字段混合。
+
+### 21.12 第三格：Loop / Goal（ADR-0092）
+
+**ADR**：[`0092`](../adr/0092-tui-right-panel-third-section.md)。
+**设计**：[`docs/arch/tui-right-panel-third/design.md`](../arch/tui-right-panel-third/design.md)（评审：
+`docs/arch/tui-right-panel-third/review.md`、`impl-review.md`）。
+
+- **`draw_sidebar`（`draw.rs:543`）形参 `&PanelView` → `&CodingView`**；三格切分见 21.4；
+  唯一生产调用点 `draw.rs:120`，测试里两处直调（`draw.rs:4636` 的用例、`sidebar_buffer` `:5043`）。
+- **`draw_loop_goal_section`（`draw.rs:672`）**：收两个窄形参（`Option<&LoopView>` / `Option<&GoalView>`），
+  不收整份 `&CodingView`；标题 ` Loop / Goal `，固定 2 行内容（第 1 行 loop、第 2 行 goal），
+  **直接 `take(2)`、不接 `sidebar_visible`**（结构上无溢出）；皆 `None` ⇒ 第 1 行占位
+  `（无 loop / 目标）`；每行走 `truncate_to_width`。
+- **数据不进 `PanelView`**：读 `CodingView.loop_state` / `goal`（已有字段）。
+  理由：`LoopView.next_label` 是字符串，并入 `PanelView` 会让 `last_panel == next` 永假，
+  退化成每事件一条 `Outbound::View`；`PanelView: Eq` 也不应降级。
+- **刷新节奏不变**：只在既有 6 个 `push_view` 点上路（`push_panel_if_changed` 零改动）。
+  代价（已接受）：追问链内 `goal.turns` 涨了不推、倒计时不自己走字（见 21.12 风险表）。
+- **`GoalState::view()`（`apps/ys-agent/src/goal_state.rs:32`）** + `push_view` 的实参（`app_loop.rs:735`）：
+  修复了 **`CodingView.goal` 在生产上恒为 `None`** 的缺口（同因的底部 `[goal]` 段也首次出现）。
+- **`/new` / `/clear` 不清 goal**（有意，`app_loop.rs:424`）：旧目标将在新会话的第三格可见（已接受）。
+
+**测试合同落地**（`draw.rs` / `goal_state.rs` / `app_loop.rs`）：
+`sidebar_third_section_shares_height_exactly` / `sidebar_loop_goal_section_renders_two_lines` /
+`sidebar_loop_goal_section_empty_state` / `sidebar_loop_goal_section_truncates_cjk` /
+`sidebar_loop_goal_section_survives_zero_inner_height` / `view_projects_text_turns_cap` /
+`push_view_fills_goal_from_state`；既有 5 条（`sidebar_halves_share_height_exactly` /
+`sidebar_renders_empty_state_boxes` / 三条 `sidebar_*_visible_height`）改为三格断言；
+6 条几何护栏未改即绿。
 
 ## 22. `/status` 的 websearch 月度用量行 — as-built（ADR-0086）
 

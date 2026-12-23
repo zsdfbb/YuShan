@@ -2,7 +2,7 @@
 
 > 需求与澄清见 [`context.md`](context.md)。本轮用户已定：三格，问「你建议什么」后按 §1.5 采纳。
 > 术语按 `docs/CONTEXT.md`：**轮**（round，一次模型调用）⊂ **回合**（turn，一次 `run_turn_chain`）。
-> 决策记录：[`docs/adr/0091-tui-right-panel-third-section.md`](../../adr/0091-tui-right-panel-third-section.md)。
+> 决策记录：[`docs/adr/0092-tui-right-panel-third-section.md`](../../adr/0092-tui-right-panel-third-section.md)。
 
 ---
 
@@ -233,7 +233,7 @@ ratatui 0.30，`Layout::vertical([Percentage(50), Percentage(50), Length(4)])` �
 - **M1 · 三格和恒等于总高、第三格恒 4 行**：任意侧栏区高 H ≥ 4，
   `rows[0].height + rows[1].height + rows[2].height == H` 且 `rows[2].height == 4`；
   侧栏区 36（终端 40）⇒ `16/16/4`，侧栏区 41 ⇒ `19/18/4`。
-  变异靶：`Length(4)` 改 `Min(4)` ⇒ 侧栏区 36 下第三格不再 4 ⇒ 用例红。
+  变异靶：`Length(4)` 改 `Length(6)` ⇒ 侧栏区 36 下第三格不再是 4 ⇒ 用例红。（`Length(4)` → `Min(4)` **不是**有效靶：实测 ratatui 0.30 下两者切分逐值相同。）
 - **M2 · 前两格高度只减 2**：侧栏区 36 时 Todo 内区 **14** 行（今天 16）—— 即 `Percentage(50)` 部分未被
   `Length(4)` 改动。（若改成 `Percentage(50)/25/25`，Running 内区会掉到 3，用例红）。
 - **M3 · 空态不塌**：`loop_state = None && goal = None` ⇒ 第三格 4 行框仍在、第 1 行列 `（无 loop / 目标）`、
@@ -282,7 +282,7 @@ ratatui 0.30，`Layout::vertical([Percentage(50), Percentage(50), Length(4)])` �
 
 | 层 | 用例 | 变异靶 |
 |---|---|---|
-| 单元（`draw.rs`） | `sidebar_third_section_shares_height_exactly`（侧栏区高 7/10/12/20/25/36/41：三格和 == H、第三格恒 4、前两格差 ≤ 1；**不断言「各 ≥ 1」** —— 实测侧栏区 5 ⇒ `[1,0,4]`、4 ⇒ `[0,0,4]`，中间格会归 0） | M1 / M2 |
+| 单元（`draw.rs`） | `sidebar_third_section_shares_height_exactly`（侧栏区高 10/12/20/25/36/41：三格和 == H、第三格恒 4、前两格差 ≤ 1；**不断言「各 ≥ 1」** —— 实测侧栏区 5 ⇒ `[1,0,4]`、4 ⇒ `[0,0,4]`，中间格会归 0） | M1 / M2 |
 | 单元（`draw.rs`） | `sidebar_loop_goal_section_renders_two_lines`（`loop 5m · 下次 14 分后` 与 `goal 3/200 修好…` 各占一行） | M3 |
 | 单元（`draw.rs`） | `sidebar_loop_goal_section_empty_state`（皆 `None` ⇒ 占位一行 + 第 2 行空白 + 框完整） | M3 |
 | 单元（`draw.rs`） | `sidebar_loop_goal_section_truncates_cjk`（`text` 200 字 `字`、宽 `SIDE_MIN_WIDTH` 与 41） | M5 |
@@ -394,6 +394,6 @@ ratatui 0.30，`Layout::vertical([Percentage(50), Percentage(50), Length(4)])` �
 ## 11. 相关文档
 
 - [`context.md`](context.md) — 上下文、约束与未澄清问题（本轮 Q1–Q8 的答案见 §1.5 与 §8）
-- [`docs/adr/0091-tui-right-panel-third-section.md`](../../adr/0091-tui-right-panel-third-section.md) — 决策记录
+- [`docs/adr/0092-tui-right-panel-third-section.md`](../../adr/0092-tui-right-panel-third-section.md) — 决策记录
 - [`docs/arch/tui-right-panel/design.md`](../tui-right-panel/design.md) — 前一轮（两栏）的设计
 - [`docs/design-final/coding-agent-tui.md`](../../design-final/coding-agent-tui.md) §21 — 两栏 as-built

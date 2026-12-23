@@ -4,7 +4,7 @@
 > 单元 = 一个可独立验证的不变量 / 契约，不是「一个目录」。
 
 ## 上下文引用
-参考设计计划：`docs/design-plans/2026-12-24-tui-right-panel-third.md`
+参考设计计划：`docs/design-plans/completed/2026-12-24-tui-right-panel-third.md`
 设计：`docs/arch/tui-right-panel-third/design.md` · 评审：`docs/arch/tui-right-panel-third/review.md`
 
 ## 接口冻结（soft 依赖的前提）
@@ -15,7 +15,8 @@
 - `draw_loop_goal_section(frame, area, loop_state: Option<&LoopView>, goal: Option<&GoalView>, palette)` — 本轮新定稿（U1 内部，非 pub）。
 
 ## 基线
-- **基线 ref**: `<Phase 3.0 跑 scripts/baseline.sh 填入>` · **工作区快照**: `<快照路径>`
+- **基线 ref**: `1f754e93be17959b135584ae79f9a72c3a387775`（备份分支 `sw-backup/tui-right-panel-third`）
+- **工作区快照**: `/home/zs/Develop/YuShan/.git/worktrees/1797870363_081399724/sw-snapshot-tui-right-panel-third.txt`
 
 ## 执行单元一览
 
@@ -38,7 +39,7 @@
   - 既有 6 条几何合同（`draw.rs:4431/4448/4496/4556/4678/4711`）**一条不改就绿**。
 - **测试场景**: 正常两行 / 仅 loop / 仅 goal / 皆空 / CJK 超宽 × 2 档宽 / 侧栏区高 4 与 5 / 厚度尺寸表
 - **验证命令**:
-  - `./scripts/par-test.sh -p ys-tui-coding` — 期望全绿（含既有 6 条几何护栏）
+  - `./scripts/par-test.sh 8 -- ys-tui-coding` — 期望全绿（含既有 6 条几何护栏）
   - `./scripts/cargo-build.sh -p ys-tui-coding` — 期望退出 0
   - `python3 scripts/lint-fn-length.py && python3 scripts/lint-fn-name.py` — 期望退出 0
 - **变异要求**（实现与 review 必做）:
@@ -64,7 +65,7 @@
 - **MANUAL_ACK_REQUIRED**: [ ] 无
 
 ## 验证清单
-- [ ] 每个不变量都有对应用例，且能被破坏后变红
-- [ ] `bash scripts/check-dag.sh docs/exec-plans/2026-12-24-tui-right-panel-third.md` — PASS
-- [ ] `python3 scripts/lint-fn-length.py` / `lint-fn-name.py` — 退出 0
-- [ ] `./scripts/par-test.sh` — 全绿
+- [x] 每个不变量都有对应用例，且能被破坏后变红
+- [x] `bash scripts/check-dag.sh docs/exec-plans/completed/2026-12-24-tui-right-panel-third.md` — PASS
+- [x] `python3 scripts/lint-fn-length.py` / `lint-fn-name.py` — 退出 0
+- [x] `./scripts/par-test.sh` — 全绿

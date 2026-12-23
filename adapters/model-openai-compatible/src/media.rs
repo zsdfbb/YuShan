@@ -32,16 +32,16 @@ pub const DEFAULT_MAX_IMAGES_PER_REQUEST: usize = 600;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MediaError {
     /// 打不开 / 读不出 / 不是普通文件；`reason` 是 OS 或本模块的原始描述。
-    #[error("could not read `{path}`: {reason}")]
+    #[error("读不到 `{path}`：{reason}")]
     ReadFailed { path: String, reason: String },
     /// 内容不是任何已知的图像容器（头不足、魔数不匹配、尺寸字段异常）。
-    #[error("`{path}` is not a recognized image: {reason}")]
+    #[error("`{path}` 不是可识别的图片：{reason}")]
     NotAnImage { path: String, reason: String },
     /// 认得是图，但像素格式不适合直接送进视觉请求（如 `bmp` / `tiff`）。
-    #[error("unsupported image `{mime}` at `{path}`")]
+    #[error("不支持的图片格式 `{mime}`：`{path}`")]
     UnsupportedFormat { path: String, mime: String },
     /// 单图超限：`bytes` 是编码后的实际字节数（出错路径上也精确），`limit` 是当前生效的 [`MediaLimits::single_max_bytes`]。
-    #[error("image is too large: {bytes} > {limit} bytes")]
+    #[error("图片太大：{bytes} > {limit} 字节")]
     SingleTooLarge { bytes: usize, limit: usize },
 }
 
@@ -264,7 +264,7 @@ pub fn resolve_image(path: &str, cache: &MediaCache) -> Result<Arc<str>, MediaEr
     if meta.is_dir() {
         return Err(MediaError::ReadFailed {
             path: path.to_owned(),
-            reason: "is a directory, not a file".to_owned(),
+            reason: "是目录，不是文件".to_owned(),
         });
     }
 
@@ -284,13 +284,13 @@ pub fn resolve_image(path: &str, cache: &MediaCache) -> Result<Arc<str>, MediaEr
     if raw.is_empty() {
         return Err(MediaError::NotAnImage {
             path: path.to_owned(),
-            reason: "file is empty".to_owned(),
+            reason: "文件是空的".to_owned(),
         });
     }
     let Some((format, _width, _height)) = sniff_image(&raw) else {
         return Err(MediaError::NotAnImage {
             path: path.to_owned(),
-            reason: format!("unrecognized image header (checked {HEAD_BYTES} bytes)"),
+            reason: format!("无法识别的图片头（只检查了 {HEAD_BYTES} 字节）"),
         });
     };
     if !format.is_vision_supported() {

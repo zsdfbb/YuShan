@@ -779,6 +779,8 @@ pub struct AppSubagentRunner<'a> {
     exec: ys_tools_basic::Exec,
     /// `read` 结果字节预算（父子两表同值）。
     result_budget: usize,
+    /// 父角色的允许集：`Some` ⇒ 派出的子表也要收窄到它（父只读时子不得可写）。
+    parent_allow: Option<Vec<String>>,
 }
 
 impl<'a> AppSubagentRunner<'a> {
@@ -827,12 +829,19 @@ impl<'a> AppSubagentRunner<'a> {
             catalogue: empty_catalogue(),
             exec: ys_tools_basic::Exec::unsandboxed(),
             result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
+            parent_allow: None,
         }
     }
 
     /// 注入 `read` 结果字节预算（父子两表同值，否则同一 `read` 两处行为不一致）。
     pub fn with_result_budget(mut self, result_budget: usize) -> Self {
         self.result_budget = result_budget;
+        self
+    }
+
+    /// 绑定父角色的允许集：`Some` ⇒ 派出的子表不得超出它（`plan` 只读时子 agent 也必须只读）。
+    pub fn with_parent_allow(mut self, parent_allow: Option<Vec<String>>) -> Self {
+        self.parent_allow = parent_allow;
         self
     }
 
@@ -898,6 +907,8 @@ pub struct SubagentSetup {
     exec: ys_tools_basic::Exec,
     /// `read` 结果字节预算（`[runtime].result_budget_bytes`）；父子两表必须同值。
     result_budget: usize,
+    /// 父角色的允许集：`Some` ⇒ 派出的子表也要收窄到它（父只读时子不得可写）。
+    parent_allow: Option<Vec<String>>,
 }
 
 impl SubagentSetup {
@@ -931,12 +942,19 @@ impl SubagentSetup {
             catalogue: empty_catalogue(),
             exec: ys_tools_basic::Exec::unsandboxed(),
             result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
+            parent_allow: None,
         }
     }
 
     /// 注入 `read` 结果字节预算（父子两表同值，否则同一 `read` 两处行为不一致）。
     pub fn with_result_budget(mut self, result_budget: usize) -> Self {
         self.result_budget = result_budget;
+        self
+    }
+
+    /// 绑定父角色的允许集：`make_runner` 转递给派发器（`plan` 只读时子 agent 也不得可写）。
+    pub fn with_parent_allow(mut self, parent_allow: Option<Vec<String>>) -> Self {
+        self.parent_allow = parent_allow;
         self
     }
 
@@ -1027,12 +1045,19 @@ impl SubagentSetup {
         .with_session(self.session.clone())
         .with_roles(self.roles.clone(), self.catalogue.clone())
         .with_result_budget(self.result_budget)
+        .with_parent_allow(self.parent_allow.clone())
         .with_exec(self.exec.clone())
     }
 
     /// 结果投递表（供 app 循环在**回合之间**等它落地）。
     pub fn pending_results(&self) -> &Arc<PendingResults> {
         &self.results
+    }
+
+    /// 测试用：父允许集（钉住 `plan` 只读确实传到了派发器）。
+    #[cfg(test)]
+    pub fn parent_allow_for_test(&self) -> Option<Vec<String>> {
+        self.parent_allow.clone()
     }
 
     /// 在跑的子 agent 与主题的当下快照：生死判据（`Weak` 能否 upgrade）只能在取快照那一刻成立。
@@ -1323,6 +1348,7 @@ impl AppSubagentRunner<'_> {
             _live: guard,
             exec: self.exec.clone(),
             result_budget: self.result_budget,
+            parent_allow: self.parent_allow.clone(),
         }
     }
 }
@@ -1353,36 +1379,48 @@ struct ChildTask {
     exec: ys_tools_basic::Exec,
     /// `read` 结果字节预算（父子两表同值）。
     result_budget: usize,
+    /// 父角色的允许集：`Some` ⇒ 子表不得超出它（父只读时子也必须只读，否则 `write`/`edit` 直走 `tokio::fs` 逃过沙箱）。
+    parent_allow: Option<Vec<String>>,
 }
 
-/// 子 agent 的工具表：允许集只作用于基础 11 元，追加段永不参与；`Explain`/`General` 逐字同今天。
+/// 子 agent 的工具表：允许集只作用于基础 11 元，追加段永不参与。
 fn child_tools(
     mode: &SubagentMode,
     def: Option<&RoleDef>,
+    parent_allow: Option<&[String]>,
     workspace: &Path,
     web: WebConfig,
     exec: &ys_tools_basic::Exec,
     result_budget: usize,
 ) -> Vec<Box<dyn Tool>> {
-    match mode {
-        SubagentMode::Explore => {
-            let tools =
-                crate::toolset::build_tools_using_exec(workspace, web, exec, None, result_budget);
-            tools
-                .into_iter()
-                .filter(|tool| !matches!(tool.spec().name.as_str(), "write" | "edit"))
-                .collect()
-        }
-        SubagentMode::Custom(_) => crate::toolset::build_tools_using_exec(
-            workspace,
-            web,
-            exec,
-            def.and_then(|d| d.tools.as_deref()),
-            result_budget,
+    let own: Option<&[String]> = match mode {
+        SubagentMode::Custom(_) => def.and_then(|d| d.tools.as_deref()),
+        SubagentMode::Explore | SubagentMode::General => None,
+    };
+    let allow: Option<Vec<String>> = match (own, parent_allow) {
+        (Some(own), Some(parent)) => Some(
+            own.iter()
+                .filter(|n| parent.contains(n))
+                .cloned()
+                .collect(),
         ),
-        SubagentMode::General => {
-            crate::toolset::build_tools_using_exec(workspace, web, exec, None, result_budget)
-        }
+        (Some(own), None) => Some(own.to_vec()),
+        (None, Some(parent)) => Some(parent.to_vec()),
+        (None, None) => None,
+    };
+    let tools = crate::toolset::build_tools_using_exec(
+        workspace,
+        web,
+        exec,
+        allow.as_deref(),
+        result_budget,
+    );
+    match mode {
+        SubagentMode::Explore => tools
+            .into_iter()
+            .filter(|tool| !matches!(tool.spec().name.as_str(), "write" | "edit"))
+            .collect(),
+        SubagentMode::General | SubagentMode::Custom(_) => tools,
     }
 }
 
@@ -1394,6 +1432,7 @@ impl ChildTask {
         let tools = child_tools(
             &self.mode,
             self.def.as_ref(),
+            self.parent_allow.as_deref(),
             &self.workspace,
             self.web.clone(),
             &self.exec,
@@ -2009,10 +2048,9 @@ impl Tool for SubagentAsyncTool {
             .map_err(ToolError::Execution)?;
         Ok(ToolResult::text(
             format!(
-                "Started sub-agent in the background.\nhandle: {handle}\n\
-                 Its result will be delivered to you automatically when it finishes — do NOT \
-                 poll for it. Keep working on your own part now: it keeps running after this \
-                 turn ends, and its result arrives to you as a new turn."
+                "已在后台启动子 agent。\nhandle: {handle}\n\
+                 它跑完后结果会自动送达 —— 不要 poll 它。现在继续做你手上那部分：本回合结束后它\
+                 仍在跑，结果会作为一个新回合到达。"
             ),
             false,
         ))
@@ -2613,6 +2651,7 @@ mod tests {
         let general = child_tools(
             &SubagentMode::General,
             None,
+            None,
             &base,
             web(),
             &ys_tools_basic::Exec::unsandboxed(),
@@ -2625,6 +2664,7 @@ mod tests {
 
         let explore = child_tools(
             &SubagentMode::Explore,
+            None,
             None,
             &base,
             web(),
@@ -2690,6 +2730,7 @@ mod tests {
             let web = WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
             let tools = child_tools(
                 &SubagentMode::General,
+                None,
                 None,
                 &ws,
                 web,
@@ -5268,6 +5309,7 @@ mod tests {
         let tools = child_tools(
             &SubagentMode::custom("reviewer"),
             Some(&def),
+            None,
             &base,
             web(),
             &ys_tools_basic::Exec::unsandboxed(),

@@ -237,7 +237,9 @@ pub fn has_custom_prompt(cwd: &Path) -> bool {
 /// 渲染 `<available_skills>` 段 —— 前言三句都是**承重**的：用 `read` 打开 `location`（零工具路线的唯一触发线索）；相对路径按 **skill 自己所在目录**解析（正文常交叉引用兄弟 skill，按 CWD 必然找不到）；能力边界声明（正文里约 20 处 Claude 专有工具名在本 runtime 静默失效，不做符号映射）。
 fn skill_section(lines: &str, has_subagent: bool) -> String {
     let capability = if has_subagent {
-        "本运行时可以通过 `subagent_async` 工具把任务派发给子 agent。它没有 plan 模式 —— 忽略要求进入 plan 模式的指令。"
+        "本运行时可以通过 `subagent_async` 工具把任务派发给子 agent。\n\
+         没有 plan 模式：只读规划交给内置主 agent `plan`（`/plan [<任务>]` 或 `/agent plan`）——\
+         忽略要求进入 plan 模式的指令。"
     } else {
         "本运行时没有子 agent，也没有 plan 模式 —— 忽略要求它们的内容。"
     };
@@ -1130,6 +1132,10 @@ mod tests {
         assert!(
             !parent.contains("没有子 agent"),
             "父提示不得再说 no subagents；prompt = {parent}"
+        );
+        assert!(
+            parent.contains("主 agent `plan`") && parent.contains("/plan"),
+            "父提示须把只读规划指向内置主 agent `plan`（而非否认 plan 模式）；prompt = {parent}"
         );
         assert!(
             parent.contains(&format!(

@@ -215,7 +215,7 @@ fn unsupported_model_gets_placeholder_and_no_image() {
     assert!(
         texts
             .iter()
-            .any(|t| t == "image content omitted because you do not support image input"),
+            .any(|t| t == "已省略图片内容：你不支持图像输入"),
         "缺占位：{texts:?}"
     );
 
@@ -237,7 +237,7 @@ fn unsupported_placeholder_appears_once_per_batch() {
 
     let hits = all_texts(&out)
         .iter()
-        .filter(|t| *t == "image content omitted because you do not support image input")
+        .filter(|t| *t == "已省略图片内容：你不支持图像输入")
         .count();
     assert_eq!(hits, 1, "占位应只出现一次：{:?}", all_texts(&out));
     assert!(all_image_urls(&out).is_empty());
@@ -260,7 +260,7 @@ fn provider_bit_off_disables_images_even_for_vision_model() {
     assert!(
         all_texts(&out)
             .iter()
-            .any(|t| t == "image content omitted because you do not support image input")
+            .any(|t| t == "已省略图片内容：你不支持图像输入")
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -280,7 +280,7 @@ fn placeholder_read_failed_is_verbatim() {
     assert_eq!(texts.len(), 1, "{texts:?}");
     assert!(
         texts[0].starts_with(
-            "yushan could not read the local image at `/nonexistent/yushan-absent-image.png`: "
+            "yushan 读不到本地图片 `/nonexistent/yushan-absent-image.png`："
         ),
         "逐字不符：{:?}",
         texts[0]
@@ -309,7 +309,7 @@ fn placeholder_invalid_image_is_verbatim() {
     let texts = all_texts(&out);
     assert_eq!(texts.len(), 1, "{texts:?}");
     assert!(
-        texts[0].starts_with(&format!("Image located at `{p}` is invalid: ")),
+        texts[0].starts_with(&format!("`{p}` 处的图片无效：")),
         "逐字不符：{:?}",
         texts[0]
     );
@@ -340,7 +340,7 @@ fn placeholder_unsupported_format_is_verbatim() {
     assert_eq!(texts.len(), 1, "{texts:?}");
     assert_eq!(
         texts[0],
-        format!("yushan cannot attach image at `{p}`: unsupported image `image/bmp`.")
+        format!("yushan 无法附上图片 `{p}`：不支持的图片格式 `image/bmp`。")
     );
     assert!(all_image_urls(&out).is_empty());
 
@@ -364,14 +364,14 @@ fn placeholder_single_too_large_is_verbatim() {
     let texts = all_texts(&out);
     assert_eq!(texts.len(), 1, "{texts:?}");
     // 逐字形态：前缀 + `{size} > {limit}`；数值随注入上限变化，故只钉形态与单位。
-    let expected_prefix = format!("yushan cannot attach image at `{p}`: too large (");
+    let expected_prefix = format!("yushan 无法附上图片 `{p}`：太大（");
     assert!(
         texts[0].starts_with(&expected_prefix),
         "逐字不符：{:?}",
         texts[0]
     );
     assert!(
-        texts[0].ends_with(" > 512 B)."),
+        texts[0].ends_with(" > 512 B）。"),
         "上限口径不符：{:?}",
         texts[0]
     );
@@ -407,7 +407,7 @@ fn placeholder_request_budget_is_verbatim_and_second_image_degrades() {
     assert_eq!(
         texts,
         vec![format!(
-            "[image too large: {b} (would exceed the 4 KiB request budget)]"
+            "[图片太大：{b}（会超出 4 KiB 的请求预算）]"
         )],
         "逐字不符"
     );
@@ -437,7 +437,7 @@ fn placeholder_image_count_is_verbatim() {
     assert_eq!(
         all_texts(&out),
         vec![format!(
-            "[image too large: {} (over the 2 images per request limit)]",
+            "[图片太大：{}（超出每请求 2 张图片的上限）]",
             paths[2]
         )],
         "逐字不符"

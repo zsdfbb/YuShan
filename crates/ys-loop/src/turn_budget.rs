@@ -7,7 +7,7 @@ pub const ELIDE_HEAD_LINES: usize = 40;
 /// 降级后保留的头部字节数。
 pub const ELIDE_HEAD_BYTES: usize = 2 * 1024;
 /// 降级标记（幂等哨兵）：已含本标记的内容不再二次降级。
-pub const ELIDED_MARKER: &str = "[earlier tool result elided";
+pub const ELIDED_MARKER: &str = "[已省略较早的工具结果";
 
 /// 一段消息里所有 `ToolResult` 块的估算 token 之和（正文与工具调用参数不计）。
 pub fn tool_result_tokens(messages: &[Message]) -> usize {
@@ -42,9 +42,8 @@ pub fn needs_elision(content: &str) -> bool {
 fn elision_notice(dropped_bytes: usize) -> String {
     let kib = dropped_bytes.div_ceil(1024);
     format!(
-        "[earlier tool result elided to keep this turn's output bounded (~{kib} KiB dropped). \
-         Re-run the tool with a narrower scope (pattern/path/context, or read a line range) if \
-         you need the full result]"
+        "[已省略较早的工具结果，以把本回合的输出控制在预算内（丢掉约 {kib} KiB）。\
+         要完整结果就用更窄的范围（pattern/path/context，或读一个行区间）重跑该工具]"
     )
 }
 
@@ -409,7 +408,7 @@ mod tests {
                 },
                 ContentBlock::ToolResult {
                     tool_call_id: ys_core::ToolCallId(format!("{id}-c")),
-                    content: format!("{ELIDED_MARKER} ~1 KiB dropped]"),
+                    content: format!("{ELIDED_MARKER} ~1 KiB 被丢弃]"),
                     is_error: false,
                 },
             ],
@@ -468,7 +467,7 @@ mod tests {
             (
                 vec![
                     plain_msg("s"),
-                    tool_result_msg("c1", format!("{ELIDED_MARKER} ~2 KiB dropped]")),
+                    tool_result_msg("c1", format!("{ELIDED_MARKER} ~2 KiB 被丢弃]")),
                     tool_result_msg("c2", big()),
                     tool_result_msg("c3", big()),
                 ],

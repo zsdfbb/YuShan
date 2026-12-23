@@ -50,16 +50,22 @@ crates/ys-tui-coding/src/{view,commands,prompter,events,draw,lib}.rs
 - **N1 零漂移**：`build_tools_filtered(ws, web, None)` 逐字节 == `build_tools`；
   `build_role(ws, None)` == `build(ws)`；`tail = None` 提示逐字节不变。
 - **N2 子面不变**：`explore` 9 元表与 `build_explore_prompt` 不变；`<available_agents>`
-  仅在面含 `subagent_async` 且角色表非空时渲染。
+  仅在面含 `subagent_async` 且角色表非空时渲染；`<role>` 段的工具清单取**追加后的父表**
+  （不再只列基础表）。
 - **N3 不可能递归**：角色子表不含 6 个追加段名；`APPENDED_TOOL_NAMES` 与
   `assembly` 真实 push 序列一致；角色父表 JSON 以自己的子表 JSON 为前缀。
+- **N3b 只读可派发且仍只读（ADR-0085 修订）**：`plan` 父表含 `subagent_*`；
+  派出的子表继承父允许集（`build_role` → `SubagentSetup::with_parent_allow` →
+  `make_runner` → `ChildTask` → `child_tools`），故子 agent 同样无 `write` / `edit`，
+  `bash` 也在同一份 `ro` `Exec` 里。
 - **N5 用户设置优先**：`effective_model()` = `user_model > role_model > model`；
   `effective_reasoning_effort` / `effective_effort_level` / `disable_thinking` 同源。
 - **N6 切换不动历史**：`SetAgent` 未知名 ⇒ 一行提示且状态一字不变；
   `Some("general")` / `""` / `None` 归一为回 general。
 - **N7 恢复判据（M12）**：同工作区、不同角色的 `/resume` 也重建；已删角色 ⇒
   提示 + 回退 general + meta 保留原值。
-- **N8 派发**：`agent:"reviewer"` 子表 == 基础表过滤、无追加段；未知角色 ⇒ `Err`；
+- **N8 派发**：`agent:"reviewer"` 子表 == 基础表过滤 ∧ 父允许集交集（父为只读内置时
+  不再能拿到写工具）、无追加段；未知角色 ⇒ `Err`；
   工具 `model` 与 `def.model` 冲突 ⇒ `Err`；`model`（工具参数或角色 `model:`）可写 `provider/model` 限定名，
   或在已登录 provider 目录里唯一反查（歧义 ⇒ `Err`，未登录 ⇒ `Err`）—— 端点/方言/窗口都按归属 provider。
 - **N9 TUI**：`/agent` 命令（无参打印 `name + description + [current]` 清单，切角色靠 `/agent <name>`）、

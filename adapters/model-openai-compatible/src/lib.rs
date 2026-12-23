@@ -1278,23 +1278,23 @@ fn normalize_finish_reason(raw: Option<String>) -> FinishReason {
 
 /// 「你的模型看不了图」的占位：不带路径且同一批只发一次 —— 模型对此无能为力，逐图重复路径只是烧 token。
 pub const UNSUPPORTED_IMAGE_PLACEHOLDER: &str =
-    "image content omitted because you do not support image input";
+    "已省略图片内容：你不支持图像输入";
 
 /// [`MediaError`] → 给模型看的一条文本占位：除「模型不支持图像」那条外都带路径与原因，模型据此能换路径 / 换文件 / 改用 `ocr`。
 pub fn media_error_placeholder(path: &str, err: &MediaError) -> String {
     match err {
         MediaError::ReadFailed { reason, .. } => {
-            format!("yushan could not read the local image at `{path}`: {reason}")
+            format!("yushan 读不到本地图片 `{path}`：{reason}")
         }
         MediaError::NotAnImage { reason, .. } => {
-            format!("Image located at `{path}` is invalid: {reason}")
+            format!("`{path}` 处的图片无效：{reason}")
         }
         MediaError::UnsupportedFormat { mime, .. } => {
-            format!("yushan cannot attach image at `{path}`: unsupported image `{mime}`.")
+            format!("yushan 无法附上图片 `{path}`：不支持的图片格式 `{mime}`。")
         }
         // 本仓无缩放能力 ⇒ 只能拒绝并说明；报「超了哪个上限」而不是拼死字节数，因上限会经 `MediaLimits` 注入变化。
         MediaError::SingleTooLarge { bytes, limit } => format!(
-            "yushan cannot attach image at `{path}`: too large ({} > {}).",
+            "yushan 无法附上图片 `{path}`：太大（{} > {}）。",
             human_bytes(*bytes),
             human_bytes(*limit)
         ),
@@ -1304,14 +1304,14 @@ pub fn media_error_placeholder(path: &str, err: &MediaError) -> String {
 /// 请求体累计预算超限的占位。
 pub fn request_budget_placeholder(path: &str, limit: usize) -> String {
     format!(
-        "[image too large: {path} (would exceed the {} request budget)]",
+        "[图片太大：{path}（会超出 {} 的请求预算）]",
         human_bytes(limit)
     )
 }
 
 /// 单请求图数超限的占位。
 pub fn image_count_placeholder(path: &str, limit: usize) -> String {
-    format!("[image too large: {path} (over the {limit} images per request limit)]")
+    format!("[图片太大：{path}（超出每请求 {limit} 张图片的上限）]")
 }
 
 /// 字节数 → 给模型看的可读单位（`1.5 KiB` / `32 MiB` / `900 B`）：1024 进制、一位小数、向上取整 —— 四舍五入会印出 `too large (32 MiB > 32 MiB)` 这种自相矛盾的句子。

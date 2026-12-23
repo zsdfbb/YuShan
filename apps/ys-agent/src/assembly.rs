@@ -263,8 +263,13 @@ impl AgentFactory {
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
         let child_prompt = prompt::build_system_prompt(workspace, &child_specs, &self.catalogue);
 
-        let subagent =
-            self.build_subagent_setup(workspace, &child_specs, child_prompt, exec.clone());
+        let subagent = self.build_subagent_setup(
+            workspace,
+            &child_specs,
+            child_prompt,
+            exec.clone(),
+            role.and_then(|def| def.tools.as_deref()),
+        );
 
         // 父表 = 子表 + 追加段末位（追加段恒在，过滤只作用于基础 11 元）。
         let tools =
@@ -274,7 +279,7 @@ impl AgentFactory {
         let tool_specs = tool_spec_bytes(&specs);
 
         let roster = self.role_roster();
-        let role_tool_names: Vec<String> = child_specs.iter().map(|s| s.name.clone()).collect();
+        let role_tool_names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
         let body = role.map(|def| crate::roles::prompt_body(def, exec.has_sandbox()));
         let tail = role_tail(role, body.as_deref(), &role_tool_names, roster.as_deref());
         let system_prompt = prompt::build_system_prompt_with_tail(
@@ -317,6 +322,7 @@ impl AgentFactory {
         child_specs: &[ys_tool::ToolSpec],
         child_prompt: String,
         exec: ys_tools_basic::Exec,
+        parent_allow: Option<&[String]>,
     ) -> SubagentSetup {
         // 探索表 = 子表去掉写工具（**排除集之外全进** ⇒ 新增工具默认进 explore，`ocr` 是有意保留的只读例外）。
         let explore_specs: Vec<_> = child_specs
@@ -346,6 +352,7 @@ impl AgentFactory {
         // 与后台工具 / `remember` 共用同一份会话槽：`/new` / `/resume` 写槽即同时刷新子 agent 结果的会话归属。
         .with_session(self.session.clone())
         .with_result_budget(self.result_budget)
+        .with_parent_allow(parent_allow.map(|a| a.to_vec()))
         .with_exec(exec)
     }
 
@@ -392,12 +399,10 @@ impl AgentFactory {
             ));
         }
         // **追加顺序是契约**：`subagent_async` 必须排在 `bash_bg` **之后**，追加段只能往后长 —— 子表仍是父表 JSON 的字节前缀。
-        // 只读内置角色不挂派发面（子 agent 的 `write`/`edit` 不经沙箱）。
-        if !readonly_builtin {
-            tools.push(Box::new(crate::subagent::SubagentAsyncTool::new()));
-            tools.push(Box::new(SubagentListTool::new()));
-            tools.push(Box::new(SubagentSendTool::new()));
-        }
+        // 只读内置角色也挂派发面：派出的子表继承父允许集（`with_parent_allow`）⇒ 仍无 `write`/`edit`。
+        tools.push(Box::new(crate::subagent::SubagentAsyncTool::new()));
+        tools.push(Box::new(SubagentListTool::new()));
+        tools.push(Box::new(SubagentSendTool::new()));
         // 追加段末两位：插件折表给的 `todo`（100）与 `remember`（101）；`None` ⇒ 同步同源构造。
         match appended {
             Some(plugins) => {
@@ -1032,10 +1037,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 内置 `plan`：父表 = 基础 9 元 + `todo`（interactive 下 + `bash_bg`），
-    /// 无 `write`/`edit`/`remember`/`subagent_*`；`Exec` 为 `ro` 且 `has_sandbox()` 真（有 feature 时）。
+    /// 内置 `plan`：父表 = 基础 9 元 + `bash_bg`/`subagent_*`/`todo`，
+    /// 无 `write`/`edit`/`remember`；派出的子表继承父允许集 ⇒ 同样无写工具。`Exec` 为 `ro`。
     #[test]
-    fn builtin_plan_parent_table_is_readonly_and_has_no_dispatch() {
+    fn builtin_plan_parent_table_is_readonly_and_dispatches_readonly_children() {
         let _guard = crate::test_env::env_lock();
         let base = unique_dir("plan_table");
         let def = crate::roles::builtin("plan").expect("内置 plan 应存在");
@@ -1043,17 +1048,16 @@ mod tests {
         let built = f.build_role(&base, Some(&def)).unwrap();
 
         let names: Vec<&str> = built.parent_specs.iter().map(|s| s.name.as_str()).collect();
-        for gone in [
-            "write",
-            "edit",
-            "remember",
-            "subagent_async",
-            "subagent_list",
-            "subagent_send",
-        ] {
+        for gone in ["write", "edit", "remember"] {
             assert!(
                 !names.contains(&gone),
                 "plan 父表不得含 `{gone}`：{names:?}"
+            );
+        }
+        for present in ["subagent_async", "subagent_list", "subagent_send"] {
+            assert!(
+                names.contains(&present),
+                "plan 父表应可派发子 agent（仍无写工具）：缺 `{present}`：{names:?}"
             );
         }
         assert!(names.contains(&"todo"), "plan 仍需 todo：{names:?}");
@@ -1073,6 +1077,13 @@ mod tests {
         // 有 sandbox feature 的构建：必须拿到 ro 沙箱。
         #[cfg(feature = "sandbox")]
         assert!(built.exec.has_sandbox(), "plan 必须拿到 ro 沙箱");
+
+        // 派出去的子 agent 继承父允许集（`parent_allow`），故不能在父表层面放写工具。
+        assert_eq!(
+            built.subagent.parent_allow_for_test().as_deref(),
+            def.tools.as_deref(),
+            "plan 父允许集必须传给派发器 ⇒ 子 agent 也无写工具"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

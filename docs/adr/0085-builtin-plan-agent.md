@@ -101,3 +101,19 @@ accepted（2026-12-20，已实现：`roles::builtin("plan")`）· 原 proposed�
 
 副作用：若本机没有 seabox / 关 `sandbox` feature，`plan` 仍可切，只读保证退化为「工具表 + 提示」，
 `bash` 不再被拦（提示里已明说）。
+
+
+## 修订（2026-12-26）：`plan` 恢复派发子 agent，只读子表继承父允许集
+
+用户指出：`plan` 不能派发子 agent 让「并行调研」能力白丢。据此推翻上面的
+「`append_parent_tools` 为只读内置角色减三个 `subagent_*`」：
+
+- **父表恢复 `subagent_async` / `subagent_list` / `subagent_send`**（`remember` 仍摘）。
+- **只读不再靠「不挂派发面」，而靠子表继承父允许集**：`build_role` 把
+  `role.tools`（`plan` 的 9 元，无 `write` / `edit`）经 `SubagentSetup::with_parent_allow`
+  传到 `child_tools`：`General` 与 `Custom` 都以它收窄（与角色自己的 `tools` 取交集），
+  `Explore` 仍是「子表去写工具」。`Exec` 是同一份装配期 `ro`，子 agent 的 `bash` 也受限。
+- **不可递归仍成立**：子表无追加段，`roles::find` 只查磁盘 ⇒ `agent:"plan"` 仍 `Err`。
+- **提示同步**：`PLAN_PROMPT` 写「可派子 agent、它们同样无写工具」；`<role>` 段的工具
+  清单改取追加后的父表（原先只列基础表，与实际表不符）；skill 段的
+  「没有 plan 模式」改为「只读规划交给内置主 agent `plan`（`/plan [<任务>]` 或 `/agent plan`）」。

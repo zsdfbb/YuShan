@@ -25,11 +25,11 @@ const TASK: &str = "Reply with exactly the two characters: ok";
 fn skill_section(lines: &str) -> String {
     format!(
         "<available_skills>\n\
-         Skills you can load. Each entry is `- <command>: <description> (location: <absolute path>)`.\n\
-         To use a skill, open its `location` with the read tool and follow that file.\n\
-         Relative paths inside a skill body (e.g. `references/...`, or a sibling skill) resolve \
-         relative to that skill's own directory, not the current working directory.\n\
-         This runtime has no subagents and no plan mode — ignore instructions that ask for them.\n\
+         你可以加载的 skill。每项形如 `- <command>: <description> (location: <绝对路径>)`。\n\
+         要用某个 skill，用 read 工具打开它的 `location` 并照着那个文件做。\n\
+         skill 正文里的相对路径（例如 `references/...` 或兄弟 skill）按该 skill 自身所在目录解析，\
+         而不是当前工作目录。\n\
+         本运行时没有子 agent，也没有 plan 模式 —— 忽略要求它们的内容。\n\
          \n\
          {lines}\n\
          </available_skills>"

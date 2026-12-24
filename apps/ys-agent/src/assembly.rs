@@ -459,6 +459,19 @@ mod tests {
         dir
     }
 
+    /// `unique_dir` 的 `target/tmp` 版：在 `/tmp` 之外（`WorkspaceRo` 恒放 `/tmp:rw`），
+    /// 又落在 workspace 内，跑在外层只读/读写沙箱里都可写。
+    fn unique_target_tmp(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("yushan_assembly_{tag}_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     /// 生产同形的工厂（**带**后台上下文）：注册表落临时目录，**绝不**碰真实 `bg` 目录。
     fn factory(base: &Path) -> AgentFactory {
         // 确定性 web 配置：绝不 `from_env()`（结果随机器 env 漂移）。
@@ -749,16 +762,10 @@ mod tests {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let _guard = crate::test_env::env_lock();
         let base = unique_dir("plan_ro");
-        let Some(home) = std::env::var_os("HOME") else {
-            return;
-        };
-        let ws = std::path::PathBuf::from(home).join(format!(
-            "yushan_plan_ro_ws_{}_{}",
-            std::process::id(),
+        let ws = unique_target_tmp(&format!(
+            "plan_ro_ws_{}",
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_dir_all(&ws);
-        std::fs::create_dir_all(&ws).unwrap();
         let def = crate::roles::builtin("plan").expect("内置 plan 应存在");
         let f = factory(&base);
         let built = f.build_role(&ws, Some(&def)).unwrap();

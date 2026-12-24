@@ -79,6 +79,23 @@ fn skip_if_no_user_ns() -> bool {
     false
 }
 
+/// `unshare(CLONE_NEWUSER)` 成功不代表 uid 映射写得进去：外层 Landlock 会拒
+/// 写 `/proc/self/uid_map`，子进程于是拿不到映射（uid 回落成 overflowuid 65534）。
+/// 这类用例（`--uid` / `--gid`）需先确认映射真的生效。
+fn skip_if_no_uid_map() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ok = *CACHE.get_or_init(|| {
+        let out = run_cli(&["run", "--unshare-user", "--", "id", "-u"]);
+        let got = out.stdout.trim().to_string();
+        let real = unsafe { libc::getuid() }.to_string();
+        got == real
+    });
+    if !ok {
+        eprintln!("uid_map not writable (outer sandbox?), skipping test");
+    }
+    !ok
+}
+
 fn skip_if_no_net_ns() -> bool {
     if !namespaces::is_net_namespace_available() {
         eprintln!("net namespace not available, skipping test");
@@ -147,7 +164,7 @@ fn unshare_user_basic() {
 
 #[test]
 fn unshare_user_uid_1000() {
-    if skip_if_no_user_ns() {
+    if skip_if_no_user_ns() || skip_if_no_uid_map() {
         return;
     }
     let out = run_cli(&["run", "--unshare-user", "--uid", "1000", "--", "id", "-u"]);
@@ -398,7 +415,7 @@ fn check_reports_namespaces() {
 
 #[test]
 fn unshare_user_uid_0_gid_0() {
-    if skip_if_no_user_ns() {
+    if skip_if_no_user_ns() || skip_if_no_uid_map() {
         return;
     }
     let out = run_cli(&[

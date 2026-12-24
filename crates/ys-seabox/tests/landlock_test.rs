@@ -18,8 +18,8 @@
 //! 1. **预检**：调用一次 read-only 探针（写入到 tempdir 的预期失败操作），
 //!    确认 Landlock 真的拦截。探针结果用 `OnceLock` 缓存。
 //! 2. **隔离目标**：禁止向 `/etc`、`/usr` 等系统目录写入。WorkspaceWrite
-//!    拒绝测试改用 `/var/tmp` 下临时创建的目标目录——它存在、不在
-//!    WorkspaceWrite 默认可写集合（`/tmp` + cwd + allow_write）中。
+//!    拒绝测试改用仓库内 `target/tmp` 下临时创建的目标目录——它在
+//!    WorkspaceWrite 默认可写集（`/tmp` + cwd + allow_write）之外。
 //! 3. **清理**：所有在主机文件系统上创建的目标，都用 PID 化路径并在
 //!    测试末尾 best-effort 删除；用 `.seabox_*` 前缀便于人工
 //!    排查残留。
@@ -85,12 +85,16 @@ fn unique_path(prefix: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/.seabox_{prefix}_{pid}"))
 }
 
-/// 与 `unique_path` 类似，但落到 `/var/tmp`——用于需要"位于 WorkspaceWrite
-/// 默认可写集（`/tmp` + cwd + allow_write）之外"的目标。/var/tmp 在所有
-/// Linux 上都存在，且不在 WorkspaceWrite 的默认可写集合中。
-fn unique_path_in_var_tmp(prefix: &str) -> PathBuf {
+/// 与 `unique_path` 类似，但落到仓库内 `target/tmp`——用于需要"位于 WorkspaceWrite
+/// 默认可写集（`/tmp` + cwd + allow_write）之外"的目标。
+///
+/// 不用 `/var/tmp`：它的可写性是隐含环境前提，跑在外层沙箱（只放通 `/tmp`
+/// 与 workspace）里时准备阶段就 PermissionDenied。`target/tmp` 在 `/tmp` 之外，
+/// 又落在 workspace 内，两种环境下都可写。
+fn unique_path_in_target_tmp(prefix: &str) -> PathBuf {
     let pid = std::process::id();
-    PathBuf::from(format!("/var/tmp/.seabox_{prefix}_{pid}"))
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+    root.join(format!(".seabox_{prefix}_{pid}"))
 }
 
 /// Best-effort 删除路径（文件或目录）。用于测试后清理。
@@ -366,8 +370,8 @@ fn cli_read_only_blocks_write_with_exit_126() {
 // 风险控制：
 // - 用 `skip_unless_landlock_active()` 预检，确保 Landlock 在拦截；
 //   探针失败则跳过，不会触碰任何主机路径。
-// - 目标路径选 `/var/tmp/.seabox_landlock_test_<pid>`：
-//   /var/tmp 在所有 Linux 上存在，但 `/:ro` 下不可写。
+// - 目标路径选 `target/tmp/.seabox_landlock_test_<pid>`：
+//   target/tmp 在 `/tmp` 之外，但 `/:ro` 下不可写。
 // - 测试开始前创建该空目录（这样目标路径已存在，写操作不因 ENOENT 失败）；
 //   测试结束后 best-effort 删除整个目录。
 
@@ -379,10 +383,10 @@ fn cli_workspace_write_blocks_write_outside_cwd() {
 
     let dir = tempfile::tempdir().unwrap();
     let dir_path = dir.path().to_path_buf();
-    // 注意：必须放在 /var/tmp 而非 /tmp 下——ReadOnly 对所有路径都是 RO，
-    // 但为了模拟旧版 WorkspaceWrite 的隔离语义，选 /var/tmp 确保落点
+    // 注意：必须放在 target/tmp 而非 /tmp 下——ReadOnly 对所有路径都是 RO，
+    // 但为了模拟旧版 WorkspaceWrite 的隔离语义，选 target/tmp 确保落点
     // 不在默认可写路径中。
-    let target_dir = unique_path_in_var_tmp("landlock_isolated_target_dir");
+    let target_dir = unique_path_in_target_tmp("landlock_isolated_target_dir");
     std::fs::create_dir_all(&target_dir).expect("failed to create isolated target dir");
 
     let target_file = target_dir.join("blocked_file");
@@ -625,8 +629,8 @@ fn workspace_write_grants_allow_write_path() {
         return;
     }
 
-    // 授予 /var/tmp 下特定子目录的写权限。
-    let granted_dir = unique_path_in_var_tmp("libapi_allow_granted");
+    // 授予 target/tmp 下特定子目录的写权限。
+    let granted_dir = unique_path_in_target_tmp("libapi_allow_granted");
     std::fs::create_dir_all(&granted_dir).expect("failed to create granted dir");
 
     let ro_perms = vec![
@@ -691,9 +695,9 @@ fn workspace_write_does_not_grant_unlisted_path() {
         return;
     }
 
-    let granted_dir = unique_path_in_var_tmp("libapi_allow_only_this");
+    let granted_dir = unique_path_in_target_tmp("libapi_allow_only_this");
     std::fs::create_dir_all(&granted_dir).expect("failed to create granted dir");
-    let other_dir = unique_path_in_var_tmp("libapi_allow_NOT_this");
+    let other_dir = unique_path_in_target_tmp("libapi_allow_NOT_this");
     std::fs::create_dir_all(&other_dir).expect("failed to create other dir");
 
     // 只授权 granted_dir，不授权 other_dir。
@@ -880,7 +884,7 @@ fn cli_workspace_write_grants_allow_write_path() {
         return;
     }
 
-    let granted_dir = unique_path_in_var_tmp("cli_allow_granted");
+    let granted_dir = unique_path_in_target_tmp("cli_allow_granted");
     std::fs::create_dir_all(&granted_dir).expect("failed to create granted dir");
 
     let target = granted_dir.join("cli_written_file");
@@ -943,8 +947,8 @@ fn cli_workspace_write_does_not_grant_unlisted_path() {
         return;
     }
 
-    let granted_dir = unique_path_in_var_tmp("cli_grant_only_this");
-    let other_dir = unique_path_in_var_tmp("cli_NOT_granted");
+    let granted_dir = unique_path_in_target_tmp("cli_grant_only_this");
+    let other_dir = unique_path_in_target_tmp("cli_NOT_granted");
     std::fs::create_dir_all(&granted_dir).expect("failed to create granted dir");
     std::fs::create_dir_all(&other_dir).expect("failed to create other dir");
 
@@ -1037,7 +1041,7 @@ fn cli_workspace_write_allows_read_anywhere() {
     );
 }
 
-// CLI L10：无 Landlock 限制（空规则）写到 /var/tmp 应成功。
+// CLI L10：无 Landlock 限制（空规则）写到 target/tmp 应成功。
 
 #[test]
 fn cli_full_access_allows_write_to_var_tmp() {
@@ -1046,7 +1050,7 @@ fn cli_full_access_allows_write_to_var_tmp() {
     }
 
     let sandbox = make_sandbox();
-    let target = unique_path_in_var_tmp("cli_full_access");
+    let target = unique_path_in_target_tmp("cli_full_access");
     let sh_cmd = format!("echo ok > {}", target.display());
     let spec = CommandSpec {
         program: "sh".to_string(),
@@ -1065,7 +1069,7 @@ fn cli_full_access_allows_write_to_var_tmp() {
 
     assert_eq!(
         output.exit_code, 0,
-        "无 Landlock 限制下写 /var/tmp 应成功。exit_code={}",
+        "无 Landlock 限制下写 target/tmp 应成功。exit_code={}",
         output.exit_code
     );
 }

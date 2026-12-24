@@ -106,6 +106,20 @@ fn skip_if_no_user_ns() -> bool {
     false
 }
 
+/// `unshare(CLONE_NEWUSER)` 成功不代表 uid 映射写得进去：外层 Landlock 会拒
+/// 写 `/proc/self/uid_map`，ns 内没有映射（uid 回落成 overflowuid 65534）。
+fn skip_if_no_uid_map() -> bool {
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    let ok = *CACHE.get_or_init(|| {
+        let out = run_cli(&["run", "--unshare-user", "--", "id", "-u"]);
+        out.stdout.trim() == unsafe { libc::getuid() }.to_string()
+    });
+    if !ok {
+        eprintln!("uid_map not writable (outer sandbox?), skipping test");
+    }
+    !ok
+}
+
 // ── 探针 P1（F2）────────────────────────────────────────────────────
 // 机制生效表现：非 root 进入 userns 后默认 CapEff=0（零 cap + 不可重提）。
 // 失败 → 依赖该机制的测试 skip。
@@ -209,7 +223,7 @@ fn cap_drop_all_then_add_chown() {
 
 #[test]
 fn uid_0_cap_add_all_ns_root() {
-    if skip_if_no_user_ns() {
+    if skip_if_no_user_ns() || skip_if_no_uid_map() {
         return;
     }
     let out = run_cli(&[

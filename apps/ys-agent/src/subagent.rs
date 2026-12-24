@@ -2199,7 +2199,7 @@ mod tests {
             !cb.has_pending_steer(),
             "父的插话不得让子的工具提前中止"
         );
-        assert!(cb.is_aborted() == false, "插话不是中止");
+        assert!(!cb.is_aborted(), "插话不是中止");
 
         cb.own().push(Boundary::Steer(Message {
             role: Role::User,

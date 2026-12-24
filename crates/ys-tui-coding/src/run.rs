@@ -218,6 +218,8 @@ fn handle_round(
     {
         // `insert_str` 先消费选区（有选区时粘贴即替换，与 GUI 输入框同语义）。
         app.input.insert_str(&text);
+        // 粘贴也是改输入：自动补全要跟上。
+        app.sync_completion();
     }
     if let Some(text) = app.pending_clipboard.take() {
         clip(&text);

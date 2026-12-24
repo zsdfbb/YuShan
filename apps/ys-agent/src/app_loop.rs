@@ -1,5 +1,6 @@
 //! app 侧循环（设计 §7）：UI 只从 `Outbound<V>` 收一切 —— 单一出站写者，事件经此转发，故事件与 `Output` 的先后有保证；一次性 `BoundarySource` 每回合必须新建（`Abort` 永久置位）。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -271,6 +272,8 @@ struct AppState {
     boundary_rx: mpsc::Receiver<Boundary>,
     sink_rx: mpsc::Receiver<Envelope>,
     models_rx: Option<mpsc::Receiver<crate::provider::ModelCache>>,
+    /// 回合边界没当场应用的请求（如追问链中排队的 `/plan <任务>`）—— 优先于 `request_rx` 被消费，保持先来后到。
+    pending_requests: VecDeque<Request>,
 }
 
 /// `run` 的启动参数（`run` 自己只管变量初始化，剩下的交给 [`AppState`] 与各分支辅助函数）。
@@ -469,11 +472,16 @@ impl AppState {
             boundary_rx,
             sink_rx,
             models_rx,
+            pending_requests: VecDeque::new(),
         }
     }
 }
 /// 等一条 UI 请求，后台模型目录 / 后台结果 / 定时器同时参与赛跑；源为 `None` 的分支被 tokio **禁用**。
 async fn next_wake(st: &mut AppState) -> Wake {
+    // 回合边界没当场应用的排队请求先于新到的 `request_rx` 消费（先来后到）。
+    if let Some(req) = st.pending_requests.pop_front() {
+        return Wake::Request(Some(req));
+    }
     // 这两条分支只在挂了对应能力时存在：源为 `None` 时 `Some(..) = …` 模式不匹配，tokio **禁用**该分支，不会忙转。
     let pending = st.subagent.as_ref().map(|s| s.pending_results().notified());
     let background = st
@@ -983,22 +991,34 @@ impl AppState {
         match plan_task_to_dispatch(task, sw.ok) {
             Some(task) => self.handle_prompt(task).await,
             None => Ok(RequestEffects::default()),
-        }    }
+        }
+    }
+
+    /// 回合边界（追问链的每轮之间）：把已排队的 `request_rx` 里**当场能应用**的请求应用掉 —— `SetAgent`
+    /// 立即换角色（下一追问回合即按新角色跑），其余原样入队给 `next_wake`（保序），不丢。
+    async fn drain_turn_edge_requests(&mut self) -> Result<Vec<String>, AppLoopError> {
+        let mut lines = Vec::new();
+        while let Ok(req) = self.request_rx.try_recv() {
+            match req {
+                Request::SetAgent { name } => {
+                    let sw = self.switch_agent(name.as_deref()).await;
+                    lines.extend(sw.lines);
+                }
+                other => self.pending_requests.push_back(other),
+            }
+        }
+        Ok(lines)
+    }
 
     /// 切主 agent 的唯一实现（`/agent <name>` 与 `/plan` 共用）；`ok` 为假 ⇒ 新角色**没生效**。
     async fn switch_agent(&mut self, name: Option<&str>) -> AgentSwitch {
         // 回合边界消费（`request_rx` 只在回合之间被读）；切换不动历史、不写 meta（由下一回合末 `finalize_turn_meta` 落盘）。
         let before = model_snapshot(&self.config);
-        let plugins = match fold_plugins(
-            &self.factory,
-            &self.todo_store,
-            self.memory_store.as_ref(),
-        )
-        .await
-        {
-            Ok(plugins) => plugins,
-            Err(e) => return AgentSwitch::failed(vec![format!("警告：插件折表失败（{e}）")]),
-        };
+        let plugins =
+            match fold_plugins(&self.factory, &self.todo_store, self.memory_store.as_ref()).await {
+                Ok(plugins) => plugins,
+                Err(e) => return AgentSwitch::failed(vec![format!("警告：插件折表失败（{e}）")]),
+            };
         let sw = apply_agent_switch(
             &self.factory,
             plugins,
@@ -1300,18 +1320,13 @@ impl AppState {
         // 清单真值跟随目标会话文件（`/resume` 把清单也一起恢复）。
         self.factory.todo().retarget(self.wiring.session_path());
         // 按目标 meta 记录重建 agent（工具表 + working_dir + system prompt 一起换）；四情形见 [`apply_resumed_workspace`]。
-        let resumed_plugins = match fold_plugins(
-            &self.factory,
-            &self.todo_store,
-            self.memory_store.as_ref(),
-        )
-        .await
-        {
-            Ok(plugins) => plugins,
-            Err(e) => {
-                return RequestEffects::lines(vec![format!("警告：插件折表失败（{e}）")]);
-            }
-        };
+        let resumed_plugins =
+            match fold_plugins(&self.factory, &self.todo_store, self.memory_store.as_ref()).await {
+                Ok(plugins) => plugins,
+                Err(e) => {
+                    return RequestEffects::lines(vec![format!("警告：插件折表失败（{e}）")]);
+                }
+            };
         if let Some(msg) = apply_resumed_workspace(
             &self.factory,
             resumed_plugins,
@@ -1382,6 +1397,8 @@ async fn follow_up_chain(
     let mut final_plan_lines: Vec<String> = Vec::new();
     let need_wrap_up: bool;
     loop {
+        // 回合边界：追问链可能跑上百轮，排队的 `SetAgent` 在这里当场生效（否则要等整条链跑完）。
+        lines.extend(st.drain_turn_edge_requests().await?);
         let head_after = crate::post_turn::git_head(workspace);
         let step = crate::turn_advance::advance(
             &st.todo_store,
@@ -1616,8 +1633,6 @@ fn final_plan_snapshot(store: &ys_tools_todo::TodoStore) -> Vec<String> {
     lines
 }
 
-/// 按目标 meta 的 `workspace` 决定是否**重建 agent** 切工作区，返回要附加到输出里的一行（`None` = 维持现状）；四情形：记录在且树在（不同才重建）/ 树已不在（告知 + 保持）/ 无记录且在工作树（切回共享）/ 无记录且已在共享（不动）—— **铁律：目标工作区只来自 meta 记录或共享工作区，绝不回退成调用方 cwd**（那会静默扩大可写根）。
-#[allow(clippy::too_many_arguments)]
 /// 装配期插件折表（`/resume` 与 `/agent` 切换重建 Agent 用；与启动路径同一份）。
 async fn fold_plugins(
     factory: &crate::assembly::AgentFactory,
@@ -1632,6 +1647,8 @@ async fn fold_plugins(
     .await
 }
 
+/// 按目标 meta 的 `workspace` 决定是否**重建 agent** 切工作区，返回要附加到输出里的一行（`None` = 维持现状）；四情形：记录在且树在（不同才重建）/ 树已不在（告知 + 保持）/ 无记录且在工作树（切回共享）/ 无记录且已在共享（不动）—— **铁律：目标工作区只来自 meta 记录或共享工作区，绝不回退成调用方 cwd**（那会静默扩大可写根）。
+#[allow(clippy::too_many_arguments)]
 fn apply_resumed_workspace(
     factory: &crate::assembly::AgentFactory,
     plugins: crate::plugin_assembly::PluginTools,
@@ -6936,6 +6953,15 @@ mod tests {
         model: Box<dyn Model>,
         tweak: impl FnOnce(&mut Config, &PathBuf),
     ) -> Harness {
+        spawn_app_loop_prelocked_with_roles(model, tweak, Vec::new()).await
+    }
+
+    /// 同 [`spawn_app_loop_prelocked`]，可注入角色定义（回合边界切换用例用）。
+    async fn spawn_app_loop_prelocked_with_roles(
+        model: Box<dyn Model>,
+        tweak: impl FnOnce(&mut Config, &PathBuf),
+        roles: Vec<crate::roles::RoleDef>,
+    ) -> Harness {
         spawn_app_loop_full(
             model,
             false,
@@ -6948,7 +6974,7 @@ mod tests {
             true,
             false,
             None,
-            Vec::new(),
+            roles,
         )
         .await
     }
@@ -7805,6 +7831,53 @@ mod tests {
         assert!(
             has_harness_message(&requests[1]),
             "追问回合必须把 harness 占位消息交给模型：{requests:?}"
+        );
+
+        shutdown(h).await;
+    }
+
+    /// 追问链的回合边界（`run_chain` 与下一追问回合之间）消费排队的 `SetAgent` —— 否则排在 `request_rx` 里要等整条链跑完（最多 200 回合）。证据：第二个回合的 system prompt 已带 `<role name="reviewer">`。
+    #[tokio::test]
+    async fn follow_up_turn_edge_applies_queued_set_agent() {
+        let _env = FollowUpEnv::unset();
+        let Some((repo, log)) = follow_up_fixture("turn_edge_agent") else {
+            return;
+        };
+        let repo_path = repo.0.clone();
+
+        let model = CommitOnEveryCall {
+            repo: repo_path.clone(),
+            log: Arc::clone(&log),
+        };
+        let mut h = spawn_app_loop_prelocked_with_roles(
+            Box::new(model),
+            move |config, tmp| enable_follow_up(config, tmp, &repo_path),
+            vec![role_def_for_test("reviewer", Some(vec!["read", "ls"]))],
+        )
+        .await;
+
+        h.requests.send(prompt("hi")).await.unwrap();
+        // 主回合进行中排队切角色：只能在回合边界（下一追问回合之前）生效。
+        h.requests
+            .send(Request::SetAgent {
+                name: Some("reviewer".into()),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view_bounded(&mut h).await;
+        let _ = take_view(&mut msgs);
+
+        let requests = log.requests();
+        assert_eq!(requests.len(), 2, "主回合 + 追问回合：{requests:?}");
+        let first = requests[0].system.as_deref().unwrap_or_default();
+        let second = requests[1].system.as_deref().unwrap_or_default();
+        assert!(
+            !first.contains("<role name=\"reviewer\""),
+            "主回合开始时还没切：{first}"
+        );
+        assert!(
+            second.contains("<role name=\"reviewer\""),
+            "追问回合的回合边界必须已应用排队的 SetAgent：{second}"
         );
 
         shutdown(h).await;
@@ -8940,25 +9013,19 @@ mod tests {
         }
     }
 
-    /// 按 pid 判活：`None` = `ps` 调用失败（**不可**当成已死）。
+    /// 按 pid 判活：`None` = 无法判定（**不可**当成已死）。
     #[cfg(unix)]
     fn pid_alive(pid: u32, marker: &str) -> Option<bool> {
-        let out = std::process::Command::new("ps")
-            .arg("-p")
-            .arg(pid.to_string())
-            .arg("-o")
-            .arg("stat=,command=")
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let Some(line) = text.lines().find(|line| !line.trim().is_empty()) else {
-            return Some(false);
-        };
-        let (stat, command) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        if stat.contains('Z') {
-            return Some(false);
+        use ys_tools_basic::proc_state::{ProcState, proc_cmdline, proc_state};
+        match proc_state(pid) {
+            ProcState::Gone | ProcState::Zombie => Some(false),
+            ProcState::Unknown => None,
+            ProcState::Running => Some(
+                proc_cmdline(pid)
+                    .map(|cmd| cmd.contains(marker))
+                    .unwrap_or(false),
+            ),
         }
-        Some(command.contains(marker))
     }
 
     /// 只在按标记确认过身份时才 `kill -9`（不误伤 pid 已复用的无关进程）。
@@ -8967,13 +9034,12 @@ mod tests {
         if pid_alive(pid, marker) != Some(true) {
             return;
         }
-        let _ = std::process::Command::new("kill")
-            .arg("-9")
-            .arg(pid.to_string())
-            .status();
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
     }
 
-    /// 轮询等进程消失（僵尸算消失：`ps` 的 `Z` 已在 [`pid_alive`] 里归零）。
+    /// 轮询等进程消失（僵尸算消失：[`pid_alive`] 已把它归零）。
     #[cfg(unix)]
     async fn wait_pid_gone(pid: u32, marker: &str, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
@@ -9175,10 +9241,7 @@ mod tests {
         model.push_text("不应该被用掉");
         let mut h = spawn_app_loop_with_roles(Box::new(model), Vec::new()).await;
 
-        h.requests
-            .send(Request::Plan { task: None })
-            .await
-            .unwrap();
+        h.requests.send(Request::Plan { task: None }).await.unwrap();
         let mut msgs = collect_until_view(&mut h).await;
         let view = take_view(&mut msgs);
         assert_eq!(view.agent.current.as_deref(), Some("plan"));
@@ -9222,10 +9285,7 @@ mod tests {
             .iter()
             .position(|m| matches!(m, Outbound::Event(_)))
             .expect("应发事件");
-        assert!(
-            out_pos < first_event,
-            "提示行要抢在回合事件之前：{msgs:?}"
-        );
+        assert!(out_pos < first_event, "提示行要抢在回合事件之前：{msgs:?}");
         assert_eq!(
             event_kinds(&msgs),
             vec![

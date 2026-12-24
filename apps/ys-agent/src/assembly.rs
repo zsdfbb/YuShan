@@ -1,7 +1,8 @@
 //! Agent 装配工厂：启动路径与会话内 `/resume` 换工作区共用这一份序列 —— 工具表 / `working_dir` / 系统提示词三者必须一起换（否则工具写到旧树、提示词谎报 cwd），且装配本身无副作用。
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ys_component::RunLimits;
@@ -92,7 +93,12 @@ pub struct AgentFactory {
     sandbox_override: Option<String>,
     /// `read` 结果字节预算（`[runtime].result_budget_bytes`）；父子两表同值。
     result_budget: usize,
+    /// 已探测的环境（后端 / 执行器 / 沙箱提示）按 `(workspace, 沙箱策略)` 缓存：角色切换只重建工具表。
+    probe_cache: Mutex<HashMap<ProbeKey, toolset::Probe>>,
 }
+
+/// 探测缓存的键：工作区 + 沙箱配置键 + CLI 覆盖档位 + 凭据拒绝清单四者决定执行器与沙箱提示。
+type ProbeKey = (PathBuf, Option<String>, Option<String>, Option<Vec<String>>);
 
 /// [`AgentFactory::build`] 的产物：`agent` 交运行时；`subagent` 交 `app_loop`；`limits` / `hint` 供启动期提示。
 pub struct BuiltAgent {
@@ -145,6 +151,7 @@ impl AgentFactory {
             roles,
             sandbox_override: None,
             result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
+            probe_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -258,8 +265,16 @@ impl AgentFactory {
             budget: Some(self.result_budget),
             credentials: credential_paths.as_deref(),
             plugins: base_plugins,
+            probe: None,
         };
-        let (base_tools, hint, exec) = toolset::build_tools_with(workspace, self.web.clone(), opts);
+        // 探测（PATH 扫描 + 执行器 / 沙箱）与角色无关 ⇒ 按 `(workspace, 策略)` 缓存，切换角色只重建工具表。
+        let probe = self.cached_probe(workspace, &opts);
+        let buf_opts = toolset::ToolOpts {
+            probe: Some(&probe),
+            ..opts
+        };
+        let (base_tools, hint, exec) =
+            toolset::build_tools_with(workspace, self.web.clone(), buf_opts);
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
         let child_prompt = prompt::build_system_prompt(workspace, &child_specs, &self.catalogue);
 
@@ -313,6 +328,29 @@ impl AgentFactory {
             #[cfg(test)]
             child_specs,
         })
+    }
+
+    /// 取缓存的探测结果（未命中则现探并记下）：键 = 工作区 + 两个沙箱选择键。
+    fn cached_probe(&self, workspace: &Path, opts: &toolset::ToolOpts<'_>) -> toolset::Probe {
+        let key: ProbeKey = (
+            workspace.to_path_buf(),
+            opts.sandbox.map(str::to_owned),
+            opts.sandbox_override.map(str::to_owned),
+            opts.credentials.map(|paths| paths.to_vec()),
+        );
+        if let Some(probe) = self
+            .probe_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+        {
+            return probe;
+        }
+        let fresh = toolset::probe_env(workspace, opts);
+        if let Ok(mut cache) = self.probe_cache.lock() {
+            cache.insert(key, fresh.clone());
+        }
+        fresh
     }
 
     /// 子 agent 装配：探索提示 + 子预算（`fixed_prompt_tokens` 取**探索子表**的值）。
@@ -466,7 +504,10 @@ mod tests {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
-            .join(format!("yushan_assembly_{tag}_{}_{seq}", std::process::id()));
+            .join(format!(
+                "yushan_assembly_{tag}_{}_{seq}",
+                std::process::id()
+            ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -760,31 +801,36 @@ mod tests {
     async fn plan_bash_cannot_write_inside_workspace() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let _guard = crate::test_env::env_lock();
-        let base = unique_dir("plan_ro");
-        let ws = unique_target_tmp(&format!(
-            "plan_ro_ws_{}",
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let def = crate::roles::builtin("plan").expect("内置 plan 应存在");
-        let f = factory(&base);
-        let built = f.build_role(&ws, Some(&def)).unwrap();
-        if !built.exec.has_sandbox() {
-            // 本机无沙箱（无 feature 或 seabox 不可用）⇒ 这条用例不适用（此时由提示文案兜底）。
-            let _ = std::fs::remove_dir_all(&base);
-            let _ = std::fs::remove_dir_all(&ws);
-            return;
-        }
-        let (base_tools, _hint, _exec) = crate::toolset::build_tools_with(
-            &ws,
-            WebConfig::offline(FetchedDir::Temp(base.join("fetched"))),
-            crate::toolset::ToolOpts {
-                allow: def.tools.as_deref(),
-                sandbox: Some("ro"),
-                ..crate::toolset::ToolOpts::default()
-            },
-        );
-        let mut tools = f.append_parent_tools(&ws, base_tools, &built.exec, true, None);
+        // 锁只包住读 env / 探沙箱那一段：`await` 前释放，不跟着挂起。
+        let prepared = {
+            let _guard = crate::test_env::env_lock();
+            let base = unique_dir("plan_ro");
+            let ws = unique_target_tmp(&format!(
+                "plan_ro_ws_{}",
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let def = crate::roles::builtin("plan").expect("内置 plan 应存在");
+            let f = factory(&base);
+            let built = f.build_role(&ws, Some(&def)).unwrap();
+            if !built.exec.has_sandbox() {
+                // 本机无沙箱（无 feature 或 seabox 不可用）⇒ 这条用例不适用（此时由提示文案兜底）。
+                let _ = std::fs::remove_dir_all(&base);
+                let _ = std::fs::remove_dir_all(&ws);
+                return;
+            }
+            let (base_tools, _hint, _exec) = crate::toolset::build_tools_with(
+                &ws,
+                WebConfig::offline(FetchedDir::Temp(base.join("fetched"))),
+                crate::toolset::ToolOpts {
+                    allow: def.tools.as_deref(),
+                    sandbox: Some("ro"),
+                    ..crate::toolset::ToolOpts::default()
+                },
+            );
+            let tools = f.append_parent_tools(&ws, base_tools, &built.exec, true, None);
+            (base, ws, tools)
+        };
+        let (base, ws, mut tools) = prepared;
         let bash = tools
             .iter_mut()
             .find(|t| t.spec().name == "bash")
@@ -894,8 +940,10 @@ mod tests {
         std::fs::create_dir_all(&from).unwrap();
         std::fs::create_dir_all(&to).unwrap();
         let (exec, _hint) = ys_tools_basic::Exec::detect(&ws, Some("rw"));
-        if exec.sandbox().is_none() {
-            if cfg!(target_os = "macos") {
+        // 嵌套沙箱（外层已套沙箱）时 apply 被拒 ⇒ 跳过；否则 mac 上缺沙箱即硬失败。
+        let usable = ys_tools_basic::sandbox_applicable();
+        if !usable || exec.sandbox().is_none() {
+            if usable && cfg!(target_os = "macos") {
                 panic!("macOS 必须能构造沙箱（/usr/bin/sandbox-exec 缺失？）");
             }
             let _ = std::fs::remove_dir_all(&base);
@@ -924,7 +972,11 @@ mod tests {
         let ctx = ys_tool::ToolContext::new(None, ws.clone(), ws.clone());
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            ys_tool::Tool::call(bash.as_ref(), serde_json::json!({ "command": command }), ctx),
+            ys_tool::Tool::call(
+                bash.as_ref(),
+                serde_json::json!({ "command": command }),
+                ctx,
+            ),
         )
         .await
         .expect("沙箱内命令不得挂起")
@@ -942,19 +994,23 @@ mod tests {
     /// 这是「装配表改读插件但不改前缀字节」的直接锚点。
     #[tokio::test]
     async fn plugin_folded_build_role_is_byte_equal_to_sync_path() {
+        // 锁只包住探 `PATH` 那两段（`factory` 与 `build_role*`）；插件的 `await` 不读 env，锁得先放。
         let _guard = crate::test_env::env_lock();
         let base = unique_dir("plugin_fold_eq");
         let f = factory(&base);
         let todo = f.todo();
         let memory = f.memory();
-        let plugins =
-            crate::plugin_assembly::fold_plugin_tools(crate::plugin_assembly::PluginInputs {
+        drop(_guard);
+        let plugins = crate::plugin_assembly::fold_plugin_tools(
+            crate::plugin_assembly::PluginInputs {
                 web: f.web(),
                 todo: &todo,
                 memory: memory.as_ref().map(|m| (m, f.session_slot())),
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+        .unwrap();
+        let _guard = crate::test_env::env_lock();
 
         let sync_built = f.build_role(&base, None).unwrap();
         let folded_built = f

@@ -1147,17 +1147,17 @@ mod tests {
 
     // ── D2：超时后孙进程必须一起消失 ──────────────────────────────
 
-    /// 读一份 `ps` 快照 —— 失败诊断用（进程已消失时返回空串）。
+    /// 诊断用的进程状态快照：**不 spawn `ps`**（受限环境里 `ps` 会被拒）。
     #[cfg(unix)]
     fn ps_snapshot(pid: u32) -> String {
-        std::process::Command::new("ps")
-            .arg("-p")
-            .arg(pid.to_string())
-            .arg("-o")
-            .arg("stat=,command=")
-            .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .unwrap_or_else(|e| format!("<ps 调用失败: {e}>"))
+        let state = match crate::proc_state::proc_state(pid) {
+            crate::proc_state::ProcState::Running => "运行中",
+            crate::proc_state::ProcState::Zombie => "僵尸",
+            crate::proc_state::ProcState::Gone => return String::new(),
+            crate::proc_state::ProcState::Unknown => "未知",
+        };
+        let cmd = crate::proc_state::proc_cmdline(pid).unwrap_or_default();
+        format!("{state} {}", cmd.trim())
     }
 
     /// 失败路径清理：按 pid 杀掉仍活着的残留孙进程（按唯一 `sleep` 标记确认身份，不误伤 pid 复用）。
@@ -1224,52 +1224,39 @@ mod tests {
         900_000 + seq
     }
 
-    /// 该 pid 是否仍是活着的孙进程（存在、非僵尸、命令就是那个 `sleep`）；`None` = `ps` 失败 = 无法判定，不得当成已死。
+    /// 该 pid 是否仍是活着的孙进程（存在、非僵尸、命令就是那个 `sleep`）；`None` = 无法判定，不得当成已死。
     fn grandchild_alive(pid: u32, marker: &str) -> Option<bool> {
-        let out = std::process::Command::new("ps")
-            .arg("-p")
-            .arg(pid.to_string())
-            .arg("-o")
-            .arg("stat=,command=")
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let Some(line) = text.lines().find(|line| !line.trim().is_empty()) else {
-            return Some(false);
-        };
-        let (stat, command) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        if stat.contains('Z') {
-            return Some(false);
+        use crate::proc_state::ProcState;
+        match crate::proc_state::proc_state(pid) {
+            ProcState::Gone | ProcState::Zombie => Some(false),
+            ProcState::Unknown => None,
+            ProcState::Running => Some(
+                crate::proc_state::proc_cmdline(pid)
+                    .map(|cmd| cmd.contains(marker))
+                    .unwrap_or(false),
+            ),
         }
-        Some(command.contains(marker))
     }
 
-    /// 查 pid 的 `ps` 状态：`None` = `ps` 失败（无法判定） / `Some(None)` = 已收尸 / `Some(Some)` = 状态串（`Z` 为僵尸）。
+    /// 查 pid 的存活状态：`None` = 无法判定 / `Some(None)` = 已收尸 / `Some(Some(状态))`。
     fn ps_stat(pid: u32) -> Option<Option<String>> {
-        let out = std::process::Command::new("ps")
-            .arg("-p")
-            .arg(pid.to_string())
-            .arg("-o")
-            .arg("stat=")
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        Some(
-            text.lines()
-                .find(|line| !line.trim().is_empty())
-                .map(|line| line.trim().to_string()),
-        )
+        use crate::proc_state::ProcState;
+        match crate::proc_state::proc_state(pid) {
+            ProcState::Unknown => None,
+            ProcState::Gone => Some(None),
+            ProcState::Zombie => Some(Some("Z".to_string())),
+            ProcState::Running => Some(Some("R".to_string())),
+        }
     }
 
-    /// 按 pid 杀残留孙进程（`Drop` 守卫与异步清理共用）：`ps` 失败 ⇒ 无法确认身份 ⇒ 不动手。
+    /// 按 pid 杀残留孙进程（`Drop` 守卫与异步清理共用）：无法确认身份 ⇒ 不动手。
     fn kill_grandchild(pid: u32, marker: &str) {
         if grandchild_alive(pid, marker) != Some(true) {
             return;
         }
-        let _ = std::process::Command::new("kill")
-            .arg("-9")
-            .arg(pid.to_string())
-            .status();
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
     }
 
     /// 读 pid 文件（还没写好 ⇒ `None`）—— 观测循环用，不 panic。
@@ -2643,9 +2630,12 @@ mod tests {
 
     // ==================== 沙箱路径（feature = "sandbox"） ====================
 
-    /// 探测沙箱执行器：平台不支持则 `None`。
+    /// 探测沙箱执行器：平台不支持 / 嵌套沙箱（外层已套沙箱）⇒ `None` 跳过。
     #[cfg(all(feature = "sandbox", unix))]
     async fn sandboxed_exec(dir: &Path, policy: &str) -> Option<Exec> {
+        if !crate::launch::sandbox_applicable() {
+            return None;
+        }
         for _ in 0..100 {
             let (exec, _hint) = Exec::detect(dir, Some(policy));
             if exec.sandbox().is_some() {
@@ -2663,6 +2653,9 @@ mod tests {
     /// 直接造沙箱执行器（不经 env ⇒ 不被并发用例影响）；本机不可用则 `None` 跳过。
     #[cfg(all(feature = "sandbox", unix))]
     fn direct_sandboxed_exec(dir: &Path, policy: crate::launch::SandboxPolicy) -> Option<Exec> {
+        if !crate::launch::sandbox_applicable() {
+            return None;
+        }
         Exec::sandboxed(dir, policy).ok()
     }
 

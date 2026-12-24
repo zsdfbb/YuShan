@@ -40,10 +40,10 @@ use std::sync::OnceLock;
 // 预检与工具
 // ---------------------------------------------------------------------------
 
-/// Seatbelt 是否可用（`sandbox-exec` 存在）。
+/// Seatbelt 是否**真的可用**：试应用一次策略（外层已套沙箱时嵌套会被拒）。
 fn seatbelt_available() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| Path::new("/usr/bin/sandbox-exec").exists())
+    *CACHE.get_or_init(ys_seabox::sandbox_applicable)
 }
 
 /// 预检宏：不可用时打印跳过信息并 `return`（自动跳过，不是 fail）。

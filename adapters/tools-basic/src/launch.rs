@@ -381,6 +381,18 @@ impl Exec {
     }
 }
 
+/// 本平台的沙箱能否**真的应用**一次策略；`false` ⇒ 沙箱用例应跳过（外层已套沙箱时嵌套 apply 被拒）。
+#[cfg(feature = "sandbox")]
+pub fn sandbox_applicable() -> bool {
+    ys_seabox::sandbox_applicable()
+}
+
+/// 关闭 feature 时无沙箱可言。
+#[cfg(not(feature = "sandbox"))]
+pub fn sandbox_applicable() -> bool {
+    false
+}
+
 /// 直通路径（同步）：`std::process::Command`，与 [`spawn_plain`] 同语义。
 fn spawn_plain_sync(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
     let mut cmd = std::process::Command::new(spec.program);
@@ -1105,6 +1117,11 @@ mod tests {
             let _guard = env_lock();
             Exec::detect(&dir, Some("rw"))
         };
+        // 嵌套沙箱（外层已套沙箱）时 apply 被拒 ⇒ 造得出也跑不起来，跳过。
+        if !crate::launch::sandbox_applicable() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         #[cfg(target_os = "macos")]
         assert!(exec.sandbox().is_some(), "macOS 应能构造沙箱: {hint:?}");
         let args = echo_args("echo hi");
@@ -1140,8 +1157,8 @@ mod tests {
             let _guard = env_lock();
             Exec::detect(&dir, Some("rw"))
         };
-        // 沙箱不可用（如无 landlock / sandbox-exec）⇒ 走不到 spawn_sandbox，跳过。
-        if exec.sandbox().is_none() {
+        // 沙箱不可用（无 landlock / sandbox-exec，或嵌套沙箱 apply 被拒）⇒ 跳过。
+        if exec.sandbox().is_none() || !crate::launch::sandbox_applicable() {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
@@ -1175,8 +1192,8 @@ mod tests {
             let _guard = env_lock();
             Exec::detect(&dir, Some("rw"))
         };
-        // 沙箱不可用 ⇒ 走不到 spawn_sandbox_sync 的 Fds 臂，跳过。
-        if exec.sandbox().is_none() {
+        // 沙箱不可用（含嵌套沙箱 apply 被拒）⇒ 走不到 spawn_sandbox_sync 的 Fds 臂，跳过。
+        if exec.sandbox().is_none() || !crate::launch::sandbox_applicable() {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }

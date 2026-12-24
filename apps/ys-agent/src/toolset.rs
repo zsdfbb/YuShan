@@ -46,16 +46,18 @@ fn builtin_plugins_from(
         workspace,
         backends,
         exec,
+        ys_tools_basic::ocr::engine::OcrEngine::detect(),
         result_budget,
         ys_tools_web::web_tool_plugins(&web),
     )
 }
 
-/// 同上，但网侧声明由调用方提供（装配期插件折表用；同步路径用上面的生产者）。
+/// 同上，但网侧声明由调用方提供（装配期插件折表用；同步路径用上面的生产者）；`ocr` 引擎由探测结果传入（不重扫 `PATH`）。
 fn builtin_plugins_with_web(
     workspace: &Path,
     backends: SearchBackends,
     exec: &Exec,
+    ocr: ys_tools_basic::ocr::engine::OcrEngine,
     result_budget: usize,
     web_plugins: Vec<ToolPlugin>,
 ) -> Vec<ToolPlugin> {
@@ -89,7 +91,12 @@ fn builtin_plugins_with_web(
         ),
         ToolPlugin::new(6, vec![Box::new(LsTool::new(ws.clone()))]),
         // `ocr` 只读本地输入，与文件类工具同组。
-        ToolPlugin::new(7, vec![Box::new(OcrTool::new().with_workspace(ws.clone()))]),
+        ToolPlugin::new(
+            7,
+            vec![Box::new(
+                OcrTool::new().with_engine(ocr).with_workspace(ws.clone()),
+            )],
+        ),
         // `view_image` 同样只读，紧跟 `ocr`（同一件事的两面）。
         ToolPlugin::new(
             8,
@@ -171,6 +178,19 @@ pub struct ToolOpts<'a> {
     pub credentials: Option<&'a [String]>,
     /// 装配期插件折出的网侧工具声明（`None` = 走同步同源生产者）。
     pub plugins: Option<Vec<ToolPlugin>>,
+    /// 已探测的后端 / 执行器（`None` = 现探）：角色切换只需重建工具表，不必重跑 PATH 扫描与沙箱 canary。
+    pub probe: Option<&'a Probe>,
+}
+
+/// 与角色无关的探测结果：同一 `(workspace, 沙箱策略)` 下反复装配（角色切换）可复用。
+#[derive(Clone)]
+pub struct Probe {
+    pub backends: SearchBackends,
+    pub exec: Exec,
+    /// 沙箱探测的降级提示（`None` = 正常）。
+    pub exec_hint: Option<String>,
+    /// OCR 引擎探测（按 `PATH` 扫一次）：随探测一起缓存，不每次重建工具表重扫。
+    pub ocr: ys_tools_basic::ocr::engine::OcrEngine,
 }
 
 /// 探测一次执行器并折出工具表：返回表、降级提示与执行器（后者供父表追加段复用，故只探测一次）。
@@ -179,31 +199,26 @@ pub fn build_tools_with(
     web: WebConfig,
     opts: ToolOpts<'_>,
 ) -> (Vec<Box<dyn Tool>>, Option<String>, Exec) {
-    // 探测一次：同一份 `backends` 既进 `grep` / `find` 又出降级提示。
-    let backends = SearchBackends::detect();
-    let credential_paths: Option<Vec<PathBuf>> = opts
-        .credentials
-        .map(|paths| paths.iter().map(PathBuf::from).collect());
-    let (exec, sandbox_hint) = Exec::detect_with_credentials(
-        workspace,
-        opts.sandbox,
-        opts.sandbox_override,
-        credential_paths.as_deref(),
-    );
-
+    let probe = match opts.probe {
+        Some(probe) => probe.clone(),
+        None => probe_env(workspace, &opts),
+    };
     let tools = flatten_tools(
         workspace,
         web.clone(),
-        backends.clone(),
-        &exec,
+        &probe,
         opts.allow,
         opts.budget.unwrap_or(ys_tool::READ_RESULT_BUDGET_BYTES),
         opts.plugins,
     );
     // 沙箱提示只在表里还有会 spawn 的命令类工具时给出。
-    let exec_hint = sandbox_hint.filter(|_| has_any(&tools, &["bash", "bash_bg", "grep", "find"]));
+    let exec_hint = probe
+        .exec_hint
+        .clone()
+        .filter(|_| has_any(&tools, &["bash", "bash_bg", "grep", "find"]));
     let hint = merge_hints(
-        backends
+        probe
+            .backends
             .degraded_hint()
             .filter(|_| has_any(&tools, &["grep", "find"])),
         web.degraded_hint()
@@ -211,7 +226,26 @@ pub fn build_tools_with(
         exec_hint,
     );
 
-    (tools, hint, exec)
+    (tools, hint, probe.exec)
+}
+
+/// 现探一次（不带缓存时用）：`PATH` 扫描 + 执行器 / 沙箱探测。
+pub fn probe_env(workspace: &Path, opts: &ToolOpts<'_>) -> Probe {
+    let credential_paths: Option<Vec<PathBuf>> = opts
+        .credentials
+        .map(|paths| paths.iter().map(PathBuf::from).collect());
+    let (exec, exec_hint) = Exec::detect_with_credentials(
+        workspace,
+        opts.sandbox,
+        opts.sandbox_override,
+        credential_paths.as_deref(),
+    );
+    Probe {
+        backends: SearchBackends::detect(),
+        exec,
+        exec_hint,
+        ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
+    }
 }
 
 /// 用**给定**执行器建表（不重新探测）：子表与父表共用装配期那一份（M8：每工作区只构造一次沙箱）；预算必须由调用方显式注入（父子同值，否则同一 `read` 两处行为不一致）。
@@ -222,17 +256,21 @@ pub fn build_tools_using_exec(
     allow: Option<&[String]>,
     result_budget: usize,
 ) -> Vec<Box<dyn Tool>> {
-    // `backends` 仍现扫 `PATH`（只读路径扫描、不 spawn、不碰沙箱）。
-    let backends = SearchBackends::detect();
-    flatten_tools(workspace, web, backends, exec, allow, result_budget, None)
+    // `backends` / `ocr` 仍现扫 `PATH`（只读路径扫描、不 spawn、不碰沙箱）。
+    let probe = Probe {
+        backends: SearchBackends::detect(),
+        exec: exec.clone(),
+        exec_hint: None,
+        ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
+    };
+    flatten_tools(workspace, web, &probe, allow, result_budget, None)
 }
 
 /// 表本体的唯一构造：按声明排序 → 折平 → 按 `allow` 保序 retain；`plugins` 非空时网侧声明来自装配期插件（`None` = 同步生产者）。
 fn flatten_tools(
     workspace: &Path,
     web: WebConfig,
-    backends: SearchBackends,
-    exec: &Exec,
+    probe: &Probe,
     allow: Option<&[String]>,
     result_budget: usize,
     plugins: Option<Vec<ToolPlugin>>,
@@ -243,8 +281,9 @@ fn flatten_tools(
     };
     let plugins = sort_plugins(builtin_plugins_with_web(
         workspace,
-        backends,
-        exec,
+        probe.backends.clone(),
+        &probe.exec,
+        probe.ocr.clone(),
         result_budget,
         web_plugins,
     ))
@@ -664,34 +703,44 @@ pub(crate) mod tests {
     /// 注入的 `read` 预算真落到表里的 `read`：同文件下窄预算的结果远小于默认预算，且仍带续读通知。
     #[tokio::test]
     async fn result_budget_reaches_read_tool_in_table() {
-        let _guard = env_lock();
         let dir = unique_dir("budget_read");
         let file = dir.join("wide.txt");
         std::fs::write(&file, format!("{}\n", "y".repeat(300)).repeat(100)).unwrap();
 
-        let read_output = |budget: usize| {
+        // 建表（探 PATH）要独占 env；`read.call` 的 await 不读 env，不带着锁跑。
+        let build = |budget: usize| {
             let dir = dir.clone();
-            async move {
-                let allow = ["read".to_string()];
-                let opts = ToolOpts {
-                    allow: Some(&allow),
-                    budget: Some(budget),
-                    ..ToolOpts::default()
-                };
-                let (mut tools, _hint, _exec) = build_tools_with(&dir, offline_web(), opts);
-                let read = tools
-                    .iter_mut()
-                    .find(|t| t.spec().name == "read")
-                    .expect("表里应有 read");
-                let ctx = ys_tool::ToolContext::new(None, dir.clone(), dir.clone());
-                read.call(serde_json::json!({ "path": "wide.txt" }), ctx)
-                    .await
-                    .unwrap()
-            }
+            let _guard = env_lock();
+            let allow = ["read".to_string()];
+            let opts = ToolOpts {
+                allow: Some(&allow),
+                budget: Some(budget),
+                ..ToolOpts::default()
+            };
+            let (tools, _hint, _exec) = build_tools_with(&dir, offline_web(), opts);
+            let item = tools
+                .into_iter()
+                .find(|t| t.spec().name == "read")
+                .expect("表里应有 read");
+            (dir, item)
         };
 
-        let wide = read_output(ys_tool::READ_RESULT_BUDGET_BYTES).await;
-        let narrow = read_output(1024).await;
+        let (dir_w, wide_read) = build(ys_tool::READ_RESULT_BUDGET_BYTES);
+        let wide = wide_read
+            .call(
+                serde_json::json!({ "path": "wide.txt" }),
+                ys_tool::ToolContext::new(None, dir_w.clone(), dir_w.clone()),
+            )
+            .await
+            .unwrap();
+        let (dir_n, narrow_read) = build(1024);
+        let narrow = narrow_read
+            .call(
+                serde_json::json!({ "path": "wide.txt" }),
+                ys_tool::ToolContext::new(None, dir_n.clone(), dir_n.clone()),
+            )
+            .await
+            .unwrap();
         assert!(!narrow.is_error);
         assert!(
             narrow.content.len() < wide.content.len(),

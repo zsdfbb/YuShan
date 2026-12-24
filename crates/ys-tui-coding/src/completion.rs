@@ -1,4 +1,4 @@
-//! 补全浮层 —— Tab 触发、↑↓ 选择、Tab/Enter 填入、Esc 关闭；候选 = 内置命令表在前、skill（升序）在后，与内置命令同名的 skill **不进候选**。
+//! 补全浮层 —— Tab 手动打开 / 边输边自动弹（判据见 [`auto_open_with_skills`]）、↑↓ 选择、Tab/Enter 填入、Esc 关闭；候选 = 内置命令表在前、skill（升序）在后，与内置命令同名的 skill **不进候选**。
 
 use crate::commands::{CommandSpec, all_commands, spec_line};
 use crate::view::SkillEntry;
@@ -132,6 +132,34 @@ pub fn open_with_skills(input: &str, skills: &[SkillEntry]) -> Option<Completion
     }
     let token = input.split_whitespace().next().unwrap_or("");
     let items = matches_with_skills(token, skills);
+    if items.is_empty() {
+        return None;
+    }
+    Some(CompletionState { items, selected: 0 })
+}
+
+/// 边输边弹的判据，比 [`open_with_skills`] 严：光有 `/` 不弹（会盖住聊天）、光标已越过首 token 不弹（人在敲参数）、**首 token 已是某条候选的完整名**时不弹（此时 Enter 该提交命令）。
+///
+/// `cursor` 是**字符**索引（同 [`crate::input::InputBuffer::cursor`]）。
+/// Tab 的手动路径仍走 [`open_with_skills`]，不受这些限制。
+pub fn auto_open_with_skills(
+    input: &str,
+    cursor: usize,
+    skills: &[SkillEntry],
+) -> Option<CompletionState> {
+    let token = input.split_whitespace().next().unwrap_or("");
+    if token.chars().count() < 2 {
+        return None;
+    }
+    // 光标前出现空白 ⇒ 开始敲参数了（`/model gpt-4o`），首 token 的候选不再相干。
+    if input.chars().take(cursor).any(char::is_whitespace) {
+        return None;
+    }
+    let items = matches_with_skills(token, skills);
+    // 已经敲完整：`/status` 回车要执行命令，弹层会把这一下变成「填入」。
+    if items.iter().any(|i| i.replacement.trim_end() == token) {
+        return None;
+    }
     if items.is_empty() {
         return None;
     }

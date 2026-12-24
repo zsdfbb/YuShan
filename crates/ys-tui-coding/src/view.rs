@@ -90,6 +90,11 @@ pub struct AgentView {
 impl AgentView {
     /// Shift-Tab 轮转的**下一个**目标：按 `agents` 顺序循环（`general` 恒首位）；`None` = 无可轮转项，`Some(None)` = 回 general。
     pub fn next_in_rotation(&self) -> Option<Option<&str>> {
+        self.rotation_after(0)
+    }
+
+    /// 同 [`next_in_rotation`](Self::next_in_rotation)，但先跳过 `steps` 个尚未被视图确认的轮转（连按 Shift-Tab 不原地打转：新 `current` 要等 `Outbound::View` 才到）。
+    pub fn rotation_after(&self, steps: usize) -> Option<Option<&str>> {
         if self.agents.len() <= 1 {
             return None;
         }
@@ -97,7 +102,7 @@ impl AgentView {
             None => 0,
             Some(cur) => self.agents.iter().position(|a| a.name == cur).unwrap_or(0),
         };
-        let next = (index + 1) % self.agents.len();
+        let next = (index + steps + 1) % self.agents.len();
         if next == 0 {
             Some(None)
         } else {

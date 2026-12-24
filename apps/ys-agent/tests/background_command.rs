@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -161,27 +161,15 @@ fn text_of(message: &Message) -> String {
         .join("\n")
 }
 
-/// 进程是否**还在跑** —— 僵尸态（`Z`）已经不在执行，不算「还在跑」。
+/// 进程是否**还在跑** —— 僵尸态已经不在执行，不算「还在跑」。
 fn process_running(pid: u32) -> bool {
-    let output = Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(output) = output else {
+    use ys_tools_basic::proc_state::{ProcState, proc_state};
+    match proc_state(pid) {
+        ProcState::Running => true,
+        ProcState::Zombie | ProcState::Gone => false,
         // 探测失败 ⇒ 保守当作「还在跑」（宁可误报，不可漏报）。
-        return true;
-    };
-    if !output.status.success() {
-        // `ps` 找不到该进程 ⇒ 已经没了。
-        return false;
+        ProcState::Unknown => true,
     }
-    let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if stat.is_empty() {
-        return false;
-    }
-    !stat.starts_with('Z')
 }
 
 /// 等进程消失（有界）—— 返回是否真的消失了。

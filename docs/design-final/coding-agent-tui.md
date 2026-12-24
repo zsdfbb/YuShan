@@ -237,9 +237,13 @@ impl QueueBoundarySource {
 `chat_block()` 实例的 `inner(area)`**（`max_scroll_offset` 与 `draw_transcript` 共用同一构造，
 杜绝散落的手写 `saturating_sub(2)` 漂移 —— `inner_h` 漏改是合法 `usize` 减法、编译器不抓）。
 间距也走同一个 `inner`：它计入 padding，故取用方无需各自记得减它。
-**Input 窗格仍是 `Block::bordered()`（有意保留，只有 Chat 去边框）**；边框整条上色
-（标题随边框）：`app.is_turning` 时 `accent`，空闲回终端默认前景 —— 回合中与空闲态一眼可分。
+**Input 窗格仍是 `Block::bordered()`（有意保留，只有 Chat 去边框）**，且与侧栏三格、浮层一样用
+`BorderType::Rounded`（圆角）。边框整条上色（标题始终 `fg`）：`app.is_turning` 时 `accent`，
+空闲落到 `muted`（不再抢正文的视线）—— 回合中与空闲态一眼可分。
 构造口唯一：`input_block(app, palette)`（内区几何与配色共用一份）。
+Chat 顶线取 `muted`、标题文字取 `fg`（`draw_transcript`）；右侧另有滚动位置注记
+（`↓ 最新` / `↓ 还有 N 行`，窄终端放不下就不画）见 §21.14。
+空输入时内区画一行 `muted` 占位文案（`INPUT_PLACEHOLDER`），一敲字就消失。
 表格**保留方框线**（有意接受的例外）。详见 §14.4。
 
 **对话区**：`TranscriptLine` 是**结构化**的（`User` / `Assistant` / `Thinking` / `Tool{id,name,summary,result,success}` /
@@ -256,7 +260,9 @@ impl QueueBoundarySource {
 参数里的空白（含 `\n` / `\t`）先压成单个空格，故一条工具调用不会因参数内嵌换行而多占行。
 `Summary` 渲染为 `{symbol} {stop-label} · N rounds · X.Ys`：已知 `StopReason` 的标签为
 `completed` / `max rounds` / `cancelled` / `truncated` / `no output`，未知变体显示 `unknown`；
-TUI 绘制与退出 scrollback 使用同一格式。
+TUI 绘制与退出 scrollback 使用同一格式。TUI 里符号随 `stop` 取语义槽位（`summary_styles`：
+`Completed` ⇒ `ok`；`Cancelled` / `Failed` / `Truncated` ⇒ `fail`；`MaxRounds` / `NoOutput` ⇒ `warn`），
+其余文字取 `muted`（不得落入终端默认色）。
 thinking 默认隐藏，`/thinking on` 后以暗色渲染。
 provider 把思考内联在 `delta.content` 的 `<think>`/`<thinking>`/`<reasoning>` 标签里时，由适配器剥离并转成同样的 Thinking 行（见 `docs/adr/0025-hide-inline-thinking-tags.md`）。
 
@@ -1000,14 +1006,14 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 | 槽位 | 落到哪些 UI 元素 |
 |---|---|
 | `bg` | 整屏画布；每个 `Clear` 之后的补铺 |
-| `fg` | 正文：`md::render` 给库未上色的 span 补前景；用户消息正文、`Error:` 正文、定义列表、表格表头与单元格；状态行的 model 与 `↑↓` token 段 |
-| `accent` | markdown 标题（h1–h6）与数学（行内 / 块）；状态行首段（回合中）；Input 边框（回合中）；Running 侧栏边框（有子任务在跑） |
+| `fg` | 正文：`md::render` 给**行级无色**的行补 span 前景（行级已有色的不补，见下）；用户消息正文、`Error:` 正文、定义列表、表格表头与单元格；状态行的 model 与 `↑↓` token 段；四处框（Chat / Input / 侧栏三格 / 浮层）的**标题文字** |
+| `accent` | markdown 标题（h1–h6）与数学（行内 / 块）；状态行首段（回合中）；Input 边框（回合中）；Running 侧栏边框（有子任务在跑）；浮层边框 |
 | `code` | 行内码、围栏代码块；模态选择器的筛选框在**已输入**时的查询文本；工具行的**工具名** |
-| `muted` | 引用、系统行、状态行的次要段（空闲首段、轮数、时长、钟点、`缓存 -`、`压缩`）与分隔符、行动块（思考 + 工具摘要）、表格框线、列表标记、脚注、HTML、标题属性、前沿元数据、图片占位、选择器占位 / 计数、空态占位、侧栏空态边框 |
+| `muted` | 引用、系统行、**回合摘要行的文字**、`md` 中行级上 `muted` 的行（引用 / 标题属性 / 前沿元数据等，span 不自行补 `fg`）、状态行的次要段（空闲首段、轮数、时长、钟点、`缓存 -`、`压缩`）与分隔符、行动块（思考 + 工具摘要）、表格框线、列表标记、脚注、HTML、标题属性、前沿元数据、图片占位、选择器占位 / 计数、空态占位、侧栏空态边框、**Chat 顶线**、**空闲 Input 边框**、**空输入占位文案**、**Chat 顶线右侧滚动注记**、状态行被剥段时的 `…` |
 | `user` | 用户消息前缀 `> `；状态行的 `agent X` 段 |
-| `ok` | 工具成功标记 `✓`；状态行的 `✓ 提示` 段与高命中率（≥ 80%）`缓存 N%` 段 |
-| `warn` | GFM alert 的 `Important` / `Warning`；状态行的 `↓ 有新内容` 与低命中率 `缓存 N%` 段 |
-| `fail` | 工具失败标记 `✗`、工具失败结果首行、`Error: ` 前缀与其左 `▌` 竖线、alert `Caution` |
+| `ok` | 工具成功标记 `✓`；**回合摘要行的成功符号**（`StopReason::Completed`）；状态行的 `✓ 提示` 段与高命中率（≥ 80%）`缓存 N%` 段 |
+| `warn` | GFM alert 的 `Important` / `Warning`；**回合摘要行的 `⚠` / `∅` 符号**（`MaxRounds` / `NoOutput`）；状态行的 `↓ 有新内容` 与低命中率 `缓存 N%` 段 |
+| `fail` | 工具失败标记 `✗`、工具失败结果首行、`Error: ` 前缀与其左 `▌` 竖线、alert `Caution`；**回合摘要行的 `✗` / `✂` / `!` 符号**（`Cancelled` / `Truncated` / `Failed`） |
 | `info` | GFM alert 的 `Note` / `Tip`；状态行的 `[loop]` / `[goal]` 段 |
 
 **链接与表格表头有意不着色**（前者只加下划线、后者只加粗），故它们不落在任何槽位上。
@@ -1504,7 +1510,7 @@ debug JSONL**（按 `run_start.pid` 选中，避免模型自起子进程的文�
 | `Ctrl+C` | **有选区 ⇒ 复制到系统剪贴板**；无选区 ⇒ 取消回合（回合中，再按一次退出）/ 退出 |
 | `Backspace` / `Delete` / 打字 · 粘贴 | 有选区 ⇒ 替换整段；否则删/插一个 char |
 | `Enter` / `Shift`·`Alt+Enter` / `Ctrl+J` | 提交 / 换行 / 换行（终端无关的换行键） |
-| `Tab` | 补全浮层（`/` 开头时） |
+| `Tab` | 补全浮层（`/` 开头时；**名字未敲完会自动弹**，见下） |
 | `Shift+Tab` | 空输入时按清单顺序切下一个主 agent（回合中只排队） |
 | `Esc` | 取消回合（或命令在飞）→ 否则清空输入 |
 | `Ctrl+Z` | **退回后台**（恢复终端后向整个进程组发 `SIGTSTP`；`fg` 回前台，回合照跑） |
@@ -1515,6 +1521,14 @@ debug JSONL**（按 `run_start.pid` 选中，避免模型自起子进程的文�
 **`↑↓` 与历史的走廊规则变了**（ADR-0057 决策 4）：软换行让 `↑` 在长草稿里成了编辑操作，
 「无条件先问历史」会把草稿整段换掉。现在输入框有得动就先动它，到边界才回落。
 **代价**：`↑` 取历史要多按几下；`PageUp` / `Ctrl+↑` 不受影响。
+
+**补全浮层边输边弹**：每次 crossterm 事件收尾（`events::handle_event`）与粘贴插入后
+（`run.rs::handle_round`）都调 `App::sync_completion`，它先比输入文本快照（没变就返回），
+再用 `completion::auto_open_with_skills` 重算。自动弹的判据比 `Tab` 严三条：**光有 `/`
+不弹**（会盖住聊天）、**光标已越过首 token 不弹**（人在敲参数）、**首 token 已是某条候选
+的完整名不弹** —— 后一条是承重的：`/status` 敲完按 Enter 必须**执行命令**，浮层开着会
+把这一下变成「填入 `​/status `」。`Tab` 仍走宽松的 `open_with_skills`（想强行看全集时用）。
+快照比较同时承担 `Esc` 抑制：`Esc` 关掉后同一段文本不会自己弹回来，文本一变才重开。
 
 **多行输入框现在上下移动输入光标**（`InputBuffer::visual_row_col` / `index_at`，与
 `draw::wrap_input` 同一个折行口径）。折行宽度由 `ui_with` 每帧写进 `InputBuffer::wrap_width`
@@ -2414,3 +2428,29 @@ send(out_tx, Outbound::View(base.clone())).await
   `resolve_backends(cfg.websearch())` 给已配后端与 `cap`（即 `/status` 只列已配后端、顺序即链序）。
 - `build_view` 的签名**不变**（17 处既有测试零改动，`search_quota` 落中性的 `Vec::new()`）；
   真值由 `build_view_with_loop(…, web)`（每帧 `push_view`）与 `main.rs` 的 `view0` 之后那一行赋值补上。
+
+## 23. TUI 观感第一批改进（as-built）
+
+- **边框与标题分工**：`fg` 只给标题文字，`muted` 给被动 chrome —— `draw_transcript` 里
+  `chat_block()` 加 `.border_style(fg(muted)).title_style(fg(fg))`；`input_block` 空闲分支
+  `.border_style(fg(muted))`（原来不上色 ⇒ 继承整屏 `Reset`），回合中仍 `accent`；
+  `sidebar_block` / `overlay_block` 的标题改 `title_style(fg(fg))`（边框色不动：`muted` / `accent`）。
+- **圆角**：`input_block` / `sidebar_block` / `overlay_block` 各加 `.border_type(BorderType::Rounded)`；
+  Chat 只有顶线无角。md 表格框线仍由 `tui-markdown` 画直角，是这条规则的唯一例外。
+- **输入框空态占位**：`INPUT_PLACEHOLDER = "输入消息，或 / 看命令…"`；`app.input.text.is_empty()`
+  时 `draw_input` 画这一行（`muted`），光标仍落内区左上。不改 `wrap_input` / `input_height`。
+- **Chat 顶线滚动注记**：`chat_scroll_note` 贴底 `↓ 最新`、上翻 `↓ 还有 N 行`（N = `scroll_offset`），
+  经 `title_top(right_aligned())` 画；按 `" Chat "` 与注记显示宽之和 < 区宽自行判断放不放（ratatui 左右标题互不避让）。
+- **状态行截断记号**：被 `status_fit` 剥段且还剩 ≥ 1 列时末尾补 `…`（`muted`）；
+  `status_prefix_width` / `status_truncated` 供 `draw_status` 与 `status_text` 共用。
+- **失败工具结果行尾注**：结果 > 1 行时附 `…（共 N 行）`（`tool_result_annotation`）；放不下就只留首行。
+  **不引 `/copy`**：`copy_text` 只取最后一条 assistant 回复，工具结果不在其中。
+- **模态键位提示挪到底边框**：`prompt_select` 标题只留 `" {prompt} "`，提示走
+  `overlay_block(...).title_bottom(right_aligned())`；高度不变（仍 `visible + 3`）。
+- **回合摘要行上色**：原先整行拼成一个字符串、落入终端默认色；现拆两个 `Span` —— 符号按
+  `StopReason` 取语义槽位（`ok` / `warn` / `fail`），其余文字 `muted`（`summary_styles`）。
+- **修复 markdown 行级色被 span 补色盖掉**：`tui-markdown` 把标题 / 引用的颜色放在 `Line.style`
+  上、其 span 自己不给前景（`None` 意为「继承行级」），而 `md::render` 逐 span 补 `fg` 把这个继承
+  盖成了正文色 —— 屏上标题不再是 `accent`、引用不再是 `muted`。补色条件改为
+  `span.fg.is_none() && line.style.fg.is_none()`；行级无色的行（普通段落 / 无序列表）仍逐 span 补 `fg`。
+  回归用例：`line_level_color_survives_span_fill` / `unstyled_line_still_fills_span_fg`（`md.rs`）。

@@ -36,6 +36,8 @@ pub fn handle_event(
         }
         _ => {}
     }
+    // 所有改输入的路径（打字 / 删除 / 粘贴 / 历史回取 / 清空）都汇到这一处重算自动补全。
+    app.sync_completion();
 }
 
 /// 鼠标事件三态：`Down/Drag/Up(Left)` = 应用内选区（锚点 → 拖动 → **松手即复制**）；右键任一位 = 高亮还在时再拷一次；滚轮 = 滚聊天；**拖选依赖终端上报 `Drag`**（`run::MOUSE_MODE_ON` 的 `?1002h`），修饰键不参与。
@@ -716,10 +718,9 @@ fn note_plan_submission(app: &mut App, task: &Option<Message>) {
         app.note_queued_task(message_text(msg));
     }
     if app.is_turning {
-        app.transcript
-            .push(TranscriptLine::System(
-                "已请求切换，将在本回合结束后生效…".into(),
-            ));
+        app.transcript.push(TranscriptLine::System(
+            "已请求切换，将在本回合结束后生效…".into(),
+        ));
         app.follow = true;
     }
 }
@@ -733,23 +734,25 @@ fn send_request(app: &mut App, requests: &Sender<Request>, req: Request) {
     }
 }
 
-/// Shift+Tab 的轮转：空输入时按清单顺序切主 agent；回合中只排队，不清空输入。
+/// Shift+Tab 的轮转：空输入时按清单顺序切主 agent；回合中**照样投出**（同 `/clear`：`request_rx` 在回合边界被读），不清空输入。
 fn handle_rotate_agent(app: &mut App, requests: &Sender<Request>) {
     if !app.input.text.is_empty() {
         return;
     }
-    if app.is_turning {
-        app.transcript
-            .push(crate::transcript::TranscriptLine::System(
-                "已请求切换，将在本回合结束后生效…".into(),
-            ));
-        app.follow = true;
-        return;
-    }
-    let Some(next) = app.view.agent.next_in_rotation() else {
+    let Some(next) = app.view.agent.rotation_after(app.pending_rotate_steps) else {
         return;
     };
     let name = next.map(str::to_owned);
+    let shown = name.clone().unwrap_or_else(|| "general".to_string());
+    if app.is_turning {
+        app.transcript
+            .push(crate::transcript::TranscriptLine::System(format!(
+                "已请求切换到 agent {shown}，将在本回合结束后生效…"
+            )));
+        app.follow = true;
+    }
+    // 投出后仍未确认（`Outbound::View` 才回写 `current`）⇒ 累计未确认步数，防连按原地打转。
+    app.pending_rotate_steps += 1;
     send_request(app, requests, Request::SetAgent { name });
 }
 
@@ -1562,12 +1565,12 @@ mod tests {
                 task: Some(user_message("调研 X")),
             }
         );
-        assert!(ch.next_request().is_none(), "只发一条（不得另发 SetAgent + Prompt）");
-        assert!(matches!(&a.transcript[0], TranscriptLine::User(s) if s == "调研 X"));
         assert!(
-            !a.is_turning,
-            "切换未必成功 ⇒ 回合真开跑前不得点亮 Working"
+            ch.next_request().is_none(),
+            "只发一条（不得另发 SetAgent + Prompt）"
         );
+        assert!(matches!(&a.transcript[0], TranscriptLine::User(s) if s == "调研 X"));
+        assert!(!a.is_turning, "切换未必成功 ⇒ 回合真开跑前不得点亮 Working");
     }
 
     /// `/plan` 无参：不本地写用户行（等 app 那行 `agent: plan`），也不发 `Prompt`。
@@ -1583,7 +1586,11 @@ mod tests {
             ch.next_request().expect("应发请求"),
             Request::Plan { task: None }
         );
-        assert!(a.transcript.is_empty(), "本地不得先写一行：{:?}", a.transcript);
+        assert!(
+            a.transcript.is_empty(),
+            "本地不得先写一行：{:?}",
+            a.transcript
+        );
     }
 
     /// 回合中敲 `/plan <任务>`：**不当场派活**（`Request` 排到回合之间），但回显用户行 + 一行「本回合结束后生效」提示。
@@ -1611,7 +1618,9 @@ mod tests {
             a.transcript
         );
         assert!(
-            a.transcript.iter().any(|l| matches!(l, TranscriptLine::System(s) if s.contains("本回合结束后"))),
+            a.transcript
+                .iter()
+                .any(|l| matches!(l, TranscriptLine::System(s) if s.contains("本回合结束后"))),
             "要说清何时生效：{:?}",
             a.transcript
         );
@@ -3297,6 +3306,148 @@ mod tests {
         assert!(ch.next_request().is_none(), "开浮层不发请求");
     }
 
+    // ---- 自动补全（边输边弹） ----
+
+    /// 敲字符就弹浮层（`handle_event` 尾部重算），且候选只含命中项。
+    #[test]
+    fn auto_completion_opens_as_user_types() {
+        let ch = channels();
+        let mut a = app();
+        type_str(&mut a, &ch, "/mo");
+        let state = a.completion.as_ref().expect("`/mo` 应自动弹");
+        assert_eq!(state.items.len(), 1, "只有 /model 命中");
+        assert_eq!(state.items[0].replacement, "/model ");
+
+        let ch2 = channels();
+        let mut b = app();
+        type_str(&mut b, &ch2, "hello");
+        assert!(b.completion.is_none(), "普通文本不弹");
+    }
+
+    /// 光打一个 `/` 不弹（会盖住聊天）；打到两个字符才弹。
+    #[test]
+    fn auto_completion_skips_bare_slash() {
+        let ch = channels();
+        let mut a = app();
+        type_str(&mut a, &ch, "/");
+        assert!(a.completion.is_none(), "裸 `/` 不弹");
+        type_str(&mut a, &ch, "s");
+        assert!(a.completion.is_some(), "`/s` 命中多条即弹");
+    }
+
+    /// 已经敲完整命令名时不弹：这一下 Enter 要执行命令，不能被浮层吃成「填入」。
+    #[test]
+    fn auto_completion_stays_closed_at_exact_name() {
+        let ch = channels();
+        let mut a = app();
+        type_str(&mut a, &ch, "/status");
+        assert!(a.completion.is_none(), "完整命令名不弹");
+
+        // 敲参数时也不弹（光标已越过首 token）。
+        type_str(&mut a, &ch, " ");
+        type_str(&mut a, &ch, "abc");
+        assert!(a.completion.is_none(), "带参数不弹");
+    }
+
+    /// 完整命令名 + Enter 仍然是**提交**（自动补全不得把它变成填入）。
+    #[test]
+    fn auto_completion_keeps_enter_submitting_exact_command() {
+        let ch = channels();
+        let mut a = app();
+        type_str(&mut a, &ch, "/status");
+        key(&mut a, &ch, KeyCode::Enter);
+        assert!(a.completion.is_none(), "提交后无浮层");
+        assert_eq!(a.input.text, "", "输入框已清空（= 已被提交）");
+    }
+
+    /// 删回非 `/` 开头或删到只剩 `/` 时浮层自动关闭。
+    #[test]
+    fn auto_completion_closes_when_text_no_longer_qualifies() {
+        let ch = channels();
+        let mut a = app();
+        type_str(&mut a, &ch, "/mo");
+        assert!(a.completion.is_some(), "前置：已弹");
+        key(&mut a, &ch, KeyCode::Backspace);
+        key(&mut a, &ch, KeyCode::Backspace);
+        assert!(a.completion.is_none(), "删到只剩 `/` 即关");
+    }
+
+    /// Esc 关掉后**同一段文本不得自己弹回来**；文本一变（打字）才重新弹出。
+    #[test]
+    fn auto_completion_stays_closed_after_esc_until_text_changes() {
+        let ch = channels();
+        let mut a = app();
+        type_str(&mut a, &ch, "/mo");
+        assert!(a.completion.is_some(), "前置：已弹");
+        key(&mut a, &ch, KeyCode::Esc);
+        assert!(a.completion.is_none(), "Esc 关浮层");
+
+        // 非编辑键（只移光标）不得让它弹回来。
+        key(&mut a, &ch, KeyCode::Left);
+        assert!(a.completion.is_none(), "同文本不重弹");
+
+        key(&mut a, &ch, KeyCode::End);
+        type_str(&mut a, &ch, "d"); // 文本变 `/mod` ⇒ 又有命中
+        assert!(a.completion.is_some(), "文本变了重新弹");
+    }
+
+    /// skill 同样自动弹；skill 名敲完整即不弹。
+    #[test]
+    fn auto_completion_includes_skills() {
+        let ch = channels();
+        let mut a = app();
+        type_str(&mut a, &ch, "/comm");
+        let state = a.completion.as_ref().expect("skill 命中即弹");
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].replacement, "/commit ");
+
+        let ch2 = channels();
+        let mut b = app();
+        type_str(&mut b, &ch2, "/commit");
+        assert!(b.completion.is_none(), "skill 名完整不弹");
+    }
+
+    /// 光标越过首 token（开始敲参数）就不弹了。
+    #[test]
+    fn auto_completion_stops_once_arguments_start() {
+        let ch = channels();
+        let mut a = app();
+        type_str(&mut a, &ch, "/mo");
+        assert!(a.completion.is_some(), "前置：已弹");
+        type_str(&mut a, &ch, " x");
+        assert!(a.completion.is_none(), "敲参数了就不弹");
+    }
+
+    /// `Event::Paste` 也要重算：粘贴 `/mo` 同样弹浮层。
+    #[test]
+    fn auto_completion_runs_on_paste() {
+        let ch = channels();
+        let mut a = app();
+        handle_event(
+            Event::Paste("/mo".into()),
+            &mut a,
+            &ch.req_tx,
+            &ch.bnd_tx,
+            120,
+            40,
+        );
+        assert!(a.completion.is_some(), "粘贴也触发自动补全");
+    }
+
+    /// 逐字符敲一串输入（每个字符都走 `handle_event` ⇒ 每下都重算）。
+    fn type_str(a: &mut App, ch: &TestChannels, text: &str) {
+        for c in text.chars() {
+            handle_event(
+                Event::Key(press(KeyCode::Char(c))),
+                a,
+                &ch.req_tx,
+                &ch.bnd_tx,
+                120,
+                40,
+            );
+        }
+    }
+
     // ---- 空输入 Shift+Tab 轮转主 agent ----
 
     fn app_with_agents(current: Option<&str>, order: &[&str]) -> App {
@@ -3377,23 +3528,60 @@ mod tests {
         }
     }
 
-    /// 回合中按空输入 Shift+Tab ⇒ **不轮转、不发请求**，只写一行「已请求切换…」系统行。
+    /// 回合中按空输入 Shift+Tab ⇒ **投出 `SetAgent`**（由 app 循环在回合边界消费）+ 一行「已请求切换…」；视图不提前改（双真值）。
     #[test]
     fn test_back_tab_empty_input_while_turning_queues_without_rotating() {
         let ch = channels();
         let mut a = app_with_agents(Some("a"), &["general", "a", "b"]);
         a.is_turning = true;
         key(&mut a, &ch, KeyCode::BackTab);
-        assert!(ch.next_request().is_none(), "回合中不轮转、不发请求");
+        assert_eq!(
+            ch.next_request(),
+            Some(Request::SetAgent {
+                name: Some("b".into())
+            }),
+            "回合中也要真投出（只打提示不发请求就是假排队）"
+        );
         assert_eq!(
             a.view.agent.current.as_deref(),
             Some("a"),
             "视图不得被轮转（双真值）"
         );
         assert!(
-            matches!(a.transcript.last(), Some(TranscriptLine::System(s)) if s.contains("已请求切换")),
+            matches!(a.transcript.last(), Some(TranscriptLine::System(s)) if s.contains("已请求切换") && s.contains('b')),
             "{:?}",
             a.transcript
+        );
+    }
+
+    /// 连按 Shift+Tab（`Outbound::View` 还没回来）按未确认步数累加，不原地打转；收到 `View` 后归零。
+    #[test]
+    fn test_back_tab_repeated_before_view_advances() {
+        let ch = channels();
+        let mut a = app_with_agents(None, &["general", "a", "b"]);
+        key(&mut a, &ch, KeyCode::BackTab);
+        key(&mut a, &ch, KeyCode::BackTab);
+        assert_eq!(
+            ch.next_request(),
+            Some(Request::SetAgent {
+                name: Some("a".into())
+            })
+        );
+        assert_eq!(
+            ch.next_request(),
+            Some(Request::SetAgent {
+                name: Some("b".into())
+            }),
+            "第二次按必须前进到 b（视图还没回写也不打转）"
+        );
+        // `View` 回写后未确认步数归零，下一次从新 `current` 起算。
+        a.view.agent.current = Some("b".into());
+        a.apply_outbound(Outbound::View(a.view.clone()));
+        key(&mut a, &ch, KeyCode::BackTab);
+        assert_eq!(
+            ch.next_request(),
+            Some(Request::SetAgent { name: None }),
+            "b 之后回 general"
         );
     }
 

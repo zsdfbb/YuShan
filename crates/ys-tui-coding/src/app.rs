@@ -8,7 +8,7 @@ use ys_event::AgentEvent;
 use ys_protocol::{Envelope, Outbound, Request, SessionSummary};
 
 use crate::commands::PromptKind;
-use crate::completion::CompletionState;
+use crate::completion::{self, CompletionState};
 use crate::history::InputHistory;
 use crate::input::InputBuffer;
 use crate::theme::ThemeKind;
@@ -36,6 +36,8 @@ pub struct App {
     /// 会话内输入历史（`↑` / `↓` 取回，不落盘）；**不随 `/resume` 回放重置**（它记的是本进程敲过什么）。
     pub history: InputHistory,
     pub completion: Option<CompletionState>,
+    /// 上次算过自动补全的输入文本快照：文本没变就不重算（同一个文本不会被自己又弹回来）。
+    completion_text: Option<String>,
     /// 命令要开模态浮层（`/login` / `/model` 无参）—— **由 `run.rs` 消费**（画屏需终端）。
     pub pending_prompt: Option<PromptKind>,
     /// 待写入**终端剪贴板**的文本（OSC 52）—— **由 `run.rs` 消费**（写剪贴板要 stdout）。
@@ -90,6 +92,8 @@ pub struct App {
     pending_steer_echo: bool,
     /// 「本地已渲染、但 `UserMessage` 回声尚未出现」的提交文本（FIFO）；凭**提交文本**认领而非回合号（完工复核回合会占号，推定的号会撞上它）。
     pending_echo_texts: VecDeque<String>,
+    /// 已投出、尚未被 `Outbound::View` 确认的 Shift-Tab 轮转次数 —— 连按时按它叠加起点（视图未更新前不原地打转）。
+    pub(crate) pending_rotate_steps: usize,
 }
 
 impl App {
@@ -108,6 +112,7 @@ impl App {
             input: InputBuffer::new(),
             history: InputHistory::new(),
             completion: None,
+            completion_text: None,
             pending_prompt: None,
             pending_clipboard: None,
             status_note: None,
@@ -135,6 +140,7 @@ impl App {
             suppress_user_echo: 0,
             pending_steer_echo: false,
             pending_echo_texts: VecDeque::new(),
+            pending_rotate_steps: 0,
             // 生产路径恒为真；用例按需关掉（`show_intro` 的文档说明了理由）。
             #[cfg(test)]
             show_intro: true,
@@ -149,7 +155,10 @@ impl App {
         }
         match out {
             Outbound::Event(env) => self.apply_event(env),
-            Outbound::View(view) => self.view = view,
+            Outbound::View(view) => {
+                self.view = view;
+                self.pending_rotate_steps = 0;
+            }
             Outbound::Output(text) => {
                 // 命令期间的输出（如 `/login` 的 "✓ Logged in"）进 transcript（设计 §5）
                 self.transcript.push(TranscriptLine::System(text));
@@ -336,9 +345,8 @@ impl App {
             // 插话的回声到达 = 它真的进上下文了：当场补一行「已进入上下文」。
             if self.pending_steer_echo {
                 self.pending_steer_echo = false;
-                self.transcript.push(TranscriptLine::System(
-                    "已插话：已进入上下文".to_string(),
-                ));
+                self.transcript
+                    .push(TranscriptLine::System("已插话：已进入上下文".to_string()));
                 self.note_appended_below();
             }
             return;
@@ -441,6 +449,21 @@ impl App {
     /// 推进 Working 动画相位。
     pub fn tick_working(&mut self) {
         self.working_dot = (self.working_dot + 1) % WORKING_DOTS;
+    }
+
+    /// 输入变了就重算自动补全；文本与上次相同则**什么都不做**（Esc 关掉后不会因同一段文本又弹回来）。
+    pub(crate) fn sync_completion(&mut self) {
+        let text = self.input.text.clone();
+        if self.completion_text.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.completion_text = Some(text);
+        let auto = completion::auto_open_with_skills(
+            &self.input.text,
+            self.input.cursor,
+            &self.view.skills,
+        );
+        self.completion = auto;
     }
 
     /// 在状态行上挂一条短暂提示；同一时刻只有**一条**（后来的覆盖前面的，不排队：状态行只有一行）。

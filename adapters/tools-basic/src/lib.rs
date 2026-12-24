@@ -10,6 +10,7 @@ pub mod launch;
 pub mod ls;
 pub mod ocr;
 pub mod proc_group;
+pub mod proc_state;
 pub mod read;
 pub mod view_image;
 pub mod write;
@@ -23,9 +24,9 @@ pub use bg_tools::BashBgTool;
 pub use edit::EditTool;
 pub use find::FindTool;
 pub use grep::GrepTool;
+pub use launch::{Child, Exec, SandboxPolicy, SpawnSpec, StdioTarget, resolve_policy, sandbox_applicable};
 #[cfg(feature = "sandbox")]
 pub use launch::{build_config, default_credential_paths};
-pub use launch::{Child, Exec, SandboxPolicy, SpawnSpec, StdioTarget, resolve_policy};
 pub use ls::LsTool;
 pub use ocr::OcrTool;
 pub use read::ReadTool;

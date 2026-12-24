@@ -1,9 +1,27 @@
 //! 公开入口 `Sandbox::classify_output(exit, blocked, stderr)` 的跨平台集成测试（macOS 判据实例）。
 
+use std::sync::OnceLock;
+
 use ys_seabox::config::SandboxConfig;
 #[cfg(target_os = "macos")]
 use ys_seabox::DenyMechanism;
 use ys_seabox::{ExitReason, Sandbox};
+
+/// Seatbelt 是否**真的可用**：试应用一次策略（外层已套沙箱时嵌套会被拒）。
+fn seatbelt_available() -> bool {
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    *CACHE.get_or_init(ys_seabox::sandbox_applicable)
+}
+
+/// 预检：构造沙箱要跑 canary（它就是一次嵌套的 `sandbox-exec`）⇒ 不可用时跳过。
+macro_rules! require_seatbelt {
+    () => {
+        if !seatbelt_available() {
+            eprintln!("sandbox-exec not available, skipping test");
+            return;
+        }
+    };
+}
 
 /// 用默认配置建沙箱；本文件只在分类路径上用它，不 spawn 子进程。
 fn make_sandbox() -> Sandbox {
@@ -13,6 +31,7 @@ fn make_sandbox() -> Sandbox {
 /// 全平台共同契约：exit=0 + 空 stderr ⇒ `Ok`，无判据的非零退出 ⇒ `Program(code)`。
 #[test]
 fn classify_output_common_contract() {
+    require_seatbelt!();
     let sandbox = make_sandbox();
     assert_eq!(sandbox.classify_output(0, None, b""), ExitReason::Ok);
     assert_eq!(
@@ -29,6 +48,7 @@ fn classify_output_common_contract() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_classify_output_denied_marker_is_seatbelt() {
+    require_seatbelt!();
     let sandbox = make_sandbox();
     let stderr = b"touch: /etc/x: Operation not permitted\n";
     match sandbox.classify_output(1, None, stderr) {
@@ -44,6 +64,7 @@ fn macos_classify_output_denied_marker_is_seatbelt() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_classify_output_denied_marker_with_zero_exit_still_denied() {
+    require_seatbelt!();
     let sandbox = make_sandbox();
     let stderr = b"sh: /x: Operation not permitted\n";
     match sandbox.classify_output(0, None, stderr) {
@@ -59,6 +80,7 @@ fn macos_classify_output_denied_marker_with_zero_exit_still_denied() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_classify_output_rc65_sandbox_exec_prefix_is_internal_error() {
+    require_seatbelt!();
     let sandbox = make_sandbox();
     let stderr = b"sandbox-exec: unexpected token\n";
     match sandbox.classify_output(65, None, stderr) {
@@ -71,6 +93,7 @@ fn macos_classify_output_rc65_sandbox_exec_prefix_is_internal_error() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_classify_output_rc65_without_marker_is_program() {
+    require_seatbelt!();
     let sandbox = make_sandbox();
     assert_eq!(
         sandbox.classify_output(65, None, b""),
@@ -82,6 +105,7 @@ fn macos_classify_output_rc65_without_marker_is_program() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_classify_output_exit_1_without_marker_is_program() {
+    require_seatbelt!();
     let sandbox = make_sandbox();
     assert_eq!(
         sandbox.classify_output(1, None, b"ls: /nope: No such file or directory\n"),

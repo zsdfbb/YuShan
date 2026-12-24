@@ -431,7 +431,24 @@ fn probe_stdout(cmd: &str, args: &[&str]) -> Option<String> {
     }
 }
 
-/// Seatbelt 本体：在场 + 可执行都必须在运行时成立（fail-closed）。
+/// 本平台的沙箱能否**真的应用**一次策略（外层已套沙箱时 macOS 的嵌套 apply 会被拒）。
+pub fn sandbox_applicable() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// `sandbox-exec` 本体：在场 + 可执行都必须在运行时成立（fail-closed）。
 #[cfg(target_os = "macos")]
 fn seatbelt_status() -> (String, bool) {
     // 缺失或不可执行都意味着无法施加沙箱（见 macos::imp::require_sandbox_exec）。

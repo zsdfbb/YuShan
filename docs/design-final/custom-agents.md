@@ -71,6 +71,10 @@ crates/ys-tui-coding/src/{view,commands,prompter,events,draw,lib}.rs
 - **N9 TUI**：`/agent` 命令（无参打印 `name + description + [current]` 清单，切角色靠 `/agent <name>`）、
   空输入 `Shift+Tab` 轮转（Tab 只管补全）、状态行与 `/status` 的 `agent` 段**恒显示**
   （`current: None` 时填 `general`；ADR-0085 改）。
+  回合中按 Shift+Tab **照样投出 `Request::SetAgent`**（同 `/clear`：`request_rx` 在回合边界被读），
+  当场补一行「已请求切换到 agent <名>，将在本回合结束后生效…」；连按按未确认步数累加（`Outbound::View` 到达才归零），不原地打转。
+  追问链（`follow_up_chain`）每轮边界消费 `request_rx`：`SetAgent` 当场切角色，其余 `Request` 原序入队给 `next_wake`，不丢。
+  工具表的 PATH / 沙箱 / OCR 探测按 `(workspace, 沙箱策略, 凭据清单)` 缓存，切角色只重建工具表、不重跑探测。
   `/plan [<任务>]` 一个词切到内置只读主 agent，带任务就当场派活（ADR-0090）——
   切换与派活是**同一条** `Request::Plan { task }`，切失败则不派活；TUI 有任务时只回显用户行、
   **不置 `is_turning`**（切失败不得把界面卡在 Working）。

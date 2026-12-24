@@ -7,7 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
 
 use ys_core::StopReason;
 
@@ -62,6 +62,10 @@ const IDLE_MARKER: &str = "⏸ Ready";
 
 /// 筛选框为空时的占位文案 —— **可筛选这件事在这里告诉用户**（塞进标题会把框撑到 60+ 列被窄终端裁掉）。
 const FILTER_PLACEHOLDER: &str = "输入以筛选…";
+/// 输入框空着时的占位文案（只在空输入时画，一敲字就消失）。
+const INPUT_PLACEHOLDER: &str = "输入消息，或 / 看命令…";
+/// Chat 顶线右侧的滚动注记：贴底（`scroll_offset == 0`）。
+const SCROLL_NOTE_BOTTOM: &str = "↓ 最新";
 /// 状态行 `[goal]` 段里目标文字的截断宽度（**显示列**，CJK 算 2；全文归 transcript 与 `/goal`）。
 const GOAL_TEXT_MAX_WIDTH: usize = 24;
 /// 补全浮层的最大宽度（再宽也只是空荡荡的一行）。
@@ -392,7 +396,14 @@ fn window_lines(app: &App, top_row: usize, inner_h: usize) -> (Vec<Line<'static>
 
 /// 画对话区 —— **只画视窗覆盖的那些行**；`top_row` 是全局视觉行号，与滚动数学读同一份布局。
 fn draw_transcript(frame: &mut Frame, area: Rect, app: &App, top_row: usize, palette: Palette) {
-    let block = chat_block();
+    // 顶线取 `muted`（躺到背景层）而标题取 `fg`：视线先落正文，后落「这条线是哪块」。
+    let mut block = chat_block()
+        .border_style(Style::default().fg(palette.muted))
+        .title_style(Style::default().fg(palette.fg));
+    if let Some(note) = chat_scroll_note(app, area.width, palette) {
+        block = block.title_top(note.right_aligned());
+    }
+    let block = block;
     let inner = block.inner(area);
     let (lines, skip_rows) = window_lines(app, top_row, inner.height as usize);
     if inner.is_empty() {
@@ -425,14 +436,34 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &App, top_row: usize, pal
     frame.render_widget(block, area);
 }
 
+/// Chat 顶线右侧的滚动位置注记：贴底 [`SCROLL_NOTE_BOTTOM`]，上翻写距底部行数（放不下返回 `None` —— 左右标题互不避让）。
+fn chat_scroll_note(app: &App, area_width: u16, palette: Palette) -> Option<Line<'static>> {
+    let text = if app.scroll_offset == 0 {
+        SCROLL_NOTE_BOTTOM.to_string()
+    } else {
+        format!("↓ 还有 {} 行", app.scroll_offset)
+    };
+    // 尾空格让注记不贴屏幕右缘（贴边看着像被切断）。
+    let note = Line::from(Span::styled(
+        format!("{text} "),
+        Style::default().fg(palette.muted),
+    ));
+    // 左标题 `" Chat "` 与注记之间至少留 1 列空隙。
+    let left = display_width(" Chat ");
+    (left + note.width() < area_width as usize).then_some(note)
+}
+
 /// Input 外框：**唯一构造处**（内区几何与边框配色共用一份，否则两处漂移会把光标画到框外）。
-/// 边框整条上色（标题随边框）：回合中 `accent` 表示「模型在跑」，空闲回到终端默认前景。
+/// 边框整条上色（标题始终 `fg`）：回合中 `accent` 表示「模型在跑」，空闲落到 `muted`（不再抢正文的视线）。
 fn input_block(app: &App, palette: Palette) -> Block<'static> {
-    let block = Block::bordered().title(" Input ");
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(" Input ")
+        .title_style(Style::default().fg(palette.fg));
     if app.is_turning {
         block.border_style(Style::default().fg(palette.accent))
     } else {
-        block
+        block.border_style(Style::default().fg(palette.muted))
     }
 }
 
@@ -453,8 +484,17 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
     // 选区高亮与光标**共用这一份折行结果**（重算一份就会「高亮框与文字错一位」）。
     let sel_cells = input_selection_cells(app, &rows, inner_w, inner_h, offset);
 
+    // 空输入时画一行占位文案（光标仍落在内区左上，一敲字就被真实文本换掉）。
+    let body: Text<'static> = if app.input.text.is_empty() {
+        Text::from(Line::from(Span::styled(
+            truncate_to_width(INPUT_PLACEHOLDER, inner_w),
+            Style::default().fg(palette.muted),
+        )))
+    } else {
+        Text::from(rows.join("\n"))
+    };
     frame.render_widget(
-        Paragraph::new(rows.join("\n"))
+        Paragraph::new(body)
             .block(block)
             .scroll((offset.min(u16::MAX as usize) as u16, 0)),
         area,
@@ -547,7 +587,8 @@ fn input_selection_cells(
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
     let segs = status_segments(app);
-    let k = status_fit(&segs, area.width as usize);
+    let width = area.width as usize;
+    let k = status_fit(&segs, width);
     let sep = StatusTone::Muted.style(palette);
     let mut spans: Vec<Span<'static>> = Vec::with_capacity(k * 2);
     for (i, (text, tone)) in segs[..k].iter().enumerate() {
@@ -556,7 +597,27 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
         }
         spans.push(Span::styled(text.clone(), tone.style(palette)));
     }
+    if status_truncated(&segs, k, width) {
+        spans.push(Span::styled(STATUS_ELLIPSIS, sep));
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// 段被剥掉时末尾的记号（让用户知道是「被裁」而不是「本来就没这些段」）。
+const STATUS_ELLIPSIS: &str = "…";
+
+/// 前 `k` 段的显示宽度（含段间分隔符）—— 剥段与「还能不能塞下省略号」共用同一份。
+fn status_prefix_width(segs: &[(String, StatusTone)], k: usize) -> usize {
+    segs[..k]
+        .iter()
+        .enumerate()
+        .map(|(i, (text, _))| display_width(text) + usize::from(i > 0) * display_width(STATUS_SEP))
+        .sum()
+}
+
+/// 有段被剥且还剩 ≥ 1 列 ⇒ 画省略号（宽度恰好用满时补一个字会顶出屏）。
+fn status_truncated(segs: &[(String, StatusTone)], k: usize, width: usize) -> bool {
+    k < segs.len() && status_prefix_width(segs, k) + display_width(STATUS_ELLIPSIS) <= width
 }
 
 // ---- 右侧栏（todo 清单 / subagent 运行状态） ----
@@ -571,7 +632,13 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, view: &CodingView, palette: Palet
     .split(area);
     draw_todo_section(frame, rows[0], &view.panel, palette);
     draw_running_section(frame, rows[1], &view.panel, palette);
-    draw_loop_goal_section(frame, rows[2], view.loop_state.as_ref(), view.goal.as_ref(), palette);
+    draw_loop_goal_section(
+        frame,
+        rows[2],
+        view.loop_state.as_ref(),
+        view.goal.as_ref(),
+        palette,
+    );
 }
 
 /// 侧栏一栏的**可视封顶**：算出「正文画几条 / 还有几条没显示」；**内容级裁断不滚动**，`+N` 行**必留**（`shown + (hidden > 0) <= budget`）。
@@ -591,11 +658,14 @@ fn sidebar_block(
     title: &str,
     notes: Vec<Line<'static>>,
     border: Color,
+    title_fg: Color,
     area_width: u16,
 ) -> Block<'static> {
     let left = format!(" {title} ");
     let block = Block::bordered()
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border))
+        .title_style(Style::default().fg(title_fg))
         .title(left.clone());
     // 内区宽 = 框宽 - 2 列边框；左右标题之间还要留 1 列空隙。
     let budget = (area_width as usize).saturating_sub(2);
@@ -656,6 +726,7 @@ fn draw_todo_section(frame: &mut Frame, area: Rect, panel: &PanelView, palette: 
         "Todo",
         todo_notes(done, total, palette),
         palette.muted,
+        palette.fg,
         area.width,
     );
     let inner = block.inner(area);
@@ -745,7 +816,7 @@ fn draw_running_section(frame: &mut Frame, area: Rect, panel: &PanelView, palett
             Line::from(Span::styled(format!("{n}"), muted)),
         ]
     };
-    let block = sidebar_block("Running", notes, border, area.width);
+    let block = sidebar_block("Running", notes, border, palette.fg, area.width);
     let inner = block.inner(area);
     let width = inner.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(n + 2);
@@ -815,7 +886,7 @@ fn draw_loop_goal_section(
             Line::from(Span::styled(format!("●{live}"), style)),
         ]
     };
-    let block = sidebar_block("Loop / Goal", notes, palette.muted, area.width);
+    let block = sidebar_block("Loop / Goal", notes, palette.muted, palette.fg, area.width);
     let inner = block.inner(area);
     let width = inner.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(2);
@@ -872,7 +943,9 @@ fn draw_loop_goal_section(
 /// 浮层边框：与主题同一语言的 `accent` 边框（`Clear` 后在主界面上盖的那块不再是默认灰框）。
 fn overlay_block(title: String, palette: Palette) -> Block<'static> {
     Block::bordered()
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(palette.accent))
+        .title_style(Style::default().fg(palette.fg))
         .title(title)
 }
 
@@ -982,8 +1055,9 @@ fn prompt_select(
     let visible = filtered.len().min(page_size.max(1)).min(rows).max(1);
     let start = window_start(selected, filtered.len(), visible);
 
+    // 键位提示放**底边框**：它自己很长，塞标题会把 prompt 挤到被裁（宽终端才看得见 header）。
     let hint = "↑↓ 选择 · Enter 确认 · Esc 取消";
-    let title = format!(" {prompt} ({hint}) ");
+    let title = format!(" {prompt} ");
     // 空查询时显示占位文案（光标仍落在 `> ` 之后）。
     let (query_row, query_style) = if query.text.is_empty() {
         (
@@ -1051,7 +1125,7 @@ fn prompt_select(
         }
     }
 
-    let block = overlay_block(title, palette);
+    let block = overlay_block(title, palette).title_bottom(Line::from(hint).right_aligned());
     let inner = block.inner(rect);
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
 
@@ -1171,11 +1245,15 @@ const CACHE_OK_PCT: u8 = 80;
 fn status_text(app: &App, width: usize) -> String {
     let segs = status_segments(app);
     let k = status_fit(&segs, width);
-    segs[..k]
+    let mut out = segs[..k]
         .iter()
         .map(|(text, _)| text.as_str())
         .collect::<Vec<_>>()
-        .join(STATUS_SEP)
+        .join(STATUS_SEP);
+    if status_truncated(&segs, k, width) {
+        out.push_str(STATUS_ELLIPSIS);
+    }
+    out
 }
 
 /// 状态行各段 `(文案, 色调)`：分段上色的**唯一构造处**（文案与颜色不得各算一份）。
@@ -1287,14 +1365,7 @@ fn status_segments(app: &App) -> Vec<(String, StatusTone)> {
 /// 能放下的最长**前缀**段数（至少 1）—— 「从尾部剥」的唯一实现，纯文本与上色渲染共用。
 fn status_fit(segs: &[(String, StatusTone)], width: usize) -> usize {
     for k in (1..=segs.len()).rev() {
-        let mut total = 0usize;
-        for (i, (text, _)) in segs[..k].iter().enumerate() {
-            if i > 0 {
-                total += display_width(STATUS_SEP);
-            }
-            total += display_width(text);
-        }
-        if total <= width {
+        if status_prefix_width(segs, k) <= width {
             return k;
         }
     }
@@ -1497,11 +1568,15 @@ pub(crate) fn push_non_assistant(
             stop,
             elapsed_secs,
         } => {
-            out.push(Line::from(format!(
-                "{} {} · {rounds} rounds · {elapsed_secs:.1}s",
-                stop_symbol(stop),
-                stop_label(stop)
-            )));
+            // 符号随 `stop` 取语义色（与工具行的 `✓` / `✗` 同一语言），正文降为 `muted`。
+            let (sym_style, tail_style) = summary_styles(stop, palette);
+            out.push(Line::from(vec![
+                Span::styled(stop_symbol(stop), sym_style),
+                Span::styled(
+                    format!(" {} · {rounds} rounds · {elapsed_secs:.1}s", stop_label(stop)),
+                    tail_style,
+                ),
+            ]));
         }
         TranscriptLine::Error(s) => push_error_lines(out, s, palette),
         TranscriptLine::System(s) => {
@@ -1625,8 +1700,15 @@ fn push_tool_lines(
         let first = body.lines().next().unwrap_or("");
         let prefix = format!("{indent}  └ ");
         let budget = width.saturating_sub(display_width(&prefix)).max(1);
+        let note = tool_result_annotation(body);
+        // 尾注放得下才画：宁可只丢尾注，也不挤掉结果首行。
+        let text = if note.is_empty() || display_width(first) + display_width(&note) > budget {
+            truncate_to_width(first, budget)
+        } else {
+            format!("{first}{note}")
+        };
         out.push(Line::from(Span::styled(
-            format!("{prefix}{}", truncate_to_width(first, budget)),
+            format!("{prefix}{text}"),
             Style::default().fg(palette.fail),
         )));
     }
@@ -1650,6 +1732,16 @@ fn split_name_prefix(row: &str, name_chars: &[char], ni: &mut usize) -> (String,
     (head, tail)
 }
 
+/// 失败的工具结果行后注「共 N 行」（屏上只留首行时知道还有多少；`/copy` 只取 assistant 回复，故不引它）。
+fn tool_result_annotation(body: &str) -> String {
+    let n = body.lines().count();
+    if n > 1 {
+        format!(" …（共 {n} 行）")
+    } else {
+        String::new()
+    }
+}
+
 /// `Error` 变体：`▌` 竖线（每行都有，续行才看得出哪块是报错）+ `Error: ` 行首 + `fg` 正文。
 fn push_error_lines(out: &mut Vec<Line<'static>>, s: &str, palette: Palette) {
     let bar = Style::default().fg(palette.fail);
@@ -1661,6 +1753,22 @@ fn push_error_lines(out: &mut Vec<Line<'static>>, s: &str, palette: Palette) {
             Span::styled(part.to_string(), Style::default().fg(palette.fg)),
         ]));
     }
+}
+
+/// `Summary` 行的两色：符号随 `stop` 取语义槽位，其余文字恒 `muted`。
+///
+/// 成功用 `ok`、取消与故障用 `fail`、到顶截止用 `warn`，与工具行的 `✓` / `✗` 同一套语言。
+fn summary_styles(stop: &StopReason, palette: Palette) -> (Style, Style) {
+    let sym = match stop {
+        StopReason::Completed => palette.ok,
+        StopReason::Cancelled | StopReason::Failed | StopReason::Truncated => palette.fail,
+        StopReason::MaxRounds | StopReason::NoOutput => palette.warn,
+        _ => palette.muted,
+    };
+    (
+        Style::default().fg(sym),
+        Style::default().fg(palette.muted),
+    )
 }
 
 /// `StopReason` → 摘要符号（`#[non_exhaustive]`，必须有 `_` 兜底）。
@@ -2008,7 +2116,7 @@ mod tests {
             }
             let text: String = row.iter().map(|c| c.symbol()).collect();
             let text = text.trim_end();
-            if text.starts_with('┌') || text.starts_with('│') || text.starts_with('└') {
+            if text.starts_with('╭') || text.starts_with('│') || text.starts_with('╰') {
                 break; // Input 边框：Chat 区到此为止
             }
             if text.is_empty() {
@@ -2078,7 +2186,7 @@ mod tests {
         let body: String = rows
             .iter()
             .skip(1)
-            .take_while(|r| !r.starts_with('┌'))
+            .take_while(|r| !r.starts_with('╭'))
             .flat_map(|r| r.chars())
             .filter(|c| !c.is_whitespace())
             .collect();
@@ -2124,7 +2232,7 @@ mod tests {
             let painted = rows
                 .iter()
                 .skip(1)
-                .take_while(|r| !r.starts_with('┌'))
+                .take_while(|r| !r.starts_with('╭'))
                 .filter(|r| !r.trim().is_empty())
                 .count();
             assert!(
@@ -2845,6 +2953,39 @@ mod tests {
         );
     }
 
+    /// `Summary` 行套主题色：符号随 `stop` 取语义槽位，正文取 `muted` —— 不得落入终端默认色。
+    #[test]
+    fn summary_line_uses_theme_slots() {
+        let p = ThemeKind::default().palette();
+        let cases = [
+            (StopReason::Completed, p.ok),
+            (StopReason::Cancelled, p.fail),
+            (StopReason::Failed, p.fail),
+            (StopReason::MaxRounds, p.warn),
+        ];
+        for (stop, want) in cases {
+            let mut out = Vec::new();
+            push_non_assistant(
+                &mut out,
+                &TranscriptLine::Summary {
+                    rounds: 2,
+                    stop: stop.clone(),
+                    elapsed_secs: 1.3,
+                },
+                80,
+                false,
+                p,
+            );
+            let spans = &out[0].spans;
+            assert_eq!(
+                spans[0].style.fg,
+                Some(want),
+                "{stop:?} 的符号应取语义槽位"
+            );
+            assert_eq!(spans[1].style.fg, Some(p.muted), "正文取 muted");
+        }
+    }
+
     #[test]
     fn test_summary_symbols_per_stop_reason() {
         for (reason, sym, label) in [
@@ -3164,9 +3305,12 @@ mod tests {
         let narrow = status_text(&app, note_only_w);
         assert_eq!(narrow, format!("{IDLE_MARKER} · ✓ 已复制 12 字"));
 
-        // 再窄一列：提示被剥，首段留下 ——「等输入」永远不可被剥。
+        // 再窄：提示被剥，首段留下 ——「等输入」永远不可被剥；多出来的一列画省略号。
         let ultra = status_text(&app, note_only_w - 2);
-        assert_eq!(ultra, IDLE_MARKER, "窄屏先丢提示，不丢状态段");
+        assert!(
+            ultra == IDLE_MARKER || ultra == format!("{IDLE_MARKER}…"),
+            "窄屏先丢提示，不丢状态段：{ultra}"
+        );
     }
 
     /// 没有提示时状态行**不**凭空多一段（不得出现空的 `✓ `）。
@@ -3560,8 +3704,8 @@ mod tests {
                 .expect("Input 标题行");
             buf[(0, y as u16)].style().fg
         };
-        // 空闲时边框不上 `border_style` ⇒ 取（继承自整屏铺色的）`Reset`，不是 `accent`。
-        assert_eq!(border_fg(&mut app), Some(ratatui::style::Color::Reset));
+        // 时间空隙不够画箱框时上 `muted`（不再用终端默认亮色抢正文视线）。
+        assert_eq!(border_fg(&mut app), Some(palette.muted));
         app.is_turning = true;
         assert_eq!(
             border_fg(&mut app),
@@ -4954,7 +5098,7 @@ mod tests {
             .iter()
             .skip(1) // Chat 标题行
             .filter(|r| !r.trim().is_empty())
-            .take_while(|r| !r.trim_start().starts_with('✓') && !r.trim_start().starts_with('┌'))
+            .take_while(|r| !r.trim_start().starts_with('✓') && !r.trim_start().starts_with('╭'))
             .collect();
         assert!(body_rows.len() >= 2, "长正文必须折行：{body_rows:?}");
         for row in &body_rows[..body_rows.len() - 1] {
@@ -5092,7 +5236,7 @@ mod tests {
             for y in side.y..side.bottom() {
                 let sym = buf[(border_x, y)].symbol();
                 // 侧栏自己的边框字符（含上下框转角）总是允许的。
-                if matches!(sym, "│" | "┌" | "└" | "─") {
+                if matches!(sym, "│" | "╭" | "╰" | "╮" | "╯" | "─") {
                     continue;
                 }
                 panic!("w={w} y={y}：侧栏左框列被正文盖成 {sym:?}");
@@ -5173,28 +5317,28 @@ mod tests {
                 .content()
                 .chunks(30)
                 .enumerate()
-                .filter(|(_, row)| row[0].symbol() == "┌")
+                .filter(|(_, row)| row[0].symbol() == "╭")
                 .map(|(y, _)| y)
                 .collect();
             assert_eq!(tops.len(), 3, "应恰好三个框（h={h}）：{tops:?}");
             let first = |y: usize| buf.content()[y * 30].symbol().to_string();
             assert_eq!(
                 first(tops[1] - 1),
-                "└",
+                "╰",
                 "上框必须在次框之前闭合（h={h}）：第 {} 行是 {:?}",
                 tops[1] - 1,
                 first(tops[1] - 1)
             );
             assert_eq!(
                 first(tops[2] - 1),
-                "└",
+                "╰",
                 "次框必须在末框之前闭合（h={h}）：第 {} 行是 {:?}",
                 tops[2] - 1,
                 first(tops[2] - 1)
             );
             assert_eq!(
                 first(h as usize - 1),
-                "└",
+                "╰",
                 "末框底边框必须落在最后一行（h={h}）—— 三格合起来正好铺满"
             );
             assert_eq!(
@@ -5227,13 +5371,13 @@ mod tests {
             let tops: Vec<usize> = rows
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.starts_with('┌'))
+                .filter(|(_, r)| r.starts_with('╭'))
                 .map(|(y, _)| y)
                 .collect();
             let bottoms: Vec<usize> = rows
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.starts_with('└'))
+                .filter(|(_, r)| r.starts_with('╰'))
                 .map(|(y, _)| y)
                 .collect();
             assert_eq!(tops.len(), 3, "应恰好三个框（H={h}）：{tops:?}");
@@ -5334,14 +5478,11 @@ mod tests {
         let rows = buffer_rows(&buf);
         let text = rows.join("\n");
 
-        assert!(
-            text.contains(" Loop / Goal "),
-            "第三格标题不得丢：\n{text}"
-        );
+        assert!(text.contains(" Loop / Goal "), "第三格标题不得丢：\n{text}");
         let corners = rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.contains("┌") && r.contains("┐"))
+            .filter(|(_, r)| r.contains("╭") && r.contains("╮"))
             .count();
         assert_eq!(corners, 3, "三个框的顶边框（含第三格）应在：\n{text}");
         let top = rows
@@ -5360,7 +5501,7 @@ mod tests {
         );
         let bottom = &rows[top + 3];
         assert!(
-            bottom.starts_with('└') && bottom.ends_with('┘'),
+            bottom.starts_with('╰') && bottom.ends_with('╯'),
             "第三格底边框应在第 4 行（固定 4 行）：{bottom:?}"
         );
     }
@@ -5608,14 +5749,11 @@ mod tests {
         // ① 三个标题都在（框还在，不是整块消失）。
         assert!(text.contains(" Todo "), "todo 栏标题不得丢：\n{text}");
         assert!(text.contains(" Running "), "running 栏标题不得丢：\n{text}");
-        assert!(
-            text.contains(" Loop / Goal "),
-            "第三格标题不得丢：\n{text}"
-        );
+        assert!(text.contains(" Loop / Goal "), "第三格标题不得丢：\n{text}");
 
-        // ② 三个框各有一整圈边框：顶 `┌ ┐`、底 `└ ┘` 各三次。
+        // ② 三个框各有一整圈边框：顶 `╭ ╮`、底 `╰ ╯` 各三次。
         let count = |s: &str| rows.iter().filter(|r| r.contains(s)).count();
-        for corner in ["┌", "┐", "└", "┘"] {
+        for corner in ["╭", "╮", "╰", "╯"] {
             assert_eq!(
                 count(corner),
                 3,
@@ -5627,7 +5765,7 @@ mod tests {
         let tops: Vec<usize> = rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.starts_with('┌'))
+            .filter(|(_, r)| r.starts_with('╭'))
             .map(|(y, _)| y)
             .collect();
         assert_eq!(tops.len(), 3, "三个框的顶边框行：{tops:?}");
@@ -5656,7 +5794,7 @@ mod tests {
         let bottoms: Vec<usize> = rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.starts_with('└'))
+            .filter(|(_, r)| r.starts_with('╰'))
             .map(|(y, _)| y)
             .collect();
         assert_eq!(bottoms.len(), 3, "三个框的底边框行：{bottoms:?}");
@@ -5844,7 +5982,7 @@ mod tests {
             .expect("标题行");
         // 浮层是**居中**的 ⇒ 边框列得从屏上找（x=0 在框外）。
         let bx = (0..60u16)
-            .find(|x| buf[(*x, y as u16)].symbol() == "┌")
+            .find(|x| buf[(*x, y as u16)].symbol() == "╭")
             .expect("模态左上角");
         assert_eq!(
             buf[(bx, y as u16)].style().fg,
@@ -6084,7 +6222,9 @@ mod tests {
         }
 
         // ② 右边框列必须仍是边框字符 —— 正文不得盖上去。
-        const BORDER: [&str; 10] = ["│", "┃", "┌", "┐", "└", "┘", "┏", "┓", "┗", "┛"];
+        const BORDER: [&str; 14] = [
+            "│", "┃", "╭", "╮", "╰", "╯", "┌", "┐", "└", "┘", "┏", "┓", "┗", "┛",
+        ];
         for y in 0..H {
             let sym = buf[(w - 1, y)].symbol();
             assert!(BORDER.contains(&sym), "第 {y} 行右边框被盖掉：{sym:?}");
@@ -6282,6 +6422,205 @@ mod tests {
             buf[(x, ly as u16)].style().fg,
             Some(palette.fg),
             "有下次时刻（空闲）时文案回 fg"
+        );
+    }
+
+    // ── 边框配色 / 圆角 / 占位 / 滚动注记 / 截断记号 ─────────────────────────
+
+    /// Chat 顶线取 `muted`（躺到背景层），标题文字取 `fg`（视线先落这里）。
+    #[test]
+    fn chat_top_border_is_muted_and_title_fg() {
+        let palette = ThemeKind::default().palette();
+        let mut app = app_with(CodingView::for_test());
+        let rows = rows_of(&mut app, 80, 20);
+        assert!(rows[0].contains(" Chat "), "标题行：{}", rows[0]);
+        let buf = {
+            let backend = TestBackend::new(80, 20);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| ui(f, &mut app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        // 顶线的 `─`（标题之外的那段）取 `muted`；标题文字取 `fg`。
+        let border_x = (0..80u16)
+            .find(|x| buf[(*x, 0)].symbol() == "─")
+            .expect("顶线应有 `─`");
+        assert_eq!(
+            buf[(border_x, 0)].style().fg,
+            Some(palette.muted),
+            "Chat 顶线取 muted"
+        );
+        // 标题文字所在列取 `fg`：找到 `C` 的列再读。
+        let col = rows[0]
+            .chars()
+            .enumerate()
+            .find_map(|(i, c)| (c == 'C').then_some(i as u16))
+            .expect("标题文字 `Chat` 应在顶行");
+        assert_eq!(
+            buf[(col, 0)].style().fg,
+            Some(palette.fg),
+            "Chat 标题文字取 fg"
+        );
+    }
+
+    /// 非表格边框一律圆角：Input / 侧栏 / 浮层不得出现直角四角；md 表格框线不在其内。
+    #[test]
+    fn non_table_borders_have_no_square_corners() {
+        let mut app = app_with_panel(true);
+        app.transcript.push(TranscriptLine::User("hello".into()));
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let seen: Vec<&str> = buf.content().iter().map(|c| c.symbol()).collect::<Vec<_>>();
+        // Chat 顶线只用 `─`；左下 / 右下分别是 Input 与侧栏的圆角。
+        for sym in ["╭", "╮", "╰", "╯"] {
+            assert!(seen.contains(&sym), "渲染里应有圆角 {sym}");
+        }
+        for sym in ["┌", "┐", "└", "┘"] {
+            assert!(!seen.contains(&sym), "非表格边框不得出现直角 {sym}");
+        }
+    }
+
+    /// 空输入显示占位文案，一敲字就消失。
+    #[test]
+    fn input_placeholder_only_when_empty() {
+        let mut app = app_with(CodingView::for_test());
+        let rows = rows_of(&mut app, 80, 20);
+        assert!(
+            rows.iter()
+                .any(|r| r.replace(' ', "").contains("输入消息，或/看命令")),
+            "空输入应显示占位文案：{rows:?}"
+        );
+        app.input.insert_str("实际内容");
+        let rows = rows_of(&mut app, 80, 20);
+        assert!(
+            !rows.iter().any(|r| r.replace(' ', "").contains("输入消息")),
+            "有输入后不得再显示占位：{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.replace(' ', "").contains("实际内容")),
+            "{rows:?}"
+        );
+    }
+
+    /// Chat 顶线右侧的滚动注记：贴底 `↓ 最新`，上翻后写距底部行数；窄终端整段不画。
+    #[test]
+    fn chat_title_shows_distance_from_bottom() {
+        let mut app = app_with(CodingView::for_test());
+        for i in 0..60 {
+            app.transcript
+                .push(TranscriptLine::User(format!("line-{i}")));
+        }
+        let rows = rows_of(&mut app, 120, 20);
+        let top = rows[0].replace(' ', "");
+        assert!(top.contains("↓最新"), "贴底应写最新：{}", rows[0]);
+
+        app.scroll_offset = 7;
+        app.follow = false;
+        let rows = rows_of(&mut app, 120, 20);
+        let top = rows[0].replace(' ', "");
+        assert!(!top.contains("↓最新"), "{}", rows[0]);
+        assert!(top.contains("↓还有7行"), "上翻后写行数：{}", rows[0]);
+
+        // 极窄：标题与注记放不下 ⇒ 注记整段不画（不得与标题叠字）。
+        let rows = rows_of(&mut app, 12, 20);
+        let top = rows[0].replace(' ', "");
+        assert!(!top.contains("↓"), "{}", rows[0]);
+        assert!(!top.contains("还有"), "{}", rows[0]);
+    }
+
+    /// 状态行被剥段时末尾补 `…`；不剥时不补。
+    #[test]
+    fn status_line_marks_truncation_with_ellipsis() {
+        let app = app_with(CodingView {
+            total_input_tokens: 1_200,
+            total_output_tokens: 345,
+            turn_count: 2,
+            ..CodingView::for_test()
+        });
+        let full = status_text(&app, 200);
+        assert!(!full.ends_with(STATUS_ELLIPSIS), "宽屏不补省略号：{full}");
+        let narrow = status_text(&app, display_width(IDLE_MARKER) + 2);
+        assert!(
+            narrow.ends_with(STATUS_ELLIPSIS),
+            "窄屏被剥段后补上省略号：{narrow}"
+        );
+        assert!(narrow.starts_with(IDLE_MARKER), "首段必须保留：{narrow}");
+    }
+
+    /// 失败的工具结果多于 1 行时，在首行后标出共几行。
+    #[test]
+    fn failed_tool_result_line_shows_total_rows() {
+        let mut app = app_with(CodingView::for_test());
+        app.transcript.push(TranscriptLine::Tool {
+            id: ToolCallId("c1".into()),
+            name: "bash".into(),
+            summary: "ls".into(),
+            result: Some("line1\nline2\nline3".into()),
+            success: false,
+        });
+        let joined = rows_of(&mut app, 120, 40).join("\n").replace(' ', "");
+        assert!(joined.contains("└line1"), "{joined}");
+        assert!(joined.contains("共3行"), "应标出总行数：{joined}");
+        assert!(joined.contains("…"), "{joined}");
+    }
+
+    /// 单行结果不标行数；成功不显示结果行。
+    #[test]
+    fn single_line_result_has_no_row_annotation() {
+        let mut app = app_with(CodingView::for_test());
+        app.transcript.push(TranscriptLine::Tool {
+            id: ToolCallId("c1".into()),
+            name: "bash".into(),
+            summary: "ls".into(),
+            result: Some("boom".into()),
+            success: false,
+        });
+        let joined = rows_of(&mut app, 120, 40).join("\n");
+        assert!(joined.contains("└ boom"), "{joined}");
+        assert!(!joined.contains("共 1 行"), "单行不标行数：{joined}");
+    }
+
+    /// 模态选择器的键位提示在底边框，标题只留 prompt 本身。
+    #[test]
+    fn modal_select_hint_is_on_bottom_border() {
+        let options = vec!["deepseek".to_string(), "openai".to_string()];
+        let filtered = vec![0usize, 1];
+        let query = InputBuffer::new();
+        let backend = TestBackend::new(60, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                prompt_select(
+                    f,
+                    "Select provider",
+                    &options,
+                    &filtered,
+                    0,
+                    &query,
+                    8,
+                    ThemeKind::default().palette(),
+                )
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let rows = buffer_rows(&buf);
+        let title_row = rows
+            .iter()
+            .position(|r| r.contains("Select provider"))
+            .expect("标题行");
+        assert!(
+            !rows[title_row].contains("Enter"),
+            "键位提示不得进标题行：{}",
+            rows[title_row]
+        );
+        let hint_row = rows
+            .iter()
+            .position(|r| r.contains("Enter 确认"))
+            .expect("键位提示应画在底边框");
+        assert!(
+            hint_row > title_row,
+            "提示在标题之下：{hint_row} vs {title_row}"
         );
     }
 }

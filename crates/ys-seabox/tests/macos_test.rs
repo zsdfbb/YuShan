@@ -42,13 +42,10 @@ use ys_seabox::{CommandSpec, DenyMechanism, ExitReason, Sandbox, StdioConfig};
 // 预检
 // ---------------------------------------------------------------------------
 
-/// Seatbelt 是否可用（`sandbox-exec` 存在）。
-///
-/// 结果用 [`OnceLock`] 缓存：预检本身是纯 `stat`，但缓存可保证同进程内
-/// 后续断言看到的判断与首个测试一致（与 `landlock_test.rs` 的探针风格一致）。
+/// Seatbelt 是否**真的可用**：试应用一次策略（外层已套沙箱时嵌套会被拒）。
 fn seatbelt_available() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| Path::new("/usr/bin/sandbox-exec").exists())
+    *CACHE.get_or_init(ys_seabox::sandbox_applicable)
 }
 
 /// 预检宏：不可用时打印跳过信息并 `return`。

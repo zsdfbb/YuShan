@@ -481,7 +481,11 @@ mod tests {
         let workspace = root.join("ws");
         fs::create_dir_all(&workspace).unwrap();
         let tasks = Arc::new(BackgroundTasks::new(root.join("bg"), BgLimits::default()));
-        let Ok(exec) = Exec::sandboxed(&workspace, SandboxPolicy::WorkspaceRw) else {
+        // 嵌套沙箱（外层已套沙箱）时 apply 被拒 ⇒ 跳过。
+        let exec = Exec::sandboxed(&workspace, SandboxPolicy::WorkspaceRw)
+            .ok()
+            .filter(|_| crate::launch::sandbox_applicable());
+        let Some(exec) = exec else {
             let _ = fs::remove_dir_all(&root);
             return;
         };

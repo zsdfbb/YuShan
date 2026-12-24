@@ -35,9 +35,10 @@ pub(crate) fn render(src: &str, width: usize, styles: AssistantStyles) -> Vec<Li
                 .spans
                 .into_iter()
                 .map(|span| {
-                    // 库对**正文** span 不给前景色（继承终端前景），这里必须补上 `fg` 槽位，否则白底终端上正文与主题 `bg` 撞成一片；**只补无前景的**。
+                    // 库对**正文** span 不给前景色（继承终端前景），这里必须补上 `fg` 槽位；**行级已上色的不补**
+                    // —— 标题 / 引用 / 列表标记把颜色放在 `Line.style` 上，逐 span 补 `fg` 会把它盖掉。
                     let mut style = span.style;
-                    if style.fg.is_none() {
+                    if style.fg.is_none() && line.style.fg.is_none() {
                         style = style.fg(styles.palette().fg);
                     }
                     Span::styled(span.content.into_owned(), style)
@@ -410,6 +411,45 @@ Term
                 .contains(Modifier::UNDERLINED)
                 && fg(s.style) == Some(p.info)),
             "链接应为下划线且无前景色"
+        );
+    }
+
+    /// 行级颜色（标题 `accent` / 引用 `muted`）不得被 span 级补 `fg` 盖掉 ——
+    /// `tui-markdown` 把标题色放在 `Line.style` 上、span 自己不给前景，逐 span 补色会让整条标题变正文色。
+    #[test]
+    fn line_level_color_survives_span_fill() {
+        for kind in ThemeKind::ALL {
+            let p = kind.palette();
+            let lines = r_with("# 标题\n\n> 引用\n", 120, kind);
+            let heading = lines
+                .iter()
+                .find(|l| flat(l).contains("标题"))
+                .expect("应有标题行");
+            assert_slot(heading.style, &p, p.accent, kind.name());
+            for span in &heading.spans {
+                assert!(
+                    span.style.fg.is_none(),
+                    "{}：标题的 span 不得自行补 `fg`（会盖掉行级 `accent`）：{:?}",
+                    kind.name(),
+                    span.style.fg
+                );
+            }
+            let quote = lines
+                .iter()
+                .find(|l| flat(l).contains("引用"))
+                .expect("应有引用行");
+            assert_slot(quote.style, &p, p.muted, kind.name());
+        }
+    }
+
+    /// 行级无色的行（无序列表）仍逐 span 补 `fg`，否则白底终端上正文会与背景撞成一片。
+    #[test]
+    fn unstyled_line_still_fills_span_fg() {
+        let p = base_palette();
+        let lines = r("- 列表项\n", 120);
+        assert!(
+            has_span(&lines, "列表项", |s| fg(s.style) == Some(p.fg)),
+            "无行级色时 span 必须补 `fg`"
         );
     }
 

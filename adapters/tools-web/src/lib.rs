@@ -1057,6 +1057,8 @@ mod tests {
     /// `with_quota_path`：装配期接上路径并 `load` 一次；`quota()` 与原句柄共享同一本账。
     #[test]
     fn test_with_quota_path_loads_and_shares() {
+        // 本二进制内别的用例会并发把 `TMPDIR` 改成相对路径 ⇒ 拿 `temp_dir()` 前必须持锁。
+        let _lock = env_lock();
         let path = std::env::temp_dir().join(format!(
             "yushan_tools_web_quota_{}_{}",
             std::process::id(),

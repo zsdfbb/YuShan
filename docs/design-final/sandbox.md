@@ -142,6 +142,14 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 - **`ocr` 不在沙箱内**：`ocr/mod.rs:175` 固定传 `&Exec::unsandboxed()`（`run_bounded` 第四调用点，
   计划的「三处 spawn」之外多出的一处）。
 - **`ys-agent` 不认识 `ys_seabox` 类型**：只经 `ys_tools_basic::Exec` 的 API（`with_exec` / `sandbox()`）。
+- **沙箱用例的前置探针 `sandbox_applicable()`**（`ys_seabox::sandbox_applicable` / `ys_tools_basic::sandbox_applicable`）：
+  真跑一次 `sandbox-exec -p '(version 1)(allow default)' /usr/bin/true`，退出码 0 才算可用。
+  外层已套沙箱时（测试自己跑在沙箱里）嵌套 apply 被拒为 `Operation not permitted`，
+  `Exec::sandboxed` 仍能构造成功、但 spawn 一律 exit 71 ⇒ 这批用例前置跳过，不报假失败。
+  Linux 侧恒 `true`（Landlock 无嵌套限制）。
+- **进程存活探测不 spawn `ps`**（`ys_tools_basic::proc_state`）：`kill(pid, 0)` + `proc_pidinfo(PROC_PIDT_SHORTBSDINFO).pbsi_status == SZOMB`（Linux 读 `/proc/<pid>/stat`），
+  命令行用 macOS 的 `sysctl(KERN_PROCARGS2)` / Linux 的 `/proc/<pid>/cmdline`。
+  某些受限环境里 `ps` 被拒（`Operation not permitted`）而内核 API 仍可用。
 - **`capabilities.rs` 不 print**：提示走 `Outcome` / `hint` → `merge_hints` → 启动期输出。
 
 ## 与设计的差别

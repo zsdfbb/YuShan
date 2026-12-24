@@ -1519,6 +1519,8 @@ fn seed_catalog(config: &Config, provider: &str) -> Option<Vec<ApiModel>> {
                 owned_by: None,
                 name: None,
                 context_window: Some(*window),
+                kind: None,
+                api: None,
             })
             .collect()
     })
@@ -3514,6 +3516,8 @@ mod tests {
                 owned_by: None,
                 name: None,
                 context_window: None,
+                kind: None,
+                api: None,
             }],
         );
         h.models.send(cache).await.unwrap();

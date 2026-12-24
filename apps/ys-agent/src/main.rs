@@ -7642,12 +7642,16 @@ mod tests {
                 owned_by: Some("deepseek".into()),
                 name: None,
                 context_window: Some(1_048_576),
+                kind: None,
+                api: None,
             },
             provider::ApiModel {
                 id: "deepseek-v4-pro".into(),
                 owned_by: Some("deepseek".into()),
                 name: None,
                 context_window: Some(1_048_576),
+                kind: None,
+                api: None,
             },
         ];
         adopt_first_catalog_model(&mut cfg, "https://api.deepseek.com/", models).unwrap();
@@ -7720,6 +7724,8 @@ mod tests {
             owned_by: None,
             name: None,
             context_window: None,
+            kind: None,
+            api: None,
         }];
         let note = apply_startup_catalog(
             &mut cfg,

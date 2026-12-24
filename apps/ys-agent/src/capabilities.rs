@@ -857,6 +857,8 @@ mod tests {
                 owned_by: None,
                 name: None,
                 context_window: None,
+                kind: None,
+                api: None,
             })
             .collect()
     }

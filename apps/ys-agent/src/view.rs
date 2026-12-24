@@ -389,13 +389,17 @@ mod tests {
         assert!(view.logged_in_providers.is_empty());
         assert_eq!(
             view.providers.len(),
-            8,
+            9,
             "内置 provider 全部进 /login 选择器"
         );
         assert!(view.provider_names().contains(&"deepseek".to_string()));
         assert!(
             view.provider_names().contains(&"opencode-go".to_string()),
             "opencode-go 必须出现在 /login 的 provider 选择器里"
+        );
+        assert!(
+            view.provider_names().contains(&"zen".to_string()),
+            "zen 必须出现在 /login 的 provider 选择器里"
         );
         // GLM 两个端点都带内置 base ⇒ `/login` 不该再多问一句 URL。
         for name in ["glm", "glm-coding", "mimo", "strata"] {

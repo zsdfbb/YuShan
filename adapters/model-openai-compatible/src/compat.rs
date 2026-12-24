@@ -81,6 +81,15 @@ impl ProviderCompat {
         }
     }
 
+    /// OpenCode Zen 网关（`https://opencode.ai/zen/v1`）：`reasoning_content` + `reasoning_effort` 同 `opencode_go`，但**不要求会话头**；未在 zen 上跑成成功响应（402/429）⇒ 不声明思考开关与图像能力。
+    pub fn zen() -> Self {
+        Self {
+            has_reasoning_content: true,
+            supports_reasoning_effort: true,
+            ..Default::default()
+        }
+    }
+
     /// 智谱 GLM（bigmodel）：思考增量走 `reasoning_content`，接受顶层 `reasoning_effort` 但可用档位随代际收缩（`glm-5.3` 只认 `low`/`high`/`max`，`glm-5.2` 及更早认全集）。
     pub fn glm() -> Self {
         Self {
@@ -362,9 +371,22 @@ mod tests {
         assert!(!ProviderCompat::deepseek().supports_reasoning_effort);
         assert!(!ProviderCompat::minimax().supports_reasoning_effort);
         assert!(ProviderCompat::opencode_go().supports_reasoning_effort);
+        assert!(ProviderCompat::zen().supports_reasoning_effort);
         assert!(ProviderCompat::glm().supports_reasoning_effort);
         assert!(ProviderCompat::mimo().supports_reasoning_effort);
         assert!(ProviderCompat::strata().supports_reasoning_effort);
+    }
+
+    /// zen 的能力位：与 `opencode_go` 同一家族 —— `reasoning_content` + `reasoning_effort`；但**没有实测证据**支持 `thinking` 开关与图像输入（未能在 zen 上跑成一次成功响应），故两者保持保守 `false`。
+    #[test]
+    fn zen_capabilities() {
+        let compat = ProviderCompat::zen();
+        assert!(compat.has_reasoning_content);
+        assert!(compat.supports_stream_usage);
+        assert!(compat.supports_reasoning_effort);
+        assert!(!compat.tool_calls_as_text);
+        assert!(!compat.supports_thinking_control);
+        assert!(!compat.supports_image_input());
     }
 
     /// GLM 的能力位：思考走 `reasoning_content`，接受顶层 `reasoning_effort`，tool_calls 仍在 `tool_calls` 里。
@@ -398,6 +420,10 @@ mod tests {
         );
         assert_eq!(
             ProviderCompat::opencode_go().effort_dialect,
+            EffortDialect::Verbatim
+        );
+        assert_eq!(
+            ProviderCompat::zen().effort_dialect,
             EffortDialect::Verbatim
         );
         assert_eq!(ProviderCompat::glm().effort_dialect, EffortDialect::Glm);

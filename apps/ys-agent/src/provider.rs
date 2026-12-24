@@ -32,8 +32,17 @@ pub struct ProviderInfo {
     pub catalog: CatalogSource,
     /// `/model` 候选与 `/login` 起始模型最多取目录的多少条（`None` = 全部）；厂商目录是**全量**模型表（含多代已过时模型），而服务端返回顺序本身即优先级（当代在前），取前 N 条即可只展示当代模型。只作用于**展示**（[`ProviderRegistry::models_for_provider`]）—— [`ProviderRegistry::model_cache`] 本体始终是全量目录。
     pub catalog_limit: Option<usize>,
-    /// 该 provider 的目录**过滤规则**：只保留 id **不**命中任何一条的条目（`None` = 不过滤，绝大多数端点）。厂商的 `/v1/models` 会把非 chat 模型混进来（语音模型实测排在**最前**），它们在 `/chat/completions` 上必然报错，故过滤**作用在目录进缓存之前** —— `/login` 的起始模型取目录第一条，只在展示层过滤的话登录后仍是那个用不了的模型。匹配规则：**id 的 `-` 分段精确等于**任一条（大小写不敏感），而非子串包含。
-    pub catalog_exclude: Option<&'static [&'static str]>,
+    /// 该 provider 的目录**过滤规则**（`None` = 不过滤，绝大多数端点）：决定一个条目能否留在目录里。厂商目录会把本仓打不通的模型混进来（MiMo 的语音模型、zen 的 `/responses`/`/messages`/`images` 模型），它们在 `/chat/completions` 上必然报错，故过滤**作用在目录进缓存之前** —— `/login` 的起始模型取目录第一条，只在展示层过滤的话登录后仍是那个用不了的模型。
+    pub catalog_filter: Option<CatalogFilter>,
+}
+
+/// 目录的过滤规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogFilter {
+    /// id 的 `-` 分段**精确等于**任一条即剔除（大小写不敏感，非子串包含）—— 用于「名字里就写着能力类型」的目录（MiMo 的 `asr`/`tts`）。
+    ExcludeTokens(&'static [&'static str]),
+    /// 只保留 `type == "chat"` 且 `api` 里带 `chat-completions` 的条目 —— 用于目录自报协议的网关（zen 有 `responses`/`messages`/`generate-content` 与图像/视频/语音模型，适配器只会打 `/chat/completions`）。
+    ChatCompletions,
 }
 
 /// GLM 内置种子目录：`(模型 id, 上下文窗口 token)`，顺序即 `/login` 的起始模型，**兜底用** —— 通用端点的 `/v1/models` 能给出目录，编码套餐端点实测 404，故种子对 `glm-coding` 是必需。
@@ -62,6 +71,24 @@ pub struct ApiModel {
     /// 厂商声明的**上下文窗口**（token 总容量 = 输入 + 输出；可选）：目录里报了就用它 —— 窗口的第一手来源（`Config::context_window_for` 的 ② 级），厂商不报（如 opencode-go 网关）才回退默认值。本仓统一的内部名字是 `context_window`，`alias` 把厂商的异名拼写（如智谱的 `context_length`）归一到本字段 —— 否则窗口永远读不到、一直回退兜底默认值（把 202752 当成 1M 会让该压缩时不压缩，直至上下文溢出）。
     #[serde(default, alias = "context_length")]
     pub context_window: Option<usize>,
+    /// 条目类型（可选）：`chat` / `embedding` / `image` / `video` / `speech` / `transcription` / `realtime` / `decision`；没报的端点（如 go 网关）为 `None`。
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    /// 该模型可用的协议面（可选）：键即协议名（`chat-completions` / `responses` / `messages` / `embeddings` …）。
+    #[serde(default)]
+    pub api: Option<HashMap<String, serde_json::Value>>,
+}
+
+impl ApiModel {
+    /// 该条目是否能在 OpenAI 兼容的 `/chat/completions` 上调用：`type` 与 `api` 都没报 ⇒ 无从判断，**放行**（go 网关与 custom 端点就是这样）。
+    pub fn is_chat_completions(&self) -> bool {
+        let type_ok = self.kind.as_deref().is_none_or(|k| k == "chat");
+        let api_ok = self
+            .api
+            .as_ref()
+            .is_none_or(|api| api.contains_key("chat-completions"));
+        type_ok && api_ok
+    }
 }
 
 /// `/v1/models` 目录缓存：`api_base → 该端点的模型目录`，由后台拉取任务产出、经信道送回 app 循环，经 [`ProviderRegistry::apply_model_cache`] 并入 [`ProviderRegistry::model_cache`]。
@@ -127,6 +154,8 @@ impl ProviderRegistry {
                     owned_by: None,
                     name: None,
                     context_window: Some(*window),
+                    kind: None,
+                    api: None,
                 })
                 .collect();
             self.model_cache
@@ -145,7 +174,7 @@ impl ProviderRegistry {
                 optional_api_key: false,
                 catalog: CatalogSource::Endpoint,
                 catalog_limit: None,
-                catalog_exclude: None,
+                catalog_filter: None,
             },
             ProviderInfo {
                 name: "minimax".into(),
@@ -155,7 +184,7 @@ impl ProviderRegistry {
                 optional_api_key: false,
                 catalog: CatalogSource::Endpoint,
                 catalog_limit: None,
-                catalog_exclude: None,
+                catalog_filter: None,
             },
             ProviderInfo {
                 name: "opencode-go".into(),
@@ -165,7 +194,18 @@ impl ProviderRegistry {
                 optional_api_key: false,
                 catalog: CatalogSource::Endpoint,
                 catalog_limit: None,
-                catalog_exclude: None,
+                catalog_filter: None,
+            },
+            ProviderInfo {
+                name: "zen".into(),
+                api_base: "https://opencode.ai/zen/v1".into(),
+                compat: ProviderCompat::zen(),
+                session_header: None,
+                optional_api_key: false,
+                catalog: CatalogSource::Endpoint,
+                // 目录混着 `responses` / `messages` / `generate-content` 通道与图像/视频/语音模型，只留能在 `/chat/completions` 上叫的。
+                catalog_limit: None,
+                catalog_filter: Some(CatalogFilter::ChatCompletions),
             },
             ProviderInfo {
                 name: "glm".into(),
@@ -176,7 +216,7 @@ impl ProviderRegistry {
                 catalog: CatalogSource::Seed(GLM_SEED_MODELS),
                 // 服务端顺序当代在前，取前 3 条即是当代模型（`glm-5.3-flash` / `glm-5.3-flashx` / `glm-5.3`），第 4 条起已是上一代。
                 catalog_limit: Some(3),
-                catalog_exclude: None,
+                catalog_filter: None,
             },
             ProviderInfo {
                 name: "glm-coding".into(),
@@ -187,7 +227,7 @@ impl ProviderRegistry {
                 catalog: CatalogSource::Seed(GLM_SEED_MODELS),
                 // 同 `glm`：编码端点与通用端点同一套模型表。
                 catalog_limit: Some(3),
-                catalog_exclude: None,
+                catalog_filter: None,
             },
             ProviderInfo {
                 name: "mimo".into(),
@@ -199,7 +239,7 @@ impl ProviderRegistry {
                 // 过滤掉语音模型后只剩 3 条 chat 模型，故不设展示上限。
                 catalog_limit: None,
                 // 语音模型排在目录**最前**，且在 chat 端点上必然 400 ⇒ 必须过滤。
-                catalog_exclude: Some(MIMO_EXCLUDED_TOKENS),
+                catalog_filter: Some(CatalogFilter::ExcludeTokens(MIMO_EXCLUDED_TOKENS)),
             },
             ProviderInfo {
                 name: "strata".into(),
@@ -210,7 +250,7 @@ impl ProviderRegistry {
                 optional_api_key: true,
                 catalog: CatalogSource::Endpoint,
                 catalog_limit: None,
-                catalog_exclude: None,
+                catalog_filter: None,
             },
             ProviderInfo {
                 name: "custom".into(),
@@ -220,7 +260,7 @@ impl ProviderRegistry {
                 optional_api_key: false,
                 catalog: CatalogSource::Endpoint,
                 catalog_limit: None,
-                catalog_exclude: None,
+                catalog_filter: None,
             },
         ]
     }
@@ -295,6 +335,8 @@ impl ProviderRegistry {
                     owned_by: None,
                     name: None,
                     context_window: None,
+                    kind: None,
+                    api: None,
                 })
                 .collect::<Vec<_>>(),
         );
@@ -468,7 +510,7 @@ impl ProviderRegistry {
         cache
     }
 
-    /// 把后台拉取到的目录并入缓存（键为 api_base）：唯一生产调用点是 app 循环（registry 的**唯一写者仍是 app 循环**，与 `build_view` 的读同线程），写入前按该 base 的规则过滤（[`ProviderInfo::catalog_exclude`]）—— 缓存里不该出现用不了的模型。
+    /// 把后台拉取到的目录并入缓存（键为 api_base）：唯一生产调用点是 app 循环（registry 的**唯一写者仍是 app 循环**，与 `build_view` 的读同线程），写入前按该 base 的规则过滤（[`ProviderInfo::catalog_filter`]）—— 缓存里不该出现用不了的模型。
     pub fn apply_model_cache(&mut self, cache: ModelCache) {
         for (base, models) in cache {
             let models = self.filter_catalog(&base, models);
@@ -476,24 +518,28 @@ impl ProviderRegistry {
         }
     }
 
-    /// 该 base 的**目录排除词**（`None` = 不过滤）：按 `api_base` 反查 provider —— 目录缓存以 base 为键，而 provider 以名字索引。
-    fn catalog_exclude_for_base(&self, api_base: &str) -> Option<&'static [&'static str]> {
+    /// 该 base 的**目录过滤规则**（`None` = 不过滤）：按 `api_base` 反查 provider —— 目录缓存以 base 为键，而 provider 以名字索引。
+    fn catalog_filter_for_base(&self, api_base: &str) -> Option<CatalogFilter> {
         let key = cache_key(api_base);
         self.providers
             .iter()
             .find(|p| !p.api_base.is_empty() && cache_key(&p.api_base) == key)
-            .and_then(|p| p.catalog_exclude)
+            .and_then(|p| p.catalog_filter)
     }
 
-    /// 按该 base 的排除规则剔除目录条目（`None` 规则 ⇒ 原样返回）：**供「挑选起始模型」的路径使用**，过滤必须发生在「取第一条」**之前** —— 否则起始模型会是一个用不了的模型。
+    /// 按该 base 的规则剔除目录条目（`None` 规则 ⇒ 原样返回）：**供「挑选起始模型」的路径使用**，过滤必须发生在「取第一条」**之前** —— 否则起始模型会是一个用不了的模型。
     pub fn filter_catalog(&self, api_base: &str, models: Vec<ApiModel>) -> Vec<ApiModel> {
-        let Some(tokens) = self.catalog_exclude_for_base(api_base) else {
-            return models;
-        };
-        models
-            .into_iter()
-            .filter(|m| !ys_model_openai_compat::compat::id_has_token(&m.id, tokens))
-            .collect()
+        match self.catalog_filter_for_base(api_base) {
+            None => models,
+            Some(CatalogFilter::ExcludeTokens(tokens)) => models
+                .into_iter()
+                .filter(|m| !ys_model_openai_compat::compat::id_has_token(&m.id, tokens))
+                .collect(),
+            Some(CatalogFilter::ChatCompletions) => models
+                .into_iter()
+                .filter(ApiModel::is_chat_completions)
+                .collect(),
+        }
     }
 
     /// 该 provider 的**展示用**候选模型 id（未拉到 ⇒ 空），最多 `catalog_limit` 条。**只截断展示这条路径**：窗口查询与归属反查直接读全量 [`Self::model_cache`]，否则用户手敲一个不在前 N 条里的模型名时窗口会退回默认值，导致该压缩时不压缩。模型名只有目录一个来源，**不做静态回退**。
@@ -797,6 +843,93 @@ mod tests {
         assert!(reg.compat_for("opencode-go").has_reasoning_content);
     }
 
+    /// zen 的内置元数据：与 `opencode-go` 同一家族的另一面（base 少 `/go`），**无会话头**（实测带 key 不带会话头不再返 400），且目录必须过滤到 `chat-completions` 那批。
+    #[test]
+    fn test_zen_provider_metadata() {
+        let reg = ProviderRegistry::new();
+        let provider = reg.find_provider("zen").expect("已注册");
+        assert_eq!(provider.api_base, "https://opencode.ai/zen/v1");
+        assert_eq!(
+            provider.session_header, None,
+            "zen 不要求 `x-opencode-session`（与 go 的区别）"
+        );
+        assert_eq!(
+            provider.catalog_filter,
+            Some(CatalogFilter::ChatCompletions),
+            "目录里混着 responses / messages / 图像 / 视频 / 语音"
+        );
+        assert!(reg.seed_catalog("zen").is_none());
+        let compat = reg.compat_for("zen");
+        assert!(compat.has_reasoning_content);
+        assert!(compat.supports_reasoning_effort);
+        assert_eq!(
+            build_models_url(&provider.api_base),
+            "https://opencode.ai/zen/v1/models"
+        );
+    }
+
+    /// zen 的目录过滤：只留 `type == chat` 且带 `chat-completions` 的条目；没报 `type`/`api` 的端点（go / custom）**原样放行**。
+    #[test]
+    fn test_zen_catalog_keeps_only_chat_completions() {
+        let mut reg = ProviderRegistry::new();
+        let base = "https://opencode.ai/zen/v1";
+        let models: Vec<ApiModel> = serde_json::from_str(
+            r#"[
+                {"id":"hy4-flash-free","type":"chat","api":{"chat-completions":{}}},
+                {"id":"claude-sonnet-5-5","type":"chat","api":{"messages":{}}},
+                {"id":"gemini-4-argon","type":"chat","api":{"generate-content":{},"interactions":{}}},
+                {"id":"gpt-image-2.5-sunburst","type":"image","api":{"images":{}}},
+                {"id":"text-embedding-3-small","type":"embedding","api":{"embeddings":{}}},
+                {"id":"big-pickle","type":"chat","api":{}}
+            ]"#,
+        )
+        .expect("zen 目录形状必须可解析");
+        reg.apply_model_cache(HashMap::from([(base.to_string(), models)]));
+
+        assert_eq!(
+            reg.models_for_base(base),
+            vec!["hy4-flash-free".to_string()],
+            "只留能走 /chat/completions 的那批"
+        );
+    }
+
+    /// 过滤必须发生在「取第一条」**之前**：zen 目录第一条不在 chat-completions 上时，起始模型不能是它。
+    #[test]
+    fn test_zen_filter_runs_before_picking_the_first_model() {
+        let reg = ProviderRegistry::new();
+        let base = "https://opencode.ai/zen/v1";
+        let raw: Vec<ApiModel> = serde_json::from_str(
+            r#"[
+                {"id":"claude-sonnet-5-5","type":"chat","api":{"messages":{}}},
+                {"id":"hy4-flash-free","type":"chat","api":{"chat-completions":{}}}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reg.filter_catalog(base, raw).first().map(|m| m.id.as_str()),
+            Some("hy4-flash-free")
+        );
+    }
+
+    /// 没报 `type` / `api` 的目录（go 网关、custom、种子）**不受** chat-completions 规则影响。
+    #[test]
+    fn test_chat_completions_filter_leaves_other_providers_alone() {
+        let mut reg = ProviderRegistry::new();
+        let base = "https://opencode.ai/zen/go/v1";
+        reg.apply_model_cache(HashMap::from([(
+            base.to_string(),
+            vec![ApiModel {
+                id: "glm-5.3".into(),
+                owned_by: None,
+                name: None,
+                context_window: None,
+                kind: None,
+                api: None,
+            }],
+        )]));
+        assert_eq!(reg.models_for_base(base), vec!["glm-5.3".to_string()]);
+    }
+
     /// strata 的内置元数据：本地服务，base 带 `/v1`（适配器直接拼 `/chat/completions`），无会话头。
     #[test]
     fn test_strata_provider_metadata() {
@@ -1069,6 +1202,8 @@ mod tests {
                 owned_by: None,
                 name: None,
                 context_window: Some(128_000),
+                kind: None,
+                api: None,
             }],
         );
         reg.seed_cached_catalog(
@@ -1078,6 +1213,8 @@ mod tests {
                 owned_by: None,
                 name: None,
                 context_window: Some(1_000_000),
+                kind: None,
+                api: None,
             }],
         );
 
@@ -1144,12 +1281,16 @@ mod tests {
                     owned_by: Some("deepseek".into()),
                     name: Some("DeepSeek-V4.1-Flash".into()),
                     context_window: Some(1_048_576),
+                    kind: None,
+                    api: None,
                 },
                 ApiModel {
                     id: "no-window".into(),
                     owned_by: None,
                     name: None,
                     context_window: None,
+                    kind: None,
+                    api: None,
                 },
             ],
         );
@@ -1203,6 +1344,8 @@ mod tests {
                     owned_by: None,
                     name: None,
                     context_window: Some(*window),
+                    kind: None,
+                    api: None,
                 })
                 .collect::<Vec<_>>(),
         );
@@ -1357,42 +1500,56 @@ mod tests {
                     owned_by: None,
                     name: None,
                     context_window: None,
+                    kind: None,
+                    api: None,
                 },
                 ApiModel {
                     id: "mimo-v2.5-tts".into(),
                     owned_by: None,
                     name: None,
                     context_window: None,
+                    kind: None,
+                    api: None,
                 },
                 ApiModel {
                     id: "mimo-v2.5-tts-voiceclone".into(),
                     owned_by: None,
                     name: None,
                     context_window: None,
+                    kind: None,
+                    api: None,
                 },
                 ApiModel {
                     id: "mimo-v2.5-tts-voicedesign".into(),
                     owned_by: None,
                     name: None,
                     context_window: None,
+                    kind: None,
+                    api: None,
                 },
                 ApiModel {
                     id: "mimo-v2.6-flash".into(),
                     owned_by: None,
                     name: None,
                     context_window: None,
+                    kind: None,
+                    api: None,
                 },
                 ApiModel {
                     id: "mimo-v2.6-pro".into(),
                     owned_by: None,
                     name: None,
                     context_window: None,
+                    kind: None,
+                    api: None,
                 },
                 ApiModel {
                     id: "mimo-v2.6-pro-ultraspeed".into(),
                     owned_by: None,
                     name: None,
                     context_window: None,
+                    kind: None,
+                    api: None,
                 },
             ],
         )]));
@@ -1416,12 +1573,16 @@ mod tests {
                 owned_by: None,
                 name: None,
                 context_window: None,
+                kind: None,
+                api: None,
             },
             ApiModel {
                 id: "mimo-v2.6-pro".into(),
                 owned_by: None,
                 name: None,
                 context_window: None,
+                kind: None,
+                api: None,
             },
         ];
         let filtered = reg.filter_catalog(base, raw);
@@ -1444,6 +1605,8 @@ mod tests {
                 owned_by: None,
                 name: None,
                 context_window: None,
+                kind: None,
+                api: None,
             }],
         )]));
         assert_eq!(
@@ -1510,6 +1673,8 @@ mod tests {
             owned_by: Some("zhipu".into()),
             name: None,
             context_window: Some(2_000_000),
+            kind: None,
+            api: None,
         }];
         reg.apply_model_cache(HashMap::from([(
             "https://open.bigmodel.cn/api/paas/v4".to_string(),

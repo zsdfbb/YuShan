@@ -1750,6 +1750,8 @@ model = "deepseek-chat"
                 owned_by: None,
                 name: None,
                 context_window: Some(400_000),
+                kind: None,
+                api: None,
             }],
         );
         config.model = "MiniMax-M2.7".into();
@@ -2852,6 +2854,8 @@ other-model = 1024
                 owned_by: None,
                 name: None,
                 context_window: Some(128_000),
+                kind: None,
+                api: None,
             }],
         );
         config.registry.seed_cached_catalog(
@@ -2861,6 +2865,8 @@ other-model = 1024
                 owned_by: None,
                 name: None,
                 context_window: Some(1_000_000),
+                kind: None,
+                api: None,
             }],
         );
 

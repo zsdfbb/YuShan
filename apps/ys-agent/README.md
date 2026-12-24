@@ -58,7 +58,7 @@ $ ys-agent --json --stats "..." 2>stats.log  # 背压统计单独进 stderr
 首次启动没有凭证也能进界面，状态行会显示未配置模型。在 TUI 里：
 
 ```
-/login     选 provider（deepseek / minimax / opencode-go / glm / glm-coding / mimo / strata 有内置端点；
+/login     选 provider（deepseek / minimax / opencode-go / zen / glm / glm-coding / mimo / strata 有内置端点；
            custom 这类没内置 base 的会再问一句 URL）→ 填 API key
 /model     无参开浮层选模型；也可 /model <name> 直接点名
 ```
@@ -70,6 +70,11 @@ $ ys-agent --json --stats "..." 2>stats.log  # 背压统计单独进 stderr
 `mimo`（小米 MiMo）有模型列表接口，但那个目录把**语音模型排在最前**（`mimo-v2.5-asr` 等，
 在 chat 端点上必然报错）⇒ 本仓按能力类型过滤，目录里只剩 chat 模型
 （`mimo-v2.6-flash` / `mimo-v2.6-pro`）。详见 `docs/design-final/mimo.md`。
+
+`zen` 是 OpenCode Zen 网关（`https://opencode.ai/zen/v1`），与 `opencode-go`（Go 订阅面，
+base 多一段 `/go`）**凭证不通用**：Go 订阅的 key 打 zen 付费模型返 402，免费模型在网关面
+一律 429（只在 OpenCode 客户端里可用）。zen 不需要会话头，且目录混着多种协议，本仓只留
+能走 `/chat/completions` 的那批。详见 `docs/design-final/zen.md`。
 
 `strata` 指向**本机的 Strata 本地模型服务**（默认 `http://127.0.0.1:8080/v1`）。那里只有你自己的
 机器和模型，故服务端默认**不校验 API key** —— `strata` 是唯一将 key 标为**可选**的 provider，

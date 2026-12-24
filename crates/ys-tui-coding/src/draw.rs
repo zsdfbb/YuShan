@@ -5,7 +5,7 @@ use std::time::Instant;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph, Widget, Wrap};
 
@@ -323,6 +323,12 @@ fn intro_infos(app: &App) -> Vec<String> {
             Some(model) => format!("model: {model}"),
             None => "model: (未配置) —— /login 或 /model".to_string(),
         },
+        // 四个 `key:` 都对到 7 列（`key:` 后补空格），并排时信息列对齐。
+        format!(
+            "agent: {}",
+            app.view.agent.current.as_deref().unwrap_or("general")
+        ),
+        format!("theme: {}", app.theme.label()),
         format!("cwd:   {}", app.view.cwd.display()),
     ]
 }
@@ -579,14 +585,82 @@ fn sidebar_visible(total: usize, hidden_data: usize, budget: usize) -> (usize, u
     }
 }
 
+/// 侧栏一格的框：左标题 + 右侧注记；注记按**从宽到窄**给候选，取第一个放得下的，都放不下就整段不画
+/// （ratatui 的左右标题**互不避让** —— 都画会把计数叠在标题上，故总宽必须自己算）。
+fn sidebar_block(
+    title: &str,
+    notes: Vec<Line<'static>>,
+    border: Color,
+    area_width: u16,
+) -> Block<'static> {
+    let left = format!(" {title} ");
+    let block = Block::bordered()
+        .border_style(Style::default().fg(border))
+        .title(left.clone());
+    // 内区宽 = 框宽 - 2 列边框；左右标题之间还要留 1 列空隙。
+    let budget = (area_width as usize).saturating_sub(2);
+    match notes
+        .into_iter()
+        .find(|n| display_width(&left) + n.width() < budget)
+    {
+        Some(mut note) => {
+            // 有余量才加尾空格：右标题贴到右边框上会像「标题被切断」。
+            if display_width(&left) + note.width() + 2 <= budget {
+                note.spans.push(Span::raw(" "));
+            }
+            block.title_top(note.right_aligned())
+        }
+        None => block,
+    }
+}
+
+/// 侧栏正文行的**引导字段**（字形 / handle）预算：内区宽扣掉 1 列缩进、1 列分隔空格与 ≥1 列的正文。
+fn sidebar_lead_budget(inner_w: usize) -> usize {
+    inner_w.saturating_sub(3)
+}
+
+/// 侧栏正文行的**正文**预算：内区宽扣掉 1 列缩进、引导字段实际占宽、1 列分隔空格 —— 唯一一处，调用方不再自己减。
+fn sidebar_body_budget(inner_w: usize, lead_w: usize) -> usize {
+    inner_w.saturating_sub(lead_w + 2)
+}
+
+/// todo 标题右侧的注记候选（从宽到窄）：进度条 + 计数 → 只有计数 → 光秃计数（最窄侧栏也装得下）。
+fn todo_notes(done: usize, total: usize, palette: Palette) -> Vec<Line<'static>> {
+    if total == 0 {
+        return Vec::new();
+    }
+    const BAR: usize = 8;
+    // 四舍五入到整格；`done <= total` 保证不超 `BAR`。
+    let filled = (done * BAR + total / 2) / total;
+    let muted = Style::default().fg(palette.muted);
+    let bar = Line::from(vec![
+        Span::styled("▰".repeat(filled), Style::default().fg(palette.ok)),
+        Span::styled("▱".repeat(BAR - filled), muted),
+        Span::raw(" "),
+        Span::styled(format!("✓ {done}/{total} "), muted),
+    ]);
+    let count = Line::from(Span::styled(format!("✓ {done}/{total} "), muted));
+    let bare = Line::from(Span::styled(format!("{done}/{total}"), muted));
+    vec![bar, count, bare]
+}
+
 /// 侧栏上栏（todo）：只读 [`PanelView`]；每行按显示列截断，纵向按内区高裁断（不滚动），末行 `+N` 必留。
 fn draw_todo_section(frame: &mut Frame, area: Rect, panel: &PanelView, palette: Palette) {
-    let block = Block::bordered()
-        .border_style(Style::default().fg(palette.muted))
-        .title(" Todo ");
+    let total = panel.todos.len();
+    let done = panel
+        .todos
+        .iter()
+        .filter(|t| t.mark == RowMark::Done)
+        .count();
+    let block = sidebar_block(
+        "Todo",
+        todo_notes(done, total, palette),
+        palette.muted,
+        area.width,
+    );
     let inner = block.inner(area);
     let width = inner.width as usize;
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(panel.todos.len() + 2);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(total + 2);
 
     if panel.todos.is_empty() {
         // 空态优先：只画占位行，此时不预留也不画 `+N`（没有条目可数）。
@@ -595,34 +669,51 @@ fn draw_todo_section(frame: &mut Frame, area: Rect, panel: &PanelView, palette: 
             Style::default().fg(palette.muted),
         )));
     } else {
-        let (shown, hidden) =
-            sidebar_visible(panel.todos.len(), panel.todos_hidden, inner.height as usize);
+        let (shown, hidden) = sidebar_visible(total, panel.todos_hidden, inner.height as usize);
+        // 第 1 列缩进：让条目与左边框有呼吸，也是与标题对齐的缩进层次。
+        let body_budget = sidebar_body_budget(width, 1);
         for todo in panel.todos.iter().take(shown) {
-            // 三种状态字形给三种样式：进行中高亮、完成变暗，未开始保持正文色。
+            let body = truncate_to_width(&todo.text, body_budget);
+            // 进行中那一行整行铺底色块（`muted` 作底、`accent` 作字）：不用 `REVERSED` ——
+            // 全局不变量：无选区时全屏不得有反显格。块铺到内区右缘（只盖到文字末尾像个逐字高亮）。
+            if todo.mark == RowMark::Active {
+                let block_style = Style::default().fg(palette.accent).bg(palette.muted);
+                let pad = " ".repeat(width.saturating_sub(1 + 2 + display_width(&body)));
+                lines.push(Line::from(vec![
+                    Span::styled(" ", block_style),
+                    Span::styled("▶", block_style),
+                    Span::styled(" ", block_style),
+                    Span::styled(body, block_style),
+                    Span::styled(pad, block_style),
+                ]));
+                continue;
+            }
+            // 另两种状态只靠字形与颜色区分：完成变暗，未开始保持正文色。
             let (glyph, style) = match todo.mark {
                 RowMark::Plain => ("☐", Style::default().fg(palette.fg)),
-                RowMark::Active => ("▶", Style::default().fg(palette.accent)),
                 RowMark::Done => (
                     "☑",
                     Style::default().fg(palette.ok).add_modifier(Modifier::DIM),
                 ),
+                RowMark::Active => unreachable!("Active 已在上面分支处理"),
             };
             lines.push(Line::from(vec![
+                Span::raw(" "),
                 Span::styled(glyph, style),
                 Span::raw(" "),
-                // 字形占 1 列 + 1 列空格 = 2 列，正文的截断预算要扣掉。
-                Span::styled(
-                    truncate_to_width(&todo.text, width.saturating_sub(2)),
-                    style,
-                ),
+                // 缩进 1 + 字形 1 + 空格 1 = 3 列，正文的截断预算已扣掉。
+                Span::styled(body, style),
             ]));
         }
         // 追加在正文**之后**且计入 `shown` 的同一份预算 ⇒ 恒在内区之内、恒为末行。
         if hidden > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("+{hidden} 项未显示"),
-                Style::default().fg(palette.muted),
-            )));
+            lines.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    format!("+{hidden} 项未显示"),
+                    Style::default().fg(palette.muted),
+                ),
+            ]));
         }
     }
 
@@ -642,43 +733,54 @@ fn draw_running_section(frame: &mut Frame, area: Rect, panel: &PanelView, palett
     } else {
         palette.accent
     };
-    let block = Block::bordered()
-        .border_style(Style::default().fg(border))
-        .title(" Running ");
+    let n = panel.running.len();
+    let notes = if n == 0 {
+        Vec::new()
+    } else {
+        let style = Style::default().fg(palette.accent);
+        let muted = Style::default().fg(palette.muted);
+        vec![
+            Line::from(Span::styled(format!("{n} 在跑"), style)),
+            Line::from(Span::styled(format!("●{n}"), style)),
+            Line::from(Span::styled(format!("{n}"), muted)),
+        ]
+    };
+    let block = sidebar_block("Running", notes, border, area.width);
     let inner = block.inner(area);
     let width = inner.width as usize;
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(panel.running.len() + 2);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(n + 2);
 
     if panel.running.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "（无在跑的子任务）",
-            Style::default().fg(palette.muted),
-        )));
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled("（无在跑的子任务）", Style::default().fg(palette.muted)),
+        ]));
     } else {
-        let (shown, hidden) = sidebar_visible(
-            panel.running.len(),
-            panel.running_hidden,
-            inner.height as usize,
-        );
+        let (shown, hidden) = sidebar_visible(n, panel.running_hidden, inner.height as usize);
+        // 缩进 1 列 + 分隔空格 1 列；handle 再封顶到 `内区宽 - 3`，否则 handle 吃满时 label 预算归 0。
+        let lead_max = sidebar_lead_budget(width);
         for running in panel.running.iter().take(shown) {
-            // handle 是机器标识（暗色）；其预算要扣掉 2 列，否则 handle 吃满时 label 预算归 0，拼出的行会挤出内区。
-            let handle = truncate_to_width(&running.handle, width.saturating_sub(2));
-            let used = display_width(&handle) + 1;
+            let handle = truncate_to_width(&running.handle, lead_max);
+            let label = truncate_to_width(
+                &running.label,
+                sidebar_body_budget(width, display_width(&handle)),
+            );
             lines.push(Line::from(vec![
-                Span::styled(handle, Style::default().fg(palette.muted)),
                 Span::raw(" "),
-                Span::styled(
-                    truncate_to_width(&running.label, width.saturating_sub(used)),
-                    Style::default().fg(palette.fg),
-                ),
+                Span::styled(handle, Style::default().fg(palette.code)),
+                Span::raw(" "),
+                Span::styled(label, Style::default().fg(palette.fg)),
             ]));
         }
         // 与 todo 侧同形：`+N` 追加在正文之后，共享同一份行预算。
         if hidden > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("+{hidden} 个未显示"),
-                Style::default().fg(palette.muted),
-            )));
+            lines.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    format!("+{hidden} 个未显示"),
+                    Style::default().fg(palette.muted),
+                ),
+            ]));
         }
     }
 
@@ -698,9 +800,22 @@ fn draw_loop_goal_section(
     goal: Option<&GoalView>,
     palette: Palette,
 ) {
-    let block = Block::bordered()
-        .border_style(Style::default().fg(palette.muted))
-        .title(" Loop / Goal ");
+    let active = loop_state.is_some_and(|s| s.next_label.is_none());
+    let live = usize::from(loop_state.is_some()) + usize::from(goal.is_some());
+    let notes = if live == 0 {
+        Vec::new()
+    } else {
+        let style = if active {
+            Style::default().fg(palette.accent)
+        } else {
+            Style::default().fg(palette.muted)
+        };
+        vec![
+            Line::from(Span::styled(format!("{live} 项生效"), style)),
+            Line::from(Span::styled(format!("●{live}"), style)),
+        ]
+    };
+    let block = sidebar_block("Loop / Goal", notes, palette.muted, area.width);
     let inner = block.inner(area);
     let width = inner.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(2);
@@ -711,25 +826,36 @@ fn draw_loop_goal_section(
             Style::default().fg(palette.muted),
         )));
     } else {
-        let loop_text = match loop_state {
-            Some(state) => match &state.next_label {
-                Some(at) => format!("loop {} · 下次 {at}", state.interval),
-                None => format!("loop {} · 正在跑", state.interval),
-            },
-            None => String::new(),
-        };
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(&loop_text, width),
-            Style::default().fg(palette.fg),
-        )));
-        if let Some(goal) = goal {
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(
-                    &format!("goal {}/{} {}", goal.turns, goal.cap, goal.text),
-                    width,
+        // 不加引导图标：两行本就以 `loop` / `goal` 开头，再占 2 列会把最窄侧栏的正文挤没。
+        let body_w = width.saturating_sub(1);
+        if let Some(state) = loop_state {
+            let (body, style) = match &state.next_label {
+                Some(at) => (
+                    format!("loop {} · 下次 {at}", state.interval),
+                    Style::default().fg(palette.fg),
                 ),
-                Style::default().fg(palette.fg),
-            )));
+                None => (
+                    format!("loop {} · 正在跑", state.interval),
+                    Style::default().fg(palette.accent),
+                ),
+            };
+            lines.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(truncate_to_width(&body, body_w), style),
+            ]));
+        }
+        if let Some(goal) = goal {
+            let style = Style::default().fg(palette.fg);
+            lines.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    truncate_to_width(
+                        &format!("goal {}/{} {}", goal.turns, goal.cap, goal.text),
+                        body_w,
+                    ),
+                    style,
+                ),
+            ]));
         }
     }
 
@@ -742,6 +868,13 @@ fn draw_loop_goal_section(
 }
 
 // ---- 浮层（补全 / 模态选择器）—— 都是 `Clear` 后盖上去，**不参与布局高度** ----
+
+/// 浮层边框：与主题同一语言的 `accent` 边框（`Clear` 后在主界面上盖的那块不再是默认灰框）。
+fn overlay_block(title: String, palette: Palette) -> Block<'static> {
+    Block::bordered()
+        .border_style(Style::default().fg(palette.accent))
+        .title(title)
+}
 
 /// 补全浮层：贴 Chat 区底部、盖在对话内容上；只画 `visible` 条（保证 `selected` 一定可见）。
 fn draw_completion(frame: &mut Frame, chat: Rect, state: &CompletionState, palette: Palette) {
@@ -777,7 +910,7 @@ fn draw_completion(frame: &mut Frame, chat: Rect, state: &CompletionState, palet
         })
         .collect();
     frame.render_widget(
-        Paragraph::new(Text::from(lines)).block(Block::bordered().title(" Commands ")),
+        Paragraph::new(Text::from(lines)).block(overlay_block(" Commands ".to_string(), palette)),
         rect,
     );
 }
@@ -918,7 +1051,7 @@ fn prompt_select(
         }
     }
 
-    let block = Block::bordered().title(title);
+    let block = overlay_block(title, palette);
     let inner = block.inner(rect);
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
 
@@ -957,7 +1090,7 @@ fn prompt_text(
         Block::default().style(Style::default().bg(palette.bg)),
         rect,
     );
-    let block = Block::bordered().title(title);
+    let block = overlay_block(title, palette);
     let inner = block.inner(rect);
     frame.render_widget(Paragraph::new(input.text.clone()).block(block), rect);
 
@@ -1814,7 +1947,7 @@ fn wrap_input(text: &str, cursor: usize, width: usize) -> (Vec<String>, usize, u
 mod tests {
     use super::*;
     use crate::theme::ThemeKind;
-    use crate::view::{CodingView, GoalView};
+    use crate::view::{CodingView, GoalView, TodoLine};
     use ratatui::Terminal;
     use ratatui::backend::Backend;
     use ratatui::backend::TestBackend;
@@ -4615,8 +4748,8 @@ mod tests {
         let mut app = app_with_intro(CodingView::for_test());
         app.sync_scroll_state(80, 24, Instant::now());
         let (lines, _) = window_lines(&app, 0, 10);
-        // 4 行 logo（右侧挂 3 行信息）+ 1 空行 + 1 提示行。
-        assert_eq!(lines.len(), 6, "引言的固定行数：{lines:?}");
+        // 4 行 logo、5 行信息取大 ⇒ 5 行正文 + 1 空行 + 1 提示行。
+        assert_eq!(lines.len(), 7, "引言的固定行数：{lines:?}");
         let text =
             |i: usize| -> String { lines[i].spans.iter().map(|s| s.content.as_ref()).collect() };
         assert!(text(0).contains("YuShan"), "首行带品牌：{}", text(0));
@@ -4682,7 +4815,19 @@ mod tests {
         let p = ThemeKind::default().palette();
         let narrow = intro_lines(&app, INTRO_MIN_COLS - 1, p);
         let wide = intro_lines(&app, 80, p);
-        assert!(narrow.len() < wide.len(), "窄屏行数更少（没有 logo）");
+        // 窄屏没有 logo ⇒ 行数更少（5 信息 + 空行 + 提示 = 7）；宽屏 = max(4 行 logo, 5 信息) + 空 + 提示 = 7。
+        assert!(
+            narrow.len() <= wide.len(),
+            "窄屏不得比宽屏更长（没有 logo）：{} vs {}",
+            narrow.len(),
+            wide.len()
+        );
+        assert!(
+            !narrow
+                .iter()
+                .any(|l| l.spans.iter().any(|s| s.content.contains("  /\\"))),
+            "窄屏不得出现 logo 山形：{narrow:?}"
+        );
         for lines in [&narrow, &wide] {
             let joined: String = lines
                 .iter()
@@ -5628,6 +5773,113 @@ mod tests {
         );
     }
 
+    /// 进行中的 todo 行整行铺底色块（`muted` 作底、`accent` 作字），且**不用** `REVERSED`。
+    #[test]
+    fn sidebar_active_todo_paints_full_width_block() {
+        const W: u16 = 30;
+        const H: u16 = 20;
+        let palette = ThemeKind::default().palette();
+        let panel = crate::view::PanelView {
+            todos: vec![crate::view::TodoLine {
+                text: "改浮层".to_string(),
+                mark: crate::view::RowMark::Active,
+            }],
+            todos_hidden: 0,
+            running: Vec::new(),
+            running_hidden: 0,
+        };
+        let buf = sidebar_buffer(W, H, Rect::new(0, 0, W, H), &sidebar_view(panel), palette);
+        let rows = buffer_rows(&buf);
+        let y = rows
+            .iter()
+            .position(|r| r.contains('▶'))
+            .expect("进行中 todo 行");
+        let upper = sidebar_rows(Rect::new(0, 0, W, H))[0];
+        let inner = Block::bordered().title(" Todo ").inner(upper);
+        // 整行（内区全宽）都是 `muted` 底（宽字符尾随格不承载样式，跳过）。
+        for x in inner.x..inner.x + inner.width {
+            if display_width(buf[(x - 1, y as u16)].symbol()) > 1 {
+                continue;
+            }
+            assert_eq!(
+                buf[(x, y as u16)].bg,
+                palette.muted,
+                "内区第 {x} 列未铺满底色块（行 {y}）"
+            );
+        }
+        // 字形取 `accent`，且全屏无 `REVERSED`（全局不变量）。
+        let glyph_x = (inner.x..inner.x + inner.width)
+            .find(|x| buf[(*x, y as u16)].symbol() == "▶")
+            .expect("▶ 必须在内区");
+        assert_eq!(buf[(glyph_x, y as u16)].fg, palette.accent);
+        assert!(
+            !buf.content()
+                .iter()
+                .any(|c| c.modifier.contains(Modifier::REVERSED)),
+            "不得用 REVERSED（无选区时全屏不得反显）"
+        );
+    }
+
+    /// 模态 / 补全浮层的边框取 `accent`（与主题同一语言，而非终端默认灰）。
+    #[test]
+    fn modal_and_completion_borders_use_accent() {
+        let palette = ThemeKind::default().palette();
+        let options = vec!["a".to_string(), "b".to_string()];
+        let filtered = vec![0usize, 1];
+        let query = crate::input::InputBuffer::new();
+        let buf = {
+            let backend = TestBackend::new(60, 20);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| prompt_select(f, "Select", &options, &filtered, 0, &query, 8, palette))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let rows = buffer_rows(&buf);
+        let y = rows
+            .iter()
+            .position(|r| r.contains("Select"))
+            .expect("标题行");
+        // 浮层是**居中**的 ⇒ 边框列得从屏上找（x=0 在框外）。
+        let bx = (0..60u16)
+            .find(|x| buf[(*x, y as u16)].symbol() == "┌")
+            .expect("模态左上角");
+        assert_eq!(
+            buf[(bx, y as u16)].style().fg,
+            Some(palette.accent),
+            "模态边框取 accent"
+        );
+    }
+
+    /// 引言带 agent 与 theme 两行（与 model / cwd 一样属启动时的可发现信息）。
+    #[test]
+    fn intro_shows_agent_and_theme() {
+        let app = app_with_intro(CodingView {
+            agent: crate::view::AgentView {
+                current: Some("reviewer".into()),
+                agents: Vec::new(),
+            },
+            theme: crate::theme::ThemeKind::Nord,
+            ..CodingView::for_test()
+        });
+        let p = ThemeKind::default().palette();
+        let joined: String = intro_lines(&app, 80, p)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("agent: reviewer"),
+            "引言带当前角色：{joined}"
+        );
+        assert!(joined.contains("theme:"), "引言带当前主题：{joined}");
+    }
+
     /// 测试辅助：造一个满是 todo 的 `PanelView`（短文本，只占 1 行）。
     fn panel_full_of_todos(n: usize) -> PanelView {
         crate::view::PanelView {
@@ -5844,6 +6096,190 @@ mod tests {
         assert!(
             line.contains(" …"),
             "handle 吃满预算、label 一列都没分到：{line:?}"
+        );
+    }
+
+    /// 测试辅助：三个 todo（1 完成 / 1 进行中 / 1 未开始）+ 1 在跑子任务 + loop/goal 都齐的侧栏。
+    fn panel_sample() -> PanelView {
+        PanelView {
+            todos: vec![
+                TodoLine {
+                    text: "读现状".into(),
+                    mark: RowMark::Done,
+                },
+                TodoLine {
+                    text: "改侧栏标题".into(),
+                    mark: RowMark::Active,
+                },
+                TodoLine {
+                    text: "补断言".into(),
+                    mark: RowMark::Plain,
+                },
+            ],
+            todos_hidden: 0,
+            running: vec![crate::view::RunningLine {
+                handle: "sa1.1".into(),
+                label: "查日志".into(),
+            }],
+            running_hidden: 0,
+        }
+    }
+
+    /// 侧栏标题右侧注记按**内区宽**降级：宽 ⇒ 进度条 + 计数；中 ⇒ 只计数；最窄 ⇒ 光秃 `1/3`。
+    #[test]
+    fn sidebar_title_note_degrades_with_width() {
+        let palette = ThemeKind::default().palette();
+        let view = sidebar_view(panel_sample());
+        let texts = |w: u16| -> Vec<String> {
+            let buf = sidebar_buffer(w, 24, Rect::new(0, 0, w, 24), &view, palette);
+            buffer_rows(&buf)
+        };
+        // 宽（内区 28）：进度条与计数都在，且都在标题行上。
+        let wide = texts(30).join("\n");
+        assert!(wide.contains("▰"), "宽屏该画进度条：\n{wide}");
+        assert!(wide.contains("▱"), "进度条未填格也应在：\n{wide}");
+        assert!(wide.contains("✓ 1/3"), "计数与标题同行：\n{wide}");
+        // 中（内区 18）：进度条放不下 ⇒ 只剩计数，仍不叠到标题上。
+        let mid = texts(20).join("\n");
+        assert!(!mid.contains("▰"), "中宽不该还挤进度条：\n{mid}");
+        assert!(mid.contains("✓ 1/3"), "中宽仍要有计数：\n{mid}");
+        // 最窄（内区 10）：连 `✓ ` 都放不下 ⇒ 退到 `1/3`。
+        let narrow = texts(12).join("\n");
+        assert!(narrow.contains("1/3"), "最窄也要留计数：\n{narrow}");
+        assert!(
+            !narrow.contains("✓ 1/3"),
+            "最窄不该画带前缀的计数（放不下就叠了）：\n{narrow}"
+        );
+        // 任一宽度下：标题与注记**不得叠字** —— 标题行上 `Todo` 之后要么是 `─` 要么是注记，不会出现 `Todo✓`。
+        for w in [12u16, 20, 30] {
+            let rows = texts(w);
+            let title = rows
+                .iter()
+                .find(|r| r.contains(" Todo "))
+                .unwrap_or_else(|| panic!("w={w} 标题行缺失"));
+            assert!(
+                !title.contains("Todo✓") && !title.contains("Todo▰"),
+                "w={w}：注记叠在标题上了：{title:?}"
+            );
+        }
+    }
+
+    /// 空 todo 栏不画进度/计数（没有东西可数）；running 空则不画「0 在跑」。
+    #[test]
+    fn sidebar_title_note_absent_when_empty() {
+        let palette = ThemeKind::default().palette();
+        let view = sidebar_view(PanelView::default());
+        let rows = buffer_rows(&sidebar_buffer(
+            30,
+            24,
+            Rect::new(0, 0, 30, 24),
+            &view,
+            palette,
+        ));
+        let text = rows.join("\n");
+        for bad in ["0/0", "✓ 0", "▰", "0 在跑", "●0", "0 项生效"] {
+            assert!(!text.contains(bad), "空态不该出现 {bad:?}：\n{text}");
+        }
+    }
+
+    /// 行内分层：todo 每行 = 1 列缩进 + 字形 + 空格 + 正文；running 行的 handle 取 `code` 色、label 取 `fg`。
+    #[test]
+    fn sidebar_rows_are_indented_and_role_colored() {
+        let palette = ThemeKind::default().palette();
+        let view = sidebar_view(panel_sample());
+        const W: u16 = 30;
+        let buf = sidebar_buffer(W, 24, Rect::new(0, 0, W, 24), &view, palette);
+        let rows = buffer_rows(&buf);
+
+        // ① 缩进：正文列（内区 x=1）是 1 列空格，字形在第 2 列。
+        let y = rows
+            .iter()
+            .position(|r| r.contains("☐ 补断言"))
+            .unwrap_or_else(|| panic!("todo 行缺失：\n{}", rows.join("\n")));
+        assert_eq!(buf[(1, y as u16)].symbol(), " ", "todo 行首列应缩进");
+        assert_eq!(buf[(2, y as u16)].symbol(), "☐", "字形在第 2 列");
+        assert_eq!(buf[(4, y as u16)].symbol(), "补", "正文从第 4 列起");
+
+        // ② Done 行带 DIM、取 ok；Plain 行取 fg 且不带 DIM。
+        let done_y = y - 2;
+        assert!(
+            buf[(2, done_y as u16)].modifier.contains(Modifier::DIM),
+            "已完成行应带 DIM"
+        );
+        assert_eq!(buf[(2, done_y as u16)].style().fg, Some(palette.ok));
+        assert!(!buf[(2, y as u16)].modifier.contains(Modifier::DIM));
+        assert_eq!(buf[(2, y as u16)].style().fg, Some(palette.fg));
+
+        // ③ running 行：handle 取 `code`、label 取 `fg`，中间 1 列空格，行首同样缩进。
+        let ry = rows
+            .iter()
+            .position(|r| r.contains("sa1.1"))
+            .expect("running 行缺失");
+        let rx = (0..W)
+            .find(|x| buf[(*x, ry as u16)].symbol() == "s")
+            .expect("handle 起点");
+        assert_eq!(buf[(rx - 1, ry as u16)].symbol(), " ", "running 行首列缩进");
+        assert_eq!(buf[(rx, ry as u16)].style().fg, Some(palette.code));
+        let lx = (0..W)
+            .find(|x| buf[(*x, ry as u16)].symbol() == "查")
+            .expect("label 起点");
+        assert_eq!(
+            buf[(lx - 1, ry as u16)].symbol(),
+            " ",
+            "handle 与 label 间 1 列"
+        );
+        assert_eq!(buf[(lx, ry as u16)].style().fg, Some(palette.fg));
+    }
+
+    /// 三格同一套标题注记：Running 有在跑 ⇒ `N 在跑`；Loop/Goal 有条目 ⇒ `N 项生效`；loop 正在跑时文案取 accent。
+    #[test]
+    fn sidebar_notes_for_running_and_loop_goal() {
+        let palette = ThemeKind::default().palette();
+        let mut view = sidebar_view(panel_sample());
+        view.loop_state = Some(LoopView {
+            interval: "5m".into(),
+            next_label: None,
+        });
+        let buf = sidebar_buffer(30, 24, Rect::new(0, 0, 30, 24), &view, palette);
+        let rows = buffer_rows(&buf);
+        let text = rows.join("\n");
+        assert!(text.contains("1 在跑"), "running 标题带在跑数：\n{text}");
+        assert!(
+            text.contains("1 项生效"),
+            "loop/goal 标题带生效数：\n{text}"
+        );
+
+        // loop 正在跑（`next_label == None`）⇒ 文案取 accent；空闲回 fg。
+        let ly = rows
+            .iter()
+            .position(|r| r.contains("loop 5m"))
+            .expect("loop 行");
+        let (x, _) = (0..30u16)
+            .map(|x| (x, buf[(x, ly as u16)].symbol().to_string()))
+            .find(|(_, s)| s == "l")
+            .expect("loop 文案起点");
+        assert_eq!(
+            buf[(x, ly as u16)].style().fg,
+            Some(palette.accent),
+            "loop 正在跑时文案取 accent"
+        );
+        view.loop_state = Some(LoopView {
+            interval: "5m".into(),
+            next_label: Some("14 分后".into()),
+        });
+        let buf = sidebar_buffer(30, 24, Rect::new(0, 0, 30, 24), &view, palette);
+        let rows = buffer_rows(&buf);
+        let ly = rows
+            .iter()
+            .position(|r| r.contains("loop 5m"))
+            .expect("loop 行");
+        let x = (0..30u16)
+            .find(|x| buf[(*x, ly as u16)].symbol() == "l")
+            .expect("loop 文案起点");
+        assert_eq!(
+            buf[(x, ly as u16)].style().fg,
+            Some(palette.fg),
+            "有下次时刻（空闲）时文案回 fg"
         );
     }
 }

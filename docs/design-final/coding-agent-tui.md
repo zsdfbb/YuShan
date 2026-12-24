@@ -2199,6 +2199,11 @@ else { let shown = budget.saturating_sub(1); (shown, total - shown + hidden_data
 框**常驻**（G6）—— 空态跳过 `render_widget(block)` 会让侧栏整块消失，
 用户分不清「没有 todo」和「侧栏坏了」。
 
+**进行中那行铺底色块**：`RowMark::Active` 的 todo 行整行铺 `muted` 底 + `accent` 字，
+并**撑到内区右缘**（只盖到文字末尾会像个逐字高亮）。**不用 `REVERSED`** ——
+全局不变量：无选区时全屏不得有反显格（见 `input_without_selection_has_no_highlight`）。
+断言：`sidebar_active_todo_paints_full_width_block`。
+
 **运行态边框**：三格全 `muted` 时看不出哪一格在动 ⇒ `draw_running_section` 的边框在
 `panel.running` 非空时取 `accent`、空时仍 `muted`（Todo / Loop·Goal 两格不变）。
 断言：`test_running_section_border_accent_when_active`。
@@ -2215,8 +2220,9 @@ else { let shown = budget.saturating_sub(1); (shown, total - shown + hidden_data
 **绝不** `&s[..n]` / `split_at`：落在多字节字符内部会 panic，而 TUI 的 `install_panic_hook`
 有意不 `catch_unwind` ⇒ 丢全部会话现场。
 
-todo 行的截断预算是 `width.saturating_sub(2)` —— 字形占 1 列 + 1 列空格要扣掉；
-少扣会让最末一字挤出内区、把 `…` 或右边框盖掉。
+todo 行的截断预算是 `width.saturating_sub(3)`（缩进 1 + 字形 1 + 空格 1）—— 三个都要扣；
+少扣会让最末一字挤出内区、把 `…` 或右边框盖掉。调用点统一走
+`sidebar_lead_budget` / `sidebar_body_budget`，不允许自己再减。
 
 ### 21.7 投影：`panel_view(todo, subagent)` → `PanelView`
 
@@ -2235,6 +2241,10 @@ todo 行的截断预算是 `width.saturating_sub(2)` —— 字形占 1 列 + 1 
 | 其它（`#[non_exhaustive]`） | `Plain` | 新增状态静默显示为 `Plain`，不阻断编译 |
 
 **todo 保持 store 原顺序**（不排序）：清单顺序是模型表达的计划次序，排序会篡改语义。
+
+**标题计数不在投影里**：`PanelView` 不加「完成数 / 总数」字段 —— UI 从 `todos` 本地数
+（`mark == Done` 即完成）。多一个字段会要求 app 侧同步多算一份，还会冲击 13 处构造点；
+计数、进度条、`N 在跑` / `N 项生效` 全是**渲染时**从已有 `Vec` 算出来的。
 
 ### 21.8 回合中推送（§5 的唯一出站例外）
 
@@ -2363,6 +2373,35 @@ send(out_tx, Outbound::View(base.clone())).await
 `push_view_fills_goal_from_state`；既有 5 条（`sidebar_halves_share_height_exactly` /
 `sidebar_renders_empty_state_boxes` / 三条 `sidebar_*_visible_height`）改为三格断言；
 6 条几何护栏未改即绿。
+
+### 21.13 侧栏视觉层次：标题注记 + 行内缩进（as-built）
+
+三段共用一个构造器 `sidebar_block(title, notes, border, area_width)`：
+左标题 `" {title} "`、右注记 `Line::right_aligned()`。**ratatui 的左右标题互不避让**
+（各画各的，重叠就叠字），所以宽度必须自己算：`display_width(left) + note.width() < 内区宽`。
+注记按**从宽到窄**排候选，取第一个放得下的；都放不下就整段不画。
+
+| 段 | 注记候选（宽 → 窄） | 空态（无注记） |
+|---|---|---|
+| Todo | `▰▰▰▱▱▱▱▱ ✓ 1/3` （8 格条 + 计数）→ `✓ 1/3` → `1/3` | 无（无条目可数） |
+| Running | `N 在跑` → `●N` → `N` | 无（不画 `0 在跑`） |
+| Loop / Goal | `N 项生效` → `●N` | 无 |
+
+实测降级（W = 侧栏宽）：W=30 ⇒ 条+计数；W=20 ⇒ 只剩 `✓ 1/3`；W=12 ⇒ 只 `1/3`。
+计数从 `PanelView.todos` 本地数（`mark == Done`）—— **不改 `PanelView` 结构**，
+因此也不动 `apps/ys-agent/src/view.rs` 的投影。
+断言：`sidebar_title_note_degrades_with_width` / `sidebar_title_note_absent_when_empty`。
+
+**行内缩进与角色色**：每行首列 1 列缩进（与标题对齐的层次），正文预算走
+`sidebar_lead_budget` / `sidebar_body_budget` 两个辅助函数（唯一处，调用方不再自己减）。
+
+- todo 行：` ☐ 正文` / ` ▶ 正文`（整行 `muted` 底 + `accent` 字）/ ` ☑ 正文`（`ok` + `DIM`）
+- running 行：` handle label` —— handle 取 `code`（机器标识）、label 取 `fg`（人读主题）
+- 第三格不加引导图标：两行本就以 `loop` / `goal` 开头，再占 2 列会把最窄侧栏
+  （内区 10）的正文挤没（`sidebar_loop_goal_section_truncates_cjk` 直接拦住）。
+
+**loop 正在跑（`next_label == None`）的文案取 `accent`**，有下次时刻时回 `fg`。
+断言：`sidebar_rows_are_indented_and_role_colored` / `sidebar_notes_for_running_and_loop_goal`。
 
 ## 22. `/status` 的 websearch 月度用量行 — as-built（ADR-0086）
 

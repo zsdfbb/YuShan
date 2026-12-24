@@ -186,7 +186,7 @@ async fn run_compaction(
     let window = ctx.limits.context_window;
     let fixed = ctx.limits.fixed_prompt_tokens;
     let messages = ctx.session.messages();
-    let Some(plan) = compact::plan(messages, policy, window) else {
+    let Some(plan) = compact::plan(messages, policy, window, fixed) else {
         return Ok(false);
     };
     match compact::execute(

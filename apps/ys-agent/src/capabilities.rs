@@ -389,13 +389,14 @@ fn compact_blockers(
     messages: &[Message],
     policy: &ys_component::CompactPolicy,
     window: usize,
+    fixed_prompt_tokens: usize,
 ) -> Option<Vec<String>> {
     // 无 model ⇒ 明确提示并收手。**绝不**退回 `clear_session`：那会把「压不了」变成「历史没了」。
     if !configured {
         return Some(no_model_lines());
     }
     // `plan()` 是纯同步函数、**不碰 model**；返回 `None` 表示消息太少或结构上无法同时保证摘要段与保留段非空。
-    if ys_loop::plan(messages, policy, window).is_none() {
+    if ys_loop::plan(messages, policy, window, fixed_prompt_tokens).is_none() {
         return Some(vec!["Nothing to compact.".to_string()]);
     }
     None
@@ -423,7 +424,13 @@ pub fn compact_opening(
     fixed_prompt_tokens: usize,
 ) -> CompactOpening {
     let messages = wiring.session_messages();
-    if let Some(lines) = compact_blockers(wiring.is_configured(), messages, policy, window) {
+    if let Some(lines) = compact_blockers(
+        wiring.is_configured(),
+        messages,
+        policy,
+        window,
+        fixed_prompt_tokens,
+    ) {
         return CompactOpening::Blocked(lines);
     }
     CompactOpening::Start(format!(
@@ -448,10 +455,10 @@ pub async fn compact(
 
     // 早退判定与 [`compact_opening`] **同一份实现**：开始行说「会压」，这里必须同结论。
     let messages = ports.session.messages();
-    if let Some(lines) = compact_blockers(true, messages, policy, window) {
+    if let Some(lines) = compact_blockers(true, messages, policy, window, fixed_prompt_tokens) {
         return lines;
     }
-    let Some(plan) = ys_loop::plan(messages, policy, window) else {
+    let Some(plan) = ys_loop::plan(messages, policy, window, fixed_prompt_tokens) else {
         // 不可达：`compact_blockers` 已用同一个 `plan()` 判过；保留一行而不是 `unwrap`（会话可能被换掉）。
         return vec!["Nothing to compact.".to_string()];
     };
@@ -1653,6 +1660,31 @@ mod tests {
             }
             other => panic!("无事可压时必须拦下：{other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B2：固定开销吃光保留预算时，`/compact` 与开场判定同口径地退化为保留末条。
+    #[tokio::test]
+    async fn test_compact_deducts_fixed_prompt_tokens_from_keep_budget() {
+        let dir = temp_dir("compact_fixed_budget");
+        let model = MockModel::new("mock");
+        model.push_text("HANDOFF SUMMARY");
+        let mut wiring = Wiring::persistent_new(
+            Some(Box::new(model)),
+            Box::new(CollectingSink::new()),
+            dir.clone(),
+        )
+        .await
+        .unwrap();
+        seed(&mut wiring, 6, 100).await;
+        let policy = ys_component::CompactPolicy::default();
+        match compact_opening(&wiring, &policy, 3000, 500) {
+            CompactOpening::Start(_) => {}
+            other => panic!("应判定为会压：{other:?}"),
+        }
+        let out = compact(&mut wiring, &policy, 3000, 500, None).await;
+        assert!(out[0].starts_with("Compacted:"), "{out:?}");
+        assert_eq!(wiring.session_messages().len(), 2, "摘要 + 末条");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

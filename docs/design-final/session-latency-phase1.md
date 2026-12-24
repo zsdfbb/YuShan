@@ -183,7 +183,7 @@ crates/ys-runtime/src/agent.rs        Agent::fixed_prompt_tokens() getter（ADR-
 
 ## 已知的下一步（按实测后的优先级）
 
-1. **B2 的算法口径决策**（`keep_budget` 是否含固定开销）—— 第二期开跑前必须定。
+1. **B2 的算法口径决策**（`keep_budget` 是否含固定开销）—— **已定案并落地**：方案 ii（含），见 ADR-0093。
 2. **C1/C2/C3**（`grep` 多目标 / `read` 目录 / `cd` 剥离）—— 第三期-A。
 3. **C6/C7**（工具结果体积预算 / `read` 默认收窄）—— **收益待实跑 A/B 验证**，
    离线重放模型不可信（见 design.md §1.1 结论 4）。

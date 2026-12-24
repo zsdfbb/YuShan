@@ -22,14 +22,25 @@ pub struct CompactPlan {
     pub len: usize,
 }
 
-/// 规划切分点（纯函数、同步、无 IO）：B-1 两段必须都非空；P1-2 保留段首条不得含 `ToolResult`（其 `ToolUse` 已进摘要段 ⇒ 孤立 `role:"tool"` ⇒ 400）。
-pub fn plan(messages: &[Message], policy: &CompactPolicy, window: usize) -> Option<CompactPlan> {
+/// 规划切分点（纯函数、同步、无 IO）：`fixed_prompt_tokens` 从保留预算中扣除以与真实占用同口径；B-1 两段必须都非空；P1-2 保留段首条不得含 `ToolResult`（其 `ToolUse` 已进摘要段 ⇒ 孤立 `role:"tool"` ⇒ 400）。
+pub fn plan(
+    messages: &[Message],
+    policy: &CompactPolicy,
+    window: usize,
+    fixed_prompt_tokens: usize,
+) -> Option<CompactPlan> {
     let len = messages.len();
     if len < 2 {
         return None;
     }
 
-    let keep_budget = policy.keep_budget(window);
+    let base_budget = policy.keep_budget(window);
+    // 固定开销吃光预算时退化为保留末条（末条含 ToolResult 时一并保留其配对 ToolUse）。
+    let keep_budget = if fixed_prompt_tokens >= base_budget {
+        tail_pair_tokens(messages)
+    } else {
+        base_budget - fixed_prompt_tokens
+    };
     let mut keep_from = len;
     let mut kept_tokens = 0usize;
     for msg in messages.iter().rev() {
@@ -59,6 +70,16 @@ pub fn plan(messages: &[Message], policy: &CompactPolicy, window: usize) -> Opti
         keep: keep_from..len,
         len,
     })
+}
+
+/// 末条及其配对 `ToolUse` 消息的估算 token 数（预算耗尽时的最小保留量）。
+fn tail_pair_tokens(messages: &[Message]) -> usize {
+    let last = messages.len() - 1;
+    let mut tokens = crate::token::estimate_tokens(&messages[last]);
+    if last > 0 && contains_tool_result(&messages[last]) {
+        tokens += crate::token::estimate_tokens(&messages[last - 1]);
+    }
+    tokens
 }
 
 /// 消息里是否含 `ToolResult` 块（P1-2 判定：保留段首条若含它，其 `ToolUse` 必在摘要段）。
@@ -391,13 +412,13 @@ mod tests {
         let policy = CompactPolicy::default();
         let messages = vec![text_msg(Role::User, 1)];
         assert!(
-            plan(&messages, &policy, 128_000).is_none(),
+            plan(&messages, &policy, 128_000, 0).is_none(),
             "单条消息无从切分，必须返回 None"
         );
 
         // 照抄 Step 4b 的调用形状：只有 plan 给出计划才轮到 model（否则 panic 打红）。
         let model = NeverCalledModel;
-        if let Some(p) = plan(&messages, &policy, 128_000) {
+        if let Some(p) = plan(&messages, &policy, 128_000, 0) {
             let _ = execute(&messages, &p, &model, &policy, 0, None).await;
         }
     }
@@ -412,7 +433,7 @@ mod tests {
             text_msg(Role::User, 100_000), // 单条就远超 keep_budget(128_000) = 12_800
         ];
 
-        let p = plan(&messages, &policy, 128_000).expect("应产出计划（两段都非空）");
+        let p = plan(&messages, &policy, 128_000, 0).expect("应产出计划（两段都非空）");
 
         assert_eq!(p.keep.start, messages.len() - 1, "上钳到 len − 1");
         assert_eq!(p.keep.end, messages.len());
@@ -434,7 +455,7 @@ mod tests {
             text_msg(Role::User, 10),
         ];
 
-        let p = plan(&messages, &policy, 128_000).expect("应产出计划");
+        let p = plan(&messages, &policy, 128_000, 0).expect("应产出计划");
 
         assert_eq!(p.keep.start, 1, "下钳到 1 ⇒ 首条（巨大者）进摘要段");
         assert_eq!(p.summarize, 0..1);
@@ -448,7 +469,7 @@ mod tests {
         let policy = CompactPolicy::default();
         let messages = conversation(3, 100);
 
-        let p = plan(&messages, &policy, 2000).expect("应产出计划");
+        let p = plan(&messages, &policy, 2000, 0).expect("应产出计划");
 
         assert_eq!(p.keep, 1..3, "恰好用满预算的两条都要留下");
         assert_eq!(p.summarize, 0..1);
@@ -458,8 +479,55 @@ mod tests {
     #[test]
     fn plan_returns_none_below_two_messages() {
         let policy = CompactPolicy::default();
-        assert!(plan(&[], &policy, 128_000).is_none());
-        assert!(plan(&[text_msg(Role::User, 1)], &policy, 128_000).is_none());
+        assert!(plan(&[], &policy, 128_000, 0).is_none());
+        assert!(plan(&[text_msg(Role::User, 1)], &policy, 128_000, 0).is_none());
+    }
+
+    /// B2：固定开销从保留预算中扣除，使切分与真实占用同口径（扣掉 100 后只留末条）。
+    #[test]
+    fn b2_keep_budget_deducts_fixed_prompt_tokens() {
+        let policy = CompactPolicy::default();
+        let messages = conversation(3, 100); // keep_budget(2000) = 200
+        assert_eq!(plan(&messages, &policy, 2000, 0).unwrap().keep, 1..3);
+        let p = plan(&messages, &policy, 2000, 100).expect("应产出计划");
+        assert_eq!(p.keep, 2..3, "扣掉固定开销 100 后预算只剩 100 ⇒ 仅留末条");
+        assert_eq!(p.summarize, 0..2);
+    }
+
+    /// B2 边界：固定开销吃光预算时退化为「保留末条（及配对 ToolUse）」，B-1 两段非空仍成立。
+    #[test]
+    fn b2_exhausted_budget_degrades_to_one_kept_message() {
+        let policy = CompactPolicy::default();
+        let messages = conversation(4, 10);
+        for fixed in [200, 500, usize::MAX] {
+            let p = plan(&messages, &policy, 2000, fixed).expect("应退化为保留末条");
+            assert_eq!(p.keep, 3..4, "fixed={fixed}");
+            assert_eq!(p.summarize, 0..3);
+        }
+        // 末条含 ToolResult ⇒ 预算耗尽时须一并保留其配对 ToolUse，否则 P1-2 拒掉压缩。
+        let tool_tail = vec![
+            text_msg(Role::User, 10),
+            tool_use_msg(10),
+            tool_result_msg(10),
+        ];
+        let p = plan(&tool_tail, &policy, 2000, usize::MAX).expect("应保留配对");
+        assert_eq!(p.keep, 1..3);
+        assert_eq!(p.summarize, 0..1);
+    }
+
+    /// B2 与 P1-2 叠加：扣减后的切点仍须前推跳过 `ToolResult`，且不破坏 B-1。
+    #[test]
+    fn b2_fixed_deduction_keeps_p1_2_invariant() {
+        let policy = CompactPolicy::default();
+        let messages = vec![
+            text_msg(Role::User, 10),
+            text_msg(Role::Assistant, 50),
+            tool_result_msg(50),
+            text_msg(Role::User, 50),
+        ];
+        let p = plan(&messages, &policy, 2000, 100).expect("前推后仍有合法切点");
+        assert_eq!(p.keep, 3..4);
+        assert!(!contains_tool_result(&messages[p.keep.start]));
     }
 
     // ==================== P1-2：保留段首条不得含 ToolResult ====================
@@ -476,7 +544,7 @@ mod tests {
             text_msg(Role::User, 50),
         ];
 
-        let p = plan(&messages, &policy, 2000).expect("跳过之后有合法切点");
+        let p = plan(&messages, &policy, 2000, 0).expect("跳过之后有合法切点");
 
         assert_eq!(p.keep, 3..5, "切点必须推过 tool_result 消息");
         assert_eq!(p.summarize, 0..3);
@@ -500,7 +568,7 @@ mod tests {
         ];
 
         assert!(
-            plan(&messages, &policy, 2000).is_none(),
+            plan(&messages, &policy, 2000, 0).is_none(),
             "唯一的保留段候选以 ToolResult 开头 ⇒ 必须返回 None（不压缩）"
         );
     }
@@ -510,7 +578,7 @@ mod tests {
     fn p1_2_does_not_move_boundary_without_tool_results() {
         let policy = CompactPolicy::default();
         let messages = conversation(5, 100);
-        let p = plan(&messages, &policy, 2000).expect("应产出计划");
+        let p = plan(&messages, &policy, 2000, 0).expect("应产出计划");
         assert_eq!(p.keep, 3..5, "无 ToolResult 时切点与尾扫一致");
     }
 
@@ -640,7 +708,7 @@ mod tests {
     async fn reasoning_only_response_falls_back_to_thinking() {
         let policy = CompactPolicy::default();
         let messages = conversation(4, 100);
-        let p = plan(&messages, &policy, 3000).expect("应产出计划");
+        let p = plan(&messages, &policy, 3000, 0).expect("应产出计划");
 
         let model = MockModel::new("m");
         model.push_thinking_only("思考里其实有摘要内容");
@@ -663,7 +731,7 @@ mod tests {
     async fn empty_response_without_thinking_still_fails() {
         let policy = CompactPolicy::default();
         let messages = conversation(4, 100);
-        let p = plan(&messages, &policy, 3000).expect("应产出计划");
+        let p = plan(&messages, &policy, 3000, 0).expect("应产出计划");
 
         let model = MockModel::new("m");
         // tool call 响应：**无 `Text` 块、也无 thinking** ⇒ 真失败。
@@ -683,7 +751,7 @@ mod tests {
     async fn estimated_tokens_include_fixed_prompt_overhead() {
         let policy = CompactPolicy::default();
         let messages = conversation(4, 100);
-        let p = plan(&messages, &policy, 3000).expect("应产出计划");
+        let p = plan(&messages, &policy, 3000, 0).expect("应产出计划");
 
         let model = MockModel::new("m");
         model.push_text("简短摘要");
@@ -722,7 +790,7 @@ mod tests {
     async fn happy_path_summarizes_head_and_keeps_tail_verbatim() {
         let policy = CompactPolicy::default();
         let messages = conversation(4, 100);
-        let p = plan(&messages, &policy, 3000).expect("应产出计划");
+        let p = plan(&messages, &policy, 3000, 0).expect("应产出计划");
         assert_eq!(p.summarize, 0..1);
         assert_eq!(p.keep, 1..4);
 
@@ -780,7 +848,7 @@ mod tests {
 
         let policy = CompactPolicy::default();
         let messages = conversation(4, 100);
-        let p = plan(&messages, &policy, 3000).unwrap();
+        let p = plan(&messages, &policy, 3000, 0).unwrap();
         let usage = Usage {
             input_tokens: 42,
             output_tokens: 7,
@@ -802,7 +870,7 @@ mod tests {
     async fn b2_tool_call_only_response_is_err() {
         let policy = CompactPolicy::default();
         let messages = conversation(4, 100);
-        let p = plan(&messages, &policy, 3000).unwrap();
+        let p = plan(&messages, &policy, 3000, 0).unwrap();
 
         let model = MockModel::new("m");
         model.push_tool_call("bash", serde_json::json!({"command": "ls"}));
@@ -818,7 +886,7 @@ mod tests {
     async fn b2_whitespace_only_response_is_err() {
         let policy = CompactPolicy::default();
         let messages = conversation(4, 100);
-        let p = plan(&messages, &policy, 3000).unwrap();
+        let p = plan(&messages, &policy, 3000, 0).unwrap();
 
         let model = MockModel::new("m");
         model.push_text("  \n\t  ");
@@ -837,7 +905,7 @@ mod tests {
         let policy = CompactPolicy::default();
         let messages = conversation(4, 100);
         let before = messages.clone();
-        let p = plan(&messages, &policy, 3000).unwrap();
+        let p = plan(&messages, &policy, 3000, 0).unwrap();
 
         let model = MockModel::new("m");
         model.push_error("provider 挂了");
@@ -938,7 +1006,7 @@ mod tests {
     async fn summary_message_keeps_user_role() {
         let policy = CompactPolicy::default();
         let messages = conversation(4, 100);
-        let p = plan(&messages, &policy, 3000).unwrap();
+        let p = plan(&messages, &policy, 3000, 0).unwrap();
         let model = MockModel::new("m");
         model.push_text("摘要");
 
@@ -1007,7 +1075,7 @@ mod tests {
 
         let policy = CompactPolicy::default();
         let messages = conversation(4, 100);
-        let p = plan(&messages, &policy, 3000).unwrap();
+        let p = plan(&messages, &policy, 3000, 0).unwrap();
         let model = RecordingModel {
             last: Mutex::new(None),
         };

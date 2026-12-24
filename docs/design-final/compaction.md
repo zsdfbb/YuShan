@@ -5,6 +5,9 @@
 > 质量分析见 `docs/arch/skills-and-compaction/review.md`。
 > 日期：2026-09-19
 
+> **本期变更（2026-12-24，ADR-0093）**：B2 落地 —— `plan()` 的保留预算扣除每轮固定开销，
+> 压后真实占用与 `keep_budget` 同口径；默认摘要 prompt 增 `## 建议技能` 节与脱敏规则。
+
 > **本期变更（2026-10-29，A5）**：窗口入口改为**有效窗口**
 > `Config::effective_context_window() = min(声明, context_cap_tokens)`，默认 cap **500_000**、
 > `0` = 不封顶（`apps/ys-agent/src/config.rs`）。`trigger_at` / `keep_budget` 的公式与
@@ -70,7 +73,10 @@ trigger_at(w)  = min( floor(w*trigger_ratio), w - effective_reserve ).max(keep +
   不只采样点。`w = 1` 与 P2（触发点 ≤ `w × ratio`）不可同时成立，实现**以 P1 为准**。
 - `keep_budget` 用 `max/min` 而非 `f64::clamp`（后者在配置越界或 NaN 时 panic）。
 
-**切分（`plan()`，纯同步、绝不碰 model）**：从最新一条往回扫，累计到 `keep_budget` 为止。
+**切分（`plan()`，纯同步、绝不碰 model）**：从最新一条往回扫，累计到
+`keep_budget(window) − fixed_prompt_tokens` 为止（B2 / ADR-0093：固定开销压不掉，
+必须从预算里先扣，否则压后真实占用必然超预算）；固定开销吃光预算时退化为「保留末条」
+（末条含 `ToolResult` 时一并保留其配对 `ToolUse`，否则 P1-2 会拒掉压缩）。
 两条硬不变量：
 - **B-1 两段非空**：`keep_from` 同时 `.max(1)`（摘要段 ≥ 首条）与 `.min(len - 1)`（保留段 ≥ 末条）；
   `len < 2` → `None`。旧实现只做尾扫 —— **末条自己超预算时保留段为空，整段会话连本轮用户消息一起被摘要掉**。
@@ -106,10 +112,13 @@ trigger_at(w)  = min( floor(w*trigger_ratio), w - effective_reserve ).max(keep +
 `assert_no_synthetic_assistant`（每条 Assistant 必须在输入里逐字存在）钉死这一点。
 
 **摘要 prompt 的形状**：`CompactPolicy.summary_system_prompt` 是**覆盖口子**，默认值 `DEFAULT_SUMMARY_SYSTEM_PROMPT`
-是**两家之合并** —— **节骨架取 pi**（七节固定 Markdown：`## Goal` / `## Constraints & Preferences` /
-`## Progress` / `## Key Decisions` / `## Files` / `## Next Steps` / `## Critical Context`），
+是**两家之合并 + ADR-0093 的 handoff 借鉴** —— **节骨架取 pi**（八节固定 Markdown：`## Goal` /
+`## Constraints & Preferences` / `## Progress` / `## Key Decisions` / `## Files` / `## Next Steps` /
+`## 建议技能` / `## Critical Context`），
 **内容规则取 Codewhale**（*"exact file paths, commands, and error text"* 逐字引用 +
-*"Summarize the task, not the checkpoint machinery"* 不描述压缩机器）。
+*"Summarize the task, not the checkpoint machinery"* 不描述压缩机器），
+**ADR-0093 增补两条**：逐字引用对敏感信息例外，并要求隐去 API 密钥 / 密码 / 令牌 / 个人信息；
+新增 `## 建议技能` 一节对接项目 skill 目录。
 **最初落地版曾是逐字 Codewhale 的 `COMPACT_PROMPT`**（bullet 式 handoff 指令）——内容要点对，但
 **没有结构**：接手模型拿到的是一坨 bullet，无从预期「哪段在哪」；改成固定节骨架后才有可预期的
 解析结构（详见「偏离」8）。
@@ -176,11 +185,11 @@ Compacted: ~N → ~M tokens (S summarized, K kept).
 8. **摘要 prompt 是 pi 骨架 × Codewhale 规则的合并版** —— ADR-0017 决策 2 与
    `design-compaction.md` §摘要内容策略 要的是 pi 的 Markdown 节骨架；**最初落地版曾是 Codewhale 的
    `COMPACT_PROMPT` 逐字**（一条 bullet 式 handoff 指令，**没有 `##` 节**），后修正为
-   **七节固定骨架**（`## Goal` / `## Constraints & Preferences` / `## Progress` / `## Key Decisions` /
-   `## Files` / `## Next Steps` / `## Critical Context`）**＋ Codewhale 的两条规则**（逐字引用路径/命令/
-   错误文本、「不描述 checkpoint 机制」）。比设计多出 `## Files` 一节 —— 它是**避免「凭印象重读/重写
-   已改文件」的唯一直接入口**，承重，勿在「美化」时合并或删除；`test_summary_prompt_pins_structure_and_rules`
-   钉住七节与两条规则。`summary_system_prompt` 仍是覆盖口子。
+   **八节固定骨架**（`## Goal` / `## Constraints & Preferences` / `## Progress` / `## Key Decisions` /
+   `## Files` / `## Next Steps` / `## 建议技能` / `## Critical Context`）**＋ Codewhale 的两条规则**（逐字引用路径/命令/
+   错误文本、「不描述 checkpoint 机制」）+ ADR-0093 的脱敏规则。比设计多出 `## Files` 一节 —— 它是**避免「凭印象重读/重写
+   已改文件」的唯一直接入口**，承重，勿在「美化」时合并或删除；`## 建议技能` 与脱敏规则同由 ADR-0093 引入。
+   `test_summary_prompt_pins_structure_and_rules` 钉住八节与三条规则。`summary_system_prompt` 仍是覆盖口子。
 9. **`config.rs` / `provider.rs` 的接线已完成，过时标记也已清理干净** ——
    `load_user_config` 在 `main.rs:1614` 有生产调用点；`context_window()` / `compact_policy()`
    在 `main.rs:539-540` 与 `app_loop.rs:433-434` 有生产调用点。
@@ -189,16 +198,9 @@ Compacted: ~N → ~M tokens (S summarized, K kept).
 
 ## 已知遗留 / 后续
 
-1. **[部分已关闭] 估算器不计 system prompt / 工具表** —— **触发判定侧已关闭**：
-   `RunLimits.fixed_prompt_tokens`（由 `apps/ys-agent/src/main.rs` 的 `fixed_prompt_tokens()`
-   按 system prompt + 工具表 spec 算出）**已存在**，且 `crates/ys-loop/src/basic.rs` 的 Step 4b
-   已把它计入判定（`estimated + fixed > trigger`）⇒ **压缩的「该不该触发」不再漏算固定开销**。
-   **但「压完还剩多少」的口径仍漏算**：`crates/ys-loop/src/compact.rs` 的
-   `estimated_tokens_before/after` 只数会话消息 ⇒ `ContextCompacted` 事件的数字
-   **系统性低估固定开销**（实测 8 次压缩一致低估 8,785~11,658 token，均值 ~10,260）。
-   ⇒ 剩余工作是**修正事件口径**，并决策 **`keep_budget` 的切分是否应含固定开销**
-   （当前不含 ⇒ 压完真实占用 = 保留段 + 固定开销，**必然超预算** ⇒ 这是回弹的真实机理）。
-   依据：`docs/arch/session-latency/review.md` §R2。
+1. **[已关闭] 估算器不计 system prompt / 工具表** —— B1（`b5391a0f`）让事件数字计入
+   `RunLimits.fixed_prompt_tokens`；B2（ADR-0093）让 `plan()` 切分同样扣除它，
+   开始行、收场行、事件与真实占用四者同口径。
 2. **`replace_all` 先赋值后 flush**（`self.messages = messages; flush_to_file()`）：落盘失败时内存领先磁盘。
    有 `Err` 上报、可自愈，且与既有 `append` / `clear` **同形**（都是「先改内存后落盘」）。
 3. **`plan()` 只约束保留段自洽**：若会话**首条**就是 `ToolResult`，它不受 P1-2 保护（正常会话不会这样）。

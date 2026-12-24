@@ -2185,6 +2185,7 @@ async fn advance_after_turn(
     head_before: Option<&str>,
     head_after: Option<String>,
     _elapsed: Option<Duration>,
+    parked: bool,
 ) -> crate::turn_advance::Advance {
     crate::turn_advance::advance(
         todo_store,
@@ -2194,6 +2195,7 @@ async fn advance_after_turn(
         head_before,
         head_after,
         None,
+        parked,
     )
 }
 
@@ -2346,6 +2348,7 @@ async fn advance_after_turn_step(
     follow: &FollowUpCtx,
     turn_started: Instant,
     outcome: &Result<RunResult, LoopError>,
+    parked: bool,
 ) -> crate::turn_advance::Advance {
     let head_after = crate::post_turn::git_head(follow.workspace.as_deref());
     advance_after_turn(
@@ -2357,8 +2360,41 @@ async fn advance_after_turn_step(
         follow.head_before.as_deref(),
         head_after,
         Some(turn_started.elapsed()),
+        parked,
     )
     .await
+}
+
+/// 追问推进与等待释放：`false` = 本回合收场，调用方据此退出循环。
+async fn follow_up_step(
+    wiring: &mut Wiring,
+    todo_store: &ys_tools_todo::TodoStore,
+    state: &mut crate::turn_advance::AdvanceState,
+    follow: &FollowUpCtx,
+    turn_started: Instant,
+    outcome: &Result<RunResult, LoopError>,
+    subagent: Option<&subagent::SubagentSetup>,
+) -> bool {
+    let step = advance_after_turn_step(
+        wiring,
+        todo_store,
+        state,
+        follow,
+        turn_started,
+        outcome,
+        subagent.is_some_and(|s| s.is_parked()),
+    )
+    .await;
+    match step {
+        crate::turn_advance::Advance::Push => true,
+        crate::turn_advance::Advance::Stop(_) | crate::turn_advance::Advance::FinalReport => false,
+        crate::turn_advance::Advance::Parked => {
+            if let Some(s) = subagent {
+                s.wait_release().await;
+            }
+            true
+        }
+    }
 }
 
 /// `-p` 模式：`join!` 并发消费事件流（有界信道若无并发消费者即死锁），返回**最后一个**回合的 `RunResult`（退出码要反映最终收场形态）。
@@ -2454,21 +2490,18 @@ async fn run_print_mode(
 
         // 跨回合推进：判据要的是本回合的收场形态，失败也要能判（不可续），故先包成 `Result`。
         let outcome: Result<RunResult, LoopError> = Ok(result);
-        let step = advance_after_turn_step(
+        if !follow_up_step(
             wiring,
             todo_store,
             &mut advance_state,
             &follow,
             turn_started,
             &outcome,
+            subagent,
         )
-        .await;
-        match step {
-            crate::turn_advance::Advance::Push => {}
-            // `-p` 不接收卷回合（与 TUI 有意不等价）：多跑一个回合只拉长墙钟，故 `Stop` 与 `FinalReport` 同处理。
-            crate::turn_advance::Advance::Stop(_) | crate::turn_advance::Advance::FinalReport => {
-                return stop_result(outcome);
-            }
+        .await
+        {
+            return stop_result(outcome);
         }
         // 追问回合之前注入清单（与 TUI 同一判据）：模型必须看得见本回合结束时的清单状态。
         input = next_follow_up_input(
@@ -2566,21 +2599,18 @@ async fn run_json_mode(
 
         // ── 跨回合推进 ──
         let outcome: Result<RunResult, LoopError> = Ok(result);
-        let step = advance_after_turn_step(
+        if !follow_up_step(
             wiring,
             todo_store,
             &mut advance_state,
             &follow,
             turn_started,
             &outcome,
+            subagent,
         )
-        .await;
-        match step {
-            crate::turn_advance::Advance::Push => {}
-            // `--json` 不接收卷回合，理由与 `-p` 同：`Stop` 与 `FinalReport` 同处理。
-            crate::turn_advance::Advance::Stop(_) | crate::turn_advance::Advance::FinalReport => {
-                return stop_result(outcome);
-            }
+        .await
+        {
+            return stop_result(outcome);
         }
         // 诊断计数（不含首个回合），不参与任何闸门（同 `run_print_mode`）。
         input = next_follow_up_input(
@@ -3702,6 +3732,7 @@ fn fold_plugins(
             backgrounds: factory.backgrounds(),
             web: factory.web(),
             todo,
+            subagent_results: &factory.subagent_results(),
             memory: memory.map(|store| (store, factory.session_slot())),
         },
     ))?)
@@ -5364,6 +5395,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .await;
         assert!(
@@ -5383,6 +5415,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .await;
         assert!(

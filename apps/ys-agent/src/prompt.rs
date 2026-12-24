@@ -264,6 +264,10 @@ pub(crate) const SUBAGENT_LIST_DESCRIPTION: &str = "列出仍在运行的子 age
 pub(crate) const SUBAGENT_SEND_DESCRIPTION: &str =
     "给仍在运行的子 agent 发消息；它会在下一个轮次看到";
 
+/// `subagent_await` 的 description —— 声明已无事可做，暂停追问链等后台结果。
+pub(crate) const SUBAGENT_AWAIT_DESCRIPTION: &str =
+    "声明等待仍在运行的子 agent 结果：不阻塞本回合，追问链暂停直到结果全部送达";
+
 /// 工具的一句话描述（从 [`ToolPrompt::snippet`] 取）；第三方工具未声明时回退 `"Custom tool"`，内置工具全部已声明。
 fn tool_snippet(name: &str) -> &str {
     crate::tool_prompts::prompt_for(name)

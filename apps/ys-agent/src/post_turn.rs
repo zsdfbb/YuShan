@@ -265,6 +265,8 @@ mod tests {
                 .env("GIT_AUTHOR_EMAIL", "t@example.com")
                 .env("GIT_COMMITTER_NAME", "t")
                 .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
                 .output()
         };
         // 未装 git ⇒ 本用例无事可验（`None` 已是契约），直接返回。

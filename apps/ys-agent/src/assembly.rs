@@ -216,6 +216,11 @@ impl AgentFactory {
         self.todo.clone()
     }
 
+    /// 子 agent 结果投递表（`subagent_await` 工具与追问判据共享同一份）。
+    pub fn subagent_results(&self) -> Arc<crate::subagent::PendingResults> {
+        self.subagent_results.clone()
+    }
+
     /// 扫描得到的角色定义（`app_loop` 的角色投影与 `/agent` 切换读同一份）。
     pub fn roles(&self) -> Arc<Vec<crate::roles::RoleDef>> {
         self.roles.clone()
@@ -459,7 +464,7 @@ impl AgentFactory {
     ) -> Vec<Box<dyn Tool>> {
         let basic_plugins = match basic_and_appended {
             Some(plugins) => plugins,
-            None => crate::subagent_plugin::subagent_tool_plugins(),
+            None => crate::subagent_plugin::subagent_tool_plugins(self.subagent_results.clone()),
         };
         if let Some(context) = &self.backgrounds {
             // 父表的 `bash` 换成挂后台能力的版本（超时不杀进程组，过继给注册表）：**位置不能动**（仍在原位，否则前缀契约失败）。
@@ -498,6 +503,9 @@ impl AgentFactory {
                         "subagent_send" => {
                             Box::new(crate::subagent::SubagentSendTool::new()) as Box<dyn Tool>
                         }
+                        "subagent_await" => Box::new(crate::subagent::SubagentAwaitTool::new(
+                            self.subagent_results.clone(),
+                        )) as Box<dyn Tool>,
                         other => panic!("追加段声明含未知工具: {other}"),
                     }
                 }));
@@ -639,14 +647,15 @@ mod tests {
                 "subagent_async".to_string(),
                 "subagent_list".to_string(),
                 "subagent_send".to_string(),
+                "subagent_await".to_string(),
                 "todo".to_string(),
             ])
             .collect();
         assert_eq!(
             built_short.agent.tool_names(),
             expected,
-            "父表应为 11 基础 + bash_bg + subagent_async + subagent_list + subagent_send + todo\
-             （后五者追加在末位）"
+            "父表应为 11 基础 + bash_bg + subagent_async + subagent_list + subagent_send + subagent_await + todo\
+             （后六者追加在末位）"
         );
         assert_eq!(
             built_long.agent.tool_names(),
@@ -681,18 +690,18 @@ mod tests {
         let f = factory(&base);
         let built = f.build(&base).unwrap();
 
-        // ① 真实父表 16 元、子表 11 元（子 agent 天然没有后台能力与 todo）。
+        // ① 真实父表 17 元、子表 11 元（子 agent 天然没有后台能力与 todo）。
         let parent_names: Vec<&str> = built
             .parent_specs
             .iter()
             .map(|spec| spec.name.as_str())
             .collect();
-        assert_eq!(parent_names.len(), 16, "真实父表应为 16 元");
+        assert_eq!(parent_names.len(), 17, "真实父表应为 17 元");
         assert_eq!(built.child_specs.len(), 11, "真实子表应为 11 元");
         assert_eq!(
             built.agent.tool_names().len(),
-            16,
-            "注册进 agent 的父表应为 16 元"
+            17,
+            "注册进 agent 的父表应为 17 元"
         );
         assert!(
             !built.child_specs.iter().any(|spec| spec.name == "bash_bg"),
@@ -707,7 +716,7 @@ mod tests {
             "父表 JSON 必须以子表 JSON 去末尾 `]` 开头（前缀不变量）"
         );
 
-        // 追加段必须是 `bash_bg` + `subagent_async` + `subagent_list` + `subagent_send` + `todo`：顺序即契约，新增项只能往后加（否则已缓存的父前缀提前断掉）。
+        // 追加段必须是 `bash_bg` + `subagent_async` + `subagent_list` + `subagent_send` + `subagent_await` + `todo`：顺序即契约，新增项只能往后加（否则已缓存的父前缀提前断掉）。
         let appended = &parent_json[child_json.len() - 1..];
         let tail: Vec<ys_tool::ToolSpec> = built.parent_specs[built.child_specs.len()..].to_vec();
         assert_eq!(
@@ -719,9 +728,10 @@ mod tests {
                 "subagent_async",
                 "subagent_list",
                 "subagent_send",
+                "subagent_await",
                 "todo"
             ],
-            "父表的追加段必须是 bash_bg + subagent_async + subagent_list + subagent_send + todo（顺序即契约）"
+            "父表的追加段必须是 bash_bg + subagent_async + subagent_list + subagent_send + subagent_await + todo（顺序即契约）"
         );
         let tail_json = serde_json::to_string(&tail).unwrap();
         assert_eq!(
@@ -748,9 +758,15 @@ mod tests {
             .collect();
         // **清单工具在末位**：末位一旦换人，已缓存的父前缀就提前断掉。
         assert_eq!(
-            &parent_names[parent_names.len() - 4..],
-            &["subagent_async", "subagent_list", "subagent_send", "todo"],
-            "追加段必须是 subagent_async / subagent_list / subagent_send / todo"
+            &parent_names[parent_names.len() - 5..],
+            &[
+                "subagent_async",
+                "subagent_list",
+                "subagent_send",
+                "subagent_await",
+                "todo"
+            ],
+            "追加段必须是 subagent_async / subagent_list / subagent_send / subagent_await / todo"
         );
         assert_eq!(
             parent_names.last().copied(),
@@ -793,7 +809,7 @@ mod tests {
             .iter()
             .map(|spec| spec.name.as_str())
             .collect();
-        assert_eq!(parent_names.len(), 17, "开关开时父表应为 17 元");
+        assert_eq!(parent_names.len(), 18, "开关开时父表应为 18 元");
         assert_eq!(
             built.child_specs.len(),
             11,
@@ -1085,6 +1101,7 @@ mod tests {
                 backgrounds: None,
                 web: f.web(),
                 todo: &todo,
+                subagent_results: &f.subagent_results(),
                 memory: memory.as_ref().map(|m| (m, f.session_slot())),
             },
         )

@@ -25,6 +25,7 @@ impl AdvanceState {
 }
 
 /// 问一次「还要不要再来一轮」；返回 [`Advance`] 而非裸 `FollowUp`，因为调用方要知道下一轮喂什么输入。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn advance(
     store: &TodoStore,
     state: &mut AdvanceState,
@@ -33,6 +34,7 @@ pub(crate) fn advance(
     head_before: Option<&str>,
     head_after: Option<String>,
     goal: Option<&GoalState>,
+    parked: bool,
 ) -> Advance {
     let last_stop = match outcome {
         Ok(result) => result.stop_reason.clone(),
@@ -44,6 +46,8 @@ pub(crate) fn advance(
         // 预算耗尽判定必须在 `Push` 分支内部：否则「用户 Esc」与「清单已清空」也会被改写成 `FinalReport`。
         FollowUp::Push => match goal {
             Some(g) if g.exhausted() => Advance::FinalReport,
+            // 等待后台子 agent：所有高优先闸门已过，追问链暂停直到句柄核销完。
+            _ if parked => Advance::Parked,
             _ => Advance::Push,
         },
         // 一期兜底：无清单 ⇒ 交给一期 HEAD 判据（同一份实现）；至多一次，且不参与三期回合预算。
@@ -76,6 +80,8 @@ pub(crate) enum Advance {
     Stop(StopCause),
     /// 预算耗尽 ⇒ 停下但**先跑一个收卷回合**；与 [`Advance::Stop`] 互斥（后者直接收场）。
     FinalReport,
+    /// `subagent_await` 的句柄尚未全部收场 ⇒ 追问链暂停，不发推进句。
+    Parked,
 }
 
 #[cfg(test)]
@@ -121,7 +127,8 @@ mod tests {
                 true,
                 Some("a"),
                 Some("b".into()),
-                None
+                None,
+                false,
             ),
             Advance::Push
         );
@@ -140,7 +147,8 @@ mod tests {
                 true,
                 Some("a"),
                 Some("a".into()),
-                None
+                None,
+                false,
             ),
             Advance::Stop(StopCause::NoPlan)
         );
@@ -159,7 +167,8 @@ mod tests {
                 false,
                 Some("a"),
                 Some("b".into()),
-                None
+                None,
+                false,
             ),
             Advance::Stop(StopCause::NoPlan)
         );
@@ -178,7 +187,8 @@ mod tests {
                 false,
                 None,
                 None,
-                None
+                None,
+                false,
             ),
             Advance::Push
         );
@@ -206,7 +216,8 @@ mod tests {
                 true,
                 Some("a"),
                 Some("b".into()),
-                None
+                None,
+                false,
             ),
             Advance::Stop(StopCause::AllDone)
         );
@@ -225,6 +236,7 @@ mod tests {
             Some("a"),
             Some("b".into()),
             None,
+            false,
         );
         assert_eq!(first, Advance::Push);
         let second = advance(
@@ -235,8 +247,61 @@ mod tests {
             Some("a"),
             Some("c".into()),
             None,
+            false,
         );
         assert_eq!(second, Advance::Stop(StopCause::NoPlan), "一期追问至多一次");
+    }
+
+    /// 等待后台子 agent 时追问链暂停；取消 / 不可续 / 预算仍优先。
+    #[test]
+    fn parked_blocks_push_only() {
+        let store = store_with(vec![item("写判据", TodoStatus::InProgress)]);
+        let mut state = AdvanceState::new();
+        assert_eq!(
+            advance(
+                &store,
+                &mut state,
+                &ok_result(StopReason::Completed),
+                false,
+                None,
+                None,
+                None,
+                true,
+            ),
+            Advance::Parked
+        );
+        assert_eq!(
+            advance(
+                &store,
+                &mut state,
+                &ok_result(StopReason::Cancelled),
+                false,
+                None,
+                None,
+                None,
+                true,
+            ),
+            Advance::Stop(StopCause::Aborted),
+            "取消必须赢过等待"
+        );
+        let mut goal = GoalState::new("跑完整套测试".into());
+        for _ in 0..crate::goal_state::GOAL_TURN_CAP {
+            goal.consume();
+        }
+        assert_eq!(
+            advance(
+                &store,
+                &mut state,
+                &ok_result(StopReason::Completed),
+                false,
+                None,
+                None,
+                Some(&goal),
+                true,
+            ),
+            Advance::FinalReport,
+            "预算耗尽必须赢过等待"
+        );
     }
 
     /// 用户取消永远赢：清单还有 open 项也不续跑。
@@ -252,7 +317,8 @@ mod tests {
                 true,
                 Some("a"),
                 Some("b".into()),
-                None
+                None,
+                false,
             ),
             Advance::Stop(StopCause::Aborted)
         );
@@ -277,7 +343,8 @@ mod tests {
                 false,
                 None,
                 None,
-                Some(&goal)
+                Some(&goal),
+                false,
             ),
             Advance::Push
         );
@@ -302,7 +369,8 @@ mod tests {
                 false,
                 None,
                 None,
-                Some(&goal)
+                Some(&goal),
+                false,
             ),
             Advance::FinalReport
         );
@@ -322,7 +390,8 @@ mod tests {
                 false,
                 None,
                 None,
-                None
+                None,
+                false,
             ),
             Advance::Push,
             "无目标 ⇒ 有 open 项就继续推"
@@ -344,7 +413,8 @@ mod tests {
                 false,
                 None,
                 None,
-                None
+                None,
+                false,
             ),
             Advance::Stop(StopCause::AllDone),
             "无目标 ⇒ 清单收场就是 AllDone"
@@ -370,7 +440,8 @@ mod tests {
                 true,
                 Some("a"),
                 Some("b".into()),
-                Some(&goal)
+                Some(&goal),
+                false,
             ),
             Advance::Stop(StopCause::Aborted),
             "用户取消 ⇒ 直接收场，不再跑收卷回合"
@@ -395,7 +466,8 @@ mod tests {
                 true,
                 Some("a"),
                 Some("b".into()),
-                Some(&goal)
+                Some(&goal),
+                false,
             ),
             Advance::Stop(StopCause::Aborted),
             "前置：取消即收场"

@@ -766,6 +766,10 @@ impl AppState {
         let raw_user_text = ys_wiring::sessions::user_text(&message);
         // **`/skill-name` 展开**（唯一的 skill 接线点）：复用 `Request::Prompt` 而**不加协议变体**；必须在 `run_turn_once` 之前（展开后的正文才是本回合真正的输入），且**只作用于用户原文**。
         let message = expand_skill_invocation(message, &self.config.skills, self.config.log_path());
+        // 用户新发言即解除 `subagent_await` 的等待（追问链自身的推进回合不走这里）。
+        if let Some(s) = &self.subagent {
+            s.clear_park();
+        }
         self.inject_turn_boundary().await?;
         // 回合**前**记 HEAD，取点用 `config.cwd`（回合真正的工作目录）而非 `worktree.get()`：后者在共享工作区下是 `None`（绝大多数启动形态）⇒ 用它会让本功能静默永不生效；开关关时**不 spawn 两次 git**。
         let enabled = self.config.follow_up_on_commit();
@@ -1410,9 +1414,13 @@ async fn follow_up_chain(
             head_before.as_deref(),
             head_after,
             goal.as_ref(),
+            st.subagent
+                .as_ref()
+                .is_some_and(|s| s.is_parked()),
         );
         match step {
             crate::turn_advance::Advance::Push => {}
+            crate::turn_advance::Advance::Parked => break,
             crate::turn_advance::Advance::Stop(cause) => {
                 // 达成时把最终清单快照留在 transcript（R1）：清单被 `apply` 清空后，用户再也看不到「完成了哪些项」。
                 if cause == ys_protocol::StopCause::GoalReached {
@@ -1655,6 +1663,7 @@ async fn fold_plugins(
         backgrounds: factory.backgrounds(),
         web: factory.web(),
         todo,
+        subagent_results: &factory.subagent_results(),
         memory: memory.map(|m| (m, factory.session_slot())),
     })
     .await
@@ -8329,7 +8338,8 @@ mod tests {
                 false,
                 None,
                 None,
-                Some(&goal)
+                Some(&goal),
+                false,
             ),
             crate::turn_advance::Advance::FinalReport,
             "预算耗尽 + 清单仍有 open 项 ⇒ 先收卷"
@@ -8345,7 +8355,8 @@ mod tests {
                     false,
                     None,
                     None,
-                    Some(&goal)
+                    Some(&goal),
+                    false,
                 ),
                 crate::turn_advance::Advance::Stop(ys_protocol::StopCause::Aborted)
             ),

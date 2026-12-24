@@ -24,6 +24,7 @@ mod skills;
 mod state;
 mod status;
 mod subagent;
+mod subagent_plugin;
 mod todo_inject;
 mod tool_prompts;
 mod toolset;
@@ -3681,15 +3682,22 @@ struct StartupAssembly {
     backgrounds: Option<BackgroundContext>,
 }
 
-/// 装配期插件折表（需 tokio runtime）：三家 adapter 插件贡献网侧两条 + `todo` + `remember`，`App` 用完即弃。
+/// 装配期插件折表（需 tokio runtime）：全部 adapter 插件贡献工具声明，`App` 用完即弃。
 fn fold_plugins(
     factory: &assembly::AgentFactory,
     todo: &std::sync::Arc<ys_tools_todo::TodoStore>,
     memory: Option<&std::sync::Arc<ys_tools_memory::MemoryStore>>,
+    workspace: &Path,
     rt: &tokio::runtime::Handle,
 ) -> Result<crate::plugin_assembly::PluginTools, Box<dyn std::error::Error>> {
+    let opts = crate::toolset::ToolOpts::default();
+    let probe = factory.probe_for(&workspace, &opts);
     Ok(rt.block_on(crate::plugin_assembly::fold_plugin_tools(
         crate::plugin_assembly::PluginInputs {
+            workspace: &workspace,
+            probe: &probe,
+            result_budget: factory.result_budget(),
+            backgrounds: factory.backgrounds(),
             web: factory.web(),
             todo,
             memory: memory.map(|store| (store, factory.session_slot())),
@@ -3768,7 +3776,7 @@ fn assemble_startup(
     );
     // 清单真值的生产路径句柄：`todo` 工具持的就是这份 `Arc`（`Arc` 身份不变，改名不影响已发出的句柄）。
     let todo_store = factory.todo();
-    let plugin_tools = fold_plugins(&factory, &todo_store, memory.as_ref(), rt)?;
+    let plugin_tools = fold_plugins(&factory, &todo_store, memory.as_ref(), &workspace, rt)?;
     // 一次装配：工具表 / working_dir / system prompt 三者同源于 `workspace`。
     let assembly::BuiltAgent {
         agent,
@@ -3780,8 +3788,6 @@ fn assemble_startup(
         ..
     } = factory.build_role_with_plugins(&workspace, start_role_def, Some(plugin_tools))?;
 
-    // 启动期提示合并成一条（多行、绝不互相覆盖）：TUI → `Outbound::Output`，`-p` / `--json` → stderr。
-    let memory_hint = memory.as_ref().and_then(|store| store.take_degraded_hint());
     let hint = startup_hints(
         tool_hint,
         skill_diags,
@@ -3790,14 +3796,8 @@ fn assemble_startup(
         fixed_cost_note(&agent_limits),
         memory_hint,
     );
+    let hint = with_catalog_hint(with_worktree_note(hint, worktree.note.clone()), catalog_hint);
 
-    // 建树告知并入同一条启动期提示：不进 stderr，因为 TUI 起屏前写 stderr 会在退出 alt-screen 后变成残渣。
-    let hint = with_worktree_note(hint, worktree.note.clone());
-
-    // 目录拉不到的降级告知（仅 TUI；一次性模式已在模型解析处硬失败）放在最前。
-    let hint = with_catalog_hint(hint, catalog_hint);
-
-    // 工作区绑定快照：运行期可变（会话内 `/resume` 切树），故退出行与回合末 meta 都经此句柄读。
     let worktree_binding = worktree
         .name
         .clone()

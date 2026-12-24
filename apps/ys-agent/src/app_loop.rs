@@ -1014,11 +1014,17 @@ impl AppState {
     async fn switch_agent(&mut self, name: Option<&str>) -> AgentSwitch {
         // 回合边界消费（`request_rx` 只在回合之间被读）；切换不动历史、不写 meta（由下一回合末 `finalize_turn_meta` 落盘）。
         let before = model_snapshot(&self.config);
-        let plugins =
-            match fold_plugins(&self.factory, &self.todo_store, self.memory_store.as_ref()).await {
-                Ok(plugins) => plugins,
-                Err(e) => return AgentSwitch::failed(vec![format!("警告：插件折表失败（{e}）")]),
-            };
+        let plugins = match fold_plugins(
+            &self.factory,
+            &self.todo_store,
+            self.memory_store.as_ref(),
+            &self.config.cwd,
+        )
+        .await
+        {
+            Ok(plugins) => plugins,
+            Err(e) => return AgentSwitch::failed(vec![format!("警告：插件折表失败（{e}）")]),
+        };
         let sw = apply_agent_switch(
             &self.factory,
             plugins,
@@ -1320,8 +1326,14 @@ impl AppState {
         // 清单真值跟随目标会话文件（`/resume` 把清单也一起恢复）。
         self.factory.todo().retarget(self.wiring.session_path());
         // 按目标 meta 记录重建 agent（工具表 + working_dir + system prompt 一起换）；四情形见 [`apply_resumed_workspace`]。
-        let resumed_plugins =
-            match fold_plugins(&self.factory, &self.todo_store, self.memory_store.as_ref()).await {
+        let resumed_plugins = match fold_plugins(
+            &self.factory,
+            &self.todo_store,
+            self.memory_store.as_ref(),
+            &self.config.cwd,
+        )
+        .await
+        {
                 Ok(plugins) => plugins,
                 Err(e) => {
                     return RequestEffects::lines(vec![format!("警告：插件折表失败（{e}）")]);
@@ -1640,8 +1652,15 @@ async fn fold_plugins(
     factory: &crate::assembly::AgentFactory,
     todo: &Arc<ys_tools_todo::TodoStore>,
     memory: Option<&Arc<ys_tools_memory::MemoryStore>>,
+    workspace: &Path,
 ) -> Result<crate::plugin_assembly::PluginTools, ys_runtime::BuildError> {
+    let opts = crate::toolset::ToolOpts::default();
+    let probe = factory.probe_for(workspace, &opts);
     crate::plugin_assembly::fold_plugin_tools(crate::plugin_assembly::PluginInputs {
+        workspace,
+        probe: &probe,
+        result_budget: factory.result_budget(),
+        backgrounds: factory.backgrounds(),
         web: factory.web(),
         todo,
         memory: memory.map(|m| (m, factory.session_slot())),

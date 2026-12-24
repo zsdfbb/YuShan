@@ -15,7 +15,7 @@ use crate::backgrounds::BackgroundContext;
 use crate::prompt;
 use crate::skills::Catalogue;
 use crate::subagent::{
-    SubagentHandles, SubagentListTool, SubagentSendTool, SubagentSetup, SubagentsDir,
+    SubagentHandles, SubagentSetup, SubagentsDir,
 };
 use crate::{fixed_prompt_tokens, toolset};
 
@@ -170,6 +170,16 @@ impl AgentFactory {
         &self.session
     }
 
+    /// `read` 结果字节预算（装配期插件折表与工具表同源）。
+    pub fn result_budget(&self) -> usize {
+        self.result_budget
+    }
+
+    /// 后台命令上下文（进程级，`None` = 无后台能力）。
+    pub fn backgrounds(&self) -> Option<&BackgroundContext> {
+        self.backgrounds.as_ref()
+    }
+
     /// 注入后台命令上下文（**进程级**，随工厂冻结）：`/resume` 重建走同一工厂 ⇒ 注册表同一份；未注入则父表少两元。
     pub fn with_backgrounds(mut self, backgrounds: BackgroundContext) -> Self {
         // 会话槽**借用后台上下文那一份**：各持一份会让 `remember` 的 `source` 在换会话后永久停在初值。
@@ -253,24 +263,29 @@ impl AgentFactory {
         };
         type PluginSlot = Option<Vec<ys_tool::ToolPlugin>>;
         type LoopSlot = Option<std::sync::Arc<dyn crate::agent_loop_service::AgentLoopFactory>>;
-        let (base_plugins, appended, loop_factory): (PluginSlot, PluginSlot, LoopSlot) =
-            match plugins {
-                Some(tools) => (Some(tools.base), Some(tools.appended), tools.loop_factory),
-                None => (None, None, None),
-            };
         let opts = toolset::ToolOpts {
             allow: role.and_then(|def| def.tools.as_deref()),
             sandbox: sandbox_config.as_deref(),
             sandbox_override,
             budget: Some(self.result_budget),
             credentials: credential_paths.as_deref(),
-            plugins: base_plugins,
-            probe: None,
+            ..toolset::ToolOpts::default()
         };
         // 探测（PATH 扫描 + 执行器 / 沙箱）与角色无关 ⇒ 按 `(workspace, 策略)` 缓存，切换角色只重建工具表。
         let probe = self.cached_probe(workspace, &opts);
+        let (base_plugins, basic_and_appended, appended, loop_factory):
+            (PluginSlot, PluginSlot, PluginSlot, LoopSlot) = match plugins {
+            Some(tools) => (
+                Some(tools.base),
+                Some(tools.basic_and_appended),
+                Some(tools.appended),
+                tools.loop_factory,
+            ),
+            None => (None, None, None, None),
+        };
         let buf_opts = toolset::ToolOpts {
             probe: Some(&probe),
+            plugins: base_plugins,
             ..opts
         };
         let (base_tools, hint, exec) =
@@ -287,8 +302,14 @@ impl AgentFactory {
         );
 
         // 父表 = 子表 + 追加段末位（追加段恒在，过滤只作用于基础 11 元）。
-        let tools =
-            self.append_parent_tools(workspace, base_tools, &exec, readonly_builtin, appended);
+        let tools = self.append_parent_tools(
+            workspace,
+            base_tools,
+            &exec,
+            readonly_builtin,
+            basic_and_appended,
+            appended,
+        );
         let specs: Vec<_> = tools.iter().map(|t| t.spec()).collect();
         // `run_start` 的工具元数据：名字 + spec 的 JSON 字节数（不记内容）。
         let tool_specs = tool_spec_bytes(&specs);
@@ -328,6 +349,11 @@ impl AgentFactory {
             #[cfg(test)]
             child_specs,
         })
+    }
+
+    /// 取缓存的探测结果（未命中则现探并记下）：键 = 工作区 + 两个沙箱选择键。
+    pub fn probe_for(&self, workspace: &Path, opts: &toolset::ToolOpts<'_>) -> toolset::Probe {
+        self.cached_probe(workspace, opts)
     }
 
     /// 取缓存的探测结果（未命中则现探并记下）：键 = 工作区 + 两个沙箱选择键。
@@ -409,14 +435,20 @@ impl AgentFactory {
     }
 
     /// 在子表后追加父表专属工具（顺序是契约：只会往后长）；只读内置角色减 `remember` 与三个 `subagent_*`。
+    #[allow(clippy::too_many_arguments)]
     fn append_parent_tools(
         &self,
         workspace: &Path,
         mut tools: Vec<Box<dyn Tool>>,
         exec: &ys_tools_basic::Exec,
         readonly_builtin: bool,
+        basic_and_appended: Option<Vec<ys_tool::ToolPlugin>>,
         appended: Option<Vec<ys_tool::ToolPlugin>>,
     ) -> Vec<Box<dyn Tool>> {
+        let basic_plugins = match basic_and_appended {
+            Some(plugins) => plugins,
+            None => crate::subagent_plugin::subagent_tool_plugins(),
+        };
         if let Some(context) = &self.backgrounds {
             // 父表的 `bash` 换成挂后台能力的版本（超时不杀进程组，过继给注册表）：**位置不能动**（仍在原位，否则前缀契约失败）。
             if let Some(bash) = tools.iter_mut().find(|t| t.spec().name == "bash") {
@@ -438,9 +470,27 @@ impl AgentFactory {
         }
         // **追加顺序是契约**：`subagent_async` 必须排在 `bash_bg` **之后**，追加段只能往后长 —— 子表仍是父表 JSON 的字节前缀。
         // 只读内置角色也挂派发面：派出的子表继承父允许集（`with_parent_allow`）⇒ 仍无 `write`/`edit`。
-        tools.push(Box::new(crate::subagent::SubagentAsyncTool::new()));
-        tools.push(Box::new(SubagentListTool::new()));
-        tools.push(Box::new(SubagentSendTool::new()));
+        for plugin in &basic_plugins {
+            if crate::plugin_assembly::APPENDED_ORDER.contains(&plugin.order)
+                && plugin.order != ys_tools_basic::plugin::ORDER_BASH_BG
+            {
+                tools.extend(plugin.tools.iter().map(|t| {
+                    // 三条 `subagent_*` 无状态，按同源声明重建（不能从 `&dyn Tool` 克隆）。
+                    match t.spec().name.as_str() {
+                        "subagent_async" => {
+                            Box::new(crate::subagent::SubagentAsyncTool::new()) as Box<dyn Tool>
+                        }
+                        "subagent_list" => {
+                            Box::new(crate::subagent::SubagentListTool::new()) as Box<dyn Tool>
+                        }
+                        "subagent_send" => {
+                            Box::new(crate::subagent::SubagentSendTool::new()) as Box<dyn Tool>
+                        }
+                        other => panic!("追加段声明含未知工具: {other}"),
+                    }
+                }));
+            }
+        }
         // 追加段末两位：插件折表给的 `todo`（100）与 `remember`（101）；`None` ⇒ 同步同源构造。
         match appended {
             Some(plugins) => {
@@ -827,7 +877,7 @@ mod tests {
                     ..crate::toolset::ToolOpts::default()
                 },
             );
-            let tools = f.append_parent_tools(&ws, base_tools, &built.exec, true, None);
+            let tools = f.append_parent_tools(&ws, base_tools, &built.exec, true, None, None);
             (base, ws, tools)
         };
         let (base, ws, mut tools) = prepared;
@@ -893,7 +943,7 @@ mod tests {
                 },
             );
             let f = factory(&base);
-            let tools = f.append_parent_tools(&ws, base_tools, &exec, false, None);
+            let tools = f.append_parent_tools(&ws, base_tools, &exec, false, None, None);
             (base, ws, outside, tools)
         };
         let (base, ws, outside, mut tools) = prepared;
@@ -959,7 +1009,7 @@ mod tests {
             },
         );
         let f = factory(&base);
-        let mut tools = f.append_parent_tools(&ws, base_tools, &exec, false, None);
+        let mut tools = f.append_parent_tools(&ws, base_tools, &exec, false, None, None);
         let bash = tools
             .iter_mut()
             .find(|t| t.spec().name == "bash")
@@ -1001,8 +1051,13 @@ mod tests {
         let todo = f.todo();
         let memory = f.memory();
         drop(_guard);
+        let probe = toolset::probe_env(&base, &toolset::ToolOpts::default());
         let plugins = crate::plugin_assembly::fold_plugin_tools(
             crate::plugin_assembly::PluginInputs {
+                workspace: &base,
+                probe: &probe,
+                result_budget: f.result_budget(),
+                backgrounds: None,
                 web: f.web(),
                 todo: &todo,
                 memory: memory.as_ref().map(|m| (m, f.session_slot())),

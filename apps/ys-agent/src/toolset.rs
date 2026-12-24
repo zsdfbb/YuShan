@@ -4,10 +4,8 @@ use std::path::{Path, PathBuf};
 
 use ys_tool::{Tool, ToolPlugin, sort_plugins};
 use ys_tools_basic::exec::SearchBackends;
-use ys_tools_basic::{
-    BashTool, EditTool, Exec, FindTool, GrepTool, LsTool, OcrTool, ReadTool, ViewImageTool,
-    WriteTool,
-};
+use ys_tools_basic::plugin::{BasicPluginInputs, basic_tool_plugins};
+use ys_tools_basic::{Exec, ocr};
 use ys_tools_web::{FetchedDir, WebConfig};
 
 /// 装配顺序的派生量；测试必须用独立的 `EXPECTED_ORDER_FOR_TESTS` 而非本函数，两份真值才能交叉校验。
@@ -33,7 +31,7 @@ pub fn builtin_plugins(workspace: &Path, web: WebConfig) -> Vec<ToolPlugin> {
     )
 }
 
-/// [`builtin_plugins`] 的本体：后端认知、执行器与 `read` 结果预算由调用方传入，使「探测一次」可被机械保证。
+/// [`builtin_plugins`] 本体：探测量与预算由调用方传入，保证「探测一次」。
 /// 网侧两条（order 9/10）由 [`ys_tools_web::web_tool_plugins`] 产出 —— 与 `WebToolsPlugin::apply` 同源。
 fn builtin_plugins_from(
     workspace: &Path,
@@ -46,7 +44,7 @@ fn builtin_plugins_from(
         workspace,
         backends,
         exec,
-        ys_tools_basic::ocr::engine::OcrEngine::detect(),
+        ocr::engine::OcrEngine::detect(),
         result_budget,
         ys_tools_web::web_tool_plugins(&web),
     )
@@ -57,54 +55,18 @@ fn builtin_plugins_with_web(
     workspace: &Path,
     backends: SearchBackends,
     exec: &Exec,
-    ocr: ys_tools_basic::ocr::engine::OcrEngine,
+    ocr_engine: ocr::engine::OcrEngine,
     result_budget: usize,
     web_plugins: Vec<ToolPlugin>,
 ) -> Vec<ToolPlugin> {
-    let ws = workspace.to_path_buf();
-
-    vec![
-        ToolPlugin::new(
-            0,
-            vec![Box::new(
-                ReadTool::new(ws.clone()).with_result_budget(result_budget),
-            )],
-        ),
-        ToolPlugin::new(1, vec![Box::new(WriteTool::new(ws.clone()))]),
-        ToolPlugin::new(2, vec![Box::new(EditTool::new(ws.clone()))]),
-        ToolPlugin::new(
-            3,
-            vec![Box::new(BashTool::new(ws.clone()).with_exec(exec.clone()))],
-        ),
-        // `grep` 拿 clone、`find` 拿走本体：同一次探测的后端认知，两工具不得分歧。
-        ToolPlugin::new(
-            4,
-            vec![Box::new(
-                GrepTool::new(ws.clone(), backends.clone()).with_exec(exec.clone()),
-            )],
-        ),
-        ToolPlugin::new(
-            5,
-            vec![Box::new(
-                FindTool::new(ws.clone(), backends).with_exec(exec.clone()),
-            )],
-        ),
-        ToolPlugin::new(6, vec![Box::new(LsTool::new(ws.clone()))]),
-        // `ocr` 只读本地输入，与文件类工具同组。
-        ToolPlugin::new(
-            7,
-            vec![Box::new(
-                OcrTool::new().with_engine(ocr).with_workspace(ws.clone()),
-            )],
-        ),
-        // `view_image` 同样只读，紧跟 `ocr`（同一件事的两面）。
-        ToolPlugin::new(
-            8,
-            vec![Box::new(
-                ViewImageTool::default().with_workspace(ws.clone()),
-            )],
-        ),
-    ]
+    basic_tool_plugins(BasicPluginInputs {
+        workspace,
+        backends,
+        exec,
+        ocr: ocr_engine,
+        result_budget,
+        backgrounds: None,
+    })
     .into_iter()
     .chain(web_plugins)
     .map(with_prompt_declaration)
@@ -176,8 +138,10 @@ pub struct ToolOpts<'a> {
     pub budget: Option<usize>,
     /// 沙箱凭据拒绝清单（整份替换）；`None` = [`ys_tools_basic::default_credential_paths`]。
     pub credentials: Option<&'a [String]>,
-    /// 装配期插件折出的网侧工具声明（`None` = 走同步同源生产者）。
+    /// 装配期插件折出的网侧声明（`None` = 走同步同源生产者）。
     pub plugins: Option<Vec<ToolPlugin>>,
+    /// 装配期插件折出的基础 9 条（`None` = 走 `basic_tool_plugins` 同步同源生产者）。
+    pub basic_plugins: Option<Vec<ToolPlugin>>,
     /// 已探测的后端 / 执行器（`None` = 现探）：角色切换只需重建工具表，不必重跑 PATH 扫描与沙箱 canary。
     pub probe: Option<&'a Probe>,
 }
@@ -210,6 +174,7 @@ pub fn build_tools_with(
         opts.allow,
         opts.budget.unwrap_or(ys_tool::READ_RESULT_BUDGET_BYTES),
         opts.plugins,
+        opts.basic_plugins,
     );
     // 沙箱提示只在表里还有会 spawn 的命令类工具时给出。
     let exec_hint = probe
@@ -263,7 +228,7 @@ pub fn build_tools_using_exec(
         exec_hint: None,
         ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
     };
-    flatten_tools(workspace, web, &probe, allow, result_budget, None)
+    flatten_tools(workspace, web, &probe, allow, result_budget, None, None)
 }
 
 /// 表本体的唯一构造：按声明排序 → 折平 → 按 `allow` 保序 retain；`plugins` 非空时网侧声明来自装配期插件（`None` = 同步生产者）。
@@ -274,19 +239,30 @@ fn flatten_tools(
     allow: Option<&[String]>,
     result_budget: usize,
     plugins: Option<Vec<ToolPlugin>>,
+    basic_plugins: Option<Vec<ToolPlugin>>,
 ) -> Vec<Box<dyn Tool>> {
     let web_plugins = match plugins {
         Some(plugins) => plugins,
         None => ys_tools_web::web_tool_plugins(&web),
     };
-    let plugins = sort_plugins(builtin_plugins_with_web(
-        workspace,
-        probe.backends.clone(),
-        &probe.exec,
-        probe.ocr.clone(),
-        result_budget,
-        web_plugins,
-    ))
+    let basic = match basic_plugins {
+        Some(plugins) => plugins,
+        None => basic_tool_plugins(BasicPluginInputs {
+            workspace,
+            backends: probe.backends.clone(),
+            exec: &probe.exec,
+            ocr: probe.ocr.clone(),
+            result_budget,
+            backgrounds: None,
+        }),
+    };
+    let plugins = sort_plugins(
+        basic
+            .into_iter()
+            .chain(web_plugins)
+            .map(with_prompt_declaration)
+            .collect(),
+    )
     .expect("内置 11 条声明必须通过 sort_plugins 的三条声明期校验");
     let mut tools: Vec<Box<dyn Tool>> = plugins
         .into_iter()

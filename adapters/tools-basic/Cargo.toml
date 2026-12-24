@@ -11,6 +11,7 @@ sandbox = ["dep:ys-seabox", "dep:anyhow", "tokio/net"]
 [dependencies]
 ys-core = { path = "../../crates/ys-core" }
 ys-tool = { path = "../../crates/ys-tool" }
+ys-plugin = { path = "../../crates/ys-plugin" }
 # `exec::run_bounded` 的签名需显式命名 `BoundarySource`（设计风险 5）
 ys-protocol = { path = "../../crates/ys-protocol" }
 serde = { version = "1", features = ["derive"] }

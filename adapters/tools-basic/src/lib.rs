@@ -9,6 +9,7 @@ pub mod grep;
 pub mod launch;
 pub mod ls;
 pub mod ocr;
+pub mod plugin;
 pub mod proc_group;
 pub mod proc_state;
 pub mod read;
@@ -29,6 +30,11 @@ pub use launch::{Child, Exec, SandboxPolicy, SpawnSpec, StdioTarget, resolve_pol
 pub use launch::{build_config, default_credential_paths};
 pub use ls::LsTool;
 pub use ocr::OcrTool;
+pub use plugin::{
+    BasicPluginInputs, BasicPluginInputsOwned, BasicToolsPlugin, ORDER_BASH, ORDER_BASH_BG,
+    ORDER_EDIT, ORDER_FIND, ORDER_GREP, ORDER_LS, ORDER_OCR, ORDER_READ, ORDER_VIEW_IMAGE,
+    ORDER_WRITE, basic_tool_plugins,
+};
 pub use read::ReadTool;
 pub use view_image::ViewImageTool;
 pub use write::WriteTool;

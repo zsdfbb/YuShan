@@ -8,14 +8,29 @@ use ys_tool::{ToolPlugin, ToolSink};
 
 use crate::agent_loop_service::LoopService;
 
-/// `ToolSink` 的服务名（装配方与三家 adapter 共用）。
+/// `ToolSink` 的服务名（装配方与全部 adapter 共用）。
 pub const TOOL_SINK_SERVICE: &str = "tool-sink";
 
-/// 基础表与父表追加段的分界：`order < BASE_LIMIT` 进 11 元基础表，`>= BASE_LIMIT` 进父表追加段。
-const BASE_LIMIT: u16 = 100;
+/// 父表追加段的编译期顺序表；顺序即契约，子表恒为父表字节前缀。
+pub const APPENDED_ORDER: &[u16] = &[
+    ys_tools_basic::plugin::ORDER_BASH_BG,
+    crate::subagent_plugin::ORDER_SUBAGENT_ASYNC,
+    crate::subagent_plugin::ORDER_SUBAGENT_LIST,
+    crate::subagent_plugin::ORDER_SUBAGENT_SEND,
+    ys_tools_todo::ORDER,
+    ys_tools_memory::ORDER,
+];
 
-/// 装配期折表所需的输入：三家 adapter 插件的配置。
+/// 装配期折表所需的输入：探测结果与三家 adapter 插件的配置。
 pub struct PluginInputs<'a> {
+    /// 工作区根。
+    pub workspace: &'a std::path::Path,
+    /// 探测一次的环境（后端 / 执行器 / OCR / 沙箱提示），与 `AgentFactory` 共用。
+    pub probe: &'a crate::toolset::Probe,
+    /// `read` 结果字节预算。
+    pub result_budget: usize,
+    /// 后台命令上下文（进程级，与 `AgentFactory` 共用）。
+    pub backgrounds: Option<&'a crate::backgrounds::BackgroundContext>,
     /// 网侧配置。
     pub web: &'a ys_tools_web::WebConfig,
     /// 清单真值（跨 `/new` 共享的同一份 `Arc`）。
@@ -27,17 +42,19 @@ pub struct PluginInputs<'a> {
     )>,
 }
 
-/// 插件折出的两张表 + 装配期取到的执行循环工厂。
+/// 插件折出的三张表 + 装配期取到的执行循环工厂。
 pub struct PluginTools {
     /// 网侧两条（order 9/10）；`flatten_tools` 把它接在基础 9 条之后。
     pub base: Vec<ToolPlugin>,
+    /// 基础 9 条 + 追加段前四条（0..=8, 11..=14）；`flatten_tools` 与 `append_parent_tools` 消费。
+    pub basic_and_appended: Vec<ToolPlugin>,
     /// `todo`（100）与 `remember`（101）；父表追加段末两位。
     pub appended: Vec<ToolPlugin>,
     /// `agent-loop` 服务产出的工厂；`None` ⇒ 调用方不调 `agent_loop` setter，builder 回落 `BasicLoop`。
     pub loop_factory: Option<Arc<dyn crate::agent_loop_service::AgentLoopFactory>>,
 }
 
-/// 挂三家 adapter 插件并折出它们的工具声明；`App` 用完 `shutdown`。
+/// 挂全部 adapter 插件并折出它们的工具声明；`App` 用完 `shutdown`。
 pub async fn fold_plugin_tools(inputs: PluginInputs<'_>) -> Result<PluginTools, BuildError> {
     let app = App::new().map_err(plugin_error)?;
     let root = app.root();
@@ -48,6 +65,36 @@ pub async fn fold_plugin_tools(inputs: PluginInputs<'_>) -> Result<PluginTools, 
     root.plugin(ys_plugin::service_plugin(LoopService::basic()))
         .map_err(plugin_error)?;
 
+    let basic_input = ys_tools_basic::plugin::BasicPluginInputs {
+        workspace: inputs.workspace,
+        backends: inputs.probe.backends.clone(),
+        exec: &inputs.probe.exec,
+        ocr: inputs.probe.ocr.clone(),
+        result_budget: inputs.result_budget,
+        backgrounds: inputs.backgrounds.map(|bg| (bg.tasks(), bg.session())),
+    };
+    let basic_fiber = root
+        .plugin(ys_tools_basic::plugin::BasicToolsPlugin::new(basic_input))
+        .map_err(plugin_error)?;
+    let subagent_fiber = root
+        .plugin(ys_plugin::fn_plugin(
+            "subagent-tools",
+            ys_plugin::Inject::require(TOOL_SINK_SERVICE),
+            |ctx| async move {
+                let sink = ctx.expect::<ToolSink>(TOOL_SINK_SERVICE)?;
+                for plugin in crate::subagent_plugin::subagent_tool_plugins() {
+                    let id = sink.contribute(plugin).map_err(|e| {
+                        ys_plugin::Error::PluginFailed {
+                            plugin: "subagent-tools".to_string(),
+                            source: Box::new(e),
+                        }
+                    })?;
+                    ctx.effect("tool contribution", Some(Box::new(move || id.dispose())))?;
+                }
+                Ok(())
+            },
+        ))
+        .map_err(plugin_error)?;
     let web_fiber = root
         .plugin(ys_tools_web::WebToolsPlugin::new(inputs.web.clone()))
         .map_err(plugin_error)?;
@@ -65,9 +112,15 @@ pub async fn fold_plugin_tools(inputs: PluginInputs<'_>) -> Result<PluginTools, 
         None => None,
     };
 
-    for fiber in [Some(web_fiber), Some(todo_fiber), memory_fiber]
-        .into_iter()
-        .flatten()
+    for fiber in [
+        Some(basic_fiber),
+        Some(subagent_fiber),
+        Some(web_fiber),
+        Some(todo_fiber),
+        memory_fiber,
+    ]
+    .into_iter()
+    .flatten()
     {
         fiber.ready().await.map_err(plugin_error)?;
     }
@@ -80,12 +133,21 @@ pub async fn fold_plugin_tools(inputs: PluginInputs<'_>) -> Result<PluginTools, 
     Ok(tools)
 }
 
-/// 按 `order` 拆成基础表与追加段（保持已有升序）。
+/// 按 [`APPENDED_ORDER`] 拆出基础表、追加前段、追加末段（保持升序）。
 fn split(plugins: Vec<ToolPlugin>) -> PluginTools {
-    let (base, appended) = plugins.into_iter().partition(|p| p.order < BASE_LIMIT);
+    let (appended, base_and_web): (Vec<_>, Vec<_>) = plugins
+        .into_iter()
+        .partition(|p| APPENDED_ORDER.contains(&p.order));
+    let (base, basic): (Vec<_>, Vec<_>) = base_and_web
+        .into_iter()
+        .partition(|p| p.order >= ys_tools_web::ORDER_SEARCH);
+    let (late, early) = appended
+        .into_iter()
+        .partition(|p| p.order >= ys_tools_todo::ORDER);
     PluginTools {
         base,
-        appended,
+        basic_and_appended: basic.into_iter().chain(early).collect(),
+        appended: late,
         loop_factory: None,
     }
 }
@@ -133,8 +195,13 @@ mod tests {
         let todo = ys_tools_todo::TodoStore::open(None);
         let memory = std::sync::Arc::new(ys_tools_memory::MemoryStore::open(&[]));
         let slot = ys_tool::SessionSlot::new("s");
+        let probe = crate::toolset::probe_env(&base, &crate::toolset::ToolOpts::default());
 
         let folded = fold_plugin_tools(PluginInputs {
+            workspace: &base,
+            probe: &probe,
+            result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
+            backgrounds: None,
             web: &web,
             todo: &todo,
             memory: Some((&memory, &slot)),
@@ -142,17 +209,26 @@ mod tests {
         .await
         .unwrap();
 
-        // 基础表：插件贡献的两条与同步生产者逐字节相同（工具名 + order）。
-        let sync_base: Vec<(u16, String)> = ys_tools_web::web_tool_plugins(&web)
+        // 基础表：插件贡献的 9 条与同步生产者逐字节相同（工具名 + order）。
+        let sync_base: Vec<(u16, String)> =
+            ys_tools_basic::plugin::basic_tool_plugins(ys_tools_basic::plugin::BasicPluginInputs {
+                workspace: &base,
+                backends: probe.backends.clone(),
+                exec: &probe.exec,
+                ocr: probe.ocr.clone(),
+                result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
+                backgrounds: None,
+            })
             .iter()
             .map(|p| (p.order, p.tools[0].spec().name.clone()))
             .collect();
         let fold_base: Vec<(u16, String)> = folded
-            .base
+            .basic_and_appended
             .iter()
+            .filter(|p| p.order <= ys_tools_basic::plugin::ORDER_VIEW_IMAGE)
             .map(|p| (p.order, p.tools[0].spec().name.clone()))
             .collect();
-        assert_eq!(fold_base, sync_base, "网侧两条不走同一生产者就会漂");
+        assert_eq!(fold_base, sync_base, "基础 9 条不走同一生产者就会漂");
         assert_eq!(
             folded.base.iter().map(|p| p.order).collect::<Vec<_>>(),
             vec![ys_tools_web::ORDER_SEARCH, ys_tools_web::ORDER_FETCH],
@@ -164,6 +240,17 @@ mod tests {
             appended,
             vec!["todo", "remember"],
             "追加段末两位：todo 后 remember"
+        );
+        let subagent_names: Vec<String> = folded
+            .basic_and_appended
+            .iter()
+            .filter(|p| crate::plugin_assembly::APPENDED_ORDER.contains(&p.order))
+            .flat_map(|p| p.tools.iter().map(|t| t.spec().name))
+            .collect();
+        assert_eq!(
+            subagent_names,
+            vec!["subagent_async", "subagent_list", "subagent_send"],
+            "追加段前三条与同步生产者同源"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -356,9 +443,14 @@ mod tests {
         let base = unique_dir("one_line");
         let web = offline_web(&base);
         let todo = ys_tools_todo::TodoStore::open(None);
+        let probe = crate::toolset::probe_env(&base, &crate::toolset::ToolOpts::default());
 
         // 这就是那一行：加一条声明（无需改 sort_plugins / 折表 / 工具表构造）。
         let mut folded = fold_plugin_tools(PluginInputs {
+            workspace: &base,
+            probe: &probe,
+            result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
+            backgrounds: None,
             web: &web,
             todo: &todo,
             memory: None,
@@ -407,6 +499,17 @@ mod tests {
         let store = std::sync::Arc::new(ys_tools_memory::MemoryStore::open(&[]));
         orders.push(ys_tools_memory::ORDER);
         assert_eq!(orders, vec![9, 10, 100, 101]);
+        assert_eq!(
+            crate::plugin_assembly::APPENDED_ORDER,
+            &[
+                ys_tools_basic::plugin::ORDER_BASH_BG,
+                crate::subagent_plugin::ORDER_SUBAGENT_ASYNC,
+                crate::subagent_plugin::ORDER_SUBAGENT_LIST,
+                crate::subagent_plugin::ORDER_SUBAGENT_SEND,
+                ys_tools_todo::ORDER,
+                ys_tools_memory::ORDER,
+            ]
+        );
         // 生产者与插件同源：同步路径也产出同两条。
         let produced = ys_tools_web::web_tool_plugins(&web);
         assert_eq!(produced.len(), 2);

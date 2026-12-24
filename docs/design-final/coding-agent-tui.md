@@ -2112,7 +2112,7 @@ beta
 | 在跑 label 上限 | `MAX_DESCRIPTION_CHARS = 120` | `apps/ys-agent/src/view.rs:149` |
 | 回合中推送节流 | `PANEL_THROTTLE = 300 ms` | `app_loop.rs:31` |
 
-**开关默认关**（`App.panel_visible = false`），纯 UI 本地状态：不落盘、不进 `Outbound::View`、
+**开关默认开**（`App.panel_visible = true`），纯 UI 本地状态：不落盘、不进 `Outbound::View`、
 不改 `ys-protocol`。命令是 `/panel [on|off]`（无参 = 翻转）。
 
 ### 21.2 几何单源：`frame_areas`

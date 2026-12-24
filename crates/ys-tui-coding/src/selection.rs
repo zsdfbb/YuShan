@@ -1474,6 +1474,8 @@ mod tests {
     /// 造一个装得下 200+ 视觉行的 `App`（每行都折行，凑够行数）。
     fn app_with_many_rows() -> App {
         let mut app = App::new(crate::view::CodingView::for_test());
+        // 用例按 40 列终端推滚动几何，侧栏默认开着会让位 30 列。
+        app.panel_visible = false;
         let text = "word ".repeat(30);
         for _ in 0..120 {
             app.transcript.push(TranscriptLine::Assistant(text.clone()));

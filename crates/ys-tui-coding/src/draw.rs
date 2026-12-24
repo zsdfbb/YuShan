@@ -1968,6 +1968,8 @@ mod tests {
         // 状态行未端有钟点段：固定成已知值，剥段断言就不依赖「跑测试时机器的时区与时刻」。
         app.clock_now = Some("12:00".to_string());
         app.show_intro = false;
+        // 默认开着会让位 30 列，与下文「内区宽 == 终端宽」的断言冲突：开态用例走 `app_with_panel`。
+        app.panel_visible = false;
         app
     }
 

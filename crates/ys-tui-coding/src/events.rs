@@ -4143,6 +4143,8 @@ mod tests {
         // 一屏最多装 `inner_h × w` 格，要越过 256 KB 需要**很高的终端**（1200 行 × 200 列 = 240000 格仍不够）。
         let (w, h) = (200u16, 1500u16);
         let mut a = app();
+        // 用例按整屏宽断言，侧栏默认开着会让位 30 列。
+        a.panel_visible = false;
         a.transcript
             .push(TranscriptLine::User("x".repeat(400 * 1024)));
         let inner = crate::draw::chat_inner_rect(&a, w, h).expect("正常尺寸应有内区");

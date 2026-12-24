@@ -2674,16 +2674,16 @@ mod tests {
         assert_eq!(a.panel_visible, before, "提示分支不得改可见性");
     }
 
-    /// `App::new` 默认隐藏；`None` 翻转、`Some(b)` 显式设定（含幂等）。
+    /// `App::new` 默认打开；`None` 翻转、`Some(b)` 显式设定（含幂等）。
     #[test]
     fn panel_apply_local_flips_and_sets_explicitly() {
         let mut a = app();
-        assert!(!a.panel_visible, "`App::new` 默认隐藏侧栏");
+        assert!(a.panel_visible, "`App::new` 默认打开侧栏");
 
         apply_local(&mut a, LocalAction::Panel(None));
-        assert!(a.panel_visible, "无参 = 翻转成开");
+        assert!(!a.panel_visible, "无参 = 翻转成关");
         apply_local(&mut a, LocalAction::Panel(None));
-        assert!(!a.panel_visible, "再翻一下必须回关");
+        assert!(a.panel_visible, "再翻一下必须回开");
 
         apply_local(&mut a, LocalAction::Panel(Some(true)));
         assert!(a.panel_visible, "显式 on");
@@ -2712,7 +2712,7 @@ mod tests {
     #[test]
     fn panel_visibility_is_not_overwritten_by_view_snapshots() {
         let mut a = app();
-        assert!(!a.panel_visible, "`App::new` 默认隐藏");
+        assert!(a.panel_visible, "`App::new` 默认打开");
         apply_local(&mut a, LocalAction::Panel(Some(true)));
         assert!(a.panel_visible);
 

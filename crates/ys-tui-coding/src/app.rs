@@ -120,7 +120,7 @@ impl App {
             abort_requested: false,
             thinking_visible,
             theme,
-            panel_visible: false,
+            panel_visible: true,
             should_quit: false,
             turn_started_at: None,
             working_dot: 0,

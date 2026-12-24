@@ -237,8 +237,10 @@ impl QueueBoundarySource {
 `chat_block()` 实例的 `inner(area)`**（`max_scroll_offset` 与 `draw_transcript` 共用同一构造，
 杜绝散落的手写 `saturating_sub(2)` 漂移 —— `inner_h` 漏改是合法 `usize` 减法、编译器不抓）。
 间距也走同一个 `inner`：它计入 padding，故取用方无需各自记得减它。
-**Input 窗格仍是 `Block::bordered()`（有意保留，只有 Chat 去边框）**；表格**保留方框线**
-（有意接受的例外）。详见 §14.4。
+**Input 窗格仍是 `Block::bordered()`（有意保留，只有 Chat 去边框）**；边框整条上色
+（标题随边框）：`app.is_turning` 时 `accent`，空闲回终端默认前景 —— 回合中与空闲态一眼可分。
+构造口唯一：`input_block(app, palette)`（内区几何与配色共用一份）。
+表格**保留方框线**（有意接受的例外）。详见 §14.4。
 
 **对话区**：`TranscriptLine` 是**结构化**的（`User` / `Assistant` / `Thinking` / `Tool{id,name,summary,result,success}` /
 `Summary{rounds,stop,elapsed_secs}` / `Error` / `System`）—— 工具调用最多 **两行**（`TOOL_MAX_ROWS = 2`）渲染，
@@ -281,6 +283,10 @@ provider 把思考内联在 `delta.content` 的 `<think>`/`<thinking>`/`<reasoni
 插空白，把一串工具调用切碎。块**内部**的层次由缩进表达：思考缩进 **2 格**、工具缩进 **4 格**
 （层次：想 ⊂ 做），整体前景色取 **`muted`** 槽位，与顶格的正文块拉开视觉重量。
 工具行的 `✓` / `✗` 分别取 **`ok`** / **`fail`** 槽位 —— 那是**语义**信号（成功与否），不属于「行动」的类别色；
+工具**名**另取 **`code`** 槽位（`split_name_prefix` 按字符序剥离名字前缀，折行后名字跨行也对），
+摘要仍取 `muted` —— 一屏几十条调用里目光先落到「调了哪个工具」，而非一片灰。
+`Error` 行每行前置 `▌`（`fail` 色）+ 首行 `Error: `（`fail`），续行用 `  ` 对齐；
+长报错因此成块，滚动时一眼找到边界。
 具体明暗由当前主题决定（见 §14.9），不假设「绿 / 红」。
 缩进用**空格**而非制表符（制表宽度随终端设置变化，同一份内容会错位），且**不依赖任何特殊字形** ——
 字体缺 `⌁` (U+2301) 时缩进照样成立。`LineClass::indent` 是缩进的**唯一真相源**
@@ -300,12 +306,22 @@ provider 把思考内联在 `delta.content` 的 `<think>`/`<thinking>`/`<reasoni
 给出不同留白。
 
 **状态行**：首段恒为状态标记（回合中 `⏳ Working·`，暂停态 `⏸ Ready`），其后
-`model · ↑↓tokens · N 轮 · 时长`，窄屏**从尾部剥**（时长 → 轮数 → tokens → model → 状态标记）；
-回合中在 model 之后再插两个进度段（`第 N 轮`、`本回合 Ns`），它们在剥除顺序里排在
-tokens 之前。`⏳` 是宽字符、`⏸` 是窄字符。四档宽度各有测试。
+`agent X · model · [loop] · [goal] · ↑↓tokens · 缓存 N% · N 轮 · 时长 · HH:MM`，窄屏**从尾部剥**
+（钟点 → 时长 → 轮数 → tokens → goal → loop → model → agent → 状态标记）；
+回合中在 `↓ 有新内容` 之后插两个进度段（`第 N 轮`、`本回合 Ns`），它们在剥除顺序里排在
+tokens 之前。`⏳` 是宽字符、`⏸` 是窄字符。
 
-> **model 段不因回合进行而被替换**：运行中看不到「在跑哪个模型」是纯损失，而「它在推进」
-> 已由首段标记与进度段承担（见 `draw::status_text`）。
+**段序原则**：`agent` / `model` 紧跟首段 —— 运行中看不到「在跑哪个模型」是纯损失；
+`[loop]` / `[goal]` 排在其后（它们在 transcript 与 `/goal` 里能回看，可先被剥）。
+
+**分段上色**：文案与颜色同源于 `draw::status_segments`（`Vec<(String, StatusTone)>`），
+`status_fit` 是「按宽度取最长前缀」的唯一实现；`status_text` 退化为 `#[cfg(test)]` 的
+纯文本投影，两者文案恒等。色调 → 槽位：首段回合中 `accent` / 空闲 `muted`、
+`✓ 提示` `ok`、`agent` `user`、model `fg`、`[loop]`/`[goal]` `info`、
+`↓ 有新内容` `warn`、tokens `fg`、`缓存 N%` 按 `CACHE_OK_PCT (80)` 分 `ok`/`warn`、
+其余 `muted`。段间分隔符 ` · ` 恒为 `muted`。
+
+> **model 段不因回合进行而被替换**（见 `draw::status_segments`）。
 
 **输入区**：多行（`Enter` 提交；`Shift`/`Alt` + Enter 换行，另加 **`Ctrl-J` 普适兜底** ——
 `Shift+Enter` 依赖终端的 Kitty 键盘增强协议，Termux 等不支持的终端下它与 `Enter` 发出**同一个
@@ -984,15 +1000,15 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 | 槽位 | 落到哪些 UI 元素 |
 |---|---|
 | `bg` | 整屏画布；每个 `Clear` 之后的补铺 |
-| `fg` | 正文：`md::render` 给库未上色的 span 补前景；用户消息正文、`Error:` 正文、定义列表、表格表头与单元格 |
-| `accent` | markdown 标题（h1–h6）与数学（行内 / 块） |
-| `code` | 行内码、围栏代码块；模态选择器的筛选框在**已输入**时的查询文本 |
-| `muted` | 引用、系统行、状态行、行动块（思考 + 工具正文）、表格框线、列表标记、脚注、HTML、标题属性、前沿元数据、图片占位、选择器占位 / 计数、空态占位 |
-| `user` | 用户消息前缀 `> ` |
-| `ok` | 工具成功标记 `✓` |
-| `warn` | GFM alert 的 `Important` / `Warning` |
-| `fail` | 工具失败标记 `✗`、工具失败结果首行、`Error: ` 前缀、alert `Caution` |
-| `info` | GFM alert 的 `Note` / `Tip` |
+| `fg` | 正文：`md::render` 给库未上色的 span 补前景；用户消息正文、`Error:` 正文、定义列表、表格表头与单元格；状态行的 model 与 `↑↓` token 段 |
+| `accent` | markdown 标题（h1–h6）与数学（行内 / 块）；状态行首段（回合中）；Input 边框（回合中）；Running 侧栏边框（有子任务在跑） |
+| `code` | 行内码、围栏代码块；模态选择器的筛选框在**已输入**时的查询文本；工具行的**工具名** |
+| `muted` | 引用、系统行、状态行的次要段（空闲首段、轮数、时长、钟点、`缓存 -`、`压缩`）与分隔符、行动块（思考 + 工具摘要）、表格框线、列表标记、脚注、HTML、标题属性、前沿元数据、图片占位、选择器占位 / 计数、空态占位、侧栏空态边框 |
+| `user` | 用户消息前缀 `> `；状态行的 `agent X` 段 |
+| `ok` | 工具成功标记 `✓`；状态行的 `✓ 提示` 段与高命中率（≥ 80%）`缓存 N%` 段 |
+| `warn` | GFM alert 的 `Important` / `Warning`；状态行的 `↓ 有新内容` 与低命中率 `缓存 N%` 段 |
+| `fail` | 工具失败标记 `✗`、工具失败结果首行、`Error: ` 前缀与其左 `▌` 竖线、alert `Caution` |
+| `info` | GFM alert 的 `Note` / `Tip`；状态行的 `[loop]` / `[goal]` 段 |
 
 **链接与表格表头有意不着色**（前者只加下划线、后者只加粗），故它们不落在任何槽位上。
 
@@ -2182,6 +2198,10 @@ else { let shown = budget.saturating_sub(1); (shown, total - shown + hidden_data
 **空态优先**：无条目时只画占位行，不预留也不画 `+N`（没有条目可数）。
 框**常驻**（G6）—— 空态跳过 `render_widget(block)` 会让侧栏整块消失，
 用户分不清「没有 todo」和「侧栏坏了」。
+
+**运行态边框**：三格全 `muted` 时看不出哪一格在动 ⇒ `draw_running_section` 的边框在
+`panel.running` 非空时取 `accent`、空时仍 `muted`（Todo / Loop·Goal 两格不变）。
+断言：`test_running_section_border_accent_when_active`。
 
 ### 21.6 横向截断：显示列由 UI 封
 

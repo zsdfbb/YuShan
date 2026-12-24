@@ -110,7 +110,7 @@ fn ui_with(frame: &mut Frame, app: &mut App, palette: Palette) {
     if let Some(inner) = chat_inner(app, area) {
         draw_selection(frame, inner, scroll.top_row, app);
     }
-    draw_input(frame, a.input, app);
+    draw_input(frame, a.input, app, palette);
     draw_status(frame, a.status, app, palette);
 
     // 补全浮层**最后画**（`Clear` 后盖在 Chat 上）；开合时三个 pane 的位置不动。
@@ -199,8 +199,7 @@ pub(crate) fn input_geom(
         return None;
     }
     let area = frame_areas(app, Rect::new(0, 0, width, height)).input;
-    let block = Block::bordered().title(" Input ");
-    let inner = block.inner(area);
+    let inner = input_block(app, chrome(app)).inner(area);
     let inner_w = input_inner_width(width);
     let inner_h = inner.height as usize;
     let offset = app.input_drag.unwrap_or_else(|| {
@@ -420,8 +419,19 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &App, top_row: usize, pal
     frame.render_widget(block, area);
 }
 
-fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
+/// Input 外框：**唯一构造处**（内区几何与边框配色共用一份，否则两处漂移会把光标画到框外）。
+/// 边框整条上色（标题随边框）：回合中 `accent` 表示「模型在跑」，空闲回到终端默认前景。
+fn input_block(app: &App, palette: Palette) -> Block<'static> {
     let block = Block::bordered().title(" Input ");
+    if app.is_turning {
+        block.border_style(Style::default().fg(palette.accent))
+    } else {
+        block
+    }
+}
+
+fn draw_input(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
+    let block = input_block(app, palette);
     let inner = block.inner(area);
     let inner_w = input_inner_width(area.width);
     let inner_h = inner.height as usize;
@@ -530,11 +540,17 @@ fn input_selection_cells(
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
-    let text = status_text(app, area.width as usize);
-    frame.render_widget(
-        Paragraph::new(text).style(Style::default().fg(palette.muted)),
-        area,
-    );
+    let segs = status_segments(app);
+    let k = status_fit(&segs, area.width as usize);
+    let sep = StatusTone::Muted.style(palette);
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(k * 2);
+    for (i, (text, tone)) in segs[..k].iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(STATUS_SEP, sep));
+        }
+        spans.push(Span::styled(text.clone(), tone.style(palette)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 // ---- 右侧栏（todo 清单 / subagent 运行状态） ----
@@ -620,8 +636,14 @@ fn draw_todo_section(frame: &mut Frame, area: Rect, panel: &PanelView, palette: 
 
 /// 侧栏下栏（subagent）：handle 是标识（暗色）、label 是工作主题（正文色），纵向裁断同 [`draw_todo_section`]。
 fn draw_running_section(frame: &mut Frame, area: Rect, panel: &PanelView, palette: Palette) {
+    // 有子任务在跑 ⇒ 边框用 `accent`：侧栏三格同色时看不出哪一格在动。
+    let border = if panel.running.is_empty() {
+        palette.muted
+    } else {
+        palette.accent
+    };
     let block = Block::bordered()
-        .border_style(Style::default().fg(palette.muted))
+        .border_style(Style::default().fg(border))
         .title(" Running ");
     let inner = block.inner(area);
     let width = inner.width as usize;
@@ -979,48 +1001,101 @@ fn centered_rect(area: Rect, w: u16, h: u16) -> Rect {
     )
 }
 
-/// 状态行文案：**从尾部剥**（本地钟点 → 时长 → 轮数 → tokens → model → 首段状态）；最不可剥的是首段标记（「正在跑 / 等待输入」别处读不到）。
+/// 状态行一段的语义色调（→ `Palette` 槽位）；分段上色的唯一映射。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StatusTone {
+    Muted,
+    Fg,
+    Accent,
+    User,
+    Ok,
+    Warn,
+    Info,
+}
+
+impl StatusTone {
+    fn style(self, palette: Palette) -> Style {
+        Style::default().fg(match self {
+            StatusTone::Muted => palette.muted,
+            StatusTone::Fg => palette.fg,
+            StatusTone::Accent => palette.accent,
+            StatusTone::User => palette.user,
+            StatusTone::Ok => palette.ok,
+            StatusTone::Warn => palette.warn,
+            StatusTone::Info => palette.info,
+        })
+    }
+}
+
+/// 状态行段间分隔符。
+const STATUS_SEP: &str = " · ";
+
+/// 缓存命中率到这个百分比算「好」（→ `ok`），否则 `warn`。
+const CACHE_OK_PCT: u8 = 80;
+
+/// 状态行纯文本（**仅测试用**：生产路径走 [`draw_status`] 的逐段上色）；它与上色路径共用 [`status_segments`] / [`status_fit`]，故两者文案恒相等。
+#[cfg(test)]
 fn status_text(app: &App, width: usize) -> String {
-    let mut segs = vec![if app.is_turning {
-        format!("⏳ {}", app.working_text())
+    let segs = status_segments(app);
+    let k = status_fit(&segs, width);
+    segs[..k]
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>()
+        .join(STATUS_SEP)
+}
+
+/// 状态行各段 `(文案, 色调)`：分段上色的**唯一构造处**（文案与颜色不得各算一份）。
+fn status_segments(app: &App) -> Vec<(String, StatusTone)> {
+    let mut segs: Vec<(String, StatusTone)> = vec![if app.is_turning {
+        (format!("⏳ {}", app.working_text()), StatusTone::Accent)
     } else {
-        IDLE_MARKER.to_string()
+        (IDLE_MARKER.to_string(), StatusTone::Muted)
     }];
     // 短暂提示排在**首段之后**：窄终端剥尾时它先掉 —— 宁可看不到提示，不可看不到「正在跑 / 等输入」。
     if let Some((note, _)) = &app.status_note {
-        segs.push(format!("✓ {note}"));
+        segs.push((format!("✓ {note}"), StatusTone::Ok));
     }
-    // 定时循环段排在**首段之后、model 之前**（同 `status_note` 同规）；极窄终端仍会被剥掉。
+    // 角色段与 model 段**紧跟首段**：回合中看不到「在跑哪个模型」是纯损失，故它们比 goal/loop 晚被剥。
+    let agent = app.view.agent.current.as_deref().unwrap_or("general");
+    segs.push((format!("agent {agent}"), StatusTone::User));
+    segs.push((app.view.model_label(), StatusTone::Fg));
+    // 定时循环段：goal/loop 在 transcript 与 `/goal` 里能回看，故排在这两段之后（先被剥）。
     if let Some(loop_state) = &app.view.loop_state {
         let phase = match &loop_state.next_label {
             Some(at) => format!("下次 {at}"),
             None => "正在跑".to_string(),
         };
-        segs.push(format!("[loop] {} · {phase}", loop_state.interval));
-    }
-    // 目标段与 `[loop]` 段同排（首段之后、model 之前），两者极窄时**先丢 goal、再丢 loop**（goal 在 transcript 里能回看）；目标文字按**字符**截断，绝不按字节切。
-    if let Some(goal) = &app.view.goal {
-        segs.push(format!(
-            "[goal] {}/{} {}",
-            goal.turns,
-            goal.cap,
-            truncate_to_width(&goal.text, GOAL_TEXT_MAX_WIDTH),
+        segs.push((
+            format!("[loop] {} · {phase}", loop_state.interval),
+            StatusTone::Info,
         ));
     }
-    // 角色段：在 `[goal]` 后、model 前；**恒出现**（`current: None` 填 `general`）。
-    let agent = app.view.agent.current.as_deref().unwrap_or("general");
-    segs.push(format!("agent {agent}"));
-    segs.push(app.view.model_label());
+    // 目标文字按**字符**截断，绝不按字节切。
+    if let Some(goal) = &app.view.goal {
+        segs.push((
+            format!(
+                "[goal] {}/{} {}",
+                goal.turns,
+                goal.cap,
+                truncate_to_width(&goal.text, GOAL_TEXT_MAX_WIDTH),
+            ),
+            StatusTone::Info,
+        ));
+    }
     // 「下方有新内容」提示：脱离底部时才有 —— 排在 model 之后，窄终端下先被剥的是常驻读数。
     if app.new_content_below {
-        segs.push("↓ 有新内容".to_string());
+        segs.push(("↓ 有新内容".to_string(), StatusTone::Warn));
     }
     if app.is_turning {
         if let Some(round) = app.current_round {
-            segs.push(format!("第 {round} 轮"));
+            segs.push((format!("第 {round} 轮"), StatusTone::Muted));
         }
         // 标 `本回合`：下方还有一段未标的总时长，两个裸数字并排时看不出谁是谁。
-        segs.push(format!("本回合 {:.0}s", app.turn_elapsed_secs()));
+        segs.push((
+            format!("本回合 {:.0}s", app.turn_elapsed_secs()),
+            StatusTone::Muted,
+        ));
     }
     // token 段：隐藏条件 = **完全无读数**（既无 token 总量、也无缓存读数、也无压缩消耗）；「总量为 0」不是隐藏条件。
     let has_reading = app.view.cache_tokens.is_some()
@@ -1028,44 +1103,69 @@ fn status_text(app: &App, width: usize) -> String {
         || app.view.total_input_tokens > 0
         || app.view.total_output_tokens > 0;
     if has_reading {
-        segs.push(format!(
-            "↑{} ↓{}",
-            crate::format::format_tokens_or_dash(app.view.total_input_tokens),
-            crate::format::format_tokens_or_dash(app.view.total_output_tokens),
+        segs.push((
+            format!(
+                "↑{} ↓{}",
+                crate::format::format_tokens_or_dash(app.view.total_input_tokens),
+                crate::format::format_tokens_or_dash(app.view.total_output_tokens),
+            ),
+            StatusTone::Fg,
         ));
         // 缓存子段：无读数不追加（`↑X ↓Y` 已足够）；有读数但算不出百分比 ⇒ `-`。
         if app.view.cache_tokens.is_some() {
-            match app.view.cache_hit_pct {
-                Some(pct) => segs.push(format!("缓存 {pct}%")),
-                None => segs.push("缓存 -".to_string()),
-            }
+            segs.push(match app.view.cache_hit_pct {
+                Some(pct) => (
+                    format!("缓存 {pct}%"),
+                    if pct >= CACHE_OK_PCT {
+                        StatusTone::Ok
+                    } else {
+                        StatusTone::Warn
+                    },
+                ),
+                None => ("缓存 -".to_string(), StatusTone::Muted),
+            });
         }
         // 压缩与主对话轮**并列**，单独成段；全零（没压过 / 压失败）时省略。
         if let Some((input, output)) = app.view.compaction_tokens {
-            segs.push(format!(
-                "压缩 {}",
-                crate::format::format_tokens(input.saturating_add(output))
+            segs.push((
+                format!(
+                    "压缩 {}",
+                    crate::format::format_tokens(input.saturating_add(output))
+                ),
+                StatusTone::Muted,
             ));
         }
     }
     if app.view.turn_count > 0 {
-        segs.push(format!("{} 轮", app.view.turn_count));
+        segs.push((format!("{} 轮", app.view.turn_count), StatusTone::Muted));
     }
-    segs.push(app.view.session_duration_str());
+    segs.push((app.view.session_duration_str(), StatusTone::Muted));
     // 钟点放**最后**：它是背景信息，窄屏下先被剥。
-    segs.push(match &app.clock_now {
-        Some(fixed) => fixed.clone(),
-        None => crate::clock::now_hhmm(),
-    });
+    segs.push((
+        match &app.clock_now {
+            Some(fixed) => fixed.clone(),
+            None => crate::clock::now_hhmm(),
+        },
+        StatusTone::Muted,
+    ));
+    segs
+}
 
-    // 取「能放下的最长前缀」= 逐段从尾部剥
+/// 能放下的最长**前缀**段数（至少 1）—— 「从尾部剥」的唯一实现，纯文本与上色渲染共用。
+fn status_fit(segs: &[(String, StatusTone)], width: usize) -> usize {
     for k in (1..=segs.len()).rev() {
-        let candidate = segs[..k].join(" · ");
-        if display_width(&candidate) <= width {
-            return candidate;
+        let mut total = 0usize;
+        for (i, (text, _)) in segs[..k].iter().enumerate() {
+            if i > 0 {
+                total += display_width(STATUS_SEP);
+            }
+            total += display_width(text);
+        }
+        if total <= width {
+            return k;
         }
     }
-    segs[0].clone() // 连首段都放不下：原样交给终端裁
+    1 // 连首段都放不下：原样交给终端裁
 }
 
 /// transcript → 完整带样式的文本（**不做 wrap**）—— **仅测试用**：视窗化渲染的等价性用例拿它当参考路径。
@@ -1360,6 +1460,10 @@ fn push_tool_lines(
     let text = crate::breakpoints::with_cjk_breakpoints(&text);
     let rows = wrap_limited(&text, budget, max_rows);
     let last = rows.len().saturating_sub(1);
+    // 工具名用 `code`（与行内码同色）区分层次；摘要与 `✓` / `✗` 的分色不变。
+    let name_style = Style::default().fg(palette.code);
+    let mut ni = 0usize;
+    let name_chars: Vec<char> = name.chars().collect();
     for (i, row) in rows.into_iter().enumerate() {
         // 首行 `⏺ `，续行用等宽空白对齐 —— 缩进与续行对齐都不依赖制表符。
         let prefix = if i == 0 {
@@ -1367,10 +1471,15 @@ fn push_tool_lines(
         } else {
             format!("{indent}{}", " ".repeat(head_cols))
         };
-        let mut spans = vec![
-            Span::styled(prefix, action_style),
-            Span::styled(row, action_style),
-        ];
+        let mut spans = vec![Span::styled(prefix, action_style)];
+        // 工具名是正文前缀，按字符序对齐消耗（折行会抽掉断点处空白，不能改用列号直接切）。
+        let (head, tail) = split_name_prefix(&row, &name_chars, &mut ni);
+        if !head.is_empty() {
+            spans.push(Span::styled(head, name_style));
+        }
+        if !tail.is_empty() {
+            spans.push(Span::styled(tail, action_style));
+        }
         // 标记落在**末行**行尾：两行时它也跟着走，不会停在半截内容后。
         if i == last {
             spans.push(Span::raw(" ".repeat(TOOL_MARK_GAP)));
@@ -1390,12 +1499,32 @@ fn push_tool_lines(
     }
 }
 
-/// `Error` 变体：`Error: ` 行首 + `fg` 正文，续行对齐。
+/// 把一行正文拆成「工具名部分 / 其余」：`ni` 是已消耗的名字字符游标（跨行累计）；
+/// 零宽断点不推进游标（它不占字符位）。名字用完后整行归后者。
+fn split_name_prefix(row: &str, name_chars: &[char], ni: &mut usize) -> (String, String) {
+    let mut head = String::new();
+    let mut tail = String::new();
+    for ch in row.chars() {
+        if *ni < name_chars.len() && (name_chars[*ni] == ch || ch == '\u{200B}') {
+            if name_chars[*ni] == ch {
+                *ni += 1;
+            }
+            head.push(ch);
+        } else {
+            tail.push(ch);
+        }
+    }
+    (head, tail)
+}
+
+/// `Error` 变体：`▌` 竖线（每行都有，续行才看得出哪块是报错）+ `Error: ` 行首 + `fg` 正文。
 fn push_error_lines(out: &mut Vec<Line<'static>>, s: &str, palette: Palette) {
+    let bar = Style::default().fg(palette.fail);
     for (i, part) in s.split('\n').enumerate() {
         let prefix = if i == 0 { "Error: " } else { "  " };
         out.push(Line::from(vec![
-            Span::styled(prefix, Style::default().fg(palette.fail)),
+            Span::styled("▌", bar),
+            Span::styled(prefix, bar),
             Span::styled(part.to_string(), Style::default().fg(palette.fg)),
         ]));
     }
@@ -2926,7 +3055,7 @@ mod tests {
         assert!(!text.ends_with(" · "), "不得留下空尾段：{text}");
     }
 
-    /// 有目标时显示 `[goal] 已用/上限 文字`，且位置在 model 之前。
+    /// 有目标时显示 `[goal] 已用/上限 文字`，且位置在 agent / model 之后。
     #[test]
     fn goal_segment_shows_progress() {
         let view = CodingView {
@@ -2941,10 +3070,18 @@ mod tests {
         let text = status_text(&app, 200);
         assert!(text.contains("[goal] 3/200"), "要显示已用/上限：{text}");
         assert!(text.contains("修好 flaky 测试"), "要显示目标文字：{text}");
-        // 剥尾顺序：`[goal]` 在 model 之前 ⇒ 窄屏先丢 model，goal 还留着。
-        let goal_only = "⏸ Ready · [goal] 3/200 修好 flaky 测试";
-        let narrow = status_text(&app, display_width(goal_only));
-        assert_eq!(narrow, goal_only, "goal 比 model 晚被剥：{narrow}");
+        // 剥尾顺序：goal 排在 agent / model 之后 ⇒ 窄屏先丢 goal，agent 还留着。
+        let agent_only = "⏸ Ready · agent general";
+        let narrow = status_text(&app, display_width(agent_only));
+        assert_eq!(narrow, agent_only, "agent 比 goal 晚被剥：{narrow}");
+        assert!(
+            status_text(
+                &app,
+                display_width("⏸ Ready · agent general · deepseek-chat")
+            )
+            .ends_with("deepseek-chat"),
+            "model 也比 goal 晚被剥"
+        );
     }
 
     /// 超长多字节中文目标按**显示列**（字符边界）截断并补 `…`；样本用 `1 个 ASCII 前缀 + 中文`，让「第 24 个字节」落在汉字中间（纯中文样本恰好是 char 边界，那种变异会悄悄漏过）。
@@ -2999,7 +3136,7 @@ mod tests {
         assert!(!text.contains(" ·  · "), "不得留下空段：{text}");
     }
 
-    /// 有角色时角色段在 `[goal]` 后、model 前；窄屏先丢 model、角色段还留着。
+    /// 角色段紧跟首段、在 model 前；窄屏先丢 model，角色段还留着。
     #[test]
     fn agent_segment_sits_between_goal_and_model() {
         let view = CodingView {
@@ -3028,10 +3165,11 @@ mod tests {
         let goal_at = text.find("[goal] 3/200").expect("应有 goal 段");
         let agent_at = text.find("agent reviewer").expect("应有 agent 段");
         let model_at = text.find("deepseek-chat").expect("应有 model 段");
-        assert!(goal_at < agent_at && agent_at < model_at, "段序错：{text}");
+        assert!(agent_at < model_at, "角色段在 model 前：{text}");
+        assert!(model_at < goal_at, "goal 在 agent / model 之后：{text}");
 
-        // `[goal]` 与 model 之间就是角色段 ⇒ 只到 agent 的宽度下 model 已被剥掉、agent 还在。
-        let up_to_agent = "⏸ Ready · [goal] 3/200 修好 flaky 测试 · agent reviewer";
+        // 角色段紧跟在首段之后 ⇒ 只到 agent 的宽度下 model 已被剥掉、agent 还在。
+        let up_to_agent = "⏸ Ready · agent reviewer";
         let narrow = status_text(&app, display_width(up_to_agent));
         assert_eq!(narrow, up_to_agent, "角色段比 model 晚被剥：{narrow}");
     }
@@ -3184,6 +3322,210 @@ mod tests {
                 n + 1
             );
         }
+    }
+
+    /// 状态行分段上色的影子：各段 fg 取自对应槽位（与 `status_text` 共用同一份 `status_segments`）。
+    #[test]
+    fn test_draw_status_colors_segments_by_tone() {
+        let mut app = app_with(CodingView {
+            cache_tokens: Some((900, 100)),
+            cache_hit_pct: Some(90),
+            total_input_tokens: 1_200,
+            total_output_tokens: 345,
+            goal: Some(GoalView {
+                text: "修好测试".to_string(),
+                turns: 1,
+                cap: 10,
+            }),
+            ..CodingView::for_test()
+        });
+        app.is_turning = true;
+        app.working_dot = 0;
+        let palette = chrome(&app);
+        let buf = {
+            let backend = TestBackend::new(200, 20);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| ui(f, &mut app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let y = buf.area().height - 1;
+        let rows = buffer_rows(&buf);
+        let row = rows[y as usize].clone();
+        let colors: Vec<Option<ratatui::style::Color>> = (0..buf.area().width)
+            .map(|x| buf[(x, y)].style().fg)
+            .collect();
+        let distinct: std::collections::HashSet<String> =
+            colors.iter().map(|c| format!("{c:?}")).collect();
+        assert!(
+            distinct.len() >= 3,
+            "状态行必须分段上色（至少 3 种前景）：{distinct:?}\n{row}"
+        );
+        let col_of = |needle: &str| display_width(&row[..row.find(needle).expect(needle)]);
+        assert_eq!(
+            colors[col_of("⏳")],
+            Some(palette.accent),
+            "Working 段取 accent：{row}"
+        );
+        assert_eq!(
+            colors[col_of("agent ")],
+            Some(palette.user),
+            "agent 段取 user：{row}"
+        );
+        assert_eq!(
+            colors[col_of("缓存 90%")],
+            Some(palette.ok),
+            "高命中率缓存段取 ok：{row}"
+        );
+        assert_eq!(
+            colors[col_of("[goal]")],
+            Some(palette.info),
+            "goal 段取 info：{row}"
+        );
+    }
+
+    /// 低命中率缓存段取 `warn`；空闲态首段回落 `muted`。
+    #[test]
+    fn test_draw_status_cache_warn_and_idle_muted() {
+        let app = app_with(CodingView {
+            cache_tokens: Some((100, 900)),
+            cache_hit_pct: Some(10),
+            total_input_tokens: 10,
+            total_output_tokens: 5,
+            ..CodingView::for_test()
+        });
+        let palette = chrome(&app);
+        let segs = status_segments(&app);
+        let tone_of = |needle: &str| {
+            segs.iter()
+                .find(|(t, _)| t.contains(needle))
+                .map(|(_, tone)| tone.style(palette).fg)
+                .unwrap_or(None)
+        };
+        assert_eq!(tone_of("Ready"), Some(palette.muted), "空闲首段取 muted");
+        assert_eq!(tone_of("缓存"), Some(palette.warn), "低命中率取 warn");
+        assert_eq!(tone_of("压缩"), None, "无该段时取不到");
+    }
+
+    /// 回合中 Input 边框上 `accent`，空闲时不上（回到终端默认前景）。
+    #[test]
+    fn test_input_border_accent_only_while_turning() {
+        let palette = ThemeKind::default().palette();
+        let mut app = app_with(CodingView::for_test());
+        let border_fg = |app: &mut App| {
+            let buf = {
+                let backend = TestBackend::new(80, 20);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal.draw(|f| ui(f, app)).unwrap();
+                terminal.backend().buffer().clone()
+            };
+            let rows = buffer_rows(&buf);
+            let y = rows
+                .iter()
+                .position(|r| r.contains(" Input "))
+                .expect("Input 标题行");
+            buf[(0, y as u16)].style().fg
+        };
+        // 空闲时边框不上 `border_style` ⇒ 取（继承自整屏铺色的）`Reset`，不是 `accent`。
+        assert_eq!(border_fg(&mut app), Some(ratatui::style::Color::Reset));
+        app.is_turning = true;
+        assert_eq!(
+            border_fg(&mut app),
+            Some(palette.accent),
+            "回合中边框上 accent"
+        );
+    }
+
+    /// 有子任务在跑时 Running 框边框上 `accent`；空态回到 `muted`。
+    #[test]
+    fn test_running_section_border_accent_when_active() {
+        let palette = ThemeKind::default().palette();
+        let border_fg = |panel: PanelView| {
+            let view = sidebar_view(panel);
+            let buf = sidebar_buffer(30, 20, Rect::new(0, 0, 30, 20), &view, palette);
+            let rows = buffer_rows(&buf);
+            let y = rows
+                .iter()
+                .position(|r| r.contains(" Running "))
+                .expect("Running 标题行");
+            buf[(0, y as u16)].style().fg
+        };
+        assert_eq!(border_fg(PanelView::default()), Some(palette.muted));
+        assert_eq!(
+            border_fg(PanelView {
+                running: vec![crate::view::RunningLine {
+                    handle: "sa1".into(),
+                    label: "review".into(),
+                }],
+                running_hidden: 0,
+                ..PanelView::default()
+            }),
+            Some(palette.accent),
+            "有子任务在跑 ⇒ 边框 accent"
+        );
+    }
+
+    /// 工具行分层：工具名 `code`、摘要 `muted`、`✓` 仍 `ok`。
+    #[test]
+    fn test_tool_name_uses_code_and_summary_uses_muted() {
+        let palette = ThemeKind::default().palette();
+        let mut out: Vec<Line<'static>> = Vec::new();
+        push_non_assistant(
+            &mut out,
+            &TranscriptLine::Tool {
+                id: ToolCallId("c1".into()),
+                name: "bash".into(),
+                summary: "ls -la".into(),
+                result: None,
+                success: true,
+            },
+            80,
+            true,
+            palette,
+        );
+        let name: Vec<_> = out[0]
+            .spans
+            .iter()
+            .filter(|s| s.content == "bash")
+            .collect();
+        assert_eq!(name.len(), 1, "工具名应单独成 span：{:?}", out[0].spans);
+        assert_eq!(name[0].style.fg, Some(palette.code), "工具名取 code");
+        let summary: Vec<_> = out[0]
+            .spans
+            .iter()
+            .filter(|s| s.content.contains("ls -la"))
+            .collect();
+        assert!(!summary.is_empty(), "摘要应在：{:?}", out[0].spans);
+        assert!(
+            summary.iter().all(|s| s.style.fg == Some(palette.muted)),
+            "摘要取 muted：{summary:?}"
+        );
+        let mark: Vec<_> = out[0].spans.iter().filter(|s| s.content == "✓").collect();
+        assert_eq!(mark[0].style.fg, Some(palette.ok), "✓ 仍取 ok");
+    }
+
+    /// 错行每行都有 `▌` 竖线（续行才能看出报错块范围），正文仍 `fg`。
+    #[test]
+    fn test_error_lines_have_left_bar() {
+        let palette = ThemeKind::default().palette();
+        let mut out: Vec<Line<'static>> = Vec::new();
+        push_non_assistant(
+            &mut out,
+            &TranscriptLine::Error("第一行\n第二行".into()),
+            80,
+            true,
+            palette,
+        );
+        assert_eq!(out.len(), 2);
+        for (i, line) in out.iter().enumerate() {
+            assert_eq!(line.spans[0].content, "▌", "第 {i} 行缺竖线");
+            assert_eq!(line.spans[0].style.fg, Some(palette.fail));
+            assert_eq!(
+                line.spans.last().unwrap().style.fg,
+                Some(palette.fg),
+                "第 {i} 行正文仍取 fg"
+            );
+        }
+        assert_eq!(out[1].spans[1].content, "  ", "续行对箐前缀不变");
     }
 
     // ---- 输入区光标定位（T9） ----
@@ -4222,11 +4564,12 @@ mod tests {
             "失败结果首行应取 `fail`"
         );
 
-        // `Error: ` 前缀 → `fail`
+        // `Error: ` 前缀 → `fail`（行首还多一根 `fail` 色竖线）
         let err = lines(&TranscriptLine::Error("坏了".into()));
-        assert_eq!(err[0].spans[0].content, "Error: ");
+        assert_eq!(err[0].spans[0].content, "▌");
+        assert_eq!(err[0].spans[1].content, "Error: ");
         assert_eq!(
-            first_fg(&err),
+            err[0].spans[1].style.fg,
             Some(palette.fail),
             "`Error: ` 前缀应取 `fail`"
         );
@@ -4946,7 +5289,13 @@ mod tests {
                 "h={h}：实测三格高应是 [0|1, 0, 4]"
             );
             // 不 panic 即第一个断言；缓冲宽仍恒为 W。
-            let buf = sidebar_buffer(W, h, Rect::new(0, 0, W, h), &sidebar_view(panel.clone()), palette);
+            let buf = sidebar_buffer(
+                W,
+                h,
+                Rect::new(0, 0, W, h),
+                &sidebar_view(panel.clone()),
+                palette,
+            );
             assert_eq!(buf.area().width, W, "h={h}：缓冲宽不得被写变形");
             assert_eq!(buf.area().height, h, "h={h}：缓冲高不得被写变形");
         }

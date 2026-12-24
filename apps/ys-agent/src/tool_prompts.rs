@@ -2,7 +2,7 @@
 
 use ys_tool::{Gate, GuidelineBlock, Scope, ToolPrompt};
 
-use crate::prompt::{SUBAGENT_LIST_DESCRIPTION, SUBAGENT_SEND_DESCRIPTION};
+use crate::prompt::{SUBAGENT_AWAIT_DESCRIPTION, SUBAGENT_LIST_DESCRIPTION, SUBAGENT_SEND_DESCRIPTION};
 
 /// guideline 块的**全局位次**。升序即渲染序；`slot` 一变前缀字节就变（故用命名常量 —— 插一块到中间会重编号整表）。
 pub(crate) mod slot {
@@ -56,6 +56,8 @@ pub(crate) mod slot {
     pub(crate) const SUBAGENT_LIST: u16 = 23;
     /// `subagent_send`：给仍在跑的子 agent 插话。
     pub(crate) const SUBAGENT_SEND: u16 = 24;
+    /// `subagent_await`：派发后无事可做就声明等待，不轮询。
+    pub(crate) const SUBAGENT_AWAIT: u16 = 27;
 
     /// `todo` 清单 —— 父表追加段倒数第二位（在 `subagent_send` 之后）。
     pub(crate) const TODO_MAINTAIN: u16 = 25;
@@ -376,6 +378,15 @@ fn subagent_steer_prompts() -> Vec<ToolPrompt> {
                      用 subagent_async 返回的 handle 指定它（如 `sa3.2`）。你的消息在它下一个轮次\
                      边界才到达，不是立刻，也不会打断它正在跑的工具。措辞不限，但它永远\
                      不能代替派发新工作",
+                ],
+            ),
+        ]),
+        ToolPrompt::new("subagent_await", SUBAGENT_AWAIT_DESCRIPTION).with_guidelines(vec![
+            this_tool(
+                slot::SUBAGENT_AWAIT,
+                &[
+                    "派发后自己无事可做就调 subagent_await，然后结束本回合；不要轮询\
+                     subagent_list / git status / 子 agent 产物文件。结果全部送达后 harness 会自动起新回合",
                 ],
             ),
         ]),

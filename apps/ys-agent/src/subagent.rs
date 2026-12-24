@@ -1,6 +1,6 @@
 //! subagent 派发：子事件只进本地 `CollectingSink`、不进父事件流，子表 = 父表去掉 `subagent`，结果 = 硬截断摘要 + 产物路径 + `StopReason`；形态见 [ADR-0022](../../../docs/adr/0022-subagent-dispatch.md)，落地裁定见 [ADR-0029](../../../docs/adr/0029-subagent-landing-decisions.md)。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -218,6 +218,14 @@ struct PendingInner {
     generation: u64,
     /// 未送达的结果，**入表顺序**（最旧在前）。
     queue: Vec<PendingResult>,
+    /// `subagent_await` 的等待集合：核销完才允许追问链继续。
+    parked: Option<ParkState>,
+}
+
+/// 一次声明式等待的会话归属与未核销句柄（升序）。
+struct ParkState {
+    session: String,
+    handles: BTreeSet<String>,
 }
 
 impl PendingResults {
@@ -249,9 +257,10 @@ impl PendingResults {
     /// 交付一条结果：已绑定落点且属同一会话 ⇒ 直接进本回合边界源；未绑定或落点属别的会话 ⇒ 留表（只算本会话名额）。返回 `true` = 已投出。
     fn deliver(self: &Arc<Self>, session: &str, handle: String, message: Message) -> bool {
         // **先取落点、释放锁，再 push**：`push` 会唤醒等待者，持锁调外部代码是坏习惯。
-        let sink = {
+        let (sink, released) = {
             let mut inner = self.lock();
-            match inner.sink.clone() {
+            let released = Self::redeem_locked(&mut inner, session, &handle);
+            let sink = match inner.sink.clone() {
                 Some((bound, sink)) if bound == session => sink,
                 _ => {
                     // 未绑定（回合已结束 / 尚未开始）⇒ 留表，本会话下一回合补投。
@@ -277,10 +286,60 @@ impl PendingResults {
                     self.wake.notify_one();
                     return false;
                 }
-            }
+            };
+            (sink, released)
         };
         sink.push(Boundary::Deferred { handle, message });
+        if released {
+            self.wake.notify_one();
+        }
         true
+    }
+
+    /// 声明等待一组在跑句柄；空集合不置位，返回实际等待的句柄（升序）。
+    pub fn park(&self, session: &str, handles: Vec<String>) -> Vec<String> {
+        let set: BTreeSet<String> = handles.into_iter().collect();
+        if set.is_empty() {
+            return Vec::new();
+        }
+        let mut inner = self.lock();
+        let list: Vec<String> = set.iter().cloned().collect();
+        inner.parked = Some(ParkState {
+            session: session.to_string(),
+            handles: set,
+        });
+        list
+    }
+
+    /// 本会话是否仍在等待未核销的句柄。
+    pub fn is_parked(&self, session: &str) -> bool {
+        self.lock()
+            .parked
+            .as_ref()
+            .is_some_and(|p| p.session == session && !p.handles.is_empty())
+    }
+
+    /// 清掉本会话的等待状态（取消 / 用户新发言 / 会话切换时调用）。
+    pub fn clear_park(&self, session: &str) {
+        let mut inner = self.lock();
+        if inner.parked.as_ref().is_some_and(|p| p.session == session) {
+            inner.parked = None;
+        }
+    }
+
+    /// 核销一条已收场的句柄；集合空 ⇒ 解除等待并唤醒。返回 `true` = 本次核销解除了等待。
+    fn redeem_locked(inner: &mut PendingInner, session: &str, handle: &str) -> bool {
+        let Some(park) = inner.parked.as_mut() else {
+            return false;
+        };
+        if park.session != session || !park.handles.remove(handle) {
+            return false;
+        }
+        if park.handles.is_empty() {
+            inner.parked = None;
+            return true;
+        }
+        false
     }
 
     /// 该会话是否还有未投出的结果 —— [`notified`](Self::notified) 唤醒后的必要复核（permit 可能跨回合残留）。
@@ -288,9 +347,16 @@ impl PendingResults {
         self.lock().queue.iter().any(|p| p.session == session)
     }
 
-    /// 等到「有新结果入表」：只报**可能有**，消费端一律核对会话后再取。
+    /// 等到等待集合释放或新结果入表：只报「可能有」，消费端一律核对谓词后再动。
     pub async fn notified(&self) {
         self.wake.notified().await;
+    }
+
+    /// 等待本会话的 park 释放（headless 无回合外唤醒，故单等待者循环核对谓词）。
+    pub async fn wait_release(&self, session: &str) {
+        while self.is_parked(session) {
+            self.notified().await;
+        }
     }
 
     /// 取走该会话全部未投出的结果（当前回合的补投入口），按入表顺序；别的会话的条目原样留表。
@@ -1060,6 +1126,21 @@ impl SubagentSetup {
     /// 本会话是否有未投出的结果（唤醒后的复核口；别的会话的结果不算）。
     pub fn has_pending_results(&self) -> bool {
         self.results.has_pending(&self.session.get())
+    }
+
+    /// 本会话是否仍在等待 `subagent_await` 的句柄全部收场。
+    pub fn is_parked(&self) -> bool {
+        self.results.is_parked(&self.session.get())
+    }
+
+    /// 清掉本会话的等待状态（取消 / 用户新发言 / 会话切换时调用）。
+    pub fn clear_park(&self) {
+        self.results.clear_park(&self.session.get());
+    }
+
+    /// 等待本会话的等待集合释放（headless 追问循环用）。
+    pub async fn wait_release(&self) {
+        self.results.wait_release(&self.session.get()).await;
     }
 
     /// 造一份 runner（每回合一次 ⇒ 派发计数器天然 per-turn）。
@@ -2181,11 +2262,107 @@ impl Tool for SubagentSendTool {
     }
 }
 
+/// 声明式等待仍在跑的子 agent：不阻塞当前回合，只暂停追问链直到句柄全部收场。
+pub struct SubagentAwaitTool {
+    results: Arc<PendingResults>,
+}
+
+impl SubagentAwaitTool {
+    pub fn new(results: Arc<PendingResults>) -> Self {
+        Self { results }
+    }
+}
+
+#[async_trait]
+impl Tool for SubagentAwaitTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            "subagent_await",
+            crate::prompt::SUBAGENT_AWAIT_DESCRIPTION,
+            serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        )
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, _input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
+        let runner = ctx
+            .subagent
+            .ok_or_else(|| ToolError::Execution("本回合未挂载 subagent 能力".into()))?;
+        let live: Vec<String> = runner.live().into_iter().map(|(h, _)| h).collect();
+        let waited = self.results.park("", live);
+        if waited.is_empty() {
+            return Ok(ToolResult::text("当前没有在跑的子 agent，无需等待。", false));
+        }
+        Ok(ToolResult::text(
+            format!(
+                "已等待 {} 个子 agent：{}。追问链已暂停；结果全部送达后自动继续，也可直接发消息打断等待。",
+                waited.len(),
+                waited.join("、")
+            ),
+            false,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
     use ys_core::Role;
+
+    /// `subagent_await` 的空集合不置位，避免无在跑子 agent 时静默停摆。
+    #[test]
+    fn await_without_live_subagents_does_not_park() {
+        let results = PendingResults::default();
+        assert!(results.park("s1", Vec::new()).is_empty());
+        assert!(!results.is_parked("s1"));
+    }
+
+    /// 句柄集合核销：直投与入表两路都算，全部收场才解除；按会话隔离。
+    #[test]
+    fn park_releases_only_after_all_handles_and_both_deliver_paths() {
+        let results = Arc::new(PendingResults::default());
+        let waited = results.park("s1", vec!["sa1.2".into(), "sa1.1".into()]);
+        assert_eq!(waited, vec!["sa1.1", "sa1.2"], "句柄升序");
+        assert!(results.is_parked("s1"));
+
+        // ① 直投一路：绑定本会话落点后核销一个句柄，仍 park。
+        let sink = Arc::new(QueueBoundarySource::new());
+        let _binding = results.bind(sink.clone(), "s1");
+        assert!(results.deliver("s1", "sa1.1".into(), user_msg("done")));
+        assert!(results.is_parked("s1"), "还剩一个句柄");
+        assert!(sink.take().is_some());
+
+        // 别的会话的结果不得核销本会话的等待集合。
+        assert!(!results.deliver("s2", "sa1.2".into(), user_msg("other")));
+        assert!(results.is_parked("s1"), "跨会话不得核销");
+
+        // ② 入表一路：解绑后核销最后一个句柄 ⇒ 解除。
+        drop(_binding);
+        assert!(!results.deliver("s1", "sa1.2".into(), user_msg("last")));
+        assert!(!results.is_parked("s1"), "全部句柄收场后解除");
+        assert_eq!(results.take_pending("s1").len(), 1);
+    }
+
+    /// `SubagentAwaitTool` 无在跑子 agent 时返回明确提示、不置位。
+    #[tokio::test]
+    async fn subagent_await_tool_rejects_when_no_live_subagents() {
+        use ys_tool::{Tool, ToolContext};
+
+        let results = Arc::new(PendingResults::default());
+        let tool = SubagentAwaitTool::new(results.clone());
+        let ctx = ToolContext::new(None, PathBuf::from("."), PathBuf::from("."));
+        let out = tool.call(serde_json::json!({}), ctx).await.unwrap_err();
+        assert!(out.to_string().contains("未挂载 subagent 能力"));
+        assert!(!results.is_parked("s1"));
+    }
 
     /// 句柄 `sa{turn}.{n}`：回合段来自共享的回合号 ⇒ 不同回合的同序号派发不撞名。
     #[test]

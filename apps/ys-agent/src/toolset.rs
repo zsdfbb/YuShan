@@ -88,6 +88,7 @@ pub const APPENDED_TOOL_NAMES: &[&str] = &[
     "subagent_async",
     "subagent_list",
     "subagent_send",
+    "subagent_await",
     "todo",
     "remember",
 ];
@@ -841,12 +842,18 @@ pub(crate) mod tests {
         parent_specs.push(crate::subagent::SubagentAsyncTool::new().spec());
         parent_specs.push(crate::subagent::SubagentListTool::new().spec());
         parent_specs.push(crate::subagent::SubagentSendTool::new().spec());
+        parent_specs.push(
+            crate::subagent::SubagentAwaitTool::new(std::sync::Arc::new(
+                crate::subagent::PendingResults::default(),
+            ))
+            .spec(),
+        );
         parent_specs.push(ys_tools_todo::todo_tool(ys_tools_todo::TodoStore::open(None)).spec());
         parent_specs.push(remember_spec());
         assert_eq!(
             parent_specs.len(),
-            17,
-            "父表应为 17 元（11 基础 + bash_bg + subagent_async + subagent_list + subagent_send + todo + remember）"
+            18,
+            "父表应为 18 元（11 基础 + bash_bg + subagent_async + subagent_list + subagent_send + subagent_await + todo + remember）"
         );
         // 合同：父表不得含同步 `subagent`（只能用 `==` 精确比较，改 `contains` 会让断言恒真）。
         assert!(
@@ -854,7 +861,7 @@ pub(crate) mod tests {
             "同步 `subagent` 工具已删除，父表不得含它（子 agent 靠 `subagent_async` 派发）"
         );
         assert_eq!(
-            parent_specs[parent_specs.len() - 6..]
+            parent_specs[parent_specs.len() - 7..]
                 .iter()
                 .map(|spec| spec.name.as_str())
                 .collect::<Vec<&str>>(),
@@ -863,6 +870,7 @@ pub(crate) mod tests {
                 "subagent_async",
                 "subagent_list",
                 "subagent_send",
+                "subagent_await",
                 "todo",
                 "remember"
             ],
@@ -912,7 +920,7 @@ pub(crate) mod tests {
         );
         // 父表指纹锚：覆盖基础 11 元 + 追加段，补上 `fp_tools` 对追加段 schema 漂移的静默盲区（新值随 `subagent_async` 的 `agent` 字段契约）。
         assert_eq!(
-            fp_parent, 0xfb2da64b152c6b66_u64,
+            fp_parent, 0x693cd06ac06bf83fu64,
             "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
 
@@ -928,6 +936,7 @@ pub(crate) mod tests {
                 "subagent_async",
                 "subagent_list",
                 "subagent_send",
+                "subagent_await",
                 "todo",
                 "remember"
             ],

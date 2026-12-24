@@ -17,6 +17,7 @@ pub const APPENDED_ORDER: &[u16] = &[
     crate::subagent_plugin::ORDER_SUBAGENT_ASYNC,
     crate::subagent_plugin::ORDER_SUBAGENT_LIST,
     crate::subagent_plugin::ORDER_SUBAGENT_SEND,
+    crate::subagent_plugin::ORDER_SUBAGENT_AWAIT,
     ys_tools_todo::ORDER,
     ys_tools_memory::ORDER,
 ];
@@ -35,6 +36,8 @@ pub struct PluginInputs<'a> {
     pub web: &'a ys_tools_web::WebConfig,
     /// 清单真值（跨 `/new` 共享的同一份 `Arc`）。
     pub todo: &'a Arc<ys_tools_todo::TodoStore>,
+    /// 子 agent 结果投递表（`subagent_await` 与追问判据共享同一份）。
+    pub subagent_results: &'a Arc<crate::subagent::PendingResults>,
     /// 记忆真值 + 会话槽（开关关时为 `None`）。
     pub memory: Option<(
         &'a Arc<ys_tools_memory::MemoryStore>,
@@ -76,22 +79,26 @@ pub async fn fold_plugin_tools(inputs: PluginInputs<'_>) -> Result<PluginTools, 
     let basic_fiber = root
         .plugin(ys_tools_basic::plugin::BasicToolsPlugin::new(basic_input))
         .map_err(plugin_error)?;
+    let subagent_results = Arc::clone(inputs.subagent_results);
     let subagent_fiber = root
         .plugin(ys_plugin::fn_plugin(
             "subagent-tools",
             ys_plugin::Inject::require(TOOL_SINK_SERVICE),
-            |ctx| async move {
-                let sink = ctx.expect::<ToolSink>(TOOL_SINK_SERVICE)?;
-                for plugin in crate::subagent_plugin::subagent_tool_plugins() {
-                    let id = sink.contribute(plugin).map_err(|e| {
-                        ys_plugin::Error::PluginFailed {
-                            plugin: "subagent-tools".to_string(),
-                            source: Box::new(e),
-                        }
-                    })?;
-                    ctx.effect("tool contribution", Some(Box::new(move || id.dispose())))?;
+            move |ctx| {
+                let subagent_results = Arc::clone(&subagent_results);
+                async move {
+                    let sink = ctx.expect::<ToolSink>(TOOL_SINK_SERVICE)?;
+                    for plugin in crate::subagent_plugin::subagent_tool_plugins(subagent_results) {
+                        let id = sink.contribute(plugin).map_err(|e| {
+                            ys_plugin::Error::PluginFailed {
+                                plugin: "subagent-tools".to_string(),
+                                source: Box::new(e),
+                            }
+                        })?;
+                        ctx.effect("tool contribution", Some(Box::new(move || id.dispose())))?;
+                    }
+                    Ok(())
                 }
-                Ok(())
             },
         ))
         .map_err(plugin_error)?;
@@ -193,6 +200,7 @@ mod tests {
         let base = unique_dir("fold_eq");
         let web = offline_web(&base);
         let todo = ys_tools_todo::TodoStore::open(None);
+        let results = std::sync::Arc::new(crate::subagent::PendingResults::default());
         let memory = std::sync::Arc::new(ys_tools_memory::MemoryStore::open(&[]));
         let slot = ys_tool::SessionSlot::new("s");
         let probe = crate::toolset::probe_env(&base, &crate::toolset::ToolOpts::default());
@@ -204,6 +212,7 @@ mod tests {
             backgrounds: None,
             web: &web,
             todo: &todo,
+            subagent_results: &results,
             memory: Some((&memory, &slot)),
         })
         .await
@@ -249,8 +258,8 @@ mod tests {
             .collect();
         assert_eq!(
             subagent_names,
-            vec!["subagent_async", "subagent_list", "subagent_send"],
-            "追加段前三条与同步生产者同源"
+            vec!["subagent_async", "subagent_list", "subagent_send", "subagent_await"],
+            "追加段前四条与同步生产者同源"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -453,6 +462,7 @@ mod tests {
             backgrounds: None,
             web: &web,
             todo: &todo,
+            subagent_results: &std::sync::Arc::new(crate::subagent::PendingResults::default()),
             memory: None,
         })
         .await
@@ -506,6 +516,7 @@ mod tests {
                 crate::subagent_plugin::ORDER_SUBAGENT_ASYNC,
                 crate::subagent_plugin::ORDER_SUBAGENT_LIST,
                 crate::subagent_plugin::ORDER_SUBAGENT_SEND,
+                crate::subagent_plugin::ORDER_SUBAGENT_AWAIT,
                 ys_tools_todo::ORDER,
                 ys_tools_memory::ORDER,
             ]

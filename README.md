@@ -239,8 +239,7 @@ $ cargo clippy --all-targets && cargo fmt
 | 怎么贡献 | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 
 skill 不入本仓 —— 单一来源是 `JackCC/claude/skills`，装好后在 agent 里通过 `/` 调用；
-哪种任务用哪个、在本 runtime 下怎么落地（无 plan mode）见
-[`CONTRIBUTING.md`](CONTRIBUTING.md#用本项目自己开发)。
+哪种任务用哪个见根 [`AGENTS.md`](AGENTS.md)「工作约定」。
 
 ## 状态
 

@@ -23,7 +23,7 @@
 ## 构建与启动
 
 ```console
-$ ./scripts/cargo-build.sh build --release     # 别直接用 cargo build，见根 CONTRIBUTING「环境」
+$ ./scripts/cargo-build.sh build --release     # 别直接用 cargo build，见根 AGENTS.md「常用命令」
 $ ./target/release/ys-agent             # 交互式 TUI（默认）
 ```
 

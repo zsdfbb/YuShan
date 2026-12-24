@@ -328,6 +328,7 @@ mod tests {
                 .map(|s| ModelEntry {
                     provider: owner.clone(),
                     model: s.to_string(),
+                    display_name: None,
                     current: false,
                 })
                 .collect(),
@@ -653,6 +654,34 @@ mod tests {
         );
     }
 
+    /// 带展示名的候选：浮层按 `label()` 反解回条目，选中提交的 `model` 仍是裸 id。
+    #[test]
+    fn test_pick_model_with_display_name_submits_id() {
+        let view = CodingView {
+            available_models: vec![ModelEntry {
+                provider: Some("opencode-go".into()),
+                model: "hy4-flash".into(),
+                display_name: Some("Hy4.1 flash".into()),
+                current: false,
+            }],
+            ..CodingView::for_test()
+        };
+        let p = FakePrompter::with_answers(vec![Ok("opencode-go/hy4-flash (Hy4.1 flash)".into())]);
+
+        let outcome = resolve_prompt(PromptKind::PickModel, &p, &view).expect("应产出 Request");
+        assert_eq!(
+            outcome,
+            PromptOutcome::Request(Request::SetModel {
+                model: "hy4-flash".into(),
+                provider: Some("opencode-go".into()),
+            })
+        );
+        assert_eq!(
+            p.calls(),
+            vec!["select:Select model[opencode-go/hy4-flash (Hy4.1 flash)]".to_string()]
+        );
+    }
+
     /// 归属未知的条目（env 直连这类）：显示裸模型名，选中也不带 provider。
     #[test]
     fn test_pick_model_without_provider_yields_none() {
@@ -660,6 +689,7 @@ mod tests {
             available_models: vec![ModelEntry {
                 provider: None,
                 model: "gw/model".into(),
+                display_name: None,
                 current: true,
             }],
             ..CodingView::for_test()

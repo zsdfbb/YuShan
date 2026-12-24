@@ -54,22 +54,31 @@ pub struct SkillEntry {
 pub struct ModelEntry {
     pub provider: Option<String>,
     pub model: String,
+    /// 厂商目录里的展示名（可选）：仅用于浮层显示与筛选，请求仍用 `model` 这个 id。
+    pub display_name: Option<String>,
     /// 当前正在跑的那一条。**唯一写者**是 app 侧的 `build_view`（据接线器持有的 model）。
     pub current: bool,
 }
 
 impl ModelEntry {
-    /// 浮层里的显示串 —— **它同时是反解的契约**：有归属 → `provider/model`，无归属 → 裸 `model`，`current` → 追加 ` [current]`。
+    /// 浮层里的显示串 —— **它同时是反解的契约**：`provider/model` 或裸 `model`，有展示名时并列 `(name)`，`current` → 追加 ` [current]`。
     pub fn label(&self) -> String {
-        let base = match &self.provider {
+        let mut base = match &self.provider {
             Some(p) => format!("{p}/{}", self.model),
             None => self.model.clone(),
         };
-        if self.current {
-            format!("{base} [current]")
-        } else {
-            base
+        if let Some(name) = self.display_name.as_deref().map(str::trim)
+            && !name.is_empty()
+            && name != self.model
+        {
+            base.push_str(" (");
+            base.push_str(name);
+            base.push(')');
         }
+        if self.current {
+            base.push_str(" [current]");
+        }
+        base
     }
 }
 
@@ -420,6 +429,7 @@ impl CodingView {
             available_models: vec![ModelEntry {
                 provider: Some("deepseek".into()),
                 model: "deepseek-chat".into(),
+                display_name: None,
                 current: true,
             }],
             total_input_tokens: 0,
@@ -596,6 +606,7 @@ mod tests {
         let with_provider = ModelEntry {
             provider: Some("deepseek".into()),
             model: "deepseek-chat".into(),
+            display_name: None,
             current: false,
         };
         assert_eq!(with_provider.label(), "deepseek/deepseek-chat");
@@ -603,6 +614,7 @@ mod tests {
         let unowned = ModelEntry {
             provider: None,
             model: "gw/model".into(),
+            display_name: None,
             current: false,
         };
         assert_eq!(unowned.label(), "gw/model", "归属未知 ⇒ 裸模型名");
@@ -613,6 +625,28 @@ mod tests {
         };
         assert_eq!(current.label(), "deepseek/deepseek-chat [current]");
         assert_ne!(current.label(), with_provider.label(), "[current] 必须可辨");
+
+        let named = ModelEntry {
+            provider: Some("opencode-go".into()),
+            model: "hy4-flash".into(),
+            display_name: Some("Hy4.1 flash".into()),
+            current: true,
+        };
+        assert_eq!(
+            named.label(),
+            "opencode-go/hy4-flash (Hy4.1 flash) [current]",
+            "展示名与 id 并列，且都在筛选串里"
+        );
+
+        let same_name = ModelEntry {
+            display_name: Some("deepseek-chat".into()),
+            ..with_provider.clone()
+        };
+        assert_eq!(
+            same_name.label(),
+            with_provider.label(),
+            "展示名与 id 相同则不重复"
+        );
     }
 
     /// 没有目标时状态行不该出现 `[goal]` 段 —— `Default` 必须是 `None`。

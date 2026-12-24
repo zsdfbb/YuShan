@@ -139,10 +139,10 @@ Agent.set_model()
 
 **/model（无参数）—— 已按 as-built 修订（见 `docs/design-final/coding-agent-tui.md` M4/M9/M20）：**
 ```
-registry.models_for_provider(每个已登录 provider) → 该 provider 拉到的 /v1/models 目录（拉不到就是空，无静态回退）
-env 直连（provider 无名）→ registry.models_for_base(YUSHAN_API_BASE) 的目录
+registry.catalog_entries_for_provider(每个已登录 provider) → 该 provider 拉到的 /v1/models 目录（拉不到就是空，无静态回退）
+env 直连（provider 无名）→ registry.catalog_entries_for_base(cfg.api_base) 的目录
 build_view：候选 = 各 provider 并集，**按 (provider, model) 去重**（同名 id 各占一行）+ 当前正在跑的模型
-浮层：每条显示 `provider/model`（归属未知则裸名，当前那条缀 `[current]`），**可输入筛选**
+浮层：每条显示 `provider/model`，有厂商展示名时并列 `(name)`（归属未知则裸名，当前那条缀 `[current]`），**可输入筛选（id 与展示名都能搜到）**
 Prompter::select → 选中项的显示串 → 用 ModelEntry::label 反解回条目
 Request::SetModel { model, provider }  → 归属显式带上，**不再反查**
 capabilities::set_model → 归属不同则连 api_base/api_key/provider 一起切 → build_model() → Wiring::set_model()

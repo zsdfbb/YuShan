@@ -30,7 +30,7 @@ pub struct ProviderInfo {
     pub optional_api_key: bool,
     /// 该端点能给出模型名的方式（见 [`CatalogSource`]）。
     pub catalog: CatalogSource,
-    /// `/model` 候选与 `/login` 起始模型最多取目录的多少条（`None` = 全部）；厂商目录是**全量**模型表（含多代已过时模型），而服务端返回顺序本身即优先级（当代在前），取前 N 条即可只展示当代模型。只作用于**展示**（[`ProviderRegistry::models_for_provider`]）—— [`ProviderRegistry::model_cache`] 本体始终是全量目录。
+    /// `/model` 候选与 `/login` 起始模型最多取目录的多少条（`None` = 全部）；厂商目录是**全量**模型表（含多代已过时模型），而服务端返回顺序本身即优先级（当代在前），取前 N 条即可只展示当代模型。只作用于**展示**（[`ProviderRegistry::catalog_entries_for_provider`]）—— [`ProviderRegistry::model_cache`] 本体始终是全量目录。
     pub catalog_limit: Option<usize>,
     /// 该 provider 的目录**过滤规则**（`None` = 不过滤，绝大多数端点）：决定一个条目能否留在目录里。厂商目录会把本仓打不通的模型混进来（MiMo 的语音模型、zen 的 `/responses`/`/messages`/`images` 模型），它们在 `/chat/completions` 上必然报错，故过滤**作用在目录进缓存之前** —— `/login` 的起始模型取目录第一条，只在展示层过滤的话登录后仍是那个用不了的模型。
     pub catalog_filter: Option<CatalogFilter>,
@@ -542,8 +542,17 @@ impl ProviderRegistry {
         }
     }
 
-    /// 该 provider 的**展示用**候选模型 id（未拉到 ⇒ 空），最多 `catalog_limit` 条。**只截断展示这条路径**：窗口查询与归属反查直接读全量 [`Self::model_cache`]，否则用户手敲一个不在前 N 条里的模型名时窗口会退回默认值，导致该压缩时不压缩。模型名只有目录一个来源，**不做静态回退**。
+    /// 同 [`Self::catalog_entries_for_provider`]，只要 id —— **仅测试用**（生产展示路径需保留厂商展示名）。
+    #[cfg(test)]
     pub fn models_for_provider(&self, name: &str) -> Vec<String> {
+        self.catalog_entries_for_provider(name)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// 该 provider 的展示用候选 `(id, 厂商展示名)`（未拉到 ⇒ 空），最多 `catalog_limit` 条；展示名未报则为 `None`。**只截断展示这条路径**：窗口查询与归属反查直接读全量 [`Self::model_cache`]，否则用户手敲一个不在前 N 条里的模型名时窗口会退回默认值，导致该压缩时不压缩。模型名只有目录一个来源，**不做静态回退**。
+    pub fn catalog_entries_for_provider(&self, name: &str) -> Vec<(String, Option<String>)> {
         let base = self
             .auth_store
             .get(name)
@@ -551,7 +560,7 @@ impl ProviderRegistry {
             .or_else(|| self.find_provider(name).map(|p| p.api_base.clone()));
         let limit = self.find_provider(name).and_then(|p| p.catalog_limit);
         let models = base
-            .map(|base| self.models_for_base(&base))
+            .map(|base| self.catalog_entries_for_base(&base))
             .unwrap_or_default();
         match limit {
             Some(n) => models.into_iter().take(n).collect(),
@@ -559,11 +568,25 @@ impl ProviderRegistry {
         }
     }
 
-    /// 某个 `api_base` 的目录（env 直连没有 provider 名，按 base 取）。
+    /// 同 [`Self::catalog_entries_for_base`]，只要 id —— **仅测试用**。
+    #[cfg(test)]
     pub fn models_for_base(&self, api_base: &str) -> Vec<String> {
+        self.catalog_entries_for_base(api_base)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// 某个 `api_base` 的展示用候选 `(id, 厂商展示名)`（env 直连没有 provider 名，按 base 取）；展示名未报则为 `None`。
+    pub fn catalog_entries_for_base(&self, api_base: &str) -> Vec<(String, Option<String>)> {
         self.model_cache
             .get(cache_key(api_base))
-            .map(|models| models.iter().map(|m| m.id.clone()).collect())
+            .map(|models| {
+                models
+                    .iter()
+                    .map(|m| (m.id.clone(), m.name.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -1373,6 +1396,49 @@ mod tests {
             "窗口查询走全量目录，否则 202752 会被当成兜底 1M"
         );
         assert_eq!(reg.catalog_context_window("glm-alias-b"), Some(65_536));
+    }
+
+    /// `catalog_entries_for_provider` 保留目录里的展示名，并沿用 `catalog_limit`；`models_for_provider` 仍是纯 id。
+    #[test]
+    fn test_catalog_entries_keep_display_name_and_limit() {
+        let mut reg = ProviderRegistry::new();
+        reg.seed_cached_catalog(
+            "https://opencode.ai/zen/go/v1",
+            &[
+                ApiModel {
+                    id: "hy4-flash".into(),
+                    owned_by: None,
+                    name: Some("Hy4.1 flash".into()),
+                    context_window: None,
+                    kind: None,
+                    api: None,
+                },
+                ApiModel {
+                    id: "hy4".into(),
+                    owned_by: None,
+                    name: None,
+                    context_window: None,
+                    kind: None,
+                    api: None,
+                },
+            ],
+        );
+        assert_eq!(
+            reg.catalog_entries_for_provider("opencode-go"),
+            vec![
+                ("hy4-flash".into(), Some("Hy4.1 flash".into())),
+                ("hy4".into(), None),
+            ]
+        );
+        assert_eq!(
+            reg.models_for_provider("opencode-go"),
+            vec!["hy4-flash".to_string(), "hy4".to_string()]
+        );
+        assert_eq!(
+            reg.catalog_entries_for_provider("glm").len(),
+            reg.models_for_provider("glm").len(),
+            "展示上限仍生效"
+        );
     }
 
     /// `catalog_limit` 为 `None` 的 provider 全量返回：展示上限是**按 provider 的元数据**，不是全局行为。

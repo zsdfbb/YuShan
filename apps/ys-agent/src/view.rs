@@ -31,31 +31,6 @@ pub fn build_view(
 ) -> CodingView {
     let logged_in = registry.logged_in_providers();
 
-    // `/model` 候选 = 所有已登录 provider 已拉到的目录，**去重键是 `(provider, model)` 而非 `model`**（网关会转售别家模型的同名 id，按 id 去重会把其中一条吃掉）；**没有静态回退**（写死的名字必然过时，选中即 400）。
-    let mut available_models: Vec<ModelEntry> = Vec::new();
-    for name in &logged_in {
-        for id in registry.models_for_provider(name) {
-            push_model(&mut available_models, Some(name.clone()), id, false);
-        }
-    }
-    if cfg.provider.is_none()
-        && let Some(base) = cfg.api_base.as_deref()
-    {
-        for id in registry.models_for_base(base) {
-            push_model(&mut available_models, None, id, false);
-        }
-    }
-
-    // **当前在跑的模型必须在候选里**（否则切走就选不回来）；取据是接线器实际持有的 model 而非 auth entry 的 `model`（后者是 `/login` 时的快照），归属取 `cfg.provider` 权威值而非 `provider_for_model` 反查（那会遍历 `HashMap`，同名 id 反查到任一家）。
-    let running = wiring.model_id().map(String::from);
-    for m in [running.clone(), Some(cfg.model.clone())]
-        .into_iter()
-        .flatten()
-    {
-        let current = running.as_deref() == Some(m.as_str());
-        push_model(&mut available_models, cfg.provider.clone(), m, current);
-    }
-
     CodingView {
         cwd: cfg.cwd.clone(),
         provider: cfg.provider.clone(),
@@ -84,7 +59,7 @@ pub fn build_view(
                 is_url: spec.is_url,
             })
             .collect(),
-        available_models,
+        available_models: available_models(cfg, wiring, registry),
         total_input_tokens: stats.total_input_tokens,
         total_output_tokens: stats.total_output_tokens,
         // 缓存三态在此拍定：`cache_reported == false` ⇒ `None`（显示 `-`），`Some` 里的真 0 原样透传。
@@ -254,8 +229,42 @@ pub fn agent_view(cfg: &Config, roles: &[crate::roles::RoleDef]) -> ys_tui_codin
     }
 }
 
+/// `/model` 候选 = 所有已登录 provider 已拉到的目录，**去重键是 `(provider, model)` 而非 `model`**（网关会转售别家模型的同名 id，按 id 去重会把其中一条吃掉）；**没有静态回退**（写死的名字必然过时，选中即 400）。
+fn available_models(cfg: &Config, wiring: &Wiring, registry: &ProviderRegistry) -> Vec<ModelEntry> {
+    let mut out: Vec<ModelEntry> = Vec::new();
+    for name in registry.logged_in_providers() {
+        for (id, display_name) in registry.catalog_entries_for_provider(&name) {
+            push_model(&mut out, Some(name.clone()), id, display_name, false);
+        }
+    }
+    if cfg.provider.is_none()
+        && let Some(base) = cfg.api_base.as_deref()
+    {
+        for (id, display_name) in registry.catalog_entries_for_base(base) {
+            push_model(&mut out, None, id, display_name, false);
+        }
+    }
+
+    // **当前在跑的模型必须在候选里**（否则切走就选不回来）；取据是接线器实际持有的 model 而非 auth entry 的 `model`（后者是 `/login` 时的快照），归属取 `cfg.provider` 权威值而非 `provider_for_model` 反查（那会遍历 `HashMap`，同名 id 反查到任一家）。
+    let running = wiring.model_id().map(String::from);
+    for m in [running.clone(), Some(cfg.model.clone())]
+        .into_iter()
+        .flatten()
+    {
+        let current = running.as_deref() == Some(m.as_str());
+        push_model(&mut out, cfg.provider.clone(), m, None, current);
+    }
+    out
+}
+
 /// 往 `/model` 候选里加一条：按 `(provider, model)` 判重，重复时只升 `current` 标记、不新增行。
-fn push_model(out: &mut Vec<ModelEntry>, provider: Option<String>, model: String, current: bool) {
+fn push_model(
+    out: &mut Vec<ModelEntry>,
+    provider: Option<String>,
+    model: String,
+    display_name: Option<String>,
+    current: bool,
+) {
     if model.is_empty() {
         return;
     }
@@ -264,11 +273,15 @@ fn push_model(out: &mut Vec<ModelEntry>, provider: Option<String>, model: String
         .find(|e| e.provider == provider && e.model == model)
     {
         existing.current |= current;
+        if existing.display_name.is_none() {
+            existing.display_name = display_name;
+        }
         return;
     }
     out.push(ModelEntry {
         provider,
         model,
+        display_name,
         current,
     });
 }
@@ -1055,6 +1068,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 厂商目录的展示名要跟着 id 进 `/model` 候选，使浮层既能按 id 也能按展示名筛到；当前行不能因补入丢掉展示名。
+    #[tokio::test]
+    async fn test_build_view_carries_catalog_display_name() {
+        use crate::provider::{ApiModel, AuthEntry};
+
+        let dir = temp_dir("display_name");
+        let mut cfg = Config::blank();
+        cfg.provider = Some("opencode-go".into());
+        cfg.model = "hy4-flash".into();
+        cfg.registry.set_auth_override(dir.join("config.toml"));
+        cfg.registry
+            .save_auth(
+                "opencode-go",
+                &AuthEntry {
+                    api_base: "https://opencode.ai/zen/go/v1".into(),
+                    api_key: "sk-test".into(),
+                    model: "hy4-flash".into(),
+                },
+            )
+            .unwrap();
+        cfg.registry.seed_cached_catalog(
+            "https://opencode.ai/zen/go/v1",
+            &[ApiModel {
+                id: "hy4-flash".into(),
+                owned_by: None,
+                name: Some("Hy4.1 flash".into()),
+                context_window: None,
+                kind: None,
+                api: None,
+            }],
+        );
+
+        let mut state = StateStore::new();
+        state.set_override(dir.join("state.toml"));
+        let wiring = Wiring::persistent_new(
+            Some(Box::new(MockModel::new("hy4-flash"))),
+            Box::new(CollectingSink::new()),
+            dir.join("sessions"),
+        )
+        .await
+        .unwrap();
+
+        let view = build_view(
+            &cfg,
+            &test_agent(),
+            &wiring,
+            &cfg.registry,
+            &state,
+            &TurnStats::default(),
+            Instant::now(),
+            ThemeKind::default(),
+            Default::default(),
+        );
+
+        let entry = view
+            .available_models
+            .iter()
+            .find(|e| e.provider.as_deref() == Some("opencode-go") && e.model == "hy4-flash")
+            .expect("候选里应有 hy4-flash");
+        assert_eq!(entry.display_name.as_deref(), Some("Hy4.1 flash"));
+        assert_eq!(
+            entry.label(),
+            "opencode-go/hy4-flash (Hy4.1 flash) [current]"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 归属未知的模型（env 直连 / 目录里没有的手敲名）：`provider == None`，label 退化为裸模型名。
     #[tokio::test]
     async fn test_build_view_env_direct_running_model_has_no_provider() {
@@ -1504,9 +1585,10 @@ mod tests {
         assert!(rows.iter().all(|r| r.used == 0), "新账本全 0");
 
         // 记一次 tavily 消费，快照随之反映。
-        assert!(web
-            .quota()
-            .reserve(ys_tools_web::Kind::Tavily, None, ys_tools_web::now_secs()));
+        assert!(
+            web.quota()
+                .reserve(ys_tools_web::Kind::Tavily, None, ys_tools_web::now_secs())
+        );
         let rows = search_quota_rows(&web, &cfg);
         assert_eq!(rows[0].used, 1, "已用数取自账本");
 

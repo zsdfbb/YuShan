@@ -39,7 +39,8 @@ TUI 运行期新增 **`/resume [id]`** —— 无参弹浮层列出现有会话�
 
 ```
 crates/ys-protocol/
-  src/session.rs（新）       SessionSummary { id, path: PathBuf, mtime: SystemTime, title }（纯数据、零 tokio）
+  src/session.rs（新）       SessionSummary { id, path: PathBuf, mtime: SystemTime, title,
+                             input_tokens: u32, output_tokens: u32 }（纯数据、零 tokio；两 token 字段 #[serde(default)]）
   src/request.rs（改）       Request::{ListSessions, ResumeSession { target: String }}
                              Outbound::{SessionList(Vec<SessionSummary>), SessionResumed { summary, thinking_visible, history: SharedHistory }}
                              （查询 / 变更分开；三样同一条消息，避免中间态）
@@ -186,6 +187,9 @@ JSON stdout 也不会混入非 `Envelope` 行。
 | `cache::n6_reset_prevents_equal_length_collision` | I6（等长碰撞） | **变异：删掉 `reset()` ⇒ 必须红**（两条同字节长度、同 width 的 assistant 文本；长度不等会天然 miss） |
 | `app::test_apply_outbound_empty_session_list_hints_without_modal` | I4（空列表不弹浮层） | 变异：空分支漏清 `pending_sessions`/`pending_prompt` ⇒ 旧候选残留用例红 |
 | `prompter::test_session_label_id_leads_so_narrow_truncation_stays_distinguishable` | Q7（标签可反解） | 变异：把标签换成「id 前 8 字符」短码（两 id 同前缀）⇒ 红 |
+| `prompter::test_session_label_shows_tokens_and_resolves` | 标签追加 ` · <in>/<out> tok`，id 仍完整前置 | 变异：把 id 截短到 8 字符 ⇒ 反解用例红 |
+| `sessions::tests::list_carries_tokens_from_first_line_meta` | 首行 `SessionMeta` 带出 token | 变异：`input_tokens` 恒置 0 ⇒ 用例红 |
+| `capabilities::tests::session_summary_carries_tokens_from_meta` | `session_summary` 与 `list` 同源带出 token | 断言首行 meta 的 in/out token |
 | `tests/resume_cli.rs::resume_continues_target_session_and_replays_history` | N5（退出 `session: <id>` = 目标 id）/ N12（切换后新消息 append 进目标文件、`--resume` 回放上屏） | 子进程 + 回环 mock，离线 |
 
 ## 已知缺口 / 复访项

@@ -1,5 +1,8 @@
 //! 一次性「派发 subagent」能力：形状刻意窄，`ys-model` 依赖本 crate ⇒ 此处不得出现模型 / 会话类型。
 
+use std::future::Future;
+use std::pin::Pin;
+
 use ys_core::{StopReason, Usage};
 use ys_protocol::BoundarySource;
 
@@ -47,8 +50,8 @@ pub trait SubagentRunner: Send + Sync {
         _model: Option<&str>,
         _mode: SubagentMode,
         _boundary: Option<&dyn BoundarySource>,
-    ) -> Result<String, String> {
-        Err("本实现不支持后台派发".to_string())
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+        Box::pin(async { Err("本实现不支持后台派发".to_string()) })
     }
 
     /// 向**仍在运行**的子 agent 投递一条消息；它在子 agent 的下一个轮边界被看到。
@@ -72,9 +75,9 @@ mod tests {
     impl SubagentRunner for NoDispatch {}
 
     /// 没有派发能力的实现方必须能按**完整 6 形参**调用并拿到 `Err`，不得静默 `Ok`。
-    #[test]
-    fn default_spawn_reports_unsupported_for_all_six_params() {
-        let result = NoDispatch.spawn("任务", "标题", None, SubagentMode::General, None);
+    #[tokio::test]
+    async fn default_spawn_reports_unsupported_for_all_six_params() {
+        let result = NoDispatch.spawn("任务", "标题", None, SubagentMode::General, None).await;
         let err = result.expect_err("默认实现必须报不支持，绝不静默 Ok");
         assert!(
             err.contains("不支持"),
@@ -83,10 +86,10 @@ mod tests {
     }
 
     /// object-safety 锚点：`ToolContext.subagent` 以 `&dyn` 持有它。
-    #[test]
-    fn subagent_runner_is_object_safe_with_label_param() {
+    #[tokio::test]
+    async fn subagent_runner_is_object_safe_with_label_param() {
         let runner: Box<dyn SubagentRunner> = Box::new(NoDispatch);
-        let result = runner.spawn("任务", "标题", None, SubagentMode::Explore, None);
+        let result = runner.spawn("任务", "标题", None, SubagentMode::Explore, None).await;
         assert!(
             result.is_err(),
             "经 trait object 调用默认 spawn 仍应返回 Err，实际为：{result:?}"

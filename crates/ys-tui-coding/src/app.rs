@@ -462,6 +462,7 @@ impl App {
             &self.input.text,
             self.input.cursor,
             &self.view.skills,
+            &self.view.agent.agents,
         );
         self.completion = auto;
     }
@@ -2002,6 +2003,8 @@ mod tests {
             path: std::path::PathBuf::from(format!("/sessions/{id}.jsonl")),
             mtime: UNIX_EPOCH + Duration::from_secs(1_760_000_000),
             title: title.into(),
+            input_tokens: 0,
+            output_tokens: 0,
         }
     }
 

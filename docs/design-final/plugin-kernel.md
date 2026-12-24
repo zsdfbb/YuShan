@@ -1,9 +1,9 @@
-# plugin-kernel — `ys-plugin` M1 + M1.5 + M2 As-built
+# plugin-kernel — `ys-plugin` M1 + M1.5 + M2 + M2.5 As-built
 
 > 性质：**实际建成记录**（as-built）。只写当前代码的样子。
 > 决策依据：[ADR-0082](../adr/0082-plugin-kernel-minimal-cordis.md)。
 > 设计输入：[`docs/arch/plugin-kernel/design.md`](../arch/plugin-kernel/design.md)（含 [context](../arch/plugin-kernel/context.md) / [review](../arch/plugin-kernel/review.md)）。
-> 日期：2026-12-19（M1）/ 2026-12-21（M1.5、M2）
+> 日期：2026-12-19（M1）/ 2026-12-21（M1.5、M2）/ 2026-12-24（M2.5）
 
 ## 一句话
 
@@ -125,22 +125,24 @@
 
 ## 6. M2：装配面改读插件（2026-12-21）
 
-三家 adapter 变成真实 `Plugin`，装配期折表；运行期工具面**完全不变**。
+五家 adapter / app 插件（三家原 adapter + `BasicToolsPlugin` + `subagent-tools`）在装配期折表；运行期工具面**完全不变**。
 
 | 部件 | 当前形态 | 落点 |
 |---|---|---|
 | 贡献槽 | `ys_tool::ToolSink`：`contribute(ToolPlugin) -> Result<ContributionId>` / `drain_sorted()`（按 `order` 升序、take 语义）/ `len()`；`ContributionId::dispose` 幂等且只摘自己 | `crates/ys-tool/src/contribution.rs` |
-| 三家 adapter | `WebToolsPlugin`（order 9/10）/ `TodoPlugin`（100）/ `MemoryPlugin`（101），配置构造期捕获，`apply` 里 `contribute` + `effect(dispose)` | `adapters/tools-{web,todo,memory}/src/plugin.rs` |
-| 同源生产者 | `web_tool_plugins` / `todo_tool_plugin` / `memory_tool_plugin` —— 插件 `apply` 与同步回落路径共用同一份构造 | 同上 |
-| 装配期折表 | `fold_plugin_tools(PluginInputs) -> PluginTools { base, appended, loop_factory }`；建 `App` → `provide_arc::<ToolSink>("tool-sink")` → 挂三插件 → `ready().await` → `drain_sorted` → `shutdown` | `apps/ys-agent/src/plugin_assembly.rs` |
+| 三家 adapter | `WebToolsPlugin`（order 9/10）/ `TodoPlugin`（100）/ `MemoryPlugin`（101）；`BasicToolsPlugin` 与 `subagent-tools` 见下表；配置构造期捕获，`apply` 里 `contribute` + `effect(dispose)` | `adapters/tools-{web,todo,memory}/src/plugin.rs` |
+| 同源生产者 | `web_tool_plugins` / `todo_tool_plugin` / `memory_tool_plugin` / `basic_tool_plugins` / `subagent_tool_plugins` —— 插件 `apply` 与同步回落路径共用同一份构造 | 同上 + `adapters/tools-basic/src/plugin.rs`、`apps/ys-agent/src/subagent_plugin.rs` |
+| 装配期折表 | `fold_plugin_tools(PluginInputs) -> PluginTools { base, basic_and_appended, appended, loop_factory }`；建 `App` → `provide_arc::<ToolSink>("tool-sink")` → 挂全部插件 → `ready().await` → `drain_sorted` → `shutdown` | `apps/ys-agent/src/plugin_assembly.rs` |
 | `agent-loop` 服务 | `AgentLoopFactory` trait + `LoopService`（`name() == "agent-loop"`）+ `take_loop_factory`；`build_agent_with_loop` 有值就 `.agent_loop(BoxedLoop(factory.build()))`，无值不调 setter ⇒ `BasicLoop` 回落 | `apps/ys-agent/src/agent_loop_service.rs` |
 | 装配入口 | `build_role` 同步签名不变（走 `None`）；`build_role_with_plugins(ws, role, Option<PluginTools>)` 接折表结果 | `apps/ys-agent/src/assembly.rs` |
-| 表拆两层 | `base`（`order < 100`，网侧两条）接在基础 9 条之后；`appended`（`order >= 100`，`todo`/`remember`）进父表追加段 | `apps/ys-agent/src/toolset.rs`、`assembly.rs` |
+| 表拆三层 | `APPENDED_ORDER = &[11,12,13,14,100,101]` 显式分流：`base`（9/10）接在基础 9 条之后；`basic_and_appended`（0..=8, 11..=14）供 `flatten_tools` 与 `append_parent_tools`；`appended`（100/101）进父表追加段末两位 | `apps/ys-agent/src/plugin_assembly.rs`、`toolset.rs`、`assembly.rs` |
+| 基础与追加段插件 | `BasicToolsPlugin`（0..=8 + 条件 11，`bash` 有后台时原位替换）+ `subagent-tools` 闭包插件（12..=14）；`basic_tool_plugins` / `subagent_tool_plugins` 同源生产者 | `adapters/tools-basic/src/plugin.rs`、`apps/ys-agent/src/subagent_plugin.rs` |
+| 探测共享 | `AgentFactory::probe_for` / `cached_probe` 按 `(workspace, 沙箱键)` 缓存一次 `Probe`，启动期与 `/agent`、`/resume` 折表共用同一份 | `apps/ys-agent/src/assembly.rs`、`main.rs`、`app_loop.rs` |
 | 生产路径 | `main.rs` 的 `assemble_startup` 在 `rt` 之后 `rt.block_on(fold_plugin_tools(...))` 再传 `build_role_with_plugins` | `apps/ys-agent/src/main.rs` |
 
-- **依赖方向**：`ys-plugin` 仍**零 `ys-*`**；`ys-runtime` **不依赖 `ys-plugin`**，`App` 不进 `AgentBuilder`；三家 adapter 与 `apps/ys-agent` 各加 `ys-plugin` 依赖。
+- **依赖方向**：`ys-plugin` 仍**零 `ys-*`**；`ys-runtime` **不依赖 `ys-plugin`**，`App` 不进 `AgentBuilder`；五家 adapter 与 `apps/ys-agent` 各加 `ys-plugin` 依赖。
 - **`RuntimeContext` 未改**（`ToolSink` 只在装配期存在，不进运行期上下文）。
-- **验收证据**：`cargo test -p ys-agent --bin ys-agent` 773 passed；`./scripts/par-test.sh` 72 个测试二进制全通过；
+- **验收证据**：`cargo test -p ys-agent --bin ys-agent` 全通过；`./scripts/par-test.sh` 全通过；
   `prefix_fingerprint_is_anchored_and_stable` 绿；`plugin_folded_build_role_is_byte_equal_to_sync_path` 绿；
   `mutation.py plugin 13 14 15 16` → 4/4 被抓住；`cargo tree` 三者零 tokio、`ys-plugin` 零 `ys-*`。
 - **ADR**：[`0087`](../adr/0087-plugin-m2-assembly-surface.md)（M2 设计决策）、
@@ -152,5 +154,4 @@
 M1 边界之外（见 design §9）：`isolate`、`parallel`/`serial` 分发、`waterfall_sync`、`RegistryService`/`logger`、
 `provide_with_check`、`EffectGuard`、`internal/*` 事件、`apply` panic 捕获。M2 起才有 `ys-*` crate 依赖本 crate。
 
-M2 边界之外（见 M2 design §9）：运行期卸载 / 工具面热更新（撞缓存前缀）、`tools-basic` 的 8 条与
-`subagent`/`background` 工具插件化、配置驱动插件组合（M4）、`RegistryService`/`isolate`（M3）。
+M2 边界之外（见 M2 design §9）：运行期卸载 / 工具面热更新（撞缓存前缀）、配置驱动插件组合（M4）、`RegistryService`/`isolate`（M3）。`tools-basic` 的 9 条与 `subagent`/`background` 工具已迁入 M2.5（见 [ADR-0093](../adr/0093-basic-tools-plugin.md)）。

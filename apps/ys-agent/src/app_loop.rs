@@ -1325,23 +1325,11 @@ impl AppState {
         self.session_path.record(self.wiring.session_path());
         // 清单真值跟随目标会话文件（`/resume` 把清单也一起恢复）。
         self.factory.todo().retarget(self.wiring.session_path());
-        // 按目标 meta 记录重建 agent（工具表 + working_dir + system prompt 一起换）；四情形见 [`apply_resumed_workspace`]。
-        let resumed_plugins = match fold_plugins(
+        // 按目标 meta 记录重建 agent（工具表 + working_dir + system prompt 一起换）；折表与装配都由本函数按目标工作区一次完成。
+        if let Some(msg) = apply_resumed_workspace(
             &self.factory,
             &self.todo_store,
             self.memory_store.as_ref(),
-            &self.config.cwd,
-        )
-        .await
-        {
-                Ok(plugins) => plugins,
-                Err(e) => {
-                    return RequestEffects::lines(vec![format!("警告：插件折表失败（{e}）")]);
-                }
-            };
-        if let Some(msg) = apply_resumed_workspace(
-            &self.factory,
-            resumed_plugins,
             &mut self.agent,
             &mut self.config,
             &mut self.subagent,
@@ -1350,7 +1338,9 @@ impl AppState {
             &self.default_workspace,
             r.workspace.as_deref(),
             r.agent.as_deref(),
-        ) {
+        )
+        .await
+        {
             lines.push(msg);
         }
         // 同一 session ⇒ 追加同一文件；跨 session ⇒ 切到目标会话的 debug 文件。
@@ -1654,7 +1644,9 @@ async fn fold_plugins(
     memory: Option<&Arc<ys_tools_memory::MemoryStore>>,
     workspace: &Path,
 ) -> Result<crate::plugin_assembly::PluginTools, ys_runtime::BuildError> {
-    let opts = crate::toolset::ToolOpts::default();
+    let sandbox_config = crate::config::Config::configured_sandbox();
+    let credential_paths = crate::config::Config::configured_credential_paths();
+    let opts = factory.probe_opts(None, sandbox_config.as_deref(), credential_paths.as_deref());
     let probe = factory.probe_for(workspace, &opts);
     crate::plugin_assembly::fold_plugin_tools(crate::plugin_assembly::PluginInputs {
         workspace,
@@ -1670,9 +1662,10 @@ async fn fold_plugins(
 
 /// 按目标 meta 的 `workspace` 决定是否**重建 agent** 切工作区，返回要附加到输出里的一行（`None` = 维持现状）；四情形：记录在且树在（不同才重建）/ 树已不在（告知 + 保持）/ 无记录且在工作树（切回共享）/ 无记录且已在共享（不动）—— **铁律：目标工作区只来自 meta 记录或共享工作区，绝不回退成调用方 cwd**（那会静默扩大可写根）。
 #[allow(clippy::too_many_arguments)]
-fn apply_resumed_workspace(
+async fn apply_resumed_workspace(
     factory: &crate::assembly::AgentFactory,
-    plugins: crate::plugin_assembly::PluginTools,
+    todo: &Arc<ys_tools_todo::TodoStore>,
+    memory: Option<&Arc<ys_tools_memory::MemoryStore>>,
     agent: &mut Agent,
     config: &mut Config,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
@@ -1725,6 +1718,10 @@ fn apply_resumed_workspace(
         },
     };
 
+    let plugins = match fold_plugins(factory, todo, memory, &target_path).await {
+        Ok(plugins) => plugins,
+        Err(e) => return Some(format!("警告：插件折表失败（{e}），保持当前工作区不变")),
+    };
     match factory.build_role_with_plugins(&target_path, role.as_ref(), Some(plugins)) {
         Ok(built) => {
             *agent = built.agent;

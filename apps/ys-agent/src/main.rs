@@ -3690,7 +3690,9 @@ fn fold_plugins(
     workspace: &Path,
     rt: &tokio::runtime::Handle,
 ) -> Result<crate::plugin_assembly::PluginTools, Box<dyn std::error::Error>> {
-    let opts = crate::toolset::ToolOpts::default();
+    let sandbox_config = crate::config::Config::configured_sandbox();
+    let credential_paths = crate::config::Config::configured_credential_paths();
+    let opts = factory.probe_opts(None, sandbox_config.as_deref(), credential_paths.as_deref());
     let probe = factory.probe_for(&workspace, &opts);
     Ok(rt.block_on(crate::plugin_assembly::fold_plugin_tools(
         crate::plugin_assembly::PluginInputs {
@@ -3788,6 +3790,8 @@ fn assemble_startup(
         ..
     } = factory.build_role_with_plugins(&workspace, start_role_def, Some(plugin_tools))?;
 
+    // 启动期提示合并成一条（多行、绝不互相覆盖）：TUI → `Outbound::Output`，`-p` / `--json` → stderr。
+    let memory_hint = memory.as_ref().and_then(|store| store.take_degraded_hint());
     let hint = startup_hints(
         tool_hint,
         skill_diags,
@@ -3796,8 +3800,14 @@ fn assemble_startup(
         fixed_cost_note(&agent_limits),
         memory_hint,
     );
-    let hint = with_catalog_hint(with_worktree_note(hint, worktree.note.clone()), catalog_hint);
 
+    // 建树告知并入同一条启动期提示：不进 stderr，因为 TUI 起屏前写 stderr 会在退出 alt-screen 后变成残渣。
+    let hint = with_worktree_note(hint, worktree.note.clone());
+
+    // 目录拉不到的降级告知（仅 TUI；一次性模式已在模型解析处硬失败）放在最前。
+    let hint = with_catalog_hint(hint, catalog_hint);
+
+    // 工作区绑定快照：运行期可变（会话内 `/resume` 切树），故退出行与回合末 meta 都经此句柄读。
     let worktree_binding = worktree
         .name
         .clone()
@@ -7477,6 +7487,8 @@ mod tests {
                 path: PathBuf::from("/tmp/sess-1.jsonl"),
                 mtime: SystemTime::UNIX_EPOCH,
                 title: "标题".into(),
+                input_tokens: 0,
+                output_tokens: 0,
             },
             thinking_visible: true,
             history: ys_protocol::SharedHistory::new(Arc::new(vec![Message {

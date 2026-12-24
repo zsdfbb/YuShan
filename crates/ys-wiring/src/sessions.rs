@@ -53,11 +53,14 @@ pub fn list(dir: &Path) -> Vec<SessionSummary> {
         let Some(first) = read_first_line(&path) else {
             continue;
         };
-        let title = serde_json::from_str::<SessionMeta>(&first)
-            .ok()
-            .and_then(|m| m.title)
-            .map(|t| derive_title(&t))
+        let parsed = serde_json::from_str::<SessionMeta>(&first).ok();
+        let title = parsed
+            .as_ref()
+            .and_then(|m| m.title.as_deref())
+            .map(derive_title)
             .unwrap_or_else(|| DEFAULT_TITLE.to_string());
+        let input_tokens = parsed.as_ref().map_or(0, |m| m.input_tokens);
+        let output_tokens = parsed.as_ref().map_or(0, |m| m.output_tokens);
         let id = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -68,6 +71,8 @@ pub fn list(dir: &Path) -> Vec<SessionSummary> {
             path,
             mtime,
             title,
+            input_tokens,
+            output_tokens,
         });
     }
     // 新的在前（`Reverse` 而不是 `b.cmp(a)`：clippy 的 `unnecessary_sort_by`）。
@@ -325,6 +330,32 @@ mod tests {
         assert_eq!(entries[0].title, DEFAULT_TITLE);
 
         assert!(list(&dir.join("does-not-exist")).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 首行 meta 的 token 计数必须带出；无 meta 时为 0。
+    #[test]
+    fn list_carries_tokens_from_first_line_meta() {
+        let dir = temp_dir("list_tokens");
+        let mut meta = SessionMeta::new(1);
+        meta.title = Some("带用量".into());
+        meta.input_tokens = 1_234;
+        meta.output_tokens = 56;
+        write_with_mtime(
+            &dir.join("with_tokens.jsonl"),
+            &format!("{}\n", serde_json::to_string(&meta).unwrap()),
+            SystemTime::now(),
+        );
+        fs::write(dir.join("plain.jsonl"), "{\"role\":\"user\"}\n").unwrap();
+
+        let entries = list(&dir);
+        assert_eq!(entries.len(), 2);
+        let with = entries.iter().find(|e| e.id == "with_tokens").unwrap();
+        assert_eq!(with.input_tokens, 1_234);
+        assert_eq!(with.output_tokens, 56);
+        let plain = entries.iter().find(|e| e.id == "plain").unwrap();
+        assert_eq!((plain.input_tokens, plain.output_tokens), (0, 0));
 
         let _ = fs::remove_dir_all(&dir);
     }

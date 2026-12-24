@@ -1524,11 +1524,18 @@ debug JSONL**（按 `run_start.pid` 选中，避免模型自起子进程的文�
 
 **补全浮层边输边弹**：每次 crossterm 事件收尾（`events::handle_event`）与粘贴插入后
 （`run.rs::handle_round`）都调 `App::sync_completion`，它先比输入文本快照（没变就返回），
-再用 `completion::auto_open_with_skills` 重算。自动弹的判据比 `Tab` 严三条：**光有 `/`
+再用 `completion::auto_open_with_skills` 重算。候选顺序 = 内置命令（在前）+ skill（居中）+ `/agent <name>`
+专属项（仅首 token 为 `/agent` 时追加，数据源 `view.agent.agents`，replacement 为 `/agent <name> `）。
+自动弹的判据比 `Tab` 严三条：**光有 `/`
 不弹**（会盖住聊天）、**光标已越过首 token 不弹**（人在敲参数）、**首 token 已是某条候选
 的完整名不弹** —— 后一条是承重的：`/status` 敲完按 Enter 必须**执行命令**，浮层开着会
 把这一下变成「填入 `​/status `」。`Tab` 仍走宽松的 `open_with_skills`（想强行看全集时用）。
 快照比较同时承担 `Esc` 抑制：`Esc` 关掉后同一段文本不会自己弹回来，文本一变才重开。
+
+**回合中 `/agent <name>` 有反馈行**（与 `/plan` / Shift+Tab / `/clear` 一致）：
+`events::dispatch` 在 `Request::SetAgent { name: Some(_) }` 且 `app.is_turning` 时当场补一行
+`TranscriptLine::System("已请求切换到 agent <name>，将在本回合结束后生效…")` 并置 `app.follow = true`，
+照常 `send_request` 排队；`SetAgent { name: None }`（Shift+Tab 回 general）由 `handle_rotate_agent` 补同类反馈。
 
 **多行输入框现在上下移动输入光标**（`InputBuffer::visual_row_col` / `index_at`，与
 `draw::wrap_input` 同一个折行口径）。折行宽度由 `ui_with` 每帧写进 `InputBuffer::wrap_width`

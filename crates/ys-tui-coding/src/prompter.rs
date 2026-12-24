@@ -203,14 +203,16 @@ fn resolve_session_pick_at(
     }))
 }
 
-/// 会话候选标签：`<id> · <title> · <相对时间>`，当前会话加 ` [current]`。id 必须**完整且前置**：它是反解的唯一依据（定长短码会因同秒创建而相撞），而绘制层对超宽选项做尾部截断。
+/// 会话候选标签：`<id> · <title> · <相对时间> · <in>/<out> tok`，当前会话加 ` [current]`。id 必须**完整且前置**：它是反解的唯一依据（定长短码会因同秒创建而相撞），而绘制层对超宽选项做尾部截断。
 fn session_label(summary: &SessionSummary, now: SystemTime, is_current: bool) -> String {
     let suffix = if is_current { " [current]" } else { "" };
     format!(
-        "{} · {} · {}{suffix}",
+        "{} · {} · {} · {}/{} tok{suffix}",
         summary.id,
         summary.title,
-        relative_time(summary.mtime, now)
+        relative_time(summary.mtime, now),
+        summary.input_tokens,
+        summary.output_tokens
     )
 }
 
@@ -780,6 +782,8 @@ mod tests {
             path: std::path::PathBuf::from(format!("/sessions/{id}.jsonl")),
             mtime: UNIX_EPOCH + Duration::from_secs(mtime_secs),
             title: title.into(),
+            input_tokens: 1_234,
+            output_tokens: 56,
         }
     }
 
@@ -916,6 +920,26 @@ mod tests {
             p.text("sentinel", None),
             Ok("nord".to_string()),
             "队列应完整未动"
+        );
+    }
+
+    /// 标签须含 token 且完整 id 前置，`resolve_session_pick_at` 反解成功。
+    #[test]
+    fn test_session_label_shows_tokens_and_resolves() {
+        let sessions = vec![summary("1760000000_000000001", "新会话", 1_760_000_000)];
+        let now = UNIX_EPOCH + Duration::from_secs(1_760_000_200);
+        let label = session_label(&sessions[0], now, false);
+        assert!(
+            label.starts_with("1760000000_000000001 · "),
+            "id 必须完整且前置：{label}"
+        );
+        assert!(label.contains("1_234/56 tok") || label.contains("1234/56 tok"));
+        let p = FakePrompter::with_answers(vec![Ok(label)]);
+        assert_eq!(
+            resolve_session_pick_at(&p, &sessions, None, now),
+            Ok(PromptOutcome::Request(Request::ResumeSession {
+                target: "1760000000_000000001".into(),
+            }))
         );
     }
 }

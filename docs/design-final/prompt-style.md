@@ -48,6 +48,13 @@
 另同步了 `prompt.rs` 里受文案影响的逐字断言、`adapters/tools-basic` 里两个逐字 spec 断言、
 `apps/ys-agent/tests/e2e_skills.rs` 的 `skill_section` 镜像。
 
+### 1.5 第一批低风险改进增补（2026-12-24）
+
+- `slot::NARRATE`（`tool_prompts.rs:160`）增「单次或少量的 read 免更新」。
+- `slot::TODO_MAINTAIN`（`tool_prompts.rs:400`）增「不要重复渲染计划内容」。
+- `prompt.rs:1633` `main_system_prompt_body_is_byte_stable` 锚点同步为 `3484736338245789538_u64`；
+  `toolset.rs` 的 `fp_tools` / `fp_parent` 未变（工具描述未改、slot 编号未动）。
+
 ## 2. 规模对比（`build_system_prompt` 主体，不含 `<project_context>` 与 skill 段）
 
 | | 改前 | 改后 | 变化 |

@@ -1,7 +1,7 @@
-//! 补全浮层 —— Tab 手动打开 / 边输边自动弹（判据见 [`auto_open_with_skills`]）、↑↓ 选择、Tab/Enter 填入、Esc 关闭；候选 = 内置命令表在前、skill（升序）在后，与内置命令同名的 skill **不进候选**。
+//! 补全浮层 —— Tab 手动打开 / 边输边自动弹（判据见 [`auto_open_with_skills`]）、↑↓ 选择、Tab/Enter 填入、Esc 关闭；候选 = 内置命令表在前、skill（升序）居中、`/agent <name>` 专属项在后，与内置命令同名的 skill **不进候选**。
 
 use crate::commands::{CommandSpec, all_commands, spec_line};
-use crate::view::SkillEntry;
+use crate::view::{AgentEntry, SkillEntry};
 
 /// 一个补全候选项。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,26 +89,55 @@ fn skill_items(skills: &[SkillEntry], bare: &str) -> Vec<CompletionItem> {
         .collect()
 }
 
-/// 全部候选条目（= 全部内置命令），顺序与 [`all_commands`] 一致，**不含 skill**。
-pub fn entries() -> Vec<CompletionItem> {
-    entries_with_skills(&[])
+/// `/agent <name>` 专属候选（仅首 token 为 `/agent` 时追加，按清单顺序）。
+fn agent_items(agents: &[AgentEntry], token: &str) -> Vec<CompletionItem> {
+    if token != "/agent" {
+        return Vec::new();
+    }
+    agents
+        .iter()
+        .map(|a| {
+            let desc = if a.description.trim().is_empty() {
+                "切换主 agent"
+            } else {
+                a.description.as_str()
+            };
+            CompletionItem {
+                display: format!("/agent {}  — {}", a.name, desc),
+                replacement: format!("/agent {} ", a.name),
+            }
+        })
+        .collect()
 }
 
-/// 全部候选条目：**内置命令（在前）+ skill（在后，按 `command` 升序）**。
-pub fn entries_with_skills(skills: &[SkillEntry]) -> Vec<CompletionItem> {
+/// 全部候选条目（= 全部内置命令），顺序与 [`all_commands`] 一致，**不含 skill 与 agent**。
+pub fn entries() -> Vec<CompletionItem> {
+    entries_with_skills(&[], &[])
+}
+
+/// 全部候选条目：**内置命令（在前）+ skill（居中，按 `command` 升序）**。
+pub fn entries_with_skills(
+    skills: &[SkillEntry],
+    agents: &[AgentEntry],
+) -> Vec<CompletionItem> {
     let mut items: Vec<CompletionItem> = all_commands().iter().map(item_for).collect();
     items.extend(skill_items(skills, ""));
+    items.extend(agent_items(agents, "/agent"));
     items
 }
 
-/// 按前缀过滤（`prefix` 含前导 `/`）：`"/"` → 全部，`"/zzz"` → 空；**不含 skill**，是「无 skill 的调用形式」。
+/// 按前缀过滤（`prefix` 含前导 `/`）：`"/"` → 全部，`"/zzz"` → 空；**不含 skill 与 agent**，是「无 skill 的调用形式」。
 #[allow(dead_code)]
 pub fn matches(prefix: &str) -> Vec<CompletionItem> {
-    matches_with_skills(prefix, &[])
+    matches_with_skills(prefix, &[], &[])
 }
 
-/// 按前缀过滤内置命令 + skill（顺序同 [`entries_with_skills`]）。
-pub fn matches_with_skills(prefix: &str, skills: &[SkillEntry]) -> Vec<CompletionItem> {
+/// 按前缀过滤内置命令 + skill + `/agent <name>`（顺序同 [`entries_with_skills`]）。
+pub fn matches_with_skills(
+    prefix: &str,
+    skills: &[SkillEntry],
+    agents: &[AgentEntry],
+) -> Vec<CompletionItem> {
     let bare = prefix.strip_prefix('/').unwrap_or(prefix);
     let mut items: Vec<CompletionItem> = all_commands()
         .iter()
@@ -116,22 +145,27 @@ pub fn matches_with_skills(prefix: &str, skills: &[SkillEntry]) -> Vec<Completio
         .map(item_for)
         .collect();
     items.extend(skill_items(skills, bare));
+    items.extend(agent_items(agents, prefix));
     items
 }
 
-/// 尝试打开浮层：输入必须 `/` 开头且至少命中一条命令，否则 `None`（Tab 无效）；**不含 skill**。
+/// 尝试打开浮层：输入必须 `/` 开头且至少命中一条命令，否则 `None`（Tab 无效）；**不含 skill 与 agent**。
 #[allow(dead_code)]
 pub fn open(input: &str) -> Option<CompletionState> {
-    open_with_skills(input, &[])
+    open_with_skills(input, &[], &[])
 }
 
-/// 同 [`open`]，但候选里带上 skill（设计与 [`crate::commands::parse_with_skills`] 同源）。
-pub fn open_with_skills(input: &str, skills: &[SkillEntry]) -> Option<CompletionState> {
+/// 同 [`open`]，但候选里带上 skill 与 `/agent <name>`（设计与 [`crate::commands::parse_with_skills`] 同源）。
+pub fn open_with_skills(
+    input: &str,
+    skills: &[SkillEntry],
+    agents: &[AgentEntry],
+) -> Option<CompletionState> {
     if !input.starts_with('/') {
         return None;
     }
     let token = input.split_whitespace().next().unwrap_or("");
-    let items = matches_with_skills(token, skills);
+    let items = matches_with_skills(token, skills, agents);
     if items.is_empty() {
         return None;
     }
@@ -146,6 +180,7 @@ pub fn auto_open_with_skills(
     input: &str,
     cursor: usize,
     skills: &[SkillEntry],
+    agents: &[AgentEntry],
 ) -> Option<CompletionState> {
     let token = input.split_whitespace().next().unwrap_or("");
     if token.chars().count() < 2 {
@@ -155,7 +190,7 @@ pub fn auto_open_with_skills(
     if input.chars().take(cursor).any(char::is_whitespace) {
         return None;
     }
-    let items = matches_with_skills(token, skills);
+    let items = matches_with_skills(token, skills, agents);
     // 已经敲完整：`/status` 回车要执行命令，弹层会把这一下变成「填入」。
     if items.iter().any(|i| i.replacement.trim_end() == token) {
         return None;
@@ -305,7 +340,7 @@ mod tests {
     #[test]
     fn test_entries_with_skills_orders_builtin_first_then_sorted_skills() {
         let skills = [skill("zeta", "z"), skill("alpha", "a"), skill("mid", "m")];
-        let items = entries_with_skills(&skills);
+        let items = entries_with_skills(&skills, &[]);
         let builtin_len = all_commands().len();
         assert_eq!(items.len(), builtin_len + 3);
 
@@ -326,7 +361,7 @@ mod tests {
             "skill 段按 command 升序"
         );
 
-        let one = entries_with_skills(&[skill("alpha", "甲")]);
+        let one = entries_with_skills(&[skill("alpha", "甲")], &[]);
         assert_eq!(one[builtin_len].display, "/alpha  — 甲");
         assert_eq!(one[builtin_len].replacement, "/alpha ");
     }
@@ -335,7 +370,7 @@ mod tests {
     #[test]
     fn test_skill_shadowed_by_builtin_is_not_offered() {
         let skills = [skill("status", "想遮蔽 /status"), skill("zeta", "z")];
-        let items = entries_with_skills(&skills);
+        let items = entries_with_skills(&skills, &[]);
         assert_eq!(items.len(), all_commands().len() + 1, "同名 skill 被吃掉");
         assert_eq!(
             items.iter().filter(|i| i.replacement == "/status ").count(),
@@ -348,7 +383,7 @@ mod tests {
     #[test]
     fn test_matches_with_skills_filters_both_sections() {
         let skills = [skill("commit", "提交"), skill("compact-notes", "笔记")];
-        let got: Vec<String> = matches_with_skills("/co", &skills)
+        let got: Vec<String> = matches_with_skills("/co", &skills, &[])
             .into_iter()
             .map(|i| i.replacement)
             .collect();
@@ -364,12 +399,12 @@ mod tests {
             "内置（表序）在前，skill（升序）在后"
         );
 
-        let only: Vec<String> = matches_with_skills("/commit", &skills)
+        let only: Vec<String> = matches_with_skills("/commit", &skills, &[])
             .into_iter()
             .map(|i| i.replacement)
             .collect();
         assert_eq!(only, vec!["/commit "], "只有 skill 命中时也返回");
-        assert!(matches_with_skills("/zzz", &skills).is_empty());
+        assert!(matches_with_skills("/zzz", &skills, &[]).is_empty());
     }
 
     /// `open_with_skills`：skill 命中也能开浮层；无命中仍 `None`（Tab 无效）。
@@ -377,22 +412,22 @@ mod tests {
     fn test_open_with_skills_hits_and_misses() {
         let skills = [skill("git-status", "看仓库状态")];
         assert!(
-            open_with_skills("hello", &skills).is_none(),
+            open_with_skills("hello", &skills, &[]).is_none(),
             "非 / 开头不补全"
         );
         assert!(
-            open_with_skills("/zzz", &skills).is_none(),
+            open_with_skills("/zzz", &skills, &[]).is_none(),
             "无命中不开浮层"
         );
 
-        let state = open_with_skills("/git", &skills).expect("skill 命中即开浮层");
+        let state = open_with_skills("/git", &skills, &[]).expect("skill 命中即开浮层");
         assert_eq!(state.items.len(), 1);
         assert_eq!(state.items[0].replacement, "/git-status ");
         assert_eq!(state.items[0].display, "/git-status  — 看仓库状态");
         assert_eq!(state.selected, 0);
 
         assert!(
-            open_with_skills("/git-status x", &skills).is_some(),
+            open_with_skills("/git-status x", &skills, &[]).is_some(),
             "只看第一个词"
         );
     }
@@ -400,16 +435,20 @@ mod tests {
     /// 薄包装的正确性：`entries` / `matches` / `open` ≡ 各自的 `_with_skills(.., &[])`。
     #[test]
     fn test_legacy_wrappers_equal_empty_skills_variants() {
-        assert_eq!(entries(), entries_with_skills(&[]));
+        assert_eq!(entries(), entries_with_skills(&[], &[]));
         for prefix in ["/", "/m", "/mo", "/zzz", "mo"] {
             assert_eq!(
                 matches(prefix),
-                matches_with_skills(prefix, &[]),
+                matches_with_skills(prefix, &[], &[]),
                 "前缀 `{prefix}`"
             );
         }
         for input in ["/", "/mo", "/model ", "/zzz", "hello", ""] {
-            assert_eq!(open(input), open_with_skills(input, &[]), "输入 `{input}`");
+            assert_eq!(
+                open(input),
+                open_with_skills(input, &[], &[]),
+                "输入 `{input}`"
+            );
         }
     }
 
@@ -450,7 +489,7 @@ mod tests {
         assert_eq!(hits.items[0].replacement, "/theme ");
         assert_eq!(hits.items[0].display, "/theme [name]  — 切换配色主题");
         // 短前缀 `/th` 则不应漏掉 theme（与 thinking 并列命中，两者都在）。
-        let both: Vec<String> = matches_with_skills("/th", &[])
+        let both: Vec<String> = matches_with_skills("/th", &[], &[])
             .into_iter()
             .map(|i| i.replacement)
             .collect();
@@ -461,5 +500,64 @@ mod tests {
             crate::commands::help_text().contains("/theme [name]"),
             "`/help` 必须列出 /theme"
         );
+    }
+
+    fn agent(name: &str, desc: &str) -> AgentEntry {
+        AgentEntry {
+            name: name.into(),
+            description: desc.into(),
+        }
+    }
+
+    /// `/agent` + Tab 出 agent 候选：内置 `/agent` 在前，agent 专属项在后，replacement 带尾随空格。
+    #[test]
+    fn test_open_agent_tab_offers_agent_names() {
+        let skills = [skill("agent-tools", "工具技能")];
+        let agents = [agent("general", "通用"), agent("reviewer", "审查代码")];
+        let state = open_with_skills("/agent", &skills, &agents).expect("`/agent` 应开浮层");
+        let reps: Vec<&str> = state.items.iter().map(|i| i.replacement.as_str()).collect();
+        assert_eq!(
+            reps,
+            vec![
+                "/agent ",
+                "/agent-tools ",
+                "/agent general ",
+                "/agent reviewer "
+            ]
+        );
+        assert_eq!(state.items[2].display, "/agent general  — 通用");
+        assert_eq!(state.items[3].display, "/agent reviewer  — 审查代码");
+        assert_eq!(state.selected, 0);
+
+        let empty_desc = open_with_skills("/agent", &[], &[agent("worker", "  ")]).unwrap();
+        assert_eq!(empty_desc.items[1].display, "/agent worker  — 切换主 agent");
+    }
+
+    /// `/` 浮层顺序不变：内置命令在前、skill 居中，agent 专属项只在首 token 为 `/agent` 时追加。
+    #[test]
+    fn test_entries_order_builtin_then_skills_then_agents() {
+        let skills = [skill("zeta", "z"), skill("alpha", "a")];
+        let agents = [agent("reviewer", "审查")];
+        let items = entries_with_skills(&skills, &agents);
+        let builtin_len = all_commands().len();
+        assert_eq!(items.len(), builtin_len + 3);
+        assert_eq!(items[builtin_len].replacement, "/alpha ");
+        assert_eq!(items[builtin_len + 1].replacement, "/zeta ");
+        assert_eq!(items[builtin_len + 2].replacement, "/agent reviewer ");
+
+        let slash = open_with_skills("/", &skills, &agents).unwrap();
+        let reps: Vec<&str> = slash.items.iter().map(|i| i.replacement.as_str()).collect();
+        assert_eq!(&reps[..builtin_len], entries_with_skills(&[], &[]).iter().map(|i| i.replacement.as_str()).collect::<Vec<_>>());
+        assert!(!reps.contains(&"/agent reviewer "), "`/` 不追加 agent 专属项");
+    }
+
+    /// `auto_open` 完整命令不弹判据不变（含 `/agent` 完整名）。
+    #[test]
+    fn test_auto_open_full_command_stays_silent() {
+        let agents = [agent("reviewer", "审查")];
+        assert!(auto_open_with_skills("/status", 7, &[], &agents).is_none());
+        assert!(auto_open_with_skills("/agent", 6, &[], &agents).is_none());
+        assert!(auto_open_with_skills("/agent ", 7, &[], &agents).is_none());
+        assert!(auto_open_with_skills("/ag", 3, &[], &agents).is_some());
     }
 }

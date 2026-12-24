@@ -5,9 +5,10 @@ use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -433,52 +434,93 @@ impl SubagentHandles {
     }
 }
 
-/// 进程级的「仍在跑的子 agent 数」：`AppSubagentRunner` 每回合新建，上一回合派发、本回合仍在跑的子 agent 不在它的视野里。
-#[derive(Default)]
+/// 进程级的「仍在跑的子 agent 数」与并发上限：超限排队而非报错（ADR-0022 决策 14）。
 pub struct LiveSubagents {
-    running: AtomicUsize,
+    semaphore: Arc<Semaphore>,
+}
+
+impl Default for LiveSubagents {
+    fn default() -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(ys_component::DEFAULT_MAX_PARALLEL_TOOLS)),
+        }
+    }
 }
 
 impl LiveSubagents {
-    /// 登记一个在跑的子 agent；守卫 drop 时自减，**必须在 `tokio::spawn` 之前**（但要在模型 / 额度解析成功之后）调用。
-    pub fn enter(self: &Arc<Self>) -> LiveGuard {
-        self.running.fetch_add(1, Ordering::SeqCst);
-        LiveGuard {
-            live: Arc::clone(self),
-        }
+    /// 占一个并发名额；守卫 drop 时归还，**必须在 `tokio::spawn` 之前** await（模型 / 额度解析成功之后）。
+    pub async fn enter(self: &Arc<Self>) -> LiveGuard {
+        let permit = Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .expect("semaphore 未关闭");
+        LiveGuard { _permit: permit }
     }
 
     /// 仍在跑的数量（测试断言用）。
     #[cfg(test)]
     pub fn count(&self) -> usize {
-        self.running.load(Ordering::SeqCst)
+        self.semaphore.available_permits()
     }
 }
 
-/// [`LiveSubagents::enter`] 的 RAII 守卫 —— drop 时自减。
+/// [`LiveSubagents::enter`] 的 RAII 守卫 —— drop 时归还并发名额。
 pub struct LiveGuard {
-    live: Arc<LiveSubagents>,
+    _permit: OwnedSemaphorePermit,
 }
 
-impl Drop for LiveGuard {
-    fn drop(&mut self) {
-        // `fetch_sub` 的结果不作判断：`SeqCst` 下计数不会穿透 0（enter/drop 严格配对）。
-        self.live.running.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// **承重不变量**：该守卫必须把计数减回去 —— `execute` 的四条退出路径只靠 `Drop` 才能全覆盖。
-#[test]
-fn live_guard_returns_the_slot_on_drop() {
+/// **不变量**：该守卫必须把名额还回去 —— `execute` 的四条退出路径只靠 `Drop` 才能全覆盖。
+#[tokio::test]
+async fn live_guard_returns_the_slot_on_drop() {
     let live = Arc::new(LiveSubagents::default());
-    assert_eq!(live.count(), 0, "初始无在跑");
+    assert_eq!(live.count(), ys_component::DEFAULT_MAX_PARALLEL_TOOLS, "初始名额全空闲");
 
     {
-        let _a = live.enter();
-        let _b = live.enter();
-        assert_eq!(live.count(), 2, "两次 enter ⇒ 计数 2");
+        let _a = live.enter().await;
+        let _b = live.enter().await;
+        assert_eq!(
+            live.count(),
+            ys_component::DEFAULT_MAX_PARALLEL_TOOLS - 2,
+            "两次 enter ⇒ 剩余名额减 2"
+        );
     }
-    assert_eq!(live.count(), 0, "守卫 drop 后必须归零");
+    assert_eq!(live.count(), ys_component::DEFAULT_MAX_PARALLEL_TOOLS, "守卫 drop 后名额归位");
+}
+
+/// 并发上限 = `DEFAULT_MAX_PARALLEL_TOOLS`：占满后第 5 个 `enter` 排队，释放一个才成功。
+#[tokio::test]
+async fn enter_queues_beyond_max_parallel_tools() {
+    let live = Arc::new(LiveSubagents::default());
+    let cap = ys_component::DEFAULT_MAX_PARALLEL_TOOLS;
+    let mut guards = Vec::new();
+    for _ in 0..cap {
+        guards.push(live.enter().await);
+    }
+    assert_eq!(live.count(), 0, "并发名额已占满");
+
+    let waiting = Arc::clone(&live);
+    let fifth = tokio::spawn(async move { waiting.enter().await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), async {
+            // 让 spawned 任务有机会跑到 acquire。
+            tokio::task::yield_now().await;
+        })
+        .await
+        .is_ok()
+    );
+    assert!(
+        !fifth.is_finished(),
+        "超过并发上限时必须排队，不得立刻拿到名额"
+    );
+
+    guards.pop();
+    let guard = tokio::time::timeout(Duration::from_secs(2), fifth)
+        .await
+        .expect("释放一个名额后排队者应成功")
+        .expect("spawn 不应 panic");
+    drop(guard);
+    drop(guards);
+    assert_eq!(live.count(), cap, "所有守卫 drop 后名额全归位");
 }
 
 /// `has_pending` 与 `take_pending` 口径一致：前者判「要不要提示」，后者真正取走。
@@ -1079,6 +1121,37 @@ impl SubagentRunner for AppSubagentRunner<'_> {
         model: Option<&str>,
         mode: SubagentMode,
         _boundary: Option<&dyn BoundarySource>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+        let prompt = prompt.to_string();
+        let label = label.to_string();
+        let model = model.map(str::to_string);
+        Box::pin(async move {
+            self.spawn_async(&prompt, &label, model.as_deref(), mode)
+                .await
+        })
+    }
+
+    /// 向**仍在跑**的后台子 agent 投递一条消息（子在下一个轮边界看到）；投不出去一律 `Err`，不静默吞。
+    fn send(&self, handle: &str, message: &str) -> Result<(), String> {
+        self.handles.send(handle, message)
+    }
+
+    fn live(&self) -> Vec<(String, String)> {
+        self.handles
+            .live_labels()
+            .into_iter()
+            .map(|(handle, label)| (handle, label.to_string()))
+            .collect()
+    }
+}
+
+impl AppSubagentRunner<'_> {
+    async fn spawn_async(
+        &self,
+        prompt: &str,
+        label: &str,
+        model: Option<&str>,
+        mode: SubagentMode,
     ) -> Result<String, String> {
         let def = self.plan_for(&mode)?;
         let role_model = def.as_ref().and_then(|d| d.model.as_deref());
@@ -1107,10 +1180,11 @@ impl SubagentRunner for AppSubagentRunner<'_> {
         );
         // 子自己那份边界源必须在这里、在 `tokio::spawn` 之前建并登记，否则拿句柄到 `execute` 之间父的 `subagent_send` 会落空。
         let own = Arc::new(QueueBoundarySource::new());
+        // 先 await 并发名额再登记句柄：排队期间句柄尚不可见，取消等待也不留悬空登记。
+        let guard = self.live.enter().await;
         self.handles
             .register(handle.clone(), own.clone(), Arc::from(label));
-        // **先占额、再 spawn**：`ChildTask` 持有守卫 ⇒ `execute` 每条退出路径都由 `Drop` 归还额度。
-        let task = self.child_task(resolved, child_limits, self.live.enter(), mode, own);
+        let task = self.child_task(resolved, child_limits, guard, mode, own);
         let prompt = prompt.to_string();
         let handle_for_task = handle.clone();
 
@@ -1120,19 +1194,6 @@ impl SubagentRunner for AppSubagentRunner<'_> {
             results.deliver(&session, handle_for_task, outcome_message(&outcome));
         });
         Ok(handle)
-    }
-
-    /// 向**仍在跑**的后台子 agent 投递一条消息（子在下一个轮边界看到）；投不出去一律 `Err`，不静默吞。
-    fn send(&self, handle: &str, message: &str) -> Result<(), String> {
-        self.handles.send(handle, message)
-    }
-
-    fn live(&self) -> Vec<(String, String)> {
-        self.handles
-            .live_labels()
-            .into_iter()
-            .map(|(handle, label)| (handle, label.to_string()))
-            .collect()
     }
 }
 
@@ -2049,6 +2110,7 @@ impl Tool for SubagentAsyncTool {
             .ok_or_else(|| ToolError::Execution("本回合未挂载 subagent 能力".into()))?;
         let handle = runner
             .spawn(prompt, label, model, mode, ctx.boundary)
+            .await
             .map_err(ToolError::Execution)?;
         Ok(ToolResult::text(
             format!(
@@ -4382,7 +4444,7 @@ mod tests {
             .child_task(
                 resolved,
                 child_limits,
-                runner.live.enter(),
+                runner.live.enter().await,
                 mode,
                 Arc::new(QueueBoundarySource::new()),
             )
@@ -4581,8 +4643,8 @@ mod tests {
     }
 
     /// **explore 墙钟有界**：与父预算取 `min`；`general` 保持父预算。
-    #[test]
-    fn explore_child_budget_caps_wall_clock_but_general_keeps_parent() {
+    #[tokio::test]
+    async fn explore_child_budget_caps_wall_clock_but_general_keeps_parent() {
         let base = unique_subagent_test_dir("explore_budget");
         let limits = RunLimits::default();
         let parent_budget = Duration::from_secs(600);
@@ -4597,7 +4659,7 @@ mod tests {
         let explore = runner.child_task(
             Arc::new(RecordingModel::new("child-e")),
             limits.clone(),
-            runner.live.enter(),
+            runner.live.enter().await,
             SubagentMode::Explore,
             Arc::new(QueueBoundarySource::new()),
         );
@@ -4608,7 +4670,7 @@ mod tests {
         let general = runner.child_task(
             Arc::new(RecordingModel::new("child-g")),
             limits.clone(),
-            runner.live.enter(),
+            runner.live.enter().await,
             SubagentMode::General,
             Arc::new(QueueBoundarySource::new()),
         );
@@ -4629,7 +4691,7 @@ mod tests {
         let explore_tight = tighter.child_task(
             Arc::new(RecordingModel::new("child-t")),
             limits,
-            tighter.live.enter(),
+            tighter.live.enter().await,
             SubagentMode::Explore,
             Arc::new(QueueBoundarySource::new()),
         );
@@ -4682,6 +4744,7 @@ mod tests {
         let started = Instant::now();
         let handle = runner
             .spawn("查一下", "探查", None, SubagentMode::General, None)
+            .await
             .expect("应能启动");
         assert!(
             started.elapsed() < Duration::from_millis(150),
@@ -5175,9 +5238,13 @@ mod tests {
             _model: Option<&str>,
             _mode: SubagentMode,
             _boundary: Option<&dyn BoundarySource>,
-        ) -> Result<String, String> {
-            *self.seen_label.lock().unwrap() = Some(label.to_string());
-            Ok("sa1.1".to_string())
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+            let label = label.to_string();
+            let seen = Arc::clone(&self.seen_label);
+            Box::pin(async move {
+                *seen.lock().unwrap() = Some(label);
+                Ok("sa1.1".to_string())
+            })
         }
 
         fn send(&self, _handle: &str, _message: &str) -> Result<(), String> {
@@ -5393,8 +5460,8 @@ mod tests {
     }
 
     /// 工具 `model` 参数与角色定义 `model` 同时给出且不同 ⇒ `Err`（两个真值只留一个）。
-    #[test]
-    fn custom_agent_model_conflict_is_err() {
+    #[tokio::test]
+    async fn custom_agent_model_conflict_is_err() {
         let base = unique_subagent_test_dir("custom_model_conflict");
         let model = Arc::new(RecordingModel::new("rec"));
         let def = role_def_for_test("reviewer", None, Some("role-model"));
@@ -5428,6 +5495,7 @@ mod tests {
                 SubagentMode::custom("reviewer"),
                 None,
             )
+            .await
             .expect_err("双真值冲突必须 Err");
         assert!(err.contains("冲突"), "Err 正文必须点明模型冲突：{err}");
 

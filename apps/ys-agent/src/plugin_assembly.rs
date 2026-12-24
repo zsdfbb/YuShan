@@ -1,4 +1,4 @@
-//! 装配期插件折表：建临时 `App` → 提供 `ToolSink` → 挂三家 adapter 插件 → 折出 `Vec<ToolPlugin>` → `shutdown`；`App` 用完即弃（运行期工具面恒定）。
+//! 装配期插件折表：建临时 `App` → 提供 `ToolSink` → 挂全部 adapter / app 插件 → 折出 `Vec<ToolPlugin>` → `shutdown`；`App` 用完即弃（运行期工具面恒定）。
 
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ pub const APPENDED_ORDER: &[u16] = &[
     ys_tools_memory::ORDER,
 ];
 
-/// 装配期折表所需的输入：探测结果与三家 adapter 插件的配置。
+/// 装配期折表所需的输入：探测结果与全部 adapter 插件的配置。
 pub struct PluginInputs<'a> {
     /// 工作区根。
     pub workspace: &'a std::path::Path,

@@ -691,11 +691,16 @@ pub(crate) fn session_summary(path: &Path, meta: Option<&SessionMeta>) -> Sessio
         .and_then(|m| m.title.as_deref())
         .map(ys_wiring::sessions::derive_title)
         .unwrap_or_else(|| ys_wiring::sessions::DEFAULT_TITLE.to_string());
+    let (input_tokens, output_tokens) = meta
+        .map(|m| (m.input_tokens, m.output_tokens))
+        .unwrap_or((0, 0));
     SessionSummary {
         id,
         path: path.to_path_buf(),
         mtime,
         title,
+        input_tokens,
+        output_tokens,
     }
 }
 
@@ -2647,5 +2652,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// `session_summary` 从 meta 带出 token；无 meta 时为 0。
+    #[test]
+    fn session_summary_carries_tokens_from_meta() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "yushan_cap_summary_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("abc.jsonl");
+        std::fs::write(&path, "{}\n").unwrap();
+
+        let mut meta = SessionMeta::new(1);
+        meta.title = Some("带用量".into());
+        meta.input_tokens = 987;
+        meta.output_tokens = 65;
+        let s = session_summary(&path, Some(&meta));
+        assert_eq!((s.input_tokens, s.output_tokens), (987, 65));
+        assert_eq!(s.title, "带用量");
+        let s = session_summary(&path, None);
+        assert_eq!((s.input_tokens, s.output_tokens), (0, 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

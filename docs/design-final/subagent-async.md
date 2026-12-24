@@ -176,21 +176,19 @@ SubagentSendTool::call                          apps/ys-agent/src/subagent.rs:20
    超出 ⇒ `Err`（**不排队**）；回合内**并行槽位**数另由 `max_parallel_tools` 控制，
    超出的**工具调用**在批内排队（提示词里的 “extra calls queue” 说的是后者）。
 
-## 7. `LiveSubagents` 只是纯计数（当前无生产消费者）
+## 7. `LiveSubagents` 并发上限（4 槽 + 排队）
 
-`LiveSubagents`（`apps/ys-agent/src/subagent.rs:508`）—— `count()`（`:525`）与
-`enter()` 返回的 RAII 守卫（`:516`，drop 时自减，`:536`）。
+`LiveSubagents`（`apps/ys-agent/src/subagent.rs:438-470`）以
+`tokio::sync::Semaphore`（容量 = `ys_component::DEFAULT_MAX_PARALLEL_TOOLS` = 4，单一真值，
+与 `slot::SUBAGENT_PARALLELISM` 文案同源）控制**进程级在跑子 agent 数**：
 
-- **没有控制流消费者**。等待链拆除后，不再有任何代码用「在跑几个」决定收场或推进。
-  `count()` 带 `#[cfg(test)]`（`:524-525`）⇒ **生产路径里连读者都没有**，唯一读者是
-  `live_guard_returns_the_slot_on_drop`（`apps/ys-agent/src/subagent.rs:549`）。
-  TUI 目前也不读这个数；在跑句柄的口径看 `SubagentHandles::live_handles`（`:468`），不看这个计数。
-- 保留理由有两个，**都不依赖当前有消费者**：① `LiveGuard` 覆盖 `ChildTask::execute` 的
-  **四条退出路径**（组装失败 / `Ok` / `Err` / future 被 drop），保证「进程级在跑数」准确，
-  删掉守卫则将来任何读这个数的消费者都要重造它；② 将来做 TUI 计数 / 状态板时直接可用，
-  无需重新引入计数设施。
-- 与 `results` / `handles` 同样以 `Arc` 跨 `/resume` 重建共享（`apps/ys-agent/src/subagent.rs:1008`、
-  `apps/ys-agent/src/assembly.rs:126`）。
+- `enter(self: &Arc<Self>) -> LiveGuard` 为 `async fn`，在 `tokio::spawn` 之前 acquire，超限**排队而非报错**（ADR-0022 决策 14）。
+- `spawn_async` 先 `await` 名额再 `handles.register`，排队期间句柄不可见，取消等待不留悬空登记。
+- `LiveGuard` 持有 `OwnedSemaphorePermit`，`ChildTask._live` 覆盖全部退出路径，`Drop` 自动归还名额。
+- `SubagentRunner::spawn`（`crates/ys-tool/src/subagent.rs:50`）返回
+  `Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>` 以支持 `.await` 且保持 object-safe。
+- `count()` 带 `#[cfg(test)]`；生产路径不读它，仅测试断言用（在跑句柄口径仍看 `SubagentHandles::live_handles`）。
+- 与「每回合派发总量上限」`take_dispatch_slot`（`DEFAULT_MAX_DISPATCHES_PER_TURN = 16`，超限 `Err`）是**两个不同的上限**。
 
 ## 8. 验收锚点
 

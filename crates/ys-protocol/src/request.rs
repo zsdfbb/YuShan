@@ -423,6 +423,8 @@ mod tests {
             path: PathBuf::from("/tmp/sessions/2026-10-10-abc123.jsonl"),
             mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(1_760_000_000),
             title: "修复 UTF-8 边界".into(),
+            input_tokens: 1_234,
+            output_tokens: 56,
         }
     }
 

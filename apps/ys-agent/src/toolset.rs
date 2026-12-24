@@ -31,8 +31,7 @@ pub fn builtin_plugins(workspace: &Path, web: WebConfig) -> Vec<ToolPlugin> {
     )
 }
 
-/// [`builtin_plugins`] 本体：探测量与预算由调用方传入，保证「探测一次」。
-/// 网侧两条（order 9/10）由 [`ys_tools_web::web_tool_plugins`] 产出 —— 与 `WebToolsPlugin::apply` 同源。
+/// [`builtin_plugins`] 本体：探测量与预算由调用方传入，网侧两条走同源生产者。
 fn builtin_plugins_from(
     workspace: &Path,
     web: WebConfig,

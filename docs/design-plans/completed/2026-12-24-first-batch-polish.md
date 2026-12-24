@@ -13,14 +13,14 @@
 ## 设计
 - **U1（TUI 反馈 + 补全）**：
   - `events.rs` `dispatch` 的 `Action::Request` 分支在 `Request::SetAgent` 且 `app.is_turning` 时补一行 `TranscriptLine::System("已请求切换到 agent …，将在本回合结束后生效…")`，置 `app.follow = true`，照常 `send_request`；与 Shift+Tab 路径口径一致。
-  - `completion.rs` 的 `open_with_skills` / `auto_open_with_skills` / `matches_with_skills` / `entries_with_skills` 增 `agents: &[AgentEntry]` 参数（或新增 `*_with_agents` 变体保留旧测试调用）；候选 = 内置命令 + skill + `/agent <name>` 专属项（仅当首 token 为 `/agent`，replacement 为 `/agent <name> `，display 为 `/agent <name>  — <description>`）。`app.rs:461` 与 `events.rs:379` 传入 `&app.view.agents`。
+  - `completion.rs` 的 `open_with_skills` / `auto_open_with_skills` / `matches_with_skills` / `entries_with_skills` 增 `agents: &[AgentEntry]` 参数（或新增 `*_with_agents` 变体保留旧测试调用）；候选 = 内置命令 + skill + `/agent <name>` 专属项（仅当首 token 为 `/agent`，replacement 为 `/agent <name> `，display 为 `/agent <name>  — <description>`）。`app.rs:461` 与 `events.rs:379` 传入 `&app.view.agent.agents`。
 - **U2（会话列表 token）**：
   - `SessionSummary` 增 `input_tokens: u32`、`output_tokens: u32`（`#[serde(default)]` 保证老 JSON 兼容）；`ys-wiring/src/sessions.rs:56-71` 从首行 `SessionMeta` 解析并带出，`capabilities.rs:674-693` `session_summary` 同步。
   - `prompter.rs:207-213` `session_label` 在 `<id> · <title> · <相对时间>` 后追加 ` · <in>/<out> tok`（无数据时 `0/0` 或省略由实现定，但 id 必须完整前置，反解契约不变）。
 - **U3（提示词 + 并发配额，合并以共用 FNV 锚）**：
   - `tool_prompts.rs` `slot::TODO_MAINTAIN` 增「不重复渲染计划内容」；`slot::NARRATE` 增「单次或少量 read 免更新」；`slot::SUBAGENT_PARALLELISM` 的数字继续引用 `ys_component::DEFAULT_MAX_PARALLEL_TOOLS`（单一真值，不改常量值）。
   - `subagent.rs` `LiveSubagents` 用 `tokio::sync::Semaphore`（容量 = `DEFAULT_MAX_PARALLEL_TOOLS`）实现并发上限与排队：`enter` 改为 `async fn enter(self: &Arc<Self>) -> LiveGuard`，在 `tokio::spawn` 之前 acquire，`LiveGuard::drop` 释放 permit；`count()` 测试辅助保留。超限排队而非报错，符合 ADR-0022 决策 14。
-  - 显式更新 `prompt.rs:1615` `main_system_prompt_body_is_byte_stable`、`toolset.rs:911/916` `fp_tools` / `fp_parent` 三个 FNV 锚。
+  - 显式更新 `prompt.rs:1633` `main_system_prompt_body_is_byte_stable` 锚点；`toolset.rs` `fp_tools` / `fp_parent` 不变（工具描述未改）。
 
 ## 涉及文件
 - 修改: `crates/ys-tui-coding/src/events.rs`, `crates/ys-tui-coding/src/completion.rs`, `crates/ys-tui-coding/src/app.rs`
@@ -46,7 +46,7 @@
 - **验收人**: review subagent
 
 #### N4: 提示词增补与 FNV 锚同步
-- **验收方法**: `./scripts/par-test.sh` — `main_system_prompt_body_is_byte_stable`、`fp_tools`、`fp_parent` 与全量测试全绿
+- **验收方法**: `./scripts/par-test.sh` — `main_system_prompt_body_is_byte_stable`、`fp_tools`、`fp_parent` 与全量测试全绿（后两者不变即通过）
 - **优先级**: 必测
 - **验收人**: review subagent
 
@@ -74,5 +74,5 @@
 ## 风险与注意事项
 - `completion.rs` 既有 9 条补全测试钉死候选表，新增 agent 段须保持内置命令在前、skill 居中，避免破坏 `/` 浮层顺序断言。
 - `session_label` 的 id 必须完整前置，尾部追加 token 不得影响 `prompter.rs` 反解。
-- 提示词改动会破三个 FNV 锚，须一次改完并同步；`prompt-style` 判据要求只往现有块加行、slot 编号不动。
+- 提示词改动会破 `main_system_prompt_body_is_byte_stable`，须显式更新；`prompt-style` 判据要求只往现有块加行、slot 编号不动。
 - `LiveSubagents::enter` 改 async 后须在所有 `tokio::spawn` 前 acquire，守卫必须覆盖全部退出路径（RAII `Drop` 释放 permit）。

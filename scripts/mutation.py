@@ -1749,6 +1749,45 @@ PLUGIN: list[Mutant] = [
             "    let _ = loop_factory;",
         )],
     ),
+    Mutant(
+        group="plugin",
+        package="ys-agent",
+        name="tools-basic 插件不贡献基础工具",
+        desc="M2.5：basic 插件 apply 空转 ⇒ 折表少 9 条基础工具",
+        cmd=CMD_PKG,
+        expect_red="plugin_fold_matches_sync_producers",
+        edits=[(
+            "adapters/tools-basic/src/plugin.rs",
+            "            for plugin in plugins {",
+            "            for plugin in Vec::<ToolPlugin>::new() {",
+        )],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-agent",
+        name="split 把追加前段错归基础表",
+        desc="M2.5：追加顺序是契约，bash_bg / subagent_* 进子表会破坏前缀与追加段断言",
+        cmd=CMD_PKG,
+        expect_red="plugin_folded_build_role_is_byte_equal_to_sync_path",
+        edits=[(
+            "apps/ys-agent/src/plugin_assembly.rs",
+            "        .partition(|p| APPENDED_ORDER.contains(&p.order));",
+            "        .partition(|p| p.order >= ys_tools_todo::ORDER);",
+        )],
+    ),
+    Mutant(
+        group="plugin",
+        package="ys-agent",
+        name="subagent 插件少贡献一条工具",
+        desc="M2.5：三条派发工具同源声明，少一条 ⇒ 父表追加段与同步路径断言红",
+        cmd=CMD_PKG,
+        expect_red="subagent_tool_plugins",
+        edits=[(
+            "apps/ys-agent/src/subagent_plugin.rs",
+            "        ToolPlugin::new(ORDER_SUBAGENT_SEND, vec![Box::new(SubagentSendTool::new())]),",
+            "        // mutated: omit subagent_send",
+        )],
+    ),
 ]
 
 

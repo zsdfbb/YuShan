@@ -376,7 +376,11 @@ pub fn handle_key(
         }
         // Tab：输入以 `/` 开头时开补全浮层（无命中或非 `/` 开头 = no-op）。
         KeyCode::Tab => {
-            if let Some(state) = completion::open_with_skills(&app.input.text, &app.view.skills) {
+            if let Some(state) = completion::open_with_skills(
+                &app.input.text,
+                &app.view.skills,
+                &app.view.agent.agents,
+            ) {
                 app.completion = Some(state);
             }
         }
@@ -669,6 +673,16 @@ fn dispatch(
                         "已排队：本回合结束后执行该 shell 命令…".into(),
                     ));
                 app.follow = true;
+            }
+            // **回合中的 `/agent <name>` 照常投出**（自然排到回合之间执行），当场补一行反馈（同 Shift+Tab）。
+            if app.is_turning {
+                if let Request::SetAgent { name: Some(shown) } = &req {
+                    app.transcript
+                        .push(TranscriptLine::System(format!(
+                            "已请求切换到 agent {shown}，将在本回合结束后生效…"
+                        )));
+                    app.follow = true;
+                }
             }
             // **`/plan <任务>`**：切换与派活同在一条请求里（切失败则不派），故本地只能先回显用户行，不置 turn 态（回合真开跑时靠 `UserMessage` 回声认领）。
             if let Request::Plan { task } = &req {
@@ -1467,6 +1481,38 @@ mod tests {
             "`!cmd` 不得走 steering 或轮边界"
         );
         assert!(a.is_turning, "回合状态不被 shell 命令打断");
+    }
+
+    /// 回合中 `/agent <name>` 排队：补「已请求切换」System 行 + `follow=true` + 照常投出 `SetAgent`。
+    #[test]
+    fn test_dispatch_set_agent_while_turning_feedback_and_queues() {
+        let ch = channels();
+        let mut a = app();
+        a.is_turning = true;
+        a.follow = false;
+
+        dispatch(
+            &mut a,
+            &ch.req_tx,
+            &ch.bnd_tx,
+            Action::Request(Request::SetAgent {
+                name: Some("reviewer".into()),
+            }),
+        );
+
+        assert!(
+            a.transcript.iter().any(|l| matches!(l, TranscriptLine::System(s) if s.contains("已请求切换") && s.contains("reviewer"))),
+            "回合中必须补反馈行：{:?}",
+            a.transcript
+        );
+        assert!(a.follow, "贴底让反馈行可见");
+        assert_eq!(
+            ch.next_request().expect("仍要投出 SetAgent"),
+            Request::SetAgent {
+                name: Some("reviewer".into())
+            }
+        );
+        assert!(ch.next_boundary().is_none(), "不走轮边界");
     }
 
     /// `/goal clear` 是**双信道**动作：边界收一条 `Abort`（回合内立刻收尾）+ 请求收一条 `SetGoal { text: None }`（回合之间清目标），**各恰好一条**；两条无条件投。
@@ -3303,6 +3349,21 @@ mod tests {
         let state = a.completion.as_ref().expect("skill 命中即开浮层");
         assert_eq!(state.items.len(), 1, "{:?}", state.items);
         assert_eq!(state.items[0].replacement, "/commit ");
+        assert!(ch.next_request().is_none(), "开浮层不发请求");
+    }
+
+    /// `/agent` + Tab 出 agent 名字候选，选中后 replacement 写回输入框。
+    #[test]
+    fn test_tab_completion_includes_agent_names() {
+        let ch = channels();
+        let mut a = app_with_agents(Some("general"), &["general", "reviewer"]);
+        a.input.insert_str("/agent");
+        key(&mut a, &ch, KeyCode::Tab);
+
+        let state = a.completion.as_ref().expect("`/agent` 应开浮层");
+        let reps: Vec<&str> = state.items.iter().map(|i| i.replacement.as_str()).collect();
+        assert_eq!(reps, vec!["/agent ", "/agent general ", "/agent reviewer "]);
+        assert!(state.items[2].display.contains("reviewer"));
         assert!(ch.next_request().is_none(), "开浮层不发请求");
     }
 

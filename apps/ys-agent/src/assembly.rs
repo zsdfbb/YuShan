@@ -252,27 +252,14 @@ impl AgentFactory {
         // 子 agent 的工具表 = 基础 11 元（按角色允许集过滤；`None` 时逐字节同 `build_tools`）—— 永远无追加段。
         let sandbox_config = crate::config::Config::configured_sandbox();
         let credential_paths = crate::config::Config::configured_credential_paths();
+        let opts = self.probe_opts(role, sandbox_config.as_deref(), credential_paths.as_deref());
+        // 探测（PATH 扫描 + 执行器 / 沙箱）与角色无关 ⇒ 按 `(workspace, 策略)` 缓存，切换角色只重建工具表。
+        let probe = self.cached_probe(workspace, &opts);
         let readonly_builtin = role
             .map(|def| crate::roles::is_readonly_builtin(&def.name))
             .unwrap_or(false);
-        // `plan` 的只读靠 `ro` 沙箱；它是角色自己的约束，压过 `--no-sandbox` 与 `config.toml` 的 `off`。
-        let sandbox_override: Option<&str> = if readonly_builtin {
-            Some("ro")
-        } else {
-            self.sandbox_override.as_deref()
-        };
         type PluginSlot = Option<Vec<ys_tool::ToolPlugin>>;
         type LoopSlot = Option<std::sync::Arc<dyn crate::agent_loop_service::AgentLoopFactory>>;
-        let opts = toolset::ToolOpts {
-            allow: role.and_then(|def| def.tools.as_deref()),
-            sandbox: sandbox_config.as_deref(),
-            sandbox_override,
-            budget: Some(self.result_budget),
-            credentials: credential_paths.as_deref(),
-            ..toolset::ToolOpts::default()
-        };
-        // 探测（PATH 扫描 + 执行器 / 沙箱）与角色无关 ⇒ 按 `(workspace, 策略)` 缓存，切换角色只重建工具表。
-        let probe = self.cached_probe(workspace, &opts);
         let (base_plugins, basic_and_appended, appended, loop_factory):
             (PluginSlot, PluginSlot, PluginSlot, LoopSlot) = match plugins {
             Some(tools) => (
@@ -349,6 +336,31 @@ impl AgentFactory {
             #[cfg(test)]
             child_specs,
         })
+    }
+
+    /// 装配期探测键：与 `build_role_with_plugins` 同源，保证 `fold_plugins` 与装配共用同一份 `Probe`。
+    pub fn probe_opts<'a>(
+        &'a self,
+        role: Option<&'a crate::roles::RoleDef>,
+        sandbox_config: Option<&'a str>,
+        credential_paths: Option<&'a [String]>,
+    ) -> toolset::ToolOpts<'a> {
+        let readonly_builtin = role
+            .map(|def| crate::roles::is_readonly_builtin(&def.name))
+            .unwrap_or(false);
+        let sandbox_override: Option<&str> = if readonly_builtin {
+            Some("ro")
+        } else {
+            self.sandbox_override.as_deref()
+        };
+        toolset::ToolOpts {
+            allow: role.and_then(|def| def.tools.as_deref()),
+            sandbox: sandbox_config,
+            sandbox_override,
+            budget: Some(self.result_budget),
+            credentials: credential_paths,
+            ..toolset::ToolOpts::default()
+        }
     }
 
     /// 取缓存的探测结果（未命中则现探并记下）：键 = 工作区 + 两个沙箱选择键。
@@ -1038,6 +1050,19 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// **N4**：同一 `(workspace, 策略)` 的折表与装配共用同一份 `Probe`（缓存只填一项）。
+    #[test]
+    fn cached_probe_is_shared_and_deterministic() {
+        let _guard = crate::test_env::env_lock();
+        let base = unique_dir("shared_probe");
+        let f = factory(&base);
+        let opts = f.probe_opts(None, None, None);
+        let first = f.probe_for(&base, &opts);
+        let second = f.probe_for(&base, &opts);
+        assert_eq!(f.probe_cache.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// **M2**：插件折表路径（`build_role_with_plugins`）与同步路径（`build_role`）的两表 JSON 逐字节相同。

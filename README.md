@@ -34,19 +34,6 @@ $ ys-agent --json "跑一遍测试"    # 事件流，给别的程序吃
 
 这张表只说明一件事：光跑一个 agent 循环，不需要几百兆内存。
 
-<details>
-<summary><b>怎么测的（可以自己复现）</b></summary>
-
-同一台机器（Ryzen 9 7945HX，Linux 7.0），每个 CLI 在伪终端里起来，等 6 秒，按进程名把相关进程的 `VmRSS` 加起来，每种跑 3 遍取范围：
-
-```console
-$ python3 scripts/audit.py ram --rounds 3 -v
-```
-
-脚本处理了辅助进程脱离进程树（Codex 的 `app-server` 挂到 systemd 下）与进程名边界（`pi` 会撞上 `pipewire`）两个坑。
-
-</details>
-
 ## 特点
 
 - **派活能给子 agent 换模型**：粗活派给便宜的模型、复核派给强的，主 agent 自己的模型不受影响。
@@ -69,7 +56,7 @@ $ ys-agent
 
 `--dry-run` 只看计划，`--uninstall` 只删二进制、不动 `~/.yushan`；升级用 `git pull && ./scripts/install.sh`，装齐两个二进制用 `./scripts/install.sh all`。
 
-首次启动在界面里输入 `/login` 选 provider 并填 key；不想开界面就 `ys-agent -p "这个项目是做什么的"`。配置在 `~/.yushan/config.toml`（0600），`ys-agent init` 可生成带注释的完整模板（已存在则只补缺失键）；环境变量直连已全部删除，`--config <path>` 可换配置文件。
+首次启动在界面里输入 `/login` 选 provider 并填 key；不想开界面就 `ys-agent -p "这个项目是做什么的"`。配置在 `~/.yushan/config.toml`（0600），`ys-agent init` 可生成带注释的完整模板（已存在则只补缺失键）；消除环境变量直连，`--config <path>` 可换配置文件。
 
 ## 模型后端
 

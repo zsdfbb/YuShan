@@ -1,4 +1,4 @@
-//! assistant markdown → owned `Line`（旧 `tui_markdown` 的唯一调用点），返回前执行**表格窄屏守卫**：表格行超宽则整条退回 raw，否则会被 `Paragraph` 二次折行而损坏表格。
+//! assistant markdown → owned `Line`（`tui_markdown` 的唯一调用点）。**不做表格窄屏回退**：表格在窄窗下会被消费方的 `Paragraph` 二次折行，但整条回答的 Markdown 样式永不丢失。
 
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
@@ -6,17 +6,7 @@ use tui_markdown::Options;
 
 use crate::styles::AssistantStyles;
 
-/// 表格框线字符（库画表格只用这些），产出行含其中任一字符即视为**表格行**；**不把 `─` 作判据**（分隔线 `---` 是 `U+002D`）。
-const TABLE_FRAME_CHARS: [char; 10] = ['│', '┌', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘'];
-
-/// 该行是否为表格行（含任一框线字符）。
-fn is_table_line(line: &Line<'static>) -> bool {
-    line.spans
-        .iter()
-        .any(|s| s.content.chars().any(|c| TABLE_FRAME_CHARS.contains(&c)))
-}
-
-/// 渲染一条 assistant markdown；`width` 是**表格可用的总列数**，正文 wrap 交给消费方的 `Paragraph`，且**表格守卫内置**：只对含框线字符的行量宽，任一行 > `width` 即整条退回 raw（正文行超宽不触发）。
+/// 渲染一条 assistant markdown；`width` 是**表格可用的总列数**，正文 wrap 交给消费方的 `Paragraph`。
 pub(crate) fn render(src: &str, width: usize, styles: AssistantStyles) -> Vec<Line<'static>> {
     #[cfg(test)]
     record_render_call();
@@ -51,15 +41,7 @@ pub(crate) fn render(src: &str, width: usize, styles: AssistantStyles) -> Vec<Li
         })
         .collect();
 
-    // 表格窄屏守卫：库当 `width < (3N+1) + Σ(每列最宽单字素宽)` 时直接产出超宽行；只量**表格行**，正文行不参与判定。
-    if lines
-        .iter()
-        .any(|line| is_table_line(line) && line.width() > width)
-    {
-        return raw_plain_lines(src);
-    }
-
-    // CJK 断点：必须在**表格守卫之后**（保证 raw 回退的产物仍是未插断点的源文本）。
+    // 不在此处回退 raw：曾按「行内含框线字符且超宽」判表格行并整条退回，但正文里的 `│`（流程/字段分隔）与中文长句（常态超窗宽）一碰面就会命中 ⇒ 整条回答的 Markdown 被静默丢掉。
     let code = styles.palette().code;
     lines
         .into_iter()
@@ -85,13 +67,6 @@ fn insert_cjk_breakpoints(line: Line<'static>, code: Color) -> Line<'static> {
     let mut owned = Line::from(spans).style(line.style);
     owned.alignment = line.alignment;
     owned
-}
-
-/// 退化路径：按 `\n` 原样切行得**无样式、不折行**纯文本（预折行会把单词 / URL 从中间截断）；raw 行是源文本、不含框线字符，不会被表格判定命中。
-fn raw_plain_lines(src: &str) -> Vec<Line<'static>> {
-    src.split('\n')
-        .map(|logical| Line::from(logical.to_owned()))
-        .collect()
 }
 
 // 测试打点：只数「解析」实际发生次数（N7 断言 ≤ 11），不依赖任何计时。
@@ -793,25 +768,50 @@ def f(x):
         }
     }
 
-    /// N5：表格窄屏守卫 —— 任意宽度下，凡**含框线字符**的行显示宽度都不得超过 `width`；raw 行是源文本，该判定对它天然 vacuous。
+    /// 回归：正文里出现字面 `│`（流程 / 字段分隔）+ 该行超窗宽 ⇒ **不得**整条退 raw。
+    /// 历史：曾按「行内含框线字符且超宽」判表格行并 `return raw_plain_lines(src)`，
+    /// 而 `│` 在中文技术回答里很常见、中文长句常态超窗宽 ⇒ 整条回答的 Markdown 被静默丢掉。
     #[test]
-    fn n5_table_never_exceeds_width() {
-        let ascii2 = "| a | b |\n| - | - |\n| c | d |\n";
-        let ascii3 = "| one | two | three |\n| - | - | - |\n| 1 | 2 | 3 |\n";
-        let cjk = "| 名称 | 值 |\n| -- | -- |\n| 中文 | 数字 |\n";
+    fn prose_with_box_drawing_char_keeps_markdown_styles() {
+        let src = "## 结论\n\n流程是 `输入 │ 校验 │ 输出` 这样的三段，\
+                   后面还有很长的一段中文解释文字说明每一步都在做什么所以会超出窗宽。\n\n**重点**在此。\n";
+        for width in [8usize, 40, 80, 120] {
+            let lines = r(src, width);
+            let joined = flat_all(&lines);
+            assert!(
+                !joined.contains("##"),
+                "w={width}：标题标记 `##` 不得回流（说明退了 raw）：{joined}"
+            );
+            assert!(
+                !joined.contains("**"),
+                "w={width}：不得残留字面 `**`（说明退了 raw）：{joined}"
+            );
+            assert!(
+                has_span(&lines, "重点", |s| s
+                    .style
+                    .add_modifier
+                    .contains(Modifier::BOLD)),
+                "w={width}：粗体应保留 BOLD"
+            );
+        }
+    }
 
-        for width in 1..=80usize {
-            for src in [ascii2, ascii3, cjk] {
-                for line in r(src, width) {
-                    if is_table_line(&line) {
-                        assert!(
-                            line.width() <= width,
-                            "表格行在 width={width} 出现超宽：{}",
-                            flat(&line)
-                        );
-                    }
-                }
-            }
+    /// 窄窗下表格**仍按表格渲染**（不退回源码）：框线可以比窗口宽、由 `Paragraph` 折行，
+    /// 但这是可接受的代价 —— 比整条回答丢样式轻得多。
+    #[test]
+    fn narrow_table_renders_as_table_not_source() {
+        let src = "| one | two | three |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n";
+        for width in [1usize, 8, 20, 80] {
+            let lines = r(src, width);
+            let joined = flat_all(&lines);
+            assert!(
+                joined.contains('│'),
+                "w={width}：表格应仍画出框线（不得退回源码）：{joined}"
+            );
+            assert!(
+                !joined.contains("| --- |"),
+                "w={width}：不得残留字面分隔行（说明退了 raw）：{joined}"
+            );
         }
     }
 
@@ -828,9 +828,9 @@ def f(x):
         }
     }
 
-    /// 边界：空串 / 半截围栏 / 深嵌套引用 / 超长正文 / 只有表头 / emoji 都不 panic，且凡含框线字符的行 ≤ width。
+    /// 边界：空串 / 半截围栏 / 深嵌套引用 / 超长正文 / 只有表头 / emoji 都不 panic。
     #[test]
-    fn edge_inputs_do_not_panic_and_table_stays_within_width() {
+    fn edge_inputs_do_not_panic() {
         let cases = [
             "",
             "```rust\nfn main() {",
@@ -841,15 +841,7 @@ def f(x):
         ];
         for src in cases {
             let lines = r(src, 40);
-            for line in &lines {
-                if is_table_line(line) {
-                    assert!(
-                        line.width() <= 40,
-                        "边界输入 {src:?} 的表格行超宽: {}",
-                        flat(line)
-                    );
-                }
-            }
+            assert!(!lines.is_empty() || src.is_empty(), "{src:?} 应产出内容");
         }
     }
 
@@ -891,34 +883,8 @@ def f(x):
         );
     }
 
-    /// 窄表退 raw 的正面用例（变异 ① 的对应）：极小宽度下表格必然溢出 ⇒ 该条退回无样式 raw。
-    #[test]
-    fn narrow_table_falls_back_to_raw() {
-        let src = "| one | two | three |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n";
-        let lines = r(src, 8);
-        let joined = flat_all(&lines);
-        assert!(!joined.contains('│'), "退 raw 后不应含框线字符：{joined}");
-        assert_eq!(
-            lines.len(),
-            src.split('\n').count(),
-            "raw 应严格按 `\\n` 原样切行（含结尾空行）"
-        );
-        assert!(
-            lines
-                .iter()
-                .all(|l| l.style == ratatui::style::Style::default()),
-            "raw 不应带行级样式"
-        );
-        assert!(
-            lines.iter().all(|l| l
-                .spans
-                .iter()
-                .all(|s| s.style == ratatui::style::Style::default())),
-            "raw 不应带 span 样式"
-        );
-    }
-
-    /// 空串输入不 panic。
+    /// 窄表不再有 raw 回退路径（变异测试对应的行为已删除）：先把「表格不超宽」换成
+    /// 「表格永远以表格形态渲染」，防的是「又加回整条 raw 回退」。
     #[test]
     fn empty_input_yields_no_overwide_lines() {
         let lines = r("", 20);

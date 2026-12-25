@@ -530,7 +530,7 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 | D9 | 设计 §4 说 app 的 `format.rs`「只剩 `format_tokens`」 | app 的 `format.rs` **删除**；`format_tokens` / `format_duration` 落在 `ys-tui-coding/src/format.rs` | 唯一消费者（渲染）已在 TUI crate |
 | D10 | review R2「倾向」在 `Outbound` 加 `Diagnostic { level, text }` | **未采纳** —— 采纳 design §6「没有 `Diagnostic` 变体」 | 命令期诊断走 `Output`、库内部走日志文件，通用变体无消费者 |
 | D11 | 本篇未写（会话默认新会话特性落地后补） | 初始化顺序：`--resume` 解析 + `pick`/`resolve` 与**读回 meta** 必须排在**模型解析之前**（meta 参与模型选择），且都在建 runtime / 起屏之前（picker 输出走 stderr） | 见 `docs/design-final/session-default-new.md`；ADR-0026 |
-| D12 | md 渲染设计 §2.6 / 不变量 3：「量一遍产出行的显示宽度，**任一行** > `inner_w` 即令该条退回 raw 文本」 | 越界判定**只作用于表格行**（行内含框线字符 `│┌┬┐├┼┤└┴┘` 之一即视为表格行；**不含 `─`** —— 分隔线 `---` 是普通连字符） | 库的 `Options::table_width` **只 wrap 表格单元格、不 wrap 正文**（`options.rs:104-108`；`table_width` 全库仅 `renderer/mod.rs:91` 一处消费）⇒ 按「任一行」判会让任何长于窗宽的正文段落把整条回答退成纯文本，**特性静默失效** |
+| D12 | md 渲染设计 §2.6 / 不变量 3：「量一遍产出行的显示宽度，**任一行** > `inner_w` 即令该条退回 raw 文本」 | **不做越界判定**（2026-12-25 修订）：先收窄为「只作用于表格行」，后发现该判据本身靠猜（行内含框线字符即算表格行）而 `│` 是中文常规字符 ⇒ 整道回退删除（M13） | 库的 `Options::table_width` **只 wrap 表格单元格、不 wrap 正文**（`options.rs:104-108`；`table_width` 全库仅 `renderer/mod.rs:91` 一处消费）⇒ 按「任一行」判会让任何长于窗宽的正文段落把整条回答退成纯文本；而「表格行」判定又无法从渲染产物可靠区分 ⇒ 回退本身的代价高于它防的问题 |
 | D13 | md 渲染设计 §2.4：「`build_text` 每帧被调 2 次（`max_scroll_offset` 一次 + `draw_transcript` 一次）」 | 帧路径 `build_text` **每帧只被调 1 次**（`draw_transcript` 内），其后的 `line_count` 与它基于**同一份**产物 | `ui` 顶部取一次 `now` 只传给它下面的绘制链；`total_rows` / `max_scroll_offset` **只服务事件路径**（↑↓ 滚动 / resize 夹取 `scroll_offset`），不在帧内调用 |
 
 ### 8.2 design.md 未写、实现时补的微决策
@@ -549,7 +549,7 @@ TUI 据此把 `command_in_flight` 重新置上（它会被任意其它出站消�
 | M10 | **`/skills` 命令（skills 特性落地后补）**：TUI 浮层列全部 skill（`/command  — description`，按 `command` 升序、**排除被内置命令遮蔽的**——与 `/` 浮层同一条规则），选中后**回填输入框** `/<command> `（尾随空格）而**不发 `Request`**：skill 常带参数（`/git-status --short`），用户补完再回车；`-p` / `--json` 无 TUI，不涉及此路。为此 `resolve_prompt` 的返回类型由 `Result<Request, _>` 改为 **`Result<PromptOutcome, _>`**（`PromptOutcome::Request` \| `PromptOutcome::Prefill(String)`），`run_prompt` 据此分支「发送」或「回填输入框」。选项文本与 `/` 补全**共用** `completion::skill_label` —— `Prompter::select` 只回传**显示串**，反解回 `command` 靠的就是这条格式（**故它是承重的**） | `ys-tui-coding/src/{commands,prompter,run,completion}.rs` |
 | M11 | **`/new` 惰性不预建会话文件**：默认新会话 + 显式 `--resume` 落地后 `latest_session_path` 已删，「预建空文件以免重启选回旧文件」的旧理由失效 —— `/new` 只换 `session` 句柄，新文件首次 `append` 才落盘（旧文件保留） | `apps/ys-agent/src/{wiring,capabilities}.rs`；见 `docs/design-final/session-default-new.md` |
 | M12 | **`chat_block() -> Block<'static>`**：Chat 内区统一取自同一 `Block` 实例的 `inner(area)` —— `max_scroll_offset_at` 与 `draw_transcript` 共用同一构造，杜绝各处手写 `saturating_sub(2)` 漂移（`inner_h` 漏改是合法 `usize` 减法、编译器不抓） | `ys-tui-coding/src/draw.rs` |
-| M13 | **表格行判定 `is_table_line`**：行内含 `│┌┬┐├┼┤└┴┘` 任一即视为表格行（**不含 `─`**）；raw 路径按 `\n` **原样切行、无样式、不预折行**（正文折行归消费方 `Paragraph`，预折行会把单词 / URL 从中间截断）。`tui_markdown::` 路径**只出现在** `md.rs` 与 `styles.rs`（可 grep 断言） | `ys-tui-coding/src/md.rs` |
+| M13 | **无表格窄屏回退**（2026-12-25 修订）：`md::render` 只做「库渲染 + owned 转换 + 补 `fg` + CJK 断点」，**不量宽、不退回 raw**。旧实现按「行内含框线字符 `│┌┬┐├┼┤└┴┘` 任一且超窗宽」判表格行并整条退回源码；但 `│` 在中文技术回答里很常见（流程 / 字段分隔）而中文长句常态超窗宽，两者一碰面就整条丢 Markdown。窄窗下表格会被消费方的 `Paragraph` 二次折行（框线可能错位），**有意接受**——比整条丢样式轻。`tui_markdown::` 路径**只出现在** `md.rs` 与 `styles.rs`（可 grep 断言） | `ys-tui-coding/src/md.rs` |
 | M14 | **缓存 + 节流状态落在 `RenderCache` 内**：键 `(槽下标, src.len(), width)`；`now: Instant` **由调用方注入**（缓存内不调 `Instant::now()`，否则无法确定性单测）；`RENDER_THROTTLE = 100ms`；单条 > `MAX_CACHED_SRC`(256 KiB) 渲染进 `scratch` 暂存并返回、**不写 slot**（真的不入缓存）；`finish(idx)` 由 `App::finish_turn` 调用，而 `finish_turn` **只在 `RunFinished` / `RunFailed` 两个分支**被调 —— **不是每帧**（每帧调会让每条消息每帧整条重解析，缓存完全失效） | `ys-tui-coding/src/{cache,app}.rs` |
 | M15 | **panic hook 的 `panic_hook_body<T>(restore, delegate, info)` 泛型化**：泛型 `T` 是为**可单测**（`PanicHookInfo` 无法在测试里构造，单测传一个假 `T` 即可断言「先恢复、后 delegate」）；`restore_sequence()` 由 `exit_payload`（正常退出）与 panic hook **共用**（四条命令各改一个互不相干的模式位；唯一先后约束是「退 alt-screen 必须在回放段之前」—— 回放落点靠 `?1049l` 恢复） | `ys-tui-coding/src/run.rs` |
 | M16 | **绘制路径不得 panic**：`push_non_assistant` 的 `Assistant` 分支从 `unreachable!()` 改为**降级为 raw** + `debug_assert!(false, …)`（测试期大声、生产期降级）—— 绘制 panic 会把终端留在 raw mode（§14.7）。该分支正常不可达（两个调用点都提前分流 Assistant） | `ys-tui-coding/src/draw.rs` |
@@ -605,22 +605,23 @@ workspace 975 → 1005 passed，ignored 7 → 8（新增的 1 个 `ignore` 是 `
 | 模块（新/改） | 条数 | 用例 |
 |---|---|---|
 | `cache.rs`（**新**） | 9 | `pure_memo_rerender_is_identical` / `same_key_within_window_reuses` / `len_change_forces_rerender_after_window` / `width_change_forces_rerender` / `different_idx_are_independent_slots` / `sync_len_growth_finishes_previous_line` / `explicit_finish_forces_rerender` / `oversized_src_is_not_cached` / `n7_streaming_throttle_bounds_calls_and_finishes_complete` |
-| `md.rs`（**新**） | 11 | `n3_heading_levels_…` / `n3_bold_italic_inline_code_link` / `n3_blockquote_list_fenced_code_table` / `n3_no_default_palette_leak` / `n5_table_never_exceeds_width` / `n6_non_table_has_no_vertical_border` / `edge_inputs_do_not_panic_and_table_stays_within_width` / `empty_input_yields_no_overwide_lines` / `long_plain_line_is_not_prewrapped` / `narrow_width_long_prose_keeps_markdown_styles` / `narrow_table_falls_back_to_raw` |
+| `md.rs`（**新**） | 11 | `n3_heading_levels_…` / `n3_bold_italic_inline_code_link` / `n3_blockquote_list_fenced_code_table` / `n3_no_default_palette_leak` / `prose_with_box_drawing_char_keeps_markdown_styles` / `narrow_table_renders_as_table_not_source` / `n6_non_table_has_no_vertical_border` / `edge_inputs_do_not_panic` / `empty_input_yields_no_overwide_lines` / `long_plain_line_is_not_prewrapped` / `narrow_width_long_prose_keeps_markdown_styles` |
 | `styles.rs`（**新**） | 2 | `overrides_do_not_match_default_palette` / `chosen_shapes_are_as_designed` |
 | `draw.rs`（**改**） | 6 | `n4_line_count_equals_per_line_accumulation` / `n6_chat_inner_has_no_vertical_border_for_non_table_md` / `n8_plain_lines_contain_raw_markdown` / `geometry_top_border_inner_is_h_minus_1_by_w` / `geometry_follow_keeps_last_line_and_scroll_matches_line_count` / `throttle_consistency_scroll_and_draw_share_product` |
 | `run.rs`（**改**） | 2 | `restore_sequence_contains_terminal_state_restore` / `panic_hook_body_restores_then_delegates` |
 
 **变异义务（六条 + U3 的 panic hook 变异）—— 全部演示「注入 bug ⇒ 用例变红」**：
 
-- **M1** 关掉表格窄屏守卫（`if false && …`）→ **2 条**用例变红：`n5_table_never_exceeds_width`
-  与 `narrow_table_falls_back_to_raw`。
+- **M1** 加回表格窄屏守卫（把 `is_table_line` + 整条 `raw_plain_lines` 回退贴回去）→ **2 条**用例变红：
+  `prose_with_box_drawing_char_keeps_markdown_styles`（正文 `│` 不得触发）与
+  `narrow_table_renders_as_table_not_source`（窄表仍以表格形态渲染）。
 - **M2** 让缓存永不失效 / 命中键去掉 `width` → `width_change_forces_rerender` 变红。
 - **M3** 漏覆写一个 `StyleSheet` 方法（删 `fn link`）→ **3 条**用例变红：`overrides_do_not_match_default_palette`、
   `n3_bold_italic_inline_code_link`、`n3_no_default_palette_leak`。
 - **M4** 内区改回 `saturating_sub(2)` / `h-2` → **3 条**用例变红：`geometry_follow_keeps_last_line_and_scroll_matches_line_count`、
   `test_scroll_uses_wrapped_rows_not_transcript_entries`、`throttle_consistency_scroll_and_draw_share_product`。
 - **M5** 摘掉节流、改回逐 delta 重渲染 → `n7_streaming_throttle_bounds_calls_and_finishes_complete` 变红。
-- **M6** 把守卫判定放宽回「任意行」（去掉 `is_table_line`）→ `narrow_width_long_prose_keeps_markdown_styles` 变红。
+- **M6** 守卫已删除（2026-12-25）；对应变异改为上一条的「加回守卫」。
 - **U3 的 panic hook 变异 A–D**（先 delegate 后 restore / 删 `LeaveAlternateScreen` / 删 `restore()` / 删 `delegate()`）
   均变红；**变异 G**（删 `restore_sequence()` 的 `PopKeyboardEnhancementFlags`）在补断言后由「存活」转为被捕获。
 
@@ -682,10 +683,9 @@ workspace 975 → 1005 passed，ignored 7 → 8（新增的 1 个 `ignore` 是 `
 
 **md 渲染（§14）的诚实清单**：
 
-- **字面 `│`(U+2502) 会被误判为表格行**：正文里若出现字面 `│` 且该行超窗宽，会整条退 raw ——
-  **设计有意接受**（代价极低；ASCII `|` 不触发）。
-- **「整条退」的粒度**：文档里只要含**一张窄表**（渲染后某表格行超窗宽），**整条消息（含其中正文）**
-  都退 raw（设计即「整条退」，不做逐行降级）。
+- **字面 `│`(U+2502) 曾会被误判为表格行**（2026-12-25 已修）：旧守卫按「行内含框线字符 + 超窗宽」
+  整条退 raw；实测一份会话里 4 条带格式的回答丢 3 条，故**整道守卫删除**（§14.2）。
+  代价是窄窗下表格会被 `Paragraph` 二次折行、框线错位。
 - **缓存命中时每帧仍 clone 一遍** `Vec<Line>`：100 KiB 量级约 0.3–0.6 MB/帧（设计明写「缓存省的是解析、
   不是拷贝」）。
 - **`n6_non_table_has_no_vertical_border`（`md.rs` 层）近乎恒真**：库唯一产 `│` 处是表格渲染，故该断言
@@ -709,7 +709,7 @@ workspace 975 → 1005 passed，ignored 7 → 8（新增的 1 个 `ignore` 是 `
 - [ ] 在真实终端喂一条 ≥100 KiB 的长回答（含表格），确认滚动与输入无可感卡顿（N11）
       —— **口径已随 ADR-0045 更新**：视窗化之后滚动成本与会话长度解耦，
       这一条要验的是「翻页跟手」与「往上翻不被拽回底部」（见 §18）
-- [ ] 确认 Chat 窗格去掉左右边框后的观感、以及表格极窄时退回 raw 的画面可接受
+- [ ] 确认 Chat 窗格去掉左右边框后的观感、以及表格极窄时（被 `Paragraph` 二次折行、框线错位）的画面可接受
 
 **未能机器验证的清单**：panic hook 的真终端恢复路径本身（`disable_raw_mode()` / 转义序列是否真的复位终端）、
 N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式代码块合并多行」在真实输出中的表现。
@@ -901,16 +901,18 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
   整块底色会在长代码块上糊成一大片、并给缩进染色，故不用底色；也不引 `highlight-code`（`syntect` + `onig_sys` C 库）。
 - `tui_markdown::` 路径**只出现在** `md.rs` 与 `styles.rs`（可 grep 断言；库成熟度风险的缓解）。
 
-### 14.2 表格窄屏守卫（只作用于表格行）
+### 14.2 无表格窄屏回退（2026-12-25 修订）
 
 - 库的 `Options::table_width` **只 wrap 表格单元格、不 wrap 正文**（`options.rs:104-108`；`table_width`
   全库仅 `renderer/mod.rs:91` 一处消费）⇒ 长于窗宽的正文段落本身就是一条超宽行。
-- **当前实现**：越界判定**只作用于表格行** —— 行内含框线字符 `│┌┬┐├┼┤└┴┘` 之一即视为表格行
-  （**不含 `─`** —— 分隔线 `---` 是普通连字符）；命中则**整条**退回 raw。
-- **raw 路径**：按 `\n` 原样切行、无样式、**不预折行**（正文折行归消费方 `Paragraph`；预折行会把单词 / URL
-  从中间截断）。
-- 反之：若按「任一行超宽即退 raw」判，任何长于窗宽的正文段落都会把整条回答退成纯文本 ⇒ 特性静默失效
-  （§8 D12）。
+- **当前实现：不做任何回退。** 曾有过一道守卫 —— 行内含框线字符 `│┌┬┐├┼┤└┴┘` 之一即视为表格行、
+  任一行 > 窗宽即**整条**退回 raw（M13）。已删除：`│` 在中文技术回答里是常规字符（流程 / 字段分隔），
+  中文长句又常态超窗宽，两者一碰面就把整条回答的 Markdown 静默丢掉（实测一份会话里 4 条带格式的回答
+  丢了 3 条）。
+- **代价（有意接受）**：窗口窄到表格放不下时，表格行会被消费方 `Paragraph` 二次折行、框线错位。
+  比「整条回答退成源码」轻得多。
+- 若将来要修，正确做法是**按 pulldown-cmark 事件流分块渲染**（块类型由解析器给出，不靠字符猜），
+  溢出时只降级**那张表** —— 见 §8 的诚实清单。
 
 ### 14.3 缓存与流式节流
 

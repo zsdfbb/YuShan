@@ -384,7 +384,7 @@ pub fn handle_key(
                 app.completion = Some(state);
             }
         }
-        // Shift+Tab：空输入时按清单顺序轮转主 agent（回合中只排队，不发请求）。
+        // Shift+Tab：按清单顺序轮转主 agent（回合中只排队，不发请求；不动输入框）。
         KeyCode::BackTab => handle_rotate_agent(app, requests),
         // ⌥b / ⌥f：readline 的词移动别名（Terminal.app 把 ⌥← 发成 `ESC b`，与 `Left + ALT` 同源不同形）。
         KeyCode::Char('b') if alt => app.input.cursor_word_left(),
@@ -748,11 +748,8 @@ fn send_request(app: &mut App, requests: &Sender<Request>, req: Request) {
     }
 }
 
-/// Shift+Tab 的轮转：空输入时按清单顺序切主 agent；回合中**照样投出**（同 `/clear`：`request_rx` 在回合边界被读），不清空输入。
+/// Shift+Tab 的轮转：按清单顺序切主 agent；回合中**照样投出**（同 `/clear`：`request_rx` 在回合边界被读），不动输入框。
 fn handle_rotate_agent(app: &mut App, requests: &Sender<Request>) {
-    if !app.input.text.is_empty() {
-        return;
-    }
     let Some(next) = app.view.agent.rotation_after(app.pending_rotate_steps) else {
         return;
     };
@@ -3509,7 +3506,7 @@ mod tests {
         }
     }
 
-    // ---- 空输入 Shift+Tab 轮转主 agent ----
+    // ---- Shift+Tab 轮转主 agent ----
 
     fn app_with_agents(current: Option<&str>, order: &[&str]) -> App {
         let mut a = app();
@@ -3526,7 +3523,7 @@ mod tests {
         a
     }
 
-    /// 空输入 + 非回合中按 Shift+Tab ⇒ 按清单顺序轮转（发 `SetAgent`），末项之后回 general（`None`）。
+    /// 非回合中按 Shift+Tab ⇒ 按清单顺序轮转（发 `SetAgent`），末项之后回 general（`None`）。
     #[test]
     fn test_back_tab_empty_input_rotates_agent() {
         let ch = channels();
@@ -3573,7 +3570,7 @@ mod tests {
         assert!(a.transcript.is_empty(), "{:?}", a.transcript);
     }
 
-    /// 只有一个角色（无自定义）⇒ 空输入 Shift+Tab **不发请求**、不写 transcript。
+    /// 只有一个角色（无自定义）⇒ Shift+Tab **不发请求**、不写 transcript。
     #[test]
     fn test_back_tab_empty_input_without_custom_role_sends_nothing() {
         for order in [vec![], vec!["general"]] {
@@ -3589,7 +3586,7 @@ mod tests {
         }
     }
 
-    /// 回合中按空输入 Shift+Tab ⇒ **投出 `SetAgent`**（由 app 循环在回合边界消费）+ 一行「已请求切换…」；视图不提前改（双真值）。
+    /// 回合中按 Shift+Tab ⇒ **投出 `SetAgent`**（由 app 循环在回合边界消费）+ 一行「已请求切换…」；视图不提前改（双真值）。
     #[test]
     fn test_back_tab_empty_input_while_turning_queues_without_rotating() {
         let ch = channels();
@@ -3646,15 +3643,22 @@ mod tests {
         );
     }
 
-    /// 输入非空时 Shift+Tab 不切 agent（避免与输入编辑抢键）。
+    /// 输入非空时 Shift+Tab 照样切 agent，且不动输入框内容。
     #[test]
-    fn test_back_tab_with_input_does_nothing() {
+    fn test_back_tab_with_input_rotates_agent() {
         let ch = channels();
         let mut a = app_with_agents(Some("a"), &["general", "a", "b"]);
         a.input.insert_str("草稿");
         key(&mut a, &ch, KeyCode::BackTab);
-        assert!(ch.next_request().is_none(), "输入非空不得切 agent");
+        assert_eq!(
+            ch.next_request(),
+            Some(Request::SetAgent {
+                name: Some("b".into())
+            }),
+            "输入非空也要切到下一个 agent"
+        );
         assert_eq!(a.input.text, "草稿", "输入框不得被动");
+        assert_eq!(a.input.cursor, 2, "光标不动");
     }
 
     // ---- 输入框选区与按视觉行移动（Ctrl+A 全选 → 退格清空；Shift+方向 扩选） ----

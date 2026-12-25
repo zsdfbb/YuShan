@@ -643,7 +643,7 @@ static KEYBINDINGS: [KeyBinding; 25] = [
     },
     KeyBinding {
         keys: "Shift+Tab",
-        action: "空输入时按清单顺序切到下一个主 agent（回合中只排队）",
+        action: "按清单顺序切到下一个主 agent（回合中只排队）",
         group: KeyGroup::Submit,
         note: None,
     },
@@ -794,7 +794,7 @@ const KEY_HELP_BRIEF: &str = "键位（完整表：/keybind）：
   Ctrl+Z             退回后台（fg 回前台）
   Ctrl+L             整屏重画（画面被外部输出冲乱时用）
   Tab                补全浮层（输入 `/` 开头时自动弹，也可手按）
-  Shift+Tab          空输入时按清单顺序切下一个主 agent";
+  Shift+Tab          按清单顺序切下一个主 agent";
 
 /// `/help` 的正文（**含 skill 段**）：**只列 `/<command>`，不列 description**（真实语料的长句会把命令索引变成正文倾倒）。
 pub fn help_text_with_skills(skills: &[SkillEntry]) -> String {

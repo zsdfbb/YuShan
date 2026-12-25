@@ -32,7 +32,7 @@ crates/ys-tool/src/subagent.rs           SubagentMode::Custom(String)（Clone，
 crates/ys-protocol/src/request.rs        Request::SetAgent { name: Option<String> }
 crates/ys-session/src/meta.rs            SessionMeta.agent: Option<String>
 crates/ys-tui-coding/src/{view,commands,prompter,events,draw,lib}.rs
-                                         AgentView、/agent 命令（无参打印清单）、空输入 Shift+Tab 轮转、状态行角色段
+                                         AgentView、/agent 命令（无参打印清单）、Shift+Tab 轮转、状态行角色段
 ```
 
 ## 与设计的偏差（as-built 记录）
@@ -69,7 +69,7 @@ crates/ys-tui-coding/src/{view,commands,prompter,events,draw,lib}.rs
   工具 `model` 与 `def.model` 冲突 ⇒ `Err`；`model`（工具参数或角色 `model:`）可写 `provider/model` 限定名，
   或在已登录 provider 目录里唯一反查（歧义 ⇒ `Err`，未登录 ⇒ `Err`）—— 端点/方言/窗口都按归属 provider。
 - **N9 TUI**：`/agent` 命令（无参打印 `name + description + [current]` 清单，切角色靠 `/agent <name>`）、
-  空输入 `Shift+Tab` 轮转（Tab 只管补全）、状态行与 `/status` 的 `agent` 段**恒显示**
+  `Shift+Tab` 轮转（不再要求输入框为空；Tab 只管补全）、状态行与 `/status` 的 `agent` 段**恒显示**
   （`current: None` 时填 `general`；ADR-0085 改）。
   回合中按 Shift+Tab **照样投出 `Request::SetAgent`**（同 `/clear`：`request_rx` 在回合边界被读），
   当场补一行「已请求切换到 agent <名>，将在本回合结束后生效…」；连按按未确认步数累加（`Outbound::View` 到达才归零），不原地打转。

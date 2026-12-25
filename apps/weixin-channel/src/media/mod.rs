@@ -379,7 +379,7 @@ mod tests {
         media.aes_key = Some(base64::engine::general_purpose::STANDARD.encode(KEY));
 
         let got = download_inbound(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &[image_item(media)],
             &dir,
             crate::config::DOWNLOAD_HARD_CAP,
@@ -423,7 +423,7 @@ mod tests {
         };
 
         let got = download_inbound(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &[item],
             &dir,
             crate::config::DOWNLOAD_HARD_CAP,
@@ -461,7 +461,7 @@ mod tests {
             ..Default::default()
         }];
         let got = download_inbound(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &items,
             &dir,
             crate::config::DOWNLOAD_HARD_CAP,
@@ -479,7 +479,7 @@ mod tests {
             ..Default::default()
         }];
         let got = download_inbound(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &items,
             &dir,
             crate::config::DOWNLOAD_HARD_CAP,
@@ -510,7 +510,7 @@ mod tests {
         ];
 
         let got = download_inbound(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &items,
             &dir,
             crate::config::DOWNLOAD_HARD_CAP,
@@ -539,7 +539,7 @@ mod tests {
             ..Default::default()
         };
 
-        let got = download_inbound(&reqwest::Client::new(), &[item], &dir, 100)
+        let got = download_inbound(&crate::ilink::no_proxy_client(), &[item], &dir, 100)
             .await
             .expect("超限不算整体失败");
 
@@ -568,7 +568,7 @@ mod tests {
         };
 
         let got = download_inbound(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &[item],
             &dir,
             crate::config::DOWNLOAD_HARD_CAP,
@@ -638,7 +638,7 @@ mod tests {
         let dir = tmp_dir("heic-ok");
 
         let got = download_inbound(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &[image_item(media_at(&mock.base, "/download?p=heic"))],
             &dir,
             crate::config::DOWNLOAD_HARD_CAP,
@@ -664,7 +664,7 @@ mod tests {
         let dir = tmp_dir("heic-skip");
 
         let got = download_inbound(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &[image_item(media_at(&mock.base, "/download?p=jpg"))],
             &dir,
             crate::config::DOWNLOAD_HARD_CAP,
@@ -691,7 +691,7 @@ mod tests {
         let dir = tmp_dir("heic-bad");
 
         let got = download_inbound(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &[image_item(media_at(&mock.base, "/download?p=bad"))],
             &dir,
             crate::config::DOWNLOAD_HARD_CAP,

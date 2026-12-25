@@ -550,7 +550,7 @@ mod tests {
             delay: Duration::from_secs(3),
         });
         // 进程内首次构造 reqwest::Client 会做系统代理探测（实测约 4s），计时必须排除它。
-        let client = reqwest::Client::new();
+        let client = crate::ilink::no_proxy_client();
         let started = std::time::Instant::now();
         let err = download_from(&client, &media(None, Some("p=1")), None, 100, &mock.base)
             .await
@@ -574,7 +574,7 @@ mod tests {
             delay: Duration::ZERO,
         });
         let err = download_from(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &media(None, Some("p=1")),
             None,
             100,
@@ -602,7 +602,7 @@ mod tests {
             delay: Duration::ZERO,
         });
         let err = download_from(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &media(None, Some("p=1")),
             None,
             1024,
@@ -628,7 +628,7 @@ mod tests {
             }
         });
         let got = download_from(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &media(None, Some("p=1")),
             None,
             1024,
@@ -644,7 +644,7 @@ mod tests {
     async fn download_does_not_retry_4xx() {
         let mock = Mock::start(|_, _| Reply::status(404));
         let err = download_from(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &media(None, Some("p=1")),
             None,
             1024,
@@ -665,7 +665,7 @@ mod tests {
         let cipher = aes::encrypt_ecb(&plain, &KEY).unwrap();
         let mock = Mock::start(move |_, _| Reply::ok(cipher.clone()));
         let got = download_from(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &media(None, Some("p=1")),
             Some(&key_b64()),
             1024,
@@ -681,7 +681,7 @@ mod tests {
     async fn download_plain_without_key() {
         let mock = Mock::start(|_, _| Reply::ok(b"plain-bytes".to_vec()));
         let got = download_from(
-            &reqwest::Client::new(),
+            &crate::ilink::no_proxy_client(),
             &media(None, Some("p=1")),
             Some("  "),
             1024,
@@ -707,7 +707,7 @@ mod tests {
                 Reply::ok(Vec::new()).with_header("x-encrypted-param", "param-abc")
             }
         });
-        let client = IlinkClient::new(mock.base.clone());
+        let client = crate::ilink::test_client(mock.base.clone());
         let info = upload(&client, &path, "u1", UPLOAD_TYPE_FILE, 1 << 20)
             .await
             .expect("上传成功");
@@ -742,7 +742,7 @@ mod tests {
         let path = dir.join("big.bin");
         std::fs::write(&path, vec![0u8; 4096]).expect("写样本文件");
         let mock = Mock::start(|_, _| Reply::status(500));
-        let client = IlinkClient::new(mock.base.clone());
+        let client = crate::ilink::test_client(mock.base.clone());
         let err = upload(&client, &path, "u1", UPLOAD_TYPE_FILE, 1024)
             .await
             .expect_err("超限必须拒");
@@ -764,7 +764,7 @@ mod tests {
                 Reply::ok(Vec::new())
             }
         });
-        let client = IlinkClient::new(mock.base.clone());
+        let client = crate::ilink::test_client(mock.base.clone());
         let err = upload(&client, &path, "u1", UPLOAD_TYPE_FILE, 1 << 20)
             .await
             .expect_err("缺响应头必须报错");
@@ -812,7 +812,7 @@ mod tests {
                 Reply::status(404)
             }
         });
-        let client = IlinkClient::new(mock.base.clone());
+        let client = crate::ilink::test_client(mock.base.clone());
         let err = upload(&client, &path, "u1", UPLOAD_TYPE_FILE, 1 << 20)
             .await
             .expect_err("404 必须失败");

@@ -58,8 +58,15 @@ pub struct IlinkClient {
 
 impl IlinkClient {
     pub fn new(base_url: impl Into<String>) -> Self {
+        Self::with_client(base_url, reqwest::Client::new())
+    }
+
+    /// 注入调用方的 `reqwest::Client`（连接策略归调用方）—— 测试用 `no_proxy` 的 client 绕开本机代理。
+    // 消费方是测试；生产路径一律用 `new`（跟随系统代理）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_client(base_url: impl Into<String>, http: reqwest::Client) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http,
             base_url: base_url.into(),
             token: None,
             uin: base64(random_u32().to_string().as_bytes()),
@@ -264,6 +271,23 @@ impl IlinkClient {
     fn post_headers(&self) -> HeaderMap {
         build_headers(self.token.as_deref(), &self.uin)
     }
+}
+
+/// 测试专用的 `no_proxy` client：本机跑着系统代理时，`reqwest::Client::new()` 会把发往回环地址的请求
+/// 交给代理（macOS 上实测代理对这类请求回 503），mock 服务器根本收不到。
+/// **不能改写进程 env**（同 binary 内并行测试的 env 读取会与它竞争），故逐 client 关代理。
+#[cfg(test)]
+pub(crate) fn no_proxy_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("build no-proxy client")
+}
+
+/// 测试专用的 `IlinkClient`：注入 `no_proxy` 的 client（见 [`no_proxy_client`]）。
+#[cfg(test)]
+pub(crate) fn test_client(base_url: impl Into<String>) -> IlinkClient {
+    IlinkClient::with_client(base_url, no_proxy_client())
 }
 
 pub(crate) fn join_url(base: &str, path: &str) -> String {

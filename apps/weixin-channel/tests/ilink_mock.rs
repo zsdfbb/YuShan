@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ilink::login::{LoginOutcome, login_flow};
-use ilink::{IlinkClient, IlinkError};
+use ilink::IlinkError;
 
 type Route = Arc<dyn Fn(&Req) -> (u16, String) + Send + Sync>;
 
@@ -192,7 +192,7 @@ async fn confirmed_path_draws_qr_and_keeps_url() {
     }));
     let mut out = Vec::new();
     let outcome = login_flow(
-        &IlinkClient::new(login.base.clone()),
+        &ilink::test_client(login.base.clone()),
         &mut out,
         &mut |_: &str| Ok(String::new()),
     )
@@ -230,7 +230,7 @@ async fn qrcode_status_is_get_with_query_and_app_headers_only() {
     }));
     let mut out = Vec::new();
     let _ = login_flow(
-        &IlinkClient::new(login.base.clone()),
+        &ilink::test_client(login.base.clone()),
         &mut out,
         &mut |_: &str| Ok(String::new()),
     )
@@ -281,7 +281,7 @@ async fn qrcode_status_is_get_with_query_and_app_headers_only() {
 #[tokio::test]
 async fn mock_serves_json() {
     let mock = Mock::start(json_route(r#"{"ret":0,"msgs":[]}"#));
-    let resp = reqwest::Client::new()
+    let resp = ilink::no_proxy_client()
         .post(format!("{}/ilink/bot/getupdates", mock.base))
         .body("{}")
         .send()
@@ -297,7 +297,7 @@ async fn mock_serves_json() {
 #[tokio::test]
 async fn mock_can_report_failure() {
     let mock = Mock::start(fixed_route(500, r#"{"ret":-1,"errmsg":"boom"}"#));
-    let resp = reqwest::Client::new()
+    let resp = ilink::no_proxy_client()
         .post(format!("{}/ilink/bot/getupdates", mock.base))
         .body("{}")
         .send()
@@ -311,7 +311,7 @@ async fn mock_can_report_failure() {
 async fn http_401_and_403_are_unauthorized() {
     for code in [401u16, 403] {
         let mock = Mock::start(fixed_route(code, "{}"));
-        let err = IlinkClient::new(mock.base.clone())
+        let err = ilink::test_client(mock.base.clone())
             .with_token("tok")
             .get_bot_qrcode()
             .await
@@ -326,7 +326,7 @@ async fn http_401_and_403_are_unauthorized() {
 #[tokio::test]
 async fn http_500_is_business_not_unauthorized() {
     let mock = Mock::start(fixed_route(500, "{}"));
-    let err = IlinkClient::new(mock.base.clone())
+    let err = ilink::test_client(mock.base.clone())
         .get_bot_qrcode()
         .await
         .expect_err("500 必须报错");
@@ -346,7 +346,7 @@ async fn http_500_is_business_not_unauthorized() {
 async fn body_code_minus_14_is_session_expired() {
     for body in [r#"{"ret":-14}"#, r#"{"errcode":-14}"#] {
         let mock = Mock::start(fixed_route(200, body));
-        let err = IlinkClient::new(mock.base.clone())
+        let err = ilink::test_client(mock.base.clone())
             .with_token("tok")
             .get_updates("cursor", 0)
             .await
@@ -362,7 +362,7 @@ async fn long_poll_timeout_becomes_empty_batch() {
         Duration::from_secs(8),
     );
     let started = Instant::now();
-    let resp = IlinkClient::new(mock.base.clone())
+    let resp = ilink::test_client(mock.base.clone())
         .with_token("tok")
         .get_updates("cursor", 0)
         .await
@@ -379,7 +379,7 @@ async fn long_poll_timeout_becomes_empty_batch() {
 #[tokio::test]
 async fn http_error_is_not_swallowed_as_empty_batch() {
     let mock = Mock::start(fixed_route(500, "{}"));
-    let err = IlinkClient::new(mock.base.clone())
+    let err = ilink::test_client(mock.base.clone())
         .with_token("tok")
         .get_updates("cursor", 0)
         .await
@@ -411,7 +411,7 @@ async fn scaned_but_redirect_switches_polling_host() {
     }));
     let mut out = Vec::new();
     let outcome = login_flow(
-        &IlinkClient::new(login.base.clone()),
+        &ilink::test_client(login.base.clone()),
         &mut out,
         &mut |_: &str| Ok(String::new()),
     )
@@ -470,7 +470,7 @@ async fn need_verifycode_reads_pin_and_resends_it() {
         Ok("123456".to_string())
     };
     let mut out = Vec::new();
-    let outcome = login_flow(&IlinkClient::new(login.base.clone()), &mut out, &mut prompt)
+    let outcome = login_flow(&ilink::test_client(login.base.clone()), &mut out, &mut prompt)
         .await
         .expect("登录流程不报错");
     assert!(
@@ -519,7 +519,7 @@ async fn verify_code_blocked_refreshes_qrcode_then_gives_up() {
     }));
     let mut out = Vec::new();
     let outcome = login_flow(
-        &IlinkClient::new(login.base.clone()),
+        &ilink::test_client(login.base.clone()),
         &mut out,
         &mut |_: &str| Ok(String::new()),
     )
@@ -551,7 +551,7 @@ async fn binded_redirect_is_blocked_not_logged_in() {
     }));
     let mut out = Vec::new();
     let outcome = login_flow(
-        &IlinkClient::new(login.base.clone()),
+        &ilink::test_client(login.base.clone()),
         &mut out,
         &mut |_: &str| Ok(String::new()),
     )

@@ -752,7 +752,7 @@ mod tests {
         let path = dir.path().join("a.png");
         std::fs::write(&path, vec![7u8; 100]).expect("写样本文件");
         let state = state_for(&mock.base, dir.path());
-        let client = IlinkClient::new(mock.base.clone()).with_token("tok");
+        let client = crate::ilink::test_client(mock.base.clone()).with_token("tok");
 
         let target = pick_target(&state, Some("wxid_a")).expect("显式指定的人在白名单里");
         send_path(&client, &state, &target, &path, None)
@@ -797,7 +797,7 @@ mod tests {
         let path = outside.path().join("secret.txt");
         std::fs::write(&path, b"secret").expect("写越界文件");
         let state = state_for(&mock.base, root.path());
-        let client = IlinkClient::new(mock.base.clone()).with_token("tok");
+        let client = crate::ilink::test_client(mock.base.clone()).with_token("tok");
 
         let target = pick_target(&state, Some("wxid_a")).expect("白名单内");
         let err = send_path(&client, &state, &target, &path, None)

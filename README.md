@@ -1,32 +1,11 @@
 # YuShan · 嵛山
 
 <p align="center">
-  <em>YuShan（嵛山）是一座中国海岛的名字。</em>
-</p>
-
-<p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.88%2B-orange.svg">
-  <img alt="Memory" src="https://img.shields.io/badge/%E5%B8%B8%E9%A9%BB-23%E2%80%89MiB-brightgreen.svg">
-  <img alt="Binary" src="https://img.shields.io/badge/%E4%BA%8C%E8%BF%9B%E5%88%B6-10%E2%80%89MB-lightgrey.svg">
 </p>
 
-<p align="center">
-  <b>一个用 Rust 写的 agent 运行时。<br>
-  23 MiB 内存，10 MB 一个文件，没有 Node，没有 JVM，没有 Python。</b>
-</p>
-
----
-
-## 这是什么
-
-说人话：**它只负责让一个 AI 会干活的那部分**——叫模型、记对话、让模型调工具、把过程用事件流吐出来。
-
-它不自带完整产品该有的全部东西。审批、权限、多租户安全由上层负责；
-OS 级命令沙箱内置了一份（[seabox](https://github.com/zsdfbb/seabox) 的 crate 形式，`crates/ys-seabox`）。
-
-仓库里有一个**能直接用的命令行 agent**，叫 `ys-agent`：有 TUI，能读写文件、跑 shell（默认受限沙箱）、
-联网搜索，能开子 agent、接自定义角色，能装 skill。不是 Demo，日常真能拿来干活。
+一个用 Rust 写的 agent 运行时，附一个能直接用的命令行 agent `ys-agent`：单文件 10 MB，常驻 23 MiB，不需要 Node / JVM / Python。
 
 ```console
 $ ys-agent                       # 交互界面
@@ -34,9 +13,15 @@ $ ys-agent -p "解释这个仓库"      # 一次性输出
 $ ys-agent --json "跑一遍测试"    # 事件流，给别的程序吃
 ```
 
+## 这是什么
+
+运行时只负责一次 Agent Turn 所需的能力：模型调用、消息状态、工具调用循环、事件流。审批、权限、多租户安全由上层负责；OS 级命令沙箱内置在 [`crates/ys-seabox`](crates/ys-seabox)（独立可发布，Cargo feature 隔离，纯 runtime 构建可不带它）。
+
+`ys-agent` 是用这套运行时组装的 CLI：TUI、文件与 shell 工具（默认受限沙箱）、联网搜索、子 agent、自定义角色、skill。用法见 [`apps/ys-agent/README.md`](apps/ys-agent/README.md)。
+
 ## 内存占用
 
-同一个机器上，各家 CLI 启动到空闲界面之后的常驻内存（RSS 合计，含子进程，不含模型调用）：
+同一台机器上，各家 CLI 启动到空闲界面后的常驻内存（RSS 合计，含子进程，不含模型调用）：
 
 | 项目 | 常驻 | 是 YuShan 的 | 进程数 | 技术栈 |
 |---|---|---|---|---|
@@ -47,72 +32,30 @@ $ ys-agent --json "跑一遍测试"    # 事件流，给别的程序吃
 | Codex CLI | 349–357 MiB | 15× | 4–5 | Rust + Node |
 | OpenCode | 820–849 MiB | 36–37× | 1 | TypeScript |
 
-它们比本项目多很多东西（语音、代码模式、IDE 集成、插件市场）。
-这张表只说一件事：**光跑一个 agent 循环，不需要几百兆内存**。
+这张表只说明一件事：光跑一个 agent 循环，不需要几百兆内存。
 
 <details>
-<summary><b>怎么测的（点开看，可以自己复现）</b></summary>
+<summary><b>怎么测的（可以自己复现）</b></summary>
 
-同一台机器（Ryzen 9 7945HX，Linux 7.0），每个 CLI 在伪终端里起来，等 6 秒，
-按进程名把相关进程的 `VmRSS` 加起来，每种跑 3 遍取范围：
+同一台机器（Ryzen 9 7945HX，Linux 7.0），每个 CLI 在伪终端里起来，等 6 秒，按进程名把相关进程的 `VmRSS` 加起来，每种跑 3 遍取范围：
 
 ```console
 $ python3 scripts/audit.py ram --rounds 3 -v
 ```
 
-两个容易被测错的地方脚本里都处理了：辅助进程会脱离进程树（Codex 的 `app-server` 挂到
-systemd 下，只看父子关系数字少一半）、匹配要带边界（`pi` 会撞上 `pipewire`）。
+脚本处理了辅助进程脱离进程树（Codex 的 `app-server` 挂到 systemd 下）与进程名边界（`pi` 会撞上 `pipewire`）两个坑。
 
 </details>
 
 ## 特点
 
-- **小。** 单文件 10 MB，跑起来 23 MiB。不需要 Node、JVM、Python 任何运行时。
-- **干净。** 每个 crate 只做一件事，依赖只能从上层指向下层。
-  渲染层（`ys-tui-coding`）**根本不认识 `Agent`**——这条靠 `Cargo.toml` 卡住，写错了编译不过。
-- **能换。** 模型后端、工具集、界面都是可插拔的 crate。接自己的模型？写个 `Model` 实现。
-  不想要 TUI？用 `--json` 直接吃事件流，自己画。
-- **默认就带沙箱。** `bash` / `bash_bg` / `grep` / `find` 起的子进程默认跑在 OS 级沙箱里
-  （Linux Landlock + seccomp + namespace / macOS Seatbelt），越界由内核拒绝，不需要 Docker。
-  它是独立可发布的 crate，用 Cargo feature 隔离——纯 runtime 的构建可以完全不带它。
-
-<details>
-<summary><b>分层图</b></summary>
-
-```mermaid
-flowchart TB
-    L0["ys-core<br/>Message / Usage / StopReason"] --> L1
-    subgraph L1["契约层"]
-        EVENT[ys-event] --- PROTO["ys-protocol<br/>零 tokio"]
-        TOOL[ys-tool] --- MODEL[ys-model] --- SESSION[ys-session]
-    end
-    L1 --> L2
-    subgraph L2["运行时"]
-        COMP[ys-component] --> LOOP[ys-loop] --> RT[ys-runtime]
-        WIRING["ys-wiring<br/>接线器"]
-        PLUGIN["ys-plugin<br/>插件内核"]
-    end
-    L2 --> L3
-    subgraph L3["可选适配器"]
-        OAI[model-openai-compatible] --- TB[tools-basic] --- TW[tools-web]
-        TT[tools-todo] --- TM[tools-memory]
-        SB["ys-seabox<br/>feature 隔离"]
-    end
-    L3 --> L4
-    subgraph L4["产品层"]
-        TUI["ys-tui-coding<br/>不认识 Agent"] --- CA[ys-agent]
-        WX[ys-weixin-channel] --- CA
-    end
-```
-
-依赖只能向下。唯一的跨层通话是 `ys-protocol` 的纯数据类型和三条有界信道。
-`tools-basic` 对 `ys-seabox` 的依赖挂在默认 feature `sandbox` 上，关掉即不在依赖图里。
-
-</details>
+- **依赖单向**：14 个 `ys-*` crate 按层组合，渲染层 `ys-tui-coding` 不依赖 `ys-runtime`，由 `Cargo.toml` 编译期强制；分层与信道见 [`docs/architecture.md`](docs/architecture.md)。
+- **可替换**：模型后端、工具集、界面都是可插拔的 crate；不想要 TUI 就用 `--json` 自己消费事件流。
+- **默认带沙箱**：`bash` / `bash_bg` / `grep` / `find` 的子进程默认跑在 OS 级沙箱里（Linux Landlock + seccomp + namespace / macOS Seatbelt），越界由内核拒绝，不需要 Docker。
 
 ## 快速开始
 
-需要 Rust 1.88+（edition 2024）。Ubuntu 另需 `build-essential pkg-config libssl-dev`：
+需要 Rust 1.88+（edition 2024）；Ubuntu 另需 `build-essential pkg-config libssl-dev`。
 
 ```console
 $ git clone https://github.com/zsdfbb/YuShan.git && cd YuShan
@@ -120,32 +63,13 @@ $ ./scripts/install.sh                  # 构建 release，装到 ~/.local/bin
 $ ys-agent
 ```
 
-`--dry-run` 只看计划，`--uninstall` 只删二进制、不动 `~/.yushan`；
-升级就是 `git pull && ./scripts/install.sh`。装齐两个二进制用
-`./scripts/install.sh all`，只给某几个目标用 `./scripts/install.sh ys-agent weixin-channel`。
+`--dry-run` 只看计划，`--uninstall` 只删二进制、不动 `~/.yushan`；升级用 `git pull && ./scripts/install.sh`，装齐两个二进制用 `./scripts/install.sh all`。
 
-首次启动在界面里输入 `/login` 选 provider 并填入 key，登录后直接说话即可。
-不想开界面：`ys-agent -p "这个项目是做什么的"`。
+首次启动在界面里输入 `/login` 选 provider 并填 key；不想开界面就 `ys-agent -p "这个项目是做什么的"`。配置在 `~/.yushan/config.toml`（0600），`ys-agent init` 可生成带注释的完整模板（已存在则只补缺失键）；环境变量直连已全部删除，`--config <path>` 可换配置文件。
 
 ## 模型后端
 
-模型调用走 **OpenAI 兼容面**（`<base>/chat/completions`）。内置下列 provider —— `/login` 里直接选：
-
-| provider | 端点 | 说明 |
-|---|---|---|
-| `deepseek` | `api.deepseek.com` | 思考内容、图像输入、思考开关 |
-| `glm` | `open.bigmodel.cn/api/paas/v4` | 思考档位按模型代际折叠 |
-| `glm-coding` | `open.bigmodel.cn/api/coding/paas/v4` | Coding Plan 专属端点，key 与 `glm` **不通用** |
-| `minimax` | `api.minimax.chat/v1` | `tool_calls` 可能以文本返回 |
-| `mimo` | `api.xiaomimimo.com/v1` | 目录含语音模型，按能力类型过滤 |
-| `opencode-go` | `opencode.ai/zen/go/v1` | 需会话头做路由与缓存亲和 |
-| `strata` | `127.0.0.1:8080/v1` | **本机** [Strata](https://github.com/Niko1221/Strata) 本地服务，key 可选 |
-| `custom` | 自己填 | 任何 OpenAI 兼容端点 |
-
-各家方言（思考字段怎么解析、`reasoning_effort` 怎么折叠、是否认 `thinking` 开关）由
-`ProviderCompat` 描述，实现见 `adapters/model-openai-compatible/src/compat.rs`。
-
-也可以直接写 `~/.yushan/config.toml`：
+调用走 OpenAI 兼容面（`<base>/chat/completions`），`/login` 内置 `deepseek` / `glm` / `glm-coding` / `minimax` / `mimo` / `opencode-go` / `zen` / `strata`（本机 [Strata](https://github.com/Niko1221/Strata)，key 可选）/ `custom`，各家方言由 `ProviderCompat` 描述。也可直接写配置：
 
 ```toml
 [providers.deepseek]
@@ -154,60 +78,27 @@ api_key = "sk-..."
 model = "deepseek-chat"
 ```
 
-环境变量直连已**全部删除**；`--config <path>` 可换配置文件，其余落点随它的父目录派生。
-不想手写就 `ys-agent init` 写出带注释的完整模板，已存在则只补缺失键、不覆盖已有值。
+各 provider 的端点与实测契约见 [`apps/ys-agent/README.md`](apps/ys-agent/README.md) 和 [`docs/design-final/`](docs/design-final/)。
 
 ## 从手机微信驱动
 
-`ys-weixin-channel` 把手机微信（ClawBot 插件）接到本机 agent 上：你发一句话，
-它长轮询收下来，`spawn` 一个 `ys-agent --json`，再把结果降级成纯文本分批发回去。
+`ys-weixin-channel` 把手机微信（ClawBot 插件）接到本机 agent：长轮询收消息，`spawn` 一个 `ys-agent --json`，把结果降级成纯文本分批发回。
 
 ```console
-$ ./scripts/install.sh weixin-channel   # 构建 release，装到 ~/.local/bin
-$ ys-weixin-channel login               # 终端画二维码（同时打印 URL 兜底），手机扫码
-$ ys-weixin-channel run                 # 以后再启动时用这个（不必重新扫码）
+$ ./scripts/install.sh weixin-channel
+$ ys-weixin-channel login               # 终端画二维码，手机扫码
+$ ys-weixin-channel run                 # 以后再启动用这个
 ```
 
-微信里能用的：发任务、`/new` 换会话、`/cd` 换目录、`/status` / `/pwd` / `/ping` / `/help`。
-**同一个用户连发几句默认续上次的会话**。需要微信 8.0.70+ 并启用 ClawBot 插件，且**仅 Unix**。
+默认不校验白名单、入站媒体落盘后把路径拼进 prompt、桥每次 spawn 都带 `--no-sandbox`、`/shell` 默认关闭。需要微信 8.0.70+ 并启用 ClawBot 插件，仅 Unix；详见 [`apps/weixin-channel/README.md`](apps/weixin-channel/README.md)。
 
-- **白名单默认不校验** —— 隔离靠 ClawBot 与微信用户的绑定；要额外一道门加 `--allow-list`。
-- **发图、发文件会存到本机再交给 agent** —— 落盘到状态目录的 `media/inbound/`，路径拼进 prompt；
-  反向用 `ys-weixin-channel send <路径>` 发回微信。
-- **桥每次 spawn 都给 agent 带 `--no-sandbox`** —— 经微信通道跑的命令不受命令沙箱约束。
-- `/shell <命令>` 是默认关闭的直执行通道，`--allow-shell` 才开。
+## 能做什么
 
-完整说明见 [`apps/weixin-channel/README.md`](apps/weixin-channel/README.md)。
+- **工具**：17 个（11 基础 + `bash_bg` + 4 个 subagent + `todo`），开跨会话记忆再 +`remember`；搜索后端可配 Tavily / DeepSeek / 元宝。
+- **子 agent 与自定义角色**：异步派发、结果回来自动续一轮；`.yushan/agents/<name>/AGENT.md` 定义可切为主 agent 或子 agent；`.yushan/skills` 放 `SKILL.md` 按需加载。
+- **会话与命令**：TUI / `-p` / `--json` 三种模式，`--resume`、`/new`、`/compact`、`/export`、`/goal`、`/loop`、`/model`、`/theme`、git worktree 等；完整清单与键位见 [`apps/ys-agent/README.md`](apps/ys-agent/README.md)。
 
-## 现在能做什么
-
-**模型**
-- 多 provider：`/login` 登录、`/logout` 登出、`/model` 运行中换模型
-- 思考档位可调（minimal → max）；拉不到模型列表时也能降级启动
-
-**干活**
-- 16 个工具：11 个基础（`read` `write` `edit` `bash` `grep` `find` `ls` `ocr` `view_image` `websearch` `webfetch`）
-  + `bash_bg` + `subagent_async` / `subagent_list` / `subagent_send` + `todo`；开跨会话记忆再 +`remember`
-  （追加段顺序即契约；子 agent 只拿那 11 个基础工具）
-- 搜索后端可配多个（Tavily / DeepSeek / 元宝），配了哪个用哪个，也可按 key 记月度配额
-- **子 agent**：派出去干子任务，父回合不等它；结果回来时自动起一轮接着处理。
-  `mode=explore` 是只读、有硬预算、按 `path:line` 回报的探索专用形态
-- **自定义 agent**：`.yushan/agents/<name>/AGENT.md` 放一份定义，既能 `/agent <name>` 切成主 agent，
-  也能 `subagent_async{agent:"<name>"}` 派发；工具 / 模型 / 思考档位可在定义里收窄
-- **目标与定时**：`/goal <目标>` 自动跨回合推进到达成；`/loop [now] <间隔> <提示词>` 定时唤醒
-- **todo 清单**：`todo` 工具写、落盘在会话文件旁，跨回合注入上下文
-- **跨会话记忆**（opt-in）、**Skill**（`.yushan/skills` 里放 `SKILL.md`，模型需要时才读正文）
-- **git worktree**：一个需求一棵树，`worktree create / attach / list / remove`
-- **命令沙箱**：默认 `rw`（只在工作区与临时目录里可写），`config.toml` 顶层 `sandbox = "rw"|"ro"|"off"`
-  或 `--no-sandbox` 可改
-
-**用起来**
-- 三种模式：TUI / `-p` 整回合跑完再输出 / `--json` 事件流
-- 会话：默认开新的，`--resume` 恢复旧的，`/new` 再开一个，`/compact` 压上下文，`/export` 导出
-- TUI：滚轮、拖选、输入历史、命令和 skill 补全、`/theme` 五套配色、`/panel` 右侧栏
-- 结构化日志默认开着，`--stats` 能看背压
-
-## 目录
+## 目录与开发
 
 ```
 crates/      运行时核心，14 个 ys-* crate（含可独立发布的 ys-seabox）
@@ -216,37 +107,22 @@ apps/        可执行程序（ys-agent / ys-weixin-channel）
 docs/        设计、决策记录、现状文档
 ```
 
-## 开发
-
 ```console
 $ ./scripts/install.sh hooks   # 装 pre-push 钩子（clone 后跑一次）
 $ ./scripts/cargo-build.sh     # 构建（别直接用 cargo build，有增量垃圾清理）
-$ ./scripts/par-test.sh        # 跑全部测试（跨二进制并行，必须用它）
+$ ./scripts/par-test.sh        # 全量测试（跨二进制并行，必须用它）
 $ ./scripts/verify.sh          # 完整门：测试 + 变异测试
-$ cargo clippy --all-targets && cargo fmt
 ```
-
-想深入了解：
 
 | 想看什么 | 去哪 |
 |---|---|
-| **怎么用 `ys-agent`**（CLI / 内置命令 / 键位） | [`apps/ys-agent/README.md`](apps/ys-agent/README.md) |
-| 约定和硬性约束 | [`AGENTS.md`](AGENTS.md) |
-| 架构图（分层 / 信道 / 时序 / 数据流） | [`docs/architecture.md`](docs/architecture.md) |
-| 现在实际是什么样（含与设计的分歧） | [`docs/design-final/`](docs/design-final/) |
-| 每个决策为什么这么定 | [`docs/adr/`](docs/adr/) |
-| 还没做什么 | [`docs/TODO.md`](docs/TODO.md) / [`docs/goals.md`](docs/goals.md) |
-| 怎么贡献 | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
+| CLI / 内置命令 / 键位 / 配置键 | [`apps/ys-agent/README.md`](apps/ys-agent/README.md) |
+| 约定与硬性约束 | [`AGENTS.md`](AGENTS.md) |
+| 架构（分层 / 信道 / 时序 / 数据流） | [`docs/architecture.md`](docs/architecture.md) |
+| 当前实现形态（含与设计的分歧） | [`docs/design-final/`](docs/design-final/) |
+| 决策原因 / 未完成项 / 贡献方式 | [`docs/adr/`](docs/adr/) / [`docs/TODO.md`](docs/TODO.md) / [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 
-skill 不入本仓 —— 单一来源是 `JackCC/claude/skills`，装好后在 agent 里通过 `/` 调用；
-哪种任务用哪个见根 [`AGENTS.md`](AGENTS.md)「工作约定」。
-
-## 状态
-
-`v0.0.2`，接口还会动。核心循环和 CLI 已经能日常使用，其余按
-[`docs/TODO.md`](docs/TODO.md) / [`docs/goals.md`](docs/goals.md) 推进。
-沙箱 [seabox](https://github.com/zsdfbb/seabox) 以 `crates/ys-seabox` 入仓（版本独立于本仓），
-通过 feature 隔离，可单独发布。
+`v0.0.2`，接口还会动；核心循环和 CLI 已能日常使用。skill 不入本仓，单一来源是 `JackCC/claude/skills`。
 
 ## License
 

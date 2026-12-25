@@ -14,6 +14,8 @@
 
 ## 待办
 
+- **TUI：`WordWrapper` 折行可超一列（外部行为，已知）** —— ratatui 0.30 的 `WordWrapper` 收尾把待定词追加到当前行时不查越界，折出行宽最坏 `max_line_width + 1` 列（`trim` 开关不影响）。已用 `blank_wide_at_sidebar_edge` 兵底（见 `docs/design-final/coding-agent-tui.md` §21.14），但根因在外面、治不了本：任何新的「行尾与邻区相邻」场景都要自己再兵底。要做（可选）：自写一层折行后处理——拿到折出的行宽就把最后一列多余的宽字形换算替或断行，使折行口径本身不再超宽。验收：`wrapped_rows_stay_full_and_stable_across_scroll` 仍绿，且能删掉 `blank_wide_at_sidebar_edge` 而不破不变量。
+
 - **TUI：Input 内区加 1 列水平内边距** —— 现状输入文本紧贴左边框（`input_inner_width` 只扣两条竖边框）。加 1 列 `Padding::horizontal(1)` 让 `│ 文本` 有呼吸。要做：`draw_input` 的 `Block` 加 padding，并同步 `input_inner_width` / `wrap_input` 折行宽度 / `input_height` / `input_geom` / 鼠标命中映射。验收：输入折行与光标列仍对齐、`draw.rs` 几何断言全绿（牵动 `draw.rs:5466` 那类「`Block::inner` 扣边」推演）。
 
 - **TUI：Chat 右侧滚动条** —— 现状滚动位置只在状态行一句「↓ 有新内容」与 Chat 顶线注记（距离行数）。要一条竖标尺需挤占 `chat_inner` 几何。要做：`frame_areas` 给 Chat 留 1 列、画 `Scrollbar`（或自绘）、同步滚动上限与选区网格。验收：滚动数学与几何断言全绿、窄终端自动隐藏。

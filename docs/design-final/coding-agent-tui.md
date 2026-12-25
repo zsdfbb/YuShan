@@ -2424,6 +2424,38 @@ send(out_tx, Outbound::View(base.clone())).await
 **loop 正在跑（`next_label == None`）的文案取 `accent`**，有下次时刻时回 `fg`。
 断言：`sidebar_rows_are_indented_and_role_colored` / `sidebar_notes_for_running_and_loop_goal`。
 
+### 21.14 侧栏左框不被 Chat 正文挡住：内区最后一列不得坐宽字形（as-built）
+
+**不变量**：侧栏开着时，**Chat 内区最后一列不得坐宽字形**（`cell_width() > 1`）。
+违反它时，真终端会把该字形的右半格画进紧邻的侧栏左框列，而 ratatui 的
+`Buffer::diff` 遇到宽字符会 `pos += cell_width - 1` 跳过它的续格 ⇒ **那列的 `│` 永不下发**（屏上像被文字盖住）。
+
+**为何会发生**：ratatui 的 `WordWrapper`（`Paragraph` + `Wrap { trim: false }`）收尾把待定词追加到当前行时**不查越界**
+⇒ 折出行宽最坏 `max_line_width + 1` 列（中英混排时，多出的那一列恰好就是一个 CJK 字形的首格）。
+它不受 `trim` 影响（`trim: true` 同样命中）。
+
+**为何 `even_inner` 拦不住**：`frame_areas` 把 Chat 内区宽钳成偶数（`draw.rs:207`）只防「宽字形从偶数宽的最后一列
+开出来」（首格在 `inner.width - 2`，右半格落在 `inner.width - 1`）。行宽超一列时，宽字形的**首格**
+直接坐在 `inner.width - 1`，右半格也就落到了侧栏左框列 —— 奇偶钳制管不到这条路径。
+
+**两道防线**（互相独立，可单独生效）：
+
+| 层 | 位置 | 做法 |
+|---|---|---|
+| 内容侧 | `intro_tip(width)`（`draw.rs:359`） | `intro_lines` / `intro_text` 的引言提示行按内区宽 `truncate_to_width`（`INTRO_TIP` 宽 43 列：终端宽 72/73 ⇒ Chat 内区 40 列时正好超 1 列 ⇒ 命中） |
+| 不变量兜底 | `blank_wide_at_sidebar_edge(buf, side)`（`draw.rs:134`） | `ui_with` 在侧栏绘制**之前**调（`draw.rs:127`）：把侧栏左框列的左邻列上任何宽字形换成空格 |
+
+**兜底为何在 `ui_with` 而不在 `draw_transcript`**：两条文本路径（视窗渲染 / 整段参考）都经过 `ui_with`；
+放在 `draw_transcript` 的搬运循环里会让「视窗渲染 ≡ 整段渲染」的等价性用例 `wrapped_rows_stay_full_and_stable_across_scroll` 变红。
+
+**测试**：
+- `chat_last_column_never_holds_a_wide_glyph`（`draw.rs:5286`）—— 7 种内容（intro / user / assistant / error / system / tool / markdown）× 宽度 `22..=140`，
+  断言 `buf[(side.x - 1, y)].cell_width() <= 1`（修复前命中 96 例）。
+- `intro_tip_never_exceeds_inner_width`（`draw.rs:5017`）—— `w ∈ 8..=80` 逐点断言 `display_width(&intro_tip(w)) <= w`，且宽度够时一个字节不删。
+
+关键词：旧用例 `cjk_transcript_never_paints_into_sidebar_border_column`（`draw.rs:5252`）只查侧栏左框列本身的**符号**，
+查不出「宽字形坐在左邻列」这条路径 —— 新用例补的正是这个缺口。
+
 ## 22. `/status` 的 websearch 月度用量行 — as-built（ADR-0086）
 
 - `CodingView.search_quota: Vec<SearchQuotaEntry>`（`crates/ys-tui-coding/src/view.rs`）：

@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use ratatui::Frame;
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -124,7 +124,22 @@ fn ui_with(frame: &mut Frame, app: &mut App, palette: Palette) {
 
     // 侧栏**最后画**（与补全浮层同规：不参与上面的布局计算）。
     if let Some(side) = a.side {
+        blank_wide_at_sidebar_edge(frame.buffer_mut(), side);
         draw_sidebar(frame, side, &app.view, palette);
+    }
+}
+
+/// 侧栏左框列的**左邻列**不得坐宽字形：`WordWrapper` 会把宽字形顶到行尾最后一列（行宽可超 `max_line_width` 一列），
+/// 而终端的右半格会画进侧栏首列、`Buffer::diff` 又按宽度跳过它的续格 ⇒ 那一列的 `│` 永不下发（边框像被文字挡住）。
+fn blank_wide_at_sidebar_edge(buf: &mut Buffer, side: Rect) {
+    let Some(x) = side.x.checked_sub(1) else {
+        return;
+    };
+    for y in side.top()..side.bottom() {
+        let cell = &mut buf[(x, y)];
+        if cell.cell_width() > 1 {
+            cell.set_symbol(" ");
+        }
     }
 }
 
@@ -293,7 +308,7 @@ fn intro_text(app: &App, width: usize) -> Vec<String> {
         let mut out = vec![format!("◈ YuShan  v{}", app.view.version)];
         out.extend(info);
         out.push(String::new());
-        out.push(INTRO_TIP.to_string());
+        out.push(intro_tip(width));
         return out;
     }
     // 并排：logo 在左、信息在右，第 i 行配第 i 条信息；行数不等时空行补齐。
@@ -314,7 +329,7 @@ fn intro_text(app: &App, width: usize) -> Vec<String> {
         })
         .collect();
     out.push(String::new());
-    out.push(INTRO_TIP.to_string());
+    out.push(intro_tip(width));
     out
 }
 
@@ -340,6 +355,11 @@ fn intro_infos(app: &App) -> Vec<String> {
 /// 引言最后一行（两种形态共用）。
 const INTRO_TIP: &str = "  /help 看命令与键位 · /resume 恢复历史会话";
 
+/// 把引言提示行截到 `width` 列：宽字符正好坐在最后一列时终端会把它画出界（吃进邻区首列）。
+fn intro_tip(width: usize) -> String {
+    truncate_to_width(INTRO_TIP, width)
+}
+
 /// 引言的上色版本（TUI 路径）：山体 `land`、水面 `sea`，信息与提示行沿用 `accent` / `muted`；**不折行**（折了就把「开场面」变成碎行）。
 pub(crate) fn intro_lines(app: &App, width: usize, palette: Palette) -> Vec<Line<'static>> {
     let info = intro_infos(app);
@@ -356,7 +376,7 @@ pub(crate) fn intro_lines(app: &App, width: usize, palette: Palette) -> Vec<Line
                 .map(|s| Line::from(Span::styled(s.clone(), info_style))),
         );
         out.push(Line::from(""));
-        out.push(Line::from(INTRO_TIP.to_string()));
+        out.push(Line::from(intro_tip(width)));
         return out;
     }
 
@@ -382,7 +402,7 @@ pub(crate) fn intro_lines(app: &App, width: usize, palette: Palette) -> Vec<Line
         .collect();
     out.push(Line::from(""));
     out.push(Line::from(Span::styled(
-        INTRO_TIP.to_string(),
+        intro_tip(width),
         Style::default().fg(palette.fg),
     )));
     out
@@ -4992,6 +5012,22 @@ mod tests {
         }
     }
 
+    /// 引言提示行按内区宽截断：宽于 `width` 时不得原样输出（否则宽字形坐到最后一列 ⇒ 右半格画进侧栏左框）。
+    #[test]
+    fn intro_tip_never_exceeds_inner_width() {
+        for w in 8usize..=80 {
+            let tip = intro_tip(w);
+            assert!(
+                display_width(&tip) <= w,
+                "w={w}：提示行宽 {} 超过内区宽（{tip:?}）",
+                display_width(&tip)
+            );
+        }
+        // 宽度够时一个字节也不删（截断不得成为默认形态）。
+        assert_eq!(intro_tip(display_width(INTRO_TIP)), INTRO_TIP);
+        assert_eq!(intro_tip(80), INTRO_TIP);
+    }
+
     /// 输入框选区高亮必须落在**它自己的字上**（与 Chat 选区同一口径）；断言用**列区间**（宽字符续格在 `Buffer` 里是空格，找子串必然找不到）。
     #[test]
     fn input_selection_highlights_exactly_the_selected_glyphs() {
@@ -5242,6 +5278,62 @@ mod tests {
                 panic!("w={w} y={y}：侧栏左框列被正文盖成 {sym:?}");
             }
         }
+    }
+
+    /// 侧栏左框列的**左邻列**（Chat 内区最后一列）不得坐宽字形：终端会把它右半格画进边框列，而 `Buffer::diff`
+    /// 又按宽度跳过续格 ⇒ 那列的 `│` 永不下发（用户看到的「文字挡住边框」）。覆盖中英混排与引言。
+    #[test]
+    fn chat_last_column_never_holds_a_wide_glyph() {
+        let mixed = "abc 中文 def 中文 ghi 中文 jkl 中文 mno 中文 pqr 中文 stu 中文";
+        let mut cases: Vec<(&str, Option<TranscriptLine>)> = vec![
+            ("intro", None),
+            ("user", Some(TranscriptLine::User(mixed.into()))),
+            ("assistant", Some(TranscriptLine::Assistant(mixed.into()))),
+            ("error", Some(TranscriptLine::Error(mixed.into()))),
+            ("system", Some(TranscriptLine::System(mixed.into()))),
+            (
+                "tool",
+                Some(TranscriptLine::Tool {
+                    id: ToolCallId("c1".into()),
+                    name: "bash".into(),
+                    summary: mixed.into(),
+                    result: None,
+                    success: true,
+                }),
+            ),
+        ];
+        cases.push((
+            "markdown",
+            Some(TranscriptLine::Assistant(format!(
+                "### {mixed}\n\n{mixed}\n\n- {mixed}"
+            ))),
+        ));
+        let mut hits: Vec<String> = Vec::new();
+        for (label, item) in &cases {
+            for w in 22u16..=140 {
+                let mut app = app_with_panel(true);
+                match item {
+                    Some(line) => app.transcript.push(line.clone()),
+                    None => app.show_intro = true,
+                }
+                let buf = buffer_of(&mut app, w, 24);
+                let a = frame_areas(&app, Rect::new(0, 0, w, 24));
+                let Some(side) = a.side else { continue };
+                for y in side.top()..side.bottom() {
+                    let cell = &buf[(side.x - 1, y)];
+                    if cell.cell_width() > 1 {
+                        hits.push(format!("{label} w={w} y={y} sym={:?}", cell.symbol()));
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "Chat 最后一列坐着宽字形（会盖掉侧栏左框）共 {} 例：\n{}",
+            hits.len(),
+            hits.join("\n")
+        );
     }
 
     /// [`side_width`] 的**单元级**对照：把边界值逐点钉死（集成口径见 [`frame_areas_degrades_cleanly_on_narrow_screens`]）。

@@ -11,6 +11,8 @@
 #   ./scripts/install.sh --dest DIR       # 换安装目录（等价 --prefix DIR）
 #   ./scripts/install.sh --dry-run        # 只报告将做什么，不构建、不落盘
 #   ./scripts/install.sh --uninstall      # 删除已安装的二进制
+#   ./scripts/install.sh --no-deps        # 构建依赖只检查、不自动装
+#   ./scripts/install.sh --optional-deps  # 顺带装可选运行期依赖（rg/fd/tesseract）
 #
 # 目标名可写在任意位置，也可给多个（如 `ys-agent weixin-channel`）；默认 `ys-agent`
 # （历史行为，等价 `./scripts/install.sh`）。`all` 单独使用，不与其它目标并写。
@@ -25,6 +27,11 @@
 # - 可重复执行：构建走 cargo 增量（第二次起只重链），安装用 临时文件 + `mv` 原子替换。
 # - 二进制名 = crate 名，都带 `ys-` 前缀；目录名不带，故 NAME（目录）与 BIN（产物）分开。
 # - `hooks` 不参与构建：写 git 配置而非拷文件。
+# - **构建依赖缺了就装，可选依赖默认只报告**：Debian/Ubuntu 上缺
+#   `build-essential` / `pkg-config` / `libssl-dev` 时自动 `apt-get install`
+#   （`--no-deps` 关掉，别的发行版不猜包管理器、只给命令）；`rg` / `fd` /
+#   `tesseract` 缺了只是能力降级（ADR-0015 明确不下载），默认列出缺口与命令，
+#   要本脚本装就加 `--optional-deps`。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -32,6 +39,8 @@ MIN_RUST="1.88"                 # 与 Cargo.toml 的 `rust-version` 一致
 DEST="${YUSHAN_INSTALL_DIR:-$HOME/.local/bin}"
 DRY_RUN=0
 UNINSTALL=0
+NO_DEPS=0
+OPTIONAL_DEPS=0
 POSITIONAL=()
 TMPFILE=""
 
@@ -82,6 +91,8 @@ while [ $# -gt 0 ]; do
         --dest|--prefix)  [ $# -ge 2 ] || die "$1 需要一个目录参数"; DEST="$2"; shift 2 ;;
         --dest=*|--prefix=*) DEST="${1#*=}"; shift ;;
         --dry-run)        DRY_RUN=1; shift ;;
+        --no-deps)        NO_DEPS=1; shift ;;
+        --optional-deps)  OPTIONAL_DEPS=1; shift ;;
         --uninstall)      UNINSTALL=1; HK="--uninstall"; shift ;;
         --status)         HK="--status"; shift ;;
         --install)        HK="--install"; shift ;;
@@ -182,6 +193,154 @@ fi
 # 版本比较用 sort -V，避免依赖 GNU coreutils 以外的工具（macOS 自带 sort 支持 -V）。
 ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
 
+# ---- 系统依赖：构建依赖缺了就装，运行期可选包只报告 ------------------------
+# 判定条件与包名必须**分开写**：`libssl-dev` 缺不缺看的是 openssl 头文件
+# （`pkg-config --exists openssl`），`command -v libssl-dev` 永远查不到。
+
+# `/etc/os-release` 里的 ID 与 ID_LIKE（去引号、按词拆行）—— 决定能不能用 apt。
+os_release_ids() {
+    [ -r /etc/os-release ] || return 0
+    sed -n 's/^\(ID\|ID_LIKE\)=//p' /etc/os-release | tr -d '"' | tr ' ' '\n'
+}
+
+# 为什么不用 `grep -q` 直接接管道：配合 `pipefail`，grep 早退会让上游吃 SIGPIPE，
+# 整条管道就变成非零 —— 命中反而报「不是 Debian」。
+is_debian_like() {
+    local ids
+    ids="$(os_release_ids)"
+    printf '%s\n' "$ids" | grep -xE 'debian|ubuntu' >/dev/null
+}
+
+# 缺哪些构建包（每行一个 apt 包名；空 = 齐备）。
+# 构建期的三条硬依赖正好对应 Cargo.lock 里的 `cc` / `openssl-sys` / `pkg-config`：
+# 没有 build.rs、cmake、bindgen，不需要别的。macOS 的 cc 走 xcode-select，与此无关。
+missing_build_pkgs() {
+    [ "$(uname -s)" = "Linux" ] || return 0
+    command -v cc >/dev/null 2>&1 || printf 'build-essential\n'
+    command -v pkg-config >/dev/null 2>&1 || printf 'pkg-config\n'
+    # reqwest 默认 native-tls ⇒ openssl-sys 要头文件；macOS 走 Security.framework 不要。
+    # pkg-config 自己缺时也把 libssl-dev 算上（查不了就当缺，多装个开发包无害）。
+    pkg-config --exists openssl >/dev/null 2>&1 || printf 'libssl-dev\n'
+}
+
+# 缺哪些运行期可选依赖：`展示名<TAB>apt 包名<TAB>brew 包名<TAB>后果` 每行一条。
+# 缺了只降级（ADR-0015：不下载），所以这里只报缺口 + 各平台的装法。
+missing_optional_rows() {
+    command -v git >/dev/null 2>&1 \
+        || printf 'git\tgit\tgit\t依赖 git 的功能不可用（git 钩子 / worktree / 提交相关）\n'
+    command -v rg >/dev/null 2>&1 \
+        || printf 'ripgrep\tripgrep\tripgrep\tgrep 降级为 POSIX grep（不读 .gitignore，大仓库慢）\n'
+    if ! command -v fd >/dev/null 2>&1 && ! command -v fdfind >/dev/null 2>&1; then
+        printf 'fd\tfd-find\tfd\tfind 降级为 POSIX find（不读 .gitignore）\n'
+    fi
+    command -v tesseract >/dev/null 2>&1 \
+        || printf 'tesseract\ttesseract-ocr tesseract-ocr-chi-sim\ttesseract tesseract-lang\tocr 工具不可用（无 OCR 后端）\n'
+}
+
+# 装包命令的文本形态（给 dry-run 与提示用）：macOS 走 brew，Debian/Ubuntu 走 apt。
+# 其它平台返回 1 —— 不猜包管理器（包名还各不相同）。
+pkg_hint() {
+    if [ "$(uname -s)" = "Darwin" ]; then
+        printf 'brew install %s' "$2"
+    elif is_debian_like; then
+        printf 'sudo apt-get install -y %s' "$1"
+    else
+        return 1
+    fi
+}
+
+# 用 apt 装包：登录态不是 root 就套 sudo（无 sudo 就报错，把命令给全）。
+apt_install() {
+    local pkgs="$1" sudo=""
+    if [ "$(id -u)" -ne 0 ]; then
+        command -v sudo >/dev/null 2>&1 \
+            || die "装包需要 root 但找不到 sudo。请以 root 执行：apt-get install -y $pkgs"
+        sudo="sudo"
+    fi
+    say "    $sudo apt-get update"
+    # shellcheck disable=SC2086
+    $sudo env DEBIAN_FRONTEND=noninteractive apt-get update -qq \
+        || die "apt-get update 失败（看上面的 apt 输出：源或网络问题）"
+    say "    $sudo apt-get install -y $pkgs"
+    # shellcheck disable=SC2086
+    $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $pkgs \
+        || die "apt-get install $pkgs 失败（看上面的 apt 输出）"
+    hash -r 2>/dev/null || true   # 新装的二进制要在本 shell 的 PATH 里可见
+}
+
+# 构建依赖：Linux 上缺了就 apt 装（`--no-deps` 关掉、dry-run 只报告）。
+ensure_build_deps() {
+    if [ "$(uname -s)" != "Linux" ]; then
+        command -v cc >/dev/null 2>&1 || die "找不到 C 链接器 cc。macOS：xcode-select --install"
+        return 0
+    fi
+
+    local missing pkgs
+    missing="$(missing_build_pkgs)"
+    if [ -z "$missing" ]; then
+        say "    构建依赖齐备（cc / pkg-config / openssl 头文件）"
+        return 0
+    fi
+    pkgs="$(printf '%s\n' "$missing" | tr '\n' ' ' | sed 's/ *$//')"
+
+    # 只认 Debian/Ubuntu 的 apt；别的发行版不猜包管理器（包名还各不相同）。
+    is_debian_like \
+        || die "缺少构建依赖：$pkgs。本脚本只在 Debian/Ubuntu 上自动装包，别的发行版请自己装这集的 -dev / devel 包。"
+    [ "$NO_DEPS" -eq 0 ] \
+        || die "缺少构建依赖：$pkgs。--no-deps 下不自动装，请执行：sudo apt-get install -y $pkgs"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "    缺少构建依赖：$pkgs"
+        say "    dry-run 下不执行：sudo apt-get install -y $pkgs"
+        return 0
+    fi
+
+    step "安装构建依赖（$pkgs）"
+    apt_install "$pkgs"
+    # 装完复查：apt 部分成功时，故障得现在报，不要拖到编译期成为怪错。
+    missing="$(missing_build_pkgs)"
+    [ -z "$missing" ] \
+        || die "apt 跑完仍缺：$(printf '%s\n' "$missing" | tr '\n' ' ')。检查 apt 源 / 权限后重跑."
+    say "    构建依赖已就位"
+}
+
+# 运行期可选依赖：默认只列出缺口与安装命令；`--optional-deps` 才让本脚本装（仅 apt）。
+report_optional_deps() {
+    local rows
+    rows="$(missing_optional_rows)"
+    [ -n "$rows" ] || return 0
+
+    step "可选运行期依赖（缺了只降级，不影响安装）"
+    printf '%s\n' "$rows" | while IFS="$(printf '\t')" read -r name _apt _brew effect; do
+        printf '    缺 %-14s %s\n' "$name" "$effect"
+    done
+
+    local apts brews hint
+    apts="$(printf '%s\n' "$rows" | cut -f2 | tr '\n' ' ' | sed 's/ *$//')"
+    brews="$(printf '%s\n' "$rows" | cut -f3 | tr '\n' ' ' | sed 's/ *$//')"
+    # 不认识的平台（非 macOS / 非 Debian 系 Linux）没有 hint，只列名字。
+    hint="$(pkg_hint "$apts" "$brews" 2>/dev/null)" || hint=""
+
+    if [ "$OPTIONAL_DEPS" -eq 1 ] && is_debian_like; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            say "    dry-run 下不执行：${hint:-apt-get install -y $apts}"
+            return 0
+        fi
+        step "安装可选运行期依赖（$apts）"
+        apt_install "$apts"
+        return 0
+    fi
+
+    if [ -n "$hint" ]; then
+        say "    装它们：$hint"
+        # `[ ... ] && say ...` 会在条件为假时让函数返回非零（set -e 下直接退出）—— 写成 if。
+        if [ "$OPTIONAL_DEPS" -eq 0 ]; then
+            say "    或加 --optional-deps 让本脚本装（仅 Debian/Ubuntu）。"
+        fi
+    else
+        say "    装它们：用你的包管理器装 $apts"
+    fi
+}
+
 check_toolchain() {
     command -v cargo >/dev/null 2>&1 || die "找不到 cargo。先装 Rust 工具链：
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -195,14 +354,7 @@ check_toolchain() {
     ver_ge "$rv" "$MIN_RUST" \
         || die "rustc $rv 过旧，需 >= ${MIN_RUST}（edition 2024）。升级：rustup update stable"
 
-    command -v cc >/dev/null 2>&1 || die "找不到 C 链接器 cc。Ubuntu：sudo apt-get install -y build-essential；macOS：xcode-select --install"
-
-    # reqwest 用默认的 native-tls（openssl），Linux 上需要 pkg-config + openssl 头文件。
-    # macOS 用 Security.framework，不需要额外包。
-    if [ "$(uname -s)" = "Linux" ]; then
-        command -v pkg-config >/dev/null 2>&1 || die "找不到 pkg-config。Ubuntu：sudo apt-get install -y pkg-config"
-        pkg-config --exists openssl 2>/dev/null || die "缺少 OpenSSL 开发文件（openssl 依赖编译不过）。Ubuntu：sudo apt-get install -y libssl-dev"
-    fi
+    ensure_build_deps
     printf '    rustc %s / cargo %s\n' "$rv" "$(cargo --version | awk '{print $2}')"
 }
 
@@ -220,6 +372,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if has_binary_target; then
         step "工具链检查"
         check_toolchain
+        report_optional_deps
     fi
     say ""
     for t in "${TARGETS[@]}"; do
@@ -236,6 +389,7 @@ fi
 if has_binary_target; then
     step "检查工具链"
     check_toolchain
+    report_optional_deps
 fi
 
 # ---- 4. 逐目标执行 --------------------------------------------------------

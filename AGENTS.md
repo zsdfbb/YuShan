@@ -72,7 +72,7 @@ YuShan/
 - `python3 scripts/lint-fn-name.py` —— 函数名 lint，非测试 fn 名 ≤ 32 字符（**测试函数豁免**）；
   违者改名或把参数表折成结构体（见 ADR-0090）。
 - `python3 scripts/mutation.py` —— 变异测试的唯一入口（`--list` 看注入点，全量要几分钟）：注入 bug ⇒ 期望用例变红。
-- `./scripts/install.sh [ys-agent|weixin-channel|hooks|all]` —— 从源码构建安装（默认 `ys-agent`）；`--dry-run` / `--uninstall` / `--dest DIR`，`hooks` 不构建。
+- `./scripts/install.sh [ys-agent|weixin-channel|hooks|all]` —— 从源码构建安装（默认 `ys-agent`）；`--dry-run` / `--uninstall` / `--dest DIR` / `--no-deps`（构建依赖只查不装）/ `--optional-deps`（顺带装 rg/fd/tesseract），`hooks` 不构建。
 - `python3 scripts/audit.py <comments|cost|cd-rate|ram>` —— 只读审计：注释规则 / 会话成本 / `cd` 前缀率 / 启动内存。
 - `cargo run -p ys-agent` —— 交互式 TUI；`-- --resume [<id>]` 恢复会话（默认新会话）；`-- -p "任务"` 单次 Print；`-- --json "任务"` 逐行事件（`--stats` 加背压统计）。
 - `cargo test -p ys-agent --test e2e_{tools,skills,bench} -- --ignored --nocapture` —— 端到端 / R8 对账 / 基准（需 `YUSHAN_BENCH_API_BASE` + `_API_KEY`；细分见 `apps/ys-agent/README.md`）。

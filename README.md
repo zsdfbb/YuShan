@@ -46,7 +46,10 @@ $ ys-agent --json "跑一遍测试"    # 事件流，给别的程序吃
 
 ## 快速开始
 
-需要 Rust 1.88+（edition 2024）；Ubuntu 另需 `build-essential pkg-config libssl-dev`。
+需要 Rust 1.88+（edition 2024）。Ubuntu / Debian 上 `build-essential`、`pkg-config`、`libssl-dev`
+缺了会由安装脚本自己 `apt-get install`（`--no-deps` 关掉，别的发行版只给命令）；
+`ripgrep` / `fd-find` / `tesseract-ocr` 这类可选运行期包缺了只降级（搜索回落 POSIX、`ocr` 不可用），
+默认只列缺口，要顺带装就加 `--optional-deps`。
 
 ```console
 $ git clone https://github.com/zsdfbb/YuShan.git && cd YuShan

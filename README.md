@@ -49,9 +49,13 @@ $ python3 scripts/audit.py ram --rounds 3 -v
 
 ## 特点
 
-- **依赖单向**：14 个 `ys-*` crate 按层组合，渲染层 `ys-tui-coding` 不依赖 `ys-runtime`，由 `Cargo.toml` 编译期强制；分层与信道见 [`docs/architecture.md`](docs/architecture.md)。
-- **可替换**：模型后端、工具集、界面都是可插拔的 crate；不想要 TUI 就用 `--json` 自己消费事件流。
-- **默认带沙箱**：`bash` / `bash_bg` / `grep` / `find` 的子进程默认跑在 OS 级沙箱里（Linux Landlock + seccomp + namespace / macOS Seatbelt），越界由内核拒绝，不需要 Docker。
+- **派活能给子 agent 换模型**：粗活派给便宜的模型、复核派给强的，主 agent 自己的模型不受影响。
+- **TUI 直接渲染 Markdown**：回答里的标题、列表、代码块、表格按排版画出来；窄窗口放不下的表格退回原文，而不是画坏。
+- **自带命令沙箱**：跑命令、搜文件这类工具默认关在系统级沙箱里，越界由内核直接拒绝，不用装 Docker。
+- **事件流能当接口用**：`--json` 一行一件地把发生的事报出来；退出码区分「能重试」和「重试也没用」，方便被别的程序调用。
+- **模型后端可换**：内置十家服务商的登录入口，各家接口差异已处理，也能直接写配置指向自己的服务。
+- **轻**：单个可执行文件约 10 MB，空转 23 MiB，不需要 Node / JVM / Python（见上表）。
+- **各部分可拆开用**：模型、工具、界面都能单独替换，不想要界面就用事件流自己接。
 
 ## 快速开始
 
@@ -80,6 +84,8 @@ model = "deepseek-chat"
 
 各 provider 的端点与实测契约见 [`apps/ys-agent/README.md`](apps/ys-agent/README.md) 和 [`docs/design-final/`](docs/design-final/)。
 
+`/model` 可以在下一次提问前换模型，从下一个提问生效；同一回合内不会中途换。
+
 ## 从手机微信驱动
 
 `ys-weixin-channel` 把手机微信（ClawBot 插件）接到本机 agent：长轮询收消息，`spawn` 一个 `ys-agent --json`，把结果降级成纯文本分批发回。
@@ -94,8 +100,8 @@ $ ys-weixin-channel run                 # 以后再启动用这个
 
 ## 能做什么
 
-- **工具**：17 个（11 基础 + `bash_bg` + 4 个 subagent + `todo`），开跨会话记忆再 +`remember`；搜索后端可配 Tavily / DeepSeek / 元宝。
-- **子 agent 与自定义角色**：异步派发、结果回来自动续一轮；`.yushan/agents/<name>/AGENT.md` 定义可切为主 agent 或子 agent；`.yushan/skills` 放 `SKILL.md` 按需加载。
+- **工具**：读写文件、跑命令（含后台）、搜文件与内容、联网搜索与抓取、子 agent、任务清单、跨会话记忆；搜索后端可配 Tavily / DeepSeek / 元宝。
+- **子 agent 与自定义角色**：异步派发，结果回来自动续一轮；派活时可以指定它用哪个模型、扮演什么角色（通用、只读调查，或在 `.yushan/agents/<name>/AGENT.md` 里自定义）；能看见谁在跑、能给还在跑的子 agent 补一句约束、也能等它全干完再继续。
 - **会话与命令**：TUI / `-p` / `--json` 三种模式，`--resume`、`/new`、`/compact`、`/export`、`/goal`、`/loop`、`/model`、`/theme`、git worktree 等；完整清单与键位见 [`apps/ys-agent/README.md`](apps/ys-agent/README.md)。
 
 ## 目录与开发
@@ -122,7 +128,7 @@ $ ./scripts/verify.sh          # 完整门：测试 + 变异测试
 | 当前实现形态（含与设计的分歧） | [`docs/design-final/`](docs/design-final/) |
 | 决策原因 / 未完成项 / 贡献方式 | [`docs/adr/`](docs/adr/) / [`docs/TODO.md`](docs/TODO.md) / [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 
-`v0.0.2`，接口还会动；核心循环和 CLI 已能日常使用。skill 不入本仓，单一来源是 `JackCC/claude/skills`。
+`v0.0.2`，接口还会动；核心循环和 CLI 已能日常使用。
 
 ## License
 

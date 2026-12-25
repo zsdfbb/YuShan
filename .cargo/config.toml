@@ -21,3 +21,7 @@ registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"
 [net]
 # 网络抖动时多试几次再放弃（默认 2 次）。
 retry = 5
+
+# 测试产物一律落仓库 `./tmp`（脚本里再钉 `TMPDIR` 与 `GIT_CEILING_DIRECTORIES`）。
+[target.'cfg(unix)']
+runner = ["scripts/test-runner.sh"]

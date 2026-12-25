@@ -29,8 +29,8 @@
 //! # 安全约束
 //!
 //! 「应当被拒」的写目标**绝不能**建在 `$TMPDIR`——ReadOnly / WorkspaceWrite 预设
-//! 故意放通 TMPDIR，那样测的是放通而非拒绝。本文件统一用 `$HOME` 下的临时目录
-//! （见 [`home_scratch`]），且 `Drop` 时清理。
+//! 故意放通 TMPDIR，那样测的是放通而非拒绝。本文件统一用仓库 `./tmp/outside`
+//! （见 [`outside_dir`]），它在 `$TMPDIR` 之外，且 `Drop` 时清理。
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -66,25 +66,31 @@ fn home() -> String {
     std::env::var("HOME").expect("HOME must be set")
 }
 
-/// `$HOME` 下的自清理临时目录。
+/// 仓库内 `./tmp/outside`：在 `$TMPDIR`（= `./tmp/tmpdir`）之外，所以 TMP 放通盖不住它。「应当被拒」的写目标就落在这里。
+fn outside_dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/outside");
+    std::fs::create_dir_all(&dir).expect("create ./tmp/outside");
+    dir
+}
+
+/// `./tmp/outside` 下的自清理临时目录。
 ///
 /// **刻意不用 `tempfile::tempdir()`**：后者落在 `$TMPDIR`，而 macOS 预设
 /// 故意放通 TMPDIR，导致「应当被拒」的写断言永远失败。测的是拒绝，所以写目标
-/// 必须落在**不被任何预设放通**的位置——`$HOME` 下自建目录满足这点
-/// （ReadOnly 只读 `$HOME`、WorkspaceWrite 只写 cwd、FullAccess 全开，
-/// 前两者对 `$HOME` 下非 cwd 路径的写入都会被拒）。
-struct HomeScratch {
+/// 必须落在**不被任何预设放通**的位置——`./tmp/outside` 满足这点
+/// （ReadOnly 只读、WorkspaceWrite 只写 cwd、FullAccess 全开）。
+struct OutsideScratch {
     path: PathBuf,
 }
 
-impl HomeScratch {
+impl OutsideScratch {
     fn new(tag: &str) -> Self {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let path = PathBuf::from(home()).join(format!(".seabox_e2e_{tag}_{nanos}"));
-        std::fs::create_dir_all(&path).expect("create scratch dir under $HOME");
+        let path = outside_dir().join(format!(".seabox_e2e_{tag}_{nanos}"));
+        std::fs::create_dir_all(&path).expect("create scratch dir under ./tmp/outside");
         Self { path }
     }
 
@@ -93,7 +99,7 @@ impl HomeScratch {
     }
 }
 
-impl Drop for HomeScratch {
+impl Drop for OutsideScratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
@@ -133,7 +139,7 @@ fn stderr_of(out: &Output) -> String {
 #[test]
 fn e2e_readonly_runs_command_and_exits_zero() {
     require_seatbelt!();
-    let scratch = HomeScratch::new("ro_ok");
+    let scratch = OutsideScratch::new("ro_ok");
 
     let out = run_cli(
         &[
@@ -159,7 +165,7 @@ fn e2e_readonly_runs_command_and_exits_zero() {
 #[test]
 fn e2e_workspace_write_can_write_cwd() {
     require_seatbelt!();
-    let scratch = HomeScratch::new("wsw_ok");
+    let scratch = OutsideScratch::new("wsw_ok");
 
     let out = run_cli(
         &[
@@ -181,13 +187,13 @@ fn e2e_workspace_write_can_write_cwd() {
     );
 }
 
-/// `--mac-preset full-access` 能写 `$HOME` 下非 cwd 路径
+/// `--mac-preset full-access` 能写 cwd 之外的路径
 /// （ReadOnly / WorkspaceWrite 都做不到，故这是 FullAccess 的判别特征）。
 #[test]
 fn e2e_full_access_can_write_outside_cwd() {
     require_seatbelt!();
-    let scratch = HomeScratch::new("fa_ok");
-    let outside = HomeScratch::new("fa_target");
+    let scratch = OutsideScratch::new("fa_ok");
+    let outside = OutsideScratch::new("fa_target");
     let target = outside.path().join("full.txt");
 
     let script = format!("echo FA > '{}' && echo FA_OK", target.display());
@@ -208,7 +214,7 @@ fn e2e_full_access_can_write_outside_cwd() {
 // E2E-2 拒绝路径（退出码映射 + 宿主侧无副作用）
 // ---------------------------------------------------------------------------
 
-/// read-only 写 `$HOME` 下 cwd **被拒**：非零退出 + stderr 有拒绝原因 + 未落盘。
+/// read-only 写 cwd 之外的路径**被拒**：非零退出 + stderr 有拒绝原因 + 未落盘。
 ///
 /// 注意断言的是**非零**而非 126：CLI 流式路径拿不到 stderr，macOS 的
 /// `classify_output` 不生效，拒绝退化为 `Program(1)`（design §10.2 已声明）。
@@ -217,7 +223,7 @@ fn e2e_full_access_can_write_outside_cwd() {
 #[test]
 fn e2e_readonly_write_denied_is_nonzero_and_no_side_effect() {
     require_seatbelt!();
-    let scratch = HomeScratch::new("ro_deny");
+    let scratch = OutsideScratch::new("ro_deny");
     let target = scratch.path().join("denied.txt");
 
     let script = format!("echo PWNED > '{}'", target.display());
@@ -229,7 +235,7 @@ fn e2e_readonly_write_denied_is_nonzero_and_no_side_effect() {
     let code = code_of(&out);
     let stderr = stderr_of(&out);
 
-    assert_ne!(code, 0, "read-only 下写 $HOME 必须非零退出，实际 {code}");
+    assert_ne!(code, 0, "read-only 下写 cwd 之外必须非零退出，实际 {code}");
     assert!(
         stderr.contains("Operation not permitted") || stderr.contains("Permission denied"),
         "stderr 应含拒绝原因，实际: {stderr:?}"
@@ -247,7 +253,7 @@ fn e2e_readonly_write_denied_is_nonzero_and_no_side_effect() {
 #[test]
 fn e2e_readonly_read_private_key_denied() {
     require_seatbelt!();
-    let scratch = HomeScratch::new("ssh_deny");
+    let scratch = OutsideScratch::new("ssh_deny");
 
     let key = ["id_ed25519", "id_rsa", "id_ecdsa"]
         .iter()
@@ -285,7 +291,7 @@ fn e2e_readonly_read_private_key_denied() {
 #[test]
 fn e2e_program_exit_code_is_passed_through() {
     require_seatbelt!();
-    let scratch = HomeScratch::new("code42");
+    let scratch = OutsideScratch::new("code42");
 
     let out = run_cli(
         &["--mac-preset", "read-only", "--", "sh", "-c", "exit 42"],
@@ -304,7 +310,7 @@ fn e2e_program_exit_code_is_passed_through() {
 #[test]
 fn e2e_timeout_exits_124() {
     require_seatbelt!();
-    let scratch = HomeScratch::new("timeout");
+    let scratch = OutsideScratch::new("timeout");
 
     let out = run_cli(
         &[
@@ -338,7 +344,7 @@ fn e2e_timeout_exits_124() {
 #[test]
 fn e2e_hyphen_args_after_double_dash_are_not_swallowed() {
     require_seatbelt!();
-    let scratch = HomeScratch::new("hyphen");
+    let scratch = OutsideScratch::new("hyphen");
 
     // 让 `sh` 自己逐个回显 `$@`：`echo` 会把自己收到的 `-n` 当 flag 吞掉，
     // 那样测的就不是 clap 的透传了。`printf` 不会。
@@ -376,7 +382,7 @@ fn e2e_hyphen_args_after_double_dash_are_not_swallowed() {
 #[test]
 fn e2e_chdir_overrides_working_directory() {
     require_seatbelt!();
-    let scratch = HomeScratch::new("chdir");
+    let scratch = OutsideScratch::new("chdir");
 
     let out = run_cli(
         &[
@@ -408,7 +414,7 @@ fn e2e_chdir_overrides_working_directory() {
 #[test]
 fn e2e_pipeline_inside_sandbox_works() {
     require_seatbelt!();
-    let scratch = HomeScratch::new("pipe");
+    let scratch = OutsideScratch::new("pipe");
 
     let out = run_cli(
         &[
@@ -438,7 +444,7 @@ fn e2e_pipeline_inside_sandbox_works() {
 #[test]
 fn e2e_inherited_fd_cannot_escape_sandbox() {
     require_seatbelt!();
-    let scratch = HomeScratch::new("fd_escape");
+    let scratch = OutsideScratch::new("fd_escape");
     let host_file = scratch.path().join("host.txt");
     std::fs::write(&host_file, "ORIGINAL\n").expect("seed host file");
 

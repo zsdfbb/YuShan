@@ -864,9 +864,9 @@ fn write_baseline_golden() {
 
 #[test]
 fn t7_compaction_and_turn_usage_appear_together() {
-    // 小窗口 + 超长用户消息：第一轮工具调用后必然越过触发点。
+    // 窗口要容得下固定开销（system prompt + 工具表：工作区在仓内时还会带上 AGENTS.md）。
     let mut sandbox = Sandbox::new("t7");
-    sandbox.set_extra_config("[context_window]\ntest-model = 20000\n");
+    sandbox.set_extra_config("[context_window]\ntest-model = 60000\n");
 
     let summary_usage = UsageSpec {
         prompt: 111,
@@ -885,7 +885,7 @@ fn t7_compaction_and_turn_usage_appear_together() {
         Step::text("done", UsageSpec::NONE),
     ]);
 
-    let task = "x".repeat(80_000);
+    let task = "x".repeat(160_000);
     let out = run_bin(
         &current_bin(),
         &server.api_base(),

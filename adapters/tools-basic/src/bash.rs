@@ -2659,12 +2659,10 @@ mod tests {
         Exec::sandboxed(dir, policy).ok()
     }
 
-    /// 沙箱 `TMPDIR` 在 `ro` 档下仍可写 ⇒ 拒绝用例必须拿 workspace 与 `TMPDIR` 之外的路径（`$HOME`）。
+    /// 沙箱 `TMPDIR` 在 `ro` 档下仍可写 ⇒ 拒绝用例必须拿 workspace 与 `TMPDIR` 之外的路径。
     #[cfg(all(feature = "sandbox", unix))]
-    fn home_dir() -> Option<PathBuf> {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
+    fn outside_tmpdir(tag: &str) -> PathBuf {
+        crate::test_support::outside_tmpdir(tag)
     }
 
     /// 沙箱开下跑 `echo hi`：结果必须含 `hi`（证明 `Exec::spawn` 沙箱臂的管道可读）。
@@ -2706,12 +2704,8 @@ mod tests {
         };
         let tool = BashTool::new(dir.clone()).with_exec(exec);
 
-        let target = home_dir()
-            .expect("测试需 HOME（拒绝用例必须在 temp_dir 与 workspace 之外）")
-            .join(format!(
-                "ys-sandbox-denied-outside-{}.txt",
-                std::process::id()
-            ));
+        let target = outside_tmpdir("sandbox_denied_outside");
+        let _ = std::fs::remove_file(&target);
         let command = format!("touch '{}'", target.display());
         let result = tokio::time::timeout(
             TOOL_CALL_GUARD,

@@ -104,7 +104,16 @@ if [ "$DO_LINT" -eq 1 ]; then
   fi
 fi
 
-WORK="${TMPDIR:-/tmp}"
+# `par-test` 自己直接跑测试二进制（不经 `cargo test` 的 runner）⇒ 平台约定要在这里也钉一遍：
+# `TMPDIR` 指仓库 `./tmp/tmpdir`；`GIT_CEILING_DIRECTORIES` 同指 `./tmp`，否则仓内的临时目录会让「非 git 目录」类用例向上找到本仓 `.git`。
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+TEST_TMP="$REPO/tmp/tmpdir"
+OUTSIDE_TMP="$REPO/tmp/outside"
+mkdir -p "$TEST_TMP" "$OUTSIDE_TMP" || exit 1
+export TMPDIR="$TEST_TMP"
+export GIT_CEILING_DIRECTORIES="$REPO/tmp"
+
+WORK="$TEST_TMP"
 EXES="$WORK/yushan-par-test-exes.$$"
 # 缓存名带 feature 形态后缀 —— 两种形态的清单不同，共用会跑错二进制。
 EXES_CACHE="$WORK/yushan-par-test-exes.cache"

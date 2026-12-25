@@ -935,5 +935,6 @@ flowchart TB
 
 - 临时目录名必须含**进程内原子序号 + `process::id()`** —— macOS 的 `as_nanos()` 只到微秒级，并行测试会撞名，先完成者的 `remove_dir_all` 会删掉他人的文件
 - 进程级 env 改写必须走 `test_env::env_lock()` + `EnvRestore`（RAII 恢复）—— 直接 `set_var` 散在测试里会造成 `getenv`/`unsetenv` 数据竞争
+- **测试产物一律落仓库 `./tmp`**：`scripts/test-runner.sh`（`.cargo/config.toml` 的 `runner`）把 `TMPDIR` 钉到 `./tmp/tmpdir`、`GIT_CEILING_DIRECTORIES` 钉到 `./tmp`（否则仓内临时目录会让 `git rev-parse` 向上找到本仓 `.git`）；`par-test.sh` 自己再钉一遍。需要「落在 TMPDIR 与 workspace 之外」的沙箱探针用 `./tmp/outside`（`test_env::outside_tmpdir` / `test_support::outside_tmpdir`）。绝不能写用户 `$HOME` 或系统临时目录
 
 **一条方法论**：关键逻辑要做**变异测试**（注入 bug 验证测试能抓到）。本项目多个真 bug（死锁、跨分片 UTF-8 损坏、`/new` 失效）**都是「测试全绿时依然存在」**，靠变异测试与端到端复现才暴露。

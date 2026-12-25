@@ -68,6 +68,14 @@ fn home() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())
 }
 
+/// 仓库内的临时根 `./tmp/outside`：在 `$TMPDIR`（= `./tmp/tmpdir`）之外，
+/// 所以 TMP 放通盖不住它 —— 「应当被拒」的写目标就该落在这里。
+fn outside_dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/outside");
+    std::fs::create_dir_all(&dir).expect("create ./tmp/outside");
+    dir
+}
+
 // ---------------------------------------------------------------------------
 // 辅助
 // ---------------------------------------------------------------------------
@@ -206,11 +214,11 @@ fn d1_readonly_write_cwd_denied() {
     require_seatbelt!();
 
     let sb = sandbox(SandboxConfig::default().with_mac_preset(MacPreset::ReadOnly));
-    // 用 tempfile 建在 /private/tmp 下（不落工程目录，也不落 $TMPDIR）
+    // 建在 `$TMPDIR` 之外（也不落 `$HOME`）
     let cwd = tempfile::Builder::new()
         .prefix("sbxt-ro-")
-        .tempdir_in("/private/tmp")
-        .expect("tempdir in /private/tmp");
+        .tempdir_in(outside_dir())
+        .expect("tempdir in ./tmp/outside");
 
     let (code, stderr, reason) = run_sh(&sb, cwd.path(), "echo x > .seabox_test_target");
     assert_seatbelt_denied(&reason, &stderr, "D1 write cwd under ReadOnly");
@@ -267,8 +275,8 @@ fn d2_workspace_write_cwd_ok() {
 
     let ws = tempfile::Builder::new()
         .prefix("sbxt-ww-")
-        .tempdir_in("/private/tmp")
-        .expect("tempdir in /private/tmp");
+        .tempdir_in(outside_dir())
+        .expect("tempdir in ./tmp/outside");
     // `SandboxConfig` 没有 `with_mac_workspace`（只有 `MacOsConfig` 上有），
     // 故先 `with_mac_preset` 再用公开字段 `macos` 链式补一项。
     let mut cfg = SandboxConfig::default().with_mac_preset(MacPreset::WorkspaceWrite);
@@ -467,8 +475,8 @@ fn f4_canary_passes_for_readonly_policy() {
 
     let cwd = tempfile::Builder::new()
         .prefix("sbxt-canary-")
-        .tempdir_in("/private/tmp")
-        .expect("tempdir in /private/tmp");
+        .tempdir_in(outside_dir())
+        .expect("tempdir in ./tmp/outside");
 
     // 构造成功 = validate + build + canary 全部通过
     let sb = Sandbox::from_config(SandboxConfig::default().with_mac_preset(MacPreset::ReadOnly))

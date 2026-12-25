@@ -8856,14 +8856,8 @@ mod tests {
                 }
                 return;
             }
-            // 目标必须落 workspace 与临时目录之外（两平台都把 TMPDIR 列为可写），故取 `$HOME`。
-            let Some(home) = std::env::var_os("HOME") else {
-                return;
-            };
-            let outside = PathBuf::from(home).join(format!(
-                "yushan_run_shell_sandbox_probe_{}.txt",
-                std::process::id()
-            ));
+            // 目标必须落 workspace 与 TMPDIR 之外（两平台都把 TMPDIR 列为可写）。
+            let outside = crate::test_env::outside_tmpdir("run_shell_sandbox_probe");
             let _ = std::fs::remove_file(&outside);
             (run_shell_tool(&ws, &probe), outside)
         };

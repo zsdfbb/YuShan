@@ -236,6 +236,19 @@ pub(crate) mod test_support {
         ))
     }
 
+    /// 沙箱「可写区之外」的探针路径：在仓库 `./tmp/outside`（TMPDIR 与 workspace 之外）。
+    pub fn outside_tmpdir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/outside");
+        let _ = std::fs::create_dir_all(&root);
+        root.join(format!(
+            "yushan_{tag}_{}_{seq}.txt",
+            std::process::id()
+        ))
+    }
+
     /// 无边界控制的 ctx（三个搜索工具都不看 `cwd` / `workspace_root`）。
     pub fn ctx() -> ToolContext<'static> {
         ToolContext::new(None, PathBuf::from("."), PathBuf::from("."))

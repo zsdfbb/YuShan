@@ -538,13 +538,8 @@ mod tests {
             SessionSlot::new("session-a"),
         )
         .with_exec(exec);
-        // 目标必须在 workspace 与临时目录**之外**（两平台都把 TMPDIR 列为可写），故取 `$HOME`。
-        let Some(home) = std::env::var_os("HOME") else {
-            let _ = fs::remove_dir_all(&root);
-            return;
-        };
-        let target =
-            PathBuf::from(home).join(format!(".yushan_sandbox_probe_{}", std::process::id()));
+        // 目标必须在 workspace 与 TMPDIR **之外**（两平台都把 TMPDIR 列为可写）。
+        let target = crate::test_support::outside_tmpdir("bg_sandbox_probe");
         let _ = fs::remove_file(&target);
 
         bg.call(

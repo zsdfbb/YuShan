@@ -1168,15 +1168,8 @@ pub(crate) mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
             }
-            // 目标必须在 workspace 与临时目录之外：两平台都把 TMPDIR 列为可写，故取 `$HOME`。
-            let Some(home) = std::env::var_os("HOME") else {
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            };
-            let target = PathBuf::from(home).join(format!(
-                "yushan_toolset_sandbox_probe_{}.txt",
-                std::process::id()
-            ));
+            // 目标必须在 workspace 与 TMPDIR 之外：两平台都把 TMPDIR 列为可写。
+            let target = crate::test_env::outside_tmpdir("toolset_sandbox_probe");
             let _ = std::fs::remove_file(&target);
             let (tools, _hint, _exec) = build_tools_with(
                 &dir,

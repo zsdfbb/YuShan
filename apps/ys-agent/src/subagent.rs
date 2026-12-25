@@ -2987,15 +2987,8 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&base);
                 return;
             }
-            // 目标必须落 workspace 与临时目录之外（两平台都把 TMPDIR 列为可写），故取 `$HOME`。
-            let Some(home) = std::env::var_os("HOME") else {
-                let _ = std::fs::remove_dir_all(&base);
-                return;
-            };
-            let target = PathBuf::from(home).join(format!(
-                "yushan_child_tools_probe_{}.txt",
-                std::process::id()
-            ));
+            // 目标必须落 workspace 与 TMPDIR 之外（两平台都把 TMPDIR 列为可写）。
+            let target = crate::test_env::outside_tmpdir("child_tools_probe");
             let _ = std::fs::remove_file(&target);
             let web = WebConfig::offline(FetchedDir::Temp(base.join("fetched")));
             let tools = child_tools(

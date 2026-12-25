@@ -119,7 +119,7 @@ YuShan/
 - **轮次必须写明是哪一层**：**轮**（一次模型调用）/ **回合**（`run_turn_chain`）/ **追问**（系统追加的下一个回合）/ **任务**（一个预算生命周期）；
   「跨轮」「链级」是禁用词；权威定义见 `docs/CONTEXT.md`。
 - **新模块和接口改动须能对应上 `docs/design.md` §12 测试矩阵中的条目**
-- **测试隔离（并行安全）**：临时目录名含**进程内原子序号 + `process::id()`**；进程级 env 改写走 `crate::test_env::env_lock()` + `EnvRestore`。
+- **测试隔离（并行安全）**：临时目录名含**进程内原子序号 + `process::id()`**；进程级 env 改写走 `crate::test_env::env_lock()` + `EnvRestore`；**测试产物一律落仓库 `./tmp`**（`scripts/test-runner.sh` 钉 `TMPDIR`，不写 `$HOME` 与系统临时目录）。
 - **关键逻辑要做变异测试**：注入 bug 验证测试能抓到（`scripts/mutation.py`）。
 - **静态状态断言必须带指针**：引代码或带 `[已实现]` 标记的 `docs/design-final/`；旧 ADR 只记 why，不能佐证 now。
 - **流式/字节路径注意 UTF-8 边界**：缓冲必须是字节级，只在完整行上解码。

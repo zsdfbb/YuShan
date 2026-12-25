@@ -14,6 +14,4 @@
 
 ## 待办
 
-- **TUI：`WordWrapper` 折行可超一列（外部行为，已知）** —— ratatui 0.30 的 `WordWrapper` 收尾把待定词追加到当前行时不查越界，折出行宽最坏 `max_line_width + 1` 列（`trim` 开关不影响）。已用 `blank_wide_at_sidebar_edge` 兵底（见 `docs/design-final/coding-agent-tui.md` §21.14），但根因在外面、治不了本：任何新的「行尾与邻区相邻」场景都要自己再兵底。要做（可选）：自写一层折行后处理——拿到折出的行宽就把最后一列多余的宽字形换算替或断行，使折行口径本身不再超宽。验收：`wrapped_rows_stay_full_and_stable_across_scroll` 仍绿，且能删掉 `blank_wide_at_sidebar_edge` 而不破不变量。
-
--  TUI 改进： 状态栏的 working 提示应该放在末尾，而不是开头
+（暂无）

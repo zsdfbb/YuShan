@@ -6,7 +6,7 @@ use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Text;
-use ratatui::widgets::{Paragraph, Widget, Wrap};
+use ratatui::widgets::{Paragraph, Widget};
 
 use crate::app::App;
 use crate::layout::{RowRef, TranscriptLayout, Window};
@@ -385,9 +385,10 @@ impl GlyphGrid {
         };
         // 先擦干净该 slot 行：旋转后它是另一行内容的旧字形。
         self.clear_row(slot);
-        Paragraph::new(Text::from(vec![line.clone()]))
-            .wrap(Wrap { trim: false })
-            .scroll((row.off.min(u16::MAX as u32) as u16, 0))
+        let Some(row_line) = crate::wrap::line_row(line, self.width, row.off as usize) else {
+            return;
+        };
+        Paragraph::new(Text::from(vec![row_line]))
             .render(Rect::new(0, slot, self.width, 1), &mut self.slots);
     }
 
@@ -429,10 +430,13 @@ impl GlyphGrid {
         }
         let window = layout.window(top_row, height as usize);
         let area = Rect::new(0, 0, self.width, self.height);
-        Paragraph::new(Text::from(window.lines))
-            .wrap(Wrap { trim: false })
-            .scroll((window.skip_rows.min(u16::MAX as usize) as u16, 0))
-            .render(area, &mut self.slots);
+        let rows = crate::wrap::window_rows(
+            &window.lines,
+            self.width,
+            window.skip_rows,
+            self.height as usize,
+        );
+        Paragraph::new(Text::from(rows)).render(area, &mut self.slots);
         self.rebuild_cont();
     }
 
@@ -1024,10 +1028,13 @@ mod tests {
 
                 let window = layout.window(top, height as usize);
                 let mut expected = Buffer::empty(inner);
-                Paragraph::new(Text::from(window.lines))
-                    .wrap(Wrap { trim: false })
-                    .scroll((window.skip_rows.min(u16::MAX as usize) as u16, 0))
-                    .render(inner, &mut expected);
+                let rows = crate::wrap::window_rows(
+                    &window.lines,
+                    width,
+                    window.skip_rows,
+                    height as usize,
+                );
+                Paragraph::new(Text::from(rows)).render(inner, &mut expected);
 
                 for y in 0..height {
                     for x in 0..width {

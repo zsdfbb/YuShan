@@ -51,6 +51,7 @@ mod styles;
 mod theme;
 mod transcript;
 mod view;
+mod wrap;
 
 pub use app::App;
 pub use commands::{

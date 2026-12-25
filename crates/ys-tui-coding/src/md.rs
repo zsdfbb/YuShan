@@ -214,31 +214,11 @@ Term
 
     // ── CJK 断点（`render` 出口的 ZWSP 插入） ─────────────────────────────
 
-    /// 渲染一段正文并按 `width` 折行，返回每行的显示宽度。
+    /// 渲染一段正文并按 `width` 折行（口径与生产同源，见 [`crate::wrap`]），返回每行的显示宽度。
     fn wrapped_row_widths(lines: Vec<Line<'static>>, width: u16) -> Vec<usize> {
-        use ratatui::text::Text;
-        use ratatui::widgets::{Paragraph, Widget, Wrap};
-        let height = Paragraph::new(Text::from(lines.clone()))
-            .wrap(Wrap { trim: false })
-            .line_count(width)
-            .min(u16::MAX as usize) as u16;
-        let mut buf =
-            ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, height));
-        Paragraph::new(Text::from(lines))
-            .wrap(Wrap { trim: false })
-            .render(buf.area, &mut buf);
-        buf.content()
-            .chunks(width as usize)
-            .map(|row| {
-                let mut last = 0;
-                for (i, cell) in row.iter().enumerate() {
-                    if cell.symbol().trim().is_empty() {
-                        continue;
-                    }
-                    last = i + Span::raw(cell.symbol()).width();
-                }
-                last
-            })
+        crate::wrap::wrap_lines(&lines, width)
+            .iter()
+            .map(|row| row.width())
             .collect()
     }
 

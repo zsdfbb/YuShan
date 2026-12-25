@@ -3,8 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use ratatui::text::{Line, Text};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::text::Line;
 
 use crate::cache::RenderCache;
 use crate::theme::{Palette, ThemeKind};
@@ -520,11 +519,7 @@ fn line_row_starts(lines: &[Line<'static>], width: u16) -> Vec<usize> {
     let mut acc = 0usize;
     starts.push(0);
     for line in lines {
-        let rows = Paragraph::new(Text::from(vec![line.clone()]))
-            .wrap(Wrap { trim: false })
-            .line_count(width);
-        debug_assert!(rows >= 1, "宽 ≥ 1 时每行至少占 1 个视觉行");
-        acc += rows.max(1);
+        acc += crate::wrap::row_count(line, width);
         starts.push(acc);
     }
     starts
@@ -600,6 +595,8 @@ mod tests {
     use crate::view::CodingView;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::text::Text;
+    use ratatui::widgets::Paragraph;
 
     fn app_with(lines: Vec<TranscriptLine>) -> App {
         let mut app = App::new(CodingView::for_test());
@@ -715,9 +712,7 @@ mod tests {
                 };
                 // 重新取整段文本（此时 md 缓存已命中 ⇒ 与 layout 读的是同一份产物）。
                 let text = crate::draw::build_text(&app, w as usize, Instant::now());
-                let whole = Paragraph::new(text)
-                    .wrap(Wrap { trim: false })
-                    .line_count(w);
+                let whole = crate::wrap::total_rows(&text.lines, w);
                 assert_eq!(
                     total, whole,
                     "w={w} thinking={thinking_visible}：逐条目折行之和必须等于整段折行"
@@ -890,27 +885,23 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|f| {
-                let para = Paragraph::new(text).wrap(Wrap { trim: false });
-                f.render_widget(para, f.area());
+                let rows = crate::wrap::window_rows(&text.lines, width, 0, total);
+                f.render_widget(Paragraph::new(Text::from(rows)), f.area());
             })
             .unwrap();
         buffer_rows(terminal.backend().buffer())
     }
 
-    /// 单个 `Line` 的**第 `off` 个视觉行** —— 解码 [`RowRef`] 的参考路径：画到 `off + 1` 行高再取末行，**不用 `Paragraph::scroll`**（跳行后 `WordWrapper` 的跨 `Line` 残留会让折行位置偏移）。
+    /// 单个 `Line` 的**第 `off` 个视觉行** —— 解码 [`RowRef`] 的参考路径（折行口径与生产同源）。
     fn rendered_row(line: &Line<'static>, width: u16, off: usize) -> String {
-        let height = (off + 1).min(u16::MAX as usize) as u16;
-        let backend = TestBackend::new(width.max(1), height);
+        let row = crate::wrap::line_row(line, width, off).unwrap_or_default();
+        let backend = TestBackend::new(width.max(1), 1);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|f| {
-                let para =
-                    Paragraph::new(Text::from(vec![line.clone()])).wrap(Wrap { trim: false });
-                f.render_widget(para, f.area());
-            })
+            .draw(|f| f.render_widget(Paragraph::new(Text::from(vec![row])), f.area()))
             .unwrap();
         buffer_rows(terminal.backend().buffer())
-            .get(off)
+            .first()
             .cloned()
             .unwrap_or_default()
     }

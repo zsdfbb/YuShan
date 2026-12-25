@@ -311,18 +311,21 @@ provider 把思考内联在 `delta.content` 的 `<think>`/`<thinking>`/`<reasoni
 会产出 1 个空行，TUI 侧 `md::render("")` 产出 0 行，用产出行数会让两边在空 assistant 之后
 给出不同留白。
 
-**状态行**：首段恒为状态标记（回合中 `⏳ Working·`，暂停态 `⏸ Ready`），其后
+**状态行**：**末尾**恒为状态标记（回合中 `⏳ Working·`，暂停态 `⏸ Ready`），其前为
 `agent X · model · [loop] · [goal] · ↑↓tokens · 缓存 N% · N 轮 · 时长 · HH:MM`，窄屏**从尾部剥**
-（钟点 → 时长 → 轮数 → tokens → goal → loop → model → agent → 状态标记）；
+（钟点 → 时长 → 轮数 → tokens → goal → loop → model → agent）；**标记段在任何宽度下都不剥**
+（宽度只够它时整条只剩它）。窄屏剥段时在标记段之前补 `…`。
 回合中在 `↓ 有新内容` 之后插两个进度段（`第 N 轮`、`本回合 Ns`），它们在剥除顺序里排在
 tokens 之前。`⏳` 是宽字符、`⏸` 是窄字符。
 
-**段序原则**：`agent` / `model` 紧跟首段 —— 运行中看不到「在跑哪个模型」是纯损失；
+**段序原则**：`agent` / `model` 紧跟主体段首 —— 运行中看不到「在跑哪个模型」是纯损失；
 `[loop]` / `[goal]` 排在其后（它们在 transcript 与 `/goal` 里能回看，可先被剥）。
+标记段放末尾：视线落底后落在那颗「正在跑 / 等输入」上，且它是唯一永不剥的段。
 
-**分段上色**：文案与颜色同源于 `draw::status_segments`（`Vec<(String, StatusTone)>`），
-`status_fit` 是「按宽度取最长前缀」的唯一实现；`status_text` 退化为 `#[cfg(test)]` 的
-纯文本投影，两者文案恒等。色调 → 槽位：首段回合中 `accent` / 空闲 `muted`、
+**分段上色**：文案与颜色同源于 `draw::status_segments`（主体，`Vec<(String, StatusTone)>`）与
+`draw::status_marker`（末尾标记段）；`status_fit(body, marker_w, width) -> (k, 省略号)` 是
+「取主体最长前缀 + 为标记段留位」的唯一实现；`status_text` 退化为 `#[cfg(test)]` 的
+纯文本投影，两者文案恒等。色调 → 槽位：标记段回合中 `accent` / 空闲 `muted`、
 `✓ 提示` `ok`、`agent` `user`、model `fg`、`[loop]`/`[goal]` `info`、
 `↓ 有新内容` `warn`、tokens `fg`、`缓存 N%` 按 `CACHE_OK_PCT (80)` 分 `ok`/`warn`、
 其余 `muted`。段间分隔符 ` · ` 恒为 `muted`。
@@ -890,7 +893,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
   ⇒ `syntect` / `ansi-to-tui` / `onig`（C 库）**全不进入**依赖树。前置已升级 `ratatui 0.30` + `crossterm 0.29`
   （否则库的 `ratatui-core 0.1.2` 与本仓 `Text` 是**不同类型、不可互传**）。
 - **管线**：`Assistant(src)` → `md::render(src, inner_w, AssistantStyles) -> Vec<Line<'static>>`
-  → `Paragraph::new(..).wrap(Wrap { trim: false })`。
+  → `wrap::wrap_lines(&lines, inner_w)` → `Paragraph::new(..)`（**不调 `.wrap()`**）。
 - `md.rs` 是库的**唯一调用点**：把库返回的 `Text<'a>` 收成 owned `Vec<Line<'static>>`（缓存需要 owned），
   保留 `Line::style` 与 `Line::alignment`（库会写这两者）。
 - `styles.rs`：`impl tui_markdown::StyleSheet`，**23 个方法逐一覆写** —— `DefaultStyleSheet` 自带主观配色，
@@ -1009,9 +1012,9 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 |---|---|
 | `bg` | 整屏画布；每个 `Clear` 之后的补铺 |
 | `fg` | 正文：`md::render` 给**行级无色**的行补 span 前景（行级已有色的不补，见下）；用户消息正文、`Error:` 正文、定义列表、表格表头与单元格；状态行的 model 与 `↑↓` token 段；四处框（Chat / Input / 侧栏三格 / 浮层）的**标题文字** |
-| `accent` | markdown 标题（h1–h6）与数学（行内 / 块）；状态行首段（回合中）；Input 边框（回合中）；Running 侧栏边框（有子任务在跑）；浮层边框 |
+| `accent` | markdown 标题（h1–h6）与数学（行内 / 块）；状态行标记段（回合中）；Input 边框（回合中）；Running 侧栏边框（有子任务在跑）；浮层边框 |
 | `code` | 行内码、围栏代码块；模态选择器的筛选框在**已输入**时的查询文本；工具行的**工具名** |
-| `muted` | 引用、系统行、**回合摘要行的文字**、`md` 中行级上 `muted` 的行（引用 / 标题属性 / 前沿元数据等，span 不自行补 `fg`）、状态行的次要段（空闲首段、轮数、时长、钟点、`缓存 -`、`压缩`）与分隔符、行动块（思考 + 工具摘要）、表格框线、列表标记、脚注、HTML、标题属性、前沿元数据、图片占位、选择器占位 / 计数、空态占位、侧栏空态边框、**Chat 顶线**、**空闲 Input 边框**、**空输入占位文案**、**Chat 顶线右侧滚动注记**、状态行被剥段时的 `…` |
+| `muted` | 引用、系统行、**回合摘要行的文字**、`md` 中行级上 `muted` 的行（引用 / 标题属性 / 前沿元数据等，span 不自行补 `fg`）、状态行的次要段（空闲标记段、轮数、时长、钟点、`缓存 -`、`压缩`）与分隔符、行动块（思考 + 工具摘要）、表格框线、列表标记、脚注、HTML、标题属性、前沿元数据、图片占位、选择器占位 / 计数、空态占位、侧栏空态边框、**Chat 顶线**、**空闲 Input 边框**、**空输入占位文案**、**Chat 顶线右侧滚动注记**、状态行被剥段时的 `…` |
 | `user` | 用户消息前缀 `> `；状态行的 `agent X` 段 |
 | `ok` | 工具成功标记 `✓`；**回合摘要行的成功符号**（`StopReason::Completed`）；状态行的 `✓ 提示` 段与高命中率（≥ 80%）`缓存 N%` 段 |
 | `warn` | GFM alert 的 `Important` / `Warning`；**回合摘要行的 `⚠` / `∅` 符号**（`MaxRounds` / `NoOutput`）；状态行的 `↓ 有新内容` 与低命中率 `缓存 N%` 段 |
@@ -1271,16 +1274,16 @@ span 级 `fg` 覆写成 `palette.fg`，那样判据对代码行与正文同样�
 **为何不在 `push_non_assistant` 内部逐变体加**：该函数被测试对照路径（`transcript_plain_lines`）复用，
 而那里会把行再交给 `wrap_plain` 按列硬折 —— 不需要也不该看到零宽字符。
 
-**为何不自己按宽度预折 CJK**：那会引入第二次折行，与 `Paragraph` 的口径必须严格一致，否则
-§18 的 N4 不变式（整段折行 == 逐行折行之和）破裂、滚动错位。断点方案不改变列宽语义，
-`Paragraph` 仍是唯一实际渲染者。
+**为何当初不自己按宽度预折 CJK**（历史）：那时消费方仍是 `Paragraph::wrap`，自写折行会引入第二道
+不同口径的折行，使 §18 的 N4 不变式破裂。现消费方已换成自写折行层（§21.14），断点方案仍然保留 ——
+它让折行层能在每个汉字间断词（而非整串当一词），与本层无关。
 
 **不覆盖 emoji**：判据取 Unicode 区段而非「宽度 == 2」—— 在 ZWJ 连接的表情序列中间插断点会把
 一个组合表情切断，那是破坏而不是断行。
 
-**代价：断点会放大 §18.2 的 scroll 跳行错位**。带 ZWSP 时每个中文都成了可断小词，`WordWrapper`
-的跨行残留才有东西可积。300 条真实文本实测（逐行与整段渲染比对，宽 80）：带断点 29 条不一致，
-去掉断点 10 条。故 §18.2 的「不用 `Paragraph::scroll`」是这套断点方案成立的前提之一，两者不可分割。
+**代价（已消）：断点曾放大 §18.2 的 scroll 跳行错位**。带 ZWSP 时每个中文都成了可断小词，
+`WordWrapper` 的跨行残留才有东西可积（300 条真实文本实测：带断点 29 条不一致，去掉断点 10 条）。
+折行自写后（§21.14）逐 `Line` 独立、无跨行状态，这条代价不再存在。
 ---
 
 
@@ -1444,17 +1447,18 @@ debug JSONL**（按 `run_start.pid` 选中，避免模型自起子进程的文�
   - `lines` 是 `Arc<Vec<Line<'static>>>`，**与 `RenderCache` 槽位同一块分配**（ADR-0089，`Arc::ptr_eq` 用例钉住）。
   - `sig` = 条目内容签名（**廉价**：变体 + 各字符串长度）⇒ 变了才重渲染。
   - `render_sig` = 已渲染内容哈希 ⇒ 流式节流窗口内「源变、产物没变」时**连折行结果一起复用**。
-  - `row_starts` = 该条目每个渲染行折成几个视觉行（ratatui `Paragraph::line_count` 逐行算，
-    **不自写折行** —— CJK 列宽口径必须与渲染一致）。
+  - `row_starts` = 该条目每个渲染行折成几个视觉行（`wrap::row_count` 逐行算；
+    折行口径与渲染同源，见 §21.14）。
 - `starts`（每条目块起始行号）+ `gaps`（前置留白行数）+ `total_rows` = 全局行号空间。
 - `window(top_row, height)`：二分定位条目与行内偏移 ⇒ 取出覆盖视窗的行 +
   「首行内部要跳过几行」（`skip_rows`，即窗口首行在它所在条目的折行结果里的行号）。
   **`skip_rows` 不做成 `Paragraph::scroll` 的纵向分量**，见下。
 
-**为何不用 `Paragraph::scroll` 跳行**：`render_paragraph` 跳过前 N 行时走
+**为何不再用 `Paragraph::scroll` 跳行**（历史原因）：`render_paragraph` 跳过前 N 行时走
 `for _ in 0..scroll.y { next_line() }`，而 `WordWrapper` 的 `pending_word` /
 `pending_whitespace` 是**跨 `Line` 状态** ⇒ 跳过的行数影响后续每一行的折行位置。
-`draw_transcript` 改为把窗口首行的**上半截也真画出来**，再从缓冲区取下半截：
+现由 `wrap::window_rows(window, width, skip_rows, height)` 直接给出可视行（折行逐 `Line` 独立、无跨行状态），
+`draw_transcript` 不再多画上半截再取下半截：
 
 - 画到 `skip_rows + inner.height` 高（多画的行数与 `skip_rows` 同阶，≤ 视窗高度）；
 - 取 `scratch[(x, skip_rows + y)]` 搬到屏幕内区 —— 与整段渲染同源，不依赖跳行状态。
@@ -1466,12 +1470,8 @@ debug JSONL**（按 `run_start.pid` 选中，避免模型自起子进程的文�
 - 搬迁时把**空 symbol 归一成空格** —— `Buffer::empty` 的 symbol 是空串，而 `Paragraph`
   只覆盖新内容占的格子，行尾没画到的格子仍是空串。直接拷会把旧字符留在屏上。
 
-**这个错位在带 CJK 断点时更明显**：断点让每个中文都成了可断小词，残留才有东西可积。
-300 条真实 assistant 文本实测（宽 80、逐行与整段渲染比对）：带断点 29 条不一致，
-去掉断点 10 条（宽 100 则是 27 / 2）。故它与 §14.10 的断点方案不可分割。
-
-**可见程度**：宽 80 下字会挪位（上一行末字被并到本行开头），但若两字同宽，**每行总列数不变**
-—— 盯列宽的测试抛不到它。用户直接看见的「一行只有几个字」是 §14.10 的断点缺失所致。
+**旧的跳行错位（已消）**：断点让每个中文都成了可断小词，`WordWrapper` 的跨行残留就有东西可积
+（300 条真实文本实测：带断点 29 条不一致，去掉断点 10 条）。折行自写后逐 `Line` 独立，这条代价不再存在。
 
 **承重不变量**：「整段折行 == 逐行折行之和」（N4）。视窗切片依赖它 ——
 `draw.rs` 的 `test_windowed_render_matches_full_render`（视窗渲染与整段渲染**逐行相同**）是守卫。
@@ -2426,37 +2426,43 @@ send(out_tx, Outbound::View(base.clone())).await
 **loop 正在跑（`next_label == None`）的文案取 `accent`**，有下次时刻时回 `fg`。
 断言：`sidebar_rows_are_indented_and_role_colored` / `sidebar_notes_for_running_and_loop_goal`。
 
-### 21.14 侧栏左框不被 Chat 正文挡住：内区最后一列不得坐宽字形（as-built）
+### 21.14 侧栏左框不被 Chat 正文挡住：折行口径本身不得超过内区宽（as-built）
+
+**用例增量（本轮）**：`ys-tui-coding` 725 → **731**（`wrap.rs` 5 条、`draw.rs` 上屏标记 2 条）。
 
 **不变量**：侧栏开着时，**Chat 内区最后一列不得坐宽字形**（`cell_width() > 1`）。
 违反它时，真终端会把该字形的右半格画进紧邻的侧栏左框列，而 ratatui 的
 `Buffer::diff` 遇到宽字符会 `pos += cell_width - 1` 跳过它的续格 ⇒ **那列的 `│` 永不下发**（屏上像被文字盖住）。
 
-**为何会发生**：ratatui 的 `WordWrapper`（`Paragraph` + `Wrap { trim: false }`）收尾把待定词追加到当前行时**不查越界**
-⇒ 折出行宽最坏 `max_line_width + 1` 列（中英混排时，多出的那一列恰好就是一个 CJK 字形的首格）。
-它不受 `trim` 影响（`trim: true` 同样命中）。
+**根因**：ratatui 的 `WordWrapper`（`Paragraph` + `Wrap { trim: false }`）收尾把待定词追加到当前行时**不查越界**
+⇒ 折出行宽最坏 `max_line_width + 1` 列（中英混排时，多出的那一列恰好就是一个 CJK 字形的首格）；
+`trim` 开关不影响。`WordWrapper` 是 `ratatui-widgets` 的私有模块，无法注入。
 
-**为何 `even_inner` 拦不住**：`frame_areas` 把 Chat 内区宽钳成偶数（`draw.rs:207`）只防「宽字形从偶数宽的最后一列
-开出来」（首格在 `inner.width - 2`，右半格落在 `inner.width - 1`）。行宽超一列时，宽字形的**首格**
-直接坐在 `inner.width - 1`，右半格也就落到了侧栏左框列 —— 奇偶钳制管不到这条路径。
+**解**：自写折行层 `crates/ys-tui-coding/src/wrap.rs`（`wrap_lines` / `window_rows` / `line_row` / `row_count`）：
+按与 ratatui 同口径的「空白 / 词」规则折行，但**硬不变量是每行显示宽 ≤ width**；词放不下换行、词本身超宽逐字硬折、
+行尾空白丢弃、空行至少 1 行。所有消费方不再调 `Paragraph::wrap`：
 
-**两道防线**（互相独立，可单独生效）：
-
-| 层 | 位置 | 做法 |
+| 消费方 | 位置 | 用途 |
 |---|---|---|
-| 内容侧 | `intro_tip(width)`（`draw.rs:359`） | `intro_lines` / `intro_text` 的引言提示行按内区宽 `truncate_to_width`（`INTRO_TIP` 宽 43 列：终端宽 72/73 ⇒ Chat 内区 40 列时正好超 1 列 ⇒ 命中） |
-| 不变量兜底 | `blank_wide_at_sidebar_edge(buf, side)`（`draw.rs:134`） | `ui_with` 在侧栏绘制**之前**调（`draw.rs:127`）：把侧栏左框列的左邻列上任何宽字形换成空格 |
+| Chat 渲染 | `draw.rs::draw_transcript` | `window_rows(window, inner.width, skip_rows, inner.height)` 只拿可视行 |
+| 滚动数学 | `layout.rs::line_row_starts` | `row_count` 逐行累计（逐行 == 整段） |
+| 选区字形栅格 | `selection.rs::blit_row` / `load_window` | `line_row` / `window_rows` |
 
-**兜底为何在 `ui_with` 而不在 `draw_transcript`**：两条文本路径（视窗渲染 / 整段参考）都经过 `ui_with`；
-放在 `draw_transcript` 的搬运循环里会让「视窗渲染 ≡ 整段渲染」的等价性用例 `wrapped_rows_stay_full_and_stable_across_scroll` 变红。
+**为何 `even_inner` 仍保留**：`frame_areas` 把 Chat 内区宽钳成偶数（`draw.rs`）治的是另一回事 ——
+「宽字形从奇数宽最后一列开出来」造成的 `Buffer::diff` 续格跳进邻区；本层治的是「行宽超限」。两者独立，缺一不可。
+
+**兜底已删除**：旧 `blank_wide_at_sidebar_edge`（把侧栏左框左邻列的宽字形换成空格）已删除 ——
+折行口径本身不再超宽后它不再被需要（删除后 `chat_last_column_never_holds_a_wide_glyph` 仍全绿）。
 
 **测试**：
-- `chat_last_column_never_holds_a_wide_glyph`（`draw.rs:5286`）—— 7 种内容（intro / user / assistant / error / system / tool / markdown）× 宽度 `22..=140`，
-  断言 `buf[(side.x - 1, y)].cell_width() <= 1`（修复前命中 96 例）。
-- `intro_tip_never_exceeds_inner_width`（`draw.rs:5017`）—— `w ∈ 8..=80` 逐点断言 `display_width(&intro_tip(w)) <= w`，且宽度够时一个字节不删。
+- `chat_last_column_never_holds_a_wide_glyph`（`draw.rs`）—— 7 种内容（intro / user / assistant / error / system / tool / markdown）× 宽度 `22..=140`，
+  断言 `buf[(side.x - 1, y)].cell_width() <= 1`。
+- `intro_tip_never_exceeds_inner_width`（`draw.rs`）—— `w ∈ 8..=80` 逐点断言 `display_width(&intro_tip(w)) <= w`，且宽度够时一个字节不删。
+- `wrap::tests::every_row_fits_the_width` / `no_row_exceeds_width_by_one`（`wrap.rs`）—— 5 类样本 × 宽 `1..=24`，逐行断言行宽 ≤ width。
+- `wrap::tests::per_line_wrap_equals_whole_wrap` / `empty_line_yields_one_row_and_text_is_preserved` —— 逐行/整段一致、空行占一行、字符不丢。
 
-关键词：旧用例 `cjk_transcript_never_paints_into_sidebar_border_column`（`draw.rs:5252`）只查侧栏左框列本身的**符号**，
-查不出「宽字形坐在左邻列」这条路径 —— 新用例补的正是这个缺口。
+关键词：旧用例 `cjk_transcript_never_paints_into_sidebar_border_column`（`draw.rs`）只查侧栏左框列本身的**符号**，
+查不出「宽字形坐在左邻列」这条路径；`chat_last_column_never_holds_a_wide_glyph` 补的正是这个缺口。
 
 ## 22. `/status` 的 websearch 月度用量行 — as-built（ADR-0086）
 

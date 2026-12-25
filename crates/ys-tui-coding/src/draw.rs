@@ -1,13 +1,13 @@
-//! 三 pane 渲染：Chat（可滚动）+ Input（多行）+ 状态行；滚动以 **wrap 后的视觉行**为单位（折行口径取 ratatui 自己的 `Paragraph::line_count`，不自写）。
+//! 三 pane 渲染：Chat（可滚动）+ Input（多行）+ 状态行；滚动以 **wrap 后的视觉行**为单位（折行口径见 [`crate::wrap`]）。
 
 use std::time::Instant;
 
 use ratatui::Frame;
-use ratatui::buffer::{Buffer, CellWidth};
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget};
 
 use ys_core::StopReason;
 
@@ -124,22 +124,7 @@ fn ui_with(frame: &mut Frame, app: &mut App, palette: Palette) {
 
     // 侧栏**最后画**（与补全浮层同规：不参与上面的布局计算）。
     if let Some(side) = a.side {
-        blank_wide_at_sidebar_edge(frame.buffer_mut(), side);
         draw_sidebar(frame, side, &app.view, palette);
-    }
-}
-
-/// 侧栏左框列的**左邻列**不得坐宽字形：`WordWrapper` 会把宽字形顶到行尾最后一列（行宽可超 `max_line_width` 一列），
-/// 而终端的右半格会画进侧栏首列、`Buffer::diff` 又按宽度跳过它的续格 ⇒ 那一列的 `│` 永不下发（边框像被文字挡住）。
-fn blank_wide_at_sidebar_edge(buf: &mut Buffer, side: Rect) {
-    let Some(x) = side.x.checked_sub(1) else {
-        return;
-    };
-    for y in side.top()..side.bottom() {
-        let cell = &mut buf[(x, y)];
-        if cell.cell_width() > 1 {
-            cell.set_symbol(" ");
-        }
     }
 }
 
@@ -425,26 +410,24 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &App, top_row: usize, pal
     }
     let block = block;
     let inner = block.inner(area);
-    let (lines, skip_rows) = window_lines(app, top_row, inner.height as usize);
     if inner.is_empty() {
         frame.render_widget(block, area);
         return;
     }
+    let (lines, skip_rows) = window_lines(app, top_row, inner.height as usize);
+    // 折行由 [`crate::wrap`] 完成（每行宽 ≤ 内区宽）；**不用 `Paragraph::wrap`**：`WordWrapper` 会把待定词拼到行尾而不查越界（折出行可超一列）。
+    let visible = crate::wrap::window_rows(&lines, inner.width, skip_rows, inner.height as usize);
 
-    // **不用 `Paragraph::scroll`**：它跳行时连续调 `next_line()`，而 `WordWrapper` 的跨行残留状态会把首行起算点偏移 ⇒ 文字整体左错位；改为把首行上半截也真画出来再取下半截。
-    let rows_needed = skip_rows + inner.height as usize;
-    let mut scratch = Buffer::empty(Rect::new(0, 0, inner.width, rows_needed as u16));
     // 先刷主题底色：`Buffer::empty` 的格子无背景，直接搬会把内区底色抹成终端默认。
+    let mut scratch = Buffer::empty(Rect::new(0, 0, inner.width, inner.height));
     scratch.set_style(scratch.area, Style::default().bg(palette.bg));
-    Paragraph::new(Text::from(lines))
-        .wrap(Wrap { trim: false })
-        .render(scratch.area, &mut scratch);
+    Paragraph::new(Text::from(visible)).render(scratch.area, &mut scratch);
 
-    // 只搬下半截（`scratch` 第 `skip_rows` 行对应内区第 0 行）；空 symbol 归一成空格，否则行尾会把旧字符留下。
+    // 空 symbol 归一成空格，否则行尾会把旧字符留下。
     let buf = frame.buffer_mut();
     for y in 0..inner.height {
         for x in 0..inner.width {
-            let mut cell = scratch[(x, skip_rows as u16 + y)].clone();
+            let mut cell = scratch[(x, y)].clone();
             if cell.symbol().is_empty() {
                 cell.set_symbol(" ");
             }
@@ -606,19 +589,24 @@ fn input_selection_cells(
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
-    let segs = status_segments(app);
-    let width = area.width as usize;
-    let k = status_fit(&segs, width);
+    let body = status_segments(app);
+    let marker = status_marker(app);
+    let (k, ellipsis) = status_fit(&body, display_width(&marker.0), area.width as usize);
     let sep = StatusTone::Muted.style(palette);
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(k * 2);
-    for (i, (text, tone)) in segs[..k].iter().enumerate() {
+    let mut items: Vec<(&str, StatusTone)> = body[..k]
+        .iter()
+        .map(|(text, tone)| (text.as_str(), *tone))
+        .collect();
+    if ellipsis {
+        items.push((STATUS_ELLIPSIS, StatusTone::Muted));
+    }
+    items.push((marker.0.as_str(), marker.1));
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(items.len() * 2);
+    for (i, (text, tone)) in items.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled(STATUS_SEP, sep));
         }
-        spans.push(Span::styled(text.clone(), tone.style(palette)));
-    }
-    if status_truncated(&segs, k, width) {
-        spans.push(Span::styled(STATUS_ELLIPSIS, sep));
+        spans.push(Span::styled((*text).to_string(), tone.style(palette)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -633,11 +621,6 @@ fn status_prefix_width(segs: &[(String, StatusTone)], k: usize) -> usize {
         .enumerate()
         .map(|(i, (text, _))| display_width(text) + usize::from(i > 0) * display_width(STATUS_SEP))
         .sum()
-}
-
-/// 有段被剥且还剩 ≥ 1 列 ⇒ 画省略号（宽度恰好用满时补一个字会顶出屏）。
-fn status_truncated(segs: &[(String, StatusTone)], k: usize, width: usize) -> bool {
-    k < segs.len() && status_prefix_width(segs, k) + display_width(STATUS_ELLIPSIS) <= width
 }
 
 // ---- 右侧栏（todo 清单 / subagent 运行状态） ----
@@ -1260,34 +1243,37 @@ const STATUS_SEP: &str = " · ";
 /// 缓存命中率到这个百分比算「好」（→ `ok`），否则 `warn`。
 const CACHE_OK_PCT: u8 = 80;
 
-/// 状态行纯文本（**仅测试用**：生产路径走 [`draw_status`] 的逐段上色）；它与上色路径共用 [`status_segments`] / [`status_fit`]，故两者文案恒相等。
+/// 状态行纯文本（**仅测试用**：生产路径走 [`draw_status`] 的逐段上色）；它与上色路径共用 [`status_fit`] / [`status_segments`] / [`status_marker`]，故两者文案恒相等。
 #[cfg(test)]
 fn status_text(app: &App, width: usize) -> String {
-    let segs = status_segments(app);
-    let k = status_fit(&segs, width);
-    let mut out = segs[..k]
-        .iter()
-        .map(|(text, _)| text.as_str())
-        .collect::<Vec<_>>()
-        .join(STATUS_SEP);
-    if status_truncated(&segs, k, width) {
-        out.push_str(STATUS_ELLIPSIS);
+    let body = status_segments(app);
+    let marker = status_marker(app);
+    let (k, ellipsis) = status_fit(&body, display_width(&marker.0), width);
+    let mut parts: Vec<&str> = body[..k].iter().map(|(text, _)| text.as_str()).collect();
+    if ellipsis {
+        parts.push(STATUS_ELLIPSIS);
     }
-    out
+    parts.push(&marker.0);
+    parts.join(STATUS_SEP)
 }
 
-/// 状态行各段 `(文案, 色调)`：分段上色的**唯一构造处**（文案与颜色不得各算一份）。
-fn status_segments(app: &App) -> Vec<(String, StatusTone)> {
-    let mut segs: Vec<(String, StatusTone)> = vec![if app.is_turning {
+/// 状态行末尾的状态标记段（`⏳ Working…` / `⏸ Ready`）—— 恒在末尾、任何宽度都留得住。
+fn status_marker(app: &App) -> (String, StatusTone) {
+    if app.is_turning {
         (format!("⏳ {}", app.working_text()), StatusTone::Accent)
     } else {
         (IDLE_MARKER.to_string(), StatusTone::Muted)
-    }];
-    // 短暂提示排在**首段之后**：窄终端剥尾时它先掉 —— 宁可看不到提示，不可看不到「正在跑 / 等输入」。
+    }
+}
+
+/// 状态行**主体**各段 `(文案, 色调)`（不含末尾标记段，见 [`status_marker`]）：分段上色的**唯一构造处**（文案与颜色不得各算一份）。
+fn status_segments(app: &App) -> Vec<(String, StatusTone)> {
+    let mut segs: Vec<(String, StatusTone)> = Vec::new();
+    // 短暂提示排主体之首 ⇒ 剥尾时它最后掉（仅早于永远留下的标记段）。
     if let Some((note, _)) = &app.status_note {
         segs.push((format!("✓ {note}"), StatusTone::Ok));
     }
-    // 角色段与 model 段**紧跟首段**：回合中看不到「在跑哪个模型」是纯损失，故它们比 goal/loop 晚被剥。
+    // 角色段与 model 段**紧跟提示段**：回合中看不到「在跑哪个模型」是纯损失，故它们比 goal/loop 晚被剥。
     let agent = app.view.agent.current.as_deref().unwrap_or("general");
     segs.push((format!("agent {agent}"), StatusTone::User));
     segs.push((app.view.model_label(), StatusTone::Fg));
@@ -1382,14 +1368,23 @@ fn status_segments(app: &App) -> Vec<(String, StatusTone)> {
     segs
 }
 
-/// 能放下的最长**前缀**段数（至少 1）—— 「从尾部剥」的唯一实现，纯文本与上色渲染共用。
-fn status_fit(segs: &[(String, StatusTone)], width: usize) -> usize {
-    for k in (1..=segs.len()).rev() {
-        if status_prefix_width(segs, k) <= width {
-            return k;
-        }
-    }
-    1 // 连首段都放不下：原样交给终端裁
+/// 可见状态行的取舍：主体段取最长前 `k` 段（末尾标记段恒在，先为它留位）+ 是否补省略号（有余量才补）——
+/// 「从尾部剥」的唯一实现，纯文本与上色渲染共用。
+fn status_fit(body: &[(String, StatusTone)], marker_w: usize, width: usize) -> (usize, bool) {
+    let sep = display_width(STATUS_SEP);
+    // 标记段恒在末尾：先为它与其前的分隔符留位，剩下才是主体段（+ 可选省略号）的预算。
+    let avail = width.saturating_sub(marker_w + sep);
+    let ellipsis_w = display_width(STATUS_ELLIPSIS);
+    let head = |k: usize, ellipsis: bool| {
+        status_prefix_width(body, k)
+            + usize::from(ellipsis) * (sep * usize::from(k > 0) + ellipsis_w)
+    };
+    let k = (0..=body.len())
+        .rev()
+        .find(|&k| head(k, false) <= avail)
+        .unwrap_or(0);
+    let truncated = k < body.len();
+    (k, truncated && head(k, true) <= avail)
 }
 
 /// transcript → 完整带样式的文本（**不做 wrap**）—— **仅测试用**：视窗化渲染的等价性用例拿它当参考路径。
@@ -1593,7 +1588,10 @@ pub(crate) fn push_non_assistant(
             out.push(Line::from(vec![
                 Span::styled(stop_symbol(stop), sym_style),
                 Span::styled(
-                    format!(" {} · {rounds} rounds · {elapsed_secs:.1}s", stop_label(stop)),
+                    format!(
+                        " {} · {rounds} rounds · {elapsed_secs:.1}s",
+                        stop_label(stop)
+                    ),
                     tail_style,
                 ),
             ]));
@@ -1785,10 +1783,7 @@ fn summary_styles(stop: &StopReason, palette: Palette) -> (Style, Style) {
         StopReason::MaxRounds | StopReason::NoOutput => palette.warn,
         _ => palette.muted,
     };
-    (
-        Style::default().fg(sym),
-        Style::default().fg(palette.muted),
-    )
+    (Style::default().fg(sym), Style::default().fg(palette.muted))
 }
 
 /// `StopReason` → 摘要符号（`#[non_exhaustive]`，必须有 `_` 兜底）。
@@ -2079,7 +2074,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::Backend;
     use ratatui::backend::TestBackend;
-    use ratatui::buffer::Buffer;
+    use ratatui::buffer::{Buffer, CellWidth};
     use std::time::Duration;
     use ys_core::ToolCallId;
     use ys_event::AgentEvent;
@@ -2245,9 +2240,10 @@ mod tests {
         for w in [40u16, 60, 80, 100] {
             let rows = rows_of(&mut app, w, 30);
             let inner_w = crate::draw::chat_viewport(&app, w, 30).0;
-            let total = Paragraph::new(build_text(&app, inner_w as usize, Instant::now()))
-                .wrap(Wrap { trim: false })
-                .line_count(inner_w);
+            let total = crate::wrap::total_rows(
+                &build_text(&app, inner_w as usize, Instant::now()).lines,
+                inner_w,
+            );
             // 实际画出来的非空行数不得超过 line_count（超出即说明两者口径分叉）。
             let painted = rows
                 .iter()
@@ -2303,9 +2299,10 @@ mod tests {
                 let inner = chat_block().inner(chat);
                 let inner_w = inner.width.max(1);
                 let inner_h = inner.height as usize;
-                let total = Paragraph::new(build_text(&app, inner_w as usize, Instant::now()))
-                    .wrap(Wrap { trim: false })
-                    .line_count(inner_w);
+                let total = crate::wrap::total_rows(
+                    &build_text(&app, inner_w as usize, Instant::now()).lines,
+                    inner_w,
+                );
                 let max_scroll = total.saturating_sub(inner_h);
 
                 // 逐个滚动位置比对（贴底 + 中间 + 顶）。
@@ -2379,9 +2376,13 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|f| {
-                let para = Paragraph::new(text)
-                    .wrap(Wrap { trim: false })
-                    .scroll((top_row.min(u16::MAX as usize) as u16, 0));
+                let rows = crate::wrap::window_rows(
+                    &text.lines,
+                    inner.width.max(1),
+                    top_row,
+                    inner.height as usize,
+                );
+                let para = Paragraph::new(Text::from(rows));
                 f.render_widget(para, f.area());
             })
             .unwrap();
@@ -2398,8 +2399,9 @@ mod tests {
     fn render_rows(text: Text<'static>, width: u16, height: usize) -> Vec<String> {
         let backend = TestBackend::new(width, height.max(1).min(u16::MAX as usize) as u16);
         let mut terminal = Terminal::new(backend).unwrap();
+        let rows = crate::wrap::window_rows(&text.lines, width, 0, height);
         terminal
-            .draw(|f| f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), f.area()))
+            .draw(|f| f.render_widget(Paragraph::new(Text::from(rows)), f.area()))
             .unwrap();
         terminal
             .backend()
@@ -2449,9 +2451,7 @@ mod tests {
 
             // 参考：整幅画到自然高度（不 scroll）。
             let text = build_text(&app, inner_w as usize, Instant::now());
-            let total = Paragraph::new(text.clone())
-                .wrap(Wrap { trim: false })
-                .line_count(inner_w);
+            let total = crate::wrap::total_rows(&text.lines, inner_w);
             let full = render_rows(text, inner_w, total);
             let full_widths = row_used_widths(&full);
 
@@ -2460,9 +2460,7 @@ mod tests {
                 let mut a = app_with(CodingView::for_test());
                 a.transcript.push(TranscriptLine::Assistant(body.into()));
                 let t = build_text(&a, inner_w as usize, Instant::now());
-                let n = Paragraph::new(t.clone())
-                    .wrap(Wrap { trim: false })
-                    .line_count(inner_w);
+                let n = crate::wrap::total_rows(&t.lines, inner_w);
                 render_rows(t, inner_w, n)
             };
             let solo_widths = row_used_widths(&solo);
@@ -2997,11 +2995,7 @@ mod tests {
                 p,
             );
             let spans = &out[0].spans;
-            assert_eq!(
-                spans[0].style.fg,
-                Some(want),
-                "{stop:?} 的符号应取语义槽位"
-            );
+            assert_eq!(spans[0].style.fg, Some(want), "{stop:?} 的符号应取语义槽位");
             assert_eq!(spans[1].style.fg, Some(p.muted), "正文取 muted");
         }
     }
@@ -3194,7 +3188,7 @@ mod tests {
         assert!(!joined.contains("Working"), "{joined}");
     }
 
-    /// 组合边界：**turn 中 + 极窄**。首段 `⏳ Working.` 独占一行，model 与其余段全被剥掉。
+    /// 组合边界：**turn 中 + 极窄**。标记在末尾且恒在，model 与其余主体段全被剥掉。
     #[test]
     fn test_turning_status_at_extreme_narrow_keeps_working_marker() {
         let view = || CodingView {
@@ -3208,12 +3202,12 @@ mod tests {
         app.is_turning = true;
         app.working_dot = 0; // Working.
 
-        // 宽屏：Working 在最前，model 紧随其后（运行中也要看得见在跑哪个模型）
+        // 宽屏：marker 在末尾，model 等主体段在前
         let full = status_text(&app, 120);
-        assert!(full.starts_with("⏳ Working."), "{full}");
+        assert!(full.ends_with("⏳ Working."), "{full}");
         assert!(full.contains("deepseek-chat"), "model 不被替换：{full}");
 
-        // 极窄：宽度恰好只够 `⏳ Working.`（model 及其后全部剥掉）
+        // 极窄：宽度恰好只够 `⏳ Working.`（主体段全部剥掉）
         let narrow_w = display_width("⏳ Working.");
         let narrow = status_text(&app, narrow_w);
         assert_eq!(narrow, "⏳ Working.", "极窄只剩 Working 段");
@@ -3222,7 +3216,7 @@ mod tests {
         assert!(!narrow.contains("轮"), "轮数段已剥掉：{narrow}");
     }
 
-    /// 暂停态：首段是 `⏸ Ready`，任何宽度下都保得住；极窄时 model 先被剥。
+    /// 暂停态：`⏸ Ready` 在末尾，任何宽度下都保得住；极窄时主体段先被剥。
     #[test]
     fn test_idle_status_at_extreme_narrow_keeps_ready_marker() {
         let view = || CodingView {
@@ -3234,15 +3228,78 @@ mod tests {
         let app = app_with(view());
 
         let full = status_text(&app, 120);
-        assert!(full.starts_with("⏸ Ready"), "{full}");
-        assert!(full.contains("deepseek-chat"), "model 紧随状态段：{full}");
+        assert!(full.ends_with(IDLE_MARKER), "{full}");
+        assert!(full.contains("deepseek-chat"), "model 在主体段：{full}");
         assert!(!full.contains("Working"), "暂停态不显示 Working：{full}");
 
         let narrow_w = display_width(IDLE_MARKER);
         assert_eq!(status_text(&app, narrow_w), IDLE_MARKER, "极窄只剩状态段");
     }
 
-    /// 剥除顺序：**钟点 → 会话时长 → 轮数 → tokens → model → 首段状态**。
+    /// 标记段恒在状态行**末尾**（上屏也如此）：上色路径与纯文本路径同序。
+    #[test]
+    fn status_marker_sits_at_the_end_on_screen() {
+        let mut app = app_with(CodingView::for_test());
+        app.is_turning = true;
+        app.working_dot = 0;
+        let buf = buffer_of(&mut app, 120, 24);
+        // `buffer_rows` 已跳过宽字形（`⏳`）的续格 ⇒ 与 `status_text` 逐字可比。
+        let rows = buffer_rows(&buf);
+        let status = rows.last().expect("状态行");
+        assert!(
+            status.trim_end().ends_with("⏳ Working."),
+            "标记段逐字在末尾（含其中空格）：{status:?}"
+        );
+        assert_eq!(
+            status.trim_end(),
+            status_text(&app, 120),
+            "上色路径与纯文本路径必须逐字同序"
+        );
+    }
+
+    /// 标记段永不被剥：任意宽度下都以它为末段（宽 1 列时只剩它）。
+    #[test]
+    fn status_marker_never_stripped_at_any_width() {
+        let mut app = app_with(CodingView::for_test());
+        app.is_turning = true;
+        app.working_dot = 2;
+        let marker = format!("⏳ {}", app.working_text());
+        for w in 0..=200usize {
+            let text = status_text(&app, w);
+            assert!(text.ends_with(&marker), "w={w} 时标记段仍是末段：{text}");
+        }
+    }
+
+    /// 同上但走**上屏路径**（`draw_status`）：从「恰好能放下标记段」起的各宽度，标记段都得在末尾。
+    #[test]
+    fn status_marker_on_screen_survives_every_width() {
+        for extra in [0u16, 1, 9, 19, 49, 109] {
+            let mut app = app_with(CodingView {
+                total_input_tokens: 1_200,
+                total_output_tokens: 345,
+                turn_count: 2,
+                ..CodingView::for_test()
+            });
+            app.is_turning = true;
+            app.working_dot = 2;
+            let marker = format!("⏳ {}", app.working_text());
+            let w = display_width(&marker) as u16 + extra;
+            let buf = buffer_of(&mut app, w, 24);
+            let rows = buffer_rows(&buf);
+            let status = rows.last().expect("状态行");
+            assert!(
+                status.trim_end().ends_with(&marker),
+                "w={w}：上屏状态行末段应是标记段：{status:?}"
+            );
+            assert_eq!(
+                status.trim_end(),
+                status_text(&app, w as usize),
+                "w={w}：上屏与纯文本投影逐字相等"
+            );
+        }
+    }
+
+    /// 剥除顺序：**钟点 → 会话时长 → 轮数 → tokens → model → agent**；末尾标记段永不剥。
     #[test]
     fn test_status_narrowing_drops_from_tail() {
         let view = CodingView {
@@ -3256,58 +3313,57 @@ mod tests {
         assert!(full.contains("deepseek-chat"), "{full}");
         assert!(full.contains("↑1.2k ↓345"), "{full}");
         assert!(full.contains("2 轮"), "{full}");
-        assert!(full.ends_with("12:00"), "钟点在未端：{full}");
+        assert!(
+            full.ends_with(&format!("12:00 · {IDLE_MARKER}")),
+            "钟点在末段之前：{full}"
+        );
 
         // 宽度恰好不含钟点 ⇒ 只剩到会话时长。
-        let without_clock = "⏸ Ready · agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮 · 0s";
+        let without_clock =
+            format!("agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮 · 0s · {IDLE_MARKER}");
         assert_eq!(
-            status_text(&app, display_width(without_clock)),
+            status_text(&app, display_width(&without_clock)),
             without_clock,
             "钟点最先被剥"
         );
 
-        let mid = status_text(
-            &app,
-            display_width("⏸ Ready · agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮"),
-        );
+        let mid_s = format!("agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮 · {IDLE_MARKER}");
         assert_eq!(
-            mid, "⏸ Ready · agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮",
+            status_text(&app, display_width(&mid_s)),
+            mid_s,
             "中屏再去会话时长"
         );
 
-        let narrow = status_text(
-            &app,
-            display_width("⏸ Ready · agent general · deepseek-chat · ↑1.2k ↓345"),
-        );
-        assert_eq!(
-            narrow,
-            "⏸ Ready · agent general · deepseek-chat · ↑1.2k ↓345"
-        );
+        let narrow_s = format!("agent general · deepseek-chat · ↑1.2k ↓345 · {IDLE_MARKER}");
+        assert_eq!(status_text(&app, display_width(&narrow_s)), narrow_s);
 
         let tiny = status_text(&app, 1);
         assert_eq!(tiny, IDLE_MARKER, "极窄只剩状态段");
     }
 
-    /// 状态行末端**一定有**钟点段（`HH:MM`），且跟在会话时长之后（两个数不得只留一个）。
+    /// 钟点段在标记段之前，且跟在会话时长之后（两个数不得只留一个）。
     #[test]
     fn test_status_shows_clock_after_session_duration() {
         let app = app_with(CodingView::for_test());
         let full = status_text(&app, 160);
         let segs: Vec<&str> = full.split(" · ").collect();
-        assert_eq!(segs.last().copied(), Some("12:00"), "末段是钟点：{full}");
-        assert_eq!(segs[segs.len() - 2], "0s", "钟点紧跟会话时长：{full}");
-
-        let narrow = status_text(
-            &app,
-            display_width("⏸ Ready · agent general · deepseek-chat · 0s"),
+        assert_eq!(
+            segs.last().copied(),
+            Some(IDLE_MARKER),
+            "末段是状态标记：{full}"
         );
+        assert_eq!(segs[segs.len() - 2], "12:00", "钟点在标记段之前：{full}");
+        assert_eq!(segs[segs.len() - 3], "0s", "钟点紧跟会话时长：{full}");
+
+        let narrow_s = format!("agent general · deepseek-chat · 0s · {IDLE_MARKER}");
+        let narrow = status_text(&app, display_width(&narrow_s));
         assert!(
-            !narrow.contains("12:00") && narrow.ends_with("0s"),
+            !narrow.contains("12:00") && narrow.contains("0s"),
             "窄屏先剥钟点，时长留下：{narrow}"
         );
     }
 
-    /// 复制提示进状态行，且**夹在首段之后、model 之前**：窄屏剥尾时先丢提示。
+    /// 复制提示进状态行，且**夹在主体段最前**：窄屏剥尾时它最后丢（仅早于永不剥的标记段）。
     #[test]
     fn status_shows_copy_note_right_after_first_segment() {
         let mut app = app_with(CodingView::for_test());
@@ -3315,22 +3371,18 @@ mod tests {
 
         let full = status_text(&app, 120);
         assert!(
-            full.starts_with(&format!("{IDLE_MARKER} · ✓ 已复制 12 字")),
-            "{full}"
+            full.starts_with("✓ 已复制 12 字"),
+            "提示在主体段最前：{full}"
         );
         assert!(full.contains("deepseek-chat"), "model 仍在提示之后：{full}");
 
-        // 宽度只够「首段 + 提示」时，提示留得住、model 被剥掉。
-        let note_only_w = display_width(&format!("{IDLE_MARKER} · ✓ 已复制 12 字"));
-        let narrow = status_text(&app, note_only_w);
-        assert_eq!(narrow, format!("{IDLE_MARKER} · ✓ 已复制 12 字"));
+        // 宽度只够「提示 + 标记」时，提示留得住、model 被剥掉。
+        let note_only = format!("✓ 已复制 12 字 · {IDLE_MARKER}");
+        assert_eq!(status_text(&app, display_width(&note_only)), note_only);
 
-        // 再窄：提示被剥，首段留下 ——「等输入」永远不可被剥；多出来的一列画省略号。
-        let ultra = status_text(&app, note_only_w - 2);
-        assert!(
-            ultra == IDLE_MARKER || ultra == format!("{IDLE_MARKER}…"),
-            "窄屏先丢提示，不丢状态段：{ultra}"
-        );
+        // 再窄：提示被剥，标记留下 ——「等输入」永远不可被剥。
+        let ultra = status_text(&app, display_width(IDLE_MARKER));
+        assert_eq!(ultra, IDLE_MARKER, "窄屏先丢提示，不丢状态段：{ultra}");
     }
 
     /// 没有提示时状态行**不**凭空多一段（不得出现空的 `✓ `）。
@@ -3370,15 +3422,13 @@ mod tests {
         assert!(text.contains("[goal] 3/200"), "要显示已用/上限：{text}");
         assert!(text.contains("修好 flaky 测试"), "要显示目标文字：{text}");
         // 剥尾顺序：goal 排在 agent / model 之后 ⇒ 窄屏先丢 goal，agent 还留着。
-        let agent_only = "⏸ Ready · agent general";
-        let narrow = status_text(&app, display_width(agent_only));
+        let agent_only = format!("agent general · {IDLE_MARKER}");
+        let narrow = status_text(&app, display_width(&agent_only));
         assert_eq!(narrow, agent_only, "agent 比 goal 晚被剥：{narrow}");
-        assert!(
-            status_text(
-                &app,
-                display_width("⏸ Ready · agent general · deepseek-chat")
-            )
-            .ends_with("deepseek-chat"),
+        let model_only = format!("agent general · deepseek-chat · {IDLE_MARKER}");
+        assert_eq!(
+            status_text(&app, display_width(&model_only)),
+            model_only,
             "model 也比 goal 晚被剥"
         );
     }
@@ -3467,9 +3517,9 @@ mod tests {
         assert!(agent_at < model_at, "角色段在 model 前：{text}");
         assert!(model_at < goal_at, "goal 在 agent / model 之后：{text}");
 
-        // 角色段紧跟在首段之后 ⇒ 只到 agent 的宽度下 model 已被剥掉、agent 还在。
-        let up_to_agent = "⏸ Ready · agent reviewer";
-        let narrow = status_text(&app, display_width(up_to_agent));
+        // 角色段在 model 之前 ⇒ 只到 agent 的宽度下 model 已被剥掉、agent 还在。
+        let up_to_agent = format!("agent reviewer · {IDLE_MARKER}");
+        let narrow = status_text(&app, display_width(&up_to_agent));
         assert_eq!(narrow, up_to_agent, "角色段比 model 晚被剥：{narrow}");
     }
 
@@ -3481,7 +3531,11 @@ mod tests {
         app.current_round = Some(3);
 
         let full = status_text(&app, 200);
-        assert!(full.contains("Working"), "回合中首段是 Working：{full}");
+        assert!(full.contains("Working"), "回合中要显示 Working：{full}");
+        assert!(
+            full.ends_with(&format!("⏳ {}", app.working_text())),
+            "标记在末尾：{full}"
+        );
         assert!(full.contains("第 3 轮"), "回合中要报轮号：{full}");
         assert!(
             full.contains("deepseek-chat"),
@@ -3492,9 +3546,9 @@ mod tests {
             "回合内的秒数要带标签，否则与会话总时长混淆：{full}"
         );
 
-        // 剥除顺序：秒数先于轮号被剥掉 ⇒ 宽度只够前三段时，「跑到第几轮」这条信息保得住。
+        // 剥除顺序：秒数先于轮号被剥掉 ⇒ 宽度只够前几段时，「跑到第几轮」这条信息保得住。
         let prefix = format!(
-            "⏳ {} · agent general · deepseek-chat · 第 3 轮",
+            "agent general · deepseek-chat · 第 3 轮 · ⏳ {}",
             app.working_text()
         );
         assert_eq!(
@@ -3700,7 +3754,11 @@ mod tests {
                 .map(|(_, tone)| tone.style(palette).fg)
                 .unwrap_or(None)
         };
-        assert_eq!(tone_of("Ready"), Some(palette.muted), "空闲首段取 muted");
+        assert_eq!(
+            status_marker(&app).1.style(palette).fg,
+            Some(palette.muted),
+            "空闲标记段取 muted"
+        );
         assert_eq!(tone_of("缓存"), Some(palette.warn), "低命中率取 warn");
         assert_eq!(tone_of("压缩"), None, "无该段时取不到");
     }
@@ -4086,22 +4144,30 @@ mod tests {
                 app.transcript
                     .push(TranscriptLine::Assistant(src.to_string()));
                 let text = build_text_with(&app, w as usize, false, Instant::now());
-                let whole = Paragraph::new(text.clone())
-                    .wrap(Wrap { trim: false })
-                    .line_count(w);
+                // 两条**不同路径**的行数：逐行计数 vs 整段切片（`window_rows` 是渲染实际用的那份）。
                 let per_line: usize = text
                     .lines
                     .iter()
-                    .map(|l| {
-                        Paragraph::new(Text::from(vec![l.clone()]))
-                            .wrap(Wrap { trim: false })
-                            .line_count(w)
+                    .map(|line| crate::wrap::row_count(line, w))
+                    .sum();
+                let whole = crate::wrap::window_rows(&text.lines, w, 0, usize::MAX).len();
+                assert_eq!(
+                    per_line, whole,
+                    "w={w}：整段折行应等于逐行累计（src={src:?}）"
+                );
+                // 第三种通道：逐 `off` 取行直到取不到 —— 行号空间必须与上面相等。
+                let by_offset: usize = text
+                    .lines
+                    .iter()
+                    .map(|line| {
+                        let mut n = 0usize;
+                        while crate::wrap::line_row(line, w, n).is_some() {
+                            n += 1;
+                        }
+                        n
                     })
                     .sum();
-                assert_eq!(
-                    whole, per_line,
-                    "w={w}：整段 line_count 应等于逐行累计（src={src:?}）"
-                );
+                assert_eq!(by_offset, whole, "w={w}：逐行取出的行号空间应等于整段");
             }
         }
     }
@@ -4180,9 +4246,7 @@ mod tests {
         // 滚动上限应与同一 now 下的 line_count 一致
         let now = Instant::now();
         let text = build_text(&app, inner_w as usize, now);
-        let total = Paragraph::new(text)
-            .wrap(Wrap { trim: false })
-            .line_count(inner_w);
+        let total = crate::wrap::total_rows(&text.lines, inner_w);
         assert_eq!(
             max_scroll_offset_at(&mut app, W, H, Instant::now()),
             total.saturating_sub(inner_h),
@@ -4234,10 +4298,7 @@ mod tests {
         let inner_h = chat_block()
             .inner(chat_area(&app, Rect::new(0, 0, 40, 40)))
             .height as usize;
-        let expected = Paragraph::new(text)
-            .wrap(Wrap { trim: false })
-            .line_count(40)
-            .saturating_sub(inner_h);
+        let expected = crate::wrap::total_rows(&text.lines, 40).saturating_sub(inner_h);
         assert_eq!(
             max_scroll_offset_at(&mut app, 40, 40, t1),
             expected,
@@ -6631,13 +6692,18 @@ mod tests {
             ..CodingView::for_test()
         });
         let full = status_text(&app, 200);
-        assert!(!full.ends_with(STATUS_ELLIPSIS), "宽屏不补省略号：{full}");
-        let narrow = status_text(&app, display_width(IDLE_MARKER) + 2);
-        assert!(
-            narrow.ends_with(STATUS_ELLIPSIS),
-            "窄屏被剥段后补上省略号：{narrow}"
+        assert!(!full.contains(STATUS_ELLIPSIS), "宽屏不补省略号：{full}");
+        // 宽度只够 `… · 标记段`：主体段全被剥，省略号与新标记段同时上屏。
+        let narrow_w =
+            display_width(IDLE_MARKER) + display_width(STATUS_SEP) + display_width(STATUS_ELLIPSIS);
+        let narrow = status_text(&app, narrow_w);
+        assert_eq!(
+            narrow,
+            format!("{STATUS_ELLIPSIS} · {IDLE_MARKER}"),
+            "窄屏补省略号：{narrow}"
         );
-        assert!(narrow.starts_with(IDLE_MARKER), "首段必须保留：{narrow}");
+        // 再窄 1 列：省略号也放不下，只剩标记段。
+        assert_eq!(status_text(&app, narrow_w - 1), IDLE_MARKER);
     }
 
     /// 失败的工具结果多于 1 行时，在首行后标出共几行。

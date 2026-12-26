@@ -489,10 +489,14 @@ GOAL_GROUP: list[Mutant] = [
                 ADVANCE,
                 """        FollowUp::Push => match goal {
             Some(g) if g.exhausted() => Advance::FinalReport,
+            // 等待后台子 agent：所有高优先闸门已过，追问链暂停直到句柄核销完。
+            _ if parked => Advance::Parked,
             _ => Advance::Push,
         },""",
                 """        FollowUp::Push => match goal {
             Some(g) if g.exhausted() => Advance::FinalReport,
+            // 等待后台子 agent：所有高优先闸门已过，追问链暂停直到句柄核销完。
+            _ if parked => Advance::Parked,
             // MUTATION: 无目标也按回合数判上限（D-K 只对有目标生效）
             None if state.used >= crate::goal_state::GOAL_TURN_CAP => Advance::FinalReport,
             _ => Advance::Push,

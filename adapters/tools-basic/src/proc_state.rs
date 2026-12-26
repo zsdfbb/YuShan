@@ -179,6 +179,20 @@ mod tests {
         }
     }
 
+    /// `/proc/<pid>/cmdline` 在 fork 之后、exec 之前是空串（WSL2 / 高负载下可占数十毫秒），
+    /// 刚 spawn 就只读一次会概率拿到空串 ⇒ 与 `wait_state` 同口径轮询到非空再断言。
+    #[cfg(target_os = "linux")]
+    fn wait_cmdline(pid: u32) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match proc_cmdline(pid) {
+                Some(cmd) if !cmd.trim().is_empty() => return Some(cmd),
+                _ if Instant::now() >= deadline => return proc_cmdline(pid),
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
     /// 活着的进程判为 `Running`，且命令行能按标记认出它。
     #[test]
     fn running_process_is_detected_with_its_cmdline() {
@@ -188,6 +202,9 @@ mod tests {
             wait_state(pid, ProcState::Running),
             "刚起来的 sleep 应为 Running"
         );
+        #[cfg(target_os = "linux")]
+        let cmdline = wait_cmdline(pid).expect("应读得到命令行");
+        #[cfg(not(target_os = "linux"))]
         let cmdline = proc_cmdline(pid).expect("应读得到命令行");
         assert!(
             cmdline.contains(&marker),

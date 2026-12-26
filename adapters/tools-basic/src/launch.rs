@@ -662,11 +662,19 @@ pub fn build_config(
         SandboxPolicy::WorkspaceRw => "rw",
         SandboxPolicy::WorkspaceRo => "ro",
     };
-    ys_seabox::SandboxConfig::default()
+    let mut config = ys_seabox::SandboxConfig::default()
         .with_landlock("/:ro")?
         .with_landlock("/tmp:rw")?
         .with_landlock("/dev/null:rw")?
-        .with_landlock(&format!("{}:{perms}", workspace.display()))
+        .with_landlock(&format!("{}:{perms}", workspace.display()))?;
+    // `TMPDIR` 可被环境改指别处（par-test.sh 指到 ./tmp/tmpdir，macOS 侧 push_tmp 已按
+    // `std::env::temp_dir()` 放行）：Linux 若只写死 `/tmp:rw`，沙箱里的 `touch "$TMPDIR/x"`
+    // 会被 Landlock 拒。仅当实际临时目录不是 /tmp 且已存在时追加一条，四锚基线保持不变。
+    let tmp = std::env::temp_dir();
+    if tmp != Path::new("/tmp") && tmp.is_dir() {
+        config = config.with_landlock(&format!("{}:rw", tmp.display()))?;
+    }
+    Ok(config)
 }
 
 /// 策略 → 平台配置的唯一翻译点；写根固定补 `~/.cargo` 与 `~/.rustup`（`cargo build` 要写它们），网络显式全放（Seatbelt 预设默认禁网，与 Linux 侧的放通对齐）。

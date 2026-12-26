@@ -179,24 +179,26 @@
 
 ## 6. 没有测试覆盖的部分（诚实清单）
 
-- **真机扫码登录**（`login` 走真 iLink 服务端）——只能人工验收。
-  mock 打到的是本项目的实现假设，**不充当「服务端一致」的证据**：
+- **真机扫码登录**（`login` 走真 iLink 服务端）——**已于 2026-12-26 真机验收（Windows）**：
+  凭证落盘（`status` 报已登录、`ilink_user_id` = `o9cq80-…@im.wechat`）。
+  仍留的教训：mock 打到的是本项目的实现假设，**不充当「服务端一致」的证据**：
   `get_qrcode_status` 曾用 POST+body、`get_bot_qrcode` 曾发 `base_info`，
   两处都与协议不符（应为 GET+query、只带 `local_token_list`），mock 跟着错实现一起绿。
   现已按 `tmp/openclaw-weixin/docs/protocol_zh_CN.md:140,286` 与
   `tmp/pi-weixin-bridge/src/ilink/client.ts:173,182` 改正，并断言方法/头/query。
-- **微信里真实收发消息**（`run` + 手机）——只能人工验收。出站 `client_id` 去重
-  就是这类：mock 会返回 200 加 `message_id`，看不出服务端后续把重复消息丢了。
+- **微信里真实收发消息**（`run` + 手机）——**已于 2026-12-26 真机验收**：3 次完整往返（回合 19 / 2 / 1 轮，
+  回发 627 / 311 / 266 字符）。出站 `client_id` 去重仍未验：mock 会返回 200 加 `message_id`，
+  看不出服务端后续把重复消息丢了。
 - `handle_message` 完整链路里真发 HTTP 的部分（mock 覆盖协议反应，不覆盖服务端一致性）
 - typing 心跳的真实节拍（只测了判定函数 `typing_should_fire`）
 - 全局并发上限 4、排队 180 s 超时的提示文案
 - **`run` 存续期间 `status` / `allow` 的并发行为只做了单进程验证**：用「持排他锁的
   `StateFile` 活着」模拟 `run`，覆盖了锁共存与读改写落盘，但没有起真 `run` 进程。
 - `send_text` 的真 HTTP 与段间 80 ms（只测了抽出的 `plan_segments`）
-- **文件与图片收发已实现，但真机未验**。协议字段已按参考实现填实（`ilink/proto.rs`），
-  入站落盘到 `<state>/media/inbound/` 并把路径拼进 prompt，出站走 `send` 子命令。
-  mock 覆盖了协议交互（164 + 40 用例），**但未对真实微信服务端收发过任何媒体** ——
-  这是本次最大的未验项，见 §6.1。
+- **入站图片已真机验收（2026-12-26）**：`media/inbound/2592-0-image.jpg`（836 KB 带 EXIF 的真 JPEG）已落盘，
+  路径拼进 prompt（`[图片] <路径>（image/jpeg）`），agent 随后 `view_image` 读出 `1216×2640 / 817.2 KiB`。
+- **出站（`send`）仍真机未验**。协议字段已按参考实现填实（`ilink/proto.rs`），出站走 `send` 子命令。
+  mock 覆盖了协议交互（164 + 40 用例），**但未对真实微信服务端上传过任何媒体**，见 §6.1。
 
 ## 6.1 媒体收发的已知缺口
 
@@ -209,7 +211,8 @@
   小图不放大（`fit_within` 先判尺寸）：120×120 实测 21 ms、尺寸原样。
   7 种 `PixelLayout` 全部显式处理，`Bgr8`/`Bgra8` 做 R/B 通道交换（直接当 RGB 会静默错色），
   16bit 取高字节降位。`crates/` 零改动 —— 转码发生在入站，`view_image` 拿到时已是标准 JPEG。
-  仍存缺口：**出站 HEIC 不转码**（`send` 原样上传），且真机未验。
+  仍存缺口：**出站 HEIC 不转码**（`send` 原样上传），且真机未验（入站 HEIC 转码本身仍未真机验 ——
+  真机测到的那张是 image/jpeg 原图）。
 - **`send` 的收件人**：靠 `send --send-to <wxid>` 旗标（桥在 `bridge.rs` 的 `run_and_reply`
   透传）；缺旗标时退化为「`updated_at` 最大的用户」，同一时刻多用户并发可能发错人。
 - **允许根 = 会话 cwd 及子目录**：canonicalize 后按 `Path::starts_with` 分量比较

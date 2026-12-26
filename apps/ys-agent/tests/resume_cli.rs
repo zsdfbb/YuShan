@@ -50,13 +50,18 @@ impl Roots {
     }
 }
 
+/// TOML 基本字符串字面量（转义反斜杠与引号）。
+fn toml_str(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// 写隔离 `~/.yushan/config.toml`：`[paths].sessions` 钉到隔离会话目录、`[logging].debug = false`，并可追加 `extra`（如 `[providers.<name>]`）。
 fn write_config(roots: &Roots, extra: &str) {
     let dir = roots.home.join(".yushan");
     std::fs::create_dir_all(&dir).unwrap();
     let body = format!(
-        "[paths]\nsessions = \"{}\"\n\n[logging]\ndebug = false\n\n{extra}",
-        roots.sessions_dir.display()
+        "[paths]\nsessions = {}\n\n[logging]\ndebug = false\n\n{extra}",
+        toml_str(&roots.sessions_dir.to_string_lossy())
     );
     std::fs::write(dir.join("config.toml"), body).unwrap();
 }

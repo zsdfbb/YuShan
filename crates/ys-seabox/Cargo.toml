@@ -15,12 +15,15 @@ categories = ["command-line-utilities", "os"]
 
 [features]
 default = ["cli"]
-cli = ["dep:clap", "dep:dirs"]     # anyhow/libc 恒为核心依赖；landlock 仅 Linux
+cli = ["dep:clap", "dep:dirs"]     # anyhow 恒为核心依赖；libc 仅 unix，landlock 仅 Linux
 
 [dependencies]
 clap = { version = "4", features = ["derive"], optional = true }
 anyhow = "1"                       # 核心，保持
 dirs = { version = "6", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# 非 unix 平台没有信号/fd/uid：所有 libc 用点都在 unix 分支里。
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]

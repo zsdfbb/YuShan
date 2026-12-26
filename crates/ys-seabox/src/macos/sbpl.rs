@@ -485,15 +485,11 @@ pub(crate) fn norm(p: &Path) -> Result<PathBuf> {
     })
 }
 
-/// `~` / `~/foo` 展开为 `$HOME`。
-///
-/// 用 `$HOME` 而非 `dirs::home_dir()`：`dirs` 是 `cli` feature 的可选依赖，
-/// 而本文件无条件编译，只能依赖 `std`（与 `src/config.rs` 的 `expand_tilde` 同策略）。
-/// `$HOME` 缺失时保留 `~` 前缀，交给 `canonicalize` 报错——不静默猜测。
+/// `~` / `~/foo` 展开为家目录；家目录缺失时保留 `~` 前缀，交给 `canonicalize` 报错。
 fn expand_tilde(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if s == "~" || s.starts_with("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = home_dir() {
             let rest = s.strip_prefix('~').unwrap_or("");
             let mut out = PathBuf::from(home);
             let rest = rest.trim_start_matches('/');
@@ -504,6 +500,13 @@ fn expand_tilde(p: &Path) -> PathBuf {
         }
     }
     p.to_path_buf()
+}
+
+/// 家目录：`$HOME`，Windows 上回退 `$USERPROFILE`（与 [`crate::config::expand_tilde`] 同策略）。
+fn home_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
 }
 
 /// 拒绝含 SBPL 元字符的路径（防注入：破坏 profile 结构）。
@@ -1144,8 +1147,9 @@ mod tests {
         assert!(format!("{err:#}").contains("does not exist"));
         assert!(!format!("{err:#}").contains("~/"), "~ 应已展开：{err:#}");
 
-        // 已存在路径 ⇒ 绝对路径。
-        let abs = norm(Path::new("/usr")).expect("/usr 应可规范化");
+        // 已存在路径 ⇒ 绝对路径（`/usr` 在 Windows 上不存在，用系统临时目录）。
+        let existing = std::env::temp_dir();
+        let abs = norm(&existing).expect("已存在目录应可规范化");
         assert!(abs.is_absolute());
     }
 }

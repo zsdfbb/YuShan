@@ -172,9 +172,9 @@ impl Tool for OcrTool {
         };
 
         // ③ 解析 + 过滤（纯函数）；空结果的成因靠 stdout 是否有输出 + `FilterStats` + stderr 区分。
-        let parsed = tsv::parse_tsv(&String::from_utf8_lossy(&bounded.stdout));
+        let parsed = tsv::parse_tsv(&crate::decode::decode_output(&bounded.stdout));
         let (lines, stats) = tsv::filter(parsed);
-        let stderr = String::from_utf8_lossy(&bounded.stderr);
+        let stderr = crate::decode::decode_output(&bounded.stderr);
         // 「语言包缺失」是**惰性发现**、不进进程状态（§7）：每次调用都重新扫 stderr。
         let lang_missing = stderr.contains("Failed loading language");
         // 插话打断时 stdout 可能还没写 ⇒ 不得判静默失败（否则会谎报「引擎故障」）。
@@ -355,7 +355,7 @@ fn attempt_error(bounded: &Bounded, kind: Kind, prog: &Path) -> Option<String> {
 
 /// stderr 的**单行**摘要（压空白 + 截断）—— 多行原文会把错误正文撑成一页。
 fn summarize_stderr(stderr: &[u8]) -> String {
-    let flattened = String::from_utf8_lossy(stderr)
+    let flattened = crate::decode::decode_output_borrowed(stderr)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -674,8 +674,11 @@ fn validate(workspace: &Path, raw: &Path) -> Result<PathBuf, String> {
     Ok(image)
 }
 
+/// 这些用例靠 POSIX shell（`sh` / `fake_bin` 脚本）造夹具，故只在 unix 上编译。
 #[cfg(test)]
 mod tests {
+    #![cfg(unix)]
+
     use super::*;
 
     /// 一次性临时目录（名字含 `pid` + 进程内原子序号 ⇒ 并行安全）。

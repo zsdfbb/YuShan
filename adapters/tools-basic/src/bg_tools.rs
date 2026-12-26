@@ -142,11 +142,14 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
+    #[cfg(unix)]
     use std::time::Instant;
 
     use serde_json::json;
 
-    use crate::background::{BgHandle, BgLimits, BgSnapshot, BgState};
+    #[cfg(unix)]
+    use crate::background::{BgHandle, BgSnapshot, BgState};
+    use crate::background::BgLimits;
     use crate::test_support::{ctx, test_dir};
 
     /// 造一套最小装配：注册表 + `bash_bg`，返回 `(注册表, bash_bg, 落盘根目录)`。
@@ -167,6 +170,7 @@ mod tests {
     }
 
     /// 等命令离开 `Running`（到点即返回当前状态，不挂死）。
+    #[cfg(unix)]
     async fn wait_until_done(
         tasks: &BackgroundTasks,
         handle: BgHandle,
@@ -183,6 +187,7 @@ mod tests {
     }
 
     /// 产出一条**慢速**写 stdout 的命令 —— 输出闸门是轮询式的，写得快就来不及被杀。
+    #[cfg(unix)]
     fn slow_writer(chunk_bytes: u32, chunks: u32) -> String {
         format!(
             "i=0; while [ \"$i\" -lt {chunks} ]; do \
@@ -347,6 +352,8 @@ mod tests {
     }
 
     /// 两条限额分开：`max_running` 数在跑的，`max_entries` 数条目表。
+    // 夹具命令是 POSIX shell（`true` / `dd` / `tr` 循环），Windows 的 cmd 无对应物。
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_finished_entry_occupies_a_table_slot_but_not_a_running_slot() {
         let root = test_dir("bg_limits");
@@ -401,6 +408,8 @@ mod tests {
     // ---------- 输出闸门 ----------
 
     /// 输出上限闸门（**精确闸门**）：写爆输出的命令被**杀掉**，输出不会无限膨胀。
+    // 夹具命令是 POSIX shell（`true` / `dd` / `tr` 循环），Windows 的 cmd 无对应物。
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_output_cap_stops_a_runaway_command() {
         let root = test_dir("bg_cap");
@@ -434,6 +443,8 @@ mod tests {
     }
 
     /// 内核限额是进程级的，必须高于输出上限：设成输出上限会让正常写大文件的命令吃 `SIGXFSZ`。
+    // 夹具命令是 POSIX shell（`true` / `dd` / `tr` 循环），Windows 的 cmd 无对应物。
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_command_writing_a_large_file_is_not_killed_by_the_kernel_limit() {
         let root = test_dir("bg_big_file");

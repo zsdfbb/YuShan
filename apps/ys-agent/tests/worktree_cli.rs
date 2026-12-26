@@ -77,6 +77,11 @@ impl Drop for Sandbox {
     }
 }
 
+/// TOML 基本字符串字面量（转义反斜杠与引号）。
+fn toml_str(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// 写隔离 HOME 的 `~/.yushan/config.toml`：`[paths]` 落点 + `[logging].debug`；`凭证` 可选。
 fn write_config(sb: &Sandbox, debug: DebugEnv, creds: Option<&str>) {
     let dir = sb.home.join(".yushan");
@@ -94,10 +99,10 @@ fn write_config(sb: &Sandbox, debug: DebugEnv, creds: Option<&str>) {
         })
         .unwrap_or_default();
     let toml = format!(
-        "{provider}[paths]\nworktrees = \"{}\"\nsessions = \"{}\"\nlogs = \"{}\"\n\n{debug_line}",
-        sb.trees.display(),
-        sb.sessions.display(),
-        sb.logs.display(),
+        "{provider}[paths]\nworktrees = {}\nsessions = {}\nlogs = {}\n\n{debug_line}",
+        toml_str(&sb.trees.to_string_lossy()),
+        toml_str(&sb.sessions.to_string_lossy()),
+        toml_str(&sb.logs.to_string_lossy()),
     );
     std::fs::write(dir.join("config.toml"), toml).unwrap();
 }
@@ -267,8 +272,25 @@ fn create(sb: &Sandbox, name: &str) -> (PathBuf, String) {
     (created_path(&stderr), stderr)
 }
 
+/// 路径在 **JSON 文本**里的形态（反斜杠双写）—— 断言比对未解析的 JSON 行时用它；unix 路径无 `\` ⇒ 不变。
+fn json_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "\\\\")
+}
+
+/// `canonicalize` 但去掉 Windows 的 `\\?\` 逐字前缀（git 不认它，两边字面也合不上）。
 fn canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    #[cfg(windows)]
+    {
+        if let Some(rest) = p.to_string_lossy().strip_prefix(r"\\?\") {
+            let rest = rest.strip_prefix(r"UNC\").map_or_else(
+                || rest.to_string(),
+                |unc| format!(r"\\{unc}"),
+            );
+            return PathBuf::from(rest);
+        }
+    }
+    p
 }
 
 // N1 —— create <name> 建树 + 建分支
@@ -932,7 +954,7 @@ fn u3_resume_restores_recorded_worktree() {
         "meta 应含 workspace 键：\n{first}"
     );
     assert!(
-        first.contains(tree.to_str().unwrap()),
+        first.contains(&json_path(&tree)),
         "meta 应记录树路径 {}：\n{first}",
         tree.display()
     );
@@ -1231,7 +1253,7 @@ fn create_launches_session_in_the_new_tree() {
     // 系统提示首段的 cwd 就是新树 ⇒ 回合确实跑在树里。
     let bodies = server.bodies();
     assert!(!bodies.is_empty(), "mock 应至少收到一个请求");
-    let cwd_line = format!("当前工作目录：{}", tree.display());
+    let cwd_line = format!("当前工作目录：{}", json_path(&tree));
     assert!(
         bodies.iter().any(|b| b.contains(&cwd_line)),
         "请求体的系统提示应声明工作区为 {}；实际请求体：\n{}",
@@ -1246,7 +1268,7 @@ fn create_launches_session_in_the_new_tree() {
     let content = std::fs::read_to_string(meta_path).expect("会话文件应存在");
     let first = content.lines().next().expect("首行应存在");
     assert!(
-        first.contains(tree.to_str().unwrap()),
+        first.contains(&json_path(&tree)),
         "meta 应记录新树路径 {}：\n{first}",
         tree.display()
     );

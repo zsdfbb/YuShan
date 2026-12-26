@@ -112,8 +112,9 @@ Windows 上表现为：`Ctrl+Z` 无动作、无挂断看守、状态行时间按
 
 ## 4. 回归口径
 
-- **Linux**：`./scripts/par-test.sh` 全量通过（本机上 5 个 `ys-seabox` 的 namespace/userns 用例、
-  1 个 `tools-basic` 的沙箱 `TMPDIR` 用例、1 个 `debug_log` 的 argv 超长用例在**改动前后同样失败**，
-  是当前沙箱环境（禁止嵌套 userns、`TMPDIR` 指向只读区、参数表过长）限制，不是本次改动引入）。
+- **Linux**：`./scripts/par-test.sh` 全量跑，失败仅剩本机嵌套 userns 被禁造成的 6 个 `ys-seabox` 用例
+  （`namespace_test` 3、`spawn_test` 2、`leak_test` 1），与改动前基线一致。
+  （曾经的 `tools-basic` 沙箱 `TMPDIR` 与 `debug_log` argv 超长两个环境相关失败已由上游 `b5ad16e` 修复。）
+  `spawn_test::spawn_setup_failure_no_leak` 在并行负载下会因 2s 握手超时偶发失败，单跑通过。
 - **Windows**：`cargo check --target x86_64-pc-windows-msvc --workspace --all-targets` 零错误零警告。
   复现需先装 target（`rustup target add x86_64-pc-windows-msvc`），无需 MSVC 链接器 —— `cargo check` 只做类型检查。

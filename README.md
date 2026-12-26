@@ -15,7 +15,7 @@ $ ys-agent --json "跑一遍测试"    # 事件流，给别的程序吃
 
 ## 这是什么
 
-运行时只负责一次 Agent Turn 所需的能力：模型调用、消息状态、工具调用循环、事件流。审批、权限、多租户安全由上层负责；OS 级命令沙箱内置在 [`crates/ys-seabox`](crates/ys-seabox)（独立可发布，Cargo feature 隔离，纯 runtime 构建可不带它）。
+运行时负责一次 Agent Turn 所需的能力：模型调用、消息状态、工具调用循环、事件流，以及可组合的安全组件（OS 级命令沙箱 [`crates/ys-seabox`](crates/ys-seabox)、审批处理器与权限门）。OS 层的强制点（内核沙箱、工具调用前的审批门）由本仓实现；策略来源、多租户安全与业务级隔离由上层负责。默认档位面向本地个人使用，可按场景组合成更严格的企业协作档。`ys-seabox` 独立可发布，Cargo feature 隔离，纯 runtime 构建可不带它。
 
 `ys-agent` 是用这套运行时组装的 CLI：TUI、文件与 shell 工具（默认受限沙箱）、联网搜索、子 agent、自定义角色、skill。用法见 [`apps/ys-agent/README.md`](apps/ys-agent/README.md)。
 

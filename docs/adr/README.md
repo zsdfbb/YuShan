@@ -7,6 +7,8 @@
 - 缺 `0005` / `0006` / `0023`：从未分配（不是丢失）。
 - `0064` 共用两份：`0064-mouse-wheel-only.md`（已 superseded）与 `0064-steer-does-not-interrupt.md`。
   不改名，以免既有指针失效（沿革见 [ADR-0066](0066-restore-in-app-text-selection.md)）。
+- `0095` 曾同时被两份占用（`0095-search-engine-cost-selection.md` 与解除「不做安全」的定位 ADR）；后者已改为
+  [0096](0096-security-as-optional-component.md)，引用已同步。
 
 ## 本地 ADR
 

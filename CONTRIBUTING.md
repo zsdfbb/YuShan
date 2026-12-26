@@ -42,6 +42,27 @@ ADR: docs/adr/0057-input-selection-and-system-clipboard.md
 - 文档同步：改了哪些 docs / ADR / AGENTS.md（写「无」也要写）
 ```
 
+## PR 合入与署名
+
+为了加快合入，维护者可能**直接取你的 PR 分支**合进主干，并可能**稍作调整**
+（改 commit message、补一行文档、删去无关改动）。无论哪种方式，**你的作者信息都会保留**。
+为了让这件事顺利、也为了让你的名字落在对的地方，请配合两点：
+
+- **作者信息取自 git commit 的 `Author`**（name + email）。请先确认 `git config user.name` /
+  `user.email` 是对的；用 GitHub 网页改文件或用 noreply 地址也可，但邮箱要能认得出你。
+  PR 描述里可以再写一遍 `作者：名字 <email>`，以防 commit 里被别的工具改掉。
+- **关键信息写在第一条 commit 的首行与正文第一段**。—— 合入时可能被 squash / rebase，
+  最终 message 多数取自那里；后续 `fix typo` 类提交里的内容保不住。
+  每个 commit 尽量自包含，别把一个 PR 堆成几十个小提交。
+
+两个约定：
+
+- 默认可能 **squash 成一条**；如果你的改动需要保留逐条提交历史，在 PR 描述里写明「保留提交历史」。
+- 维护者代你调整的部分，会**另起一条 commit**，或在正文里写 `Co-authored-by:` ——
+  两种方式都会把你的名字记在改动上，不会重写成维护者的。
+
+无需签 CLA / DCO；你的版权归你，合入后仍可在 `git log` 里追溯到。
+
 ## 提交前自查
 
 本仓库没有 CI。合入前的门禁是本地命令，请自己跑完再提 PR：

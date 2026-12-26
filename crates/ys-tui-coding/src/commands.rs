@@ -916,9 +916,19 @@ fn search_quota_line(view: &CodingView) -> Option<String> {
     let items = view
         .search_quota
         .iter()
-        .map(|e| match e.limit {
-            Some(limit) => format!("{} {}/{limit}", e.name, e.used),
-            None => format!("{} {}/∞", e.name, e.used),
+        .map(|e| {
+            let base = match e.limit {
+                Some(limit) => format!("{} {}/{limit}", e.name, e.used),
+                None => format!("{} {}/∞", e.name, e.used),
+            };
+            let mut suffix = String::new();
+            if e.free_limit > 0 && e.limit.is_none() {
+                suffix.push_str(&format!(" (免费 {})", e.free_limit));
+            }
+            if let Some(price) = e.price_per_1k {
+                suffix.push_str(&format!(" ({price} 元/1000)"));
+            }
+            format!("{base}{suffix}")
         })
         .collect::<Vec<_>>()
         .join(" · ");
@@ -2847,16 +2857,22 @@ mod tests {
                     name: "tavily".into(),
                     used: 137,
                     limit: Some(1000),
+                    free_limit: 1000,
+                    price_per_1k: None,
+                },
+                crate::view::SearchQuotaEntry {
+                    name: "yuanbao".into(),
+                    used: 12,
+                    limit: None,
+                    free_limit: 2000,
+                    price_per_1k: Some(4),
                 },
                 crate::view::SearchQuotaEntry {
                     name: "deepseek".into(),
                     used: 4,
                     limit: None,
-                },
-                crate::view::SearchQuotaEntry {
-                    name: "yuanbao".into(),
-                    used: 12,
-                    limit: Some(2000),
+                    free_limit: 0,
+                    price_per_1k: Some(5),
                 },
             ],
             ..CodingView::for_test()
@@ -2865,7 +2881,7 @@ mod tests {
         assert!(
             text.lines()
                 .any(|l| l
-                    == "websearch  tavily 137/1000 · deepseek 4/∞ · yuanbao 12/2000 (UTC month)"),
+                    == "websearch  tavily 137/1000 · yuanbao 12/∞ (免费 2000) (4 元/1000) · deepseek 4/∞ (5 元/1000) (UTC month)"),
             "用量行文案与顺序：{text}"
         );
     }

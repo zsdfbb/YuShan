@@ -1275,7 +1275,7 @@ fn status_segments(app: &App) -> Vec<(String, StatusTone)> {
     }
     // 角色段与 model 段**紧跟提示段**：回合中看不到「在跑哪个模型」是纯损失，故它们比 goal/loop 晚被剥。
     let agent = app.view.agent.current.as_deref().unwrap_or("general");
-    segs.push((format!("agent {agent}"), StatusTone::User));
+    segs.push((agent.to_string(), StatusTone::User));
     segs.push((app.view.model_label(), StatusTone::Fg));
     // 定时循环段：goal/loop 在 transcript 与 `/goal` 里能回看，故排在这两段之后（先被剥）。
     if let Some(loop_state) = &app.view.loop_state {
@@ -1353,18 +1353,7 @@ fn status_segments(app: &App) -> Vec<(String, StatusTone)> {
             ));
         }
     }
-    if app.view.turn_count > 0 {
-        segs.push((format!("{} 轮", app.view.turn_count), StatusTone::Muted));
-    }
     segs.push((app.view.session_duration_str(), StatusTone::Muted));
-    // 钟点放**最后**：它是背景信息，窄屏下先被剥。
-    segs.push((
-        match &app.clock_now {
-            Some(fixed) => fixed.clone(),
-            None => crate::clock::now_hhmm(),
-        },
-        StatusTone::Muted,
-    ));
     segs
 }
 
@@ -2088,8 +2077,7 @@ mod tests {
     /// 测试用 `App`：**关掉引言**（它会把「首条贴顶 / 留白行数」等断言整体平移）。
     fn app_with(view: CodingView) -> App {
         let mut app = App::new(view);
-        // 状态行未端有钟点段：固定成已知值，剥段断言就不依赖「跑测试时机器的时区与时刻」。
-        app.clock_now = Some("12:00".to_string());
+        // 状态行不再有钟点段 ⇒ 剥段断言不依赖「跑测试时机器的时区与时刻」。
         app.show_intro = false;
         // 默认开着会让位 30 列，与下文「内区宽 == 终端宽」的断言冲突：开态用例走 `app_with_panel`。
         app.panel_visible = false;
@@ -3213,7 +3201,7 @@ mod tests {
         assert_eq!(narrow, "⏳ Working.", "极窄只剩 Working 段");
         assert!(!narrow.contains("deepseek-chat"), "不泄漏 model：{narrow}");
         assert!(!narrow.contains("1.2k"), "tokens 段已剥掉：{narrow}");
-        assert!(!narrow.contains("轮"), "轮数段已剥掉：{narrow}");
+        assert!(!narrow.contains("轮"), "回合数不常驻状态行：{narrow}");
     }
 
     /// 暂停态：`⏸ Ready` 在末尾，任何宽度下都保得住；极窄时主体段先被剥。
@@ -3299,7 +3287,7 @@ mod tests {
         }
     }
 
-    /// 剥除顺序：**钟点 → 会话时长 → 轮数 → tokens → model → agent**；末尾标记段永不剥。
+    /// 剥除顺序：**会话时长 → tokens → model → agent**；末尾标记段永不剥。
     #[test]
     fn test_status_narrowing_drops_from_tail() {
         let view = CodingView {
@@ -3312,55 +3300,50 @@ mod tests {
         let full = status_text(&app, 160);
         assert!(full.contains("deepseek-chat"), "{full}");
         assert!(full.contains("↑1.2k ↓345"), "{full}");
-        assert!(full.contains("2 轮"), "{full}");
         assert!(
-            full.ends_with(&format!("12:00 · {IDLE_MARKER}")),
-            "钟点在末段之前：{full}"
+            !full.contains("2 轮"),
+            "回合数不常驻状态行（与 `第 N 轮` 同名不同层，且 /status 已有）：{full}"
+        );
+        assert!(
+            full.ends_with(&format!("0s · {IDLE_MARKER}")),
+            "会话时长在末段之前：{full}"
         );
 
-        // 宽度恰好不含钟点 ⇒ 只剩到会话时长。
-        let without_clock =
-            format!("agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮 · 0s · {IDLE_MARKER}");
+        // 宽度恰好不含会话时长 ⇒ 只剩到 tokens。
+        let without_duration =
+            format!("general · deepseek-chat · ↑1.2k ↓345 · {IDLE_MARKER}");
         assert_eq!(
-            status_text(&app, display_width(&without_clock)),
-            without_clock,
-            "钟点最先被剥"
+            status_text(&app, display_width(&without_duration)),
+            without_duration,
+            "会话时长最先被剥"
         );
 
-        let mid_s = format!("agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮 · {IDLE_MARKER}");
+        let mid_s = format!("general · deepseek-chat · {IDLE_MARKER}");
         assert_eq!(
             status_text(&app, display_width(&mid_s)),
             mid_s,
-            "中屏再去会话时长"
+            "中屏再去 tokens"
         );
 
-        let narrow_s = format!("agent general · deepseek-chat · ↑1.2k ↓345 · {IDLE_MARKER}");
+        let narrow_s = format!("general · {IDLE_MARKER}");
         assert_eq!(status_text(&app, display_width(&narrow_s)), narrow_s);
 
         let tiny = status_text(&app, 1);
         assert_eq!(tiny, IDLE_MARKER, "极窄只剩状态段");
     }
 
-    /// 钟点段在标记段之前，且跟在会话时长之后（两个数不得只留一个）。
+    /// 状态行不展示钟点（时刻不进常驻读数）。
     #[test]
-    fn test_status_shows_clock_after_session_duration() {
+    fn test_status_has_no_clock_segment() {
         let app = app_with(CodingView::for_test());
         let full = status_text(&app, 160);
-        let segs: Vec<&str> = full.split(" · ").collect();
-        assert_eq!(
-            segs.last().copied(),
-            Some(IDLE_MARKER),
-            "末段是状态标记：{full}"
-        );
-        assert_eq!(segs[segs.len() - 2], "12:00", "钟点在标记段之前：{full}");
-        assert_eq!(segs[segs.len() - 3], "0s", "钟点紧跟会话时长：{full}");
-
-        let narrow_s = format!("agent general · deepseek-chat · 0s · {IDLE_MARKER}");
-        let narrow = status_text(&app, display_width(&narrow_s));
         assert!(
-            !narrow.contains("12:00") && narrow.contains("0s"),
-            "窄屏先剥钟点，时长留下：{narrow}"
+            !full.contains(":"),
+            "状态行不得有时刻段（`:MM`）：{full}"
         );
+        let segs: Vec<&str> = full.split(" · ").collect();
+        assert_eq!(segs[segs.len() - 1], IDLE_MARKER, "末段是状态标记：{full}");
+        assert_eq!(segs[segs.len() - 2], "0s", "时长紧跟标记段：{full}");
     }
 
     /// 复制提示进状态行，且**夹在主体段最前**：窄屏剥尾时它最后丢（仅早于永不剥的标记段）。
@@ -3422,10 +3405,10 @@ mod tests {
         assert!(text.contains("[goal] 3/200"), "要显示已用/上限：{text}");
         assert!(text.contains("修好 flaky 测试"), "要显示目标文字：{text}");
         // 剥尾顺序：goal 排在 agent / model 之后 ⇒ 窄屏先丢 goal，agent 还留着。
-        let agent_only = format!("agent general · {IDLE_MARKER}");
+        let agent_only = format!("general · {IDLE_MARKER}");
         let narrow = status_text(&app, display_width(&agent_only));
         assert_eq!(narrow, agent_only, "agent 比 goal 晚被剥：{narrow}");
-        let model_only = format!("agent general · deepseek-chat · {IDLE_MARKER}");
+        let model_only = format!("general · deepseek-chat · {IDLE_MARKER}");
         assert_eq!(
             status_text(&app, display_width(&model_only)),
             model_only,
@@ -3472,17 +3455,17 @@ mod tests {
 
     // ── `agent` 段 ────────────────────────────────────────────────────────
 
-    /// `general`（`current: None`）时状态行**仍显示** `agent general`（本次变更）。
+    /// `general`（`current: None`）时状态行**仍显示** `general`（本次变更）。
     #[test]
     fn agent_segment_shows_general_by_default() {
         let app = app_with(CodingView::for_test());
         assert_eq!(app.view.agent.current, None, "for_test 默认 general");
         let text = status_text(&app, 200);
-        assert!(
-            text.contains("agent general"),
-            "general 也必须有 agent 段：{text}"
-        );
+        assert!(text.contains("general"), "general 也必须有角色段：{text}");
         assert!(!text.contains(" ·  · "), "不得留下空段：{text}");
+        // 角色段只给名，不带 `agent ` 前缀。
+        assert!(text.starts_with("general · "), "角色段在首：{text}");
+        assert!(!text.contains("agent "), "不得带 `agent ` 前缀：{text}");
     }
 
     /// 角色段紧跟首段、在 model 前；窄屏先丢 model，角色段还留着。
@@ -3512,13 +3495,13 @@ mod tests {
         let app = app_with(view);
         let text = status_text(&app, 200);
         let goal_at = text.find("[goal] 3/200").expect("应有 goal 段");
-        let agent_at = text.find("agent reviewer").expect("应有 agent 段");
+        let agent_at = text.find("reviewer").expect("应有角色段");
         let model_at = text.find("deepseek-chat").expect("应有 model 段");
         assert!(agent_at < model_at, "角色段在 model 前：{text}");
         assert!(model_at < goal_at, "goal 在 agent / model 之后：{text}");
 
         // 角色段在 model 之前 ⇒ 只到 agent 的宽度下 model 已被剥掉、agent 还在。
-        let up_to_agent = format!("agent reviewer · {IDLE_MARKER}");
+        let up_to_agent = format!("reviewer · {IDLE_MARKER}");
         let narrow = status_text(&app, display_width(&up_to_agent));
         assert_eq!(narrow, up_to_agent, "角色段比 model 晚被剥：{narrow}");
     }
@@ -3548,7 +3531,7 @@ mod tests {
 
         // 剥除顺序：秒数先于轮号被剥掉 ⇒ 宽度只够前几段时，「跑到第几轮」这条信息保得住。
         let prefix = format!(
-            "agent general · deepseek-chat · 第 3 轮 · ⏳ {}",
+            "general · deepseek-chat · 第 3 轮 · ⏳ {}",
             app.working_text()
         );
         assert_eq!(
@@ -3720,9 +3703,9 @@ mod tests {
             "Working 段取 accent：{row}"
         );
         assert_eq!(
-            colors[col_of("agent ")],
+            colors[col_of("general")],
             Some(palette.user),
-            "agent 段取 user：{row}"
+            "角色段取 user：{row}"
         );
         assert_eq!(
             colors[col_of("缓存 90%")],

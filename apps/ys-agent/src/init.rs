@@ -471,7 +471,7 @@ fn render_block(
 fn render_new() -> (String, usize) {
     let mut text = String::new();
     text.push_str(
-        "[websearch]\n# 搜索后端：填了 key 的那家才进链（顺序恒为 tavily → deepseek → yuanbao）\n",
+        "[websearch]\n# 搜索后端：填了 key 的那家才进链（顺序恒为 tavily → yuanbao → deepseek）\n",
     );
     for spec in ys_tools_web::KEY_SPECS {
         text.push_str(&format!("{} = \"\"\n", spec.field));
@@ -642,8 +642,8 @@ mod tests {
             vec![
                 "[websearch]",
                 "tavily_key = \"\"",
-                "deepseek_key = \"\"",
-                "yuanbao_key = \"\""
+                "yuanbao_key = \"\"",
+                "deepseek_key = \"\""
             ],
             "模板里只有 [websearch] 生效（空值）：{effective:?}"
         );
@@ -661,8 +661,8 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         for (field, default) in [
             ("tavily_monthly_limit", 1000),
+            ("yuanbao_monthly_limit", 0),
             ("deepseek_monthly_limit", 0),
-            ("yuanbao_monthly_limit", 2000),
         ] {
             let want = format!("# {field} = {default}");
             assert!(

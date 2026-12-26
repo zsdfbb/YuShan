@@ -2134,7 +2134,7 @@ fn loop_placeholder(prompt: &str) -> Message {
     }
 }
 
-/// **给的是相对时长，不是钟点**：`Instant` 与系统钟点不可互推，本地时区偏移在 `ys-tui-coding::clock` 里是 `pub(crate)`、本 crate 拿不到 —— 冒充 UTC 钟点会让用户按错的时间预期下一轮。
+/// **给的是相对时长，不是钟点**：`Instant` 与系统钟点不可互推，本 crate 拿不到本地时区偏移 —— 冒充 UTC 钟点会让用户按错的时间预期下一轮。
 fn relative_label(d: std::time::Duration) -> String {
     // **向上取整**：截断会把「还有 0.9 秒」显示成「0 秒后」，一个不存在的时刻。
     let secs = d.as_secs().saturating_add(u64::from(d.subsec_millis() > 0));

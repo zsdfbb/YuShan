@@ -33,9 +33,13 @@ struct Row {
     limit_field: &'static str,
     /// 月度额度缺省值（`0` = 不限）。
     default_limit: u32,
+    /// 每月免费次数（超出后按 `price_per_1k` 计费；`0` = 无免费档）。
+    free_limit: u32,
+    /// 超出免费档后的单价（元 / 1000 次；`None` = 无付费档，超额即硬闸）。
+    price_per_1k: Option<u32>,
 }
 
-/// 后端链的唯一真值，顺序即链序：tavily → deepseek → yuanbao。
+/// 后端链的唯一真值，顺序即链序：tavily → yuanbao → deepseek。
 const TABLE: &[Row] = &[
     Row {
         kind: Kind::Tavily,
@@ -43,13 +47,8 @@ const TABLE: &[Row] = &[
         key_field: "tavily_key",
         limit_field: "tavily_monthly_limit",
         default_limit: crate::DEFAULT_TAVILY_MONTHLY_LIMIT,
-    },
-    Row {
-        kind: Kind::Deepseek,
-        endpoint: DEEPSEEK_ROOT,
-        key_field: "deepseek_key",
-        limit_field: "deepseek_monthly_limit",
-        default_limit: crate::DEFAULT_DEEPSEEK_MONTHLY_LIMIT,
+        free_limit: 1000,
+        price_per_1k: None,
     },
     Row {
         kind: Kind::Yuanbao,
@@ -57,6 +56,17 @@ const TABLE: &[Row] = &[
         key_field: "yuanbao_key",
         limit_field: "yuanbao_monthly_limit",
         default_limit: crate::DEFAULT_YUANBAO_MONTHLY_LIMIT,
+        free_limit: 2000,
+        price_per_1k: Some(4),
+    },
+    Row {
+        kind: Kind::Deepseek,
+        endpoint: DEEPSEEK_ROOT,
+        key_field: "deepseek_key",
+        limit_field: "deepseek_monthly_limit",
+        default_limit: crate::DEFAULT_DEEPSEEK_MONTHLY_LIMIT,
+        free_limit: 0,
+        price_per_1k: Some(5),
     },
 ];
 
@@ -86,6 +96,45 @@ pub const LIMIT_SPECS: &[LimitSpec] = &DERIVED_LIMIT_SPECS;
 pub struct LimitSpec {
     pub field: &'static str,
     pub default_limit: u32,
+}
+
+/// 一家后端的静态成本档（由 [`TABLE`] 派生，供 `/status` 与结果成本行用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CostSpec {
+    pub kind: Kind,
+    pub free_limit: u32,
+    pub price_per_1k: Option<u32>,
+}
+
+/// 成本档表（由 [`TABLE`] 派生，顺序即链序）。
+const DERIVED_COST_SPECS: [CostSpec; TABLE.len()] = derive_cost_specs();
+pub const COST_SPECS: &[CostSpec] = &DERIVED_COST_SPECS;
+
+const fn derive_cost_specs() -> [CostSpec; TABLE.len()] {
+    let mut out = [CostSpec {
+        kind: Kind::Tavily,
+        free_limit: 0,
+        price_per_1k: None,
+    }; TABLE.len()];
+    let mut i = 0;
+    while i < TABLE.len() {
+        out[i] = CostSpec {
+            kind: TABLE[i].kind,
+            free_limit: TABLE[i].free_limit,
+            price_per_1k: TABLE[i].price_per_1k,
+        };
+        i += 1;
+    }
+    out
+}
+
+/// 某家后端的成本档（供结果成本行渲染）。
+pub fn cost_spec(kind: Kind) -> CostSpec {
+    COST_SPECS
+        .iter()
+        .copied()
+        .find(|c| c.kind == kind)
+        .unwrap_or(COST_SPECS[0])
 }
 
 /// 由 [`TABLE`] 逐行推出月度额度键表。
@@ -525,7 +574,7 @@ mod tests {
         assert!(err.contains("websearch.deepseek_key"), "{err}");
     }
 
-    /// 月度额度：`resolve_backends` 按 `[websearch]` 三键填 `cap`（缺省 1000 / 不限 / 2000，`0` = 不限）。
+    /// 月度额度：`resolve_backends` 按 `[websearch]` 三键填 `cap`（缺省 1000 / 不限 / 不限，`0` = 不限）。
     #[test]
     fn test_resolve_backends_fills_monthly_caps() {
         let cfg = WebSearchConfig {
@@ -537,14 +586,14 @@ mod tests {
         let caps: Vec<Option<u32>> = resolve_backends(&cfg).into_iter().map(|b| b.cap).collect();
         assert_eq!(
             caps,
-            vec![Some(1000), None, Some(2000)],
-            "缺省：tavily 1000、deepseek 不限、yuanbao 2000"
+            vec![Some(1000), None, None],
+            "缺省：tavily 1000、yuanbao 不限（免费 2000 后按 4 元/1000 计费）、deepseek 不限"
         );
 
         let cfg = WebSearchConfig {
             tavily_monthly_limit: Some(0),
             deepseek_monthly_limit: Some(50),
-            yuanbao_monthly_limit: Some(0),
+            yuanbao_monthly_limit: Some(2500),
             tavily_key: Some("t".into()),
             deepseek_key: Some("d".into()),
             yuanbao_key: Some("y".into()),
@@ -552,12 +601,23 @@ mod tests {
         let caps: Vec<Option<u32>> = resolve_backends(&cfg).into_iter().map(|b| b.cap).collect();
         assert_eq!(
             caps,
-            vec![None, Some(50), None],
-            "`0` 显式 = 不限 ⇒ None；正数 ⇒ Some(n)"
+            vec![None, Some(2500), Some(50)],
+            "`0` 显式 = 不限 ⇒ None；正数 ⇒ Some(n)（显式上限恢复硬闸）"
         );
     }
 
-    /// `LIMIT_SPECS` 由 `TABLE` 派生：三项顺序即链序、默认值 1000 / 0 / 2000；不混进 `KEY_SPECS`。
+    /// `COST_SPECS` 由 `TABLE` 派生：免费档 1000 / 2000 / 0，付费单价 None / 4 / 5。
+    #[test]
+    fn test_cost_specs_derived_from_table() {
+        let free: Vec<u32> = COST_SPECS.iter().map(|c| c.free_limit).collect();
+        let price: Vec<Option<u32>> = COST_SPECS.iter().map(|c| c.price_per_1k).collect();
+        assert_eq!(free, vec![1000, 2000, 0]);
+        assert_eq!(price, vec![None, Some(4), Some(5)]);
+        assert_eq!(cost_spec(Kind::Yuanbao).free_limit, 2000);
+        assert_eq!(cost_spec(Kind::Deepseek).price_per_1k, Some(5));
+    }
+
+    /// `LIMIT_SPECS` 由 `TABLE` 派生：三项顺序即链序、默认值 1000 / 0 / 0；不混进 `KEY_SPECS`。
     #[test]
     fn test_limit_specs_derived_from_table_and_never_in_key_specs() {
         let fields: Vec<&str> = LIMIT_SPECS.iter().map(|s| s.field).collect();
@@ -565,16 +625,16 @@ mod tests {
             fields,
             vec![
                 "tavily_monthly_limit",
-                "deepseek_monthly_limit",
-                "yuanbao_monthly_limit"
+                "yuanbao_monthly_limit",
+                "deepseek_monthly_limit"
             ]
         );
         let defaults: Vec<u32> = LIMIT_SPECS.iter().map(|s| s.default_limit).collect();
-        assert_eq!(defaults, vec![1000, 0, 2000]);
+        assert_eq!(defaults, vec![1000, 0, 0]);
         let key_fields: Vec<&str> = KEY_SPECS.iter().map(|s| s.field).collect();
         assert_eq!(
             key_fields,
-            vec!["tavily_key", "deepseek_key", "yuanbao_key"],
+            vec!["tavily_key", "yuanbao_key", "deepseek_key"],
             "额度键绝不得混进 KEY_SPECS（init 的生效行靠它）"
         );
     }
@@ -582,7 +642,7 @@ mod tests {
     /// `BACKEND_NAMES` 与 `Kind::from_name` 同源：`backend` 参数只认这三家（大小写无关）。
     #[test]
     fn test_backend_names_round_trip_through_from_name() {
-        assert_eq!(BACKEND_NAMES, ["tavily", "deepseek", "yuanbao"]);
+        assert_eq!(BACKEND_NAMES, ["tavily", "yuanbao", "deepseek"]);
         for (name, kind) in [
             ("tavily", Kind::Tavily),
             ("DEEPSEEK", Kind::Deepseek),

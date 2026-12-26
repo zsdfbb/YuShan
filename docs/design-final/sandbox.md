@@ -66,7 +66,14 @@ scripts/par-test.sh                    --no-default-features(:47) + --exclude ys
 `AgentFactory::with_sandbox_override`）；优先级最高，压过 `config.toml` 的 `sandbox`。
 
 **平台配置翻译唯一处**（`build_config`）：
-- Linux（`:554`）：`with_landlock("/:ro")` + `/tmp:rw` + `/dev/null:rw` + `{ws}:rw|ro`（四锚，单测锁 ≥4 条）。
+- Linux：`with_landlock("/:ro")` + `/tmp:rw` + `/dev/null:rw` + `{ws}:rw|ro`（四锚，单测锁 ≥4 条）
+  + **linked worktree 的 git 目录**（见下）。
+- **linked worktree 的 git 目录**（两平台都补）：`<ws>/.git` 是指针文件（`gitdir: …`）时，
+  真实 git 目录在 workspace 外——`<gitdir>`（`index` 在这）与 `<gitdir>/commondir` 指向的
+  common dir（分支 / worktree 元数据在这）。不给写则 `git add` 建 `index.lock` 被拒，
+  而 workspace 内写文件却正常。Linux 跟 `{ws}` 同一档位追加规则；macOS 只在 `rw` 档
+  `with_mac_write`（`ro` 档下 workspace 本身不可写，git 目录也不该写）。
+  普通仓（`.git` 是目录）、非 git 目录 ⇒ 不多出任何规则。
 - macOS（`:581`）：`with_mac_preset(ReadOnly|WorkspaceWrite)` + `with_mac_workspace(ws)` +
   `home` 存在时 `with_mac_write(home/.cargo)` + `with_mac_write(home/.rustup)` + `with_mac_net(All)`
   （Seatbelt 预设默认 `NetAccess::Deny`，故显式放通网络；Linux 侧只用 Landlock 文件规则、不 `unshare-net`，网络本就是开的）。
@@ -199,6 +206,7 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 | `launch.rs` | `resolve_policy_priority_is_over_env_config_default` / `resolve_policy_off_disables_sandbox` / `resolve_policy_invalid_value_is_err` | 优先级、`off`、非法值 `Err` |
 | `launch.rs` | `detect_off_env_gives_unsandboxed_without_hint` / `detect_invalid_env_value_reports_hint` | `off` 无提示；非法值有提示 |
 | `launch.rs` | `build_config_linux_has_baseline_and_workspace_rules` / `build_config_macos_preset_workspace_and_write_roots` | 四锚规则 + preset/写根 |
+| `launch.rs` | `build_config_linux_adds_worktree_git_dirs_only` / `sandbox_allows_git_add_in_linked_worktree` | linked worktree 的 gitdir 与 common dir 可写；无 `.git` 指针不多规则；沙箱内 `git add`/`commit` 通 |
 | `launch.rs` | `detect_then_spawn_echo_under_sandbox` / `sandbox_piped_stdin_is_closed_so_reader_exits` / `sandbox_fds_target_stdin_is_devnull_so_reader_exits` | 沙箱内 spawn、stdin 关写端 / `/dev/null` |
 | `bash.rs` | `sandbox_denies_write_outside_workspace` / `sandbox_allows_write_inside_workspace` | `ro` 外写有 `sandbox denied:`；`rw` 内写无 |
 | `bash.rs` | `sandbox_allows_cross_directory_link` | `rw` 能跨目录树 `link`（需 `Refer`）。用 `ln` 而不用 `mv`：`mv` 遇 EXDEV 会回退成复制+删原件而报成功（假绿） |

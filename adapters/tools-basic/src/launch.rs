@@ -629,6 +629,51 @@ pub fn default_credential_paths() -> Vec<PathBuf> {
         .collect()
 }
 
+/// linked worktree 的真实 git 目录（都在 workspace 外）：`<ws>/.git` 是指针文件时返回
+/// (指针目标, common dir)；普通仓、非 git 目录、或两者已在 workspace 内 ⇒ 空。
+#[cfg(all(feature = "sandbox", unix))]
+fn git_dirs_outside(workspace: &Path) -> Vec<PathBuf> {
+    let Some(gitdir) = worktree_gitdir(workspace) else {
+        return Vec::new();
+    };
+    let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut out = vec![gitdir.clone()];
+    if let Some(common) = common_dir(&gitdir) {
+        out.push(common);
+    }
+    out.into_iter()
+        .filter(|dir| !dir.starts_with(&ws) && dir.is_dir())
+        .collect()
+}
+
+/// `<ws>/.git` 是指针文件（`gitdir: <path>`）时返回绝对规范化路径；否则 `None`。
+#[cfg(all(feature = "sandbox", unix))]
+fn worktree_gitdir(workspace: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(workspace.join(".git")).ok()?;
+    let target = raw.trim().strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let path = if Path::new(target).is_absolute() {
+        PathBuf::from(target)
+    } else {
+        workspace.join(target)
+    };
+    Some(Path::new(&std::fs::canonicalize(path).ok()?).to_path_buf())
+}
+
+/// `<gitdir>/commondir`（相对 gitdir）→ common dir；`git add` 的 index 在 gitdir，
+/// `git worktree add` / 分支元数据在 common dir，两者都得可写。
+#[cfg(all(feature = "sandbox", unix))]
+fn common_dir(gitdir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let rel = raw.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    std::fs::canonicalize(gitdir.join(rel)).ok()
+}
+
 /// 策略 → 平台配置的唯一翻译点（两平台配置面互斥）；Linux 基线强制 `/:ro` + `/tmp:rw` + `/dev/null:rw`。
 /// `credential_paths` 整份替换凭据拒绝清单（`None` = [`default_credential_paths`]；Linux 无内置凭据清单，忽略）。
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
@@ -647,6 +692,10 @@ pub fn build_config(
         .with_landlock("/tmp:rw")?
         .with_landlock("/dev/null:rw")?
         .with_landlock(&format!("{}:{perms}", workspace.display()))?;
+    // linked worktree 的 `.git` 是指针文件，真实 git 目录在 workspace 外；不加这两条 `git add` / `git commit` 建 index.lock 会被拒。
+    for dir in git_dirs_outside(workspace) {
+        config = config.with_landlock(&format!("{}:{perms}", dir.display()))?;
+    }
     // `TMPDIR` 可被环境改指别处（par-test.sh 指到 ./tmp/tmpdir，macOS 侧 push_tmp 已按
     // `std::env::temp_dir()` 放行）：Linux 若只写死 `/tmp:rw`，沙箱里的 `touch "$TMPDIR/x"`
     // 会被 Landlock 拒。仅当实际临时目录不是 /tmp 且已存在时追加一条，四锚基线保持不变。
@@ -683,6 +732,12 @@ pub fn build_config(
         config = config
             .with_mac_write(home.join(".cargo"))
             .with_mac_write(home.join(".rustup"));
+    }
+    // `ro` 档 workspace 本身都不可写，git 目录也不该写；`rw` 档才补 worktree 的 git 目录。
+    if matches!(policy, SandboxPolicy::WorkspaceRw) {
+        for dir in git_dirs_outside(workspace) {
+            config = config.with_mac_write(dir);
+        }
     }
     let defaults = default_credential_paths();
     let effective = credential_paths.unwrap_or(&defaults);
@@ -1277,5 +1332,144 @@ mod tests {
                 libc::close(self.write_fd);
             }
         }
+    }
+
+    /// 造一棵真 linked worktree：`ws/.git` 是指针文件，真实目录在 `ws` 之外。
+    /// 根落在仓库 `tmp/out`（不在 `/tmp`、也不在 workspace 内）—— 否则沙箱对 git 目录的拒绝测不出来。
+    #[cfg(all(feature = "sandbox", unix))]
+    fn real_worktree(tag: &str) -> Option<(PathBuf, PathBuf)> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tmp/out")
+            .join(format!("{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).ok()?;
+        let main = root.join("main");
+        let ws = root.join("wt");
+        std::fs::create_dir_all(&main).ok()?;
+        let run = |args: &[&str], cwd: &Path| -> bool {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if !run(&["init", "-q", "-b", "main"], &main) {
+            let _ = std::fs::remove_dir_all(&root);
+            return None;
+        }
+        std::fs::write(main.join("a.txt"), "x").ok()?;
+        run(&["add", "a.txt"], &main);
+        run(
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+            &main,
+        );
+        let ws_str = ws.to_string_lossy().into_owned();
+        if !run(&["worktree", "add", "-b", "wt", &ws_str], &main) {
+            let _ = std::fs::remove_dir_all(&root);
+            return None;
+        }
+        if !ws.join(".git").is_file() {
+            let _ = std::fs::remove_dir_all(&root);
+            return None;
+        }
+        Some((root, ws))
+    }
+
+    /// linked worktree：`git add` 要写 workspace 外的 gitdir（index.lock）与 common dir，
+    /// 沙箱必须放行它们——否则工作区里的文件能改，`git add` 却报 Permission denied。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn sandbox_allows_git_add_in_linked_worktree() {
+        let Some((root, ws)) = real_worktree("launch_worktree_git") else {
+            return;
+        };
+        let (exec, hint) = {
+            let _guard = env_lock();
+            Exec::detect(&ws, Some("rw"))
+        };
+        if exec.sandbox().is_none() || !crate::launch::sandbox_applicable() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        std::fs::write(ws.join("b.txt"), "y").unwrap();
+        let args = echo_args("git add b.txt && git commit -qm x && echo COMMITTED");
+        let mut child = exec
+            .spawn(SpawnSpec {
+                program: "sh",
+                args: &args,
+                cwd: &ws,
+                stdio: StdioTarget::Piped,
+            })
+            .await
+            .expect("沙箱内 spawn sh");
+        let mut stdout = child.take_stdout().expect("Piped 必须有 stdout 管道");
+        let mut err = child.take_stderr().expect("Piped 必须有 stderr 管道");
+        let mut out = String::new();
+        let mut errs = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut out)
+            .await
+            .unwrap();
+        tokio::io::AsyncReadExt::read_to_string(&mut err, &mut errs)
+            .await
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await
+            .expect("wait 超时")
+            .unwrap();
+        assert!(
+            out.contains("COMMITTED"),
+            "worktree 里 git add/commit 必须能建 index 与 refs；status={status:?} stdout={out} stderr={errs} hint={hint:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 规则锚：linked worktree 的 gitdir 与 common dir 都在 Linux 规则集里且可写；
+    /// 普通目录（无 `.git` 指针）不得多出任何规则。
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
+    #[test]
+    fn build_config_linux_adds_worktree_git_dirs_only() {
+        let Some((root, ws)) = real_worktree("launch_worktree_rules") else {
+            return;
+        };
+        let config = build_config(SandboxPolicy::WorkspaceRw, &ws, None, None).unwrap();
+        let gitdir = worktree_gitdir(&ws).expect("linked worktree 应有 gitdir 指针");
+        let common = common_dir(&gitdir).expect("应有 commondir");
+        for dir in [&gitdir, &common] {
+            assert!(
+                config.landlock.iter().any(
+                    |r| r.path == *dir && r.perms.contains(&ys_seabox::LandlockPerm::WriteFile)
+                ),
+                "{} 必须可写：{:?}",
+                dir.display(),
+                config
+                    .landlock
+                    .iter()
+                    .map(|r| r.path.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+        // 普通目录（无指针文件）⇒ 不多出规则（五锚基线不变）。
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let base = build_config(SandboxPolicy::WorkspaceRw, &plain, None, None).unwrap();
+        assert_eq!(
+            base.landlock.len(),
+            build_config(SandboxPolicy::WorkspaceRw, Path::new("/tmp"), None, None)
+                .unwrap()
+                .landlock
+                .len(),
+            "无指针的 workspace 不得多出规则"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

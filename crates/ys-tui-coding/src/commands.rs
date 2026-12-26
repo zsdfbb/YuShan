@@ -37,7 +37,7 @@ const CONTEXT_USAGE: &str = "用法：/context <tokens> | 128k | default";
 pub const SHELL_USAGE: &str = "用法：!<shell 命令>（例如 !git status）；直接在本机执行，不经过模型";
 
 /// 内置命令表（顺序即显示顺序）；补全浮层、`/help` 与 [`parse`] **同源**，故「看得到却不认识」结构上不可能。
-static COMMANDS: [CommandSpec; 23] = [
+static COMMANDS: [CommandSpec; 24] = [
     CommandSpec {
         name: "help",
         description: "显示可用命令",
@@ -124,6 +124,11 @@ static COMMANDS: [CommandSpec; 23] = [
         arg_hint: Some("[id]"),
     },
     CommandSpec {
+        name: "cd",
+        description: "切换当前工作目录（工作区）",
+        arg_hint: Some("<dir>"),
+    },
+    CommandSpec {
         name: "compact",
         // 文案不提投递路径（回合中则在下一轮边界执行）——用户在 `/help` 里要的是「干什么、看到什么」。
         description: "压缩上下文；先提示再报告前后估算",
@@ -206,6 +211,8 @@ pub enum LocalAction {
     Theme(ThemeKind),
     /// 无参 `/agent`：打印当前主 agent 与全部可选清单（不发请求；切角色靠 `/agent <name>`）。
     AgentList,
+    /// 无参 `/cd`：打印当前工作区（不发请求；真值在视图快照）。
+    Cwd,
     /// 本地提示（未知命令 / 参数错误）—— 文本原样进 transcript。
     Hint(String),
 }
@@ -285,6 +292,8 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
         "clear" => Action::Request(Request::ClearSession),
         // 无参 → 先拉列表（`ListSessions` → `SessionList` → 浮层）；有参 → 直接交给 app 侧 `sessions::resolve`。
         "resume" => parse_resume(&args, &arg),
+        // 无参 = 打印当前工作区（真值在视图快照）；有参 = 原话交给 app 侧解析（基准是当前工作区）。
+        "cd" => parse_cd(text[1 + name.len()..].trim()),
         "compact" => Action::Request(Request::Compact),
         // `/loop [now] <间隔> <提示词>`；**单条语义**（再敲即覆盖），间隔钳在 `[10s, 24h]`。
         "loop" => parse_loop(&args),
@@ -405,6 +414,17 @@ fn parse_resume(args: &[&str], arg: &dyn Fn() -> String) -> Action {
         Action::Request(Request::ListSessions)
     } else {
         Action::Request(Request::ResumeSession { target: arg() })
+    }
+}
+
+/// `/cd [<目录>]`：无参 = 本地打印当前工作区；有参 = **原话**交给 app 侧（路径里的空白不能被归一）。
+fn parse_cd(raw: &str) -> Action {
+    if raw.is_empty() {
+        Action::Local(LocalAction::Cwd)
+    } else {
+        Action::Request(Request::SetCwd {
+            path: raw.to_string(),
+        })
     }
 }
 
@@ -1123,6 +1143,7 @@ pub fn apply_local(app: &mut App, action: LocalAction) {
             format!("theme: {}", kind.name())
         }
         LocalAction::AgentList => app.view.agent.list_text(),
+        LocalAction::Cwd => format!("cwd: {}", app.view.cwd.display()),
         LocalAction::Hint(text) => text,
     };
     app.transcript.push(TranscriptLine::System(text));
@@ -1193,6 +1214,13 @@ mod tests {
                     target: "abc".into(),
                 }),
             ),
+            ("/cd", Action::Local(L::Cwd)),
+            (
+                "/cd ../other-repo",
+                Action::Request(Request::SetCwd {
+                    path: "../other-repo".into(),
+                }),
+            ),
             ("/compact", Action::Request(Request::Compact)),
             (
                 "/loop 5m 查 CI",
@@ -1246,6 +1274,7 @@ mod tests {
             "/clear",
             "/resume",
             "/resume abc",
+            "/cd ../other-repo",
             "/compact",
             "/loop 5m 查 CI",
             "/loop off",
@@ -1322,14 +1351,15 @@ mod tests {
             has(|r| matches!(r, Request::Plan { task: Some(_) })),
             "缺 Plan（带任务）"
         );
+        assert!(has(|r| matches!(r, Request::SetCwd { .. })), "缺 SetCwd");
     }
 
-    /// `all_commands()` 恰好 23 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
+    /// `all_commands()` 恰好 24 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
     #[test]
-    fn all_commands_len_is_23() {
+    fn all_commands_len_is_24() {
         assert_eq!(
             all_commands().len(),
-            23,
+            24,
             "命令表增删必须同步本断言与 `&[CommandSpec; N]` 的 N"
         );
     }
@@ -1890,7 +1920,7 @@ mod tests {
             vec![
                 "help", "keybind", "status", "skills", "copy", "quit", "thinking", "panel",
                 "effort", "context", "theme", "model", "login", "logout", "new", "clear", "resume",
-                "compact", "loop", "goal", "export", "agent", "plan",
+                "cd", "compact", "loop", "goal", "export", "agent", "plan",
             ],
             "命令表与设计 §6 逐条对应（顺序即显示顺序）"
         );
@@ -1939,6 +1969,58 @@ mod tests {
             Action::Request(Request::ResumeSession {
                 target: "2026-10-10-abc".into()
             })
+        );
+    }
+
+    /// `/cd` 的三处同源：`all_commands()`（补全浮层的来源）、`/help` 正文、`parse`；无参本地打印、有参直发原话。
+    #[test]
+    fn test_cd_command_is_registered_and_parsed() {
+        let spec = all_commands()
+            .iter()
+            .find(|c| c.name == "cd")
+            .expect("命令表里必须有 cd");
+        assert_eq!(spec.arg_hint, Some("<dir>"));
+        assert!(!spec.description.is_empty());
+        assert!(
+            help_text().contains("/cd <dir>"),
+            "`/help` 必须列出 /cd 及其参数提示：{}",
+            help_text()
+        );
+        // 无参不发请求（真值在视图快照）；有参把**原话**（含内部空白）交给 app 侧。
+        assert_eq!(parse("/cd"), Action::Local(LocalAction::Cwd));
+        assert_eq!(parse("/cd   "), Action::Local(LocalAction::Cwd));
+        assert_eq!(
+            parse("/cd ../other-repo"),
+            Action::Request(Request::SetCwd {
+                path: "../other-repo".into()
+            })
+        );
+        assert_eq!(
+            parse("/cd /tmp/a b"),
+            Action::Request(Request::SetCwd {
+                path: "/tmp/a b".into()
+            })
+        );
+        // 连续空白不得被归一（目录名里的空白是真路径的一部份）。
+        assert_eq!(
+            parse("/cd /tmp/a  b"),
+            Action::Request(Request::SetCwd {
+                path: "/tmp/a  b".into()
+            })
+        );
+    }
+
+    /// 无参 `/cd` 只往 transcript 写一行（不发请求）。
+    #[test]
+    fn test_apply_local_cwd_prints_view_cwd() {
+        let mut a = app();
+        apply_local(&mut a, LocalAction::Cwd);
+        let Some(TranscriptLine::System(text)) = a.transcript.last() else {
+            panic!("应 push 一条 System：{:?}", a.transcript);
+        };
+        assert!(
+            text.starts_with("cwd: "),
+            "无参 /cd 应打印当前工作区：{text}"
         );
     }
 

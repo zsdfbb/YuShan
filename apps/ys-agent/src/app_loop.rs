@@ -165,7 +165,7 @@ impl WorktreeHandle {
     }
 
     /// 刷新快照（切换工作区后调用）。
-    fn record(&self, binding: Option<WorktreeBinding>) {
+    pub(crate) fn record(&self, binding: Option<WorktreeBinding>) {
         if let Ok(mut slot) = self.inner.lock() {
             *slot = binding;
         }
@@ -659,6 +659,7 @@ async fn handle_request(st: &mut AppState, req: Request) -> Result<RequestEffect
         Request::Export { path } => Ok(st.handle_export(path)),
         Request::ListSessions => Ok(st.handle_list_sessions()),
         Request::ResumeSession { target } => Ok(st.handle_resume_session(target).await),
+        Request::SetCwd { path } => Ok(st.handle_set_cwd(path).await),
     }
 }
 
@@ -976,6 +977,79 @@ impl AppState {
     async fn handle_set_agent(&mut self, name: Option<String>) -> RequestEffects {
         let sw = self.switch_agent(name.as_deref()).await;
         RequestEffects::lines(sw.lines)
+    }
+
+    /// `/cd <dir>`：换工作区（工具表 / 提示词 / 沙箱写根 / 记忆作用域四者一起换）；校验全前置，失败一字不改。
+    async fn handle_set_cwd(&mut self, path: String) -> RequestEffects {
+        // 相对路径的基准是**当前工作区**（`config.cwd`），不是进程 cwd。
+        let raw = Path::new(&path);
+        let candidate = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            self.config.cwd.join(raw)
+        };
+        let target = match resolve_cd_target(&candidate) {
+            Ok(target) => target,
+            Err(line) => return RequestEffects::lines(vec![line]),
+        };
+        if crate::same_dir(&target, &self.config.cwd) {
+            return RequestEffects::lines(vec![format!(
+                "cwd: {}（未变）",
+                self.config.cwd.display()
+            )]);
+        }
+        let role = match current_role(&self.factory, self.config.current_agent.as_deref()) {
+            Ok(role) => role,
+            Err(line) => return RequestEffects::lines(vec![line]),
+        };
+        // 会话 meta 还没落盘也得先把**旧** cwd 钉住：`SessionMeta.cwd` 是启动归属目录，不能随 `/cd` 漂。
+        let pin_cwd = self.wiring.meta().is_none_or(|m| m.cwd.is_none());
+        let old_cwd = self.config.cwd.clone();
+        if let Err(e) = install_agent(
+            &self.factory,
+            &self.todo_store,
+            self.memory_store.as_ref(),
+            &mut self.agent,
+            &mut self.config,
+            &mut self.subagent,
+            &mut self.exec,
+            &target,
+            role.as_ref(),
+        )
+        .await
+        {
+            return RequestEffects::lines(vec![format!("警告：{e}，保持当前工作区不变")]);
+        }
+        let to_shared = crate::same_dir(&target, &self.default_workspace);
+        let binding = if to_shared {
+            None
+        } else {
+            Some(WorktreeBinding::from_path(target.clone()))
+        };
+        self.worktree.record(binding);
+        // 两个 meta 字段都只在重建成功后写 ⇒ 失败时无副作用；`workspace` 回共享时清掉，否则 `/resume` 会回旧目录。
+        let mut lines = vec![format!("cwd: {}", self.config.cwd.display())];
+        let pin = pin_cwd.then(|| old_cwd.clone());
+        let touched = pin.is_some() || to_shared;
+        if touched {
+            let written = self
+                .wiring
+                .update_meta(|meta| {
+                    if meta.cwd.is_none()
+                        && let Some(old) = pin.clone()
+                    {
+                        meta.cwd = Some(old);
+                    }
+                    if to_shared {
+                        meta.workspace = None;
+                    }
+                })
+                .await;
+            if let Err(e) = written {
+                lines.push(format!("警告：会话 meta 写入失败（{e}）"));
+            }
+        }
+        RequestEffects::lines(lines)
     }
 
     /// `/plan [<任务>]`：切只读主 agent；有任务就在新角色下起一个回合。**切换失败则不派活** —— 任务不能退回 `general`（可写）跑。
@@ -1669,6 +1743,63 @@ async fn fold_plugins(
     .await
 }
 
+/// 按目标工作区 + 角色整体重建 agent（`/resume` 与 `/cd` 共用）：四者必须一起换，且失败在换字段之前。
+#[allow(clippy::too_many_arguments)]
+async fn install_agent(
+    factory: &crate::assembly::AgentFactory,
+    todo: &Arc<ys_tools_todo::TodoStore>,
+    memory: Option<&Arc<ys_tools_memory::MemoryStore>>,
+    agent: &mut Agent,
+    config: &mut Config,
+    subagent: &mut Option<crate::subagent::SubagentSetup>,
+    exec: &mut ys_tools_basic::Exec,
+    target_path: &Path,
+    role: Option<&crate::roles::RoleDef>,
+) -> Result<(), String> {
+    let plugins = fold_plugins(factory, todo, memory, target_path)
+        .await
+        .map_err(|e| format!("插件折表失败（{e}）"))?;
+    let built = factory
+        .build_role_with_plugins(target_path, role, Some(plugins))
+        .map_err(|e| format!("无法切换到工作区（{e}）"))?;
+    *agent = built.agent;
+    *subagent = Some(built.subagent);
+    // 沙箱写根绑 workspace ⇒ 换工作区后必须换成新装配期那份（否则 `! command` 沿用旧写根）。
+    *exec = built.exec;
+    config.cwd = target_path.to_path_buf();
+    Ok(())
+}
+
+/// 校验 `/cd` 的目标：存在 + 是目录 + 可规范化；失败给一行文案（调用方据此**不改任何状态**）。
+fn resolve_cd_target(candidate: &Path) -> Result<PathBuf, String> {
+    let target = std::fs::canonicalize(candidate).map_err(|e| {
+        format!(
+            "无法切换到工作区：{}（{e}），保持当前工作区不变",
+            candidate.display()
+        )
+    })?;
+    if !target.is_dir() {
+        return Err(format!(
+            "不是目录：{}，保持当前工作区不变",
+            target.display()
+        ));
+    }
+    Ok(target)
+}
+
+/// 按名字现查主角色（`None` / `general` ⇒ `None`）；已删角色 ⇒ 一行提示。
+fn current_role(
+    factory: &crate::assembly::AgentFactory,
+    name: Option<&str>,
+) -> Result<Option<crate::roles::RoleDef>, String> {
+    match name.map(str::trim) {
+        None | Some("") | Some("general") => Ok(None),
+        Some(other) => crate::roles::find_main(&factory.roles(), other)
+            .map(Some)
+            .map_err(|_| format!("角色 `{other}` 已不存在，保持当前工作区不变")),
+    }
+}
+
 /// 按目标 meta 的 `workspace` 决定是否**重建 agent** 切工作区，返回要附加到输出里的一行（`None` = 维持现状）；四情形：记录在且树在（不同才重建）/ 树已不在（告知 + 保持）/ 无记录且在工作树（切回共享）/ 无记录且已在共享（不动）—— **铁律：目标工作区只来自 meta 记录或共享工作区，绝不回退成调用方 cwd**（那会静默扩大可写根）。
 #[allow(clippy::too_many_arguments)]
 async fn apply_resumed_workspace(
@@ -1727,36 +1858,38 @@ async fn apply_resumed_workspace(
         },
     };
 
-    let plugins = match fold_plugins(factory, todo, memory, &target_path).await {
-        Ok(plugins) => plugins,
-        Err(e) => return Some(format!("警告：插件折表失败（{e}），保持当前工作区不变")),
-    };
-    match factory.build_role_with_plugins(&target_path, role.as_ref(), Some(plugins)) {
-        Ok(built) => {
-            *agent = built.agent;
-            *subagent = Some(built.subagent);
-            // 沙箱写根绑 workspace ⇒ 换工作区后必须换成新装配期那份（否则 `! command` 沿用旧写根）。
-            *exec = built.exec;
-            config.cwd = target_path;
-            if !same_workspace {
-                let message = match &target {
-                    Some(b) => format!("已恢复到工作树：{}（{}）", b.name, b.path.display()),
-                    None => format!("已切回共享工作区（{}）", default_workspace.display()),
-                };
-                lines.push(message);
-                handle.record(target);
-            }
-            // 角色真值整体替换：`current_agent` 生效、`meta_agent` 是会话 meta 的应写值（已删角色保留原名，D14 不写回）。
-            config.current_agent = role.as_ref().map(|def| def.name.clone());
-            config.meta_agent = recorded_agent.map(str::to_string);
-            config.role_model = role.as_ref().and_then(|def| def.model.clone());
-            config.role_effort = role
-                .as_ref()
-                .and_then(|def| def.effort.as_deref())
-                .and_then(|s| s.parse().ok());
-        }
-        Err(e) => lines.push(format!("警告：无法切换到工作区（{e}），保持当前工作区不变")),
+    if let Err(line) = install_agent(
+        factory,
+        todo,
+        memory,
+        agent,
+        config,
+        subagent,
+        exec,
+        &target_path,
+        role.as_ref(),
+    )
+    .await
+    {
+        lines.push(format!("警告：{line}，保持当前工作区不变"));
+        return Some(lines.join("\n"));
     }
+    if !same_workspace {
+        let message = match &target {
+            Some(b) => format!("已恢复到工作树：{}（{}）", b.name, b.path.display()),
+            None => format!("已切回共享工作区（{}）", default_workspace.display()),
+        };
+        lines.push(message);
+        handle.record(target);
+    }
+    // 角色真值整体替换：`current_agent` 生效、`meta_agent` 是会话 meta 的应写值（已删角色保留原名，D14 不写回）。
+    config.current_agent = role.as_ref().map(|def| def.name.clone());
+    config.meta_agent = recorded_agent.map(str::to_string);
+    config.role_model = role.as_ref().and_then(|def| def.model.clone());
+    config.role_effort = role
+        .as_ref()
+        .and_then(|def| def.effort.as_deref())
+        .and_then(|s| s.parse().ok());
     if lines.is_empty() {
         None
     } else {
@@ -6026,6 +6159,300 @@ mod tests {
         let dir = h.tmp.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    // ─────────── `/cd` 会话内切工作区 ───────────
+
+    /// `/cd` 用例的 harness：初始模型带脚本（`/cd` 不换模型）+ 持久会话 + 无工作区绑定。
+    async fn spawn_cd_harness(script: impl FnOnce(&MockModel) + Send + 'static) -> Harness {
+        let initial = MockModel::new("initial");
+        script(&initial);
+        spawn_app_loop_with(Box::new(initial), true, Vec::new(), |config, _tmp| {
+            config.api_base = Some("http://cd-base/v1".into());
+            config.api_key = Some("sk-cd".into());
+        })
+        .await
+    }
+
+    /// **成功**：视图 cwd / 句柄 / 工具工作区三者一致，且模型的相对路径写进新目录。
+    #[tokio::test]
+    async fn cd_switches_workspace_consistently() {
+        let mut h = spawn_cd_harness(|m| {
+            m.push_tool_call(
+                "write",
+                serde_json::json!({"path": "probe.txt", "content": "hello"}),
+            );
+            m.push_text("done");
+        })
+        .await;
+        let shared = h.tmp.0.clone();
+        let target = make_tree(&h, "other-repo");
+
+        h.requests
+            .send(Request::SetCwd {
+                path: target.display().to_string(),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let view = take_view(&mut msgs);
+        let out = output_text(&msgs);
+        assert!(
+            out.contains(&format!("cwd: {}", target.display())),
+            "应回显新工作区：{out}"
+        );
+        assert_eq!(view.cwd, target, "视图 cwd 应切到新目录");
+        assert_eq!(
+            h.worktree.get().expect("应绑到新目录").path,
+            target,
+            "句柄应同步（退出行 / meta.workspace 的取数口）"
+        );
+
+        // 工具的工作区：跑一个回合，相对路径只可能落在新目录。
+        h.requests.send(prompt("go")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        assert!(target.join("probe.txt").is_file(), "write 应落在新工作区");
+        assert!(
+            !shared.join("probe.txt").exists(),
+            "不得落在旧（共享）工作区"
+        );
+    }
+
+    /// **失败零副作用**：目录不存在 / 不是目录 ⇒ 一字不改（视图 cwd、句柄都不变）。
+    #[tokio::test]
+    async fn cd_invalid_target_keeps_state_untouched() {
+        let mut h = spawn_cd_harness(|m| m.push_text("done")).await;
+        let shared = h.tmp.0.clone();
+        let file = h.tmp.join("a-file.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        for bad in [
+            h.tmp.join("no-such-dir").display().to_string(),
+            file.display().to_string(),
+        ] {
+            h.requests
+                .send(Request::SetCwd { path: bad.clone() })
+                .await
+                .unwrap();
+            let mut msgs = collect_until_view(&mut h).await;
+            let view = take_view(&mut msgs);
+            let out = output_text(&msgs);
+            assert!(
+                out.contains("保持当前工作区不变"),
+                "失败应明说保持原样（{bad}）：{out}"
+            );
+            assert_eq!(view.cwd, shared, "失败不得改视图 cwd（{bad}）");
+            assert!(h.worktree.get().is_none(), "失败不得改句柄（{bad}）");
+        }
+    }
+
+    /// **幂等**：目标等于当前工作区 ⇒ 回 `（未变）`，不重建。
+    #[tokio::test]
+    async fn cd_same_workspace_is_a_noop() {
+        let mut h = spawn_cd_harness(|m| m.push_text("done")).await;
+        let shared = h.tmp.0.clone();
+        h.requests
+            .send(Request::SetCwd {
+                path: shared.display().to_string(),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let view = take_view(&mut msgs);
+        let out = output_text(&msgs);
+        assert!(out.contains("（未变）"), "同一目录应报未变：{out}");
+        assert_eq!(view.cwd, shared, "cwd 不变");
+        // 出站形状钉住：恰一条 `Output`（无 `SessionCleared` / `SessionResumed` 之类）。
+        assert!(
+            matches!(msgs.as_slice(), [Outbound::Output(_)]),
+            "SetCwd 的出站序列应为 [Output]（`take_view` 已取走 View）：{msgs:?}"
+        );
+    }
+
+    /// **相对路径的基准是当前工作区**（不是进程 cwd）：`sibling` 相对当前工作区解析得到。
+    #[tokio::test]
+    async fn cd_relative_path_resolves_against_current_workspace() {
+        let mut h = spawn_cd_harness(|m| m.push_text("done")).await;
+        let target = make_tree(&h, "sibling");
+        h.requests
+            .send(Request::SetCwd {
+                path: "sibling".into(),
+            })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let view = take_view(&mut msgs);
+        assert_eq!(
+            view.cwd,
+            fs_canonical(&target),
+            "相对路径应相对当前工作区解析"
+        );
+    }
+
+    /// **`meta.cwd` 仍是启动归属目录**：`/cd` 后的首个回合末不得把它写成新目录。
+    #[tokio::test]
+    async fn cd_does_not_overwrite_startup_cwd_in_meta() {
+        let mut h = spawn_cd_harness(|m| m.push_text("done")).await;
+        let shared = h.tmp.0.clone();
+        let target = make_tree(&h, "elsewhere");
+
+        h.requests
+            .send(Request::SetCwd {
+                path: target.display().to_string(),
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_view(&mut h).await;
+
+        h.requests.send(prompt("go")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+
+        let path = h.session_path.get().expect("持久会话应有路径");
+        let meta = read_meta(&path);
+        assert_eq!(
+            meta.cwd.as_deref(),
+            Some(fs_canonical(&shared).as_path()),
+            "meta.cwd 应仍是启动目录（不是 /cd 后的新目录）"
+        );
+        assert_eq!(
+            meta.workspace.as_deref(),
+            Some(target.as_path()),
+            "meta.workspace 才是当前工作区（与句柄同源）"
+        );
+    }
+
+    /// **回到共享工作区**：`/cd` 回 `default_workspace` 时句柄记 `None`（与启动期无绑定同形）。
+    #[tokio::test]
+    async fn cd_back_to_default_clears_binding() {
+        let mut h = spawn_cd_harness(|m| {
+            m.push_text("done");
+            m.push_text("done");
+        })
+        .await;
+        let shared = h.tmp.0.clone();
+        let target = make_tree(&h, "away");
+        let session = h.session_path.get().expect("持久会话应有路径");
+
+        // 先去别处，并**跑一个回合**把 `meta.workspace` 写成 away（否则下面的断言是平凡的）。
+        h.requests
+            .send(Request::SetCwd {
+                path: target.display().to_string(),
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_view(&mut h).await;
+        assert!(h.worktree.get().is_some(), "去别处应记绑定");
+        h.requests.send(prompt("go")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        assert_eq!(
+            read_meta(&session).workspace.as_deref(),
+            Some(target.as_path()),
+            "回合末 meta.workspace 应记 away"
+        );
+
+        h.requests
+            .send(Request::SetCwd {
+                path: shared.display().to_string(),
+            })
+            .await
+            .unwrap();
+        let view = take_view(&mut collect_until_view(&mut h).await);
+        assert_eq!(view.cwd, fs_canonical(&shared), "视图 cwd 应回共享工作区");
+        assert!(
+            h.worktree.get().is_none(),
+            "回共享工作区时句柄应记 None（同启动期无绑定）"
+        );
+        // 句柄只是运行期快照；`meta.workspace` 也得当场清掉 ⇒ 否则下次 `/resume` 会回旧目录。
+        assert_eq!(
+            read_meta(&session).workspace,
+            None,
+            "回共享工作区后 meta.workspace 应清掉"
+        );
+    }
+
+    /// **`/cd` 失败（目录不存在 / 不是目录）⇒ 状态一字不改，且不改写 meta**。
+    #[tokio::test]
+    async fn cd_install_failure_keeps_everything() {
+        let mut h = spawn_cd_harness(|m| m.push_text("done")).await;
+        let shared = h.tmp.0.clone();
+        let session = h.session_path.get().expect("持久会话应有路径");
+        // 先把会话落盘（跑一个回合），再看「失败不改」是否真成立。
+        h.requests.send(prompt("first")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        let meta_before = read_meta(&session);
+
+        h.requests
+            .send(Request::SetCwd {
+                path: h.tmp.join("missing").display().to_string(),
+            })
+            .await
+            .unwrap();
+        let view = take_view(&mut collect_until_view(&mut h).await);
+        assert_eq!(view.cwd, shared, "失败不得换工作区");
+        let meta_after = read_meta(&session);
+        assert_eq!(meta_after.cwd, meta_before.cwd, "失败不得改写 meta.cwd");
+        assert_eq!(
+            meta_after.workspace, meta_before.workspace,
+            "失败不得改写 meta.workspace"
+        );
+        assert!(h.worktree.get().is_none(), "失败不得改句柄");
+    }
+
+    /// **自定义角色不丢**：`/cd` 只换工作区，当前角色（含自定义）保持不变。
+    #[tokio::test]
+    async fn cd_keeps_current_role() {
+        let initial = MockModel::new("initial");
+        initial.push_text("done");
+        let mut h = spawn_app_loop_full(
+            Box::new(initial),
+            true,
+            Vec::new(),
+            |_, _| {},
+            |b| b,
+            |_| None,
+            None,
+            false,
+            false,
+            false,
+            None,
+            vec![role_def_for_test("reviewer", Some(vec!["read", "ls"]))],
+        )
+        .await;
+
+        h.requests
+            .send(Request::SetAgent {
+                name: Some("reviewer".into()),
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_view(&mut h).await;
+
+        let target = make_tree(&h, "role-dir");
+        h.requests
+            .send(Request::SetCwd {
+                path: target.display().to_string(),
+            })
+            .await
+            .unwrap();
+        let view = take_view(&mut collect_until_view(&mut h).await);
+        assert_eq!(view.cwd, target, "工作区应已切");
+        assert_eq!(
+            view.agent.current.as_deref(),
+            Some("reviewer"),
+            "`/cd` 不得把角色改回 general"
+        );
+    }
+
+    /// 读会话文件首行 meta（测试专用）。
+    fn read_meta(path: &Path) -> ys_session::SessionMeta {
+        let content = std::fs::read_to_string(path).expect("会话文件应存在");
+        let first = content.lines().next().expect("应有首行 meta");
+        serde_json::from_str(first).expect("首行应为 meta")
+    }
+
+    /// 规范化后比较（`canonicalize` 失败就原样返回）。
+    fn fs_canonical(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
     // ───────────────────────── debug 接线（Task 16）─────────────────────────

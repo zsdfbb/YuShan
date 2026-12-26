@@ -774,6 +774,38 @@ mod tests {
         ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// 测试期间摸走 `GIT_DIR` / `GIT_WORK_TREE`（Drop 时还原）：linked worktree 的 pre-push
+    /// 钩子会导出它们，沙箱 spawn 会快照父环境 ⇒ 沙箱内的 `git` 会指到调用方的仓。
+    struct GitEnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl GitEnvGuard {
+        fn take() -> Self {
+            let saved = ["GIT_DIR", "GIT_WORK_TREE"]
+                .into_iter()
+                .map(|k| {
+                    let old = std::env::var_os(k);
+                    // SAFETY: 仅测试进程内使用，并由 `env_lock()` 串行化。
+                    unsafe { std::env::remove_var(k) };
+                    (k, old)
+                })
+                .collect();
+            Self { saved }
+        }
+    }
+
+    impl Drop for GitEnvGuard {
+        fn drop(&mut self) {
+            for (k, old) in self.saved.drain(..) {
+                match old {
+                    Some(v) => unsafe { std::env::set_var(k, v) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+        }
+    }
+
     fn echo_args(script: &str) -> Vec<String> {
         vec!["-c".to_string(), script.to_string()]
     }
@@ -1350,6 +1382,9 @@ mod tests {
             std::process::Command::new("git")
                 .args(args)
                 .current_dir(cwd)
+                // 父进程导出 `GIT_DIR`（如 linked worktree 的 pre-push 钩子）会盖过 `-C` ⇒ `init` 会落到调用方的仓
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
@@ -1393,6 +1428,8 @@ mod tests {
         let Some((root, ws)) = real_worktree("launch_worktree_git") else {
             return;
         };
+        // 沙箱 spawn 快照父环境：钩子导出的 `GIT_DIR` 会把沙箱内的 git 指到调用方的仓。
+        let _git_env = GitEnvGuard::take();
         let (exec, hint) = {
             let _guard = env_lock();
             Exec::detect(&ws, Some("rw"))

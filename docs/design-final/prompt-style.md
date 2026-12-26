@@ -14,8 +14,9 @@
   **`narrate == true`** 时追加到 `tail_guidelines()` 之前：主 agent 与通用子 agent 有，
   探索子 agent 没有（它的输出由 `EXPLORE_REPORT_FORMAT` 管）。
   - 与 `slot::NARRATE` 不重叠：那条管过程叙述，这条管用词与答复形状。
-  - 内容：回答用用户的语言；结论先行、不加开场白、不复述任务；大白话 + 代码里的真名，
-    不自造名词、不用比喻；引用代码给 `path:line`。
+  - 内容：回答用用户的语言；结论先行、不加开场白、不复述任务；人类可读性第一（完整句子、
+    不堆符号与术语）；**答复里不贴代码、不给文件路径和行号、不用引用块**；大白话 + 代码里的
+    真名，不自造名词、不用比喻。
 - 重写固定文案段：`channel_section`（weixin）、`role_section`、`agents_section`、
   `skill_section` 前言、`EXPLORE_REPORT_FORMAT`、`EXPLORE_SEARCH_METHOD`、
   `SUBAGENT_LIST_DESCRIPTION`、`tail_guidelines()` 三条。
@@ -54,6 +55,21 @@
 - `slot::TODO_MAINTAIN`（`tool_prompts.rs:400`）增「不要重复渲染计划内容」。
 - `prompt.rs:1633` `main_system_prompt_body_is_byte_stable` 锚点同步为 `3484736338245789538_u64`；
   `toolset.rs` 的 `fp_tools` / `fp_parent` 未变（工具描述未改、slot 编号未动）。
+
+### 1.6 输出风格改为「人类可读性第一」（后续）
+
+- `style_guidelines()`（`prompt.rs:293`）从 4 条扩到 5 条：新增「给人看的话以人能直接读懂为
+  第一优先」与「答复里不贴代码、不写文件路径和行号、不用引用块」；**删掉**「引用代码写成
+  `path:line`」（行号对人不产生信息，且它会招来成片引用）。
+- `tail_guidelines()` 的「处理文件时把路径写清楚」改为「提到文件时说清是哪个文件，不用报
+  完整路径和行号」—— 保留「别模糊指代」，去掉「报全路径」。
+- `main_system_prompt_body_is_byte_stable` 锚点同步为 `15114857905984315001_u64`；
+  `fp_tools` / `fp_parent` 未变（工具描述未改）。
+- `channel_section`（`prompt.rs:22`）的 weixin 段同步改成「只用纯文本」口径：写清微信
+  不渲染 markdown、**任何 markdown 符号都原样显示**（`#` `*` `-` `|` `>` 与代码围栏），
+  链接会被改写成「文字 (网址)」；因此明禁标题 / 列表 / 表格 / 代码块 / 引用块 / 加粗，
+  也不写路径行号。**不碰字数上限（4000 字符）与「先给结论」。**
+- **不动**：`EXPLORE_REPORT_FORMAT` 的 `path:line — fact`（读者是父模型）；工具 guideline（给模型的操作指令，不属「给人看的输出」）。
 
 ## 2. 规模对比（`build_system_prompt` 主体，不含 `<project_context>` 与 skill 段）
 

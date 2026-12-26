@@ -1,4 +1,7 @@
 //! N11 降级路径：启动期把搜索后端侧与 web 侧两条降级提示合并成一段打到 stderr，绝不互相覆盖，也不得污染 `--json` 的 stdout 纯 JSON 流。
+// 部分助手只被 unix 限定的用例消费，Windows 上会空悬。
+#![cfg_attr(not(unix), allow(dead_code))]
+
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

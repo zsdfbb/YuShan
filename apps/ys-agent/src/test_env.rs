@@ -1,5 +1,8 @@
 //! 测试用的进程级 env 互斥与恢复：`set_var` 与并发 `getenv` 存在数据竞争（Rust 2024 因此标为 unsafe），故所有改写 env 的测试都必须走 [`env_lock`] + [`EnvRestore`]。
 
+// 部分助手只被 unix 限定的用例消费，Windows 上会空悬。
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 

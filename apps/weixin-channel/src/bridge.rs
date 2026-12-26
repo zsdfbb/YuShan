@@ -795,22 +795,27 @@ fn log_path() -> PathBuf {
 
 fn record(path: &std::path::Path, line: &str) {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // `/shell` 会把任意命令原文写进来，可能带密钥；只给本用户读。
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-    else {
+    // `/shell` 会把任意命令原文写进来，可能带密钥；unix 上只给本用户读。
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let Ok(mut file) = opts.open(path) else {
         return;
     };
     let _ = writeln!(file, "[{}] {line}", now_secs());
     // 已存在的文件不受 `mode` 影响，补一次收紧（幂等）。
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
 }
 
 fn turn_slot() -> Arc<Semaphore> {
@@ -891,15 +896,24 @@ fn spawn_poller(
     })
 }
 
+/// 退出信号：unix 上等 SIGTERM 或 SIGINT，Windows 上只有 Ctrl+C。
 async fn exit_signal() -> String {
-    use tokio::signal::unix::{SignalKind, signal};
-    let Ok(mut term) = signal(SignalKind::terminate()) else {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return "SIGINT".to_string();
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT".to_string(),
+            _ = term.recv() => "SIGTERM".to_string(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
         let _ = tokio::signal::ctrl_c().await;
-        return "SIGINT".to_string();
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => "SIGINT".to_string(),
-        _ = term.recv() => "SIGTERM".to_string(),
+        "CTRL_C".to_string()
     }
 }
 

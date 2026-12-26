@@ -4,8 +4,13 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+#[cfg(unix)]
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ys_core::Message;
@@ -14,20 +19,21 @@ use ys_protocol::{Boundary, QueueBoundarySource};
 use crate::launch::{Child, Exec, SpawnSpec, StdioTarget};
 
 #[cfg(unix)]
-use std::os::fd::AsRawFd as _;
-#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
-/// 启动包装脚本：先设写盘上限再 `exec` 用户命令（用户命令接管同一 pid ⇒ 「杀进程组」语义不变）；命令经位置参数传入，不拼进脚本体。
+/// 启动包装脚本（unix）：先设写盘上限再 `exec` 用户命令（用户命令接管同一 pid ⇒ 「杀进程组」语义不变）；命令经位置参数传入，不拼进脚本体。
+#[cfg(unix)]
 const FILE_LIMIT_SCRIPT: &str = "ulimit -f \"$1\" 2>/dev/null || true; shift; exec sh \"$@\"";
 
 /// `ulimit -f` 的块大小（字节）：POSIX 说 512、macOS 的 bash 用 1024，猜错限额差一倍 ⇒ 运行时探测一次并按进程缓存。
+#[cfg(unix)]
 fn ulimit_block_bytes() -> u64 {
     static BLOCK: OnceLock<u64> = OnceLock::new();
     *BLOCK.get_or_init(probe_ulimit_block)
 }
 
 /// 探测 `ulimit -f` 的块大小（字节）—— 探测失败时退回 POSIX 的 512。
+#[cfg(unix)]
 fn probe_ulimit_block() -> u64 {
     /// 探测用的写入块大小：必须大于任何真实块大小，否则「限额没生效」与「块本身很大」分不开。
     const PROBE_BLOCK: u64 = 64 * 1024;
@@ -72,6 +78,7 @@ pub fn kernel_write_backstop_bytes(max_output_bytes: u64) -> u64 {
 }
 
 /// 兜底字节数换算成 `ulimit -f` 的块数，至少 1 块（`0` 意为「不许写任何文件」）。
+#[cfg(unix)]
 fn kernel_write_backstop_blocks(max_output_bytes: u64) -> u64 {
     kernel_write_backstop_bytes(max_output_bytes)
         .div_ceil(ulimit_block_bytes())
@@ -525,21 +532,24 @@ impl BackgroundTasks {
         })?;
 
         // 写盘兜底交给内核（`ulimit -f`，只管失控灌盘，不表达输出上限）；限额与命令都经位置参数传入，不拼进脚本体。
-        let args = vec![
-            "-c".to_string(),
-            FILE_LIMIT_SCRIPT.to_string(),
-            "sh".to_string(),
-            kernel_write_backstop_blocks(self.limits.max_output_bytes).to_string(),
-            "-c".to_string(),
-            command.to_string(),
-        ];
+        #[cfg(unix)]
+        let args = {
+            let mut args = vec!["-c".to_string(), FILE_LIMIT_SCRIPT.to_string(), "sh".to_string()];
+            args.push(kernel_write_backstop_blocks(self.limits.max_output_bytes).to_string());
+            args.push("-c".to_string());
+            args.push(command.to_string());
+            args
+        };
+        // Windows 没有 `ulimit -f` 这种内核侧限额：直接交给 cmd，写盘兜底只靠输出上限闸门。
+        #[cfg(not(unix))]
+        let args = crate::shell::shell_args(command);
         let spec = SpawnSpec {
-            program: "sh",
+            program: crate::shell::SHELL_PROGRAM,
             args: &args,
             cwd,
-            stdio: StdioTarget::Fds {
-                stdout: file.as_raw_fd(),
-                stderr: stderr_file.as_raw_fd(),
+            stdio: StdioTarget::Files {
+                stdout: Arc::new(file),
+                stderr: Arc::new(stderr_file),
             },
         };
         let child = match exec.spawn_sync(spec) {
@@ -1183,8 +1193,11 @@ async fn kill_group_async(pid: u32) {
 #[cfg(not(unix))]
 async fn kill_group_async(_pid: u32) {}
 
+/// 这些用例靠 POSIX shell（`sh` / `fake_bin` 脚本）造夹具，故只在 unix 上编译。
 #[cfg(test)]
 mod tests {
+    #![cfg(unix)]
+
     use super::*;
 
     use ys_core::{ContentBlock, Role};

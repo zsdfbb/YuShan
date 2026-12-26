@@ -3080,6 +3080,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
  "ys-config",
 ]
 

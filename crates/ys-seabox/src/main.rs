@@ -1,4 +1,7 @@
+// 非 unix 平台没有信号，`ys-seabox` 在该平台只会报「不支持」（见 lib.rs 的平台工厂）。
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use clap::{CommandFactory, FromArgMatches};
@@ -9,11 +12,13 @@ use ys_seabox::{CommandSpec, ExitReason, Sandbox, StdioConfig};
 
 /// 当前正在执行子进程的 kill_pid（= 其进程组 id，因子进程恒 setsid()）。
 /// 仅 CLI 层使用；信号 handler 经 `AtomicI32::load` 读取（async-signal-safe）。
+#[cfg(unix)]
 static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
 
 /// SIGINT/SIGTERM 转发 handler（§6.5）：把信号转发到子进程组，然后以
 /// GNU 惯例退出（`_exit(128 + sig)`）。`kill` / `_exit` / `AtomicI32::load`
 /// 均 async-signal-safe，handler 内无锁、无堆。
+#[cfg(unix)]
 extern "C" fn forward(sig: libc::c_int) {
     let pgid = CHILD_PGID.load(Ordering::Relaxed);
     if pgid > 0 {
@@ -76,6 +81,7 @@ fn cmd_run(config: SandboxConfig, spec: RunSpec) -> anyhow::Result<()> {
     // Ctrl+C 只杀 ys-seabox 自己。CLI 层转发 SIGINT/SIGTERM 到子进程组。
     // 职责边界：只在 CLI 层，不进库（库可被多线程并发调用，全局 pgid 会串扰；
     // CodeWhale 用自己的 tokio::signal 处理）。
+    #[cfg(unix)]
     for sig in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: signal(2) 纯 syscall；handler 为 async-signal-safe 函数。
         let prev = unsafe { libc::signal(sig, forward as *const () as libc::sighandler_t) };
@@ -86,12 +92,14 @@ fn cmd_run(config: SandboxConfig, spec: RunSpec) -> anyhow::Result<()> {
 
     // 流式：spawn(Inherit)，子进程直写终端 + 交互 stdin 恢复；不走 execute 捕获。
     let mut child = sandbox.spawn(&command, StdioConfig::Inherit)?;
+    #[cfg(unix)]
     CHILD_PGID.store(child.id() as i32, Ordering::Relaxed);
 
     let status = match command.timeout {
         Some(d) => child.wait_timeout(d)?,
         None => child.wait()?,
     };
+    #[cfg(unix)]
     CHILD_PGID.store(0, Ordering::Relaxed);
 
     // 超时强制：wait_timeout 到期已 kill+reap；CLI 以 124 退出（timeout 惯例）。
@@ -102,10 +110,13 @@ fn cmd_run(config: SandboxConfig, spec: RunSpec) -> anyhow::Result<()> {
 
     // D-A1 约定：被信号杀死时以 `128+sig` 退出（signal-death 不再退化为 1）。
     // `ExitStatusExt::signal()` 在 `code()` 为 None（signal-death）时给出信号号。
+    #[cfg(unix)]
     let exit_code = status
         .code()
         .or_else(|| status.signal().map(|s| 128 + s))
         .unwrap_or(1);
+    #[cfg(not(unix))]
+    let exit_code = status.code().unwrap_or(1);
     let reason = sandbox.classify_exit(exit_code, child.blocked());
 
     match reason {

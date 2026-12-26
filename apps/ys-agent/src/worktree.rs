@@ -100,9 +100,24 @@ pub fn worktrees_dir() -> PathBuf {
     let base = if base.is_absolute() {
         base
     } else {
-        PathBuf::from("/tmp")
+        fallback_tmp()
     };
     base.join(format!("yushan-worktrees-{}", std::process::id()))
+}
+
+/// `temp_dir()` 也不是绝对路径时的最后兜底：unix `/tmp`，Windows 先看 `TEMP`/`TMP` 再看系统目录。
+#[cfg(windows)]
+fn fallback_tmp() -> PathBuf {
+    std::env::var_os("TEMP")
+        .or_else(|| std::env::var_os("TMP"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Temp"))
+}
+
+#[cfg(not(windows))]
+fn fallback_tmp() -> PathBuf {
+    PathBuf::from("/tmp")
 }
 
 /// `$HOME`（回退 `$USERPROFILE`，与 `config::Config` 的解析保持一致）。

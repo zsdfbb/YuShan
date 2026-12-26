@@ -64,7 +64,7 @@ pub struct TurnResult {
 }
 
 /// spawn 子进程，逐行读 stdout 喂 Reducer，同时读 stderr 留尾部 4KB。
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(any(not(test), not(unix)), allow(dead_code))]
 pub async fn run_turn(
     req: &TurnRequest,
     binary: &Path,
@@ -74,7 +74,7 @@ pub async fn run_turn(
 }
 
 /// 同 [`run_turn`]，可注入超时；到点杀子进程并按「无终局事件」判定。
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(any(not(test), not(unix)), allow(dead_code))]
 pub async fn run_turn_with_timeout(
     req: &TurnRequest,
     binary: &Path,
@@ -226,12 +226,37 @@ fn signal(pid: u32, sig: i32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 const TERM: i32 = 15;
-#[cfg(not(unix))]
+#[cfg(windows)]
 const KILL: i32 = 9;
 
-#[cfg(not(unix))]
+/// Windows 没有信号：`TERM` 走 `taskkill`（温和），`KILL` 加 `/F`（强杀）；返回 `false` = 进程已不在。
+#[cfg(windows)]
+fn signal(pid: u32, sig: i32) -> bool {
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("taskkill");
+    if sig == KILL {
+        cmd.args(["/F", "/PID", &pid.to_string()]);
+    } else {
+        cmd.args(["/PID", &pid.to_string()]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// 其它非 unix 平台：没有可用的进程终止手段。
+#[cfg(not(any(unix, windows)))]
+const TERM: i32 = 15;
+#[cfg(not(any(unix, windows)))]
+const KILL: i32 = 9;
+
+#[cfg(not(any(unix, windows)))]
 fn signal(_pid: u32, _sig: i32) -> bool {
     false
 }
@@ -296,7 +321,43 @@ fn is_zombie(_pid: u32) -> bool {
     false
 }
 
-#[cfg(not(unix))]
+/// Windows：等句柄可信令（进程退出）即算消失；`OpenProcess` 失败按「已不在」处理。
+#[cfg(windows)]
+async fn wait_gone(pid: u32, grace: Duration) -> bool {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        if is_gone(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Windows 的存活探测：`SYNCHRONIZE` 句柄 + 零等待（`WAIT_OBJECT_0` = 已退出）。
+#[cfg(windows)]
+fn is_gone(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    // SAFETY: 纯 syscall；句柄由本函数在返回前关闭。
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return true;
+    }
+    // SAFETY: `handle` 刚由 `OpenProcess` 取得且非空；等待 0ms。
+    let waited = unsafe { WaitForSingleObject(handle, 0) };
+    // SAFETY: 同上，句柄只关一次。
+    unsafe { CloseHandle(handle) };
+    waited == WAIT_OBJECT_0
+}
+
+/// 其它非 unix 平台：无存活探测手段，按「已消失」处理（不阻塞 `terminate_turn`）。
+#[cfg(not(any(unix, windows)))]
 async fn wait_gone(_pid: u32, _grace: Duration) -> bool {
     true
 }
@@ -305,8 +366,11 @@ async fn wait_gone(_pid: u32, _grace: Duration) -> bool {
 #[cfg(all(test, unix))]
 const STOP_TEST_GRACE: Duration = Duration::from_millis(300);
 
+// 信号与 `sh` 造夹具的用例只在 unix 上编译，其余助手在 Windows 上会空悬。
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
     use super::*;
     use crate::turn::argv::TurnRequest;
 

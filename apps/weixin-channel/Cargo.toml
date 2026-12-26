@@ -26,7 +26,6 @@ reqwest = { version = "0.12", features = ["json"] }
 unicode-segmentation = "1.13"
 # 纯 Rust，只出布尔矩阵，无图像/IO 依赖。
 qrcodegen = "1"
-libc = "0.2"
 thiserror = "2"
 aes = "0.8"
 base64 = "0.22"
@@ -34,3 +33,15 @@ md-5 = "0.10"
 heic-rs = "0.1"
 # 只要 JPEG 编码器，不拉整套格式解码器。
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# `state.rs` 的文件锁（`LockFileEx`）需要；已在本仓 `Cargo.lock` 里（reqwest 带入）。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }

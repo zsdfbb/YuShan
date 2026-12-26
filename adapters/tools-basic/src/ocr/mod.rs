@@ -674,8 +674,11 @@ fn validate(workspace: &Path, raw: &Path) -> Result<PathBuf, String> {
     Ok(image)
 }
 
+/// 这些用例靠 POSIX shell（`sh` / `fake_bin` 脚本）造夹具，故只在 unix 上编译。
 #[cfg(test)]
 mod tests {
+    #![cfg(unix)]
+
     use super::*;
 
     /// 一次性临时目录（名字含 `pid` + 进程内原子序号 ⇒ 并行安全）。

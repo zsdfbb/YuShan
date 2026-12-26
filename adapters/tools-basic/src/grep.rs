@@ -589,8 +589,11 @@ fn exit_error(label: &str, bounded: &Bounded) -> ToolResult {
     ToolResult::text(content, true)
 }
 
+/// 这些用例靠 POSIX shell（`sh` / `fake_bin` 脚本）造夹具，故只在 unix 上编译。
 #[cfg(test)]
 mod tests {
+    #![cfg(unix)]
+
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;

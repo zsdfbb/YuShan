@@ -85,13 +85,30 @@ impl SearchBackends {
 pub(crate) fn find_in_path(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
     for dir in dirs {
         for name in names {
-            let cand = dir.join(name);
-            if is_executable_file(&cand) {
-                return Some(cand);
+            for cand in candidate_paths(dir, name) {
+                if is_executable_file(&cand) {
+                    return Some(cand);
+                }
             }
         }
     }
     None
+}
+
+/// Windows 上可执行文件带后缀（`rg.exe`），`PATH` 上只存本体名 ⇒ 两种都试；其它平台就是本体。
+#[cfg(windows)]
+fn candidate_paths(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for ext in ["exe", "cmd", "bat", "com"] {
+        out.push(dir.join(format!("{name}.{ext}")));
+    }
+    out.push(dir.join(name));
+    out
+}
+
+#[cfg(not(windows))]
+fn candidate_paths(dir: &Path, name: &str) -> Vec<PathBuf> {
+    vec![dir.join(name)]
 }
 
 /// 「是文件且带可执行位」。unix 上看 `mode & 0o111`；非 unix 退化为 `is_file()`。
@@ -309,8 +326,11 @@ async fn poll_child(
     }
 }
 
+/// 这些用例靠 POSIX shell（`sh` / `fake_bin` 脚本）造夹具，故只在 unix 上编译。
 #[cfg(test)]
 mod tests {
+    #![cfg(unix)]
+
     use super::*;
     use ys_protocol::{Boundary, QueueBoundarySource};
 

@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
+// `child` 只被 `SandboxImpl::execute` 的默认实现用，而实现在非 unix 平台不存在（见平台工厂）。
+#[cfg(unix)]
 pub mod child;
 #[cfg(feature = "cli")]
 pub mod cli;
@@ -168,6 +170,18 @@ impl ExitReason {
 // ---------------------------------------------------------------------------
 // 平台工厂
 // ---------------------------------------------------------------------------
+
+/// 当前进程是否以 root 身份运行；非 unix 平台无 uid 概念，恒按 root 算（不叠加隐式 userns）。
+#[cfg(unix)]
+pub(crate) fn running_as_root() -> bool {
+    // SAFETY: geteuid(2) 无参数、不访问内存。
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn running_as_root() -> bool {
+    true
+}
 
 fn create_sandbox_impl(config: config::SandboxConfig) -> anyhow::Result<Box<dyn SandboxImpl>> {
     #[cfg(target_os = "linux")]
@@ -740,6 +754,12 @@ impl SandboxChild {
         self.inner.take_stdin()
     }
 
+    /// 关掉 stdin 写端（`Piped` 时子进程读 stdin 立即见 EOF）：unix 上 drop 写端 fd，其它平台无管道可关。
+    pub fn close_stdin(&mut self) {
+        #[cfg(unix)]
+        drop(self.take_stdin());
+    }
+
     /// 若黑名单 syscall 被 seccomp USER_NOTIF 拦截，返回 `(syscall_nr, arch)`。
     pub fn blocked(&self) -> Option<(u32, u32)> {
         self.inner.blocked()
@@ -797,7 +817,15 @@ trait SandboxImpl: Send + Sync {
     /// 默认实现：`spawn(Piped)` 后委托 [`crate::child::run_to_output`]
     ///（平台无关的 drain + 超时 + kill 组合，写一次）。
     fn execute(&self, spec: &CommandSpec) -> anyhow::Result<CommandOutput> {
-        crate::child::run_to_output(self.spawn(spec, StdioConfig::Piped)?, spec)
+        #[cfg(unix)]
+        {
+            crate::child::run_to_output(self.spawn(spec, StdioConfig::Piped)?, spec)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = spec;
+            anyhow::bail!("execute is not supported on this platform")
+        }
     }
 
     /// 将已完成命令的退出码归类为一个 [`ExitReason`]，
@@ -837,7 +865,7 @@ impl Sandbox {
         let ns = &config.namespaces;
         // D2：--cap-add 需要 userns 承载新 cap（防 cap 回灌宿主命名空间），
         // 与 pid/net 自动叠加 userns 的模式一致。
-        let effective_user = (ns.pid && !ns.user && unsafe { libc::geteuid() } != 0)
+        let effective_user = (ns.pid && !ns.user && !running_as_root())
             || config.capabilities.has_add();
         let config = if effective_user {
             let mut c = config;

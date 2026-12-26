@@ -19,7 +19,7 @@
 
 | 项 | 要求 |
 |---|---|
-| 系统 | **仅 Unix**（`flock` 与 `SIGTERM` 是 Unix 语义，非 Unix 目标编译期报错） |
+| 系统 | Unix（`flock` / `setsid` / `SIGTERM`）或 Windows（`LockFileEx` / `taskkill /T` / Ctrl+C）；见 [`docs/design-final/windows.md`](../../docs/design-final/windows.md) |
 | Rust | 1.88+ |
 | 微信 | App 8.0.70+，且已启用 **ClawBot 插件**（路径「我 → 设置 → 插件」，iOS / 安卓均有） |
 | agent | PATH 里要有 `ys-agent` —— 它是运行期依赖 |

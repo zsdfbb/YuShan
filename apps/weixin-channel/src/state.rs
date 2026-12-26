@@ -122,7 +122,80 @@ mod lock {
 
 #[cfg(not(unix))]
 mod lock {
-    compile_error!("ys-weixin-channel 仅支持 Unix");
+    //! Windows：`LockFileEx` —— 与 `flock` 同语义（打开仍成功，冲突靠锁报错）。
+
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    use super::StateError;
+
+    /// 取独占非阻塞文件锁；句柄 drop（关闭）即释放。
+    pub fn acquire(path: &Path) -> Result<File, StateError> {
+        let file = open_lock_file(path)?;
+        match lock_exclusive(&file, true) {
+            Ok(()) => Ok(file),
+            // 锁已被占用 = 另一个实例在跑（与 unix 的 EWOULDBLOCK 同义）。
+            Err(err) if is_lock_conflict(&err) => Err(StateError::Locked(path.to_path_buf())),
+            Err(err) => Err(StateError::Io(err)),
+        }
+    }
+
+    /// 不取锁，只开关文件句柄：读侧与 `run` 共存。
+    pub fn acquire_read_only(path: &Path) -> Result<File, StateError> {
+        open_lock_file(path)
+    }
+
+    /// 跨进程写互斥；阻塞等待，持有时间只够一次读改写。
+    pub fn acquire_write(path: &Path) -> Result<File, StateError> {
+        let file = open_lock_file(path)?;
+        lock_exclusive(&file, false).map_err(StateError::Io)?;
+        Ok(file)
+    }
+
+    /// 锁整个文件；`fail_fast` 时不等（已被占用则报错）。
+    fn lock_exclusive(file: &File, fail_fast: bool) -> std::io::Result<()> {
+        let mut flags = LOCKFILE_EXCLUSIVE_LOCK;
+        if fail_fast {
+            flags |= LOCKFILE_FAIL_IMMEDIATELY;
+        }
+        // SAFETY: 全零的 `OVERLAPPED` 即从偏移 0 锁整文件；句柄由 `File` 持有、调用期间有效。
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as HANDLE,
+                flags,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut OVERLAPPED::default(),
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+
+    /// `ERROR_LOCK_VIOLATION` = 别人持着锁（对应 unix 的 `EWOULDBLOCK`）。
+    fn is_lock_conflict(err: &std::io::Error) -> bool {
+        err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
+    }
+
+    fn open_lock_file(path: &Path) -> Result<File, StateError> {
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(StateError::Io)
+    }
 }
 
 pub struct StateFile {
@@ -288,6 +361,7 @@ fn create_private(path: &Path) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -357,12 +431,16 @@ mod tests {
         let back = file.read().expect("read");
         assert_eq!(json(&state), json(&back));
 
-        let mode = fs::metadata(dir.path().join(STATE_FILE))
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "权限应为 0600，实际 {mode:o}");
+        // 0600 是 unix 权限位的概念（Windows 的等价物是 ACL，不由 mode 表达）。
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(dir.path().join(STATE_FILE))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "权限应为 0600，实际 {mode:o}");
+        }
     }
 
     #[test]

@@ -38,12 +38,15 @@ pub fn resolve_policy(
 }
 
 /// 子进程标准流的接法。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum StdioTarget {
-    /// 捕获 stdout/stderr 为管道；stdin 一律接 /dev/null。
+    /// 捕获 stdout/stderr 为管道；stdin 一律接空设备。
     Piped,
-    /// 把 stdout/stderr 落到给定 fd（`bash_bg` 的落盘）；stdin 一律接 /dev/null。
-    Fds { stdout: i32, stderr: i32 },
+    /// 把 stdout/stderr 落到给定文件（`bash_bg` 的落盘）；stdin 一律接空设备。
+    Files {
+        stdout: Arc<std::fs::File>,
+        stderr: Arc<std::fs::File>,
+    },
 }
 
 /// 一条命令的规格（`program` / `args` / `cwd` / `stdio`）。
@@ -84,8 +87,11 @@ impl Child {
                 .take()
                 .map(|pipe| Box::new(pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
             Child::PlainSync(_) => None,
-            #[cfg(feature = "sandbox")]
+            #[cfg(all(feature = "sandbox", unix))]
             Child::Sandbox(child) => child.take_stdout().and_then(async_pipe),
+            // 非 unix 平台没有沙箱后端（`ys-seabox` 只支持 Linux / macOS）⇒ 不会有沙箱臂。
+            #[cfg(all(feature = "sandbox", not(unix)))]
+            Child::Sandbox(_) => None,
         }
     }
 
@@ -97,21 +103,22 @@ impl Child {
                 .take()
                 .map(|pipe| Box::new(pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
             Child::PlainSync(_) => None,
-            #[cfg(feature = "sandbox")]
+            #[cfg(all(feature = "sandbox", unix))]
             Child::Sandbox(child) => child.take_stderr().and_then(async_pipe),
+            #[cfg(all(feature = "sandbox", not(unix)))]
+            Child::Sandbox(_) => None,
         }
     }
 
-    /// 取 stdin 写端；`Exec::spawn` 已关掉沙箱臂的写端（等价 /dev/null），故沙箱臂恒为 `None`。
-    pub fn take_stdin(&mut self) -> Option<std::os::fd::OwnedFd> {
+    /// 关掉 stdin 写端（沙箱臂的 `Exec::spawn` 已先关一次，这里再调是幂等的）：子进程读 stdin 立即见 EOF。
+    pub fn close_stdin(&mut self) {
         match self {
-            Child::Plain(child) => child
-                .stdin
-                .take()
-                .and_then(|pipe| pipe.into_owned_fd().ok()),
-            Child::PlainSync(_) => None,
+            Child::Plain(child) => {
+                let _ = child.stdin.take();
+            }
+            Child::PlainSync(_) => {}
             #[cfg(feature = "sandbox")]
-            Child::Sandbox(_) => None,
+            Child::Sandbox(_) => {}
         }
     }
 
@@ -164,7 +171,7 @@ async fn poll_wait(child: &mut Child) -> std::io::Result<std::process::ExitStatu
 }
 
 /// 把沙箱 stdout/stderr 的 `OwnedFd` 包成 `AsyncRead`；注册失败时按「没有这个流」处理。
-#[cfg(feature = "sandbox")]
+#[cfg(all(feature = "sandbox", unix))]
 fn async_pipe(fd: std::os::fd::OwnedFd) -> Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> {
     AsyncPipe::new(fd)
         .ok()
@@ -172,10 +179,10 @@ fn async_pipe(fd: std::os::fd::OwnedFd) -> Option<Box<dyn tokio::io::AsyncRead +
 }
 
 /// `OwnedFd` → `AsyncRead`（`AsyncFd` 而非 `tokio::fs::File`：后者每次 read 走一次 `spawn_blocking`）。
-#[cfg(feature = "sandbox")]
+#[cfg(all(feature = "sandbox", unix))]
 struct AsyncPipe(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>);
 
-#[cfg(feature = "sandbox")]
+#[cfg(all(feature = "sandbox", unix))]
 impl AsyncPipe {
     /// 前置条件：调用点必须在 tokio runtime 上下文内（`AsyncFd` 注册需要 reactor）。
     fn new(fd: std::os::fd::OwnedFd) -> std::io::Result<Self> {
@@ -188,7 +195,7 @@ impl AsyncPipe {
 }
 
 /// 置 fd 为非阻塞（`fcntl(F_SETFL, O_NONBLOCK)`）—— `AsyncFd` 不替我们设。
-#[cfg(feature = "sandbox")]
+#[cfg(all(feature = "sandbox", unix))]
 fn set_nonblocking(fd: i32) -> std::io::Result<()> {
     // SAFETY: `fcntl(2)` 纯 syscall；fd 由调用方的 `OwnedFd` 持有，调用期间有效。
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -202,7 +209,7 @@ fn set_nonblocking(fd: i32) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(all(feature = "sandbox", unix))]
 impl tokio::io::AsyncRead for AsyncPipe {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,
@@ -399,18 +406,16 @@ fn spawn_plain_sync(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
     cmd.args(spec.args)
         .current_dir(spec.cwd)
         .stdin(std::process::Stdio::null());
-    match spec.stdio {
+    match &spec.stdio {
         StdioTarget::Piped => {
             cmd.stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
         }
-        StdioTarget::Fds { stdout, stderr } => {
-            cmd.stdout(dup_to_stdio(stdout, "stdout")?)
-                .stderr(dup_to_stdio(stderr, "stderr")?);
+        StdioTarget::Files { stdout, stderr } => {
+            cmd.stdout(dup_file_to_stdio(stdout, "stdout")?)
+                .stderr(dup_file_to_stdio(stderr, "stderr")?);
         }
     }
-    // 脱离控制终端：新会话自成进程组（组杀仍覆盖孙进程），且不能开 /dev/tty 直接写屏。
-    #[cfg(unix)]
     detach_from_terminal(&mut cmd);
     let child = cmd
         .spawn()
@@ -428,12 +433,12 @@ fn spawn_sandbox_sync(
     let command = sandbox_command(env, &spec);
     let program = spec.program.to_string();
     // `_devnull` 必须活到 spawn 返回：seabox 自己 dup 这三个 fd。
-    let (stdio, _devnull) = sandbox_stdio(spec.stdio)
+    let (stdio, _devnull) = sandbox_stdio(&spec.stdio)
         .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?;
     let mut child = sandbox
         .spawn(&command, stdio)
         .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?;
-    drop(child.take_stdin());
+    child.close_stdin();
     Ok(Child::Sandbox(child))
 }
 
@@ -450,24 +455,33 @@ fn sandbox_command(env: HashMap<String, String>, spec: &SpawnSpec<'_>) -> ys_sea
     command
 }
 
-/// `StdioTarget` → 沙箱 stdio；返回的 `File`（`/dev/null`）必须活到 spawn 返回。
-#[cfg(feature = "sandbox")]
+/// `StdioTarget` → 沙箱 stdio；返回的 `File`（空设备）必须活到 spawn 返回。
+#[cfg(all(feature = "sandbox", unix))]
 fn sandbox_stdio(
-    target: StdioTarget,
+    target: &StdioTarget,
 ) -> Result<(ys_seabox::StdioConfig, Option<std::fs::File>), String> {
     match target {
         StdioTarget::Piped => Ok((ys_seabox::StdioConfig::Piped, None)),
         // `Fd` 的 `-1` 是「不修改该标准流」= 继承 agent 的 fd 0 ⇒ stdin 必须显式给 /dev/null。
-        StdioTarget::Fds { stdout, stderr } => {
+        StdioTarget::Files { stdout, stderr } => {
+            use std::os::fd::AsRawFd as _;
             let devnull = std::fs::File::open("/dev/null").map_err(|e| e.to_string())?;
             let stdio = ys_seabox::StdioConfig::Fd {
-                stdin: std::os::fd::AsRawFd::as_raw_fd(&devnull),
-                stdout,
-                stderr,
+                stdin: devnull.as_raw_fd(),
+                stdout: stdout.as_raw_fd(),
+                stderr: stderr.as_raw_fd(),
             };
             Ok((stdio, Some(devnull)))
         }
     }
+}
+
+/// 非 unix 平台没有沙箱后端（`ys-seabox` 只支持 Linux / macOS）。
+#[cfg(all(feature = "sandbox", not(unix)))]
+fn sandbox_stdio(
+    _target: &StdioTarget,
+) -> Result<(ys_seabox::StdioConfig, Option<std::fs::File>), String> {
+    Err("sandbox is not available on this platform".to_string())
 }
 
 /// 直通路径：`tokio::process::Command`（原 `bash.rs` / `exec.rs` 的构造）。
@@ -475,22 +489,20 @@ fn spawn_plain(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
     let mut cmd = tokio::process::Command::new(spec.program);
     cmd.args(spec.args)
         .current_dir(spec.cwd)
-        // stdin 必须接 /dev/null：无路径参数时 `rg`/`grep` 从 stdin 读，而 agent 的 stdin 不保证 EOF。
+        // stdin 必须接空设备：无路径参数时 `rg`/`grep` 从 stdin 读，而 agent 的 stdin 不保证 EOF。
         .stdin(std::process::Stdio::null())
         // 兜底：`Child` 被 drop 时连带杀子进程。
         .kill_on_drop(true);
-    match spec.stdio {
+    match &spec.stdio {
         StdioTarget::Piped => {
             cmd.stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
         }
-        StdioTarget::Fds { stdout, stderr } => {
-            cmd.stdout(dup_to_stdio(stdout, "stdout")?)
-                .stderr(dup_to_stdio(stderr, "stderr")?);
+        StdioTarget::Files { stdout, stderr } => {
+            cmd.stdout(dup_file_to_stdio(stdout, "stdout")?)
+                .stderr(dup_file_to_stdio(stderr, "stderr")?);
         }
     }
-    // 脱离控制终端：新会话自成进程组（组杀仍覆盖孙进程），且不能开 /dev/tty 直接写屏。
-    #[cfg(unix)]
     detach_from_terminal(cmd.as_std_mut());
     let child = cmd
         .spawn()
@@ -516,16 +528,24 @@ fn detach_from_terminal(cmd: &mut std::process::Command) {
     }
 }
 
-/// 调用方 fd → `Stdio`：**必须 dup**，直接交出调用方的 fd 会被 `Command` 的 drop 关掉。
-fn dup_to_stdio(fd: i32, what: &str) -> Result<std::process::Stdio, ToolError> {
-    use std::os::fd::BorrowedFd;
+/// 非 unix：无会话/控制终端概念；只需确保子进程不冒出控制台窗口（piped stdio 下也不会写出屏）。
+#[cfg(windows)]
+fn detach_from_terminal(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
 
-    // SAFETY: `fd` 在本次调用期间由调用方持有有效（`Fds` 的契约）。
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    let owned = borrowed
-        .try_clone_to_owned()
-        .map_err(|e| ToolError::Execution(format!("复制 fd {fd}（{what}）失败：{e}")))?;
-    Ok(std::process::Stdio::from(std::fs::File::from(owned)))
+/// 非 unix / 非 windows：什么也不做。
+#[cfg(not(any(unix, windows)))]
+fn detach_from_terminal(_cmd: &mut std::process::Command) {}
+
+/// 文件句柄 → `Stdio`：**必须复制**（unix `dup` / windows `DuplicateHandle`），直接交出调用方的句柄会被 `Command` 的 drop 关掉。
+fn dup_file_to_stdio(file: &std::fs::File, what: &str) -> Result<std::process::Stdio, ToolError> {
+    let cloned = file
+        .try_clone()
+        .map_err(|e| ToolError::Execution(format!("复制 {what} 句柄失败：{e}")))?;
+    Ok(std::process::Stdio::from(cloned))
 }
 
 /// 沙箱路径：`Sandbox::spawn`（可能阻塞 ≤2s ⇒ 阻塞线程池）+ 立刻关掉 stdin 写端。
@@ -536,19 +556,19 @@ async fn spawn_sandbox(
     spec: SpawnSpec<'_>,
 ) -> Result<Child, ToolError> {
     let command = sandbox_command(env, &spec);
-    let target = spec.stdio;
+    let target = spec.stdio.clone();
     let program = spec.program.to_string();
     let child = tokio::task::spawn_blocking(move || -> Result<ys_seabox::SandboxChild, String> {
         // `_devnull` 必须活到 spawn 返回：seabox 自己 dup 这三个 fd。
-        let (stdio, _devnull) = sandbox_stdio(target)?;
+        let (stdio, _devnull) = sandbox_stdio(&target)?;
         sandbox.spawn(&command, stdio).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?
     .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?;
     let mut child = child;
-    // 必须先 drop 关闭 stdin 写端：`Piped` 恒建三条管道，不关写端子进程读 stdin 就挂起（等价 /dev/null）。
-    drop(child.take_stdin());
+    // 必须先关掉 stdin 写端：`Piped` 恒建三条管道，不关写端子进程读 stdin 就挂起（等价 /dev/null）。
+    child.close_stdin();
     Ok(Child::Sandbox(child))
 }
 
@@ -697,8 +717,11 @@ pub fn build_config(
     anyhow::bail!("unsupported platform: sandbox config is defined for Linux and macOS only")
 }
 
+/// 这些用例靠 POSIX shell（`sh` / `fake_bin` 脚本）造夹具，故只在 unix 上编译。
 #[cfg(test)]
 mod tests {
+    #![cfg(unix)]
+
     use std::time::Duration;
 
     use super::*;
@@ -848,11 +871,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_fds_target_dups_caller_fds() {
+    async fn plain_files_target_dups_caller_files() {
         use std::io::{Read as _, Seek as _, SeekFrom};
-        use std::os::fd::AsRawFd as _;
 
-        let dir = crate::test_support::test_dir("launch_plain_fds");
+        let dir = crate::test_support::test_dir("launch_plain_files");
         std::fs::create_dir_all(&dir).unwrap();
         let out_path = dir.join("out.log");
         let err_path = dir.join("err.log");
@@ -876,14 +898,14 @@ mod tests {
                 program: "sh",
                 args: &args,
                 cwd: &dir,
-                stdio: StdioTarget::Fds {
-                    stdout: out_file.as_raw_fd(),
-                    stderr: err_file.as_raw_fd(),
+                stdio: StdioTarget::Files {
+                    stdout: std::sync::Arc::new(out_file.try_clone().unwrap()),
+                    stderr: std::sync::Arc::new(err_file.try_clone().unwrap()),
                 },
             })
             .await
             .expect("spawn sh");
-        assert!(child.take_stdout().is_none(), "Fds 模式没有管道");
+        assert!(child.take_stdout().is_none(), "Files 模式没有管道");
         let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
             .await
             .expect("wait 超时")
@@ -1184,8 +1206,6 @@ mod tests {
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
     async fn sandbox_fds_target_stdin_is_devnull_so_reader_exits() {
-        use std::os::fd::AsRawFd as _;
-
         let dir = crate::test_support::test_dir("launch_sandbox_fds_stdin");
         std::fs::create_dir_all(&dir).unwrap();
         let (exec, hint) = {
@@ -1208,9 +1228,9 @@ mod tests {
                 program: "sh",
                 args: &args,
                 cwd: &dir,
-                stdio: StdioTarget::Fds {
-                    stdout: out_file.as_raw_fd(),
-                    stderr: err_file.as_raw_fd(),
+                stdio: StdioTarget::Files {
+                    stdout: std::sync::Arc::new(out_file.try_clone().unwrap()),
+                    stderr: std::sync::Arc::new(err_file.try_clone().unwrap()),
                 },
             })
             .expect("沙箱内 spawn_sync sh");

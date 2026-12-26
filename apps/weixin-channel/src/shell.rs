@@ -1,6 +1,5 @@
 //! `/shell` 执行器：独立进程组、整组超时、原样回传 stdout+stderr。
 
-use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -9,6 +8,15 @@ use tokio::task::JoinHandle;
 
 use crate::config::MAX_GRAPHEMES;
 use crate::render::clip_tail;
+
+/// 承载命令的 shell：unix `sh`，Windows `cmd`。
+pub const SHELL_PROGRAM: &str = if cfg!(windows) { "cmd" } else { "sh" };
+
+/// 把命令行文本变成 `-c <cmd>` / `/C <cmd>` 两个参数。
+pub fn shell_args(command: &str) -> [String; 2] {
+    let flag = if cfg!(windows) { "/C" } else { "-c" };
+    [flag.to_string(), command.to_string()]
+}
 
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -34,23 +42,15 @@ pub async fn run_shell(command: &str, cwd: &str, limit: Duration) -> String {
     if command.is_empty() {
         return REPLY_USAGE.to_string();
     }
-    let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
+    let mut cmd = tokio::process::Command::new(SHELL_PROGRAM);
+    let [flag, script] = shell_args(command);
+    cmd.arg(flag)
+        .arg(script)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // `setsid`：新会话 + 新进程组（组杀仍覆盖孙进程），且不再挂控制终端。
-    // SAFETY: 闭包在 fork 后、exec 前执行，只调 setsid(2) 一个 async-signal-safe 的纯 syscall。
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    detach_command(&mut cmd);
     let cwd = resolve_cwd(cwd);
     if !cwd.is_empty() {
         cmd.current_dir(&cwd);
@@ -76,7 +76,28 @@ pub async fn run_shell(command: &str, cwd: &str, limit: Duration) -> String {
     compose(&stdout, &stderr, status.as_ref(), timed_out, limit)
 }
 
-/// 子进程自成一个会话 + 进程组（`setsid`），负号即整组。
+/// 让子进程自成进程组（组杀能覆盖孙进程）：unix 靠 `setsid`；Windows 上没有进程组，杀树靠 `taskkill /T`。
+#[cfg(unix)]
+fn detach_command(cmd: &mut tokio::process::Command) {
+    // SAFETY: 闭包在 fork 后、exec 前执行，只调 setsid(2) 一个 async-signal-safe 的纯 syscall。
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(windows)]
+fn detach_command(cmd: &mut tokio::process::Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// 子进程自成一个会话 + 进程组（`setsid`），负号即整组；Windows 上是杀整棵进程树。
+#[cfg(unix)]
 fn kill_group(group: i32) {
     if group <= 0 {
         return;
@@ -85,6 +106,19 @@ fn kill_group(group: i32) {
     unsafe {
         libc::kill(-group, libc::SIGKILL);
     }
+}
+
+#[cfg(windows)]
+fn kill_group(group: i32) {
+    if group <= 0 {
+        return;
+    }
+    let _ = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &group.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// 等 leader 结束，在它**仍占着 pid** 时杀整组，然后才收尸。
@@ -102,14 +136,32 @@ async fn wait_and_kill_group(
     group: i32,
     limit: Duration,
 ) -> (Option<ExitStatus>, bool) {
-    let waited = tokio::task::spawn_blocking(move || wait_until_stopped(group));
-    let timed_out = tokio::time::timeout(limit, waited).await.is_err();
-    // 此刻 leader 必定未被回收（自己退出或是被杀前都是），杀组安全。
-    kill_group(group);
-    (child.wait().await.ok(), timed_out)
+    #[cfg(unix)]
+    {
+        let waited = tokio::task::spawn_blocking(move || wait_until_stopped(group));
+        let timed_out = tokio::time::timeout(limit, waited).await.is_err();
+        // 此刻 leader 必定未被回收（自己退出或是被杀前都是），杀组安全。
+        kill_group(group);
+        return (child.wait().await.ok(), timed_out);
+    }
+    // Windows 没有 waitid（不能「只探测不收尸」）：等它退出或到点，到点后按 pid 杀树。
+    #[cfg(not(unix))]
+    {
+        match tokio::time::timeout(limit, child.wait()).await {
+            Ok(status) => {
+                kill_group(group);
+                (status.ok(), false)
+            }
+            Err(_) => {
+                kill_group(group);
+                (child.wait().await.ok(), true)
+            }
+        }
+    }
 }
 
 /// 阻塞到 leader 停止但**不回收它**；已无可等子进程时直接返回。
+#[cfg(unix)]
 fn wait_until_stopped(pid: i32) {
     if pid <= 0 {
         return;
@@ -204,12 +256,21 @@ fn exit_note(status: Option<&ExitStatus>) -> Option<String> {
     }
     match status.code() {
         Some(code) => Some(format!("（退出码 {code}）")),
-        None => Some(format!("（被信号 {} 终止）", status.signal().unwrap_or(0))),
+        #[cfg(unix)]
+        None => {
+            use std::os::unix::process::ExitStatusExt;
+            Some(format!("（被信号 {} 终止）", status.signal().unwrap_or(0)))
+        }
+        #[cfg(not(unix))]
+        None => Some("（被终止）".to_string()),
     }
 }
 
+/// 这些用例靠 POSIX shell（`sh` 脚本）与 `libc::kill` 观测进程，故只在 unix 上编译。
 #[cfg(test)]
 mod tests {
+    #![cfg(unix)]
+
     use super::*;
 
     /// 僵尸也算已结束：`kill(pid, 0)` 对已被杀但未被回收的进程仍返回 0。

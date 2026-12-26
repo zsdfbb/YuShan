@@ -13,6 +13,7 @@ pub mod plugin;
 pub mod proc_group;
 pub mod proc_state;
 pub mod read;
+pub mod shell;
 pub mod view_image;
 pub mod write;
 
@@ -219,6 +220,8 @@ pub(crate) mod search {
 /// `grep` / `find` / `ls` 的测试专用助手（三个模块共用同一套临时目录/假二进制/挂起护栏约定）。
 #[cfg(test)]
 pub(crate) mod test_support {
+    #![cfg_attr(not(unix), allow(dead_code))]
+
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 

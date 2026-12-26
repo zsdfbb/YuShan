@@ -1,4 +1,7 @@
 //! 程序化入口（headless worker）的三处对外契约：`--json` 首行会话记录、`SIGTERM` 收尾、退出码三档（设计 §5，单测钉不住进程行为）。
+// 部分助手只被 unix 限定的用例消费，Windows 上会空悬。
+#![cfg_attr(not(unix), allow(dead_code))]
+
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

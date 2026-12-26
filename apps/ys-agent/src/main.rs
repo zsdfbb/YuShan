@@ -1922,6 +1922,9 @@ struct SingleTurnInputs<'a> {
     /// `SIGTERM` 监听器，由调用方在回合循环之前建好并每回合 `reborrow` 传入：每回合新建会让回合之间的信号落进没人 `recv` 的窗口而丢失。
     #[cfg(unix)]
     signal: Option<&'a mut tokio::signal::unix::Signal>,
+    /// Windows 无 `SIGTERM`：改为等 Ctrl+C（与信号同一收场方式：只投 `Abort`）。
+    #[cfg(not(unix))]
+    signal: Option<&'a mut SignalSlot>,
 }
 
 /// 建 `SIGTERM` 监听器：只在回合循环之前调一次，监听器必须活过整条链；注册失败返回 `None` 并说明到 stderr（环境问题，不影响回合）。
@@ -1942,6 +1945,27 @@ async fn recv_sigterm(signal: &mut Option<&mut tokio::signal::unix::Signal>) {
     match signal {
         Some(sig) => {
             sig.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// 非 unix 的信号槽：Windows 上只有 Ctrl+C（无 `SIGTERM`）。
+#[cfg(not(unix))]
+pub(crate) struct SignalSlot;
+
+/// 非 unix：建监听器（Ctrl+C 无须预先注册，故只当作「已启用」）。
+#[cfg(not(unix))]
+fn sigterm_listener() -> Option<SignalSlot> {
+    Some(SignalSlot)
+}
+
+/// 非 unix：等 Ctrl+C；无监听器（测试路径）时永不就绪。
+#[cfg(not(unix))]
+async fn recv_sigterm(signal: &mut Option<&mut SignalSlot>) {
+    match signal {
+        Some(_) => {
+            let _ = tokio::signal::ctrl_c().await;
         }
         None => std::future::pending::<()>().await,
     }
@@ -1999,7 +2023,6 @@ async fn run_single_turn(
         debug,
         session_id,
         turn,
-        #[cfg(unix)]
         signal,
     } = params;
     // 预算计时原点与回合耗时原点必须是同一个 `Instant::now()`，否则 `elapsed` 与 `budget_remaining` 对不上账。
@@ -2029,7 +2052,6 @@ async fn run_single_turn(
     let turn = agent.run_turn(input, agent_ports);
     tokio::pin!(turn);
     // 信号监听器要能被 `select!` 逐回合 reborrow，故此处拿可变绑定。
-    #[cfg(unix)]
     let mut signal = signal;
     // 预算计时器只触发一次并置位：`sleep_until` 对已过去的 deadline 持续 Ready ⇒ 不置位会忙等 + 重复 push `Abort`。
     let mut budget_exhausted = false;
@@ -2058,15 +2080,13 @@ async fn run_single_turn(
                     );
                 }
             }
-            // `SIGTERM` 与预算到点同一个收场方式：只投 `Abort` 让回合在轮边界收手，不退进程、不改退出码。
-            _ = async {
-                #[cfg(unix)]
-                recv_sigterm(&mut signal).await;
-                #[cfg(not(unix))]
-                std::future::pending::<()>().await;
-            }, if !signal_aborted => {
+            // `SIGTERM`（Windows 上是 Ctrl+C）与预算到点同一个收场方式：只投 `Abort` 让回合在轮边界收手，不退进程、不改退出码。
+            _ = recv_sigterm(&mut signal), if !signal_aborted => {
                 signal_aborted = true;
+                #[cfg(unix)]
                 eprintln!("SIGTERM received — aborting this turn");
+                #[cfg(not(unix))]
+                eprintln!("Ctrl+C received — aborting this turn");
                 boundary.push(Boundary::Abort);
             }
         }
@@ -2424,7 +2444,6 @@ async fn run_print_mode(
     let mut turn: u32 = 1;
     let mut input = AgentInput::text(task.as_str());
     // `SIGTERM` 监听器建在循环之前、每回合 reborrow：每回合新建会让回合之间的信号落进没人 `recv` 的窗口而丢失。
-    #[cfg(unix)]
     let mut sigterm = sigterm_listener();
 
     loop {
@@ -2447,7 +2466,6 @@ async fn run_print_mode(
                     debug: debug_handle.as_ref(),
                     session_id,
                     turn,
-                    #[cfg(unix)]
                     signal: sigterm.as_mut(),
                 },
             ),
@@ -2541,7 +2559,6 @@ async fn run_json_mode(
     let mut turn: u32 = 1;
     let mut input = AgentInput::text(task.as_str());
     // 同 `run_print_mode`：`SIGTERM` 监听器建在循环之前，逐回合 reborrow。
-    #[cfg(unix)]
     let mut sigterm = sigterm_listener();
 
     loop {
@@ -2562,7 +2579,6 @@ async fn run_json_mode(
                     debug: debug_handle.as_ref(),
                     session_id,
                     turn,
-                    #[cfg(unix)]
                     signal: sigterm.as_mut(),
                 },
             ),
@@ -5256,7 +5272,6 @@ mod tests {
                         debug: None,
                         session_id: "test-session",
                         turn: 1,
-                        #[cfg(unix)]
                         signal: None,
                     }
                 ),
@@ -5666,7 +5681,6 @@ mod tests {
                     debug: None,
                     session_id: "test-session",
                     turn: 1,
-                    #[cfg(unix)]
                     signal: None,
                 }
             ),
@@ -5784,7 +5798,6 @@ mod tests {
                         debug: None,
                         session_id: "test-session",
                         turn: 1,
-                        #[cfg(unix)]
                         signal: None,
                     }
                 ),
@@ -6311,7 +6324,6 @@ mod tests {
                         debug: None,
                         session_id: "test-session",
                         turn: 1,
-                        #[cfg(unix)]
                         signal: None,
                     }
                 ),

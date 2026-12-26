@@ -83,7 +83,7 @@ $ ys-weixin-channel login               # 终端画二维码，手机扫码
 $ ys-weixin-channel run                 # 以后再启动用这个
 ```
 
-默认不校验白名单、入站媒体落盘后把路径拼进 prompt、桥每次 spawn 都带 `--no-sandbox`、`/shell` 默认关闭。需要微信 8.0.70+ 并启用 ClawBot 插件，仅 Unix；详见 [`apps/weixin-channel/README.md`](apps/weixin-channel/README.md)。
+默认不校验白名单、入站媒体落盘后把路径拼进 prompt、桥每次 spawn 都带 `--no-sandbox`、`/shell` 默认关闭。需要微信 8.0.70+ 并启用 ClawBot 插件；详见 [`apps/weixin-channel/README.md`](apps/weixin-channel/README.md)。
 
 ## 能做什么
 

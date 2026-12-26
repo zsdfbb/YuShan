@@ -6,7 +6,6 @@ use ys_core::ToolResult;
 use ys_protocol::BoundarySource;
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec};
 
-#[cfg(unix)]
 use crate::proc_group;
 
 use crate::launch::{Child, Exec, SpawnSpec, StdioTarget};
@@ -489,16 +488,14 @@ fn take_shell_token(s: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// 尽力终止整个进程组（含孙进程），委托 [`proc_group::kill_group_async`]（本 crate 唯一实现）。
-#[cfg(unix)]
+/// 尽力终止整个进程树（含孙进程），委托 [`proc_group::kill_group_async`]（本 crate 唯一实现）。
 pub(crate) async fn kill_process_group(pid: u32) {
     proc_group::kill_group_async(pid).await;
 }
 
-/// 收场：先杀进程组（含孙进程），再杀直接子进程兜底，最后收尸组长；顺序不可颠倒（收尸后 pid 可被复用）。
+/// 收场：先杀进程树（含孙进程），再杀直接子进程兜底，最后收尸组长；顺序不可颠倒（收尸后 pid 可被复用）。
 async fn terminate(child: &mut Child, pid: u32) {
     // 沙箱臂的 `kill()` 本身就是组杀，只有直通臂需要单独补一次组杀。
-    #[cfg(unix)]
     if matches!(child, Child::Plain(_)) {
         kill_process_group(pid).await;
     }
@@ -511,9 +508,7 @@ impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "bash",
-            "通过 `sh -c` 执行 shell 命令（POSIX sh，不是用户的交互式 shell）。\
-             支持 timeout。每次调用都在 workspace 根以一个新的 shell 启动；\
-             相对路径相对它解析，`cd` 不会在调用之间保留。",
+            &crate::shell::tool_description(),
             json!({
                 "type": "object",
                 "properties": {
@@ -539,11 +534,11 @@ impl Tool for BashTool {
         // 冗余 `cd` 前缀（指向 workspace）零位移 ⇒ 剔除后再执行。
         let (effective_command, note) = plan_cd_strip(command, &self.workspace);
 
-        let args = ["-c".to_string(), effective_command.to_string()];
+        let args = crate::shell::shell_args(&effective_command);
         let mut child = self
             .exec
             .spawn(SpawnSpec {
-                program: "sh",
+                program: crate::shell::SHELL_PROGRAM,
                 args: &args,
                 cwd: &self.workspace,
                 stdio: StdioTarget::Piped,
@@ -801,8 +796,11 @@ async fn wait_for_completion(
     }
 }
 
+/// 这些用例靠 POSIX shell（`sh` / `fake_bin` 脚本）造夹具，故只在 unix 上编译。
 #[cfg(test)]
 mod tests {
+    #![cfg(unix)]
+
     use super::*;
 
     fn make_ctx() -> ToolContext<'static> {

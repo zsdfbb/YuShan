@@ -302,8 +302,10 @@ pub enum Cli {
         ///
         /// 从指定 fd 读取原始 cBPF 字节码并追加到 seccomp filter 链。
         /// 字节序必须匹配宿主机的 sock_filter 布局。
+        ///
+        /// 非 unix 平台无 fd 概念，给值即报错。
         #[arg(long, value_name = "FD")]
-        seccomp_filter_fd: Vec<std::os::fd::RawFd>,
+        seccomp_filter_fd: Vec<i32>,
 
         // ── macOS Seatbelt（仅在 macOS 生效；Linux 上给出硬错误建议）──
         /// macOS 预设：read-only | workspace-write | full-access
@@ -670,7 +672,7 @@ struct RunArgs {
     ro_bind: Vec<String>,
     tmpfs: Vec<String>,
     seccomp_deny_nr: Vec<u32>,
-    seccomp_filter_fd: Vec<std::os::fd::RawFd>,
+    seccomp_filter_fd: Vec<i32>,
     cap_add: Vec<String>,
     cap_drop: Vec<String>,
     cap_inherit: bool,
@@ -886,21 +888,27 @@ fn apply_mount_actions(mut config: SandboxConfig, actions: Vec<MountAction>) -> 
 fn apply_seccomp_flags(
     mut config: SandboxConfig,
     deny_nrs: &[u32],
-    filter_fds: &[std::os::fd::RawFd],
+    filter_fds: &[i32],
 ) -> anyhow::Result<SandboxConfig> {
     for &nr in deny_nrs {
         config = config.with_seccomp_deny_nr(nr);
     }
     for &fd in filter_fds {
-        use std::os::fd::FromRawFd;
-        // SAFETY: fd 来自 CLI 参数，用户负责确保其有效性。
-        // 转为 OwnedFd 确保读取后自动 close。
-        let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        let mut file = std::fs::File::from(owned_fd);
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes)
-            .map_err(|e| anyhow::anyhow!("failed to read seccomp BPF from fd {fd}: {e}"))?;
-        config = config.with_seccomp_filter(bytes);
+        // fd 只在 unix 上有意义（且 seccomp 本就只在 Linux 生效）。
+        #[cfg(unix)]
+        {
+            use std::os::fd::FromRawFd;
+            // SAFETY: fd 来自 CLI 参数，用户负责确保其有效性。
+            // 转为 OwnedFd 确保读取后自动 close。
+            let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+            let mut file = std::fs::File::from(owned_fd);
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut bytes)
+                .map_err(|e| anyhow::anyhow!("failed to read seccomp BPF from fd {fd}: {e}"))?;
+            config = config.with_seccomp_filter(bytes);
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("--seccomp-filter-fd {fd}: no file descriptors on this platform");
     }
     Ok(config)
 }
@@ -1005,9 +1013,9 @@ fn build_config(
 
     // --unshare-pid / --unshare-net 在非 root 下需要 user ns 来获取 CAP_SYS_ADMIN
     let pid_without_user = unshare_pid && !unshare_all && !unshare_user;
-    let need_user_for_pid = pid_without_user && unsafe { libc::geteuid() } != 0;
+    let need_user_for_pid = pid_without_user && !crate::running_as_root();
     let net_without_user = unshare_net && !unshare_all && !unshare_user;
-    let need_user_for_net = net_without_user && unsafe { libc::geteuid() } != 0;
+    let need_user_for_net = net_without_user && !crate::running_as_root();
     // --cap-add 需要 user ns 承载新增 cap（D2：防 cap 回灌宿主命名空间），root 也触发。
     let need_user_for_cap_add = !cap_add.is_empty();
     let effective_user = unshare_user

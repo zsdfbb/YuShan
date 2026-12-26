@@ -543,8 +543,11 @@ fn is_memory_plugin(plugin: &ys_tool::ToolPlugin) -> bool {
     plugin.order == ys_tools_memory::ORDER
 }
 
+// 沙箱探针在 Windows 上没有可观察结果，那份断言与变量会空悬。
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(unix), allow(dead_code, unused_variables))]
+
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1067,8 +1070,8 @@ mod tests {
         let base = unique_dir("shared_probe");
         let f = factory(&base);
         let opts = f.probe_opts(None, None, None);
-        let first = f.probe_for(&base, &opts);
-        let second = f.probe_for(&base, &opts);
+        let _first = f.probe_for(&base, &opts);
+        let _second = f.probe_for(&base, &opts);
         assert_eq!(f.probe_cache.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&base);
     }

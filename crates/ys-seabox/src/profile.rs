@@ -131,8 +131,8 @@ fn replace_placeholders(token: &str, cwd: &Path, home: Option<&Path>) -> String 
 
 /// 空白切分 `@file` 内容，支持引号、反斜杠转义、`#` 注释。
 ///
-/// 参照 GCC response-file 惯例：空白分隔 token；单/双引号成组；
-/// 反斜杠转义下一个字符；`#` 到行尾是注释。
+/// 参照 GCC response-file 惯例：空白分隔 token；单/双引号成组；`#` 到行尾是注释。
+/// 反斜杠只转义空白 / 引号 / `#` / 自身与行尾续行，其余原样保留——Windows 路径的 `\` 是分隔符。
 fn tokenize(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -416,6 +416,17 @@ mod tests {
     fn test_tokenize_escape() {
         assert_eq!(tokenize("a\\ b c"), vec!["a b", "c"]);
         assert_eq!(tokenize("a\\\\b"), vec!["a\\b"]);
+    }
+
+    /// Windows 路径的反斜杠是目录分隔符，不是转义符 —— 否则 `@C:\Users\…` 被吃成 `@C:Users…`。
+    #[test]
+    fn test_tokenize_keeps_windows_path_backslashes() {
+        assert_eq!(
+            tokenize("@C:\\Users\\me\\args.txt"),
+            vec!["@C:\\Users\\me\\args.txt"]
+        );
+        // 元字符仍可转义：尾部 `\ ` 是空格，不是分隔符。
+        assert_eq!(tokenize("--x C:\\a\\b\\ c"), vec!["--x", "C:\\a\\b c"]);
     }
 
     #[test]

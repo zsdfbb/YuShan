@@ -2,6 +2,7 @@ pub mod background;
 pub mod bash;
 pub mod bg_output;
 pub mod bg_tools;
+pub mod decode;
 pub mod edit;
 pub mod exec;
 pub mod find;
@@ -23,6 +24,7 @@ pub use background::{
 pub use bash::BashTool;
 pub use bg_output::render_completion;
 pub use bg_tools::BashBgTool;
+pub use decode::decode_output;
 pub use edit::EditTool;
 pub use find::FindTool;
 pub use grep::GrepTool;

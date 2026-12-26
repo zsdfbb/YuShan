@@ -284,8 +284,8 @@ fn with_denied_notice(
 
 /// 把 stdout 与 stderr 合并成一条文本（stdout 在前）；渲染与落盘必须用同一份字节，否则尾部对不上。
 fn combine_output(stdout: &[u8], stderr: &[u8]) -> String {
-    let stdout = String::from_utf8_lossy(stdout);
-    let stderr = String::from_utf8_lossy(stderr);
+    let stdout = crate::decode::decode_output_borrowed(stdout);
+    let stderr = crate::decode::decode_output_borrowed(stderr);
 
     let mut combined = String::new();
     if !stdout.is_empty() {
@@ -684,8 +684,8 @@ impl BashTool {
                     let (tail_err, _) = err.unwrap_or_default();
                     if !tail_out.is_empty() || !tail_err.is_empty() {
                         let mut tail = String::new();
-                        tail.push_str(&String::from_utf8_lossy(&tail_out));
-                        tail.push_str(&String::from_utf8_lossy(&tail_err));
+                        tail.push_str(&crate::decode::decode_output(&tail_out));
+                        tail.push_str(&crate::decode::decode_output(&tail_err));
                         tasks.append_output(handle, &tail);
                     }
                     let code = child.wait().await.ok().and_then(|s| s.code());

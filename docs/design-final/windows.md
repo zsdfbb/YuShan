@@ -164,3 +164,52 @@ Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ �
 - **第三轮**：只剩 2 例（`worktree_cli` 的 `create_launches_session_in_the_new_tree` / `u3_resume_restores_recorded_worktree`），
   同一根因：测试拿**原始**路径比对**未解析的 JSON 行**（路径里的 `\` 在 JSON 里双写）。
   加 `json_path()` 助手转义后再比（unix 路径无 `\` ⇒ 恒等，不改现有行为）。
+
+## 5. Windows 上用起来（启动前置 / 启动方式 / 注意事项）
+
+### 5.1 前置
+
+| 项 | 要求 | 怎么查 |
+|---|---|---|
+| 工具链 | Rust 1.88+，host `x86_64-pc-windows-msvc` | `rustc -vV` 看 `host:` |
+| 链接器 | MSVC Build Tools（`link.exe` + Windows SDK）。rustc 自己找，不在 `PATH` 也行 | `vswhere.exe -products * -property installationPath` |
+| 终端 | Windows Terminal 或能设 UTF-8 代码页的 `conhost` | — |
+| `grep` / `find` 后端 | **装 ripgrep 与 fd**：无后端时回退跑 `grep -r` / `find`，Windows 上不存在 | `rg --version` / `fd --version` |
+
+- **不需要 WSL**：二进制是原生 PE，直接双击 / PowerShell / Git Bash 都能起。
+- **不需要 `HOME`**：路径回落 `$USERPROFILE`（见 §1 的 home 目录行）。
+- Git Bash 里有 `link.exe`（`/usr/bin/link.exe`，是 `ln` 的别名）**不是** MSVC 的链接器 —— rustc 不靠 `PATH` 找链接器，所以不冲突，但别把它当成链接器。
+
+### 5.2 启动方式
+
+```console
+$ ./scripts/cargo-build.sh build --release     # 产物在 target/release/ys-agent.exe
+$ ./target/release/ys-agent.exe                   # 交互式 TUI
+$ ./target/release/ys-agent.exe -p "解释这个仓库的架构"
+$ ./target/release/ys-agent.exe --json "跑一遍测试"
+```
+
+**不经过本仓库 scripts 的安装方式**（`install.sh` 的依赖检查只认 Debian/Ubuntu 与 macOS，
+在 Git Bash 下会停在「找不到 C 链接器 cc」——那份 `cc` 检查是给 unix 用的，Windows 走 MSVC）：
+
+```console
+$ cp target/release/ys-agent.exe /path/in/PATH/ys-agent.exe
+```
+
+放到 `PATH` 里的任一目录即可（`where ys-agent` 能查到就算成了）。
+注意这是**副本**：重新构建后要再拍一次。
+
+### 5.3 注意事项
+
+- **沙箱不可用**：`ys-seabox` 只支持 Linux / macOS，Windows 上启动期打一行提示，`bash` 工具降级为直通执行。
+- **`bash` 工具跑的是 `cmd /C`**，不是 POSIX sh：`ls` / `cat` / `od` / `tr` 这些不存在，管道与引号规则也不同。
+  工具描述里会写明是 `cmd /C`。想让 agent 用 Git Bash 就跑 `cmd /C "bash.exe -c \"...\""`。
+- **控制台编码**（本轮修复）：ys-agent 启动时把控制台输出代码页切到 UTF-8（65001）；
+  子进程输出先按严格 UTF-8 解，不成再按 GBK（`encoding_rs`，覆盖 936 代码页）解。
+  ⇒ 中文不再在两边任一处变乱码。若在旧终端上看到过乱码，换 Windows Terminal。
+- **后台命令没有 `ulimit -f` 等价物**：只有输出上限闸门（超限杀进程）。
+- **只有 Ctrl+C**：没有 `SIGTERM` 处理器。
+- **TUI 差异**：状态行时间按 UTC；`Ctrl+Z` 挂起为空实现；无终端挂断看守。
+- **剪贴板**：粘贴走 `clip.exe`（读方向没有工具，用终端的 `Ctrl+Shift+V`）。
+- **`~/.yushan/` 落点不变**（`config.toml` / `sessions/` / `logs/` …），在 Git Bash 下是 `/c/Users/<name>/.yushan`。
+

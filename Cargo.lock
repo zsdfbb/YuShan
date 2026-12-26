@@ -2798,6 +2798,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
  "ys-component",
  "ys-config",
  "ys-core",
@@ -2993,6 +2994,7 @@ version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
+ "encoding_rs",
  "libc",
  "serde",
  "serde_json",

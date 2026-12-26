@@ -3914,6 +3914,8 @@ fn init_startup_paths_and_config(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 中文按 UTF-8 写到控制台；Windows 默认代码页 936(GBK) 会把它们显示成乱码。
+    set_console_utf8();
     // 模式与 `--resume` 必须在一切之前确定（决定事件消费者 / sink / 会话形态）。
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = parse_args(&argv)?;
@@ -4006,6 +4008,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         channel,
     )
 }
+
+/// 把控制台输出代码页切成 UTF-8（Windows）；失败也不影响运行。
+#[cfg(windows)]
+fn set_console_utf8() {
+    // SAFETY: 只改本进程控制台的代码页，无指针、无内存读写。
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleOutputCP(65001);
+        windows_sys::Win32::System::Console::SetConsoleCP(65001);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_console_utf8() {}
 
 /// 按模式分派：`-p` / `--json` 走一次性，其余走 TUI（`Help` / `Version` 已在 `main` 早退）。
 #[allow(clippy::too_many_arguments)]

@@ -153,7 +153,7 @@ fn find_argv(pattern: &str, path: &Path) -> Vec<String> {
 fn build_result(bounded: &Bounded, search_root: &Path, limit: usize, label: &str) -> ToolResult {
     let killed_by_us = bounded.stop != Stop::Eof;
 
-    let mut lines: Vec<String> = String::from_utf8_lossy(&bounded.stdout)
+    let mut lines: Vec<String> = crate::decode::decode_output_borrowed(&bounded.stdout)
         .lines()
         .map(|line| line.trim_end_matches('\r').trim())
         .filter(|line| !line.is_empty())
@@ -226,7 +226,7 @@ fn build_result(bounded: &Bounded, search_root: &Path, limit: usize, label: &str
 
 /// 非零退码且无结果 → 模型可见的错误结果，附 stderr 前 4 KiB。
 fn exit_error(label: &str, bounded: &Bounded) -> ToolResult {
-    let stderr = String::from_utf8_lossy(&bounded.stderr);
+    let stderr = crate::decode::decode_output_borrowed(&bounded.stderr);
     let stderr = stderr.trim();
     let content = if stderr.is_empty() {
         match bounded.code {

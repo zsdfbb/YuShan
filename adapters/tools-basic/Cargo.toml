@@ -31,3 +31,5 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # `proc_state` 的 Windows 实现（`OpenProcess` / `WaitForSingleObject`）。
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+# 把 `cmd /C` 的 GBK 输出解回文本（unix 走纯 UTF-8，不需要它）。
+encoding_rs = "0.8"

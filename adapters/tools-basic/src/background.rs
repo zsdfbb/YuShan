@@ -59,7 +59,7 @@ fn probe_ulimit_block() -> u64 {
     let Ok(output) = output else {
         return POSIX_BLOCK;
     };
-    match String::from_utf8_lossy(&output.stdout)
+    match crate::decode::decode_output_borrowed(&output.stdout)
         .trim()
         .parse::<u64>()
     {

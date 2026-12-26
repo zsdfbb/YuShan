@@ -58,8 +58,8 @@ ADR: docs/adr/0057-input-selection-and-system-clipboard.md
 两个约定：
 
 - 默认可能 **squash 成一条**；如果你的改动需要保留逐条提交历史，在 PR 描述里写明「保留提交历史」。
-- 维护者代你调整的部分，会**另起一条 commit** 或在正文里写 `Co-authored-by:` ——
-  不会把你的改动重写成维护者的。
+- 维护者代你调整的部分，会**另起一条 commit**，或在正文里写 `Co-authored-by:` ——
+  两种方式都会把你的名字记在改动上，不会重写成维护者的。
 
 无需签 CLA / DCO；你的版权归你，合入后仍可在 `git log` 里追溯到。
 

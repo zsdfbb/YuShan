@@ -15,7 +15,8 @@ use ys_tool::{Summarizer, Tool, ToolContext, ToolError, ToolResult};
 use ys_tools_basic::ReadTool;
 use ys_tools_web::{
     Backend, ChainOutcome, FETCH_MAX_BYTES, FetchedDir, Kind, MIN_SLICE, Url, WebConfig,
-    WebFetchTool, WebSearchTool, fetched_file_name, run_chain, slice_for, vet_url,
+    WebFetchTool, WebSearchConfig, WebSearchTool, fetched_file_name, render_chain_outcome_with,
+    resolve_backends, run_chain, slice_for, vet_url,
 };
 
 /// 落盘文件第 1 行，字面量抄写（不 import crate 常量）：改了它就该有一条测试变红。
@@ -567,8 +568,9 @@ async fn test_fallback_notice_lists_every_failed_backend_in_order() {
         result.content
     );
 
-    let fell_back = result
-        .content
+    // 成本行单独成段，避免与 fallback 理由同段导致「理由里不该出现胜出者」误判。
+    let (body, _) = result.content.split_once("\n\n[成本/引擎：").unwrap_or((&result.content, ""));
+    let fell_back = body
         .split_once("此前失败：")
         .unwrap_or_else(|| panic!("第三顺位胜出必须有降级说明：{}", result.content))
         .1;
@@ -2611,8 +2613,9 @@ async fn test_backend_param_failure_does_not_fall_back_to_other_backends() {
         "指定了 deepseek ⇒ 即使它失败，也不得回头打 tavily（过滤 ≠ 排序）"
     );
     assert_eq!(broken.request_count(), 1, "指定家被真的试过一次");
+    let (body, _) = result.content.split_once("\n\n[成本/引擎：").unwrap_or((&result.content, ""));
     assert!(
-        !result.content.contains("SHOULD NOT APPEAR") && !result.content.contains("tavily"),
+        !body.contains("SHOULD NOT APPEAR") && !body.contains("tavily"),
         "{}",
         result.content
     );
@@ -2782,4 +2785,100 @@ async fn test_attempt_increments_used_on_failure_and_never_refunds() {
         .unwrap()
         .used;
     assert_eq!(used, 1, "发出即计：失败不退额度");
+}
+
+/// M1/M3：元宝缺省不限（免费 2000 次后 Allow+reserve），显式 2500 则第 2501 次 Exhausted。
+#[test]
+fn test_yuanbao_free_tier_does_not_gate_and_explicit_cap_does() {
+    let now = 1_767_225_600;
+    let cfg = WebSearchConfig {
+        tavily_key: Some("t".into()),
+        yuanbao_key: Some("y".into()),
+        deepseek_key: Some("d".into()),
+        ..Default::default()
+    };
+    let backends = resolve_backends(&cfg);
+    let yuanbao = backends.iter().find(|b| b.kind == Kind::Yuanbao).unwrap();
+    let tavily = backends.iter().find(|b| b.kind == Kind::Tavily).unwrap();
+    assert_eq!(yuanbao.cap, None, "元宝缺省不限：免费用尽继续用 4 元/1000 次");
+    assert_eq!(tavily.cap, Some(1000), "Tavily 缺省 1000 硬闸不变");
+
+    let quota = ys_tools_web::Quota::new();
+    for _ in 0..2000 {
+        assert!(quota.reserve(Kind::Yuanbao, yuanbao.cap, now));
+    }
+    assert_eq!(
+        quota.verdict(Kind::Yuanbao, yuanbao.cap, now),
+        ys_tools_web::Verdict::Allow,
+        "2000 次免费后仍 Allow"
+    );
+    assert!(quota.reserve(Kind::Yuanbao, yuanbao.cap, now), "第 2001 次继续记数");
+
+    let capped = WebSearchConfig {
+        yuanbao_monthly_limit: Some(2500),
+        ..cfg
+    };
+    let yuanbao_capped = resolve_backends(&capped)
+        .into_iter()
+        .find(|b| b.kind == Kind::Yuanbao)
+        .unwrap();
+    for _ in 0..2499 {
+        quota.reserve(Kind::Yuanbao, yuanbao_capped.cap, now);
+    }
+    assert_eq!(
+        quota.verdict(Kind::Yuanbao, yuanbao_capped.cap, now),
+        ys_tools_web::Verdict::Exhausted {
+            used: 2500,
+            limit: 2500,
+            month: ys_tools_web::month_of(now),
+        },
+        "显式 2500 上限恢复硬闸"
+    );
+}
+
+/// M4：`render_chain_outcome_with` 给 Answered/Blocked/Failed 追加成本行，Aborted 不加；读数随 used 变。
+#[test]
+fn test_cost_line_reflects_live_usage_and_only_for_non_aborted_outcomes() {
+    let now = ys_tools_web::now_secs();
+    let quota = ys_tools_web::Quota::new();
+    assert!(quota.reserve(Kind::Tavily, Some(1000), now));
+    assert!(quota.reserve(Kind::Yuanbao, None, now));
+    assert_eq!(
+        quota.verdict(Kind::Yuanbao, None, now),
+        ys_tools_web::Verdict::Allow,
+        "元宝缺省不限"
+    );
+    let hit = ys_tools_web::SearchHit {
+        title: "T".into(),
+        url: "https://example.com/".into(),
+        snippet: "s".into(),
+    };
+    let answered = ChainOutcome::Answered {
+        backend: Kind::Yuanbao,
+        index: 1,
+        hits: vec![hit],
+        reasons: Vec::new(),
+    };
+    // 成本行取的是调用结束时的快照：此刻 Tavily/Yuanbao 各已用 1 次。
+    let out = render_chain_outcome_with(answered.clone(), "rust", 10, Some(&quota));
+    assert!(
+        out.content.contains(
+            "成本/引擎：tavily 免费 999/1000（无付费档）；yuanbao 免费 1999/2000（付费 4 元/1000 次）；deepseek 免费 0/0（付费 5 元/1000 次）；结果不理想可用 backend 指定别家重试"
+        ),
+        "{}",
+        out.content
+    );
+    assert!(!out.is_error);
+
+    for outcome in [
+        ChainOutcome::Blocked { reasons: vec![] },
+        ChainOutcome::Failed { reasons: vec![] },
+    ] {
+        let out = render_chain_outcome_with(outcome, "rust", 10, Some(&quota));
+        assert!(out.is_error && out.content.contains("成本/引擎："), "{}", out.content);
+    }
+    let aborted = render_chain_outcome_with(ChainOutcome::Aborted, "rust", 10, Some(&quota));
+    assert_eq!(aborted.content, "搜索被用户中止。", "中止不加成本行");
+    let plain = render_chain_outcome_with(answered, "rust", 10, None);
+    assert!(!plain.content.contains("成本/引擎："), "无 quota 快照则不渲染");
 }

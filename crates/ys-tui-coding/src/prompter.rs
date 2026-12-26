@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(
             p.calls(),
             vec![
-                "select:Select login target[deepseek,openai,search: tavily_key,search: deepseek_key,search: yuanbao_key]".to_string(),
+                "select:Select login target[deepseek,openai,search: tavily_key,search: yuanbao_key,search: deepseek_key]".to_string(),
                 "text:API key(openai)".to_string(),
             ],
             "先选 provider，再问 api_key（且带上 provider 作为提示）"
@@ -423,7 +423,7 @@ mod tests {
         assert_eq!(
             p.calls(),
             vec![
-                "select:Select login target[custom,deepseek,search: tavily_key,search: deepseek_key,search: yuanbao_key]".to_string(),
+                "select:Select login target[custom,deepseek,search: tavily_key,search: yuanbao_key,search: deepseek_key]".to_string(),
                 "text:API key(custom)".to_string(),
                 "text:API base URL(custom)".to_string(),
             ],
@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(
             p.calls(),
             vec![
-                "select:Select login target[deepseek,search: tavily_key,search: deepseek_key,search: yuanbao_key]"
+                "select:Select login target[deepseek,search: tavily_key,search: yuanbao_key,search: deepseek_key]"
                     .to_string(),
                 "text:API key(search: tavily_key)".to_string(),
             ],
@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(
             p.calls(),
             vec![
-                "select:Select login target[deepseek,search: tavily_key,search: deepseek_key,search: yuanbao_key]"
+                "select:Select login target[deepseek,search: tavily_key,search: yuanbao_key,search: deepseek_key]"
                     .to_string(),
                 "text:API key(search: yuanbao_key)".to_string(),
             ],

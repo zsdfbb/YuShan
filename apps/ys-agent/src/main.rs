@@ -3429,7 +3429,7 @@ fn print_init_report(report: &init::Report) {
         init::Report::Created { path, options } => {
             println!("wrote {}", path.display());
             println!(
-                "  [websearch] 填入 tavily_key / deepseek_key / yuanbao_key 之一即可用 websearch"
+                "  [websearch] 填入 tavily_key / yuanbao_key / deepseek_key 之一即可用 websearch"
             );
             println!("  {options} 条其余可选项以注释列出，取消行首 `#` 即生效");
         }

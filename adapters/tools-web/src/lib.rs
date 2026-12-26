@@ -438,14 +438,30 @@ fn home_fetched_dir() -> Option<PathBuf> {
     Some(home.join(".yushan").join("fetched"))
 }
 
-/// 次档：`<temp_dir>/yushan-fetched-<pid>`；用 `std::env::temp_dir()` 而非硬编码 `/tmp`，目录名带 pid 使其不可预测。
+/// 次档：`<temp_dir>/yushan-fetched-<pid>`；目录名带 pid 使其不可预测。
 fn temp_fetched_dir() -> Option<PathBuf> {
-    let base = std::env::temp_dir();
-    // `TMPDIR` 被设成相对路径时 `temp_dir()` 会**原样返回**它 —— 同样缺一不可。
+    let base = temp_base()?;
+    // 相对路径一律拒（会落进用户仓库）。
     if !base.is_absolute() {
         return None;
     }
     Some(base.join(format!("yushan-fetched-{}", std::process::id())))
+}
+
+#[cfg(not(windows))]
+fn temp_base() -> Option<PathBuf> {
+    Some(std::env::temp_dir())
+}
+
+/// Windows 的 `temp_dir()` 会把相对 `TEMP`/`TMP` 按 CWD 补成绝对（下面的 `is_absolute` 就失效了）⇒ 先看原始值。
+#[cfg(windows)]
+fn temp_base() -> Option<PathBuf> {
+    Some(
+        std::env::var_os("TEMP")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("TMP").filter(|v| !v.is_empty()))
+            .map_or_else(std::env::temp_dir, PathBuf::from),
+    )
 }
 
 /// 目录不存在则自建；返回是否**可用**。失败（含路径上是普通文件）即 `false`。

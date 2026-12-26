@@ -77,6 +77,11 @@ impl Drop for Sandbox {
     }
 }
 
+/// TOML 基本字符串字面量（转义反斜杠与引号）。
+fn toml_str(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// 写隔离 HOME 的 `~/.yushan/config.toml`：`[paths]` 落点 + `[logging].debug`；`凭证` 可选。
 fn write_config(sb: &Sandbox, debug: DebugEnv, creds: Option<&str>) {
     let dir = sb.home.join(".yushan");
@@ -94,10 +99,10 @@ fn write_config(sb: &Sandbox, debug: DebugEnv, creds: Option<&str>) {
         })
         .unwrap_or_default();
     let toml = format!(
-        "{provider}[paths]\nworktrees = \"{}\"\nsessions = \"{}\"\nlogs = \"{}\"\n\n{debug_line}",
-        sb.trees.display(),
-        sb.sessions.display(),
-        sb.logs.display(),
+        "{provider}[paths]\nworktrees = {}\nsessions = {}\nlogs = {}\n\n{debug_line}",
+        toml_str(&sb.trees.to_string_lossy()),
+        toml_str(&sb.sessions.to_string_lossy()),
+        toml_str(&sb.logs.to_string_lossy()),
     );
     std::fs::write(dir.join("config.toml"), toml).unwrap();
 }
@@ -267,8 +272,20 @@ fn create(sb: &Sandbox, name: &str) -> (PathBuf, String) {
     (created_path(&stderr), stderr)
 }
 
+/// `canonicalize` 但去掉 Windows 的 `\\?\` 逐字前缀（git 不认它，两边字面也合不上）。
 fn canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    #[cfg(windows)]
+    {
+        if let Some(rest) = p.to_string_lossy().strip_prefix(r"\\?\") {
+            let rest = rest.strip_prefix(r"UNC\").map_or_else(
+                || rest.to_string(),
+                |unc| format!(r"\\{unc}"),
+            );
+            return PathBuf::from(rest);
+        }
+    }
+    p
 }
 
 // N1 —— create <name> 建树 + 建分支

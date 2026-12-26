@@ -1508,6 +1508,9 @@ mod tests {
     }
 
     /// 子进程**真的收到了字节**，且 stdin 被关（否则工具永远等 EOF）。
+    ///
+    /// 夹具靠 `sh` 转发 stdin（Windows 的 `more` 按控制台宽度分页、中文还可能因代码页乱码）⇒ 只 unix。
+    #[cfg(unix)]
     #[test]
     fn test_spawn_writer_feeds_child_stdin_and_closes_it() {
         let dir = std::env::temp_dir().join(format!(
@@ -1520,15 +1523,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("got.txt");
-        let ok = if cfg!(windows) {
-            spawn_writer(
-                "cmd",
-                &["/C", &format!("more > {}", out.display())],
-                "剪贴板内容 abc",
-            )
-        } else {
-            spawn_writer("sh", &["-c", &format!("cat > {}", out.display())], "剪贴板内容 abc")
-        };
+        let ok = spawn_writer("sh", &["-c", &format!("cat > {}", out.display())], "剪贴板内容 abc");
         assert!(ok, "spawn 应成功");
 
         // 子进程是异步的：等文件写出内容（最多 2s），不 sleep 一个固定值。

@@ -521,7 +521,9 @@ mod tests {
 
         // 走真实子命令入口，而不是在测试里手调 open_shared；状态目录经 `[weixin].state_dir` 指向临时目录。
         let cfg = dir.path().join("config.toml");
-        std::fs::write(&cfg, format!("[weixin]\nstate_dir = \"{}\"\n", dir.path().display()))
+        // Windows 路径的反斜杠在 TOML 基本字符串里是转义符 ⇒ 必须双写（否则「非法转义」⇒ 配置整份读不进）。
+        let state_dir = dir.path().to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(&cfg, format!("[weixin]\nstate_dir = \"{state_dir}\"\n"))
             .expect("写 config.toml");
         let cfg_args = vec!["--config".to_string(), cfg.display().to_string()];
 

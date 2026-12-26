@@ -39,7 +39,7 @@ shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换
   `bash` 工具的 `program` 与 `-c` 参数一律经它生成，不再有第二处硬编码 `sh`。
   unix 侧的描述文案与适配前**逐字相同**（`apps/ys-agent/src/toolset.rs::prefix_fingerprint_is_anchored_and_stable` 的锚点）。
 - **`proc_group.rs` 跨平台化**：`kill_group` 分 unix / Windows 两支，`kill_group_async` 两支共用；
-  `bash.rs::terminate`、`exec.rs::run_bounded` 的组杀调用不再挂 `#[cfg(unix)]`。
+  `bash.rs::terminate`、`exec.rs::run_bounded`、`background.rs::kill_group` 的三处组杀调用都不再挂 `#[cfg(unix)]`。
 - **`StdioTarget::Fds { stdout: i32, stderr: i32 }` → `Files { stdout: Arc<File>, stderr: Arc<File> }`**：
   裸 fd 只在 unix 有意义。改文件句柄后两条直通路径用同一个 `dup_file_to_stdio`（内部 `File::try_clone`）。
   `background.rs` 的落盘因此不再需要 `as_raw_fd`。
@@ -101,6 +101,9 @@ Windows 上表现为：`Ctrl+Z` 无动作、无挂断看守、状态行时间按
 `ys-config` 的 `$HOME` → `$USERPROFILE` 回退早已存在（`paths.rs::default_root`）；`tools-web` / `tools-memory` 的
 `0600` 收紧各有 `cfg(unix)` 分支，Windows 上空实现。
 
+`tools-web::temp_fetched_dir` 的「相对临时目录一律拒」在 Windows 上靠 `is_absolute()` 挡不住：那里的 `std::env::temp_dir()`
+会按当前目录把相对的 `TEMP`/`TMP` 补成绝对路径，故它先读原始环境变量（`temp_base()`）。
+
 ### 2.7 `scripts/`
 
 **未改动**。函数名 lint 只把 `#[cfg(test)] mod` 认作测试块（`#[cfg(all(test, unix))]` 不算），
@@ -134,10 +137,15 @@ Windows 上表现为：`Ctrl+Z` 无动作、无挂断看守、状态行时间按
 按平台重写（不跳过）的同口径用例：
 `app_loop::{run_shell_nonzero_exit_still_records_output, run_shell_empty_output_still_emits_output, cleaning_one_session_does_not_kill_another_session}`
 （`sleep` → `ping -n`、「挂住」命令与退出码命令按平台取）、`ys-tui-coding` 的 `restore_sequence`（鼠标捕获 / 键盘增强在 Windows 上走 winapi 而非 ANSI，只 unix 断言转义序列）、
-`spawn_writer` 的夹具 shell、`tools-web` 的临时目录环境变量（`TMPDIR` vs `TEMP`/`TMP`）。
+`tools-web` 的临时目录环境变量（`TMPDIR` vs `TEMP`/`TMP`）。
+`ys-tui-coding::test_spawn_writer_feeds_child_stdin_and_closes_it` 是 unix-only：夹具靠 `sh` 转发 stdin（Windows 的 `more` 按控制台宽度分页、中文还会因代码页乱码）。
 
 工具表指纹锚按平台分两份（`apps/ys-agent/src/toolset.rs::FP_TOOLS_ANCHOR` / `FP_PARENT_ANCHOR`）：
 Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ 同一份锚不可能两边都对。
+
+**把路径写进 `config.toml` 的夹具一律要转义反斜杠**（`toml_str`）：Windows 路径含 `\`，未转义时 TOML 报「非法转义」⇒ 整份配置读不进，
+表现为 `No model configured` / 「找不到会话」这类误导性错误。同理跨平台的「绝对路径」断言不能用 `/tmp/…`（Windows 上无盘符 ⇒ `is_absolute()` 为假）。
+测试里的 `canonicalize` 助手要去 `\\?\` 逐字前缀（同 `worktree.rs::strip_verbatim`）：否则拼出的路径 git 不认。
 
 ## 4. 回归口径
 
@@ -147,5 +155,9 @@ Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ �
   `spawn_test::spawn_setup_failure_no_leak` 在并行负载下会因 2s 握手超时偶发失败，单跑通过。
 - **Windows**：`cargo check --target x86_64-pc-windows-msvc --workspace --all-targets` 零错误零警告。
   复现需先装 target（`rustup target add x86_64-pc-windows-msvc`），无需 MSVC 链接器 —— `cargo check` 只做类型检查。
-- **Windows 测试**：真机上跑 `cargo test --workspace --no-fail-fast`，初次 98 例失败已逐条修完（产品级 11 处 + 夹具 30 余处，见 §2 与 §3.1）；
+- **Windows 测试**：真机上跑 `cargo test --workspace --no-fail-fast`。第一轮 98 例失败已修完，第二轮剩 25 例（又修 5 处，见下）：
+  `background.rs` 的 `kill_group` 在非 unix 是空实现（`proc_group` 早已跳平台，却漏了这一层封装 ⇒ 后台进程杀不掉）；
+  `tools-web::temp_fetched_dir` 在 Windows 靠 `is_absolute()` 挡不住相对 `TEMP`（`temp_dir()` 会按 CWD 补成绝对 ⇒ 改成先看原始环境变量）；
+  `worktree_cli` 的 `config.toml` 路径未转义反斜杠 + 测试 `canonical` 助手带 `\\?\` 前缀；
+  `weixin-channel/src/main.rs` 测试的 `state_dir` 同理；`spawn_writer` 夹具改回 unix-only。
   修后未再在 Windows 上复跑（待真机确认）。

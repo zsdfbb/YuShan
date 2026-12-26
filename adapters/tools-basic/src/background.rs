@@ -1176,22 +1176,14 @@ fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
 }
 
 /// 杀整个进程组 —— 与 `bash` / `exec` 共用同一份内核（本 crate 内只有这一份实现）。
-#[cfg(unix)]
 fn kill_group(pid: u32) {
     crate::proc_group::kill_group(pid);
 }
 
-#[cfg(not(unix))]
-fn kill_group(_pid: u32) {}
-
 /// [`kill_group`] 的异步外壳：fork 进阻塞线程池，不占 runtime 工作线程。
-#[cfg(unix)]
 async fn kill_group_async(pid: u32) {
     crate::proc_group::kill_group_async(pid).await;
 }
-
-#[cfg(not(unix))]
-async fn kill_group_async(_pid: u32) {}
 
 /// 这些用例靠 POSIX shell（`sh` / `fake_bin` 脚本）造夹具，故只在 unix 上编译。
 #[cfg(test)]

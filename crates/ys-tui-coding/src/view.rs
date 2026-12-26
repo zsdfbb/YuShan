@@ -217,7 +217,7 @@ pub struct CodingView {
 pub struct LoopView {
     /// 间隔的显示串（`5m` / `2h`）。
     pub interval: String,
-    /// `None` = 正在跑回合；`Some` = 空闲，给的是**相对时长**（不是钟点：`Instant → 本地时间` 需要时区偏移，而那个函数是 `pub(crate)`）。
+    /// `None` = 正在跑回合；`Some` = 空闲，给的是**相对时长**（不是钟点：`Instant → 本地时间` 需要时区偏移，本 crate 不提供那个换算）。
     pub next_label: Option<String>,
 }
 

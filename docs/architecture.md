@@ -731,7 +731,7 @@ TUI 起屏后 stderr/stdout 会冲掉整屏，故按**时机**三分（解 revie
 **运行读数不上人读出口**（ADR-0067）：每回合的 `turn=… rounds=… tpr_x100=…` 这类
 定形行**只**落 debug（`ev="run_reading"`）与 bench（`bench-summary.json`）。
 `-p` / `--json` 的调用方要的是结果，TUI 用户要的是对话 —— 三模式都不打印它。
-TUI 展示的是**现在几点**（状态行尾段 `HH:MM`，本地时区）与**会话开了多久**
+TUI 展示的是**会话开了多久**
 （`Ns / NmMs / NhMm`）；`/status` 另给 `duration`（存活）与 `executed`（Σ 回合实际
 占用）两个口径。
 
@@ -878,7 +878,7 @@ app 先发 `Outbound::RequestStarted`，TUI 据此点亮在飞位（`command_in_
   `StopReason` 使用 `completed` / `max rounds` / `cancelled` / `truncated` / `no output`，
   未来变体由通配分支显示 `unknown`；TUI 与退出 scrollback 共用这一格式。
 - **状态行**：**末尾**恒为状态标记（回合中 `⏳ Working·` 按 300ms 节拍前进，暂停态 `⏸ Ready`），
-  其前为 `agent · model · ↑↓tokens · N 轮 · 时长 · HH:MM`，窄屏**从尾部剥**，标记段在任何宽度下都不剥；
+  其前为 `角色名 · model · ↑↓tokens · 时长`，窄屏**从尾部剥**，标记段在任何宽度下都不剥；
   回合中在其前再插 `第 N 轮` / `本回合 Ns` 两个进度段。
 - **输入区**：多行（`Shift/Alt+Enter` 换行、`Enter` 提交）；启用 bracketed paste（`Event::Paste`
   原样 `insert_str`）；`InputBuffer.cursor` 是 **char 索引**，退格走字节边界求区间再 `replace_range`

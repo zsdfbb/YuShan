@@ -93,7 +93,7 @@ ys-protocol ──► ys-tui-coding ──► apps/ys-agent
 ```
 
 主循环**按需重绘**：没有状态变化就不画帧，空闲时不再 20 fps 无条件重绘，只剩
-50 ms 一次的 `poll` 与 1 Hz 的状态行（`HH:MM` / 会话秒数）刷新。终端挂断由
+50 ms 一次的 `poll` 与 1 Hz 的状态行（会话秒数）刷新。终端挂断由
 `#[cfg(unix)]` 看守线程独立监测（见 ADR-0069）。
 
 | 信道 | 类型 | 方向 | 目的地 / 消费时机 | 容量 |
@@ -312,8 +312,8 @@ provider 把思考内联在 `delta.content` 的 `<think>`/`<thinking>`/`<reasoni
 给出不同留白。
 
 **状态行**：**末尾**恒为状态标记（回合中 `⏳ Working·`，暂停态 `⏸ Ready`），其前为
-`agent X · model · [loop] · [goal] · ↑↓tokens · 缓存 N% · N 轮 · 时长 · HH:MM`，窄屏**从尾部剥**
-（钟点 → 时长 → 轮数 → tokens → goal → loop → model → agent）；**标记段在任何宽度下都不剥**
+`X · model · [loop] · [goal] · ↑↓tokens · 缓存 N% · 时长`，窄屏**从尾部剥**
+（时长 → tokens → goal → loop → model → agent）；**标记段在任何宽度下都不剥**
 （宽度只够它时整条只剩它）。窄屏剥段时在标记段之前补 `…`。
 回合中在 `↓ 有新内容` 之后插两个进度段（`第 N 轮`、`本回合 Ns`），它们在剥除顺序里排在
 tokens 之前。`⏳` 是宽字符、`⏸` 是窄字符。
@@ -1015,7 +1015,7 @@ N11 卡顿观感、Chat 去边框后的整体观感、库对「4 空格缩进式
 | `fg` | 正文：`md::render` 给**行级无色**的行补 span 前景（行级已有色的不补，见下）；用户消息正文、`Error:` 正文、定义列表、表格表头与单元格；状态行的 model 与 `↑↓` token 段；四处框（Chat / Input / 侧栏三格 / 浮层）的**标题文字** |
 | `accent` | markdown 标题（h1–h6）与数学（行内 / 块）；状态行标记段（回合中）；Input 边框（回合中）；Running 侧栏边框（有子任务在跑）；浮层边框 |
 | `code` | 行内码、围栏代码块；模态选择器的筛选框在**已输入**时的查询文本；工具行的**工具名** |
-| `muted` | 引用、系统行、**回合摘要行的文字**、`md` 中行级上 `muted` 的行（引用 / 标题属性 / 前沿元数据等，span 不自行补 `fg`）、状态行的次要段（空闲标记段、轮数、时长、钟点、`缓存 -`、`压缩`）与分隔符、行动块（思考 + 工具摘要）、表格框线、列表标记、脚注、HTML、标题属性、前沿元数据、图片占位、选择器占位 / 计数、空态占位、侧栏空态边框、**Chat 顶线**、**空闲 Input 边框**、**空输入占位文案**、**Chat 顶线右侧滚动注记**、状态行被剥段时的 `…` |
+| `muted` | 引用、系统行、**回合摘要行的文字**、`md` 中行级上 `muted` 的行（引用 / 标题属性 / 前沿元数据等，span 不自行补 `fg`）、状态行的次要段（空闲标记段、时长、`缓存 -`、`压缩`）与分隔符、行动块（思考 + 工具摘要）、表格框线、列表标记、脚注、HTML、标题属性、前沿元数据、图片占位、选择器占位 / 计数、空态占位、侧栏空态边框、**Chat 顶线**、**空闲 Input 边框**、**空输入占位文案**、**Chat 顶线右侧滚动注记**、状态行被剥段时的 `…` |
 | `user` | 用户消息前缀 `> `；状态行的 `agent X` 段 |
 | `ok` | 工具成功标记 `✓`；**回合摘要行的成功符号**（`StopReason::Completed`）；状态行的 `✓ 提示` 段与高命中率（≥ 80%）`缓存 N%` 段 |
 | `warn` | GFM alert 的 `Important` / `Warning`；**回合摘要行的 `⚠` / `∅` 符号**（`MaxRounds` / `NoOutput`）；状态行的 `↓ 有新内容` 与低命中率 `缓存 N%` 段 |
@@ -2468,10 +2468,10 @@ send(out_tx, Outbound::View(base.clone())).await
 ## 22. `/status` 的 websearch 月度用量行 — as-built（ADR-0086）
 
 - `CodingView.search_quota: Vec<SearchQuotaEntry>`（`crates/ys-tui-coding/src/view.rs`）：
-  `SearchQuotaEntry { name: String, used: u32, limit: Option<u32> }`（`limit: None` 渲染成 `∞`）。
+  `SearchQuotaEntry { name: String, used: u32, limit: Option<u32>, free_limit: u32, price_per_1k: Option<u32> }`（`limit: None` 渲染成 `∞`）。
   与 `search_backends` 同款「中性结构体放 TUI 侧、app 侧映射」——`ys-tui-coding` 仍不依赖 `tools-web`/`ys-runtime`。
 - `commands::search_quota_line(view) -> Option<String>`：**空则整行省略**（没配后端不时出空行）；
-  有则 `websearch  tavily 137/1000 · deepseek 4/∞ · yuanbao 12/2000 (UTC month)`，插在 `cwd` 行与 `agent` 行之间。
+  有则 `websearch  tavily 137/1000 · yuanbao 12/∞ (免费 2000) (4 元/1000) · deepseek 4/∞ (5 元/1000) (UTC month)`，插在 `cwd` 行与 `agent` 行之间。
 - 数据来源（`apps/ys-agent/src/view.rs::search_quota_rows(web, cfg)`）：`Quota::snapshot(now)` 给 `used`，
   `resolve_backends(cfg.websearch())` 给已配后端与 `cap`（即 `/status` 只列已配后端、顺序即链序）。
 - `build_view` 的签名**不变**（17 处既有测试零改动，`search_quota` 落中性的 `Vec::new()`）；

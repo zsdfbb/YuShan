@@ -61,8 +61,8 @@ fn websearch_config_keys_are_a_frozen_release_contract() {
         fields,
         vec![
             "tavily_monthly_limit",
-            "deepseek_monthly_limit",
-            "yuanbao_monthly_limit"
+            "yuanbao_monthly_limit",
+            "deepseek_monthly_limit"
         ],
         "额度键表顺序即链序（发布契约）"
     );
@@ -95,7 +95,7 @@ fn empty_config_yields_empty_chain() {
     );
 }
 
-/// 契约：链序逐字 Tavily → DeepSeek → Yuanbao，完全由 `TABLE` 决定。
+/// 契约：链序逐字 Tavily → Yuanbao → DeepSeek，完全由 `TABLE` 决定。
 #[test]
 fn chain_order_puts_tavily_first() {
     let cfg = WebSearchConfig {
@@ -107,7 +107,7 @@ fn chain_order_puts_tavily_first() {
 
     let kinds: Vec<Kind> = resolve_backends(&cfg).into_iter().map(|b| b.kind).collect();
 
-    assert_eq!(kinds, [Kind::Tavily, Kind::Deepseek, Kind::Yuanbao]);
+    assert_eq!(kinds, [Kind::Tavily, Kind::Yuanbao, Kind::Deepseek]);
 }
 
 /// 契约：两个工具名逐字 `websearch` / `webfetch`；改名会让 app 侧 `prompt_for` 返回 `None` 而编译与既有测试全绿。

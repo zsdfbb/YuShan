@@ -267,7 +267,7 @@ $ ys-agent worktree remove feat-a          # 删树（分支保留）
 | `[compaction]` | `trigger_ratio` / `keep_ratio` 压缩比例 |
 | `[model_retry]` | `max_attempts` / `base_delay_ms` / `max_delay_ms` |
 | `[model_timeout]` | `connect_secs` / `idle_secs` |
-| `[websearch]` | 搜索后端：`deepseek_key` / `tavily_key` / `yuanbao_key`；月度上限：`tavily_monthly_limit`（缺省 1000）/ `deepseek_monthly_limit`（缺省 0 = 不限）/ `yuanbao_monthly_limit`（缺省 2000），`0` = 不限 |
+| `[websearch]` | 搜索后端：`tavily_key` / `yuanbao_key` / `deepseek_key`；月度上限：`tavily_monthly_limit`（缺省 1000）/ `yuanbao_monthly_limit`（缺省 0 = 不限，免费 2000 次后 4 元/1000 次）/ `deepseek_monthly_limit`（缺省 0 = 不限，5 元/1000 次），`0` = 不限 |
 
 - **未知段 / 键原样保留**（如 `[mcpServers.*]`），注释也保留（`toml_edit` 单键编辑）。
 - 一条非法值只丢弃该条并记一行日志，不会让整份配置失效。
@@ -285,7 +285,7 @@ $ ys-agent init --config /tmp/x/config.toml
 
 它做两件事：
 
-- **文件不存在**：写出模板——`[websearch]` 三个空 key（`tavily_key` / `deepseek_key` / `yuanbao_key`，空串 = 未配置、
+- **文件不存在**：写出模板——`[websearch]` 三个空 key（`tavily_key` / `yuanbao_key` / `deepseek_key`，空串 = 未配置、
   行为与缺键等价，补上任意一个即可用 websearch），其余每一项可配置项都以注释行列出（`# key = 默认值`，
   取消行首 `#` 即生效）。模板的默认值取自代码常量，不是手抄。
 - **文件已存在**：只补缺失的 `[websearch]` 键 + 缺失的可选项注释行，**绝不覆盖已有值**；
@@ -297,18 +297,20 @@ $ ys-agent init --config /tmp/x/config.toml
 
 ```toml
 [websearch]
-deepseek_key = "sk-…"
 tavily_key = "tvly-…"
 yuanbao_key = "…"
-# 月度上限（UTC 自然月；0 = 不限；缺省 1000 / 0 / 2000）
+deepseek_key = "sk-…"
+# 月度上限（UTC 自然月；0 = 不限；缺省 1000 / 0 / 0）
 # tavily_monthly_limit = 1000
+# yuanbao_monthly_limit = 0
 # deepseek_monthly_limit = 0
-# yuanbao_monthly_limit = 2000
 ```
 
 月度用量与 429 冷却记在同目录的 **`websearch-quota.json`**（0600）；超限跳过那家、继续链上的下一家
-（tavily 用尽自然落 DeepSeek）。`websearch` 工具可选 `backend` 参数（`tavily` / `deepseek` / `yuanbao`）
-指定只打一家；`/status` 的 `websearch` 行显示本月用量。
+（tavily 免费 1000 次用尽落元宝；元宝免费 2000 次用尽后继续用 4 元/1000 次的元宝，而非更贵的
+5 元/1000 次 DeepSeek）。`websearch` 工具可选 `backend` 参数（`tavily` / `yuanbao` / `deepseek`）
+指定只打一家；结果尾部 `[成本/引擎：…]` 行给各家免费剩余与单价，效果不好可用 `backend` 换一家；
+`/status` 的 `websearch` 行显示本月用量。
 
 各自配置才进链，彼此独立、不互斥；一个都没配时 `websearch` 仍留在工具表里，
 调用期返回明确的「未配置后端」错误（工具面恒定，不会时有时无）。

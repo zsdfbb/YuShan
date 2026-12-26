@@ -23,7 +23,7 @@
 未知段/键与注释由 `toml_edit` 单键编辑原样保留；一条非法值只丢该条 + 落日志（不整份报错）。
 
 **`[websearch]` 三个月度额度键（ADR-0086，2026-12-22）**：`tavily_monthly_limit`（缺省 1000）/
-`deepseek_monthly_limit`（缺省 0 = 不限）/ `yuanbao_monthly_limit`（缺省 2000）；`0` = 不限。
+`yuanbao_monthly_limit`（缺省 0 = 不限；免费 2000 次后 4 元/1000 次）/ `deepseek_monthly_limit`（缺省 0 = 不限；5 元/1000 次）；`0` = 不限。
 解析走 `sanitize_uint(min = 0)`（负数 / 小数 / 字符串只丢该条），进 `WebSearchConfig` → `Backend.cap`。
 三键只在 `init` 模板的**注释块**里列出（`LIMIT_SPECS`，形如 `# tavily_monthly_limit = 1000`，并提示贴进
 已有的 `[websearch]` 段）——**绝不进生效行**（否则 `init` 后默认变 `= 0` 即全不限）。`ConfigPaths.quota` =
@@ -74,7 +74,7 @@ set_log_dir / set_worktrees_root → Config::from_paths → set_debug_config([lo
 默认启动**不会**生成 `config.toml`；只有显式 `ys-agent init` 才写。位置：`main.rs` 的 `Mode::Init`，
 与 `--help` / `--version` 同一早退点（不建 runtime、不读凭证、不写日志，无凭证也能跑）。
 
-- **文件不存在**：写出模板（0600）：`[websearch]` 三个 **空** key（`tavily_key` / `deepseek_key` / `yuanbao_key`，空串 = 未配置，行为与缺键等价）+ 两块注释：
+- **文件不存在**：写出模板（0600）：`[websearch]` 三个 **空** key（`tavily_key` / `yuanbao_key` / `deepseek_key`，空串 = 未配置，行为与缺键等价）+ 两块注释：
   顶层键排在文件最前（`# >>> yushan init: 顶层键 … # <<<`）、分组可选项排在末尾（`…: 分组`）——
   这个位置是**必须的**：顶层键的 `# key = v` 若落在文件末尾，取消注释后会变成最后一个 `[section]` 的键。
    模板默认值全部取自代码常量（`CompactPolicy::default()` / `ModelRetryConfig::default()` / `DEFAULT_*`），不手抄。

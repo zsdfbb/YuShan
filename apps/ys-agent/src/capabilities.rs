@@ -301,7 +301,7 @@ pub fn set_websearch(
     }
 }
 
-/// 当前搜索后端链的可读串（`tavily → deepseek → yuanbao`；空链 ⇒ `(none)`）。
+/// 当前搜索后端链的可读串（`tavily → yuanbao → deepseek`；空链 ⇒ `(none)`）。
 fn chain_text(web: &ys_tools_web::WebConfig) -> String {
     let names: Vec<&str> = web
         .backends()

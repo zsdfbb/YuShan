@@ -61,8 +61,8 @@ use std::sync::{Arc, RwLock};
 use reqwest::Client;
 
 pub use crate::backends::{
-    BACKEND_NAMES, KEY_SPECS, LIMIT_SPECS, LimitSpec, MAX_LIMIT, MIN_LIMIT, SearchHit, kind_slug,
-    key_field, parse, plan, resolve_backends,
+    BACKEND_NAMES, COST_SPECS, CostSpec, KEY_SPECS, LIMIT_SPECS, LimitSpec, MAX_LIMIT, MIN_LIMIT,
+    SearchHit, cost_spec, kind_slug, key_field, parse, plan, resolve_backends,
 };
 pub use crate::convert::{SKIP_TAGS, html_to_markdown};
 pub use crate::fetch::{
@@ -81,7 +81,7 @@ pub use crate::quota::{
 };
 pub use crate::search::{
     CHAIN_BUDGET, ChainOutcome, MIN_SLICE, SNIPPET_MAX_CHARS, WebSearchTool, render_chain_outcome,
-    run_chain, slice_for,
+    render_chain_outcome_with, run_chain, slice_for,
 };
 pub use crate::store::{SweepStats, fetched_file_name, sweep, write_fetched};
 pub use reqwest::Url;
@@ -117,8 +117,8 @@ impl Kind {
 pub const DEFAULT_TAVILY_MONTHLY_LIMIT: u32 = 1000;
 /// DeepSeek 月度配额缺省值（`0` = 不限；付费后端默认不封顶）。
 pub const DEFAULT_DEEPSEEK_MONTHLY_LIMIT: u32 = 0;
-/// 元宝月度配额缺省值（免费额度 2000 次/月）。
-pub const DEFAULT_YUANBAO_MONTHLY_LIMIT: u32 = 2000;
+/// 元宝月度请求上限（缺省 `0` = 不限；免费 2000 次后按 4 元/1000 次计费，显式设值才封顶）。
+pub const DEFAULT_YUANBAO_MONTHLY_LIMIT: u32 = 0;
 
 /// `config.toml` 的 `[websearch]` 段（**搜索后端的唯一配置源**）。字段全可选，未给 = 那家不进链。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -133,7 +133,7 @@ pub struct WebSearchConfig {
     pub tavily_monthly_limit: Option<u32>,
     /// DeepSeek 月度请求上限（缺省 0 = 不限）。
     pub deepseek_monthly_limit: Option<u32>,
-    /// 元宝月度请求上限（缺省 2000；`Some(0)` = 不限）。
+    /// 元宝月度请求上限（缺省 0 = 不限；免费 2000 次后按 4 元/1000 次计费）。
     pub yuanbao_monthly_limit: Option<u32>,
 }
 
@@ -939,13 +939,13 @@ mod tests {
         assert_eq!(web.degraded_hint(), None, "链非空且 client 可用 ⇒ 无提示");
     }
 
-    /// `KEY_SPECS` 由 `TABLE` 派生：三项、顺序即链序（Tavily → DeepSeek → Yuanbao）。
+    /// `KEY_SPECS` 由 `TABLE` 派生：三项、顺序即链序（Tavily → Yuanbao → DeepSeek）。
     #[test]
     fn test_key_specs_derived_from_table() {
         let fields: Vec<&str> = KEY_SPECS.iter().map(|s| s.field).collect();
         assert_eq!(
             fields,
-            vec!["tavily_key", "deepseek_key", "yuanbao_key"],
+            vec!["tavily_key", "yuanbao_key", "deepseek_key"],
             "键表必须由 TABLE 派生（顺序即链序）"
         );
         assert!(

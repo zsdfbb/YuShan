@@ -39,7 +39,7 @@ const DRAG_TICK: Duration = Duration::from_millis(16);
 /// Working 动画节拍。
 const TICK_INTERVAL: Duration = Duration::from_millis(300);
 
-/// 按需重绘的帧调度：只有「该画了」才让 [`event_loop`] 画一帧（状态行含 `HH:MM` 与会话时长 ⇒ **秒数变化本身就是帧到期的理由**）。
+/// 按需重绘的帧调度：只有「该画了」才让 [`event_loop`] 画一帧（状态行含会话时长 ⇒ **秒数变化本身就是帧到期的理由**）。
 struct FrameSchedule {
     dirty: bool,
     last_status_second: u64,
@@ -71,7 +71,7 @@ impl FrameSchedule {
     }
 }
 
-/// 当前墙钟秒数 —— 状态行 `HH:MM` / 会话时长的刷新判据。
+/// 当前墙钟秒数 —— 状态行会话时长的刷新判据。
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2117,7 +2117,7 @@ mod tests {
         assert!(!sched.frame_due(1000), "画完即清，回到空闲");
     }
 
-    /// 秒数变化本身到期 —— 状态行的 `HH:MM` 与会话秒数靠它刷新。
+    /// 秒数变化本身到期 —— 状态行的会话秒数靠它刷新。
     #[test]
     fn test_frame_schedule_second_change_is_due() {
         let mut sched = FrameSchedule::new(1000);

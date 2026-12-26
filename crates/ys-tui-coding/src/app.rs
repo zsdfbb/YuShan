@@ -74,8 +74,6 @@ pub struct App {
     pub current_round: Option<u32>,
     /// 本轮正文（`TranscriptLine::Assistant`）落在 transcript 的哪一槽 —— **按轮边界归并**（provider 可能在正文中途插 `reasoning_content`，按末尾类型归并会把一条消息画成两段）；`RoundStarted` / `ToolCall` / 回合结算 / 重放都清成 `None`。
     pub(crate) live_text_slot: Option<usize>,
-    /// 覆盖状态行的「现在时间」（`HH:MM`）；`Some` 只给测试用（否则断言依赖跑测试时几点与机器时区）。
-    pub clock_now: Option<String>,
     /// assistant 渲染产物缓存 + 流式节流状态；`RefCell` 因 `layout.rs` 走 `&App`（单线程单借用，清空只损失 CPU 不改输出）。
     pub(crate) md_cache: std::cell::RefCell<crate::cache::RenderCache>,
     /// transcript 的**视窗化布局**记忆（逐条目记折行行数，`RefCell` 因帧路径走 `&App`）。
@@ -131,7 +129,6 @@ impl App {
             working_dot: 0,
             current_round: None,
             live_text_slot: None,
-            clock_now: None,
             md_cache: std::cell::RefCell::new(crate::cache::RenderCache::default()),
             layout: std::cell::RefCell::new(crate::layout::TranscriptLayout::default()),
             selection: crate::selection::Selection::default(),

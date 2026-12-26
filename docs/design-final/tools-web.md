@@ -73,7 +73,7 @@ DeepSeek 的三份 fixture：`deepseek_ok.json`（正常 `results`）、`deepsee
 代码里**无任何动态选择**（不按延迟、不按成功率、不随机、不并行竞速）。顺序：
 
 ```
-Tavily → DeepSeek → 元宝（Yuanbao）
+Tavily → 元宝（Yuanbao） → DeepSeek
 ```
 
 **三家都需 key**：官方 API 要求 `Authorization: Bearer`（元宝走服务 API KEY 方式）；未配 key 的行在**构造期**剔除 ⇒ **零配置用户的链为空** ⇒ `degraded_hint` 那句「未配置任何搜索后端」**可达**。
@@ -112,21 +112,23 @@ yuanbao_key = "sk-…"
   `month != 当月` 即视 `used = 0`（惰性归零，无定时任务）。
 - **状态**（`quota.rs`）：`Quota`（`Mutex<[Entry; 3]>`，按 `Kind` 下标；不 `HashMap`）挂 `WebConfig.quota: Arc<Quota>`，
   随 clone 共享（子 agent 共享同一本账）；**时钟一律是 `now: u64` 参数**（`run_chain` 入口取一次），本模块不读 `SystemTime`。
-- **限额配置**：`[websearch]` 三键 `tavily_monthly_limit`（缺省 1000）/ `deepseek_monthly_limit`（缺省 0 = 不限）/
-  `yuanbao_monthly_limit`（缺省 2000）；`0` = 不限。解析进 `WebSearchConfig` → `Backend.cap: Option<u32>`（`0` ⇒ `None`）；
-  上限随 `set_search_config` 热替换。
+- **限额配置**：`[websearch]` 三键 `tavily_monthly_limit`（缺省 1000 硬闸）/ `yuanbao_monthly_limit`（缺省 0 = 不限；免费 2000 次后按 4 元/1000 次计费，显式设值才封顶）/
+  `deepseek_monthly_limit`（缺省 0 = 不限；5 元/1000 次）；`0` = 不限。解析进 `WebSearchConfig` → `Backend.cap: Option<u32>`（`0` ⇒ `None`）；
+  上限随 `set_search_config` 热替换。成本档由 `backends.rs::COST_SPECS` 派生（`free_limit` / `price_per_1k`）。
 - **闸门**（`run_chain`）：每家用 `verdict`（读，规划切片）→ `reserve`（原子重检 + `used += 1`，**在 `.await` 之前**且不持锁）；
   发出即计，失败 / 超时 / 429 不退；`plan` 是纯函数且在 `reserve` 之前（失败不计次）。
 - **429 冷却**：`FetchError::Status { status, url, retry_after }`，仅 429 读 `Retry-After`（只认非负整数秒；缺省 60s；
   封顶 3600s）→ `settle` 写 `cooldown_until = now + min(wait, 3600)`；冷却期内该家零请求。
   非 429 不冷却。
-- **`backend` 参数**：schema 多一个可选 `backend`（enum 由 `TABLE` 派生）：`tavily` / `deepseek` / `yuanbao`（大小写无关）。
+- **`backend` 参数**：schema 多一个可选 `backend`（enum 由 `TABLE` 派生）：`tavily` / `yuanbao` / `deepseek`（大小写无关）。
   合法值 ⇒ `focus_chain` 只留该家（**过滤而非排序**：指定家失败也不回落其它家）；非法值 ⇒ `ToolError::InvalidInput`；
   合法但未配 key ⇒ `is_error` 文本点名 `websearch.<key>` 与已配清单；指定家仍受配额 / 冷却闸约束（不绕闸）。
 - **换 key 归零**：`set_search_config` 比较旧 / 新链同一 `kind` 的 `key`（不等且任一 `Some`）⇒ `quota.reset(kind)`；
   **同 key 重写不归零**（含只改额度键）。
-- **`/status` 用量行**：`CodingView.search_quota: Vec<SearchQuotaEntry { name, used, limit: Option<u32> }>`；
-  **有已配后端才出现**，渲染 `websearch  tavily 137/1000 · deepseek 4/∞ · yuanbao 12/2000 (UTC month)`。
+- **`/status` 用量行**：`CodingView.search_quota: Vec<SearchQuotaEntry { name, used, limit, free_limit, price_per_1k }>`；
+  **有已配后端才出现**，渲染 `websearch  tavily 137/1000 · yuanbao 12/∞ (免费 2000) (4 元/1000) · deepseek 4/∞ (5 元/1000) (UTC month)`。
+- **结果成本行**：`render_chain_outcome_with` 对 `Answered` / `Blocked` / `Failed` 追加 `[成本/引擎：…]`（按链序给免费剩余与单价，并提示可用 `backend` 换一家）；
+  `Aborted` 与参数错误不加；`ToolSpec` 只放静态成本句，不随用量漂移。
 - **失败去向**：`persist` 在 `spawn_blocking` 里写（不阻塞 worker）；失败走 `WebConfig::with_logger` 注入的 logger
   （未注入即静默；`tools-web` 绝不 print）。装配点：`main.rs` 的 `assemble_startup` 接 `.with_quota_path(paths.quota.clone())`。
 
@@ -293,8 +295,8 @@ yuanbao_key = "sk-…"
 `Authorization: Bearer <key>`），复用 `backends.rs::bearer()`；标准方式（`wsa.tencentcloudapi.com` + TC3-HMAC-SHA256）
 **未接入**：仓库 `Cargo.lock` 无 `hmac`/`sha2`，引入签名需新依赖且与现有 Bearer 形态不同。
 
-**位置与顺序**：`TABLE` 末行 `{Kind::Yuanbao, endpoint: YUANBAO_ROOT, key_field: "yuanbao_key"}`，
-链序 `Tavily → DeepSeek → 元宝`。该行仅在配置 key 时进链，未配时构造期剔除，故「零配置 ⇒ 链为空」不变。
+**位置与顺序**：`TABLE` 第二行 `{Kind::Yuanbao, endpoint: YUANBAO_ROOT, key_field: "yuanbao_key"}`，
+链序 `Tavily → 元宝 → DeepSeek`。该行仅在配置 key 时进链，未配时构造期剔除，故「零配置 ⇒ 链为空」不变。
 
 **请求**：`POST /SearchPro`，`Authorization: Bearer <key>`，body `{Query, Cnt, NeedContent: false}`。
 `limit` 先统一 clamp 到 `MIN_LIMIT..=MAX_LIMIT`（`1..=20`），再经 `yuanbao_cnt` 向上取最小合法档

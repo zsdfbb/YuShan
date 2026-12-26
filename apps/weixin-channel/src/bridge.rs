@@ -1776,6 +1776,8 @@ mod tests {
     }
 
     /// 卡住的 agent 必须在 limit 内被剪断，否则它一直占着回合槽。
+    // 夹具用 `sh` + `chmod` 造慢脚本，Windows 上无 sh。
+    #[cfg(unix)]
     #[tokio::test]
     async fn ping_times_out_instead_of_hanging() {
         let script = slow_agent();
@@ -1798,6 +1800,8 @@ mod tests {
     }
 
     /// 由子进程写并 chmod：本进程持着可写 fd 时，别的线程 fork 会把 fd 继承下去，exec 撞 ETXTBSY。
+    // 同上：`sh` 造脚本。
+    #[cfg(unix)]
     fn slow_agent() -> PathBuf {
         use std::io::Write as _;
         let dir = tmp_dir("ping-slow");

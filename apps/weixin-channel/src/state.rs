@@ -260,6 +260,8 @@ impl StateFile {
             let _ = fs::remove_file(&tmp);
             return Err(err.into());
         }
+        // 目录 fsync 只在 unix 有意义：Windows 上 `File::open(dir)` 本身就会被拒。
+        #[cfg(unix)]
         File::open(dir)?.sync_all()?;
         Ok(())
     }

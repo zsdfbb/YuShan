@@ -683,6 +683,8 @@ mod tests {
     fn illegal_name_char_dir_is_skipped_with_diagnostic() {
         let root = temp_dir("illegal_name");
         write_role(&root, "bad name", GOOD);
+        // 制表符在 Windows 文件名里非法 ⇒ 这一半只在 unix 上成立。
+        #[cfg(unix)]
         write_role(&root, "tab\tname", GOOD);
 
         let (roles, diags) = scan(std::slice::from_ref(&root));
@@ -693,6 +695,7 @@ mod tests {
                 .any(|d| d.contains("bad name") && d.contains("已跳过")),
             "须点名该目录并说明已跳过：{diags:?}"
         );
+        #[cfg(unix)]
         assert!(
             diags
                 .iter()

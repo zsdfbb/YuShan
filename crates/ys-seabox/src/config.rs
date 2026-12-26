@@ -680,11 +680,18 @@ impl CapabilityConfig {
 /// ```
 pub fn expand_tilde(s: &str) -> String {
     if s.starts_with("~/") || s == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = home_dir() {
             return s.replacen('~', &home.to_string_lossy(), 1);
         }
     }
     s.to_string()
+}
+
+/// 家目录：`$HOME`，Windows 上回退 `$USERPROFILE`（Windows 不设 `HOME`）。
+fn home_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
 }
 
 // ---------------------------------------------------------------------------

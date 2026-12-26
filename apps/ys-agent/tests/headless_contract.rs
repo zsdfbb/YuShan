@@ -60,16 +60,21 @@ impl Roots {
     }
 }
 
+/// TOML 基本字符串字面量（转义反斜杠与引号）。
+fn toml_str(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// 写隔离 HOME 的 `~/.yushan/config.toml`：`[providers.custom]` 指 mock + `[paths]` 落点 + `[logging].debug`。
 fn write_config(roots: &Roots, api_base: &str, debug: bool) {
     let dir = roots.home.join(".yushan");
     std::fs::create_dir_all(&dir).unwrap();
     let toml = format!(
         "[providers.custom]\napi_base = \"{api_base}\"\napi_key = \"test-key\"\nmodel = \"test-model\"\n\n\
-         [paths]\nlogs = \"{}\"\nsessions = \"{}\"\n\n\
+         [paths]\nlogs = {}\nsessions = {}\n\n\
          [logging]\ndebug = {debug}\n",
-        roots.logs_dir.display(),
-        roots.sessions_dir.display(),
+        toml_str(&roots.logs_dir.to_string_lossy()),
+        toml_str(&roots.sessions_dir.to_string_lossy()),
     );
     std::fs::write(dir.join("config.toml"), toml).unwrap();
 }

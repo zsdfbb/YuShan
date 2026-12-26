@@ -27,3 +27,7 @@ ys-seabox = { path = "../../crates/ys-seabox", default-features = false, optiona
 [target.'cfg(unix)'.dependencies]
 # 直通 spawn 的 `setsid`、沙箱臂的 `fcntl`、进程存活探测都要它（不随 feature 开关）。
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# `proc_state` 的 Windows 实现（`OpenProcess` / `WaitForSingleObject`）。
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

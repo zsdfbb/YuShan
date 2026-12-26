@@ -6391,6 +6391,15 @@ mod tests {
         pids: Vec<u32>,
     }
 
+    /// 平台的「挂住 N 秒」命令：Windows 没有 `sleep`，用 `ping -n`（每次约 1 秒）。
+    fn sleep_command(secs: u32) -> String {
+        if cfg!(windows) {
+            format!("ping -n {} 127.0.0.1 > nul", secs + 1)
+        } else {
+            format!("sleep {secs}")
+        }
+    }
+
     impl BgCleanup {
         fn new(tasks: &Arc<BackgroundTasks>) -> Self {
             Self {
@@ -6402,7 +6411,8 @@ mod tests {
 
         /// 用真进程（而不是替身）才能断言「进程存在性」—— 替身只能证明「我们记的账变了」。
         fn start(&mut self, session: &str) -> (ys_tools_basic::BgHandle, u32) {
-            self.start_with(session, "sleep 300")
+            let command = sleep_command(300);
+            self.start_with(session, &command)
         }
 
         /// 起一条**真实**的后台命令（命令可定制）—— 返回 `(句柄, pid)`。
@@ -6446,12 +6456,9 @@ mod tests {
 
     /// 问内核，不问注册表 —— 注册表的状态是「我们自己记的账」。
     fn process_alive(pid: u32) -> bool {
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("kill -0 {pid} 2>/dev/null"))
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+        use ys_tools_basic::proc_state::{ProcState, proc_state};
+        // 僵尸仍占着 pid（要先收尸才算消失）；探测失败也保守当作活着。
+        !matches!(proc_state(pid), ProcState::Gone)
     }
 
     /// 被 SIGKILL 的进程要先被**收尸**才从进程表消失（僵尸仍占着 pid，`kill -0` 对它照样成功）⇒ 每轮先让注册表收尸再探活。
@@ -6656,7 +6663,12 @@ mod tests {
         let session = slot.get();
         let mut cleanup = BgCleanup::new(&tasks);
         // 命令自己跑完 ⇒ 之后只剩「僵尸」与「被收尸」两种状态。
-        let (_handle, pid) = cleanup.start_with(&session, "sleep 0.3");
+        let short = if cfg!(windows) {
+            "ping -n 1 127.0.0.1 > nul".to_string()
+        } else {
+            "sleep 0.3".to_string()
+        };
+        let (_handle, pid) = cleanup.start_with(&session, &short);
 
         let mut reaped = false;
         for _ in 0..100 {
@@ -8944,6 +8956,16 @@ mod tests {
     }
 
     /// 非零退出：`BashTool` 把它包成 `Ok(is_error: true)`，正文末行是退码行 —— 这类「命令自己失败」必须与「工具故障」（`Err` ⇒ `run_shell_error_text`）措辞区分，否则模型会把前者误报成「工具挂了」。
+    /// 退出码 3 的命令：unix `sh -c 'exit 3'`，Windows `cmd /C "exit /b 3"`（同一个 shell 语义）。
+    fn nonzero_command() -> &'static str {
+        if cfg!(windows) { "exit /b 3" } else { "sh -c 'exit 3'" }
+    }
+
+    /// 成功且无输出的命令。
+    fn silent_command() -> &'static str {
+        if cfg!(windows) { "rem" } else { "true" }
+    }
+
     #[tokio::test]
     async fn run_shell_nonzero_exit_still_records_output() {
         let model = MockModel::new("mock");
@@ -8951,7 +8973,7 @@ mod tests {
 
         h.requests
             .send(Request::RunShell {
-                command: "sh -c 'exit 3'".into(),
+                command: nonzero_command().into(),
             })
             .await
             .unwrap();
@@ -8978,7 +9000,7 @@ mod tests {
 
         h.requests
             .send(Request::RunShell {
-                command: "true".into(),
+                command: silent_command().into(),
             })
             .await
             .unwrap();
@@ -8992,7 +9014,8 @@ mod tests {
         );
         let text = last_session_text(&h);
         assert_eq!(
-            text, "true\n\n",
+            text,
+            format!("{}\n\n", silent_command()),
             "会话消息应保留空输出分段（命令跑过但没输出）：{text:?}"
         );
     }

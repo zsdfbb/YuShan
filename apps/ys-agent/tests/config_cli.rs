@@ -123,7 +123,9 @@ fn config_flag_derives_all_paths_and_never_writes_home() {
     // 空断言防线：日志/诊断确实落在了 `--config` 的父目录里。
     let derived = files_under(&roots.config_dir);
     assert!(
-        derived.iter().any(|f| f.starts_with("logs/")),
+        derived
+            .iter()
+            .any(|f| f.starts_with("logs/") || f.starts_with("logs\\")),
         "日志落点应随 `--config` 父目录派生；实际：{derived:?}"
     );
 }

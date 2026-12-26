@@ -914,18 +914,30 @@ pub(crate) mod tests {
         assert_ne!(fp_tools, 0);
         assert_ne!(fp_prompt, 0);
         // 工具表指纹锚：任何工具名 / 描述 / schema 改动都会变化（它会平移模型看到的前缀），故须显式更新让 diff 暴露漂移；`fp_prompt` 含临时目录不入锚。
+        // 锚按平台分：Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ 指纹不同。
         assert_eq!(
-            fp_tools, 0x842b10a8818041a3u64,
+            fp_tools, FP_TOOLS_ANCHOR,
             "工具表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
         // 父表指纹锚：覆盖基础 11 元 + 追加段，补上 `fp_tools` 对追加段 schema 漂移的静默盲区（新值随 `subagent_async` 的 `agent` 字段契约）。
         assert_eq!(
-            fp_parent, 0x693cd06ac06bf83fu64,
+            fp_parent, FP_PARENT_ANCHOR,
             "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// 工具表指纹锚（unix：bash 描述为 `sh -c`）。
+    #[cfg(not(windows))]
+    const FP_TOOLS_ANCHOR: u64 = 0x842b10a8818041a3;
+    #[cfg(windows)]
+    const FP_TOOLS_ANCHOR: u64 = 5222550521636683877;
+    /// 父表指纹锚。
+    #[cfg(not(windows))]
+    const FP_PARENT_ANCHOR: u64 = 0x693cd06ac06bf83f;
+    #[cfg(windows)]
+    const FP_PARENT_ANCHOR: u64 = 835197042946768293;
+
     /// 追加段常量本身：6 项且顺序为设计值（与父表真实 push 序列同源的锚留给 assembly 测试）。
     #[test]
     fn appended_tool_names_match_design_order() {

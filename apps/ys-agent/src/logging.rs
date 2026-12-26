@@ -229,7 +229,10 @@ mod tests {
 
         // 无 HOME 且无槽 ⇒ None，而不是 `./yushan.log`。
         // SAFETY: 同上。
-        unsafe { std::env::remove_var("HOME") };
+        unsafe {
+            std::env::remove_var("HOME");
+            std::env::remove_var("USERPROFILE");
+        }
         assert_eq!(default_log_path(), None);
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -199,6 +199,8 @@ impl MockServer {
     }
 
     /// 已收到的 `/chat/completions` 请求体（按顺序）。
+    /// 只在 unix 的压缩用例里被调用（Windows 上该用例被平台限定）。
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn chat_bodies(&self) -> Vec<String> {
         self.chat_bodies.lock().unwrap().clone()
     }
@@ -862,6 +864,8 @@ fn write_baseline_golden() {
 
 // T7：压缩覆盖
 
+// 单个 argv 100 KB 超 Windows 命令行上限（32767 字符）。
+#[cfg(unix)]
 #[test]
 fn t7_compaction_and_turn_usage_appear_together() {
     // 窗口要容得下固定开销（system prompt + 工具表：工作区在仓内时还会带上 AGENTS.md）。

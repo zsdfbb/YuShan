@@ -56,8 +56,8 @@ fn write_config(roots: &Roots, extra: &str) {
     let dir = roots.home.join(".yushan");
     std::fs::create_dir_all(&dir).unwrap();
     let body = format!(
-        "[paths]\nsessions = \"{}\"\n\n[logging]\ndebug = false\n\n{extra}",
-        roots.sessions_dir.display()
+        "[paths]\nsessions = {}\n\n[logging]\ndebug = false\n\n{extra}",
+        toml_str(&roots.sessions_dir.to_string_lossy())
     );
     std::fs::write(dir.join("config.toml"), body).unwrap();
 }

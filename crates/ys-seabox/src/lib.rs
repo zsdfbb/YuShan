@@ -456,9 +456,14 @@ pub fn sandbox_applicable() -> bool {
             .status()
             .is_ok_and(|s| s.success())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         true
+    }
+    // 其它平台（Windows 等）没有沙箱后端：`from_config` 会直接 bail，此处必须一致报不可用。
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
     }
 }
 

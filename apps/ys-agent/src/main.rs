@@ -4857,9 +4857,12 @@ mod tests {
         let _guard = env_lock();
         let dir = unique_tmp_dir("cfg_paths");
         let cfg = dir.join("my.toml");
+        // 绝对路径断言要跨平台：Windows 上 `/tmp/...` 没有盘符，`is_absolute()` 为假。
+        let abs_logs = std::env::temp_dir().join("yushan-override-logs");
+        let abs_logs_str = abs_logs.to_string_lossy().replace('\\', "/");
         std::fs::write(
             &cfg,
-            "[paths]\nlogs = \"/tmp/override-logs\"\nrelative = \"ignored\"\n",
+            format!("[paths]\nlogs = \"{abs_logs_str}\"\nrelative = \"ignored\"\n"),
         )
         .unwrap();
         let mut paths = ys_config::ConfigPaths::resolve(Some(&cfg));
@@ -4871,7 +4874,7 @@ mod tests {
         let doc =
             ys_config::ConfigDocument::parse(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         paths.apply_overrides(&doc);
-        assert_eq!(paths.logs, PathBuf::from("/tmp/override-logs"));
+        assert_eq!(paths.logs, abs_logs);
         assert!(paths.explicit.contains(&"logs"));
         let _ = std::fs::remove_dir_all(&dir);
     }

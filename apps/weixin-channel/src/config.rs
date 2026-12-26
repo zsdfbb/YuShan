@@ -125,15 +125,23 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let cfg = dir.join("config.toml");
+        // 绝对路径断言要跨平台：Windows 上 `/tmp/...` 无盘符，`is_absolute()` 为假。
+        let abs_state = std::env::temp_dir().join("wx-state-override");
+        let abs_sessions = std::env::temp_dir().join("wx-sessions");
+        let toml_path = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
         std::fs::write(
             &cfg,
-            "[weixin]\nstate_dir = \"/tmp/wx-state-override\"\n\n[paths]\nsessions = \"/tmp/wx-sessions\"\n",
+            format!(
+                "[weixin]\nstate_dir = \"{}\"\n\n[paths]\nsessions = \"{}\"\n",
+                toml_path(&abs_state),
+                toml_path(&abs_sessions)
+            ),
         )
         .expect("写配置");
 
         let resolved = resolve_paths(Some(&cfg));
-        assert_eq!(resolved.state_dir, PathBuf::from("/tmp/wx-state-override"));
-        assert_eq!(resolved.sessions_dir, PathBuf::from("/tmp/wx-sessions"));
+        assert_eq!(resolved.state_dir, abs_state);
+        assert_eq!(resolved.sessions_dir, abs_sessions);
         assert_eq!(resolved.config, cfg);
 
         // 相对路径一律忽略（`[weixin].state_dir` 只收绝对）。

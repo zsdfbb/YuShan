@@ -493,8 +493,8 @@ mod tests {
         }
     }
 
-    /// 本模块会读写的全部 env 键（恢复集合；`USERPROFILE` 是 `HOME` 的后备）。
-    const TEST_KEYS: &[&str] = &["HOME", "TMPDIR", "USERPROFILE"];
+    /// 本模块会读写的全部 env 键（恢复集合；`USERPROFILE` 是 `HOME` 的后备，`TEMP`/`TMP` 是 Windows 的 `temp_dir()` 来源）。
+    const TEST_KEYS: &[&str] = &["HOME", "TMPDIR", "USERPROFILE", "TEMP", "TMP"];
 
     /// 测试目录名含进程内原子序号 + `process::id()`，并行测试不得撞名。
     fn test_dir(name: &str) -> PathBuf {
@@ -523,9 +523,12 @@ mod tests {
                     std::env::remove_var("USERPROFILE");
                 }
             }
-            match tmpdir {
-                Some(t) => std::env::set_var("TMPDIR", t),
-                None => std::env::remove_var("TMPDIR"),
+            // `std::env::temp_dir()` 在 unix 读 TMPDIR，在 Windows 读 TEMP / TMP。
+            for key in ["TMPDIR", "TEMP", "TMP"] {
+                match tmpdir {
+                    Some(t) => std::env::set_var(key, t),
+                    None => std::env::remove_var(key),
+                }
             }
         }
     }

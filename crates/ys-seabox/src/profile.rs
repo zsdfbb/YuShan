@@ -154,13 +154,24 @@ fn tokenize(input: &str) -> Vec<String> {
             }
             '\\' => {
                 in_token = true;
-                match chars.next() {
+                match chars.peek().copied() {
                     // 行尾续行（`\` + 换行）：丢弃两者。
-                    Some('\n') => {}
-                    // 转义下一个字符（含空格：`a\ b` → `a b`）。
-                    Some(next) => cur.push(next),
-                    // 行尾孤立反斜杠：忽略。
-                    None => {}
+                    Some('\n') => {
+                        chars.next();
+                    }
+                    // 只转义 shell 元字符（空白 / 引号 / 反斜杠 / `#`）：Windows 路径里的 `\` 是目录分隔符。
+                    Some(next)
+                        if next == '\\'
+                            || next == '#'
+                            || next == '"'
+                            || next == '\''
+                            || next.is_whitespace() =>
+                    {
+                        chars.next();
+                        cur.push(next);
+                    }
+                    // 其余字符前的反斜杠原样保留。
+                    _ => cur.push('\\'),
                 }
             }
             '#' => {

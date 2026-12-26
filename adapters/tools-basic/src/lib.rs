@@ -119,7 +119,8 @@ pub(crate) mod workspace_path {
 
             let notice = absolute_notice("read", &file.to_string_lossy(), &dir).unwrap();
             assert!(notice.contains("read：这个路径就在 workspace 根内"));
-            assert!(notice.contains("`docs/TODO.md`"));
+            let expected = format!("`docs{}TODO.md`", std::path::MAIN_SEPARATOR);
+            assert!(notice.contains(&expected), "{notice}");
 
             let _ = std::fs::remove_dir_all(&dir);
         }

@@ -24,7 +24,11 @@ shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换
 | `PATH` 上找可执行 | `adapters/tools-basic/src/exec.rs::candidate_paths` | 本体名 | 补 `.exe/.cmd/.bat/.com` |
 | 状态文件锁 | `apps/weixin-channel/src/state.rs::lock` | `flock` | `LockFileEx` |
 | 退出信号 | `apps/ys-agent/src/main.rs`、`apps/weixin-channel/src/bridge.rs` | `SIGTERM` + `SIGINT` | 只有 Ctrl+C |
-| home 目录 | `crates/ys-config/src/paths.rs`、`apps/ys-agent`、`apps/weixin-channel`、`adapters/tools-web` | `$HOME` | `$HOME` → `$USERPROFILE` |
+| home 目录 | `crates/ys-config/src/paths.rs`、`crates/ys-seabox/src/config.rs`、`crates/ys-seabox/src/macos/sbpl.rs`、`apps/ys-agent`、`apps/weixin-channel`、`adapters/tools-web` | `$HOME` | `$HOME` → `$USERPROFILE` |
+| 进程存活探测 | `adapters/tools-basic/src/proc_state.rs::proc_state` | `kill(pid, 0)` / `sysctl` | `OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject(0)` |
+| 沙箱是否可用 | `crates/ys-seabox/src/lib.rs::sandbox_applicable` | linux 恒 `true`；macOS 试跑 `sandbox-exec` | `false`（无后端，与 `from_config` 的 bail 一致） |
+| 参数文件（`@file`）分词 | `crates/ys-seabox/src/profile.rs::tokenize` | `\` 转义任意下一字符 | `\` 只转义 shell 元字符，否则原样保留（否则 `C:\Users\…` 会被吃掉反斜杠） |
+| 状态落盘的目录 fsync | `apps/weixin-channel/src/state.rs::write_locked` | `File::open(dir)?.sync_all()` | 跳过（Windows 上打开目录即 Access Denied） |
 | 临时目录兜底 | `apps/ys-agent/src/worktree.rs::fallback_tmp` | `/tmp` | `$TEMP` → `$TMP` → `C:\Windows\Temp` |
 
 ## 2. 逐 crate 的改动
@@ -44,6 +48,8 @@ shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换
 - **`Child::take_stdin` → `Child::close_stdin`**：唯一用途是关掉 stdin 写端，不再暴露 `OwnedFd`。
 - **`background.rs`**：`ulimit -f` 那段包装脚本（`FILE_LIMIT_SCRIPT` / `ulimit_block_bytes` / `probe_ulimit_block` /
   `kernel_write_backstop_blocks`）只在 unix 编译；Windows 直接用 `cmd /C` 跑命令，**没有内核侧写盘兜底**，只剩输出上限闸门。
+- **`proc_state.rs`**：`proc_state` 补 Windows 实现（`OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject(0)`；
+  打不开时按 `ERROR_INVALID_PARAMETER` ⇒ Gone、`ERROR_ACCESS_DENIED` ⇒ Running 分）；`windows-sys` 为 Windows-only 依赖。
 - **测试**：`exec` / `bash` / `background` / `launch` / `find` / `grep` / `ocr` 的 `mod tests` 开头加内层 `#![cfg(unix)]`
   —— 这些用例靠 `sh` 脚本与 `fake_bin` 造夹具，Windows 上无法执行。
   用内层属性而非 `#[cfg(all(test, unix))]`：`scripts/lint-fn-name.py` 只认 `#[cfg(test)] mod` 为测试块，
@@ -54,6 +60,9 @@ shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换
 - 平台工厂本来就对第三个平台 bail，本次让它**在 Windows 上编译通过**：
   `child` 模块 `cfg(unix)`（它整篇是 `poll` + `fcntl` + `OwnedFd`）；`SandboxImpl::execute` 的默认实现同样分平台。
 - `libc` 依赖降为 `[target.'cfg(unix)'.dependencies]`；`geteuid()` 统一走 `running_as_root()`（非 unix 恒 `true`）。
+- `sandbox_applicable()` 在非 Linux / macOS 上恒 `false`（之前 `not(macos)` 分支误对 Windows 返 `true`，与 `from_config` 的 bail 矛盾）。
+- `config.rs` 与 `macos/sbpl.rs` 的 `expand_tilde` 补 `$USERPROFILE` 回退（Windows 不设 `HOME` ⇒ `~/.ssh` 展开不了）。
+- `profile.rs::tokenize` 的 `\` 只转义 shell 元字符（空白 / 引号 / `\` / `#`），否则原样保留：否则 Windows 绝对路径里的反斜杠被吃掉。
 - `cli.rs`：`seccomp_filter_fd` 从 `RawFd`（`std::os::fd` 在 Windows 上不存在）改成 `i32`；
   非 unix 给 `--seccomp-filter-fd` 直接报错。
 - `main.rs`：信号转发与 `ExitStatusExt::signal()` 挂 `cfg(unix)`；非 unix 的退出码只取 `code()`。
@@ -70,6 +79,7 @@ shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换
 - **`state.rs`**：`#[cfg(not(unix))] mod lock` 从 `compile_error!` 换成 `LockFileEx` 实现（`windows-sys` 的
   `Win32_Storage_FileSystem` / `Win32_System_IO` / `Win32_Foundation`）。锁冲突（`ERROR_LOCK_VIOLATION`）映射成
   `StateError::Locked`，与 unix 的 `EWOULDBLOCK` 同义。
+  `write_locked` 尾部的目录 `sync_all()` 只在 unix 做：Windows 上 `File::open(dir)` 本身就报 Access Denied。
 - **`shell.rs`**：命令走 `SHELL_PROGRAM` / `shell_args`（`cmd /C`）；`detach_command` 在 Windows 上置 `CREATE_NO_WINDOW`；
   `kill_group` 在 Windows 上 `taskkill /T /F`；`wait_and_kill_group` 走非 unix 分支
   （Windows 没有 `waitid(WNOWAIT)`，改为「等到点或退出 → 杀树」）；`exit_note` 非 unix 不报信号号。
@@ -97,7 +107,6 @@ Windows 上表现为：`Ctrl+Z` 无动作、无挂断看守、状态行时间按
 所以平台的测试限制一律写在内层：`#[cfg(test)] mod tests { #![cfg(unix)] … }`。
 
 ## 3. Windows 上的已知差异与限制
-
 | 场景 | 表现 |
 |---|---|
 | 沙箱（`ys-seabox`） | 不可用：`create_sandbox_impl` bail ⇒ `Exec` 降级为直通，启动期打一行「沙箱不可用」提示 |
@@ -110,6 +119,26 @@ Windows 上表现为：`Ctrl+Z` 无动作、无挂断看守、状态行时间按
 | TUI | 状态行时间按 UTC；`Ctrl+Z` 挂起为空实现；无终端挂断看守 |
 | 测试 | `tools-basic` 与 `weixin-channel` 中靠 `sh` 造夹具的用例模块只在 unix 编译；其余用例未在 Windows 上跑过 |
 
+### 3.1 测试的 Windows 限制（实测后逐条加的）
+
+均在确认「夹具前提只在 POSIX 上成立」后加 `#[cfg(unix)]`（多为单例属性，不是整个模块）：
+
+| 原因 | 用例 |
+|---|---|
+| 夹具命令是 POSIX shell（`sleep` / `dd` / `$!` / `yes \| head` / `sh -c`） | `background_command` 6、`bg_tools` 3、`weixin bridge::tests::ping_times_out_instead_of_hanging` 与 `slow_agent` |
+| 夹具走 POSIX 降级 `grep` 二进制 | `integration::test_grep_tool_via_loop_end_to_end` |
+| 单个 argv 超 Windows 命令行上限（32K） | `debug_log::t7_compaction_and_turn_usage_appear_together`（100 KB） |
+| 文件名含 Windows 非法字符（`"` / `\t` / `\n` / ESC） | `skills` 2 例、`roles::illegal_name_char_dir_is_skipped_with_diagnostic` 的制表符半边 |
+| 要求沙箱后端在场 | `assembly` 两例的 `has_sandbox()` 断言改用 `sandbox_applicable()` 守卫；`classify_output_test` 靠同一个开关跳过 |
+
+按平台重写（不跳过）的同口径用例：
+`app_loop::{run_shell_nonzero_exit_still_records_output, run_shell_empty_output_still_emits_output, cleaning_one_session_does_not_kill_another_session}`
+（`sleep` → `ping -n`、「挂住」命令与退出码命令按平台取）、`ys-tui-coding` 的 `restore_sequence`（鼠标捕获 / 键盘增强在 Windows 上走 winapi 而非 ANSI，只 unix 断言转义序列）、
+`spawn_writer` 的夹具 shell、`tools-web` 的临时目录环境变量（`TMPDIR` vs `TEMP`/`TMP`）。
+
+工具表指纹锚按平台分两份（`apps/ys-agent/src/toolset.rs::FP_TOOLS_ANCHOR` / `FP_PARENT_ANCHOR`）：
+Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ 同一份锚不可能两边都对。
+
 ## 4. 回归口径
 
 - **Linux**：`./scripts/par-test.sh` 全量跑，失败仅剩本机嵌套 userns 被禁造成的 6 个 `ys-seabox` 用例
@@ -118,3 +147,5 @@ Windows 上表现为：`Ctrl+Z` 无动作、无挂断看守、状态行时间按
   `spawn_test::spawn_setup_failure_no_leak` 在并行负载下会因 2s 握手超时偶发失败，单跑通过。
 - **Windows**：`cargo check --target x86_64-pc-windows-msvc --workspace --all-targets` 零错误零警告。
   复现需先装 target（`rustup target add x86_64-pc-windows-msvc`），无需 MSVC 链接器 —— `cargo check` 只做类型检查。
+- **Windows 测试**：真机上跑 `cargo test --workspace --no-fail-fast`，初次 98 例失败已逐条修完（产品级 11 处 + 夹具 30 余处，见 §2 与 §3.1）；
+  修后未再在 Windows 上复跑（待真机确认）。

@@ -1,7 +1,9 @@
 //! 后台命令执行（`bash_bg` → 完成时自动注入）的集成验收：真进程链路，不需模型与凭证，结果只经生产路径 `snapshot` ⇒ `take_completions` ⇒ `finish_delivery` 取回。
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::path::Path;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,6 +22,7 @@ use ys_tools_basic::{
 static DIR_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// 造出远超展示预算（50 KiB / 2000 行）的输出 —— 每行 71 字节、共 3000 行。
+#[cfg(unix)]
 const LOUD_COMMAND: &str =
     "yes 0123456789012345678901234567890123456789012345678901234567890123456789 | head -3000";
 
@@ -27,6 +30,7 @@ const LOUD_COMMAND: &str =
 const CASE_LIMIT: Duration = Duration::from_secs(40);
 
 /// 启动后观察「进程是否还在跑」的最长时间。
+#[cfg(unix)]
 const GONE_LIMIT: Duration = Duration::from_secs(10);
 
 /// 一个后台命令的测试环境 —— 注册表、启动工具、临时目录。
@@ -110,6 +114,7 @@ impl Fixture {
     }
 
     /// 某条命令的**模型可见正文**（首行 + 正文拼成一段）。
+    #[cfg(unix)]
     async fn rendered(&self, handle: BgHandle) -> String {
         text_of(&render_completion(&self.completion(handle).await))
     }
@@ -162,6 +167,7 @@ fn text_of(message: &Message) -> String {
 }
 
 /// 进程是否**还在跑** —— 僵尸态已经不在执行，不算「还在跑」。
+#[cfg(unix)]
 fn process_running(pid: u32) -> bool {
     use ys_tools_basic::proc_state::{ProcState, proc_state};
     match proc_state(pid) {
@@ -173,6 +179,7 @@ fn process_running(pid: u32) -> bool {
 }
 
 /// 等进程消失（有界）—— 返回是否真的消失了。
+#[cfg(unix)]
 async fn wait_until_gone(pid: u32, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     loop {
@@ -187,6 +194,7 @@ async fn wait_until_gone(pid: u32, limit: Duration) -> bool {
 }
 
 /// 等输出文件里出现某个片段（有界）—— 返回当时的文件内容。
+#[cfg(unix)]
 async fn wait_for_output(path: &Path, needle: &str, limit: Duration) -> String {
     let deadline = Instant::now() + limit;
     loop {
@@ -264,6 +272,8 @@ async fn the_completion_carries_the_real_output_and_the_exit_code() {
 }
 
 /// 退码 ≠ 0 只能写在正文里 —— 完成项是注入会话的 `User` 消息，没有 `is_error` 位。
+// 夹具命令是 POSIX shell（`sleep` / `dd` / `$!` / `yes | head`），Windows 的 cmd 无对应物。
+#[cfg(unix)]
 #[tokio::test]
 async fn a_non_zero_exit_code_is_reported_in_the_completion_body() {
     let fixture = Fixture::new("nonzero");
@@ -300,6 +310,8 @@ async fn a_second_start_gets_a_fresh_handle() {
 }
 
 /// 清理会话后没有进程还在跑。
+// 夹具命令是 POSIX shell（`sleep` / `dd` / `$!` / `yes | head`），Windows 的 cmd 无对应物。
+#[cfg(unix)]
 #[tokio::test]
 async fn cleaning_up_the_session_leaves_no_running_process() {
     let fixture = Fixture::new("cleanup");
@@ -328,6 +340,8 @@ async fn cleaning_up_the_session_leaves_no_running_process() {
 }
 
 /// 输出超限 ⇒ 正文里报出跳过的字节数与完整输出路径。
+// 夹具命令是 POSIX shell（`sleep` / `dd` / `$!` / `yes | head`），Windows 的 cmd 无对应物。
+#[cfg(unix)]
 #[tokio::test]
 async fn oversized_output_reports_the_skipped_bytes_and_the_full_output_path() {
     let fixture = Fixture::new("trim");
@@ -392,6 +406,8 @@ async fn a_handle_from_another_session_is_reported_as_unknown() {
 }
 
 /// 内核侧的写盘限额是粗闸门，不能设成输出上限 —— 否则正常写几 MiB 的命令吃 `SIGXFSZ`。
+// 夹具命令是 POSIX shell（`sleep` / `dd` / `$!` / `yes | head`），Windows 的 cmd 无对应物。
+#[cfg(unix)]
 #[tokio::test]
 async fn a_command_that_writes_several_megabytes_to_disk_is_not_killed() {
     let fixture = Fixture::new("bigwrite");
@@ -418,6 +434,8 @@ async fn a_command_that_writes_several_megabytes_to_disk_is_not_killed() {
 }
 
 /// 杀进程组 ⇒ 孙进程也不在（先杀后收 + 进程组）。
+// 夹具命令是 POSIX shell（`sleep` / `dd` / `$!` / `yes | head`），Windows 的 cmd 无对应物。
+#[cfg(unix)]
 #[tokio::test]
 async fn killing_the_command_group_leaves_no_orphan_grandchild() {
     let fixture = Fixture::new("grandchild");
@@ -459,6 +477,8 @@ async fn killing_the_command_group_leaves_no_orphan_grandchild() {
 }
 
 /// 慢速写输出的命令在跑着时就被输出闸门杀掉；只有 `stat` 闸门存在才会停在 2 MiB 量级（内核限额 64 MiB）。
+// 夹具命令是 POSIX shell（`sleep` / `dd` / `$!` / `yes | head`），Windows 的 cmd 无对应物。
+#[cfg(unix)]
 #[tokio::test]
 async fn the_output_cap_kills_a_runaway_command_while_it_is_still_writing() {
     let fixture = Fixture::new("cap");

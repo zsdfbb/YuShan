@@ -67,7 +67,7 @@ apps/ys-agent/tests/e2e_bench.rs   Reading 新字段、bench-summary.json、YUSH
 | 出口 | 机制 |
 |---|---|
 | `-p` / `--json` | **不出任何读数行**（ADR-0067）：stdout 只承载结果，stderr 只在异常时说话 —— `finish_after_reading`（`main.rs:2141`）仅当消费侧 `Err` 时写一行 `<错误>`；回合错误仍优先于消费错误传播。读数只落 debug。 |
-| TUI | **不进 transcript**。状态行尾段给 locale 钟点 `HH:MM` + 会话时长（`draw.rs` 的 `status_text`）；`/status` 给 `duration` / `executed` 两个口径。 |
+| TUI | **不进 transcript**。状态行尾段给会话时长（`draw.rs` 的 `status_text`）；`/status` 给 `duration` / `executed` 两个口径。 |
 | debug | `ev="run_reading"`：`record_run_reading` / `record_run_reading_fields`（`main.rs:965` / `:975`）写 `line` **加**顶层结构化字段 `turn / rounds / tools / tpr_x100 / ttft_ms / gen_ms / tools_ms / input_med`。TUI 路径只拿到文本，故从 `line` 反解数字字段（`:993-1019`），键顺序与 `summary_fields` 一致。 |
 | bench | `apps/ys-agent/tests/e2e_bench.rs` 每条结果追加一条到 `bench-summary.json`；`YUSHAN_BENCH_OUT` 非空时改指固定路径（`:547-552`）。文件存在但不是合法 JSON 数组时**改名备份**为 `<name>.corrupt-<pid>-<序号>`（`:579-634`），不静默清空历史基准。 |
 

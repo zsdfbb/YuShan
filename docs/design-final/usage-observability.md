@@ -85,7 +85,7 @@ debug 日志有一条**段记录** `ev="run_reading"`，每回合一条、随回
   `RoundClock::summary_fields` 一致。
 - **它不是人读出口**：三模式都不再把读数行打给用户 ——
   `-p` / `--json` 的 stdout 只承载结果、stderr 只在异常时说话（`finish_after_reading`）；
-  TUI transcript 只装对话与命令输出。状态行给的是 locale 钟点 + 会话时长，
+  TUI transcript 只装对话与命令输出。状态行给的是会话时长，
   `/status` 给的是两个时长口径（ADR-0067）。
 - **消费者**：`e2e_bench` 的 `Reading` 从中取 `tpr_x100` / `input_med`；`single_call_rounds`
   由同份 debug 的 `round_end.tool_calls == 1` 兜底派生（生产记录不写该键）。

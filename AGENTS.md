@@ -1,6 +1,6 @@
 # YuShan — 轻量、组件化的 Rust Agent Runtime
 
-用于组装 Agent 的运行时（harness），不是自带全部功能的完整 Agent 产品。项目只负责模型调用、消息状态、工具调用循环和事件流；沙箱、隔离、权限、审批和多租户安全由其他项目独立解决。
+用于组装 Agent 的运行时（harness），不是自带全部功能的完整 Agent 产品。项目负责模型调用、消息状态、工具调用循环和事件流，并把安全能力作为可选组件内置：OS 级命令沙箱（`ys-seabox`）、审批处理器（`ys-tool::ApprovalHandler`）与权限门可按场景组合。**OS 层的强制点由本仓实现**（内核沙箱规则、工具调用前的审批门）；策略来源（谁能做什么）、多租户与业务级隔离由上层项目负责。
 
 > **本文件按渐进式披露组织**：只放**每一轮都需要**的东西 —— 定位 / 目录结构 / 常用命令 / 硬性约束 / 工作约定 / 去哪找。
 > 架构、模块职责、数据流、命令分工等**细节一律在 `docs/`**（见下方「目录结构」的 `docs/` 部分）。
@@ -90,7 +90,7 @@ YuShan/
   - **`ys-tui-coding` 不依赖 `ys-runtime`**（编译器强制）；**UI 线程必须无 runtime 上下文**（`blocking_send` 在 async 上下文会 panic）
   - **`ys-component` 不直接依赖 tokio**（经 `ys-session` 间接引入）；`ys-session` / `ys-loop` / `ys-runtime` 可用 tokio
 - **最小核心**：Runtime 只提供一次 Agent Turn 所需能力，其余（文件系统 / Shell / TUI / 记忆 / 子 Agent）均为可选组件；原则全文见 `docs/design.md` §2
-- **不做安全**：沙箱、隔离、权限、审批、多租户由上层项目解决；`ToolRegistry` 只按名称查找工具
+- **安全能力内置、按场景组合**：`ys-seabox`（OS 级沙箱）、`ys-tool::ApprovalHandler`（审批）、权限门作为可选组件提供，默认档位面向本地个人使用，可按场景组合成更严格的企业协作档。**OS 层强制点（内核沙箱、审批调用点）由本仓负责**；策略来源与多租户、业务级隔离由上层项目负责。静态编译与 feature 隔离保持，安全组件可关；`ToolRegistry` 只按名称查找工具，权限判定由组合层执行
 - **四者边界不可混淆**：Event 观察、Hook 控制、Component 提供能力、Loop 决定推进规则
 - **静态组合优先**：能力通过 crate + feature 组合；动态插件只做运行时扩展、不支持热插拔
 - **不跨动态库边界传递 Rust trait object、Tokio 类型或跨库所有权对象** —— 推论：`ModelEventSink` 必须保持同步 `fn`

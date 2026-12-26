@@ -161,3 +161,6 @@ Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ �
   `worktree_cli` 的 `config.toml` 路径未转义反斜杠 + 测试 `canonical` 助手带 `\\?\` 前缀；
   `weixin-channel/src/main.rs` 测试的 `state_dir` 同理；`spawn_writer` 夹具改回 unix-only。
   修后未再在 Windows 上复跑（待真机确认）。
+- **第三轮**：只剩 2 例（`worktree_cli` 的 `create_launches_session_in_the_new_tree` / `u3_resume_restores_recorded_worktree`），
+  同一根因：测试拿**原始**路径比对**未解析的 JSON 行**（路径里的 `\` 在 JSON 里双写）。
+  加 `json_path()` 助手转义后再比（unix 路径无 `\` ⇒ 恒等，不改现有行为）。

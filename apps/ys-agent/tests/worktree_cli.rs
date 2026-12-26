@@ -272,6 +272,11 @@ fn create(sb: &Sandbox, name: &str) -> (PathBuf, String) {
     (created_path(&stderr), stderr)
 }
 
+/// 路径在 **JSON 文本**里的形态（反斜杠双写）—— 断言比对未解析的 JSON 行时用它；unix 路径无 `\` ⇒ 不变。
+fn json_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "\\\\")
+}
+
 /// `canonicalize` 但去掉 Windows 的 `\\?\` 逐字前缀（git 不认它，两边字面也合不上）。
 fn canonical(p: &Path) -> PathBuf {
     let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -949,7 +954,7 @@ fn u3_resume_restores_recorded_worktree() {
         "meta 应含 workspace 键：\n{first}"
     );
     assert!(
-        first.contains(tree.to_str().unwrap()),
+        first.contains(&json_path(&tree)),
         "meta 应记录树路径 {}：\n{first}",
         tree.display()
     );
@@ -1248,7 +1253,7 @@ fn create_launches_session_in_the_new_tree() {
     // 系统提示首段的 cwd 就是新树 ⇒ 回合确实跑在树里。
     let bodies = server.bodies();
     assert!(!bodies.is_empty(), "mock 应至少收到一个请求");
-    let cwd_line = format!("当前工作目录：{}", tree.display());
+    let cwd_line = format!("当前工作目录：{}", json_path(&tree));
     assert!(
         bodies.iter().any(|b| b.contains(&cwd_line)),
         "请求体的系统提示应声明工作区为 {}；实际请求体：\n{}",
@@ -1263,7 +1268,7 @@ fn create_launches_session_in_the_new_tree() {
     let content = std::fs::read_to_string(meta_path).expect("会话文件应存在");
     let first = content.lines().next().expect("首行应存在");
     assert!(
-        first.contains(tree.to_str().unwrap()),
+        first.contains(&json_path(&tree)),
         "meta 应记录新树路径 {}：\n{first}",
         tree.display()
     );

@@ -32,10 +32,10 @@ const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
 
 配置：~/.yushan/config.toml（TOML；`--config` 可换路径；旧 config.json 首次启动自动迁移）
   [providers.<name>]   api_base / api_key / model（凭证；`/login` 写入）
-  [websearch]          deepseek_key / tavily_key / yuanbao_key
+  [websearch]          tavily_key / yuanbao_key / deepseek_key
                        （各自配置才进链；`/login` 选搜索后端即可配置并热生效）
-                       tavily_monthly_limit / deepseek_monthly_limit / yuanbao_monthly_limit
-                       （缺省 1000 / 0 / 2000；0 = 不限；UTC 自然月；月度用量存同目录 websearch-quota.json）
+                       tavily_monthly_limit / yuanbao_monthly_limit / deepseek_monthly_limit
+                       （缺省 1000 / 0 / 0；0 = 不限；yuanbao 免费 2000 次后 4 元/1000 次，deepseek 5 元/1000 次；UTC 自然月；月度用量存同目录 websearch-quota.json）
   [paths]              logs / sessions / fetched / bg / subagents / worktrees（绝对路径才收）
   [logging]            debug（默认 true）/ debug_args（none|head|full，默认 head）
   [runtime]            channel_capacity / worker_threads / result_budget_bytes

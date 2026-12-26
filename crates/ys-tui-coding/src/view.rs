@@ -37,6 +37,10 @@ pub struct SearchQuotaEntry {
     pub used: u32,
     /// 月度上限；`None` = 不限（渲染成 `∞`）。
     pub limit: Option<u32>,
+    /// 每月免费次数。
+    pub free_limit: u32,
+    /// 超出免费档后的单价（元 / 1000 次）；`None` = 无付费档。
+    pub price_per_1k: Option<u32>,
 }
 
 /// 一个已知 skill（`/` 补全浮层的候选 + `/status` 可列举项）；`command` 是**目录名**（`/` 后要敲的词），`label` 是 frontmatter 的 `name`（**仅用于显示**）。
@@ -402,12 +406,12 @@ impl CodingView {
                     is_url: false,
                 },
                 SearchBackendEntry {
-                    name: "deepseek_key".into(),
+                    name: "yuanbao_key".into(),
                     configured: false,
                     is_url: false,
                 },
                 SearchBackendEntry {
-                    name: "yuanbao_key".into(),
+                    name: "deepseek_key".into(),
                     configured: false,
                     is_url: false,
                 },

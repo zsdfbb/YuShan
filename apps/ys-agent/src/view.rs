@@ -209,10 +209,13 @@ pub fn search_quota_rows(web: &ys_tools_web::WebConfig, cfg: &Config) -> Vec<Sea
         .into_iter()
         .filter_map(|backend| {
             let row = snapshot.iter().find(|r| r.kind == backend.kind)?;
+            let cost = ys_tools_web::cost_spec(backend.kind);
             Some(SearchQuotaEntry {
                 name: ys_tools_web::kind_slug(backend.kind).to_string(),
                 used: row.used,
                 limit: backend.cap,
+                free_limit: cost.free_limit,
+                price_per_1k: cost.price_per_1k,
             })
         })
         .collect()
@@ -1568,7 +1571,7 @@ mod tests {
         let cfg_path = dir.join("config.toml");
         std::fs::write(
             &cfg_path,
-            "[websearch]\ntavily_key = \"t\"\ndeepseek_key = \"d\"\ntavily_monthly_limit = 0\n",
+            "[websearch]\ntavily_key = \"t\"\nyuanbao_key = \"y\"\ntavily_monthly_limit = 0\n",
         )
         .unwrap();
         cfg.load_user_config(&cfg_path);
@@ -1579,9 +1582,12 @@ mod tests {
         );
         let rows = search_quota_rows(&web, &cfg);
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, vec!["tavily", "deepseek"], "只列已配后端且按链序");
+        assert_eq!(names, vec!["tavily", "yuanbao"], "只列已配后端且按链序");
         assert_eq!(rows[0].limit, None, "tavily 的额度键 0 ⇒ 不限");
-        assert_eq!(rows[1].limit, None, "deepseek 缺省 = 不限");
+        assert_eq!(rows[1].limit, None, "yuanbao 缺省 = 不限（免费 2000 后计费）");
+        assert_eq!(rows[0].free_limit, 1000);
+        assert_eq!(rows[1].free_limit, 2000);
+        assert_eq!(rows[1].price_per_1k, Some(4));
         assert!(rows.iter().all(|r| r.used == 0), "新账本全 0");
 
         // 记一次 tavily 消费，快照随之反映。

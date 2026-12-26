@@ -9,7 +9,7 @@ use ys_core::ToolResult;
 use ys_protocol::BoundarySource;
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec, append_notices};
 
-use crate::backends::{BACKEND_NAMES, key_field, kind_slug, parse, plan};
+use crate::backends::{BACKEND_NAMES, COST_SPECS, key_field, kind_slug, parse, plan};
 use crate::net::{FetchError, fetch_capped};
 use crate::quota::{AttemptOutcome, Quota, Verdict};
 use crate::{Backend, Kind, SearchHit, WebConfig};
@@ -51,8 +51,9 @@ impl Tool for WebSearchTool {
              整体输出封顶 2000 行 / 50KB。答案来自已配的第一家之外的后端时，输出会说明是哪一家\
              （如 `[via tavily]`）以及前面几家为什么被跳过。若所有后端都失败，结果是错误，\
              逐条列出每家后端及其失败原因。整条链共用 30 秒预算，所以慢后端约 8 秒即被放弃。\
-             可选 `backend` 把搜索钉到某一家（tavily / deepseek / yuanbao）而不走整条链；\
-             该家的月度配额与冷却仍然生效。",
+             可选 `backend` 把搜索钉到某一家（tavily / yuanbao / deepseek）而不走整条链；\
+             该家的月度配额与冷却仍然生效。成本：tavily 1000 次/月免费；yuanbao 2000 次/月免费、\
+             超出后 4 元/1000 次；deepseek 5 元/1000 次。某家结果不理想可用 `backend` 换一家重试。",
             json!({
                 "type": "object",
                 "properties": {
@@ -163,7 +164,7 @@ impl Tool for WebSearchTool {
                     .log_line(&format!("websearch quota persist task failed: {e}"));
             }
         }
-        Ok(render_chain_outcome(outcome, query, limit))
+        Ok(render_chain_outcome_with(outcome, query, limit, Some(&quota)))
     }
 }
 
@@ -369,6 +370,54 @@ async fn attempt(
 
 /// 链终局 → `ToolResult`：有结果/空结果/中止是 `is_error: false`（没搜到是答案、取消是正常收场），只有全败是 `true`；胜出路径非第一顺位标 `[via x]`，胜出前有失败者再列 `[fell back after: …]`。
 pub fn render_chain_outcome(outcome: ChainOutcome, query: &str, limit: usize) -> ToolResult {
+    render_outcome_body(outcome, query, limit)
+}
+
+/// 同 [`render_chain_outcome`]，额外接收本次调用结束时的配额快照以渲染成本行。
+pub fn render_chain_outcome_with(
+    outcome: ChainOutcome,
+    query: &str,
+    limit: usize,
+    quota: Option<&Quota>,
+) -> ToolResult {
+    let aborted = matches!(outcome, ChainOutcome::Aborted);
+    let mut result = render_outcome_body(outcome, query, limit);
+    if !aborted
+        && let Some(q) = quota
+    {
+        let line = cost_line(q, crate::now_secs());
+        append_notices(&mut result.content, &[line]);
+    }
+    result
+}
+
+/// 成本/引擎提示行：按链序给已配后端的免费剩余与单价，并提示可用 `backend` 换一家。
+fn cost_line(quota: &Quota, now: u64) -> String {
+    let snapshot = quota.snapshot(now);
+    let parts: Vec<String> = COST_SPECS
+        .iter()
+        .filter_map(|spec| {
+            let row = snapshot.iter().find(|r| r.kind == spec.kind)?;
+            let free_left = spec.free_limit.saturating_sub(row.used);
+            let price = match spec.price_per_1k {
+                Some(p) => format!("付费 {p} 元/1000 次"),
+                None => "无付费档".to_string(),
+            };
+            Some(format!(
+                "{} 免费 {}/{}（{price}）",
+                kind_slug(spec.kind),
+                free_left,
+                spec.free_limit
+            ))
+        })
+        .collect();
+    format!(
+        "成本/引擎：{}；结果不理想可用 backend 指定别家重试",
+        parts.join("；")
+    )
+}
+
+fn render_outcome_body(outcome: ChainOutcome, query: &str, limit: usize) -> ToolResult {
     match outcome {
         ChainOutcome::Aborted => ToolResult::text("搜索被用户中止。", false),
         ChainOutcome::Blocked { reasons } => {

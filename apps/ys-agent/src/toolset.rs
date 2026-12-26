@@ -915,12 +915,12 @@ pub(crate) mod tests {
         assert_ne!(fp_prompt, 0);
         // 工具表指纹锚：任何工具名 / 描述 / schema 改动都会变化（它会平移模型看到的前缀），故须显式更新让 diff 暴露漂移；`fp_prompt` 含临时目录不入锚。
         assert_eq!(
-            fp_tools, 0x842b10a8818041a3u64,
+            fp_tools, 0xeb4b7310fa2712c8u64,
             "工具表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
         // 父表指纹锚：覆盖基础 11 元 + 追加段，补上 `fp_tools` 对追加段 schema 漂移的静默盲区（新值随 `subagent_async` 的 `agent` 字段契约）。
         assert_eq!(
-            fp_parent, 0x693cd06ac06bf83fu64,
+            fp_parent, 0x6d59360ab33a0eccu64,
             "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
 

@@ -1353,9 +1353,6 @@ fn status_segments(app: &App) -> Vec<(String, StatusTone)> {
             ));
         }
     }
-    if app.view.turn_count > 0 {
-        segs.push((format!("{} 轮", app.view.turn_count), StatusTone::Muted));
-    }
     segs.push((app.view.session_duration_str(), StatusTone::Muted));
     // 钟点放**最后**：它是背景信息，窄屏下先被剥。
     segs.push((
@@ -3213,7 +3210,7 @@ mod tests {
         assert_eq!(narrow, "⏳ Working.", "极窄只剩 Working 段");
         assert!(!narrow.contains("deepseek-chat"), "不泄漏 model：{narrow}");
         assert!(!narrow.contains("1.2k"), "tokens 段已剥掉：{narrow}");
-        assert!(!narrow.contains("轮"), "轮数段已剥掉：{narrow}");
+        assert!(!narrow.contains("轮"), "回合数不常驻状态行：{narrow}");
     }
 
     /// 暂停态：`⏸ Ready` 在末尾，任何宽度下都保得住；极窄时主体段先被剥。
@@ -3299,7 +3296,7 @@ mod tests {
         }
     }
 
-    /// 剥除顺序：**钟点 → 会话时长 → 轮数 → tokens → model → agent**；末尾标记段永不剥。
+    /// 剥除顺序：**钟点 → 会话时长 → tokens → model → agent**；末尾标记段永不剥。
     #[test]
     fn test_status_narrowing_drops_from_tail() {
         let view = CodingView {
@@ -3312,7 +3309,10 @@ mod tests {
         let full = status_text(&app, 160);
         assert!(full.contains("deepseek-chat"), "{full}");
         assert!(full.contains("↑1.2k ↓345"), "{full}");
-        assert!(full.contains("2 轮"), "{full}");
+        assert!(
+            !full.contains("2 轮"),
+            "回合数不常驻状态行（与 `第 N 轮` 同名不同层，且 /status 已有）：{full}"
+        );
         assert!(
             full.ends_with(&format!("12:00 · {IDLE_MARKER}")),
             "钟点在末段之前：{full}"
@@ -3320,21 +3320,21 @@ mod tests {
 
         // 宽度恰好不含钟点 ⇒ 只剩到会话时长。
         let without_clock =
-            format!("agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮 · 0s · {IDLE_MARKER}");
+            format!("agent general · deepseek-chat · ↑1.2k ↓345 · 0s · {IDLE_MARKER}");
         assert_eq!(
             status_text(&app, display_width(&without_clock)),
             without_clock,
             "钟点最先被剥"
         );
 
-        let mid_s = format!("agent general · deepseek-chat · ↑1.2k ↓345 · 2 轮 · {IDLE_MARKER}");
+        let mid_s = format!("agent general · deepseek-chat · ↑1.2k ↓345 · {IDLE_MARKER}");
         assert_eq!(
             status_text(&app, display_width(&mid_s)),
             mid_s,
             "中屏再去会话时长"
         );
 
-        let narrow_s = format!("agent general · deepseek-chat · ↑1.2k ↓345 · {IDLE_MARKER}");
+        let narrow_s = format!("agent general · deepseek-chat · {IDLE_MARKER}");
         assert_eq!(status_text(&app, display_width(&narrow_s)), narrow_s);
 
         let tiny = status_text(&app, 1);

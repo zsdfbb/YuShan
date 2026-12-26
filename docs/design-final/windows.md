@@ -10,7 +10,8 @@ shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换
 **沙箱在 Windows 上是「不可用 + 启动期提示」**，其余能力（工具 / TUI / 会话 / 记忆 / web）不降级。
 
 验证方式：`cargo check --target x86_64-pc-windows-msvc --workspace --all-targets` 零错误零警告（需装该 target）。
-**尚未在真实 Windows 机器上跑过测试**，运行时行为按平台契约推断，未实测。
+**已在真实 Windows 机器上跑过全量测试**：`cargo test --workspace --no-fail-fast` 73 个测试二进制、
+3180 个用例通过、0 失败、11 ignored（全为需真凭证的 e2e / 采集与性能基准）。
 
 ## 1. 平台契约的集中点
 
@@ -120,7 +121,7 @@ Windows 上表现为：`Ctrl+Z` 无动作、无挂断看守、状态行时间按
 | `ys-agent` 的退出信号 | 只有 Ctrl+C（无 `SIGTERM`） |
 | `/stop`（weixin） | 走 `taskkill`（先温和后 `/F`），不是 `SIGTERM`/`SIGKILL` |
 | TUI | 状态行时间按 UTC；`Ctrl+Z` 挂起为空实现；无终端挂断看守 |
-| 测试 | `tools-basic` 与 `weixin-channel` 中靠 `sh` 造夹具的用例模块只在 unix 编译；其余用例未在 Windows 上跑过 |
+| 测试 | `tools-basic` 与 `weixin-channel` 中靠 `sh` 造夹具的用例模块只在 unix 编译；其余用例已在真机全量跑过（§4） |
 
 ### 3.1 测试的 Windows 限制（实测后逐条加的）
 
@@ -160,10 +161,24 @@ Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ �
   `tools-web::temp_fetched_dir` 在 Windows 靠 `is_absolute()` 挡不住相对 `TEMP`（`temp_dir()` 会按 CWD 补成绝对 ⇒ 改成先看原始环境变量）；
   `worktree_cli` 的 `config.toml` 路径未转义反斜杠 + 测试 `canonical` 助手带 `\\?\` 前缀；
   `weixin-channel/src/main.rs` 测试的 `state_dir` 同理；`spawn_writer` 夹具改回 unix-only。
-  修后未再在 Windows 上复跑（待真机确认）。
 - **第三轮**：只剩 2 例（`worktree_cli` 的 `create_launches_session_in_the_new_tree` / `u3_resume_restores_recorded_worktree`），
   同一根因：测试拿**原始**路径比对**未解析的 JSON 行**（路径里的 `\` 在 JSON 里双写）。
   加 `json_path()` 助手转义后再比（unix 路径无 `\` ⇒ 恒等，不改现有行为）。
+- **真机全量复跑（2026-12-26）**：`cargo test --workspace --no-fail-fast` ⇒ 73 个测试二进制、
+  **3180 passed / 0 failed / 11 ignored**。11 个 ignored 全是需真凭证的 e2e/采集（`harvest_*`、`bench_report`、
+  `e2e_*`）与性能基准（`perf_*`、`n13_first_frame_baseline`、`write_baseline_golden`），与平台无关。
+  前三轮修复（98 → 25 → 2 → 0）已在真机上确认收口。
+- **乱码修复的端到端验收（2026-12-26）**：mock SSE 模型发一个 `bash` 工具调用跑 `cmd /C echo 中文测试ABC`，
+  断言第二次请求体的 messages（即 agent 拿到的 tool result）含原文中文且无 U+FFFD。
+  （该验收用例是一次性验证用的删除了 —— 仓库内没有它。）
+  本机前置：`rg` 16.0.0 / `fd` 10.5.2 已装（`/e/wsl/tools/bin`）。
+- **weixin-channel 真机验收（2026-12-26，已登录）**：凭证已落盘（`status` 报已登录、白名单 2 人）；
+  `run` 启动横幅正常、能在 PATH 上找到 `ys-agent.exe`（PATHEXT 探测）；
+  **单实例锁（`LockFileEx`）实测有效** —— 第二个 `run` 被拒并报出锁文件路径、退出码 1（唯一的 Windows 专属锁实现，此前的单测全部 `cfg(unix)`）；
+  日志里有 **3 次**完整的真实往返（回合 19 / 2 / 1 轮，回发 627 / 311 / 266 字符）。
+  **入站图片**也已跑通：`media/inbound/2592-0-image.jpg`（836 KB 带 EXIF 的真 JPEG）→ 路径拼进 prompt →
+  agent 的 `view_image` 读出 `1216×2640 / 817.2 KiB`。
+  `send` / `allow` / `status` 子命令也已跑过（中文输出与错误路径正常）；`send` 的**出站上传**仍只跑过 mock。
 
 ## 5. Windows 上用起来（启动前置 / 启动方式 / 注意事项）
 

@@ -247,8 +247,11 @@ $ ys-weixin-channel send <路径> [--text 说明]
 - **群聊一概忽略**（`group_id` 非空即排除）
 - **审批恒为 `AutoApprove`** —— 这是 `ys-agent` 在 `-p` / `--json` 下的既有行为，桥无法干预
 - **出站 HEIC 不转码** —— `send` 原样上传
-- **真机未验的部分**：媒体收发（协议字段已填实，但只跑过 mock）、真机扫码登录、真实消息往返。
-  这几项只能人工验收，详见 [`docs/design-final/ys-weixin-channel.md`](../../docs/design-final/ys-weixin-channel.md) §6
+- **真机已验**（Windows，2026-12-26）：真机扫码登录；真实消息往返 3 次（回合 19 / 2 / 1 轮，回发 627 / 311 / 266 字符）；
+  **入站图片**：`media/inbound/2592-0-image.jpg`（836 KB 真 JPEG，带 EXIF），路径已拼进 prompt（`[图片] <路径>（image/jpeg）`），
+  agent 随后 `view_image` 读到 `1216×2640 / 817.2 KiB`
+- **真机未验的部分**：媒体**出站**（`send` 上传到微信 CDN，只跑过 mock）
+  详见 [`docs/design-final/ys-weixin-channel.md`](../../docs/design-final/ys-weixin-channel.md) §6
 
 ## 10. 状态文件与日志
 

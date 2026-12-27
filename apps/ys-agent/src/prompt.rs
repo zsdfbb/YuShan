@@ -157,7 +157,16 @@ fn build_base_blocks(
         head.push_str("</project_context>");
     }
 
-    // 4. skill 目录段 —— 门控：有 `read`（skill 正文靠它加载）且目录非空；否则**一字不加**。
+    // 4. 用户画像段：**空则一字不加**（不渲染标签也不渲染空行，M8）；它进稳定前缀，只在装配时构建。
+    let profile = crate::config::user_profile_path()
+        .map(|path| ys_tools_memory::profile_block_from_file(&path))
+        .unwrap_or_default();
+    if !profile.is_empty() {
+        head.push_str("\n\n");
+        head.push_str(&profile);
+    }
+
+    // 5. skill 目录段 —— 门控：有 `read`（skill 正文靠它加载）且目录非空；否则**一字不加**。
     let skills_block = if tools.iter().any(|t| t.name == "read") && !catalogue.lines.is_empty() {
         // 能力边界声明**按工具表派生**：父表有派发工具 ⇒ 不说「no subagents」，子表没有 ⇒ 逐字保留（对子 agent 是真话）。
         Some(skill_section(
@@ -168,7 +177,7 @@ fn build_base_blocks(
         None
     };
 
-    // 5. head 已含 `<project_context>`：cwd 段置顶，skill 段由调用方放到最末。
+    // 6. head 已含 `<project_context>` 与 `<user_profile>`：cwd 段置顶，skill 段由调用方放到最末。
     (format!("{}\n\n{head}", cwd_section(cwd)), skills_block)
 }
 
@@ -514,6 +523,53 @@ mod tests {
             std::env::remove_var("USERPROFILE");
         }
         env
+    }
+
+    /// M8 变异靶：空画像也渲染标签 ⇒ 本用例变红（HOME 指向空目录 ⇒ 逐字节如今天）。
+    #[test]
+    fn empty_profile_adds_not_a_single_byte() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+
+        let specs = vec![spec("read"), spec("write")];
+        let prompt = build_system_prompt(Path::new("/tmp"), &specs, &no_skills());
+
+        assert!(
+            !prompt.contains("<user_profile>"),
+            "空画像不得渲染标签：{prompt}"
+        );
+        // 不得多出尾随空行（空行也是字节）。
+        assert!(!prompt.ends_with('\n'), "不得多出尾随空行");
+    }
+
+    /// 画像存在 ⇒ 稳定前缀里多一段 `<user_profile>`，位置在 `<project_context>` 之后。
+    #[test]
+    fn profile_block_is_rendered_in_stable_prefix() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let dir = unique_tmp_dir("profile_stable_prefix");
+        std::fs::create_dir_all(dir.join(".yushan")).expect("建 HOME/.yushan");
+        std::fs::write(
+            dir.join(".yushan").join("USER.md"),
+            "- 回复先给结论 (concise)\n",
+        )
+        .expect("写 USER.md");
+        // SAFETY: 已持有 env_lock。
+        unsafe {
+            std::env::set_var("HOME", &dir);
+        }
+
+        let specs = vec![spec("read")];
+        let prompt = build_system_prompt(Path::new("/tmp"), &specs, &no_skills());
+
+        assert!(
+            prompt.contains("<user_profile>\n- 回复先给结论 (concise)\n</user_profile>"),
+            "画像段必须进稳定前缀：{prompt}"
+        );
+        let profile_at = prompt.find("<user_profile>").expect("有画像段");
+        if let Some(ctx_at) = prompt.find("</project_context>") {
+            assert!(profile_at > ctx_at, "画像段必须在 <project_context> 之后");
+        }
     }
 
     #[test]

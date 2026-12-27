@@ -78,6 +78,24 @@ pub fn index_block_with_path(entries: &[MemoryEntry], path: &str) -> String {
     )
 }
 
+/// 用户画像的闭合标签。
+pub const PROFILE_CLOSING: &str = "</user_profile>";
+
+/// 渲染用户画像块（进稳定前缀）；**空则空串**（不渲染标签，M8）；无头行、无哈希、无自验句。
+pub fn user_profile_block(entries: &[MemoryEntry]) -> String {
+    let mut keep: Vec<&MemoryEntry> = entries
+        .iter()
+        .filter(|entry| is_valid_id(&entry.id))
+        .filter(|entry| !normalize_text(&entry.text).is_empty())
+        .collect();
+    if keep.is_empty() {
+        return String::new();
+    }
+    keep.sort_by(|a, b| a.id.cmp(&b.id));
+    let lines: Vec<String> = keep.iter().map(|entry| render_line(entry)).collect();
+    format!("<user_profile>\n{}\n{PROFILE_CLOSING}", lines.join("\n"))
+}
+
 /// 首行标记（含 `fnv1a:xxxxxxxx`），供 `should_inject` 判断历史里是否已有当前这一份；空块 ⇒ 空串。
 pub fn marker(block: &str) -> String {
     block.lines().next().unwrap_or_default().to_string()
@@ -625,5 +643,34 @@ mod tests {
             .map(render_line)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// M8 变异靶：空画像也渲染标签 ⇒ 本用例变红。
+    #[test]
+    fn profile_block_is_empty_string_when_empty() {
+        assert_eq!(user_profile_block(&[]), "", "空画像必须零字节");
+        // 全是无效条目同样零字节（不能因「条目数非零」就渲染空标签）。
+        assert_eq!(
+            user_profile_block(&[entry("bad id", "   ")]),
+            "",
+            "渲不出来的条目也算空"
+        );
+    }
+
+    #[test]
+    fn profile_block_wraps_lines_in_tag() {
+        let block = user_profile_block(&[entry("concise", "回复先给结论")]);
+        assert_eq!(
+            block,
+            "<user_profile>\n- 回复先给结论 (concise)\n</user_profile>"
+        );
+    }
+
+    /// 画像块按 `id` 升序，与 `MEMORY.md` 的出场顺序同规矩。
+    #[test]
+    fn profile_block_sorts_by_id() {
+        let block = user_profile_block(&[entry("z", "最后"), entry("a", "最前")]);
+        let body: Vec<&str> = block.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(body, ["- 最前 (a)", "- 最后 (z)"]);
     }
 }

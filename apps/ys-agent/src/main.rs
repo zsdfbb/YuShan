@@ -17,6 +17,7 @@ mod memory_inject;
 mod plugin_assembly;
 mod post_turn;
 mod prompt;
+mod reflect;
 mod provider;
 mod roles;
 mod round_clock;
@@ -2414,6 +2415,8 @@ async fn run_print_mode(
     mut debug: Option<&mut DebugSink>,
     session_id: &str,
     observed_rounds: &mut u32,
+    reflect: &mut crate::reflect::ReflectState,
+    explicit: bool,
 ) -> Result<RunResult, Box<dyn std::error::Error>> {
     ensure_configured(wiring, debug.as_deref_mut())?;
 
@@ -2430,7 +2433,8 @@ async fn run_print_mode(
     loop {
         // 回合边界 · 记忆索引注入（与 TUI 同形、同一判据）。
         inject_memory_if_needed(wiring, memory_store).await?;
-        // 回合边界记录写在 `join!` 之前 / 之后：`consume_events` 与跑回合必须并发，二者不可能同时持有同一个 `&mut DebugSink` ⇒ sink 归消费者，执行侧只拿可克隆句柄。
+        // 本回合起始下标（写后清零只看本回合新增的消息）；`join!` 前记边界记录：执行侧只拿可克隆句柄。
+        let turn_start_len = wiring.session_messages().len();
         let (turn_started, deadline, debug_handle) =
             begin_turn_debug(&mut debug, session_id, turn, &input, budget);
 
@@ -2451,14 +2455,7 @@ async fn run_print_mode(
                     signal: sigterm.as_mut(),
                 },
             ),
-            consume_print_events(
-                rx,
-                io::stdout(),
-                debug.as_deref_mut(),
-                session_id,
-                turn,
-                config.log_path(),
-            ),
+            consume_print_events(rx, io::stdout(), debug.as_deref_mut(), session_id, turn, config.log_path()),
         );
 
         // 失败回合没有 `RunResult` ⇒ 轮数取事件流累计（成功时仍以 `RunResult` 为准）。
@@ -2488,7 +2485,6 @@ async fn run_print_mode(
             println!();
         }
 
-        // 跨回合推进：判据要的是本回合的收场形态，失败也要能判（不可续），故先包成 `Result`。
         let outcome: Result<RunResult, LoopError> = Ok(result);
         if !follow_up_step(
             wiring,
@@ -2501,6 +2497,7 @@ async fn run_print_mode(
         )
         .await
         {
+            reflect_at_chain_end(agent, wiring, config, reflect, &outcome, explicit, turn_start_len).await;
             return stop_result(outcome);
         }
         // 追问回合之前注入清单（与 TUI 同一判据）：模型必须看得见本回合结束时的清单状态。
@@ -2531,6 +2528,8 @@ async fn run_json_mode(
     mut debug: Option<&mut DebugSink>,
     session_id: &str,
     observed_rounds: &mut u32,
+    reflect: &mut crate::reflect::ReflectState,
+    explicit: bool,
 ) -> Result<RunResult, Box<dyn std::error::Error>> {
     ensure_configured(wiring, debug.as_deref_mut())?;
     emit_session_line(wiring.session_path());
@@ -2546,7 +2545,8 @@ async fn run_json_mode(
 
     loop {
         inject_memory_if_needed(wiring, memory_store).await?;
-        // 同 `run_print_mode`：sink 在 join 期间归消费者，回合执行侧只拿可克隆句柄。
+        // 同 `run_print_mode`：回合起始下标 + 边界记录（sink 归消费者）。
+        let turn_start_len = wiring.session_messages().len();
         let (turn_started, deadline, debug_handle) =
             begin_turn_debug(&mut debug, session_id, turn, &input, budget);
 
@@ -2610,6 +2610,7 @@ async fn run_json_mode(
         )
         .await
         {
+            reflect_at_chain_end(agent, wiring, config, reflect, &outcome, explicit, turn_start_len).await;
             return stop_result(outcome);
         }
         // 诊断计数（不含首个回合），不参与任何闸门（同 `run_print_mode`）。
@@ -2621,6 +2622,52 @@ async fn run_json_mode(
             wiring.session_messages(),
         );
     }
+}
+
+/// `-p` / `--json` 链尾的自学习：**只有链真的收场**才学一次（追问链还在跑时学太早）。
+async fn reflect_at_chain_end(
+    agent: &mut Agent,
+    wiring: &Wiring,
+    config: &config::Config,
+    state: &mut crate::reflect::ReflectState,
+    outcome: &Result<RunResult, LoopError>,
+    explicit: bool,
+    turn_start_len: usize,
+) {
+    let summary = crate::reflect::TurnSummary::of(outcome);
+    reflect_after_turn(agent, wiring, config, state, summary, explicit, turn_start_len).await;
+}
+
+/// `-p` / `--json` 的回合末自学习：与 TUI 同一判据，但状态行文案走 **stderr** —— stdout 是给脚本的结果，不得被瞬时提示弄脏（M10）。
+async fn reflect_after_turn(
+    agent: &mut Agent,
+    wiring: &Wiring,
+    config: &config::Config,
+    state: &mut crate::reflect::ReflectState,
+    summary: crate::reflect::TurnSummary,
+    explicit: bool,
+    turn_start_len: usize,
+) {
+    let history = wiring.session_messages().to_vec();
+    let wrote = crate::reflect::called_remember(&history, turn_start_len);
+    let history_tokens = ys_loop::token::estimate_session_tokens(&history);
+    let plan = crate::reflect::plan_reflect(crate::reflect::PlanCtx {
+        state,
+        config,
+        agent,
+        model: wiring.model_arc(),
+        history_tokens,
+        summary,
+        explicit,
+        wrote_this_turn: wrote,
+    });
+    if !plan.is_run() {
+        return;
+    }
+    // 开始行先落地（跟 await 同生共死），再跑，再发结果行。
+    eprintln!("{}", crate::reflect::START_LINE);
+    let line = crate::reflect::finish_reflect(state, agent, plan, history).await;
+    eprintln!("{line}");
 }
 
 /// `--json` 首行的会话记录（ADR-001 决策 1）：形如 `{"type":"session","id":"<stem>"}`，先于任何 `Envelope`；`path == None`（内存会话）不输出。
@@ -3153,6 +3200,10 @@ fn run_one_shot(
         tool_specs,
     );
     let mut observed_rounds = 0u32;
+    // 自学习回路的两个跨回合计数器（一次 run 内跨回合累加；进程结束即丢）。
+    let mut reflect_state = crate::reflect::ReflectState::default();
+    // 用户显式说「记住 X」⇒ 当回合就学（不要等计数，M9）。判据用**展开前**的原文。
+    let explicit = crate::reflect::is_explicit_request(&raw_task);
     let outcome = if json {
         rt.block_on(run_json_mode(
             agent,
@@ -3169,6 +3220,8 @@ fn run_one_shot(
             debug.as_mut(),
             &debug_session_id,
             &mut observed_rounds,
+            &mut reflect_state,
+            explicit,
         ))
     } else {
         rt.block_on(run_print_mode(
@@ -3186,6 +3239,8 @@ fn run_one_shot(
             debug.as_mut(),
             &debug_session_id,
             &mut observed_rounds,
+            &mut reflect_state,
+            explicit,
         ))
     };
     let result = match outcome {
@@ -3363,9 +3418,13 @@ fn build_factory(
     Option<std::sync::Arc<ys_tools_memory::MemoryStore>>,
 ) {
     // 跨会话记忆三个模式都读真实路径（记忆的意义就是跨会话）；开关关 ⇒ `None`，不读不写盘。
-    let memory = config
-        .memory_enabled()
-        .then(|| ys_tools_memory::MemoryStore::open(&config::Config::memory_roots(workspace)));
+    // 画像（`~/.yushan/USER.md`）单独挂：它不在 `memory_roots`（那两个根是 `.../memory/` 目录）。
+    let memory = config.memory_enabled().then(|| {
+        ys_tools_memory::MemoryStore::open_with_profile(
+            &config::Config::memory_roots(workspace),
+            config::user_profile_path(),
+        )
+    });
     let factory = assembly::AgentFactory::new(
         web,
         catalogue,
@@ -3884,6 +3943,8 @@ fn init_startup_paths_and_config(
         },
     );
     worktree::set_worktrees_root(paths.worktrees.clone());
+    // 画像落点随 `--config` 派生（与其它落点同源）；未设 `--config` 时它也是 `~/.yushan/USER.md`。
+    config::set_user_profile_path(paths.user_profile.clone());
     let channel = config::normalize_channel(args.channel.as_deref());
     let mut config = config::Config::from_paths(&paths)?;
     if let Some(model) = args.model.as_deref() {
@@ -5299,6 +5360,7 @@ mod tests {
         let mut wiring = Wiring::ephemeral(Some(Box::new(model)), Box::new(sink));
 
         let mut observed_rounds = 0u32;
+        let mut reflect_state = crate::reflect::ReflectState::default();
         // 诊断日志钉在临时目录：`Config::from_env` 会按开发机的 `$HOME` 解出真实 `yushan.log`。
         let log_dir = unique_tmp_dir("print_two_turns");
         // `from_env` 会 `getenv` 凭证 key，须与并发改写 env 的测试串行；追问开关默认关 ⇒ 第二回合只可能来自清单判据。
@@ -5327,6 +5389,8 @@ mod tests {
                 None,
                 "test-session",
                 &mut observed_rounds,
+                &mut reflect_state,
+                false,
             ),
         )
         .await;

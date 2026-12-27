@@ -412,17 +412,19 @@ fn memory_prompts() -> Vec<ToolPrompt> {
             ],
         )]),
         // 父表追加段末位：`remember`（与工具表顺序一致）；子表不含它 ⇒ 门控自然不命中。
-        ToolPrompt::new("remember", "向跨会话记忆写入一条持久事实").with_guidelines(vec![
-            this_tool(
+        ToolPrompt::new("remember", "向跨会话记忆写入一条持久事实（按必填的 scope 选落点）")
+            .with_guidelines(vec![this_tool(
                 slot::REMEMBER_WHEN,
                 &[
                     "只在一条事实对以后的会话仍然成立、而且读代码看不出来时，才用 `remember` 记它：\
                      构建命令、环境约束、你已经踩过的坑、用户偏好。不要记一次性的过程细节、\
                      代码或文档里已经写了的东西，或只对这个任务成立的决策。每条一句话，\
-                     最多 160 字节 —— 更长会被拒",
+                     最多 160 字节 —— 更长会被拒。\
+                     **必填 `scope`**：关于用户本人的稳定偏好与习惯（回复风格、语言、工具链）用\
+                     `user`（写 ~/.yushan/USER.md，跨项目常驻）；关于本仓的事实用 `project`。\
+                     不写 scope 会被拒 —— 不设缺省。",
                 ],
-            ),
-        ]),
+            )]),
     ]
 }
 

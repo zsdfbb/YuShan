@@ -25,6 +25,8 @@ pub struct ConfigPaths {
     pub subagents: PathBuf,
     /// 受管工作树父目录。
     pub worktrees: PathBuf,
+    /// 用户画像真值（`USER.md`）：与其它落点同根，`--config` 换目录它也跟着走。
+    pub user_profile: PathBuf,
     /// `[paths]` 里显式给过值的键名（影响「只写不删」档位判定）。
     pub explicit: Vec<&'static str>,
 }
@@ -60,6 +62,7 @@ impl ConfigPaths {
             bg: root.join("bg"),
             subagents: root.join("subagents"),
             worktrees: root.join("worktrees"),
+            user_profile: root.join("USER.md"),
             explicit: Vec::new(),
             root,
         }
@@ -120,6 +123,7 @@ mod tests {
         assert_eq!(p.bg, PathBuf::from("/tmp/x/bg"));
         assert_eq!(p.subagents, PathBuf::from("/tmp/x/subagents"));
         assert_eq!(p.worktrees, PathBuf::from("/tmp/x/worktrees"));
+        assert_eq!(p.user_profile, PathBuf::from("/tmp/x/USER.md"));
     }
 
     /// 相对文件名的 `--config`（`ci.toml`）⇒ 根是 `.`，不能 panic 也不能退回 `$HOME`。

@@ -37,7 +37,7 @@ const CONTEXT_USAGE: &str = "用法：/context <tokens> | 128k | default";
 pub const SHELL_USAGE: &str = "用法：!<shell 命令>（例如 !git status）；直接在本机执行，不经过模型";
 
 /// 内置命令表（顺序即显示顺序）；补全浮层、`/help` 与 [`parse`] **同源**，故「看得到却不认识」结构上不可能。
-static COMMANDS: [CommandSpec; 23] = [
+static COMMANDS: [CommandSpec; 24] = [
     CommandSpec {
         name: "help",
         description: "显示可用命令",
@@ -128,6 +128,11 @@ static COMMANDS: [CommandSpec; 23] = [
         // 文案不提投递路径（回合中则在下一轮边界执行）——用户在 `/help` 里要的是「干什么、看到什么」。
         description: "压缩上下文；先提示再报告前后估算",
         arg_hint: None,
+    },
+    CommandSpec {
+        name: "remember",
+        description: "直接记下一条事实（不过模型）：user=用户画像，project=本仓记忆",
+        arg_hint: Some("<user|project> <一句话>"),
     },
     CommandSpec {
         name: "loop",
@@ -290,6 +295,8 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
         "loop" => parse_loop(&args),
         // `/goal [目标] | clear`：目标原文**从原始输入切出**（`args` 经 `split_whitespace` 重拼会折叠内部空白，而目标是用户原话）。
         "goal" => parse_goal(text[1 + name.len()..].trim()),
+        // `/remember <user|project> <一句话>`：直接写一条（**不过模型**，也不看计数）。
+        "remember" => parse_remember(text[1 + name.len()..].trim()),
         // 无参 → `None`：**默认落点由 app 侧决定**（TUI 不替 app 猜一个相对 cwd 的路径）。
         "export" => parse_export(&args, &arg),
         _ => skill_fallback(text, name, skills),
@@ -385,6 +392,28 @@ fn parse_agent(args: &[&str], arg: &dyn Fn() -> String) -> Action {
         Action::Local(LocalAction::AgentList)
     } else {
         Action::Request(Request::SetAgent { name: Some(arg()) })
+    }
+}
+
+/// `/remember <user|project> <一句话>`：直接写（不过模型）；`scope` 必填不设缺省（D6）。
+fn parse_remember(args: &str) -> Action {
+    let mut parts = args.splitn(2, char::is_whitespace);
+    let (scope, text) = (parts.next().unwrap_or(""), parts.next().unwrap_or("").trim());
+    if text.is_empty() {
+        return Action::Local(LocalAction::Hint(
+            "用法：/remember <user|project> <一句话>；user 写 ~/.yushan/USER.md（用户画像），\
+             project 写本仓记忆"
+                .to_string(),
+        ));
+    }
+    match scope {
+        "user" | "project" => Action::Request(Request::Remember {
+            scope: scope.to_string(),
+            text: text.to_string(),
+        }),
+        other => Action::Local(LocalAction::Hint(format!(
+            "未知 scope ({other})；合法值只有两个：user、project"
+        ))),
     }
 }
 
@@ -1334,14 +1363,49 @@ mod tests {
         );
     }
 
-    /// `all_commands()` 恰好 23 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
+    /// `all_commands()` 恰好 24 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
     #[test]
-    fn all_commands_len_is_23() {
+    fn all_commands_len_is_24() {
         assert_eq!(
             all_commands().len(),
-            23,
+            24,
             "命令表增删必须同步本断言与 `&[CommandSpec; N]` 的 N"
         );
+    }
+
+    /// `/remember <scope> <文本>`：直接发 `Request::Remember`（不过模型）。
+    #[test]
+    fn parse_remember_requires_explicit_scope() {
+        assert_eq!(
+            parse("/remember user 回复先给结论"),
+            Action::Request(Request::Remember {
+                scope: "user".into(),
+                text: "回复先给结论".into(),
+            })
+        );
+        assert_eq!(
+            parse("/remember project 构建入口是 scripts/cargo-build.sh"),
+            Action::Request(Request::Remember {
+                scope: "project".into(),
+                text: "构建入口是 scripts/cargo-build.sh".into(),
+            })
+        );
+    }
+
+    /// 不猜 scope：缺 / 非法一律本地提示（不静默落库）。
+    #[test]
+    fn parse_remember_rejects_missing_or_unknown_scope() {
+        for input in ["/remember", "/remember user", "/remember global 一条"] {
+            match parse(input) {
+                Action::Local(LocalAction::Hint(text)) => {
+                    assert!(
+                        text.contains("user") && text.contains("project"),
+                        "{input} 的提示必须两个合法值都列出：{text}"
+                    );
+                }
+                other => panic!("{input} 应给本地提示，实际 {other:?}"),
+            }
+        }
     }
 
     /// `/plan` 无参只切角色；有参把**原文**当任务带过去（内部连续空白不折，同 `/goal`）。
@@ -1900,7 +1964,7 @@ mod tests {
             vec![
                 "help", "keybind", "status", "skills", "copy", "quit", "thinking", "panel",
                 "effort", "context", "theme", "model", "login", "logout", "new", "clear", "resume",
-                "compact", "loop", "goal", "export", "agent", "plan",
+                "compact", "remember", "loop", "goal", "export", "agent", "plan",
             ],
             "命令表与设计 §6 逐条对应（顺序即显示顺序）"
         );

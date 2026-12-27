@@ -228,3 +228,61 @@ review 的 13 条已全部处置：
 | R3-5 | ADR 口径同步 | `0097` 决策 7 改为 10/15 两计数 + 写后清零、删掉「本次只做 `rounds` 一条 / 每会话 ≤2 次 / 偏离 §4.2」；新增决策 10（可见性）。 |
 
 **仍然未做（有意）**：跨会话恢复计数器（`/new` 归零）、阈值做成配置、复盘历史列表 `/reflect log`、复盘结果自动回灌主会话。
+
+---
+
+## 第四轮：实现后的独立 deep review（2026-12-27）
+
+设计定稿并落地后，按 sequential-workflow 派了一个独立 deep review（不通过），
+报了 **3 个 P0 + 4 个 P1 + 6 个 P2**。全部已修并各自补了变异靶。
+
+### P0（三条都直接违背不变量）
+
+| # | 问题 | 根因 | 处置 | 变异靶 |
+|---|---|---|---|---|
+| P0-1 | **画像从不落盘**（`~/.yushan/USER.md` 这个交付物不存在） | `MemoryStore::open` 恒传 `profile_path: None`，`open_with_profile` 无人调用 | `main.rs` 造 store 时改调 `open_with_profile(roots, Config::user_profile_path())` | `profile_layer_persists_to_its_own_file`（连 `open_with_profile` 的 profile 参数一起挡掉 ⇒ 3 条用例红） |
+| P0-2 | **写后清零看整条会话**（不是本回合）⇒ 写过一次就永久静音 | `called_remember(&history)` 扫整条历史 | `called_remember(messages, since)` 加「回合起始历史下标」；三处入口（TUI / `-p` / `--json`）都在 `run_chain` 之前记 `turn_start_len` | `remember_call_is_detected_for_write_after_reset`（含「上一回合写过不算」断言） |
+| P0-3 | **`count_writes` 恒为 0**（结果行永远是「没值得记的」） | 它扫 `result.final_message`（最后一条 **assistant** 消息），而 `ToolResult` 在单独的 `Role::User` 消息里（`basic.rs:1207-1211`） | 改成 `count_writes(&[Message])`，`run_reflect` 扫**整份复盘会话** | `run_reflect_reports_the_real_write_count`（真写一条 ⇒ 必须数出 1） |
+
+### P1
+
+| # | 问题 | 处置 |
+|---|---|---|
+| P1-1 | 开始行在复盘 await **之后**才发；且 TUI 把两行 `join("\n")` 成一条 `Outbound::Output`（状态行里会被前置 `✓ ` 还会带换行） | 把 `maybe_reflect` 拆成 `plan_reflect`（同步判据）+ `finish_reflect`（跑 + 返回结果行）；开始行由调用方**在 await 之前**单独发一条 `Outbound::Output`；`draw.rs` 的 `status_segments` 对已带 `✓`/`⟳` 的 note 不再重复前置 |
+| P1-2 | `-p` / `--json` 的 `explicit` 硬编码 `false`（M9 只对 TUI 成立） | 两个模式都算 `is_explicit_request(&raw_task)`（展开前的原文）并传下去 |
+| P1-3 | 画像路径丢 `Ambiguous` 护栏（同层重复 id 静默改第一条） | `slot_of` 改成计数命中：0 ⇒ `NotFound`、1 ⇒ 命中、≥2 ⇒ `MemoryReject::Ambiguous` |
+| P1-4 | M3 的关键用例是空断言（假绿） | 换成 `reflect_does_not_grow_the_parent_session`（父 `Wiring` 长度不变）+ 端到端 `reflect_does_not_leak_into_the_session_file`（10 回合触发复盘后，jsonl 里不含复盘指令；带「必须真触发过」前置断言） |
+
+### P2
+
+| # | 问题 | 处置 |
+|---|---|---|
+| P2-1 | `/new` 没把两计数归零（`/clear`、`/resume` 换会话也一样） | 三处都 `self.reflect.reset()` |
+| P2-2 | `/remember` 撞 id 的文案不可操作 | 撞 id 时区分「同一句已记下」/「id 被不同内容占用」两种说法 |
+| P2-3 | `is_status_note` 用宽泛中文前缀做协议层分流 | 改成精确形态：`⟳` 开头，或**恰好**是 `✓ 学完，没值得记的` / `✓ 学到 <纯数字> 条` |
+| P2-4 | `config.rs` 同一函数上叠了两个 `#[test]` + 注释矛盾 | 合并成一条，注释改成「两个开关的缺省都是开」 |
+| P2-5 | `reflect.rs` 里 `let expects = text == "记住";` 恒真断言 | 改成正反两组明确断言 |
+| P2-6 | 新增的多行注释违反「注释 ≤1 行」 | 本次改动引入的 12 处多行注释全部收紧（审计违规数 788 → 774） |
+
+### 复核结果
+
+修复后：`./scripts/par-test.sh 8` 全绿（73 个测试二进制）、两条 lint 通过、`cargo-build.sh` 干净。
+每个 P0 都做了变异复跑（把修好的地方退回 bug 形态 ⇒ 相应用例变红）。
+
+---
+
+## 第五轮：修复后的第二轮 deep review（2026-12-27）
+
+第二轮复审确认：**第一轮的 13 项全部真修好了，无 P0**（含变异靶验证）。但报了 **3 条 P1 + 2 条 P2**，已全部处置：
+
+| # | 问题 | 处置 |
+|---|---|---|
+| P1-1 | `-p` 的显式判据套在**整条任务正文**上（`contains`），长任务几乎必命中 ⇒ 每个 `-p` 回合都绕过计数烧一次复盘 | `is_explicit_request` 收窄成两种形态：**首行以 cue 开头**，或**整段 ≤40 字且含 cue**。用例 `long_task_text_does_not_trigger_explicit_entry`（长任务不命中 + 短祈使命中） |
+| P1-2 | `maybe_reflect` / `ReflectCtx` 是死代码（生产走 `plan_reflect` + `finish_reflect`），而有 6 条不变量用例测的是它 ⇒ 改生产接线不会让这些用例变红 | 把 4 条用例改成走**生产路径**（`drive` = `plan_reflect` → 开始行 → `finish_reflect`），删掉 `maybe_reflect` 与 `ReflectCtx`（dead_code 警告归零） |
+| P1-3 | `~/.yushan/USER.md` 不随 `--config <path>` 派生（其它落点都跟着走） | `ConfigPaths` 新增 `user_profile` 字段（跟 root）；`config::set_user_profile_path` 由 `main` 在 `from_paths` 后播种（同 `worktree::set_worktrees_root` 的进程级槽模式）；`config::user_profile_path()` 读它、未播种回落 `$HOME`。用例 `user_profile_path_follows_the_config_dir` + `paths.rs` 的落点全集断言 |
+| P2-4 | 取消 / 失败的回合也 `tick()` 计数（只增不减，下一次好回合突然跳阈） | `plan_reflect` 先判 `completed`，非正常收场**不推进计数**。用例 `cancelled_turn_does_not_tick_the_counters` |
+| P2-5 | 开始行发送失败时 `?` 短路 ⇒ 复盘不跑完、结果行不发 | 改成 `send_or_flush` 的 Err 不短路：复盘照跑（计数与归零不漏），只是不再把结果行进 `lines` |
+
+复审同时指出 M10 缺一条「`-p` 的 stdout 不含 `⟳`」的集成断言 —— 已补 `print_stdout_has_no_reflect_status_line`（`tests/headless_contract.rs`）：以显式入口 `-p "记住我喜欢简洁的回复"` 跑真实二进制，先断 stderr 含 `⟳ 复盘中`（前置：真的触发过复盘），再断 stdout 不含 `⟳`/`✓`。变异验证：把开始行也 `println!` 到 stdout ⇒ 红。
+
+修复后 `./scripts/par-test.sh 8` 全绿（73 个测试二进制）、两条 lint 通过、`cargo-build.sh` 零警告。

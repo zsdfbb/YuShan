@@ -7,7 +7,7 @@ use ys_core::ToolResult;
 use ys_tool::{SessionSlot, Tool, ToolContext, ToolError, ToolSpec};
 
 use crate::entry::render_line;
-use crate::store::{MAX_ENTRIES, MemoryStore};
+use crate::store::{MAX_ENTRIES, MemoryStore, Scope};
 
 /// `remember` 工具：三个动作的闭集写入面。
 pub struct RememberTool {
@@ -20,9 +20,13 @@ impl RememberTool {
         Self { store, slot }
     }
 
-    /// 首行 + `已用 n/24`（`n` 取合并视图的当前条数）。
-    fn report(&self, head: String) -> String {
-        format!("{head}\n已用 {}/{MAX_ENTRIES}", self.store.snapshot().len())
+    /// 首行 + `已用 n/24`（`n` 取**该落点**的当前条数：两处配额各自独立）。
+    fn report(&self, scope: Scope, head: String) -> String {
+        let count = match scope {
+            Scope::Project => self.store.snapshot().len(),
+            Scope::User => self.store.profile_snapshot().len(),
+        };
+        format!("{head}\n已用 {count}/{MAX_ENTRIES}")
     }
 }
 
@@ -31,7 +35,9 @@ impl Tool for RememberTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "remember",
-            "往跟会话长期记忆写一条事实（存进 MEMORY.md，从下个会话起进入索引）。三个动作：\
+            "往跟会话长期记忆写一条事实。两个落点（**必填 `scope`**）：`project` 写本仓记忆\
+             （存进 MEMORY.md，从下个会话起进入索引）；`user` 写用户画像（存进 ~/.yushan/USER.md，\
+             进每个会话的稳定前缀 —— 只放关于**用户本人**的稳定偏好与习惯）。三个动作：\
              add 新增一条（id 已存在会被拒 —— 改用 revise）、revise 改写命中的那条、\
              retire 移除一条（从索引里拿掉，归档且可恢复）。\n\n只记那些以后的会话仍然成立、\
              而且读代码看不出来的稳定事实（构建命令、环境约束、已经踩过的坑、用户偏好）；\
@@ -44,6 +50,11 @@ impl Tool for RememberTool {
                         "enum": ["add", "revise", "retire"],
                         "description": "add=新增一条；revise=改写已有那条；retire=从索引里拿掉（归档，可恢复）"
                     },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["project", "user"],
+                        "description": "落点：project=本仓记忆；user=用户画像（~/.yushan/USER.md，跨项目常驻）"
+                    },
                     "id": {
                         "type": "string",
                         "description": "稳定的短 id：只能是字母、数字与 `.` `_` `-`（如 bg-dir）；全表唯一"
@@ -53,7 +64,7 @@ impl Tool for RememberTool {
                         "description": "一句话事实，最多 160 字节，单行（换行会变空格）。retire 不需要"
                     }
                 },
-                "required": ["action", "id"]
+                "required": ["action", "scope", "id"]
             }),
         )
     }
@@ -72,9 +83,9 @@ impl Tool for RememberTool {
         let text = request.text.unwrap_or_default();
 
         let written = match request.action {
-            Action::Add => self.store.add(request.id, text, source),
-            Action::Revise => self.store.revise(request.id, text, source),
-            Action::Retire => self.store.retire(request.id, source),
+            Action::Add => self.store.add_in(request.scope, request.id, text, source),
+            Action::Revise => self.store.revise_in(request.scope, request.id, text, source),
+            Action::Retire => self.store.retire_in(request.scope, request.id, source),
         };
 
         match written {
@@ -86,7 +97,7 @@ impl Tool for RememberTool {
                     // 已删的那条不再回显（回显它就是回显一个不存在的行）。
                     Action::Retire => format!("已移除 ({id})"),
                 };
-                Ok(ToolResult::text(self.report(head), false))
+                Ok(ToolResult::text(self.report(request.scope, head), false))
             }
             // 拒绝原因必须回到模型眼前 —— 否则它只会重试同样的写入。
             Err(reject) => Ok(ToolResult::text(reject.message(), true)),
@@ -109,12 +120,22 @@ enum Action {
 
 struct Request<'a> {
     action: Action,
+    scope: Scope,
     id: &'a str,
     text: Option<&'a str>,
 }
 
-/// 解析 `{action, id, text}`。错误文案面向模型（说明**怎么改**）；`retire` 收到的 `text` 直接忽略。
+/// 解析 `{action, scope, id, text}`。错误文案面向模型（说明**怎么改**）；`retire` 收到的 `text` 直接忽略。
 fn parse(input: &Value) -> Result<Request<'_>, String> {
+    let sr = input.get("scope").and_then(Value::as_str).ok_or_else(|| {
+        "缺少 scope（user / project 之一）：user 写 ~/.yushan/USER.md（用户画像），\
+         project 写本仓库记忆"
+            .to_string()
+    })?;
+    let scope = Scope::parse(sr).ok_or_else(|| {
+        format!("未知 scope ({sr})；合法值只有两个：user、project")
+    })?;
+
     let action = input.get("action").and_then(Value::as_str).ok_or_else(|| {
         "缺少 `action`（字符串）：add / revise / retire 之一。\
              例：{\"action\": \"add\", \"id\": \"bg-dir\", \"text\": \"…\"}"
@@ -150,7 +171,12 @@ fn parse(input: &Value) -> Result<Request<'_>, String> {
         ));
     }
 
-    Ok(Request { action, id, text })
+    Ok(Request {
+        action,
+        scope,
+        id,
+        text,
+    })
 }
 
 fn action_name(action: Action) -> &'static str {
@@ -190,6 +216,7 @@ mod tests {
             &tool,
             json!({
                 "action": "add",
+                "scope": "project",
                 "id": "bg-dir",
                 "text": "后台命令落盘根目录由 [paths].bg 覆盖，须绝对路径"
             }),
@@ -214,7 +241,7 @@ mod tests {
     #[tokio::test]
     async fn add_duplicate_id_is_visible_rejection() {
         let (tool, store, _) = tool("sess-0");
-        let add = json!({"action": "add", "id": "bg-dir", "text": "第一条"});
+        let add = json!({"action": "add", "scope": "project", "id": "bg-dir", "text": "第一条"});
         call(&tool, add.clone()).await;
 
         let result = call(&tool, add).await;
@@ -230,13 +257,13 @@ mod tests {
         let (tool, store, _) = tool("sess-0");
         call(
             &tool,
-            json!({"action": "add", "id": "bg-dir", "text": "旧事实"}),
+            json!({"action": "add", "scope": "project", "id": "bg-dir", "text": "旧事实"}),
         )
         .await;
 
         let result = call(
             &tool,
-            json!({"action": "revise", "id": "bg-dir", "text": "新事实"}),
+            json!({"action": "revise", "scope": "project", "id": "bg-dir", "text": "新事实"}),
         )
         .await;
 
@@ -257,13 +284,13 @@ mod tests {
         let (tool, _, _) = tool("sess-0");
         call(
             &tool,
-            json!({"action": "add", "id": "bg-dir", "text": "已存在的一条"}),
+            json!({"action": "add", "scope": "project", "id": "bg-dir", "text": "已存在的一条"}),
         )
         .await;
 
         let result = call(
             &tool,
-            json!({"action": "revise", "id": "nope", "text": "随便"}),
+            json!({"action": "revise", "scope": "project", "id": "nope", "text": "随便"}),
         )
         .await;
 
@@ -285,14 +312,14 @@ mod tests {
         let (tool, store, _) = tool("sess-0");
         call(
             &tool,
-            json!({"action": "add", "id": "bg-dir", "text": "待退役"}),
+            json!({"action": "add", "scope": "project", "id": "bg-dir", "text": "待退役"}),
         )
         .await;
 
         // `retire` 不需要 `text`；多给了就忽略。
         let result = call(
             &tool,
-            json!({"action": "retire", "id": "bg-dir", "text": "多余"}),
+            json!({"action": "retire", "scope": "project", "id": "bg-dir", "text": "多余"}),
         )
         .await;
 
@@ -310,7 +337,7 @@ mod tests {
     async fn retire_miss_is_visible_rejection() {
         let (tool, _, _) = tool("sess-0");
 
-        let result = call(&tool, json!({"action": "retire", "id": "nope"})).await;
+        let result = call(&tool, json!({"action": "retire", "scope": "project", "id": "nope"})).await;
 
         assert!(result.is_error, "{}", result.content);
         assert!(result.content.contains("未命中"), "{}", result.content);
@@ -320,7 +347,7 @@ mod tests {
     async fn unknown_action_lists_the_three() {
         let (tool, _, _) = tool("sess-0");
 
-        let result = call(&tool, json!({"action": "delete", "id": "bg-dir"})).await;
+        let result = call(&tool, json!({"action": "delete", "scope": "project", "id": "bg-dir"})).await;
 
         assert!(result.is_error, "{}", result.content);
         for word in ["add", "revise", "retire"] {
@@ -336,14 +363,14 @@ mod tests {
     async fn missing_id_is_error_result_not_panic() {
         let (tool, store, _) = tool("sess-0");
 
-        let no_id = call(&tool, json!({"action": "add", "text": "没有 id"})).await;
+        let no_id = call(&tool, json!({"action": "add", "scope": "project", "text": "没有 id"})).await;
         assert!(no_id.is_error, "{}", no_id.content);
         assert!(no_id.content.contains("`id`"), "{}", no_id.content);
 
-        let bad_id = call(&tool, json!({"action": "add", "id": 42, "text": "x"})).await;
+        let bad_id = call(&tool, json!({"action": "add", "scope": "project", "id": 42, "text": "x"})).await;
         assert!(bad_id.is_error, "类型错同样要拒绝：{}", bad_id.content);
 
-        let no_text = call(&tool, json!({"action": "add", "id": "bg-dir"})).await;
+        let no_text = call(&tool, json!({"action": "add", "scope": "project", "id": "bg-dir"})).await;
         assert!(no_text.is_error, "add 缺 text 要拒绝：{}", no_text.content);
 
         assert!(store.is_empty(), "没有一个入参错误能写进 store");
@@ -357,7 +384,7 @@ mod tests {
 
         call(
             &tool,
-            json!({"action": "add", "id": "bg-dir", "text": "带来源"}),
+            json!({"action": "add", "scope": "project", "id": "bg-dir", "text": "带来源"}),
         )
         .await;
 
@@ -387,7 +414,7 @@ mod tests {
         let (tool, store, _) = tool("sess-0");
         let text = "字".repeat(60); // 60 个汉字 = 180 B
 
-        let result = call(&tool, json!({"action": "add", "id": "long", "text": text})).await;
+        let result = call(&tool, json!({"action": "add", "scope": "project", "id": "long", "text": text})).await;
 
         assert!(result.is_error, "{}", result.content);
         assert!(result.content.contains("160"), "{}", result.content);
@@ -406,7 +433,7 @@ mod tests {
 
         let result = call(
             &tool,
-            json!({"action": "add", "id": "one-more", "text": "第 25 条"}),
+            json!({"action": "add", "scope": "project", "id": "one-more", "text": "第 25 条"}),
         )
         .await;
 
@@ -418,5 +445,113 @@ mod tests {
             result.content
         );
         assert_eq!(store.snapshot().len(), MAX_ENTRIES, "被拒绝的写入不落盘");
+    }
+
+    // ── scope（M6 / M7）：必填、落点唯一、两处配额各自独立 ───────────────────
+
+    /// M6 变异靶：缺省 `scope` 落到 `project` ⇒ 本用例变红。
+    #[tokio::test]
+    async fn missing_scope_is_rejected_with_legal_values() {
+        let (tool, store, _) = tool("sess-0");
+
+        let result = call(&tool, json!({"action": "add", "id": "a", "text": "一条"})).await;
+
+        assert!(result.is_error, "缺 scope 必拒：{}", result.content);
+        assert!(result.content.contains("缺少 scope"), "{}", result.content);
+        for word in ["user", "project"] {
+            assert!(
+                result.content.contains(word),
+                "必须列出合法值 {word}：{}",
+                result.content
+            );
+        }
+        assert!(store.is_empty(), "被拒的写入不得落进任何一层");
+        assert!(store.profile_snapshot().is_empty(), "画像层也不得被写");
+    }
+
+    #[tokio::test]
+    async fn unknown_scope_lists_the_two() {
+        let (tool, store, _) = tool("sess-0");
+
+        let result = call(
+            &tool,
+            json!({"action": "add", "scope": "global", "id": "a", "text": "一条"}),
+        )
+        .await;
+
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("未知 scope (global)"), "{}", result.content);
+        assert!(store.profile_snapshot().is_empty());
+    }
+
+    /// M6 的另一半：`scope=user` 只写画像，不碰项目记忆（反之亦然）。
+    #[tokio::test]
+    async fn scope_routes_to_exactly_one_layer() {
+        let (tool, store, _) = tool("sess-0");
+
+        let user = call(
+            &tool,
+            json!({"action": "add", "scope": "user", "id": "concise", "text": "回复先给结论"}),
+        )
+        .await;
+        let project = call(
+            &tool,
+            json!({"action": "add", "scope": "project", "id": "bg-dir", "text": "后台目录"}),
+        )
+        .await;
+
+        assert!(!user.is_error, "{}", user.content);
+        assert!(!project.is_error, "{}", project.content);
+        let profile = store.profile_snapshot();
+        let profile_ids: Vec<&str> = profile.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(profile_ids, ["concise"], "user ⇒ 只进画像");
+        let snap = store.snapshot();
+        let merged: Vec<&str> = snap.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(merged, ["bg-dir"], "project ⇒ 只进项目记忆");
+        // 两处计数各自独立：各自都是 1/24。
+        assert!(user.content.contains("已用 1/24"), "{}", user.content);
+        assert!(project.content.contains("已用 1/24"), "{}", project.content);
+    }
+
+    /// M7：画像配额与项目记忆**各自独立** —— 项目记忆满 24 时画像仍能写。
+    #[tokio::test]
+    async fn profile_quota_is_independent_from_memory_quota() {
+        let (tool, store, _) = tool("sess-0");
+        for index in 0..MAX_ENTRIES {
+            store
+                .add(&format!("e{index}"), "一条事实", None)
+                .expect("前置条目应写入成功");
+        }
+
+        let result = call(
+            &tool,
+            json!({"action": "add", "scope": "user", "id": "concise", "text": "回复先给结论"}),
+        )
+        .await;
+
+        assert!(!result.is_error, "项目记忆满不得挡住画像：{}", result.content);
+        assert_eq!(store.profile_snapshot().len(), 1);
+    }
+
+    /// M7：画像自身满 24 条 ⇒ 拒绝并回喂当前画像（小截），不截断。
+    #[tokio::test]
+    async fn profile_full_rejects_and_feeds_back() {
+        let (tool, store, _) = tool("sess-0");
+        for index in 0..MAX_ENTRIES {
+            store
+                .add_in(Scope::User, &format!("u{index}"), "一条偏好", None)
+                .expect("前置画像条目应写入成功");
+        }
+
+        let result = call(
+            &tool,
+            json!({"action": "add", "scope": "user", "id": "one-more", "text": "第 25 条"}),
+        )
+        .await;
+
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("已满 24/24"), "{}", result.content);
+        assert!(result.content.contains("u0"), "必须回喂当前画像：{}", result.content);
+        assert_eq!(store.profile_snapshot().len(), MAX_ENTRIES);
     }
 }

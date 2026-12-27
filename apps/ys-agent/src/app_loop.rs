@@ -274,6 +274,8 @@ struct AppState {
     models_rx: Option<mpsc::Receiver<crate::provider::ModelCache>>,
     /// 回合边界没当场应用的请求（如追问链中排队的 `/plan <任务>`）—— 优先于 `request_rx` 被消费，保持先来后到。
     pending_requests: VecDeque<Request>,
+    /// 自学习回路的两个跨回合计数器（进程内；`/new` 归零，不进 `state.toml`）。
+    reflect: crate::reflect::ReflectState,
 }
 
 /// `run` 的启动参数（`run` 自己只管变量初始化，剩下的交给 [`AppState`] 与各分支辅助函数）。
@@ -473,6 +475,7 @@ impl AppState {
             sink_rx,
             models_rx,
             pending_requests: VecDeque::new(),
+            reflect: crate::reflect::ReflectState::default(),
         }
     }
 }
@@ -656,6 +659,7 @@ async fn handle_request(st: &mut AppState, req: Request) -> Result<RequestEffect
         Request::NewSession => Ok(st.handle_new_session().await),
         Request::ClearSession => Ok(st.handle_clear_session().await),
         Request::Compact => st.handle_compact().await,
+        Request::Remember { scope, text } => Ok(st.handle_remember(&scope, text)),
         Request::Export { path } => Ok(st.handle_export(path)),
         Request::ListSessions => Ok(st.handle_list_sessions()),
         Request::ResumeSession { target } => Ok(st.handle_resume_session(target).await),
@@ -764,6 +768,10 @@ impl AppState {
         let mut lines: Vec<String> = Vec::new();
         // **标题素材取 skill 展开之前的用户原文**（C3）—— 展开后的正文是 `<skill …>` 信封，不能当标题。
         let raw_user_text = ys_wiring::sessions::user_text(&message);
+        // `explicit` 必须在 move 之前算：用户这回合是不是直接说了「记住 X」（M9）。
+        let explicit = raw_user_text
+            .as_deref()
+            .is_some_and(crate::reflect::is_explicit_request);
         // **`/skill-name` 展开**（唯一的 skill 接线点）：复用 `Request::Prompt` 而**不加协议变体**；必须在 `run_turn_once` 之前（展开后的正文才是本回合真正的输入），且**只作用于用户原文**。
         let message = expand_skill_invocation(message, &self.config.skills, self.config.log_path());
         // 用户新发言即解除 `subagent_await` 的等待（追问链自身的推进回合不走这里）。
@@ -775,7 +783,11 @@ impl AppState {
         let enabled = self.config.follow_up_on_commit();
         let workspace = enabled.then(|| self.config.cwd.clone());
         let head_before = crate::post_turn::git_head(workspace.as_deref());
+        // 本回合的起始下标：写后清零只看**本回合新增**的消息（扫整条会话会永久静音）。
+        let turn_start_len = self.wiring.session_messages().len();
         let outcome = self.run_chain(message, raw_user_text).await?;
+        // 复盘判据要的两样（**在追问链拿走 outcome 之前**取）：收场形态 + 本回合轮数。
+        let summary = crate::reflect::TurnSummary::of(&outcome);
         let mut final_plan_lines = drive_follow_ups(
             self,
             outcome,
@@ -787,7 +799,56 @@ impl AppState {
         .await?;
         // 达成时的清单快照必须**在追问循环之后**落到 transcript —— 那时清单已被 `apply` 的硬规则清空，只能在 `advance` 判定时当场取。
         lines.append(&mut final_plan_lines);
+        // 自学习回路：回合结束后跑一次复盘（判据不满足则只推进计数、不发任何输出）。
+        lines.extend(self.run_reflect_after_turn(summary, explicit, turn_start_len).await?);
         Ok(RequestEffects::lines(lines))
+    }
+
+    /// 回合末自学习：判据同步跑，**开始行赶在 await 之前落地**，结果行进 `lines`。
+    async fn run_reflect_after_turn(
+        &mut self,
+        summary: crate::reflect::TurnSummary,
+        explicit: bool,
+        turn_start_len: usize,
+    ) -> Result<Vec<String>, AppLoopError> {
+        let history = self.wiring.session_messages().to_vec();
+        let wrote = crate::reflect::called_remember(&history, turn_start_len);
+        let history_tokens = ys_loop::token::estimate_session_tokens(&history);
+        let plan = crate::reflect::plan_reflect(crate::reflect::PlanCtx {
+            state: &mut self.reflect,
+            config: &self.config,
+            agent: &self.agent,
+            model: self.wiring.model_arc(),
+            history_tokens,
+            summary,
+            explicit,
+            wrote_this_turn: wrote,
+        });
+        if !plan.is_run() {
+            return Ok(Vec::new());
+        }
+        // 开始行当场发（单独一条 `Outbound::Output`，由 TUI 挂状态行）；不跟结果行拼成一条。
+        // 发送失败（消费者已消失）**不短路**：复盘照跑，否则计数与归零语义会漏。
+        let sent = send_or_flush(
+            &self.out_tx,
+            Outbound::Output(crate::reflect::START_LINE.to_string()),
+            &mut self.debug,
+            &self.stats,
+            self.run_rounds,
+        )
+        .await;
+        let line = crate::reflect::finish_reflect(
+            &mut self.reflect,
+            &mut self.agent,
+            plan,
+            history,
+        )
+        .await;
+        // 只有开始行真的发出去了才把结果行进 lines（否则屏上凭空多一条结果行）。
+        if sent.is_err() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![line])
     }
 
     /// 回合边界的清单 / 目标块 / 记忆索引注入：`Role::Harness` + 直接 append（不发事件）。
@@ -949,6 +1010,46 @@ impl AppState {
             lines.push("Loop stopped.".to_string());
         }
         // 视图交给循环尾部的统一刷新（它按 `loop_state` 现算，此刻已是 `None`）。
+        RequestEffects::lines(lines)
+    }
+
+    /// `/remember <scope> <文本>`：直接写一条（不过模型、不看计数，M9）。
+    fn handle_remember(&mut self, scope: &str, text: String) -> RequestEffects {
+        let Some(store) = &self.memory_store else {
+            return RequestEffects::lines(vec![
+                "记忆开关是关的（config.toml 的 memory）—— 打开后才能写记忆".to_string(),
+            ]);
+        };
+        let Some(scope) = ys_tools_memory::Scope::parse(scope) else {
+            return RequestEffects::lines(vec![format!(
+                "未知 scope ({scope})；合法值只有两个：user、project"
+            )]);
+        };
+        let id = crate::reflect::derive_id(&text);
+        let session = ys_wiring::session_id_for(self.wiring.session_path());
+        let source = Some(session.as_str()).filter(|id| !id.is_empty());
+        let lines = match store.add_in(scope, &id, &text, source) {
+            Ok(entry) => vec![format!("已记下 ({})：{}", entry.id, entry.text)],
+            // 撞 id（同句重说）⇒ 给可操作的话，而不是让人去 `revise` 一个自己看不见的 id。
+            Err(ys_tools_memory::MemoryReject::DuplicateId(found)) => {
+                if store
+                    .profile_snapshot()
+                    .iter()
+                    .any(|e| e.id == found && e.text == text)
+                    || store
+                        .snapshot()
+                        .iter()
+                        .any(|e| e.id == found && e.text == text)
+                {
+                    vec![format!("这句已经记下了 ({found})，无需重复")]
+                } else {
+                    vec![format!(
+                        "已有不同内容占用了同一个 id ({found})；换一种说法再试"
+                    )]
+                }
+            }
+            Err(reject) => vec![reject.message()],
+        };
         RequestEffects::lines(lines)
     }
 
@@ -1187,6 +1288,8 @@ impl AppState {
         self.session_path.record(self.wiring.session_path());
         // 清单真值跟随会话文件：只换内部路径，`todo` 工具持有的 `Arc` 不变 ⇒ 不需要重建工具表。
         self.factory.todo().retarget(self.wiring.session_path());
+        // 自学习回路的两个跨回合计数随会话归零（设计 §5：`/new` 归零，不跟历史恢复）。
+        self.reflect.reset();
         // `/new` **切新 debug 文件**（旧文件自然结束），并开一个新的 run。
         self.rebind_debug_file(true);
         RequestEffects::lines(lines)
@@ -1208,6 +1311,8 @@ impl AppState {
         self.session_path.record(self.wiring.session_path());
         // `/clear` 同理：清理后的会话清单从空开始。
         self.factory.todo().retarget(self.wiring.session_path());
+        // 同 `/new`：两个跨回合计数随会话归零。
+        self.reflect.reset();
         // 与 `/new` 一样切新 debug 文件（旧文件自然结束）并开一个新的 run。
         self.rebind_debug_file(true);
         // **只在成功时清屏**：失败时清屏会出现「屏空了、历史其实还在」；`session_event` 排在 `Output` 之前（I2）。
@@ -1329,6 +1434,10 @@ impl AppState {
         self.session_path.record(self.wiring.session_path());
         // 清单真值跟随目标会话文件（`/resume` 把清单也一起恢复）。
         self.factory.todo().retarget(self.wiring.session_path());
+        // 计数**不跟历史恢复**：换了会话（同路径不换）就归零。
+        if switched {
+            self.reflect.reset();
+        }
         // 按目标 meta 记录重建 agent（工具表 + working_dir + system prompt 一起换）；折表与装配都由本函数按目标工作区一次完成。
         if let Some(msg) = apply_resumed_workspace(
             &self.factory,
@@ -2835,6 +2944,25 @@ mod tests {
             true,
             true,
             None,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// 只挂记忆真值的 harness（`/remember` 与记忆注入用例用）：空 store ⇒ 不碰磁盘。
+    async fn spawn_app_loop_with_memory(model: Box<dyn Model>) -> Harness {
+        spawn_app_loop_full(
+            model,
+            false,
+            Vec::new(),
+            |_, _| {},
+            |b| b,
+            |_| None,
+            None,
+            false,
+            false,
+            false,
+            Some(Vec::new()),
             Vec::new(),
         )
         .await
@@ -4422,6 +4550,173 @@ mod tests {
             }
             other => panic!("第二条应为收场行：{other:?}"),
         }
+    }
+
+    // ---- /remember（D9 / M9）：直接写、不过模型、不看计数 ---------------------
+
+    /// `/new` 仍是一条可用的会话切换（计数归零的接线由 `ReflectState::reset` 的单测 +
+    /// `handle_new_session` 里那一行锁住 —— AppState 不外露，这里只能端到端确认命令本身没坏）。
+    #[tokio::test]
+    async fn new_session_still_works_after_the_reflect_wiring() {
+        let model = MockModel::new("mock");
+        model.push_text("好了");
+        let mut h = spawn_app_loop_with_memory(Box::new(model)).await;
+
+        // 跑一回合 ⇒ 计数被推进。
+        h.requests.send(prompt("随便问一句")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+
+        h.requests.send(Request::NewSession).await.unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let _ = take_view(&mut msgs);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Outbound::Output(t) if t.contains("Session cleared"))),
+            "{msgs:?}"
+        );
+    }
+
+    /// M3（端到端）：复盘跑完后，会话 jsonl 里**没有**复盘指令 —— 结果不回灌主会话。
+    #[tokio::test]
+    async fn reflect_does_not_leak_into_the_session_file() {
+        // 10 个用户回合 ⇒ 第 10 个回合末触发复盘（阈值 10）。
+        let model = MockModel::new("mock");
+        for _ in 0..10 {
+            model.push_text("好");
+        }
+        // 复盘回合那一发：模型只回一句（不调工具 ⇒ 0 条）。
+        model.push_text("无需记录");
+        let mut h = spawn_app_loop(Box::new(model), true, Vec::new()).await;
+
+        let mut saw_reflect = false;
+        for _ in 0..10 {
+            h.requests.send(prompt("随便问一句")).await.unwrap();
+            let msgs = collect_until_view(&mut h).await;
+            if msgs
+                .iter()
+                .any(|m| matches!(m, Outbound::Output(t) if t.contains('⟳')))
+            {
+                saw_reflect = true;
+            }
+        }
+        assert!(saw_reflect, "前置：10 个回合必须真的触发过一次复盘");
+
+        let dir = h.tmp.join("sessions");
+        let mut found_instruction = false;
+        for entry in std::fs::read_dir(&dir).expect("应有 sessions 目录") {
+            let path = entry.expect("目录项").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let body = std::fs::read_to_string(&path).unwrap_or_default();
+            if body.contains("本轮任务已结束") {
+                found_instruction = true;
+            }
+        }
+        assert!(
+            !found_instruction,
+            "复盘指令不得出现在会话 jsonl 里（结果不回灌主会话）"
+        );
+    }
+
+    /// M11：计数未到阈时，回合结束**一条 `Outbound::Output` 都不发**（不打扰用户）。
+    #[tokio::test]
+    async fn a_normal_turn_emits_no_reflect_output() {
+        let model = MockModel::new("mock");
+        model.push_text("好了");
+        let mut h = spawn_app_loop_with_memory(Box::new(model)).await;
+
+        h.requests.send(prompt("随便问一句")).await.unwrap();
+        let msgs = collect_until_view(&mut h).await;
+
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Outbound::Output(_))),
+            "未到阈不得发任何输出：{msgs:?}"
+        );
+    }
+
+    /// `/remember user <文本>` 直接写进画像 —— 模型队列**空着**（一调就 panic）⇒ 证明不过模型。
+    #[tokio::test]
+    async fn slash_remember_writes_profile_without_calling_the_model() {
+        // 模型队列故意空着：若真起了回合，`MockModel` 会 panic。
+        let mut h = spawn_app_loop_with_memory(Box::new(MockModel::new("mock"))).await;
+
+        h.requests
+            .send(Request::Remember {
+                scope: "user".to_string(),
+                text: "回复先给结论".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let mut msgs = collect_until_view(&mut h).await;
+        let _ = take_view(&mut msgs);
+
+        let text: String = msgs
+            .iter()
+            .filter_map(|m| match m {
+                Outbound::Output(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("已记下"), "应回一句「已记下」：{text}");
+    }
+
+    /// 同一句重说一次 ⇒ 给「已经记下了」，而不是让它去 `revise` 一个自己看不见的 id。
+    #[tokio::test]
+    async fn slash_remember_twice_says_already_recorded() {
+        let mut h = spawn_app_loop_with_memory(Box::new(MockModel::new("mock"))).await;
+        for round in 0..2 {
+            h.requests
+                .send(Request::Remember {
+                    scope: "user".to_string(),
+                    text: "回复先给结论".to_string(),
+                })
+                .await
+                .unwrap();
+            let mut step = collect_until_view(&mut h).await;
+            let _ = take_view(&mut step);
+            if round == 0 {
+                continue;
+            }
+            let text: String = step
+                .iter()
+                .filter_map(|m| match m {
+                    Outbound::Output(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("已经记下"), "重说应说「已经记下」：{text}");
+        }
+    }
+
+    /// 非法 scope / 空文本一律给一句可读的拒绝文案，不静默。
+    #[tokio::test]
+    async fn slash_remember_rejects_bad_scope() {
+        let mut h = spawn_app_loop_with_memory(Box::new(MockModel::new("mock"))).await;
+
+        h.requests
+            .send(Request::Remember {
+                scope: "global".to_string(),
+                text: "一条".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let mut msgs = collect_until_view(&mut h).await;
+        let _ = take_view(&mut msgs);
+        let text: String = msgs
+            .iter()
+            .filter_map(|m| match m {
+                Outbound::Output(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("未知 scope"), "{text}");
+        assert!(text.contains("user") && text.contains("project"), "{text}");
     }
 
     /// 否则用户会看到「正在压缩…」紧跟「Nothing to compact.」这种自相矛盾的输出；构造只能用**一条消息都没有**的新会话（两三条消息就能切出合法摘要段）。

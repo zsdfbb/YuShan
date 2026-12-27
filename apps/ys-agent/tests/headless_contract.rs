@@ -484,6 +484,27 @@ fn print_stdout_has_no_session_record() {
     roots.cleanup();
 }
 
+/// 2b. 复盘状态行（`⟳` / `✓`）只走 stderr：`-p` 的 stdout 是逐字结果，不得被瞬时提示弄脏（M10）。
+#[test]
+fn print_stdout_has_no_reflect_status_line() {
+    let server = MockServer::start(Script::FastText);
+    let roots = Roots::new("print_reflect_stderr");
+
+    // 显式入口（首行以 cue 开头）⇒ 不看计数，当回合就复盘（M9）。
+    let out = run_child(&["-p", "记住我喜欢简洁的回复"], &roots, &server.api_base());
+    let (stdout, stderr) = streams(&out);
+    assert!(
+        stderr.contains("⟳ 复盘中"),
+        "前置：显式入口必须真的触发一次复盘（stderr 应有开始行）\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains('⟳') && !stdout.contains('✓'),
+        "`-p` 的 stdout 不得出现复盘状态行：{stdout:?}"
+    );
+
+    roots.cleanup();
+}
+
 /// 3. `--json --resume <id>` 的首行 id 等于传入的 id（恢复态下不能改取「本次新建」的 id）。
 #[test]
 fn json_resume_first_line_echoes_requested_id() {

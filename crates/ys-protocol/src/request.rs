@@ -10,6 +10,26 @@ use crate::{Envelope, SessionSummary};
 #[derive(Clone, Debug, PartialEq)]
 pub struct SharedHistory(Arc<Vec<Message>>);
 
+/// 状态行瞬时提示的起始图标；用前缀约定而不新增 `Outbound` 变体（M10）。
+pub const STATUS_NOTE_ICONS: &[&str] = &["\u{27f3}"];
+
+/// 本条 `Outbound::Output` 该挂状态行吗（而不是进 transcript）；只认三种精确形态。
+pub fn is_status_note(text: &str) -> bool {
+    if STATUS_NOTE_ICONS
+        .iter()
+        .any(|icon| text.starts_with(icon))
+    {
+        return true;
+    }
+    if text == "✓ 学完，没值得记的" {
+        return true;
+    }
+    text.strip_prefix("✓ 学到 ").is_some_and(|rest| {
+        rest.strip_suffix(" 条")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
 impl SharedHistory {
     /// 包住一份共享快照（`Arc::clone` 即可，不复制消息）。
     pub fn new(messages: Arc<Vec<Message>>) -> Self {
@@ -80,6 +100,13 @@ pub enum Request {
     ClearSession,
     /// 压缩上下文：响应是两条 `Outbound::Output`（先开始行、再收场行；压不了时只一条）。
     Compact,
+    /// `/remember <scope> <文本>`：**直接写一条**（不过模型、不看计数）。`id` 由 app 侧派生。
+    Remember {
+        /// `user`（画像）或 `project`（本仓记忆）；非法值由 app 侧拒并回一句文案。
+        scope: String,
+        /// 一句话事实（≤160 B，超了由 store 拒并回喂）。
+        text: String,
+    },
     /// 导出会话：`None` 表示**由 app 侧决定默认落点** —— UI 不替 app 猜路径。
     Export { path: Option<PathBuf> },
     /// 列出既有会话（`/resume` 无参）。只读元数据，不加载消息体。
@@ -590,6 +617,28 @@ mod tests {
     }
 
     /// 纯追加变体不得扰动既有线格式（下面两串由实际输出抄录）。
+    /// 状态行分流：只认三种精确形态，宽泛的中文前缀不得被误吞。
+    #[test]
+    fn status_note_detection_is_exact() {
+        assert!(is_status_note("\u{27f3} 复盘中…"));
+        assert!(is_status_note("✓ 学完，没值得记的"));
+        assert!(is_status_note("✓ 学到 1 条"));
+        assert!(is_status_note("✓ 学到 12 条"));
+
+        for other in [
+            "✓ Logged in",
+            "✓ 学到了一件事",
+            "✓ 学完，但是另有隐情",
+            "Compacted: ~1234 tokens",
+            "",
+        ] {
+            assert!(
+                !is_status_note(other),
+                "{other:?} 不是状态行提示，不得被吞进状态行"
+            );
+        }
+    }
+
     #[test]
     fn existing_variants_unchanged() {
         assert_eq!(

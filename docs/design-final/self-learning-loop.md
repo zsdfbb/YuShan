@@ -84,6 +84,13 @@ TUI 命令表新增一条（24 条）；`parse_remember` 要求显式 `scope`（
 `Request::Remember { scope, text }`；app 侧 `handle_remember` 直接 `add_in`（不过模型、不看计数），
 `id` 由 `derive_id` 派生。
 
+**落点取向：默认 `user`。** `project` 写在 `<cwd>/.yushan/memory/MEMORY.md` —— 它在用户仓库的
+工作区里，而 `.yushan/` 不在任何 `.gitignore` 中（`docs/arch/persistent-memory/design.md:395`）
+⇒ 写 `project` 就是写进 git。所以三处写入文案（复盘指令 `reflect::INSTRUCTION`、
+`remember` 指引 `tool_prompts.rs`、工具 spec `tool.rs`）一律：**`user` 是默认**，
+`project` 只留给「换个仓库就不成立」的本仓事实，并明说它会进 git；`/remember` 的命令描述与
+用法提示同口径。拿不准则 `user` —— 个人习惯不得默认落到项目仓库里。
+
 ## 2. 判据与计数
 
 ```
@@ -133,6 +140,7 @@ TUI 命令表新增一条（24 条）；`parse_remember` 要求显式 `scope`（
 | M9 | 显式入口不被计数拦 | 显式入口塞进计数闸 | `explicit_ignores_the_counters` / `explicit_entry_reflects_with_zero_counters` / `slash_remember_writes_profile_without_calling_the_model` |
 | M10 | 复盘可见：开始行在 await 之前发出；不新增协议变体；`-p` 下在 stderr | 新增事件变体 / 开始行拧到 stdout | `triggered_reflect_emits_exactly_two_lines` + `run_reflect_reports_the_real_write_count` + TUI `reflect_lines_go_to_status_note_not_transcript` + `print_stdout_has_no_reflect_status_line`（含「stderr 真的出现 ⟳」前置） |
 | M11 | 未到阈一条输出都不发 | 未到阈也发 `⟳` | `below_threshold_emits_no_output_at_all` + `a_normal_turn_emits_no_reflect_output` |
+| M12 | 落点取向：**默认 `user`**，`project` 只留给本仓事实，且文案点明它会进 git | 文案退回「偏好用 user / 本仓用 project」的无取向措辞 | `reflection_instruction_defaults_to_the_user_layer` |
 
 ## 5. 已知不足
 

@@ -44,6 +44,9 @@ accepted（2026-12-26；上下文见 [`arch/knowledge-layers/context.md`](../arc
    `user` 写 `~/.yushan/USER.md`（用户画像，独立配额、常驻稳定前缀），`project` 写现有两层记忆。
    缺 `scope` **拒绝**，不设缺省 —— 否则模型永远不填，画像这层永远空着（就是今天的状态）。
    破坏性变更要一并改：工具 spec 描述、`tool_prompts.rs` 的 snippet/guideline、**12 处测试夹具**。
+   **落点取向：默认 `user`** —— `project` 落在 `<cwd>/.yushan/memory/`，在用户仓库工作区里且
+   `.yushan/` 不入 `.gitignore` ⇒ 写 `project` 等于把这条写进 git。所以文案把 `user` 定成缺省，
+   `project` 只留给「换个仓库就不成立」的本仓事实，并明说它会进 git（个人习惯不进项目仓库）。
 6. **自学习默认开，记忆随之默认开**（用户口径：「自学习默认开，这是用户的使用价值」）。
    配套：可关（一个开关）、可撤（`retire` 归档）、有界（24 条 / 160 B）、
    看得见（下一轮或下次装配生效；文件是普通 Markdown）。

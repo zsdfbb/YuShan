@@ -41,8 +41,10 @@ const MAX_HISTORY_RATIO: f64 = 0.6;
 pub(crate) const INSTRUCTION: &str = "[harness] 本轮任务已结束。回顾上面这次会话，\
 判断有没有**跨会话仍然成立**、而且读代码看不出来的事实值得记下来。\n\
 只记指得出来的结论；没有就什么都不做（直接回复「无需记录」即可）。\n\
-要记就用 `remember`，**必填 `scope`**：关于用户本人的稳定偏好与习惯用 `user`\
-（回复风格、语言、工具链）；关于本仓库的事实用 `project`。\n\
+要记就用 `remember`，**必填 `scope`**：**默认 `user`**（写 ~/.yushan/USER.md，只有这个人看得见）—— \
+关于用户的偏好、习惯、风格、语言、常用工具链都归它；只有换个仓库就不成立的本仓事实\
+（构建入口、目录约定、这仓库的坑）才用 `project`（写在仓库里的 .yushan/memory/，会进 git）。\
+拿不准就用 `user`。\n\
 本轮只允许 remember / read / grep / find / ls —— 不要调用其他工具，也不要重试被拒的工具。";
 
 /// 两个**跨回合**计数器 + 会话内状态。`/new` 归零（不做跨会话恢复）。
@@ -397,6 +399,32 @@ mod tests {
             iters: LEARN_ITERS - 1,
             ..gate()
         }));
+    }
+
+    /// 个人习惯不得默认写进仓库：复盘指令与 `remember` 指引都把 `user` 当缺省，并点明 `project` 会进 git。
+    #[test]
+    fn reflection_instruction_defaults_to_the_user_layer() {
+        assert!(
+            INSTRUCTION.contains("默认 `user`"),
+            "复盘指令必须把 user 写成默认落点：{INSTRUCTION}"
+        );
+        assert!(
+            INSTRUCTION.contains("会进 git"),
+            "必须点明 project 会进 git，否则模型会把个人习惯写进仓库：{INSTRUCTION}"
+        );
+        let guidelines: String = crate::tool_prompts::builtin_prompts()
+            .iter()
+            .flat_map(|p| p.guideline_entries())
+            .filter(|(tool, _)| *tool == "remember")
+            .flat_map(|(_, block)| block.lines.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for fragment in ["默认 `user`", "会进 git"] {
+            assert!(
+                guidelines.contains(fragment),
+                "remember 指引必须与复盘指令同口径（缺 `{fragment}`）：{guidelines}"
+            );
+        }
     }
 
     #[test]

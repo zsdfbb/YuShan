@@ -136,7 +136,7 @@ static COMMANDS: [CommandSpec; 25] = [
     },
     CommandSpec {
         name: "remember",
-        description: "直接记下一条事实（不过模型）：user=用户画像，project=本仓记忆",
+        description: "直接记下一条事实（不过模型）：user=用户画像（默认），project=本仓记忆（会进 git）",
         arg_hint: Some("<user|project> <一句话>"),
     },
     CommandSpec {
@@ -410,8 +410,8 @@ fn parse_remember(args: &str) -> Action {
     let (scope, text) = (parts.next().unwrap_or(""), parts.next().unwrap_or("").trim());
     if text.is_empty() {
         return Action::Local(LocalAction::Hint(
-            "用法：/remember <user|project> <一句话>；user 写 ~/.yushan/USER.md（用户画像），\
-             project 写本仓记忆"
+            "用法：/remember <user|project> <一句话>；user 写 ~/.yushan/USER.md（用户画像，\
+             个人习惯与偏好放这里）；project 写本仓记忆（会进 git，只放换个仓库就不成立的事实）"
                 .to_string(),
         ));
     }

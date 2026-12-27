@@ -35,9 +35,11 @@ impl Tool for RememberTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "remember",
-            "往跟会话长期记忆写一条事实。两个落点（**必填 `scope`**）：`project` 写本仓记忆\
-             （存进 MEMORY.md，从下个会话起进入索引）；`user` 写用户画像（存进 ~/.yushan/USER.md，\
-             进每个会话的稳定前缀 —— 只放关于**用户本人**的稳定偏好与习惯）。三个动作：\
+            "往跟会话长期记忆写一条事实。两个落点（**必填 `scope`**，**默认 `user`**）：\
+             `user` 写用户画像（~/.yushan/USER.md，进每个会话的稳定前缀，只有这个人看得见）——\
+             关于**用户本人**的偏好、习惯、风格、语言与常用工具链都放这里；\
+             `project` 写本仓记忆（存进仓库里的 .yushan/memory/MEMORY.md，**会进 git**）——\
+             只放换个仓库就不成立的本仓事实。拿不准就用 `user`。三个动作：\
              add 新增一条（id 已存在会被拒 —— 改用 revise）、revise 改写命中的那条、\
              retire 移除一条（从索引里拿掉，归档且可恢复）。\n\n只记那些以后的会话仍然成立、\
              而且读代码看不出来的稳定事实（构建命令、环境约束、已经踩过的坑、用户偏好）；\
@@ -53,7 +55,7 @@ impl Tool for RememberTool {
                     "scope": {
                         "type": "string",
                         "enum": ["project", "user"],
-                        "description": "落点：project=本仓记忆；user=用户画像（~/.yushan/USER.md，跨项目常驻）"
+                        "description": "落点：user=用户画像（~/.yushan/USER.md，跨项目常驻，默认）；project=本仓记忆（会进 git，只放换个仓库就不成立的事实）"
                     },
                     "id": {
                         "type": "string",

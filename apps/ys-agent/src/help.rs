@@ -10,9 +10,10 @@ const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
   ys-agent --json <任务>          JSON 事件模式（逐行 Envelope）
   ys-agent --resume [<id>]        恢复既有会话（默认新会话；裸 --resume 列出候选并选择，
                                         --resume <id> 指定会话 id 或文件路径；简写 -r）
-  ys-agent worktree <动词> …      create [name] | attach [name] | list | remove <name>
+  ys-agent worktree <动词> …      create [name] | attach [name] | list | remove <name> [--force]
                                         简写：wt c|a|l|rm；长短可混用
                                         create / attach 可带 -p / -j / -r；
+                                        remove --force 显式丢弃未提交改动（分支仍保留）；
                                         create 建完树即以新树为工作区启动
                                         `ys-agent worktree --help` 看子命令帮助
   ys-agent init                  生成 / 补齐 config.toml（只补缺失键，不覆盖已有值）

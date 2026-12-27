@@ -130,6 +130,8 @@ pub enum Request {
     SetAgent { name: Option<String> },
     /// `/plan [<任务>]`：切只读主 agent `plan`，有任务就在新角色下起一个回合。**切换与派发同一条请求** —— 成功与否只有 app 侧知道，TUI 无从据此拦下任务。
     Plan { task: Option<Message> },
+    /// `/cd <dir>`：切换工作区。载荷是**用户原话**（相对路径的基准是当前工作区，只有 app 侧知道它）。
+    SetCwd { path: String },
 }
 
 /// app → UI 的出站消息；`V` 是产品视图类型，故用标准 derive 自动为 `V` 加 serde 约束。
@@ -416,6 +418,14 @@ mod tests {
             },
             Request::SetAgent { name: None },
         );
+    }
+
+    /// `/cd <dir>` 的载荷是用户原话，往返不得丢。
+    #[test]
+    fn set_cwd_roundtrips_through_json() {
+        assert_roundtrip(&Request::SetCwd {
+            path: "../other-repo".into(),
+        });
     }
 
     #[test]

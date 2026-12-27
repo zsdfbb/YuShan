@@ -3,7 +3,7 @@
 ## 背景
 
 - 设计正文：`docs/arch/knowledge-layers/design-learning.md`（541 行，三轮修订后定稿）。
-  评审：同目录 `review.md`。决策：`docs/adr/0097-self-learning-reflection-loop.md`。
+  评审：同目录 `review.md`。决策：`docs/adr/0098-self-learning-reflection-loop.md`。
 - 现状：`remember` 只写两层项目/用户记忆（`~/.yushan/memory/MEMORY.md`），
   用户画像无处安放、无自学习回路、`remember` 无 `scope` 参数。
 - 目标：① `~/.yushan/USER.md` 用户画像层；② `remember` 必填 `scope`；

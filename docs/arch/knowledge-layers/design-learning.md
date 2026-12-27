@@ -4,7 +4,7 @@
 > [`design.md`](./design.md)（顶层设计，proposed，定五层知识与判据）。
 > 同类软件调研：Hermes Agent（见 `tmp/hermes-agent-knowledge-and-self-learning.md`）、Letta sleep-time agents、
 > Mem0 / Zep 的生产记忆架构。**本文所有 token 数字均为量级估算**（算式见 §5），基线 `master` @ 7399195。
-> 决策记录：[ADR-0097](../../adr/0097-self-learning-reflection-loop.md)。
+> 决策记录：[ADR-0098](../../adr/0098-self-learning-reflection-loop.md)。
 
 **一句话结论**：回合结束后，**用父 agent 自己**（同 system prompt 字节、同模型、同工具表）再跑一个回合，
 输入是「父会话历史 + 一条『回顾一下』指令」；工具限制在**运行期**做（不裁剪工具表，否则前缀作废）；
@@ -536,6 +536,6 @@ Hermes 的两个计数是**跨回合累积**，稀疏约一个量级。
 
 - [`context.md`](./context.md) — 上下文与约束（arch-explore）
 - [`design.md`](./design.md) — 顶层设计：五层知识、写入门槛、触发与存储（proposed）
-- [ADR-0097](../../adr/0097-self-learning-reflection-loop.md) — 决策记录
+- [ADR-0098](../../adr/0098-self-learning-reflection-loop.md) — 决策记录
 - [`../persistent-memory/design.md`](../persistent-memory/design.md) — 记忆的既有设计（两层、配额、注入）
 - [`../plugin-kernel/context.md`](../plugin-kernel/context.md) §7 — 「自改进回路不是插件」的边界

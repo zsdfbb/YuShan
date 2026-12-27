@@ -9,6 +9,8 @@
   不改名，以免既有指针失效（沿革见 [ADR-0066](0066-restore-in-app-text-selection.md)）。
 - `0095` 曾同时被两份占用（`0095-search-engine-cost-selection.md` 与解除「不做安全」的定位 ADR）；后者已改为
   [0096](0096-security-as-optional-component.md)，引用已同步。
+- `0097` 是 `/cd` 切工作区（`0097-session-cwd-switch.md`）；它与 `0095` 的搜索后端选型无关。
+- `0098` 是自学习回路（`0098-self-learning-reflection-loop.md`）；两份分支各自把 `0097` 给了新 ADR，合入时自学习那份顺延为 `0098`，引用已同步。
 
 ## 本地 ADR
 

@@ -51,6 +51,7 @@ GROUPS = (
     "sandbox",
     "empty-retry",
     "steer",
+    "cwd",
 )
 
 # 测试命令模板：`{pkg}` 由 `Mutant.package` 填，其余原样。
@@ -1988,6 +1989,70 @@ EMPTY_RETRY: list[Mutant] = [
 ]
 
 
+# ─────────────────── cwd：`/cd` 切工作区（会话内切目录） ───────────────────
+CWD_GROUP: list[Mutant] = [
+    Mutant(
+        group="cwd",
+        package="ys-agent",
+        name="① `/cd` 去掉 `is_dir` 校验（把文件当目录）",
+        desc="`canonicalize` 对普通文件也会成功 ⇒ 不查 `is_dir` 就把工作区切到一个文件上，此后一切工具路径都落在文件下。",
+        cmd=CMD_PKG,
+        expect_red="cd_invalid_target_keeps_state_untouched",
+        edits=[(
+            APP_LOOP,
+            """    if !target.is_dir() {
+        return Err(format!(
+            "不是目录：{}，保持当前工作区不变",
+            target.display()
+        ));
+    }
+""",
+            """    // MUTATION: 不查 is_dir
+""",
+        )],
+    ),
+    Mutant(
+        group="cwd",
+        package="ys-agent",
+        name="② `/cd` 不记句柄（退出行 / meta.workspace 指旧目录）",
+        desc="句柄是退出行与回合末 `SessionMeta.workspace` 的唯一来源 ⇒ 不记的话 `/resume` 会回到旧目录，且三处都不报错。",
+        cmd=CMD_PKG,
+        expect_red="cd_switches_workspace_consistently",
+        edits=[(
+            APP_LOOP,
+            "        self.worktree.record(binding);\n",
+            "        // MUTATION: 不记句柄\n        let _ = binding;\n",
+        )],
+    ),
+    Mutant(
+        group="cwd",
+        package="ys-agent",
+        name="③ `/cd` 不钉旧 `meta.cwd`（会话归属目录漂移）",
+        desc="`SessionMeta.cwd` 是启动归属目录（只在空槽写一次）；不先钉旧值的话，`/cd` 后的首个回合末会把它写成新目录。",
+        cmd=CMD_PKG,
+        expect_red="cd_does_not_overwrite_startup_cwd_in_meta",
+        edits=[(
+            APP_LOOP,
+            "        let pin = pin_cwd.then(|| old_cwd.clone());",
+            "        let pin: Option<PathBuf> = None;\n        let _ = &pin_cwd;\n        let _ = &old_cwd;",
+        )],
+    ),
+    Mutant(
+        group="cwd",
+        package="ys-agent",
+        name="④ `/cd` 回共享工作区不清 `meta.workspace`（下次 `/resume` 回旧目录）",
+        desc="句柄回 `None` 了，但 `meta.workspace` 仍指着旧目录 ⇒ `/resume` 这个会话时会恢复旧工作区。",
+        cmd=CMD_PKG,
+        expect_red="cd_back_to_default_clears_binding",
+        edits=[(
+            APP_LOOP,
+            "                    if to_shared {\n                        meta.workspace = None;\n                    }\n",
+            "                    // MUTATION: 回共享时不清 meta.workspace\n",
+        )],
+    ),
+]
+
+
 BY_GROUP: dict[str, list[Mutant]] = {
     "cancellation": CANCEL,
     "goal": GOAL_GROUP,
@@ -2001,6 +2066,7 @@ BY_GROUP: dict[str, list[Mutant]] = {
     "sandbox": SANDBOX_GROUP,
     "empty-retry": EMPTY_RETRY,
     "steer": STEER_GROUP,
+    "cwd": CWD_GROUP,
 }
 
 MUTANTS: list[Mutant] = [m for g in GROUPS for m in BY_GROUP[g]]

@@ -1,7 +1,7 @@
 # 自学习回路（知识分层）— As-built
 
 > 性质：**实际建成记录**（as-built）。只写当前代码的样子。
-> 决策依据：[ADR-0097](../adr/0097-self-learning-reflection-loop.md)。
+> 决策依据：[ADR-0098](../adr/0098-self-learning-reflection-loop.md)。
 > 设计输入：[`docs/arch/knowledge-layers/design-learning.md`](../arch/knowledge-layers/design-learning.md)
 > （评审 [`review.md`](../arch/knowledge-layers/review.md)）。
 > 设计计划：`docs/design-plans/completed/2026-12-27-knowledge-layers.md`。

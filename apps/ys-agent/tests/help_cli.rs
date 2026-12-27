@@ -339,31 +339,86 @@ fn print_mode_task_text_named_help_does_not_print_help() {
     );
 }
 
-/// T7：`worktree --help` 不是 help —— 子命令级帮助不存在，`--help` 在此是以 `-` 开头的名参。
+/// T7：`worktree --help` 是子命令级帮助（exit 0 / stdout 帮助 / stderr 为空 / 不读凭证）。
 #[test]
-fn worktree_subcommand_help_is_not_help() {
+fn worktree_subcommand_help() {
     let roots = Roots::new("t7");
-    let out = run_guarded_output(&["worktree", "--help"], &roots);
-    let (stdout, stderr) = streams(&out);
+    for argv in [
+        vec!["worktree", "--help"],
+        vec!["wt", "-h"],
+        vec!["worktree", "help"],
+        vec!["wt", "create", "--help"],
+        vec!["worktree", "attach", "-h"],
+        vec!["worktree", "list", "help"],
+        vec!["worktree", "remove", "--help"],
+        vec!["worktree", "create", "feat", "--debug", "--help"],
+    ] {
+        let out = run_guarded_output(&argv, &roots);
+        let (stdout, stderr) = streams(&out);
+        assert!(
+            out.status.success(),
+            "ys-agent {} 应 exit 0\n--- stderr ---\n{stderr}",
+            argv.join(" ")
+        );
+        assert!(
+            stderr.trim().is_empty(),
+            "ys-agent {} 的 stderr 应为空，实际：\n{stderr}",
+            argv.join(" ")
+        );
+        for needle in [
+            "ys-agent worktree ——",
+            "create [name]",
+            "attach [name]",
+            "list",
+            "remove <name>",
+            "公共 flag：",
+            "--config <path>",
+        ] {
+            assert!(
+                stdout.contains(needle),
+                "ys-agent {} 的帮助缺 {needle:?}\n--- stdout ---\n{stdout}",
+                argv.join(" ")
+            );
+        }
+        assert!(
+            hits_help_markers(&stdout).is_empty(),
+            "子命令帮助不应打印顶层帮助段，argv = {argv:?}"
+        );
+    }
+}
 
-    let hits_out = hits_help_markers(&stdout);
-    let hits_err = hits_help_markers(&stderr);
+/// T7b：`init --help` 也是子命令级帮助。
+#[test]
+fn init_subcommand_help() {
+    let roots = Roots::new("t7b");
+    for argv in [
+        vec!["init", "--help"],
+        vec!["init", "-h"],
+        vec!["init", "help"],
+    ] {
+        let out = run_guarded_output(&argv, &roots);
+        let (stdout, stderr) = streams(&out);
+        assert!(
+            out.status.success(),
+            "ys-agent {} 应 exit 0\n--- stderr ---\n{stderr}",
+            argv.join(" ")
+        );
+        assert!(stderr.trim().is_empty(), "stderr 应为空，实际：\n{stderr}");
+        assert!(
+            stdout.contains("ys-agent init ——") && stdout.contains("公共 flag："),
+            "init 帮助内容不符：\n{stdout}"
+        );
+        assert!(
+            hits_help_markers(&stdout).is_empty(),
+            "init 帮助不应打印顶层帮助段"
+        );
+    }
     assert!(
-        hits_out.is_empty() && hits_err.is_empty(),
-        "`worktree --help` 不是子命令级帮助，不得打印帮助文档。\n\
-         stdout 命中特征串：{hits_out:?}\n\
-         stderr 命中特征串：{hits_err:?}\n\
-         --- stdout ---\n{stdout}\n\
-         --- stderr ---\n{stderr}"
-    );
-    assert!(
-        stdout.trim().is_empty(),
-        "`worktree --help` 打在 stderr 上的报错不该污染 stdout（数据流纯净），实际 stdout：\n{stdout}"
-    );
-    assert!(
-        !out.status.success(),
-        "`worktree --help` 应以非 0 退出（名字不能以 `-` 开头）\n\
-         --- stderr ---\n{stderr}"
+        !roots.home.join(".yushan").join("config.toml").exists()
+            || std::fs::read_to_string(roots.home.join(".yushan").join("config.toml"))
+                .unwrap()
+                .contains("[paths]"),
+        "init --help 不应写出 init 模板"
     );
 }
 

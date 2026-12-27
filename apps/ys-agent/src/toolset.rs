@@ -920,7 +920,7 @@ pub(crate) mod tests {
         );
         // 父表指纹锚：覆盖基础 11 元 + 追加段，补上 `fp_tools` 对追加段 schema 漂移的静默盲区（新值随 `subagent_async` 的 `agent` 字段契约）。
         assert_eq!(
-            fp_parent, 0xbbcd89f098746d8bu64,
+            fp_parent, 0x6d2919152455df22u64,
             "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
 

@@ -2,7 +2,9 @@
 
 use ys_tool::{Gate, GuidelineBlock, Scope, ToolPrompt};
 
-use crate::prompt::{SUBAGENT_AWAIT_DESCRIPTION, SUBAGENT_LIST_DESCRIPTION, SUBAGENT_SEND_DESCRIPTION};
+use crate::prompt::{
+    SUBAGENT_AWAIT_DESCRIPTION, SUBAGENT_LIST_DESCRIPTION, SUBAGENT_SEND_DESCRIPTION,
+};
 
 /// guideline 块的**全局位次**。升序即渲染序；`slot` 一变前缀字节就变（故用命名常量 —— 插一块到中间会重编号整表）。
 pub(crate) mod slot {
@@ -385,8 +387,9 @@ fn subagent_steer_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::SUBAGENT_AWAIT,
                 &[
-                    "派发后自己无事可做就调 subagent_await，然后结束本回合；不要轮询\
-                     subagent_list / git status / 子 agent 产物文件。结果全部送达后 harness 会自动起新回合",
+                    "派发后自己无事可做就调 subagent_await，调用后立刻停止，不要再输出文字或调用任何工具；\
+                     不要轮询 subagent_list / git status / 子 agent 产物文件，也不要重复调 subagent_await。\
+                     结果全部送达后 harness 会自动起新回合",
                 ],
             ),
         ]),

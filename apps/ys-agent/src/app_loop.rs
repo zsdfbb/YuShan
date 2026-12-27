@@ -5751,33 +5751,43 @@ mod tests {
         factory.with_skill_roots_override(|cwd| vec![cwd.join(".yushan").join("skills")])
     }
 
-    /// 派发后台子 agent 的 harness（两处用例共用）；`child_prompt` 是子 agent 的 system prompt，模型用它区分父 / 子调用。
+    /// 派发后台子 agent 的 harness（三处用例共用）；`child_prompt` 是子 agent 的 system prompt，模型用它区分父 / 子调用。
     async fn spawn_with_async_subagent(model: Box<dyn Model>, child_prompt: &str) -> Harness {
+        let results = Arc::new(crate::subagent::PendingResults::default());
         spawn_app_loop_full(
             model,
             false,
             Vec::new(),
             |_, _| {},
-            |b| b.tools(vec![Box::new(crate::subagent::SubagentAsyncTool::new())]),
+            |b| b.tools(vec![
+                Box::new(crate::subagent::SubagentAsyncTool::new()),
+                Box::new(crate::subagent::SubagentAwaitTool::new(Arc::clone(&results))),
+            ]),
             |tmp| {
-                Some(crate::subagent::SubagentSetup::shared(
-                    child_prompt.to_string(),
-                    ys_component::RunLimits::new(3),
-                    Duration::from_secs(30),
-                    tmp.to_path_buf(),
-                    WebConfig::offline(FetchedDir::Temp(tmp.join("fetched"))),
-                    Arc::new(crate::subagent::SubagentsDir::at(
-                        tmp.join("subagents"),
-                        false,
-                    )),
-                    Arc::new(crate::subagent::PendingResults::default()),
-                    Arc::new(crate::subagent::LiveSubagents::default()),
-                ))
+                Some(
+                    crate::subagent::SubagentSetup::shared(
+                        child_prompt.to_string(),
+                        ys_component::RunLimits::new(3),
+                        Duration::from_secs(30),
+                        tmp.to_path_buf(),
+                        WebConfig::offline(FetchedDir::Temp(tmp.join("fetched"))),
+                        Arc::new(crate::subagent::SubagentsDir::at(
+                            tmp.join("subagents"),
+                            false,
+                        )),
+                        Arc::clone(&results),
+                        Arc::new(crate::subagent::LiveSubagents::default()),
+                    )
+                    .with_session(ys_tool::SessionSlot::new(format!(
+                        "ephemeral-{}",
+                        std::process::id()
+                    ))),
+                )
             },
             None,
             false,
             false,
-            false,
+            true,
             None,
             Vec::new(),
         )
@@ -5877,6 +5887,125 @@ mod tests {
             .filter(|e| matches!(e.event, AgentEvent::DeferredResult { .. }))
             .count();
         assert_eq!(deferred, 1, "应恰好一条 DeferredResult 事件");
+    }
+
+    const AWAIT_CHILD_PROMPT: &str = "你是慢子 agent";
+    const AWAIT_CHILD_OUTPUT: &str = "CHILD-AWAIT-OUTPUT";
+
+    struct AwaitInner {
+        parent_calls: AtomicU32,
+        child_calls: AtomicU32,
+        requests: Mutex<Vec<ModelRequest>>,
+        release: tokio::sync::Notify,
+        child_started: tokio::sync::Notify,
+    }
+    struct AwaitModel(Arc<AwaitInner>);
+
+    #[async_trait::async_trait]
+    impl Model for AwaitModel {
+        fn model_id(&self) -> &str {
+            "await-parent"
+        }
+
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            _sink: &mut dyn ModelEventSink,
+        ) -> Result<ModelResponse, ModelError> {
+            if request.system.as_deref() == Some(AWAIT_CHILD_PROMPT) {
+                self.0.child_calls.fetch_add(1, Ordering::Relaxed);
+                self.0.child_started.notify_one();
+                self.0.release.notified().await;
+                return Ok(text_response(AWAIT_CHILD_OUTPUT));
+            }
+            self.0.requests.lock().unwrap().push(request);
+            let n = self.0.parent_calls.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                Ok(ModelResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::ToolUse {
+                            id: ToolCallId("call-1".into()),
+                            name: "subagent_async".into(),
+                            arguments: serde_json::json!({
+                                "description": "慢活",
+                                "prompt": "干慢活",
+                            }),
+                        }],
+                    },
+                    usage: Usage::default(),
+                    finish_reason: FinishReason::ToolCalls,
+                })
+            } else if n == 1 {
+                Ok(ModelResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::ToolUse {
+                            id: ToolCallId("call-2".into()),
+                            name: "subagent_await".into(),
+                            arguments: serde_json::json!({}),
+                        }],
+                    },
+                    usage: Usage::default(),
+                    finish_reason: FinishReason::ToolCalls,
+                })
+            } else {
+                Ok(text_response("parent resumed"))
+            }
+        }
+    }
+
+
+    /// `subagent_await` 后本回合立即收场、追问链暂停，直到同会话所有句柄核销才自动起新回合。
+    #[tokio::test]
+    async fn await_ends_turn_and_parks_follow_up_until_all_handles_return() {
+        let inner = Arc::new(AwaitInner {
+            parent_calls: AtomicU32::new(0),
+            child_calls: AtomicU32::new(0),
+            requests: Mutex::new(Vec::new()),
+            release: tokio::sync::Notify::new(),
+            child_started: tokio::sync::Notify::new(),
+        });
+        let mut h =
+            spawn_with_async_subagent(Box::new(AwaitModel(Arc::clone(&inner))), AWAIT_CHILD_PROMPT)
+                .await;
+        h.requests.send(prompt("hi")).await.unwrap();
+        // 子 agent 一进 complete 就停在 release 上；父的 await 回合收场后它仍在跑，park 不被核销。
+        tokio::time::timeout(Duration::from_secs(2), inner.child_started.notified())
+            .await
+            .expect("子 agent 应已启动并阻塞在 release 上");
+        let msgs = collect_until_turn_end_view(&mut h).await;
+        let events = events_of(&msgs);
+        assert!(
+            events.iter().any(|e| matches!(
+                e.event,
+                AgentEvent::ToolResult { ref result, .. } if result.end_turn && result.content.contains("追问链已暂停")
+            )),
+            "await 结果必须带 end_turn 信号与暂停确认；实际事件：{:?}",
+            events.iter().filter(|e| matches!(e.event, AgentEvent::ToolResult { .. })).collect::<Vec<_>>()
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e.event, AgentEvent::AdviceInjected { .. })),
+            "park 期间不得注入追问推进句"
+        );
+        assert_eq!(
+            events.iter().filter_map(|e| match e.event { AgentEvent::RoundStarted { round } => Some(round), _ => None }).collect::<Vec<_>>(),
+            vec![1, 2],
+            "await 结果回喂后本回合立即收场，不得再起第 3 轮"
+        );
+        // 子 agent 在父回合收场后才完成 ⇒ 结果核销 park 并自动起新回合。
+        inner.release.notify_one();
+        let resumed = collect_until_turn_end_view(&mut h).await;
+        let requests = inner.requests.lock().unwrap().clone();
+        assert_eq!(inner.parent_calls.load(Ordering::Relaxed), 3);
+        assert!(
+            requests.iter().skip(2).any(|r| has_text(r, AWAIT_CHILD_OUTPUT)),
+            "句柄全部收场后应自动起新回合并补投子 agent 结果"
+        );
+        assert!(
+            events_of(&resumed).iter().any(|e| matches!(e.event, AgentEvent::DeferredResult { .. })),
+            "子结果须经 DeferredResult 进上下文"
+        );
     }
 
     /// **契约已变（ADR-0055）**：钉的是兼底保证「**结果一旦在表里，就不会丢**」（子 agent 是分离任务，回合结束不等于它死）—— 而不是第一版设想的「回合结束后完成」那条时序。

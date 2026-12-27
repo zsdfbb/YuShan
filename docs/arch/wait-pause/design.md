@@ -2,9 +2,9 @@
 
 ## 1. 做成什么样子
 
-父 agent 派发后台子 agent 后，若自己已无事可做，调用一个无参工具 `subagent_await()` 声明「我在等它们」；本回合正常收尾，追问链暂停，直到所等句柄的结果全部送达或用户再发言。它**不阻塞当前回合、不轮询、不新建唤醒通路**。
+父 agent 派发后台子 agent 后，若自己已无事可做，调用一个无参工具 `subagent_await()` 声明「我在等它们」；工具结果带 `end_turn` 信号，`BasicLoop` 在本批结果回喂后**立即收场**，追问链暂停，直到所等句柄的结果全部送达或用户再发言。它**不阻塞、不轮询、不新建唤醒通路**。
 
-**做完之后新增三件东西**：父表第四条 `subagent_*` 工具 `subagent_await`、`PendingResults` 上的会话级等待集合、`turn_advance::Advance::Parked` 闸门。下面就是它们的实际样子。
+**做完之后新增四件东西**：父表第四条 `subagent_*` 工具 `subagent_await`、`PendingResults` 上的会话级等待集合、`turn_advance::Advance::Parked` 闸门、`ToolResult.end_turn` 回合收场信号。下面就是它们的实际样子。
 
 ### 1.1 产物一：工具声明与回显
 
@@ -12,7 +12,7 @@
 
 ```rust
 pub const ORDER_SUBAGENT_AWAIT: u16 = 15;
-ToolPlugin::new(ORDER_SUBAGENT_AWAIT, vec![Box::new(SubagentAwaitTool::new(results, handles))])
+ToolPlugin::new(ORDER_SUBAGENT_AWAIT, vec![Box::new(SubagentAwaitTool::new(results))])
 ```
 
 **请求**（无参）：
@@ -24,7 +24,7 @@ ToolPlugin::new(ORDER_SUBAGENT_AWAIT, vec![Box::new(SubagentAwaitTool::new(resul
 **成功回显**（进 transcript 的 `ToolResult` 正文）：
 
 ```
-已等待 3 个子 agent：sa6.1、sa6.2、sa6.3。追问链已暂停；结果全部送达后自动继续，也可直接发消息打断等待。
+已等待 3 个子 agent：sa6.1、sa6.2、sa6.3。本回合已结束、追问链已暂停；结果全部送达后自动继续，也可直接发消息打断等待。
 ```
 
 **失败回显**（每类失败都拒绝置位，不静默降级）：
@@ -46,7 +46,7 @@ struct ParkState {
 }
 ```
 
-`park` 时快照 `SubagentHandles::live_handles()` 的升序集合；每收到一条 `Boundary::Deferred { handle, .. }` 就从集合核销对应 handle；集合空 ⇒ 清 `parked` 并锁外 `wake.notify_one()`。状态随 `SubagentSetup` 跨 `/resume` 共享，切换会话时按 `session` 隔离。
+`park` 时从 `SubagentRunner::session_id()` 读真实会话 id，快照 `live()` 的升序集合；会话 id 与 `deliver` / `is_parked` / `clear_park` 必须同源，否则等待集合永不被核销；每收到一条 `Boundary::Deferred { handle, .. }` 就从集合核销对应 handle；集合空 ⇒ 清 `parked` 并锁外 `wake.notify_one()`。状态随 `SubagentSetup` 跨 `/resume` 共享，切换会话时按 `session` 隔离。
 
 ### 1.3 产物三：追问判据的新出口
 
@@ -66,7 +66,7 @@ pub(crate) enum Advance {
 ### 1.4 用户看到的一次会话
 
 1. 用户：「按第一批清单开工」；模型派发 `subagent_async` 三个单元，拿到 `sa6.1` / `sa6.2` / `sa6.3`。
-2. 模型无事可做，调 `subagent_await()` → 看到「已等待 3 个子 agent…追问链已暂停」，本回合结束。
+2. 模型无事可做，调 `subagent_await()` → 工具结果带 `end_turn` 信号，看到「已等待 3 个子 agent…本回合已结束、追问链已暂停」，`BasicLoop` 直接收场，模型不再获得下一轮。
 3. 用户敲「耐心等待」→ 插话进会话，模型答「明白，我等结果」，**再调 `subagent_await()`**（若仍在等）；追问链不再注入「继续推进清单里的未完成项」，不产生轮询回合。
 4. `sa6.1` 完成 → `PendingResults` 核销 `sa6.1`，集合还剩 2 个 ⇒ 继续 park，不唤醒追问链。
 5. `sa6.3` 完成 → 集合空 ⇒ 清 park + `notify_one()`；TUI 的 `Wake::SubagentReturned` 起新回合，把三次结果一次补投给模型；模型做独立 review。
@@ -106,7 +106,7 @@ graph TD
 | `apps/ys-agent::app_loop` | `follow_up_chain` 收 `Parked` 即 break；`handle_subagent_returned` 与 `next_wake` 不变 | 改 | `apps/ys-agent/src/app_loop.rs:1396-1491`、`:486,535-552` |
 | `apps/ys-agent::main` | `-p` / `--json` 的 `advance_after_turn` 传 parked；park 未释放时等待释放 | 改 | `apps/ys-agent/src/main.rs:2179-2198`、`:2457-2480`、`:2586` |
 
-依赖方向不变：`ys-protocol` / `ys-tool` 不认识 `PendingResults`；`ys-tui-coding` 不认识 `ys-runtime`。`SubagentAwaitTool` 用构造注入拿 `Arc<PendingResults>` + `Arc<SubagentHandles>`，不改 `ToolContext`。
+依赖方向不变：`ys-protocol` / `ys-tool` 不认识 `PendingResults`；`ys-tui-coding` 不认识 `ys-runtime`。`SubagentAwaitTool` 用构造注入拿 `Arc<PendingResults>`，会话 id 与在跑句柄都从 `ToolContext.subagent` 读，不改 `ToolContext` 形状。
 
 ## 3. 关键数据流
 
@@ -142,6 +142,8 @@ headless: 等待 park_released() → 继续追问循环（结果在同回合内�
 - **M4 · 双路核销**：`deliver` 的直投与入表两路都调用 `redeem`。变异靶：只在一路核销 ⇒ 对应用例变红。
 - **M5 · 会话隔离**：会话 A 的 `Deferred` 不核销会话 B 的 park。变异靶：去掉 `session` 比对 ⇒ `park_is_session_scoped` 变红。
 - **M6 · 三入口同判据**：TUI `follow_up_chain` 与 headless `advance_after_turn` 都经 `turn_advance::advance`；`Stop` 与 `Parked` 都不发 `follow_up_text`。变异靶：TUI 单独读 `parked` ⇒ 一致性用例变红。
+- **M7 · 真会话 id**：`SubagentAwaitTool` 用 `runner.session_id()` 置位，与 `deliver` / `is_parked` 同源。变异靶：写空串 ⇒ `subagent_await_tool_parks_in_runner_session_and_ends_turn` 与 `await_ends_turn_and_parks_follow_up_until_all_handles_return` 变红。
+- **M8 · `end_turn` 立即收场**：工具结果的 `end_turn` 信号在 `BasicLoop` 并行段与串行段都传播，回喂后直接 `StopReason::Completed` 收场。变异靶：并行段丢信号 ⇒ `await_ends_turn_and_parks_follow_up_until_all_handles_return` 变红。
 
 ## 5. 成本基线（估算）
 
@@ -175,6 +177,9 @@ headless: 等待 park_released() → 继续追问循环（结果在同回合内�
 | 单元（`turn_advance.rs`） | `cancelled_wins_over_park` / `parked_blocks_push_only` | M2 |
 | 集成（`app_loop.rs`） | `await_pauses_follow_up_and_resumes_on_all_deferred` | M3 / M6 |
 | 集成（`main.rs`） | headless `subagent_await` 不提前退出、结果到齐后继续 | M6 |
+| 单元（`subagent.rs`） | `subagent_await_tool_parks_in_runner_session_and_ends_turn` | M7 |
+| 单元（`ys-loop::basic`） | `end_turn_tool_result_finishes_turn_without_another_model_round` | M8 |
+| 集成（`app_loop.rs`） | `await_ends_turn_and_parks_follow_up_until_all_handles_return` | M7 / M8 |
 
 ## 8. 决策与否决理由
 
@@ -182,7 +187,7 @@ headless: 等待 park_released() → 继续追问循环（结果在同回合内�
 
 与 `subagent_async` / `subagent_list` / `subagent_send` 同族；参数为空是因为等待集合由 `live_handles()` 快照决定，模型不需要手抄句柄。
 
-**否决 `wait`**：会被误读为阻塞 sleep，而本设计恰恰不阻塞当前回合；若叫 `wait`，description 首行必须写「不阻塞」，仍不如 `subagent_await` 自解释。
+**否决 `wait`**：会被误读为阻塞 sleep，而本设计恰恰不阻塞线程；若叫 `wait`，description 首行必须写「不阻塞」，仍不如 `subagent_await` 自解释。
 **否决 `wait { handles }`**：模型要手抄句柄，与「结果自动送达、不轮询」的既有约定相悖；将来要精确等待时再加法。
 
 ### D2 状态挂在 `PendingResults`，与队列共锁

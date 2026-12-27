@@ -52,6 +52,7 @@ GROUPS = (
     "empty-retry",
     "steer",
     "cwd",
+    "wait-pause",
 )
 
 # 测试命令模板：`{pkg}` 由 `Mutant.package` 填，其余原样。
@@ -1947,7 +1948,7 @@ STEER_GROUP: list[Mutant] = [
         expect_red="steer_skips_remaining_serial_calls_in_batch",
         edits=[(
             LOOP_BASIC,
-            "    if boundary.has_pending_steer() {\n        return Some(CoreToolResult::text(\n            \"工具未执行：已被用户插话打断\",\n            false,\n        ));\n    }",
+            "    if boundary.has_pending_steer() {\n        return Some(CoreToolResult::text(\"工具未执行：已被用户插话打断\", false));\n    }",
             "    // MUTATION: steer 跳过判据被去掉",
         )],
     ),
@@ -2053,6 +2054,91 @@ CWD_GROUP: list[Mutant] = [
 ]
 
 
+# ─────────────────── wait-pause：`subagent_await` 声明式等待（ADR-0094） ───────────────────
+WAIT_PAUSE_GROUP: list[Mutant] = [
+    Mutant(
+        group="wait-pause",
+        package="ys-agent",
+        name="① `subagent_await` 用空会话 id 置位（park 永不被核销）",
+        desc="与 `deliver` / `is_parked` 的真实会话 id 不同源 ⇒ 等待集合成孤儿，追问链永不恢复。",
+        cmd=CMD_PKG,
+        expect_red="subagent_await_tool_parks_in_runner_session_and_ends_turn",
+        edits=[(
+            SUBAGENT,
+            "        let waited = self.results.park(&runner.session_id(), live);",
+            '        let waited = self.results.park("", live);',
+        )],
+    ),
+    Mutant(
+        group="wait-pause",
+        package="ys-agent",
+        name="② `subagent_await` 不请求结束回合",
+        desc="工具结果不带 `end_turn` ⇒ 模型在 await 之后继续调工具/输出，暂停形同虚设。",
+        cmd=CMD_PKG,
+        expect_red=(
+            "subagent_await_tool_parks_in_runner_session_and_ends_turn",
+            "await_ends_turn_and_parks_follow_up_until_all_handles_return",
+        ),
+        edits=[(
+            SUBAGENT,
+            "        .with_end_turn())",
+            "        )",
+        )],
+    ),
+    Mutant(
+        group="wait-pause",
+        package="ys-loop",
+        name="③ 并行工具段丢 `end_turn` 信号",
+        desc="并行段不把工具的请求收场信号传出去 ⇒ 含 `subagent_await` 的并行批仍让模型再跑一轮。",
+        cmd=CMD_PKG,
+        expect_red="end_turn_propagates_from_parallel_segment",
+        edits=[(
+            LOOP_BASIC,
+            """                        end_turn |=
+                            Self::run_parallel_segment(ctx, tool_calls, &indices, outcomes).await?;""",
+            "                        Self::run_parallel_segment(ctx, tool_calls, &indices, outcomes).await?;",
+        )],
+    ),
+    Mutant(
+        group="wait-pause",
+        package="ys-loop",
+        name="④ `end_turn` 不触发回合收场",
+        desc="`run_tool_batch` 忽略 `end_turn` ⇒ 工具结果回喂后仍继续调模型。",
+        cmd=CMD_PKG,
+        expect_red=(
+            "end_turn_tool_result_finishes_turn_without_another_model_round",
+            "end_turn_propagates_from_parallel_segment",
+        ),
+        edits=[(
+            LOOP_BASIC,
+            """            if end_turn {
+                let result = state
+                    .finish(ctx.events, StopReason::Completed, None)
+                    .await?;
+                return Ok(RoundFlow::Return(result));
+            }""",
+            "            let _ = end_turn;",
+        )],
+    ),
+    Mutant(
+        group="wait-pause",
+        package="ys-loop",
+        name="⑤ 重复批闸跳过 `subagent_await`",
+        desc="无参 await 到阈值被跳过并回喂「工具调用已跳过」⇒ 模型被带偏继续轮询。",
+        cmd=CMD_PKG,
+        expect_red="repeat_signature_exempts_subagent_await",
+        edits=[(
+            LOOP_BASIC,
+            """    if tool_calls.iter().any(|call| call.name == "subagent_await") {
+        return None;
+    }
+""",
+            "    // MUTATION: 不豁免 subagent_await\n",
+        )],
+    ),
+]
+
+
 BY_GROUP: dict[str, list[Mutant]] = {
     "cancellation": CANCEL,
     "goal": GOAL_GROUP,
@@ -2067,6 +2153,7 @@ BY_GROUP: dict[str, list[Mutant]] = {
     "empty-retry": EMPTY_RETRY,
     "steer": STEER_GROUP,
     "cwd": CWD_GROUP,
+    "wait-pause": WAIT_PAUSE_GROUP,
 }
 
 MUTANTS: list[Mutant] = [m for g in GROUPS for m in BY_GROUP[g]]

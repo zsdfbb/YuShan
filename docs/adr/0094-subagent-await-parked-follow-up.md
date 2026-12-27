@@ -2,7 +2,7 @@
 
 ## Status
 
-proposed（2026-12-24；设计见 [`arch/wait-pause/design.md`](../arch/wait-pause/design.md)）
+accepted（2026-12-24；设计见 [`arch/wait-pause/design.md`](../arch/wait-pause/design.md)）
 
 ## 背景
 
@@ -14,11 +14,12 @@ proposed（2026-12-24；设计见 [`arch/wait-pause/design.md`](../arch/wait-pau
 
 ## 决策
 
-1. **新增无参工具 `subagent_await`**，挂在父表 `subagent_plugin.rs` 的 `ORDER_SUBAGENT_AWAIT = 15`（子表不挂）。不阻塞当前回合；调用时快照 `SubagentHandles::live_handles()`，空集返回错误且不置位。确认文本进 transcript，不改 `PanelView`。
+1. **新增无参工具 `subagent_await`**，挂在父表 `subagent_plugin.rs` 的 `ORDER_SUBAGENT_AWAIT = 15`（子表不挂）。不阻塞线程；调用时从 `SubagentRunner::session_id()` 读真实会话 id、快照 `live()` 句柄，空集返回「无需等待」且不置位。工具结果带 `ToolResult.end_turn`，`BasicLoop` 回喂结果后立即 `StopReason::Completed` 收场，模型不再获得下一轮；确认文本进 transcript，不改 `PanelView`。
 2. **状态挂在 `PendingResults`**：`PendingInner` 在既有 `Mutex` 内加 `parked: Option<ParkState { session, handles: BTreeSet<String> }>`，与 `queue` 共锁。`deliver` 的直投与入表两路统一核销对应 handle；集合空才清 `parked` 并锁外 `notify_one()`。按 `session` 隔离。
 3. **`turn_advance::advance` 增 `parked: bool` 与 `Advance::Parked`**：只在 `goal::decide` 返回 `Push` 且 `parked == true` 时返回 `Parked`；取消、不可续、全终态、预算耗尽全部优先。`ys-protocol::FollowUp` 与 `StopCause` 不动。
 4. **三入口共用判据**：TUI `follow_up_chain` 收 `Parked` 即 break；既有 `Wake::SubagentReturned` 与 `handle_subagent_returned` 不变。`-p` / `--json` 在 `advance_after_turn` 返回 `Parked` 时单等待者等集合释放，然后继续追问循环（结果由同回合 `bind_results` 投递）。
 5. **不做自然语言识别**：「耐心等待」是插话，模型看到后应主动调 `subagent_await`；关键词匹配措辞无穷且语义歧义。
+6. **`subagent_await` 免于重复调用批闸**：`ys-loop::basic::repeat_signature` 对含 `subagent_await` 的批返回 `None` —— 无参等待签名恒定，到 `repeat_nudge_at` 会被跳过并回喂「工具调用已跳过」，反而把模型带偏。
 
 ## Considered Options
 

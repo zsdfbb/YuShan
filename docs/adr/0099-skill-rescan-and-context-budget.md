@@ -31,7 +31,7 @@ accepted ｜ 设计：[`docs/arch/knowledge-layers-gaps/design.md`](../arch/know
 2. **抽一个 `rebuild_agent(factory, .., cwd, role, reason)` 供 `/cd`、`/resume`、技能重扫三方共用**
    （`install_agent` 变成它的薄包装）。
    `limits.fixed_prompt_tokens` 在装配期算出（`assembly.rs:323`）并被压缩触发判据消费
-   （`main.rs:1370`），只换快照不重算会让压缩触发点漂移。**否决直调 `install_agent`**：
+   （`main.rs:1403`），只换快照不重算会让压缩触发点漂移。**否决直调 `install_agent`**：
    它无条件执行 `config.cwd = target_path`（`app_loop.rs:1878`）、失败时报「无法切换到工作区」
    （`:1873`）——重扫时用户没切工作区。**不给 `Agent` 加 `set_system_prompt`**：它是构造期固定
    字段（`crates/ys-runtime/src/agent.rs:59`），加 setter 就破了「Agent 无状态执行器」的边界。

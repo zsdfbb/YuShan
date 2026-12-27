@@ -201,3 +201,20 @@ impl CatalogueCell {
 | `design.md` §9 + §8 D6 | 简洁性 #1：去掉重复的「不做 `/skills reload`」 |
 | `design.md` §8 D4 | R4：顺序修正拆成 D4b（若决定做） |
 | `adr-0099` 决策 6 | 简洁性 #2：`.gitignore` 那句降为「影响」 |
+
+## 6. 闭环记录（2026-12-27）
+
+上述发现已全部处置，design.md 与 adr-0099 已同步修订；本节是放行前的复核结论。
+
+| 项 | 处置 | 落点 |
+|---|---|---|
+| 🔴 R1 复盘写不了 `SKILL.md` | **闭环**：场景改成「外部写盘」，§9 明写不放开 `write` 白名单 | `design.md` §1 / §1.4 / §9、adr-0099 决策 1 |
+| 🟡 R2 `install_agent` 调用不成立 | **闭环**：抽 `rebuild_agent(.., reason)` 三方共用，重扫不碰 `config.cwd` | `design.md` §2 / §3 / §8 D2、adr-0099 决策 2 |
+| 🟡 R3 §5 失效口径 | **闭环**：改成「skills 段之后全部内容 + 全部历史」 | `design.md` §5 |
+| 🟡 R4 顺序修正 | **已决定做**，拆成独立 D4b 并写明一次性字节变化 | `design.md` §1.5 D4b / §5 / §8 D4b、adr-0099 决策 5 |
+| 🟡 R5 `CatalogueCell` 接口 | **闭环**：`Mutex<Arc<Catalogue>>`、`snapshot() -> Arc<Catalogue>`、M4c `Arc::ptr_eq` | `design.md` §2 / §4 M4c / §8 D3、adr-0099 决策 3 |
+| 🟢 R6 IO 口径 | **闭环**：补「N = 两个扫描根条目之和，`scan_root` 只下一层」 | `design.md` §5 |
+| 🟢 R7 既有用例 | **闭环**：§7 补 `project_context_search_list_is_closed` 随签名改 | `design.md` §7 |
+| 简洁性 #1–#4 | **闭环**：重复论证压到 2 处、`.gitignore` 降为既有口径、M13 换成「重扫失败不半换」、TOCTOU 处置写明 | `design.md` §8/§9、adr-0099 决策 6 |
+
+**结论：无红灯、无未决项**，可进入 sequential-workflow 的放行判定。

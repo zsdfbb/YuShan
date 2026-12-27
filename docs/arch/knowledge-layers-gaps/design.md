@@ -41,7 +41,7 @@
         拆小那份文件，或把细节移到 docs/ 里让它按需读。
 ```
 
-- 启动期：并入 `startup_hints`（`main.rs:1395`，`skill_diags` 走的就是这条路）；
+- 启动期：并入 `startup_hints`（`main.rs:1429`，`skill_diags` 走的就是这条路）；
 - 运行期（`/cd` 换仓 / 重扫后重算）：一行 `Outbound::Output` 文本，**不新增协议变体**。
 
 实测本仓今天**零触发**：`AGENTS.md` = 13735 B，`~/.yushan/AGENTS.md` 不存在（`ls` 实测），
@@ -126,7 +126,7 @@ graph TD
 | `Config.skills` / `skills_omitted` | 与快照同源更新（`load_skills` 已是唯一写者） | 改 | `apps/ys-agent/src/config.rs:805` |
 | `load_project_context` | 加总量预算与诊断；返回 `(Vec<ContextFile>, Vec<String>)`；修顺序 | 改 | `apps/ys-agent/src/prompt.rs:345` |
 | `try_load` | 有界读（先 `metadata().len()`，超剩余额度整份跳过） | 改 | `apps/ys-agent/src/prompt.rs:375` |
-| 诊断通道 | `startup_hints` 多一个 `Option<String>`；运行期走一行 `Outbound::Output` | 改 | `apps/ys-agent/src/main.rs:1395` |
+| 诊断通道 | `startup_hints` 多一个 `Option<String>`；运行期走一行 `Outbound::Output` | 改 | `apps/ys-agent/src/main.rs:1429` |
 | `RememberTool::report` | `Scope::Project` 分支追加一句 | 改 | `adapters/tools-memory/src/tool.rs:24` |
 
 依赖方向不变：`tools-memory` 只拼字符串，不认识 `ys-loop` / `ys-runtime` / `ys-component`；
@@ -269,7 +269,7 @@ remember(scope=project)：
 ### D2 换快照走共用的 `rebuild_agent`，**不**直接调 `install_agent`
 
 `limits.fixed_prompt_tokens` 由装配期算出（`assembly.rs:323`）并被压缩触发判据消费
-（`main.rs:1370`），只换 `Catalogue` 不重算 ⇒ 触发点漂移。`Agent.system_prompt` 是构造期
+（`main.rs:1403`），只换 `Catalogue` 不重算 ⇒ 触发点漂移。`Agent.system_prompt` 是构造期
 固定字段（`crates/ys-runtime/src/agent.rs:59`）——**不给它加 setter**，那是「无状态执行器」的边界。
 
 **否决「直接复用 `install_agent`」**（候选 A 的取法）：

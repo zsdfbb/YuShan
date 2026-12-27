@@ -251,7 +251,8 @@ $ cp target/release/ys-agent.exe /path/in/PATH/ys-agent.exe
 
 - **沙箱可用**：`ys-seabox` 的 Windows 后端 = AppContainer（文件系统边界）+ Job Object（进程树）；
   默认读边界是「系统目录 + 工作区」（不承诺读全盘，AppContainer 是白名单模型）。
-  未实现：`StdioConfig::Fd`（unix-only）、`StdioTarget::Files` 的沙箱路径、凭据拒绝清单、网络控制。
+  `bash_bg` 的 `StdioTarget::Files` 走 `StdioConfig::Handle`（`DuplicateHandle` 后交 `STARTUPINFO.hStd*`）。
+  未实现：凭据拒绝清单、网络控制。
 - **`bash` 工具跑的是 `cmd /C`**，不是 POSIX sh：`ls` / `cat` / `od` / `tr` 这些不存在，管道与引号规则也不同。
   工具描述里会写明是 `cmd /C`。想让 agent 用 Git Bash 就跑 `cmd /C "bash.exe -c \"...\""`。
 - **控制台编码**（本轮修复）：ys-agent 启动时把控制台输出代码页切到 UTF-8（65001）；

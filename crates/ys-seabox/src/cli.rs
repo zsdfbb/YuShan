@@ -893,21 +893,22 @@ fn apply_seccomp_flags(
     for &nr in deny_nrs {
         config = config.with_seccomp_deny_nr(nr);
     }
+    // fd 只在 unix 上有意义（且 seccomp 本就只在 Linux 生效）。
+    #[cfg(unix)]
     for &fd in filter_fds {
-        // fd 只在 unix 上有意义（且 seccomp 本就只在 Linux 生效）。
-        #[cfg(unix)]
-        {
-            use std::os::fd::FromRawFd;
-            // SAFETY: fd 来自 CLI 参数，用户负责确保其有效性。
-            // 转为 OwnedFd 确保读取后自动 close。
-            let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-            let mut file = std::fs::File::from(owned_fd);
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut file, &mut bytes)
-                .map_err(|e| anyhow::anyhow!("failed to read seccomp BPF from fd {fd}: {e}"))?;
-            config = config.with_seccomp_filter(bytes);
-        }
-        #[cfg(not(unix))]
+        use std::os::fd::FromRawFd;
+        // SAFETY: fd 来自 CLI 参数，用户负责确保其有效性。
+        // 转为 OwnedFd 确保读取后自动 close。
+        let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let mut file = std::fs::File::from(owned_fd);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)
+            .map_err(|e| anyhow::anyhow!("failed to read seccomp BPF from fd {fd}: {e}"))?;
+        config = config.with_seccomp_filter(bytes);
+    }
+    // 非 unix：`--seccomp-filter-fd` 无 fd 概念，带值就直接报错（不能静默忽略）。
+    #[cfg(not(unix))]
+    if let Some(&fd) = filter_fds.first() {
         anyhow::bail!("--seccomp-filter-fd {fd}: no file descriptors on this platform");
     }
     Ok(config)

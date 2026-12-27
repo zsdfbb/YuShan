@@ -602,11 +602,22 @@ pub enum StdioConfig {
     Inherit,
     /// 内部 pipe；通过 `SandboxChild::take_stdout` / `take_stderr` / `take_stdin` 取出。
     Piped,
-    /// 预开 fd → dup2；`-1` 表示不修改对应标准流。
+    /// 预开 fd → dup2；`-1` 表示不修改对应标准流。**仅 unix**。
     Fd {
         stdin: i32,
         stdout: i32,
         stderr: i32,
+    },
+    /// 预开文件句柄 → 子进程的 0/1/2。**仅 Windows**。
+    ///
+    /// 与 unix 的 `Fd` 同义：Windows 没有 fd，只能传句柄。
+    /// 用 `std::os::windows::io::AsRawHandle` 取出的裸值；
+    /// `0` 表示「不修改对应标准流」（Windows 的 NULL 句柄）。
+    #[cfg(windows)]
+    Handle {
+        stdin: usize,
+        stdout: usize,
+        stderr: usize,
     },
 }
 

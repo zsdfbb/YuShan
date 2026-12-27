@@ -493,20 +493,25 @@ fn sandbox_stdio(
     }
 }
 
-/// Windows：沙箱的 `StdioConfig` 只支持 `Inherit`（`Piped` 走 `async_pipe_win` 那一侧；
-/// `StdioConfig::Fd { i32 }` 是 unix 的 fd 语义，Windows 上不可用）。
+/// Windows：`Piped` 走匿名管道；`Files` 把文件句柄交给 `StdioConfig::Handle`（dup 后继承）。
+/// `StdioConfig::Fd` 是 unix 的 fd 语义，Windows 上用不了。
 #[cfg(all(feature = "sandbox", windows))]
 fn sandbox_stdio(
     target: &StdioTarget,
 ) -> Result<(ys_seabox::StdioConfig, Option<std::fs::File>), String> {
+    use std::os::windows::io::AsRawHandle as _;
+
     match target {
         StdioTarget::Piped => Ok((ys_seabox::StdioConfig::Piped, None)),
-        // `Files` 需要把文件句柄交给 `CreateProcess` 的 `STARTUPINFO.hStd*`；
-        // 本版 `StdioConfig` 没有 Windows 的句柄形态 ⇒ 明确报错而不是静默丢输出。
-        StdioTarget::Files { .. } => Err(
-            "sandbox StdioTarget::Files is not implemented on Windows yet (see \n docs/arch/windows-sandbox/design.md §4.1)"
-                .to_string(),
-        ),
+        StdioTarget::Files { stdout, stderr } => {
+            // stdin 接 NULL（不改流）⇒ 子进程读 stdin 立即 EOF（等价 unix 的 /dev/null）。
+            let stdio = ys_seabox::StdioConfig::Handle {
+                stdin: 0,
+                stdout: stdout.as_raw_handle() as usize,
+                stderr: stderr.as_raw_handle() as usize,
+            };
+            Ok((stdio, None))
+        }
     }
 }
 
@@ -761,8 +766,10 @@ pub fn build_config(
         // 只读档：workspace 不进写根，但仍要可读。
         windows = windows.with_read(workspace.to_path_buf());
     }
-    let mut config = ys_seabox::SandboxConfig::default();
-    config.windows = windows;
+    let config = ys_seabox::SandboxConfig {
+        windows,
+        ..Default::default()
+    };
     Ok(config)
 }
 

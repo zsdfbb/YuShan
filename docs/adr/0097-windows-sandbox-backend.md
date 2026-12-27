@@ -34,6 +34,7 @@
    - `SandboxConfig` 加 **`pub windows: WindowsConfig`** 字段（`config.rs:48` 旁）
    - `SandboxChild::take_stdout/take_stderr/take_stdin` 在 Windows 上返回 **`OwnedHandle`**
      （按平台分叉签名，与 unix 的 `OwnedFd` 一一对应）
+   - `StdioConfig` 加 **`Handle { stdin, stdout, stderr: usize }`**（`#[cfg(windows)]`）
    `ys-seabox` 是独立可发布 crate，`README.md:119-122` 已有 0.1.0 的同类先例；升版须记 CHANGELOG。
 4. **默认读边界：接受「比 Linux/macOS 更严」。** `WorkspaceRw` 的 Windows 档 =
    AppContainer 白名单 + 最小系统读根（`%SystemRoot%`、`%SystemRoot%\System32`、
@@ -63,7 +64,8 @@
 - `tools-basic` 侧要同时改三处：`build_config` 的 Windows 臂、`sandbox_stdio` 的 Windows 臂、
   `Child::take_stdout` 的沙箱臂（不改则 Windows 上 `bash` 空返回）。
 - 已知差异：Windows 默认拒读（非读全盘）；`NetAccess::{Deny, Loopback, Ports}` 无对应物 ⇒
-  `--mac-net` / `--unshare-net` 在 Windows 上报错；`StdioConfig::Fd { i32 }` 是 unix-only 语义。
-- 两个技术风险需实测（设计 §4 / §4.1）：`OwnedHandle` → `AsyncRead` 的跨平台包装；
-  `STARTUPINFO.hStdOutput` 能否直接收 `Arc<File>` 的句柄。实测不通的退路已在设计里写明。
+  `--mac-net` / `--unshare-net` 在 Windows 上报错；`StdioConfig::Fd { i32 }` 保持 unix-only，
+  Windows 用新增的 **`StdioConfig::Handle { stdin, stdout, stderr: usize }`**（`#[cfg(windows)]`）。
+- 两个技术风险已实测通过（2026-12-26 真机）：`OwnedHandle` → `AsyncRead` 走 `tokio::fs::File`；
+  `STARTUPINFO.hStd*` 收的文件句柄用 `DuplicateHandle` 复制一份后能直接接收。
 - 本 ADR 不落地代码；实现在 `docs/exec-plans/` 另起计划。

@@ -173,12 +173,10 @@ impl Drop for WinSandbox {
 
 impl SandboxImpl for WinSandbox {
     fn spawn(&self, spec: &CommandSpec, stdio: StdioConfig) -> Result<SandboxChild> {
-        let mut stdio = stdio;
-        // `Fd { i32 }` 是 unix 的 fd 语义，Windows 上没有对应物（design §4.1）。
+        // `Fd { i32 }` 是 unix 的 fd 语义，Windows 上用 `Handle`（design §4.1）。
         if matches!(stdio, StdioConfig::Fd { .. }) {
-            bail!("StdioConfig::Fd is unix-only; use Inherit or Piped on Windows");
+            bail!("StdioConfig::Fd is unix-only; use Handle or Piped on Windows");
         }
-        let _ = &mut stdio;
 
         // `spec.cwd` 是每次 spawn 才给的 ⇒ 构造期无法预知，这里按需补授 ACE。
         self.ensure_cwd_granted(&spec.cwd)?;
@@ -194,12 +192,24 @@ impl SandboxImpl for WinSandbox {
             Reserved: 0,
         };
 
-        // 三条标准流按 `stdio` 接：`Inherit` 直接继承父进程的；`Piped` 走匿名管道。
+        // 三条标准流按 `stdio` 接：`Inherit` 直接继承父进程的；`Piped` 走匿名管道；
+        // `Handle` 把调用方给的句柄 dup 成可继承后交给子进程。
         let piped = matches!(stdio, StdioConfig::Piped);
+        let handles = match stdio {
+            StdioConfig::Handle {
+                stdin,
+                stdout,
+                stderr,
+            } => Some((stdin, stdout, stderr)),
+            _ => None,
+        };
         let mut to_close: Vec<HANDLE> = Vec::new();
         let (stdio_ends, inherit_handles) = if piped {
             let w = setup_pipes(&mut si, &mut to_close)?;
             (Some(w), 1)
+        } else if let Some((sin, sout, serr)) = handles {
+            let n = setup_inherited_handles(&mut si, &mut to_close, sin, sout, serr)?;
+            (None, n)
         } else {
             (None, 0)
         };
@@ -628,6 +638,62 @@ fn build_attr_list(
             .context("UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed");
     }
     Ok(list)
+}
+
+/// 把调用方给的三个标准流句柄 dup 成可继承后写进 `si`，返回 `inherit_handles` 参数值。
+///
+/// `0` 表示该槽位不改（与 unix 的 `Fd { -1 }` 同义）—— 但 `bInheritHandles` 必须为 1 只要
+/// 任意一个槽位真的有句柄（否则子进程接不到它们）。dup 出来的那份积累到 `to_close`。
+fn setup_inherited_handles(
+    si: &mut STARTUPINFOEXW,
+    to_close: &mut Vec<HANDLE>,
+    stdin: usize,
+    stdout: usize,
+    stderr: usize,
+) -> Result<i32> {
+    let any = stdin != 0 || stdout != 0 || stderr != 0;
+    if !any {
+        return Ok(0);
+    }
+    si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+    for (slot, raw) in [
+        (&mut si.StartupInfo.hStdInput as *mut HANDLE, stdin),
+        (&mut si.StartupInfo.hStdOutput as *mut HANDLE, stdout),
+        (&mut si.StartupInfo.hStdError as *mut HANDLE, stderr),
+    ] {
+        if raw == 0 {
+            // 不改该流：接 NULL（子进程拿到无效句柄，而不是汄漏父进程的标准流）。
+            // SAFETY: `slot` 指向 `si` 内的一个有效字段。
+            unsafe { *slot = std::ptr::null_mut() };
+            continue;
+        }
+        let dup = duplicate_inheritable(raw as HANDLE)?;
+        to_close.push(dup);
+        // SAFETY: 同上。
+        unsafe { *slot = dup };
+    }
+    Ok(1)
+}
+
+/// 把 `src` 复制一份可继承的句柄（`DuplicateHandle` + `DUPLICATE_SAME_ACCESS`）。
+fn duplicate_inheritable(src: HANDLE) -> Result<HANDLE> {
+    let mut out: HANDLE = std::ptr::null_mut();
+    // SAFETY: `src` 由调用方保证有效；`out` 由系统填。
+    let ok = unsafe {
+        windows_sys::Win32::Foundation::DuplicateHandle(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            src,
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            &mut out,
+            0,
+            1,
+            windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error()).context("DuplicateHandle failed for a stdio handle");
+    }
+    Ok(out)
 }
 
 /// 建三条匿名管道并写进 `si` 的标准流字段，返回父进程要读的两端 `(stdout, stderr)`。

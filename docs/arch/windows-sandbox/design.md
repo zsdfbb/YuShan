@@ -99,13 +99,16 @@ unix 走现有的 `AsyncFd<OwnedFd>`（`launch.rs:183`）；Windows 用 tokio �
 **文件描述符号**（CRT fd）而不是句柄 —— `tools-basic` 现在传的是 `File::as_raw_fd()`
 （`launch.rs:467-473`），在 Windows 上无意义。
 
-**决定**：`StdioConfig::Fd` 保持 unix-only 语义；Windows 上**只用 `Piped` 与 `Inherit`**，
-并由 `tools-basic` 的 `sandbox_stdio` Windows 分支把 `StdioTarget::Files` 接成
-「先建管道、把 `Files` 的文件句柄按 `DuplicateHandle` 交给 `STARTUPINFO`」——
-`tools-basic` 侧的 `StdioTarget::Files` 已是 `Arc<File>`（`windows.md:44-46`）。
+**决定**：`StdioConfig::Fd` 保持 unix-only 语义；Windows 新增 **`StdioConfig::Handle { stdin, stdout, stderr: usize }`**
+（`#[cfg(windows)]`，`0` = 不改该槽位，与 unix 的 `Fd { -1 }` 同义）。
+`tools-basic` 的 `sandbox_stdio` Windows 分支把 `StdioTarget::Files` 的 `Arc<File>`
+取 `as_raw_handle()` 填进 `Handle`；`imp.rs` 的 `setup_inherited_handles` 用
+`DuplicateHandle` + `DUPLICATE_SAME_ACCESS` + `bInheritHandle=1` 复制一份后交给 `STARTUPINFO.hStd*`
+（不能直接交原句柄，否则父进程仍持有它，子进程退出后管道/文件不会 EOF）。
 
-> **已实测（2026-12-26 真机）**：`StdioTarget::Files` 的 Windows 沙箱路径未实现（当前返回 `Err`）。
-> 本次验收全走 `Piped`，该路径仍待补。
+> **已实测（2026-12-26 真机）**：`StdioConfig::Handle` 可用 —— `cmd /D /C echo from-handle-stdio`
+> 经 `Handle` 接 stdout 到文件，exit 0，文件内容 `from-handle-stdio`。
+> 于是 Windows 上沙箱开启后的 `bash_bg`（`background.rs` 的 `Files`）也能落盘。
 
 ## 5. 消费侧改动（`adapters/tools-basic/src/launch.rs`）
 

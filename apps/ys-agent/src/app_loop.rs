@@ -766,7 +766,9 @@ impl AppState {
 impl AppState {
     /// `Request::Prompt`：skill 展开 → 回合边界注入 → 主回合 → 追问链（含收卷回合）。
     async fn handle_prompt(&mut self, message: Message) -> Result<RequestEffects, AppLoopError> {
-        let mut lines: Vec<String> = Vec::new();
+        // 回合边界重扫：盘上技能变了才换快照 + 重建 agent（M1/M2/M3/M4/M4b/M5/M13）。
+        let mut lines = self.rescan_skills_if_changed().await;
+        self.emit_project_context_diags().await;
         // **标题素材取 skill 展开之前的用户原文**（C3）—— 展开后的正文是 `<skill …>` 信封，不能当标题。
         let raw_user_text = ys_wiring::sessions::user_text(&message);
         // `explicit` 必须在 move 之前算：用户这回合是不是直接说了「记住 X」（M9）。
@@ -803,6 +805,71 @@ impl AppState {
         // 自学习回路：回合结束后跑一次复盘（判据不满足则只推进计数、不发任何输出）。
         lines.extend(self.run_reflect_after_turn(summary, explicit, turn_start_len).await?);
         Ok(RequestEffects::lines(lines))
+    }
+
+    /// 回合边界重扫技能目录：盘上技能变了才重建 agent（M1/M2/M3/M4/M4b/M5/M13）。
+    async fn rescan_skills_if_changed(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let roots = self.factory.skill_roots(&self.config.cwd);
+        let (entries, diags) = crate::skills::scan(&roots);
+        let fresh = crate::skills::catalogue(entries, crate::skills::Budget::default());
+        let current = self.factory.catalogue().snapshot();
+        if fresh == *current {
+            return lines;
+        }
+        let role = match current_role(&self.factory, self.config.current_agent.as_deref()) {
+            Ok(role) => role,
+            Err(_) => return lines,
+        };
+        // M13：先按新目录 build 成功，再 swap 快照与 config；失败则旧状态一字不改。
+        let rebuilt = rebuild_agent_with_catalogue(
+            &self.factory,
+            &self.todo_store,
+            self.memory_store.as_ref(),
+            &mut self.agent,
+            &mut self.subagent,
+            &mut self.exec,
+            &self.config.cwd,
+            role.as_ref(),
+            "技能目录重扫失败",
+            &fresh,
+        )
+        .await;
+        if let Err(e) = rebuilt {
+            lines.push(format!("警告：{e}"));
+            return lines;
+        }
+        self.factory.catalogue().swap_if_changed(fresh.clone());
+        self.config.skills = fresh.entries;
+        self.config.skills_omitted = fresh.omitted;
+        let mut all = diags;
+        if !all.is_empty() {
+            let _ = send_or_flush(
+                &self.out_tx,
+                Outbound::Output(all.join("\n")),
+                &mut self.debug,
+                &self.stats,
+                self.run_rounds,
+            )
+            .await;
+        }
+        lines
+    }
+
+    /// 每回合边界独立发一次项目上下文诊断：与技能目录是否变化解耦。
+    async fn emit_project_context_diags(&mut self) {
+        let diags = crate::prompt::project_context_diags(&self.config.cwd);
+        if diags.is_empty() {
+            return;
+        }
+        let _ = send_or_flush(
+            &self.out_tx,
+            Outbound::Output(diags.join("\n")),
+            &mut self.debug,
+            &mut self.stats,
+            self.run_rounds,
+        )
+        .await;
     }
 
     /// 回合末自学习：判据同步跑，**开始行赶在 await 之前落地**，结果行进 `lines`。
@@ -1130,6 +1197,7 @@ impl AppState {
         self.worktree.record(binding);
         // 两个 meta 字段都只在重建成功后写 ⇒ 失败时无副作用；`workspace` 回共享时清掉，否则 `/resume` 会回旧目录。
         let mut lines = vec![format!("cwd: {}", self.config.cwd.display())];
+        lines.extend(crate::prompt::project_context_diags(&self.config.cwd));
         let pin = pin_cwd.then(|| old_cwd.clone());
         let touched = pin.is_some() || to_shared;
         if touched {
@@ -1852,7 +1920,63 @@ async fn fold_plugins(
     .await
 }
 
-/// 按目标工作区 + 角色整体重建 agent（`/resume` 与 `/cd` 共用）：四者必须一起换，且失败在换字段之前。
+/// 按目标工作区 + 角色整体重建 agent（`/cd`、`/resume`、技能重扫共用）：四者必须一起换，且失败在换字段之前；**不碰 cwd / meta**。
+#[allow(clippy::too_many_arguments)]
+async fn rebuild_agent(
+    factory: &crate::assembly::AgentFactory,
+    todo: &Arc<ys_tools_todo::TodoStore>,
+    memory: Option<&Arc<ys_tools_memory::MemoryStore>>,
+    agent: &mut Agent,
+    subagent: &mut Option<crate::subagent::SubagentSetup>,
+    exec: &mut ys_tools_basic::Exec,
+    target_path: &Path,
+    role: Option<&crate::roles::RoleDef>,
+    reason: &str,
+) -> Result<(), String> {
+    let catalogue = factory.catalogue().snapshot();
+    rebuild_agent_with_catalogue(
+        factory,
+        todo,
+        memory,
+        agent,
+        subagent,
+        exec,
+        target_path,
+        role,
+        reason,
+        &catalogue,
+    )
+    .await
+}
+
+/// 显式目录快照版：M13 要求「先 build 成功再 swap」，故重扫把 `fresh` 传进来。
+#[allow(clippy::too_many_arguments)]
+async fn rebuild_agent_with_catalogue(
+    factory: &crate::assembly::AgentFactory,
+    todo: &Arc<ys_tools_todo::TodoStore>,
+    memory: Option<&Arc<ys_tools_memory::MemoryStore>>,
+    agent: &mut Agent,
+    subagent: &mut Option<crate::subagent::SubagentSetup>,
+    exec: &mut ys_tools_basic::Exec,
+    target_path: &Path,
+    role: Option<&crate::roles::RoleDef>,
+    reason: &str,
+    catalogue: &crate::skills::Catalogue,
+) -> Result<(), String> {
+    let plugins = fold_plugins(factory, todo, memory, target_path)
+        .await
+        .map_err(|e| format!("插件折表失败（{e}）"))?;
+    let built = factory
+        .build_role_with_catalogue(target_path, role, Some(plugins), catalogue)
+        .map_err(|e| format!("{reason}（{e}）"))?;
+    *agent = built.agent;
+    *subagent = Some(built.subagent);
+    // 沙箱写根绑 workspace ⇒ 换工作区后必须换成新装配期那份（否则 `! command` 沿用旧写根）。
+    *exec = built.exec;
+    Ok(())
+}
+
+/// `/cd` 与 `/resume` 的薄包装：重建成功后再写 `config.cwd`。
 #[allow(clippy::too_many_arguments)]
 async fn install_agent(
     factory: &crate::assembly::AgentFactory,
@@ -1865,16 +1989,18 @@ async fn install_agent(
     target_path: &Path,
     role: Option<&crate::roles::RoleDef>,
 ) -> Result<(), String> {
-    let plugins = fold_plugins(factory, todo, memory, target_path)
-        .await
-        .map_err(|e| format!("插件折表失败（{e}）"))?;
-    let built = factory
-        .build_role_with_plugins(target_path, role, Some(plugins))
-        .map_err(|e| format!("无法切换到工作区（{e}）"))?;
-    *agent = built.agent;
-    *subagent = Some(built.subagent);
-    // 沙箱写根绑 workspace ⇒ 换工作区后必须换成新装配期那份（否则 `! command` 沿用旧写根）。
-    *exec = built.exec;
+    rebuild_agent(
+        factory,
+        todo,
+        memory,
+        agent,
+        subagent,
+        exec,
+        target_path,
+        role,
+        "无法切换到工作区",
+    )
+    .await?;
     config.cwd = target_path.to_path_buf();
     Ok(())
 }
@@ -1905,7 +2031,7 @@ fn current_role(
         None | Some("") | Some("general") => Ok(None),
         Some(other) => crate::roles::find_main(&factory.roles(), other)
             .map(Some)
-            .map_err(|_| format!("角色 `{other}` 已不存在，保持当前工作区不变")),
+            .map_err(|_| format!("角色 `{other}` 已不存在")),
     }
 }
 
@@ -1983,6 +2109,7 @@ async fn apply_resumed_workspace(
         lines.push(format!("警告：{line}，保持当前工作区不变"));
         return Some(lines.join("\n"));
     }
+    lines.extend(crate::prompt::project_context_diags(&config.cwd));
     if !same_workspace {
         let message = match &target {
             Some(b) => format!("已恢复到工作树：{}（{}）", b.name, b.path.display()),
@@ -3179,7 +3306,8 @@ mod tests {
         // 测试不投时该分支恒挂起，行为与「无后台拉取」一致。
         let (models, models_rx) = mpsc::channel(4);
 
-        // 与生产侧同规：启动态由建 `Wiring` 的一方播种（`/new` 之后由循环刷新）。
+        // 与生产侧同规播种；测试只扫 tmp skill 根，不碰真实 `~/.yushan/skills`。
+        let _env_guard = (!env_prelocked).then(crate::test_env::env_lock);
         let session_path =
             SessionPathHandle::new(wiring.session_path().map(std::path::Path::to_path_buf));
         let app_session_path = session_path.clone();
@@ -3200,6 +3328,7 @@ mod tests {
         }
 
         let app_backgrounds = backgrounds.as_ref().map(|(_, _, c)| c.clone());
+        drop(_env_guard);
         let handle = tokio::spawn(run(
             agent,
             wiring,
@@ -5584,16 +5713,20 @@ mod tests {
         }
     }
 
-    /// harness 的装配工厂：确定性 offline web、空 skill 目录、临时产物目录 —— 绝不碰真实 `~/.yushan`。
+    /// harness 的装配工厂：只扫自己的 skill 根，绝不碰真实 `~/.yushan`。
     fn harness_factory(
         tmp: &TempDir,
         todo: Arc<ys_tools_todo::TodoStore>,
         memory: Option<Vec<ys_tools_memory::MemoryEntry>>,
         roles: Vec<crate::roles::RoleDef>,
     ) -> crate::assembly::AgentFactory {
-        crate::assembly::AgentFactory::new(
+        // 与生产侧 `scan_startup` 同源播种；测试只扫自己的项目根，不碰真实 `~/.yushan/skills`。
+        let roots = vec![tmp.join(".yushan").join("skills")];
+        let (entries, _) = crate::skills::scan(&roots);
+        let catalogue = crate::skills::catalogue(entries, crate::skills::Budget::default());
+        let factory = crate::assembly::AgentFactory::new(
             WebConfig::offline(FetchedDir::Temp(tmp.join("fetched"))),
-            crate::skills::catalogue(Vec::new(), crate::skills::Budget::default()),
+            catalogue,
             ys_component::RunLimits::default(),
             Duration::from_secs(30),
             Arc::new(crate::subagent::SubagentsDir::at(
@@ -5614,7 +5747,8 @@ mod tests {
                 })
             },
             Arc::new(roles),
-        )
+        );
+        factory.with_skill_roots_override(|cwd| vec![cwd.join(".yushan").join("skills")])
     }
 
     /// 派发后台子 agent 的 harness（两处用例共用）；`child_prompt` 是子 agent 的 system prompt，模型用它区分父 / 子调用。
@@ -6454,6 +6588,173 @@ mod tests {
         let dir = h.tmp.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    // ─────────── 回合边界技能重扫 ───────────
+
+    /// 往工作区写一份可被 `skills::scan` 识别的 `SKILL.md`。
+    fn write_skill(cwd: &Path, name: &str, desc: &str) {
+        let dir = cwd.join(".yushan").join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\n\n正文\n"),
+        )
+        .unwrap();
+    }
+
+    /// 重扫不改 `config.cwd` / `config.meta_agent` / 会话 meta（M4b；变异靶：改走 `install_agent`）。
+    #[tokio::test]
+    async fn rescan_does_not_touch_cwd_or_meta() {
+        let log = Arc::new(CallLog::default());
+        let model = CountingModel(Arc::clone(&log));
+        let mut h = spawn_app_loop(Box::new(model), true, Vec::new()).await;
+        let cwd = h.tmp.0.clone();
+        write_skill(&cwd, "rescan-probe", "重扫探针");
+        h.requests.send(prompt("go")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+
+        let reqs = log.requests();
+        let last = reqs.last().expect("应至少有一次模型调用");
+        let system = last.system.as_deref().expect("应有 system prompt");
+        assert!(
+            system.contains("rescan-probe"),
+            "新写的 skill 应进下一回合目录段"
+        );
+        let meta = h.session_path.get();
+        assert!(meta.is_some(), "持久会话应有会话路径");
+        let meta_before = std::fs::read_to_string(meta.as_ref().unwrap()).unwrap();
+        let view = h.outbound.try_recv();
+        assert!(
+            !matches!(view, Ok(Outbound::Output(t)) if t.contains("cwd:")),
+            "重扫不得产生 /cd 式的 cwd 回显"
+        );
+        assert_eq!(
+            std::fs::read_to_string(meta.unwrap()).unwrap(),
+            meta_before,
+            "会话 meta 一字不改"
+        );
+    }
+
+    /// 集成：会话中途外部写 `SKILL.md` ⇒ 下一回合目录段含它，`config.skills` 同步（M1/M3/M4/M5）。
+    #[tokio::test]
+    async fn rescan_picks_up_new_skill_file() {
+        let log = Arc::new(CallLog::default());
+        let model = CountingModel(Arc::clone(&log));
+        let mut h = spawn_app_loop(Box::new(model), false, Vec::new()).await;
+        let cwd = h.tmp.0.clone();
+
+        h.requests.send(prompt("first")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        let first_system = log.requests()[0].system.clone().unwrap_or_default();
+        assert!(
+            !first_system.contains("newly-added"),
+            "首回合不应有尚未写盘的 skill"
+        );
+
+        write_skill(&cwd, "newly-added", "会话中途新增");
+        h.requests.send(prompt("second")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        let reqs = log.requests();
+        assert_eq!(reqs.len(), 2, "两次 prompt 应各起一次模型调用");
+        assert!(
+            reqs[1].system.as_deref().unwrap_or("").contains("newly-added"),
+            "新写 skill 应出现在下一回合的目录段"
+        );
+    }
+
+    /// `/cd` 到带 skills 的仓 ⇒ 下一回合可见新仓条目（M5）。
+    #[tokio::test]
+    async fn cd_sees_skills_of_new_repo() {
+        let log = Arc::new(CallLog::default());
+        let model = CountingModel(Arc::clone(&log));
+        let mut h = spawn_app_loop_with(Box::new(model), true, Vec::new(), |config, _tmp| {
+            config.api_base = Some("http://cd-base/v1".into());
+            config.api_key = Some("sk-cd".into());
+        })
+        .await;
+        let target = make_tree(&h, "skills-repo");
+        write_skill(&target, "repo-only", "新仓专属");
+
+        h.requests
+            .send(Request::SetCwd {
+                path: target.display().to_string(),
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_view(&mut h).await;
+        h.requests.send(prompt("go")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        let reqs = log.requests();
+        assert!(
+            reqs[0]
+                .system
+                .as_deref()
+                .unwrap_or("")
+                .contains("repo-only"),
+            "/cd 后新仓的 skill 应出现在下一回合目录段"
+        );
+    }
+
+    /// M1/M2/M3：盘不变 ⇒ 两回合 system 与 fixed_prompt_tokens 逐字节相等；盘变 ⇒ 目录段前缀不变。
+    #[tokio::test]
+    async fn rescan_unchanged_keeps_prompt_and_fixed_cost() {
+        let log = Arc::new(CallLog::default());
+        let model = CountingModel(Arc::clone(&log));
+        let mut h = spawn_app_loop_with(Box::new(model), false, Vec::new(), |config, tmp| {
+            write_skill(tmp, "stable-skill", "稳定条目");
+            config.model = "harness-model".into();
+        })
+        .await;
+        h.requests.send(prompt("one")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        h.requests.send(prompt("two")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        let reqs = log.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0].system, reqs[1].system,
+            "盘上内容未变时不得重建 agent（M1）"
+        );
+
+        write_skill(&h.tmp.0, "added-skill", "新增条目");
+        h.requests.send(prompt("three")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        let reqs = log.requests();
+        let a = reqs[1].system.as_deref().unwrap_or("");
+        let b = reqs[2].system.as_deref().unwrap_or("");
+        let prefix = a.split("<available_skills>").next().unwrap_or(a);
+        assert!(
+            b.starts_with(prefix),
+            "重扫前后 `<available_skills>` 之前逐字节相等（M3）"
+        );
+        assert!(b.contains("added-skill"), "新增 skill 应进目录段");
+        assert!(
+            crate::fixed_prompt_tokens(b, &reqs[2].tools)
+                > crate::fixed_prompt_tokens(a, &reqs[1].tools),
+            "M2：新目录段变长后固定开销须随之增大"
+        );
+    }
+
+    /// M13：重扫失败不半换——`current_role` 报错时旧快照、旧 agent、`config.skills` 全保留。
+    #[tokio::test]
+    async fn rescan_failure_keeps_old_snapshot_and_agent() {
+        let log = Arc::new(CallLog::default());
+        let model = CountingModel(Arc::clone(&log));
+        let mut h = spawn_app_loop_with(Box::new(model), false, Vec::new(), |config, _| {
+            config.current_agent = Some("no-such-role".into());
+        })
+        .await;
+        let cwd = h.tmp.0.clone();
+        write_skill(&cwd, "ghost", "不该生效");
+        h.requests.send(prompt("go")).await.unwrap();
+        let _ = collect_until_view(&mut h).await;
+        let reqs = log.requests();
+        assert_eq!(reqs.len(), 1, "失败路径不应重建 agent 后重发");
+        assert!(
+            !reqs[0].system.as_deref().unwrap_or("").contains("ghost"),
+            "失败不得半换：新 skill 不应进提示词"
+        );
     }
 
     // ─────────── `/cd` 会话内切工作区 ───────────

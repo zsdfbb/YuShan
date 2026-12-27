@@ -1433,9 +1433,11 @@ fn startup_hints(
     custom_prompt: Option<String>,
     fixed_cost: Option<String>,
     memory_hint: Option<String>,
+    cwd: &std::path::Path,
 ) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     parts.extend(tool_hint);
+    parts.extend(crate::prompt::project_context_diags(cwd));
     parts.extend(skill_diags.iter().cloned());
     parts.extend(role_diags.iter().cloned());
     parts.extend(custom_prompt);
@@ -3923,6 +3925,7 @@ fn assemble_startup(
         custom_prompt_note(&workspace, config.skills.len()),
         fixed_cost_note(&agent_limits),
         memory_hint,
+        &config.cwd,
     );
 
     // 建树告知并入同一条启动期提示：不进 stderr，因为 TUI 起屏前写 stderr 会在退出 alt-screen 后变成残渣。
@@ -6893,6 +6896,7 @@ mod tests {
             Some("custom-note".into()),
             Some("fixed-note".into()),
             Some("memory-note".into()),
+            Path::new("/nonexistent-yushan-cwd"),
         )
         .expect("五源皆有 ⇒ 一条提示");
 
@@ -6924,17 +6928,17 @@ mod tests {
         );
 
         // 全空 ⇒ None（不留空行）。
-        assert!(startup_hints(None, &[], &[], None, None, None).is_none());
+        assert!(startup_hints(None, &[], &[], None, None, None, Path::new("/nonexistent-yushan-cwd")).is_none());
 
         // **只有 skill 诊断**也要出（工具侧没有不能把 skill 侧吞掉）。
         assert_eq!(
-            startup_hints(None, &["x".into()], &[], None, None, None).as_deref(),
+            startup_hints(None, &["x".into()], &[], None, None, None, Path::new("/nonexistent-yushan-cwd")).as_deref(),
             Some("x")
         );
 
         // **只有记忆降级**也要出（别的源全空不能把它吞掉）。
         assert_eq!(
-            startup_hints(None, &[], &[], None, None, Some("mem".into())).as_deref(),
+            startup_hints(None, &[], &[], None, None, Some("mem".into()), Path::new("/nonexistent-yushan-cwd")).as_deref(),
             Some("mem")
         );
     }

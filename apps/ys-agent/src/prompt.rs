@@ -4,6 +4,9 @@ use ys_tool::ToolSpec;
 
 use crate::skills::Catalogue;
 
+/// 人的约定文件注入总量上限：整份跳过超限文件，绝不截断。
+pub(crate) const PROJECT_CONTEXT_BUDGET_BYTES: usize = 16 * 1024;
+
 /// 用工具片段与动态 guideline 构建 system prompt，段序固定为：cwd 段（最前）→ 角色段 → Available tools → Guidelines → `<project_context>` → skill 目录段（最末）。清单**逐字按 `tools` 顺序**渲染（不排序、不查名录）⇒ 提示词与注册表不可能漂移；skill 段纯追加且在最末 ⇒ **空 `catalogue` 的输出是任何非空输出的逐字节前缀**（严格前缀不变量）；有 `read` 且目录非空才追加；命中自定义 prompt 时整体短路、**不追加** skill 段。
 pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue) -> String {
     build_system_prompt_with_tail(cwd, tools, catalogue, None, None)
@@ -52,7 +55,7 @@ pub fn build_system_prompt_with_tail(
     tail: Option<&RoleTail<'_>>,
     channel: Option<&str>,
 ) -> String {
-    let (base, skills) = build_base_blocks(cwd, tools, catalogue);
+    let (base, skills) = build_base_blocks(cwd, tools, catalogue, None);
     let mut segments: Vec<String> = vec![base];
     if let Some(tail) = tail {
         // 尾段拼在 `build_base_blocks` 的短路之外：`SYSTEM.md` 命中时仍照常追加（D12）。
@@ -124,6 +127,7 @@ fn build_base_blocks(
     cwd: &Path,
     tools: &[ToolSpec],
     catalogue: &Catalogue,
+    stop_at: Option<&Path>,
 ) -> (String, Option<String>) {
     // 1. 检查是否有自定义 prompt 文件
     if let Some(custom) = find_custom_prompt(cwd) {
@@ -145,8 +149,8 @@ fn build_base_blocks(
          可用工具：\n{tool_list}\n\n指引：\n{guidelines}"
     );
 
-    // 3. 追加项目上下文（AGENTS.md / YUSHAN.md）
-    let context_files = load_project_context(cwd);
+    // 3. 追加项目上下文（AGENTS.md / YUSHAN.md）；诊断只走返回值，绝不进提示词。
+    let (context_files, _context_diags) = load_project_context(cwd, stop_at);
     if !context_files.is_empty() {
         head.push_str("\n\n<project_context>\n\n");
         head.push_str("本项目的专属指令与约定：\n\n");
@@ -341,25 +345,28 @@ struct ContextFile {
     content: String,
 }
 
-/// 加载项目上下文（`<project_context>` 段）：名单封闭为 `AGENTS.override.md` / `AGENTS.md` / `YUSHAN.md`，从 cwd 逐级向上**全收**（不是首中即停），`reverse` 成祖先从远到近，全局 `~/.yushan/AGENTS.md` 排在最前。
-fn load_project_context(cwd: &Path) -> Vec<ContextFile> {
-    let mut files = Vec::new();
+/// 启动期 / `/cd` 换仓共用的项目上下文诊断（纯函数，诊断绝不进提示词）。
+pub(crate) fn project_context_diags(cwd: &Path) -> Vec<String> {
+    load_project_context(cwd, None).1
+}
+
+/// `stop_at` 仅供测试收窄祖先链；生产传 `None`（行为逐字节不变）。
+fn load_project_context(
+    cwd: &Path,
+    stop_at: Option<&Path>,
+) -> (Vec<ContextFile>, Vec<String>) {
     let mut seen = std::collections::HashSet::new();
-
-    // 全局上下文
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        try_load(
-            &std::path::PathBuf::from(home).join(".yushan/AGENTS.md"),
-            &mut files,
-            &mut seen,
-        );
-    }
-
-    // 从 cwd 逐级向父目录遍历。**`CLAUDE.md` 刻意不在名单里**（见函数文档）。
+    let mut ancestors = Vec::new();
     let mut current = cwd.to_path_buf();
     loop {
         for name in &["AGENTS.override.md", "AGENTS.md", "YUSHAN.md"] {
-            try_load(&current.join(name), &mut files, &mut seen);
+            let path = current.join(name);
+            if path.exists() && seen.insert(path.clone()) {
+                ancestors.push(path);
+            }
+        }
+        if stop_at.is_some_and(|s| s == current.as_path()) {
+            break;
         }
         let parent = current.parent();
         if parent.is_none() || parent == Some(current.as_path()) {
@@ -367,26 +374,53 @@ fn load_project_context(cwd: &Path) -> Vec<ContextFile> {
         }
         current = parent.unwrap().to_path_buf();
     }
+    ancestors.reverse(); // 祖先目录从远到近，cwd 最后
 
-    files.reverse(); // 祖先目录从远到近
-    files
-}
-
-fn try_load(
-    path: &std::path::Path,
-    files: &mut Vec<ContextFile>,
-    seen: &mut std::collections::HashSet<std::path::PathBuf>,
-) {
-    if path.exists()
-        && !seen.contains(path)
-        && let Ok(content) = std::fs::read_to_string(path)
-    {
-        files.push(ContextFile {
-            path: path.to_path_buf(),
-            content,
-        });
-        seen.insert(path.to_path_buf());
+    // 全局上下文排在最前，与祖先链共用同一份去重集合。
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let path = std::path::PathBuf::from(home).join(".yushan/AGENTS.md");
+        if path.exists() && seen.insert(path.clone()) {
+            paths.push(path);
+        }
     }
+    paths.extend(ancestors); // 全局最前、远祖先 … cwd 最后（无全局时原序不变）
+
+    // 按返回序 `[全局, 远祖先, …, cwd]` 有界读并累加总量预算；超限整份跳过。
+    let mut diags = Vec::new();
+    let mut remaining = PROJECT_CONTEXT_BUDGET_BYTES;
+    let mut files = Vec::new();
+    for path in paths {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let size = meta.len() as usize;
+        if size > remaining {
+            diags.push(format!(
+                "[yushan] {} 共 {size} B，超过 project_context 总量上限 {} B（剩余额度 {} B，已跳过 1 份，未注入）。拆小那份文件，或把细节移到 docs/ 里让它按需读。",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                PROJECT_CONTEXT_BUDGET_BYTES,
+                remaining
+            ));
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            // 读完再按实读字节复核，堵住 stat 与 read 之间文件变大的 TOCTOU。
+            if content.len() > remaining {
+                let size = content.len();
+                diags.push(format!(
+                    "[yushan] {} 共 {size} B，超过 project_context 总量上限 {} B（剩余额度 {} B，已跳过 1 份，未注入）。拆小那份文件，或把细节移到 docs/ 里让它按需读。",
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    PROJECT_CONTEXT_BUDGET_BYTES,
+                    remaining
+                ));
+                continue;
+            }
+            remaining -= content.len();
+            files.push(ContextFile { path, content });
+        }
+    }
+    (files, diags)
 }
 
 fn find_custom_prompt(cwd: &Path) -> Option<String> {
@@ -1126,7 +1160,8 @@ mod tests {
             std::fs::write(dir.join(name), format!("{name}-content")).unwrap();
         }
 
-        let names: Vec<String> = load_project_context(&dir)
+        let names: Vec<String> = load_project_context(&dir, None)
+            .0
             .iter()
             .filter_map(|f| f.path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .collect();
@@ -1141,6 +1176,211 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 造 `levels` 级父子目录，每级放一份带层级标记的 `AGENTS.md`；返回最深层 cwd 与各级正文。
+    fn nested_context_tree(tag: &str, levels: usize, size: usize) -> (PathBuf, Vec<String>) {
+        let root = unique_dir_root_for(tag);
+        let mut bodies = Vec::new();
+        let mut current = root.clone();
+        for level in 0..levels {
+            let mut body = String::with_capacity(size);
+            for i in 0..size.div_ceil(64) {
+                let block = format!("L{level}-{i:05}-");
+                body.push_str(&block);
+                body.push_str(&"A".repeat((64 - block.len()).min(size.saturating_sub(body.len()))));
+            }
+            body.truncate(size);
+            std::fs::write(current.join("AGENTS.md"), &body).unwrap();
+            bodies.push(body);
+            current = current.join("child");
+            std::fs::create_dir_all(&current).unwrap();
+        }
+        (current, bodies)
+    }
+
+    /// M6：5 级各 8 KiB ⇒ 注入总字节 ≤ 16 KiB + 包装，诊断条数 == 被跳过份数。
+    #[test]
+    fn project_context_never_exceeds_budget() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let (cwd, _) = nested_context_tree("ctx_budget", 5, 8 * 1024);
+        let (files, diags) = load_project_context(&cwd, Some(&unique_dir_root(&cwd, "ctx_budget")));
+        let total: usize = files.iter().map(|f| f.content.len()).sum();
+        assert!(
+            total <= PROJECT_CONTEXT_BUDGET_BYTES,
+            "总字节 {total} 超预算"
+        );
+        assert_eq!(files.len(), 2, "16 KiB 只放得下 2 份 8 KiB");
+        assert_eq!(diags.len(), 3, "诊断条数须等于被跳过份数");
+
+        let specs = vec![spec("read")];
+        let prompt = prompt_with_stop(&cwd, &specs, &unique_dir_root(&cwd, "ctx_budget"));
+        let injected = prompt.split("<project_context>").nth(1).unwrap();
+        let injected = injected.split("</project_context>").next().unwrap();
+        assert!(
+            injected.len() <= PROJECT_CONTEXT_BUDGET_BYTES + 512,
+            "包装外溢出"
+        );
+
+        let _ = std::fs::remove_dir_all(unique_dir_root(&cwd, "ctx_budget"));
+    }
+
+    /// M7：被跳过的文件内容任何 64 字节窗口都不出现在 prompt 里（整份跳过、绝不截断）。
+    #[test]
+    fn over_budget_file_not_partially_injected() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let (cwd, bodies) = nested_context_tree("ctx_no_partial", 3, 8 * 1024);
+        let (files, _) = load_project_context(&cwd, Some(&unique_dir_root(&cwd, "ctx_no_partial")));
+        let injected: std::collections::HashSet<&str> =
+            files.iter().map(|f| f.content.as_str()).collect();
+        let skipped = bodies
+            .iter()
+            .find(|b| !injected.contains(b.as_str()))
+            .expect("3 份 8 KiB 中必有 1 份被跳过");
+        let prompt = prompt_with_stop(&cwd, &[spec("read")], &unique_dir_root(&cwd, "ctx_no_partial"));
+        for start in 0..=skipped.len() - 64 {
+            assert!(
+                !prompt.contains(&skipped[start..start + 64]),
+                "跳过文件的内容窗口 {start}..{} 不得出现在提示词里",
+                start + 64
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(unique_dir_root(&cwd, "ctx_no_partial"));
+    }
+
+    /// M8：超限必有诊断，且含文件名与字节数；诊断绝不进提示词。
+    #[test]
+    fn over_budget_is_never_silent() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let (cwd, _) = nested_context_tree("ctx_diag", 3, 8 * 1024);
+        let diags = load_project_context(&cwd, Some(&unique_dir_root(&cwd, "ctx_diag"))).1;
+        assert_eq!(diags.len(), 1, "3 份 8 KiB 中跳过 1 份");
+        assert!(diags[0].contains("AGENTS.md"), "{}", diags[0]);
+        assert!(diags[0].contains(&(8 * 1024).to_string()), "{}", diags[0]);
+        assert!(diags[0].contains("16384"), "{}", diags[0]);
+
+        let prompt = prompt_with_stop(&cwd, &[spec("read")], &unique_dir_root(&cwd, "ctx_diag"));
+        assert!(
+            !prompt.contains("超过 project_context") && !prompt.contains("已跳过 1 份"),
+            "诊断绝不进提示词"
+        );
+
+        let _ = std::fs::remove_dir_all(unique_dir_root(&cwd, "ctx_diag"));
+    }
+
+    /// M6 补：全局 + 祖先共享同一份 16 KiB 总量预算（P2-4）。
+    #[test]
+    fn global_and_ancestors_share_one_budget() {
+        let _guard = env_lock();
+        let env = EnvRestore::capture(&["HOME", "USERPROFILE"]);
+        let home = unique_dir("ctx_global_budget_home");
+        std::fs::create_dir_all(home.join(".yushan")).unwrap();
+        std::fs::write(home.join(".yushan/AGENTS.md"), "G".repeat(10 * 1024)).unwrap();
+        // SAFETY: 调用方持有 env_lock，独占这两个 key 的修改与恢复。
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("USERPROFILE");
+        }
+        let (cwd, _) = nested_context_tree("ctx_global_budget", 2, 8 * 1024);
+        let (files, diags) = load_project_context(&cwd, Some(&unique_dir_root(&cwd, "ctx_global_budget")));
+        let total: usize = files.iter().map(|f| f.content.len()).sum();
+        assert_eq!(files.len(), 1, "全局 10 KiB 占去大半，两份 8 KiB 祖先都放不下");
+        assert_eq!(total, 10 * 1024, "总量不超 16 KiB");
+        assert_eq!(diags.len(), 2, "两份祖先都被跳过");
+        assert!(diags[0].contains("AGENTS.md"));
+
+        drop(env);
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(unique_dir_root(&cwd, "ctx_global_budget"));
+    }
+
+    /// M9：上限是机制不是配置项。
+    #[test]
+    fn budget_is_a_mechanism_not_a_config_key() {
+        assert_eq!(PROJECT_CONTEXT_BUDGET_BYTES, 16384);
+        let src = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design-final/config-toml.md"),
+        )
+        .unwrap();
+        assert!(
+            !src.contains("project_context") && !src.contains("budget_bytes"),
+            "上限不得进入 config.toml 键表"
+        );
+    }
+
+    /// M10：返回序 `[全局, 远祖先, …, cwd]`（全局最前、cwd 最后）。
+    #[test]
+    fn project_context_order_is_global_first_cwd_last() {
+        let _guard = env_lock();
+        let env = EnvRestore::capture(&["HOME", "USERPROFILE"]);
+        let home = unique_dir("ctx_global_home");
+        std::fs::create_dir_all(home.join(".yushan")).unwrap();
+        std::fs::write(home.join(".yushan/AGENTS.md"), "GLOBAL").unwrap();
+        // SAFETY: 调用方持有 env_lock，独占这两个 key 的修改与恢复。
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("USERPROFILE");
+        }
+        let (cwd, bodies) = nested_context_tree("ctx_order", 3, 32);
+        let (files, diags) = load_project_context(&cwd, Some(&unique_dir_root(&cwd, "ctx_order")));
+        assert!(diags.is_empty(), "{diags:?}");
+        let contents: Vec<&str> = files.iter().map(|f| f.content.as_str()).collect();
+        assert_eq!(contents.first().copied(), Some("GLOBAL"), "全局最前");
+        assert_eq!(contents.len(), 4);
+        assert_eq!(
+            contents.last().copied(),
+            Some(bodies.last().unwrap().as_str()),
+            "cwd 最后"
+        );
+        assert_eq!(
+            files.last().unwrap().path,
+            cwd.parent().unwrap().join("AGENTS.md")
+        );
+
+        drop(env);
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(unique_dir_root(&cwd, "ctx_order"));
+    }
+
+    /// 测试专用隔离根：仓库 `./tmp` 内独立分支，向上遍历只到 `./tmp`。
+    fn unique_dir_root_for(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tmp/ctx_isolation")
+            .join(format!("{tag}_{}_{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+
+    fn prompt_with_stop(cwd: &Path, tools: &[ToolSpec], stop_at: &Path) -> String {
+        let (base, skills) = build_base_blocks(cwd, tools, &no_skills(), Some(stop_at));
+        let mut segments = vec![base];
+        if let Some(skills) = skills {
+            segments.push(skills);
+        }
+        segments.join("")
+    }
+
+    /// 从嵌套 cwd 回溯到测试创建的根目录。
+    fn unique_dir_root(cwd: &Path, tag: &str) -> PathBuf {
+        let mut current = cwd.to_path_buf();
+        loop {
+            if current
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&format!("{tag}_")))
+            {
+                return current;
+            }
+            current = current.parent().unwrap().to_path_buf();
+        }
     }
 
     /// `has_custom_prompt` 的真/假两态（供 `main` 的启动期提示判定）。

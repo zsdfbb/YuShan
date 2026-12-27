@@ -276,6 +276,10 @@ skills 落地后补的第四个**用户可见面**（此前三个：`/help` 只�
 - **数据仍是启动期快照**（`CodingView.skills`），**不重扫磁盘** —— 中途新增的 `SKILL.md`
   要重启才可见（与其余三个面一致）。**不显示 path / scope**（`ys_tui_coding::SkillEntry`
   刻意只有三个显示字段），故「这条是谁盖了谁」看不见。
+  **后续更新（2026-12-27）**：主 agent 的回合边界已改为重扫盘（见
+  [`./skill-rescan-and-context-budget.md`](./skill-rescan-and-context-budget.md)），但 TUI 的
+  `CodingView.skills` 与 `/skills` 浮层仍不随回合刷新；新增 skill 在对话里下一回合生效，
+  浮层与补全候选仍要重启才见。
 - **零协议改动**：不新增 `Request` 变体（仍 7 个）、不新增工具（仍 9 个）。唯一接口改动在
   `ys-tui-coding` 内部 —— `resolve_prompt` 返回类型由 `Result<Request, _>` 变为
   `Result<PromptOutcome, _>`（`Request` | `Prefill(String)`）。

@@ -59,14 +59,42 @@ fn role_tail<'a>(
     }
 }
 
+/// 技能目录快照的可变单元：读侧零拷贝拿 `Arc`，写侧仅在字节内容变化时换快照。
+pub(crate) struct CatalogueCell {
+    inner: Mutex<Arc<Catalogue>>,
+}
+
+impl CatalogueCell {
+    fn new(catalogue: Catalogue) -> Self {
+        Self {
+            inner: Mutex::new(Arc::new(catalogue)),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<Catalogue> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn swap_if_changed(&self, next: Catalogue) -> bool {
+        let mut current = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if next == **current {
+            return false;
+        }
+        *current = Arc::new(next);
+        true
+    }
+}
+
 /// 装配工厂：持有工作区**无关**的不变量，按给定工作区产出 agent + 子派发配置。
 pub struct AgentFactory {
     /// web 配置（工具表与子表共用；`Clone` 值，连接池共享）。
     web: WebConfig,
     /// 会话所属信道（`None` = 终端）：只给**主 agent** 的提示词追加信道段，子 agent 永不继承。
     channel: Option<String>,
-    /// skill 目录（进系统提示词的固定段；工作区无关 —— 扫描根取自启动 cwd，不随切换重扫）。
-    catalogue: Catalogue,
+    /// skill 目录（进系统提示词的固定段；回合边界扫盘字节比对后按需换快照）。
+    catalogue: CatalogueCell,
+    /// 扫描根覆盖（`None` = `Config::default_skill_roots`；仅供测试隔离真实 HOME）。
+    skill_roots_override: Option<fn(&Path) -> Vec<PathBuf>>,
     /// 父预算**基值**（`fixed_prompt_tokens` 每次按新提示词重算）。
     limits: RunLimits,
     /// 子 agent 的单回合 wall-clock 预算。
@@ -137,7 +165,8 @@ impl AgentFactory {
         Self {
             web,
             channel: None,
-            catalogue,
+            catalogue: CatalogueCell::new(catalogue),
+            skill_roots_override: None,
             limits,
             child_budget,
             subagents_dir,
@@ -153,6 +182,25 @@ impl AgentFactory {
             result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
             probe_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 技能目录快照单元（回合边界重扫按字节比对后换快照）。
+    pub(crate) fn catalogue(&self) -> &CatalogueCell {
+        &self.catalogue
+    }
+
+    /// 回合边界重扫用的 skill 根（生产与启动期同源；测试可覆写以免读真实 HOME）。
+    pub(crate) fn skill_roots(&self, cwd: &Path) -> Vec<PathBuf> {
+        match self.skill_roots_override {
+            Some(f) => f(cwd),
+            None => crate::config::Config::default_skill_roots(cwd),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_skill_roots_override(mut self, f: fn(&Path) -> Vec<PathBuf>) -> Self {
+        self.skill_roots_override = Some(f);
+        self
     }
 
     /// 搜索后端共享槽的句柄（`/login` 写盘后调 `set_search_config` 热生效）。
@@ -249,6 +297,18 @@ impl AgentFactory {
         role: Option<&crate::roles::RoleDef>,
         plugins: Option<crate::plugin_assembly::PluginTools>,
     ) -> Result<BuiltAgent, BuildError> {
+        let catalogue = self.catalogue.snapshot();
+        self.build_role_with_catalogue(workspace, role, plugins, &catalogue)
+    }
+
+    /// 用显式 `catalogue` 装配：重扫时先按新目录 build、成功后再换快照，消除半换窗口。
+    pub(crate) fn build_role_with_catalogue(
+        &self,
+        workspace: &Path,
+        role: Option<&crate::roles::RoleDef>,
+        plugins: Option<crate::plugin_assembly::PluginTools>,
+        catalogue: &crate::skills::Catalogue,
+    ) -> Result<BuiltAgent, BuildError> {
         // 作用域随工作区重算：会话内 `/resume` 换工作区后记忆必须换读那一份 `MEMORY.md`。
         if let Some(memory) = &self.memory {
             memory.reopen(&crate::config::Config::memory_roots(workspace));
@@ -283,7 +343,8 @@ impl AgentFactory {
         let (base_tools, hint, exec) =
             toolset::build_tools_with(workspace, self.web.clone(), buf_opts);
         let child_specs: Vec<_> = base_tools.iter().map(|t| t.spec()).collect();
-        let child_prompt = prompt::build_system_prompt(workspace, &child_specs, &self.catalogue);
+        let child_prompt =
+            prompt::build_system_prompt(workspace, &child_specs, catalogue);
 
         let subagent = self.build_subagent_setup(
             workspace,
@@ -313,7 +374,7 @@ impl AgentFactory {
         let system_prompt = prompt::build_system_prompt_with_tail(
             workspace,
             &specs,
-            &self.catalogue,
+            catalogue,
             tail.as_ref(),
             self.channel.as_deref(),
         );
@@ -412,7 +473,7 @@ impl AgentFactory {
             .cloned()
             .collect();
         let explore_prompt =
-            prompt::build_explore_prompt(workspace, &explore_specs, &self.catalogue);
+            prompt::build_explore_prompt(workspace, &explore_specs, &self.catalogue.snapshot());
 
         // 子预算同源，但 `fixed_prompt_tokens` 必须填**探索子表**的值（取更紧的只读表作基线）。
         let mut child_limits = self.limits.clone();
@@ -428,7 +489,7 @@ impl AgentFactory {
             self.subagent_live.clone(),
         )
         .with_explore_prompt(explore_prompt)
-        .with_roles(self.roles.clone(), self.catalogue.clone())
+        .with_roles(self.roles.clone(), (*self.catalogue.snapshot()).clone())
         .with_handles(self.subagent_handles.clone())
         // 与后台工具 / `remember` 共用同一份会话槽：`/new` / `/resume` 写槽即同时刷新子 agent 结果的会话归属。
         .with_session(self.session.clone())
@@ -553,6 +614,99 @@ mod tests {
     use ys_tools_web::FetchedDir;
 
     use crate::subagent::SubagentsDir;
+
+    /// 连续两次 `snapshot()` 共用同一个 `Arc`，不复制目录内容。
+    #[test]
+    fn snapshot_reuses_the_same_arc() {
+        let cell = CatalogueCell::new(crate::skills::catalogue(
+            Vec::new(),
+            crate::skills::Budget::default(),
+        ));
+        let a = cell.snapshot();
+        let b = cell.snapshot();
+        assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    /// 内容相同不换快照；内容变了才换。
+    #[test]
+    fn unchanged_catalogue_does_not_swap() {
+        let budget = crate::skills::Budget::default();
+        let cell = CatalogueCell::new(crate::skills::catalogue(Vec::new(), budget));
+        let before = cell.snapshot();
+
+        assert!(!cell.swap_if_changed(crate::skills::catalogue(Vec::new(), budget)));
+        assert!(Arc::ptr_eq(&before, &cell.snapshot()));
+
+        let changed = crate::skills::catalogue(
+            vec![crate::skills::SkillEntry {
+                command: "alpha".into(),
+                label: "alpha".into(),
+                description: "测试条目".into(),
+                path: PathBuf::from("/tmp/alpha/SKILL.md"),
+                scope: crate::skills::Scope::User,
+                model_visible: true,
+                user_invocable: true,
+            }],
+            budget,
+        );
+        assert!(cell.swap_if_changed(changed));
+        assert!(!Arc::ptr_eq(&before, &cell.snapshot()));
+
+        // 同长度不同内容也必须触发替换，防止把判据退化成只比 `bytes`。
+        let same_size = crate::skills::catalogue(
+            vec![crate::skills::SkillEntry {
+                command: "alpha".into(),
+                label: "alpha".into(),
+                description: "甲乙丙丁".into(),
+                path: PathBuf::from("/tmp/alpha/SKILL.md"),
+                scope: crate::skills::Scope::User,
+                model_visible: true,
+                user_invocable: true,
+            }],
+            budget,
+        );
+        let prev = cell.snapshot();
+        assert_eq!(prev.bytes, same_size.bytes, "测试前提：两条目录等长");
+        assert!(cell.swap_if_changed(same_size));
+        assert!(!Arc::ptr_eq(&prev, &cell.snapshot()));
+    }
+
+    /// M2：`build_role_with_catalogue` 的 `limits.fixed_prompt_tokens` 随显式目录快照重算。
+    #[test]
+    fn explicit_catalogue_recomputes_fixed_prompt_tokens() {
+        let base = unique_dir("m2_fixed");
+        let f = factory(&base);
+        let budget = crate::skills::Budget::default();
+        let empty = crate::skills::catalogue(Vec::new(), budget);
+        let full = crate::skills::catalogue(
+            vec![crate::skills::SkillEntry {
+                command: "probe".into(),
+                label: "probe".into(),
+                description: "重扫固定开销探针".into(),
+                path: base.join("probe/SKILL.md"),
+                scope: crate::skills::Scope::User,
+                model_visible: true,
+                user_invocable: true,
+            }],
+            budget,
+        );
+        let a = f
+            .build_role_with_catalogue(&base, None, None, &empty)
+            .unwrap();
+        let b = f
+            .build_role_with_catalogue(&base, None, None, &full)
+            .unwrap();
+        assert!(
+            b.limits.fixed_prompt_tokens > a.limits.fixed_prompt_tokens,
+            "新目录段变长后固定开销须随之增大"
+        );
+        assert_eq!(
+            b.limits.fixed_prompt_tokens,
+            fixed_prompt_tokens(b.agent.system_prompt().unwrap(), &b.parent_specs),
+            "fixed_prompt_tokens 必须等于新提示词 + 工具表的估算值"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// 进程内唯一临时目录（原子序号 + `process::id()`，并行安全）。
     fn unique_dir(tag: &str) -> PathBuf {

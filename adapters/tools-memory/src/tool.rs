@@ -26,7 +26,13 @@ impl RememberTool {
             Scope::Project => self.store.snapshot().len(),
             Scope::User => self.store.profile_snapshot().len(),
         };
-        format!("{head}\n已用 {count}/{MAX_ENTRIES}")
+        format!(
+            "{head}\n已用 {count}/{MAX_ENTRIES}{}",
+            match scope {
+                Scope::Project => "\n（写在 .yushan/memory/MEMORY.md，在工作区内、会进 git）",
+                Scope::User => "",
+            }
+        )
     }
 }
 
@@ -555,5 +561,40 @@ mod tests {
         assert!(result.content.contains("已满 24/24"), "{}", result.content);
         assert!(result.content.contains("u0"), "必须回喂当前画像：{}", result.content);
         assert_eq!(store.profile_snapshot().len(), MAX_ENTRIES);
+    }
+
+    /// M12：`scope=project` 的结果显式告知写在工作区内、会进 git。
+    #[tokio::test]
+    async fn remember_project_result_mentions_git() {
+        let (tool, _, _) = tool("sess-0");
+        let result = call(
+            &tool,
+            json!({"action": "add", "scope": "project", "id": "bg-dir", "text": "后台目录"}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("已用 1/24"), "{}", result.content);
+        assert!(
+            result
+                .content
+                .contains("（写在 .yushan/memory/MEMORY.md，在工作区内、会进 git）"),
+            "{}",
+            result.content
+        );
+    }
+
+    /// M12：`scope=user` 的结果一字不改（画像在仓库外，没有 git 提示）。
+    #[tokio::test]
+    async fn remember_user_result_does_not() {
+        let (tool, _, _) = tool("sess-0");
+        let result = call(
+            &tool,
+            json!({"action": "add", "scope": "user", "id": "concise", "text": "回复先给结论"}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("已用 1/24"), "{}", result.content);
+        assert!(!result.content.contains("会进 git"), "{}", result.content);
+        assert!(!result.content.contains("MEMORY.md"), "{}", result.content);
     }
 }

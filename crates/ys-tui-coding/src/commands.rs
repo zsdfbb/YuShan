@@ -37,7 +37,7 @@ const CONTEXT_USAGE: &str = "用法：/context <tokens> | 128k | default";
 pub const SHELL_USAGE: &str = "用法：!<shell 命令>（例如 !git status）；直接在本机执行，不经过模型";
 
 /// 内置命令表（顺序即显示顺序）；补全浮层、`/help` 与 [`parse`] **同源**，故「看得到却不认识」结构上不可能。
-static COMMANDS: [CommandSpec; 25] = [
+static COMMANDS: [CommandSpec; 26] = [
     CommandSpec {
         name: "help",
         description: "显示可用命令",
@@ -167,6 +167,11 @@ static COMMANDS: [CommandSpec; 25] = [
         description: "切只读主 agent plan，可同时派一个任务",
         arg_hint: Some("[任务]"),
     },
+    CommandSpec {
+        name: "sandbox",
+        description: "会话级关闭命令沙箱（不写盘）；无参显示当前状态",
+        arg_hint: Some("[on|off]"),
+    },
 ];
 
 /// 内置命令表（顺序即显示顺序）。
@@ -218,6 +223,8 @@ pub enum LocalAction {
     AgentList,
     /// 无参 `/cd`：打印当前工作区（不发请求；真值在视图快照）。
     Cwd,
+    /// 无参 `/sandbox`：显示当前沙箱状态（不发请求；真值在 `CodingView.sandbox_off`）。
+    Sandbox,
     /// 本地提示（未知命令 / 参数错误）—— 文本原样进 transcript。
     Hint(String),
 }
@@ -308,6 +315,8 @@ pub fn parse_with_skills(input: &str, skills: &[SkillEntry]) -> Action {
         "remember" => parse_remember(text[1 + name.len()..].trim()),
         // 无参 → `None`：**默认落点由 app 侧决定**（TUI 不替 app 猜一个相对 cwd 的路径）。
         "export" => parse_export(&args, &arg),
+        // `/sandbox [on|off]`：无参本地显示；有参发请求（不写盘）。
+        "sandbox" => parse_sandbox(&args),
         _ => skill_fallback(text, name, skills),
     }
 }
@@ -454,6 +463,18 @@ fn parse_cd(raw: &str) -> Action {
         Action::Request(Request::SetCwd {
             path: raw.to_string(),
         })
+    }
+}
+
+/// `/sandbox [on|off]`：无参本地显示；`off` 关沙箱，`on` 恢复配置档位。
+fn parse_sandbox(args: &[&str]) -> Action {
+    match args.first().copied() {
+        None => Action::Local(LocalAction::Sandbox),
+        Some("off") => Action::Request(Request::SetSandbox { off: true }),
+        Some("on") => Action::Request(Request::SetSandbox { off: false }),
+        Some(other) => Action::Local(LocalAction::Hint(format!(
+            "用法：/sandbox [on|off]（`{other}` 不是有效取值）"
+        ))),
     }
 }
 
@@ -1043,6 +1064,8 @@ pub fn status_text(view: &CodingView) -> String {
         "agent      {}",
         view.agent.current.as_deref().unwrap_or("general")
     );
+    // 沙箱行：只报实际状态（有沙箱还是被关掉），档位细目在 `config.toml`。
+    let sandbox_line = format!("sandbox    {}", if view.sandbox_off { "off" } else { "on" });
     // websearch 月度用量行：**有已配后端（`search_quota` 非空）才出现**，空则整行省略。
     let quota_line = search_quota_line(view);
 
@@ -1085,6 +1108,7 @@ pub fn status_text(view: &CodingView) -> String {
     ])
     .chain(quota_line)
     .chain([agent_line])
+    .chain([sandbox_line])
     .collect::<Vec<_>>()
     .join("\n")
 }
@@ -1183,6 +1207,11 @@ pub fn apply_local(app: &mut App, action: LocalAction) {
         }
         LocalAction::AgentList => app.view.agent.list_text(),
         LocalAction::Cwd => format!("cwd: {}", app.view.cwd.display()),
+        // **只读视图**：沙箱状态的真值在 app 侧（`/sandbox off|on` 发请求后由下一份快照推回来）。
+        LocalAction::Sandbox => format!(
+            "sandbox: {}（用法：/sandbox [on|off]）",
+            if app.view.sandbox_off { "off" } else { "on" }
+        ),
         LocalAction::Hint(text) => text,
     };
     app.transcript.push(TranscriptLine::System(text));
@@ -1393,12 +1422,12 @@ mod tests {
         assert!(has(|r| matches!(r, Request::SetCwd { .. })), "缺 SetCwd");
     }
 
-    /// `all_commands()` 恰好 25 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
+    /// `all_commands()` 恰好 26 条（= `COMMANDS` 的声明长度）：**表变长就是行为变更**，只断言「不为空」会让增删都静默通过。
     #[test]
-    fn all_commands_len_is_25() {
+    fn all_commands_len_is_26() {
         assert_eq!(
             all_commands().len(),
-            25,
+            26,
             "命令表增删必须同步本断言与 `&[CommandSpec; N]` 的 N"
         );
     }
@@ -1994,7 +2023,7 @@ mod tests {
             vec![
                 "help", "keybind", "status", "skills", "copy", "quit", "thinking", "panel",
                 "effort", "context", "theme", "model", "login", "logout", "new", "clear", "resume",
-                "cd", "compact", "remember", "loop", "goal", "export", "agent", "plan",
+                "cd", "compact", "remember", "loop", "goal", "export", "agent", "plan", "sandbox",
             ],
             "命令表与设计 §6 逐条对应（顺序即显示顺序）"
         );
@@ -3030,5 +3059,73 @@ mod tests {
                     == "websearch  tavily 137/1000 · yuanbao 12/∞ (免费 2000) (4 元/1000) · deepseek 4/∞ (5 元/1000) (UTC month)"),
             "用量行文案与顺序：{text}"
         );
+    }
+
+    /// `/sandbox` 三处同源：命令表（补全与 `/help` 同源）、`parse`、无参本地显示；
+    /// `off`/`on` 各发一条请求，非法值只本地提示。
+    #[test]
+    fn sandbox_command_is_registered_and_parsed() {
+        let spec = all_commands()
+            .iter()
+            .find(|c| c.name == "sandbox")
+            .expect("命令表里必须有 sandbox");
+        assert_eq!(spec.arg_hint, Some("[on|off]"));
+        assert!(!spec.description.is_empty());
+        assert!(help_text().contains("/sandbox [on|off]"), "{}", help_text());
+
+        assert_eq!(parse("/sandbox"), Action::Local(LocalAction::Sandbox));
+        assert_eq!(
+            parse("/sandbox off"),
+            Action::Request(Request::SetSandbox { off: true })
+        );
+        assert_eq!(
+            parse("/sandbox on"),
+            Action::Request(Request::SetSandbox { off: false })
+        );
+        // 非法值只给本地提示，绝不发请求。
+        let Action::Local(LocalAction::Hint(msg)) = parse("/sandbox maybe") else {
+            panic!("非法值必须搭本地 Hint");
+        };
+        assert!(msg.contains("用法：/sandbox [on|off]"), "{msg}");
+    }
+
+    /// `/sandbox` 无参显示读的是视图快照（真值在 app 侧），不写视图、不发请求。
+    #[test]
+    fn sandbox_local_action_prints_view_state() {
+        let mut a = app();
+        apply_local(&mut a, LocalAction::Sandbox);
+        let Some(TranscriptLine::System(line)) = a.transcript.last() else {
+            panic!("应写一条 System 行");
+        };
+        assert!(line.starts_with("sandbox: on"), "{line}");
+        assert!(line.contains("用法：/sandbox [on|off]"), "{line}");
+
+        let mut off = App::new(CodingView {
+            sandbox_off: true,
+            ..CodingView::for_test()
+        });
+        apply_local(&mut off, LocalAction::Sandbox);
+        let Some(TranscriptLine::System(line)) = off.transcript.last() else {
+            panic!("应写一条 System 行");
+        };
+        assert!(line.starts_with("sandbox: off"), "{line}");
+    }
+
+    /// `/status` 的沙箱行：真值来自视图（实际执行器有没有沙箱），两个态都要报。
+    #[test]
+    fn status_text_reports_sandbox_state() {
+        let line_of = |v: &CodingView| {
+            status_text(v)
+                .lines()
+                .find(|l| l.starts_with("sandbox"))
+                .expect("`/status` 应有 sandbox 行")
+                .to_string()
+        };
+        assert_eq!(line_of(&CodingView::for_test()), "sandbox    on");
+        let off = CodingView {
+            sandbox_off: true,
+            ..CodingView::for_test()
+        };
+        assert_eq!(line_of(&off), "sandbox    off");
     }
 }

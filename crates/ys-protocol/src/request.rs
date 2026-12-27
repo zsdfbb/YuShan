@@ -132,6 +132,8 @@ pub enum Request {
     Plan { task: Option<Message> },
     /// `/cd <dir>`：切换工作区。载荷是**用户原话**（相对路径的基准是当前工作区，只有 app 侧知道它）。
     SetCwd { path: String },
+    /// `/sandbox off|on`：会话级关闭命令沙箱（`off` = 等同 `--no-sandbox`，压过 `config.toml` 的 `sandbox` 键）；`on` = 撤掉该覆盖，回到配置档位。不写盘。
+    SetSandbox { off: bool },
 }
 
 /// app → UI 的出站消息；`V` 是产品视图类型，故用标准 derive 自动为 `V` 加 serde 约束。
@@ -426,6 +428,20 @@ mod tests {
         assert_roundtrip(&Request::SetCwd {
             path: "../other-repo".into(),
         });
+    }
+
+    /// `/sandbox off` 与 `/sandbox on` 是两个不同的请求（双向往返，`off` 字段名钉住）。
+    #[test]
+    fn set_sandbox_roundtrips_through_json() {
+        assert_roundtrip(&Request::SetSandbox { off: true });
+        assert_roundtrip(&Request::SetSandbox { off: false });
+        assert_ne!(
+            Request::SetSandbox { off: true },
+            Request::SetSandbox { off: false },
+        );
+        let json = serde_json::to_string(&Request::SetSandbox { off: true }).unwrap();
+        assert!(json.contains("\"SetSandbox\""), "变体名变化：{json}");
+        assert!(json.contains("\"off\":true"), "字段名变化：{json}");
     }
 
     #[test]

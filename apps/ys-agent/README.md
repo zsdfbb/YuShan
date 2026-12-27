@@ -122,7 +122,7 @@ model = "glm-5.3"
 |---|---|
 | `/help [command]` | 命令索引；带命令名只显示该条 |
 | `/keybind` | 完整键位表（分段：输入编辑 / 提交退出 / 滚动 / 剪贴板 / 鼠标） |
-| `/status` | 当前 provider / model / 思考档位 / token 累计 / 轮数 / 消息数 / 存活时长与执行时长 / 已登录 provider / 已知 provider / context window / 会话文件 / 工具表 / skill 条数 / cwd |
+| `/status` | 当前 provider / model / 思考档位 / token 累计 / 轮数 / 消息数 / 存活时长与执行时长 / 已登录 provider / 已知 provider / context window / 会话文件 / 工具表 / skill 条数 / cwd / 沙箱状态 |
 | `/skills` | 查看并选择一个 skill（回填输入框，不发请求） |
 | `/copy` | 把最后一条回复的 **Markdown 原文**写入系统剪贴板 |
 | `/quit` | 退出 |
@@ -138,6 +138,7 @@ model = "glm-5.3"
 | `/resume [id]` | 无参：列出既有会话并选择；带 id：恢复指定会话 |
 | `/compact` | 压缩上下文；**回合中**发出则在下一个轮边界执行。会先给一行开始提示，结束后报告估算 token 前后值 |
 | `/export [path]` | 复制会话文件到 `path`；省略则等于「确认已落盘」（不会自拷贝） |
+| `/sandbox [on\|off]` | 会话级关闭 / 恢复命令沙箱（不写盘）；`off` 等同 `--no-sandbox`，无参显示当前状态；只读角色 plan 不受影响；状态栏在沙箱被关时展示「沙箱关」 |
 | `/<skill 目录名> [参数]` | 展开该 skill 正文再发给模型（内含 skill，正文按需加载） |
 
 **不是命令的 `/xxx`**：命中 skill 名 ⇒ 展开该 skill 正文再发给模型；否则回一行

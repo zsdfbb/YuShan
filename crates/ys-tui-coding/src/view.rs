@@ -210,6 +210,8 @@ pub struct CodingView {
     pub panel: PanelView,
     /// 当前角色与可用角色清单的显示投影；`current: None` = general。
     pub agent: AgentView,
+    /// 沙箱当前是否**关闭**（无沙箱）；`false` = 正常带沙箱或关着沙箱构建。状态栏只在 `true` 时显示该段。
+    pub sandbox_off: bool,
 }
 
 /// 定时循环的**显示投影**（不含任何时刻真值，那在 app 侧）。
@@ -327,6 +329,7 @@ impl Default for CodingView {
             goal: None,
             panel: PanelView::default(),
             agent: AgentView::default(),
+            sandbox_off: false,
         }
     }
 }
@@ -476,6 +479,8 @@ impl CodingView {
             panel: PanelView::default(),
             // 中性值：general（`current: None`）+ 无可轮转角色。
             agent: AgentView::default(),
+            // 中性值：默认认为带沙箱，需要时用例自己填。
+            sandbox_off: false,
         }
     }
 }

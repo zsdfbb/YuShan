@@ -375,6 +375,20 @@ pub async fn run(
     }
 }
 
+/// 沙箱反馈行：真值取实际执行器，不读覆盖档位。
+fn sandbox_line(exec: &ys_tools_basic::Exec) -> String {
+    if sandbox_off(exec) {
+        "sandbox: off".to_string()
+    } else {
+        "sandbox: on".to_string()
+    }
+}
+
+/// 当前执行器是否无沙箱（状态行与 `/status` 的真值）：取实际执行器，`plan` 压过 off 也能如实反映。
+fn sandbox_off(exec: &ys_tools_basic::Exec) -> bool {
+    !exec.has_sandbox()
+}
+
 impl AppState {
     /// 从 `run` 的启动参数建出运行期状态。
     fn new(init: RunInit) -> Self {
@@ -664,6 +678,7 @@ async fn handle_request(st: &mut AppState, req: Request) -> Result<RequestEffect
         Request::ListSessions => Ok(st.handle_list_sessions()),
         Request::ResumeSession { target } => Ok(st.handle_resume_session(target).await),
         Request::SetCwd { path } => Ok(st.handle_set_cwd(path).await),
+        Request::SetSandbox { off } => Ok(st.handle_set_sandbox(off).await),
     }
 }
 
@@ -749,6 +764,7 @@ impl AppState {
             panel_view(&self.todo_store, self.subagent.as_ref()),
             agent_view(&self.config, &self.factory.roles()),
             self.factory.web(),
+            sandbox_off(&self.exec),
         );
         self.last_view = Some(view.clone());
         self.last_panel = Some(view.panel.clone());
@@ -1145,6 +1161,49 @@ impl AppState {
     async fn handle_set_agent(&mut self, name: Option<String>) -> RequestEffects {
         let sw = self.switch_agent(name.as_deref()).await;
         RequestEffects::lines(sw.lines)
+    }
+
+    /// `/sandbox off|on`：会话级改沙箱覆盖档位并重建工具表 / 子表 / `!` 执行器；**不写盘**，`plan` 恒只读。
+    async fn handle_set_sandbox(&mut self, off: bool) -> RequestEffects {
+        let before = self.factory.sandbox_override();
+        // `plan` 是只读内置角色，`ro` 恒压过 off：提前告知，不重建。
+        let readonly = self
+            .config
+            .current_agent
+            .as_deref()
+            .is_some_and(crate::roles::is_readonly_builtin);
+        if off && readonly {
+            return RequestEffects::lines(vec![
+                "警告：当前只读角色 plan 恒 ro，不受 /sandbox off 影响".to_string(),
+            ]);
+        }
+        let target = if off { Some("off".to_string()) } else { None };
+        // 已经是要的档位 ⇒ 不改但给一句反馈。
+        if before == target {
+            return RequestEffects::lines(vec![sandbox_line(&self.exec)]);
+        }
+        let role = match current_role(&self.factory, self.config.current_agent.as_deref()) {
+            Ok(role) => role,
+            Err(line) => return RequestEffects::lines(vec![line]),
+        };
+        self.factory.set_sandbox_override(target);
+        if let Err(e) = rebuild_agent(
+            &self.factory,
+            &self.todo_store,
+            self.memory_store.as_ref(),
+            &mut self.agent,
+            &mut self.subagent,
+            &mut self.exec,
+            &self.config.cwd,
+            role.as_ref(),
+            "无法切换沙箱档位",
+        )
+        .await
+        {
+            self.factory.set_sandbox_override(before);
+            return RequestEffects::lines(vec![format!("警告：{e}，保持当前沙箱不变")]);
+        }
+        RequestEffects::lines(vec![sandbox_line(&self.exec)])
     }
 
     /// `/cd <dir>`：换工作区（工具表 / 提示词 / 沙箱写根 / 记忆作用域四者一起换）；校验全前置，失败一字不改。
@@ -10636,5 +10695,68 @@ mod tests {
             Some("ghost"),
             "已删角色 meta 必须保留原值（不得清成 None）"
         );
+    }
+
+    /// `/sandbox off|on` 端到端：切完后执行器真的无沙箱 / 恢复；视图里的 `sandbox_off` 跟着变（状态栏与 `/status` 的输入）。
+    #[tokio::test]
+    async fn set_sandbox_off_then_on_toggles_exec_and_view() {
+        let model = MockModel::new("mock");
+        let mut h = spawn_app_loop(Box::new(model), false, Vec::new()).await;
+
+        h.requests
+            .send(Request::SetSandbox { off: true })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let view = take_view(&mut msgs);
+        let out = output_text(&msgs);
+        assert!(out.contains("sandbox: off"), "反馈行说明已关：{out}");
+        assert!(
+            view.sandbox_off,
+            "视图的 sandbox_off 必须为 true ⇒ 状态栏出现该段"
+        );
+
+        h.requests
+            .send(Request::SetSandbox { off: false })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let view = take_view(&mut msgs);
+        let out = output_text(&msgs);
+        assert!(out.contains("sandbox: on"), "反馈行说明已开：{out}");
+        // 恢复后是否真能拿到沙箱取决于本机内核（无 Landlock 时降级直通）—— 只在能建沙箱时断言。
+        if ys_tools_basic::sandbox_applicable() {
+            assert!(
+                !view.sandbox_off,
+                "恢复后视图的 sandbox_off 必须为 false ⇒ 状态栏不再展示该段"
+            );
+        }
+    }
+
+    /// `plan` 是只读内置角色：`/sandbox off` 必须被拒（`ro` 恒压过 off），不重建也不改写覆盖档位。
+    #[tokio::test]
+    async fn plan_refuses_sandbox_off() {
+        let model = MockModel::new("mock");
+        let mut h = spawn_app_loop_with_roles(Box::new(model), Vec::new()).await;
+        // 先切到 plan。
+        h.requests
+            .send(Request::SetAgent {
+                name: Some("plan".into()),
+            })
+            .await
+            .unwrap();
+        let _ = collect_until_view(&mut h).await;
+
+        h.requests
+            .send(Request::SetSandbox { off: true })
+            .await
+            .unwrap();
+        let mut msgs = collect_until_view(&mut h).await;
+        let out = output_text(&msgs);
+        assert!(
+            out.contains("plan") && out.contains("ro"),
+            "应告知 plan 恒 ro、不受 /sandbox off 影响：{out}"
+        );
+        let _ = take_view(&mut msgs);
     }
 }

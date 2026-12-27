@@ -132,8 +132,8 @@ pub struct ToolOpts<'a> {
     pub allow: Option<&'a [String]>,
     /// 配置里的 `sandbox` 键。
     pub sandbox: Option<&'a str>,
-    /// CLI `--no-sandbox` ⇒ `Some("off")`，优先级最高。
-    pub sandbox_override: Option<&'a str>,
+    /// 覆盖档位（`--no-sandbox` / `/sandbox off` ⇒ `Some("off")`），优先级最高；owned，故可跨锁取快照。
+    pub sandbox_override: Option<String>,
     /// `read` 结果字节预算（来源 `[runtime].result_budget_bytes`）；`None` = [`ys_tool::READ_RESULT_BUDGET_BYTES`]。
     pub budget: Option<usize>,
     /// 沙箱凭据拒绝清单（整份替换）；`None` = [`ys_tools_basic::default_credential_paths`]。
@@ -202,7 +202,7 @@ pub fn probe_env(workspace: &Path, opts: &ToolOpts<'_>) -> Probe {
     let (exec, exec_hint) = Exec::detect_with_credentials(
         workspace,
         opts.sandbox,
-        opts.sandbox_override,
+        opts.sandbox_override.as_deref(),
         credential_paths.as_deref(),
     );
     Probe {
@@ -1066,7 +1066,7 @@ pub(crate) mod tests {
             offline_web(),
             ToolOpts {
                 sandbox: Some("ro"),
-                sandbox_override: Some("off"),
+                sandbox_override: Some("off".to_string()),
                 ..ToolOpts::default()
             },
         );

@@ -658,32 +658,8 @@ fn dispatch(
                 send_request(app, requests, req);
                 return;
             }
-            // **回合中的 `/clear` 照常投出**（自然排到回合之间执行），但**不当场清屏**（否则正在跑的输出被抹掉、用户看到一片空白）。
-            if matches!(req, Request::ClearSession) && app.is_turning {
-                app.transcript
-                    .push(crate::transcript::TranscriptLine::System(
-                        "已请求清空，将在本回合结束后执行…".into(),
-                    ));
-                app.follow = true;
-            }
-            // `RunShell` 不走 steering（那是给 `Prompt` 的），回合中投出只会排队，故当场说明何时执行。
-            if matches!(req, Request::RunShell { .. }) && app.is_turning {
-                app.transcript
-                    .push(crate::transcript::TranscriptLine::System(
-                        "已排队：本回合结束后执行该 shell 命令…".into(),
-                    ));
-                app.follow = true;
-            }
-            // **回合中的 `/agent <name>` 照常投出**（自然排到回合之间执行），当场补一行反馈（同 Shift+Tab）。
-            if app.is_turning {
-                if let Request::SetAgent { name: Some(shown) } = &req {
-                    app.transcript
-                        .push(TranscriptLine::System(format!(
-                            "已请求切换到 agent {shown}，将在本回合结束后生效…"
-                        )));
-                    app.follow = true;
-                }
-            }
+            // 回合中投出但只在回合边界生效的请求：当场补一行，告诉用户何时生效。
+            note_queued_request(app, &req);
             // **`/plan <任务>`**：切换与派活同在一条请求里（切失败则不派），故本地只能先回显用户行，不置 turn 态（回合真开跑时靠 `UserMessage` 回声认领）。
             if let Request::Plan { task } = &req {
                 note_plan_submission(app, task);
@@ -724,6 +700,25 @@ fn dispatch(
         // 需要终端的模态浮层：交给 run.rs 的事件循环（它握着 Terminal）
         Action::Prompt(kind) => app.pending_prompt = Some(kind),
     }
+}
+
+/// 回合中投出的请求里，那几条只在回合边界生效的（`/clear` / `/sandbox` / `!cmd` / `/agent <name>`）：当场补一行，
+/// 说清什么时候生效，而不是看着没反应。
+fn note_queued_request(app: &mut App, req: &Request) {
+    if !app.is_turning {
+        return;
+    }
+    let text = match req {
+        Request::ClearSession => "已请求清空，将在本回合结束后执行…".to_string(),
+        Request::SetSandbox { .. } => "已请求切换沙箱，将在本回合结束后生效…".to_string(),
+        Request::RunShell { .. } => "已排队：本回合结束后执行该 shell 命令…".to_string(),
+        Request::SetAgent { name: Some(shown) } => {
+            format!("已请求切换到 agent {shown}，将在本回合结束后生效…")
+        }
+        _ => return,
+    };
+    app.transcript.push(TranscriptLine::System(text));
+    app.follow = true;
 }
 
 /// `/plan [<任务>]` 的本地部分：有任务就回显用户行（**不**置 turn 态 —— 切换未必成功，回合真开跑时靠 `UserMessage` 回声认领）；回合中另加一行说明何时生效。

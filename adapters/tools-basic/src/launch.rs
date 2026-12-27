@@ -89,8 +89,10 @@ impl Child {
             Child::PlainSync(_) => None,
             #[cfg(all(feature = "sandbox", unix))]
             Child::Sandbox(child) => child.take_stdout().and_then(async_pipe),
-            // 非 unix 平台没有沙箱后端（`ys-seabox` 只支持 Linux / macOS）⇒ 不会有沙箱臂。
-            #[cfg(all(feature = "sandbox", not(unix)))]
+            #[cfg(all(feature = "sandbox", windows))]
+            Child::Sandbox(child) => child.take_stdout().and_then(async_pipe_win),
+            // 其它平台没有沙箱后端。
+            #[cfg(all(feature = "sandbox", not(any(unix, windows))))]
             Child::Sandbox(_) => None,
         }
     }
@@ -105,7 +107,9 @@ impl Child {
             Child::PlainSync(_) => None,
             #[cfg(all(feature = "sandbox", unix))]
             Child::Sandbox(child) => child.take_stderr().and_then(async_pipe),
-            #[cfg(all(feature = "sandbox", not(unix)))]
+            #[cfg(all(feature = "sandbox", windows))]
+            Child::Sandbox(child) => child.take_stderr().and_then(async_pipe_win),
+            #[cfg(all(feature = "sandbox", not(any(unix, windows))))]
             Child::Sandbox(_) => None,
         }
     }
@@ -176,6 +180,19 @@ fn async_pipe(fd: std::os::fd::OwnedFd) -> Option<Box<dyn tokio::io::AsyncRead +
     AsyncPipe::new(fd)
         .ok()
         .map(|pipe| Box::new(pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)
+}
+
+/// Windows 沙箱 stdout/stderr 的读端句柄 → `AsyncRead`。
+///
+/// tokio 1.53.1 没有 `AsyncFd` 的 Windows 等价物（`tokio::io::unix` 仅 unix），
+/// 故走 `tokio::fs::File`（每次 read 一次 `spawn_blocking`）；这把沙箱读流比直通路径多一次切换，
+/// 但直通路径走的是 `tokio::process` 自己的管道 reactor，不经过这里。
+#[cfg(all(feature = "sandbox", windows))]
+fn async_pipe_win(
+    handle: std::os::windows::io::OwnedHandle,
+) -> Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> {
+    let file = std::fs::File::from(handle);
+    Some(Box::new(tokio::fs::File::from_std(file)))
 }
 
 /// `OwnedFd` → `AsyncRead`（`AsyncFd` 而非 `tokio::fs::File`：后者每次 read 走一次 `spawn_blocking`）。
@@ -476,8 +493,25 @@ fn sandbox_stdio(
     }
 }
 
-/// 非 unix 平台没有沙箱后端（`ys-seabox` 只支持 Linux / macOS）。
-#[cfg(all(feature = "sandbox", not(unix)))]
+/// Windows：沙箱的 `StdioConfig` 只支持 `Inherit`（`Piped` 走 `async_pipe_win` 那一侧；
+/// `StdioConfig::Fd { i32 }` 是 unix 的 fd 语义，Windows 上不可用）。
+#[cfg(all(feature = "sandbox", windows))]
+fn sandbox_stdio(
+    target: &StdioTarget,
+) -> Result<(ys_seabox::StdioConfig, Option<std::fs::File>), String> {
+    match target {
+        StdioTarget::Piped => Ok((ys_seabox::StdioConfig::Piped, None)),
+        // `Files` 需要把文件句柄交给 `CreateProcess` 的 `STARTUPINFO.hStd*`；
+        // 本版 `StdioConfig` 没有 Windows 的句柄形态 ⇒ 明确报错而不是静默丢输出。
+        StdioTarget::Files { .. } => Err(
+            "sandbox StdioTarget::Files is not implemented on Windows yet (see \n docs/arch/windows-sandbox/design.md §4.1)"
+                .to_string(),
+        ),
+    }
+}
+
+/// 非 unix / 非 Windows 平台没有沙箱后端。
+#[cfg(all(feature = "sandbox", not(any(unix, windows))))]
 fn sandbox_stdio(
     _target: &StdioTarget,
 ) -> Result<(ys_seabox::StdioConfig, Option<std::fs::File>), String> {
@@ -710,10 +744,32 @@ pub fn build_config(
     Ok(config)
 }
 
-/// 其它平台没有沙箱配置面 ⇒ 硬错（`ys-seabox` 本身也只支持 Linux / macOS）。
+/// 策略 → 平台配置的唯一翻译点（Windows 臂）；读写边界靠 AppContainer 的 ACL 授予。
+/// `credential_paths` 尚未生效（Windows 侧无凭据拒绝清单，待设计）。
+#[cfg(all(feature = "sandbox", target_os = "windows"))]
+pub fn build_config(
+    policy: SandboxPolicy,
+    workspace: &Path,
+    _home: Option<&Path>,
+    _credential_paths: Option<&[PathBuf]>,
+) -> anyhow::Result<ys_seabox::SandboxConfig> {
+    // 读根用默认（系统读根 + workspace）；`ro` 档不把 workspace 列入写根。
+    let mut windows = ys_seabox::windows::config::WindowsConfig::default();
+    if matches!(policy, SandboxPolicy::WorkspaceRw) {
+        windows = windows.with_workspace(workspace.to_path_buf());
+    } else {
+        // 只读档：workspace 不进写根，但仍要可读。
+        windows = windows.with_read(workspace.to_path_buf());
+    }
+    let mut config = ys_seabox::SandboxConfig::default();
+    config.windows = windows;
+    Ok(config)
+}
+
+/// 其它平台没有沙箱配置面 ⇒ 硬错（`ys-seabox` 只支持 Linux / macOS / Windows）。
 #[cfg(all(
     feature = "sandbox",
-    not(any(target_os = "linux", target_os = "macos"))
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
 ))]
 pub fn build_config(
     policy: SandboxPolicy,

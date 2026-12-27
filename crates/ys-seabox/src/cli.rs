@@ -1054,6 +1054,8 @@ fn build_config(
         process_group: true,
         // --mac-* flag 解析结果（parse_run 中构建）；不配则不施加 Seatbelt。
         macos,
+        // Windows 配置面尚未开 CLI flag（本轮只落地库 API）。
+        windows: crate::windows::config::WindowsConfig::default(),
     })
 }
 

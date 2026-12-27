@@ -5,9 +5,10 @@
 
 ## 一句话
 
-除 `ys-seabox`（OS 级沙箱，只支持 Linux / macOS）外，全仓在 `x86_64-pc-windows-msvc` 上**可编译、可运行**：
+全仓在 `x86_64-pc-windows-msvc` 上**可编译、可运行**：
 shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换成 `LockFileEx`；
-**沙箱在 Windows 上是「不可用 + 启动期提示」**，其余能力（工具 / TUI / 会话 / 记忆 / web）不降级。
+**沙箱（`ys-seabox`）在 Windows 上可用**：AppContainer（文件系统边界）+ Job Object（进程树）；
+其余能力（工具 / TUI / 会话 / 记忆 / web）不降级。
 
 验证方式：`cargo check --target x86_64-pc-windows-msvc --workspace --all-targets` 零错误零警告（需装该 target）。
 **已在真实 Windows 机器上跑过全量测试**：`cargo test --workspace --no-fail-fast` 73 个测试二进制、
@@ -27,7 +28,7 @@ shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换
 | 退出信号 | `apps/ys-agent/src/main.rs`、`apps/weixin-channel/src/bridge.rs` | `SIGTERM` + `SIGINT` | 只有 Ctrl+C |
 | home 目录 | `crates/ys-config/src/paths.rs`、`crates/ys-seabox/src/config.rs`、`crates/ys-seabox/src/macos/sbpl.rs`、`apps/ys-agent`、`apps/weixin-channel`、`adapters/tools-web` | `$HOME` | `$HOME` → `$USERPROFILE` |
 | 进程存活探测 | `adapters/tools-basic/src/proc_state.rs::proc_state` | `kill(pid, 0)` / `sysctl` | `OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject(0)` |
-| 沙箱是否可用 | `crates/ys-seabox/src/lib.rs::sandbox_applicable` | linux 恒 `true`；macOS 试跑 `sandbox-exec` | `false`（无后端，与 `from_config` 的 bail 一致） |
+| 沙箱是否可用 | `crates/ys-seabox/src/lib.rs::sandbox_applicable` | linux 恒 `true`；macOS 试跑 `sandbox-exec` | 试建再删一个 AppContainer profile（真探测） |
 | 参数文件（`@file`）分词 | `crates/ys-seabox/src/profile.rs::tokenize` | `\` 转义任意下一字符 | `\` 只转义 shell 元字符，否则原样保留（否则 `C:\Users\…` 会被吃掉反斜杠） |
 | 状态落盘的目录 fsync | `apps/weixin-channel/src/state.rs::write_locked` | `File::open(dir)?.sync_all()` | 跳过（Windows 上打开目录即 Access Denied） |
 | 临时目录兜底 | `apps/ys-agent/src/worktree.rs::fallback_tmp` | `/tmp` | `$TEMP` → `$TMP` → `C:\Windows\Temp` |
@@ -44,8 +45,8 @@ shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换
 - **`StdioTarget::Fds { stdout: i32, stderr: i32 }` → `Files { stdout: Arc<File>, stderr: Arc<File> }`**：
   裸 fd 只在 unix 有意义。改文件句柄后两条直通路径用同一个 `dup_file_to_stdio`（内部 `File::try_clone`）。
   `background.rs` 的落盘因此不再需要 `as_raw_fd`。
-- **沙箱臂仍是 unix-only**：`async_pipe` / `AsyncPipe` / `set_nonblocking` / `sandbox_stdio` 都加了 `cfg(unix)`；
-  非 unix 的 `sandbox_stdio` 返回 `Err`（走不到，`create_sandbox_impl` 已先 bail）。
+- **沙箱臂**：unix 的 `async_pipe` / `AsyncPipe` / `set_nonblocking` 仍 `cfg(unix)`；
+  Windows 的沙箱 stdio 走 `async_pipe_win`（`OwnedHandle` → `tokio::fs::File`）与自己的 `sandbox_stdio` 分支。
 - **`Child::take_stdin` → `Child::close_stdin`**：唯一用途是关掉 stdin 写端，不再暴露 `OwnedFd`。
 - **`background.rs`**：`ulimit -f` 那段包装脚本（`FILE_LIMIT_SCRIPT` / `ulimit_block_bytes` / `probe_ulimit_block` /
   `kernel_write_backstop_blocks`）只在 unix 编译；Windows 直接用 `cmd /C` 跑命令，**没有内核侧写盘兜底**，只剩输出上限闸门。
@@ -56,12 +57,13 @@ shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换
   用内层属性而非 `#[cfg(all(test, unix))]`：`scripts/lint-fn-name.py` 只认 `#[cfg(test)] mod` 为测试块，
   写外层 `cfg(all(…))` 会让块内的长名助手被误判违例。
 
-### 2.2 `crates/ys-seabox`（Linux / macOS 专属）
+### 2.2 `crates/ys-seabox`（Linux / macOS / Windows）
 
 - 平台工厂本来就对第三个平台 bail，本次让它**在 Windows 上编译通过**：
   `child` 模块 `cfg(unix)`（它整篇是 `poll` + `fcntl` + `OwnedFd`）；`SandboxImpl::execute` 的默认实现同样分平台。
 - `libc` 依赖降为 `[target.'cfg(unix)'.dependencies]`；`geteuid()` 统一走 `running_as_root()`（非 unix 恒 `true`）。
-- `sandbox_applicable()` 在非 Linux / macOS 上恒 `false`（之前 `not(macos)` 分支误对 Windows 返 `true`，与 `from_config` 的 bail 矛盾）。
+- `sandbox_applicable()` 在 Windows 上做**真探测**（试建再删一个 AppContainer profile）；
+  其余非 Linux / macOS 平台仍恒 `false`。
 - `config.rs` 与 `macos/sbpl.rs` 的 `expand_tilde` 补 `$USERPROFILE` 回退（Windows 不设 `HOME` ⇒ `~/.ssh` 展开不了）。
 - `profile.rs::tokenize` 的 `\` 只转义 shell 元字符（空白 / 引号 / `\` / `#`），否则原样保留：否则 Windows 绝对路径里的反斜杠被吃掉。
 - `cli.rs`：`seccomp_filter_fd` 从 `RawFd`（`std::os::fd` 在 Windows 上不存在）改成 `i32`；
@@ -113,7 +115,7 @@ Windows 上表现为：`Ctrl+Z` 无动作、无挂断看守、状态行时间按
 ## 3. Windows 上的已知差异与限制
 | 场景 | 表现 |
 |---|---|
-| 沙箱（`ys-seabox`） | 不可用：`create_sandbox_impl` bail ⇒ `Exec` 降级为直通，启动期打一行「沙箱不可用」提示 |
+| 沙箱（`ys-seabox`） | **可用**：`AppContainer`（文件系统边界）+ `Job Object`（进程树）。`check` 报 AppContainer / Job Object 均 available；写越界路径被拒（os error 5）并归因成 `Denied { mechanism: AppContainer, .. }` |
 | `bash` / `bash_bg` 的命令语言 | 是 `cmd /C`，不是 POSIX `sh`；`cd` 前缀剔除、管道语法等仍按原逻辑处理 |
 | 后台命令写盘兜底 | 没有 `ulimit -f` 等价物，只有输出上限闸门（超限杀进程） |
 | `grep` / `find` 的无后端回退 | 回退路径跑的是 `grep -r` / `find`，Windows 上不存在 ⇒ **需装 ripgrep 与 fd**（探测已补 `.exe`） |
@@ -147,6 +149,37 @@ Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ �
 **把路径写进 `config.toml` 的夹具一律要转义反斜杠**（`toml_str`）：Windows 路径含 `\`，未转义时 TOML 报「非法转义」⇒ 整份配置读不进，
 表现为 `No model configured` / 「找不到会话」这类误导性错误。同理跨平台的「绝对路径」断言不能用 `/tmp/…`（Windows 上无盘符 ⇒ `is_absolute()` 为假）。
 测试里的 `canonicalize` 助手要去 `\\?\` 逐字前缀（同 `worktree.rs::strip_verbatim`）：否则拼出的路径 git 不认。
+
+### 3.2 Windows 沙箱验收（2026-12-26 真机）
+
+`ys-seabox` 新增 Windows 后端（AppContainer + Job Object，见 `docs/arch/windows-sandbox/design.md`、
+`docs/adr/0097-windows-sandbox-backend.md`）。真机实测：
+
+| 项 | 结果 |
+|---|---|
+| `ys-seabox check` | `AppContainer available` / `Job Object available`（运行时探测，非写死） |
+| `ys-seabox run -- cmd /D /C echo hi` | 输出 `hi`，exit 0 |
+| 子进程 `hostname.exe` | exit 0，输出真实主机名 |
+| 写越界（`C:\Windows\...`） | **拒绝**（os error 5 拒绝访问） |
+| 写工作区 | 成功 |
+| 读 `C:\Windows` | 成功（系统目录自带 `ALL APPLICATION PACKAGES` 读权限） |
+| 读工作目录 | 成功（`spec.cwd` 的 ACE 在 `spawn` 时按需补授） |
+| `ys-seabox --lib` 单元测试 | 93 passed / 0 failed |
+
+实测中修掉的五个真 bug（都只在 AppContainer 下暴露）：
+
+1. **不该给系统目录授 ACE**：`SetNamedSecurityInfoW` 对 `C:\Windows\System32` 报 error 5。
+   系统目录自带 AppContainer 读权限，只需授用户目录 + 工作区 + `%TEMP%`。
+2. **必须带 `CREATE_UNICODE_ENVIRONMENT`**：传了 UTF-16 环境块却没这个 flag ⇒ `CreateProcessW` 报 error 203。
+3. **`lpApplicationName` 传 null**：给了它就不搜 `PATH`，裸 `cmd` 报 error 2。
+4. **管道可继承**：`CreatePipe` 两端都设不可继承 ⇒ 子进程拿不到 `hStdOutput`，
+   退出码 `0xC0000142`（DLL 初始化失败）。改成可继承 + `SetHandleInformation` 去掉父端继承位。
+5. **`cmd /C` 后的脚本文本不能加引号**：cmd 解析的是原始命令行而非 argv，
+   `cmd /D /C "echo hi"` 会把整个带引号的串当命令名。`build_command_line` 对
+   cmd 的 `/C` / `/K` 后那一个参数原样拼。
+
+未实现（写进 `docs/TODO.md:21`）：`StdioConfig::Fd`（unix-only）、`StdioTarget::Files` 的沙箱路径、
+凭据拒绝清单、网络控制（AppContainer 不给 `internetClient` 能力即断网，但无按端口粒度）。
 
 ## 4. 回归口径
 
@@ -216,7 +249,9 @@ $ cp target/release/ys-agent.exe /path/in/PATH/ys-agent.exe
 
 ### 5.3 注意事项
 
-- **沙箱不可用**：`ys-seabox` 只支持 Linux / macOS，Windows 上启动期打一行提示，`bash` 工具降级为直通执行。
+- **沙箱可用**：`ys-seabox` 的 Windows 后端 = AppContainer（文件系统边界）+ Job Object（进程树）；
+  默认读边界是「系统目录 + 工作区」（不承诺读全盘，AppContainer 是白名单模型）。
+  未实现：`StdioConfig::Fd`（unix-only）、`StdioTarget::Files` 的沙箱路径、凭据拒绝清单、网络控制。
 - **`bash` 工具跑的是 `cmd /C`**，不是 POSIX sh：`ls` / `cat` / `od` / `tr` 这些不存在，管道与引号规则也不同。
   工具描述里会写明是 `cmd /C`。想让 agent 用 Git Bash 就跑 `cmd /C "bash.exe -c \"...\""`。
 - **控制台编码**（本轮修复）：ys-agent 启动时把控制台输出代码页切到 UTF-8（65001）；

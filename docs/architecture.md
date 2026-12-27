@@ -807,7 +807,7 @@ TUI 展示的是**会话开了多久**
 
 ## 14. `ys-tui-coding` 形态与命令分工
 
-**表在 TUI 侧**（`crates/ys-tui-coding/src/commands.rs`，23 条 `CommandSpec`）：命令的**用户可见行为**
+**表在 TUI 侧**（`crates/ys-tui-coding/src/commands.rs`，25 条 `CommandSpec`）：命令的**用户可见行为**
 （提示什么、问什么）归 UI；**能力实现**归 app（`capabilities.rs`）。二者唯一契约是 `Request` ——
 漏实现是**编译错误**（app 循环对 `Request` 的 `match` 必须穷尽），不会静默漂移。
 
@@ -844,6 +844,7 @@ app 先发 `Outbound::RequestStarted`，TUI 据此点亮在飞位（`command_in_
 | `/new` | — | `NewSession` |
 | `/clear` | **清屏 + 清空上下文**（旧会话文件保留，可 `/resume` 找回）；回合中发出则先补一行提示，本回合结束后才执行 | `ClearSession` |
 | `/resume [id]` | 无参时**浮层选择**（会话列表，Esc 取消）；有参**直切** | `ListSessions` / `ResumeSession` |
+| `/cd <dir>` | 无参打印当前工作区（本地，不发请求）；有参**原话**交给 app（相对路径的基准是当前工作区） | `SetCwd` |
 | `/compact` | 空闲 ⇒ 立即压；**回合中 ⇒ 改投 `Boundary::Compact`**，下一个轮边界执行（ADR-0052） | `Compact` |
 | `/export [path]` | — | `Export` |
 | `/agent [name]` | 无参打印当前与全部可选（`name` + `description` + `[current]`）；有参直发（`general` 归一回 general） | `SetAgent` |

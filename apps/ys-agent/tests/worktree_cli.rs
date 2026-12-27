@@ -606,6 +606,33 @@ fn clean_tree_removes_plainly_but_real_changes_refuse() {
     assert!(tree2.is_dir(), "拒删后树应仍存在：{tree2:?}");
 }
 
+/// `remove --force` 显式丢弃脏树改动；不带 `--force` 仍拒删；分支一律保留。
+#[test]
+fn remove_force_deletes_dirty_tree_and_keeps_branch() {
+    let sb = Sandbox::new("remove-force");
+    init_repo(&sb.repo);
+    let (tree, _) = create(&sb, "dirty");
+    std::fs::write(tree.join("README.md"), "discard me\n").unwrap();
+
+    let refused = run(&sb, &sb.repo, &["wt", "rm", "dirty"]);
+    assert_ne!(refused.status.code(), Some(0), "不带 --force 应拒删脏树");
+    assert!(tree.is_dir(), "拒删后树应仍在");
+
+    let forced = run(&sb, &sb.repo, &["wt", "rm", "dirty", "--force"]);
+    let (_, forced_err) = streams(&forced);
+    assert_eq!(
+        forced.status.code(),
+        Some(0),
+        "显式 --force 应删掉脏树；stderr:\n{forced_err}"
+    );
+    assert!(!tree.exists(), "强制删除后树目录应消失");
+    let branch = git(&sb.repo, &["branch", "--list", "worktree-dirty"]);
+    assert!(
+        String::from_utf8_lossy(&branch.stdout).contains("worktree-dirty"),
+        "--force 也应保留分支"
+    );
+}
+
 // N8 —— attach 降级（不 panic）
 
 /// N8：树不存在 / 非 git 目录时 `attach ghost -p hi` 不 panic、stderr 含警告，且继续走到启动路径（以 `No model configured` 早退作证）。

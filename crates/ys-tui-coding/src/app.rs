@@ -21,6 +21,9 @@ const WORKING_DOTS: u8 = 3;
 /// 状态行短暂提示的存活时长；上界受 `run.rs` 的 tick 频率约束（到期后最多再显示一个 tick）。
 pub(crate) const STATUS_NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// 复盘结果行的存活时长：比普通提示长一点 —— 它是一次后台动作的**结果**，一闪而逝看不见。
+pub(crate) const STATUS_NOTE_HOLD: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub struct App {
     pub view: CodingView,
     pub transcript: Vec<TranscriptLine>,
@@ -157,10 +160,15 @@ impl App {
                 self.pending_rotate_steps = 0;
             }
             Outbound::Output(text) => {
-                // 命令期间的输出（如 `/login` 的 "✓ Logged in"）进 transcript（设计 §5）
-                self.transcript.push(TranscriptLine::System(text));
-                // 内容追加在**尾部** ⇒ 脱离底部时视窗原地不动（只置提示位）。
-                self.note_appended_below();
+                // 状态行瞬时提示（复盘开始 / 结果行）：**不进 transcript、也不动新内容位**。
+                if ys_protocol::is_status_note(&text) {
+                    self.note_status_for(text, crate::app::STATUS_NOTE_HOLD);
+                } else {
+                    // 命令期间的输出（如 `/login` 的 "✓ Logged in"）进 transcript（设计 §5）
+                    self.transcript.push(TranscriptLine::System(text));
+                    // 内容追加在**尾部** ⇒ 脱离底部时视窗原地不动（只置提示位）。
+                    self.note_appended_below();
+                }
             }
             // 请求真正开跑 —— 排队期间在飞位已被回合自己的出站消息清掉，这里重亮它。
             Outbound::RequestStarted => self.command_in_flight = true,
@@ -466,7 +474,12 @@ impl App {
 
     /// 在状态行上挂一条短暂提示；同一时刻只有**一条**（后来的覆盖前面的，不排队：状态行只有一行）。
     pub fn note_status(&mut self, text: impl Into<String>) {
-        self.status_note = Some((text.into(), Instant::now() + crate::app::STATUS_NOTE_TTL));
+        self.note_status_for(text.into(), crate::app::STATUS_NOTE_TTL);
+    }
+
+    /// 同 [`note_status`](Self::note_status)，但存活时长由调用方给（复盘结果行持 3 秒）。
+    pub fn note_status_for(&mut self, text: String, hold: std::time::Duration) {
+        self.status_note = Some((text, Instant::now() + hold));
     }
 
     /// 清掉已到期的状态行提示（**由 `run.rs` 的每轮 tick 调**：渲染必须是时间的纯函数，否则逐帧断言无从写起）。
@@ -1989,6 +2002,40 @@ mod tests {
 
         a.apply_outbound(Outbound::Quit);
         assert!(a.should_quit);
+    }
+
+    // ---- 复盘状态行（M10）：两段文案都挂状态行，**不进 transcript** --------------
+
+    /// 开始行/结果行必须挂状态行而不进 transcript（否则会弄脏对话）。
+    #[test]
+    fn reflect_lines_go_to_status_note_not_transcript() {
+        let mut a = app();
+        let before = a.transcript.len();
+
+        a.apply_outbound(Outbound::Output("⟳ 复盘中…".into()));
+        assert_eq!(a.transcript.len(), before, "不得进 transcript");
+        assert!(
+            matches!(&a.status_note, Some((text, _)) if text == "⟳ 复盘中…"),
+            "必须挂到状态行：{:?}",
+            a.status_note
+        );
+
+        a.apply_outbound(Outbound::Output("✓ 学到 1 条".into()));
+        assert_eq!(a.transcript.len(), before);
+        assert!(
+            matches!(&a.status_note, Some((text, _)) if text == "✓ 学到 1 条"),
+            "结果行覆盖开始行（状态行只有一条）"
+        );
+    }
+
+    /// 普通命令输出**不能**被当成状态行（否则 `/login` 的反馈一项也看不见）。
+    #[test]
+    fn plain_output_still_goes_to_transcript() {
+        let mut a = app();
+        let before = a.transcript.len();
+        a.apply_outbound(Outbound::Output("✓ Logged in".into()));
+        assert_eq!(a.transcript.len(), before + 1);
+        assert!(a.status_note.is_none());
     }
 
     // ---- /resume：SessionList / SessionResumed / reset_for_replay（N8 / I4 / I8） ----

@@ -89,6 +89,18 @@ impl Agent {
         input: AgentInput,
         ports: AgentPorts<'_>,
     ) -> Result<RunResult, LoopError> {
+        let (approval, limits) = (None, self.limits.clone());
+        self.run_turn_with(input, ports, approval, limits).await
+    }
+
+    /// 同 [`run_turn`](Self::run_turn)，但本次调用临时换审批器与 limits（复盘靠它复用父前缀）。
+    pub async fn run_turn_with(
+        &mut self,
+        input: AgentInput,
+        ports: AgentPorts<'_>,
+        approval_override: Option<&dyn ApprovalHandler>,
+        limits_override: ys_component::RunLimits,
+    ) -> Result<RunResult, LoopError> {
         let Some(model) = ports.model else {
             let message = "No model configured. Use /login to configure an API provider.";
             // 投递失败不覆盖原始配置错误：消费者消失时「没配模型」仍是最有说明力的原因。
@@ -106,10 +118,10 @@ impl Agent {
             &self.registry,
             ports.session,
             ports.events,
-            self.limits.clone(),
+            limits_override,
             self.cwd.clone(),
             self.workspace_root.clone(),
-            self.approval.as_deref(),
+            approval_override.or(self.approval.as_deref()),
             self.system_prompt.clone(),
         );
         ctx.boundary = ports.boundary;
@@ -140,6 +152,16 @@ impl Agent {
     /// 返回活对话的 system prompt（`None` = 未设置）；压缩摘要调用必须逐字复用它才能命中 KV cache。
     pub fn system_prompt(&self) -> Option<&str> {
         self.system_prompt.as_deref()
+    }
+
+    /// 返回本次装配的工具表 spec（按注册顺序）；M1 的「前缀一致」断言靠它。
+    pub fn specs(&self) -> &[ys_tool::ToolSpec] {
+        self.registry.specs()
+    }
+
+    /// 返回本次装配的 limits（复盘回合在此基础上只压轮数与墙钟）。
+    pub fn limits(&self) -> &RunLimits {
+        &self.limits
     }
 
     /// 设置 model 的 context window（运行期刷新：`/login`、`/model` 可换到差 16 倍的窗口）。

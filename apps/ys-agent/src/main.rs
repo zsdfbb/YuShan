@@ -17,6 +17,7 @@ mod memory_inject;
 mod plugin_assembly;
 mod post_turn;
 mod prompt;
+mod reflect;
 mod provider;
 mod roles;
 mod round_clock;
@@ -103,8 +104,12 @@ enum Mode {
     Json(String),
     /// 交互式 TUI：真正的 UI 在 `ys-tui-coding`（独立 crate），本 crate 只接线。
     Interactive,
-    /// 打印帮助文档后退出（`--help` / `-h` / `help`）。
+    /// 打印帮助文档后退出（`--help` / `-h` / `help`，含子命令帮助）。
     Help,
+    /// `worktree` 子命令帮助：`worktree [--help|help] [verb ...]` 或 `worktree <verb> --help`。
+    WorktreeHelp,
+    /// `init` 子命令帮助：`init --help` / `init -h` / `init help`。
+    InitHelp,
     /// 打印版本后退出（`--version`，无 `-V` 别名）：一行 `<bin> <version>` 走 stdout，不读凭证、不建 debug sink 与 runtime。
     Version,
     /// `init`：生成 / 补齐 `config.toml`（只补缺失键，不覆盖已有值）；默认启动流程**不**执行。
@@ -131,8 +136,8 @@ enum WorktreeCmd {
     Attach(Option<String>),
     /// `worktree list`：列出受管工作树。
     List,
-    /// `worktree remove <name>`：删树（留分支、脏则拒删）。
-    Remove(String),
+    /// `worktree remove <name> [--force]`：删树（留分支、脏则拒删；`--force` 显式丢弃改动）。
+    Remove { name: String, force: bool },
 }
 
 /// 解析后的命令行参数。
@@ -190,6 +195,7 @@ impl Default for Flags {
 /// flag 表：每个 `--name` 只在这里登记一次，解析与报错文案都由此派生。
 struct FlagSpec {
     name: &'static str,
+    short: Option<&'static str>,
     /// 值占位符（`<path>` / `<name>`…）；布尔 flag 为空串。兼作缺值报错的文案。
     value: &'static str,
     /// 带 `<v>` 的 flag 由它取下一个 token；布尔 flag 传 `None`。
@@ -202,42 +208,49 @@ struct FlagSpec {
 const FLAG_TABLE: &[FlagSpec] = &[
     FlagSpec {
         name: "--stats",
+        short: Some("-s"),
         value: "",
         apply: |f, _| f.stats = true,
         takes_value: false,
     },
     FlagSpec {
         name: "--debug",
+        short: Some("-d"),
         value: "",
         apply: |f, _| f.debug = true,
         takes_value: false,
     },
     FlagSpec {
         name: "--no-sandbox",
+        short: Some("-n"),
         value: "",
         apply: |f, _| f.no_sandbox = true,
         takes_value: false,
     },
     FlagSpec {
         name: "--config",
+        short: Some("-c"),
         value: "<path>",
         apply: |f, v| f.config = v.map(PathBuf::from),
         takes_value: true,
     },
     FlagSpec {
         name: "--channel",
+        short: None,
         value: "<name>",
         apply: |f, v| f.channel = v.map(str::to_owned),
         takes_value: true,
     },
     FlagSpec {
         name: "--model",
+        short: Some("-m"),
         value: "<name>",
         apply: |f, v| f.model = v.map(str::to_owned),
         takes_value: true,
     },
     FlagSpec {
         name: "--agent",
+        short: Some("-a"),
         value: "<name>",
         apply: |f, v| f.agent = v.map(str::to_owned),
         takes_value: true,
@@ -248,10 +261,25 @@ const FLAG_TABLE: &[FlagSpec] = &[
 fn flag_names() -> String {
     FLAG_TABLE
         .iter()
-        .map(|s| s.name)
-        .chain(std::iter::once("--resume"))
+        .map(|s| match s.short {
+            Some(short) => format!("{short} / {}", s.name),
+            None => s.name.to_owned(),
+        })
+        .chain(std::iter::once("-r / --resume".to_owned()))
         .collect::<Vec<_>>()
         .join(" / ")
+}
+
+/// 按长名或短名查表。
+fn find_flag(token: &str) -> Option<&'static FlagSpec> {
+    FLAG_TABLE
+        .iter()
+        .find(|s| s.name == token || s.short == Some(token))
+}
+
+/// 报错里的规范长名（短名报错也指向长名，避免两套文案）。
+fn canonical_name(spec: &FlagSpec) -> &'static str {
+    spec.name
 }
 
 /// 剥离一段 flag 区（顺序无关，遇非 flag 即停）：遇到表外的 `-x` 一律停下来交给调用方——
@@ -272,7 +300,7 @@ fn scan_flags(
             break;
         }
         // `--resume` 是唯一的特例（值可选且取不取看后面还有没有 token），故留在表外。
-        if token == "--resume" {
+        if token == "--resume" || token == "-r" {
             let next = rest.get(idx + 1).filter(|t| !t.starts_with('-'));
             let eat = next.is_some() && (!resume_takes_trailing || idx + 2 < rest.len());
             if eat {
@@ -284,23 +312,21 @@ fn scan_flags(
             }
             continue;
         }
-        if token.starts_with("--resume=") {
-            return Err("--resume 改为空格形态：`--resume <id>`（不再支持 `=`）。\
+        if token.starts_with("--resume=") || token.starts_with("-r=") {
+            return Err("--resume / -r 改为空格形态：`--resume <id>`（不再支持 `=`）。\
                  例如：-p --resume 2026-10-07-abc \"任务\""
                 .into());
         }
-        let Some(spec) = FLAG_TABLE.iter().find(|s| s.name == token) else {
-            // `--name=value` 形态统一拒绝（改用空格形态）。
+        let Some(spec) = find_flag(token) else {
+            // `--name=value` / `-x=value` 形态统一拒绝（改用空格形态）。
             if let Some((name, _)) = token.split_once('=')
-                && FLAG_TABLE.iter().any(|s| s.name == name)
+                && let Some(spec) = find_flag(name)
             {
                 return Err(format!(
-                    "{name} 改为空格形态：`{name} {value}`（不再支持 `=`）",
-                    value = FLAG_TABLE
-                        .iter()
-                        .find(|s| s.name == name)
-                        .map(|s| s.value)
-                        .unwrap_or("<值>")
+                    "{} 改为空格形态：`{} {}`（不再支持 `=`）",
+                    canonical_name(spec),
+                    canonical_name(spec),
+                    spec.value
                 ));
             }
             break;
@@ -318,7 +344,9 @@ fn scan_flags(
             None => {
                 return Err(format!(
                     "{} 需要一个值：`{} {}`",
-                    spec.name, spec.name, spec.value
+                    canonical_name(spec),
+                    canonical_name(spec),
+                    spec.value
                 ));
             }
         }
@@ -327,7 +355,7 @@ fn scan_flags(
 }
 
 /// `--stats` 用在不支持它的模式下时的统一报错文案。
-const STATS_ONLY_PRINT: &str = "--stats 只对 -p / --json 有意义";
+const STATS_ONLY_PRINT: &str = "--stats / -s 只对 -p / -j 有意义";
 
 /// 合并首部 flag 与模式 flag 之后的 flag 区：后者 last-wins 覆盖 `--resume` / `--agent`，布尔 flag 取或。
 fn merge_flags(args: &mut Args, head: &Flags, tail: Flags) {
@@ -397,7 +425,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let (head, rest) = scan_flags(argv, false)?;
     let first = rest.first().map(String::as_str);
     // `--stats` 只对 `-p` / `--json` 有意义；其余模式（含裸交互式）一律拒。
-    if head.stats && !matches!(first, Some("-p" | "--json")) {
+    if head.stats && !matches!(first, Some("-p" | "--json" | "-j")) {
         return Err(STATS_ONLY_PRINT.into());
     }
 
@@ -443,8 +471,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }),
         "init" => parse_init_args(&rest[1..], &head),
         "-p" => parse_task_args(&rest[1..], false, &head),
-        "--json" => parse_task_args(&rest[1..], true, &head),
-        "worktree" => {
+        "--json" | "-j" => parse_task_args(&rest[1..], true, &head),
+        "worktree" | "wt" => {
             let mut args = parse_worktree(&rest[1..])?;
             args.debug |= head.debug;
             args.no_sandbox |= head.no_sandbox;
@@ -474,8 +502,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }),
         // 未知参数（含未知 flag 与裸词）：无子命令时不静默降级成交互式。
         other => Err(format!(
-            "未知参数：{other}（可用：-p [--stats] [--debug] [--no-sandbox] [--resume <id>] <任务> | --json ... | \
-             [worktree …] | init | help；公共 flag：{names}）",
+            "未知参数：{other}（可用：-p <任务> | -j <任务> | [worktree …] | init | help；公共 flag：{names}）",
             names = flag_names()
         )),
     }
@@ -483,8 +510,14 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
 
 /// `init` 子命令：只接受公共 flag（`--config <path>` 等），不接受任务文本。
 fn parse_init_args(rest: &[String], head: &Flags) -> Result<Args, String> {
+    if is_help_token(rest.first().map(String::as_str).unwrap_or("")) {
+        return Ok(init_help_args());
+    }
     let (tail, leftover) = scan_flags(rest, true)?;
     if let Some(extra) = leftover.first() {
+        if is_help_token(extra.as_str()) {
+            return Ok(init_help_args());
+        }
         return Err(format!(
             "init 不接受参数：{extra}（可用：init [--config <path>]）"
         ));
@@ -524,16 +557,58 @@ fn new_interactive() -> Args {
     }
 }
 
+/// `help` / `--help` / `-h`：顶层与子命令位置共用。
+fn is_help_token(token: &str) -> bool {
+    matches!(token, "help" | "--help" | "-h")
+}
+
+/// `worktree` 帮助早退参数（不建树、不读凭证）。
+fn worktree_help_args() -> Args {
+    Args {
+        mode: Mode::WorktreeHelp,
+        ..new_interactive()
+    }
+}
+
+/// `init` 帮助早退参数（不写配置）。
+fn init_help_args() -> Args {
+    Args {
+        mode: Mode::InitHelp,
+        ..new_interactive()
+    }
+}
+
+/// `parse_worktree` 的动词别名规范化：只映射名字，不改参数与行为。
+fn canonical_worktree_verb(verb: &str) -> &str {
+    match verb {
+        "c" => "create",
+        "a" => "attach",
+        "l" => "list",
+        "rm" => "remove",
+        other => other,
+    }
+}
+
 /// 解析 `worktree` 子命令：未知动词 / `create` 多参 / `remove` 缺名 ⇒ `Err`。
 fn parse_worktree(argv: &[String]) -> Result<Args, String> {
-    let Some(verb) = argv.first().map(String::as_str) else {
+    if is_help_token(argv.first().map(String::as_str).unwrap_or("")) {
+        return Ok(worktree_help_args());
+    }
+    let Some(raw_verb) = argv.first().map(String::as_str) else {
         return Err(
-            "worktree 需要一个动词：create [name] | attach [name] | list | remove <name>".into(),
+            "worktree 需要一个动词：create [name] | attach [name] | list | remove <name> | help".into(),
         );
     };
+    let verb = canonical_worktree_verb(raw_verb);
+    if is_help_token(verb) {
+        return Ok(worktree_help_args());
+    }
     match verb {
         "list" => {
             if argv.len() > 1 {
+                if is_help_token(argv[1].as_str()) {
+                    return Ok(worktree_help_args());
+                }
                 return Err("worktree list 不接受参数".into());
             }
             Ok(Args {
@@ -541,30 +616,55 @@ fn parse_worktree(argv: &[String]) -> Result<Args, String> {
                 ..new_interactive()
             })
         }
-        "remove" => {
-            let Some(name) = argv.get(1).filter(|_| argv.len() == 2) else {
-                return Err("worktree remove 需要一个名字：worktree remove <name>".into());
-            };
-            Ok(Args {
-                worktree: Some(WorktreeCmd::Remove(name.clone())),
-                ..new_interactive()
-            })
-        }
+        "remove" => parse_worktree_remove(&argv[1..]),
         // `create` / `attach` 同形：名参可选 + 模式 flag 区。
         "create" | "attach" => parse_worktree_binding(verb, &argv[1..]),
         other => Err(format!(
-            "未知的 worktree 动词：{other}（可用：create / attach / list / remove）"
+            "未知的 worktree 动词：{other}（可用：create / attach / list / remove / help；简写：c / a / l / rm）"
         )),
     }
+}
+
+/// `remove` 形态 `<name> [--force]`，`--force` 可在名字前后；未知 flag / 缺名 / 多参 ⇒ `Err`。
+fn parse_worktree_remove(rest: &[String]) -> Result<Args, String> {
+    if rest.iter().any(|t| is_help_token(t.as_str())) {
+        return Ok(worktree_help_args());
+    }
+    let mut name: Option<String> = None;
+    let mut force = false;
+    for token in rest {
+        match token.as_str() {
+            "--force" if !force => force = true,
+            "--force" => return Err("worktree remove 只需一个 --force".into()),
+            s if s.starts_with('-') && s != "-" => {
+                return Err(format!(
+                    "worktree remove 未知参数：{s}（可用：<name> [--force]）"
+                ));
+            }
+            s if name.is_none() => name = Some(s.to_owned()),
+            s => return Err(format!("worktree remove 不接受多个名字：{s}")),
+        }
+    }
+    let Some(name) = name else {
+        return Err("worktree remove 需要一个名字：worktree remove <name> [--force]".into());
+    };
+    Ok(Args {
+        worktree: Some(WorktreeCmd::Remove { name, force }),
+        ..new_interactive()
+    })
 }
 
 /// `create` / `attach` 共用的形态 `[name] [模式 flag...]`：首 token 以 `-` 开头即视为无名（否则会建出一棵名为 `-p` 的树）。
 fn parse_worktree_binding(verb: &str, rest: &[String]) -> Result<Args, String> {
     let (name, tail) = match rest.first().map(String::as_str) {
         None => (None, &rest[0..]),
+        Some(s) if is_help_token(s) => return Ok(worktree_help_args()),
         Some(s) if s.starts_with('-') && s != "-" => (None, rest),
         Some(_) => (Some(rest[0].clone()), &rest[1..]),
     };
+    if is_help_token(tail.first().map(String::as_str).unwrap_or("")) {
+        return Ok(worktree_help_args());
+    }
     let (mode, head) = parse_mode_tail(tail, verb)?;
     let worktree = if verb == "create" {
         WorktreeCmd::Create(name)
@@ -590,9 +690,12 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
     let Some(first) = tail.first().map(String::as_str) else {
         return Ok((Mode::Interactive, Flags::default()));
     };
+    if is_help_token(first) {
+        return Ok((Mode::WorktreeHelp, Flags::default()));
+    }
     match first {
-        "-p" | "--json" => {
-            let json = first == "--json";
+        "-p" | "--json" | "-j" => {
+            let json = first != "-p";
             let (head, rest) = scan_flags(&tail[1..], true)?;
             let task = rest.join(" ");
             if task.is_empty() {
@@ -613,9 +716,12 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
             let (head, rest) = scan_flags(tail, true)?;
             if rest.len() == tail.len() {
                 return Err(format!(
-                    "worktree {verb} 只接受 -p / --json / {names} 与可选名字；未知参数：{f}",
+                    "worktree {verb} 只接受 -p / -j / {names} 与可选名字；未知参数：{f}",
                     names = flag_names()
                 ));
+            }
+            if is_help_token(rest.first().map(String::as_str).unwrap_or("")) {
+                return Ok((Mode::WorktreeHelp, head));
             }
             if !rest.is_empty() {
                 return Err(format!(
@@ -629,7 +735,7 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
             Ok((Mode::Interactive, head))
         }
         other => Err(format!(
-            "worktree {verb} 只接受 -p / --json / {names} 与可选名字；未知参数：{other}",
+            "worktree {verb} 只接受 -p / -j / {names} 与可选名字；未知参数：{other}",
             names = flag_names()
         )),
     }
@@ -1398,9 +1504,11 @@ fn startup_hints(
     custom_prompt: Option<String>,
     fixed_cost: Option<String>,
     memory_hint: Option<String>,
+    cwd: &std::path::Path,
 ) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     parts.extend(tool_hint);
+    parts.extend(crate::prompt::project_context_diags(cwd));
     parts.extend(skill_diags.iter().cloned());
     parts.extend(role_diags.iter().cloned());
     parts.extend(custom_prompt);
@@ -2434,6 +2542,8 @@ async fn run_print_mode(
     mut debug: Option<&mut DebugSink>,
     session_id: &str,
     observed_rounds: &mut u32,
+    reflect: &mut crate::reflect::ReflectState,
+    explicit: bool,
 ) -> Result<RunResult, Box<dyn std::error::Error>> {
     ensure_configured(wiring, debug.as_deref_mut())?;
 
@@ -2449,7 +2559,8 @@ async fn run_print_mode(
     loop {
         // 回合边界 · 记忆索引注入（与 TUI 同形、同一判据）。
         inject_memory_if_needed(wiring, memory_store).await?;
-        // 回合边界记录写在 `join!` 之前 / 之后：`consume_events` 与跑回合必须并发，二者不可能同时持有同一个 `&mut DebugSink` ⇒ sink 归消费者，执行侧只拿可克隆句柄。
+        // 本回合起始下标（写后清零只看本回合新增的消息）；`join!` 前记边界记录：执行侧只拿可克隆句柄。
+        let turn_start_len = wiring.session_messages().len();
         let (turn_started, deadline, debug_handle) =
             begin_turn_debug(&mut debug, session_id, turn, &input, budget);
 
@@ -2469,14 +2580,7 @@ async fn run_print_mode(
                     signal: sigterm.as_mut(),
                 },
             ),
-            consume_print_events(
-                rx,
-                io::stdout(),
-                debug.as_deref_mut(),
-                session_id,
-                turn,
-                config.log_path(),
-            ),
+            consume_print_events(rx, io::stdout(), debug.as_deref_mut(), session_id, turn, config.log_path()),
         );
 
         // 失败回合没有 `RunResult` ⇒ 轮数取事件流累计（成功时仍以 `RunResult` 为准）。
@@ -2506,7 +2610,6 @@ async fn run_print_mode(
             println!();
         }
 
-        // 跨回合推进：判据要的是本回合的收场形态，失败也要能判（不可续），故先包成 `Result`。
         let outcome: Result<RunResult, LoopError> = Ok(result);
         if !follow_up_step(
             wiring,
@@ -2519,6 +2622,7 @@ async fn run_print_mode(
         )
         .await
         {
+            reflect_at_chain_end(agent, wiring, config, reflect, &outcome, explicit, turn_start_len).await;
             return stop_result(outcome);
         }
         // 追问回合之前注入清单（与 TUI 同一判据）：模型必须看得见本回合结束时的清单状态。
@@ -2549,6 +2653,8 @@ async fn run_json_mode(
     mut debug: Option<&mut DebugSink>,
     session_id: &str,
     observed_rounds: &mut u32,
+    reflect: &mut crate::reflect::ReflectState,
+    explicit: bool,
 ) -> Result<RunResult, Box<dyn std::error::Error>> {
     ensure_configured(wiring, debug.as_deref_mut())?;
     emit_session_line(wiring.session_path());
@@ -2563,7 +2669,8 @@ async fn run_json_mode(
 
     loop {
         inject_memory_if_needed(wiring, memory_store).await?;
-        // 同 `run_print_mode`：sink 在 join 期间归消费者，回合执行侧只拿可克隆句柄。
+        // 同 `run_print_mode`：回合起始下标 + 边界记录（sink 归消费者）。
+        let turn_start_len = wiring.session_messages().len();
         let (turn_started, deadline, debug_handle) =
             begin_turn_debug(&mut debug, session_id, turn, &input, budget);
 
@@ -2626,6 +2733,7 @@ async fn run_json_mode(
         )
         .await
         {
+            reflect_at_chain_end(agent, wiring, config, reflect, &outcome, explicit, turn_start_len).await;
             return stop_result(outcome);
         }
         // 诊断计数（不含首个回合），不参与任何闸门（同 `run_print_mode`）。
@@ -2637,6 +2745,52 @@ async fn run_json_mode(
             wiring.session_messages(),
         );
     }
+}
+
+/// `-p` / `--json` 链尾的自学习：**只有链真的收场**才学一次（追问链还在跑时学太早）。
+async fn reflect_at_chain_end(
+    agent: &mut Agent,
+    wiring: &Wiring,
+    config: &config::Config,
+    state: &mut crate::reflect::ReflectState,
+    outcome: &Result<RunResult, LoopError>,
+    explicit: bool,
+    turn_start_len: usize,
+) {
+    let summary = crate::reflect::TurnSummary::of(outcome);
+    reflect_after_turn(agent, wiring, config, state, summary, explicit, turn_start_len).await;
+}
+
+/// `-p` / `--json` 的回合末自学习：与 TUI 同一判据，但状态行文案走 **stderr** —— stdout 是给脚本的结果，不得被瞬时提示弄脏（M10）。
+async fn reflect_after_turn(
+    agent: &mut Agent,
+    wiring: &Wiring,
+    config: &config::Config,
+    state: &mut crate::reflect::ReflectState,
+    summary: crate::reflect::TurnSummary,
+    explicit: bool,
+    turn_start_len: usize,
+) {
+    let history = wiring.session_messages().to_vec();
+    let wrote = crate::reflect::called_remember(&history, turn_start_len);
+    let history_tokens = ys_loop::token::estimate_session_tokens(&history);
+    let plan = crate::reflect::plan_reflect(crate::reflect::PlanCtx {
+        state,
+        config,
+        agent,
+        model: wiring.model_arc(),
+        history_tokens,
+        summary,
+        explicit,
+        wrote_this_turn: wrote,
+    });
+    if !plan.is_run() {
+        return;
+    }
+    // 开始行先落地（跟 await 同生共死），再跑，再发结果行。
+    eprintln!("{}", crate::reflect::START_LINE);
+    let line = crate::reflect::finish_reflect(state, agent, plan, history).await;
+    eprintln!("{line}");
 }
 
 /// `--json` 首行的会话记录（ADR-001 决策 1）：形如 `{"type":"session","id":"<stem>"}`，先于任何 `Envelope`；`path == None`（内存会话）不输出。
@@ -3049,17 +3203,17 @@ fn run_worktree_early(cmd: &WorktreeCmd, cwd: &Path) -> ! {
                 }
             }
         }
-        WorktreeCmd::Remove(name) => {
-            match worktree::main_repo(cwd).and_then(|repo| worktree::remove(&repo.root, name)) {
+        WorktreeCmd::Remove { name, force } => {
+            match worktree::main_repo(cwd)
+                .and_then(|repo| worktree::remove(&repo.root, name, *force))
+            {
                 Ok(()) => {
                     eprintln!("已删除 worktree：{name}（分支 worktree-{name} 保留）");
                     exit_with_debug(&mut None, 0);
                 }
                 Err(e) => {
                     eprintln!("删除 worktree 失败：{e}");
-                    eprintln!(
-                        "退路：先 merge 该分支或清理未提交改动；确要丢弃可 `git worktree remove --force`。"
-                    );
+                    eprintln!("退路：先 merge 该分支或清理未提交改动；确要丢弃可加 `--force`。");
                     exit_with_debug(&mut None, 1);
                 }
             }
@@ -3169,6 +3323,10 @@ fn run_one_shot(
         tool_specs,
     );
     let mut observed_rounds = 0u32;
+    // 自学习回路的两个跨回合计数器（一次 run 内跨回合累加；进程结束即丢）。
+    let mut reflect_state = crate::reflect::ReflectState::default();
+    // 用户显式说「记住 X」⇒ 当回合就学（不要等计数，M9）。判据用**展开前**的原文。
+    let explicit = crate::reflect::is_explicit_request(&raw_task);
     let outcome = if json {
         rt.block_on(run_json_mode(
             agent,
@@ -3185,6 +3343,8 @@ fn run_one_shot(
             debug.as_mut(),
             &debug_session_id,
             &mut observed_rounds,
+            &mut reflect_state,
+            explicit,
         ))
     } else {
         rt.block_on(run_print_mode(
@@ -3202,6 +3362,8 @@ fn run_one_shot(
             debug.as_mut(),
             &debug_session_id,
             &mut observed_rounds,
+            &mut reflect_state,
+            explicit,
         ))
     };
     let result = match outcome {
@@ -3379,9 +3541,13 @@ fn build_factory(
     Option<std::sync::Arc<ys_tools_memory::MemoryStore>>,
 ) {
     // 跨会话记忆三个模式都读真实路径（记忆的意义就是跨会话）；开关关 ⇒ `None`，不读不写盘。
-    let memory = config
-        .memory_enabled()
-        .then(|| ys_tools_memory::MemoryStore::open(&config::Config::memory_roots(workspace)));
+    // 画像（`~/.yushan/USER.md`）单独挂：它不在 `memory_roots`（那两个根是 `.../memory/` 目录）。
+    let memory = config.memory_enabled().then(|| {
+        ys_tools_memory::MemoryStore::open_with_profile(
+            &config::Config::memory_roots(workspace),
+            config::user_profile_path(),
+        )
+    });
     let factory = assembly::AgentFactory::new(
         web,
         catalogue,
@@ -3409,33 +3575,43 @@ fn build_factory(
     (factory, memory)
 }
 
-/// help / version / init 三个纯打印或本地写盘模式：在 `parse_args` 之后早退 ⇒ 不建 runtime、不读凭证、不进 TUI，且无凭证也能跑。
+/// help / version / init / 子命令帮助：在 `parse_args` 之后早退 ⇒ 不建 runtime、不读凭证、不进 TUI，且无凭证也能跑。
 fn print_early_mode(mode: &Mode, config: Option<&Path>) {
-    if let Mode::Help = mode {
-        println!("{}", help::help_text());
-        // 走进程退出的唯一落点：此时 debug sink 尚未建立，`None` 分支零副作用。
-        exit_with_debug(&mut None, 0);
-    }
-    // version 同样是纯打印、同一落点：恰好一行 `<bin> <version>` 走 stdout，无凭证也能跑、不留下日志文件。
-    if let Mode::Version = mode {
-        println!(
-            "{}",
-            concat!(env!("CARGO_BIN_NAME"), " ", env!("CARGO_PKG_VERSION"))
-        );
-        exit_with_debug(&mut None, 0);
-    }
-    if let Mode::Init = mode {
-        let path = ys_config::ConfigPaths::resolve(config).config;
-        match init::run(&path) {
-            Ok(report) => {
-                print_init_report(&report);
-                exit_with_debug(&mut None, 0);
-            }
-            Err(e) => {
-                eprintln!("init failed: {e}");
-                exit_with_debug(&mut None, 1);
+    match mode {
+        Mode::Help => {
+            println!("{}", help::help_text());
+            // 走进程退出的唯一落点：此时 debug sink 尚未建立，`None` 分支零副作用。
+            exit_with_debug(&mut None, 0);
+        }
+        Mode::WorktreeHelp => {
+            println!("{}", help::subcommand_help_text("worktree"));
+            exit_with_debug(&mut None, 0);
+        }
+        Mode::InitHelp => {
+            println!("{}", help::subcommand_help_text("init"));
+            exit_with_debug(&mut None, 0);
+        }
+        Mode::Version => {
+            println!(
+                "{}",
+                concat!(env!("CARGO_BIN_NAME"), " ", env!("CARGO_PKG_VERSION"))
+            );
+            exit_with_debug(&mut None, 0);
+        }
+        Mode::Init => {
+            let path = ys_config::ConfigPaths::resolve(config).config;
+            match init::run(&path) {
+                Ok(report) => {
+                    print_init_report(&report);
+                    exit_with_debug(&mut None, 0);
+                }
+                Err(e) => {
+                    eprintln!("init failed: {e}");
+                    exit_with_debug(&mut None, 1);
+                }
             }
         }
+        _ => {}
     }
 }
 
@@ -3846,6 +4022,7 @@ fn assemble_startup(
         custom_prompt_note(&workspace, config.skills.len()),
         fixed_cost_note(&agent_limits),
         memory_hint,
+        &config.cwd,
     );
 
     // 建树告知并入同一条启动期提示：不进 stderr，因为 TUI 起屏前写 stderr 会在退出 alt-screen 后变成残渣。
@@ -3900,6 +4077,8 @@ fn init_startup_paths_and_config(
         },
     );
     worktree::set_worktrees_root(paths.worktrees.clone());
+    // 画像落点随 `--config` 派生（与其它落点同源）；未设 `--config` 时它也是 `~/.yushan/USER.md`。
+    config::set_user_profile_path(paths.user_profile.clone());
     let channel = config::normalize_channel(args.channel.as_deref());
     let mut config = config::Config::from_paths(&paths)?;
     if let Some(model) = args.model.as_deref() {
@@ -4086,7 +4265,9 @@ fn dispatch_mode(
             )?;
         }
         // `main` 在 `parse_args` 之后立即打印并退出，不应到达此处。
-        Mode::Help => unreachable!("Help 已由 main 提前处理，不应到达此处"),
+        Mode::Help | Mode::WorktreeHelp | Mode::InitHelp => {
+            unreachable!("Help 已由 main 提前处理，不应到达此处")
+        }
         Mode::Version => unreachable!("Version 已由 main 提前处理，不应到达此处"),
         Mode::Init => unreachable!("Init 已由 main 提前处理，不应到达此处"),
     }
@@ -4469,8 +4650,11 @@ mod tests {
             parse_args(&s(&["--json", "--help", "me"])).unwrap().mode,
             Mode::Json("--help me".into())
         );
-        // worktree 子命令不认 help：`--help` 是以 `-` 开头的名参 ⇒ 既有校验报错
-        assert!(parse_args(&s(&["worktree", "--help"])).is_err());
+        // worktree 子命令认 help：`--help` / `-h` / `help` 早退打印子命令帮助
+        assert_eq!(
+            parse_args(&s(&["worktree", "--help"])).unwrap().mode,
+            Mode::WorktreeHelp
+        );
         // 首部 flag 区之后才出现 help ⇒ 仍按首 token 之前的 flag 语义解析
         assert_eq!(
             parse_args(&s(&["--debug", "--help"])).unwrap().mode,
@@ -4586,29 +4770,40 @@ mod tests {
             "ys-agent",
             "-p <任务>",
             "--json <任务>",
+            "-j <任务>",
             "--resume [<id>]",
+            "-r, --resume",
             "--debug",
+            "-d, --debug",
             "--no-sandbox",
+            "-n, --no-sandbox",
             "--stats",
+            "-s, --stats",
             "--version",
-            "--              终止 flag 解析",
+            "--                  终止 flag 解析",
             "create",
             "attach",
             "list",
             "remove",
+            "wt c|a|l|rm",
         ] {
             assert!(text.contains(needle), "缺 {needle:?}：\n{text}");
         }
     }
 
-    /// 帮助文案：配置文件段名与三个新旗标都在，且不再提任何已删的 `YUSHAN_*` 环境变量。
+    /// 帮助文案：表中每个长短名都出现，配置段名齐全，且不再提已删的 `YUSHAN_*` 环境变量。
     #[test]
     fn help_text_lists_config_sections() {
         let text = help::help_text();
+        for spec in FLAG_TABLE {
+            assert!(text.contains(spec.name), "缺 {}：\n{text}", spec.name);
+            if let Some(short) = spec.short {
+                assert!(text.contains(short), "缺 {short}：\n{text}");
+            }
+        }
+        assert!(text.contains("-r, --resume"), "缺 -r, --resume");
         for needle in [
-            "--config <path>",
             "--channel <name>",
-            "--model <name>",
             "[providers.<name>]",
             "[websearch]",
             "[paths]",
@@ -5025,12 +5220,101 @@ mod tests {
             parse_args(&s(&["worktree", "remove", "y"]))
                 .unwrap()
                 .worktree,
-            Some(WorktreeCmd::Remove("y".into()))
+            Some(WorktreeCmd::Remove {
+                name: "y".into(),
+                force: false
+            })
         );
         assert!(parse_args(&s(&["worktree", "explode"])).is_err());
         assert!(parse_args(&s(&["worktree"])).is_err());
         assert!(parse_args(&s(&["worktree", "remove"])).is_err());
         assert!(parse_args(&s(&["worktree", "list", "extra"])).is_err());
+    }
+
+    /// `worktree` / `init` 子命令 help：三种触发形态 + 别名 + 动词后位置，且早退不写盘。
+    #[test]
+    fn parse_subcommand_help_forms() {
+        for prefix in ["worktree", "wt"] {
+            for suffix in [
+                vec!["--help"],
+                vec!["-h"],
+                vec!["help"],
+                vec!["create", "--help"],
+                vec!["attach", "-h"],
+                vec!["list", "help"],
+                vec!["remove", "--help"],
+                vec!["remove", "--force", "--help"],
+                vec!["c", "--help"],
+                vec!["create", "feat", "--debug", "--help"],
+            ] {
+                let mut argv = vec![prefix.to_owned()];
+                argv.extend(suffix.iter().map(|s| (*s).to_owned()));
+                assert_eq!(
+                    parse_args(&argv).unwrap().mode,
+                    Mode::WorktreeHelp,
+                    "argv = {argv:?}"
+                );
+            }
+        }
+        for argv in [
+            s(&["init", "--help"]),
+            s(&["init", "-h"]),
+            s(&["init", "help"]),
+            s(&["init", "--config", "/tmp/x/config.toml", "--help"]),
+        ] {
+            assert_eq!(
+                parse_args(&argv).unwrap().mode,
+                Mode::InitHelp,
+                "argv = {argv:?}"
+            );
+        }
+        // help 不是合法工作树名 / 任务文本：命中帮助早退而非建树。
+        assert_eq!(
+            parse_args(&s(&["worktree", "create", "help"]))
+                .unwrap()
+                .mode,
+            Mode::WorktreeHelp
+        );
+        assert_eq!(
+            parse_args(&s(&["worktree", "attach", "--debug", "help"]))
+                .unwrap()
+                .mode,
+            Mode::WorktreeHelp
+        );
+    }
+
+    /// `remove` 的显式 `--force`：名字前后皆可、别名 `wt rm` 同权，未知 flag 与缺名仍报错。
+    #[test]
+    fn parse_worktree_remove_force() {
+        assert_eq!(
+            parse_args(&s(&["worktree", "remove", "y", "--force"]))
+                .unwrap()
+                .worktree,
+            Some(WorktreeCmd::Remove {
+                name: "y".into(),
+                force: true
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["wt", "rm", "--force", "y"]))
+                .unwrap()
+                .worktree,
+            Some(WorktreeCmd::Remove {
+                name: "y".into(),
+                force: true
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["worktree", "remove", "y"]))
+                .unwrap()
+                .worktree,
+            Some(WorktreeCmd::Remove {
+                name: "y".into(),
+                force: false
+            })
+        );
+        assert!(parse_args(&s(&["wt", "rm", "--force"])).is_err());
+        assert!(parse_args(&s(&["wt", "rm", "y", "--nope"])).is_err());
     }
 
     /// `worktree create` 与 `attach` 同形：首 token 是 flag 即视为无名 ⇒ `create -p "任务"` 是「自动命名 + 单次回合」。
@@ -5117,28 +5401,102 @@ mod tests {
             if spec.takes_value {
                 argv.push("v".to_string());
             }
-            let mut cases: Vec<(&str, Vec<String>)> = vec![("首部", argv.clone())];
-            let mut print = vec!["-p".to_string()];
-            print.extend(argv.clone());
-            print.push("task".to_string());
-            cases.push(("-p", print));
-            let mut init = vec!["init".to_string()];
-            init.extend(argv.clone());
-            cases.push(("init", init));
-            let mut wt = vec!["worktree".to_string(), "attach".to_string()];
-            wt.extend(argv.clone());
-            cases.push(("worktree attach", wt));
+            let short_argv = spec.short.map(|s| {
+                let mut v = vec![s.to_string()];
+                if spec.takes_value {
+                    v.push("v".to_string());
+                }
+                v
+            });
+            for (entry, argv) in std::iter::once(("首部·长名", argv.clone()))
+                .chain(short_argv.map(|a| ("首部·短名", a)))
+            {
+                let mut cases: Vec<(&str, Vec<String>)> = vec![(entry, argv.clone())];
+                let mut print = vec!["-p".to_string()];
+                print.extend(argv.clone());
+                print.push("task".to_string());
+                cases.push(("-p", print));
+                let mut init = vec!["init".to_string()];
+                init.extend(argv.clone());
+                cases.push(("init", init));
+                let mut wt = vec!["worktree".to_string(), "attach".to_string()];
+                wt.extend(argv.clone());
+                cases.push(("worktree attach", wt));
 
-            for (entry, case) in cases {
-                if let Err(err) = parse_args(&case) {
-                    assert!(
-                        !err.contains("未知参数"),
-                        "{entry} 把表里的 {} 当成未知了：{err}",
-                        spec.name
-                    );
+                for (entry, case) in cases {
+                    if let Err(err) = parse_args(&case) {
+                        assert!(
+                            !err.contains("未知参数"),
+                            "{entry} 把表里的 {} 当成未知了：{err}",
+                            spec.name
+                        );
+                    }
                 }
             }
         }
+    }
+
+    /// 短名与长名逐字段等价，四入口同权，且长短混用 last-wins。
+    #[test]
+    fn parse_short_flags_match_long_flags() {
+        let pairs: &[(&[&str], &[&str])] = &[
+            (&["-s", "-d", "-n", "-m", "m1", "-a", "r1", "-p", "hi"],
+                &["--stats", "--debug", "--no-sandbox", "--model", "m1", "--agent", "r1", "-p", "hi"]),
+            (&["-c", "/tmp/x/config.toml"], &["--config", "/tmp/x/config.toml"]),
+            (&["-r", "abc"], &["--resume", "abc"]),
+            (&["-j", "-s", "hi"], &["--json", "--stats", "hi"]),
+        ];
+        for (short, long) in pairs {
+            assert_eq!(
+                parse_args(&s(short)).unwrap(),
+                parse_args(&s(long)).unwrap(),
+                "短名 {short:?} 与长名 {long:?} 不等价"
+            );
+        }
+        let mixed = parse_args(&s(&["-p", "--model", "m1", "-m", "m2", "hi"])).unwrap();
+        assert_eq!(mixed.model.as_deref(), Some("m2"));
+        assert_eq!(mixed.mode, Mode::Print("hi".into()));
+    }
+
+    /// 短名的边界：不支持组合、紧贴值、`=` 形态；`--` 后文本逐字保留。
+    /// `scan_flags` 遇到未知 `-x` 即停：`-c/path` 不当 flag，原样落进任务文本。
+    #[test]
+    fn parse_short_flags_reject_compound_equals_and_attached_values() {
+        assert!(parse_args(&s(&["-ds"])).is_err());
+        let attached = parse_args(&s(&["-p", "-c/tmp/x/config.toml", "hi"])).unwrap();
+        assert!(attached.config.is_none());
+        assert_eq!(attached.mode, Mode::Print("-c/tmp/x/config.toml hi".into()));
+        for token in ["-c=/tmp/x", "-m=m1", "-r=abc", "-s=true"] {
+            let err = parse_args(&s(&["-p", token, "hi"])).unwrap_err();
+            assert!(err.contains("空格形态"), "{token} 报错不合预期：{err}");
+        }
+        let args = parse_args(&s(&["-p", "-s", "--", "-s"])).unwrap();
+        assert!(args.stats);
+        assert_eq!(args.mode, Mode::Print("-s".into()));
+        assert!(parse_args(&s(&["-s"])).unwrap_err().contains("-p / -j"));
+    }
+
+    /// `wt` 与 `c`/`a`/`l`/`rm` 是纯别名，与长形态逐字段一致，长短可混用。
+    #[test]
+    fn parse_worktree_aliases_match_long_forms() {
+        let pairs: &[(&[&str], &[&str])] = &[
+            (&["wt", "l"], &["worktree", "list"]),
+            (&["wt", "c", "feat"], &["worktree", "create", "feat"]),
+            (&["wt", "a", "feat", "-p", "hi"], &["worktree", "attach", "feat", "-p", "hi"]),
+            (&["wt", "rm", "feat"], &["worktree", "remove", "feat"]),
+            (&["worktree", "c", "feat", "-n"], &["wt", "create", "feat", "--no-sandbox"]),
+        ];
+        for (alias, long) in pairs {
+            assert_eq!(
+                parse_args(&s(alias)).unwrap(),
+                parse_args(&s(long)).unwrap(),
+                "别名 {alias:?} 与长形态 {long:?} 不等价"
+            );
+        }
+        assert!(parse_args(&s(&["wt", "l", "extra"])).is_err());
+        assert!(parse_args(&s(&["wt", "rm"])).is_err());
+        let err = parse_args(&s(&["wt", "c", "--nope"])).unwrap_err();
+        assert!(err.contains("worktree create"), "应只呈现规范动词：{err}");
     }
 
     /// N2：报错文案里的 flag 清单由表生成（改表即改文案，不会自相矛盾）。
@@ -5147,8 +5505,11 @@ mod tests {
         let listed = flag_names();
         for spec in FLAG_TABLE {
             assert!(listed.contains(spec.name), "{} 不在清单里", spec.name);
+            if let Some(short) = spec.short {
+                assert!(listed.contains(short), "{short} 不在清单里");
+            }
         }
-        assert!(listed.contains("--resume"), "--resume 必须在清单里");
+        assert!(listed.contains("-r / --resume"), "--resume 必须在清单里");
         let err = parse_args(&s(&["--nope"])).unwrap_err();
         assert!(
             err.contains(&listed),
@@ -5332,6 +5693,7 @@ mod tests {
         let mut wiring = Wiring::ephemeral(Some(Box::new(model)), Box::new(sink));
 
         let mut observed_rounds = 0u32;
+        let mut reflect_state = crate::reflect::ReflectState::default();
         // 诊断日志钉在临时目录：`Config::from_env` 会按开发机的 `$HOME` 解出真实 `yushan.log`。
         let log_dir = unique_tmp_dir("print_two_turns");
         // `from_env` 会 `getenv` 凭证 key，须与并发改写 env 的测试串行；追问开关默认关 ⇒ 第二回合只可能来自清单判据。
@@ -5360,6 +5722,8 @@ mod tests {
                 None,
                 "test-session",
                 &mut observed_rounds,
+                &mut reflect_state,
+                false,
             ),
         )
         .await;
@@ -6737,6 +7101,7 @@ mod tests {
             Some("custom-note".into()),
             Some("fixed-note".into()),
             Some("memory-note".into()),
+            Path::new("/nonexistent-yushan-cwd"),
         )
         .expect("五源皆有 ⇒ 一条提示");
 
@@ -6768,17 +7133,17 @@ mod tests {
         );
 
         // 全空 ⇒ None（不留空行）。
-        assert!(startup_hints(None, &[], &[], None, None, None).is_none());
+        assert!(startup_hints(None, &[], &[], None, None, None, Path::new("/nonexistent-yushan-cwd")).is_none());
 
         // **只有 skill 诊断**也要出（工具侧没有不能把 skill 侧吞掉）。
         assert_eq!(
-            startup_hints(None, &["x".into()], &[], None, None, None).as_deref(),
+            startup_hints(None, &["x".into()], &[], None, None, None, Path::new("/nonexistent-yushan-cwd")).as_deref(),
             Some("x")
         );
 
         // **只有记忆降级**也要出（别的源全空不能把它吞掉）。
         assert_eq!(
-            startup_hints(None, &[], &[], None, None, Some("mem".into())).as_deref(),
+            startup_hints(None, &[], &[], None, None, Some("mem".into()), Path::new("/nonexistent-yushan-cwd")).as_deref(),
             Some("mem")
         );
     }

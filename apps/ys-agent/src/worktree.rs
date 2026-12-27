@@ -377,13 +377,18 @@ pub fn list(repo: &Path) -> Result<Vec<Entry>, WorktreeError> {
     Ok(entries)
 }
 
-/// 删一棵工作树：直套 `git worktree remove`（留分支、脏则拒删），失败原因原样透传；**绝不**自动加强制选项 —— 是否丢弃改动由用户决定。
-pub fn remove(repo: &Path, name: &str) -> Result<(), WorktreeError> {
+/// 删一棵工作树：直套 `git worktree remove`（留分支、脏则拒删），失败原因原样透传；仅显式 `force` 才加 `--force` —— 丢弃改动由用户决定。
+pub fn remove(repo: &Path, name: &str, force: bool) -> Result<(), WorktreeError> {
     validate_name(name)?;
     let path = path_for(repo, name)?;
     let root = canonical(repo);
     let path_str = path.to_string_lossy().into_owned();
-    let out = git(&root, &["worktree", "remove", &path_str])?;
+    let args = if force {
+        vec!["worktree", "remove", "--force", &path_str]
+    } else {
+        vec!["worktree", "remove", &path_str]
+    };
+    let out = git(&root, &args)?;
     if !out.ok {
         return Err(WorktreeError::Git(reason(&out)));
     }

@@ -51,6 +51,8 @@ GROUPS = (
     "sandbox",
     "empty-retry",
     "steer",
+    "cwd",
+    "wait-pause",
 )
 
 # 测试命令模板：`{pkg}` 由 `Mutant.package` 填，其余原样。
@@ -1946,7 +1948,7 @@ STEER_GROUP: list[Mutant] = [
         expect_red="steer_skips_remaining_serial_calls_in_batch",
         edits=[(
             LOOP_BASIC,
-            "    if boundary.has_pending_steer() {\n        return Some(CoreToolResult::text(\n            \"工具未执行：已被用户插话打断\",\n            false,\n        ));\n    }",
+            "    if boundary.has_pending_steer() {\n        return Some(CoreToolResult::text(\"工具未执行：已被用户插话打断\", false));\n    }",
             "    // MUTATION: steer 跳过判据被去掉",
         )],
     ),
@@ -1988,6 +1990,155 @@ EMPTY_RETRY: list[Mutant] = [
 ]
 
 
+# ─────────────────── cwd：`/cd` 切工作区（会话内切目录） ───────────────────
+CWD_GROUP: list[Mutant] = [
+    Mutant(
+        group="cwd",
+        package="ys-agent",
+        name="① `/cd` 去掉 `is_dir` 校验（把文件当目录）",
+        desc="`canonicalize` 对普通文件也会成功 ⇒ 不查 `is_dir` 就把工作区切到一个文件上，此后一切工具路径都落在文件下。",
+        cmd=CMD_PKG,
+        expect_red="cd_invalid_target_keeps_state_untouched",
+        edits=[(
+            APP_LOOP,
+            """    if !target.is_dir() {
+        return Err(format!(
+            "不是目录：{}，保持当前工作区不变",
+            target.display()
+        ));
+    }
+""",
+            """    // MUTATION: 不查 is_dir
+""",
+        )],
+    ),
+    Mutant(
+        group="cwd",
+        package="ys-agent",
+        name="② `/cd` 不记句柄（退出行 / meta.workspace 指旧目录）",
+        desc="句柄是退出行与回合末 `SessionMeta.workspace` 的唯一来源 ⇒ 不记的话 `/resume` 会回到旧目录，且三处都不报错。",
+        cmd=CMD_PKG,
+        expect_red="cd_switches_workspace_consistently",
+        edits=[(
+            APP_LOOP,
+            "        self.worktree.record(binding);\n",
+            "        // MUTATION: 不记句柄\n        let _ = binding;\n",
+        )],
+    ),
+    Mutant(
+        group="cwd",
+        package="ys-agent",
+        name="③ `/cd` 不钉旧 `meta.cwd`（会话归属目录漂移）",
+        desc="`SessionMeta.cwd` 是启动归属目录（只在空槽写一次）；不先钉旧值的话，`/cd` 后的首个回合末会把它写成新目录。",
+        cmd=CMD_PKG,
+        expect_red="cd_does_not_overwrite_startup_cwd_in_meta",
+        edits=[(
+            APP_LOOP,
+            "        let pin = pin_cwd.then(|| old_cwd.clone());",
+            "        let pin: Option<PathBuf> = None;\n        let _ = &pin_cwd;\n        let _ = &old_cwd;",
+        )],
+    ),
+    Mutant(
+        group="cwd",
+        package="ys-agent",
+        name="④ `/cd` 回共享工作区不清 `meta.workspace`（下次 `/resume` 回旧目录）",
+        desc="句柄回 `None` 了，但 `meta.workspace` 仍指着旧目录 ⇒ `/resume` 这个会话时会恢复旧工作区。",
+        cmd=CMD_PKG,
+        expect_red="cd_back_to_default_clears_binding",
+        edits=[(
+            APP_LOOP,
+            "                    if to_shared {\n                        meta.workspace = None;\n                    }\n",
+            "                    // MUTATION: 回共享时不清 meta.workspace\n",
+        )],
+    ),
+]
+
+
+# ─────────────────── wait-pause：`subagent_await` 声明式等待（ADR-0094） ───────────────────
+WAIT_PAUSE_GROUP: list[Mutant] = [
+    Mutant(
+        group="wait-pause",
+        package="ys-agent",
+        name="① `subagent_await` 用空会话 id 置位（park 永不被核销）",
+        desc="与 `deliver` / `is_parked` 的真实会话 id 不同源 ⇒ 等待集合成孤儿，追问链永不恢复。",
+        cmd=CMD_PKG,
+        expect_red="subagent_await_tool_parks_in_runner_session_and_ends_turn",
+        edits=[(
+            SUBAGENT,
+            "        let waited = self.results.park(&runner.session_id(), live);",
+            '        let waited = self.results.park("", live);',
+        )],
+    ),
+    Mutant(
+        group="wait-pause",
+        package="ys-agent",
+        name="② `subagent_await` 不请求结束回合",
+        desc="工具结果不带 `end_turn` ⇒ 模型在 await 之后继续调工具/输出，暂停形同虚设。",
+        cmd=CMD_PKG,
+        expect_red=(
+            "subagent_await_tool_parks_in_runner_session_and_ends_turn",
+            "await_ends_turn_and_parks_follow_up_until_all_handles_return",
+        ),
+        edits=[(
+            SUBAGENT,
+            "        .with_end_turn())",
+            "        )",
+        )],
+    ),
+    Mutant(
+        group="wait-pause",
+        package="ys-loop",
+        name="③ 并行工具段丢 `end_turn` 信号",
+        desc="并行段不把工具的请求收场信号传出去 ⇒ 含 `subagent_await` 的并行批仍让模型再跑一轮。",
+        cmd=CMD_PKG,
+        expect_red="end_turn_propagates_from_parallel_segment",
+        edits=[(
+            LOOP_BASIC,
+            """                        end_turn |=
+                            Self::run_parallel_segment(ctx, tool_calls, &indices, outcomes).await?;""",
+            "                        Self::run_parallel_segment(ctx, tool_calls, &indices, outcomes).await?;",
+        )],
+    ),
+    Mutant(
+        group="wait-pause",
+        package="ys-loop",
+        name="④ `end_turn` 不触发回合收场",
+        desc="`run_tool_batch` 忽略 `end_turn` ⇒ 工具结果回喂后仍继续调模型。",
+        cmd=CMD_PKG,
+        expect_red=(
+            "end_turn_tool_result_finishes_turn_without_another_model_round",
+            "end_turn_propagates_from_parallel_segment",
+        ),
+        edits=[(
+            LOOP_BASIC,
+            """            if end_turn {
+                let result = state
+                    .finish(ctx.events, StopReason::Completed, None)
+                    .await?;
+                return Ok(RoundFlow::Return(result));
+            }""",
+            "            let _ = end_turn;",
+        )],
+    ),
+    Mutant(
+        group="wait-pause",
+        package="ys-loop",
+        name="⑤ 重复批闸跳过 `subagent_await`",
+        desc="无参 await 到阈值被跳过并回喂「工具调用已跳过」⇒ 模型被带偏继续轮询。",
+        cmd=CMD_PKG,
+        expect_red="repeat_signature_exempts_subagent_await",
+        edits=[(
+            LOOP_BASIC,
+            """    if tool_calls.iter().any(|call| call.name == "subagent_await") {
+        return None;
+    }
+""",
+            "    // MUTATION: 不豁免 subagent_await\n",
+        )],
+    ),
+]
+
+
 BY_GROUP: dict[str, list[Mutant]] = {
     "cancellation": CANCEL,
     "goal": GOAL_GROUP,
@@ -2001,6 +2152,8 @@ BY_GROUP: dict[str, list[Mutant]] = {
     "sandbox": SANDBOX_GROUP,
     "empty-retry": EMPTY_RETRY,
     "steer": STEER_GROUP,
+    "cwd": CWD_GROUP,
+    "wait-pause": WAIT_PAUSE_GROUP,
 }
 
 MUTANTS: list[Mutant] = [m for g in GROUPS for m in BY_GROUP[g]]

@@ -1224,6 +1224,10 @@ impl SubagentRunner for AppSubagentRunner<'_> {
             .map(|(handle, label)| (handle, label.to_string()))
             .collect()
     }
+
+    fn session_id(&self) -> String {
+        self.session.get()
+    }
 }
 
 impl AppSubagentRunner<'_> {
@@ -2296,18 +2300,22 @@ impl Tool for SubagentAwaitTool {
             .subagent
             .ok_or_else(|| ToolError::Execution("本回合未挂载 subagent 能力".into()))?;
         let live: Vec<String> = runner.live().into_iter().map(|(h, _)| h).collect();
-        let waited = self.results.park("", live);
+        let waited = self.results.park(&runner.session_id(), live);
         if waited.is_empty() {
-            return Ok(ToolResult::text("当前没有在跑的子 agent，无需等待。", false));
+            return Ok(ToolResult::text(
+                "当前没有在跑的子 agent，无需等待。",
+                false,
+            ));
         }
         Ok(ToolResult::text(
             format!(
-                "已等待 {} 个子 agent：{}。追问链已暂停；结果全部送达后自动继续，也可直接发消息打断等待。",
+                "已等待 {} 个子 agent：{}。本回合已结束、追问链已暂停；结果全部送达后自动继续，也可直接发消息打断等待。",
                 waited.len(),
                 waited.join("、")
             ),
             false,
-        ))
+        )
+        .with_end_turn())
     }
 }
 
@@ -2362,6 +2370,37 @@ mod tests {
         let out = tool.call(serde_json::json!({}), ctx).await.unwrap_err();
         assert!(out.to_string().contains("未挂载 subagent 能力"));
         assert!(!results.is_parked("s1"));
+    }
+
+    /// `SubagentAwaitTool` 用 runner 的会话 id 置位并请求结束回合；同会话核销、跨会话不误伤。
+    #[tokio::test]
+    async fn subagent_await_tool_parks_in_runner_session_and_ends_turn() {
+        use ys_tool::{SubagentRunner, Tool, ToolContext};
+
+        struct LiveRunner;
+        impl SubagentRunner for LiveRunner {
+            fn live(&self) -> Vec<(String, String)> {
+                vec![("sa1.1".into(), "review".into())]
+            }
+            fn session_id(&self) -> String {
+                "sess-1".into()
+            }
+        }
+
+        let results = Arc::new(PendingResults::default());
+        let tool = SubagentAwaitTool::new(results.clone());
+        let runner = LiveRunner;
+        let ctx =
+            ToolContext::new(None, PathBuf::from("."), PathBuf::from(".")).with_subagent(&runner);
+        let out = tool.call(serde_json::json!({}), ctx).await.unwrap();
+        assert!(out.end_turn, "await 必须请求本回合立即结束");
+        assert!(out.content.contains("sa1.1"));
+        assert!(results.is_parked("sess-1"), "必须挂在 runner 的真实会话上");
+        assert!(!results.is_parked(""), "不得再挂空会话");
+        assert!(!results.deliver("sess-2", "sa1.1".into(), user_msg("other")));
+        assert!(results.is_parked("sess-1"), "跨会话不得核销");
+        assert!(!results.deliver("sess-1", "sa1.1".into(), user_msg("done")));
+        assert!(!results.is_parked("sess-1"), "同会话结果到达后解除");
     }
 
     /// 句柄 `sa{turn}.{n}`：回合段来自共享的回合号 ⇒ 不同回合的同序号派发不撞名。

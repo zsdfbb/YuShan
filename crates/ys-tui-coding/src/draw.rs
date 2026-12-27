@@ -1270,8 +1270,14 @@ fn status_marker(app: &App) -> (String, StatusTone) {
 fn status_segments(app: &App) -> Vec<(String, StatusTone)> {
     let mut segs: Vec<(String, StatusTone)> = Vec::new();
     // 短暂提示排主体之首 ⇒ 剥尾时它最后掉（仅早于永远留下的标记段）。
+    // 已自带 `✓` / `⟳` 图标的（复盘的行）不再重复前置。
     if let Some((note, _)) = &app.status_note {
-        segs.push((format!("✓ {note}"), StatusTone::Ok));
+        let icon = if note.starts_with('✓') || note.starts_with('⟳') {
+            ""
+        } else {
+            "✓ "
+        };
+        segs.push((format!("{icon}{note}"), StatusTone::Ok));
     }
     // 角色段与 model 段**紧跟提示段**：回合中看不到「在跑哪个模型」是纯损失，故它们比 goal/loop 晚被剥。
     let agent = app.view.agent.current.as_deref().unwrap_or("general");

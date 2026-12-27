@@ -24,6 +24,29 @@ const MEMORY_FILE: &str = "MEMORY.md";
 /// `retire` 的归档文件名（只追加，读路径不碰它）。
 const RETIRED_FILE: &str = "MEMORY.retired.md";
 
+/// 用户画像退役条目的归档文件名。
+const PROFILE_RETIRED_FILE: &str = "USER.retired.md";
+
+/// `remember` 的落点：`project` 写本仓 `MEMORY.md`，`user` 写 `~/.yushan/USER.md`；两处配额各自独立。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// 本仓库记忆（`<cwd>/.yushan/memory/MEMORY.md`）。
+    Project,
+    /// 用户画像（`~/.yushan/USER.md`，进稳定前缀）。
+    User,
+}
+
+impl Scope {
+    /// 解析字符串；非两个合法值之一 [`None`]（调用方负责给模型列合法值）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "project" => Some(Self::Project),
+            "user" => Some(Self::User),
+            _ => None,
+        }
+    }
+}
+
 /// 写入被拒绝的原因。**每一条都是模型可见文案**，见 [`MemoryReject::message`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryReject {
@@ -189,6 +212,10 @@ struct Inner {
     project: Vec<MemoryEntry>,
     /// `roots[1]` 的镜像。
     user: Vec<MemoryEntry>,
+    /// 用户画像（`~/.yushan/USER.md`）的镜像；与上面两层配额各自独立。
+    profile: Vec<MemoryEntry>,
+    /// 画像真值文件（`None` ⇒ 纯内存，一个字节不落盘）。
+    profile_path: Option<PathBuf>,
     /// 两层目录，`[]` ⇒ 纯内存。
     roots: Vec<PathBuf>,
     /// 启动期提示（读失败 / 两层遮蔽）。**只给一次**。
@@ -196,15 +223,29 @@ struct Inner {
 }
 
 impl MemoryStore {
-    /// 打开两层；`roots` 为空 ⇒ 纯内存。读失败按空清单继续并留提示，**绝不 panic**。
+    /// 打开两层；`roots` 为空 ⇒ 纯内存（**同时无画像**）。读失败按空清单继续并留提示，**绝不 panic**。
     pub fn open(roots: &[PathBuf]) -> Arc<Self> {
+        Self::open_with_profile(roots, None)
+    }
+
+    /// 同 [`open`](Self::open)，但额外挂上用户画像的真值文件路径（`None` ⇒ 画像仅内存）。
+    pub fn open_with_profile(roots: &[PathBuf], profile_path: Option<PathBuf>) -> Arc<Self> {
         let roots: Vec<PathBuf> = roots.to_vec();
-        let (project, user, notes) = read_roots(&roots);
+        let (project, user, mut notes) = read_roots(&roots);
+        let profile = match &profile_path {
+            Some(path) => load(path).unwrap_or_else(|reason| {
+                notes.push(reason);
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
 
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 project,
                 user,
+                profile,
+                profile_path,
                 roots,
                 degraded: if notes.is_empty() {
                     None
@@ -216,6 +257,17 @@ impl MemoryStore {
         })
     }
 
+    /// 画像层的当前镜像（按 `id` 升序）。
+    pub fn profile_snapshot(&self) -> Vec<MemoryEntry> {
+        let mut entries = self.lock_inner().profile.clone();
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        entries
+    }
+
+    /// 渲染好的用户画像块；**空则空串**（不渲染标签，M8）。
+    pub fn profile_block(&self) -> String {
+        render::user_profile_block(&self.lock_inner().profile)
+    }
     /// 按新根重读两层；根未变则直接返回，纯内存 store 恒不重设（否则会意外读写真实用户记忆）。
     pub fn reopen(&self, roots: &[PathBuf]) {
         let _gate = self.gate();
@@ -282,7 +334,7 @@ impl MemoryStore {
         text: &str,
         source: Option<&str>,
     ) -> Result<MemoryEntry, MemoryReject> {
-        self.apply(Op::Add { id, text, source })
+        self.apply_in(Scope::Project, Op::Add { id, text, source })
     }
 
     /// 改写唯一命中的那条（正文与 `source` 一并替换；`source` 为 `None` ⇒ 该条不再带来源）。
@@ -292,39 +344,110 @@ impl MemoryStore {
         text: &str,
         source: Option<&str>,
     ) -> Result<MemoryEntry, MemoryReject> {
-        self.apply(Op::Revise { id, text, source })
+        self.apply_in(Scope::Project, Op::Revise { id, text, source })
     }
 
     /// 退役：**先**追加到同层 [`RETIRED_FILE`]、再从 [`MEMORY_FILE`] 移除；宁可多一行历史，也不丢条目。
     pub fn retire(&self, id: &str, source: Option<&str>) -> Result<MemoryEntry, MemoryReject> {
-        self.apply(Op::Retire { id, source })
+        self.apply_in(Scope::Project, Op::Retire { id, source })
+    }
+
+    /// 按落点新增：`user` 进用户画像（`USER.md`），`project` 进本仓库记忆。
+    pub fn add_in(
+        &self,
+        scope: Scope,
+        id: &str,
+        text: &str,
+        source: Option<&str>,
+    ) -> Result<MemoryEntry, MemoryReject> {
+        self.apply_in(scope, Op::Add { id, text, source })
+    }
+
+    /// 按落点改写。
+    pub fn revise_in(
+        &self,
+        scope: Scope,
+        id: &str,
+        text: &str,
+        source: Option<&str>,
+    ) -> Result<MemoryEntry, MemoryReject> {
+        self.apply_in(scope, Op::Revise { id, text, source })
+    }
+
+    /// 按落点退役。
+    pub fn retire_in(
+        &self,
+        scope: Scope,
+        id: &str,
+        source: Option<&str>,
+    ) -> Result<MemoryEntry, MemoryReject> {
+        self.apply_in(scope, Op::Retire { id, source })
+    }
+
+    /// 写路径的分派：`User` ⇒ 画像层（独立配额与文件）；`Project` ⇒ 原有两层。
+    fn apply_in(&self, scope: Scope, op: Op<'_>) -> Result<MemoryEntry, MemoryReject> {
+        match scope {
+            Scope::Project => self.apply(op),
+            Scope::User => self.apply_profile(op),
+        }
+    }
+
+    /// 画像层的写路径：`USER.md` 一份文件、24 条 / 160 B，**与项目记忆各自独立**。
+    fn apply_profile(&self, op: Op<'_>) -> Result<MemoryEntry, MemoryReject> {
+        let _gate = self.gate();
+        let (id, text) = check_op(op)?;
+
+        let (path, mut entries) = {
+            let inner = self.lock_inner();
+            (inner.profile_path.clone(), inner.profile.clone())
+        };
+        let shown = render::user_profile_block(&entries);
+        let source = op.source().map(str::to_owned);
+        let written = match op {
+            Op::Retire { .. } => {
+                let slot = slot_of(&entries, &id, &shown)?;
+                entries.remove(slot)
+            }
+            Op::Add { .. } => {
+                if entries.iter().any(|entry| entry.id == id) {
+                    return Err(MemoryReject::DuplicateId(id));
+                }
+                if entries.len() >= MAX_ENTRIES {
+                    return Err(MemoryReject::Full {
+                        count: entries.len(),
+                        limit: MAX_ENTRIES,
+                        index: shown,
+                    });
+                }
+                let entry = MemoryEntry {
+                    id,
+                    text,
+                    source,
+                };
+                entries.push(entry.clone());
+                entry
+            }
+            Op::Revise { .. } => {
+                let slot = slot_of(&entries, &id, &shown)?;
+                let entry = MemoryEntry {
+                    id,
+                    text,
+                    source,
+                };
+                entries[slot] = entry.clone();
+                entry
+            }
+        };
+        persist_profile(path.as_deref(), op, &written, &entries)?;
+        self.lock_inner().profile = entries;
+        Ok(written)
     }
 
     fn apply(&self, op: Op<'_>) -> Result<MemoryEntry, MemoryReject> {
         // ── 1. 串行化写入者（`fs` 绝不进 `inner` 锁，模块头的锁纪律）──────────────
         let _gate = self.gate();
 
-        let id = op.id().to_owned();
-        if !is_valid_id(&id) {
-            return Err(MemoryReject::InvalidId(id));
-        }
-
-        // 护栏 1：折行 + 单条字节上限。
-        let text = match op {
-            Op::Retire { .. } => String::new(),
-            Op::Add { text, .. } | Op::Revise { text, .. } => normalize_text(text),
-        };
-        if !matches!(op, Op::Retire { .. }) {
-            if text.is_empty() {
-                return Err(MemoryReject::EmptyText);
-            }
-            if text.len() > MAX_TEXT_BYTES {
-                return Err(MemoryReject::TextTooLong {
-                    bytes: text.len(),
-                    limit: MAX_TEXT_BYTES,
-                });
-            }
-        }
+        let (id, text) = check_op(op)?;
 
         // ── 2. 持 `inner` 只做克隆，接着就放锁 ─────────────────────────────────
         let (roots, mut project, mut user) = {
@@ -371,6 +494,70 @@ impl MemoryStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// 入参护栏（id 字形 + 正文归一 / 字节上限）：写路径的公共前半，两侧共用。
+fn check_op(op: Op<'_>) -> Result<(String, String), MemoryReject> {
+    let id = op.id().to_owned();
+    if !is_valid_id(&id) {
+        return Err(MemoryReject::InvalidId(id));
+    }
+    let text = match op {
+        Op::Retire { .. } => String::new(),
+        Op::Add { text, .. } | Op::Revise { text, .. } => normalize_text(text),
+    };
+    if !matches!(op, Op::Retire { .. }) {
+        if text.is_empty() {
+            return Err(MemoryReject::EmptyText);
+        }
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(MemoryReject::TextTooLong {
+                bytes: text.len(),
+                limit: MAX_TEXT_BYTES,
+            });
+        }
+    }
+    Ok((id, text))
+}
+
+/// 画像层按 `id` 定位：未命中 ⇒ `NotFound`（回喂当前画像）；**同层重复 id ⇒ `Ambiguous`**（不默改第一条）。
+fn slot_of(entries: &[MemoryEntry], id: &str, shown: &str) -> Result<usize, MemoryReject> {
+    let hits: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.id == id)
+        .map(|(at, _)| at)
+        .collect();
+    match hits.as_slice() {
+        [] => Err(MemoryReject::NotFound {
+            id: id.to_owned(),
+            index: shown.to_owned(),
+        }),
+        [only] => Ok(*only),
+        many => Err(MemoryReject::Ambiguous {
+            id: id.to_owned(),
+            count: many.len(),
+        }),
+    }
+}
+
+/// 画像落盘：`retire` 先追加归档再重写 `USER.md`；无路径（纯内存）时一字不写。
+fn persist_profile(
+    path: Option<&Path>,
+    op: Op<'_>,
+    archived: &MemoryEntry,
+    entries: &[MemoryEntry],
+) -> Result<(), MemoryReject> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if let Op::Retire { .. } = op {
+        let archive = path.with_file_name(PROFILE_RETIRED_FILE);
+        append_archive(&archive, archived)
+            .map_err(|err| MemoryReject::Io(format!("{}：{err}", archive.display())))?;
+    }
+    write_atomic(path, &render_file(entries))
+        .map_err(|err| MemoryReject::Io(format!("{}：{err}", path.display())))
 }
 
 /// `add`：`id` 不得已存在；新条入项目层，超容量则回退候选并拒。
@@ -577,6 +764,14 @@ fn read_roots(roots: &[PathBuf]) -> (Vec<MemoryEntry>, Vec<MemoryEntry>, Vec<Str
     }
 
     (project, user, notes)
+}
+
+/// 从磁盘读一份用户画像并渲染成块（不经 store）；文件不存在 / 读失败 ⇒ 空串。
+pub fn profile_block_from_file(path: &Path) -> String {
+    match load(path) {
+        Ok(entries) => render::user_profile_block(&entries),
+        Err(_) => String::new(),
+    }
 }
 
 fn memory_path(roots: &[PathBuf]) -> String {
@@ -832,6 +1027,88 @@ mod tests {
         set_mode(&dir, 0o755);
         assert!(store.add("after", "恢复后可写", None).is_ok());
         assert_eq!(ids(&store.snapshot()), ["after", "kept"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- 用户画像层（`~/.yushan/USER.md`）：P0-1 的落盘验证 ----------------
+
+    /// P0-1 变异靶：`open` 不带画像路径（`open(&roots)`）⇒ 画像永不落盘 ⇒ 本用例变红。
+    #[test]
+    fn profile_layer_persists_to_its_own_file() {
+        let dir = test_dir("profile_persist");
+        let profile_path = dir.join("USER.md");
+        let store = MemoryStore::open_with_profile(&[], Some(profile_path.clone()));
+
+        store
+            .add_in(Scope::User, "concise", "回复先给结论", None)
+            .expect("画像条目应写入成功");
+
+        assert!(profile_path.exists(), "**必须真的落盘**：{}", profile_path.display());
+        let disk = fs::read_to_string(&profile_path).expect("读回 USER.md");
+        assert!(disk.contains("- 回复先给结论 (concise)"), "{disk}");
+
+        // 重新打开：磁盘是真值 ⇒ 镜像从盘上重建。
+        let reopened = MemoryStore::open_with_profile(&[], Some(profile_path.clone()));
+        assert_eq!(reopened.profile_snapshot().len(), 1);
+        assert_eq!(reopened.profile_snapshot()[0].id, "concise");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `retire` 先归档再重写（同 `MEMORY.md` 的取向：宁可多一行历史，也不丢条目）。
+    #[test]
+    fn profile_retire_archives_before_rewriting() {
+        let dir = test_dir("profile_retire");
+        let profile_path = dir.join("USER.md");
+        let store = MemoryStore::open_with_profile(&[], Some(profile_path.clone()));
+        store
+            .add_in(Scope::User, "concise", "回复先给结论", None)
+            .expect("前置条目");
+
+        store
+            .retire_in(Scope::User, "concise", None)
+            .expect("退役应成功");
+
+        let archive = dir.join("USER.retired.md");
+        assert!(archive.exists(), "退役先存档：{}", archive.display());
+        assert!(
+            fs::read_to_string(&archive).unwrap().contains("(concise)"),
+            "归档里要留着那条"
+        );
+        assert!(
+            !fs::read_to_string(&profile_path).unwrap().contains("(concise)"),
+            "真值文件里不再有它"
+        );
+        assert!(store.profile_snapshot().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// P1-3 变异靶：同层重复 id 静默改第一条 ⇒ 本用例变红（应报 `Ambiguous`）。
+    #[test]
+    fn profile_duplicate_ids_are_ambiguous_not_silently_edited() {
+        let dir = test_dir("profile_ambiguous");
+        let profile_path = dir.join("USER.md");
+        // 用户手改 `USER.md` 造成同 id 两行（设计 §1.4 的纠错路径就是手改）。
+        fs::write(
+            &profile_path,
+            "- 第一条 (dup)\n- 第二条 (dup)\n",
+        )
+        .expect("手写 USER.md");
+        let store = MemoryStore::open_with_profile(&[], Some(profile_path.clone()));
+
+        let revise = store.revise_in(Scope::User, "dup", "改哪一条", None);
+        assert_eq!(
+            revise,
+            Err(MemoryReject::Ambiguous {
+                id: "dup".to_string(),
+                count: 2
+            }),
+            "同层重复 id 必须报 Ambiguous，不能静默改第一条"
+        );
+        // 原文件一字未动。
+        assert!(fs::read_to_string(&profile_path).unwrap().contains("第一条"));
 
         let _ = fs::remove_dir_all(&dir);
     }

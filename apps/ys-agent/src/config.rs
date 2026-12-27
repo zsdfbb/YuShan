@@ -75,6 +75,9 @@ struct RawUserConfig {
     /// 跨会话长期记忆开关（`true` / `false`）。
     #[serde(default)]
     memory: Option<serde_json::Value>,
+    /// 自学习（回合末复盘）开关（`true` / `false`）；缺省**开**。
+    #[serde(default)]
+    learn: Option<serde_json::Value>,
     /// `sandbox` 档位（`"rw"` / `"ro"` / `"off"`），缺省不写。
     #[serde(default)]
     sandbox: Option<serde_json::Value>,
@@ -231,6 +234,8 @@ struct UserConfig {
     follow_up_on_commit: Option<bool>,
     /// 跨会话长期记忆开关。`None` = 未给 ⇒ 默认**关**。
     memory: Option<bool>,
+    /// 自学习（回合末复盘）开关。`None` = 未给 ⇒ 默认**开** —— 这是用户价值，默认关等于没有。
+    learn: Option<bool>,
     /// 沙箱档位覆盖（`rw` / `ro` / `off`）。`None` = 未给 ⇒ 默认 `rw`。
     sandbox: Option<String>,
     /// 沙箱凭据拒绝清单覆盖。`None` = 未给 ⇒ 用 [`ys_tools_basic::default_credential_paths`]。
@@ -323,6 +328,33 @@ pub struct Config {
     user_config_path: Option<PathBuf>,
     model_factory: Option<ModelFactory>,
     model_factory_for: Option<ModelFactoryFor>,
+}
+
+/// 进程级画像落点槽（`--config` 换目录时由 `main` 播种，同 `worktree::set_worktrees_root` 的模式）。
+static USER_PROFILE_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// 播种画像落点；未播种 ⇒ [`Config::user_profile_path`] 回落 `$HOME/.yushan/USER.md`。
+pub(crate) fn set_user_profile_path(path: PathBuf) {
+    if let Ok(mut slot) = USER_PROFILE_OVERRIDE.write() {
+        *slot = Some(path);
+    }
+}
+
+/// 清空画像落点覆盖（仅测试：槽是进程级的，用完必须还原，否则污染同进程的其它用例）。
+#[cfg(test)]
+pub(crate) fn clear_user_profile_path() {
+    if let Ok(mut slot) = USER_PROFILE_OVERRIDE.write() {
+        *slot = None;
+    }
+}
+
+/// 用户画像的真值文件路径：随 `--config` 派生（见 [`set_user_profile_path`]），未播种时回落 `~/.yushan/USER.md`。
+pub(crate) fn user_profile_path() -> Option<PathBuf> {
+    if let Some(path) = USER_PROFILE_OVERRIDE.read().ok().and_then(|slot| slot.clone()) {
+        return Some(path);
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".yushan").join("USER.md"))
 }
 
 impl Config {
@@ -533,10 +565,18 @@ impl Config {
         self.user_config.follow_up_on_commit.unwrap_or(false)
     }
 
-    /// 跨会话长期记忆开关，**默认关**（opt-in；只认 `config.toml` 的 `memory`）。
+    /// 跨会话长期记忆开关，**默认开**（自学习回路的前提 —— 关了就写不进去）。
+    ///
+    /// 关掉后行为回到今天（父表回到 15 元、不注入记忆块）。只认 `config.toml` 的 `memory`。
     pub fn memory_enabled(&self) -> bool {
-        self.user_config.memory.unwrap_or(false)
+        self.user_config.memory.unwrap_or(true)
     }
+
+    /// 自学习（回合末复盘）开关，默认开；`remember` 工具仍按 `memory_enabled` 决定装不装。
+    pub fn learn_enabled(&self) -> bool {
+        self.user_config.learn.unwrap_or(true)
+    }
+
 
     /// 沙箱档位覆盖（`config.toml` 的 `sandbox`）；未给 ⇒ `None`，由 [`ys_tools_basic::Exec::detect`] 回落默认 `rw`。
     #[cfg_attr(not(test), allow(dead_code))]
@@ -938,6 +978,7 @@ fn parse_user_config_value(raw_value: serde_json::Value, log_path: Option<&Path>
     user.follow_up_on_commit =
         sanitize_bool("follow_up_on_commit", raw.follow_up_on_commit, log_path);
     user.memory = sanitize_bool("memory", raw.memory, log_path);
+    user.learn = sanitize_bool("learn", raw.learn, log_path);
     user.sandbox = sanitize_sandbox(raw.sandbox, log_path);
     user.sandbox_credential_paths =
         sanitize_credential_paths(raw.sandbox_credential_paths, log_path);
@@ -2400,17 +2441,64 @@ other-model = 1024
         assert_eq!(user.follow_up_on_commit, Some(true));
     }
 
-    /// `Config::memory_enabled()` 只认 `config.toml`，未配置时**默认关**（opt-in）。
+    /// `learn_enabled()` 缺省开；变异靶：缺省改成 `false` ⇒ 本用例变红。
+    #[test]
+    fn test_learn_enabled_defaults_to_true() {
+        let config = test_config("deepseek-chat");
+        assert!(config.learn_enabled(), "缺省必须开");
+
+        let mut config = test_config("deepseek-chat");
+        config.user_config = parse_user_config(r#"{"learn": false}"#).unwrap();
+        assert!(!config.learn_enabled(), "显式关得掉");
+    }
+
+    /// P1-3：画像落点随 `--config` 派生（`main` 播种），未播种时回落 `$HOME/.yushan`。
+    #[test]
+    fn user_profile_path_follows_the_config_dir() {
+        let _guard = crate::test_env::env_lock();
+        let _env = crate::test_env::EnvRestore::capture(&["HOME", "USERPROFILE"]);
+        let home = unique_tmp_dir("profile_home");
+        // SAFETY: 持有 env_lock。
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("USERPROFILE");
+        }
+        assert_eq!(
+            user_profile_path(),
+            Some(home.join(".yushan").join("USER.md")),
+            "未播种 ⇒ 回落 $HOME/.yushan/USER.md"
+        );
+
+        let other = unique_tmp_dir("profile_config_dir");
+        set_user_profile_path(other.join("USER.md"));
+        assert_eq!(
+            user_profile_path(),
+            Some(other.join("USER.md")),
+            "--config 换目录 ⇒ 画像跟着走"
+        );
+        // 真还原：槽是进程级的，留着会污染同进程的其它用例。
+        clear_user_profile_path();
+    }
+
+    /// 两个开关的缺省都是**开**（自学习 + 记忆），各自可单独关掉。
+    #[test]
+    fn learn_and_memory_default_to_on() {
+        let config = test_config("deepseek-chat");
+        assert!(config.learn_enabled());
+        assert!(config.memory_enabled());
+    }
+
+    /// `memory_enabled()` 缺省开；变异靶：缺省改成 `false` ⇒ 本用例变红。
     #[test]
     fn test_memory_enabled_reads_config_only() {
         let config = test_config("deepseek-chat");
-        assert!(!config.memory_enabled(), "默认必须关");
+        assert!(config.memory_enabled(), "默认必须开");
 
         let mut config = test_config("deepseek-chat");
         config.user_config = parse_user_config(r#"{"memory": true}"#).unwrap();
         assert!(config.memory_enabled());
         config.user_config = parse_user_config(r#"{"memory": false}"#).unwrap();
-        assert!(!config.memory_enabled());
+        assert!(!config.memory_enabled(), "显式关得掉");
     }
 
     /// `sandbox`：`rw` / `ro` / `off` 被采纳（trim + 小写归一），缺失为 `None`，其它值与类型丢弃并记日志。

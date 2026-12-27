@@ -209,39 +209,42 @@ skill 是 `SKILL.md` 目录，启动期扫描两条根（顺序即优先级）�
 ```
 ys-agent                          交互式 TUI（默认）
 ys-agent -p [flags] <任务>         单次 print
-ys-agent --json [flags] <任务>     JSON 事件
-ys-agent --resume [<id>]          恢复会话（裸 --resume = 列表选择）
-ys-agent worktree <动词> …        见下一节
+ys-agent -j|--json [flags] <任务>  JSON 事件
+ys-agent -r|--resume [<id>]        恢复会话（裸 = 列表选择）
+ys-agent wt|worktree <动词> …     见下一节（动词简写 c / a / l / rm）
+ys-agent worktree --help            打印 worktree 子命令帮助后退出
 ys-agent init                      生成 / 补齐配置文件（只补缺失键，不覆盖已有值）
+ys-agent init --help               打印 init 子命令帮助后退出
 ys-agent --help | -h | help       打印帮助后退出（不读凭证、不建运行时）
 ys-agent --version                打印版本后退出（不读凭证、不建运行时）
 ```
 
-公共 flag：
+公共 flag（短名与长名等价，值一律空格分隔，不支持组合与 `=` 形态）：
 
-| flag | 说明 |
-|---|---|
-| `--debug` | 结构化执行日志**默认已开启**；`[logging].debug = false` 可关（旗标优先） |
-| `--no-sandbox` | 关闭命令沙箱，等价 `sandbox = "off"`；CLI 优先于 `config.toml` |
-| `--config <path>` | 指定配置文件（默认 `~/.yushan/config.toml`）；**其余落点（state / logs / sessions / fetched / bg / subagents / worktrees）随它的父目录派生**。`--config=<path>` 写法明确报错 |
-| `--channel <name>` | 会话所属信道名（默认空） |
-| `--model <name>` | 启动期模型名；压过恢复链（resume meta / `state.toml` / `[providers.*]` 的 `model`） |
-| `--stats` | 把背压统计摘要写到 stderr（有背压时本来也会打；`--stats` 是无条件打） |
-| `--resume <id>` | 恢复指定会话，`<id>` 是会话文件名 stem 或 **文件路径**；`--resume=<id>` 已移除 |
-| `-h` | `--help` 别名 |
-| `--version` | 打印 `ys-agent <version>` 一行后退出；无 `-V` 别名 |
-| `--` | 终止 flag 解析：自身不进任务文本，其后的全部 token 逐字当任务文本。**只在 `-p` / `--json` 的 flag 区生效**（`worktree create\|attach` 带 `-p` / `--json` 时同权），见下方位置规则 |
+| 短名 | 长名 | 说明 |
+|---|---|---|
+| `-s` | `--stats` | 把背压统计摘要写到 stderr（有背压时本来也会打；`--stats` 是无条件打） |
+| `-d` | `--debug` | 结构化执行日志**默认已开启**；`[logging].debug = false` 可关（旗标优先） |
+| `-n` | `--no-sandbox` | 关闭命令沙箱，等价 `sandbox = "off"`；CLI 优先于 `config.toml` |
+| `-c` | `--config <path>` | 指定配置文件（默认 `~/.yushan/config.toml`）；**其余落点（state / logs / sessions / fetched / bg / subagents / worktrees）随它的父目录派生**。`--config=<path>` 写法明确报错 |
+| — | `--channel <name>` | 会话所属信道名（默认空） |
+| `-m` | `--model <name>` | 启动期模型名；压过恢复链（resume meta / `state.toml` / `[providers.*]` 的 `model`） |
+| `-a` | `--agent <name>` | 启动期指定角色；压过恢复链，不写回会话 meta |
+| `-r` | `--resume <id>` | 恢复指定会话，`<id>` 是会话文件名 stem 或 **文件路径**；`--resume=<id>` 已移除 |
+| `-h` | `--help` | 别名（`help` 亦同） |
+| — | `--version` | 打印 `ys-agent <version>` 一行后退出；无 `-V` 别名 |
+| — | `--` | 终止 flag 解析：自身不进任务文本，其后的全部 token 逐字当任务文本。**只在 `-p` / `-j` 的 flag 区生效**（`worktree create\|attach` 带 `-p` / `-j` 时同权），见下方位置规则 |
 
 **flag 的位置规则**：
 
-- **交互式**：`--debug` / `--resume [<id>]` 只看**开头**的 flag 区，两者顺序无关、可重复（last-wins）；
-  碰到第一个非 flag 裸词就停止剥离；该裸词不是已知子命令（`worktree` / `init` / `help`）则报未知参数。
-- **`-p` / `--json`**：flag 必须紧跟在模式 flag 之后、任务文本之前。任务文本一旦开始，
-  后面的 `--stats` / `--debug` 就是文本的一部分（`-p "任务 --debug"` 原样发给模型）。
-- `--` 结束 flag 剥离且自身不进任务文本：`-p --stats -- x` 是「开 stats + 任务 `x`」，
-  `-p -- --stats` 是「不开 stats + 任务 `--stats`」。`--` 之后为空（`-p --`）按缺任务报错。
+- **交互式**：`--debug` / `--resume [<id>]` 及短名 `-d` / `-r` 只看**开头**的 flag 区，两者顺序无关、可重复（last-wins）；
+  碰到第一个非 flag 裸词就停止剥离；该裸词不是已知子命令（`worktree` / `wt` / `init` / `help`）则报未知参数。
+- **`-p` / `-j`**：flag 必须紧跟在模式 flag 之后、任务文本之前。任务文本一旦开始，
+  后面的 `--stats` / `-s` / `--debug` / `-d` 就是文本的一部分（`-p "任务 --debug"` 原样发给模型）。
+- `--` 结束 flag 剥离且自身不进任务文本：`-p -s -- x` 是「开 stats + 任务 `x`」，
+  `-p -- -s` 是「不开 stats + 任务 `-s`」。`--` 之后为空（`-p --`）按缺任务报错。
   **`worktree create|attach` 的名字参数位置不接受 `--`**（`worktree create -- x` 报未知参数 `--`）。
-- `--resume` 取**紧随其后**的 token 作为 id，但仅当它后面**还留着任务文本**；
+- `--resume` / `-r` 取**紧随其后**的 token 作为 id，但仅当它后面**还留着任务文本**；
   否则它是裸 `--resume`（列表选择），紧跟的 token 归任务。
 
 ## worktree 子命令
@@ -252,11 +255,23 @@ ys-agent --version                打印版本后退出（不读凭证、不建�
 
 ```console
 $ ys-agent worktree create feat-a          # 建树 + 以新树为工作区启动 TUI
+$ ys-agent wt c feat-a                     # 同上（子命令与动词都可简写）
 $ ys-agent worktree create -p "做个任务"    # 自动命名 + 单次执行
 $ ys-agent worktree list                   # 名字<TAB>路径<TAB>分支<TAB>clean|dirty
-$ ys-agent worktree attach feat-a          # 在既有树里启动（可配 -p / --json / --resume）
-$ ys-agent worktree remove feat-a          # 删树（分支保留）
+$ ys-agent wt l                            # 同上
+$ ys-agent worktree attach feat-a          # 在既有树里启动（可配 -p / -j / -r）
+$ ys-agent wt a feat-a -p "继续做"
+$ ys-agent worktree remove feat-a          # 删树（分支保留；脏则拒删）
+$ ys-agent wt rm feat-a --force            # 显式丢弃未提交改动强删（分支仍保留）
+$ ys-agent worktree --help                 # 子命令帮助（wt / help / -h 同；动词后也可）
 ```
+
+`worktree` 子命令帮助支持 `worktree|wt [--help|-h|help]` 与 `worktree <动词> --help` 两种位置，
+早退打印、不读凭证、不建树；`init --help` 同样打印 init 子命令帮助且不写配置。
+
+`worktree` 可简写为 `wt`，动词 `create` / `attach` / `list` / `remove` 可分别简写为
+`c` / `a` / `l` / `rm`，长短可任意混用；只做名字映射，参数与行为完全一致。
+`remove` 只接受 `<name>` 与显式 `--force`（名字前后皆可）；不带 `--force` 时脏树会被 git 拒删。
 
 - `create` 失败是**硬失败**（非零退出 + 原因 + 退路）；`attach` 失败则保留共享工作区继续启动。
 - 非终端环境里 `create` 建完树就退出（不打 TUI）；要在那棵树里开会话，用 `worktree attach <name>`。

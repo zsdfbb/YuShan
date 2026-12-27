@@ -15,6 +15,10 @@
 回合边界按「状态变了 ∨ 历史里找不到标记」把清单渲染成一条 `Role::Harness` 消息追加到 `messages` 尾部；
 回合结束时**一份**判据（`turn_advance::advance`）决定「要不要再来一轮」，TUI 与 `-p`/`--json` 两条入口共用它。
 
+`subagent_await` 的暂停判据接在 `turn_advance::advance` 的 `Push` 分支内（`apps/ys-agent/src/turn_advance.rs:50`）：
+`PendingResults` 用真实会话 id 记录等待句柄集合（由 `SubagentAwaitTool` 从 `SubagentRunner::session_id()` 写入），
+`ToolResult.end_turn` 让 `BasicLoop` 在该工具结果回喂后立即收场，随后 `Advance::Parked` 阻止追问链注入推进句。
+
 ## 1. 模块与公开 API
 
 ### 1.1 `crates/ys-tool/src/plugin.rs`（装配缝，495 行）

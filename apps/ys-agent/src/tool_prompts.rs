@@ -2,7 +2,9 @@
 
 use ys_tool::{Gate, GuidelineBlock, Scope, ToolPrompt};
 
-use crate::prompt::{SUBAGENT_AWAIT_DESCRIPTION, SUBAGENT_LIST_DESCRIPTION, SUBAGENT_SEND_DESCRIPTION};
+use crate::prompt::{
+    SUBAGENT_AWAIT_DESCRIPTION, SUBAGENT_LIST_DESCRIPTION, SUBAGENT_SEND_DESCRIPTION,
+};
 
 /// guideline 块的**全局位次**。升序即渲染序；`slot` 一变前缀字节就变（故用命名常量 —— 插一块到中间会重编号整表）。
 pub(crate) mod slot {
@@ -385,8 +387,9 @@ fn subagent_steer_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::SUBAGENT_AWAIT,
                 &[
-                    "派发后自己无事可做就调 subagent_await，然后结束本回合；不要轮询\
-                     subagent_list / git status / 子 agent 产物文件。结果全部送达后 harness 会自动起新回合",
+                    "派发后自己无事可做就调 subagent_await，调用后立刻停止，不要再输出文字或调用任何工具；\
+                     不要轮询 subagent_list / git status / 子 agent 产物文件，也不要重复调 subagent_await。\
+                     结果全部送达后 harness 会自动起新回合",
                 ],
             ),
         ]),
@@ -412,17 +415,20 @@ fn memory_prompts() -> Vec<ToolPrompt> {
             ],
         )]),
         // 父表追加段末位：`remember`（与工具表顺序一致）；子表不含它 ⇒ 门控自然不命中。
-        ToolPrompt::new("remember", "向跨会话记忆写入一条持久事实").with_guidelines(vec![
-            this_tool(
+        ToolPrompt::new("remember", "向跨会话记忆写入一条持久事实（按必填的 scope 选落点）")
+            .with_guidelines(vec![this_tool(
                 slot::REMEMBER_WHEN,
                 &[
                     "只在一条事实对以后的会话仍然成立、而且读代码看不出来时，才用 `remember` 记它：\
                      构建命令、环境约束、你已经踩过的坑、用户偏好。不要记一次性的过程细节、\
                      代码或文档里已经写了的东西，或只对这个任务成立的决策。每条一句话，\
-                     最多 160 字节 —— 更长会被拒",
+                     最多 160 字节 —— 更长会被拒。\
+                     **必填 `scope`**，**默认 `user`**（写 ~/.yushan/USER.md，跨项目常驻、只有这个人能看见）：\
+                     关于用户的偏好、习惯、风格、语言、常用工具链都归它；只有换个仓库就不成立的\
+                     本仓事实才用 `project`（写在仓库的 .yushan/memory/ 里，**会进 git**）。\
+                     拿不准就用 `user`。不写 scope 会被拒 —— 不设缺省。",
                 ],
-            ),
-        ]),
+            )]),
     ]
 }
 

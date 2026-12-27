@@ -109,8 +109,11 @@ fn deadline_reached(
     }
 }
 
-/// 把一批待执行工具调用折成重复检测的签名（`crate::repeat` 的纯函数）。
+/// 把一批待执行工具调用折成重复检测的签名（`crate::repeat` 的纯函数）；`subagent_await` 幂等且会主动结束回合，不参与跳过。
 fn repeat_signature(tool_calls: &[PendingCall]) -> Option<String> {
+    if tool_calls.iter().any(|call| call.name == "subagent_await") {
+        return None;
+    }
     let refs: Vec<(&str, &serde_json::Value)> = tool_calls
         .iter()
         .map(|call| (call.name.as_str(), &call.args))
@@ -255,18 +258,13 @@ enum Segment {
 }
 
 /// 串行调用该不该跳过：中止（永久）或插话（待消费）—— 两者都不执行、不发 `ToolCall` 事件。
-fn skip_reason(
-    boundary: Option<&dyn ys_protocol::BoundarySource>,
-) -> Option<CoreToolResult> {
+fn skip_reason(boundary: Option<&dyn ys_protocol::BoundarySource>) -> Option<CoreToolResult> {
     let boundary = boundary?;
     if boundary.is_aborted() {
         return Some(CoreToolResult::text("工具未执行：本回合已取消", true));
     }
     if boundary.has_pending_steer() {
-        return Some(CoreToolResult::text(
-            "工具未执行：已被用户插话打断",
-            false,
-        ));
+        return Some(CoreToolResult::text("工具未执行：已被用户插话打断", false));
     }
     None
 }
@@ -318,9 +316,7 @@ async fn call_one(
         Ok(Err(ToolError::PermissionDenied(msg))) => {
             CoreToolResult::text(format!("权限被拒：{msg}"), true)
         }
-        Ok(Err(ToolError::Timeout(msg))) => {
-            CoreToolResult::text(format!("工具超时：{msg}"), true)
-        }
+        Ok(Err(ToolError::Timeout(msg))) => CoreToolResult::text(format!("工具超时：{msg}"), true),
         Ok(Err(e)) => CoreToolResult::text(e.to_string(), true),
         Err(_elapsed) => CoreToolResult::text(
             // 保留「超时」语义（模型靠它判断工具是不是挂了）。
@@ -993,10 +989,8 @@ mod steps {
                     match approval.request_approval(&call.name, &call.args).await {
                         ys_tool::ApprovalDecision::Approved => {}
                         ys_tool::ApprovalDecision::Denied { reason } => {
-                            outcomes[idx] = Some(CoreToolResult::text(
-                                format!("操作被拒：{reason}"),
-                                true,
-                            ));
+                            outcomes[idx] =
+                                Some(CoreToolResult::text(format!("操作被拒：{reason}"), true));
                             continue;
                         }
                     }
@@ -1046,8 +1040,9 @@ mod steps {
             tool_calls: &[PendingCall],
             indices: &[usize],
             outcomes: &mut [Option<CoreToolResult>],
-        ) -> Result<(), LoopError> {
+        ) -> Result<bool, LoopError> {
             // 并行段：先保序 emit 全部 `ToolCall`；跳过探针在 emit 之前（与串行段同口径）。
+            let mut end_turn = false;
             let mut live: Vec<usize> = Vec::with_capacity(indices.len());
             for &i in indices {
                 if let Some(skip) = skip_reason(ctx.boundary.as_deref()) {
@@ -1070,7 +1065,7 @@ mod steps {
                 .map_err(LoopError::Event)?;
             }
             if live.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             let fallback = ModelSummarizer { model: ctx.model };
             let summarizer: &dyn ys_tool::Summarizer = ctx.summarizer.unwrap_or(&fallback);
@@ -1110,9 +1105,10 @@ mod steps {
                 )
                 .await
                 .map_err(LoopError::Event)?;
+                end_turn |= result.end_turn;
                 outcomes[i] = Some(result);
             }
-            Ok(())
+            Ok(end_turn)
         }
 
         /// 9b：逐段执行（连续只读段并发 + 非安全工具作串行屏障）。
@@ -1121,12 +1117,14 @@ mod steps {
             tool_calls: &[PendingCall],
             pending: &[usize],
             outcomes: &mut [Option<CoreToolResult>],
-        ) -> Result<(), LoopError> {
+        ) -> Result<bool, LoopError> {
+            let mut end_turn = false;
             let segments = split_segments(pending, tool_calls, ctx.registry);
             for segment in segments {
                 match segment {
                     Segment::Parallel(indices) => {
-                        Self::run_parallel_segment(ctx, tool_calls, &indices, outcomes).await?;
+                        end_turn |=
+                            Self::run_parallel_segment(ctx, tool_calls, &indices, outcomes).await?;
                     }
                     Segment::Serial(i) => {
                         // 串行屏障：逐个 emit ToolCall → 执行 → emit ToolResult（保持 `C1,R1` 交错形状）。
@@ -1160,11 +1158,12 @@ mod steps {
                         )
                         .await
                         .map_err(LoopError::Event)?;
+                        end_turn |= result.end_turn;
                         outcomes[i] = Some(result);
                     }
                 }
             }
-            Ok(())
+            Ok(end_turn)
         }
 
         /// 9c：按**原始顺序**记账 + 组装单条消息（ADR-0001 配对完整性）。
@@ -1197,6 +1196,7 @@ mod steps {
                     content,
                     is_error,
                     media,
+                    ..
                 } = result;
                 tool_results_for_message.push(ContentBlock::ToolResult {
                     tool_call_id: call.id.clone(),
@@ -1297,9 +1297,9 @@ mod steps {
             outcomes: &mut [Option<CoreToolResult>],
             spoke: bool,
             rounds: u32,
-        ) -> Result<(), LoopError> {
+        ) -> Result<bool, LoopError> {
             // 9b：逐段执行（连续只读段并发 + 非安全工具作串行屏障）。
-            Self::execute_tool_calls(ctx, tool_calls, pending, outcomes).await?;
+            let end_turn = Self::execute_tool_calls(ctx, tool_calls, pending, outcomes).await?;
 
             // 9c：按**原始顺序**记账 + 组装单条消息（ADR-0001 配对完整性）。
             Self::collapse_tool_results(ctx, tool_calls, outcomes, &mut turn.consecutive_errors)
@@ -1321,7 +1321,7 @@ mod steps {
 
             // Step 11：回合级工具输出闸门（算法在 `crate::turn_budget`）；下界取 `turn_start.min(len)` 保守，`budget == 0` 时整段跳过，且不新增事件。
             Self::apply_turn_tool_budget(ctx, turn.turn_start).await?;
-            Ok(())
+            Ok(end_turn)
         }
 
         /// 主循环的一轮：到点判定 → 压缩 → 轮边界 → 组装请求 → 调 model → 收场或调度工具。
@@ -1432,21 +1432,36 @@ mod steps {
             }
 
             // Step 9：按「连续只读段」调度工具 —— `Parallel` 段内并发保序，`Serial` 是单工具屏障；全安全/全不安全/单元素三条退化路径逐字节不变。
+            Self::run_tool_batch(ctx, turn, state, &tool_calls, spoke).await
+        }
+
+        /// Step 9a–9c + `end_turn` 收场：工具调用审批、执行、结果回喂与提醒账务。
+        async fn run_tool_batch(
+            ctx: &mut RuntimeContext<'_>,
+            turn: &mut TurnScratch,
+            state: &TurnState,
+            tool_calls: &[PendingCall],
+            spoke: bool,
+        ) -> Result<RoundFlow, LoopError> {
             let mut outcomes: Vec<Option<CoreToolResult>> = vec![None; tool_calls.len()];
             let pending =
-                Self::approve_or_skip_repeated(ctx, turn, &tool_calls, &mut outcomes).await;
-
-            // 9b：逐段执行（连续只读段并发 + 非安全工具作串行屏障）。
-            Self::dispatch_tool_calls(
+                Self::approve_or_skip_repeated(ctx, turn, tool_calls, &mut outcomes).await;
+            let end_turn = Self::dispatch_tool_calls(
                 ctx,
                 turn,
-                &tool_calls,
+                tool_calls,
                 &pending,
                 &mut outcomes,
                 spoke,
                 state.rounds,
             )
             .await?;
+            if end_turn {
+                let result = state
+                    .finish(ctx.events, StopReason::Completed, None)
+                    .await?;
+                return Ok(RoundFlow::Return(result));
+            }
             Ok(RoundFlow::Continue)
         }
     }
@@ -1675,9 +1690,9 @@ mod tests {
     /// 会话里是否留下压缩摘要（`[上下文摘要]` 标记）。
     fn has_summary(session: &MemorySession) -> bool {
         session.messages().iter().any(|m| {
-            m.content.iter().any(
-                |b| matches!(b, ContentBlock::Text { text } if text.contains("[上下文摘要]")),
-            )
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("[上下文摘要]")))
         })
     }
 
@@ -2358,10 +2373,7 @@ mod tests {
                 content, is_error, ..
             } => {
                 assert!(is_error, "声明超时应产生 is_error：{content}");
-                assert!(
-                    content.contains("超时"),
-                    "文案应含「超时」：{content}"
-                );
+                assert!(content.contains("超时"), "文案应含「超时」：{content}");
                 assert!(content.contains("slow"), "文案应含工具名：{content}");
             }
             other => panic!("期望 ToolResult，得到 {other:?}"),
@@ -2722,10 +2734,7 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, AgentEvent::ToolCall { .. }))
             .count();
-        assert_eq!(
-            tool_calls, 1,
-            "只有屏障工具发了 ToolCall；并发段被插话跳过"
-        );
+        assert_eq!(tool_calls, 1, "只有屏障工具发了 ToolCall；并发段被插话跳过");
         assert_eq!(
             active.load(Ordering::SeqCst),
             0,
@@ -4282,11 +4291,17 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, AgentEvent::ToolCall { .. }))
             .count();
-        assert_eq!(tool_calls, 0, "插话已到 ⇒ 两个串行调用都不执行、不发 ToolCall");
+        assert_eq!(
+            tool_calls, 0,
+            "插话已到 ⇒ 两个串行调用都不执行、不发 ToolCall"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0, "工具一次都没被调用");
         assert_eq!(result.rounds, 2, "插话进上下文后模型再跑一轮");
         assert!(
-            session.messages().iter().any(|m| content_has_text(m, MARKER)),
+            session
+                .messages()
+                .iter()
+                .any(|m| content_has_text(m, MARKER)),
             "插话必须进会话：{:?}",
             session.messages()
         );
@@ -4313,7 +4328,10 @@ mod tests {
             .flat_map(|m| m.content.iter())
             .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
             .count();
-        assert_eq!(tool_results, 2, "配对完整性：两个 tool_use 各有一个 tool_result");
+        assert_eq!(
+            tool_results, 2,
+            "配对完整性：两个 tool_use 各有一个 tool_result"
+        );
     }
 
     // ==================== 收场前的轮边界拉取 ====================
@@ -5948,6 +5966,114 @@ mod tests {
         );
     }
 
+    /// 含 `subagent_await` 的同形批不产生重复签名（无参等待签名恒定，跳过会把模型带偏）。
+    #[test]
+    fn repeat_signature_exempts_subagent_await() {
+        let calls = vec![PendingCall {
+            id: ys_core::ToolCallId("c1".into()),
+            name: "subagent_await".into(),
+            args: serde_json::json!({}),
+        }];
+        assert_eq!(repeat_signature(&calls), None, "await 必须免于重复批闸");
+        let other = vec![PendingCall {
+            id: ys_core::ToolCallId("c2".into()),
+            name: "noop".into(),
+            args: serde_json::json!({}),
+        }];
+        assert!(repeat_signature(&other).is_some(), "其它工具照常登记签名");
+    }
+
+    /// 并行段里工具返回 `end_turn` 也必须传播到段外，否则并行调用的请求收场信号会丢。
+    #[tokio::test]
+    async fn end_turn_propagates_from_parallel_segment() {
+        struct EndTurnTool;
+
+        #[async_trait::async_trait]
+        impl Tool for EndTurnTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec::new("pause", "pauses the turn", serde_json::json!({}))
+            }
+            fn is_concurrency_safe(&self) -> bool {
+                true
+            }
+            async fn call(
+                &self,
+                _input: serde_json::Value,
+                _ctx: ToolContext<'_>,
+            ) -> Result<ys_core::ToolResult, ys_tool::ToolError> {
+                Ok(ys_core::ToolResult::end_turn("等待后台结果"))
+            }
+        }
+
+        let model = RepeatScriptModel::new(vec![vec![("pause", serde_json::json!({}))]], 3);
+        let registry = ToolRegistry::build(vec![Box::new(EndTurnTool) as Box<dyn Tool>]).unwrap();
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+        let (result, model_calls) = {
+            let mut ctx = make_ctx(
+                &model,
+                &registry,
+                &mut session,
+                &mut events,
+                RunLimits::new(5),
+            );
+            let result = BasicLoop
+                .run_turn(AgentInput::text("go"), &mut ctx)
+                .await
+                .unwrap();
+            (result, model.calls.load(Ordering::SeqCst))
+        };
+        assert_eq!(result.stop_reason, StopReason::Completed);
+        assert_eq!(model_calls, 1, "并行段 end_turn 后不得再起模型轮");
+        assert_eq!(result.rounds, 1);
+    }
+
+    /// 工具返回 `end_turn` ⇒ 结果回喂后直接收场，模型不再被调起（即使脚本后面还有轮次）。
+    #[tokio::test]
+    async fn end_turn_tool_result_finishes_turn_without_another_model_round() {
+        struct EndTurnTool;
+
+        #[async_trait::async_trait]
+        impl Tool for EndTurnTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec::new("pause", "pauses the turn", serde_json::json!({}))
+            }
+            async fn call(
+                &self,
+                _input: serde_json::Value,
+                _ctx: ToolContext<'_>,
+            ) -> Result<ys_core::ToolResult, ys_tool::ToolError> {
+                Ok(ys_core::ToolResult::end_turn("等待后台结果"))
+            }
+        }
+
+        let model = RepeatScriptModel::new(vec![vec![("pause", serde_json::json!({}))]], 3);
+        let registry = ToolRegistry::build(vec![Box::new(EndTurnTool) as Box<dyn Tool>]).unwrap();
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+        let (result, model_calls) = {
+            let mut ctx = make_ctx(
+                &model,
+                &registry,
+                &mut session,
+                &mut events,
+                RunLimits::new(5),
+            );
+            let result = BasicLoop
+                .run_turn(AgentInput::text("go"), &mut ctx)
+                .await
+                .unwrap();
+            (result, model.calls.load(Ordering::SeqCst))
+        };
+        assert_eq!(result.stop_reason, StopReason::Completed);
+        assert_eq!(model_calls, 1, "end_turn 后不得再起模型轮");
+        assert_eq!(result.rounds, 1);
+        let has_tool_result = session.messages().iter().any(|m| {
+            m.content.iter().any(|b| matches!(b, ContentBlock::ToolResult { content, .. } if content == "等待后台结果"))
+        });
+        assert!(has_tool_result, "确认文本仍须配对回喂进会话");
+    }
+
     /// 第 0/1 轮同形工具调用、第 2 轮回空文本（被催一次）、第 3 轮同形、第 4 轮终稿。
     struct EmptyThenRepeatModel {
         calls: AtomicUsize,
@@ -7055,6 +7181,7 @@ mod tests {
                 content: format!("{} ok", self.name),
                 is_error: false,
                 media: self.media.clone(),
+                end_turn: false,
             })
         }
     }

@@ -63,6 +63,11 @@ pub trait SubagentRunner: Send + Sync {
     fn live(&self) -> Vec<(String, String)> {
         Vec::new()
     }
+
+    /// 当前会话 id：`subagent_await` 与结果投递必须用同一口径，否则等待集合永不被核销。
+    fn session_id(&self) -> String {
+        String::new()
+    }
 }
 
 #[cfg(test)]

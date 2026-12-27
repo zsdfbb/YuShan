@@ -167,6 +167,7 @@ impl Tool for ViewImageTool {
                     path: raw.to_owned(),
                     detail: Some(detail),
                 }],
+                end_turn: false,
             },
             path_notice.as_deref(),
         ))

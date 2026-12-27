@@ -20,6 +20,13 @@ pub struct ToolResult {
     /// 随工具结果一起回喂给模型的媒体附件；空时**不写出该键**，这是既有会话 JSONL 与事件流形态不变的前提。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<MediaAttachment>,
+    /// 工具请求本回合立即收场；`false` 时不写出该键，既有序列化形态逐字节不变。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub end_turn: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ToolResult {
@@ -29,7 +36,19 @@ impl ToolResult {
             content: content.into(),
             is_error,
             media: Vec::new(),
+            end_turn: false,
         }
+    }
+
+    /// 同 [`Self::text`]，但请求循环在本批工具结果回喂后直接收场，不再给模型下一轮。
+    pub fn end_turn(content: impl Into<String>) -> Self {
+        Self::text(content, false).with_end_turn()
+    }
+
+    /// 把既有结果标记为「请求本回合立即收场」。
+    pub fn with_end_turn(mut self) -> Self {
+        self.end_turn = true;
+        self
     }
 }
 
@@ -93,5 +112,18 @@ mod tests {
         let r: ToolResult = serde_json::from_str(r#"{"content":"x","is_error":true}"#).unwrap();
         assert_eq!(r, ToolResult::text("x", true));
         assert!(r.media.is_empty());
+    }
+
+    /// `end_turn` 为假时不写出该键；为真时序列化带键且可往返。
+    #[test]
+    fn end_turn_field_is_omitted_by_default_and_roundtrips() {
+        assert!(!ToolResult::text("x", false).end_turn);
+        let ending = ToolResult::end_turn("等结果");
+        let json = serde_json::to_string(&ending).unwrap();
+        assert_eq!(
+            json,
+            r#"{"content":"等结果","is_error":false,"end_turn":true}"#
+        );
+        assert_eq!(serde_json::from_str::<ToolResult>(&json).unwrap(), ending);
     }
 }

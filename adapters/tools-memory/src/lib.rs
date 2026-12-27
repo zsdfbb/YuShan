@@ -7,7 +7,7 @@
 //! | [`entry`] | [`MemoryEntry`] 与行格式：`normalize_text` / `render_line` / `parse_line` |
 //! | [`render`] | [`index_block`] / [`index_hash`] / [`marker`]：**纯函数、字节稳定**的注入块 |
 //! | [`store`] | [`MemoryStore`]：两层路径合并 + 六道护栏 + 原子重写 + 一次性降级提示 |
-//! | [`tool`] | [`RememberTool`]：模型唯一能写的入口（`add` / `revise` / `retire`） |
+//! | [`tool`] | [`RememberTool`]：模型唯一能写的入口（`add` / `revise` / `retire`，按 `scope` 分落点） |
 //!
 //! 本 crate 不认识 `ys-loop` / `ys-runtime` / `ys-component`。
 //!
@@ -37,5 +37,7 @@ pub use plugin::{MemoryPlugin, ORDER, memory_tool_plugin};
 pub use render::{
     MAX_BLOCK_BYTES, MEMORY_PATH, index_block, index_block_with_path, index_hash, marker,
 };
-pub use store::{MAX_ENTRIES, MAX_TEXT_BYTES, MemoryReject, MemoryStore};
+pub use store::{
+    MAX_ENTRIES, MAX_TEXT_BYTES, MemoryReject, MemoryStore, Scope, profile_block_from_file,
+};
 pub use tool::{RememberTool, remember_tool};

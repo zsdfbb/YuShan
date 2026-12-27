@@ -934,9 +934,9 @@ pub(crate) mod tests {
     const FP_TOOLS_ANCHOR: u64 = 16465224917174307818;
     /// 父表指纹锚。
     #[cfg(not(windows))]
-    const FP_PARENT_ANCHOR: u64 = 0x6d59360ab33a0ecc;
+    const FP_PARENT_ANCHOR: u64 = 0x6d2919152455df22;
     #[cfg(windows)]
-    const FP_PARENT_ANCHOR: u64 = 3070586812253451706;
+    const FP_PARENT_ANCHOR: u64 = 12940934063293717952;
 
     /// 追加段常量本身：6 项且顺序为设计值（与父表真实 push 序列同源的锚留给 assembly 测试）。
     #[test]

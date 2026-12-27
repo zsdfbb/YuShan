@@ -1238,8 +1238,8 @@ mod tests {
         let base = unique_dir("shared_probe");
         let f = factory(&base);
         let opts = f.probe_opts(None, None, None);
-        let first = f.probe_for(&base, &opts);
-        let second = f.probe_for(&base, &opts);
+        let _ = f.probe_for(&base, &opts);
+        let _ = f.probe_for(&base, &opts);
         assert_eq!(f.probe_cache.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&base);
     }

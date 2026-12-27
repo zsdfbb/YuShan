@@ -858,7 +858,7 @@ impl AppState {
         self.factory.catalogue().swap_if_changed(fresh.clone());
         self.config.skills = fresh.entries;
         self.config.skills_omitted = fresh.omitted;
-        let mut all = diags;
+        let all = diags;
         if !all.is_empty() {
             let _ = send_or_flush(
                 &self.out_tx,

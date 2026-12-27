@@ -70,10 +70,7 @@ linked worktree 内返回**树根**，派生落点会多一层错名，`worktree
    （`~/Develop/YuShan` + `feat` ⇒ `Develop-YuShan-feat`）；实际改为逐分量嵌套
    （`Develop/YuShan/feat`，`worktree.rs:155-186`）。理由（深审 P2-1）：扁平拼接下 `~/a/b` 与 `~/a-b`
    会撞同一落点、`list` 串台。
-3. **`--force` 分支整体删除**。设计稿在 `remove` 的脏则拒删路径上留 `--force` 退路；深审 P1-2 指出
-   原守卫按**文件名字符串**判，在跟踪 `.yushan/` 的仓库会**误删真实改动**，故整块删除。实际形态：
-   `remove` 只调 `git worktree remove <path>`，**绝不加任何强制选项**（`worktree.rs:377-391`）；
-   git 的拒删原因原样透传，是否强制由用户在 `main.rs:1473-1476` 的退路提示后自行决定。
+3. **显式 `--force` 销毁路径**（原「`--force` 分支整体删除」被推翻）。设计稿在 `remove` 的脏则拒删路径上留 `--force` 退路；深审 P1-2 指出原守卫按**文件名字符串**判，在跟踪 `.yushan/` 的仓库会**误删真实改动**，故当时整块删除。现改为显式选项：`parse_worktree_remove` 只接受 `<name> [--force]`（`--force` 可在名字前后），`worktree::remove(repo, name, force)` 仅在 `force == true` 时给 `git worktree remove` 加 `--force`；不带选项仍是干净的薄包装、脏则拒删，分支永不删。
 4. **「会话内 `/resume` 重建 Agent」被加入**（用户要求）。设计稿断言「工作区运行期不变、退出行不需要
    `SessionPathHandle` 式快照」—— **已被推翻**。故新增 `assembly.rs::AgentFactory` +
    `app_loop::WorktreeHandle` + `apply_resumed_workspace`（见上「三个时机」第三行）。
@@ -117,9 +114,7 @@ linked worktree 内返回**树根**，派生落点会多一层错名，`worktree
   `git worktree prune` 从 git 清除，`worktree_cli.rs:922-962`），谓词本身由
   `is_stale_registration_tracks_registered_but_missing_dir` 覆盖（`worktree.rs:632-723`）。判据按**状态**
   （登记在、目录不在）而非匹配 git 的 stderr 文案（文案随版本 / locale 变，`worktree.rs:296-314`）。
-- **`worktree remove -p` 仍会把 `-p` 当名字**：`create` / `attach` 已改为「首 token 以 `-` 开头即视为无名」，
-  故 `-p` 在那两个动词下是模式 flag（`parse_worktree_binding`，`main.rs:390-412`）；但 `remove` 臂未收紧
-  （`main.rs:275-283`）—— `-p` 会通过 `validate_name` 被当成名字，落点不存在则 `remove` 失败。属已知缺口。
+- **`worktree remove` 的未知 `-` 开头 token 与多参报错**：`parse_worktree_remove` 接受 `<name> [--force]`（顺序无关），其余 `-x` 报未知参数、第二个裸词报不接受多个名字；不再像旧版那样把 `-p` 当名字传给 `validate_name`。
 - **`create` 在非终端环境不启会话**：降级为纯建树（打印告知后 `exit(0)`），要进树得再跑
   `worktree attach <name>`。这是有意的 —— `enable_raw_mode()` 在管道 stdio 下必失败，不能因为
   「想顺手起会话」而让 CI / 脚本里的 `create` 不可用。`-p` / `--json` 不受此限（本就不起 TUI）。

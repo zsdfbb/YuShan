@@ -242,12 +242,13 @@ $ ys-agent worktree list                   # 名字<TAB>路径<TAB>分支<TAB>cl
 $ ys-agent wt l                            # 同上
 $ ys-agent worktree attach feat-a          # 在既有树里启动（可配 -p / -j / -r）
 $ ys-agent wt a feat-a -p "继续做"
-$ ys-agent worktree remove feat-a          # 删树（分支保留）
-$ ys-agent wt rm feat-a
+$ ys-agent worktree remove feat-a          # 删树（分支保留；脏则拒删）
+$ ys-agent wt rm feat-a --force            # 显式丢弃未提交改动强删（分支仍保留）
 ```
 
 `worktree` 可简写为 `wt`，动词 `create` / `attach` / `list` / `remove` 可分别简写为
 `c` / `a` / `l` / `rm`，长短可任意混用；只做名字映射，参数与行为完全一致。
+`remove` 只接受 `<name>` 与显式 `--force`（名字前后皆可）；不带 `--force` 时脏树会被 git 拒删。
 
 - `create` 失败是**硬失败**（非零退出 + 原因 + 退路）；`attach` 失败则保留共享工作区继续启动。
 - 非终端环境里 `create` 建完树就退出（不打 TUI）；要在那棵树里开会话，用 `worktree attach <name>`。

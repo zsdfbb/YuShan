@@ -132,8 +132,8 @@ enum WorktreeCmd {
     Attach(Option<String>),
     /// `worktree list`：列出受管工作树。
     List,
-    /// `worktree remove <name>`：删树（留分支、脏则拒删）。
-    Remove(String),
+    /// `worktree remove <name> [--force]`：删树（留分支、脏则拒删；`--force` 显式丢弃改动）。
+    Remove { name: String, force: bool },
 }
 
 /// 解析后的命令行参数。
@@ -576,21 +576,39 @@ fn parse_worktree(argv: &[String]) -> Result<Args, String> {
                 ..new_interactive()
             })
         }
-        "remove" => {
-            let Some(name) = argv.get(1).filter(|_| argv.len() == 2) else {
-                return Err("worktree remove 需要一个名字：worktree remove <name>".into());
-            };
-            Ok(Args {
-                worktree: Some(WorktreeCmd::Remove(name.clone())),
-                ..new_interactive()
-            })
-        }
+        "remove" => parse_worktree_remove(&argv[1..]),
         // `create` / `attach` 同形：名参可选 + 模式 flag 区。
         "create" | "attach" => parse_worktree_binding(verb, &argv[1..]),
         other => Err(format!(
             "未知的 worktree 动词：{other}（可用：create / attach / list / remove；简写：c / a / l / rm）"
         )),
     }
+}
+
+/// `remove` 形态 `<name> [--force]`，`--force` 可在名字前后；未知 flag / 缺名 / 多参 ⇒ `Err`。
+fn parse_worktree_remove(rest: &[String]) -> Result<Args, String> {
+    let mut name: Option<String> = None;
+    let mut force = false;
+    for token in rest {
+        match token.as_str() {
+            "--force" if !force => force = true,
+            "--force" => return Err("worktree remove 只需一个 --force".into()),
+            s if s.starts_with('-') && s != "-" => {
+                return Err(format!(
+                    "worktree remove 未知参数：{s}（可用：<name> [--force]）"
+                ));
+            }
+            s if name.is_none() => name = Some(s.to_owned()),
+            s => return Err(format!("worktree remove 不接受多个名字：{s}")),
+        }
+    }
+    let Some(name) = name else {
+        return Err("worktree remove 需要一个名字：worktree remove <name> [--force]".into());
+    };
+    Ok(Args {
+        worktree: Some(WorktreeCmd::Remove { name, force }),
+        ..new_interactive()
+    })
 }
 
 /// `create` / `attach` 共用的形态 `[name] [模式 flag...]`：首 token 以 `-` 开头即视为无名（否则会建出一棵名为 `-p` 的树）。
@@ -3114,17 +3132,17 @@ fn run_worktree_early(cmd: &WorktreeCmd, cwd: &Path) -> ! {
                 }
             }
         }
-        WorktreeCmd::Remove(name) => {
-            match worktree::main_repo(cwd).and_then(|repo| worktree::remove(&repo.root, name)) {
+        WorktreeCmd::Remove { name, force } => {
+            match worktree::main_repo(cwd)
+                .and_then(|repo| worktree::remove(&repo.root, name, *force))
+            {
                 Ok(()) => {
                     eprintln!("已删除 worktree：{name}（分支 worktree-{name} 保留）");
                     exit_with_debug(&mut None, 0);
                 }
                 Err(e) => {
                     eprintln!("删除 worktree 失败：{e}");
-                    eprintln!(
-                        "退路：先 merge 该分支或清理未提交改动；确要丢弃可 `git worktree remove --force`。"
-                    );
+                    eprintln!("退路：先 merge 该分支或清理未提交改动；确要丢弃可加 `--force`。");
                     exit_with_debug(&mut None, 1);
                 }
             }
@@ -5097,12 +5115,49 @@ mod tests {
             parse_args(&s(&["worktree", "remove", "y"]))
                 .unwrap()
                 .worktree,
-            Some(WorktreeCmd::Remove("y".into()))
+            Some(WorktreeCmd::Remove {
+                name: "y".into(),
+                force: false
+            })
         );
         assert!(parse_args(&s(&["worktree", "explode"])).is_err());
         assert!(parse_args(&s(&["worktree"])).is_err());
         assert!(parse_args(&s(&["worktree", "remove"])).is_err());
         assert!(parse_args(&s(&["worktree", "list", "extra"])).is_err());
+    }
+
+    /// `remove` 的显式 `--force`：名字前后皆可、别名 `wt rm` 同权，未知 flag 与缺名仍报错。
+    #[test]
+    fn parse_worktree_remove_force() {
+        assert_eq!(
+            parse_args(&s(&["worktree", "remove", "y", "--force"]))
+                .unwrap()
+                .worktree,
+            Some(WorktreeCmd::Remove {
+                name: "y".into(),
+                force: true
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["wt", "rm", "--force", "y"]))
+                .unwrap()
+                .worktree,
+            Some(WorktreeCmd::Remove {
+                name: "y".into(),
+                force: true
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["worktree", "remove", "y"]))
+                .unwrap()
+                .worktree,
+            Some(WorktreeCmd::Remove {
+                name: "y".into(),
+                force: false
+            })
+        );
+        assert!(parse_args(&s(&["wt", "rm", "--force"])).is_err());
+        assert!(parse_args(&s(&["wt", "rm", "y", "--nope"])).is_err());
     }
 
     /// `worktree create` 与 `attach` 同形：首 token 是 flag 即视为无名 ⇒ `create -p "任务"` 是「自动命名 + 单次回合」。

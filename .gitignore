@@ -21,6 +21,7 @@ target
 #.idea/
 #
 tmp/
+.yushan/memory/
 
 .DS_Store
 

@@ -550,6 +550,9 @@ impl AgentFactory {
                 *bash = Box::new(
                     BashTool::new(workspace.to_path_buf())
                         .with_exec(exec.clone())
+                        .with_worktrees(Arc::new(
+                            crate::worktree_resolver::HostWorktrees::new(workspace.to_path_buf()),
+                        ))
                         .with_backgrounds(context.tasks().clone(), context.session().clone())
                         .with_spill_root(context.tasks().root().to_path_buf()),
                 );

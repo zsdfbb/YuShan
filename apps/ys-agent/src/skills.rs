@@ -1579,4 +1579,45 @@ mod tests {
         assert!(entries.is_empty(), "{entries:?}");
         assert!(diags.is_empty(), "{diags:?}");
     }
+
+    /// 仓库自带的 `merge-pr` 不进模型目录段，但用户敲 `/merge-pr` 仍能展开。
+    #[test]
+    fn repo_merge_pr_skill_is_hidden_from_model_catalogue_but_user_invocable() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(".yushan/skills");
+        let (entries, diags) = scan(&[root]);
+        assert!(diags.is_empty(), "仓库 skill 扫描不该有诊断：{diags:?}");
+        let cat = catalogue(entries, Budget::default());
+
+        for command in ["merge-pr", "review-pr"] {
+            assert!(
+                cat.entries.iter().any(|e| e.command == command),
+                "entries 应含 {command}：{:?}",
+                cat.entries
+            );
+        }
+        assert!(
+            !cat.lines.contains("merge-pr"),
+            "merge-pr 不得进系统提示目录段：{}",
+            cat.lines
+        );
+        assert!(
+            cat.lines.contains("review-pr"),
+            "review-pr 应在系统提示目录段：{}",
+            cat.lines
+        );
+
+        let merge = cat
+            .entries
+            .iter()
+            .find(|e| e.command == "merge-pr")
+            .unwrap();
+        assert!(!merge.model_visible, "merge-pr 的 model_visible 应为 false");
+        assert!(merge.user_invocable, "merge-pr 的 user_invocable 应为 true");
+        assert!(
+            expand_invocation("/merge-pr 42", &cat.entries).is_some(),
+            "/merge-pr 42 应能展开"
+        );
+    }
 }

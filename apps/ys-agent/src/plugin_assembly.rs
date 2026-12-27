@@ -75,6 +75,7 @@ pub async fn fold_plugin_tools(inputs: PluginInputs<'_>) -> Result<PluginTools, 
         ocr: inputs.probe.ocr.clone(),
         result_budget: inputs.result_budget,
         backgrounds: inputs.backgrounds.map(|bg| (bg.tasks(), bg.session())),
+        worktrees: inputs.probe.worktrees.clone(),
     };
     let basic_fiber = root
         .plugin(ys_tools_basic::plugin::BasicToolsPlugin::new(basic_input))
@@ -227,6 +228,7 @@ mod tests {
                 ocr: probe.ocr.clone(),
                 result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
                 backgrounds: None,
+                worktrees: None,
             })
             .iter()
             .map(|p| (p.order, p.tools[0].spec().name.clone()))

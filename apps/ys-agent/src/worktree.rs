@@ -286,8 +286,44 @@ fn create_error_hint(root: &Path, name: &str, branch: &str, path: &Path) -> Stri
     }
 }
 
+/// 在**已存在**的分支 `worktree-<name>` 上重建工作树：`worktree::remove` 留分支，再同名建树时 `create` 的 `-b` 必撞「分支已存在」，故此处**不带 `-b`**。
+pub(crate) fn recreate_on_branch(repo: &Path, name: &str) -> Result<Entry, WorktreeError> {
+    validate_name(name)?;
+    let path = path_for(repo, name)?;
+    let root = canonical(repo);
+    let branch = format!("worktree-{name}");
+    let path_str = path.to_string_lossy().into_owned();
+
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let args = ["worktree", "add", &path_str, &branch];
+    let mut out = git(&root, &args)?;
+    if !out.ok {
+        // 与 `create` 同款：仅陈旧登记（登记在、目录不在）才 prune 重试一次。
+        if is_stale_registration(&root, &path) {
+            let _ = git(&root, &["worktree", "prune"]);
+            out = git(&root, &args)?;
+        }
+        if !out.ok {
+            let msg = reason(&out);
+            return Err(WorktreeError::Git(format!(
+                "{msg}；落点 `{name}` 不可建（分支 `{branch}` 已在）；先 `git worktree prune`，或换一个树名"
+            )));
+        }
+    }
+
+    Ok(Entry {
+        name: name.to_string(),
+        path,
+        branch: Some(branch),
+        dirty: false,
+    })
+}
+
 /// 分支是否已存在（`git show-ref --verify` 的退出码，不解析输出）。
-fn branch_exists(root: &Path, branch: &str) -> bool {
+pub(crate) fn branch_exists(root: &Path, branch: &str) -> bool {
     let refname = format!("refs/heads/{branch}");
     git(root, &["show-ref", "--verify", "--quiet", &refname])
         .map(|out| out.ok)

@@ -32,6 +32,7 @@ mod toolset;
 mod turn_advance;
 mod view;
 mod worktree;
+mod worktree_resolver;
 
 /// 测试专用：进程级 env 互斥与恢复，供各模块测试复用。
 #[cfg(test)]

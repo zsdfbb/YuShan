@@ -254,6 +254,10 @@ pub struct Exec(#[cfg_attr(not(feature = "sandbox"), allow(dead_code))] Arc<Exec
 #[derive(Default)]
 struct ExecInner {
     sandbox: Option<Arc<ys_seabox::Sandbox>>,
+    /// 造沙箱的档位（`None` = 直通）；`for_workspace` 靠它重造。
+    policy: Option<SandboxPolicy>,
+    /// 造沙箱的凭据拒绝清单（`None` = 默认清单）。
+    credentials: Option<Vec<PathBuf>>,
     /// 进程环境快照（构造期一次）：`CommandSpec` 的 env 只接受 owned UTF-8 串。
     env: HashMap<String, String>,
 }
@@ -310,6 +314,8 @@ impl Exec {
                     let hint = (!hints.is_empty()).then(|| hints.join("\n"));
                     let inner = ExecInner {
                         sandbox: Some(Arc::new(sandbox)),
+                        policy: Some(policy),
+                        credentials: credential_paths.map(<[PathBuf]>::to_vec),
                         env,
                     };
                     (Exec(Arc::new(inner)), hint)
@@ -334,12 +340,38 @@ impl Exec {
         }
     }
 
+    /// 同 policy / 同凭据清单 / 同 env 快照，只把写根换成 `workspace`；无沙箱或重造失败 ⇒ 直通执行器。
+    pub fn for_workspace(&self, workspace: &Path) -> Exec {
+        #[cfg(feature = "sandbox")]
+        {
+            let Some(policy) = self.0.policy else {
+                return Self::unsandboxed();
+            };
+            match build_sandbox(policy, workspace, self.0.credentials.as_deref()) {
+                Ok(sandbox) => Exec(Arc::new(ExecInner {
+                    sandbox: Some(Arc::new(sandbox)),
+                    policy: Some(policy),
+                    credentials: self.0.credentials.clone(),
+                    env: self.0.env.clone(),
+                })),
+                Err(_) => Self::unsandboxed(),
+            }
+        }
+        #[cfg(not(feature = "sandbox"))]
+        {
+            let _ = workspace;
+            Self::unsandboxed()
+        }
+    }
+
     /// 指定档位造一个执行器（不经 env/config）；`Err` 是沙箱不可用的原因。
     #[cfg(feature = "sandbox")]
     pub fn sandboxed(workspace: &Path, policy: SandboxPolicy) -> Result<Self, String> {
         let sandbox = build_sandbox(policy, workspace, None)?;
         Ok(Exec(Arc::new(ExecInner {
             sandbox: Some(Arc::new(sandbox)),
+            policy: Some(policy),
+            credentials: None,
             env: snapshot_env(),
         })))
     }
@@ -1508,5 +1540,155 @@ mod tests {
             "无指针的 workspace 不得多出规则"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `for_workspace` 的写根**只等于**新 workspace：原 workspace 不得有任何规则。
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
+    #[test]
+    fn for_workspace_write_root_excludes_main_repo() {
+        use ys_seabox::LandlockPerm;
+
+        let _guard = env_lock();
+        let main = crate::test_support::test_dir("for_workspace_main");
+        let tree = crate::test_support::test_dir("for_workspace_tree");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        let (exec, hint) = Exec::detect(&main, Some("rw"));
+        // 内核无 landlock ⇒ 构造出的就是直通执行器，规则无从检查。
+        if exec.sandbox().is_none() {
+            eprintln!("跳过：本机无可用沙箱（landlock 不可用）⇒ 不验 N2 的写根断言");
+            let _ = std::fs::remove_dir_all(&main);
+            let _ = std::fs::remove_dir_all(&tree);
+            return;
+        }
+        let derived = exec.for_workspace(&tree);
+        let sandbox = derived
+            .sandbox()
+            .unwrap_or_else(|| panic!("for_workspace 必须重造沙箱: {hint:?}"));
+        let rules = &sandbox.config.landlock;
+        let paths = rules.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.path == tree && r.perms.contains(&LandlockPerm::WriteFile)),
+            "新树必须是写根：{paths:?}"
+        );
+        assert!(
+            !rules.iter().any(|r| r.path == main),
+            "原 workspace 不得有规则：{paths:?}"
+        );
+        assert_eq!(derived.0.env, exec.0.env, "env 快照必须沿用");
+        let _ = std::fs::remove_dir_all(&main);
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    /// ro 档经 `for_workspace` 派生后仍是 ro（新树有规则但不可写）。
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
+    #[test]
+    fn for_workspace_keeps_ro_policy() {
+        use ys_seabox::LandlockPerm;
+
+        let _guard = env_lock();
+        let main = crate::test_support::test_dir("for_workspace_ro_main");
+        let tree = crate::test_support::test_dir("for_workspace_ro_tree");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        let (exec, hint) = Exec::detect(&main, Some("ro"));
+        if exec.sandbox().is_none() {
+            eprintln!("跳过：本机无可用沙箱（landlock 不可用）⇒ 不验 N2 的写根断言");
+            let _ = std::fs::remove_dir_all(&main);
+            let _ = std::fs::remove_dir_all(&tree);
+            return;
+        }
+        let derived = exec.for_workspace(&tree);
+        let sandbox = derived
+            .sandbox()
+            .unwrap_or_else(|| panic!("for_workspace 必须重造沙箱: {hint:?}"));
+        let rule = sandbox
+            .config
+            .landlock
+            .iter()
+            .find(|r| r.path == tree)
+            .unwrap_or_else(|| {
+                panic!(
+                    "ro 档缺新树规则：{:?}",
+                    sandbox
+                        .config
+                        .landlock
+                        .iter()
+                        .map(|r| r.path.clone())
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert!(rule.perms.contains(&LandlockPerm::ReadFile));
+        assert!(
+            !rule.perms.contains(&LandlockPerm::WriteFile),
+            "ro 档新树不得可写"
+        );
+        let _ = std::fs::remove_dir_all(&main);
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    /// macOS：写根从原 workspace 换到新树，凭据清单沿用。
+    #[cfg(all(feature = "sandbox", target_os = "macos"))]
+    #[test]
+    fn for_workspace_macos_moves_workspace_write_root() {
+        let _guard = env_lock();
+        let main = crate::test_support::test_dir("for_workspace_mac_main");
+        let tree = crate::test_support::test_dir("for_workspace_mac_tree");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        let custom = [PathBuf::from("~/only")];
+        let (exec, hint) = Exec::detect_with_credentials(&main, Some("rw"), None, Some(&custom));
+        if exec.sandbox().is_none() {
+            eprintln!("跳过：本机无可用沙箱（landlock 不可用）⇒ 不验 N2 的写根断言");
+            let _ = std::fs::remove_dir_all(&main);
+            let _ = std::fs::remove_dir_all(&tree);
+            return;
+        }
+        let derived = exec.for_workspace(&tree);
+        let sandbox = derived
+            .sandbox()
+            .unwrap_or_else(|| panic!("for_workspace 必须重造沙箱: {hint:?}"));
+        assert_eq!(
+            sandbox.config.macos.workspace.as_deref(),
+            Some(tree.as_path()),
+            "macOS 写根必须切到新树"
+        );
+        assert!(
+            !sandbox.config.macos.write.contains(&main),
+            "原 workspace 不得留作写根：{:?}",
+            sandbox.config.macos.write
+        );
+        assert_eq!(sandbox.config.macos.credential_paths, Some(custom.to_vec()));
+        let _ = std::fs::remove_dir_all(&main);
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    /// 无沙箱执行器派生的仍是直通（关闭 feature 时唯一能跑的臂）。
+    #[test]
+    fn for_workspace_on_unsandboxed_stays_plain() {
+        assert!(
+            !Exec::unsandboxed()
+                .for_workspace(Path::new("/work/for-workspace-tree"))
+                .has_sandbox(),
+            "unsandboxed 派生的执行器不得冒出沙箱"
+        );
+    }
+
+    /// config 为 `off` ⇒ 直通执行器，派生也直通。
+    #[cfg(feature = "sandbox")]
+    #[test]
+    fn for_workspace_on_off_policy_stays_plain() {
+        let _guard = env_lock();
+        let (exec, hint) =
+            Exec::detect_with_override(Path::new("/work/for-workspace-main"), None, Some("off"));
+        assert!(hint.is_none(), "off 不出提示: {hint:?}");
+        assert!(
+            !exec
+                .for_workspace(Path::new("/work/for-workspace-tree"))
+                .has_sandbox(),
+            "off 派生的执行器必须仍直通"
+        );
     }
 }

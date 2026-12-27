@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ys_plugin::{BoxFuture, Context, Plugin, Result};
-use ys_tool::{SessionSlot, ToolPlugin, ToolSink};
+use ys_tool::{SessionSlot, ToolPlugin, ToolSink, WorktreeResolver};
 
 use crate::background::BackgroundTasks;
 use crate::exec::SearchBackends;
@@ -43,6 +43,7 @@ pub struct BasicPluginInputs<'a> {
     pub ocr: OcrEngine,
     pub result_budget: usize,
     pub backgrounds: Option<(&'a Arc<BackgroundTasks>, &'a SessionSlot)>,
+    pub worktrees: Option<Arc<dyn WorktreeResolver>>,
 }
 
 /// 插件持有的 owned 输入：`apply` 返回 `'static` future，不能借用栈上引用。
@@ -53,6 +54,7 @@ pub struct BasicPluginInputsOwned {
     ocr: OcrEngine,
     result_budget: usize,
     backgrounds: Option<(Arc<BackgroundTasks>, SessionSlot)>,
+    worktrees: Option<Arc<dyn WorktreeResolver>>,
 }
 
 impl BasicPluginInputsOwned {
@@ -66,6 +68,7 @@ impl BasicPluginInputsOwned {
             backgrounds: inputs
                 .backgrounds
                 .map(|(tasks, session)| (tasks.clone(), session.clone())),
+            worktrees: inputs.worktrees,
         }
     }
 
@@ -80,6 +83,7 @@ impl BasicPluginInputsOwned {
                 .backgrounds
                 .as_ref()
                 .map(|(tasks, session)| (tasks, session)),
+            worktrees: self.worktrees.clone(),
         }
     }
 }
@@ -99,6 +103,15 @@ impl BasicToolsPlugin {
     }
 }
 
+/// `bash` 的唯一构造点：装配了解析器就挂上（`None` ⇒ 不挂，带 `worktree` 入参的调用会报错）。
+fn bash_tool(ws: &Path, exec: &Exec, worktrees: Option<Arc<dyn WorktreeResolver>>) -> BashTool {
+    let tool = BashTool::new(ws.to_path_buf()).with_exec(exec.clone());
+    match worktrees {
+        Some(resolver) => tool.with_worktrees(resolver),
+        None => tool,
+    }
+}
+
 /// 0..=8 与条件 11 的工具声明的**唯一构造**：插件 `apply` 与同步路径共用，保证两路径同源。
 #[must_use]
 pub fn basic_tool_plugins(inputs: BasicPluginInputs<'_>) -> Vec<ToolPlugin> {
@@ -106,6 +119,7 @@ pub fn basic_tool_plugins(inputs: BasicPluginInputs<'_>) -> Vec<ToolPlugin> {
     let backends = inputs.backends.clone();
     let exec = inputs.exec.clone();
     let result_budget = inputs.result_budget;
+    let worktrees = inputs.worktrees.clone();
     let mut plugins = vec![
         ToolPlugin::new(
             ORDER_READ,
@@ -117,7 +131,7 @@ pub fn basic_tool_plugins(inputs: BasicPluginInputs<'_>) -> Vec<ToolPlugin> {
         ToolPlugin::new(ORDER_EDIT, vec![Box::new(EditTool::new(ws.clone()))]),
         ToolPlugin::new(
             ORDER_BASH,
-            vec![Box::new(BashTool::new(ws.clone()).with_exec(exec.clone()))],
+            vec![Box::new(bash_tool(&ws, &exec, worktrees.clone()))],
         ),
         // `grep` 拿 clone、`find` 拿走本体：同一次探测的后端认知，两工具不得分歧。
         ToolPlugin::new(
@@ -156,8 +170,7 @@ pub fn basic_tool_plugins(inputs: BasicPluginInputs<'_>) -> Vec<ToolPlugin> {
         plugins[usize::from(ORDER_BASH)] = ToolPlugin::new(
             ORDER_BASH,
             vec![Box::new(
-                BashTool::new(ws.clone())
-                    .with_exec(exec.clone())
+                bash_tool(&ws, &exec, worktrees)
                     .with_backgrounds(tasks.clone(), session.clone())
                     .with_spill_root(tasks.root().to_path_buf()),
             )],
@@ -212,6 +225,7 @@ mod tests {
             ocr: OcrEngine::detect(),
             result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
             backgrounds,
+            worktrees: None,
         }
     }
 

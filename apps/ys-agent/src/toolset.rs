@@ -1,8 +1,9 @@
 //! 工具装配的唯一接缝：启动期探测一次后端 → 折平插件声明成有序工具表 → 产出降级提示（本模块不 print，与 `capabilities.rs` 同规）。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use ys_tool::{Tool, ToolPlugin, sort_plugins};
+use ys_tool::{Tool, ToolPlugin, WorktreeResolver, sort_plugins};
 use ys_tools_basic::exec::SearchBackends;
 use ys_tools_basic::plugin::{BasicPluginInputs, basic_tool_plugins};
 use ys_tools_basic::{Exec, ocr};
@@ -65,6 +66,7 @@ fn builtin_plugins_with_web(
         ocr: ocr_engine,
         result_budget,
         backgrounds: None,
+        worktrees: None,
     })
     .into_iter()
     .chain(web_plugins)
@@ -155,6 +157,8 @@ pub struct Probe {
     pub exec_hint: Option<String>,
     /// OCR 引擎探测（按 `PATH` 扫一次）：随探测一起缓存，不每次重建工具表重扫。
     pub ocr: ys_tools_basic::ocr::engine::OcrEngine,
+    /// 受管 worktree 解析器（按 `workspace` 派生，故不需进缓存键）；父子两表得同一份。
+    pub worktrees: Option<Arc<dyn WorktreeResolver>>,
 }
 
 /// 探测一次执行器并折出工具表：返回表、降级提示与执行器（后者供父表追加段复用，故只探测一次）。
@@ -210,7 +214,15 @@ pub fn probe_env(workspace: &Path, opts: &ToolOpts<'_>) -> Probe {
         exec,
         exec_hint,
         ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
+        worktrees: Some(host_worktrees(workspace)),
     }
+}
+
+/// 宿主侧解析器：落点由 `workspace` 派生，让带 `worktree` 入参的 `bash` 每次调用换写根。
+fn host_worktrees(workspace: &Path) -> Arc<dyn WorktreeResolver> {
+    Arc::new(crate::worktree_resolver::HostWorktrees::new(
+        workspace.to_path_buf(),
+    ))
 }
 
 /// 用**给定**执行器建表（不重新探测）：子表与父表共用装配期那一份（M8：每工作区只构造一次沙箱）；预算必须由调用方显式注入（父子同值，否则同一 `read` 两处行为不一致）。
@@ -227,6 +239,7 @@ pub fn build_tools_using_exec(
         exec: exec.clone(),
         exec_hint: None,
         ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
+        worktrees: Some(host_worktrees(workspace)),
     };
     flatten_tools(workspace, web, &probe, allow, result_budget, None, None)
 }
@@ -254,6 +267,7 @@ fn flatten_tools(
             ocr: probe.ocr.clone(),
             result_budget,
             backgrounds: None,
+            worktrees: probe.worktrees.clone(),
         }),
     };
     let plugins = sort_plugins(
@@ -915,12 +929,12 @@ pub(crate) mod tests {
         assert_ne!(fp_prompt, 0);
         // 工具表指纹锚：任何工具名 / 描述 / schema 改动都会变化（它会平移模型看到的前缀），故须显式更新让 diff 暴露漂移；`fp_prompt` 含临时目录不入锚。
         assert_eq!(
-            fp_tools, 0xeb4b7310fa2712c8u64,
+            fp_tools, 0x5e44e001731ef7a5u64,
             "工具表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
         // 父表指纹锚：覆盖基础 11 元 + 追加段，补上 `fp_tools` 对追加段 schema 漂移的静默盲区（新值随 `subagent_async` 的 `agent` 字段契约）。
         assert_eq!(
-            fp_parent, 0x6d2919152455df22u64,
+            fp_parent, 0x114693373906c453u64,
             "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
         );
 

@@ -6,29 +6,32 @@ const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
 用法：
   ys-agent                       启动交互式 TUI（默认）
   ys-agent -p <任务>              单次 print 模式（整回合跑完才输出正文）
+  ys-agent -j <任务>              JSON 事件模式（`--json` 的简写，逐行 Envelope）
   ys-agent --json <任务>          JSON 事件模式（逐行 Envelope）
   ys-agent --resume [<id>]        恢复既有会话（默认新会话；裸 --resume 列出候选并选择，
-                                        --resume <id> 指定会话 id 或文件路径）
+                                        --resume <id> 指定会话 id 或文件路径；简写 -r）
   ys-agent worktree <动词> …      create [name] | attach [name] | list | remove <name>
-                                        create / attach 可带 -p / --json / --resume；
+                                        简写：wt c|a|l|rm；长短可混用
+                                        create / attach 可带 -p / -j / -r；
                                         create 建完树即以新树为工作区启动
   ys-agent init                  生成 / 补齐 config.toml（只补缺失键，不覆盖已有值）
   ys-agent --help | -h | help     打印本帮助后退出（不读凭证、不建运行时）
   ys-agent --version              打印版本后退出
 
 公共 flag：
-  --config <path> 指定配置文件（默认 ~/.yushan/config.toml）；其余落点随它的父目录派生
-  --channel <name> 会话所属信道（由外部通道如 weixin 桥传入）
-  --model <name>  模型名（压过配置与会话 meta）
-  --debug         结构化执行日志（压过 [logging].debug）
-  --no-sandbox    关闭命令沙箱（压过配置的 sandbox 键，优先级最高）
-  --resume [<id>] 恢复既有会话；空格形态 <id>，旧的 `--resume=<id>` 已移除
-  --stats         把背压统计摘要写到 stderr（仅 `-p` / `--json` 的 flag 区）
-  -h              `--help` 的别名
-  --version       打印版本后退出（不读凭证、不建运行时）
-  --              终止 flag 解析：其后的全部 token 逐字当任务文本，本身不进文本。
-                  只在 -p / --json 的 flag 区（含 worktree create|attach 带二者的 flag 区）
-                  生效；worktree 的名字参数位置不接受 --
+  -c, --config <path> 指定配置文件（默认 ~/.yushan/config.toml）；其余落点随它的父目录派生
+      --channel <name> 会话所属信道（由外部通道如 weixin 桥传入）
+  -m, --model <name>  模型名（压过配置与会话 meta）
+  -d, --debug         结构化执行日志（压过 [logging].debug）
+  -n, --no-sandbox    关闭命令沙箱（压过配置的 sandbox 键，优先级最高）
+  -r, --resume [<id>] 恢复既有会话；空格形态 <id>，`--resume=<id>` / `-r=<id>` 已移除
+  -s, --stats         把背压统计摘要写到 stderr（仅 `-p` / `-j` 的 flag 区）
+  -a, --agent <name>  启动期指定角色（压过会话 meta，不写回 meta）
+  -h                  `--help` 的别名
+  --version           打印版本后退出（不读凭证、不建运行时）
+  --                  终止 flag 解析：其后的全部 token 逐字当任务文本，本身不进文本。
+                      只在 -p / -j 的 flag 区（含 worktree create|attach 带二者的 flag 区）
+                      生效；worktree 的名字参数位置不接受 --
 
 配置：~/.yushan/config.toml（TOML；`--config` 可换路径；旧 config.json 首次启动自动迁移）
   [providers.<name>]   api_base / api_key / model（凭证；`/login` 写入）

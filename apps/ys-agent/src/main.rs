@@ -191,6 +191,7 @@ impl Default for Flags {
 /// flag 表：每个 `--name` 只在这里登记一次，解析与报错文案都由此派生。
 struct FlagSpec {
     name: &'static str,
+    short: Option<&'static str>,
     /// 值占位符（`<path>` / `<name>`…）；布尔 flag 为空串。兼作缺值报错的文案。
     value: &'static str,
     /// 带 `<v>` 的 flag 由它取下一个 token；布尔 flag 传 `None`。
@@ -203,42 +204,49 @@ struct FlagSpec {
 const FLAG_TABLE: &[FlagSpec] = &[
     FlagSpec {
         name: "--stats",
+        short: Some("-s"),
         value: "",
         apply: |f, _| f.stats = true,
         takes_value: false,
     },
     FlagSpec {
         name: "--debug",
+        short: Some("-d"),
         value: "",
         apply: |f, _| f.debug = true,
         takes_value: false,
     },
     FlagSpec {
         name: "--no-sandbox",
+        short: Some("-n"),
         value: "",
         apply: |f, _| f.no_sandbox = true,
         takes_value: false,
     },
     FlagSpec {
         name: "--config",
+        short: Some("-c"),
         value: "<path>",
         apply: |f, v| f.config = v.map(PathBuf::from),
         takes_value: true,
     },
     FlagSpec {
         name: "--channel",
+        short: None,
         value: "<name>",
         apply: |f, v| f.channel = v.map(str::to_owned),
         takes_value: true,
     },
     FlagSpec {
         name: "--model",
+        short: Some("-m"),
         value: "<name>",
         apply: |f, v| f.model = v.map(str::to_owned),
         takes_value: true,
     },
     FlagSpec {
         name: "--agent",
+        short: Some("-a"),
         value: "<name>",
         apply: |f, v| f.agent = v.map(str::to_owned),
         takes_value: true,
@@ -249,10 +257,25 @@ const FLAG_TABLE: &[FlagSpec] = &[
 fn flag_names() -> String {
     FLAG_TABLE
         .iter()
-        .map(|s| s.name)
-        .chain(std::iter::once("--resume"))
+        .map(|s| match s.short {
+            Some(short) => format!("{short} / {}", s.name),
+            None => s.name.to_owned(),
+        })
+        .chain(std::iter::once("-r / --resume".to_owned()))
         .collect::<Vec<_>>()
         .join(" / ")
+}
+
+/// 按长名或短名查表。
+fn find_flag(token: &str) -> Option<&'static FlagSpec> {
+    FLAG_TABLE
+        .iter()
+        .find(|s| s.name == token || s.short == Some(token))
+}
+
+/// 报错里的规范长名（短名报错也指向长名，避免两套文案）。
+fn canonical_name(spec: &FlagSpec) -> &'static str {
+    spec.name
 }
 
 /// 剥离一段 flag 区（顺序无关，遇非 flag 即停）：遇到表外的 `-x` 一律停下来交给调用方——
@@ -273,7 +296,7 @@ fn scan_flags(
             break;
         }
         // `--resume` 是唯一的特例（值可选且取不取看后面还有没有 token），故留在表外。
-        if token == "--resume" {
+        if token == "--resume" || token == "-r" {
             let next = rest.get(idx + 1).filter(|t| !t.starts_with('-'));
             let eat = next.is_some() && (!resume_takes_trailing || idx + 2 < rest.len());
             if eat {
@@ -285,23 +308,21 @@ fn scan_flags(
             }
             continue;
         }
-        if token.starts_with("--resume=") {
-            return Err("--resume 改为空格形态：`--resume <id>`（不再支持 `=`）。\
+        if token.starts_with("--resume=") || token.starts_with("-r=") {
+            return Err("--resume / -r 改为空格形态：`--resume <id>`（不再支持 `=`）。\
                  例如：-p --resume 2026-10-07-abc \"任务\""
                 .into());
         }
-        let Some(spec) = FLAG_TABLE.iter().find(|s| s.name == token) else {
-            // `--name=value` 形态统一拒绝（改用空格形态）。
+        let Some(spec) = find_flag(token) else {
+            // `--name=value` / `-x=value` 形态统一拒绝（改用空格形态）。
             if let Some((name, _)) = token.split_once('=')
-                && FLAG_TABLE.iter().any(|s| s.name == name)
+                && let Some(spec) = find_flag(name)
             {
                 return Err(format!(
-                    "{name} 改为空格形态：`{name} {value}`（不再支持 `=`）",
-                    value = FLAG_TABLE
-                        .iter()
-                        .find(|s| s.name == name)
-                        .map(|s| s.value)
-                        .unwrap_or("<值>")
+                    "{} 改为空格形态：`{} {}`（不再支持 `=`）",
+                    canonical_name(spec),
+                    canonical_name(spec),
+                    spec.value
                 ));
             }
             break;
@@ -319,7 +340,9 @@ fn scan_flags(
             None => {
                 return Err(format!(
                     "{} 需要一个值：`{} {}`",
-                    spec.name, spec.name, spec.value
+                    canonical_name(spec),
+                    canonical_name(spec),
+                    spec.value
                 ));
             }
         }
@@ -328,7 +351,7 @@ fn scan_flags(
 }
 
 /// `--stats` 用在不支持它的模式下时的统一报错文案。
-const STATS_ONLY_PRINT: &str = "--stats 只对 -p / --json 有意义";
+const STATS_ONLY_PRINT: &str = "--stats / -s 只对 -p / -j 有意义";
 
 /// 合并首部 flag 与模式 flag 之后的 flag 区：后者 last-wins 覆盖 `--resume` / `--agent`，布尔 flag 取或。
 fn merge_flags(args: &mut Args, head: &Flags, tail: Flags) {
@@ -398,7 +421,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let (head, rest) = scan_flags(argv, false)?;
     let first = rest.first().map(String::as_str);
     // `--stats` 只对 `-p` / `--json` 有意义；其余模式（含裸交互式）一律拒。
-    if head.stats && !matches!(first, Some("-p" | "--json")) {
+    if head.stats && !matches!(first, Some("-p" | "--json" | "-j")) {
         return Err(STATS_ONLY_PRINT.into());
     }
 
@@ -444,8 +467,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }),
         "init" => parse_init_args(&rest[1..], &head),
         "-p" => parse_task_args(&rest[1..], false, &head),
-        "--json" => parse_task_args(&rest[1..], true, &head),
-        "worktree" => {
+        "--json" | "-j" => parse_task_args(&rest[1..], true, &head),
+        "worktree" | "wt" => {
             let mut args = parse_worktree(&rest[1..])?;
             args.debug |= head.debug;
             args.no_sandbox |= head.no_sandbox;
@@ -475,8 +498,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }),
         // 未知参数（含未知 flag 与裸词）：无子命令时不静默降级成交互式。
         other => Err(format!(
-            "未知参数：{other}（可用：-p [--stats] [--debug] [--no-sandbox] [--resume <id>] <任务> | --json ... | \
-             [worktree …] | init | help；公共 flag：{names}）",
+            "未知参数：{other}（可用：-p <任务> | -j <任务> | [worktree …] | init | help；公共 flag：{names}）",
             names = flag_names()
         )),
     }
@@ -525,13 +547,25 @@ fn new_interactive() -> Args {
     }
 }
 
+/// `parse_worktree` 的动词别名规范化：只映射名字，不改参数与行为。
+fn canonical_worktree_verb(verb: &str) -> &str {
+    match verb {
+        "c" => "create",
+        "a" => "attach",
+        "l" => "list",
+        "rm" => "remove",
+        other => other,
+    }
+}
+
 /// 解析 `worktree` 子命令：未知动词 / `create` 多参 / `remove` 缺名 ⇒ `Err`。
 fn parse_worktree(argv: &[String]) -> Result<Args, String> {
-    let Some(verb) = argv.first().map(String::as_str) else {
+    let Some(raw_verb) = argv.first().map(String::as_str) else {
         return Err(
             "worktree 需要一个动词：create [name] | attach [name] | list | remove <name>".into(),
         );
     };
+    let verb = canonical_worktree_verb(raw_verb);
     match verb {
         "list" => {
             if argv.len() > 1 {
@@ -554,7 +588,7 @@ fn parse_worktree(argv: &[String]) -> Result<Args, String> {
         // `create` / `attach` 同形：名参可选 + 模式 flag 区。
         "create" | "attach" => parse_worktree_binding(verb, &argv[1..]),
         other => Err(format!(
-            "未知的 worktree 动词：{other}（可用：create / attach / list / remove）"
+            "未知的 worktree 动词：{other}（可用：create / attach / list / remove；简写：c / a / l / rm）"
         )),
     }
 }
@@ -592,8 +626,8 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
         return Ok((Mode::Interactive, Flags::default()));
     };
     match first {
-        "-p" | "--json" => {
-            let json = first == "--json";
+        "-p" | "--json" | "-j" => {
+            let json = first != "-p";
             let (head, rest) = scan_flags(&tail[1..], true)?;
             let task = rest.join(" ");
             if task.is_empty() {
@@ -614,7 +648,7 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
             let (head, rest) = scan_flags(tail, true)?;
             if rest.len() == tail.len() {
                 return Err(format!(
-                    "worktree {verb} 只接受 -p / --json / {names} 与可选名字；未知参数：{f}",
+                    "worktree {verb} 只接受 -p / -j / {names} 与可选名字；未知参数：{f}",
                     names = flag_names()
                 ));
             }
@@ -630,7 +664,7 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
             Ok((Mode::Interactive, head))
         }
         other => Err(format!(
-            "worktree {verb} 只接受 -p / --json / {names} 与可选名字；未知参数：{other}",
+            "worktree {verb} 只接受 -p / -j / {names} 与可选名字；未知参数：{other}",
             names = flag_names()
         )),
     }
@@ -4616,29 +4650,40 @@ mod tests {
             "ys-agent",
             "-p <任务>",
             "--json <任务>",
+            "-j <任务>",
             "--resume [<id>]",
+            "-r, --resume",
             "--debug",
+            "-d, --debug",
             "--no-sandbox",
+            "-n, --no-sandbox",
             "--stats",
+            "-s, --stats",
             "--version",
-            "--              终止 flag 解析",
+            "--                  终止 flag 解析",
             "create",
             "attach",
             "list",
             "remove",
+            "wt c|a|l|rm",
         ] {
             assert!(text.contains(needle), "缺 {needle:?}：\n{text}");
         }
     }
 
-    /// 帮助文案：配置文件段名与三个新旗标都在，且不再提任何已删的 `YUSHAN_*` 环境变量。
+    /// 帮助文案：表中每个长短名都出现，配置段名齐全，且不再提已删的 `YUSHAN_*` 环境变量。
     #[test]
     fn help_text_lists_config_sections() {
         let text = help::help_text();
+        for spec in FLAG_TABLE {
+            assert!(text.contains(spec.name), "缺 {}：\n{text}", spec.name);
+            if let Some(short) = spec.short {
+                assert!(text.contains(short), "缺 {short}：\n{text}");
+            }
+        }
+        assert!(text.contains("-r, --resume"), "缺 -r, --resume");
         for needle in [
-            "--config <path>",
             "--channel <name>",
-            "--model <name>",
             "[providers.<name>]",
             "[websearch]",
             "[paths]",
@@ -5144,28 +5189,102 @@ mod tests {
             if spec.takes_value {
                 argv.push("v".to_string());
             }
-            let mut cases: Vec<(&str, Vec<String>)> = vec![("首部", argv.clone())];
-            let mut print = vec!["-p".to_string()];
-            print.extend(argv.clone());
-            print.push("task".to_string());
-            cases.push(("-p", print));
-            let mut init = vec!["init".to_string()];
-            init.extend(argv.clone());
-            cases.push(("init", init));
-            let mut wt = vec!["worktree".to_string(), "attach".to_string()];
-            wt.extend(argv.clone());
-            cases.push(("worktree attach", wt));
+            let short_argv = spec.short.map(|s| {
+                let mut v = vec![s.to_string()];
+                if spec.takes_value {
+                    v.push("v".to_string());
+                }
+                v
+            });
+            for (entry, argv) in std::iter::once(("首部·长名", argv.clone()))
+                .chain(short_argv.map(|a| ("首部·短名", a)))
+            {
+                let mut cases: Vec<(&str, Vec<String>)> = vec![(entry, argv.clone())];
+                let mut print = vec!["-p".to_string()];
+                print.extend(argv.clone());
+                print.push("task".to_string());
+                cases.push(("-p", print));
+                let mut init = vec!["init".to_string()];
+                init.extend(argv.clone());
+                cases.push(("init", init));
+                let mut wt = vec!["worktree".to_string(), "attach".to_string()];
+                wt.extend(argv.clone());
+                cases.push(("worktree attach", wt));
 
-            for (entry, case) in cases {
-                if let Err(err) = parse_args(&case) {
-                    assert!(
-                        !err.contains("未知参数"),
-                        "{entry} 把表里的 {} 当成未知了：{err}",
-                        spec.name
-                    );
+                for (entry, case) in cases {
+                    if let Err(err) = parse_args(&case) {
+                        assert!(
+                            !err.contains("未知参数"),
+                            "{entry} 把表里的 {} 当成未知了：{err}",
+                            spec.name
+                        );
+                    }
                 }
             }
         }
+    }
+
+    /// 短名与长名逐字段等价，四入口同权，且长短混用 last-wins。
+    #[test]
+    fn parse_short_flags_match_long_flags() {
+        let pairs: &[(&[&str], &[&str])] = &[
+            (&["-s", "-d", "-n", "-m", "m1", "-a", "r1", "-p", "hi"],
+                &["--stats", "--debug", "--no-sandbox", "--model", "m1", "--agent", "r1", "-p", "hi"]),
+            (&["-c", "/tmp/x/config.toml"], &["--config", "/tmp/x/config.toml"]),
+            (&["-r", "abc"], &["--resume", "abc"]),
+            (&["-j", "-s", "hi"], &["--json", "--stats", "hi"]),
+        ];
+        for (short, long) in pairs {
+            assert_eq!(
+                parse_args(&s(short)).unwrap(),
+                parse_args(&s(long)).unwrap(),
+                "短名 {short:?} 与长名 {long:?} 不等价"
+            );
+        }
+        let mixed = parse_args(&s(&["-p", "--model", "m1", "-m", "m2", "hi"])).unwrap();
+        assert_eq!(mixed.model.as_deref(), Some("m2"));
+        assert_eq!(mixed.mode, Mode::Print("hi".into()));
+    }
+
+    /// 短名的边界：不支持组合、紧贴值、`=` 形态；`--` 后文本逐字保留。
+    /// `scan_flags` 遇到未知 `-x` 即停：`-c/path` 不当 flag，原样落进任务文本。
+    #[test]
+    fn parse_short_flags_reject_compound_equals_and_attached_values() {
+        assert!(parse_args(&s(&["-ds"])).is_err());
+        let attached = parse_args(&s(&["-p", "-c/tmp/x/config.toml", "hi"])).unwrap();
+        assert!(attached.config.is_none());
+        assert_eq!(attached.mode, Mode::Print("-c/tmp/x/config.toml hi".into()));
+        for token in ["-c=/tmp/x", "-m=m1", "-r=abc", "-s=true"] {
+            let err = parse_args(&s(&["-p", token, "hi"])).unwrap_err();
+            assert!(err.contains("空格形态"), "{token} 报错不合预期：{err}");
+        }
+        let args = parse_args(&s(&["-p", "-s", "--", "-s"])).unwrap();
+        assert!(args.stats);
+        assert_eq!(args.mode, Mode::Print("-s".into()));
+        assert!(parse_args(&s(&["-s"])).unwrap_err().contains("-p / -j"));
+    }
+
+    /// `wt` 与 `c`/`a`/`l`/`rm` 是纯别名，与长形态逐字段一致，长短可混用。
+    #[test]
+    fn parse_worktree_aliases_match_long_forms() {
+        let pairs: &[(&[&str], &[&str])] = &[
+            (&["wt", "l"], &["worktree", "list"]),
+            (&["wt", "c", "feat"], &["worktree", "create", "feat"]),
+            (&["wt", "a", "feat", "-p", "hi"], &["worktree", "attach", "feat", "-p", "hi"]),
+            (&["wt", "rm", "feat"], &["worktree", "remove", "feat"]),
+            (&["worktree", "c", "feat", "-n"], &["wt", "create", "feat", "--no-sandbox"]),
+        ];
+        for (alias, long) in pairs {
+            assert_eq!(
+                parse_args(&s(alias)).unwrap(),
+                parse_args(&s(long)).unwrap(),
+                "别名 {alias:?} 与长形态 {long:?} 不等价"
+            );
+        }
+        assert!(parse_args(&s(&["wt", "l", "extra"])).is_err());
+        assert!(parse_args(&s(&["wt", "rm"])).is_err());
+        let err = parse_args(&s(&["wt", "c", "--nope"])).unwrap_err();
+        assert!(err.contains("worktree create"), "应只呈现规范动词：{err}");
     }
 
     /// N2：报错文案里的 flag 清单由表生成（改表即改文案，不会自相矛盾）。
@@ -5174,8 +5293,11 @@ mod tests {
         let listed = flag_names();
         for spec in FLAG_TABLE {
             assert!(listed.contains(spec.name), "{} 不在清单里", spec.name);
+            if let Some(short) = spec.short {
+                assert!(listed.contains(short), "{short} 不在清单里");
+            }
         }
-        assert!(listed.contains("--resume"), "--resume 必须在清单里");
+        assert!(listed.contains("-r / --resume"), "--resume 必须在清单里");
         let err = parse_args(&s(&["--nope"])).unwrap_err();
         assert!(
             err.contains(&listed),

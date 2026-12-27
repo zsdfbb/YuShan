@@ -1295,9 +1295,14 @@ span 级 `fg` 覆写成 `palette.fg`，那样判据对代码行与正文同样�
 
 ### 15.1 开关与文件
 
-- `--debug` 在 TUI 首部 flag 区与 `-p` / `--json` 模式 flag 之后都可出现，与
-  `--stats` / `--resume` **顺序无关**（`scan_flags` 表驱动单一循环，重复 last-wins）。
+- `--debug` / `-d` 在 TUI 首部 flag 区与 `-p` / `--json` / `-j` 模式 flag 之后都可出现，与
+  `--stats` / `-s` / `--resume` / `-r` **顺序无关**（`scan_flags` 表驱动单一循环，重复 last-wins）。
   任务文本一旦开始就不再剥离（`-p "任务 --debug"` 的文本逐字保留）。
+- CLI 短名（`FLAG_TABLE` 为单一真值，长短等价，值一律空格分隔，不支持组合短 flag 与 `=` 形态）：
+  `-j`=`--json`、`-r`=`--resume [<id>]`、`-c`=`--config <path>`、`-m`=`--model <name>`、
+  `-s`=`--stats`、`-n`=`--no-sandbox`、`-d`=`--debug`、`-a`=`--agent <name>`；
+  `--channel` / `--version` / `--help` 不设新简写（`-h` 已是 `--help` 别名）。
+  见 `docs/arch/cli-short-flags/context.md`。
 - `[logging].debug` 缺省 **`true`**（默认开启）；`--debug` 旗标仍被解析器接受且**优先**（旗标开 ⇒ 开）。
   `[logging].debug_args` 控制工具参数摘要档位（`none` / `head` / `full`，默认 `head`）。
 - 文件：`logging::resolve_log_dir()` 一次解析出 `path + source`，随后 sweep、初始 sink 与

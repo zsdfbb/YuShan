@@ -104,8 +104,12 @@ enum Mode {
     Json(String),
     /// 交互式 TUI：真正的 UI 在 `ys-tui-coding`（独立 crate），本 crate 只接线。
     Interactive,
-    /// 打印帮助文档后退出（`--help` / `-h` / `help`）。
+    /// 打印帮助文档后退出（`--help` / `-h` / `help`，含子命令帮助）。
     Help,
+    /// `worktree` 子命令帮助：`worktree [--help|help] [verb ...]` 或 `worktree <verb> --help`。
+    WorktreeHelp,
+    /// `init` 子命令帮助：`init --help` / `init -h` / `init help`。
+    InitHelp,
     /// 打印版本后退出（`--version`，无 `-V` 别名）：一行 `<bin> <version>` 走 stdout，不读凭证、不建 debug sink 与 runtime。
     Version,
     /// `init`：生成 / 补齐 `config.toml`（只补缺失键，不覆盖已有值）；默认启动流程**不**执行。
@@ -506,8 +510,14 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
 
 /// `init` 子命令：只接受公共 flag（`--config <path>` 等），不接受任务文本。
 fn parse_init_args(rest: &[String], head: &Flags) -> Result<Args, String> {
+    if is_help_token(rest.first().map(String::as_str).unwrap_or("")) {
+        return Ok(init_help_args());
+    }
     let (tail, leftover) = scan_flags(rest, true)?;
     if let Some(extra) = leftover.first() {
+        if is_help_token(extra.as_str()) {
+            return Ok(init_help_args());
+        }
         return Err(format!(
             "init 不接受参数：{extra}（可用：init [--config <path>]）"
         ));
@@ -547,6 +557,27 @@ fn new_interactive() -> Args {
     }
 }
 
+/// `help` / `--help` / `-h`：顶层与子命令位置共用。
+fn is_help_token(token: &str) -> bool {
+    matches!(token, "help" | "--help" | "-h")
+}
+
+/// `worktree` 帮助早退参数（不建树、不读凭证）。
+fn worktree_help_args() -> Args {
+    Args {
+        mode: Mode::WorktreeHelp,
+        ..new_interactive()
+    }
+}
+
+/// `init` 帮助早退参数（不写配置）。
+fn init_help_args() -> Args {
+    Args {
+        mode: Mode::InitHelp,
+        ..new_interactive()
+    }
+}
+
 /// `parse_worktree` 的动词别名规范化：只映射名字，不改参数与行为。
 fn canonical_worktree_verb(verb: &str) -> &str {
     match verb {
@@ -560,15 +591,24 @@ fn canonical_worktree_verb(verb: &str) -> &str {
 
 /// 解析 `worktree` 子命令：未知动词 / `create` 多参 / `remove` 缺名 ⇒ `Err`。
 fn parse_worktree(argv: &[String]) -> Result<Args, String> {
+    if is_help_token(argv.first().map(String::as_str).unwrap_or("")) {
+        return Ok(worktree_help_args());
+    }
     let Some(raw_verb) = argv.first().map(String::as_str) else {
         return Err(
-            "worktree 需要一个动词：create [name] | attach [name] | list | remove <name>".into(),
+            "worktree 需要一个动词：create [name] | attach [name] | list | remove <name> | help".into(),
         );
     };
     let verb = canonical_worktree_verb(raw_verb);
+    if is_help_token(verb) {
+        return Ok(worktree_help_args());
+    }
     match verb {
         "list" => {
             if argv.len() > 1 {
+                if is_help_token(argv[1].as_str()) {
+                    return Ok(worktree_help_args());
+                }
                 return Err("worktree list 不接受参数".into());
             }
             Ok(Args {
@@ -580,6 +620,9 @@ fn parse_worktree(argv: &[String]) -> Result<Args, String> {
             let Some(name) = argv.get(1).filter(|_| argv.len() == 2) else {
                 return Err("worktree remove 需要一个名字：worktree remove <name>".into());
             };
+            if is_help_token(name.as_str()) {
+                return Ok(worktree_help_args());
+            }
             Ok(Args {
                 worktree: Some(WorktreeCmd::Remove(name.clone())),
                 ..new_interactive()
@@ -588,7 +631,7 @@ fn parse_worktree(argv: &[String]) -> Result<Args, String> {
         // `create` / `attach` 同形：名参可选 + 模式 flag 区。
         "create" | "attach" => parse_worktree_binding(verb, &argv[1..]),
         other => Err(format!(
-            "未知的 worktree 动词：{other}（可用：create / attach / list / remove；简写：c / a / l / rm）"
+            "未知的 worktree 动词：{other}（可用：create / attach / list / remove / help；简写：c / a / l / rm）"
         )),
     }
 }
@@ -597,9 +640,13 @@ fn parse_worktree(argv: &[String]) -> Result<Args, String> {
 fn parse_worktree_binding(verb: &str, rest: &[String]) -> Result<Args, String> {
     let (name, tail) = match rest.first().map(String::as_str) {
         None => (None, &rest[0..]),
+        Some(s) if is_help_token(s) => return Ok(worktree_help_args()),
         Some(s) if s.starts_with('-') && s != "-" => (None, rest),
         Some(_) => (Some(rest[0].clone()), &rest[1..]),
     };
+    if is_help_token(tail.first().map(String::as_str).unwrap_or("")) {
+        return Ok(worktree_help_args());
+    }
     let (mode, head) = parse_mode_tail(tail, verb)?;
     let worktree = if verb == "create" {
         WorktreeCmd::Create(name)
@@ -625,6 +672,9 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
     let Some(first) = tail.first().map(String::as_str) else {
         return Ok((Mode::Interactive, Flags::default()));
     };
+    if is_help_token(first) {
+        return Ok((Mode::WorktreeHelp, Flags::default()));
+    }
     match first {
         "-p" | "--json" | "-j" => {
             let json = first != "-p";
@@ -651,6 +701,9 @@ fn parse_mode_tail(tail: &[String], verb: &str) -> Result<(Mode, Flags), String>
                     "worktree {verb} 只接受 -p / -j / {names} 与可选名字；未知参数：{f}",
                     names = flag_names()
                 ));
+            }
+            if is_help_token(rest.first().map(String::as_str).unwrap_or("")) {
+                return Ok((Mode::WorktreeHelp, head));
             }
             if !rest.is_empty() {
                 return Err(format!(
@@ -3486,33 +3539,43 @@ fn build_factory(
     (factory, memory)
 }
 
-/// help / version / init 三个纯打印或本地写盘模式：在 `parse_args` 之后早退 ⇒ 不建 runtime、不读凭证、不进 TUI，且无凭证也能跑。
+/// help / version / init / 子命令帮助：在 `parse_args` 之后早退 ⇒ 不建 runtime、不读凭证、不进 TUI，且无凭证也能跑。
 fn print_early_mode(mode: &Mode, config: Option<&Path>) {
-    if let Mode::Help = mode {
-        println!("{}", help::help_text());
-        // 走进程退出的唯一落点：此时 debug sink 尚未建立，`None` 分支零副作用。
-        exit_with_debug(&mut None, 0);
-    }
-    // version 同样是纯打印、同一落点：恰好一行 `<bin> <version>` 走 stdout，无凭证也能跑、不留下日志文件。
-    if let Mode::Version = mode {
-        println!(
-            "{}",
-            concat!(env!("CARGO_BIN_NAME"), " ", env!("CARGO_PKG_VERSION"))
-        );
-        exit_with_debug(&mut None, 0);
-    }
-    if let Mode::Init = mode {
-        let path = ys_config::ConfigPaths::resolve(config).config;
-        match init::run(&path) {
-            Ok(report) => {
-                print_init_report(&report);
-                exit_with_debug(&mut None, 0);
-            }
-            Err(e) => {
-                eprintln!("init failed: {e}");
-                exit_with_debug(&mut None, 1);
+    match mode {
+        Mode::Help => {
+            println!("{}", help::help_text());
+            // 走进程退出的唯一落点：此时 debug sink 尚未建立，`None` 分支零副作用。
+            exit_with_debug(&mut None, 0);
+        }
+        Mode::WorktreeHelp => {
+            println!("{}", help::subcommand_help_text("worktree"));
+            exit_with_debug(&mut None, 0);
+        }
+        Mode::InitHelp => {
+            println!("{}", help::subcommand_help_text("init"));
+            exit_with_debug(&mut None, 0);
+        }
+        Mode::Version => {
+            println!(
+                "{}",
+                concat!(env!("CARGO_BIN_NAME"), " ", env!("CARGO_PKG_VERSION"))
+            );
+            exit_with_debug(&mut None, 0);
+        }
+        Mode::Init => {
+            let path = ys_config::ConfigPaths::resolve(config).config;
+            match init::run(&path) {
+                Ok(report) => {
+                    print_init_report(&report);
+                    exit_with_debug(&mut None, 0);
+                }
+                Err(e) => {
+                    eprintln!("init failed: {e}");
+                    exit_with_debug(&mut None, 1);
+                }
             }
         }
+        _ => {}
     }
 }
 
@@ -4150,7 +4213,9 @@ fn dispatch_mode(
             )?;
         }
         // `main` 在 `parse_args` 之后立即打印并退出，不应到达此处。
-        Mode::Help => unreachable!("Help 已由 main 提前处理，不应到达此处"),
+        Mode::Help | Mode::WorktreeHelp | Mode::InitHelp => {
+            unreachable!("Help 已由 main 提前处理，不应到达此处")
+        }
         Mode::Version => unreachable!("Version 已由 main 提前处理，不应到达此处"),
         Mode::Init => unreachable!("Init 已由 main 提前处理，不应到达此处"),
     }
@@ -4533,8 +4598,11 @@ mod tests {
             parse_args(&s(&["--json", "--help", "me"])).unwrap().mode,
             Mode::Json("--help me".into())
         );
-        // worktree 子命令不认 help：`--help` 是以 `-` 开头的名参 ⇒ 既有校验报错
-        assert!(parse_args(&s(&["worktree", "--help"])).is_err());
+        // worktree 子命令认 help：`--help` / `-h` / `help` 早退打印子命令帮助
+        assert_eq!(
+            parse_args(&s(&["worktree", "--help"])).unwrap().mode,
+            Mode::WorktreeHelp
+        );
         // 首部 flag 区之后才出现 help ⇒ 仍按首 token 之前的 flag 语义解析
         assert_eq!(
             parse_args(&s(&["--debug", "--help"])).unwrap().mode,
@@ -5103,6 +5171,57 @@ mod tests {
         assert!(parse_args(&s(&["worktree"])).is_err());
         assert!(parse_args(&s(&["worktree", "remove"])).is_err());
         assert!(parse_args(&s(&["worktree", "list", "extra"])).is_err());
+    }
+
+    /// `worktree` / `init` 子命令 help：三种触发形态 + 别名 + 动词后位置，且早退不写盘。
+    #[test]
+    fn parse_subcommand_help_forms() {
+        for prefix in ["worktree", "wt"] {
+            for suffix in [
+                vec!["--help"],
+                vec!["-h"],
+                vec!["help"],
+                vec!["create", "--help"],
+                vec!["attach", "-h"],
+                vec!["list", "help"],
+                vec!["remove", "--help"],
+                vec!["c", "--help"],
+                vec!["create", "feat", "--debug", "--help"],
+            ] {
+                let mut argv = vec![prefix.to_owned()];
+                argv.extend(suffix.iter().map(|s| (*s).to_owned()));
+                assert_eq!(
+                    parse_args(&argv).unwrap().mode,
+                    Mode::WorktreeHelp,
+                    "argv = {argv:?}"
+                );
+            }
+        }
+        for argv in [
+            s(&["init", "--help"]),
+            s(&["init", "-h"]),
+            s(&["init", "help"]),
+            s(&["init", "--config", "/tmp/x/config.toml", "--help"]),
+        ] {
+            assert_eq!(
+                parse_args(&argv).unwrap().mode,
+                Mode::InitHelp,
+                "argv = {argv:?}"
+            );
+        }
+        // help 不是合法工作树名 / 任务文本：命中帮助早退而非建树。
+        assert_eq!(
+            parse_args(&s(&["worktree", "create", "help"]))
+                .unwrap()
+                .mode,
+            Mode::WorktreeHelp
+        );
+        assert_eq!(
+            parse_args(&s(&["worktree", "attach", "--debug", "help"]))
+                .unwrap()
+                .mode,
+            Mode::WorktreeHelp
+        );
     }
 
     /// `worktree create` 与 `attach` 同形：首 token 是 flag 即视为无名 ⇒ `create -p "任务"` 是「自动命名 + 单次回合」。

@@ -195,7 +195,9 @@ ys-agent -p [flags] <任务>         单次 print
 ys-agent -j|--json [flags] <任务>  JSON 事件
 ys-agent -r|--resume [<id>]        恢复会话（裸 = 列表选择）
 ys-agent wt|worktree <动词> …     见下一节（动词简写 c / a / l / rm）
+ys-agent worktree --help            打印 worktree 子命令帮助后退出
 ys-agent init                      生成 / 补齐配置文件（只补缺失键，不覆盖已有值）
+ys-agent init --help               打印 init 子命令帮助后退出
 ys-agent --help | -h | help       打印帮助后退出（不读凭证、不建运行时）
 ys-agent --version                打印版本后退出（不读凭证、不建运行时）
 ```
@@ -244,7 +246,11 @@ $ ys-agent worktree attach feat-a          # 在既有树里启动（可配 -p /
 $ ys-agent wt a feat-a -p "继续做"
 $ ys-agent worktree remove feat-a          # 删树（分支保留）
 $ ys-agent wt rm feat-a
+$ ys-agent worktree --help                 # 子命令帮助（wt / help / -h 同；动词后也可）
 ```
+
+`worktree` 子命令帮助支持 `worktree|wt [--help|-h|help]` 与 `worktree <动词> --help` 两种位置，
+早退打印、不读凭证、不建树；`init --help` 同样打印 init 子命令帮助且不写配置。
 
 `worktree` 可简写为 `wt`，动词 `create` / `attach` / `list` / `remove` 可分别简写为
 `c` / `a` / `l` / `rm`，长短可任意混用；只做名字映射，参数与行为完全一致。

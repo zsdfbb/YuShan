@@ -114,7 +114,7 @@ impl WinSandbox {
 
         // ACL 授予：读根给只读，写根再追加写权限（写根必须先可读）。
         // 两个循环共用一份 `granted`：失败时按它回滚已授出的 ACE，Drop 也靠它撤销。
-        let granted = std::sync::Mutex::new(std::collections::HashSet::new());
+        let granted = std::sync::Mutex::new(std::collections::HashSet::<PathBuf>::new());
         {
             let mut g = granted.lock().unwrap_or_else(|e| e.into_inner());
             for (paths, perm, what) in [

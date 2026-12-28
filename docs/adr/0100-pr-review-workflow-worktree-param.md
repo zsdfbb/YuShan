@@ -46,16 +46,16 @@ accepted ｜ 设计：[`docs/arch/pr-review-workflow/design.md`](../arch/pr-revi
    `git worktree add -b` 要求分支不存在 —— 撞上会 `fatal: 一个名为 'worktree-pr-<N>' 的分支已经存在`
    （实测，`prune` 救不了）。这一支改用不带 `-b` 的 `git worktree add <落点> worktree-<name>`（实测可用）。
 
-4. **审核与合入拆成两个 skill**：`/review-pr <N>` 只做到审核与快测通过、**停在待合入**（主线与远端一字不动）；
-   `/merge-pr <N>` 才 squash 合入、再审核、完整门、推送。后者带 `disable-model-invocation: true` ——
+4. **审核与合入拆成两个 skill**：`/pr-review <N>` 只做到审核与快测通过、**停在待合入**（主线与远端一字不动）；
+   `/pr-merge <N>` 才 squash 合入、再审核、完整门、推送。后者带 `disable-model-invocation: true` ——
    它**不进系统提示的 skill 目录段**（`catalogue` 只排 `model_visible == true` 的条目，`skills.rs:250`），
-   但用户敲 `/merge-pr` 仍能展开（`expand_invocation` 只查 `user_invocable`，`skills.rs:371`）。
+   但用户敲 `/pr-merge` 仍能展开（`expand_invocation` 只查 `user_invocable`，`skills.rs:371`）。
    「合入要人类发话」由此成为**机制**而不是提示词里的叮嘱。
-   `merge-pr` 的每一步先做前置检查再动不可逆动作：第 0 步 `git status --porcelain` 非空就停（否则 `2c` / `2e`
+   `pr-merge` 的每一步先做前置检查再动不可逆动作：第 0 步 `git status --porcelain` 非空就停（否则 `2c` / `2e`
    的 `git reset --hard` 会抹掉主线上已改未提交的文件，实测；`git commit` 还会把别人的改动一并提交）。
 
 5. **`.gitignore` 加 `.yushan/memory/`** —— `.yushan/skills/` 入库后 `.yushan/` 成了已跟踪目录，
-   `remember project` 写的 `.yushan/memory/MEMORY.md` 会永远是一个未跟踪文件，把 `merge-pr` 要求的
+   `remember project` 写的 `.yushan/memory/MEMORY.md` 会永远是一个未跟踪文件，把 `pr-merge` 要求的
    「工作区干净」挡死。ADR-0099 定过「不忽略 `.yushan/memory/`」，那是 `.yushan/` 整体未入库的前提；
    这里前提变了，故改口。
 
@@ -78,13 +78,13 @@ accepted ｜ 设计：[`docs/arch/pr-review-workflow/design.md`](../arch/pr-revi
   `canonicalize` 包含性复核、分支核对、写根只含该树。改 `validate_name` / `path_for` 就等于开了宿主任意路径建树。
 - **模型漏带 `worktree` 入参就会改主线**（`git reset --hard FETCH_HEAD` 在主仓）。这是提示词层的
   「把手」而不是护栏，处置只有回显里留一行 note + `git reflog` 可追。
-- **「合入要人类发话」是把手不是护栏**：`merge-pr` 不进模型目录，但模型侧 `bash` 仍是通用 shell，
+- **「合入要人类发话」是把手不是护栏**：`pr-merge` 不进模型目录，但模型侧 `bash` 仍是通用 shell，
   它理论上能自己跑 `git merge` / `git push`。要硬拦得在 `ApprovalHandler` 上按命令判（本次不做，
   那是 `docs/arch/dynamic-authorization/` 的事）。
 - **树沙箱对主仓 `.git` 有 rw**（commondir 是两棵树共享的，树里的 `git add`/`fetch` 必须写它）⇒ 树里的
   命令理论上能 `git commit` 到主线分支。OS 层拦不住，靠 skill 不写主线 + 事后 review。
 - **`bash_bg` 只在交互模式挂载**（`apps/ys-agent/src/main.rs:3954`）⇒ `-p` / `--json` 下完整门这一步
-  跑不了，`merge-pr` 第 5 步停下报告。合入本来就需要人在场，接受。
+  跑不了，`pr-merge` 第 5 步停下报告。合入本来就需要人在场，接受。
 - **完整门 29.3 分钟**（实测）对 `bash_bg` 的 3600s 寿命上限余量约 1840s。机器慢于基准的退路是
   拆两段或调 `BgLimits::max_timeout`（`apps/ys-agent/src/main.rs:3955` 一处）。
 

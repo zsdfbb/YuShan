@@ -12,7 +12,7 @@
 
 1. `ys-tool` 一个单方法同步 trait `WorktreeResolver`（树名 → 已校验且存在的落点）+ `tools-basic` 一个 `Exec::for_workspace`（换写根）。
 2. `bash` 工具加**可选入参 `worktree`**：每次带它的调用单造一份 `Exec`，写根 = 该树；不改会话工作区。
-3. 两个项目级 skill：`review-pr`（审到待合入、不合入）与 `merge-pr`（带 `disable-model-invocation: true`，只有用户敲 `/merge-pr` 才展开）。
+3. 两个项目级 skill：`pr-review`（审到待合入、不合入）与 `pr-merge`（带 `disable-model-invocation: true`，只有用户敲 `/pr-merge` 才展开）。
 
 ## 设计
 
@@ -39,7 +39,7 @@
   - 否则 ⇒ `worktree::create`；失败则若本次刚建出落点，用 `worktree::remove(..., force=true)` 清掉再报错。
   - `apps/ys-agent/src/worktree.rs` 里的 `branch_exists` / `is_stale_registration` / `create_error_hint` 是私有函数：`HostWorktrees` 在另一个模块里 ⇒ 要么在用得上的那几条上把 `worktree.rs` 的辅助函数放开到 `pub(crate)`，要么在 `worktree.rs` 里加一个 `pub(crate) fn recreate_on_branch(repo, name) -> Result<Entry, WorktreeError>`。**选后者**（把 `git worktree add` 的调用留在 `worktree.rs` —— 它是全仓唯一 spawn `git` 的模块，模块头已写明）。
 - **装配注入**：父子两表同一份 resolver。注入点三处：`plugin_assembly.rs:71` 的 `BasicPluginInputs`、`toolset.rs` 的 `flatten_tools`（`BasicPluginInputs` 那处）与 `assembly.rs:534` 原位替换 `bash` 时重建 `BashTool` 的那处（**漏了它会丢掉 resolver**，父表就白注了）。resolver 由 `AgentFactory::build_role_with_catalogue` 按当前 workspace 现造，随 `Probe` 传下去（`Probe` 已 `Clone`，`Arc<dyn WorktreeResolver>` 可 Clone；缓存键不变）。
-- **两个 skill 与两行文本**：`.yushan/skills/{review-pr,merge-pr}/SKILL.md` 正文照 design.md §1.2 的全文逐字落盘（含 F1–F4 的修法：`0a git fetch origin`、主线名兜底、`merge-pr` 0a `git status --porcelain`）；`.gitignore` 加 `.yushan/memory/`；`CONTRIBUTING.md` 的「PR 合入与署名」小节补「一律 squash」与「合入由人发话」两句。仓库当前**没有** `.yushan/` 目录 —— 新建。
+- **两个 skill 与两行文本**：`.yushan/skills/{pr-review,pr-merge}/SKILL.md` 正文照 design.md §1.2 的全文逐字落盘（含 F1–F4 的修法：`0a git fetch origin`、主线名兜底、`pr-merge` 0a `git status --porcelain`）；`.gitignore` 加 `.yushan/memory/`；`CONTRIBUTING.md` 的「PR 合入与署名」小节补「一律 squash」与「合入由人发话」两句。仓库当前**没有** `.yushan/` 目录 —— 新建。
 
 ## 涉及文件
 
@@ -53,7 +53,7 @@
 - 修改: `apps/ys-agent/src/main.rs`（`mod worktree_resolver;`）
 - 修改: `apps/ys-agent/src/assembly.rs`、`apps/ys-agent/src/toolset.rs`、`apps/ys-agent/src/plugin_assembly.rs`
 - 修改: `apps/ys-agent/src/skills.rs`（只加测试）
-- 新增: `.yushan/skills/review-pr/SKILL.md`、`.yushan/skills/merge-pr/SKILL.md`
+- 新增: `.yushan/skills/pr-review/SKILL.md`、`.yushan/skills/pr-merge/SKILL.md`
 - 修改: `.gitignore`（加 `.yushan/memory/`）、`CONTRIBUTING.md`
 - 新增: `apps/ys-agent/tests/pr_workflow_repo_docs.rs`
 
@@ -98,7 +98,7 @@
 
 #### N8: 两个 skill 的机制性质（M9 / M10 / M10b）
 
-- **验收方法**: `cargo test -p ys-agent --test pr_workflow_repo_docs` + `cargo test -p ys-agent --bin ys-agent -- skills` 通过：① `review-pr/SKILL.md` 的**每条 `command=` 行**不含 `git merge` / `git push` / `git commit`（不按整篇子串判：正文有 `git merge-base` 与一句「不执行 `git merge` …」） ② `merge-pr/SKILL.md` 的 frontmatter 有 `disable-model-invocation: true` ⇒ 扫仓库根 `.yushan/skills` 得到的 `catalogue.lines` 里**没有** `merge-pr` 那一行，但 `entries` 里有，且 `expand_invocation("/merge-pr 42", …)` 返回 `Some` ③ `merge-pr` 正文含 `git status --porcelain`（早检查）与 `verify.sh`（完整门）。
+- **验收方法**: `cargo test -p ys-agent --test pr_workflow_repo_docs` + `cargo test -p ys-agent --bin ys-agent -- skills` 通过：① `pr-review/SKILL.md` 的**每条 `command=` 行**不含 `git merge` / `git push` / `git commit`（不按整篇子串判：正文有 `git merge-base` 与一句「不执行 `git merge` …」） ② `pr-merge/SKILL.md` 的 frontmatter 有 `disable-model-invocation: true` ⇒ 扫仓库根 `.yushan/skills` 得到的 `catalogue.lines` 里**没有** `pr-merge` 那一行，但 `entries` 里有，且 `expand_invocation("/pr-merge 42", …)` 返回 `Some` ③ `pr-merge` 正文含 `git status --porcelain`（早检查）与 `verify.sh`（完整门）。
 - **优先级**: 必测（变异靶：去掉 frontmatter 键 ⇒ ② 红）
 
 #### N9: 两行配套文本
@@ -108,7 +108,7 @@
 
 #### N10: `-p` 模式没有 `bash_bg`（完整门分支可达）
 
-- **验收方法**: 既有 `apps/ys-agent/src/toolset.rs` 的 `-p` 表断言确认 `bash_bg` 只在交互模式挂载；`merge-pr` 正文里写明「没有 `bash_bg` ⇒ 停在第 5 步不 push」。
+- **验收方法**: 既有 `apps/ys-agent/src/toolset.rs` 的 `-p` 表断言确认 `bash_bg` 只在交互模式挂载；`pr-merge` 正文里写明「没有 `bash_bg` ⇒ 停在第 5 步不 push」。
 - **优先级**: 可推迟
 
 ### 护栏（防止既有行为回归）
@@ -156,4 +156,4 @@
 - **`apps/ys-agent/src/worktree.rs:334 list()` 只返回「本仓子树下的直接子目录」**：解析时要用同一份 `list` 而不是自己扫盘。
 - **名字以 `-` 开头**：`validate_name` 放行、`path_for` 会算成相对路径 —— 必须在 `HostWorktrees` 里挡掉。
 - **`~/.cargo` 不进 Linux 写根**（D5）：不碰 `build_config` 的规则集，只在 `for_workspace` 里换 workspace。
-- **不合入、不推送**：本次只做工具 + skill 文本，不自动跑 `/merge-pr`（那要用户敲）。
+- **不合入、不推送**：本次只做工具 + skill 文本，不自动跑 `/pr-merge`（那要用户敲）。

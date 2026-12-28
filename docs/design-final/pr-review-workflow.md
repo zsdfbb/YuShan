@@ -11,7 +11,7 @@
 ## 一句话
 
 `bash` 多一个可选入参 `worktree`：给了它，这次调用就在一棵**受管 worktree** 里跑（写根 = 该树，不改会话工作区）；
-不给就与以前逐字节相同。配套两个项目级 skill：`/review-pr <N>` 审到待合入即止，`/merge-pr <N>` 才合入与推送
+不给就与以前逐字节相同。配套两个项目级 skill：`/pr-review <N>` 审到待合入即止，`/pr-merge <N>` 才合入与推送
 （后者带 `disable-model-invocation: true` ⇒ **不进系统提示的 skill 目录段**，只有用户敲才展开）。
 
 ## 1. 交付物
@@ -31,8 +31,8 @@
 | `apps/ys-agent/src/assembly.rs` | 父表 `bash` 原位替换时 `.with_worktrees(...)` | 改 |
 | `apps/ys-agent/src/skills.rs` | 只加 1 条用例（M10，扫仓库根 `.yushan/skills`） | 改 |
 | `apps/ys-agent/tests/pr_workflow_repo_docs.rs` | 6 条纯文本回归（90 行） | ✅ 新建 |
-| `.yushan/skills/review-pr/SKILL.md` | 62 行；5 步，**不含合入** | ✅ 新建 |
-| `.yushan/skills/merge-pr/SKILL.md` | 92 行；7 步；frontmatter 带 `disable-model-invocation: true` | ✅ 新建 |
+| `.yushan/skills/pr-review/SKILL.md` | 62 行；5 步，**不含合入** | ✅ 新建 |
+| `.yushan/skills/pr-merge/SKILL.md` | 92 行；7 步；frontmatter 带 `disable-model-invocation: true` | ✅ 新建 |
 | `.gitignore` | 加 `.yushan/memory/`（改 ADR-0099 的口径） | 改 |
 | `CONTRIBUTING.md` | 「PR 合入与署名」小节加「一律 squash」与「合入由人发话」两句 | 改 |
 
@@ -90,7 +90,7 @@ branch_exists(worktree-<name>)? ⇒ recreate_on_branch（不带 -b）: create
 ## 3. 与 design 的分歧（as-built 记）
 
 1. **design §3 建树流程图补了一支**：原图写「登记在且 branch 相符 ⇒ 复用」，实际实现多一道「**且落点目录在**」；目录不在（陈旧登记）时**不复用**，落到重建支（`recreate_on_branch` 自带 `is_stale_registration` + prune 重试）。design 已按此改写。
-2. **design §4 的 M9 判据改为按 `command=` 行**：`review-pr` 正文里既有 `git merge-base` 又有一句「不执行 `git merge` …」，整篇子串判必红。design 已改。
+2. **design §4 的 M9 判据改为按 `command=` 行**：`pr-review` 正文里既有 `git merge-base` 又有一句「不执行 `git merge` …」，整篇子串判必红。design 已改。
 3. **U5 的落点与 design-plan 初稿不同**：`apps/ys-agent` 只有 bin、没有 lib ⇒ 集成测试**不能** `use` 内部模块。`pr_workflow_docs.rs` + `pr_workflow_toolset.rs` 改成 `tests/pr_workflow_repo_docs.rs`（纯文件文本）+ `src/skills.rs` 的 `#[cfg(test)]`（要调 `scan` / `catalogue` / `expand_invocation` 的那条）。装配断言（父表 18 / 子表 11 / `-p` 无 `bash_bg` / schema 有 `worktree`）由 U2 在 `toolset.rs` 与 `bash.rs` 的既有测试覆盖，未另建文件。
 4. **`is_invalid_name_message` 是前缀匹配**（`starts_with("非法的 worktree 名")`）而不是设计计划初稿写的「按前缀」在实现时曾写成 `contains`，review 后已收成前缀。
 5. **`branch_exists` 由私有改 `pub(crate)`**：解析器选重建支要用它，而它不得自己 spawn `git`。
@@ -115,5 +115,5 @@ branch_exists(worktree-<name>)? ⇒ recreate_on_branch（不带 -b）: create
 - `~/.cargo` 不进 Linux 写根（D5）：PR 带新依赖时流程停下报告。
 - 不自动清理 worktree；不加 per-tree 锁（同一树名并发互斥只在文档里写）。
 - 合入是「把手不是护栏」：模型侧 `bash` 仍能自己 `git merge` / `git push`；硬拦要走 `ApprovalHandler`（`docs/arch/dynamic-authorization/`，本次不做）。
-- `bash_bg` 不加 `worktree` 入参 ⇒ 完整门在主仓跑；`-p` / `--json` 不挂 `bash_bg` ⇒ `merge-pr` 第 5 步停下报告。
+- `bash_bg` 不加 `worktree` 入参 ⇒ 完整门在主仓跑；`-p` / `--json` 不挂 `bash_bg` ⇒ `pr-merge` 第 5 步停下报告。
 - 未实机跑：macOS 臂（`build_config` 另一套）；`-p` / `--json` 下的完整门路径。

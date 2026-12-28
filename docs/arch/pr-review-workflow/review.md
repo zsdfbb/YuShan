@@ -15,7 +15,7 @@
 |---|---|---|---|
 | **F1** | 删树后重跑同一个 PR 建不出树：`create` 用 `-b`，分支还在 ⇒ `fatal: 分支已存在` | 🔴 功能 | ✅ 已修（§3 建树新分支 + M6b） |
 | **F2** | `origin/<主线>` 未 fetch 时陈旧；`origin/HEAD` 新 clone 里不存在 ⇒ 取主线直接失败 | 🔴 功能 | ✅ 已修（两个 skill 的 0 步） |
-| **F3** | `git reset --hard <pre_squash>` 会抹掉主线上的未提交改动 | 🔴 数据丢失 | ✅ 已修（`merge-pr` 0a + M10b） |
+| **F3** | `git reset --hard <pre_squash>` 会抹掉主线上的未提交改动 | 🔴 数据丢失 | ✅ 已修（`pr-merge` 0a + M10b） |
 | **F4** | `.yushan/` 入库后 `remember project` 写出的 `MEMORY.md` 让工作区永远脏 | 🟠 流程 | ✅ 已修（`.gitignore` 加一行） |
 
 下面每条保留审查时的证据（「已修」写在条目里）。
@@ -48,7 +48,7 @@
 ```
 worktree::remove        产出的分支仍在（留分支是它的明写语义）
   ⇒ 树没了、分支还在
-  ⇒ 下一次 /review-pr 42 走 create ⇒ fatal: 一个名为 'worktree-pr-42' 的分支已经存在
+  ⇒ 下一次 /pr-review 42 走 create ⇒ fatal: 一个名为 'worktree-pr-42' 的分支已经存在
 ```
 
 **本机重放**（`git worktree remove` 后 `git worktree add -b worktree-pr-42`）两次都报
@@ -65,7 +65,7 @@ worktree::remove        产出的分支仍在（留分支是它的明写语义�
 
 ### F2 · `origin/<主线>` 陈旧 / `origin/HEAD` 未设 🔴 — **已修**
 
-skill 里 4 处用了 `$(git merge-base origin/<主线> HEAD)`（`2a` / `2b` / `3a` / `merge-pr` 的 `1b` `1c`），
+skill 里 4 处用了 `$(git merge-base origin/<主线> HEAD)`（`2a` / `2b` / `3a` / `pr-merge` 的 `1b` `1c`），
 而 skill 里**从没 fetcsh 过主线** —— 只 fetch 了 `refs/pull/<N>/head`。树共享主仓的 `.git`，
 所以 `origin/<主线>` 是主仓上次 fetch 时的值。
 
@@ -77,7 +77,7 @@ skill 里 4 处用了 `$(git merge-base origin/<主线> HEAD)`（`2a` / `2b` / `
 - `git symbolic-ref --short refs/remotes/origin/HEAD | sed 's|^origin/||'` —— **`origin/HEAD` 不总是存在**。
   本机本仓有（`origin/master`），但同一台机器上新建的 clone（未 `git remote set-head origin -a`）
   两种形态都报 `fatal: ref refs/remotes/origin/HEAD is not a symbolic ref`（已实测）。这条命令在
-  `review-pr` 的「0 准备」里，**一失败整条流程就停**。
+  `pr-review` 的「0 准备」里，**一失败整条流程就停**。
 - `sed 's|^origin/||'` 在命令失败时输出空串 ⇒ `<主线>` 变空 ⇒ 后续 `origin/` 之类的 arg 变成畸形。
 
 **修法**：`0 准备` 改成「先 `git fetch origin`（既有主线也有 PR ref），再取主线」：
@@ -90,11 +90,11 @@ git fetch origin && git symbolic-ref --short refs/remotes/origin/HEAD | sed 's|^
 
 ### F3 · `git reset --hard <pre_squash>` 会吞掉用户未提交改动 🔴 — **已修**
 
-`merge-pr` `2c` 的失败处置是 `git reset --hard <pre_squash>`。本机重放：主线有一个已改未 add 的文件
+`pr-merge` `2c` 的失败处置是 `git reset --hard <pre_squash>`。本机重放：主线有一个已改未 add 的文件
 和一个未跟踪文件时，`reset --hard` 把已改的丢弃、未跟踪的保留。用户在主线上的未提交改动就没了，
 且没有任何一步先检查过它。
 
-**修法**：`merge-pr` 「0 准备」先加一步 `bash command="git status --porcelain"`，非空 ⇒ **停在 0 报告**
+**修法**：`pr-merge` 「0 准备」先加一步 `bash command="git status --porcelain"`，非空 ⇒ **停在 0 报告**
 （不 reset、不合入）；`2c` / `2e` 的 reset 只作为「它本来就必须是干净的」之后的补救。顺带：
 `2e` 的 commit 会把**工作区里已有的别的改动**也一起提交（`git commit` 不挑文件）—— 因为有了 0 那步的
 干净检查，这条自然被堵住。
@@ -106,22 +106,22 @@ git fetch origin && git symbolic-ref --short refs/remotes/origin/HEAD | sed 's|^
 
 - 今天 `.yushan/` 不入库、也不被 `.gitignore` 忽略；`.yushan/memory/` 标注过「不加 `.gitignore`」（ADR-0099）。
 - 一旦 `.yushan/skills/**` 被提交，`.yushan/` 成了已跟踪目录，**`remember project` 写出的 `MEMORY.md`
-  就是一个未跟踪文件** ⇒ `merge-pr` 第 5 步的 `git status --porcelain` 必须为空就永远满足不了。
+  就是一个未跟踪文件** ⇒ `pr-merge` 第 5 步的 `git status --porcelain` 必须为空就永远满足不了。
 
 **修法**（择一）：`.gitignore` 加 `.yushan/memory/`（与 ADR-0099 那句相反，要补一句改口理由），
-或 `merge-pr` 的干净判据改成「派生自有跟踪文件」（`git status --porcelain --untracked-files=no`）。
+或 `pr-merge` 的干净判据改成「派生自有跟踪文件」（`git status --porcelain --untracked-files=no`）。
 推荐前者，因为它对「树脏」的判据也更干净。
 
 ## 4. 风险排序
 
 | # | 风险 | 影响 | 可能性 | 优先级 | 建议 |
 |---|---|---|---|---|---|
-| F3 | `reset --hard` 吞主线未提交改动 | 高（数据丢失） | 中（主线常有人在改） | **P0** | `merge-pr` 第 0 步先检查 `status --porcelain` |
+| F3 | `reset --hard` 吞主线未提交改动 | 高（数据丢失） | 中（主线常有人在改） | **P0** | `pr-merge` 第 0 步先检查 `status --porcelain` |
 | F1 | 重跑同一 PR 建不出树 | 中（流程卡住） | 高（反差后重跑是常态） | **P0** | 「分支已存在 ⇒ 复用该分支建树」 |
 | F2 | `origin/<主线>` 陈旧 / `origin/HEAD` 未设 | 中（审核范围静默错 / 流程起不来） | 高（新 clone 必踩） | **P0** | `0 准备` 先 `git fetch origin` + 主线名兜底 |
 | R3 | 两个会话同时跑同一个 PR 名 | 中（撞同一棵树，互相 `reset --hard`） | 低 | P1 | 文档写明「同树名即互斥，不并发跑同一 PR」；或加一把 per-tree 锁 |
-| F4 | `.yushan/memory/` 弄脏工作区 | 中（`merge-pr` 永远过不完） | 中 | P1 | `.gitignore` 加 `.yushan/memory/` |
-| R5 | 模型跳过 `/merge-pr` 自己 `git push` | 高（未经确认就合入） | 低（权威的正文里没有这步） | P1 | 文档已如实写明「把手不是护栏」；要硬拦得走 `ApprovalHandler` |
+| F4 | `.yushan/memory/` 弄脏工作区 | 中（`pr-merge` 永远过不完） | 中 | P1 | `.gitignore` 加 `.yushan/memory/` |
+| R5 | 模型跳过 `/pr-merge` 自己 `git push` | 高（未经确认就合入） | 低（权威的正文里没有这步） | P1 | 文档已如实写明「把手不是护栏」；要硬拦得走 `ApprovalHandler` |
 | R6 | 树与 `target/` 累积（实测单树 5.6 GiB） | 低 | 中（每审一个 PR 多一棵） | P2 | 文档里补「谁删树」：现在只有 `ys-agent worktree remove` 手敲 |
 | R7 | 两平台 `build_config` 分叉，macOS 测不到 | 低 | 低 | P2 | 已注明各自 `cfg` 覆盖 |
 
@@ -129,8 +129,8 @@ git fetch origin && git symbolic-ref --short refs/remotes/origin/HEAD | sed 's|^
 
 ### 易修复（低风险快速改）
 
-1. 在 `review-pr` 与 `merge-pr` 的「0 准备」里都加 **`git fetch origin`**、以及主线名的**兜底解析**（F2）。
-2. `merge-pr` 第 0 步加 `git status --porcelain` 干净检查，非空就停（F3）。
+1. 在 `pr-review` 与 `pr-merge` 的「0 准备」里都加 **`git fetch origin`**、以及主线名的**兜底解析**（F2）。
+2. `pr-merge` 第 0 步加 `git status --porcelain` 干净检查，非空就停（F3）。
 3. §1.1 失败回显表补一行「树不存在但分支已存在」，§4 不变量加对应的变异靶（F1）。
 4. `.gitignore` 加 `.yushan/memory/`（F4）。
 5. 把下文的**可删除/可简化项**处理掉。
@@ -139,7 +139,7 @@ git fetch origin && git symbolic-ref --short refs/remotes/origin/HEAD | sed 's|^
 
 - **F1 用哪种修法**：①`-b` 降级为无 `-b` 建树，还是 ②先查分支再决定。我倾向 ①（语义最小改）。
 - **R3 要不要一把 per-tree 锁**：不加就只能在文档里写「别并发跑同一个 PR」。今天没有多个会话并跑同一 PR 的证据 ⇒ 我倾向先只写文档。
-- **F4 用 `.gitignore` 还是改脏判据**：前者改口 ADR-0099 那句，后者让 `merge-pr` 的干净判据变复杂。
+- **F4 用 `.gitignore` 还是改脏判据**：前者改口 ADR-0099 那句，后者让 `pr-merge` 的干净判据变复杂。
 
 ### 架构级（影响面大）
 

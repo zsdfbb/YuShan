@@ -1,5 +1,5 @@
 ---
-name: review-pr
+name: pr-review
 description: 把 GitHub PR 搬进受管 worktree 审核与快测，停在待合入状态并报告。Use when 用户给出 PR 号要求审核。
 ---
 
@@ -7,7 +7,12 @@ description: 把 GitHub PR 搬进受管 worktree 审核与快测，停在待合�
 
 输入：`<PR 号> [需求补充]`。树名固定为 `pr-<号>`。**所有建树 / 换工作区的动作都经 `bash` 的 `worktree` 入参，
 不要自己 `cd` 到工作树，不要改会话工作区。** **本 skill 不合入、不推送、不改主线** ——
-用户看过报告后自己敲 `/merge-pr <N>` 才会合。
+用户看过报告后自己敲 `/pr-merge <N>` 才会合。
+
+**先用 `todo` 建清单再动手**：第一件事就调 `todo`，把下面第 0–5 步逐项建成清单（一项一句话，每步对应一项）；
+每次完成一步立刻调 `todo` 更新那一项（每次送完整清单，同一时刻只有一项 `in_progress`）；
+按检查停在某一步时，把没做的项标 `cancelled`（不要留 `pending`），然后写报告。
+工具表里没挂 `todo` ⇒ 跳过这一步，照下面的步骤做。
 
 ## 0 准备
 
@@ -37,7 +42,7 @@ description: 把 GitHub PR 搬进受管 worktree 审核与快测，停在待合�
     2a  bash{worktree:"pr-<N>"} command="git log --reverse --format='%an <%ae>|%s' $(git merge-base origin/<主线> HEAD)..HEAD | head -3"
     2b  bash{worktree:"pr-<N>"} command="git log --reverse --format=%B $(git merge-base origin/<主线> HEAD)..HEAD | head -20"
 
-优先级：**用户在 `/review-pr` 后给的补充** > `2b` 里首段的**第一条 commit**（`CONTRIBUTING.md` 写：关键信息写在第一条 commit 的首行与正文第一段）> 都没有。
+优先级：**用户在 `/pr-review` 后给的补充** > `2b` 里首段的**第一条 commit**（`CONTRIBUTING.md` 写：关键信息写在第一条 commit 的首行与正文第一段）> 都没有。
 两处都没有 ⇒ 只跑标准轴，并在报告开头写明「未做规格核对」。
 
 ## 3 审核（只审，不改）
@@ -58,5 +63,5 @@ description: 把 GitHub PR 搬进受管 worktree 审核与快测，停在待合�
 
 - 结论：可合入 / 有 blocking 几条（每条带位置）/ 快测失败。
 - 树的状态：`bash{worktree:"pr-<N>"} command="git rev-parse HEAD && git status --porcelain"`（head 与是否脏）。
-- 下一步：可合入时写一句「确认后敲 `/merge-pr <N>`」；有问题时给出问题清单与修复建议。
+- 下一步：可合入时写一句「确认后敲 `/pr-merge <N>`」；有问题时给出问题清单与修复建议。
 - **不执行** `git merge` / `git commit` / `git push` / 任何对主线或远端的写操作。

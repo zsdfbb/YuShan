@@ -1,12 +1,17 @@
 ---
-name: merge-pr
+name: pr-merge
 description: 把审核通过的 PR squash 合入主线、再审核、跑完整门并推送。
 disable-model-invocation: true
 ---
 
 # 合入一个审过的 PR（人类发话后才做）
 
-输入：`<PR 号>`。这是不可逆动作（改主线 + 推远端），**只能由用户敲 `/merge-pr` 触发**。
+输入：`<PR 号>`。这是不可逆动作（改主线 + 推远端），**只能由用户敲 `/pr-merge` 触发**。
+
+**先用 `todo` 建清单再动手**：第一件事就调 `todo`，把下面第 0–7 步逐项建成清单（一项一句话）；
+每次完成一步立刻调 `todo` 更新那一项（每次送完整清单，同一时刻只有一项 `in_progress`）；
+停在第 5 步之类的中止点上时，把没做的项标 `cancelled`（不要留 `pending`），再写报告。
+工具表里没挂 `todo` ⇒ 跳过这一步，照下面的步骤做。
 
 ## 0 准备（在主仓，不带 `worktree` 入参）
 
@@ -16,7 +21,7 @@ disable-model-invocation: true
     0b  bash command="git rev-parse HEAD"        # 记为 pre_squash
     0c  bash command="git fetch origin"
 
-- 树名 `pr-<N>`；主线分支名取法与 `review-pr` 的 `0b` 相同（`origin/HEAD` 可能不存在，兜底走
+- 树名 `pr-<N>`；主线分支名取法与 `pr-review` 的 `0b` 相同（`origin/HEAD` 可能不存在，兜底走
   「依次试 `master`/`main`」；**不要 grep `HEAD branch:`** —— 中文 locale 下那行是「HEAD 分支：」）。
 - `0a` 不是可选的：`2c` / `2e` 失败时会 `git reset --hard <pre_squash>`，而那会**抹掉主线上已改未
   提交的文件**（实测）；`2e` 的 `git commit` 还会把工作区里别人的改动一并提交进去。
@@ -27,7 +32,7 @@ disable-model-invocation: true
     1b  bash{worktree:"pr-<N>"} command="git log --reverse --format='%an <%ae>|%s' $(git merge-base origin/<主线> HEAD)..HEAD | head -1"
     1c  bash{worktree:"pr-<N>"} command="git log --reverse --format=%b $(git merge-base origin/<主线> HEAD)..HEAD | head -1"
 
-- `1a` 的 head 与 `/review-pr` 报告里的不一致（PR 又动过）⇒ 停在 1 报告，先重跑 `/review-pr`。
+- `1a` 的 head 与 `/pr-review` 报告里的不一致（PR 又动过）⇒ 停在 1 报告，先重跑 `/pr-review`。
 - `status --porcelain` 非空（树脏）⇒ 停在 1 报告，不合入。
 
 ## 2 squash 合入主线（回主仓，不带 `worktree` 入参）

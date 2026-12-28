@@ -30,7 +30,7 @@
 | U1 | `ys-tool` 有 `WorktreeResolver` trait；`Exec::for_workspace` 的写根**只等于**新 workspace | `crates/ys-tool/src/worktree.rs`, `crates/ys-tool/src/lib.rs`, `adapters/tools-basic/src/launch.rs` | — | M | deep |
 | U2 | 带 `worktree` 入参的 `bash` 每次单造一份 `Exec` 且不改会话工作区；不带时逐字节不变；三种错误出口分得清 | `adapters/tools-basic/src/bash.rs`, `adapters/tools-basic/src/plugin.rs`, `apps/ys-agent/src/toolset.rs`, `apps/ys-agent/src/plugin_assembly.rs`, `apps/ys-agent/src/assembly.rs` | U1(hard) | L | deep |
 | U3 | `HostWorktrees::resolve` 五条路径（新树 / 复用 / 分支不对 / 落点被占 / 删树留分支后重建）+ 失败不留半成品 | `apps/ys-agent/src/worktree_resolver.rs`, `apps/ys-agent/src/worktree.rs`, `apps/ys-agent/src/main.rs` | U1(soft) | L | deep |
-| U4 | 两个项目级 skill 落盘（`merge-pr` 带 `disable-model-invocation`）、`.gitignore` 加 `.yushan/memory/`、`CONTRIBUTING.md` 两句 | `.yushan/skills/review-pr/SKILL.md`, `.yushan/skills/merge-pr/SKILL.md`, `.gitignore`, `CONTRIBUTING.md` | — | M | shallow |
+| U4 | 两个项目级 skill 落盘（`pr-merge` 带 `disable-model-invocation`）、`.gitignore` 加 `.yushan/memory/`、`CONTRIBUTING.md` 两句 | `.yushan/skills/pr-review/SKILL.md`, `.yushan/skills/pr-merge/SKILL.md`, `.gitignore`, `CONTRIBUTING.md` | — | M | shallow |
 | U5 | 两个 skill 的机制性质与两行配套文本有回归用例守着；装配后的父/子表仍 18/11 元 | `apps/ys-agent/tests/pr_workflow_repo_docs.rs`, `apps/ys-agent/src/skills.rs` | U2(soft), U4(hard) | M | deep |
 
 ## 单元详情
@@ -106,13 +106,13 @@
 
 ### U4 — 两个 SKILL.md + `.gitignore` + `CONTRIBUTING.md`  [shallow]
 
-- **涉及文件**: `.yushan/skills/review-pr/SKILL.md` (新建), `.yushan/skills/merge-pr/SKILL.md` (新建), `.gitignore` (修改), `CONTRIBUTING.md` (修改)
+- **涉及文件**: `.yushan/skills/pr-review/SKILL.md` (新建), `.yushan/skills/pr-merge/SKILL.md` (新建), `.gitignore` (修改), `CONTRIBUTING.md` (修改)
 - **要点**:
-  - 两份 SKILL.md **逐字照 `docs/arch/pr-review-workflow/design.md` §1.2 的代码块**（含 frontmatter：`review-pr` 只有 `name` / `description`；`merge-pr` 多一行 `disable-model-invocation: true`）。
+  - 两份 SKILL.md **逐字照 `docs/arch/pr-review-workflow/design.md` §1.2 的代码块**（含 frontmatter：`pr-review` 只有 `name` / `description`；`pr-merge` 多一行 `disable-model-invocation: true`）。
   - `.gitignore` 在 `tmp/` 附近加一行 `.yushan/memory/`。
-  - `CONTRIBUTING.md` 的「## PR 合入与署名」小节补两句：**一律 squash 成单 commit 合入**（「保留提交历史」例外不适用于本流程）与 **合入由人发话**（`/review-pr` 只审到待合入；`/merge-pr` 才合入）。
+  - `CONTRIBUTING.md` 的「## PR 合入与署名」小节补两句：**一律 squash 成单 commit 合入**（「保留提交历史」例外不适用于本流程）与 **合入由人发话**（`/pr-review` 只审到待合入；`/pr-merge` 才合入）。
 - **验证命令**:
-  - `ls .yushan/skills/review-pr/SKILL.md .yushan/skills/merge-pr/SKILL.md` — 期望两个文件都在
+  - `ls .yushan/skills/pr-review/SKILL.md .yushan/skills/pr-merge/SKILL.md` — 期望两个文件都在
   - `grep -n '\.yushan/memory/' .gitignore` — 期望命中 1 行
   - `grep -n 'disabled\|合入由人发话\|一律 squash' CONTRIBUTING.md` — 期望两句都命中
 - **deps 理由**: 无（纯文本，不依赖 U1–U3）
@@ -122,16 +122,16 @@
 - **涉及文件**: `apps/ys-agent/tests/pr_workflow_repo_docs.rs` (新建), `apps/ys-agent/src/skills.rs` (修改，仅加用例)
 - **要点**（`apps/ys-agent` 只有 bin、没有 lib ⇒ 集成测试**只能**做纯文本断言；要调 `skills::*` 的断言必须写在 `apps/ys-agent/src/skills.rs` 的 `#[cfg(test)]` 里）:
   - `tests/pr_workflow_repo_docs.rs`（纯文件文本，`env!("CARGO_MANIFEST_DIR")` 定位仓库根 = `../..`）：
-    - `review-pr/SKILL.md` 的**每条 `command=` 行**都不含 `git merge` / `git push` / `git commit`（M9；**别按整篇子串判** —— 正文含 `git merge-base` 与一句「不执行 `git merge` …」，整篇判会自己踩自己）；
-    - `merge-pr/SKILL.md` 正文含 `git status --porcelain`（早检查）与 `verify.sh`（完整门），frontmatter 含 `disable-model-invocation: true`（M10b / M10）；
+    - `pr-review/SKILL.md` 的**每条 `command=` 行**都不含 `git merge` / `git push` / `git commit`（M9；**别按整篇子串判** —— 正文含 `git merge-base` 与一句「不执行 `git merge` …」，整篇判会自己踩自己）；
+    - `pr-merge/SKILL.md` 正文含 `git status --porcelain`（早检查）与 `verify.sh`（完整门），frontmatter 含 `disable-model-invocation: true`（M10b / M10）；
     - `.gitignore` 含 `.yushan/memory/`；`CONTRIBUTING.md` 含「一律 squash」与「合入由人发话」；
-    - 仓库根的 `.yushan/skills/{review-pr,merge-pr}/SKILL.md` 都存在。
-  - `apps/ys-agent/src/skills.rs` 的 `#[cfg(test)]` 加一条 M10 用例：扫仓库根 `.yushan/skills`（同样 `env!("CARGO_MANIFEST_DIR")/../..`）⇒ `catalogue.lines` 里**没有** `merge-pr` 那一行、`entries` 里有、`expand_invocation("/merge-pr 42", &catalogue.entries)` 是 `Some`（且 `review-pr` 那行在 `lines` 里）。
+    - 仓库根的 `.yushan/skills/{pr-review,pr-merge}/SKILL.md` 都存在。
+  - `apps/ys-agent/src/skills.rs` 的 `#[cfg(test)]` 加一条 M10 用例：扫仓库根 `.yushan/skills`（同样 `env!("CARGO_MANIFEST_DIR")/../..`）⇒ `catalogue.lines` 里**没有** `pr-merge` 那一行、`entries` 里有、`expand_invocation("/pr-merge 42", &catalogue.entries)` 是 `Some`（且 `pr-review` 那行在 `lines` 里）。
   - 装配断言（父表 18 / 子表 11 / `-p` 无 `bash_bg` / `bash` schema 有 `worktree`）**已经**由 U2 在 `toolset.rs` 与 `bash.rs` 的既有测试里守着 ⇒ 本单元不再单列。
 - **验证命令**:
   - `cargo test -p ys-agent --test pr_workflow_repo_docs` — 期望 ≥6 passed
   - `cargo test -p ys-agent --bin ys-agent -- skills` — 期望既有用例 + 新那条全过
-- **变异要求**：把 `merge-pr/SKILL.md` 的 `disable-model-invocation: true` 删掉 ⇒ `skills.rs` 的 M10 用例必须红（`pr_workflow_repo_docs` 那条 frontmatter 断言也应变红）。
+- **变异要求**：把 `pr-merge/SKILL.md` 的 `disable-model-invocation: true` 删掉 ⇒ `skills.rs` 的 M10 用例必须红（`pr_workflow_repo_docs` 那条 frontmatter 断言也应变红）。
 - **deps 理由**: `U4(hard)`（要读那两个文件）、`U2(soft)`（只查 `bash` 的 schema 里有 `worktree`）
 
 ## 验证清单

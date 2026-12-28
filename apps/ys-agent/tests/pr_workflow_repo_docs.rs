@@ -15,8 +15,8 @@ fn read_repo_file(rel: &str) -> String {
 #[test]
 fn pr_workflow_skill_files_exist_and_non_empty() {
     for rel in [
-        ".yushan/skills/review-pr/SKILL.md",
-        ".yushan/skills/merge-pr/SKILL.md",
+        ".yushan/skills/pr-review/SKILL.md",
+        ".yushan/skills/pr-merge/SKILL.md",
     ] {
         let content = read_repo_file(rel);
         assert!(!content.trim().is_empty(), "{rel} 不应为空");
@@ -25,14 +25,14 @@ fn pr_workflow_skill_files_exist_and_non_empty() {
 
 #[test]
 fn review_pr_command_lines_never_write_git_state() {
-    let content = read_repo_file(".yushan/skills/review-pr/SKILL.md");
+    let content = read_repo_file(".yushan/skills/pr-review/SKILL.md");
     let command_lines: Vec<&str> = content.lines().filter(|l| l.contains("command=")).collect();
-    assert!(!command_lines.is_empty(), "review-pr 应有 command= 行");
+    assert!(!command_lines.is_empty(), "pr-review 应有 command= 行");
     for line in command_lines {
         for forbidden in ["git merge ", "git push", "git commit"] {
             assert!(
                 !line.contains(forbidden),
-                "review-pr 的 command= 行不得含 {forbidden:?}：{line}"
+                "pr-review 的 command= 行不得含 {forbidden:?}：{line}"
             );
         }
     }
@@ -40,7 +40,7 @@ fn review_pr_command_lines_never_write_git_state() {
 
 #[test]
 fn merge_pr_frontmatter_disables_model_invocation() {
-    let content = read_repo_file(".yushan/skills/merge-pr/SKILL.md");
+    let content = read_repo_file(".yushan/skills/pr-merge/SKILL.md");
     let frontmatter: Vec<&str> = content
         .lines()
         .skip(1)
@@ -50,20 +50,20 @@ fn merge_pr_frontmatter_disables_model_invocation() {
         frontmatter
             .iter()
             .any(|l| l.trim() == "disable-model-invocation: true"),
-        "merge-pr frontmatter 必须含 disable-model-invocation: true：{frontmatter:?}"
+        "pr-merge frontmatter 必须含 disable-model-invocation: true：{frontmatter:?}"
     );
 }
 
 #[test]
 fn merge_pr_body_checks_clean_tree_and_full_gate() {
-    let content = read_repo_file(".yushan/skills/merge-pr/SKILL.md");
+    let content = read_repo_file(".yushan/skills/pr-merge/SKILL.md");
     assert!(
         content.contains("git status --porcelain"),
-        "merge-pr 正文应含干净检查 git status --porcelain"
+        "pr-merge 正文应含干净检查 git status --porcelain"
     );
     assert!(
         content.contains("verify.sh"),
-        "merge-pr 正文应含完整门 verify.sh"
+        "pr-merge 正文应含完整门 verify.sh"
     );
 }
 

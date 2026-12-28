@@ -1580,7 +1580,7 @@ mod tests {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 仓库自带的 `merge-pr` 不进模型目录段，但用户敲 `/merge-pr` 仍能展开。
+    /// 仓库自带的 `pr-merge` 不进模型目录段，但用户敲 `/pr-merge` 仍能展开。
     #[test]
     fn repo_merge_pr_skill_is_hidden_from_model_catalogue_but_user_invocable() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1590,7 +1590,7 @@ mod tests {
         assert!(diags.is_empty(), "仓库 skill 扫描不该有诊断：{diags:?}");
         let cat = catalogue(entries, Budget::default());
 
-        for command in ["merge-pr", "review-pr"] {
+        for command in ["pr-merge", "pr-review"] {
             assert!(
                 cat.entries.iter().any(|e| e.command == command),
                 "entries 应含 {command}：{:?}",
@@ -1598,26 +1598,26 @@ mod tests {
             );
         }
         assert!(
-            !cat.lines.contains("merge-pr"),
-            "merge-pr 不得进系统提示目录段：{}",
+            !cat.lines.contains("pr-merge"),
+            "pr-merge 不得进系统提示目录段：{}",
             cat.lines
         );
         assert!(
-            cat.lines.contains("review-pr"),
-            "review-pr 应在系统提示目录段：{}",
+            cat.lines.contains("pr-review"),
+            "pr-review 应在系统提示目录段：{}",
             cat.lines
         );
 
         let merge = cat
             .entries
             .iter()
-            .find(|e| e.command == "merge-pr")
+            .find(|e| e.command == "pr-merge")
             .unwrap();
-        assert!(!merge.model_visible, "merge-pr 的 model_visible 应为 false");
-        assert!(merge.user_invocable, "merge-pr 的 user_invocable 应为 true");
+        assert!(!merge.model_visible, "pr-merge 的 model_visible 应为 false");
+        assert!(merge.user_invocable, "pr-merge 的 user_invocable 应为 true");
         assert!(
-            expand_invocation("/merge-pr 42", &cat.entries).is_some(),
-            "/merge-pr 42 应能展开"
+            expand_invocation("/pr-merge 42", &cat.entries).is_some(),
+            "/pr-merge 42 应能展开"
         );
     }
 }

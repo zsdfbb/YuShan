@@ -26,8 +26,8 @@
 
 1. 启动期 `apply_worktree_cmd` → `worktree::create` → `config.cwd` 改写 → `Exec` 与新树绑定。
 2. 用户 `/cd <dir>` → `resolve_cd_target` → `install_agent` → 新 `Exec` 沙箱写根 → `SessionMeta.workspace` 同步。
-3. 用户 `/review-pr <N> [需求补充]` → `expand_invocation` 注入 skill 正文 → 模型用 `bash`（带树名参数）与 git 编排建树 / fetch / 审核 / 快测，停在待合入。
-4. 用户看过报告后敲 `/merge-pr <N>` → `expand_invocation` 注入**另一份** skill 正文（该 skill 带 `disable-model-invocation: true`，不进模型目录）→ 模型 squash 合入主线 / 再审核 / 完整门 / 推送。
+3. 用户 `/pr-review <N> [需求补充]` → `expand_invocation` 注入 skill 正文 → 模型用 `bash`（带树名参数）与 git 编排建树 / fetch / 审核 / 快测，停在待合入。
+4. 用户看过报告后敲 `/pr-merge <N>` → `expand_invocation` 注入**另一份** skill 正文（该 skill 带 `disable-model-invocation: true`，不进模型目录）→ 模型 squash 合入主线 / 再审核 / 完整门 / 推送。
 
 ### 外部依赖
 
@@ -52,34 +52,34 @@
 ### 范围内
 
 - 给 `bash` 工具补一个**受管 worktree 名字参数**：调用方只给树名，宿主经注入的解析器按现有命名规则校验并解析落点（名字校验先于任何磁盘操作），树不存在才建、已存在则幂等复用（存在但分支不是 `worktree-<name>` ⇒ 硬失败；**树不在但分支还在** ⇒ 用该分支建树，不加 `-b`），再为这次调用单独构造以该树为写根的 `Exec`（Linux / macOS 两套 `build_config` 都要覆盖）；非法名字硬拒绝（落点越界不做单独校验：`validate_name` + `path_for` 已保证在根下）。**不改**会话工作区（`config.cwd` / `WorktreeHandle` / `SessionMeta`）；建树是必要副作用，不留半成品（失败须清掉半成品目录或 `prune`）。
-- 提供**两个**项目级 skill（落点仓库内 `.yushan/skills/{review-pr,merge-pr}/SKILL.md`，随提交入库 —— 仓库现无 `.yushan/` 目录；入库才随 `worktree add HEAD` 进树，且 `Catalogue` 启动期冻结、`/cd` 不重扫，必须启动前已在盘上）：
-  - **`/review-pr <N> [需求补充]`**：建树 → fetch PR → `code-review`（需求原文优先级：用户给的补充 > 首条 commit 首行与正文第一段 > 都没有则只跑标准轴并在报告注明「未做规格核对」）+ 快测（`verify.sh --tests-only`）→ **停在待合入状态并报告**（树 head、是否可合入、下一步提示）。**不碰主线、不推送**。
-  - **`/merge-pr <N>`**（带 `disable-model-invocation: true`，模型看不到正文，只能由用户敲）：核对树 head 未变且干净 → squash 合入单 commit（原作者 `Author`、维护者 `Co-authored-by`，`GIT_COMMITTER_*` 显式设成 `git config user.*`；原作者即维护者时不写 `Co-authored-by`）→ 再 review → 有问题另起 fix commit → 完整门（`verify.sh`，全程只在 push 前跑这一次）→ 推送 → 汇报 commit 与实测数字。合入一律 squash，CONTRIBUTING 的「保留提交历史」例外对它不适用。
-- 补对应 ADR、`docs/design-final/` as-built 指针、`CONTRIBUTING.md` 流程说明（含「一律 squash」与「合入由人发话」两句）与测试（非法名拒绝、受管树放行与复用、**删树留分支后重建**、写根切换、squash 署名、`review-pr` 不写主线、`merge-pr` 不进模型目录但可展开、`merge-pr` 先查主线干净）。另有 `.gitignore` 加 `.yushan/memory/`（见设计 §1.2）。
+- 提供**两个**项目级 skill（落点仓库内 `.yushan/skills/{pr-review,pr-merge}/SKILL.md`，随提交入库 —— 仓库现无 `.yushan/` 目录；入库才随 `worktree add HEAD` 进树，且 `Catalogue` 启动期冻结、`/cd` 不重扫，必须启动前已在盘上）：
+  - **`/pr-review <N> [需求补充]`**：建树 → fetch PR → `code-review`（需求原文优先级：用户给的补充 > 首条 commit 首行与正文第一段 > 都没有则只跑标准轴并在报告注明「未做规格核对」）+ 快测（`verify.sh --tests-only`）→ **停在待合入状态并报告**（树 head、是否可合入、下一步提示）。**不碰主线、不推送**。
+  - **`/pr-merge <N>`**（带 `disable-model-invocation: true`，模型看不到正文，只能由用户敲）：核对树 head 未变且干净 → squash 合入单 commit（原作者 `Author`、维护者 `Co-authored-by`，`GIT_COMMITTER_*` 显式设成 `git config user.*`；原作者即维护者时不写 `Co-authored-by`）→ 再 review → 有问题另起 fix commit → 完整门（`verify.sh`，全程只在 push 前跑这一次）→ 推送 → 汇报 commit 与实测数字。合入一律 squash，CONTRIBUTING 的「保留提交历史」例外对它不适用。
+- 补对应 ADR、`docs/design-final/` as-built 指针、`CONTRIBUTING.md` 流程说明（含「一律 squash」与「合入由人发话」两句）与测试（非法名拒绝、受管树放行与复用、**删树留分支后重建**、写根切换、squash 署名、`pr-review` 不写主线、`pr-merge` 不进模型目录但可展开、`pr-merge` 先查主线干净）。另有 `.gitignore` 加 `.yushan/memory/`（见设计 §1.2）。
 
 ### 范围外（明确不做的）
 
 - 不扩展 `/cd` 建树、不新增模型侧任意 worktree 创建/删除工具、不做热插拔或动态插件。
 - 不引入按命令交互审批、任意路径白名单或 GitHub 写操作 API（不自建凭证体系）。
 - 审核或测试出 blocking 时停下报告，不由 agent 代修 PR；不改写已合入的主线 commit。
-- **不做模型自动合入**：合入与推送只能由用户敲 `/merge-pr` 触发；不在审批器里按命令拦 `git push`（那是 `docs/arch/dynamic-authorization/` 的事）。
+- **不做模型自动合入**：合入与推送只能由用户敲 `/pr-merge` 触发；不在审批器里按命令拦 `git push`（那是 `docs/arch/dynamic-authorization/` 的事）。
 - 不覆盖 `docs/arch/worktree/`、`docs/arch/session-cwd-switch/` 既有文档；不实现 GitHub issue-driver（已有独立未实现设计）。
 - 不把 `gh` 设为前置；不把 `[paths].worktrees` 改到主仓内。
 
 ### 关键场景
 
-- 场景 1（审核成功，停在待合入）：主仓启动 → `/review-pr 42` → 以树名参数建 `pr-42` worktree 并在该树上下文 fetch PR / 审核 / 快测（`verify.sh --tests-only`）→ 停在待合入并报告（树 head、可合入、`/merge-pr 42`）；**主线与远端都没动**。
+- 场景 1（审核成功，停在待合入）：主仓启动 → `/pr-review 42` → 以树名参数建 `pr-42` worktree 并在该树上下文 fetch PR / 审核 / 快测（`verify.sh --tests-only`）→ 停在待合入并报告（树 head、可合入、`/pr-merge 42`）；**主线与远端都没动**。
 - 场景 2（审核有问题）：worktree 审核出 blocking 或测试失败 → 停止，不合入，报告问题清单。
-- 场景 3（用户确认后合入）：用户敲 `/merge-pr 42` → 核对树 head 未变且干净 → 回主仓 squash 合入单 commit → 再 review → 有问题另起 fix commit → 完整门（`verify.sh`）→ push → 报告 commit 与数字。
-- 场景 5（`/merge-pr` 时 PR 又动过）：树 head 与 `/review-pr` 报告里的不一致 ⇒ 停在第一步，让先重跑 `/review-pr`。
+- 场景 3（用户确认后合入）：用户敲 `/pr-merge 42` → 核对树 head 未变且干净 → 回主仓 squash 合入单 commit → 再 review → 有问题另起 fix commit → 完整门（`verify.sh`）→ push → 报告 commit 与数字。
+- 场景 5（`/pr-merge` 时 PR 又动过）：树 head 与 `/pr-review` 报告里的不一致 ⇒ 停在第一步，让先重跑 `/pr-review`。
 - 场景 4（异常）：PR ref 不存在 / 树已存在但分支不是 `worktree-<name>` / 非法树名 / 沙箱拒绝 / push 被拒（远端 hook 或非快进）→ 停在当前步并报告，不留半推状态。重跑同一个 PR 时复用已有树；树被删但分支还在 ⇒ 用该分支把树建回来。
-- 场景 6（主线不干净）：`/merge-pr` 时主仓有未提交改动 ⇒ 停在第 0 步报告（不 `reset --hard`）。
+- 场景 6（主线不干净）：`/pr-merge` 时主仓有未提交改动 ⇒ 停在第 0 步报告（不 `reset --hard`）。
 
 ## 未澄清问题
 
 无 —— 接缝（`ys-tool` trait + 装配期注入）、同名树（幂等复用，不改 `worktree::create`）、需求原文（补充 > commit 正文 > 只跑标准轴）、「不留半成品」、完整门只跑一次、一律 squash 均已定。
 
-**2026-12-27 需求变更**：原案是「一键走完全程、自动合入并推送」。现在改成**两段**——`/review-pr` 只做到审核与快测通过、停在待合入（主线与远端一字不动），合入与推送由用户敲 `/merge-pr` 才做。原因：合入主线与推送不可逆，不能由模型自行发话；「停下来等用户说可以」这种提示词约束不可靠，所以合入那半做成模型看不到正文的 skill（`disable-model-invocation: true`）。
+**2026-12-27 需求变更**：原案是「一键走完全程、自动合入并推送」。现在改成**两段**——`/pr-review` 只做到审核与快测通过、停在待合入（主线与远端一字不动），合入与推送由用户敲 `/pr-merge` 才做。原因：合入主线与推送不可逆，不能由模型自行发话；「停下来等用户说可以」这种提示词约束不可靠，所以合入那半做成模型看不到正文的 skill（`disable-model-invocation: true`）。
 
 **已实测（2026-12-27，Linux，用 `ys-seabox` CLI 套同一份 Landlock 规则）**：
 

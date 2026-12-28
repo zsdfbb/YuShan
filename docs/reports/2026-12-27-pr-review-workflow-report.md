@@ -2,7 +2,7 @@
 
 ## 变更摘要
 
-按 `docs/arch/pr-review-workflow/design.md` 实现：`ys-tool` 的 `WorktreeResolver` trait、`Exec::for_workspace`、`bash` 的可选 `worktree` 入参（每次单造一份 `Exec`、写根 = 该树、不改会话工作区）、`HostWorktrees::resolve`（建树/复用/重建/失败清理）、两个项目级 skill（`review-pr` / `merge-pr`）与两行配套文本。
+按 `docs/arch/pr-review-workflow/design.md` 实现：`ys-tool` 的 `WorktreeResolver` trait、`Exec::for_workspace`、`bash` 的可选 `worktree` 入参（每次单造一份 `Exec`、写根 = 该树、不改会话工作区）、`HostWorktrees::resolve`（建树/复用/重建/失败清理）、两个项目级 skill（`pr-review` / `pr-merge`）与两行配套文本。
 
 - 16 个文件（13 改 + 3 新文件 + 1 新目录 `.yushan/skills/`），代码净增约 780 行（其中测试约 380 行）。
 - 新增用例 30 条（`bash.rs` 10、`launch.rs` 5、`worktree_resolver.rs` 8、`skills.rs` 1、`pr_workflow_repo_docs.rs` 6）。按新增 `#[test]` / `#[tokio::test]` 计。
@@ -43,10 +43,10 @@
 | M | `apps/ys-agent/src/toolset.rs` | `Probe.worktrees`；`flatten_tools` 注入；两个指纹锚更新 |
 | M | `apps/ys-agent/src/plugin_assembly.rs` | `BasicPluginInputs` 注入 `probe.worktrees` |
 | M | `apps/ys-agent/src/assembly.rs` | 父表 `bash` 原位替换带 `with_worktrees` |
-| M | `apps/ys-agent/src/skills.rs` | 只加 1 条用例（M10：`merge-pr` 不进 `catalogue.lines` 但可 `expand_invocation`） |
+| M | `apps/ys-agent/src/skills.rs` | 只加 1 条用例（M10：`pr-merge` 不进 `catalogue.lines` 但可 `expand_invocation`） |
 | A | `apps/ys-agent/tests/pr_workflow_repo_docs.rs` | 6 条纯文本回归（M9 / M10b / `.gitignore` / `CONTRIBUTING.md`） |
-| A | `.yushan/skills/review-pr/SKILL.md` | 5 步：取 PR → 需求原文 → 审核 → 快测 → 报告（**不含合入**） |
-| A | `.yushan/skills/merge-pr/SKILL.md` | 7 步：确认树 → squash → 再审核 → fix commit → 完整门 → 推送 → 报告；带 `disable-model-invocation: true` |
+| A | `.yushan/skills/pr-review/SKILL.md` | 5 步：取 PR → 需求原文 → 审核 → 快测 → 报告（**不含合入**） |
+| A | `.yushan/skills/pr-merge/SKILL.md` | 7 步：确认树 → squash → 再审核 → fix commit → 完整门 → 推送 → 报告；带 `disable-model-invocation: true` |
 | M | `.gitignore` | 加 `.yushan/memory/`（ADR-0099 的改口） |
 | M | `CONTRIBUTING.md` | 加「一律 squash」与「合入由人发话」两句 |
 | M | `docs/arch/pr-review-workflow/design.md` | §3 建树流程图补「陈旧登记」分支；M9 判据收窄为「`command=` 行」 |
@@ -84,7 +84,7 @@
 | `validate_name` 挪到建树之后 | `invalid_name_rejected_without_side_effects` | 🔴 变红 |
 | 删掉 `reuse_or_reject` 的 `is_dir()` 判据（陈旧登记） | `stale_registration_is_pruned_and_rebuilt` | 🔴 变红 |
 | 删掉 `recreate_on_branch` 的 prune 重试 | `stale_registration_is_pruned_and_rebuilt` | 🔴 变红 |
-| 删掉 `merge-pr/SKILL.md` 的 `disable-model-invocation` | `skills.rs` 的 M10 用例、`pr_workflow_repo_docs` 的 frontmatter 断言 | 🔴 都变红 |
+| 删掉 `pr-merge/SKILL.md` 的 `disable-model-invocation` | `skills.rs` 的 M10 用例、`pr_workflow_repo_docs` 的 frontmatter 断言 | 🔴 都变红 |
 | `combine_notes` 实参对调（P2 修复后新增） | `worktree_note_precedes_cd_strip_note` | 🔴 变红 |
 | schema 去掉 `worktree` 字段 | `toolset.rs` 指纹锚（回到旧锚 `0xeb4b7310fa2712c8`） | 🔴 变红 |
 
@@ -95,7 +95,7 @@
 3. **`for_workspace` 失败静默降级**（U1 review P2-4）：`WorktreeTarget.sandbox_lost` —— 会话有沙箱但派生后没有 ⇒ 注记追加一行「[本树执行器未能重建沙箱 ⇒ 这次调用不受限运行]」。
 4. **无沙箱机器上三条 N2 用例静默跳过**（U1 review P2-1）：跳过分支加 `eprintln!`（不动断言）。
 5. **design.md §3 缺「陈旧登记」分支**（U3 review P2-1）：已补「是 且 branch 相符但目录不在（陈旧登记）⇒ 不复用，落到重建支」。
-6. **design.md M9 判据会自己踩自己**（本轮自检发现）：`review-pr` 正文有 `git merge-base` 与一句「不执行 `git merge` …」，整篇子串判必红 ⇒ 改成按 `command=` 行判。
+6. **design.md M9 判据会自己踩自己**（本轮自检发现）：`pr-review` 正文有 `git merge-base` 与一句「不执行 `git merge` …」，整篇子串判必红 ⇒ 改成按 `command=` 行判。
 
 **未采纳的 P2/P3**（记录在案，不阻塞）：
 - U1 P2-2「写根只等于新树是黑名单式断言，覆盖不了多出别的写根」（要收紧需白名单断言）。

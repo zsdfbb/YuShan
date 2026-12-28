@@ -181,6 +181,18 @@ Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ �
 未实现（写进 `docs/TODO.md:21`）：`StdioConfig::Fd`（unix-only）、`StdioTarget::Files` 的沙箱路径、
 凭据拒绝清单、网络控制（AppContainer 不给 `internetClient` 能力即断网，但无按端口粒度）。
 
+### 3.3 DACL 的改法与还原
+
+`grant_path` / `revoke_path` 都走 `modify_dacl`：**先用 `GetNamedSecurityInfoW` 读出旧 DACL**，
+把它当 `SetEntriesInAclW` 的 `OldAcl` 合并，再 `SetNamedSecurityInfoW` 写回。
+
+`OldAcl` 传 `null` 只会按传入的 `EXPLICIT_ACCESS` **新建**一条 ACL，
+而 `SetNamedSecurityInfoW` 把它当**整个 DACL** 写回 —— 那会抹掉用户 / SYSTEM / Administrators
+原有的 ACE，工作区再也进不去（本 PR 已修）。
+
+`WinSandbox::drop` 按构造期 + 每次 `spawn` 的 `granted` 表逐条 `REVOKE_ACCESS` 撤 ACE，
+不给用户目录留沙箱痕迹；构造期任何一条授予失败也会回滚已授出的。
+
 ## 4. 回归口径
 
 - **Linux**：`./scripts/par-test.sh` 全量跑，失败仅剩本机嵌套 userns 被禁造成的 6 个 `ys-seabox` 用例

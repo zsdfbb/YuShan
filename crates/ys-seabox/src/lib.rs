@@ -773,6 +773,8 @@ pub struct SandboxChild {
 
 impl SandboxChild {
     /// 由平台实现构造（`Box<dyn SandboxChildImpl>` 不收外部 crate）。
+    /// 只被 Windows 后端用（Unix 侧两个后端直接构造 `Box<dyn SandboxChildImpl>`）。
+    #[cfg(target_os = "windows")]
     pub(crate) fn from_impl(inner: impl SandboxChildImpl + 'static) -> Self {
         Self {
             inner: Box::new(inner),

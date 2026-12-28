@@ -22,7 +22,9 @@ pub enum WindowsReadMode {
 
 /// Windows AppContainer 配置（`--windows-*`）。仅在 Windows 生效。
 ///
-/// `Default` = 全部字段为空 ⇒ 不施加任何策略（与 Linux 空 `landlock` 直通一致）。
+/// 全空不是「直通」：`WinSandbox::new` 不查 [`is_configured`](Self::is_configured)，
+/// 建沙箱后总是按 `resolve()` 定型的读写根施加限制（fail-closed）。
+/// `credential_paths` 尚未生效（Windows 侧无凭据拒绝清单）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WindowsConfig {
     /// 可写目录根（递归，含删除权）。对应 `--windows-write`。
@@ -38,7 +40,7 @@ pub struct WindowsConfig {
 }
 
 impl WindowsConfig {
-    /// 用户是否**真的**配了 Windows 策略。`false` ⇒ 不进 AppContainer。
+    /// 用户是否**真的**配了 Windows 策略（诊断用，不参与是否进沙箱的判定）。
     ///
     /// **逐字段显式检查，严禁 `self != &Self::default()`**：值相等不等于「未配」
     /// （与 `MacOsConfig::is_configured` 同一条理由，design §4.2）。
@@ -204,10 +206,24 @@ mod tests {
         );
     }
 
+    /// 平台原生绝对路径：`C:\work` 在 unix 上是相对路径（`\` 只是普通字符）⇒ `is_absolute()` 为假。
+    fn abs(name: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!(r"C:\{name}"))
+        } else {
+            PathBuf::from(format!("/{name}"))
+        }
+    }
+
     #[test]
     fn validate_rejects_relative_paths() {
-        assert!(WindowsConfig::default().with_write("relative/dir").validate().is_err());
-        assert!(WindowsConfig::default().with_write("C:\\work").validate().is_ok());
+        assert!(
+            WindowsConfig::default()
+                .with_write("relative/dir")
+                .validate()
+                .is_err()
+        );
+        assert!(WindowsConfig::default().with_write(abs("work")).validate().is_ok());
     }
 
     #[test]

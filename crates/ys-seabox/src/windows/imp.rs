@@ -44,14 +44,15 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
-    SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT,
-    TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, PSID, SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_READ};
 use windows_sys::Win32::System::JobObjects::{
@@ -94,7 +95,7 @@ pub(crate) struct WinSandbox {
     policy: ResolvedPolicy,
     /// `process_group`：`kill` 用 `TerminateJobObject` 杀整棵树。
     process_group: bool,
-    /// 已授过 ACE 的路径（避免每次 spawn 重复改 DACL）。
+    /// 已改过 DACL 的路径（避免每次 spawn 重复改；`Drop` 靠它逐条撤销）。
     granted: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
 }
 
@@ -112,16 +113,26 @@ impl WinSandbox {
         let sid = create_appcontainer_profile(&profile_name)?;
 
         // ACL 授予：读根给只读，写根再追加写权限（写根必须先可读）。
-        for p in &policy.read_roots {
-            if let Err(e) = grant_path(p, sid, FILE_GENERIC_READ) {
-                let _ = delete_appcontainer_profile(&profile_name);
-                return Err(e).with_context(|| format!("failed to grant read on {}", p.display()));
-            }
-        }
-        for p in &policy.write_roots {
-            if let Err(e) = grant_path(p, sid, FILE_ALL_ACCESS) {
-                let _ = delete_appcontainer_profile(&profile_name);
-                return Err(e).with_context(|| format!("failed to grant write on {}", p.display()));
+        // 两个循环共用一份 `granted`：失败时按它回滚已授出的 ACE，Drop 也靠它撤销。
+        let granted = std::sync::Mutex::new(std::collections::HashSet::new());
+        {
+            let mut g = granted.lock().unwrap_or_else(|e| e.into_inner());
+            for (paths, perm, what) in [
+                (&policy.read_roots, FILE_GENERIC_READ, "read"),
+                (&policy.write_roots, FILE_ALL_ACCESS, "write"),
+            ] {
+                for p in paths {
+                    if let Err(e) = grant_path(p, sid, perm) {
+                        for done in g.iter() {
+                            let _ = revoke_path(done, sid);
+                        }
+                        let _ = delete_appcontainer_profile(&profile_name);
+                        let _ = unsafe { windows_sys::Win32::Security::FreeSid(sid) };
+                        return Err(e)
+                            .with_context(|| format!("failed to grant {what} on {}", p.display()));
+                    }
+                    g.insert(p.clone());
+                }
             }
         }
 
@@ -130,7 +141,7 @@ impl WinSandbox {
             sid,
             policy,
             process_group,
-            granted: std::sync::Mutex::new(std::collections::HashSet::new()),
+            granted,
         })
     }
 
@@ -138,11 +149,6 @@ impl WinSandbox {
     ///
     /// 已授过的路径跳过（`granted` 缓存）——ACL 改写有代价，且重复加 ACE 会让 DACL 膨胀。
     fn ensure_cwd_granted(&self, cwd: &Path) -> Result<()> {
-        if self.policy.read_roots.contains(&cwd.to_path_buf())
-            || self.policy.write_roots.contains(&cwd.to_path_buf())
-        {
-            return Ok(());
-        }
         let mut g = self.granted.lock().unwrap_or_else(|e| e.into_inner());
         if g.contains(cwd) {
             return Ok(());
@@ -162,8 +168,13 @@ impl WinSandbox {
 
 impl Drop for WinSandbox {
     fn drop(&mut self) {
-        // SID 由 `CreateAppContainerProfile` 的 `LocalAlloc` 分配 ⇒ `FreeSid` 反分配。
+        // 撤销改过的 DACL（不给用户目录留沙箱痕迹），再删 profile、释放 SID。
         if !self.sid.is_null() {
+            let g = self.granted.lock().unwrap_or_else(|e| e.into_inner());
+            for p in g.iter() {
+                let _ = revoke_path(p, self.sid);
+            }
+            drop(g);
             // SAFETY: `sid` 非空且只在这里释放一次。
             unsafe { windows_sys::Win32::Security::FreeSid(self.sid) };
         }
@@ -274,16 +285,11 @@ impl SandboxImpl for WinSandbox {
         }
 
         // Job Object：组杀语义全靠它（`TerminateJobObject` 杀整棵树）。
+        // 挂不上就要说：静默吞掉会让 `process_group` 退化成单进程杀。
         let job = if self.process_group {
-            match unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) } {
-                j if !j.is_null() => {
-                    // SAFETY: `job` 是新建的有效句柄；`pi.hProcess` 是刚起的进程。
-                    if unsafe { AssignProcessToJobObject(j, pi.hProcess) } == 0 {
-                        let _ = io::Error::last_os_error();
-                    }
-                    Some(j)
-                }
-                _ => None,
+            match attach_job(&mut pi) {
+                Ok(j) => Some(j),
+                Err(e) => return Err(e),
             }
         } else {
             None
@@ -497,12 +503,47 @@ fn exit_status_from_code(code: u32) -> ExitStatus {
     ExitStatus::from_raw(code)
 }
 
-/// 把 AppContainer SID 的 ACE 加到 `path` 的 DACL 上。
+/// 把 AppContainer SID 的 ACE 合并进 `path` 的**现有** DACL。
+///
+/// 必须先把旧 DACL 读出来当 `OldAcl`：`SetEntriesInAclW` 的 `OldAcl` 为 NULL 时
+/// 只会按传入的 `EXPLICIT_ACCESS` **新建**一条 ACL，而 `SetNamedSecurityInfoW` 把它当作
+/// 整个 DACL 写回 ⇒ 会抹掉用户/SYSTEM/Administrators 原有的 ACE，工作区再也进不去。
 fn grant_path(path: &Path, sid: PSID, permissions: u32) -> Result<()> {
+    modify_dacl(path, sid, permissions, GRANT_ACCESS)
+}
+
+/// 把授给这个 SID 的 ACE 从 DACL 里撤掉（`Drop` 时调，撤销沙箱留的痕迹）。
+fn revoke_path(path: &Path, sid: PSID) -> Result<()> {
+    modify_dacl(path, sid, 0, REVOKE_ACCESS)
+}
+
+/// 读现有 DACL → 把一条 ACE 合并进去 → 写回。`mode` 为 `GRANT_ACCESS` 加权、`REVOKE_ACCESS` 撤权。
+fn modify_dacl(path: &Path, sid: PSID, permissions: u32, mode: i32) -> Result<()> {
     let w = to_wide(&path.to_string_lossy());
+
+    // 现有的 DACL 必须先读出来，否则写回时会把原来的 ACE 全抹掉。
+    let mut old_acl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `w` 是 NUL 结尾的宽串；`old_acl` / `sd` 由系统分配，前者不必释放，`sd` 用 `LocalFree` 收回。
+    let r0 = unsafe {
+        GetNamedSecurityInfoW(
+            w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut old_acl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if r0 != 0 {
+        bail!("GetNamedSecurityInfoW failed (error {r0}) for {}", path.display());
+    }
+
     let ea = EXPLICIT_ACCESS_W {
         grfAccessPermissions: permissions,
-        grfAccessMode: GRANT_ACCESS,
+        grfAccessMode: mode,
         grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
         Trustee: TRUSTEE_W {
             pMultipleTrustee: std::ptr::null_mut(),
@@ -514,9 +555,10 @@ fn grant_path(path: &Path, sid: PSID, permissions: u32) -> Result<()> {
     };
 
     let mut new_acl: *mut ACL = std::ptr::null_mut();
-    // SAFETY: `ea` / `w` 在本次调用内有效；`new_acl` 由系统分配，随后由 `LocalFree` 收回。
-    let r = unsafe { SetEntriesInAclW(1, &ea, std::ptr::null(), &mut new_acl) };
+    // SAFETY: `ea` / `old_acl` 在本次调用内有效；`new_acl` 由系统分配，随后用 `LocalFree` 收回。
+    let r = unsafe { SetEntriesInAclW(1, &ea, old_acl, &mut new_acl) };
     if r != 0 {
+        unsafe { LocalFree(sd) };
         bail!("SetEntriesInAclW failed (error {r}) for {}", path.display());
     }
 
@@ -532,18 +574,61 @@ fn grant_path(path: &Path, sid: PSID, permissions: u32) -> Result<()> {
             std::ptr::null(),
         )
     };
-    // SAFETY: `new_acl` 由 SetEntriesInAclW 分配，必须释放。
+    // SAFETY: `new_acl` 由 SetEntriesInAclW 分配，`sd` 由 GetNamedSecurityInfoW 分配，两者都归调用方释放。
     unsafe {
         LocalFree(new_acl as *mut c_void);
+        LocalFree(sd);
     }
     if r2 != 0 {
         bail!(
-            "SetNamedSecurityInfoW failed (error {r2}) while granting {:?} on {}",
-            permissions,
+            "SetNamedSecurityInfoW failed (error {r2}) while modifying the DACL on {}",
             path.display()
         );
     }
     Ok(())
+}
+
+/// 建一个 Job Object 并挂上 `pi` 的进程（失败时把挂起子进程与句柄一并了掉）。
+fn attach_job(pi: &mut PROCESS_INFORMATION) -> Result<HANDLE> {
+    // SAFETY: 传空属性与空名，返回句柄或空。
+    let j = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if j.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: `pi` 是刚建的挂起子进程，尚未交出。
+        reap_suspended(pi);
+        return Err(anyhow::Error::new(err))
+            .context("CreateJobObjectW failed for the sandboxed command");
+    }
+    // SAFETY: `j` 是新建的有效句柄；`pi.hProcess` 是刚起的进程。
+    if unsafe { AssignProcessToJobObject(j, pi.hProcess) } == 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: `j` 尚未交给 `OwnedHandle`，由本函数关闭。
+        unsafe { CloseHandle(j) };
+        // SAFETY: 同上，`pi` 尚未交出。
+        reap_suspended(pi);
+        return Err(anyhow::Error::new(err))
+            .context("AssignProcessToJobObject failed for the sandboxed command");
+    }
+    Ok(j)
+}
+
+/// 把刚 `CreateProcessW` 出来的挂起子进程了掉：先杀再关两个句柄。
+///
+/// 用于 `spawn` 在子进程交给调用方之前的失败路径（否则挂起的子进程永不运行、句柄还漏着）。
+fn reap_suspended(pi: &mut PROCESS_INFORMATION) {
+    if !pi.hProcess.is_null() {
+        // SAFETY: `pi.hProcess` 是本次 CreateProcessW 的产出，尚未交出。
+        unsafe {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hProcess);
+        }
+        pi.hProcess = std::ptr::null_mut();
+    }
+    if !pi.hThread.is_null() {
+        // SAFETY: `pi.hThread` 同上。
+        unsafe { CloseHandle(pi.hThread) };
+        pi.hThread = std::ptr::null_mut();
+    }
 }
 
 /// 建一个 AppContainer profile，返回它的 SID（调用方负责 `FreeSid`）。

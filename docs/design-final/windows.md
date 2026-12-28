@@ -255,7 +255,7 @@ Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ �
 `-DryRun` 是零副作用的前置验证：不构建、不写文件、不碰 PATH。
 
 **怎么判成败**：看退出码与最后几行。正常时三条关键输出齐全：
-`Finished \`release\` profile`、`已安装：`（或 `已覆盖：`）、`自检通过（--help 退出码 0）`。
+cargo 的 `Finished` 行（release profile）、`已安装：`（或 `已覆盖：`）、`自检通过（--help 退出码 0）`。
 
 | 错误文案 | 做什么 |
 |---|---|
@@ -303,7 +303,7 @@ because running scripts is disabled on this system`），而用户不该为装�
 「找不到 C 链接器 cc」——那份 `cc` 检查是给 unix 用的，Windows 走 MSVC。
 
 `install.ps1` 与 `install.sh` 同形（目标 `ys-agent` / `weixin-channel` / `all`，`-Dest` / `-DryRun` /
-`-Uninstall`），另有三处 Windows 必需的差异：
+`-Uninstall` / `-NoPath`），另有三处 Windows 必需的差异：
 
 | 差异 | 为什么 |
 |---|---|

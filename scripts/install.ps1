@@ -298,18 +298,18 @@ Assert-Toolchain
 # ---- 4.5 PATH：新机器上不写这一步，装完敲 ys-agent 仍然是『找不到』 -------
 $PathAdded = $false
 $PathErr = ''
-$PathInProcess = $false
+# 给用户照抄的一行（PS 双引号里的 `" 是 cmd 语法、会报错，故只拼一次）。
+$manualPathCmd = "[Environment]::SetEnvironmentVariable('Path', '$DstDir;' + " +
+    "[Environment]::GetEnvironmentVariable('Path','User'), 'User')"
 $pathParts = ($env:PATH -split [System.IO.Path]::PathSeparator) |
     Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
-if ($pathParts -contains $DstDir.TrimEnd('\')) {
-    $PathInProcess = $true
-} else {
+$InPathBefore = $pathParts -contains $DstDir.TrimEnd('\')
+if (-not $InPathBefore) {
     if (-not $NoPath) {
         try { $PathAdded = Add-ToUserPath $DstDir } catch { $PathErr = $_.Exception.Message }
     }
     # 当前进程同步一份：后面的『运行期依赖 ys-agent』检查靠它才看得到刚装的文件。
     $env:PATH = "$DstDir;$env:PATH"
-    $PathInProcess = $true
 }
 
 # ---- 5. 逐目标构建 + 安装 ----------------------------------------------------
@@ -340,18 +340,18 @@ foreach ($t in $Resolved) {
 }
 
 # ---- 6. 收尾：PATH -----------------------------------------------------------
-if (-not $PathInProcess) {
-    Say ''
-    Say "提示：$DstDir 不在 PATH 里（-NoPath 下不自动写）。要能直接敲 ys-agent，把它加进去："
-    Say "  [Environment]::SetEnvironmentVariable('Path', \"$DstDir;\" + [Environment]::GetEnvironmentVariable('Path','User'), 'User')"
-} elseif ($PathAdded) {
+if ($PathAdded) {
     Say ''
     Say "已把 $DstDir 写进用户级 PATH —— 新开的终端直接敲 ys-agent 就能用。"
     Say '当前这个终端窗口要生效，重开一个新窗口即可。'
 } elseif ($PathErr) {
     Say ''
     Say "写用户级 PATH 失败：$PathErr"
-    Say "  手动加： [Environment]::SetEnvironmentVariable('Path', \"$DstDir;\" + [Environment]::GetEnvironmentVariable('Path','User'), 'User')"
+    Say "  手动加： $manualPathCmd"
+} elseif (-not $InPathBefore) {
+    Say ''
+    Say "提示：$DstDir 不在 PATH 里（-NoPath：没自动写）。要能直接敲 ys-agent，把它加进去："
+    Say "  $manualPathCmd"
 }
 
 Say ''

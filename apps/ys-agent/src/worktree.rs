@@ -100,9 +100,24 @@ pub fn worktrees_dir() -> PathBuf {
     let base = if base.is_absolute() {
         base
     } else {
-        PathBuf::from("/tmp")
+        fallback_tmp()
     };
     base.join(format!("yushan-worktrees-{}", std::process::id()))
+}
+
+/// `temp_dir()` 也不是绝对路径时的最后兜底：unix `/tmp`，Windows 先看 `TEMP`/`TMP` 再看系统目录。
+#[cfg(windows)]
+fn fallback_tmp() -> PathBuf {
+    std::env::var_os("TEMP")
+        .or_else(|| std::env::var_os("TMP"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Temp"))
+}
+
+#[cfg(not(windows))]
+fn fallback_tmp() -> PathBuf {
+    PathBuf::from("/tmp")
 }
 
 /// `$HOME`（回退 `$USERPROFILE`，与 `config::Config` 的解析保持一致）。
@@ -114,7 +129,26 @@ fn home_dir() -> Option<PathBuf> {
 
 /// 取规范化路径；路径不存在时原样返回（不报错）。
 fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim(p)
+}
+
+/// Windows 的 `canonicalize` 返回 `\\?\C:\…` 逐字路径：git worktree 不认这种前缀，本仓的路径拼接也跟着带上它 ⇒ 一律去掉。
+#[cfg(windows)]
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.strip_prefix(r"UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        return PathBuf::from(rest);
+    }
+    p
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    p
 }
 
 /// 校验 `name`：`path_for` 直接拼路径，未校验的 `../x` 会把落点带出 ys 目录。
@@ -554,16 +588,19 @@ mod tests {
             "`a/b` 与 `a-b` 不得撞同一落点"
         );
 
-        // 仓库在 HOME 外 ⇒ 绝对路径的各分量嵌套（去掉根分隔符）。
+        // 仓库在 HOME 外 ⇒ 绝对路径的各分量嵌套（只取 Normal 分量，与 `repo_components` 同口径）。
         let outside = unique_tmp_dir("outside");
         let p = path_for(&outside, "feat").unwrap();
         assert!(p.starts_with(&trees), "落点应在 worktrees 根下：{p:?}");
         assert_eq!(p.file_name().unwrap(), "feat");
         let outside_c = canonical(&outside);
-        let rel = outside_c.strip_prefix("/").unwrap();
+        let rel: PathBuf = outside_c
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .collect();
         assert!(
-            p.parent().unwrap().ends_with(rel),
-            "绝对路径分量应原样嵌套：{p:?}"
+            p.parent().unwrap().ends_with(&rel),
+            "绝对路径分量应原样嵌套：{p:?}（期望尾段 {rel:?}）"
         );
 
         // 非法名仍被拒（先于任何拼接）。

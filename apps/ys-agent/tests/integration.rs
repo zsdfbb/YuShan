@@ -2,14 +2,21 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ys_component::{RunLimits, RuntimeContext};
-use ys_core::{ContentBlock, Message, Role, StopReason, ToolCallId};
-use ys_event::{AgentEvent, CollectingSink};
+use ys_core::{ContentBlock, Message, Role, ToolCallId};
+#[cfg(unix)]
+use ys_core::StopReason;
+use ys_event::CollectingSink;
+#[cfg(unix)]
+use ys_event::AgentEvent;
 use ys_loop::{AgentInput, AgentLoop, BasicLoop};
 use ys_model::{FinishReason, Model, ModelError, ModelEventSink, ModelRequest, ModelResponse};
 use ys_session::MemorySession;
 use ys_tool::{Tool, ToolContext};
+#[cfg(unix)]
 use ys_tools_basic::exec::SearchBackends;
-use ys_tools_basic::{EditTool, GrepTool, ReadTool, WriteTool};
+#[cfg(unix)]
+use ys_tools_basic::GrepTool;
+use ys_tools_basic::{EditTool, ReadTool, WriteTool};
 
 /// 进程内唯一临时目录：原子序号 + `process::id()`（固定名在并行测试下会互相 `remove_dir_all`）。
 fn unique_dir(tag: &str) -> PathBuf {
@@ -78,9 +85,11 @@ impl Model for MockCodingModel {
 }
 
 /// 仿 [`MockCodingModel`]，但首次回一个 `grep` tool call，第二次回文本。
+#[cfg(unix)]
 struct MockGrepModel;
 
 #[async_trait::async_trait]
+#[cfg(unix)]
 impl Model for MockGrepModel {
     fn model_id(&self) -> &str {
         "mock-grep"
@@ -220,6 +229,8 @@ async fn test_full_agent_turn_with_mock_model() {
 }
 
 /// N12：搜索工具经循环的端到端 —— 循环须真正执行 `grep`、把非错误的工具结果喂回模型并以 `Completed` 收束；后端用 `posix_only` 注入降级路径，不依赖开发机是否装了 `rg`。
+// 夹具走 POSIX 降级 grep 二进制，Windows 上没有 `grep`。
+#[cfg(unix)]
 #[tokio::test]
 async fn test_grep_tool_via_loop_end_to_end() {
     let tmp = unique_dir("grep_e2e");

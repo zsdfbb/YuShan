@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
+// `child` 只被 `SandboxImpl::execute` 的默认实现用，而实现在非 unix 平台不存在（见平台工厂）。
+#[cfg(unix)]
 pub mod child;
 #[cfg(feature = "cli")]
 pub mod cli;
@@ -25,6 +27,7 @@ pub use config::{CapOp, Capability, CapabilityConfig, SandboxConfig};
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod macos;
+pub mod windows;
 
 // ---------------------------------------------------------------------------
 // LandlockPerm + LandlockRule
@@ -127,6 +130,8 @@ pub enum DenyMechanism {
     Seccomp,
     /// 由 macOS Seatbelt（SBPL + `sandbox-exec`）拒绝。
     Seatbelt,
+    /// 由 Windows AppContainer（ACL 授予）拒绍。
+    AppContainer,
     /// 未知或无法识别的机制（仅凭退出码判断，无结构化证据）。
     Unknown,
 }
@@ -169,6 +174,18 @@ impl ExitReason {
 // 平台工厂
 // ---------------------------------------------------------------------------
 
+/// 当前进程是否以 root 身份运行；非 unix 平台无 uid 概念，恒按 root 算（不叠加隐式 userns）。
+#[cfg(unix)]
+pub(crate) fn running_as_root() -> bool {
+    // SAFETY: geteuid(2) 无参数、不访问内存。
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn running_as_root() -> bool {
+    true
+}
+
 fn create_sandbox_impl(config: config::SandboxConfig) -> anyhow::Result<Box<dyn SandboxImpl>> {
     #[cfg(target_os = "linux")]
     {
@@ -193,7 +210,19 @@ fn create_sandbox_impl(config: config::SandboxConfig) -> anyhow::Result<Box<dyn 
         Ok(Box::new(macos::imp::MacSandbox::new(&config.macos, &cwd)?))
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        let cwd = std::env::current_dir().map_err(|e| {
+            anyhow::anyhow!("failed to determine the current directory for the Windows sandbox: {e}")
+        })?;
+        Ok(Box::new(windows::imp::WinSandbox::new(
+            &config.windows,
+            &cwd,
+            config.process_group,
+        )?))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = config;
         anyhow::bail!(
@@ -225,8 +254,14 @@ pub fn check_capabilities() -> String {
         macos_capabilities_report()
     }
 
+    // Windows：AppContainer + Job Object 能力矩阵（真探测）。
+    #[cfg(target_os = "windows")]
+    {
+        windows_capabilities_report()
+    }
+
     // 其余平台（既非 Linux 也非 macOS）：ys-seabox 根本不支持，如实说明。
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         "Capability                    Status\n\
          ----------------------------- --------------------\n\
@@ -238,6 +273,31 @@ pub fn check_capabilities() -> String {
          macOS (Seatbelt) only.\n"
             .to_string()
     }
+}
+
+/// Windows 能力矩阵：AppContainer / Job Object 的运行时探测结果。
+#[cfg(target_os = "windows")]
+fn windows_capabilities_report() -> String {
+    let appcontainer = if windows::imp::probe_appcontainer() {
+        "available"
+    } else {
+        "not available"
+    };
+    let job = if windows::imp::probe_job_object() {
+        "available"
+    } else {
+        "not available"
+    };
+    format!(
+        "Capability                    Status\n\
+         ----------------------------- --------------------\n\
+         AppContainer                  {appcontainer}\n\
+         Job Object                    {job}\n\
+         Landlock                      not available (Linux only)\n\
+         Seccomp                       not available (Linux only)\n\
+         Seatbelt (sandbox-exec)       not available (macOS only)\n\n\
+         Windows sandbox backend: AppContainer (filesystem) + Job Object (process tree).\n"
+    )
 }
 
 /// Linux 能力矩阵：Landlock ABI、Seccomp、7 种 namespace 的运行时探测结果。
@@ -442,9 +502,14 @@ pub fn sandbox_applicable() -> bool {
             .status()
             .is_ok_and(|s| s.success())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         true
+    }
+    // 其它平台（Windows 等）没有沙箱后端：`from_config` 会直接 bail，此处必须一致报不可用。
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
     }
 }
 
@@ -537,11 +602,22 @@ pub enum StdioConfig {
     Inherit,
     /// 内部 pipe；通过 `SandboxChild::take_stdout` / `take_stderr` / `take_stdin` 取出。
     Piped,
-    /// 预开 fd → dup2；`-1` 表示不修改对应标准流。
+    /// 预开 fd → dup2；`-1` 表示不修改对应标准流。**仅 unix**。
     Fd {
         stdin: i32,
         stdout: i32,
         stderr: i32,
+    },
+    /// 预开文件句柄 → 子进程的 0/1/2。**仅 Windows**。
+    ///
+    /// 与 unix 的 `Fd` 同义：Windows 没有 fd，只能传句柄。
+    /// 用 `std::os::windows::io::AsRawHandle` 取出的裸值；
+    /// `0` 表示「不修改对应标准流」（Windows 的 NULL 句柄）。
+    #[cfg(windows)]
+    Handle {
+        stdin: usize,
+        stdout: usize,
+        stderr: usize,
     },
 }
 
@@ -696,6 +772,15 @@ pub struct SandboxChild {
 }
 
 impl SandboxChild {
+    /// 由平台实现构造（`Box<dyn SandboxChildImpl>` 不收外部 crate）。
+    /// 只被 Windows 后端用（Unix 侧两个后端直接构造 `Box<dyn SandboxChildImpl>`）。
+    #[cfg(target_os = "windows")]
+    pub(crate) fn from_impl(inner: impl SandboxChildImpl + 'static) -> Self {
+        Self {
+            inner: Box::new(inner),
+        }
+    }
+
     /// 非阻塞收割（`WNOHANG`）。已收割后幂等返回缓存状态。
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.inner.try_wait()
@@ -722,22 +807,50 @@ impl SandboxChild {
         self.inner.id()
     }
 
-    /// 取出 stdout 读端 fd（`Piped` 时）。
+    /// 取出 stdout 读端（`Piped` 时）：unix 是 fd，Windows 是句柄。
     #[cfg(unix)]
     pub fn take_stdout(&mut self) -> Option<OwnedFd> {
         self.inner.take_stdout()
     }
 
-    /// 取出 stderr 读端 fd（`Piped` 时）。
+    /// 取出 stdout 读端（`Piped` 时）：unix 是 fd，Windows 是句柄。
+    #[cfg(windows)]
+    pub fn take_stdout(&mut self) -> Option<std::os::windows::io::OwnedHandle> {
+        self.inner.take_stdout()
+    }
+
+    /// 取出 stderr 读端（`Piped` 时）。
     #[cfg(unix)]
     pub fn take_stderr(&mut self) -> Option<OwnedFd> {
         self.inner.take_stderr()
     }
 
-    /// 取出 stdin 写端 fd（`Piped` 时）。
+    /// 取出 stderr 读端（`Piped` 时）。
+    #[cfg(windows)]
+    pub fn take_stderr(&mut self) -> Option<std::os::windows::io::OwnedHandle> {
+        self.inner.take_stderr()
+    }
+
+    /// 取出 stdin 写端（`Piped` 时）。
     #[cfg(unix)]
     pub fn take_stdin(&mut self) -> Option<OwnedFd> {
         self.inner.take_stdin()
+    }
+
+    /// 取出 stdin 写端（`Piped` 时）。
+    #[cfg(windows)]
+    pub fn take_stdin(&mut self) -> Option<std::os::windows::io::OwnedHandle> {
+        self.inner.take_stdin()
+    }
+
+    /// 关掉 stdin 写端（`Piped` 时子进程读 stdin 立即见 EOF）：unix 上 drop 写端 fd，其它平台无管道可关。
+    pub fn close_stdin(&mut self) {
+        #[cfg(unix)]
+        drop(self.take_stdin());
+        #[cfg(windows)]
+        {
+            let _ = self.take_stdin();
+        }
     }
 
     /// 若黑名单 syscall 被 seccomp USER_NOTIF 拦截，返回 `(syscall_nr, arch)`。
@@ -765,15 +878,24 @@ pub(crate) trait SandboxChildImpl: Send {
     fn kill(&mut self) -> io::Result<()>;
     /// business 进程在宿主命名空间的 pid（= kill 目标）。
     fn id(&self) -> u32;
-    /// 取出 stdout 读端 fd（`Piped` 时）。
+    /// 取出 stdout 读端（`Piped` 时）。
     #[cfg(unix)]
     fn take_stdout(&mut self) -> Option<OwnedFd>;
-    /// 取出 stderr 读端 fd（`Piped` 时）。
+    /// 取出 stdout 读端（`Piped` 时）。
+    #[cfg(windows)]
+    fn take_stdout(&mut self) -> Option<std::os::windows::io::OwnedHandle>;
+    /// 取出 stderr 读端（`Piped` 时）。
     #[cfg(unix)]
     fn take_stderr(&mut self) -> Option<OwnedFd>;
-    /// 取出 stdin 写端 fd（`Piped` 时）。
+    /// 取出 stderr 读端（`Piped` 时）。
+    #[cfg(windows)]
+    fn take_stderr(&mut self) -> Option<std::os::windows::io::OwnedHandle>;
+    /// 取出 stdin 写端（`Piped` 时）。
     #[cfg(unix)]
     fn take_stdin(&mut self) -> Option<OwnedFd>;
+    /// 取出 stdin 写端（`Piped` 时）。
+    #[cfg(windows)]
+    fn take_stdin(&mut self) -> Option<std::os::windows::io::OwnedHandle>;
     /// 若黑名单 syscall 被 seccomp USER_NOTIF 拦截，返回 `(syscall_nr, arch)`。
     fn blocked(&self) -> Option<(u32, u32)>;
     /// 进程是否因超时被强制杀死。
@@ -797,7 +919,15 @@ trait SandboxImpl: Send + Sync {
     /// 默认实现：`spawn(Piped)` 后委托 [`crate::child::run_to_output`]
     ///（平台无关的 drain + 超时 + kill 组合，写一次）。
     fn execute(&self, spec: &CommandSpec) -> anyhow::Result<CommandOutput> {
-        crate::child::run_to_output(self.spawn(spec, StdioConfig::Piped)?, spec)
+        #[cfg(unix)]
+        {
+            crate::child::run_to_output(self.spawn(spec, StdioConfig::Piped)?, spec)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = spec;
+            anyhow::bail!("execute is not supported on this platform")
+        }
     }
 
     /// 将已完成命令的退出码归类为一个 [`ExitReason`]，
@@ -837,7 +967,7 @@ impl Sandbox {
         let ns = &config.namespaces;
         // D2：--cap-add 需要 userns 承载新 cap（防 cap 回灌宿主命名空间），
         // 与 pid/net 自动叠加 userns 的模式一致。
-        let effective_user = (ns.pid && !ns.user && unsafe { libc::geteuid() } != 0)
+        let effective_user = (ns.pid && !ns.user && !running_as_root())
             || config.capabilities.has_add();
         let config = if effective_user {
             let mut c = config;

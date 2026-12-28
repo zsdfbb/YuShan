@@ -1382,9 +1382,11 @@ mod tests {
     }
 
     /// 锁住信封属性必须转义、正文绝不转义（正文是 markdown，转义即内容损坏）。
+    #[cfg(unix)]
     #[test]
     fn test_expand_invocation_escapes_attributes_but_not_body() {
         let root = temp_dir("escape_attr");
+        // 目录名里的 `"` 在 Windows 文件名中非法 ⇒ 本夹具只在 unix 上可建。
         // 目录名同时含 `"` 与 `&`：都不是空白 / 控制字符 ⇒ 合法。
         let command = "q\"uote&x";
         let md = write_skill(
@@ -1414,6 +1416,7 @@ mod tests {
     }
 
     /// 锁住目录名注入面：含换行 / 制表符 / ANSI 的目录整条丢弃并各产一条单行诊断，目录里不得出现伪造条目。
+    #[cfg(unix)]
     #[test]
     fn test_directory_name_with_control_chars_is_rejected() {
         let root = temp_dir("bad_dirname");

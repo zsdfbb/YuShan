@@ -30,6 +30,23 @@ $ ./target/release/ys-agent             # 交互式 TUI（默认）
 开发期也可以 `cargo run -p ys-agent`（同上，官方入口是脚本）。
 需要 Rust 1.88+（edition 2024）。
 
+### Windows 上启动
+
+产物是原生 PE（`target/release/ys-agent.exe`），直接跑，不经 WSL：
+
+```console
+$ ./scripts/cargo-build.sh build --release
+$ ./target/release/ys-agent.exe                 # 交互式 TUI
+```
+
+前置：Rust 1.88+（host `x86_64-pc-windows-msvc`）+ MSVC Build Tools（rustc 自己找链接器，不在 `PATH` 也行）；
+**装 ripgrep 与 fd**（无后端时回退的 `grep -r` / `find` 在 Windows 上不存在）。
+`./scripts/install.sh` 不适用于 Windows（依赖检查只认 Debian/Ubuntu 与 macOS）——
+把 `target/release/ys-agent.exe` 拷到 `PATH` 里任一目录即可（是副本，重建后要再拍一次）。
+
+Windows 上的行为差异（`bash` 工具跑 `cmd /C`、沙箱不可用、只有 Ctrl+C、TUI 状态行按 UTC 等）见
+[`docs/design-final/windows.md`](../../docs/design-final/windows.md) §5。
+
 **工作区是当前目录**：所有文件工具（`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls`）
 都以启动时的 CWD 为根；project 级 skill 也从 `<cwd>/.yushan/skills` 扫。
 

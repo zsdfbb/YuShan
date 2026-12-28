@@ -84,8 +84,37 @@ pub fn proc_state(pid: u32) -> ProcState {
     }
 }
 
-/// 查询 `pid` 的存活状态（非 unix 不支持）。
-#[cfg(not(unix))]
+/// 查询 `pid` 的存活状态（Windows：`OpenProcess` + 零超时等待）。
+#[cfg(windows)]
+pub fn proc_state(pid: u32) -> ProcState {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    // SAFETY: 只取一个 SYNCHRONIZE 句柄，不读写目标进程内存。
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        // 打不开只有两种可能：进程已不在（ERROR_INVALID_PARAMETER）或无权访问（仍存在）。
+        return match std::io::Error::last_os_error().raw_os_error() {
+            Some(87) => ProcState::Gone,
+            Some(5) => ProcState::Running,
+            _ => ProcState::Unknown,
+        };
+    }
+    // SAFETY: `handle` 刚由 `OpenProcess` 取得且未关闭；0ms 即只查当前状态。
+    let waited = unsafe { WaitForSingleObject(handle, 0) };
+    // SAFETY: 同上，句柄只关一次。
+    unsafe { CloseHandle(handle) };
+    if waited == WAIT_TIMEOUT {
+        ProcState::Running
+    } else {
+        ProcState::Gone
+    }
+}
+
+/// 查询 `pid` 的存活状态（其它非 unix 平台不支持）。
+#[cfg(not(any(unix, windows)))]
 pub fn proc_state(_pid: u32) -> ProcState {
     ProcState::Unknown
 }

@@ -734,7 +734,8 @@ mod tests {
         let err = resolve_image(&path_str(&missing), &MediaCache::new()).unwrap_err();
         match err {
             MediaError::ReadFailed { reason, .. } => {
-                assert!(reason.contains("No such file"), "reason = {reason}");
+                // OS 原文随语言变化（中文 Windows 不给 "No such file"）⇒ 只断言「有原因」。
+                assert!(!reason.is_empty(), "reason 不得为空");
             }
             other => panic!("期望 ReadFailed，得到 {other:?}"),
         }

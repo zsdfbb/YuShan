@@ -6,6 +6,7 @@
 //! landlock 规格解析的 [`parse_landlock_spec`] 等工具函数。
 
 use crate::macos::config::MacOsConfig;
+use crate::windows::config::WindowsConfig;
 use crate::{LandlockPerm, LandlockRule};
 
 // mount(2) flags 数值（不依赖 libc，config 层不需要 libc）
@@ -46,6 +47,8 @@ pub struct SandboxConfig {
     /// `MacOsConfig::default()` = 未配置 ⇒ 不施加 Seatbelt（直接执行），
     /// 与 Linux 空 `landlock` 直通一致。见 design §4.0。
     pub macos: MacOsConfig,
+    /// Windows AppContainer 配置（`--windows-*`）。仅在 Windows 生效。
+    pub windows: WindowsConfig,
 }
 
 impl Default for SandboxConfig {
@@ -62,6 +65,7 @@ impl Default for SandboxConfig {
             capabilities: CapabilityConfig::default(),
             process_group: true,
             macos: MacOsConfig::default(),
+            windows: WindowsConfig::default(),
         }
     }
 }
@@ -680,11 +684,18 @@ impl CapabilityConfig {
 /// ```
 pub fn expand_tilde(s: &str) -> String {
     if s.starts_with("~/") || s == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = home_dir() {
             return s.replacen('~', &home.to_string_lossy(), 1);
         }
     }
     s.to_string()
+}
+
+/// 家目录：`$HOME`，Windows 上回退 `$USERPROFILE`（Windows 不设 `HOME`）。
+fn home_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
 }
 
 // ---------------------------------------------------------------------------

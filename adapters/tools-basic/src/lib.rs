@@ -2,6 +2,7 @@ pub mod background;
 pub mod bash;
 pub mod bg_output;
 pub mod bg_tools;
+pub mod decode;
 pub mod edit;
 pub mod exec;
 pub mod find;
@@ -13,6 +14,7 @@ pub mod plugin;
 pub mod proc_group;
 pub mod proc_state;
 pub mod read;
+pub mod shell;
 pub mod view_image;
 pub mod write;
 
@@ -22,6 +24,7 @@ pub use background::{
 pub use bash::BashTool;
 pub use bg_output::render_completion;
 pub use bg_tools::BashBgTool;
+pub use decode::decode_output;
 pub use edit::EditTool;
 pub use find::FindTool;
 pub use grep::GrepTool;
@@ -118,7 +121,8 @@ pub(crate) mod workspace_path {
 
             let notice = absolute_notice("read", &file.to_string_lossy(), &dir).unwrap();
             assert!(notice.contains("read：这个路径就在 workspace 根内"));
-            assert!(notice.contains("`docs/TODO.md`"));
+            let expected = format!("`docs{}TODO.md`", std::path::MAIN_SEPARATOR);
+            assert!(notice.contains(&expected), "{notice}");
 
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -219,6 +223,8 @@ pub(crate) mod search {
 /// `grep` / `find` / `ls` 的测试专用助手（三个模块共用同一套临时目录/假二进制/挂起护栏约定）。
 #[cfg(test)]
 pub(crate) mod test_support {
+    #![cfg_attr(not(unix), allow(dead_code))]
+
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 

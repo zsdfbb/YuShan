@@ -141,6 +141,18 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 - **凭据拒绝清单默认放行 `~/.ssh`**（其余 7 项仍拒）：`ys_tools_basic::default_credential_paths` 去掉它，否则 git 的 SSH 握手读 `known_hosts` / 私钥被拒（`hostkeys_foreach failed … Operation not permitted`）。清单可经 `config.toml` 的 `sandbox_credential_paths` 整份替换。
 - **每 workspace 只构造一次沙箱**（M8）：`Exec::detect_with_credentials` 在装配期一次（`toolset.rs:187`），
   `Exec` 是参数（`with_exec`），不是 `OnceLock` 全局；`app_loop` 与子表都复用那一份。
+- **权限配置启动后不可变**（硬约束，见 `docs/design.md` §2「安全能力作为可选组件」）：
+  权限配置（读写根 / 网络 / 凭据拒绝清单）是启动时定死的一组配置；`/cd`、`bash` 的 `worktree` 入参
+  只改**工作目录**，**不得**重算或替换它。
+  **当前实现不符**（按新定义列作缺口，待改）：
+  - `/cd` 与 `/resume` 走 `install_agent` → `*exec = built.exec`（`app_loop.rs:1982` 一带）：写根
+    随新目录重算 ⇒ 改了权限配置。应改成：`/cd` 只换工具执行位置，写根保持启动时那一份。
+  - `bash` 的 `worktree` 入参走 `Exec::for_workspace`（`launch.rs:344`）：拿树路径再造一份
+    `build_config` ⇒ 同样是运行期重算权限。应改成：启动时确定一份树集合（或一份权限配置），
+    运行期只能在其中选位置。
+  - `git_dirs_outside`（`launch.rs:667`）从 `<ws>/.git` 现读 `gitdir:` 并当写根 —— 指针文件可被
+    模型改写，指向 `/` 时写根变成 `/`（已复现）。**这是绕过（必须修复的安全问题）**：
+    gitdir / commondir 必须由宿主在沙箱外算出，或硬校验其落在受管 worktrees 根 / 主仓 `.git` 之内。
 - **`StdioTarget::Piped` 必先 `drop(take_stdin())`**：`spawn_sandbox`（`launch.rs:499`）与
   `spawn_sandbox_sync`（`:398`）都在 spawn 后立刻关掉 stdin 写端，否则子进程读 stdin 挂起
   （`launch.rs:1008`/`:1041` 两条用例夹住）。

@@ -41,6 +41,7 @@ YuShan/
 │   └── ys-weixin-channel         # 微信 iLink 通道：把手机微信接到本机 `ys-agent --json`
 ├── docs/                         # 设计与过程产物；**「去哪找什么」就在这一层**
 │   ├── architecture.md           # 架构全貌（15 节：分层 / 信道 / 时序 / 数据流 / 输出三分 / TUI 形态 / 测试分层）
+│   ├── principles.md             # 最高原则（优先级高于其余全部设计；编号不重用，可继续追加）
 │   ├── design.md                 # 架构规范、核心 trait、Hook/Event 边界、测试矩阵
 │   ├── extension-points.md       # 新需求归类（Event / Tool / Follow-up / 还是真需要 Hook）
 │   ├── CONTEXT.md                # 术语表（轮 / 回合 / 追问 / 任务 四层计数 + 禁歧义词；StopReason / 错误结果 vs 基础设施失败…）
@@ -87,12 +88,17 @@ YuShan/
 
 以下是 `docs/design.md` 不变量 + 历次 ADR 的摘要。**新增代码违反任何一条都算设计偏离，需先改设计文档。**
 
+**最高原则（优先于本文件其余每一条）：权限配置启动期定死、运行期不可变、不可绕过。**
+**与之冲突的设计都是错的** —— 无论它多方便。全文见 `docs/principles.md`（P1），
+术语见 `docs/CONTEXT.md` 的「权限配置 / workspace / 工作目录」。
+
 - **依赖方向单向**：`ys-core` ← 组件接口 ← loop/runtime ← 应用适配器
   - **`ys-core` / `ys-event` / `ys-protocol` 不含 tokio**（直接与间接皆无）
   - **`ys-tui-coding` 不依赖 `ys-runtime`**（编译器强制）；**UI 线程必须无 runtime 上下文**（`blocking_send` 在 async 上下文会 panic）
   - **`ys-component` 不直接依赖 tokio**（经 `ys-session` 间接引入）；`ys-session` / `ys-loop` / `ys-runtime` 可用 tokio
 - **最小核心**：Runtime 只提供一次 Agent Turn 所需能力，其余（文件系统 / Shell / TUI / 记忆 / 子 Agent）均为可选组件；原则全文见 `docs/design.md` §2
 - **安全能力内置、按场景组合**：`ys-seabox`（OS 级沙箱）、`ys-tool::ApprovalHandler`（审批）、权限门作为可选组件提供，默认档位面向本地个人使用，可按场景组合成更严格的企业协作档。**OS 层强制点（内核沙箱、审批调用点）由本仓负责**；策略来源与多租户、业务级隔离由上层项目负责。静态编译与 feature 隔离保持，安全组件可关；`ToolRegistry` 只按名称查找工具，权限判定由组合层执行
+- **权限配置不可变（P1 摘要）**：运行期不得重算或替换权限配置（`/cd`、`worktree` 入参都是只改工作目录）；不得从沙箱可写区内容派生权限；**发现绕过即为必须修复的安全问题**。详见 `docs/principles.md` P1
 - **四者边界不可混淆**：Event 观察、Hook 控制、Component 提供能力、Loop 决定推进规则
 - **静态组合优先**：能力通过 crate + feature 组合；动态插件只做运行时扩展、不支持热插拔
 - **不跨动态库边界传递 Rust trait object、Tokio 类型或跨库所有权对象** —— 推论：`ModelEventSink` 必须保持同步 `fn`

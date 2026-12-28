@@ -1283,6 +1283,10 @@ fn status_segments(app: &App) -> Vec<(String, StatusTone)> {
     let agent = app.view.agent.current.as_deref().unwrap_or("general");
     segs.push((agent.to_string(), StatusTone::User));
     segs.push((app.view.model_label(), StatusTone::Fg));
+    // 无沙箱段：只在真的被关掉时出现，放在 model 之后（窄终端下比 loop/goal 晚被剥）。
+    if app.view.sandbox_off {
+        segs.push(("沙箱关".to_string(), StatusTone::Warn));
+    }
     // 定时循环段：goal/loop 在 transcript 与 `/goal` 里能回看，故排在这两段之后（先被剥）。
     if let Some(loop_state) = &app.view.loop_state {
         let phase = match &loop_state.next_label {
@@ -3556,6 +3560,23 @@ mod tests {
         let txt = status_text(&app, 200);
         assert!(!txt.contains("第 5 轮"), "回合外不得显示轮号：{txt}");
         assert!(txt.contains("deepseek-chat"), "{txt}");
+    }
+
+    /// 状态栏的沙箱段：只在无沙箱（`sandbox_off`）时出现，位置在 model 之后；有沙箱时整段不出现。
+    #[test]
+    fn test_status_shows_sandbox_off_segment_only_when_off() {
+        let on = app_with(CodingView::for_test());
+        let txt = status_text(&on, 200);
+        assert!(!txt.contains("沙箱关"), "有沙箱时不得出现该段：{txt}");
+
+        let off = app_with(CodingView {
+            sandbox_off: true,
+            ..CodingView::for_test()
+        });
+        let txt = status_text(&off, 200);
+        let model_at = txt.find("deepseek-chat").expect("应有 model 段");
+        let sandbox_at = txt.find("沙箱关").expect("无沙箱时应有沙箱段");
+        assert!(model_at < sandbox_at, "沙箱段排在 model 之后：{txt}");
     }
 
     /// 没压过 / 没缓存读数 / 没 token 总量 ⇒ token 段**整段不出现**。

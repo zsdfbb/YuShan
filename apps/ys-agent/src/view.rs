@@ -114,6 +114,8 @@ pub fn build_view(
         agent: role_view,
         // 中性初值；真值由 `build_view_with_loop`（每帧）与 `view0` 之后的赋值补上。
         search_quota: Vec::new(),
+        // 中性初值；`view0` 由 `main` 按实际执行器补，每帧由 `build_view_with_loop` 填。
+        sandbox_off: false,
     }
 }
 
@@ -183,6 +185,8 @@ pub fn build_view_with_loop(
     panel: PanelView,
     role_view: ys_tui_coding::AgentView,
     web: &ys_tools_web::WebConfig,
+    // 当前执行器是否无沙箱（状态栏与 `/status` 的真值）。
+    sandbox_off: bool,
 ) -> CodingView {
     let mut view = build_view(
         cfg,
@@ -199,6 +203,7 @@ pub fn build_view_with_loop(
     view.goal = goal;
     view.panel = panel;
     view.search_quota = search_quota_rows(web, cfg);
+    view.sandbox_off = sandbox_off;
     view
 }
 
@@ -1370,6 +1375,7 @@ mod tests {
             PanelView::default(),
             Default::default(),
             &ys_tools_web::WebConfig::offline(ys_tools_web::FetchedDir::None),
+            false,
         );
 
         assert_eq!(view.loop_state, Some(loop_view), "loop_state 必须原样透传");
@@ -1402,6 +1408,7 @@ mod tests {
             PanelView::default(),
             Default::default(),
             &ys_tools_web::WebConfig::offline(ys_tools_web::FetchedDir::None),
+            false,
         );
 
         assert_eq!(view.loop_state, None, "没循环时 loop_state 必须是 None");

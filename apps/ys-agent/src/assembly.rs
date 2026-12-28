@@ -117,8 +117,8 @@ pub struct AgentFactory {
     session: ys_tool::SessionSlot,
     /// 扫描得到的自定义角色（启动期一次、`Arc` 跨重建共享）：父提示的 `<available_agents>` 与派发期 `plan_for` 同源读它。
     roles: Arc<Vec<crate::roles::RoleDef>>,
-    /// CLI 沙箱覆盖档位（`--no-sandbox` ⇒ `Some("off")`）：优先级最高。
-    sandbox_override: Option<String>,
+    /// 沙箱覆盖档位（`--no-sandbox` / `/sandbox off` ⇒ `Some("off")`）：运行期可改，压过 `config.toml` 的 `sandbox` 键。
+    sandbox_override: Mutex<Option<String>>,
     /// `read` 结果字节预算（`[runtime].result_budget_bytes`）；父子两表同值。
     result_budget: usize,
     /// 已探测的环境（后端 / 执行器 / 沙箱提示）按 `(workspace, 沙箱策略)` 缓存：角色切换只重建工具表。
@@ -178,7 +178,7 @@ impl AgentFactory {
             memory,
             session: ys_tool::SessionSlot::new(""),
             roles,
-            sandbox_override: None,
+            sandbox_override: Mutex::new(None),
             result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
             probe_cache: Mutex::new(HashMap::new()),
         }
@@ -242,10 +242,26 @@ impl AgentFactory {
         self
     }
 
-    /// CLI 沙箱覆盖档位（`--no-sandbox` ⇒ `Some("off")`）：压过 `config.toml` 的 sandbox 键。
+    /// 沙箱覆盖档位初值（`--no-sandbox` ⇒ `Some("off")`）：压过 `config.toml` 的 sandbox 键。
     pub fn with_sandbox_override(mut self, value: Option<String>) -> Self {
-        self.sandbox_override = value;
+        self.sandbox_override = Mutex::new(value);
         self
+    }
+
+    /// 运行期改沙箱覆盖档位（`/sandbox off|on`）：`Some("off")` = 关，`None` = 回到配置档位。
+    pub fn set_sandbox_override(&self, value: Option<String>) {
+        *self
+            .sandbox_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+    }
+
+    /// 当前沙箱覆盖档位（`Some("off")` = 被关闭；`None` = 走配置档位）。
+    pub fn sandbox_override(&self) -> Option<String> {
+        self.sandbox_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// 注入 `read` 结果字节预算（父子两表同值）。
@@ -414,10 +430,11 @@ impl AgentFactory {
         let readonly_builtin = role
             .map(|def| crate::roles::is_readonly_builtin(&def.name))
             .unwrap_or(false);
-        let sandbox_override: Option<&str> = if readonly_builtin {
-            Some("ro")
+        let override_value = self.sandbox_override();
+        let sandbox_override: Option<String> = if readonly_builtin {
+            Some("ro".to_string())
         } else {
-            self.sandbox_override.as_deref()
+            override_value
         };
         toolset::ToolOpts {
             allow: role.and_then(|def| def.tools.as_deref()),
@@ -439,7 +456,7 @@ impl AgentFactory {
         let key: ProbeKey = (
             workspace.to_path_buf(),
             opts.sandbox.map(str::to_owned),
-            opts.sandbox_override.map(str::to_owned),
+            opts.sandbox_override.clone(),
             opts.credentials.map(|paths| paths.to_vec()),
         );
         if let Some(probe) = self
@@ -533,6 +550,9 @@ impl AgentFactory {
                 *bash = Box::new(
                     BashTool::new(workspace.to_path_buf())
                         .with_exec(exec.clone())
+                        .with_worktrees(Arc::new(
+                            crate::worktree_resolver::HostWorktrees::new(workspace.to_path_buf()),
+                        ))
                         .with_backgrounds(context.tasks().clone(), context.session().clone())
                         .with_spill_root(context.tasks().root().to_path_buf()),
                 );
@@ -1420,6 +1440,29 @@ mod tests {
             !general.exec.has_sandbox(),
             "general 必须遵守 off（其他 agent 符合 --no-sandbox）"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 运行期改沙箱覆盖（`/sandbox off|on` 的底层）：`off` ⇒ 无沙箱，`on` ⇒ 回到配置档位（这里是默认 `rw`）。
+    #[test]
+    fn runtime_sandbox_override_toggles_exec() {
+        let _guard = crate::test_env::env_lock();
+        let base = unique_dir("runtime_sandbox_override");
+        let f = factory(&base);
+        #[cfg(feature = "sandbox")]
+        assert!(f.build_role(&base, None).unwrap().exec.has_sandbox());
+
+        f.set_sandbox_override(Some("off".to_string()));
+        let off = f.build_role(&base, None).unwrap();
+        assert!(!off.exec.has_sandbox(), "运行期 off ⇒ 无沙箱");
+        assert_eq!(f.sandbox_override().as_deref(), Some("off"));
+
+        f.set_sandbox_override(None);
+        let on = f.build_role(&base, None).unwrap();
+        #[cfg(feature = "sandbox")]
+        assert!(on.exec.has_sandbox(), "恢复配置档位 ⇒ 又有沙箱");
+        let _ = &on;
+        assert_eq!(f.sandbox_override(), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -65,6 +65,11 @@ scripts/par-test.sh                    --no-default-features(:47) + --exclude ys
 `over = Some("off")`（`Exec::detect_with_override` / `ToolOpts::sandbox_override` /
 `AgentFactory::with_sandbox_override`）；优先级最高，压过 `config.toml` 的 `sandbox`。
 
+**运行期覆盖**：`/sandbox off|on` 改的是同一槽位（`AgentFactory` 的 `Mutex<Option<String>>`，
+`set_sandbox_override`）；改完重建工具表 / 子表 / `!` 执行器与 `CodingView.sandbox_off`。
+不写盘；重建失败回滚覆盖档位。`plan` 的 `ro` 恒压过 off，对 `plan` 的 `/sandbox off` 直接拒。
+状态栏与 `/status` 读的是**实际执行器**（`!exec.has_sandbox()`），不读覆盖档位。
+
 **平台配置翻译唯一处**（`build_config`）：
 - Linux：`with_landlock("/:ro")` + `/tmp:rw` + `/dev/null:rw` + `{ws}:rw|ro`（四锚，单测锁 ≥4 条）
   + **linked worktree 的 git 目录**（见下）。
@@ -124,6 +129,7 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 | `~/.yushan/config.toml` 的 `sandbox` 键 | `rw`（默认）/ `ro` / `off` | 档位；trim + 小写归一；空串视为未设；非法值 / 非字符串丢弃并记一行日志并回落 `rw` |
 | `~/.yushan/config.toml` 的 `sandbox_credential_paths` 键 | 字符串数组 | 沙箱凭据拒绝清单（macOS 生效）；逐项 trim 后非空才收；非数组 / 含非法项 ⇒ 整键丢弃并记日志、回落默认清单（非空集，安全侧）；未给 ⇒ 默认清单（不含 `~/.ssh`） |
 | CLI `--no-sandbox` | ⇒ `over = Some("off")` | 优先级最高（压过 `config.toml` 的 `sandbox`），但**只读内置角色 `plan` 除外** —— 它恒 `ro`；不进 `--help` 之外任何输出 |
+| `/sandbox off\|on` | ⇒ 会话级改 `over` | 不写盘、仅本会话生效；`off` = 等同 `--no-sandbox`，`on` = 清除覆盖回到 `config.toml` 档位（`plan` 恒只读，`/sandbox off` 会被拒） |
 
 `off` 是用户显式要求 ⇒ 直通且**不出**任何提示（`launch.rs:286`、`toolset.rs:1028` 的用例夹住）。
 
@@ -135,6 +141,18 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 - **凭据拒绝清单默认放行 `~/.ssh`**（其余 7 项仍拒）：`ys_tools_basic::default_credential_paths` 去掉它，否则 git 的 SSH 握手读 `known_hosts` / 私钥被拒（`hostkeys_foreach failed … Operation not permitted`）。清单可经 `config.toml` 的 `sandbox_credential_paths` 整份替换。
 - **每 workspace 只构造一次沙箱**（M8）：`Exec::detect_with_credentials` 在装配期一次（`toolset.rs:187`），
   `Exec` 是参数（`with_exec`），不是 `OnceLock` 全局；`app_loop` 与子表都复用那一份。
+- **权限配置启动后不可变**（硬约束，见 `docs/design.md` §2「安全能力作为可选组件」）：
+  权限配置（读写根 / 网络 / 凭据拒绝清单）是启动时定死的一组配置；`/cd`、`bash` 的 `worktree` 入参
+  只改**工作目录**，**不得**重算或替换它。
+  **当前实现不符**（按新定义列作缺口，待改）：
+  - `/cd` 与 `/resume` 走 `install_agent` → `*exec = built.exec`（`app_loop.rs:1982` 一带）：写根
+    随新目录重算 ⇒ 改了权限配置。应改成：`/cd` 只换工具执行位置，写根保持启动时那一份。
+  - `bash` 的 `worktree` 入参走 `Exec::for_workspace`（`launch.rs:344`）：拿树路径再造一份
+    `build_config` ⇒ 同样是运行期重算权限。应改成：启动时确定一份树集合（或一份权限配置），
+    运行期只能在其中选位置。
+  - `git_dirs_outside`（`launch.rs:667`）从 `<ws>/.git` 现读 `gitdir:` 并当写根 —— 指针文件可被
+    模型改写，指向 `/` 时写根变成 `/`（已复现）。**这是绕过（必须修复的安全问题）**：
+    gitdir / commondir 必须由宿主在沙箱外算出，或硬校验其落在受管 worktrees 根 / 主仓 `.git` 之内。
 - **`StdioTarget::Piped` 必先 `drop(take_stdin())`**：`spawn_sandbox`（`launch.rs:499`）与
   `spawn_sandbox_sync`（`:398`）都在 spawn 后立刻关掉 stdin 写端，否则子进程读 stdin 挂起
   （`launch.rs:1008`/`:1041` 两条用例夹住）。

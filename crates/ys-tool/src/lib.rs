@@ -12,6 +12,7 @@ mod spec;
 mod subagent;
 mod summarizer;
 mod truncate;
+mod worktree;
 
 pub use approval::{ApprovalChain, ApprovalDecision, ApprovalHandler, AutoApprove};
 pub use context::*;
@@ -25,6 +26,7 @@ pub use spec::*;
 pub use subagent::*;
 pub use summarizer::*;
 pub use truncate::*;
+pub use worktree::WorktreeResolver;
 
 // 为方便起见从 ys-core 再导出
 pub use ys_core::{ToolCallId, ToolResult};
@@ -137,5 +139,19 @@ mod tests {
         let registry = ToolRegistry::build(tools).unwrap();
         let specs = registry.specs();
         assert_eq!(specs.len(), 2);
+    }
+
+    #[test]
+    fn test_worktree_resolver_is_object_safe() {
+        struct Stub;
+
+        impl WorktreeResolver for Stub {
+            fn resolve(&self, name: &str) -> Result<PathBuf, String> {
+                Ok(PathBuf::from(name))
+            }
+        }
+
+        let resolver: Box<dyn WorktreeResolver> = Box::new(Stub);
+        assert_eq!(resolver.resolve("pr-42"), Ok(PathBuf::from("pr-42")));
     }
 }

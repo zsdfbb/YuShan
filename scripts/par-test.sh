@@ -21,17 +21,20 @@
 #   ./scripts/par-test.sh -- --ignored     # 追加参数原样传给每个测试二进制
 #   ./scripts/par-test.sh --no-build       # 跳过构建（二进制已是最新时）
 #   ./scripts/par-test.sh --no-default-features  # 关掉 `sandbox` feature 构建（排除 ys-seabox，保它的 cli）
-#   ./scripts/par-test.sh --no-lint        # 跳过函数长度 / 函数名 lint（只跑测试）
+#   ./scripts/par-test.sh --no-lint        # 跳过构建：函数长度 / 函数名 lint 与零 warning 门
 #
 # 测试前先跑两条 lint：函数长度（`scripts/lint-fn-length.py`，超过 100 代码行、
 # 排除空行与注释行）与函数名长度（`scripts/lint-fn-name.py`，非测试 fn 名 > 32 字符；
 # 测试函数豁免）—— 一律失败，免得超长函数 / 超长名在测试全绿时照样长起来。
 #
+# 构建后还要求**零 warning**（`scripts/lint-warnings.py`）：复用 `--message-format=json`
+# 那份输出，不额外编译。有告警就会淹没新告警 —— 「反正一直有」比没有更难发现。
+#
 # 追加参数用 `--` 分隔，会原样传给**每个**测试二进制（如过滤名、`--nocapture`、
 # `--ignored`）。注意：过滤名只匹配到某个二进制里的用例时，其余二进制会报「0 个用例」，
 # 那是正常现象（libtest 以 0 退出）。
 #
-# 退出码：0 = 全部通过；1 = lint 未通过、有二进制失败或有构建错误。
+# 退出码：0 = 全部通过；1 = lint 未通过、有构建 warning、有二进制失败或有构建错误。
 set -u
 
 JOBS=8
@@ -193,11 +196,18 @@ for line in sys.stdin:
         print(exe)
 ' <"$BUILD_OUT" >"$EXES"
   parse_status=$?
-  rm -f "$BUILD_OUT" "$BUILD_ERR"
   if [ "$parse_status" -ne 0 ]; then
     echo "par-test: 解析构建输出失败（退出码 ${parse_status}）" >&2
     exit 1
   fi
+  # 构建告警同样算失败：复用上面那份 JSON 流，不额外编译。
+  if [ "$DO_LINT" -eq 1 ]; then
+    if ! python3 scripts/lint-warnings.py "$BUILD_OUT"; then
+      rm -f "$BUILD_OUT" "$BUILD_ERR"
+      exit 1
+    fi
+  fi
+  rm -f "$BUILD_OUT" "$BUILD_ERR"
 else
   # 不构建时直接复用上一次的清单（最快的路径：改完代码忘了构建会跑到旧二进制，
   # 故仅在显式要求时使用）。

@@ -807,7 +807,7 @@ TUI 展示的是**会话开了多久**
 
 ## 14. `ys-tui-coding` 形态与命令分工
 
-**表在 TUI 侧**（`crates/ys-tui-coding/src/commands.rs`，25 条 `CommandSpec`）：命令的**用户可见行为**
+**表在 TUI 侧**（`crates/ys-tui-coding/src/commands.rs`，26 条 `CommandSpec`）：命令的**用户可见行为**
 （提示什么、问什么）归 UI；**能力实现**归 app（`capabilities.rs`）。二者唯一契约是 `Request` ——
 漏实现是**编译错误**（app 循环对 `Request` 的 `match` 必须穷尽），不会静默漂移。
 
@@ -849,6 +849,7 @@ app 先发 `Outbound::RequestStarted`，TUI 据此点亮在飞位（`command_in_
 | `/export [path]` | — | `Export` |
 | `/agent [name]` | 无参打印当前与全部可选（`name` + `description` + `[current]`）；有参直发（`general` 归一回 general） | `SetAgent` |
 | `/plan [任务]` | 无参只切只读主 agent；有任务时就地回显用户行**但不置 turn 态**（切失败则 app 不派活，界面不能卡在 Working） | `Plan` |
+| `/sandbox [on\|off]` | 无参本地显示当前沙箱状态（不发请求）；`off` / `on` 直发（会话级覆盖，不写盘） | `SetSandbox` |
 
 **`Prompter` trait 保留**：`select` / `text` 是「选择器可测」的答案。**决策逻辑**抽在纯函数
 `resolve_prompt(PromptKind, &dyn Prompter, &CodingView)` 里，单测注入 `FakePrompter`；TUI 实现

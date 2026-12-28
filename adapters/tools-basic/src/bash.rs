@@ -1,10 +1,11 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use ys_core::ToolResult;
 use ys_protocol::BoundarySource;
-use ys_tool::{Tool, ToolContext, ToolError, ToolSpec};
+use ys_tool::{Tool, ToolContext, ToolError, ToolSpec, WorktreeResolver};
 
 use crate::proc_group;
 
@@ -125,6 +126,8 @@ pub struct BashTool {
         std::sync::Arc<crate::background::BackgroundTasks>,
         crate::background::SessionSlot,
     )>,
+    /// 受管 worktree 解析器（装配处注入）；`None` ⇒ 带 `worktree` 入参的调用报错，不带的老路不受影响。
+    worktrees: Option<Arc<dyn WorktreeResolver>>,
 }
 
 impl BashTool {
@@ -134,6 +137,7 @@ impl BashTool {
             exec: Exec::unsandboxed(),
             spill_root: crate::background::BackgroundTasks::default_root(),
             backgrounds: None,
+            worktrees: None,
         }
     }
 
@@ -156,6 +160,12 @@ impl BashTool {
         session: crate::background::SessionSlot,
     ) -> Self {
         self.backgrounds = Some((backgrounds, session));
+        self
+    }
+
+    /// 注入受管 worktree 解析器 —— 带 `worktree` 入参的调用按它解析落点并单造一份 `Exec`。
+    pub fn with_worktrees(mut self, resolver: Arc<dyn WorktreeResolver>) -> Self {
+        self.worktrees = Some(resolver);
         self
     }
 }
@@ -503,6 +513,94 @@ async fn terminate(child: &mut Child, pid: u32) {
     let _ = child.wait().await;
 }
 
+/// `worktree` 入参：缺省 ⇒ `None`；非字符串或空串 ⇒ `InvalidInput`（模型改参数就能修）。
+fn worktree_input(input: &Value) -> Result<Option<String>, ToolError> {
+    let Some(raw) = input.get("worktree") else {
+        return Ok(None);
+    };
+    match raw.as_str() {
+        Some(name) if !name.is_empty() => Ok(Some(name.to_string())),
+        _ => Err(ToolError::InvalidInput(
+            "worktree 必须是非空字符串".to_string(),
+        )),
+    }
+}
+
+/// 失败文案属「名字非法」类（模型改个参数就能修）⇒ `InvalidInput`；其余（分支不对、落点被占、建树失败）⇒ `is_error`。
+/// 判据是**前缀**（`WorktreeError::InvalidName` 的 Display），不用子串 —— 树名会嵌进别的文案里。
+fn is_invalid_name_message(msg: &str) -> bool {
+    msg.starts_with("非法的 worktree 名")
+}
+
+/// 未注入解析器时的拒绝结果：宿主的装配状态不对，改参数无用。
+fn no_worktree_resolver(name: &str) -> ToolResult {
+    ToolResult::text(
+        format!("本会话未装配受管 worktree 解析器，无法进入 worktree {name}"),
+        true,
+    )
+}
+
+/// 本次调用的工作目录：带 `worktree` 时换成该树，否则就是本会话 workspace。
+struct WorktreeTarget {
+    name: String,
+    path: PathBuf,
+    /// 会话有沙箱、为这棵树重造时却降级成了直通 ⇒ 注记里必须说出来，不能静默。
+    sandbox_lost: bool,
+}
+
+impl WorktreeTarget {
+    /// 成功结果里的回显注记（与 `cd` 剥离注记同一位置）。
+    fn note(&self) -> String {
+        let mut note = format!(
+            "[已切到受管 worktree {}：{}]",
+            self.name,
+            self.path.display()
+        );
+        if self.sandbox_lost {
+            note.push_str("\n[本树执行器未能重建沙箱 ⇒ 这次调用不受限运行]");
+        }
+        note
+    }
+}
+
+/// 树名备好的结果：`Ready` 换 cwd/exec；`Denied` 是宿主侧状态不对（`is_error` 结果，不适成 `ToolError`）。
+enum WorktreePrep {
+    Ready {
+        cwd: PathBuf,
+        exec: Exec,
+        target: WorktreeTarget,
+    },
+    Denied(ToolResult),
+}
+
+/// 两段注记拼成一段（worktree 切换在前、`cd` 剥离在后，空一行隔开）；都无 ⇒ `None`。
+fn combine_notes(worktree_note: Option<String>, cd_note: Option<String>) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(note) = worktree_note {
+        parts.push(note);
+    }
+    if let Some(note) = cd_note {
+        parts.push(note);
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+/// 工作目录不成立 ⇒ 硬报错（放行到 spawn 只会得到与「命令本身有问题」无法区分的报错）。
+async fn ensure_workspace(workspace: &Path) -> Result<(), ToolError> {
+    match tokio::fs::metadata(workspace).await {
+        Ok(meta) if !meta.is_dir() => Err(ToolError::Execution(format!(
+            "工作目录不是目录：{}",
+            workspace.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ToolError::Execution(format!(
+            "工作目录不存在：{}",
+            workspace.display()
+        ))),
+        // 存在且是目录，或「读不到但不是 NotFound」⇒ 交给原有 spawn 路径报
+        _ => Ok(()),
+    }
+}
+
 #[async_trait::async_trait]
 impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
@@ -513,7 +611,8 @@ impl Tool for BashTool {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "要执行的 shell 命令" },
-                    "timeout": { "type": "number", "description": "超时秒数" }
+                    "timeout": { "type": "number", "description": "超时秒数" },
+                    "worktree": { "type": "string", "description": "受管 worktree 名；本次调用在那一棵树里跑（写根 = 该树），不改会话工作区" }
                 },
                 "required": ["command"]
             }),
@@ -529,18 +628,27 @@ impl Tool for BashTool {
         // 超时一律由工具自己发现（取小后的 deadline）⇒ 走杀进程组分支，而非外层 drop future 时只剩 `kill_on_drop`。
         let deadline = effective_deadline(timeout_secs.map(Duration::from_secs), ctx.tool_budget);
 
-        self.ensure_workspace().await?;
+        // 不带 `worktree` ⇒ 与既有行为逐字节相同（本会话 workspace + 本会话 `Exec`）。
+        let (cwd, exec, worktree) = match worktree_input(&input)? {
+            Some(name) => match self.prepare_worktree(&name)? {
+                WorktreePrep::Ready { cwd, exec, target } => (cwd, exec, Some(target)),
+                WorktreePrep::Denied(result) => return Ok(result),
+            },
+            None => (self.workspace.clone(), self.exec.clone(), None),
+        };
 
-        // 冗余 `cd` 前缀（指向 workspace）零位移 ⇒ 剔除后再执行。
-        let (effective_command, note) = plan_cd_strip(command, &self.workspace);
+        ensure_workspace(&cwd).await?;
+
+        // 冗余 `cd` 前缀（指向本次调用的工作目录）零位移 ⇒ 剔除后再执行。
+        let (effective_command, cd_note) = plan_cd_strip(command, &cwd);
+        let note = combine_notes(worktree.as_ref().map(WorktreeTarget::note), cd_note);
 
         let args = crate::shell::shell_args(&effective_command);
-        let mut child = self
-            .exec
+        let mut child = exec
             .spawn(SpawnSpec {
                 program: crate::shell::SHELL_PROGRAM,
                 args: &args,
-                cwd: &self.workspace,
+                cwd: &cwd,
                 stdio: StdioTarget::Piped,
             })
             .await?;
@@ -572,28 +680,38 @@ impl Tool for BashTool {
         )
         .await;
 
-        self.finish(command, pid, child, out_task, err_task, outcome, note)
-            .await
+        self.finish(
+            command, pid, child, out_task, err_task, outcome, note, &exec, &cwd,
+        )
+        .await
     }
 }
 
 impl BashTool {
-    /// 工作目录不成立 ⇒ 硬报错（放行到 spawn 只会得到与「命令本身有问题」无法区分的报错）。
-    async fn ensure_workspace(&self) -> Result<(), ToolError> {
-        match tokio::fs::metadata(&self.workspace).await {
-            Ok(meta) if !meta.is_dir() => Err(ToolError::Execution(format!(
-                "工作目录不是目录：{}",
-                self.workspace.display()
-            ))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(ToolError::Execution(format!(
-                    "工作目录不存在：{}",
-                    self.workspace.display()
-                )))
+    /// 解析树名并备好本次调用的 cwd 与执行器（`Exec` 的写根换成该树）；不改会话工作区。
+    fn prepare_worktree(&self, name: &str) -> Result<WorktreePrep, ToolError> {
+        let Some(resolver) = &self.worktrees else {
+            return Ok(WorktreePrep::Denied(no_worktree_resolver(name)));
+        };
+        let path = match resolver.resolve(name) {
+            Ok(path) => path,
+            Err(msg) if is_invalid_name_message(&msg) => {
+                return Err(ToolError::InvalidInput(msg));
             }
-            // 存在且是目录，或「读不到但不是 NotFound」⇒ 交给原有 spawn 路径报
-            _ => Ok(()),
-        }
+            Err(msg) => return Ok(WorktreePrep::Denied(ToolResult::text(msg, true))),
+        };
+        let exec = self.exec.for_workspace(&path);
+        // `for_workspace` 重造失败会退回直通；守住「降级必须可见」——别把这条命令悄悄变成无沙箱。
+        let sandbox_lost = self.exec.has_sandbox() && !exec.has_sandbox();
+        Ok(WorktreePrep::Ready {
+            exec,
+            cwd: path.clone(),
+            target: WorktreeTarget {
+                name: name.to_string(),
+                path,
+                sandbox_lost,
+            },
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -642,6 +760,8 @@ impl BashTool {
         mut err_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
         outcome: WaitResult,
         note: Option<String>,
+        exec: &Exec,
+        workspace: &Path,
     ) -> Result<ToolResult, ToolError> {
         match outcome {
             Ok((stdout, stderr, exit_code, capped)) => {
@@ -656,9 +776,7 @@ impl BashTool {
                     &self.spill_root,
                     capped,
                 );
-                Ok(with_denied_notice(
-                    result, &self.exec, &child, exit_code, &stderr,
-                ))
+                Ok(with_denied_notice(result, exec, &child, exit_code, &stderr))
             }
             // 超时转后台：进程不杀，过继给注册表由完成通知送达；仅在已挂后台能力（交互式 TUI）时可用。
             Err(WaitOutcome::TimedOut(deadline)) if self.backgrounds.is_some() => {
@@ -674,7 +792,7 @@ impl BashTool {
                     pid
                 };
                 let handle =
-                    tasks.adopt_pid(pid, &session, command.to_string(), self.workspace.clone());
+                    tasks.adopt_pid(pid, &session, command.to_string(), workspace.to_path_buf());
 
                 // watcher 接管已在跑的排空任务（管道已被 `take()` 走），先排空再 wait；孙进程持写端时两者都不会早返回。
                 tokio::spawn(async move {
@@ -692,16 +810,19 @@ impl BashTool {
                     tasks.mark_finished(handle, code);
                 });
 
-                Ok(ToolResult::text(
-                    format!(
-                        "命令超过了 {}s 超时，现在已在后台运行。\n\
-                         handle: {}\n\
-                         它跑完后结果会自动送达 —— 不要 poll 它。现在继续做你自己的部分。",
-                        deadline_secs(deadline),
-                        handle.label()
-                    ),
-                    false,
-                ))
+                let mut text = format!(
+                    "命令超过了 {}s 超时，现在已在后台运行。\n\
+                     handle: {}\n\
+                     它跑完后结果会自动送达 —— 不要 poll 它。现在继续做你自己的部分。",
+                    deadline_secs(deadline),
+                    handle.label()
+                );
+                // 注记不能丢：`sandbox_lost` 是「这次调用不受限运行」，转后台后更要说。
+                if let Some(note) = note.as_deref() {
+                    text.push_str("\n\n");
+                    text.push_str(note);
+                }
+                Ok(ToolResult::text(text, false))
             }
             // 插话：先杀组（与中止同一段），**再取回已捕获的输出**（中止那条路直接丢弃）。
             Err(WaitOutcome::Steered { taken }) => {
@@ -709,9 +830,7 @@ impl BashTool {
                 let (result, stderr) = self
                     .finish_steered(taken, &mut out_task, &mut err_task, None, note.as_deref())
                     .await?;
-                Ok(with_denied_notice(
-                    result, &self.exec, &child, None, &stderr,
-                ))
+                Ok(with_denied_notice(result, exec, &child, None, &stderr))
             }
             Err(outcome) => {
                 // 中止 / 超时（未挂后台能力）/ 等待失败：先杀进程组（含孙进程），再杀子进程兜底，最后收尸
@@ -2626,6 +2745,251 @@ mod tests {
         );
     }
 
+    // ==================== 受管 worktree 入参（`worktree`） ====================
+
+    /// 桩解析器：按构造时给的结局回答，不碰磁盘（真解析器在 `apps/ys-agent/src/worktree_resolver.rs`）。
+    struct StubResolver {
+        outcome: Result<PathBuf, String>,
+    }
+
+    impl ys_tool::WorktreeResolver for StubResolver {
+        fn resolve(&self, _name: &str) -> Result<PathBuf, String> {
+            self.outcome.clone()
+        }
+    }
+
+    fn stub_resolver(outcome: Result<PathBuf, String>) -> Arc<dyn ys_tool::WorktreeResolver> {
+        Arc::new(StubResolver { outcome })
+    }
+
+    /// M1：带 `worktree` 的调用在树里跑并回显注记；后续不带 `worktree` 的调用仍回到会话 workspace。
+    #[tokio::test]
+    async fn bash_with_worktree_does_not_touch_session_workspace() {
+        let main = test_dir();
+        let tree = test_dir();
+        tokio::fs::create_dir_all(&main).await.unwrap();
+        tokio::fs::create_dir_all(&tree).await.unwrap();
+        let main = main.canonicalize().unwrap();
+        let tree = tree.canonicalize().unwrap();
+        let tool = BashTool::new(main.clone()).with_worktrees(stub_resolver(Ok(tree.clone())));
+
+        let in_tree = tool
+            .call(json!({ "command": "pwd", "worktree": "pr-42" }), make_ctx())
+            .await
+            .unwrap();
+        assert!(
+            !in_tree.is_error,
+            "在树里 pwd 不该报错：{}",
+            in_tree.content
+        );
+        assert_eq!(
+            in_tree.content.lines().next().unwrap(),
+            tree.display().to_string(),
+            "cwd 必须是该树：{}",
+            in_tree.content
+        );
+        assert!(
+            in_tree
+                .content
+                .contains(&format!("[已切到受管 worktree pr-42：{}]", tree.display())),
+            "必须回显注记：{}",
+            in_tree.content
+        );
+
+        // 会话工作区一字不变：下一次不带 `worktree` 的调用还在原 workspace，且无注记。
+        let plain = tool
+            .call(json!({ "command": "pwd" }), make_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            plain.content,
+            format!("{}\n", main.display()),
+            "不带 worktree 必须回到会话 workspace"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&main).await;
+        let _ = tokio::fs::remove_dir_all(&tree).await;
+    }
+
+    /// 两条注记同时在时**顺序**：worktree 切换在前、`cd` 剥离在后（`combine_notes` 的实参不能对调）。
+    #[tokio::test]
+    async fn worktree_note_precedes_cd_strip_note() {
+        let main = test_dir();
+        let tree = test_dir();
+        tokio::fs::create_dir_all(&main).await.unwrap();
+        tokio::fs::create_dir_all(&tree).await.unwrap();
+        let main = main.canonicalize().unwrap();
+        let tree = tree.canonicalize().unwrap();
+        let tool = BashTool::new(main.clone()).with_worktrees(stub_resolver(Ok(tree.clone())));
+
+        let cmd = format!("cd {} && echo hi", tree.display());
+        let out = tool
+            .call(json!({ "command": cmd, "worktree": "pr-42" }), make_ctx())
+            .await
+            .unwrap();
+        assert!(!out.is_error, "不该报错：{}", out.content);
+        let wt = out
+            .content
+            .find("[已切到受管 worktree pr-42：")
+            .unwrap_or_else(|| panic!("缺 worktree 注记：{}", out.content));
+        let cd = out
+            .content
+            .find("开头的 cd 被去掉了")
+            .unwrap_or_else(|| panic!("缺 cd 剥离注记：{}", out.content));
+        assert!(wt < cd, "worktree 注记必须在前：{}", out.content);
+
+        let _ = tokio::fs::remove_dir_all(&main).await;
+        let _ = tokio::fs::remove_dir_all(&tree).await;
+    }
+
+    /// M7：名字非法 ⇒ `InvalidInput`（模型改个参数就能修）。
+    #[tokio::test]
+    async fn worktree_invalid_name_is_invalid_input() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let msg = "非法的 worktree 名 `..`（InvalidName）：不得为空、不得含 `/` 或 `\\`，也不得是 `.` 或 `..`";
+        let tool = BashTool::new(dir.clone()).with_worktrees(stub_resolver(Err(msg.to_string())));
+
+        let err = tool
+            .call(json!({ "command": "pwd", "worktree": ".." }), make_ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ToolError::InvalidInput(_)),
+            "名字非法必须是 InvalidInput，实际：{err:?}"
+        );
+        assert!(err.to_string().contains("非法的 worktree 名"), "{err}");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// M7：分支不对（宿主状态不对，改参数无用）⇒ `is_error` 结果，不是 `InvalidInput`。
+    #[tokio::test]
+    async fn wrong_branch_is_error_result_not_invalid_input() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let msg = "受管 worktree pr-42 已存在但分支是 other，不是 worktree-pr-42；拒绝接管。要复用请先 git worktree remove --force <落点>，或换一个树名";
+        let tool = BashTool::new(dir.clone()).with_worktrees(stub_resolver(Err(msg.to_string())));
+
+        let result = tool
+            .call(json!({ "command": "pwd", "worktree": "pr-42" }), make_ctx())
+            .await
+            .expect("分支不对走结果，不走 ToolError");
+        assert!(result.is_error, "分支不对必须标错：{}", result.content);
+        assert!(
+            result.content.contains(msg),
+            "正文就是解析器的文案：{}",
+            result.content
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// 未装配解析器 ⇒ `is_error` 结果（宿主装配状态不对，不冒充模型传错参数）。
+    #[tokio::test]
+    async fn worktree_without_resolver_is_error_result() {
+        let dir = test_dir();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let tool = BashTool::new(dir.clone());
+
+        let result = tool
+            .call(json!({ "command": "pwd", "worktree": "pr-42" }), make_ctx())
+            .await
+            .expect("未装配必须走结果，不走 ToolError");
+        assert!(result.is_error, "未装配必须标错：{}", result.content);
+        assert!(
+            result.content.contains("未装配受管 worktree 解析器"),
+            "文案须说明未装配：{}",
+            result.content
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// `worktree` 传空串或非字符串 ⇒ `InvalidInput`（且不碰到解析器）。
+    #[tokio::test]
+    async fn worktree_non_string_or_empty_is_invalid_input() {
+        let tree = test_dir();
+        tokio::fs::create_dir_all(&tree).await.unwrap();
+        let tool =
+            BashTool::new(PathBuf::from(".")).with_worktrees(stub_resolver(Ok(tree.clone())));
+
+        for bad in [json!(""), json!(42), json!(null), json!(true)] {
+            let err = tool
+                .call(json!({ "command": "pwd", "worktree": bad }), make_ctx())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ToolError::InvalidInput(_)),
+                "worktree = {bad} 必须是 InvalidInput，实际：{err:?}"
+            );
+            assert!(
+                err.to_string().contains("worktree 必须是非空字符串"),
+                "{err}"
+            );
+        }
+
+        let _ = tokio::fs::remove_dir_all(&tree).await;
+    }
+
+    /// 判据是**前缀**不是子串：文案里含「非法的 worktree 名」但不在开头 ⇒ 不算名字非法（否则树名能骗过分类）。
+    #[test]
+    fn invalid_name_predicate_is_prefix_only() {
+        assert!(is_invalid_name_message(
+            "非法的 worktree 名 `..`（InvalidName）：不得为空……"
+        ));
+        assert!(is_invalid_name_message(
+            "非法的 worktree 名 `-x`（InvalidName）：……，也不得以 - 开头"
+        ));
+        assert!(
+            !is_invalid_name_message(
+                "受管 worktree 非法的 worktree 名 已存在但分支是 other，不是 worktree-pr-42；拒绝接管"
+            ),
+            "含该词但不在开头 ⇒ 不算名字非法"
+        );
+        assert!(!is_invalid_name_message("git 命令失败（Git）：…"));
+    }
+
+    /// 会话有沙箱但派生时没了的注记：必须**多一行**说出来（降级不得静默）。
+    #[test]
+    fn worktree_note_reports_lost_sandbox() {
+        let t = WorktreeTarget {
+            name: "pr-42".into(),
+            path: PathBuf::from("/tmp/trees/pr-42"),
+            sandbox_lost: true,
+        };
+        let note = t.note();
+        assert!(
+            note.contains("未能重建沙箱") && note.contains("不受限"),
+            "丢了沙箱必须写明：{note}"
+        );
+        let ok = WorktreeTarget {
+            name: "pr-42".into(),
+            path: PathBuf::from("/tmp/trees/pr-42"),
+            sandbox_lost: false,
+        };
+        assert!(!ok.note().contains("未能重建沙箱"), "没丢就不得多说：{}", ok.note());
+    }
+
+    /// schema：`worktree` 是可选字符串，`required` 仍只有 `command`。
+    #[test]
+    fn spec_declares_optional_worktree_field() {
+        let spec = BashTool::new(PathBuf::from(".")).spec();
+        let worktree = &spec.parameters["properties"]["worktree"];
+        assert_eq!(worktree["type"], "string", "worktree 必须是字符串字段");
+        assert!(
+            worktree["description"]
+                .as_str()
+                .is_some_and(|d| !d.is_empty()),
+            "worktree 字段必须有说明"
+        );
+        assert_eq!(
+            spec.parameters["required"],
+            json!(["command"]),
+            "required 仍只含 command"
+        );
+    }
+
     // ==================== 沙箱路径（feature = "sandbox"） ====================
 
     /// 探测沙箱执行器：平台不支持 / 嵌套沙箱（外层已套沙箱）⇒ `None` 跳过。
@@ -2761,6 +3125,49 @@ mod tests {
             "workspace 内的文件必须真被写出来"
         );
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// 带 `worktree` 的调用：派生出的 `Exec` 把写根换成了树 ⇒ 相对路径写落进树而不是会话 workspace。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn worktree_call_writes_inside_the_tree() {
+        let main = outside_tmpdir("wt_sandbox_main").with_extension("d");
+        let tree = outside_tmpdir("wt_sandbox_tree").with_extension("d");
+        tokio::fs::create_dir_all(&main).await.unwrap();
+        tokio::fs::create_dir_all(&tree).await.unwrap();
+        let Some(exec) = sandboxed_exec(&main, "rw").await else {
+            let _ = tokio::fs::remove_dir_all(&main).await;
+            let _ = tokio::fs::remove_dir_all(&tree).await;
+            return;
+        };
+        let tool = BashTool::new(main.clone())
+            .with_exec(exec)
+            .with_worktrees(stub_resolver(Ok(tree.clone())));
+
+        let result = tokio::time::timeout(
+            TOOL_CALL_GUARD,
+            tool.call(
+                json!({ "command": "echo in-tree > marker.txt", "worktree": "pr-42" }),
+                make_ctx(),
+            ),
+        )
+        .await
+        .expect("沙箱内写树不得挂起")
+        .expect("沙箱内写树必须正常返回");
+
+        assert!(!result.is_error, "写树不该报错：{}", result.content);
+        assert!(
+            tree.join("marker.txt").exists(),
+            "相对路径必须落在树里；实际结果：{}",
+            result.content
+        );
+        assert!(
+            !main.join("marker.txt").exists(),
+            "会话 workspace 不得被写"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&main).await;
+        let _ = tokio::fs::remove_dir_all(&tree).await;
     }
 
     /// **回归**：`rw` 档必须能跨目录树 `rename`/`link`（需 `Refer`）。

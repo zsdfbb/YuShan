@@ -32,6 +32,7 @@ mod toolset;
 mod turn_advance;
 mod view;
 mod worktree;
+mod worktree_resolver;
 
 /// 测试专用：进程级 env 互斥与恢复，供各模块测试复用。
 #[cfg(test)]
@@ -3087,6 +3088,8 @@ fn run_interactive(
     );
     // `build_view` 的签名不含 `WebConfig`（17 处既有测试零改动），首屏的用量行由这里补。
     view0.search_quota = view::search_quota_rows(factory.web(), &config);
+    // 首屏的沙箱状态也由这里补（`--no-sandbox` / 配置 `off` / 降级直通都要在首屏就显示）。
+    view0.sandbox_off = !exec.has_sandbox();
 
     // 4. 三条信道：① Request（回合边界）/ ② Boundary（轮边界）/ ③ Outbound（app → UI）。
     let (request_tx, request_rx) = mpsc::channel::<Request>(REQUEST_CAPACITY);

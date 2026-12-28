@@ -32,20 +32,34 @@ $ ./target/release/ys-agent             # 交互式 TUI（默认）
 
 ### Windows 上启动
 
-产物是原生 PE（`target/release/ys-agent.exe`），直接跑，不经 WSL：
+产物是原生 PE（`target/release/ys-agent.exe`），直接跑，不经 WSL。
+
+**一键构建 + 安装**（在仓库根目录的 PowerShell / cmd，不需要先卸载，会原地覆盖）：
+
+```console
+> .\scripts\install.cmd                   # 构建 release + 安装 + 自检
+> ys-agent --version                      # 验证：ys-agent 0.0.2
+> where.exe ys-agent                      # 验证：指向安装目录
+```
+
+开关：`all`（两个二进制）/ `-DryRun`（只报计划）/ `-Dest DIR` / `-NoPath` / `-Uninstall`（只删二进制，
+不动 `~\.yushan`）。装到 `PATH` 上已有 `ys-agent.exe` 的目录，否则 `%LOCALAPPDATA%\Programs\yushan\bin`，
+并自动写进用户级 PATH。
+
+不用脚本的两步（产物直接跑）：
 
 ```console
 $ ./scripts/cargo-build.sh build --release
 $ ./target/release/ys-agent.exe                 # 交互式 TUI
 ```
 
-前置：Rust 1.88+（host `x86_64-pc-windows-msvc`）+ MSVC Build Tools（rustc 自己找链接器，不在 `PATH` 也行）；
+前置：Rust 1.88+（host `x86_64-pc-windows-msvc`）+ MSVC Build Tools（rustc 自己找链接器，不在 `PATH` 也行；
+缺了装 `winget install Microsoft.VisualStudio.2022.BuildTools`）；
 **装 ripgrep 与 fd**（无后端时回退的 `grep -r` / `find` 在 Windows 上不存在）。
-`./scripts/install.sh` 不适用于 Windows（依赖检查只认 Debian/Ubuntu 与 macOS）——
-把 `target/release/ys-agent.exe` 拷到 `PATH` 里任一目录即可（是副本，重建后要再拍一次）。
+`./scripts/install.sh` 不适用于 Windows（依赖检查只认 Debian/Ubuntu 与 macOS）—— 用 `install.cmd`。
 
-Windows 上的行为差异（`bash` 工具跑 `cmd /C`、沙箱不可用、只有 Ctrl+C、TUI 状态行按 UTC 等）见
-[`docs/design-final/windows.md`](../../docs/design-final/windows.md) §5。
+Windows 上的行为差异（`bash` 工具跑 `cmd /C`、只有 Ctrl+C、TUI 状态行按 UTC 等）与完整安装说明
+（开关表 / 错误文案对照 / 卸载）见 [`docs/design-final/windows.md`](../../docs/design-final/windows.md) §5。
 
 **工作区是当前目录**：所有文件工具（`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls`）
 都以启动时的 CWD 为根；project 级 skill 也从 `<cwd>/.yushan/skills` 扫。
@@ -139,7 +153,7 @@ model = "glm-5.3"
 |---|---|
 | `/help [command]` | 命令索引；带命令名只显示该条 |
 | `/keybind` | 完整键位表（分段：输入编辑 / 提交退出 / 滚动 / 剪贴板 / 鼠标） |
-| `/status` | 当前 provider / model / 思考档位 / token 累计 / 轮数 / 消息数 / 存活时长与执行时长 / 已登录 provider / 已知 provider / context window / 会话文件 / 工具表 / skill 条数 / cwd |
+| `/status` | 当前 provider / model / 思考档位 / token 累计 / 轮数 / 消息数 / 存活时长与执行时长 / 已登录 provider / 已知 provider / context window / 会话文件 / 工具表 / skill 条数 / cwd / 沙箱状态 |
 | `/skills` | 查看并选择一个 skill（回填输入框，不发请求） |
 | `/copy` | 把最后一条回复的 **Markdown 原文**写入系统剪贴板 |
 | `/quit` | 退出 |
@@ -155,6 +169,7 @@ model = "glm-5.3"
 | `/resume [id]` | 无参：列出既有会话并选择；带 id：恢复指定会话 |
 | `/compact` | 压缩上下文；**回合中**发出则在下一个轮边界执行。会先给一行开始提示，结束后报告估算 token 前后值 |
 | `/export [path]` | 复制会话文件到 `path`；省略则等于「确认已落盘」（不会自拷贝） |
+| `/sandbox [on\|off]` | 会话级关闭 / 恢复命令沙箱（不写盘）；`off` 等同 `--no-sandbox`，无参显示当前状态；只读角色 plan 不受影响；状态栏在沙箱被关时展示「沙箱关」 |
 | `/<skill 目录名> [参数]` | 展开该 skill 正文再发给模型（内含 skill，正文按需加载） |
 
 **不是命令的 `/xxx`**：命中 skill 名 ⇒ 展开该 skill 正文再发给模型；否则回一行

@@ -1,8 +1,9 @@
 //! 工具装配的唯一接缝：启动期探测一次后端 → 折平插件声明成有序工具表 → 产出降级提示（本模块不 print，与 `capabilities.rs` 同规）。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use ys_tool::{Tool, ToolPlugin, sort_plugins};
+use ys_tool::{Tool, ToolPlugin, WorktreeResolver, sort_plugins};
 use ys_tools_basic::exec::SearchBackends;
 use ys_tools_basic::plugin::{BasicPluginInputs, basic_tool_plugins};
 use ys_tools_basic::{Exec, ocr};
@@ -65,6 +66,7 @@ fn builtin_plugins_with_web(
         ocr: ocr_engine,
         result_budget,
         backgrounds: None,
+        worktrees: None,
     })
     .into_iter()
     .chain(web_plugins)
@@ -132,8 +134,8 @@ pub struct ToolOpts<'a> {
     pub allow: Option<&'a [String]>,
     /// 配置里的 `sandbox` 键。
     pub sandbox: Option<&'a str>,
-    /// CLI `--no-sandbox` ⇒ `Some("off")`，优先级最高。
-    pub sandbox_override: Option<&'a str>,
+    /// 覆盖档位（`--no-sandbox` / `/sandbox off` ⇒ `Some("off")`），优先级最高；owned，故可跨锁取快照。
+    pub sandbox_override: Option<String>,
     /// `read` 结果字节预算（来源 `[runtime].result_budget_bytes`）；`None` = [`ys_tool::READ_RESULT_BUDGET_BYTES`]。
     pub budget: Option<usize>,
     /// 沙箱凭据拒绝清单（整份替换）；`None` = [`ys_tools_basic::default_credential_paths`]。
@@ -155,6 +157,8 @@ pub struct Probe {
     pub exec_hint: Option<String>,
     /// OCR 引擎探测（按 `PATH` 扫一次）：随探测一起缓存，不每次重建工具表重扫。
     pub ocr: ys_tools_basic::ocr::engine::OcrEngine,
+    /// 受管 worktree 解析器（按 `workspace` 派生，故不需进缓存键）；父子两表得同一份。
+    pub worktrees: Option<Arc<dyn WorktreeResolver>>,
 }
 
 /// 探测一次执行器并折出工具表：返回表、降级提示与执行器（后者供父表追加段复用，故只探测一次）。
@@ -202,7 +206,7 @@ pub fn probe_env(workspace: &Path, opts: &ToolOpts<'_>) -> Probe {
     let (exec, exec_hint) = Exec::detect_with_credentials(
         workspace,
         opts.sandbox,
-        opts.sandbox_override,
+        opts.sandbox_override.as_deref(),
         credential_paths.as_deref(),
     );
     Probe {
@@ -210,7 +214,15 @@ pub fn probe_env(workspace: &Path, opts: &ToolOpts<'_>) -> Probe {
         exec,
         exec_hint,
         ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
+        worktrees: Some(host_worktrees(workspace)),
     }
+}
+
+/// 宿主侧解析器：落点由 `workspace` 派生，让带 `worktree` 入参的 `bash` 每次调用换写根。
+fn host_worktrees(workspace: &Path) -> Arc<dyn WorktreeResolver> {
+    Arc::new(crate::worktree_resolver::HostWorktrees::new(
+        workspace.to_path_buf(),
+    ))
 }
 
 /// 用**给定**执行器建表（不重新探测）：子表与父表共用装配期那一份（M8：每工作区只构造一次沙箱）；预算必须由调用方显式注入（父子同值，否则同一 `read` 两处行为不一致）。
@@ -227,6 +239,7 @@ pub fn build_tools_using_exec(
         exec: exec.clone(),
         exec_hint: None,
         ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
+        worktrees: Some(host_worktrees(workspace)),
     };
     flatten_tools(workspace, web, &probe, allow, result_budget, None, None)
 }
@@ -254,6 +267,7 @@ fn flatten_tools(
             ocr: probe.ocr.clone(),
             result_budget,
             backgrounds: None,
+            worktrees: probe.worktrees.clone(),
         }),
     };
     let plugins = sort_plugins(
@@ -927,16 +941,16 @@ pub(crate) mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-    /// 工具表指纹锚（unix：bash 描述为 `sh -c`）。
+    /// 工具表指纹锚（unix：bash 描述为 `sh -c`；值来自上游 `worktree` 入参后的新工具面）。
     #[cfg(not(windows))]
-    const FP_TOOLS_ANCHOR: u64 = 0xeb4b7310fa2712c8;
+    const FP_TOOLS_ANCHOR: u64 = 0x5e44e001731ef7a5;
     #[cfg(windows)]
-    const FP_TOOLS_ANCHOR: u64 = 16465224917174307818;
+    const FP_TOOLS_ANCHOR: u64 = 8336004919007665383;
     /// 父表指纹锚。
     #[cfg(not(windows))]
-    const FP_PARENT_ANCHOR: u64 = 0x6d2919152455df22;
+    const FP_PARENT_ANCHOR: u64 = 0x114693373906c453;
     #[cfg(windows)]
-    const FP_PARENT_ANCHOR: u64 = 12940934063293717952;
+    const FP_PARENT_ANCHOR: u64 = 3575619815689324025;
 
     /// 追加段常量本身：6 项且顺序为设计值（与父表真实 push 序列同源的锚留给 assembly 测试）。
     #[test]
@@ -1078,7 +1092,7 @@ pub(crate) mod tests {
             offline_web(),
             ToolOpts {
                 sandbox: Some("ro"),
-                sandbox_override: Some("off"),
+                sandbox_override: Some("off".to_string()),
                 ..ToolOpts::default()
             },
         );

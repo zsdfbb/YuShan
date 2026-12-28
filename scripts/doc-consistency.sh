@@ -49,7 +49,7 @@ must_have     "$ARCH" '/clear'  "architecture.md 命令表含 /clear"
 must_have     "$ARCH" '/cd'     "architecture.md 命令表含 /cd"
 must_not_have "$ARCH" '11 条'   "architecture.md 不再出现「11 条」"
 must_not_have "$ARCH" '13 条'   "architecture.md 不再出现「13 条」"
-must_have     "$ARCH" '25 条'   "architecture.md 命令计数为 25 条"
+must_have     "$ARCH" '26 条'   "architecture.md 命令计数为 26 条"
 
 # 2. CONTEXT.md 有 resume 术语条目，且写明「替换而非合并」。
 must_have "$CONTEXT" 'resume'       "CONTEXT.md 含 resume 术语条目"

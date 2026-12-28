@@ -89,7 +89,7 @@
 | `WorktreePrep::Ready.exec` / `sandbox_lost` / 「未能重建沙箱」注记 | 随 `for_workspace` 一起消失 | 低 | 删（设计已定） |
 | `ProbeKey` 里的 `workspace` | 它让 `/cd` 必定 cache miss，与 P1 冲突 | 中（`Probe.worktrees` 要同步改成按写根派生） | 改（设计已定） |
 | `[paths].worktrees` 键 | 树进仓后无人用 | 中（配置兼容） | 保留键、标废弃（设计已定 Q14） |
-| `worktrees_dir()` 的 HOME 兜底整套（`WORKTREES_ROOT` 全局槽 + `repo_components`） | 树进仓后落点只由仓库根算 | **中**（若要恢复仓外树就没了） | 设计只说了「保留键」，**没说这三十行怎么办** —— 要么删、要么保留但标死后备，需在 §9 写明 |
+| `worktrees_dir()` 的 HOME 兜底整套（`WORKTREES_ROOT` 全局槽 + `repo_components`） | 树进仓后落点只由仓库根算 | **中**（若要恢复仓外树就没了） | 已定：删（design §9） |
 
 ## 总体评价
 

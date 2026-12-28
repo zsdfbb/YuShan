@@ -99,9 +99,10 @@ YuShan/                                     ← workspace = 仓库根（写根�
 **怎么做到的**：`ys-agent` 有一个**隐藏子命令** `ys-agent __fsop`，它就是那个受沙箱约束的文件操作执行者：
 
 ```
-主进程：写请求 JSON 从 stdin 交给子进程
+主进程：请求走 **argv**（`CommandSpec::with_stdin` 只对 `execute` 有效，`spawn` 忽略 —— `ys-seabox/src/lib.rs:583`）
   ys_seabox::Sandbox::from_config(&启动期策略)   ← 库，不是二进制
-      └─ spawn("就是自己这个可执行文件", ["__fsop"], cwd=workspace, stdin=请求)
+      └─ spawn("就是自己这个可执行文件", ["__fsop", <op>, <abs>, ...], cwd=workspace)
+         大内容（`write` / `edit` 的正文）经一个只写临时文件传：路径作为 argv 末尾一个参数
 子进程：解析 __fsop，做那一次操作（复用主进程同 crate 的 read/write/edit/ls 逻辑），
         把结果 JSON 写到 stdout，退出。
 ```
@@ -189,14 +190,15 @@ YuShan/                                     ← workspace = 仓库根（写根�
 | 模块 | 职责 | 新/改 | 落点 |
 |---|---|---|---|
 | `apps/ys-agent/src/main.rs` | 加隐藏子命令 `__fsop`（在建 runtime 之前早退，照 `Mode::Version`）；`__fsop` 分支只做一次操作 | 改 | `main.rs:101`、`:3566`、`:4082` |
-| `apps/ys-agent/src/fsop.rs` | **新**：请求/响应的 JSON 形状 + 子进程执行者的入口 | **新** | 新文件 |
-| `apps/ys-agent/src/assembly.rs` | `ProbeKey` 去掉 workspace → 换启动期写根；`Probe.worktrees` 改按写根派生 | 改 | `assembly.rs:129`、`:455` |
+| `apps/ys-agent/src/fsop.rs` | **新**：`__fsop` 子进程入口（argv 解析 + 复用 read/write/edit/ls 逻辑） | **新** | 新文件 |
+| `apps/ys-agent/src/assembly.rs` | `ProbeKey` 去掉 workspace → 换启动期写根；`Probe.worktrees` 改按写根派生；把 `FsRunner` 默认实现（拿 `current_exe()`）灌进五个文件工具 | 改 | `assembly.rs:129`、`:455` |
 | `apps/ys-agent/src/worktree.rs` | `path_for` 落点改仓内；`create` 后写 exclude；`remove` 连目录删；落点软链校验 | 改 | `worktree.rs:129`、`:214`、`:383` |
 | `apps/ys-agent/src/worktree_resolver.rs` | 落点变仓内（逻辑不变） | 改 | `worktree_resolver.rs:29` |
 | `adapters/tools-basic/src/bash.rs` | `prepare_worktree` 不再 `for_workspace`；删 `WorktreePrep::Ready.exec` / `sandbox_lost`；拒绝文案改 | 改 | `bash.rs:697`、`:285` |
 | `adapters/tools-basic/src/bg_tools.rs` | 加 `worktree` 入参（同 `bash` 语义） | 改 | `bg_tools.rs:54` |
 | `adapters/tools-basic/src/launch.rs` | 删 `git_dirs_outside` / `common_dir`；`for_workspace` 收窄为私有 `with_policy`（只给 `/sandbox` 换档用）；写根补路径推导（§3.5） | 改 | `launch.rs:344`、`:667`、`:712`/`:744`/`:785` |
-| `adapters/tools-basic/src/read.rs` / `write.rs` / `edit.rs` / `ls.rs` / `view_image.rs` | 不再自己 `tokio::fs`：请求交给 §3.7 的 `FsRunner` | 改 | `read.rs:84`、`write.rs:44`、`edit.rs:919`、`ls.rs:54`、`view_image.rs:194` |
+| `adapters/tools-basic/src/read.rs` / `write.rs` / `edit.rs` / `ls.rs` / `view_image.rs` | 不再自己 `tokio::fs`：请求交给 §3.7 的 `FsRunner`（各自加 `with_fs_runner`，与 `with_exec` 同形） | 改 | `read.rs:84`、`write.rs:44`、`edit.rs:919`、`ls.rs:54`、`view_image.rs:200` |
+| `adapters/tools-basic/src/fsop.rs` | **新**：`FsRunner` trait + 默认实现（用已有 `Exec` spawn `current_exe __fsop`，与 `run_bounded` 同形）；不给 `ys-agent` 新增 `ys-seabox` 依赖 | **新** | 新文件 |
 | `adapters/tools-basic/src/grep.rs` / `find.rs` | 已是子进程（`run_bounded`）；只补搜索根的越界（同一 `FsRunner` 的路径检查） | 改 | `grep.rs:129`、`find.rs:76` |
 | `adapters/tools-basic/src/ocr/mod.rs` | 今天硬传 `Exec::unsandboxed()` ⇒ 接上同一份 `Exec` | 改 | `ocr/mod.rs:264` |
 | `adapters/tools-basic/src/lib.rs` | 降级搜索的排除集加精确路径项；**新**：`FsRunner` trait 定义 | 改 | `lib.rs:195` |
@@ -226,7 +228,7 @@ YuShan/                                     ← workspace = 仓库根（写根�
    |  ③ 选执行者：文件类 -> FsRunner；命令类 -> 已有的 shell 子进程路径
    |
    |  ys_seabox::Sandbox::from_config(Policy)
-   |  spawn(程序, 参数, cwd, 请求走 stdin)
+   |  spawn(程序, 参数, cwd)  请求走 argv
    v
   子进程   (受策略约束；可读/可写/可执行 = 策略说的)
    |
@@ -325,9 +327,9 @@ input.worktree 存在？
 工具拿到模型给的 path
   → abs = workspace.join(path)
   → 交给 FsRunner: trait { run(op, abs, extra) -> Result<Bytes, Denied> }
-       tools-basic 持 trait；ys-agent 装配期注入实现 =「current_exe() __fsop」+ 沙箱包装
-       （与 WorktreeResolver 同形：tools-basic 不认识 ys-agent，不得反向依赖）
-  → 子进程：ys-agent __fsop（读 stdin 的请求 JSON）
+       **实现在 tools-basic**（用已有的 `Exec`，与 `GrepTool::with_exec` 同形）—— 不给
+       `ys-agent` 新增 `ys-seabox` 依赖；ys-agent 只灌一个 `current_exe()` 路径
+  → 子进程：ys-agent __fsop（请求走 argv，大内容走临时文件）
        在沙箱里做那一次操作（普通 fs 调用 —— 权限由内核裁决，代码里不查权限）
        → 成功：stdout = 结果 JSON
        → 被拒（EPERM/EACCES）：stderr = 拒绝原因，退出码非 0
@@ -556,6 +558,10 @@ input.worktree 存在？
 - 不自己写权限判据（D9）。
 - 不自动迁移旧树（`~/.yushan/worktrees` 下已有的树）—— 让用户自己 `worktree remove`。
 - 不改 `[paths].worktrees` 键的格式（保留键、默认不再使用）。
+- **删 `worktrees_dir()` / `repo_components()` / `WORKTREES_ROOT` 全局槽整段**（约 30 行）：
+  树进仓后落点只由仓库根算（`path_for` 直接拼 `.yushan/worktree/<名>`），这三者再无生产者；
+  `[paths].worktrees` 键仍能解析（不报错），但不再影响落点；`main.rs:4066` 的
+  `set_worktrees_root` 注入点一并删（`worktree.rs:69`、`:72`、`:80`）。
 - 不把 `worktree` 这个目录名加进 `EXCLUDED_DIRS` —— 会误伤同名目录。
 - 不新增工具、不动 `ToolSpec` 的校验层（校验在各工具的 `call` 里）。
 - **不做共享 `CARGO_TARGET_DIR`**：实测两棵旧树各 5.8G / 4.4G，省盘但并发 `cargo` 锁等、
@@ -574,8 +580,7 @@ input.worktree 存在？
 
 ## 11. 相关文档
 
-- `context.md` — 上下文与约束（Q1–Q14 定案 + 本轮 Q15–Q18）
-- `../adr/0101-permission-immutability-worktree-in-repo.md` — 支点一：树进仓 + 策略不可变
+- `context.md` — 上下文与约束（Q1–Q14 定案 + 本轮 Q15–Q18）- `../adr/0101-permission-immutability-worktree-in-repo.md` — 支点一：树进仓 + 策略不可变
 - `../adr/0102-all-tools-via-sandboxed-subprocess.md` — 支点二：**所有工具经沙箱子进程**
 - `review.md` — 质量分析（本轮安全复核的三条 P0 与处置）
 - `docs/principles.md` P1 — 权限配置启动期定死、运行期不可变

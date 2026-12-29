@@ -4102,9 +4102,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     print_early_mode(&args.mode, args.config.as_deref());
 
-    // 登记本可执行文件：文件类工具的 `__fsop` 子进程就是它（未登记就不注入，保留进程内直通）。
-    if let Ok(exe) = std::env::current_exe() {
-        crate::fsop::install_exe(exe);
+    // 登记本可执行文件：文件类工具的 `__fsop` 子进程就是它。拿不到自身路径 ⇒ 沙箱下文件工具 fail-closed。
+    match std::env::current_exe() {
+        Ok(exe) => crate::fsop::install_exe(exe),
+        Err(_) => crate::fsop::mark_unresolved(),
     }
 
     let (paths, channel, mut config) = init_startup_paths_and_config(&args)?;

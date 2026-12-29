@@ -223,21 +223,42 @@ pub fn host_worktrees(workspace: &Path) -> Arc<dyn WorktreeResolver> {
     ))
 }
 
-/// 文件类工具的执行者：有沙箱且已登记可执行文件时走 `__fsop` 子进程（权限由内核裁决），否则 `None`（工具保留进程内直通）。
-/// 未登记 ⇒ 不注入 —— 测试二进制里 `current_exe()` 不是 `__fsop` 服务端。
+/// 文件类工具的执行者：沿用沙箱时缺什么就怎么退（见下）。
+/// - 无沙箱（`off` / 无 feature / 不可用）⇒ `None`：工具保留进程内直通（与 `bash` 一致）。
+/// - 有沙箱 + 已登记可执行文件 ⇒ `SandboxFsRunner`（权限由内核裁决）。
+/// - 有沙箱 + **生产里**拿不到自身路径（`current_exe()` 失败）⇒ `DeniedFsRunner`（fail-closed）。
+/// - 有沙箱 + 从未跑过登记（测试二进制）⇒ `None`：保留进程内直通，单测不依赖外部二进制。
 pub fn fs_runner(
     exec: &Exec,
     workspace: &Path,
 ) -> Option<Arc<dyn ys_tools_basic::FsRunner>> {
+    fs_runner_for(
+        exec,
+        workspace,
+        crate::fsop::installed_exe(),
+        crate::fsop::exe_step_ran(),
+    )
+}
+
+/// 判定本体（纯函数，可测）：四个分支见 [`fs_runner`] 的文档。
+fn fs_runner_for(
+    exec: &Exec,
+    workspace: &Path,
+    installed: Option<PathBuf>,
+    step_ran: bool,
+) -> Option<Arc<dyn ys_tools_basic::FsRunner>> {
     if !exec.has_sandbox() {
         return None;
     }
-    let exe = crate::fsop::installed_exe()?;
-    Some(Arc::new(ys_tools_basic::SandboxFsRunner::new(
-        exec.clone(),
-        exe,
-        workspace.to_path_buf(),
-    )))
+    match (installed, step_ran) {
+        (Some(exe), _) => Some(Arc::new(ys_tools_basic::SandboxFsRunner::new(
+            exec.clone(),
+            exe,
+            workspace.to_path_buf(),
+        ))),
+        (None, true) => Some(Arc::new(ys_tools_basic::DeniedFsRunner)),
+        (None, false) => None,
+    }
 }
 
 /// 用**给定**执行器建表（不重新探测）：子表与父表共用装配期那一份（M8：每工作区只构造一次沙箱）；预算必须由调用方显式注入（父子同值，否则同一 `read` 两处行为不一致）。
@@ -1201,6 +1222,46 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **fail-closed**：沙箱开着但生产里拿不到自身路径（`current_exe()` 失败）⇒ 必须给 `DeniedFsRunner`，
+    /// 不得默默退回进程内直通。测试二进制（从未跑登记）仍为 `None`（直通，单测不依赖外部二进制）。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn fs_runner_for_is_fail_closed_when_exe_is_unknown() {
+        let dir = unique_dir("fs_runner_for");
+        let (exec, _) = Exec::detect(&dir, Some("rw"));
+        if exec.sandbox().is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        // 有沙箱 + 已登记 ⇒ 沙箱版。
+        assert!(
+            fs_runner_for(&exec, &dir, Some(PathBuf::from("/bin/true")), true).is_some(),
+            "登记了可执行文件必须给沙箱版"
+        );
+        // 有沙箱 + 跑过登记但拿不到路径（生产里 current_exe() 失败）⇒ fail-closed。
+        let denied = fs_runner_for(&exec, &dir, None, true).expect("必须给 fail-closed 的 runner");
+        let got = denied.read(&dir.join("whatever")).await;
+        match got {
+            Err(ys_tools_basic::FsError::Denied(msg)) => {
+                assert!(msg.contains("拿不到本进程的可执行文件路径"), "{msg}");
+                assert!(msg.contains("/sandbox off"), "{msg}");
+            }
+            other => panic!("必须报 Denied，不得直通：{other:?}"),
+        }
+        // 有沙箱 + 从未跑登记（测试二进制）⇒ None（保留进程内直通）。
+        assert!(
+            fs_runner_for(&exec, &dir, None, false).is_none(),
+            "未跑登记（测试）必须给 None，不破坏既有单测"
+        );
+        // 无沙箱 ⇒ 无论登记与否都是 None。
+        assert!(
+            fs_runner_for(&Exec::unsandboxed(), &dir, Some(PathBuf::from("/bin/true")), true)
+                .is_none(),
+            "off 档必须直通"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

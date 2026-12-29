@@ -176,6 +176,9 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
   请求走 argv（`spawn` 忽略 `CommandSpec::with_stdin`），大内容（`write` 正文）走临时文件。
   子进程的退出码是唯一判据（`EXIT_DENIED = 2` / `EXIT_NOT_FOUND = 3`）—— 不靠猜 stderr 文案。
   未注入 `FsRunner`（测试二进制 / 无沙箱）⇒ 工具保留进程内直通（`InProcessFsRunner`）。
+  **fail-closed**：沙箱开着、但生产里 `current_exe()` 失败（拿不到自身路径、起不了 `__fsop` 子进程）
+  ⇒ `DeniedFsRunner`（每次操作都报错 + 给 `/sandbox off` 退路），不得静默退回进程内。
+  「测试二进制」与「生产拿不到路径」靠 `fsop::exe_step_ran()` 区分：`main` 跑过那一步就置位。
 - **`ys-agent` 不认识 `ys_seabox` 类型**：只经 `ys_tools_basic::Exec` 的 API（`with_exec` / `sandbox()`）。
 - **沙箱用例的前置探针 `sandbox_applicable()`**（`ys_seabox::sandbox_applicable` / `ys_tools_basic::sandbox_applicable`）：
   真跑一次 `sandbox-exec -p '(version 1)(allow default)' /usr/bin/true`，退出码 0 才算可用。

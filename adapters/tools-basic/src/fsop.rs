@@ -100,6 +100,42 @@ pub trait FsRunner: Send + Sync {
 #[derive(Debug, Default)]
 pub struct InProcessFsRunner;
 
+/// **fail-closed** 实现：沙箱开着、但拿不到自身可执行文件路径（`current_exe()` 失败）时用它。
+///
+/// 这种情况下无从起 `__fsop` 子进程，**也不得**静默退回进程内（那等于没沙箱） ⇒ 每次操作都报错。
+#[derive(Debug, Default)]
+pub struct DeniedFsRunner;
+
+impl DeniedFsRunner {
+    /// 统一的拒绝文案：说清楚「不是路径被拒，是沙箱没成」与一条可照做的下一步。
+    fn message() -> String {
+        "文件工具未启用沙箱：拿不到本进程的可执行文件路径，无法起受沙箱约束的子进程。\n要放开：会话级 `/sandbox off`（立刻生效，不用重启，也不改 config.toml）。".to_string()
+    }
+}
+
+#[async_trait::async_trait]
+impl FsRunner for DeniedFsRunner {
+    async fn read(&self, _path: &Path) -> Result<Vec<u8>, FsError> {
+        Err(FsError::Denied(Self::message()))
+    }
+
+    async fn write(&self, _path: &Path, _content: &[u8]) -> Result<(), FsError> {
+        Err(FsError::Denied(Self::message()))
+    }
+
+    async fn list(&self, _path: &Path) -> Result<(Vec<DirEntry>, bool), FsError> {
+        Err(FsError::Denied(Self::message()))
+    }
+
+    async fn stat(&self, _path: &Path) -> Result<FileMeta, FsError> {
+        Err(FsError::Denied(Self::message()))
+    }
+
+    async fn head(&self, _path: &Path, _max: usize) -> Result<Vec<u8>, FsError> {
+        Err(FsError::Denied(Self::message()))
+    }
+}
+
 /// io 错误 → [`FsError`]：`NotFound` 与 `PermissionDenied` 分开，两者在工具层文案不同。
 fn classify(e: std::io::Error) -> FsError {
     match e.kind() {

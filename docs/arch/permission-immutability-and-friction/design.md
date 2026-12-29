@@ -371,6 +371,10 @@ input.worktree 存在？
   并把沙箱关掉 ⇒ 用例红（因为那份手写判据会与内核不一致）。
 - **M12 · 软链绕不出去**：写根内一个指向写根外的软链，经它读写 ⇒ 被拒（内核按解析后的目标判）。
   变异靶：把子进程改成不传策略（直通） ⇒ 用例红。
+- **M16 · 沙箱开着但起不了子进程 ⇒ fail-closed**：`current_exe()` 失败（拿不到自身路径）时，五个文件工具
+  必须报错（`DeniedFsRunner`，文案含 `/sandbox off`），**不得**静默退回进程内直通。
+  变异靶：把 `(None, true)` 分支改回 `None` ⇒ `fs_runner_for_is_fail_closed_when_exe_is_unknown` 红。
+  注：测试二进制（从未跑过登记）仍为直通 —— 靠 `fsop::exe_step_ran()` 区分。
 - **M13 · 宿主 git 不吃仓内配置**：往 `.git/config` 写 `core.fsmonitor` 后调 `worktree create`
   ⇒ 那个命令不被执行。变异靶：去掉 `-c` 参 ⇒ 用例红。
 - **M14 · 落点 / exclude 的软链被拒**：`.yushan/worktree` 是指向外部的软链时 `path_for` 报错，
@@ -427,6 +431,7 @@ input.worktree 存在？
 | 实机（`fsop`） | `write` 写写根内 ⇒ 成功，回显逐字节同今天 | M10 |
 | 实机（`fsop`） | 写根内指向写根外的软链 ⇒ 经它读/写被拒 | M12 |
 | 实机（`fsop`） | `read` / `ls` / `edit` / `view_image` 同路（都在子进程里） | M10 |
+| 单元（`toolset`） | 沙箱开着但拿不到自身路径 ⇒ `DeniedFsRunner`（不直通）；未跑登记（测试）仍直通 | M16 |
 | 实机（`ocr`） | 接上 `Exec`（不再 `unsandboxed`）：写根外输入被拒 | M11 |
 | 实机（平台差异） | Linux `/:ro`：可读不可写；macOS 凭据目录：白名单内也写不了 | M11 |
 | 端到端（`app_loop.rs`） | `/cd` 后策略未换且 `probe_cache` 不增长 | M3 |

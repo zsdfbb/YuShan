@@ -42,8 +42,6 @@ crates/ys-tui-coding/src/{view,commands,prompter,events,draw,lib}.rs
   不写回 meta（D14）；`/resume` 把目标 meta 的角色落入两者。
 - `AgentFactory::roles()` 访问器为 U4 的 `app_loop` 切换 / 投影读同一份角色表而加。
 - `ys-tui-coding` 的 `lib.rs` 导出 `AgentView`（原设计未列，但 U3/U4 调用需要）。
-- `toolset.rs` 的父表指纹锚 `fp_parent` 随 `subagent_async` schema 由 `mode` 改 `agent`
-  重算为 `0x7699afda29b6db80`（`fp_tools` 不变：`0xf017256b30c9d6f7`）。
 
 ## 不变量 / 测试锚
 

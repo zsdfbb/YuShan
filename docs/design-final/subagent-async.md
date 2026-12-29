@@ -30,8 +30,8 @@
 
 **为什么追加段必须在末位**：子表是父表 JSON 的**字节前缀**，父表 = 子表去掉末尾 `]` + `,{bash_bg},{subagent_async},{subagent_send}]`。
 父回合与子 agent 的首轮请求因此共享同一段工具 JSON 前缀 ⇒ 命中 prompt cache。追加项一旦插到中间，
-前缀就不成立。锚点：`apps/ys-agent/src/toolset.rs:624` 的 `prefix_fingerprint_is_anchored_and_stable`
-（`:637-651`：12 元 + 追加段顺序 + 不含 `subagent`）。
+前缀就不成立。锚点：`apps/ys-agent/src/toolset.rs` 的 `tool_table_shape_and_prefix_are_stable`
+（元数 + 追加段顺序 + 不含 `subagent` + 父表 JSON 是子表字节前缀）。
 
 ## 2. 派发通路
 
@@ -80,7 +80,7 @@ SubagentAsyncTool::call            apps/ys-agent/src/subagent.rs:2026
   只读归属那家的目录，同名 id 跨 provider 不交叉借值（否则按错窗口决定压缩点）；仍受 `context_cap_tokens` 封顶。
 - **缓存键含归属 provider**：`SubagentModelCache` 的键是 `(Option<provider>, 裸名, effort)`
   （`apps/ys-agent/src/subagent.rs:1217` 的 `resolve_model`）—— 同名 id 跨 provider 各自一份实例。
-- **工具 schema** 的 `model` 字段描述写明两种写法（`apps/ys-agent/src/subagent.rs:1983`）⇒ `fp_parent` 锚随之重算。
+- **工具 schema** 的 `model` 字段描述写明两种写法（`apps/ys-agent/src/subagent.rs:1983`）。
 - **固定口径**：目录里没有的名字（手敲自定义）保持当前 provider；限定名不查目录（前缀即权威）。
   `split_qualified_model` 从 `capabilities.rs` 移到 `provider.rs`（`:547`），`/model` 与派发共用同一份拆分。
 - **缺口**：子 agent 运行中不可换模型（`ChildTask` 持派发时解析好的 `Arc<dyn Model>`）；`subagent_send` 只能送文本。
@@ -202,7 +202,7 @@ SubagentSendTool::call                          apps/ys-agent/src/subagent.rs:20
 | `send` 推进子的队列 | `apps/ys-agent/src/subagent.rs:2183` `subagent_send_queues_steer_into_the_child_queue` |
 | `send` fail-closed | `apps/ys-agent/src/subagent.rs:2216` `subagent_send_fails_closed_when_handle_is_unknown_or_finished` |
 | 句柄形如 `sa{turn}.{n}` | `apps/ys-agent/src/subagent.rs:2121` `subagent_handle_carries_turn_and_sequence` |
-| 父表 12 元 / 无 `subagent` / 前缀 | `apps/ys-agent/src/toolset.rs:624` `prefix_fingerprint_is_anchored_and_stable` |
+| 父表 12 元 / 无 `subagent` / 前缀 | `apps/ys-agent/src/toolset.rs` `tool_table_shape_and_prefix_are_stable` |
 | 跨 provider 归属（限定名 / 目录反查 / 歧义 / 未登录） | `apps/ys-agent/src/provider.rs:972` `test_resolve_model_owner_qualified_and_catalog`、`:1020` `test_resolve_model_owner_qualified_requires_login` |
 | 归属 provider 的窗口隔离 | `apps/ys-agent/src/provider.rs:1049` `test_catalog_context_window_in_is_scoped_to_owner`、`apps/ys-agent/src/config.rs:2824` `effective_context_window_in_for_scopes_to_owner` |
 | 端点按归属 provider | `apps/ys-agent/src/config.rs:2836` `endpoint_for_uses_owner_auth_or_errs` |

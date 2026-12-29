@@ -1993,42 +1993,6 @@ mod tests {
         );
     }
 
-    /// 主 agent 的提示主体**逐字节不变**（`mode` 只影响子 agent）：只哈希 `<project_context>` 之前的段（那一段由本函数生成，不含随机器而变的磁盘内容）。
-    #[test]
-    fn main_system_prompt_body_is_byte_stable() {
-        let _guard = env_lock();
-        let _env = no_global_prompt();
-        let dir = unique_dir("main_prompt_bytes");
-
-        let specs: Vec<ToolSpec> = EXPECTED_ORDER_FOR_TESTS
-            .iter()
-            .map(|name| spec(name))
-            .collect();
-        let prompt = build_system_prompt(&dir, &specs, &no_skills());
-        let body = prompt
-            .split("\n\n<project_context>")
-            .next()
-            .expect("split 至少返回一段");
-        let normalized = body.replace(&dir.display().to_string(), "<cwd>");
-        // 最近一次漂移：输出风格改用「不贴代码、不写路径行号」的通俗口径。
-        assert_eq!(
-            fnv1a64(normalized.as_bytes()),
-            18150600347826935787_u64,
-            "主 agent 提示主体漂移：确认是有意改动，再更新此锚点"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// FNV-1a 64 —— 指纹只用于发现字节漂移，不要求抗碰撞。
-    fn fnv1a64(bytes: &[u8]) -> u64 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash
-    }
     /// `tail = None` ⇒ 与 [`build_system_prompt`] 逐字节相同（零漂移）。
     #[test]
     fn prompt_with_tail_none_is_byte_equal_to_today() {

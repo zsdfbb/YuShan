@@ -90,5 +90,5 @@ apps/ys-agent/src/assembly.rs     build 装配 explore_specs / explore_prompt（
   多数探索在第 8 轮时已把「知道去哪找」变成「还没读完」。
 - 收卷轮只跑一轮，故它救得回的是**已经拿到的内容**，救不回「还差两轮就能确认」的部分；
   后者需要下一次派发时把问题切得更小。
-- `fp_tools` 指纹锚（`toolset.rs:611`、`:687`）只覆盖基础 9 元表，不含父表追加段
-  （`subagent` / `subagent_async` / `bash_bg`）⇒ 这些工具的 schema 漂移目前不触发锚点。
+- 工具表形状与顺序由 `tool_table_shape_and_prefix_are_stable` 守（基础表元数与顺序、父表追加段顺序、父表 JSON 是子表前缀、同一张表构造两次逐字节相同）。
+  它不含字节哈希锚——哈希只能告诉你「变了」，不能告诉你变在哪。

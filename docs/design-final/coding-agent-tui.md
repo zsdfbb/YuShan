@@ -1774,7 +1774,7 @@ Mission Control」里取消勾选）；MacBook 内置键盘**没有独立 PageUp
   真实装配产物的字节级断言在 `apps/ys-agent/src/assembly.rs` 的
   `real_parent_table_keeps_the_child_table_as_its_byte_prefix`（元素数 + 前缀 + 追加段逐字节）
   与 `real_parent_table_ends_with_the_subagent_tools`（末位）。
-  `apps/ys-agent/src/toolset.rs` 的 `prefix_fingerprint_is_anchored_and_stable` 断言的是 12 元 + 追加段顺序 + 不含 `subagent`。
+  `apps/ys-agent/src/toolset.rs` 的 `tool_table_shape_and_prefix_are_stable` 断言的是元数（基础 11 / 父表 18）+ 追加段顺序 + 不含 `subagent`。
 - **装配条件**：后台上下文未注入时父表少一项（`bash_bg`）；生产装配路径恒注入 ⇒ 父表恒为 12 元。
 
 ### 19.2 六个清理点

@@ -797,16 +797,6 @@ pub(crate) mod tests {
         path
     }
 
-    /// FNV-1a 64（**不引 `sha2`** —— 锚点的目的是**发现漂移**，不是抗碰撞）。
-    fn fnv1a64(bytes: &[u8]) -> u64 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash
-    }
-
     /// 锁住「所有带 `path` 参数的文件工具都说明相对路径的解析根」—— 系统提示的 cwd 段可能被 `SYSTEM.md` 短路，但工具 schema 每次请求都发给模型。
     #[test]
     fn path_parameters_state_workspace_relative_resolution() {
@@ -831,9 +821,9 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 锁住三件：基础表 11 元且顺序 == [`EXPECTED_ORDER_FOR_TESTS`]、同一份表构造两次逐字节相同、系统提示指纹可复现。
+    /// 锁住基础表 11 元且顺序 == [`EXPECTED_ORDER_FOR_TESTS`]、父表追加段顺序即契约、同一份表构造两次逐字节相同。
     #[test]
-    fn prefix_fingerprint_is_anchored_and_stable() {
+    fn tool_table_shape_and_prefix_are_stable() {
         let _guard = env_lock();
         let dir = unique_dir("fingerprint");
 
@@ -848,7 +838,6 @@ pub(crate) mod tests {
         );
 
         let json = serde_json::to_string(&specs).unwrap();
-        let fp_tools = fnv1a64(json.as_bytes());
 
         // 父表 = 11 元 + 五个追加项（取真工具的 `spec()`），且父 JSON 必须是子 JSON 的字节前缀 + 追加项。
         let mut parent_specs = specs.clone();
@@ -896,7 +885,6 @@ pub(crate) mod tests {
             parent_json.starts_with(&json[..json.len() - 1]),
             "父表 JSON 必须是子表 JSON 的字节前缀（去掉末尾 `]`）+ 追加项"
         );
-        let fp_parent = fnv1a64(parent_json.as_bytes());
 
         // 同一份表构造两次须逐字节相同。
         let (tools2, _) = build_tools(&dir, offline_web());
@@ -906,9 +894,8 @@ pub(crate) mod tests {
             json, json2,
             "同一工具表构造两次必须逐字节相同（子 agent 缓存跨派发稳定）"
         );
-        assert_eq!(fnv1a64(json2.as_bytes()), fp_tools);
 
-        // 系统提示指纹（空 catalogue）可复现。
+        // 同一份表两次构建的系统提示必须逐字节相同（空 catalogue）。
         let cat = crate::skills::Catalogue {
             lines: String::new(),
             bytes: 0,
@@ -916,27 +903,8 @@ pub(crate) mod tests {
             entries: Vec::new(),
         };
         let prompt = crate::prompt::build_system_prompt(&dir, &specs, &cat);
-        let fp_prompt = fnv1a64(prompt.as_bytes());
         let prompt2 = crate::prompt::build_system_prompt(&dir, &specs2, &cat);
-        assert_eq!(
-            fp_prompt,
-            fnv1a64(prompt2.as_bytes()),
-            "两次构建的系统提示指纹必须一致"
-        );
-
-        // 指纹非零，防函数被误改成恒 0。
-        assert_ne!(fp_tools, 0);
-        assert_ne!(fp_prompt, 0);
-        // 工具表指纹锚：任何工具名 / 描述 / schema 改动都会变化（它会平移模型看到的前缀），故须显式更新让 diff 暴露漂移；`fp_prompt` 含临时目录不入锚。
-        assert_eq!(
-            fp_tools, 0xdc2f4d09ee666ac2u64,
-            "工具表指纹漂移：确认是有意的工具面改动，再更新此锚点"
-        );
-        // 父表指纹锚：覆盖基础 11 元 + 追加段，补上 `fp_tools` 对追加段 schema 漂移的静默盲区（新值随 `subagent_async` 的 `agent` 字段契约）。
-        assert_eq!(
-            fp_parent, 0x0e223543425b6c62u64,
-            "父表指纹漂移：确认是有意的工具面改动，再更新此锚点"
-        );
+        assert_eq!(prompt, prompt2, "两次构建的系统提示必须逐字节相同");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -135,8 +135,7 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 
 ## 不变量
 
-- **关闭态逐字节不变**：`--no-default-features` 下 `ys-seabox` 不在依赖图；工具表、系统提示、
-  `fp_tools = 0xf017256b30c9d6f7`（`toolset.rs:812`）与 `fp_parent = 0x7699afda29b6db80`（`:853`）两锚不动。
+- **关闭态逐字节不变**：`--no-default-features` 下 `ys-seabox` 不在依赖图；工具表、系统提示逐字节不变。
 - **默认档位 = workspace 读写 + 网络放通**（两平台一致）：Linux 不 `unshare-net`、`seccomp_deny_nrs` 空；macOS 在 `build_config` 显式 `with_mac_net(NetAccess::All)`。
 - **凭据拒绝清单默认放行 `~/.ssh`**（其余 7 项仍拒）：`ys_tools_basic::default_credential_paths` 去掉它，否则 git 的 SSH 握手读 `known_hosts` / 私钥被拒（`hostkeys_foreach failed … Operation not permitted`）。清单可经 `config.toml` 的 `sandbox_credential_paths` 整份替换。
 - **每 workspace 只构造一次沙箱**（M8）：`Exec::detect_with_credentials` 在装配期一次（`toolset.rs:187`），

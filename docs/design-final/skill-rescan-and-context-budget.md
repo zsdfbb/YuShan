@@ -24,7 +24,7 @@
 | `apps/ys-agent/src/main.rs` | `startup_hints` 并入 `project_context_diags` | 改 |
 | `adapters/tools-memory/src/tool.rs` | `RememberTool::report` 的 `Scope::Project` 分支追加落点提示；M12 两用例 | 改 |
 
-**未动**：工具 spec（父/子表 JSON 与 `fp_parent` 锚 `0xbbcd89f098746d8bu64`）、`Request` 枚举、
+**未动**：工具 spec（父/子表 JSON）、`Request` 枚举、
 `Outbound` / `AgentEvent` 变体、`config.toml` 键表、`.gitignore`、依赖清单、复盘白名单 `ALLOWED`。
 
 ## 实际形态

@@ -87,7 +87,7 @@
 - `cargo clippy -p ys-plugin --all-targets` → 0 warning；`cargo fmt -p ys-plugin -- --check` 通过
 - `python3 scripts/lint-fn-length.py --paths crates/ys-plugin` → 全部 ≤ 100 代码行
 - `python3 scripts/audit.py comments --paths crates/ys-plugin` → 违规块 0
-- `./scripts/par-test.sh` → **69 个测试二进制全通过**（含 `prefix_fingerprint_is_anchored_and_stable`）
+- `./scripts/par-test.sh` → **69 个测试二进制全通过**（含 `tool_table_shape_and_prefix_are_stable`）
 - `cargo tree -p ys-core/-p ys-event/-p ys-protocol -e normal | grep tokio` → 0（零 tokio 边界未破）
 - `python3 scripts/mutation.py plugin` → **10/10 被抓住**（M1–M9 各配注入点；清单见 `scripts/mutation.py` 的 `PLUGIN` 组）
 
@@ -119,7 +119,7 @@
 - **facade**：`ys_runtime::prelude` 导出 `Summarizer` / `ApprovalChain`（`crates/ys-runtime/src/prelude.rs`）。
 - **`RuntimeContext::new` 的 8 个参数位置未改**（新字段走 struct 字面量 `summarizer: None`），故既有构造点零改动。
 - **验收证据**：`cargo test -p ys-{tool,component,runtime,loop}` 全绿；`./scripts/par-test.sh` 72 个测试二进制全通过；
-  `prefix_fingerprint_is_anchored_and_stable` 绿；`cargo tree` 三者零 tokio；`lint-fn-length.py` 全绿；
+  `tool_table_shape_and_prefix_are_stable` 绿；`cargo tree` 三者零 tokio；`lint-fn-length.py` 全绿；
   `mutation.py plugin 11 12` → 2/2 被抓住（并行段忽略注入摘要器 / `ApprovalChain` 不短路）。
 - 报告：[`docs/reports/2026-12-21-plugin-m15-report.md`](../reports/2026-12-21-plugin-m15-report.md)。
 
@@ -143,7 +143,7 @@
 - **依赖方向**：`ys-plugin` 仍**零 `ys-*`**；`ys-runtime` **不依赖 `ys-plugin`**，`App` 不进 `AgentBuilder`；五家 adapter 与 `apps/ys-agent` 各加 `ys-plugin` 依赖。
 - **`RuntimeContext` 未改**（`ToolSink` 只在装配期存在，不进运行期上下文）。
 - **验收证据**：`cargo test -p ys-agent --bin ys-agent` 全通过；`./scripts/par-test.sh` 全通过；
-  `prefix_fingerprint_is_anchored_and_stable` 绿；`plugin_folded_build_role_is_byte_equal_to_sync_path` 绿；
+  `tool_table_shape_and_prefix_are_stable` 绿；`plugin_folded_build_role_is_byte_equal_to_sync_path` 绿；
   `mutation.py plugin 13 14 15 16` → 4/4 被抓住；`cargo tree` 三者零 tokio、`ys-plugin` 零 `ys-*`。
 - **ADR**：[`0087`](../adr/0087-plugin-m2-assembly-surface.md)（M2 设计决策）、
   [`0088`](../adr/0088-toolplugin-and-ys-plugin-coexist.md)（`ToolPlugin` 与 `ys-plugin` 并存，supersede ADR-0021 决策 3）。

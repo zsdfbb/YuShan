@@ -26,7 +26,7 @@
 | `apps/ys-agent/src/worktree_resolver.rs` | `HostWorktrees { repo }` + `impl ys_tool::WorktreeResolver`；8 条用例；385 行 | ✅ 新建 |
 | `apps/ys-agent/src/worktree.rs` | `recreate_on_branch`（**不带 `-b`** 的 `git worktree add`，与 `create` 同款陈旧登记 prune 重试）；`branch_exists` 由私有改 `pub(crate)` | 改 |
 | `apps/ys-agent/src/main.rs` | `mod worktree_resolver;` | 改 |
-| `apps/ys-agent/src/toolset.rs` | `Probe.worktrees`（`probe_env` / `build_tools_using_exec` 各造一份 `HostWorktrees::new(workspace)`）；`flatten_tools` 注入；两个 FNV 指纹锚更新；`cached_probe` 缓存键**未改** | 改 |
+| `apps/ys-agent/src/toolset.rs` | `Probe.worktrees`（`probe_env` / `build_tools_using_exec` 各造一份 `HostWorktrees::new(workspace)`）；`flatten_tools` 注入；`cached_probe` 缓存键**未改** | 改 |
 | `apps/ys-agent/src/plugin_assembly.rs` | 折叠表的 `BasicPluginInputs` 用 `probe.worktrees` | 改 |
 | `apps/ys-agent/src/assembly.rs` | 父表 `bash` 原位替换时 `.with_worktrees(...)` | 改 |
 | `apps/ys-agent/src/skills.rs` | 只加 1 条用例（M10，扫仓库根 `.yushan/skills`） | 改 |
@@ -85,7 +85,7 @@ branch_exists(worktree-<name>)? ⇒ recreate_on_branch（不带 -b）: create
 - `plugin_assembly.rs` 的折叠表用 `inputs.probe.worktrees`（同源）；
 - `assembly.rs` 的父表 `bash` **原位替换**那处 `.with_worktrees(Arc::new(HostWorktrees::new(workspace)))`。
 
-`toolset.rs` 的两个 FNV 指纹锚是**有意变更**（schema 多了 `worktree` 字段）；把字段删回基线时指纹回到旧锚 `0xeb4b7310fa2712c8`，证明漂移只来自这一个字段。
+`bash` 的 schema 多了 `worktree` 字段（当时还同步重算了两个 FNV 指纹锚；那些哈希锚已删除）。
 
 ## 3. 与 design 的分歧（as-built 记）
 
@@ -108,7 +108,6 @@ branch_exists(worktree-<name>)? ⇒ recreate_on_branch（不带 -b）: create
 | 陈旧登记 prune 重建 | `stale_registration_is_pruned_and_rebuilt` | 删 `is_dir()` 判据 / 删 prune 重试 ⇒ 都红 |
 | 注记顺序 | `worktree_note_precedes_cd_strip_note` | `combine_notes` 实参对调 ⇒ 红 |
 | 合入 skill 不进模型目录 | `skills.rs` 的 `repo_merge_pr_skill_is_hidden_from_model_catalogue_but_user_invocable` | 删 `disable-model-invocation` ⇒ 红 |
-| 工具面指纹 | `toolset.rs` 两个 FNV 锚 | schema 去掉 `worktree` 字段 ⇒ 红（回旧锚） |
 
 ## 5. 未做 / 已知
 

@@ -117,8 +117,8 @@ TUI 命令表新增一条（24 条）；`parse_remember` 要求显式 `scope`（
 
 1. **本仓 `core.bare=true`**（历史遗留）⇒ `git status` / `git diff` 会报「必须在一个工作区中运行」。
    所有 git 命令要写成 `git --git-dir=.git --work-tree=. <subcmd>`。
-2. **`remember` 的 spec 改动会平移 `fp_parent` 指纹锚**（`apps/ys-agent/src/toolset.rs`）：
-   加 `scope` 后该锚必须重算，否则 `prefix_fingerprint_is_anchored_and_stable` 红。
+2. **`remember` 的 spec 改动**会改变父表 JSON（当时会平移 `fp_parent` 哈希锚，该锚现已删除）：
+   只需确认 `tool_table_shape_and_prefix_are_stable` 里的元数与顺序断言仍成立。
 3. **`memory_enabled()` 的缺省翻转**是这次唯一动到「既有契约」的地方。它由设计 D7 直接推出
    （自学习默认开 ⇒ 记忆随之默认开，否则复盘无处可写），原有测试 `test_memory_enabled_reads_config_only`
    已随之一并改写（「默认必须开」）。

@@ -142,7 +142,7 @@
 | 子 agent 回传只带引用 | `text_of_renders_image_as_reference` `:3048`、`transcript_body_renders_image_refs` `:3006` | `apps/ys-agent/src/subagent.rs` |
 | 两层门控各自成立 + 合并判据 | `image_input_bit_is_conservative_by_default` `:863`（含 `opencode_go()` 为 `true`）、`image_gate_needs_both_layers` `:901`、`unknown_model_ids_fail_closed` `:917`、`image_detail_folds_through_the_gate` `:946`、`flash_alone_is_not_a_vision_marker` `:935` | `adapters/model-openai-compatible/src/compat.rs` |
 | `opencode_go` 图像位的**实际射程**（只放行 `deepseek-*flash`；`glm-5.3-flash` 不得放行） | `opencode_go_image_bit_only_reaches_deepseek_flash` `:887` | 同上 |
-| 两个工具表指纹锚（工具表未被静默改动） | `prefix_fingerprint_is_anchored_and_stable` | `apps/ys-agent/src/toolset.rs:635` |
+| 工具表的形状与顺序（元数 / 追加段顺序 / 子表是父表前缀） | `tool_table_shape_and_prefix_are_stable` | `apps/ys-agent/src/toolset.rs` |
 | `v` 恒为 1 | `wiring.rs:593` 的 `assert_eq!(meta.v, 1)` | `apps/ys-agent/src/wiring.rs:593` |
 
 **当前状态**：`./scripts/par-test.sh` 全绿（40 个测试二进制，并行度 8）；
@@ -201,21 +201,15 @@
 影响面受限：`image_dims` 的结果只用于 `ocr` 输出头行的 `WxH` **展示**（`ocr/mod.rs:259`），
 **不参与任何决策**。`ys-core::media` 的同一组嗅探函数偏移正确且有测试（`crates/ys-core/src/media.rs:138`、`:179`）。
 
-### 6.3 指纹漂移 ⇒ 所有用户提示缓存冷启动一次
+### 6.3 工具面改动 ⇒ 提示前缀改变
 
-当前锚点：`0xf017256b30c9d6f7`（`fp_tools`）、`0x318be4770f32c8e6`（`fp_parent`）、
-`0x2fd268573e284877`（`main_system_prompt_body_is_byte_stable` 的提示主体）。
-历次漂移：① 工具表新增 `view_image`（同时 `ocr` 去掉「唯一能看图」那句）；
-② `view_image` 的 description 补上到 `ocr` 的分流指引与 `URLs are not accepted`。
+工具清单进了系统提示的常驻段；改工具名 / 描述 / schema 都会改变提示前缀，于是既有用户的
+provider 侧提示缓存失效一轮（冷启动一次，只影响首回合的 `cache_read`，不影响正确性）。
 
-| 锚点 | 覆盖范围 | 断言行 |
-|---|---|---|
-| `fp_tools` | **只**基础 11 元（子 agent 的工具表） | `apps/ys-agent/src/toolset.rs:726` |
-| `fp_parent` | 基础 11 元 + 追加段（`bash_bg` / `subagent_async` / `subagent_send`） | `apps/ys-agent/src/toolset.rs:736` |
-| 提示主体 | `<project_context>` 之前的整段（含工具清单与全部 guideline） | `apps/ys-agent/src/prompt.rs:2112` |
-
-面向上游的后果：工具清单进了系统提示的常驻段，指纹一变即代表**提示前缀改变** ⇒ 既有用户的
-provider 侧提示缓存全部失效，冷启动一次（只影响首回合的 `cache_read`，不影响正确性）。
+这原本用两个 FNV 字节锚（`fp_tools` / `fp_parent`，以及 `prompt.rs` 的提示主体锚）钉住；
+它们已删除：工具会变是 harness 的常态，而哈希只能告诉你「变了」、不能告诉你变在哪。
+现在由 `tool_table_shape_and_prefix_are_stable` 与 `prompt.rs` 的逐字断言守具体的
+形状、顺序与前缀不变量。
 
 ### 6.4 编码后最终复核的覆盖情况
 

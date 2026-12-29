@@ -357,6 +357,9 @@ impl InputBuffer {
             if cur_col + cw > width {
                 cur_row += 1;
                 cur_col = 0;
+                if cur_row == row && col == 0 {
+                    return i;
+                }
             }
             cur_col += cw;
         }

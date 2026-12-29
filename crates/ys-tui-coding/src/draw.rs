@@ -128,7 +128,7 @@ fn ui_with(frame: &mut Frame, app: &mut App, palette: Palette) {
     }
 }
 
-/// 输入区 pane 高度（**含**上下边框）：按**软换行后的视觉行**算（[`wrap_input`]，与渲染、光标同源），夹到 [`INPUT_MAX_LINES`]。
+/// 输入区 pane 高度（**含**上下边框）：按**软换行后的视觉行**算（[`wrap_input`]，与渲染、光标同源），夹到 [`INPUT_MAX_LINES`]；行数只由内容决定，与光标位置无关。
 pub fn input_height(app: &App, total_width: u16) -> u16 {
     let inner_w = input_inner_width(total_width);
     let rows = wrap_input(&app.input.text, app.input.cursor, inner_w).0;
@@ -2021,7 +2021,7 @@ fn wrap_plain(s: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// 输入区软换行：按显示宽度折成视觉行（`\n` 强制换行）并给出光标位置；渲染、高度与光标定位**共用**本函数（否则「画在一行、光标在另一行」）；光标恰在满行行尾时会多折一个空行，行数依赖光标位置。
+/// 输入区软换行：按显示宽度折成视觉行（`\n` 强制换行）并给出光标位置；渲染、高度与光标定位**共用**本函数（否则「画在一行、光标在另一行」）；末行正好填满时多折一个空行摆光标（看**内容**不看光标 ⇒ 行数稳定）。
 fn wrap_input(text: &str, cursor: usize, width: usize) -> (Vec<String>, usize, usize) {
     let width = width.max(1);
     let mut rows: Vec<String> = Vec::new();
@@ -2052,15 +2052,17 @@ fn wrap_input(text: &str, cursor: usize, width: usize) -> (Vec<String>, usize, u
 
     // 光标在缓冲末尾时循环没机会记 —— 补记到当前行尾（下一行即待 push 的 `cur`）。
     let (mut row, mut col) = cursor_pos.unwrap_or((rows.len(), cur_w));
+    let last_w = cur_w;
     rows.push(cur);
 
-    // 光标落在「填满一行的行尾」：折出一个空行放它，避免列越界。
+    // 末行正好填满 ⇒ 内容就多占一个空行给光标（**与光标在哪无关**，否则高度会随光标跳、整屏被顶一下）。
+    if last_w >= width {
+        rows.push(String::new());
+    }
+    // 光标落在「填满一行的行尾」：它坐在那个空行的行首，列不越界。
     if col >= width {
         row += 1;
         col = 0;
-        if row >= rows.len() {
-            rows.push(String::new());
-        }
     }
     (rows, row, col)
 }
@@ -3650,6 +3652,27 @@ mod tests {
         );
     }
 
+    /// 输入区高度只由**内容**决定，不得随光标位置抖动（否则上下移动光标会把整屏布局顶一下）。
+    #[test]
+    fn test_input_height_ignores_cursor_position() {
+        let text = "同一个「沙箱起不来」的情况，库里拒跑、上层照跑。";
+        let n = text.chars().count();
+        for w in [14u16, 18, 26, 50] {
+            let mut heights = std::collections::BTreeSet::new();
+            for cur in 0..=n {
+                let mut app = app_with(CodingView::for_test());
+                app.input.insert_str(text);
+                app.input.cursor = cur;
+                heights.insert(input_height(&app, w));
+            }
+            assert_eq!(
+                heights.len(),
+                1,
+                "总宽 {w}：同一内容的高度必须唯一，与光标位置无关（实际 {heights:?}）"
+            );
+        }
+    }
+
     #[test]
     fn test_input_height_grows_with_lines_and_caps() {
         let mut app = app_with(CodingView::for_test());
@@ -3905,6 +3928,39 @@ mod tests {
         terminal.backend_mut().get_cursor_position().unwrap()
     }
 
+    /// 逐光标位置渲染：光标恒落在输入区内区（不越界、不被隐藏），且所在格正好是待输入的下一个字。
+    #[test]
+    fn test_input_cursor_stays_inside_pane_for_all_positions() {
+        let text = "同一个「沙箱起不来」的情况，库里拒跑、上层照跑。";
+        let chars: Vec<char> = text.chars().collect();
+        for (w, h) in [(50u16, 30u16), (80, 24), (120, 40)] {
+            let inner_w = input_inner_width(w) as u16;
+            for cur in 0..=chars.len() {
+                let mut app = app_with(CodingView::for_test());
+                app.input.insert_str(text);
+                app.input.cursor = cur;
+                let backend = TestBackend::new(w, h);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal.draw(|f| ui(f, &mut app)).unwrap();
+                assert!(terminal.backend().cursor_visible(), "w={w} cur={cur}");
+                let pos = terminal.backend_mut().get_cursor_position().unwrap();
+                assert!(
+                    pos.x >= 1 && pos.x < 1 + inner_w,
+                    "w={w} cur={cur} 光标列越界：{pos:?}"
+                );
+                let geom = input_geom(&app, w, h).unwrap();
+                assert!(
+                    pos.y >= geom.0.y && pos.y < geom.0.y + geom.0.height,
+                    "w={w} cur={cur} 光标行越界：{pos:?}"
+                );
+                if cur < chars.len() {
+                    let sym = terminal.backend().buffer()[(pos.x, pos.y)].symbol().to_string();
+                    assert_eq!(sym, chars[cur].to_string(), "w={w} cur={cur}");
+                }
+            }
+        }
+    }
+
     /// 光标**列**按显示宽度算（CJK 占 2 列）：120×40 下 `"中文"` 末尾光标 x = 1 + 4 = 5（按 char 数或字节算都会被抓住）。
     #[test]
     fn test_input_cursor_column_uses_display_width_for_cjk() {
@@ -4117,6 +4173,25 @@ mod tests {
             (vec!["abcd".to_string(), String::new()], 1, 0),
             "光标落到下一（虚拟）空行行首"
         );
+    }
+
+    /// 折行边界上的光标往返：`wrap_input` 给出的 (行, 列) 经 `index_at` 必须回到同一个 char 索引（否则↑↓与鼠标命中都差一位）。
+    #[test]
+    fn test_wrap_input_and_index_at_round_trip() {
+        let text = "同一个「沙箱起不来」的情况，库里拒跑、上层照跑。";
+        let n = text.chars().count();
+        for width in [8usize, 16, 24, 48] {
+            for k in 0..=n {
+                let (_rows, row, col) = wrap_input(text, k, width);
+                let mut b = crate::input::InputBuffer::new();
+                b.insert_str(text);
+                assert_eq!(
+                    b.index_at(width, row, col),
+                    k,
+                    "宽 {width} 光标 {k}（wrap 给出 ({row},{col})）往返掉了"
+                );
+            }
+        }
     }
 
     // ---- md 渲染接线（U2）：几何改道 / 回放 raw / line_count 一致 / 节流 ----

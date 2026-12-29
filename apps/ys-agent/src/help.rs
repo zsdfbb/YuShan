@@ -16,6 +16,8 @@ const HELP_TEXT: &str = r#"ys-agent —— 轻量、组件化的 Agent 运行时
                                         remove --force 显式丢弃未提交改动（分支仍保留）；
                                         create 建完树即以新树为工作区启动
                                         `ys-agent worktree --help` 看子命令帮助
+  ys-agent session [list]         列出会话（每行 `<id>\t<标题>`，新的在前）；id 可直接给 --resume
+                                        `ys-agent session --help` 看子命令帮助
   ys-agent init                  生成 / 补齐 config.toml（只补缺失键，不覆盖已有值）
   ys-agent init --help           打印 init 子命令帮助后退出
   ys-agent --help | -h | help     打印本帮助后退出（不读凭证、不建运行时）
@@ -76,6 +78,19 @@ const WORKTREE_HELP_TEXT: &str = r#"ys-agent worktree —— 管理 git worktree
 公共 flag：
 "#;
 
+/// `session` 子命令帮助。
+const SESSION_HELP_TEXT: &str = r#"ys-agent session —— 只读列出会话（id + 标题）
+
+用法：
+  ys-agent session [list]          列出会话：每行 `<id>\t<标题>`，按最近活动倒序
+                                   id 即会话文件名 stem，可直接用于 `--resume <id>`
+  ys-agent session --help | -h | help   打印本帮助后退出
+
+  清单走 stdout，会话目录与空列表提示走 stderr。不读凭证、不建 runtime、不启动 TUI。
+
+公共 flag：
+"#;
+
 /// `init` 子命令帮助。
 const INIT_HELP_TEXT: &str = r#"ys-agent init —— 生成 / 补齐 config.toml（只补缺失键，不覆盖已有值）
 
@@ -97,6 +112,7 @@ pub fn subcommand_help_text(subcommand: &str) -> String {
     let head = match subcommand {
         "worktree" => WORKTREE_HELP_TEXT,
         "init" => INIT_HELP_TEXT,
+        "session" => SESSION_HELP_TEXT,
         _ => return help_text(),
     };
     format!("{head}{common}").trim_end().to_owned()

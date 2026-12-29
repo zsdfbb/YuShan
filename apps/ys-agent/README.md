@@ -15,6 +15,7 @@
 - [TUI 键位](#tui-键位)
 - [CLI 参数](#cli-参数)
 - [worktree 子命令](#worktree-子命令)
+- [session 子命令](#session-子命令)
 - [配置文件](#配置文件)
 - [文件与目录](#文件与目录)
 - [退出码与输出约定](#退出码与输出约定)
@@ -197,6 +198,8 @@ ys-agent -j|--json [flags] <任务>  JSON 事件
 ys-agent -r|--resume [<id>]        恢复会话（裸 = 列表选择）
 ys-agent wt|worktree <动词> …     见下一节（动词简写 c / a / l / rm）
 ys-agent worktree --help            打印 worktree 子命令帮助后退出
+ys-agent session [list]           列出会话（每行 `<id>\t<标题>`，新的在前）
+ys-agent session --help             打印 session 子命令帮助后退出
 ys-agent init                      生成 / 补齐配置文件（只补缺失键，不覆盖已有值）
 ys-agent init --help               打印 init 子命令帮助后退出
 ys-agent --help | -h | help       打印帮助后退出（不读凭证、不建运行时）
@@ -222,7 +225,8 @@ ys-agent --version                打印版本后退出（不读凭证、不建�
 **flag 的位置规则**：
 
 - **交互式**：`--debug` / `--resume [<id>]` 及短名 `-d` / `-r` 只看**开头**的 flag 区，两者顺序无关、可重复（last-wins）；
-  碰到第一个非 flag 裸词就停止剥离；该裸词不是已知子命令（`worktree` / `wt` / `init` / `help`）则报未知参数。
+  碰到第一个非 flag 裸词就停止剥离；该裸词不是已知子命令（`worktree` / `wt` / `session` / `init` / `help`）则报未知参数。
+  公共 flag 在 `session` / `init` / `worktree` 子命令里可放在动词前后（先剥离 flag，再判动词）。
 - **`-p` / `-j`**：flag 必须紧跟在模式 flag 之后、任务文本之前。任务文本一旦开始，
   后面的 `--stats` / `-s` / `--debug` / `-d` 就是文本的一部分（`-p "任务 --debug"` 原样发给模型）。
 - `--` 结束 flag 剥离且自身不进任务文本：`-p -s -- x` 是「开 stats + 任务 `x`」，
@@ -261,6 +265,21 @@ $ ys-agent worktree --help                 # 子命令帮助（wt / help / -h �
 - 非终端环境里 `create` 建完树就退出（不打 TUI）；要在那棵树里开会话，用 `worktree attach <name>`。
 - `--resume` 会读会话 meta 里记录的工作区：没有显式 `create`/`attach` 且树还在 ⇒ 自动回到那棵树。
 - 名字参数可选；首 token 以 `-` 开头即视为无名（`worktree create -p "任务"` 不会建出名为 `-p` 的树）。
+
+## session 子命令
+
+看过去开过哪些会话：每行 `<id>\t<标题>`，按最近活动倒序，`id` 直接可喂给 `--resume <id>`。
+
+```console
+$ ys-agent session list
+2026-10-11-feat	给 bash 工具加 worktree 入参
+2026-10-10-abc	解释这个仓库的架构
+```
+
+- `list` 可省：`ys-agent session` 与 `ys-agent session list` 同义。
+- **清单走 stdout、说明走 stderr**（会话目录、空列表提示），所以 `ys-agent session list | cut -f1` 是干净的。
+- 空目录也是 exit 0（stdout 为空），不报错。
+- 不读凭证、不建 runtime、不启动 TUI；`--config <path>` 与 `[paths].sessions` 照常生效。
 
 ## 配置文件
 

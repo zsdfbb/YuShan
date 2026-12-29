@@ -118,6 +118,10 @@ enum Mode {
     Init,
     /// 隐藏子命令 `__fsop`：受沙箱约束的文件操作执行者（参数见 `ys_tools_basic::fsop` 模块头）。
     FsOp(Vec<String>),
+    /// `session [list]`：只读列出会话（id + 标题），不建 runtime、不读凭证。
+    SessionList,
+    /// `session` 子命令帮助：`session --help` / `-h` / `help`。
+    SessionHelp,
 }
 
 /// 启动期会话形态。
@@ -487,6 +491,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             worktree: None,
         }),
         "init" => parse_init_args(&rest[1..], &head),
+        "session" => parse_session_args(&rest[1..], &head),
         "-p" => parse_task_args(&rest[1..], false, &head),
         "--json" | "-j" => parse_task_args(&rest[1..], true, &head),
         "worktree" | "wt" => {
@@ -519,7 +524,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }),
         // 未知参数（含未知 flag 与裸词）：无子命令时不静默降级成交互式。
         other => Err(format!(
-            "未知参数：{other}（可用：-p <任务> | -j <任务> | [worktree …] | init | help；公共 flag：{names}）",
+            "未知参数：{other}（可用：-p <任务> | -j <任务> | [worktree …] | session [list] | init | help；公共 flag：{names}）",
             names = flag_names()
         )),
     }
@@ -556,6 +561,49 @@ fn parse_init_args(rest: &[String], head: &Flags) -> Result<Args, String> {
     };
     merge_flags(&mut args, head, tail);
     Ok(args)
+}
+
+/// `session` 子命令：`session [list]` 只读列会话，`session --help` 打印帮助；动词省略即 `list`。
+/// 公共 flag 可出现在动词前后（与 `init` 同形）：先剥离 flag 再判动词。
+fn parse_session_args(rest: &[String], head: &Flags) -> Result<Args, String> {
+    let (pre, leftover) = scan_flags(rest, true)?;
+    let mut words = leftover.iter().map(String::as_str);
+    let verb = match words.next() {
+        None => "list",
+        Some(s) if is_help_token(s) => return Ok(session_help_args()),
+        Some("list") => "list",
+        Some(other) => {
+            return Err(format!("未知的 session 动词：{other}（可用：list | help）"));
+        }
+    };
+    // 动词之后仍可跟公共 flag（`session list --config <path>`），与 `init` 同权。
+    let (post, leftover) = scan_flags(leftover.get(1..).unwrap_or(&[]), true)?;
+    if let Some(extra) = leftover.first() {
+        if is_help_token(extra.as_str()) {
+            return Ok(session_help_args());
+        }
+        return Err(format!(
+            "session {verb} 不接受参数：{extra}（可用：session [list]）"
+        ));
+    }
+    if pre.stats || post.stats {
+        return Err(STATS_ONLY_PRINT.into());
+    }
+    let mut args = Args {
+        mode: Mode::SessionList,
+        ..new_interactive()
+    };
+    merge_flags(&mut args, head, pre);
+    merge_flags(&mut args, head, post);
+    Ok(args)
+}
+
+/// `session` 帮助早退参数（不读凭证、不扫目录）。
+fn session_help_args() -> Args {
+    Args {
+        mode: Mode::SessionHelp,
+        ..new_interactive()
+    }
 }
 
 /// 默认的交互式 [`Args`]（无 worktree 子命令）。
@@ -3594,6 +3642,11 @@ fn print_early_mode(mode: &Mode, config: Option<&Path>) {
             println!("{}", help::subcommand_help_text("init"));
             exit_with_debug(&mut None, 0);
         }
+        Mode::SessionHelp => {
+            println!("{}", help::subcommand_help_text("session"));
+            exit_with_debug(&mut None, 0);
+        }
+        Mode::SessionList => run_session_list(&resolve_early_paths(config)),
         Mode::Version => {
             println!(
                 "{}",
@@ -3617,6 +3670,39 @@ fn print_early_mode(mode: &Mode, config: Option<&Path>) {
         Mode::FsOp(args) => crate::fsop::run(args),
         _ => {}
     }
+}
+
+/// 早退路径的落点解析：`--config` 派生 → 旧 json 迁移 → `[paths]` 覆盖（与启动期同一套口径，但不建日志槽 / state）。
+fn resolve_early_paths(config: Option<&Path>) -> ys_config::ConfigPaths {
+    let mut paths = ys_config::ConfigPaths::resolve(config);
+    for note in ys_config::ensure_migrated(&paths) {
+        eprintln!("{note}");
+    }
+    let raw = std::fs::read_to_string(&paths.config).unwrap_or_default();
+    match ys_config::ConfigDocument::parse(&raw) {
+        Ok(doc) => paths.apply_overrides(&doc),
+        // 坏配置不静默：说清退路，再按未覆盖的默认落点继续。
+        Err(e) if paths.config.is_file() => {
+            eprintln!("忽略 [paths] 覆盖（{} 解析失败：{e}）", paths.config.display());
+        }
+        Err(_) => {}
+    }
+    paths
+}
+
+/// `session [list]` 早退：清单走 stdout（`<id>\t<标题>`，mtime 倒序）、说明走 stderr。
+fn run_session_list(paths: &ys_config::ConfigPaths) -> ! {
+    let dir = paths.sessions.as_path();
+    let entries = sessions::list(dir);
+    eprintln!("会话目录：{}", dir.display());
+    if entries.is_empty() {
+        eprintln!("没有会话");
+        exit_with_debug(&mut None, 0);
+    }
+    for entry in entries {
+        println!("{}\t{}", entry.id, entry.title);
+    }
+    exit_with_debug(&mut None, 0);
 }
 
 /// `init` 的结果人话：路径 + 做了什么（写盘之外都走 stdout，失败走 stderr）。
@@ -4259,9 +4345,10 @@ fn dispatch_mode(
             )?;
         }
         // `main` 在 `parse_args` 之后立即打印并退出，不应到达此处。
-        Mode::Help | Mode::WorktreeHelp | Mode::InitHelp => {
+        Mode::Help | Mode::WorktreeHelp | Mode::InitHelp | Mode::SessionHelp => {
             unreachable!("Help 已由 main 提前处理，不应到达此处")
         }
+        Mode::SessionList => unreachable!("SessionList 已由 main 提前处理，不应到达此处"),
         Mode::Version => unreachable!("Version 已由 main 提前处理，不应到达此处"),
         Mode::Init => unreachable!("Init 已由 main 提前处理，不应到达此处"),
         Mode::FsOp(_) => unreachable!("FsOp 已由 main 提前处理，不应到达此处"),

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """只读审计工具，四个子命令，不改任何源码。
 
-comments  查违反「注释最多一行」的位置，--json 输出结构化结果供派发
+comments  查违反「注释最多一行」的位置，--json 输出结构化结果供派发（扫描跳过 target 与 `.yushan/worktree` 副本）
 cost      按单价把真实会话的 token 拆成金额，指出钱花在哪
 cd-rate   统计真实会话里 bash 调用的 cd 前缀率，量「冗余 cd」的尺子
 ram       在伪终端里起各个 coding CLI，对比启动 RSS，零 API 调用
@@ -33,6 +33,14 @@ CLOSER = re.compile(r"^\s*(//[^/!]|///|//!)")
 
 def is_lib_rs(path: Path) -> bool:
     return path.name == "lib.rs" and path.parent.name == "src"
+
+
+def skip_path(path: Path) -> bool:
+    """排除构建产物（target）与受管 worktree 副本（`.yushan/worktree/<树名>/…`）。"""
+    parts = path.parts
+    if "target" in parts:
+        return True
+    return any(parts[i] == ".yushan" and parts[i + 1] == "worktree" for i in range(len(parts) - 1))
 
 
 def scan(path: Path) -> list[dict]:
@@ -85,7 +93,7 @@ def comments_main(args: argparse.Namespace) -> int:
             files.append(p)
         else:
             files.extend(sorted(p.rglob("*.rs")))
-    files = [f for f in files if "/target/" not in str(f)]
+    files = [f for f in files if not skip_path(f)]
 
     findings: list[dict] = []
     for f in files:

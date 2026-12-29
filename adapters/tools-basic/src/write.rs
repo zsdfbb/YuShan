@@ -1,17 +1,30 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use ys_core::ToolResult;
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec};
 
+use crate::fsop::{FsRunner, InProcessFsRunner};
 use crate::workspace_path::{absolute_notice, attach_notice};
 
 pub struct WriteTool {
     workspace: PathBuf,
+    /// 文件操作执行者（默认进程内直通；装配处注入沙箱版）。
+    fs: Arc<dyn FsRunner>,
 }
 
 impl WriteTool {
     pub fn new(workspace: PathBuf) -> Self {
-        Self { workspace }
+        Self {
+            workspace,
+            fs: Arc::new(InProcessFsRunner),
+        }
+    }
+
+    /// 注入执行者 —— 沙箱可用时写文件走子进程，由内核裁决权限。
+    pub fn with_fs_runner(mut self, fs: Arc<dyn FsRunner>) -> Self {
+        self.fs = fs;
+        self
     }
 }
 
@@ -43,16 +56,16 @@ impl Tool for WriteTool {
 
         let abs_path = self.workspace.join(path);
 
-        // 创建父目录
-        if let Some(parent) = abs_path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| ToolError::Execution(format!("创建目录失败：{e}")))?;
-        }
-
-        tokio::fs::write(&abs_path, content)
+        // 创建父目录与写文件同走一次 runner（子进程里做，沙箱才管得着父目录）。
+        self.fs
+            .write(&abs_path, content.as_bytes())
             .await
-            .map_err(|e| ToolError::Execution(format!("写入 {path} 失败：{e}")))?;
+            .map_err(|e| match e {
+                crate::fsop::FsError::Denied(msg) => ToolError::PermissionDenied(msg),
+                crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg) => {
+                    ToolError::Execution(format!("写入 {path} 失败：{msg}"))
+                }
+            })?;
 
         Ok(attach_notice(
             ToolResult::text(format!("已成功写入 {path}"), false),

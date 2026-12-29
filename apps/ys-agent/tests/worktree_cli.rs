@@ -303,9 +303,14 @@ fn n1_create_makes_worktree_and_branch() {
 
     let tree = created_path(&stderr);
     assert!(tree.is_dir(), "打印的树路径应是目录：{tree:?}");
+    assert_eq!(
+        canonical(&tree),
+        canonical(&sb.repo.join(".yushan").join("worktree").join("feat")),
+        "树应落在 `<仓库根>/.yushan/worktree/<名>`：{tree:?}"
+    );
     assert!(
-        tree.starts_with(&sb.trees),
-        "树应落在 `[paths].worktrees` 下：{tree:?}"
+        !tree.starts_with(&sb.trees),
+        "树不得再落在 `[paths].worktrees` 下：{tree:?}"
     );
 
     // `git worktree list` 含新路径（按 canonical 比对，避免 temp 路径的符号链接差异）。
@@ -402,8 +407,10 @@ fn n4_invalid_names_rejected_without_side_effects() {
         );
     }
 
-    let count = std::fs::read_dir(&sb.trees).unwrap().count();
-    assert_eq!(count, 0, "非法名不得在 worktrees 根下留下任何目录");
+    let count = std::fs::read_dir(sb.repo.join(".yushan").join("worktree"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(count, 0, "非法名不得在 worktree 父目录下留下任何目录");
 }
 
 // N5 —— list
@@ -483,7 +490,7 @@ fn worktree_list_early_exit_creates_no_debug_files_with_default_debug_on() {
 
 // N6 —— remove 留分支、脏则拒删
 
-/// N6：树内有未提交改动 ⇒ `remove` 非 0 且树仍在；commit 后 ⇒ 退码 0、目录消失、分支 `worktree-feat` 仍在。
+/// N6：`remove` 默认强制（D6）—— 脏树也删、分支保留；提交后的树同样删。
 #[test]
 fn n6_remove_refuses_dirty_and_keeps_branch() {
     let sb = Sandbox::new("n6");
@@ -491,37 +498,14 @@ fn n6_remove_refuses_dirty_and_keeps_branch() {
 
     let (tree, _) = create(&sb, "feat");
 
-    // ① 未提交改动 ⇒ 拒删。
+    // ① 未提交改动 ⇒ 默认就走强制删除（脏树不肯删就等于永远占盘）。
     std::fs::write(tree.join("README.md"), "modified\n").unwrap();
     let dirty = run(&sb, &sb.repo, &["worktree", "remove", "feat"]);
     let (_, dirty_err) = streams(&dirty);
-    assert_ne!(
+    assert_eq!(
         dirty.status.code(),
         Some(0),
-        "脏树 remove 应失败；stderr:\n{dirty_err}"
-    );
-    assert!(
-        dirty_err.contains("删除 worktree 失败"),
-        "stderr 应给出失败提示：\n{dirty_err}"
-    );
-    assert!(tree.is_dir(), "拒删后树应仍存在：{tree:?}");
-
-    // ② 提交后再删 ⇒ 成功、目录消失、分支保留。
-    let add = git(&tree, &["add", "-A"]);
-    assert!(add.status.success(), "树内 git add 应成功");
-    let commit = git(&tree, &["commit", "-q", "-m", "wip"]);
-    assert!(
-        commit.status.success(),
-        "树内 git commit 应成功：{}",
-        String::from_utf8_lossy(&commit.stderr)
-    );
-
-    let clean = run(&sb, &sb.repo, &["worktree", "remove", "feat"]);
-    let (_, clean_err) = streams(&clean);
-    assert_eq!(
-        clean.status.code(),
-        Some(0),
-        "干净树 remove 应 exit(0)；stderr:\n{clean_err}"
+        "脏树默认 remove 应成功；stderr:\n{dirty_err}"
     );
     assert!(!tree.exists(), "remove 后树目录应消失：{tree:?}");
 
@@ -530,6 +514,26 @@ fn n6_remove_refuses_dirty_and_keeps_branch() {
         String::from_utf8_lossy(&branch.stdout).contains("worktree-feat"),
         "remove 应**保留**分支 worktree-feat"
     );
+
+    // ② 提交后的树同样删，分支也保留。
+    let (tree2, _) = create(&sb, "feat2");
+    std::fs::write(tree2.join("README.md"), "wip\n").unwrap();
+    let add = git(&tree2, &["add", "-A"]);
+    assert!(add.status.success(), "树内 git add 应成功");
+    let commit = git(&tree2, &["commit", "-q", "-m", "wip"]);
+    assert!(
+        commit.status.success(),
+        "树内 git commit 应成功：{}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let clean = run(&sb, &sb.repo, &["worktree", "remove", "feat2"]);
+    let (_, clean_err) = streams(&clean);
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "干净树 remove 应 exit(0)；stderr:\n{clean_err}"
+    );
+    assert!(!tree2.exists(), "remove 后树目录应消失：{tree2:?}");
 }
 
 // F1 —— 干净树直接 remove；真实改动仍拒删
@@ -571,20 +575,20 @@ fn clean_tree_removes_plainly_but_real_changes_refuse() {
         "remove 应**保留**分支 worktree-feat"
     );
 
-    // ② 真实未提交改动 ⇒ 仍拒删。
+    // ② 真实未提交改动 ⇒ 默认也删（D6：脏树不肯删＝永远占盘），分支仍保留。
     let (tree2, _) = create(&sb, "bug");
     std::fs::write(tree2.join("README.md"), "modified\n").unwrap();
     let dirty = run(&sb, &sb.repo, &["worktree", "remove", "bug"]);
     let (_, dirty_err) = streams(&dirty);
-    assert_ne!(
+    assert_eq!(
         dirty.status.code(),
         Some(0),
-        "有真实改动的树应拒删（非 0）；stderr:\n{dirty_err}"
+        "脏树默认 remove 应成功；stderr:\n{dirty_err}"
     );
-    assert!(tree2.is_dir(), "拒删后树应仍存在：{tree2:?}");
+    assert!(!tree2.exists(), "remove 后树目录应消失：{tree2:?}");
 }
 
-/// `remove --force` 显式丢弃脏树改动；不带 `--force` 仍拒删；分支一律保留。
+/// `remove` 默认强制（D6）：不带 `--force` 也删脏树；`--force` 同样删；分支一律保留。
 #[test]
 fn remove_force_deletes_dirty_tree_and_keeps_branch() {
     let sb = Sandbox::new("remove-force");
@@ -592,23 +596,31 @@ fn remove_force_deletes_dirty_tree_and_keeps_branch() {
     let (tree, _) = create(&sb, "dirty");
     std::fs::write(tree.join("README.md"), "discard me\n").unwrap();
 
-    let refused = run(&sb, &sb.repo, &["wt", "rm", "dirty"]);
-    assert_ne!(refused.status.code(), Some(0), "不带 --force 应拒删脏树");
-    assert!(tree.is_dir(), "拒删后树应仍在");
+    let plain = run(&sb, &sb.repo, &["wt", "rm", "dirty"]);
+    let (_, plain_err) = streams(&plain);
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "不带 --force 也应删掉脏树；stderr:\n{plain_err}"
+    );
+    assert!(!tree.exists(), "删除后树目录应消失");
+    let branch = git(&sb.repo, &["branch", "--list", "worktree-dirty"]);
+    assert!(
+        String::from_utf8_lossy(&branch.stdout).contains("worktree-dirty"),
+        "也应保留分支"
+    );
 
-    let forced = run(&sb, &sb.repo, &["wt", "rm", "dirty", "--force"]);
+    // 显式 `--force` 同样删。
+    let (tree2, _) = create(&sb, "dirty2");
+    std::fs::write(tree2.join("README.md"), "discard me\n").unwrap();
+    let forced = run(&sb, &sb.repo, &["wt", "rm", "dirty2", "--force"]);
     let (_, forced_err) = streams(&forced);
     assert_eq!(
         forced.status.code(),
         Some(0),
         "显式 --force 应删掉脏树；stderr:\n{forced_err}"
     );
-    assert!(!tree.exists(), "强制删除后树目录应消失");
-    let branch = git(&sb.repo, &["branch", "--list", "worktree-dirty"]);
-    assert!(
-        String::from_utf8_lossy(&branch.stdout).contains("worktree-dirty"),
-        "--force 也应保留分支"
-    );
+    assert!(!tree2.exists(), "强制删除后树目录应消失");
 }
 
 // N8 —— attach 降级（不 panic）
@@ -869,10 +881,12 @@ fn n9_exit_lines_report_worktree_only_when_attached() {
 /// A1：主仓有 `.yushan/` ⇒ attach 成功后向 stderr 打缺失警告（在注入后、模型装配前）；无 `.yushan/` ⇒ 不打任何警告。
 #[test]
 fn attach_warns_when_main_repo_has_project_config_only() {
-    // 情形一：主仓有 `.yushan/`（目录存在即可）⇒ 打警告。
+    // 情形一：主仓有项目级配置（`.yushan/skills/x`）⇒ 打警告。
     let sb = Sandbox::new("attach_cfg_yes");
     init_repo(&sb.repo);
-    std::fs::create_dir_all(sb.repo.join(".yushan")).unwrap();
+    let cfg = sb.repo.join(".yushan").join("skills").join("x");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("SKILL.md"), "x\n").unwrap();
     let _ = create(&sb, "feat");
 
     let out = run(&sb, &sb.repo, &["worktree", "attach", "feat", "-p", "hi"]);
@@ -1243,9 +1257,13 @@ fn create_launches_session_in_the_new_tree() {
         stdout.contains("hi"),
         "stdout 应为模型文本；stdout:\n{stdout:?}"
     );
-    // 建树告知不进 stderr（非 TTY 不吐面向人的告知行），但树确实建在受管目录下。
-    let tree = canonical(&sb.trees.join("Develop").join("YuShan").join("feat"));
+    // 建树告知不进 stderr（非 TTY 不吐面向人的告知行），但树确实建在受管目录下（`<仓库根>/.yushan/worktree/<名>`）。
+    let tree = canonical(&sb.repo.join(".yushan").join("worktree").join("feat"));
     assert!(tree.is_dir(), "树应已建出：{tree:?}");
+    assert!(
+        !tree.starts_with(&sb.trees),
+        "树不得再落在 `[paths].worktrees` 下：{tree:?}"
+    );
     assert!(
         !stderr.contains("worktree: feat") && !stderr.contains("路径："),
         "非 TTY 不得打建树告知：\n{stderr}"

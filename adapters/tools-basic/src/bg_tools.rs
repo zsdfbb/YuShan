@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use ys_core::ToolResult;
-use ys_tool::{Tool, ToolContext, ToolError, ToolSpec};
+use ys_tool::{Tool, ToolContext, ToolError, ToolSpec, WorktreeResolver};
 
 use crate::background::{BackgroundTasks, BgError, SessionSlot};
 use crate::launch::Exec;
@@ -23,6 +23,8 @@ pub struct BashBgTool {
     session: SessionSlot,
     /// 执行器（`unsandboxed` 默认 = 直通路径）；沙箱探测结果由装配处经 [`BashBgTool::with_exec`] 注入。
     exec: Exec,
+    /// 受管 worktree 解析器（`None` ⇒ 带 `worktree` 入参的调用会报错）；与 `bash` 挂同一份。
+    worktrees: Option<Arc<dyn WorktreeResolver>>,
 }
 
 impl BashBgTool {
@@ -37,12 +39,19 @@ impl BashBgTool {
             workspace,
             session,
             exec: Exec::unsandboxed(),
+            worktrees: None,
         }
     }
 
     /// 注入执行器 —— 沙箱可用时 `bash_bg` 启的进程走沙箱，否则与直通路径等价。
     pub fn with_exec(mut self, exec: Exec) -> Self {
         self.exec = exec;
+        self
+    }
+
+    /// 注入受管 worktree 解析器 —— 与 `bash` 挂同一个实例（`worktree` 入参语义完全一致）。
+    pub fn with_worktrees(mut self, resolver: Arc<dyn WorktreeResolver>) -> Self {
+        self.worktrees = Some(resolver);
         self
     }
 }
@@ -62,7 +71,8 @@ impl Tool for BashBgTool {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "要执行的 shell 命令" },
-                    "timeout": { "type": "number", "description": "最长存活秒数（默认 900，最大 3600）" }
+                    "timeout": { "type": "number", "description": "最长存活秒数（默认 900，最大 3600）" },
+                    "worktree": { "type": "string", "description": "受管 worktree 名；本次调用在那一棵树里跑（只换 cwd），不改会话工作区、也不改写根" }
                 },
                 "required": ["command"]
             }),
@@ -88,10 +98,30 @@ impl Tool for BashBgTool {
         let timeout = input["timeout"].as_u64().map(Duration::from_secs);
         let session = self.session.get();
 
+        // `worktree` 入参：只换本次调用的 cwd（与 `bash` 同一语义）；不认识的参数硬报错。
+        let cwd = match crate::bash::worktree_input(&input)? {
+            Some(name) => {
+                let Some(resolver) = &self.worktrees else {
+                    return Ok(ToolResult::text(
+                        format!("本会话未装配受管 worktree 解析器，无法进入 worktree {name}"),
+                        true,
+                    ));
+                };
+                match resolver.resolve(&name) {
+                    Ok(path) => path,
+                    Err(msg) if msg.starts_with("非法的 worktree 名") => {
+                        return Err(ToolError::InvalidInput(msg));
+                    }
+                    Err(msg) => return Ok(ToolResult::text(msg, true)),
+                }
+            }
+            None => self.workspace.clone(),
+        };
+
         // 启动失败**同步报错** —— 绝不返回「永远就绪」的句柄，注册表里也不留条目。
         let handle = self
             .backgrounds
-            .start_with_exec(&session, command, &self.workspace, timeout, &self.exec)
+            .start_with_exec(&session, command, &cwd, timeout, &self.exec)
             .map_err(|error| match error {
                 // 文案只指向模型真能做的动作：模型面没有 kill 入口。
                 BgError::TooManyRunning { limit } => ToolError::Execution(format!(
@@ -223,7 +253,8 @@ mod tests {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "要执行的 shell 命令" },
-                    "timeout": { "type": "number", "description": "最长存活秒数（默认 900，最大 3600）" }
+                    "timeout": { "type": "number", "description": "最长存活秒数（默认 900，最大 3600）" },
+                    "worktree": { "type": "string", "description": "受管 worktree 名；本次调用在那一棵树里跑（只换 cwd），不改会话工作区、也不改写根" }
                 },
                 "required": ["command"]
             })

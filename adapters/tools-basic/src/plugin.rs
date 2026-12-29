@@ -8,6 +8,7 @@ use ys_tool::{SessionSlot, ToolPlugin, ToolSink, WorktreeResolver};
 
 use crate::background::BackgroundTasks;
 use crate::exec::SearchBackends;
+use crate::fsop::FsRunner;
 use crate::ocr::engine::OcrEngine;
 use crate::{
     BashBgTool, BashTool, EditTool, Exec, FindTool, GrepTool, LsTool, OcrTool, ReadTool,
@@ -44,6 +45,8 @@ pub struct BasicPluginInputs<'a> {
     pub result_budget: usize,
     pub backgrounds: Option<(&'a Arc<BackgroundTasks>, &'a SessionSlot)>,
     pub worktrees: Option<Arc<dyn WorktreeResolver>>,
+    /// 文件类工具的执行者（`None` ⇒ 进程内直通）；装配处注入沙箱版让权限由内核裁决。
+    pub fs_runner: Option<Arc<dyn FsRunner>>,
 }
 
 /// 插件持有的 owned 输入：`apply` 返回 `'static` future，不能借用栈上引用。
@@ -55,6 +58,7 @@ pub struct BasicPluginInputsOwned {
     result_budget: usize,
     backgrounds: Option<(Arc<BackgroundTasks>, SessionSlot)>,
     worktrees: Option<Arc<dyn WorktreeResolver>>,
+    fs_runner: Option<Arc<dyn FsRunner>>,
 }
 
 impl BasicPluginInputsOwned {
@@ -69,6 +73,7 @@ impl BasicPluginInputsOwned {
                 .backgrounds
                 .map(|(tasks, session)| (tasks.clone(), session.clone())),
             worktrees: inputs.worktrees,
+            fs_runner: inputs.fs_runner,
         }
     }
 
@@ -84,6 +89,7 @@ impl BasicPluginInputsOwned {
                 .as_ref()
                 .map(|(tasks, session)| (tasks, session)),
             worktrees: self.worktrees.clone(),
+            fs_runner: self.fs_runner.clone(),
         }
     }
 }
@@ -100,6 +106,50 @@ impl BasicToolsPlugin {
         Self {
             inputs: BasicPluginInputsOwned::from_borrowed(inputs),
         }
+    }
+}
+
+/// 五个文件类工具共有的注入口：装配期一次灌齐，`None` 时保留进程内直通默认。
+trait FsAware: Sized {
+    /// 挂上执行者（沙箱可用时走子进程）。
+    fn with_runner(self, runner: Arc<dyn FsRunner>) -> Self;
+}
+
+impl FsAware for ReadTool {
+    fn with_runner(self, runner: Arc<dyn FsRunner>) -> Self {
+        self.with_fs_runner(runner)
+    }
+}
+
+impl FsAware for WriteTool {
+    fn with_runner(self, runner: Arc<dyn FsRunner>) -> Self {
+        self.with_fs_runner(runner)
+    }
+}
+
+impl FsAware for EditTool {
+    fn with_runner(self, runner: Arc<dyn FsRunner>) -> Self {
+        self.with_fs_runner(runner)
+    }
+}
+
+impl FsAware for LsTool {
+    fn with_runner(self, runner: Arc<dyn FsRunner>) -> Self {
+        self.with_fs_runner(runner)
+    }
+}
+
+impl FsAware for ViewImageTool {
+    fn with_runner(self, runner: Arc<dyn FsRunner>) -> Self {
+        self.with_fs_runner(runner)
+    }
+}
+
+/// 有 runner 就灌进工具；`None` 保留进程内直通（未注入时行为逐字节不变）。
+fn with_fs<T: FsAware>(tool: T, runner: &Option<Arc<dyn FsRunner>>) -> T {
+    match runner {
+        Some(arc) => tool.with_runner(arc.clone()),
+        None => tool,
     }
 }
 
@@ -120,15 +170,23 @@ pub fn basic_tool_plugins(inputs: BasicPluginInputs<'_>) -> Vec<ToolPlugin> {
     let exec = inputs.exec.clone();
     let result_budget = inputs.result_budget;
     let worktrees = inputs.worktrees.clone();
+    let fs = inputs.fs_runner.clone();
     let mut plugins = vec![
         ToolPlugin::new(
             ORDER_READ,
-            vec![Box::new(
+            vec![Box::new(with_fs(
                 ReadTool::new(ws.clone()).with_result_budget(result_budget),
-            )],
+                &fs,
+            ))],
         ),
-        ToolPlugin::new(ORDER_WRITE, vec![Box::new(WriteTool::new(ws.clone()))]),
-        ToolPlugin::new(ORDER_EDIT, vec![Box::new(EditTool::new(ws.clone()))]),
+        ToolPlugin::new(
+            ORDER_WRITE,
+            vec![Box::new(with_fs(WriteTool::new(ws.clone()), &fs))],
+        ),
+        ToolPlugin::new(
+            ORDER_EDIT,
+            vec![Box::new(with_fs(EditTool::new(ws.clone()), &fs))],
+        ),
         ToolPlugin::new(
             ORDER_BASH,
             vec![Box::new(bash_tool(&ws, &exec, worktrees.clone()))],
@@ -146,22 +204,27 @@ pub fn basic_tool_plugins(inputs: BasicPluginInputs<'_>) -> Vec<ToolPlugin> {
                 FindTool::new(ws.clone(), backends).with_exec(exec.clone()),
             )],
         ),
-        ToolPlugin::new(ORDER_LS, vec![Box::new(LsTool::new(ws.clone()))]),
+        ToolPlugin::new(
+            ORDER_LS,
+            vec![Box::new(with_fs(LsTool::new(ws.clone()), &fs))],
+        ),
         // `ocr` 只读本地输入，与文件类工具同组。
         ToolPlugin::new(
             ORDER_OCR,
             vec![Box::new(
                 OcrTool::new()
                     .with_engine(inputs.ocr)
-                    .with_workspace(ws.clone()),
+                    .with_workspace(ws.clone())
+                    .with_exec(exec.clone()),
             )],
         ),
         // `view_image` 同样只读，紧跟 `ocr`（同一件事的两面）。
         ToolPlugin::new(
             ORDER_VIEW_IMAGE,
-            vec![Box::new(
+            vec![Box::new(with_fs(
                 ViewImageTool::default().with_workspace(ws.clone()),
-            )],
+                &fs,
+            ))],
         ),
     ];
 
@@ -226,6 +289,7 @@ mod tests {
             result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
             backgrounds,
             worktrees: None,
+            fs_runner: None,
         }
     }
 

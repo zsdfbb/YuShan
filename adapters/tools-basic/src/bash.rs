@@ -282,7 +282,8 @@ fn with_denied_notice(
                 sb.classify_output(code, blocked, stderr)
         {
             result.content.push_str(&format!(
-                "\n\n沙箱拒绝：{message} —— 沙箱只允许写 workspace 根和临时目录；\n                 要放开更多，请用户切到读写模式（config.toml 里 sandbox = \"rw\"）。"
+                "\n\n沙箱拒绝：{message}\n本次写根：{}\n要放开：会话级 `/sandbox off`（立刻生效，不用重启，也不改 config.toml）。",
+                crate::launch::write_roots_text(exec)
             ));
         }
         result
@@ -516,8 +517,9 @@ async fn terminate(child: &mut Child, pid: u32) {
     let _ = child.wait().await;
 }
 
-/// `worktree` 入参：缺省 ⇒ `None`；非字符串或空串 ⇒ `InvalidInput`（模型改参数就能修）。
-fn worktree_input(input: &Value) -> Result<Option<String>, ToolError> {
+/// `worktree` 入参：缺省 ⇒ `None`；非字符串或空串 ⇒ `InvalidInput`（模型改参数就能修）。`bash` 与 `bash_bg` 共用。
+pub(crate) fn worktree_input(input: &Value) -> Result<Option<String>, ToolError> {
+    unknown_input_key(input, &["command", "timeout", "worktree"])?;
     let Some(raw) = input.get("worktree") else {
         return Ok(None);
     };
@@ -527,6 +529,22 @@ fn worktree_input(input: &Value) -> Result<Option<String>, ToolError> {
             "worktree 必须是非空字符串".to_string(),
         )),
     }
+}
+
+/// 不认识的参数硬报错（不静默丢）：`bash` / `bash_bg` 的参数面就这几个，剩下的都是模型写错了名。
+fn unknown_input_key(input: &Value, allowed: &[&str]) -> Result<(), ToolError> {
+    let Some(obj) = input.as_object() else {
+        return Ok(());
+    };
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ToolError::InvalidInput(format!(
+                "不认识的参数 `{key}`（可用：{}）",
+                allowed.join(" / ")
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// 失败文案属「名字非法」类（模型改个参数就能修）⇒ `InvalidInput`；其余（分支不对、落点被占、建树失败）⇒ `is_error`。
@@ -547,30 +565,19 @@ fn no_worktree_resolver(name: &str) -> ToolResult {
 struct WorktreeTarget {
     name: String,
     path: PathBuf,
-    /// 会话有沙箱、为这棵树重造时却降级成了直通 ⇒ 注记里必须说出来，不能静默。
-    sandbox_lost: bool,
 }
 
 impl WorktreeTarget {
     /// 成功结果里的回显注记（与 `cd` 剥离注记同一位置）。
     fn note(&self) -> String {
-        let mut note = format!(
-            "[已切到受管 worktree {}：{}]",
-            self.name,
-            self.path.display()
-        );
-        if self.sandbox_lost {
-            note.push_str("\n[本树执行器未能重建沙箱 ⇒ 这次调用不受限运行]");
-        }
-        note
+        format!("[已切到受管 worktree {}：{}]", self.name, self.path.display())
     }
 }
 
-/// 树名备好的结果：`Ready` 换 cwd/exec；`Denied` 是宿主侧状态不对（`is_error` 结果，不适成 `ToolError`）。
+/// 树名备好的结果：`Ready` 换 cwd；`Denied` 是宿主侧状态不对（`is_error` 结果，不适成 `ToolError`）。
 enum WorktreePrep {
     Ready {
         cwd: PathBuf,
-        exec: Exec,
         target: WorktreeTarget,
     },
     Denied(ToolResult),
@@ -619,7 +626,7 @@ impl Tool for BashTool {
                 "properties": {
                     "command": { "type": "string", "description": "要执行的 shell 命令" },
                     "timeout": { "type": "number", "description": "超时秒数" },
-                    "worktree": { "type": "string", "description": "受管 worktree 名。本次调用在那一棵树里跑（写根 = 该树），不改会话工作区" }
+                    "worktree": { "type": "string", "description": "受管 worktree 名；本次调用在那一棵树里跑（只换 cwd），不改会话工作区、也不改写根" }
                 },
                 "required": ["command"]
             }),
@@ -636,13 +643,14 @@ impl Tool for BashTool {
         let deadline = effective_deadline(timeout_secs.map(Duration::from_secs), ctx.tool_budget);
 
         // 不带 `worktree` ⇒ 与既有行为逐字节相同（本会话 workspace + 本会话 `Exec`）。
-        let (cwd, exec, worktree) = match worktree_input(&input)? {
+        let (cwd, worktree) = match worktree_input(&input)? {
             Some(name) => match self.prepare_worktree(&name)? {
-                WorktreePrep::Ready { cwd, exec, target } => (cwd, exec, Some(target)),
+                WorktreePrep::Ready { cwd, target } => (cwd, Some(target)),
                 WorktreePrep::Denied(result) => return Ok(result),
             },
-            None => (self.workspace.clone(), self.exec.clone(), None),
+            None => (self.workspace.clone(), None),
         };
+        let exec = self.exec.clone();
 
         ensure_workspace(&cwd).await?;
 
@@ -695,7 +703,7 @@ impl Tool for BashTool {
 }
 
 impl BashTool {
-    /// 解析树名并备好本次调用的 cwd 与执行器（`Exec` 的写根换成该树）；不改会话工作区。
+    /// 解析树名并备好本次调用的 cwd（不再换执行器）；不改会话工作区。
     fn prepare_worktree(&self, name: &str) -> Result<WorktreePrep, ToolError> {
         let Some(resolver) = &self.worktrees else {
             return Ok(WorktreePrep::Denied(no_worktree_resolver(name)));
@@ -707,16 +715,11 @@ impl BashTool {
             }
             Err(msg) => return Ok(WorktreePrep::Denied(ToolResult::text(msg, true))),
         };
-        let exec = self.exec.for_workspace(&path);
-        // `for_workspace` 重造失败会退回直通；守住「降级必须可见」——别把这条命令悄悄变成无沙箱。
-        let sandbox_lost = self.exec.has_sandbox() && !exec.has_sandbox();
         Ok(WorktreePrep::Ready {
-            exec,
             cwd: path.clone(),
             target: WorktreeTarget {
                 name: name.to_string(),
                 path,
-                sandbox_lost,
             },
         })
     }
@@ -2954,25 +2957,39 @@ mod tests {
         assert!(!is_invalid_name_message("git 命令失败（Git）：…"));
     }
 
-    /// 会话有沙箱但派生时没了的注记：必须**多一行**说出来（降级不得静默）。
+    /// 注记只有一行（不再重建沙箱 ⇒ 没有「未能重建沙箱」那一行）。
     #[test]
-    fn worktree_note_reports_lost_sandbox() {
+    fn worktree_note_names_tree_and_path() {
         let t = WorktreeTarget {
             name: "pr-42".into(),
             path: PathBuf::from("/tmp/trees/pr-42"),
-            sandbox_lost: true,
         };
         let note = t.note();
         assert!(
-            note.contains("未能重建沙箱") && note.contains("不受限"),
-            "丢了沙箱必须写明：{note}"
+            note.contains("已切到受管 worktree pr-42") && note.contains("/tmp/trees/pr-42"),
+            "注记必须说清切到了哪棵树：{note}"
         );
-        let ok = WorktreeTarget {
-            name: "pr-42".into(),
-            path: PathBuf::from("/tmp/trees/pr-42"),
-            sandbox_lost: false,
-        };
-        assert!(!ok.note().contains("未能重建沙箱"), "没丢就不得多说：{}", ok.note());
+        assert!(
+            !note.contains("未能重建沙箱"),
+            "不再重建执行器 ⇒ 不得出现旧注记：{note}"
+        );
+    }
+
+    /// D4：不认识的参数硬报错，文案列出可用参数。
+    #[test]
+    fn unknown_argument_is_hard_error() {
+        let err = worktree_input(&json!({"command": "x", "workdir": "pr-3"}))
+            .expect_err("workdir 不是合法参数");
+        let msg = err.to_string();
+        assert!(msg.contains("workdir"), "文案必须含参数名：{msg}");
+        assert!(
+            msg.contains("command") && msg.contains("worktree"),
+            "文案必须列出可用参数：{msg}"
+        );
+        assert!(
+            worktree_input(&json!({"command": "x", "timeout": 5})).is_ok(),
+            "合法的三个参数不得被报错"
+        );
     }
 
     /// schema：`worktree` 是可选字符串，`required` 仍只有 `command`。
@@ -3087,8 +3104,18 @@ mod tests {
             result.content
         );
         assert!(
-            result.content.contains("sandbox = \"rw\""),
-            "拒绝文案须给可执行的下一步；实际：{}",
+            result.content.contains("本次写根："),
+            "拒绝文案须列出本次实际写根；实际：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("/sandbox off"),
+            "拒绝文案须给可照做的下一步；实际：{}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("sandbox = \"rw\""),
+            "不得再指向要重启才能生效的 config.toml 改法；实际：{}",
             result.content
         );
         let _ = std::fs::remove_file(&target);
@@ -3171,7 +3198,46 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&main).await;
-        let _ = tokio::fs::remove_dir_all(&tree).await;
+    }
+
+    /// **M3**：带 `worktree` 的调用不重建执行器 —— 沙箱本体还是同一份。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn worktree_call_keeps_the_same_sandbox() {
+        let main = outside_tmpdir("wt_same_sandbox").with_extension("d");
+        tokio::fs::create_dir_all(&main).await.unwrap();
+        let Some(exec) = sandboxed_exec(&main, "ro").await else {
+            let _ = tokio::fs::remove_dir_all(&main).await;
+            return;
+        };
+        let before_ptr = exec.sandbox().map(|s| s as *const _ as usize);
+        let probe = exec.clone();
+        let tool = BashTool::new(main.clone())
+            .with_exec(exec)
+            .with_worktrees(stub_resolver(Ok(main.clone())));
+
+        let result = tokio::time::timeout(
+            TOOL_CALL_GUARD,
+            tool.call(
+                json!({ "command": "echo x > denied.txt", "worktree": "pr-42" }),
+                make_ctx(),
+            ),
+        )
+        .await
+        .expect("沙箱内写不得挂起")
+        .expect("沙箱拒绝走结果，不是 ToolError");
+
+        assert_eq!(
+            probe.sandbox().map(|s| s as *const _ as usize),
+            before_ptr,
+            "沙箱本体必须是同一份（带 worktree 不重建）"
+        );
+        assert!(
+            result.content.contains("沙箱拒绝："),
+            "`ro` 档下在树里写仍应被拒；实际：{}",
+            result.content
+        );
+        let _ = tokio::fs::remove_dir_all(&main).await;
     }
 
     /// **回归**：`rw` 档必须能跨目录树 `rename`/`link`（需 `Refer`）。

@@ -8,6 +8,8 @@ pub fn git_head(workspace: Option<&Path>) -> Option<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
+        // 仓内 `.git/config` 可写（模型改得了 `core.fsmonitor` / hooks）⇒ 宿主 git 不得执行它们。
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
         .args(["rev-parse", "HEAD"])
         // 父进程导出的 `GIT_DIR` / `GIT_WORK_TREE` 会覆盖 `-C <dir>` 的定位 —— 显式移除，保证只认 `-C`。
         .env_remove("GIT_DIR")

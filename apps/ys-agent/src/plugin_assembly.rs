@@ -75,7 +75,9 @@ pub async fn fold_plugin_tools(inputs: PluginInputs<'_>) -> Result<PluginTools, 
         ocr: inputs.probe.ocr.clone(),
         result_budget: inputs.result_budget,
         backgrounds: inputs.backgrounds.map(|bg| (bg.tasks(), bg.session())),
-        worktrees: inputs.probe.worktrees.clone(),
+        // 按传入的工作区现算：缓存键里没有工作区，存进 `Probe` 会在 `/cd` 后陈旧。
+        worktrees: Some(crate::toolset::host_worktrees(inputs.workspace)),
+        fs_runner: crate::toolset::fs_runner(&inputs.probe.exec, inputs.workspace),
     };
     let basic_fiber = root
         .plugin(ys_tools_basic::plugin::BasicToolsPlugin::new(basic_input))
@@ -229,6 +231,7 @@ mod tests {
                 result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
                 backgrounds: None,
                 worktrees: None,
+                fs_runner: None,
             })
             .iter()
             .map(|p| (p.order, p.tools[0].spec().name.clone()))

@@ -1,14 +1,18 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use ys_core::ToolResult;
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec};
 
+use crate::fsop::{FsRunner, InProcessFsRunner};
 use crate::workspace_path::{absolute_notice, attach_notice};
 
 pub struct ReadTool {
     workspace: PathBuf,
     /// 单次结果字节预算（构造时钳制在 `[512, MAX_BYTES]`）；由装配处注入，工具自身不读任何环境。
     budget: usize,
+    /// 文件操作执行者（默认进程内直通；装配处注入沙箱版）。
+    fs: Arc<dyn FsRunner>,
 }
 
 impl ReadTool {
@@ -16,12 +20,19 @@ impl ReadTool {
         Self {
             workspace,
             budget: ys_tool::READ_RESULT_BUDGET_BYTES,
+            fs: Arc::new(InProcessFsRunner),
         }
     }
 
     /// 注入结果字节预算（越界值钳到 `[512, MAX_BYTES]`）。
     pub fn with_result_budget(mut self, budget: usize) -> Self {
         self.budget = budget.clamp(512, ys_tool::MAX_BYTES);
+        self
+    }
+
+    /// 注入执行者 —— 沙箱可用时读文件走子进程，由内核裁决权限。
+    pub fn with_fs_runner(mut self, fs: Arc<dyn FsRunner>) -> Self {
+        self.fs = fs;
         self
     }
 }
@@ -84,8 +95,17 @@ impl Tool for ReadTool {
 
         let abs_path = self.workspace.join(path);
 
-        let content = tokio::fs::read_to_string(&abs_path)
+        let content = self
+            .fs
+            .read(&abs_path)
             .await
+            .map_err(|e| match e {
+                crate::fsop::FsError::Denied(msg) => ToolError::PermissionDenied(msg),
+                crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg) => {
+                    ToolError::Execution(format!("读取 {path} 失败：{msg}"))
+                }
+            })?;
+        let content = String::from_utf8(content)
             .map_err(|e| ToolError::Execution(format!("读取 {path} 失败：{e}")))?;
 
         let lines: Vec<&str> = content.lines().collect();
@@ -171,7 +191,17 @@ impl ReadTool {
             out.push('\n');
 
             let abs = self.workspace.join(t);
-            match tokio::fs::read_to_string(&abs).await {
+            let read = match self.fs.read(&abs).await {
+                Ok(bytes) => String::from_utf8(bytes)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                Err(crate::fsop::FsError::Denied(msg)) => {
+                    return Err(ToolError::PermissionDenied(msg));
+                }
+                Err(crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg)) => {
+                    Err(std::io::Error::other(msg))
+                }
+            };
+            match read {
                 Err(e) => {
                     out.push_str(&format!("[read 失败：{e}]\n\n"));
                     budget = budget.saturating_sub(header.len() + 2);

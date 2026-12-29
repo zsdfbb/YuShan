@@ -26,18 +26,20 @@ _TEST_ATTR = re.compile(r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*(?:test|rstest)\b")
 _MOD = re.compile(r"mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{")
 
 
-def _load_mask_rust():
-    """复用 `lint-fn-length.py` 的 Rust 掩码器（注释 / 字符串 / 字符字面量置空，保留换行）。"""
+def _load_length_mod():
+    """复用 `lint-fn-length.py` 的 Rust 掩码器与路径排除判据。"""
     path = Path(__file__).with_name("lint-fn-length.py")
     spec = importlib.util.spec_from_file_location("lint_fn_length", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"无法载入 {path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.mask_rust
+    return mod
 
 
-mask_rust = _load_mask_rust()
+_length_mod = _load_length_mod()
+mask_rust = _length_mod.mask_rust
+skip_path = _length_mod.skip_path
 
 
 def _skip_ws(text: str, i: int) -> int:
@@ -171,6 +173,14 @@ def self_test() -> int:
     if not scan_source("fn thirty_three_characters_long_name() {}", 32):
         print("self-test FAIL: 33 字符应报违例", file=sys.stderr)
         return 1
+    # 路径排除：`.yushan/worktree` 下的副本跳过，同名「worktree」目录不得误伤
+    if not skip_path(Path("crates/x/.yushan/worktree/pr-3/src/a.rs")):
+        print("self-test FAIL: `.yushan/worktree` 副本未排除", file=sys.stderr)
+        return 1
+    bad = [k for k in ("crates/x/src/a.rs", "crates/worktree/src/a.rs") if skip_path(Path(k))]
+    if bad:
+        print(f"self-test FAIL: 被误排除 {bad}", file=sys.stderr)
+        return 1
     print("self-test OK")
     return 0
 
@@ -194,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         files = [p] if p.is_file() else sorted(p.rglob("*.rs"))
         for f in files:
-            if "target" in f.parts:
+            if skip_path(f):
                 continue
             violations.extend(scan_file(f, args.max))
     violations.sort(key=lambda v: (-v["length"], v["path"], v["start"]))

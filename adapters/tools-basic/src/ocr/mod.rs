@@ -13,6 +13,7 @@ use ys_tool::{Tool, ToolContext, ToolError, ToolSpec};
 use self::engine::{Kind, OcrEngine, Spill};
 use self::tsv::{FilterStats, Granularity, Header};
 use crate::exec::{Bounded, Stop, run_bounded};
+use crate::launch::Exec;
 use ys_tool::{MAX_BYTES, MAX_LINES, SOFT_RESULT_BYTES, Truncation, head};
 
 /// `lang` 的默认值（design §2.4：7 图逐图 CER 实测，`chi_sim+eng` 7/7 不劣于 `eng`）。
@@ -61,6 +62,8 @@ pub struct OcrTool {
     workspace: PathBuf,
     /// 探测结果（值）：测试经 [`OcrTool::with_engine`] 注入假后端目录。
     engine: OcrEngine,
+    /// 执行器（`unsandboxed` 默认 = 直通）；沙箱由装配处经 [`OcrTool::with_exec`] 注入。
+    exec: Exec,
 }
 
 impl OcrTool {
@@ -69,7 +72,14 @@ impl OcrTool {
         Self {
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             engine: OcrEngine::detect(),
+            exec: Exec::unsandboxed(),
         }
+    }
+
+    /// 换执行器（与 `GrepTool::with_exec` / `FindTool::with_exec` 同形）。
+    pub fn with_exec(mut self, exec: Exec) -> Self {
+        self.exec = exec;
+        self
     }
 
     /// 换相对路径的解析根（照 `ReadTool::new(workspace)` 的既有形态）。
@@ -260,8 +270,8 @@ impl OcrTool {
                 crate::search::BYTE_CAP,
                 crate::search::DEADLINE,
                 boundary,
-                // `ocr` 尚未接 `Exec`（不在 U4 范围内）：固定走直通路径。
-                &crate::launch::Exec::unsandboxed(),
+                // 沙箱由装配处注入（启动期那一份）；默认 `unsandboxed` 只用于单测。
+                &self.exec,
             )
             .await?;
 
@@ -1330,5 +1340,47 @@ mod tests {
             body.push(line);
         }
         body.join("\n")
+    }
+
+    /// **M11**：`ocr` 接上 `Exec` 后，写根外的图片被内核拒（不再硬传 `unsandboxed`）。
+    ///
+    /// 沙箱不可用时早退：这条用例验的是「内核按启动期策略裁决」，无沙箱就无物可验。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[tokio::test]
+    async fn outside_write_root_input_is_denied_by_kernel() {
+        if !crate::launch::sandbox_applicable() {
+            return;
+        }
+        let dir = dir("outside_denied");
+        write_png(&dir, "shot.png", 40, 40, "outside_denied");
+        // 写根外的一张图（`outside_tmpdir` 落在仓库 `./tmp/outside`，不在沙箱目录内）。
+        let outside = crate::test_support::outside_tmpdir("ocr_outside");
+        std::fs::copy(dir.join("shot.png"), &outside).expect("复制到写根外");
+
+        let (exec, _hint) = crate::launch::Exec::detect(&dir, Some("rw"));
+        if exec.sandbox().is_none() {
+            let _ = std::fs::remove_file(&outside);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let engine = OcrEngine::detect_from("/nonexistent-ocr-bin");
+        let tool = OcrTool::new()
+            .with_workspace(dir.clone())
+            .with_engine(engine)
+            .with_exec(exec);
+
+        let result = run(&tool, json!({ "path": outside.to_string_lossy() })).await;
+        assert!(
+            result.is_error,
+            "写根外输入必须失败（内核拒）：{result:?}"
+        );
+        assert!(
+            !result.content.contains("没找到任何 OCR 后端"),
+            "先被内核/后端拒，不是「没装后端」：{}",
+            result.content
+        );
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -895,7 +895,6 @@ impl AppState {
             self.memory_store.as_ref(),
             &mut self.agent,
             &mut self.subagent,
-            &mut self.exec,
             &self.config.cwd,
             role.as_ref(),
             "技能目录重扫失败",
@@ -1238,21 +1237,24 @@ impl AppState {
             Err(line) => return RequestEffects::lines(vec![line]),
         };
         self.factory.set_sandbox_override(target);
-        if let Err(e) = rebuild_agent(
+        // `/sandbox` 是人敲的命令（P1 允许换档）⇒ 只有这里采用重建出的执行器；写根仍是启动期那份。
+        match rebuild_agent(
             &self.factory,
             &self.todo_store,
             self.memory_store.as_ref(),
             &mut self.agent,
             &mut self.subagent,
-            &mut self.exec,
             &self.config.cwd,
             role.as_ref(),
             "无法切换沙箱档位",
         )
         .await
         {
-            self.factory.set_sandbox_override(before);
-            return RequestEffects::lines(vec![format!("警告：{e}，保持当前沙箱不变")]);
+            Ok(built_exec) => self.exec = built_exec,
+            Err(e) => {
+                self.factory.set_sandbox_override(before);
+                return RequestEffects::lines(vec![format!("警告：{e}，保持当前沙箱不变")]);
+            }
         }
         RequestEffects::lines(vec![sandbox_line(&self.exec)])
     }
@@ -1290,7 +1292,6 @@ impl AppState {
             &mut self.agent,
             &mut self.config,
             &mut self.subagent,
-            &mut self.exec,
             &target,
             role.as_ref(),
         )
@@ -1388,7 +1389,6 @@ impl AppState {
             &mut self.agent,
             &mut self.config,
             &mut self.subagent,
-            &mut self.exec,
             &self.worktree,
             &self.default_workspace,
             name,
@@ -1698,7 +1698,6 @@ impl AppState {
             &mut self.agent,
             &mut self.config,
             &mut self.subagent,
-            &mut self.exec,
             &self.worktree,
             &self.default_workspace,
             r.workspace.as_deref(),
@@ -2038,11 +2037,10 @@ async fn rebuild_agent(
     memory: Option<&Arc<ys_tools_memory::MemoryStore>>,
     agent: &mut Agent,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
-    exec: &mut ys_tools_basic::Exec,
     target_path: &Path,
     role: Option<&crate::roles::RoleDef>,
     reason: &str,
-) -> Result<(), String> {
+) -> Result<ys_tools_basic::Exec, String> {
     let catalogue = factory.catalogue().snapshot();
     rebuild_agent_with_catalogue(
         factory,
@@ -2050,7 +2048,6 @@ async fn rebuild_agent(
         memory,
         agent,
         subagent,
-        exec,
         target_path,
         role,
         reason,
@@ -2060,6 +2057,7 @@ async fn rebuild_agent(
 }
 
 /// 显式目录快照版：M13 要求「先 build 成功再 swap」，故重扫把 `fresh` 传进来。
+/// 返回重建出的执行器 —— 只有人敲的 `/sandbox` 换档位才采用它，其它调用方一律丢弃（写根启动期定死）。
 #[allow(clippy::too_many_arguments)]
 async fn rebuild_agent_with_catalogue(
     factory: &crate::assembly::AgentFactory,
@@ -2067,12 +2065,11 @@ async fn rebuild_agent_with_catalogue(
     memory: Option<&Arc<ys_tools_memory::MemoryStore>>,
     agent: &mut Agent,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
-    exec: &mut ys_tools_basic::Exec,
     target_path: &Path,
     role: Option<&crate::roles::RoleDef>,
     reason: &str,
     catalogue: &crate::skills::Catalogue,
-) -> Result<(), String> {
+) -> Result<ys_tools_basic::Exec, String> {
     let plugins = fold_plugins(factory, todo, memory, target_path)
         .await
         .map_err(|e| format!("插件折表失败（{e}）"))?;
@@ -2081,9 +2078,7 @@ async fn rebuild_agent_with_catalogue(
         .map_err(|e| format!("{reason}（{e}）"))?;
     *agent = built.agent;
     *subagent = Some(built.subagent);
-    // 沙箱写根绑 workspace ⇒ 换工作区后必须换成新装配期那份（否则 `! command` 沿用旧写根）。
-    *exec = built.exec;
-    Ok(())
+    Ok(built.exec)
 }
 
 /// `/cd` 与 `/resume` 的薄包装：重建成功后再写 `config.cwd`。
@@ -2095,7 +2090,6 @@ async fn install_agent(
     agent: &mut Agent,
     config: &mut Config,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
-    exec: &mut ys_tools_basic::Exec,
     target_path: &Path,
     role: Option<&crate::roles::RoleDef>,
 ) -> Result<(), String> {
@@ -2105,7 +2099,6 @@ async fn install_agent(
         memory,
         agent,
         subagent,
-        exec,
         target_path,
         role,
         "无法切换到工作区",
@@ -2154,7 +2147,6 @@ async fn apply_resumed_workspace(
     agent: &mut Agent,
     config: &mut Config,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
-    exec: &mut ys_tools_basic::Exec,
     handle: &WorktreeHandle,
     default_workspace: &Path,
     recorded: Option<&Path>,
@@ -2210,7 +2202,6 @@ async fn apply_resumed_workspace(
         agent,
         config,
         subagent,
-        exec,
         &target_path,
         role.as_ref(),
     )
@@ -2269,7 +2260,6 @@ fn apply_agent_switch(
     agent: &mut Agent,
     config: &mut Config,
     subagent: &mut Option<crate::subagent::SubagentSetup>,
-    exec: &mut ys_tools_basic::Exec,
     handle: &WorktreeHandle,
     default_workspace: &Path,
     name: Option<&str>,
@@ -2301,7 +2291,8 @@ fn apply_agent_switch(
         Ok(built) => {
             *agent = built.agent;
             *subagent = Some(built.subagent);
-            *exec = built.exec;
+            // 换角色不换写根（P1）⇒ 重建出的执行器丢弃（缓存命中，本就不会重造沙箱）。
+            let _ = built.exec;
             config.current_agent = target.as_ref().map(|d| d.name.clone());
             config.meta_agent = config.current_agent.clone();
             config.role_model = target.as_ref().and_then(|d| d.model.clone());

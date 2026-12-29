@@ -61,10 +61,11 @@ apps/weixin-channel/src/{config,main,bridge,cmd_send}.rs + turn/{argv,mod}.rs
 ## 启动序列（`main.rs`）
 
 `parse_args → ConfigPaths::resolve(--config) → ensure_migrated → apply_overrides([paths]) →
-set_log_dir / set_worktrees_root → Config::from_paths → set_debug_config([logging])`
+set_log_dir → Config::from_paths → set_debug_config([logging])`
 
 - `--config <path>`：该文件即 `config.toml`；**state / logs / sessions / fetched / bg / subagents / worktrees
-  全随它的父目录派生**。`--config=<path>` 这种 `=` 形态被明确报错（提示空格形态）。
+  全随它的父目录派生**（`[paths].worktrees` 只是一个可解析的派生值，**不再决定**受管 worktree 的落点 ——
+  它们现在恒在 `<repo>/.yushan/worktree/<名>`）。`--config=<path>` 这种 `=` 形态被明确报错（提示空格形态）。
 - `--config` **不改** skill / agent / memory 扫描根（恒 `<cwd>/.yushan/*` + `<HOME>/.yushan/*`），
   也不改 weixin 状态目录默认值 `~/.ys-weixin-channel`（只由 `[weixin].state_dir` 覆盖）。
 - `[paths]` 只收**绝对路径**；未给 / 相对路径 ⇒ 该键忽略并记一行日志。

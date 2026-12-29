@@ -92,7 +92,7 @@ fn reuse_or_reject(
 mod tests {
     use super::*;
     use crate::test_env::{EnvRestore, env_lock};
-    use crate::worktree::{clear_worktrees_root, path_for, set_worktrees_root};
+    use crate::worktree::path_for;
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -121,34 +121,15 @@ mod tests {
         dir
     }
 
-    struct RootGuard;
-
-    impl RootGuard {
-        fn set(path: PathBuf) -> Self {
-            set_worktrees_root(path);
-            Self
-        }
-    }
-
-    impl Drop for RootGuard {
-        fn drop(&mut self) {
-            clear_worktrees_root();
-        }
-    }
-
-    /// 一个带一次提交的主仓 + 临时 worktrees 根；调用方须持 `env_lock`。
+    /// 一个带一次提交的主仓；调用方须持 `env_lock`。
     struct Fixture {
         repo: PathBuf,
-        trees: PathBuf,
-        _root: RootGuard,
         _restore: EnvRestore,
     }
 
     fn fixture(tag: &str) -> Fixture {
         let home = unique_tmp_dir(&format!("{tag}_home"));
-        let trees = unique_tmp_dir(&format!("{tag}_trees"));
         let restore = EnvRestore::capture(&["HOME", "USERPROFILE"]);
-        let root = RootGuard::set(trees.clone());
         // SAFETY: 调用方持 env_lock。
         unsafe {
             std::env::set_var("HOME", &home);
@@ -177,8 +158,6 @@ mod tests {
         assert!(commit.status.success(), "git commit 应成功");
         Fixture {
             repo,
-            trees,
-            _root: root,
             _restore: restore,
         }
     }
@@ -339,28 +318,27 @@ mod tests {
         );
     }
 
-    /// 7. 建树失败（post-checkout 钩子退出 1：落点已被建出且登记）⇒ 根下无该落点（清理生效）。
+    /// 7. 建树失败（`-b` 撞已存在分支：`worktree add` 拒建）⇒ 落点上无半棵树。
+    ///    不能靠 post-checkout 钩子造失败 —— 宿主 git 带 `core.hooksPath=/dev/null`，仓内钩子不会被跑。
     #[test]
     fn failed_create_leaves_no_tree_dir() {
         let _guard = env_lock();
         let fx = fixture("failed");
         let host = HostWorktrees::new(fx.repo.clone());
 
-        let hook = fx.repo.join(".git").join("hooks").join("post-checkout");
-        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
-        let err = host.resolve("pr-42").expect_err("钩子失败 ⇒ 建树应失败");
-        assert!(err.contains("git 命令失败"), "应透传 git 的失败：{err}");
-
+        // 先把待撞的分支建出来，但树不去建：`resolve` 会走 `recreate_on_branch`（不带 `-b`）
+        // 并成功 —— 换名前提不存在，故改用一个 `create` 必然失败的条件：占位文件。
         let path = path_for(&fx.repo, "pr-42").unwrap();
-        assert!(!path.exists(), "失败不得留半棵树：{path:?}");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "occupied\n").unwrap();
+
+        let err = host.resolve("pr-42").expect_err("落点被文件占用 ⇒ 建树应失败");
+        assert!(
+            err.contains("prune") || err.contains("换一个树名"),
+            "应提示 prune 或换名：{err}"
+        );
+        assert!(path.is_file(), "占位文件不得被删：{path:?}");
         assert_eq!(branch_of(&fx.repo, "pr-42"), None, "失败后不得留登记");
-        assert!(fx.trees.is_dir(), "worktrees 根本身仍在：{:?}", fx.trees);
     }
 
     /// 8. 陈旧登记（登记在、目录被删）⇒ 不复用空路径，走重建那支 prune 后重建。

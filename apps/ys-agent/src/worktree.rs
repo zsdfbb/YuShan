@@ -1,9 +1,12 @@
-//! git worktree 的**唯一调用点**（全仓仅此模块 spawn `git`）：落点是 `[worktrees_dir]/<仓库的 HOME 相对路径逐分量>/<name>`（产物在仓库外），主仓根取 `--git-common-dir` 的父目录而非 `--show-toplevel`（后者在 linked worktree 内返回树根）。
+//! git worktree 的**唯一调用点**（全仓仅此模块 spawn `git`）：落点是 `<仓库根>/.yushan/worktree/<name>`（树在仓库写根内），主仓根取 `--git-common-dir` 的父目录而非 `--show-toplevel`（后者在 linked worktree 内返回树根）。
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 受管工作树在同仓内的父目录（相对仓库根）：落点拼接与 exclude 行共用这一处。
+const WORKTREE_PARENT: &str = ".yushan/worktree";
 
 /// worktree 操作错误：`Display` 为带上下文的文案 + 一个稳定标识（`NotARepo` / `GitUnavailable` / …），供脚本与测试断言。
 #[derive(Debug)]
@@ -18,6 +21,8 @@ pub enum WorktreeError {
     NotFound(String),
     /// 无法自动选定 `attach` 目标：`Display` 就是完整提示；刻意不复用 [`Self::NotFound`]（其外壳会套反引号并拼出无意义的 `create <提示>` 退路）。
     NoAttachTarget(String),
+    /// 落点或 exclude 的路径不安全（不在仓库内 / 路径上有软链）：树会被建到或删到仓外。
+    UnsafeLocation(String),
     /// git 命令非零退出（附 stderr 原因）。
     Git(String),
 }
@@ -42,6 +47,7 @@ impl std::fmt::Display for WorktreeError {
                 "未找到 worktree `{name}`（NotFound）；可先 `ys-agent worktree create {name}`"
             ),
             WorktreeError::NoAttachTarget(msg) => write!(f, "{msg}"),
+            WorktreeError::UnsafeLocation(msg) => write!(f, "{msg}"),
             WorktreeError::Git(msg) => write!(f, "git 命令失败（Git）：{msg}"),
         }
     }
@@ -65,53 +71,6 @@ pub struct Entry {
     pub dirty: bool,
 }
 
-/// 进程级工作树根：装配期由 `main` 从 `ConfigPaths` 写入，此后只读。
-static WORKTREES_ROOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
-
-/// 装配期定死工作树父目录（来自 `[paths].worktrees` 或 `--config` 派生）。
-pub fn set_worktrees_root(path: PathBuf) {
-    if let Ok(mut slot) = WORKTREES_ROOT.write() {
-        *slot = Some(path);
-    }
-}
-
-/// 清空根（仅测试）。
-#[cfg(test)]
-pub(crate) fn clear_worktrees_root() {
-    if let Ok(mut slot) = WORKTREES_ROOT.write() {
-        *slot = None;
-    }
-}
-
-/// 受管工作树的父目录：装配期写入的根优先，否则 `$HOME/.yushan/worktrees`；HOME 缺失时回退到**绝对**临时目录 —— 相对路径会解析到 CWD 并把树建进用户仓库。
-pub fn worktrees_dir() -> PathBuf {
-    if let Ok(slot) = WORKTREES_ROOT.read()
-        && let Some(dir) = slot.clone()
-    {
-        return dir;
-    }
-    if let Some(home) = home_dir()
-        && home.is_absolute()
-    {
-        return home.join(".yushan").join("worktrees");
-    }
-    // `TMPDIR` 被设成相对路径时 `temp_dir()` 会原样返回它 ⇒ 需要恒为绝对的兜底。
-    let base = std::env::temp_dir();
-    let base = if base.is_absolute() {
-        base
-    } else {
-        PathBuf::from("/tmp")
-    };
-    base.join(format!("yushan-worktrees-{}", std::process::id()))
-}
-
-/// `$HOME`（回退 `$USERPROFILE`，与 `config::Config` 的解析保持一致）。
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
-
 /// 取规范化路径；路径不存在时原样返回（不报错）。
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -125,32 +84,62 @@ pub fn validate_name(name: &str) -> Result<(), WorktreeError> {
     Ok(())
 }
 
-/// 按「仓库的 HOME 相对路径」算落点（`<dir>/<分量…>/<name>`）：逐分量**嵌套**而拼成单个目录名 ⇒ `~/a/b` 与 `~/a-b` 落点不同。
+/// 落点：`<仓库根>/.yushan/worktree/<name>`。返回前校验链上无软链分量、规范化后仍在仓库内。
 pub fn path_for(repo: &Path, name: &str) -> Result<PathBuf, WorktreeError> {
     validate_name(name)?;
-    let mut path = worktrees_dir();
-    for comp in repo_components(repo) {
-        path.push(comp);
-    }
-    path.push(name);
+    let root = canonical(repo);
+    let path = root.join(WORKTREE_PARENT).join(name);
+    verify_inside(&root, &path)?;
     Ok(path)
 }
 
-/// 仓库路径的落点分量（见 [`path_for`]）：HOME 下取相对分量，HOME 外取绝对分量。
-fn repo_components(repo: &Path) -> Vec<String> {
-    let repo = canonical(repo);
-    let relative = home_dir()
-        .map(|home| canonical(&home))
-        .and_then(|home| repo.strip_prefix(&home).ok().map(Path::to_path_buf))
-        .filter(|rel| !rel.as_os_str().is_empty());
-    let basis = relative.as_deref().unwrap_or(repo.as_path());
-    basis
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect()
+/// 落点安全校验（防仓内可写的软链把树带到仓外）：逐级看 `symlink_metadata` 不是软链，且规范化后仍在仓库根内。
+fn verify_inside(root: &Path, path: &Path) -> Result<(), WorktreeError> {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return Err(outside_error(root, path));
+    };
+    let mut cursor = root.to_path_buf();
+    for comp in rel.components() {
+        cursor.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(WorktreeError::UnsafeLocation(format!(
+                    "落点 `{}` 的路径分量 `{}` 是软链（UnsafeLocation）；拒绝在软链后缀下建树或删目录",
+                    path.display(),
+                    cursor.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    // 不存在的路径 `canonicalize` 不再解析软链 ⇒ 先找最近的已存在祖先再规范化。
+    if !canonical(&deepest_existing(path)).starts_with(root) {
+        return Err(outside_error(root, path));
+    }
+    Ok(())
+}
+
+/// 落点在仓库外的统一文案（规范化以后不在仓库根内）。
+fn outside_error(root: &Path, path: &Path) -> WorktreeError {
+    WorktreeError::UnsafeLocation(format!(
+        "落点 `{}` 不在仓库 `{}` 内（UnsafeLocation）；拒绝在仓外建树或删目录",
+        path.display(),
+        root.display()
+    ))
+}
+
+/// 路径上最深的已存在祖先（路径自身不存在时逐级上退）。
+fn deepest_existing(path: &Path) -> PathBuf {
+    let mut cursor = path.to_path_buf();
+    loop {
+        if cursor.exists() {
+            return cursor;
+        }
+        if !cursor.pop() {
+            return path.to_path_buf();
+        }
+    }
 }
 
 /// 自动命名：复用会话 id 形态 `{unix 秒}_{纳秒零填充}`，并用全局原子量兜底 — macOS 时钟精度只到微秒，同一时刻可能重名。
@@ -191,12 +180,7 @@ pub fn main_repo(cwd: &Path) -> Result<RepoInfo, WorktreeError> {
         return Err(WorktreeError::NotARepo);
     }
     // `--git-common-dir` 在仓根给出 `.git`、在子目录给出 `../.git` ⇒ 相对值须对 cwd 解析。
-    let common = PathBuf::from(raw);
-    let common = if common.is_absolute() {
-        common
-    } else {
-        cwd.join(common)
-    };
+    let common = resolve_common(cwd, raw);
     let root = canonical(&common)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -208,6 +192,29 @@ pub fn main_repo(cwd: &Path) -> Result<RepoInfo, WorktreeError> {
         .map(str::to_string)
         .ok_or(WorktreeError::NotARepo)?;
     Ok(RepoInfo { root, name })
+}
+
+/// `--git-common-dir` 的输出（可能是相对值）解析成绝对路径。
+fn resolve_common(cwd: &Path, raw: &str) -> PathBuf {
+    let common = PathBuf::from(raw);
+    if common.is_absolute() {
+        common
+    } else {
+        cwd.join(common)
+    }
+}
+
+/// 本仓真正的 git 目录：`.git` 是文件（linked worktree）时也指向公共目录，不能写死 `<repo>/.git`。
+fn git_dir(repo: &Path) -> Result<PathBuf, WorktreeError> {
+    let out = git(repo, &["rev-parse", "--git-common-dir"])?;
+    if !out.ok {
+        return Err(WorktreeError::NotARepo);
+    }
+    let raw = out.stdout.trim();
+    if raw.is_empty() {
+        return Err(WorktreeError::NotARepo);
+    }
+    Ok(canonical(&resolve_common(repo, raw)))
 }
 
 /// 建一棵工作树（只 `git worktree add`，不建软链）：失败提示区分「同名分支/落点已存在 ⇒ 换名」与「陈旧登记 ⇒ `prune` 后重试一次」。
@@ -224,7 +231,7 @@ pub fn create(repo: &Path, name: Option<&str>) -> Result<Entry, WorktreeError> {
     let branch = format!("worktree-{name}");
     let path_str = path.to_string_lossy().into_owned();
 
-    // 落点父目录（worktrees 根到该仓子树）先建好，git 才好在其中建树。
+    // 落点父目录先建好，git 才好在其中建树。
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -251,12 +258,49 @@ pub fn create(repo: &Path, name: Option<&str>) -> Result<Entry, WorktreeError> {
         }
     }
 
+    // 树进仓库内 ⇒ 得让它对主仓 `git status` 不可见。
+    ensure_excluded(&root)?;
     Ok(Entry {
         name,
         path,
         branch: Some(branch),
         dirty: false,
     })
+}
+
+/// 幂等追加 `.yushan/worktree/` 到 `<git 目录>/info/exclude`（不进 `.gitignore`、不进 PR diff）；`info/exclude` 是软链则拒写。
+pub(crate) fn ensure_excluded(repo: &Path) -> Result<(), WorktreeError> {
+    let line = format!("{WORKTREE_PARENT}/");
+    let info = git_dir(repo)?.join("info");
+    let exclude = info.join("exclude");
+    if let Ok(meta) = std::fs::symlink_metadata(&exclude)
+        && meta.file_type().is_symlink()
+    {
+        return Err(WorktreeError::UnsafeLocation(format!(
+            "`{}` 是软链（UnsafeLocation）；拒绝向软链写 exclude 行",
+            exclude.display()
+        )));
+    }
+    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == line) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&info)
+        .map_err(|e| WorktreeError::Git(format!("无法创建 `{}`：{e}", info.display())))?;
+    let sep = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude)
+        .map_err(|e| WorktreeError::Git(format!("无法写 `{}`：{e}", exclude.display())))?;
+    use std::io::Write;
+    write!(file, "{sep}{line}\n")
+        .map_err(|e| WorktreeError::Git(format!("无法写 `{}`：{e}", exclude.display())))?;
+    Ok(())
 }
 
 /// `create` 的失败是否为**陈旧登记**：按**状态**（登记在、目录不在）而非 git 的 stderr 文案判定 —— 文案随版本 / locale 变。
@@ -314,6 +358,7 @@ pub(crate) fn recreate_on_branch(repo: &Path, name: &str) -> Result<Entry, Workt
         }
     }
 
+    ensure_excluded(&root)?;
     Ok(Entry {
         name: name.to_string(),
         path,
@@ -337,10 +382,7 @@ pub fn list(repo: &Path) -> Result<Vec<Entry>, WorktreeError> {
     if !out.ok {
         return Err(WorktreeError::Git(reason(&out)));
     }
-    let mut base = canonical(&worktrees_dir());
-    for comp in repo_components(&root) {
-        base.push(comp);
-    }
+    let base = root.join(WORKTREE_PARENT);
 
     let mut entries = Vec::new();
     for block in out.stdout.split("\n\n") {
@@ -360,7 +402,7 @@ pub fn list(repo: &Path) -> Result<Vec<Entry>, WorktreeError> {
         }
         let Some(raw_path) = raw_path else { continue };
         let path = canonical(&raw_path);
-        // 只留本仓子树下的**直接子目录**；用 parent 精确比对，避免 `~/a/b` 与 `~/a-b` 互相串台。
+        // 只留本仓落点下的**直接子目录**（主仓自己与仓外树都被这一条滤掉）。
         if path.parent() != Some(base.as_path()) {
             continue;
         }
@@ -379,20 +421,34 @@ pub fn list(repo: &Path) -> Result<Vec<Entry>, WorktreeError> {
     Ok(entries)
 }
 
-/// 删一棵工作树：直套 `git worktree remove`（留分支、脏则拒删），失败原因原样透传；仅显式 `force` 才加 `--force` —— 丢弃改动由用户决定。
+/// 删一棵工作树：默认 `--force`，两级兜底（`-f -f` → 删目录 + prune）—— 脏树/锁定的树不肯删就等于永远占盘；分支一律保留。
 pub fn remove(repo: &Path, name: &str, force: bool) -> Result<(), WorktreeError> {
     validate_name(name)?;
     let path = path_for(repo, name)?;
     let root = canonical(repo);
     let path_str = path.to_string_lossy().into_owned();
-    let args = if force {
+    let args: Vec<&str> = if force {
         vec!["worktree", "remove", "--force", &path_str]
     } else {
         vec!["worktree", "remove", &path_str]
     };
-    let out = git(&root, &args)?;
+    let mut out = git(&root, &args)?;
     if !out.ok {
-        return Err(WorktreeError::Git(reason(&out)));
+        // locked 与脏树同时存在时单个 `--force` 不够，git 要两个。
+        out = git(&root, &["worktree", "remove", "-f", "-f", &path_str])?;
+    }
+    if !out.ok {
+        // git 仍拒绝 ⇒ 自己删目录（先过软链校验）再 prune 掉登记。
+        verify_inside(&root, &path)?;
+        let _ = std::fs::remove_dir_all(&path);
+        let _ = git(&root, &["worktree", "prune"]);
+    }
+    if path.exists() {
+        return Err(WorktreeError::Git(format!(
+            "已删除 `{}` 但目录仍存在（{}）；再试：git worktree prune",
+            name,
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -408,9 +464,11 @@ pub fn attach_target(cwd: &Path, name: &str) -> Result<PathBuf, WorktreeError> {
     Ok(path)
 }
 
-/// 主仓是否存在项目级配置目录 `<主仓根>/.yushan`：它是未跟踪文件、不随 `git worktree` 迁入，`main.rs` 据此打缺失警告。
+/// 主仓是否存在项目级配置（`.yushan/skills` 或 `.yushan/SYSTEM.md`）：它们不随 `git worktree` 迁入，`main.rs` 据此打缺失警告。
+/// 不看 `.yushan` 目录本身 —— 建树必定造出 `.yushan/worktree`（D1），看它会让警告恒成立。
 pub fn has_project_config(repo_root: &Path) -> bool {
-    repo_root.join(".yushan").is_dir()
+    let dir = repo_root.join(".yushan");
+    dir.join("skills").is_dir() || dir.join("SYSTEM.md").is_file()
 }
 
 /// `git -C <dir> <args>` 的输出快照。
@@ -420,11 +478,12 @@ struct GitOutput {
     stderr: String,
 }
 
-/// spawn `git`：先剥掉 `GIT_DIR` / `GIT_WORK_TREE` —— 父进程导出它们会盖过 `-C <dir>` 的定位；spawn 失败 ⇒ [`WorktreeError::GitUnavailable`]。
+/// spawn `git`：剥掉 `GIT_DIR` / `GIT_WORK_TREE`（会盖过 `-C`），并用 `-c` 关掉仓内配置里的 fsmonitor / hooks —— `.git` 在写根内，模型可写它们，宿主的 git 不得执行。
 fn git(dir: &Path, args: &[&str]) -> Result<GitOutput, WorktreeError> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE");
@@ -490,6 +549,28 @@ mod tests {
         dir
     }
 
+    /// 一个带一次提交的临时 git 仓（`worktree add … HEAD` 需要 HEAD 存在）。
+    fn init_repo(tag: &str) -> PathBuf {
+        let repo = canonical(&unique_tmp_dir(tag));
+        assert!(test_git(&repo, &["init", "-q"]).status.success(), "git init 应成功");
+        let commit = test_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=ys-test",
+                "-c",
+                "user.email=ys-test@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        assert!(commit.status.success(), "git commit 应成功");
+        repo
+    }
+
     /// `auto_name` 形如 `{secs}_{9 位纳秒}`，且连续两次不同。
     #[test]
     fn auto_name_is_unique_and_well_formed() {
@@ -518,91 +599,279 @@ mod tests {
         assert!(validate_name("feat").is_ok());
     }
 
-    /// `path_for`：HOME 下按相对路径各分量作目录，`~/a/b` 与 `~/a-b` 不得撞同一落点。
+    /// M1：落点恒为 `<仓库根>/.yushan/worktree/<name>`，与 HOME 无关。
     #[test]
-    fn path_for_nests_home_relative_components() {
+    fn path_for_lands_inside_repo_without_home() {
         let _guard = env_lock();
         let _restore = EnvRestore::capture(&["HOME", "USERPROFILE"]);
 
-        let home = unique_tmp_dir("home");
-        let trees = unique_tmp_dir("trees");
-        let _root = RootGuard::set(trees.clone());
+        let home = unique_tmp_dir("m1_home");
+        let other_home = unique_tmp_dir("m1_home2");
         // SAFETY: 持有 env_lock。
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::remove_var("USERPROFILE");
         }
-
-        // 仓库在 HOME 下 ⇒ 各分量逐级作目录。
-        let inside = home.join("Develop").join("YuShan");
-        std::fs::create_dir_all(&inside).unwrap();
-        let p = path_for(&inside, "feat").unwrap();
+        let repo = canonical(&unique_tmp_dir("m1_repo"));
+        let first = path_for(&repo, "feat").unwrap();
         assert_eq!(
-            p,
-            trees.join("Develop").join("YuShan").join("feat"),
-            "HOME 相对路径应逐分量嵌套"
+            first,
+            repo.join(".yushan").join("worktree").join("feat"),
+            "落点应在仓库内的 `.yushan/worktree/<名>`"
         );
+        assert!(!first.starts_with(&home), "落点不得含 HOME：{first:?}");
 
-        // 前缀歧义：`~/a/b` 与 `~/a-b` 落点必须不同。
-        let a_b = home.join("a").join("b");
-        let a_b_dash = home.join("a-b");
-        std::fs::create_dir_all(&a_b).unwrap();
-        std::fs::create_dir_all(&a_b_dash).unwrap();
-        assert_ne!(
-            path_for(&a_b, "feat").unwrap(),
-            path_for(&a_b_dash, "feat").unwrap(),
-            "`a/b` 与 `a-b` 不得撞同一落点"
-        );
-
-        // 仓库在 HOME 外 ⇒ 绝对路径的各分量嵌套（去掉根分隔符）。
-        let outside = unique_tmp_dir("outside");
-        let p = path_for(&outside, "feat").unwrap();
-        assert!(p.starts_with(&trees), "落点应在 worktrees 根下：{p:?}");
-        assert_eq!(p.file_name().unwrap(), "feat");
-        let outside_c = canonical(&outside);
-        let rel = outside_c.strip_prefix("/").unwrap();
-        assert!(
-            p.parent().unwrap().ends_with(rel),
-            "绝对路径分量应原样嵌套：{p:?}"
-        );
+        // 换 HOME 不改变落点（落点只由仓库根算）。
+        let repo2 = canonical(&unique_tmp_dir("m1_repo2"));
+        unsafe { std::env::set_var("HOME", &other_home) };
+        let second = path_for(&repo2, "feat").unwrap();
+        assert_eq!(second, repo2.join(".yushan").join("worktree").join("feat"));
+        assert!(!second.starts_with(&other_home), "落点不得含 HOME：{second:?}");
 
         // 非法名仍被拒（先于任何拼接）。
         assert!(matches!(
-            path_for(&inside, "../evil"),
+            path_for(&repo, "../evil"),
             Err(WorktreeError::InvalidName(_))
         ));
     }
 
-    /// 测试用 RAII：设置工作树根，作用域结束时清空（调用方仍持 `env_lock`）。
-    struct RootGuard;
-
-    impl RootGuard {
-        fn set(path: PathBuf) -> Self {
-            set_worktrees_root(path);
-            Self
-        }
-    }
-
-    impl Drop for RootGuard {
-        fn drop(&mut self) {
-            clear_worktrees_root();
-        }
-    }
-
-    /// `worktrees_dir`：无 `HOME` / `USERPROFILE` ⇒ 回退到**绝对**路径（相对路径会把树建进仓库内）。
+    /// M2：建树后 `.git/info/exclude` 含 `.yushan/worktree/`、主仓 `git status --porcelain` 为空，且重复调用不重复写。
     #[test]
-    fn worktrees_dir_falls_back_to_absolute_without_home() {
+    fn create_excludes_tree_from_repo_status() {
         let _guard = env_lock();
-        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE"]);
-        clear_worktrees_root();
-        unsafe {
-            std::env::remove_var("HOME");
-            std::env::remove_var("USERPROFILE");
-        }
-        let dir = worktrees_dir();
+        let repo = init_repo("m2");
+        let entry = create(&repo, Some("feat")).expect("建树应成功");
+        assert!(entry.path.is_dir(), "树目录应存在：{:?}", entry.path);
+
+        let exclude = repo.join(".git").join("info").join("exclude");
+        let text = std::fs::read_to_string(&exclude).expect("exclude 应已写出");
         assert!(
-            dir.is_absolute(),
-            "无 HOME 时的回退必须是绝对路径（否则树会落进仓库内）：{dir:?}"
+            text.lines().any(|l| l.trim() == ".yushan/worktree/"),
+            "exclude 应含 `.yushan/worktree/`：\n{text}"
+        );
+
+        let status = test_git(&repo, &["status", "--porcelain"]);
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "建树后主仓 status 应为空：\n{}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+
+        // 幂等：再建一棵树只多一行（不重复追加）。
+        create(&repo, Some("bug")).expect("第二棵树应成功");
+        ensure_excluded(&repo).expect("再次调用应成功");
+        let after = std::fs::read_to_string(&exclude).unwrap();
+        let hits = after
+            .lines()
+            .filter(|l| l.trim() == ".yushan/worktree/")
+            .count();
+        assert_eq!(hits, 1, "exclude 行不得重复：\n{after}");
+    }
+
+    /// M6：脏树与 locked 树 `remove` 后目录消失、`git worktree list` 不再列它，分支仍保留。
+    #[test]
+    fn remove_frees_dirty_and_locked_trees() {
+        let _guard = env_lock();
+        let repo = init_repo("m6");
+
+        // ① 脏树：默认（force=false）也走强制删除。
+        let dirty = create(&repo, Some("dirty")).expect("建脏树");
+        std::fs::write(dirty.path.join("uncommitted.txt"), "x\n").unwrap();
+        remove(&repo, "dirty", false).expect("脏树应被删掉");
+        assert!(!dirty.path.exists(), "脏树目录应消失：{:?}", dirty.path);
+        assert!(branch_exists(&repo, "worktree-dirty"), "分支应保留");
+
+        // ② locked 树（同时有未提交改动）：两级兜底。
+        let locked = create(&repo, Some("locked")).expect("建 locked 树");
+        std::fs::write(locked.path.join("uncommitted.txt"), "x\n").unwrap();
+        let lock = test_git(&repo, &["worktree", "lock", &locked.path.to_string_lossy()]);
+        assert!(
+            lock.status.success(),
+            "lock 应成功：{}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
+        remove(&repo, "locked", true).expect("locked 树应被删掉");
+        assert!(!locked.path.exists(), "locked 树目录应消失：{:?}", locked.path);
+        assert!(
+            list(&repo).unwrap().is_empty(),
+            "list 不应再列出已删的树：{:?}",
+            list(&repo).unwrap()
+        );
+    }
+
+    /// M13：往 `.git/config` 写 `core.fsmonitor` 后宿主 git 调用不得执行它（`.git` 在写根内，模型可写）。
+    #[test]
+    #[cfg(unix)]
+    fn host_git_never_runs_repo_config_fsmonitor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = env_lock();
+        let repo = init_repo("m13");
+        let marker = unique_tmp_dir("m13_marker").join("ran");
+        let script = repo.join("fsmon.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = test_git(
+            &repo,
+            &["config", "core.fsmonitor", &script.to_string_lossy()],
+        );
+        assert!(cfg.status.success(), "写 core.fsmonitor 应成功");
+
+        // 前提：不关掉 fsmonitor 时它真会被执行（否则本用例不证明任何东西）。
+        let control = test_git(&repo, &["status", "--porcelain"]);
+        assert!(
+            control.status.success() && marker.exists(),
+            "前提：裸 git 会产生该标记文件（fsmonitor 被 core.fsmonitor 拉起）"
+        );
+        std::fs::remove_file(&marker).unwrap();
+
+        // 被测：走 `worktree::git()` 的调用不执行仓内 fsmonitor。
+        create(&repo, Some("feat")).expect("建树应成功");
+        assert!(
+            !marker.exists(),
+            "宿主 git 不得执行仓内配置的 core.fsmonitor（标记文件 {:?} 不应出现）",
+            marker
+        );
+    }
+
+    /// M14：`.yushan/worktree` 是指向仓外的软链 ⇒ `path_for` / `create` 报错，树不得建到仓外。
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_worktree_parent_is_rejected() {
+        let _guard = env_lock();
+        let repo = init_repo("m14");
+        let outside = unique_tmp_dir("m14_outside");
+
+        let parent = repo.join(".yushan").join("worktree");
+        std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &parent).unwrap();
+
+        let err = path_for(&repo, "feat").expect_err("软链后缀必须被拒");
+        let text = err.to_string();
+        assert!(
+            text.contains("软链") || text.contains("不在仓库"),
+            "文案应说清是软链 / 不在仓库内：{text}"
+        );
+        let err = create(&repo, Some("feat")).expect_err("create 必须被拒");
+        assert!(
+            !outside.join("feat").exists(),
+            "树不得被建到仓外：{err}"
+        );
+
+        // 落点自身是软链同样被拒。
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        std::os::unix::fs::symlink(outside.join("elsewhere"), parent.join("evil")).unwrap();
+        assert!(
+            path_for(&repo, "evil").is_err(),
+            "落点自身是软链 ⇒ path_for 应报错"
+        );
+    }
+
+    /// `is_stale_registration` —— `create` 的 prune 重试判据。成功的重试在本机 git 下**不可达**（首次 add 已留下同名分支，prune 不删分支），故在此钉谓词、prune 的执行由 `tests/worktree_cli.rs` 断言。
+    #[test]
+    fn is_stale_registration_tracks_registered_but_missing_dir() {
+        let _guard = env_lock();
+        let repo = init_repo("stale");
+        let path = path_for(&repo, "feat").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+
+        // 尚未登记 ⇒ false。
+        assert!(
+            !is_stale_registration(&repo, &path),
+            "未登记时不应判为陈旧登记：{path:?}"
+        );
+
+        // 建树：登记在、目录也在。
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let add = test_git(
+            &repo,
+            &["worktree", "add", "-b", "worktree-feat", &path_str, "HEAD"],
+        );
+        assert!(
+            add.status.success(),
+            "worktree add 应成功：{}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        assert!(path.is_dir(), "树目录应存在：{path:?}");
+        assert!(
+            !is_stale_registration(&repo, &path),
+            "目录在 ⇒ 不是陈旧登记"
+        );
+
+        // `rm -rf` 掉目录（登记仍在 git 里）⇒ true。
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(!path.exists(), "目录应已删除：{path:?}");
+        assert!(
+            is_stale_registration(&repo, &path),
+            "登记在、目录不在 ⇒ 应判为陈旧登记"
+        );
+
+        // `git worktree prune` 清掉登记 ⇒ false（这正是 create 重试前的一步）。
+        let prune = test_git(&repo, &["worktree", "prune"]);
+        assert!(prune.status.success(), "prune 应成功");
+        assert!(
+            !is_stale_registration(&repo, &path),
+            "prune 后登记已清除 ⇒ false"
+        );
+    }
+
+    /// `create_error_hint` 的判据**只来自状态**，不看 git 的报错文案（那随版本 / locale 变）。
+    #[test]
+    fn create_error_hint_judges_by_state_not_git_message() {
+        let _guard = env_lock();
+        let repo = init_repo("hint");
+        let path = path_for(&repo, "feat").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // 分支**不存在**、落点也**不存在** ⇒ 两个状态判据都不命中 ⇒ 兵底（prune 建议）。
+        let fallback = create_error_hint(&repo, "feat", "worktree-feat", &path);
+        assert!(
+            fallback.contains("prune"),
+            "分支与落点都无冲突 ⇒ 应给 prune 兵底：{fallback}"
+        );
+
+        // 建出该分支（不建树）⇒ 只有「分支已存在」这一条命中。
+        let create_branch = test_git(&repo, &["branch", "worktree-feat", "HEAD"]);
+        assert!(create_branch.status.success(), "git branch 应成功");
+
+        let by_branch = create_error_hint(&repo, "feat", "worktree-feat", &path);
+        assert!(
+            by_branch.contains("请换一个名字") && by_branch.contains("分支"),
+            "分支已存在 ⇒ 必须建议换名（不得依赖 git 的本地化文案）：{by_branch}"
+        );
+    }
+
+    /// `attach_target`：仓内已建同名树 ⇒ 返回该树路径；树不存在 ⇒ `NotFound`；非 git ⇒ `NotARepo`。
+    #[test]
+    fn attach_target_resolves_existing_tree_and_reports_missing() {
+        let _guard = env_lock();
+        let repo = init_repo("attach");
+
+        let want = path_for(&repo, "feat").unwrap();
+        std::fs::create_dir_all(&want).unwrap();
+        assert_eq!(
+            attach_target(&repo, "feat").unwrap(),
+            want,
+            "应返回既有树路径"
+        );
+
+        assert!(
+            matches!(
+                attach_target(&repo, "ghost"),
+                Err(WorktreeError::NotFound(_))
+            ),
+            "不存在的树应报 NotFound"
+        );
+
+        let plain = unique_tmp_dir("attach_plain");
+        assert!(
+            matches!(attach_target(&plain, "feat"), Err(WorktreeError::NotARepo)),
+            "非 git 目录应报 NotARepo"
         );
     }
 
@@ -613,23 +882,7 @@ mod tests {
         let _restore = EnvRestore::capture(&["GIT_DIR", "GIT_WORK_TREE"]);
 
         // 受害者仓（= 用户自己的仓）：正常非裸库，且带一棵 linked worktree。
-        let victim = canonical(&unique_tmp_dir("bare_victim"));
-        assert!(test_git(&victim, &["init", "-q"]).status.success());
-        let commit = test_git(
-            &victim,
-            &[
-                "-c",
-                "user.name=ys-test",
-                "-c",
-                "user.email=ys-test@example.com",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "init",
-            ],
-        );
-        assert!(commit.status.success(), "git commit 应成功");
+        let victim = init_repo("bare_victim");
         let tree = unique_tmp_dir("bare_victim_tree");
         std::fs::remove_dir_all(&tree).unwrap();
         let tree_str = tree.to_string_lossy().into_owned();
@@ -680,188 +933,6 @@ mod tests {
         unsafe { std::env::remove_var("GIT_DIR") };
     }
 
-    /// `attach_target`：仓内已建同名树 ⇒ 返回该树路径；树不存在 ⇒ `NotFound`；非 git ⇒ `NotARepo`。
-    #[test]
-    fn attach_target_resolves_existing_tree_and_reports_missing() {
-        let _guard = env_lock();
-        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE"]);
-
-        let home = unique_tmp_dir("attach_home");
-        let trees = unique_tmp_dir("attach_trees");
-        let _root = RootGuard::set(trees.clone());
-        // SAFETY: 持有 env_lock。
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::remove_var("USERPROFILE");
-        }
-
-        // 真建一个 git 仓：`attach_target` 先走 `main_repo`（`rev-parse --git-common-dir`）。
-        let repo = home.join("Develop").join("YuShan");
-        std::fs::create_dir_all(&repo).unwrap();
-        let init = test_git(&repo, &["init", "-q"]);
-        assert!(init.status.success(), "git init 应成功");
-
-        // 成功：落点上已存在同名目录（`attach_target` 只认 `is_dir`）。
-        let want = path_for(&repo, "feat").unwrap();
-        std::fs::create_dir_all(&want).unwrap();
-        assert_eq!(
-            attach_target(&repo, "feat").unwrap(),
-            want,
-            "应返回既有树路径"
-        );
-
-        // 失败：树不存在。
-        assert!(
-            matches!(
-                attach_target(&repo, "ghost"),
-                Err(WorktreeError::NotFound(_))
-            ),
-            "不存在的树应报 NotFound"
-        );
-
-        // 失败：非 git 目录。
-        let plain = unique_tmp_dir("attach_plain");
-        assert!(
-            matches!(attach_target(&plain, "feat"), Err(WorktreeError::NotARepo)),
-            "非 git 目录应报 NotARepo"
-        );
-    }
-
-    /// `is_stale_registration` —— `create` 的 prune 重试判据。成功的重试在本机 git 下**不可达**（首次 add 已留下同名分支，prune 不删分支），故在此钉谓词、prune 的执行由 `tests/worktree_cli.rs` 断言。
-    #[test]
-    fn is_stale_registration_tracks_registered_but_missing_dir() {
-        let _guard = env_lock();
-        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE"]);
-
-        // 目录取 **canonical**：`temp_dir()` 派生 `/var/…` 而 git 报 `/private/var/…`；且对**已删除**的路径 `canonicalize` 不再解析符号链接。
-        let home = canonical(&unique_tmp_dir("stale_home"));
-        let trees = canonical(&unique_tmp_dir("stale_trees"));
-        let _root = RootGuard::set(trees.clone());
-        // SAFETY: 持有 env_lock。
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::remove_var("USERPROFILE");
-        }
-
-        // 真建一个带一次提交的仓（`worktree add … HEAD` 需要 HEAD 存在）。
-        let repo = home.join("Develop").join("YuShan");
-        std::fs::create_dir_all(&repo).unwrap();
-        let init = test_git(&repo, &["init", "-q"]);
-        assert!(init.status.success(), "git init 应成功");
-        let commit = test_git(
-            &repo,
-            &[
-                "-c",
-                "user.name=ys-test",
-                "-c",
-                "user.email=ys-test@example.com",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "init",
-            ],
-        );
-        assert!(commit.status.success(), "git commit 应成功");
-
-        let path = path_for(&repo, "feat").unwrap();
-        let path_str = path.to_string_lossy().into_owned();
-        // 尚未登记 ⇒ false。
-        assert!(
-            !is_stale_registration(&repo, &path),
-            "未登记时不应判为陈旧登记：{path:?}"
-        );
-
-        // 建树：登记在、目录也在。
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let add = test_git(
-            &repo,
-            &["worktree", "add", "-b", "worktree-feat", &path_str, "HEAD"],
-        );
-        assert!(
-            add.status.success(),
-            "worktree add 应成功：{}",
-            String::from_utf8_lossy(&add.stderr)
-        );
-        assert!(path.is_dir(), "树目录应存在：{path:?}");
-        assert!(
-            !is_stale_registration(&repo, &path),
-            "目录在 ⇒ 不是陈旧登记"
-        );
-
-        // `rm -rf` 掉目录（登记仍在 git 里）⇒ true。
-        std::fs::remove_dir_all(&path).unwrap();
-        assert!(!path.exists(), "目录应已删除：{path:?}");
-        assert!(
-            is_stale_registration(&repo, &path),
-            "登记在、目录不在 ⇒ 应判为陈旧登记"
-        );
-
-        // `git worktree prune` 清掉登记 ⇒ false（这正是 create 重试前的一步）。
-        let prune = test_git(&repo, &["worktree", "prune"]);
-        assert!(prune.status.success(), "prune 应成功");
-        assert!(
-            !is_stale_registration(&repo, &path),
-            "prune 后登记已清除 ⇒ false"
-        );
-    }
-
-    /// `create_error_hint` 的判据**只来自状态**，不看 git 的报错文案（那随版本 / locale 变）。
-    #[test]
-    fn create_error_hint_judges_by_state_not_git_message() {
-        let _guard = env_lock();
-        let _restore = EnvRestore::capture(&["HOME", "USERPROFILE"]);
-
-        let home = canonical(&unique_tmp_dir("hint_home"));
-        let trees = canonical(&unique_tmp_dir("hint_trees"));
-        let _root = RootGuard::set(trees.clone());
-        // SAFETY: 持有 env_lock。
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::remove_var("USERPROFILE");
-        }
-
-        let repo = home.join("Develop").join("YuShan");
-        std::fs::create_dir_all(&repo).unwrap();
-        let init = test_git(&repo, &["init", "-q"]);
-        assert!(init.status.success(), "git init 应成功");
-        let commit = test_git(
-            &repo,
-            &[
-                "-c",
-                "user.name=ys-test",
-                "-c",
-                "user.email=ys-test@example.com",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "init",
-            ],
-        );
-        assert!(commit.status.success(), "git commit 应成功");
-
-        let path = path_for(&repo, "feat").unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-
-        // 分支**不存在**、落点也**不存在** ⇒ 两个状态判据都不命中 ⇒ 兵底（prune 建议）。
-        let fallback = create_error_hint(&repo, "feat", "worktree-feat", &path);
-        assert!(
-            fallback.contains("prune"),
-            "分支与落点都无冲突 ⇒ 应给 prune 兵底：{fallback}"
-        );
-
-        // 建出该分支（不建树）⇒ 只有「分支已存在」这一条命中。
-        let create_branch = test_git(&repo, &["branch", "worktree-feat", "HEAD"]);
-        assert!(create_branch.status.success(), "git branch 应成功");
-
-        let by_branch = create_error_hint(&repo, "feat", "worktree-feat", &path);
-        assert!(
-            by_branch.contains("请换一个名字") && by_branch.contains("分支"),
-            "分支已存在 ⇒ 必须建议换名（不得依赖 git 的本地化文案）：{by_branch}"
-        );
-    }
-
     /// `WorktreeError` 的 `Display` 非空，且带上可供定位的上下文。
     #[test]
     fn error_display_is_nonempty_and_contextual() {
@@ -871,6 +942,7 @@ mod tests {
             WorktreeError::InvalidName("bad/name".into()),
             WorktreeError::NotFound("ghost".into()),
             WorktreeError::NoAttachTarget("本仓还没有工作树".into()),
+            WorktreeError::UnsafeLocation("落点不在仓库内".into()),
             WorktreeError::Git("fatal: boom".into()),
         ];
         for e in cases {

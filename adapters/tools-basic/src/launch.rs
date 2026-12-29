@@ -1,4 +1,4 @@
-//! 命令启动的统一入口：`Exec` 探测一次并按环境走沙箱或直通，`Child` 封闭枚举收拢三种真实句柄，策略解析与平台配置翻译各只有一处。
+//! 命令启动的统一入口：`Exec` 在启动期探测一次并走沙箱或直通 —— 写根 = 启动期 workspace + 由路径形状推导的仓库根 + 各平台基线，运行期不重造；`Child` 封闭枚举收拢三种真实句柄，策略解析与平台配置翻译各只有一处。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -254,10 +254,12 @@ pub struct Exec(#[cfg_attr(not(feature = "sandbox"), allow(dead_code))] Arc<Exec
 #[derive(Default)]
 struct ExecInner {
     sandbox: Option<Arc<ys_seabox::Sandbox>>,
-    /// 造沙箱的档位（`None` = 直通）；`for_workspace` 靠它重造。
-    policy: Option<SandboxPolicy>,
-    /// 造沙箱的凭据拒绝清单（`None` = 默认清单）。
+    /// 造沙箱的凭据拒绝清单（`None` = 默认清单）；换档位时沿用。
+    #[allow(dead_code)]
     credentials: Option<Vec<PathBuf>>,
+    /// 启动期 workspace：换档位时写根仍用它 ⇒ 写根不因换档位而漂移。
+    #[allow(dead_code)]
+    workspace: PathBuf,
     /// 进程环境快照（构造期一次）：`CommandSpec` 的 env 只接受 owned UTF-8 串。
     env: HashMap<String, String>,
 }
@@ -314,8 +316,8 @@ impl Exec {
                     let hint = (!hints.is_empty()).then(|| hints.join("\n"));
                     let inner = ExecInner {
                         sandbox: Some(Arc::new(sandbox)),
-                        policy: Some(policy),
                         credentials: credential_paths.map(<[PathBuf]>::to_vec),
+                        workspace: workspace.to_path_buf(),
                         env,
                     };
                     (Exec(Arc::new(inner)), hint)
@@ -340,18 +342,19 @@ impl Exec {
         }
     }
 
-    /// 同 policy / 同凭据清单 / 同 env 快照，只把写根换成 `workspace`；无沙箱或重造失败 ⇒ 直通执行器。
-    pub fn for_workspace(&self, workspace: &Path) -> Exec {
+    /// 同 workspace / 同凭据清单 / 同 env 快照，只换档位（`/sandbox` 用）；无沙箱或重造失败 ⇒ 直通执行器。
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn with_policy(&self, policy: SandboxPolicy) -> Exec {
         #[cfg(feature = "sandbox")]
         {
-            let Some(policy) = self.0.policy else {
+            if self.0.sandbox.is_none() {
                 return Self::unsandboxed();
-            };
-            match build_sandbox(policy, workspace, self.0.credentials.as_deref()) {
+            }
+            match build_sandbox(policy, &self.0.workspace, self.0.credentials.as_deref()) {
                 Ok(sandbox) => Exec(Arc::new(ExecInner {
                     sandbox: Some(Arc::new(sandbox)),
-                    policy: Some(policy),
                     credentials: self.0.credentials.clone(),
+                    workspace: self.0.workspace.clone(),
                     env: self.0.env.clone(),
                 })),
                 Err(_) => Self::unsandboxed(),
@@ -359,7 +362,7 @@ impl Exec {
         }
         #[cfg(not(feature = "sandbox"))]
         {
-            let _ = workspace;
+            let _ = policy;
             Self::unsandboxed()
         }
     }
@@ -370,8 +373,8 @@ impl Exec {
         let sandbox = build_sandbox(policy, workspace, None)?;
         Ok(Exec(Arc::new(ExecInner {
             sandbox: Some(Arc::new(sandbox)),
-            policy: Some(policy),
             credentials: None,
+            workspace: workspace.to_path_buf(),
             env: snapshot_env(),
         })))
     }
@@ -651,6 +654,41 @@ where
         .collect()
 }
 
+/// 本沙箱的写根清单（拒绝文案要能照做：说清到底哪几个目录可写）。
+#[cfg(feature = "sandbox")]
+pub fn write_roots_text(exec: &Exec) -> String {
+    let Some(sb) = exec.sandbox() else {
+        return "（无）".to_string();
+    };
+    let mut roots: Vec<String> = Vec::new();
+    for rule in &sb.config.landlock {
+        if rule
+            .perms
+            .iter()
+            .any(|p| matches!(p, ys_seabox::LandlockPerm::WriteFile))
+        {
+            roots.push(rule.path.display().to_string());
+        }
+    }
+    let mac = &sb.config.macos;
+    for path in &mac.write {
+        roots.push(path.display().to_string());
+    }
+    if let Some(ws) = &mac.workspace {
+        roots.push(ws.display().to_string());
+    }
+    if roots.is_empty() {
+        roots.push("（无）".to_string());
+    }
+    roots.join("、")
+}
+
+/// 关闭 sandbox feature 时没有写根可言。
+#[cfg(not(feature = "sandbox"))]
+pub fn write_roots_text(_exec: &Exec) -> String {
+    "（无）".to_string()
+}
+
 /// agent 默认凭据拒绝清单：内置清单去掉 `~/.ssh`（git 的 SSH 握手要读 known_hosts 与私钥；写仍受写白名单限制）。
 #[cfg(feature = "sandbox")]
 pub fn default_credential_paths() -> Vec<PathBuf> {
@@ -661,49 +699,29 @@ pub fn default_credential_paths() -> Vec<PathBuf> {
         .collect()
 }
 
-/// linked worktree 的真实 git 目录（都在 workspace 外）：`<ws>/.git` 是指针文件时返回
-/// (指针目标, common dir)；普通仓、非 git 目录、或两者已在 workspace 内 ⇒ 空。
+/// `workspace` 形如 `<X>/.yushan/worktree/<名>` 时返 `<X>`（非空层级）；纯路径算子，**不读任何文件**。
 #[cfg(all(feature = "sandbox", unix))]
-fn git_dirs_outside(workspace: &Path) -> Vec<PathBuf> {
-    let Some(gitdir) = worktree_gitdir(workspace) else {
-        return Vec::new();
-    };
-    let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let mut out = vec![gitdir.clone()];
-    if let Some(common) = common_dir(&gitdir) {
-        out.push(common);
-    }
-    out.into_iter()
-        .filter(|dir| !dir.starts_with(&ws) && dir.is_dir())
-        .collect()
-}
+fn derived_repo_root(workspace: &Path) -> Option<PathBuf> {
+    use std::path::Component;
 
-/// `<ws>/.git` 是指针文件（`gitdir: <path>`）时返回绝对规范化路径；否则 `None`。
-#[cfg(all(feature = "sandbox", unix))]
-fn worktree_gitdir(workspace: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(workspace.join(".git")).ok()?;
-    let target = raw.trim().strip_prefix("gitdir:")?.trim();
-    if target.is_empty() {
+    let tail: Vec<&std::ffi::OsStr> = workspace
+        .components()
+        .rev()
+        .take(3)
+        .map(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // 逆序：[树名, "worktree", ".yushan"]。
+    if tail.get(1).copied()? != "worktree" || tail.get(2).copied()? != ".yushan" {
         return None;
     }
-    let path = if Path::new(target).is_absolute() {
-        PathBuf::from(target)
-    } else {
-        workspace.join(target)
-    };
-    Some(Path::new(&std::fs::canonicalize(path).ok()?).to_path_buf())
-}
-
-/// `<gitdir>/commondir`（相对 gitdir）→ common dir；`git add` 的 index 在 gitdir，
-/// `git worktree add` / 分支元数据在 common dir，两者都得可写。
-#[cfg(all(feature = "sandbox", unix))]
-fn common_dir(gitdir: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
-    let rel = raw.trim();
-    if rel.is_empty() {
-        return None;
-    }
-    std::fs::canonicalize(gitdir.join(rel)).ok()
+    let root = workspace.parent()?.parent()?.parent()?;
+    // 必须是真路径前缀：`/.yushan/worktree/x` 的「根」是 `/`，那不是一层仓库。
+    root.components()
+        .any(|c| matches!(c, Component::Normal(_)))
+        .then(|| root.to_path_buf())
 }
 
 /// 策略 → 平台配置的唯一翻译点（两平台配置面互斥）；Linux 基线强制 `/:ro` + `/tmp:rw` + `/dev/null:rw`。
@@ -724,9 +742,9 @@ pub fn build_config(
         .with_landlock("/tmp:rw")?
         .with_landlock("/dev/null:rw")?
         .with_landlock(&format!("{}:{perms}", workspace.display()))?;
-    // linked worktree 的 `.git` 是指针文件，真实 git 目录在 workspace 外；不加这两条 `git add` / `git commit` 建 index.lock 会被拒。
-    for dir in git_dirs_outside(workspace) {
-        config = config.with_landlock(&format!("{}:{perms}", dir.display()))?;
+    // 从受管 worktree 里起会话时写根补仓库根：树的 gitdir 在那儿，否则 `git add` 建 index.lock 被拒。
+    if let Some(root) = derived_repo_root(workspace) {
+        config = config.with_landlock(&format!("{}:{perms}", root.display()))?;
     }
     // `TMPDIR` 可被环境改指别处（par-test.sh 指到 ./tmp/tmpdir，macOS 侧 push_tmp 已按
     // `std::env::temp_dir()` 放行）：Linux 若只写死 `/tmp:rw`，沙箱里的 `touch "$TMPDIR/x"`
@@ -765,10 +783,10 @@ pub fn build_config(
             .with_mac_write(home.join(".cargo"))
             .with_mac_write(home.join(".rustup"));
     }
-    // `ro` 档 workspace 本身都不可写，git 目录也不该写；`rw` 档才补 worktree 的 git 目录。
+    // `ro` 档仓库根也不该写；`rw` 档才补受管 worktree 所在的仓库根。
     if matches!(policy, SandboxPolicy::WorkspaceRw) {
-        for dir in git_dirs_outside(workspace) {
-            config = config.with_mac_write(dir);
+        if let Some(root) = derived_repo_root(workspace) {
+            config = config.with_mac_write(root);
         }
     }
     let defaults = default_credential_paths();
@@ -1398,37 +1416,37 @@ mod tests {
         }
     }
 
-    /// 造一棵真 linked worktree：`ws/.git` 是指针文件，真实目录在 `ws` 之外。
-    /// 根落在仓库 `tmp/out`（不在 `/tmp`、也不在 workspace 内）—— 否则沙箱对 git 目录的拒绝测不出来。
+    /// 跑一条 git 命令（先摸走父进程导出的 `GIT_DIR`）：钩子导出的它们会盖过 `-C`。
     #[cfg(all(feature = "sandbox", unix))]
-    fn real_worktree(tag: &str) -> Option<(PathBuf, PathBuf)> {
+    fn run_git(args: &[&str], cwd: &Path) -> bool {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// 造一棵**受管形状**的树：`<root>/main` 是主仓，树在 `main/.yushan/worktree/wt`（写根是主仓）。
+    #[cfg(all(feature = "sandbox", unix))]
+    fn managed_worktree(tag: &str) -> Option<(PathBuf, PathBuf)> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tmp/out")
             .join(format!("{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).ok()?;
         let main = root.join("main");
-        let ws = root.join("wt");
+        let ws = main.join(".yushan/worktree/wt");
         std::fs::create_dir_all(&main).ok()?;
-        let run = |args: &[&str], cwd: &Path| -> bool {
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                // 父进程导出 `GIT_DIR`（如 linked worktree 的 pre-push 钩子）会盖过 `-C` ⇒ `init` 会落到调用方的仓
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        };
-        if !run(&["init", "-q", "-b", "main"], &main) {
+        if !run_git(&["init", "-q", "-b", "main"], &main) {
             let _ = std::fs::remove_dir_all(&root);
             return None;
         }
         std::fs::write(main.join("a.txt"), "x").ok()?;
-        run(&["add", "a.txt"], &main);
-        run(
+        run_git(&["add", "a.txt"], &main);
+        run_git(
             &[
                 "-c",
                 "user.email=t@t",
@@ -1441,7 +1459,7 @@ mod tests {
             &main,
         );
         let ws_str = ws.to_string_lossy().into_owned();
-        if !run(&["worktree", "add", "-b", "wt", &ws_str], &main) {
+        if !run_git(&["worktree", "add", "-b", "wt", &ws_str], &main) {
             let _ = std::fs::remove_dir_all(&root);
             return None;
         }
@@ -1452,12 +1470,11 @@ mod tests {
         Some((root, ws))
     }
 
-    /// linked worktree：`git add` 要写 workspace 外的 gitdir（index.lock）与 common dir，
-    /// 沙箱必须放行它们——否则工作区里的文件能改，`git add` 却报 Permission denied。
+    /// 树里也能 `git add` / `commit`：写根含主仓（路径推导，不读 `.git`）。
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
     async fn sandbox_allows_git_add_in_linked_worktree() {
-        let Some((root, ws)) = real_worktree("launch_worktree_git") else {
+        let Some((root, ws)) = managed_worktree("launch_worktree_git") else {
             return;
         };
         // 沙箱 spawn 快照父环境：钩子导出的 `GIT_DIR` 会把沙箱内的 git 指到调用方的仓。
@@ -1502,193 +1519,175 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 规则锚：linked worktree 的 gitdir 与 common dir 都在 Linux 规则集里且可写；
-    /// 普通目录（无 `.git` 指针）不得多出任何规则。
+    /// 路径算子：只认 `<X>/.yushan/worktree/<名>`（单数 `worktree`）；根层为空 ⇒ `None`。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[test]
+    fn derived_repo_root_matches_only_managed_worktree_shape() {
+        assert_eq!(
+            derived_repo_root(Path::new("/a/b/.yushan/worktree/pr-3")),
+            Some(PathBuf::from("/a/b"))
+        );
+        assert_eq!(
+            derived_repo_root(Path::new("/a/b/.yushan/worktrees/pr-3")),
+            None,
+            "复数 worktrees 不是受管形状"
+        );
+        assert_eq!(derived_repo_root(Path::new("/a/b")), None);
+        assert_eq!(
+            derived_repo_root(Path::new("/.yushan/worktree/x")),
+            None,
+            "没有前缀层 ⇒ 根是 /，不得当成仓库根"
+        );
+    }
+
+    /// 树的写根补上主仓（路径推导）；普通目录不多出规则，且 `.git` 写 `gitdir: /` 不得让 `/` 可写。
     #[cfg(all(feature = "sandbox", target_os = "linux"))]
     #[test]
-    fn build_config_linux_adds_worktree_git_dirs_only() {
-        let Some((root, ws)) = real_worktree("launch_worktree_rules") else {
-            return;
+    fn build_config_linux_adds_derived_repo_root() {
+        use ys_seabox::LandlockPerm;
+
+        let root = crate::test_support::test_dir("derived_repo_root_rules");
+        let repo = root.join("main");
+        let ws = repo.join(".yushan/worktree/wt");
+        std::fs::create_dir_all(&ws).unwrap();
+        let writable = |config: &ys_seabox::SandboxConfig, path: &Path| {
+            config
+                .landlock
+                .iter()
+                .any(|r| r.path.as_path() == path && r.perms.contains(&LandlockPerm::WriteFile))
         };
         let config = build_config(SandboxPolicy::WorkspaceRw, &ws, None, None).unwrap();
-        let gitdir = worktree_gitdir(&ws).expect("linked worktree 应有 gitdir 指针");
-        let common = common_dir(&gitdir).expect("应有 commondir");
-        for dir in [&gitdir, &common] {
-            assert!(
-                config.landlock.iter().any(
-                    |r| r.path == *dir && r.perms.contains(&ys_seabox::LandlockPerm::WriteFile)
-                ),
-                "{} 必须可写：{:?}",
-                dir.display(),
-                config
-                    .landlock
-                    .iter()
-                    .map(|r| r.path.clone())
-                    .collect::<Vec<_>>()
-            );
-        }
-        // 普通目录（无指针文件）⇒ 不多出规则（五锚基线不变）。
+        assert!(writable(&config, &ws), "树本身必须可写");
+        assert!(writable(&config, &repo), "主仓（<X>）必须可写");
+        // `ro` 档补的仓库根也只能读。
+        let ro = build_config(SandboxPolicy::WorkspaceRo, &ws, None, None).unwrap();
+        assert!(!writable(&ro, &repo), "ro 档仓库根不得可写");
+
+        // 反面（M8）：`.git` 是工作区里的可写文件 ⇒ 写 `gitdir: /` 不得把写根变成 `/`。
         let plain = root.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        let base = build_config(SandboxPolicy::WorkspaceRw, &plain, None, None).unwrap();
+        std::fs::write(plain.join(".git"), "gitdir: /\n").unwrap();
+        let hostile = build_config(SandboxPolicy::WorkspaceRw, &plain, None, None).unwrap();
+        // `/` 只能有基线那条只读规则：旧 `git_dirs_outside` 会再补一条 `/:rw` 出来。
+        let root_rules: Vec<&ys_seabox::LandlockPerm> = hostile
+            .landlock
+            .iter()
+            .filter(|r| r.path.as_path() == Path::new("/"))
+            .flat_map(|r| r.perms.iter())
+            .collect();
+        assert!(
+            !root_rules.contains(&&LandlockPerm::WriteFile),
+            "`gitdir: /` 不得让 / 可写：{root_rules:?}"
+        );
         assert_eq!(
-            base.landlock.len(),
+            hostile.landlock.len(),
             build_config(SandboxPolicy::WorkspaceRw, Path::new("/tmp"), None, None)
                 .unwrap()
                 .landlock
                 .len(),
-            "无指针的 workspace 不得多出规则"
+            "非受管形状的 workspace 不得多出规则"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `for_workspace` 的写根**只等于**新 workspace：原 workspace 不得有任何规则。
-    #[cfg(all(feature = "sandbox", target_os = "linux"))]
-    #[test]
-    fn for_workspace_write_root_excludes_main_repo() {
-        use ys_seabox::LandlockPerm;
-
-        let _guard = env_lock();
-        let main = crate::test_support::test_dir("for_workspace_main");
-        let tree = crate::test_support::test_dir("for_workspace_tree");
-        std::fs::create_dir_all(&main).unwrap();
-        std::fs::create_dir_all(&tree).unwrap();
-        let (exec, hint) = Exec::detect(&main, Some("rw"));
-        // 内核无 landlock ⇒ 构造出的就是直通执行器，规则无从检查。
-        if exec.sandbox().is_none() {
-            eprintln!("跳过：本机无可用沙箱（landlock 不可用）⇒ 不验 N2 的写根断言");
-            let _ = std::fs::remove_dir_all(&main);
-            let _ = std::fs::remove_dir_all(&tree);
-            return;
-        }
-        let derived = exec.for_workspace(&tree);
-        let sandbox = derived
-            .sandbox()
-            .unwrap_or_else(|| panic!("for_workspace 必须重造沙箱: {hint:?}"));
-        let rules = &sandbox.config.landlock;
-        let paths = rules.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
-        assert!(
-            rules
-                .iter()
-                .any(|r| r.path == tree && r.perms.contains(&LandlockPerm::WriteFile)),
-            "新树必须是写根：{paths:?}"
-        );
-        assert!(
-            !rules.iter().any(|r| r.path == main),
-            "原 workspace 不得有规则：{paths:?}"
-        );
-        assert_eq!(derived.0.env, exec.0.env, "env 快照必须沿用");
-        let _ = std::fs::remove_dir_all(&main);
-        let _ = std::fs::remove_dir_all(&tree);
-    }
-
-    /// ro 档经 `for_workspace` 派生后仍是 ro（新树有规则但不可写）。
-    #[cfg(all(feature = "sandbox", target_os = "linux"))]
-    #[test]
-    fn for_workspace_keeps_ro_policy() {
-        use ys_seabox::LandlockPerm;
-
-        let _guard = env_lock();
-        let main = crate::test_support::test_dir("for_workspace_ro_main");
-        let tree = crate::test_support::test_dir("for_workspace_ro_tree");
-        std::fs::create_dir_all(&main).unwrap();
-        std::fs::create_dir_all(&tree).unwrap();
-        let (exec, hint) = Exec::detect(&main, Some("ro"));
-        if exec.sandbox().is_none() {
-            eprintln!("跳过：本机无可用沙箱（landlock 不可用）⇒ 不验 N2 的写根断言");
-            let _ = std::fs::remove_dir_all(&main);
-            let _ = std::fs::remove_dir_all(&tree);
-            return;
-        }
-        let derived = exec.for_workspace(&tree);
-        let sandbox = derived
-            .sandbox()
-            .unwrap_or_else(|| panic!("for_workspace 必须重造沙箱: {hint:?}"));
-        let rule = sandbox
-            .config
-            .landlock
-            .iter()
-            .find(|r| r.path == tree)
-            .unwrap_or_else(|| {
-                panic!(
-                    "ro 档缺新树规则：{:?}",
-                    sandbox
-                        .config
-                        .landlock
-                        .iter()
-                        .map(|r| r.path.clone())
-                        .collect::<Vec<_>>()
-                )
-            });
-        assert!(rule.perms.contains(&LandlockPerm::ReadFile));
-        assert!(
-            !rule.perms.contains(&LandlockPerm::WriteFile),
-            "ro 档新树不得可写"
-        );
-        let _ = std::fs::remove_dir_all(&main);
-        let _ = std::fs::remove_dir_all(&tree);
-    }
-
-    /// macOS：写根从原 workspace 换到新树，凭据清单沿用。
+    /// macOS 同理：受管形状补仓库根写根，无前缀层的形状不补。
     #[cfg(all(feature = "sandbox", target_os = "macos"))]
     #[test]
-    fn for_workspace_macos_moves_workspace_write_root() {
+    fn build_config_macos_adds_derived_repo_root() {
+        let repo = Path::new("/work/repo");
+        let ws = repo.join(".yushan/worktree/wt");
+        let config = build_config(SandboxPolicy::WorkspaceRw, &ws, None, None).unwrap();
+        assert!(
+            config.macos.write.contains(&repo.to_path_buf()),
+            "主仓必须是写根：{:?}",
+            config.macos.write
+        );
+        let ro = build_config(SandboxPolicy::WorkspaceRo, &ws, None, None).unwrap();
+        assert!(!ro.macos.write.contains(&repo.to_path_buf()));
+        let plain = build_config(SandboxPolicy::WorkspaceRw, Path::new("/work/ws"), None, None)
+            .unwrap();
+        assert!(plain.macos.write.is_empty(), "{:?}", plain.macos.write);
+        // 反面（M8）：`.git` 写 `gitdir: /` 不得让 `/` 进写根。
+        let hostile_dir = crate::test_support::test_dir("macos_gitdir_root");
+        std::fs::create_dir_all(&hostile_dir).unwrap();
+        std::fs::write(hostile_dir.join(".git"), "gitdir: /\n").unwrap();
+        let hostile = build_config(SandboxPolicy::WorkspaceRw, &hostile_dir, None, None).unwrap();
+        assert!(
+            !hostile.macos.write.contains(&PathBuf::from("/")),
+            "`gitdir: /` 不得进写根：{:?}",
+            hostile.macos.write
+        );
+        let _ = std::fs::remove_dir_all(&hostile_dir);
+    }
+
+    /// `/sandbox` 换档位：写根仍是启动期那份，只换权限。
+    #[cfg(all(feature = "sandbox", unix))]
+    #[test]
+    fn with_policy_keeps_write_root() {
         let _guard = env_lock();
-        let main = crate::test_support::test_dir("for_workspace_mac_main");
-        let tree = crate::test_support::test_dir("for_workspace_mac_tree");
-        std::fs::create_dir_all(&main).unwrap();
-        std::fs::create_dir_all(&tree).unwrap();
-        let custom = [PathBuf::from("~/only")];
-        let (exec, hint) = Exec::detect_with_credentials(&main, Some("rw"), None, Some(&custom));
+        let ws = crate::test_support::test_dir("with_policy_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let (exec, _hint) = Exec::detect(&ws, Some("rw"));
         if exec.sandbox().is_none() {
-            eprintln!("跳过：本机无可用沙箱（landlock 不可用）⇒ 不验 N2 的写根断言");
-            let _ = std::fs::remove_dir_all(&main);
-            let _ = std::fs::remove_dir_all(&tree);
+            let _ = std::fs::remove_dir_all(&ws);
             return;
         }
-        let derived = exec.for_workspace(&tree);
-        let sandbox = derived
-            .sandbox()
-            .unwrap_or_else(|| panic!("for_workspace 必须重造沙箱: {hint:?}"));
-        assert_eq!(
-            sandbox.config.macos.workspace.as_deref(),
-            Some(tree.as_path()),
-            "macOS 写根必须切到新树"
-        );
-        assert!(
-            !sandbox.config.macos.write.contains(&main),
-            "原 workspace 不得留作写根：{:?}",
-            sandbox.config.macos.write
-        );
-        assert_eq!(sandbox.config.macos.credential_paths, Some(custom.to_vec()));
-        let _ = std::fs::remove_dir_all(&main);
-        let _ = std::fs::remove_dir_all(&tree);
+        let ro = exec.with_policy(SandboxPolicy::WorkspaceRo);
+        let sandbox = ro.sandbox().expect("换档不得丢沙箱");
+        #[cfg(target_os = "linux")]
+        {
+            let rule = sandbox
+                .config
+                .landlock
+                .iter()
+                .find(|r| r.path == ws)
+                .unwrap_or_else(|| panic!("换档后缺 workspace 规则"));
+            assert!(rule.perms.contains(&ys_seabox::LandlockPerm::ReadFile));
+            assert!(
+                !rule.perms.contains(&ys_seabox::LandlockPerm::WriteFile),
+                "ro 档不得可写"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use ys_seabox::macos::config::MacPreset;
+
+            assert_eq!(sandbox.config.macos.preset, Some(MacPreset::ReadOnly));
+            // 换回 rw：写根仍是启动期那一个。
+            let back = ro.with_policy(SandboxPolicy::WorkspaceRw);
+            assert_eq!(
+                back.sandbox().unwrap().config.macos.workspace.as_deref(),
+                Some(ws.as_path()),
+                "换档不得移动写根"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
-    /// 无沙箱执行器派生的仍是直通（关闭 feature 时唯一能跑的臂）。
+    /// 无沙箱执行器换档位后仍是直通（关闭 feature 时唯一能跑的臂）。
     #[test]
-    fn for_workspace_on_unsandboxed_stays_plain() {
+    fn with_policy_on_unsandboxed_stays_plain() {
         assert!(
             !Exec::unsandboxed()
-                .for_workspace(Path::new("/work/for-workspace-tree"))
+                .with_policy(SandboxPolicy::WorkspaceRw)
                 .has_sandbox(),
-            "unsandboxed 派生的执行器不得冒出沙箱"
+            "unsandboxed 换档不得冒出沙箱"
         );
     }
 
-    /// config 为 `off` ⇒ 直通执行器，派生也直通。
+    /// config 为 `off` ⇒ 直通执行器，换档也直通。
     #[cfg(feature = "sandbox")]
     #[test]
-    fn for_workspace_on_off_policy_stays_plain() {
+    fn with_policy_on_off_policy_stays_plain() {
         let _guard = env_lock();
         let (exec, hint) =
-            Exec::detect_with_override(Path::new("/work/for-workspace-main"), None, Some("off"));
+            Exec::detect_with_override(Path::new("/work/with-policy-main"), None, Some("off"));
         assert!(hint.is_none(), "off 不出提示: {hint:?}");
         assert!(
             !exec
-                .for_workspace(Path::new("/work/for-workspace-tree"))
+                .with_policy(SandboxPolicy::WorkspaceRw)
                 .has_sandbox(),
-            "off 派生的执行器必须仍直通"
+            "off 换档的执行器必须仍直通"
         );
     }
 }

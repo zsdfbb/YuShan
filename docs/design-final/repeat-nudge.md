@@ -74,6 +74,19 @@ apps/ys-agent/src/subagent.rs       advice_kind_label 补 Repeat => "repeat" + �
 - **全量回归**：`./scripts/par-test.sh` 通过（含函数长度 lint）；`cargo clippy` 对改动文件无新告警；
   新增代码 `cargo fmt --check` 干净（仓库既有无关 fmt 漂移未触碰）。
 
+## 同错自停（错误通道，与批通道两条并列）
+
+同一回合内**连续同形的工具错误**达到同一阈值后，**只提醒不跳过**（两通道共享 `Streak` 与
+`take_nudge`/`nudge`，但语义不同：批通道跳过执行，错误通道照常执行）。
+
+- `error_signature`（`repeat.rs:121`）：每份错误结果拼 `工具名 + 归一化错文`，全部失败才算一批错；
+  任一份成功 ⇒ `None`（清零）。
+- `normalize_error`（`:137`）：四类 `sandbox_denied` / `invalid_input` / `nonzero_exit`（带 stderr 首行）
+  / `other` —— 同错不同参归为一类，同参不同错不归。
+- `observe_error`（`:90`）：阈值 `0` 时恒不提醒；命中只置 `nudge`，**不**给 `pending` 置空
+  （与 `observe` 的跳过相对）。
+- 接线：`collapse_tool_results` 多收一个 `&mut RepeatTracker`（`basic.rs:1233`）。
+
 ## 明确未做
 
 - 流式生成中途打断（第二层，需适配器流解码层配合）；新 `StopReason` 收场变体；改写已 append 的重复正文；

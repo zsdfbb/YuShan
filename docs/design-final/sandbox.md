@@ -30,7 +30,9 @@ adapters/tools-basic/src/grep.rs       with_exec(:44) · run_bounded(:203)
 adapters/tools-basic/src/background.rs start(:462) · start_with_exec(:473) · spawn_sync(:551)
                                               BgEntry(:166) · Doomed(:136) · adopt(:712) · adopt_pid(:744)
 adapters/tools-basic/src/bg_tools.rs   with_exec(:44) · start_with_exec(:93)
-adapters/tools-basic/src/ocr/mod.rs    run_bounded(:167)（第四调用点；固定 &Exec::unsandboxed()，:175）
+adapters/tools-basic/src/ocr/mod.rs    with_exec(:73) · run_bounded(:264)（第四调用点；默认 `unsandboxed`，装配期注入）
+adapters/tools-basic/src/fsop.rs       FsRunner trait · InProcessFsRunner · SandboxFsRunner（`Exec::spawn` 走 `__fsop`）
+apps/ys-agent/src/fsop.rs              隐藏子命令 `__fsop` 的宿主入口（`install_exe` / `installed_exe` / `run`）
 crates/ys-seabox/src/lib.rs            pub fn classify_output(&self, exit_code, blocked, stderr)（:848）
 apps/ys-agent/src/toolset.rs           build_tools_with(:177) · build_tools_using_exec(:218)
                                               build_tools_filtered(:146) · flatten_tools(:231) · merge_hints(:270)
@@ -142,16 +144,20 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
   `Exec` 是参数（`with_exec`），不是 `OnceLock` 全局；`app_loop` 与子表都复用那一份。
 - **权限配置启动后不可变**（硬约束，见 `docs/design.md` §2「安全能力作为可选组件」）：
   权限配置（读写根 / 网络 / 凭据拒绝清单）是启动时定死的一组配置；`/cd`、`bash` 的 `worktree` 入参
-  只改**工作目录**，**不得**重算或替换它。
-  **当前实现不符**（按新定义列作缺口，待改）：
-  - `/cd` 与 `/resume` 走 `install_agent` → `*exec = built.exec`（`app_loop.rs:1982` 一带）：写根
-    随新目录重算 ⇒ 改了权限配置。应改成：`/cd` 只换工具执行位置，写根保持启动时那一份。
-  - `bash` 的 `worktree` 入参走 `Exec::for_workspace`（`launch.rs:344`）：拿树路径再造一份
-    `build_config` ⇒ 同样是运行期重算权限。应改成：启动时确定一份树集合（或一份权限配置），
-    运行期只能在其中选位置。
-  - `git_dirs_outside`（`launch.rs:667`）从 `<ws>/.git` 现读 `gitdir:` 并当写根 —— 指针文件可被
-    模型改写，指向 `/` 时写根变成 `/`（已复现）。**这是绕过（必须修复的安全问题）**：
-    gitdir / commondir 必须由宿主在沙箱外算出，或硬校验其落在受管 worktrees 根 / 主仓 `.git` 之内。
+  只改**工作目录**，**不得**重算或替换它。已落地（`docs/arch/permission-immutability-and-friction/`）：
+  - `/cd` 、`/resume`、`/agent`、技能重扫都**不**再换执行器：`rebuild_agent` 只返回重建出的 `Exec`，
+    只有人敲的 `/sandbox` 采用它（`Ok(built_exec) => self.exec = built_exec`）。
+  - `bash` / `bash_bg` 的 `worktree` 入参**只换 cwd**：`Exec::for_workspace` 已删除，收窄为私有的
+    `with_policy`（只给 `/sandbox` 换档位，写根不变）；受管树落 `<仓库根>/.yushan/worktree/<名>`，
+    树的 gitdir 本就在写根内。
+  - `git_dirs_outside` 已删除（它从 `<ws>/.git` 现读 `gitdir:` 当写根 —— 指针文件可被改写，
+    指向 `/` 时写根变 `/`）；换成**不读文件的路径推导** `derived_repo_root`：cwd 形如
+    `<X>/.yushan/worktree/<名>` 时写根补上 `<X>`。
+  - `ProbeKey` 去掉 `workspace`：换工作区不重探、不重造沙箱。
+  - 宿主 `git` 调用加 `-c core.fsmonitor=false -c core.hooksPath=/dev/null`（仓内 `.git` 可写，
+    模型改得了 `core.fsmonitor` / hooks，宿主 git 不得执行它们）。
+  - 文件类工具（`read`/`write`/`edit`/`ls`/`view_image`）不再在宿主进程里直接 `tokio::fs`：
+    请求交给受沙箱约束的子进程（`ys-agent __fsop`），权限由内核按启动期策略裁决。
 - **`StdioTarget::Piped` 必先 `drop(take_stdin())`**：`spawn_sandbox`（`launch.rs:499`）与
   `spawn_sandbox_sync`（`:398`）都在 spawn 后立刻关掉 stdin 写端，否则子进程读 stdin 挂起
   （`launch.rs:1008`/`:1041` 两条用例夹住）。
@@ -163,8 +169,13 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
   不 panic（`snapshot_env_from`，`:538`）。运行期 `set_var` 的变量进不了沙箱子进程。
 - **超时/中止整组杀**：`bash.rs:436` 的 `terminate` 对 `Child::Plain` 先 `kill_process_group`，沙箱臂
   `kill()` 本身就是整组杀；`Child` 被 drop 时 `Plain` 靠 `kill_on_drop` 兜底。
-- **`ocr` 不在沙箱内**：`ocr/mod.rs:175` 固定传 `&Exec::unsandboxed()`（`run_bounded` 第四调用点，
-  计划的「三处 spawn」之外多出的一处）。
+- **`ocr` 在沙箱内**：`ocr/mod.rs:264` 的 `run_bounded` 第四调用点走 `self.exec`；
+  默认 `unsandboxed`（单测直通），**装配期由 `plugin.rs` 注入同一份 `Exec`**（与 `grep`/`find` 同形）。
+- **文件类工具在子进程里**：`read`/`write`/`edit`/`ls`/`view_image` 经 `FsRunner`（`fsop.rs`）
+  把请求交给 `<current_exe> __fsop <op> <abs> …`（受沙箱约束的子进程），权限由内核按启动期策略裁决。
+  请求走 argv（`spawn` 忽略 `CommandSpec::with_stdin`），大内容（`write` 正文）走临时文件。
+  子进程的退出码是唯一判据（`EXIT_DENIED = 2` / `EXIT_NOT_FOUND = 3`）—— 不靠猜 stderr 文案。
+  未注入 `FsRunner`（测试二进制 / 无沙箱）⇒ 工具保留进程内直通（`InProcessFsRunner`）。
 - **`ys-agent` 不认识 `ys_seabox` 类型**：只经 `ys_tools_basic::Exec` 的 API（`with_exec` / `sandbox()`）。
 - **沙箱用例的前置探针 `sandbox_applicable()`**（`ys_seabox::sandbox_applicable` / `ys_tools_basic::sandbox_applicable`）：
   真跑一次 `sandbox-exec -p '(version 1)(allow default)' /usr/bin/true`，退出码 0 才算可用。
@@ -200,14 +211,15 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 6. **M5 的判别力在 `TMPDIR` 而非 `PATH`**：清空 env 后 macOS `sh` 内建默认 `PATH` 仍非空 ⇒
    `bash.rs:2733` 的用例断言 `PATH`/`HOME`/`TMPDIR` 三者值非空 + `touch "$TMPDIR/x"` 成功，
    真正抓变异的是 `TMPDIR` 空与 `touch` 失败（`design.md` M5 已注明）。
-7. **`ocr` 是计划的「三处 spawn」外的第四处**：`run_bounded` 加尾参后 `ocr/mod.rs:167` 也被迫传 `exec`，
-   但目前固定 `Exec::unsandboxed()`（`ocr` 尚未接 `Exec`）。
+7. **`ocr` 是计划的「三处 spawn」外的第四处**：`run_bounded` 加尾参后 `ocr/mod.rs:264` 也被迫传 `exec`。
+   （原固定 `Exec::unsandboxed()`，已在本轮接上同一份 `Exec`。）
 8. **R7 的 debug 日志未落**：设计风险表写「`detect` 成功后记一条 debug 日志（`sandbox=on policy=rw`）」，
    代码里**没有**这条日志（`grep sandbox=on` 空）；「用了就生效」的可观测性当前只由 M9 单测与 hint 承担。
-9. **测试数（实跑，2026-12-17 macOS arm64）**：`cargo test -p ys-tools-basic` ⇒
-   `338 passed; 0 failed; 0 ignored`（另有 2 条被过滤的文档测试 1+1）；
-   `cargo test -p ys-agent` ⇒ 19 个测试二进制合计 **834 passed / 4 ignored**（含 730 条主 bin 单测）；
-   `cargo test -p ys-seabox --test classify_output_test` ⇒ `6 passed`。
+9. **测试数（实跑，2026-12-29 macOS arm64）**：`cargo test -p ys-tools-basic --lib` ⇒
+   `383 passed; 0 failed; 0 ignored`；`cargo test -p ys-agent --bin ys-agent` ⇒
+   `892 passed; 1 failed`（唯一失败是 `prefix_fingerprint_is_anchored_and_stable` 的父表指纹，
+   已知、待单独处理）；`./scripts/par-test.sh` ⇒ 74 个测试二进制，仅上述 1 条红；
+   workspace 合计 3622 条用例（`cargo test --workspace -- --list`）。
 10. **Linux 侧未实测**：`ys-seabox check`、`/dev/null:rw` 单文件 Landlock 规则是否生效（Landlock 是 path-beneath）
     仍需在 Linux 机器 / CI 上确认；`build_config_linux_has_baseline_and_workspace_rules`（`launch.rs:893`）
     只断言规则集含四锚与权限位，不验内核行为。macOS 侧 `spike.md` 已实测（5/6 步 PASS，Linux 步 SKIP）。

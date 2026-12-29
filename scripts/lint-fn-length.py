@@ -112,6 +112,16 @@ def mask_rust(src: str) -> str:
     return "".join(out)
 
 
+def skip_path(path: Path) -> bool:
+    """跳过构建产物（target）与受管 worktree 副本（`.yushan/worktree/<树名>/…` 整棵）。"""
+    parts = path.parts
+    if "target" in parts:
+        return True
+    return any(
+        parts[i] == ".yushan" and parts[i + 1] == "worktree" for i in range(len(parts) - 1)
+    )
+
+
 def _body_span(masked: str, fn_end: int) -> tuple[int, int] | None:
     """返回函数体的 (左花括号, 右花括号) 位置；无函数体（trait 声明）返回 None。"""
     paren = bracket = 0
@@ -205,6 +215,16 @@ def self_test() -> int:
     if scan_source(padded, 100):
         print("self-test FAIL: 空行/注释行被计入了", file=sys.stderr)
         return 1
+    # 路径排除：`.yushan/worktree` 下的副本跳过，同名「worktree」目录不得误伤
+    skipped = ["crates/x/.yushan/worktree/pr-3/src/a.rs", "target/debug/a.rs"]
+    kept = ["crates/x/src/a.rs", "crates/worktree/src/a.rs", "tmp/worktree/a.rs"]
+    if any(not skip_path(Path(s)) for s in skipped):
+        print(f"self-test FAIL: 应排除未排除 {skipped}", file=sys.stderr)
+        return 1
+    bad = [k for k in kept if skip_path(Path(k))]
+    if bad:
+        print(f"self-test FAIL: 被误排除 {bad}", file=sys.stderr)
+        return 1
     print("self-test OK")
     return 0
 
@@ -228,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         files = [p] if p.is_file() else sorted(p.rglob("*.rs"))
         for f in files:
-            if "target" in f.parts:
+            if skip_path(f):
                 continue
             violations.extend(scan_file(f, args.max))
     violations.sort(key=lambda v: (-v["lines"], v["path"], v["start"]))

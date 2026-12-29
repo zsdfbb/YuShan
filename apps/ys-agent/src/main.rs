@@ -10,6 +10,7 @@ mod debug_log;
 mod detach;
 mod goal;
 mod goal_state;
+mod fsop;
 mod help;
 mod init;
 mod logging;
@@ -115,6 +116,8 @@ enum Mode {
     Version,
     /// `init`：生成 / 补齐 `config.toml`（只补缺失键，不覆盖已有值）；默认启动流程**不**执行。
     Init,
+    /// 隐藏子命令 `__fsop`：受沙箱约束的文件操作执行者（参数见 `ys_tools_basic::fsop` 模块头）。
+    FsOp(Vec<String>),
 }
 
 /// 启动期会话形态。
@@ -446,6 +449,19 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     };
 
     match first {
+        // 隐藏子命令：参数原样交给 `fsop::run`（不做任何 flag 解析），不读配置、不建 runtime。
+        "__fsop" => Ok(Args {
+            mode: Mode::FsOp(rest[1..].to_vec()),
+            stats: false,
+            debug: false,
+            resume: Resume::New,
+            agent: None,
+            no_sandbox: false,
+            config: head.config.clone(),
+            channel: None,
+            model: None,
+            worktree: None,
+        }),
         "help" | "--help" | "-h" => Ok(Args {
             mode: Mode::Help,
             stats: false,
@@ -3598,6 +3614,7 @@ fn print_early_mode(mode: &Mode, config: Option<&Path>) {
                 }
             }
         }
+        Mode::FsOp(args) => crate::fsop::run(args),
         _ => {}
     }
 }
@@ -4063,7 +4080,6 @@ fn init_startup_paths_and_config(
             logging::LogDirSource::Default
         },
     );
-    worktree::set_worktrees_root(paths.worktrees.clone());
     // 画像落点随 `--config` 派生（与其它落点同源）；未设 `--config` 时它也是 `~/.yushan/USER.md`。
     config::set_user_profile_path(paths.user_profile.clone());
     let channel = config::normalize_channel(args.channel.as_deref());
@@ -4085,6 +4101,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args(&argv)?;
 
     print_early_mode(&args.mode, args.config.as_deref());
+
+    // 登记本可执行文件：文件类工具的 `__fsop` 子进程就是它（未登记就不注入，保留进程内直通）。
+    if let Ok(exe) = std::env::current_exe() {
+        crate::fsop::install_exe(exe);
+    }
 
     let (paths, channel, mut config) = init_startup_paths_and_config(&args)?;
 
@@ -4242,6 +4263,7 @@ fn dispatch_mode(
         }
         Mode::Version => unreachable!("Version 已由 main 提前处理，不应到达此处"),
         Mode::Init => unreachable!("Init 已由 main 提前处理，不应到达此处"),
+        Mode::FsOp(_) => unreachable!("FsOp 已由 main 提前处理，不应到达此处"),
     }
     Ok(())
 }
@@ -4653,6 +4675,27 @@ mod tests {
         assert_eq!(
             parse_args(&s(&["--debug", "--version"])).unwrap().mode,
             Mode::Version
+        );
+    }
+
+    /// 隐藏子命令 `__fsop`：参数原样进 `Mode::FsOp`，不被 flag 扫描或子命令解析吃掉。
+    #[test]
+    fn parse_fsop_subcommand_keeps_its_argv() {
+        let args = parse_args(&s(&["__fsop", "read", "/abs/a.txt"])).unwrap();
+        assert_eq!(
+            args.mode,
+            Mode::FsOp(vec!["read".into(), "/abs/a.txt".into()])
+        );
+        // 参数里带 `-` 开头的东西也不得被当成 flag。
+        let args = parse_args(&s(&["__fsop", "head", "/abs/a.txt", "-1"])).unwrap();
+        assert_eq!(
+            args.mode,
+            Mode::FsOp(vec!["head".into(), "/abs/a.txt".into(), "-1".into()])
+        );
+        // 非首位置不得当成子命令（`-p` 的任务文本可以包含它）。
+        assert_eq!(
+            parse_args(&s(&["-p", "__fsop read"])).unwrap().mode,
+            Mode::Print("__fsop read".into())
         );
     }
 

@@ -26,6 +26,8 @@
 #   它改的是仓库 git 配置，与装二进制无关，各自单独跑。
 # - 可重复执行：构建走 cargo 增量（第二次起只重链），安装用 临时文件 + `mv` 原子替换。
 # - 二进制名 = crate 名，都带 `ys-` 前缀；目录名不带，故 NAME（目录）与 BIN（产物）分开。
+# - `ys-agent` 目标顺带构建安装 `ys-seabox`（独立 CLI crate，给其他服务用；
+#   `ys-agent` 自己走库，不 fork 它）—— `EXTRA_BINS` 字段。
 # - `hooks` 不参与构建：写 git 配置而非拷文件。
 # - **构建依赖缺了就装，可选依赖默认只报告**：Debian/Ubuntu 上缺
 #   `build-essential` / `pkg-config` / `libssl-dev` 时自动 `apt-get install`
@@ -73,11 +75,14 @@ set_target() {
     case "$1" in
         ys-agent)
             NAME="ys-agent"; BIN="ys-agent"; AGENT_BIN=""
+            # `ys-seabox` 是独立 CLI crate（给其他服务用），随 ys-agent 一起装（设计 D12）。
+            EXTRA_BINS="ys-seabox"
             STATE_DIR=".yushan"
             NEXT_CODING=1
             ;;
         weixin-channel)
             NAME="weixin-channel"; BIN="ys-weixin-channel"; AGENT_BIN="ys-agent"
+            EXTRA_BINS=""
             STATE_DIR=".ys-weixin-channel"
             NEXT_CODING=0
             ;;
@@ -143,16 +148,19 @@ has_binary_target() {
 
 # ---- 卸载：只删二进制，不碰状态目录（会话 / 凭证 / skill 属用户数据）------------
 uninstall_binary() {
-    if [ -f "$DEST/$BIN" ]; then
-        if [ "$DRY_RUN" -eq 1 ]; then
-            say "将删除：$DEST/$BIN"
+    local b
+    for b in "$BIN" $EXTRA_BINS; do
+        if [ -f "$DEST/$b" ]; then
+            if [ "$DRY_RUN" -eq 1 ]; then
+                say "将删除：$DEST/$b"
+            else
+                rm -f "$DEST/$b"
+                say "已删除：$DEST/$b"
+            fi
         else
-            rm -f "$DEST/$BIN"
-            say "已删除：$DEST/$BIN"
+            say "$DEST/$b 不存在，无需卸载"
         fi
-    else
-        say "$DEST/$BIN 不存在，无需卸载"
-    fi
+    done
     say "（未改动 ~/${STATE_DIR}：用户数据保留）"
 }
 
@@ -378,7 +386,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
     for t in "${TARGETS[@]}"; do
         case "$t" in
             hooks)  say "将设置 git 配置 core.hooksPath = scripts/git-hooks" ;;
-            *)      set_target "$t"; say "将构建并安装 $DEST/$BIN" ;;
+            *)      set_target "$t"
+                    say "将构建并安装 $DEST/$BIN"; for x in $EXTRA_BINS; do say "将构建并安装 $DEST/$x"; done ;;
         esac
     done
     say ""
@@ -401,28 +410,34 @@ install_binary() {
     printf '    版本   : %s\n' "${VERSION:-未知}"
 
     # 走仓库的统一入口（AGENTS.md：不要裸 cargo build）：它按需清理 debug 增量垃圾。
+    local pkgs=(-p "$BIN")
+    local x
+    for x in $EXTRA_BINS; do pkgs+=(-p "$x"); done
     step "构建 release（首次全量编译约 2~5 分钟）"
     if [ -x "$ROOT/scripts/cargo-build.sh" ]; then
-        ( cd "$ROOT" && ./scripts/cargo-build.sh build --release --locked -p "$BIN" )
+        ( cd "$ROOT" && ./scripts/cargo-build.sh build --release --locked "${pkgs[@]}" )
     else
-        ( cd "$ROOT" && cargo build --release --locked -p "$BIN" )
+        ( cd "$ROOT" && cargo build --release --locked "${pkgs[@]}" )
     fi
 
-    local built="$ROOT/target/release/$BIN"
-    [ -x "$built" ] || die "构建结束但找不到 $built"
+    local b
+    for b in "$BIN" $EXTRA_BINS; do
+        local built="$ROOT/target/release/$b"
+        [ -x "$built" ] || die "构建结束但找不到 $built"
 
-    # 临时文件 + mv：正在运行的旧二进制也能被替换。
-    step "安装到 $DEST"
-    mkdir -p "$DEST"
-    TMPFILE="$DEST/.$BIN.tmp.$$"
-    cp "$built" "$TMPFILE"
-    chmod 755 "$TMPFILE"
-    mv -f "$TMPFILE" "$DEST/$BIN"
-    TMPFILE=""
+        # 临时文件 + mv：正在运行的旧二进制也能被替换。
+        step "安装 $b 到 $DEST"
+        mkdir -p "$DEST"
+        TMPFILE="$DEST/.$b.tmp.$$"
+        cp "$built" "$TMPFILE"
+        chmod 755 "$TMPFILE"
+        mv -f "$TMPFILE" "$DEST/$b"
+        TMPFILE=""
 
-    # 自检：`--help` 不联网、不读状态文件，适合做冒烟测试。
-    "$DEST/$BIN" --help >/dev/null || die "$DEST/$BIN 自检失败（--help 未正常退出）"
-    printf '    已安装：%s\n' "$DEST/$BIN"
+        # 自检：`--help` 不联网、不读状态文件，适合做冒烟测试。
+        "$DEST/$b" --help >/dev/null || die "$DEST/$b 自检失败（--help 未正常退出）"
+        printf '    已安装：%s\n' "$DEST/$b"
+    done
 }
 
 # git 钩子不走二进制安装那条路：装的是 `core.hooksPath`，不构建也不拷文件。

@@ -12,5 +12,9 @@ case "${1:-}" in
   *) exec "$@" ;;
 esac
 tmp="$repo/tmp"
-mkdir -p "$tmp/tmpdir" "$tmp/outside"
+if ! mkdir -p "$tmp/tmpdir" "$tmp/outside" 2>/dev/null; then
+  tmp=${TMPDIR:-/tmp}/yushan-test-$$
+  mkdir -p "$tmp/tmpdir" "$tmp/outside"
+  echo "test-runner: 仓库内 $repo/tmp 不可建，回退到 $tmp" >&2
+fi
 TMPDIR="$tmp/tmpdir" GIT_CEILING_DIRECTORIES="$tmp" exec "$@"

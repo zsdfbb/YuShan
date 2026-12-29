@@ -1,26 +1,36 @@
-//! `ls` —— 列目录：纯 Rust 不起子进程，`read_dir` 边读边计数，超 [`SCAN_CAP`] 即停（防超大目录无界读）。
+//! `ls` —— 列目录：一次 `read_dir` 扫描到 [`SCAN_CAP`] 即停（防超大目录无界读），渲染全在调用方。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use ys_core::ToolResult;
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec, append_notices};
 
+use crate::fsop::{FsRunner, InProcessFsRunner, SCAN_CAP};
 use crate::workspace_path::{absolute_notice, attach_notice};
 
 /// 一次调用返回的条目数上限（可被 `limit` 覆盖）。
 const DEFAULT_LIMIT: usize = 500;
 
-/// `read_dir` 的条数扫描上限（防超大目录无界读）。
-const SCAN_CAP: usize = 20_000;
-
 pub struct LsTool {
     workspace: PathBuf,
+    /// 文件操作执行者（默认进程内直通；装配处注入沙箱版）。
+    fs: Arc<dyn FsRunner>,
 }
 
 impl LsTool {
     pub fn new(workspace: PathBuf) -> Self {
-        Self { workspace }
+        Self {
+            workspace,
+            fs: Arc::new(InProcessFsRunner),
+        }
+    }
+
+    /// 注入执行者 —— 沙箱可用时列目录走子进程，由内核裁决权限。
+    pub fn with_fs_runner(mut self, fs: Arc<dyn FsRunner>) -> Self {
+        self.fs = fs;
+        self
     }
 }
 
@@ -55,27 +65,29 @@ impl Tool for LsTool {
         let dir = self.workspace.join(path);
 
         // 路径不存在 / 不是目录：**模型可见的错误结果**（不是基础设施失败），应由模型自己改正。
-        let meta = match tokio::fs::metadata(&dir).await {
+        let meta = match self.fs.stat(&dir).await {
             Ok(meta) => meta,
-            Err(e) => {
+            Err(crate::fsop::FsError::Denied(msg)) => return Err(ToolError::PermissionDenied(msg)),
+            Err(crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg)) => {
                 return Ok(attach_notice(
-                    error_result(format!("路径不存在：{}（{e}）", dir.display())),
+                    error_result(format!("路径不存在：{}（{msg}）", dir.display())),
                     path_notice.as_deref(),
                 ));
             }
         };
-        if !meta.is_dir() {
+        if !meta.is_dir {
             return Ok(attach_notice(
                 error_result(format!("不是目录：{}", dir.display())),
                 path_notice.as_deref(),
             ));
         }
 
-        let (mut entries, scan_capped) = match read_entries(&dir).await {
+        let (mut entries, scan_capped) = match self.fs.list(&dir).await {
             Ok(entries) => entries,
-            Err(e) => {
+            Err(crate::fsop::FsError::Denied(msg)) => return Err(ToolError::PermissionDenied(msg)),
+            Err(crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg)) => {
                 return Ok(attach_notice(
-                    error_result(format!("无法读取目录 {}：{e}", dir.display())),
+                    error_result(format!("无法读取目录 {}：{msg}", dir.display())),
                     path_notice.as_deref(),
                 ));
             }
@@ -137,38 +149,6 @@ impl Tool for LsTool {
     }
 }
 
-/// 一个目录项的名字 + 是否目录。
-struct Entry {
-    name: String,
-    is_dir: bool,
-}
-
-/// 读目录项，到 [`SCAN_CAP`] 即停；取不到类型的条目跳过（不因一个坏条目让整次列举失败）。
-async fn read_entries(dir: &Path) -> std::io::Result<(Vec<Entry>, bool)> {
-    let mut rd = tokio::fs::read_dir(dir).await?;
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut capped = false;
-
-    while let Some(entry) = rd.next_entry().await? {
-        if entries.len() >= SCAN_CAP {
-            capped = true;
-            break;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let is_dir = match entry.file_type().await {
-            Ok(file_type) if file_type.is_symlink() => tokio::fs::metadata(entry.path())
-                .await
-                .map(|meta| meta.is_dir())
-                .unwrap_or(false),
-            Ok(file_type) => file_type.is_dir(),
-            Err(_) => continue,
-        };
-        entries.push(Entry { name, is_dir });
-    }
-
-    Ok((entries, capped))
-}
-
 /// 模型可见的错误结果（`is_error = true`，不是 `Err`）。
 fn error_result(content: String) -> ToolResult {
     ToolResult::text(content, true)
@@ -177,6 +157,7 @@ fn error_result(content: String) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use crate::test_support::{brief, ctx, guarded, test_dir};
 
     /// 调用 + **挂起护栏**（不返回 = panic，而非测试挂死）。

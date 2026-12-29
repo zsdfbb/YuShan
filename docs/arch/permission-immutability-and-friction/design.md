@@ -315,11 +315,12 @@ input.worktree 存在？
    ⇒ 改后：不造（树在写根内）         ✓
 ```
 
-**缓存键要改**：`ProbeKey` 现为 `(workspace, 档位, 覆盖, 凭据)`（`assembly.rs:129`、`:456`）——
-键里的 workspace 使 `/cd` 必 cache miss。改后键 = `(启动期写根, 档位, 覆盖, 凭据)`；
-同时把 `Probe.worktrees` 从「按 workspace 派生」改成「按启动期写根派生」（`toolset.rs:217`/`:242`）。
-**`/sandbox` 仍会重建 `Exec`**（人敲的命令，P1 允许），但重建时传的写根不得是 `config.cwd`
-（今天 `handle_set_sandbox` 把 `config.cwd` 传给 `rebuild_agent`，`app_loop.rs:1200`）。
+**缓存键已改**（落地形态）：`ProbeKey` 现为 `(workspace, 档位, 覆盖, 凭据)`（`assembly.rs:129`）——
+键里的 workspace 使 `/cd` 必 cache miss。**改后直接去掉 workspace 那一项**，只剩
+`(档位, 覆盖, 凭据)`：写根是启动期定死那一份，换目录既不用重探也不该重造沙箱。
+**`/sandbox` 仍会重建 `Exec`**（人敲的命令，P1 允许）：`rebuild_agent` 改返回重建出的
+`Exec`，只有 `/sandbox` 采用它（`Ok(built_exec) => self.exec = built_exec`），
+`/cd`、`/resume`、`/agent`、技能重扫一律丢弃。
 
 ### 3.7 一次文件工具调用（子进程路线）
 

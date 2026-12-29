@@ -399,6 +399,8 @@ fn grep_argv(
     for dir in EXCLUDED_DIRS {
         argv.push(format!("--exclude-dir={dir}"));
     }
+    // 受管树落在仓内（`.yushan/worktree/`）：按 basename 排除 `worktree` 会误伤同名目录 ⇒ 只排精确路径。
+    argv.push("--exclude=*/.yushan/worktree/*".into());
     if let Some(g) = glob {
         argv.push(format!("--include={g}"));
     }
@@ -1558,6 +1560,38 @@ mod tests {
         assert!(
             ctx_lines <= MAX_CONTEXT,
             "后置 context 行数必须 ≤ {MAX_CONTEXT}，实际 {ctx_lines}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 降级路径精确排除受管树（`.yushan/worktree/`），且**不**误伤同名 `worktree` 目录。
+    #[tokio::test]
+    async fn test_grep_posix_excludes_managed_worktree_only() {
+        let dir = test_dir("grep_posix_worktree");
+        std::fs::create_dir_all(dir.join(".yushan/worktree/pr-3")).unwrap();
+        std::fs::create_dir_all(dir.join(".yushan/skills")).unwrap();
+        std::fs::create_dir_all(dir.join("worktree")).unwrap();
+        std::fs::write(dir.join(".yushan/worktree/pr-3/a.txt"), "NEEDLE\n").unwrap();
+        std::fs::write(dir.join(".yushan/skills/b.txt"), "NEEDLE\n").unwrap();
+        std::fs::write(dir.join("worktree/c.txt"), "NEEDLE\n").unwrap();
+
+        let result = call(&posix_tool(&dir), json!({ "pattern": "NEEDLE" })).await;
+
+        assert!(
+            !result.content.contains(".yushan/worktree/"),
+            "受管树必须被排除：{}",
+            brief(&result.content)
+        );
+        assert!(
+            result.content.contains(".yushan/skills/b.txt"),
+            "`.yushan/` 下非树目录不得被连坐：{}",
+            brief(&result.content)
+        );
+        assert!(
+            result.content.contains("worktree/c.txt"),
+            "同名 `worktree` 目录不得被误伤：{}",
+            brief(&result.content)
         );
 
         let _ = std::fs::remove_dir_all(&dir);

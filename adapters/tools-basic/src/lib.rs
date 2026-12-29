@@ -5,6 +5,7 @@ pub mod bg_tools;
 pub mod edit;
 pub mod exec;
 pub mod find;
+pub mod fsop;
 pub mod grep;
 pub mod launch;
 pub mod ls;
@@ -24,6 +25,7 @@ pub use bg_output::render_completion;
 pub use bg_tools::BashBgTool;
 pub use edit::EditTool;
 pub use find::FindTool;
+pub use fsop::{FsError, FsRunner, InProcessFsRunner, SandboxFsRunner};
 pub use grep::GrepTool;
 pub use launch::{Child, Exec, SandboxPolicy, SpawnSpec, StdioTarget, resolve_policy, sandbox_applicable};
 #[cfg(feature = "sandbox")]

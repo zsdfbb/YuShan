@@ -8,7 +8,7 @@
 ## 一句话
 
 `ys-agent worktree {create, attach, list, remove}` —— 一个需求 = 一棵 git 工作树，
-安置在 ys 自己的目录下（`~/.yushan/worktrees/`）。`list` / `remove` 是 `git worktree` 的薄包装；
+安置在**仓库内**（`<repo>/.yushan/worktree/<name>`）。`list` / `remove` 是 `git worktree` 的薄包装；
 **`create` = 建树 + 以新树为工作区启动**，**`attach` = 启动（或 resume）时绑定到既有树**
 —— 两者共用同一注入点与同一套尾部 flag。无工具、无斜杠命令、无中途切换、无 IPC。
 
@@ -24,14 +24,14 @@ crates/ys-session/src/meta.rs           SessionMeta.workspace: Option<PathBuf>�
 apps/ys-agent/tests/worktree_cli.rs 子进程 e2e（真起 git 仓）
 ```
 
-**落点是嵌套目录** `<worktrees_dir>/<仓库的 HOME 相对路径，逐分量作目录>/<name>/`
-（`~/Develop/YuShan` + `feat` ⇒ `~/.yushan/worktrees/Develop/YuShan/feat/`，`worktree.rs:155-186`）。
-逐分量**嵌套**（而非拼成单个目录名）使 `~/a/b` 与 `~/a-b` 落点不同、`list` 不互相串台；
-`list` 用 `path.parent() == <base>` 精确比对筛出本仓子树下的条目（`worktree.rs:358-361`）。
-`worktrees_dir` 由 `[paths].worktrees`（或 `--config` 父目录派生）决定，默认 `$HOME/.yushan/worktrees`，无 HOME 时回退到
-**绝对**临时目录（相对路径会解析到 CWD = 用户仓库，把树建进仓内，`worktree.rs:107-125`）。
-主仓根取 `git rev-parse --git-common-dir` 的**父目录**，**不是** `--show-toplevel`（后者在
-linked worktree 内返回**树根**，派生落点会多一层错名，`worktree.rs:216-244`）。
+**落点是仓内嵌套目录** `<repo>/.yushan/worktree/<name>/`（`worktree.rs:88-96`）。
+树进仓后「模型能写的地方」就是一个仓库根，写根不再随目录变（P1：权限配置启动期定死）。
+`create` 成功后向 `.git/info/exclude` 幂等追一行 `.yushan/worktree/`（不进 `.gitignore`）。
+落点与 exclude 写入前都过软链校验（`.yushan` / `.yushan/worktree` 指向外部 ⇒ 报错，不建到仓外）。
+宿主 `git` 调用一律加 `-c core.fsmonitor=false -c core.hooksPath=/dev/null`：
+`.git` 在写根内、模型改得了 `core.fsmonitor` 与 hooks，宿主 git 不得执行它们。
+主仓根取 `git rev-parse --git-common-dir` 的**父目录**（`--show-toplevel` 在 linked worktree 内
+会返回树根，派生写根会多一层错名，`worktree.rs:173-206`）。
 
 `AgentFactory`（`assembly.rs:46-132`）冻结**工作区无关**的量（`WebConfig` / `RunLimits` / skill
 `Catalogue` / `SubagentsDir` / 子预算），`build(workspace)` 只把工作区作入参，**启动路径与会话内
@@ -64,25 +64,31 @@ linked worktree 内返回**树根**，派生落点会多一层错名，`worktree
    实测 git 2.54 下 linked worktree **不读** `<gitdir>/info/exclude`，软链会把树弄脏、`remove` 需
    `--force` 才能过。消解只有两条路 —— 改**用户仓库 common config**（`extensions.worktreeConfig` +
    `core.excludesFile`）或保留 `--force` 销毁路径 —— **两者皆否决**。实际形态：`create` **只做
-   `git worktree add`，不建任何软链**（`worktree.rs:246-294`）；项目级 `.yushan/` 在树内**不可见**，
-   `attach` 成功后若主仓有 `.yushan/`（目录存在即可）则向 stderr 打缺失警告（`main.rs:1532-1541`）。
-2. **落点从扁平改嵌套**。设计计划的落点是单目录名 `<仓库路径，`/`→`-`>-<name>``
-   （`~/Develop/YuShan` + `feat` ⇒ `Develop-YuShan-feat`）；实际改为逐分量嵌套
-   （`Develop/YuShan/feat`，`worktree.rs:155-186`）。理由（深审 P2-1）：扁平拼接下 `~/a/b` 与 `~/a-b`
-   会撞同一落点、`list` 串台。
-3. **显式 `--force` 销毁路径**（原「`--force` 分支整体删除」被推翻）。设计稿在 `remove` 的脏则拒删路径上留 `--force` 退路；深审 P1-2 指出原守卫按**文件名字符串**判，在跟踪 `.yushan/` 的仓库会**误删真实改动**，故当时整块删除。现改为显式选项：`parse_worktree_remove` 只接受 `<name> [--force]`（`--force` 可在名字前后），`worktree::remove(repo, name, force)` 仅在 `force == true` 时给 `git worktree remove` 加 `--force`；不带选项仍是干净的薄包装、脏则拒删，分支永不删。
-4. **「会话内 `/resume` 重建 Agent」被加入**（用户要求）。设计稿断言「工作区运行期不变、退出行不需要
+   `git worktree add`，不建任何软链**（`worktree.rs:221-235`）；项目级 `.yushan/` 在树内**不可见**，
+   `has_project_config` 看主仓的 `.yushan/skills` 或 `.yushan/SYSTEM.md`（不再只看目录存在 ——
+   建树必会造出 `.yushan/worktree`），`attach` 成功且为假时向 stderr 打缺失警告。
+2. **落点从「仓外嵌套」改为「仓内」**（`docs/arch/permission-immutability-and-friction/`）。
+   原先是 `<worktrees_dir>/<仓库 HOME 相对路径>/<name>/`（默认 `~/.yushan/worktrees`）；现在一律
+   `<repo>/.yushan/worktree/<name>/`，`worktrees_dir()` / `repo_components()` / `WORKTREES_ROOT` 已删
+   （`[paths].worktrees` 键仍可解析，但不再影响落点）。理由：权限配置启动期定死（P1）⇒ 写根就得
+   是一个稳定容器；树在仓外时「进树」必换写根。
+3. **`remove` 默认带 `--force`**（推翻原「脏则拒删」）。脏树/`locked` 树删不掉等于永远占盘；
+   现在 `worktree::remove` 固定先试 `--force`，不行再 `-f -f`，仍不行则过软链校验后
+   `remove_dir_all` + `git worktree prune` 兜底。分支永不删。
+4. **`remove` 的 `--force` 选项仍在**（与第 3 条并存）：`parse_worktree_remove` 仍接受 `<name> [--force]`
+   （未知 flag / 缺名 / 多参仍报错），只是调用方不再靠它才能删脏树。
+5. **「会话内 `/resume` 重建 Agent」被加入**（用户要求）。设计稿断言「工作区运行期不变、退出行不需要
    `SessionPathHandle` 式快照」—— **已被推翻**。故新增 `assembly.rs::AgentFactory` +
    `app_loop::WorktreeHandle` + `apply_resumed_workspace`（见上「三个时机」第三行）。
-5. **`SessionMeta` 加了 `workspace: Option<PathBuf>`**（`meta.rs:53-58`，`#[serde(default)]`）。这是本轮
+6. **`SessionMeta` 加了 `workspace: Option<PathBuf>`**（`meta.rs:53-58`，`#[serde(default)]`）。这是本轮
    **唯一触碰核心 crate**（`ys-session`）之处；`#[serde(default)]` 是回写兼容契约 —— 早期首行无此键
    ⇒ `None`，仍可反序列化（`meta.rs:79-99`）。回合末由 `finalize_turn_meta` 写穿（`main.rs:664-666`）。
-6. **无参 `attach` 不是交互式列表选取**。设计稿把它类比 `--resume` 无参 `Resume::Pick`；实际是
+7. **无参 `attach` 不是交互式列表选取**。设计稿把它类比 `--resume` 无参 `Resume::Pick`；实际是
    「**恰一棵**则自动用它，0 棵 / 多棵都报 `NoAttachTarget`（多棵时逐行列出候选）」
    （`resolve_attach_target`，`main.rs:1387-1416`）。`NoAttachTarget` 是 `WorktreeError` 的**第 6 个变体**
    （设计 §5.2 只列了 5 个），刻意不复用 `NotFound`（后者外壳会拼出无意义的 `create <提示>` 退路，
    `worktree.rs:50-54`）。
-7. **`create` 建完即启动（U6）**。设计稿让 `create` 成功后提示「下一步：`worktree attach <name>`」
+8. **`create` 建完即启动（U6）**。设计稿让 `create` 成功后提示「下一步：`worktree attach <name>`」
    再早退；实际改为**建树后直接以新树为工作区启动**。落点：`parse_worktree` 的 `create` / `attach`
    合并为 `parse_worktree_binding`（按动词名分派，共用 `parse_mode_tail`）；`parse_mode_tail` 与顶层共用
   表驱动的 `scan_flags`（`FLAG_TABLE` 为唯一真值，白名单不再硬编码）；
@@ -125,19 +131,24 @@ linked worktree 内返回**树根**，派生落点会多一层错名，`worktree
 
 ## 测试现状
 
-- **全量**：`cargo test --workspace` ⇒ **1109 passed / 0 failed / 9 ignored**。
-- `tests/worktree_cli.rs`：**19 用例**（子进程 e2e，真起临时 git 仓）—— N1 建树+分支、N2 免起名唯一、
-  N3 非 git 硬失败、N4 非法名、N5 list、N6 remove 留分支/脏则拒删、F1 干净树直接 remove、N8 attach 降级
+- **全量**（2026-12-29）：`./scripts/par-test.sh` ⇒ 74 个测试二进制、3622 条用例；
+  唯一红的是 `toolset::tests::prefix_fingerprint_is_anchored_and_stable` 的父表指纹
+  （已知、待单独处理）。
+- `tests/worktree_cli.rs`：**20 用例**（子进程 e2e，真起临时 git 仓）—— N1 建树+分支、N2 免起名唯一、
+  N3 非 git 硬失败、N4 非法名、N5 list、N6 remove 留分支、F1 干净树直接 remove、N8 attach 降级
   不 panic、N9 退出行、A1 项目配置缺失警告、U3 四条（恢复到记录树 / 记录树失效 / 显式绑定优先）、
   U5-4a 陈旧登记 prune 副作用、U5-4b 树内取主仓根、U5-4c 无参 attach 的 0 棵 / 2 棵候选提示、
   U6 两条（`create -p` 真在新树里跑回合 —— 断言**请求体的系统提示**里 `Current working directory`
-  就是新树；非终端 `create` 保持 headless 且不走到模型装配）。
+  就是新树；非终端 `create` 保持 headless 且不走到模型装配）、`remove` 脏树/`locked` 树均能删掉
+  （M6）、落点落仓内且不进 `git status`（M1/M2）。
   用例全部经 **per-child env 注入**（不碰父进程 env），并套 60s `CHILD_TIMEOUT`（挂起即失败）。
 - `app_loop.rs`：**5 条会话内 `/resume` 工作区用例**（`resume_switches_to_recorded_workspace_consistently`
   / `..._missing_recorded_workspace_keeps_current` / `..._without_recorded_workspace_returns_to_shared`
   / `..._without_workspace_stays_in_shared_silently` / `..._same_recorded_workspace_is_a_noop`）。
-- `worktree.rs`：**7 条内联单测**（`auto_name` 唯一性、`validate_name`、`path_for` 嵌套与 `a/b`≠`a-b`、
-  `worktrees_dir` 绝对兜底、`attach_target`、`is_stale_registration`、错误 `Display`）。
+- `worktree.rs`：**12 条内联单测**（`auto_name` 唯一性、`validate_name`、`path_for` 落仓内且不含 HOME、
+  `create_excludes_tree_from_repo_status`（幂等）、`remove_frees_dirty_and_locked_trees`、
+  `host_git_never_runs_repo_config_fsmonitor`、`symlinked_worktree_parent_is_rejected`、
+  `attach_target`、`is_stale_registration`、`create_error_hint_*`、`a_git_init_…`、错误 `Display`）。
 - `assembly.rs`：1 条（同一工厂两个工作区 ⇒ 工具表恒 10 元而 `fixed_prompt_tokens` 随 cwd 变）。
 - `meta.rs`：**1 条向后兼容用例**（无 `workspace` 键的旧首行仍可反序列化 ⇒ `None`）。
 

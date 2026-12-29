@@ -125,8 +125,9 @@ pub struct AgentFactory {
     probe_cache: Mutex<HashMap<ProbeKey, toolset::Probe>>,
 }
 
-/// 探测缓存的键：工作区 + 沙箱配置键 + CLI 覆盖档位 + 凭据拒绝清单四者决定执行器与沙箱提示。
-type ProbeKey = (PathBuf, Option<String>, Option<String>, Option<Vec<String>>);
+/// 探测缓存的键：沙箱配置键 + CLI 覆盖档位 + 凭据拒绝清单三者决定执行器与沙箱提示。
+/// **不含工作区**：写根是启动期定死的那份，`/cd` 换目录不应重探也不能重造沙箱。
+type ProbeKey = (Option<String>, Option<String>, Option<Vec<String>>);
 
 /// [`AgentFactory::build`] 的产物：`agent` 交运行时；`subagent` 交 `app_loop`；`limits` / `hint` 供启动期提示。
 pub struct BuiltAgent {
@@ -451,10 +452,9 @@ impl AgentFactory {
         self.cached_probe(workspace, opts)
     }
 
-    /// 取缓存的探测结果（未命中则现探并记下）：键 = 工作区 + 两个沙箱选择键。
+    /// 取缓存的探测结果（未命中则现探并记下）：键 = 两个沙箱选择键 + 凭据清单（无工作区）。
     fn cached_probe(&self, workspace: &Path, opts: &toolset::ToolOpts<'_>) -> toolset::Probe {
         let key: ProbeKey = (
-            workspace.to_path_buf(),
             opts.sandbox.map(str::to_owned),
             opts.sandbox_override.clone(),
             opts.credentials.map(|paths| paths.to_vec()),
@@ -563,7 +563,10 @@ impl AgentFactory {
                     workspace.to_path_buf(),
                     context.session().clone(),
                 )
-                .with_exec(exec.clone()),
+                .with_exec(exec.clone())
+                .with_worktrees(Arc::new(
+                    crate::worktree_resolver::HostWorktrees::new(workspace.to_path_buf()),
+                )),
             ));
         }
         // **追加顺序是契约**：`subagent_async` 必须排在 `bash_bg` **之后**，追加段只能往后长 —— 子表仍是父表 JSON 的字节前缀。
@@ -1245,6 +1248,25 @@ mod tests {
         let _ = f.probe_for(&base, &opts);
         assert_eq!(f.probe_cache.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **M3（写根不变）**：换个工作区不新增缓存项 —— 键里没有工作区 ⇒ `/cd` 不会重探、也不会重造沙箱。
+    #[test]
+    fn probe_cache_does_not_grow_across_workspaces() {
+        let _guard = crate::test_env::env_lock();
+        let a = unique_dir("probe_ws_a");
+        let b = unique_dir("probe_ws_b");
+        let f = factory(&a);
+        let opts = f.probe_opts(None, None, None);
+        let _ = f.probe_for(&a, &opts);
+        let _ = f.probe_for(&b, &opts);
+        assert_eq!(
+            f.probe_cache.lock().unwrap().len(),
+            1,
+            "换工作区不得新增探测缓存项（键里没有工作区）"
+        );
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     /// **M2**：插件折表路径（`build_role_with_plugins`）与同步路径（`build_role`）的两表 JSON 逐字节相同。

@@ -1,11 +1,13 @@
 //! `view_image` 工具：只读文件头嗅探格式与尺寸，把**引用**交给适配器（像素读取与 base64 只在出站时发生）。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use ys_core::{ImageDetail, MediaAttachment, ToolResult, sniff_image};
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec};
 
+use crate::fsop::{FsRunner, InProcessFsRunner};
 use crate::workspace_path::{absolute_notice, attach_notice};
 
 /// 嗅探时最多读的文件头字节数；六种格式的尺寸字段都在前 64 字节内，取 256 KiB 作宽裕上界。
@@ -24,6 +26,8 @@ const DETAIL_VALUES: [&str; 2] = ["high", "original"];
 
 pub struct ViewImageTool {
     workspace: PathBuf,
+    /// 文件操作执行者（默认进程内直通；装配处注入沙箱版）。
+    fs: Arc<dyn FsRunner>,
 }
 
 impl ViewImageTool {
@@ -33,8 +37,17 @@ impl ViewImageTool {
         self
     }
 
+    /// 注入执行者 —— 沙箱可用时取元数据与读文件头走子进程，由内核裁决权限。
+    pub fn with_fs_runner(mut self, fs: Arc<dyn FsRunner>) -> Self {
+        self.fs = fs;
+        self
+    }
+
     fn new_with(workspace: PathBuf) -> Self {
-        Self { workspace }
+        Self {
+            workspace,
+            fs: Arc::new(InProcessFsRunner),
+        }
     }
 }
 
@@ -93,36 +106,38 @@ impl Tool for ViewImageTool {
         let path = resolve(&self.workspace, raw);
         let path_notice = absolute_notice("view_image", raw, &self.workspace);
 
-        let meta = match std::fs::metadata(&path) {
+        let meta = match self.fs.stat(&path).await {
             Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(crate::fsop::FsError::Denied(msg)) => return Err(ToolError::PermissionDenied(msg)),
+            Err(crate::fsop::FsError::NotFound(_)) => {
                 return Ok(failure(format!(
                     "view_image: 找不到图片：{}",
                     path.display()
                 )));
             }
-            Err(e) => {
+            Err(crate::fsop::FsError::Other(msg)) => {
                 return Ok(failure(format!(
-                    "view_image: 无法访问 {}：{e}",
+                    "view_image: 无法访问 {}：{msg}",
                     path.display()
                 )));
             }
         };
         // `metadata` 跟随符号链接 ⇒ 指向目录的链接也归入「不是常规文件」，与用户直觉一致。
-        if !meta.is_file() {
+        if !meta.is_file {
             return Ok(failure(format!(
                 "view_image: 不是常规文件：{}（目录、FIFO 和设备都不能当图片看 —— 请传它里面的图片文件）",
                 path.display()
             )));
         }
-        let len = meta.len();
+        let len = meta.len;
 
         // 只读有界前缀 `min(HEAD_BYTES, len)`：体积闸门依赖嗅探出的 mime，故先读头，代价恒定。
-        let head = match read_head(&path, len as usize) {
+        let head = match self.fs.head(&path, len.min(HEAD_BYTES as u64) as usize).await {
             Ok(head) => head,
-            Err(e) => {
+            Err(crate::fsop::FsError::Denied(msg)) => return Err(ToolError::PermissionDenied(msg)),
+            Err(crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg)) => {
                 return Ok(failure(format!(
-                    "view_image: 读取 {} 失败：{e}",
+                    "view_image: 读取 {} 失败：{msg}",
                     path.display()
                 )));
             }
@@ -199,24 +214,6 @@ fn resolve(workspace: &Path, raw: &str) -> PathBuf {
     } else {
         workspace.join(path)
     }
-}
-
-/// 读文件头的前 [`HEAD_BYTES`] 字节（不超过 `len`）。
-fn read_head(path: &Path, len: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)?;
-    let mut head = vec![0u8; len.min(HEAD_BYTES)];
-    let mut filled = 0;
-    // `read` 可能短读（管道/特殊文件），故循环到填满或 EOF。
-    while filled < head.len() {
-        match file.read(&mut head[filled..])? {
-            0 => break,
-            n => filled += n,
-        }
-    }
-    head.truncate(filled);
-    Ok(head)
 }
 
 /// 人类可读的体量（`1.4 MiB` / `512 B`），与 C4 的样例句式一致。

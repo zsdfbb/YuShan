@@ -330,7 +330,7 @@ pub struct Config {
     model_factory_for: Option<ModelFactoryFor>,
 }
 
-/// 进程级画像落点槽（`--config` 换目录时由 `main` 播种，同 `worktree::set_worktrees_root` 的模式）。
+/// 进程级画像落点槽（`--config` 换目录时由 `main` 播种）。
 static USER_PROFILE_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
 /// 播种画像落点；未播种 ⇒ [`Config::user_profile_path`] 回落 `$HOME/.yushan/USER.md`。

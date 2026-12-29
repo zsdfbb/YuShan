@@ -1172,13 +1172,20 @@ mod steps {
             tool_calls: &[PendingCall],
             outcomes: &mut [Option<CoreToolResult>],
             consecutive_errors: &mut HashMap<String, u32>,
+            repeat: &mut crate::repeat::RepeatTracker,
         ) -> Result<(), LoopError> {
             let mut tool_results_for_message: Vec<ContentBlock> =
                 Vec::with_capacity(tool_calls.len());
+            // 错误签名（同错自停）：本轮全部结果归约后一次性观测，不随循环逐条观测。
+            let mut error_pairs: Vec<(&str, Option<String>)> = Vec::with_capacity(tool_calls.len());
             for (idx, call) in tool_calls.iter().enumerate() {
                 let result = outcomes[idx].take().unwrap_or_else(|| {
                     CoreToolResult::text(format!("工具未执行：{}", call.name), true)
                 });
+                error_pairs.push((
+                    call.name.as_str(),
+                    result.is_error.then(|| result.content.clone()),
+                ));
 
                 // T11c：连续错误跟踪（按原始顺序更新）。
                 if result.is_error {
@@ -1219,6 +1226,11 @@ mod steps {
                 .append(tool_result_message)
                 .await
                 .map_err(|_| LoopError::Event(ys_core::EventError::SendFailed))?;
+            let refs: Vec<(&str, Option<&str>)> = error_pairs
+                .iter()
+                .map(|(name, err)| (*name, err.as_deref()))
+                .collect();
+            repeat.observe_error(crate::repeat::error_signature(&refs));
             Ok(())
         }
 
@@ -1302,8 +1314,14 @@ mod steps {
             let end_turn = Self::execute_tool_calls(ctx, tool_calls, pending, outcomes).await?;
 
             // 9c：按**原始顺序**记账 + 组装单条消息（ADR-0001 配对完整性）。
-            Self::collapse_tool_results(ctx, tool_calls, outcomes, &mut turn.consecutive_errors)
-                .await?;
+            Self::collapse_tool_results(
+                ctx,
+                tool_calls,
+                outcomes,
+                &mut turn.consecutive_errors,
+                &mut turn.repeat,
+            )
+            .await?;
 
             // 「闷头干活」计数只凭本轮 `tool_calls.len()`，不能用 session 长度差（会话已被压缩/降级重写）；说了话则归零，到阀置下一轮提醒。整批未执行（重复跳过或全被审批拒）不计入（没执行、不该推进提醒阈值）。
             let counted_calls = if pending.is_empty() && !tool_calls.is_empty() {

@@ -3,20 +3,33 @@
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::{canonical_combining_class, compose};
 use ys_core::ToolResult;
 use ys_tool::{Tool, ToolContext, ToolError, ToolSpec};
 
+use crate::fsop::{FsRunner, InProcessFsRunner};
 use crate::workspace_path::{absolute_notice, attach_notice};
 
 pub struct EditTool {
     workspace: PathBuf,
+    /// 文件操作执行者（默认进程内直通；装配处注入沙箱版）。
+    fs: Arc<dyn FsRunner>,
 }
 
 impl EditTool {
     pub fn new(workspace: PathBuf) -> Self {
-        Self { workspace }
+        Self {
+            workspace,
+            fs: Arc::new(InProcessFsRunner),
+        }
+    }
+
+    /// 注入执行者 —— 沙箱可用时读写文件走子进程，由内核裁决权限。
+    pub fn with_fs_runner(mut self, fs: Arc<dyn FsRunner>) -> Self {
+        self.fs = fs;
+        self
     }
 }
 
@@ -917,8 +930,17 @@ impl Tool for EditTool {
         let edits = parse_edits(&input)?;
 
         let abs_path = self.workspace.join(&path);
-        let raw_content = tokio::fs::read_to_string(&abs_path)
+        let raw_content = self
+            .fs
+            .read(&abs_path)
             .await
+            .map_err(|e| match e {
+                crate::fsop::FsError::Denied(msg) => ToolError::PermissionDenied(msg),
+                crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg) => {
+                    ToolError::Execution(format!("读取 {path} 失败：{msg}"))
+                }
+            })?;
+        let raw_content = String::from_utf8(raw_content)
             .map_err(|e| ToolError::Execution(format!("读取 {path} 失败：{e}")))?;
 
         let (had_bom, content) = split_bom(&raw_content);
@@ -938,9 +960,15 @@ impl Tool for EditTool {
             return Err(no_change_error(&path, edits.len()));
         }
 
-        tokio::fs::write(&abs_path, final_content.as_bytes())
+        self.fs
+            .write(&abs_path, final_content.as_bytes())
             .await
-            .map_err(|e| ToolError::Execution(format!("写入 {path} 失败：{e}")))?;
+            .map_err(|e| match e {
+                crate::fsop::FsError::Denied(msg) => ToolError::PermissionDenied(msg),
+                crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg) => {
+                    ToolError::Execution(format!("写入 {path} 失败：{msg}"))
+                }
+            })?;
 
         // 归一化命中与被吞的行尾空白必须在结果里说明，否则模型会基于「精确命中」的错误假设继续改文件。
         let total = edits.len();

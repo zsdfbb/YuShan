@@ -67,6 +67,7 @@ fn builtin_plugins_with_web(
         result_budget,
         backgrounds: None,
         worktrees: None,
+        fs_runner: fs_runner(exec, workspace),
     })
     .into_iter()
     .chain(web_plugins)
@@ -157,8 +158,6 @@ pub struct Probe {
     pub exec_hint: Option<String>,
     /// OCR 引擎探测（按 `PATH` 扫一次）：随探测一起缓存，不每次重建工具表重扫。
     pub ocr: ys_tools_basic::ocr::engine::OcrEngine,
-    /// 受管 worktree 解析器（按 `workspace` 派生，故不需进缓存键）；父子两表得同一份。
-    pub worktrees: Option<Arc<dyn WorktreeResolver>>,
 }
 
 /// 探测一次执行器并折出工具表：返回表、降级提示与执行器（后者供父表追加段复用，故只探测一次）。
@@ -214,15 +213,31 @@ pub fn probe_env(workspace: &Path, opts: &ToolOpts<'_>) -> Probe {
         exec,
         exec_hint,
         ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
-        worktrees: Some(host_worktrees(workspace)),
     }
 }
 
-/// 宿主侧解析器：落点由 `workspace` 派生，让带 `worktree` 入参的 `bash` 每次调用换写根。
-fn host_worktrees(workspace: &Path) -> Arc<dyn WorktreeResolver> {
+/// 宿主侧解析器：落点由传入的 `workspace` 现算（不进 `Probe` 缓存 —— 缓存键里没有工作区，会陈旧）。
+pub fn host_worktrees(workspace: &Path) -> Arc<dyn WorktreeResolver> {
     Arc::new(crate::worktree_resolver::HostWorktrees::new(
         workspace.to_path_buf(),
     ))
+}
+
+/// 文件类工具的执行者：有沙箱且已登记可执行文件时走 `__fsop` 子进程（权限由内核裁决），否则 `None`（工具保留进程内直通）。
+/// 未登记 ⇒ 不注入 —— 测试二进制里 `current_exe()` 不是 `__fsop` 服务端。
+pub fn fs_runner(
+    exec: &Exec,
+    workspace: &Path,
+) -> Option<Arc<dyn ys_tools_basic::FsRunner>> {
+    if !exec.has_sandbox() {
+        return None;
+    }
+    let exe = crate::fsop::installed_exe()?;
+    Some(Arc::new(ys_tools_basic::SandboxFsRunner::new(
+        exec.clone(),
+        exe,
+        workspace.to_path_buf(),
+    )))
 }
 
 /// 用**给定**执行器建表（不重新探测）：子表与父表共用装配期那一份（M8：每工作区只构造一次沙箱）；预算必须由调用方显式注入（父子同值，否则同一 `read` 两处行为不一致）。
@@ -239,7 +254,6 @@ pub fn build_tools_using_exec(
         exec: exec.clone(),
         exec_hint: None,
         ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
-        worktrees: Some(host_worktrees(workspace)),
     };
     flatten_tools(workspace, web, &probe, allow, result_budget, None, None)
 }
@@ -267,7 +281,8 @@ fn flatten_tools(
             ocr: probe.ocr.clone(),
             result_budget,
             backgrounds: None,
-            worktrees: probe.worktrees.clone(),
+            worktrees: Some(host_worktrees(workspace)),
+            fs_runner: fs_runner(&probe.exec, workspace),
         }),
     };
     let plugins = sort_plugins(

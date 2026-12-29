@@ -10,7 +10,7 @@
 
 ## 一句话
 
-`bash` 多一个可选入参 `worktree`：给了它，这次调用就在一棵**受管 worktree** 里跑（写根 = 该树，不改会话工作区）；
+`bash` 多一个可选入参 `worktree`：给了它，这次调用就在一棵**受管 worktree** 里跑（**只换 cwd**，不改会话工作区，也不改写根 —— 树现在就在仓内）；
 不给就与以前逐字节相同。配套两个项目级 skill：`/pr-review <N>` 审到待合入即止，`/pr-merge <N>` 才合入与推送
 （后者带 `disable-model-invocation: true` ⇒ **不进系统提示的 skill 目录段**，只有用户敲才展开）。
 
@@ -20,7 +20,7 @@
 |---|---|---|
 | `crates/ys-tool/src/worktree.rs` | `WorktreeResolver` trait（单方法、同步、无 IO、无 tokio）；8 行 | ✅ 新建 |
 | `crates/ys-tool/src/lib.rs` | `mod worktree;` + `pub use worktree::WorktreeResolver;` + object-safety 用例 | 改 |
-| `adapters/tools-basic/src/launch.rs` | `ExecInner` 存 `policy` / `credentials`；`Exec::for_workspace(&self, workspace) -> Exec`；5 条新用例 | 改 |
+| `adapters/tools-basic/src/launch.rs` | `ExecInner` 存 `policy` / `credentials`；写根补路径推导；5 条新用例 | 改 |
 | `adapters/tools-basic/src/bash.rs` | `worktree` 入参（schema + `prepare_worktree` / `worktree_input` / `WorktreeTarget` / `WorktreePrep` / `combine_notes`）；`BashTool::with_worktrees`；`finish` 收 `exec` 与 `workspace`；8 条新用例 | 改 |
 | `adapters/tools-basic/src/plugin.rs` | `BasicPluginInputs{Owned}.worktrees`；`bash` 两条 `ORDER_BASH` 构造走同一 `bash_tool(...)` 注入点 | 改 |
 | `apps/ys-agent/src/worktree_resolver.rs` | `HostWorktrees { repo }` + `impl ys_tool::WorktreeResolver`；8 条用例；385 行 | ✅ 新建 |
@@ -45,20 +45,22 @@
 - schema 多一个可选字段：`"worktree": { "type": "string", "description": "受管 worktree 名；本次调用在那一棵树里跑（写根 = 该树），不改会话工作区" }`；`required` 仍只有 `["command"]`。
 - `BashTool` 多一个字段 `worktrees: Option<Arc<dyn WorktreeResolver>>`（初值 `None`）与 `with_worktrees(resolver)`。
 - `call` 里的分流（`prepare_worktree` / `worktree_input` / `combine_notes` / `ensure_workspace` 都已拆成具名辅助，`call` 未破 100 行 lint）：
-  1. `input["worktree"]` 不存在 / 为 `null` ⇒ 老路径（`cwd = self.workspace`、`exec = self.exec`）。
+  1. `input["worktree"]` 不存在 / 为 `null` ⇒ 老路径（`cwd = self.workspace`）。
   2. 非字符串 / 空串 ⇒ `Err(ToolError::InvalidInput("worktree 必须是非空字符串"))`。
   3. 未装配 resolver ⇒ `Ok(ToolResult { is_error: true, … })`「本会话未装配受管 worktree 解析器…」。
   4. `resolver.resolve(name)`：
      - `Err(msg)` 且 `msg.starts_with("非法的 worktree 名")` ⇒ `Err(ToolError::InvalidInput(msg))`（**判据是前缀**，不是子串 —— 树名会嵌进别的文案）；
      - 其余 `Err(msg)` ⇒ `Ok(ToolResult { is_error: true, … })`，正文即 `msg`；
-     - `Ok(path)` ⇒ `exec = self.exec.for_workspace(&path)`、`cwd = path`、`plan_cd_strip(command, &path)`、`SpawnSpec.cwd = path`。
-  5. 成功结果里追加注记 `[已切到受管 worktree <名>：<落点>]`，位于 `cd` 剥离注记**之前**（`combine_notes(worktree_note, cd_note)`）。会话原有沙箱但 `for_workspace` 派生后丢了 ⇒ 第二行 `[本树执行器未能重建沙箱 ⇒ 这次调用不受限运行]`。
-- `finish` 收 `exec: &Exec` 与 `workspace: &Path`：`with_denied_notice` 用派生的那份 `exec`；超时转后台 `adopt_pid` 记的是本次实际 `cwd`。
+     - `Ok(path)` ⇒ `cwd = path`、`plan_cd_strip(command, &path)`、`SpawnSpec.cwd = path`（**不换 `Exec`** —— 写根启动期定死，树已在写根内）。
+  5. 成功结果里追加注记 `[已切到受管 worktree <名>：<落点>]`，位于 `cd` 剥离注记**之前**（`combine_notes(worktree_note, cd_note)`）。
+- `finish` 收 `exec: &Exec` 与 `workspace: &Path`：`with_denied_notice` 用那一份 `exec`（附「本次写根」与 `/sandbox off`）；超时转后台 `adopt_pid` 记的是本次实际 `cwd`。
 
-### 2.2 `Exec::for_workspace`（`adapters/tools-basic/src/launch.rs`）
+### 2.2 写根不随 `worktree` 改变（`adapters/tools-basic/src/launch.rs`）
 
-- `ExecInner`（`#[cfg(feature = "sandbox")]`）新增 `policy: Option<SandboxPolicy>`、`credentials: Option<Vec<PathBuf>>`，由 `detect_with_credentials` / `sandboxed` 填；`unsandboxed()` 走 `Default`（两者 `None`）。
-- `for_workspace(&self, workspace)`：`policy` 为 `None` ⇒ `Exec::unsandboxed()`；否则 `build_sandbox(policy, workspace, credentials)`，成功 ⇒ 带原 `env` 快照新建 `ExecInner`，失败 ⇒ `Exec::unsandboxed()`（**不返回 Err、不 panic**）。`#[cfg(not(feature = "sandbox"))]` 那条臂返回 `Self::unsandboxed()`。
+- 旧行为：`worktree` 入参调 `Exec::for_workspace(&path)` 拿树路径重算一份 `build_config`
+  ⇒ 运行期重算权限（违反 P1）。**已删**（`docs/arch/permission-immutability-and-friction/`）。
+- 现形态：`Exec::with_policy` 收成私有（只给 `/sandbox` 换档位用，写根不变）；
+  写根只由启动期 workspace 与纯路径推导 `derived_repo_root`（cwd 形如 `<X>/.yushan/worktree/<名>` ⇒ 补上 `<X>`）确定。
 - 两平台 `build_config` 签名未动（已是 `(policy, workspace, home, credentials)` 纯函数）。
 
 ### 2.3 `HostWorktrees::resolve`（`apps/ys-agent/src/worktree_resolver.rs`）
@@ -99,7 +101,8 @@ branch_exists(worktree-<name>)? ⇒ recreate_on_branch（不带 -b）: create
 
 | 不变量 | 用例 | 变异（已复跑） |
 |---|---|---|
-| 写根只等于该树 | `for_workspace_write_root_excludes_main_repo` | 原 workspace 也进规则 ⇒ 红 |
+| 写根不随树变 | `worktree_call_keeps_the_same_sandbox` | 重算策略 / 换 `Exec` ⇒ 红 |
+| 未知入参硬报错 | `unknown_argument_is_hard_error` | 放过未知键 ⇒ 红 |
 | 会话工作区不动 | `bash_with_worktree_does_not_touch_session_workspace` | `cwd` 改回 `self.workspace` ⇒ 红 |
 | 三种错误出口 | `worktree_invalid_name_is_invalid_input` / `wrong_branch_is_error_result_not_invalid_input` | 分支不对也映射成 `InvalidInput` ⇒ 红 |
 | 删树留分支后重建 | `recreate_after_tree_removed_with_branch_left` | 退回 `create`（带 `-b`）⇒ 红 |

@@ -26,11 +26,15 @@ impl Tool for TodoTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "todo",
-            "维护本任务的计划：这份清单是唯一真值，且能跨重启存活。\n\n**每次调用都发送完整的清单**\
-             （整体重写，不是增量 diff）—— 未改动的项原样重列，只改它们的 status。\n\n\
-             代码强制执行的规则（违反会被拒）：\n- 仍为 pending 或 in_progress 的项不能删除；\
-             不打算做的事请标成 cancelled。\n- 全部项都是 completed 或 cancelled 时，清单会被清空并删掉文件\
-             —— 结果会明说这一点。\n\n开始多步骤工作前先写好清单，每完成一项就更新；\
+            "维护本任务的计划。这份清单是唯一真值，且能跨重启存活。\n\n\
+             每次调用都发送完整的清单（整体重写，不是增量 diff）。\
+             未改动的项原样重列，只改它们的 status。\n\n\
+             代码强制执行以下规则（违反会被拒）：\n\
+             - 仍为 pending 或 in_progress 的项不能删除。\
+             不打算做的事请标成 cancelled。\n\
+             - 全部项都是 completed 或 cancelled 时，清单会被清空并删掉文件。\
+             结果会明说这一点。\n\n\
+             开始多步骤工作前先写好清单，每完成一项就更新。\
              它让你不偏离目标。",
             json!({
                 "type": "object",
@@ -48,11 +52,11 @@ impl Tool for TodoTool {
                                 "status": {
                                     "type": "string",
                                     "enum": ["pending", "in_progress", "completed", "cancelled"],
-                                    "description": "pending=待办；in_progress=正在做（同时只能一项）；completed=已完成；cancelled=决定不做（想诚实地停下就用它，别标成 completed）"
+                                    "description": "pending=待办。in_progress=正在做（同时只能一项）。completed=已完成。cancelled=决定不做（想诚实地停下就用它，别标成 completed）"
                                 },
                                 "id": {
                                     "type": "string",
-                                    "description": "可选。只用于区分条目；不落盘也不渲染"
+                                    "description": "可选。只用于区分条目，不落盘也不渲染"
                                 }
                             },
                             "required": ["content", "status"]

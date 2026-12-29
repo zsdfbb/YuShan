@@ -96,7 +96,7 @@ impl Tool for OcrTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "ocr",
-            "提取图片里的文字及其像素位置；设 word_boxes 可拿到逐词坐标",
+            "提取图片里的文字及其像素位置。设 word_boxes 可拿到逐词坐标",
             json!({
                 "type": "object",
                 "properties": {
@@ -113,7 +113,7 @@ impl Tool for OcrTool {
                     "word_boxes": {
                         "type": "boolean",
                         "description": "返回逐词坐标而不是逐行坐标（默认 false）。\
-                                        此时结果一定写到临时文件；Vision 会退化成分词的行级坐标。"
+                                        此时结果一定写到临时文件。Vision 会退化成分词的行级坐标。"
                     }
                 },
                 // 只有 `path` 必填：另外两个有缺省值，列进 `required` 会逼模型每次重复默认值。

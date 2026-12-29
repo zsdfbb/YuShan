@@ -31,12 +31,13 @@ impl Tool for ReadTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "read",
-            "读取文本文件。用 `offset`（从 1 开始）和 `limit` 读长文件的行区间，\
-             而不是跑 cat 或 sed。",
+            "读取文本文件。\
+             用 `offset`（从 1 开始）和 `limit` 读长文件的行区间。\
+             不要跑 cat 或 sed。",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "要读的文件路径。相对路径相对 workspace 根解析；只有文件在 workspace 外时才用绝对路径。" },
+                    "path": { "type": "string", "description": "要读的文件路径。相对路径相对 workspace 根解析。只有文件在 workspace 外时才用绝对路径。" },
                     "offset": { "type": "number", "description": "起始行号（从 1 开始）" },
                     "paths": {
                         "type": "array",

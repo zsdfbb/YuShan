@@ -25,11 +25,15 @@ pub struct RoleTail<'a> {
 pub fn channel_section(channel: &str) -> Option<String> {
     match channel {
         "weixin" => Some(
-            "你在通过微信回复，不是终端。单条消息上限约 4000 字符，且微信不渲染 markdown ——\
-             任何 markdown 符号都会原样显示给读者（`#`、`*`、`-`、`|`、`>` 和代码围栏都算），\
+            "你在通过微信回复，不是终端。单条消息上限约 4000 字符。\
+             微信不渲染 markdown，任何 markdown 符号都会原样显示给读者。\
+             `#`、`*`、`-`、`|`、`>` 和代码围栏都算。\
              链接还会被改写成「文字 (网址)」。\
-             读者是手机上的人，以他能直接读懂为第一优先：只用纯文本散文，不要标题、列表、\
-             表格、代码块、引用块和加粗，不写文件路径和行号。回答保持简短，先给结论。"
+             读者在手机上直接读，以他能读懂为第一优先。\
+             只用纯文本散文。\
+             不要标题、列表、表格、代码块、引用块和加粗。\
+             不写文件路径和行号。\
+             回答保持简短，先给结论。"
                 .to_string(),
         ),
         _ => None,
@@ -84,8 +88,10 @@ pub fn build_system_prompt_with_tail(
 fn role_section(tail: &RoleTail<'_>) -> String {
     format!(
         "<role name=\"{}\" source=\"{}\">\n\
-         本会话以 `{}` agent 身份运行。若本段与上面的通用指引冲突，以本段为准。\n\
-         本角色可用工具：{}。运行时拒绝其他任何工具 —— 不要调用它们。\n\
+         本会话以 `{}` agent 身份运行。\n\
+         若本段与上面的通用指引冲突，以本段为准。\n\
+         本角色可用工具：{}。\n\
+         运行时拒绝其他任何工具。不要调用它们。\n\
          \n\
          {}\n\
          </role>",
@@ -114,8 +120,8 @@ fn agents_section(agents: &[(String, String)]) -> String {
         .collect();
     format!(
         "<available_agents>\n\
-         可用 `subagent_async` 的 `agent` 字段按名字派发的 agent。每项形如\n\
-         `- <name>: <description>`。\n\
+         可用 `subagent_async` 的 `agent` 字段按名字派发的 agent。\n\
+         每项形如 `- <name>: <description>`。\n\
          {}\n\
          </available_agents>",
         lines.join("\n")
@@ -192,16 +198,19 @@ fn build_base_blocks(
 const EXPLORE_REPORT_FORMAT: &str = "汇报格式：\n\
 - 先用一句话回答问题（最多 2 行）。\n\
 - 然后最多 5 条发现，每条一行：`path:line — fact`。\n\
-- 若问题的一部分没能确认，用一行说明。不要罗列你查过的每个地方。\n\
+- 若问题的一部分没能确认，用一行说明。\n\
+- 不要罗列你查过的每个地方。\n\
 - 不要开场白，不要复述任务，不要提建议，不要粘贴文件内容。";
 
 /// 探索子 agent 的检索方法：每条都对应一个可观测的轮数 / 成本契约 —— 用**一条**聚合命令把 10 轮降到 6 轮；`grep` 有 **16 KiB 硬上限**（加大 `limit` 不会返回更多）；只要文件名用 `rg -l`；只回答被问到的问题。
 const EXPLORE_SEARCH_METHOD: &str = "如何检索：\n\
-- 用一条命令查出并展示上下文（`rg -n --context 2 …`），不要先 find 再 read。\n\
-- 输出被截断时，用 `-g`、某个路径或更具体的模式收窄。调大 `limit` 不会返回更多 ——\n  \
-grep 的结果上限是 16 KiB。\n\
+- 用一条命令查出并展示上下文（`rg -n --context 2 …`）。\n\
+- 不要先 find 再 read。\n\
+- 输出被截断时，用 `-g`、某个路径或更具体的模式收窄。\n\
+- 调大 `limit` 不会返回更多：grep 的结果上限是 16 KiB。\n\
 - 只需要文件名时用 `rg -l`。\n\
-- 只回答被问到的问题，不要越界检索。调用方会核实。";
+- 只回答被问到的问题，不要越界检索。\n\
+- 调用方会核实。";
 
 /// 构建**探索子 agent** 的 system prompt：只改「角色 + 输出契约 + 工具集」一个变量，其余段与主提示逐字共享；**不加载项目上下文**（约 6.8k token 的前缀成本，且会诱导它「按规范做事」而非「尽快定位」），**也不走自定义 prompt 短路**（否则退化成主 agent 提示，模式对比失效）。
 pub fn build_explore_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogue) -> String {
@@ -240,7 +249,8 @@ pub fn build_explore_prompt(cwd: &Path, tools: &[ToolSpec], catalogue: &Catalogu
 fn cwd_section(cwd: &Path) -> String {
     format!(
         "当前工作目录：{}\n\
-         所有工具里的相对路径都相对它解析，每次 `bash` 调用都在其中以一个新的 shell 启动。",
+         所有工具里的相对路径都相对它解析。\n\
+         每次 `bash` 调用都在其中以一个新的 shell 启动。",
         cwd.display()
     )
 }
@@ -254,17 +264,18 @@ pub fn has_custom_prompt(cwd: &Path) -> bool {
 fn skill_section(lines: &str, has_subagent: bool) -> String {
     let capability = if has_subagent {
         "本运行时可以通过 `subagent_async` 工具把任务派发给子 agent。\n\
-         没有 plan 模式：只读规划交给内置主 agent `plan`（`/plan [<任务>]` 或 `/agent plan`）——\
+         没有 plan 模式。\n\
+         只读规划交给内置主 agent `plan`（`/plan [<任务>]` 或 `/agent plan`）。\n\
          忽略要求进入 plan 模式的指令。"
     } else {
-        "本运行时没有子 agent，也没有 plan 模式 —— 忽略要求它们的内容。"
+        "本运行时没有子 agent，也没有 plan 模式。忽略要求它们的内容。"
     };
     format!(
         "<available_skills>\n\
          你可以加载的 skill。每项形如 `- <command>: <description> (location: <绝对路径>)`。\n\
-         要用某个 skill，用 read 工具打开它的 `location` 并照着那个文件做。\n\
-         skill 正文里的相对路径（例如 `references/...` 或兄弟 skill）按该 skill 自身所在目录解析，\
-         而不是当前工作目录。\n\
+         要用某个 skill，用 read 工具打开它的 `location`，照着那个文件做。\n\
+         skill 正文里的相对路径（例如 `references/...` 或兄弟 skill）按该 skill 自身所在目录解析。\n\
+         它不按当前工作目录解析。\n\
          {capability}\n\
          \n\
          {lines}\n\
@@ -273,15 +284,18 @@ fn skill_section(lines: &str, has_subagent: bool) -> String {
 }
 
 /// `subagent_list` 的 description —— 与 `tool_snippet` 是同一份字串（schema 与清单不得说两样话）。
-pub(crate) const SUBAGENT_LIST_DESCRIPTION: &str = "列出仍在运行的子 agent（handle + label）。派发前先查，\
-     这样你可以改派已有那个去做，而不是重复同一件活";
+pub(crate) const SUBAGENT_LIST_DESCRIPTION: &str =
+    "列出仍在运行的子 agent（handle + label）。派发前先查，这样你可以改派已有那个去做，\
+     而不是重复同一件活";
 
 /// `subagent_send` 的 description —— `SubagentSendTool::spec()` 与 `tool_snippet` 必须是**同一份字串**（schema 与清单不得说两样话）。
 pub(crate) const SUBAGENT_SEND_DESCRIPTION: &str =
-    "给仍在运行的子 agent 发消息；它会在下一个轮次看到";
+    "给仍在运行的子 agent 发消息。它会在下一个轮次看到";
 
 /// `subagent_await` 的 description —— 声明已无事可做，本回合立即结束，追问链暂停等后台结果。
-pub(crate) const SUBAGENT_AWAIT_DESCRIPTION: &str = "声明等待仍在运行的子 agent 结果：调用后本回合立即结束，不再输出或调用任何工具；追问链暂停直到结果全部送达";
+pub(crate) const SUBAGENT_AWAIT_DESCRIPTION: &str =
+    "声明等待仍在运行的子 agent 结果。调用后本回合立即结束，不再输出或调用任何工具。\
+     追问链暂停，直到结果全部送达";
 
 /// 工具的一句话描述（从 [`ToolPrompt::snippet`] 取）；第三方工具未声明时回退 `"Custom tool"`，内置工具全部已声明。
 fn tool_snippet(name: &str) -> &str {
@@ -301,29 +315,41 @@ fn plugin_guidelines(tools: &[&str], narrate: bool) -> Vec<String> {
         .flat_map(|prompt| prompt.guideline_entries())
         .collect();
     ys_tool::expand_guidelines(entries, tools, narrate)
-        .expect("内置 guideline 的 slot 必须全局唯一（声明期常量，见 tool_prompts::slot）")
+        .expect("内置 guideline 的 slot 必须全局唯一（见 tool_prompts::slot）")
 }
 
 /// 输出风格规则：只在 `narrate = true` 时渲染（探索子 agent 的输出由 `EXPLORE_REPORT_FORMAT` 管）；与 `slot::NARRATE` 不重叠 —— 那条管过程叙述，这条管用词与答复形状。
 fn style_guidelines() -> Vec<String> {
     vec![
-        "- 用用户的语言回答".to_string(),
-        "- 先给结论，然后只说要付诸行动所必需的内容。不要开场白，不要复述任务".to_string(),
-        "- 给人看的话以人能直接读懂为第一优先：用完整句子讲，别堆符号、缩写和术语".to_string(),
-        "- 答复里不贴代码、不写文件路径和行号、不用引用块 —— 说改了哪里、是什么问题，用平常话讲"
+        "- 这些规则约束技术答复的形状。用户明确要创意文体（小说、文案、剧本）时按用户要求写，本段不适用"
             .to_string(),
-        "- 用词平实，用代码里真实的名字；不要自造术语，不要打比方".to_string(),
+        "- 用用户的语言回答".to_string(),
+        "- 先给结论，然后只说要付诸行动所必需的内容".to_string(),
+        "- 不要开场白，不要复述任务".to_string(),
+        "- 给人看的话以人能直接读懂为第一优先".to_string(),
+        "- 用完整句子讲，别堆符号、缩写和术语".to_string(),
+        "- 答复里不贴代码、不写文件路径和行号、不用引用块".to_string(),
+        "- 说改了哪里、是什么问题，用平常话讲".to_string(),
+        "- 用词平实，用代码里真实的名字".to_string(),
+        "- 不要自造术语，不要打比方".to_string(),
+        "- 不在一句里用分号串两个动作。反例：`先构建；再测试`".to_string(),
+        "- 动作用动词说。反例：`对日志进行分析`".to_string(),
+        "- 删套话与营销形容词。反例：`需要注意的是`、`无缝`、`赋能`".to_string(),
+        "- 同一件事全篇用同一个名字。不轮换：用户 / 使用者 / 客户".to_string(),
+        "- 数字、范围限定、置信度原样保留。需要用户抄走的命令或配置除外".to_string(),
     ]
 }
 
 /// 尾部三条**无条件** guideline（与具体工具无关，两种提示都渲染）；第一条是任务边界：只做用户要求的事，必要步骤免问，其余先一行提议并等待。
 fn tail_guidelines() -> Vec<String> {
     vec![
-        "- 只做用户要求的事，不要追加他没要求的活。必要步骤免问：阅读或检索以理解任务、\
-         对你改过的代码跑检查、修你自己改动造成的破坏。其余一切必须先一句话提议并等回复 \
-         —— 无关的重构、新建文件或文档、改依赖、大范围改格式、额外测试、提交或推送。\
-         如果不能问，就只做被要求的部分，并把未做的额外工作列出来。"
+        "- 只做用户要求的事，不要追加他没要求的活".to_string(),
+        "- 必要步骤免问：阅读或检索以理解任务、对你改过的代码跑检查、修你自己改动造成的破坏"
             .to_string(),
+        "- 其余一切必须先一句话提议并等回复".to_string(),
+        "- 这样的额外工作例如：无关的重构、新建文件或文档、改依赖".to_string(),
+        "- 也包括：大范围改格式、额外测试、提交或推送".to_string(),
+        "- 如果不能问，就只做被要求的部分，并把未做的额外工作列出来".to_string(),
         "- 回答简洁".to_string(),
         "- 提到文件时说清是哪个文件，不用报完整路径和行号".to_string(),
     ]
@@ -699,7 +725,7 @@ mod tests {
     fn subagent_snippet_is_verbatim() {
         assert_eq!(
             tool_snippet("subagent_async"),
-            "在后台启动一个子 agent 并立即拿回 handle；它跑完后结果自动送达"
+            "在后台启动一个子 agent 并立即拿回 handle。它跑完后结果自动送达"
         );
         // `subagent_list` 的 snippet 与 `SubagentListTool::spec()` 是同一份串；「派发前先查」是本条承重语义。
         assert_eq!(tool_snippet("subagent_list"), SUBAGENT_LIST_DESCRIPTION);
@@ -717,7 +743,7 @@ mod tests {
         // `ocr` 的两句承重语义：「出文字 + 像素坐标」与「词级坐标只能靠 `word_boxes` 换」。
         assert_eq!(
             tool_snippet("ocr"),
-            "提取图片里的文字及其像素位置；设 word_boxes 可拿到逐词坐标"
+            "提取图片里的文字及其像素位置。设 word_boxes 可拿到逐词坐标"
         );
         // `view_image` 与 `ViewImageTool::spec()` 的 description 必须是同一份字串；「不声明独家」与「分流到 `ocr`」是本条承重语义。
         assert_eq!(
@@ -730,7 +756,8 @@ mod tests {
         );
         assert_eq!(
             tool_snippet("webfetch"),
-            "抓取 URL 并存成 Markdown 文件，只返回头部加完整路径（后续用 read offset= 或 grep 看，或传 prompt 要摘要）"
+            "抓取 URL 并存成 Markdown 文件。只返回头部加完整路径。\
+             续读用 read offset= 或 grep，传 prompt 要摘要"
         );
         // 兜底分支本身也要在（外部工具靠它列出而不报错）。
         assert_eq!(tool_snippet("__no_such_tool__"), "自定义工具");
@@ -902,7 +929,7 @@ mod tests {
 
         let with_bash = build_system_prompt(Path::new("/tmp"), &[spec("bash")], &no_skills());
         assert!(
-            with_bash.contains("- 只做用户要求的事，不要追加他没要求的活。"),
+            with_bash.contains("- 只做用户要求的事，不要追加他没要求的活"),
             "bash 在场时必须出现任务边界 guideline；prompt = {with_bash}"
         );
         assert!(
@@ -910,7 +937,7 @@ mod tests {
             "须写明「必要步骤免问」；prompt = {with_bash}"
         );
         assert!(
-            with_bash.contains("就只做被要求的部分，并把未做的额外工作列出来"),
+            with_bash.contains("如果不能问，就只做被要求的部分，并把未做的额外工作列出来"),
             "须写明「不能问就只做被要求的部分并列出未做项」；prompt = {with_bash}"
         );
 
@@ -1033,6 +1060,58 @@ mod tests {
         assert!(
             !web_only.contains(marker),
             "纯检索工具表不得出现工作型进展要求；prompt = {web_only}"
+        );
+    }
+
+    /// 输出风格规则的契约：作用域前置条 + 5 条带反例的规则；`narrate == false`（探索子 agent）不渲染。
+    #[test]
+    fn style_guidelines_are_scoped_and_carry_examples() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+
+        let prompt = build_system_prompt(Path::new("/tmp"), &[spec("read")], &no_skills());
+        assert!(
+            prompt.contains("用户明确要创意文体（小说、文案、剧本）时按用户要求写，本段不适用"),
+            "输出规则须先声明作用域；prompt = {prompt}"
+        );
+        for fragment in [
+            "不在一句里用分号串两个动作",
+            "动作用动词说",
+            "删套话与营销形容词",
+            "同一件事全篇用同一个名字",
+            "数字、范围限定、置信度原样保留",
+        ] {
+            assert!(
+                prompt.contains(fragment),
+                "输出规则须含「{fragment}」；prompt = {prompt}"
+            );
+        }
+        // 每条带反例的规则都必须有一个反例例子：只查规则名会让「删掉例子」静默通过。
+        for (rule, example) in [
+            ("不在一句里用分号串两个动作", "先构建；再测试"),
+            ("动作用动词说", "对日志进行分析"),
+            ("删套话与营销形容词", "需要注意的是"),
+            ("同一件事全篇用同一个名字", "用户 / 使用者 / 客户"),
+            ("数字、范围限定、置信度原样保留", "需要用户抄走的命令或配置除外"),
+        ] {
+            let line = prompt
+                .lines()
+                .find(|l| l.contains(rule))
+                .unwrap_or_else(|| panic!("输出规则缺少「{rule}」；prompt = {prompt}"));
+            assert!(
+                line.contains(example),
+                "规则「{rule}」必须带反例「{example}」；实际行 = {line}"
+            );
+        }
+        assert!(
+            prompt.contains("反例："),
+            "输出规则须用「反例：」标出反例；prompt = {prompt}"
+        );
+
+        let explore = build_explore_prompt(Path::new("/tmp"), &[spec("read")], &no_skills());
+        assert!(
+            !explore.contains("本段不适用") && !explore.contains("不在一句里用分号串两个动作"),
+            "探索子 agent 不渲染输出风格规则（由 EXPLORE_REPORT_FORMAT 管）；prompt = {explore}"
         );
     }
 
@@ -1934,7 +2013,7 @@ mod tests {
         // 最近一次漂移：输出风格改用「不贴代码、不写路径行号」的通俗口径。
         assert_eq!(
             fnv1a64(normalized.as_bytes()),
-            15114857905984315001_u64,
+            18150600347826935787_u64,
             "主 agent 提示主体漂移：确认是有意改动，再更新此锚点"
         );
 
@@ -1994,8 +2073,10 @@ mod tests {
             suffix.starts_with("\n\n<role name=\"reviewer\" source=\"/abs/path/AGENT.md\">"),
             "段形不对：{suffix}"
         );
-        assert!(suffix.contains("本会话以 `reviewer` agent 身份运行。若本段与上面的通用指引冲突"));
-        assert!(suffix.contains("本角色可用工具：read, bash。运行时拒绝其他任何工具"));
+        assert!(suffix.contains("本会话以 `reviewer` agent 身份运行。"));
+        assert!(suffix.contains("若本段与上面的通用指引冲突，以本段为准。"));
+        assert!(suffix.contains("本角色可用工具：read, bash。"));
+        assert!(suffix.contains("运行时拒绝其他任何工具。"));
         assert!(suffix.contains("You are a senior code reviewer."));
         assert!(suffix.ends_with("</role>"), "段末须闭合：{suffix}");
 

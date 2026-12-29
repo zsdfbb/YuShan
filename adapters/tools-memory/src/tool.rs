@@ -41,31 +41,39 @@ impl Tool for RememberTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "remember",
-            "往跟会话长期记忆写一条事实。两个落点（**必填 `scope`**，**默认 `user`**）：\
-             `user` 写用户画像（~/.yushan/USER.md，进每个会话的稳定前缀，只有这个人看得见）——\
-             关于**用户本人**的偏好、习惯、风格、语言与常用工具链都放这里；\
-             `project` 写本仓记忆（存进仓库里的 .yushan/memory/MEMORY.md，**会进 git**）——\
-             只放换个仓库就不成立的本仓事实。拿不准就用 `user`。三个动作：\
-             add 新增一条（id 已存在会被拒 —— 改用 revise）、revise 改写命中的那条、\
-             retire 移除一条（从索引里拿掉，归档且可恢复）。\n\n只记那些以后的会话仍然成立、\
-             而且读代码看不出来的稳定事实（构建命令、环境约束、已经踩过的坑、用户偏好）；\
-             不要记一次性的过程细节，也不要记代码里已经写明的。每项一句话，最多 160 字节。",
+            "往跨会话长期记忆写一条事实。\
+             两个落点，必填 `scope`，没有缺省。\
+             `user` 写用户画像（~/.yushan/USER.md，进每个会话的稳定前缀）。\
+             只有这个人看得见它。\
+             关于用户本人的偏好、习惯、风格、语言与常用工具链都放这里。\
+             `project` 写本仓记忆（存进仓库里的 .yushan/memory/MEMORY.md）。\
+             它会进 git。\
+             它只放换个仓库就不成立的本仓事实。\
+             拿不准就用 `user`。\
+             三个动作：\
+             add 新增一条（id 已存在会被拒，改用 revise）。\
+             revise 改写命中的那条。\
+             retire 移除一条（从索引里拿掉，归档且可恢复）。\n\n\
+             只记以后的会话仍然成立、而且读代码看不出来的稳定事实。\
+             例如构建命令、环境约束、已经踩过的坑、用户偏好。\
+             不要记一次性的过程细节，也不要记代码里已经写明的。\
+             每项一句话，最多 160 字节。",
             json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["add", "revise", "retire"],
-                        "description": "add=新增一条；revise=改写已有那条；retire=从索引里拿掉（归档，可恢复）"
+                        "description": "add=新增一条。revise=改写已有那条。retire=从索引里拿掉（归档，可恢复）"
                     },
                     "scope": {
                         "type": "string",
                         "enum": ["project", "user"],
-                        "description": "落点：user=用户画像（~/.yushan/USER.md，跨项目常驻，默认）；project=本仓记忆（会进 git，只放换个仓库就不成立的事实）"
+                        "description": "落点。user=用户画像（~/.yushan/USER.md，跨项目常驻）。project=本仓记忆（会进 git，只放换个仓库就不成立的事实）"
                     },
                     "id": {
                         "type": "string",
-                        "description": "稳定的短 id：只能是字母、数字与 `.` `_` `-`（如 bg-dir）；全表唯一"
+                        "description": "稳定的短 id。只能是字母、数字与 `.` `_` `-`（如 bg-dir）。全表唯一"
                     },
                     "text": {
                         "type": "string",

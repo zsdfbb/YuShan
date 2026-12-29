@@ -610,14 +610,16 @@ impl Tool for BashTool {
         ToolSpec::new(
             "bash",
             "通过 `sh -c` 执行 shell 命令（POSIX sh，不是用户的交互式 shell）。\
-             支持 timeout。每次调用都在 workspace 根以一个新的 shell 启动；\
-             相对路径相对它解析，`cd` 不会在调用之间保留。",
+             支持 timeout。\
+             每次调用都在 workspace 根以一个新的 shell 启动。\
+             相对路径相对它解析。\
+             `cd` 不会在调用之间保留。",
             json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "要执行的 shell 命令" },
                     "timeout": { "type": "number", "description": "超时秒数" },
-                    "worktree": { "type": "string", "description": "受管 worktree 名；本次调用在那一棵树里跑（写根 = 该树），不改会话工作区" }
+                    "worktree": { "type": "string", "description": "受管 worktree 名。本次调用在那一棵树里跑（写根 = 该树），不改会话工作区" }
                 },
                 "required": ["command"]
             }),

@@ -26,10 +26,10 @@ fn skill_section(lines: &str) -> String {
     format!(
         "<available_skills>\n\
          你可以加载的 skill。每项形如 `- <command>: <description> (location: <绝对路径>)`。\n\
-         要用某个 skill，用 read 工具打开它的 `location` 并照着那个文件做。\n\
-         skill 正文里的相对路径（例如 `references/...` 或兄弟 skill）按该 skill 自身所在目录解析，\
-         而不是当前工作目录。\n\
-         本运行时没有子 agent，也没有 plan 模式 —— 忽略要求它们的内容。\n\
+         要用某个 skill，用 read 工具打开它的 `location`，照着那个文件做。\n\
+         skill 正文里的相对路径（例如 `references/...` 或兄弟 skill）按该 skill 自身所在目录解析。\n\
+         它不按当前工作目录解析。\n\
+         本运行时没有子 agent，也没有 plan 模式。忽略要求它们的内容。\n\
          \n\
          {lines}\n\
          </available_skills>"

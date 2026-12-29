@@ -29,7 +29,8 @@ impl Tool for LsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "ls",
-            "列出目录内容。不区分大小写排序；目录以 '/' 结尾；含隐藏文件。\
+            "列出目录内容。不区分大小写排序。\
+             目录以 '/' 结尾。含隐藏文件。\
              最多返回 `limit` 条（默认 500），上限 2000 行 / 50KB。",
             json!({
                 "type": "object",

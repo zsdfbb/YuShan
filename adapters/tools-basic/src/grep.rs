@@ -68,11 +68,12 @@ impl Tool for GrepTool {
         // 描述里的上限必须由实现常量插值，否则模型会按错误预算规划取数。
         let description = format!(
             "在文件内容里搜索模式。返回匹配行及其文件路径与行号。\
-             有 ripgrep（rg）时遵从 .gitignore；POSIX 回退（grep -r）不遵从，\
-             而是跳过 .git/target/node_modules/dist/build/.venv。\
-             含 '/' 的 `glob`（如 'src/*.rs'）在有 rg 时能在任意深度匹配；\
-             POSIX 回退不接受这种 glob（在那里用 '*.rs' 这种 basename 形式）。\
-             最多返回 `limit` 处匹配（默认 100）；长行截到 500 字符，\
+             有 ripgrep（rg）时遵从 .gitignore。\
+             POSIX 回退（grep -r）不遵从。\
+             它跳过 .git、target、node_modules 与 .venv 等目录。\
+             含 '/' 的 `glob`（如 'src/*.rs'）在有 rg 时能在任意深度匹配。\
+             POSIX 回退不接受这种 glob，在那里用 '*.rs' 这种 basename 形式。\
+             最多返回 `limit` 处匹配（默认 100）。长行截到 500 字符。\
              输出上限 {} 行 / {} KiB。",
             ys_tool::MAX_LINES,
             GREP_MAX_RESULT_BYTES / 1024,

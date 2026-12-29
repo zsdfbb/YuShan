@@ -44,13 +44,15 @@ impl Tool for FindTool {
         ToolSpec::new(
             "find",
             "按 glob 模式搜文件。返回相对搜索目录的匹配路径。\
-             有 fd 时遵从 .gitignore；POSIX 回退（find）不遵从，而是跳过 \
-             .git/target/node_modules/dist/build/.venv。最多返回 `limit` 条（默认 1000），\
+             有 fd 时遵从 .gitignore。\
+             POSIX 回退（find）不遵从。\
+             它跳过 .git、target、node_modules 与 .venv 等目录。\
+             最多返回 `limit` 条（默认 1000）。\
              上限 2000 行 / 50KB。",
             json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "匹配文件的 glob 模式，如 '*.ts'、'**/*.json' 或 'src/**/*.spec.ts'" },
+                    "pattern": { "type": "string", "description": "匹配文件的 glob 模式。例如 '*.ts'、'**/*.json' 或 'src/**/*.spec.ts'" },
                     "path": { "type": "string", "description": "要搜索的目录（默认是 workspace 根）。相对路径相对 workspace 根解析。" },
                     "limit": { "type": "number", "description": "最多返回多少条（默认 1000）" }
                 },

@@ -2156,17 +2156,18 @@ impl Tool for SubagentAsyncTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "subagent_async",
-            "在后台启动一个子 agent 并立即拿回 handle；你干其它活时它继续跑，\
-             跑完后结果会自动送达 —— 不要 poll 它。用它同时跑多个子任务，\
-             或在子 agent 干活时继续回复用户",
+            "在后台启动一个子 agent 并立即拿回 handle。\
+             你干其它活时它继续跑，跑完后结果自动送达。\
+             不要 poll 它。\
+             用它同时跑多个子任务，或在子 agent 干活时继续回复用户",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "给用户看的 3-5 词标签（显示在工具行里）"},
-                    "prompt": {"type": "string", "description": "完整且自包含的任务；子 agent 看不到这个对话"},
-                    "model": {"type": "string", "description": "可选的模型覆盖；裸名在已登录的 provider 里解析，或用 `provider/model` 形式"},
+                    "prompt": {"type": "string", "description": "完整且自包含的任务。子 agent 看不到这个对话"},
+                    "model": {"type": "string", "description": "可选的模型覆盖。裸名在已登录的 provider 里解析，或用 `provider/model` 形式"},
                     "agent": {"type": "string",
-                             "description": "可选的 agent 名字：省略则是一个普通子 agent；用 `explore` 则是一个只读调查 agent，它用精确的 `path:line` 引用汇报发现且不能写文件。explore 有约 16 轮 / 300 秒的硬预算，到任一项就让它停并汇报已找到的内容。只有当你手上有好几个各自需要多轮的独立探索问题时才用它 —— 在一条消息里发出，让它们并行。一两个小查找自己搜更快：开一个 agent 的成本比查找本身还高。只问每个 agent 一个完整的问题，并说清完整的答案长什么样 —— 开放式的审计会让它无止境地探索，而带很多子问题的任务会花光预算却一个都没查完。其它名字指工作区里定义的自定义 agent。"}
+             "description": "可选的 agent 名字。省略则是一个普通子 agent。用 `explore` 则是一个只读调查 agent：它用精确的 `path:line` 引用汇报发现，且不能写文件。explore 有约 16 轮 / 300 秒的硬预算。到任一项就让它停并汇报已找到的内容。只有当你手上有好几个各自需要多轮的独立探索问题时才用它。在一条消息里发出，让它们并行。一两个小查找自己搜更快，开一个 agent 的成本比查找本身还高。只问每个 agent 一个完整的问题，并说清完整的答案长什么样。开放式的审计会让它无止境地探索。带很多子问题的任务会花光预算却一个都没查完。其它名字指工作区里定义的自定义 agent。"}
                 },
                 "required": ["description", "prompt"]
             }),

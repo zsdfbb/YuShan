@@ -26,6 +26,9 @@
 # 测试前先跑两条 lint：函数长度（`scripts/lint-fn-length.py`，超过 100 代码行、
 # 排除空行与注释行）与函数名长度（`scripts/lint-fn-name.py`，非测试 fn 名 > 32 字符；
 # 测试函数豁免）—— 一律失败，免得超长函数 / 超长名在测试全绿时照样长起来。
+# 第三条是提示词文本 lint（`scripts/lint-prompt-text.py`）：硬违规总数不得高于
+# `--baseline 6`（改写后的残留，逐条理由见 `docs/design-final/prompt-style.md`），
+# 另带 `AGENTS.md` 15,360 字节尺寸门。
 #
 # 构建后还要求**零 warning**（`scripts/lint-warnings.py`）：复用 `--message-format=json`
 # 那份输出，不额外编译。有告警就会淹没新告警 —— 「反正一直有」比没有更难发现。
@@ -103,6 +106,15 @@ if [ "$DO_LINT" -eq 1 ]; then
   if ! python3 scripts/lint-fn-name.py; then
     echo "par-test: ✗ 函数名 lint 未通过（非测试 fn 名超过 32 字符，见上）" >&2
     echo "par-test:   改名或折平参数表后重跑；只跑测试可加 --no-lint" >&2
+    exit 1
+  fi
+  if ! python3 scripts/lint-prompt-text.py --self-test >/dev/null; then
+    echo "par-test: ✗ 提示词文本 lint 自测失败（scripts/lint-prompt-text.py 自身坏了）" >&2
+    exit 1
+  fi
+  if ! python3 scripts/lint-prompt-text.py --baseline 6 --no-soft; then
+    echo "par-test: ✗ 提示词文本 lint 未通过（硬违规超过当前基线或 AGENTS.md 超尺寸，见上）" >&2
+    echo "par-test:   改文案后重跑并调低基线；只跑测试可加 --no-lint" >&2
     exit 1
   fi
 fi

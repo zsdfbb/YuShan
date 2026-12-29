@@ -52,8 +52,11 @@ impl Tool for BashBgTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "bash_bg",
-            "在后台启动一条 shell 命令，立刻拿到句柄；你继续做别的事时它照常跑。\
-             它跑完后结果会自动送到你面前 —— 不要 poll 它。适合耗时超过几秒的命令（测试、构建）；\
+            "在后台启动一条 shell 命令，立刻拿到句柄。\
+             你继续做别的事时它照常跑。\
+             它跑完后结果会自动送到你面前。\
+             不要 poll 它。\
+             适合耗时超过几秒的命令（测试、构建）。\
              快命令用 bash。",
             json!({
                 "type": "object",
@@ -202,8 +205,11 @@ mod tests {
         assert_eq!(spec.name, "bash_bg");
         assert_eq!(
             spec.description,
-            "在后台启动一条 shell 命令，立刻拿到句柄；你继续做别的事时它照常跑。\
-             它跑完后结果会自动送到你面前 —— 不要 poll 它。适合耗时超过几秒的命令（测试、构建）；\
+            "在后台启动一条 shell 命令，立刻拿到句柄。\
+             你继续做别的事时它照常跑。\
+             它跑完后结果会自动送到你面前。\
+             不要 poll 它。\
+             适合耗时超过几秒的命令（测试、构建）。\
              快命令用 bash。"
         );
         assert!(

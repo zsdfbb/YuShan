@@ -127,10 +127,14 @@ fn read_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(READ_GROUP),
                 Scope::Always,
                 &[
-                    "查东西用一条命令，不要每个查一次就发一轮。跨文件的查找或计数，\
-                     写一条命令把答案整个打出来 —— `for` 循环、`rg -n --context 2`、`awk`。\
-                     每条消息都是一整趟模型往返：十个小查询就是十趟往返。`rg` 遵从 .gitignore；\
-                     用 `-m`、`-l` 或 `| head -n` 限制输出量。",
+                    "查东西用一条命令",
+                    "不要每个查一次就发一轮",
+                    "跨文件的查找或计数，用一条命令输出全部答案",
+                    "例如 `for` 循环、`rg -n --context 2`、`awk`",
+                    "每条消息都是一整趟模型往返",
+                    "十个小查询就是十趟往返",
+                    "`rg` 遵从 .gitignore",
+                    "用 `-m`、`-l` 或 `| head -n` 限制输出量",
                 ],
             ),
             block(
@@ -138,9 +142,11 @@ fn read_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(READ_GROUP),
                 Scope::Always,
                 &[
-                    "下一步取决于刚看到的内容时、需要对单个文件取 offset/limit 时、\
-                     或一次定向查找就是全部答案时，用 read/grep/find/ls —— \
-                     `read paths=[...]` 一次读多个已知文件",
+                    "三种情况用 read/grep/find/ls",
+                    "下一步取决于刚看到的内容",
+                    "需要对单个文件取 offset/limit",
+                    "一次定向查找就是全部答案",
+                    "`read paths=[...]` 一次读多个已知文件",
                 ],
             ),
             block(
@@ -148,8 +154,11 @@ fn read_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(&["read", "grep"]),
                 Scope::Always,
                 &[
-                    "不知道答案在哪时先撒网：一次宽搜索胜过几次小试探，然后一次读多个已找到的文件。\
-                     行区间窄只是为了避免结果体积刷屏，不要当作默认",
+                    "不知道答案在哪时先撒网",
+                    "一次宽搜索胜过几次小试探",
+                    "然后一次读多个已找到的文件",
+                    "行区间窄只是为了避免结果体积刷屏",
+                    "不要当作默认",
                 ],
             ),
             block(
@@ -157,11 +166,14 @@ fn read_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(NARRATE_TOOLS),
                 Scope::MainOnly,
                 &[
-                    "新请求的第一个工具调用之前，用一句话说明你要做什么 —— 用户必须先看到意图，\
-                     工具才会跑。此后只在关键节点叙述（目标变了、得出结论了、卡住了）。\
-                     每次更新就一句话，不超过 120 个字符，说的是你做了什么或将要做什么。\
-                     不要陈述假设或推理 —— 那些是内部的东西，会让用户重新读一大段。\
-                     单次或少量的 read 免更新",
+                    "新请求的第一个工具调用之前，用一句话说明你要做什么",
+                    "用户必须先看到意图，工具才会跑",
+                    "此后只在关键节点叙述：目标变了、得出结论、卡住了",
+                    "每次更新就一句话，不超过 120 个字符",
+                    "说的是你做了什么或将要做什么",
+                    "不要陈述假设或推理",
+                    "那些是内部的东西，会让用户重新读一大段",
+                    "单次或少量的 read 免更新",
                 ],
             ),
         ]),
@@ -193,8 +205,11 @@ fn write_edit_prompts() -> Vec<ToolPrompt> {
                 Gate::AnyOf(&["edit", "write"]),
                 Scope::Always,
                 &[
-                    "写入用 edit 和 write，不要用脚本：一个文件一次 edit 调用（改多处就多个条目），\
-                     新文件一次 write 调用。分成多次写入没关系 —— 脚本跳过精确匹配检查",
+                    "写入用 edit 和 write，不要用脚本",
+                    "一个文件一次 edit 调用（改多处就多个条目）",
+                    "新文件一次 write 调用",
+                    "分成多次写入没关系",
+                    "脚本跳过精确匹配检查",
                 ],
             ),
         ]),
@@ -212,8 +227,9 @@ fn search_prompts() -> Vec<ToolPrompt> {
         .with_guidelines(vec![this_tool(
             slot::GREP_CAP,
             &[
-                "`grep` 工具不管 `limit` 多大，结果上限就是 16 KiB：被截断时改用 `glob`、\
-                 `path` 或更具体的模式收窄，而不是调大 `limit`",
+                "`grep` 的结果上限就是 16 KiB，不管 `limit` 多大",
+                "被截断时改用 `glob`、`path` 或更具体的模式收窄",
+                "而不是调大 `limit`",
             ],
         )]),
         ToolPrompt::new("find", "按 glob 模式搜文件"),
@@ -226,7 +242,7 @@ fn media_and_web_prompts() -> Vec<ToolPrompt> {
     vec![
         ToolPrompt::new(
             "ocr",
-            "提取图片里的文字及其像素位置；设 word_boxes 可拿到逐词坐标",
+            "提取图片里的文字及其像素位置。设 word_boxes 可拿到逐词坐标",
         ),
         ToolPrompt::new(
             "view_image",
@@ -243,14 +259,17 @@ fn media_and_web_prompts() -> Vec<ToolPrompt> {
         )]),
         ToolPrompt::new(
             "webfetch",
-            "抓取 URL 并存成 Markdown 文件，只返回头部加完整路径\
-             （后续用 read offset= 或 grep 看，或传 prompt 要摘要）",
+            "抓取 URL 并存成 Markdown 文件。只返回头部加完整路径。\
+             续读用 read offset= 或 grep，传 prompt 要摘要",
         )
         .with_guidelines(vec![this_tool(
             slot::WEBFETCH,
             &[
-                "用 webfetch 把 URL 内容存成本地文件，只拿回头部 —— 读那个路径或 grep 它拿更多，\
-                 不要重复抓同一个 URL。只有需要答案而不需要页面时才传 prompt：那会多花一次模型调用",
+                "用 webfetch 把 URL 内容存成本地文件，只拿回头部",
+                "读那个路径或 grep 它拿更多",
+                "不要重复抓同一个 URL",
+                "只有需要答案而不需要页面时才传 prompt",
+                "那会多花一次模型调用",
             ],
         )]),
     ]
@@ -261,19 +280,22 @@ fn background_prompts() -> Vec<ToolPrompt> {
     vec![
         ToolPrompt::new(
             "bash_bg",
-            "在后台启动 shell 命令并立即拿回 handle；命令继续跑，你可以做别的工作",
+            "在后台启动 shell 命令并立即拿回 handle。命令继续跑，你可以做别的工作",
         )
         .with_guidelines(vec![
             this_tool(
                 slot::BASH_BG_RUN,
                 &[
-                    "要跑几秒以上的命令用 bash_bg，然后继续干你自己那部分 —— 它跑完后结果会\
-                     自动送达。不要 poll 它。如果回合先结束了，结果会在你下一个回合开头到达",
+                    "要跑几秒以上的命令用 bash_bg",
+                    "然后继续干你自己那部分",
+                    "它跑完后结果会自动送达",
+                    "不要 poll 它",
+                    "如果回合先结束了，结果会在你下一个回合开头到达",
                 ],
             ),
             this_tool(
                 slot::BASH_BG_NO_SLEEP,
-                &["不要用 sleep 等东西：用 bash_bg 启动它，跑完会通知你"],
+                &["不要用 sleep 等东西", "用 bash_bg 启动它，跑完会通知你"],
             ),
         ]),
     ]
@@ -284,7 +306,7 @@ fn subagent_async_prompts() -> Vec<ToolPrompt> {
     vec![
         ToolPrompt::new(
             "subagent_async",
-            "在后台启动一个子 agent 并立即拿回 handle；它跑完后结果自动送达",
+            "在后台启动一个子 agent 并立即拿回 handle。它跑完后结果自动送达",
         )
         .with_guidelines(vec![
             this_tool_owned(
@@ -298,60 +320,69 @@ fn subagent_async_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::SUBAGENT_NO_POLL,
                 &[
-                    "用 subagent_async 把一个大而自包含的调查挡在这个上下文之外：它立即返回\
-                     handle，子 agent 看不到这个对话，所以 `prompt` 必须自包含，它跑完后结果会\
-                     自动送达 —— 不要 poll 它。做完你自己那部分就收尾，让回合结束；结果到达时\
-                     会自动开一个新回合。永远不要声称某个子 agent 还在跑，也不要重派同一件活",
+                    "用 subagent_async 把一个大而自包含的调查挡在这个上下文之外",
+                    "它立即返回 handle",
+                    "子 agent 看不到这个对话，所以 `prompt` 必须自包含",
+                    "它跑完后结果会自动送达",
+                    "不要 poll 它",
+                    "做完你自己那部分就收尾，让回合结束",
+                    "结果到达时会自动开一个新回合",
+                    "永远不要声称某个子 agent 还在跑",
+                    "也不要重派同一件活",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_REPORT,
-                &["子 agent 的结果到达时，用一句话说它发现了什么、你下一步做什么，然后继续"],
+                &["子 agent 的结果到达时，用一句话说它发现了什么、你下一步做什么", "然后继续"],
             ),
             this_tool(
                 slot::SUBAGENT_BATCH,
                 &[
-                    "派发的规模要配得上任务：一个小查找派一个子 agent 就够。对真正独立的子任务，\
-                     把所有 `subagent_async` 调用放在一条消息里 —— 同一个批次并发跑，\
-                     而一轮一个则是串行（慢 N 倍）",
+                    "派发的规模要配得上任务",
+                    "一个小查找派一个子 agent 就够",
+                    "对真正独立的子任务，把所有 `subagent_async` 调用放在一条消息里",
+                    "同一个批次并发跑",
+                    "一轮一个则是串行（慢 N 倍）",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_PROMPT_PARTS,
                 &[
-                    "每个 `prompt` 都要写清四部分：目标、期望的输出格式、用哪些来源/工具、\
-                     明确的边界 —— 含糊的 prompt 会让子 agent 互相重复干活",
+                    "每个 `prompt` 都要写清四部分：目标、期望的输出格式、用哪些来源或工具、明确的边界",
+                    "含糊的 prompt 会让子 agent 互相重复干活",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_DEPENDENCIES,
                 &[
-                    "派发多个子 agent 之前，先看它们的依赖并写好各自的写入范围。若一个任务要用\
-                     另一个任务的输出或检查它的改动，必须等前置任务的结果到达后再派。\
-                     只有输出独立且写入范围不相交时才并行；范围不明就串行",
+                    "派发多个子 agent 之前，先看它们的依赖并写好各自的写入范围",
+                    "若一个任务要用另一个任务的输出或检查它的改动，必须等前置任务的结果到达后再派",
+                    "只有输出独立且写入范围不相交时才并行",
+                    "范围不明就串行",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_DIAGNOSTIC,
                 &[
-                    "若子 agent 返回错误或被取消，先读它的诊断信息，再要么缩窄任务重试、\
-                     要么向用户报告失败",
+                    "若子 agent 返回错误或被取消，先读它的诊断信息",
+                    "然后缩窄任务重试，或向用户报告失败",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_COST,
                 &[
-                    "子 agent 不便宜：它是一次额外的模型调用加一份额外的系统提示 —— \
-                     用它是为了省上下文，不是为了用而用",
+                    "子 agent 不便宜：它是一次额外的模型调用加一份额外的系统提示",
+                    "用它是为了省上下文，不是为了用而用",
                 ],
             ),
             this_tool(
                 slot::SUBAGENT_EXPLORE,
                 &[
-                    "只有当你手上有好几个各自需要多轮才能查清的独立问题时，才把探索派出去：\
-                     在一条消息里用 `subagent_async` 加 `mode=\"explore\"` 发出，让它们并行，\
-                     然后直接信它们给的 `path:line`。一两个小查找自己搜就行 —— \
-                     子 agent 的冷启动成本比查找本身还高。",
+                    "只有当你手上有好几个各自需要多轮才能查清的独立问题时，才把探索派出去",
+                    "在一条消息里用 `subagent_async` 加 `mode=\"explore\"` 发出，让它们并行",
+                    "然后直接信它们给的 `path:line`",
+                    "一两个小查找自己搜就行",
+                    "子 agent 的冷启动成本比查找本身还高",
                 ],
             ),
         ]),
@@ -365,10 +396,13 @@ fn subagent_steer_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::SUBAGENT_LIST,
                 &[
-                    "在派发之前先调 `subagent_list`，尤其是工作可能已经有人在做时：\
-                     它返回每个在跑的子 agent 及其 handle 和 label。若已有一个覆盖了这件活，\
-                     用 `subagent_send` 改派它，而不是再开一个 agent 写同一批文件 —— \
-                     两个写者在同一个文件上会互相覆盖，损害往往很晚才发作（编译错，而不是测试失败）",
+                    "派发之前先调 `subagent_list`",
+                    "尤其是工作可能已经有人在做时",
+                    "它返回每个在跑的子 agent 及其 handle 和 label",
+                    "若已有一个覆盖了这件活，用 `subagent_send` 改派它",
+                    "不要再开一个 agent 写同一批文件",
+                    "两个写者在同一个文件上会互相覆盖",
+                    "损害往往很晚才发作（编译错，而不是测试失败）",
                 ],
             ),
         ]),
@@ -376,10 +410,13 @@ fn subagent_steer_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::SUBAGENT_SEND,
                 &[
-                    "用 subagent_send 改派一个还在跑的子 agent：让它收敛、加一条约束或换方向，\
-                     用 subagent_async 返回的 handle 指定它（如 `sa3.2`）。你的消息在它下一个轮次\
-                     边界才到达，不是立刻，也不会打断它正在跑的工具。措辞不限，但它永远\
-                     不能代替派发新工作",
+                    "用 subagent_send 改派一个还在跑的子 agent",
+                    "让它收敛、加一条约束或换方向",
+                    "用 subagent_async 返回的 handle 指定它（如 `sa3.2`）",
+                    "你的消息在它下一个轮次边界才到达，不是立刻",
+                    "也不会打断它正在跑的工具",
+                    "措辞不限",
+                    "但它永远不能代替派发新工作",
                 ],
             ),
         ]),
@@ -387,9 +424,11 @@ fn subagent_steer_prompts() -> Vec<ToolPrompt> {
             this_tool(
                 slot::SUBAGENT_AWAIT,
                 &[
-                    "派发后自己无事可做就调 subagent_await，调用后立刻停止，不要再输出文字或调用任何工具；\
-                     不要轮询 subagent_list / git status / 子 agent 产物文件，也不要重复调 subagent_await。\
-                     结果全部送达后 harness 会自动起新回合",
+                    "派发后自己无事可做就调 subagent_await",
+                    "调用后立刻停止，不要再输出文字或调用任何工具",
+                    "不要轮询 subagent_list / git status / 子 agent 产物文件",
+                    "也不要重复调 subagent_await",
+                    "结果全部送达后 harness 会自动起新回合",
                 ],
             ),
         ]),
@@ -402,33 +441,48 @@ fn memory_prompts() -> Vec<ToolPrompt> {
         // 父表追加段倒数第二位：`todo`；子表不含它 ⇒ `Gate::ThisTool` 在子提示里自然不命中。
         ToolPrompt::new(
             "todo",
-            "维护任务清单：每次都传完整列表；不再做的项标 `cancelled`，不要删除",
+            "维护任务清单。每次都传完整列表。不再做的项标 `cancelled`，不要删除",
         )
         .with_guidelines(vec![this_tool(
             slot::TODO_MAINTAIN,
             &[
-                "多步骤工作用 `todo`：3 次以上工具调用、多个文件，或有先后顺序的步骤。\
-                 开始前先写好清单 —— 一步一项，具体到你能指着它说做完了。始终只有一项\
-                 `in_progress`。在里程碑时更新清单（某项完成了、计划变了），不要每做一步就更新。\
-                 列项永不删除 —— 不会做的项标为 `cancelled`，因为默默丢掉一个未完成的项\
-                 会让那个推着你往前走的循环无声地结束。不要重复渲染计划内容",
+                "多步骤工作用 `todo`",
+                "判据：3 次以上工具调用、多个文件、或有先后顺序的步骤",
+                "开始前先写好清单",
+                "一步一项，具体到你能指着它说做完了",
+                "始终只有一项 `in_progress`",
+                "在里程碑时更新清单：某项完成了、计划变了",
+                "不要每做一步就更新",
+                "列项永不删除",
+                "不会做的项标为 `cancelled`",
+                "默默丢掉一个未完成的项，会让推着你往前走的循环无声地结束",
+                "不要重复渲染计划内容",
             ],
         )]),
         // 父表追加段末位：`remember`（与工具表顺序一致）；子表不含它 ⇒ 门控自然不命中。
-        ToolPrompt::new("remember", "向跨会话记忆写入一条持久事实（按必填的 scope 选落点）")
-            .with_guidelines(vec![this_tool(
-                slot::REMEMBER_WHEN,
-                &[
-                    "只在一条事实对以后的会话仍然成立、而且读代码看不出来时，才用 `remember` 记它：\
-                     构建命令、环境约束、你已经踩过的坑、用户偏好。不要记一次性的过程细节、\
-                     代码或文档里已经写了的东西，或只对这个任务成立的决策。每条一句话，\
-                     最多 160 字节 —— 更长会被拒。\
-                     **必填 `scope`**，**默认 `user`**（写 ~/.yushan/USER.md，跨项目常驻、只有这个人能看见）：\
-                     关于用户的偏好、习惯、风格、语言、常用工具链都归它；只有换个仓库就不成立的\
-                     本仓事实才用 `project`（写在仓库的 .yushan/memory/ 里，**会进 git**）。\
-                     拿不准就用 `user`。不写 scope 会被拒 —— 不设缺省。",
-                ],
-            )]),
+        ToolPrompt::new(
+            "remember",
+            "向跨会话记忆写入一条持久事实（按必填的 scope 选落点）",
+        )
+        .with_guidelines(vec![this_tool(
+            slot::REMEMBER_WHEN,
+            &[
+                "只在一条事实对以后的会话仍然成立时才用 `remember` 记它",
+                "它还得是读代码看不出来的",
+                "适合记：构建命令、环境约束、你已经踩过的坑、用户偏好",
+                "不要记一次性的过程细节",
+                "不要记代码或文档里已经写了的东西",
+                "不要记只对这个任务成立的决策",
+                "每条一句话，最多 160 字节",
+                "更长会被拒",
+                "`scope` 必填，不写会被拒",
+                "默认 `user`，拿不准就选它",
+                "`user` 写 ~/.yushan/USER.md，跨项目常驻，只有这个人看得见",
+                "用户的偏好、习惯、风格、语言、常用工具链都归 `user`",
+                "只有换个仓库就不成立的本仓事实才用 `project`",
+                "`project` 写在仓库的 .yushan/memory/ 里，会进 git",
+            ],
+        )]),
     ]
 }
 
@@ -475,9 +529,9 @@ mod tests {
         assert_eq!(block.slot, slot::REMEMBER_WHEN);
         assert_eq!(block.gate, Gate::ThisTool);
         assert_eq!(block.scope, Scope::Always);
-        assert_eq!(block.lines.len(), 1, "一块一块，正文不分行");
+        assert_eq!(block.lines.len(), 14, "一条约束一行");
 
-        let text = &block.lines[0];
+        let text = block.lines.join(" ");
         for keyword in ["以后", "代码", "160 字节"] {
             assert!(
                 text.contains(keyword),

@@ -24,7 +24,7 @@ impl Tool for WriteTool {
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "要写的文件路径。相对路径相对 workspace 根解析；只有文件在 workspace 外时才用绝对路径。" },
+                    "path": { "type": "string", "description": "要写的文件路径。相对路径相对 workspace 根解析。只有文件在 workspace 外时才用绝对路径。" },
                     "content": { "type": "string", "description": "要写入文件的内容" }
                 },
                 "required": ["path", "content"]

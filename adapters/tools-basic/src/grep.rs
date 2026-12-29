@@ -399,8 +399,14 @@ fn grep_argv(
     for dir in EXCLUDED_DIRS {
         argv.push(format!("--exclude-dir={dir}"));
     }
-    // 受管树落在仓内（`.yushan/worktree/`）：按 basename 排除 `worktree` 会误伤同名目录 ⇒ 只排精确路径。
-    argv.push("--exclude=*/.yushan/worktree/*".into());
+    // 受管树落在仓内（`.yushan/worktree/`）：按 basename 排除 `worktree` 会误伤同名目录 ⇒ 锚定到搜索根再排。
+    // 不能写 `*/.yushan/worktree/*`：grep 拿它比**完整路径**，搜索根本身就在受管树里时整棵树全被排掉（搜出空集）。
+    for p in paths {
+        argv.push(format!(
+            "--exclude={}/.yushan/worktree/*",
+            p.to_string_lossy()
+        ));
+    }
     if let Some(g) = glob {
         argv.push(format!("--include={g}"));
     }
@@ -1591,6 +1597,25 @@ mod tests {
         assert!(
             result.content.contains("worktree/c.txt"),
             "同名 `worktree` 目录不得被误伤：{}",
+            brief(&result.content)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 搜索根本身落在受管树里（会话 cwd 就是个 worktree）时，不得把整棵树排掉。
+    #[tokio::test]
+    async fn test_grep_posix_root_inside_managed_worktree_still_searches() {
+        let dir = test_dir("grep_posix_root_in_tree");
+        let ws = dir.join(".yushan/worktree/pr-3");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/x.txt"), "NEEDLE\n").unwrap();
+
+        let result = call(&posix_tool(&ws), json!({ "pattern": "NEEDLE" })).await;
+
+        assert!(
+            result.content.contains("src/x.txt"),
+            "搜索根在受管树内时仍得命中：{}",
             brief(&result.content)
         );
 

@@ -125,6 +125,13 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 TEST_TMP="$REPO/tmp/tmpdir"
 OUTSIDE_TMP="$REPO/tmp/outside"
 mkdir -p "$TEST_TMP" "$OUTSIDE_TMP" || exit 1
+# 测试夹具不得落在仓库根；发现残留就报错，避免未跟踪目录污染工作区。
+strays=$(find "$REPO" -maxdepth 1 -type d \( -name 'yushan_rel_tmp*' -o -name 'yushan_rel_fetched*' -o -name 'yushan_rel_tmpdir*' \) -print)
+if [ -n "$strays" ]; then
+  echo "par-test: 仓库根存在相对路径测试夹具残留" >&2
+  echo "$strays" >&2
+  exit 1
+fi
 export TMPDIR="$TEST_TMP"
 export GIT_CEILING_DIRECTORIES="$REPO/tmp"
 

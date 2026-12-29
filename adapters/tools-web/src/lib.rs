@@ -496,6 +496,22 @@ mod tests {
     /// 本模块会读写的全部 env 键（恢复集合；`USERPROFILE` 是 `HOME` 的后备）。
     const TEST_KEYS: &[&str] = &["HOME", "TMPDIR", "USERPROFILE"];
 
+    /// 相对路径夹具一律落在 `./tmp` 内，即使断言失效也不会污染仓库根。
+    fn relative_fixture(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        PathBuf::from("tmp").join(format!("{name}_{}_{seq}", std::process::id()))
+    }
+
+    /// 收尾清掉夹具；即便中途 panic 也不留空目录。
+    struct FixtureGuard(PathBuf);
+
+    impl Drop for FixtureGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// 测试目录名含进程内原子序号 + `process::id()`，并行测试不得撞名。
     fn test_dir(name: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -688,15 +704,13 @@ mod tests {
     fn test_relative_tmpdir_is_rejected_and_creates_nothing() {
         let _lock = env_lock();
         let _env = EnvRestore::capture(TEST_KEYS);
-        let rel_tmp = format!("yushan_rel_tmpdir_{}", std::process::id());
+        let rel_tmp = relative_fixture("yushan_rel_tmpdir");
+        let _guard = FixtureGuard(rel_tmp.clone());
 
-        // 前提：CWD 里本来没有这个名字（否则下面的断言证明不了「没建」）。
-        assert!(
-            !Path::new(&rel_tmp).exists(),
-            "CWD 里不该预先存在 {rel_tmp}"
-        );
+        // 前提：夹具本来不存在（否则下面的断言证明不了「没建」）。
+        assert!(!rel_tmp.exists(), "夹具不该预先存在 {}", rel_tmp.display());
 
-        set_env(Some(""), Some(&rel_tmp));
+        set_env(Some(""), Some(rel_tmp.to_str().unwrap()));
         let (tier, note) = resolve_fetched_dir(None);
 
         assert_eq!(tier, FetchedDir::None, "两档都不可用 → 宁可不落盘");
@@ -706,7 +720,7 @@ mod tests {
             "全败必须明说没有落盘目录"
         );
         assert!(
-            !Path::new(&rel_tmp).exists(),
+            !rel_tmp.exists(),
             "相对 TMPDIR 下不得真的建目录（会落进用户仓库）"
         );
     }
@@ -716,17 +730,22 @@ mod tests {
     fn test_all_tiers_fail_keeps_both_override_note_and_no_dir_notice() {
         let _lock = env_lock();
         let _env = EnvRestore::capture(TEST_KEYS);
-        let rel_dir = format!("yushan_rel_fetched_{}", std::process::id());
-        let rel_tmp = format!("yushan_rel_tmp_{}", std::process::id());
+        let rel_dir = relative_fixture("yushan_rel_fetched");
+        let rel_tmp = relative_fixture("yushan_rel_tmp");
+        let _guard = FixtureGuard(rel_dir.clone());
+        let _tmp_guard = FixtureGuard(rel_tmp.clone());
 
-        set_env(Some(""), Some(&rel_tmp));
-        let (tier, note) = resolve_fetched_dir(Some(Path::new(&rel_dir)));
+        set_env(Some(""), Some(rel_tmp.to_str().unwrap()));
+        let (tier, note) = resolve_fetched_dir(Some(&rel_dir));
 
         assert_eq!(tier, FetchedDir::None);
         let note = note.expect("四档全败必须给说明");
 
         // ① 用户显式配置被丢弃这件事没被吞掉。
-        assert!(note.contains(&rel_dir), "须点名被忽略的目录：{note}");
+        assert!(
+            note.contains(&rel_dir.display().to_string()),
+            "须点名被忽略的目录：{note}"
+        );
         assert!(note.contains("已忽略"), "须明说被忽略：{note}");
         // ② 「无路可走」这件事也没被吞掉。
         assert!(
@@ -736,8 +755,8 @@ mod tests {
         // 两条**拼接**（不是后者覆盖前者）。
         assert!(note.lines().count() >= 2, "应是多条信息拼接：{note:?}");
 
-        assert!(!Path::new(&rel_dir).exists());
-        assert!(!Path::new(&rel_tmp).exists());
+        assert!(!rel_dir.exists());
+        assert!(!rel_tmp.exists());
     }
 
     /// `Override` 档不可用（绝对路径但建不出来）→ 降级到主档并明说。
@@ -837,7 +856,9 @@ mod tests {
         }
 
         // 两个真实坑同时出现 → 无档可用（也不许退化成相对路径）。
-        set_env(Some(""), Some("rel_tmp"));
+        let rel_tmp = relative_fixture("rel_tmp");
+        let _guard = FixtureGuard(rel_tmp.clone());
+        set_env(Some(""), Some(rel_tmp.to_str().unwrap()));
         assert_eq!(resolve_fetched_dir(None).0, FetchedDir::None);
 
         let _ = std::fs::remove_dir_all(&abs);

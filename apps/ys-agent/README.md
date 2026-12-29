@@ -15,7 +15,6 @@
 - [TUI 键位](#tui-键位)
 - [CLI 参数](#cli-参数)
 - [worktree 子命令](#worktree-子命令)
-- [session 子命令](#session-子命令)
 - [配置文件](#配置文件)
 - [文件与目录](#文件与目录)
 - [退出码与输出约定](#退出码与输出约定)
@@ -33,34 +32,20 @@ $ ./target/release/ys-agent             # 交互式 TUI（默认）
 
 ### Windows 上启动
 
-产物是原生 PE（`target/release/ys-agent.exe`），直接跑，不经 WSL。
-
-**一键构建 + 安装**（在仓库根目录的 PowerShell / cmd，不需要先卸载，会原地覆盖）：
-
-```console
-> .\scripts\install.cmd                   # 构建 release + 安装 + 自检
-> ys-agent --version                      # 验证：ys-agent 0.0.2
-> where.exe ys-agent                      # 验证：指向安装目录
-```
-
-开关：`all`（两个二进制）/ `-DryRun`（只报计划）/ `-Dest DIR` / `-NoPath` / `-Uninstall`（只删二进制，
-不动 `~\.yushan`）。装到 `PATH` 上已有 `ys-agent.exe` 的目录，否则 `%LOCALAPPDATA%\Programs\yushan\bin`，
-并自动写进用户级 PATH。
-
-不用脚本的两步（产物直接跑）：
+产物是原生 PE（`target/release/ys-agent.exe`），直接跑，不经 WSL：
 
 ```console
 $ ./scripts/cargo-build.sh build --release
 $ ./target/release/ys-agent.exe                 # 交互式 TUI
 ```
 
-前置：Rust 1.88+（host `x86_64-pc-windows-msvc`）+ MSVC Build Tools（rustc 自己找链接器，不在 `PATH` 也行；
-缺了装 `winget install Microsoft.VisualStudio.2022.BuildTools`）；
+前置：Rust 1.88+（host `x86_64-pc-windows-msvc`）+ MSVC Build Tools（rustc 自己找链接器，不在 `PATH` 也行）；
 **装 ripgrep 与 fd**（无后端时回退的 `grep -r` / `find` 在 Windows 上不存在）。
-`./scripts/install.sh` 不适用于 Windows（依赖检查只认 Debian/Ubuntu 与 macOS）—— 用 `install.cmd`。
+`./scripts/install.sh` 不适用于 Windows（依赖检查只认 Debian/Ubuntu 与 macOS）——
+把 `target/release/ys-agent.exe` 拷到 `PATH` 里任一目录即可（是副本，重建后要再拍一次）。
 
-Windows 上的行为差异（`bash` 工具跑 `cmd /C`、只有 Ctrl+C、TUI 状态行按 UTC 等）与完整安装说明
-（开关表 / 错误文案对照 / 卸载）见 [`docs/design-final/windows.md`](../../docs/design-final/windows.md) §5。
+Windows 上的行为差异（`bash` 工具跑 `cmd /C`、沙箱不可用、只有 Ctrl+C、TUI 状态行按 UTC 等）见
+[`docs/design-final/windows.md`](../../docs/design-final/windows.md) §5。
 
 **工作区是当前目录**：所有文件工具（`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls`）
 都以启动时的 CWD 为根；project 级 skill 也从 `<cwd>/.yushan/skills` 扫。
@@ -229,8 +214,6 @@ ys-agent -j|--json [flags] <任务>  JSON 事件
 ys-agent -r|--resume [<id>]        恢复会话（裸 = 列表选择）
 ys-agent wt|worktree <动词> …     见下一节（动词简写 c / a / l / rm）
 ys-agent worktree --help            打印 worktree 子命令帮助后退出
-ys-agent s|session [list]         列出会话（每行 `<id>\t<标题>`，新的在前；短名 `s`）
-ys-agent s|session --help           打印 session 子命令帮助后退出
 ys-agent init                      生成 / 补齐配置文件（只补缺失键，不覆盖已有值）
 ys-agent init --help               打印 init 子命令帮助后退出
 ys-agent --help | -h | help       打印帮助后退出（不读凭证、不建运行时）
@@ -256,8 +239,7 @@ ys-agent --version                打印版本后退出（不读凭证、不建�
 **flag 的位置规则**：
 
 - **交互式**：`--debug` / `--resume [<id>]` 及短名 `-d` / `-r` 只看**开头**的 flag 区，两者顺序无关、可重复（last-wins）；
-  碰到第一个非 flag 裸词就停止剥离；该裸词不是已知子命令（`worktree` / `wt` / `session` / `s` / `init` / `help`）则报未知参数。
-  公共 flag 在 `session` / `init` / `worktree` 子命令里可放在动词前后（先剥离 flag，再判动词）。
+  碰到第一个非 flag 裸词就停止剥离；该裸词不是已知子命令（`worktree` / `wt` / `init` / `help`）则报未知参数。
 - **`-p` / `-j`**：flag 必须紧跟在模式 flag 之后、任务文本之前。任务文本一旦开始，
   后面的 `--stats` / `-s` / `--debug` / `-d` 就是文本的一部分（`-p "任务 --debug"` 原样发给模型）。
 - `--` 结束 flag 剥离且自身不进任务文本：`-p -s -- x` 是「开 stats + 任务 `x`」，
@@ -296,22 +278,6 @@ $ ys-agent worktree --help                 # 子命令帮助（wt / help / -h �
 - 非终端环境里 `create` 建完树就退出（不打 TUI）；要在那棵树里开会话，用 `worktree attach <name>`。
 - `--resume` 会读会话 meta 里记录的工作区：没有显式 `create`/`attach` 且树还在 ⇒ 自动回到那棵树。
 - 名字参数可选；首 token 以 `-` 开头即视为无名（`worktree create -p "任务"` 不会建出名为 `-p` 的树）。
-
-## session 子命令
-
-看过去开过哪些会话：每行 `<id>\t<标题>`，按最近活动倒序，`id` 直接可喂给 `--resume <id>`。
-
-```console
-$ ys-agent session list
-2026-10-11-feat	给 bash 工具加 worktree 入参
-2026-10-10-abc	解释这个仓库的架构
-```
-
-- `list` 可省：`ys-agent session` 与 `ys-agent session list` 同义。
-- **短名 `s`**：`ys-agent s` / `ys-agent s list` 与长形态逐字等价，纯别名（与 `wt` 同形）。
-- **清单走 stdout、说明走 stderr**（会话目录、空列表提示），所以 `ys-agent session list | cut -f1` 是干净的。
-- 空目录也是 exit 0（stdout 为空），不报错。
-- 不读凭证、不建 runtime、不启动 TUI；`--config <path>` 与 `[paths].sessions` 照常生效。
 
 ## 配置文件
 

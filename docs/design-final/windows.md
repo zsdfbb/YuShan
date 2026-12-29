@@ -181,6 +181,18 @@ Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ �
 未实现（写进 `docs/TODO.md:21`）：`StdioConfig::Fd`（unix-only）、`StdioTarget::Files` 的沙箱路径、
 凭据拒绝清单、网络控制（AppContainer 不给 `internetClient` 能力即断网，但无按端口粒度）。
 
+### 3.3 DACL 的改法与还原
+
+`grant_path` / `revoke_path` 都走 `modify_dacl`：**先用 `GetNamedSecurityInfoW` 读出旧 DACL**，
+把它当 `SetEntriesInAclW` 的 `OldAcl` 合并，再 `SetNamedSecurityInfoW` 写回。
+
+`OldAcl` 传 `null` 只会按传入的 `EXPLICIT_ACCESS` **新建**一条 ACL，
+而 `SetNamedSecurityInfoW` 把它当**整个 DACL** 写回 —— 那会抹掉用户 / SYSTEM / Administrators
+原有的 ACE，工作区再也进不去（本 PR 已修）。
+
+`WinSandbox::drop` 按构造期 + 每次 `spawn` 的 `granted` 表逐条 `REVOKE_ACCESS` 撤 ACE，
+不给用户目录留沙箱痕迹；构造期任何一条授予失败也会回滚已授出的。
+
 ## 4. 回归口径
 
 - **Linux**：`./scripts/par-test.sh` 全量跑，失败仅剩本机嵌套 userns 被禁造成的 6 个 `ys-seabox` 用例
@@ -228,93 +240,17 @@ Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ �
 - **不需要 `HOME`**：路径回落 `$USERPROFILE`（见 §1 的 home 目录行）。
 - Git Bash 里有 `link.exe`（`/usr/bin/link.exe`，是 `ln` 的别名）**不是** MSVC 的链接器 —— rustc 不靠 `PATH` 找链接器，所以不冲突，但别把它当成链接器。
 
-### 5.2 安装与启动方式
-
-**一键安装**（在仓库根目录的 PowerShell / cmd 里）：
+### 5.2 启动方式
 
 ```console
-> .\scripts\install.cmd                           # 构建 release + 安装 + 自检
-> ys-agent --version                              # 验证：应打印 ys-agent 0.0.2
-> where.exe ys-agent                              # 验证：应指向安装目录
+$ ./scripts/cargo-build.sh build --release     # 产物在 target/release/ys-agent.exe
+$ ./target/release/ys-agent.exe                   # 交互式 TUI
+$ ./target/release/ys-agent.exe -p "解释这个仓库的架构"
+$ ./target/release/ys-agent.exe --json "跑一遍测试"
 ```
 
-不需要先卸载：脚本是原地覆盖安装（`已覆盖：<dir>\ys-agent.exe`）。
-
-**全部开关**（两边同名，unix 侧用 `--`、Windows 侧用 `-`）：
-
-| 命令 | 作用 |
-|---|---|
-| `.\scripts\install.cmd` | 装 `ys-agent`（默认目标） |
-| `.\scripts\install.cmd weixin-channel` | 装 `ys-weixin-channel`（会 spawn `ys-agent`） |
-| `.\scripts\install.cmd all` | 两个二进制都装 |
-| `.\scripts\install.cmd -DryRun` | 只报计划 + 查工具链，不构建不落盘 |
-| `.\scripts\install.cmd -Dest DIR` | 换安装目录 |
-| `.\scripts\install.cmd -NoPath` | 不把安装目录写进用户级 PATH |
-| `.\scripts\install.cmd -Uninstall` | 只删二进制，不碰 `~\.yushan` |
-
-`-DryRun` 是零副作用的前置验证：不构建、不写文件、不碰 PATH。
-
-**怎么判成败**：看退出码与最后几行。正常时三条关键输出齐全：
-cargo 的 `Finished` 行（release profile）、`已安装：`（或 `已覆盖：`）、`自检通过（--help 退出码 0）`。
-
-| 错误文案 | 做什么 |
-|---|---|
-| `找不到 cargo。先装 Rust 工具链` | 按提示装 rustup：https://rustup.rs |
-| `rustc X 过旧，需 >= 1.88` | `rustup update stable` |
-| `找不到 MSVC 链接器（VS Build Tools）` | `winget install Microsoft.VisualStudio.2022.BuildTools`，装完重开终端 |
-| `构建失败（退出码 N）` | 看上一行 cargo 的输出 |
-| `cannot be loaded because running scripts is disabled` | 误跑了 `.ps1`；用 `install.cmd`（它带 `-ExecutionPolicy Bypass`） |
-
-**卸载**：
-
-```console
-> .\scripts\install.cmd -Uninstall
-```
-
-只删二进制（同名 `.old` 也清），**不动** `~\.yushan`（凭证 / 会话 / 配置 / 日志）。
-要连用户数据一起清就自己删 `%USERPROFILE%\.yushan` 与 `%USERPROFILE%\.ys-weixin-channel`。
-
-**验证安装**（不碰现有安装的做法）：装到临时目录并带上 `-NoPath`，再反向卸掉。
-
-```console
-> .\scripts\install.cmd -Dest tmp\testinstall -NoPath
-> .\scripts\install.cmd -Dest tmp\testinstall -NoPath -Uninstall
-> Remove-Item tmp\testinstall -Recurse -Force -ErrorAction SilentlyContinue
-```
-
-两坑：① 临时目录一定带 `-NoPath`，否则会把 `tmp\testinstall` 写进你的用户级 PATH；
-② 卸载只删文件不删目录，所以目录空着还在，最后那条 `Remove-Item` 才有意义；
-如果没跑过安装就直接跑卸载，会报「不存在，无需卸载」（退出码 0，不是错），
-接着 `Remove-Item` 会报错 —— 因为目录根本没被创建。
-
-**启动**：
-
-```console
-$ ys-agent                                        # 交互式 TUI
-$ ys-agent -p "解释这个仓库的架构"
-$ ys-agent --json "跑一遍测试"
-```
-
-`install.cmd` 是 `install.ps1` 的批处理包装，只做一件事：带 `-ExecutionPolicy Bypass` 转调它。
-Windows 客户端默认的执行策略是 `Restricted`，直接 `\install.ps1` 会被拒（`cannot be loaded
-because running scripts is disabled on this system`），而用户不该为装个工具改机器配置。
-
-**`install.sh` 在 Windows 上用不了**：它的依赖检查只认 Debian/Ubuntu 与 macOS，在 Git Bash 下会停在
-「找不到 C 链接器 cc」——那份 `cc` 检查是给 unix 用的，Windows 走 MSVC。
-
-`install.ps1` 与 `install.sh` 同形（目标 `ys-agent` / `weixin-channel` / `all`，`-Dest` / `-DryRun` /
-`-Uninstall` / `-NoPath`），另有三处 Windows 必需的差异：
-
-| 差异 | 为什么 |
-|---|---|
-| 不查 `cc`，改查 **MSVC 链接器**（`vswhere.exe` + `VC.Tools.x86.x64`） | rustc 自己找 `link.exe`；缺 VS Build Tools 时只会在构建末尾抛个链接错，故提前探测并给出 `winget install Microsoft.VisualStudio.2022.BuildTools` |
-| 装完把安装目录**追加进用户级 PATH**（`-NoPath` 关掉） | 新机器上默认落点是 `%LOCALAPPDATA%\Programs\yushan\bin`，不在 PATH ⇒ 不写的话装完敲 `ys-agent` 仍是「找不到」。动注册表原值并按原类型写回，不展平 `%USERPROFILE%` |
-| 目标文件被占用时**先改名再写** | Windows 不允许覆盖运行中的 `.exe`，允许改名 ⇒ 旧文件留成 `<bin>.exe.old`，占用它的进程退出后可删 |
-
-**安装落点**：`PATH` 上已有 `ys-agent.exe` 时用它所在目录（升级原地覆盖），否则
-`%LOCALAPPDATA%\Programs\yushan\bin`。`-Dest DIR` 可换。
-
-**不经过本仓库 scripts 的安装方式**：
+**不经过本仓库 scripts 的安装方式**（`install.sh` 的依赖检查只认 Debian/Ubuntu 与 macOS，
+在 Git Bash 下会停在「找不到 C 链接器 cc」——那份 `cc` 检查是给 unix 用的，Windows 走 MSVC）：
 
 ```console
 $ cp target/release/ys-agent.exe /path/in/PATH/ys-agent.exe

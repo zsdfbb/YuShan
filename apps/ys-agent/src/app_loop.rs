@@ -560,8 +560,12 @@ async fn handle_subagent_returned(st: &mut AppState) -> Result<AfterWake, AppLoo
     }
     // 占位输入**不是**用户说的话 ⇒ `Role::Harness`；真正的内容是随后经 `Boundary::Deferred` 注入的那几条结果。
     let message = subagent_placeholder();
-    // 自动回合之后不再追问（追问只在用户发言后发生）；返回值有意丢弃。
-    let _ = st.run_chain(message, None).await?;
+    // HEAD 基准必须在回合**之前**取，否则本回合自己的提交会漏掉。
+    let anchor = st.follow_up_anchor();
+    let outcome = st.run_chain(message, None).await?;
+    // 自动回合也要过追问判据：清单还有未完成项就得接着推进，不等用户开口。
+    let lines = st.drive_auto_turn_follow_ups(outcome, anchor).await?;
+    st.emit_lines(lines).await?;
     // 本臂 `continue`，走不到循环尾部那次刷新，故回合收场后在此刷一次视图。
     let loop_view = st.loop_state.as_ref().map(|s| s.view(false));
     st.push_view(loop_view).await?;
@@ -579,8 +583,11 @@ async fn handle_background_returned(st: &mut AppState) -> Result<AfterWake, AppL
     }
     // 占位输入**不是**用户说的话 ⇒ `Role::Harness`；真正的内容是随后经 `Boundary::Deferred` 注入的那几条结果。
     let message = background_placeholder();
-    // 返回值（`TurnOutcome`）**有意丢弃**，理由同 `Wake::SubagentReturned`。
-    let _ = st.run_chain(message, None).await?;
+    let anchor = st.follow_up_anchor();
+    let outcome = st.run_chain(message, None).await?;
+    // 与子 agent 自动回合同规：收尾后过一遍追问判据。
+    let lines = st.drive_auto_turn_follow_ups(outcome, anchor).await?;
+    st.emit_lines(lines).await?;
     // 本臂 `continue`，走不到循环尾部那次刷新 —— 否则状态行会停在自动回合**之前**的读数上。
     let loop_view = st.loop_state.as_ref().map(|s| s.view(false));
     st.push_view(loop_view).await?;
@@ -821,6 +828,50 @@ impl AppState {
         // 自学习回路：回合结束后跑一次复盘（判据不满足则只推进计数、不发任何输出）。
         lines.extend(self.run_reflect_after_turn(summary, explicit, turn_start_len).await?);
         Ok(RequestEffects::lines(lines))
+    }
+
+    /// 自动回合的追问基准：`(开关, 工作区, 回合前的 HEAD)`；开关关时后两项全 `None`，不 spawn git。
+    fn follow_up_anchor(&self) -> (bool, Option<PathBuf>, Option<String>) {
+        let enabled = self.config.follow_up_on_commit();
+        let workspace = enabled.then(|| self.config.cwd.clone());
+        let head = crate::post_turn::git_head(workspace.as_deref());
+        (enabled, workspace, head)
+    }
+
+    /// 自动回合（子 agent / 后台命令结果）收尾后走**同一份**追问判据：清单还有未完成项就继续推进，不等用户开口。
+    async fn drive_auto_turn_follow_ups(
+        &mut self,
+        outcome: TurnOutcome,
+        anchor: (bool, Option<PathBuf>, Option<String>),
+    ) -> Result<Vec<String>, AppLoopError> {
+        let (enabled, workspace, head_before) = anchor;
+        let mut lines = Vec::new();
+        let mut final_plan_lines = drive_follow_ups(
+            self,
+            outcome,
+            enabled,
+            workspace.as_deref(),
+            head_before,
+            &mut lines,
+        )
+        .await?;
+        lines.append(&mut final_plan_lines);
+        Ok(lines)
+    }
+
+    /// 往 transcript 追加若干行；空集合不发，保持零流量。
+    async fn emit_lines(&mut self, lines: Vec<String>) -> Result<(), AppLoopError> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        send_or_flush(
+            &self.out_tx,
+            Outbound::Output(lines.join("\n")),
+            &mut self.debug,
+            &self.stats,
+            self.run_rounds,
+        )
+        .await
     }
 
     /// 回合边界重扫技能目录：盘上技能变了才重建 agent（M1/M2/M3/M4/M4b/M5/M13）。
@@ -6065,6 +6116,123 @@ mod tests {
             events_of(&resumed).iter().any(|e| matches!(e.event, AgentEvent::DeferredResult { .. })),
             "子结果须经 DeferredResult 进上下文"
         );
+    }
+
+    /// 自动回合用例的模型桩：派发一个慢子 agent、子 agent 返回时写下一条未完成项、追问回合再把它做完。
+    struct AutoFollowInner {
+        store: Arc<OnceLock<Arc<ys_tools_todo::TodoStore>>>,
+        parent_calls: AtomicU32,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    struct AutoFollowModel(Arc<AutoFollowInner>);
+
+    impl AutoFollowModel {
+        /// 写清单：`Completed` ⇒ 清空（链路自然停）。
+        fn set_plan(&self, status: ys_tools_todo::TodoStatus) {
+            self.0
+                .store
+                .get()
+                .expect("用例必须在起回合前注入清单句柄")
+                .apply(vec![ys_tools_todo::TodoItem::new("收尾任务", status)])
+                .expect("写清单必然被接受");
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Model for AutoFollowModel {
+        fn model_id(&self) -> &str {
+            "auto-follow"
+        }
+
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            _sink: &mut dyn ModelEventSink,
+        ) -> Result<ModelResponse, ModelError> {
+            if request.system.as_deref() == Some(AUTO_FOLLOW_CHILD_PROMPT) {
+                // 子 agent 慢于父回合：它返回时父回合已结束 ⇒ 走「自动起回合」那条路径。
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                self.set_plan(ys_tools_todo::TodoStatus::Pending);
+                return Ok(text_response("CHILD-AUTO-OUTPUT"));
+            }
+            self.0.requests.lock().unwrap().push(request);
+            let n = self.0.parent_calls.fetch_add(1, Ordering::Relaxed);
+            match n {
+                0 => Ok(dispatch_subagent_response()),
+                // 首回合收尾：此时清单还空 ⇒ 追问链停（NoPlan）。
+                1 => Ok(text_response("first turn done")),
+                // 子 agent 自动回合：清单有未完成项 ⇒ 必须继续追问（本用例的断言点）。
+                2 => Ok(text_response("auto turn done")),
+                // 追问回合把清单收尾，链路自然停。
+                _ => {
+                    self.set_plan(ys_tools_todo::TodoStatus::Completed);
+                    Ok(text_response("follow up done"))
+                }
+            }
+        }
+    }
+
+    const AUTO_FOLLOW_CHILD_PROMPT: &str = "你是子 agent";
+
+    /// 派发后台子 agent 的一轮响应。
+    fn dispatch_subagent_response() -> ModelResponse {
+        ModelResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: ToolCallId("call-1".into()),
+                    name: "subagent_async".into(),
+                    arguments: serde_json::json!({
+                        "description": "慢活",
+                        "prompt": "干慢活",
+                    }),
+                }],
+            },
+            usage: Usage::default(),
+            finish_reason: FinishReason::ToolCalls,
+        }
+    }
+
+    /// 自动回合（子 agent 返回）结束时清单还有未完成项 ⇒ 追问链必须自己接上一轮，不等用户再开口。
+    /// 现场的 `✓ completed` 就是这一形态：回合正常收尾、清单还开着、链路却停了。
+    #[tokio::test]
+    async fn auto_turn_keeps_follow_up_while_plan_has_open_items() {
+        let inner = Arc::new(AutoFollowInner {
+            store: Arc::new(OnceLock::new()),
+            parent_calls: AtomicU32::new(0),
+            requests: Mutex::new(Vec::new()),
+        });
+        let h = spawn_with_async_subagent(
+            Box::new(AutoFollowModel(Arc::clone(&inner))),
+            AUTO_FOLLOW_CHILD_PROMPT,
+        )
+        .await;
+        assert!(
+            inner.store.set(Arc::clone(&h.todo)).is_ok(),
+            "此处只注入一次"
+        );
+        let mut h = h;
+        h.requests.send(prompt("hi")).await.unwrap();
+        let _msgs = collect_until_turn_end_view(&mut h).await;
+
+        // 直接看模型被叫了几次：自动回合之后必须还有一次追问回合。
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while inner.parent_calls.load(Ordering::Relaxed) < 4 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "子 agent 自动回合后必须自己接一轮追问（清单还有未完成项）；实际只调了 {} 次模型",
+                inner.parent_calls.load(Ordering::Relaxed)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let requests = inner.requests.lock().unwrap().clone();
+        assert!(
+            has_text(&requests[3], "未完成") || has_text(&requests[3], "<todo_list"),
+            "追问回合的输入必须把未完成清单摆出来：{:?}",
+            requests[3].messages.len()
+        );
+        shutdown(h).await;
     }
 
     /// **契约已变（ADR-0055）**：钉的是兼底保证「**结果一旦在表里，就不会丢**」（子 agent 是分离任务，回合结束不等于它死）—— 而不是第一版设想的「回合结束后完成」那条时序。

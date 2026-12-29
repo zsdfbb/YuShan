@@ -181,6 +181,12 @@
 
 **`/goal` 只接 TUI**：`-p` / `--json` 把 `goal` 位置传 `None`，行为逐字不变（没有 200 上限、不会收卷）。
 
+**自动回合也过追问判据**：子 agent 返回 / 后台命令结果自动起的回合（`handle_subagent_returned` /
+`handle_background_returned`）收尾后走 `drive_auto_turn_follow_ups` → 同一个 `drive_follow_ups`，
+所以「清单还有未完成项就接着推进」不再依赖用户再开口。守卫用例
+`auto_turn_keeps_follow_up_while_plan_has_open_items`（`apps/ys-agent/src/app_loop.rs`）。
+定时回合（`handle_timer_fired`）不走追问：它本身就是用户设下的周期唤醒。
+
 `rx` 是按引用的 `&mut mpsc::Receiver<Envelope>`，消费循环在 `tokio::join!` **之内** ⇒ 多回合不死锁。守它的用例是
 `print_mode_two_turns_do_not_deadlock_at_small_capacity`（`main.rs:4649`，容量 2、10 秒超时、断言 `main_calls == 4`）。
 

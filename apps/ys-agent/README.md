@@ -198,8 +198,8 @@ ys-agent -j|--json [flags] <任务>  JSON 事件
 ys-agent -r|--resume [<id>]        恢复会话（裸 = 列表选择）
 ys-agent wt|worktree <动词> …     见下一节（动词简写 c / a / l / rm）
 ys-agent worktree --help            打印 worktree 子命令帮助后退出
-ys-agent session [list]           列出会话（每行 `<id>\t<标题>`，新的在前）
-ys-agent session --help             打印 session 子命令帮助后退出
+ys-agent s|session [list]         列出会话（每行 `<id>\t<标题>`，新的在前；短名 `s`）
+ys-agent s|session --help           打印 session 子命令帮助后退出
 ys-agent init                      生成 / 补齐配置文件（只补缺失键，不覆盖已有值）
 ys-agent init --help               打印 init 子命令帮助后退出
 ys-agent --help | -h | help       打印帮助后退出（不读凭证、不建运行时）
@@ -225,7 +225,7 @@ ys-agent --version                打印版本后退出（不读凭证、不建�
 **flag 的位置规则**：
 
 - **交互式**：`--debug` / `--resume [<id>]` 及短名 `-d` / `-r` 只看**开头**的 flag 区，两者顺序无关、可重复（last-wins）；
-  碰到第一个非 flag 裸词就停止剥离；该裸词不是已知子命令（`worktree` / `wt` / `session` / `init` / `help`）则报未知参数。
+  碰到第一个非 flag 裸词就停止剥离；该裸词不是已知子命令（`worktree` / `wt` / `session` / `s` / `init` / `help`）则报未知参数。
   公共 flag 在 `session` / `init` / `worktree` 子命令里可放在动词前后（先剥离 flag，再判动词）。
 - **`-p` / `-j`**：flag 必须紧跟在模式 flag 之后、任务文本之前。任务文本一旦开始，
   后面的 `--stats` / `-s` / `--debug` / `-d` 就是文本的一部分（`-p "任务 --debug"` 原样发给模型）。
@@ -277,6 +277,7 @@ $ ys-agent session list
 ```
 
 - `list` 可省：`ys-agent session` 与 `ys-agent session list` 同义。
+- **短名 `s`**：`ys-agent s` / `ys-agent s list` 与长形态逐字等价，纯别名（与 `wt` 同形）。
 - **清单走 stdout、说明走 stderr**（会话目录、空列表提示），所以 `ys-agent session list | cut -f1` 是干净的。
 - 空目录也是 exit 0（stdout 为空），不报错。
 - 不读凭证、不建 runtime、不启动 TUI；`--config <path>` 与 `[paths].sessions` 照常生效。

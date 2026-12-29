@@ -491,7 +491,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             worktree: None,
         }),
         "init" => parse_init_args(&rest[1..], &head),
-        "session" => parse_session_args(&rest[1..], &head),
+        "session" | "s" => parse_session_args(&rest[1..], &head),
         "-p" => parse_task_args(&rest[1..], false, &head),
         "--json" | "-j" => parse_task_args(&rest[1..], true, &head),
         "worktree" | "wt" => {
@@ -524,7 +524,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }),
         // 未知参数（含未知 flag 与裸词）：无子命令时不静默降级成交互式。
         other => Err(format!(
-            "未知参数：{other}（可用：-p <任务> | -j <任务> | [worktree …] | session [list] | init | help；公共 flag：{names}）",
+            "未知参数：{other}（可用：-p <任务> | -j <任务> | [worktree|wt …] | session|s [list] | init | help；公共 flag：{names}）",
             names = flag_names()
         )),
     }
@@ -563,8 +563,7 @@ fn parse_init_args(rest: &[String], head: &Flags) -> Result<Args, String> {
     Ok(args)
 }
 
-/// `session` 子命令：`session [list]` 只读列会话，`session --help` 打印帮助；动词省略即 `list`。
-/// 公共 flag 可出现在动词前后（与 `init` 同形）：先剥离 flag 再判动词。
+/// `session` 子命令：`session [list]` 只读列会话；短名 `s` 是纯别名，公共 flag 可放在动词前后。
 fn parse_session_args(rest: &[String], head: &Flags) -> Result<Args, String> {
     let (pre, leftover) = scan_flags(rest, true)?;
     let mut words = leftover.iter().map(String::as_str);
@@ -5597,6 +5596,34 @@ mod tests {
         assert!(parse_args(&s(&["wt", "rm"])).is_err());
         let err = parse_args(&s(&["wt", "c", "--nope"])).unwrap_err();
         assert!(err.contains("worktree create"), "应只呈现规范动词：{err}");
+    }
+
+    /// `s` 是纯别名：`ys-agent s` / `s list` / `s --help` 与长形态逐字段一致；`-s` 仍归 `--stats`。
+    #[test]
+    fn parse_session_short_alias_matches_long_forms() {
+        let pairs: &[(&[&str], &[&str])] = &[
+            (&["s"], &["session"]),
+            (&["s", "list"], &["session", "list"]),
+            (
+                &["s", "list", "--config", "/x/c.toml"],
+                &["session", "list", "-c", "/x/c.toml"],
+            ),
+            (&["s", "--help"], &["session", "--help"]),
+            (&["s", "list", "-h"], &["session", "list", "--help"]),
+        ];
+        for (alias, long) in pairs {
+            assert_eq!(
+                parse_args(&s(alias)).unwrap(),
+                parse_args(&s(long)).unwrap(),
+                "别名 {alias:?} 与长形态 {long:?} 不等价"
+            );
+        }
+        // 短名不得吃掉未知动词 / 多余参数。
+        assert!(parse_args(&s(&["s", "explode"])).is_err());
+        assert!(parse_args(&s(&["s", "list", "extra"])).is_err());
+        // `-s`（带横哨）仍是 `--stats`，与裸词 `s` 不冲突。
+        let err = parse_args(&s(&["-s"])).unwrap_err();
+        assert!(err.contains("-p / -j"), "-s 仍归 --stats：{err}");
     }
 
     /// N2：报错文案里的 flag 清单由表生成（改表即改文案，不会自相矛盾）。

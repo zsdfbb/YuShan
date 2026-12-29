@@ -19,11 +19,15 @@ apps/ys-agent/tests/session_list_cli.rs  7 条子进程 e2e（N1–N7）
 apps/ys-agent/README.md              「session 子命令」一节 + CLI 参数表两行 + 已知子命令 / flag 规则两处
 ```
 
+**短名**：`parse_args` 的 `"session" | "s"` 臂（与 `"worktree" | "wt"` 同形，纯别名，不改行为）；
+帮助两处（顶层 + `SESSION_HELP_TEXT`）与 README 三处同步。
+
 ## 契约（当前行为）
 
 | 方面 | 契约 |
 |---|---|
-| 形态 | `session [list]`（动词可省）`| session --help / -h / help / list --help` |
+| 形态 | `session [list]`（动词可省）；**短名 `s`** 是纯别名（同 `wt`）；`session --help / -h / help / list --help` |
+| 别名边界 | `s` 与 `-s` 不冲突：后者仍是 `--stats`（带横哨）；`s explode` / `s list extra` 仍报错 |
 | 输出 | stdout 每行 `<id>\t<标题>`，按文件 mtime 倒序；说明（会话目录 / 空列表）走 stderr |
 | 空目录 | exit 0，stdout 为空，stderr 写「没有会话」 |
 | 未知动词 / 多余参数 | 非零退出 + stderr 点名参数；不降级成 TUI |

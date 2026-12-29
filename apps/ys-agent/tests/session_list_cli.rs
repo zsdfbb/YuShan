@@ -178,6 +178,22 @@ fn lists_sessions_newest_first_on_stdout() {
         stdout,
         "裸 `session` 应与 `session list` 逐字节同输出"
     );
+    // 短名 `s` 与长形态逐字等价（裸 / `list` / 带 flag 三种形态）。
+    for (short, long) in [
+        (&["s"][..], &["session"][..]),
+        (&["s", "list"][..], &["session", "list"][..]),
+        (&["s", "--help"][..], &["session", "--help"][..]),
+        (&["s", "list", "-h"][..], &["session", "list", "--help"][..]),
+    ] {
+        let a = run_guarded(short, &roots);
+        let b = run_guarded(long, &roots);
+        assert_eq!(
+            streams(&a),
+            streams(&b),
+            "短名 {short:?} 应与长形态 {long:?} 逐字节同输出"
+        );
+        assert_eq!(a.status.code(), b.status.code(), "退出码也应一致");
+    }
 }
 
 /// N2：空目录 ⇒ exit 0、stdout 为空、stderr 有说明（不报错）。
@@ -260,6 +276,10 @@ fn help_covers_the_session_subcommand() {
             "{argv:?} 应是 session 子命令帮助而非顶层帮助：{stdout}"
         );
         assert!(
+            stdout.contains("短名") || stdout.contains("可简写为 `s`"),
+            "帮助要提短名 `s`（否则用户不知道有这个别名）：{stdout}"
+        );
+        assert!(
             stdout.contains("--resume"),
             "子命令帮助要提退路：{stdout}"
         );
@@ -269,6 +289,10 @@ fn help_covers_the_session_subcommand() {
     assert!(
         top_out.contains("ys-agent session [list]"),
         "顶层帮助应列出该子命令：{top_out}"
+    );
+    assert!(
+        top_out.contains("短名：s"),
+        "顶层帮助要提短名 `s`：{top_out}"
     );
     let sub = streams(&run_guarded(&["session", "--help"], &roots)).0;
     assert!(sub != top_out, "子命令帮助不得与顶层帮助逐字节相同");

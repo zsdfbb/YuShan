@@ -344,10 +344,47 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 }
 
 fn find_in_path_with(name: &str, path: &str) -> Option<PathBuf> {
-    path.split(':')
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| Path::new(dir).join(name))
-        .find(|candidate| is_executable(candidate))
+    let names = candidate_names(name);
+    std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| {
+            names
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|candidate| is_executable(candidate))
+        })
+}
+
+/// 要试的文件名：unix 就是本体；Windows 补 `.exe` 等可执行后缀（`PATH` 上存的是 `ys-agent.exe`）。
+#[cfg(not(windows))]
+fn candidate_names(name: &str) -> Vec<String> {
+    vec![name.to_string()]
+}
+
+#[cfg(windows)]
+fn candidate_names(name: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    // `PATHEXT` 里有就用它的顺序；没有则用常见四类。
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .ok()
+        .map(|raw| {
+            raw.split(';')
+                .filter(|ext| !ext.trim().is_empty())
+                .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+                .collect()
+        })
+        .filter(|exts: &Vec<String>| !exts.is_empty())
+        .unwrap_or_else(|| {
+            ["exe", "cmd", "bat", "com"]
+                .iter()
+                .map(|ext| ext.to_string())
+                .collect()
+        });
+    for ext in exts {
+        names.push(format!("{name}.{ext}"));
+    }
+    names.push(name.to_string());
+    names
 }
 
 #[cfg(unix)]
@@ -356,6 +393,23 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+/// Windows：无执行位，按可执行扩展名判定（`PATH` 上同名文件多带 `.exe` / `.cmd` / `.bat`）。
+#[cfg(windows)]
+fn is_executable(path: &Path) -> bool {
+    let exe_like = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "exe" | "cmd" | "bat" | "com"))
+        .unwrap_or(false);
+    exe_like && std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
+
+/// 其它平台：无执行位可言，退化为「是文件」。
+#[cfg(not(any(unix, windows)))]
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path).map(|meta| meta.is_file()).unwrap_or(false)
 }
 
 pub fn runtime() -> Option<tokio::runtime::Runtime> {
@@ -467,7 +521,9 @@ mod tests {
 
         // 走真实子命令入口，而不是在测试里手调 open_shared；状态目录经 `[weixin].state_dir` 指向临时目录。
         let cfg = dir.path().join("config.toml");
-        std::fs::write(&cfg, format!("[weixin]\nstate_dir = \"{}\"\n", dir.path().display()))
+        // Windows 路径的反斜杠在 TOML 基本字符串里是转义符 ⇒ 必须双写（否则「非法转义」⇒ 配置整份读不进）。
+        let state_dir = dir.path().to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(&cfg, format!("[weixin]\nstate_dir = \"{state_dir}\"\n"))
             .expect("写 config.toml");
         let cfg_args = vec!["--config".to_string(), cfg.display().to_string()];
 

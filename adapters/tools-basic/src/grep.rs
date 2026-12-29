@@ -454,7 +454,7 @@ fn grep_argv(
 
 /// 解析 stdout（`rg --json` 走 JSON Lines，`grep` 走 `path:line:text`）；只按完整行解码，字节级切分只在这里发生。
 fn parse(stdout: &[u8], native: bool, search_root: &Path) -> Vec<Entry> {
-    let text = String::from_utf8_lossy(stdout);
+    let text = crate::decode::decode_output_borrowed(stdout);
     let mut entries = Vec::new();
     for line in text.lines() {
         let entry = if native {
@@ -608,7 +608,7 @@ fn push_line(out: &mut Vec<String>, entry: &Entry, is_match: bool, truncated: &m
 
 /// 非零退码（≥2）→ 模型可见的错误结果，附 stderr 前 4 KiB。
 fn exit_error(label: &str, bounded: &Bounded) -> ToolResult {
-    let stderr = String::from_utf8_lossy(&bounded.stderr);
+    let stderr = crate::decode::decode_output_borrowed(&bounded.stderr);
     let stderr = stderr.trim();
     let content = if stderr.is_empty() {
         match bounded.code {
@@ -621,8 +621,11 @@ fn exit_error(label: &str, bounded: &Bounded) -> ToolResult {
     ToolResult::text(content, true)
 }
 
+/// 这些用例靠 POSIX shell（`sh` / `fake_bin` 脚本）造夹具，故只在 unix 上编译。
 #[cfg(test)]
 mod tests {
+    #![cfg(unix)]
+
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;

@@ -47,4 +47,8 @@ async-trait = "0.1"
 # `detach_from_terminal` 的 `setsid(2)`。
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# 启动时把控制台代码页切到 UTF-8（否则中文按 GBK 代码页显示成乱码）。
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
 [dev-dependencies]

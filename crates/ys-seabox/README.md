@@ -44,6 +44,7 @@ Agent 会代表用户频繁执行 shell 命令、修改文件、运行构建。�
 | Linux 5.13+ | ✅ | Landlock + seccomp + namespaces |
 | Linux 3.5 – 5.12 | ⚠️ 部分可用 | seccomp（无 Landlock 文件系统限制） |
 | macOS | ✅ 已在 27.0.1 / arm64 实测 | Seatbelt（SBPL + `sandbox-exec`） |
+| Windows | ✅ 已在 x86_64-pc-windows-msvc 实测 | AppContainer（文件系统 ACL）+ Job Object（进程树） |
 
 > Seatbelt / `sandbox-exec` 自 macOS 10.5 起就存在，但本项目**仅在 27.0.1 / arm64 上实测过**；
 > 更旧版本未验证，不在此承诺。
@@ -120,6 +121,9 @@ ys-seabox = "0.1"
 > `SandboxConfig` 新增 `macos` 字段（两者均无 `#[non_exhaustive]`）。
 > 对 `ExitReason` 做穷尽 `match` 时加 `_ => ..`；构造 `SandboxConfig` 时用
 > `..Default::default()`。详见 [CHANGELOG.md](CHANGELOG.md)。
+>
+> Unreleased 又加四处（同型）：`DenyMechanism::AppContainer`、`SandboxConfig.windows`、
+> `StdioConfig::Handle`（`#[cfg(windows)]`）、`take_std*` 按平台分叉返回 `OwnedFd` / `OwnedHandle`。
 
 ## 快速开始
 

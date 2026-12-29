@@ -1508,6 +1508,9 @@ mod tests {
     }
 
     /// 子进程**真的收到了字节**，且 stdin 被关（否则工具永远等 EOF）。
+    ///
+    /// 夹具靠 `sh` 转发 stdin（Windows 的 `more` 按控制台宽度分页、中文还可能因代码页乱码）⇒ 只 unix。
+    #[cfg(unix)]
     #[test]
     fn test_spawn_writer_feeds_child_stdin_and_closes_it() {
         let dir = std::env::temp_dir().join(format!(
@@ -1520,8 +1523,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("got.txt");
-        let script = format!("cat > {}", out.display());
-        let ok = spawn_writer("sh", &["-c", &script], "剪贴板内容 abc");
+        let ok = spawn_writer("sh", &["-c", &format!("cat > {}", out.display())], "剪贴板内容 abc");
         assert!(ok, "spawn 应成功");
 
         // 子进程是异步的：等文件写出内容（最多 2s），不 sleep 一个固定值。
@@ -1759,15 +1761,18 @@ mod tests {
         assert!(seq.contains("\x1b[?1049l"), "须退出 alt-screen：{seq:?}");
         assert!(seq.contains("\x1b[?7h"), "须开启换行：{seq:?}");
         assert!(seq.contains("\x1b[?2004l"), "须关闭括号粘贴：{seq:?}");
-        // 鼠标捕获确实开过 ⇒ 退出时必须关掉，否则滚轮与拖选会继续被应用吞掉。
-        assert!(
-            seq.contains("\x1b[?1000l") && seq.contains("\x1b[?1006l"),
-            "须关闭鼠标捕获（否则泄漏进 shell）：{seq:?}"
-        );
-        assert!(
-            seq.contains("\x1b[<1u"),
-            "须弹出键盘增强标志（否则泄漏进 shell）：{seq:?}"
-        );
+        // 鼠标捕获 / 键盘增强在 Windows 上不是 ANSI（crossterm 走 winapi 路径）⇒ 只有 unix 用转义序列关。
+        #[cfg(unix)]
+        {
+            assert!(
+                seq.contains("\x1b[?1000l") && seq.contains("\x1b[?1006l"),
+                "须关闭鼠标捕获（否则泄漏进 shell）：{seq:?}"
+            );
+            assert!(
+                seq.contains("\x1b[<1u"),
+                "须弹出键盘增强标志（否则泄漏进 shell）：{seq:?}"
+            );
+        }
     }
 
     /// 初始化序列必须包含 `?1000h`（按下 / 滚轮）、`?1002h`（按住拖动）、`?1006h`（SGR 编码），且不得包含 `?1003h`；缺 `?1002h` 时终端不产生 `Drag`，选区会停在按下点。

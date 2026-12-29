@@ -1776,6 +1776,8 @@ mod tests {
         write_aged_debug_file(&nonmatching);
         write_aged_debug_file(&text_log);
         std::fs::create_dir(&same_name_dir).unwrap();
+        // 目录能不能「打开成 File」是 unix 才有的能力（Windows 上会 Access Denied）。
+        #[cfg(unix)]
         std::fs::File::open(&same_name_dir)
             .unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60))

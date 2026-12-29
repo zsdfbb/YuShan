@@ -627,8 +627,11 @@ fn is_memory_plugin(plugin: &ys_tool::ToolPlugin) -> bool {
     plugin.order == ys_tools_memory::ORDER
 }
 
+// 沙箱探针在 Windows 上没有可观察结果，那份断言与变量会空悬。
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(unix), allow(dead_code, unused_variables))]
+
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1244,8 +1247,8 @@ mod tests {
         let base = unique_dir("shared_probe");
         let f = factory(&base);
         let opts = f.probe_opts(None, None, None);
-        let _ = f.probe_for(&base, &opts);
-        let _ = f.probe_for(&base, &opts);
+        let _first = f.probe_for(&base, &opts);
+        let _second = f.probe_for(&base, &opts);
         assert_eq!(f.probe_cache.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1422,9 +1425,11 @@ mod tests {
             "plan 父表仍须以自己的子表为前缀"
         );
 
-        // 有 sandbox feature 的构建：必须拿到 ro 沙箱。
+        // 有 sandbox feature 且本平台有沙箱后端（Windows 没有）：必须拿到 ro 沙箱。
         #[cfg(feature = "sandbox")]
-        assert!(built.exec.has_sandbox(), "plan 必须拿到 ro 沙箱");
+        if ys_tools_basic::sandbox_applicable() {
+            assert!(built.exec.has_sandbox(), "plan 必须拿到 ro 沙箱");
+        }
 
         // 派出去的子 agent 继承父允许集（`parent_allow`），故不能在父表层面放写工具。
         assert_eq!(
@@ -1445,10 +1450,12 @@ mod tests {
         let f = factory(&base).with_sandbox_override(Some("off".to_string()));
         let built = f.build_role(&base, Some(&def)).unwrap();
         #[cfg(feature = "sandbox")]
-        assert!(
-            built.exec.has_sandbox(),
-            "plan 的 ro 必须压过 --no-sandbox ⇒ 仍应有沙箱"
-        );
+        if ys_tools_basic::sandbox_applicable() {
+            assert!(
+                built.exec.has_sandbox(),
+                "plan 的 ro 必须压过 --no-sandbox ⇒ 仍应有沙箱"
+            );
+        }
         // 其余角色遵守 `--no-sandbox`（off 照旧生效）。
         let general = f.build_role(&base, None).unwrap();
         assert!(

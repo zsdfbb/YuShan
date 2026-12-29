@@ -73,7 +73,26 @@ pub struct Entry {
 
 /// 取规范化路径；路径不存在时原样返回（不报错）。
 fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim(p)
+}
+
+/// Windows 的 `canonicalize` 返回 `\\?\C:\…` 逐字路径：git worktree 不认这种前缀，本仓的路径拼接也跟着带上它 ⇒ 一律去掉。
+#[cfg(windows)]
+pub(crate) fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.strip_prefix(r"UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        return PathBuf::from(rest);
+    }
+    p
+}
+
+#[cfg(not(windows))]
+pub(crate) fn strip_verbatim(p: PathBuf) -> PathBuf {
+    p
 }
 
 /// 校验 `name`：`path_for` 直接拼路径，未校验的 `../x` 会把落点带出 ys 目录。

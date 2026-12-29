@@ -68,6 +68,7 @@ YuShan/
 - `python3 scripts/lint-warnings.py <cargo 的 json 输出>` —— 告警 lint：本仓源码不得有 warning（外部依赖不计）。`par-test.sh` 自动跑，告警即失败。
 - `python3 scripts/mutation.py` —— 变异测试的唯一入口（`--list` 看注入点）。
 - `./scripts/install.sh [ys-agent|weixin-channel|hooks|all]` —— 从源码构建安装（默认 `ys-agent`，`hooks` 不构建）。`--dry-run` / `--uninstall` / `--dest DIR` 见 `--help`。`--no-deps` 只查不装，`--optional-deps` 顺带装 rg/fd/tesseract。
+- `.\scripts\install.cmd [ys-agent|weixin-channel|all]` —— Windows 安装入口，包装 `install.ps1`。开关与用法见 `docs/design-final/windows.md` §5.2。
 - `python3 scripts/audit.py <comments|cost|cd-rate|ram>` —— 只读审计：注释规则 / 会话成本 / `cd` 前缀率 / 启动内存。
 - `cargo run -p ys-agent` —— 交互式 TUI
   - `-- --resume [<id>]` 恢复会话（默认新会话）

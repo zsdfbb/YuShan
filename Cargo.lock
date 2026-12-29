@@ -2798,6 +2798,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
  "ys-component",
  "ys-config",
  "ys-core",
@@ -2960,6 +2961,7 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2993,11 +2995,13 @@ version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
+ "encoding_rs",
  "libc",
  "serde",
  "serde_json",
  "tokio",
  "unicode-normalization",
+ "windows-sys 0.61.2",
  "ys-core",
  "ys-plugin",
  "ys-protocol",
@@ -3080,6 +3084,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
  "ys-config",
 ]
 

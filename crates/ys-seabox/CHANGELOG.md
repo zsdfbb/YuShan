@@ -5,6 +5,25 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **Windows AppContainer 后端**：`crates/ys-seabox/src/windows/`：
+  - `WindowsConfig` / `WindowsReadMode` / `ResolvedPolicy`（配置面）
+  - `WinSandbox`：`CreateAppContainerProfile` → 逐路径 `SetNamedSecurityInfoW` 授 ACE →
+    `CreateProcessW` + `STARTUPINFOEX` 的 `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
+    → Job Object（`process_group` 的组杀）
+  - `ys-seabox check` 在 Windows 上输出 AppContainer / Job Object 能力矩阵
+  - 拒绝归因：`DenyMechanism::AppContainer`（按 stderr 里的 `Access is denied` / `拒绝访问` 判）
+
+### 变更（**含 breaking**）
+
+- ⚠️ **`DenyMechanism` 新增 `AppContainer` 变体**（与 0.1.0 新增 `Seatbelt` 同型）。
+- ⚠️ **`SandboxConfig` 新增 `pub windows: WindowsConfig` 字段**（与 0.1.0 新增 `macos` 同型）。
+- ⚠️ **`StdioConfig` 新增 `Handle { stdin, stdout, stderr: usize }`**（`#[cfg(windows)]`；
+  `0` = 不改该槽位，与 unix 的 `Fd { -1 }` 同义）。
+- ⚠️ **`SandboxChild::take_stdout/take_stderr/take_stdin` 的返回型按平台分叉**：
+  unix 仍 `OwnedFd`，Windows 为 `OwnedHandle`。
+
 ### 修复
 
 - **Linux：`rw` 预设补上 `Refer`**（`expand_perm`）。缺它时跨目录树的 `rename`/`link` 被内核拒并回

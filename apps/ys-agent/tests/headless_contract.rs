@@ -1,4 +1,7 @@
 //! 程序化入口（headless worker）的三处对外契约：`--json` 首行会话记录、`SIGTERM` 收尾、退出码三档（设计 §5，单测钉不住进程行为）。
+// 部分助手只被 unix 限定的用例消费，Windows 上会空悬。
+#![cfg_attr(not(unix), allow(dead_code))]
+
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -57,16 +60,21 @@ impl Roots {
     }
 }
 
+/// TOML 基本字符串字面量（转义反斜杠与引号）。
+fn toml_str(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// 写隔离 HOME 的 `~/.yushan/config.toml`：`[providers.custom]` 指 mock + `[paths]` 落点 + `[logging].debug`。
 fn write_config(roots: &Roots, api_base: &str, debug: bool) {
     let dir = roots.home.join(".yushan");
     std::fs::create_dir_all(&dir).unwrap();
     let toml = format!(
         "[providers.custom]\napi_base = \"{api_base}\"\napi_key = \"test-key\"\nmodel = \"test-model\"\n\n\
-         [paths]\nlogs = \"{}\"\nsessions = \"{}\"\n\n\
+         [paths]\nlogs = {}\nsessions = {}\n\n\
          [logging]\ndebug = {debug}\n",
-        roots.logs_dir.display(),
-        roots.sessions_dir.display(),
+        toml_str(&roots.logs_dir.to_string_lossy()),
+        toml_str(&roots.sessions_dir.to_string_lossy()),
     );
     std::fs::write(dir.join("config.toml"), toml).unwrap();
 }

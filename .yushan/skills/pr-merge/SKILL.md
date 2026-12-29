@@ -11,13 +11,24 @@ disable-model-invocation: true
 **先用 `todo` 建清单再动手**：第一件事就调 `todo`，把下面第 0–7 步逐项建成清单（一项一句话）；
 每次完成一步立刻调 `todo` 更新那一项（每次送完整清单，同一时刻只有一项 `in_progress`）；
 停在第 5 步之类的中止点上时，把没做的项标 `cancelled`（不要留 `pending`），再写报告。
-工具表里没挂 `todo` ⇒ 跳过这一步，照下面的步骤做。
+留 `pending` 会被自动追问继续推进，所以标 `cancelled` 是收尾的唯一手段。
+
+## 权限前提
+
+沙箱的写根在启动期定死、运行期不可变。主仓和受管树（落在仓库内）都在写根内，所以仓内的 `add` / `commit` /
+`merge --squash` 不受阻。下列动作可能被内核拒绝：读仓库外的凭据目录、写 `~/.ssh/known_hosts`、
+写 `~/.gitconfig`、下载新依赖（`~/.cargo` 不在 Linux 写根内）。
+
+**被拒（结果里出现「沙箱拒绝」或「本次写根」）⇒ 停在当前步报告**：写清哪条命令被拒、拒绝原文，
+以及要放开什么。**不要自己关沙箱、不要换路径绕、不要反复重试同一条命令，也不要 `--no-verify` 绕钩子。**
+放宽权限要人来定。
 
 ## 0 准备（在主仓，不带 `worktree` 入参）
 
     0a  bash command="git status --porcelain"
         # 非空 ⇒ 停下报告「主仓有未提交改动，先处理掉再合入」，不要继续
         # （`.yushan/memory/` 已进 .gitignore，所以 `remember` 写的 MEMORY.md 不会出现在这里）
+        # 受管树落在仓库内的 `.yushan/worktree/`，靠 `.git/info/exclude` 排除，也不会出现在这里
     0b  bash command="git rev-parse HEAD"        # 记为 pre_squash
     0c  bash command="git fetch origin"
 
@@ -81,14 +92,15 @@ disable-model-invocation: true
 被打断（通知里是「被 harness 杀」）⇒ `bash command="git checkout -- ."` 复原被注入的源码，再复查
 `git status --porcelain` 为空，然后**不 push** 并报告。
 
-（`5a` 不是多余一步：变异脚本的 `selection` / `theme` 两组要求目标源码无未提交改动
- —— `scripts/verify.sh:29`。）
+（`5a` 不是多余一步：完整门会先跑变异测试的锚点自检与基线用例，工作区不干净就会直接失败。）
 
 ## 6 推送（不可逆）
 
     6a  bash command="git push origin HEAD:<主线>"
     6b  bash command="git show --stat HEAD && git rev-parse HEAD"
 
+仓里装了 pre-push 钩子，`6a` 会自动再跑一次 `./scripts/verify.sh --tests-only`（十几秒），属预期。
+钩子失败会拦住 push ⇒ **停在 6 报告，不要 `--no-verify` 绕**。
 `6a` 被拒（非快进 / 远端钩子）⇒ **不 `--force`、不 `amend`**，报告远端原文。
 
 ## 7 报告

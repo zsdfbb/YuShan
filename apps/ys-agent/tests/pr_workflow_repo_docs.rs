@@ -24,15 +24,21 @@ fn pr_workflow_skill_files_exist_and_non_empty() {
 }
 
 #[test]
-fn review_pr_command_lines_never_write_git_state() {
+fn review_pr_command_lines_never_touch_mainline_or_remote() {
     let content = read_repo_file(".yushan/skills/pr-review/SKILL.md");
     let command_lines: Vec<&str> = content.lines().filter(|l| l.contains("command=")).collect();
     assert!(!command_lines.is_empty(), "pr-review 应有 command= 行");
     for line in command_lines {
-        for forbidden in ["git merge ", "git push", "git commit"] {
+        for forbidden in ["git merge ", "git push"] {
             assert!(
                 !line.contains(forbidden),
                 "pr-review 的 command= 行不得含 {forbidden:?}：{line}"
+            );
+        }
+        if line.contains("git commit") || line.contains("git reset") {
+            assert!(
+                line.contains("worktree:\"pr-<N>\""),
+                "pr-review 写树（commit / reset）的命令必须带 worktree 入参，不得写主仓：{line}"
             );
         }
     }

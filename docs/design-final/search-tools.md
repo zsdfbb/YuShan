@@ -33,10 +33,7 @@ apps/ys-agent/src/prompt.rs      build_system_prompt(cwd, &[ToolSpec])，清单�
 **探测**：`SearchBackends::detect_from(path)` 纯 PATH 扫描 + 可执行位检查，**不 spawn、不探版本**；注入式（非 `OnceLock`）→ 降级路径可确定性测试。`fd` 认 Debian 别名 `fdfind`。
 
 **降级语义**：排除目录 `.git`/`target`/`node_modules`/`dist`/`build`/`.venv` **只作用于降级路径**（rg/fd 自带 `.gitignore`）。
-受管树（`.yushan/worktree/`）的排除**锚定到每个搜索根**：`--exclude=<搜索根>/.yushan/worktree/*`，
-而不写 `*/.yushan/worktree/*`。后者拿模式比**完整路径**，会话 cwd 本身落在受管树里时整棵树全被排掉，
-降级 `grep` 静默返回「没有匹配」（`find` 的 `-path */.yushan/worktree` 不受影响：它比的是被访问路径本身，
-不会命中搜索根前缀）。原生侧**加 `--hidden` 并用 `--glob=!.git/` 挡对象库** —— 两个参数是一对，只出现任一个都是错的（单独 `--hidden` 搜进 `.git/`；单独排除则 `.github/workflows/*.yml` 等隐藏路径不可搜）。含 `/` 的 glob 在 rg 下归一为 `**/` 前缀；以 `/` 开头的 glob 明确报错。降级时启动期 stderr 一行提示。
+受管树（`.yushan/worktree/`）的排除在**解析层按搜索根前缀**做：GNU grep 的 `--exclude` 只按 basename 匹配，含 `/` 的模式一条都不中，BSD grep 才支持路径 glob。因此不把路径 glob 传给 grep，而是过滤掉 `<搜索根>/.yushan/worktree/` 下的命中；这样会话 cwd 落在受管树里时也不会把整棵树排掉（`find` 的 `-path */.yushan/worktree` 不受影响：它比的是被访问路径本身，不会命中搜索根前缀）。原生侧**加 `--hidden` 并用 `--glob=!.git/` 挡对象库** —— 两个参数是一对，只出现任一个都是错的（单独 `--hidden` 搜进 `.git/`；单独排除则 `.github/workflows/*.yml` 等隐藏路径不可搜）。含 `/` 的 glob 在 rg 下归一为 `**/` 前缀；以 `/` 开头的 glob 明确报错。降级时启动期 stderr 一行提示。
 
 **`ls`**：纯 `read_dir`，**不起子进程**；扫描上限 20000 条；大小写不敏感排序；目录带 `/`；含 dotfile。
 

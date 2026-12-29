@@ -3158,17 +3158,16 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// 带 `worktree` 的调用：派生出的 `Exec` 把写根换成了树 ⇒ 相对路径写落进树而不是会话 workspace。
+    /// 带 `worktree` 的调用只换 cwd，写根仍是启动期那一份 ⇒ 树在写根内时相对路径写落进树。
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
     async fn worktree_call_writes_inside_the_tree() {
         let main = outside_tmpdir("wt_sandbox_main").with_extension("d");
-        let tree = outside_tmpdir("wt_sandbox_tree").with_extension("d");
+        let tree = main.join(".yushan/worktree/pr-42");
         tokio::fs::create_dir_all(&main).await.unwrap();
         tokio::fs::create_dir_all(&tree).await.unwrap();
         let Some(exec) = sandboxed_exec(&main, "rw").await else {
             let _ = tokio::fs::remove_dir_all(&main).await;
-            let _ = tokio::fs::remove_dir_all(&tree).await;
             return;
         };
         let tool = BashTool::new(main.clone())

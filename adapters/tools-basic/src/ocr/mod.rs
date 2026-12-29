@@ -1363,7 +1363,12 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        let engine = OcrEngine::detect_from("/nonexistent-ocr-bin");
+        // 注入假后端，否则没装 tesseract 的 Linux 在探测阶段就早退。
+        // 假脚本写 `$1`（写根外图片），让内核而非脚本决定结局。
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).expect("建假 bin 目录");
+        crate::test_support::fake_bin(&bin, "tesseract", "echo blocked >> \"$1\"\n");
+        let engine = OcrEngine::detect_from(&bin.to_string_lossy());
         let tool = OcrTool::new()
             .with_workspace(dir.clone())
             .with_engine(engine)
@@ -1377,6 +1382,11 @@ mod tests {
         assert!(
             !result.content.contains("没找到任何 OCR 后端"),
             "先被内核/后端拒，不是「没装后端」：{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("tesseract") && result.content.contains("失败"),
+            "必须是后端被内核拒绝后的失败，不是引擎故障：{}",
             result.content
         );
 

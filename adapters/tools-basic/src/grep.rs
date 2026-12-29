@@ -212,7 +212,10 @@ impl Tool for GrepTool {
         )
         .await?;
 
-        let entries = parse(&bounded.stdout, native.is_some(), &rel_root);
+        let mut entries = parse(&bounded.stdout, native.is_some(), &rel_root);
+        if native.is_none() {
+            exclude_managed_worktrees(&mut entries, &search_paths, &rel_root);
+        }
 
         Ok(attach_notice(
             self.build_result(&bounded, &entries, limit, context, context_clamped, label),
@@ -338,6 +341,32 @@ impl GrepTool {
     }
 }
 
+/// 降级 grep 的 `--exclude` 不认含 `/` 的路径模式 ⇒ 按搜索根前缀排掉受管树。
+fn exclude_managed_worktrees(
+    entries: &mut Vec<Entry>,
+    search_paths: &[std::path::PathBuf],
+    rel_root: &std::path::Path,
+) {
+    let normalize = |p: &std::path::Path| {
+        let root = p.to_string_lossy();
+        let root = root.trim_end_matches('/');
+        root.strip_suffix("/.").unwrap_or(root).to_string()
+    };
+    let excluded: Vec<String> = search_paths
+        .iter()
+        .map(|p| format!("{}/.yushan/worktree/", normalize(p)))
+        .collect();
+    let rel = normalize(rel_root);
+    entries.retain(|e| {
+        let full = if e.path.starts_with('/') {
+            e.path.clone()
+        } else {
+            format!("{rel}/{}", e.path)
+        };
+        !excluded.iter().any(|prefix| full.starts_with(prefix))
+    });
+}
+
 /// 参数：`rg --json --line-number --color=never --hidden --glob=!.git/ […] -- PATTERN PATH`；`--hidden` 与 `--glob=!.git/` 必须成对，且路径参数绝不省（非 tty 下 rg 会改读 stdin，挂到 deadline）。
 fn rg_argv(
     pattern: &str,
@@ -399,14 +428,8 @@ fn grep_argv(
     for dir in EXCLUDED_DIRS {
         argv.push(format!("--exclude-dir={dir}"));
     }
-    // 受管树落在仓内（`.yushan/worktree/`）：按 basename 排除 `worktree` 会误伤同名目录 ⇒ 锚定到搜索根再排。
-    // 不能写 `*/.yushan/worktree/*`：grep 拿它比**完整路径**，搜索根本身就在受管树里时整棵树全被排掉（搜出空集）。
-    for p in paths {
-        argv.push(format!(
-            "--exclude={}/.yushan/worktree/*",
-            p.to_string_lossy()
-        ));
-    }
+    // 受管树落在仓内（`.yushan/worktree/`）：按 basename 排除 `worktree` 会误伤同名目录。
+    // GNU grep 的 `--exclude` 只按 basename 匹配，含 `/` 的模式不生效 ⇒ 在解析层按搜索根过滤。
     if let Some(g) = glob {
         argv.push(format!("--include={g}"));
     }

@@ -13,6 +13,8 @@ pub(crate) struct AdvanceState {
     pub(crate) used: u32,
     /// 一期的 `HEAD` 追问是否已用过；不加这个标记，追问回合自己又提交一次就会无限追问。
     pub(crate) git_follow_up_used: bool,
+    /// 含本回合在内的连续空产出回合数；连到 [`crate::goal::EMPTY_STREAK_LIMIT`] 才不再继续。
+    pub(crate) empty_streak: u32,
 }
 
 impl AdvanceState {
@@ -20,6 +22,7 @@ impl AdvanceState {
         Self {
             used: 0,
             git_follow_up_used: false,
+            empty_streak: 0,
         }
     }
 }
@@ -41,7 +44,13 @@ pub(crate) fn advance(
         // 失败回合：收场形态不可续，交给 `decide` 的第 2 条判据。
         Err(_) => StopReason::Failed,
     };
-    let decision = decide(store, state.used, &last_stop, goal);
+    // 连续空产出计数：本回合空则累加，有任何正常产出则归零。
+    if matches!(last_stop, StopReason::NoOutput) {
+        state.empty_streak = state.empty_streak.saturating_add(1);
+    } else {
+        state.empty_streak = 0;
+    }
+    let decision = decide(store, state.used, state.empty_streak, &last_stop, goal);
     match decision {
         // 预算耗尽判定必须在 `Push` 分支内部：否则「用户 Esc」与「清单已清空」也会被改写成 `FinalReport`。
         FollowUp::Push => match goal {
@@ -82,6 +91,11 @@ pub(crate) enum Advance {
     FinalReport,
     /// `subagent_await` 的句柄尚未全部收场 ⇒ 追问链暂停，不发推进句。
     Parked,
+}
+
+/// 本回合是不是「无可见产出」—— 追问输入据此换成空产出话术。
+pub(crate) fn was_empty(outcome: &Result<ys_loop::RunResult, ys_loop::LoopError>) -> bool {
+    matches!(outcome, Ok(r) if r.stop_reason == StopReason::NoOutput)
 }
 
 #[cfg(test)]
@@ -483,5 +497,109 @@ mod tests {
             GoalState::new("修好 flaky 测试".into()).marker_text(),
             "取消不得改动目标的注入块 —— 下个回合注入的还是同一份"
         );
+    }
+
+    /// 空产出第一次仍往下走（清单有 open 项），连到顶才停；变异：删掉 `decide` 的容忍臂 ⇒ 本用例红。
+    #[test]
+    fn empty_output_pushes_once_then_stops() {
+        let store = store_with(vec![item("修好登录超时", TodoStatus::InProgress)]);
+        let mut state = AdvanceState::new();
+
+        assert_eq!(
+            advance(
+                &store,
+                &mut state,
+                &ok_result(StopReason::NoOutput),
+                false,
+                None,
+                None,
+                None,
+                false,
+            ),
+            Advance::Push,
+            "第一次空产出仍应追问（清单还有 open 项）"
+        );
+        assert_eq!(state.empty_streak, 1, "连空计数要落下来");
+
+        assert_eq!(
+            advance(
+                &store,
+                &mut state,
+                &ok_result(StopReason::NoOutput),
+                false,
+                None,
+                None,
+                None,
+                false,
+            ),
+            Advance::Stop(StopCause::NotContinuable),
+            "连到顶必须收场"
+        );
+    }
+
+    /// 中间有一回合正常产出 ⇒ 连空计数归零；变异：`else` 分支的归零去掉 ⇒ 本用例红。
+    #[test]
+    fn normal_turn_resets_empty_streak() {
+        let store = store_with(vec![item("修好登录超时", TodoStatus::InProgress)]);
+        let mut state = AdvanceState::new();
+        let empty = ok_result(StopReason::NoOutput);
+        let ok = ok_result(StopReason::Completed);
+
+        let _ = advance(&store, &mut state, &empty, false, None, None, None, false);
+        assert_eq!(state.empty_streak, 1, "前置：已空一次");
+
+        assert_eq!(
+            advance(&store, &mut state, &ok, false, None, None, None, false),
+            Advance::Push
+        );
+        assert_eq!(state.empty_streak, 0, "有产出就把连空归零");
+
+        assert_eq!(
+            advance(&store, &mut state, &empty, false, None, None, None, false),
+            Advance::Push,
+            "归零之后再空一次仍只算第一次"
+        );
+    }
+
+    /// 空产出 + 清单已清空 ⇒ 直接按「清空」收场，不被当成空产出而多跑一轮。
+    #[test]
+    fn empty_output_with_finished_plan_stops_at_once() {
+        let store = TodoStore::open(None);
+        store
+            .apply(vec![item("写判据", TodoStatus::Pending)])
+            .unwrap();
+        store
+            .apply(vec![
+                item("写判据", TodoStatus::Completed),
+                item("放弃的", TodoStatus::Cancelled),
+            ])
+            .unwrap();
+        let mut state = AdvanceState::new();
+        assert_eq!(
+            advance(
+                &store,
+                &mut state,
+                &ok_result(StopReason::NoOutput),
+                false,
+                None,
+                None,
+                None,
+                false,
+            ),
+            Advance::Stop(StopCause::AllDone),
+            "清单已清空 ⇒ 不该因为空产出多跑一轮"
+        );
+    }
+
+    /// `was_empty`：只有 `NoOutput` 算空产出，其余与 `Err` 都不算。
+    #[test]
+    fn was_empty_only_matches_no_output() {
+        assert!(was_empty(&ok_result(StopReason::NoOutput)));
+        for stop in [StopReason::Completed, StopReason::Cancelled, StopReason::Failed] {
+            assert!(!was_empty(&ok_result(stop.clone())), "{stop:?} 不算空产出");
+        }
+        let err: Result<ys_loop::RunResult, ys_loop::LoopError> =
+            Err(ys_loop::LoopError::ConfigError("boom".into()));
+        assert!(!was_empty(&err), "失败回合不算空产出");
     }
 }

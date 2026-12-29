@@ -415,6 +415,8 @@ struct SoftRoundState {
 struct RetryGates {
     empty_retried: bool,
     truncated_continued: bool,
+    /// 空产出催促的那一轮要关掉思考：推理模型把输出预算全花在思考上时正文一个字都写不出来，同一份请求重发只会再空一次。
+    empty_retry_thinking_off: bool,
 }
 
 /// 回合内不进 `RunResult` 的全部状态：提醒账务、一次性闸、收卷轮标记与连续错误计数。
@@ -462,6 +464,7 @@ impl TurnScratch {
             gates: RetryGates {
                 empty_retried: false,
                 truncated_continued: false,
+                empty_retry_thinking_off: false,
             },
             turn_start: ctx.session.messages().len(),
             consecutive_errors: HashMap::new(),
@@ -547,6 +550,7 @@ mod steps {
         }
 
         /// Step 5：组装本轮 `ModelRequest`，按 `final_report > repeat > narration > A4 > A6` 至多注入一条提醒；收卷轮指令优先且作废其余提醒。
+        #[allow(clippy::too_many_arguments)]
         pub(super) async fn build_round_request(
             ctx: &mut RuntimeContext<'_>,
             rounds: u32,
@@ -555,6 +559,7 @@ mod steps {
             narration: &mut NarrationState,
             batch: &mut BatchNudgeState,
             soft: &mut SoftRoundState,
+            empty_retry_thinking_off: bool,
         ) -> Result<ModelRequest, LoopError> {
             let tools = ctx.registry.shared_specs();
             // 提醒只影响本轮请求、不落 session；优先级 `narration > A4 > A6`，每轮至多一条，未选中的保留到下一轮。
@@ -640,12 +645,13 @@ mod steps {
                 tools,
                 system: ctx.system_prompt.clone(),
                 boundary: ctx.boundary.clone(),
-                // 主轮思考开关：`None` = 不干预；只改开关不改强度（强度冻在 model 实例里）。
-                thinking: ctx
+                // 主轮思考开关：`None` = 不干预；只改开关不改强度（强度冻在 model 实例里）。空产出催促轮也关一次 —— 只靠同一份请求重发，把输出预算全花在思考上的模型会再空一次。
+                thinking: (ctx
                     .limits
                     .main_disable_thinking
-                    .filter(|want_off| *want_off)
-                    .map(|_| ThinkingOverride::off()),
+                    .is_some_and(|want_off| want_off)
+                    || empty_retry_thinking_off)
+                    .then(ThinkingOverride::off),
                 ..Default::default()
             })
         }
@@ -920,6 +926,7 @@ mod steps {
                 && *finish_reason != FinishReason::ContentFilter
             {
                 gates.empty_retried = true;
+                gates.empty_retry_thinking_off = true;
                 ctx.session
                     .append(Message {
                         role: Role::User,
@@ -1395,6 +1402,7 @@ mod steps {
                 &mut turn.narration,
                 &mut turn.batch,
                 &mut turn.soft,
+                turn.gates.empty_retry_thinking_off,
             )
             .await?;
 
@@ -4155,6 +4163,78 @@ mod tests {
                 .iter()
                 .all(|b| matches!(b, ContentBlock::ToolResult { is_error: true, .. })),
             "作废的结果必须全是 is_error：{result_blocks:?}"
+        );
+    }
+
+    /// 第一次 `complete` 回空响应，之后回正文；同时记下每轮请求的 `thinking`。
+    struct EmptyThenTextModel {
+        saw_thinking: Mutex<Vec<Option<ThinkingOverride>>>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for EmptyThenTextModel {
+        fn model_id(&self) -> &str {
+            "empty-then-text"
+        }
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            _sink: &mut dyn ModelEventSink,
+        ) -> Result<ModelResponse, ModelError> {
+            self.saw_thinking.lock().unwrap().push(request.thinking.clone());
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(ModelResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: if n == 0 {
+                        vec![]
+                    } else {
+                        vec![ContentBlock::Text {
+                            text: "接着干".into(),
+                        }]
+                    },
+                },
+                usage: Usage::default(),
+                finish_reason: FinishReason::Stop,
+            })
+        }
+    }
+
+    /// 空产出催促的那一轮必须关掉思考；变异：删 `empty_retry_thinking_off` 臂 ⇒ 本用例红。
+    #[tokio::test]
+    async fn empty_retry_round_disables_thinking() {
+        let registry = ToolRegistry::build(vec![]).unwrap();
+        let model = EmptyThenTextModel {
+            saw_thinking: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        };
+        let mut session = MemorySession::new();
+        let mut events = CollectingSink::new();
+        let result = {
+            let mut ctx = make_ctx(
+                &model,
+                &registry,
+                &mut session,
+                &mut events,
+                RunLimits::new(5),
+            );
+            BasicLoop
+                .run_turn(AgentInput::text("go"), &mut ctx)
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(result.stop_reason, StopReason::Completed);
+        assert_eq!(result.rounds, 2, "第一轮空 ⇒ 催一次后第二轮成功");
+
+        let seen = model.saw_thinking.lock().unwrap();
+        assert_eq!(seen.len(), 2, "共两次模型调用");
+        assert_eq!(seen[0], None, "第一轮不干预思考（逐字节不变）");
+        assert_eq!(
+            seen[1],
+            Some(ThinkingOverride::off()),
+            "空产出催促轮必须关掉思考"
         );
     }
 

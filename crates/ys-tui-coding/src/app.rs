@@ -281,7 +281,8 @@ impl App {
                 // 「空产出」要给**可见**说明：单靠 Summary 行的 ∅ 符号用户看不懂（实测会继续追问）。
                 if stop_reason == StopReason::NoOutput {
                     self.transcript.push(TranscriptLine::System(
-                        "模型本轮没有返回可见内容（可能只输出了思考）。可重试或换个说法。".into(),
+                        "模型本轮没有返回可见内容（可能只输出了思考）。已自动重试；若已停止，请重试或换个说法。"
+                            .into(),
                     ));
                 }
                 self.transcript.push(TranscriptLine::Summary {

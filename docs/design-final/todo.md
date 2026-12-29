@@ -106,19 +106,27 @@
 `Request::SetGoal { text: Option<String> }`（`crates/ys-protocol/src/request.rs:134`）是 harness 的
 **配置动作**：只改 app 侧的目标状态，**不起回合**（与 `Prompt` 的根本区别，`:129`）。
 
-### 1.6 `apps/ys-agent/src/goal.rs`（321 行）
+### 1.6 `apps/ys-agent/src/goal.rs`
 
-| 项 | 形态 | 行 |
-|---|---|---|
-| `decide` | `fn(store: &TodoStore, used: u32, last_stop: &StopReason, goal: Option<&GoalState>) -> FollowUp` | `:49` |
+| 项 | 形态 |
+|---|---|
+| `decide` | `fn(store: &TodoStore, used: u32, empty_streak: u32, last_stop: &StopReason, goal: Option<&GoalState>) -> FollowUp` |
+| `EMPTY_STREAK_LIMIT` | `const u32 = 2`：连续几个空产出回合才不再继续 |
 
-五条判据**按顺序短路**（模块头 `:7-35` 即规范）：
-①用户取消（`Aborted`，`:58`）→ ②收场形态不可续（`Truncated`/`Failed`/`MaxRounds`/`NoOutput`
-及未知变体 ⇒ `NotContinuable`，`:64`）→ ③无 open 项且 `revision > 0`：有目标报 `GoalReached`、
-无目标报 `AllDone`（`:79`）→ ④清单从未写过：有目标 ⇒ `Push`、无目标 ⇒ `NoPlan`（`:88`）→ ⑤其余 `Push`。
+五条判据**按顺序短路**（模块头即规范）：
+①用户取消（`Aborted`）→ ②收场形态不可续（`Truncated`/`Failed`/`MaxRounds`
+及未知变体 ⇒ `NotContinuable`；`NoOutput` **仅当 `empty_streak >= EMPTY_STREAK_LIMIT`** 才不可续，否则按正常收场往下走）
+→ ③无 open 项且 `revision > 0`：有目标报 `GoalReached`、无目标报 `AllDone` → ④清单从未写过：有目标 ⇒ `Push`、无目标 ⇒ `NoPlan` → ⑤其余 `Push`。
 
-`used` 是**诊断计数，不参与任何闸门**（`:47-54` 的 `let _ = used;`）：结论与它无关。
-守护这一点的反向用例是 `used_never_changes_the_verdict`（`:297`）。
+`used` 是**诊断计数，不参与任何闸门**（`let _ = used;`）：结论与它无关。
+守护这一点的反向用例是 `used_never_changes_the_verdict`。
+
+**空产出的两层恢复**（一次 dump 就能看完全链）：
+
+- 回合内：先催促重发一次，且**这一轮关掉思考**（`RetryGates::empty_retry_thinking_off`）；仍空才判 `NoOutput`。
+- 回合间：`turn_advance::advance` 维护 `AdvanceState::empty_streak`（本回合空则累加，有正常产出则归零），
+  未到 `EMPTY_STREAK_LIMIT` 时继续追问；追问输入以 `todo_inject::EMPTY_OUTPUT_PREFIX` 开头
+  （两条入口共用 `follow_up_text`，`-p` 侧传 `outcome` 同一判据）。
 
 判据 3 的「无 open 项」不是「全部 `Completed`」：被放弃（`cancelled`）的项同样终结。
 `revision > 0` 用来区分「刚干完」与「根本没计划」—— `TodoStore::apply` 在无 open 项时清空列表，
@@ -150,20 +158,24 @@
 达成判定靠「清单清空」⇒ 目标块必须把「先拆成可验收的清单项、每完成一项就更新清单」写进去：
 这是 R1（“达成”退化为“清单清空”）唯一的非技术缓解。
 
-### 1.8 `apps/ys-agent/src/turn_advance.rs`（478 行）
+### 1.8 `apps/ys-agent/src/turn_advance.rs`
 
-| 项 | 形态 | 行 |
-|---|---|---|
-| `AdvanceState` | `{used: u32, git_follow_up_used: bool}` + `new()` | `:28`、`:41` |
-| `advance` | `fn(store, state, outcome, follow_up_on_commit, head_before, head_after, goal: Option<&GoalState>) -> Advance` | `:58` |
-| `Advance` | `Push` / `Stop(StopCause)` / `FinalReport` | `:111` |
+| 项 | 形态 |
+|---|---|
+| `AdvanceState` | `{used: u32, git_follow_up_used: bool, empty_streak: u32}` + `new()` |
+| `advance` | `fn(store, state, outcome, follow_up_on_commit, head_before, head_after, goal, parked: bool) -> Advance` |
+| `Advance` | `Push` / `Stop(StopCause)` / `FinalReport` / `Parked` |
+| `was_empty` | `fn(&Result<RunResult, LoopError>) -> bool`（仅 `NoOutput` 为真，供追问输入判据用） |
 
 `Advance::FinalReport` 与 `Advance::Stop` **互斥**，调用方必须当不同动作处理：`Stop` = 直接收场；
 `FinalReport` = 再跑一个**不计入预算**的回合后再收场。它只在 `FollowUp::Push` 分支内部判定 ——
 放在 `match decision` 之前会把 `Esc` 与清单清空也改写成 `FinalReport`。
 
 `advance` 是**两条判据的唯一合并处**：`NoPlan` 时退回一期 `git HEAD` 判据（至多一次，靠
-`git_follow_up_used`），有计划时一期不参与（`turn_advance.rs:7-16`）。
+`git_follow_up_used`），有计划时一期不参与。
+
+`empty_streak` 在 `decide` 之前更新：本回合 `NoOutput` 则累加，否则归零；连续到 `EMPTY_STREAK_LIMIT`
+才在 `decide` 的判据 2 收场（见 §1.6）。
 
 `used` 与 `AdvanceState.used` 都是**诊断计数**：上限判据在 `goal.exhausted()`，不在这里。
 

@@ -30,12 +30,17 @@ pub(crate) fn injection_text(store: &TodoStore) -> String {
     )
 }
 
-/// 追问回合的占位输入（TUI 与 `-p` / `--json` 必须同一份判据）：清单变 ⇒ 注入块本身就是输入；未变 ⇒ 短推进句；空 ⇒ 才用 git 兜底文案。`Some(p)` ⇒ 三条分支都以 `p` 开头加空行；`None` ⇒ 逐字节不变。
+/// 上一回合无可见产出的追问前缀：模型看不到自己「说了什么」，不点名它会以为上一回合正常收场了。
+pub(crate) const EMPTY_OUTPUT_PREFIX: &str = "上一回合没有产出任何可见内容（既无正文也无工具调用，可能只输出了思考）。\
+     现在直接动手：发一条正文，或发一次工具调用，把清单里未完成的项接着做。";
+
+/// 追问回合的占位输入（TUI 与 `-p` / `--json` 必须同一份判据）：清单变 ⇒ 注入块本身就是输入；未变 ⇒ 短推进句；空 ⇒ 才用 git 兜底文案。`Some(p)` ⇒ 三条分支都以 `p` 开头加空行；`None` ⇒ 逐字节不变。`empty_output` 为真时 [`EMPTY_OUTPUT_PREFIX`] 排在最前。
 pub(crate) fn follow_up_text(
     store: &TodoStore,
     last_injected_rev: &mut Option<u64>,
     session: &[Message],
     goal_prefix: Option<&str>,
+    empty_output: bool,
 ) -> String {
     let body = if store.snapshot().is_empty() {
         crate::post_turn::harness_input_text()
@@ -46,10 +51,15 @@ pub(crate) fn follow_up_text(
         // 清单已在上下文里且版本未变：只给推进句，不重复整块。
         "继续推进清单里的未完成项；全部完成后收尾。".to_string()
     };
-    match goal_prefix {
-        Some(prefix) => format!("{prefix}\n\n{body}"),
-        None => body,
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    if empty_output {
+        parts.push(EMPTY_OUTPUT_PREFIX);
     }
+    if let Some(prefix) = goal_prefix {
+        parts.push(prefix);
+    }
+    parts.push(&body);
+    parts.join("\n\n")
 }
 
 /// 该消息是否已经带着清单：正文块与工具结果块**都算** —— `todo` 回喂的块与 [`injection_text`] 同源，还在历史里就说明模型已看得见这一版。
@@ -199,20 +209,30 @@ mod tests {
         assert_eq!(text, injection_text(&store), "同内容两次渲染必须逐字节相同");
     }
 
+    /// 既存用例的默认：上一回合**有**产出（`empty_output = false`）—— 前缀逐字节不变。
+    fn next_input(
+        store: &TodoStore,
+        rev: &mut Option<u64>,
+        session: &[Message],
+        goal_prefix: Option<&str>,
+    ) -> String {
+        follow_up_text(store, rev, session, goal_prefix, false)
+    }
+
     /// **清单非空时，追问输入绝不能是 git 文案**：追问由清单推动时 `HEAD` 未变，说「git 历史变了」会让模型去查一个不存在的提交。
     #[test]
     fn follow_up_text_never_mentions_git_when_plan_exists() {
         let store = store_with(vec![item("跑测试", TodoStatus::Pending)]);
 
         // 第一支：清单变了 ⇒ 注入块。
-        let first = follow_up_text(&store, &mut None, &[], None);
+        let first = next_input(&store, &mut None, &[], None);
         assert!(first.contains(TODO_MARKER), "应注入清单块：{first}");
         assert!(!first.contains("git 历史"), "清单驱动时不得提 git：{first}");
 
         // 第二支：清单在历史里、版本未变 ⇒ 推进句。
         let mut rev = Some(store.revision());
         let session = vec![injected(&store)];
-        let second = follow_up_text(&store, &mut rev, &session, None);
+        let second = next_input(&store, &mut rev, &session, None);
         assert!(
             !second.contains("git 历史") && !second.contains(TODO_MARKER),
             "清单未变时应只给短推进句：{second}"
@@ -227,10 +247,50 @@ mod tests {
     #[test]
     fn follow_up_text_uses_git_wording_only_without_plan() {
         let store = TodoStore::open(None);
-        let text = follow_up_text(&store, &mut None, &[], None);
+        let text = next_input(&store, &mut None, &[], None);
         assert!(
             text.starts_with("[harness]") && text.contains("git 历史"),
             "无清单时应回到一期的 git 追问句：{text}"
+        );
+    }
+
+    /// 上一回合无可见产出 ⇒ 追问输入以 [`EMPTY_OUTPUT_PREFIX`] 开头接原本正文；变异：去掉前缀 ⇒ 本用例红。
+    #[test]
+    fn empty_output_prefix_leads_every_branch() {
+        let store = store_with(vec![item("跑测试", TodoStatus::Pending)]);
+        let text = follow_up_text(&store, &mut None, &[], None, true);
+        assert!(
+            text.starts_with(EMPTY_OUTPUT_PREFIX),
+            "空产出话术必须打头：{text}"
+        );
+        assert!(
+            text.ends_with(&injection_text(&store)),
+            "双话术之后空一行接原样的注入块：{text}"
+        );
+
+        // 无管线分支（已无清单）也同样带前缀。
+        let empty = TodoStore::open(None);
+        let fallback = follow_up_text(&empty, &mut None, &[], None, true);
+        assert!(
+            fallback.starts_with(EMPTY_OUTPUT_PREFIX),
+            "无清单时也得点名空产出：{fallback}"
+        );
+        assert!(fallback.ends_with(&crate::post_turn::harness_input_text()));
+    }
+
+    /// 空产出与目标前缀共存时：空产出话术在前、目标提醒次之、正文在末 —— 顺序不得调。
+    #[test]
+    fn empty_output_and_goal_prefix_both_lead() {
+        const PREFIX: &str = "目标已设：先把目标拆成清单再动手。";
+        let store = TodoStore::open(None);
+        let text = follow_up_text(&store, &mut None, &[], Some(PREFIX), true);
+        assert_eq!(
+            text,
+            format!(
+                "{EMPTY_OUTPUT_PREFIX}\n\n{PREFIX}\n\n{}",
+                crate::post_turn::harness_input_text()
+            ),
+            "顺序：空产出话术 → 目标提醒 → 正文"
         );
     }
 
@@ -241,7 +301,7 @@ mod tests {
 
         // 第一支：清单为空 ⇒ git 兜底文案。
         let empty = TodoStore::open(None);
-        let first = follow_up_text(&empty, &mut None, &[], Some(PREFIX));
+        let first = next_input(&empty, &mut None, &[], Some(PREFIX));
         assert!(
             first.starts_with(PREFIX),
             "清单为空时 prefix 也必须排在最前：{first}"
@@ -254,7 +314,7 @@ mod tests {
 
         // 第二支：清单变了 ⇒ 注入块。
         let store = store_with(vec![item("跑测试", TodoStatus::Pending)]);
-        let second = follow_up_text(&store, &mut None, &[], Some(PREFIX));
+        let second = next_input(&store, &mut None, &[], Some(PREFIX));
         assert!(
             second.starts_with(PREFIX),
             "注入块本身是输入，prefix 仍要排在最前：{second}"
@@ -268,7 +328,7 @@ mod tests {
         // 第三支：清单未变且在历史里 ⇒ 短推进句。
         let mut rev = Some(store.revision());
         let session = vec![injected(&store)];
-        let third = follow_up_text(&store, &mut rev, &session, Some(PREFIX));
+        let third = next_input(&store, &mut rev, &session, Some(PREFIX));
         assert!(
             third.starts_with(PREFIX),
             "短推进句前也要有 prefix：{third}"
@@ -286,7 +346,7 @@ mod tests {
         // 第一支：清单为空。
         let empty = TodoStore::open(None);
         assert_eq!(
-            follow_up_text(&empty, &mut None, &[], None),
+            next_input(&empty, &mut None, &[], None),
             crate::post_turn::harness_input_text(),
             "None 时清单空分支必须逐字节不变"
         );
@@ -294,7 +354,7 @@ mod tests {
         // 第二支：清单变了 ⇒ 注入块原样（顺带验证 None 仍会推进 last_injected_rev）。
         let store = store_with(vec![item("跑测试", TodoStatus::Pending)]);
         let mut rev = None;
-        let injected_text = follow_up_text(&store, &mut rev, &[], None);
+        let injected_text = next_input(&store, &mut rev, &[], None);
         assert_eq!(
             injected_text,
             injection_text(&store),
@@ -306,7 +366,7 @@ mod tests {
         let session = vec![injected(&store)];
         let mut rev = Some(store.revision());
         assert_eq!(
-            follow_up_text(&store, &mut rev, &session, None),
+            next_input(&store, &mut rev, &session, None),
             "继续推进清单里的未完成项；全部完成后收尾。",
             "None 时短推进句分支必须逐字节不变"
         );

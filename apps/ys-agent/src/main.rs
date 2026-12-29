@@ -1263,6 +1263,13 @@ pub(crate) fn emit_run_start(
     debug_record(sink, session_id, "run_start", None, None, fields);
 }
 
+/// `empty_output`：回合以无可见产出收场 —— 靠它区分「模型只想不说」与「端点退化」；不记它就只能猜。
+pub(crate) fn record_empty_output(sink: &mut DebugSink, session_id: &str, turn: u32, rounds: u32) {
+    let mut fields = Map::new();
+    fields.insert("rounds".into(), json!(rounds));
+    debug_record(sink, session_id, "empty_output", Some(turn), None, fields);
+}
+
 /// `turn_start`：输入规模与回合预算。
 pub(crate) fn record_turn_start(
     sink: &mut DebugSink,
@@ -2376,11 +2383,18 @@ fn follow_up_input(
     todo_store: &ys_tools_todo::TodoStore,
     last_injected_rev: &mut Option<u64>,
     session: &[ys_core::Message],
+    empty_output: bool,
 ) -> AgentInput {
     AgentInput::new(ys_core::Message {
         role: ys_core::Role::Harness,
         content: vec![ys_core::ContentBlock::Text {
-            text: crate::todo_inject::follow_up_text(todo_store, last_injected_rev, session, None),
+            text: crate::todo_inject::follow_up_text(
+                todo_store,
+                last_injected_rev,
+                session,
+                None,
+                empty_output,
+            ),
         }],
     })
 }
@@ -2441,10 +2455,16 @@ fn next_follow_up_input(
     todo_store: &ys_tools_todo::TodoStore,
     last_injected_rev: &mut Option<u64>,
     session: &[ys_core::Message],
+    outcome: &Result<RunResult, LoopError>,
 ) -> AgentInput {
     state.used = state.used.saturating_add(1);
     *turn = turn.saturating_add(1);
-    follow_up_input(todo_store, last_injected_rev, session)
+    follow_up_input(
+        todo_store,
+        last_injected_rev,
+        session,
+        crate::turn_advance::was_empty(outcome),
+    )
 }
 
 /// 跨回合推进到停：`-p` / `--json` 都不接收卷回合，故 `Stop` 与 `FinalReport` 同处理。
@@ -2493,6 +2513,11 @@ fn record_turn_debug(
         // `Cancelled` ⇒ 补 `observed`：`enqueued` 说明 Abort 已投递，`observed` 说明回合确实看到了它。
         if matches!(run_result, Ok(r) if r.stop_reason == StopReason::Cancelled) {
             record_boundary(sink, session_id, Some(turn), "observed", "abort", None);
+        }
+        // 空产出单独记一条：`turn_end` 里只有轮数，分不清是模型只想不说还是端点退化。
+        if matches!(run_result, Ok(r) if r.stop_reason == StopReason::NoOutput) {
+            let rounds = run_result.as_ref().map(|r| r.rounds).unwrap_or(observed_rounds);
+            record_empty_output(sink, session_id, turn, rounds);
         }
         record_turn_end(
             sink,
@@ -2678,6 +2703,7 @@ async fn run_print_mode(
             todo_store,
             &mut last_injected_rev,
             wiring.session_messages(),
+            &outcome,
         );
     }
 }
@@ -2791,6 +2817,7 @@ async fn run_json_mode(
             todo_store,
             &mut last_injected_rev,
             wiring.session_messages(),
+            &outcome,
         );
     }
 }
@@ -8737,5 +8764,63 @@ mod tests {
 
         let _on = debug_log::DebugConfigGuard::set(true, debug_log::ArgsMode::Head);
         assert!(debug_log::debug_enabled(false), "配置为开时应开");
+    }
+
+    /// `-p` / `--json` 侧的追问输入真的看 `outcome`；变异：把 `was_empty(outcome)` 改成 `false` ⇒ 本用例红。
+    #[test]
+    fn print_side_follow_up_input_uses_empty_output_wording() {
+        let store = ys_tools_todo::TodoStore::open(None);
+        store
+            .apply(vec![ys_tools_todo::TodoItem::new(
+                "跑测试",
+                ys_tools_todo::TodoStatus::Pending,
+            )])
+            .unwrap();
+
+        let run = |stop: StopReason| -> Result<RunResult, LoopError> {
+            Ok(RunResult {
+                stop_reason: stop,
+                usage: Usage::default(),
+                cache_reading: None,
+                compaction_usage: Usage::default(),
+                rounds: 1,
+                final_message: None,
+            })
+        };
+
+        let empty = run(StopReason::NoOutput);
+        let mut state = crate::turn_advance::AdvanceState::new();
+        let mut turn = 1;
+        let mut rev = None;
+        let input = next_follow_up_input(&mut state, &mut turn, &store, &mut rev, &[], &empty);
+        let text = first_text(&input);
+        assert!(
+            text.starts_with(crate::todo_inject::EMPTY_OUTPUT_PREFIX),
+            "空产出后的追问必须带空产出话术：{text}"
+        );
+
+        let done = run(StopReason::Completed);
+        let mut state = crate::turn_advance::AdvanceState::new();
+        let mut turn = 1;
+        let mut rev = None;
+        let input = next_follow_up_input(&mut state, &mut turn, &store, &mut rev, &[], &done);
+        let text = first_text(&input);
+        assert!(
+            !text.contains(crate::todo_inject::EMPTY_OUTPUT_PREFIX),
+            "正常收场的追问不得带空产出话术：{text}"
+        );
+    }
+
+    /// 取一条 `AgentInput` 里的第一段正文（测试断言用）。
+    fn first_text(input: &AgentInput) -> String {
+        input
+            .message
+            .content
+            .iter()
+            .find_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 }

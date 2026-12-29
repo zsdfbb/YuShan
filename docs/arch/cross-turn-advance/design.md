@@ -150,7 +150,7 @@ fn git_head(ws: Option<&Path>) -> Option<String>;
 | ① | **防套娃** | **由结构消除**：追问分支只出现一次，且自己不再递归 ⇒ 追问回合里若又提交，不可能触发第二次 |
 | ② | **开关** | **默认关**。`user_config` 增字段（照 `max_turn_duration_secs` 的形态 `config.rs:161`），来源 `YUSHAN_FOLLOW_UP_ON_COMMIT`（照 `Config::from_env` 的越权形态 `config.rs:252`）。**开关关时不 spawn git** —— 先把开关读完，关则不取 `HEAD`（否则每回合白付两次 fork+exec） |
 | ③ | **非 git 仓库静默跳过** | `git_head` 返回 `None` ⇒ 视为「检测不可用」，不追问、不报错 |
-| ④ | **只在正常收场后追问** | `outcome` 为 `Err`，或 `StopReason` ∈ {`Cancelled`, `Truncated`, `MaxRounds`, `NoOutput`, `Failed`} ⇒ **不追问** |
+| ④ | **只在正常收场后追问** | `outcome` 为 `Err`，或 `StopReason` ∈ {`Cancelled`, `Truncated`, `MaxRounds`, `NoOutput`, `Failed`} ⇒ **不追问**（`NoOutput` 的现行口径见 §5.8 修订：连续两次才不追问） |
 
 护栏 ④ 的理由：与 ADR-0041 撤完工复核所确立的原则一致 ——「用户中止永远赢」，
 非正常收场不该再追加成本。
@@ -769,8 +769,12 @@ CodeWhale 靠模型**自填** `verification` 回执且 harness 不校验（`goal
 | 墙钟 | **硬闸门** | **48 h** | 未达成（预算） |
 | 无进展 stall | **硬闸门** | 连续 **3 轮** todo 集合指纹不变 | 无进展 |
 | 判官可靠性 | **硬闸门** | 连续 **2 次**解析失败 / 引用未命中 | 判官不可靠 |
-| 回合健康 | **硬闸门** | 主回合 `Failed`/`Cancelled`/`MaxRounds`/`Truncated`/`NoOutput` | 回合失败（**立即停**，不算「未满足」） |
+| 回合健康 | 硬闸门 | 主回合 `Failed`/`Cancelled`/`MaxRounds`/`Truncated` | 回合失败（**立即停**，不算「未满足」） |
 | token 预算 | **不设** | — | — |
+
+> **修订（as-built）**：`NoOutput` 不再是硬闸门 —— **连续两回合**空产出才停链（`EMPTY_STREAK_LIMIT`），
+> 中间有正常产出就归零；未到顶时追问输入以 `todo_inject::EMPTY_OUTPUT_PREFIX` 开头。
+> 回合内那一次催促轮同时关掉思考。见 `docs/design-final/todo.md` §1.6。
 
 **轮数只做软提醒，不做硬顶。** 依据 ADR-0027 决策 6（「真正的兜底是这条**小时级**阀门，不是轮数」）与
 仓库既有形态：`Config::max_rounds` 的 app 默认是 `u32::MAX`（`apps/ys-agent/src/config.rs:434`）、

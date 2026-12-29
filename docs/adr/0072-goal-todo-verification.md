@@ -200,8 +200,12 @@ CodeWhale 靠模型**自填** `verification { status, check, summary }` 回执�
 | 墙钟 | 硬闸门 | 48 h | 未达成（预算） |
 | 无进展 stall | 硬闸门 | 连续 3 轮 todo 集合不变 **且** 模型自称收尾 | 无进展 |
 | 判官可靠性 | 硬闸门 | 连续 2 次解析失败 / 引用未命中 | 判官不可靠 |
-| 回合健康 | 硬闸门 | 主回合 `Failed`/`Cancelled`/`MaxRounds`/`Truncated`/`NoOutput` | 回合失败（立即停） |
+| 回合健康 | 硬闸门 | 主回合 `Failed`/`Cancelled`/`MaxRounds`/`Truncated` | 回合失败（立即停） |
 | token 预算 | **不设** | — | — |
+
+> **修订（as-built）**：`NoOutput` 不再是「立即停」—— 它把「清尚有 open 项却没继续」的活丢给用户。
+> 现行行为：**连续两回合**空产出才停链（`EMPTY_STREAK_LIMIT`），中间有正常产出就归零；
+> 回合内那一次催促轮关掉思考。落点与用例见 `docs/design-final/todo.md` §1.6。
 
 **轮数只做软提醒，不做硬顶。** 依据 ADR-0027 决策 6（「真正的兜底是这条**小时级**阀门，不是轮数」）
 与仓库既有形态：`Config::max_rounds` 的 app 默认是 `u32::MAX`（`apps/ys-agent/src/config.rs:434`）、

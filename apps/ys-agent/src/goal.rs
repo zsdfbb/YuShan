@@ -6,10 +6,14 @@ use ys_tools_todo::TodoStore;
 
 use crate::goal_state::GoalState;
 
-/// 回合结束后问一次：要不要再起一轮？`used` 只是诊断计数，不参与任何闸门。
+/// 连续多少个「无可见产出」的回合才不再继续：第一次空产出追问一回合把它拉回来，到顶才收场。
+pub(crate) const EMPTY_STREAK_LIMIT: u32 = 2;
+
+/// 回合结束后问一次：要不要再起一轮？`used` 只是诊断计数，不参与任何闸门；`empty_streak` 是含本回合在内的连续空产出回合数。
 pub(crate) fn decide(
     store: &TodoStore,
     used: u32,
+    empty_streak: u32,
     last_stop: &StopReason,
     goal: Option<&GoalState>,
 ) -> FollowUp {
@@ -20,9 +24,10 @@ pub(crate) fn decide(
         return FollowUp::Stop(StopCause::Aborted);
     }
 
-    // 判据 2：`StopReason` 是 `#[non_exhaustive]` ⇒ 未知收场一律按不可续处理。
+    // 判据 2：`StopReason` 是 `#[non_exhaustive]` ⇒ 未知收场一律不可续；空产出未到顶时按正常收场往下走（清单还有 open 项就必须把人拉回来）。
     match last_stop {
         StopReason::Completed => {}
+        StopReason::NoOutput if empty_streak < EMPTY_STREAK_LIMIT => {}
         StopReason::Truncated
         | StopReason::Failed
         | StopReason::MaxRounds
@@ -105,7 +110,18 @@ mod tests {
         }
 
         fn decide(&self, store: &TodoStore, used: u32, stop: StopReason) -> FollowUp {
-            decide(store, used, &stop, self.goal.as_ref())
+            self.decide_with_streak(store, used, stop, 1)
+        }
+
+        /// 连续空产出回合数为 1 是默认（单次空产出）；要看闸门就显式传 `streak`。
+        fn decide_with_streak(
+            &self,
+            store: &TodoStore,
+            used: u32,
+            stop: StopReason,
+            empty_streak: u32,
+        ) -> FollowUp {
+            decide(store, used, empty_streak, &stop, self.goal.as_ref())
         }
     }
 
@@ -134,7 +150,7 @@ mod tests {
         );
     }
 
-    /// 四种不可续收场各触发一次 `Stop(NotContinuable)`，即使清单还有 open 项。
+    /// 三种不可续收场各触发一次 `Stop(NotContinuable)`，即使清单还有 open 项；`NoOutput` 另算。
     #[test]
     fn non_continuable_stop_reasons_stop() {
         for env in [Env::plain(), Env::with_goal("跑完整套测试")] {
@@ -142,7 +158,6 @@ mod tests {
                 StopReason::Truncated,
                 StopReason::Failed,
                 StopReason::MaxRounds,
-                StopReason::NoOutput,
             ] {
                 let store = store_with(vec![item("写判据", TodoStatus::InProgress)]);
                 assert_eq!(
@@ -152,6 +167,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 空产出**未到顶** ⇒ 不算不可续：清单还有 open 项就继续；变异：删容忍臂 ⇒ 本用例红。
+    #[test]
+    fn empty_output_once_still_pushes() {
+        let store = store_with(vec![item("写判据", TodoStatus::InProgress)]);
+        for env in [Env::plain(), Env::with_goal("跑完整套测试")] {
+            assert_eq!(
+                env.decide_with_streak(&store, 0, StopReason::NoOutput, 1),
+                FollowUp::Push,
+                "单次空产出仍应继续推进清单"
+            );
+        }
+    }
+
+    /// 连续空产出到顶 ⇒ 不可续，哪怕清单还有 open 项；变异：阈值改成 3 ⇒ 本用例红（钉的是字面量 2）。
+    #[test]
+    fn empty_output_streak_hits_limit_stops() {
+        assert_eq!(
+            EMPTY_STREAK_LIMIT, 2,
+            "阈值必须是 2：回合内已催过一次并关掉思考，回合间再给一次机会"
+        );
+        let store = store_with(vec![item("写判据", TodoStatus::InProgress)]);
+        for env in [Env::plain(), Env::with_goal("跑完整套测试")] {
+            assert_eq!(
+                env.decide_with_streak(&store, 0, StopReason::NoOutput, 2),
+                FollowUp::Stop(StopCause::NotContinuable),
+                "连续空产出到顶必须收场"
+            );
+        }
+    }
+
+    /// 单次空产出 + 清单已清空 ⇒ 仍按正常收场收（不能被当成「不导入」而强推）。
+    #[test]
+    fn empty_output_once_with_finished_plan_stops() {
+        let store = store_after_finishing();
+        assert_eq!(
+            Env::plain().decide_with_streak(&store, 0, StopReason::NoOutput, 1),
+            FollowUp::Stop(StopCause::AllDone)
+        );
+        assert_eq!(
+            Env::with_goal("修好 flaky 测试")
+                .decide_with_streak(&store, 0, StopReason::NoOutput, 1),
+            FollowUp::Stop(StopCause::GoalReached)
+        );
     }
 
     /// 曾经写过清单、现在无 open 项 ⇒ 无目标报 `AllDone`，有目标报 `GoalReached`；一项 `cancelled` 也算收场。

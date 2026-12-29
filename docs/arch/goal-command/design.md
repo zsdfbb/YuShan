@@ -330,7 +330,8 @@ pub(crate) fn advance(
 | # | 条件 | 有目标 | 无目标 | 在哪 |
 |---|---|---|---|---|
 | 1 | `stop_reason == Cancelled` | `Stop(Aborted)` | `Stop(Aborted)` | `decide` |
-| 2 | `stop_reason ∈ {Truncated, Failed, MaxRounds, NoOutput}` | `Stop(NotContinuable)` | `Stop(NotContinuable)` | `decide` |
+| 2 | `stop_reason ∈ {Truncated, Failed, MaxRounds}`，或 `NoOutput` 且 `empty_streak >= 2` | `Stop(NotContinuable)` | `Stop(NotContinuable)` | `decide` |
+| 2a | `stop_reason == NoOutput` 且 `empty_streak < 2` | 往下走（有 open 项 ⇒ `Push`） | 同左 | `decide` / `advance` |
 | 3 | 清单无 open 项 **且** `revision > 0` | `Stop(GoalReached)` | `Stop(AllDone)` | `decide` |
 | 4 | 清单从未写过（空且 `revision == 0`） | **`Push`**（D-A 修补：无清单 ≠ 完成） | `Stop(NoPlan)` → git 兜底至多一次 | `decide` |
 | 5 | `goal.exhausted()`（`turns >= GOAL_TURN_CAP`） | `Advance::FinalReport` | 不适用（D-K：不设上限） | **`advance`** |

@@ -1822,6 +1822,8 @@ async fn follow_up_chain(
             None
         };
         // 追问回合的占位输入，**与 `-p` / `--json` 共用同一份判据**（[`crate::todo_inject::follow_up_text`]）；不「先 append 一块、再另传一份占位输入」—— 那会让模型同时看到清单块与「git 历史变了」两句互相矛盾的话。
+        // 上一回合无可见产出 ⇒ 换话术：不点名它会以为上一回合正常收场了。
+        let empty_output = crate::turn_advance::was_empty(&last_outcome);
         let follow_up = Message {
             role: Role::Harness,
             content: vec![ContentBlock::Text {
@@ -1830,6 +1832,7 @@ async fn follow_up_chain(
                     &mut st.last_injected_rev,
                     st.wiring.session_messages(),
                     plan_prefix,
+                    empty_output,
                 ),
             }],
         };
@@ -3025,6 +3028,10 @@ fn record_turn_end_debug(
             remaining,
             turn_cache(outcome),
         );
+        // 空产出单独记一条：`turn_end` 里只有轮数，分不清是模型只想不说还是端点退化。
+        if matches!(outcome, Ok(r) if r.stop_reason == StopReason::NoOutput) {
+            crate::record_empty_output(sink, ctx.debug_session_id, *ctx.turns, rounds);
+        }
         // 回合级读数行只落 debug（不进 transcript / stderr）。
         crate::record_run_reading(sink, ctx.debug_session_id, *ctx.turns, reading);
         // 回合末的后台命令计数**只进 debug 日志**：不进模型上下文、不进 transcript。

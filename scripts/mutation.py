@@ -657,6 +657,51 @@ GOAL_GROUP: list[Mutant] = [
             )
         ],
     ),
+    Mutant(
+        group="goal",
+        package="ys-agent",
+        name="空产出：一次就停链（回到「NoOutput 一律不可续」）",
+        desc="模型只输出思考、一次空产出后清单还剩未完成项也不再继续 ⇒ 长任务卡死在真正的交活之前。",
+        cmd=CMD_PKG,
+        expect_red="goal::tests::empty_output_once_still_pushes",
+        edits=[
+            (
+                GOAL,
+                """        StopReason::NoOutput if empty_streak < EMPTY_STREAK_LIMIT => {}""",
+                """        // MUTATION: 空产出容忍臂被删掉（一律不可续）""",
+            )
+        ],
+    ),
+    Mutant(
+        group="goal",
+        package="ys-agent",
+        name="空产出：连空计数不归零（改成「总共两次空」）",
+        desc="中间有正常产出也算进连空 ⇒ 长任务里两次不相干的空产出就把追问链断掉。",
+        cmd=CMD_PKG,
+        expect_red="turn_advance::tests::normal_turn_resets_empty_streak",
+        edits=[(
+            ADVANCE,
+            """    } else {
+        state.empty_streak = 0;
+    }""",
+            """    } // MUTATION: 连空计数永不归零""",
+        )],
+    ),
+    Mutant(
+        group="goal",
+        package="ys-agent",
+        name="空产出：追问输入不带空产出话术",
+        desc="模型以为自己上一回合正常收场了 ⇒ 只给一句「继续推进未完成项」，它会再空一次。",
+        cmd=CMD_PKG,
+        expect_red="todo_inject::tests::empty_output_prefix_leads_every_branch",
+        edits=[(
+            INJECT,
+            """    if empty_output {
+        parts.push(EMPTY_OUTPUT_PREFIX);
+    }""",
+            """    // MUTATION: 空产出话术被去掉""",
+        )],
+    ),
 ]
 
 
@@ -1957,6 +2002,21 @@ STEER_GROUP: list[Mutant] = [
 
 # ─────────────────────── empty-retry：空响应重试判据 ───────────────────────
 EMPTY_RETRY: list[Mutant] = [
+    Mutant(
+        group="empty-retry",
+        package="ys-loop",
+        name="空产出催促轮不关思考",
+        desc="同一份请求重发，把输出预算全花在思考上的推理模型会再空一次 ⇒ 只能靠多跑一整个回合来拉回来。",
+        cmd=CMD_PKG,
+        expect_red="empty_retry_round_disables_thinking",
+        edits=[
+            (
+                LOOP_BASIC,
+                """                    || empty_retry_thinking_off)""",
+                """                    || false)""",
+            )
+        ],
+    ),
     Mutant(
         group="empty-retry",
         package="ys-loop",

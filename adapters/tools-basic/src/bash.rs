@@ -626,7 +626,7 @@ impl Tool for BashTool {
                 "properties": {
                     "command": { "type": "string", "description": "要执行的 shell 命令" },
                     "timeout": { "type": "number", "description": "超时秒数" },
-                    "worktree": { "type": "string", "description": "受管 worktree 名；本次调用在那一棵树里跑（只换 cwd），不改会话工作区、也不改写根" }
+                    "worktree": { "type": "string", "description": "受管 worktree 名。本次调用在那一棵树里跑（只换 cwd）。不改会话工作区，也不改写根。" }
                 },
                 "required": ["command"]
             }),

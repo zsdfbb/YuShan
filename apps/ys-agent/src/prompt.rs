@@ -375,11 +375,8 @@ pub(crate) fn project_context_diags(cwd: &Path) -> Vec<String> {
     load_project_context(cwd, None).1
 }
 
-/// `stop_at` 仅供测试收窄祖先链；生产传 `None`（行为逐字节不变）。
-fn load_project_context(
-    cwd: &Path,
-    stop_at: Option<&Path>,
-) -> (Vec<ContextFile>, Vec<String>) {
+/// 候选路径，注入序 `[全局, 远祖先, …, cwd]`（预算按逆序分：离 cwd 近的先保住）。
+fn context_paths(cwd: &Path, stop_at: Option<&Path>) -> Vec<std::path::PathBuf> {
     let mut seen = std::collections::HashSet::new();
     let mut ancestors = Vec::new();
     let mut current = cwd.to_path_buf();
@@ -410,42 +407,86 @@ fn load_project_context(
         }
     }
     paths.extend(ancestors); // 全局最前、远祖先 … cwd 最后（无全局时原序不变）
+    paths
+}
 
-    // 按返回序 `[全局, 远祖先, …, cwd]` 有界读并累加总量预算；超限整份跳过。
-    let mut diags = Vec::new();
+/// `stop_at` 仅供测试收窄祖先链；生产传 `None`（行为逐字节不变）。
+fn load_project_context(cwd: &Path, stop_at: Option<&Path>) -> (Vec<ContextFile>, Vec<String>) {
+    let paths = context_paths(cwd, stop_at);
     let mut remaining = PROJECT_CONTEXT_BUDGET_BYTES;
-    let mut files = Vec::new();
-    for path in paths {
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        let size = meta.len() as usize;
-        if size > remaining {
-            diags.push(format!(
-                "[yushan] {} 共 {size} B，超过 project_context 总量上限 {} B（剩余额度 {} B，已跳过 1 份，未注入）。拆小那份文件，或把细节移到 docs/ 里让它按需读。",
-                path.file_name().unwrap_or_default().to_string_lossy(),
-                PROJECT_CONTEXT_BUDGET_BYTES,
-                remaining
-            ));
-            continue;
-        }
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            // 读完再按实读字节复核，堵住 stat 与 read 之间文件变大的 TOCTOU。
-            if content.len() > remaining {
-                let size = content.len();
-                diags.push(format!(
-                    "[yushan] {} 共 {size} B，超过 project_context 总量上限 {} B（剩余额度 {} B，已跳过 1 份，未注入）。拆小那份文件，或把细节移到 docs/ 里让它按需读。",
-                    path.file_name().unwrap_or_default().to_string_lossy(),
-                    PROJECT_CONTEXT_BUDGET_BYTES,
-                    remaining
-                ));
-                continue;
-            }
-            remaining -= content.len();
-            files.push(ContextFile { path, content });
-        }
+    let mut seen_contents: Vec<String> = Vec::new();
+    let mut skipped: Vec<(std::path::PathBuf, usize)> = Vec::new();
+    let mut picked: Vec<Option<ContextFile>> = Vec::with_capacity(paths.len());
+    // 逆序走：装不下就丢远处的，cwd 那份先拿额度。
+    for path in paths.iter().rev() {
+        picked.push(pick_context_file(
+            path,
+            &mut remaining,
+            &mut seen_contents,
+            &mut skipped,
+        ));
     }
-    (files, diags)
+    picked.reverse();
+    let injected = (
+        picked.iter().flatten().count(),
+        PROJECT_CONTEXT_BUDGET_BYTES - remaining,
+    );
+    let diags = skipped
+        .iter()
+        .map(|(path, size)| context_budget_diag(path, *size, injected, remaining, skipped.len()))
+        .collect();
+    (picked.into_iter().flatten().collect(), diags)
+}
+
+/// 收单份候选：内容已注入过的副本不再占额度、不诊断；装不下的整份跳过并记诊断。
+fn pick_context_file(
+    path: &Path,
+    remaining: &mut usize,
+    seen_contents: &mut Vec<String>,
+    skipped: &mut Vec<(std::path::PathBuf, usize)>,
+) -> Option<ContextFile> {
+    let meta = std::fs::metadata(path).ok()?;
+    let size = meta.len() as usize;
+    // 单份就超总量 ⇒ 不读正文；读完再按实读字节判额度，堵 stat 与 read 之间的 TOCTOU。
+    if size > PROJECT_CONTEXT_BUDGET_BYTES {
+        skipped.push((path.to_path_buf(), size));
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    if seen_contents.contains(&content) {
+        return None;
+    }
+    if content.len() > *remaining {
+        skipped.push((path.to_path_buf(), content.len()));
+        return None;
+    }
+    // 注入了才记入去重表：没装下的那份还是单独诊断，跳过份数等于实际被跳的文件数。
+    seen_contents.push(content.clone());
+    *remaining -= content.len();
+    Some(ContextFile {
+        path: path.to_path_buf(),
+        content,
+    })
+}
+
+/// 超限诊断：点名文件与实读字节、已注入与剩余额度、实际跳过份数；绝不进提示词。
+fn context_budget_diag(
+    path: &Path,
+    size: usize,
+    injected: (usize, usize),
+    remaining: usize,
+    skipped: usize,
+) -> String {
+    format!(
+        "[yushan] {} 共 {} B，放不进预算。project_context 已注入 {} 份共 {} B，剩余 {} B。总量上限 {} B，本次跳过 {} 份。拆小那份文件，或把细节移到 docs/ 里让它按需读。",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        size,
+        injected.0,
+        injected.1,
+        remaining,
+        PROJECT_CONTEXT_BUDGET_BYTES,
+        skipped
+    )
 }
 
 fn find_custom_prompt(cwd: &Path) -> Option<String> {
@@ -1340,14 +1381,77 @@ mod tests {
         assert!(diags[0].contains("AGENTS.md"), "{}", diags[0]);
         assert!(diags[0].contains(&(8 * 1024).to_string()), "{}", diags[0]);
         assert!(diags[0].contains("16384"), "{}", diags[0]);
+        assert!(diags[0].contains("跳过 1 份"), "{}", diags[0]);
 
         let prompt = prompt_with_stop(&cwd, &[spec("read")], &unique_dir_root(&cwd, "ctx_diag"));
         assert!(
-            !prompt.contains("超过 project_context") && !prompt.contains("已跳过 1 份"),
+            !prompt.contains("放不进预算") && !prompt.contains("project_context 已注入"),
             "诊断绝不进提示词"
         );
 
         let _ = std::fs::remove_dir_all(unique_dir_root(&cwd, "ctx_diag"));
+    }
+
+    /// 同内容的祖先副本（worktree / 拷贝）只算一份额度且不诊断；保留离 cwd 最近那份。
+    #[test]
+    fn duplicate_content_counts_once() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let root = unique_dir_root_for("ctx_dup");
+        let cwd = root.join("child");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let body = "D".repeat(12 * 1024);
+        std::fs::write(root.join("AGENTS.md"), &body).unwrap();
+        std::fs::write(cwd.join("AGENTS.md"), &body).unwrap();
+
+        let (files, diags) = load_project_context(&cwd, Some(&root));
+        assert!(diags.is_empty(), "同内容副本不得触发预算诊断：{diags:?}");
+        assert_eq!(files.len(), 1, "同内容只注入一份");
+        assert_eq!(files[0].path, cwd.join("AGENTS.md"), "保留离 cwd 最近那份");
+        assert_eq!(files[0].content, body);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 预算从 cwd 往外分：近的那份先拿额度，远处的被跳过并诊断。
+    #[test]
+    fn budget_is_allocated_from_cwd_outward() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let root = unique_dir_root_for("ctx_priority");
+        let cwd = root.join("child");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let near = "N".repeat(12 * 1024);
+        let far = "F".repeat(8 * 1024);
+        std::fs::write(root.join("AGENTS.md"), &far).unwrap();
+        std::fs::write(cwd.join("AGENTS.md"), &near).unwrap();
+
+        let (files, diags) = load_project_context(&cwd, Some(&root));
+        assert_eq!(files.len(), 1, "两份相加超 16 KiB，只能进一份");
+        assert_eq!(files[0].path, cwd.join("AGENTS.md"), "cwd 那份必须先保住");
+        assert_eq!(files[0].content, near);
+        assert_eq!(diags.len(), 1, "远处的被跳过并诊断");
+        assert!(diags[0].contains("8192"), "{}", diags[0]);
+        assert!(diags[0].contains("12288"), "已注入字节须可见：{}", diags[0]);
+        assert!(diags[0].contains("跳过 1 份"), "{}", diags[0]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 诊断写实际跳过份数，不是写死的「1 份」。
+    #[test]
+    fn diag_reports_actual_skipped_count() {
+        let _guard = env_lock();
+        let _env = no_global_prompt();
+        let (cwd, _) = nested_context_tree("ctx_skip_count", 4, 8 * 1024);
+        let root = unique_dir_root(&cwd, "ctx_skip_count");
+        let (_files, diags) = load_project_context(&cwd, Some(&root));
+        assert_eq!(diags.len(), 2, "4×8 KiB 只放得下 2 份");
+        for d in &diags {
+            assert!(d.contains("跳过 2 份"), "{d}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// M6 补：全局 + 祖先共享同一份 16 KiB 总量预算（P2-4）。
@@ -1366,10 +1470,15 @@ mod tests {
         let (cwd, _) = nested_context_tree("ctx_global_budget", 2, 8 * 1024);
         let (files, diags) = load_project_context(&cwd, Some(&unique_dir_root(&cwd, "ctx_global_budget")));
         let total: usize = files.iter().map(|f| f.content.len()).sum();
-        assert_eq!(files.len(), 1, "全局 10 KiB 占去大半，两份 8 KiB 祖先都放不下");
-        assert_eq!(total, 10 * 1024, "总量不超 16 KiB");
-        assert_eq!(diags.len(), 2, "两份祖先都被跳过");
-        assert!(diags[0].contains("AGENTS.md"));
+        assert_eq!(files.len(), 2, "两份 8 KiB 祖先先拿走额度，全局 10 KiB 放不下");
+        assert_eq!(total, 16 * 1024, "总量不超 16 KiB");
+        assert_eq!(diags.len(), 1, "全局那份被跳过");
+        assert!(diags[0].contains("10240"), "{}", diags[0]);
+        assert!(
+            files.iter().all(|f| !f.path.starts_with(&home)),
+            "被跳过的必须是全局那份：{:?}",
+            files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
 
         drop(env);
         let _ = std::fs::remove_dir_all(&home);

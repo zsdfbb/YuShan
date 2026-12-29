@@ -51,8 +51,13 @@
 - `PROJECT_CONTEXT_BUDGET_BYTES = 16 * 1024`，机制常量，**不进 `config.toml`**（M9）。
 - 名单封闭为 `AGENTS.override.md` / `AGENTS.md` / `YUSHAN.md`，从 cwd 逐级向上全收；
   返回序 `[全局 ~/.yushan/AGENTS.md, 远祖先, …, cwd]`（M10；全局与祖先共享同一份预算）。
-- 按序累加：放不下整份跳过 + 一条诊断（含文件名、字节数、剩余额度与「拆小 / 移到 docs/」建议），
-  **绝不截断**（M6/M7/M8）；`metadata` 后 `read_to_string` 再按实读字节复核，堵 TOCTOU。
+- 预算从 cwd 往远处分：逆着返回序累加，cwd 那份先拿额度，装不下的远处那份整份跳过
+  + 一条诊断（含文件名、字节数、已注入份数与字节、剩余额度、本次跳过份数与「拆小 / 移到 docs/」
+  建议），**绝不截断**（M6/M7/M8）；`metadata` 后 `read_to_string` 再按实读字节复核，堵 TOCTOU。
+- 同内容去重：**已注入**的那份内容记住了，内容逐字节相同的祖先副本（worktree / 拷贝）只注入离
+  cwd 最近那份，不再占第二份额度、也不再诊断（否则一份 13 KB 的 AGENTS.md 在 worktree 里
+  会被算两遍而被误判超限）。「读到了但装不下」的内容不入去重表 ⇒ 跳过份数等于实际被跳的
+  文件数；单份 > 总量者在读正文前就短路，不进内容比对（两份同内容的超限文件各出一条诊断）。
 - 诊断绝不进提示词：启动期并入 `startup_hints`，运行期每回合边界独立发一行 `Outbound::Output`
   （与技能目录是否变化解耦），`/cd` 换仓与 `/resume` 恢复工作区成功后也各发一次。
 - `load_project_context(cwd, stop_at)` 多一个内部参数：生产恒传 `None`（行为逐字节不变），
@@ -86,11 +91,15 @@
   M4/M4b 新 skill 进下一回合 system 且不碰 cwd/meta；M5 `/cd` 可见新仓 skill；
   M13 重扫失败不半换；`/cd` 约定诊断。
 - `apps/ys-agent/src/prompt.rs`：M6 5×8 KiB 总量 ≤ 16 KiB、M7 逐字节滑窗不泄任何 64 B 窗口、
-  M8 诊断不进提示词、M9 常量不进 config 键表、M10 全局最前 cwd 最后、全局与祖先共享一份预算。
+  M8 诊断不进提示词、M9 常量不进 config 键表、M10 全局最前 cwd 最后、全局与祖先共享一份预算；
+  `duplicate_content_counts_once`（同内容副本只算一份、留 cwd 那份）、
+  `budget_is_allocated_from_cwd_outward`（近者先拿额度）、`diag_reports_actual_skipped_count`（诊断写实际份数）。
 - `adapters/tools-memory/src/tool.rs`：M12 `project` 含「会进 git」、`user` 不含。
 
 **变异证据**：截断注入 ⇒ M7 变红；顺序颠倒 ⇒ M10 变红；去掉重扫相等短路 ⇒ 7 条既有用例变红；
-去掉 `swap_if_changed` ⇒ M4/M4b 变红。
+去掉 `swap_if_changed` ⇒ M4/M4b 变红；去掉同内容去重 ⇒ `duplicate_content_counts_once` 变红；
+预算改回正序累加 ⇒ `budget_is_allocated_from_cwd_outward` 等 4 条变红；
+诊断写死「1 份」 ⇒ `diag_reports_actual_skipped_count` 变红。
 
 ## 相关文档
 

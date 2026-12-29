@@ -384,7 +384,7 @@ input.worktree 存在？
 |---|---|---|---|
 | 文件工具走子进程 | 0 | +1.8ms 裸 / +6.6ms 带沙箱 | 实测（50 次 90ms 对 330ms，用 Rust 二进制） |
 | 沙箱构造次数 | 每会话 1 次（策略算一次） | 0 | 现状每树调用重造一次（`for_workspace`） |
-| 工具表指纹 | 0 | 0 | schema 改动会平移两锚（`toolset.rs:932`/`:937`），须显式更新 |
+| 工具表指纹 | 0 | 0 | 哈希锚已删（`9ebfd03`）；工具面改动不再需重算锚点 |
 | 拒绝文案 +2 行 | 0 | ~40 token（仅拒绝时） | 估算 |
 | 落点移仓内后的盘占用 | 每树独立 `target/`（实测旧树 5.8G + 4.4G；主仓 25G） | — | `du -sh ~/.yushan/worktrees/Develop/YuShan/*/target` |
 | `git status` 过滤 | 0 | 0 | 实测：`.git/info/exclude` 一行使 status 为空 |

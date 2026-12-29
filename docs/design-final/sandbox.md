@@ -216,9 +216,8 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
 8. **R7 的 debug 日志未落**：设计风险表写「`detect` 成功后记一条 debug 日志（`sandbox=on policy=rw`）」，
    代码里**没有**这条日志（`grep sandbox=on` 空）；「用了就生效」的可观测性当前只由 M9 单测与 hint 承担。
 9. **测试数（实跑，2026-12-29 macOS arm64）**：`cargo test -p ys-tools-basic --lib` ⇒
-   `383 passed; 0 failed; 0 ignored`；`cargo test -p ys-agent --bin ys-agent` ⇒
-   `892 passed; 1 failed`（唯一失败是 `prefix_fingerprint_is_anchored_and_stable` 的父表指纹，
-   已知、待单独处理）；`./scripts/par-test.sh` ⇒ 74 个测试二进制，仅上述 1 条红；
+   `385 passed; 0 failed; 0 ignored`；`cargo test -p ys-agent --bin ys-agent` ⇒
+   `893 passed; 0 failed`；`./scripts/par-test.sh` ⇒ 74 个测试二进制全绿（哈希锚已删，不再有指纹红）；
    workspace 合计 3622 条用例（`cargo test --workspace -- --list`）。
 10. **Linux 侧未实测**：`ys-seabox check`、`/dev/null:rw` 单文件 Landlock 规则是否生效（Landlock 是 path-beneath）
     仍需在 Linux 机器 / CI 上确认；`build_config_linux_has_baseline_and_workspace_rules`（`launch.rs:893`）

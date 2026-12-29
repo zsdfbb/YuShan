@@ -131,9 +131,7 @@ apps/ys-agent/tests/worktree_cli.rs 子进程 e2e（真起 git 仓）
 
 ## 测试现状
 
-- **全量**（2026-12-29）：`./scripts/par-test.sh` ⇒ 74 个测试二进制、3622 条用例；
-  唯一红的是 `toolset::tests::prefix_fingerprint_is_anchored_and_stable` 的父表指纹
-  （已知、待单独处理）。
+- **全量**（2026-12-29）：`./scripts/par-test.sh` ⇒ 74 个测试二进制全绿。
 - `tests/worktree_cli.rs`：**20 用例**（子进程 e2e，真起临时 git 仓）—— N1 建树+分支、N2 免起名唯一、
   N3 非 git 硬失败、N4 非法名、N5 list、N6 remove 留分支、F1 干净树直接 remove、N8 attach 降级
   不 panic、N9 退出行、A1 项目配置缺失警告、U3 四条（恢复到记录树 / 记录树失效 / 显式绑定优先）、

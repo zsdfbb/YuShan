@@ -66,15 +66,17 @@ def scan(path: Path) -> list[dict]:
         kind, buf = None, []
 
     for i, line in enumerate(text, 1):
+        if BARE_TODO.match(line):
+            flush(i - 1)
+            out.append({"path": str(path), "line": i, "end": i,
+                        "kind": "bare-todo", "lines": 1, "first": line.strip()[:120]})
+            continue
         m = CLOSER.match(line)
         cur = ("inner" if INNER.match(line) else
                "doc" if DOC.match(line) else
                "inline" if INLINE.match(line) else None)
         if cur is None:
             flush(i - 1)
-            if BARE_TODO.match(line) and INLINE.match(line):
-                out.append({"path": str(path), "line": i, "end": i,
-                            "kind": "bare-todo", "lines": 1, "first": line.strip()[:120]})
             continue
         if cur != kind:
             flush(i - 1)

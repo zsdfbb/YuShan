@@ -23,9 +23,10 @@
 #   ./scripts/par-test.sh --no-default-features  # 关掉 `sandbox` feature 构建（排除 ys-seabox，保它的 cli）
 #   ./scripts/par-test.sh --no-lint        # 跳过构建：函数长度 / 函数名 lint 与零 warning 门
 #
-# 测试前先跑两条 lint：函数长度（`scripts/lint-fn-length.py`，超过 100 代码行、
-# 排除空行与注释行）与函数名长度（`scripts/lint-fn-name.py`，非测试 fn 名 > 32 字符；
-# 测试函数豁免）—— 一律失败，免得超长函数 / 超长名在测试全绿时照样长起来。
+# 测试前先跑四条 lint：函数长度（`scripts/lint-fn-length.py`，超过 100 代码行、
+# 排除空行与注释行）、函数名长度（`scripts/lint-fn-name.py`，非测试 fn 名 > 32 字符；
+# 测试函数豁免）、注释块（`scripts/lint-comments.py`，连续注释块与裸 TODO 超基线）
+# —— 一律失败，免得超长函数 / 超长名在测试全绿时照样长起来。
 # 第三条是提示词文本 lint（`scripts/lint-prompt-text.py`）：硬违规总数不得高于
 # `--baseline 0`（硬违规清零；逐条历史见 `docs/design-final/prompt-style.md`），
 # 另带 `AGENTS.md` 15,360 字节尺寸门。
@@ -115,6 +116,15 @@ if [ "$DO_LINT" -eq 1 ]; then
   if ! python3 scripts/lint-prompt-text.py --baseline 0 --no-soft; then
     echo "par-test: ✗ 提示词文本 lint 未通过（硬违规超过当前基线或 AGENTS.md 超尺寸，见上）" >&2
     echo "par-test:   改文案后重跑并调低基线；只跑测试可加 --no-lint" >&2
+    exit 1
+  fi
+  if ! python3 scripts/lint-comments.py --self-test >/dev/null; then
+    echo "par-test: ✗ 注释块 lint 自测失败（scripts/lint-comments.py 自身坏了）" >&2
+    exit 1
+  fi
+  if ! python3 scripts/lint-comments.py --baseline 840; then
+    echo "par-test: ✗ 注释块 lint 未通过（连续注释块或裸 TODO 超过当前基线，见上）" >&2
+    echo "par-test:   拆短注释后重跑并调低基线；只跑测试可加 --no-lint" >&2
     exit 1
   fi
 fi

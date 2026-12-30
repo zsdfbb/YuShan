@@ -57,7 +57,7 @@ impl Tool for LsTool {
         true
     }
 
-    async fn call(&self, input: Value, _ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
+    async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let path = input["path"].as_str().unwrap_or(".");
         let path_notice = absolute_notice("ls", path, &self.workspace);
         // `limit` 至少为 1：0 会让「已截断」判定恒真、并产出 `Use limit=0 for more` 这类废话。
@@ -65,9 +65,12 @@ impl Tool for LsTool {
         let dir = self.workspace.join(path);
 
         // 路径不存在 / 不是目录：**模型可见的错误结果**（不是基础设施失败），应由模型自己改正。
-        let meta = match self.fs.stat(&dir).await {
+        let meta = match self.fs.stat(&dir, ctx.boundary).await {
             Ok(meta) => meta,
             Err(crate::fsop::FsError::Denied(msg)) => return Err(ToolError::PermissionDenied(msg)),
+            Err(crate::fsop::FsError::Aborted) => {
+                return Err(ToolError::Execution("被用户中止".into()));
+            }
             Err(crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg)) => {
                 return Ok(attach_notice(
                     error_result(format!("路径不存在：{}（{msg}）", dir.display())),
@@ -82,9 +85,12 @@ impl Tool for LsTool {
             ));
         }
 
-        let (mut entries, scan_capped) = match self.fs.list(&dir).await {
+        let (mut entries, scan_capped) = match self.fs.list(&dir, ctx.boundary).await {
             Ok(entries) => entries,
             Err(crate::fsop::FsError::Denied(msg)) => return Err(ToolError::PermissionDenied(msg)),
+            Err(crate::fsop::FsError::Aborted) => {
+                return Err(ToolError::Execution("被用户中止".into()));
+            }
             Err(crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg)) => {
                 return Ok(attach_notice(
                     error_result(format!("无法读取目录 {}：{msg}", dir.display())),

@@ -2505,10 +2505,10 @@ struct FollowUpCtx {
 }
 
 impl FollowUpCtx {
-    fn new(config: &config::Config) -> Self {
+    async fn new(config: &config::Config) -> Self {
         let enabled = config.follow_up_on_commit();
         let workspace = enabled.then(|| config.cwd.clone());
-        let head_before = crate::post_turn::git_head(workspace.as_deref());
+        let head_before = crate::post_turn::git_head_async(workspace.clone()).await;
         Self {
             enabled,
             workspace,
@@ -2567,7 +2567,7 @@ async fn advance_after_turn_step(
     outcome: &Result<RunResult, LoopError>,
     parked: bool,
 ) -> crate::turn_advance::Advance {
-    let head_after = crate::post_turn::git_head(follow.workspace.as_deref());
+    let head_after = crate::post_turn::git_head_async(follow.workspace.clone()).await;
     advance_after_turn(
         wiring,
         todo_store,
@@ -2636,7 +2636,7 @@ async fn run_print_mode(
 ) -> Result<RunResult, Box<dyn std::error::Error>> {
     ensure_configured(wiring, debug.as_deref_mut())?;
 
-    let follow = FollowUpCtx::new(config);
+    let follow = FollowUpCtx::new(config).await;
     let mut advance_state = crate::turn_advance::AdvanceState::new();
     let mut last_injected_rev = None;
     // 回合号从 1 起逐轮递增：`Envelope.turn` 与 debug 的 `turn=` 都取它，多回合链里两个回合的事件必须可区分。
@@ -2749,7 +2749,7 @@ async fn run_json_mode(
     ensure_configured(wiring, debug.as_deref_mut())?;
     emit_session_line(wiring.session_path());
 
-    let follow = FollowUpCtx::new(config);
+    let follow = FollowUpCtx::new(config).await;
     let mut advance_state = crate::turn_advance::AdvanceState::new();
     let mut last_injected_rev = None;
     let mut turn: u32 = 1;
@@ -3651,6 +3651,7 @@ fn build_factory(
         ys_tools_todo::TodoStore::open(if interactive { resume_path } else { None }),
         memory.clone(),
         roles,
+        config.process_pool_limit(),
     );
     let factory = match backgrounds {
         Some(context) => factory.with_backgrounds(context.clone()),
@@ -4062,6 +4063,32 @@ fn fold_plugins(
     ))?)
 }
 
+/// 后台命令上下文：注册表建一次随工厂冻结、随接线器共享，与唯一名额池同生命周期。
+fn assemble_backgrounds(interactive: bool, bg_root: &Path) -> Option<BackgroundContext> {
+    if !interactive {
+        return None;
+    }
+    // 池已在装配期按 `[runtime].max_processes` 定死（`assemble_startup` 先建）；这里只能取同一把，不得再传上限。
+    let pool = crate::post_turn::process_pool(ys_tools_basic::process_pool::DEFAULT_MAX_PROCESSES);
+    let reactor = crate::post_turn::process_reactor();
+    let tasks = std::sync::Arc::new(BackgroundTasks::with_process_pool(
+        bg_root.to_path_buf(),
+        BgLimits::default(),
+        Some(Arc::clone(&pool)),
+        reactor,
+    ));
+    // 完成正文的渲染回调（进程级装一次）：未装载时清扫不投递（回 `Pending`）。
+    tasks.set_completion_renderer(ys_tools_basic::render_completion);
+    let context = BackgroundContext::new(
+        tasks,
+        // 初值只是占位 —— 真正的会话 id 由接线器挂载上下文时写入（工具运行时读槽）。
+        SessionSlot::new("startup"),
+    );
+    // 进程级单例：退出路径也要用它清理（退出原语不跑析构）。
+    let _ = BACKGROUNDS.set(context.clone());
+    Some(context)
+}
+
 /// 装配工厂与 agent（工具表 / `working_dir` / system prompt 三者同源于 `workspace`），并汇总启动期提示。
 #[allow(clippy::too_many_arguments)]
 fn assemble_startup(
@@ -4097,25 +4124,11 @@ fn assemble_startup(
     // 产物目录清理：只清 Primary 档的超龄文件（`[paths].subagents` 显式指定则只写不删）。
     subagents_dir.sweep_old();
 
-    // 后台命令上下文：注册表建一次随工厂冻结、随接线器共享，会话 id 住共享槽（工具表是建表期产物，id 只能运行时读）。
-    let bg_root = paths.bg.clone();
-    let backgrounds = if interactive {
-        let tasks = std::sync::Arc::new(BackgroundTasks::new(bg_root.clone(), BgLimits::default()));
-        // 完成正文的渲染回调（进程级装一次）：未装载时清扫不投递（回 `Pending`）。
-        tasks.set_completion_renderer(ys_tools_basic::render_completion);
-        let context = BackgroundContext::new(
-            tasks,
-            // 初值只是占位 —— 真正的会话 id 由接线器挂载上下文时写入（工具运行时读槽）。
-            SessionSlot::new("startup"),
-        );
-        // 进程级单例：退出路径也要用它清理（退出原语不跑析构）。
-        let _ = BACKGROUNDS.set(context.clone());
-        Some(context)
-    } else {
-        None
-    };
+    // 唯一名额池在启动期定死；宿主旁路（git / worktree / ulimit 探测）与 Exec 共用这一把。
+    crate::post_turn::process_pool(config.process_pool_limit());
+    let backgrounds = assemble_backgrounds(interactive, &paths.bg);
     // 落盘目录清理：只删超龄文件（默认档可能被同机并行的另一实例共用），与是否挂载无关。
-    sweep_bg_root(&bg_root, BG_MAX_AGE);
+    sweep_bg_root(&paths.bg, BG_MAX_AGE);
 
     let (factory, memory) = build_factory(
         config,
@@ -4239,6 +4252,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (paths, channel, mut config) = init_startup_paths_and_config(&args)?;
+    // 唯一名额池必须在这里定死（而不是在 `assemble_startup`）：更早的 `apply_worktree_cmd` 会派生 git，它也取名额，谁先调到谁定上限。
+    let _ = crate::post_turn::process_pool(config.process_pool_limit());
 
     // 共享工作区（进程启动目录）：必须在 `attach` 改写 `config.cwd` 之前捕获 —— 会话内切回「无工作区记录」的会话时只能用它。
     let shared_workspace = config.cwd.clone();

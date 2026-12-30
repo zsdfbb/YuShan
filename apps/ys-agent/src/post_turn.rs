@@ -1,9 +1,37 @@
 //! 回合结束后的追问判据（纯函数）；触发依据是 `git HEAD` 前后不等而非模型自述。
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
-/// `git rev-parse HEAD`；非 git 仓库 / 无 git / 失败 / 无工作区均返回 `None`（护栏③：静默跳过），调用方需自行 `spawn_blocking`。
+use ys_tools_basic::process_pool::{Permit, ProcessPool};
+use ys_tools_basic::reactor::ExitReactor;
+
+/// 取进程级唯一名额池；首次调用按 `limit` 定死，后续调用沿用同一把池。
+pub(crate) fn process_pool(limit: usize) -> Arc<ProcessPool> {
+    ys_tools_basic::process_pool::shared(limit)
+}
+
+/// 取进程级常驻收尸器（与唯一名额池同生命周期）。
+pub(crate) fn process_reactor() -> Option<Arc<ExitReactor>> {
+    ys_tools_basic::process_pool::shared_reactor()
+}
+
+/// 宿主旁路派生点统一取名额；取不到就不派生（不静默降级），并记一条日志。池的上限由装配期定死，此处只取同一把。
+pub(crate) fn host_permit() -> Option<Permit> {
+    let pool = process_pool(ys_tools_basic::process_pool::DEFAULT_MAX_PROCESSES);
+    match pool.acquire_sync_cancellable(Duration::from_secs(300), None) {
+        Ok(permit) => Some(permit),
+        Err(e) => {
+            crate::logging::log(&format!("宿主派生跳过：进程名额不可用：{e}"));
+            None
+        }
+    }
+}
+
+/// `git rev-parse HEAD`；非 git 仓库 / 无 git / 失败 / 无工作区均返回 `None`（护栏③：静默跳过）。同步版：满额等名额会阻塞当前线程，只能在阻塞上下文调。
 pub fn git_head(workspace: Option<&Path>) -> Option<String> {
+    let _permit = host_permit();
     let dir = workspace?;
     let mut cmd = Command::new("git");
     cmd.arg("-C")
@@ -21,6 +49,14 @@ pub fn git_head(workspace: Option<&Path>) -> Option<String> {
     }
     let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if head.is_empty() { None } else { Some(head) }
+}
+
+/// 异步版：派生 git 与等名额挪到阻塞线程池，不在 async 上下文同步阻塞（满额时最多等 300 秒）。
+pub async fn git_head_async(workspace: Option<PathBuf>) -> Option<String> {
+    workspace.as_ref()?;
+    tokio::task::spawn_blocking(move || git_head(workspace.as_deref()))
+        .await
+        .unwrap_or(None)
 }
 
 /// 开关开 + 回合正常收场（`Ok` + `Completed`）+ `HEAD` 前后都有值且不等，三者全成立才追问；任一侧 `None` 静默跳过。
@@ -63,7 +99,7 @@ mod tests {
     use ys_core::{StopReason, Usage};
     use ys_loop::{LoopError, RunResult};
 
-    use super::{git_head, harness_input_text, should_follow_up};
+    use super::{git_head, git_head_async, harness_input_text, should_follow_up};
 
     /// 进程内原子序号：`SystemTime::as_nanos()` 在 macOS 只到微秒级，并行测试会撞名。
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -106,6 +142,15 @@ mod tests {
         let _guard = crate::test_env::env_lock();
         let dir = temp_dir("non-git");
         assert_eq!(git_head(Some(dir.as_path())), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 异步入口的两条腿：无工作区直接短路，非 git 目录返回 `None`（不 panic）。
+    #[tokio::test]
+    async fn git_head_async_matches_sync_behaviour() {
+        assert_eq!(git_head_async(None).await, None);
+        let dir = temp_dir("async-non-git");
+        assert_eq!(git_head_async(Some(dir.clone())).await, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

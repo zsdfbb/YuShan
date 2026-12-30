@@ -179,17 +179,21 @@ async fn read_response(req: RequestBuilder, cap: usize) -> Result<Fetched, Fetch
     })
 }
 
-/// 打断等待（中止或插话）：`None` 时永不就绪、由预算分支兜底；独立成 future 才能在**挂起**（对端不发首字节）时也中止，`fetch.rs` 的摘要复用同一份。
+/// 打断等待（中止或插话）；独立成 future 才能在挂起时也中止，事件唤醒为主。
 pub(crate) async fn wait_aborted(b: Option<&dyn BoundarySource>) {
     let Some(src) = b else {
         std::future::pending::<()>().await;
         return;
     };
     loop {
+        tokio::select! {
+            biased;
+            _ = ys_protocol::wait_interrupt(src) => return,
+            _ = tokio::time::sleep(ABORT_POLL_INTERVAL) => {}
+        }
         if src.is_aborted() || src.has_pending_steer() {
             return;
         }
-        tokio::time::sleep(ABORT_POLL_INTERVAL).await;
     }
 }
 

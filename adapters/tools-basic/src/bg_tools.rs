@@ -88,7 +88,7 @@ impl Tool for BashBgTool {
         Some(BG_TIMEOUT)
     }
 
-    async fn call(&self, input: Value, _ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
+    async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let command = input["command"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("缺少 'command'".into()))?;
@@ -101,13 +101,18 @@ impl Tool for BashBgTool {
         // `worktree` 入参：只换本次调用的 cwd（与 `bash` 同一语义）；不认识的参数硬报错。
         let cwd = match crate::bash::worktree_input(&input)? {
             Some(name) => {
-                let Some(resolver) = &self.worktrees else {
+                let Some(resolver) = self.worktrees.as_ref().map(std::sync::Arc::clone) else {
                     return Ok(ToolResult::text(
                         format!("本会话未装配受管 worktree 解析器，无法进入 worktree {name}"),
                         true,
                     ));
                 };
-                match resolver.resolve(&name) {
+                // 解析会派生 git 并等名额（阻塞）⇒ 挪到阻塞线程池，不在 async 上下文卡住 runtime。
+                let owned = name.clone();
+                let resolved = tokio::task::spawn_blocking(move || resolver.resolve(&owned))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("解析 worktree 失败：{e}")));
+                match resolved {
                     Ok(path) => path,
                     Err(msg) if msg.starts_with("非法的 worktree 名") => {
                         return Err(ToolError::InvalidInput(msg));
@@ -118,11 +123,33 @@ impl Tool for BashBgTool {
             None => self.workspace.clone(),
         };
 
-        // 启动失败**同步报错** —— 绝不返回「永远就绪」的句柄，注册表里也不留条目。
-        let handle = self
-            .backgrounds
-            .start_with_exec(&session, command, &cwd, timeout, &self.exec)
-            .map_err(|error| match error {
+        // 启动失败同步报错；名额异步等（可被 Abort 打断），剩下的同步部分进阻塞线程池。
+        let permit = match self.exec.acquire_permit_async(ctx.boundary).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                return Err(ToolError::Execution(format!(
+                    "[bash_bg] 启动命令失败：{error}"
+                )));
+            }
+        };
+        let backgrounds = std::sync::Arc::clone(&self.backgrounds);
+        let session_for_start = session.clone();
+        let command_owned = command.to_string();
+        let cwd_for_start = cwd.clone();
+        let exec = self.exec.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            backgrounds.start_with_exec_permit(
+                &session_for_start,
+                &command_owned,
+                &cwd_for_start,
+                timeout,
+                &exec,
+                permit,
+            )
+        })
+        .await
+        .map_err(|error| ToolError::Execution(format!("[bash_bg] 启动命令失败：{error}")))?
+        .map_err(|error| match error {
                 // 文案只指向模型真能做的动作：模型面没有 kill 入口。
                 BgError::TooManyRunning { limit } => ToolError::Execution(format!(
                     "[bash_bg] 在跑的后台命令已达上限（{limit}）—— \

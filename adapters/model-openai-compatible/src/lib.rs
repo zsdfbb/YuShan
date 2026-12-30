@@ -25,16 +25,20 @@ use ys_protocol::BoundarySource;
 /// 挂载了 `boundary` 时的中止轮询间隔 —— 模型调用期间中止的感知延迟上界。
 const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// 等到边界发出中止信号：`None` = 没有边界控制 ⇒ 永不完成（调用方的 `select!` 只等另外两个分支）。
+/// 等到边界发出中止信号（事件唤醒）；不登记 waker 的实现靠 100ms 切片兑现。
 async fn wait_abort(boundary: Option<&dyn BoundarySource>) {
-    match boundary {
-        Some(boundary) => loop {
-            if boundary.is_aborted() {
-                return;
-            }
-            tokio::time::sleep(ABORT_POLL_INTERVAL).await;
-        },
-        None => std::future::pending::<()>().await,
+    let Some(boundary) = boundary else {
+        return std::future::pending::<()>().await;
+    };
+    loop {
+        tokio::select! {
+            biased;
+            _ = ys_protocol::wait_abort(boundary) => return,
+            _ = tokio::time::sleep(ABORT_POLL_INTERVAL) => {}
+        }
+        if boundary.is_aborted() {
+            return;
+        }
     }
 }
 

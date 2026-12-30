@@ -499,6 +499,7 @@ struct GitOutput {
 
 /// spawn `git`：剥掉 `GIT_DIR` / `GIT_WORK_TREE`（会盖过 `-C`），并用 `-c` 关掉仓内配置里的 fsmonitor / hooks —— `.git` 在写根内，模型可写它们，宿主的 git 不得执行。
 fn git(dir: &Path, args: &[&str]) -> Result<GitOutput, WorktreeError> {
+    let _permit = crate::post_turn::host_permit();
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)

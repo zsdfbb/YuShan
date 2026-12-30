@@ -28,12 +28,50 @@ pub trait BoundarySource: Send + Sync + std::fmt::Debug {
     fn has_pending_steer(&self) -> bool {
         false
     }
+
+    /// 已中止则 `Ready`；否则登记 `cx` 的 waker，中止时唤醒（默认实现只探不登记）。
+    fn poll_abort(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let _ = cx;
+        if self.is_aborted() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// 队列里已有未消费的 `Steer` 了吗；没有就登记 waker，插话时唤醒。
+    fn poll_steer(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let _ = cx;
+        if self.has_pending_steer() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+}
+
+/// 等到边界出现中止信号（`Abort`）；事件唤醒，不登记 waker 的实现由调用方重查兑现。
+pub async fn wait_abort(boundary: &dyn BoundarySource) {
+    std::future::poll_fn(|cx| boundary.poll_abort(cx)).await
+}
+
+/// 等到边界出现中止或未消费的插话（`Steer`）。语义同 [`wait_abort`]。
+pub async fn wait_interrupt(boundary: &dyn BoundarySource) {
+    std::future::poll_fn(|cx| {
+        if boundary.poll_abort(cx).is_ready() {
+            return std::task::Poll::Ready(());
+        }
+        boundary.poll_steer(cx)
+    })
+    .await
 }
 
 /// 刻意不派生 `Debug`：派生会把插话正文带进日志。
 struct Inner {
     queue: VecDeque<Boundary>,
     aborted: bool,
+    /// 等打断信号的 waker；`push` 时全部唤醒。
+    wakers: Vec<std::task::Waker>,
 }
 
 fn is_steer(b: &Boundary) -> bool {
@@ -51,6 +89,7 @@ impl QueueBoundarySource {
             inner: Mutex::new(Inner {
                 queue: VecDeque::new(),
                 aborted: false,
+                wakers: Vec::new(),
             }),
         }
     }
@@ -60,13 +99,20 @@ impl QueueBoundarySource {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 投递一条边界消息：`Abort` 同时置位标记并照常入队（保序，`take` 仍会交还它）。
+    /// 投递一条边界消息并唤醒等待者；`Abort` 同时置位标记并照常入队（保序）。
     pub fn push(&self, boundary: Boundary) {
-        let mut inner = self.lock();
-        if matches!(boundary, Boundary::Abort) {
-            inner.aborted = true;
+        let wakers = {
+            let mut inner = self.lock();
+            if matches!(boundary, Boundary::Abort) {
+                inner.aborted = true;
+            }
+            inner.queue.push_back(boundary);
+            std::mem::take(&mut inner.wakers)
+        };
+        // 先在锁外唤醒：waker 可能立即 re-poll 并取锁，持锁调它会自锁。
+        for waker in wakers {
+            waker.wake();
         }
-        inner.queue.push_back(boundary);
     }
 
     /// 非破坏性探针（同 trait 方法；具体类型上也有一份，免去 dyn 转换）。
@@ -118,6 +164,26 @@ impl BoundarySource for QueueBoundarySource {
 
     fn has_pending_steer(&self) -> bool {
         self.lock().queue.iter().any(is_steer)
+    }
+
+    /// 事件唤醒：未中止时登记 waker，`push` 时被叫醒。
+    fn poll_abort(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let mut inner = self.lock();
+        if inner.aborted {
+            return std::task::Poll::Ready(());
+        }
+        inner.wakers.push(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+
+    /// 事件唤醒：队列里没有 `Steer` 时登记 waker，`push` 时被叫醒。
+    fn poll_steer(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let mut inner = self.lock();
+        if inner.queue.iter().any(is_steer) {
+            return std::task::Poll::Ready(());
+        }
+        inner.wakers.push(cx.waker().clone());
+        std::task::Poll::Pending
     }
 }
 
@@ -373,5 +439,72 @@ mod tests {
         assert_eq!(src.take(), Some(Boundary::Compact));
         assert!(src.has_pending_steer(), "取走 Compact 不得清掉仍有效的插话");
         assert_eq!(src.take(), Some(steer_msg("a")));
+    }
+
+    /// 数一数被唤醒了几次的 waker（零 tokio 依赖，本 crate 不许引 tokio）。
+    struct CountingWaker(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// 事件唤醒：等 `Abort` 的位置在 `push` 时立刻被叫醒，不靠轮询。
+    #[test]
+    fn test_poll_abort_wakes_on_push() {
+        use std::sync::atomic::Ordering;
+        use std::task::{Context, Poll};
+
+        let src = QueueBoundarySource::new();
+        let counter = std::sync::Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(std::sync::Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(matches!(src.poll_abort(&mut cx), Poll::Pending), "未中止先挂起");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "挂起期间不该被唤醒");
+
+        src.push(Boundary::Abort);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1, "push 必须立刻唤醒等待者");
+        assert!(matches!(src.poll_abort(&mut cx), Poll::Ready(())), "唤醒后即可见");
+    }
+
+    /// 事件唤醒：`Steer` 入队也叫醒等插话的位置。
+    #[test]
+    fn test_poll_steer_wakes_on_push() {
+        use std::sync::atomic::Ordering;
+        use std::task::{Context, Poll};
+
+        let src = QueueBoundarySource::new();
+        let counter = std::sync::Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(std::sync::Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(matches!(src.poll_steer(&mut cx), Poll::Pending));
+        src.push(steer_msg("停一下"));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(src.poll_steer(&mut cx), Poll::Ready(())));
+    }
+
+    /// 只实现 `take` / `is_aborted` 的旧实现仍能编译：新方法有默认实现。
+    #[test]
+    fn test_minimal_source_gets_default_waiters() {
+        use std::task::{Context, Poll};
+
+        #[derive(Debug)]
+        struct Minimal;
+        impl BoundarySource for Minimal {
+            fn take(&self) -> Option<Boundary> {
+                None
+            }
+            fn is_aborted(&self) -> bool {
+                false
+            }
+        }
+        let cw = std::sync::Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(cw);
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(Minimal.poll_abort(&mut cx), Poll::Pending));
+        assert!(matches!(Minimal.poll_steer(&mut cx), Poll::Pending));
     }
 }

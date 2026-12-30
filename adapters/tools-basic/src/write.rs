@@ -45,7 +45,7 @@ impl Tool for WriteTool {
         )
     }
 
-    async fn call(&self, input: Value, _ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
+    async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("缺少 'path'".into()))?;
@@ -58,10 +58,11 @@ impl Tool for WriteTool {
 
         // 创建父目录与写文件同走一次 runner（子进程里做，沙箱才管得着父目录）。
         self.fs
-            .write(&abs_path, content.as_bytes())
+            .write(&abs_path, content.as_bytes(), ctx.boundary)
             .await
             .map_err(|e| match e {
                 crate::fsop::FsError::Denied(msg) => ToolError::PermissionDenied(msg),
+                crate::fsop::FsError::Aborted => ToolError::Execution("被用户中止".into()),
                 crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg) => {
                     ToolError::Execution(format!("写入 {path} 失败：{msg}"))
                 }

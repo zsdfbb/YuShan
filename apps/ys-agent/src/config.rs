@@ -111,6 +111,8 @@ struct RawRuntime {
     worker_threads: Option<serde_json::Value>,
     #[serde(default)]
     result_budget_bytes: Option<serde_json::Value>,
+    #[serde(default)]
+    max_processes: Option<serde_json::Value>,
 }
 
 /// `config.toml` 的 `[logging]` 段。
@@ -255,6 +257,8 @@ struct UserConfig {
     worker_threads: Option<usize>,
     /// `read` 结果字节预算（`[runtime].result_budget_bytes`）；未给 ⇒ 默认。
     result_budget_bytes: Option<usize>,
+    /// 进程名额上限（`[runtime].max_processes`）；未给或非法 ⇒ 回落到 `DEFAULT_MAX_PROCESSES`（128）。
+    max_processes: Option<usize>,
     /// `[logging].debug`；未给 ⇒ 默认开启。
     logging_debug: Option<bool>,
     /// `[logging].debug_args`（`none` / `head` / `full`）；未给 ⇒ `head`。
@@ -656,6 +660,17 @@ impl Config {
         self.user_config.result_budget_bytes
     }
 
+    /// 启动期读入一次后定死的进程名额上限；未给或非法 ⇒ `None`（装配期回落默认值）。
+    pub fn max_processes(&self) -> Option<usize> {
+        self.user_config.max_processes
+    }
+
+    /// 装配期唯一名额池的上限：配置值或默认 128（宿主占 1）。值取自已加载的 `config`（含 `--config` 指定的那份）。
+    pub fn process_pool_limit(&self) -> usize {
+        self.max_processes()
+            .unwrap_or(ys_tools_basic::process_pool::DEFAULT_MAX_PROCESSES)
+    }
+
     /// `[logging].debug`；未给 ⇒ `None`（默认开启）。
     pub fn logging_debug(&self) -> Option<bool> {
         self.user_config.logging_debug
@@ -1007,6 +1022,12 @@ fn parse_user_config_value(raw_value: serde_json::Value, log_path: Option<&Path>
         "runtime.result_budget_bytes",
         raw.runtime.result_budget_bytes,
         1usize,
+        log_path,
+    );
+    user.max_processes = sanitize_uint(
+        "runtime.max_processes",
+        raw.runtime.max_processes,
+        2usize,
         log_path,
     );
     user.logging_debug = sanitize_bool("logging.debug", raw.logging.debug, log_path);
@@ -2498,6 +2519,26 @@ other-model = 1024
         assert!(config.memory_enabled());
         config.user_config = parse_user_config(r#"{"memory": false}"#).unwrap();
         assert!(!config.memory_enabled(), "显式关得掉");
+    }
+
+    /// T13：`[runtime].max_processes` 缺省 `None`、合法值采纳、非法值回落 `None`（装配期回落 128）。
+    #[test]
+    fn test_max_processes_parsed_from_config() {
+        assert_eq!(parse_user_config("{}").unwrap().max_processes, None);
+        assert_eq!(
+            parse_user_config(r#"{"runtime": {"max_processes": 48}}"#)
+                .unwrap()
+                .max_processes,
+            Some(48)
+        );
+        for bad in ["1", "0", "-3", "\"64\"", "true", "null", "1.5"] {
+            let raw = format!(r#"{{"runtime": {{"max_processes": {bad}}}}}"#);
+            assert_eq!(
+                parse_user_config(&raw).unwrap().max_processes,
+                None,
+                "非法值必须回落默认：{bad}"
+            );
+        }
     }
 
     /// `sandbox`：`rw` / `ro` / `off` 被采纳（trim + 小写归一），缺失为 `None`，其它值与类型丢弃并记日志。

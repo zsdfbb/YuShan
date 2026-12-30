@@ -67,7 +67,7 @@ impl Tool for ReadTool {
         true
     }
 
-    async fn call(&self, input: Value, _ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
+    async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let offset = input["offset"].as_u64().map(|v| v as usize);
         let limit = input["limit"].as_u64().map(|v| v as usize);
 
@@ -84,7 +84,7 @@ impl Tool for ReadTool {
             })
             .unwrap_or_default();
         if targets.len() >= 2 {
-            return self.read_many(&targets, offset, limit).await;
+            return self.read_many(&targets, offset, limit, ctx.boundary).await;
         }
 
         let path = input["path"]
@@ -97,10 +97,11 @@ impl Tool for ReadTool {
 
         let content = self
             .fs
-            .read(&abs_path)
+            .read(&abs_path, ctx.boundary)
             .await
             .map_err(|e| match e {
                 crate::fsop::FsError::Denied(msg) => ToolError::PermissionDenied(msg),
+                crate::fsop::FsError::Aborted => ToolError::Execution("被用户中止".into()),
                 crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg) => {
                     ToolError::Execution(format!("读取 {path} 失败：{msg}"))
                 }
@@ -180,6 +181,7 @@ impl ReadTool {
         targets: &[String],
         offset: Option<usize>,
         limit: Option<usize>,
+        boundary: Option<&dyn ys_protocol::BoundarySource>,
     ) -> Result<ToolResult, ToolError> {
         let mut out = String::new();
         let mut budget = self.budget;
@@ -191,11 +193,14 @@ impl ReadTool {
             out.push('\n');
 
             let abs = self.workspace.join(t);
-            let read = match self.fs.read(&abs).await {
+            let read = match self.fs.read(&abs, boundary).await {
                 Ok(bytes) => String::from_utf8(bytes)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
                 Err(crate::fsop::FsError::Denied(msg)) => {
                     return Err(ToolError::PermissionDenied(msg));
+                }
+                Err(crate::fsop::FsError::Aborted) => {
+                    return Err(ToolError::Execution("被用户中止".into()));
                 }
                 Err(crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg)) => {
                     Err(std::io::Error::other(msg))

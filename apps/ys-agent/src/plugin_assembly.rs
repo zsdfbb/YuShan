@@ -485,6 +485,7 @@ mod tests {
             ys_tools_todo::TodoStore::open(None),
             None,
             std::sync::Arc::new(Vec::new()),
+            32,
         );
         let built = f.build_role_with_plugins(&base, None, Some(folded)).unwrap();
         let spec_names: Vec<&str> = built.parent_specs.iter().map(|s| s.name.as_str()).collect();

@@ -89,7 +89,7 @@ impl Tool for ViewImageTool {
         true
     }
 
-    async fn call(&self, input: Value, _ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
+    async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let raw = input["path"]
             .as_str()
             .map(str::trim)
@@ -106,9 +106,12 @@ impl Tool for ViewImageTool {
         let path = resolve(&self.workspace, raw);
         let path_notice = absolute_notice("view_image", raw, &self.workspace);
 
-        let meta = match self.fs.stat(&path).await {
+        let meta = match self.fs.stat(&path, ctx.boundary).await {
             Ok(meta) => meta,
             Err(crate::fsop::FsError::Denied(msg)) => return Err(ToolError::PermissionDenied(msg)),
+            Err(crate::fsop::FsError::Aborted) => {
+                return Err(ToolError::Execution("被用户中止".into()));
+            }
             Err(crate::fsop::FsError::NotFound(_)) => {
                 return Ok(failure(format!(
                     "view_image: 找不到图片：{}",
@@ -132,9 +135,12 @@ impl Tool for ViewImageTool {
         let len = meta.len;
 
         // 只读有界前缀 `min(HEAD_BYTES, len)`：体积闸门依赖嗅探出的 mime，故先读头，代价恒定。
-        let head = match self.fs.head(&path, len.min(HEAD_BYTES as u64) as usize).await {
+        let head = match self.fs.head(&path, len.min(HEAD_BYTES as u64) as usize, ctx.boundary).await {
             Ok(head) => head,
             Err(crate::fsop::FsError::Denied(msg)) => return Err(ToolError::PermissionDenied(msg)),
+            Err(crate::fsop::FsError::Aborted) => {
+                return Err(ToolError::Execution("被用户中止".into()));
+            }
             Err(crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg)) => {
                 return Ok(failure(format!(
                     "view_image: 读取 {} 失败：{msg}",

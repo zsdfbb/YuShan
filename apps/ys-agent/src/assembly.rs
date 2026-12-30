@@ -121,8 +121,15 @@ pub struct AgentFactory {
     sandbox_override: Mutex<Option<String>>,
     /// `read` 结果字节预算（`[runtime].result_budget_bytes`）；父子两表同值。
     result_budget: usize,
+    /// 在跑子 agent 的唯一记本（名额凭证 / 句柄 / 待投结果同一记录）。
+    #[allow(dead_code)]
+    live_subagent_ledger: Arc<ys_tools_basic::live_subagent_ledger::LiveSubagentLedger>,
     /// 已探测的环境（后端 / 执行器 / 沙箱提示）按 `(workspace, 沙箱策略)` 缓存：角色切换只重建工具表。
     probe_cache: Mutex<HashMap<ProbeKey, toolset::Probe>>,
+    /// 进程级唯一进程名额池；`Arc` 跨工厂重建共享，启动期定死。
+    process_pool: Arc<ys_tools_basic::process_pool::ProcessPool>,
+    /// 进程级常驻收尸器；与名额池同生命周期。
+    exit_reactor: Option<Arc<ys_tools_basic::reactor::ExitReactor>>,
 }
 
 /// 探测缓存的键：沙箱配置键 + CLI 覆盖档位 + 凭据拒绝清单三者决定执行器与沙箱提示。
@@ -139,6 +146,10 @@ pub struct BuiltAgent {
     pub hint: Option<String>,
     /// 装配期探测**一次**的执行器（`!command` / 子表复用同一份，不每命令重建沙箱）。
     pub exec: ys_tools_basic::Exec,
+    /// 进程级唯一名额池（宿主旁路派生点共用）。
+    #[allow(dead_code)]
+    pub process_pool: Arc<ys_tools_basic::process_pool::ProcessPool>,
+
     /// `debug` 的 `run_start` 用：工具名 + JSON spec 字节数（与提示词清单同源、顺序即注册顺序 ⇒ 三者不可能漂移）。
     pub tool_specs: Vec<(String, usize)>,
     /// 真实**父表**的 spec（基础 11 元 + `bash_bg` + 派发工具 + `todo`，后四者追加末位）—— assembly 级断言用。
@@ -162,7 +173,10 @@ impl AgentFactory {
         todo: Arc<ys_tools_todo::TodoStore>,
         memory: Option<Arc<ys_tools_memory::MemoryStore>>,
         roles: Arc<Vec<crate::roles::RoleDef>>,
+        max_processes: usize,
     ) -> Self {
+        let process_pool = std::sync::Arc::clone(&crate::post_turn::process_pool(max_processes));
+        let exit_reactor = crate::post_turn::process_reactor();
         Self {
             web,
             channel: None,
@@ -174,6 +188,7 @@ impl AgentFactory {
             subagent_results: Arc::new(crate::subagent::PendingResults::default()),
             subagent_live: Arc::new(crate::subagent::LiveSubagents::default()),
             subagent_handles: Arc::new(SubagentHandles::default()),
+            live_subagent_ledger: Arc::new(ys_tools_basic::live_subagent_ledger::LiveSubagentLedger::default()),
             backgrounds: None,
             todo,
             memory,
@@ -182,9 +197,10 @@ impl AgentFactory {
             sandbox_override: Mutex::new(None),
             result_budget: ys_tool::READ_RESULT_BUDGET_BYTES,
             probe_cache: Mutex::new(HashMap::new()),
+            process_pool,
+            exit_reactor,
         }
     }
-
     /// 技能目录快照单元（回合边界重扫按字节比对后换快照）。
     pub(crate) fn catalogue(&self) -> &CatalogueCell {
         &self.catalogue
@@ -279,6 +295,12 @@ impl AgentFactory {
     /// 清单真值的只读句柄 —— 初始 [`TodoStore::retarget`] 只能由入口在会话路径确定后调（惰性落盘）。
     pub fn todo(&self) -> Arc<ys_tools_todo::TodoStore> {
         self.todo.clone()
+    }
+
+    /// 在跑子 agent 的唯一记本（与名额池共享同一 `Arc` 的独立类型）。
+    #[allow(dead_code)]
+    pub fn live_subagent_ledger(&self) -> Arc<ys_tools_basic::live_subagent_ledger::LiveSubagentLedger> {
+        self.live_subagent_ledger.clone()
     }
 
     /// 子 agent 结果投递表（`subagent_await` 工具与追问判据共享同一份）。
@@ -413,6 +435,7 @@ impl AgentFactory {
             limits,
             hint,
             exec,
+            process_pool: Arc::clone(&self.process_pool),
             tool_specs,
             #[cfg(test)]
             parent_specs: specs,
@@ -467,7 +490,12 @@ impl AgentFactory {
         {
             return probe;
         }
-        let fresh = toolset::probe_env(workspace, opts);
+        let fresh = toolset::probe_env_with_pool(
+            workspace,
+            opts,
+            Some(&self.process_pool),
+            self.exit_reactor.as_ref(),
+        );
         if let Ok(mut cache) = self.probe_cache.lock() {
             cache.insert(key, fresh.clone());
         }
@@ -734,6 +762,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// I1 / T13：进程内唯一名额池跨工厂重建共享，且 `Exec` 也指向同一把池。
+    #[test]
+    fn single_process_pool_shared_across_rebuilds_and_exec() {
+        let base = unique_dir("single_pool");
+        let f = factory(&base);
+        let built1 = f.build(&base).unwrap();
+        let built2 = f.build(&base).unwrap();
+        assert!(Arc::ptr_eq(&f.process_pool, &built1.process_pool));
+        assert!(Arc::ptr_eq(&f.process_pool, &built2.process_pool));
+        assert!(Arc::ptr_eq(&f.process_pool, built1.exec.process_pool()));
+        assert!(Arc::ptr_eq(&f.process_pool, built2.exec.process_pool()));
+        assert!(Arc::ptr_eq(&f.process_pool, &crate::post_turn::process_pool(32)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 进程内唯一临时目录（原子序号 + `process::id()`，并行安全）。
     fn unique_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -781,6 +824,7 @@ mod tests {
             ys_tools_todo::TodoStore::open(Some(&base.join("assembly-test.todo.json"))),
             None,
             Arc::new(Vec::new()),
+            32,
         )
         .with_backgrounds(backgrounds)
     }
@@ -802,6 +846,7 @@ mod tests {
             ys_tools_todo::TodoStore::open(Some(&base.join("assembly-test.todo.json"))),
             Some(ys_tools_memory::MemoryStore::open(&[])),
             Arc::new(Vec::new()),
+            32,
         )
         .with_backgrounds(backgrounds)
     }
@@ -1034,6 +1079,7 @@ mod tests {
             ys_tools_todo::TodoStore::open(Some(&base.join("assembly-test.todo.json"))),
             None,
             Arc::new(roles),
+            32,
         )
         .with_backgrounds(backgrounds)
     }
@@ -1587,6 +1633,7 @@ mod tests {
             ys_tools_todo::TodoStore::open(None),
             Some(store.clone()),
             Arc::new(Vec::new()),
+            32,
         );
 
         f.build(&a).unwrap();

@@ -19,6 +19,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use ys_protocol::BoundarySource;
 use ys_tool::ToolError;
 
 use crate::launch::{Exec, SpawnSpec, StdioTarget};
@@ -33,6 +34,8 @@ pub const SUBCOMMAND: &str = "__fsop";
 pub const EXIT_DENIED: i32 = 2;
 /// 目标不存在的退出码。
 pub const EXIT_NOT_FOUND: i32 = 3;
+/// 被回合中止（父进程杀的子进程）。
+pub const EXIT_ABORTED: i32 = 130;
 /// 其它失败。
 pub const EXIT_OTHER: i32 = 1;
 
@@ -59,13 +62,15 @@ pub struct DirEntry {
     pub is_dir: bool,
 }
 
-/// fs 操作失败的分类：被内核拒绝 / 目标不存在 / 其它。
+/// fs 操作失败的分类：被内核拒绝 / 目标不存在 / 被用户中止 / 其它。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsError {
     /// 内核按启动期策略拒绝（文案已含路径、本次写根与下一步）。
     Denied(String),
     /// 目标不存在（文案是 io 原文）。
     NotFound(String),
+    /// 回合被中止（用户按 Esc / Ctrl-C）：不是失败，工具结果落成「被用户中止」。
+    Aborted,
     /// 其它失败（文案是 io 原文）。
     Other(String),
 }
@@ -74,6 +79,7 @@ impl From<FsError> for ToolError {
     fn from(e: FsError) -> Self {
         match e {
             FsError::Denied(msg) => ToolError::PermissionDenied(msg),
+            FsError::Aborted => ToolError::Execution("被用户中止".into()),
             FsError::NotFound(msg) | FsError::Other(msg) => ToolError::Execution(msg),
         }
     }
@@ -85,15 +91,15 @@ impl From<FsError> for ToolError {
 #[async_trait::async_trait]
 pub trait FsRunner: Send + Sync {
     /// 读整个文件的字节。
-    async fn read(&self, path: &Path) -> Result<Vec<u8>, FsError>;
+    async fn read(&self, path: &Path, boundary: Option<&dyn BoundarySource>) -> Result<Vec<u8>, FsError>;
     /// 写文件（父目录不存在则创建）。
-    async fn write(&self, path: &Path, content: &[u8]) -> Result<(), FsError>;
+    async fn write(&self, path: &Path, content: &[u8], boundary: Option<&dyn BoundarySource>) -> Result<(), FsError>;
     /// 列目录（至多 [`SCAN_CAP`] 项；第二项是「是否触发扫描上限」）。
-    async fn list(&self, path: &Path) -> Result<(Vec<DirEntry>, bool), FsError>;
+    async fn list(&self, path: &Path, boundary: Option<&dyn BoundarySource>) -> Result<(Vec<DirEntry>, bool), FsError>;
     /// 取文件元数据。
-    async fn stat(&self, path: &Path) -> Result<FileMeta, FsError>;
+    async fn stat(&self, path: &Path, boundary: Option<&dyn BoundarySource>) -> Result<FileMeta, FsError>;
     /// 读文件前 `max` 字节（`view_image` 的头嗅探）。
-    async fn head(&self, path: &Path, max: usize) -> Result<Vec<u8>, FsError>;
+    async fn head(&self, path: &Path, max: usize, boundary: Option<&dyn BoundarySource>) -> Result<Vec<u8>, FsError>;
 }
 
 /// 进程内直通实现：不 spawn、不套沙箱 —— 未注入 runner 时行为逐字节不变。
@@ -115,23 +121,23 @@ impl DeniedFsRunner {
 
 #[async_trait::async_trait]
 impl FsRunner for DeniedFsRunner {
-    async fn read(&self, _path: &Path) -> Result<Vec<u8>, FsError> {
+    async fn read(&self, _path: &Path, _b: Option<&dyn BoundarySource>) -> Result<Vec<u8>, FsError> {
         Err(FsError::Denied(Self::message()))
     }
 
-    async fn write(&self, _path: &Path, _content: &[u8]) -> Result<(), FsError> {
+    async fn write(&self, _path: &Path, _content: &[u8], _b: Option<&dyn BoundarySource>) -> Result<(), FsError> {
         Err(FsError::Denied(Self::message()))
     }
 
-    async fn list(&self, _path: &Path) -> Result<(Vec<DirEntry>, bool), FsError> {
+    async fn list(&self, _path: &Path, _b: Option<&dyn BoundarySource>) -> Result<(Vec<DirEntry>, bool), FsError> {
         Err(FsError::Denied(Self::message()))
     }
 
-    async fn stat(&self, _path: &Path) -> Result<FileMeta, FsError> {
+    async fn stat(&self, _path: &Path, _b: Option<&dyn BoundarySource>) -> Result<FileMeta, FsError> {
         Err(FsError::Denied(Self::message()))
     }
 
-    async fn head(&self, _path: &Path, _max: usize) -> Result<Vec<u8>, FsError> {
+    async fn head(&self, _path: &Path, _max: usize, _b: Option<&dyn BoundarySource>) -> Result<Vec<u8>, FsError> {
         Err(FsError::Denied(Self::message()))
     }
 }
@@ -147,18 +153,18 @@ fn classify(e: std::io::Error) -> FsError {
 
 #[async_trait::async_trait]
 impl FsRunner for InProcessFsRunner {
-    async fn read(&self, path: &Path) -> Result<Vec<u8>, FsError> {
+    async fn read(&self, path: &Path, _b: Option<&dyn BoundarySource>) -> Result<Vec<u8>, FsError> {
         std::fs::read(path).map_err(classify)
     }
 
-    async fn write(&self, path: &Path, content: &[u8]) -> Result<(), FsError> {
+    async fn write(&self, path: &Path, content: &[u8], _b: Option<&dyn BoundarySource>) -> Result<(), FsError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(classify)?;
         }
         std::fs::write(path, content).map_err(classify)
     }
 
-    async fn list(&self, path: &Path) -> Result<(Vec<DirEntry>, bool), FsError> {
+    async fn list(&self, path: &Path, _b: Option<&dyn BoundarySource>) -> Result<(Vec<DirEntry>, bool), FsError> {
         let rd = std::fs::read_dir(path).map_err(classify)?;
         let mut entries: Vec<DirEntry> = Vec::new();
         let mut capped = false;
@@ -179,7 +185,7 @@ impl FsRunner for InProcessFsRunner {
         Ok((entries, capped))
     }
 
-    async fn stat(&self, path: &Path) -> Result<FileMeta, FsError> {
+    async fn stat(&self, path: &Path, _b: Option<&dyn BoundarySource>) -> Result<FileMeta, FsError> {
         let meta = std::fs::metadata(path).map_err(classify)?;
         Ok(FileMeta {
             is_file: meta.is_file(),
@@ -188,7 +194,7 @@ impl FsRunner for InProcessFsRunner {
         })
     }
 
-    async fn head(&self, path: &Path, max: usize) -> Result<Vec<u8>, FsError> {
+    async fn head(&self, path: &Path, max: usize, _b: Option<&dyn BoundarySource>) -> Result<Vec<u8>, FsError> {
         read_head(path, max).map_err(classify)
     }
 }
@@ -210,20 +216,35 @@ impl SandboxFsRunner {
     }
 
     /// 起一次 `__fsop` 并收齐 stdout/stderr；非 0 退出按「被拒 / 不存在 / 其它」分类。
-    async fn invoke(&self, op: &str, path: &Path, extra: &[String]) -> Result<Vec<u8>, FsError> {
+    async fn invoke(
+        &self,
+        op: &str,
+        path: &Path,
+        extra: &[String],
+        boundary: Option<&dyn BoundarySource>,
+    ) -> Result<Vec<u8>, FsError> {
         let argv = argv_for(op, path, extra);
         let program = self.exe.display().to_string();
+        if boundary.is_some_and(|b| b.is_aborted()) {
+            return Err(FsError::Aborted);
+        }
         let mut child = self
             .exec
-            .spawn(SpawnSpec {
-                program: &program,
-                args: &argv,
-                cwd: &self.cwd,
-                stdio: StdioTarget::Piped,
-            })
+            .spawn_cancellable(
+                SpawnSpec {
+                    program: &program,
+                    args: &argv,
+                    cwd: &self.cwd,
+                    stdio: StdioTarget::Piped,
+                },
+                boundary,
+            )
             .await
             .map_err(|e| FsError::Other(e.to_string()))?;
-        let (stdout, stderr, code) = settle(&mut child).await;
+        let (stdout, stderr, code) = settle(&mut child, boundary).await;
+        if code == EXIT_ABORTED {
+            return Err(FsError::Aborted);
+        }
         if code == 0 {
             return Ok(stdout);
         }
@@ -253,30 +274,30 @@ impl SandboxFsRunner {
 
 #[async_trait::async_trait]
 impl FsRunner for SandboxFsRunner {
-    async fn read(&self, path: &Path) -> Result<Vec<u8>, FsError> {
-        self.invoke("read", path, &[]).await
+    async fn read(&self, path: &Path, b: Option<&dyn BoundarySource>) -> Result<Vec<u8>, FsError> {
+        self.invoke("read", path, &[], b).await
     }
 
-    async fn write(&self, path: &Path, content: &[u8]) -> Result<(), FsError> {
+    async fn write(&self, path: &Path, content: &[u8], b: Option<&dyn BoundarySource>) -> Result<(), FsError> {
         let tmp = spill_write(content)?;
         let arg = tmp.display().to_string();
-        let outcome = self.invoke("write", path, &[arg]).await;
+        let outcome = self.invoke("write", path, &[arg], b).await;
         let _ = std::fs::remove_file(&tmp);
         outcome.map(|_| ())
     }
 
-    async fn list(&self, path: &Path) -> Result<(Vec<DirEntry>, bool), FsError> {
-        let out = self.invoke("ls", path, &[]).await?;
+    async fn list(&self, path: &Path, b: Option<&dyn BoundarySource>) -> Result<(Vec<DirEntry>, bool), FsError> {
+        let out = self.invoke("ls", path, &[], b).await?;
         parse_list(&out)
     }
 
-    async fn stat(&self, path: &Path) -> Result<FileMeta, FsError> {
-        let out = self.invoke("stat", path, &[]).await?;
+    async fn stat(&self, path: &Path, b: Option<&dyn BoundarySource>) -> Result<FileMeta, FsError> {
+        let out = self.invoke("stat", path, &[], b).await?;
         parse_stat(&out)
     }
 
-    async fn head(&self, path: &Path, max: usize) -> Result<Vec<u8>, FsError> {
-        self.invoke("head", path, &[max.to_string()]).await
+    async fn head(&self, path: &Path, max: usize, b: Option<&dyn BoundarySource>) -> Result<Vec<u8>, FsError> {
+        self.invoke("head", path, &[max.to_string()], b).await
     }
 }
 
@@ -291,8 +312,11 @@ fn argv_for(op: &str, path: &Path, extra: &[String]) -> Vec<String> {
     argv
 }
 
-/// 排空双管道并收割子进程；返回 `(stdout, stderr, 退出码)`（被信号杀死按 `1` 计）。
-async fn settle(child: &mut crate::launch::Child) -> (Vec<u8>, Vec<u8>, i32) {
+/// 排空双管道并收割子进程；挂了 `boundary` 就盯打断，`Abort`/`Steer` 一到即杀并返回 `EXIT_ABORTED`。
+async fn settle(
+    child: &mut crate::launch::Child,
+    boundary: Option<&dyn BoundarySource>,
+) -> (Vec<u8>, Vec<u8>, i32) {
     use tokio::io::AsyncReadExt as _;
 
     let mut stdout = child.take_stdout();
@@ -304,9 +328,34 @@ async fn settle(child: &mut crate::launch::Child) -> (Vec<u8>, Vec<u8>, i32) {
         }
         buf
     };
-    let (out, err) = tokio::join!(read_all(stdout.take()), read_all(stderr.take()));
-    let code = child.wait().await.map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-    (out, err, code)
+    // 先排空管道（不碰 `child`）；能否收尸另算，否则两个分支会争同一次可变借用。
+    let drain = async move { tokio::join!(read_all(stdout.take()), read_all(stderr.take())) };
+    let killed = |child: &mut crate::launch::Child| {
+        let _ = child.kill();
+    };
+    match boundary {
+        Some(b) => {
+            tokio::pin!(drain);
+            // `select!` 里 `drain` 一完成就已被 poll 完，结果只能从这里带出来 —— 再 `drain.await` 会 panic（async fn resumed after completion）。
+            let drained = tokio::select! {
+                biased;
+                _ = ys_protocol::wait_interrupt(b) => None,
+                r = &mut drain => Some(r),
+            };
+            let Some((out, err)) = drained else {
+                killed(child);
+                let _ = child.wait().await;
+                return (Vec::new(), Vec::new(), EXIT_ABORTED);
+            };
+            let code = child.wait().await.map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+            (out, err, code)
+        }
+        None => {
+            let (out, err) = drain.await;
+            let code = child.wait().await.map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+            (out, err, code)
+        }
+    }
 }
 
 /// 把 `content` 落进一个临时文件（写法只写一次：文件路径随后交给子进程，读完即删）。
@@ -560,29 +609,29 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FsRunner for Recording {
-        async fn read(&self, path: &Path) -> Result<Vec<u8>, FsError> {
+        async fn read(&self, path: &Path, b: Option<&dyn BoundarySource>) -> Result<Vec<u8>, FsError> {
             self.record("read");
-            self.inner.read(path).await
+            self.inner.read(path, b).await
         }
 
-        async fn write(&self, path: &Path, content: &[u8]) -> Result<(), FsError> {
+        async fn write(&self, path: &Path, content: &[u8], b: Option<&dyn BoundarySource>) -> Result<(), FsError> {
             self.record("write");
-            self.inner.write(path, content).await
+            self.inner.write(path, content, b).await
         }
 
-        async fn list(&self, path: &Path) -> Result<(Vec<DirEntry>, bool), FsError> {
+        async fn list(&self, path: &Path, b: Option<&dyn BoundarySource>) -> Result<(Vec<DirEntry>, bool), FsError> {
             self.record("ls");
-            self.inner.list(path).await
+            self.inner.list(path, b).await
         }
 
-        async fn stat(&self, path: &Path) -> Result<FileMeta, FsError> {
+        async fn stat(&self, path: &Path, b: Option<&dyn BoundarySource>) -> Result<FileMeta, FsError> {
             self.record("stat");
-            self.inner.stat(path).await
+            self.inner.stat(path, b).await
         }
 
-        async fn head(&self, path: &Path, max: usize) -> Result<Vec<u8>, FsError> {
+        async fn head(&self, path: &Path, max: usize, b: Option<&dyn BoundarySource>) -> Result<Vec<u8>, FsError> {
             self.record("head");
-            self.inner.head(path, max).await
+            self.inner.head(path, max, b).await
         }
     }
 
@@ -594,17 +643,17 @@ mod tests {
         let file = dir.join("nested/a.txt");
 
         InProcessFsRunner
-            .write(&file, b"hello")
+            .write(&file, b"hello", None)
             .await
             .expect("写应成功");
         assert_eq!(
-            InProcessFsRunner.read(&file).await.unwrap(),
+            InProcessFsRunner.read(&file, None).await.unwrap(),
             b"hello".to_vec()
         );
-        let meta = InProcessFsRunner.stat(&file).await.unwrap();
+        let meta = InProcessFsRunner.stat(&file, None).await.unwrap();
         assert!(meta.is_file && !meta.is_dir && meta.len == 5, "{meta:?}");
-        assert_eq!(InProcessFsRunner.head(&file, 3).await.unwrap(), b"hel");
-        let (entries, capped) = InProcessFsRunner.list(&dir).await.unwrap();
+        assert_eq!(InProcessFsRunner.head(&file, 3, None).await.unwrap(), b"hel");
+        let (entries, capped) = InProcessFsRunner.list(&dir, None).await.unwrap();
         assert!(!capped);
         assert!(
             entries.iter().any(|e| e.name == "nested" && e.is_dir),
@@ -926,6 +975,39 @@ exit 0
 
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：挂了边界源的正常读取不得 panic（`settle` 里 `drain` 被 `select!` poll 完后再 await 会 "async fn resumed after completion"）。
+    #[tokio::test]
+    async fn sandbox_runner_reads_with_boundary_without_panicking() {
+        use ys_tool::Tool as _;
+
+        let dir = test_dir("fsop_sandbox_boundary_read");
+        std::fs::create_dir_all(&dir).unwrap();
+        let Some(exec) = sandboxed_exec(&dir) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        std::fs::write(dir.join("note.txt"), "boundary read ok").unwrap();
+        let runner: Arc<dyn FsRunner> = Arc::new(SandboxFsRunner::new(
+            exec,
+            fake_fsop(&dir),
+            dir.clone(),
+        ));
+        let tool = crate::ReadTool::new(dir.clone()).with_fs_runner(runner);
+        let boundary = ys_protocol::QueueBoundarySource::new();
+
+        let result = tool
+            .call(
+                serde_json::json!({"path": "note.txt"}),
+                crate::test_support::ctx_with(&boundary),
+            )
+            .await
+            .expect("挂边界源时读根内文件必须正常返回，不得 panic");
+
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("boundary read ok"), "{}", result.content);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

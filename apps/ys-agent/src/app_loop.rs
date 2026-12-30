@@ -561,7 +561,8 @@ async fn handle_subagent_returned(st: &mut AppState) -> Result<AfterWake, AppLoo
     // 占位输入**不是**用户说的话 ⇒ `Role::Harness`；真正的内容是随后经 `Boundary::Deferred` 注入的那几条结果。
     let message = subagent_placeholder();
     // HEAD 基准必须在回合**之前**取，否则本回合自己的提交会漏掉。
-    let anchor = st.follow_up_anchor();
+    let (enabled, workspace) = st.follow_up_anchor_basis();
+    let anchor = (enabled, workspace.clone(), crate::post_turn::git_head_async(workspace).await);
     let outcome = st.run_chain(message, None).await?;
     // 自动回合也要过追问判据：清单还有未完成项就得接着推进，不等用户开口。
     let lines = st.drive_auto_turn_follow_ups(outcome, anchor).await?;
@@ -583,7 +584,8 @@ async fn handle_background_returned(st: &mut AppState) -> Result<AfterWake, AppL
     }
     // 占位输入**不是**用户说的话 ⇒ `Role::Harness`；真正的内容是随后经 `Boundary::Deferred` 注入的那几条结果。
     let message = background_placeholder();
-    let anchor = st.follow_up_anchor();
+    let (enabled, workspace) = st.follow_up_anchor_basis();
+    let anchor = (enabled, workspace.clone(), crate::post_turn::git_head_async(workspace).await);
     let outcome = st.run_chain(message, None).await?;
     // 与子 agent 自动回合同规：收尾后过一遍追问判据。
     let lines = st.drive_auto_turn_follow_ups(outcome, anchor).await?;
@@ -808,7 +810,7 @@ impl AppState {
         // 回合**前**记 HEAD，取点用 `config.cwd`（回合真正的工作目录）而非 `worktree.get()`：后者在共享工作区下是 `None`（绝大多数启动形态）⇒ 用它会让本功能静默永不生效；开关关时**不 spawn 两次 git**。
         let enabled = self.config.follow_up_on_commit();
         let workspace = enabled.then(|| self.config.cwd.clone());
-        let head_before = crate::post_turn::git_head(workspace.as_deref());
+        let head_before = crate::post_turn::git_head_async(workspace.clone()).await;
         // 本回合的起始下标：写后清零只看**本回合新增**的消息（扫整条会话会永久静音）。
         let turn_start_len = self.wiring.session_messages().len();
         let outcome = self.run_chain(message, raw_user_text).await?;
@@ -831,11 +833,9 @@ impl AppState {
     }
 
     /// 自动回合的追问基准：`(开关, 工作区, 回合前的 HEAD)`；开关关时后两项全 `None`，不 spawn git。
-    fn follow_up_anchor(&self) -> (bool, Option<PathBuf>, Option<String>) {
+    fn follow_up_anchor_basis(&self) -> (bool, Option<PathBuf>) {
         let enabled = self.config.follow_up_on_commit();
-        let workspace = enabled.then(|| self.config.cwd.clone());
-        let head = crate::post_turn::git_head(workspace.as_deref());
-        (enabled, workspace, head)
+        (enabled, enabled.then(|| self.config.cwd.clone()))
     }
 
     /// 自动回合（子 agent / 后台命令结果）收尾后走**同一份**追问判据：清单还有未完成项就继续推进，不等用户开口。
@@ -1765,7 +1765,7 @@ async fn follow_up_chain(
     loop {
         // 回合边界：追问链可能跑上百轮，排队的 `SetAgent` 在这里当场生效（否则要等整条链跑完）。
         lines.extend(st.drain_turn_edge_requests().await?);
-        let head_after = crate::post_turn::git_head(workspace);
+        let head_after = crate::post_turn::git_head_async(workspace.map(Path::to_path_buf)).await;
         let step = crate::turn_advance::advance(
             &st.todo_store,
             &mut advance_state,
@@ -5856,6 +5856,7 @@ mod tests {
                 })
             },
             Arc::new(roles),
+            32,
         );
         factory.with_skill_roots_override(|cwd| vec![cwd.join(".yushan").join("skills")])
     }

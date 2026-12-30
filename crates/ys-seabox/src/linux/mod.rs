@@ -106,6 +106,15 @@ impl SandboxImpl for LinuxSandbox {
     /// spawn 是**有界阻塞**（设计 D-A4）：`need_sock` 时 `recv_hello` poll ≤2s
     /// 等子进程 pre-exec 完成，换取 `kill_pid` 确定性（无 kill 竞态）。
     fn spawn(&self, spec: &CommandSpec, stdio: StdioConfig) -> anyhow::Result<SandboxChild> {
+        self.spawn_with_pid(spec, stdio, None)
+    }
+
+    fn spawn_with_pid(
+        &self,
+        spec: &CommandSpec,
+        stdio: StdioConfig,
+        on_pid: Option<&dyn Fn(u32) -> bool>,
+    ) -> anyhow::Result<SandboxChild> {
         let prep = self.prepare_fork(spec)?;
         let has_deny = prep.bpf_filter.is_some();
 
@@ -140,6 +149,14 @@ impl SandboxImpl for LinuxSandbox {
             unsafe {
                 self.enter_child_in_fork(&prep, child_io, child_fd_raw, parent_fd_raw_for_child)
             };
+        }
+
+        // ── 步骤 6.5：早于 recv_hello 把直接 fork 的 pid 交给收尸器（只交 pid，fd 归对方）──
+        if let Some(callback) = on_pid {
+            if !callback(pid as u32) {
+                reap_child(pid);
+                return Err(anyhow::anyhow!("spawn: failed to register pid for '{}'", spec.program));
+            }
         }
 
         // ── 父进程：关子进程侧的 socket 端 + pipe 端 ─────────────

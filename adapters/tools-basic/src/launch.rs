@@ -5,6 +5,11 @@ use std::sync::Arc;
 
 use ys_tool::ToolError;
 
+use ys_protocol::BoundarySource;
+
+use crate::process_pool::{classify_spawn_errno, Permit, ProcessPool};
+use crate::reactor::ExitReactor;
+
 #[cfg(feature = "sandbox")]
 use std::collections::HashMap;
 
@@ -57,114 +62,117 @@ pub struct SpawnSpec<'a> {
     pub stdio: StdioTarget,
 }
 
-/// 子进程句柄的封闭枚举（不引入 trait object）；三个臂各自对应一个真实句柄类型。
+/// 子进程句柄的封闭枚举（不引入 trait object）；每种句柄都携带 `Permit`。
 pub enum Child {
-    /// tokio 异步子进程（`bash` / `run_bounded` 的直通路径）。
-    Plain(tokio::process::Child),
+    /// tokio 异步子进程（`bash` / `run_bounded` 的直通路径）；`wait()` 收尸后 `take()` 走 `Permit` 归还名额。
+    Plain { child: tokio::process::Child, permit: Option<Permit> },
     /// 同步 `std::process::Child`（`background.rs` 的 `start` / `adopt`）。
-    PlainSync(std::process::Child),
+    PlainSync { child: std::process::Child, permit: Permit },
     /// 沙箱子进程（`kill` 是 `kill(-pgid)` 组杀）。
     #[cfg(feature = "sandbox")]
-    Sandbox(ys_seabox::SandboxChild),
+    Sandbox { child: ys_seabox::SandboxChild, permit: Permit },
 }
 
 impl Child {
     /// 进程 id；`Plain` 收尸后 tokio 丢掉 pid ⇒ 返回 0，调用方须在 spawn 后立刻记录。
     pub fn id(&self) -> u32 {
         match self {
-            Child::Plain(child) => child.id().unwrap_or(0),
-            Child::PlainSync(child) => child.id(),
+            Child::Plain { child, .. } => child.id().unwrap_or(0),
+            Child::PlainSync { child, .. } => child.id(),
             #[cfg(feature = "sandbox")]
-            Child::Sandbox(child) => child.id(),
+            Child::Sandbox { child, .. } => child.id(),
         }
     }
 
-    /// 取 stdout 读端；仅 `Piped` 时有，且沙箱臂须在 tokio runtime 上下文内调用（`AsyncFd` 注册）。
+    /// 取 stdout 读端；仅 `Piped` 时有，且沙箱子进程须在 tokio runtime 上下文内调用（`AsyncFd` 注册）。
     pub fn take_stdout(&mut self) -> Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> {
         match self {
-            Child::Plain(child) => child
+            Child::Plain { child, .. } => child
                 .stdout
                 .take()
                 .map(|pipe| Box::new(pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
-            Child::PlainSync(_) => None,
+            Child::PlainSync { .. } => None,
             #[cfg(all(feature = "sandbox", unix))]
-            Child::Sandbox(child) => child.take_stdout().and_then(async_pipe),
+            Child::Sandbox { child, .. } => child.take_stdout().and_then(async_pipe),
             #[cfg(all(feature = "sandbox", windows))]
-            Child::Sandbox(child) => child.take_stdout().and_then(async_pipe_win),
-            // 其它平台没有沙箱后端。
+            Child::Sandbox { child, .. } => child.take_stdout().and_then(async_pipe_win),
             #[cfg(all(feature = "sandbox", not(any(unix, windows))))]
-            Child::Sandbox(_) => None,
+            Child::Sandbox { .. } => None,
         }
     }
 
     /// 取 stderr 读端；约束同 [`Child::take_stdout`]。
     pub fn take_stderr(&mut self) -> Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> {
         match self {
-            Child::Plain(child) => child
+            Child::Plain { child, .. } => child
                 .stderr
                 .take()
                 .map(|pipe| Box::new(pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
-            Child::PlainSync(_) => None,
+            Child::PlainSync { .. } => None,
             #[cfg(all(feature = "sandbox", unix))]
-            Child::Sandbox(child) => child.take_stderr().and_then(async_pipe),
+            Child::Sandbox { child, .. } => child.take_stderr().and_then(async_pipe),
             #[cfg(all(feature = "sandbox", windows))]
-            Child::Sandbox(child) => child.take_stderr().and_then(async_pipe_win),
+            Child::Sandbox { child, .. } => child.take_stderr().and_then(async_pipe_win),
             #[cfg(all(feature = "sandbox", not(any(unix, windows))))]
-            Child::Sandbox(_) => None,
+            Child::Sandbox { .. } => None,
         }
     }
 
-    /// 关掉 stdin 写端（沙箱臂的 `Exec::spawn` 已先关一次，这里再调是幂等的）：子进程读 stdin 立即见 EOF。
+    /// 关掉 stdin 写端（沙箱子进程的 `Exec::spawn` 已先关一次，这里再调是幂等的）：子进程读 stdin 立即见 EOF。
     pub fn close_stdin(&mut self) {
         match self {
-            Child::Plain(child) => {
+            Child::Plain { child, .. } => {
                 let _ = child.stdin.take();
             }
-            Child::PlainSync(_) => {}
+            Child::PlainSync { .. } => {}
             #[cfg(feature = "sandbox")]
-            Child::Sandbox(_) => {}
+            Child::Sandbox { .. } => {}
         }
     }
 
-    /// seccomp USER_NOTIF 拦截到的 syscall（只有沙箱臂有值），供 `Sandbox::classify_output` 归因。
+    /// seccomp USER_NOTIF 拦截到的 syscall（只有沙箱子进程有值），供 `Sandbox::classify_output` 归因。
     pub fn blocked(&self) -> Option<(u32, u32)> {
         match self {
-            Child::Plain(_) | Child::PlainSync(_) => None,
+            Child::Plain { .. } | Child::PlainSync { .. } => None,
             #[cfg(feature = "sandbox")]
-            Child::Sandbox(child) => child.blocked(),
+            Child::Sandbox { child, .. } => child.blocked(),
         }
     }
 
-    /// 非阻塞收割（`WNOHANG`）。
+    /// 非阻塞收割：异步直通由 tokio 读，同步直通与沙箱只读名额池槽状态，不与 reactor 争抢 `waitpid`。
     pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match self {
-            Child::Plain(child) => child.try_wait(),
-            Child::PlainSync(child) => child.try_wait(),
+            Child::Plain { child, .. } => child.try_wait(),
+            Child::PlainSync { child, permit } => Ok(permit.pool().exit_status_std(child.id())),
             #[cfg(feature = "sandbox")]
-            Child::Sandbox(child) => child.try_wait(),
+            Child::Sandbox { child, permit } => Ok(permit.pool().exit_status_std(child.id())),
         }
     }
 
-    /// 杀进程（`Plain` 用 `start_kill`，沙箱臂是整组杀）；不收割。
+    /// 杀进程（`Plain` 用 `start_kill`，其它类型委托底层句柄；沙箱底层自带组杀）；不收割。
     pub fn kill(&mut self) -> std::io::Result<()> {
         match self {
-            Child::Plain(child) => child.start_kill(),
-            Child::PlainSync(child) => child.kill(),
+            Child::Plain { child, .. } => child.start_kill(),
+            Child::PlainSync { child, .. } => child.kill(),
             #[cfg(feature = "sandbox")]
-            Child::Sandbox(child) => child.kill(),
+            Child::Sandbox { child, .. } => child.kill(),
         }
     }
 
-    /// 异步等待退出；非 `Plain` 臂用 20ms 轮询 `try_wait`（阻塞等待会占住线程并饿死并发 `kill`）。
+    /// 异步等待退出；`Plain` 由 tokio 收尸并归还名额，其它类型用 20ms 轮询读槽状态。
     pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        if let Child::Plain(child) = self {
-            return child.wait().await;
+        if let Child::Plain { child, permit } = self {
+            let status = child.wait().await;
+            if let Some(p) = permit.take() {
+                p.release();
+            }
+            return status;
         }
         poll_wait(self).await
     }
 }
 
-/// 20ms 轮询收尸（`PlainSync` 与沙箱臂共用）。
+/// 20ms 轮询收尸（`PlainSync` 与沙箱子进程共用）。
 async fn poll_wait(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
     loop {
         if let Some(status) = child.try_wait()? {
@@ -275,9 +283,10 @@ impl tokio::io::AsyncRead for AsyncPipe {
 pub struct Exec(#[cfg_attr(not(feature = "sandbox"), allow(dead_code))] Arc<ExecInner>);
 
 #[cfg(feature = "sandbox")]
-#[derive(Default)]
 struct ExecInner {
     sandbox: Option<Arc<ys_seabox::Sandbox>>,
+    pool: Arc<ProcessPool>,
+    reactor: Option<Arc<ExitReactor>>,
     /// 造沙箱的凭据拒绝清单（`None` = 默认清单）；换档位时沿用。
     #[allow(dead_code)]
     credentials: Option<Vec<PathBuf>>,
@@ -288,9 +297,12 @@ struct ExecInner {
     env: HashMap<String, String>,
 }
 
-/// 关闭 feature 时零字段。
+/// 关闭 feature 时只持有共享名额池。
 #[cfg(not(feature = "sandbox"))]
-struct ExecInner;
+struct ExecInner {
+    pool: Arc<ProcessPool>,
+    reactor: Option<Arc<ExitReactor>>,
+}
 
 impl Exec {
     /// 探测一次并构造；`None` = 一切正常，`Some(hint)` 是启动期提示（降级 / 非法配置值）。幂等。
@@ -308,17 +320,20 @@ impl Exec {
         Self::detect_with_credentials(workspace, config_value, over, None)
     }
 
-    /// 同 [`Self::detect_with_override`]，多一个凭据拒绝清单（`None` = [`default_credential_paths`]）。
-    pub fn detect_with_credentials(
+    /// 带外部唯一池的探测：池与 reactor 由装配期创建一次，所有 `Exec` 克隆与换档位共用。
+    pub fn detect_with_pool(
         workspace: &Path,
         config_value: Option<&str>,
         over: Option<&str>,
         credential_paths: Option<&[PathBuf]>,
+        pool: Arc<ProcessPool>,
+        reactor: Option<Arc<ExitReactor>>,
     ) -> (Self, Option<String>) {
+        let mut exec = Self::with_process_pool(pool, reactor);
         #[cfg(not(feature = "sandbox"))]
         {
             let _ = (workspace, config_value, over, credential_paths);
-            (Self::unsandboxed(), None)
+            return (exec, None);
         }
         #[cfg(feature = "sandbox")]
         {
@@ -330,9 +345,8 @@ impl Exec {
                     Some(SandboxPolicy::WorkspaceRw)
                 }
             };
-            // `off` 是用户显式要求 ⇒ 直通且不出降级文案。
             let Some(policy) = policy else {
-                return (Self::unsandboxed(), None);
+                return (exec, None);
             };
             let env = snapshot_env();
             match build_sandbox(policy, workspace, credential_paths) {
@@ -340,29 +354,63 @@ impl Exec {
                     let hint = (!hints.is_empty()).then(|| hints.join("\n"));
                     let inner = ExecInner {
                         sandbox: Some(Arc::new(sandbox)),
+                        pool: Arc::clone(&exec.0.pool),
+                        reactor: exec.0.reactor.clone(),
                         credentials: credential_paths.map(<[PathBuf]>::to_vec),
                         workspace: workspace.to_path_buf(),
                         env,
                     };
-                    (Exec(Arc::new(inner)), hint)
+                    exec = Exec(Arc::new(inner));
+                    (exec, hint)
                 }
                 Err(reason) => {
                     hints.push(unavailable_hint(&reason));
-                    (Self::unsandboxed(), Some(hints.join("\n")))
+                    (exec, Some(hints.join("\n")))
                 }
             }
         }
     }
 
-    /// 无沙箱执行器（`off` / 降级 / 关闭 feature）。
+    /// 同 [`Self::detect_with_credentials`]，但无装配期注入时沿用进程级唯一池（I1）。
+    pub fn detect_with_credentials(
+        workspace: &Path,
+        config_value: Option<&str>,
+        over: Option<&str>,
+        credential_paths: Option<&[PathBuf]>,
+    ) -> (Self, Option<String>) {
+        let pool = crate::process_pool::shared(crate::process_pool::DEFAULT_MAX_PROCESSES);
+        let reactor = crate::process_pool::shared_reactor();
+        Self::detect_with_pool(workspace, config_value, over, credential_paths, pool, reactor)
+    }
+
+    /// 取当前名额池（装配期唯一，供子 agent 记本共享同一 `Arc`）。
+    pub fn process_pool(&self) -> &Arc<ProcessPool> {
+        &self.0.pool
+    }
+
+    /// 无沙箱执行器（`off` / 降级 / 关闭 feature）；沿用进程级唯一池。
     pub fn unsandboxed() -> Self {
+        let pool = crate::process_pool::shared(crate::process_pool::DEFAULT_MAX_PROCESSES);
+        let reactor = crate::process_pool::shared_reactor();
+        Self::with_process_pool(pool, reactor)
+    }
+
+    /// 装配期注入唯一名额池与常驻收尸器；所有 `Exec` 克隆与换档位都沿用同一个池。
+    pub fn with_process_pool(pool: Arc<ProcessPool>, reactor: Option<Arc<ExitReactor>>) -> Self {
         #[cfg(feature = "sandbox")]
         {
-            Exec(Arc::new(ExecInner::default()))
+            Exec(Arc::new(ExecInner {
+                sandbox: None,
+                pool,
+                reactor,
+                credentials: None,
+                workspace: PathBuf::new(),
+                env: HashMap::new(),
+            }))
         }
         #[cfg(not(feature = "sandbox"))]
         {
-            Exec(Arc::new(ExecInner))
+            Exec(Arc::new(ExecInner { pool, reactor }))
         }
     }
 
@@ -372,16 +420,18 @@ impl Exec {
         #[cfg(feature = "sandbox")]
         {
             if self.0.sandbox.is_none() {
-                return Self::unsandboxed();
+                return Self::with_process_pool(Arc::clone(&self.0.pool), self.0.reactor.clone());
             }
             match build_sandbox(policy, &self.0.workspace, self.0.credentials.as_deref()) {
                 Ok(sandbox) => Exec(Arc::new(ExecInner {
                     sandbox: Some(Arc::new(sandbox)),
+                    pool: Arc::clone(&self.0.pool),
+                    reactor: self.0.reactor.clone(),
                     credentials: self.0.credentials.clone(),
                     workspace: self.0.workspace.clone(),
                     env: self.0.env.clone(),
                 })),
-                Err(_) => Self::unsandboxed(),
+                Err(_) => Self::with_process_pool(Arc::clone(&self.0.pool), self.0.reactor.clone()),
             }
         }
         #[cfg(not(feature = "sandbox"))]
@@ -395,8 +445,12 @@ impl Exec {
     #[cfg(feature = "sandbox")]
     pub fn sandboxed(workspace: &Path, policy: SandboxPolicy) -> Result<Self, String> {
         let sandbox = build_sandbox(policy, workspace, None)?;
+        let pool = crate::process_pool::shared(crate::process_pool::DEFAULT_MAX_PROCESSES);
+        let reactor = crate::process_pool::shared_reactor();
         Ok(Exec(Arc::new(ExecInner {
             sandbox: Some(Arc::new(sandbox)),
+            pool,
+            reactor,
             credentials: None,
             workspace: workspace.to_path_buf(),
             env: snapshot_env(),
@@ -421,22 +475,87 @@ impl Exec {
         }
     }
 
-    /// 同步 spawn：与 [`spawn`](Self::spawn) 同语义，但在当前线程直接 fork（`background.rs::start` 是同步 API）。
+    /// 同步 spawn（`background.rs::start` 是同步 API）；满额等待可被 `boundary` 的 `Abort` 打断。
     pub fn spawn_sync(&self, spec: SpawnSpec<'_>) -> Result<Child, ToolError> {
-        #[cfg(feature = "sandbox")]
-        if let Some(sandbox) = self.0.sandbox.as_deref() {
-            return spawn_sandbox_sync(sandbox, self.0.env.clone(), spec);
-        }
-        spawn_plain_sync(&spec)
+        self.spawn_sync_cancellable(spec, None)
     }
 
-    /// 起一条命令：沙箱可用时走 `Sandbox::spawn`（`spawn_blocking` 吸收 ≤2s 阻塞），否则走 `tokio::process::Command`。
+    /// 同 [`spawn_sync`](Self::spawn_sync)，带回合边界源。
+    pub fn spawn_sync_cancellable(
+        &self,
+        spec: SpawnSpec<'_>,
+        boundary: Option<&dyn BoundarySource>,
+    ) -> Result<Child, ToolError> {
+        let permit = self.acquire_permit(boundary)?;
+        self.spawn_sync_with_permit(spec, permit)
+    }
+
+    /// 只取名份额度（可能阻塞）；拆出来是为了让持锁调用方在**锁外**等名额。
+    pub fn acquire_permit(
+        &self,
+        boundary: Option<&dyn BoundarySource>,
+    ) -> Result<Permit, ToolError> {
+        self.0
+            .pool
+            .acquire_sync_cancellable(crate::process_pool::DEFAULT_ACQUIRE_BUDGET, boundary)
+            .map_err(|e| ToolError::Execution(e.to_string()))
+    }
+
+    /// 同 [`acquire_permit`](Self::acquire_permit)，但不阻塞 tokio worker，且满额等待可被 `boundary` 打断。
+    pub async fn acquire_permit_async(
+        &self,
+        boundary: Option<&dyn BoundarySource>,
+    ) -> Result<Permit, ToolError> {
+        self.0
+            .pool
+            .acquire_cancellable(crate::process_pool::DEFAULT_ACQUIRE_BUDGET, boundary)
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))
+    }
+
+    /// 用已取到的名额派生（不会阻塞等待名额）。
+    pub fn spawn_sync_with_permit(
+        &self,
+        spec: SpawnSpec<'_>,
+        permit: Permit,
+    ) -> Result<Child, ToolError> {
+        #[cfg(feature = "sandbox")]
+        if let Some(sandbox) = self.0.sandbox.as_deref() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let reactor = self.0.reactor.as_ref();
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let reactor: Option<&Arc<ExitReactor>> = None;
+            return spawn_sandbox_sync(sandbox, self.0.env.clone(), spec, permit, &self.0.pool, reactor);
+        }
+        spawn_plain_sync(&spec, permit, &self.0.pool, self.0.reactor.as_ref())
+    }
+
+    /// 起一条命令（沙箱可用时走 `Sandbox::spawn`）；满额等待期间 `boundary` 报 `Abort` 即中止。
     pub async fn spawn(&self, spec: SpawnSpec<'_>) -> Result<Child, ToolError> {
+        self.spawn_cancellable(spec, None).await
+    }
+
+    /// 同 [`spawn`](Self::spawn)，带回合边界源。
+    pub async fn spawn_cancellable(
+        &self,
+        spec: SpawnSpec<'_>,
+        boundary: Option<&dyn BoundarySource>,
+    ) -> Result<Child, ToolError> {
+        let permit = self
+            .0
+            .pool
+            .acquire_cancellable(crate::process_pool::DEFAULT_ACQUIRE_BUDGET, boundary)
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
         #[cfg(feature = "sandbox")]
         if let Some(sandbox) = self.0.sandbox.clone() {
-            return spawn_sandbox(sandbox, self.0.env.clone(), spec).await;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let reactor = self.0.reactor.clone();
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let reactor: Option<Arc<ExitReactor>> = None;
+            return spawn_sandbox(sandbox, self.0.env.clone(), spec, permit, Arc::clone(&self.0.pool), reactor).await;
         }
-        spawn_plain(&spec)
+        spawn_plain(&spec, permit)
     }
 }
 
@@ -452,8 +571,24 @@ pub fn sandbox_applicable() -> bool {
     false
 }
 
+/// 把 `spawn` 失败的 io::Error 分类为带 errno 的工具错误；非资源类保留原措辞。
+fn spawn_error(program: &str, e: std::io::Error) -> ToolError {
+    match classify_spawn_errno(e.raw_os_error()) {
+        Some(pool_err) => ToolError::Execution(format!(
+            "启动 {program} 失败：{}",
+            pool_err
+        )),
+        None => ToolError::Execution(format!("启动 {program} 失败：{e}")),
+    }
+}
+
 /// 直通路径（同步）：`std::process::Command`，与 [`spawn_plain`] 同语义。
-fn spawn_plain_sync(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
+fn spawn_plain_sync(
+    spec: &SpawnSpec<'_>,
+    permit: Permit,
+    pool: &Arc<ProcessPool>,
+    reactor: Option<&Arc<ExitReactor>>,
+) -> Result<Child, ToolError> {
     let mut cmd = std::process::Command::new(spec.program);
     cmd.args(spec.args)
         .current_dir(spec.cwd)
@@ -469,10 +604,17 @@ fn spawn_plain_sync(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
         }
     }
     detach_from_terminal(&mut cmd);
-    let child = cmd
-        .spawn()
-        .map_err(|e| ToolError::Execution(format!("启动 {} 失败：{e}", spec.program)))?;
-    Ok(Child::PlainSync(child))
+    let mut child = cmd.spawn().map_err(|e| spawn_error(spec.program, e))?;
+    let pid = child.id();
+    pool.track(permit, pid);
+    if let Some(reactor) = reactor
+        && let Err(e) = reactor.register(pid)
+    {
+        pool.untrack(pid);
+        let _ = child.kill();
+        return Err(ToolError::Execution(format!("{e}")));
+    }
+    Ok(Child::PlainSync { child, permit: Permit::placeholder(pool) })
 }
 
 /// 沙箱路径（同步）：`Sandbox::spawn` 本身是同步 API，阻塞发生在当前线程。
@@ -481,20 +623,93 @@ fn spawn_sandbox_sync(
     sandbox: &ys_seabox::Sandbox,
     env: HashMap<String, String>,
     spec: SpawnSpec<'_>,
+    permit: Permit,
+    pool: &Arc<ProcessPool>,
+    reactor: Option<&Arc<ExitReactor>>,
 ) -> Result<Child, ToolError> {
     let command = sandbox_command(env, &spec);
     let program = spec.program.to_string();
     // `_devnull` 必须活到 spawn 返回：seabox 自己 dup 这三个 fd。
     let (stdio, _devnull) = sandbox_stdio(&spec.stdio)
         .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?;
-    let mut child = sandbox
-        .spawn(&command, stdio)
-        .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?;
+    let mut child = sandbox_spawn_tracked(pool, reactor, permit, |on_pid| {
+        sandbox
+            .spawn_with_pid(&command, stdio, on_pid)
+            .map_err(|e| match ys_seabox::spawn_os_error(&e)
+                .and_then(|errno| classify_spawn_errno(Some(errno)))
+            {
+                Some(err) => ToolError::Execution(format!("启动 {program} 失败：{err}")),
+                None => ToolError::Execution(format!("启动 {program} 失败：{e}")),
+            })
+    })?;
     child.close_stdin();
-    Ok(Child::Sandbox(child))
+    Ok(Child::Sandbox { child, permit: Permit::placeholder(pool) })
 }
 
-/// `SpawnSpec` + 进程级 env 快照 → `CommandSpec`（沙箱两臂共用）。
+/// 沙箱派生与记账的唯一入口：回调只注册内核通知，名额只在这里交给池一次（借用，不 `Box::leak`）。
+#[cfg(feature = "sandbox")]
+fn sandbox_spawn_tracked(
+    pool: &Arc<ProcessPool>,
+    reactor: Option<&Arc<ExitReactor>>,
+    permit: Permit,
+    spawn: impl FnOnce(Option<&dyn Fn(u32) -> bool>) -> Result<ys_seabox::SandboxChild, ToolError>,
+) -> Result<ys_seabox::SandboxChild, ToolError> {
+    let state = std::sync::Mutex::new(PidCallbackState {
+        permit: Some(permit),
+        tracked: None,
+    });
+    let cb = |pid: u32| -> bool {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        // 先记名额再注册内核通知：短命进程可能在注册返回前就退出。
+        if let Some(permit) = st.permit.take() {
+            pool.track(permit, pid);
+            st.tracked = Some(pid);
+        }
+        let ok = reactor.is_none_or(|r| r.register(pid).is_ok());
+        if !ok && st.tracked == Some(pid) {
+            pool.untrack(pid);
+            st.tracked = None;
+        }
+        ok
+    };
+    match spawn(Some(&cb)) {
+        Ok(child) => {
+            // 回调没被调（无 reactor / 平台不传）时在这里补记一次。
+            let leftover = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .permit
+                .take();
+            if let Some(permit) = leftover {
+                pool.track(permit, child.id());
+            }
+            Ok(child)
+        }
+        Err(e) => {
+            // 已记进池的取回并归还；还没交给池的让 Permit::Drop 还。
+            let (tracked, pending) = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.tracked.take(), st.permit.take())
+            };
+            if let Some(pid) = tracked {
+                pool.untrack(pid);
+            }
+            if let Some(permit) = pending {
+                permit.release();
+            }
+            Err(e)
+        }
+    }
+}
+
+/// 注册回调的中间状态：名额只从这里交给池一次，失败时能原路取回。
+#[cfg(feature = "sandbox")]
+struct PidCallbackState {
+    permit: Option<Permit>,
+    tracked: Option<u32>,
+}
+
+/// `SpawnSpec` + 进程级 env 快照 → `CommandSpec`（直通与沙箱共用）。
 #[cfg(feature = "sandbox")]
 fn sandbox_command(env: HashMap<String, String>, spec: &SpawnSpec<'_>) -> ys_seabox::CommandSpec {
     let mut command = ys_seabox::CommandSpec::default()
@@ -559,7 +774,7 @@ fn sandbox_stdio(
 }
 
 /// 直通路径：`tokio::process::Command`（原 `bash.rs` / `exec.rs` 的构造）。
-fn spawn_plain(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
+fn spawn_plain(spec: &SpawnSpec<'_>, permit: Permit) -> Result<Child, ToolError> {
     let mut cmd = tokio::process::Command::new(spec.program);
     cmd.args(spec.args)
         .current_dir(spec.cwd)
@@ -578,10 +793,8 @@ fn spawn_plain(spec: &SpawnSpec<'_>) -> Result<Child, ToolError> {
         }
     }
     detach_from_terminal(cmd.as_std_mut());
-    let child = cmd
-        .spawn()
-        .map_err(|e| ToolError::Execution(format!("启动 {} 失败：{e}", spec.program)))?;
-    Ok(Child::Plain(child))
+    let child = cmd.spawn().map_err(|e| spawn_error(spec.program, e))?;
+    Ok(Child::Plain { child, permit: Some(permit) })
 }
 
 /// 让子进程脱离控制终端：`setsid` 同时建新会话与新进程组（pgid == pid），此后 `/dev/tty` 打不开。
@@ -628,22 +841,36 @@ async fn spawn_sandbox(
     sandbox: Arc<ys_seabox::Sandbox>,
     env: HashMap<String, String>,
     spec: SpawnSpec<'_>,
+    permit: Permit,
+    pool: Arc<ProcessPool>,
+    reactor: Option<Arc<ExitReactor>>,
 ) -> Result<Child, ToolError> {
     let command = sandbox_command(env, &spec);
     let target = spec.stdio.clone();
     let program = spec.program.to_string();
-    let child = tokio::task::spawn_blocking(move || -> Result<ys_seabox::SandboxChild, String> {
+    let pool_for_spawn = Arc::clone(&pool);
+    let program_for_spawn = program.clone();
+    let mut child = tokio::task::spawn_blocking(move || -> Result<ys_seabox::SandboxChild, ToolError> {
+        let program = program_for_spawn;
         // `_devnull` 必须活到 spawn 返回：seabox 自己 dup 这三个 fd。
-        let (stdio, _devnull) = sandbox_stdio(&target)?;
-        sandbox.spawn(&command, stdio).map_err(|e| e.to_string())
+        let (stdio, _devnull) =
+            sandbox_stdio(&target).map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?;
+        sandbox_spawn_tracked(&pool_for_spawn, reactor.as_ref(), permit, |on_pid| {
+            sandbox
+                .spawn_with_pid(&command, stdio, on_pid)
+                .map_err(|e| match ys_seabox::spawn_os_error(&e)
+                    .and_then(|errno| classify_spawn_errno(Some(errno)))
+                {
+                    Some(err) => ToolError::Execution(format!("启动 {program} 失败：{err}")),
+                    None => ToolError::Execution(format!("启动 {program} 失败：{e}")),
+                })
+        })
     })
     .await
-    .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?
-    .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))?;
-    let mut child = child;
+    .map_err(|e| ToolError::Execution(format!("启动 {program} 失败：{e}")))??;
     // 必须先关掉 stdin 写端：`Piped` 恒建三条管道，不关写端子进程读 stdin 就挂起（等价 /dev/null）。
     child.close_stdin();
-    Ok(Child::Sandbox(child))
+    Ok(Child::Sandbox { child, permit: Permit::placeholder(&pool) })
 }
 
 /// 探测 + 构造 `Sandbox`；`Err` 是降级原因（会被拼进启动提示）。
@@ -854,7 +1081,7 @@ pub fn build_config(
     Ok(config)
 }
 
-/// 策略 → 平台配置的唯一翻译点（Windows 臂）；读写边界靠 AppContainer 的 ACL 授予。
+/// 策略 → 平台配置的唯一翻译点（Windows 实现）；读写边界靠 AppContainer 的 ACL 授予。
 /// `credential_paths` 尚未生效（Windows 侧无凭据拒绝清单，待设计）。
 #[cfg(all(feature = "sandbox", target_os = "windows"))]
 pub fn build_config(
@@ -898,7 +1125,7 @@ pub fn build_config(
 mod tests {
     #![cfg(unix)]
 
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -1420,7 +1647,7 @@ mod tests {
             let _guard = env_lock();
             Exec::detect(&dir, Some("rw"))
         };
-        // 沙箱不可用（含嵌套沙箱 apply 被拒）⇒ 走不到 spawn_sandbox_sync 的 Fds 臂，跳过。
+        // 沙箱不可用（含嵌套沙箱 apply 被拒）⇒ 走不到 spawn_sandbox_sync 的 Fds 路径，跳过。
         if exec.sandbox().is_none() || !crate::launch::sandbox_applicable() {
             let _ = std::fs::remove_dir_all(&dir);
             return;
@@ -1442,11 +1669,11 @@ mod tests {
                 },
             })
             .expect("沙箱内 spawn_sync sh");
-        // Fds 臂的 stdin 必须显式接 /dev/null：`-1` 会继承 agent 的 fd 0，cat 读不到 EOF 挂起。
+        // Fds 路径的 stdin 必须显式接 /dev/null：`-1` 会继承 agent 的 fd 0，cat 读不到 EOF 挂起。
         let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .unwrap_or_else(|_| {
-                panic!("cat 读 stdin 挂起（Fds 臂 stdin 未接 /dev/null）: hint={hint:?}")
+                panic!("cat 读 stdin 挂起（Fds 路径 stdin 未接 /dev/null）: hint={hint:?}")
             })
             .unwrap();
         assert!(status.success(), "{status:?} hint={hint:?}");
@@ -1747,7 +1974,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    /// 无沙箱执行器换档位后仍是直通（关闭 feature 时唯一能跑的臂）。
+    /// 无沙箱执行器换档位后仍是直通（关闭 feature 时唯一能跑的路径）。
     #[test]
     fn with_policy_on_unsandboxed_stays_plain() {
         assert!(
@@ -1772,5 +1999,108 @@ mod tests {
                 .has_sandbox(),
             "off 换档的执行器必须仍直通"
         );
+    }
+
+    /// T6：同步直通子进程已退出、但孙进程仍持输出管道写端时，名额须已归还，不等管道 EOF。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn t6_sync_plain_releases_slot_before_pipe_eof() {
+        let dir = crate::test_support::test_dir("u3_t6_sync_plain");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = Arc::new(ProcessPool::new(2));
+        let reactor = ExitReactor::start(Arc::clone(&pool)).unwrap();
+        let exec = Exec::with_process_pool(Arc::clone(&pool), Some(reactor));
+        let args = echo_args("sh -c 'sleep 2' & exit 0");
+        let child = exec.spawn_sync(SpawnSpec {
+            program: "sh",
+            args: &args,
+            cwd: &dir,
+            stdio: StdioTarget::Piped,
+        }).expect("spawn_sync sh");
+        let pid = child.id();
+        assert_eq!(pool.in_use(), 2, "宿主 1 + 子进程 1");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pool.exit_status_std(pid).is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(pool.exit_status_std(pid).map(|s| s.code()), Some(Some(0)));
+        assert_eq!(pool.in_use(), 1, "孙进程仍持写端时名额必须已归还");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T7：异步直通子进程由 tokio 收尸并归还名额，随后 `try_wait` 不得撞 `ECHILD`。
+    #[tokio::test]
+    async fn t7_async_plain_releases_slot_and_try_wait_has_no_echild() {
+        let dir = crate::test_support::test_dir("u3_t7_async_plain");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = Arc::new(ProcessPool::new(2));
+        let exec = Exec::with_process_pool(Arc::clone(&pool), None);
+        let args = echo_args("exit 5");
+        let mut child = exec.spawn(SpawnSpec {
+            program: "sh",
+            args: &args,
+            cwd: &dir,
+            stdio: StdioTarget::Piped,
+        }).await.expect("spawn sh");
+        assert_eq!(pool.in_use(), 2);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await.expect("wait 超时").expect("tokio 收尸");
+        assert_eq!(status.code(), Some(5));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.in_use() > 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(pool.in_use(), 1, "tokio 收尸后名额必须归还");
+        assert_eq!(child.try_wait().unwrap().map(|s| s.code()), Some(Some(5)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T9：background 的 `reap` 与 `kill` 只读池槽状态、不直接 `waitpid`，名额随 reactor 收尸归还。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn t9_background_reap_reads_pool_status() {
+        let dir = crate::test_support::test_dir("u3_t9_background");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = Arc::new(ProcessPool::new(2));
+        let reactor = ExitReactor::start(Arc::clone(&pool)).unwrap();
+        let exec = Exec::with_process_pool(Arc::clone(&pool), Some(reactor));
+        let mut child = exec.spawn_sync(SpawnSpec {
+            program: "sh",
+            args: &echo_args("exit 3"),
+            cwd: &dir,
+            stdio: StdioTarget::Piped,
+        }).expect("spawn_sync sh");
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pool.exit_status_of(pid).flatten().is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(child.try_wait().unwrap().map(|s| s.code()), Some(Some(3)));
+        assert_eq!(pool.in_use(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 六类派生点全部经 `Exec` 统一取名额：直通异步 / 直通同步 / 沙箱各覆盖 spawn 与 spawn_sync。
+    #[tokio::test]
+    async fn all_spawn_paths_share_one_pool() {
+        let dir = crate::test_support::test_dir("u3_all_spawn_paths");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = Arc::new(ProcessPool::new(3));
+        let reactor = ExitReactor::start(Arc::clone(&pool)).unwrap();
+        let exec = Exec::with_process_pool(Arc::clone(&pool), Some(reactor));
+        let spec = SpawnSpec {
+            program: "sh",
+            args: &echo_args("exit 0"),
+            cwd: &dir,
+            stdio: StdioTarget::Piped,
+        };
+        let mut plain = exec.spawn(SpawnSpec { stdio: StdioTarget::Piped, ..spec }).await.expect("spawn");
+        assert_eq!(pool.peak(), 2, "异步直通须占名额");
+        assert!(plain.wait().await.unwrap().success());
+        let mut sync = exec.spawn_sync(SpawnSpec { stdio: StdioTarget::Piped, ..spec }).expect("spawn_sync");
+        assert_eq!(pool.peak(), 2, "同步直通须占同一池");
+        assert!(sync.wait().await.unwrap().success());
+        assert_eq!(pool.in_use(), 1, "全部收尸后只剩宿主");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

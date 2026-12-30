@@ -24,7 +24,7 @@ YuShan/
 │   ├── ys-runtime # 组装 facade，锁定外部导入路径
 │   ├── ys-protocol # 能力平面（三模式共用）
 │   ├── ys-wiring # 接线器（会话归属 / 有界事件信道 / 会话目录）
-│   ├── ys-seabox # OS 级沙箱（Linux Landlock+seccomp / macOS Seatbelt）
+│   ├── ys-seabox # OS 级沙箱（Linux Landlock+seccomp / macOS Seatbelt / Windows AppContainer+Job Object）
 │   ├── ys-plugin # 最小 cordis 插件内核（服务容器 / 生命周期 / 类型化事件）
 │   └── ys-tui-coding # TUI 渲染层（不依赖 ys-runtime）
 ├── adapters/ # 可选实现，各自独立 crate
@@ -59,25 +59,16 @@ YuShan/
 
 ## 常用命令
 
-- **`./scripts/cargo-build.sh` —— 构建 / 检查的唯一入口，改代码后用它而不是裸 `cargo`**。首参不是子命令时补 `build`，否则透传（如 `--tests` / `check -p ys-loop`）。阈值与选项见脚本头注释。
+- **`./scripts/cargo-build.sh` —— 构建 / 检查的唯一入口，改代码后用它而不是裸 `cargo`**。首参不是子命令时补 `build`，否则透传（如 `--tests` / `check -p ys-loop`）。
 - `cargo clippy --all-targets` / `cargo fmt`
-- **`./scripts/par-test.sh` —— 全量测试的唯一入口，必须用它**（直接跑 `cargo test --workspace` 不算跑过）：跨二进制并行，见 `--help`。构建要求**零 warning**，并先跑两条函数 lint 与提示词文本 lint。失败日志在 `$TMPDIR/yushan-par-test-keep-*.log`。
-- `python3 scripts/lint-fn-length.py` —— 函数长度 lint，阈值 100 代码行（排除空行与注释行）。违者拆出具名辅助函数，不得用 `#[allow(clippy::too_many_lines)]` 绕过。
-- `python3 scripts/lint-fn-name.py` —— 函数名 lint，非测试 fn 名 ≤ 32 字符（**测试函数豁免**）。违者改名，或把参数表折成结构体（见 ADR-0090）。
-- `python3 scripts/lint-prompt-text.py` —— 提示词文本 lint（受控中文：分号串句 / 超长句 / 虚动词 / 营销词 / 套话）。硬违规不得高于 `par-test.sh` 里的 `--baseline`，`AGENTS.md` 超 15,360 B 即失败。
-- `python3 scripts/lint-warnings.py <cargo 的 json 输出>` —— 告警 lint：本仓源码不得有 warning（外部依赖不计）。`par-test.sh` 自动跑，告警即失败。
-- `python3 scripts/mutation.py` —— 变异测试的唯一入口（`--list` 看注入点）。
-- `./scripts/install.sh [ys-agent|weixin-channel|hooks|all]` —— 从源码构建安装（默认 `ys-agent`，`hooks` 不构建）。`--dry-run` / `--uninstall` / `--dest DIR` 见 `--help`。`--no-deps` 只查不装，`--optional-deps` 顺带装 rg/fd/tesseract。
-- `python3 scripts/audit.py <comments|cost|cd-rate|ram>` —— 只读审计：注释规则 / 会话成本 / `cd` 前缀率 / 启动内存。
-- `cargo run -p ys-agent` —— 交互式 TUI
-  - `-- --resume [<id>]` 恢复会话（默认新会话）
-  - `-- -p "任务"` 单次 Print
-  - `-- --json "任务"` 逐行事件（`--stats` 加背压统计）
-- `cargo test -p ys-agent --test e2e_{tools,skills,bench} -- --ignored --nocapture` —— 端到端 / R8 对账 / 基准（需 `YUSHAN_BENCH_API_BASE` + `_API_KEY`，细分见 `apps/ys-agent/README.md`）。
+- **`./scripts/par-test.sh` —— 全量测试的唯一入口，必须用它**（直接跑 `cargo test --workspace` 不算跑过）：跨二进制并行，见 `--help`。它自己先跑四条 lint 并要求构建零 warning。失败日志在 `$TMPDIR/yushan-par-test-keep-*.log`。
+- 四条 lint 可单跑（`lint-fn-length.py` / `lint-fn-name.py` / `lint-prompt-text.py` / `lint-warnings.py`），阈值看各自脚本注释。
+- `python3 scripts/mutation.py` —— 变异测试（`--list` 看注入点）。关键逻辑要注入 bug 验证测试能抓到。
+- `cargo run -p ys-agent` —— 交互式 TUI。三种模式（`--resume` / `-p` / `--json`）见 `apps/ys-agent/README.md`。
 
 **配置全在 `~/.yushan/config.toml`（TOML，0600）**，`state.toml` 存运行态。旧 `*.json` 首次启动自动迁移，留 `.json.bak`。`--config <path>` 换配置文件（其余落点随父目录派生），`--channel` / `--model` 是会话级旗标。段与键表见 `docs/design-final/config-toml.md`。
 
-**全部 `YUSHAN_*` 环境变量已删除**（设了无效，反证在 `apps/ys-agent/tests/config_cli.rs`）。仅基准/测试用 `YUSHAN_BENCH_*` / `YUSHAN_BASELINE_BIN`。搜索只认 `[websearch]` 段（含 `*_monthly_limit` 三键）。skills 扫描根恒为 `[<cwd>/.yushan/skills, <home>/.yushan/skills]`（`roots[0]` 为项目级，顺序即优先级）。
+**全部 `YUSHAN_*` 环境变量已删除**（设了无效，反证在 `apps/ys-agent/tests/config_cli.rs`）。仅基准/测试用 `YUSHAN_BENCH_*` / `YUSHAN_BASELINE_BIN`。搜索只认 `[websearch]` 段。skills 扫描根恒为 `[<cwd>/.yushan/skills, <home>/.yushan/skills]`（`roots[0]` 为项目级，顺序即优先级）。
 
 ## 硬性约束
 
@@ -89,32 +80,25 @@ YuShan/
   - **`ys-core` / `ys-event` / `ys-protocol` 不含 tokio**（直接与间接皆无）
   - **`ys-tui-coding` 不依赖 `ys-runtime`**（编译器强制）。**UI 线程必须无 runtime 上下文**（`blocking_send` 在 async 上下文 panic）
   - **`ys-component` 不直接依赖 tokio**（经 `ys-session` 间接引入）。`ys-session` / `ys-loop` / `ys-runtime` 可用 tokio
-- **最小核心**：Runtime 只提供一次 Agent Turn 所需能力。其余（文件系统 / Shell / TUI / 记忆 / 子 Agent）均为可选组件。全文见 `docs/design.md` §2
-- **安全能力内置、按场景组合**：`ys-seabox`、`ys-tool::ApprovalHandler` 与权限门都是可选组件。默认档位面向本地个人使用，可按场景组合成企业协作档。**OS 层强制点由本仓负责**。静态编译与 feature 隔离保持，安全组件可关。`ToolRegistry` 只按名称查找，权限判定归组合层
-- **权限配置不可变（P1 摘要）**：运行期不得重算或替换权限配置（`/cd`、`worktree` 入参都只改工作目录）。不得从沙箱可写区内容派生权限。**发现绕过即为必须修复的安全问题**。详见 `docs/principles.md` P1
-- **四者边界不可混淆**：Event 观察、Hook 控制、Component 提供能力、Loop 决定推进规则
+- **最小核心**：Runtime 只提供一次 Agent Turn 所需能力，其余均为可选组件。全文见 `docs/design.md` §2
+- **安全能力内置、按场景组合**：`ys-seabox`、`ys-tool::ApprovalHandler` 与权限门都是可选组件。默认档位面向本地个人使用，可按场景组合成企业协作档。**OS 层强制点由本仓负责**。静态编译与 feature 隔离保持，安全组件可关。`ToolRegistry` 只按名称查找，权限判定归组合层。**三平台各有沙箱后端**，Windows 档已知缺口见 `docs/design-final/windows.md` §3.2
+- **四者边界**：Event 观察、Hook 控制、Component 提供能力、Loop 推进。不可混淆
 - **静态组合优先**：能力通过 crate + feature 组合。动态插件只做运行时扩展，不支持热插拔
 - **不跨动态库边界传递 Rust trait object、Tokio 类型或跨库所有权对象**。推论：`ModelEventSink` 必须保持同步 `fn`
 - **Agent 无状态**（ADR-0010）：会话 / 事件 / 模型归接线器。actor 循环在 `app_loop`
 - **取消即消息**（ADR-0013）：`Boundary::Abort` + `BoundarySource`。**每回合必须新建 `BoundarySource`**（`Abort` 永久置位，复用会让上一回合的取消立刻取消之后每个回合）
-- **信道契约**（ADR-0009 / 0011 / 0013）：有界、容量可配。`try_emit` 的 `Err` 仅表示消费者消失，满时必须内部缓冲不得返回 `Err`。
-  - **循环内的自由函数 `emit()` 总是走异步路径**。同步快路径会在满时把事件缓冲进 overflow 并返回 `Ok`。此后**冲刷永不发生**，终局滞留、背压失效
-  - **`-p` / `--json` 的消费必须与 turn 并发**（`tokio::join!`）：无并发消费者时，第一次撞满即死锁
-  - **消费循环以终局事件（`RunFinished` / `RunFailed`）为终止条件**，不是等信道关闭。sender 在 agent 侧，等关闭必死锁
+- **信道契约**（ADR-0009 / 0011 / 0013）：有界、容量可配。`try_emit` 的 `Err` 仅表示消费者消失，满时必须内部缓冲。三条死锁雷区：**`emit()` 总走异步路径**、**`-p` / `--json` 的消费必须与 turn 并发**、**消费以终局事件为终止条件**。全文见 `docs/architecture.md` §7
 - **事件只观察，Hook 才控制流程**：`AgentEvent` 不可用于改变执行路径
 - **`capabilities.rs` 绝不 print**：输出走 `Outbound::Output` → transcript（见 `docs/architecture.md` §13）
 - **测试例必须成功**：测试用例必须通过，不得用 `#[ignore]` 忽略或跳过失败用例
 
 ## 工作约定
 
-- **开发流程由 skill 承担**：skill 不入本仓，单一来源是 `JackCC/claude/skills`（软链到 `~/.yushan/skills`）。`arch-explore` → `arch-design` → `arch-validate` 管设计，`sequential-workflow` 管实现，`diagnose` 管疑难 bug。产物落点同 `docs/`，上游术语差异见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 - **文档、注释、讨论、commit message、PR 描述用中文**，标识符用英文
-- **注释最多一行**（`//` / `///` / `//!` 同此上限）。只写**读代码读不出来**的东西（不变量、外部契约、踩过的坑）。写不完就只留最重要的一句。例外：`src/lib.rs` 的 `//!` 模块头不限行数。禁止连续 `//` 块、无主的 `// TODO`、被注释掉的代码。审计：`python3 scripts/audit.py comments`。
-- **注释只写当前设计 —— 不写历史，也不写竞品**。写现在时的行为契约与取舍理由，不写变更叙事与「别的产品也这么做」。例外：外部格式/协议的定义来源。长 rationale 去 `docs/adr/`，变更过程去 `git log`。
-- 路线图：最小闭环 → 可用适配器 → 静态组件生态 → 动态插件 → Coding Agent MVP。动态插件有意推迟（ADR-0021 / 0014）。剩余项见 `docs/TODO.md`。
-- **轮次必须写明是哪一层**。**轮**（一次模型调用）/ **回合**（`run_turn_chain`）/ **追问**（系统追加的下一回合）/ **任务**（一个预算生命周期）。「跨轮」「链级」是禁用词。定义见 `docs/CONTEXT.md`。
+- **注释最多一行**（`//` / `///` / `//!` 同此上限）。只写**读代码读不出来**的东西（不变量、外部契约、踩过的坑）。写不完就只留最重要的一句。例外：`src/lib.rs` 的 `//!` 模块头不限行数。禁止连续 `//` 块、无主的 `// TODO`、被注释掉的代码。
+- **注释只写当前设计** —— 写现在时的行为契约与取舍理由，不写历史与竞品、不写变更叙事。长 rationale 去 `docs/adr/`。
+- **轮次必须写明是哪一层**：轮 / 回合 / 追问 / 任务，四者定义与禁用词见 `docs/CONTEXT.md`。
 - **新模块和接口改动须对应 `docs/design.md` §12 测试矩阵条目**
-- **测试隔离（并行安全）**：临时目录名含**进程内原子序号 + `process::id()`**。进程级 env 改写走 `crate::test_env::env_lock()` + `EnvRestore`。**测试产物落仓库 `./tmp`**（不写 `$HOME` 与系统临时目录，`scripts/test-runner.sh` 钉 `TMPDIR`）。
-- **关键逻辑要做变异测试**：注入 bug，验证测试能抓到（`scripts/mutation.py`）。
+- **测试隔离（并行安全）**：临时目录名含**进程内原子序号 + `process::id()`**。进程级 env 改写走 `crate::test_env::env_lock()` + `EnvRestore`。**测试产物落仓库 `./tmp`**。
 - **静态状态断言必须带指针**：引代码，或带 `[已实现]` 的 `docs/design-final/`。旧 ADR 只记 why，不佐证 now。
 - **流式/字节路径注意 UTF-8 边界**：缓冲必须字节级，只在完整行上解码。

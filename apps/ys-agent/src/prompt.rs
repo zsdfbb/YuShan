@@ -315,7 +315,7 @@ fn plugin_guidelines(tools: &[&str], narrate: bool) -> Vec<String> {
         .flat_map(|prompt| prompt.guideline_entries())
         .collect();
     ys_tool::expand_guidelines(entries, tools, narrate)
-        .expect("内置 guideline 的 slot 必须全局唯一（见 tool_prompts::slot）")
+        .expect("内置 guideline 的 slot 必须全局唯一。见 tool_prompts::slot")
 }
 
 /// 输出风格规则：只在 `narrate = true` 时渲染（探索子 agent 的输出由 `EXPLORE_REPORT_FORMAT` 管）；与 `slot::NARRATE` 不重叠 —— 那条管过程叙述，这条管用词与答复形状。

@@ -37,7 +37,7 @@ YuShan/
 ├── docs/ # 过程产物
 │   ├── architecture.md # 架构骨架（组件化 / 安全 / 资源控制 + 运行时主干）
 │   ├── principles.md # 最高原则（P1–P3，优先于其余设计；编号不重用）
-│   ├── design.md # 设计契约与当前主要现实设计（每上一个功能都会改）
+│   ├── design.md # 设计契约与当前主要现实设计（每上一个功能都会改；已建成功能面见 §14）
 │   ├── extension-points.md # 新需求归类（Event / Tool / Follow-up / 真需要 Hook）
 │   ├── CONTEXT.md # 术语表（四层轮次 + 禁用词）
 │   ├── TODO.md # 未完成工作台账（完成即删）

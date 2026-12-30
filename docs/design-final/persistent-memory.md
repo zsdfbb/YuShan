@@ -11,7 +11,7 @@
 
 记忆的**真值**是磁盘上的 `MEMORY.md`，`MemoryStore` 只是它的内存镜像；`remember` 是模型唯一的写入面；
 回合边界按「索引非空 ∧ 历史里没有当前哈希的标记 ∧ 没有本会话回显」把索引渲染成一条
-`Role::Harness` 消息追加到 `messages` 尾部；开关**默认关**。
+`Role::Harness` 消息追加到 `messages` 尾部；开关**默认开**（ADR-0097 翻的，见 §2.1）。
 
 ## 1. 模块与公开 API
 
@@ -75,10 +75,11 @@
 
 ### 2.1 开关
 
-`Config::memory_enabled()`：`config.toml` 顶层的 `memory` > **默认 `false`**。
+`Config::memory_enabled()`：`config.toml` 顶层的 `memory` > **默认 `true`**。
 
-默认关的理由（决策 6）：记忆是**跨会话写出的产物** —— 打开后改变用户磁盘、每会话付固定
-token 成本，且**写歪的记忆跨会话静默放大**。这类不可逆风险由用户显式承担。
+原设计（决策 6）是默认 `false`，理由是记忆会改变用户磁盘、每会话付固定 token 成本。
+ADR-0097 的自学习回路推翻了它：复盘要往记忆里写，默认关等于回路不存在。关掉仍可用
+`memory = false`，此时行为回到未接线的样子。
 
 ### 2.2 作用域
 
@@ -88,7 +89,7 @@ token 成本，且**写歪的记忆跨会话静默放大**。这类不可逆风�
 `/new` **不 retarget**（跨会话存活是记忆的全部意义，与 `TodoStore` 有意分歧）；
 `/resume` 换工作区 ⇒ `build(workspace)` 里的 `reopen` 重算。
 
-`memory_enabled()` 为假时 `memory` 是 `None`：不读不写盘、不建目录、父表无 `remember`（15 元）。
+`memory_enabled()` 为假时 `memory` 是 `None`：不读不写盘、不建目录、父表无 `remember`（17 元）。
 
 ## 3. 数据格式
 

@@ -43,7 +43,7 @@ flowchart LR
 ### 事件是一等接口
 
 模型增量、工具调用、工具结果、错误和运行完成都通过事件流暴露；事件可以同时用于 UI、日志、持久化、测试和回放。
-**事件只观察，不能改变执行路径** —— 要控制流程用 Hook。
+**事件只观察，不能改变执行路径**；要控制流程就把机制做进工具、Loop 或 Compaction（§6）。
 
 ### Loop 可以替换
 
@@ -213,7 +213,7 @@ ToolError（工具无法产出可回喂的结果）   → 终止回合，返回 
 模型本轮无可见产出（无正文、无工具调用）→ 先催促重发一次（消耗一轮）；仍空 ⇒ StopReason = NoOutput
 本回合工具结果累积超预算                → 降级更早结果（头部 + 续读指针），不改变终止原因
 取消（步骤边界检查）                    → 正常结束，StopReason = Cancelled
-EventSink 发送失败                      → 终止回合（观察者不阻断属于后续 Hook 阶段的语义）
+EventSink 发送失败                      → 终止回合（观察者消失不是取消，见 §11.3）
 ```
 
 `RunResult` 携带终止原因、累计 `Usage`、轮数和最终消息（仅 Completed 时为 Some）；错误路径经 `Err(LoopError)` 返回，不产生 `RunResult`。错误回喂与协作式取消的决策记录见 ADR-0001 与 ADR-0002，终局事件不变式见 ADR-0004。
@@ -612,14 +612,134 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
 **本回合总花费 ≈ `RunFinished.usage` + 所有 `purpose:"compaction"` 行的和。**
 **命中率的分母是 `hit + miss`，不是 `input_tokens`**（后者含缓存命中，拿它当分母会算错）。
 
-## 14. 总结
+## 14. 功能面契约（已建成）
+
+本节把 `docs/design-final/` 里**已经落地的结论**上卷成契约：只留会绊人的不变量与判据，
+机制与落点回下层查。
+
+### 14.1 上下文窗口与压缩
+
+**窗口是四级链，按 `model` 解析（不按 provider）**：① `[context_window]` 配置 →
+② provider 目录自报 → ③ 内置表 → ④ 兜底 1_000_000。兜底取**偏大**的一侧 ——
+估小会直接顶到服务端上限 400，估大只是多压一次。压缩与预算一律用**有效窗口**
+`min(声明, context_cap_tokens)`（默认 cap 500_000，`0` = 不封顶）。
+
+默认阈值：触发 0.85、保留 0.10（下限 0.01 / 上限 0.10）、`output_reserve` 4096 + headroom 1024。
+保留预算**先扣每轮固定开销**（`fixed_prompt_tokens`）—— 压不掉的固定开销不扣就会压完仍超预算。
+
+三条承重不变量：
+
+- **`trigger_at > keep_budget`** —— 违反则 `keep_from` 恒为 0，压缩每轮空转、永不推进。
+  小窗口下预留量会把触发点压到 0，故先钳预留、再兜底 `.max(keep + 1)`。
+- **两段非空（B-1）** —— `keep_from` 既不小于 1 也不等于 `len`；`len < 2` 直接不压。
+- **保留段首条不得含 `ToolResult`（P1-2）** —— 否则其配对 `ToolUse` 已被摘要掉，provider 400；
+  而会话已经 `replace_all` 落盘 ⇒ **之后每回合都 400，会话被锁死到 `/new`**。
+  算完 `keep_from` 只向前推进跳过含 `ToolResult` 的消息；推到末尾仍非法 ⇒ **返回 `None`（不压）**。
+
+**失败零副作用**：`execute()` 自己什么都不改、返回 `Err`，`replace_all` 由调用方做 ——
+失败时会话一个字节未动。`plan.len == messages.len` 且两区间无缝覆盖是**显式检查**
+（release 下同样生效，不能 `debug_assert`）。压缩**不落占位符、不伪造 assistant ack**
+（伪造的模型输出会进 JSONL、重启当真实发言重放、下次再被摘要一遍）。
+
+实现与全部数字见 `docs/design-final/compaction.md`，决策 ADR-0017 / ADR-0093。
+
+### 14.2 Skills
+
+扫描根 `<cwd>/.yushan/skills` 与 `<home>/.yushan/skills`（`roots[0]` 项目级优先，同名项目级覆盖用户级）。
+
+**两条激活路，且零新工具、零新协议变体、零新依赖**（工具枚举与 `Request` 枚举一行不动）：
+
+| 路线 | 怎么走 |
+|---|---|
+| 模型自主 | 系统提示末段的 `<available_skills>` 目录（`<command>` + 描述 + 绝对路径），模型用**既有** `read` 打开 |
+| 用户 `/skill-name` | app 层展开成 `<skill name location>正文</skill>` 信封，再走回合启动路径 |
+
+- 目录段门控：工具表里有 `read` **且**目录非空才追加，否则一字不加（§10）。
+- `disable-model-invocation` ⇒ 不进目录段，只有人敲才展开；`user-invocable: false` ⇒ 不作用户命令。
+- 首块不是 `Text`、未知命令、正文读不出 ⇒ **原样发普通消息**，不塞半截指令。
+- **回合边界扫盘比对**，变了才换快照并重建 agent（先按新目录 build 成功再 swap，不留半换窗口）。
+- 整表有字节安全阀（默认 32 KiB），超出的条目被收起并计数成诊断。
+
+见 `docs/design-final/skills.md`、ADR-0019 / ADR-0099。
+
+### 14.3 角色与主 agent 视图
+
+`.yushan/agents/<name>/AGENT.md`（项目级优先）或 `~/.yushan/agents/<name>/AGENT.md` 定义一份角色：
+**同一份定义，两个视图** —— `/agent <name>` 切成主 agent，`subagent_async{…, agent:"<name>"}` 派成子 agent。
+
+- 角色**只过滤基础表**：父表 = 基础表按角色允许集过滤 + 追加段恒在（追加段仍是最新的末位）。
+- 内置 `plan` 是唯一内置角色：**不进磁盘扫描、同名目录不得覆盖**；基础表 9 元（无 `write` / `edit`）
+  且沙箱档位钉成只读。
+- 子 agent 的上下文窗口按**子模型 + 归属 provider** 取 —— 继承父窗口是静默错。
+
+见 `docs/design-final/custom-agents.md`、ADR-0079。
+
+### 14.4 子 agent
+
+**只有一个派发工具 `subagent_async`，父回合不等子 agent**：结果经进程级投递表跨回合送达，
+回合已经结束就**自动起一个新回合**把它交给模型；`subagent_send` 给仍在跑的子 agent 插话。
+投递表、在跑计数、handle 注册表都是**进程级** —— 会话重建不能让它们消失。
+
+`mode="explore"` 是只读、有硬预算、按固定契约回报 `path:line` 的子 agent：
+轮数 16 与墙钟 300s 是**或**关系，任一先到即进收卷轮；只给「多个独立、每个都要多轮」的问题批量派发。
+`subagent_await` 的暂停用 `ToolResult.end_turn` 让 Loop 立刻收场，再由 `Advance::Parked` 阻止追问链推进。
+
+见 `docs/design-final/subagent-async.md`、`subagent-explore.md`，ADR-0065。
+
+### 14.5 跨会话记忆与复盘
+
+**真值在磁盘 `MEMORY.md`**，`MemoryStore` 只是内存镜像；`remember` 是模型唯一的写入面。
+作用域 `<cwd>/.yushan/memory` 与 `<home>/.yushan/memory`，同 id 项目级**整条替换**用户级。
+`/new` **不换根**（跨会话存活是记忆的全部意义）。
+
+- 开关 `memory` **默认开**；关掉则不读不写盘、父表 17 元（无 `remember`，§10）。
+- 回合边界注入判据：索引非空 ∧ 历史里没有当前哈希的标记 ∧ 本会话未回显 ⇒
+  渲染一条 `Role::Harness` 追加到 `messages` 尾部。
+- 条目正文里的块边界标签**渲染时转义**，磁盘真值必须是人的原话（否则正文可伪造块边界注入指令）。
+- **自学习（复盘）默认开**：回合末让父 agent 自己再跑一回合（同提示词字节 / 同工具表 / 同模型
+  ⇒ 命中前缀缓存）把跨会话仍成立的事实写进记忆。攒够 10 个用户回合或 15 次工具迭代才跑一次，
+  本回合写过就清零；人显式说「记住」或 `/remember` 当回合就学。
+
+见 `docs/design-final/persistent-memory.md`、`self-learning-loop.md`，ADR-0076 / ADR-0097。
+
+### 14.6 目标与追问
+
+- **目标**（`/goal`）不落盘，`/goal clear` 作废。回合上限 200（常量，不读配置），到顶起一个收卷回合；
+  无清单提醒至多 5 次，只改文案、不占回合额度。
+- 注入块与收卷块**只由目标原文决定**（不含回合序号）—— 含序号就是每回合一笔全价尾字节，前缀缓存失效。
+- **要不要再来一轮只有一份判据**（`turn_advance::advance`），TUI 与 `-p` / `--json` 共用。
+- 计划清单真值在 `<stem>.todo.json`，**不在会话里**；回合边界按「状态变了 ∨ 历史缺标记」
+  渲染成 `Role::Harness` 追加到 `messages` 尾部。
+
+见 `docs/design-final/todo.md`、ADR-0024 / ADR-0072 / ADR-0094。
+
+### 14.7 受管 worktree
+
+`ys-agent worktree {create, attach, list, remove}`：一个需求一棵 git 工作树。
+落点 `<repo>/.yushan/worktree/<name>` —— **在仓库写根内**，所以「模型能写的地方」不随目录变（P1）。
+
+- `create` = 建树 + 以新树为工作区启动；`attach` = 启动（或 resume）时绑定既有树；共用同一注入点。
+- `bash` 的可选入参 `worktree`：给了就在那棵树的 cwd 里跑，**只换执行位置，不改会话工作区**。
+- 全仓**唯一 spawn `git` 的模块**；树名落 `<git>/info/exclude`，不进 PR diff。
+
+见 `docs/design-final/worktree.md`、`pr-review-workflow.md`，ADR-0034 / ADR-0100 / ADR-0101。
+
+### 14.8 平台契约
+
+Windows（`x86_64-pc-windows-msvc`）可编译、可运行：shell 换 `cmd /C`、进程终止换 `taskkill /T /F`、
+文件锁换 `LockFileEx`、沙箱换 AppContainer（文件系统）+ Job Object（进程树）。
+平台差异集中在执行器与 `ys-seabox` 两个点，其余能力（工具 / TUI / 会话 / 记忆 / web）不降级。
+
+见 `docs/design-final/windows.md`（含已知缺口与验收口径），ADR-0103。
+
+## 15. 总结
 
 ```text
 用最小的核心类型表达 Agent 状态，
 用独立组件提供模型和工具，
 用可替换 Loop 驱动执行，
 用事件流连接 UI、日志和持久化，
-用 Hook 参与生命周期和流程控制，
+用可替换的 Loop 与组合层控制流程（没有 Hook 系统），
 用静态编译获得轻量性，
 用动态插件获得可扩展性，
 用独立 Coding Agent 组合提供代码开发体验。

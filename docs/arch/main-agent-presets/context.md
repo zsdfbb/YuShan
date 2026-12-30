@@ -209,7 +209,7 @@ apps/ys-agent/src/
 
 `AgentView { current: Option<String>, order: Vec<String> }`（`view.rs:67`）里 `current: None` 与「general」是同一个值，投影在 `apps/ys-agent/src/view.rs:228`（`current: cfg.current_agent.clone()`）。
 
-既有测试锚：`draw.rs:2922` `agent_segment_absent_for_general`（**断言 `!text.contains("agent ")`**）、`commands.rs:2682` `status_text_shows_agent_only_when_not_general`、`design-final/custom-agents.md` N9「状态行角色段（`general` 时无）」。
+既有测试锚：`draw.rs:2922` `agent_segment_absent_for_general`（**断言 `!text.contains("agent ")`**）、`commands.rs:2682` `status_text_shows_agent_only_when_not_general`、`docs/arch/custom-agents/final.md` N9「状态行角色段（`general` 时无）」。
 
 **本次要求：TUI 要总是展示当前主 agent（含 `general`）** ⇒ 上述两个测试锚与 N9 需要同改（变成「`general` 恒显示」），且不能只改文案不改判据。
 
@@ -220,4 +220,4 @@ apps/ys-agent/src/
 - 先回答 Q4–Q8，然后用 `arch-design` 做方案设计。
 - 若裁定走角色方案：设计重点是**内置角色从哪来、注入到哪**（`roles::scan` 之后 merge？`available()` 列表？`build_role` 收 `&RoleDef` 是否为无路径的合成定义留口），以及**零漂移锚点**（`general` 路径的 `fp_tools` / `fp_parent` / 提示主体哈希）。
 - 若 `plan` 需要「只读」：建议做个小规模 `prototype` 验证「只少给工具」是否足以约束模型不去用 `bash` 写文件（对比 `sandbox = ro`）。
-- TUI 展示：改 `status_text` 与 `status_text`(/status) 的判据为「总是渲染（缺值用 `general`）」，同步改 `agent_segment_absent_for_general` / `status_text_shows_agent_only_when_not_general` 两个测试与 `design-final/custom-agents.md` N9。
+- TUI 展示：改 `status_text` 与 `status_text`(/status) 的判据为「总是渲染（缺值用 `general`）」，同步改 `agent_segment_absent_for_general` / `status_text_shows_agent_only_when_not_general` 两个测试与 `docs/arch/custom-agents/final.md` N9。

@@ -313,7 +313,7 @@ Done / finish ─► for seg in filter.flush() { emit_segment(seg) }
 1. 新增 `inline_thinking.rs`，先写过滤器单测（红）
 2. 实现状态机 → 单测绿
 3. 接入 `StreamAccumulator`（`passthrough` / `feed` / `finish` flush）+ 不变量测试
-4. `draw.rs` D5 + 测试；并**同步文档**：`design-final/coding-agent-tui.md` §5 的「thinking 总是打印」、
+4. `draw.rs` D5 + 测试；并**同步文档**：`docs/arch/coding-agent-tui/final.md` §5 的「thinking 总是打印」、
    `docs/design.md` §12 Coding Agent 行的「退出打印完整对话」措辞、`draw.rs:539` 注释
 5. `cargo test --workspace` + `cargo clippy --all-targets` + `cargo fmt`
 

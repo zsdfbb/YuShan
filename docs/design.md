@@ -4,7 +4,7 @@
 
 **定位**：本文写**抽象契约与当前主要现实设计** —— 接口、不变量、边界条件、必须满足什么。
 它由下层的 `docs/arch/`（需求探索与设计）与 `docs/adr/`（决策）上卷而来，
-结构骨架见 `docs/architecture.md`，实现形态见 `docs/design-final/`，不可让的边界见 `docs/principles.md`。
+结构骨架见 `docs/architecture.md`，实现形态见 `docs/arch/<slug>/final.md`，不可让的边界见 `docs/principles.md`。
 
 项目负责模型调用、消息状态、工具调用循环和事件流，并把安全能力作为可选组件内置（OS 级沙箱、审批、权限门），可按本地个人使用场景与企业协作场景组合。**OS 层的强制点（内核沙箱规则、工具调用前的审批门）由本仓实现**；策略来源、多租户安全与业务级隔离由上层项目负责。
 
@@ -220,7 +220,7 @@ EventSink 发送失败                      → 终止回合（观察者消失�
 
 「空响应重试一次」由 `RunLimits::retry_empty_response`（默认 `true`）闸门控制，只对**未被内容过滤**的空回复生效 —— 截断已在 8b 分流、`ContentFilter` 重发同样会被过滤，两者不催；**未识别的 `finish_reason`（`Other`）仍催**（provider 省略该字段很常见，归一化为 `Other("")`，不催就等于静默停摆）；重试消耗一个轮，受 `max_rounds` 与轮边界 abort 约束，仍空才判 `NoOutput`。**这一次催促的请求关掉思考**（`ThinkingOverride::off()`）：推理模型把输出预算全花在思考上时，同一份请求重发只会再空一次。「回合级工具输出总量闸门」由 `RunLimits::max_turn_tool_result_tokens`（库默认 `0` = 关闭；app 侧取 `context_window / 4`）闸门控制，算法在 `crates/ys-loop/src/turn_budget.rs`。
 
-注：「HTTP 200 但响应 `Content-Type` 非 SSE」（网关页 / JSON 错误体）在适配器侧即报 `Provider` 错（Fatal、不重试），不再落成 `NoOutput`；指针见 `docs/design-final/non-sse-response-error.md`。
+注：「HTTP 200 但响应 `Content-Type` 非 SSE」（网关页 / JSON 错误体）在适配器侧即报 `Provider` 错（Fatal、不重试），不再落成 `NoOutput`；指针见 `docs/arch/non-sse-response-error/final.md`。
 
 「截断续写一次」（ADR-0035）：纯文本被截断（`finish_reason = length` 且无工具调用）时，回喂 `TRUNCATED_CONTINUE_PROMPT`、`continue` 让模型接着做完；**只续一次**（循环内一次性标志，非计数器），第二次截断才以 `StopReason::Truncated` 收场。带工具调用的截断仍整批作废 + 错误结果回喂 + 继续（ADR-0020 决策 3），**不**受此上限约束。诚实性不靠「立刻停」保证，而由「绝不因截断判 `Completed`」保证。
 
@@ -245,8 +245,8 @@ Loop       按什么规则推进
 |---|---|---|
 | **Event 消费者** | `EventSink`（`ys-event`） | 观察、副作用；不改流程 |
 | **Tool** | `ToolRegistry`（`ys-tool`） | 由模型决定何时调 |
-| **Compaction（回合内）** | `BasicLoop` 的轮边界家务 | 缩上下文，不增回合数。见 `docs/design-final/compaction.md` |
-| **Follow-up（回合之间）** | `app_loop`（`turn_advance`） | 系统再起一轮。见 `docs/design-final/todo.md` §1.10 |
+| **Compaction（回合内）** | `BasicLoop` 的轮边界家务 | 缩上下文，不增回合数。见 `docs/arch/compaction/final.md` |
+| **Follow-up（回合之间）** | `app_loop`（`turn_advance`） | 系统再起一轮。见 `docs/arch/todo/final.md` §1.10 |
 
 **若将来真要落地 Hook**（需先有真实消费者）：Hook 按类型分 Observer / Transform / Control，
 按优先级升序执行（同级按注册顺序）；Observer 出错记录并继续，Transform 出错终止当前阶段，
@@ -314,7 +314,7 @@ Plugin::apply()   provide 服务 / effect 清理 / on 监听器，全部挂到�
 - **不跨边界传实现细节**（`docs/principles.md` P2 推论 3）：不跨动态库边界传 Rust trait object、
   Tokio 类型或跨库所有权对象。
 
-实现形态、六态生命周期与锁序见 `docs/design-final/plugin-kernel.md`，决策见 ADR-0082。
+实现形态、六态生命周期与锁序见 `docs/arch/plugin-kernel/final.md`，决策见 ADR-0082。
 
 ## 9. Crate 结构
 
@@ -476,7 +476,7 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
 
 ## 11. 运行时行为契约
 
-结构形态见 `docs/architecture.md` §4。本节写**必须满足什么**，实现形态见 `docs/design-final/`。
+结构形态见 `docs/architecture.md` §4。本节写**必须满足什么**，实现形态见 `docs/arch/<slug>/final.md`。
 
 ### 11.1 信道契约（三条死锁雷区）
 
@@ -532,8 +532,8 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
 
 ### 12.2 细目在哪
 
-**具体条目、断言与数字**在 `docs/design-final/test-matrix.md`。
-本节保的是契约（上面那张表），细目那条表格的每一行都有指向对应 `docs/design-final/` 的说明。
+**具体条目、断言与数字**在 `docs/test-matrix.md`。
+本节保的是契约（上面那张表），细目那条表格的每一行都有指向对应需求 `final.md` 的说明。
 
 ### 12.3 测试替身（均为生产导出，供跨 crate 复用）
 
@@ -576,12 +576,12 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
 **默认新会话**：启动不再隐式恢复「最近会话」；恢复只走显式 `--resume`（裸 flag = 列表选择，
 `--resume <id>` = 指定 id）。`resolve` / `pick` 在**起屏 / 建 runtime 之前**解析（读回的 meta
 参与模型选择）；列表为空 ⇒ 回落默认新会话；非 TTY 且裸 `--resume` ⇒ stderr 打列表并报错退出。
-实现细节见 `docs/design-final/session-default-new.md` 与 `runtime-resume.md`。
+实现细节见 `docs/arch/session-default-new/final.md` 与 `runtime-resume.md`。
 
 **`-p` / `--json` 的回合数**：两条入口都有跨回合推进的外层 `loop`。继续条件只有一份
 （`turn_advance::advance`）：有未完成清单项则再起一轮，清单为空时退回一期 `git HEAD` 判据
 （`follow_up_on_commit` 开关，至多一次）。模型不写清单且开关关 ⇒ 跑完即退出。
-`Envelope.turn` 逐轮递增，多回合输出可区分。详见 `docs/design-final/todo.md` §1.10。
+`Envelope.turn` 逐轮递增，多回合输出可区分。详见 `docs/arch/todo/final.md` §1.10。
 
 ### 13.2 `/new`：换一条会话日志
 
@@ -594,7 +594,7 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
 
 ### 13.3 输出与诊断三分
 
-**按时机三分**（作为契约，具体落点见 `docs/design-final/coding-agent-tui.md` §7）：
+**按时机三分**（作为契约，具体落点见 `docs/arch/coding-agent-tui/final.md` §7）：
 
 | 时机 | 去处 |
 |---|---|
@@ -614,7 +614,7 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
 
 ## 14. 功能面契约（已建成）
 
-本节把 `docs/design-final/` 里**已经落地的结论**上卷成契约：只留会绊人的不变量与判据，
+本节把各需求的 `final.md` 里**已经落地的结论**上卷成契约：只留会绊人的不变量与判据，
 机制与落点回下层查。
 
 ### 14.1 上下文窗口与压缩
@@ -641,7 +641,7 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
 （release 下同样生效，不能 `debug_assert`）。压缩**不落占位符、不伪造 assistant ack**
 （伪造的模型输出会进 JSONL、重启当真实发言重放、下次再被摘要一遍）。
 
-实现与全部数字见 `docs/design-final/compaction.md`，决策 ADR-0017 / ADR-0093。
+实现与全部数字见 `docs/arch/compaction/final.md`，决策 ADR-0017 / ADR-0093。
 
 ### 14.2 Skills
 
@@ -660,7 +660,7 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
 - **回合边界扫盘比对**，变了才换快照并重建 agent（先按新目录 build 成功再 swap，不留半换窗口）。
 - 整表有字节安全阀（默认 32 KiB），超出的条目被收起并计数成诊断。
 
-见 `docs/design-final/skills.md`、ADR-0019 / ADR-0099。
+见 `docs/arch/skills/final.md`、ADR-0019 / ADR-0099。
 
 ### 14.3 角色与主 agent 视图
 
@@ -672,7 +672,7 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
   且沙箱档位钉成只读。
 - 子 agent 的上下文窗口按**子模型 + 归属 provider** 取 —— 继承父窗口是静默错。
 
-见 `docs/design-final/custom-agents.md`、ADR-0079。
+见 `docs/arch/custom-agents/final.md`、ADR-0079。
 
 ### 14.4 子 agent
 
@@ -684,7 +684,7 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
 轮数 16 与墙钟 300s 是**或**关系，任一先到即进收卷轮；只给「多个独立、每个都要多轮」的问题批量派发。
 `subagent_await` 的暂停用 `ToolResult.end_turn` 让 Loop 立刻收场，再由 `Advance::Parked` 阻止追问链推进。
 
-见 `docs/design-final/subagent-async.md`、`subagent-explore.md`，ADR-0065。
+见 `docs/arch/subagent-async/final.md`、`subagent-explore.md`，ADR-0065。
 
 ### 14.5 跨会话记忆与复盘
 
@@ -700,7 +700,7 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
   ⇒ 命中前缀缓存）把跨会话仍成立的事实写进记忆。攒够 10 个用户回合或 15 次工具迭代才跑一次，
   本回合写过就清零；人显式说「记住」或 `/remember` 当回合就学。
 
-见 `docs/design-final/persistent-memory.md`、`self-learning-loop.md`，ADR-0076 / ADR-0097。
+见 `docs/arch/persistent-memory/final.md`、`self-learning-loop.md`，ADR-0076 / ADR-0097。
 
 ### 14.6 目标与追问
 
@@ -711,7 +711,7 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
 - 计划清单真值在 `<stem>.todo.json`，**不在会话里**；回合边界按「状态变了 ∨ 历史缺标记」
   渲染成 `Role::Harness` 追加到 `messages` 尾部。
 
-见 `docs/design-final/todo.md`、ADR-0024 / ADR-0072 / ADR-0094。
+见 `docs/arch/todo/final.md`、ADR-0024 / ADR-0072 / ADR-0094。
 
 ### 14.7 受管 worktree
 
@@ -722,7 +722,7 @@ meta 落在 JSONL 首行（`type` 是必填判别键）。**会话归属（ADR-0
 - `bash` 的可选入参 `worktree`：给了就在那棵树的 cwd 里跑，**只换执行位置，不改会话工作区**。
 - 全仓**唯一 spawn `git` 的模块**；树名落 `<git>/info/exclude`，不进 PR diff。
 
-见 `docs/design-final/worktree.md`、`pr-review-workflow.md`，ADR-0034 / ADR-0100 / ADR-0101。
+见 `docs/arch/worktree/final.md`、`pr-review-workflow.md`，ADR-0034 / ADR-0100 / ADR-0101。
 
 ### 14.8 平台契约
 
@@ -730,7 +730,7 @@ Windows（`x86_64-pc-windows-msvc`）可编译、可运行：shell 换 `cmd /C`�
 文件锁换 `LockFileEx`、沙箱换 AppContainer（文件系统）+ Job Object（进程树）。
 平台差异集中在执行器与 `ys-seabox` 两个点，其余能力（工具 / TUI / 会话 / 记忆 / web）不降级。
 
-见 `docs/design-final/windows.md`（含已知缺口与验收口径），ADR-0103。
+见 `docs/arch/windows/final.md`（含已知缺口与验收口径），ADR-0103。
 
 ## 15. 总结
 

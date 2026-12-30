@@ -111,7 +111,7 @@ graph TD
 | `ys-protocol` | `Request::SetCwd { path: String }` + roundtrip 测试 | 改 | `crates/ys-protocol/src/request.rs:47-106` |
 | `ys-tui-coding` | 命令表 + 解析 + `LocalAction::Cwd` + 断言 | 改 | `crates/ys-tui-coding/src/commands.rs:40,171,234,1057,1329,1887` |
 | `ys-agent` | `handle_set_cwd` / `install_agent` / 抽取 `/resume` 的重建段 | 改 | `apps/ys-agent/src/app_loop.rs:625,1674` |
-| 文档 | 命令计数 23 → 24、命令表补一行 | 改 | `docs/architecture.md:810,845`、`docs/design-final/coding-agent-tui.md`、`scripts/doc-consistency.sh:51` |
+| 文档 | 命令计数 23 → 24、命令表补一行 | 改 | `docs/architecture.md:810,845`、`docs/arch/coding-agent-tui/final.md`、`scripts/doc-consistency.sh:51` |
 
 **依赖方向不变**：`ys-protocol` 不认识 `ys-agent`；重建全部发生在 app 侧。
 

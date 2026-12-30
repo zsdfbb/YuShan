@@ -71,4 +71,4 @@ M1（`crates/ys-plugin`，ADR-0082）落地后有了真正的插件内核：`Plu
 - [ADR-0082](0082-plugin-kernel-minimal-cordis.md) — `ys-plugin` 内核 M1
 - [ADR-0087](0087-plugin-m2-assembly-surface.md) — M2 装配面设计决策
 - 设计：[`docs/arch/plugin-kernel-m2/design.md`](../arch/plugin-kernel-m2/design.md)
-- 报告：[`docs/reports/2026-12-21-plugin-m2-report.md`](../reports/2026-12-21-plugin-m2-report.md)
+- 报告：[`docs/arch/plugin-m2/report.md`](../arch/plugin-m2/report.md)

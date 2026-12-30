@@ -3,7 +3,7 @@
 > 性质：**现状与约束的探索文档**（arch-explore 产物），不是设计。
 > 上游顶层设计：`docs/arch/knowledge-layers/design.md`（五层模型 / 写入门槛 / 触发 / 存储）。
 > 本层设计：`docs/arch/knowledge-layers/design-learning.md` + `docs/adr/0098`（已落地：`USER.md` 画像 / `remember` 必填 `scope` / 回合末自学习回路）。
-> as-built：`docs/design-final/self-learning-loop.md`。
+> as-built：`docs/arch/self-learning-loop/final.md`。
 > 对应台账：`docs/TODO.md`「知识分层剩下的两层」。
 > 日期：2026-12-27 ｜ 基线：`master`（`f709c04`）。
 

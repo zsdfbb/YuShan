@@ -2,12 +2,12 @@
 
 ## 状态
 
-accepted（2026-10-12，已实现：见 `docs/design-final/worktree.md`）
+accepted（2026-10-12，已实现：见 `docs/arch/worktree/final.md`）
 
 ## 上下文
 
 并行 subagent 写同一棵树是本仓长期记录的**已知缺口**：ADR-0022 / ADR-0029 与
-`docs/design-final/coding-agent-tui.md:629` 都写「**本仓无 branch/worktree、无沙箱** ⇒ 只能靠提示词
+`docs/arch/coding-agent-tui/final.md:629` 都写「**本仓无 branch/worktree、无沙箱** ⇒ 只能靠提示词
 约束『写目标不相交』」。
 
 用户为「补上 worktree」逐轮裁定，最终口径：

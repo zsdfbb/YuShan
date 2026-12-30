@@ -49,9 +49,9 @@
 
 - 技术：`ys-core` / `ys-event` / `ys-protocol` 不含 tokio；`ys-tui-coding` 不依赖 `ys-runtime`；UI 线程无 runtime 上下文。
 - 性能：进程基线很小（`ys-agent --help` 峰值 RSS 实测 7 MiB），要治的是**长会话**下的增长与峰值，不是启动。
-- 演进：TUI 缓存的键 `(槽下标, src.len(), width)` 与「源文本只增不减」的前提是 `docs/design-final/coding-agent-tui.md:531`（M14）的不变量，改缓存形状须同步改文档与用例。
+- 演进：TUI 缓存的键 `(槽下标, src.len(), width)` 与「源文本只增不减」的前提是 `docs/arch/coding-agent-tui/final.md:531`（M14）的不变量，改缓存形状须同步改文档与用例。
 - 演进：事件信道的「满时内部缓冲、不丢」是 ADR-0009 / 0011 / 0013 的契约，`crates/ys-wiring/src/channel.rs:440` 有用例钉住「保留而非丢弃」。
-- 演进：`read.rs` / `bg_output.rs` 的可见行为受 `docs/design-final/tool-result-recoverability.md` 约束（截断通知 + 续读指针）。
+- 演进：`read.rs` / `bg_output.rs` 的可见行为受 `docs/arch/tool-result-recoverability/final.md` 约束（截断通知 + 续读指针）。
 - 组织：注释最多一行、函数 ≤100 代码行（`scripts/lint-fn-length.py`）、关键逻辑要能被 `scripts/mutation.py` 抓到。
 
 ## 需求范围
@@ -85,7 +85,7 @@
 - 量级：每条 assistant 正文同时占 源文本×1 + `RenderCache`×1 + `EntryMemo`×1；无明显总量上限（唯一上限 `MAX_CACHED_SRC = 256 KiB` 只挡单条，`cache.rs:15`）。
 - 方向：让 `EntryMemo` 不留行文本（只留 `row_starts` / `sig` / `rev`），行统一从 `RenderCache` 借；或两侧共享 `Rc<[Line]>`。
 - 附带：`transcript: Vec<TranscriptLine>`（`crates/ys-tui-coding/src/app.rs:26`）无裁剪、无折叠，`/resume` 还会整份 `clone`。
-- 注意：不得违反 `docs/design-final/coding-agent-tui.md:531`（M14）的键与节流不变量 —— 「给槽位加淘汰」会打破「事件路径与帧路径读到同一份产物」的前提，故首选「合并成一份」而非「加 LRU」。
+- 注意：不得违反 `docs/arch/coding-agent-tui/final.md:531`（M14）的键与节流不变量 —— 「给槽位加淘汰」会打破「事件路径与帧路径读到同一份产物」的前提，故首选「合并成一份」而非「加 LRU」。
 
 ### P2 — 每回合的整表深拷贝
 
@@ -128,12 +128,12 @@
 - TUI 输入历史 200 条（`crates/ys-tui-coding/src/history.rs:6`）；选中文本复制上限 256 KiB（`selection.rs:465`）；工具参数摘要 240 字符（`transcript.rs:47`）。
 - 模型响应：SSE 逐行流式解析，不整段读体（`adapters/model-openai-compatible/src/stream.rs:38`）。
 - 会话写路径：`JsonlSession::append` 只序列化新增一条，不碰整表（`crates/ys-session/src/jsonl.rs:240`）。
-- `ModelRequest::clone()` 已是 O(1)（`docs/design-final/model-request-arc.md`、ADR-0071）。
+- `ModelRequest::clone()` 已是 O(1)（`docs/arch/model-request-arc/final.md`、ADR-0071）。
 
 ## 未澄清问题
 
 - [ ] **overflow 要不要设上限**（`crates/ys-wiring/src/channel.rs:81`）：当前**无容量上限**且「保留而非丢弃」是 ADR-0009/0011/0013 的契约，`channel.rs:440` 有用例钉住。设上限 = 允许丢事件或合并 `ModelTextDelta` = 语义变更，需先改设计文档与 ADR，不能当顺手优化。**待用户确认**（本轮不做）。
-- [ ] **`read.rs` 的整文件读入是否也治**（`adapters/tools-basic/src/read.rs:86,173`）：读的是用户自己的文件，读大日志吃大内存某种意义上是预期；限制会改模型可见语义（`docs/design-final/tool-result-recoverability.md`）。倾向只修 `bg_output.rs`。**待用户确认**。
+- [ ] **`read.rs` 的整文件读入是否也治**（`adapters/tools-basic/src/read.rs:86,173`）：读的是用户自己的文件，读大日志吃大内存某种意义上是预期；限制会改模型可见语义（`docs/arch/tool-result-recoverability/final.md`）。倾向只修 `bg_output.rs`。**待用户确认**。
 - [ ] **P1 的落地形态**：合并成一份（共享 `Rc<[Line]>`、`EntryMemo` 只留 `row_starts`）vs 加容量淘汰 —— 后者会破 M14 不变量，倾向前者。**待用户确认**。
 - [ ] **P5 是否值得做**：峰值优化收益要先量测（含图 vs 纯文本两种会话）。
 - [ ] **`transcript` 是否要水位折叠**（`app.rs:26`）：折叠会改 UI 可见行为（历史行消失），需产品判断。**待用户确认**。

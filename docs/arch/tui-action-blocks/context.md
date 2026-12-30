@@ -140,4 +140,4 @@ AgentEvent::{ModelTextDelta / ToolCall / RunFinished …}  →  app.apply_event 
   6 个变异全部被捕获：①块边界恒返 0；②缩进恒返 0；③思考与工具拆成不同类；
   ④回放路径不算块边界（路径分叉）；⑤`is_visible` 忽略 `thinking_visible`；
   ⑥不可见条目也留白。⑤⑥**首轮未被捕获**（断言只数行数、未钉住确切形状），补强后可捕获。
-- 文档回写：`docs/design-final/coding-agent-tui.md` §5（行动块与块边界）、`docs/design.md` §12 测试矩阵「Coding Agent」行。
+- 文档回写：`docs/arch/coding-agent-tui/final.md` §5（行动块与块边界）、`docs/design.md` §12 测试矩阵「Coding Agent」行。

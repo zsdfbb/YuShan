@@ -300,6 +300,6 @@ AgentFactory::build_role(workspace, role)
 - [`../plugin-kernel/context.md`](../plugin-kernel/context.md) — 已定约束与 M1–M4 里程碑（M2 原文）
 - [`../plugin-kernel/design.md`](../plugin-kernel/design.md) — M1 内核设计（§10 M2 迁移行）
 - [`../plugin-kernel/review.md`](../plugin-kernel/review.md) — M1 质量分析
-- `../../design-final/plugin-kernel.md` — M1 + M1.5 as-built
+- `../plugin-kernel/final.md` — M1 + M1.5 as-built
 - [`../../adr/0082-plugin-kernel-minimal-cordis.md`](../../adr/0082-plugin-kernel-minimal-cordis.md)
 - [`../../adr/0021-plugin-seam-without-hook-system.md`](../../adr/0021-plugin-seam-without-hook-system.md) — M2 做完后 supersede 决策 3

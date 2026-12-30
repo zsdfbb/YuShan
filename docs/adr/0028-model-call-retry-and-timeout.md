@@ -183,4 +183,4 @@ accepted（2026-10-08；同类软件调研增补 2026-10-09）
 
 - **A. 未校准初值**（用户裁定跳过 prototype、按设计初值实现并记账；本环境无模型凭证）：`model_timeout = { connect_secs: 15, idle_secs: 120 }`、`model_retry = { max_attempts: 5, base_delay_ms: 500, max_delay_ms: 30_000 }`。
 - **B. 设计层缺口 —— 退避不可中止**：`Model::complete` 无取消入参 ⇒ 退避期间 Ctrl+C 无效（决策 4 末条；改核心 trait 才治）。有界退避总等待最坏 = `max_attempts × max_delay_ms` = 150 s，故**超过约两分半的 provider 故障仍终止回合**（决策后 Consequences 已如实记账）。
-- **C. 空闲超时是「在途模型调用」的唯一界**：`Boundary::Abort` 只在轮边界被读，模型调用在 Step 6；调用不返回时预算的 `Abort` 不被观察，该调用实际由 `stream.rs` 的空闲超时（默认 120s）界住。详见 `docs/design-final/coding-agent-tui.md` §12。
+- **C. 空闲超时是「在途模型调用」的唯一界**：`Boundary::Abort` 只在轮边界被读，模型调用在 Step 6；调用不返回时预算的 `Abort` 不被观察，该调用实际由 `stream.rs` 的空闲超时（默认 120s）界住。详见 `docs/arch/coding-agent-tui/final.md` §12。

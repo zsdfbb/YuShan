@@ -350,4 +350,4 @@ OSC 52 载荷多数终端上限约 100 KB。设 `COPY_MAX_BYTES = 256 * 1024`：
 - **`docs/arch/tui-markdown-render/design.md` §2.8「拷贝友好」**：四条决定（去左右竖线 /
   表格保留框线 / 代码块无 gutter / 引用列表保持 `> ` `- `）**仍然有效** —— 应用内选区并不引
   字形过滤，拷出的仍是屏幕所见。
-- **`docs/design-final/coding-agent-tui.md`** §18.4（键位）/ §18.6（已知缺口）需回写。
+- **`docs/arch/coding-agent-tui/final.md`** §18.4（键位）/ §18.6（已知缺口）需回写。

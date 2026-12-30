@@ -184,7 +184,7 @@ fn split_segments(pending: &[usize], tool_calls: &[…], registry: &ToolRegistry
 **7.1 必须改（描述当前设计的真话）**
 - `docs/architecture.md:396-398` —— 准入规则
 - `docs/design.md:530` —— `BasicLoop` 测试矩阵那格
-- `docs/design-final/coding-agent-tui.md:642-643` —— 顺带修掉既有过期说法（「今天只有 `subagent` 覆写为 `true`」早已不成立）
+- `docs/arch/coding-agent-tui/final.md:642-643` —— 顺带修掉既有过期说法（「今天只有 `subagent` 覆写为 `true`」早已不成立）
 - `crates/ys-tool/src/lib.rs:46-53` —— `is_concurrency_safe` 的**公开契约文档**
 - 源码注释：`basic.rs:569-576,601-602,660-661`、`toolset.rs:504-509`、`subagent.rs:516-518`
 

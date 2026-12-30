@@ -2,7 +2,7 @@
 
 ## 状态
 
-accepted（2026-12-21，已实现：M2 落地，见 `docs/reports/2026-12-21-plugin-m2-report.md`）
+accepted（2026-12-21，已实现：M2 落地，见 `docs/arch/plugin-m2/report.md`）
 
 ## 上下文
 

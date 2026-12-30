@@ -652,7 +652,7 @@ Popen([ys-agent, --json, --, ok]) → 读 stdout 首行 → 解析 id → t_id -
 ## 12. 相关文档
 
 - `context.md` — 本需求的架构上下文与 §5 形态裁决
-- `docs/design-final/headless-worker-contract.md` — `--json` 的 as-built 契约（I1–I11、退出码三档）
+- `docs/arch/headless-worker-contract/final.md` — `--json` 的 as-built 契约（I1–I11、退出码三档）
 - `apps/ys-agent/README.md:267-300` — 退出码与输出约定的对外说明
 - `adr-weixin-channel.md` — 本文档的决策记录
 - `review.md` — arch-validate 评审（P1 四条已回写本文档）

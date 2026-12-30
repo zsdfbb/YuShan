@@ -199,7 +199,7 @@ spec decoding、**子 agent 关思考的运行时自动策略**。
   （移除 message 计数触发，理由：「小消息长会话恰是最不值得重写前缀缓存的场景」）。
 - ADR-0017 决策 5（**未落地**）：摘要调用复用活对话前缀以命中 KV cache **+ `tool_choice` 抑制工具调用**
   ⇒ 这正是本次 3 次「压缩失败：模型返回 tool call」的**直接解法**。
-- 三家都做了「溢出恢复」，本仓**未做**（`design-final/compaction.md` §遗留）。
+- 三家都做了「溢出恢复」，本仓**未做**（`docs/arch/compaction/final.md` §遗留）。
 
 ### 2.4 本轮的新增判断（调研里没有的）
 
@@ -742,4 +742,4 @@ ADR 决策 10 说「摘要调用复用**活对话 + 一条末尾 user 指令**�
 - `docs/adr/0028-model-call-retry-and-timeout.md` —— 重试退避（**本轮核对后不改**）
 - `docs/adr/0039-bash-redundant-cd-fact-echo.md` —— 冗余 `cd`（**事实回显已被证伪**）
 - `docs/adr/0042-default-reasoning-effort-high.md` —— 推理强度默认值
-- `docs/design-final/compaction.md` —— 压缩 as-built（遗留 1 已标「[部分已关闭]」：触发判定侧已关，**事件口径侧未关**）
+- `docs/arch/compaction/final.md` —— 压缩 as-built（遗留 1 已标「[部分已关闭]」：触发判定侧已关，**事件口径侧未关**）

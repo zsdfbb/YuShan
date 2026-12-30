@@ -166,7 +166,7 @@
 **观测 4：压缩失败 3 次，失败原因是「模型没返回文本」。**
 
 `context_compaction_failed` 的 reason 三次都是 `summarization failed: the model returned no text`。
-按 `docs/design-final/compaction.md` 的 B-2，这正是「模型回 tool-call（响应无 `Text` 块）」的形态
+按 `docs/arch/compaction/final.md` 的 B-2，这正是「模型回 tool-call（响应无 `Text` 块）」的形态
 ⇒ **摘要调用本身回了一个 tool call**，被 B-2 正确拦下（历史零副作用）。
 但它意味着：**压缩失败的那两轮，模型请求带着完整的 92k 上下文**（观测：`92,307` / `92,739`），
 **且压缩要重试**。
@@ -193,7 +193,7 @@ output_reserve: 4096,
 
 **关键落差**：实际压缩后输入 **20,971–26,485**，而 `keep_budget` 只有 12,800 ——
 压缩后还带着 **8k–14k 的「固定开销」**（system prompt + 工具表 + skills）。
-按 `docs/design-final/compaction.md` §已知遗留 1，**估算器不计 system prompt / 工具表**
+按 `docs/arch/compaction/final.md` §已知遗留 1，**估算器不计 system prompt / 工具表**
 ⇒ **系统性低估** ⇒ 真实占用高于估算 ⇒ 压缩刚做完就又逼近阈值。
 
 **观测 6：输出侧也在烧。**
@@ -483,7 +483,7 @@ Request::Prompt
       `kept=4`（回合 7、15）与 `kept=40`（回合 19）回弹速度差异明显 ⇒ **保留段策略**是嫌疑点。
 - [ ] **`compact` 的 3 次失败是否值得单独兜底** —— 「模型返回 tool call」在
       `basic.rs` 的摘要调用路径上是否应该**强制 `tool_choice: none`**？
-      `docs/design-final/compaction.md` §片 2 未做项 K-1 提到「摘要复用活对话前缀 + `tool_choice`」。
+      `docs/arch/compaction/final.md` §片 2 未做项 K-1 提到「摘要复用活对话前缀 + `tool_choice`」。
 - [ ] **`bash` 的 `cd` 前缀该用哪种手段治** —— ADR-0039 选了「事实回显」，
       实测前缀率仍 99% ⇒ **是否要换手段**（工具层剥离？描述层改写？或接受它）？
 - [ ] **`cargo` 系命令的形态是否值得单独设计** —— 它占 `bash` 长尾的主体，

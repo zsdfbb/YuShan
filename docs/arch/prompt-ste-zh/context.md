@@ -3,7 +3,7 @@
 > 日期：2026-12-28。缘起：把 `tmp/asd-ste100-skill-zh`（ASD-STE100 的中文化技能 + 确定性 linter）
 > 的规则拿来审视本仓系统提示词，看能改到什么程度。
 >
-> **状态：需求与口径已定，待实现。** 判据前置文档见 [`docs/design-final/prompt-style.md`](../../design-final/prompt-style.md)。
+> **状态：需求与口径已定，待实现。** 判据前置文档见 [`docs/arch/prompt-style/final.md`](../prompt-style/final.md)。
 > 本次一次性做完五件事：提示词文本、输出规则、`AGENTS.md`、自写看护 lint、文档。
 
 ## 概述
@@ -84,7 +84,7 @@
 走同一条缓存前缀通道。
 
 **四、当前语言现状。** 提交 `35f80c0`（「发给模型的全部文案中文化」）之后，
-**工具 `ToolSpec` 描述与全部 guideline 都是中文**；`docs/design-final/prompt-style.md` §1.3 里
+**工具 `ToolSpec` 描述与全部 guideline 都是中文**；`docs/arch/prompt-style/final.md` §1.3 里
 「工具描述统一为英文」那句已被这次提交推翻，属于过期记录，本次要一并改掉。
 
 ## 约束
@@ -127,7 +127,7 @@
 - 按长度从长到短处理，先做上表前六块。
 - 同步 `ToolSpec` 描述中与 snippet 同源的那些句子。
 - 更新三处指纹锚点与受影响的断言、镜像。
-- 在 `docs/design-final/prompt-style.md` 续写一节：改法、前后字节、残留违规理由；
+- 在 `docs/arch/prompt-style/final.md` 续写一节：改法、前后字节、残留违规理由；
   并修掉其中「工具描述统一英文」的过期表述。
 
 **二、加输出规则**（`style_guidelines()`，只在主 agent 与通用子 agent 生效）：
@@ -180,7 +180,7 @@
 **五、输出侧的看护（手动，不进门禁）**：给 `scripts/audit.py` 加一个只读子命令，扫会话记录里的
 模型回复，数套话与分号串句的出现率。它依赖会话样本，不适合当必过项。
 
-**六、文档**：在 `docs/design-final/prompt-style.md` 续写一节 — 改法、前后字节与违规数、
+**六、文档**：在 `docs/arch/prompt-style/final.md` 续写一节 — 改法、前后字节与违规数、
 残留违规的理由、新 lint 的用法与基线；并修掉其中「工具描述统一英文」的过期表述
 （提交 `35f80c0` 已把全部文案中文化）。
 

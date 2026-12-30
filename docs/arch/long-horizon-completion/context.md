@@ -7,7 +7,7 @@
 >
 > **前置产物**：[`../long-horizon-todo/`](../long-horizon-todo/)（2026-09-23，已定案 = ADR-0024：todo 落盘 +
 > 回合边界注入 + follow-up 按「有未完成项」推进）、[`../subagent/`](../subagent/)（ADR-0022）、
-> [`../../design-plans/completed/2026-09-15-follow-up.md`](../../design-plans/completed/2026-09-15-follow-up.md)。
+> [`../follow-up/design-plan.md`](../follow-up/design-plan.md)。
 >
 > **本文不是 `long-horizon-todo` 的续写，是换了个问题**。那篇问「**环**合在哪一层、**状态**住哪」（控制流 + 状态）；
 > 本文问「**长程任务的『完成』是什么**，以及为什么今天它到不了那个点」。§1.5 会说明：已有设计**盖不住**本例。
@@ -286,7 +286,7 @@
 - [`../long-horizon-todo/`](../long-horizon-todo/) —— todo × subagent 闭环（context + design，**已定案** ADR-0024）
 - [`../subagent/`](../subagent/) —— subagent 派发（ADR-0022）
 - [`../hooks-and-plugins/`](../hooks-and-plugins/) —— plugin 缝（ADR-0021）
-- [`../../design-plans/completed/2026-09-15-follow-up.md`](../../design-plans/completed/2026-09-15-follow-up.md) —— 追问（**设计完，未实现**）
+- [`../follow-up/design-plan.md`](../follow-up/design-plan.md) —— 追问（**设计完，未实现**）
 - [`../../extension-points.md`](../../extension-points.md) —— 判断链（Event / Tool / Follow-up）
 - [`../../CONTEXT.md`](../../CONTEXT.md) —— 术语：轮 / 回合 / 追问 / 压缩 / 终止原因
 

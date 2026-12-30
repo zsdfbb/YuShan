@@ -146,7 +146,7 @@ App Exposé，字节到不了终端），MacBook 内置键盘**没有独立的 P
 - **修订 [ADR-0030](0030-tui-markdown-render.md) 的一条**：「鼠标**维持砍掉**」→
   「**滚轮做（ADR-0050）；点击 / 拖拽 / 悬停仍砍**」。
 - **补 [ADR-0045](0045-tui-scroll-viewport.md) 的键位表**：滚轮成为聊天滚动的第四个入口。
-- `docs/design-final/coding-agent-tui.md` §18.4 / §18.6 已回写。
+- `docs/arch/coding-agent-tui/final.md` §18.4 / §18.6 已回写。
 - `docs/arch/tui-markdown-render/design.md` §2.8「拷贝友好」的前提需带交叉引用（原生选择在捕获期间失效）。
 - **终端侧键位映射仍然有效**（iTerm2 Pointers / WezTerm `mouse_bindings` 把滚轮 → `PageUp` / `PageDown`）：
   它是**补充手段**，不是本决策的替代品 —— 应用接管后滚轮已由应用自己解释，无需终端配置。

@@ -72,9 +72,9 @@
 1. **框架错配（核心）**：用「防同事偷隐私」的标准评判一个「防 AI 改坏宿主机」的本地个人沙箱；第 3 站与第 4 站把「ClawTeam 深一个量级」当作总评，而不是「不同威胁模型下的不同取舍」。
 2. **把场景取舍写成能力缺失**：读全盘、默认通网、降级直通、无快照在个人场景是可用性优先的有意默认；且 `ys-seabox` 已具备 `MacReadMode::Only`（`--mac-read`）、`NetAccess::Deny/Loopback/Ports`、`sandbox_credential_paths` 整份替换等收窄能力，图解只按 agent 默认档位描述，未提「能力存在但默认未开」。
 3. **细节偏差**：
-   - 对比表称「只堵 `~/.aws` 等 8 项（还放行了 `~/.ssh`）」——`ys-seabox` 内置 8 项含 `~/.ssh`，是 **agent 侧默认清单去掉 `~/.ssh`**（`docs/design-final/sandbox.md:73,128`），两层混为一谈。
+   - 对比表称「只堵 `~/.aws` 等 8 项（还放行了 `~/.ssh`）」——`ys-seabox` 内置 8 项含 `~/.ssh`，是 **agent 侧默认清单去掉 `~/.ssh`**（`docs/arch/sandbox/final.md:73,128`），两层混为一谈。
    - 第 2 站 Landlock 条目称「只做加法（白名单）：默认什么都不给」——agent 侧默认给 `/:ro` 全盘读，不是「默认什么都不给」。
-   - 第 2 站 Seccomp 条目把 USER_NOTIF 写成默认行为——`ys-seabox` 无默认 syscall 黑名单，`--seccomp-deny-nr` 才启用 USER_NOTIF；agent 默认不装 seccomp filter（`docs/design-final/sandbox.md:127`）。
+   - 第 2 站 Seccomp 条目把 USER_NOTIF 写成默认行为——`ys-seabox` 无默认 syscall 黑名单，`--seccomp-deny-nr` 才启用 USER_NOTIF；agent 默认不装 seccomp filter（`docs/arch/sandbox/final.md:127`）。
    - 第 2 站把「7 种 namespace」与 Linux 默认行为混说——agent 默认只用 Landlock 文件规则，不 `unshare-net`。
    - 第 3 站场景 2 称 Windows「降级成无沙箱裸跑」——准确说法是 `build_config` 对非 Linux/macOS `bail!`，`Exec::detect` 给一条 `unavailable_hint` 后直通，并非有 Windows 沙箱再降级。
 
@@ -89,4 +89,4 @@
 
 - 先回答上面的未澄清问题，再决定走 `arch-design`（若涉及新配置档位 / 能力扩展）还是只改图解文案。
 - 若只改图解：建议改成「先选场景（本地个人 / 企业协作）→ 再看各自威胁模型与默认策略 → 最后按场景列差异与可开启的收窄选项」，去掉跨场景总评与「深一个量级」式结论。
-- 参考：`docs/design-final/sandbox.md`（as-built）、`docs/adr/0080-seabox-feature-isolation.md`、`crates/ys-seabox/README.md`、`crates/ys-seabox/CONTEXT.md`。
+- 参考：`docs/arch/sandbox/final.md`（as-built）、`docs/adr/0080-seabox-feature-isolation.md`、`crates/ys-seabox/README.md`、`crates/ys-seabox/CONTEXT.md`。

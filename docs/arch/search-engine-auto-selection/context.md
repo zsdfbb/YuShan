@@ -128,4 +128,4 @@ config.toml [websearch]（唯一配置源，无 YUSHAN_* 环境变量）
 ## 后续建议
 
 - 用户回答上述问题后，用 `arch-design` 出多方案对比并定案（重点比较「元宝 cap 放开 + 成本信号可见」vs「仅放开 cap」vs「新增路由参数」）。
-- 定案后按 `docs/design.md` §12 测试矩阵补契约/变异测试，并同步 `docs/design-final/tools-web.md` 与 ADR。
+- 定案后按 `docs/design.md` §12 测试矩阵补契约/变异测试，并同步 `docs/arch/tools-web/final.md` 与 ADR。

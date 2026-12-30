@@ -31,7 +31,7 @@ accepted（2026-10-08；评审修订 2026-10-09）
   Pi（agent runtime @ `47236c8`）**无轮数上限**、**无自动完工复核**（其 `follow-up` / `steering` 都是**人**排队的队列），
   且用一次性布尔量表达「某类恢复至多一次」（对照 [`../arch/long-horizon-completion/research.md`](../arch/long-horizon-completion/research.md) §1）——
   ⇒ ① 与既有实践一致，② 是本仓增量，「只问一次由结构保证」的形状则被独立佐证。
-- **本仓既有落点**：[`../design-plans/completed/2026-09-15-follow-up.md`](../design-plans/completed/2026-09-15-follow-up.md) §3.1 **已给出**缝的形状
+- **本仓既有落点**：[`../arch/follow-up/design-plan.md`](../arch/follow-up/design-plan.md) §3.1 **已给出**缝的形状
   （`while let Some(msg) = pending.take()`，设计完成、未实现）；ADR-0024 决策 3 认定该循环是 todo 推进的落点、
   「将来 commit-doc 追问只是**同一循环里的第二个判据**」。ADR-0024 决策 2 要求注入内容**纯函数、同内容恒同字节**。
 - **`MAX_CONSECUTIVE_ERRORS` 是空守卫**（`basic.rs:514-520` 只有注释、无行为）⇒ 放开轮数后，
@@ -164,4 +164,4 @@ accepted（2026-10-08；评审修订 2026-10-09）
 - **A. 未校准初值**（用户裁定跳过 prototype、按设计初值实现并记账；本环境无模型凭证）：`REVIEW_MIN_ROUNDS = 5`。
 - **B. 设计层缺口 —— 预算管不住在途模型调用**：`Boundary::Abort` 只在轮边界被读（`crates/ys-loop/src/basic.rs:58` Step 1、`:95` Step 3、`:212` 轮边界 `take()`），模型调用在 Step 6（`basic.rs:258`）；调用不返回则到点的 `Abort` 不被观察，实际由适配器流空闲超时（`stream.rs` 的 `timeout(idle, …)`，默认 120s）界住 ⇒ 最坏 = 一次在途模型调用。
 - **C. `-p` / `--json` 说明行落点与计划不符**：计划写 `Outbound::Output`，实际走 **stderr**（该路径无 outbound 信道、stdout 须保持干净），`apps/ys-agent/tests/budget_exit.rs` 进程级钉住。
-- **D. 复核层残余**：`app_loop` 的 §4.9 可观测行在 `Err` 路径记 `rounds = 0`（低估真实轮数，仅影响排障行）；计时器说明行同一 poll 内至多一条（正例，非债务）。详见 `docs/design-final/coding-agent-tui.md` §12。
+- **D. 复核层残余**：`app_loop` 的 §4.9 可观测行在 `Err` 路径记 `rounds = 0`（低估真实轮数，仅影响排障行）；计时器说明行同一 poll 内至多一条（正例，非债务）。详见 `docs/arch/coding-agent-tui/final.md` §12。

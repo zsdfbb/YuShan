@@ -81,7 +81,7 @@ pub(crate) enum Advance {
 | **D2** | 状态挂在 `PendingResults`，与队列共锁 | 结果到达与核销原子完成，零新跨层 `Arc` |
 | **D3** | `Advance::Parked` 放在 `turn_advance`，不动 `ys-protocol` | 取消/不可续/预算仍优先；`StopCause` 语义不被污染 |
 | **D4** | 句柄集合核销，`session` 隔离 | 避免第一个结果回来就重启轮询 |
-| **D5** | 三入口共用判据；TUI 走既有 `notify_one`，headless 等释放 | 保持 `docs/design-final/todo.md:266` 的判据一致性 |
+| **D5** | 三入口共用判据；TUI 走既有 `notify_one`，headless 等释放 | 保持 `docs/arch/todo/final.md:266` 的判据一致性 |
 
 ## 2. 模块划分与落点
 
@@ -198,7 +198,7 @@ headless: 等待 park_released() → 继续追问循环（结果在同回合内�
 
 ### D3 `Advance::Parked` 在 `turn_advance`，不动 `ys-protocol`
 
-`goal::decide` 的闸门顺序（取消 > 不可续 > 全终态 > 空清单 > Push）是 `docs/design-final/todo.md` 的已实现契约；把等待判据放在 `advance` 的 `Push` 分支内，天然继承所有高优先闸门与预算上限。`StopCause` 继续只描述「为什么停」，「暂停等待」不是收场原因。
+`goal::decide` 的闸门顺序（取消 > 不可续 > 全终态 > 空清单 > Push）是 `docs/arch/todo/final.md` 的已实现契约；把等待判据放在 `advance` 的 `Push` 分支内，天然继承所有高优先闸门与预算上限。`StopCause` 继续只描述「为什么停」，「暂停等待」不是收场原因。
 
 **否决 `FollowUp::Park`（候选 A）**：要改 `ys-protocol` 的公共枚举并让 `decide` 认识 `PendingResults` 语义，破坏 `goal::decide` 的纯函数边界（它只该读 `TodoStore` 与 `StopReason`）。
 **否决 `StopCause::Waiting`**：会导致 UI 把「等后台」显示成「回合收场」，语义错位；且 `StopCause::text()` 是穷尽 match，多一个变体要同步所有消费者。
@@ -211,7 +211,7 @@ headless: 等待 park_released() → 继续追问循环（结果在同回合内�
 
 ### D5 三入口共用判据；TUI 走既有唤醒，headless 等释放
 
-`docs/design-final/todo.md:266` 与 `main.rs:2200` 要求三入口判据一致。TUI 的 `next_wake` 已监听 `PendingResults::notified()`（`app_loop.rs:486`），零新增唤醒通路；`-p` / `--json` 无回合外监听，在 `advance_after_turn` 返回 `Parked` 时 `wait_release()` 单等待者等集合清空，然后继续追问循环（结果由同回合 `bind_results` 投递，`main.rs:2015`）。
+`docs/arch/todo/final.md:266` 与 `main.rs:2200` 要求三入口判据一致。TUI 的 `next_wake` 已监听 `PendingResults::notified()`（`app_loop.rs:486`），零新增唤醒通路；`-p` / `--json` 无回合外监听，在 `advance_after_turn` 返回 `Parked` 时 `wait_release()` 单等待者等集合清空，然后继续追问循环（结果由同回合 `bind_results` 投递，`main.rs:2015`）。
 
 **否决候选 B 的「headless Parked 直接收场」**：可观察后果是 `-p` / `--json` 派发子 agent 后 `subagent_await` 会立刻退出进程，子 agent 结果无人接收（ADR-0065 要解决的正是这个病）。
 **否决候选 C 的「零占位回合」**：`handle_subagent_returned` 的占位回合是 ADR-0065 已实现的契约（`app_loop.rs:544-547`），改动它会波及后台命令与自动回合测试，收益仅是省一个极小的 `Role::Harness` 消息。
@@ -237,4 +237,4 @@ headless: 等待 park_released() → 继续追问循环（结果在同回合内�
 - `../adr/0094-subagent-await-parked-follow-up.md` — 决策记录
 - [ADR-0065](../../adr/0065-subagent-send-and-auto-turn.md) — 子 agent 结果自动起回合
 - [ADR-0014](../../adr/0014-follow-up-without-hook-system.md) — 只做 follow-up，不建 hook 系统
-- [`docs/design-final/todo.md`](../../design-final/todo.md) — 追问判据与三入口共用契约
+- [`docs/arch/todo/final.md`](../todo/final.md) — 追问判据与三入口共用契约

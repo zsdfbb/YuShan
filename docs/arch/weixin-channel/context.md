@@ -80,7 +80,7 @@
 | Agent 无状态 | ADR-0010：model / session / events **不进** agent，全部经 `AgentPorts` 每次传入 | 同进程多会话 = 每会话各自持有 `Session` + `AgentPorts`，**核心无需改** |
 | 会话 | `Wiring`（`apps/ys-agent/src/wiring.rs:102/115/124/167`）；`JsonlSession` 落盘、截断自愈；id = `{秒}_{纳秒}` 字典序即时间序 | 微信会话 ↔ YuShan 会话需要一张映射表（谁持有？见 Q8） |
 | 出站媒体 | `ToolResult.media` + `view_image`（`adapters/tools-basic/src/view_image.rs:217`） | 工具产出的图片**可以**发回微信，链路已存在 |
-| 入站图片 | ❌ **没有路径**：`AgentInput` 只有 `Message`（`crates/ys-loop/src/input.rs:4`），理论上 `ContentBlock::Image` 可放，但**全仓没有任何代码从外部注入用户侧图片**；`docs/design-final/vision-input.md:27` 明确「用户输入侧不解析路径」 | 微信发图 ⇒ 先落盘 + 提示词里给路径，让模型自己 `view_image`（**零改动**）；要直接进视觉则需动 `crates/`（Q4） |
+| 入站图片 | ❌ **没有路径**：`AgentInput` 只有 `Message`（`crates/ys-loop/src/input.rs:4`），理论上 `ContentBlock::Image` 可放，但**全仓没有任何代码从外部注入用户侧图片**；`docs/arch/vision-input/final.md:27` 明确「用户输入侧不解析路径」 | 微信发图 ⇒ 先落盘 + 提示词里给路径，让模型自己 `view_image`（**零改动**）；要直接进视觉则需动 `crates/`（Q4） |
 | 后台任务/通知 | `bg-notify`：`Boundary::Deferred` + `BackgroundTasks`（`adapters/tools-basic/src/background.rs:423`） | 「长任务每 30s 报进度」可复用这条注入链，不必新造 |
 
 ### 4. 桥侧已经踩过的坑（`--json` 作为**对外契约**的既有缺陷）
@@ -91,7 +91,7 @@
 |---|---|---|---|
 | C1 | **`RoundUsage` 是「每轮增量」**，`RunFinished.usage` 是总量；照抄会**双计** | `translate.ts:20-30` | 桥侧必须知道这个语义差 |
 | C2 | **`ModelTextDelta` 不能直接流式转发**：`ModelStreamDiscarded` 后会**重放整段**，转发即出现两份答案且无法撤回 | `translate.ts:23-30` | ⇒ 桥只能缓冲到终局再发。**「边生成边发」在现有协议下不可靠** |
-| C3 | **退出码 `75` 语义歧义**：`Cancelled` 与 `NoOutput` 共用，只能靠 JSON 终局事件区分 | `adapter.ts:65`、`docs/design-final/headless-worker-contract.md` 退出码表 | 微信桥若只看退出码会误报 |
+| C3 | **退出码 `75` 语义歧义**：`Cancelled` 与 `NoOutput` 共用，只能靠 JSON 终局事件区分 | `adapter.ts:65`、`docs/arch/headless-worker-contract/final.md` 退出码表 | 微信桥若只看退出码会误报 |
 | C4 | 会话 id 必须**校验形状**再用（`^[0-9A-Za-z][0-9A-Za-z_-]*$`），且 `--` 终止符必须显式给 | `argv.ts:8,29-33` | 攻击面：prompt 里混入 `--resume` 会被当旗标 |
 
 ### 外部依赖

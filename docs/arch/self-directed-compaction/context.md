@@ -57,13 +57,13 @@ Anthropic 另提供 compaction-on-demand 原语，可由应用/模型决定触�
 | 事实 | 指针 |
 |---|---|
 | 自动压缩是**纯阈值**、内容无关：Step 4b 判 `estimated + fixed > policy.trigger_at(window)` | `crates/ys-loop/src/basic.rs:508-525` |
-| `CompactPolicy` 默认 `trigger_ratio = 0.85`、`keep_ratio = 0.10`，窗口经 `[context_window]` / 有效窗口 cap 派生 | `crates/ys-component/src/compact.rs:9-57`、`docs/design-final/compaction.md:11-15` |
-| `plan()` 按 token 从尾部机械切分，带 B-1 两段非空、P1-2 保留段首条不得含 `ToolResult` 两条硬不变量 | `crates/ys-loop/src/compact.rs:26-73`、`docs/design-final/compaction.md:76-90` |
+| `CompactPolicy` 默认 `trigger_ratio = 0.85`、`keep_ratio = 0.10`，窗口经 `[context_window]` / 有效窗口 cap 派生 | `crates/ys-component/src/compact.rs:9-57`、`docs/arch/compaction/final.md:11-15` |
+| `plan()` 按 token 从尾部机械切分，带 B-1 两段非空、P1-2 保留段首条不得含 `ToolResult` 两条硬不变量 | `crates/ys-loop/src/compact.rs:26-73`、`docs/arch/compaction/final.md:76-90` |
 | `execute()` 校验 `plan` 完整覆盖 `0..len`，调一次模型生成摘要；请求复用活对话 system + 前缀以命中 KV cache；失败零副作用 | `crates/ys-loop/src/compact.rs:122-205`、`crates/ys-loop/src/compact.rs:229-275`、`crates/ys-loop/src/basic.rs:180-248` |
 | 摘要 prompt 要求逐字引用路径/命令/错误文本，无「用户原话逐字」与常驻约束的硬保证 | `crates/ys-component/src/compact.rs:60-94` |
-| `/compact` 与自动触发共用 `plan()`/`execute()`；事件 `ContextCompacted` / `ContextCompactionFailed` 与 `RoundUsage{purpose:"compaction"}` 已齐备 | `docs/design-final/compaction.md:19-23`、`docs/architecture.md:745-751` |
+| `/compact` 与自动触发共用 `plan()`/`execute()`；事件 `ContextCompacted` / `ContextCompactionFailed` 与 `RoundUsage{purpose:"compaction"}` 已齐备 | `docs/arch/compaction/final.md:19-23`、`docs/architecture.md:745-751` |
 | 压缩归 `Compaction（回合内）` 桶，已有 | `docs/extension-points.md:35`、`docs/extension-points.md:51` |
-| 无 recall 通道：JSONL 在盘上，但压缩后模型看不到 | `docs/design-final/compaction.md:107-113`、`docs/architecture.md:683` |
+| 无 recall 通道：JSONL 在盘上，但压缩后模型看不到 | `docs/arch/compaction/final.md:107-113`、`docs/architecture.md:683` |
 
 ---
 
@@ -88,7 +88,7 @@ Anthropic 另提供 compaction-on-demand 原语，可由应用/模型决定触�
    特意复用活对话前缀保缓存（`crates/ys-loop/src/compact.rs:228-252`），高频小改（curate）会抵消收益。
 4. **实现面**：工具要能改 session，需控制类工具或 registry 例外；模型自定 `keep_from` 必须复用
    `plan()` 的 B-1 / P1-2 不变量与 `execute()` 的覆盖性校验，否则会压出孤立 `ToolResult` ⇒
-   之后每轮 provider 400，会话锁死到 `/new`（`docs/design-final/compaction.md:83-90`）。
+   之后每轮 provider 400，会话锁死到 `/new`（`docs/arch/compaction/final.md:83-90`）。
 5. **证据门槛**：收益需真实模型 A/B 才能证伪，mock 测试只能验不变量。
 
 ---

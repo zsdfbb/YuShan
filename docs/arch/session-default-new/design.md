@@ -263,7 +263,7 @@ parse_args（含 --resume）→ sessions_dir() → sessions::resolve/pick → �
 5. `app_loop.rs`：接入公共 `finalize_turn_meta`（首回合标题 + 回合末刷新）
 6. `ys-protocol` + `ys-tui-coding`：`Request::SetThinking` + `CodingView.thinking_visible`（启动初值）+
    `/new` 不重置展示开关（T7）
-7. 同步文档：`docs/architecture.md` **§10**/§11/§12、`docs/design-final/coding-agent-tui.md`、
+7. 同步文档：`docs/architecture.md` **§10**/§11/§12、`docs/arch/coding-agent-tui/final.md`、
    `docs/design.md` §12 行、`wiring.rs` 头注释（删「启动时恢复最近一个」）、`events.rs` 头注释
    （`/thinking` 不再是纯本地动作）
 8. `cargo test --workspace` + `cargo clippy --all-targets` + `cargo fmt`

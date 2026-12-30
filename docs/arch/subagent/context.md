@@ -272,7 +272,7 @@ CodeWhale / Claude Code / pi **三家一致：子会话与父会话隔离**（�
   - `BashTool` 的取消靠 100ms 轮询（`is_aborted()`）；子 agent 若并发跑多个，取消延迟与资源占用需评估。
 - **演进**
   - **本仓没有 branch / fork** ⇒ CodeWhale/pi 的「从历史重放重建子 agent 状态」在本仓**语义不成立**，不应照抄。
-  - **follow-up 已设计未实现**（`docs/design-plans/completed/2026-09-15-follow-up.md`，`apps/ys-agent/src/` 下无 `follow_up.rs`）—— subagent 与 follow-up 都会「增回合 / 跨回合驱动」，**边界需对齐**（前者是「模型派发」，后者是「系统追问」）。
+  - **follow-up 已设计未实现**（`docs/arch/follow-up/design-plan.md`，`apps/ys-agent/src/` 下无 `follow_up.rs`）—— subagent 与 follow-up 都会「增回合 / 跨回合驱动」，**边界需对齐**（前者是「模型派发」，后者是「系统追问」）。
   - **`docs/arch/hooks-and-plugins/notes.md` 的 12 项待办**里，①（P0 prefix 指纹）与 ②（`ToolPlugin`）**是本需求的前置或强相关项**。
   - **已知缺口**：todo 状态会被压缩摘要掉（同型问题会在子 agent 上重现 —— 子会话也会被压缩）。
 - **组织**
@@ -367,8 +367,8 @@ CodeWhale / Claude Code / pi **三家一致：子会话与父会话隔离**（�
 - 决策：[ADR-0010](../../adr/0010-actor-model-agent-api-revision.md)（Agent 无状态 / actor 上移）、[ADR-0013](../../adr/0013-cancel-token-removal-boundary-source.md)（取消即消息）、[ADR-0014](../../adr/0014-follow-up-without-hook-system.md)（不建 hook）、[ADR-0021](../../adr/0021-plugin-seam-without-hook-system.md)（装配缝 / 不引入 details）
 - **直接交汇**：[`docs/arch/hooks-and-plugins/notes.md`](../hooks-and-plugins/notes.md)（待办 ①P0 指纹 / ②`ToolPlugin`；④ 五条缝的装配方式）
 - 术语：[`docs/CONTEXT.md`](../../CONTEXT.md)（Turn / Round / StopReason / Follow-up / Compaction）
-- 相邻已设计未实现：[`docs/design-plans/completed/2026-09-15-follow-up.md`](../../design-plans/completed/2026-09-15-follow-up.md)
-- 上下文压缩（子会话同样受其约束）：[`docs/design-final/compaction.md`](../../design-final/compaction.md)
+- 相邻已设计未实现：[`docs/arch/follow-up/design-plan.md`](../follow-up/design-plan.md)
+- 上下文压缩（子会话同样受其约束）：[`docs/arch/compaction/final.md`](../compaction/final.md)
 - 加工具的连锁点先例：[`docs/arch/skills/context.md`](../skills/context.md)（D1 推论 1）
 - subagent 缺口的历史记录：[`docs/arch/skills-and-compaction/context.md`](../skills-and-compaction/context.md)（`:237-238, 265, 317`）、[`docs/arch/per-turn-model-switch/context.md`](../per-turn-model-switch/context.md)（`:193`）、[`docs/arch/webfetch-summarize/context.md`](../webfetch-summarize/context.md)（`:153`）
 - **参照实现（未入版本库）**：`tmp/pi` 的 `packages/coding-agent/examples/extensions/subagent/{index.ts,agents.ts}`、`README.md:501`、`docs/usage.md:309`；`tmp/Codewhale` 的 `crates/tui/src/tools/subagent/mod.rs`、`crates/tui/src/tui/{agent_focus.rs,agent_roster.rs}`、`docs/{SUBAGENTS.md,AGENT_RUNTIME.md}`、`docs/design/SUBAGENT_FOCUS.md`

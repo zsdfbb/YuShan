@@ -234,4 +234,4 @@ const MAX_CONTEXT: usize = 5;                                // context 上限
 - `docs/arch/tool-call-efficiency/context.md` — 工具输出「不放宽上限」约束的出处
 - `docs/arch/llm-api-unavailable/context.md` — 传输层空响应 / 超时 / 场景 4（边界）
 - `docs/arch/long-horizon-completion/design.md` — 「静默把空响应当 Completed = 静默丢工作」的同源账
-- `docs/design-final/truncation-guard.md` — `StopReason` 加法式新增的先例
+- `docs/arch/truncation-guard/final.md` — `StopReason` 加法式新增的先例

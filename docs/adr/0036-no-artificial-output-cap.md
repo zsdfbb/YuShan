@@ -70,4 +70,4 @@ accepted（2026-10-13）
   （本 ADR 降低截断发生频率，是它们的上游缓解）
 - [ADR-0027](./0027-completion-check-and-round-budget.md) — 单回合预算/兜底（本 ADR 不改它）
 - `adapters/model-openai-compatible/src/request.rs` — `max_tokens` 的 `skip_serializing_if` 契约
-- `docs/design-final/tools-web.md` §偏离 8、`docs/design-final/compaction.md` — as-built 同步
+- `docs/arch/tools-web/final.md` §偏离 8、`docs/arch/compaction/final.md` — as-built 同步

@@ -60,7 +60,7 @@
 | **D1** | `ContentBlock::Image { path, detail }` —— **只带路径，字节不进会话**；出站时现读并 base64 内联进**请求**（见 §3.7） | 会话体积与文本可读性；base64 只存在于 wire 形态 |
 | **D2** | **唯一的读盘 + base64 点：适配器出站** | 依赖方向：只有适配器认识 wire 格式；像素字节不出适配器 |
 | **D3** | 格式嗅探是 `ys-core` 里的**纯函数**（`&[u8] → Option<ImageFormat>`） | 纯数据无 IO；`ocr::image_dims` 的同构实现，宿主零依赖 |
-| **D4** | 能力门控**两层**：`supports_image_input`（provider）+ `supports_image(model)`（模型） | 照搬 `effort` 的既有骨架（`docs/design-final/effort.md` §3，ADR-0042） |
+| **D4** | 能力门控**两层**：`supports_image_input`（provider）+ `supports_image(model)`（模型） | 照搬 `effort` 的既有骨架（`docs/arch/effort/final.md` §3，ADR-0042） |
 | **D5** | 不支持图像时**替换为文本占位**，不是丢弃 | 照抄 Codex `strip_images_when_unsupported`（`core/src/context_manager/normalize.rs:346`）；治本仓 K2 `_ => {}` |
 | **D6** | 路径读不到 ⇒ **文本占位 + 继续回合**（不 fatal） | 照抄 Codex `local_media_error_placeholder`（`protocol/src/models.rs:1814`）；回合不该因一张图而死 |
 | **D7** | 适配器内按 `(path, mtime, len)` **缓存 base64 结果**，128 MiB / 64 条 LRU 上界，锁外读盘 | 否则每回合重读重编码（Codex 靠 provider 侧 file_id 缓解，本仓没有；见 issue #28316） |
@@ -238,7 +238,7 @@ pub(crate) struct MediaCache { /* Mutex<HashMap<PathBuf, Entry>>，键含 mtime+
 ```
 
 **这个选择依赖 B（append-only）已落地**：`JsonlSession::append` 现在是
-`O_APPEND` 单次 `write_all`，代价与已落盘条数无关（`docs/design-final/session-append-only.md`）。
+`O_APPEND` 单次 `write_all`，代价与已落盘条数无关（`docs/arch/session-append-only/final.md`）。
 若写路径仍是全量重写，内联任何体积可观的内容都会把每次 append 变成 O(会话总字节)。
 
 ### 已知代价：路径是引用，不是快照

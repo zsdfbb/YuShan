@@ -2,7 +2,7 @@
 
 ## 概述
 
-以 `docs/reports/gap-analysis-pi-comparison.md` 为输入，确定「必须补齐」（Tier 1）与「高价值增强」（Tier 2 精选）工作的**落地顺序与解耦边界**。目标是补能力，不破坏 `docs/design.md` 已锁定的四条不变量（依赖单向、最小核心、四者边界、静态组合）。
+以 `docs/arch/gap-analysis-pi-comparison/note-gap-analysis-pi-comparison.md` 为输入，确定「必须补齐」（Tier 1）与「高价值增强」（Tier 2 精选）工作的**落地顺序与解耦边界**。目标是补能力，不破坏 `docs/design.md` 已锁定的四条不变量（依赖单向、最小核心、四者边界、静态组合）。
 
 **产品定位（已决策）**：YuShan 是**后台 agent**，TUI 展示保持简洁（只覆盖基本 coding 功能；pi 的展示本也不复杂）。因此：
 

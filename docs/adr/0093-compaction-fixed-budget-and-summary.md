@@ -2,7 +2,7 @@
 
 **状态**：implemented
 **日期**：2026-12-24
-**相关**：ADR-0017（压缩加固）、[`docs/arch/session-latency/design.md`](../arch/session-latency/design.md) §6.4（B2 口径决策）、[`docs/design-final/compaction.md`](../design-final/compaction.md)
+**相关**：ADR-0017（压缩加固）、[`docs/arch/session-latency/design.md`](../arch/session-latency/design.md) §6.4（B2 口径决策）、[`docs/arch/compaction/final.md`](../arch/compaction/final.md)
 
 ---
 

@@ -231,7 +231,7 @@
 **推翻它**。ADR-0064 的「决策 1（工具只响应 `is_aborted()`）」被本设计取消；它保留的部分：
 「工具不消费队列」「`Compact` 仍等工具跑完」「只有 `Abort` 能取消整回合」。
 需要新增 ADR（`docs/adr/0091-steer-interrupts-tool.md`）并更新
-`docs/design-final/steer-does-not-interrupt.md`。
+`docs/arch/steer-does-not-interrupt/final.md`。
 
 > ADR-0064 的「明确否决」节里写的「❌ 只对 `Steer` 不打断、`Compact` 仍打断（代号「甲」）」
 > 与本次不冲突：我们恢复的正是「只对 `Steer` 打断、`Compact` 仍等」—— 也就是当时被它
@@ -259,7 +259,7 @@
 - 草案（已被本设计部分推翻）：`tmp/steer-interrupts-tool-design.md`
 - **旧实现**：commit `4f2f3fd`（引入）、`f8d34d5`（删除，含完整 diff 与理由）
 - 被推翻的 ADR：[ADR-0064](../adr/0064-steer-does-not-interrupt.md)
-- as-built（待更新）：[design-final/steer-does-not-interrupt.md](../../design-final/steer-does-not-interrupt.md)
+- as-built（待更新）：[docs/arch/steer-does-not-interrupt/final.md](../steer-does-not-interrupt/final.md)
 
 ## 12. 确认记录
 

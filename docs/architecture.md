@@ -1,7 +1,7 @@
 # YuShan 架构
 
 > **定位**：本文写**当前系统的结构骨架** —— 边界在哪、强制点在哪、方向朝哪、上限落在谁身上。
-> 只写架构级的东西，不写具体机制与实现（那些在 `docs/design.md` 与 `docs/design-final/`）。
+> 只写架构级的东西，不写具体机制与实现（那些在 `docs/design.md` 与各需求的 `final.md`）。
 >
 > 判据改不改这一份：**一次架构决定才会改的内容归这里，每上一个功能都要改的归 `docs/design.md`**。
 
@@ -12,10 +12,10 @@
 | 原则 | `docs/principles.md` | 不可让的边界（P1 权限 / P2 组件化 / P3 省资源） | 与它冲突的设计是错的 |
 | 架构 | 本文 | 结构骨架：组件边界、强制点、资源上限的落点 | 架构决定才改 |
 | 设计 | `docs/design.md` | 抽象契约、不变量、当前主要现实设计 | 每上一个功能都会改 |
-| 需求 | `docs/arch/` · `docs/design-plans/` · `docs/design-final/` | 单个需求的探索、计划、落地形态 | 一份需求档案走完即归档 |
+| 需求 | `docs/arch/<slug>/` | 单个需求的探索、设计、计划、落地（约定见 `docs/arch/README.md`） | 一份需求一个目录，走完即档案 |
 
 规则：**上层只给结论与指针，不复制下层细节**。上层写过的细节，下层只留指针。
-术语见 `docs/CONTEXT.md`；决策的 why 见 `docs/adr/`；实现形态见 `docs/design-final/`。
+术语见 `docs/CONTEXT.md`；决策的 why 见 `docs/adr/`；实现形态见各需求的 `final.md`。
 
 ## 目录
 
@@ -240,7 +240,7 @@ app 侧多跑一个转发循环把它转成 `Outbound::Event`，换来事件与 
 
 原则：**权限配置启动期定死，运行期不可变、不可绕过**；**发现绕过即为必须修复的安全问题**
 （`docs/principles.md` P1）。本节只写强制点在哪，具体机制与实现见
-`docs/design-final/sandbox.md` 与 `docs/adr/0101`、`/0102`、`/0103`。
+`docs/arch/sandbox/final.md` 与 `docs/adr/0101`、`/0102`、`/0103`。
 
 ### 2.1 威胁边界
 
@@ -268,7 +268,7 @@ app 侧多跑一个转发循环把它转成 `Outbound::Event`，换来事件与 
 ### 2.3 策略来源外置
 
 **本仓实现强制点，不实现策略**：谁能做什么、多租户、业务级隔离归上层项目；
-本仓只保证强制点不可绕过。Windows 档的已知缺口见 `docs/design-final/windows.md`。
+本仓只保证强制点不可绕过。Windows 档的已知缺口见 `docs/arch/windows/final.md`。
 
 ---
 
@@ -276,7 +276,7 @@ app 侧多跑一个转发循环把它转成 `Outbound::Event`，换来事件与 
 
 原则：在**不影响正确性**的前提下，内存、启动时间、磁盘与进程数都取**必要的最小值**；
 **资源消耗是需要争取的，不是默认先花再省**（`docs/principles.md` P3）。
-本节写每条控制在**结构上落在谁身上**，具体数字见 `docs/design-final/`。
+本节写每条控制在**结构上落在谁身上**，具体数字见各需求的 `final.md`。
 
 ### 3.1 有界信道与背压
 
@@ -294,7 +294,7 @@ app 侧多跑一个转发循环把它转成 `Outbound::Event`，换来事件与 
 
 **每条进模型上下文的路径都有字节预算**：工具结果超预算就裁剪（头部 + 续读指针、头尾混合），
 并在结果里**报出被跳过的字节数**（不得静默丢失）。
-输出上限与截断规则按工具分别定，真值在各 `docs/design-final/` 文件里。
+输出上限与截断规则按工具分别定，真值在各需求的 `final.md` 里。
 
 ### 3.4 磁盘、进程与启动
 
@@ -309,7 +309,7 @@ app 侧多跑一个转发循环把它转成 `Outbound::Event`，换来事件与 
 ## 4. 运行时主干
 
 以下是运行时的**主干**：一次 run 怎么走、事件怎么流、控制怎么入、流式怎么解。
-边界情形与不变量见 `docs/design.md`；单份需求的落地形态见 `docs/design-final/`。
+边界情形与不变量见 `docs/design.md`；单份需求的落地形态见 `docs/arch/<slug>/final.md`。
 
 ### 4.1 一次 run 的完整时序
 
@@ -511,14 +511,14 @@ sequenceDiagram
 
 ## 附录：原章节去向
 
-本文的重构（2026-12）把实现现状类的章节移出——它们属于 `docs/design.md` 与 `docs/design-final/`。
+本文的重构（2026-12）把实现现状类的章节移出——它们属于 `docs/design.md` 与各需求的 `final.md`。
 
 | 原章节 | 现在在哪 |
 |---|---|
 | 生命周期策略（消费者消失后的策略） | `docs/design.md` §11.3 |
 | 事件信道的两条路径与死锁雷区 | 图见 §4.2；不变量见 `docs/design.md` §11.1 |
 | 三种入口模式、`/new` 换 Wiring | `docs/design.md` §13.1、§13.2 |
-| 会话落盘与恢复 | `docs/design-final/runtime-resume.md`、`session-default-new.md`、`session-append-only.md` |
-| 输出与诊断三分 | `docs/design-final/coding-agent-tui.md` §7 |
-| `ys-tui-coding` 形态与命令表 | `docs/design-final/coding-agent-tui.md` §5、§6 |
+| 会话落盘与恢复 | `docs/arch/runtime-resume/final.md`、`session-default-new.md`、`session-append-only.md` |
+| 输出与诊断三分 | `docs/arch/coding-agent-tui/final.md` §7 |
+| `ys-tui-coding` 形态与命令表 | `docs/arch/coding-agent-tui/final.md` §5、§6 |
 | 附录：测试分层 | `docs/design.md` §12（测试契约与替身表） |

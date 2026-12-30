@@ -188,7 +188,7 @@ C2 不 append（防会话膨胀）、成本控制（用户猜错间隔后不至�
 - [x] ~~**Q2 判据层的去留**~~ **已决（ADR-0073）**：彻底删除（`LoopState.last_head` /
       `should_tick` / `Request::Loop` 的拒绝分支）。保留为未文档化开关的方案被明确否决（未采纳方案③）。
 - [ ] **Q3 空回合的成本是否可接受**：每次 tick 都至少是“系统提示 + 工具表 + 会话历史”的
-      input token（本仓系统提示规模见 `docs/design-final/skills.md:244-260`，able 级千 token）。
+      input token（本仓系统提示规模见 `docs/arch/skills/final.md:244-260`，able 级千 token）。
       若用户给一个很短间隔（如 `30s`），这条开销会显着高于“省下来的那次不跑”。
       —— 是否需要对**间隔下限**做限制？（当前解析层无下限，`app_loop.rs:924` 只校验 secs）
       **仍开放**：ADR-0073 已判定该成本为**用户责任**（间隔由用户显式给出），

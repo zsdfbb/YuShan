@@ -12,7 +12,7 @@
 - `apps/ys-agent/src/help.rs`：`HELP_TEXT` 静态常量 + `help_text()`，拼出 `--help` 全文（用法 / 公共 flag / 配置 / TUI 斜杠命令 / 示例）；`--help` / `-h` / `help` 三种触发都走这里。
 - `apps/ys-agent/README.md`：`CLI 参数` 节与 `worktree 子命令` 节是面向用户的参数文档。
 - `apps/ys-agent/tests/help_cli.rs`、`config_cli.rs`、`init_cli.rs`、`debug_log.rs`、`session_cli.rs`、`worktree_cli.rs` 等：以真二进制或 `parse_args` 验证参数行为。
-- `docs/design-final/coding-agent-tui.md`、`docs/design-final/worktree.md`、`docs/design-final/session-default-new.md`：as-built 设计对账点；`docs/reports/2026-12-22-cli-flag-parse-report.md` 记录了上一轮表驱动重构的验收合同。
+- `docs/arch/coding-agent-tui/final.md`、`docs/arch/worktree/final.md`、`docs/arch/session-default-new/final.md`：as-built 设计对账点；`docs/arch/cli-flag-parse/report.md` 记录了上一轮表驱动重构的验收合同。
 
 ### 核心抽象
 
@@ -37,7 +37,7 @@
 
 ## 约束
 
-- 技术：`FLAG_TABLE` 仍是唯一真值；简写不能另起一套解析分支，否则四个入口会再次分叉（见 `docs/reports/2026-12-22-cli-flag-parse-report.md` 的根因）。
+- 技术：`FLAG_TABLE` 仍是唯一真值；简写不能另起一套解析分支，否则四个入口会再次分叉（见 `docs/arch/cli-flag-parse/report.md` 的根因）。
 - 技术：`--help` 总行数有测试护栏（`help_cli.rs` 断言 40..=120 行）；`help.rs` 中 `--config <path>`、`--channel <name>`、`--model <name>` 等字面串被测试逐项断言。
 - 技术：函数长度 lint（≤100 代码行）与函数名 lint（非测试 fn ≤32 字符）对 `main.rs` 生效；`./scripts/par-test.sh` 是全量测试唯一入口。
 - 性能：无影响（启动期一次性解析）。

@@ -426,4 +426,4 @@ main.rs: 构造 backgrounds 的条件从「无条件」改为
   （`bg_output::render_completion`）与子 agent 的派发结果（`subagent::outcome_message`）都由
   harness 产生、用户没说过。角色若为 `Role::User`，`/resume` 回放会把它画成用户发言：
   回放时 `DeferredResult` 事件不存在，`replay_lines` 只看角色。线上仍映射成 `"user"`。
-  完整说明见 [`docs/design-final/coding-agent-tui.md`](../../design-final/coding-agent-tui.md) §20.8。
+  完整说明见 [`docs/arch/coding-agent-tui/final.md`](../coding-agent-tui/final.md) §20.8。

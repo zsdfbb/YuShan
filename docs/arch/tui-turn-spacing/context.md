@@ -122,7 +122,7 @@ AgentEvent::{ModelTextDelta / ToolCall / RunFinished …}   →  app.apply_event
 - 测试：新增 3 条（`test_user_gap_rows_before_each_user_but_not_the_first` /
   `test_user_gap_is_counted_in_scroll_math` / `test_rendered_screen_shows_blank_rows_above_second_user_line`），
   两条变异均被三个用例同时抓到（①`user_gap_rows` 恒返 0；②去掉 `has_visible_before` 判据）。
-- 文档回写：`docs/design-final/coding-agent-tui.md` §5、`docs/design.md` §12 测试矩阵「Coding Agent」行。
+- 文档回写：`docs/arch/coding-agent-tui/final.md` §5、`docs/design.md` §12 测试矩阵「Coding Agent」行。
 
 ## 后续建议
 

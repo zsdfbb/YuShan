@@ -56,7 +56,7 @@ accepted（2026-12-20，已实现：`roles::builtin("plan")`）· 原 proposed�
    是 `Err`；`<available_agents>` 也只看磁盘 ⇒ 渲染字节不变。
 5. **TUI 恒显示主 agent**：状态行 `agent <name>` 段与 `/status` 的 `agent` 行改为**恒渲染**
    （`current: None` 时填 `general`）；同步反转测试锚 `draw.rs:2922`、`commands.rs:2682` 与
-   `design-final/custom-agents.md` N9。
+   `docs/arch/custom-agents/final.md` N9。
 6. **`plan` 的 model / effort 继承**（`user > role > config`），不钉住。
 7. **不做**：~~`/plan` 命令~~（**2026-12-22 已补，见 [ADR-0090](0090-slash-plan.md)**）、模式方案
    （`ADR-0063` 仍 proposed）、磁盘角色 `sandbox` 键、`RoleCatalog`、收紧 `remember` / `todo` / `fetched` 落盘。

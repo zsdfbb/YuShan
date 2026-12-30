@@ -8,7 +8,7 @@
 > 本文只记录**现状基线、证据、约束与范围**，不做方案决策。方案交 `arch-design`。
 >
 > **与既有文档的关系**：`../subagent/`（ADR-0022）是派发能力的权威设计；
-> `../explore-speed/` 讨论探索成本；`docs/design-final/subagent-explore.md` 记录 `explore` 模式的
+> `../explore-speed/` 讨论探索成本；`docs/arch/subagent-explore/final.md` 记录 `explore` 模式的
 > as-built。**本文不覆盖上述任一份**，只处理「子 agent 跑多久、什么时候该收手」这一个横切问题。
 
 ---

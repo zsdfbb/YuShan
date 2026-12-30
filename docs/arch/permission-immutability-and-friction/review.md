@@ -4,7 +4,7 @@
 
 - 对象：`docs/arch/permission-immutability-and-friction/design.md`（429 行）+ `docs/principles.md` P1
 - 维度：全量，**安全为重点**（可行性 / 可维护性 / 可理解性 / 简洁性 / 性能与可靠性）
-- 来源：`design.md`、`context.md`、`docs/principles.md`、`docs/design-final/sandbox.md`，以及直接读代码与本地实测
+- 来源：`design.md`、`context.md`、`docs/principles.md`、`docs/arch/sandbox/final.md`，以及直接读代码与本地实测
 
 ## 结论先说
 

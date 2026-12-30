@@ -229,7 +229,7 @@ BasicLoop::run_turn(ctx)                        basic.rs:44
 - [ ] **Q5 「临时切换 vs 持久默认」语义**：现有 `/model` **每回合写 `state.json`**（`capabilities.rs:158-163`）。跨 provider 轻量切换若也写盘，是否要区分「本次对比（不写）」与「改默认（写）」？（CodeWhale 用 `/model save-default` 显式区分，`core.rs:416`）
 - [x] **Q6 与压缩配置工作（`skills-and-compaction` D5/D6）的顺序**：`context_window` 可配**已落地**；按模型设窗口是「本需求的 ⑦」还是「归压缩那条线」？（约束 5/13）
 - [ ] **Q7 是否需要按模型的 token/成本统计**（约束 11）？「多 provider 对比」若含成本对比，`TurnStats` 需按模型分桶。
-- [ ] **Q8 workflow 路线（B2）是否本轮做？** 它属 `extension-points.md` 的 **Follow-up（回合之间、系统发起）** 邻域，可能需要先有 follow-up 的承载（`docs/design-plans/completed/2026-09-15-follow-up.md`）。
+- [ ] **Q8 workflow 路线（B2）是否本轮做？** 它属 `extension-points.md` 的 **Follow-up（回合之间、系统发起）** 邻域，可能需要先有 follow-up 的承载（`docs/arch/follow-up/design-plan.md`）。
 
 ---
 

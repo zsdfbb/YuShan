@@ -65,7 +65,7 @@ Windows（PowerShell / cmd，不需要 WSL；需装 MSVC 链接器，缺时跑 `
 ```
 
 `--dry-run` 只看计划，`--uninstall` 只删二进制、不动 `~/.yushan`；升级用 `git pull && ./scripts/install.sh`，装齐两个二进制用 `./scripts/install.sh all`。
-Windows 侧对应 `install.cmd`（同名开关写 `-DryRun` / `-Uninstall` / `-Dest`），细节见 [`docs/design-final/windows.md`](docs/design-final/windows.md)。
+Windows 侧对应 `install.cmd`（同名开关写 `-DryRun` / `-Uninstall` / `-Dest`），细节见 [`docs/arch/windows/final.md`](docs/arch/windows/final.md)。
 
 首次启动在界面里输入 `/login` 选 provider 并填 key；不想开界面就 `ys-agent -p "这个项目是做什么的"`。配置在 `~/.yushan/config.toml`（0600），`ys-agent init` 可生成带注释的完整模板（已存在则只补缺失键）；消除环境变量直连，`--config <path>` 可换配置文件。
 
@@ -80,7 +80,7 @@ api_key = "sk-..."
 model = "deepseek-chat"
 ```
 
-各 provider 的端点与实测契约见 [`apps/ys-agent/README.md`](apps/ys-agent/README.md) 和 [`docs/design-final/`](docs/design-final/)。
+各 provider 的端点与实测契约见 [`apps/ys-agent/README.md`](apps/ys-agent/README.md) 和 [`docs/arch/`](docs/arch/) 下各需求的 `final.md`。
 
 `/model` 可以在下一次提问前换模型，从下一个提问生效；同一回合内不会中途换。
 
@@ -120,7 +120,7 @@ docs/        设计、决策记录、现状文档
 | 最高原则（P1 权限 / P2 组件化 / P3 省资源） | [`docs/principles.md`](docs/principles.md) |
 | 架构骨架（组件化 / 安全 / 资源控制 + 运行时主干） | [`docs/architecture.md`](docs/architecture.md) |
 | 设计契约与当前主要现实设计 | [`docs/design.md`](docs/design.md) |
-| 当前实现形态（含与设计的分歧） | [`docs/design-final/`](docs/design-final/) |
+| 当前实现形态（一个需求一份 `final.md`） | [`docs/arch/`](docs/arch/)（先读 [`docs/arch/README.md`](docs/arch/README.md)） |
 | 未完成项 | [`docs/TODO.md`](docs/TODO.md) |
 | 决策原因 / 贡献方式 | [`docs/adr/`](docs/adr/) / [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 

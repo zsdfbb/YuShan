@@ -325,7 +325,7 @@ graph TD
 | skill 正文（合入） | 7 步：确认树 → squash → 再审核 → fix commit → 完整门 → 推送 → 报告；带 `disable-model-invocation: true` | 新 | `.yushan/skills/pr-merge/SKILL.md` |
 | 流程说明 | 「一律 squash」+ 署名约定（原作者 `Author` / 维护者 `Co-authored-by`）+ 「合入由人发话」 | 改 | `CONTRIBUTING.md`（PR 合入与署名 一节） |
 | `.gitignore` | 加 `.yushan/memory/`（`remember project` 的落点，否则永远脏） | 改 | `.gitignore` |
-| as-built 指针 | 实际形态与本文的分歧 | 新 | `docs/design-final/pr-review-workflow.md` |
+| as-built 指针 | 实际形态与本文的分歧 | 新 | `docs/arch/pr-review-workflow/final.md` |
 
 依赖方向：`ys-tool` 不认识 git、不读盘；`adapters/tools-basic` 不认识 `worktree.rs`（它只认 trait）；
 `apps/ys-agent` 是唯一同时认识两者的一方 —— 与 `ApprovalHandler` 的接法同形（`crates/ys-tool/src/approval.rs:14`）。

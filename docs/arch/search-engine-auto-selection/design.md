@@ -249,4 +249,4 @@ call(query, limit, backend?)
 
 - `context.md` — 上下文与约束
 - `../../adr/0095-search-engine-cost-selection.md` — 本方案决策记录
-- `../../adr/0086-websearch-monthly-quota.md` — 月度配额与冷却（当时决策；当前形态见 `../../design-final/tools-web.md`）
+- `../../adr/0086-websearch-monthly-quota.md` — 月度配额与冷却（当时决策；当前形态见 `../tools-web/final.md`）

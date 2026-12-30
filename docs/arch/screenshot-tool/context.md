@@ -138,7 +138,7 @@ pub fn capture_image(&self) -> XCapResult<RgbaImage> { ... }
 
 | 场景 | 依据 |
 |---|---|
-| **TUI 渲染 bug** | 真实报告 `docs/reports/2026-10-28-tui-stream-tail-diagnosis.md` 的反馈回路是**复现测试**（`streaming_tail_settles_after_idle_frames`），判定手段是“修前 FAILED → 修后 ok + 两个变异变红”（该报告 §5），**全程没碰屏幕**。TUI 状态是字符网格，测试直接断言文本 —— 像素截图既慢又弱：能说“看着不对”，不能说“哪个字符错了” |
+| **TUI 渲染 bug** | 真实报告 `docs/arch/tui-stream-tail-diagnosis/note-tui-stream-tail-diagnosis.md` 的反馈回路是**复现测试**（`streaming_tail_settles_after_idle_frames`），判定手段是“修前 FAILED → 修后 ok + 两个变异变红”（该报告 §5），**全程没碰屏幕**。TUI 状态是字符网格，测试直接断言文本 —— 像素截图既慢又弱：能说“看着不对”，不能说“哪个字符错了” |
 | **e2e / bench** | `docs/reports/` 全库 grep `截图` / `screenshot` **零命中**。二者靠事件流、日志、token 数 |
 | **模型/协议层 bug** | `docs/TODO.md` 现存条目（前缀指纹锚、取消链路、压缩、effort 门控）全为协议/数据层，与画面无关 |
 

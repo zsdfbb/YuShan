@@ -30,7 +30,7 @@
 
 **术语**：`docs/CONTEXT.md`「workspace、工作目录与权限配置」｜
 **展开**：`docs/architecture.md` §2（强制点在哪）｜
-**现状缺口**：`docs/design-final/sandbox.md`「不变量」
+**现状缺口**：`docs/arch/sandbox/final.md`「不变量」
 
 ## P2 组件化：解耦 + 单向依赖
 
@@ -81,4 +81,4 @@
 **术语**：`docs/CONTEXT.md` 无专条（量度为 RSS）｜
 **展开**：`docs/architecture.md` §3（每项控制在结构上落在谁身上）｜
 **现状读数**：`README.md`「内存占用」｜
-**红线例**：`docs/design-final/bash-output-cap.md`（2 MiB 尾部收集）、`docs/design-final/task-latency-levers.md`（单条 ≤ 16 KiB）
+**红线例**：`docs/arch/bash-output-cap/final.md`（2 MiB 尾部收集）、`docs/arch/task-latency-levers/final.md`（单条 ≤ 16 KiB）

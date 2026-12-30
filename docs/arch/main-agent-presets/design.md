@@ -319,7 +319,7 @@ Config.current_agent (None = general)
 
 ### D7 TUI 恒显示当前主 agent
 
-改判据而不是加开关（用户要求「始终看到当前是哪个主 agent」）。`AgentView.current` 仍是 `Option<String>`（`None` = general，协议不变），只在渲染侧补 `general`。**代价**：`draw.rs:2922` 的 `agent_segment_absent_for_general`、`commands.rs:2682` 的 `status_text_shows_agent_only_when_not_general` 反向重写；**5 条精确宽度断言**（`draw.rs:2777` / `:2786-2794` / `:2809` / `:2980` / `:2955`）的期望串要插 `· agent general`；`docs/design-final/custom-agents.md` N9 同步改。
+改判据而不是加开关（用户要求「始终看到当前是哪个主 agent」）。`AgentView.current` 仍是 `Option<String>`（`None` = general，协议不变），只在渲染侧补 `general`。**代价**：`draw.rs:2922` 的 `agent_segment_absent_for_general`、`commands.rs:2682` 的 `status_text_shows_agent_only_when_not_general` 反向重写；**5 条精确宽度断言**（`draw.rs:2777` / `:2786-2794` / `:2809` / `:2980` / `:2955`）的期望串要插 `· agent general`；`docs/arch/custom-agents/final.md` N9 同步改。
 
 ### D8 `RoleDef.path` 复用为非磁盘 locator
 
@@ -348,5 +348,5 @@ Config.current_agent (None = general)
 
 - [`context.md`](./context.md) — 上下文、约束与 Q1–Q8 已澄清答复
 - [`../../adr/0085-builtin-plan-agent.md`](../../adr/0085-builtin-plan-agent.md) — 决策记录
-- [`../../design-final/custom-agents.md`](../../design-final/custom-agents.md) — 角色机制 as-built（N9 随本设计改）
+- [`../custom-agents/final.md`](../custom-agents/final.md) — 角色机制 as-built（N9 随本设计改）
 - [`../../../docs/adr/0063-plan-mode.md`](../../adr/0063-plan-mode.md) — 被否的另一条线（模式方案，已被 ADR-0085 取代）

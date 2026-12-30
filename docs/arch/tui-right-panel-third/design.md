@@ -362,7 +362,7 @@ ratatui 0.30，`Layout::vertical([Percentage(50), Percentage(50), Length(4)])` �
 
 **否决「让 loop 倒计时在侧栏里走字」**：若选它，唯一办法是把时刻真值（`next_at: Instant`）塞进
 `CodingView` 或加周期性重推 ⇒ 前者让 `CodingView: PartialEq` 每帧都不同（同 D2 的后果），后者违反
-「空闲期不引入周期工作」（ADR-0073，`docs/design-final/coding-agent-tui.md` 的红线）。**接受 R1**。
+「空闲期不引入周期工作」（ADR-0073，`docs/arch/coding-agent-tui/final.md` 的红线）。**接受 R1**。
 
 ---
 
@@ -396,4 +396,4 @@ ratatui 0.30，`Layout::vertical([Percentage(50), Percentage(50), Length(4)])` �
 - [`context.md`](context.md) — 上下文、约束与未澄清问题（本轮 Q1–Q8 的答案见 §1.5 与 §8）
 - [`docs/adr/0092-tui-right-panel-third-section.md`](../../adr/0092-tui-right-panel-third-section.md) — 决策记录
 - [`docs/arch/tui-right-panel/design.md`](../tui-right-panel/design.md) — 前一轮（两栏）的设计
-- [`docs/design-final/coding-agent-tui.md`](../../design-final/coding-agent-tui.md) §21 — 两栏 as-built
+- [`docs/arch/coding-agent-tui/final.md`](../coding-agent-tui/final.md) §21 — 两栏 as-built

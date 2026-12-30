@@ -17,9 +17,9 @@
 | 审批缝（已存在） | `ys_tool::ApprovalHandler`：`needs_approval(tool_name, &Value) -> bool` + `async request_approval(...) -> ApprovalDecision { Approved, Denied { reason } }`；`ApprovalChain` 串联多个审批器（`needs_approval` 取任一，`request_approval` 首个 `Denied` 一票否决并短路） | `crates/ys-tool/src/approval.rs:5-40`、`crates/ys-tool/src/approval.rs:43-72` |
 | 循环接线（已存在） | `BasicLoop::approve_tool_calls` 在工具执行前**串行**问审批；`needs_approval == false` 与 `Approved` 等价；`Denied` 不进 `pending`、不发 `ToolCall`/`RunResult` 事件，只在回喂消息里留 `is_error` | `crates/ys-loop/src/basic.rs:981-1010`；`approve_or_skip_repeated` 在重复批跳过时先于审批返回（`:970-978`），`truncation-guard` 分支内不读 `ctx.approval` |
 | 装配（已存在但未启用） | `AgentBuilder::approval(impl ApprovalHandler + 'static)`，`Agent` 在 build 期持有 `Option<Box<dyn ApprovalHandler>>`，`RuntimeContext.approval` 只是借用；两个生产装配点都装 `AutoApprove`（恒放行） | `crates/ys-runtime/src/builder.rs:55-56`、`crates/ys-runtime/src/agent.rs:57,112`、`apps/ys-agent/src/toolset.rs:496`、`apps/ys-agent/src/main.rs:1311` |
-| OS 沙箱（已存在，启动期静态） | `ys-seabox`（独立 crate，Linux Landlock+seccomp / macOS Seatbelt）；`adapters/tools-basic` 用 `Exec` 持有 `Option<Arc<ys_seabox::Sandbox>>`；`Sandbox` 是 `Send + Sync`，`Sandbox::from_config(SandboxConfig)` 可重复构造 | `crates/ys-seabox/src/lib.rs:826-862`、`adapters/tools-basic/src/launch.rs:251-363`、`docs/design-final/sandbox.md` |
+| OS 沙箱（已存在，启动期静态） | `ys-seabox`（独立 crate，Linux Landlock+seccomp / macOS Seatbelt）；`adapters/tools-basic` 用 `Exec` 持有 `Option<Arc<ys_seabox::Sandbox>>`；`Sandbox` 是 `Send + Sync`，`Sandbox::from_config(SandboxConfig)` 可重复构造 | `crates/ys-seabox/src/lib.rs:826-862`、`adapters/tools-basic/src/launch.rs:251-363`、`docs/arch/sandbox/final.md` |
 | 沙箱策略（启动期静态） | `resolve_policy(over, config)`：`over > config.toml 的 sandbox 键 > 默认 WorkspaceRw`，档位 `rw` / `ro` / `off`；`--no-sandbox` 传 `over = Some("off")`；只读内置角色 `plan` 恒 `ro`（压过 `--no-sandbox`）；每 workspace 装配期探测一次，之后 `Exec` 在 `app_loop` / 子 agent / `! command` 间共享 | `adapters/tools-basic/src/launch.rs:19-38,268-323`、`apps/ys-agent/src/assembly.rs:350-363`、`apps/ys-agent/src/roles.rs:40,96-100` |
-| 沙箱拒绝归因 | `bash.rs::with_denied_notice` 在 `classify_output` 判为 `Denied` 时向结果追加 `sandbox denied: …` 并提示用户改 `config.toml` 的 `sandbox = "rw"`（**当前唯一的「放宽」路径是改配置 + 重启**） | `adapters/tools-basic/src/bash.rs:262-280`、`docs/design-final/sandbox.md:93-96` |
+| 沙箱拒绝归因 | `bash.rs::with_denied_notice` 在 `classify_output` 判为 `Denied` 时向结果追加 `sandbox denied: …` 并提示用户改 `config.toml` 的 `sandbox = "rw"`（**当前唯一的「放宽」路径是改配置 + 重启**） | `adapters/tools-basic/src/bash.rs:262-280`、`docs/arch/sandbox/final.md:93-96` |
 | 协议信道（三条） | ① `Request`（UI → app，回合边界消费）/ ② `Boundary`（UI → `BasicLoop`，轮边界：`Steer` / `Abort`）/ ③ `Outbound<CodingView>`（app → UI）；`ys-protocol` 零 tokio | `crates/ys-protocol/src/request.rs:47-133`、`crates/ys-protocol/src/boundary.rs:8`、`crates/ys-tui-coding/src/lib.rs:10-30` |
 | TUI 线程模型 | `ys_tui_coding::run` 同步阻塞在**非 async 主线程**（内部用 `blocking_send`）；`app_loop::run` 在 tokio 线程上，回合内 `tokio::select!` 同时 poll `turn` / `sink_rx` / `boundary_rx` / 预算计时器；UI 已有 `ModalHost` 模态浮层（`Select` / `Text`）与 `Prompter` 抽象 | `apps/ys-agent/src/main.rs:2926-2969`、`apps/ys-agent/src/app_loop.rs:2340-2385`、`crates/ys-tui-coding/src/run.rs:588-860`、`crates/ys-tui-coding/src/draw.rs:995-1040` |
 
@@ -70,7 +70,7 @@ BasicLoop 审批点 / Exec spawn 前
   - `ApprovalHandler::request_approval` 是 `async fn`（ADR 决策，见 `docs/arch/coding-agent/adr-0005-infrastructure-approach.md`），且 `Agent` 无状态、审批器在 build 期持有。
   - 沙箱按进程生效、可重复构造；`--no-default-features` 下 `ys-seabox` 不在依赖图，`Exec` 是零字段 ZST，关闭态行为须逐字节不变。
   - `plan` 只读内置角色恒 `ro`，不能被动态 bypass 破坏（现有不变量，`assembly.rs:350-363` / `roles.rs:96-100`）。
-- **性能**：审批弹窗阻塞该工具调用（进而阻塞本轮），但不得阻塞 UI 输入渲染；沙箱重建按「授权状态变化」触发，不每命令重建（M8 不变量，`docs/design-final/sandbox.md:129`）。
+- **性能**：审批弹窗阻塞该工具调用（进而阻塞本轮），但不得阻塞 UI 输入渲染；沙箱重建按「授权状态变化」触发，不每命令重建（M8 不变量，`docs/arch/sandbox/final.md:129`）。
 - **演进**：默认行为（不启用动态授权时）应与当前完全一致；`ApprovalChain` 的一票否决与短路语义不能破坏；`config.toml` 未知段/键与注释保留、非法值只丢该条并记日志。
 - **组织**：`docs/design.md` §2「安全策略外置」与 `AGENTS.md`「不做安全」是硬约束；本需求属于**上层 `ys-agent` 的 UI/装配层能力**，核心库只提供接缝，不内置权限模型；新增代码须能对应 `docs/design.md` §12 测试矩阵，关键逻辑做变异测试。
 

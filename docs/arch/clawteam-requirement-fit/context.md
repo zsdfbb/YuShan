@@ -13,7 +13,7 @@
 | 3 | **按域名控网（出口代理三档）** | ⚠️ **部分**（仅 macOS 端口档） | macOS `NetAccess::{Deny, Loopback, Ports}`（`sbpl.rs:380-412`）；Linux 只有全断（`unshare-net`）或放通。**按域名**需新增代理进程机制 |
 | 4 | **内置文件工具收进边界（防软链绕过）** | ✅ **策略层可做**（现有 `allow` 过滤） | `apps/ys-agent/src/toolset.rs:271` 的按名 retain 就是「只给一组工具」；但 `write` / `read` / `edit` 自身**无越界校验**：`workspace.join(path)` 遇到绝对路径会直接逃逸（`write.rs:44`、`read.rs:84`、`edit.rs:919`） |
 | 5 | **改前零拷贝快照（APFS/副本）** | ❌ **无**，需新机制 | `ys-seabox` / `apps/ys-agent` 无快照、回滚相关代码（grep 仅命中后台任务 `snapshot()`，同名不同物） |
-| 6 | **Fail-Closed 开机自检（不过就锁死）** | ❌ **现在是降级直通** | `launch.rs` 的 `unavailable_hint` 是 hint + 裸跑；无自检阈值、无「禁止运行程序」状态。见 `docs/design-final/sandbox.md`「探测与降级」 |
+| 6 | **Fail-Closed 开机自检（不过就锁死）** | ❌ **现在是降级直通** | `launch.rs` 的 `unavailable_hint` 是 hint + 裸跑；无自检阈值、无「禁止运行程序」状态。见 `docs/arch/sandbox/final.md`「探测与降级」 |
 | 7 | **`.git` / `.claude` 只读（防埋钩子）** | ⚠️ **仅 macOS 可做**；Linux 做不了 carve-out | macOS：`with_mac_no_git_write` → SBPL `require-all` + `require-not subpath`（`sbpl.rs:254-290`，**一条规则内**嵌套，避免后写赢覆盖）。Linux：Landlock grant-only、**没有 deny 规则**，无法在已授 `{ws}:rw` 的子树里排除 `.git`（`linux/landlock.rs:141-195`） |
 | 8 | **凭据目录不可读（新增）** | ❌ **仅 macOS 有**；Linux 无 | `CREDENTIAL_PATHS` / `credential_paths` 只在 macOS 生效（Linux 侧 grep 零命中）；Linux 的 `/:ro` 全覆盖 ⇒ `~/.ssh` 可读。**同上一条同根**：Landlock 无法在 `/:ro` 里排除路径，只能拆白名单或明写做不到 |
 | 9 | **内核级资源上限（新增）** | ❌ **无** | `ys-seabox` 无 CPU / 内存 / 进程数 / 磁盘配额，只有超时与进程组杀（`config.rs:359` `with_timeout`） |
@@ -51,7 +51,7 @@
   - Windows 后端是**新平台实现**（AppContainer / 盘符映射 / 命名管道中转均无对应代码）；`ys-seabox` 是独立可发布 crate，新增平台与公开面变更须单独评估并记 CHANGELOG。
   - **Landlock 没有 deny 规则**（grant-only）⇒「工作区可写但 `.git` 只读」在 Linux 上无法用现有机制表达；只能靠「把可写根切细」或接受做不到（需设计决策）。
   - `write` / `read` / `edit` 目前**无路径越界校验**，ClawTeam 的「收起内置工具」在 YuShan 侧等价于 `allow` 过滤（现状：`allow = None` 全给）。
-  - 现有降级是 hint + 直通，改成 Fail-Closed 会改变默认体验，必须有配置开关且默认保持现行为（`docs/design-final/sandbox.md` 不变量）。
+  - 现有降级是 hint + 直通，改成 Fail-Closed 会改变默认体验，必须有配置开关且默认保持现行为（`docs/arch/sandbox/final.md` 不变量）。
   - feature 关闭态逐字节不变、`fp_tools` / `fp_parent` 两锚不动、不跨动态库边界传 trait object 等硬约束继续有效。
 - **性能**：按域名控网需常驻代理进程（新增长驻开销 + 启动依赖）；快照需要写入前 I/O（APFS clonefile 近零，Linux 无零拷贝等价需评估）；自检若为 40+ 项真跑会拉长启动。
 - **演进**：`--no-default-features` 通道、`scripts/par-test.sh` 的 feature 矩阵继续成立；`ys-seabox` 独立发布节奏。
@@ -88,4 +88,4 @@
 - 用 `arch-design` 做「策略统一来源 + 严格档位」的方案（承接 `enterprise-collab-security/context.md` 的 6 个未澄清问题）。
 - 需求 4 的越界校验可先用 `prototype` 验证「拒绝对路径 / `..`」对既有 830+ 用例的影响。
 - 第 8/9 行与第 4/6 行的「无快照 / 无资源上限 / Linux 无凭据拒绝」已同步记入 `docs/TODO.md`「沙箱与 OS 层隔离的缺口」一条。
-- 参考：`docs/design-final/sandbox.md`、`docs/adr/0080-seabox-feature-isolation.md`、`docs/adr/0096-security-as-optional-component.md`、`docs/arch/sandbox-scenario-positioning/context.md`、`crates/ys-seabox/README.md`、`crates/ys-seabox/CONTEXT.md`。
+- 参考：`docs/arch/sandbox/final.md`、`docs/adr/0080-seabox-feature-isolation.md`、`docs/adr/0096-security-as-optional-component.md`、`docs/arch/sandbox-scenario-positioning/context.md`、`crates/ys-seabox/README.md`、`crates/ys-seabox/CONTEXT.md`。

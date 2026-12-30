@@ -2,7 +2,7 @@
 
 **评审对象**：本次实现的两单元（U1 `crates/ys-tui-coding/src/draw.rs`、U2 `apps/ys-agent/src/{goal_state,app_loop}.rs`）
 **基线**：`1f754e93be17959b135584ae79f9a72c3a387775`（备份分支 `sw-backup/tui-right-panel-third`）
-**设计/TDR**：[`design.md`](design.md) · [`review.md`](review.md)（设计评审）· `docs/exec-plans/completed/2026-12-24-tui-right-panel-third.md`
+**设计/TDR**：[`design.md`](design.md) · [`review.md`](review.md)（设计评审）· `docs/arch/tui-right-panel-third/exec-plan.md`
 **复核方式**：strata 本地模型（`strata/qwen4-35b-a3b-compact`）派独立 agent 复核 + orchestrator 补核 3 项
 **日期**：2026-12-24
 
@@ -31,8 +31,8 @@
 ### P1
 
 - **P1-1 `docs/design-plans` 与 `docs/exec-plans` 里的验证命令是假绿**
-  （`docs/design-plans/completed/2026-12-24-tui-right-panel-third.md:40,82`、
-  `docs/exec-plans/completed/2026-12-24-tui-right-panel-third.md:42`）：
+  （`docs/arch/tui-right-panel-third/design-plan.md:40,82`、
+  `docs/arch/tui-right-panel-third/exec-plan.md:42`）：
   `./scripts/par-test.sh -p ys-tui-coding` 的 `-p` 落进 `par-test.sh` 的 `*)` 分支
   （`scripts/par-test.sh:72`），把第一个位置参数当并行度。实测 `xargs -P "ys-tui-coding"`
   报「数值无效」⇒ **一个测试二进制都没跑**，`$FAILED` 为空 ⇒ 脚本照样打印
@@ -61,7 +61,7 @@
 - **P2-4 `view.rs:221` 的 `PANEL_RUNNING_MAX` 注释口径未改**：
   仍写「40 行屏每栏约 19 行」，实际三格下 40 行终端（侧栏区 36）内区 14 行（见 `design.md` R5）。
   值 8 不变、仍成立（8+1 ≤ 14）。属 Phase 4 待办。
-- **P2-5 `docs/design-final/coding-agent-tui.md` §21 的 as-built 未更新**（Phase 4 待办）。
+- **P2-5 `docs/arch/coding-agent-tui/final.md` §21 的 as-built 未更新**（Phase 4 待办）。
 
 ---
 
@@ -117,7 +117,7 @@
 
 ## Phase 4 / 5 待办（本报告不代做）
 
-1. 更新 `docs/design-final/coding-agent-tui.md` §21（形态表 + §21.4 三格切分 + 新增 §21.12 第三格）。
+1. 更新 `docs/arch/coding-agent-tui/final.md` §21（形态表 + §21.4 三格切分 + 新增 §21.12 第三格）。
 2. 改 `crates/ys-tui-coding/src/view.rs:221` 的 `PANEL_RUNNING_MAX` 注释口径（值不变）。
 3. 修 `design.md:285` 的尺寸表（补 `7` 或写实）、`design.md:301` 的变异靶（`Length(6)`）、
    以及两份 plan 里 `par-test.sh -p` 的假绿命令（P1-1 / P2-1 / P2-2）。

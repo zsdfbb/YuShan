@@ -67,7 +67,7 @@
 
 - **`MemorySession`**（`crates/ys-session/src/`）：名字像记忆，实际是**内存会话**，与长期记忆无关
   （`docs/architecture.md:913`）。
-- **压缩（`ys-loop::compact`）**：压缩是**丢信息的**动作（`docs/design-final/compaction.md`：
+- **压缩（`ys-loop::compact`）**：压缩是**丢信息的**动作（`docs/arch/compaction/final.md`：
   触发 85%、保留 1~10%），不能当记忆的写入源 —— 它的产物是给**同一个会话**续命的摘要，
   且刻意「不描述压缩机器」。把压缩产物当长期记忆 = 把有损摘要反复摘要。
 - **会话 JSONL 本身**（`~/.yushan/sessions/`）：它是 append-only 且可分文件，但

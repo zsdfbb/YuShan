@@ -67,4 +67,4 @@ accepted（2026-10-13）
 
 - `crates/ys-tui-coding/src/events.rs` — 模块文档「换行键」一节记同一结论；`test_ctrl_j_inserts_newline_not_submit` 钉住行为
 - [ADR-0035](./0035-truncation-continuation.md) / [ADR-0036](./0036-no-artificial-output-cap.md) — 同期相邻改动（同属一次排查会话）
-- `docs/design-final/coding-agent-tui.md` — 输入区 as-built
+- `docs/arch/coding-agent-tui/final.md` — 输入区 as-built

@@ -2,7 +2,7 @@
 
 > 性质：arch-explore 产出（需求澄清阶段）。
 > 日期：2026-12-20
-> 关联：ADR-0083（websearch 进 config.json）、ADR-0081、`docs/design-final/coding-agent-tui.md` §11 / §21
+> 关联：ADR-0083（websearch 进 config.json）、ADR-0081、`docs/arch/coding-agent-tui/final.md` §11 / §21
 
 ## 概述
 

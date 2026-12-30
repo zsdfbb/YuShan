@@ -56,4 +56,4 @@ accepted（2026-10-19）
 ## 参考
 
 - [`0033-runtime-resume-command.md`](./0033-runtime-resume-command.md) — resume 的状态切换与出站顺序
-- [`../design-final/runtime-resume.md`](../design-final/runtime-resume.md) — as-built 与测试钉子
+- [`../arch/runtime-resume/final.md`](../arch/runtime-resume/final.md) — as-built 与测试钉子

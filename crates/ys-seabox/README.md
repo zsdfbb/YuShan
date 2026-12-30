@@ -48,7 +48,7 @@ Agent 会代表用户频繁执行 shell 命令、修改文件、运行构建。�
 
 > Windows 后端的已知缺口：无凭据拒绝清单（`WindowsConfig.credential_paths` 有字段但不生效）、
 > 无按端口控网、`sandbox_applicable()` 在 Windows 上仍恒 `false`、`--windows-*` 只有库 API、
-> 无平台互斥检查。详见仓内 `docs/design-final/windows.md` §3.2。
+> 无平台互斥检查。详见仓内 `docs/arch/windows/final.md` §3.2。
 
 > Seatbelt / `sandbox-exec` 自 macOS 10.5 起就存在，但本项目**仅在 27.0.1 / arm64 上实测过**；
 > 更旧版本未验证，不在此承诺。

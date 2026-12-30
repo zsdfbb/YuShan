@@ -95,7 +95,7 @@ config.cwd
     YuShan 只做**用户侧**能力，模型侧不进方案空间（用户 2026-10-14 定）。
 - **性能 / 成本**
   - 重建本身便宜（`probe_cache` 按 `(workspace, 策略)` 缓存，`assembly.rs:96`）；模型缓存清空，
-    仅一次轻量重建（`docs/design-final/worktree.md:111`）。
+    仅一次轻量重建（`docs/arch/worktree/final.md:111`）。
   - `/cd` 若进斜杠命令表，**不进**模型可见的工具面 ⇒ 不花稳定前缀 token。
 - **演进**
   - 真要落地必须同步：`SessionMeta.workspace` 写穿、`WorktreeHandle` 记录语义（`/cd` 到非 worktree 目录
@@ -372,7 +372,7 @@ pi **也保留了**「模型仍可能 cd」这个问题 —— 它没有禁令�
 **先排除送达问题**：system prompt 确实作为 `messages[0]` 的 `role:"system"` 发出
 （`adapters/model-openai-compatible/src/lib.rs:782-785`）；`prompt.rs:69` 恒追加该行
 （无 `SYSTEM.md` 短路）；`opencode-go` 网关只要求一个会话头、**不改写内容**
-（`docs/design-final/opencode-go.md`）。⇒ **不是「没告诉它」**。
+（`docs/arch/opencode-go/final.md`）。⇒ **不是「没告诉它」**。
 
 四条原因，按解释力排序：
 

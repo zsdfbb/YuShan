@@ -290,7 +290,7 @@ stat 文件大小 len
 
 ### D5 后台输出与错误响应体改有界读
 
-**否决「给 `read.rs:86` 的整文件读也加限制」**：`read` 读的是用户自己的文件，且可见语义受 `docs/design-final/tool-result-recoverability.md` 约束（截断通知 + 续读指针）。后台输出那条不同：它**今天就已经被限制在 2 MiB**（`background.rs:224`），所以有界读不改任何已有上限，只是不再读整份。
+**否决「给 `read.rs:86` 的整文件读也加限制」**：`read` 读的是用户自己的文件，且可见语义受 `docs/arch/tool-result-recoverability/final.md` 约束（截断通知 + 续读指针）。后台输出那条不同：它**今天就已经被限制在 2 MiB**（`background.rs:224`），所以有界读不改任何已有上限，只是不再读整份。
 
 ### D6 压缩 / `translate_request` 的瞬时峰值不动
 
@@ -319,5 +319,5 @@ stat 文件大小 len
 
 - `context.md` — 上下文与约束（本轮）
 - `../../adr/0089-memory-footprint-single-copy.md` — 决策记录
-- `../../design-final/coding-agent-tui.md:531`（M14）— 缓存键与节流不变量
-- `../../design-final/tool-result-recoverability.md` — 截断通知与续读指针
+- `../coding-agent-tui/final.md:531`（M14）— 缓存键与节流不变量
+- `../tool-result-recoverability/final.md` — 截断通知与续读指针

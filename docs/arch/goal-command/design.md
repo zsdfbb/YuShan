@@ -421,7 +421,7 @@ pub(crate) fn advance(
 
 | 量 | 值 | 来源 |
 |---|---|---|
-| 输入单价 | 200 回合 × 39k ≈ **7.8M input** | 实测会话规模（`docs/design-final/skills.md` 同量级） |
+| 输入单价 | 200 回合 × 39k ≈ **7.8M input** | 实测会话规模（`docs/arch/skills/final.md` 同量级） |
 | 缓存命中率 | 大部分命中（系统提示 + 工具表前缀不变） | 未实测，**只能给区间** |
 | **每回合的轮数（round）** | **无上界** | `config.max_rounds()` 生产默认 **`u32::MAX`**（`config.rs:435`，`resolve_limits` 于 `main.rs:1273`） |
 | 回合级墙钟 | 48 h（每回合重算） | `max_turn_duration()`，`config.rs:441-443` |

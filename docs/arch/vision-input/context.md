@@ -198,7 +198,7 @@ Ctrl+V 剪贴板）都落到**纯字符串插入输入框**（`crates/ys-tui-cod
     `{"ToolUse":{...}}`），新增变体不得改变既有变体的字节形态。
   - **provider 门控已是成熟模式**：`ProviderCompat`（`adapters/model-openai-compatible/src/compat.rs`）
     的两层门控（provider 级能力位 + 模型 id 可识别性）可直接照搬，
-    结构见 `docs/design-final/effort.md` §3 —— 如 `supports_effort()` / `effort_for()`
+    结构见 `docs/arch/effort/final.md` §3 —— 如 `supports_effort()` / `effort_for()`
     的「门控只在一处判」不变量。
   - **模型级门控的现实**：DeepSeek 的图像能力绑在 `deepseek-flash` 上（旧名
     `deepseek-v4-flash-vision-exp` 已下线但请求仍被承接）。目录来自 `/v1/models`

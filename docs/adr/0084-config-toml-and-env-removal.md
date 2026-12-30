@@ -71,8 +71,8 @@ accepted（2026-12-20）
   `adapters/tools-basic/src/{background,bash,launch}.rs`、`crates/ys-tool/src/truncate.rs`、
   `apps/weixin-channel/src/{config,bridge,main}.rs` 与 `turn/{argv,mod}.rs`。
 - 文档：`AGENTS.md`（env 清单与 `config.json` 表述）、`README.md`、`apps/ys-agent/README.md`、
-  `apps/ys-agent/src/help.rs`（`--help` 的 env 段改配置文件段）、`docs/design-final/coding-agent-tui.md` §11、
-  `docs/design-final/tools-web.md`、`docs/design-final/ys-weixin-channel.md`。
+  `apps/ys-agent/src/help.rs`（`--help` 的 env 段改配置文件段）、`docs/arch/coding-agent-tui/final.md` §11、
+  `docs/arch/tools-web/final.md`、`docs/arch/ys-weixin-channel/final.md`。
 - 测试：`EnvRestore`/`env_lock` 涉及约 20 个文件；e2e 靠 env 供凭证的用例改 `--config`；新增「env 失效」反证用例。
 - ADR-0083 的「websearch 在 config.json」这条由本文取代（格式与可写性）；其「删搜索 env」的决策不变。
 

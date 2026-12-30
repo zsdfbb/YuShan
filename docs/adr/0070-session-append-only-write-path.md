@@ -86,7 +86,7 @@ meta 在首行是唯一能保持 `append` 完全 O(1) 的布局（首行一旦�
 
 ## 关联
 
-- [session-append-only.md](../design-final/session-append-only.md) — **当前形态以它为准**
-- [2026-11-04-session-append-only-report.md](../reports/2026-11-04-session-append-only-report.md) — 验证与变异实测
-- [design-plans/2026-11-04-session-append-only.md](../design-plans/completed/2026-11-04-session-append-only.md) — 设计计划
+- [session-append-only.md](../arch/session-append-only/final.md) — **当前形态以它为准**
+- [2026-11-04-session-append-only-report.md](../arch/session-append-only/report.md) — 验证与变异实测
+- [docs/arch/session-append-only/design-plan.md](../arch/session-append-only/design-plan.md) — 设计计划
 - ADR-0026 — 会话 meta 落首行（本 ADR 的布局前提）

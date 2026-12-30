@@ -2,7 +2,7 @@
 
 ## 状态
 
-accepted（2026-10-12，已实现：见 `docs/design-final/turn-output-and-feedback.md`）
+accepted（2026-10-12，已实现：见 `docs/arch/turn-output-and-feedback/final.md`）
 
 ## 上下文
 

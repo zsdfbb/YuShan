@@ -2,7 +2,7 @@
 
 > 本地 ADR（`docs/arch/*/adr-*.md` 体例，不占全局编号；原标题的 `001` 曾与 [ADR-0001](../../adr/0001-tool-failure-dual-channel.md) 撞号）。
 
-- **状态**：accepted（2026-11-10，已实现：见 `docs/design-final/headless-worker-contract.md`）
+- **状态**：accepted（2026-11-10，已实现：见 `docs/arch/headless-worker-contract/final.md`）
 - **日期**：2026-11-10
 - **相关**：ADR-0010（Agent 无状态）、ADR-0013（取消即消息）、ADR-0049（终局答案边界拉取）
 - **上下文**：[`context.md`](./context.md)
@@ -120,7 +120,7 @@
 - **`-p` 契约不变**：stdout 仍只放正文 —— 新行只写在 `run_json_mode`，
   不进两个模式共用的 `consume_events`。
 - **退出码表是行为变更**：`README.md:267-275` 与
-  `docs/design-final/turn-output-and-feedback.md:48` 需同步。
+  `docs/arch/turn-output-and-feedback/final.md:48` 需同步。
 - **`crates/` 下零改动**：不碰 `AgentEvent` / `Envelope` / 工具表 / 系统提示词
   ⇒ `toolset.rs:813` 的字节锚不受影响。
 - **新增一个依赖 feature**：tokio `signal`。

@@ -165,7 +165,7 @@ design 说「流式拖选最坏 10 次/秒全量（受 `RENDER_THROTTLE = 100ms`
 `layout` 存 `memo.lines`（`Vec<Line>`），`GlyphGrid.slots` 存 `Buffer`（30×100 格 × 40 B
 ≈ 120 KB）。design §2.5 引了 120 KB，但没说明「同一屏字形存两份」。
 
-诚实记录即可（`docs/design-final/coding-agent-tui.md` §18.6 已有同型条目「渲染行内存 ×2」）。
+诚实记录即可（`docs/arch/coding-agent-tui/final.md` §18.6 已有同型条目「渲染行内存 ×2」）。
 **不改设计**，但应加一行：`GlyphGrid` 在 `Phase::Idle` 时释放（design §2.3 第 9 条已写，
 只是没说这是为了控内存）。
 

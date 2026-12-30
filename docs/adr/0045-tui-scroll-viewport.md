@@ -107,4 +107,4 @@ accepted（2026-10-21）
 | 新键位 | `events.rs` `test_ctrl_arrows_and_home_end_jump_to_ends` / `test_end_jumps_to_latest_but_bare_home_stays_in_input` |
 
 真实终端的观感（≥100 KiB 长回答下翻页是否跟手）仍需人工确认 ——
-见 `docs/design-final/coding-agent-tui.md` §10 的 `MANUAL_ACK` 清单。
+见 `docs/arch/coding-agent-tui/final.md` §10 的 `MANUAL_ACK` 清单。

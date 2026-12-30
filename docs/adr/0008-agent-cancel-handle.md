@@ -3,7 +3,7 @@
 > **已作废（2026-09-14）**：`CancelToken` 与 `Agent::cancel_handle()` 已随路线 B 一并移除——
 > 取消不再是跨线程原子，而是 `Boundary` 信道上的一条有序消息（`Boundary::Abort`）。
 > 见 [ADR-0013](0013-cancel-token-removal-boundary-source.md) 与
-> [`docs/design-final/coding-agent-tui.md`](../design-final/coding-agent-tui.md)。
+> [`docs/arch/coding-agent-tui/final.md`](../arch/coding-agent-tui/final.md)。
 > 本文件仅作历史留档。
 
 ## 状态

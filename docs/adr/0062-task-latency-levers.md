@@ -5,7 +5,7 @@
 
 ## Status
 
-accepted (partial)（2026-10-29；第一刀 A1–A7 已实现，见 `docs/design-final/task-latency-levers.md`；第二刀 `batch` 未做）；A3 / A4 于 2026-10-30 按实测返工（见「实测后的修订」）。
+accepted (partial)（2026-10-29；第一刀 A1–A7 已实现，见 `docs/arch/task-latency-levers/final.md`；第二刀 `batch` 未做）；A3 / A4 于 2026-10-30 按实测返工（见「实测后的修订」）。
 设计见 `docs/arch/task-latency-optimization/design.md`。
 **出口已收窄**（2026-11-02，ADR-0067）：读数行只落 debug / bench，`-p` / `--json`
 与 TUI transcript 都不打印，TUI 状态行改为 locale 钟点 + 会话时长。
@@ -163,7 +163,7 @@ accepted (partial)（2026-10-29；第一刀 A1–A7 已实现，见 `docs/design
 
 首轮三臂基准（原始基线 / 本期改动 + 旧提示词 / 本期改动 + 新脚本指引，各提示 3 次）推翻了两项
 设计假设，完整数据见
-[`docs/reports/2026-10-30-task-latency-first-knife-report.md`](../reports/2026-10-30-task-latency-first-knife-report.md)。
+[`docs/arch/task-latency-first-knife/report.md`](../arch/task-latency-first-knife/report.md)。
 
 ### A4 原判据实测无效 ⇒ 改为累计 + `tpr` 过滤
 

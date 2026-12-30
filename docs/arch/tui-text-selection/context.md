@@ -142,7 +142,7 @@ crossterm Event::Mouse / Event::Key
    本需求再变一次（有选区 ⇒ 能过滤字形）。该节四条决定（去左右竖线 / 表格保留框线 /
    代码块无 gutter / 引用列表保持 `> ` `- `）在「应用内选区」下**仍应保留**：过滤字形是
    应用可以做的，但保留可读性优先。
-4. `docs/design-final/coding-agent-tui.md` §18.4（键位）/ §18.6（已知缺口）需回写。
+4. `docs/arch/coding-agent-tui/final.md` §18.4（键位）/ §18.6（已知缺口）需回写。
 
 ### 组织约束
 
@@ -240,7 +240,7 @@ M1 复制屏幕字形 ⇒ **完全继承上述行为**。若需要 Markdown 原�
       均写「复制最后一条回复（v1：写进对话区，手动选中）」）。实际实现早已走 OSC 52，
       且未说明复制的是 **Markdown 原文**。→ 改为「复制最后一条回复的 Markdown 原文到系统剪贴板」。
 - [ ] ADR-0030 / ADR-0050 / `docs/arch/tui-markdown-render/design.md` §2.8 /
-      `docs/design-final/coding-agent-tui.md` §18.4・§18.6 的回写（见「演进约束」）。
+      `docs/arch/coding-agent-tui/final.md` §18.4・§18.6 的回写（见「演进约束」）。
 
 ## 后续建议
 

@@ -1490,7 +1490,7 @@ mod tests {
     fn budget_is_a_mechanism_not_a_config_key() {
         assert_eq!(PROJECT_CONTEXT_BUDGET_BYTES, 16384);
         let src = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design-final/config-toml.md"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/arch/config-toml/final.md"),
         )
         .unwrap();
         assert!(

@@ -19,7 +19,7 @@
 | `adapters/tools-basic/src/launch.rs:713-726` | `build_config` 对第三平台 `bail!` |
 
 四处一致：**Windows ⇒ 沙箱不存在 ⇒ `Exec` 降级直通 + 启动期一行提示**（`launch.rs:600-607`
-的 `unavailable_hint`）。这是 `docs/design-final/windows.md:116,219` 记录的 as-built 行为。
+的 `unavailable_hint`）。这是 `docs/arch/windows/final.md:116,219` 记录的 as-built 行为。
 
 ### 核心抽象与「Windows 缺什么」
 
@@ -65,7 +65,7 @@
     `#[non_exhaustive]`，新增变体/字段都是 breaking（`README.md:119-122` 已有同类先例）。
   - 加了第三个后端后 `cfg` 组合从 2 变 3：`child` 模块（整篇 unix-only）、`SandboxImpl::execute`
     默认实现、`SandboxChild::take_std*`、`launch.rs` 的 `AsyncPipe` 都要再分一次。
-  - `default-features = false` 下 `ys-seabox` 不进依赖图、`Exec` 是零字段 ZST（`design-final/sandbox.md:14`）；
+  - `default-features = false` 下 `ys-seabox` 不进依赖图、`Exec` 是零字段 ZST（`docs/arch/sandbox/final.md:14`）；
     Windows 后端不得破坏这条。
   - 关闭态行为须**逐字节不变**；`--no-default-features` 构建仍不得引入 `ys-seabox`。
   - 现有不变量：能力探测失败是**降级直通**（不 fail-closed），`docs/TODO.md` 的沙箱缺口条目 ② 已把
@@ -122,6 +122,6 @@
 - 先回答上面的未澄清问题，再进 `arch-design`：本文件只界定事实与选项，不定选型。
 - 建议在 `arch-design` 里把「读写语义」「stdio 面」「降级路径」三件事定死，因为它们各自改公开面，
   且各自都能单独成为一条 ADR 的理由。
-- 参考：`docs/design-final/windows.md`（Windows 适配 as-built）、`docs/design-final/sandbox.md`（seabox 接入 as-built）、
+- 参考：`docs/arch/windows/final.md`（Windows 适配 as-built）、`docs/arch/sandbox/final.md`（seabox 接入 as-built）、
   `crates/ys-seabox/CONTEXT.md`、`docs/adr/0080-seabox-feature-isolation.md`、
   `docs/adr/0096-security-as-optional-component.md`、`docs/arch/clawteam-requirement-fit/context.md:11`。

@@ -95,7 +95,7 @@ apps/ys-agent           接线器（app_loop / capabilities / wiring / sessions 
 
 | 出处 | 原文 | 冲突点 |
 |---|---|---|
-| `docs/design-final/coding-agent-tui.md:253` | 「竖直方向归聊天（`Up/Down/PageUp/PageDown`）」 | **已改为**：`↑↓` 归历史，滚动让给 `PageUp/PageDown` 与 `Ctrl+↑↓` |
+| `docs/arch/coding-agent-tui/final.md:253` | 「竖直方向归聊天（`Up/Down/PageUp/PageDown`）」 | **已改为**：`↑↓` 归历史，滚动让给 `PageUp/PageDown` 与 `Ctrl+↑↓` |
 | `crates/ys-tui-coding/src/events.rs:24`（模块文档表） | `Up`/`Down`/`PageUp`/`PageDown` = **聊天滚动** | **已改为**：`↑` 取历史（历史为空才回落滚动），`Down` 仅浏览态内归历史 |
 | `docs/arch/tui-resident-status/improvements-p1-p2-p3.md:197,273` | 「13. 输入历史（↑/↓）… **rustyline**」 | 旧提案绑死 rustyline（已随 `645e339` 删除） |
 | `docs/arch/gap-closure/context.md:524`（Q7） | 「rustyline 是否替换 ratatui …… 本轮已决定**先不动**」 | 待决方向，未被采纳 |
@@ -157,6 +157,6 @@ apps/ys-agent           接线器（app_loop / capabilities / wiring / sessions 
 
 - 用 `arch-design` 做方案设计，重点裁决 **Q4（键位冲突）** 与 **Q8（归属层）** —— 二者决定是否触到
   `ys-protocol` / 既有键位 as-built 文档。
-- ~~若采纳键位改动，需同步更新 `docs/design-final/coding-agent-tui.md:253` 与 `events.rs` 模块文档表。~~
+- ~~若采纳键位改动，需同步更新 `docs/arch/coding-agent-tui/final.md:253` 与 `events.rs` 模块文档表。~~
   **已随 Q4 裁决完成**（`↑↓` 归历史、`PageUp/PageDown` + `Ctrl+↑↓` 归滚动）。
 - 若落盘形态未定，可先做**进程内 + 注入式存储 trait** 的最小版（`prototype`），验证翻历史的手感后再定持久化。

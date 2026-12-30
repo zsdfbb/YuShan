@@ -5,7 +5,7 @@
 > （`StopReason::NoOutput`），并声明了**顺序依赖**：传输层空（本文管辖，应为 `Err`）在该上游落地前
 > 也会先显示为 `NoOutput`，待本文落地后由其接管成 `RunFailed`。
 
-> **2026-12-15 更新**：缺口 2（200 + 非 SSE 响应体）已落地 —— 适配器在 200 分支校验 Content-Type，非 SSE 报 Provider 错（Fatal、不重试）；as-built 见 `docs/design-final/non-sse-response-error.md`。
+> **2026-12-15 更新**：缺口 2（200 + 非 SSE 响应体）已落地 —— 适配器在 200 分支校验 Content-Type，非 SSE 报 Provider 错（Fatal、不重试）；as-built 见 `docs/arch/non-sse-response-error/final.md`。
 
 ## 概述
 

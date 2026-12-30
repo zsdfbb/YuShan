@@ -146,7 +146,7 @@ app 侧：stats.record(&result.usage)                    app_loop.rs:514 / main.
   - `RunFinished.usage` 的 JSON 形态有逐字节断言（`apps/ys-agent/src/main.rs:5835`、
     `:5843`：`reasoning_tokens: None` 时该键**不出现**）。P0-3 **不得**改变该字段的含义，
     否则破坏既有消费者与这些断言。
-  - `docs/design-final/skills.md:244` 的 R8 对账（真实/估算 = 0.704）以 `Usage.input_tokens`
+  - `docs/arch/skills/final.md:244` 的 R8 对账（真实/估算 = 0.704）以 `Usage.input_tokens`
     为基准实测。**P0-1 若选「input 不含缓存」，该标定即失效**，须重跑
     `e2e_skills`（`cargo test -p ys-agent --test e2e_skills -- --ignored`）。
   - `meta.json` 的 `input_tokens` 是**跨会话播种值**（`main.rs:1254-1262` → `seed_stats`）。
@@ -244,7 +244,7 @@ app 侧：stats.record(&result.usage)                    app_loop.rs:514 / main.
 
 - [ ] **P0-1 选 A 还是 B？** 倾向 **B**（`input_tokens` 保持「含缓存总量」）：
       改动只落在注释与展示层，不触碰适配器、`meta.json` 播种口径、
-      以及 `docs/design-final/skills.md:244` 的 R8 标定。选 A 则上述三处都要重跑 / 迁移。
+      以及 `docs/arch/skills/final.md:244` 的 R8 标定。选 A 则上述三处都要重跑 / 迁移。
       **待用户确认。**
 - [ ] **缓存两字段是否也改 `Option<u32>`？** 与 A/B 正交，但两者一起做能省一次格式变动。
       若只做展示、不做 `Option`，则「未上报」只能靠「两字段皆 0 且 input > 0」推断 ——

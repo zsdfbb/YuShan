@@ -1,7 +1,7 @@
 # task-latency-optimization — 架构上下文与优化方案
 
 - **日期**：2026-10-29
-- **性质**：arch-explore 产出。基于 `docs/reports/2026-10-29-task-latency-analysis.md`
+- **性质**：arch-explore 产出。基于 `docs/arch/task-latency-analysis/note-task-latency-analysis.md`
   的测量，界定「让同一任务更快完成」的需求范围、约束与候选杠杆。
   具体机制设计与取舍留给 `arch-design`。
 - **已确认的取舍**（用户 2026-10-29 回答）：

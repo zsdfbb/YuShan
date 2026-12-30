@@ -35,7 +35,7 @@ accepted（2026-09-23）
 
 ### 3. 推进：follow-up 判据换成「有未完成项」，五道护栏
 
-- **判据**：`store.has_open_items()`。它**取代** [`design-plans/completed/2026-09-15-follow-up.md`](../design-plans/completed/2026-09-15-follow-up.md) §3.2 的 git HEAD 对比作为**todo 的推进判据** —— 后者是为「commit 后同步文档」设的，与 todo 无关。
+- **判据**：`store.has_open_items()`。它**取代** [`docs/arch/follow-up/design-plan.md`](../arch/follow-up/design-plan.md) §3.2 的 git HEAD 对比作为**todo 的推进判据** —— 后者是为「commit 后同步文档」设的，与 todo 无关。
 
   ⚠️ **与已上线的一期是并存，不是替换**：一期的 HEAD 判据已实现并生效（`apps/ys-agent/src/post_turn.rs:66` 的 `should_follow_up`，`app_loop.rs:801` 调用，受 `follow_up_on_commit` 开关控制）。本 ADR 的 `has_open_items()` 是**同一循环里的第二个判据**，两者各管一种触发源：
 

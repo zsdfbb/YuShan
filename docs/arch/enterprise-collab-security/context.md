@@ -8,7 +8,7 @@
 
 ### 模块边界
 
-- **`crates/ys-seabox`**（独立可发布）：OS 级强制点。Linux = Landlock + seccomp + namespaces；macOS = Seatbelt/SBPL。`SandboxConfig` 已有全套收窄构造器（`with_mac_read` / `with_mac_credential_paths` / `with_mac_net(NetAccess)` / `with_mac_git_write` / `with_seccomp_deny_nr` / `with_unshare_*` / `with_cap_*`），但 `ys-agent` 侧目前只消费其中一小段（见 `docs/design-final/sandbox.md`）。
+- **`crates/ys-seabox`**（独立可发布）：OS 级强制点。Linux = Landlock + seccomp + namespaces；macOS = Seatbelt/SBPL。`SandboxConfig` 已有全套收窄构造器（`with_mac_read` / `with_mac_credential_paths` / `with_mac_net(NetAccess)` / `with_mac_git_write` / `with_seccomp_deny_nr` / `with_unshare_*` / `with_cap_*`），但 `ys-agent` 侧目前只消费其中一小段（见 `docs/arch/sandbox/final.md`）。
 - **`adapters/tools-basic/src/launch.rs`**：`Exec` 集中构造 `SandboxPolicy::{WorkspaceRw, WorkspaceRo, off}` → `build_config`（Linux 四锚 Landlock；macOS 预设 + 写根 + `NetAccess::All`）。`bash` / `bash_bg` / `grep` / `find` 经 `with_exec` 挂载。`classify_output` 归因。
 - **`crates/ys-tool/src/approval.rs`**：`ApprovalHandler`（`needs_approval` + `request_approval`）/ `ApprovalChain` / `AutoApprove`。**唯一调用点** `crates/ys-loop/src/basic.rs:979`（`approve_or_skip_repeated` → `approve_tool_calls`）：按 `(tool_name, args)` 串行问，Denied 则该调用不进 `pending`，回喂 `操作被拒：{reason}`。`ys-agent` 两处都传 `AutoApprove`（`main.rs:1311`、`toolset.rs:496`）。
 - **`crates/ys-tool/src/registry.rs`**：`ToolRegistry` 只按名查找，无权限判定。
@@ -46,7 +46,7 @@
 
 - **技术**：
   - 依赖方向单向；`ys-core` / `ys-event` / `ys-protocol` 零 tokio；**不得跨动态库边界传 trait object / Tokio 类型 / 跨库所有权对象**（`AGENTS.md`）。现有 `ApprovalHandler` 的 `dyn` 只在静态 crate 边界内用，符合约束。
-  - `--no-default-features` / 关闭 `sandbox` feature 时 `ys-seabox` 不进依赖图、`Exec` 是零字段 ZST、`fp_tools` / `fp_parent` 两锚不动（`docs/design-final/sandbox.md`）。
+  - `--no-default-features` / 关闭 `sandbox` feature 时 `ys-seabox` 不进依赖图、`Exec` 是零字段 ZST、`fp_tools` / `fp_parent` 两锚不动（`docs/arch/sandbox/final.md`）。
   - `ToolRegistry` 保持只按名查找（不把权限塞进 registry）。
   - 机制侧已有两份可复用实现，**不新增抽象层 / 不引入策略 DSL** 是当前基线（ADR-0080 决策 2 同理）。
   - `ys-seabox` 的 Linux 无规则 = 不施加限制（不是 fail-closed）；macOS 恒施加；平台配置面互斥。
@@ -117,6 +117,6 @@
 
 - 用 `arch-design` 在「机制 vs 策略」两条轴上出候选方案：策略文件承载形状 × 策略到机制的翻译落点 × 来源感知是否进 `ApprovalHandler`。
 - 若要验证某条假设（如「来源信息能否不破坏现有 `ToolContext`/`ApprovalHandler` 签名地传下去」），先用 `prototype`。
-- 参考：`docs/arch/sandbox-scenario-positioning/context.md`（场景区分）、`docs/design-final/sandbox.md`（as-built）、`docs/adr/0096-security-as-optional-component.md`、`docs/adr/0080-seabox-feature-isolation.md`、`docs/extension-points.md`、`docs/CONTEXT.md`、`docs/design-final/config-toml.md`。
+- 参考：`docs/arch/sandbox-scenario-positioning/context.md`（场景区分）、`docs/arch/sandbox/final.md`（as-built）、`docs/adr/0096-security-as-optional-component.md`、`docs/adr/0080-seabox-feature-isolation.md`、`docs/extension-points.md`、`docs/CONTEXT.md`、`docs/arch/config-toml/final.md`。
 - 机制侧已有缺口（Linux 凭据、资源上限、fail-closed）已归入 `docs/TODO.md`「沙箱与 OS 层隔离的缺口」；
   文件工具路径闸与 `ocr` 后来已由 ADR-0102 收进 `__fsop` 子进程（不再欠账）。

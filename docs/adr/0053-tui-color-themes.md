@@ -217,7 +217,7 @@ M3 `theme_modal_step` 的 `Esc` 改成 `Confirm` → 还原用例红），且只
   ADR-0030 的技术结论（`tui-markdown` 0.3.10、表格窄屏守卫、缓存纯 memo、退出回放走 raw）一条未变。
 - **`Request::SetTheme` 与 `SetThinking` 同族**：都是「UI 本地即时生效 + 单向同步给 app 持久化」的显示偏好。
   推论：app 侧的 `SetTheme` 臂**不回显**用户可见输出（UI 侧已写 `theme: <name>`），否则每条命令打两遍。
-- **as-built 承载体**：`docs/design-final/coding-agent-tui.md` §14.9「配色主题 — as-built」。
+- **as-built 承载体**：`docs/arch/coding-agent-tui/final.md` §14.9「配色主题 — as-built」。
 - **与 [ADR-0045](0045-tui-scroll-viewport.md) / [ADR-0050](0050-tui-mouse-wheel-scroll.md) /
   [ADR-0051](0051-tui-text-selection.md) 无耦合**：主题只改颜色，不改几何、不改鼠标捕获、不改选区判定。
   唯一的交点是 `TranscriptLayout::sync` 的全量作废判据（ADR-0045 的视窗化布局）—— 主题在其上**多一个**
@@ -225,8 +225,8 @@ M3 `theme_modal_step` 的 `Esc` 改成 `Confirm` → 还原用例红），且只
 
 ## 参考
 
-- 设计计划：[`docs/design-plans/completed/2026-10-25-tui-theme-switch.md`](../design-plans/completed/2026-10-25-tui-theme-switch.md)
+- 设计计划：[`docs/arch/tui-theme-switch/design-plan.md`](../arch/tui-theme-switch/design-plan.md)
   （D1–D5 决策、C1–C12 测试合同、5 套色值表）
-- 执行计划：[`docs/exec-plans/completed/2026-10-25-tui-theme-switch.md`](../exec-plans/completed/2026-10-25-tui-theme-switch.md)（T1–T17）
+- 执行计划：[`docs/arch/tui-theme-switch/exec-plan.md`](../arch/tui-theme-switch/exec-plan.md)（T1–T17）
 - 被反转的红线：[`docs/adr/0030-tui-markdown-render.md`](0030-tui-markdown-render.md)
-- as-built：[`docs/design-final/coding-agent-tui.md`](../design-final/coding-agent-tui.md) §14.9
+- as-built：[`docs/arch/coding-agent-tui/final.md`](../arch/coding-agent-tui/final.md) §14.9

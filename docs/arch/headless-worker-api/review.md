@@ -175,7 +175,7 @@ G1/G2 的真实闭环是：spawn → 拿 id → 存 → 下次 `--resume <id>` �
 
 ### R7（P2）文档漂移（既有）
 
-`docs/design-final/turn-output-and-feedback.md:48` 写「`-p` 与 `--json` 两处都经
+`docs/arch/turn-output-and-feedback/final.md:48` 写「`-p` 与 `--json` 两处都经
 `exit_with_code` 落地」——实际函数名是 `exit_with_run_end`（`main.rs:2725`）。
 顺手修掉。
 

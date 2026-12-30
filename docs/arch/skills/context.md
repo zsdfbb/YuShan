@@ -5,7 +5,7 @@
 >
 > **本次重跑的前提变化**：上一版 context 把 skills 与「自动压缩上下文」合并在
 > [`../skills-and-compaction/context.md`](../skills-and-compaction/context.md)（2026-09-19）。**压缩加固已完成并落地**
-> （`9c9bf5b` + ADR-0017 + [`../../design-final/compaction.md`](../../design-final/compaction.md)），
+> （`9c9bf5b` + ADR-0017 + [`../compaction/final.md`](../compaction/final.md)），
 > 故本次**只聚焦 skills**，并把压缩过程中沉淀出的**四个既定模式**（§「可复用的既定模式」）当作 skills 设计的现成地基。
 
 ---

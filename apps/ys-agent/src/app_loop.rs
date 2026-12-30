@@ -7401,7 +7401,7 @@ mod tests {
         serde_json::from_str(first).expect("首行应为 meta")
     }
 
-    /// 规范化后比较（`canonicalize` 失败就原样返回）；去掉 Windows 的 `\\?\` 逐字前缀（见 `docs/design-final/windows.md` §3.1）。
+    /// 规范化后比较（`canonicalize` 失败就原样返回）；去掉 Windows 的 `\\?\` 逐字前缀（见 `docs/arch/windows/final.md` §3.1）。
     fn fs_canonical(path: &Path) -> PathBuf {
         let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         crate::worktree::strip_verbatim(p)

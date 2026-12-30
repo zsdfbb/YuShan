@@ -211,7 +211,7 @@ StopReason::Cancelled | StopReason::NoOutput => 75,
 | 1 | `apps/ys-agent/Cargo.toml:29` | tokio 加 `signal` | 低 |
 | 2 | `apps/ys-agent/src/main.rs` | ①首行 session 记录 ②`single_turn_exit_code` 三档 ③`select!` 加信号分支 ④`SingleTurnInputs` 加字段 ⑤两个 `run_*_mode` 各建一次 `signal()` | 中 |
 | 3 | `apps/ys-agent/README.md:267-283` | 退出码表 + `--json` 首行说明 | 无（文档） |
-| 4 | `docs/design-final/turn-output-and-feedback.md:48` | 同步退出码；顺手修正函数名（该行写 `exit_with_code`，实际是 `exit_with_run_end`） | 无（文档） |
+| 4 | `docs/arch/turn-output-and-feedback/final.md:48` | 同步退出码；顺手修正函数名（该行写 `exit_with_code`，实际是 `exit_with_run_end`） | 无（文档） |
 | 5 | `apps/ys-agent/tests/debug_log.rs:567-584` | `without_round_usage` 兼丢「无 `event` 字段」的行（**不改 golden**，见 §7） | 低 |
 
 **不碰**：`crates/` 下任何 crate、`AgentEvent`、`Envelope`、工具表、系统提示词。

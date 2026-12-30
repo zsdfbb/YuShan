@@ -618,5 +618,5 @@ cwd 段 → head（"You are a coding agent…" + 工具清单 + Guidelines）→
 - [`review.md`](./review.md) — 本设计（v2）的审核报告：G1–G11 与本版 D12–D16 的对应
 - [`../adr/0079-custom-agents-role-views-and-prefix-tail.md`](../adr/0079-custom-agents-role-views-and-prefix-tail.md) — 决策记录（决策 1–9；本版补 D12–D16，ADR 待同步）
 - [`../arch/subagent/design.md`](../arch/subagent/design.md) — 子 agent 的既有设计（D14「能力 = 工具表」是本设计 D8 的来源）
-- [`../design-final/subagent-explore.md`](../design-final/subagent-explore.md) — explore 的 as-built（9 元表、16 轮/300 s）
+- [`../subagent-explore/final.md`](../subagent-explore/final.md) — explore 的 as-built（9 元表、16 轮/300 s）
 - [`../arch/task-latency-optimization/design.md`](../arch/task-latency-optimization/design.md) — §5 固定前缀分项实测的出处

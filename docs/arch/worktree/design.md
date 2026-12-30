@@ -345,7 +345,7 @@ git 仍持有登记 ⇒ 同名 `create` 会报 `already registered`。⇒ `creat
 - [`context.md`](./context.md) — 上下文与约束
 - [`review.md`](./review.md) — 质量分析（本版的修订来源）
 - [`../../adr/0034-worktree-cli.md`](../../adr/0034-worktree-cli.md) — 决策记录
-- [`../../design-final/coding-agent-tui.md`](../../design-final/coding-agent-tui.md) §13 — subagent 派发与 workspace 继承的 as-built
+- [`../coding-agent-tui/final.md`](../coding-agent-tui/final.md) §13 — subagent 派发与 workspace 继承的 as-built
 
 ## 9. 修订记录（相对 `review.md`）
 

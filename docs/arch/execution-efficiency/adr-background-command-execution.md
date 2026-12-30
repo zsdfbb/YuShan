@@ -147,7 +147,7 @@ D1 的修法仍要用 `ToolContext` 传**外层预算**（只读、可 Copy、�
 ### 7. 文档同步（Slice 0f）
 
 `AGENTS.md` 的环境变量段登记 `YUSHAN_BG_DIR`（**须绝对路径**，与 `YUSHAN_FETCHED_DIR` 同规矩）；
-`docs/design.md` §12 与 `docs/design-final/coding-agent-tui.md` 的父表元素数（父 10 → 12）同步。
+`docs/design.md` §12 与 `docs/arch/coding-agent-tui/final.md` 的父表元素数（父 10 → 12）同步。
 AGENTS.md 是「每一轮都需要」的入口文件 ⇒ 新环境变量不登记就等于不存在。
 
 ## 后果

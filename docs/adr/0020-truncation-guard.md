@@ -95,6 +95,6 @@ pub enum FinishReason { Stop, ToolCalls, Length, ContentFilter, Other(String) }
 
 - [ADR-0001](./0001-tool-failure-dual-channel.md) — **配对完整性**的出处：每个 `tool_use` 都必须获得一条结果，故被作废的工具批须合成 `is_error` 而非丢弃
 - [ADR-0017](./0017-compaction-hardening.md) — 「静默失忆不是降级」的立场出处（本 ADR 决策 4 沿用同一判据）；非终局事件只带平铺字段的约束同其决策 6
-- `docs/design-final/truncation-guard.md` — 本决策的 as-built（**实现后回写**）
+- `docs/arch/truncation-guard/final.md` — 本决策的 as-built（**实现后回写**）
 - `docs/CONTEXT.md` — 「终止原因（StopReason）」条已扩入「被截断」
 - `docs/design.md` §5 失败与终止语义、§12 测试矩阵

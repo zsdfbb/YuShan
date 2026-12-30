@@ -54,7 +54,7 @@ AppContainer 的默认语义是**拒读**，要复刻「读全盘」就得逐目
 **决定**：Windows 的 `WorkspaceRw` 默认档 = **AppContainer 白名单 + 一组最小系统读根**
 （`%SystemRoot%` / `%SystemRoot%\System32` / `C:\Program Files` / `C:\Program Files (x86)` 的只读）
 + workspace 读写 + `%TEMP%` 读写。**不承诺「读全盘」**。这是 Windows 与 Linux/macOS 的已知差异，
-写进 `docs/design-final/windows.md` 的差异表。
+写进 `docs/arch/windows/final.md` 的差异表。
 
 ## 3. 公开面变更（都是 breaking，须记 CHANGELOG）
 
@@ -120,7 +120,7 @@ unix 走现有的 `AsyncFd<OwnedFd>`（`launch.rs:183`）；Windows 用 tokio �
   `WorkspaceRw` → `WindowsConfig { read_mode: All, workspace: Some(ws), write: [] }` +
   已授系统读根；`WorkspaceRo` → 同一个构造但 workspace 只给读不给写。
   与 Linux 分支一样，**路径一律 `PathBuf`，不经过 shell**（Windows 路径含 `\`、`\` 是转义符，
-  `profile.rs::tokenize` 已经为此改过，见 `docs/design-final/windows.md:66`）。
+  `profile.rs::tokenize` 已经为此改过，见 `docs/arch/windows/final.md:66`）。
 - **`sandbox_stdio` 补 Windows 分支**（现在 `launch.rs:480-485` 返回 `Err`）：见 §4.1。
 - **`Child::take_stdout` 的沙箱臂**（`launch.rs:90-94`）：Windows 分支从 `OwnedHandle` 包成
   `Box<dyn AsyncRead>`（见 §4）。**这条必须一起落地**，否则沙箱在 Windows 上 `bash` 直接空返回。

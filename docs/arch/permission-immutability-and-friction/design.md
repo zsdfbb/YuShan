@@ -590,5 +590,5 @@ input.worktree 存在？
 - `../adr/0102-all-tools-via-sandboxed-subprocess.md` — 支点二：**所有工具经沙箱子进程**
 - `review.md` — 质量分析（本轮安全复核的三条 P0 与处置）
 - `docs/principles.md` P1 — 权限配置启动期定死、运行期不可变
-- `docs/design-final/sandbox.md` — as-built（不变量段的缺口清单）
+- `docs/arch/sandbox/final.md` — as-built（不变量段的缺口清单）
 - `docs/arch/pr-review-workflow/` — 旧工作流设计（本需求**不**以其行为为准）

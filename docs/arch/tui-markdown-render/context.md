@@ -103,7 +103,7 @@ ModelTextDelta{text}  (ys-event/src/event.rs:11-13)
   只写了 `##` 还没换行）。
 - **不得改动 `transcript_plain_lines` 的语义**（退出回放 + `/copy`）：它是纯文本通道，
   与 alt-screen 渲染是两条路（是否也让回放带样式见「未澄清问题」）。
-- 现有设计文档（`docs/design-final/coding-agent-tui.md`）§10 已列若干缺口，本轮**不应**顺带
+- 现有设计文档（`docs/arch/coding-agent-tui/final.md`）§10 已列若干缺口，本轮**不应**顺带
   扩大范围。
 
 ### 性能

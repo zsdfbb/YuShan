@@ -247,7 +247,7 @@
 
 **修**：加一条 assembly 级断言 —— 真实父表 JSON 以「子表 JSON 去末尾 `]`」开头，且
 `subagent` 仍是**末位**（设计把 bg 插在 `subagent` **之前**正是为保住这条，这个选择是对的，
-但要有测试守卫）。同步 `docs/design.md` §12（`:537`）与 `docs/design-final/coding-agent-tui.md`
+但要有测试守卫）。同步 `docs/design.md` §12（`:537`）与 `docs/arch/coding-agent-tui/final.md`
 （那里写的是「父工具表 = 基础 n + `SubagentTool` 追加末位」，需改成 基础 n + bg×2 + subagent）。
 
 ### R12 · 2 MiB 输出闸门是轮询式 ⇒ 可瞬时超限（影响 低中 / 可能性 中）
@@ -343,7 +343,7 @@
 4. 删 `BgState::Failed` 或赋予语义（R16）。
 5. 写明 `bash_bg` 的 cwd 契约与 stderr/stdout 合并语义（R13、R17）。
 6. 登记 `YUSHAN_BG_DIR` 进 AGENTS.md 环境变量清单（R8）。
-7. 同步 `docs/design.md` §12 与 `docs/design-final/coding-agent-tui.md` 的父表元素数（R11）。
+7. 同步 `docs/design.md` §12 与 `docs/arch/coding-agent-tui/final.md` 的父表元素数（R11）。
 
 ### 需讨论（需要决策）
 
@@ -406,7 +406,7 @@
 | **R8** | **已落为切片 0f**：`AGENTS.md` 环境变量段登记 `YUSHAN_BG_DIR` | design §4.9 切片 0f；ADR §7 |
 | **R9** | **已改**：`wait_seconds` 上限 60 → **20**（小于一次模型往返 17.3s 量级的上界），`timeout()` 75s → 35s；等待用 `tokio::time::sleep` | design §4.4、§4.6、§7 风险 3 |
 | **R10** | **留待切片 1 决策**（显式记账 vs 搬进 app） | design §9 后续 5 |
-| **R11** | **已落为改动项**：加 assembly 级断言（真实父表 JSON 前缀 + `subagent` 末位）；同步 `docs/design.md` §12 与 `docs/design-final/coding-agent-tui.md` | design §4.2、§4.8 |
+| **R11** | **已落为改动项**：加 assembly 级断言（真实父表 JSON 前缀 + `subagent` 末位）；同步 `docs/design.md` §12 与 `docs/arch/coding-agent-tui/final.md` | design §4.2、§4.8 |
 | **R12** | **已改**：`ulimit -f` 内核侧兜底 + sweeper 双保险 | design §4.3 ②、§4.7 |
 | **R13** | **已改**：`try_clone()` 写法 + stdout/stderr **合并流**语义写进契约 | design §4.3 ①、§4.6、§7 风险 6 |
 | **R14** | **已改**：度量加「**按工具名分桶的耗时**」；判据加「经 `bash` 执行且 > 5s 的调用数 → 0」 | design §6.1、§6.2；ADR §6 |

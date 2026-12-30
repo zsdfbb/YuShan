@@ -4,7 +4,7 @@
 并把「轮边界的控制输入」从 `ys-channel::Inbox`（two-vec + `Intent` + `QueueMode`）收敛成一个
 零 tokio 的 `BoundarySource` trait。二者是同一件事的两面：**取消与插话共享同一条通道**。
 
-本 ADR 记录**决策与后果**；新拓扑的完整形态见 `docs/design-final/coding-agent-tui.md`，
+本 ADR 记录**决策与后果**；新拓扑的完整形态见 `docs/arch/coding-agent-tui/final.md`，
 推导过程见 `docs/arch/coding-agent-tui/design.md`（路线 B）+ `review.md`（R1/R5）。
 
 ## Status

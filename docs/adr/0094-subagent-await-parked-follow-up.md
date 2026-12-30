@@ -41,5 +41,5 @@ accepted（2026-12-24；设计见 [`arch/wait-pause/design.md`](../arch/wait-pau
 
 - [ADR-0065](0065-subagent-send-and-auto-turn.md) — 后台结果自动起回合（本决策复用其唤醒通路）
 - [ADR-0014](0014-follow-up-without-hook-system.md) — 只做 follow-up，不建 hook 系统
-- [`docs/design-final/todo.md`](../design-final/todo.md) — 追问判据与三入口共用契约
+- [`docs/arch/todo/final.md`](../arch/todo/final.md) — 追问判据与三入口共用契约
 - [`arch/wait-pause/context.md`](../arch/wait-pause/context.md) — 架构上下文

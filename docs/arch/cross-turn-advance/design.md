@@ -2,12 +2,12 @@
 
 > 日期：2026-11-06
 > ✅ **已实现**（2026-11-06，W7–W8 落地 §5 的验收层）。as-built 见
-> [`../../design-final/todo.md`](../../design-final/todo.md) —— 那里记录实际形态、与本文的偏差与已知取舍。
+> [`../todo/final.md`](../todo/final.md) —— 那里记录实际形态、与本文的偏差与已知取舍。
 > 性质：**架构设计**（`docs/arch/**/design.md`）。决策见 ADR-0014（follow-up）、
 > ADR-0041（撤回完工复核）、ADR-0010 附注（多回合驱动归 `app_loop`）。
 > 竞品对照见同目录 `research.md`（**不进本文件作为理由**）。
 > 质量分析见 `review.md`；follow-up 的完整实现细节见
-> `docs/design-plans/completed/2026-09-15-follow-up.md`。
+> `docs/arch/follow-up/design-plan.md`。
 
 > 📌 **状态更新（ADR-0073）**：二期定时器的「零 token 判据」**已撤销** —— `/loop`
 > 改为纯时间驱动，到点即起回合（`should_tick` / `LoopState.last_head` /
@@ -774,7 +774,7 @@ CodeWhale 靠模型**自填** `verification` 回执且 harness 不校验（`goal
 
 > **修订（as-built）**：`NoOutput` 不再是硬闸门 —— **连续两回合**空产出才停链（`EMPTY_STREAK_LIMIT`），
 > 中间有正常产出就归零；未到顶时追问输入以 `todo_inject::EMPTY_OUTPUT_PREFIX` 开头。
-> 回合内那一次催促轮同时关掉思考。见 `docs/design-final/todo.md` §1.6。
+> 回合内那一次催促轮同时关掉思考。见 `docs/arch/todo/final.md` §1.6。
 
 **轮数只做软提醒，不做硬顶。** 依据 ADR-0027 决策 6（「真正的兜底是这条**小时级**阀门，不是轮数」）与
 仓库既有形态：`Config::max_rounds` 的 app 默认是 `u32::MAX`（`apps/ys-agent/src/config.rs:434`）、

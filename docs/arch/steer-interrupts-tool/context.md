@@ -3,7 +3,7 @@
 > 目标：解决「插话响应不及时，agent 还在继续做他之前的事情」。
 > 输入草案：`tmp/steer-interrupts-tool-design.md`（2026-12-22，已 gitignore）。
 > 关系：部分改写 [ADR-0064](../../adr/0064-steer-does-not-interrupt.md) 与
-> [design-final/steer-does-not-interrupt.md](../../design-final/steer-does-not-interrupt.md)。
+> [docs/arch/steer-does-not-interrupt/final.md](../steer-does-not-interrupt/final.md)。
 
 ## 概述
 

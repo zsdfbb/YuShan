@@ -41,7 +41,7 @@
 | # | 风险 | 影响 | 可能性 | 优先级 | 建议 |
 |---|------|------|--------|--------|------|
 | R1 | **误剥 / 未闭合 `<think>` 吞掉其后全部正文**，且因剥离发生在写入 `self.text` 之前，内容**从会话历史中永久消失**（比 TUI 隐藏更重；模型后续也看不到） | 高 | 中 | **P1** | 见「需讨论」1（边界约束）；至少在 design 里把「历史也被删」写明，供 reviewer 决策 |
-| R2 | **D5 与既有文档/测试的冲突清单不全**：`design-final/coding-agent-tui.md` §5「thinking 总是打印」、`docs/design.md` §12 Coding Agent 行「退出打印完整对话」、`draw.rs:539` 注释；且 `transcript_plain_lines` **当前无 thinking 相关测试** | 中 | 高 | **P1** | 实施步骤里加一步「同步文档 + 新增 D5 测试」，否则设计与 as-built 立即分叉 |
+| R2 | **D5 与既有文档/测试的冲突清单不全**：`docs/arch/coding-agent-tui/final.md` §5「thinking 总是打印」、`docs/design.md` §12 Coding Agent 行「退出打印完整对话」、`draw.rs:539` 注释；且 `transcript_plain_lines` **当前无 thinking 相关测试** | 中 | 高 | **P1** | 实施步骤里加一步「同步文档 + 新增 D5 测试」，否则设计与 as-built 立即分叉 |
 | R3 | 多块思考之间的 `\n\n` 会成为**只含空白的 Assistant 行**（MiniMax 实测串就是 `<think>a</think>\n\n<think>b</think>\n\n正文`）；`/copy` 取「最后一条非空 Assistant」，极端情况（无最终答复）会取到空白 | 低 | 高 | P2 | 见「需讨论」2：是否折叠与 Thinking 相邻的纯空白 Text 段 |
 | R4 | `--json` 事件流对标签型 provider **新增 `ModelThinkingDelta`** | 低 | 中 | P2 | 契约内（`#[non_exhaustive]`），但需在 ADR/CHANGELOG 知会；检查无断言精确序列的测试 |
 | R5 | 剥离无任何可观测信号 | 低 | 中 | P2 | 可加一个进程内计数（经既有日志文件路径）；**不得 `eprintln`** |
@@ -68,7 +68,7 @@
 1. **补实测推导出的两个实现约束**（写进 `design.md` §5.2/§5.3）：
    - 必须**保留** `handle` 里既有的 `if !content.is_empty()` 守卫 —— 否则空 delta 会走快路径发出空 `TextDelta`，在 TUI 落一条空 Assistant 行；
    - `finish` 改为 `fn finish(mut self)`，且 `flush` 在**错误检查之后、构造 `content_blocks` 之前**执行，`flush` 幂等。
-2. **补文档同步清单**（R2）：`design-final/coding-agent-tui.md` §5 与 §6 命令表、`docs/design.md` §12 的「退出打印完整对话」措辞、`draw.rs:539-540` 注释；并新增 `transcript_plain_lines` 的 D5 测试（`thinking_visible=false` 不含 Thinking、`=true` 含）。
+2. **补文档同步清单**（R2）：`docs/arch/coding-agent-tui/final.md` §5 与 §6 命令表、`docs/design.md` §12 的「退出打印完整对话」措辞、`draw.rs:539-540` 注释；并新增 `transcript_plain_lines` 的 D5 测试（`thinking_visible=false` 不含 Thinking、`=true` 含）。
 3. **契约注释**：`TAGS` 旁写明「`reasoning` 标签映射到 `ThinkingDelta`（与领域词 `Thinking` 同义）」；`scan` 旁写明「`if lt > pos` 即空段不产出，无需额外过滤」。
 4. 在 `design.md` §8 补一句：`tool_calls_as_text`（MiniMax）虽为 `true`，但**生产代码从未使用该字段**（仅 `compat.rs` 定义 + 测试断言），故「工具 JSON 里含 `<think>` 被误剥」当前是理论风险、非现实风险。
 

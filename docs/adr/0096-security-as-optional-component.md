@@ -10,7 +10,7 @@ YuShan 原定位见 `AGENTS.md`、`docs/design.md`、`README.md`：项目只做�
 
 这条定位与代码现状已经脱节：
 
-- `crates/ys-seabox` 已 vendored 并作为默认 feature 接入 `ys-tools-basic` 的外起命令（`bash` / `bash_bg` / `grep` / `find`），见 [ADR-0080](0080-seabox-feature-isolation.md) 与 `docs/design-final/sandbox.md`；它已支持 `MacReadMode::Only`、`NetAccess::{Deny, Loopback, Ports}`、凭据清单替换等收窄能力。
+- `crates/ys-seabox` 已 vendored 并作为默认 feature 接入 `ys-tools-basic` 的外起命令（`bash` / `bash_bg` / `grep` / `find`），见 [ADR-0080](0080-seabox-feature-isolation.md) 与 `docs/arch/sandbox/final.md`；它已支持 `MacReadMode::Only`、`NetAccess::{Deny, Loopback, Ports}`、凭据清单替换等收窄能力。
 - `crates/ys-tool/src/approval.rs` 已定义 `ApprovalHandler` / `ApprovalChain` / `AutoApprove`，`ys-runtime/src/builder.rs:55` 与 `ys-loop/src/basic.rs:984` 已消费它。
 
 同时，在对比本地个人使用与企业协作（ClawTeam 类「同事请求沙箱」）场景时，原定位把两类威胁模型混为一谈：个人场景要低摩擦、工具链可用；企业协作场景要默认拒读、控网、Fail-Closed、改前快照。把安全整体外置，既无法解释已内置的能力，也无法承载后续按场景组合的安全策略（见 `docs/arch/sandbox-scenario-positioning/context.md`）。
@@ -41,4 +41,4 @@ YuShan 原定位见 `AGENTS.md`、`docs/design.md`、`README.md`：项目只做�
 - 上下文：[`arch/security-positioning-change/context.md`](../arch/security-positioning-change/context.md)
 - 场景区分：[`arch/sandbox-scenario-positioning/context.md`](../arch/sandbox-scenario-positioning/context.md)
 - 既有沙箱决策：[ADR-0080](0080-seabox-feature-isolation.md)
-- As-built：[`design-final/sandbox.md`](../design-final/sandbox.md)
+- As-built：[`docs/arch/sandbox/final.md`](../arch/sandbox/final.md)

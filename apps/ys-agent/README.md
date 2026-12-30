@@ -59,7 +59,7 @@ $ ./target/release/ys-agent.exe                 # 交互式 TUI
 `./scripts/install.sh` 不适用于 Windows（依赖检查只认 Debian/Ubuntu 与 macOS）—— 用 `install.cmd`。
 
 Windows 上的行为差异（`bash` 工具跑 `cmd /C`、只有 Ctrl+C、TUI 状态行按 UTC 等）与完整安装说明
-（开关表 / 错误文案对照 / 卸载）见 [`docs/design-final/windows.md`](../../docs/design-final/windows.md) §5。
+（开关表 / 错误文案对照 / 卸载）见 [`docs/arch/windows/final.md`](../../docs/arch/windows/final.md) §5。
 
 **工作区是当前目录**：所有文件工具（`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls`）
 都以启动时的 CWD 为根；project 级 skill 也从 `<cwd>/.yushan/skills` 扫。
@@ -100,17 +100,17 @@ $ ys-agent --json --stats "..." 2>stats.log  # 背压统计单独进 stderr
 
 `mimo`（小米 MiMo）有模型列表接口，但那个目录把**语音模型排在最前**（`mimo-v2.5-asr` 等，
 在 chat 端点上必然报错）⇒ 本仓按能力类型过滤，目录里只剩 chat 模型
-（`mimo-v2.6-flash` / `mimo-v2.6-pro`）。详见 `docs/design-final/mimo.md`。
+（`mimo-v2.6-flash` / `mimo-v2.6-pro`）。详见 `docs/arch/mimo/final.md`。
 
 `zen` 是 OpenCode Zen 网关（`https://opencode.ai/zen/v1`），与 `opencode-go`（Go 订阅面，
 base 多一段 `/go`）**凭证不通用**：Go 订阅的 key 打 zen 付费模型返 402，免费模型在网关面
 一律 429（只在 OpenCode 客户端里可用）。zen 不需要会话头，且目录混着多种协议，本仓只留
-能走 `/chat/completions` 的那批。详见 `docs/design-final/zen.md`。
+能走 `/chat/completions` 的那批。详见 `docs/arch/zen/final.md`。
 
 `strata` 指向**本机的 Strata 本地模型服务**（默认 `http://127.0.0.1:8080/v1`）。那里只有你自己的
 机器和模型，故服务端默认**不校验 API key** —— `strata` 是唯一将 key 标为**可选**的 provider，
 `/login` 时 **直接回车（留空）即可**，不必填占位值。换了端口就在 `/login` 时手填完整 base。
-详见 `docs/design-final/strata.md`。
+详见 `docs/arch/strata/final.md`。
 
 凭证写入 `~/.yushan/config.toml` 的 `[providers.<name>]` 段（文件权限 `0600`），
 **之后启动自动加载**。`/logout` 清除。

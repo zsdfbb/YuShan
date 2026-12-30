@@ -798,7 +798,7 @@ Collect it with bash_poll(handle="bg7"). The command is killed when this session
 | 子 agent | 工具表仍 9 元 ⇒ **无后台能力**（显式非目标） |
 | Agent 无状态 | 注册表既不在 `Agent` 里，也不在 `RuntimeContext` / `ToolContext` 里；`Tool::call(&self, …)` 签名不变 |
 | 取消即消息 | 不引入 `CancelToken`；abort 走既有 `Boundary::Abort` 通道，只把清理挂在同一处 |
-| 既有断言与文档 | `docs/design.md` §12（`:537`）的「父 10 元 / 子 9 元」→ **父 12 / 子 9**；`docs/design-final/coding-agent-tui.md` 的「父工具表 = 基础 n + `SubagentTool` 追加末位」→ 基础 n + bg×2 + `SubagentTool`。`apps/ys-agent/src/toolset.rs:596` 的 9 元顺序用例**不动**，但它**自拼父表** ⇒ 插入新工具后照样全绿却不再描述真实父表 ⇒ **需补一条 assembly 级断言**（真实父表 JSON 以子表 JSON 去末尾 `]` 开头、`subagent` 仍是末位） |
+| 既有断言与文档 | `docs/design.md` §12（`:537`）的「父 10 元 / 子 9 元」→ **父 12 / 子 9**；`docs/arch/coding-agent-tui/final.md` 的「父工具表 = 基础 n + `SubagentTool` 追加末位」→ 基础 n + bg×2 + `SubagentTool`。`apps/ys-agent/src/toolset.rs:596` 的 9 元顺序用例**不动**，但它**自拼父表** ⇒ 插入新工具后照样全绿却不再描述真实父表 ⇒ **需补一条 assembly 级断言**（真实父表 JSON 以子表 JSON 去末尾 `]` 开头、`subagent` 仍是末位） |
 
 ### 4.9 切片与落地顺序
 
@@ -809,7 +809,7 @@ Collect it with bash_poll(handle="bg7"). The command is killed when this session
 | **0c** | **G3 窗口声明**：把 `minimax-m3.1-flash-free` 的窗口从 128000 提到实测可用值，走**已有**的用户级覆盖（`~/.yushan/config.json` 的 **JSON 键是 `context_window`**，内部字段名才叫 `windows` —— `apps/ys-agent/src/config.rs:31`）；并把「窗口值从哪来」写进 `/model` | 无 | 长会话跑到 150k token ⇒ **不**在 108800 处被静默压缩 |
 | **0d** | **提示词两条准则**（§4.6） | 无 | 同批 prompt 对照：重复执行次数 1 → 0 |
 | **0e** | **debug 度量补齐**（§6） | 无 | 日志里能直接读出三个指标 + **按工具名分桶**的耗时 |
-| **0f** | **文档同步**：`AGENTS.md` 环境变量段登记 `YUSHAN_BG_DIR`；`docs/design.md` §12 与 `docs/design-final/coding-agent-tui.md` 的父表元素数 | 无 | 三处都能查到同一份数字 |
+| **0f** | **文档同步**：`AGENTS.md` 环境变量段登记 `YUSHAN_BG_DIR`；`docs/design.md` §12 与 `docs/arch/coding-agent-tui/final.md` 的父表元素数 | 无 | 三处都能查到同一份数字 |
 | **1** | `bash_bg` + `bash_poll` + 文件后端 + 六个清理点 | 0a–0e | §6 的前后对照 |
 | **2** | `/chat/completions` vs Responses API 的同 prompt A/B（独立切片，不阻塞 0/1） | 无 | 把 G2 的三个候选归因（协议面 / 提示词面 / 服务端排队）**分开** |
 

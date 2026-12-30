@@ -81,5 +81,5 @@ accepted（2026-10-13）
 - [ADR-0020](./0020-truncation-guard.md) — 截断保护出处：本 ADR **修订其决策 4**（纯文本截断「诚实收场」→「先续写一次、仍截断才收场」）；
   决策 3（工具批整批作废 + 循环继续）与决策 5（`ResponseTruncated` 事件）**不变**
 - [ADR-0027](./0027-completion-check-and-round-budget.md) — 「某类恢复至多一次用一次性标志 + 结构早退」的形状出处（本 ADR 沿用）
-- `docs/design-final/truncation-guard.md` — 截断保护的 as-built（本 ADR 追加续写一条）
+- `docs/arch/truncation-guard/final.md` — 截断保护的 as-built（本 ADR 追加续写一条）
 - `docs/design.md` §5 失败与终止语义 / §12 测试矩阵

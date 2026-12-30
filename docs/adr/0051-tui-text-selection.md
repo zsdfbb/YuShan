@@ -166,5 +166,5 @@ skip = max(skip, cell_width) - 1;   // 少了 max 就会丢续格，CJK 每个�
   `/copy`；落地后裸拖选即可，`⇧` 反而成为「让回终端原生选择」的开关。
 - **`docs/arch/tui-markdown-render/design.md` §2.8「拷贝友好」**：四条字形决定仍有效 ——
   应用内选区不引字形过滤，拷出仍是屏幕所见。
-- **`docs/design-final/coding-agent-tui.md`** §18.4（键位）/ §18.6（已知缺口）需回写。
+- **`docs/arch/coding-agent-tui/final.md`** §18.4（键位）/ §18.6（已知缺口）需回写。
 - 设计与候选对比见 `docs/arch/tui-text-selection/{context,design}.md`。

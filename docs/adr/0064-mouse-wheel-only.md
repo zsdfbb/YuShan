@@ -70,7 +70,7 @@ ADR-0051 的应用内选区（`selection.rs`，2077 行）**不再恢复**。选
 ## 与 ADR-0050 / 0051 的关系
 
 ADR-0050 的「滚轮归应用」**恢复有效**；ADR-0051 的「拖选归应用」**被本条推翻**。
-两处 ADR 各自保留当时的取舍记录，现状以本条与 `docs/design-final/coding-agent-tui.md`
+两处 ADR 各自保留当时的取舍记录，现状以本条与 `docs/arch/coding-agent-tui/final.md`
 §18.7 为准。
 
 ## 风险

@@ -43,11 +43,7 @@ YuShan/
 │   ├── TODO.md # 未完成工作台账（完成即删）
 │   ├── goals.md # 期望的使用场景（只写干什么活与够用的标准）
 │   ├── adr/ # 决策记录，**文件名即摘要**
-│   ├── arch/ # 逐需求 arch-explore → design → review 产出
-│   ├── design-final/ # as-built：**当前实现的形态**（含与设计的分歧）
-│   ├── design-plans/ # 设计计划（`completed/` 归档）
-│   ├── exec-plans/ # 执行计划（`completed/` 归档）
-│   └── reports/ # 评审报告
+│   ├── arch/ # **一个需求一个目录**（README.md 是约定）：context / design / review / design-plan / exec-plan / report / final
 ├── tmp/ # 临时目录（`.gitignore` 已忽略，勿放正式内容）
 ```
 
@@ -58,7 +54,7 @@ YuShan/
 - `python3 scripts/mutation.py` —— 变异测试，`--list` 看注入点。
 - `cargo run -p ys-agent` —— 交互式 TUI，三种模式见 `apps/ys-agent/README.md`。
 
-**配置在 `~/.yushan/config.toml`（0600）**，运行态在同目录的 `state.toml`。`--config <path>` 换配置文件，`--channel` / `--model` 是会话级旗标。段与键表见 `docs/design-final/config-toml.md`。
+**配置在 `~/.yushan/config.toml`（0600）**，运行态在同目录的 `state.toml`。`--config <path>` 换配置文件，`--channel` / `--model` 是会话级旗标。段与键表见 `docs/arch/config-toml/final.md`。
 
 
 ## 硬性约束
@@ -75,7 +71,7 @@ YuShan/
 - **tokio 边界**：`ys-core` / `ys-event` / `ys-protocol` / `ys-component` 不含 tokio。`ys-session` / `ys-loop` / `ys-runtime` 可用
 - **UI 线程无 runtime 上下文**：`ys-tui-coding` 不依赖 `ys-runtime`
 - **最小核心**：Runtime 只提供一次 Agent Turn 所需能力，其余均为可选组件。全文见 `docs/principles.md` P2 与 `docs/architecture.md` §1
-- **安全能力内置、按场景组合**：`ys-seabox`、`ys-tool::ApprovalHandler` 与权限门都是可选组件。**OS 层强制点由本仓负责**。`ToolRegistry` 只按名称查找，权限判定归组合层。Windows 缺口见 `docs/design-final/windows.md` §3.2
+- **安全能力内置、按场景组合**：`ys-seabox`、`ys-tool::ApprovalHandler` 与权限门都是可选组件。**OS 层强制点由本仓负责**。`ToolRegistry` 只按名称查找，权限判定归组合层。Windows 缺口见 `docs/arch/windows/final.md` §3.2
 - **四者边界**：Event 观察、Hook 控制、Component 提供能力、Loop 推进。不可混淆
 - **静态组合优先**：能力通过 crate + feature 组合。动态插件只做运行时扩展，不支持热插拔
 - **不跨动态库边界传递 Rust trait object、Tokio 类型或跨库所有权对象**。推论：`ModelEventSink` 必须保持同步 `fn`
@@ -83,7 +79,7 @@ YuShan/
 - **取消即消息**（ADR-0013）：`Boundary::Abort` + `BoundarySource`。**每回合必须新建 `BoundarySource`**
 - **信道契约**（ADR-0009 / 0011 / 0013）：有界、容量可配。`try_emit` 的 `Err` 仅表示消费者消失，满时必须内部缓冲。三条死锁雷区：**`emit()` 总走异步路径**、**`-p` / `--json` 的消费必须与 turn 并发**、**消费以终局事件为终止条件**。全文见 `docs/design.md` §11.1
 - **事件只观察，Hook 才控制流程**：`AgentEvent` 不可用于改变执行路径
-- **`capabilities.rs` 绝不 print**：输出走 `Outbound::Output` → transcript（见 `docs/design.md` §13.3，实现在 `docs/design-final/coding-agent-tui.md` §7）
+- **`capabilities.rs` 绝不 print**：输出走 `Outbound::Output` → transcript（见 `docs/design.md` §13.3，实现在 `docs/arch/coding-agent-tui/final.md` §7）
 - **测试例必须成功**：不得用 `#[ignore]` 忽略或跳过失败用例
 
 ## 工作约定
@@ -92,7 +88,7 @@ YuShan/
 - **注释只写读代码读不出来的东西**：不变量、外部契约、踩过的坑。`src/lib.rs` 的 `//!` 模块头不限行数。
 - **注释只写当前设计**：不写历史、竞品与变更叙事。长 rationale 去 `docs/adr/`。
 - **轮次必须写明是哪一层**：轮 / 回合 / 追问 / 任务，四者定义与禁用词见 `docs/CONTEXT.md`。
-- **新模块和接口改动须对应 `docs/design.md` §12 测试矩阵条目**（细目在 `docs/design-final/test-matrix.md`）
+- **新模块和接口改动须对应 `docs/design.md` §12 测试矩阵条目**（细目在 `docs/test-matrix.md`）
 - **测试隔离（并行安全）**：临时目录名含**进程内原子序号 + `process::id()`**。进程级 env 改写走 `crate::test_env::env_lock()` + `EnvRestore`。
-- **静态状态断言必须带指针**：引代码，或带 `[已实现]` 的 `docs/design-final/`。
+- **静态状态断言必须带指针**：引代码，或带 `[已实现]` 的需求 `final.md`。
 - **流式/字节路径注意 UTF-8 边界**：缓冲必须字节级，只在完整行上解码。

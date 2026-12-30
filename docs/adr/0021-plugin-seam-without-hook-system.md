@@ -94,7 +94,7 @@ UI 侧改从 `TodoStore::snapshot()` 取，不再反向扫 `arguments`。
 
   ⇒ 每块必须自带 `GuidelineBlock { slot, gate, scope, lines }`（见 `design.md` §5.2）。任何「按工具 order 或插件 order 遍历、每插件吐出自己全部 guideline」的简化都会静默重排字节，毁掉「P1 搬完家指纹测试仍绿」这个唯一机械证明。
 - **`fixed_prompt_tokens` 账本自动正确** —— 插件只要走「工具 + snippet + guideline」这条既有通路，`main.rs` 的计算自动把它算进去。
-- **已知缺口（明确接受）**：todo 会被压缩摘要掉（与 `docs/design-final/skills.md` 的 R6 同型）；本轮不做「todo 免疫压缩」（那需要给 session 加保留标记，是新的核心契约）。
+- **已知缺口（明确接受）**：todo 会被压缩摘要掉（与 `docs/arch/skills/final.md` 的 R6 同型）；本轮不做「todo 免疫压缩」（那需要给 session 加保留标记，是新的核心契约）。
 - **本轮顺带订正两处既有失真**（与本决策正交，建议单独修）：
   1. `basic.rs:618` / `limits.rs:20` 写「9 工具时缺口约 1.1k」，**实测 2,084**（低估 1.9×）；
   2. `prompt.rs::load_project_context` 按**路径**去重，而本仓 `CLAUDE.md -> ./AGENTS.md` 是软链 ⇒ 同一份 27,804 B 内容被加载**两次**（≈18k est token，是工具面的 9 倍）。**修它的收益远大于任何插件缝优化。**

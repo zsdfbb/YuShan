@@ -224,7 +224,7 @@ host 拒 `localhost`/`*.localhost`/`*.local`/**无点单标签**；IP 字面量�
   ⇒ `degraded_hint` 明确报「未配置任何搜索后端」（不再是 keyless firecrawl 撑着一条用户没选过的链）。
 - **可见性**：启动期 stderr 一行列出链；调用时用了非第一顺位就明说 `[via searxng]`，**并且**逐条附上此前失败者的理由
   （`[fell back after: tavily: HTTP 429 …]`）—— `[via x]` 只说明「换了家」，`fell back after` 才说明「**为什么**换」
-  （**实现期决定，见 `docs/design-final/tools-web.md`**）；全失败**逐条**列理由（与链同序）。
+  （**实现期决定，见 `docs/arch/tools-web/final.md`**）；全失败**逐条**列理由（与链同序）。
 - ⚠️ **诚实边界**：能让**尝试顺序**确定，**不能让"谁成功"确定**（网络随机）。目标是把不确定性**局限在外部**并让它**可见**。
 
 **② 契约测试化**（住在 `tests/contracts.rs`，**每次改动都必须过**）

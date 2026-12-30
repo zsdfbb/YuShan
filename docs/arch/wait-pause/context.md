@@ -69,7 +69,7 @@
 
 ## 约束
 
-- **技术**：依赖方向单向；`ys-core` / `ys-event` / `ys-protocol` 不含 tokio；追问判据必须是纯函数，三入口（TUI / `-p` / `--json`）共用同一份（`docs/design-final/todo.md:266`）。
+- **技术**：依赖方向单向；`ys-core` / `ys-event` / `ys-protocol` 不含 tokio；追问判据必须是纯函数，三入口（TUI / `-p` / `--json`）共用同一份（`docs/arch/todo/final.md:266`）。
 - **性能**：追问回合按次计费；`wait` 的目的正是消除「无意义轮询回合」的 token 成本。注入块靠 `TODO_MARKER` 自愈，不重复堆清单（`todo_inject.rs:21`）。
 - **演进**：不建通用 hook 系统（ADR-0014）；`StopCause` 是穷尽枚举，新增变体需给唯一文案；`tool_prompts.rs` 的 FNV 指纹锚覆盖父表工具名与 guideline，新增工具须同步锚（`toolset.rs:914`）。
 - **组织**：文档、注释、commit message 用中文；关键逻辑配单元测试 + 变异测试；函数长度 ≤100 代码行、非测试函数名 ≤32 字符。

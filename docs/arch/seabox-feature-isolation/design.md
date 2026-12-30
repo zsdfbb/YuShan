@@ -347,4 +347,4 @@ D4/D5/D6 全押在「`spawn(Piped)` → `AsyncFd` → 有界轮询 wait」这条
 - `review.md` — 质量分析（R1–R8 已全部处置，见该文末「处置」）
 - `spike.md` — 0 号 spike 实测结果（D4/D5/D6/D10 已被证实；`AsyncFd` 的版本差异）
 - `../adr/0080-seabox-feature-isolation.md` — 决策记录
-- 前缀缓存契约（指纹锚）见 `docs/design-final/subagent-async.md:33`（`prefix_fingerprint_is_anchored_and_stable`）
+- 前缀缓存契约（指纹锚）见 `docs/arch/subagent-async/final.md:33`（`prefix_fingerprint_is_anchored_and_stable`）

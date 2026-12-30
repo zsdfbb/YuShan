@@ -1,7 +1,7 @@
 # tools-web（`websearch` / `webfetch`）— 架构上下文
 
 > 日期：2026-09-17 ｜ 性质：arch-explore 产出（现状 + 约束 + 范围）。**不做方案设计** —— 方案交 `arch-design`。
-> 上游：切片一已落地（`docs/design-final/search-tools.md`）；调研与两条已定决策见 `docs/arch/tools-align-pi/web-research.md`。
+> 上游：切片一已落地（`docs/arch/search-tools/final.md`）；调研与两条已定决策见 `docs/arch/tools-align-pi/web-research.md`。
 
 ## 概述
 

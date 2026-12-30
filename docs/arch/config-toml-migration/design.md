@@ -272,7 +272,7 @@ TUI: resolve_prompt(Login) → 选 search: tavily → 问 key → Request::SetWe
 | `logging::log()` 拿不到新日志目录 | `--config` 下仍写 `~/.yushan/logs`，破 M5 | 删 `YUSHAN_LOG_DIR` 后 | 装配期 `logging::init(paths.log_file)` 写进程级 `OnceLock`；`log()` 只读它 |
 | `read_result_budget()` 无参 | 删 env 后无法从配置取值 | 实现时 | 改 `ReadTool::with_result_budget(usize)`，由 `toolset.rs:45` 注入；删该函数与 env 常量 |
 | `WebConfig` 内部可变牵动签名 | `backends()` 调用点改 | 实现时 | 只有 `search.rs:88-100` 一个生产调用点（已核实） |
-| `weixin-channel` 新增叶子依赖 `ys-config` | 依赖图多一条边 | D1 采纳 | 单向：`weixin-channel → ys-config`（叶子、零 tokio），无反向边；`docs/design-final/ys-weixin-channel.md` 同步订正 |
+| `weixin-channel` 新增叶子依赖 `ys-config` | 依赖图多一条边 | D1 采纳 | 单向：`weixin-channel → ys-config`（叶子、零 tokio），无反向边；`docs/arch/ys-weixin-channel/final.md` 同步订正 |
 | 热生效只覆盖 `[websearch]` | 改 `[paths]`/`[runtime]` 需重启 | 运行时改文件 | 文档写明；`/login` 只碰 `[websearch]` 与 `[providers]` |
 
 **动手前必须先验证**：`crates/ys-config` 与 `apps/weixin-channel` 的 `toml`/`toml_edit` 依赖是否已在 `Cargo.lock` 可离线用（`toml 0.8.23`、`toml_edit 0.22.27` 已在本机 registry cache，**已核实**）。
@@ -378,7 +378,7 @@ TUI: resolve_prompt(Login) → 选 search: tavily → 问 key → Request::SetWe
 - `review.md` — 质量分析（本版的 R1–R12 均已在正文落实）
 - `docs/adr/0084-config-toml-and-env-removal.md` — 决策记录
 - `docs/adr/0083-websearch-config-in-config-json.md` — 被本轮「格式改 TOML」部分取代（仅格式，不取代其 env 剔除决策）
-- `docs/design-final/coding-agent-tui.md` §11 — 现有配置取数口
+- `docs/arch/coding-agent-tui/final.md` §11 — 现有配置取数口
 
 ## 12. 实施阶段（可独立验证的 4 个里程碑）
 

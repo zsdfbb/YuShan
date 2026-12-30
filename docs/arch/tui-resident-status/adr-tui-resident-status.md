@@ -2,7 +2,7 @@
 
 ## 状态
 
-accepted（2026-09-08，已实现：状态行与数据集中，见 `docs/design-final/coding-agent-tui.md`）
+accepted（2026-09-08，已实现：状态行与数据集中，见 `docs/arch/coding-agent-tui/final.md`）
 
 ## 上下文
 

@@ -32,7 +32,7 @@
 > `deepseek-v4-pro`），且会与端点真正提供的东西对不上。模型名只有一个来源：该端点
 > `/v1/models` 的目录。`/login` 取目录第一条当起始模型；拿不到目录就**只存凭证、不切
 > 端点**，让用户用 `/model <provider>/<name>` 点名。目录里的 `context_window` 也一并
-> 取代了写死的窗口表（见 `docs/design-final/compaction.md`）。
+> 取代了写死的窗口表（见 `docs/arch/compaction/final.md`）。
 
 ## 候选方案
 
@@ -137,7 +137,7 @@ build_model()                  → 使用 current_compat 构建
 Agent.set_model()
 ```
 
-**/model（无参数）—— 已按 as-built 修订（见 `docs/design-final/coding-agent-tui.md` M4/M9/M20）：**
+**/model（无参数）—— 已按 as-built 修订（见 `docs/arch/coding-agent-tui/final.md` M4/M9/M20）：**
 ```
 registry.catalog_entries_for_provider(每个已登录 provider) → 该 provider 拉到的 /v1/models 目录（拉不到就是空，无静态回退）
 env 直连（provider 无名）→ registry.catalog_entries_for_base(cfg.api_base) 的目录

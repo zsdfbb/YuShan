@@ -306,4 +306,4 @@ run_chain 循环（每个 backend）：
 
 - [`context.md`](./context.md) — 现状、约束与已确认决策
 - [`../../adr/0086-websearch-monthly-quota.md`](../../adr/0086-websearch-monthly-quota.md) — 决策记录
-- `docs/design-final/tools-web.md`、`docs/design-final/config-toml.md` — 实现后需补「配额」段
+- `docs/arch/tools-web/final.md`、`docs/arch/config-toml/final.md` — 实现后需补「配额」段

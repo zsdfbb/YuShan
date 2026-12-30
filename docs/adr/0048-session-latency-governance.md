@@ -2,7 +2,7 @@
 
 ## 状态
 
-accepted (partial)（2026-10-22；第一期已实现：见 `docs/design-final/session-latency-phase1.md`；第二/三期未做）
+accepted (partial)（2026-10-22；第一期已实现：见 `docs/arch/session-latency-phase1/final.md`；第二/三期未做）
 
 > 依据：`docs/arch/session-latency/context.md`（实测账单）、`design.md`（候选对比与分期）、
 > [`review.md`](../arch/session-latency/review.md)（`arch-validate` 核实结果）。
@@ -140,4 +140,4 @@ accepted (partial)（2026-10-22；第一期已实现：见 `docs/design-final/se
 - `docs/adr/0028-model-call-retry-and-timeout.md` —— 重试退避（核对后不改）
 - `docs/adr/0039-bash-redundant-cd-fact-echo.md` —— 冗余 `cd`（事实回显已证伪）
 - `docs/adr/0022-subagent-dispatch.md` —— subagent 决策（D14 = 能力由工具表决定）
-- `docs/design-final/compaction.md` —— 压缩 as-built（遗留 1 = `TokenLedger`）
+- `docs/arch/compaction/final.md` —— 压缩 as-built（遗留 1 = `TokenLedger`）

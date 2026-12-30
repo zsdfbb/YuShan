@@ -53,7 +53,7 @@
 `ys-tool::ApprovalHandler` 审批链、组合层权限门；三平台都有后端。
 
 **缺口**：见 `docs/TODO.md`（Linux 凭据拒绝、fail-closed 档、按端口控网、基于意图的动态授权、
-Windows 档的已知缺口见 `docs/design-final/windows.md` §3.2）。
+Windows 档的已知缺口见 `docs/arch/windows/final.md` §3.2）。
 
 ## 5. 逆向分析
 
@@ -73,7 +73,7 @@ Windows 档的已知缺口见 `docs/design-final/windows.md` §3.2）。
 
 场景与入口无关：同一个 harness 可由 TUI、`-p`、`--json` 事件流、`apps/ys-weixin-channel`
 （手机微信）、或自建的独立 app 承载。`--json` 是「给别的程序编排」的形态，
-契约见 `docs/design-final/headless-worker-contract.md`。
+契约见 `docs/arch/headless-worker-contract/final.md`。
 
 入站（收到事件 → 起一个回合）由**仓外的桥项目**负责，本仓只保证被 spawn 后跑完一个回合；
 微信 iLink 通道就是这样一个入口（`docs/arch/weixin-channel/context.md`）。

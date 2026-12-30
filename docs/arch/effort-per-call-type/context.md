@@ -2,8 +2,8 @@
 
 > 性质：**arch-explore 产出**（现状 + 约束 + 需求澄清）。方案设计留给 `arch-design`。
 > 日期：2026-10-27
-> 上游材料：`docs/reports/2026-10-27-reasoning-effort-comparison.md`（跨产品对照）、
-> `docs/design-final/effort.md`（本仓 as-built）、`docs/adr/0042-default-reasoning-effort-high.md`（默认值决策）。
+> 上游材料：`docs/arch/reasoning-effort-comparison/note-reasoning-effort-comparison.md`（跨产品对照）、
+> `docs/arch/effort/final.md`（本仓 as-built）、`docs/adr/0042-default-reasoning-effort-high.md`（默认值决策）。
 
 ## 概述
 
@@ -119,7 +119,7 @@ export const MIN_ANSWER_TOKENS = 1024;   // 保证答案至少留 1024
 
 > ⚠️ **两处纠正**（均经源码复核）：
 >
-> 1. `docs/reports/2026-10-27-reasoning-effort-comparison.md` §1 写「compaction 尊重 `thinkingLevel`」
+> 1. `docs/arch/reasoning-effort-comparison/note-reasoning-effort-comparison.md` §1 写「compaction 尊重 `thinkingLevel`」
 >    —— 字面没错，但容易被误读为「压缩有自己的一套分档规则」。**实际是原样透传当前会话档位**，
 >    用户设 `high` 则摘要也 `high` —— 与本章关心的问题（压缩该不该降档）**恰好相反**。
 >    全仓无任何「压缩特设低档」的常量（grep `thinkingLevel: "off"|"low"` 仅命中测试）。
@@ -266,7 +266,7 @@ fallbackModel: …… options.mainLoopModel ……
 ### 演进
 
 - 档位语义已两次调整（`off` 折叠规则、MiMo 档位集），每次都要同步 compat 折叠表与
-  `design-final/effort.md`。按调用类型分档会**再乘一层**（类型 × 模型代际）—— 折叠表可能爆炸。
+  `docs/arch/effort/final.md`。按调用类型分档会**再乘一层**（类型 × 模型代际）—— 折叠表可能爆炸。
 - `SubagentModelCache` 的键是 `(模型名, Option<String> 档位)`（`subagent.rs:543`）。
   若档位变成调用级，**这个缓存键的语义要重新定义**（实例不再由档位区分）。
 

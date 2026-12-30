@@ -8,7 +8,7 @@
 
 ## Status
 
-accepted（2026-10-23）。已实现，见 [`review-impl.md`](./review-impl.md) 与 `docs/design-final/coding-agent-tui.md` §20。
+accepted（2026-10-23）。已实现，见 [`review-impl.md`](./review-impl.md) 与 `docs/arch/coding-agent-tui/final.md` §20。
 
 > **实现期修正（两处）**
 > ① `render_completion` 返回 `Message`，**没有 `is_error` 位** —— 失败与被杀只能靠**措辞**
@@ -125,7 +125,7 @@ accepted（2026-10-23）。已实现，见 [`review-impl.md`](./review-impl.md) 
 - `apps/ys-agent/src/prompt.rs` 的两条 bg guideline
 - `apps/ys-agent/src/toolset.rs` 的父/子工具表指纹锚点（12 → 11 元）
 - `docs/arch/execution-efficiency/design.md` §4.6 / §4.7
-- `docs/design-final/coding-agent-tui.md` 的工具表描述
+- `docs/arch/coding-agent-tui/final.md` 的工具表描述
 
 ## 关联
 

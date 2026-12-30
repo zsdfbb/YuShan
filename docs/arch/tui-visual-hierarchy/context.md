@@ -47,7 +47,7 @@ App（is_turning / transcript / view）
 - **性能**：状态行每帧重建（1 Hz 刷钟 + 事件驱动）；`Vec<Span>` 与字符串拼接同阶，无新增分配级别。
 - **演进**：`status_text(app, width) -> String` 被 50 处测试当纯文本读（`.contains("deepseek-chat")`、精确 `assert_eq!`）⇒ 其**返回文本不得变**。
 - **组织**：`scripts/lint-fn-length.py`（`fn` ≤ 100 代码行）与 `lint-fn-name.py`（非测试 `fn` 名 ≤ 32 字符）是硬门禁。
-- **测试**：`docs/design-final/coding-agent-tui.md` §5 状态行段序、§14.9 槽位-元素映射表必须与本批改动同步（「静态状态断言必须带指针」）。
+- **测试**：`docs/arch/coding-agent-tui/final.md` §5 状态行段序、§14.9 槽位-元素映射表必须与本批改动同步（「静态状态断言必须带指针」）。
 
 ## 需求范围
 

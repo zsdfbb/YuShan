@@ -1,6 +1,6 @@
 # ADR — 微信通道采用「本仓新 app + spawn `--json`」并保持核心零改动
 
-- **Status**：accepted（2026-11-30，已实现：见 `docs/design-final/ys-weixin-channel.md`；评审结论见 `review.md`）
+- **Status**：accepted（2026-11-30，已实现：见 `docs/arch/ys-weixin-channel/final.md`；评审结论见 `review.md`）
 - **Date**：2026-11-30
 - **Deciders**：项目所有者
 - **相关**：`docs/arch/weixin-channel/context.md`（§5 形态裁决）、`docs/arch/weixin-channel/design.md`
@@ -84,7 +84,7 @@ iLink 只有 5 个端点，最重的活（回合 / 工具 / 会话 / skill）全
 | C3 退出码 75 兼表 `Cancelled` 与 `NoOutput` | 读终局事件区分，退出码只作交叉校验 |
 | C4 argv 形状 | 校验后拼接（`--json` 首 token、显式 `--`、id 形态正则） |
 
-**不修契约的理由**：修它要动 `docs/design-final/headless-worker-contract.md` 的 I1–I11，
+**不修契约的理由**：修它要动 `docs/arch/headless-worker-contract/final.md` 的 I1–I11，
 属另一个需求。绕法已被 `-p` 模式的 `PrintBuffer` 验证过（`main.rs:484-500`），桥侧照搬同一语义。
 
 结论写进 `apps/weixin-channel/README.md`，让下一个消费者不必重新踩。

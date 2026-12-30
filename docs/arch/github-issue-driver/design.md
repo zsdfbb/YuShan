@@ -154,7 +154,7 @@ bug 要「现象 / 期望 / 位置 / 证据」，feature 要「用途 / 期望�
 ```
 
 - `session_id` 不从本地编造：由子进程 `--json` 首行 `{"type":"session","id":…}` 读回
-  （`docs/design-final/headless-worker-contract.md` I3）。
+  （`docs/arch/headless-worker-contract/final.md` I3）。
 - `kind` 取自 issue 标签（`bug` / `feature`）；**缺标签按 `bug` 处理**。
 - `design` 是 `feature` 的设计文档路径（只在 feature 且非空时存在）；驱动器把它粘进提示词。
 - `phase` 五态：`new`（首次待跑）/ `in-progress`（回合已起）/ `pr-open`（PR 已开）/
@@ -352,7 +352,7 @@ cron ─▶ run
 | 项 | 量级 | 依据 |
 |---|---|---|
 | 一次 `run`（0 个命中） | 1 次 `gh issue list`，< 1 s | 无模型调用 |
-| 每个 issue 一个回合 | 与 `ys-agent --json` 单回合同价 | `docs/design-final/headless-worker-contract.md` |
+| 每个 issue 一个回合 | 与 `ys-agent --json` 单回合同价 | `docs/arch/headless-worker-contract/final.md` |
 | 驱动器自身常驻 | **0**（跑完即退） | 不做 daemon（D2） |
 | 新增代码 | 估计 ≈ 900–1400 行（含测试） | 对照 weixin-channel 的 2724 行（它是协议客户端更重） |
 

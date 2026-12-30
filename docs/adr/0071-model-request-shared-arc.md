@@ -86,7 +86,7 @@
 
 ## 关联
 
-- [model-request-arc.md](../design-final/model-request-arc.md) — **当前形态以它为准**
-- [2026-11-05-model-request-arc-report.md](../reports/2026-11-05-model-request-arc-report.md) — 实测数据与变异验证
-- [design-plans/completed/2026-11-05-model-request-arc.md](../design-plans/completed/2026-11-05-model-request-arc.md) — 设计计划
+- [model-request-arc.md](../arch/model-request-arc/final.md) — **当前形态以它为准**
+- [2026-11-05-model-request-arc-report.md](../arch/model-request-arc/report.md) — 实测数据与变异验证
+- [docs/arch/model-request-arc/design-plan.md](../arch/model-request-arc/design-plan.md) — 设计计划
 - ADR-0070 — 会话写入的 append-only 路径（同一 `JsonlSession` 的另一条性能路径）

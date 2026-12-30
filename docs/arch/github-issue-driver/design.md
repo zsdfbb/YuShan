@@ -1,7 +1,7 @@
 # github-issue-driver — 架构设计
 
 > 日期：2026-12-21 ｜ 状态：**设计已定、未实现**
-> 前序事实：`docs/goals.md` §0 判 G3「拉 issue → 改 → 测 → 提交 → 回写」**能力齐备** ——
+> 前序事实：`docs/goals.md` §1 把「拉 issue → 改 → 测 → 提交 → 回写」列作代码编写与仓库维护场景，能力已齐 ——
 > 缺的不是 agent 能力，是**回合之外的一层驱动**。
 > 形态先例：`docs/arch/weixin-channel/design.md`（新 app + spawn `ys-agent --json`，`crates/` 零改动）。
 
@@ -277,7 +277,7 @@ graph TD
 | `~/.yushan/skills/issue-solve/SKILL.md` | 回合内流程：先判 bug / feature，再定位 → 改 → 测 → `git commit`；feature 要同步 docs；**不调 gh、不 push** | 新 | 用户级 skill（不入本仓） |
 | `scripts/install.sh` | 加 `issue-driver` 目标 | 改 | `scripts/install.sh` |
 | `CONTRIBUTING.md` | 「提 Issue / PR」补三行 | 改 | `CONTRIBUTING.md` |
-| `docs/goals.md` | G3 那行回填落点 | 改 | `docs/goals.md:19` |
+| `docs/goals.md` | §1 仓库维护那节的回填落点 | 改 | `docs/goals.md` §1 |
 
 **依赖方向**：`apps/ys-issue-driver` 是叶子 crate，只经 argv + stdout 与 agent 耦合，
 **`crates/` / `adapters/` / `apps/ys-agent/` 零改动**（与 weixin-channel 相同，`apps/ys-agent` 没有 lib）。

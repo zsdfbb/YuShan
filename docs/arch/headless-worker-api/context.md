@@ -108,8 +108,7 @@ YuShan 只需要成为**第三个适配器**，不需要 bridge 改协议。
 - **指定会话 id**（`--session-id`）：引入 id 清洗、路径逃逸、并发冲突三个新问题，
   只为省 bridge 存一个字符串。`persistent_at` 已有 `path` 形参，将来是纯加法。
 - **MCP**：bridge 直接 spawn 进程，不走工具层，与工具面无关。
-- **「系统推一个回合」**：推送由 bridge 驱动，harness 不需要自己醒
-  （`docs/goals.md` 欠账 B 对这条路径**不成立**）。
+- **「系统推一个回合」**：推送由 bridge 驱动，harness 不需要自己醒（不依赖跨回合推进）。
 - **队列 / 去重 / 批处理 / 多租户**：bridge README 已写明这些归它自己。
 - **IPC / HTTP / socket 入口**：保持「一次 spawn = 一个回合」的进程模型。
 - **`--append-system-prompt`**：桥注的 `<bridge_context>` 可以走任务文本或工作区文件，

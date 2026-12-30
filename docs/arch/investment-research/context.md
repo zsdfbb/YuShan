@@ -66,7 +66,7 @@
 
 ## 约束
 
-- **技术**：不引新 crate（`docs/goals.md:165` 已定 `tools-finance` 无需求证据）；一切计算走 `bash` + `python3`。
+- **技术**：不引新 crate（`docs/goals.md` §3 定「取数由 `bash` 承担，不为此新建工具 crate」）；一切计算走 `bash` + `python3`。
 - **技术**：`webfetch` **拒收 PDF**（`adapters/tools-web/src/fetch.rs:116`，PDF → `ContentKind::Binary`，不落盘）；上限 5 MiB / 30s。⇒ 财报 PDF 不能走 `webfetch`。
 - **稳定性**：`websearch` 后端「各自配置才进链」（`adapters/tools-web/src/backends.rs:59-93`）；主路径不得依赖它。
 - **节奏**：**季度一次**（用户确认）。季度迭代单元决定落盘形态必须可比对。
@@ -86,7 +86,7 @@
 
 | 不做 | 理由 |
 |---|---|
-| `tools-finance` crate | 取数已由 akshare 完成，crate 只重复一遍（`docs/goals.md:165`） |
+| `tools-finance` crate | 取数已由 akshare 完成，crate 只重复一遍（`docs/goals.md` §3） |
 | 自建 PDF 解析器 | 结构化数据已覆盖；表格只需 `pdfplumber` 一条 pip |
 | `DisplayTool` / ECharts 报告 | 目标文档形态是 Markdown 表格，非 HTML（`docs/arch/etf-display-tool/` 的需求未被采纳） |
 | 指数 / 基本信息自动化 | 用户从券商手动取，落成手工快照即可解耦网络 |

@@ -14,7 +14,7 @@
 一句话：让「在微信里给一个 Bot 发消息」能驱起 YuShan 的一个回合，并把结果发回微信。
 
 这件事在本仓的历史上**已经有一份答案**：G4「连接飞书」被判为 ✅ 已闭环，理由是
-出站走 `bash` + `curl`、入站由**仓外的桥项目**负责 —— `docs/goals.md:20`。消费方
+出站走 `bash` + `curl`、入站由**仓外的桥项目**负责 —— `docs/goals.md` 的「接入形态」。消费方
 `../YuShan-lark-agent-bridge` 就摆在本仓旁边：每条飞书消息 spawn 一个 `ys-agent --json`
 进程跑一个回合（`../YuShan-lark-agent-bridge/src/agent/yushan/argv.ts:34`）。
 
@@ -244,7 +244,7 @@
    再端口级集成测，最后接真 iLink。
 3. 可直接复用 `tmp/pi-weixin-bridge` 的 iLink 客户端作为**协议参考**（可运行，且已剥离
    OpenClaw 依赖），把它的踩坑清单（§4 的 C1–C4）当验收项。
-4. **不初 `crates/`**（应为「不动 `crates/`」）：`docs/goals.md` 对 G4 的裁决是「入站由桥负责」，微信没有理由例外；
+4. **不初 `crates/`**（应为「不动 `crates/`」）：`docs/goals.md` 的「接入形态」定的是「入站由桥负责」，微信没有理由例外；
    A′ 保持这一点（新增 workspace 成员，不改任何现有 crate）。
 
 ---

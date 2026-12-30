@@ -83,7 +83,7 @@ ClawTeam 当前跑在 Claude Code 上；若未来改为以 YuShan 为底座，�
 
 1. ~~`.claude` 资产不兼容~~ → **已取消**（用户 2026-12-26 确认：**不需要**兼容 `.claude`；`.yushan/` 自有目录约定保留，ADR-0019 D2 不动）。
 2. ~~**Windows 是硬缺口**~~ → **已另轨**（用户 2026-12-26 确认：Windows 适配已在另一条主线工作中，不归本项）。
-3. **无 MCP**：`docs/goals.md:52-59,98-101` 已判定「优先级降级，第三遍再说」——`ToolPlugin`（`crates/ys-tool/src/plugin.rs:27`）已是接外部服务的装配缝；当前已接外部服务只有 1 个（巨潮）。**底座形态下仍可维持该结论**，除非 ClawTeam 明确要求复用 Claude Code 的 MCP 配置。
+3. **无 MCP**：`ToolPlugin`（`crates/ys-tool/src/plugin.rs:27`）已是接外部服务的装配缝；当前已接外部服务只有 1 个（巨潮）。**底座形态下仍可维持该结论**，除非 ClawTeam 明确要求复用 Claude Code 的 MCP 配置。
 4. **底座接入面缺来源/身份**（唯一未关闭的实质缺口）：`AgentInput` 只有 `message`（`crates/ys-loop/src/input.rs:4`），`ApprovalHandler` 只拿 `(tool_name, args)`，`ToolContext` 无来源字段。
 
 ## 已澄清（2026-12-26）
@@ -97,7 +97,7 @@ ClawTeam 当前跑在 Claude Code 上；若未来改为以 YuShan 为底座，�
 - [ ] **底座形态**：ClawTeam 是「在自己的 Rust 程序里 `use ys-runtime` 静态组装」（场景 A），还是「直接跑 `ys-agent` 二进制并驱动 `--json`」（场景 B）？**待用户确认**
 - [x] ~~**Claude Code 兼容诉求**~~ **已确认：不需要兼容 `.claude`**
 - [x] ~~**Windows**~~ **已确认：另主线在做，不在本范围**
-- [ ] **MCP**：`docs/goals.md` 已降级（`ToolPlugin` 当装配缝）—— ClawTeam 是否同意维持该结论（不提供 MCP client）？**待用户确认**
+- [ ] **MCP**：`ToolPlugin` 已能当装配缝，早年已降级 —— ClawTeam 是否同意维持该结论（不提供 MCP client）？**待用户确认**
 - [ ] **来源/身份传递**：按来源做策略时，走「一个来源一个 `Agent`」（不动公开面），还是要在 `AgentInput` / `ToolContext` / `ApprovalHandler` 增加来源字段（改公开面）？**待用户确认**
 - [ ] **定位承诺**：YuShan 是「组件化 runtime + 可选安全组件」、由 ClawTeam 自担平台差异，还是要成为企业底座？**待用户确认**
 

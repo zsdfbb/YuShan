@@ -28,7 +28,7 @@ shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换
 | 退出信号 | `apps/ys-agent/src/main.rs`、`apps/weixin-channel/src/bridge.rs` | `SIGTERM` + `SIGINT` | 只有 Ctrl+C |
 | home 目录 | `crates/ys-config/src/paths.rs`、`crates/ys-seabox/src/config.rs`、`crates/ys-seabox/src/macos/sbpl.rs`、`apps/ys-agent`、`apps/weixin-channel`、`adapters/tools-web` | `$HOME` | `$HOME` → `$USERPROFILE` |
 | 进程存活探测 | `adapters/tools-basic/src/proc_state.rs::proc_state` | `kill(pid, 0)` / `sysctl` | `OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject(0)` |
-| 沙箱是否可用 | `crates/ys-seabox/src/lib.rs::sandbox_applicable` | linux 恒 `true`；macOS 试跑 `sandbox-exec` | 试建再删一个 AppContainer profile（真探测） |
+| 沙箱是否可用 | `crates/ys-seabox/src/lib.rs::sandbox_applicable` | linux 恒 `true`；macOS 试跑 `sandbox-exec` | **仍恒 `false`**（真探测 `probe_appcontainer` 只给 `check` 用，接线未做，见 §3.2） |
 | 参数文件（`@file`）分词 | `crates/ys-seabox/src/profile.rs::tokenize` | `\` 转义任意下一字符 | `\` 只转义 shell 元字符，否则原样保留（否则 `C:\Users\…` 会被吃掉反斜杠） |
 | 状态落盘的目录 fsync | `apps/weixin-channel/src/state.rs::write_locked` | `File::open(dir)?.sync_all()` | 跳过（Windows 上打开目录即 Access Denied） |
 | 临时目录兜底 | `apps/ys-agent/src/worktree.rs::fallback_tmp` | `/tmp` | `$TEMP` → `$TMP` → `C:\Windows\Temp` |
@@ -62,8 +62,10 @@ shell 调用换成 `cmd /C`、进程终止换成 `taskkill /T /F`、文件锁换
 - 平台工厂本来就对第三个平台 bail，本次让它**在 Windows 上编译通过**：
   `child` 模块 `cfg(unix)`（它整篇是 `poll` + `fcntl` + `OwnedFd`）；`SandboxImpl::execute` 的默认实现同样分平台。
 - `libc` 依赖降为 `[target.'cfg(unix)'.dependencies]`；`geteuid()` 统一走 `running_as_root()`（非 unix 恒 `true`）。
-- `sandbox_applicable()` 在 Windows 上做**真探测**（试建再删一个 AppContainer profile）；
-  其余非 Linux / macOS 平台仍恒 `false`。
+- `sandbox_applicable()` 在 Windows 上**仍恒 `false`**：真探测 `windows::imp::probe_appcontainer()`（试建再删一个
+  AppContainer profile）已存在，但只被 `check_capabilities()` 用过，`sandbox_applicable()` 没有 `#[cfg(target_os = "windows")]`
+  臂，落进「非 Linux / macOS ⇒ 恒 `false`」那条。后果是靠它当守卫的用例在 Windows 上全跳过
+  （`assembly` 2 例、`app_loop` 1 例、`bash` 2 例、`bg_tools`、`ocr`、`fsop`、`launch`）。
 - `config.rs` 与 `macos/sbpl.rs` 的 `expand_tilde` 补 `$USERPROFILE` 回退（Windows 不设 `HOME` ⇒ `~/.ssh` 展开不了）。
 - `profile.rs::tokenize` 的 `\` 只转义 shell 元字符（空白 / 引号 / `\` / `#`），否则原样保留：否则 Windows 绝对路径里的反斜杠被吃掉。
 - `cli.rs`：`seccomp_filter_fd` 从 `RawFd`（`std::os::fd` 在 Windows 上不存在）改成 `i32`；
@@ -178,8 +180,15 @@ Windows 上 `bash` 工具描述是 `cmd /C`，与 unix 的 `sh -c` 不同 ⇒ �
    `cmd /D /C "echo hi"` 会把整个带引号的串当命令名。`build_command_line` 对
    cmd 的 `/C` / `/K` 后那一个参数原样拼。
 
-未实现（写进 `docs/TODO.md:21`）：`StdioConfig::Fd`（unix-only）、`StdioTarget::Files` 的沙箱路径、
-凭据拒绝清单、网络控制（AppContainer 不给 `internetClient` 能力即断网，但无按端口粒度）。
+`StdioConfig::Fd` 仅 unix（Windows 用 `Handle`，`windows/imp.rs` 收到 `Fd` 会 bail）；`StdioTarget::Files` 的沙箱路径
+走 `StdioConfig::Handle`（`launch.rs::sandbox_stdio` 的 Windows 臂，§3.2 有实测）。
+
+未实现（写进 `docs/TODO.md:21`）：凭据拒绝清单（`WindowsConfig.credential_paths` 有字段但不生效，
+`launch.rs::build_config` 的 Windows 臂忽略该入参）、网络按端口控制（AppContainer 不给 `internetClient`
+能力即断网，但无按端口粒度）、`sandbox_applicable()` 的 Windows 真探测、`--windows-*` 的 CLI flag
+（只有库 API，`cli.rs` 明写「本轮只落地库 API」）、平台互斥检查的 Windows 分支（设计写「Windows 上用
+`--landlock` / `--seccomp-*` / `--mac-*` 硬错」，`cli.rs` 只有 Linux 拒 `--mac-*` 与 macOS 拒 Linux 专属两处，
+Windows 上这些旗标被静默忽略）。
 
 ### 3.3 DACL 的改法与还原
 
@@ -340,7 +349,8 @@ $ cp target/release/ys-agent.exe /path/in/PATH/ys-agent.exe
 - **沙箱可用**：`ys-seabox` 的 Windows 后端 = AppContainer（文件系统边界）+ Job Object（进程树）；
   默认读边界是「系统目录 + 工作区」（不承诺读全盘，AppContainer 是白名单模型）。
   `bash_bg` 的 `StdioTarget::Files` 走 `StdioConfig::Handle`（`DuplicateHandle` 后交 `STARTUPINFO.hStd*`）。
-  未实现：凭据拒绝清单、网络控制。
+  未实现：凭据拒绝清单、网络控制、`sandbox_applicable()` 的 Windows 真探测、`--windows-*` CLI flag、
+  平台互斥检查的 Windows 分支（详见 §3.2）。
 - **`bash` 工具跑的是 `cmd /C`**，不是 POSIX sh：`ls` / `cat` / `od` / `tr` 这些不存在，管道与引号规则也不同。
   工具描述里会写明是 `cmd /C`。想让 agent 用 Git Bash 就跑 `cmd /C "bash.exe -c \"...\""`。
 - **控制台编码**（本轮修复）：ys-agent 启动时把控制台输出代码页切到 UTF-8（65001）；

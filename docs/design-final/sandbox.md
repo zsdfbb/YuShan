@@ -184,7 +184,8 @@ to allow more, ask the user to switch to read-write (sandbox = "rw" in config.to
   真跑一次 `sandbox-exec -p '(version 1)(allow default)' /usr/bin/true`，退出码 0 才算可用。
   外层已套沙箱时（测试自己跑在沙箱里）嵌套 apply 被拒为 `Operation not permitted`，
   `Exec::sandboxed` 仍能构造成功、但 spawn 一律 exit 71 ⇒ 这批用例前置跳过，不报假失败。
-  Linux 侧恒 `true`（Landlock 无嵌套限制）。
+  Linux 侧恒 `true`（Landlock 无嵌套限制）。**Windows 侧仍恒 `false`**（真探测没接上，见 `docs/design-final/windows.md` §3.2），
+  ⇒ 靠它当守卫的沙箱用例在 Windows 上一律跳过。
 - **进程存活探测不 spawn `ps`**（`ys_tools_basic::proc_state`）：`kill(pid, 0)` + `proc_pidinfo(PROC_PIDT_SHORTBSDINFO).pbsi_status == SZOMB`（Linux 读 `/proc/<pid>/stat`），
   命令行用 macOS 的 `sysctl(KERN_PROCARGS2)` / Linux 的 `/proc/<pid>/cmdline`。
   某些受限环境里 `ps` 被拒（`Operation not permitted`）而内核 API 仍可用。

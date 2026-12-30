@@ -118,4 +118,5 @@
 - 用 `arch-design` 在「机制 vs 策略」两条轴上出候选方案：策略文件承载形状 × 策略到机制的翻译落点 × 来源感知是否进 `ApprovalHandler`。
 - 若要验证某条假设（如「来源信息能否不破坏现有 `ToolContext`/`ApprovalHandler` 签名地传下去」），先用 `prototype`。
 - 参考：`docs/arch/sandbox-scenario-positioning/context.md`（场景区分）、`docs/design-final/sandbox.md`（as-built）、`docs/adr/0096-security-as-optional-component.md`、`docs/adr/0080-seabox-feature-isolation.md`、`docs/extension-points.md`、`docs/CONTEXT.md`、`docs/design-final/config-toml.md`。
-- 机制侧已有缺口（文件工具路径闸、`ocr`、Linux 凭据 / 资源上限、fail-closed）已归入 `docs/TODO.md`「沙箱与 OS 层隔离的缺口」。
+- 机制侧已有缺口（Linux 凭据、资源上限、fail-closed）已归入 `docs/TODO.md`「沙箱与 OS 层隔离的缺口」；
+  文件工具路径闸与 `ocr` 后来已由 ADR-0102 收进 `__fsop` 子进程（不再欠账）。

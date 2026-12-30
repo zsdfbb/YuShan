@@ -412,7 +412,7 @@ graph TD
 |---|---|
 | 子表里没有 `remember`，写不进记忆 | 子表只有基础 11 元、**永远无追加段**（`assembly.rs:257`）；`remember` 在父表追加段（`assembly.rs:530`） |
 | 子 agent 完成后会**回流**主会话并起一个父回合 | `results.deliver` → `Wake::SubagentReturned` → `run_chain`（`app_loop.rs:535-551`） |
-| 内建文件工具一旦加上路径边界检查，这条路立刻断 | `docs/TODO.md` 沙箱缺口 ①（`read.rs:84` 等六处要加 `starts_with(workspace)`） |
+| 内建文件工具一旦加上路径边界检查，这条路立刻断 | `docs/TODO.md` 无此条目了——路径边界已由 ADR-0102 收进 `__fsop` 子进程，读外部文件已被内核拒 |
 | 读长 jsonl 要翻好几轮，每轮一次调用 | 16 KiB 读取预算 |
 
 **否决「把复盘做成 follow-up 回合（追加一条消息到主会话）」**：

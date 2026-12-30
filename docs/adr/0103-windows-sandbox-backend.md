@@ -42,7 +42,7 @@
    **不承诺「读全盘」**（复刻它要手工维护系统目录清单）。这是三平台已知差异，写进 as-built 差异表。
 5. **平台配置面双向互斥沿用到 Windows**：Windows 上用 `--landlock` / `--seccomp-*` / `--mac-*` 硬错，
    与 README 现有的 Linux/macOS 互斥规则同形。
-6. **不改「探测失败降级直通」这条不变量**（`docs/TODO.md:23` ④ 是独立待办）。
+6. **不改「探测失败降级直通」这条不变量**（`docs/TODO.md` 的沙箱缺口条目 ② 是独立待办）。
    `sandbox_applicable()` 只把 `false` 改成**真探测**（试建再删一个 AppContainer profile），
    `build_config` 仍由 `Exec::detect` 的 `Err` 分支降级 + hint。
 7. **不新增抽象层**：不把 Windows 配置面抽象成平台无关 schema（与 ADR-0096 决策 3 一致），
@@ -50,7 +50,7 @@
 
 ## Considered Options
 
-- **A · 维持 no-op**（否决）：Windows 上 `bash` 完全无边界；`docs/TODO.md:23` 的缺口清单里
+- **A · 维持 no-op**（否决）：Windows 上 `bash` 完全无边界；`docs/TODO.md` 的「沙箱与 OS 层隔离的缺口」条目里
   Windows 这一条是唯一「整平台无保护」的。
 - **B · AppContainer + Job Object（采纳）**：唯一能在无管理员权限下做到路径级边界的组合。
 - **C · 受限令牌 + 手写 ACL**（否决）：路径边界仍要 ACL，令牌只降权，两套机制叠用增加归因复杂度。

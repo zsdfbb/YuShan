@@ -14,6 +14,9 @@
     → Job Object（`process_group` 的组杀）
   - `ys-seabox check` 在 Windows 上输出 AppContainer / Job Object 能力矩阵
   - 拒绝归因：`DenyMechanism::AppContainer`（按 stderr 里的 `Access is denied` / `拒绝访问` 判）
+  - 未做（见仓内 `docs/TODO.md` 的 Windows 适配条目）：凭据拒绝清单
+    （`WindowsConfig.credential_paths` 有字段但不生效）、按端口控网、
+    `sandbox_applicable()` 的真探测（仍恒 `false`）、`--windows-*` 的 CLI flag、平台互斥检查
 
 ### 变更（**含 breaking**）
 

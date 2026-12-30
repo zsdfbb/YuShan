@@ -21,6 +21,10 @@
 与 `macos: MacOsConfig`（`config.rs:48`）同构，并**沿用既有裁决：平台配置面双向互斥**
 （`README.md:51-52`）——Windows 上用 `--landlock` / `--seccomp-*` / `--mac-*` 一律硬错。
 
+> **as-built 偏差**：`--windows-*` 的 CLI flag 尚未开（`cli.rs` 明写「本轮只落地库 API」），
+> 这份互斥检查也没有 Windows 分支（只有 Linux 拒 `--mac-*` 与 macOS 拒 Linux 专属两处，
+> 在 Windows 上那些旗标被静默忽略）。见 `docs/TODO.md` 的 Windows 适配条目。
+
 ```
 pub struct WindowsConfig {
     /// 可写目录根（递归，含删除权）。对应 --windows-write
@@ -129,8 +133,10 @@ unix 走现有的 `AsyncFd<OwnedFd>`（`launch.rs:183`）；Windows 用 tokio �
 - `sandbox_applicable()`（`lib.rs:463-467`）在 Windows 上改为**真探测**：
   试建一个 AppContainer profile（`CreateAppContainerProfile`）再删掉；
   成功 ⇒ `true`，失败 ⇒ `false`。
+  **as-built 未接线**：`windows::imp::probe_appcontainer` 已存在但只给 `check` 用，
+  `sandbox_applicable()` 在 Windows 上仍恒 `false`（见 `docs/TODO.md:19`）。
 - `build_sandbox`（`launch.rs:577`）的 `Err` 分支保持原样：Windows 上探测失败 ⇒
-  降级直通 + `unavailable_hint`（`launch.rs:602`）。**不引入 fail-closed**（那是 `docs/TODO.md:23` ④ 的独立待办）。
+  降级直通 + `unavailable_hint`（`launch.rs:602`）。**不引入 fail-closed**（那是 `docs/TODO.md` 的沙箱缺口条目 ② 的独立待办）。
 - `check_capabilities()` 的 Windows 分支（`lib.rs:242-254`）从写死的「not supported」表改成真探测输出：
   AppContainer / Job Object / 当前进程是否有管理员令牌（仅诊断，不作为可用性判据）。
 
@@ -162,5 +168,4 @@ unix 走现有的 `AsyncFd<OwnedFd>`（`launch.rs:183`）；Windows 用 tokio �
 
 - 不改「探测失败降级直通」这条不变量。
 - 不做出口代理 / 按域名控网 / 改前快照 / 资源上限（各自独立立项）。
-- 不做内置文件工具（`write`/`read`/`edit`）的路径边界检查（`docs/TODO.md:23` ①）。
 - 不把 Windows 配置面抽象成平台无关 schema（`docs/adr/0096` 已否决）。

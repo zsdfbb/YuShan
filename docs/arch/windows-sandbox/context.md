@@ -68,7 +68,7 @@
   - `default-features = false` 下 `ys-seabox` 不进依赖图、`Exec` 是零字段 ZST（`design-final/sandbox.md:14`）；
     Windows 后端不得破坏这条。
   - 关闭态行为须**逐字节不变**；`--no-default-features` 构建仍不得引入 `ys-seabox`。
-  - 现有不变量：能力探测失败是**降级直通**（不 fail-closed），`docs/TODO.md:23` 的 ④ 已把
+  - 现有不变量：能力探测失败是**降级直通**（不 fail-closed），`docs/TODO.md` 的沙箱缺口条目 ② 已把
     fail-closed 列为独立待办 —— Windows 后端不应顺手改这条。
 - **性能**：`Sandbox` 每 workspace 构造一次复用；`build_config` 把策略翻成平台配置。
   Windows 每个 workspace 建一次 AppContainer profile 与 ACL 授予，属于构造期成本，不进每条命令热路径。
@@ -88,9 +88,8 @@
 
 ### 范围外（明确不做的）
 
-- 修改「能力探测失败降级直通」这条不变量（`docs/TODO.md:23` ④ 是独立待办）。
+- 修改「能力探测失败降级直通」这条不变量（`docs/TODO.md` 的沙箱缺口条目 ② 是独立待办）。
 - 补 Windows 上的出口代理、按域名控网、改前快照、资源上限（各自独立立项）。
-- 补内置文件工具（`write`/`read`/`edit`）的路径边界检查（`docs/TODO.md:23` ①）。
 - 让 AppContainer 与 Landlock/Seatbelt 的**配置面**统一成一个平台无关 schema：
   `docs/adr/0096` 已明说不新增抽象层。
 

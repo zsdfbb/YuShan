@@ -46,11 +46,16 @@ Agent 会代表用户频繁执行 shell 命令、修改文件、运行构建。�
 | macOS | ✅ 已在 27.0.1 / arm64 实测 | Seatbelt（SBPL + `sandbox-exec`） |
 | Windows | ✅ 已在 x86_64-pc-windows-msvc 实测 | AppContainer（文件系统 ACL）+ Job Object（进程树） |
 
+> Windows 后端的已知缺口：无凭据拒绝清单（`WindowsConfig.credential_paths` 有字段但不生效）、
+> 无按端口控网、`sandbox_applicable()` 在 Windows 上仍恒 `false`、`--windows-*` 只有库 API、
+> 无平台互斥检查。详见仓内 `docs/design-final/windows.md` §3.2。
+
 > Seatbelt / `sandbox-exec` 自 macOS 10.5 起就存在，但本项目**仅在 27.0.1 / arm64 上实测过**；
 > 更旧版本未验证，不在此承诺。
 
 两个后端的配置面**双向互斥**，误用会硬错误而不是静默忽略：macOS 上 `--landlock` / `--unshare-*` /
 `--seccomp-*` / `--cap-*` / `--bind` 均报错并提示改用 `--mac-*`；Linux 上 `--mac-*` 报错并提示改用 `--landlock`。
+Windows 上目前**无对应 CLI flag**（配置面只有库 API），也没有加互斥检查——平台专属旗标会被静默忽略。
 
 ### macOS 快速上手
 

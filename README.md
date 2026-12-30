@@ -38,9 +38,9 @@ $ ys-agent --json "跑一遍测试"    # 事件流，给别的程序吃
 
 - **派活能给子 agent 换模型**：粗活派给便宜的模型、复核派给强的，主 agent 自己的模型不受影响。
 - **TUI 直接渲染 Markdown**：回答里的标题、列表、代码块、表格按排版画出来；窄窗口放不下的表格退回原文，而不是画坏。
-- **自带命令沙箱**：跑命令、搜文件这类工具默认关在系统级沙箱里，越界由内核直接拒绝，不用装 Docker。
+- **自带命令沙箱**：跑命令、搜文件这类工具默认关在系统级沙箱里，越界由内核直接拒绝，不用装 Docker。Linux（Landlock + seccomp）、macOS（Seatbelt）、Windows（AppContainer + Job Object）三平台都有后端。
 - **事件流能当接口用**：`--json` 一行一件地把发生的事报出来；退出码区分「能重试」和「重试也没用」，方便被别的程序调用。
-- **模型后端可换**：内置十家服务商的登录入口，各家接口差异已处理，也能直接写配置指向自己的服务。
+- **模型后端可换**：内置八家服务商的登录入口（deepseek / minimax / opencode-go / zen / glm / glm-coding / mimo / strata），各家接口差异已处理；另有 `custom` 直接指向自己的服务。
 - **轻**：单个可执行文件约 10 MB，空转 23 MiB，不需要 Node / JVM / Python（见上表）。
 - **各部分可拆开用**：模型、工具、界面都能单独替换，不想要界面就用事件流自己接。
 
@@ -57,7 +57,7 @@ $ ./scripts/install.sh                  # 构建 release，装到 ~/.local/bin
 $ ys-agent
 ```
 
-Windows（PowerShell / cmd，不需要 WSL）：
+Windows（PowerShell / cmd，不需要 WSL；需装 MSVC 链接器，缺时跑 `winget install Microsoft.VisualStudio.2022.BuildTools`）：
 
 ```console
 > .\scripts\install.cmd                  # 构建 release + 安装 + 写进用户 PATH
@@ -111,12 +111,7 @@ apps/        可执行程序（ys-agent / ys-weixin-channel）
 docs/        设计、决策记录、现状文档
 ```
 
-```console
-$ ./scripts/install.sh hooks   # 装 pre-push 钩子（clone 后跑一次）
-$ ./scripts/cargo-build.sh     # 构建（别直接用 cargo build，有增量垃圾清理）
-$ ./scripts/par-test.sh        # 全量测试（跨二进制并行，必须用它）
-$ ./scripts/verify.sh          # 完整门：测试 + 变异测试
-```
+想改代码？构建、测试与约定在 [`CONTRIBUTING.md`](CONTRIBUTING.md) 和 [`AGENTS.md`](AGENTS.md)（后者是给编程 agent 的简版上下文）。
 
 | 想看什么 | 去哪 |
 |---|---|
@@ -124,9 +119,18 @@ $ ./scripts/verify.sh          # 完整门：测试 + 变异测试
 | 约定与硬性约束 | [`AGENTS.md`](AGENTS.md) |
 | 架构（分层 / 信道 / 时序 / 数据流） | [`docs/architecture.md`](docs/architecture.md) |
 | 当前实现形态（含与设计的分歧） | [`docs/design-final/`](docs/design-final/) |
-| 决策原因 / 未完成项 / 贡献方式 | [`docs/adr/`](docs/adr/) / [`docs/TODO.md`](docs/TODO.md) / [`CONTRIBUTING.md`](CONTRIBUTING.md) |
+| 未完成项 | [`docs/TODO.md`](docs/TODO.md) |
+| 决策原因 / 贡献方式 | [`docs/adr/`](docs/adr/) / [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 
-`v0.0.2`，接口还会动；核心循环和 CLI 已能日常使用。
+## 现状与已知缺口
+
+`v0.0.2`，接口还会动；核心循环和 CLI 已能日常使用，三平台（Linux / macOS / Windows）均已实测。
+
+已知缺口（台账在 [`docs/TODO.md`](docs/TODO.md)）：
+
+- 凭据拒绝清单只在 macOS 生效，Linux 与 Windows 都没有。
+- 网络隔离缺粒度：Linux / macOS 默认放通，Windows 不开 `internetClient` 能力即断网，但三平台都不能按端口控。
+- Windows 的沙箱配置面只有库 API，没有 `--windows-*` 参数；`sandbox_applicable()` 的真探测也没接上。
 
 ## License
 

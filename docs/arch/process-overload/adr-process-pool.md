@@ -15,7 +15,7 @@ ys-agent 运行期会出现大量子进程把系统拖到过载：六类工具�
 
 ## 决策
 
-1. 在 `tools-basic` 内新增纯 std 的 `process_pool` 模块：固定上限（默认 32，配置键 `[runtime].max_processes`，启动期定死、运行期不可变），宿主自身占 1 个名额，实际可派生 31 个。统计口径是单个 ys-agent 进程及其派生树，不跨进程共享。
+1. 在 `tools-basic` 内新增纯 std 的 `process_pool` 模块：固定上限（默认 128，配置键 `[runtime].max_processes`，启动期定死、运行期不可变），宿主自身占 1 个名额，实际可派生 127 个。统计口径是单个 ys-agent 进程及其派生树，不跨进程共享。
 2. 名额许可 `Permit` 随 `Child` 句柄 RAII 传递；`Exec` 统一在派生前取名额，六类派生点与宿主 git / worktree / ulimit 探测共用同一个 `Arc<ProcessPool>`。
 3. 名额满时进入侵入式等待队列零轮询等待，受单次工具 300 秒预算约束并响应取消；不承诺严格 FIFO；同步路径用 `Condvar` 桥，异步路径用 `Waker`，两者共用队列与摘链逻辑，不占 runtime worker 轮询。
 4. 按子进程类型划分收尸权，杜绝 `waitpid` 争抢：异步直通子进程由 tokio 收尸，`Child::wait` 拿到 `ExitStatus` 后写回槽并归还名额；同步直通与沙箱子进程由常驻 reactor 收尸，Linux 用 `pidfd_open` + epoll + `waitid(P_PIDFD, ..., WEXITED | WNOHANG)`，macOS 用 `EVFILT_PROC(pid, NOTE_EXIT)` + `waitpid(pid, WNOHANG)`。进程变僵尸即刻归还，不等输出管道 EOF、不等 `Child` 句柄 drop；`Child::wait` / `try_wait` 按子进程类型分派，后台注册表的裸 pid 路径改为读槽状态，由名额池管理的子进程不留僵尸。
@@ -28,7 +28,7 @@ ys-agent 运行期会出现大量子进程把系统拖到过载：六类工具�
 
 ## 后果
 
-- **好**：进程峰值有硬上界；名额在进程变僵尸瞬间归还，不被管道 EOF 与句柄释放拖住；由名额池管理的子进程不留僵尸；清理不再放大过载；EAGAIN 可识别，不再伪装成沙箱故障；在跑子 agent 一个真值；名额上限可换算私有内存上界（31 × 2.2 MB ≈ 68 MB）。
+- **好**：进程峰值有硬上界；名额在进程变僵尸瞬间归还，不被管道 EOF 与句柄释放拖住；由名额池管理的子进程不留僵尸；清理不再放大过载；EAGAIN 可识别，不再伪装成沙箱故障；在跑子 agent 一个真值；名额上限可换算私有内存上界（127 × 2.2 MB ≈ 279 MB）。
 - **代价**：满额排队最长 300 秒，需探针观察饥饿；收尸权调整覆盖 `launch.rs`、`ys-seabox` Linux 侧、`background.rs`、`proc_group.rs`；旧 Linux 内核降级路径归还滞后；Windows 无 `killpg`，沿用 `docs/arch/windows/final.md` §3.2 的缺口说明。
 - **验收**：以名额池并发峰值为主判据，系统任务数撞顶次数与 EAGAIN 报错为旁证；内核通知路径断言无状态为 Z 的受管僵尸，降级路径只断言名额不泄漏；系统全局任务数不受本进程控制，不写进单元测试断言。
 

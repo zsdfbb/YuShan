@@ -6,7 +6,7 @@
 
 设计已按下列建议修订，红灯项清零，可进入 Phase 2：
 
-- macOS 直通臂收尸权：异步直通归 tokio，写回 `ExitStatus` 并归还名额；同步直通与沙箱归 reactor（`design.md` §3.4）。
+- macOS 直通子进程收尸权：异步直通归 tokio，写回 `ExitStatus` 并归还名额；同步直通与沙箱归 reactor（`design.md` §3.4）。
 - `background.rs` 裸 pid 路径列入改动清单与 T9（`design.md` §3.5、§5）。
 - 验收按路径分列：内核通知路径断言无 Z 状态僵尸，降级路径只断言名额不泄漏（`design.md` §3.7、I5）。
 - reactor 失活：注册失败启动期硬错 `ReactorUnavailable { errno }`；panic 保护性 `Drop` 唤醒全部等待者并返回 `ReactorLost`（`design.md` §3.9、T15）。
@@ -33,7 +33,7 @@
 
 **黄的部分**：
 
-1. **macOS 直通臂的收尸权冲突**：`Child::Plain` 是 `tokio::process::Child`（`adapters/tools-basic/src/launch.rs:63`），tokio 自己注册了 `SIGCHLD`/kqueue 并会 `waitpid`。设计说「reactor 是唯一收尸者，`Child` 三臂改为读槽状态」，但直通路径下 tokio 仍可能先收尸，reactor 的 `waitpid(pid, WNOHANG)` 拿到 `ECHILD`。设计写了 `ECHILD` 照常归还名额，却没有说明**退出状态从哪里来**：若 tokio 已收走，槽里没有 `ExitStatus`，`Child::wait` 读不到真实退出码。这是可行性缺口，不是小细节。
+1. **macOS 直通子进程的收尸权冲突**：`Child::Plain` 是 `tokio::process::Child`（`adapters/tools-basic/src/launch.rs:63`），tokio 自己注册了 `SIGCHLD`/kqueue 并会 `waitpid`。设计说「reactor 是唯一收尸者，`Child` 三种子进程改为读槽状态」，但直通路径下 tokio 仍可能先收尸，reactor 的 `waitpid(pid, WNOHANG)` 拿到 `ECHILD`。设计写了 `ECHILD` 照常归还名额，却没有说明**退出状态从哪里来**：若 tokio 已收走，槽里没有 `ExitStatus`，`Child::wait` 读不到真实退出码。这是可行性缺口，不是小细节。
 2. **Linux `wait_pid` 与 `direct_fork_pid` 在 PID namespace 下不同**：`LinuxChild` 的 `wait_pid` 是 namespace init 的 pid（`crates/ys-seabox/src/linux/mod.rs:293,382`），而设计把名额绑在 `direct_fork_pid`；两者在 pid-ns 开启时是同一个，但 `kill_pid` 是 `business_host_pid`（`:430`），需要明确三者关系，否则清理路径会与名额槽脱钩。
 3. **errno 类型化穿透范围被低估**：`spawn_sandbox` 当前把 `ys_seabox::Sandbox::spawn` 的 anyhow 错误 `.map_err(|e| e.to_string())`（`launch.rs:638`），macOS 侧又用 `.with_context(...)` 包住 `cmd.spawn()`（`crates/ys-seabox/src/macos/imp.rs:232`）。要让 `raw_os_error()` 穿透，必须改 `ys-seabox` 的 `SandboxImpl::spawn` 返回类型或加一个错误链下探函数，这已超出「一个模块」的改动面。设计把它写成局部改动，评估偏乐观。
 
@@ -43,7 +43,7 @@
 
 **未对齐的契约**：
 
-- `background.rs` 的 `BgHandle::kill_blocking` / `kill_async` / `reap` 直接持有裸 pid 并调 `kill_group(self.pid)` 与 `child.try_wait()`（`adapters/tools-basic/src/background.rs:149,162,991,999`）。若收尸权上移，这些路径必须改为经槽状态读退出码；否则 reactor 与 `reap` 会争抢收尸。设计只提了 `Child` 三臂，漏了后台注册表的裸 pid 路径。
+- `background.rs` 的 `BgHandle::kill_blocking` / `kill_async` / `reap` 直接持有裸 pid 并调 `kill_group(self.pid)` 与 `child.try_wait()`（`adapters/tools-basic/src/background.rs:149,162,991,999`）。若收尸权上移，这些路径必须改为经槽状态读退出码；否则 reactor 与 `reap` 会争抢收尸。设计只提了 `Child` 三种子进程，漏了后台注册表的裸 pid 路径。
 - `bash.rs` 的插话路径先杀组再取回已捕获输出（`bash.rs:831`），依赖 `terminate` 后 `out_task` 排空；若 reactor 在 `killpg` 后立刻收尸，`Child` 的退出状态可读但管道仍可能未排空，这个语义要保持，设计已说「reactor 不接管业务输出」，但测试矩阵没有覆盖这条。
 
 ## 可理解性
@@ -73,7 +73,7 @@
 
 | 排序 | 风险 | 影响 | 可能性 |
 |---|---|---|---|
-| 1 | macOS 直通臂 tokio 与 reactor 争抢收尸，退出状态丢失 | 高 | 高 |
+| 1 | macOS 直通子进程 tokio 与 reactor 争抢收尸，退出状态丢失 | 高 | 高 |
 | 2 | background 注册表裸 pid 路径漏改，reactor 与 `reap` 争抢 | 高 | 高 |
 | 3 | errno 穿透改动面超出 `process_pool` 一个模块 | 中 | 高 |
 | 4 | reactor panic / 注册失败导致全池饿死 | 高 | 中 |
@@ -84,7 +84,7 @@
 
 ### 易修复（写进设计即可）
 
-- 明确 macOS 直通臂的收尸权：要么 reactor 只管 `PlainSync` 与 `Sandbox` 两臂、`Plain` 臂由 tokio 收尸后主动向槽写回 `ExitStatus` 并归还名额；要么直通臂也改同步 `Command::spawn` 统一收归 reactor。推荐前者，改动小且保留 tokio 异步管道读取。
+- 明确 macOS 直通子进程的收尸权：要么 reactor 只管 `PlainSync` 与 `Sandbox` 两种子进程、`Plain` 子进程由 tokio 收尸后主动向槽写回 `ExitStatus` 并归还名额；要么直通子进程也改同步 `Command::spawn` 统一收归 reactor。推荐前者，改动小且保留 tokio 异步管道读取。
 - 把 `background.rs` 的裸 pid 路径列入改动清单与测试矩阵，断言 `reap` 与 reactor 不争抢收尸。
 - 验收判据按路径分列：内核通知路径断言无 Z 状态僵尸；降级路径只断言名额不泄漏。
 - 补 reactor 失活处理：注册失败启动时 fail-closed 并给明确提示；reactor 线程 panic 时通过一次性通道唤醒所有等待者并返回 `PoolError::ReactorLost`，不静默饿死。

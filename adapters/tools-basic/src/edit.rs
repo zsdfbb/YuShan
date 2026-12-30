@@ -924,7 +924,7 @@ impl Tool for EditTool {
         )
     }
 
-    async fn call(&self, input: Value, _ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
+    async fn call(&self, input: Value, ctx: ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let path = resolve_path(&input, "path")?;
         let path_notice = absolute_notice("edit", &path, &self.workspace);
         let edits = parse_edits(&input)?;
@@ -932,10 +932,11 @@ impl Tool for EditTool {
         let abs_path = self.workspace.join(&path);
         let raw_content = self
             .fs
-            .read(&abs_path)
+            .read(&abs_path, ctx.boundary)
             .await
             .map_err(|e| match e {
                 crate::fsop::FsError::Denied(msg) => ToolError::PermissionDenied(msg),
+                crate::fsop::FsError::Aborted => ToolError::Execution("被用户中止".into()),
                 crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg) => {
                     ToolError::Execution(format!("读取 {path} 失败：{msg}"))
                 }
@@ -961,10 +962,11 @@ impl Tool for EditTool {
         }
 
         self.fs
-            .write(&abs_path, final_content.as_bytes())
+            .write(&abs_path, final_content.as_bytes(), ctx.boundary)
             .await
             .map_err(|e| match e {
                 crate::fsop::FsError::Denied(msg) => ToolError::PermissionDenied(msg),
+                crate::fsop::FsError::Aborted => ToolError::Execution("被用户中止".into()),
                 crate::fsop::FsError::NotFound(msg) | crate::fsop::FsError::Other(msg) => {
                     ToolError::Execution(format!("写入 {path} 失败：{msg}"))
                 }

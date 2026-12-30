@@ -91,19 +91,27 @@ enum Interrupt {
     Steer,
 }
 
-/// 等到边界发出打断信号；`None` = 无边界控制 ⇒ 永不完成（`select!` 只等另外两支）。
+/// 等到边界发出打断信号（事件唤醒）；不登记 waker 的实现靠 100ms 重查兑现。
 async fn wait_interrupt(boundary: Option<&dyn BoundarySource>) -> Interrupt {
-    match boundary {
-        Some(boundary) => loop {
-            if boundary.is_aborted() {
-                return Interrupt::Abort;
-            }
-            if boundary.has_pending_steer() {
-                return Interrupt::Steer;
-            }
-            tokio::time::sleep(ABORT_POLL_INTERVAL).await;
-        },
-        None => std::future::pending::<Interrupt>().await,
+    let Some(boundary) = boundary else {
+        return std::future::pending::<Interrupt>().await;
+    };
+    loop {
+        let got = tokio::select! {
+            biased;
+            _ = ys_protocol::wait_interrupt(boundary) => true,
+            _ = tokio::time::sleep(ABORT_POLL_INTERVAL) => false,
+        };
+        if boundary.is_aborted() {
+            return Interrupt::Abort;
+        }
+        if boundary.has_pending_steer() {
+            return Interrupt::Steer;
+        }
+        if got {
+            // 已被唤醒但探头仍为空（消息被 `take` 走了）：回到等待，不空转。
+            continue;
+        }
     }
 }
 
@@ -501,13 +509,13 @@ fn take_shell_token(s: &str) -> Option<(&str, &str)> {
 
 /// 尽力终止整个进程树（含孙进程），委托 [`proc_group::kill_group_async`]（本 crate 唯一实现）。
 pub(crate) async fn kill_process_group(pid: u32) {
-    proc_group::kill_group_async(pid).await;
+    let _ = proc_group::kill_group_async(pid).await;
 }
 
 /// 收场：先杀进程树（含孙进程），再杀直接子进程兜底，最后收尸组长；顺序不可颠倒（收尸后 pid 可被复用）。
 async fn terminate(child: &mut Child, pid: u32) {
-    // 沙箱臂的 `kill()` 本身就是组杀，只有直通臂需要单独补一次组杀。
-    if matches!(child, Child::Plain(_)) {
+    // 沙箱子进程的 `kill()` 本身就是组杀，只有直通子进程需要单独补一次组杀。
+    if matches!(child, Child::Plain { .. }) {
         kill_process_group(pid).await;
     }
     let _ = child.kill();
@@ -637,7 +645,7 @@ impl Tool for BashTool {
 
         // 不带 `worktree` ⇒ 与既有行为逐字节相同（本会话 workspace + 本会话 `Exec`）。
         let (cwd, worktree) = match worktree_input(&input)? {
-            Some(name) => match self.prepare_worktree(&name)? {
+            Some(name) => match self.prepare_worktree_async(&name).await? {
                 WorktreePrep::Ready { cwd, target } => (cwd, Some(target)),
                 WorktreePrep::Denied(result) => return Ok(result),
             },
@@ -653,12 +661,16 @@ impl Tool for BashTool {
 
         let args = crate::shell::shell_args(&effective_command);
         let mut child = exec
-            .spawn(SpawnSpec {
-                program: crate::shell::SHELL_PROGRAM,
-                args: &args,
-                cwd: &cwd,
-                stdio: StdioTarget::Piped,
-            })
+            .spawn_cancellable(
+                SpawnSpec {
+                    program: crate::shell::SHELL_PROGRAM,
+                    args: &args,
+                    cwd: &cwd,
+                    stdio: StdioTarget::Piped,
+                },
+                // 满额等待期间也要能被打断，不只是子进程跑起来之后。
+                ctx.boundary,
+            )
             .await?;
 
         let pid = child.id();
@@ -696,25 +708,30 @@ impl Tool for BashTool {
 }
 
 impl BashTool {
-    /// 解析树名并备好本次调用的 cwd（不再换执行器）；不改会话工作区。
-    fn prepare_worktree(&self, name: &str) -> Result<WorktreePrep, ToolError> {
-        let Some(resolver) = &self.worktrees else {
+    /// 解析树名并备好本次调用的 cwd（不再换执行器）；不改会话工作区。内部会派生 git 并等名额（阻塞）⇒ 挪到阻塞线程池，不在 async 上下文卡住 runtime。
+    async fn prepare_worktree_async(&self, name: &str) -> Result<WorktreePrep, ToolError> {
+        let Some(resolver) = self.worktrees.as_ref().map(Arc::clone) else {
             return Ok(WorktreePrep::Denied(no_worktree_resolver(name)));
         };
-        let path = match resolver.resolve(name) {
-            Ok(path) => path,
-            Err(msg) if is_invalid_name_message(&msg) => {
-                return Err(ToolError::InvalidInput(msg));
-            }
-            Err(msg) => return Ok(WorktreePrep::Denied(ToolResult::text(msg, true))),
-        };
-        Ok(WorktreePrep::Ready {
-            cwd: path.clone(),
-            target: WorktreeTarget {
-                name: name.to_string(),
-                path,
-            },
+        let owned = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let path = match resolver.resolve(&owned) {
+                Ok(path) => path,
+                Err(msg) if is_invalid_name_message(&msg) => {
+                    return Err(ToolError::InvalidInput(msg));
+                }
+                Err(msg) => return Ok(WorktreePrep::Denied(ToolResult::text(msg, true))),
+            };
+            Ok(WorktreePrep::Ready {
+                cwd: path.clone(),
+                target: WorktreeTarget {
+                    name: owned,
+                    path,
+                },
+            })
         })
+        .await
+        .unwrap_or_else(|e| Err(ToolError::Execution(format!("解析 worktree 失败：{e}"))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3044,7 +3061,7 @@ mod tests {
         crate::test_support::outside_tmpdir(tag)
     }
 
-    /// 沙箱开下跑 `echo hi`：结果必须含 `hi`（证明 `Exec::spawn` 沙箱臂的管道可读）。
+    /// 沙箱开下跑 `echo hi`：结果必须含 `hi`（证明 `Exec::spawn` 沙箱子进程的管道可读）。
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
     async fn sandbox_echo_returns_output() {
@@ -3066,7 +3083,7 @@ mod tests {
         assert!(!result.is_error, "echo 不该报错：{}", result.content);
         assert!(
             result.content.contains("hi"),
-            "沙箱臂的 stdout 必须提得出来；实际：{}",
+            "沙箱子进程的 stdout 必须提得出来；实际：{}",
             result.content
         );
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -3335,7 +3352,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// 沙箱臂超时：`terminate` 必须真的把子进程杀掉并收尸，而不是阻塞在 `wait()` 上。
+    /// 沙箱子进程超时：`terminate` 必须真的把子进程杀掉并收尸，而不是阻塞在 `wait()` 上。
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
     async fn sandbox_timeout_kills_and_reaps_the_child() {
@@ -3359,12 +3376,12 @@ mod tests {
         assert!(matches!(err, ToolError::Timeout(_)), "got {err:?}");
         assert!(
             elapsed < Duration::from_secs(5),
-            "沙箱臂超时后必须已杀掉并收尸（否则 `wait()` 会阻塞到 sleep 自然结束）；实际 {elapsed:?}"
+            "沙箱子进程超时后必须已杀掉并收尸（否则 `wait()` 会阻塞到 sleep 自然结束）；实际 {elapsed:?}"
         );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// M3：沙箱臂挂 `backgrounds` 时超时过继给注册表 —— 返回「已转后台」的 `Ok` 而非 `Err`。
+    /// M3：沙箱子进程挂 `backgrounds` 时超时过继给注册表 —— 返回「已转后台」的 `Ok` 而非 `Err`。
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
     async fn sandbox_timeout_hands_off_to_background_when_mounted() {
@@ -3405,7 +3422,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// M4：沙箱臂 abort ⇒ 整组被杀，孙进程在 3s 内消失且无僵尸。
+    /// M4：沙箱子进程 abort ⇒ 整组被杀，孙进程在 3s 内消失且无僵尸。
     #[cfg(all(feature = "sandbox", unix))]
     #[tokio::test]
     async fn sandbox_abort_kills_the_process_group() {

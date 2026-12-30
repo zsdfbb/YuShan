@@ -175,12 +175,16 @@ pub async fn run_bounded(
         ))
     })?;
     let mut child = exec
-        .spawn(SpawnSpec {
-            program,
-            args,
-            cwd,
-            stdio: StdioTarget::Piped,
-        })
+        .spawn_cancellable(
+            SpawnSpec {
+                program,
+                args,
+                cwd,
+                stdio: StdioTarget::Piped,
+            },
+            // 满额等待也要能被中止（`rg` / `find` 同走这条）。
+            boundary,
+        )
         .await?;
 
     let mut stdout = child.take_stdout().ok_or_else(|| {
@@ -211,10 +215,10 @@ pub async fn run_bounded(
     if stop != Stop::Eof {
         // 是我们杀的：先杀整个进程组（含孙进程），再 `kill()` 兜底、`wait()` 收尸；顺序不可颠倒（收尸后 pid 可被复用）。
         #[cfg(unix)]
-        if matches!(child, crate::launch::Child::Plain(_)) {
+        if matches!(child, crate::launch::Child::Plain { .. }) {
             let pid = child.id();
             if pid != 0 {
-                kill_group_async(pid).await;
+                let _ = kill_group_async(pid).await;
             }
         }
         let _ = child.kill();
@@ -320,9 +324,18 @@ async fn poll_child(
             return Ok(Stop::TimedOut);
         }
 
-        // 按剩余时间收敛，避免超时被轮询间隔拉长
+        // 按剩余时间收敛，避免超时被轮询间隔拉长；同时盯打断信号（事件唤醒）。
         let nap = poll_nap(deadline, started.elapsed());
-        tokio::time::sleep(nap).await;
+        match boundary {
+            Some(b) => {
+                tokio::select! {
+                    biased;
+                    _ = ys_protocol::wait_interrupt(b) => {}
+                    _ = tokio::time::sleep(nap) => {}
+                }
+            }
+            None => tokio::time::sleep(nap).await,
+        }
     }
 }
 

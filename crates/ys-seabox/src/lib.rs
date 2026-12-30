@@ -29,6 +29,38 @@ pub mod linux;
 pub mod macos;
 pub mod windows;
 
+/// 沿 anyhow source 链取 spawn 错误中最内层的 `io::Error::raw_os_error()`。
+pub fn spawn_os_error(err: &anyhow::Error) -> Option<i32> {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if let Some(code) = io_err.raw_os_error() {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 带上下文包装的 `io::Error` 仍能下探出原始 errno（macOS `cmd.spawn()` 的形状）。
+    #[test]
+    fn spawn_os_error_walks_context_chain() {
+        let err = anyhow::Error::new(io::Error::from_raw_os_error(35))
+            .context("spawn: failed to start 'sh' via /usr/bin/sandbox-exec");
+        assert_eq!(spawn_os_error(&err), Some(35));
+    }
+
+    /// 没有底层 `io::Error` 的沙箱策略拒绝不得误报成系统资源不足。
+    #[test]
+    fn spawn_os_error_returns_none_for_policy_denial() {
+        let err = anyhow::anyhow!("sandbox-exec missing");
+        assert_eq!(spawn_os_error(&err), None);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // LandlockPerm + LandlockRule
 // ---------------------------------------------------------------------------
@@ -914,6 +946,16 @@ trait SandboxImpl: Send + Sync {
     /// 在沙箱限制下启动命令，返回活句柄（非阻塞）。
     fn spawn(&self, spec: &CommandSpec, stdio: StdioConfig) -> anyhow::Result<SandboxChild>;
 
+    /// 早注册子进程 pid 回调（默认退回 `spawn`）：只收 pid，fd 归收尸方独占。
+    fn spawn_with_pid(
+        &self,
+        spec: &CommandSpec,
+        stdio: StdioConfig,
+        _on_pid: Option<&dyn Fn(u32) -> bool>,
+    ) -> anyhow::Result<SandboxChild> {
+        self.spawn(spec, stdio)
+    }
+
     /// 在沙箱限制下执行命令并捕获全部输出（阻塞至退出）。
     ///
     /// 默认实现：`spawn(Piped)` 后委托 [`crate::child::run_to_output`]
@@ -983,6 +1025,16 @@ impl Sandbox {
     /// 启动命令并返回活句柄（非阻塞）。`stdio` 决定子进程 0/1/2 的接法。
     pub fn spawn(&self, spec: &CommandSpec, stdio: StdioConfig) -> anyhow::Result<SandboxChild> {
         self.inner.spawn(spec, stdio)
+    }
+
+    /// `on_pid` 在 Linux fork 后（macOS 在 spawn 后）收到 pid；`false` = 注册失败，回调不接管 fd。
+    pub fn spawn_with_pid(
+        &self,
+        spec: &CommandSpec,
+        stdio: StdioConfig,
+        on_pid: Option<&dyn Fn(u32) -> bool>,
+    ) -> anyhow::Result<SandboxChild> {
+        self.inner.spawn_with_pid(spec, stdio, on_pid)
     }
 
     /// 执行命令，返回 `(CommandOutput, ExitReason)`。

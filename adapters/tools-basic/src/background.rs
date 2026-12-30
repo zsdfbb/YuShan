@@ -4,10 +4,9 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::process::{Command, Stdio};
 #[cfg(unix)]
-use std::process::Command;
-#[cfg(unix)]
-use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(unix)]
 use std::sync::OnceLock;
@@ -25,41 +24,75 @@ use std::os::unix::process::ExitStatusExt;
 #[cfg(unix)]
 const FILE_LIMIT_SCRIPT: &str = "ulimit -f \"$1\" 2>/dev/null || true; shift; exec sh \"$@\"";
 
-/// `ulimit -f` 的块大小（字节）：POSIX 说 512、macOS 的 bash 用 1024，猜错限额差一倍 ⇒ 运行时探测一次并按进程缓存。
+/// `ulimit -f` 的块大小（字节）；探测走进程级唯一池（I1），不自己建池或 runtime。
 #[cfg(unix)]
 fn ulimit_block_bytes() -> u64 {
     static BLOCK: OnceLock<u64> = OnceLock::new();
-    *BLOCK.get_or_init(probe_ulimit_block)
+    *BLOCK.get_or_init(|| {
+        let pool = crate::process_pool::shared(crate::process_pool::DEFAULT_MAX_PROCESSES);
+        let reactor = crate::process_pool::shared_reactor();
+        let exec = crate::launch::Exec::with_process_pool(pool, reactor);
+        probe_ulimit_block(&exec)
+    })
 }
 
-/// 探测 `ulimit -f` 的块大小（字节）—— 探测失败时退回 POSIX 的 512。
+/// 探测 `ulimit -f` 的块大小：失败退回 512；同步路径无管道句柄，故 stdout 落临时文件再读。
 #[cfg(unix)]
-fn probe_ulimit_block() -> u64 {
+fn probe_ulimit_block(exec: &crate::launch::Exec) -> u64 {
     /// 探测用的写入块大小：必须大于任何真实块大小，否则「限额没生效」与「块本身很大」分不开。
     const PROBE_BLOCK: u64 = 64 * 1024;
     /// POSIX 规定的块大小（探测失败时的兜底）。
     const POSIX_BLOCK: u64 = 512;
 
-    let path = std::env::temp_dir().join(format!("yushan_ulimit_probe_{}", std::process::id()));
+    let tag = format!("{}", std::process::id());
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("yushan_ulimit_probe_{tag}"));
+    let out_path = dir.join(format!("yushan_ulimit_probe_{tag}.out"));
     let script = concat!(
         "ulimit -f 1 2>/dev/null; ",
         "dd if=/dev/zero of=\"$1\" bs=65536 count=1 2>/dev/null; ",
         "wc -c < \"$1\" 2>/dev/null"
     );
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(script)
-        .arg("sh")
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-    let _ = fs::remove_file(&path);
-    let Ok(output) = output else {
-        return POSIX_BLOCK;
+    let args: Vec<String> = vec![
+        "-c".into(),
+        script.into(),
+        "sh".into(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let out = match std::fs::File::create(&out_path) {
+        Ok(file) => file,
+        Err(_) => return POSIX_BLOCK,
     };
-    match crate::decode::decode_output_borrowed(&output.stdout)
+    let err = match out.try_clone() {
+        Ok(file) => file,
+        Err(_) => {
+            let _ = fs::remove_file(&out_path);
+            return POSIX_BLOCK;
+        }
+    };
+    let spec = crate::launch::SpawnSpec {
+        program: crate::shell::SHELL_PROGRAM,
+        args: &args,
+        cwd: &dir,
+        stdio: crate::launch::StdioTarget::Files {
+            stdout: Arc::new(out),
+            stderr: Arc::new(err),
+        },
+    };
+    // 同步上下文拿不到 `Child::wait`（异步） ⇒ 轮询 `try_wait` 等它退出，否则探测文件可能在读完前还未写完。
+    let result = exec.spawn_sync(spec).map(|mut child| {
+        while matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    let _ = fs::remove_file(&path);
+    if result.is_err() {
+        let _ = fs::remove_file(&out_path);
+        return POSIX_BLOCK;
+    }
+    let bytes = fs::read(&out_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    match crate::decode::decode_output_borrowed(&bytes)
         .trim()
         .parse::<u64>()
     {
@@ -146,13 +179,13 @@ struct Doomed {
 impl Doomed {
     /// 真正动手：先杀进程组再收尸（顺序不可反）；返回 `Some(child)` = 还没退，必须交回注册表，丢掉会留成僵尸。
     fn kill_blocking(self) -> Option<(BgHandle, Child)> {
-        kill_group(self.pid);
+        let _ = kill_group(self.pid);
         self.reap()
     }
 
-    /// [`kill_blocking`](Self::kill_blocking) 的异步外壳：fork 挪进阻塞线程池，不占 runtime 工作线程（`sweep` 走这条）。
+    /// [`kill_blocking`](Self::kill_blocking) 的异步外壳：杀进程挪进阻塞线程池，不占 runtime 工作线程（`sweep` 走这条）。
     async fn kill(self) -> Option<(BgHandle, Child)> {
-        kill_group_async(self.pid).await;
+        let _ = kill_group_async(self.pid).await;
         self.reap()
     }
 
@@ -335,6 +368,9 @@ pub struct BackgroundTasks {
     renderer: Mutex<Option<CompletionRenderer>>,
     /// 「有新完成项落地」的一次性唤醒：回合外没有读者，不唤醒用户会以为命令还在跑；只在首次推进到终态时播报，免得空闲态每 tick 忙转。
     wake: tokio::sync::Notify,
+    /// 唯一名额池与收尸器（生产装配期注入；`None` = 兼容既有测试）。
+    pool: Option<Arc<crate::process_pool::ProcessPool>>,
+    reactor: Option<Arc<crate::reactor::ExitReactor>>,
 }
 
 /// 投递落点格。
@@ -345,8 +381,20 @@ struct SinkSlot {
 }
 
 impl BackgroundTasks {
-    /// 构造注册表 —— 额度在此**冻结**。
+    /// 构造注册表 —— 额度在此**冻结**；默认沿用进程级唯一池与收尸器（不另建，I1）。
     pub fn new(root: PathBuf, limits: BgLimits) -> Self {
+        let pool = crate::process_pool::shared(crate::process_pool::DEFAULT_MAX_PROCESSES);
+        let reactor = crate::process_pool::shared_reactor();
+        Self::with_process_pool(root, limits, Some(pool), reactor)
+    }
+
+    /// 装配期注入唯一名额池与收尸器。
+    pub fn with_process_pool(
+        root: PathBuf,
+        limits: BgLimits,
+        pool: Option<Arc<crate::process_pool::ProcessPool>>,
+        reactor: Option<Arc<crate::reactor::ExitReactor>>,
+    ) -> Self {
         Self {
             root,
             limits,
@@ -360,6 +408,8 @@ impl BackgroundTasks {
             }),
             renderer: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
+            pool,
+            reactor,
         }
     }
 
@@ -467,7 +517,13 @@ impl BackgroundTasks {
         cwd: &Path,
         timeout: Option<Duration>,
     ) -> Result<BgHandle, BgError> {
-        self.start_with_exec(session, command, cwd, timeout, &Exec::unsandboxed())
+        let exec = Exec::with_process_pool(
+            self.pool
+                .clone()
+                .unwrap_or_else(|| crate::process_pool::shared(crate::process_pool::DEFAULT_MAX_PROCESSES)),
+            self.reactor.clone(),
+        );
+        self.start_with_exec(session, command, cwd, timeout, &exec)
     }
 
     /// 同 [`start`](Self::start)，但子进程经 `exec` 启动（沙箱可用时后台命令也受约束）。
@@ -478,6 +534,28 @@ impl BackgroundTasks {
         cwd: &Path,
         timeout: Option<Duration>,
         exec: &Exec,
+    ) -> Result<BgHandle, BgError> {
+        let permit = match exec.acquire_permit(None) {
+            Ok(permit) => permit,
+            Err(error) => {
+                return Err(BgError::Spawn {
+                    command: command.to_string(),
+                    source: io::Error::other(error.to_string()),
+                });
+            }
+        };
+        self.start_with_exec_permit(session, command, cwd, timeout, exec, permit)
+    }
+
+    /// 同 [`start_with_exec`](Self::start_with_exec)，但名额由调用方给：只在拿到名额后进同步段。
+    pub fn start_with_exec_permit(
+        &self,
+        session: &str,
+        command: &str,
+        cwd: &Path,
+        timeout: Option<Duration>,
+        exec: &Exec,
+        permit: crate::process_pool::Permit,
     ) -> Result<BgHandle, BgError> {
         if !self.root.is_absolute() {
             return Err(BgError::RelativeRoot(self.root.clone()));
@@ -552,7 +630,7 @@ impl BackgroundTasks {
                 stderr: Arc::new(stderr_file),
             },
         };
-        let child = match exec.spawn_sync(spec) {
+        let child = match exec.spawn_sync_with_permit(spec, permit) {
             Ok(child) => child,
             Err(error) => {
                 let _ = fs::remove_file(&output_path);
@@ -634,7 +712,7 @@ impl BackgroundTasks {
     }
 
     /// 清扫三段式：锁内推进状态并认领候选、锁外杀进程与渲染正文、再锁内落状态；锁内绝不 fork/exec/读输出文件，否则所有工具调用一起卡。
-    /// 杀进程走 [`kill_group_async`]（fork 进阻塞线程池）—— 每 100ms 一次调用不得占住 runtime 工作线程。
+    /// 杀进程走 [`kill_group_async`]（阻塞线程池）—— 每 100ms 一次调用不得占住 runtime 工作线程。
     pub async fn sweep(&self) {
         // ── 段 1（持锁）：状态推进 + 认领，**不做 IO、不 fork** ──
         let (to_kill, claimed, newly_terminal) = self.begin_sweep();
@@ -878,7 +956,7 @@ impl BackgroundTasks {
         self.reinstall(leftovers);
     }
 
-    /// [`kill_outside`](Self::kill_outside) 的异步版：fork 进阻塞线程池，不占 runtime 工作线程。
+    /// [`kill_outside`](Self::kill_outside) 的异步版：杀进程挪进阻塞线程池，不占 runtime 工作线程。
     async fn kill_outside_async(&self, doomed: Vec<Doomed>) {
         let mut leftovers: Vec<(BgHandle, Child)> = Vec::with_capacity(doomed.len());
         for entry in doomed {
@@ -988,7 +1066,7 @@ impl BackgroundTasks {
     fn kill_entry(entry: &mut BgEntry) {
         // 已在终态的条目不动 —— 正常退出的命令不该被改写成「被 harness 杀掉」。
         if entry.state == BgState::Running {
-            kill_group(entry.pid);
+            let _ = kill_group(entry.pid);
             entry.state = BgState::Killed;
         }
         // **有意丢弃**：被 harness 杀掉的命令不投递（模型已从 abort 得知结果）。
@@ -1176,13 +1254,13 @@ fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
 }
 
 /// 杀整个进程组 —— 与 `bash` / `exec` 共用同一份内核（本 crate 内只有这一份实现）。
-fn kill_group(pid: u32) {
-    crate::proc_group::kill_group(pid);
+fn kill_group(pid: u32) -> Result<(), crate::proc_group::KillError> {
+    crate::proc_group::kill_group(pid)
 }
 
-/// [`kill_group`] 的异步外壳：fork 进阻塞线程池，不占 runtime 工作线程。
-async fn kill_group_async(pid: u32) {
-    crate::proc_group::kill_group_async(pid).await;
+/// [`kill_group`] 的异步外壳：杀进程挪进阻塞线程池，不占 runtime 工作线程。
+async fn kill_group_async(pid: u32) -> Result<(), crate::proc_group::KillError> {
+    crate::proc_group::kill_group_async(pid).await
 }
 
 /// 这些用例靠 POSIX shell（`sh` / `fake_bin` 脚本）造夹具，故只在 unix 上编译。
@@ -1361,7 +1439,7 @@ mod tests {
 
         // 清理：杀掉还在跑的进程组并收尸，不留孤儿。
         let snapshot = tasks.snapshot(running, "s").unwrap();
-        kill_group(snapshot.pid);
+        let _ = kill_group(snapshot.pid);
         tasks.sweep().await;
 
         let _ = fs::remove_dir_all(&dir);
@@ -1613,7 +1691,7 @@ mod tests {
         // 清理：杀掉还在跑的进程组并收尸，不留孤儿。
         for handle in running {
             let snapshot = tasks.snapshot(handle, "s").unwrap();
-            kill_group(snapshot.pid);
+            let _ = kill_group(snapshot.pid);
         }
         tasks.sweep().await;
 
@@ -1672,7 +1750,10 @@ mod tests {
             .spawn()
             .unwrap();
         let handle = tasks.adopt(
-            Child::PlainSync(child),
+            Child::PlainSync {
+                child,
+                permit: crate::process_pool::Permit::placeholder(&std::sync::Arc::new(crate::process_pool::ProcessPool::new(2))),
+            },
             "s",
             "sleep 30".to_string(),
             std::env::temp_dir(),
@@ -1687,7 +1768,7 @@ mod tests {
         );
 
         // 清理：杀掉收养的进程组并收尸，不留孤儿。
-        kill_group(snapshot.pid);
+        let _ = kill_group(snapshot.pid);
         tasks.sweep().await;
 
         let _ = fs::remove_dir_all(&dir);
@@ -1749,8 +1830,14 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let pid = child.id();
+        let pool = Arc::new(crate::process_pool::ProcessPool::new(2));
+        let permit = crate::process_pool::Permit::placeholder(&pool);
+        let reactor = crate::reactor::ExitReactor::start(Arc::clone(&pool)).unwrap();
+        pool.track(permit, pid);
+        reactor.register(pid).unwrap();
         let handle = tasks.adopt(
-            Child::PlainSync(child),
+            Child::PlainSync { child, permit: crate::process_pool::Permit::placeholder(&pool) },
             "s",
             "true".to_string(),
             std::env::temp_dir(),
@@ -1928,8 +2015,13 @@ mod tests {
     /// **异步化可判定**：`sweep` 的杀进程必须在**别的线程**上跑（`spawn_blocking`），不能在调用线程同步 fork。
     /// 单线程运行时下「调用线程就是 runtime 线程」 ⇒ 同步实现在这里会记录到自己这个 id，断言变红。
     #[cfg(unix)]
+    // 探针是进程级全局：整段持锁是测试隔离要求，`current_thread` 运行时下 guard 不跨线程发送。
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "current_thread")]
     async fn sweep_kills_on_a_blocking_thread_not_the_caller() {
+        let _guard = crate::proc_group::PROBE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = test_dir("bg_async_kill");
         let tasks = BackgroundTasks::new(dir.clone(), BgLimits::default());
         let cwd = std::env::temp_dir();

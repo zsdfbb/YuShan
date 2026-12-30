@@ -198,23 +198,43 @@ pub fn build_tools_with(
 }
 
 /// 现探一次（不带缓存时用）：`PATH` 扫描 + 执行器 / 沙箱探测。
-pub fn probe_env(workspace: &Path, opts: &ToolOpts<'_>) -> Probe {
-    let credential_paths: Option<Vec<PathBuf>> = opts
-        .credentials
-        .map(|paths| paths.iter().map(PathBuf::from).collect());
-    let (exec, exec_hint) = Exec::detect_with_credentials(
-        workspace,
-        opts.sandbox,
-        opts.sandbox_override.as_deref(),
-        credential_paths.as_deref(),
-    );
-    Probe {
-        backends: SearchBackends::detect(),
-        exec,
-        exec_hint,
-        ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
+    pub fn probe_env(workspace: &Path, opts: &ToolOpts<'_>) -> Probe {
+        probe_env_with_pool(workspace, opts, None, None)
     }
-}
+
+    /// 同 [`probe_env`]，注入装配期唯一名额池与收尸器。
+    pub fn probe_env_with_pool(
+        workspace: &Path,
+        opts: &ToolOpts<'_>,
+        pool: Option<&Arc<ys_tools_basic::process_pool::ProcessPool>>,
+        reactor: Option<&Arc<ys_tools_basic::reactor::ExitReactor>>,
+    ) -> Probe {
+        let credential_paths: Option<Vec<PathBuf>> = opts
+            .credentials
+            .map(|paths| paths.iter().map(PathBuf::from).collect());
+        let (exec, exec_hint) = match (pool, reactor) {
+            (Some(pool), reactor) => ys_tools_basic::Exec::detect_with_pool(
+                workspace,
+                opts.sandbox,
+                opts.sandbox_override.as_deref(),
+                credential_paths.as_deref(),
+                Arc::clone(pool),
+                reactor.cloned(),
+            ),
+            (None, _) => Exec::detect_with_credentials(
+                workspace,
+                opts.sandbox,
+                opts.sandbox_override.as_deref(),
+                credential_paths.as_deref(),
+            ),
+        };
+        Probe {
+            backends: SearchBackends::detect(),
+            exec,
+            exec_hint,
+            ocr: ys_tools_basic::ocr::engine::OcrEngine::detect(),
+        }
+    }
 
 /// 宿主侧解析器：落点由传入的 `workspace` 现算（不进 `Probe` 缓存 —— 缓存键里没有工作区，会陈旧）。
 pub fn host_worktrees(workspace: &Path) -> Arc<dyn WorktreeResolver> {
@@ -1243,7 +1263,7 @@ pub(crate) mod tests {
         );
         // 有沙箱 + 跑过登记但拿不到路径（生产里 current_exe() 失败）⇒ fail-closed。
         let denied = fs_runner_for(&exec, &dir, None, true).expect("必须给 fail-closed 的 runner");
-        let got = denied.read(&dir.join("whatever")).await;
+        let got = denied.read(&dir.join("whatever"), None).await;
         match got {
             Err(ys_tools_basic::FsError::Denied(msg)) => {
                 assert!(msg.contains("拿不到本进程的可执行文件路径"), "{msg}");

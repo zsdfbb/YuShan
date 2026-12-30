@@ -19,7 +19,7 @@
 
 ## 基线
 
-- **基线 ref**: `<baseline.sh 填写>` · **工作区快照**: `<baseline.sh 填写>`
+- **基线 ref**: `189364de133d96a43ca11e8773b2b6590a4d5222` · **工作区快照**: `.git/sw-snapshot-process-overload.txt`
 
 ## 执行单元一览
 

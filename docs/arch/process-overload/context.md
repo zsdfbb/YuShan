@@ -23,7 +23,7 @@
 ### 核心抽象
 
 - `Exec`：`Clone` 的进程级执行器，内部 `Arc<ExecInner>` 持有 `Option<Arc<Sandbox>>`、env 快照、启动期 workspace。
-- `SpawnSpec` / `StdioTarget` / `Child`：命令规格、stdio 接法、三臂子进程句柄。
+- `SpawnSpec` / `StdioTarget` / `Child`：命令规格、stdio 接法、三种子进程句柄。
 - `DEFAULT_MAX_PARALLEL_TOOLS = 4`（`crates/ys-component/src/limits.rs`）：一批工具 future 的并发度。
 - `LiveSubagents` 信号量（初值复用 4）与 `DEFAULT_MAX_DISPATCHES_PER_TURN = 16`：在跑子 agent 与每回合派发总量。
 - `BgLimits::max_running = 4`：后台命令条数。

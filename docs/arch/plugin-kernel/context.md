@@ -48,7 +48,7 @@
 - **四条控制流不统一**（notes.md ③）：steer/abort 走 `Boundary` 消息通道，压缩在 `ys-loop`，follow-up 在 `app_loop`；跨层统一会构成依赖环（`ys-component → ys-loop → ys-component`）。
 - **Agent 无状态**（ADR-0010）：会话/配置/历史归接线器。插件**提供能力，不接管状态**（`Session`/`Model` 归 `ys-wiring`）。
 - **`BoundarySource` 每回合必须新建**（ADR-0013）：不能作为插件持有的单例服务。
-- **注释一行上限 / 函数 ≤100 代码行 / 文档中文**：`scripts/lint-fn-length.py` + `scripts/audit.py comments`。
+- **注释一行上限 / 函数 ≤100 代码行 / 文档中文**：`scripts/lint-fn-length.py` + `scripts/lint-comments.py`。
 - **演进**：ADR-0021 已定「缝开在装配层、不建 hook 系统、不引入 `details`」；ADR-0014 门槛是「等**第二个真实消费者**」。本需求若引入服务容器/事件总线，须显式处理与这两条的关系。
 - **组织**：单人维护；`docs/TODO.md` 当前为空（无未完成台账）。
 

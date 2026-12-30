@@ -206,7 +206,7 @@ YuShan/                                     ← workspace = 仓库根（写根�
 | `crates/ys-loop/src/basic.rs` | `collapse_tool_results` 里观测错误签名；提醒注入链不变 | 改 | `basic.rs:1170`、`:963` |
 | `apps/ys-agent/src/app_loop.rs` | `/cd`、`/resume` 不再重建 `Exec`；`rebuild_agent*` 去掉 `exec` 形参；`/sandbox` 用启动期写根 | 改 | `app_loop.rs:1209`、`:2099`、`:2034`、`:1200` |
 | `scripts/install.sh` | `ys-agent` 目标顺带构建并安装 `ys-seabox` | 改 | `install.sh:72`、`:396` |
-| `scripts/lint-fn-length.py` / `lint-fn-name.py` / `audit.py` | `rglob` 跳过 `.yushan/worktree` | 改 | `lint-fn-length.py:231`、`audit.py:87` |
+| `scripts/lint-fn-length.py` / `lint-fn-name.py` / `lint-comments.py` | `rglob` 跳过 `.yushan/worktree` | 改 | `lint-fn-length.py:231`、`lint-comments.py:90` |
 | `scripts/test-runner.sh` | `mkdir` 失败回退系统临时目录 | 改 | `test-runner.sh:15` |
 | `.yushan/skills/pr-{review,merge}/SKILL.md` | diff 基线禁令 / 内置复查清单 / 名字分歧先问 | 改 | 两份 skill |
 

@@ -113,7 +113,7 @@
   （先跑自测再跑检查，失败即停）。新 lint 照这个形状写，自己实现规则，不引外部依赖。
 - **验证门槛**：`./scripts/cargo-build.sh`、`./scripts/par-test.sh`、`./scripts/verify.sh`（测试 + 变异）；
   构建要求零 warning、函数长 ≤ 100 行、函数名 ≤ 32 字符。`scripts/audit.py` 是只读审计入口
-  （`comments` / `cost` / `cd-rate` / `ram`）。
+  （`cost` / `cd-rate` / `ram`）。
 
 ## 需求范围
 

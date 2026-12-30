@@ -238,7 +238,7 @@ P1 规定：权限配置（读写根 / 网络 / 凭据拒绝清单）只在启�
       树的 `.git` 指向 `<仓库根>/.git/worktrees/<名>`。改用**纯路径推导**接住（cwd 形如
       `<X>/.yushan/worktree/<名>` ⇒ 写根补上 `<X>`），不读任何文件 ⇒ `gitdir: /` 无法再改写根。
 - [x] **Q12（过滤面）**：三处，按优先级：
-      1. `scripts/lint-fn-length.py` / `lint-fn-name.py` / `audit.py` 的 `rglob("*.rs")` 跳过 `.yushan/worktree`
+      1. `scripts/lint-fn-length.py` / `lint-fn-name.py` / `lint-comments.py` 的 `rglob("*.rs")` 跳过 `.yushan/worktree`
       2. `grep` / `find` 的**降级路径**（无 `rg` / `fd` 时）精确排除 `.yushan/worktree` ——
          **不往 `EXCLUDED_DIRS` 加 `worktree`**（会误伤同名目录）；`find` 那侧现在只能 `-name`，需支持 `-path` 剪枝
       3. ignore 用 **`.git/info/exclude`**（不进去提交、不动 `.gitignore`），由 `worktree.rs` 建树时幂等追加
@@ -292,7 +292,7 @@ P1 规定：权限配置（读写根 / 网络 / 凭据拒绝清单）只在启�
 
 - **过滤面（具体要列清）**：`grep` / `find`（`EXCLUDED_DIRS`，`adapters/tools-basic/src/lib.rs:195` 目前只有
   `.git` / `target` / `node_modules` / `dist` / `build` / `.venv`）、`ls`、`read` 路径？
-  `scripts/lint-fn-length.py:229` / `lint-fn-name.py:195` / `audit.py:87` 的 `rglob("*.rs")`；
+  `scripts/lint-fn-length.py:249` / `lint-fn-name.py:205` / `lint-comments.py:90` 的 `rglob("*.rs")`；
   以及 `git status`（靠 ignore）。
 - **主仓写根 = 树也可写**：现在主仓会话写得到树（同一写根）。需要守的「合入只能在主仓做」属**把手不是护栏**
   （`docs/arch/pr-review-workflow/design.md:455`），将来要硬拦靠审批器（属 `dynamic-authorization`）。

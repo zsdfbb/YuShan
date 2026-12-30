@@ -3,7 +3,7 @@
 
 统计连续注释行（`//` / `///` / `//!`）超过一行的块，以及无主的 `// TODO` 行。
 违规块总数 > `--baseline` 即失败（退出码 1）。只读、无第三方依赖。
-扫描逻辑复用 `scripts/audit.py comments`。`src/lib.rs` 的 `//!` 模块头不限行数。
+`src/lib.rs` 的 `//!` 模块头不限行数。
 
     python3 scripts/lint-comments.py
     python3 scripts/lint-comments.py --baseline 900 --json
@@ -11,25 +11,71 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
 ROOTS = ("crates", "adapters", "apps")
+DOC = re.compile(r"^\s*///")
+INNER = re.compile(r"^\s*//!")
+INLINE = re.compile(r"^\s*//(?!/)")
+BARE_TODO = re.compile(r"^\s*//+\s*(TODO|FIXME|XXX|HACK)\s*$")
 
 
-def _load_audit():
-    path = Path(__file__).with_name("audit.py")
-    spec = importlib.util.spec_from_file_location("audit", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"无法载入 {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def is_lib_rs(path: Path) -> bool:
+    return path.name == "lib.rs" and path.parent.name == "src"
 
 
-_audit = _load_audit()
+def skip_path(path: Path) -> bool:
+    """排除构建产物（target）与受管 worktree 副本（`.yushan/worktree/<树名>/…`）。"""
+    parts = path.parts
+    if "target" in parts:
+        return True
+    return any(parts[i] == ".yushan" and parts[i + 1] == "worktree" for i in range(len(parts) - 1))
+
+
+def scan(path: Path) -> list[dict]:
+    text = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    out: list[dict] = []
+    kind = None
+    start = 0
+    buf: list[str] = []
+
+    def flush(end: int) -> None:
+        nonlocal kind, start, buf
+        if kind is None:
+            return
+        n = end - start + 1
+        if kind == "inner" and is_lib_rs(path):
+            kind, buf = None, []
+            return
+        if n > 1:
+            out.append({
+                "path": str(path), "line": start, "end": end,
+                "kind": kind, "lines": n, "first": buf[0].strip()[:120],
+            })
+        kind, buf = None, []
+
+    for i, line in enumerate(text, 1):
+        if BARE_TODO.match(line):
+            flush(i - 1)
+            out.append({"path": str(path), "line": i, "end": i,
+                        "kind": "bare-todo", "lines": 1, "first": line.strip()[:120]})
+            continue
+        cur = ("inner" if INNER.match(line) else
+               "doc" if DOC.match(line) else
+               "inline" if INLINE.match(line) else None)
+        if cur is None:
+            flush(i - 1)
+            continue
+        if cur != kind:
+            flush(i - 1)
+            kind, start, buf = cur, i, [line]
+        else:
+            buf.append(line)
+    flush(len(text))
+    return out
 
 
 def collect(paths: list[str]) -> list[dict]:
@@ -44,9 +90,9 @@ def collect(paths: list[str]) -> list[dict]:
             files.extend(sorted(p.rglob("*.rs")))
     out: list[dict] = []
     for f in files:
-        if _audit.skip_path(f):
+        if skip_path(f):
             continue
-        out.extend(_audit.scan(f))
+        out.extend(scan(f))
     return out
 
 
@@ -67,7 +113,7 @@ def self_test() -> int:
             "    // TODO\n    let _ = 3;\n}\n",
             encoding="utf-8",
         )
-        got = _audit.scan(p)
+        got = scan(p)
         kinds = sorted(x["kind"] for x in got)
         if kinds != ["bare-todo", "inline", "inner"]:
             print(f"self-test FAIL: 期望 bare-todo/inline/inner，得到 {kinds}", file=sys.stderr)
@@ -76,7 +122,7 @@ def self_test() -> int:
         lib = Path(d) / "src" / "lib.rs"
         lib.parent.mkdir(parents=True)
         lib.write_text("//! 第一行\n//! 第二行\n//! 第三行\nfn f() {}\n", encoding="utf-8")
-        if _audit.scan(lib):
+        if scan(lib):
             print("self-test FAIL: src/lib.rs 的 //! 模块头未豁免", file=sys.stderr)
             return 1
     if verdict(3, 3) != 0 or verdict(4, 3) != 1:

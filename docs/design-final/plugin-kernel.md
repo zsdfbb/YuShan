@@ -86,7 +86,7 @@
 - `cargo run -p ys-plugin --example quickstart` → 正常输出（依赖序、瀑布改写与短路、emit、依赖撤销、shutdown）
 - `cargo clippy -p ys-plugin --all-targets` → 0 warning；`cargo fmt -p ys-plugin -- --check` 通过
 - `python3 scripts/lint-fn-length.py --paths crates/ys-plugin` → 全部 ≤ 100 代码行
-- `python3 scripts/audit.py comments --paths crates/ys-plugin` → 违规块 0
+- `python3 scripts/lint-comments.py --paths crates/ys-plugin` → 违规块 0
 - `./scripts/par-test.sh` → **69 个测试二进制全通过**（含 `tool_table_shape_and_prefix_are_stable`）
 - `cargo tree -p ys-core/-p ys-event/-p ys-protocol -e normal | grep tokio` → 0（零 tokio 边界未破）
 - `python3 scripts/mutation.py plugin` → **10/10 被抓住**（M1–M9 各配注入点；清单见 `scripts/mutation.py` 的 `PLUGIN` 组）

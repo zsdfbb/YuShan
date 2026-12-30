@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""只读审计工具，四个子命令，不改任何源码。
+"""只读审计工具，三个子命令，不改任何源码。
 
-comments  查违反「注释最多一行」的位置，--json 输出结构化结果供派发（扫描跳过 target 与 `.yushan/worktree` 副本）
 cost      按单价把真实会话的 token 拆成金额，指出钱花在哪
 cd-rate   统计真实会话里 bash 调用的 cd 前缀率，量「冗余 cd」的尺子
 ram       在伪终端里起各个 coding CLI，对比启动 RSS，零 API 调用
@@ -19,116 +18,6 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
-from pathlib import Path
-
-# ---------------------------------------------------------------- comments
-
-COMMENTS_ROOTS = ("crates", "adapters", "apps")
-DOC = re.compile(r"^\s*///")
-INNER = re.compile(r"^\s*//!")
-INLINE = re.compile(r"^\s*//(?!/)")
-BARE_TODO = re.compile(r"^\s*//+\s*(TODO|FIXME|XXX|HACK)\s*$")
-CLOSER = re.compile(r"^\s*(//[^/!]|///|//!)")
-
-
-def is_lib_rs(path: Path) -> bool:
-    return path.name == "lib.rs" and path.parent.name == "src"
-
-
-def skip_path(path: Path) -> bool:
-    """排除构建产物（target）与受管 worktree 副本（`.yushan/worktree/<树名>/…`）。"""
-    parts = path.parts
-    if "target" in parts:
-        return True
-    return any(parts[i] == ".yushan" and parts[i + 1] == "worktree" for i in range(len(parts) - 1))
-
-
-def scan(path: Path) -> list[dict]:
-    text = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    out: list[dict] = []
-    kind = None
-    start = 0
-    buf: list[str] = []
-
-    def flush(end: int) -> None:
-        nonlocal kind, start, buf
-        if kind is None:
-            return
-        n = end - start + 1
-        if kind == "inner" and is_lib_rs(path):
-            kind, buf = None, []
-            return
-        if n > 1:
-            out.append({
-                "path": str(path), "line": start, "end": end,
-                "kind": kind, "lines": n, "first": buf[0].strip()[:120],
-            })
-        kind, buf = None, []
-
-    for i, line in enumerate(text, 1):
-        if BARE_TODO.match(line):
-            flush(i - 1)
-            out.append({"path": str(path), "line": i, "end": i,
-                        "kind": "bare-todo", "lines": 1, "first": line.strip()[:120]})
-            continue
-        m = CLOSER.match(line)
-        cur = ("inner" if INNER.match(line) else
-               "doc" if DOC.match(line) else
-               "inline" if INLINE.match(line) else None)
-        if cur is None:
-            flush(i - 1)
-            continue
-        if cur != kind:
-            flush(i - 1)
-            kind, start, buf = cur, i, [line]
-        else:
-            buf.append(line)
-    flush(len(text))
-    return out
-
-
-def comments_main(args: argparse.Namespace) -> int:
-    files: list[Path] = []
-    for root in args.paths:
-        p = Path(root)
-        if p.is_file():
-            files.append(p)
-        else:
-            files.extend(sorted(p.rglob("*.rs")))
-    files = [f for f in files if not skip_path(f)]
-
-    findings: list[dict] = []
-    for f in files:
-        findings.extend(scan(f))
-
-    if args.json:
-        print(json.dumps(findings, ensure_ascii=False, indent=1))
-        return 0
-
-    by_kind: dict[str, int] = {}
-    for x in findings:
-        by_kind[x["kind"]] = by_kind.get(x["kind"], 0) + 1
-    total_lines = sum(x["lines"] for x in findings)
-    print(f"文件 {len(files)}｜违规块 {len(findings)}｜涉及注释行 {total_lines}")
-    for k, v in sorted(by_kind.items(), key=lambda x: -x[1]):
-        print(f"  {k:10} {v:>5} 块")
-
-    by_path: dict[str, int] = {}
-    for x in findings:
-        by_path[x["path"]] = by_path.get(x["path"], 0) + 1
-    print("\n最密集的 20 个文件：")
-    for p, n in sorted(by_path.items(), key=lambda x: -x[1])[:20]:
-        print(f"  {n:>5}  {p}")
-
-    shown = findings[: args.limit] if args.limit else findings
-    if args.limit and len(findings) > args.limit:
-        print(f"\n明细（前 {args.limit} 条，共 {len(findings)}）：")
-    else:
-        print(f"\n明细（{len(findings)} 条）：")
-    for x in shown:
-        print(f"  {x['path']}:{x['line']}-{x['end']}  {x['kind']}({x['lines']})  {x['first']}")
-    return 0
-
 
 # ---------------------------------------------------------------- cost
 
@@ -608,13 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="只读审计工具集；各子命令的参数见 audit.py <子命令> --help",
     )
-    sub = ap.add_subparsers(dest="command", required=True, metavar="{comments,cost,cd-rate,ram}")
-
-    p = sub.add_parser("comments", help="注释规则审计：定位违反「最多一行」的位置")
-    p.add_argument("--json", action="store_true")
-    p.add_argument("--paths", nargs="*", default=list(COMMENTS_ROOTS))
-    p.add_argument("--limit", type=int, default=0, help="只显示前 N 条（0=全部）")
-    p.set_defaults(func=comments_main)
+    sub = ap.add_subparsers(dest="command", required=True, metavar="{cost,cd-rate,ram}")
 
     p = sub.add_parser("cost", help="按单价拆解会话成本构成", description="按单价拆解会话成本构成")
     p.add_argument("--log-dir", default=COST_DEFAULT_LOG_DIR)

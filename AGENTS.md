@@ -65,7 +65,11 @@ YuShan/
 
 摘自 `docs/design.md` 不变量与 `docs/adr/`。**违反任一条即设计偏离**。
 
-**最高原则（高于本文件每一条）：权限配置启动期定死、运行期不可变、不可绕过**。冲突即错。全文 `docs/principles.md` P1。
+**最高原则（高于本文件每一条）**：全文 `docs/principles.md`。
+
+- **P1** 权限配置启动期定死、运行期不可变、不可绕过。冲突即错
+- **P2** 组件化：解耦 + 单向依赖
+- **P3** 尽可能减少资源使用
 
 - **依赖方向单向**：`ys-core` ← 组件接口 ← loop/runtime ← 应用适配器
 - **tokio 边界**：`ys-core` / `ys-event` / `ys-protocol` / `ys-component` 不含 tokio。`ys-session` / `ys-loop` / `ys-runtime` 可用

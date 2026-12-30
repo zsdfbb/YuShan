@@ -117,7 +117,9 @@ docs/        设计、决策记录、现状文档
 |---|---|
 | CLI / 内置命令 / 键位 / 配置键 | [`apps/ys-agent/README.md`](apps/ys-agent/README.md) |
 | 约定与硬性约束 | [`AGENTS.md`](AGENTS.md) |
-| 架构（分层 / 信道 / 时序 / 数据流） | [`docs/architecture.md`](docs/architecture.md) |
+| 最高原则（P1 权限 / P2 组件化 / P3 省资源） | [`docs/principles.md`](docs/principles.md) |
+| 架构骨架（组件化 / 安全 / 资源控制 + 运行时主干） | [`docs/architecture.md`](docs/architecture.md) |
+| 设计契约与当前主要现实设计 | [`docs/design.md`](docs/design.md) |
 | 当前实现形态（含与设计的分歧） | [`docs/design-final/`](docs/design-final/) |
 | 未完成项 | [`docs/TODO.md`](docs/TODO.md) |
 | 决策原因 / 贡献方式 | [`docs/adr/`](docs/adr/) / [`CONTRIBUTING.md`](CONTRIBUTING.md) |

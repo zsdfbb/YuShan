@@ -13,6 +13,7 @@ ARCH="docs/architecture.md"
 CONTEXT="docs/CONTEXT.md"
 DESIGN="docs/arch/runtime-resume/design.md"
 CTX="docs/arch/runtime-resume/context.md"
+TUI_FINAL="docs/design-final/coding-agent-tui.md"
 
 fail=0
 
@@ -42,14 +43,20 @@ must_not_have() {
     fi
 }
 
-# 1. architecture.md §14 命令表含 /resume 与 /effort，且过期计数已消失。
-must_have     "$ARCH" '/resume' "architecture.md 命令表含 /resume"
-must_have     "$ARCH" '/effort' "architecture.md 命令表含 /effort"
-must_have     "$ARCH" '/clear'  "architecture.md 命令表含 /clear"
-must_have     "$ARCH" '/cd'     "architecture.md 命令表含 /cd"
+# 1. 命令表在 design-final（architecture.md 已不再承担实现现状）；计数仍钉 26 条。
+must_have     "$TUI_FINAL" '/resume' "命令表含 /resume"
+must_have     "$TUI_FINAL" '/effort' "命令表含 /effort"
+must_have     "$TUI_FINAL" '/clear'  "命令表含 /clear"
+must_have     "$TUI_FINAL" '/cd'     "命令表含 /cd"
 must_not_have "$ARCH" '11 条'   "architecture.md 不再出现「11 条」"
 must_not_have "$ARCH" '13 条'   "architecture.md 不再出现「13 条」"
-must_have     "$ARCH" '26 条'   "architecture.md 命令计数为 26 条"
+must_have     "$TUI_FINAL" '26 条'   "命令计数为 26 条"
+
+# 1b. architecture.md 只写架构骨架，不再承担命令表 / 实现现状。
+must_not_have "$ARCH" 'CommandSpec' "architecture.md 不含命令表细节（已改指 design-final）"
+must_have     "$ARCH" '组件化架构' "architecture.md 组件化架构一节在"
+must_have     "$ARCH" '安全架构'   "architecture.md 安全架构一节在"
+must_have     "$ARCH" '资源控制架构' "architecture.md 资源控制架构一节在"
 
 # 2. CONTEXT.md 有 resume 术语条目，且写明「替换而非合并」。
 must_have "$CONTEXT" 'resume'       "CONTEXT.md 含 resume 术语条目"

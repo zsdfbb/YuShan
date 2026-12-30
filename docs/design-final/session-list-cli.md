@@ -48,5 +48,5 @@ apps/ys-agent/README.md              「session 子命令」一节 + CLI 参数�
 
 - 排序看的是**文件 mtime**（最近写入时间），不是 meta 里的 `created_at`；与 `/resume` 浮层同源。
 - 只读首行 meta（封顶 4 KiB），不解析消息体 ⇒ 标题就是 `meta.title`，原会话没写标题则回落 `DEFAULT_TITLE`（「新会话」）。
-- 没有分页 / 过滤 / 全文检索（`docs/goals.md` 的「会话检索」仍是待评项，不是本条的范围）。
+- 没有分页 / 过滤 / 全文检索（会话全文检索是待评项，不在本条范围）。
 - `session list --` 静默成功（`scan_flags` 遇 `--` 跳过自身），与 `init` 同一行为，属沿袭。

@@ -209,4 +209,4 @@ provider 无凭证时**降级而非失败**（不挡起屏）。四档以及「m
 - `docs/adr/0026-session-default-new-and-resume.md`
 - `docs/arch/session-default-new/{context,design,research,review}.md`
 - `docs/reports/2026-10-08-session-default-new-report.md`
-- `docs/architecture.md` §10–§12
+- `docs/design.md` §13.1（入口模式与恢复入口）

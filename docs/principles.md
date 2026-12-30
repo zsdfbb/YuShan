@@ -6,7 +6,8 @@
 > 逐条编号（`P1`、`P2`…）：新原则追加在末尾，编号不复用、不重排。每条写三件事：
 > 原则本身、它的推论（可执行判据）、以及冲突时怎么办。
 >
-> 具体展开在 `docs/design.md`（规范）、`docs/CONTEXT.md`（术语）。本文件只给不可让的边界。
+> 具体展开在 `docs/architecture.md`（结构骨架：强制点在哪、上限落在谁身上）、`docs/design.md`（契约）、
+> `docs/CONTEXT.md`（术语）。本文件只给不可让的边界。
 
 ## P1 权限配置启动期定死，运行期不可变、不可绕过
 
@@ -28,7 +29,7 @@
 与 P1 冲突的设计要么改到不冲突，要么被否。
 
 **术语**：`docs/CONTEXT.md`「workspace、工作目录与权限配置」｜
-**展开**：`docs/design.md` §2「安全能力作为可选组件」｜
+**展开**：`docs/architecture.md` §2（强制点在哪）｜
 **现状缺口**：`docs/design-final/sandbox.md`「不变量」
 
 ## P2 组件化：解耦 + 单向依赖
@@ -54,8 +55,7 @@
 **可替换**优先于**少写一点胶水**。
 
 **术语**：`docs/CONTEXT.md`「组件」｜
-**展开**：`docs/design.md` §2「核心最小化」「静态组合优先」「Loop 可以替换」｜
-**图**：`docs/design.md` §3「整体架构」（分层与 crate 职责）
+**展开**：`docs/architecture.md` §1（分层与依赖、可关的边界）｜
 
 ## P3 尽可能减少资源使用
 
@@ -79,6 +79,6 @@
 但与「无所谓」冲突时，一律选省。没量化依据的优化靠后。
 
 **术语**：`docs/CONTEXT.md` 无专条（量度为 RSS）｜
-**展开**：`docs/arch/memory-footprint/context.md`｜
+**展开**：`docs/architecture.md` §3（每项控制在结构上落在谁身上）｜
 **现状读数**：`README.md`「内存占用」｜
 **红线例**：`docs/design-final/bash-output-cap.md`（2 MiB 尾部收集）、`docs/design-final/task-latency-levers.md`（单条 ≤ 16 KiB）

@@ -3,7 +3,7 @@
 > 性质：**实际建成记录**。设计见 `docs/arch/usage-observability/design.md`，
 > 决策见 [`ADR-0061`](../adr/0061-usage-buckets-and-attribution.md)（D1–D6 + D3b），
 > 质量分析见 `docs/arch/usage-observability/review.md`。
-> 对外契约已写入 [`architecture.md` §13](../architecture.md)。
+> 对外契约已写入 [`design.md` §13.3](../design.md)。
 
 ## 一句话
 
@@ -102,7 +102,7 @@ debug 日志有一条**段记录** `ev="run_reading"`，每回合一条、随回
 | 子 agent | 上卷进 `RunResult.usage`（含其缓存读数） | ✅ 是 | `apps/ys-agent/src/app_loop.rs:1533` |
 | 工具侧摘要（`summarize.rs`） | **未接入**（见「已知缺口」） | ❌ 无数据 | — |
 
-**三个数的关系**（与 `architecture.md` §13 同一份契约）：
+**三个数的关系**（与 `design.md` §13.3 同一份契约）：
 
 - `RunFinished.usage` = 本回合**主对话轮**消耗（含已上卷的子 agent），**不含**压缩。
 - `RunResult.compaction_usage` = 本回合**成功**压缩的累计；**全零 = 没压过或压失败**。

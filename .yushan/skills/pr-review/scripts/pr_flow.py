@@ -16,9 +16,9 @@
     15  不在受管 worktree 里
     17  重放「非我」提交时冲突（树已退回基线，列了冲突文件）
     18  重放「我的」提交时冲突（同上）
-    19  PR 里没有非我的提交（建不出第一条）
+    19  PR 里没有提交（建不出第一条）
     30  origin/<主线>..HEAD 不是严格两条
-    31  区间内有 merge 提交，或第一条的作者是我的邮箱
+    31  区间内有 merge 提交
     32  第二条的作者不是我的邮箱
     33  工作区不干净
     34  基线不是 HEAD 的祖先（主线动了，重跑 prep）
@@ -151,7 +151,7 @@ def cmd_prep(args: argparse.Namespace) -> int:
     if not others and not mine:
         print("注意: 区间内无提交 —— PR 是空的，或改动已在主线里")
     elif not others:
-        print("注意: 没有非我的提交 —— 重排建不出第一条（restack 会退 19）")
+        print("注意: 没有非我的提交 —— 第一条会取我最早的那条")
     if others:
         print("需求原文候选（非我首条）:")
         print(f"  作者: {others[0][1]}")
@@ -179,11 +179,12 @@ def cmd_restack(args: argparse.Namespace) -> int:
         print(f"停止[14]: 树脏，重排会抹掉未提交改动：\n{dirty}")
         return 14
     others, mine = group_commits(base, email)
+    # 多数 PR 由维护者自己提 ⇒ 第一条可以是我：取我最早的一条当第一条，其余并入第二条。
     if not others:
-        print("停止[19]: PR 里没有非我的提交 —— 建不出第一条，停在重排前报告")
-        for sha, author, subject, _ in mine:
-            print(f"  我的: {sha[:8]} {author} | {subject}")
-        return 19
+        if not mine:
+            print("停止[19]: PR 里没有提交 —— 建不出第一条")
+            return 19
+        others, mine = mine[:1], mine[1:]
     rc, _, err = git("reset", "--hard", base)
     if rc:
         return stop(14, f"reset --hard {base} 失败：{err}")
@@ -251,8 +252,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     if merges != "0":
         return stop(31, f"区间内有 {merges} 条 merge 提交，不是线性")
     emails = [row[0].split(" ", 1)[1] for row in rows]
-    if emails[0] == email:
-        return stop(31, f"第一条的作者是我的邮箱 {email}（应为原作者）")
+    # 多数 PR 由维护者自己提 ⇒ 第一条的作者可以是我，不必是外人。
     if emails[1] != email:
         return stop(32, f"第二条的作者不是我的邮箱：{emails[1]}")
     if status:
@@ -260,7 +260,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     rc, _, _ = git("merge-base", "--is-ancestor", base, "HEAD")
     if rc:
         return stop(34, f"{base} 不是 HEAD 的祖先 —— 主线动了，重跑 prep")
-    print("判定: 通过（两条线性 commit，第一条非我、第二条我，工作区干净）")
+    print("判定: 通过（两条线性 commit，第二条我，工作区干净）")
     return 0
 
 

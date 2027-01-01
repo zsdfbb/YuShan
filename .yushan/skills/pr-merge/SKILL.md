@@ -16,7 +16,7 @@ disable-model-invocation: true
 
 ## 完成判据
 
-- `pr_flow.py check --pr <N>` 退 0：两条线性 commit、第一条作者非我、第二条作者是我、树干净。
+- `pr_flow.py check --pr <N>` 退 0：两条线性 commit、第二条作者是我、树干净。
 - 合入后 `origin/<主线>..HEAD` 仍是两条，作者与合入前一致；主仓 `git status --porcelain` 为空。
 - `./scripts/verify.sh` 在推送前跑过一次并返回 0。
 - 报告已写出。

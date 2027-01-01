@@ -22,6 +22,7 @@ target
 #
 tmp/
 .yushan/memory/
+.yushan/logs/
 
 .DS_Store
 

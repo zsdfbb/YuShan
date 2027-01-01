@@ -45,6 +45,17 @@ impl GrepTool {
         self.exec = exec;
         self
     }
+
+    /// 工具描述里的后端句（「遵不遵守 `.gitignore`」「支不支持 context」取决于当下探测到的后端）。
+    fn backend_note(&self) -> &'static str {
+        if self.backends.rg.is_some() {
+            "有 ripgrep（rg）时遵从 .gitignore"
+        } else if self.backends.findstr.is_some() {
+            "Windows 回退（findstr）不遵从 .gitignore，且不支持 context 与真正则"
+        } else {
+            "POSIX 回退（grep -r）不遵从"
+        }
+    }
 }
 
 /// 一条 `begin`/`end`/`summary` 之外的事件。
@@ -52,6 +63,17 @@ impl GrepTool {
 enum Kind {
     Match,
     Context,
+}
+
+/// 子进程 stdout 的**格式**（决定怎么解析），与「是哪个程序」分开；`findstr` 与 POSIX `grep` 同形，故共用 [`Format::GrepLine`]。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// `rg --json` 的 JSON Lines。
+    RgJson,
+    /// `path:line:text`（`grep` 与 `findstr`）。
+    GrepLine,
+    /// `findstr /S` 的 `path:line:text`（需要额处排除目录 —— 它没有 `--exclude-dir`）。
+    FindstrLine,
 }
 
 struct Entry {
@@ -68,13 +90,13 @@ impl Tool for GrepTool {
         // 描述里的上限必须由实现常量插值，否则模型会按错误预算规划取数。
         let description = format!(
             "在文件内容里搜索模式。返回匹配行及其文件路径与行号。\
-             有 ripgrep（rg）时遵从 .gitignore。\
-             POSIX 回退（grep -r）不遵从。\
+             {}。\
              它跳过 .git、target、node_modules 与 .venv 等目录。\
              含 '/' 的 `glob`（如 'src/*.rs'）在有 rg 时能在任意深度匹配。\
-             POSIX 回退不接受这种 glob，在那里用 '*.rs' 这种 basename 形式。\
+             无 rg 的后端不接受这种 glob，在那里用 '*.rs' 这种 basename 形式。\
              最多返回 `limit` 处匹配（默认 100）。长行截到 500 字符。\
              输出上限 {} 行 / {} KiB。",
+            self.backend_note(),
             ys_tool::MAX_LINES,
             GREP_MAX_RESULT_BYTES / 1024,
         );
@@ -154,55 +176,21 @@ impl Tool for GrepTool {
         // `limit` 至少为 1：0 会让「已截断」判定恒真、并产出 `用 limit=0 看更多` 这类废话。
         let limit = (input["limit"].as_u64().unwrap_or(DEFAULT_LIMIT as u64) as usize).max(1);
 
-        let (label, argv, native) = match &self.backends.rg {
-            Some(rg) => {
-                // 以 `/` 开头的 glob 在 rg 里锚定 cwd（不是搜索根），无法表达「锚定搜索根」⇒ 明确报错。
-                if let Some(g) = glob.filter(|g| g.starts_with('/')) {
-                    return Ok(attach_notice(
-                        ToolResult::text(
-                            format!(
-                                "glob '{g}' starts with '/' — ripgrep anchors such globs to the \
-                                 working directory, not to the search root. Drop the leading '/' \
-                                 (e.g. 'src/*.rs') to match at any depth under the search root."
-                            ),
-                            true,
-                        ),
-                        path_notice.as_deref(),
-                    ));
-                }
-                (
-                    "ripgrep",
-                    rg_argv(pattern, &search_paths, glob, ignore_case, literal, context),
-                    Some(rg.as_path()),
-                )
-            }
-            None => {
-                // `grep --include=GLOB` 只按 basename 匹配，含 `/` 的 glob 会一条都不中 ⇒ 明确报错。
-                if glob.is_some_and(|g| g.contains('/')) {
-                    return Ok(attach_notice(
-                        ToolResult::text(
-                            format!(
-                                "glob '{g}' contains '/' which the POSIX fallback (grep --include) \
-                                 cannot express — it matches basenames only. Retry with a basename \
-                                 glob (e.g. '*.rs'), or install ripgrep (rg) for path-aware globs.",
-                                g = glob.unwrap_or_default()
-                            ),
-                            true,
-                        ),
-                        path_notice.as_deref(),
-                    ));
-                }
-                (
-                    "grep",
-                    grep_argv(pattern, &search_paths, glob, ignore_case, literal, context),
-                    None,
-                )
-            }
+        let (label, prog, argv, format) = match self.resolve_backend(
+            pattern,
+            &search_paths,
+            glob,
+            ignore_case,
+            literal,
+            context,
+        ) {
+            Ok(backend) => backend,
+            // 后端表达不了这个 glob ⇒ 直接返回错误结果（不启动子进程）。
+            Err(message) => return Ok(attach_notice(message, path_notice.as_deref())),
         };
 
-        let prog = native.unwrap_or_else(|| Path::new(label));
         let bounded = run_bounded(
-            prog,
+            &prog,
             &argv,
             &self.workspace,
             BYTE_CAP,
@@ -212,20 +200,110 @@ impl Tool for GrepTool {
         )
         .await?;
 
-        let mut entries = parse(&bounded.stdout, native.is_some(), &rel_root);
-        if native.is_none() {
+        let mut entries = parse(&bounded.stdout, format, &rel_root);
+        if format != Format::RgJson {
             exclude_managed_worktrees(&mut entries, &search_paths, &rel_root);
+        }
+        // `findstr` 没有 `--exclude-dir` 的等价物（`/S` 会一直搜进 `.git` / `target`）⇒ 在解析层剔除。
+        if format == Format::FindstrLine {
+            exclude_dirs(&mut entries);
         }
 
         Ok(attach_notice(
-            self.build_result(&bounded, &entries, limit, context, context_clamped, label),
+            self.build_result(
+                &bounded,
+                &entries,
+                limit,
+                context,
+                context_clamped,
+                format == Format::FindstrLine && context > 0,
+                label,
+            ),
             path_notice.as_deref(),
         ))
     }
 }
 
 impl GrepTool {
+    /// 选定后端并拼出它的 argv（`rg` → `findstr` → POSIX `grep`）。返回 `Err(结果)` 表示该后端表达不了这个 glob（已渲染成模型可见结果）—— 从 `call` 里拆出来只为把后者控制在函数长度上限内。
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_backend(
+        &self,
+        pattern: &str,
+        paths: &[std::path::PathBuf],
+        glob: Option<&str>,
+        ignore_case: bool,
+        literal: bool,
+        context: usize,
+    ) -> Result<(&'static str, PathBuf, Vec<String>, Format), ToolResult> {
+        match &self.backends.rg {
+            Some(rg) => {
+                // 以 `/` 开头的 glob 在 rg 里锚定 cwd（不是搜索根），无法表达「锚定搜索根」⇒ 明确报错。
+                if let Some(g) = glob.filter(|g| g.starts_with('/')) {
+                    return Err(ToolResult::text(
+                        format!(
+                            "glob '{g}' starts with '/' — ripgrep anchors such globs to the \
+                             working directory, not to the search root. Drop the leading '/' \
+                             (e.g. 'src/*.rs') to match at any depth under the search root."
+                        ),
+                        true,
+                    ));
+                }
+                Ok((
+                    "ripgrep",
+                    rg.clone(),
+                    rg_argv(pattern, paths, glob, ignore_case, literal, context),
+                    Format::RgJson,
+                ))
+            }
+            // 没有 rg ⇒ 先看 Windows 自带的 `findstr`（比 POSIX 候选更可能真的存在）。
+            None => match &self.backends.findstr {
+                Some(findstr) => {
+                    // `findstr` 的文件规格只认 basename 通配（`*.rs`），带 `/` 的 glob 表达不了。
+                    if let Some(g) = glob.filter(|g| g.contains('/')) {
+                        return Err(ToolResult::text(
+                            format!(
+                                "glob '{g}' contains '/' which findstr (the Windows fallback) \
+                                 cannot express — it matches basenames only. Retry with a \
+                                 basename glob (e.g. '*.rs'), or install ripgrep (rg) for \
+                                 path-aware globs."
+                            ),
+                            true,
+                        ));
+                    }
+                    Ok((
+                        "findstr",
+                        findstr.clone(),
+                        findstr_argv(pattern, paths, glob, ignore_case, literal),
+                        Format::FindstrLine,
+                    ))
+                }
+                None => {
+                    // `grep --include=GLOB` 只按 basename 匹配，含 `/` 的 glob 会一条都不中 ⇒ 明确报错。
+                    if glob.is_some_and(|g| g.contains('/')) {
+                        return Err(ToolResult::text(
+                            format!(
+                                "glob '{g}' contains '/' which the POSIX fallback (grep --include) \
+                                 cannot express — it matches basenames only. Retry with a basename \
+                                 glob (e.g. '*.rs'), or install ripgrep (rg) for path-aware globs.",
+                                g = glob.unwrap_or_default()
+                            ),
+                            true,
+                        ));
+                    }
+                    Ok((
+                        "grep",
+                        PathBuf::from("grep"),
+                        grep_argv(pattern, paths, glob, ignore_case, literal, context),
+                        Format::GrepLine,
+                    ))
+                }
+            },
+        }
+    }
+
     /// 退出码判定 + 渲染。**先看 `stop` 再看 `code`**（设计 §1.4）。
+    #[allow(clippy::too_many_arguments)]
     fn build_result(
         &self,
         bounded: &Bounded,
@@ -233,6 +311,7 @@ impl GrepTool {
         limit: usize,
         context: usize,
         context_clamped: bool,
+        context_unsupported: bool,
         label: &str,
     ) -> ToolResult {
         let killed_by_us = bounded.stop != Stop::Eof;
@@ -275,6 +354,14 @@ impl GrepTool {
             notices.push(format!(
                 "context 已被限到 {MAX_CONTEXT}（你要的比这多）。用更窄的 pattern 才能看到更多上下文行"
             ));
+        }
+        if context_unsupported {
+            // `findstr` 没有上下文行的等价选项 —— 说清楚而不是静默降级。
+            notices.push(
+                "当前后端是 findstr，不支持 context（上下文行）：只返回了命中行。\
+                 要看上下文请用 read 工具，或装 ripgrep（rg）。"
+                    .into(),
+            );
         }
         if byte_truncated {
             // 合并为一条可执行的 notice；报的是渲染后行数（含 context），与 `head_lines` 口径一致。
@@ -367,6 +454,52 @@ fn exclude_managed_worktrees(
     });
 }
 
+/// `findstr` 没有 `--exclude-dir`（`/S` 会一直搜进 `.git` / `target`）⇒ 按**完整路径分量**剔除（`target` 不误伤 `target_dir`）。
+fn exclude_dirs(entries: &mut Vec<Entry>) {
+    entries.retain(|e| {
+        !e.path
+            .split(['/', '\\'])
+            .any(|seg| EXCLUDED_DIRS.contains(&seg))
+    });
+}
+
+/// `findstr /S /N [/I] /C:"PATTERN" SPEC…`（SPEC 是 `<搜索根>\<通配或文件>`）。与 `rg_argv` 的两个差异：`/C:` 不带 `/R` 时是**字面串**匹配（故 `literal` 不传参）；没有上下文行选项（`context` 在这里被丢弃，由调用方补 notice）。
+#[cfg_attr(unix, allow(dead_code))]
+fn findstr_argv(
+    pattern: &str,
+    paths: &[std::path::PathBuf],
+    glob: Option<&str>,
+    ignore_case: bool,
+    literal: bool,
+) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["/S".into(), "/N".into()];
+    if ignore_case {
+        argv.push("/I".into());
+    }
+    // `literal` 为 true 时靠 `/C:` 的字面串语义，不加 `/R`；否则启用极有限的正则（`.` `*` `^` `$` `[ ]`）。
+    if !literal {
+        argv.push("/R".into());
+    }
+    argv.push(format!("/C:{pattern}"));
+    for p in paths {
+        let spec = findstr_spec(p, glob);
+        argv.push(spec);
+    }
+    argv
+}
+
+/// `findstr` 的文件规格：目录则以 `<dir>\<glob 或 *>` 展开，文件则原样（不加通配；`findstr` 不接受裸目录参数，实测 rc=1 无输出）。
+fn findstr_spec(path: &std::path::Path, glob: Option<&str>) -> String {
+    let base = path.to_string_lossy().into_owned();
+    // 末尾已是文件名（有扩展名）时不当目录拼通配。
+    if path.extension().is_some() {
+        return base;
+    }
+    let wildcard = glob.unwrap_or("*");
+    let sep = if base.ends_with(['\\', '/']) { "" } else { "\\" };
+    format!("{base}{sep}{wildcard}")
+}
+
 /// 参数：`rg --json --line-number --color=never --hidden --glob=!.git/ […] -- PATTERN PATH`；`--hidden` 与 `--glob=!.git/` 必须成对，且路径参数绝不省（非 tty 下 rg 会改读 stdin，挂到 deadline）。
 fn rg_argv(
     pattern: &str,
@@ -428,8 +561,7 @@ fn grep_argv(
     for dir in EXCLUDED_DIRS {
         argv.push(format!("--exclude-dir={dir}"));
     }
-    // 受管树落在仓内（`.yushan/worktree/`）：按 basename 排除 `worktree` 会误伤同名目录。
-    // GNU grep 的 `--exclude` 只按 basename 匹配，含 `/` 的模式不生效 ⇒ 在解析层按搜索根过滤。
+    // 受管树在仓内（`.yushan/worktree/`），按 basename 排除 `worktree` 会误伤同名目录；GNU grep 的 `--exclude` 只按 basename 匹配，含 `/` 不生效 ⇒ 在解析层按搜索根过滤。
     if let Some(g) = glob {
         argv.push(format!("--include={g}"));
     }
@@ -452,15 +584,15 @@ fn grep_argv(
     argv
 }
 
-/// 解析 stdout（`rg --json` 走 JSON Lines，`grep` 走 `path:line:text`）；只按完整行解码，字节级切分只在这里发生。
-fn parse(stdout: &[u8], native: bool, search_root: &Path) -> Vec<Entry> {
+/// 解析 stdout（`rg --json` 走 JSON Lines，`grep` / `findstr` 走 `path:line:text`）；只按完整行解码，字节级切分只在这里发生。
+fn parse(stdout: &[u8], format: Format, search_root: &Path) -> Vec<Entry> {
     let text = crate::decode::decode_output_borrowed(stdout);
     let mut entries = Vec::new();
     for line in text.lines() {
-        let entry = if native {
-            parse_rg_event(line, search_root)
-        } else {
-            parse_grep_line(line, search_root)
+        let entry = match format {
+            Format::RgJson => parse_rg_event(line, search_root),
+            // `findstr /S` 回显绝对路径（反斜杠）与 `path:line:text` 完全相同。
+            Format::GrepLine | Format::FindstrLine => parse_grep_line(line, search_root),
         };
         if let Some(entry) = entry {
             entries.push(entry);
@@ -644,6 +776,8 @@ mod tests {
             SearchBackends {
                 rg: Some(rg.to_path_buf()),
                 fd: None,
+                findstr: None,
+                where_exe: None,
             },
         )
     }
@@ -1642,6 +1776,163 @@ mod tests {
         assert!(
             result.content.contains("src/x.txt"),
             "搜索根在受管树内时仍得命中：{}",
+            brief(&result.content)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+}
+
+/// Windows 自带后端（`findstr`）的 argv / 解析层回归 —— 不靠 POSIX shell 造夹具，故与上面那个 `#![cfg(unix)]` 的测试模块分开（否则 Windows 上会被整体屏蔽）。
+#[cfg(test)]
+mod windows_backend_tests {
+    use super::*;
+
+    /// `findstr` 的 argv：`/S /N` 必带、`/R` 只在**非**字面串时出现，且文件规格必带通配（它不接受裸目录）。
+    #[test]
+    fn findstr_argv_carries_recursion_line_numbers_and_spec_wildcards() {
+        let argv = findstr_argv("pat", &[PathBuf::from("/w")], None, false, false);
+        assert!(argv.iter().any(|a| a == "/S"), "argv = {argv:?}");
+        assert!(argv.iter().any(|a| a == "/N"), "argv = {argv:?}");
+        assert!(argv.iter().any(|a| a == "/R"), "默认启用有限正则：{argv:?}");
+        assert!(
+            argv.iter().any(|a| a == "/C:pat"),
+            "/C: 的整串形必须完整：{argv:?}"
+        );
+        assert!(
+            argv.last().is_some_and(|a| a.ends_with('*')),
+            "目录规格必须带通配：{argv:?}"
+        );
+
+        let literal = findstr_argv("pat", &[PathBuf::from("/w")], None, false, true);
+        assert!(
+            !literal.iter().any(|a| a == "/R"),
+            "字面串不传 /R（/C: 默认即字面）：{literal:?}"
+        );
+
+        let ci = findstr_argv("pat", &[PathBuf::from("/w")], None, true, false);
+        assert!(ci.iter().any(|a| a == "/I"), "ignoreCase 必须成 /I：{ci:?}");
+    }
+
+    /// glob 参数当**通配后缀**落进文件规格，而不是 `/R` 的正则模式。
+    #[test]
+    fn findstr_spec_joins_dir_and_glob() {
+        let spec = findstr_spec(Path::new("/w/src"), Some("*.rs"));
+        assert!(spec.ends_with("*.rs"), "spec = {spec}");
+        // 不带 glob 时落回 `*`（否则只搜一层）。
+        let bare = findstr_spec(Path::new("/w/src"), None);
+        assert!(bare.ends_with('*'), "bare = {bare}");
+        // 文件目标不加通配（否则变成「文件\*」）。
+        let file = findstr_spec(Path::new("/w/a.rs"), None);
+        assert!(!file.ends_with('*'), "文件目标不得加通配：{file}");
+    }
+
+    /// `findstr` 没有 `--exclude-dir`，靠解析层按路径**分量**剔除（`target_dir` 不得被误伤）。
+    #[test]
+    fn exclude_dirs_drops_whole_segments_only() {
+        let mk = |p: &str| Entry {
+            kind: Kind::Match,
+            path: p.into(),
+            line: 1,
+            text: "x".into(),
+        };
+        let mut entries = vec![
+            mk("target/debug/a.rs"),
+            mk("src/target_dir/b.rs"),
+            mk(".git/config"),
+            mk("src/lib.rs"),
+        ];
+        exclude_dirs(&mut entries);
+        let kept: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(kept, ["src/target_dir/b.rs", "src/lib.rs"]);
+    }
+
+    /// `findstr` 不支持上下文行 ⇒ 工具描述必须**当下**就说清楚（不能写死 rg 那套）。
+    #[test]
+    fn findstr_backend_note_names_the_context_gap() {
+        let tool = GrepTool::new(
+            PathBuf::from("."),
+            SearchBackends {
+                rg: None,
+                fd: None,
+                findstr: Some(PathBuf::from("findstr")),
+                where_exe: None,
+            },
+        );
+        let note = tool.backend_note();
+        assert!(note.contains("findstr"), "描述必须点明当下后端：{note}");
+        assert!(
+            note.contains("context"),
+            "findstr 的 context 缺口必须写进描述：{note}"
+        );
+        assert!(tool.spec().description.contains(note));
+    }
+
+    /// `findstr` 回显的反斜杠绝对路径在 `path:line:text` 里能被解对并相对化。
+    #[test]
+    fn findstr_output_line_parses_with_backslash_paths() {
+        let root = Path::new("/w");
+        let entries = parse(
+            b"/w/src/a.rs:7:fn needle() {}\n",
+            Format::FindstrLine,
+            root,
+        );
+        assert_eq!(entries.len(), 1, "应解出一行");
+        assert_eq!(entries[0].line, 7);
+        assert_eq!(entries[0].text, "fn needle() {}");
+        assert!(
+            entries[0].path.ends_with("src/a.rs") || entries[0].path.ends_with("src\\a.rs"),
+            "path = {}",
+            entries[0].path
+        );
+    }
+
+    /// 端到端：真 `findstr` 能搜到命中、能排除 `target`、能对中文文件给出可解文本。「找不到 findstr 就返回」与既有 `rg` 用例同规：缺系统组件不是本模块的契约。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn findstr_backend_searches_a_real_workspace_end_to_end() {
+        use crate::test_support::{brief, ctx, guarded, test_dir};
+
+        let Some(findstr) = SearchBackends::detect().findstr else {
+            return;
+        };
+        let dir = test_dir("findstr_e2e");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "fn needle() {}\n").unwrap();
+        // 中文行必须能解回来（`decode` 的 GBK 分支）；UTF-8 写入。
+        std::fs::write(dir.join("src/b.txt"), "中文 needle 行\n").unwrap();
+        // `findstr` 没有 `--exclude-dir` ⇒ 靠解析层剔除。
+        std::fs::write(dir.join("target/gen.rs"), "fn needle() {}\n").unwrap();
+
+        let tool = GrepTool::new(
+            dir.clone(),
+            SearchBackends {
+                rg: None,
+                fd: None,
+                findstr: Some(findstr),
+                where_exe: None,
+            },
+        );
+        let result = guarded("findstr grep", tool.call(json!({ "pattern": "needle" }), ctx()))
+            .await
+            .expect("工具调用不应返回 Err");
+
+        assert!(!result.is_error, "{}", brief(&result.content));
+        assert!(
+            result.content.contains("src/a.rs"),
+            "应命中 src/a.rs：{}",
+            brief(&result.content)
+        );
+        assert!(
+            result.content.contains("src/b.txt"),
+            "应命中含中文的文件：{}",
+            brief(&result.content)
+        );
+        assert!(
+            !result.content.contains("target/gen.rs"),
+            "target 下的命中必须被排除：{}",
             brief(&result.content)
         );
 

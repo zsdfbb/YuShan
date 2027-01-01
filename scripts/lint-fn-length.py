@@ -4,7 +4,7 @@
 统计「fn 关键字所在行到函数体右花括号」之间的**代码行**（排除空行、行注释、块注释），
 默认阈值 100，超过即失败（退出码 1）。只读、无第三方依赖。
 
-`./scripts/par-test.sh` 每次测试前都会调用它；也可单独跑：
+`python scripts/par-test.py` 每次测试前都会调用它；也可单独跑：
     python3 scripts/lint-fn-length.py
     python3 scripts/lint-fn-length.py --max 80
     python3 scripts/lint-fn-length.py --json

@@ -5,8 +5,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 受管工作树在同仓内的父目录（相对仓库根）：落点拼接与 exclude 行共用这一处。
+/// 受管工作树在同仓内的父目录（相对仓库根）的**文本**形式（写 exclude 文件用：git 的 exclude 只认正斜杠）。
 const WORKTREE_PARENT: &str = ".yushan/worktree";
+
+/// 路径拼接用的父目录：**按平台分隔符**拼（Windows 上 `root.join(".yushan/worktree")` 会得到混用分隔符的路径，它会原样进模型看到的提示与 `bash` 的 cwd）。
+fn worktree_parent() -> PathBuf {
+    Path::new(".yushan").join("worktree")
+}
 
 /// worktree 操作错误：`Display` 为带上下文的文案 + 一个稳定标识（`NotARepo` / `GitUnavailable` / …），供脚本与测试断言。
 #[derive(Debug)]
@@ -107,7 +112,7 @@ pub fn validate_name(name: &str) -> Result<(), WorktreeError> {
 pub fn path_for(repo: &Path, name: &str) -> Result<PathBuf, WorktreeError> {
     validate_name(name)?;
     let root = canonical(repo);
-    let path = root.join(WORKTREE_PARENT).join(name);
+    let path = root.join(worktree_parent()).join(name);
     verify_inside(&root, &path)?;
     Ok(path)
 }
@@ -401,7 +406,7 @@ pub fn list(repo: &Path) -> Result<Vec<Entry>, WorktreeError> {
     if !out.ok {
         return Err(WorktreeError::Git(reason(&out)));
     }
-    let base = root.join(WORKTREE_PARENT);
+    let base = root.join(worktree_parent());
 
     let mut entries = Vec::new();
     for block in out.stdout.split("\n\n") {

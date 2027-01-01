@@ -34,11 +34,21 @@ const RG_NAMES: &[&str] = &["rg"];
 /// `fd` 的候选可执行名 —— Debian/Ubuntu 打包成 `fdfind`（与 `fd` 冲突）。
 const FD_NAMES: &[&str] = &["fd", "fdfind"];
 
-/// 探测到的搜索后端（值，可注入）；`None` 表示该后端不可用、调用方走 POSIX 降级路径。
+/// Windows 自带的搜索程序名（`grep` 的 `findstr`、`find` 的 `where`）；只按名查 `PATH`，不猜安装路径。
+#[cfg(windows)]
+const FINDDTR_NAMES: &[&str] = &["findstr"];
+#[cfg(windows)]
+const WHERE_NAMES: &[&str] = &["where"];
+
+/// 探测到的搜索后端（值，可注入）；字段为 `None` 表示该后端这一档没有可用的程序。`findstr` / `where` 只在 Windows 上可能有值（其它平台恒为 `None`：POSIX 的 `grep` / `find` 由降级路径直接按名调用）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchBackends {
     pub rg: Option<PathBuf>,
     pub fd: Option<PathBuf>,
+    /// Windows：`grep` 的最后兜底（`findstr`）。
+    pub findstr: Option<PathBuf>,
+    /// Windows：`find` 的最后兜底（`where /r`）。
+    pub where_exe: Option<PathBuf>,
 }
 
 impl SearchBackends {
@@ -53,15 +63,28 @@ impl SearchBackends {
         Self {
             rg: find_in_path(&dirs, RG_NAMES),
             fd: find_in_path(&dirs, FD_NAMES),
+            #[cfg(windows)]
+            findstr: find_in_path(&dirs, FINDDTR_NAMES),
+            #[cfg(windows)]
+            where_exe: find_in_path(&dirs, WHERE_NAMES),
+            #[cfg(not(windows))]
+            findstr: None,
+            #[cfg(not(windows))]
+            where_exe: None,
         }
     }
 
-    /// 两后端皆 `None`（测试 / 强制降级）。
+    /// 全部后端皆 `None`（测试 / 强制降级到平台自带的最后一个候选）。
     pub fn posix_only() -> Self {
-        Self { rg: None, fd: None }
+        Self {
+            rg: None,
+            fd: None,
+            findstr: None,
+            where_exe: None,
+        }
     }
 
-    /// 缺任一后端时返回一行启动期提示（缺什么 + 「不读 `.gitignore`」的后果）；只产出文案、**不 print**。
+    /// 缺任一后端时返回一行启动期提示（缺什么 + 「不读 `.gitignore`」的后果）；只产出文案、**不 print**。Windows 上 rg / fd 缺失不算缺陷（`findstr` / `where` 兜底，两者都不读 `.gitignore`）⇒ 只在三档全缺时才提示。
     pub fn degraded_hint(&self) -> Option<String> {
         let mut missing: Vec<&str> = Vec::new();
         if self.rg.is_none() {
@@ -72,6 +95,18 @@ impl SearchBackends {
         }
         if missing.is_empty() {
             return None;
+        }
+        #[cfg(windows)]
+        {
+            let last_resort = self.findstr.is_some() && self.where_exe.is_some();
+            if last_resort {
+                return Some(format!(
+                    "[yushan] not found on PATH: {} — grep/find fall back to Windows built-ins \
+                     (findstr / where) and will NOT honor .gitignore; install ripgrep and fd-find \
+                     for better results.",
+                    missing.join(", ")
+                ));
+            }
         }
         Some(format!(
             "[yushan] not found on PATH: {} — grep/find fall back to POSIX tools and will NOT \

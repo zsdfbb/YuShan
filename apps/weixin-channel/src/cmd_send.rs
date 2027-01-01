@@ -43,8 +43,13 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     };
     if let Some(cfg) = parsed.config.as_deref() {
-        let resolved = config::resolve_paths(Some(cfg));
-        config::set_state_dir(resolved.state_dir);
+        match config::resolve_paths(Some(cfg)) {
+            Ok(resolved) => config::set_state_dir(resolved.state_dir),
+            Err(err) => {
+                eprintln!("错误: {err}");
+                return ExitCode::from(1);
+            }
+        }
     }
     let state = match load_state(&config::state_dir()) {
         Ok(state) => state,

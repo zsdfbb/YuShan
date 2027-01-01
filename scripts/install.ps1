@@ -113,6 +113,19 @@ function Test-MsvcLinker {
     return $false
 }
 
+# 写注册表不会通知 explorer ⇒ 它给新终端的仍是旧 PATH，脚本提示的「重开窗口」就不成立。
+function Send-EnvironmentChanged {
+    if (-not ('Yushan.EnvBroadcast' -as [type])) {
+        Add-Type -Namespace Yushan -Name EnvBroadcast -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam, uint flags, uint timeout, out IntPtr result);
+'@
+    }
+    $r = [IntPtr]::Zero
+    # HWND_BROADCAST=0xffff, WM_SETTINGCHANGE=0x1A, SMTO_ABORTIFHUNG=2；超时 5s，没响应也不阻挡安装。
+    [void][Yushan.EnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [IntPtr]::Zero, 'Environment', 2, 5000, [ref]$r)
+}
+
 # 用户级 PATH 可能是 REG_SZ / REG_EXPAND_SZ：直读写会展平 %USERPROFILE% ⇒ 动注册表原值并按原类型写回。
 function Add-ToUserPath([string]$Dir) {
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
@@ -297,6 +310,7 @@ Assert-Toolchain
 
 # ---- 4.5 PATH：新机器上不写这一步，装完敲 ys-agent 仍然是『找不到』 -------
 $PathAdded = $false
+$PathAlready = $false
 $PathErr = ''
 # 给用户照抄的一行（PS 双引号里的 `" 是 cmd 语法、会报错，故只拼一次）。
 $manualPathCmd = "[Environment]::SetEnvironmentVariable('Path', '$DstDir;' + " +
@@ -307,6 +321,11 @@ $InPathBefore = $pathParts -contains $DstDir.TrimEnd('\')
 if (-not $InPathBefore) {
     if (-not $NoPath) {
         try { $PathAdded = Add-ToUserPath $DstDir } catch { $PathErr = $_.Exception.Message }
+        if (-not $PathErr) {
+            # 已在注册表里也算成功（只是当前终端的环境块是旧的），同样广播一次。
+            $PathAlready = -not $PathAdded
+            try { Send-EnvironmentChanged } catch { }
+        }
     }
     # 当前进程同步一份：后面的『运行期依赖 ys-agent』检查靠它才看得到刚装的文件。
     $env:PATH = "$DstDir;$env:PATH"
@@ -348,6 +367,9 @@ if ($PathAdded) {
     Say ''
     Say "写用户级 PATH 失败：$PathErr"
     Say "  手动加： $manualPathCmd"
+} elseif ($PathAlready) {
+    Say ''
+    Say "$DstDir 已在用户级 PATH 里（当前终端的环境是旧的）。已通知系统刷新：重开一个终端即可。"
 } elseif (-not $InPathBefore) {
     Say ''
     Say "提示：$DstDir 不在 PATH 里（-NoPath：没自动写）。要能直接敲 ys-agent，把它加进去："

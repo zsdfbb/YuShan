@@ -5,8 +5,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 受管工作树在同仓内的父目录（相对仓库根）的**文本**形式（写 exclude 文件用：git 的 exclude 只认正斜杠）。
-const WORKTREE_PARENT: &str = ".yushan/worktree";
+/// 受管工作树在仓内的父目录的**文本**形式（写 `info/exclude` 用：git 的 exclude 只认正斜杠）；路径拼接走 [`worktree_parent`]。
+const WORKTREE_PARENT_TEXT: &str = ".yushan/worktree";
 
 /// 路径拼接用的父目录：**按平台分隔符**拼（Windows 上 `root.join(".yushan/worktree")` 会得到混用分隔符的路径，它会原样进模型看到的提示与 `bash` 的 cwd）。
 fn worktree_parent() -> PathBuf {
@@ -294,7 +294,7 @@ pub fn create(repo: &Path, name: Option<&str>) -> Result<Entry, WorktreeError> {
 
 /// 幂等追加 `.yushan/worktree/` 到 `<git 目录>/info/exclude`（不进 `.gitignore`、不进 PR diff）；`info/exclude` 是软链则拒写。
 pub(crate) fn ensure_excluded(repo: &Path) -> Result<(), WorktreeError> {
-    let line = format!("{WORKTREE_PARENT}/");
+    let line = format!("{WORKTREE_PARENT_TEXT}/");
     let info = git_dir(repo)?.join("info");
     let exclude = info.join("exclude");
     if let Ok(meta) = std::fs::symlink_metadata(&exclude)

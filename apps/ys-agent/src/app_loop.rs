@@ -3125,8 +3125,7 @@ mod tests {
     use ys_tools_web::{FetchedDir, WebConfig};
     use ys_wiring::ChannelSink;
 
-    /// 所有跨任务 `await` 都套这个超时：死锁回归必须表现为**失败**，而不是把测试挂住。
-    /// 取 60s：并行测试满载时 `cd_*` 那批实测逼近 15s，宽松到不误报，又短于 CI 的耐心。
+    /// 所有跨任务 `await` 都套这个超时：死锁必须表现为**失败**而不是挂住；60s 是因满载时 `cd_*` 那批实测逼近 15s。
     const TIMEOUT: Duration = Duration::from_secs(60);
 
     /// 等「第 1 次 model 调用开始」的上限，**只影响失败有多快，不影响正确性**：超时后照样放行门控。

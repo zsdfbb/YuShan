@@ -135,7 +135,7 @@ impl Tool for FindTool {
         .await?;
 
         Ok(attach_notice(
-            build_result(&bounded, &search_root, limit, label, &prog),
+            build_result(&bounded, &search_root, limit, label),
             path_notice.as_deref(),
         ))
     }
@@ -217,13 +217,10 @@ fn build_result(
     search_root: &Path,
     limit: usize,
     label: &str,
-    prog: &Path,
 ) -> ToolResult {
     let killed_by_us = bounded.stop != Stop::Eof;
-    let is_where = prog
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("where"));
+    // 按当我们自己的 label（`where`）判，不看程序名 —— 同名程序不一定就是 Windows 的那个。
+    let is_where = label == "where";
 
     let mut lines: Vec<String> = crate::decode::decode_output_borrowed(&bounded.stdout)
         .lines()

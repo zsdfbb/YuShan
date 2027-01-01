@@ -488,11 +488,12 @@ fn findstr_argv(
     argv
 }
 
-/// `findstr` 的文件规格：目录则以 `<dir>\<glob 或 *>` 展开，文件则原样（不加通配；`findstr` 不接受裸目录参数，实测 rc=1 无输出）。
+/// `findstr` 的文件规格：目录拼通配，文件原样（它不接受裸目录，实测 rc=1）；先看磁盘真实类型，按扩展名猜会把 `src/v1.2` 这类带点目录当文件。
 fn findstr_spec(path: &std::path::Path, glob: Option<&str>) -> String {
     let base = path.to_string_lossy().into_owned();
-    // 末尾已是文件名（有扩展名）时不当目录拼通配。
-    if path.extension().is_some() {
+    // 路径不存在时（测试夹具）退回按扩展名判，此时只能接受这个近似。
+    let not_a_dir = path.is_file() || (!path.exists() && path.extension().is_some());
+    if not_a_dir {
         return base;
     }
     let wildcard = glob.unwrap_or("*");
@@ -1816,6 +1817,7 @@ mod windows_backend_tests {
     }
 
     /// glob 参数当**通配后缀**落进文件规格，而不是 `/R` 的正则模式。
+    /// `findstr` 的文件规格：目录则拼通配，文件则不加通配。
     #[test]
     fn findstr_spec_joins_dir_and_glob() {
         let spec = findstr_spec(Path::new("/w/src"), Some("*.rs"));
@@ -1826,6 +1828,16 @@ mod windows_backend_tests {
         // 文件目标不加通配（否则变成「文件\*」）。
         let file = findstr_spec(Path::new("/w/a.rs"), None);
         assert!(!file.ends_with('*'), "文件目标不得加通配：{file}");
+    }
+
+    /// 带点的**目录**（`src/v1.2`）不得被当成文件 —— 否则不加通配，`findstr` 对目录实参 rc=1，那整块漏搜。
+    #[test]
+    fn findstr_spec_treats_dotted_dir_as_dir() {
+        let dir = crate::test_support::test_dir("findstr_spec");
+        std::fs::create_dir_all(dir.join("v1.2")).unwrap();
+        let spec = findstr_spec(&dir.join("v1.2"), None);
+        assert!(spec.ends_with('*'), "带点目录也必须拼通配：{spec}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `findstr` 没有 `--exclude-dir`，靠解析层按路径**分量**剔除（`target_dir` 不得被误伤）。
@@ -1885,6 +1897,19 @@ mod windows_backend_tests {
             entries[0].path.ends_with("src/a.rs") || entries[0].path.ends_with("src\\a.rs"),
             "path = {}",
             entries[0].path
+        );
+        // `findstr` 实际回显的是反斜杠绝对路径；unix 下 `\` 是合法文件名字符故不归一，这里只断首尾命中。
+        let wins = parse(
+            b"/w\\src\\a.rs:7:fn needle() {}\n",
+            Format::FindstrLine,
+            root,
+        );
+        assert_eq!(wins.len(), 1, "反斜杠形态也要解出一行");
+        assert_eq!(wins[0].line, 7);
+        assert!(
+            wins[0].path.contains("a.rs"),
+            "反斜杠路径也得解对：{}",
+            wins[0].path
         );
     }
 

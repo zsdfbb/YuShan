@@ -8,9 +8,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// 子进程退出上限。超时 = 挂起 = panic。
-/// 取 120s：这台 Windows 机上 `ys-agent --json` 单次就要 8s（并发 6 个时每个 19s），
-/// 30s 在并行测试下会误报，而真挂起仍会被这道阀拉下来。
+/// 子进程退出上限（120s：这台 Windows 机上 `ys-agent --json` 单次 8s、6 个并发时每个 19s）；超时 = 挂起 = panic。
 const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 进程内唯一临时目录：**原子序号 + `process::id()`**（并行安全）。

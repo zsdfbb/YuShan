@@ -318,7 +318,20 @@ $manualPathCmd = "[Environment]::SetEnvironmentVariable('Path', '$DstDir;' + " +
 $pathParts = ($env:PATH -split [System.IO.Path]::PathSeparator) |
     Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
 $InPathBefore = $pathParts -contains $DstDir.TrimEnd('\')
-if (-not $InPathBefore) {
+# 注册表才是持久事实：目录只在本会话 PATH 里（会话临时加的）时，注册表依旧缺它，
+# 只看 $env:PATH 会跳过写入与广播，新终端依旧找不到。
+$InRegistryBefore = $false
+try {
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+    if ($envKey) {
+        try {
+            $regRaw = $envKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+            $regParts = @($regRaw -split ';' | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+            $InRegistryBefore = $regParts -contains $DstDir.TrimEnd('\')
+        } finally { $envKey.Close() }
+    }
+} catch { }
+if (-not $InRegistryBefore) {
     if (-not $NoPath) {
         try { $PathAdded = Add-ToUserPath $DstDir } catch { $PathErr = $_.Exception.Message }
         if (-not $PathErr) {
@@ -327,6 +340,8 @@ if (-not $InPathBefore) {
             try { Send-EnvironmentChanged } catch { }
         }
     }
+}
+if (-not $InPathBefore) {
     # 当前进程同步一份：后面的『运行期依赖 ys-agent』检查靠它才看得到刚装的文件。
     $env:PATH = "$DstDir;$env:PATH"
 }
@@ -370,7 +385,7 @@ if ($PathAdded) {
 } elseif ($PathAlready) {
     Say ''
     Say "$DstDir 已在用户级 PATH 里（当前终端的环境是旧的）。已通知系统刷新：重开一个终端即可。"
-} elseif (-not $InPathBefore) {
+} elseif (-not $InRegistryBefore) {
     Say ''
     Say "提示：$DstDir 不在 PATH 里（-NoPath：没自动写）。要能直接敲 ys-agent，把它加进去："
     Say "  $manualPathCmd"

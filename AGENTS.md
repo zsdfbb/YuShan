@@ -50,12 +50,12 @@ YuShan/
 ## 常用命令
 
 - **`./scripts/cargo-build.sh`** —— 构建 / 检查的唯一入口，别用裸 `cargo`。首参不是子命令时补 `build`，其余透传。
-- **`python scripts/par-test.py`** —— 全量测试的唯一入口，各条 lint 与零 warning 门由它一起跑。
+- **`python3 scripts/par-test.py`** —— 全量测试的唯一入口，各条 lint 与零 warning 门由它一起跑。
 - `python3 scripts/mutation.py` —— 变异测试，`--list` 看注入点。
 - `cargo run -p ys-agent` —— 交互式 TUI，三种模式见 `apps/ys-agent/README.md`。
 
 **开发工作流的项目声明**（供 `/dev-workflow` 读）：文档布局见 `docs/arch/README.md`。
-验收命令是 `./scripts/cargo-build.sh`、`python scripts/par-test.py` 与 `./scripts/doc-consistency.sh`
+验收命令是 `./scripts/cargo-build.sh`、`python3 scripts/par-test.py` 与 `./scripts/doc-consistency.sh`
 三条都要跑，别只跑一条，也别用裸 `cargo test`。
 
 **配置在 `~/.yushan/config.toml`（0600）**，运行态在同目录的 `state.toml`。`--config <path>` 换配置文件，`--channel` / `--model` 是会话级旗标。段与键表见 `docs/arch/config-toml/final.md`。

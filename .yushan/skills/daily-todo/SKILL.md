@@ -91,7 +91,7 @@ ys-agent worktree attach daily -p --no-sandbox "/daily-todo"
 
     5a  bash command="./scripts/verify.sh --tests-only"
 
-失败日志在 `$TMPDIR/yushan-par-test-keep-*.log`。失败就修，修完重跑。同一处修 2 次还不过就判定卡住。卡住就回滚（`git checkout -- <改的文件>`），进第 7 步写 `blocked`。
+失败日志在 `$TMPDIR/yushan-par-test-keep.<pid>/*.log`。失败就修，修完重跑。同一处修 2 次还不过就判定卡住。卡住就回滚（`git checkout -- <改的文件>`），进第 7 步写 `blocked`。
 
 只有全绿才进第 6 步。完整 `./scripts/verify.sh` 含变异测试，要跑数分钟，留给人跑。
 

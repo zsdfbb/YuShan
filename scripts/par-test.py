@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """全量测试的**默认入口**（跨平台：unix 与 Windows 用同一条命令）。
 
-    python scripts/par-test.py                  # 全量
-    python scripts/par-test.py --jobs 4         # 指定并行度
-    python scripts/par-test.py --no-build       # 跳过构建（二进制已是最新时）
-    python scripts/par-test.py --no-lint        # 跳过四条 lint 与零 warning 门
-    python scripts/par-test.py --no-default-features
-    python scripts/par-test.py -- --ignored     # 追加参数原样传给每个测试二进制
+    python3 scripts/par-test.py                  # 全量
+    python3 scripts/par-test.py --jobs 4         # 指定并行度
+    python3 scripts/par-test.py --no-build       # 跳过构建（二进制已是最新时）
+    python3 scripts/par-test.py --no-lint        # 跳过四条 lint 与零 warning 门
+    python3 scripts/par-test.py --no-default-features
+    python3 scripts/par-test.py -- --ignored     # 追加参数原样传给每个测试二进制
 
 # 为什么不用 `cargo test --workspace`
 
@@ -34,8 +34,8 @@
   `TEMP`（回落 `TMP`）。三个一律钉到仓库 `./tmp/tmpdir`，`GIT_CEILING_DIRECTORIES`
   同 unix 钉 `./tmp`（否则仓内临时目录会让「非 git 目录」类用例向上找到本仓 `.git`）。
   unix 上 `.cargo/config.toml` 的 runner 也做同一件事，重复设无害。
-· **默认并行度**：unix 8，Windows 2。Windows 上 4 路并发时 `degraded_search` 那例会
-  超过它自带的 30s 闸（实测单进程 `ys-agent --json` 8s、6 个并发每个 19s）⇒ 用 2 路。
+· **默认并行度**：unix 8，Windows 2。Windows 上并发子进程互相拖慢（实测单进程
+  `ys-agent --json` 8s、6 个并发时每个 19s）⇒ 取 2 路保守值。
 
 构建走 `scripts/cargo-build.sh`（AGENTS.md：不裸 cargo —— 它管 `target/debug/deps`
 的 `.rcgu.o` 条目数，超阈值先清 workspace 成员）。Windows 上没有 `sh`，故优先找
@@ -57,7 +57,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "tmp" / "tmpdir"
 OUTSIDE = ROOT / "tmp" / "outside"
 
-# Windows 上 4 路会把 degraded_search 那例推出它自己的 30s 闸，故默认 2 路。
+# Windows 上并发子进程互相拖慢（6 个并发时每个 19s），故默认 2 路。
 DEFAULT_JOBS = 2 if sys.platform == "win32" else 8
 
 # (脚本名, 额外参数, 中文名) —— 顺序即报告顺序。
@@ -220,7 +220,7 @@ def build(no_default: bool, do_lint: bool) -> list[str]:
         fail("par-test: 没有找到测试二进制")
 
     if do_lint:
-        warnings = ROOT / "tmp" / "tmpdir" / "yushan-par-test-build.json"
+        warnings = ROOT / "tmp" / "tmpdir" / f"yushan-par-test-build.{os.getpid()}.json"
         warnings.parent.mkdir(parents=True, exist_ok=True)
         warnings.write_text(res.stdout, encoding="utf-8")
         w = run([sys.executable, str(ROOT / "scripts" / "lint-warnings.py"), str(warnings)])
@@ -276,9 +276,14 @@ def summarize(failed: list[str], keep: Path) -> None:
             continue
         shown = 0
         for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.startswith(marks) and shown < 20:
-                print(f"  {line}", file=sys.stderr)
-                shown += 1
+            if not line.startswith(marks) or shown >= 20:
+                continue
+            # libtest 先把通过的用例逐行打完，再用同一个 `test X ... ` 前缀报失败。
+            # 不过滤 ok 行，20 行额度会被通过用例占满，失败用例的名字反而看不到。
+            if line.startswith("test ") and line.rstrip().endswith("... ok"):
+                continue
+            print(f"  {line}", file=sys.stderr)
+            shown += 1
     print(f"完整输出已保留在 {keep}/*.log", file=sys.stderr)
 
 
@@ -297,7 +302,10 @@ def main() -> int:
     parser.add_argument("--no-default-features", action="store_true")
     parser.add_argument("legacy_jobs", nargs="?", type=int)
     opts = parser.parse_args(argv)
-    jobs = opts.jobs or opts.legacy_jobs or DEFAULT_JOBS
+    explicit = opts.jobs if opts.jobs is not None else opts.legacy_jobs
+    if explicit is not None and explicit < 1:
+        fail("par-test: --jobs 必须 ≥ 1")
+    jobs = explicit if explicit is not None else DEFAULT_JOBS
 
     WORK.mkdir(parents=True, exist_ok=True)
     OUTSIDE.mkdir(parents=True, exist_ok=True)
@@ -307,12 +315,12 @@ def main() -> int:
     if not opts.no_lint:
         run_lints()
 
-    cache = WORK / ("yushan-par-test-exes.cache.nd" if opts.no_default_features
+    cache = WORK / ("yushan-par-test-exes.cache.nodefault" if opts.no_default_features
                     else "yushan-par-test-exes.cache")
     if opts.no_build:
         if not cache.exists():
             fail("par-test: --no-build 但没有缓存清单，先跑一次不带它的")
-        # `utf-8-sig`：旧 PowerShell 版写缓存时带了 BOM，BOM 粘在首个路径前面会找不到文件。
+        # `utf-8-sig`：缓存文件带 BOM 时首个路径前会粘上一个不可见字符，找不到文件。
         exes = [line for line in cache.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
     else:
         exes = build(opts.no_default_features, not opts.no_lint)
@@ -324,7 +332,7 @@ def main() -> int:
     extra = ("，透传参数: " + " ".join(passthru)) if passthru else ""
     say(f"par-test: {len(exes)} 个测试二进制，并行度 {jobs}{extra}")
 
-    keep = WORK / "yushan-par-test-keep"
+    keep = WORK / f"yushan-par-test-keep.{os.getpid()}"
     keep.mkdir(parents=True, exist_ok=True)
     for old in keep.glob("*.log"):
         try:

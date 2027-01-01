@@ -3697,7 +3697,7 @@ fn print_early_mode(mode: &Mode, config: Option<&Path>) {
             exit_with_debug(&mut None, 0);
         }
         Mode::Init => {
-            let path = ys_config::ConfigPaths::resolve(config).config;
+            let path = paths_or_exit(config).config;
             match init::run(&path) {
                 Ok(report) => {
                     print_init_report(&report);
@@ -3714,9 +3714,20 @@ fn print_early_mode(mode: &Mode, config: Option<&Path>) {
     }
 }
 
+/// 落点解析的**唯一**口径：拿不到根目录就报错退出（不得静默回退到 cwd）。
+fn paths_or_exit(config: Option<&Path>) -> ys_config::ConfigPaths {
+    match ys_config::ConfigPaths::resolve(config) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("错误：{e}");
+            exit_with_debug(&mut None, 1);
+        }
+    }
+}
+
 /// 早退路径的落点解析：`--config` 派生 → 旧 json 迁移 → `[paths]` 覆盖（与启动期同一套口径，但不建日志槽 / state）。
 fn resolve_early_paths(config: Option<&Path>) -> ys_config::ConfigPaths {
-    let mut paths = ys_config::ConfigPaths::resolve(config);
+    let mut paths = paths_or_exit(config);
     for note in ys_config::ensure_migrated(&paths) {
         eprintln!("{note}");
     }
@@ -4190,7 +4201,9 @@ fn init_startup_paths_and_config(
     args: &Args,
 ) -> Result<(ys_config::ConfigPaths, Option<String>, config::Config), Box<dyn std::error::Error>> {
     // 路径派生 + 旧 json 迁移 + 读 `config.toml`（不读任何环境变量）。
-    let mut paths = ys_config::ConfigPaths::resolve(args.config.as_deref());
+    let mut paths = ys_config::ConfigPaths::resolve(args.config.as_deref()).map_err(
+        |e| -> Box<dyn std::error::Error> { e.into() },
+    )?;
     for note in ys_config::ensure_migrated(&paths) {
         logging::log(&note);
     }
@@ -5235,7 +5248,7 @@ mod tests {
             format!("[paths]\nlogs = \"{abs_logs_str}\"\nrelative = \"ignored\"\n"),
         )
         .unwrap();
-        let mut paths = ys_config::ConfigPaths::resolve(Some(&cfg));
+        let mut paths = ys_config::ConfigPaths::resolve(Some(&cfg)).unwrap();
         assert_eq!(paths.sessions, dir.join("sessions"));
         assert_eq!(paths.worktrees, dir.join("worktrees"));
         assert_eq!(paths.subagents, dir.join("subagents"));
@@ -5270,7 +5283,7 @@ mod tests {
         }
 
         let dir = unique_tmp_dir("env_ignored");
-        let paths = ys_config::ConfigPaths::resolve(Some(&dir.join("config.toml")));
+        let paths = ys_config::ConfigPaths::resolve(Some(&dir.join("config.toml"))).unwrap();
         let config = config::Config::from_paths(&paths).unwrap();
         assert_eq!(config.model, "", "YUSHAN_MODEL 不得生效");
         assert!(config.api_key.is_none(), "YUSHAN_API_KEY 不得生效");

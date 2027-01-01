@@ -7,7 +7,7 @@
     ./scripts/cargo-build.sh check --all-targets --message-format=json \
       | python3 scripts/lint-warnings.py                 # 或从 stdin 读
 
-`./scripts/par-test.sh` 在构建阶段自动调用它（复用 `--message-format=json` 那份输出，
+`python scripts/par-test.py` 在构建阶段自动调用它（复用 `--message-format=json` 那份输出，
 不额外编译）。只统计**本仓源码**的告警 —— 外部依赖的诊断文件是绝对路径（registry /
 git 检出），且 cargo 给它们 `--cap-lints allow`，不计入。
 

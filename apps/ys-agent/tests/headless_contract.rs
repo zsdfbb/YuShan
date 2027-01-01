@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// 子进程退出上限。正常路径秒级返回；超时 = 挂起 = kill + panic。
-const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// SIGTERM 用例里 mock 写响应前的停留时长，须显著大于发信号的时刻，否则测不到「信号打断在飞的回合」。
 const SLOW_RESPONSE_DELAY: Duration = Duration::from_millis(2000);

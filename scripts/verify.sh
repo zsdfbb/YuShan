@@ -3,7 +3,7 @@
 #
 # # 为什么需要它
 #
-# `./scripts/par-test.sh` 只跑测试（和开跑前的函数长度 lint），**不跑变异测试**。而本仓的多次真 bug
+# `python scripts/par-test.py` 只跑测试（和开跑前的四条 lint），**不跑变异测试**。而本仓的多次真 bug
 # （死锁、UTF-8 损坏、`/new` 失效、拖选被删）都是「测试全绿时依然存在」——
 # 拦它们的唯一手段是变异测试。变异脚本此前**没有任何自动化调用**，
 # 全靠人记得敲，于是「代码改了、新测试把 bug 写成契约、脚本锚点失效」
@@ -15,7 +15,7 @@
 #
 #   ./scripts/verify.sh                # 全量：测试 + 全部变异脚本
 #   ./scripts/verify.sh --tests-only   # 只跑测试（改动很小、想快速过一遍时）
-#   ./scripts/verify.sh --jobs 4       # 传给 par-test.sh 的并行度
+#   ./scripts/verify.sh --jobs 4       # 传给 par-test 的并行度
 #
 # # 退出码
 #
@@ -47,7 +47,7 @@ fail=0
 
 printf '=== 1/2 全量测试 ===\n'
 # shellcheck disable=SC2086
-if ! ./scripts/par-test.sh $par_args; then
+if ! python3 scripts/par-test.py $par_args; then
     printf '\n✗ 全量测试失败\n'
     fail=1
 fi

@@ -84,7 +84,7 @@ fn cmd_login(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    apply_paths(flags.config.as_deref());
+    apply_paths_or_exit(flags.config.as_deref());
     let Some(runtime) = runtime() else {
         return ExitCode::from(1);
     };
@@ -156,7 +156,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    apply_paths(flags.config.as_deref());
+    apply_paths_or_exit(flags.config.as_deref());
     start_run(find_in_path(AGENT_BINARY), &config::state_dir(), flags)
 }
 
@@ -208,10 +208,18 @@ fn parse_config_flag(args: &[String]) -> Result<Option<PathBuf>, String> {
 }
 
 /// 按 `--config` 解析落点并把状态目录写进槽（进程内只做一次）。
-fn apply_paths(cli_config: Option<&Path>) -> config::ResolvedPaths {
-    let resolved = config::resolve_paths(cli_config);
+fn apply_paths(cli_config: Option<&Path>) -> Result<config::ResolvedPaths, String> {
+    let resolved = config::resolve_paths(cli_config)?;
     config::set_state_dir(resolved.state_dir.clone());
-    resolved
+    Ok(resolved)
+}
+
+/// 同 [`apply_paths`]，但拿不到落点就报错退出（不得静默回退到 cwd）。
+fn apply_paths_or_exit(cli_config: Option<&Path>) {
+    if let Err(err) = apply_paths(cli_config) {
+        eprintln!("错误: {err}");
+        std::process::exit(1);
+    }
 }
 
 /// 缺 agent 一律在这里短路；不得走进轮询。
@@ -259,7 +267,13 @@ fn run_bridge(
     state: StateFile,
     flags: RunFlags,
 ) -> ExitCode {
-    let resolved = config::resolve_paths(flags.config.as_deref());
+    let resolved = match config::resolve_paths(flags.config.as_deref()) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            return ExitCode::from(1);
+        }
+    };
     let cfg = BridgeConfig {
         agent_binary,
         model: flags.model.clone(),
@@ -286,7 +300,7 @@ fn cmd_status(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    apply_paths(config.as_deref());
+    apply_paths_or_exit(config.as_deref());
     let state = match open_state_shared().and_then(|file| file.read()) {
         Ok(state) => state,
         Err(err) => {
@@ -310,7 +324,7 @@ fn cmd_allow(wxid: Option<&str>, rest: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    apply_paths(config.as_deref());
+    apply_paths_or_exit(config.as_deref());
     let result = open_state_shared().and_then(|file| {
         file.update(|state| {
             allow_user(state, wxid);

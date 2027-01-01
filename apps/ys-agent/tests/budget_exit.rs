@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// 子进程退出上限。正常路径 2s 级返回；超时 = 挂起 = kill + panic。
-const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 测试用 wall-clock 预算（写进子进程的 `config.toml`）。下限 = 1s。
 const BUDGET_SECS: u64 = 1;

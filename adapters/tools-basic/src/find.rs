@@ -36,6 +36,17 @@ impl FindTool {
         self.exec = exec;
         self
     }
+
+    /// 工具描述里的后端句（「遵不遵守 `.gitignore`」取决于当下探测到的后端，不得写死）。
+    fn backend_note(&self) -> &'static str {
+        if self.backends.fd.is_some() {
+            "有 fd 时遵从 .gitignore"
+        } else if self.backends.where_exe.is_some() {
+            "Windows 回退（where /r）不遵从 .gitignore，且只支持 basename 通配（不含 `/`）"
+        } else {
+            "POSIX 回退（find）不遵从"
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -43,12 +54,14 @@ impl Tool for FindTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "find",
-            "按 glob 模式搜文件。返回相对搜索目录的匹配路径。\
-             有 fd 时遵从 .gitignore。\
-             POSIX 回退（find）不遵从。\
-             它跳过 .git、target、node_modules 与 .venv 等目录。\
-             最多返回 `limit` 条（默认 1000）。\
-             上限 2000 行 / 50KB。",
+            format!(
+                "按 glob 模式搜文件。返回相对搜索目录的匹配路径。\
+                 {}。\
+                 它跳过 .git、target、node_modules 与 .venv 等目录。\
+                 最多返回 `limit` 条（默认 1000）。\
+                 上限 2000 行 / 50KB。",
+                self.backend_note()
+            ),
             json!({
                 "type": "object",
                 "properties": {
@@ -79,11 +92,35 @@ impl Tool for FindTool {
 
         let (label, prog, argv) = match &self.backends.fd {
             Some(fd) => ("fd", fd.clone(), fd_argv(pattern, &search_root, limit)),
-            None => (
-                "find",
-                PathBuf::from("find"),
-                find_argv(pattern, &search_root),
-            ),
+            // 没有 fd ⇒ 先看 Windows 自带的 `where /r`（比 POSIX 候选更可能真的存在）。
+            None => match &self.backends.where_exe {
+                Some(where_exe) => {
+                    // `where /r` 只按 basename 通配匹配，带 `/` 的深度 glob 它不认（实测直接 rc=1）。
+                    if pattern.contains('/') {
+                        return Ok(attach_notice(
+                            ToolResult::text(
+                                format!(
+                                    "pattern '{pattern}' contains '/' which `where /r` (the Windows \
+                                     fallback) cannot express — it matches basenames only. Retry with a \
+                                     basename glob (e.g. '*.rs'), or install fd for path-aware globs."
+                                ),
+                                true,
+                            ),
+                            path_notice.as_deref(),
+                        ));
+                    }
+                    (
+                        "where",
+                        where_exe.clone(),
+                        where_argv(pattern, &search_root),
+                    )
+                }
+                None => (
+                    "find",
+                    PathBuf::from("find"),
+                    find_argv(pattern, &search_root),
+                ),
+            },
         };
 
         let bounded = run_bounded(
@@ -98,10 +135,29 @@ impl Tool for FindTool {
         .await?;
 
         Ok(attach_notice(
-            build_result(&bounded, &search_root, limit, label),
+            build_result(&bounded, &search_root, limit, label, &prog),
             path_notice.as_deref(),
         ))
     }
+}
+
+/// `where /r <搜索根> <basename 通配>`。两个与 `fd` 不同的语义（实测）：只支持 basename 通配（含 `/` 的深度 glob 返回 rc=1）；会走遍整棵树（包括 `.git` / `target`）⇒ 输出由 [`exclude_dirs`] 在解析层剔除。
+#[cfg_attr(unix, allow(dead_code))]
+fn where_argv(pattern: &str, search_root: &Path) -> Vec<String> {
+    vec![
+        "/r".into(),
+        search_root.to_string_lossy().into_owned(),
+        pattern.into(),
+    ]
+}
+
+/// 按路径分量剔除 [`EXCLUDED_DIRS`]（`where /r` 默认走遍全树，不排除会搜进 `.git` 与 `target`）。
+#[cfg_attr(unix, allow(dead_code))]
+fn exclude_dirs(lines: &mut Vec<String>) {
+    lines.retain(|l| {
+        !l.split(['/', '\\'])
+            .any(|seg| EXCLUDED_DIRS.contains(&seg))
+    });
 }
 
 /// `fd --glob --color=never [--full-path] --max-results N -- PATTERN PATH`；含 `/` 的模式必须 `--full-path` 并补 `**/` 前缀，否则 `fd` 只匹配 basename 会静默返回空。
@@ -155,9 +211,19 @@ fn find_argv(pattern: &str, path: &Path) -> Vec<String> {
     argv
 }
 
-/// 退出码判定 + 渲染（**先看 `stop` 再看 `code`**）。
-fn build_result(bounded: &Bounded, search_root: &Path, limit: usize, label: &str) -> ToolResult {
+/// 退出码判定 + 渲染（**先看 `stop` 再看 `code`**）。`where /r` 走遍全树且无排除选项 ⇒ 它的结果先过 [`exclude_dirs`]（`fd` / `find` 自带排除）。
+fn build_result(
+    bounded: &Bounded,
+    search_root: &Path,
+    limit: usize,
+    label: &str,
+    prog: &Path,
+) -> ToolResult {
     let killed_by_us = bounded.stop != Stop::Eof;
+    let is_where = prog
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("where"));
 
     let mut lines: Vec<String> = crate::decode::decode_output_borrowed(&bounded.stdout)
         .lines()
@@ -165,6 +231,9 @@ fn build_result(bounded: &Bounded, search_root: &Path, limit: usize, label: &str
         .filter(|line| !line.is_empty())
         .map(|line| relativize(line, search_root))
         .collect();
+    if is_where {
+        exclude_dirs(&mut lines);
+    }
 
     if !killed_by_us
         && let Some(code) = bounded.code
@@ -266,6 +335,8 @@ mod tests {
             SearchBackends {
                 rg: None,
                 fd: Some(fd.to_path_buf()),
+                findstr: None,
+                where_exe: None,
             },
         )
     }
@@ -710,6 +781,116 @@ mod tests {
         assert!(
             result.content.contains("worktree/c.rs"),
             "同名 `worktree` 目录不得误伤：{}",
+            brief(&result.content)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Windows 自带后端（`where /r`）的 argv / 解析层回归 —— 与上面那个 `#![cfg(unix)]` 测试模块分开（否则 Windows 上会被整体屏蔽）。
+#[cfg(test)]
+mod windows_backend_tests {
+    use super::*;
+
+    /// `where /r <根> <模式>` 只有这三个参数：`/r` 在前，根在中间，basename 通配在后。
+    #[test]
+    fn where_argv_is_flag_root_pattern() {
+        let argv = where_argv("*.rs", Path::new("/w/src"));
+        assert_eq!(argv.len(), 3, "argv = {argv:?}");
+        assert_eq!(argv[0], "/r");
+        assert!(argv[1].contains("src"), "argv = {argv:?}");
+        assert_eq!(argv[2], "*.rs");
+    }
+
+    /// `where /r` 走遍全树（含 `.git` / `target`）且无排除选项 ⇒ 必须在解析层剔除。
+    #[test]
+    fn exclude_dirs_drops_whole_segments_only() {
+        let mut lines = vec![
+            "/w/target/debug/a.rs".to_string(),
+            "/w/src/target_dir/b.rs".to_string(),
+            "/w/.git/hooks/c.rs".to_string(),
+            "/w/src/lib.rs".to_string(),
+        ];
+        exclude_dirs(&mut lines);
+        assert_eq!(lines, ["/w/src/target_dir/b.rs", "/w/src/lib.rs"]);
+    }
+
+    /// 工具描述里的后端句必须随**当下**探测到的后端点明后果（不得写死 rg 那套）。
+    #[test]
+    fn where_backend_note_names_the_basename_limit() {
+        let tool = FindTool::new(
+            PathBuf::from("."),
+            SearchBackends {
+                rg: None,
+                fd: None,
+                findstr: None,
+                where_exe: Some(PathBuf::from("where")),
+            },
+        );
+        let note = tool.backend_note();
+        assert!(note.contains("where"), "描述必须点明当下后端：{note}");
+        assert!(note.contains("gitignore"), "后果必须写进描述：{note}");
+        assert!(tool.spec().description.contains(note));
+    }
+
+    /// `where` 回显的是绝对路径（反斜杠）⇒ 必须能相对化；只在 Windows 上断言反斜杠形态：unix 下 `\` 是文件名的合法字符，不能被当分隔符改掉。
+    #[test]
+    fn relativize_strips_the_search_root() {
+        let rel = relativize("/w/src/a/b.rs", Path::new("/w/src"));
+        assert_eq!(rel, "a/b.rs");
+
+        #[cfg(windows)]
+        {
+            let rel = relativize("\\w\\src\\a\\b.rs", Path::new("\\w\\src"));
+            assert_eq!(rel, "a/b.rs", "反斜杠形态也得能相对化");
+        }
+    }
+
+    /// 端到端：真 `where /r` 能列到匹配文件、能排除 `target`、对 `*` 通配能工作。「找不到 where 就返回」与既有 `fd` 用例同规。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn where_backend_finds_files_in_a_real_workspace_end_to_end() {
+        use crate::test_support::{brief, ctx, guarded, test_dir};
+
+        let Some(where_exe) = SearchBackends::detect().where_exe else {
+            return;
+        };
+        let dir = test_dir("where_e2e");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "").unwrap();
+        std::fs::write(dir.join("src/b.txt"), "").unwrap();
+        // `where /r` 走遍全树（含 `target`）⇒ 靠解析层剔除。
+        std::fs::write(dir.join("target/gen.rs"), "").unwrap();
+
+        let tool = FindTool::new(
+            dir.clone(),
+            SearchBackends {
+                rg: None,
+                fd: None,
+                findstr: None,
+                where_exe: Some(where_exe),
+            },
+        );
+        let result = guarded("where find", tool.call(json!({ "pattern": "*.rs" }), ctx()))
+            .await
+            .expect("工具调用不应返回 Err");
+
+        assert!(!result.is_error, "{}", brief(&result.content));
+        assert!(
+            result.content.contains("src/a.rs") || result.content.contains("src\\a.rs"),
+            "应命中 src/a.rs：{}",
+            brief(&result.content)
+        );
+        assert!(
+            !result.content.contains("b.txt"),
+            "非 *.rs 不得出现：{}",
+            brief(&result.content)
+        );
+        assert!(
+            !result.content.contains("target/gen.rs") && !result.content.contains("target\\gen.rs"),
+            "target 下的命中必须被排除：{}",
             brief(&result.content)
         );
 

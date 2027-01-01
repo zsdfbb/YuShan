@@ -33,21 +33,28 @@ pub struct ConfigPaths {
 
 impl ConfigPaths {
     /// `--config` 给定 ⇒ 以它的父目录为根；否则 `$HOME/.yushan`（`USERPROFILE` 兜底）。
-    /// 都拿不到 ⇒ 相对 `.yushan`（调用方极少走到，与既有 `sessions_dir` 的兜底同形）。
-    pub fn resolve(cli_config: Option<&Path>) -> Self {
+    /// 两者都不可得时**报错**：没有落点就无从运行，尤其是不能回退到相对 `.yushan`（那会把日志 / 会话写进当前目录，往往就是仓库）。
+    pub fn resolve(cli_config: Option<&Path>) -> Result<Self, String> {
+        Self::resolve_with(cli_config, default_root())
+    }
+
+    /// 同 [`Self::resolve`]，但根目录由调用方给（测试注入用，不读 env）。
+    pub fn resolve_with(cli_config: Option<&Path>, root: Option<PathBuf>) -> Result<Self, String> {
         let root = match cli_config {
             Some(path) => path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from(".")),
-            None => default_root().unwrap_or_else(|| PathBuf::from(".yushan")),
+            None => root.ok_or_else(|| {
+                "找不到配置根目录：HOME（或 USERPROFILE）未设。请先设定它，或用 --config <path> 指定落点".to_string()
+            })?,
         };
         let derived = Self::from_root(root);
-        match cli_config {
+        Ok(match cli_config {
             Some(path) => derived.with_config_file(path.to_path_buf()),
             None => derived,
-        }
+        })
     }
 
     /// 由根目录构造全部落点；`config.toml` 可由 [`Self::with_config_file`] 再钉到精确文件名。
@@ -112,7 +119,7 @@ mod tests {
     /// `--config /tmp/x/config.toml` ⇒ 全部落点在 `/tmp/x` 内（`~/.yushan` 一个都不碰）。
     #[test]
     fn resolve_with_cli_config_derives_all_paths_from_parent() {
-        let p = ConfigPaths::resolve(Some(Path::new("/tmp/x/config.toml")));
+        let p = ConfigPaths::resolve(Some(Path::new("/tmp/x/config.toml"))).unwrap();
         assert_eq!(p.root, PathBuf::from("/tmp/x"));
         assert_eq!(p.config, PathBuf::from("/tmp/x/config.toml"));
         assert_eq!(p.state, PathBuf::from("/tmp/x/state.toml"));
@@ -129,7 +136,7 @@ mod tests {
     /// 相对文件名的 `--config`（`ci.toml`）⇒ 根是 `.`，不能 panic 也不能退回 `$HOME`。
     #[test]
     fn resolve_with_bare_filename_uses_cwd() {
-        let p = ConfigPaths::resolve(Some(Path::new("ci.toml")));
+        let p = ConfigPaths::resolve(Some(Path::new("ci.toml"))).unwrap();
         assert_eq!(p.root, PathBuf::from("."));
         assert_eq!(p.config, PathBuf::from("ci.toml"));
         assert_eq!(p.state, PathBuf::from("./state.toml"));
@@ -139,14 +146,28 @@ mod tests {
     /// 不给 `--config` ⇒ 根是 `$HOME/.yushan`（用真实 env 取一次，期望与手工拼接一致）。
     #[test]
     fn resolve_without_cli_uses_home() {
-        let p = ConfigPaths::resolve(None);
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let p = ConfigPaths::resolve(None).unwrap();
             assert_eq!(p.root, PathBuf::from(home).join(".yushan"));
             assert_eq!(
                 p.config,
                 PathBuf::from(std::env::var_os("HOME").unwrap()).join(".yushan/config.toml")
             );
         }
+    }
+
+    /// HOME / USERPROFILE 都不可得且未给 `--config` ⇒ 报错，**不得**回退到相对 `.yushan`（那会把落点写进 cwd）。
+    #[test]
+    fn resolve_without_any_home_is_an_error() {
+        let err = ConfigPaths::resolve_with(None, None).unwrap_err();
+        assert!(err.contains("HOME"), "错误文案要指出缺什么：{err}");
+    }
+
+    /// 给了 `--config` 就不需要 HOME（它的父目录就是根）。
+    #[test]
+    fn cli_config_needs_no_home() {
+        let p = ConfigPaths::resolve_with(Some(Path::new("/tmp/x/config.toml")), None).unwrap();
+        assert_eq!(p.root, PathBuf::from("/tmp/x"));
     }
 
     /// `with_config_file` 只改 config 那一个字段，根不动。

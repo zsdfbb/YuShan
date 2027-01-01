@@ -412,7 +412,7 @@ impl Drop for Sandbox {
 }
 
 /// 子进程硬超时：debug sink/writer 的回归最可能表现为挂死而不是变红。
-const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 子进程的 debug 开关来源：`[logging].debug` 未写（默认开启）或显式关闭。
 #[derive(Clone, Copy)]

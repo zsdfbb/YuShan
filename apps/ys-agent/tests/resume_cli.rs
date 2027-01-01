@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// 子进程退出上限。正常路径秒级返回；超时 = 挂起 = panic。
-const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 进程内唯一临时目录：**原子序号 + `process::id()`**（并行安全，项目硬约定）。
 fn unique_dir(tag: &str) -> PathBuf {

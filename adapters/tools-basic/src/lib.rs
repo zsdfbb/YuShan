@@ -201,14 +201,27 @@ pub(crate) mod search {
     pub const EXCLUDED_DIRS: &[&str] =
         &[".git", "target", "node_modules", "dist", "build", ".venv"];
 
-    /// 把子进程回显的路径剥成相对搜索根（再剥 `./`）；搜索根本身是文件时退化成文件名，否则整条绝对路径进上下文。
+    /// 把子进程回显的路径剥成相对搜索根（再剥 `./`）；搜索根本身是文件时退化成文件名，否则整条绝对路径进上下文。Windows 的 `findstr` / `where` 回显反斜杠绝对路径 ⇒ 先统一成 `/` 再比前缀（unix 下不做替换：文件名里的 `\` 是合法字符）。
     pub fn relativize(raw: &str, search_root: &Path) -> String {
-        let root = search_root.to_string_lossy();
+        #[cfg(windows)]
+        let raw_owned = raw.replace('\\', "/");
+        #[cfg(windows)]
+        let raw_norm: &str = &raw_owned;
+        #[cfg(not(windows))]
+        let raw_norm: &str = raw;
+
+        #[cfg(windows)]
+        let root_owned = search_root.to_string_lossy().replace('\\', "/");
+        #[cfg(windows)]
+        let root_str: &str = &root_owned;
+        #[cfg(not(windows))]
+        let root_str: &str = &search_root.to_string_lossy();
+
         // 根可能形如 `/w/.`（`path` 参数默认 `.`）：去掉尾部 `/.` 才能与 `/w/src/...` 对上。
-        let root = root.trim_end_matches('/');
+        let root = root_str.trim_end_matches('/');
         let root = root.strip_suffix("/.").unwrap_or(root);
         if !root.is_empty()
-            && let Some(rest) = raw.strip_prefix(root)
+            && let Some(rest) = raw_norm.strip_prefix(root)
         {
             let rest = rest.trim_start_matches('/');
             if !rest.is_empty() {
@@ -218,7 +231,7 @@ pub(crate) mod search {
                 return name.to_string_lossy().into_owned();
             }
         }
-        raw.trim_start_matches("./").to_string()
+        raw_norm.trim_start_matches("./").to_string()
     }
 }
 

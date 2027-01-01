@@ -49,12 +49,12 @@ pub struct ResolvedPaths {
     pub sessions_dir: PathBuf,
 }
 
-/// 解析路径：`--config` 给定时以它的父目录为根，否则 `$HOME/.yushan`。
-pub fn resolve_paths(cli_config: Option<&std::path::Path>) -> ResolvedPaths {
-    let paths = ys_config::ConfigPaths::resolve(cli_config);
+/// 解析路径：`--config` 给定时以它的父目录为根，否则 `$HOME/.yushan`。拿不到根目录则报错（不得回退到相对路径）。
+pub fn resolve_paths(cli_config: Option<&std::path::Path>) -> Result<ResolvedPaths, String> {
+    let paths = ys_config::ConfigPaths::resolve(cli_config)?;
     let mut state_dir = home_dir()
         .map(|h| h.join(".ys-weixin-channel"))
-        .unwrap_or_else(|| PathBuf::from(".ys-weixin-channel"));
+        .ok_or_else(|| "找不到状态目录：HOME（或 USERPROFILE）未设".to_string())?;
     let mut sessions_dir = paths.sessions.clone();
     if let Ok(raw) = std::fs::read_to_string(&paths.config)
         && let Ok(doc) = ys_config::ConfigDocument::parse(&raw)
@@ -72,11 +72,11 @@ pub fn resolve_paths(cli_config: Option<&std::path::Path>) -> ResolvedPaths {
             }
         }
     }
-    ResolvedPaths {
+    Ok(ResolvedPaths {
         config: paths.config,
         state_dir,
         sessions_dir,
-    }
+    })
 }
 
 /// 状态目录的进程级槽：装配期由 `main` 写一次（来自 [`resolve_paths`]），此后只读。
@@ -139,14 +139,14 @@ mod tests {
         )
         .expect("写配置");
 
-        let resolved = resolve_paths(Some(&cfg));
+        let resolved = resolve_paths(Some(&cfg)).unwrap();
         assert_eq!(resolved.state_dir, abs_state);
         assert_eq!(resolved.sessions_dir, abs_sessions);
         assert_eq!(resolved.config, cfg);
 
         // 相对路径一律忽略（`[weixin].state_dir` 只收绝对）。
         std::fs::write(&cfg, "[weixin]\nstate_dir = \"relative/state\"\n").expect("改写");
-        let resolved = resolve_paths(Some(&cfg));
+        let resolved = resolve_paths(Some(&cfg)).unwrap();
         assert_ne!(resolved.state_dir, PathBuf::from("relative/state"));
         assert!(
             resolved.state_dir.ends_with(".ys-weixin-channel"),

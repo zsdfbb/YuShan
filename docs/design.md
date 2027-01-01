@@ -395,8 +395,8 @@ flowchart TB
 | `write` | 创建文件或完整覆盖内容 |
 | `edit` | 对已有文件执行精确修改 |
 | `bash` | 执行命令并返回标准输出、错误和退出码 |
-| `grep` | 按内容搜索：优先外挂 `rg`，缺失时降级 POSIX `grep` |
-| `find` | 按路径 / 名字搜索：优先外挂 `fd`，缺失时降级 POSIX `find` |
+| `grep` | 按内容搜索：优先外挂 `rg`，缺失时 Windows 降级系统自带 `findstr`、其它平台降级 POSIX `grep` |
+| `find` | 按路径 / 名字搜索：优先外挂 `fd`，缺失时 Windows 降级系统自带 `where /r`、其它平台降级 POSIX `find` |
 | `ls` | 列目录（纯 `read_dir`，不起子进程） |
 | `ocr` | 读图取文字 + 像素坐标（外挂 `tesseract` / macOS Vision），图片文字的唯一入口 |
 | `view_image` | 只嗅头拿格式与尺寸，把**引用**交给模型适配器，像素与 base64 只在出站时发生 |

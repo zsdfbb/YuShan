@@ -54,14 +54,19 @@ impl Drop for Roots {
     }
 }
 
+/// TOML 基本字符串字面量（转义反斜杠与引号）：Windows 路径带反斜杠，直接拼进 `"…"` 里的 `\U` / `\T` 不是合法 TOML 转义（整份配置会被丢弃）。
+fn toml_str(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// 写隔离 `~/.yushan/config.toml`：`[paths]` 钉死会话 / 日志目录，**不写任何 provider ⇒ 无凭证**。
 fn write_config(roots: &Roots) {
     let dir = roots.home.join(".yushan");
     std::fs::create_dir_all(&dir).unwrap();
     let body = format!(
-        "[paths]\nlogs = \"{}\"\nsessions = \"{}\"\n\n[logging]\ndebug = false\n",
-        roots.logs_dir.display(),
-        roots.sessions_dir.display(),
+        "[paths]\nlogs = {}\nsessions = {}\n\n[logging]\ndebug = false\n",
+        toml_str(&roots.logs_dir.to_string_lossy()),
+        toml_str(&roots.sessions_dir.to_string_lossy()),
     );
     std::fs::write(dir.join("config.toml"), body).unwrap();
 }
@@ -379,7 +384,7 @@ fn config_path_and_sessions_override_are_honored() {
     let override_dir = alt_root.join("override");
     std::fs::write(
         &alt_config,
-        format!("[paths]\nsessions = \"{}\"\n", override_dir.display()),
+        format!("[paths]\nsessions = {}\n", toml_str(&override_dir.to_string_lossy())),
     )
     .unwrap();
     write_session(

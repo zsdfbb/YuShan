@@ -6,6 +6,11 @@
 > 也会先显示为 `NoOutput`，待本文落地后由其接管成 `RunFailed`。
 
 > **2026-12-15 更新**：缺口 2（200 + 非 SSE 响应体）已落地 —— 适配器在 200 分支校验 Content-Type，非 SSE 报 Provider 错（Fatal、不重试）；as-built 见 `docs/arch/non-sse-response-error/final.md`。
+>
+> **2027-01-01 更新**：缺口 3 的「零产出 + 无终止信号」一格已落地 —— `StreamAccumulator::finish` 在
+> 正文空 ∧ 无思考 ∧ 无工具调用 ∧ 无 `finish_reason` ∧ 无 `[DONE]` 时报 `Provider` 错（走有界重试）。
+> 另：SSE 流里带 `{"error": …}` 的 `data:` 行以前被当非法行跳过，现转 `StreamEvent::Error` 进错误分类。
+> 缺口 1（无超时）与「断流但已有部分输出」仍按既有设计（`first-byte` / 空闲超时已有，无 `[DONE]` 但有产出的半截流不判错）。
 
 ## 概述
 

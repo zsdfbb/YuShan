@@ -1615,7 +1615,6 @@ mod tests {
         // 未设置 provider -> "custom" -> standard
         let compat = config.current_compat();
         assert!(!compat.has_reasoning_content);
-        assert!(!compat.tool_calls_as_text);
     }
 
     /// `accepts_reasoning_effort` 是**模型级**判定：provider 能力位 + 模型 id 可解析性两条门都要过，解析不出代际一律 fail-closed。

@@ -35,6 +35,7 @@
 - D1 只剥被标签包裹的思考；D2 剥离在适配器层（源头上干净：会话历史/-p/--json/退出回放一并）；D3 内置三对标签、默认开启、不做 per-provider 配置、不收 DeepSeek `｜…thinking…｜`；D4 内联思考→`ThinkingDelta`→`TranscriptLine::Thinking`（默认隐藏）；D5 退出回放遵守开关；D6 接受误剥风险（不加转义/白名单）。
 - 选用「A 归属 + C 快路径」：`inside: Option<usize>` 配对闭合 + `hold` 跨片扣留（≤11B）+ 无 `<` 时零拷贝 move。
 - 未做（design §8）：空白 Text 段不折叠；剥离无可观测计数；开标签文本边界约束暂缓为复访触发条件。
+- **2027-01-01 修订（见 ADR-0025 决策 2）**：内联剥离改为按 provider 门控（只有 `!has_reasoning_content` 的端点启用）。依据：本仓会话 `1798810058_068748829` 里模型在正文/思考里反复引用 `<thinking>` 等字面量（36 处），过滤器会把正文误吞进 Thinking 或把思考漏成正文；有 `reasoning_content` 的 provider 上 `content` 就是正文，不该再解释标签。
 
 ## 审查结果（逐条核对测试合同 N1–N8）
 | 条款 | 优先级 | 验收 | 结果 |

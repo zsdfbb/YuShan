@@ -350,6 +350,24 @@ mod tests {
         assert_eq!(f.flush(), vec![thinking("</thi")]);
     }
 
+    /// 已知边界（ADR-0025 决策 6）：过滤器不区分布局，字面标签会翻转状态 ⇒ 故内联剥离按 provider 门控（`inline_filter_enabled`）。
+    #[test]
+    fn literal_tags_flip_state_known_limitation() {
+        // 正文里的闭标签（正文态不匹配闭标签）不影响任何事。
+        assert_eq!(
+            run("闭合标签写作 </thinking>，用它结束思考段"),
+            vec![text("闭合标签写作 </thinking>，用它结束思考段")]
+        );
+        // 思考里引用同标签闭标签 ⇒ 当前开标签被提前收起，余下思考落到 Text（这就是门控的理由）。
+        assert_eq!(
+            run("<thinking>TAGS 是 [</thinking>]，看完就完了</thinking>真正正文"),
+            vec![
+                thinking("TAGS 是 ["),
+                text("]，看完就完了</thinking>真正正文")
+            ]
+        );
+    }
+
     /// 7. 尾部半截开标签：不丢字。
     #[test]
     fn trailing_partial_open_tag() {

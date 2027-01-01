@@ -138,8 +138,8 @@ pub(crate) fn follow_up_for(kind: TurnKind, result: &RunResult) -> Option<AgentI
 
 | # | 落点 | 改法 |
 |---|---|---|
-| A1-1 | `adapters/model-openai-compatible/src/lib.rs`（`StreamAccumulator`） | 加字段 `saw_done: bool`；`StreamEvent::Done => self.saw_done = true`（原 `{}`） |
-| A1-2 | 同上 `finish()`（error 检查与 `filter.flush()` 之后） | `text.is_empty() && reasoning.is_empty() && tool_calls.is_empty() && finish_reason.is_none() && !saw_done` ⇒ `Err(ModelError::Provider("stream ended with no data and no terminator …"))`。**判据天然排除 `length`**（那条路径 `finish_reason` 必为 `Some("length")`）⇒ 截断走 `Truncated`，不重采 |
+| A1-1（2027-01-01 落地） | `adapters/model-openai-compatible/src/lib.rs`（`StreamAccumulator`） | 加字段 `saw_done: bool`；`StreamEvent::Done => self.saw_done = true`（原 `{}`） |
+| A1-2（2027-01-01 落地；`reasoning` 已删，换成 `saw_thinking: bool` 标志——思考正文本来就不落地） | 同上 `finish()`（error 检查与 `filter.flush()` 之后） | `text.is_empty() && !saw_thinking && tool_calls.is_empty() && finish_reason.is_none() && !saw_done` ⇒ `Err(ModelError::Provider("stream ended with no data and no terminator …"))`。**判据天然排除 `length`**（那条路径 `finish_reason` 必为 `Some("length")`）⇒ 截断走 `Truncated`，不重采 |
 | A1-3 | 同上 `complete()` 的 `Ok(response)` 臂 | 无可见产出或 `is_truncated()` 时 `self.log("empty/truncated response: finish_reason=… usage=…")`（**只写日志**） |
 | A3-1 | `crates/ys-loop/src/basic.rs`（常量区，`MAX_CONSECUTIVE_ERRORS` 旁） | 加 `EMPTY_RESAMPLE_ATTEMPTS = 2`（**初值，待校准**） |
 | A3-2 | 同上 Step 8 的 `tool_calls.is_empty()` 分支 | 空产出且 `empty_attempts < EMPTY_RESAMPLE_ATTEMPTS` ⇒ `empty_attempts += 1`、**跳过 Step 7 的 append**、`continue`；耗尽 ⇒ 现状路径（append + `NoOutput`） |
@@ -158,7 +158,7 @@ pub(crate) fn follow_up_for(kind: TurnKind, result: &RunResult) -> Option<AgentI
 
 | # | 用例 | 变异靶（改哪行变红） |
 |---|---|---|
-| A1-T1 | 零 delta + 无 `finish_reason` + 无 `[DONE]` ⇒ `finish()` 返回 `Err` | 删判据里任一合取项 ⇒ 红 |
+| A1-T1（2027-01-01 落地：`zero_output_without_terminator_is_an_error`） | 零 delta + 无 `finish_reason` + 无 `[DONE]` ⇒ `finish()` 返回 `Err` | 删判据里任一合取项 ⇒ 红 |
 | A1-T2 | 有 `finish_reason=stop`（或有 `[DONE]`）+ 零内容 ⇒ 仍 `Ok`（`NoOutput` 不误伤） | 去掉 `finish_reason.is_none()` 守卫 ⇒ 红 |
 | A1-T3 | 回环服务器回 `200 + 非 SSE 体` ⇒ 重试一次后成功；请求数 = 2 | 让 `finish()` 恒 `Ok` ⇒ 请求数 = 1 ⇒ 红 |
 | A1-T4 | 重试耗尽 ⇒ 先 `RunFailed` 再 `Err`（终局不变式） | 交换顺序 ⇒ 红 |

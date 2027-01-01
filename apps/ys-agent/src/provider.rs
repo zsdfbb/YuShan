@@ -807,24 +807,20 @@ mod tests {
 
         let ds = reg.compat_for("deepseek");
         assert!(ds.has_reasoning_content);
-        assert!(!ds.tool_calls_as_text);
         assert!(ds.supports_stream_usage);
 
         let mm = reg.compat_for("minimax");
         assert!(!mm.has_reasoning_content);
-        assert!(mm.tool_calls_as_text);
         assert!(!mm.supports_stream_usage);
 
         let custom = reg.compat_for("custom");
         assert!(!custom.has_reasoning_content);
-        assert!(!custom.tool_calls_as_text);
         // standard() 默认开启流式 usage：若默认关闭则 token 统计恒为 0。
         assert!(custom.supports_stream_usage);
 
         // 未知 provider 同样回退到 standard() → 默认开启。
         let unknown = reg.compat_for("nonexistent");
         assert!(!unknown.has_reasoning_content);
-        assert!(!unknown.tool_calls_as_text);
         assert!(unknown.supports_stream_usage);
     }
 
@@ -1545,7 +1541,6 @@ mod tests {
             mimo.compat.supports_reasoning_effort,
             "端点接受顶层 reasoning_effort（可用档位另由方言门控）"
         );
-        assert!(!mimo.compat.tool_calls_as_text);
         assert_eq!(mimo.session_header, None, "MiMo 不要求会话头");
         assert_eq!(
             mimo.catalog_limit, None,

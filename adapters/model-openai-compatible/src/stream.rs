@@ -49,6 +49,10 @@ where
             }
             // 非 JSON 行跳过（现状如此），不影响后续行
             let Ok(parsed) = serde_json::from_str::<ChatCompletionChunk>(data) else {
+                // 网关会在 200 的 SSE 里插 `{"error": …}`（限流 / 上游失败）：反序列化不进 chunk 形状，跳过等于把整条流当「什么都没说」，故转成流错。
+                if let Some(message) = sse_error_line(data) {
+                    on_event(StreamEvent::Error(message))?;
+                }
                 continue;
             };
             let usage = parsed.usage.clone();
@@ -147,6 +151,20 @@ where
     }
 }
 
+/// `data:` 行不是正常 chunk 时判断它是不是错误包（顶层带 `error` 的合法 JSON）；是则给出可读摘要，其余仍跳过。
+fn sse_error_line(data: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let error = value.get("error")?;
+    // 错误对象常见形状 `{"message":…,"type":…}`：`message` 优先，抽不到就拿整包的紧凑文本。
+    if let Some(message) = error.get("message").and_then(|v| v.as_str()) {
+        return Some(message.to_string());
+    }
+    if let Some(message) = error.as_str() {
+        return Some(message.to_string());
+    }
+    Some(error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +254,40 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n";
         })
         .unwrap();
         assert_eq!(seen, Some(Some("think".to_string())));
+    }
+
+    /// `data:` 行是网关的 `{"error": …}` 错误包 ⇒ 转 [`StreamEvent::Error`] 交给错误分类，不得静默跳过。
+    #[test]
+    fn feed_sse_bytes_reports_error_object() {
+        let chunk = b"data: {\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit\"}}\n";
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut seen: Option<String> = None;
+        feed_sse_bytes(&mut buffer, chunk, &mut |ev| {
+            if let StreamEvent::Error(message) = ev {
+                seen = Some(message);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen.as_deref(), Some("rate limited"));
+    }
+
+    /// 顶层没有 `error` 字段的合法 JSON 仍按「跳过」处理，不得被误判成流错。
+    #[test]
+    fn feed_sse_bytes_ignores_non_chunk_json_without_error_field() {
+        let chunk = b"data: {\"other\":1}\n";
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut kinds: Vec<&'static str> = Vec::new();
+        feed_sse_bytes(&mut buffer, chunk, &mut |ev| {
+            match ev {
+                StreamEvent::Error(_) => kinds.push("error"),
+                StreamEvent::Done => kinds.push("done"),
+                StreamEvent::Delta { .. } => kinds.push("delta"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(kinds.is_empty(), "kinds = {kinds:?}");
     }
 
     /// 5. 未闭合的行留在缓冲里，不产生事件（等下一片）。

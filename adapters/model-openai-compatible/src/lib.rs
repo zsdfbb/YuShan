@@ -1092,12 +1092,17 @@ struct StreamAccumulator<'s> {
     sink: &'s mut dyn ModelEventSink,
     /// provider 是否声明支持 `reasoning_content`；否则该字段不可信，忽略。
     has_reasoning_content: bool,
+    /// provider 已声明独立思考通道 ⇒ `content` 就是正文，不做内联标签剥离（否则正文里引用的字面标签会把正文藏起来）。
+    inline_filter_enabled: bool,
     text: String,
-    reasoning: String,
-    /// 剥离 `content` 内联思考标签；内联思考只经事件出口，不写 `reasoning`。
+    /// 流里出现过任何思考段（`reasoning_content` 或内联标签割离出的思考）：判「零产出」时用，不必留思考正文。
+    saw_thinking: bool,
+    /// 剥离 `content` 内联思考标签（仅 `inline_filter_enabled` 时生效）。
     filter: inline_thinking::InlineThinkingFilter,
     tool_calls: BTreeMap<u32, ToolCallAccumulator>,
     finish_reason: Option<String>,
+    /// 流里见过 `data: [DONE]`：与 `finish_reason` 同为「provider 确实说完了」的终止信号。
+    saw_done: bool,
     /// 流中出现的最后一个非空 usage（OpenAI 系在末包附带）。
     usage: Option<Usage>,
     error: Option<String>,
@@ -1108,11 +1113,13 @@ impl<'s> StreamAccumulator<'s> {
         Self {
             sink,
             has_reasoning_content,
+            inline_filter_enabled: !has_reasoning_content,
             text: String::new(),
-            reasoning: String::new(),
+            saw_thinking: false,
             filter: inline_thinking::InlineThinkingFilter::new(),
             tool_calls: BTreeMap::new(),
             finish_reason: None,
+            saw_done: false,
             usage: None,
             error: None,
         }
@@ -1131,17 +1138,25 @@ impl<'s> StreamAccumulator<'s> {
                 if let Some(content) = content {
                     // 空 delta 守卫：否则快路径会发出空 `TextDelta`，TUI 会落一条空 Assistant 行。
                     if !content.is_empty() {
-                        match self.filter.passthrough(&content) {
-                            Some(SegmentKind::Text) => {
-                                self.text.push_str(&content);
-                                let _ = self.sink.emit(ModelEvent::TextDelta { text: content });
-                            }
-                            Some(SegmentKind::Thinking) => {
-                                let _ = self.sink.emit(ModelEvent::ThinkingDelta { text: content });
-                            }
-                            None => {
-                                for seg in self.filter.feed(&content) {
-                                    self.emit_segment(seg);
+                        // 未启用内联剥离时不做任何切分：`content` 就是正文（避免正文里引用的字面标签把正文藏起来）。
+                        if !self.inline_filter_enabled {
+                            self.text.push_str(&content);
+                            let _ = self.sink.emit(ModelEvent::TextDelta { text: content });
+                        } else {
+                            match self.filter.passthrough(&content) {
+                                Some(SegmentKind::Text) => {
+                                    self.text.push_str(&content);
+                                    let _ = self.sink.emit(ModelEvent::TextDelta { text: content });
+                                }
+                                Some(SegmentKind::Thinking) => {
+                                    self.saw_thinking = true;
+                                    let _ =
+                                        self.sink.emit(ModelEvent::ThinkingDelta { text: content });
+                                }
+                                None => {
+                                    for seg in self.filter.feed(&content) {
+                                        self.emit_segment(seg);
+                                    }
                                 }
                             }
                         }
@@ -1152,7 +1167,7 @@ impl<'s> StreamAccumulator<'s> {
                     && let Some(reasoning) = reasoning_content
                     && !reasoning.is_empty()
                 {
-                    self.reasoning.push_str(&reasoning);
+                    self.saw_thinking = true;
                     let _ = self
                         .sink
                         .emit(ModelEvent::ThinkingDelta { text: reasoning });
@@ -1185,13 +1200,13 @@ impl<'s> StreamAccumulator<'s> {
                     self.finish_reason = finish_reason;
                 }
             }
-            StreamEvent::Done => {}
+            StreamEvent::Done => self.saw_done = true,
             StreamEvent::Error(message) => self.error = Some(message),
         }
         Ok(())
     }
 
-    /// 把过滤器产出的段落落到「累积 `text` + emit 事件」两点：Text 段同时写 `self.text`，Thinking 段只 emit、不写 `self.reasoning`。
+    /// 把过滤器产出的段落落到「累积 `text` + emit 事件」两点：Text 段同时写 `self.text`，Thinking 段只 emit 并记一个见过思考的标志。
     fn emit_segment(&mut self, seg: Segment) {
         match seg {
             Segment::Text(t) => {
@@ -1199,6 +1214,7 @@ impl<'s> StreamAccumulator<'s> {
                 let _ = self.sink.emit(ModelEvent::TextDelta { text: t });
             }
             Segment::Thinking(t) => {
+                self.saw_thinking = true;
                 let _ = self.sink.emit(ModelEvent::ThinkingDelta { text: t });
             }
         }
@@ -1229,6 +1245,20 @@ impl<'s> StreamAccumulator<'s> {
         // 冲刷跨片扣留：思考态残留 → Thinking（未闭合思考不外泄），正文态假前缀 → Text（不丢字）。
         for seg in self.filter.flush() {
             self.emit_segment(seg);
+        }
+
+        // 零产出且零终止信号（无 `finish_reason`、无 `[DONE]`）⇒ 流被掐断，不是「模型没说话」；有任一信号即放行（零产出走上层 `NoOutput`）。
+        if self.text.is_empty()
+            && !self.saw_thinking
+            && self.tool_calls.is_empty()
+            && self.finish_reason.is_none()
+            && !self.saw_done
+        {
+            return Err(ModelError::Provider(
+                "stream ended with no data and no terminator (no content, no finish_reason, no [DONE])\
+                 : the connection was cut before the provider finished its answer"
+                    .to_string(),
+            ));
         }
 
         let mut content_blocks = Vec::new();
@@ -2029,6 +2059,7 @@ mod tests {
         let mut acc = StreamAccumulator::new(&mut sink, true);
         let mut buf: Vec<u8> = Vec::new();
         drive(&mut buf, &mut acc, LINE);
+        drive_stop(&mut buf, &mut acc);
         let _ = acc.finish().unwrap();
         assert!(
             matches!(&sink.events[0], ModelEvent::ThinkingDelta { text } if text == "hmm"),
@@ -2040,6 +2071,7 @@ mod tests {
         let mut acc = StreamAccumulator::new(&mut sink, false);
         let mut buf: Vec<u8> = Vec::new();
         drive(&mut buf, &mut acc, LINE);
+        drive_stop(&mut buf, &mut acc);
         let _ = acc.finish().unwrap();
         assert!(sink.events.is_empty(), "compat 关闭时 reasoning 必须被忽略");
     }
@@ -2067,21 +2099,35 @@ mod tests {
         }
     }
 
-    /// 内联思考与 `reasoning_content` 并存时互不串扰：两个来源都进 ThinkingDelta，正文各自独立。
+    /// 声明了独立思考通道的 provider 不做内联标签剥离：`content` 就是正文（否则正文里讨论标签会把正文藏起来），思考仍只从 `reasoning_content` 来。
     #[test]
-    fn inline_thinking_coexists_with_reasoning_content() {
+    fn inline_tags_ignored_when_provider_has_reasoning_channel() {
         let mut sink = RecordingModelSink::default();
         let mut acc = StreamAccumulator::new(&mut sink, true);
         let mut buf: Vec<u8> = Vec::new();
 
-        drive_content(&mut buf, &mut acc, "<think>T</think>V");
+        drive_content(&mut buf, &mut acc, "闭合标签写作 </thinking>，用它结束思考段");
         drive_reasoning(&mut buf, &mut acc, "R");
         drive_stop(&mut buf, &mut acc);
         let response = acc.finish().unwrap();
 
+        assert_eq!(text_deltas(&sink), "闭合标签写作 </thinking>，用它结束思考段");
+        assert_eq!(final_text(&response), "闭合标签写作 </thinking>，用它结束思考段");
+        assert_eq!(thinking_deltas(&sink), "R");
+    }
+
+    /// 没有独立思考通道的 provider（内联标签方言）照旧剥离标签：正文与思考分开。
+    #[test]
+    fn inline_tags_interpreted_without_reasoning_channel() {
+        let mut sink = RecordingModelSink::default();
+        let mut acc = StreamAccumulator::new(&mut sink, false);
+        let mut buf: Vec<u8> = Vec::new();
+        drive_content(&mut buf, &mut acc, "<thinking>T</thinking>V");
+        drive_stop(&mut buf, &mut acc);
+        let response = acc.finish().unwrap();
         assert_eq!(text_deltas(&sink), "V");
         assert_eq!(final_text(&response), "V");
-        assert_eq!(thinking_deltas(&sink), "TR");
+        assert_eq!(thinking_deltas(&sink), "T");
     }
 
     /// 无标签流仍只发 TextDelta（守 `thinking_delta_only_emitted_when_compat_enabled`）。
@@ -2153,6 +2199,37 @@ mod tests {
         assert_eq!(text_deltas(&sink), "answer");
         assert_eq!(final_text(&response), "answer");
         assert_eq!(thinking_deltas(&sink), "abc</thi");
+    }
+
+    /// 零产出 + 零终止信号 ⇒ 失败（流被掐断不是「模型没说话」）；有任一终止信号或任一产物仍 Ok。
+    #[test]
+    fn zero_output_without_terminator_is_an_error() {
+        // 连 [DONE] 都没有、也没 finish_reason：连接被切断。
+        let mut sink = RecordingModelSink::default();
+        let acc = StreamAccumulator::new(&mut sink, false);
+        let error = acc.finish().unwrap_err();
+        assert!(
+            matches!(&error, ModelError::Provider(m) if m.contains("no terminator")),
+            "error = {error:?}"
+        );
+
+        // 只见到 finish_reason=stop、零产出 ⇒ 仍 Ok（走上层 NoOutput，不误伤）。
+        let mut sink = RecordingModelSink::default();
+        let mut acc = StreamAccumulator::new(&mut sink, false);
+        let mut buf: Vec<u8> = Vec::new();
+        drive(
+            &mut buf,
+            &mut acc,
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+        );
+        assert!(acc.finish().is_ok(), "有终止信号的零产出必须仍 Ok");
+
+        // 只见到 [DONE]、零产出 ⇒ 仍 Ok。
+        let mut sink = RecordingModelSink::default();
+        let mut acc = StreamAccumulator::new(&mut sink, false);
+        let mut buf: Vec<u8> = Vec::new();
+        drive(&mut buf, &mut acc, b"data: [DONE]\n");
+        assert!(acc.finish().is_ok(), "[DONE] 也是终止信号");
     }
 
     /// 空 `content` delta 不得发出空 `TextDelta`（既有守卫的出口验证）。

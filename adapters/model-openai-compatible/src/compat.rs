@@ -18,8 +18,6 @@ pub enum EffortDialect {
 pub struct ProviderCompat {
     /// DeepSeek: reasoning_content 字段
     pub has_reasoning_content: bool,
-    /// MiniMax: tool_calls 可能作为 text 返回
-    pub tool_calls_as_text: bool,
     /// 是否在流式请求里发送 `stream_options.include_usage`：默认开启，严格网关返回 400 时 `complete` 会剥掉该字段一次性重试，仅当已知 provider 一定拒绝时才关闭。
     pub supports_stream_usage: bool,
     /// 是否接受顶层 `reasoning_effort`：默认关闭，未知兼容端点不应收到可能被严格校验的扩展字段。
@@ -37,7 +35,6 @@ impl Default for ProviderCompat {
     fn default() -> Self {
         Self {
             has_reasoning_content: false,
-            tool_calls_as_text: false,
             supports_stream_usage: true,
             supports_reasoning_effort: false,
             effort_dialect: EffortDialect::Verbatim,
@@ -61,10 +58,9 @@ impl ProviderCompat {
         }
     }
 
+    /// MiniMax 兼容层对未知顶层字段是否放行未经验证：宁可 token 统计为 0，也不冒 400 的风险（思考走 `content` 内联标签）。
     pub fn minimax() -> Self {
         Self {
-            tool_calls_as_text: true,
-            // MiniMax 兼容层对未知顶层字段是否放行未经验证：宁可 token 统计为 0，也不冒 400 的风险。
             supports_stream_usage: false,
             ..Default::default()
         }
@@ -327,7 +323,6 @@ mod tests {
     fn provider_specific_stream_usage_flags() {
         assert!(ProviderCompat::deepseek().supports_stream_usage);
         assert!(!ProviderCompat::minimax().supports_stream_usage);
-        assert!(ProviderCompat::minimax().tool_calls_as_text);
         assert!(ProviderCompat::deepseek().has_reasoning_content);
     }
 
@@ -338,7 +333,6 @@ mod tests {
         assert!(compat.has_reasoning_content);
         assert!(compat.supports_stream_usage);
         assert!(compat.supports_reasoning_effort);
-        assert!(!compat.tool_calls_as_text);
     }
 
     /// opencode go 声明思考开关能力位（第一优选模型 `deepseek-*` 经它接入）；反向断言同样承重 —— 不得因一家能用就扩散到别的方言。
@@ -384,7 +378,6 @@ mod tests {
         assert!(compat.has_reasoning_content);
         assert!(compat.supports_stream_usage);
         assert!(compat.supports_reasoning_effort);
-        assert!(!compat.tool_calls_as_text);
         assert!(!compat.supports_thinking_control);
         assert!(!compat.supports_image_input());
     }
@@ -396,7 +389,6 @@ mod tests {
         assert!(compat.has_reasoning_content);
         assert!(compat.supports_stream_usage);
         assert!(compat.supports_reasoning_effort);
-        assert!(!compat.tool_calls_as_text);
     }
 
     /// `effort_dialect` 的默认值固定为 `Verbatim`：默认成 `Glm` 会让未声明方言的 provider 静默收到折叠后的档位。
@@ -602,7 +594,6 @@ mod tests {
         assert!(compat.has_reasoning_content);
         assert!(compat.supports_stream_usage);
         assert!(compat.supports_reasoning_effort);
-        assert!(!compat.tool_calls_as_text);
     }
 
     /// MiMo 折叠表逐档（实测合法集 = `none|low|medium|high|max`）：`max` 被接受而错误文案没列，以实测为准不按文案缩表。
@@ -778,7 +769,6 @@ mod tests {
         assert!(compat.has_reasoning_content);
         assert!(compat.supports_stream_usage);
         assert!(compat.supports_reasoning_effort);
-        assert!(!compat.tool_calls_as_text);
         // 实测该端点接受 `image_url` 内容块但模型没看到图 ⇒ 不得声明图像能力。
         assert!(!compat.supports_image_input());
         // 服务端把 `off` 折叠成 `enable_thinking: false`，故不走 `thinking` 开关那一路。

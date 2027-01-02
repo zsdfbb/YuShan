@@ -118,6 +118,7 @@ fn top_group() -> Group {
                 "off | minimal | low | medium | high | xhigh | max；默认 high",
             ),
             top("memory", "false", "跨会话长期记忆开关；默认 false"),
+            top("learn", "true", "回合末复盘自学习开关；默认 true"),
             top("follow_up_on_commit", "false", "提交后追问开关；默认 false"),
             top(
                 "max_rounds",
@@ -345,6 +346,12 @@ fn runtime_group() -> Group {
                 "result_budget_bytes",
                 &ys_tool::READ_RESULT_BUDGET_BYTES.to_string(),
                 "read 结果字节预算；默认 16384",
+            ),
+            sec(
+                "runtime",
+                "max_processes",
+                "128",
+                "进程名额上限；默认 128（宿主占 1）；下限 2",
             ),
         ],
     }

@@ -16,7 +16,7 @@ blocking 的位置、两条 commit 的作者核对、下一步。合入由用户
 ## 完成判据
 
 - `pr_flow.py check` 退 0。
-- 快测（`./scripts/verify.sh --tests-only`）在树里全绿。
+- 快测（`./scripts/verify.sh`，只跑测试）在树里全绿。
 - 报告已写出。
 
 ## 约束

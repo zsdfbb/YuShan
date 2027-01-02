@@ -22,7 +22,7 @@ VS Code 集成终端的 xterm.js 不实现它，而那正是主要使用场景�
 
 - 剪贴板写入改为双发：本机工具 + OSC 52（保留给 SSH / 容器 / tmux）。
 
-验证：ys-tui-coding 497 passed；17 处变异注入全部被抓到；fmt/clippy 干净。
+验证：ys-tui-coding 497 passed；fmt/clippy 干净。
 
 ADR: docs/adr/0057-input-selection-and-system-clipboard.md
 ```
@@ -71,12 +71,10 @@ ADR: docs/adr/0057-input-selection-and-system-clipboard.md
 
 ```console
 $ ./scripts/install.sh hooks          # 装 git 钩子（clone 后手动跑一次）
-$ ./scripts/verify.sh --tests-only    # 钩子同款：只跑测试（约 10–12s）
-$ ./scripts/verify.sh                 # 完整门：测试 + 变异脚本（发版 / 改关键逻辑前跑）
+$ ./scripts/verify.sh                 # 全量测试（约 10–12s）
 $ cargo clippy --all-targets && cargo fmt
 ```
 
-钩子只跑测试不跑变异测试（后者太慢）；完整门 `./scripts/verify.sh` 仍是发版前必须跑过一次的。
 跳过钩子：`git push --no-verify`。git 钩子与运行时 hook 系统（ADR-0014 / 0021）是两回事。
 
 ---

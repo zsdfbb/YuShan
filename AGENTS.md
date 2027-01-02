@@ -51,7 +51,6 @@ YuShan/
 
 - **`./scripts/cargo-build.sh`** —— 构建 / 检查的唯一入口，别用裸 `cargo`。首参不是子命令时补 `build`，其余透传。
 - **`./scripts/par-test.sh`** —— 全量测试的唯一入口，各条 lint 与零 warning 门由它一起跑。
-- `python3 scripts/mutation.py` —— 变异测试，`--list` 看注入点。
 - `cargo run -p ys-agent` —— 交互式 TUI，三种模式见 `apps/ys-agent/README.md`。
 
 **开发工作流的项目声明**（供 `/dev-workflow` 读）：文档布局见 `docs/arch/README.md`。
@@ -93,6 +92,7 @@ YuShan/
 - **注释只写当前设计**：不写历史、竞品与变更叙事。长 rationale 去 `docs/adr/`。
 - **轮次必须写明是哪一层**：轮 / 回合 / 追问 / 任务，四者定义与禁用词见 `docs/CONTEXT.md`。
 - **新模块和接口改动须对应 `docs/design.md` §12 测试矩阵条目**（细目在 `docs/test-matrix.md`）
+- **测试要能红**：断言旁边的注释写清「把 X 改坏 ⇒ 本用例变红」，判据见 `docs/design.md` §12.4
 - **测试隔离（并行安全）**：临时目录名含**进程内原子序号 + `process::id()`**。进程级 env 改写走 `crate::test_env::env_lock()` + `EnvRestore`。
 - **静态状态断言必须带指针**：引代码，或带 `[已实现]` 的需求 `final.md`。
 - **流式/字节路径注意 UTF-8 边界**：缓冲必须字节级，只在完整行上解码。

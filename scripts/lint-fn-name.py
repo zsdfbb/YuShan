@@ -2,7 +2,7 @@
 """函数名长度 lint：非测试 fn 名不得超过阈值（默认 32 字符）。
 
 **测试函数全部豁免**（`#[test]` / `#[tokio::test]` / `tests/` 目录 / `#[cfg(test)] mod` 内）：
-长名是刻意的规格句（失败输出即可定位），并且 `scripts/mutation.py` 的 `expect_red` 以名字为锚点。
+长名是刻意的规格句，失败输出即可定位。
 只读、无第三方依赖。
 
     python3 scripts/lint-fn-name.py

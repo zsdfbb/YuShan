@@ -1,11 +1,5 @@
 #!/bin/sh
-# pre-push 门：推送前跑**测试**，不跑变异测试。
-#
-# # 为什么只跑测试
-#
-# 变异测试注入 bug ⇒ 每个变异体都要重编 + 重跑，全套约数分钟。作为 pre-push 太慢，
-# 慢的钩子会被 `--no-verify` 绕过，那时它连测试都拦不住。故本钩子只做
-# `./scripts/verify.sh --tests-only`（约 10–12s），完整门留给 `./scripts/verify.sh`。
+# pre-push 门：推送前跑**全量测试**。
 #
 # # 安装
 #
@@ -37,12 +31,11 @@ fi
 
 printf 'pre-push: 跑测试（约 10–12s；跳过用 git push --no-verify）\n' >&2
 
-if ./scripts/verify.sh --tests-only; then
+if ./scripts/verify.sh; then
     exit 0
 fi
 
 printf '\npre-push: ✗ 测试未通过，推送已中止\n' >&2
-printf 'pre-push:   - 确认测试真的覆盖了本提交：./scripts/verify.sh --tests-only\n' >&2
-printf 'pre-push:   - 完整门（含变异测试）：./scripts/verify.sh\n' >&2
+printf 'pre-push:   - 确认测试真的覆盖了本提交：./scripts/verify.sh\n' >&2
 printf 'pre-push:   - 确需跳过：git push --no-verify\n' >&2
 exit 1

@@ -28,8 +28,8 @@ disable-model-invocation: true
 - 树头要与 `/pr-review` 报告里的一致；PR 又动过 ⇒ 停下，先重跑 `/pr-review`。
 - 合入只做 rebase 快进：保留那两条 commit 与各自作者，不改写作者、不加 `Co-authored-by`、不 squash。
 - 合入后先在主仓改代码，再另起一条 fix commit；不改写已合入的两条。
-- 完整门是 `./scripts/verify.sh`，全程只跑一次，需要 `bash_bg`（只在交互会话挂载；
-  没有它 ⇒ 停下报告，不 push、不关 PR）。
+- 完整门是 `./scripts/verify.sh`（全量测试），全程只跑一次，需要 `bash_bg`
+  （只在交互会话挂载；没有它 ⇒ 停下报告，不 push、不关 PR）。
 - 推送成功后关闭 GitHub 上的 PR `<N>`：只关闭，不删源分支。
 - 树里的动作经 `bash` 的 `worktree` 入参；主线上的动作在主仓跑，不带该入参。
 

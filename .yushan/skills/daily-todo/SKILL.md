@@ -63,12 +63,12 @@ ys-agent worktree attach daily -p --no-sandbox "/daily-todo"
 
 ## 3 设计（全自动，不问人）
 
-用 `1c` 的「设计起点」决定从哪一步起手。三个设计 skill 依次是 `arch-explore`、`arch-design`、`arch-validate`。产物落在 `docs/arch/<需求名>/`。
+用 `1c` 的「设计起点」决定从哪一步起手。三个设计 skill 依次是 `arch-explore`、`arch-design`、`arch-validate`。过程材料落在 `tmp/<slug>/`，不进 git。
 
 | 设计起点 | 做什么 |
 |---|---|
 | `arch-explore` | 三步全套。新目录名用 `<slug>-<日期>`，例如 `process-overload-2026-12-30`。 |
-| `arch-design` | 在条目引用的既有 `docs/arch/<x>/` 里续写。它已有 `context.md`，跳过 `arch-explore`。 |
+| `arch-design` | 在 `tmp/<slug>/` 里续写。它已有 `context.md`，跳过 `arch-explore`。 |
 | `arch-validate` | 已有 `design.md`，只补 `review.md`。 |
 | `实现` | 设计已就绪，直接进第 4 步。 |
 
@@ -76,7 +76,7 @@ ys-agent worktree attach daily -p --no-sandbox "/daily-todo"
 - `arch-design` 会自己派 subagent 并行出候选，照它的流程做。
 - `arch-validate` 给红灯或「需讨论」项，不停，照常往下做。把它记进 PR 的「需人裁」段，见第 6 步。
 - 方案与已有 ADR、`docs/principles.md` P1 或 `docs/design.md` 不变量冲突，同样不停，也不推翻它们。标「需人裁」。
-- 设计稿是 `docs/arch/<需求名>/` 下的文件，随 PR 提交。
+- 设计稿落在 `tmp/<slug>/`，不进 git。结论只有两处：取舍落一条 ADR，不变量进 `docs/design.md`。这两个随 PR 提交。
 
 ## 4 实现
 

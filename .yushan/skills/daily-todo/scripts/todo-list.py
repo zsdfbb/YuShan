@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """只读列出 docs/TODO.md 的待办条目与它们的「设计起点」。
 
-做三件事。一，切出 `## 待办` 下每条 `- ` 条目。二，按条目引用的 `docs/arch/<x>/`
+做三件事。一，切出 `## 待办` 下每条 `- ` 条目。二，按条目引用的 `tmp/<slug>/`
 判该从 `arch-explore` / `arch-design` / `arch-validate` / 直接实现 哪一步起。三，打印
 账本里同标题的历史与今天是否已跑过。
+
+过程材料不进 git，落在 `tmp/<slug>/`（`arch-explore` 写 context.md、`arch-design` 写
+design.md、`arch-validate` 写 review.md）。条目本身不提这个路径 —— 设计起点主要靠
+正文措辞判，措辞不明时再看 `tmp/` 里有没有同名产物。
 
 只读、无第三方依赖、不联网、不写文件。
 
@@ -31,13 +35,13 @@ def repo_root() -> Path:
 
 ROOT = repo_root()
 TODO = ROOT / "docs" / "TODO.md"
-ARCH = ROOT / "docs" / "arch"
+WORK = ROOT / "tmp"
 LEDGER = ROOT / "tmp" / "skill-daily-todo" / "ledger.md"
-ARCH_REF = re.compile(r"docs/arch/([0-9A-Za-z._\-\u4e00-\u9fff]+)")
+WORK_REF = re.compile(r"tmp/([0-9A-Za-z._\-\u4e00-\u9fff]+)")
 
 # 正文里写明「已定案、可直接开工」的字样，压过其余判断。
 READY_MARK = ("可直接进提交计划", "决策已定", "已完成设计")
-# 这些字样说明方案还要更早一步的探索，与 docs/arch 目录存在性无关。
+# 这些字样说明方案还要更早一步的探索，与 tmp 里有没有产物无关。
 EXPLORE_MARK = ("无设计文档", "先走 `arch-explore`", "尚未澄清")
 # 本机不可验证的字样：命中就记下来，供选条目时当次要排序。
 HINTS = (
@@ -74,9 +78,9 @@ def title_of(entry: str) -> str:
     return m.group(1).strip() if m else head[:24].strip()
 
 
-def arch_refs(entry: str) -> list[str]:
+def work_refs(entry: str) -> list[str]:
     seen: list[str] = []
-    for m in ARCH_REF.finditer(entry):
+    for m in WORK_REF.finditer(entry):
         name = m.group(1).rstrip("/")
         if name not in seen:
             seen.append(name)
@@ -94,12 +98,12 @@ def start_of(entry: str) -> tuple[str, str]:
         return "实现", "正文写明已定案: " + ", ".join(marks)
     if any(m in entry for m in EXPLORE_MARK):
         return "arch-explore", "正文写明尚未探索或设计"
-    refs = arch_refs(entry)
+    refs = work_refs(entry)
     if not refs:
-        return "arch-explore", "未引用 docs/arch/，要新建目录"
+        return "arch-explore", "没有现成的 tmp/<slug>/，要从探索开始"
     ready, need_review, only_ctx = [], [], []
     for name in refs:
-        d = ARCH / name
+        d = WORK / name
         if (d / "design.md").is_file() and (d / "review.md").is_file():
             ready.append(name)
         elif (d / "design.md").is_file():
@@ -112,7 +116,7 @@ def start_of(entry: str) -> tuple[str, str]:
         return "arch-validate", "有 design 缺 review: " + ", ".join(need_review)
     if only_ctx:
         return "arch-design", "只有 context: " + ", ".join(only_ctx)
-    return "arch-explore", "引用的目录里没有可用产物: " + ", ".join(refs)
+    return "arch-explore", "tmp/ 下没有对应产物: " + ", ".join(refs)
 
 
 def hints_of(entry: str) -> str:

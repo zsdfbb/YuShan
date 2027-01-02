@@ -70,7 +70,7 @@ ADR: docs/adr/0057-input-selection-and-system-clipboard.md
 本仓库没有 CI。合入前的门禁是本地命令，请自己跑完再提 PR：
 
 ```console
-$ ./scripts/install.sh hooks          # 装 git 钩子（clone 后手动跑一次）
+$ python3 scripts/install.py hooks          # 装 git 钩子（clone 后手动跑一次）
 $ ./scripts/verify.sh                 # 全量测试（约 10–12s）
 $ cargo clippy --all-targets && cargo fmt
 ```

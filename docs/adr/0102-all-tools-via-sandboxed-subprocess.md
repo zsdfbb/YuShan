@@ -46,7 +46,7 @@ P1 要「权限配置启动期定死、运行后不可变、**不可绕过**」�
 配套两条（同属本轮）：
 - **宿主 `git` 不把仓内配置当指令**：加 `-c core.fsmonitor=false -c core.hooksPath=/dev/null`；
   `path_for` 后校验落点仍在仓内且路径无软链分量；`ensure_excluded` 判 `info/exclude` 非软链。
-- **`ys-seabox` 二进制随 `ys-agent` 一起装**（`scripts/install.sh:72`/`:396` 改目标表），
+- **`ys-seabox` 二进制随 `ys-agent` 一起装**（`scripts/install.py` 的 `BINARIES` 表），
   给其他服务用；`ys-agent` 运行时走库、不 fork 它。
 
 ## 后果

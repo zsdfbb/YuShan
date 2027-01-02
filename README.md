@@ -53,19 +53,18 @@ $ ys-agent --json "跑一遍测试"    # 事件流，给别的程序吃
 
 ```console
 $ git clone https://github.com/zsdfbb/YuShan.git && cd YuShan
-$ ./scripts/install.sh                  # 构建 release，装到 ~/.local/bin
+$ python3 scripts/install.py             # 构建 release，装到 ~/.local/bin
 $ ys-agent
 ```
 
 Windows（PowerShell / cmd，不需要 WSL；需装 MSVC 链接器，缺时跑 `winget install Microsoft.VisualStudio.2022.BuildTools`）：
 
 ```console
-> .\scripts\install.cmd                  # 构建 release + 安装 + 写进用户 PATH
+> python scripts\install.py              # 构建 release + 安装 + 写进用户 PATH
 > ys-agent
 ```
 
-`--dry-run` 只看计划，`--uninstall` 只删二进制、不动 `~/.yushan`；升级用 `git pull && ./scripts/install.sh`，装齐两个二进制用 `./scripts/install.sh all`。
-Windows 侧对应 `install.cmd`（同名开关写 `-DryRun` / `-Uninstall` / `-Dest`）。
+同一份脚本跑 Windows / Linux / macOS；`--dry-run` 只看计划，`--uninstall` 只删二进制、不动 `~/.yushan`；升级用 `git pull` 后重跑，装齐两个二进制用 `all`。
 
 首次启动在界面里输入 `/login` 选 provider 并填 key；不想开界面就 `ys-agent -p "这个项目是做什么的"`。配置在 `~/.yushan/config.toml`（0600），`ys-agent init` 可生成带注释的完整模板（已存在则只补缺失键）；消除环境变量直连，`--config <path>` 可换配置文件。
 
@@ -89,7 +88,7 @@ model = "deepseek-chat"
 `ys-weixin-channel` 把手机微信（ClawBot 插件）接到本机 agent：长轮询收消息，`spawn` 一个 `ys-agent --json`，把结果降级成纯文本分批发回。
 
 ```console
-$ ./scripts/install.sh weixin-channel
+$ python3 scripts/install.py weixin-channel
 $ ys-weixin-channel login               # 终端画二维码，手机扫码
 $ ys-weixin-channel run                 # 以后再启动用这个
 ```

@@ -30,9 +30,9 @@
 ## 2. 安装
 
 ```console
-$ ./scripts/install.sh weixin-channel            # 构建 release，装到 ~/.local/bin
-$ ./scripts/install.sh weixin-channel --dry-run  # 只看计划
-$ ./scripts/install.sh weixin-channel --uninstall
+$ python3 scripts/install.py weixin-channel            # 构建 release，装到 ~/.local/bin
+$ python3 scripts/install.py weixin-channel --dry-run  # 只看计划
+$ python3 scripts/install.py weixin-channel --uninstall
 ```
 
 装完脚本会检查 PATH 里的 `ys-agent`：缺了只提示、**不代装**。这条检查很重要 ——

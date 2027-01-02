@@ -19,7 +19,7 @@
 
 | 项 | 要求 |
 |---|---|
-| 系统 | Unix（`flock` / `setsid` / `SIGTERM`）或 Windows（`LockFileEx` / `taskkill /T` / Ctrl+C）；见 [`docs/arch/windows/final.md`](../../docs/arch/windows/final.md) |
+| 系统 | Unix（`flock` / `setsid` / `SIGTERM`）或 Windows（`LockFileEx` / `taskkill /T` / Ctrl+C）；见 `crates/ys-seabox/README.md` |
 | Rust | 1.88+ |
 | 微信 | App 8.0.70+，且已启用 **ClawBot 插件**（路径「我 → 设置 → 插件」，iOS / 安卓均有） |
 | agent | PATH 里要有 `ys-agent` —— 它是运行期依赖 |
@@ -251,7 +251,6 @@ $ ys-weixin-channel send <路径> [--text 说明]
   **入站图片**：`media/inbound/2592-0-image.jpg`（836 KB 真 JPEG，带 EXIF），路径已拼进 prompt（`[图片] <路径>（image/jpeg）`），
   agent 随后 `view_image` 读到 `1216×2640 / 817.2 KiB`
 - **真机未验的部分**：媒体**出站**（`send` 上传到微信 CDN，只跑过 mock）
-  详见 [`docs/arch/ys-weixin-channel/final.md`](../../docs/arch/ys-weixin-channel/final.md) §6
 
 ## 10. 状态文件与日志
 
@@ -299,4 +298,4 @@ C4 的实测表现：`--json --stats` 直接退 1、stdout 空；`--json -- --st
 `media/`（AES、CDN、HEIC、落盘）、`render.rs`（文本分段的纯函数）、
 `bridge.rs`（消息分派与会话粘性）。
 
-设计与未验清单见 [`docs/arch/ys-weixin-channel/final.md`](../../docs/arch/ys-weixin-channel/final.md)。
+未验清单见本节上方「真机未验的部分」。

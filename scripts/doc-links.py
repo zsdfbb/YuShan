@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""文档检查：断链、开头定位块、文件长度上限。
+"""文档检查：断链、开头定位块、文件长度上限、过程档案目录不复活。
 
-三条都是「删文档 / 写文档时不会自己成立」的事：
+四条都是「删文档 / 写文档时不会自己成立」的事：
 
-- **断链**：`docs/` 下指向不存在文件的路径。两种写法都认 —— 从仓库根写的
+- **断链**：全仓 markdown 里指向不存在文件的路径。两种写法都认 —— 从仓库根写的
   `docs/design.md`、相对本文件的 `../adr/0091-x.md`。
 - **定位块**：每份顶层文档开头要有 `doc` / `scope` / `excludes` / `updated-by` 四个字段。
   写的人知道往哪写，读的人知道要不要读下去。
 - **长度上限**：单份文档超过 1000 行就是内容放错了地方，不按行数拆（拆成
   `design-2.md` 只是把问题推迟）。
+- **过程档案目录不复活**：`docs/arch/` 一旦出现就报错。过程材料放 `tmp/<slug>/`
+  （不进 git），结论只进 `docs/adr/` 与 `docs/design.md` —— 这条是防回潮的闸。
 
 用法：
     python3 scripts/doc-links.py                 # 全量检查
@@ -35,6 +37,8 @@ LINK_BASELINE = 0
 MAX_LINES = 1000
 #: 每份文档开头定位块必须有的四个字段（YAML front matter）。
 FRONT_MATTER_FIELDS = ("doc", "scope", "excludes", "updated-by")
+#: 不该再出现的目录（相对仓库根）。过程材料不进仓库。
+DEAD_DIRS = ("docs/arch",)
 # 仓库根写法的引用
 ABS = re.compile(r"(?<![\w./-])docs/[\w./-]+\.md")
 # 相对本文件的引用
@@ -51,11 +55,13 @@ def _resolve(src: Path, target: str) -> Path:
 def scan_links() -> list[tuple[str, str]]:
     """返回所有断链：(引用所在文件, 被引用的原样字符串)。
 
+    扫全仓 markdown（含各 README）：文档删了以后，指向它的引用散在哪儿都得抓。
+    受管 worktree 与 `.yushan/` 下的旧副本不算（它们是另一棵树的拷贝）。
     """
     broken: list[tuple[str, str]] = []
-    for f in sorted(ROOT.glob("docs/**/*.md")):
+    for f in sorted(ROOT.rglob("*.md")):
         rel = str(f.relative_to(ROOT))
-        if rel.startswith("docs/arch/"):
+        if rel.startswith((".yushan/", "tmp/", "target/", "node_modules/")):
             continue
         text = f.read_text(encoding="utf-8", errors="ignore")
         for m in ABS.finditer(text):
@@ -88,6 +94,11 @@ def scan_front_matter() -> list[tuple[str, str]]:
     return missing
 
 
+def scan_dead_dirs() -> list[str]:
+    """`DEAD_DIRS` 里已经存在的目录（过程材料不该再进仓库）。"""
+    return [d for d in DEAD_DIRS if (ROOT / d).exists()]
+
+
 def scan_too_long() -> list[tuple[str, int]]:
     """超过行数上限的文档。"""
     long_ones: list[tuple[str, int]] = []
@@ -108,6 +119,7 @@ def main(argv: list[str]) -> int:
     broken = scan_links()
     missing = scan_front_matter()
     too_long = scan_too_long()
+    dead = scan_dead_dirs()
     bl = LINK_BASELINE if a.baseline is None else a.baseline
 
     fail = False
@@ -115,11 +127,13 @@ def main(argv: list[str]) -> int:
         print(json.dumps({
             "broken": len(broken), "broken_baseline": bl,
             "missing_front_matter": missing, "too_long": too_long,
+            "dead_dirs": dead,
         }, ensure_ascii=False))
     else:
         print(f"断链：{len(broken)} 处（基线 {bl}）")
         print(f"定位块缺字段：{len(missing)} 处")
         print(f"超过 {MAX_LINES} 行的文档：{len(too_long)} 份")
+        print(f"不该存在的目录：{len(dead)} 个")
         if a.list:
             for src, tgt in broken:
                 print(f"  {src} -> {tgt}")
@@ -136,6 +150,10 @@ def main(argv: list[str]) -> int:
         fail = True
     if too_long:
         print(f"✗ 单份文档超过 {MAX_LINES} 行 —— 删掉读代码就知道的，别按行数拆", file=sys.stderr)
+        fail = True
+    if dead:
+        print(f"✗ 过程档案目录不该再出现：{', '.join(dead)} —— "
+              f"过程材料放 tmp/<slug>/，结论进 docs/adr/ 与 docs/design.md", file=sys.stderr)
         fail = True
 
     if not fail:

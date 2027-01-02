@@ -48,7 +48,7 @@ else
     ok "apps / crates 下 grep Listing 零命中"
 fi
 
-# 7. 文档引用：指向不存在文件的路径、零引用的 docs/arch 目录。
+# 7. 文档检查：断链、开头定位块、长度上限、过程档案目录不复活。
 #    基线写在 scripts/doc-links.py 里（只许降不许涨）。
 if python3 scripts/doc-links.py >/tmp/yushan-doc-links.out 2>&1; then
     ok "文档引用检查（$(head -1 /tmp/yushan-doc-links.out)）"

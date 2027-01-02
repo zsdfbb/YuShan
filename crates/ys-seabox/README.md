@@ -48,7 +48,7 @@ Agent 会代表用户频繁执行 shell 命令、修改文件、运行构建。�
 
 > Windows 后端的已知缺口：无凭据拒绝清单（`WindowsConfig.credential_paths` 有字段但不生效）、
 > 无按端口控网、`sandbox_applicable()` 在 Windows 上仍恒 `false`、`--windows-*` 只有库 API、
-> 无平台互斥检查。详见仓内 `docs/arch/windows/final.md` §3.2。
+> 无平台互斥检查。台账见 `docs/TODO.md`「Windows 适配」。
 
 > Seatbelt / `sandbox-exec` 自 macOS 10.5 起就存在，但本项目**仅在 27.0.1 / arm64 上实测过**；
 > 更旧版本未验证，不在此承诺。
@@ -256,7 +256,6 @@ ys-seabox run --mac-preset workspace-write -- cargo build
 | `--mac-no-tmp-writable` | TMPDIR 不可写（默认在预设下可写） |
 
 > 不指定任何 `--mac-*` 且无预设 ⇒ **不施加 Seatbelt**（保留 `ps` 等 setuid 工具能力）。
-> 详见 [`docs/macos-sandbox.md`](docs/macos-sandbox.md)。
 
 **其他**
 
@@ -385,7 +384,6 @@ cargo test -- --nocapture           # 显示 stdout
 | 3 | macOS 支持（Seatbelt） | ✅ 已完成 |
 | 4 | CodeWhale 集成 + HTTP API | 💡 计划中（HTTP API 经调研后暂缓，倾向本地 helper / Crate API 接入） |
 
-详见 [docs/development-phases.md](docs/development-phases.md)。
 
 ## 已知限制
 

@@ -2,10 +2,9 @@
 
 ## 状态
 
-accepted（2026-12-21，已实现：M2 落地，见 `docs/arch/plugin-m2/report.md`）
+accepted（2026-12-21，已实现：M2 落地，见 ）
 
-## 上下文
-
+## 背景
 `ys-plugin` M1（内核）+ M1.5（可达性：`agent_loop` / `summarizer` / `ApprovalChain`）已落地，但
 **没有真实消费者**：`apps/ys-agent/src/toolset.rs:37` 的 `builtin_plugins_from` 仍是 `vec!` 字面量，
 `agent-loop` 永远是 `BasicLoop`（无服务）。M2 要把三家 adapter（`tools-web` / `tools-todo` /
@@ -73,7 +72,5 @@ accepted（2026-12-21，已实现：M2 落地，见 `docs/arch/plugin-m2/report.
 
 ## 关联
 
-- 设计：[`docs/arch/plugin-kernel-m2/design.md`](../arch/plugin-kernel-m2/design.md)
-- 上下文：[`docs/arch/plugin-kernel/context.md`](../arch/plugin-kernel/context.md) §9
 - 前置：[ADR-0082](0082-plugin-kernel-minimal-cordis.md)（内核 M1）、
   [ADR-0021](0021-plugin-seam-without-hook-system.md)（`ToolPlugin`；本 ADR 实现后 supersede 其决策 3）

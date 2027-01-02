@@ -10,7 +10,7 @@ accepted（2026-10-25）
 
 ## 背景
 
-- **模型名只有一个来源**：该端点的 `/v1/models` 目录（`docs/arch/coding-agent-tui/final.md`
+- **模型名只有一个来源**：该端点的 `/v1/models` 目录（
   的 M4）。启动期这条同步拉取是「用户没点名模型」时唯一可能等网络的路径。
 - **「有凭证、无模型名」是合法的持久化状态**：`/login` 拉不到目录时只存凭证、模型名留空
   （`capabilities.rs::login`），并告诉用户稍后用 `/model` 点名。
@@ -82,7 +82,7 @@ accepted（2026-10-25）
 
 ## 参考
 
-- As-built：[`docs/arch/coding-agent-tui/final.md`](../arch/coding-agent-tui/final.md) §7、§8.2 M4
+- As-built： §7、§8.2 M4
 - 模型名唯一来源的历史决策：commit `4e94239`（feat(model): 删掉写死的模型名）
 - `/login` 在拿不到目录时只存凭证：`apps/ys-agent/src/capabilities.rs::login`
 - 无模型运行时语义：`crates/ys-runtime/src/agent.rs`

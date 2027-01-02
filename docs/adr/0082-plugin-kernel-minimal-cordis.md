@@ -18,8 +18,7 @@ accepted（2026-12-19；同日第二版，按用户「要考虑最终要做成�
   `(String, TypeId)`、状态机四态、观察监听器同步 `Fn(&T)`、`Next` 无契约），用户指出这会
   **后面再改**。本版按终局定型：`inject() -> Inject`、服务键 `(ScopeId, 名字)` + 类型闸门、
   `FiberState` 六态 + `inertia` + `ready()`、事件按名字绑定契约、观察监听器 async。
-- 完整上下文与 milestone：[`docs/arch/plugin-kernel/context.md`](../arch/plugin-kernel/context.md)；
-  三候选对比与逐条否决：[`design.md`](../arch/plugin-kernel/design.md) §8。
+- 完整上下文与 milestone
 
 ## 方案对比
 
@@ -80,14 +79,12 @@ accepted（2026-12-19；同日第二版，按用户「要考虑最终要做成�
   M4 配置驱动与进程外插件、自改进回路。M2 落地后才写新 ADR supersede ADR-0021 决策 3。
 - 明确不做：动态库/HMR、MCP 式运行期工具发现、通用 hook 系统（ADR-0014）、`ToolResult.details`
   （ADR-0021 决策 2）、`RuntimeContext` 具名字段替换（context.md §8）。
-- **review 修订（2026-12-19）**：按 [`arch-validate` 报告](../arch/plugin-kernel/review.md) I1–I6 已
+- **review 修订（2026-12-19）**：按 arch-validate` 报告 I1–I6 已
   回填——`App::new() -> Result<Self>`（本次永不返回 `Err`，`#[expect(unnecessary_wraps)]`）、
   根 fiber 存在（D8）、锁序成文（D9）、`ready()` 单等待者与 `emit` 失败丢弃、补 `PluginFailed`、
   删 `ContextInner.parent`、M8 改为「shutdown 撤销完整性」并新增 M9 锁序；§5 删「每轮热路径增量」列。
 
 ## 关联
 
-- [design.md](../arch/plugin-kernel/design.md)
-- [context.md](../arch/plugin-kernel/context.md)
 - [ADR-0014](./0014-follow-up-without-hook-system.md)
 - [ADR-0021](./0021-plugin-seam-without-hook-system.md)

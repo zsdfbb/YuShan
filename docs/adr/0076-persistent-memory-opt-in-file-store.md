@@ -6,9 +6,9 @@
 
 ## Status
 
-accepted（2026-11-28）· 上游：`docs/arch/persistent-memory/context.md`（需求/约束/Q1–Q9）、
-[`design.md`](../arch/persistent-memory/design.md)（三候选融合 + 全部实测成本）、
-[`research.md`](../arch/persistent-memory/research.md)（Codex / Claude Code 2.1.183 / CodeWhale 源码直读）。
+accepted（2026-11-28）· 上游：（需求/约束/Q1–Q9）
+（三候选融合 + 全部实测成本）
+（Codex / Claude Code 2.1.183 / CodeWhale 源码直读）。
 **未实现** —— 本 ADR 记录设计裁决，落地另起 exec plan。
 
 ## 背景
@@ -17,7 +17,7 @@ accepted（2026-11-28）· 上游：`docs/arch/persistent-memory/context.md`（�
   但都不补这一格：`AGENTS.md` 只读（模型没有机制被促使去写）、skill 目录只在启动期扫一次
   （会话中途新写看不见）、会话 JSONL 是孤岛（本机 94 个会话 / 18 MB 无召回路径）。
 - **靠「已有东西够用」不成立**：三者的共同缺口是**没有召回路径**，不是没有存储。
-- **最硬的约束是前缀缓存**（`docs/arch/prompt-delivery/notes.md:22-38`）：注入到 `messages`
+- **最硬的约束是前缀缓存**：注入到 `messages`
   尾部不命中缓存、比常驻稳定前缀贵约 10×。三家同类实现都证实这条 —— 它们常驻的永远是
   上界明确的小块（Codex ≤2 500 token / CC ≤200 行索引 / CW 32 条 12 KB）。
 - **Q9 比 Q1 更承重**：记忆写歪会**跨会话放大**，且失败是**静默**的 —— 下个会话它读起来
@@ -27,7 +27,7 @@ accepted（2026-11-28）· 上游：`docs/arch/persistent-memory/context.md`（�
 ## Considered Options
 
 三个候选由三个独立 subagent 在**互不可见**的条件下产出（同一 `context.md` + `research.md` +
-同 8 条硬约束），完整内容内嵌在 [`design.md`](../arch/persistent-memory/design.md) §3。
+同 8 条硬约束），完整内容内嵌在 §3。
 
 | 候选 | 形态 | 采纳情况 |
 |---|---|---|
@@ -164,7 +164,7 @@ enum MemoryOp { Add { id, text }, Revise { id, text }, Retire { id } }
 
 ### 6. opt-in，默认关闭
 
-默认 `remember` **不进工具表**。工具表进程级（`docs/arch/execution-efficiency/context.md:212`）
+默认 `remember` **不进工具表**。工具表进程级
 ⇒ 打开需重启。理由：写歪的记忆跨会话**静默**放大是本需求唯一天然不可逆的风险，先让人选择。
 成本是「用户不知道有这功能」⇒ 启动期一条提示（走 `toolset::build_tools` 的降级提示通道，
 `toolset.rs:160-167`，`crux`：模块自己不 print）。

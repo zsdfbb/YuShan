@@ -3,7 +3,7 @@
 //! 与 [`crate::macos::config`] 同构：**无条件编译**，Linux / macOS 的 CI 也能单测。
 //! 配置面与 Linux / macOS 双向互斥（`create_sandbox_impl` 负责判）。
 //!
-//! 权威设计：`docs/arch/windows-sandbox/design.md` §2。
+//! 决策：`docs/adr/0103-windows-sandbox-backend.md`。
 
 use std::path::{Path, PathBuf};
 

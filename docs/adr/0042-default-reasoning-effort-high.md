@@ -42,4 +42,4 @@ accepted（2026-10-17）
 - `apps/ys-agent/src/main.rs` — provider 能力门控与 `run_start`
 - `adapters/model-openai-compatible/src/request.rs` — wire 字段
 - `adapters/model-openai-compatible/src/compat.rs` — provider 能力声明
-- `docs/arch/explore-speed/cost-model.md` §8.5 — 真实 A/B 口径
+- §8.5 — 真实 A/B 口径

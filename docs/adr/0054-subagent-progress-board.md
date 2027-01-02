@@ -10,8 +10,6 @@ append）；⑦ 可选只读工具 `subagent_status`，**无 wait 语义**。
 ## Status
 
 accepted (partial)（2026-10-25；决策 ⑤ 已由 [ADR-0065](0065-subagent-send-and-auto-turn.md) 落地，其余不做 —— 需求已由 [ADR-0075](0075-tui-right-panel.md) 右侧栏以更小形态满足）（设计见
-[`subagent-progress/design.md`](../arch/subagent-progress/design.md)，
-现状基线见 [`context.md`](../arch/subagent-progress/context.md)）
 
 > **落地状态**：决策 ⑤（句柄全局唯一）**已落地** —— 句柄现为 `sa{turn}.{n}`
 > （`apps/ys-agent/src/subagent.rs` 的 `subagent_handle`），见 ADR-0065 决策 5。
@@ -27,8 +25,8 @@ accepted (partial)（2026-10-25；决策 ⑤ 已由 [ADR-0065](0065-subagent-sen
 > **代码零行**。
 >
 > 全仓 grep `SubagentBoard` / `ProgressTap` / `SubagentProgress` **均无命中**。
-> 施工前先看 [`subagent-continuation/review.md`](../arch/subagent-continuation/review.md)
-> 与 [`design.md`](../arch/subagent-continuation/design.md) §7（它们解释了为什么降级到
+> 施工前先看
+> 与 §7（它们解释了为什么降级到
 > P1/P2）。
 >
 > 另：上文「本轮落地范围只包含 ADR-0055 所必需的那一部分」一句的**前提已变** ——
@@ -152,7 +150,7 @@ drain 有**两个**调用点（缺一不可）：
 `subagent_status(handle?: string)` 返回每个派发一行；`is_concurrency_safe() == true`
 （与 `read` / `grep` 同类，走 Step 9 并行准入）。
 
-**为什么不带 `wait`**：`bash_poll` 的死因写在 `docs/arch/bg-notify/design.md` §1 ——
+**为什么不带 `wait`**：`bash_poll` 的死因写在 §1 ——
 16 次启动 / 68 次 poll / 54 次（79%）返回零新信息 / 单句柄 24 次。带 wait 的查询工具必然退化
 成轮询。本工具**不承担完成通知**（那是推送的活），只在模型「确实要判断现在能不能换任务」时回答一次。
 
@@ -231,7 +229,6 @@ drain 有**两个**调用点（缺一不可）：
 - [ADR-0022](0022-subagent-dispatch.md) — subagent 派发形态（子事件不进父流）
 - [ADR-0029](0029-subagent-landing-decisions.md) — 落地裁定（§3.4 增量落盘）
 - [ADR-0044](0044-subagent-observability-and-debug-defaults.md) — 失败诊断与转录口径
-- [`subagent-progress/design.md`](../arch/subagent-progress/design.md) — 分刀与验收
-- [`bg-notify/design.md`](../arch/bg-notify/design.md) §1 — 为什么查询工具不能带 wait
+- §1 — 为什么查询工具不能带 wait
 - `apps/ys-agent/src/subagent.rs` / `subagent_board.rs` / `app_loop.rs`
 - `crates/ys-tui-coding/src/{draw,app,view}.rs`

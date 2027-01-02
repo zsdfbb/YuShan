@@ -2,7 +2,7 @@
 
 ## 状态
 
-已采纳（2026-12-02），替换 `docs/arch/weixin-channel/design.md` §8 的 D6。
+已采纳（2026-12-02），替换 §8 的 D6。
 
 ## 背景
 
@@ -10,14 +10,14 @@ D6 原定「`state.json` 无 `allowed_users` ⇒ 拒绝所有消息」，理由�
 「能给 bot 发消息 = 能在本机执行命令」。这在多用户共享一个 bot 时成立。
 
 但实际部署形态是**单用户私有 ClawBot**：协议上每个 ClawBot 绑定一个微信用户、
-只能连一个 agent 实例（`docs/arch/weixin-channel/design.md` R9）。能给它发消息的
+只能连一个 agent 实例（ R9）。能给它发消息的
 本来就只有绑定的那个人。默认全拒在这个形态下拦不住任何人，只制造了两个问题：
 
 1. **首次使用死锁**。`login` 只写 `bot_token` / `ilink_user_id` / `base_url`，
    不碰 `allowed_users`；白名单因此为空，用户发的第一条消息必被拒。
    而被拒提示（`REPLY_DENIED`）既不给自己的 `from_user_id`，也不给命令，
    用户唯一能查到 id 的途径是读 `bridge.log` —— 没有任何文档提过这一点。
-   评审 A3（`docs/arch/weixin-channel/review.md`）预警过这个死锁，
+ 评审 A3预警过这个死锁
    D6 自己写的「拒绝提示必须给出路」也没实现。
 
 2. **白名单填什么不可知**。协议里没有微信号 / 昵称 / 别名字段

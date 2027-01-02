@@ -2,7 +2,7 @@
 
 - 日期：2026-12-24
 - 状态：已采纳（M2.5）
-- 相关：[ADR-0087](0087-plugin-m2-assembly-surface.md)、[ADR-0088](0088-toolplugin-and-ys-plugin-coexist.md)、[`docs/arch/plugin-kernel/final.md`](../arch/plugin-kernel/final.md)
+- 相关：[ADR-0087](0087-plugin-m2-assembly-surface.md)、[ADR-0088](0088-toolplugin-and-ys-plugin-coexist.md)
 
 ## 背景
 

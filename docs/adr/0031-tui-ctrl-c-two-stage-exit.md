@@ -58,7 +58,7 @@ accepted（2026-10-10）
 
 ## 参考
 
-- As-built 形态与微决策表：[`docs/arch/coding-agent-tui/final.md`](../arch/coding-agent-tui/final.md) §2、§8.2 M17
+- As-built 形态与微决策表： §2、§8.2 M17
 - 取消语义：[`0013-cancel-token-removal-boundary-source.md`](0013-cancel-token-removal-boundary-source.md)、
   [`0008-agent-cancel-handle.md`](0008-agent-cancel-handle.md)
 - 模型调用超时/重试与「退避不可中止」：[`0028-model-call-retry-and-timeout.md`](0028-model-call-retry-and-timeout.md)

@@ -2,8 +2,7 @@
 
 ## Status
 
-accepted ｜ 设计：[`docs/arch/permission-immutability-and-friction/design.md`](../arch/permission-immutability-and-friction/design.md) ｜
-上下文：[`context.md`](../arch/permission-immutability-and-friction/context.md) ｜
+accepted ｜ 设计： ｜
 最高原则：[`docs/principles.md`](../principles.md) P1 ｜
 后被 [`0102`](0102-all-tools-via-sandboxed-subprocess.md) 接续（那份管「文件工具怎么进沙箱」）
 
@@ -66,7 +65,7 @@ workspace = 权限配置 + 工作目录 + 其余会话归属，其中**只有工
 - **代价**：主仓会话写得到树（边界没变，仍是仓库根 —— 但旧文档「树在主仓外、主仓写不到」的前提作废）；
   要补过滤面；旧树（在 `~/.yushan/worktrees`）不自动迁移。
 - **要回写**：`ADR-0097`（`/cd` 语义）、`ADR-0100`（`worktree` 入参的写根切换）、
-  `docs/arch/session-cwd-switch/`、`docs/arch/pr-review-workflow/`（树在主仓外 / 合入靠把手）。
+、（树在主仓外 / 合入靠把手）。
 
 ## 被否决的方案
 

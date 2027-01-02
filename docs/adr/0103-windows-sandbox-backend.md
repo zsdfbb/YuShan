@@ -2,8 +2,6 @@
 
 - 状态：accepted
 - 日期：2026-12-26
-- 上下文：[`docs/arch/windows-sandbox/context.md`](../arch/windows-sandbox/context.md)
-- 设计：[`docs/arch/windows-sandbox/design.md`](../arch/windows-sandbox/design.md)
 - 前置：[ADR-0096](0096-security-as-optional-component.md)（Windows 后端另行立项）、[ADR-0080](0080-seabox-feature-isolation.md)（seabox 接入形态）
 
 ## 背景
@@ -17,10 +15,9 @@
 - `adapters/tools-basic/src/launch.rs:713-726` `build_config` 对第三平台 `bail!`
 
 四处一致 ⇒ Windows 上 `Exec` 降级直通 + 一行提示（`launch.rs:602` 的 `unavailable_hint`），
-已记入 `docs/arch/windows/final.md:116,219`。
 
 `docs/TODO.md:21` 把「无 Windows 沙箱」列为 Windows 适配的硬阻塞之一，并写明「要做先走 `arch-explore`」。
-本 ADR 是那份 arch-explore（`docs/arch/windows-sandbox/`）的决策记录。
+本 ADR 是那份 arch-explore的决策记录。
 
 ## 决策
 

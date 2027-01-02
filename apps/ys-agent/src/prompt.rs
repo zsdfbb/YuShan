@@ -1485,16 +1485,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(unique_dir_root(&cwd, "ctx_global_budget"));
     }
 
-    /// M9：上限是机制不是配置项。
+    /// M9：上限是机制不是配置项 —— `RawUserConfig` 里没有对应字段。
     #[test]
     fn budget_is_a_mechanism_not_a_config_key() {
         assert_eq!(PROJECT_CONTEXT_BUDGET_BYTES, 16384);
         let src = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/arch/config-toml/final.md"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/config.rs"),
         )
         .unwrap();
+        let (_, after) = src.split_once("struct RawUserConfig").unwrap();
+        let body = &after[..after.find('}').unwrap()];
         assert!(
-            !src.contains("project_context") && !src.contains("budget_bytes"),
+            !body.contains("project_context") && !body.contains("budget_bytes"),
             "上限不得进入 config.toml 键表"
         );
     }

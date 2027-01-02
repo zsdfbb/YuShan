@@ -2,12 +2,11 @@
 
 ## Status
 
-accepted ｜ 设计：[`docs/arch/knowledge-layers-gaps/design.md`](../arch/knowledge-layers-gaps/design.md) ｜
-上下文：[`context.md`](../arch/knowledge-layers-gaps/context.md)
+accepted ｜ 设计： ｜
 
 ## 背景
 
-顶层设计 `docs/arch/knowledge-layers/design.md` §10 的五个缺口已落地三个（`USER.md` 画像层、
+顶层设计 §10 的五个缺口已落地三个（`USER.md` 画像层
 `remember` 必填 `scope`、回合末自学习回路）。剩下两条 + 一条落点取向的连带项：
 
 1. **技能层（L3）只在启动时扫一次** —— 会话中途写的 `SKILL.md` 自己看不见
@@ -66,7 +65,7 @@ accepted ｜ 设计：[`docs/arch/knowledge-layers-gaps/design.md`](../arch/know
 - 新增一处可变状态（`CatalogueCell`）—— 这是 `design.md` §8 ①「系统提示字节运行期永不改」的
   唯一豁免口，且**只准放 catalogue**；靠 M1/M2/M3 三条不变量 + 既有
   `main_system_prompt_body_is_byte_stable`（`prompt.rs:1680`）一起守。
-- 顺带关掉 `docs/arch/session-cwd-switch/design.md` D6 的已知副作用（`/cd` 后新仓技能不可见）。
+- 顺带关掉 D6 的已知副作用（`/cd` 后新仓技能不可见）。
 - `fp_parent` 锚（`toolset.rs:923`）不受影响（工具面一字不改，M11 专门锁这条）。
 
 ## 被否决的候选

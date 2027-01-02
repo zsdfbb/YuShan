@@ -19,7 +19,7 @@
 
 ## Status
 
-accepted（2026-10-21，已实现：`ModelError::Cancelled` + 计划已归档）· 原 proposed（依据 `docs/arch/explore-speed/cost-model.md` 实测与 `docs/adr/0028` 决策 4 末条）
+accepted（2026-10-21，已实现：`ModelError::Cancelled` + 计划已归档）· 原 proposed（依据 实测与 `docs/adr/0028` 决策 4 末条）
 
 ## 背景
 
@@ -84,7 +84,7 @@ TUI 侧按 Enter → `submit`（`events.rs:296`）→ `dispatch` → `begin_loca
 
 ⇒ **TUI 侧反馈已经是「立即」的，无缺口。** 缺口在模型侧，且不在「首字节快慢」上，而在**轮数**上：
 
-`docs/arch/explore-speed/cost-model.md:154-170` 三次实测：`ttft` 9477ms（**≈ 80%**）/ `gen` 2286ms（19%）/ `tools` 104ms（1%）。
+ 三次实测：`ttft` 9477ms（**≈ 80%**）/ `gen` 2286ms（19%）/ `tools` 104ms（1%）。
 §6.1 逐轮 ttft：30 轮稳定 1.6–3.5s，**3 轮长尾（16.4s / 47.2s / 22.0s）合计 105s = 36% 墙钟**。
 §7 外部对照（同一 t4 提示）：codex 128s/≈6 轮 vs 我们 291s/**33 轮** ⇒ **墙钟差距的主因是轮数，不是单轮 ttft**。
 §8.5 推理强度 A/B：`high`（现行默认）墙钟中位 100.7s / 9 轮。
@@ -760,7 +760,7 @@ if ctx.boundary.is_some_and(|b| b.is_aborted()) { ... 收场 ... }
 - **不引入 tokio `CancellationToken`**（决策 10）。
 - **不改 `ModelEventSink` 的同步 `fn`**（硬约束）。
 - **不新增环境变量 / 配置项**（上限由既有 `model_timeout.idle_secs` 决定）。
-- **不碰轮数优化**（那是 `docs/arch/explore-speed` 的独立议题：轮数方差原因未查清，见 §11）。
+- **不碰轮数优化**（那是 的独立议题：轮数方差原因未查清，见 §11）。
 - **不给 6 个短时工具加轮询**（决策 7：轮询粒度放在 loop 侧的工具之间）。
 
 ## Considered Options
@@ -798,5 +798,5 @@ if ctx.boundary.is_some_and(|b| b.is_aborted()) { ... 收场 ... }
 - **ADR-0028** 决策 4 末条（「`Model::complete` 没有取消入参 ⇒ 退避期间 Ctrl+C 无效」）——
   本 ADR **正面解决**该缺口（退避的 `sleep` 同样在 `select!` 内 ⇒ 可被打断）。
 - **ADR-0031**（Ctrl-C 两段式）—— 保持不变；本 ADR 只给 Esc 补反馈，不动两段式语义。
-- **`docs/arch/explore-speed/cost-model.md`** —— 提供了 ttft / 轮数 / 长尾的实测依据；
+- **** —— 提供了 ttft / 轮数 / 长尾的实测依据
   **轮数优化不在本 ADR 范围**（§11 记载轮数方差原因未查清）。

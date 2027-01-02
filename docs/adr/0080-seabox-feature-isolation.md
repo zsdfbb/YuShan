@@ -2,8 +2,6 @@
 
 - 状态：accepted
 - 日期：2026-12-17
-- 设计：[`docs/arch/seabox-feature-isolation/design.md`](../arch/seabox-feature-isolation/design.md)
-- 上下文：[`docs/arch/seabox-feature-isolation/context.md`](../arch/seabox-feature-isolation/context.md)
 
 ## 背景
 

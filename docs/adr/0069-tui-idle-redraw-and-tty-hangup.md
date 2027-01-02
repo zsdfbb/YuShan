@@ -6,7 +6,7 @@ unix 下新增独立看守线程，终端挂断即恢复终端并退出进程 �
 
 ## Status
 
-accepted（2026-11-04）。as-built 见 `docs/arch/coding-agent-tui/final.md` §2；
+accepted（2026-11-04）。as-built 见 §2
 三信道 / 两线程拓扑不变（ADR-0013）。
 
 ## 背景
@@ -147,5 +147,5 @@ macOS 实测：**未请求 `POLLIN` 时 `poll` 不上报 `POLLHUP`**。pty 关�
 - [ADR-0051](0051-tui-text-selection.md) — 贴边拖选的 `DRAG_TICK = 16 ms`（仍是本循环的输入周期）
 - [ADR-0067](0067-quiet-run-reading.md) — 状态行 `HH:MM` 与会话时长；其决策 2 中
   「每 50 ms 无条件重绘」的前提由本 ADR 取代
-- `docs/arch/coding-agent-tui/final.md` §2 — as-built 循环形状
+- §2 — as-built 循环形状
 - `docs/architecture.md` §2 — UI 线程节点描述

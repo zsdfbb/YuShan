@@ -4,11 +4,11 @@
 
 ## Status
 
-accepted（2026-09-19）· **修订（2026-09-19）**：并入 `arch-validate` 的 12 条发现处置（新增决策 12「删 ack」、13「实施分期」；修订决策 2/3/8/10）。完整报告见 `docs/arch/skills-and-compaction/review.md`。
+accepted（2026-09-19）· **修订（2026-09-19）**：并入 `arch-validate` 的 12 条发现处置（新增决策 12「删 ack」、13「实施分期」；修订决策 2/3/8/10）。
 
 ## 背景
 
-- 上游：`docs/arch/skills-and-compaction/context.md`（约束 + 决策 D1–D6）、`design-compaction.md`（融合方案 + 三候选对比）、`docs/arch/skills-and-compaction/` 的 pi / Codewhale 调研。
+- 上游：（约束 + 决策 D1–D6）、`design-compaction.md`（融合方案 + 三候选对比）、 的 pi / Codewhale 调研。
 - **压缩早已实现且在跑**（`crates/ys-loop/src/basic.rs:130-137` Step 4b）—— 本 ADR 不引入新机制，只加固既有的。`docs/extension-points.md:51` 已经把「自动压缩上下文」归入 **Compaction（回合内，已有）**。
 - **驱动本 ADR 的两个事实**：
   1. `context_window` **恒为 `128_000`**：`apps/ys-agent/src/main.rs::build_agent`（`:257-269`）**从不调 `.limits()`**，`ApiModel`（`provider.rs:26-27`）只解析 `id`，且无任何 env/文件入口。**用户跑 1M 上下文的模型，实际在 ≈111,616 token 就触发压缩**，其余 ~89 万 token 从未被使用；`/status` 还显示错的窗口值。
@@ -193,12 +193,11 @@ AgentEvent::ContextCompactionFailed { reason }
 - **最大遗留风险**：**估算器未与真实 usage 对账**，且它**不计 system prompt 与工具表**（系统性低估）。窗口可配之后固定低估量（几 k～十几 k）在 1M 下占比极小，但 **skills（D1）落地会再涨 ~9k，风险放大** ⇒ `TokenLedger` 应作为紧随其后的第二刀，**且在 D1 之前完成**。
 - **未验证**：`trigger > keep` 恒成立（D-1 退化不可能）、保留落在 1%~10% 带内、摘要调用确实命中缓存 —— 建议先用 `prototype` 跑通前两条（纯算术），K-1 的命中需真实 provider 才能验证。
 - **行为变更清单**（须进 PR 描述）：① 128k 下触发点 `111616 → 108800`、保留 `20000 → ~12800`（放弃「逐位等价」护栏）；② 压缩失败不再截断历史；③ **摘要从「一句话 prompt」换成结构化骨架 + 显式保留精确路径/命令/错误文本**（对齐 pi / Codewhale）；④ **删掉合成的 assistant ack 消息**（决策 12）—— 会话文件里不再出现非模型产出的 `I have the context summary. Continuing.`。
-- **评审修订（`arch-validate` 2026-09-19）**：本 ADR 已并入 12 条发现的处置 —— 新增 `tool_choice`（决策 10 / R1）、删 `summary_max_tokens`（R2）、触发点减输出预留（决策 2 / R4）、窗口解析键提到 `model`（决策 3 / R5）、压缩期加超时（决策 8 / R6）、摘要改为结构化（决策 2 末段 / D13）；R7/R9–R12 见 `docs/arch/skills-and-compaction/review.md`。
+- **评审修订（`arch-validate` 2026-09-19）**：本 ADR 已并入 12 条发现的处置 —— 新增 `tool_choice`（决策 10 / R1）、删 `summary_max_tokens`（R2）、触发点减输出预留（决策 2 / R4）、窗口解析键提到 `model`（决策 3 / R5）、压缩期加超时（决策 8 / R6）、摘要改为结构化（决策 2 末段 / D13）。
 
 ## 关联
 
-- [`docs/arch/skills-and-compaction/context.md`](../arch/skills-and-compaction/context.md) — 上游上下文与决策 D1–D6
-- [`docs/arch/skills-and-compaction/design-compaction.md`](../arch/skills-and-compaction/design-compaction.md) — 融合方案 + 三候选对比 + 测试计划
+- — 融合方案 + 三候选对比 + 测试计划
 - [ADR-0007](./0007-agent-public-api.md) — 新增 `Agent::set_context_window` 的依据
 - [ADR-0010](./0010-actor-model-agent-api-revision.md) — `Agent` 持「执行能力」（含 limits）
 - [ADR-0014](./0014-follow-up-without-hook-system.md) — 不建 hook、不为假想需求设计

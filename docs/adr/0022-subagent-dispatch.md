@@ -1,6 +1,6 @@
 # 0022 — Subagent 派发：窄能力注入（照 `Summarizer`），子事件不进父事件流
 
-给「主 agent 可派发 subagent 完成一些任务」定下形态 —— ① **派发能力走窄 trait 注入**（`ys-tool::SubagentRunner`，`&str` 进 / `SubagentOutcome` 出），经 `AgentPorts → RuntimeContext → ToolContext` 三跳送达工具，**形状与既有的 `Summarizer` 逐字同构**；② **子 agent 的事件不进父事件流**（由子 runner 的本地 `CollectingSink` 收集并写入转录）⇒ `Source` / `Envelope` / `AgentEvent` / 三个事件消费者**全部零改动**；③ **子工具表 = 父表去掉派发工具**，且派发工具**追加在末位**（结构上不可能递归 + 命中 prompt cache）；④ **结果 = 代码硬截断的摘要 + 失败诊断 + 落盘转录的绝对路径**（照 `webfetch` 惯用法），`stop_reason` **复用 `ys-core::StopReason`**；⑤ **取消用 `ChildBoundary` 只透传 `is_aborted`**；⑥ **子 usage 必须上卷进 `TurnStats`**；⑦ 顺带解掉一个**前置阻塞项**：`BasicLoop` 用 300s 包住每个 `tool.call` 且超时 drop future。决策依据含 **12 个同类软件的补充调研**（见 `docs/arch/subagent/research.md`）。失败诊断、转录和并行事件时序的现行契约见 [ADR-0044](./0044-subagent-observability-and-debug-defaults.md)。
+给「主 agent 可派发 subagent 完成一些任务」定下形态 —— ① **派发能力走窄 trait 注入**（`ys-tool::SubagentRunner`，`&str` 进 / `SubagentOutcome` 出），经 `AgentPorts → RuntimeContext → ToolContext` 三跳送达工具，**形状与既有的 `Summarizer` 逐字同构**；② **子 agent 的事件不进父事件流**（由子 runner 的本地 `CollectingSink` 收集并写入转录）⇒ `Source` / `Envelope` / `AgentEvent` / 三个事件消费者**全部零改动**；③ **子工具表 = 父表去掉派发工具**，且派发工具**追加在末位**（结构上不可能递归 + 命中 prompt cache）；④ **结果 = 代码硬截断的摘要 + 失败诊断 + 落盘转录的绝对路径**（照 `webfetch` 惯用法），`stop_reason` **复用 `ys-core::StopReason`**；⑤ **取消用 `ChildBoundary` 只透传 `is_aborted`**；⑥ **子 usage 必须上卷进 `TurnStats`**；⑦ 顺带解掉一个**前置阻塞项**：`BasicLoop` 用 300s 包住每个 `tool.call` 且超时 drop future。决策依据含 **12 个同类软件的补充调研**。失败诊断、转录和并行事件时序的现行契约见 [ADR-0044](./0044-subagent-observability-and-debug-defaults.md)。
 
 >
 > ⚠️ **成本数字待重算**：本文的固定开销实测值（子 system ~18,100、每轮 ~24,630）是**在 `CLAUDE.md` 仍被加载时**量的。
@@ -298,4 +298,4 @@ pub max_parallel_tools: usize,                     // 建议默认 4
   4. 父子同时改同一文件无人管（本仓无 branch/worktree）—— 同类软件的并行事故最集中于此，是并行能力明确接受的写冲突风险；
   5. **子 agent 的 `edit`/`write` 直落用户工作区**（本仓不做沙箱）—— 决策 10 的只读选项正是为此留的口子。
 - **三项裁决已定**（用户 2026-09-23）：① 子表**可写**（能力 = 创建时给它的工具表）；② **支持并行**；③ 工具名 = **`subagent`**。见 `design.md` §8 裁决记录。
-- 设计与成本模型（含 back-of-envelope）：`docs/arch/subagent/design.md`；**12 项目补充调研**：同目录 `research.md`；上下文与四点澄清：同目录 `context.md`。
+- 设计与成本模型（含 back-of-envelope）：；**12 项目补充调研**：同目录 `research.md`；上下文与四点澄清：同目录 `context.md`。

@@ -111,7 +111,7 @@ skip = max(skip, cell_width) - 1;   // 少了 max 就会丢续格，CJK 每个�
   那要动 `layout` / `draw` 的渲染路径，本轮不做。
 - **选区不跨 resize 存活**：宽度变则坐标系换掉，无映射可救。松手后 resize 无害。
 - **拷出的是纯文本，不是 Markdown 原文**：`styles.rs` 刻意把 `#` / ``` ``` `` / alert emoji
-  置空（`docs/arch/tui-markdown-render/design.md` §2.8），屏幕字形本就没有这些标记。
+ 置空（ §2.8），屏幕字形本就没有这些标记。
   需要 Markdown 原文走 `/copy`（它取 `TranscriptLine::Assistant(String)` 的原始字符串）。
   **两者互补，`/copy` 不因此变成死命令。**
 - **复制上限 256 KB**：OSC 52 载荷多数终端约 100 KB 封顶。超限不复制、留一行提示，
@@ -164,7 +164,6 @@ skip = max(skip, cell_width) - 1;   // 少了 max 就会丢续格，CJK 每个�
   **拖拽（本条）**；点击 / 悬停 / 可配快捷键仍砍。
 - **改口 [ADR-0050](0050-tui-mouse-wheel-scroll.md) 的「代价」段**：那里写用户须 `⇧`+拖选或
   `/copy`；落地后裸拖选即可，`⇧` 反而成为「让回终端原生选择」的开关。
-- **`docs/arch/tui-markdown-render/design.md` §2.8「拷贝友好」**：四条字形决定仍有效 ——
+- ** §2.8「拷贝友好」**：四条字形决定仍有效 ——
   应用内选区不引字形过滤，拷出仍是屏幕所见。
-- **`docs/arch/coding-agent-tui/final.md`** §18.4（键位）/ §18.6（已知缺口）需回写。
-- 设计与候选对比见 `docs/arch/tui-text-selection/{context,design}.md`。
+- **** §18.4（键位）/ §18.6（已知缺口）需回写。

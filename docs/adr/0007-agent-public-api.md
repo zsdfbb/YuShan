@@ -4,9 +4,8 @@ date: 2026-09-08
 status: accepted
 ---
 
-## Context
-
-`apps/ys-agent` TUI 改进（`docs/arch/tui-resident-status/`）需要在 banner/footer 展示：
+## 背景
+`apps/ys-agent` TUI 改进需要在 banner/footer 展示
 
 - 工具列表（用户想知道 agent 有什么能力）
 - Context window size（未来要展示 context % 占比）
@@ -107,6 +106,4 @@ Agent 私有字段（`registry` / `cancel` / `limits`）无法直接访问，需
 
 ## Related
 
-- `docs/arch/tui-resident-status/design.md` §解耦评估
-- `docs/arch/tui-resident-status/adr-tui-resident-status.md` §决策 4
-- `docs/arch/tui-resident-status/review.md` §R1/R2 修正（`Vec<String>` 而非 `Vec<&'static str>`）
+- §R1/R2 修正（`Vec<String>` 而非 `Vec<&'static str>`）

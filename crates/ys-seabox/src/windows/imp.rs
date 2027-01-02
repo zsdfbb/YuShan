@@ -3,7 +3,7 @@
 //! 整模块由 `crates/ys-seabox/src/windows/mod.rs` 的 `#[cfg(target_os = "windows")]` 门控
 //!（本文件内**不再**写 `#![cfg]`）。
 //!
-//! 权威设计：`docs/arch/windows-sandbox/design.md`；决策：`docs/adr/0103-windows-sandbox-backend.md`。
+//! 决策：`docs/adr/0103-windows-sandbox-backend.md`。
 //!
 //! # 施加机制
 //!

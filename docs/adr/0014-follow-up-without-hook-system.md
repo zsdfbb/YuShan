@@ -17,14 +17,14 @@ accepted（2026-09-15）
 - 提出的**真实需求**：git 提交后自动起一轮同步文档 —— 提示词 / 工作流都靠模型自觉，**不强制**，
   故触发必须是代码。
 - 评估过的「未来理由」，两条都不成立：
-  - **「投资 agent 将来要 hook」**：仓库里只有方向、**无需求文档**，且 `docs/arch/gap-closure/context.md:216`
+ - **「投资 agent 将来要 hook」**：仓库里只有方向、**无需求文档**，且
     自己写明「**本轮不做**：投资 agent 等 Runtime 成熟后再组装」。且它想要的多半是**事件**
     （如 `ReportGenerated { path }`），**不是 hook**。
   - **「自动压缩」**：在**回合之内**且**已实现**（`basic.rs:130-137`）——既不是 hook，也不是 follow-up。
 
 ## 决策
 
-1. **只做 follow-up**（见 `docs/arch/follow-up/design-plan.md`）：检测 HEAD 前后变化 →
+1. **只做 follow-up**：检测 HEAD 前后变化 →
    `app_loop` 在回合结束后起一轮「同步文档」；带防套娃 / 开关 / 上限三样护栏。
 2. **不建 hook 系统**。`design.md` §6 保持有效，但**有意推迟**。
 
@@ -52,7 +52,7 @@ accepted（2026-09-15）
   > `apps/ys-agent/src/capabilities.rs:230` 的 `pub async fn compact(...)` 走真压缩
   > （摘要 + 保留尾部），并由 4 个测试钉住核心不变量（变小且含摘要 / 无 model 一行提示 /
   > 失败不动 session 一字节 / 太少消息不改）。`Wiring` 也不再暴露 `clear_session`。
-  > 详见 `docs/arch/compaction/final.md` §8 [已关闭] 与 commit `dc5277d`。
+ > 详见 §8 [已关闭] 与 commit `dc5277d`。
 - **将来若做 hook 系统**，两条约束已探明（勿重蹈）：
   1. 落点 **`ys-component`**（`RuntimeContext` 所在）；
   2. 签名**只用 `ys-core` / `ys-model` 类型**，**绝不用 `ys-loop` 类型**（否则依赖环）。

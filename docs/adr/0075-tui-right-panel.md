@@ -5,12 +5,10 @@
 **相关**：ADR-0054（subagent 可观测层，未落地 —— 本 ADR 是其严格子集）、
 ADR-0022（窄 trait / 子事件不进父流）、ADR-0014（不建 hook 系统）、
 ADR-0021（只留 `ToolPlugin` 装配缝）、ADR-0073（空闲期不引入周期工作）
-**设计**：[`docs/arch/tui-right-panel/design.md`](../arch/tui-right-panel/design.md)
 
 ---
 
-## 上下文
-
+## 背景
 需求：TUI 右侧展示 subagent 工作状态与 todo 清单（两栏）。已澄清的边界（见 `context.md`）：
 固定宽度、**默认隐藏 + 手动打开**、开关**不跨重启**、两栏各占 50% 高、空态框常驻、
 本轮不展示 harness 状态、subagent 只要「谁在跑 + 主题」、主题取派发工具入参的 `description`。
@@ -182,7 +180,5 @@ fn spawn(
 
 ## 关联
 
-- [`design.md`](../arch/tui-right-panel/design.md) —— 完整设计（含候选内嵌与测试矩阵）
-- [`context.md`](../arch/tui-right-panel/context.md) —— 需求上下文与场景表
 - `docs/adr/0054` —— subagent 可观测层（本 ADR 是其严格下游子集）
-- `docs/arch/long-horizon-todo/design.md` §7.1 —— `TodoStore` 真值层
+- §7.1 —— `TodoStore` 真值层

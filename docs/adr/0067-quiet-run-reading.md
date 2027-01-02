@@ -8,8 +8,8 @@
 ## Status
 
 accepted（2026-11-02）。取代 ADR-0062 决策 1 的**出口部分**（度量口径与 `run_reading`
-记录不变）。as-built 见 `docs/arch/task-latency-levers/final.md`「四个出口」与
-`docs/arch/usage-observability/final.md`「回合级读数记录」。
+记录不变）。as-built 见 「四个出口」与
+「回合级读数记录」。
 
 **后续变更**：§2 表格里的 `Resume with --resume` 一行已随该提示本身下线（见
 `docs/architecture.md` §12「默认新会话」）。TTY 门控本身不变。
@@ -111,6 +111,6 @@ TTY 门控本身由 `main.rs` 的 `exit_line_is_silent_when_stderr_is_not_human_
 
 - [ADR-0062](0062-task-latency-levers.md) — 度量口径与 `run_reading` 记录（本 ADR 只改出口）
 - [ADR-0061](0061-usage-buckets-and-attribution.md) — 用量口径与归因
-- `docs/arch/task-latency-levers/final.md` — 四个出口的 as-built
-- `docs/arch/usage-observability/final.md` — `run_reading` 的载荷与消费者
+- — 四个出口的 as-built
+- — `run_reading` 的载荷与消费者
 - `docs/architecture.md` §13 — 输出与诊断三分

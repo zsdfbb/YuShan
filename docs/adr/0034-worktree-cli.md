@@ -2,12 +2,11 @@
 
 ## 状态
 
-accepted（2026-10-12，已实现：见 `docs/arch/worktree/final.md`）
+accepted（2026-10-12，已实现）
 
-## 上下文
-
+## 背景
 并行 subagent 写同一棵树是本仓长期记录的**已知缺口**：ADR-0022 / ADR-0029 与
-`docs/arch/coding-agent-tui/final.md:629` 都写「**本仓无 branch/worktree、无沙箱** ⇒ 只能靠提示词
+ 都写「**本仓无 branch/worktree、无沙箱** ⇒ 只能靠提示词
 约束『写目标不相交』」。
 
 用户为「补上 worktree」逐轮裁定，最终口径：
@@ -95,7 +94,6 @@ accepted（2026-10-12，已实现：见 `docs/arch/worktree/final.md`）
    `app_loop::WorktreeHandle`（照 `SessionPathHandle` 范式）承载，`main` 在 `rt.shutdown_timeout`
    之后读。会话内 `/resume` 换工作区**不是**「工具或斜杠命令式中途切换」（仍走既有 `/resume`
    命令、仍在回合边界重建 Agent），故与下条「明确否决」不冲突。详见
-   [`docs/arch/worktree/design.md`](../arch/worktree/design.md) §5.3-k。
 
 ### 明确否决
 
@@ -140,7 +138,7 @@ accepted（2026-10-12，已实现：见 `docs/arch/worktree/final.md`）
 - **清理成本转嫁给用户**：不自动回收 ⇒ 须把落点约定文档化，并明确「分支永不自动删」。
 - `list`/`remove` 是薄包装 ⇒ git 版本过低/行为差异时，错误信息来自 git。
 
-## 质量分析后的修订（`docs/arch/worktree/review.md`）
+## 质量分析后的修订
 
 | review 风险 | 处置 |
 |---|---|
@@ -155,7 +153,5 @@ accepted（2026-10-12，已实现：见 `docs/arch/worktree/final.md`）
 
 ## 关联
 
-- 设计：[`docs/arch/worktree/design.md`](../arch/worktree/design.md)
-- 上下文：[`docs/arch/worktree/context.md`](../arch/worktree/context.md)
 - 前序缺口：[ADR-0022](./0022-subagent-dispatch.md) / [ADR-0029](./0029-subagent-landing-decisions.md)
 - 边界先例：[ADR-0021](./0021-plugin-seam-without-hook-system.md)（挂载点边界）

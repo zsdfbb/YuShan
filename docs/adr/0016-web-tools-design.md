@@ -21,12 +21,12 @@ accepted（2026-09-17）· **修订（2026-09-18）**：Firecrawl 由「keyless�
 · **修订（2026-12-21）**：搜索链新增 **元宝搜索（腾讯云 SearchPro）**（`Kind::Yuanbao`，`TABLE` 末行，链序
 `tavily → deepseek → yuanbao`；配置键 `yuanbao_key`，仅配置时进链）。接入用**服务 API KEY 方式**（`api.wsa.cloud.tencent.com`
 + `Bearer`），**不接**标准 TC3 签名方式（需新增 `hmac`/`sha2` 依赖）；映射 `Response.Pages` 字符串数组（二次 JSON 解析），
-`passage` 优先回退 `content`，`Cnt` 按合法档 `10/20/30/40/50` 向上取。见「决策 2」与 `docs/arch/tools-web/final.md`。
+`passage` 优先回退 `content`，`Cnt` 按合法档 `10/20/30/40/50` 向上取。见「决策 2」与。
 
 ## 背景
 
-- 上游：`docs/arch/tools-web/context.md`（约束 + 已定决策）、`docs/arch/tools-web/design.md`（融合方案）、
-  `docs/arch/tools-align-pi/web-research.md`（四家同类实现调研）。
+- 上游：（约束 + 已定决策）、（融合方案）
+ （四家同类实现调研）。
 - 关键约束：**工具拿不到 `Model`**（`Tool::call` 只收 `ToolContext`）→ Claude Code 式「fetch 后交给小模型总结」
   **需要专门设计**（注入 `Arc<dyn Model>` + 重排装配顺序）。
 - 关键约束：`-p`/`--json` 下 `boundary` 恒为 `None`（**B2**）→ 超时是唯一刹车。
@@ -142,4 +142,4 @@ accepted（2026-09-17）· **修订（2026-09-18）**：Firecrawl 由「keyless�
   「未配置任何搜索后端」**不可达**：用户一句提示都没有，首次 `websearch` 撞上一个**他从没选过**的厂商的 401、链上无后备。
   这**正面违反本 ADR 自己那句「Firecrawl keyless 绝不能是唯一路径」**。**改为需 key（`YUSHAN_SEARCH_FIRECRAWL_KEY`），
   零配置链恢复为空**；该行归入「已配 key 的 provider」组，searxng 随之退到末位（见「决策 2」）。
-- 参考：`docs/arch/tools-web/design.md`（融合方案与对比矩阵）、`context.md`（约束）。
+- 参考：（融合方案与对比矩阵）、`context.md`（约束）。

@@ -5,11 +5,9 @@
 提议（2026-12-22）→ **v2 修订（同日，审核后）** → **已实现（2026-12-22）**
 
 > 修订内容：撤销初版决策 2（`MAX_CACHED_BYTES` 总量上限 + 逐出）；`Arc<[Line]>` 改 `Arc<Vec<Line>>`。
-> 依据：`docs/arch/memory-footprint/review.md` 的发现 1（逐出与共享 `Arc` 互相拆台）与发现 2（`Arc::from(Vec)` 多一次全量拷贝，实测 40 MB ≈ 2.1 ms）。
-> 实现报告：`docs/arch/memory-footprint/report.md`。
+> 依据： 的发现 1（逐出与共享 `Arc` 互相拆台）与发现 2（`Arc::from(Vec)` 多一次全量拷贝，实测 40 MB ≈ 2.1 ms）。
 
-## 上下文
-
+## 背景
 进程启动基线很小（`ys-agent --help` 峰值 RSS 实测 **7 MiB**，macOS `/usr/bin/time -l`），
 所以「启动慢/占内存」不是问题。问题在**长会话**：
 
@@ -47,7 +45,6 @@ web 逐 chunk 读到 5 MiB、`debug_log` 有界队列、TUI 输入历史 200 条
 1. **渲染产物唯一 owner 是 `RenderCache`**；槽位 `lines` 改 `Arc<Vec<Line<'static>>>`，
    `EntryMemo` 持同一 `Arc`（**不是**副本）。`draw.rs:1150` 的 `extend(...cloned())` 删除。
    键 `(槽下标, src.len(), width)`、`RENDER_THROTTLE = 100ms`、`forced` 语义**全部不动**
-   （`docs/arch/coding-agent-tui/final.md:531` 的 M14 不变量）。
    **必须是 `Arc<Vec<Line>>` 不是 `Arc<[Line]>`**：`Arc::from(Vec<T>)` 需重新分配并 memcpy
    （实测 40 MB ≈ 2.1 ms；`Arc::new(vec)` 为 0 ms）。
 2. **不加渲染产物的总量上限**（初版有，已撤销）：在决策 1 下，逐出槽位只把 `Arc` 引用计数

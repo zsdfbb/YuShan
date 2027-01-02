@@ -4,12 +4,10 @@
 **日期**：2026-11-10
 **相关**：ADR-0075（右侧双栏 —— 本 ADR 的直属上游，本文只记与它分歧的新增点）、
 ADR-0073（空闲期不引入周期工作）、ADR-0074（`/goal` 无 `update_goal` 工具）
-**设计**：[`docs/arch/tui-right-panel-third/design.md`](../arch/tui-right-panel-third/design.md)
 
 ---
 
-## 上下文
-
+## 背景
 右侧栏今天（as-built）是**两个框**：`Todo`（上 50%）、`Running`（下 50%），来源是
 `PanelView { todos, running }`（`crates/ys-tui-coding/src/view.rs:225`），切分在
 `draw_sidebar`（`crates/ys-tui-coding/src/draw.rs:540`）的 `Percentage(50) × 2`。
@@ -93,7 +91,5 @@ ADR-0073（空闲期不引入周期工作）、ADR-0074（`/goal` 无 `update_go
 
 ## 关联
 
-- [`docs/arch/tui-right-panel-third/design.md`](../arch/tui-right-panel-third/design.md)
-- [`docs/arch/tui-right-panel-third/context.md`](../arch/tui-right-panel-third/context.md)
 - [`docs/adr/0075-tui-right-panel.md`](0075-tui-right-panel.md)
 - [`docs/adr/0073-loop-time-driven-without-criterion.md`](0073-loop-time-driven-without-criterion.md) —— 空闲期不加周期工作（本 ADR 沿用它，故接受倒计时陈旧）

@@ -13,7 +13,7 @@ accepted（2026-10-03）
 
 - **需求**（原话）：「coding-agent 不要展示思考的过程，只展示具体轮次结果或者操作内容」；
   后续澄清限定为「**`<think>` 之类包裹的**思考过程」。
-- **实测三类 provider 的通道不同**（见 [`../arch/hide-inline-thinking/context.md`](../arch/hide-inline-thinking/context.md)）：
+- **实测三类 provider 的通道不同**
   DeepSeek / 小米 MiMo 用**独立字段** `reasoning_content`（适配器已处理）；
   **MiniMax-M3 走 `delta.content` 内联多段 `<think>`** —— 这是本仓库内有真凭实据的一例
   （`tmp/skill-probe/`，真实 `ys-agent --json` + 真实凭证）。内联标签因此被当作正文。
@@ -119,5 +119,3 @@ provider 启用（`!compat.has_reasoning_content`）。理由有三：
 - **新增文件** `adapters/model-openai-compatible/src/inline_thinking.rs`（~120 行 + 测试）；
   `draw.rs` 一行（D5）；`StreamAccumulator` 增一个字段与 `finish` 的 flush。
 - **`self.reasoning` 仍为只写不读**（既有遗留）；本设计不为它新增写入。
-- 方案对比矩阵与实施步骤：[`../arch/hide-inline-thinking/design.md`](../arch/hide-inline-thinking/design.md)；
-  需求上下文与实证：[`../arch/hide-inline-thinking/context.md`](../arch/hide-inline-thinking/context.md)。

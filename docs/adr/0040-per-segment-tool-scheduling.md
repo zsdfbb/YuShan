@@ -4,7 +4,6 @@
 
 accepted（2026-10-22）
 
-> 设计依据：[`docs/arch/explore-speed/design.md`](../arch/explore-speed/design.md) §3/§4
 > （该设计稿早已完成，本 ADR 是它的落地记录）。
 > 承接修订：[`ADR-0022`](./0022-subagent-dispatch.md) 决策 11/13/14 关于「批内每一个都安全才并行」的描述。
 
@@ -92,7 +91,5 @@ let parallel_ok = pending.len() > 1
 
 ## 关联
 
-- [`docs/arch/explore-speed/design.md`](../arch/explore-speed/design.md) —— 完整设计
-- [`docs/arch/session-latency/design.md`](../arch/session-latency/design.md) —— C5 条目
 - [`ADR-0022`](./0022-subagent-dispatch.md) —— 派发与并行的上游决策
 - `crates/ys-loop/src/basic.rs` 的 `split_segments()` 与 Step 9b

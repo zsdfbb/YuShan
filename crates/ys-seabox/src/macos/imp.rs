@@ -2,8 +2,6 @@
 //!
 //! 整模块由 `mod.rs` 侧的 `#[cfg(target_os = "macos")]` 门控（本文件内**不再**写 `#![cfg]`）。
 //!
-//! 权威设计：`docs/arch/macos-seatbelt/design.md` §9（两道安全闸门）、§10（拒绝归因）；
-//! 执行计划：`docs/exec-plans/macos-seatbelt.md` Task 10。
 //!
 //! # 施加机制
 //!

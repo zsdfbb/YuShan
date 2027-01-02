@@ -10,7 +10,7 @@
 ## Status
 
 accepted（2026-11-01；设计见
-[`subagent-async-convergence`](../arch/subagent-async-convergence/design-plan.md)）
+subagent-async-convergence）
 
 ## 背景
 

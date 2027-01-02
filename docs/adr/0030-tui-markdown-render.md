@@ -153,10 +153,7 @@ accepted（2026-10-09）
 
 ## 参考
 
-- 设计与调研：[`docs/arch/tui-markdown-render/design.md`](../arch/tui-markdown-render/design.md)、
-  [`context.md`](../arch/tui-markdown-render/context.md)、[`research.md`](../arch/tui-markdown-render/research.md)
-- 复核报告：[`docs/arch/tui-markdown-render/review.md`](../arch/tui-markdown-render/review.md)
   （本次修订的依据；四维判断 + 风险排序 + A1–A5/B1–B2）
-- 被反转的红线：[`docs/arch/gap-closure/context.md`](../arch/gap-closure/context.md)
+- 被反转的红线
 - 库：[joshka/tui-markdown](https://github.com/joshka/tui-markdown)（README 自述 PoC）、
   [ratatui BREAKING-CHANGES (v0.30)](https://raw.githubusercontent.com/ratatui/ratatui/main/BREAKING-CHANGES.md)

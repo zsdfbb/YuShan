@@ -4,7 +4,6 @@
 //! 不含任何 macOS-only 平台 API（不碰 `/dev/fd`、不碰 `/usr/bin/sandbox-exec`、
 //! 不碰 `Command`），因此 Linux CI 可完整单测（见 `docs/design-plans/macos-seatbelt.md` §3.1）。
 //!
-//! 权威定义：`docs/arch/macos-seatbelt/design.md` §4.0 / §4.1 / §4.2 / §4.4 / §4.6。
 //!
 //! 配置的形状是「预设 + 覆盖」：
 //!

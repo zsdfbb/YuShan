@@ -6,11 +6,9 @@ Agent 从"被调用的库"变为"自己转的循环"。其直接后果是：**�
 
 ## Status
 
-accepted（2026-09-14，已实现：见 `docs/arch/core-channel/final.md` §2.10 与 `apps/ys-agent/src/app_loop.rs`）
+accepted（2026-09-14，已实现：见 §2.10 与 `apps/ys-agent/src/app_loop.rs`）
 
 ## 背景
-
-`docs/arch/gap-closure/context.md` 本轮定下：
 
 - agent **自己转**（取消息 → 跑 → 再取），不是被 `run_turn()` 一次性驱动
 - **队列 = 会话 = 历史**（一条消息日志 + 一个"处理到哪了"的游标）
@@ -84,7 +82,7 @@ tool_names / context_window / cancel / cancel_handle
 - `Agent::run(inbox)` 与 `RunSummary` **已删除**。多回合 / followUp 的驱动语义上移到
   `apps/ys-agent/src/app_loop.rs`（`app_loop::run` 持 `Wiring` + `Agent`，逐条 `recv` `Request`、
   调 `run_turn`、转发事件）。
-- 原因：路线 B（拆 crate + 分线程 + 三信道，见 `docs/arch/coding-agent-tui/final.md`）让
+- 原因：路线 B（拆 crate + 分线程 + 三信道）让
   **回合边界在 app 侧**（`Request::Prompt` 到达即跑一回合），`Inbox` 连同其 two-vec / `Intent` /
   `QueueMode` 一并删除（见 ADR-0013）。
 - `-p` / `--json` 不再经 `Agent::run`：直接 `run_turn` + `begin_turn(1)`，一次运行恒为 turn 1。

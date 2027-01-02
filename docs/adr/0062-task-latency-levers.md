@@ -5,8 +5,7 @@
 
 ## Status
 
-accepted (partial)（2026-10-29；第一刀 A1–A7 已实现，见 `docs/arch/task-latency-levers/final.md`；第二刀 `batch` 未做）；A3 / A4 于 2026-10-30 按实测返工（见「实测后的修订」）。
-设计见 `docs/arch/task-latency-optimization/design.md`。
+accepted (partial)（2026-10-29；第一刀 A1–A7 已实现，见；第二刀 `batch` 未做）；A3 / A4 于 2026-10-30 按实测返工（见「实测后的修订」）。
 **出口已收窄**（2026-11-02，ADR-0067）：读数行只落 debug / bench，`-p` / `--json`
 与 TUI transcript 都不打印，TUI 状态行改为 locale 钟点 + 会话时长。
 
@@ -20,8 +19,7 @@ accepted (partial)（2026-10-29；第一刀 A1–A7 已实现，见 `docs/arch/t
   「外层调用数」不是完整口径；真正稀缺的是**跨轮依赖层**。
 - TTFT 在 20k–300k 输入之间几乎平坦（2.22→2.46 s），仅 >300k 跳到 3.20 s。
 - 跨 harness 对照：codex 128 s / ≈6 轮 vs 本仓 291 s / 33 轮；同模型另一 harness
-  90.4 s / 13 轮 vs 440.2 s / 21 轮（`docs/arch/explore-speed/cost-model.md:205-220`、
-  `docs/arch/execution-efficiency/context.md:122-132`）。
+ 90.4 s / 13 轮 vs 440.2 s / 21 轮（
 - 同类调研：三家的压缩触发都带绝对约束；Codewhale 有轮数 soft landing；
   **三家都没有 bash 查看器检测，也没有验证结果复用**。
 - 本仓 ADR-0039 的冗余 `cd` 回显最终被 `f6885fa`「执行前剥离」取代 ——
@@ -67,7 +65,7 @@ accepted (partial)（2026-10-29；第一刀 A1–A7 已实现，见 `docs/arch/t
 
 ### 4. 压缩收益按本机实测斜率计，不沿用 9 min
 
-`docs/arch/session-latency` 的 76.7 ms/1k 来自单会话、12k–96k 输入、缓存命中较低的场景；
+ 的 76.7 ms/1k 来自单会话、12k–96k 输入、缓存命中较低的场景
 本机 4,972 轮拟合 7.08 ms/1k，长会话分桶中位约 3.4 ms/1k，且 20k–300k 近乎平坦。
 压缩项净收益 **1.5–2.5 min**，主要价值在 token（−40%~−50%）与 >300k 的尾部。
 
@@ -163,7 +161,6 @@ accepted (partial)（2026-10-29；第一刀 A1–A7 已实现，见 `docs/arch/t
 
 首轮三臂基准（原始基线 / 本期改动 + 旧提示词 / 本期改动 + 新脚本指引，各提示 3 次）推翻了两项
 设计假设，完整数据见
-[`docs/arch/task-latency-first-knife/report.md`](../arch/task-latency-first-knife/report.md)。
 
 ### A4 原判据实测无效 ⇒ 改为累计 + `tpr` 过滤
 
@@ -224,9 +221,8 @@ accepted (partial)（2026-10-29；第一刀 A1–A7 已实现，见 `docs/arch/t
 
 ## 关联
 
-- [design.md](../arch/task-latency-optimization/design.md) — 详细设计与落点
-- [context.md](../arch/task-latency-optimization/context.md) — 杠杆清单 L1–L19
-- [review.md](../arch/task-latency-optimization/review.md) — 质量评审与 14 条发现
+- — 杠杆清单 L1–L19
+- — 质量评审与 14 条发现
 - [ADR-0027](0027-completion-check-and-round-budget.md) — 轮数上限与完工复核；A6 反转其
   「软警告本轮不做」一条
 - [ADR-0039](0039-bash-redundant-cd-fact-echo.md) — 结果注记的负面先例

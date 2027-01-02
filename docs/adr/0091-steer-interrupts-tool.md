@@ -5,7 +5,7 @@
 accepted（2026-12-22）—— 用户已确认选择「恢复」【2026-12-22】。
 推翻 [ADR-0064](0064-steer-does-not-interrupt.md) 决策 1；后者的「已接受的代价」不再成立。
 
-实现已落地，asm-built 见 [docs/arch/steer-interrupts-tool/final.md](../arch/steer-interrupts-tool/final.md)。
+实现已落地，
 
 ## 背景
 
@@ -75,5 +75,3 @@ commit `f8d34d5` 按 ADR-0064 把它删掉（净减 289 行）。ADR-0064 当时
   「`Compact` 仍等」保留。
 - [ADR-0052](./0052-compact-at-round-boundary.md) —— 决策 3（`Compact` 不打断）仍是活文档。
 - [ADR-0013](./0013-cancel-token-removal-boundary-source.md) —— `Boundary` 的出处。
-- 设计：[../arch/steer-interrupts-tool/design.md](../arch/steer-interrupts-tool/design.md)
-- 上下文：[../arch/steer-interrupts-tool/context.md](../arch/steer-interrupts-tool/context.md)

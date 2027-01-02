@@ -4,7 +4,6 @@
 - **日期**：2026-11-09
 - **推翻了**：[ADR-0072](0072-goal-todo-verification.md) 的部分决策
 - **相关**：[ADR-0041](0041-remove-completion-review-turn.md)、[ADR-0073](0073-loop-time-driven-without-criterion.md)
-- **设计**：[`docs/arch/goal-command/design.md`](../arch/goal-command/design.md)
 
 ## 背景
 

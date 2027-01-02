@@ -8,8 +8,7 @@
 
 ## Status
 
-accepted（2026-12-20，已实现：`roles::builtin("plan")`）· 原 proposed（设计见 [`docs/arch/main-agent-presets/design.md`](../arch/main-agent-presets/design.md)，
-需求见 [`context.md`](../arch/main-agent-presets/context.md)）
+accepted（2026-12-20，已实现：`roles::builtin("plan")`）· 原 proposed（设计见
 
 ## 背景
 
@@ -56,7 +55,6 @@ accepted（2026-12-20，已实现：`roles::builtin("plan")`）· 原 proposed�
    是 `Err`；`<available_agents>` 也只看磁盘 ⇒ 渲染字节不变。
 5. **TUI 恒显示主 agent**：状态行 `agent <name>` 段与 `/status` 的 `agent` 行改为**恒渲染**
    （`current: None` 时填 `general`）；同步反转测试锚 `draw.rs:2922`、`commands.rs:2682` 与
-   `docs/arch/custom-agents/final.md` N9。
 6. **`plan` 的 model / effort 继承**（`user > role > config`），不钉住。
 7. **不做**：~~`/plan` 命令~~（**2026-12-22 已补，见 [ADR-0090](0090-slash-plan.md)**）、模式方案
    （`ADR-0063` 仍 proposed）、磁盘角色 `sandbox` 键、`RoleCatalog`、收紧 `remember` / `todo` / `fetched` 落盘。
@@ -78,11 +76,8 @@ accepted（2026-12-20，已实现：`roles::builtin("plan")`）· 原 proposed�
 
 ## 关联
 
-- 设计：[`docs/arch/main-agent-presets/design.md`](../arch/main-agent-presets/design.md)
-- 上下文：[`docs/arch/main-agent-presets/context.md`](../arch/main-agent-presets/context.md)
 - 前序：[`0079-custom-agents-role-views-and-prefix-tail.md`](0079-custom-agents-role-views-and-prefix-tail.md)（角色机制建成的形状）
 - 被否的另一条线：[`0063-plan-mode.md`](0063-plan-mode.md)（`Plan | Yolo` 模式，已被本 ADR 取代）
-
 
 ## 修订（2026-12-21）：`plan` 的 `ro` 压过 `--no-sandbox`，取消 fail-closed
 
@@ -101,7 +96,6 @@ accepted（2026-12-20，已实现：`roles::builtin("plan")`）· 原 proposed�
 
 副作用：若本机没有 seabox / 关 `sandbox` feature，`plan` 仍可切，只读保证退化为「工具表 + 提示」，
 `bash` 不再被拦（提示里已明说）。
-
 
 ## 修订（2026-12-26）：`plan` 恢复派发子 agent，只读子表继承父允许集
 

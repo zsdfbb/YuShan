@@ -4,8 +4,7 @@
 
 已接受（2026-11-05）
 
-## 上下文
-
+## 背景
 `Model::complete` 取 `ModelRequest` 的**所有权**，而 `ys-loop` 的流中断重试循环必须复用同一份请求
 （`crates/ys-loop/src/basic.rs:830` 的 `request.clone()`）。`ModelRequest` 的 `Clone` 是派生实现 ⇒
 字段是 `Vec<Message>` 时，这一次 clone 就是整个消息历史深拷贝。默认
@@ -86,7 +85,6 @@
 
 ## 关联
 
-- [model-request-arc.md](../arch/model-request-arc/final.md) — **当前形态以它为准**
-- [2026-11-05-model-request-arc-report.md](../arch/model-request-arc/report.md) — 实测数据与变异验证
-- [docs/arch/model-request-arc/design-plan.md](../arch/model-request-arc/design-plan.md) — 设计计划
+- — **当前形态以它为准**
+- 2026-11-05-model-request-arc-report.md — 实测数据与变异验证
 - ADR-0070 — 会话写入的 append-only 路径（同一 `JsonlSession` 的另一条性能路径）

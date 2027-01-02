@@ -2,8 +2,6 @@
 
 - 状态：accepted
 - 日期：2026-11-05
-- 设计：[`docs/arch/custom-agents/design.md`](../arch/custom-agents/design.md)
-- 上下文：[`docs/arch/custom-agents/context.md`](../arch/custom-agents/context.md)
 
 ## 背景
 
@@ -32,7 +30,7 @@
 
 ### 为什么一份定义两个视图（而非两份定义）
 
-`docs/arch/subagent/design.md:647` 已裁定「**子 agent 的能力 = 创建时给它的工具表**」，并把「加第二个内置角色」判为「纯配置、不需要新机制」。⇒ 角色的身份就是那张表；主/子的差异（有无追加段、是否加载 project context、是否渲染 `<available_agents>`）全部由**运行位置**给出，定义里写不住也不需要写。若定义里分两段写，同一字段会出现两个真值且必然漂移。
+ 已裁定「**子 agent 的能力 = 创建时给它的工具表**」，并把「加第二个内置角色」判为「纯配置、不需要新机制」。⇒ 角色的身份就是那张表；主/子的差异（有无追加段、是否加载 project context、是否渲染 `<available_agents>`）全部由**运行位置**给出，定义里写不住也不需要写。若定义里分两段写，同一字段会出现两个真值且必然漂移。
 
 ### 为什么尾插而不是替换 head 首句
 
@@ -43,11 +41,11 @@
 | 替换 head 首句 | ≈0.1 k token（只有 cwd 段） | 整个 system ≈11.8 k + 全历史 |
 | **尾插（选中）** | ≈10.6 k token | system 尾段 ≈1.3 k + 全历史 |
 
-差 ≈10.6 k token / 次切换。固定前缀分项见 `docs/arch/task-latency-optimization/design.md:39-42`（**实测**：工具表 2.55 k、`AGENTS.md` 6.78 k、skill 1.3 k、基础提示 1.2 k）。
+差 ≈10.6 k token / 次切换。固定前缀分项见 （**实测**：工具表 2.55 k、`AGENTS.md` 6.78 k、skill 1.3 k、基础提示 1.2 k）。
 
 ⚠️ **必须坦白的边界**：尾插只省 system 自身那 10.6 k，**不省历史**。一次切换的真实成本仍是「尾段 + 全历史」。这正是「只在回合边界生效」+「Tab 是低频操作」这两条约束的成本正当性 —— **切换本身不便宜，便宜的是「每回合发送的前缀只有一份」**。
 
-外部先例：`tmp/deepseek-harness` 把子专属指令走 runtime-context 贡献而非 system 段，注释原话是 *"so the deployment's system prompt stays uniform across parents and children"*（`docs/arch/subagent/design.md:93` 引用）—— 同一个结论，不同落点：它选择把差异移出 system，我们选择把差异移到 system 的尾部。
+外部先例：`tmp/deepseek-harness` 把子专属指令走 runtime-context 贡献而非 system 段，注释原话是 *"so the deployment's system prompt stays uniform across parents and children"*（ 引用）—— 同一个结论，不同落点：它选择把差异移出 system，我们选择把差异移到 system 的尾部。
 
 ### 为什么角色清单不进 `ToolSpec`
 
@@ -74,7 +72,7 @@
 
 我在探索阶段曾建议 `disallow-tools` 为默认形态（与 explore 的「排除集之外全进」一致），此处**改判**：
 
-`reviewer` 写 `disallow-tools: write, edit`，将来新增 `patch` 工具 ⇒ reviewer **自动获得写能力**。这正是 Kimi issue #3128 的形态（`docs/arch/subagent/design.md:643`：「靠配置裁剪不如靠结构保证」）。`explore` 之所以能用排除语义，是因为它是**代码常量**而非用户配置。⇒ 用户侧一律允许集；缺省 = 全给（通用角色不必写 `tools`）。
+`reviewer` 写 `disallow-tools: write, edit`，将来新增 `patch` 工具 ⇒ reviewer **自动获得写能力**。这正是 Kimi issue #3128 的形态（：「靠配置裁剪不如靠结构保证」）。`explore` 之所以能用排除语义，是因为它是**代码常量**而非用户配置。⇒ 用户侧一律允许集；缺省 = 全给（通用角色不必写 `tools`）。
 
 ### 为什么保留名不可覆盖
 

@@ -4,8 +4,7 @@
 
 accepted（2026-12-21，M2 落地同日）
 
-## 上下文
-
+## 背景
 ADR-0021 决策 3 把「插件缝」定在 **`ys-tool::ToolPlugin`**：一个 `{ order, tools, prompts }` 的纯数据结构，
 装配方在 `toolset.rs` 的 `vec![]` 字面量里手写声明。它当时解决了「加一个工具要改 6 处连锁点」的问题。
 
@@ -31,7 +30,7 @@ M1（`crates/ys-plugin`，ADR-0082）落地后有了真正的插件内核：`Plu
 
 ## 决策
 
-选 **C（并存 + 桥接）**，实施见 [`docs/arch/plugin-kernel-m2/design.md`](../arch/plugin-kernel-m2/design.md)
+选 **C（并存 + 桥接）**，实施见
 与 [ADR-0087](0087-plugin-m2-assembly-surface.md)。
 
 1. **`ToolPlugin` 保留**（`crates/ys-tool/src/plugin.rs` 不动）—— 它是**工具贡献的类型**：
@@ -70,5 +69,3 @@ M1（`crates/ys-plugin`，ADR-0082）落地后有了真正的插件内核：`Plu
 - [ADR-0021](0021-plugin-seam-without-hook-system.md) — 本 ADR supersede 其**决策 3**（其余不变）
 - [ADR-0082](0082-plugin-kernel-minimal-cordis.md) — `ys-plugin` 内核 M1
 - [ADR-0087](0087-plugin-m2-assembly-surface.md) — M2 装配面设计决策
-- 设计：[`docs/arch/plugin-kernel-m2/design.md`](../arch/plugin-kernel-m2/design.md)
-- 报告：[`docs/arch/plugin-m2/report.md`](../arch/plugin-m2/report.md)

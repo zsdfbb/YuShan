@@ -6,7 +6,7 @@
 
 ## Status
 
-accepted（2026-10-28，已实现：见 `docs/arch/usage-observability/final.md`）。设计见 `docs/arch/usage-observability/design.md`。
+accepted（2026-10-28，已实现）。
 **本 ADR 记录了三个并行方案的分歧与最终裁决**，其中 P0-1（口径 A vs B）是最主要的一处。
 
 ## 背景
@@ -246,8 +246,5 @@ pub struct RunResult {
 
 ## 关联
 
-- [design.md](../arch/usage-observability/design.md) — 完整设计
-- [context.md](../arch/usage-observability/context.md) — 现状与约束
 - [ADR-0060](0060-thinking-policy-per-call-kind.md) — 邻接的「按调用面分派」决策
-- [cost-optimization/context.md](../arch/cost-optimization/context.md) — 重叠需求；
   D1/D2 与它的第 1 项是同一处改动，应由本需求落地

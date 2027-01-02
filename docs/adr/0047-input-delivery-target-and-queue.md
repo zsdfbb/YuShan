@@ -4,13 +4,12 @@
 
 ## Status
 
-**accepted (partial)**（2026-10-22；依据 `docs/arch/input-delivery-latency/context.md` 的现状调查
-与 `docs/arch/input-delivery-latency/design.md` 的三方案对比）
+**accepted (partial)**（2026-10-22；依据 的现状调查
 
 > 局部修订：[ADR-0049](0049-final-answer-boundary-drain.md:129) 沿用本文被否理由（选项 A）。
 
 > **「partial」的含义**：**协议与队列的设计已定并 accepted，但代码尚未落地**。
-> 评审（`docs/arch/input-delivery-latency/review.md`）判 **「Request changes —— 暂不可实现」**，
+> 评审判 **「Request changes —— 暂不可实现」**
 > 列出六项实施闸门 G1–G6；其中 **G2 已由 [ADR-0049](0049-final-answer-boundary-drain.md) 落地**、
 > **G4 已随 `8a08bd6` 解决**；**G1 / G3 / G5 / G6 未做**。
 > 设计 §7 仍有 **3 项「待用户确认」**。
@@ -270,6 +269,6 @@ UI 收到它即可把本地行从「已提交」标为「已生效」。
 - **ADR-0014**（follow-up）—— 本 ADR **补上它的协议格**（`Delivery{origin: System}`）⇒
   `docs/TODO.md` §B 的 Follow-up 条目状态随之更新。
 - **ADR-0046**（可取消的模型调用）—— 取消链路独立；本 ADR 的「回合中提交」与之正交。
-- `docs/arch/hooks-and-plugins/notes.md:60` — 竞品调研（pi 的 `deliverAs` 三路）。
-- `docs/arch/input-delivery-latency/context.md` — 现状调查与根因。
-- `docs/arch/input-delivery-latency/design.md` — 完整设计（场景表、时序图、语义边界表）。
+- — 竞品调研（pi 的 `deliverAs` 三路）。
+- — 现状调查与根因。
+- — 完整设计（场景表、时序图、语义边界表）。

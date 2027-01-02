@@ -4,8 +4,7 @@
 
 已接受（2026-11-04）
 
-## 上下文
-
+## 背景
 `JsonlSession::append` 走 `flush_to_file`：写 tmp 文件（meta 行 + 全部 N 条消息）再 `rename` 覆盖。
 每次追加的代价随会话长度**线性增长**，即第 N 次追加要序列化并重写前 N−1 条。
 
@@ -86,7 +85,6 @@ meta 在首行是唯一能保持 `append` 完全 O(1) 的布局（首行一旦�
 
 ## 关联
 
-- [session-append-only.md](../arch/session-append-only/final.md) — **当前形态以它为准**
-- [2026-11-04-session-append-only-report.md](../arch/session-append-only/report.md) — 验证与变异实测
-- [docs/arch/session-append-only/design-plan.md](../arch/session-append-only/design-plan.md) — 设计计划
+- — **当前形态以它为准**
+- 2026-11-04-session-append-only-report.md — 验证与变异实测
 - ADR-0026 — 会话 meta 落首行（本 ADR 的布局前提）

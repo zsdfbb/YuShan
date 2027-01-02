@@ -3,18 +3,14 @@
 > **已作废（2026-09-14）**：`CancelToken` 与 `Agent::cancel_handle()` 已随路线 B 一并移除——
 > 取消不再是跨线程原子，而是 `Boundary` 信道上的一条有序消息（`Boundary::Abort`）。
 > 见 [ADR-0013](0013-cancel-token-removal-boundary-source.md) 与
-> [`docs/arch/coding-agent-tui/final.md`](../arch/coding-agent-tui/final.md)。
 > 本文件仅作历史留档。
 
 ## 状态
 
 提议（2026-09-10）→ **已被 ADR-0013 取代（2026-09-14）**
 
-## 上下文
-
+## 背景
 ratatui 替换（commit `c9a4177`）遗留 bug：ratatui mode 下 Ctrl-C 与 Esc **无法中断正在进行 turn**——turn 持续到 BasicLoop 自然完成 round 边界（最坏延迟：in-flight LLM HTTP 请求 timeout）。
-
-详见 [`context.md`](../arch/tui-ctrl-c-cleanup/context.md) + 三方案对比 [`design.md`](../arch/tui-ctrl-c-cleanup/design.md)。
 
 ## 决策
 
@@ -177,8 +173,6 @@ tokio::select! {
 
 ## 相关
 
-- [`context.md`](../arch/tui-ctrl-c-cleanup/context.md)
-- [`design.md`](../arch/tui-ctrl-c-cleanup/design.md)
 - `docs/adr/0007-agent-public-api.md` — 前一轮扩展（3 getter + 1 action）
 - `crates/agent-loop/src/basic.rs` — BasicLoop cancel 检查（不动）
 - `crates/agent-core/src/cancel.rs` — CancelToken 定义

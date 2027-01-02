@@ -13,7 +13,6 @@ accepted（2026-09-19）
 
 ## 背景
 
-- 上游：`docs/arch/webfetch-summarize/{context,design}.md`。
 - 已定决策（上游 W1–W5）：走可选 `prompt`／用同一个模型／摘要与指针并存／无 `prompt` 时行为不变／不与 `/compact` 合并。
 - **ADR-0016 曾明确否决本能力**，原文：
 

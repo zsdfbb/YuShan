@@ -30,13 +30,17 @@
 
 **术语**：`docs/CONTEXT.md`「workspace、工作目录与权限配置」｜
 **展开**：`docs/architecture.md` §2（强制点在哪）｜
-**现状缺口**：`docs/arch/sandbox/final.md`「不变量」
+**现状缺口**：见 `docs/TODO.md`「沙箱与 OS 层隔离的缺口」
 
 ## P2 组件化：解耦 + 单向依赖
 
 **原则**：能力以**组件**为单位组织，每个组件可单独替换、单独编译进或不进最终产物。
 组件之间只通过**公开的接口**相识，**不得**伸手取对方内部；**依赖必须单向且无环**：
 下层不认识上层，内核不认识具体实现。**组件边界就是可替换边界**。
+
+**定位**：YuShan 是**通用 agent harness**，不是只为 coding 做的工具。同一套运行时
+（模型调用、消息状态、工具循环、事件流）装配成不同场景的 agent；
+**场景差异落在 skill 与独立 app，不进核心** —— 这是这条原则在产品层面的样子。
 
 **推论**（均为硬约束）：
 
@@ -81,4 +85,4 @@
 **术语**：`docs/CONTEXT.md` 无专条（量度为 RSS）｜
 **展开**：`docs/architecture.md` §3（每项控制在结构上落在谁身上）｜
 **现状读数**：`README.md`「内存占用」｜
-**红线例**：`docs/arch/bash-output-cap/final.md`（2 MiB 尾部收集）、`docs/arch/task-latency-levers/final.md`（单条 ≤ 16 KiB）
+**红线例**：工具输出尾部收集有硬上限、单条工具结果降级后 ≤ 16 KiB

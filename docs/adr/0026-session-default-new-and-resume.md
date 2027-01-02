@@ -9,7 +9,7 @@ token 累计）写进**同一个 JSONL 文件的 meta 首行**（无 sidecar）�
 ## Status
 
 accepted（2026-10-07）· **修订（2026-10-07，review 后）**：见
-[`../arch/session-default-new/review.md`](../arch/session-default-new/review.md) 的「处置状态」——
+ 的「处置状态」——
 决策 4（标题机械派生）的 `title` 由「存原文」改为**有界片段（500 字符）**（4 KiB 首行读取封顶的前提；
 决策 3「meta 存进 JSONL 首行」不变）；决策 5/6 补齐实现落点：`finalize_turn_meta` **三模式共用**
 （`-p`/`--json` 也写 title/model/tokens）、
@@ -32,7 +32,7 @@ accepted（2026-10-07）· **修订（2026-10-07，review 后）**：见
   现派生，必须落盘」。
 - **`/thinking` 是 TUI 本地 `LocalAction`**（`crates/ys-tui-coding/src/commands.rs:428`），
   app 侧不知情 —— 持久化 thinking 开关需要一条 UI → app 的通道。
-- **业界对照**（`docs/arch/session-default-new/research.md`）：Pi / CodeWhale / Codex **默认都是新会话、
+- **业界对照**：Pi / CodeWhale / Codex **默认都是新会话
   resume 一律显式**；三家标题**都是机械派生**（首条用户消息或用户命名），**无一调用模型**；
   需要「启动期一次性、选定后才进会话」语义的（Pi / Codex）把选择器放在**会话开始之前**。
 
@@ -115,6 +115,3 @@ provider 无凭证时**降级而非失败**（不挡起屏）。`TurnStats` 用 
   初值 —— `ys-tui-coding` 仍不依赖 `ys-runtime`，依赖方向不破。
 - **新增文件** `crates/ys-session/src/meta.rs`、`apps/ys-agent/src/sessions.rs`；
   改 `jsonl.rs` / `lib.rs` / `wiring.rs` / `main.rs` / `app_loop.rs` / `request.rs` / `view.rs` / `app.rs`。
-- 方案对比与实施步骤：[`../arch/session-default-new/design.md`](../arch/session-default-new/design.md)；
-  需求上下文：[`../arch/session-default-new/context.md`](../arch/session-default-new/context.md)；
-  业界对照：[`../arch/session-default-new/research.md`](../arch/session-default-new/research.md)。

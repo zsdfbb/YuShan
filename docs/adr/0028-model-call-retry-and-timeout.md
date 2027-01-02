@@ -6,7 +6,7 @@
 **可重试性三级判定**（`x-should-retry` 头定论 → 账单/配额名单否决 → HTTP 状态码；连接/超时/429/5xx 可重，
 4xx 与解析失败不可重）、**有界退避**（服务端要求的等待超过上限即失败，不傻等）。另加**一条可见性日志**（决策 7）。
 **零 `Model` trait 改动、零 `ModelError` 改动、零 `BasicLoop` 改动、零 core crate 改动。**
-本 ADR **supersede** [`../arch/llm-api-unavailable/context.md`](../arch/llm-api-unavailable/context.md) §范围外 的「不做自动重试」一条（仅限模型调用路径）。
+本 ADR **supersede** §范围外 的「不做自动重试」一条（仅限模型调用路径）。
 
 ## Status
 
@@ -28,7 +28,7 @@ accepted（2026-10-08；同类软件调研增补 2026-10-09）
   `ys-model` / `ys-core` / `ys-event` / `ys-protocol` **不得引入 tokio**（`ys-component` 同属**纯契约层**、自身代码也不用 tokio API）⇒ 超时只能落适配器或 `ys-loop`；
   `ModelEventSink` 必须保持同步 `fn`；`ModelError` **非 `#[non_exhaustive]`**，加变体是 breaking；
   方言归适配器、词汇归 `ys-model`。
-- **同类软件佐证**（[`../arch/long-horizon-completion/research.md`](../arch/long-horizon-completion/research.md)
+- **同类软件佐证**（
   §2/§3，Pi @ `47236c8`）：重试的三层落点（provider 流开边界 / 整条 assistant 消息 / 持久状态机）、
   「状态码 + 响应头 + 错误文本」三重判据、「服务端要求的长等待即失败」、「退避可中止」、「重试对用户可见」。
   本 ADR 采纳其中四条（决策 3 的两条增补、决策 4 的修订、决策 7）；**明确不采纳**的两条见 Considered Options ——
@@ -162,9 +162,7 @@ accepted（2026-10-08；同类软件调研增补 2026-10-09）
   **退避期间 Ctrl+C 无效**（决策 4 末条：`complete` 无取消入参，改核心 trait 才治）；
   「吐过 delta 后断流」不重试（Considered Options，归 `llm-api-unavailable`）。
 - **测试需要本地回环 TCP 服务器**（该文 §约束：`.no_proxy()` 直连、并行安全端口），是新增的测试基础设施。
-- 上位设计：[`../arch/long-horizon-completion/design.md`](../arch/long-horizon-completion/design.md) §4.8；
-  需求上下文：[`../arch/long-horizon-completion/context.md`](../arch/long-horizon-completion/context.md)；
-  被 supersede 的原始范围界定：[`../arch/llm-api-unavailable/context.md`](../arch/llm-api-unavailable/context.md) §范围外。
+ 被 supersede 的原始范围界定： §范围外。
 
 ## As-built 注记（2026-10-09）
 
@@ -183,4 +181,4 @@ accepted（2026-10-08；同类软件调研增补 2026-10-09）
 
 - **A. 未校准初值**（用户裁定跳过 prototype、按设计初值实现并记账；本环境无模型凭证）：`model_timeout = { connect_secs: 15, idle_secs: 120 }`、`model_retry = { max_attempts: 5, base_delay_ms: 500, max_delay_ms: 30_000 }`。
 - **B. 设计层缺口 —— 退避不可中止**：`Model::complete` 无取消入参 ⇒ 退避期间 Ctrl+C 无效（决策 4 末条；改核心 trait 才治）。有界退避总等待最坏 = `max_attempts × max_delay_ms` = 150 s，故**超过约两分半的 provider 故障仍终止回合**（决策后 Consequences 已如实记账）。
-- **C. 空闲超时是「在途模型调用」的唯一界**：`Boundary::Abort` 只在轮边界被读，模型调用在 Step 6；调用不返回时预算的 `Abort` 不被观察，该调用实际由 `stream.rs` 的空闲超时（默认 120s）界住。详见 `docs/arch/coding-agent-tui/final.md` §12。
+- **C. 空闲超时是「在途模型调用」的唯一界**：`Boundary::Abort` 只在轮边界被读，模型调用在 Step 6；调用不返回时预算的 `Abort` 不被观察，该调用实际由 `stream.rs` 的空闲超时（默认 120s）界住。详见 §12。

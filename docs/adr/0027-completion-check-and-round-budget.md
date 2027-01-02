@@ -4,7 +4,6 @@
 > 每次用户输入改为恰好跑一个回合。撤回理由（同类无此步、且它只在 TUI 生效导致基准与真实使用不一致）
 > 见该 ADR。**决策 1（`max_rounds` 可配）与 wall-clock 预算不受影响**，本文正文保持原样以留决策当时的依据。
 
-
 给「长程任务撞预算后烂尾」定两处改动：① **单回合预算 `max_rounds` 变为可配**（走 `config.json`，默认 **`u32::MAX` = 不设**），
 在 app 侧经 `resolve_limits` 注入，**核心默认保持 10 不动**；② **模型自称完工后，系统主动追问恰好一次**
 「是否真的完工」，另起一个回合。②把仓里**已有但未实现**的 follow-up 缝（`pending.take()` 循环）就地兑现，
@@ -20,7 +19,7 @@ accepted（2026-10-08；评审修订 2026-10-09）
 ## 背景
 
 - **需求**（原话）：「考虑提升 coding-agent 的长程执行能力」。**实证**：一次 `/arch-explore` 在
-  `⚠ 10 rounds · 60.9s` 处被切断、**未产出结果**。两个独立根因见 [`../arch/long-horizon-completion/context.md`](../arch/long-horizon-completion/context.md) §1：
+ `⚠ 10 rounds · 60.9s` 处被切断、**未产出结果**。两个独立根因见 §1
   R1 预算写死（`crates/ys-component/src/limits.rs:39`，app 侧无覆盖路径）；R2 `app_loop` 的回合边界是死墙
   （`Request::Prompt` 臂恰好一回合、且**不看 `stop_reason`**）。
 - **用户裁决**：「**不设置 MaxRounds，或者可以设置的极大**」；「**模型自觉完成，不过需要提示模型确认是否完工**」；
@@ -29,9 +28,9 @@ accepted（2026-10-08；评审修订 2026-10-09）
   保证**至多续跑一次**，并配「连续 block 8 次强制放行」的上限；Stop 也**不在用户中断时触发**。
   ⇒「只问一次」是业界标准护栏形状。（本仓 ADR-0021 已否决 hook 系统，故走「具体判据 + 纯函数」而非通用缝。）
   Pi（agent runtime @ `47236c8`）**无轮数上限**、**无自动完工复核**（其 `follow-up` / `steering` 都是**人**排队的队列），
-  且用一次性布尔量表达「某类恢复至多一次」（对照 [`../arch/long-horizon-completion/research.md`](../arch/long-horizon-completion/research.md) §1）——
+ 且用一次性布尔量表达「某类恢复至多一次」（对照 §1）——
   ⇒ ① 与既有实践一致，② 是本仓增量，「只问一次由结构保证」的形状则被独立佐证。
-- **本仓既有落点**：[`../arch/follow-up/design-plan.md`](../arch/follow-up/design-plan.md) §3.1 **已给出**缝的形状
+- **本仓既有落点**： §3.1 **已给出**缝的形状
   （`while let Some(msg) = pending.take()`，设计完成、未实现）；ADR-0024 决策 3 认定该循环是 todo 推进的落点、
   「将来 commit-doc 追问只是**同一循环里的第二个判据**」。ADR-0024 决策 2 要求注入内容**纯函数、同内容恒同字节**。
 - **`MAX_CONSECUTIVE_ERRORS` 是空守卫**（`basic.rs:514-520` 只有注释、无行为）⇒ 放开轮数后，
@@ -141,11 +140,9 @@ accepted（2026-10-08；评审修订 2026-10-09）
 - **已知缺口（记账）**：`MAX_CONSECUTIVE_ERRORS` 空分支仍在；去掉轮数上限后回合内防失控只剩 wall-clock 预算这一条**粗阀**。
 - **架构级记账**：会话 `append` 每次全量重写 JSONL（`crates/ys-session/src/jsonl.rs:128`）⇒ 48h ≈ 10⁵ 次全文件重写，**另立设计**。
 - **未决点（已收敛）**：默认 `u32::MAX` + wall-clock `48h`；`-p` 一并加预算；UI 本轮修 —— 见
-  [`../arch/long-horizon-completion/design.md`](../arch/long-horizon-completion/design.md) §8。
 - **模型调用重试 + 超时**另立 [`0028`](0028-model-call-retry-and-timeout.md)（48h 无人值守的自愈面，落适配器）。
-- 设计全文（含三候选对比矩阵、成本分析、测试与变异靶）：[`../arch/long-horizon-completion/design.md`](../arch/long-horizon-completion/design.md)；
-  上下文与实证：[`../arch/long-horizon-completion/context.md`](../arch/long-horizon-completion/context.md)；
-  同类软件调研（Pi）：[`../arch/long-horizon-completion/research.md`](../arch/long-horizon-completion/research.md)。
+- 设计全文（含三候选对比矩阵、成本分析、测试与变异靶）
+ 同类软件调研（Pi）。
 
 ## As-built 注记（2026-10-09）
 
@@ -164,4 +161,4 @@ accepted（2026-10-08；评审修订 2026-10-09）
 - **A. 未校准初值**（用户裁定跳过 prototype、按设计初值实现并记账；本环境无模型凭证）：`REVIEW_MIN_ROUNDS = 5`。
 - **B. 设计层缺口 —— 预算管不住在途模型调用**：`Boundary::Abort` 只在轮边界被读（`crates/ys-loop/src/basic.rs:58` Step 1、`:95` Step 3、`:212` 轮边界 `take()`），模型调用在 Step 6（`basic.rs:258`）；调用不返回则到点的 `Abort` 不被观察，实际由适配器流空闲超时（`stream.rs` 的 `timeout(idle, …)`，默认 120s）界住 ⇒ 最坏 = 一次在途模型调用。
 - **C. `-p` / `--json` 说明行落点与计划不符**：计划写 `Outbound::Output`，实际走 **stderr**（该路径无 outbound 信道、stdout 须保持干净），`apps/ys-agent/tests/budget_exit.rs` 进程级钉住。
-- **D. 复核层残余**：`app_loop` 的 §4.9 可观测行在 `Err` 路径记 `rounds = 0`（低估真实轮数，仅影响排障行）；计时器说明行同一 poll 内至多一条（正例，非债务）。详见 `docs/arch/coding-agent-tui/final.md` §12。
+- **D. 复核层残余**：`app_loop` 的 §4.9 可观测行在 `Err` 路径记 `rounds = 0`（低估真实轮数，仅影响排障行）；计时器说明行同一 poll 内至多一条（正例，非债务）。详见 §12。

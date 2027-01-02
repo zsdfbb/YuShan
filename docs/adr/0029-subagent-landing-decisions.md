@@ -5,7 +5,6 @@ ADR-0022 的七条形态决策（窄 trait 注入 / 子事件不进父流 / 子�
 结果 = 硬截断摘要 + 产物路径 + `StopReason` / 取消 = `ChildBoundary` 只透传 `is_aborted` /
 子 usage 上卷 `TurnStats` / 工具名 = `subagent`）**本文不重开**。
 本文只做三件事：① 把决策对齐到**当前代码**（`911fd72`）；② 裁定 ADR-0022 之后才出现的交互面；③ 修正 ADR-0022 的三处论断。
-完整复核与刀序见 [`docs/arch/subagent-rebaseline/design.md`](../arch/subagent-rebaseline/design.md)。
 
 ## Status
 
@@ -68,7 +67,7 @@ ADR-0022 写的「子必有界」在「取值与主一致」下**实际废弃**�
 
 ### 5. 复核补齐：ADR-0022 写入但首轮复核漏掉的四条决策
 
-> 来源：`/arch-validate`（[`docs/arch/subagent-rebaseline/review.md`](../arch/subagent-rebaseline/review.md)）。
+> 来源：`/arch-validate`。
 > 首轮复核同时丢了「子必有界」（被裁定 5 废弃）与下面第 ① 条 —— **两层成本防线一起消失**，故一并补回。
 
 ① **每回合派发总量上限（ADR-0022 决策 15，P0）**：每回合派发次数上限（建议 **16**），超限返回
@@ -127,6 +126,5 @@ ADR-0022 写的「子必有界」在「取值与主一致」下**实际废弃**�
 
 ## 参考
 
-- 形态设计：[ADR-0022](./0022-subagent-dispatch.md)、[`docs/arch/subagent/design.md`](../arch/subagent/design.md)
-- 本轮复核：[`docs/arch/subagent-rebaseline/context.md`](../arch/subagent-rebaseline/context.md)、[`docs/arch/subagent-rebaseline/design.md`](../arch/subagent-rebaseline/design.md)
+- 形态设计：[ADR-0022](./0022-subagent-dispatch.md)
 - 新增交互面：[ADR-0027](./0027-completion-check-and-round-budget.md)、[ADR-0028](./0028-model-call-retry-and-timeout.md)

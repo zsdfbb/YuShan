@@ -17,7 +17,7 @@ accepted（2026-10-14）
 
 ## 背景
 
-**措辞这条通道已被证明不可靠。** `docs/arch/session-cwd-switch/context.md` 附录 A 记的变体实验里，
+**措辞这条通道已被证明不可靠。** 附录 A 记的变体实验里
 「cwd 段置顶 + 说完整」把 `cd→根` 从 100% 压到 **0%**（变体 `e`，n=1，56 次调用）。但该修复
 （`d49c66a` 置顶说全、`34b79ba` 清掉描述里的禁令与逃生口）落地后的一次真实会话
 （`1791990139`，跑在**含全部修复**的二进制上：`target/debug/ys-agent` 构建于 23:00，
@@ -89,6 +89,6 @@ accepted（2026-10-14）
 - `adapters/tools-basic/src/bash.rs` — `redundant_root_cd` / `take_shell_token`（判定）、
   `render_result`（追加位置）、`call`（P4 校验）；6 条用例 + 8 条变异
 - `scripts/bash-cd-rate.py` — 度量尺子（零 API 成本，替代临时接缝跑变体实验）
-- `docs/arch/session-cwd-switch/context.md` 附录 A — 现象、根因、变体实验与**复测**（推翻变体 `e` 的 0%）
+- 附录 A — 现象、根因、变体实验与**复测**（推翻变体 `e` 的 0%）
 - pi 的对照：`bash.ts` 的 `Working directory does not exist`（硬报错）；pi **不**回显冗余 ——
   它把事实放在工具描述里 + 事实不成立时硬报错，本 ADR 的 A 是「回显」这条路上更省的一档

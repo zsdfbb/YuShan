@@ -4,8 +4,7 @@
 
 已接受
 
-## 上下文
-
+## 背景
 仓库当前完全没有图片输入能力：`ContentBlock` 只有 `Text`/`ToolUse`/`ToolResult`
 （`crates/ys-core/src/message.rs:24-38`，`#[non_exhaustive]`），`ModelRequest` 无多模态字段，
 `ChatMessage.content` 是 `Option<String>` 而非数组。新增 `image` 变体要穿透 model adapter、
@@ -119,7 +118,7 @@ Vision 原生是行级、tesseract 是词级。让 Swift 造同列序 TSV（+约
 
 ## 修订（2026-11-04，随 design v2）
 
-架构质量分析（`docs/arch/ocr-tool/review.md`）发现三处需要在本 ADR 层面收口的矛盾：
+架构质量分析发现三处需要在本 ADR 层面收口的矛盾
 
 1. **`lang` 在 Vision 路径上不生效**（决策二的遗留前提）。Vision 自动识别、无语言旋钮，
    故 mac 上 `lang` 被忽略。三处必须一致：schema 描述写明忽略、头行打 `lang=n/a` 而非回显入参、
@@ -134,8 +133,8 @@ Vision 原生是行级、tesseract 是词级。让 Swift 造同列序 TSV（+约
 
 ## 关联
 
-- [design.md](../arch/ocr-tool/design.md) — **当前形态以它为准**（v2）
-- [review.md](../arch/ocr-tool/review.md) — v2 的改动来源（架构质量分析）
-- [context.md](../arch/ocr-tool/context.md) — 全部实测数据与方法
+- — **当前形态以它为准**（v2）
+- — v2 的改动来源（架构质量分析）
+- — 全部实测数据与方法
 - `adapters/tools-web/src/backends.rs` — 「常量表 + 穷尽 match」的先例
 - ADR-0015 — 后端探测不在启动期 fork

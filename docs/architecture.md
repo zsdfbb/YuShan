@@ -12,10 +12,9 @@
 | 原则 | `docs/principles.md` | 不可让的边界（P1 权限 / P2 组件化 / P3 省资源） | 与它冲突的设计是错的 |
 | 架构 | 本文 | 结构骨架：组件边界、强制点、资源上限的落点 | 架构决定才改 |
 | 设计 | `docs/design.md` | 抽象契约、不变量、当前主要现实设计 | 每上一个功能都会改 |
-| 需求 | `docs/arch/<slug>/` | 单个需求的探索、设计、计划、落地（约定见 `docs/arch/README.md`） | 一份需求一个目录，走完即档案 |
 
 规则：**上层只给结论与指针，不复制下层细节**。上层写过的细节，下层只留指针。
-术语见 `docs/CONTEXT.md`；决策的 why 见 `docs/adr/`；实现形态见各需求的 `final.md`。
+术语见 `docs/CONTEXT.md`；决策的 why 见 `docs/adr/`。
 
 ## 目录
 
@@ -239,8 +238,7 @@ app 侧多跑一个转发循环把它转成 `Outbound::Event`，换来事件与 
 ## 2. 安全架构（P1）
 
 原则：**权限配置启动期定死，运行期不可变、不可绕过**；**发现绕过即为必须修复的安全问题**
-（`docs/principles.md` P1）。本节只写强制点在哪，具体机制与实现见
-`docs/arch/sandbox/final.md` 与 `docs/adr/0101`、`/0102`、`/0103`。
+（`docs/principles.md` P1）。本节只写强制点在哪，决策见 `docs/adr/0101`、`/0102`、`/0103`。
 
 ### 2.1 威胁边界
 
@@ -268,7 +266,7 @@ app 侧多跑一个转发循环把它转成 `Outbound::Event`，换来事件与 
 ### 2.3 策略来源外置
 
 **本仓实现强制点，不实现策略**：谁能做什么、多租户、业务级隔离归上层项目；
-本仓只保证强制点不可绕过。Windows 档的已知缺口见 `docs/arch/windows/final.md`。
+本仓只保证强制点不可绕过。
 
 ---
 
@@ -300,7 +298,7 @@ app 侧多跑一个转发循环把它转成 `Outbound::Event`，换来事件与 
 
 - **磁盘有上限、可清理**：会话标题截断（meta 行有界）、debug 日志单条有界且按保留期 sweep、
   子 agent 产物按保留期 sweep、产物目录与日志目录有「显式设置 = 只写不删 / 派生默认 = 可 sweep」两档。
-- **不给系统留无上限的派生点**：派发次数有每回合上限；外起进程达上限或命中取消即杀**整个进程组**。进程名额由启动期定死的 `[runtime].max_processes` 统一约束（默认 128，宿主占 1），派生前取名额、内核通知收尸即归还，清理不派生 shell（见 `docs/arch/process-overload/final.md`）。
+- **不给系统留无上限的派生点**：派发次数有每回合上限；外起进程达上限或命中取消即杀**整个进程组**。进程名额由启动期定死的 `[runtime].max_processes` 统一约束（默认 128，宿主占 1），派生前取名额、内核通知收尸即归还，清理不派生 shell。
 - **启动不扫目录、不加载用不到的东西**：默认新会话惰性创建（零目录扫描）；可选依赖不进依赖图（§1.3）。
 - **可度量才能优化**：改动要能量化前后（`scripts/audit.py` 的 `cost` / `ram`、debug 探针）。
 
@@ -309,7 +307,7 @@ app 侧多跑一个转发循环把它转成 `Outbound::Event`，换来事件与 
 ## 4. 运行时主干
 
 以下是运行时的**主干**：一次 run 怎么走、事件怎么流、控制怎么入、流式怎么解。
-边界情形与不变量见 `docs/design.md`；单份需求的落地形态见 `docs/arch/<slug>/final.md`。
+边界情形与不变量见 `docs/design.md`。
 
 ### 4.1 一次 run 的完整时序
 
@@ -511,14 +509,13 @@ sequenceDiagram
 
 ## 附录：原章节去向
 
-本文的重构（2026-12）把实现现状类的章节移出——它们属于 `docs/design.md` 与各需求的 `final.md`。
+本文的重构（2026-12）把实现现状类的章节移出——它们属于 `docs/design.md`。
 
 | 原章节 | 现在在哪 |
 |---|---|
 | 生命周期策略（消费者消失后的策略） | `docs/design.md` §11.3 |
 | 事件信道的两条路径与死锁雷区 | 图见 §4.2；不变量见 `docs/design.md` §11.1 |
 | 三种入口模式、`/new` 换 Wiring | `docs/design.md` §13.1、§13.2 |
-| 会话落盘与恢复 | `docs/arch/runtime-resume/final.md`、`session-default-new.md`、`session-append-only.md` |
-| 输出与诊断三分 | `docs/arch/coding-agent-tui/final.md` §7 |
-| `ys-tui-coding` 形态与命令表 | `docs/arch/coding-agent-tui/final.md` §5、§6 |
+| 会话落盘与恢复 | `docs/design.md` §14、ADR-0026 / 0043 / 0070 |
+| 输出与诊断三分 | `docs/design.md` §13.3 |
 | 附录：测试分层 | `docs/design.md` §12（测试契约与替身表） |

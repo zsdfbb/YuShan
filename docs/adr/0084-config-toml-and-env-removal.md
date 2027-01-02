@@ -16,8 +16,6 @@ accepted（2026-12-20）
 - 现状是三份文件 + 约 20 个 env：`config.json`（用户写、app 只读）、`auth.json`（0600，`/login` 写）、
   `state.json`（0600，机器写）；env 覆盖散布在 `apps/ys-agent` 与 `adapters/*` 共 30 处读点。
 - 搜索后端（ADR-0083）已经在 `config.json` 的 `websearch` 段，但**只能手写 + 启动期冻结**（改完要重启）。
-- 上下文与约束：[`docs/arch/config-toml-migration/context.md`](../arch/config-toml-migration/context.md)；
-  候选对比、逐条否决与测试矩阵：[`design.md`](../arch/config-toml-migration/design.md) §8。
 
 ## 决策
 
@@ -71,8 +69,7 @@ accepted（2026-12-20）
   `adapters/tools-basic/src/{background,bash,launch}.rs`、`crates/ys-tool/src/truncate.rs`、
   `apps/weixin-channel/src/{config,bridge,main}.rs` 与 `turn/{argv,mod}.rs`。
 - 文档：`AGENTS.md`（env 清单与 `config.json` 表述）、`README.md`、`apps/ys-agent/README.md`、
-  `apps/ys-agent/src/help.rs`（`--help` 的 env 段改配置文件段）、`docs/arch/coding-agent-tui/final.md` §11、
-  `docs/arch/tools-web/final.md`、`docs/arch/ys-weixin-channel/final.md`。
+ `apps/ys-agent/src/help.rs`（`--help` 的 env 段改配置文件段）、 §11
 - 测试：`EnvRestore`/`env_lock` 涉及约 20 个文件；e2e 靠 env 供凭证的用例改 `--config`；新增「env 失效」反证用例。
 - ADR-0083 的「websearch 在 config.json」这条由本文取代（格式与可写性）；其「删搜索 env」的决策不变。
 

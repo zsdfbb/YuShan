@@ -7,8 +7,7 @@
 
 ## Status
 
-accepted（2026-10-02；设计见 [`docs/arch/websearch-key-rate-limit/design.md`](../arch/websearch-key-rate-limit/design.md)，
-需求见 [`context.md`](../arch/websearch-key-rate-limit/context.md)）
+accepted（2026-10-02；设计见
 
 ## 背景
 

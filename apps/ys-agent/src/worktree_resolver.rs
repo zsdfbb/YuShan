@@ -23,7 +23,7 @@ impl WorktreeResolver for HostWorktrees {
     }
 }
 
-/// 判定顺序见 `docs/arch/pr-review-workflow/design.md` §3：校验 → 查登记 → 复用 / 硬失败 / 重建 / 建树。
+/// 判定顺序：校验 → 查登记 → 复用 / 硬失败 / 重建 / 建树。
 fn resolve(repo: &Path, name: &str) -> Result<PathBuf, String> {
     check_name(name)?;
     let path = worktree::path_for(repo, name).map_err(|e| e.to_string())?;

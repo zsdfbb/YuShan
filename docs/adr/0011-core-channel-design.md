@@ -6,7 +6,7 @@
 > `EventSink` 的 try/await 双路径**保留不变**（本 ADR 的该决策仍有效）。
 > 见 [ADR-0013](0013-cancel-token-removal-boundary-source.md)。
 
-为「核心信道 + Actor 模型」（`ys-channel` 契约 + 自转循环 + 事件信道）做三方案并行设计（最小复杂度 / 可扩展优先 / 性能优先，详见 [`docs/arch/gap-closure/design-core-channel.md`](../arch/gap-closure/design-core-channel.md)）。
+为「核心信道 + Actor 模型」（`ys-channel` 契约 + 自转循环 + 事件信道）做三方案并行设计（最小复杂度 / 可扩展优先 / 性能优先）。
 
 **决策**：取**最小复杂度方案为骨架**，移植**性能方案的两处**——`EventSink` 的 try/await 双路径、`Inbox` 的产消模型（落法经质量分析修订为「内可变 + pending 转移进会话」）。**不采纳**可扩展方案的 `EventBus`/`Projection`/`SharedLog`/`InboundHub`/`TurnDriver`（它们服务于已被推迟的群聊/多消费者）。
 
@@ -34,7 +34,7 @@ accepted（2026-09-12）
 8. **`turn` 显式化**：`EventSink::begin_turn(n)` 由 `Agent::run` 调用；**不从 `UserMessage` 推导**——轮边界 steering 注入也发 `UserMessage`，推导会误增 turn 破坏 `--json` 分组。
 9. **overflow 归 sink、不归 `Forwarder`**：`Forwarder` 生命周期是单次 `model.complete()`（`basic.rs:129-140`），缓冲随其 drop 会丢事件、违 ADR-0004 点 5。放进长生命周期的 sink，由每次 `emit().await` 自动冲掉。
 
-> **说明**：点 3/4/5/8/9 是经 [`review.md`](../arch/gap-closure/review.md) 质量分析后修订的（原设计在 `Inbox` 产消模型、overflow 归属、`turn` 推导、policy 位置上不自洽）。修订前该设计**不具备进入实现的条件**。
+> **说明**：点 3/4/5/8/9 是经 质量分析后修订的（原设计在 `Inbox` 产消模型、overflow 归属、`turn` 推导、policy 位置上不自洽）。修订前该设计**不具备进入实现的条件**。
 
 ## Consequences
 

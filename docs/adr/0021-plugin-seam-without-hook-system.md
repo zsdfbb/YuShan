@@ -14,7 +14,7 @@ accepted（2026-09-23）
 - **需求原话**：「考虑 hook 的支持，方便实现 todo 清单之类 plugin 功能」。经澄清：本轮真正目标是**澄清 plugin 的含义与缝**；plugin 语义 = **静态优先**（第三方 Rust crate 编译期装配）；todo 只是试金石。
 - **todo 在本仓既有判据下落 Tool 桶，不是 Hook**：`docs/extension-points.md:16-26` 的判断链第 2 条 ——「模型决定何时做 ⇒ Tool」。它是该文档列的**第 7 个用例**，**第 7 个仍然不需要 Hook**。ADR-0014 的触发门槛原话是「等**第二个真实消费者**出现再抽」，**依旧未满足**。
 - **本仓今天没有「装配方 = 第三方」的缝**：工具表是 `apps/ys-agent/src/toolset.rs:94` 里一个 `vec![Box::new(..), ..]` 字面量。加一个工具要手改 **6 处**：`EXPECTED_ORDER`（`:40-53`）、`vec!` 字面量、三处 `assert_eq!(tools.len(), 9)`（`:226,:316,:493`）、`prompt.rs:117` 的 `tool_snippet` 分支、`prompt.rs:140` 的 `tool_guidelines` 分支。核心 crate（`ys-*`）**确实**不用改 —— 但也**只到这一层为止**。
-- **量化（本机实测，见 `docs/arch/hooks-and-plugins/design.md` §4.2）**：今日 9 工具的每轮固定开销 = 工具表 JSON **6,517 B / 1,629 est token** + system prompt **1,823 B / 455 est token** = **2,084 est token**。加一个克制写法的 todo 工具 ≈ **+173 token/轮（+8.3%）**。
+- **量化（本机实测，见 §4.2）**：今日 9 工具的每轮固定开销 = 工具表 JSON **6,517 B / 1,629 est token** + system prompt **1,823 B / 455 est token** = **2,084 est token**。加一个克制写法的 todo 工具 ≈ **+173 token/轮（+8.3%）**。
 - **缓存经济学是总开关**：prompt cache 前缀按 `tools → system → messages` 分级，**任一级变化即该级及其后全部失效**。⇒ 工具面**每轮变动**的代价（取 `P ≈ 10k`）是 **+9,000 token/轮**，静态加一个工具的 **52 倍**。「工具面必须恒定」因此不是风格偏好，是定量约束。
 - **参照实现 pi**（`tmp/pi`，本仓认定的范本）：`ExtensionAPI` 运行期注册 + 工具**自带 `renderCall`/`renderResult`** + 状态藏在 `AgentToolResult.details` 靠 `session_start`/`session_tree` 重放。**这条路线在本仓结构上不可行**：`ys-tool` 是核心 crate，`ys-tui-coding` 不依赖 `ys-runtime`（编译器强制）⇒ 工具拿不到 `Theme`/`Component`；且本仓**没有 branch/fork** ⇒ 重放的价值锚不存在。
 - **Claude Code 的演进作为教训**：`TodoWrite` 的状态**活在对话上下文里**、**每次调用返回完整列表**（无部分更新逻辑）；2026-01 新增 `Tasks` 改为落盘，**理由正是 TodoWrite 不持久**（`/clear` 即失、压缩会摘要掉）。⇒「状态在对话上下文」与「状态持久」是**两种不同产品语义**，必须显式选一个。
@@ -94,8 +94,8 @@ UI 侧改从 `TodoStore::snapshot()` 取，不再反向扫 `arguments`。
 
   ⇒ 每块必须自带 `GuidelineBlock { slot, gate, scope, lines }`（见 `design.md` §5.2）。任何「按工具 order 或插件 order 遍历、每插件吐出自己全部 guideline」的简化都会静默重排字节，毁掉「P1 搬完家指纹测试仍绿」这个唯一机械证明。
 - **`fixed_prompt_tokens` 账本自动正确** —— 插件只要走「工具 + snippet + guideline」这条既有通路，`main.rs` 的计算自动把它算进去。
-- **已知缺口（明确接受）**：todo 会被压缩摘要掉（与 `docs/arch/skills/final.md` 的 R6 同型）；本轮不做「todo 免疫压缩」（那需要给 session 加保留标记，是新的核心契约）。
+- **已知缺口（明确接受）**：todo 会被压缩摘要掉（与 的 R6 同型）；本轮不做「todo 免疫压缩」（那需要给 session 加保留标记，是新的核心契约）。
 - **本轮顺带订正两处既有失真**（与本决策正交，建议单独修）：
   1. `basic.rs:618` / `limits.rs:20` 写「9 工具时缺口约 1.1k」，**实测 2,084**（低估 1.9×）；
-  2. `prompt.rs::load_project_context` 按**路径**去重，而本仓 `CLAUDE.md -> ./AGENTS.md` 是软链 ⇒ 同一份 27,804 B 内容被加载**两次**（≈18k est token，是工具面的 9 倍）。**修它的收益远大于任何插件缝优化。**
-- 设计全文（含成本模型、候选对比、分阶段落地）：`docs/arch/hooks-and-plugins/design.md`；上下文：同目录 `context.md`。
+  2. `prompt.rs::load_project_context` 按**路径**去重，而本仓 `CLAUDE.md -> AGENTS.md` 是软链 ⇒ 同一份 27,804 B 内容被加载**两次**（≈18k est token，是工具面的 9 倍）。**修它的收益远大于任何插件缝优化。**
+- 设计全文（含成本模型、候选对比、分阶段落地）：；上下文：同目录 `context.md`。

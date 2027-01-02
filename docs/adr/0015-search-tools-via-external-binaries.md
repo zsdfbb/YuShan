@@ -11,7 +11,7 @@ accepted（2026-09-15）
 
 ## 背景
 
-- 需求见 `docs/arch/tools-align-pi/context.md`：补 `grep`/`find`/`ls`，对齐 Pi。
+- 需求见：补 `grep`/`find`/`ls`，对齐 Pi。
 - 业界现状（调研见 design.md）：Cursor / OpenCode / Continue / VS Code **默认 ripgrep 为搜索后端**；
   "有 rg 用 rg，否则 grep 兜底"是编辑器普遍做法；Pi 的做法是**从 GitHub 自动下载** rg/fd。
 - `ignore` crate 能提供与 ripgrep **完全相同**的 `.gitignore` 语义（它就是 rg 的那个库）。
@@ -48,4 +48,4 @@ accepted（2026-09-15）
 - **不下载 ⇒ 用户体验由环境决定**：装了 ripgrep 的机器快且准（大仓库 <1s vs POSIX grep ~30s）；
   没装的机器拿到降级体验。**接受**——用户明确选择"用环境已有的，不自己装"。
 - **与 ADR-0014 一致**：同样拒绝为"更完整的能力"引入依赖/复杂度；先做能站住的最小切片。
-- 参考：`docs/arch/tools-align-pi/design.md`（融合方案）、`docs/extension-points.md`（`ls`/`grep` 属 Tool 桶）。
+- 参考：（融合方案）、`docs/extension-points.md`（`ls`/`grep` 属 Tool 桶）。

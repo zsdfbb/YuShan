@@ -2,13 +2,11 @@
 
 ## Status
 
-accepted（2026-12-26；上下文见 [`arch/knowledge-layers/context.md`](../arch/knowledge-layers/context.md)、
-顶层设计 [`arch/knowledge-layers/design.md`](../arch/knowledge-layers/design.md)、
-设计 [`arch/knowledge-layers/design-learning.md`](../arch/knowledge-layers/design-learning.md)）
+accepted（2026-12-26；上下文见
 
 ## 背景
 
-`docs/arch/knowledge-layers/design.md` §10 列出五个缺口：`~/.yushan/USER.md` 落点不存在、
+ §10 列出五个缺口：`~/.yushan/USER.md` 落点不存在
 技能只读且只扫一次、人的约定文件无字节上限、记忆写入不可撤销、学习回路本身未实现。
 
 前四个是落点与护栏；真正决定「能不能学」的是第五个：**什么时候、在哪里、以什么代价复盘**。
@@ -101,7 +99,5 @@ accepted（2026-12-26；上下文见 [`arch/knowledge-layers/context.md`](../arc
 
 ## 相关
 
-- [`arch/knowledge-layers/design-learning.md`](../arch/knowledge-layers/design-learning.md)
-- [`arch/knowledge-layers/design.md`](../arch/knowledge-layers/design.md)
 - [ADR-0076](0076-persistent-memory-opt-in-file-store.md)（跨会话记忆，两层位置键与项目级胜的遮蔽规则保留）
 - [ADR-0082](0082-plugin-kernel-minimal-cordis.md)（插件内核；本 ADR 不动它的生命周期）

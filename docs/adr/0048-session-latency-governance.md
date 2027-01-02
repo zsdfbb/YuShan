@@ -2,10 +2,10 @@
 
 ## 状态
 
-accepted (partial)（2026-10-22；第一期已实现：见 `docs/arch/session-latency-phase1/final.md`；第二/三期未做）
+accepted (partial)（2026-10-22；第一期已实现：见；第二/三期未做）
 
-> 依据：`docs/arch/session-latency/context.md`（实测账单）、`design.md`（候选对比与分期）、
-> [`review.md`](../arch/session-latency/review.md)（`arch-validate` 核实结果）。
+> 依据：（实测账单）、`design.md`（候选对比与分期）
+> （`arch-validate` 核实结果）。
 >
 > ⚠️ **本 ADR 经核实修订**：原采纳项里的「补 `TokenLedger`」**已实现**（`fixed_prompt_tokens`
 > 已落地并接入压缩触发判定）⇒ 改为「修正压缩事件的 token 口径」；
@@ -22,8 +22,7 @@ accepted (partial)（2026-10-22；第一期已实现：见 `docs/arch/session-la
 > **收益待实跑验证，不计入合计**；
 > **合计从 −1.7 h 修正为 −1.6 h**。
 
-## 上下文
-
+## 背景
 一次真实会话（`1792579023_125340094`，2026-10-21 晚）进程存活 **15.10 h**，但
 **实际执行只有 3.22 h**（687 轮 / 21 回合 / 818 工具调用）—— 其余 11.88 h 是
 「用户离开、TUI 空等输入」的正常空闲（已核实 `run_end` 由 `app_loop.rs:346` 的
@@ -134,10 +133,8 @@ accepted (partial)（2026-10-22；第一期已实现：见 `docs/arch/session-la
 
 ## 关联
 
-- [`design.md`](../arch/session-latency/design.md) —— 完整设计、对比矩阵、实施分期
-- [`context.md`](../arch/session-latency/context.md) —— 实测账单与约束
 - `docs/adr/0017-compaction-hardening.md` —— 压缩 ADR（决策 5 = 摘要复用前缀 + tool_choice）
 - `docs/adr/0028-model-call-retry-and-timeout.md` —— 重试退避（核对后不改）
 - `docs/adr/0039-bash-redundant-cd-fact-echo.md` —— 冗余 `cd`（事实回显已证伪）
 - `docs/adr/0022-subagent-dispatch.md` —— subagent 决策（D14 = 能力由工具表决定）
-- `docs/arch/compaction/final.md` —— 压缩 as-built（遗留 1 = `TokenLedger`）
+- —— 压缩 as-built（遗留 1 = `TokenLedger`）

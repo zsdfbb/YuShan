@@ -5,7 +5,7 @@
 
 ## Status
 
-accepted（2026-10-22；依据 `docs/arch/input-delivery-latency/review.md` 的 F2 与 G2）
+accepted（2026-10-22；依据 的 F2 与 G2）
 
 ## 背景
 
@@ -159,5 +159,5 @@ ADR-0047 决策 1 的论证是：
   （follow-up 一格已由 [ADR-0027](0027-completion-check-and-round-budget.md) 落地）。
 - **ADR-0013**（取消即消息）—— `Boundary` 三格不变，`Abort` 永久置位的语义不变。
 - **ADR-0022**（子 agent）—— `Deferred` 与 `Steer` 同路径处理，不引入新语义。
-- `docs/arch/input-delivery-latency/review.md` —— 本 ADR 是其 **G2** 的落地
+- —— 本 ADR 是其 **G2** 的落地
   （F2 的「B 路」：补最终答复前的拉取点）。

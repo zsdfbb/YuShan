@@ -2,7 +2,7 @@
 
 ## Status
 
-accepted（2026-12-22；设计见 [`docs/arch/search-engine-auto-selection/design.md`](../arch/search-engine-auto-selection/design.md)）
+accepted（2026-12-22；设计见 ）
 
 ## 背景
 

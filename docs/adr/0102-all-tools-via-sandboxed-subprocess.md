@@ -2,7 +2,7 @@
 
 ## Status
 
-accepted ｜ 设计：[`docs/arch/permission-immutability-and-friction/design.md`](../arch/permission-immutability-and-friction/design.md)
+accepted ｜ 设计
 §1.4 / §2 / §3.7 ｜ 前一份：[`0101`](0101-permission-immutability-worktree-in-repo.md) ｜
 最高原则：[`docs/principles.md`](../principles.md) P1
 

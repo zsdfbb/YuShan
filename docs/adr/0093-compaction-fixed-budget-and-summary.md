@@ -2,12 +2,11 @@
 
 **状态**：implemented
 **日期**：2026-12-24
-**相关**：ADR-0017（压缩加固）、[`docs/arch/session-latency/design.md`](../arch/session-latency/design.md) §6.4（B2 口径决策）、[`docs/arch/compaction/final.md`](../arch/compaction/final.md)
+**相关**：ADR-0017（压缩加固）、 §6.4（B2 口径决策）
 
 ---
 
-## 上下文
-
+## 背景
 B1（`b5391a0f`）已让 `ContextCompacted` 的 `estimated_tokens_before/after` 计入每轮固定开销
 （system prompt + 工具表 + skill 目录），但 `ys_loop::compact::plan()` 的 `keep_budget` 仍只按
 `window × keep_ratio` 切会话消息 ⇒ 压后真实占用 = 保留段 + 固定开销，必然超预算，

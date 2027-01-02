@@ -1028,7 +1028,7 @@ fn ns_root_active(effective_user: bool, ns_uid: Option<u32>, real_uid: u32) -> b
 ///
 /// 只映射 userns 里会被内核**锁定**的 flags（NOSUID/NODEV/NOEXEC/RO/ATIME 模式）。
 /// `--ro-bind` 的只读 remount 必须保留源挂载的锁定 flags，否则非 root 下
-/// remount 返回 EPERM（见 docs/learned.md 与 docs/arch/mount-namespace/design.md §8.5）。
+/// remount 返回 EPERM（见 docs/learned.md）。
 fn parse_mount_opts_flags(opts: &str) -> u64 {
     use mount::{
         MS_NOATIME, MS_NODEV, MS_NODIRATIME, MS_NOEXEC, MS_NOSUID, MS_RDONLY, MS_RELATIME,

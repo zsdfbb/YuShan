@@ -79,7 +79,7 @@ App Exposé，字节到不了终端），MacBook 内置键盘**没有独立的 P
   **此代价已由 ADR-0051 消掉**：裸左键拖选 = 应用内选区 + 松手即复制，
   `⇧`+拖选则把原生选择**让回**终端（iTerm2 / Terminal.app / WezTerm / Alacritty 均可用）。
   本条保留为决策当时的代价记录；现状看 ADR-0051。
-  与 `docs/arch/tui-markdown-render/design.md` §2.8「拷贝友好」的张力也因此解除 ——
+ 与 §2.8「拷贝友好」的张力也因此解除 ——
   应用内选区不引字形过滤，拷出的仍是屏幕所见。
 - **不绑点击**：`Down` / `Up` / `Drag` 在当时全部忽略。**后续被 ADR-0051 反转了拖拽**
   （应用内选区需要它们）；**点击 / 悬停仍不绑**。
@@ -146,7 +146,6 @@ App Exposé，字节到不了终端），MacBook 内置键盘**没有独立的 P
 - **修订 [ADR-0030](0030-tui-markdown-render.md) 的一条**：「鼠标**维持砍掉**」→
   「**滚轮做（ADR-0050）；点击 / 拖拽 / 悬停仍砍**」。
 - **补 [ADR-0045](0045-tui-scroll-viewport.md) 的键位表**：滚轮成为聊天滚动的第四个入口。
-- `docs/arch/coding-agent-tui/final.md` §18.4 / §18.6 已回写。
-- `docs/arch/tui-markdown-render/design.md` §2.8「拷贝友好」的前提需带交叉引用（原生选择在捕获期间失效）。
+- §2.8「拷贝友好」的前提需带交叉引用（原生选择在捕获期间失效）。
 - **终端侧键位映射仍然有效**（iTerm2 Pointers / WezTerm `mouse_bindings` 把滚轮 → `PageUp` / `PageDown`）：
   它是**补充手段**，不是本决策的替代品 —— 应用接管后滚轮已由应用自己解释，无需终端配置。

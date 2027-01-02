@@ -168,5 +168,4 @@ TUI 显示「sa3.1 已返回，将在你下次发言时进入上下文」。
 - [ADR-0047](0047-input-delivery-target-and-queue.md) — `NextTurn` 协议格（本决策不用它）
 - [ADR-0054](0054-subagent-progress-board.md) — 状态板（**降为 P1**；本决策用进程级计数，签名兼容）
 - [ADR-0014](0014-follow-up-without-hook-system.md) — 零消费者 ⇒ 不建
-- [`subagent-continuation/design.md`](../arch/subagent-continuation/design.md) — 分刀与验收
 - `crates/ys-loop/src/basic.rs`（Step 9c）/ `apps/ys-agent/src/subagent.rs`（投递表）

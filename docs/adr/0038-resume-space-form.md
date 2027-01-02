@@ -10,7 +10,7 @@ accepted（2026-10-13）
 ## 背景
 
 - **需求**（原话）：「调整 coding-agent 的 cli 命令 resume 后面直接跟空白符 + session id，不要使用 `=`。」
-- **原设计刻意用 `=`**：`docs/arch/session-default-new/final.md` 明写「`--resume <id>`（空格）**不支持**
+- **原设计刻意用 `=`**： 明写「`--resume <id>`（空格）**不支持**
   （`=` 消除与任务文本的歧义）」—— 因为 `-p` / `--json` 的**任务文本是位置参数**，`--resume` 若按空格
   取值会与任务文本混淆。
 - **现状**：`parse_args` / `split_leading_flags` / `parse_mode_tail` 三处都靠 `strip_prefix("--resume=")` 取 id；
@@ -57,7 +57,7 @@ accepted（2026-10-13）
 
 ## 关联
 
-- `docs/arch/session-default-new/final.md` §CLI 契约 / §恢复的三条分支 — as-built 同步
+- §CLI 契约 / §恢复的三条分支 — as-built 同步
 - `docs/architecture.md` §`/new` 与恢复流程 — 同步
 - `apps/ys-agent/src/{main,sessions}.rs` — 解析与提示
 - [ADR-0026](./0026-session-default-new-and-resume.md) / [ADR-0033](./0033-runtime-resume-command.md) — 恢复会话的既有决策（形态由本 ADR 修订）

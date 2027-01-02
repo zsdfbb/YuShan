@@ -10,7 +10,7 @@ accepted（2026-09-23）
 
 ## 背景
 
-- **需求**（原话）：「重新考虑 todo 的设计，我们需要提供**长程任务的成功率**和**闭环能力**。它可以和 subagent 结合起来，比如主 agent 按照 todo 派发 subagent 等等、agent 按照 todo 逐个完成等等」。澄清见 [`../arch/long-horizon-todo/context.md`](../arch/long-horizon-todo/context.md) §7（7 条，含「回合之间」「持久化」「写计划=Tool 推动=Follow-up」「主 agent 执行、只有主 agent 有 todo」「侧栏展示」）。
+- **需求**（原话）：「重新考虑 todo 的设计，我们需要提供**长程任务的成功率**和**闭环能力**。它可以和 subagent 结合起来，比如主 agent 按照 todo 派发 subagent 等等、agent 按照 todo 逐个完成等等」。澄清见 §7（7 条，含「回合之间」「持久化」「写计划=Tool 推动=Follow-up」「主 agent 执行、只有主 agent 有 todo」「侧栏展示」）。
 - **这不是 0021 的增量，是换了问题类别**：0021 问「第三方怎样加一个功能」（**能力装配**），本 ADR 问「谁推进、状态活多久」（**控制流 + 状态**）。而 0021 给 todo 定的状态位置 —— **对话上下文**（决策 5）—— **恰好是长程任务里最先消失的地方**：压缩摘的就是旧消息，任务越长那条 `todo` 调用越早变成旧消息。
 - **同类软件三家收敛**（Manus `todo.md` / Claude Code Tasks / Cline Focus Chain）：① 计划必须**持久**（外部存储）；② 计划必须**被反复推回上下文**（Manus 每次重写 / Cline 每 6 条消息，**都不是「注入一次」**）；③ 计划必须**活过压缩**。
 - **成本结构是总开关**：prompt cache 是字节前缀（`tools → system → messages`），命中 ≈0.1×。`system` 每轮整块重发 ⇒ 动它 = 每轮废掉其后全部；`messages` **尾部**注入只让**新追加的那一段**按 1.0× 付，且此后进前缀。工具面每轮变动的代价（每轮 +9,000）是静态加一个工具的 **52 倍**。
@@ -35,7 +35,7 @@ accepted（2026-09-23）
 
 ### 3. 推进：follow-up 判据换成「有未完成项」，五道护栏
 
-- **判据**：`store.has_open_items()`。它**取代** [`docs/arch/follow-up/design-plan.md`](../arch/follow-up/design-plan.md) §3.2 的 git HEAD 对比作为**todo 的推进判据** —— 后者是为「commit 后同步文档」设的，与 todo 无关。
+- **判据**：`store.has_open_items`。它**取代** §3.2 的 git HEAD 对比作为**todo 的推进判据** —— 后者是为「commit 后同步文档」设的，与 todo 无关。
 
   ⚠️ **与已上线的一期是并存，不是替换**：一期的 HEAD 判据已实现并生效（`apps/ys-agent/src/post_turn.rs:66` 的 `should_follow_up`，`app_loop.rs:801` 调用，受 `follow_up_on_commit` 开关控制）。本 ADR 的 `has_open_items()` 是**同一循环里的第二个判据**，两者各管一种触发源：
 
@@ -49,7 +49,7 @@ accepted（2026-09-23）
   1. **计数上限**（`MAX_FOLLOW_UPS = 8`，替换原默认 1）—— 防「跑太久」；
   2. **停滞护栏**（todo 集合指纹连续 3 轮不变 **且** 模型自称收尾 ⇒ 停）—— 防「**原地打转**」。这是**真正的防套娃**：上限只防量，它防质；
      ⚠️ 指纹 = 非终态项的归一化内容集合，**不是** `TodoStore` 的内部版本号（后者任何写入都变，
-     模型把同一项重写一遍就能重置护栏）。三期实现见 `docs/arch/cross-turn-advance/design.md` §5.8。
+ 模型把同一项重写一遍就能重置护栏）。三期实现见 §5.8。
   3. **`stop_reason` 门**：`Cancelled` / `Truncated` **一律不续**（用户 Ctrl+C 永远赢）；
   4. **用户输入抢占**：追问链路每次迭代开头先 `try_recv`，有待处理输入立即中断（否则 8 次追问会把用户输入排队到 8 个回合之后）；
   5. **防逃逸**：写入拒绝丢弃既有非终态项（见决策 4）。
@@ -68,7 +68,7 @@ accepted（2026-09-23）
 - **扩展 0022 D3**（原：子表 = 父表 − 派发工具）为 **− {`subagent_async`, `subagent_send`, `todo`}**，并加一条更强的硬规则：**被摘的项必须都在后缀区**，否则子 `tools` JSON 不再是父的**字节前缀**，0022 D3 的缓存理由（每次派发省 ~1.6k + 其后 system 命中）失效。
 - **实际顺序**：`… webfetch, bash_bg, subagent_async, subagent_send, todo`。
   子表 = `build_tools()` 的 11 元基础表（`assembly.rs:149-150`）；父表在它之后追加四项（`assembly.rs:199-219`）。
-  ⚠️ **`todo` 只能进父表追加段**，不能进基础表 —— 否则子 agent 也会有 `todo`，同时打破字节前缀与单写者不变量（理由见 `docs/arch/long-horizon-todo/design.md` §7.4 e）。
+ ⚠️ **`todo` 只能进父表追加段**，不能进基础表 —— 否则子 agent 也会有 `todo`，同时打破字节前缀与单写者不变量（理由见 §7.4 e）。
   代价：`subagent_send` 让出末位（0022 D18/§6 的措辞需相应更新）。
 - **「只有主 agent 有 todo」由结构保证，零运行时检查**：子 registry 里没有 `todo` ⇒ `registry.get("todo")` 返回 `None` ⇒ 走既有的「tool not found」分支。提示词层同步门控（`if tools.contains(&"todo")`）⇒ 子 agent 的 system prompt 里**既无清单行、也无纪律句**（0022 D15 的「one visibility」：看不见 + 执行拒绝）。
 - **`todo` 永不声明 `is_concurrency_safe()`**（默认 `false`）⇒ 0022 D17 的条件并行路径永远不会并发两个 `todo` 调用。这是「共享状态 + 并行」的唯一防线。
@@ -104,4 +104,4 @@ accepted（2026-09-23）
 - **`/export` 不带走活计划**（导出的仍是对话），但**注入过的快照会跟着走**（它们本就是普通消息）。
 - **摘要散文（`## Progress` / `## Next Steps`）与结构化 todo 仍可能不一致** —— 未解决，裁决是**让权威源唯一**：追问判据只读 todo（机器读），摘要只作模型的理解背景，**矛盾时行为由数组决定**。
 - **落地顺序**（`context.md` §8.5 已定）：`P0（指纹测试）→ P1（ToolPlugin 缝）→ subagent（第 10 个工具）→ 本设计（第 11 个）`。P0 的字节指纹**盖不住本设计的前两类锚点**（回合形状 / 控制流），需另立。
-- 设计全文（含三个候选的对比矩阵、成本模型、模块划分与接口）：[`../arch/long-horizon-todo/design.md`](../arch/long-horizon-todo/design.md)；上下文：[`../arch/long-horizon-todo/context.md`](../arch/long-horizon-todo/context.md)。
+- 设计全文（含三个候选的对比矩阵、成本模型、模块划分与接口）：；上下文。

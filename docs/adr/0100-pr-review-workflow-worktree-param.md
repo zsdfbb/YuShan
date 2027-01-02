@@ -2,8 +2,7 @@
 
 ## Status
 
-accepted ｜ 设计：[`docs/arch/pr-review-workflow/design.md`](../arch/pr-review-workflow/design.md) ｜
-上下文：[`context.md`](../arch/pr-review-workflow/context.md)
+accepted ｜ 设计： ｜
 
 ## 背景
 
@@ -80,7 +79,6 @@ accepted ｜ 设计：[`docs/arch/pr-review-workflow/design.md`](../arch/pr-revi
   「把手」而不是护栏，处置只有回显里留一行 note + `git reflog` 可追。
 - **「合入要人类发话」是把手不是护栏**：`pr-merge` 不进模型目录，但模型侧 `bash` 仍是通用 shell，
   它理论上能自己跑 `git merge` / `git push`。要硬拦得在 `ApprovalHandler` 上按命令判（本次不做，
-  那是 `docs/arch/dynamic-authorization/` 的事）。
 - **树沙箱对主仓 `.git` 有 rw**（commondir 是两棵树共享的，树里的 `git add`/`fetch` 必须写它）⇒ 树里的
   命令理论上能 `git commit` 到主线分支。OS 层拦不住，靠 skill 不写主线 + 事后 review。
 - **`bash_bg` 只在交互模式挂载**（`apps/ys-agent/src/main.rs:3954`）⇒ `-p` / `--json` 下完整门这一步
@@ -90,8 +88,6 @@ accepted ｜ 设计：[`docs/arch/pr-review-workflow/design.md`](../arch/pr-revi
 
 ## 关联
 
-- [design.md](../arch/pr-review-workflow/design.md)
-- [context.md](../arch/pr-review-workflow/context.md)
 - [ADR-0034](0034-worktree-cli.md) — worktree CLI 与「无模型侧 worktree 工具」
 - [ADR-0097](0097-session-cwd-switch.md) — `/cd` 是用户侧斜杠命令
 - [ADR-0099](0099-skill-rescan-and-context-budget.md) — skill 的扫描根与上限（本方案依赖它）

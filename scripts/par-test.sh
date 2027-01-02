@@ -28,7 +28,7 @@
 # 测试函数豁免）、注释块（`scripts/lint-comments.py`，连续注释块与裸 TODO 超基线）
 # —— 一律失败，免得超长函数 / 超长名在测试全绿时照样长起来。
 # 第三条是提示词文本 lint（`scripts/lint-prompt-text.py`）：硬违规总数不得高于
-# `--baseline 0`（硬违规清零；逐条历史见 `docs/arch/prompt-style/final.md`），
+# `--baseline 0`（硬违规清零），
 # 另带 `AGENTS.md` 15,360 字节尺寸门。
 #
 # 构建后还要求**零 warning**（`scripts/lint-warnings.py`）：复用 `--message-format=json`

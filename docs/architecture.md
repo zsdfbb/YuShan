@@ -1,3 +1,9 @@
+---
+doc: architecture
+scope: 结构骨架：组件分层、依赖方向、强制点落在哪、资源上限落在谁身上、运行时主干
+excludes: 抽象契约与不变量（design.md）、最高原则（principles.md）、某个功能面的做法（design.md §14）
+updated-by: 只在新加 crate / 改变依赖方向 / 强制点搬家时才改
+---
 # YuShan 架构
 
 > **定位**：本文写**当前系统的结构骨架** —— 边界在哪、强制点在哪、方向朝哪、上限落在谁身上。

@@ -1,3 +1,9 @@
+---
+doc: CONTEXT
+scope: 本项目特有语义的领域词汇：四层轮次、压缩、追问、Event、Hook、workspace 与权限配置
+excludes: 通用编程词汇、代码里一眼看得见的标识符含义、实现细节
+updated-by: 讨论中出现新术语或旧术语用法含糊时；术语没变就别动
+---
 # YuShan — 通用语言
 
 YuShan 是一个用于组装 Agent 的轻量 Rust Runtime。本文件定义讨论与代码中使用的领域词汇，只收录本项目特有语义的术语。

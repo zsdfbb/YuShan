@@ -1,3 +1,9 @@
+---
+doc: adr/README
+scope: ADR 目录的约定：编号规则、缺口沿革、背景必须自包含
+excludes: 单条决策的内容（在各自的 ADR 里）
+updated-by: 编号撞车或写法约定变了才改
+---
 # ADR 目录说明
 
 全局编号 ADR：`NNNN-<slug>.md`，按编号递增。每份文件都有 `## 状态` 一节。

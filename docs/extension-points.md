@@ -1,3 +1,9 @@
+---
+doc: extension-points
+scope: 拿到「想让 agent 做 X」时先分桶的判断链：Event 消费者 / Tool / Follow-up / Compaction / Hook
+excludes: 具体功能怎么实现、已有扩展点清单（design.md §6）
+updated-by: 出现既不属于现有任何一桶、又不该进 Hook 的新需求类别时
+---
 # 扩展点归类指引
 
 > 用途：拿到一个「想让 agent 做 X」的需求时，**先判断它落在哪个桶**，再决定怎么实现。

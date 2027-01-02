@@ -1,3 +1,9 @@
+---
+doc: design
+scope: 抽象契约与当前主要现实设计：接口、不变量、边界条件、必须满足什么；§14 是已成体系的功能面
+excludes: 只读一个文件就看得出的字段与方法、阈值与常量、某个需求的落点与文件名、决策的为什么（ADR）
+updated-by: 每上一个功能都要改；改不动说明它已经不承重了
+---
 # YuShan 设计规范
 
 > 一个用于组装 Agent 的轻量 Rust Runtime，而不是一个自带所有功能的完整 Agent 产品。
@@ -85,42 +91,13 @@ sequenceDiagram
 
 ### `ys-core`
 
-定义所有组件共享的稳定数据：
-
-```rust
-pub struct Message {
-    pub role: Role,
-    pub content: Vec<ContentBlock>,
-}
-
-#[non_exhaustive]
-pub enum ContentBlock {
-    Text { text: String },
-    ToolUse { id: ToolCallId, name: String, arguments: serde_json::Value },
-    ToolResult { tool_call_id: ToolCallId, content: String, is_error: bool },
-    Image { path: String, detail: Option<ImageDetail> },
-}
-```
-
-核心类型还包括 `ModelRequest`、`ModelResponse`、`Usage`、`AgentEvent`、`EventError`、`SessionError` 和各类 ID。
-**`#[non_exhaustive]`** 的枚举新增变体不算破坏性改动，消费者必须带通配臂。
+定义所有组件共享的稳定数据：消息、内容块、请求与响应、用量、事件、各类错误与 ID。
+**`#[non_exhaustive]`** 的枚举新增变体不算破坏性改动，消费者必须带通配臂 —— 内容块是仓里
+最容易长新变体的类型，加一个块类型不该逼所有消费者立刻跟。
 
 ### `ys-model`
 
-模型只负责把请求转换成模型响应，并可输出增量事件：
-
-```rust
-#[async_trait]
-pub trait Model: Send + Sync {
-    fn model_id(&self) -> &str;
-
-    async fn complete(
-        &self,
-        request: ModelRequest,
-        sink: &mut dyn ModelEventSink,
-    ) -> Result<ModelResponse, ModelError>;
-}
-```
+模型只负责把请求转换成模型响应，并可输出增量事件。
 
 `ModelEventSink` 是模型侧窄事件口（只承载模型事件：`TextDelta` / `ThinkingDelta`），与 run 级 `EventSink` 分离，为动态插件保持模型适配器的最小 ABI 面（ADR-0004）。**`ModelEventSink` 必须保持同步 `fn`**（P2 推论 3）。
 
@@ -128,47 +105,19 @@ pub trait Model: Send + Sync {
 
 ### `ys-tool`
 
-工具只描述自身并执行输入：
+工具只描述自身并执行输入。`ToolRegistry` **只负责按名称查找工具**；权限判定归组合层在调用前执行（见 `docs/architecture.md` §2.2）。
 
-```rust
-#[async_trait]
-pub trait Tool: Send + Sync {
-    fn spec(&self) -> ToolSpec;
+工具的超时与并发安全**不进 `ToolSpec`**：前者是每工具的执行约束，后者只影响调度，
+两者都不该出现在发给模型的工具表里（工具表每轮整块重发，多一个字段就是每轮多付一次）。
 
-    async fn call(
-        &self,
-        input: serde_json::Value,
-        ctx: ToolContext<'_>,
-    ) -> Result<ToolResult, ToolError>;
-}
-```
-
-`ToolSpec` 至少包含 `name`、`description` 和 `input_schema`。`ToolRegistry` **只负责按名称查找工具**；权限判定归组合层在调用前执行（见 `docs/architecture.md` §2.2）。
-
-`Tool` 另有两个不进 `ToolSpec` 的默认方法：`timeout()`（per-tool 墙钟上限，优先级：工具声明 → `bash_timeout` → 300s）与 `is_concurrency_safe()`（默认 `false`）。`ToolContext` 携带 `boundary`（取消探针，工具可自愿检查，Loop 不强制中断执行中的工具）、`cwd` / `workspace_root`、`summarizer`、`subagent` 与 `tool_budget`。
+取消**不强制中断执行中的工具** —— `ToolContext` 里的取消探针由工具自愿检查，
+Loop 只在轮边界读它。强制杀会留下半完成的副作用。
 
 ### `ys-session` 与 `ys-event`
 
-```rust
-pub trait Session: Send {
-    fn messages(&self) -> &[Message];
-    fn shared_messages(&self) -> Arc<Vec<Message>>;    // 共享快照，覆写实现应为 O(1)，不深拷
-    fn take_recovery(&mut self) -> Option<SessionRecovery>;
-    fn meta(&self) -> Option<&SessionMeta>;
-    async fn set_meta(&mut self, meta: SessionMeta) -> Result<(), SessionError>;
-    async fn append(&mut self, message: Message) -> Result<(), SessionError>;
-    async fn clear(&mut self) -> Result<(), SessionError>;
-    async fn replace_all(&mut self, messages: Vec<Message>) -> Result<(), SessionError>;
-}
-
-pub trait EventSink: Send {
-    fn try_emit(&mut self, event: AgentEvent) -> Result<(), AgentEvent>;
-    fn emit<'a>(&'a mut self, event: AgentEvent)
-        -> Pin<Box<dyn Future<Output = Result<(), EventError>> + Send + 'a>>;
-    fn begin_turn(&mut self, _turn: u32) {}            // 回合边界告知
-}
-```
-
+会话的读取面必须给出**共享快照**，覆写实现应当 O(1) —— 每回合都深拷整段历史，
+长会话就是每轮一次全量拷贝。**写入面是消息日志，没有就地修改**：`replace_all` 是压缩的落点，
+`clear` 对应 `/new`。
 **`Session` 实现**：`MemorySession`（内存，测试用）与 `JsonlSession`（JSONL 落盘，生产路径）。
 **`EventSink` 实现**：`NoopEventSink`（静默）、`CollectingSink` / `FailingSink`（测试替身）、
 `ChannelSink`（有界信道，见 `docs/architecture.md` §4.2）。
@@ -181,26 +130,6 @@ pub trait EventSink: Send {
 ## 5. Agent Loop
 
 `AgentLoop` 是可替换的执行策略：
-
-```rust
-#[async_trait]
-pub trait AgentLoop: Send + Sync {
-    async fn run_turn(
-        &self,
-        input: AgentInput,
-        ctx: &mut RuntimeContext<'_>,
-    ) -> Result<RunResult, LoopError>;
-}
-```
-
-`BasicLoop` 的行为是：
-
-```text
-接收输入 → 写入 Session → 调用 Model → 输出事件
-  → 无 Tool Call：完成本轮
-  → 有 Tool Call：查找并执行 Tool
-  → 写入 Tool Result → 回到 Model
-```
 
 ### 失败与终止语义
 
@@ -228,12 +157,9 @@ EventSink 发送失败                      → 终止回合（观察者消失�
 
 **本项目有意不建通用 Hook 系统**（ADR-0014）。四者边界：
 
-```text
-Event      发生了什么        （只观察，不可改流程）
-Hook       下一步怎么处理      （可改、可控制；有意推迟，当前无消费者）
-Component  谁来提供能力        （Model / Tool / Session / EventSink）
-Loop       按什么规则推进
-```
+**Event** 说发生了什么（只观察）。**Hook** 说下一步怎么处理（可改可控制；有意推迟，
+当前无消费者）。**Component** 提供能力（模型 / 工具 / 会话 / 事件出口）。
+**Loop** 按规则推进。
 
 **硬边界**：只有「不能改那个工具、却又要加工它的结果」时 Hook 才不可替代；
 工具在你自己手里 ⇒ 在工具内部做，别建 hook。新需求先按 `docs/extension-points.md`
@@ -258,15 +184,9 @@ Control 的决策由 Runtime 执行。只支持启动时注册，不支持运行
 **工具 / Loop / 运行限制 / 工作目录 / 审批 / 摘要 / 系统提示词**——
 模型、会话、事件出口都由调用方经 `AgentPorts` 借入，不在 builder 上（§4）。
 
-```rust
-let agent = AgentBuilder::new()
-    .tools(tools)                       // 有序工具表，顺序即契约（§10）
-    .system_prompt(prompt)              // 段序固定，见 §10
-    .working_dir(cwd, workspace_root)   // 只换执行位置，不改权限配置（P1）
-    .limits(limits)                     // max_rounds / context_window / 压缩与预算档
-    .approval(AutoApprove)              // 工具调用前的审批门（P1）
-    .build()?;                          // 省略 agent_loop ⇒ 回落 BasicLoop
-```
+装配面只有一条路径：工具表、系统提示词、工作目录、限制、审批门这五项经
+`AgentBuilder` 交进去；省略 Loop 就回落 `BasicLoop`。**工作目录只换执行位置，
+不改权限配置**（P1）—— 两者是分开的参数，正因如此不能合成一个。
 
 | builder 方法 | 装什么 |
 |---|---|
@@ -284,12 +204,6 @@ let agent = AgentBuilder::new()
 **可选能力靠 crate 边界 + feature 挂上去**，关掉时它不在依赖图里（结构见 `docs/architecture.md` §1.3）。
 当前全仓只有一条 feature 轴：
 
-```toml
-# adapters/tools-basic/Cargo.toml
-[features]
-default = ["sandbox"]
-sandbox = ["dep:ys-seabox", "dep:anyhow", "tokio/net"]
-```
 
 **运行时依赖边界（ADR-0012）**：不宜对 tokio 做 feature 门控。实际边界是——**纯契约层**
 （`ys-core` / `ys-event` / `ys-protocol`）保持运行时无关；**执行层**（`ys-session` / `ys-loop` /
@@ -300,10 +214,8 @@ sandbox = ["dep:ys-seabox", "dep:anyhow", "tokio/net"]
 **当前的插件内核是 `crates/ys-plugin`（最小 cordis 内核）**，**不做动态库加载、无 Manifest、无稳定 ABI**。
 它是运行期扩展机制，**不承担安全边界**，不支持热插拔（`docs/principles.md` P2 推论 5）。
 
-```text
-Plugin::inject()  声明所需服务 → 等提供方进入 Active 才调 apply
-Plugin::apply()   provide 服务 / effect 清理 / on 监听器，全部挂到所属 fiber 的效果栈
-```
+`inject` 声明依赖、`apply` 提供能力，两步之间由内核等提供方进入 Active；
+所有副作用挂到所属 fiber 的效果栈，卸载时按栈反向清理。
 
 **硬约束**：
 
@@ -320,32 +232,9 @@ Plugin::apply()   provide 服务 / effect 清理 / on 监听器，全部挂到�
 
 分层与依赖方向见 `docs/architecture.md` §1。下表只列当前存在的 crate 与它的职责。
 
-```text
-crates/                        # 运行时核心库（14 个）
-├── ys-core/                   # 共享词汇与原语（零 tokio）
-├── ys-config/                 # 配置格式层：路径派生 / TOML 编辑 / 旧 JSON 迁移
-├── ys-event/                  # AgentEvent 与 EventSink
-├── ys-model/                  # Model 接口
-├── ys-tool/                   # Tool 与 ToolRegistry、ApprovalHandler
-├── ys-session/                # Session 接口
-├── ys-component/              # RuntimeContext / RunLimits
-├── ys-loop/                   # AgentLoop 与 BasicLoop
-├── ys-runtime/                # AgentBuilder 与 Agent（对外组装 facade）
-├── ys-protocol/               # Request / Boundary / Outbound / Envelope（零 tokio）
-├── ys-wiring/                 # 接线器：会话归属 / 有界信道 / 会话目录
-├── ys-seabox/                 # OS 级沙箱（feature 可关）
-├── ys-plugin/                 # 最小 cordis 插件内核
-└── ys-tui-coding/             # TUI 渲染层（不依赖 ys-runtime）
-adapters/                      # 可选实现，各自独立 crate
-├── model-openai-compatible/
-├── tools-basic/               # 文件与 shell 工具（含 sandbox feature）
-├── tools-todo/                # 计划清单：TodoStore + todo 工具（ADR-0024）
-├── tools-memory/              # 跨会话长期记忆
-└── tools-web/                 # 联网工具（ADR-0016）
-apps/
-├── ys-agent/                  # 可执行入口：TUI / -p / --json 三模式
-└── ys-weixin-channel/         # 微信 iLink 通道
-```
+`crates/` 只放运行时核心库，`adapters/` 放可选实现，`apps/` 放可执行入口 ——
+三层的分界是**依赖方向**：核心库不依赖任何适配器，适配器之间互不依赖，
+应用层才把想要的那组合起来。各 crate 的职责看它自己的 `//!` 模块头。
 
 ## 10. Coding Agent 产品层
 
@@ -386,8 +275,13 @@ flowchart TB
 
 ### 默认工具
 
-**基础表 11 元**（= 子 agent 的表），**追加段 6 项**，**父表 17 元**；
-`remember` 开关打开时父表 18 元（`remember` 必须在末位）。`explore` 子表 9 元（无 `write` / `edit`）。
+**注册顺序即契约**（顺序决定 `ToolRegistry::specs()` 与提示词里工具清单的顺序，勿重排）。
+真值只在 `builtin_plugins()` 各插件的 `order`（升序折表）—— 测试用**独立的**字面量对账，
+两边都改才能保持绿，这正是它要拦的漂移。
+
+**父表必须以子表 JSON 去末尾 `]` 开头**（前缀不变量）：派发子 agent 时子表是父表的前缀，
+所以子那次请求的 `tools` 段整段命中父的前缀缓存。这条比「子表少了哪几个工具」更紧 ——
+被摘掉的工具必须都在后缀区，否则前缀就断了。
 
 | 工具  | 职责  |
 | --- | --- |
@@ -403,27 +297,16 @@ flowchart TB
 | `websearch` | 联网搜索：走确定的后端链（一张 `const TABLE`，不建 trait） |
 | `webfetch` | 抓网页 → Markdown → 落盘 + 文件头 + 指针，返回绝对路径供 `read` / `grep` 续读 |
 
-**注册顺序即契约**：`read` → `write` → `edit` → `bash` → `grep` → `find` → `ls` → `ocr` →
-`view_image` → `websearch` → `webfetch`，与 `apps/ys-agent/src/toolset.rs::builtin_plugins`
-的 `order` 同源 —— 顺序决定 `ToolRegistry::specs()` 与系统提示词里工具清单的顺序，**勿重排**。
 工具仍实现通用 `Tool` 接口，Runtime 不感知 Coding 语义。
-
-> **真值在哪**：顺序的唯一声明处是 `builtin_plugins()` 里各插件的 `order`（升序折表），
-> 测试侧用**独立的** `EXPECTED_ORDER_FOR_TESTS` 字面量对账 —— 两边都改才能保持绿，
-> 这正是它要拦的漂移。追加段固定顺序：`bash_bg` → `subagent_async` → `subagent_list` →
-> `subagent_send` → `subagent_await` → `todo`（`remember` 视开关追加在末位）；
-> **父表 JSON 必须以子表 JSON 去末尾 `]` 开头**（前缀不变量，`assembly.rs` 断言）。
 
 ### 项目上下文与系统提示词
 
 **没有 `ContextProvider`、没有 Hook**：项目上下文与提示词段都在装配期由 `prompt` 模块**纯函数**拼出来，
 `build_system_prompt(cwd, tools, catalogue) -> String`，产出一段文本交给 `AgentBuilder::system_prompt`。
 
-**段序固定**（顺序即缓存前缀契约）：
-
-```text
-cwd 段（最前）→ 角色段 → Available tools → Guidelines → <project_context> → skill 目录段（最末）
-```
+**段序固定 —— 顺序就是缓存前缀契约**：cwd 段 → 角色段 → 工具清单 → Guidelines →
+项目上下文 → skill 目录段。**最末那段每轮都可能变**（skill 目录随盘扫描），排最后
+才不会废掉前面任何一段的前缀缓存；角色段靠前，因为它是切换角色时唯一要变的东西。
 
 - **工具清单逐字按 `tools` 顺序渲染**（不排序、不查名录）⇒ 提示词与注册表不可能漂移。
 - **skill 段纯追加且在最末** ⇒ 空目录的输出是任何非空输出的**逐字节前缀**；有 `read` 且目录非空才追加。
@@ -450,15 +333,6 @@ cwd 段（最前）→ 角色段 → Available tools → Guidelines → <project
 装配是一步：**探测一次后端 → 折平插件声明成有序工具表 → 算提示词 → `AgentBuilder` 建 Agent**；
 模型、会话、事件出口不进 builder，由 `app_loop` 每回合经 `AgentPorts` 借入。
 
-```rust
-let agent = AgentBuilder::new()
-    .tools(tools)                        // 有序，见 §10「默认工具」
-    .system_prompt(prompt)               // 见上
-    .working_dir(workspace.clone(), workspace)
-    .approval(AutoApprove)
-    .limits(limits)                      // 从 config 解析，见下
-    .build()?;
-```
 
 **`limits` 从配置解析，且必须在 provider/model 恢复之后调**（`context_window` 按模型查表）：
 `context_window` 取有效窗口 `min(声明, cap)`、`max_rounds` 取配置、`max_turn_tool_result_tokens`
@@ -800,13 +674,3 @@ Windows 可编译、可运行：shell、进程终止、文件锁、沙箱各有 
 
 ## 15. 总结
 
-```text
-用最小的核心类型表达 Agent 状态，
-用独立组件提供模型和工具，
-用可替换 Loop 驱动执行，
-用事件流连接 UI、日志和持久化，
-用可替换的 Loop 与组合层控制流程（没有 Hook 系统），
-用静态编译获得轻量性，
-用动态插件获得可扩展性，
-用独立 Coding Agent 组合提供代码开发体验。
-```
